@@ -43,13 +43,153 @@ priv struct WasmProcCtx {
     body: Vec<u8>
 }
 
+/// The three independent inputs to mw_lean_check_wasm_object(policy, cert, wasm).
+pub struct WasmArtifact {
+    pub policy: Vec<u8>
+    pub cert: Vec<u8>
+    pub wasm: Vec<u8>
+}
+
+priv fn write_wasm_signature(mut out: Vec<u8>, pr: mallow.ir.IrProc) {
+    out.push(0x60u8)
+    let ptypes: Vec<mallow.isa.WasmValType> = []
+    for p in pr.abi_params {
+        for wt in mallow.isa.wasm_param_types(p.ty) {
+            ptypes.push(wt)
+        }
+    }
+    write_uleb128(mut out, ptypes.len().to_u32())
+    for wt in ptypes {
+        out.push(wt.encoding())
+    }
+    if mallow.isa.wasm_scalar_type(pr.ret_ty) is .Some(rt) {
+        write_uleb128(mut out, 1)
+        out.push(rt.encoding())
+    } else {
+        write_uleb128(mut out, 0)
+    }
+}
+
+priv fn write_wasm_grant(mut out: Vec<u8>, tag: u8, writable: bool, base: u32, size: u32) {
+    out.push(tag)
+    out.push(if writable { 1u8 } else { 0u8 })
+    write_uleb128(mut out, base)
+    write_uleb128(mut out, size)
+}
+
+// Include globals reachable through direct calls so a callee can only use
+// static regions covered by the caller's contract. Traverse cycles once.
+priv fn wasm_reachable_globals(procs: Vec<mallow.ir.IrProc>, indices: Map<str, u32>, root: u64) -> Set<u32> {
+    let globals: Set<u32> = Set.new()
+    let seen: Set<u64> = Set.new()
+    let pending: Vec<u64> = [root]
+    let i: u64 = 0
+    while i < pending.len() {
+        let k = pending[i]
+        i += 1
+        if seen.contains(k) { continue }
+        let _ = seen.insert(k)
+        for op in procs[k].ops {
+            match op {
+                .GlobalAddr { gid, .. } | .LoadGlobal { gid, .. } | .StoreGlobal { gid, .. }
+                | .LoadGlobalField { gid, .. } | .StoreGlobalField { gid, .. } => {
+                    let _ = globals.insert(gid)
+                }
+                .Call { callee, .. } => {
+                    if indices.get_cloned(callee) is .Some(idx) { pending.push(idx.to_u64()) }
+                }
+                _ => {}
+            }
+        }
+    }
+    globals
+}
+
+// MWP v1 is derived from source ABI types and the linear memory layout.
+// Neither function bodies nor the finished object are consulted here.
+priv fn wasm_source_policy(
+    idx: mallow.ir.ModuleIndex, procs: Vec<mallow.ir.IrProc>, indices: Map<str, u32>,
+    addrs: Map<u32, u32>, pages: u32, floor: u32
+) -> Vec<u8> {
+    let out: Vec<u8> = [0x4Du8, 0x57u8, 0x50u8, 1u8]
+    write_uleb128(mut out, pages)
+    write_uleb128(mut out, floor)
+    write_uleb128(mut out, procs.len().to_u32())
+    let exports: u32 = 0
+    for k in 0..procs.len() {
+        let pr = procs[k]
+        if pr.is_export { exports += 1 }
+        write_wasm_signature(mut out, pr)
+        write_uleb128(mut out, pr.slot_frame_bytes)
+        let grants: Vec<u8> = []
+        let count: u32 = 0
+        let base: u32 = 0
+        for p in pr.abi_params {
+            match p.ty {
+                .Slice { elem_size, is_mut, .. } => {
+                    write_wasm_grant(mut grants, 0, is_mut, base, elem_size)
+                    count += 1
+                }
+                .Pool { layout_name, is_mut } => {
+                    write_wasm_grant(mut grants, 0, is_mut, base, idx.resolve_pointee_size(layout_name) ?? 0u32)
+                    count += 1
+                }
+                .Ptr { target_name, is_mut, is_bare: false } => {
+                    write_wasm_grant(mut grants, 1, is_mut, base, idx.resolve_pointee_size(target_name) ?? 0u32)
+                    count += 1
+                }
+                _ => {}
+            }
+            base += mallow.isa.wasm_param_types(p.ty).len().to_u32()
+        }
+        if !idx.globals.is_empty() {
+            let used = wasm_reachable_globals(procs, indices, k)
+            for g in idx.globals {
+                if used.contains(g.id) {
+                    write_wasm_grant(mut grants, 2, g.is_mut, addrs.get_cloned(g.id) ?? 0u32, g.total_bytes)
+                    count += 1
+                }
+            }
+        }
+        write_uleb128(mut out, count)
+        out.append_move(move grants)
+    }
+    write_uleb128(mut out, exports)
+    for k in 0..procs.len() {
+        if !procs[k].is_export { continue }
+        let name = std.bytes.of_str(procs[k].name)
+        write_uleb128(mut out, name.len().to_u32())
+        out.append_move(move name)
+        write_uleb128(mut out, k.to_u32())
+    }
+    let segments: u32 = 0
+    for g in idx.globals {
+        if !g.bytes.is_empty() { segments += 1 }
+    }
+    write_uleb128(mut out, segments)
+    for g in idx.globals {
+        if g.bytes.is_empty() { continue }
+        write_uleb128(mut out, addrs.get_cloned(g.id) ?? 0u32)
+        write_uleb128(mut out, g.bytes.len().to_u32())
+        for b in g.bytes { out.push(b) }
+    }
+    out
+}
+
+pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
+    match emit_wasm_artifact(ir) {
+        .Ok(artifact) => .Ok(artifact.wasm)
+        .Err(reason) => .Err(reason)
+    }
+}
+
 /// Emit a valid standalone WebAssembly 1.0 binary (`.wasm`) directly from verified `MwIr`.
 /// Produces exact `\0asm` magic, version 1, LEB128-encoded Type/Function/Memory/Global/Export/Code/Data
 /// sections, linear-memory rodata & stack slots with shadow-stack underflow/overflow guard,
 /// exact IEEE-754 `f32` constants & ops, exact narrow cast masking/sign-extension,
 /// inline `min`/`max` (`select`), exact storage-width loads/stores, typed call argument coercion,
 /// and spec-valid structured loop/if CFG dispatch.
-pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
+pub fn emit_wasm_artifact(ir: mallow.ir.IrModule) -> Result<WasmArtifact, str> {
     let procs: Vec<mallow.ir.IrProc> = []
     let proc_indices: Map<str, u32> = Map.new()
     for pr in ir.procs {
@@ -85,29 +225,14 @@ pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
     }
     let stack_top: u32 = min_pages * 65536
 
+    let policy = wasm_source_policy(ir.index, procs, proc_indices, global_addrs, min_pages, stack_limit)
     let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
 
     // Section 1: Type section
     let type_sec: Vec<u8> = []
     write_uleb128(mut type_sec, procs.len().to_u32())
     for pr in procs {
-        type_sec.push(0x60u8)
-        let ptypes: Vec<mallow.isa.WasmValType> = []
-        for p in pr.abi_params {
-            for wt in mallow.isa.wasm_param_types(p.ty) {
-                ptypes.push(wt)
-            }
-        }
-        write_uleb128(mut type_sec, ptypes.len().to_u32())
-        for wt in ptypes {
-            type_sec.push(wt.encoding())
-        }
-        if mallow.isa.wasm_scalar_type(pr.ret_ty) is .Some(rt) {
-            write_uleb128(mut type_sec, 1)
-            type_sec.push(rt.encoding())
-        } else {
-            write_uleb128(mut type_sec, 0)
-        }
+        write_wasm_signature(mut type_sec, pr)
     }
     write_wasm_section(mut out, 1, type_sec)
 
@@ -170,6 +295,10 @@ pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
         write_uleb128(mut code_sec, body.len().to_u32())
         code_sec.append_move(move body)
     }
+    // MWC v1 pins the complete locals and instruction stream per function
+    // before object assembly. Lean reconstructs all other sections from MWP.
+    let cert: Vec<u8> = [0x4Du8, 0x57u8, 0x43u8, 1u8]
+    for b in code_sec { cert.push(b) }
     write_wasm_section(mut out, 10, code_sec)
 
     // Section 11: Data section (rodata tables in linear memory)
@@ -196,7 +325,7 @@ pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
         write_wasm_section(mut out, 11, data_sec)
     }
 
-    .Ok(out)
+    .Ok(WasmArtifact { policy, cert, wasm: out })
 }
 
 priv fn emit_wasm_proc_body(

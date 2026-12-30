@@ -9,6 +9,8 @@ inductive Control where
 
 structure Types where
   stack : List WasmValType := []
+  -- Only an unmodified local.get can supply a handle to a direct call.
+  origins : List (Option Nat) := []
   labels : List Control := []
   dead : Bool := false
   closed : Bool := false
@@ -17,7 +19,8 @@ structure Types where
 
 def Types.effect (t : Types) (pop push : List WasmValType) : Option Types := do
   guard (t.stack.take pop.length == pop)
-  return { t with stack := push ++ t.stack.drop pop.length }
+  return { t with stack := push ++ t.stack.drop pop.length,
+                  origins := List.replicate push.length none ++ t.origins.drop pop.length }
 
 def Region.protects (i : Nat) : Region → Bool
   | .slice b n _ => i == b || i == n
@@ -33,6 +36,52 @@ def grantOK (p : Policy) (c : Contract) (g : Grant) : Bool :=
   | .static b n => b+n ≤ p.floor && n > 0 &&
       (!g.writable || p.segments.all fun d => b+n ≤ d.addr || d.addr+d.bytes.length ≤ b)
 
+/-- Substitute actual ABI locals for formal handle components. Scratch
+    frames are allocated by the callee's own checked prologue. -/
+def callGrant (args : List (Option Nat)) (g : Grant) : Option Grant := do
+  let localAt := fun i => args[i]?.join
+  match g.region with
+  | .slice base len stride => return ⟨.slice (← localAt base) (← localAt len) stride, g.writable⟩
+  | .ptr base size => return ⟨.ptr (← localAt base) size, g.writable⟩
+  | .static .. | .frame .. => return g
+
+def delegated (caller : Contract) (g : Grant) : Bool :=
+  match g.region with
+  | .frame _ => true
+  | _ => caller.grants.any fun a => decide (a.region = g.region) && (!g.writable || a.writable)
+
+def callOK (caller callee : Contract) (origins : List (Option Nat)) : Bool :=
+  let args := (origins.take callee.sig.args.length).reverse
+  match callee.grants.mapM (callGrant args) with
+  | none => false
+  | some grants =>
+    grants.all (delegated caller) && decide (grants.Pairwise fun a b =>
+      a.region ≠ b.region ∨ (a.writable = false ∧ b.writable = false))
+
+/-- After ABI substitution, a call cannot introduce new non-frame regions,
+    upgrade read-only authority, or pass a writable region twice. -/
+theorem callOK_sound {caller callee origins} (ok : callOK caller callee origins = true) :
+    ∃ grants, callee.grants.mapM (callGrant (origins.take callee.sig.args.length).reverse) =
+      some grants ∧
+      (∀ g ∈ grants, (∃ n, g.region = .frame n) ∨
+        ∃ a ∈ caller.grants, a.region = g.region ∧ (g.writable = true → a.writable = true)) ∧
+      grants.Pairwise (fun a b => a.region ≠ b.region ∨ (a.writable = false ∧ b.writable = false)) := by
+  simp only [callOK] at ok
+  split at ok
+  · contradiction
+  next grants h =>
+    simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+    refine ⟨grants, h, ?_, ok.2⟩
+    intro g hg
+    have auth := ok.1 g hg
+    unfold delegated at auth
+    split at auth
+    · exact .inl ⟨_, by assumption⟩
+    · simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true,
+        Bool.not_eq_true'] at auth
+      obtain ⟨a, ha, r, w⟩ := auth
+      exact .inr ⟨a, ha, r, fun hw => w.resolve_left (by simp [hw])⟩
+
 /-- Deliberately stricter than the Wasm validation algorithm. Blocks are
     void at stack height zero. Dead tails can only close a control frame. -/
 def transfer (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types := do
@@ -40,12 +89,12 @@ def transfer (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) :
   guard (!t.leaving || i == .ret)
   let ret := f.sig.result.toList
   let types := f.sig.args ++ f.locals
-  let terminal := { t with stack := [], dead := true, leaving := false }
+  let terminal := { t with stack := [], origins := [], dead := true, leaving := false }
   match i with
   | .block | .loop | .ifThen =>
     guard (t.stack == (if i == .ifThen then [.i32] else []))
     let label := if i == .ifThen then Control.thenArm else if i == .block then .block else .loop
-    return { t with stack := [], labels := label :: t.labels }
+    return { t with stack := [], origins := [], labels := label :: t.labels }
   | .otherwise =>
     guard (t.stack.isEmpty && t.labels.head? == some .thenArm)
     return { t with dead := false, labels := .elseArm :: t.labels.tail }
@@ -61,16 +110,14 @@ def transfer (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) :
       guard t.stack.isEmpty
       return terminal
     guard (t.stack == [.i32])
-    return { t with stack := [] }
+    return { t with stack := [], origins := [] }
   | .ret =>
     guard (t.stack == ret && (c.frame == 0 || t.leaving))
     return terminal
   | .unreachable => return terminal
   | .call k =>
     let callee ← p.funcs[k]?
-    -- Until handle substitution is supported, calls may only target
-    -- scalar procedures without caller memory capabilities.
-    guard (callee.grants.isEmpty && callee.frame == 0)
+    guard (callOK c callee t.origins)
     t.effect callee.sig.args.reverse callee.sig.result.toList
   | .select =>
     let ty ← t.stack[1]?
@@ -78,7 +125,8 @@ def transfer (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) :
   | .drop => t.effect [← t.stack.head?] []
   | .get k =>
     guard (k ≤ f.fp)
-    t.effect [] [← types[k]?]
+    let ty ← types[k]?
+    return { t with stack := ty :: t.stack, origins := some k :: t.origins }
   | .set k | .tee k =>
     guard (k < f.fp && !c.grants.any fun g => g.region.protects k)
     let ty ← types[k]?

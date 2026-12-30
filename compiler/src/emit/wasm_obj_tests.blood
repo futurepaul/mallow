@@ -77,6 +77,8 @@ priv fn wasm_object_node() -> str {
     assert.equal(e.sum_window(4096,0),0n);
     assert.equal(e.read_word(4096,6,2n),0x06050403);
     assert.equal(e.read_word(4096,6,3n),0);
+    // A wrapped effective address would otherwise read from address zero.
+    assert.throws(() => e.read_word(0xfffffffe,8,2n), /unreachable/);
     assert.equal(e.scalar(-3,4),-19);
     assert.equal(e.choose(11,12,-1),12);
     assert.equal(e.choose(11,12,1),11);
@@ -101,11 +103,41 @@ priv fn wasm_object_node() -> str {
     lanes.set([0,7,0x80000000,0xffffffff]);
     v.twice(4096,1);
     assert.deepEqual(Array.from(lanes),[0,14,0,0xfffffffe]);
+    const select = load('select');
+    assert.equal(select.magnitude(-17),17);
+    assert.equal(select.smaller(14n,7n),7n);
+    new Uint8Array(select.memory.buffer,4096,2).set([3,7]);
+    assert.equal(select.safe_at(4096,2,3n),3);
+    const search = load('search');
+    new BigUint64Array(search.memory.buffer,4096,2).set([0n,1n]);
+    assert.equal(search.prefilter_soa(4096,2,4096,2,4096,2,4096,2,8192,2,1n,1n),1n);
+    assert.equal(new Uint32Array(search.memory.buffer,8192,1)[0],1);
+    assert.throws(() => search.prefilter_soa(4096,2,4096,0,4096,2,4096,2,8192,2,1n,1n), /unreachable/);
+    const tree = load('tree');
+    tree.dom_init_node(0,-1,3);
+    tree.dom_init_node(1,0,5);
+    tree.dom_link_child(0,1);
+    assert.equal(tree.dom_sum_children_tags(0),5);
+    const pool = load('pool');
+    const state = new DataView(pool.memory.buffer);
+    state.setUint32(4096+12, 41, true);
+    pool.walk_pool_and_state(4096,1,8192,12288,0,0);
+    assert.equal(state.getUint32(4096+12,true),42);
+    assert.equal(state.getUint32(8192+132,true),1);
+    const codec = load('codec');
+    new Uint8Array(codec.memory.buffer,4096,4).set([84,87,69,61]);
+    assert.equal(codec.base64_decode(4096,4,8192,4),2n);
+    assert.deepEqual([...new Uint8Array(codec.memory.buffer,8192,2)], [77,97]);
+    const rt = load('raytracer');
+    rt.rt_init_demo_scene(4096,4,0);
+    assert.equal(rt.rt_render_frame(4096,4,8192,16,4,4,0,0),16n);
+    const pixels = new Uint32Array(rt.memory.buffer,8192,16);
+    assert.ok(pixels.every(x => (x >>> 24) === 255) && new Set(pixels).size > 1);
     console.log('WASM_V8_OK');
     """
 }
 
-test "Wasm object: Lean exact bytes, mutations, truncations and live V8 SIMD128" {
+test "wasm32 source policy, certificate, guarded memory and division, exact bytes and live V8" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_wasm_obj_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -125,6 +157,12 @@ test "Wasm object: Lean exact bytes, mutations, truncations and live V8 SIMD128"
             ("paeth_select", std.sys.Fs.read_text("../examples/paeth_select.mlw")?),
             ("suite", wasm_object_suite()),
             ("simd", simd),
+            ("select", std.sys.Fs.read_text("../tests/corpus/scalar_select.mlw")?),
+            ("search", std.sys.Fs.read_text("../tests/corpus/switchblade_search.mlw")?),
+            ("tree", std.sys.Fs.read_text("../tests/corpus/examples/goose_pool_tree.mlw")?),
+            ("pool", std.sys.Fs.read_text("../tests/corpus/pool_and_layout_arr.mlw")?),
+            ("codec", std.sys.Fs.read_text("../tests/corpus/dom_codec.mlw")?),
+            ("raytracer", std.sys.Fs.read_text("../tests/corpus/raytracer/raytracer.mlw")?),
         ]
         for pair in samples {
             let c = mallow.ir.compile_to_ir(pair.1, .Some(.Wasm32))
@@ -133,10 +171,17 @@ test "Wasm object: Lean exact bytes, mutations, truncations and live V8 SIMD128"
             let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
             for d in v.diags { std.sys.Stdio.eprintln("${pair.0} line ${d.line}: ${d.message}") }
             assert v.diags.is_empty()
-            let .Ok(bytes) = emit_wasm_checked(c.ir) else { assert false; return }
+            let .Ok(artifact) = emit_wasm_artifact(c.ir) else { assert false; return }
+            let bytes = artifact.wasm
             let summary = decode_wasm_summary(bytes)
             assert summary.valid_header && summary.type_count == summary.func_count
-            assert summary.data_count == if pair.0 == "suite" { 1u32 } else { 0u32 }
+            assert summary.data_count == match pair.0 {
+                "suite" | "raytracer" => 1u32
+                "codec" => 2u32
+                _ => 0u32
+            }
+            std.sys.Fs.write("$dir/${pair.0}.policy", artifact.policy)?
+            std.sys.Fs.write("$dir/${pair.0}.cert", artifact.cert)?
             std.sys.Fs.write("$dir/${pair.0}.wasm", bytes)?
         }
 
@@ -144,13 +189,14 @@ test "Wasm object: Lean exact bytes, mutations, truncations and live V8 SIMD128"
         node.args = ["-e", wasm_object_node(), dir.clone()]
         node.timeout_ns = 30_000_000_000
         let live = std.sys.Process.run(node)?
+        if !live.stderr.is_empty() { std.sys.Stdio.eprintln(live.stderr) }
         assert live.stdout.contains("WASM_V8_OK")
 
-        // Run the checker on exactly the files V8 instantiated, with independently
-        // specified source contracts in WasmAudit. No compiler FFI is involved.
+        // Exercise the exported Lean function on the same files V8 instantiated.
+        // WasmAudit also cross-checks known contracts and repins unsafe mutations.
         let build = std.sys.command("lake")
         build.cwd = "../lean"
-        build.args = ["build", "MallowCert.WasmObject"]
+        build.args = ["build", "MallowCert.WasmFfi"]
         build.timeout_ns = 120_000_000_000
         let _ = std.sys.Process.run(build)?
         let lean = std.sys.command("lake")
@@ -158,6 +204,7 @@ test "Wasm object: Lean exact bytes, mutations, truncations and live V8 SIMD128"
         lean.args = ["env", "lean", "--run", "MallowCert/WasmAudit.lean", dir]
         lean.timeout_ns = 60_000_000_000
         let out = std.sys.Process.run(lean)?
+        if !out.stderr.is_empty() { std.sys.Stdio.eprintln(out.stderr) }
         std.sys.Stdio.eprintln(out.stdout)
         assert out.stdout.contains("WASM_OBJECT_OK")
     }

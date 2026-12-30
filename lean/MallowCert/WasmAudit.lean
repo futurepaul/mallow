@@ -1,5 +1,5 @@
 import Lean
-import MallowCert.WasmObject
+import MallowCert.WasmFfi
 
 namespace MallowCert.Wasm
 
@@ -61,6 +61,37 @@ private def sampleOK (code : List WasmInsn) :=
 #guard ((readS .w32).run [0xff,0x7f]).isNone
 #guard ((readS .w64).run (sleb (-9223372036854775808))) == some (-9223372036854775808,[])
 
+private def readHandle := { scalar [.i32,.i32] .i32 with grants := [readBytes] }
+private def writeHandle := { readHandle with grants := [⟨readBytes.region,true⟩] }
+
+#guard callOK writeHandle readHandle [some 1,some 0]
+#guard !callOK readHandle writeHandle [some 1,some 0]
+#guard !callOK readHandle readHandle [some 0,some 1]
+#guard !callOK readHandle readHandle [none,some 0]
+#guard !callOK readHandle { readHandle with grants := [⟨.slice 0 1 2,false⟩] } [some 1,some 0]
+#guard !callOK writeHandle
+  { scalar [.i32,.i32,.i32,.i32] .i32 with grants := [⟨.slice 0 1 1,true⟩,⟨.slice 2 3 1,true⟩] }
+  [some 1,some 0,some 1,some 0]
+
+private def certWire (m : WasmModule) : ByteArray :=
+  ⟨([0x4d,0x57,0x43,1] ++ encodeBodies m.funcs).toArray⟩
+
+-- An otherwise valid sample ABI, with no memory authority.
+private def sampleWire : ByteArray :=
+  ⟨([0x4d,0x57,0x50,1,16] ++ uleb 65536 ++ [1,0x60,0,1,0x7f,0,0,1,6] ++
+    "sample".toUTF8.toList ++ [0,0]).toArray⟩
+
+private def sampleStatus (code : List WasmInsn) :=
+  let m := sample code
+  checkWasmObjectStatus sampleWire (certWire m) (encode m)
+
+#guard sampleStatus [.iconst .w32 42] == 0
+#guard checkWasmObjectStatus sampleWire (certWire (sample [.iconst .w32 42]))
+  (encode (sample [.iconst .w32 43])) == 1
+#guard sampleStatus [.iconst .w32 0, .mem .load32 4294967295 none] == 1
+#guard sampleStatus [.iconst .w32 1, .iconst .w32 0, .quot .w32 .divU false] == 1
+#guard (decodeWasmPolicy ⟨#[0x4d,0x57,0x50,1,0x90,0,0,0,0,0]⟩).isNone
+
 private def checkExecution (m : WasmModule) (name : String) (args : List Value)
     (expected : List Nat) (stored : Option Nat := none) : IO Unit := do
   let mem := (initialMemory m).store 4096 6 0x060504030201
@@ -100,7 +131,7 @@ private def exerciseMachine (m : WasmModule) : IO Unit := do
 
 /-- Repin the modified AST to rule out acceptance of a newly supplied,
     self-consistent certificate that omits a guard. -/
-private def rejectUnsafe (p : Policy) (m : WasmModule) : IO Unit := do
+private def rejectUnsafe (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
   let strip : WasmInsn → WasmInsn := fun i =>
     if let .mem op off _ := i then .mem op off none
     else if let .quot w op _ := i then .quot w op false
@@ -111,15 +142,23 @@ private def rejectUnsafe (p : Policy) (m : WasmModule) : IO Unit := do
       let changed := { m with funcs := m.funcs.set k { f with code } }
       let bytes := encode changed
       unless parse p bytes == some changed do throw (IO.userError "unguarded test did not decode")
-      if checkWasmObject p changed bytes then throw (IO.userError s!"accepted unguarded function {k}")
+      unless checkWasmObjectStatus policy (certWire changed) bytes == 1 do
+        throw (IO.userError s!"expected safety rejection for unguarded function {k}")
 
-/-- Pin once, then verify every bit flip and every proper prefix against
-    that same module. The ABI and memory grants come from the fixtures. -/
-def exercise (path : System.FilePath) (p : Policy) : IO Unit := do
+/-- Read all three artifacts independently. For the small fixtures also
+    compare the compiler's source contracts against handwritten oracles. -/
+def exercise (dir : System.FilePath) (name : String) (oracle : Option Policy := none) : IO Unit := do
+  let path := dir / (name ++ ".wasm")
   let bytes ← IO.FS.readBinFile path
-  let some m := parse p bytes | throw (IO.userError s!"{path}: binary parse failed")
+  let policy ← IO.FS.readBinFile (dir / (name ++ ".policy"))
+  let cert ← IO.FS.readBinFile (dir / (name ++ ".cert"))
+  let some p := decodeWasmPolicy policy | throw (IO.userError s!"{path}: policy parse failed")
+  if let some expected := oracle then
+    unless p == expected do throw (IO.userError s!"{path}: unexpected policy {repr p}")
+  let some m := decodeWasmCert p cert | throw (IO.userError s!"{path}: certificate parse failed")
+  unless cert == certWire m do throw (IO.userError s!"{path}: noncanonical certificate")
   let check := checkWasmObject p m
-  unless check bytes do
+  unless checkWasmObjectStatus policy cert bytes == 0 do
     for (c,f) in p.funcs.zip m.funcs do
       unless checkFunc p c f do
         let mut t : Types := {}
@@ -129,8 +168,18 @@ def exercise (path : System.FilePath) (p : Policy) : IO Unit := do
           t := next
         throw (IO.userError s!"{path}: rejected function {repr f.sig} vs {repr c}")
     throw (IO.userError s!"{path}: module mismatch {repr m.exports}, {repr m.segments}")
+  unless checkWasmObjectStatus policy cert (bytes.set! 0 1) == 1 do
+    throw (IO.userError s!"{path}: accepted object mutation")
+  if oracle.isNone then
+    IO.println s!"{path}: {m.funcs.length} functions certified"
+    return
+  unless checkWasmObjectStatus (policy.push 0) cert bytes == 2 &&
+      checkWasmObjectStatus policy (cert.push 0) bytes == 2 &&
+      checkWasmObjectStatus (policy.extract 0 (policy.size-1)) cert bytes == 2 &&
+      checkWasmObjectStatus policy (cert.extract 0 (cert.size-1)) bytes == 2 do
+    throw (IO.userError s!"{path}: malformed wire accepted")
   exerciseMachine m
-  rejectUnsafe p m
+  rejectUnsafe policy p m
   if check (bytes.push 0) then throw (IO.userError "accepted trailing byte")
   if checkWasmObject { p with exports := [] } m bytes then throw (IO.userError "accepted wrong ABI")
   for h : i in [:bytes.size] do
@@ -143,7 +192,8 @@ def exercise (path : System.FilePath) (p : Policy) : IO Unit := do
 def runFixtures (dir : System.FilePath) : IO Unit := do
   for (name,p) in [("find_byte",findPolicy), ("paeth_select",paethPolicy), ("suite",testPolicy),
                     ("simd",simdPolicy)] do
-    exercise (dir / (name ++ ".wasm")) p
+    exercise dir name (some p)
+  for name in ["select","search","tree","pool","codec","raytracer"] do exercise dir name
   IO.println "WASM_OBJECT_OK"
 
 end MallowCert.Wasm
@@ -156,7 +206,7 @@ open Lean in
 run_cmd do
   let env ← getEnv
   let modules := [`MallowCert.WasmMach, `MallowCert.WasmMachine, `MallowCert.WasmCertify,
-                  `MallowCert.WasmObject]
+                  `MallowCert.WasmObject, `MallowCert.WasmFfi]
   let mut count := 0
   let mut native : NameSet := {}
   for (name, ci) in env.constants do

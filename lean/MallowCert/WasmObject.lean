@@ -133,14 +133,17 @@ private def magic : Bytes := [0,97,115,109,1,0,0,0]
 private def initExpr (n : Nat) := addrConst n ++ [11]
 private def memoryExport := sized "memory".toUTF8.toList ++ [2,0]
 
+def encodeBodies (fs : List Func) : Bytes :=
+  vec fs fun f =>
+    sized (vec f.locals (fun t => [1,val t]) ++ f.code.flatMap (encodeInsn f.fp))
+
 def encode (m : WasmModule) : ByteArray :=
   let fs := m.funcs
   let ts := vec fs fun f =>
     [0x60] ++ vec f.sig.args (fun t => [val t]) ++ vec f.sig.result.toList (fun t => [val t])
   let ex := uleb (m.exports.length+1) ++ memoryExport ++ m.exports.flatMap fun (name, i) =>
     sized name.toUTF8.toList ++ [0] ++ uleb i
-  let code := vec fs fun f =>
-    sized (vec f.locals (fun t => [1,val t]) ++ f.code.flatMap (encodeInsn f.fp))
+  let code := encodeBodies fs
   let ds := vec m.segments fun d => [0] ++ initExpr d.addr ++ sized d.bytes
   let bs := magic ++ encodeSection 1 ts ++ encodeSection 3 (vec (List.range fs.length) uleb) ++
     encodeSection 5 ([1,0] ++ uleb m.pages) ++ encodeSection 6 ([1,0x7f,1] ++ initExpr (m.pages*65536)) ++
@@ -149,12 +152,12 @@ def encode (m : WasmModule) : ByteArray :=
 
 abbrev Reader := StateT Bytes Option
 
-private def byte : Reader UInt8 := do
+def byte : Reader UInt8 := do
   let b :: rest ← get | failure
   set rest
   return b
 
-private def expect (bs : Bytes) : Reader Unit := do
+def expect (bs : Bytes) : Reader Unit := do
   for b in bs do guard ((← byte) == b)
 
 private def readLeb (sign : Bool) (bits : Nat) : Reader Int := do
@@ -177,7 +180,7 @@ private def readLeb (sign : Bool) (bits : Nat) : Reader Int := do
 def readU : Reader Nat := do return (← readLeb false 32).toNat
 def readS (w : Word) := readLeb true w.bits
 
-private def readChunk : Reader Bytes := do
+def readChunk : Reader Bytes := do
   let n ← readU
   let xs ← get
   let data := xs.take n
@@ -185,11 +188,11 @@ private def readChunk : Reader Bytes := do
   set (xs.drop n)
   return data
 
-private def full {α} (r : Reader α) (bs : Bytes) : Option α := do
+def full {α} (r : Reader α) (bs : Bytes) : Option α := do
   let (x, []) ← r.run bs | none
   return x
 
-private def sub {α} (r : Reader α) : Reader α := do
+def sub {α} (r : Reader α) : Reader α := do
   let some x := full r (← readChunk) | failure
   return x
 
@@ -202,14 +205,14 @@ private def many {α} (n : Nat) (r : Reader α) : Reader (List α) := do
   for _i in [:n] do xs := (← r) :: xs
   return xs.reverse
 
-private def readVec {α} (r : Reader α) : Reader (List α) := do many (← readU) r
+def readVec {α} (r : Reader α) : Reader (List α) := do many (← readU) r
 
 private def readVal : Reader WasmValType := do
   let b ← byte
   let some t := [WasmValType.i32, .i64, .f32, .v128].find? (fun t => val t == b) | failure
   return t
 
-private def readSig : Reader Signature := do
+def readSig : Reader Signature := do
   expect [0x60]
   let args ← readVec readVal
   let results ← readVec readVal
@@ -286,7 +289,7 @@ private def readInsn (ms : List (Bytes × WasmInsn)) : Reader WasmInsn := do
       return .mem op (← readU) none
     lookupInsn fixedTable
 
-private def readBody (p : Policy) (c : Contract) (sig : Signature) : Reader Func := do
+def readBody (p : Policy) (c : Contract) (sig : Signature) : Reader Func := do
   let locals ← readVec (do expect [1]; readVal)
   let f : Func := ⟨sig, locals, []⟩
   let ms := macros p c f.fp

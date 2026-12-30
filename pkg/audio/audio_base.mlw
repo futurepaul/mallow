@@ -1,0 +1,234 @@
+// Mallow Stdlib (`pkg/audio` — Scalar AVX1 base tier):
+// Lean-4 MachCheck-verified x86-64 (+AVX scalar only; zero AVX2, zero FMA, zero BMI2, zero AVX-512).
+// Pre-AVX x86-64 CPUs gracefully degrade in vendor/dispatch.c to baseline -march=x86-64 SSE2 C11.
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx);
+
+// 1. Scaled additive bus mix: dst[i] += src[i] * gain.
+export proc mw_audio_mix_scaled_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  gain: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if n == 0 || n > dst.len || n > src.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  if n >= 4 {
+    lease lim4: u64 = n - 4;
+    while i <= lim4 {
+      dst[i] = dst[i] + src[i] * gain;
+      dst[i + 1] = dst[i + 1] + src[i + 1] * gain;
+      dst[i + 2] = dst[i + 2] + src[i + 2] * gain;
+      dst[i + 3] = dst[i + 3] + src[i + 3] * gain;
+      i += 4;
+    }
+  }
+  while i < n {
+    dst[i] = dst[i] + src[i] * gain;
+    i += 1;
+  }
+  return;
+}
+
+// 2. Per-sample sidechain-ducked additive bus mix: dst[i] += src[i] * (env[i] * gain).
+export proc mw_audio_mix_ducked_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  env: slice<f32>,
+  gain: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if env.len < n {
+    n = env.len;
+  }
+  if n == 0 || n > dst.len || n > src.len || n > env.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  if n >= 4 {
+    lease lim4: u64 = n - 4;
+    while i <= lim4 {
+      dst[i] = dst[i] + src[i] * (env[i] * gain);
+      dst[i + 1] = dst[i + 1] + src[i + 1] * (env[i + 1] * gain);
+      dst[i + 2] = dst[i + 2] + src[i + 2] * (env[i + 2] * gain);
+      dst[i + 3] = dst[i + 3] + src[i + 3] * (env[i + 3] * gain);
+      i += 4;
+    }
+  }
+  while i < n {
+    dst[i] = dst[i] + src[i] * (env[i] * gain);
+    i += 1;
+  }
+  return;
+}
+
+// 3. Single-precision vector clamp via exact IEEE-754 binary32 bit ordering (0 AVX instructions!).
+// Matches x86 `vmaxps(src, lo)` then `vminps(y, hi)` bit-for-bit, including NaN, -0.0/+0.0, +/-inf.
+export proc mw_audio_clip_u32_base(
+  dst: mut slice<u32>,
+  src: slice<u32>,
+  lo_bits: u32,
+  hi_bits: u32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if n == 0 || n > dst.len || n > src.len {
+    return;
+  }
+
+  lease lo_abs: u32 = lo_bits & 0x7FFFFFFF;
+  lease lo_nan: u32 = 0;
+  if lo_abs > 0x7F800000 {
+    lo_nan = 1;
+  }
+  lease lo_key: u32 = lo_bits ^ 0x80000000;
+  if (lo_bits & 0x80000000) != 0 {
+    lo_key = 0xFFFFFFFF - lo_bits;
+  }
+  if lo_bits == 0x80000000 {
+    lo_key = 0x80000000;
+  }
+
+  lease hi_abs: u32 = hi_bits & 0x7FFFFFFF;
+  lease hi_nan: u32 = 0;
+  if hi_abs > 0x7F800000 {
+    hi_nan = 1;
+  }
+  lease hi_key: u32 = hi_bits ^ 0x80000000;
+  if (hi_bits & 0x80000000) != 0 {
+    hi_key = 0xFFFFFFFF - hi_bits;
+  }
+  if hi_bits == 0x80000000 {
+    hi_key = 0x80000000;
+  }
+
+  lease i: u64 = 0;
+  while i < n {
+    lease xb: u32 = src[i];
+    lease x_abs: u32 = xb & 0x7FFFFFFF;
+    lease y: u32 = lo_bits;
+    if x_abs <= 0x7F800000 && lo_nan == 0 {
+      lease x_key: u32 = xb ^ 0x80000000;
+      if (xb & 0x80000000) != 0 {
+        x_key = 0xFFFFFFFF - xb;
+      }
+      if xb == 0x80000000 {
+        x_key = 0x80000000;
+      }
+      if x_key > lo_key {
+        y = xb;
+      }
+    }
+
+    lease y_abs: u32 = y & 0x7FFFFFFF;
+    lease out: u32 = hi_bits;
+    if y_abs <= 0x7F800000 && hi_nan == 0 {
+      lease y_key: u32 = y ^ 0x80000000;
+      if (y & 0x80000000) != 0 {
+        y_key = 0xFFFFFFFF - y;
+      }
+      if y == 0x80000000 {
+        y_key = 0x80000000;
+      }
+      if y_key < hi_key {
+        out = y;
+      }
+    }
+
+    dst[i] = out;
+    i += 1;
+  }
+  return;
+}
+
+// 4. Sum of squares for RMS energy: sum(src[i] * src[i]).
+export proc mw_audio_rms_sum_sq_f32_base(src: slice<f32>) -> f32 {
+  if src.len == 0 {
+    return 0.0;
+  }
+
+  lease acc0: f32 = 0.0;
+  lease acc1: f32 = 0.0;
+  lease acc2: f32 = 0.0;
+  lease acc3: f32 = 0.0;
+  lease i: u64 = 0;
+
+  if src.len >= 4 {
+    lease lim4: u64 = src.len - 4;
+    while i <= lim4 {
+      lease v0: f32 = src[i];
+      lease v1: f32 = src[i + 1];
+      lease v2: f32 = src[i + 2];
+      lease v3: f32 = src[i + 3];
+      acc0 = acc0 + v0 * v0;
+      acc1 = acc1 + v1 * v1;
+      acc2 = acc2 + v2 * v2;
+      acc3 = acc3 + v3 * v3;
+      i += 4;
+    }
+  }
+  while i < src.len {
+    lease v: f32 = src[i];
+    acc0 = acc0 + v * v;
+    i += 1;
+  }
+  return (acc0 + acc1) + (acc2 + acc3);
+}
+
+// 5. Direct time-domain FIR convolution: dst[n] = sum_{k=0..ir.len} src[n + k] * ir[k].
+export proc mw_audio_fir_convolve_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  ir: slice<f32>,
+) {
+  if dst.len == 0 || ir.len == 0 {
+    return;
+  }
+  if src.len < dst.len {
+    return;
+  }
+  if src.len - dst.len < ir.len - 1 {
+    return;
+  }
+
+  lease i: u64 = 0;
+  while i < dst.len {
+    lease acc0: f32 = 0.0;
+    lease acc1: f32 = 0.0;
+    lease k: u64 = 0;
+    lease idx: u64 = i;
+    if ir.len >= 4 && src.len >= 4 {
+      lease ir_lim4: u64 = ir.len - 4;
+      lease src_lim4: u64 = src.len - 4;
+      while k <= ir_lim4 && idx <= src_lim4 {
+        acc0 = acc0 + src[idx] * ir[k];
+        acc1 = acc1 + src[idx + 1] * ir[k + 1];
+        acc0 = acc0 + src[idx + 2] * ir[k + 2];
+        acc1 = acc1 + src[idx + 3] * ir[k + 3];
+        k += 4;
+        idx += 4;
+      }
+    }
+    while k < ir.len && idx < src.len {
+      acc0 = acc0 + src[idx] * ir[k];
+      k += 1;
+      idx += 1;
+    }
+    dst[i] = acc0 + acc1;
+    i += 1;
+  }
+  return;
+}

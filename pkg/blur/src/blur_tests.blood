@@ -1,0 +1,172 @@
+namespace mallow_blur
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+priv fn make_img(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let m = ((i * 53 + 17) % 101).to_f32() / 101.0f32
+        v.push(m)
+        i += 1
+    }
+    v
+}
+
+priv fn make_weights(radius: u64) -> Vec<f32> {
+    let w: Vec<f32> = Vec.with_capacity(radius + 1)
+    let sum: f32 = 0.0f32
+    let j: u64 = 0
+    while j <= radius {
+        let val = 1.0f32 / (1.0f32 + (j * j).to_f32() * 0.25f32)
+        w.push(val)
+        sum = sum + (if j == 0 { val } else { val * 2.0f32 })
+        j += 1
+    }
+    let k: u64 = 0
+    while k <= radius {
+        w[k] = w[k] / sum
+        k += 1
+    }
+    w
+}
+
+priv fn assert_exact_vec(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    let i: u64 = 0
+    while i < a.len() {
+        assert std.f32.to_bits(a[i]) == std.f32.to_bits(b[i])
+        i += 1
+    }
+}
+
+priv fn assert_close_vec(a: [f32], b: [f32], tol: f32) {
+    assert a.len() == b.len()
+    let i: u64 = 0
+    while i < a.len() {
+        assert abs_f32(a[i] - b[i]) <= tol
+        i += 1
+    }
+}
+
+priv fn run_h(mut dst: [f32], src: [f32], w: [f32], lo: u64, hi: u64, r: u64) needs { BlurRgba } {
+    BlurRgba.blur_h_mid(mut dst, src, w, lo, hi, r)
+}
+
+priv fn run_h_fma(mut dst: [f32], src: [f32], w: [f32], lo: u64, hi: u64, r: u64) needs { BlurRgba } {
+    BlurRgba.blur_h_mid_fma(mut dst, src, w, lo, hi, r)
+}
+
+priv fn run_v(mut dst: [f32], src: [f32], w: [f32], rf: u64, y: u64, x0: u64, x1: u64, r: u64) needs { BlurRgba } {
+    BlurRgba.blur_v_mid(mut dst, src, w, rf, y, x0, x1, r)
+}
+
+priv fn run_v_fma(mut dst: [f32], src: [f32], w: [f32], rf: u64, y: u64, x0: u64, x1: u64, r: u64) needs { BlurRgba } {
+    BlurRgba.blur_v_mid_fma(mut dst, src, w, rf, y, x0, x1, r)
+}
+
+test "Horizontal blur (exact 0-ULP and FMA) agrees across Scalar, Base, AVX2, AVX-512, Auto" {
+    let widths: Vec<u64> = [0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 64, 65, 129]
+    let radii: Vec<u64> = [0, 1, 4, 12]
+    for r in radii {
+        let w = make_weights(r)
+        for mid_px in widths {
+            let row_px = mid_px + 2 * r
+            let row_floats = row_px * 4
+            let src = make_img(row_floats)
+            let zeros = Vec.with_capacity(row_floats)
+            let k: u64 = 0
+            while k < row_floats { zeros.push(0.0f32); k += 1 }
+
+            let d_sc = zeros.clone()
+            let d_ba = zeros.clone()
+            let d_a2 = zeros.clone()
+            let d_a5 = zeros.clone()
+            let d_au = zeros.clone()
+            provide { BlurRgba.Scalar } { run_h(mut d_sc, src, w, r, r + mid_px, r) }
+            provide { BlurRgba.Base } { run_h(mut d_ba, src, w, r, r + mid_px, r) }
+            provide { BlurRgba.Avx2 } { run_h(mut d_a2, src, w, r, r + mid_px, r) }
+            provide { BlurRgba.Avx512 } { run_h(mut d_a5, src, w, r, r + mid_px, r) }
+            provide { BlurRgba.Auto } { run_h(mut d_au, src, w, r, r + mid_px, r) }
+
+            // Non-FMA kernels are exact 0-ULP bit-for-bit identical!
+            assert_exact_vec(d_ba, d_sc)
+            assert_exact_vec(d_a2, d_sc)
+            assert_exact_vec(d_a5, d_sc)
+            assert_exact_vec(d_au, d_sc)
+
+            let f_ba = zeros.clone()
+            let f_a2 = zeros.clone()
+            let f_a5 = zeros.clone()
+            let f_au = zeros.clone()
+            provide { BlurRgba.Base } { run_h_fma(mut f_ba, src, w, r, r + mid_px, r) }
+            provide { BlurRgba.Avx2 } { run_h_fma(mut f_a2, src, w, r, r + mid_px, r) }
+            provide { BlurRgba.Avx512 } { run_h_fma(mut f_a5, src, w, r, r + mid_px, r) }
+            provide { BlurRgba.Auto } { run_h_fma(mut f_au, src, w, r, r + mid_px, r) }
+
+            assert_exact_vec(f_ba, d_sc)
+            assert_close_vec(f_a2, d_sc, 1e-6f32)
+            assert_close_vec(f_a5, d_sc, 1e-6f32)
+            assert_close_vec(f_au, d_sc, 1e-6f32)
+        }
+    }
+}
+
+test "Vertical blur (exact 0-ULP and FMA) agrees across Scalar, Base, AVX2, AVX-512, Auto" {
+    let widths: Vec<u64> = [1, 3, 7, 15, 16, 17, 31, 32, 33, 65]
+    let radii: Vec<u64> = [0, 1, 4]
+    for r in radii {
+        let w = make_weights(r)
+        let h = 2 * r + 3
+        for px_w in widths {
+            let rf = px_w * 4
+            let total = h * rf
+            let src = make_img(total)
+            let zeros = Vec.with_capacity(total)
+            let k: u64 = 0
+            while k < total { zeros.push(0.0f32); k += 1 }
+
+            let y = r + 1
+            let d_sc = zeros.clone()
+            let d_ba = zeros.clone()
+            let d_a2 = zeros.clone()
+            let d_a5 = zeros.clone()
+            let d_au = zeros.clone()
+            provide { BlurRgba.Scalar } { run_v(mut d_sc, src, w, rf, y, 0, px_w, r) }
+            provide { BlurRgba.Base } { run_v(mut d_ba, src, w, rf, y, 0, px_w, r) }
+            provide { BlurRgba.Avx2 } { run_v(mut d_a2, src, w, rf, y, 0, px_w, r) }
+            provide { BlurRgba.Avx512 } { run_v(mut d_a5, src, w, rf, y, 0, px_w, r) }
+            provide { BlurRgba.Auto } { run_v(mut d_au, src, w, rf, y, 0, px_w, r) }
+
+            assert_exact_vec(d_ba, d_sc)
+            assert_exact_vec(d_a2, d_sc)
+            assert_exact_vec(d_a5, d_sc)
+            assert_exact_vec(d_au, d_sc)
+
+            let f_ba = zeros.clone()
+            let f_a2 = zeros.clone()
+            let f_a5 = zeros.clone()
+            let f_au = zeros.clone()
+            provide { BlurRgba.Base } { run_v_fma(mut f_ba, src, w, rf, y, 0, px_w, r) }
+            provide { BlurRgba.Avx2 } { run_v_fma(mut f_a2, src, w, rf, y, 0, px_w, r) }
+            provide { BlurRgba.Avx512 } { run_v_fma(mut f_a5, src, w, rf, y, 0, px_w, r) }
+            provide { BlurRgba.Auto } { run_v_fma(mut f_au, src, w, rf, y, 0, px_w, r) }
+
+            assert_exact_vec(f_ba, d_sc)
+            assert_close_vec(f_a2, d_sc, 1e-6f32)
+            assert_close_vec(f_a5, d_sc, 1e-6f32)
+            assert_close_vec(f_au, d_sc, 1e-6f32)
+        }
+    }
+}
+
+test "BlurRgba tier introspection reports valid tier labels" {
+    let t_scalar = provide { BlurRgba.Scalar } { BlurRgba.active_tier() }
+    let t_auto = provide { BlurRgba.Auto } { BlurRgba.active_tier() }
+    assert t_scalar == TIER_SCALAR
+    assert tier_name(t_scalar) == "scalar"
+    assert t_auto <= TIER_AVX512
+    assert tier_name(t_auto) != "unknown"
+}

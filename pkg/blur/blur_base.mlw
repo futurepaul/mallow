@@ -1,0 +1,152 @@
+// Mallow Stdlib (`pkg/blur` — Scalar AVX1 base tier):
+// Lean-4 MachCheck-verified x86-64 (+AVX scalar only; zero AVX2, zero FMA, zero BMI2, zero AVX-512).
+// Pre-AVX x86-64 CPUs gracefully degrade in vendor/dispatch.c to baseline -march=x86-64 SSE2 C11.
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx);
+
+// Exact (0-ULP non-FMA) horizontal interior separable pass (4 RGBA channels per pixel).
+export proc mw_blur_h_mid_rgba_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  weights: slice<f32>,
+  mid_lo: u64,
+  mid_hi: u64,
+  radius: u64,
+) {
+  if mid_lo >= mid_hi || weights.len < 1 || radius >= weights.len || mid_lo < radius {
+    return;
+  }
+  if mid_hi > 0x10000000 || radius > 0x10000000 {
+    return;
+  }
+
+  lease f_lo: u64 = mid_lo * 4;
+  lease f_hi: u64 = mid_hi * 4;
+  lease r4: u64 = radius * 4;
+
+  if f_lo < r4 || f_hi > dst.len || src.len < r4 {
+    return;
+  }
+  lease src_hi_lim: u64 = src.len - r4;
+  if f_hi > src_hi_lim {
+    return;
+  }
+
+  lease w0: f32 = weights[0];
+  lease i: u64 = f_lo;
+  if f_hi >= 4 && src.len >= 4 {
+    lease lim4: u64 = f_hi - 4;
+    lease src_lim4: u64 = src.len - 4;
+    while i <= lim4 {
+      lease c0: f32 = src[i] * w0;
+      lease c1: f32 = src[i + 1] * w0;
+      lease c2: f32 = src[i + 2] * w0;
+      lease c3: f32 = src[i + 3] * w0;
+
+      lease j: u64 = 1;
+      lease lo_idx: u64 = i;
+      lease hi_idx: u64 = i;
+      while j <= radius {
+        lo_idx -= 4;
+        if lo_idx > src_lim4 {
+          break;
+        }
+        hi_idx += 4;
+        if hi_idx > src_lim4 {
+          break;
+        }
+        lease wj: f32 = weights[j];
+        c0 = c0 + (src[lo_idx] + src[hi_idx]) * wj;
+        c1 = c1 + (src[lo_idx + 1] + src[hi_idx + 1]) * wj;
+        c2 = c2 + (src[lo_idx + 2] + src[hi_idx + 2]) * wj;
+        c3 = c3 + (src[lo_idx + 3] + src[hi_idx + 3]) * wj;
+        j += 1;
+      }
+
+      dst[i] = c0;
+      dst[i + 1] = c1;
+      dst[i + 2] = c2;
+      dst[i + 3] = c3;
+      i += 4;
+    }
+  }
+  return;
+}
+
+// Exact (0-ULP non-FMA) vertical interior separable pass (4 RGBA channels per pixel).
+export proc mw_blur_v_mid_rgba_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  weights: slice<f32>,
+  row_floats: u64,
+  y: u64,
+  x_lo: u64,
+  x_hi: u64,
+  radius: u64,
+) {
+  if x_lo >= x_hi || weights.len < 1 || radius >= weights.len || y < radius {
+    return;
+  }
+  if row_floats == 0 || row_floats > 0x40000000 || x_hi > 0x10000000 || y > 0x10000000 || radius > 0x10000000 {
+    return;
+  }
+
+  lease fx_lo: u64 = x_lo * 4;
+  lease fx_hi: u64 = x_hi * 4;
+  if fx_hi > row_floats {
+    return;
+  }
+
+  lease y_base: u64 = y * row_floats;
+  lease y_hi_base: u64 = (y + radius) * row_floats;
+  lease mid_start: u64 = y_base + fx_lo;
+  lease mid_end: u64 = y_base + fx_hi;
+
+  if mid_start >= mid_end || mid_end > dst.len || mid_end > src.len || y_hi_base > src.len {
+    return;
+  }
+  if src.len - y_hi_base < fx_hi {
+    return;
+  }
+
+  lease w0: f32 = weights[0];
+  lease mid_idx: u64 = mid_start;
+  if mid_end >= 4 && src.len >= 4 {
+    lease lim4: u64 = mid_end - 4;
+    lease src_lim4: u64 = src.len - 4;
+    while mid_idx <= lim4 {
+      lease c0: f32 = src[mid_idx] * w0;
+      lease c1: f32 = src[mid_idx + 1] * w0;
+      lease c2: f32 = src[mid_idx + 2] * w0;
+      lease c3: f32 = src[mid_idx + 3] * w0;
+
+      lease j: u64 = 1;
+      lease ra_idx: u64 = mid_idx;
+      lease rb_idx: u64 = mid_idx;
+      while j <= radius {
+        ra_idx -= row_floats;
+        if ra_idx > src_lim4 {
+          break;
+        }
+        rb_idx += row_floats;
+        if rb_idx > src_lim4 {
+          break;
+        }
+        lease wj: f32 = weights[j];
+        c0 = c0 + (src[ra_idx] + src[rb_idx]) * wj;
+        c1 = c1 + (src[ra_idx + 1] + src[rb_idx + 1]) * wj;
+        c2 = c2 + (src[ra_idx + 2] + src[rb_idx + 2]) * wj;
+        c3 = c3 + (src[ra_idx + 3] + src[rb_idx + 3]) * wj;
+        j += 1;
+      }
+
+      dst[mid_idx] = c0;
+      dst[mid_idx + 1] = c1;
+      dst[mid_idx + 2] = c2;
+      dst[mid_idx + 3] = c3;
+      mid_idx += 4;
+    }
+  }
+  return;
+}

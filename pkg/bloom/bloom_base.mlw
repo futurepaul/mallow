@@ -1,0 +1,272 @@
+// Mallow Stdlib (`pkg/bloom` — Scalar AVX1 base tier):
+// Lean-4 MachCheck-verified x86-64 (+AVX scalar only; zero AVX2, zero FMA, zero BMI2, zero AVX-512).
+// Pre-AVX x86-64 CPUs gracefully degrade in vendor/dispatch.c to baseline -march=x86-64 SSE2 C11.
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx);
+
+// 1. Horizontal 9-tap symmetric binomial B8 filter: [1, 8, 28, 56, 70, 56, 28, 8, 1] / 256.
+export proc mw_bloom_psf_h_b8_row_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  px_lo: u64,
+  px_hi: u64,
+) {
+  if px_lo < 4 || px_hi <= px_lo || px_hi > 268435456 {
+    return;
+  }
+  lease f_lo: u64 = px_lo * 4;
+  lease f_hi: u64 = px_hi * 4;
+  if f_lo < 16 || f_hi <= f_lo || f_hi > dst.len || src.len < 32 {
+    return;
+  }
+  lease src_lim16: u64 = src.len - 16;
+  if f_hi > src_lim16 {
+    return;
+  }
+
+  lease i: u64 = f_lo;
+  lease b: u64 = f_lo - 16;
+  if src.len >= 33 {
+    lease lim_b: u64 = src.len - 33;
+    while i < f_hi && b <= lim_b {
+      lease v: f32 = src[b] + src[b + 32];
+      v = v + (src[b + 4] + src[b + 28]) * 8.0;
+      v = v + (src[b + 8] + src[b + 24]) * 28.0;
+      v = v + (src[b + 12] + src[b + 20]) * 56.0;
+      v = v + src[b + 16] * 70.0;
+      dst[i] = v * 0.00390625;
+      i += 1;
+      b += 1;
+    }
+  }
+  return;
+}
+
+// 2. Vertical 9-tap symmetric binomial B8 filter over interior row y (rows y-4..y+4).
+export proc mw_bloom_psf_v_b8_row_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  row_floats: u64,
+  y: u64,
+) {
+  lease n: u64 = row_floats;
+  lease slen: u64 = src.len;
+  lease dlen: u64 = dst.len;
+  if y < 4 || n == 0 || n > dlen || y > 65536 || n > 65536 {
+    return;
+  }
+
+  lease r0: u64 = (y - 4) * n;
+  lease r1: u64 = r0 + n;
+  lease r2: u64 = r1 + n;
+  lease r3: u64 = r2 + n;
+  lease r4: u64 = r3 + n;
+  lease r5: u64 = r4 + n;
+  lease r6: u64 = r5 + n;
+  lease r7: u64 = r6 + n;
+  lease r8: u64 = r7 + n;
+  if r0 > slen || r1 > slen || r2 > slen || r3 > slen || r4 > slen || r5 > slen || r6 > slen || r7 > slen || r8 > slen {
+    return;
+  }
+
+  lease i: u64 = 0;
+  while i < n && r0 < slen && r1 < slen && r2 < slen && r3 < slen && r4 < slen && r5 < slen && r6 < slen && r7 < slen && r8 < slen {
+    lease v: f32 = src[r0] + src[r8];
+    v = v + (src[r1] + src[r7]) * 8.0;
+    v = v + (src[r2] + src[r6]) * 28.0;
+    v = v + (src[r3] + src[r5]) * 56.0;
+    v = v + src[r4] * 70.0;
+    dst[i] = v * 0.00390625;
+    i += 1;
+    r0 += 1;
+    r1 += 1;
+    r2 += 1;
+    r3 += 1;
+    r4 += 1;
+    r5 += 1;
+    r6 += 1;
+    r7 += 1;
+    r8 += 1;
+  }
+  return;
+}
+
+// 3. Vertical 10-tap symmetric binomial B9 downsample filter: [1, 9, 36, 84, 126, 126, 84, 36, 9, 1] / 512.
+export proc mw_bloom_psf_reduce_v_b9_row_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  row_floats: u64,
+  y_out: u64,
+) {
+  lease n: u64 = row_floats;
+  lease slen: u64 = src.len;
+  lease dlen: u64 = dst.len;
+  if y_out < 2 || n == 0 || n > dlen || y_out > 32768 || n > 65536 {
+    return;
+  }
+
+  lease r0: u64 = (y_out * 2 - 4) * n;
+  lease r1: u64 = r0 + n;
+  lease r2: u64 = r1 + n;
+  lease r3: u64 = r2 + n;
+  lease r4: u64 = r3 + n;
+  lease r5: u64 = r4 + n;
+  lease r6: u64 = r5 + n;
+  lease r7: u64 = r6 + n;
+  lease r8: u64 = r7 + n;
+  lease r9: u64 = r8 + n;
+  if r0 > slen || r1 > slen || r2 > slen || r3 > slen || r4 > slen || r5 > slen || r6 > slen || r7 > slen || r8 > slen || r9 > slen {
+    return;
+  }
+
+  lease i: u64 = 0;
+  while i < n && r0 < slen && r1 < slen && r2 < slen && r3 < slen && r4 < slen && r5 < slen && r6 < slen && r7 < slen && r8 < slen && r9 < slen {
+    lease v: f32 = src[r0] + src[r9];
+    v = v + (src[r1] + src[r8]) * 9.0;
+    v = v + (src[r2] + src[r7]) * 36.0;
+    v = v + (src[r3] + src[r6]) * 84.0;
+    v = v + (src[r4] + src[r5]) * 126.0;
+    dst[i] = v * 0.001953125;
+    i += 1;
+    r0 += 1;
+    r1 += 1;
+    r2 += 1;
+    r3 += 1;
+    r4 += 1;
+    r5 += 1;
+    r6 += 1;
+    r7 += 1;
+    r8 += 1;
+    r9 += 1;
+  }
+  return;
+}
+
+// 4. Dual-Kawase RGBA lerp blend: dst[i] += (src[i] - dst[i]) * k.
+export proc mw_bloom_blend_lerp_rgba_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  k_rgb: f32,
+  k_a: f32,
+) {
+  if dst.len > src.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  if dst.len >= 4 {
+    lease lim4: u64 = dst.len - 4;
+    while i <= lim4 {
+      lease d0: f32 = dst[i];
+      lease d1: f32 = dst[i + 1];
+      lease d2: f32 = dst[i + 2];
+      lease d3: f32 = dst[i + 3];
+      dst[i] = d0 + (src[i] - d0) * k_rgb;
+      dst[i + 1] = d1 + (src[i + 1] - d1) * k_rgb;
+      dst[i + 2] = d2 + (src[i + 2] - d2) * k_rgb;
+      dst[i + 3] = d3 + (src[i + 3] - d3) * k_a;
+      i += 4;
+    }
+  }
+  while i < dst.len {
+    lease k: f32 = k_rgb;
+    if (i & 3) == 3 {
+      k = k_a;
+    }
+    lease cur: f32 = dst[i];
+    dst[i] = cur + (src[i] - cur) * k;
+    i += 1;
+  }
+  return;
+}
+
+// 5. Dual-Kawase interior 13-tap 2x upscale + RGBA lerp blend (scalar per-channel).
+export proc mw_bloom_expand_tap13_row_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  row_floats: u64,
+  y_out: u64,
+  k_rgb: f32,
+  k_a: f32,
+) {
+  if y_out < 4 || row_floats < 20 || row_floats > 65536 || (row_floats & 3) != 0 || dst.len < 32 {
+    return;
+  }
+  lease vy: u64 = y_out >> 1;
+  if vy < 2 || vy > 32768 {
+    return;
+  }
+
+  lease b0: u64 = (vy - 2) * row_floats;
+  lease b1: u64 = (vy - 1) * row_floats;
+  lease b2: u64 = vy * row_floats;
+  lease b3: u64 = (vy + 1) * row_floats;
+  if (y_out & 1) != 0 {
+    b0 = (vy + 2) * row_floats;
+    b1 = (vy + 1) * row_floats;
+    b2 = vy * row_floats;
+    b3 = (vy - 1) * row_floats;
+  }
+  if b0 > src.len || b1 > src.len || b2 > src.len || b3 > src.len {
+    return;
+  }
+
+  lease inv192: f32 = 0.005208333333333333;
+  lease i: u64 = 0;
+  lease d_off: u64 = 16;
+
+  if src.len >= 17 && dst.len >= 5 {
+    lease lim_i: u64 = row_floats - 16;
+    lease lim_s17: u64 = src.len - 17;
+    lease lim_d5: u64 = dst.len - 5;
+    while i < lim_i && b0 <= lim_s17 && b1 <= lim_s17 && b2 <= lim_s17 && b3 <= lim_s17 && d_off <= lim_d5 {
+      lease k: f32 = k_rgb;
+      if (i & 3) == 3 {
+        k = k_a;
+      }
+
+      lease vc: f32 = src[b0 + 8] * 3.0 + src[b1 + 8] * 34.0 + src[b2 + 8] * 38.0 + src[b3 + 8] * 17.0;
+      lease r1m1: f32 = src[b1 + 4];
+      lease r2m1: f32 = src[b2 + 4];
+      lease r3m1: f32 = src[b3 + 4];
+      lease r1p1: f32 = src[b1 + 12];
+      lease r2p1: f32 = src[b2 + 12];
+      lease r3p1: f32 = src[b3 + 12];
+
+      lease v0: f32 = src[b0 + 4] + src[b1];
+      v0 = v0 + src[b2] * 3.0;
+      v0 = v0 + r1m1 * 24.0;
+      v0 = v0 + r2m1 * 34.0;
+      v0 = v0 + (r3m1 + r1p1) * 9.0;
+      v0 = v0 + r2p1 * 17.0;
+      v0 = v0 + r3p1 * 2.0;
+      v0 = (v0 + vc) * inv192;
+
+      lease v1: f32 = src[b0 + 12] + src[b1 + 16];
+      v1 = v1 + src[b2 + 16] * 3.0;
+      v1 = v1 + r1p1 * 24.0;
+      v1 = v1 + r2p1 * 34.0;
+      v1 = v1 + (r3p1 + r1m1) * 9.0;
+      v1 = v1 + r2m1 * 17.0;
+      v1 = v1 + r3m1 * 2.0;
+      v1 = (v1 + vc) * inv192;
+
+      lease cur0: f32 = dst[d_off];
+      dst[d_off] = cur0 + (v0 - cur0) * k;
+      lease cur1: f32 = dst[d_off + 4];
+      dst[d_off + 4] = cur1 + (v1 - cur1) * k;
+
+      b0 += 1;
+      b1 += 1;
+      b2 += 1;
+      b3 += 1;
+      d_off += 1;
+      if (i & 3) == 3 {
+        d_off += 4;
+      }
+      i += 1;
+    }
+  }
+  return;
+}

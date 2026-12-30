@@ -1,0 +1,193 @@
+namespace mallow_audio.AudioDsp
+
+/// Pure-Blood scalar implementation of `mallow_audio.AudioDsp` (runs on ANY OS/arch/Wasm, zero FFI).
+pub layer Scalar: mallow_audio.AudioDsp {
+    fn mix_scaled(mut dst: [f32], src: [f32], gain: f32) {
+        let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+        let i: u64 = 0
+        while i < n {
+            dst[i] = dst[i] + src[i] * gain
+            i += 1
+        }
+    }
+
+    fn mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32) {
+        let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+        if env.len() < n {
+            n = env.len()
+        }
+        let i: u64 = 0
+        while i < n {
+            dst[i] = dst[i] + src[i] * (env[i] * gain)
+            i += 1
+        }
+    }
+
+    fn clip(mut dst: [f32], src: [f32], lo: f32, hi: f32) {
+        let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+        let i: u64 = 0
+        while i < n {
+            let x = src[i]
+            let y = if x > lo { x } else { lo }
+            dst[i] = if y < hi { y } else { hi }
+            i += 1
+        }
+    }
+
+    fn rms_sum_sq(src: [f32]) -> f32 {
+        let acc: f32 = 0.0f32
+        let i: u64 = 0
+        while i < src.len() {
+            let v = src[i]
+            acc = acc + v * v
+            i += 1
+        }
+        acc
+    }
+
+    fn fir_convolve(mut dst: [f32], src: [f32], ir: [f32]) {
+        if dst.len() == 0 || ir.len() == 0 || src.len() < dst.len() {
+            return
+        }
+        if src.len() - dst.len() < ir.len() - 1 {
+            return
+        }
+        let n: u64 = 0
+        while n < dst.len() {
+            let acc: f32 = 0.0f32
+            let k: u64 = 0
+            while k < ir.len() {
+                acc = acc + src[n + k] * ir[k]
+                k += 1
+            }
+            dst[n] = acc
+            n += 1
+        }
+    }
+
+    fn active_tier() -> u32 {
+        mallow_audio.TIER_SCALAR
+    }
+}
+
+/// Runtime CPUID + XGETBV(0) dispatched native implementation (honors `MALLOW_CPU_TIER`).
+pub layer Native: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw } {
+    fn mix_scaled(mut dst: [f32], src: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_scaled_f32(mut dst, src, gain)
+    }
+
+    fn mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_ducked_f32(mut dst, src, env, gain)
+    }
+
+    fn clip(mut dst: [f32], src: [f32], lo: f32, hi: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_clip_f32(mut dst, src, lo, hi)
+    }
+
+    fn rms_sum_sq(src: [f32]) -> f32 {
+        mallow_audio.AudioDspRaw.mw_audio_rms_sum_sq_f32(src)
+    }
+
+    fn fir_convolve(mut dst: [f32], src: [f32], ir: [f32]) {
+        mallow_audio.AudioDspRaw.mw_audio_fir_convolve_f32(mut dst, src, ir)
+    }
+
+    fn active_tier() -> u32 {
+        mallow_audio.AudioDspRaw.mw_audio_active_tier()
+    }
+}
+
+/// Safe checked scalar AVX1 base tier (clamps safely to C11 scalar on pre-AVX CPUs).
+pub layer BaseNative: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw } {
+    fn mix_scaled(mut dst: [f32], src: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_scaled_f32_tier(mut dst, src, gain, mallow_audio.TIER_BASE)
+    }
+
+    fn mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_ducked_f32_tier(mut dst, src, env, gain, mallow_audio.TIER_BASE)
+    }
+
+    fn clip(mut dst: [f32], src: [f32], lo: f32, hi: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_clip_f32_tier(mut dst, src, lo, hi, mallow_audio.TIER_BASE)
+    }
+
+    fn rms_sum_sq(src: [f32]) -> f32 {
+        mallow_audio.AudioDspRaw.mw_audio_rms_sum_sq_f32_tier(src, mallow_audio.TIER_BASE)
+    }
+
+    fn fir_convolve(mut dst: [f32], src: [f32], ir: [f32]) {
+        mallow_audio.AudioDspRaw.mw_audio_fir_convolve_f32_tier(mut dst, src, ir, mallow_audio.TIER_BASE)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_audio.AudioDspRaw.mw_audio_hw_tier()
+        if hw < mallow_audio.TIER_BASE { hw } else { mallow_audio.TIER_BASE }
+    }
+}
+
+/// Safe checked AVX2+FMA3 tier (gracefully degrades if CPU lacks AVX2/FMA/BMI2).
+pub layer Avx2Native: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw } {
+    fn mix_scaled(mut dst: [f32], src: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_scaled_f32_tier(mut dst, src, gain, mallow_audio.TIER_AVX2)
+    }
+
+    fn mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_ducked_f32_tier(mut dst, src, env, gain, mallow_audio.TIER_AVX2)
+    }
+
+    fn clip(mut dst: [f32], src: [f32], lo: f32, hi: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_clip_f32_tier(mut dst, src, lo, hi, mallow_audio.TIER_AVX2)
+    }
+
+    fn rms_sum_sq(src: [f32]) -> f32 {
+        mallow_audio.AudioDspRaw.mw_audio_rms_sum_sq_f32_tier(src, mallow_audio.TIER_AVX2)
+    }
+
+    fn fir_convolve(mut dst: [f32], src: [f32], ir: [f32]) {
+        mallow_audio.AudioDspRaw.mw_audio_fir_convolve_f32_tier(mut dst, src, ir, mallow_audio.TIER_AVX2)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_audio.AudioDspRaw.mw_audio_hw_tier()
+        if hw < mallow_audio.TIER_AVX2 { hw } else { mallow_audio.TIER_AVX2 }
+    }
+}
+
+/// Safe checked AVX-512 tier (gracefully degrades to AVX2/Base/Scalar if CPU lacks AVX-512).
+pub layer Avx512Native: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw } {
+    fn mix_scaled(mut dst: [f32], src: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_scaled_f32_tier(mut dst, src, gain, mallow_audio.TIER_AVX512)
+    }
+
+    fn mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_ducked_f32_tier(mut dst, src, env, gain, mallow_audio.TIER_AVX512)
+    }
+
+    fn clip(mut dst: [f32], src: [f32], lo: f32, hi: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_clip_f32_tier(mut dst, src, lo, hi, mallow_audio.TIER_AVX512)
+    }
+
+    fn rms_sum_sq(src: [f32]) -> f32 {
+        mallow_audio.AudioDspRaw.mw_audio_rms_sum_sq_f32_tier(src, mallow_audio.TIER_AVX512)
+    }
+
+    fn fir_convolve(mut dst: [f32], src: [f32], ir: [f32]) {
+        mallow_audio.AudioDspRaw.mw_audio_fir_convolve_f32_tier(mut dst, src, ir, mallow_audio.TIER_AVX512)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_audio.AudioDspRaw.mw_audio_hw_tier()
+        if hw < mallow_audio.TIER_AVX512 { hw } else { mallow_audio.TIER_AVX512 }
+    }
+}
+
+/// One-line bundle providing runtime-dispatched Mallow kernels (`CPUID` + `XGETBV(0)`).
+pub bundle Auto = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Native }
+
+/// Alias for `Auto`.
+pub bundle Live = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Native }
+
+/// Explicit safe per-tier bundles (never SIGILL; clamp to hardware support).
+pub bundle Base = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.BaseNative }
+pub bundle Avx2 = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Avx2Native }
+pub bundle Avx512 = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Avx512Native }

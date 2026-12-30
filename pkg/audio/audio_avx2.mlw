@@ -1,0 +1,460 @@
+// Mallow Stdlib (`pkg/audio` — AVX2+FMA3 tier):
+// Lean-4 MachCheck-verified x86-64 (+AVX2, +FMA, +BMI2)
+// f32 audio mixing, sidechain ducking, clipping, RMS energy, and FIR convolution kernels.
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx2, +fma, +bmi2);
+
+// 1. Scaled additive bus mix: dst[i] += src[i] * gain.
+// 4x unrolled 32-float (128 B/iter) YMM FMA loop + 8-float YMM + 4-float XMM + scalar tail.
+export proc mw_audio_mix_scaled_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  gain: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if n == 0 || n > dst.len || n > src.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease vgain: v256;
+  lease vd0: v256;
+  lease vd1: v256;
+  lease vd2: v256;
+  lease vd3: v256;
+
+  vbroadcastss vgain, gain;
+
+  if n >= 32 {
+    lease lim32: u64 = n - 32;
+    while i <= lim32 {
+      vmovups vd0, [dst.ptr + i * 4];
+      vmovups vd1, [dst.ptr + i * 4 + 32];
+      vmovups vd2, [dst.ptr + i * 4 + 64];
+      vmovups vd3, [dst.ptr + i * 4 + 96];
+      vfmadd231ps vd0, vgain, [src.ptr + i * 4];
+      vfmadd231ps vd1, vgain, [src.ptr + i * 4 + 32];
+      vfmadd231ps vd2, vgain, [src.ptr + i * 4 + 64];
+      vfmadd231ps vd3, vgain, [src.ptr + i * 4 + 96];
+      vmovups [dst.ptr + i * 4], vd0;
+      vmovups [dst.ptr + i * 4 + 32], vd1;
+      vmovups [dst.ptr + i * 4 + 64], vd2;
+      vmovups [dst.ptr + i * 4 + 96], vd3;
+      i += 32;
+    }
+  }
+
+  if n >= 8 {
+    lease lim8: u64 = n - 8;
+    while i <= lim8 {
+      vmovups vd0, [dst.ptr + i * 4];
+      vfmadd231ps vd0, vgain, [src.ptr + i * 4];
+      vmovups [dst.ptr + i * 4], vd0;
+      i += 8;
+    }
+  }
+
+  if n >= 4 {
+    lease lim4: u64 = n - 4;
+    if i <= lim4 {
+      vmovups xmm (vd0), [dst.ptr + i * 4];
+      vfmadd231ps xmm (vd0), xmm (vgain), [src.ptr + i * 4];
+      vmovups [dst.ptr + i * 4], xmm (vd0);
+      i += 4;
+    }
+  }
+
+  vzeroupper;
+
+  while i < n {
+    dst[i] = dst[i] + src[i] * gain;
+    i += 1;
+  }
+  return;
+}
+
+// 2. Per-sample sidechain-ducked additive bus mix: dst[i] += src[i] * (env[i] * gain).
+// 4x unrolled 32-float (128 B/iter) YMM MUL+FMA loop + 8-float YMM + 4-float XMM + scalar tail.
+export proc mw_audio_mix_ducked_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  env: slice<f32>,
+  gain: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if env.len < n {
+    n = env.len;
+  }
+  if n == 0 || n > dst.len || n > src.len || n > env.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease vgain: v256;
+  lease ve0: v256;
+  lease ve1: v256;
+  lease ve2: v256;
+  lease ve3: v256;
+  lease vd0: v256;
+  lease vd1: v256;
+  lease vd2: v256;
+  lease vd3: v256;
+
+  vbroadcastss vgain, gain;
+
+  if n >= 32 {
+    lease lim32: u64 = n - 32;
+    while i <= lim32 {
+      vmulps ve0, vgain, [env.ptr + i * 4];
+      vmulps ve1, vgain, [env.ptr + i * 4 + 32];
+      vmulps ve2, vgain, [env.ptr + i * 4 + 64];
+      vmulps ve3, vgain, [env.ptr + i * 4 + 96];
+      vmovups vd0, [dst.ptr + i * 4];
+      vmovups vd1, [dst.ptr + i * 4 + 32];
+      vmovups vd2, [dst.ptr + i * 4 + 64];
+      vmovups vd3, [dst.ptr + i * 4 + 96];
+      vfmadd231ps vd0, ve0, [src.ptr + i * 4];
+      vfmadd231ps vd1, ve1, [src.ptr + i * 4 + 32];
+      vfmadd231ps vd2, ve2, [src.ptr + i * 4 + 64];
+      vfmadd231ps vd3, ve3, [src.ptr + i * 4 + 96];
+      vmovups [dst.ptr + i * 4], vd0;
+      vmovups [dst.ptr + i * 4 + 32], vd1;
+      vmovups [dst.ptr + i * 4 + 64], vd2;
+      vmovups [dst.ptr + i * 4 + 96], vd3;
+      i += 32;
+    }
+  }
+
+  if n >= 8 {
+    lease lim8: u64 = n - 8;
+    while i <= lim8 {
+      vmulps ve0, vgain, [env.ptr + i * 4];
+      vmovups vd0, [dst.ptr + i * 4];
+      vfmadd231ps vd0, ve0, [src.ptr + i * 4];
+      vmovups [dst.ptr + i * 4], vd0;
+      i += 8;
+    }
+  }
+
+  if n >= 4 {
+    lease lim4: u64 = n - 4;
+    if i <= lim4 {
+      vmulps xmm (ve0), xmm (vgain), [env.ptr + i * 4];
+      vmovups xmm (vd0), [dst.ptr + i * 4];
+      vfmadd231ps xmm (vd0), xmm (ve0), [src.ptr + i * 4];
+      vmovups [dst.ptr + i * 4], xmm (vd0);
+      i += 4;
+    }
+  }
+
+  vzeroupper;
+
+  while i < n {
+    dst[i] = dst[i] + src[i] * (env[i] * gain);
+    i += 1;
+  }
+  return;
+}
+
+// 3. Single-precision vector clamp: dst[i] = min(max(src[i], lo), hi).
+// Exact IEEE-754 NaN semantics (`src` as first operand of `vmaxps`/`vmaxss`).
+export proc mw_audio_clip_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  lo: f32,
+  hi: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if n == 0 || n > dst.len || n > src.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease v_lo: v256;
+  lease v_hi: v256;
+  lease va0: v256;
+  lease va1: v256;
+  lease va2: v256;
+  lease va3: v256;
+
+  vbroadcastss v_lo, lo;
+  vbroadcastss v_hi, hi;
+
+  if n >= 32 {
+    lease lim32: u64 = n - 32;
+    while i <= lim32 {
+      vmovups va0, [src.ptr + i * 4];
+      vmovups va1, [src.ptr + i * 4 + 32];
+      vmovups va2, [src.ptr + i * 4 + 64];
+      vmovups va3, [src.ptr + i * 4 + 96];
+      vmaxps va0, va0, v_lo;
+      vmaxps va1, va1, v_lo;
+      vmaxps va2, va2, v_lo;
+      vmaxps va3, va3, v_lo;
+      vminps va0, va0, v_hi;
+      vminps va1, va1, v_hi;
+      vminps va2, va2, v_hi;
+      vminps va3, va3, v_hi;
+      vmovups [dst.ptr + i * 4], va0;
+      vmovups [dst.ptr + i * 4 + 32], va1;
+      vmovups [dst.ptr + i * 4 + 64], va2;
+      vmovups [dst.ptr + i * 4 + 96], va3;
+      i += 32;
+    }
+  }
+
+  if n >= 8 {
+    lease lim8: u64 = n - 8;
+    while i <= lim8 {
+      vmovups va0, [src.ptr + i * 4];
+      vmaxps va0, va0, v_lo;
+      vminps va0, va0, v_hi;
+      vmovups [dst.ptr + i * 4], va0;
+      i += 8;
+    }
+  }
+
+  if n >= 4 {
+    lease lim4: u64 = n - 4;
+    if i <= lim4 {
+      vmovups xmm (va0), [src.ptr + i * 4];
+      vmaxps xmm (va0), xmm (va0), xmm (v_lo);
+      vminps xmm (va0), xmm (va0), xmm (v_hi);
+      vmovups [dst.ptr + i * 4], xmm (va0);
+      i += 4;
+    }
+  }
+
+  while i < n {
+    vmovss xmm (va0), [src.ptr + i * 4];
+    vmaxss xmm (va0), xmm (va0), xmm (v_lo);
+    vminss xmm (va0), xmm (va0), xmm (v_hi);
+    vmovss [dst.ptr + i * 4], xmm (va0);
+    i += 1;
+  }
+
+  vzeroupper;
+  return;
+}
+
+// 4. Sum of squares for RMS energy: sum(src[i] * src[i]).
+// 4 independent ymm FMA accumulators (32 floats/iter) + 8-float + 4-float + scalar tail.
+export proc mw_audio_rms_sum_sq_f32_avx2(src: slice<f32>) -> f32 {
+  if src.len == 0 {
+    return 0.0;
+  }
+
+  lease i: u64 = 0;
+  lease total: f32 = 0.0;
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease x0: v256;
+  lease x1: v256;
+  lease x2: v256;
+  lease x3: v256;
+
+  vpxor acc0, acc0, acc0;
+  vpxor acc1, acc1, acc1;
+  vpxor acc2, acc2, acc2;
+  vpxor acc3, acc3, acc3;
+
+  if src.len >= 32 {
+    lease lim32: u64 = src.len - 32;
+    while i <= lim32 {
+      vmovups x0, [src.ptr + i * 4];
+      vmovups x1, [src.ptr + i * 4 + 32];
+      vmovups x2, [src.ptr + i * 4 + 64];
+      vmovups x3, [src.ptr + i * 4 + 96];
+      vfmadd231ps acc0, x0, x0;
+      vfmadd231ps acc1, x1, x1;
+      vfmadd231ps acc2, x2, x2;
+      vfmadd231ps acc3, x3, x3;
+      i += 32;
+    }
+  }
+
+  if src.len >= 8 {
+    lease lim8: u64 = src.len - 8;
+    while i <= lim8 {
+      vmovups x0, [src.ptr + i * 4];
+      vfmadd231ps acc0, x0, x0;
+      i += 8;
+    }
+  }
+
+  vaddps acc0, acc0, acc1;
+  vaddps acc2, acc2, acc3;
+  vaddps acc0, acc0, acc2;
+  vextracti128 xmm (x0), acc0, 1;
+  vaddps xmm (acc0), xmm (acc0), xmm (x0);
+
+  if src.len >= 4 {
+    lease lim4: u64 = src.len - 4;
+    if i <= lim4 {
+      vmovups xmm (x0), [src.ptr + i * 4];
+      vfmadd231ps xmm (acc0), xmm (x0), xmm (x0);
+      i += 4;
+    }
+  }
+
+  vpshufd xmm (x0), xmm (acc0), 0xEE;
+  vaddps xmm (acc0), xmm (acc0), xmm (x0);
+  vpshufd xmm (x0), xmm (acc0), 0x55;
+  vaddss xmm (acc0), xmm (acc0), xmm (x0);
+  vmovd total, xmm (acc0);
+  vzeroupper;
+
+  while i < src.len {
+    lease v: f32 = src[i];
+    total = total + v * v;
+    i += 1;
+  }
+  return total;
+}
+
+// 5. Direct time-domain FIR convolution: dst[n] = sum_{k=0..ir.len} src[n + k] * ir[k].
+// 32 output samples (4 ymm accumulators) with 4x tap unrolling + 8-float + 4-float + scalar tail.
+export proc mw_audio_fir_convolve_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  ir: slice<f32>,
+) {
+  if dst.len == 0 || ir.len == 0 {
+    return;
+  }
+  if src.len < dst.len {
+    return;
+  }
+  if src.len - dst.len < ir.len - 1 {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease t3: v256;
+
+  if dst.len >= 32 && src.len >= 32 {
+    lease dst_lim32: u64 = dst.len - 32;
+    lease src_lim32: u64 = src.len - 32;
+    while i <= dst_lim32 {
+      vpxor acc0, acc0, acc0;
+      vpxor acc1, acc1, acc1;
+      vpxor acc2, acc2, acc2;
+      vpxor acc3, acc3, acc3;
+      lease k: u64 = 0;
+      lease idx: u64 = i;
+      if ir.len >= 4 && src.len >= 35 {
+        lease ir_lim4: u64 = ir.len - 4;
+        lease src_lim35: u64 = src.len - 35;
+        while k <= ir_lim4 && idx <= src_lim35 {
+          vbroadcastss t0, [ir.ptr + k * 4];
+          vbroadcastss t1, [ir.ptr + k * 4 + 4];
+          vbroadcastss t2, [ir.ptr + k * 4 + 8];
+          vbroadcastss t3, [ir.ptr + k * 4 + 12];
+          vfmadd231ps acc0, t0, [src.ptr + idx * 4];
+          vfmadd231ps acc1, t0, [src.ptr + idx * 4 + 32];
+          vfmadd231ps acc2, t0, [src.ptr + idx * 4 + 64];
+          vfmadd231ps acc3, t0, [src.ptr + idx * 4 + 96];
+          vfmadd231ps acc0, t1, [src.ptr + idx * 4 + 4];
+          vfmadd231ps acc1, t1, [src.ptr + idx * 4 + 36];
+          vfmadd231ps acc2, t1, [src.ptr + idx * 4 + 68];
+          vfmadd231ps acc3, t1, [src.ptr + idx * 4 + 100];
+          vfmadd231ps acc0, t2, [src.ptr + idx * 4 + 8];
+          vfmadd231ps acc1, t2, [src.ptr + idx * 4 + 40];
+          vfmadd231ps acc2, t2, [src.ptr + idx * 4 + 72];
+          vfmadd231ps acc3, t2, [src.ptr + idx * 4 + 104];
+          vfmadd231ps acc0, t3, [src.ptr + idx * 4 + 12];
+          vfmadd231ps acc1, t3, [src.ptr + idx * 4 + 44];
+          vfmadd231ps acc2, t3, [src.ptr + idx * 4 + 76];
+          vfmadd231ps acc3, t3, [src.ptr + idx * 4 + 108];
+          k += 4;
+          idx += 4;
+        }
+      }
+      while k < ir.len && idx <= src_lim32 {
+        vbroadcastss t0, [ir.ptr + k * 4];
+        vfmadd231ps acc0, t0, [src.ptr + idx * 4];
+        vfmadd231ps acc1, t0, [src.ptr + idx * 4 + 32];
+        vfmadd231ps acc2, t0, [src.ptr + idx * 4 + 64];
+        vfmadd231ps acc3, t0, [src.ptr + idx * 4 + 96];
+        k += 1;
+        idx += 1;
+      }
+      vmovups [dst.ptr + i * 4], acc0;
+      vmovups [dst.ptr + i * 4 + 32], acc1;
+      vmovups [dst.ptr + i * 4 + 64], acc2;
+      vmovups [dst.ptr + i * 4 + 96], acc3;
+      i += 32;
+    }
+  }
+
+  if dst.len >= 8 && src.len >= 8 {
+    lease dst_lim8: u64 = dst.len - 8;
+    lease src_lim8: u64 = src.len - 8;
+    while i <= dst_lim8 {
+      vpxor acc0, acc0, acc0;
+      lease k: u64 = 0;
+      lease idx: u64 = i;
+      while k < ir.len && idx <= src_lim8 {
+        vbroadcastss t0, [ir.ptr + k * 4];
+        vfmadd231ps acc0, t0, [src.ptr + idx * 4];
+        k += 1;
+        idx += 1;
+      }
+      vmovups [dst.ptr + i * 4], acc0;
+      i += 8;
+    }
+  }
+
+  if dst.len >= 4 && src.len >= 4 {
+    lease dst_lim4: u64 = dst.len - 4;
+    lease src_lim4: u64 = src.len - 4;
+    while i <= dst_lim4 {
+      vpxor xmm (acc0), xmm (acc0), xmm (acc0);
+      lease k: u64 = 0;
+      lease idx: u64 = i;
+      while k < ir.len && idx <= src_lim4 {
+        vbroadcastss xmm (t0), [ir.ptr + k * 4];
+        vfmadd231ps xmm (acc0), xmm (t0), [src.ptr + idx * 4];
+        k += 1;
+        idx += 1;
+      }
+      vmovups [dst.ptr + i * 4], xmm (acc0);
+      i += 4;
+    }
+  }
+
+  vzeroupper;
+
+  while i < dst.len {
+    lease sum: f32 = 0.0;
+    lease k: u64 = 0;
+    lease idx: u64 = i;
+    while k < ir.len && idx < src.len {
+      sum = sum + src[idx] * ir[k];
+      k += 1;
+      idx += 1;
+    }
+    dst[i] = sum;
+    i += 1;
+  }
+  return;
+}

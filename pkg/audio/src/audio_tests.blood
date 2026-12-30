@@ -1,0 +1,171 @@
+namespace mallow_audio
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+priv fn make_wave(n: u64, phase: f32, scale: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let m = ((i * 37 + 13) % 97).to_f32() / 97.0f32
+        v.push((m * 2.0f32 - 1.0f32 + phase) * scale)
+        i += 1
+    }
+    v
+}
+
+priv fn assert_close_vec(a: [f32], b: [f32], tol: f32) {
+    assert a.len() == b.len()
+    let i: u64 = 0
+    while i < a.len() {
+        let d = abs_f32(a[i] - b[i])
+        assert d <= tol
+        i += 1
+    }
+}
+
+priv fn assert_exact_vec(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    let i: u64 = 0
+    while i < a.len() {
+        assert std.f32.to_bits(a[i]) == std.f32.to_bits(b[i])
+        i += 1
+    }
+}
+
+priv fn run_mix_scaled(mut dst: [f32], src: [f32], gain: f32) needs { AudioDsp } {
+    AudioDsp.mix_scaled(mut dst, src, gain)
+}
+
+priv fn run_mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32) needs { AudioDsp } {
+    AudioDsp.mix_ducked(mut dst, src, env, gain)
+}
+
+priv fn run_clip(mut dst: [f32], src: [f32], lo: f32, hi: f32) needs { AudioDsp } {
+    AudioDsp.clip(mut dst, src, lo, hi)
+}
+
+priv fn run_rms_sum_sq(src: [f32]) -> f32 needs { AudioDsp } {
+    AudioDsp.rms_sum_sq(src)
+}
+
+priv fn run_fir(mut dst: [f32], src: [f32], ir: [f32]) needs { AudioDsp } {
+    AudioDsp.fir_convolve(mut dst, src, ir)
+}
+
+test "mix_scaled and mix_ducked agree across Scalar, Base, AVX2, AVX-512, Auto over edge lengths" {
+    let lengths: Vec<u64> = [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257]
+    for n in lengths {
+        let init = make_wave(n, 0.1f32, 0.75f32)
+        let src = make_wave(n, -0.2f32, 0.9f32)
+        let env = make_wave(n, 0.5f32, 0.5f32)
+
+        let d_sc = init.clone()
+        let d_ba = init.clone()
+        let d_a2 = init.clone()
+        let d_a5 = init.clone()
+        let d_au = init.clone()
+        provide { AudioDsp.Scalar } { run_mix_scaled(mut d_sc, src, 0.625f32) }
+        provide { AudioDsp.Base } { run_mix_scaled(mut d_ba, src, 0.625f32) }
+        provide { AudioDsp.Avx2 } { run_mix_scaled(mut d_a2, src, 0.625f32) }
+        provide { AudioDsp.Avx512 } { run_mix_scaled(mut d_a5, src, 0.625f32) }
+        provide { AudioDsp.Auto } { run_mix_scaled(mut d_au, src, 0.625f32) }
+
+        assert_exact_vec(d_ba, d_sc)
+        assert_close_vec(d_a2, d_sc, 1e-6f32)
+        assert_close_vec(d_a5, d_sc, 1e-6f32)
+        assert_close_vec(d_au, d_sc, 1e-6f32)
+
+        let k_sc = init.clone()
+        let k_ba = init.clone()
+        let k_a2 = init.clone()
+        let k_a5 = init.clone()
+        let k_au = init.clone()
+        provide { AudioDsp.Scalar } { run_mix_ducked(mut k_sc, src, env, 0.45f32) }
+        provide { AudioDsp.Base } { run_mix_ducked(mut k_ba, src, env, 0.45f32) }
+        provide { AudioDsp.Avx2 } { run_mix_ducked(mut k_a2, src, env, 0.45f32) }
+        provide { AudioDsp.Avx512 } { run_mix_ducked(mut k_a5, src, env, 0.45f32) }
+        provide { AudioDsp.Auto } { run_mix_ducked(mut k_au, src, env, 0.45f32) }
+
+        assert_exact_vec(k_ba, k_sc)
+        assert_close_vec(k_a2, k_sc, 1e-6f32)
+        assert_close_vec(k_a5, k_sc, 1e-6f32)
+        assert_close_vec(k_au, k_sc, 1e-6f32)
+    }
+}
+
+test "clip agrees bit-for-bit (0 ULP) across Scalar, Base, AVX2, AVX-512, Auto over edge lengths" {
+    let lengths: Vec<u64> = [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257]
+    for n in lengths {
+        let src = make_wave(n, 0.0f32, 2.5f32)
+        let d_sc = make_wave(n, 0.0f32, 0.0f32)
+        let d_ba = d_sc.clone()
+        let d_a2 = d_sc.clone()
+        let d_a5 = d_sc.clone()
+        let d_au = d_sc.clone()
+
+        provide { AudioDsp.Scalar } { run_clip(mut d_sc, src, -0.8f32, 0.8f32) }
+        provide { AudioDsp.Base } { run_clip(mut d_ba, src, -0.8f32, 0.8f32) }
+        provide { AudioDsp.Avx2 } { run_clip(mut d_a2, src, -0.8f32, 0.8f32) }
+        provide { AudioDsp.Avx512 } { run_clip(mut d_a5, src, -0.8f32, 0.8f32) }
+        provide { AudioDsp.Auto } { run_clip(mut d_au, src, -0.8f32, 0.8f32) }
+
+        assert_exact_vec(d_ba, d_sc)
+        assert_exact_vec(d_a2, d_sc)
+        assert_exact_vec(d_a5, d_sc)
+        assert_exact_vec(d_au, d_sc)
+    }
+}
+
+test "rms_sum_sq and fir_convolve agree across all tiers over edge lengths" {
+    let lengths: Vec<u64> = [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257]
+    let ir_lens: Vec<u64> = [1, 3, 4, 5, 17, 33]
+    for n in lengths {
+        let src = make_wave(n, 0.05f32, 0.6f32)
+        let r_sc = provide { AudioDsp.Scalar } { run_rms_sum_sq(src) }
+        let r_ba = provide { AudioDsp.Base } { run_rms_sum_sq(src) }
+        let r_a2 = provide { AudioDsp.Avx2 } { run_rms_sum_sq(src) }
+        let r_a5 = provide { AudioDsp.Avx512 } { run_rms_sum_sq(src) }
+        let r_au = provide { AudioDsp.Auto } { run_rms_sum_sq(src) }
+
+        let tol = 1e-4f32
+        assert abs_f32(r_ba - r_sc) <= tol
+        assert abs_f32(r_a2 - r_sc) <= tol
+        assert abs_f32(r_a5 - r_sc) <= tol
+        assert abs_f32(r_au - r_sc) <= tol
+    }
+
+    for n in lengths {
+        for m in ir_lens {
+            let src_len = if n == 0 { 0 } else { n + m - 1 }
+            let src = make_wave(src_len, 0.0f32, 0.5f32)
+            let ir = make_wave(m, 0.1f32, 0.25f32)
+            let d_sc = make_wave(n, 0.0f32, 0.0f32)
+            let d_ba = d_sc.clone()
+            let d_a2 = d_sc.clone()
+            let d_a5 = d_sc.clone()
+            let d_au = d_sc.clone()
+
+            provide { AudioDsp.Scalar } { run_fir(mut d_sc, src, ir) }
+            provide { AudioDsp.Base } { run_fir(mut d_ba, src, ir) }
+            provide { AudioDsp.Avx2 } { run_fir(mut d_a2, src, ir) }
+            provide { AudioDsp.Avx512 } { run_fir(mut d_a5, src, ir) }
+            provide { AudioDsp.Auto } { run_fir(mut d_au, src, ir) }
+
+            assert_close_vec(d_ba, d_sc, 1e-5f32)
+            assert_close_vec(d_a2, d_sc, 1e-5f32)
+            assert_close_vec(d_a5, d_sc, 1e-5f32)
+            assert_close_vec(d_au, d_sc, 1e-5f32)
+        }
+    }
+}
+
+test "AudioDsp tier introspection reports valid tier labels" {
+    let t_scalar = provide { AudioDsp.Scalar } { AudioDsp.active_tier() }
+    let t_auto = provide { AudioDsp.Auto } { AudioDsp.active_tier() }
+    assert t_scalar == TIER_SCALAR
+    assert tier_name(t_scalar) == "scalar"
+    assert t_auto <= TIER_AVX512
+    assert tier_name(t_auto) != "unknown"
+}

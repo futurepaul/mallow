@@ -1,0 +1,450 @@
+// Mallow Stdlib (`pkg/audio` — AVX-512 tier):
+// Lean-4 MachCheck-verified x86-64 (+AVX2, +FMA, +BMI2, +AVX-512F, +AVX-512BW)
+// f32 audio mixing, sidechain ducking, clipping, RMS energy, and FIR convolution kernels.
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw);
+
+// 1. Scaled additive bus mix: dst[i] += src[i] * gain.
+// 4x unrolled 64-float (256 B/iter) fused-memory AVX-512 FMA loop + 16-float cleanup
+// + k-register prefix_mask16 fault-suppressing tail (zero scalar tail).
+export proc mw_audio_mix_scaled_f32_avx512(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  gain: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if n == 0 || n > dst.len || n > src.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease vgain: v512;
+  lease vd0: v512;
+  lease vd1: v512;
+  lease vd2: v512;
+  lease vd3: v512;
+  lease vs0: v512;
+
+  vbroadcastss vgain, gain;
+
+  if n >= 64 {
+    lease lim64: u64 = n - 64;
+    while i <= lim64 {
+      vmovups vd0, [dst.ptr + i * 4];
+      vmovups vd1, [dst.ptr + i * 4 + 64];
+      vmovups vd2, [dst.ptr + i * 4 + 128];
+      vmovups vd3, [dst.ptr + i * 4 + 192];
+      vfmadd231ps vd0, vgain, [src.ptr + i * 4];
+      vfmadd231ps vd1, vgain, [src.ptr + i * 4 + 64];
+      vfmadd231ps vd2, vgain, [src.ptr + i * 4 + 128];
+      vfmadd231ps vd3, vgain, [src.ptr + i * 4 + 192];
+      vmovups [dst.ptr + i * 4], vd0;
+      vmovups [dst.ptr + i * 4 + 64], vd1;
+      vmovups [dst.ptr + i * 4 + 128], vd2;
+      vmovups [dst.ptr + i * 4 + 192], vd3;
+      i += 64;
+    }
+  }
+
+  if n >= 16 {
+    lease lim16: u64 = n - 16;
+    while i <= lim16 {
+      vmovups vd0, [dst.ptr + i * 4];
+      vfmadd231ps vd0, vgain, [src.ptr + i * 4];
+      vmovups [dst.ptr + i * 4], vd0;
+      i += 16;
+    }
+  }
+
+  if i < n {
+    lease rem: u64 = n - i;
+    if rem < 16 {
+      lease km: mask;
+      prefix_mask16 km, rem;
+      vmovups vd0 {km} {z}, [dst.ptr + i * 4];
+      vmovups vs0 {km} {z}, [src.ptr + i * 4];
+      vfmadd231ps vd0, vgain, vs0;
+      vmovups [dst.ptr + i * 4] {km}, vd0;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// 2. Per-sample sidechain-ducked additive bus mix: dst[i] += src[i] * (env[i] * gain).
+// 4x unrolled 64-float (256 B/iter) fused-memory AVX-512 MUL+FMA loop + 16-float cleanup
+// + k-register prefix_mask16 fault-suppressing tail (zero scalar tail).
+export proc mw_audio_mix_ducked_f32_avx512(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  env: slice<f32>,
+  gain: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if env.len < n {
+    n = env.len;
+  }
+  if n == 0 || n > dst.len || n > src.len || n > env.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease vgain: v512;
+  lease ve0: v512;
+  lease ve1: v512;
+  lease ve2: v512;
+  lease ve3: v512;
+  lease vd0: v512;
+  lease vd1: v512;
+  lease vd2: v512;
+  lease vd3: v512;
+  lease vs0: v512;
+
+  vbroadcastss vgain, gain;
+
+  if n >= 64 {
+    lease lim64: u64 = n - 64;
+    while i <= lim64 {
+      vmulps ve0, vgain, [env.ptr + i * 4];
+      vmulps ve1, vgain, [env.ptr + i * 4 + 64];
+      vmulps ve2, vgain, [env.ptr + i * 4 + 128];
+      vmulps ve3, vgain, [env.ptr + i * 4 + 192];
+      vmovups vd0, [dst.ptr + i * 4];
+      vmovups vd1, [dst.ptr + i * 4 + 64];
+      vmovups vd2, [dst.ptr + i * 4 + 128];
+      vmovups vd3, [dst.ptr + i * 4 + 192];
+      vfmadd231ps vd0, ve0, [src.ptr + i * 4];
+      vfmadd231ps vd1, ve1, [src.ptr + i * 4 + 64];
+      vfmadd231ps vd2, ve2, [src.ptr + i * 4 + 128];
+      vfmadd231ps vd3, ve3, [src.ptr + i * 4 + 192];
+      vmovups [dst.ptr + i * 4], vd0;
+      vmovups [dst.ptr + i * 4 + 64], vd1;
+      vmovups [dst.ptr + i * 4 + 128], vd2;
+      vmovups [dst.ptr + i * 4 + 192], vd3;
+      i += 64;
+    }
+  }
+
+  if n >= 16 {
+    lease lim16: u64 = n - 16;
+    while i <= lim16 {
+      vmulps ve0, vgain, [env.ptr + i * 4];
+      vmovups vd0, [dst.ptr + i * 4];
+      vfmadd231ps vd0, ve0, [src.ptr + i * 4];
+      vmovups [dst.ptr + i * 4], vd0;
+      i += 16;
+    }
+  }
+
+  if i < n {
+    lease rem: u64 = n - i;
+    if rem < 16 {
+      lease km: mask;
+      prefix_mask16 km, rem;
+      vmovups ve0 {km} {z}, [env.ptr + i * 4];
+      vmulps ve0, ve0, vgain;
+      vmovups vd0 {km} {z}, [dst.ptr + i * 4];
+      vmovups vs0 {km} {z}, [src.ptr + i * 4];
+      vfmadd231ps vd0, ve0, vs0;
+      vmovups [dst.ptr + i * 4] {km}, vd0;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// 3. Single-precision vector clamp: dst[i] = min(max(src[i], lo), hi).
+// Keeps `src` as the first operand of `vmaxps` for exact IEEE-754 NaN semantics (returns `lo` on NaN).
+// 4x unrolled 64-float (256 B/iter) AVX-512 loop + 16-float cleanup + prefix_mask16 tail.
+export proc mw_audio_clip_f32_avx512(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  lo: f32,
+  hi: f32,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if n == 0 || n > dst.len || n > src.len {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease v_lo: v512;
+  lease v_hi: v512;
+  lease va0: v512;
+  lease va1: v512;
+  lease va2: v512;
+  lease va3: v512;
+
+  vbroadcastss v_lo, lo;
+  vbroadcastss v_hi, hi;
+
+  if n >= 64 {
+    lease lim64: u64 = n - 64;
+    while i <= lim64 {
+      vmovups va0, [src.ptr + i * 4];
+      vmovups va1, [src.ptr + i * 4 + 64];
+      vmovups va2, [src.ptr + i * 4 + 128];
+      vmovups va3, [src.ptr + i * 4 + 192];
+      vmaxps va0, va0, v_lo;
+      vmaxps va1, va1, v_lo;
+      vmaxps va2, va2, v_lo;
+      vmaxps va3, va3, v_lo;
+      vminps va0, va0, v_hi;
+      vminps va1, va1, v_hi;
+      vminps va2, va2, v_hi;
+      vminps va3, va3, v_hi;
+      vmovups [dst.ptr + i * 4], va0;
+      vmovups [dst.ptr + i * 4 + 64], va1;
+      vmovups [dst.ptr + i * 4 + 128], va2;
+      vmovups [dst.ptr + i * 4 + 192], va3;
+      i += 64;
+    }
+  }
+
+  if n >= 16 {
+    lease lim16: u64 = n - 16;
+    while i <= lim16 {
+      vmovups va0, [src.ptr + i * 4];
+      vmaxps va0, va0, v_lo;
+      vminps va0, va0, v_hi;
+      vmovups [dst.ptr + i * 4], va0;
+      i += 16;
+    }
+  }
+
+  if i < n {
+    lease rem: u64 = n - i;
+    if rem < 16 {
+      lease km: mask;
+      prefix_mask16 km, rem;
+      vmovups va0 {km} {z}, [src.ptr + i * 4];
+      vmaxps va0, va0, v_lo;
+      vminps va0, va0, v_hi;
+      vmovups [dst.ptr + i * 4] {km}, va0;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// 4. Sum of squares for RMS energy: sum(src[i] * src[i]).
+// 4 independent zmm FMA accumulators (64 floats / 256 B/iter) + 16-float cleanup
+// + zero-masked prefix_mask16 tail + tree horizontal reduction.
+export proc mw_audio_rms_sum_sq_f32_avx512(src: slice<f32>) -> f32 {
+  if src.len == 0 {
+    return 0.0;
+  }
+
+  lease i: u64 = 0;
+  lease total: f32 = 0.0;
+  lease acc0: v512;
+  lease acc1: v512;
+  lease acc2: v512;
+  lease acc3: v512;
+  lease x0: v512;
+  lease x1: v512;
+  lease x2: v512;
+  lease x3: v512;
+
+  vpxord acc0, acc0, acc0;
+  vpxord acc1, acc1, acc1;
+  vpxord acc2, acc2, acc2;
+  vpxord acc3, acc3, acc3;
+
+  if src.len >= 64 {
+    lease lim64: u64 = src.len - 64;
+    while i <= lim64 {
+      vmovups x0, [src.ptr + i * 4];
+      vmovups x1, [src.ptr + i * 4 + 64];
+      vmovups x2, [src.ptr + i * 4 + 128];
+      vmovups x3, [src.ptr + i * 4 + 192];
+      vfmadd231ps acc0, x0, x0;
+      vfmadd231ps acc1, x1, x1;
+      vfmadd231ps acc2, x2, x2;
+      vfmadd231ps acc3, x3, x3;
+      i += 64;
+    }
+  }
+
+  if src.len >= 16 {
+    lease lim16: u64 = src.len - 16;
+    while i <= lim16 {
+      vmovups x0, [src.ptr + i * 4];
+      vfmadd231ps acc0, x0, x0;
+      i += 16;
+    }
+  }
+
+  if i < src.len {
+    lease rem: u64 = src.len - i;
+    if rem < 16 {
+      lease km: mask;
+      prefix_mask16 km, rem;
+      vmovups x0 {km} {z}, [src.ptr + i * 4];
+      vfmadd231ps acc0, x0, x0;
+    }
+  }
+
+  vaddps acc0, acc0, acc1;
+  vaddps acc2, acc2, acc3;
+  vaddps acc0, acc0, acc2;
+  vextracti64x4 ymm(x0), acc0, 1;
+  vaddps ymm(acc0), ymm(acc0), ymm(x0);
+  vextracti128 xmm(x0), ymm(acc0), 1;
+  vaddps xmm(acc0), xmm(acc0), xmm(x0);
+  vpshufd xmm(x0), xmm(acc0), 0xEE;
+  vaddps xmm(acc0), xmm(acc0), xmm(x0);
+  vpshufd xmm(x0), xmm(acc0), 0x55;
+  vaddss xmm(acc0), xmm(acc0), xmm(x0);
+  vmovd total, xmm(acc0);
+  vzeroupper;
+  return total;
+}
+
+// 5. Direct time-domain FIR convolution: dst[n] = sum_{k=0..ir.len} src[n + k] * ir[k].
+// Processes 64 output samples (4 zmm accumulators) per IR tap with 4x tap unrolling,
+// vbroadcastss + fused-memory vfmadd231ps, 16-float cleanup, and prefix_mask16 tail.
+export proc mw_audio_fir_convolve_f32_avx512(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  ir: slice<f32>,
+) {
+  if dst.len == 0 || ir.len == 0 {
+    return;
+  }
+  if src.len < dst.len {
+    return;
+  }
+  if src.len - dst.len < ir.len - 1 {
+    return;
+  }
+
+  lease i: u64 = 0;
+  lease acc0: v512;
+  lease acc1: v512;
+  lease acc2: v512;
+  lease acc3: v512;
+  lease t0: v512;
+  lease t1: v512;
+  lease t2: v512;
+  lease t3: v512;
+  lease x0: v512;
+
+  if dst.len >= 64 && src.len >= 64 {
+    lease dst_lim64: u64 = dst.len - 64;
+    lease src_lim64: u64 = src.len - 64;
+    while i <= dst_lim64 {
+      vpxord acc0, acc0, acc0;
+      vpxord acc1, acc1, acc1;
+      vpxord acc2, acc2, acc2;
+      vpxord acc3, acc3, acc3;
+      lease k: u64 = 0;
+      lease idx: u64 = i;
+      if ir.len >= 4 && src.len >= 67 {
+        lease ir_lim4: u64 = ir.len - 4;
+        lease src_lim67: u64 = src.len - 67;
+        while k <= ir_lim4 && idx <= src_lim67 {
+          vbroadcastss t0, [ir.ptr + k * 4];
+          vbroadcastss t1, [ir.ptr + k * 4 + 4];
+          vbroadcastss t2, [ir.ptr + k * 4 + 8];
+          vbroadcastss t3, [ir.ptr + k * 4 + 12];
+          vfmadd231ps acc0, t0, [src.ptr + idx * 4];
+          vfmadd231ps acc1, t0, [src.ptr + idx * 4 + 64];
+          vfmadd231ps acc2, t0, [src.ptr + idx * 4 + 128];
+          vfmadd231ps acc3, t0, [src.ptr + idx * 4 + 192];
+          vfmadd231ps acc0, t1, [src.ptr + idx * 4 + 4];
+          vfmadd231ps acc1, t1, [src.ptr + idx * 4 + 68];
+          vfmadd231ps acc2, t1, [src.ptr + idx * 4 + 132];
+          vfmadd231ps acc3, t1, [src.ptr + idx * 4 + 196];
+          vfmadd231ps acc0, t2, [src.ptr + idx * 4 + 8];
+          vfmadd231ps acc1, t2, [src.ptr + idx * 4 + 72];
+          vfmadd231ps acc2, t2, [src.ptr + idx * 4 + 136];
+          vfmadd231ps acc3, t2, [src.ptr + idx * 4 + 200];
+          vfmadd231ps acc0, t3, [src.ptr + idx * 4 + 12];
+          vfmadd231ps acc1, t3, [src.ptr + idx * 4 + 76];
+          vfmadd231ps acc2, t3, [src.ptr + idx * 4 + 140];
+          vfmadd231ps acc3, t3, [src.ptr + idx * 4 + 204];
+          k += 4;
+          idx += 4;
+        }
+      }
+      while k < ir.len && idx <= src_lim64 {
+        vbroadcastss t0, [ir.ptr + k * 4];
+        vfmadd231ps acc0, t0, [src.ptr + idx * 4];
+        vfmadd231ps acc1, t0, [src.ptr + idx * 4 + 64];
+        vfmadd231ps acc2, t0, [src.ptr + idx * 4 + 128];
+        vfmadd231ps acc3, t0, [src.ptr + idx * 4 + 192];
+        k += 1;
+        idx += 1;
+      }
+      vmovups [dst.ptr + i * 4], acc0;
+      vmovups [dst.ptr + i * 4 + 64], acc1;
+      vmovups [dst.ptr + i * 4 + 128], acc2;
+      vmovups [dst.ptr + i * 4 + 192], acc3;
+      i += 64;
+    }
+  }
+
+  if dst.len >= 16 && src.len >= 16 {
+    lease dst_lim16: u64 = dst.len - 16;
+    lease src_lim16: u64 = src.len - 16;
+    while i <= dst_lim16 {
+      vpxord acc0, acc0, acc0;
+      lease k: u64 = 0;
+      lease idx: u64 = i;
+      while k < ir.len && idx <= src_lim16 {
+        vbroadcastss t0, [ir.ptr + k * 4];
+        vfmadd231ps acc0, t0, [src.ptr + idx * 4];
+        k += 1;
+        idx += 1;
+      }
+      vmovups [dst.ptr + i * 4], acc0;
+      i += 16;
+    }
+  }
+
+  if i < dst.len {
+    lease rem: u64 = dst.len - i;
+    if rem < 16 {
+      vpxord acc0, acc0, acc0;
+      lease k: u64 = 0;
+      lease idx: u64 = i;
+      while k < ir.len && idx <= src.len {
+        lease avail: u64 = src.len - idx;
+        if rem <= avail && rem < 16 {
+          lease km: mask;
+          prefix_mask16 km, rem;
+          vbroadcastss t0, [ir.ptr + k * 4];
+          vmovups x0 {km} {z}, [src.ptr + idx * 4];
+          vfmadd231ps acc0, t0, x0;
+        }
+        k += 1;
+        idx += 1;
+      }
+      if i < dst.len {
+        lease rem2: u64 = dst.len - i;
+        if rem2 < 16 {
+          lease km2: mask;
+          prefix_mask16 km2, rem2;
+          vmovups [dst.ptr + i * 4] {km2}, acc0;
+        }
+      }
+    }
+  }
+
+  vzeroupper;
+  return;
+}

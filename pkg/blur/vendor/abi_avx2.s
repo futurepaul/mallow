@@ -1,0 +1,28 @@
+
+.section .rodata
+.p2align 3
+.globl __mw_abi_mw_blur_h_mid_rgba_f32_avx2_d4998fd87347a7b5
+.type __mw_abi_mw_blur_h_mid_rgba_f32_avx2_d4998fd87347a7b5, @object
+__mw_abi_mw_blur_h_mid_rgba_f32_avx2_d4998fd87347a7b5:
+  .quad 0xd4998fd87347a7b5
+.size __mw_abi_mw_blur_h_mid_rgba_f32_avx2_d4998fd87347a7b5, 8
+.globl __mw_abi_mw_blur_h_mid_rgba_f32_fma_avx2_93de031bfd55e44a
+.type __mw_abi_mw_blur_h_mid_rgba_f32_fma_avx2_93de031bfd55e44a, @object
+__mw_abi_mw_blur_h_mid_rgba_f32_fma_avx2_93de031bfd55e44a:
+  .quad 0x93de031bfd55e44a
+.size __mw_abi_mw_blur_h_mid_rgba_f32_fma_avx2_93de031bfd55e44a, 8
+.globl __mw_abi_mw_blur_v_mid_rgba_f32_avx2_64cdd4e4bb85cbd5
+.type __mw_abi_mw_blur_v_mid_rgba_f32_avx2_64cdd4e4bb85cbd5, @object
+__mw_abi_mw_blur_v_mid_rgba_f32_avx2_64cdd4e4bb85cbd5:
+  .quad 0x64cdd4e4bb85cbd5
+.size __mw_abi_mw_blur_v_mid_rgba_f32_avx2_64cdd4e4bb85cbd5, 8
+.globl __mw_abi_mw_blur_v_mid_rgba_f32_fma_avx2_5956425e5cb8ff9b
+.type __mw_abi_mw_blur_v_mid_rgba_f32_fma_avx2_5956425e5cb8ff9b, @object
+__mw_abi_mw_blur_v_mid_rgba_f32_fma_avx2_5956425e5cb8ff9b:
+  .quad 0x5956425e5cb8ff9b
+.size __mw_abi_mw_blur_v_mid_rgba_f32_fma_avx2_5956425e5cb8ff9b, 8
+.globl __mw_abi_mod_blur_avx2_f11666dae81f6e6c
+.type __mw_abi_mod_blur_avx2_f11666dae81f6e6c, @object
+__mw_abi_mod_blur_avx2_f11666dae81f6e6c:
+  .quad 0xf11666dae81f6e6c
+.size __mw_abi_mod_blur_avx2_f11666dae81f6e6c, 8

@@ -195,6 +195,9 @@ priv fn is_reserved_layout_name(name: str) -> bool {
 
 /// One frozen field inside a `FrozenLayout`.
 pub struct FrozenField {
+    // Keep the element type at each array depth. Display labels alone lose
+    // the structure of nested arrays and the domain of a typed index.
+    pub elements: Vec<IrType> = []
     pub distinct_name: str = ""
     pub name: str
     pub ty: IrType
@@ -324,7 +327,24 @@ pub struct ModuleIndex {
     pub laws_checked: u32
 }
 
-/// Check if the active target declared a CPU feature (e.g. `"bmi2"` or `"+bmi2"`).
+/// Resolve the scalar at the end of an inline field path, including array
+/// elements. Both legacy "items.tag" and explicit "items[].tag" paths occur.
+pub fn ModuleIndex.field_leaf(idx: ModuleIndex, layout: str, path: str) -> Option<IrType> {
+    let ty = IrType.Layout(layout.clone())
+    for part in path.replace("[]", "").split(".") {
+        let .Layout(owner) = ty else { return .None }
+        let .Some(f) = lookup_layout_field(idx, owner, part) else { return .None }
+        ty = if f.elements.is_empty() { f.ty } else { f.elements[0].clone() }
+    }
+    .Some(ty)
+}
+
+/// Use the declared leaf width even when a store's operand has been widened.
+pub fn ModuleIndex.field_width(idx: ModuleIndex, layout: str, path: str) -> Option<u32> {
+    let .Some(ty) = idx.field_leaf(layout, path) else { return .None }
+    .Some(ir_type_size_align(idx, ty).0)
+}
+
 pub fn ModuleIndex.empty(target: mallow.syntax.TargetArch) -> ModuleIndex {
     ModuleIndex {
         target
@@ -435,6 +455,15 @@ pub fn resolve_ast_type(
     tid: mallow.syntax.TypeId,
     mut diags: Vec<mallow.diag.Diag>
 ) -> IrType {
+    let elements: Vec<IrType> = []
+    resolve_with_elements(m, env, idx, tid, mut diags, mut elements)
+}
+
+// Collect element types innermost first during the same recursive freeze.
+priv fn resolve_with_elements(
+    m: mallow.syntax.Module, env: mallow.syntax.ComptimeEnv, idx: ModuleIndex,
+    tid: mallow.syntax.TypeId, mut diags: Vec<mallow.diag.Diag>, mut elements: Vec<IrType>
+) -> IrType {
     let tn = m.types[tid.idx.to_u64()]
     match tn.kind {
         // The parser permits this ABI representation only on unsafe signatures.
@@ -494,7 +523,8 @@ pub fn resolve_ast_type(
             .Buffer { elem_label: et.display(), elem_size: sa.0, is_mut }
         }
         .Array { elem, len_expr } => {
-            let et = resolve_ast_type(m, env, idx, elem, mut diags)
+            let et = resolve_with_elements(m, env, idx, elem, mut diags, mut elements)
+            elements.push(et.clone())
             let sa = ir_type_size_align(idx, et)
             let has_ptr = ir_type_contains_ptr(idx, et)
             let cnt: u32 = if mallow.syntax.eval_comptime_expr(m, env, len_expr) is .Some(v) {
@@ -718,7 +748,8 @@ pub fn freeze_module(
                 let contains_ptr = false
                 let fields: Vec<FrozenField> = []
                 for f in l.fields {
-                    let fty = resolve_ast_type(m, env, idx, f.ty, mut diags)
+                    let elements: Vec<IrType> = []
+                    let fty = resolve_with_elements(m, env, idx, f.ty, mut diags, mut elements)
                     let sa = ir_type_size_align(idx, fty)
                     let fsize = sa.0
                     let falign = if l.is_packed { 1u32 } else if sa.1 == 0 { 1u32 } else { sa.1 }
@@ -728,6 +759,7 @@ pub fn freeze_module(
                     }
                     offset = align_up_u32(offset, falign)
                     fields.push(FrozenField {
+                        elements
                         distinct_name: distinct_name(m, idx, f.ty)
                         name: f.name.clone()
                         ty: fty

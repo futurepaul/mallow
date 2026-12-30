@@ -1400,8 +1400,8 @@ priv fn arithmetic_operands(
 
 // Save the SSA operands of the destination load for the matching store.
 // Nested expressions and subsequent assignments get their own address.
-@derive(Copy)
 priv struct AssignmentAddress {
+    nested: Option<NestedAddress> = .None
     index: Option<ValId> = .None
     owner: Option<ValId> = .None
     container: Option<ValId> = .None
@@ -1417,6 +1417,258 @@ priv fn address_operand(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut save
 
 pub fn f32_binary(lt: IrType, rt: IrType, op: mallow.syntax.BinOp) -> bool {
     lt is .Prim(.F32) && rt is .Prim(.F32) && op is .Add | .Sub | .Mul
+}
+
+// Keep the address of an inline aggregate rooted in its original capability.
+// Each dynamic dimension is evaluated once, including for compound stores.
+@derive(Copy)
+priv struct ArrayStep {
+    index: ValId
+    stride: u32
+    count: u32
+}
+
+priv struct NestedAddress {
+    base: ValId
+    pool_index: Option<ValId>
+    layout: str
+    field: str
+    ty: IrType
+    tag: str
+    offset: u32
+    steps: Vec<ArrayStep>
+    byte_index: Option<ValId> = .None
+}
+
+priv fn index_constant(mut lo: ProcLowerer, n: u32) -> ValId {
+    let dst = alloc_val(mut lo, "index", .Prim(.U64), false)
+    emit_op(mut lo, .Const { dst, value: n.to_i64(), float_text: "", ty: .Prim(.U64) })
+    dst
+}
+
+priv fn require_index(mut lo: ProcLowerer, index: ValId, count: u32) {
+    if lo.in_unsafe { return }
+    if is_signed_scalar(val_type(lo, index)) {
+        let zero = index_constant(mut lo, 0)
+        let ok = alloc_val(mut lo, "nonnegative", .Prim(.Bool), false)
+        emit_op(mut lo, .BinOp { dst: ok, op: .Ge, lhs: index, rhs: zero })
+        emit_op(mut lo, .CheckAssert { cond: ok, is_static: true })
+    }
+    let limit = index_constant(mut lo, count)
+    let ok = alloc_val(mut lo, "in_bounds", .Prim(.Bool), false)
+    emit_op(mut lo, .BinOp { dst: ok, op: .Lt, lhs: index, rhs: limit })
+    emit_op(mut lo, .CheckAssert { cond: ok, is_static: true })
+}
+
+priv fn nested_address(mut lo: ProcLowerer, eid: mallow.syntax.ExprId) -> Option<NestedAddress> {
+    let path: Vec<mallow.syntax.ExprId> = []
+    let root = eid
+    loop {
+        match lo.module.exprs[root.idx.to_u64()].kind {
+            .Field { base, .. } | .Index { base, .. } => {
+                path.push(root)
+                root = base
+            }
+            .Paren(inner) => root = inner
+            _ => break
+        }
+    }
+    if path.len() < 2 { return .None }
+    let .Ident(name) = lo.module.exprs[root.idx.to_u64()].kind else { return .None }
+    let .Some(base) = lo.locals.get_cloned(name) else { return .None }
+    let root_ty = val_type(lo, base)
+    let pool_index: Option<ValId> = .None
+    let layout = if root_ty is .Pool { layout_name, .. } {
+        if path.len() < 3 { return .None }
+        let first = path[path.len() - 1]
+        let .Index { index, .. } = lo.module.exprs[first.idx.to_u64()].kind else { return .None }
+        path.truncate(path.len() - 1)
+        let v = lower_expr(mut lo, index)
+        check_pool_tag(val_type(lo, v), layout_name, lo.cur_span, mut lo.diags)
+        pool_index = .Some(v)
+        layout_name.clone()
+    } else if root_ty is .Ptr { target_name, is_bare: false, .. } {
+        // Keep ordinary pointer-array accesses in their compact indexed form.
+        if (path.len() == 2 || (path.len() == 3 && lo.module.exprs[path[0].idx.to_u64()].kind is .Field { .. }))
+            && lo.module.exprs[path[path.len() - 2].idx.to_u64()].kind is .Index { .. } {
+            return .None
+        }
+        target_name.clone()
+    } else { return .None }
+    let sp = lo.module.exprs[eid.idx.to_u64()].span
+    if lo.proc_kind is .Gpu {
+        lo.diags.push(mallow.diag.Diag.at("E0366", sp, "layout accesses are unsupported inside gpu proc"))
+        return .None
+    }
+    let ty = IrType.Layout(layout.clone())
+    let elements: Vec<IrType> = []
+    let field = ""
+    let tag = ""
+    let offset: u64 = 0
+    let steps: Vec<ArrayStep> = []
+    while !path.is_empty() {
+        let id = path.pop() ?? break
+        let node = lo.module.exprs[id.idx.to_u64()].clone()
+        if node.kind is .Field { field: part, .. } {
+            let .Layout(owner) = ty else {
+                lo.diags.push(mallow.diag.Diag.at("E0302", node.span, "expected an inline layout before '.$part'"))
+                return .None
+            }
+            let .Some(f) = lookup_layout_field(lo.index, owner, part) else {
+                lo.diags.push(mallow.diag.Diag.at("E0301", node.span, "unknown field '$part' on layout '$owner'"))
+                return .None
+            }
+            if !field.is_empty() { field.push(".") }
+            field.push(part)
+            offset += f.offset.to_u64()
+            tag = f.distinct_name
+            elements = f.elements
+            ty = f.ty
+        } else if node.kind is .Index { index, .. } {
+            let .Array { count, elem_size, .. } = ty else {
+                lo.diags.push(mallow.diag.Diag.at("E0302", node.span, "expected an array at '$layout.$field'"))
+                return .None
+            }
+            if count == 0 || elem_size == 0 || elements.is_empty() {
+                lo.diags.push(mallow.diag.Diag.at("E0341", node.span, "invalid array extent at '$layout.$field'"))
+                return .None
+            }
+            ty = elements.pop() ?? return .None
+            if !reads_runtime_value(lo, index) && mallow.syntax.eval_comptime_expr(lo.module, lo.env, index) is .Some(k) {
+                if k < 0 || k >= count.to_i64() {
+                    lo.diags.push(mallow.diag.Diag.at("E0341", node.span, "array index $k outside [0, $count)"))
+                    return .None
+                }
+                offset += k.to_u64() * elem_size.to_u64()
+            } else {
+                let v = lower_expr(mut lo, index)
+                if !integer_scalar(val_type(lo, v)) {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", node.span, "expected integer array index"))
+                    return .None
+                }
+                require_index(mut lo, v, count)
+                steps.push(ArrayStep { index: v, stride: elem_size, count })
+            }
+            field.push("[]")
+        }
+    }
+    if !(ty is .Prim(_) | .Index { .. } | .Enum { .. }) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot access aggregate '$layout.$field' as scalar"))
+        return .None
+    }
+    let end = offset + ir_type_size_align(lo.index, ty).0.to_u64()
+    for step in steps { end += (step.count - 1).to_u64() * step.stride.to_u64() }
+    if end > (lo.index.resolve_pointee_size(layout) ?? 0).to_u64() {
+        lo.diags.push(mallow.diag.Diag.at("E0341", sp, "field '$layout.$field' exceeds its layout"))
+        return .None
+    }
+    lo.cur_span = sp
+    let addr = NestedAddress { base, pool_index, layout, field, ty, tag, offset: offset.to_u32(), steps }
+    if pool_index.is_none() && lo.target is .X86_64 {
+        // Fixed-region capabilities admit an arbitrary bounded byte index.
+        for step in addr.steps {
+            let i = convert(mut lo, step.index, .Prim(.U64))
+            let term = scale_byte_index(mut lo, i, step.stride)
+            if addr.byte_index is .Some(prev) {
+                let sum = alloc_val(mut lo, "offset", .Prim(.U64), false)
+                emit_op(mut lo, .BinOp { dst: sum, op: .Add, lhs: prev, rhs: term })
+                addr.byte_index = .Some(sum)
+            } else { addr.byte_index = .Some(term) }
+        }
+    } else {
+        // Each leaf needs a separate block. Fail before allocating a tree
+        // larger than the verifier can visit, even for huge source arrays.
+        let leaves: u64 = 1
+        for step in addr.steps {
+            leaves *= step.count.to_u64()
+            if leaves * 2 > mallow.verify.VerifyConfig.default().max_steps.to_u64() {
+                lo.diags.push(mallow.diag.Diag.at("E0204", sp, "array access exceeds the verifier block budget"))
+                return .None
+            }
+        }
+    }
+    .Some(move addr)
+}
+
+// The machine certificate tracks intervals for shifts and additions, but
+// only a stride relation for imul. Use bounded shifts for a fixed region.
+priv fn scale_byte_index(mut lo: ProcLowerer, i: ValId, stride: u32) -> ValId {
+    if stride == 1 { return i }
+    let bits: u32 = 1
+    while bits < 8 && ((stride >> bits) & 1) == 0 { bits += 1 }
+    let high = scale_byte_index(mut lo, i, stride >> bits)
+    let shift = index_constant(mut lo, bits)
+    let scaled = alloc_val(mut lo, "scaled", .Prim(.U64), false)
+    emit_op(mut lo, .BinOp { dst: scaled, op: .Shl, lhs: high, rhs: shift })
+    if (stride & 1) == 0 { return scaled }
+    let sum = alloc_val(mut lo, "scaled", .Prim(.U64), false)
+    emit_op(mut lo, .BinOp { dst: sum, op: .Add, lhs: scaled, rhs: i })
+    sum
+}
+
+priv fn nested_leaf(mut lo: ProcLowerer, a: NestedAddress, store: Option<ValId>, offset: u32) -> ValId {
+    let layout_name = a.layout.clone()
+    let field = a.field.clone()
+    let base = a.base
+    if store is .Some(val) {
+        if a.pool_index is .Some(index) {
+            emit_op(mut lo, .StorePoolField { pool: base, index, layout_name, field, offset, val })
+        } else if a.byte_index is .Some(index) {
+            emit_op(mut lo, .StoreLayoutArr { base, layout_name, field, index, base_offset: offset, elem_size: 1, val })
+        } else {
+            emit_op(mut lo, .StoreLayoutField { base, layout_name, field, offset, val })
+        }
+        return val
+    }
+    let dst = alloc_val(mut lo, field, a.ty, false)
+    if a.pool_index is .Some(index) {
+        emit_op(mut lo, .LoadPoolField { dst, pool: base, index, layout_name, field, offset })
+    } else if a.byte_index is .Some(index) {
+        emit_op(mut lo, .LoadLayoutArr { dst, base, layout_name, field, index, base_offset: offset, elem_size: 1 })
+    } else {
+        emit_op(mut lo, .LoadLayoutField { dst, base, layout_name, field, offset })
+    }
+    dst
+}
+
+// Lean's slice rule accepts one scaled pool index plus a constant displacement.
+// Binary partition of the proven ranges gives exactly sum(i * stride) at
+// each leaf. All leaves retain the original capability and join once.
+priv fn dispatch_index(mut lo: ProcLowerer, a: NestedAddress, store: Option<ValId>,
+    join: BlockId, dim: u64, offset: u32, first: u32, stop: u32) {
+    let step = a.steps[dim]
+    if stop == first + 1 {
+        let disp = offset + first * step.stride
+        if dim + 1 < a.steps.len() {
+            dispatch_index(mut lo, a, store, join, dim + 1, disp, 0, a.steps[dim + 1].count)
+        } else {
+            let v = nested_leaf(mut lo, a, store, disp)
+            jump(mut lo, join, if store.is_some() { [] } else { [v] })
+        }
+        return
+    }
+    let mid = first + (stop - first) / 2
+    let pivot = index_constant(mut lo, mid)
+    let cond = alloc_val(mut lo, "below", .Prim(.Bool), false)
+    emit_op(mut lo, .BinOp { dst: cond, op: .Lt, lhs: step.index, rhs: pivot })
+    let left = new_block(mut lo, "array_lo")
+    let right = new_block(mut lo, "array_hi")
+    emit_edge_args(mut lo, lo.cur_bb, left, .CondTrue(cond), [])
+    emit_edge_args(mut lo, lo.cur_bb, right, .CondFalse(cond), [])
+    lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+    lo.cur_bb = left
+    dispatch_index(mut lo, a, store, join, dim, offset, first, mid)
+    lo.cur_bb = right
+    dispatch_index(mut lo, a, store, join, dim, offset, mid, stop)
+}
+
+priv fn nested_access(mut lo: ProcLowerer, a: NestedAddress, store: Option<ValId>) -> ValId {
+    if a.steps.is_empty() || a.byte_index.is_some() { return nested_leaf(mut lo, a, store, a.offset) }
+    let join = new_block(mut lo, "array_join")
+    let result = if store is .Some(v) { v } else { add_block_param(mut lo, join, a.field, a.ty, false) }
+    dispatch_index(mut lo, a, store, join, 0, a.offset, 0, a.steps[0].count)
+    lo.cur_bb = join
+    result
 }
 
 priv fn lower_assign(
@@ -1457,6 +1709,24 @@ priv fn lower_assign(
     }
 
     let te = lo.module.exprs[target.idx.to_u64()].clone()
+    if address.nested.is_none() && te.kind is .Index { .. } | .Field { .. } {
+        let before = lo.diags.len()
+        address.nested = nested_address(mut lo, target)
+        if lo.diags.len() != before { return }
+    }
+    if address.nested is .Some(a) {
+        if !lo.in_unsafe && val_type(lo, a.base) is .Pool { is_mut: false, .. } | .Ptr { is_mut: false, .. } {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot assign through a read-only handle"))
+            return
+        }
+        if !lo.in_unsafe && a.ty is .Index { pool_layout, .. } && !pool_layout.is_empty() {
+            check_pool_tag(val_type(lo, final_v), pool_layout, sp, mut lo.diags)
+        }
+        check_distinct(a.tag, tag, sp, mut lo.diags)
+        let val = convert(mut lo, final_v, a.ty)
+        let _ = nested_access(mut lo, a, .Some(val))
+        return
+    }
     match te.kind {
         .Ident(name) => {
             if lo.slot_by_name.get_cloned(name) is .Some(sid) {
@@ -1769,6 +2039,16 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
     let e = lo.module.exprs[eid.idx.to_u64()].clone()
     let sp = e.span
     lo.cur_span = sp
+    if e.kind is .Index { .. } | .Field { .. } {
+        let before = lo.diags.len()
+        if nested_address(mut lo, eid) is .Some(a) {
+            let dst = nested_access(mut lo, a, .None)
+            tag_value(mut lo, dst, a.tag)
+            address.nested = .Some(a)
+            return dst
+        }
+        if lo.diags.len() != before { return alloc_val(mut lo, "invalid", .Prim(.U64), false) }
+    }
     match e.kind {
         .IntLit { value, .. } => {
             let dst = alloc_val(mut lo, "c", .Prim(.U64), false)

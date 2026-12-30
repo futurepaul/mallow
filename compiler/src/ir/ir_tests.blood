@@ -1200,3 +1200,27 @@ test "reserve ARM byte and halfword registers and x86 masks, control registers a
     }
     for name in ["b32", "h32", "k8", "cr16", "shift"] { assert !is_reserved_asm_symbol(name) }
 }
+
+test "nested aggregate offsets fold from the root and compound indices evaluate once" {
+    let ir = interp_module("""
+        layout Len { px:i32, pct:i32 }
+        layout S { n:u32, w:Len, m:[Len;4], h:[u32;16] }
+        proc next()->u64 { return 1; }
+        proc f(s:mut pool<S>, p:mut ptr<S>) {
+          s[0].w.px = 7;
+          s[0].m[2].pct = 11;
+          s[0].h[3] = 1;
+          p.w.pct = s[0].m[2].px;
+          s[next()].m[next()].px += 1;
+        }
+        """)
+    let offsets: Vec<u32> = []
+    let calls: u32 = 0
+    for op in ir.procs[1].ops {
+        if op is .Call { callee: "next", .. } { calls += 1 }
+        if calls == 0 && op is .LoadPoolField { offset, .. } | .StorePoolField { offset, .. }
+            | .StoreLayoutField { offset, .. } { offsets.push(offset) }
+    }
+    assert offsets == [4, 32, 56, 28, 8]
+    assert calls == 2
+}

@@ -1,5 +1,45 @@
 namespace mallow.verify
 
+// The shared AST merger handles layouts, enums and procedure declarations.
+// Distinct scalar declarations have no arena references. Collect them along
+// ordinary imports only, respecting the same target paths and cycle guards.
+priv fn import_distinct_types(
+    path: str, target: mallow.syntax.TargetArch, by_path: Map<str, str>,
+    imports: Vec<mallow.syntax.ImportDecl>, mut visited: Set<str>,
+    mut defs: Vec<mallow.syntax.DistinctTypeDef>
+) {
+    for imp in imports {
+        if imp.is_extern { continue }
+        let resolved = import_path(path, imp, target)
+        if !visited.insert(resolved.clone()) { continue }
+        let .Some(src) = by_path.get_view(resolved) else { continue }
+        let parsed = mallow.syntax.parse_source(src)
+        defs.append_move(move parsed.module.distinct_types)
+        import_distinct_types(resolved, target, by_path, parsed.module.imports, mut visited, mut defs)
+    }
+}
+
+/// Compile the entry module with the same discovery and AST merge as build.
+/// Only its exports belong to the generated interface.
+pub fn load_binding_ir(path: str) -> Result<mallow.ir.CompileResult, Vec<str>> needs { std.sys.Fs } {
+    let diags: Vec<mallow.diag.Diag> = []
+    let errs: Vec<str> = []
+    let (loaded, target) = load_workspace_files([path.clone()], .None, mut diags, mut errs)
+    if !errs.is_empty() { return .Err(errs) }
+    let entry = loaded[0]
+    let parsed = mallow.syntax.parse_source(entry.src)
+    let by_path: Map<str, str> = Map.new()
+    for file in loaded { by_path.insert(file.path.clone(), file.src.clone()) }
+    if loaded.len() > 1 {
+        let visited: Set<str> = Set.new()
+        let _ = visited.insert(entry.path.clone())
+        import_distinct_types(entry.path, target, by_path, parsed.module.imports, mut visited, mut parsed.module.distinct_types)
+    }
+    diags = parsed.diags
+    let ir = compile_with_imports(entry.path, target, by_path, move parsed.module, mut diags)
+    .Ok(mallow.ir.CompileResult { ir, diags })
+}
+
 /// Full-width unsigned subtraction with no borrow: limit + offset = length.
 @derive(Copy, Eq)
 pub struct LimitSum {
@@ -717,26 +757,28 @@ pub fn step_op(
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "slice store", mut diags)
             }
         }
-        .LoadPoolField { dst, pool, index, layout_name, .. } => {
+        .LoadPoolField { dst, pool, index, layout_name, field, offset } => {
             if check_mode {
                 if pr.kind is .Gpu {
                     diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` load is not supported in `gpu proc`"))
                 }
                 total_checks += 1
-                check_pool_access(st, pool.idx, index.idx, layout_name, false, span, mut elided_checks, mut diags)
+                check_pool_access(st, pool.idx, index.idx, layout_name, offset,
+                    idx.field_width(layout_name, field) ?? 0, false, span, mut elided_checks, mut diags)
             }
             init_loaded_val(mut st, pr, dst.idx)
             if st.non_uniform.contains(index.idx) || !st.div_origins.is_empty() {
                 let _ = st.non_uniform.insert(dst.idx)
             }
         }
-        .StorePoolField { pool, index, layout_name, field, val, .. } => {
+        .StorePoolField { pool, index, layout_name, field, offset, val } => {
             if check_mode {
                 if pr.kind is .Gpu {
                     diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` store is not supported in `gpu proc`"))
                 }
                 total_checks += 1
-                check_pool_access(st, pool.idx, index.idx, layout_name, true, span, mut elided_checks, mut diags)
+                check_pool_access(st, pool.idx, index.idx, layout_name, offset,
+                    idx.field_width(layout_name, field) ?? 0, true, span, mut elided_checks, mut diags)
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "pool field store", mut diags)
                 check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
             }
@@ -780,7 +822,8 @@ pub fn step_op(
                     if pr.kind is .Gpu {
                         diags.push(mallow.diag.Diag.at("E0366", span, "layout field load '$layout_name.$field' is not supported in `gpu proc`"))
                     }
-                    check_typed_ptr(st, idx, base.idx, layout_name, field, offset, false, span, mut diags)
+                    check_typed_ptr(st, base.idx, layout_name, field, offset,
+                        idx.field_width(layout_name, field) ?? 0, false, span, mut diags)
                 }
                 init_loaded_val(mut st, pr, d)
                 if st.non_uniform.contains(base.idx) || !st.div_origins.is_empty() {
@@ -793,32 +836,36 @@ pub fn step_op(
                 if pr.kind is .Gpu {
                     diags.push(mallow.diag.Diag.at("E0366", span, "layout field store '$layout_name.$field' is not supported in `gpu proc`"))
                 }
-                check_typed_ptr(st, idx, base.idx, layout_name, field, offset, true, span, mut diags)
+                check_typed_ptr(st, base.idx, layout_name, field, offset,
+                    idx.field_width(layout_name, field) ?? 0, true, span, mut diags)
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "layout field store", mut diags)
                 check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
             }
         }
-        .LoadLayoutArr { dst, base, layout_name, field, index, .. } => {
+        .LoadLayoutArr { dst, base, layout_name, field, index, base_offset, elem_size } => {
             if check_mode {
                 if pr.kind is .Gpu {
                     diags.push(mallow.diag.Diag.at("E0366", span, "layout array load '$layout_name.$field' is not supported in `gpu proc`"))
                 }
                 total_checks += 1
-                check_layout_arr(st, idx, base.idx, layout_name, field, index.idx, false, span, mut elided_checks, mut diags)
+                check_layout_arr(st, idx, base.idx, layout_name, field, index.idx, base_offset, elem_size,
+                    idx.field_width(layout_name, field) ?? 0, false, span, mut elided_checks, mut diags)
             }
             init_loaded_val(mut st, pr, dst.idx)
             if st.non_uniform.contains(index.idx) || st.non_uniform.contains(base.idx) || !st.div_origins.is_empty() {
                 let _ = st.non_uniform.insert(dst.idx)
             }
         }
-        .StoreLayoutArr { base, layout_name, field, index, val, .. } => {
+        .StoreLayoutArr { base, layout_name, field, index, val, base_offset, elem_size } => {
             if check_mode {
                 if pr.kind is .Gpu {
                     diags.push(mallow.diag.Diag.at("E0366", span, "layout array store '$layout_name.$field' is not supported in `gpu proc`"))
                 }
                 total_checks += 1
-                check_layout_arr(st, idx, base.idx, layout_name, field, index.idx, true, span, mut elided_checks, mut diags)
+                check_layout_arr(st, idx, base.idx, layout_name, field, index.idx, base_offset, elem_size,
+                    idx.field_width(layout_name, field) ?? 0, true, span, mut elided_checks, mut diags)
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "layout array store", mut diags)
+                check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
             }
         }
         .SlotLoad { dst, slot } => {
@@ -2242,14 +2289,17 @@ priv fn check_slice_access(
 }
 
 priv fn check_pool_access(
-    st: BlockInv, pool: u32, index: u32, layout_name: str, is_write: bool,
+    st: BlockInv, pool: u32, index: u32, layout_name: str, offset: u32, width: u32, is_write: bool,
     span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
 ) {
     if !PoolTag.allows_pool(st.pool_tags.get_cloned(index) ?? .Untagged, layout_name) {
         diags.push(mallow.diag.Diag.at("E0359", span, "pool index is not validly tagged for `pool<$layout_name>`"))
     }
     match st.caps.get_cloned(pool) ?? .RawPtr {
-        .PoolPtr { obj, layout, is_mut, len_vid, .. } => {
+        .PoolPtr { obj, layout, is_mut, len_vid, elem_size } => {
+            if width == 0 || offset.to_u64() + width.to_u64() > elem_size.to_u64() {
+                diags.push(mallow.diag.Diag.at("E0341", span, "field access exceeds one pool<$layout_name> element"))
+            }
             if layout != layout_name {
                 diags.push(mallow.diag.Diag.at("E0359", span, "pool layout mismatch: expected '$layout_name', got '$layout'"))
             }
@@ -2270,13 +2320,12 @@ priv fn check_pool_access(
 }
 
 priv fn check_typed_ptr(
-    st: BlockInv, idx: mallow.ir.ModuleIndex, base: u32, layout_name: str, field: str,
-    offset: u32, is_write: bool, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>
+    st: BlockInv, base: u32, layout_name: str, field: str,
+    offset: u32, width: u32, is_write: bool, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>
 ) {
-    let fsz: u32 = lookup_field_size_check(idx, layout_name, field)
     match st.caps.get_cloned(base) ?? .RawPtr {
         .TypedPtr { obj, layout, min_bytes, is_mut } => {
-            if layout != layout_name || offset >= min_bytes || offset + fsz > min_bytes {
+            if layout != layout_name || width == 0 || offset.to_u64() + width.to_u64() > min_bytes.to_u64() {
                 diags.push(mallow.diag.Diag.at("E0341", span, "layout field access out of bounds on '$layout_name.$field'"))
             }
             if st.in_flight.is_in_flight(obj) {
@@ -2290,17 +2339,6 @@ priv fn check_typed_ptr(
     }
 }
 
-priv fn lookup_field_size_check(idx: mallow.ir.ModuleIndex, layout_name: str, field: str) -> u32 {
-    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-        for f in idx.layouts[li].fields {
-            if f.name == field {
-                return if f.size == 0 { 1 } else { f.size }
-            }
-        }
-    }
-    1
-}
-
 priv fn check_field_store_pool_tag(
     st: BlockInv,
     idx: mallow.ir.ModuleIndex,
@@ -2310,22 +2348,15 @@ priv fn check_field_store_pool_tag(
     span: mallow.diag.Span,
     mut diags: Vec<mallow.diag.Diag>
 ) {
-    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-        for f in idx.layouts[li].fields {
-            if f.name == field {
-                if f.ty is .Index { pool_layout, .. } && !pool_layout.is_empty() {
-                    let vtag = st.pool_tags.get_cloned(val_vid) ?? .Untagged
-                    if !PoolTag.allows_pool(vtag, pool_layout) {
-                        diags.push(mallow.diag.Diag.with_help(
-                            "E0359",
-                            span,
-                            "pool tag mismatch storing into field '${layout_name}.${field}' (expected `index<... in $pool_layout>`)",
-                            "use explicit `index<$pool_layout>(expr)` if cross-pool conversion is intentional"
-                        ))
-                    }
-                }
-                return
-            }
+    if idx.field_leaf(layout_name, field) is .Some(.Index { pool_layout, .. }) && !pool_layout.is_empty() {
+        let vtag = st.pool_tags.get_cloned(val_vid) ?? .Untagged
+        if !PoolTag.allows_pool(vtag, pool_layout) {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0359",
+                span,
+                "pool tag mismatch storing into field '${layout_name}.${field}' (expected `index<... in $pool_layout>`)",
+                "use explicit `index<$pool_layout>(expr)` if cross-pool conversion is intentional"
+            ))
         }
     }
 }
@@ -2541,10 +2572,11 @@ priv fn check_safe_raw_asm_strict(
 
 priv fn check_layout_arr(
     st: BlockInv, idx: mallow.ir.ModuleIndex, base: u32, layout_name: str, field: str,
-    index: u32, is_write: bool, span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+    index: u32, offset: u32, stride: u32, width: u32,
+    is_write: bool, span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
 ) {
     match st.caps.get_cloned(base) ?? .RawPtr {
-        .TypedPtr { obj, layout, is_mut, .. } => {
+        .TypedPtr { obj, layout, is_mut, min_bytes } => {
             if layout != layout_name {
                 diags.push(mallow.diag.Diag.at("E0341", span, "layout mismatch on array access '$layout_name.$field'"))
             }
@@ -2554,7 +2586,12 @@ priv fn check_layout_arr(
             if is_write && !is_mut {
                 diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only `ptr<$layout_name>` array field"))
             }
-            let cnt = lookup_layout_arr_count(idx, layout_name, field)
+            // Nested projections use a byte index. Every source dimension
+            // has its own static obligation in addition to this extent check.
+            let available = min_bytes.to_i64() - offset.to_i64() - width.to_i64()
+            let cnt = if stride == 0 || width == 0 || available < 0 { 0i64 }
+                else if field.contains("[]") && stride == 1 { available + 1 }
+                else { std.num.min(lookup_layout_arr_count(idx, layout_name, field), available / stride.to_i64() + 1) }
             if cnt > 0 && st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, ZERO_NODE, cnt - 1) {
                 elided += 1
             } else {

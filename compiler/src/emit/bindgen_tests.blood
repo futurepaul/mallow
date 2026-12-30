@@ -485,3 +485,50 @@ test "Round 10 P0-6 w13_f32x86: bindgen --blood fails closed on x86_64 scalar f3
     assert arm_ok.diags.is_empty()
     assert try_emit_blood_bindings(arm_ok.ir, BloodBindgenOpts.default()).is_ok()
 }
+
+priv fn imported_binding_ir(dir: str) -> mallow.ir.IrModule
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/abi.mlw", """
+        target x86_64;
+        type DocId = distinct u32;
+        enum Kind: u32 { Empty = 0, Full = 1 }
+        layout Doc { kind: Kind, id: DocId }
+        export proc classify(n: u64) -> Kind {
+          if n > 0 { return Kind.Full; }
+          return Kind.Empty;
+        }
+        """)?
+    std.sys.write_text("$dir/main.mlw", """
+        target x86_64;
+        import "./abi.mlw";
+        export proc update(docs: mut pool<Doc>, id: DocId) -> Kind {
+          if docs.len > 0 {
+            docs[0].id = id;
+            docs[0].kind = classify(docs.len);
+            return docs[0].kind;
+          }
+          return Kind.Empty;
+        }
+        """)?
+    let .Ok(res) = mallow.verify.load_binding_ir("$dir/main.mlw") else {
+        assert false
+        return mallow.ir.IrModule.empty(.X86_64)
+    }
+    assert res.diags.is_empty()
+    assert mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+    res.ir
+}
+
+test "bindgen --blood resolves imported layouts, enum, distinct scalar and helper" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_blood_import_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ir = imported_binding_ir(tmp.path())?
+        let .Ok(code) = try_emit_blood_bindings(ir, BloodBindgenOpts.default()) else { assert false; return }
+        assert code.contains("pub enum Kind")
+        assert code.contains("pub struct Doc")
+        assert code.contains("pub kind: Kind")
+        assert code.contains("fn update(mut docs: [Doc], id: u32) -> Kind")
+        assert !code.contains("fn classify(")
+    }
+}

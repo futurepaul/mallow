@@ -509,6 +509,7 @@ inductive Insn where
   | shrx (w : Width) (dst src count : Reg)
   | shlx (w : Width) (dst src count : Reg)
   | sarx (w : Width) (dst src count : Reg)
+  | stackZero (bytes : Nat) -- fixed descending qword loop, clobbers R11 and flags
   | adjRsp    (delta : Int) -- managed prologue/epilogue stack alignment padding (`sub rsp, 8` / `add rsp, 8`)
   | callSafe (callee : String) (io : Bool) (args : List CallArgCheck) (tailCall : Bool) (bound : RetBound := .none)
   | ioSubmit  (r : Reg)
@@ -538,7 +539,7 @@ def Insn.stackSafe : Insn → Bool
   | .nop | .assertFact .. | .movImm .. | .movzxMem .. | .movsxMem .. | .loadMem .. | .storeImm ..
   | .aluImm .. | .incDec .. | .setcc .. | .unary64 .. | .rotateCL .. | .cqo .. | .jmp ..
   | .jcc .. | .stackLoad .. | .bswap .. | .aluMem .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis ..
-  | .vecPtest .. | .vecToGpr .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
+  | .vecPtest .. | .vecToGpr .. | .stackZero .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
   | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
 
 abbrev VecBank := Fin 32 → BitVec 512
@@ -561,6 +562,7 @@ structure MachineState where
   slots : Int → Option (BitVec 64) := fun _ => none
   /-- Little-endian scalar stack storage. Initial bytes are arbitrary. The
       checker reserves these ranges disjointly from spills for the whole proc. -/
+  stackInit : Int → Bool := fun _ => false
   stackBytes : Int → UInt8 := fun _ => 0
   entry : RegFile := ⟨fun _ => 0#64⟩
   kregs : MaskBank := fun _ => 0
@@ -687,11 +689,18 @@ def stackWrite (bytes : Int → UInt8) (off : Int) (n : Nat) (v : BitVec 64) : I
     UInt8.ofNat (v.toNat >>> ((k - off).toNat * 8))
   else bytes k
 
+def markBytes (old : Int → Bool) (off : Int) (n : Nat) : Int → Bool :=
+  fun k => decide (off ≤ k ∧ k < off + n) || old k
+
+def MemOp.initialized (m : MemOp) (s : MachineState) : Bool :=
+  (List.range m.width.bytes).all fun i => s.stackInit (m.stackAddr s + i)
+
 /-- Invalidate overlapping qword facts even for an unchecked concrete store. -/
 def MachineState.storeArray (s : MachineState) (m : MemOp) (src : Option Reg) (imm : Int) : MachineState :=
   let off := m.stackAddr s
   let v := match src with | some r => s.regs.get r | none => BitVec.ofInt 64 imm
-  { s with pc := s.pc+1, stackBytes := stackWrite s.stackBytes off m.width.bytes v,
+  { s with pc := s.pc+1, stackInit := markBytes s.stackInit off m.width.bytes,
+           stackBytes := stackWrite s.stackBytes off m.width.bytes v,
            slots := fun k => if k + 8 ≤ off ∨ off + m.width.bytes ≤ k then s.slots k else none }
 
 def VecMem.stack (m : VecMem) : Bool :=
@@ -965,6 +974,7 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
           | none => .fault
           | some v =>
             .next { s with pc := s.pc + 1, regs := s.regs.set r v, slots := keepSlots s.slots sp,
+                           stackInit := fun k => decide (sp ≤ k) && s.stackInit k,
                            mem := { s.mem with spDelta := sp } }
       | .callerStackLoad w dst off =>
           -- Unlike a local spill, this offset is relative to entry RSP + 8.
@@ -974,15 +984,22 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
           | none => .fault
           | some v => .next { s with pc := s.pc + 1, regs := s.regs.write dst w v }
       | .arrLoad w dst m =>
-          if dst == .rsp || !m.inFrame s then .fault else
+          if dst == .rsp || !m.inFrame s || !m.initialized s then .fault else
           let v := stackRead s.stackBytes (m.stackAddr s) m.width
           .next { s with pc := s.pc+1, regs := s.regs.write dst w v }
       | .arrStore m src imm =>
           if !m.inFrame s then .fault else
           .next (s.storeArray m src imm)
+      | .stackZero n =>
+          if s.mem.spDelta + n > 0 then .fault else
+          .next { s with pc := s.pc+1, regs := s.regs.set .r11 0, flags := { zf := true, cf := s.flags.cf },
+                         stackInit := markBytes s.stackInit s.mem.spDelta n,
+                         stackBytes := stackWrite s.stackBytes s.mem.spDelta n 0,
+                         slots := fun k => if k + 8 ≤ s.mem.spDelta ∨ s.mem.spDelta + n ≤ k then s.slots k else none }
       | .adjRsp delta =>
           let sp := s.mem.spDelta + delta
           .next { s with pc := s.pc + 1, slots := keepSlots s.slots (max sp s.mem.spDelta),
+                         stackInit := fun k => decide (max sp s.mem.spDelta ≤ k) && s.stackInit k,
                          mem := { s.mem with spDelta := sp },
                          flags := aluFlags (if delta < 0 then .sub else .add) .w64 (s.regs.get .rsp + BitVec.ofInt 64 s.mem.spDelta)
                            (BitVec.ofNat 64 delta.natAbs) s.flags }

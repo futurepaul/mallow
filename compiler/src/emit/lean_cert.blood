@@ -190,6 +190,7 @@ priv struct CertAbs {
     flags: CertFlagFact
     rdx_sign_ext: Option<mallow.isa.MachWidth>
     sp_delta: i64
+    init_bytes: u32 = 0
     slots: Vec<CertSlot>
     next_val: u32
 }
@@ -436,6 +437,9 @@ pub fn serialize_lean_cert(
         }
     }
 
+    if out.len() > 128 * 1024 * 1024 {
+        return .Err(CertError { message: "certificate text exceeds 128 MiB" })
+    }
     .Ok(LeanCertReport {
         certified_procs
         skipped_unsafe
@@ -876,6 +880,7 @@ priv fn render_proc_cert(
         let inv = cert.invs[pc]
         let sign = if inv.rdx_sign_ext is .Some(w) { w.cert_name() } else { "none" }
         out.push("INV $pc ${inv.sp_delta} ${inv.next_val} $sign ${serialize_flag_fact(inv.flags)}\n")
+        if inv.init_bytes > 0 { out.push("INIT ${inv.init_bytes}\n") }
         out.push("  REGS")
         for r in 0..16 {
             out.push(" ${inv.reg_vals[r]}")
@@ -1231,6 +1236,9 @@ priv fn step_cert_abs(
             if (w is .W64) || ((w is .W32) && get_cert_iv(t, old_s).hi <= 0xFFFF_FFFFu64
                 && get_cert_iv(f, old_d).hi <= 0xFFFF_FFFFu64) {
                 let fresh = st.reg_vals[d]
+                if w is .W64 && st.sext32.contains(old_d) && st.sext32.contains(old_s) {
+                    st.sext32.push(fresh)
+                }
                 cmov_candidates(mut st, fresh, t, old_s, f, old_d)
                 cmov_candidates(mut st, fresh, f, old_d, t, old_s)
             }
@@ -1374,6 +1382,7 @@ priv fn step_cert_abs(
         .StackStore { reg, disp, is_push } => {
             let st = cur
             let r = reg.to_u8().to_u64()
+            if is_push { st.init_bytes = 0 }
             let sp = if is_push { st.sp_delta - 8 } else { st.sp_delta }
             let addr = sp + disp
             let kept: Vec<CertSlot> = []
@@ -1391,6 +1400,7 @@ priv fn step_cert_abs(
             let st = cur
             let r = reg.to_u8().to_u64()
             let addr = st.sp_delta + disp
+            if is_pop { st.init_bytes = 0 }
             let sp = if is_pop { st.sp_delta + 8 } else { st.sp_delta }
             for sl in st.slots {
                 if sl.off == addr {
@@ -1443,8 +1453,15 @@ priv fn step_cert_abs(
             (.Some((pc + 1, st)), .None)
         }
         .StackArrStore { .. } => (.Some((pc + 1, cur)), .None)
+        .StackZero { bytes } => {
+            let st = cur
+            st.init_bytes = bytes
+            write_cert_fresh(mut st, mallow.isa.MachReg.R11.to_u8().to_u64(), CertIv.full(), mallow.verify.Tnum.unknown(), .Scalar, false)
+            (.Some((pc + 1, st)), .None)
+        }
         .AdjRsp { delta } => {
             let st = cur
+            st.init_bytes = 0
             let sp = st.sp_delta + delta
             let hi_sp = if sp >= st.sp_delta { sp } else { st.sp_delta }
             let kept: Vec<CertSlot> = []
@@ -1615,7 +1632,11 @@ priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bo
                     .LtU => add_cert_diff(mut st, lhs, rhs, 1)
                     .LeU => add_cert_diff(mut st, lhs, rhs, 0)
                     .GtU => add_cert_diff(mut st, rhs, lhs, 1)
-                    .GeU => add_cert_diff(mut st, rhs, lhs, 0)
+                    .GeU => {
+                        add_cert_diff(mut st, rhs, lhs, 0)
+                        let iv = get_cert_iv(st, lhs).refine_ge(get_cert_iv(st, rhs).lo)
+                        if iv != CertIv.full() { st.ivs.insert(lhs, iv) }
+                    }
                     .Eq => {
                         add_cert_diff(mut st, lhs, rhs, 0)
                         add_cert_diff(mut st, rhs, lhs, 0)
@@ -2042,6 +2063,7 @@ priv fn join_cert_abs(
         flags
         rdx_sign_ext: if prev.rdx_sign_ext == post.rdx_sign_ext { prev.rdx_sign_ext } else { .None }
         sp_delta: prev.sp_delta
+        init_bytes: std.num.min(prev.init_bytes, post.init_bytes)
         slots
         next_val: next_v
     }
@@ -2049,7 +2071,7 @@ priv fn join_cert_abs(
 
 priv fn cert_subsumed_identity(src: CertAbs, tgt: CertAbs, min_next_val: u32) -> bool {
     if tgt.rdx_sign_ext.is_some() && src.rdx_sign_ext != tgt.rdx_sign_ext { return false }
-    if src.sp_delta != tgt.sp_delta {
+    if src.sp_delta != tgt.sp_delta || src.init_bytes < tgt.init_bytes {
         return false
     }
     let ren = compute_ren(src, tgt, min_next_val)
@@ -2410,6 +2432,7 @@ priv fn serialize_cert_insn(ins: mallow.isa.MachInsn, symbols: Vec<str>) -> Resu
         .StackArrStore { w, base_disp, index, scale, src } => {
             .Ok("storeReg ${w.cert_name()} ${src.name64()} rsp ${index.name64()} $scale $base_disp - ${w.cert_name()}")
         }
+        .StackZero { bytes } => .Ok("stackZero $bytes")
         .AdjRsp { delta } => .Ok("adjRsp $delta")
         .CallSafe { callee, io, args, tail_call } => {
             let kind = if tail_call { "tailSafe" } else { "callSafe" }

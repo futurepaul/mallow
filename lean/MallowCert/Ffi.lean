@@ -93,6 +93,9 @@ private def instructionReason (b : ProcBundle) (a : AbsState) (i : Insn) : Strin
       if op.isScan && !scanNonZero a src then return "bit scan input not proven nonzero"
   | .arrLoad _ _ m | .arrStore m .. =>
     if !checkArray b.cert.arrays a m then return "stack array access has an unproven index bound"
+    if let .arrLoad .. := i then
+      if !checkArray (initializedArrays b.cert.arrays a) a m then return "uninitialized stack array range"
+  | .stackZero .. => return "invalid stack zeroing range or postcondition"
   | .vecLoad aligned m | .vecPtest aligned (some m) =>
     return vec m false aligned
   | .vecStore aligned m =>

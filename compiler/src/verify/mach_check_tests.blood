@@ -45,7 +45,9 @@ test "Lean distinguishes malformed certificate text and embedded NUL from reject
 
 test "Lean bounds certificate size before parsing" {
     provide { MwCert } {
-        let oversized = std.text.repeat(" ", 32 * 1024 * 1024 + 1)
+        let above_old_cap = std.text.repeat(" ", 32 * 1024 * 1024 + 1)
+        assert check_cert_wire_inproc([], above_old_cap) is .ParseError
+        let oversized = std.text.repeat(" ", 128 * 1024 * 1024 + 1)
         assert check_cert_text_inproc(oversized) is .LimitExceeded
         assert check_cert_wire_inproc([], oversized) is .LimitExceeded
         assert check_cert_wire_inproc(oversized, []) is .LimitExceeded
@@ -245,8 +247,8 @@ test "every safe x86 corpus procedure encodes a well-formed live Lean MachInsn s
         // Shared imports (e.g. http_proactor) are counted only once.
         assert checked == 306
         // Folding arithmetic limits removes eight instructions. One loop
-        // needs a separate ABI entry before the back edge.
-        assert instructions == 40620
+        // needs a separate ABI entry. Five prologues clear stack slots.
+        assert instructions == 40625
     }
 }
 
@@ -385,7 +387,7 @@ test "MWC1 checks the certificate, byte framing, instruction operands and module
         // 22-byte prefix, 9-byte table, 16-byte header, 43-byte proc header.
         let opcode: u64 = 90
         let inv = opcode + 2
-        assert wire.len() == inv + 142 + 1
+        assert wire.len() == inv + 146 + 1
         let bad_offsets: Vec<u64> = [6, 14, 47, 51, inv + 12, inv + 13, inv + 78, inv + 118]
         for off in bad_offsets {
             let bad = wire.clone()
@@ -896,7 +898,7 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
                 }
             }
         }
-        assert modules == 29 && procs == 306 && decoded == 40586
+        assert modules == 29 && procs == 306 && decoded == 40591
         // Complete coverage of the remaining
         // instruction families in a reachable, straight-line procedure.
         let c = mallow.ir.compile_to_ir("target x86_64; global data: [u64; 8]; export proc f() {}", .None)
@@ -1207,8 +1209,12 @@ test "T2.4A ZMM alignment, size hints and physical register bounds" {
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
         let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
         assert check_cert_wire_inproc(public_policy_wire(c.ir), cert.cert_wire) is .Rejected
+        for features in ["+avx2", "+avx2,+avx512f"] {
+            let bad = "target x86_64($features); proc f() { vpaddd ymm16, ymm1, ymm2; }"
+            assert has_diag_code(mallow.ir.compile_to_ir(bad, .None).diags, "E0302")
+        }
         for asm in ["vmovdqu32 zmm0, ymmword ptr [s.ptr]", "vpaddd zmm32, zmm1, zmm2",
-            "vpaddd ymm16, ymm1, ymm2", "vmovdqu xmm1, xmm31"] {
+            "vpaddd ymm32, ymm1, ymm2", "vmovdqu xmm1, xmm31"] {
             let bad = "target x86_64(+avx2, +avx512f, +avx512vl); proc f(s:slice<u8>) { $asm; }"
             assert has_diag_code(mallow.ir.compile_to_ir(bad, .None).diags, "E0302")
         }
@@ -1420,4 +1426,43 @@ test "scalar float f64 reports unsupported targets before emission" {
         let c = mallow.ir.compile_to_ir("target $target; export proc dbl(x:f64)->f64 { return x; }", .None)
         assert has_diag_code(c.diags, "E0302")
     }
+}
+
+test "scalar-only workspace exports resolve as local ELF definitions" {
+    provide { std.sys.Host, MwCert } {
+        let rep = check_workspace_sources([
+            WorkspaceSource { path: "app.mlw", src: "target x86_64; import \"lib.mlw\"; export proc entry(x:u64)->u64 { return bump(x); }" },
+            WorkspaceSource { path: "lib.mlw", src: "target x86_64; export proc bump(x:u64)->u64 { return x+1; }" },
+        ], .Some(.X86_64))
+        assert rep.diags.is_empty()
+        let (xm, policy) = workspace_cert_code(rep.modules, 0, .None)?
+        let cert = mallow.emit.serialize_lean_cert(rep.modules[0].ir, xm, .Inproc)?
+        let elf = mallow.emit.emit_x86_elf64(xm)?
+        assert check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+        let tmp = std.r#test.TempDir.with_prefix("mw_scalar_import_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (symbols, _) = inspect_object("${tmp.path()}/unit.o", elf)?
+        let matches = symbols.lines().filter { line => line.ends_with(" bump") }
+        assert matches.len() == 1 && matches[0].contains("LOCAL") && !matches[0].contains("UND")
+    }
+}
+
+test "32 unrolled four-word loads retain a single checked base bound" {
+    let src = """
+        target ptx;
+        gpu proc loads(w:buffer<u32>, out:mut buffer<u32>) workgroup(256) {
+            lease t:u32 = global_id.x;
+            lease b:u32 = t << 7;
+            lease acc:u32 = 0;
+            if u64(b) + 128 <= w.len {
+        """
+    for i in 0..32 { src.push("lease w$i:u32x4 = ld_v4_u32(w,b+${4*i});\n") }
+    for i in 0..32 { src.push("acc += w$i.x;\n") }
+    src.push("} if u64(t) < out.len { out[t] = acc; } }")
+    let good = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+    assert good.diags.is_empty()
+    let report = verify_module(good.ir, VerifyConfig.default())
+    assert report.diags.is_empty() && report.elided_checks == 33
+    let bad = mallow.ir.compile_to_ir(src.replace("+ 128", "+ 127"), .Some(.Ptx))
+    assert mallow.diag.has_code(verify_module(bad.ir, VerifyConfig.default()).diags, "E0341")
 }

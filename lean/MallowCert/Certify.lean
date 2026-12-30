@@ -228,6 +228,7 @@ structure AbsState where
   flags      : FlagFact
   rdxSignExt : Option Width
   spDelta    : Int
+  initBytes  : Nat := 0 -- initialized prefix starting at current RSP
   slots      : List Slot
   nextVal    : ValId
   pending    : List RegionId := []
@@ -371,6 +372,7 @@ structure Satisfies (maxRid : Nat) (globals : List GlobalSpec) (s : MachineState
   flags      : abs.flags.holds s.flags env
   rdxSignExt : RdxSignExtHolds abs.rdxSignExt s.regs
   spDelta    : s.mem.spDelta = abs.spDelta
+  initialized : ∀ k, abs.spDelta ≤ k → k < abs.spDelta + abs.initBytes → s.stackInit k = true
   slots      : SlotsValid maxRid s.mem env s.slots abs.slots
   saved      : ∀ r ∈ Reg.all, env r.toNat = s.entry.get r
 
@@ -532,7 +534,7 @@ def subsumes (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
    tgt.pending.all (fun rid => src.pending.contains rid)) &&
   flagSubsumed src.flags tgt.flags ren &&
   (match tgt.rdxSignExt with | none => true | some w => src.rdxSignExt == some w) &&
-  (src.spDelta == tgt.spDelta) &&
+  (src.spDelta == tgt.spDelta && decide (tgt.initBytes ≤ src.initBytes)) &&
   (slotsSubsumed ren src.slots tgt.slots && Reg.all.all (fun r => applyRen ren r.toNat == r.toNat))
 
 theorem capSubsumed_sound {maxRid m env val srcCap tgtCap ren}
@@ -591,7 +593,7 @@ theorem subsumes_sound {maxRid globals s src tgt ren env}
     Satisfies maxRid globals s tgt (fun v => env (applyRen ren v)) := by
   unfold subsumes at hsub
   simp only [Bool.and_eq_true] at hsub
-  rcases hsub with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hregs, hivs⟩, htns⟩, hdiffs⟩, hsums⟩, hscaled⟩, ⟨hsx, hmasks⟩⟩, hlive, hpending⟩, hfl⟩, hrdx⟩, hsp⟩, hpush⟩
+  rcases hsub with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hregs, hivs⟩, htns⟩, hdiffs⟩, hsums⟩, hscaled⟩, ⟨hsx, hmasks⟩⟩, hlive, hpending⟩, hfl⟩, hrdx⟩, ⟨hsp, hinit⟩⟩, hpush⟩
   rw [List.all_eq_true] at hregs hivs htns hdiffs hsums hscaled hsx hmasks hlive hpending
   refine
     { memWf := hs.memWf
@@ -671,6 +673,10 @@ theorem subsumes_sound {maxRid globals s src tgt ren env}
       spDelta := by
         simp only [beq_iff_eq] at hsp
         rw [← hsp]; exact hs.spDelta
+      initialized := by
+        simp only [beq_iff_eq, decide_eq_true_eq] at hsp hinit
+        intro k lo hi
+        exact hs.initialized k (by omega) (by omega)
       slots := slotsSubsumed_sound hpush.1 hs.slots
       saved := fun r hr => by
         rw [eq_of_beq (List.all_eq_true.mp hpush.2 r hr)]
@@ -1252,7 +1258,7 @@ theorem writeFresh_sound {maxRid globals s abs env dst newVal iv tn cap keepFlag
           | some w =>
               rw [hopt] at h
               cases w <;> simp [RdxSignExtHolds, RegFile.set, hne_rax, hne_rdx] at h ⊢ <;> exact h
-      spDelta := hs.spDelta
+      spDelta := hs.spDelta, initialized := hs.initialized
       slots := SlotsValid_env_upd hpushLt.2 hs.slots
       saved := fun r hr => by
         have hmin := of_decide_eq_true hpushLt.1
@@ -1348,7 +1354,12 @@ def refineCond (abs : AbsState) (cond : Cond) (taken : Bool) : AbsState :=
       | .geS => refineSignedVals abs w rhs lhs false
       | .ltU => { abs with diffs := ⟨lhs, rhs, 1⟩ :: abs.diffs }
       | .leU => { abs with diffs := ⟨lhs, rhs, 0⟩ :: abs.diffs }
-      | .geU => { abs with diffs := ⟨rhs, lhs, 0⟩ :: abs.diffs }
+      | .geU =>
+          -- The fall-through of CMOVB in max(x,k) preserves both the
+          -- relation to k and the lower bound needed by division.
+          { abs with
+            diffs := ⟨rhs, lhs, 0⟩ :: abs.diffs,
+            intervals := (lhs, (abs.getInterval lhs).clampGe (abs.getInterval rhs).lo) :: abs.intervals }
       | .gtU => { abs with diffs := ⟨rhs, lhs, 1⟩ :: abs.diffs }
       | .eq  => { abs with diffs := ⟨lhs, rhs, 0⟩ :: ⟨rhs, lhs, 0⟩ :: abs.diffs }
       | _    => abs
@@ -1540,7 +1551,12 @@ theorem refineCond_sound {maxRid globals s abs env cond taken}
               intro e he; rcases List.mem_cons.mp he with rfl | hm
               · unfold DiffEdge.holds; dsimp only; omega
               · exact hs.diffs e hm
-            exact { hs with diffs := hd, flags := hfl_keep }
+            have bound := Nat.le_trans (BitVec.le_def.mp (hs.getInterval_sound rhs).1) hge
+            refine { hs with diffs := hd, flags := hfl_keep, intervals := ?_ }
+            intro p hp
+            rcases List.mem_cons.mp hp with rfl | old
+            · exact Interval.clampGe_sound (hs.getInterval_sound lhs) bound
+            · exact hs.intervals p old
         | gtU =>
             have hgt := cmpFlags_gtU hread.1 hread.2 heff
             have hd : ∀ e ∈ (⟨rhs, lhs, 1⟩ :: abs.diffs), e.holds env := by
@@ -2162,7 +2178,10 @@ def cmovPost (a : AbsState) (w : Width) (c : Cond) (dst src : Reg) (base : AbsSt
   let n := a.nextVal
   let candidates := cmovCandidates t x n ++ cmovCandidates f y n
   let common := candidates.filter fun e => cmovCheck t w x n e && cmovCheck f w y n e
-  { base with diffs := common ++ base.diffs }
+  let sx := w == .w64 && a.sext32.contains x && a.sext32.contains y
+  { base with
+    diffs := common ++ base.diffs,
+    sext32 := if sx then n :: base.sext32 else base.sext32 }
 
 theorem cmovPost_sound {maxRid globals s a env w c dst src base}
     (hs : Satisfies maxRid globals s a env) :
@@ -2172,7 +2191,20 @@ theorem cmovPost_sound {maxRid globals s a env w c dst src base}
     Satisfies maxRid globals s' base env' →
     Satisfies maxRid globals s' (cmovPost a w c dst src base) env' := by
   intro v s' env' hb
-  refine { hb with diffs := fun e he => ?_ }
+  refine { hb with sext32 := ?sxProof, diffs := fun e he => ?_ }
+  case sxProof =>
+    intro k hk
+    simp only [cmovPost] at hk
+    split at hk
+    · rename_i sx
+      simp only [Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at sx
+      rcases List.mem_cons.mp hk with rfl | old
+      · simp only [env', beq_self_eq_true, ↓reduceIte, v, sx.1.1, writeBits, hs.regVals]
+        split
+        · exact hs.sext32 _ sx.1.2
+        · exact hs.sext32 _ sx.2
+      · exact hb.sext32 _ old
+    · exact hb.sext32 _ hk
   simp only [cmovPost, List.mem_append, List.mem_filter, Bool.and_eq_true] at he
   rcases he with ⟨_, ht, hf⟩ | he
   · cases hc : evalCond c s.flags
@@ -2264,6 +2296,21 @@ theorem checkArray_sound {maxRid globals s a env arrays m}
     have := slots q hq
     omega
 
+def initializedArrays (arrays : List StackArray) (a : AbsState) : List StackArray :=
+  arrays.filter fun ar => decide (ar.base + ar.len ≤ a.spDelta + a.initBytes)
+
+theorem checkArray_initialized {maxRid globals s a env arrays m}
+    (hs : Satisfies maxRid globals s a env)
+    (h : checkArray (initializedArrays arrays a) a m = true) :
+    m.initialized s = true := by
+  obtain ⟨frame, ⟨ar, mem, _, hi⟩, _⟩ := checkArray_sound hs h
+  have endBound := of_decide_eq_true (List.mem_filter.mp mem).2
+  simp only [MemOp.inFrame, decide_eq_true_eq, hs.spDelta] at frame
+  apply List.all_eq_true.mpr
+  intro i hi'
+  have := List.mem_range.mp hi'
+  exact hs.initialized _ (by omega) (by omega)
+
 theorem stackRead_sound (dw mw : Width) (old bytes off) :
     let val := writeBits dw old (stackRead bytes off mw)
     (movzxMemIv dw mw).contains val ∧ (movzxMemTnum dw mw).contains val := by
@@ -2307,7 +2354,7 @@ def Insn.validWidths : Insn → Bool
   | .kmovFromGpr .. => true
   | .setcc .. => false
   | .nop | .unary64 .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrStore ..
-  | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest .. | .gprToVec .. | .adjRsp ..
+  | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest .. | .gprToVec .. | .stackZero .. | .adjRsp ..
   | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret | .unsafeOp => true
 
 /-- Only an exact 64-bit address copy preserves a region. Other address
@@ -2831,7 +2878,7 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             let addr := sp + disp
             if disp < 0 || disp % 8 != 0 || addr + 8 > 0 then false else
             let slots := ⟨addr, abs.regVals r, abs.regCaps r⟩ :: abs.slots.filter (·.off != addr)
-            checkNext (pc+1) { abs with spDelta := sp, slots } fallRen
+            checkNext (pc+1) { abs with spDelta := sp, initBytes := if push then 0 else abs.initBytes, slots } fallRen
         | .stackLoad r disp pop =>
             let addr := abs.spDelta + disp
             let sp := if pop then abs.spDelta + 8 else abs.spDelta
@@ -2841,7 +2888,7 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             | none => false
             | some p =>
               checkNext (pc+1) { abs.copyReg r p.vid p.cap with
-                spDelta := sp, slots := abs.slots.filter (fun q => sp ≤ q.off) } fallRen
+                spDelta := sp, initBytes := if pop then 0 else abs.initBytes, slots := abs.slots.filter (fun q => sp ≤ q.off) } fallRen
         | .callerStackLoad w dst off =>
             let addr : Int := 8 + off.toNat
             if invalidStackLoad dst (addr - abs.spDelta) addr false then false else
@@ -2856,14 +2903,18 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
                   (if w == .w32 then Tnum.u32Any else Tnum.unknown) p.cap.derived true
               checkNext (pc+1) post fallRen
         | .arrLoad w dst m =>
-            dst != .rsp && checkArray cert.arrays abs m &&
+            dst != .rsp && checkArray (initializedArrays cert.arrays abs) abs m &&
             checkNext (pc+1) (abs.writeFresh dst (movzxMemIv w m.width) (movzxMemTnum w m.width)) fallRen
         | .arrStore m src _ =>
             src.all (fun r => abs.regCaps r == .scalar) &&
             checkArray cert.arrays abs m && checkNext (pc+1) abs fallRen
+        | .stackZero n =>
+            decide (0 < n ∧ n ≤ 4096 ∧ n % 8 = 0 ∧ abs.spDelta + n ≤ 0) &&
+            abs.slots.all (fun q => decide (q.off + 8 ≤ abs.spDelta ∨ abs.spDelta + n ≤ q.off)) &&
+            checkNext (pc+1) { abs.writeFresh .r11 Interval.full Tnum.unknown .scalar false with initBytes := n } fallRen
         | .adjRsp delta =>
             let sp := abs.spDelta + delta
-            checkNext (pc+1) { abs with spDelta := sp, flags := .none, slots := abs.slots.filter (fun q => max sp abs.spDelta ≤ q.off) } fallRen
+            checkNext (pc+1) { abs with spDelta := sp, initBytes := 0, flags := .none, slots := abs.slots.filter (fun q => max sp abs.spDelta ≤ q.off) } fallRen
         | .bswap w dst =>
             dst != .rsp && (w == .w32 || w == .w64) &&
               checkNext (pc+1) (abs.writeFresh dst (aluRegIv w)
@@ -4418,6 +4469,11 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
           refine { hs with
             regCaps := fun r0 => CapValid_spDelta (hs.regCaps r0)
             spDelta := rfl
+            initialized := by
+              cases push
+              · exact hs.initialized
+              · simp
+                omega
             slots := ?_ }
           intro p hp
           rcases List.mem_cons.mp hp with rfl | hm
@@ -4445,7 +4501,7 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
             simp only [hf] at hchk
             refine finishNext (env' := env) hchk ?_
             refine { hs with
-              regVals := ?_, regCaps := ?_, rdxSignExt := ?_, spDelta := rfl, slots := ?_ }
+              regVals := ?_, regCaps := ?_, rdxSignExt := ?_, spDelta := rfl, initialized := ?_, slots := ?_ }
             · intro r0
               by_cases he : r0 = r <;> simp [AbsState.copyReg, RegFile.set, he, hs.regVals]
             · intro r0
@@ -4463,6 +4519,11 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
                 cases ho : abs.rdxSignExt with
                 | none => simp [hd, RdxSignExtHolds]
                 | some w0 => rw [ho] at h0; cases w0 <;> simp [hd, RdxSignExtHolds, RegFile.set, hne1, hne2] at h0 ⊢ <;> exact h0
+            · intro k lo hi
+              cases pop
+              · exact Bool.and_eq_true_iff.mpr ⟨decide_eq_true lo, hs.initialized k lo hi⟩
+              · simp at lo hi
+                omega
             · intro q hq
               obtain ⟨hq, hle⟩ := List.mem_filter.mp hq
               simp only [decide_eq_true_eq] at hle
@@ -4499,8 +4560,9 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
         obtain ⟨hc, hn⟩ := Bool.and_eq_true_iff.mp hchk
         obtain ⟨hd, hm⟩ := Bool.and_eq_true_iff.mp hc
         have ok := (checkArray_sound hs hm).1
+        have init := checkArray_initialized hs hm
         simp only [bne_iff_ne] at hd
-        simp only [beq_false_of_ne hd, ok, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+        simp only [beq_false_of_ne hd, ok, init, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
         have pair := stackRead_sound w m.width (s.regs.get dst) s.stackBytes (m.stackAddr s)
         exact finishNext hn (writeFresh_sound (dst := dst) (cap := .scalar) (keepFlags := true)
           (newFlags := s.flags) hwf hs pair.1 pair.2 trivial (fun _ => rfl))
@@ -4510,9 +4572,34 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
         obtain ⟨ok, _, disj⟩ := checkArray_sound hs (Bool.and_eq_true_iff.mp hc).2
         simp only [ok, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
         refine finishNext (env' := env) (post := abs) (s' := s.storeArray m src imm)
-          hn { hs with slots := fun q hq => ?_ }
+          hn { hs with initialized := fun k lo hi => Bool.or_eq_true_iff.mpr (Or.inr (hs.initialized k lo hi)),
+                       slots := fun q hq => ?_ }
         simp only [MachineState.storeArray, disj q hq, ↓reduceIte]
         exact hs.slots q hq
+    | stackZero n =>
+        rw [h_ins] at hchk
+        simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hchk
+        obtain ⟨⟨⟨_, _, _, bound⟩, disj⟩, hn⟩ := hchk
+        have safe : ¬ s.mem.spDelta + n > 0 := by rw [hs.spDelta]; omega
+        simp only [safe, ↓reduceIte]
+        have fresh := writeFresh_sound (dst := .r11) (cap := .scalar) (keepFlags := false)
+          (newFlags := { zf := true, cf := s.flags.cf }) hwf hs
+          (Interval.full_contains 0) (Tnum.unknown_contains 0) trivial (by simp)
+        refine finishNext (post := { abs.writeFresh .r11 Interval.full Tnum.unknown .scalar false with initBytes := n })
+          (s' := { s with
+            pc := s.pc+1, regs := s.regs.set .r11 0, flags := { zf := true, cf := s.flags.cf },
+            stackInit := markBytes s.stackInit s.mem.spDelta n,
+            stackBytes := stackWrite s.stackBytes s.mem.spDelta n 0,
+            slots := fun k => if k + 8 ≤ s.mem.spDelta ∨ s.mem.spDelta + n ≤ k then s.slots k else none })
+          hn { fresh with initialized := ?_, slots := ?_ }
+        · intro k lo hi
+          change abs.spDelta ≤ k at lo
+          change k < abs.spDelta + n at hi
+          simp [markBytes, hs.spDelta, lo, hi]
+        · intro q hq
+          have hd := disj q hq
+          simp only [hs.spDelta, hd, ↓reduceIte]
+          exact fresh.slots q hq
     | adjRsp delta =>
         rw [h_ins] at hchk
         dsimp only at hchk ⊢
@@ -4520,10 +4607,11 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
         let sp := abs.spDelta + delta
         let flags := aluFlags (if delta < 0 then .sub else .add) .w64
           (s.regs.get .rsp + BitVec.ofInt 64 abs.spDelta) (BitVec.ofNat 64 delta.natAbs) s.flags
-        refine finishNext (env' := env) (s' := { s with pc := s.pc+1, flags := flags, slots := keepSlots s.slots (max sp abs.spDelta), mem := { s.mem with spDelta := sp } }) hchk ?_
+        refine finishNext (env' := env) (s' := { s with pc := s.pc+1, flags := flags, slots := keepSlots s.slots (max sp abs.spDelta), stackInit := fun k => decide (max sp abs.spDelta ≤ k) && s.stackInit k, mem := { s.mem with spDelta := sp } }) hchk ?_
         refine { hs with
           regCaps := fun r => CapValid_spDelta (hs.regCaps r)
-          flags := trivial, spDelta := rfl, slots := ?_ }
+          flags := trivial, spDelta := rfl, initialized := by intro k lo hi; simp at lo hi; omega
+          slots := ?_ }
         intro q hq
         obtain ⟨hq, hle⟩ := List.mem_filter.mp hq
         simp only [decide_eq_true_eq] at hle
@@ -4777,7 +4865,7 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
                   exact ⟨hlt', r0, by simp [m', hne_b, hr0], ha0, hnf0, hnw0⟩
                 flags := hs.flags
                 rdxSignExt := hs.rdxSignExt
-                spDelta := hs.spDelta
+                spDelta := hs.spDelta, initialized := hs.initialized
                 slots := setInFlight_preserves_slots hreg hs.slots, saved := hs.saved }
             exact finishNext hsubChk hs'
           · have hlf : abs.liveRegs.contains rid = false := Bool.eq_false_iff.mpr hlive
@@ -4962,6 +5050,7 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
     (hfl : abs0.flags = .none)
     (hrdx : abs0.rdxSignExt = none)
     (hsp : abs0.spDelta = 0)
+    (hinit : abs0.initBytes = 0)
     (hpush : abs0.slots = []) :
     ∃ (s0 : MachineState) (env0 : ValId → BitVec 64),
       s0.pc = 0 ∧ Satisfies maxRid globals s0 abs0 env0 := by
@@ -5097,6 +5186,7 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
     flags := by rw [hfl]; trivial
     rdxSignExt := by rw [hrdx]; trivial
     spDelta := by rw [hsp]
+    initialized := by intro k lo hi; omega
     slots := by simp [SlotsValid, hpush]
     saved := fun _ _ => rfl }⟩
 

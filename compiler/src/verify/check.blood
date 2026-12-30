@@ -597,6 +597,8 @@ pub fn step_op(
         avx512f: idx.has_feature("avx512f")
         avx512bw: idx.has_feature("avx512bw")
         avx512vl: idx.has_feature("avx512vl")
+        avx512vnni: idx.has_feature("avx512vnni")
+        f16c: idx.has_feature("f16c")
     }
     let zmm = match op {
         .SimdLoad { dst_vec: v, .. } | .SimdStore { src_vec: v, .. }
@@ -1086,7 +1088,7 @@ pub fn step_op(
         }
         .SimdLoad { mnemonic, lhs_vec, aligned, bytes, base, index, scale, disp, .. } => {
             if check_mode {
-                if lhs_vec.is_some() && !zmm && !features.avx2 {
+                if (lhs_vec.is_some() || mnemonic.starts_with("vpmov") || mnemonic == "vcvtdq2ps" || mnemonic == "vcvtps2dq" || mnemonic == "vsqrtps") && mnemonic != "vpdpbusd" && !zmm && !features.avx2 {
                     diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature `+avx2`"))
                 }
                 total_checks += 1
@@ -3129,7 +3131,7 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp, mut regs: 
         .SimdLoad { mnemonic, dst_vec, lhs_vec: .Some(lhs), .. } => {
             effect.reads = vector_bit(mut regs, lhs)
             effect.writes = vector_bit(mut regs, dst_vec)
-            if mnemonic == "vfmadd231ps" { effect.reads |= effect.writes }
+            if mnemonic == "vfmadd231ps" || mnemonic == "vpdpbusd" { effect.reads |= effect.writes }
         }
         .SimdLoad { dst_vec, mask: .Some(_), zeroing: false, .. } => {
             effect.writes = vector_bit(mut regs, dst_vec)
@@ -3152,7 +3154,7 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp, mut regs: 
                 let bit = vector_bit(mut regs, raw)
                 if i == 0 && mnemonic != "vptest" {
                     effect.writes = bit
-                    if mnemonic == "vfmadd231ps" { effect.reads |= bit }
+                    if mnemonic == "vfmadd231ps" || mnemonic == "vpdpbusd" { effect.reads |= bit }
                 }
                 else if !constant { effect.reads |= bit }
             }
@@ -3273,7 +3275,7 @@ priv fn check_vector_registers(
     for op in pr.ops {
         effects.push(vector_effect(idx, op, mut regs))
     }
-    let limit: u64 = if pr.vals.any({ v => v.ty is .Prim(.V512) }) { 32 } else { 16 }
+    let limit: u64 = if idx.has_feature("avx512f") { 32 } else { 16 }
     if regs.len() > limit {
         diags.push(mallow.diag.Diag.at("E0302", pr.span, "procedure '${pr.name}' needs more than $limit distinct vector registers"))
         return

@@ -61,7 +61,7 @@ private def zmmSample : ByteArray := ByteArray.mk #[
   0x96,0, 24, 31,2, 16,2, 1,4, 1,2, 1, 64,0,0,0,0,0,0,0, 0,64]
 #guard ((decodeMachInsn ⟨zmmSample, 0⟩).map Prod.fst) == some
   (.vecAluMem .vpxord ⟨.v31,.w512⟩ ⟨.v16,.w512⟩ ⟨⟨some .rsi, some .rcx, 1, 64, none⟩, 64⟩)
-#guard (decodeMachInsn ⟨zmmSample.set! 2 25, 0⟩).isNone
+#guard (decodeMachInsn ⟨zmmSample.set! 2 255, 0⟩).isNone
 #guard (decodeMachInsn ⟨zmmSample.set! 3 32, 0⟩).isNone
 #guard (decodeMachInsn ⟨zmmSample.set! 4 3, 0⟩).isNone
 
@@ -81,7 +81,7 @@ def certSchemaFingerprint : UInt64 :=
     "MWP1/static:global,name,initializer:writable?empty:size-bytes",
     "global:rid,size,writable:bool,align,fields:[lo,stop],linkVisible:bool",
     "proc:sym,io:bool,export:bool,transfers:bool,retained:[rid],local,total,rank,maxRid,globals:[global],args:[slot,bool],arrays:[i64,len,elem],n,insn*n,(inv,[fallPair],[branchPair])*n,result:u8{none,atMost:u64,below:reg}",
-    "inv:sp:i64,next,rdx:?Width,flags,vals*16,caps*16,iv:[id,u64,u64],tn:[id,u64,u64],diff:[id,id,u64],sum:[id,id,id],scale:[id,id,u64,u64],sext32:[id],prefix:[?MaskReg,id,id,u32],live:[rid],pending:[rid],slots:[slot]",
+    "inv:sp:i64,next,rdx:?Width,flags,vals*16,caps*16,iv:[id,u64,u64],tn:[id,u64,u64],diff:[id,id,u64],sum:[id,id,id],scale:[id,id,u64,u64],sext32:[id],prefix:[?MaskReg,id,id,u32],initBytes:u32,live:[rid],pending:[rid],slots:[slot]",
     "slot:off:i64,id,cap/flags:u8{none,cmpVals:Width,id,id;cmpImm:Width,id,u64;testSelf:Width,id}",
     "cap:u8{scalar,raw,ptr:rid,min,bool,[lo,stop];slice:rid,len,elem,bool;opt:rid,min,bool,[lo,stop]}"]
   schema.toUTF8.data.foldl (fun h b => (h ^^^ b.toUInt64) * 1099511628211) 14695981039346656037
@@ -197,12 +197,13 @@ private def invariant (inputs : List Slot) : WireDecode AbsState := do
   let scaledBy ← facts 24 (do return ScaledBy.mk (← nat) (← nat) (← wide) (← wide))
   let sext32 ← facts 4 nat
   let maskPrefixes ← facts 13 (do return MaskPrefixFact.mk (← WireField.read) (← nat) (← nat) (← nat))
+  let initBytes ← nat
   let liveRegs ← facts 4 nat
   let pending ← facts 4 nat
   let slots ← facts 13 (do let s ← slot; guard (s.off < 0); return s) inputs
   return { regVals := fun r => vals.getD r.toNat 0, regCaps := fun r => caps.getD r.toNat .scalar
            intervals, tnums, diffs, sums, scaledBy, sext32, maskPrefixes, liveRegs := liveRegs.reverse, flags := fl
-           rdxSignExt, spDelta, slots, nextVal, pending }
+           rdxSignExt, spDelta, initBytes, slots, nextVal, pending }
 
 private def symbol : WireDecode String := do
   let len ← count 4096 1
@@ -311,7 +312,7 @@ def read : WireDecode WireMachModule := do
 end CertWire
 
 def decodeWireMachModule (bytes : ByteArray) : Option WireMachModule := do
-  guard (bytes.size ≤ 32 * 1024 * 1024)
+  guard (bytes.size ≤ 128 * 1024 * 1024)
   return (← CertWire.read.run ⟨bytes, 0⟩).1
 
 def decodeCertModule (bytes : ByteArray) : Option ProgramModule :=
@@ -323,7 +324,7 @@ def certifyWire (bytes : ByteArray) : UInt32 :=
   | some m => if certifyModule m then 0 else 1
 
 def decodePublicPolicy (bytes : ByteArray) : Option PublicPolicy := do
-  guard (bytes.size ≤ 32 * 1024 * 1024)
+  guard (bytes.size ≤ 128 * 1024 * 1024)
   return (← CertWire.readPolicy.run ⟨bytes, 0⟩).1
 
 def certifyWireWithPolicy (policy cert : ByteArray) : UInt32 :=
@@ -341,7 +342,7 @@ private def certSample : ByteArray := Id.run do
                           16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 3,0,
                           0,0,0,0,0,0,0,0, 16,0,0,0, 0,0]
   for i in [:16] do b := b ++ ByteArray.mk #[i.toUInt8,0,0,0]
-  return b ++ ByteArray.mk (Array.replicate 65 0)
+  return b ++ ByteArray.mk (Array.replicate 69 0)
 
 #guard certifyWire certSample == 0
 #guard certifyWire (certSample.set! 92 8) == 1

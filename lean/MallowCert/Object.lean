@@ -118,19 +118,22 @@ private def vex (op : UInt16) (pp : UInt8) (w long : Bool) (r v : UInt8) (m : RM
   let flags := (if w then 128 else 0 : UInt8) ||| (if long then 4 else 0 : UInt8) ||| ((15 ^^^ v) <<< 3) ||| pp
   modrm ⟨#[0xc4, map, flags, op.toUInt8]⟩ r m
 
-/-- EVEX.512. X extends register r/m to five bits or selects the high
+/-- EVEX. X extends register r/m to five bits or selects the high
     SIB index bank. Full tuples use 64, broadcasts use the scalar size. -/
 private def evex (op : UInt16) (pp : UInt8) (w : Bool) (r v : UInt8) (m : RM)
-    (tupleBytes : Int64 := 64) (mask : UInt8 := 0) (zeroing := false) : Encoding :=
+    (tupleBytes : Int64 := 64) (mask : UInt8 := 0) (zeroing := false) (ll : UInt8 := 0x40) : Encoding :=
   let extensions : UInt8 := (rxb (r &&& 15) m <<< 5) ||| (r &&& 16)
   let p0 : UInt8 := (extensions ^^^ (0xf0 : UInt8)) ||| (op >>> 8).toUInt8
   let p1 : UInt8 := (if w then 0x84 else 4 : UInt8) ||| (((v ^^^ 15) &&& 15) <<< 3) ||| pp
-  let p2 : UInt8 := (((v ^^^ 16) &&& 16) >>> 1) ||| 0x40 ||| mask ||| (if zeroing then 0x80 else 0)
+  let p2 : UInt8 := (((v ^^^ 16) &&& 16) >>> 1) ||| ll ||| mask ||| (if zeroing then 0x80 else 0)
   modrm ⟨#[0x62, p0, p1, p2, op.toUInt8]⟩ r m tupleBytes
 
 private def vector (op : UInt16) (pp : UInt8) (d : VecOperand) (v : UInt8) (m : RM)
     (w := false) (tupleBytes : Int64 := 64) : Encoding :=
-  if d.w == .w512 then evex op pp w (vr d) v m tupleBytes
+  let high := match m with | .reg i => decide (i ≥ 16) | .mem _ => false
+  let ll : UInt8 := if d.w == .w512 then 0x40 else if d.w == .w256 then 0x20 else 0
+  if d.w == .w512 || vr d ≥ 16 || v ≥ 16 || high || op == 0x250 then
+    evex op pp w (vr d) v m tupleBytes 0 false (ll ||| if op == 0x250 && tupleBytes == 4 then 16 else 0)
   else vex op pp false (d.w == .w256) (vr d) v m
 
 private def bmi (w : Width) (pp : UInt8) (d s c : Reg) : Encoding :=
@@ -164,7 +167,11 @@ private def sse (op : SseOp) (d s : VecOperand) : Encoding :=
   | _ => scalarFloat false .w32 code (vr d) m
 
 private def vecLoad (op : VecLoadOp) (d : VecOperand) (m : RM) : Encoding :=
-  let tupleBytes := if op == .vpbroadcastb then 1 else if op == .vbroadcastss || op == .vpbroadcastd then 4 else 64
+  let tupleBytes : Int64 := match op with
+    | .vpbroadcastb => 1 | .vbroadcastss | .vpbroadcastd => 4
+    | .vpmovsxbd | .vpmovzxbd => (d.w.bytes / 4).toUInt64.toInt64
+    | .vpmovsxbw | .vpmovzxbw | .vcvtph2ps => (d.w.bytes / 2).toUInt64.toInt64
+    | _ => d.w.bytes.toUInt64.toInt64
   let load := fun code pp => vector code pp d 0 m (op == .vmovdqa64 || op == .vmovdqu64) tupleBytes
   match op with
   | .movss | .movsd => scalarFloat (op == .movsd) .w32 0x0f10 (vr d) m
@@ -174,6 +181,8 @@ private def vecLoad (op : VecLoadOp) (d : VecOperand) (m : RM) : Encoding :=
   | .vmovdqa | .vmovdqa32 | .vmovdqa64 => load 0x16f 1
   | .vmovdqu | .vmovdqu32 | .vmovdqu64 => load 0x16f 2
   | .vmovdqu8 => load 0x16f 3
+  | .vpmovsxbd => load 0x221 1 | .vpmovsxbw => load 0x220 1 | .vcvtph2ps => load 0x213 1
+  | .vcvtdq2ps => load 0x15b 0 | .vcvtps2dq => load 0x15b 1 | .vsqrtps => load 0x151 0
   | .vpmovzxbd => load 0x231 1 | .vpmovzxbw => load 0x230 1
   | .vpbroadcastb => load 0x278 1 | .vpbroadcastw => load 0x279 1
   | .vpbroadcastd => load 0x258 1 | .vpbroadcastq => load 0x259 1
@@ -181,6 +190,8 @@ private def vecLoad (op : VecLoadOp) (d : VecOperand) (m : RM) : Encoding :=
     transfer (op == .vmovd || op == .vmovq) false (op == .vmovq || op == .movq) d m
 
 private def rrr : VecRRROp → UInt16
+  | .vpdpbusd => 0x250 | .vpsignb => 0x208 | .vdivps => 0x15e
+  | .vpackssdw => 0x16b | .vpacksswb => 0x163 | .vpermd => 0x236
   | .vmovss | .vmovsd => 0x110 | .vdivss => 0x15e
   | .vaddss | .vaddps => 0x158 | .vsubss | .vsubps => 0x15c
   | .vmulss | .vmulps => 0x159 | .vminss | .vminps => 0x15d
@@ -198,7 +209,7 @@ private def rrr : VecRRROp → UInt16
 private def rrrPrefix : VecRRROp → UInt8
   | .vmovsd => 3
   | .vmovss | .vdivss | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss => 2
-  | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps => 0
+  | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps | .vdivps => 0
   | _ => 1 -- 66, including FMA3
 
 private def pureVec : VecPureOp → Encoding
@@ -210,21 +221,58 @@ private def pureVec : VecPureOp → Encoding
       | .vmovdqa | .vmovdqu | .vmovdqu8 | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 => 0x16f | .vmovq => 0x17e
       | .vpbroadcastb => 0x278 | .vpbroadcastw => 0x279
       | .vpbroadcastd => 0x258 | .vpbroadcastq => 0x259
+      | .vpmovsxbd => 0x221 | .vpmovsxbw => 0x220 | .vcvtph2ps => 0x213
+      | .vcvtdq2ps | .vcvtps2dq => 0x15b | .vsqrtps => 0x151 | .vpabsb => 0x21c | .vpmovdb => 0x231
       | .vpmovzxbd => 0x231 | .vpmovzxbw => 0x230 | .vptest => 0x217 | .vpabsw => 0x21d
-    let pp := if op == .vmovaps || op == .vmovups then 0 else if op == .vmovdqu8 then 3
+    let pp := if op == .vmovaps || op == .vmovups || op == .vcvtdq2ps || op == .vsqrtps then 0 else if op == .vmovdqu8 then 3
       else if op == .vmovdqu || op == .vmovdqu32 || op == .vmovdqu64 || op == .vmovq then 2 else 1
+    if op == .vpmovdb then evex code 2 false (vr s) 0 (.reg (vr d)) else
     vector code pp d 0 (.reg (vr s)) (op == .vmovdqa64 || op == .vmovdqu64)
   | .rrr op d l r => vector (rrr op) (rrrPrefix op) d (vr l) (.reg (vr r))
   | .rri op d s n =>
-    let long := s.w == .w256
-    let shift := fun code digit => vex code 1 false long digit (vr d) (.reg (vr s))
+    let shift := fun code digit =>
+      if d.vex && s.vex then vex code 1 false (s.w == .w256) digit (vr d) (.reg (vr s))
+      else evex code 1 false digit (vr d) (.reg (vr s)) 64 0 false
+        (if d.w == .w512 then 0x40 else if d.w == .w256 then 0x20 else 0)
     let e := match op with
       | .vextracti64x4 => evex 0x33b 1 true (vr s) 0 (.reg (vr d))
       | .vextracti128 => vex 0x339 1 false true (vr s) 0 (.reg (vr d))
-      | .vpshufd => vex 0x170 1 false long (vr d) 0 (.reg (vr s))
+      | .vpshufd => vector 0x170 1 d 0 (.reg (vr s))
       | .vpslld => shift 0x172 6 | .vpsrld => shift 0x172 2 | .vpsrad => shift 0x172 4
       | .vpsllw => shift 0x171 6 | .vpsrlw => shift 0x171 2 | .vpsraw => shift 0x171 4
     { e with bytes := e.bytes.push n }
+
+/-- Descending qword stores in the fixed R11 loop. The counter is decremented
+before each store and the final iteration writes at SP. -/
+def clearWords (sp : Int) : Nat → (Int → UInt8) → (Int → Bool) → (Int → UInt8) × (Int → Bool)
+  | 0, bytes, init => (bytes, init)
+  | k+1, bytes, init =>
+    let off := sp + (k*8 : Nat)
+    clearWords sp k (stackWrite bytes off 8 0) (markBytes init off 8)
+
+/-- The canonical loop has precisely the byte and initialization effects of
+stackZero, including unchanged bytes outside the initialized prefix. -/
+private theorem clearWords_spec (sp : Int) (n : Nat) (bytes : Int → UInt8) (init : Int → Bool) (i : Int) :
+    (clearWords sp n bytes init).1 i = stackWrite bytes sp (n*8) 0 i ∧
+    (clearWords sp n bytes init).2 i = markBytes init sp (n*8) i := by
+  induction n generalizing bytes init with
+  | zero => simp [clearWords, stackWrite, markBytes, show ¬ (sp ≤ i ∧ i < sp) by omega]
+  | succ n ih =>
+    simp only [clearWords]
+    rw [(ih _ _).1, (ih _ _).2]
+    constructor
+    · simp [stackWrite]
+      repeat' first | rfl | split | omega
+    · apply Bool.eq_iff_iff.mpr
+      simp [markBytes]
+      by_cases h : init i = true <;> simp [h] <;> omega
+
+theorem stackZero_loop_sound (sp : Int) (n : Nat) (aligned : n % 8 = 0)
+    (bytes : Int → UInt8) (init : Int → Bool) :
+    clearWords sp (n/8) bytes init = (stackWrite bytes sp n 0, markBytes init sp n) := by
+  have h := clearWords_spec sp (n/8) bytes init
+  rw [show n/8*8 = n by omega] at h
+  exact Prod.ext (funext fun i => (h i).1) (funext fun i => (h i).2)
 
 /-- The first pass emits fixed-length local branches. Only their last
     four bytes are patched. The caller supplies the certified SP delta. -/
@@ -309,20 +357,25 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
     let disp := (8 + off.toNat : Int) - sp
     guard (0 ≤ disp && disp ≤ 2147483647)
     return pair w 0x8a (gpr d) (stack disp.toInt64)
+  | .stackZero n =>
+    -- mov r11d,n/8; 1: dec r11d; mov qword [rsp+r11*8],0; jnz 1b
+    let count := le ⟨#[0x41,0xbb]⟩ 4 (n / 8).toUInt64
+    return { bytes := count ++ ⟨#[0x41,0xff,0xcb,0x4a,0xc7,0x04,0xdc,0,0,0,0,0x75,0xf3]⟩ }
   | .adjRsp n => return imm (pair .w64 0x80 (if n < 0 then 5 else 0) (rm .rsp) true) .w64 n.abs
   | .callSafe id _ _ tail =>
     return ⟨⟨#[if tail then 0xe9 else 0xe8,0,0,0,0]⟩, some ⟨1, .callee id.toNat, 0⟩, none⟩
   | .ioSubmit _reg | .ioReclaim _reg => return literal #[]
   | .vecAluMem op d l m =>
-    return vector (rrr op.rrr) (rrrPrefix op.rrr) d (vr l) (.mem m.addr)
+    return vector (rrr op.rrr) (rrrPrefix op.rrr) d (vr l) (.mem m.addr) false m.bytes.toUInt64.toInt64
   | .vecLoad op _ d m => return vecLoad op d (.mem m.addr)
   | .vecStore op _ s m =>
     match op with
+    | .vpmovdb => return evex 0x231 2 false (vr s) 0 (.mem m.addr) 16
     | .movss | .movsd => return scalarFloat (op == .movsd) .w32 0x0f11 (vr s) (.mem m.addr)
     | .vmovsd => return vector 0x111 3 s 0 (.mem m.addr)
     | .vmovss | .vmovups | .vmovaps =>
       return vector (if op == .vmovaps then 0x129 else 0x111) (if op == .vmovss then 2 else 0)
-        s 0 (.mem m.addr)
+        s 0 (.mem m.addr) false m.bytes.toUInt64.toInt64
     | .vmovdqa | .vmovdqu | .vmovdqu8 | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 =>
       let pp := if op == .vmovdqu8 then 3 else if op == .vmovdqu || op == .vmovdqu32 || op == .vmovdqu64 then 2 else 1
       return vector 0x17f pp s 0 (.mem m.addr) (op == .vmovdqa64 || op == .vmovdqu64)
@@ -358,7 +411,8 @@ def encodeProc (p : WireMachProc) : Option Layout := do
     let inv ← p.cert.invs[pc]?
     let e ← encodeMachInsnBytes inv.spDelta ins
     let start := bytes.size
-    guard (e.bytes.size ≤ 15 && start + e.bytes.size ≤ 2147483647)
+    let maxSize := match ins with | .stackZero .. => 19 | _ => 15
+    guard (e.bytes.size ≤ maxSize && start + e.bytes.size ≤ 2147483647)
     bytes := bytes ++ e.bytes
     offsets := offsets.push bytes.size
     if let some t := e.branch then branches := branches.push (bytes.size, t)
@@ -383,7 +437,7 @@ end X86
 namespace Elf
 open X86
 
-def limit : Nat := 32 * 1024 * 1024
+def limit : Nat := 128 * 1024 * 1024
 
 private def align (pos a : Nat) := (pos + a - 1) / a * a
 

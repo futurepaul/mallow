@@ -842,7 +842,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
         }
         .Jsx { tag, attrs, children } => lower_jsx(mut lo, tag, attrs, children, sp)
         .Asm { mnemonic, operands } => {
-            if lo.target is .X86_64 { check_physical_vectors(mut lo, operands, sp) }
+            if lo.target is .X86_64 { check_physical_vectors(mut lo, mnemonic, operands, sp) }
             if !lo.in_unsafe {
                 if (lo.target is .X86_64) && lower_safe_x86_asm(mut lo, mnemonic, operands, sp) {
                     return
@@ -3249,7 +3249,7 @@ pub fn physical_vector_bytes(s: str) -> Option<u32> {
 
 // Check at the use site while lexical scope is still available. Raw ABI
 // moves remain valid outside scopes that lease registers from the same bank.
-priv fn check_physical_vectors(mut lo: ProcLowerer, operands: Vec<str>, sp: mallow.diag.Span) {
+priv fn check_physical_vectors(mut lo: ProcLowerer, mnemonic: str, operands: Vec<str>, sp: mallow.diag.Span) {
     for raw in operands {
         let name = simd_vector_base(raw)
         let lower = std.text.ascii_lower_str(name)
@@ -3261,9 +3261,9 @@ priv fn check_physical_vectors(mut lo: ProcLowerer, operands: Vec<str>, sp: mall
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "vector register '$name' outside register bank 0..31"))
             continue
         }
-        // A high XMM broadcast source or YMM extraction destination is
-        // encodable only when the instruction itself has a ZMM operand.
-        if !lo.in_unsafe && n >= 16
+        let vl = lo.index.has_feature("avx512f") && lo.index.has_feature("avx512vl")
+            && mallow.isa.evex_vl_op(mnemonic) && (!mallow.isa.evex_bw_op(mnemonic) || lo.index.has_feature("avx512bw"))
+        if !lo.in_unsafe && n >= 16 && !vl
             && !operands.any({ op => physical_vector_bytes(op.trim()) == .Some(64) }) {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "register '$name' requires an EVEX instruction"))
         }
@@ -3400,7 +3400,9 @@ priv fn simd_access_bytes(mut lo: ProcLowerer, mnemonic: str, reg: str, hint: u3
     let bytes = if mnemonic == "vmovd" || mnemonic == "vmovss" || mnemonic == "vbroadcastss" || mnemonic == "vpbroadcastd" { 4u32 }
         else if mnemonic == "vpbroadcastb" { 1u32 }
         else if mnemonic == "vmovq" { 8u32 }
-        else if mnemonic == "vpmovzxbd" { width / 4 }
+        else if mnemonic == "vpmovzxbd" || mnemonic == "vpmovsxbd" { width / 4 }
+        else if mnemonic == "vpmovzxbw" || mnemonic == "vpmovsxbw" || mnemonic == "vcvtph2ps" { width / 2 }
+        else if mnemonic == "vpmovdb" { 16u32 }
         else { width }
     if hint != 0 && hint != bytes {
         lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic accesses $bytes bytes for '$reg', incompatible with $hint-byte memory size hint"))
@@ -3436,7 +3438,7 @@ priv fn lower_safe_x86_asm(
         if mallow.isa.mask_lane(mnemonic) > 0 && (parts.len() == 2 || (!store && zeroing))
             && key.ends_with("}") && lo.masks.get_cloned(key[0..key.len()-1].trim()) is .Some(mask)
             && vector_bytes(lo, vec) == .Some(64) && parse_simd_mem_operand(lo, addr) is .Some(mem) {
-            if !store { check_physical_vectors(mut lo, [vec.clone()], sp) }
+            if !store { check_physical_vectors(mut lo, mnemonic, [vec.clone()], sp) }
             let bytes = simd_access_bytes(mut lo, mnemonic, vec, mem.4, sp)
             if store {
                 emit_op(mut lo, .SimdStore { mnemonic: mnemonic.clone(), src_vec: vector_operand(lo, vec),
@@ -3455,10 +3457,20 @@ priv fn lower_safe_x86_asm(
         emit_op(mut lo, .SimdPure { mnemonic: "vzeroupper", operands: [] })
         return true
     }
-    if operands.len() == 3 && mallow.isa.vec_mem_alu_op(mnemonic).is_some()
-        && parse_simd_mem_operand(lo, operands[2]) is .Some(mem) {
-        let bytes = simd_access_bytes(mut lo, mnemonic, operands[0], mem.4, sp)
-        if vector_bytes(lo, operands[0]).is_none() || vector_bytes(lo, operands[1]) != .Some(bytes) {
+    if operands.len() == 3 && mallow.isa.vec_mem_alu_op(mnemonic).is_some() && operands[2].contains("[") {
+        let parts = operands[2].split("{")
+        let broadcast = parts.len() == 2 && parts[1].replace(" ", "") == "1to16}"
+        let .Some(mem) = parse_simd_mem_operand(lo, parts[0].trim()) else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid $mnemonic memory address"))
+            return true
+        }
+        if parts.len() > 1 && (!broadcast || mnemonic != "vpdpbusd" || vector_bytes(lo, operands[0]) != .Some(64)
+            || (mem.4 != 0 && mem.4 != 4)) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid embedded broadcast or memory width"))
+            return true
+        }
+        let bytes = if broadcast { 4u32 } else { simd_access_bytes(mut lo, mnemonic, operands[0], mem.4, sp) }
+        if vector_bytes(lo, operands[0]).is_none() || vector_bytes(lo, operands[1]) != vector_bytes(lo, operands[0]) {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires two equal-width vector registers"))
             return true
         }
@@ -3506,7 +3518,9 @@ priv fn lower_safe_x86_asm(
     // Memory vector loads/stores and GPR<->XMM moves: `vmovdqu`, `vmovdqa`, `vpmovzxbd`, `vmovd`, `vmovq`
     if (mallow.isa.float_move(mnemonic) || mallow.isa.evex_move(mnemonic)
         || mnemonic == "vpbroadcastd" || mnemonic == "vpbroadcastb" || mnemonic == "vmovdqu" || mnemonic == "vmovdqa"
-        || mnemonic == "vpmovzxbd" || mnemonic == "vmovd" || mnemonic == "vmovq") && operands.len() == 2 {
+        || mnemonic == "vpmovzxbd" || mnemonic == "vpmovzxbw" || mnemonic == "vpmovsxbd" || mnemonic == "vpmovsxbw"
+        || mnemonic == "vcvtph2ps" || mnemonic == "vpmovdb" || mnemonic == "vcvtdq2ps" || mnemonic == "vcvtps2dq"
+        || mnemonic == "vsqrtps" || mnemonic == "vmovd" || mnemonic == "vmovq") && operands.len() == 2 {
         let op0 = operands[0].trim()
         let op1 = operands[1].trim()
         if op1.contains("[") {
@@ -3591,7 +3605,8 @@ priv fn lower_safe_x86_asm(
     }
     // Pure vector-to-vector instructions (`vp*`, `vmovdqa reg, reg`, `vextracti128`)
     if (mallow.isa.float_move(mnemonic) || mallow.isa.float_alu(mnemonic)
-        || mallow.isa.evex_move(mnemonic) || mnemonic == "vextracti64x4"
+        || (mallow.isa.vec_rr_op(mnemonic).is_some() && mnemonic != "vmovq" && mnemonic != "vmovd")
+        || mnemonic == "vextracti64x4"
         || mnemonic.starts_with("vp") || mnemonic == "vmovdqa" || mnemonic == "vmovdqu" || mnemonic == "vextracti128") {
         let has_mem = for op in operands {
             if op.contains("[") { break true }

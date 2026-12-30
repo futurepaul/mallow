@@ -44,7 +44,7 @@ def ProgramModule.resultOf (m : ProgramModule) (name : String) : RetBound :=
 def entryShape (a : AbsState) (args : List CallerArg := []) : Bool :=
   Reg.all.all (fun r => a.regVals r == r.toNat) &&
   (decide (a.scaledBy = []) && (decide (a.sext32 = []) && decide (a.maskPrefixes = []))) && decide (a.sums = []) && decide (a.flags = .none) && decide (a.rdxSignExt = none) &&
-  decide (a.spDelta = 0) && decide (a.slots = args.map CallerArg.slot) && (a.nextVal == 16 + args.length && a.pending.isEmpty)
+  (decide (a.spDelta = 0) && decide (a.initBytes = 0)) && decide (a.slots = args.map CallerArg.slot) && (a.nextVal == 16 + args.length && a.pending.isEmpty)
 
 /-- Both host and internal calls use the same entry-relative ABI. -/
 def validCallerArgs (b : ProcBundle) (a : AbsState) : Bool :=
@@ -93,7 +93,7 @@ def arrayLayout (b : ProcBundle) : Bool :=
           | .testReg .. | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackLoad ..
           | .arrLoad .. | .arrStore .. | .bswap .. | .count .. | .crc32 .. | .aluMem ..
           | .vecLoad .. | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx ..
-          | .shlx .. | .sarx .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
+          | .shlx .. | .sarx .. | .stackZero .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
           | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
         | _, _ => false)
 
@@ -124,7 +124,7 @@ def validInstructions (b : ProcBundle) : Bool :=
     | .unary64 .. | .rotateCL .. | .cmpReg .. | .cmpImm .. | .testReg .. | .cqo .. | .divU ..
     | .divS .. | .jmp .. | .jcc .. | .arrLoad .. | .arrStore .. | .bswap .. | .count ..
     | .crc32 .. | .aluMem .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest ..
-    | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx .. | .adjRsp .. | .callSafe ..
+    | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx .. | .stackZero .. | .adjRsp .. | .callSafe ..
     | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
 
 def checkEntry (b : ProcBundle) : Bool :=
@@ -338,7 +338,7 @@ def checkLink (m : ProgramModule) (b : ProcBundle) (pc : Nat) : Bool :=
     | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrLoad ..
     | .arrStore .. | .bswap .. | .count .. | .crc32 .. | .aluMem .. | .vecLoad .. | .vecStore ..
     | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx ..
-    | .adjRsp .. | .ioSubmit .. | .ioReclaim ..
+    | .stackZero .. | .adjRsp .. | .ioSubmit .. | .ioReclaim ..
     | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .unsafeOp => true
   | _, _, _ => false
 
@@ -366,7 +366,7 @@ def checkStackAt (m : ProgramModule) (b : ProcBundle) (pc : Nat) : Bool :=
     | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrLoad ..
     | .arrStore .. | .bswap .. | .count .. | .crc32 .. | .aluMem .. | .vecLoad .. | .vecStore ..
     | .vecPure | .ucomis .. | .vecPtest .. | .vecToGpr .. | .gprToVec .. | .bzhi .. | .kmovFromGpr .. | .maskedMove .. | .shrx .. | .shlx .. | .sarx ..
-    | .adjRsp .. | .ioSubmit .. | .ioReclaim ..
+    | .stackZero .. | .adjRsp .. | .ioSubmit .. | .ioReclaim ..
     | .mul .. | .xchg .. | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
   | _, _ => false
 
@@ -647,17 +647,18 @@ theorem buildCalleeMem_frameView {b c : ProcBundle} {s a env pc io args e}
 /-- Each callee sees arbitrary fresh scalar stack contents, independently
     of the caller's frame. The continuation retains the caller's bytes. -/
 def invoke (s : MachineState) (mem : Mem) (bytes : Int → UInt8) : MachineState :=
-  { s with pc := 0, mem, entry := s.regs, slots := incoming s, stackBytes := bytes, ioCompleted := fun _ => false }
+  { s with pc := 0, mem, entry := s.regs, slots := incoming s, stackBytes := bytes, stackInit := fun _ => false, ioCompleted := fun _ => false }
 
 theorem transferEntry {c : ProcBundle} {s : MachineState} {e mem bytes}
     (he : entryShape e c.cert.callerArgs = true) (hr : requiresHold e s c)
     (ready : globalsLive c.cert.globals s.mem) (hv : FrameView c e s mem) :
     Satisfies c.cert.maxRid c.cert.globals (invoke s mem bytes) e (callEnv s c) := by
   simp only [entryShape, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq] at he
-  obtain ⟨⟨⟨⟨⟨⟨⟨reg, ⟨scaled, sx, masks⟩⟩, sums⟩, flags⟩, rdx⟩, sp⟩, slots⟩, _, pending⟩ := he
+  obtain ⟨⟨⟨⟨⟨⟨⟨reg, ⟨scaled, sx, masks⟩⟩, sums⟩, flags⟩, rdx⟩, ⟨sp, init⟩⟩, slots⟩, _, pending⟩ := he
   have val (r : Reg) : callEnv s c r.toNat = s.regs.get r := by
     cases r <;> rfl
   exact {
+    initialized := by intro k lo hi; omega
     pending := by simp [List.isEmpty_iff.mp pending]
     memWf := hv.wf
     regVals := fun r => by rw [reg r (Reg.mem_all r), val]; rfl
@@ -711,9 +712,10 @@ theorem exportedEntry {b : ProcBundle} {e : AbsState} {s : MachineState} {words 
     decide_eq_true_eq, List.isEmpty_iff] at hc
   obtain ⟨shape, _, ⟨hiv, htn⟩, hd⟩ := hc
   simp only [entryShape, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq] at shape
-  obtain ⟨⟨⟨⟨⟨⟨⟨reg, ⟨scaled, sx, masks⟩⟩, sums⟩, flags⟩, rdx⟩, sp⟩, slots⟩, _, pending⟩ := shape
+  obtain ⟨⟨⟨⟨⟨⟨⟨reg, ⟨scaled, sx, masks⟩⟩, sums⟩, flags⟩, rdx⟩, ⟨sp, init⟩⟩, slots⟩, _, pending⟩ := shape
   have val (r : Reg) : abiEnv s.regs words r.toNat = s.regs.get r := by cases r <;> rfl
   exact {
+    initialized := by intro k lo hi; omega
     pending := by simp [List.isEmpty_iff.mp pending]
     memWf := hmem
     regVals := fun r => by rw [reg r (Reg.mem_all r), val]
@@ -1593,7 +1595,7 @@ private def global0 : GlobalSpec := ⟨0, 8, true, 8, [], true⟩
 
 private def testEntry (i : Nat) : AbsState :=
   ⟨Reg.toNat, fun r => if r == .rdi then .ptrRegion i 8 true [] else .scalar,
-    [], [], [], [], [], [], [], [0, i], .none, none, 0, [], 16, []⟩
+    [], [], [], [], [], [], [], [0, i], .none, none, 0, 0, [], 16, []⟩
 
 private def testPost (a : AbsState) : AbsState :=
   Reg.all.foldl (fun st r => if r.isCallerSaved then

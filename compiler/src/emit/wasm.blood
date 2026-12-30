@@ -486,6 +486,30 @@ priv fn emit_wasm_proc_body(
         write_uleb128(mut ctx.body, fp_local)
         ctx.body.push(0x24u8) // global.set 0
         write_uleb128(mut ctx.body, 0)
+        // The dispatcher initializes $pc after the prologue. Until then it
+        // counts down array bytes, using the normal checked frame stores.
+        for sl in pr.slots {
+            if !(sl.ty is .Array { .. }) || sl.size == 0 { continue }
+            let size: u32 = if sl.size % 4 == 0 { 4 } else { 1 }
+            write_i32_const(mut ctx.body, sl.size.to_i32())
+            wasm_local(mut ctx, 0x21, pc_local)
+            ctx.body.push(0x03u8) // loop (void)
+            ctx.body.push(0x40u8)
+            wasm_local(mut ctx, 0x20, fp_local)
+            write_i32_const(mut ctx.body, sl.offset.to_i32())
+            ctx.body.push(0x6au8)
+            wasm_local(mut ctx, 0x20, pc_local)
+            write_i32_const(mut ctx.body, size.to_i32())
+            ctx.body.push(0x6bu8)
+            wasm_local(mut ctx, 0x22, pc_local)
+            ctx.body.push(0x6au8)
+            write_i32_const(mut ctx.body, 0)
+            wasm_mem_op(mut ctx, size, .I32, true, false)
+            wasm_local(mut ctx, 0x20, pc_local)
+            ctx.body.push(0x0du8) // br_if 0
+            ctx.body.push(0x00u8)
+            ctx.body.push(0x0bu8)
+        }
     }
 
     let nb = pr.blocks.len()

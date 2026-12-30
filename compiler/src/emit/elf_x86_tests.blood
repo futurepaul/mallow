@@ -52,6 +52,7 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
                     insns += body.len()
                     for ins in body {
                         if ins is .IoSubmit { .. } | .IoReclaim { .. } { ghosts += 1 }
+                        else if ins is .StackZero { .. } { expected += 4 }
                         else { expected += 1 }
                     }
                 }
@@ -71,7 +72,7 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
         }
         assert ghosts == 34
         assert procs == 306
-        assert insns == 40620
+        assert insns == 40625
     }
 }
 
@@ -2021,5 +2022,169 @@ test "scalar count expressions and unsigned mulhi preserve live RDX" {
                 return high(UINT64_MAX,UINT64_MAX,7) != 5;
             }
             """)?
+    }
+}
+
+test "slot_uninit dirty caller stack and missing final qword" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = std.sys.Fs.read_text("../tests/corpus/slot_uninit.mlw")?
+        let xm = verified_probe(src)?
+        link_and_run(xm, """
+            extern uint32_t leak(uint32_t), leak1(uint32_t), leak_small(uint32_t);
+            extern uint8_t leak_bytes(uint32_t);
+            __attribute__((noinline)) static void dirty(void) {
+                volatile unsigned char bytes[4096];
+                for (int i=0; i<4096; ++i) bytes[i]=0xab;
+            }
+            int main(void) {
+                dirty(); if (leak(4)) return 1;
+                for (unsigned i=0; i<4; ++i) { dirty(); if (leak_small(i)) return 2; }
+                for (unsigned i=0; i<64; ++i) { dirty(); if (leak1(i)) return 3; }
+                for (unsigned i=0; i<512; ++i) { dirty(); if (leak_bytes(i)) return 4; }
+                return 0;
+            }
+            """)?
+        // Recompute both the proof hints and object after skipping one store.
+        // This must fail at the load, even with a perfectly matching encoding.
+        let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        let .Safe(insns) = xm.procs[1].body.clone() else { assert false; return }
+        let changed = false
+        for ins in mut insns {
+            if ins is .StackZero { bytes: 256 } {
+                ins = .StackZero { bytes: 248 }
+                changed = true
+            }
+        }
+        assert changed
+        xm.procs[1].body = .Safe(insns)
+        let cert = serialize_lean_cert(c.ir, xm, .Inproc)?
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let status = mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, deterministic_object(xm)?)
+        assert status is .Rejected
+        assert mallow.verify.mach_check_error(status).contains("uninitialized stack array range")
+    }
+}
+
+// The fixture uses high r/m operands for VEX3, so no prefix normalization
+// is required when comparing our encoder with GNU as.
+priv fn quant_bytes(path: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dump = mallow.verify.elf_tool("objdump", ["-dw", "-M", "intel", path.clone()])?
+    let result: Vec<str> = []
+    for line in dump.lines() {
+        let parts = line.split("\t")
+        if parts.len() >= 3 && parts[2].starts_with("v") { result.push(parts[1].trim()) }
+    }
+    result
+}
+
+test "quantized SIMD exact VEX and EVEX bytes match GNU as" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe(std.sys.Fs.read_text("../tests/corpus/llm_simd.mlw")?)?
+        let .Safe(body) = xm.procs[0].body else { assert false; return }
+        let tmp = std.r#test.TempDir.with_prefix("mw_quant_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let _ = mallow.verify.inspect_object("$dir/direct.o", deterministic_object(xm)?)?
+        compare_gas(dir, xm, body.len())?
+        let bytes = quant_bytes("$dir/direct.o")?
+        assert bytes.len() == 58 && bytes == quant_bytes("$dir/ref.o")?
+    }
+}
+
+test "quantized SIMD native 30-row u8 times i8 dot products with signed bias and half scales" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx2,+avx512f,+avx512bw,+avx512vl,+avx512vnni,+f16c);
+            export proc dot(dst:mut slice<f32>, src:slice<u8>) {
+                if dst.len < 480 || src.len < 2032 { return; }
+                lease x:v512;
+                lease scale:v512;
+                vmovdqu8 x, [src.ptr];
+                vcvtph2ps scale, [src.ptr+2000];
+                vsqrtps scale, scale;
+            """
+        for i in 0..30 {
+            src.push("lease a$i:v512; vpmovsxbd a$i, [src.ptr+1984]; vpdpbusd a$i, x, [src.ptr+${64*i+64}];\n")
+        }
+        for i in 0..30 {
+            src.push("vcvtdq2ps a$i,a$i; vdivps a$i,a$i,scale; vmovups [dst.ptr+${64*i}],a$i;\n")
+        }
+        src.push("vzeroupper; }")
+        let xm = verified_probe(src)?
+        let gas = emit_gas(xm)
+        for i in 16..32 { assert gas.contains("vpdpbusd zmm$i,") }
+        link_and_run(xm, """
+            #include <string.h>
+            extern void dot(float *, uint64_t, const uint8_t *, uint64_t);
+            int main(void) {
+                if (!__builtin_cpu_supports("avx512vnni") || !__builtin_cpu_supports("avx512bw")) return 0;
+                uint8_t in[2032];
+                float out[480], ref[480];
+                for (int t=0; t<17; t++) {
+                    for (int i=0; i<2000; i++) in[i]=(i*73+t*17)^(i*t);
+                    for (int j=0; j<16; j++) {
+                        in[2000+2*j]=0;
+                        in[2001+2*j]=j%2 ? 0x44 : 0x4c;
+                    }
+                    dot(out,480,in,sizeof(in));
+                    for (int r=0; r<30; r++) for (int j=0; j<16; j++) {
+                        int sum=(int8_t)in[1984+j];
+                        for (int k=4*j; k<4*j+4; k++) sum+=in[k]*(int8_t)in[64*(1+r)+k];
+                        ref[16*r+j]=(float)sum/(j%2 ? 2.0f : 4.0f);
+                    }
+                    if (memcmp(out,ref,sizeof(out))) return 1;
+                }
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "quantized SIMD exact memory bounds and feature gates" {
+    provide { mallow.verify.MwCert } {
+        let cases: Vec<(str,u64)> = [
+            ("vpmovsxbd ymm1, [p.ptr]",8), ("vpmovsxbd zmm2, [p.ptr]",16),
+            ("vpmovsxbw ymm1, [p.ptr]",16), ("vpmovsxbw zmm2, [p.ptr]",32),
+            ("vcvtph2ps ymm3, [p.ptr]",16), ("vcvtph2ps zmm3, [p.ptr]",32),
+            ("vpmovdb [p.ptr], zmm1",16), ("vpdpbusd zmm1, zmm2, [p.ptr]{1to16}",4),
+            ("vpdpbusd ymm1, ymm2, [p.ptr]",32), ("vpdpbusd zmm1, zmm2, [p.ptr]",64),
+        ]
+        for row in cases {
+            let src = "target x86_64(+avx2,+avx512f,+avx512bw,+avx512vl,+avx512vnni,+f16c); export proc f(p:mut slice<u8>) { if p.len < ${row.1} { return; } ${row.0}; vzeroupper; }"
+            let _ = verified_probe(src)?
+            let short = src.replace("len < ${row.1}", "len < ${row.1 - 1}")
+            let c = mallow.ir.compile_to_ir(short, .None)
+            assert c.diags.is_empty()
+            assert mallow.diag.has_code(mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags, "E0341")
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let cert = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_cert_wire_inproc(mallow.verify.public_policy_wire(c.ir), cert.cert_wire) is .Rejected
+        }
+        for op in ["vpdpbusd zmm0, zmm1, zmm2", "vcvtph2ps ymm1, xmm2", "vcvtph2ps zmm1, ymm2"] {
+            let c = mallow.ir.compile_to_ir("target x86_64(+avx2,+avx512f); export proc f() { $op; vzeroupper; }", .None)
+            assert mallow.diag.has_code(mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags, "E0302")
+        }
+    }
+}
+
+test "EVEX VL leases can occupy all 32 narrow registers" {
+    provide { mallow.verify.MwCert } {
+        for ty in ["v128","v256"] {
+            let src = "target x86_64(+avx2,+avx512f,+avx512vl); export proc f(p:slice<u8>) { if p.len < 32 { return; }"
+            for i in 0..32 { src.push("lease a$i:$ty; vmovups a$i,[p.ptr];\n") }
+            for i in 1..32 { src.push("vpaddd a0,a0,a$i;\n") }
+            src.push("vzeroupper; }")
+            let xm = verified_probe(src)?
+            assert emit_gas(xm).contains("mm31")
+        }
+    }
+}
+
+test "division by max and guarded unsigned low word certify in Lean" {
+    provide { mallow.verify.MwCert } {
+        for ty in ["u32","u64","i32","i64"] {
+            let _ = verified_probe("target x86_64; export proc f(x:$ty,d:$ty)->$ty { return x / max(d, 1); }")?
+        }
+        let _ = verified_probe("target x86_64; export proc f(x:u32,d:u32)->u32 { if d != 0 { return x / d; } return 0; }")?
     }
 }

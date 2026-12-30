@@ -147,7 +147,7 @@ private def importPolicy : PublicPolicy := ⟨[], [⟨"g", false⟩], [], []⟩
 
 private def ioExport : ExportPolicy := { name := "io", io := true, transfers := true }
 private def ioBundle : ProcBundle :=
-  let e : AbsState := ⟨Reg.toNat, fun _ => .scalar, [], [], [], [], [], [], [], [], .none, none, 0, [], 16, []⟩
+  let e : AbsState := ⟨Reg.toNat, fun _ => .scalar, [], [], [], [], [], [], [], [], .none, none, 0, 0, [], 16, []⟩
   ⟨"io", true, true, true, [], #[.ret], ⟨0, [], #[e], #[], #[], [], []⟩, 0, 0, 0, .none⟩
 
 #guard matchesExport examplePolicy ioExport ioBundle

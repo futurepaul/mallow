@@ -79,7 +79,7 @@ uint32_t mw_cert_abi_version(void) {
 
 uint32_t mw_cert_check_text(const uint8_t *data, size_t len) {
     error_len = 0;
-    if (!data || len > 32u * 1024u * 1024u) return LIMIT_EXCEEDED;
+    if (!data || len > 128u * 1024u * 1024u) return LIMIT_EXCEEDED;
     if (memchr(data, 0, len)) return PARSE_ERROR;
     if (!checker_ready()) return INIT_ERROR;
 
@@ -100,7 +100,7 @@ static lean_obj_res copy_bytes(const uint8_t *data, size_t len) {
 
 uint32_t mw_cert_check_wire(const uint8_t *data, size_t len) {
     error_len = 0;
-    if (len > 32u * 1024u * 1024u) return LIMIT_EXCEEDED;
+    if (len > 128u * 1024u * 1024u) return LIMIT_EXCEEDED;
     if (!data || !len) return PARSE_ERROR;
     if (!checker_ready()) return INIT_ERROR;
     return mw_lean_certify_wire(copy_bytes(data, len));
@@ -109,7 +109,7 @@ uint32_t mw_cert_check_wire(const uint8_t *data, size_t len) {
 uint32_t mw_cert_check_wire_with_policy(const uint8_t *policy, size_t policy_len,
                                         const uint8_t *cert, size_t cert_len) {
     error_len = 0;
-    if (policy_len > 32u * 1024u * 1024u || cert_len > 32u * 1024u * 1024u)
+    if (policy_len > 128u * 1024u * 1024u || cert_len > 128u * 1024u * 1024u)
         return LIMIT_EXCEEDED;
     if (!policy || !policy_len) return missing_input("missing policy");
     if (!cert || !cert_len) return missing_input("missing certificate");
@@ -126,7 +126,7 @@ static uint32_t check_object(object_check *check, object_explain *explain,
                              const uint8_t *pol, size_t pol_len, const uint8_t *cert, size_t cert_len,
                              const uint8_t *obj, size_t obj_len) {
     error_len = 0;
-    const size_t limit = 32u * 1024u * 1024u;
+    const size_t limit = 128u * 1024u * 1024u;
     if (pol_len > limit || cert_len > limit || obj_len > limit) return LIMIT_EXCEEDED;
     if (!pol || !pol_len) return missing_input("missing policy");
     if (!cert || !cert_len) return missing_input("missing certificate");
@@ -168,7 +168,7 @@ uint32_t mw_cert_check_ptx(const uint8_t *pol, size_t pol_len,
 
 uint64_t mw_cert_decode_mach_stream(const uint8_t *data, size_t len) {
     error_len = 0;
-    if (len > 32u * 1024u * 1024u) return LIMIT_EXCEEDED;
+    if (len > 128u * 1024u * 1024u) return LIMIT_EXCEEDED;
     if (!data || len < 18) return PARSE_ERROR;
     if (!checker_ready()) return INIT_ERROR;
     return mw_lean_decode_mach_stream(copy_bytes(data, len));

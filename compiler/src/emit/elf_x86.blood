@@ -248,23 +248,25 @@ priv fn Code.vex(mut c: Code, op: u16, pp: u8, w: bool, long: bool,
     c.modrm(reg, operand)?
 }
 
-// EVEX.512. For a register source X:B encodes r/m[4:3],
+// EVEX. For a register source X:B encodes r/m[4:3],
 // while memory uses X and B for the SIB index and base. Only disp8 scales.
 priv fn Code.evex(mut c: Code, op: u16, pp: u8, w: bool, reg: u8, v: u8, operand: RM,
-    tuple_bytes: i64, mask_flags: u8) fails { ElfEmitError } {
+    tuple_bytes: i64, mask_flags: u8, width: mallow.isa.MachVecWidth) fails { ElfEmitError } {
     let extensions = (rxb(reg & 15, operand) << 5) | (reg & 16)
     c.buf.push_byte(0x62)
     c.buf.push_byte((extensions ^ 0xf0) | (op >> 8).to_u8())
     c.buf.push_byte((if w { 0x84 } else { 4 }) | (((v ^ 15) & 15) << 3) | pp)
-    c.buf.push_byte((((v ^ 16) & 16) >> 1) | 0x40 | mask_flags)
+    let ll: u8 = if width is .W512 { 0x40 } else if width is .W256 { 0x20 } else { 0 }
+    c.buf.push_byte((((v ^ 16) & 16) >> 1) | ll | mask_flags)
     c.buf.push_byte(op.to_u8())
     c.scaled_modrm(reg, operand, tuple_bytes)?
 }
 
 priv fn Code.vector(mut c: Code, op: u16, pp: u8, w: bool, dst: mallow.isa.MachVecOperand,
     v: u8, operand: RM, tuple_bytes: i64) fails { ElfEmitError } {
-    if dst.w is .W512 {
-        c.evex(op, pp, w, vr(dst), v, operand, tuple_bytes, 0)?
+    if dst.w is .W512 || vr(dst) >= 16 || v >= 16 || (operand is .Reg(n) && n >= 16) || op == 0x250 {
+        let flags: u8 = if op == 0x250 && tuple_bytes == 4 { 16 } else { 0 }
+        c.evex(op, pp, w, vr(dst), v, operand, tuple_bytes, flags, dst.w)?
     } else {
         c.vex(op, pp, false, dst.w is .W256, vr(dst), v, operand)?
     }
@@ -309,6 +311,11 @@ priv fn Code.vec_load(mut c: Code, op: mallow.isa.MachVecLoadOp, aligned: bool,
         .Vmovaps => 0x128
         .Vbroadcastss => 0x218
         .Vmovdqa | .Vmovdqu | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => 0x16f
+        .Vpmovsxbd => 0x221
+        .Vpmovsxbw => 0x220
+        .Vcvtph2ps => 0x213
+        .Vcvtdq2ps | .Vcvtps2dq => 0x15b
+        .Vsqrtps => 0x151
         .Vpmovzxbd => 0x231
         .Vpmovzxbw => 0x230
         .Vpbroadcastb => 0x278
@@ -320,7 +327,7 @@ priv fn Code.vec_load(mut c: Code, op: mallow.isa.MachVecLoadOp, aligned: bool,
             return
         }
     }
-    let pp: u8 = if op is .Vmovups | .Vmovaps { 0 } else if op is .Vmovdqu8 | .Vmovsd { 3 }
+    let pp: u8 = if op is .Vmovups | .Vmovaps | .Vcvtdq2ps | .Vsqrtps { 0 } else if op is .Vmovdqu8 | .Vmovsd { 3 }
         else if op is .Vmovdqu | .Vmovdqu32 | .Vmovdqu64 | .Vmovss { 2 } else { 1 }
     c.vector(opcode, pp, op is .Vmovdqa64 | .Vmovdqu64, dst, 0, .Mem(mem.addr), size.to_i64())?
 }
@@ -330,6 +337,7 @@ priv fn Code.vec_store(mut c: Code, op: mallow.isa.MachVecStoreOp, aligned: bool
     let size = vec_store_bytes(op, src.w) catch { X86LowerError { message } => fail ElfEmitError { message } }
     require_encoding(size == mem.bytes.to_u32() && aligned == (op is .Vmovdqa | .Vmovdqa32 | .Vmovdqa64 | .Vmovaps), "invalid vector store")?
     match op {
+        .Vpmovdb => c.evex(0x231, 2, false, vr(src), 0, .Mem(mem.addr), 16, 0, .W512)?
         .Movss | .Movsd => c.scalar_float(op is .Movsd, .W32, 0x0f11, vr(src), .Mem(mem.addr))?
         .Vmovsd | .Vmovss | .Vmovups | .Vmovaps => c.vector(if op is .Vmovaps { 0x129 } else { 0x111 },
             if op is .Vmovss { 2 } else if op is .Vmovsd { 3 } else { 0 }, false, src, 0, .Mem(mem.addr), size.to_i64())?
@@ -371,7 +379,7 @@ priv fn rrr_prefix(op: mallow.isa.MachVecRRROp) -> u8 {
     match op {
         .Vmovsd => 3
         .Vmovss | .Vdivss | .Vaddss | .Vsubss | .Vmulss | .Vminss | .Vmaxss => 2
-        .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps => 0
+        .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps | .Vdivps => 0
         _ => 1
     }
 }
@@ -419,6 +427,12 @@ priv fn rrr_opcode(op: mallow.isa.MachVecRRROp) -> u16 {
         .Vminss | .Vminps => 0x15d
         .Vmaxss | .Vmaxps => 0x15f
         .Vfmadd231ps => 0x2b8
+        .Vpdpbusd => 0x250
+        .Vpsignb => 0x208
+        .Vdivps => 0x15e
+        .Vpackssdw => 0x16b
+        .Vpacksswb => 0x163
+        .Vpermd => 0x236
     }
 }
 
@@ -459,12 +473,22 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
                 .Vpbroadcastw => 0x279
                 .Vpbroadcastd => 0x258
                 .Vpbroadcastq => 0x259
+                .Vpmovsxbd => 0x221
+                .Vpmovsxbw => 0x220
+                .Vcvtph2ps => 0x213
+                .Vcvtdq2ps | .Vcvtps2dq => 0x15b
+                .Vsqrtps => 0x151
+                .Vpabsb => 0x21c
+                .Vpmovdb => {
+                    c.evex(0x231, 2, false, vr(src), 0, .Reg(vr(dst)), 16, 0, .W512)?
+                    return
+                }
                 .Vpmovzxbd => 0x231
                 .Vpmovzxbw => 0x230
                 .Vptest => 0x217
                 .Vpabsw => 0x21d
             }
-            let pp: u8 = if op is .Vmovups | .Vmovaps { 0 } else if op is .Vmovdqu8 { 3 }
+            let pp: u8 = if op is .Vmovups | .Vmovaps | .Vcvtdq2ps | .Vsqrtps { 0 } else if op is .Vmovdqu8 { 3 }
                 else if op is .Vmovdqu | .Vmovdqu32 | .Vmovdqu64 | .Vmovq { 2 } else { 1 }
             c.vector(opcode, pp, op is .Vmovdqa64 | .Vmovdqu64, dst, 0, .Reg(vr(src)), 64)?
         }
@@ -480,15 +504,20 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
                 require_encoding(src.w is .W512 && dst.w is .W256 && imm <= 1, "invalid ZMM extract")?
             } else if op is .Vextracti128 {
                 require_encoding(long && dst.w is .W128, "invalid extract widths")?
-            } else { require_encoding(dst.w == src.w && !(src.w is .W512), "invalid vector RRI widths")? }
+            } else { require_encoding(dst.w == src.w, "invalid vector RRI widths")? }
             match op {
-                .Vextracti64x4 => c.evex(0x33b, 1, true, vr(src), 0, .Reg(vr(dst)), 64, 0)?
+                .Vextracti64x4 => c.evex(0x33b, 1, true, vr(src), 0, .Reg(vr(dst)), 64, 0, .W512)?
                 .Vextracti128 => c.vex(0x339, 1, false, true, vr(src), 0, .Reg(vr(dst)))?
-                .Vpshufd => c.vex(0x170, 1, false, long, vr(dst), 0, .Reg(vr(src)))?
+                .Vpshufd => c.vector(0x170, 1, false, dst, 0, .Reg(vr(src)), 64)?
                 .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => {
                     let word = op is .Vpsllw | .Vpsrlw | .Vpsraw
                     let digit: u8 = if op is .Vpslld | .Vpsllw { 6 } else if op is .Vpsrld | .Vpsrlw { 2 } else { 4 }
-                    c.vex(if word { 0x171 } else { 0x172 }, 1, false, long, digit, vr(dst), .Reg(vr(src)))?
+                    let code: u16 = if word { 0x171 } else { 0x172 }
+                    if dst.w is .W512 || vr(dst) >= 16 || vr(src) >= 16 {
+                        c.evex(code, 1, false, digit, vr(dst), .Reg(vr(src)), 64, 0, dst.w)?
+                    } else {
+                        c.vex(code, 1, false, long, digit, vr(dst), .Reg(vr(src)))?
+                    }
                 }
             }
             c.buf.push_byte(imm)
@@ -665,6 +694,12 @@ priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { El
             let disp = pr.real_sp_depth.to_i64() + 8 + caller_off.to_i64()
             c.pair(w, 0x8a, gpr(dst), stack_addr(disp, .None, 1))?
         }
+        .StackZero { bytes } => {
+            require_encoding(bytes > 0 && bytes <= 4096 && bytes % 8 == 0, "invalid stack zeroing range")?
+            c.buf.push_bytes([0x41, 0xbb])
+            c.buf.push_u32_le(bytes / 8)
+            c.buf.push_bytes([0x41, 0xff, 0xcb, 0x4a, 0xc7, 0x04, 0xdc, 0, 0, 0, 0, 0x75, 0xf3])
+        }
         .AdjRsp { delta } => {
             require_encoding(delta >= -2147483647 && delta <= 2147483647, "stack adjustment outside imm32")?
             c.group(.W64, 0x80, if delta < 0 { 5 } else { 0 }, rm(.Rsp))?
@@ -683,14 +718,14 @@ priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { El
             let flags = mask.number() | (if zeroing { 0x80 } else { 0 })
             c.evex(if op is .Vmovups { 0x110 } else { 0x16f },
                 if op is .Vmovups { 0 } else if op is .Vmovdqu8 { 3 } else { 2 },
-                op is .Vmovdqu64, vr(dst), 0, .Mem(mem.addr), 64, flags)?
+                op is .Vmovdqu64, vr(dst), 0, .Mem(mem.addr), 64, flags, .W512)?
         }
         .VecStoreMasked { op, src, mask, mem } => {
             require_encoding(mask != .K0 && src.w is .W512 && mem.bytes == 64
                 && mallow.isa.mask_lane(op.mnem()) > 0, "invalid masked store")?
             c.evex(if op is .Vmovups { 0x111 } else { 0x17f },
                 if op is .Vmovups { 0 } else if op is .Vmovdqu8 { 3 } else { 2 },
-                op is .Vmovdqu64, vr(src), 0, .Mem(mem.addr), 64, mask.number())?
+                op is .Vmovdqu64, vr(src), 0, .Mem(mem.addr), 64, mask.number(), .W512)?
         }
         .VecLoad { op, aligned, dst, mem } => c.vec_load(op, aligned, dst, mem)?
         .VecStore { op, aligned, src, mem } => c.vec_store(op, aligned, src, mem)?
@@ -710,8 +745,9 @@ priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { El
         .VecToGpr { op, dst, src, w, out_w } => c.from_vec(op, dst, src, w, out_w)?
         .VecPure { op } => c.pure_vec(op)?
         .VecAluMem { op, dst, lhs, mem } => {
-            require_encoding(op.rrr().width_ok(dst.w) && dst.w == lhs.w && mem.bytes.to_u32() == dst.w.bytes(), "invalid vector memory ALU widths")?
-            c.vector(rrr_opcode(op.rrr()), rrr_prefix(op.rrr()), false, dst, vr(lhs), .Mem(mem.addr), 64)?
+            let broadcast = op is .Vpdpbusd && dst.w is .W512 && mem.bytes == 4
+            require_encoding(op.rrr().width_ok(dst.w) && dst.w == lhs.w && (broadcast || mem.bytes.to_u32() == dst.w.bytes()), "invalid vector memory ALU widths")?
+            c.vector(rrr_opcode(op.rrr()), rrr_prefix(op.rrr()), false, dst, vr(lhs), .Mem(mem.addr), mem.bytes.to_i64())?
         }
         .VecPtestMem { lhs, mem } => {
             require_encoding(!(lhs.w is .W512) && mem.bytes == (if lhs.w is .W256 { 32 } else { 16 }), "invalid vptest width")?
@@ -736,7 +772,8 @@ priv fn encode_proc(pr: X86Proc) -> EncodedProcLayout fails { ElfEmitError } {
             ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
         }
         let end = c.buf.len()
-        require_encoding(end - offsets[pc] <= 15 && end <= 2147483647, "x86 instruction or procedure too large")?
+        let max_size: u64 = if insns[pc] is .StackZero { .. } { 19 } else { 15 }
+        require_encoding(end - offsets[pc] <= max_size && end <= 2147483647, "x86 instruction or procedure too large")?
         offsets.push(end)
         // ELF P names the field, whereas RIP points past the entire insn,
         // including a possible trailing immediate (e.g. C7 /0).

@@ -3,12 +3,12 @@ namespace mallow.isa
 
 pub const MACH_WIRE_MAGIC: u32 = 827152205
 pub const MACH_WIRE_VERSION: u16 = 1
-pub const MACH_SCHEMA_FINGERPRINT: u64 = 15083206935933347756
+pub const MACH_SCHEMA_FINGERPRINT: u64 = 13025573723970604933
 pub const CERT_WIRE_MAGIC: u32 = 826496845
 pub const POLICY_WIRE_MAGIC: u32 = 827348813
 pub const CERT_WIRE_VERSION: u16 = 1
-pub const CERT_SCHEMA_FINGERPRINT: u64 = 13392061328197330571
-pub const MACH_INSN_COUNT: u64 = 61
+pub const CERT_SCHEMA_FINGERPRINT: u64 = 1486996007191915954
+pub const MACH_INSN_COUNT: u64 = 62
 
 pub const MACH_TAG_NOP: u16 = 1
 pub const MACH_TAG_TRAP: u16 = 2
@@ -59,6 +59,7 @@ pub const MACH_TAG_STACK_ARR_LOAD: u16 = 114
 pub const MACH_TAG_STACK_ARR_STORE: u16 = 115
 pub const MACH_TAG_CALLER_STACK_LOAD: u16 = 116
 pub const MACH_TAG_ADJ_RSP: u16 = 117
+pub const MACH_TAG_STACK_ZERO: u16 = 118
 pub const MACH_TAG_CALL_SAFE: u16 = 128
 pub const MACH_TAG_IO_SUBMIT: u16 = 129
 pub const MACH_TAG_IO_RECLAIM: u16 = 130
@@ -226,6 +227,12 @@ pub enum MachVecLoadOp {
     Movss
     Movsd
     Vmovsd
+    Vpmovsxbd
+    Vpmovsxbw
+    Vcvtph2ps
+    Vcvtdq2ps
+    Vcvtps2dq
+    Vsqrtps
 }
 
 @derive(Copy, Eq, Show)
@@ -247,6 +254,7 @@ pub enum MachVecStoreOp {
     Movss
     Movsd
     Vmovsd
+    Vpmovdb
 }
 
 @derive(Copy, Eq, Show)
@@ -293,6 +301,14 @@ pub enum MachVecRROp {
     Vmovdqu64
     Vmovdqa32
     Vmovdqa64
+    Vpmovsxbd
+    Vpmovsxbw
+    Vcvtph2ps
+    Vcvtdq2ps
+    Vcvtps2dq
+    Vsqrtps
+    Vpabsb
+    Vpmovdb
 }
 
 @derive(Copy, Eq, Show)
@@ -347,6 +363,12 @@ pub enum MachVecRRROp {
     Vdivss
     Vmovss
     Vmovsd
+    Vpdpbusd
+    Vpsignb
+    Vdivps
+    Vpackssdw
+    Vpacksswb
+    Vpermd
 }
 
 @derive(Copy, Eq, Show)
@@ -389,6 +411,10 @@ pub enum MachVecMemAluOp {
     Vpandd
     Vpord
     Vpxord
+    Vpdpbusd
+    Vpmulld
+    Vpshufb
+    Vdivps
 }
 
 @derive(Copy, Eq, Show)
@@ -516,6 +542,7 @@ pub enum MachInsn {
     StackArrStore { w: MachWidth, base_disp: i64, index: MachReg, scale: u8, src: MachReg }
     CallerStackLoad { w: MachWidth, dst: MachReg, caller_off: u32 }
     AdjRsp { delta: i64 }
+    StackZero { bytes: u32 }
     CallSafe { callee: u32, io: bool, args: Vec<MachCallArg>, tail_call: bool }
     IoSubmit { reg: MachReg }
     IoReclaim { reg: MachReg }
@@ -693,6 +720,12 @@ priv fn write_mach_vec_load_op(mut out: Vec<u8>, x: MachVecLoadOp) {
         .Movss => out.push(21)
         .Movsd => out.push(22)
         .Vmovsd => out.push(23)
+        .Vpmovsxbd => out.push(24)
+        .Vpmovsxbw => out.push(25)
+        .Vcvtph2ps => out.push(26)
+        .Vcvtdq2ps => out.push(27)
+        .Vcvtps2dq => out.push(28)
+        .Vsqrtps => out.push(29)
     }
 }
 
@@ -715,6 +748,7 @@ priv fn write_mach_vec_store_op(mut out: Vec<u8>, x: MachVecStoreOp) {
         .Movss => out.push(14)
         .Movsd => out.push(15)
         .Vmovsd => out.push(16)
+        .Vpmovdb => out.push(17)
     }
 }
 
@@ -764,6 +798,14 @@ priv fn write_mach_vec_rrop(mut out: Vec<u8>, x: MachVecRROp) {
         .Vmovdqu64 => out.push(16)
         .Vmovdqa32 => out.push(17)
         .Vmovdqa64 => out.push(18)
+        .Vpmovsxbd => out.push(19)
+        .Vpmovsxbw => out.push(20)
+        .Vcvtph2ps => out.push(21)
+        .Vcvtdq2ps => out.push(22)
+        .Vcvtps2dq => out.push(23)
+        .Vsqrtps => out.push(24)
+        .Vpabsb => out.push(25)
+        .Vpmovdb => out.push(26)
     }
 }
 
@@ -819,6 +861,12 @@ priv fn write_mach_vec_rrrop(mut out: Vec<u8>, x: MachVecRRROp) {
         .Vdivss => out.push(47)
         .Vmovss => out.push(48)
         .Vmovsd => out.push(49)
+        .Vpdpbusd => out.push(50)
+        .Vpsignb => out.push(51)
+        .Vdivps => out.push(52)
+        .Vpackssdw => out.push(53)
+        .Vpacksswb => out.push(54)
+        .Vpermd => out.push(55)
     }
 }
 
@@ -863,6 +911,10 @@ priv fn write_mach_vec_mem_alu_op(mut out: Vec<u8>, x: MachVecMemAluOp) {
         .Vpandd => out.push(22)
         .Vpord => out.push(23)
         .Vpxord => out.push(24)
+        .Vpdpbusd => out.push(25)
+        .Vpmulld => out.push(26)
+        .Vpshufb => out.push(27)
+        .Vdivps => out.push(28)
     }
 }
 
@@ -1268,6 +1320,10 @@ pub fn encode_mach_insn(mut out: Vec<u8>, insn: MachInsn) {
             out.push_u16_le(MACH_TAG_ADJ_RSP)
             out.push_u64_le(delta.to_u64())
         }
+        .StackZero { bytes } => {
+            out.push_u16_le(MACH_TAG_STACK_ZERO)
+            out.push_u32_le(bytes)
+        }
         .CallSafe { callee, io, args, tail_call } => {
             out.push_u16_le(MACH_TAG_CALL_SAFE)
             out.push_u32_le(callee)
@@ -1557,6 +1613,12 @@ pub fn vec_load_op(mnemonic: str) -> Option<MachVecLoadOp> {
         "movss" => .Some(.Movss)
         "movsd" => .Some(.Movsd)
         "vmovsd" => .Some(.Vmovsd)
+        "vpmovsxbd" => .Some(.Vpmovsxbd)
+        "vpmovsxbw" => .Some(.Vpmovsxbw)
+        "vcvtph2ps" => .Some(.Vcvtph2ps)
+        "vcvtdq2ps" => .Some(.Vcvtdq2ps)
+        "vcvtps2dq" => .Some(.Vcvtps2dq)
+        "vsqrtps" => .Some(.Vsqrtps)
         _ => .None
     }
 }
@@ -1587,6 +1649,12 @@ pub fn MachVecLoadOp.mnem(op: MachVecLoadOp) -> str {
         .Movss => "movss"
         .Movsd => "movsd"
         .Vmovsd => "vmovsd"
+        .Vpmovsxbd => "vpmovsxbd"
+        .Vpmovsxbw => "vpmovsxbw"
+        .Vcvtph2ps => "vcvtph2ps"
+        .Vcvtdq2ps => "vcvtdq2ps"
+        .Vcvtps2dq => "vcvtps2dq"
+        .Vsqrtps => "vsqrtps"
     }
 }
 
@@ -1609,6 +1677,7 @@ pub fn vec_store_op(mnemonic: str) -> Option<MachVecStoreOp> {
         "movss" => .Some(.Movss)
         "movsd" => .Some(.Movsd)
         "vmovsd" => .Some(.Vmovsd)
+        "vpmovdb" => .Some(.Vpmovdb)
         _ => .None
     }
 }
@@ -1632,6 +1701,7 @@ pub fn MachVecStoreOp.mnem(op: MachVecStoreOp) -> str {
         .Movss => "movss"
         .Movsd => "movsd"
         .Vmovsd => "vmovsd"
+        .Vpmovdb => "vpmovdb"
     }
 }
 
@@ -1656,6 +1726,14 @@ pub fn vec_rr_op(mnemonic: str) -> Option<MachVecRROp> {
         "vmovdqu64" => .Some(.Vmovdqu64)
         "vmovdqa32" => .Some(.Vmovdqa32)
         "vmovdqa64" => .Some(.Vmovdqa64)
+        "vpmovsxbd" => .Some(.Vpmovsxbd)
+        "vpmovsxbw" => .Some(.Vpmovsxbw)
+        "vcvtph2ps" => .Some(.Vcvtph2ps)
+        "vcvtdq2ps" => .Some(.Vcvtdq2ps)
+        "vcvtps2dq" => .Some(.Vcvtps2dq)
+        "vsqrtps" => .Some(.Vsqrtps)
+        "vpabsb" => .Some(.Vpabsb)
+        "vpmovdb" => .Some(.Vpmovdb)
         _ => .None
     }
 }
@@ -1681,6 +1759,14 @@ pub fn MachVecRROp.mnem(op: MachVecRROp) -> str {
         .Vmovdqu64 => "vmovdqu64"
         .Vmovdqa32 => "vmovdqa32"
         .Vmovdqa64 => "vmovdqa64"
+        .Vpmovsxbd => "vpmovsxbd"
+        .Vpmovsxbw => "vpmovsxbw"
+        .Vcvtph2ps => "vcvtph2ps"
+        .Vcvtdq2ps => "vcvtdq2ps"
+        .Vcvtps2dq => "vcvtps2dq"
+        .Vsqrtps => "vsqrtps"
+        .Vpabsb => "vpabsb"
+        .Vpmovdb => "vpmovdb"
     }
 }
 
@@ -1736,6 +1822,12 @@ pub fn vec_rrr_op(mnemonic: str) -> Option<MachVecRRROp> {
         "vdivss" => .Some(.Vdivss)
         "vmovss" => .Some(.Vmovss)
         "vmovsd" => .Some(.Vmovsd)
+        "vpdpbusd" => .Some(.Vpdpbusd)
+        "vpsignb" => .Some(.Vpsignb)
+        "vdivps" => .Some(.Vdivps)
+        "vpackssdw" => .Some(.Vpackssdw)
+        "vpacksswb" => .Some(.Vpacksswb)
+        "vpermd" => .Some(.Vpermd)
         _ => .None
     }
 }
@@ -1792,6 +1884,12 @@ pub fn MachVecRRROp.mnem(op: MachVecRRROp) -> str {
         .Vdivss => "vdivss"
         .Vmovss => "vmovss"
         .Vmovsd => "vmovsd"
+        .Vpdpbusd => "vpdpbusd"
+        .Vpsignb => "vpsignb"
+        .Vdivps => "vdivps"
+        .Vpackssdw => "vpackssdw"
+        .Vpacksswb => "vpacksswb"
+        .Vpermd => "vpermd"
     }
 }
 
@@ -1822,6 +1920,10 @@ pub fn vec_mem_alu_op(mnemonic: str) -> Option<MachVecMemAluOp> {
         "vpandd" => .Some(.Vpandd)
         "vpord" => .Some(.Vpord)
         "vpxord" => .Some(.Vpxord)
+        "vpdpbusd" => .Some(.Vpdpbusd)
+        "vpmulld" => .Some(.Vpmulld)
+        "vpshufb" => .Some(.Vpshufb)
+        "vdivps" => .Some(.Vdivps)
         _ => .None
     }
 }
@@ -1853,6 +1955,10 @@ pub fn MachVecMemAluOp.mnem(op: MachVecMemAluOp) -> str {
         .Vpandd => "vpandd"
         .Vpord => "vpord"
         .Vpxord => "vpxord"
+        .Vpdpbusd => "vpdpbusd"
+        .Vpmulld => "vpmulld"
+        .Vpshufb => "vpshufb"
+        .Vdivps => "vdivps"
     }
 }
 
@@ -1883,6 +1989,10 @@ pub fn MachVecMemAluOp.rrr(op: MachVecMemAluOp) -> MachVecRRROp {
         .Vpandd => .Vpandd
         .Vpord => .Vpord
         .Vpxord => .Vpxord
+        .Vpdpbusd => .Vpdpbusd
+        .Vpmulld => .Vpmulld
+        .Vpshufb => .Vpshufb
+        .Vdivps => .Vdivps
     }
 }
 

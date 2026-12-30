@@ -251,6 +251,7 @@ def parseInsn (toks : List String) : Option Insn :=
   | ["shlx32", d, s, c] => do some (.shlx .w32 (← parseReg d) (← parseReg s) (← parseReg c))
   | ["sarx", d, s, c] => do some (.sarx .w64 (← parseReg d) (← parseReg s) (← parseReg c))
   | ["sarx32", d, s, c] => do some (.sarx .w32 (← parseReg d) (← parseReg s) (← parseReg c))
+  | ["stackZero", n] => do some (.stackZero (← parseNat? n))
   | ["adjRsp", d] => do some (.adjRsp (← parseInt? d))
   | ["ioSubmit", r] => do some (.ioSubmit (← parseReg r))
   | ["ioReclaim", r] => do some (.ioReclaim (← parseReg r))
@@ -373,7 +374,7 @@ def parseCertFile (content : String) : Except String ProgramModule := do
     let toks := splitWS line
     let token := toks.headD ""
     if !inProc && !["STACKBOUND", "PROC", "EXTERN", "PUBLIC"].contains token then throw s!"outside PROC: {line}"
-    let invField := ["REGS","CAPS","IV","TN","DIFF","SUM","SCALED","PREFIX","SEXT32","LIVE","PENDING","SLOT","FREN","BREN","ENDINV"].contains token
+    let invField := ["REGS","CAPS","IV","TN","DIFF","SUM","SCALED","PREFIX","INIT","SEXT32","LIVE","PENDING","SLOT","FREN","BREN","ENDINV"].contains token
     if invField != inInv then throw s!"misplaced certificate record: {line}"
     match toks with
     | ["STACKBOUND", bound] =>
@@ -531,6 +532,9 @@ def parseCertFile (content : String) : Except String ProgramModule := do
         let some count := parseNat? c | throw s!"bad PREFIX: {line}"
         let some bits := parseNat? n | throw s!"bad PREFIX: {line}"
         curAbs := { curAbs with maskPrefixes := ⟨k,vid,count,bits⟩ :: curAbs.maskPrefixes }
+    | ["INIT", n] =>
+        let some bytes := parseNat? n | throw s!"bad INIT: {line}"
+        curAbs := { curAbs with initBytes := bytes }
     | ["SEXT32", vTok] =>
         let some v := parseNat? vTok | throw s!"bad SEXT32: {line}"
         curAbs := { curAbs with sext32 := v :: curAbs.sext32 }

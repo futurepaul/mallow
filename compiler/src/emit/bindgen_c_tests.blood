@@ -316,3 +316,26 @@ test "C header states requires clauses using source names" {
     let ir = c_test_ir("export proc f(s:slice<u32>, x:u64) -> u32 requires x < s.len { return s[x]; }")
     assert generate_c_header(ir, "req").contains("/* requires: x < s.len */\nextern uint32_t f(")
 }
+
+test "bindgen --c emits imported layout, enum and distinct scalar without re-exporting the helper" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_c_import_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let ir = imported_binding_ir(root)?
+        let header = generate_c_header(ir, "main")
+        assert header.contains("typedef struct Doc Doc;")
+        assert header.contains("typedef uint32_t DocId;")
+        assert header.contains("enum { Kind_Full = 1 };")
+        assert !header.contains("classify(")
+        std.sys.write_text("$root/main.h", header)?
+        std.sys.write_text("$root/main.c", """
+            #include "main.h"
+            Kind use(Doc *p, DocId id) {
+                p->kind = Kind_Full;
+                return mw_update((mw_mut_pool_Doc_t){p, 1}, id);
+            }
+            """)?
+        c_test_run(root, "cc", ["-std=c11", "-Wall", "-Werror", "-fsyntax-only", "main.c"])?
+    }
+}

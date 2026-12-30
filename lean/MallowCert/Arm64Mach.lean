@@ -1,0 +1,250 @@
+/- Fixed-width A64 instructions. Branch displacements count instructions from
+   the current PC. Linker-owned immediates are zero in relocatable text. -/
+import MallowCert.Domain
+
+namespace MallowCert.Arm64
+
+inductive Arm64Reg where
+  | x0 | x1 | x2 | x3 | x4 | x5 | x6 | x7
+  | x8 | x9 | x10 | x11 | x12 | x13 | x14 | x15
+  | x16 | x17 | x18 | x19 | x20 | x21 | x22 | x23
+  | x24 | x25 | x26 | x27 | x28 | x29 | x30 | sp
+  | xzr
+  deriving BEq, DecidableEq, Repr
+
+def Arm64Reg.code : Arm64Reg → UInt32
+  | .x0 => 0 | .x1 => 1 | .x2 => 2 | .x3 => 3
+  | .x4 => 4 | .x5 => 5 | .x6 => 6 | .x7 => 7
+  | .x8 => 8 | .x9 => 9 | .x10 => 10 | .x11 => 11
+  | .x12 => 12 | .x13 => 13 | .x14 => 14 | .x15 => 15
+  | .x16 => 16 | .x17 => 17 | .x18 => 18 | .x19 => 19
+  | .x20 => 20 | .x21 => 21 | .x22 => 22 | .x23 => 23
+  | .x24 => 24 | .x25 => 25 | .x26 => 26 | .x27 => 27
+  | .x28 => 28 | .x29 => 29 | .x30 => 30 | .sp => 31
+  | .xzr => 31
+
+inductive Arm64VReg where
+  | v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7
+  | v8 | v9 | v10 | v11 | v12 | v13 | v14 | v15
+  | v16 | v17 | v18 | v19 | v20 | v21 | v22 | v23
+  | v24 | v25 | v26 | v27 | v28 | v29 | v30 | v31
+  deriving BEq, DecidableEq, Repr
+
+def Arm64VReg.code : Arm64VReg → UInt32
+  | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
+  | .v4 => 4 | .v5 => 5 | .v6 => 6 | .v7 => 7
+  | .v8 => 8 | .v9 => 9 | .v10 => 10 | .v11 => 11
+  | .v12 => 12 | .v13 => 13 | .v14 => 14 | .v15 => 15
+  | .v16 => 16 | .v17 => 17 | .v18 => 18 | .v19 => 19
+  | .v20 => 20 | .v21 => 21 | .v22 => 22 | .v23 => 23
+  | .v24 => 24 | .v25 => 25 | .v26 => 26 | .v27 => 27
+  | .v28 => 28 | .v29 => 29 | .v30 => 30 | .v31 => 31
+
+inductive Arm64Cond where
+  | eq | ne | hs | lo | mi | pl | vs | vc
+  | hi | ls | ge | lt | gt | le
+  deriving BEq, DecidableEq, Repr
+
+def Arm64Cond.code : Arm64Cond → UInt32
+  | .eq => 0 | .ne => 1 | .hs => 2 | .lo => 3
+  | .mi => 4 | .pl => 5 | .vs => 6 | .vc => 7
+  | .hi => 8 | .ls => 9 | .ge => 10 | .lt => 11
+  | .gt => 12 | .le => 13
+
+inductive Arm64Width where
+  | w32 | w64
+  deriving BEq, DecidableEq, Repr
+
+def Arm64Width.sf : Arm64Width → UInt32
+  | .w32 => 0 | .w64 => 0x80000000
+
+def Arm64Width.bits : Arm64Width → Nat
+  | .w32 => 32 | .w64 => 64
+
+inductive Alu where
+  | add | sub | and | orr | eor | mul | sdiv | udiv | lsl | lsr | asr
+  deriving BEq, Repr
+
+def Alu.opcode : Alu → UInt32
+  | .add => 0x0b000000 | .sub => 0x4b000000
+  | .and => 0x0a000000 | .orr => 0x2a000000 | .eor => 0x4a000000
+  | .mul => 0x1b007c00 | .sdiv => 0x1ac00c00 | .udiv => 0x1ac00800
+  | .lsl => 0x1ac02000 | .lsr => 0x1ac02400 | .asr => 0x1ac02800
+
+inductive Ext where
+  | uxtb | uxth | sxtb | sxth | sxtw
+  deriving BEq, Repr
+
+inductive Neon where
+  | add16b | add4s | fadd4s | fmin4s | fmax4s | fmul4s | fmla4s
+  deriving BEq, Repr
+
+def Neon.opcode : Neon → UInt32
+  | .add16b => 0x4e208400 | .add4s => 0x4ea08400
+  | .fadd4s => 0x4e20d400 | .fmin4s => 0x4ea0f400
+  | .fmax4s => 0x4e20f400 | .fmul4s => 0x6e20dc00 | .fmla4s => 0x4e20cc00
+
+inductive Offset where
+  | scaled (units : BitVec 12)
+  | unscaled (bytes : BitVec 9)
+  | index (reg : Arm64Reg) (scaled : Bool)
+  deriving Repr
+
+def Offset.encode : Offset → UInt32
+  | .scaled u => (0x01000000 : UInt32) ||| (u.toNat.toUInt32 <<< 10)
+  | .unscaled b => b.toNat.toUInt32 <<< 12
+  | .index m scale => (0x00206800 : UInt32) ||| (m.code <<< 16) ||| (if scale then (0x1000 : UInt32) else 0)
+
+inductive Access where
+  | ldr (w : Arm64Width) | str (w : Arm64Width)
+  | ldrb | strb | ldrh | strh | ldrsb | ldrsh | ldrsw
+  deriving Repr
+
+def Access.opcode : Access → UInt32
+  | .ldr .w64 => (0xf8400000 : UInt32) | .str .w64 => (0xf8000000 : UInt32)
+  | .ldr .w32 => (0xb8400000 : UInt32) | .str .w32 => (0xb8000000 : UInt32)
+  | .ldrb => (0x38400000 : UInt32) | .strb => (0x38000000 : UInt32)
+  | .ldrh => (0x78400000 : UInt32) | .strh => (0x78000000 : UInt32)
+  | .ldrsb => (0x38800000 : UInt32) | .ldrsh => (0x78800000 : UInt32) | .ldrsw => (0xb8800000 : UInt32)
+
+inductive ScalarFP where
+  | fadd | fsub | fmul | fdiv | fmin | fmax
+  deriving Repr
+
+def ScalarFP.opcode : ScalarFP → UInt32
+  | .fadd => 0x1e202800 | .fsub => 0x1e203800
+  | .fmul => 0x1e200800 | .fdiv => 0x1e201800
+  | .fmin => 0x1e205800 | .fmax => 0x1e204800
+
+inductive Arm64Insn where
+  | alu (op : Alu) (w : Arm64Width) (d n m : Arm64Reg)
+  | addShift (w : Arm64Width) (d n m : Arm64Reg) (shift : BitVec 6)
+  | adjustSP (sub : Bool) (m : Arm64Reg)
+  | mvn (w : Arm64Width) (d n : Arm64Reg)
+  | bitOne (xor : Bool) (d n : Arm64Reg)
+  | addImm (sub : Bool) (w : Arm64Width) (d n : Arm64Reg) (k : BitVec 12)
+  | madd (sub : Bool) (w : Arm64Width) (d n m a : Arm64Reg)
+  | mov (w : Arm64Width) (d n : Arm64Reg)
+  | movz (w : Arm64Width) (d : Arm64Reg) (k : UInt16) (hw : BitVec 2)
+  | movk (w : Arm64Width) (d : Arm64Reg) (k : UInt16) (hw : BitVec 2)
+  | cmp (w : Arm64Width) (n m : Arm64Reg)
+  | cmpImm (w : Arm64Width) (n : Arm64Reg) (k : BitVec 12)
+  | tst (w : Arm64Width) (n m : Arm64Reg)
+  | tstByte (n : Arm64Reg)
+  | cset (w : Arm64Width) (d : Arm64Reg) (c : Arm64Cond)
+  | csel (w : Arm64Width) (d n m : Arm64Reg) (c : Arm64Cond)
+  | extend (e : Ext) (d n : Arm64Reg)
+  | mem (op : Access) (t n : Arm64Reg) (off : Offset)
+  | ldrQ (t : Arm64VReg) (n : Arm64Reg) (off : Offset)
+  | strQ (t : Arm64VReg) (n : Arm64Reg) (off : Offset)
+  | stp (a b : Arm64Reg) -- [sp, #-16]!
+  | ldp (a b : Arm64Reg) -- [sp], #16
+  | b (delta : BitVec 26)
+  | bCond (c : Arm64Cond) (delta : BitVec 19)
+  | cbz (w : Arm64Width) (n : Arm64Reg) (delta : BitVec 19)
+  | cbnz (w : Arm64Width) (n : Arm64Reg) (delta : BitVec 19)
+  | tbnz63 (n : Arm64Reg) (delta : BitVec 14)
+  | bl (symbol : String)
+  | ret
+  | adrp (d : Arm64Reg) (symbol : String)
+  | addLo12 (d n : Arm64Reg) (symbol : String)
+  | brk (k : UInt16)
+  | memS (store : Bool) (t : Arm64VReg) (n : Arm64Reg) (off : Offset)
+  | scalar (op : ScalarFP) (d n m : Arm64VReg)
+  | fmadd (d n m a : Arm64VReg)
+  | fneg (d n : Arm64VReg)
+  | fsqrt (d n : Arm64VReg)
+  | fcmp (n : Arm64VReg) (m : Option Arm64VReg)
+  | fmov (d n : Arm64VReg)
+  | toS (d : Arm64VReg) (n : Arm64Reg)
+  | fromS (d : Arm64Reg) (n : Arm64VReg)
+  | cvtf (unsigned : Bool) (d : Arm64VReg) (n : Arm64Reg)
+  | fcvtz (unsigned : Bool) (d : Arm64Reg) (n : Arm64VReg)
+  | neon (op : Neon) (d n m : Arm64VReg)
+  deriving Repr
+
+private def r3 (d n m : Arm64Reg) : UInt32 := d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+private def wide (w : Arm64Width) (d : Arm64Reg) (k : UInt16) (hw : BitVec 2) : UInt32 :=
+  w.sf ||| d.code ||| (k.toUInt32 <<< 5) ||| (hw.toNat.toUInt32 <<< 21)
+
+def encodeArm64 : Arm64Insn → UInt32
+  | .alu op w d n m => w.sf ||| op.opcode ||| r3 d n m
+  | .addShift w d n m k => w.sf ||| (0x0b000000 : UInt32) ||| r3 d n m ||| (k.toNat.toUInt32 <<< 10)
+  | .adjustSP sub m => (if sub then (0xcb2063ff : UInt32) else 0x8b2063ff) ||| (m.code <<< 16)
+  | .mvn w d n => w.sf ||| (0x2a2003e0 : UInt32) ||| d.code ||| (n.code <<< 16)
+  | .bitOne xor d n => (if xor then (0x52000000 : UInt32) else 0x12000000) ||| d.code ||| (n.code <<< 5)
+  | .addImm sub w d n k => w.sf ||| (if sub then (0x51000000 : UInt32) else (0x11000000 : UInt32)) |||
+      d.code ||| (n.code <<< 5) ||| (k.toNat.toUInt32 <<< 10)
+  | .madd sub w d n m a => w.sf ||| (if sub then (0x1b008000 : UInt32) else (0x1b000000 : UInt32)) |||
+      r3 d n m ||| (a.code <<< 10)
+  | .mov w d n => w.sf ||| d.code ||| (if d == .sp || n == .sp then
+      (0x11000000 : UInt32) ||| (n.code <<< 5) else (0x2a0003e0 : UInt32) ||| (n.code <<< 16))
+  | .movz w d k hw => (0x52800000 : UInt32) ||| wide w d k hw
+  | .movk w d k hw => (0x72800000 : UInt32) ||| wide w d k hw
+  | .cmp w n m => w.sf ||| (0x6b000000 : UInt32) ||| r3 .xzr n m
+  | .cmpImm w n k => w.sf ||| (0x7100001f : UInt32) ||| (n.code <<< 5) ||| (k.toNat.toUInt32 <<< 10)
+  | .tst w n m => w.sf ||| (0x6a000000 : UInt32) ||| r3 .xzr n m
+  | .tstByte n => (0x72001c1f : UInt32) ||| (n.code <<< 5)
+  | .cset w d c => w.sf ||| (0x1a9f07e0 : UInt32) ||| d.code ||| ((c.code ^^^ 1) <<< 12)
+  | .csel w d n m c => w.sf ||| (0x1a800000 : UInt32) ||| r3 d n m ||| (c.code <<< 12)
+  | .extend e d n =>
+    let op : UInt32 := match e with
+      | .uxtb => (0x53001c00 : UInt32) | .uxth => (0x53003c00 : UInt32)
+      | .sxtb => (0x93401c00 : UInt32) | .sxth => (0x93403c00 : UInt32) | .sxtw => (0x93407c00 : UInt32)
+    op ||| d.code ||| (n.code <<< 5)
+  | .mem op t n off => op.opcode ||| t.code ||| (n.code <<< 5) ||| off.encode
+  | .ldrQ t n off => (0x3cc00000 : UInt32) ||| t.code ||| (n.code <<< 5) ||| off.encode
+  | .strQ t n off => (0x3c800000 : UInt32) ||| t.code ||| (n.code <<< 5) ||| off.encode
+  | .stp a b => (0xa9bf03e0 : UInt32) ||| a.code ||| (b.code <<< 10)
+  | .ldp a b => (0xa8c103e0 : UInt32) ||| a.code ||| (b.code <<< 10)
+  | .b k => (0x14000000 : UInt32) ||| k.toNat.toUInt32
+  | .bCond c k => (0x54000000 : UInt32) ||| c.code ||| (k.toNat.toUInt32 <<< 5)
+  | .cbz w n k => w.sf ||| (0x34000000 : UInt32) ||| n.code ||| (k.toNat.toUInt32 <<< 5)
+  | .cbnz w n k => w.sf ||| (0x35000000 : UInt32) ||| n.code ||| (k.toNat.toUInt32 <<< 5)
+  | .tbnz63 n k => (0xb7f80000 : UInt32) ||| n.code ||| (k.toNat.toUInt32 <<< 5)
+  | .bl _symbol => (0x94000000 : UInt32)
+  | .ret => (0xd65f03c0 : UInt32)
+  | .adrp d _symbol => (0x90000000 : UInt32) ||| d.code
+  | .addLo12 d n _symbol => (0x91000000 : UInt32) ||| d.code ||| (n.code <<< 5)
+  | .brk k => (0xd4200000 : UInt32) ||| (k.toUInt32 <<< 5)
+  | .memS store t n off => (if store then (0xbc000000 : UInt32) else 0xbc400000) |||
+      t.code ||| (n.code <<< 5) ||| off.encode
+  | .scalar op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+  | .fmadd d n m a => (0x1f000000 : UInt32) ||| d.code ||| (n.code <<< 5) |||
+      (m.code <<< 16) ||| (a.code <<< 10)
+  | .fneg d n => (0x1e214000 : UInt32) ||| d.code ||| (n.code <<< 5)
+  | .fsqrt d n => (0x1e21c000 : UInt32) ||| d.code ||| (n.code <<< 5)
+  | .fcmp n m => (0x1e202000 : UInt32) ||| (n.code <<< 5) |||
+      (match m with | none => 8 | some v => v.code <<< 16)
+  | .fmov d n => (0x1e204000 : UInt32) ||| d.code ||| (n.code <<< 5)
+  | .toS d n => (0x1e270000 : UInt32) ||| d.code ||| (n.code <<< 5)
+  | .fromS d n => (0x1e260000 : UInt32) ||| d.code ||| (n.code <<< 5)
+  | .cvtf u d n => (if u then (0x9e230000 : UInt32) else 0x9e220000) ||| d.code ||| (n.code <<< 5)
+  | .fcvtz u d n => (if u then (0x9e390000 : UInt32) else 0x9e380000) ||| d.code ||| (n.code <<< 5)
+  | .neon op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+
+private def Offset.valid : Offset → Bool
+  | .index m _ => m != .sp
+  | .scaled _ | .unscaled _ => true
+
+/-- Register 31 has a context-dependent meaning. Reject aliases that would
+    give the instruction and the encoded word different semantics. -/
+def Arm64Insn.valid : Arm64Insn → Bool
+  | .alu _ _ d n m | .csel _ d n m _ => ![d,n,m].contains .sp
+  | .addShift w d n m k => ![d,n,m].contains .sp && k.toNat < w.bits
+  | .adjustSP _ m | .tstByte m | .cset _ m _ | .cbz _ m _ | .cbnz _ m _
+  | .tbnz63 m _ | .adrp m _ | .toS _ m | .fromS m _ | .cvtf _ _ m | .fcvtz _ m _ => m != .sp
+  | .mvn _ d n | .bitOne _ d n | .cmp _ d n | .tst _ d n | .extend _ d n
+  | .stp d n => d != .sp && n != .sp
+  | .ldp a other => a != .sp && other != .sp && a != other
+  | .addImm _ _ d n _ | .addLo12 d n _ => d != .xzr && n != .xzr
+  | .madd _ _ d n m a => ![d,n,m,a].contains .sp
+  | .mov _ d n => !([d,n].contains .sp && [d,n].contains .xzr)
+  | .movz w d _ hw | .movk w d _ hw => d != .sp && hw.toNat * 16 < w.bits
+  | .cmpImm _ n _ => n != .xzr
+  | .mem _ t n off => t != .sp && n != .xzr && off.valid
+  | .ldrQ _ n off | .strQ _ n off | .memS _ _ n off => n != .xzr && off.valid
+  | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .scalar .. | .fmadd .. | .fneg ..
+  | .fsqrt .. | .fcmp .. | .fmov .. | .neon .. => true
+
+end MallowCert.Arm64

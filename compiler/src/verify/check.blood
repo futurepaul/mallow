@@ -638,7 +638,7 @@ pub fn step_op(
             st.caps.insert(d, .Int)
             st.pool_tags.insert(d, .Const)
             if !float_text.is_empty() || ty.is_float() {
-                if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && !(ty is .Prim(.F32)) {
+                if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && !(ty is .Prim(.F32 | .F64)) {
                     diags.push(mallow.diag.Diag.at("E0302", span, "floating-point constant is not supported in x86_64 safe proc"))
                 }
             } else {
@@ -681,7 +681,8 @@ pub fn step_op(
             let s = operand.idx
             let dty = pr.vals[d.to_u64()].ty
             let sty = pr.vals[s.to_u64()].ty
-            if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && (dty.is_float() || sty.is_float()) {
+            if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && (dty.is_float() || sty.is_float())
+                && !(uop is .Neg && dty == sty && sty is .Prim(.F32 | .F64)) {
                 diags.push(mallow.diag.Diag.at("E0302", span, "floating-point unary op is not supported in x86_64 safe proc"))
             }
             st.caps.insert(d, RegCap.derived(st.caps.get_cloned(s) ?? .Int, .Int))
@@ -1133,10 +1134,10 @@ pub fn step_op(
                 }
             }
         }
-        .ScalarBitOp { op: bop, dst, src, bits } => {
+        .ScalarBitOp { op: bop, dst, src, bits, expression } => {
             let d = dst.idx
             let s = src.idx
-            if check_mode && (bop == "bsf" || bop == "bsr" || (bop == "tzcnt" && bits == 32)) {
+            if check_mode && (bop == "bsf" || bop == "bsr" || (bop == "tzcnt" && (bits == 32 || expression))) {
                 if !nonzero_at_width(st, s, bits) {
                     diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove operand to '$bop' is non-zero"))
                 }
@@ -1254,7 +1255,8 @@ pub fn step_op(
         }
         .Call { dst, callee, args } => {
             if check_mode {
-                if st.ymm_live && !inline_min_max(idx, callee, args.len()) {
+                if st.ymm_live && !inline_min_max(idx, callee, args.len())
+                    && !((mallow.ir.float_builtin(callee) || callee == "mulhi") && !idx.proc_by_name.contains(callee)) {
                     diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans call to '$callee' without `vzeroupper`"))
                 }
                 check_arg_aliasing(st, args, span, mut diags)
@@ -1543,7 +1545,7 @@ priv fn step_binop(
     let rty = pr.vals[r.to_u64()].ty
     let is_fp = ty.is_float() || lty.is_float() || rty.is_float()
     if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && is_fp
-        && !(ty is .Prim(.F32) && mallow.ir.f32_binary(lty, rty, bop)) {
+        && !mallow.ir.float_binary(lty, rty, bop) {
         diags.push(mallow.diag.Diag.at("E0302", span, "floating-point binary operation is not supported in x86_64 safe proc"))
     }
 
@@ -1857,7 +1859,7 @@ priv fn step_cast(
     if st.non_uniform.contains(s) { let _ = st.non_uniform.insert(d) }
     let from_ty = pr.vals[s.to_u64()].ty
     if to_ty.is_float() || from_ty.is_float() {
-        if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) {
+        if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && !mallow.ir.float_cast(from_ty, to_ty) {
             diags.push(mallow.diag.Diag.at("E0302", span, "floating-point cast is not supported in x86_64 safe proc"))
         }
         return
@@ -2466,7 +2468,7 @@ priv fn check_call_args(
             .Prim(_) | .Enum { .. } => {
                 if !arg_cap.is_int() {
                     diags.push(mallow.diag.Diag.at("E0358", span, "cannot pass pointer/handle '${arg_ty.display()}' as scalar argument $arg_num of '${sig.name}'"))
-                } else if param.ty.is_float() != arg_ty.is_float() {
+                } else if (param.ty.is_float() || arg_ty.is_float()) && param.ty != arg_ty {
                     diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects '${param.ty.display()}', got '${arg_ty.display()}'"))
                 }
             }
@@ -3238,13 +3240,7 @@ priv fn check_vector_registers(
     idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut diags: Vec<mallow.diag.Diag>
 ) {
     let regs: Map<str, u64> = Map.new()
-    if !(pr.kind is .Gpu | .Unsafe) && pr.vals.any({ v => v.ty is .Prim(.F32) }) {
-        // A host IO procedure may simply forward an ABI argument to GPU dispatch.
-        if !idx.has_x86_f32() && pr.ops.any({ op =>
-            op.dst_val() is .Some(d) && pr.vals[d.to_u64()].ty is .Prim(.F32)
-        }) {
-            diags.push(mallow.diag.Diag.at("E0302", pr.span, "x86 f32 operations require target feature `+avx` or `+avx2`"))
-        }
+    if !(pr.kind is .Gpu | .Unsafe) && pr.vals.any({ v => v.ty is .Prim(.F32 | .F64) }) {
         for edge in pr.edges {
             if edge.kind is .CondTrue(c) && pr.vals[c.idx.to_u64()].ty.is_float() {
                 diags.push(mallow.diag.Diag.at("E0302", pr.span, "floating-point branch condition is unsupported"))
@@ -3301,7 +3297,8 @@ priv fn check_vector_registers(
                 diags.push(mallow.diag.Diag.at("E0302", sp, "wide vector lease read after vzeroupper without reinitialization"))
                 return
             }
-            if live != 0 && pr.ops[oi] is .Call { callee, args, .. } && !inline_min_max(idx, callee, args.len()) {
+            if live != 0 && pr.ops[oi] is .Call { callee, args, .. } && !inline_min_max(idx, callee, args.len())
+                    && !((mallow.ir.float_builtin(callee) || callee == "mulhi") && !idx.proc_by_name.contains(callee)) {
                 let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
                 diags.push(mallow.diag.Diag.at("E0302", sp, "vector value live across call to '$callee' in a caller-saved vector register"))
                 return

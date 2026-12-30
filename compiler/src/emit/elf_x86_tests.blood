@@ -366,7 +366,7 @@ priv fn vec_cases(mut body: Vec<mallow.isa.MachInsn>) {
             if long && op is .Vmovd | .Vmovq | .Movd | .Movq { continue }
             let out_w: mallow.isa.MachWidth = match op {
                 .Vmovq | .Movq => .W64
-                .Vmovd | .Movd => .W32
+                .Cvttss2si | .Cvttsd2si | .Vmovd | .Movd => .W32
                 .Vpmovmskb => if long { .W32 } else { .W16 }
                 .Vmovmskpd | .Vmovmskps => .W8
             }
@@ -1891,6 +1891,134 @@ test "ELF64 stack u32 and tagged pool indices reuse the guarded normalized value
                 write_at(b,2,0,0,0,0,x);
                 if (b[0] || b[1] != 1 || pool_read(p,2,0,0,0,0,x) != 42) return 1;
                 return pool_read(p,1,0,0,0,0,x) != 0;
+            }
+            """)?
+    }
+}
+
+test "scalar float IEEE C11 oracle on Lean-checked SSE2 and AVX2 objects" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = std.sys.Fs.read_text("../tests/scalar_float/scalar.mlw")?
+        let oracle = std.sys.Fs.read_text("../tests/scalar_float/oracle.c")?
+        let enabled = src.replace("target x86_64;", "target x86_64(+avx2);")
+        for code in [src, enabled] {
+            let avx = code.contains("+avx2")
+            let xm = verified_probe(code)?
+            let ir = c_test_ir(code)
+            let tmp = std.r#test.TempDir.with_prefix("mw_scalar_fp_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let (_, dump) = mallow.verify.inspect_object("$dir/direct.o", deterministic_object(xm)?)?
+            if avx {
+                assert dump.contains("vmovsd") && dump.contains("vdivss")
+            } else {
+                assert !dump.contains("\tv")
+                for pr in xm.procs {
+                    let layout = encode_x86_proc_bytes(pr)?
+                    for pc in layout.offsets {
+                        if pc < layout.bytes.len() {
+                            let lead = layout.bytes[pc]
+                            assert lead != 0xc4 && lead != 0xc5 && lead != 0x62
+                        }
+                    }
+                }
+            }
+            let count: u64 = 0
+            for pr in xm.procs { if pr.body is .Safe(insns) { count += insns.len() } }
+            compare_gas(dir, xm, count)?
+            std.sys.write_text("$dir/kernel.h", generate_c_header(ir, "scalar"))?
+            std.sys.write_text("$dir/abi.s", emit_abi_fingerprint_asm(ir, "scalar"))?
+            std.sys.write_text("$dir/main.c", oracle)?
+            c_test_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Werror", "main.c", "direct.o", "abi.s", "-lm", "-o", "live"])?
+            c_test_run(dir, "$dir/live", [])?
+        }
+    }
+}
+
+test "scalar float encodings match GNU as byte for byte in high XMM and GPR banks" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let ir = c_test_ir("target x86_64(+avx2); export proc probe(a:u64,b:u64,c:u64,d:u64,p:mut ptr<u64>) {}")
+        let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
+        let body: Vec<mallow.isa.MachInsn> = []
+        let ops: Vec<mallow.isa.MachSseOp> = [.Movss,.Movsd,.Addss,.Addsd,.Subss,.Subsd,.Mulss,.Mulsd,
+            .Divss,.Divsd,.Minss,.Minsd,.Maxss,.Maxsd,.Sqrtss,.Sqrtsd,.Cvtss2sd,.Cvtsd2ss,.Ucomiss,.Ucomisd]
+        let regs: Vec<mallow.isa.MachReg> = [.R8,.R9,.R10,.R11,.R12,.R13,.R14,.R15]
+        for i in 0..regs.len() {
+            let x = xmm((8+i).to_u8())?
+            let y = xmm((15-i).to_u8())?
+            for op in ops { body.push(.VecPure { op: .Sse { op, dst: x, src: y } }) }
+            let vex: Vec<mallow.isa.MachVecRRROp> = [.Vdivss, .Vmovss, .Vmovsd]
+            for op in vex { body.push(.VecPure { op: .RRR { op, dst: x, lhs: x, rhs: y } }) }
+            for dbl in [false, true] {
+                let mem = mallow.isa.MachVecMem { addr: edge_addr(.R8, .None, 1, 0), bytes: if dbl { 8 } else { 4 } }
+                for avx in [false, true] {
+                    let load: mallow.isa.MachVecLoadOp = if avx { if dbl { .Vmovsd } else { .Vmovss } }
+                        else { if dbl { .Movsd } else { .Movss } }
+                    let store: mallow.isa.MachVecStoreOp = if avx { if dbl { .Vmovsd } else { .Vmovss } }
+                        else { if dbl { .Movsd } else { .Movss } }
+                    body.push(.VecLoad { op: load, aligned: false, dst: x, mem })
+                    body.push(.VecStore { op: store, aligned: false, src: x, mem })
+                }
+            }
+        }
+        // All memory accesses precede reuse of R8, which held the pointer.
+        for i in 0..regs.len() {
+            let r = regs[i]
+            let x = xmm((8+i).to_u8())?
+            if i >= 4 { body.push(.StackStore { reg: r, disp: 0, is_push: true }) }
+            let widths: Vec<mallow.isa.MachWidth> = [.W32, .W64]
+            for w in widths {
+                body.push(.VecToGpr { op: if w is .W64 { .Movq } else { .Movd }, dst: r, src: x, w, out_w: w })
+                body.push(.GprToVec { op: if w is .W64 { .Movq } else { .Movd }, dst: x, src: r, w })
+                for dbl in [false, true] {
+                    body.push(.GprToVec { op: if dbl { .Cvtsi2sd } else { .Cvtsi2ss }, dst: x, src: r, w })
+                    body.push(.VecToGpr { op: if dbl { .Cvttsd2si } else { .Cvttss2si }, dst: r, src: x, w, out_w: w })
+                }
+            }
+            if i >= 4 { body.push(.StackLoad { reg: r, disp: 0, is_pop: true }) }
+        }
+        body.push(.Ret)
+        xm.procs[0].body = .Safe(body)
+        xm.procs[0].local_stack_bytes = 8
+        xm.procs[0].real_sp_depth = 8
+        let bytes = deterministic_object(xm)?
+        let wire = serialize_lean_cert(ir, xm, .Inproc)?
+        assert mallow.verify.check_object_wire_inproc(mallow.verify.public_policy_wire(ir), wire.cert_wire, bytes) is .Ok
+        let tmp = std.r#test.TempDir.with_prefix("mw_sse_bytes_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let _ = mallow.verify.inspect_object("$dir/direct.o", bytes)?
+        std.sys.write_text("$dir/gas.s", emit_gas(xm))?
+        c_test_run(dir, "as", ["--64", "-o", "gas.o", "gas.s"])?
+        for name in ["direct", "gas"] {
+            c_test_run(dir, "objcopy", ["-O", "binary", "-j", ".text", "$name.o", "$name.bin"])?
+        }
+        assert std.sys.Fs.read("$dir/direct.bin")? == std.sys.Fs.read("$dir/gas.bin")?
+    }
+}
+
+test "scalar count expressions and unsigned mulhi preserve live RDX" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64(+popcnt,+lzcnt,+bmi1);
+            export proc count64(x:u64)->u64 {
+                if x == 0 { return 0; }
+                return tzcnt(x) + lzcnt(x) + popcnt(x);
+            }
+            export proc count32(x:u32)->u32 {
+                if x == 0 { return 0; }
+                return tzcnt(x) + lzcnt(x) + popcnt(x);
+            }
+            export proc high(x:u64,y:u64,z:u64)->u64 { return mulhi(x,y) + z; }
+            """)?
+        link_and_run(xm, """
+            uint64_t count64(uint64_t);
+            uint32_t count32(uint32_t);
+            uint64_t high(uint64_t, uint64_t, uint64_t);
+            int main(void) {
+                if (count64(8) != 64 || count32(8) != 32) return 1;
+                if (count64(0x58) != 63 || count32(0x58) != 31) return 2;
+                return high(UINT64_MAX,UINT64_MAX,7) != 5;
             }
             """)?
     }

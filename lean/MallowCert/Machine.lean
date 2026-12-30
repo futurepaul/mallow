@@ -177,6 +177,24 @@ def evalCond (c : Cond) (f : Flags) : Bool :=
   | .gtS => !f.zf && (f.sf == f.of)
   | .leS => f.zf || (f.sf != f.of)
 
+/-- SSE UCOMIS under masked MXCSR exceptions. The magnitude encoding is
+monotone except for NaNs. PF is not observed by our condition codes:
+ZF && CF uniquely identifies unordered, ZF && !CF identifies equality. -/
+def ucomisFlags (dbl : Bool) (a b : BitVec 512) : Flags :=
+  let sign : Nat := if dbl then 2^63 else 2^31
+  let inf : Nat := if dbl then 0x7ff0000000000000 else 0x7f800000
+  let x := a.toNat % sign
+  let y := b.toNat % sign
+  let sx := a.getLsbD (if dbl then 63 else 31)
+  let sy := b.getLsbD (if dbl then 63 else 31)
+  if x > inf || y > inf then { zf := true, cf := true }
+  else if x == y && (x == 0 || sx == sy) then { zf := true }
+  else { cf := if sx != sy then sx else if sx then x > y else x < y }
+
+#guard ucomisFlags true 0x8000000000000000 0 == { zf := true }
+#guard ucomisFlags false 0x7f800001 1 == { zf := true, cf := true }
+#guard ucomisFlags true 0xfff0000000000000 0xbff0000000000000 == { cf := true }
+
 /-- Region identifiers for non-stack objects (slices, structs and globals). -/
 abbrev RegionId := Nat
 
@@ -468,6 +486,7 @@ inductive Insn where
   | vecLoad (aligned : Bool) (mem : VecMem)
   | vecStore (aligned : Bool) (mem : VecMem)
   | vecPure
+  | ucomis (dbl : Bool) (lhs rhs : Fin 32)
   | vecPtest (aligned : Bool) (mem : Option VecMem)
   | vecToGpr (dst : Reg) (dstW outBits : Width)
   | gprToVec (src : Reg)
@@ -505,7 +524,7 @@ def Insn.stackSafe : Insn → Bool
   | .count _ _ (.mem _) | .crc32 _ (.mem _)
   | .nop | .assertFact .. | .movImm .. | .movzxMem .. | .movsxMem .. | .loadMem .. | .storeImm ..
   | .aluImm .. | .incDec .. | .setcc .. | .unary64 .. | .rotateCL .. | .cqo .. | .jmp ..
-  | .jcc .. | .stackLoad .. | .bswap .. | .aluMem .. | .vecLoad .. | .vecStore .. | .vecPure
+  | .jcc .. | .stackLoad .. | .bswap .. | .aluMem .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis ..
   | .vecPtest .. | .vecToGpr .. | .adjRsp .. | .callSafe .. | .ioSubmit .. | .ioReclaim ..
   | .neg .. | .callerStackLoad .. | .trap | .ret | .unsafeOp => true
 
@@ -983,6 +1002,8 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
             .next { s with pc := s.pc+1, regs := s.regs.set dst (evalAlu op m.width (s.regs.get dst) x),
                            flags := aluFlags op m.width (s.regs.get dst) x s.flags }
       | .vecPure => .next s.vecStep
+      | .ucomis dbl l r =>
+          .next { s with pc := s.pc+1, flags := ucomisFlags dbl (s.vregs l) (s.vregs r) }
       | .gprToVec src => if src == .rsp then .fault else .next s.vecStep
       | .vecLoad aligned m =>
           if vecReadable s maxRid aligned m then .next s.vecStep else .fault

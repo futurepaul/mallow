@@ -224,6 +224,13 @@ def parseInsn (toks : List String) : Option Insn :=
   | ["bswap", w, d] => do return .bswap (← parseWidth w) (← parseReg d)
   | "scalarMem" :: op :: d :: rest => do parseScalarInsn op d (.mem (← parseMemOp rest))
   | "aluMem" :: op :: d :: rest => do return .aluMem (← parseAluOp op) (← parseReg d) (← parseMemOp rest)
+  | ["ucomis", dbl, lhs, rhs] => do
+      let l ← parseNat? lhs
+      let r ← parseNat? rhs
+      if hl : l < 16 then
+        if hr : r < 16 then return .ucomis (← parseBit dbl) ⟨l, by omega⟩ ⟨r, by omega⟩
+        else failure
+      else failure
   | ["vecPure"] => some .vecPure
   | ["gprToVec", r] => do return .gprToVec (← parseReg r)
   | ["vecToGpr", r, w, bits] => do return .vecToGpr (← parseReg r) (← parseWidth w) (← parseWidth bits)

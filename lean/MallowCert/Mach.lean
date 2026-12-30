@@ -27,20 +27,24 @@ inductive VecLoadOp where
   | vpbroadcastd | vpbroadcastq | movd | movq
   | vmovss | vmovups | vmovaps | vbroadcastss
   | vmovdqu8 | vmovdqu32 | vmovdqu64 | vmovdqa32 | vmovdqa64
+  | movss | movsd | vmovsd
   deriving BEq, Repr
 
 inductive VecStoreOp where
   | vmovdqa | vmovdqu | vmovd | vmovq | movd | movq
   | vmovss | vmovups | vmovaps
   | vmovdqu8 | vmovdqu32 | vmovdqu64 | vmovdqa32 | vmovdqa64
+  | movss | movsd | vmovsd
   deriving BEq, Repr
 
 inductive GprToVecOp where
   | vmovd | vmovq | movd | movq
+  | cvtsi2ss | cvtsi2sd
   deriving BEq, Repr
 
 inductive VecToGprOp where
   | vmovd | vmovq | movd | movq | vpmovmskb | vmovmskpd | vmovmskps
+  | cvttss2si | cvttsd2si
   deriving BEq, Repr
 
 inductive VecRROp where
@@ -59,6 +63,7 @@ inductive VecRRROp where
   | vaddps | vsubps | vmulps | vminps | vmaxps
   | vfmadd231ps
   | vpandd | vpord | vpxord
+  | vdivss | vmovss | vmovsd
   deriving BEq, Repr
 
 /-- Only full-width unaligned reads with a register left operand. -/
@@ -102,7 +107,15 @@ structure VecMem where
   bytes : UInt8
   deriving BEq, Repr
 
+/-- Legacy SSE/SSE2 scalar register instructions. Arithmetic is destructive
+and leaves the upper lanes untouched. -/
+inductive SseOp where
+  | movss | movsd | addss | addsd | subss | subsd | mulss | mulsd | divss | divsd
+  | minss | minsd | maxss | maxsd | sqrtss | sqrtsd | cvtss2sd | cvtsd2ss | ucomiss | ucomisd
+  deriving BEq, Repr
+
 inductive VecPureOp where
+  | sse (op : SseOp) (dst src : VecOperand)
   | vzeroupper
   | rr (op : VecRROp) (dst src : VecOperand)
   | rrr (op : VecRRROp) (dst lhs rhs : VecOperand)
@@ -233,21 +246,25 @@ def vecLoadOpWire := wireType% VecLoadOp byte [
   0:vmovdqa(), 1:vmovdqu(), 2:vmovd(), 3:vmovq(), 4:vpmovzxbd(), 5:vpmovzxbw(), 6:vpbroadcastb(),
   7:vpbroadcastw(), 8:vpbroadcastd(), 9:vpbroadcastq(), 10:movd(), 11:movq(),
   12:vmovss(), 13:vmovups(), 14:vmovaps(), 15:vbroadcastss(),
-  16:vmovdqu8(), 17:vmovdqu32(), 18:vmovdqu64(), 19:vmovdqa32(), 20:vmovdqa64()]
+  16:vmovdqu8(), 17:vmovdqu32(), 18:vmovdqu64(), 19:vmovdqa32(), 20:vmovdqa64(),
+  21:movss(), 22:movsd(), 23:vmovsd()]
 instance : WireField VecLoadOp := vecLoadOpWire.asField
 
 def vecStoreOpWire := wireType% VecStoreOp byte [
   0:vmovdqa(), 1:vmovdqu(), 2:vmovd(), 3:vmovq(), 4:movd(), 5:movq(),
   6:vmovss(), 7:vmovups(), 8:vmovaps(),
-  9:vmovdqu8(), 10:vmovdqu32(), 11:vmovdqu64(), 12:vmovdqa32(), 13:vmovdqa64()]
+  9:vmovdqu8(), 10:vmovdqu32(), 11:vmovdqu64(), 12:vmovdqa32(), 13:vmovdqa64(),
+  14:movss(), 15:movsd(), 16:vmovsd()]
 instance : WireField VecStoreOp := vecStoreOpWire.asField
 
 def gprToVecOpWire := wireType% GprToVecOp byte [
-  0:vmovd(), 1:vmovq(), 2:movd(), 3:movq()]
+  0:vmovd(), 1:vmovq(), 2:movd(), 3:movq(),
+  4:cvtsi2ss(), 5:cvtsi2sd()]
 instance : WireField GprToVecOp := gprToVecOpWire.asField
 
 def vecToGprOpWire := wireType% VecToGprOp byte [
-  0:vmovd(), 1:vmovq(), 2:movd(), 3:movq(), 4:vpmovmskb(), 5:vmovmskpd(), 6:vmovmskps()]
+  0:vmovd(), 1:vmovq(), 2:movd(), 3:movq(), 4:vpmovmskb(), 5:vmovmskpd(), 6:vmovmskps(),
+  7:cvttss2si(), 8:cvttsd2si()]
 instance : WireField VecToGprOp := vecToGprOpWire.asField
 
 def vecRROpWire := wireType% VecRROp byte [
@@ -266,7 +283,8 @@ def vecRRROpWire := wireType% VecRRROp byte [
   33:vaddss(), 34:vsubss(), 35:vmulss(), 36:vminss(), 37:vmaxss(),
   38:vaddps(), 39:vsubps(), 40:vmulps(), 41:vminps(), 42:vmaxps(),
   43:vfmadd231ps(),
-  44:vpandd(), 45:vpord(), 46:vpxord()]
+  44:vpandd(), 45:vpord(), 46:vpxord(),
+  47:vdivss(), 48:vmovss(), 49:vmovsd()]
 instance : WireField VecRRROp := vecRRROpWire.asField
 
 def vecRRIOpWire := wireType% VecRRIOp byte [
@@ -303,11 +321,19 @@ def vecMemWire := wireType% VecMem record [
   0:mk(addr, bytes)]
 instance : WireField VecMem := vecMemWire.asField
 
+def sseOpWire := wireType% SseOp byte [
+  0:movss(), 1:movsd(), 2:addss(), 3:addsd(),
+  4:subss(), 5:subsd(), 6:mulss(), 7:mulsd(),
+  8:divss(), 9:divsd(), 10:minss(), 11:minsd(),
+  12:maxss(), 13:maxsd(), 14:sqrtss(), 15:sqrtsd(),
+  16:cvtss2sd(), 17:cvtsd2ss(), 18:ucomiss(), 19:ucomisd()]
+instance : WireField SseOp := sseOpWire.asField
+
 def vecPureOpWire := wireType% VecPureOp byte [
   0:vzeroupper(),
   1:rr(op, dst, src),
   2:rrr(op, dst, lhs, rhs),
-  3:rri(op, dst, src, imm)]
+  3:rri(op, dst, src, imm), 4:sse(op, dst, src)]
 instance : WireField VecPureOp := vecPureOpWire.asField
 
 def callArgWire := wireType% CallArg byte [
@@ -388,7 +414,7 @@ def machSchema : List WireSchema := [
   vecWidthWire.schema, scalarOpWire.schema, vecLoadOpWire.schema, vecStoreOpWire.schema,
   gprToVecOpWire.schema, vecToGprOpWire.schema, vecRROpWire.schema, vecRRROpWire.schema,
   vecRRIOpWire.schema, vecMemAluOpWire.schema, fenceOpWire.schema, vecOperandWire.schema, addressWire.schema,
-  memWire.schema, vecMemWire.schema, vecPureOpWire.schema, callArgWire.schema, machInsnWire.schema]
+  memWire.schema, vecMemWire.schema, sseOpWire.schema, vecPureOpWire.schema, callArgWire.schema, machInsnWire.schema]
 
 def machWireMagic : UInt32 := 0x314d574d -- "MWM1", little endian
 def machWireVersion : UInt16 := 1
@@ -525,6 +551,8 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   | .vecStore _ a _ m => .vecStore a m.toMem
   | .gprToVec _ _ s _ => .gprToVec s
   | .vecToGpr _ d _ w out => .vecToGpr d w out
+  | .vecPure (.sse op d s) =>
+    if op == .ucomiss || op == .ucomisd then .ucomis (op == .ucomisd) d.index s.index else .vecPure
   | .vecPure (.rr op _ _) => if op == .vptest then .vecPtest false none else .vecPure
   | .vecPure .vzeroupper | .vecPure (.rrr ..) | .vecPure (.rri ..) => .vecPure
   | .vecPtestMem _ m => .vecPtest false (some m.toMem)
@@ -569,8 +597,8 @@ def VecLoadOp.valid (op : VecLoadOp) (a : Bool) (w : VecWidth) (n : UInt8) : Boo
   | .vmovdqu8 | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 => w == .w512 && n == 64
   | .vmovaps | .vmovups => n == w.bytes
   | .vmovdqa | .vmovdqu => w != .w512 && n == w.bytes
-  | .vmovss | .movd | .vmovd => w == .w128 && n == 4
-  | .movq | .vmovq => w == .w128 && n == 8
+  | .movss | .vmovss | .movd | .vmovd => w == .w128 && n == 4
+  | .movsd | .vmovsd | .movq | .vmovq => w == .w128 && n == 8
   | .vpmovzxbd => w != .w512 && n == w.bytes / 4
   | .vpmovzxbw => w != .w512 && n == w.bytes / 2
   | .vpbroadcastb => n == 1
@@ -583,17 +611,19 @@ def VecStoreOp.valid (op : VecStoreOp) (a : Bool) (w : VecWidth) (n : UInt8) : B
   | .vmovdqu8 | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 => w == .w512 && n == 64
   | .vmovaps | .vmovups => n == w.bytes
   | .vmovdqa | .vmovdqu => w != .w512 && n == w.bytes
-  | .vmovss | .movd | .vmovd => w == .w128 && n == 4
-  | .movq | .vmovq => w == .w128 && n == 8
+  | .movss | .vmovss | .movd | .vmovd => w == .w128 && n == 4
+  | .movsd | .vmovsd | .movq | .vmovq => w == .w128 && n == 8
 
 def VecToGprOp.valid (op : VecToGprOp) (v : VecWidth) (w out : Width) : Bool :=
   match op with
   | .movd | .vmovd => v == .w128 && w == .w32 && out == .w32
   | .movq | .vmovq => v == .w128 && w == .w64 && out == .w64
+  | .cvttss2si | .cvttsd2si => v == .w128 && w.wide && w == out
   | .vpmovmskb => w == .w32 && out == (if v == .w128 then .w16 else .w32)
   | .vmovmskpd | .vmovmskps => w == .w32 && out == .w8
 
 def VecPureOp.valid : VecPureOp → Bool
+  | .sse _ d s => d.vex && s.vex && d.w == .w128 && s.w == .w128
   | .vzeroupper => true
   | .rr op d s =>
     (d.w == .w512 || (d.vex && s.vex)) && match op with
@@ -605,7 +635,7 @@ def VecPureOp.valid : VecPureOp → Bool
     | .vpbroadcastw | .vpbroadcastq | .vpmovzxbd | .vpmovzxbw => d.vex && s.w == .w128
   | .rrr op d l r =>
     let shift := op == .vpslld || op == .vpsrld || op == .vpsrad
-    let scalar := op == .vaddss || op == .vsubss || op == .vmulss || op == .vminss || op == .vmaxss
+    let scalar := op == .vmovss || op == .vmovsd || op == .vdivss || op == .vaddss || op == .vsubss || op == .vmulss || op == .vminss || op == .vmaxss
     op.widthOK d.w && (d.w == .w512 || (d.vex && l.vex && r.vex)) &&
     (!scalar || d.w == .w128) && d.w == l.w && r.w == (if shift then .w128 else d.w)
   | .rri op d s n =>
@@ -671,6 +701,7 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   | .vecLoad op a d m => m.addr.valid && (d.w == .w512 || d.vex) && op.valid a d.w m.bytes
   | .vecStore op a s m => m.addr.valid && (s.w == .w512 || s.vex) && op.valid a s.w m.bytes
   | .gprToVec op d _ w => d.vex && d.w == .w128 && match op with
+    | .cvtsi2ss | .cvtsi2sd => w.wide
     | .movd | .vmovd => w == .w32
     | .movq | .vmovq => w == .w64
   | .vecToGpr op d s w out => d != .rsp && s.vex && op.valid s.w w out
@@ -678,6 +709,145 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   | .vecAluMem op d l m => m.addr.valid && d.w == l.w && m.bytes == d.w.bytes &&
       op.rrr.widthOK d.w && (d.w == .w512 || (d.vex && l.vex))
   | .vecPtestMem v m => v.vex && m.addr.valid && v.w.bytes == m.bytes
+
+theorem Mach.VecLoadOp.movsd_size {a w n} (h : Mach.VecLoadOp.movsd.valid a w n = true) :
+    n = 8 := by simp [Mach.VecLoadOp.valid] at h; exact h.2.2
+
+theorem Mach.VecStoreOp.movsd_size {a w n} (h : Mach.VecStoreOp.movsd.valid a w n = true) :
+    n = 8 := by simp [Mach.VecStoreOp.valid] at h; exact h.2.2
+
+theorem Mach.VecLoadOp.vmovsd_size {a w n} (h : Mach.VecLoadOp.vmovsd.valid a w n = true) :
+    n = 8 := by simp [Mach.VecLoadOp.valid] at h; exact h.2.2
+
+theorem Mach.VecStoreOp.vmovsd_size {a w n} (h : Mach.VecStoreOp.vmovsd.valid a w n = true) :
+    n = 8 := by simp [Mach.VecStoreOp.valid] at h; exact h.2.2
+
+/-! Executable scalar instance of the vector oracle. The checker proves
+safety for *every* vector result, including this one. Arithmetic uses the
+host IEEE operations under the default masked, round-to-nearest MXCSR.
+Only the scalar lane is replaced in legacy register operations. -/
+namespace Mach
+
+private def scalarLane (bank : VecBank) (dst : VecOperand) (upper : BitVec 512)
+    (dbl : Bool) (bits : UInt64) : VecResult :=
+  let mask : BitVec 512 := if dbl then 0xffffffffffffffff else 0xffffffff
+  let lane := (upper &&& ~~~mask) ||| (bits.toBitVec.zeroExtend 512 &&& mask)
+  { bank := fun i => if i == dst.index then lane else bank i }
+
+private def sseResult (bank : VecBank) (op : SseOp) (d l r : VecOperand) (avx : Bool) : VecResult :=
+  let lhs := bank l.index
+  let rhs := bank r.index
+  let upper := if avx then (lhs.truncate 128).zeroExtend 512 else lhs
+  let a := Float.ofBits lhs.toNat.toUInt64
+  let b := Float.ofBits rhs.toNat.toUInt64
+  let x := Float32.ofBits lhs.toNat.toUInt32
+  let y := Float32.ofBits rhs.toNat.toUInt32
+  let sd := fun (v : Float) => scalarLane bank d upper true v.toBits
+  let ss := fun (v : Float32) => scalarLane bank d upper false v.toBits.toUInt64
+  match op with
+  | .movss | .movsd => scalarLane bank d upper (op == .movsd) rhs.toNat.toUInt64
+  | .addsd => sd (a + b) | .subsd => sd (a - b)
+  | .mulsd => sd (a * b) | .divsd => sd (a / b)
+  | .addss => ss (x + y) | .subss => ss (x - y)
+  | .mulss => ss (x * y) | .divss => ss (x / y)
+  -- The second source wins ties and unordered comparisons, including its
+  -- original sign and NaN payload. Never use a commutative min/max here.
+  | .minsd => sd (if a < b then a else b) | .maxsd => sd (if a > b then a else b)
+  | .minss => ss (if x < y then x else y) | .maxss => ss (if x > y then x else y)
+  | .sqrtsd => sd b.sqrt | .sqrtss => ss y.sqrt
+  | .cvtss2sd => sd y.toFloat | .cvtsd2ss => ss b.toFloat32
+  | .ucomiss | .ucomisd => { bank, flags := ucomisFlags (op == .ucomisd) lhs rhs }
+
+private def scalarVex : VecRRROp → Option SseOp
+  | .vaddss => some .addss | .vsubss => some .subss
+  | .vmulss => some .mulss | .vdivss => some .divss
+  | .vminss => some .minss | .vmaxss => some .maxss
+  | .vmovss => some .movss | .vmovsd => some .movsd
+  | _ => none
+
+private def cvtt (w : Width) (v : Float) : UInt64 :=
+  -- The masked invalid result is the signed integer indefinite value.
+  if w == .w32 then
+    if v ≥ -2147483648.0 && v < 2147483648.0 then v.toInt32.toUInt32.toUInt64 else 0x80000000
+  else if v ≥ -9223372036854775808.0 && v < 9223372036854775808.0 then v.toInt64.toUInt64
+  else 0x8000000000000000
+
+end Mach
+
+def MachInsn.scalarResult (ins : MachInsn) (s : MachineState) (maxRid : Nat) : Option VecResult := do
+  let bank := s.vregs
+  match ins with
+  | .vecPure (.sse op d r) => return Mach.sseResult bank op d d r false
+  | .vecPure (.rrr op d l r) => return Mach.sseResult bank (← Mach.scalarVex op) d l r true
+  | .vecLoad op _ d m =>
+    guard (op == .movss || op == .movsd || op == .vmovss || op == .vmovsd)
+    let addr := evalMemAddr s.regs s.mem m.toMem.addr
+    let (_, region) ← findValidRegion s.mem addr m.bytes.toNat false maxRid
+    let bits := loadBytesFromRegion region (addr.toNat - region.base.toNat) m.bytes.toNat
+    let upper := if op == .movss || op == .movsd then bank d.index &&& ~~~(0xffffffffffffffffffffffffffffffff#512) else 0
+    return Mach.scalarLane bank d upper (m.bytes == 8) bits.toNat.toUInt64
+  | .vecStore op _ r _ =>
+    guard (op == .movss || op == .movsd || op == .vmovss || op == .vmovsd)
+    return { bank, data := bank r.index }
+  | .gprToVec op d r w =>
+    let bits := (readBits w (s.regs.get r)).toNat.toUInt64
+    let signed := (signExtendBits w (s.regs.get r)).toNat.toUInt64.toInt64
+    match op with
+    | .cvtsi2sd => return Mach.scalarLane bank d (bank d.index) true signed.toFloat.toBits
+    | .cvtsi2ss => return Mach.scalarLane bank d (bank d.index) false signed.toFloat32.toBits.toUInt64
+    | .movq | .movd | .vmovq | .vmovd =>
+      let upper := if op == .movq || op == .movd then bank d.index &&& ~~~(0xffffffffffffffffffffffffffffffff#512) else 0
+      return Mach.scalarLane bank d upper (w == .w64) bits
+  | .vecToGpr op _ r w _ =>
+    let bits := (bank r.index).toNat.toUInt64
+    let v ← match op with
+      | .movq | .movd | .vmovq | .vmovd => some bits
+      | .cvttsd2si => some (Mach.cvtt w (Float.ofBits bits))
+      | .cvttss2si => some (Mach.cvtt w (Float32.ofBits bits.toUInt32).toFloat)
+      | _ => none
+    return { bank, data := v.toBitVec.zeroExtend 512 }
+  | _ => none
+
+/-- Resolve only the current oracle entry. The projected step still checks
+capabilities, alignment, stack discipline and exact access width. -/
+def scalarOracle (prog : Array MachInsn) (s : MachineState) (maxRid : Nat) : MachineState :=
+  let result := prog[s.pc]?.bind (·.scalarResult s maxRid)
+  { s with vecOracle := fun n =>
+      if n == s.vecCount then result.getD (s.vecOracle n) else s.vecOracle n }
+
+def stepScalar (prog : Array MachInsn) (s : MachineState) (maxRid : Nat) : StepResult :=
+  stepConcrete (prog.map (·.toInsn)) (scalarOracle prog s maxRid) maxRid
+
+theorem stepScalar_preserves_certified (prog : Array MachInsn) (cert : Certificate)
+    (hcert : certifyProgram (prog.map (·.toInsn)) cert = true)
+    (s : MachineState) (hpc : s.pc < prog.size) (env : ValId → BitVec 64)
+    (hinv : ∃ a, cert.invs[s.pc]? = some a ∧ Satisfies cert.maxRid cert.globals s a env) :
+    match stepScalar prog s cert.maxRid with
+    | .fault => False
+    | .halted | .trap => True
+    | .next t => t.pc < prog.size ∧
+        ∃ a e, cert.invs[t.pc]? = some a ∧ Satisfies cert.maxRid cert.globals t a e := by
+  obtain ⟨a, ha, hs⟩ := hinv
+  let t := scalarOracle prog s cert.maxRid
+  have ht : Satisfies cert.maxRid cert.globals t a env := { hs with }
+  have hp : t.pc < (prog.map (·.toInsn)).size := by rw [Array.size_map]; exact hpc
+  have h := step_preserves_certified _ cert hcert t hp env ⟨a, ha, ht⟩
+  rw [Array.size_map] at h
+  exact h
+
+private def scalarExample (op : Mach.SseOp) (x y : BitVec 512) : BitVec 512 :=
+  let s : MachineState := {
+    pc := 0, flags := {}, regs := ⟨fun _ => 0⟩, mem := { regions := fun _ => none }
+    vregs := fun i => if i == 0 then x else y }
+  let ins := MachInsn.vecPure (.sse op ⟨.v0,.w128⟩ ⟨.v1,.w128⟩)
+  match stepScalar #[ins] s 0 with
+  | .next t => t.vregs 0
+  | _ => 0
+
+#guard scalarExample .divsd 0x12343ff0000000000000 0 == 0x12347ff0000000000000
+#guard scalarExample .minsd 0 0x8000000000000000 == 0x8000000000000000
+#guard scalarExample .movsd 0 0x7ff8000000001234 == 0x7ff8000000001234
+#guard scalarExample .sqrtss 0x123400000000 0x40800000 == 0x123440000000
 
 -- Exercise the width-sensitive projections on a nonempty frame. The upper
 -- half of the caller word deliberately differs from the 32-bit result.

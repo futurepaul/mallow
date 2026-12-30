@@ -441,38 +441,19 @@ test "Round 10 P1-6 enumt: LIVE Blood binary passes & returns exact non-zero/non
     }
 }
 
-test "Round 10 P0-6 w13_f32x86: bindgen --blood fails closed on x86_64 scalar f32 params/returns while allowing slice<f32> and arm64" {
-    // 1. Exact w13_f32x86 reproducer: x86_64 `export proc f(x: f32) -> f32` MUST fail closed with E0513!
-    let w13_src = "target x86_64;\nexport proc f(x: f32) -> f32 { return x + 1.5; }\n"
-    let w13 = mallow.ir.compile_to_ir(w13_src, .Some(.X86_64))
-    assert w13.diags[0].code == "E0302" && w13.diags[0].message.contains("floating-point parameter")
-    assert w13.diags[1].code == "E0302" && w13.diags[1].message.contains("floating-point return")
-    // Lowering retains the signature. Bindgen must reject it independently.
-    let diags = validate_blood_bindings(w13.ir)
-    assert diags.len() == 2
-    assert diags[0].code == "E0513"
-    assert diags[1].code == "E0513"
-    assert try_emit_blood_bindings(w13.ir, BloodBindgenOpts.default()).is_err()
-    let fail_out = emit_blood_bindings(w13.ir, BloodBindgenOpts.default())
-    assert fail_out.contains("E0513")
-    assert fail_out.contains("xmm0")
-    assert !fail_out.contains("extern service")
-    assert !fail_out.contains("fn f(")
-    let man = emit_blood_manifest_snippet(w13.ir, BloodBindgenOpts.default())
-    assert !man.contains("\"f\"")
+test "SysV scalar floats and slices share C and Blood fingerprints on baseline x86" {
+    for ty in ["f32", "f64"] {
+        let src = "target x86_64; layout Cell { value:$ty } export proc read_cell(x:$ty, s:slice<$ty>, p:ptr<Cell>)->$ty { return x; }"
+        let hash = binding_fingerprint(src)
+        assert hash != binding_fingerprint(src.replace(ty, "u64"))
+        let c = mallow.ir.compile_to_ir(src, .None)
+        let .Ok(code) = try_emit_blood_bindings(c.ir, BloodBindgenOpts.default()) else { assert false; return }
+        assert code.contains("x: $ty") && code.contains("s: [$ty]") && code.contains("value: $ty")
+    }
+    let bad = mallow.ir.compile_to_ir("target x86_64; export proc half(x:f16)->f16 { return x; }", .None)
+    assert validate_blood_bindings(bad.ir).len() == 2
+    assert try_emit_blood_bindings(bad.ir, BloodBindgenOpts.default()).is_err()
 
-    // 2. Scalar f32 param only or return only on x86_64 -> BOTH rejected with E0513!
-    let p_only = mallow.ir.compile_to_ir("target x86_64;\nexport proc float_param(x: f32) -> u64 { return 0; }\n", .Some(.X86_64))
-    assert p_only.diags[0].code == "E0302" && p_only.diags[0].message.contains("floating-point parameter")
-    assert validate_blood_bindings(p_only.ir)[0].code == "E0513"
-    assert try_emit_blood_bindings(p_only.ir, BloodBindgenOpts.default()).is_err()
-
-    let r_only = mallow.ir.compile_to_ir("target x86_64;\nexport proc fr(x: u64) -> f32 { return 1.0; }\n", .Some(.X86_64))
-    assert r_only.diags[0].code == "E0302" && r_only.diags[0].message.contains("floating-point return")
-    assert validate_blood_bindings(r_only.ir)[0].code == "E0513"
-    assert try_emit_blood_bindings(r_only.ir, BloodBindgenOpts.default()).is_err()
-
-    // 3. `slice<f32>` on x86_64 passes `(ptr, len)` in GPRs -> ALLOWED!
     let sl_ok = mallow.ir.compile_to_ir("target x86_64;\nexport proc flen(xs: slice<f32>) -> u64 { return xs.len; }\n", .Some(.X86_64))
     assert sl_ok.diags.is_empty()
     let sl_res = try_emit_blood_bindings(sl_ok.ir, BloodBindgenOpts.default())
@@ -480,7 +461,6 @@ test "Round 10 P0-6 w13_f32x86: bindgen --blood fails closed on x86_64 scalar f3
     let .Ok(sl_code) = sl_res else { assert false; return }
     assert sl_code.contains("xs: [f32]")
 
-    // 4. `target arm64;` scalar `f32` -> ALLOWED (only x86_64 lacks scalar xmm0 FP ABI)
     let arm_ok = mallow.ir.compile_to_ir("target arm64;\nexport proc f(x: f32) -> f32 { return x + 1.5; }\n", .Some(.Arm64))
     assert arm_ok.diags.is_empty()
     assert try_emit_blood_bindings(arm_ok.ir, BloodBindgenOpts.default()).is_ok()

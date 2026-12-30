@@ -2267,7 +2267,7 @@ def Insn.validWidths : Insn → Bool
   | .kmovFromGpr .. => true
   | .setcc .. => false
   | .nop | .unary64 .. | .jmp .. | .jcc .. | .stackStore .. | .stackLoad .. | .arrStore ..
-  | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .vecPtest .. | .gprToVec .. | .adjRsp ..
+  | .crc32 .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest .. | .gprToVec .. | .adjRsp ..
   | .callSafe .. | .ioSubmit .. | .ioReclaim .. | .trap | .ret | .unsafeOp => true
 
 /-- Only an exact 64-bit address copy preserves a region. Other address
@@ -2779,6 +2779,7 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             dst != .rsp && checkScalar cert.maxRid cert.globals abs (.mem m) &&
               checkNext (pc+1) (abs.writeFresh dst (aluRegIv m.width)
                 (if m.width == .w32 then Tnum.u32Any else Tnum.unknown) (abs.regCaps dst).derived false) fallRen
+        | .ucomis .. => checkNext (pc+1) { abs with flags := .none } fallRen
         | .vecPure => checkNext (pc+1) abs fallRen
         | .gprToVec src =>
             src != .rsp && abs.regCaps src == .scalar && checkNext (pc+1) abs fallRen
@@ -4405,6 +4406,11 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
               (evalAlu op m.width (s.regs.get dst) v) := scalarWrite_sound _ _ _
         exact finishNext hn (writeFresh_sound (dst := dst) (cap := (abs.regCaps dst).derived)
           (keepFlags := false) hwf hs ht.1 ht.2 derived_valid (by simp))
+    | ucomis dbl l r =>
+        rw [h_ins] at hchk
+        exact finishNext (post := { abs with flags := .none }) (env' := env)
+          (s' := { s with pc := s.pc+1, flags := ucomisFlags dbl (s.vregs l) (s.vregs r) })
+          hchk { hs with flags := trivial }
     | vecPure =>
         rw [h_ins] at hchk
         exact finishNext hchk { hs with }

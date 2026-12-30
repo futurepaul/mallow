@@ -363,3 +363,16 @@ test "dispatch standalone bindgen pairs multiple logical exports and both manife
         assert std.sys.Fs.read_text("$dir/paired_workspace_ffi.txt")?.contains(".Some { value: Ffi {")
     }
 }
+
+test "dispatch scalar double signature and fingerprint agree on SSE2 and AVX2" {
+    let src = "target x86_64; export proc basic(x:f64, xs:slice<f64>)->f64 { return sqrt(x); }"
+    let base = dispatch_entry("basic", .X86Base, "basic", src)
+    let fast = dispatch_entry("basic", .X86Avx2, "fast", src.replace("basic", "fast").replace("x86_64", "x86_64(+avx2)"))
+    let hash = compute_proc_abi_hash(base.ir, base.ir.procs[0])
+    let .Ok(plan) = build_dispatch_plan("demo", [base, fast]) else { assert false; return }
+    assert plan.procs[0].fingerprint == hash
+    let header = emit_c_dispatch_header(plan)
+    let blood = emit_blood_dispatch_service(plan, BloodBindgenOpts.default(), "scalar")
+    assert header.contains("double") && header.contains("0x$hash")
+    assert blood.contains("x: f64") && blood.contains("xs: [f64]") && blood.contains("0x$hash")
+}

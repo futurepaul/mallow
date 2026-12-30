@@ -29,6 +29,7 @@ priv struct InlineTarget {
 }
 
 priv struct ProcLowerer {
+    float_exprs: Map<u32, (u64, u64)> = Map.new()
     nominal: DistinctValues = DistinctValues {}
     unsigned_results: Set<u32> = Set.new()
     slot_distinct: Map<u32, str> = Map.new()
@@ -413,6 +414,9 @@ priv fn assign_abi_params(
 }
 
 priv fn alloc_val(mut lo: ProcLowerer, name: str, ty: IrType, is_saved: bool) -> ValId {
+    if !(lo.target is .X86_64) && ty is .Prim(.F64) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "f64 requires the x86_64 backend"))
+    }
     let id = ValId { idx: lo.vals.len().to_u32() }
     lo.vals.push(ValMeta { id, name: name.clone(), ty: ty.clone(), is_saved })
     id
@@ -539,11 +543,46 @@ priv fn integer_scalar(ty: IrType) -> bool {
     is_integer_primitive(ty) || ty is .Prim(.Bool) | .Index { .. } | .Enum { .. }
 }
 
+// Only anonymous literal trees can take their precision from a later context.
+// Copies to named values and explicit casts end the tree.
+priv fn emit_float_expr(mut lo: ProcLowerer, dst: ValId, move op: IrOp) {
+    let bi = lo.cur_bb.idx.to_u64()
+    if !lo.block_terminated[bi] && val_type(lo, dst) is .Prim(.F32) {
+        let implicit = for id in op.inputs() {
+            if op is .Select { cond, .. } && id == cond.idx { continue }
+            if !lo.float_exprs.contains(id) { break false }
+        } else { true }
+        if implicit { lo.float_exprs.insert(dst.idx, (bi, lo.block_ops[bi].len())) }
+    }
+    emit_op(mut lo, move op)
+}
+
+priv fn float_context(mut lo: ProcLowerer, v: ValId, expected: IrType) {
+    if expected is .Prim(.F64) && lo.float_exprs.get_cloned(v.idx) is .Some((bi, oi)) {
+        lo.vals[v.idx.to_u64()].ty = .Prim(.F64)
+        if lo.block_ops[bi][oi] is .Const { float_text, .. } {
+            let text = float_text.clone()
+            lo.block_ops[bi][oi] = .Const { dst: v, value: 0, float_text: text, ty: .Prim(.F64) }
+        } else {
+            let operands = lo.block_ops[bi][oi].inputs()
+            for id in operands { float_context(mut lo, ValId { idx: id }, expected) }
+        }
+    }
+}
+
+priv fn float_pair(mut lo: ProcLowerer, a: ValId, b: ValId) {
+    let at = val_type(lo, a)
+    let bt = val_type(lo, b)
+    float_context(mut lo, a, bt)
+    float_context(mut lo, b, at)
+}
+
 // A Copy or a CFG edge must preserve the mathematical value.
 priv fn needs_conversion(mut lo: ProcLowerer, src: ValId, to: IrType) -> bool {
+    float_context(mut lo, src, to)
     let from = val_type(lo, src)
     if is_signed_scalar(to) && lo.unsigned_results.contains(src.idx) {
-        lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "min_u64/max_u64 results require an unsigned destination or explicit cast"))
+        lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "unsigned intrinsic results require an unsigned destination or explicit cast"))
     }
     if from == to { return false }
     if lo.target is .X86_64 && !lo.in_unsafe && !(lo.proc_kind is .Gpu) && (from.is_float() || to.is_float()) {
@@ -1482,8 +1521,17 @@ priv fn address_operand(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut save
     v
 }
 
-pub fn f32_binary(lt: IrType, rt: IrType, op: mallow.syntax.BinOp) -> bool {
-    lt is .Prim(.F32) && rt is .Prim(.F32) && op is .Add | .Sub | .Mul
+pub fn float_binary(lt: IrType, rt: IrType, op: mallow.syntax.BinOp) -> bool {
+    lt == rt && lt is .Prim(.F32 | .F64) && op is .Add | .Sub | .Mul | .Div | .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+}
+
+pub fn float_cast(from: IrType, to: IrType) -> bool {
+    from is .Prim(.F32 | .F64 | .I32 | .U32 | .I64 | .U64) && to is .Prim(.F32 | .F64 | .I32 | .U32 | .I64 | .U64)
+}
+
+pub fn float_builtin(name: str) -> bool {
+    name == "sqrt" || name == "floor" || name == "ceil" || name == "trunc"
+        || name == "f64_from_bits" || name == "f64_to_bits" || name == "f32_from_bits" || name == "f32_to_bits"
 }
 
 // Keep the address of an inline aggregate rooted in its original capability.
@@ -1750,9 +1798,10 @@ priv fn lower_assign(
     let address = AssignmentAddress {}
     let final_v = if op.to_binop() is .Some(bop) {
         let cur_v = lower_expr_at(mut lo, target, mut address)
+        float_pair(mut lo, cur_v, rhs_v)
         if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu) {
             if (val_type(lo, cur_v).is_float() || val_type(lo, rhs_v).is_float())
-                && !f32_binary(val_type(lo, cur_v), val_type(lo, rhs_v), bop) {
+                && !float_binary(val_type(lo, cur_v), val_type(lo, rhs_v), bop) {
                 lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point arithmetic is not supported in x86_64 safe proc"))
             }
         }
@@ -1818,7 +1867,7 @@ priv fn lower_assign(
                     if !lo.in_unsafe && (oty is .Index { pool_layout: ol, .. }) && !ol.is_empty() {
                         check_pool_tag(fty, ol, sp, mut lo.diags)
                     }
-                    if integer_scalar(oty) { dst_ty = oty.clone() }
+                    if integer_scalar(oty) || oty.is_float() { dst_ty = oty.clone() }
                 } else if !lo.in_unsafe {
                     lo.diags.push(mallow.diag.Diag.at("E0301", sp, "assignment to undefined variable '$name'"))
                 }
@@ -2124,7 +2173,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
         }
         .FloatLit(text) => {
             let dst = alloc_val(mut lo, "fc", .Prim(.F32), false)
-            emit_op(mut lo, .Const { dst, value: 0, float_text: text, ty: .Prim(.F32) })
+            emit_float_expr(mut lo, dst, .Const { dst, value: 0, float_text: text, ty: .Prim(.F32) })
             dst
         }
         .BoolLit(b) => {
@@ -2169,8 +2218,9 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                 return dst
             }
             if lo.env.float_consts.get_cloned(name) is .Some(ftxt) {
-                let dst = alloc_val(mut lo, name, .Prim(.F32), false)
-                emit_op(mut lo, .Const { dst, value: 0, float_text: ftxt, ty: .Prim(.F32) })
+                let ty: IrType = .Prim(lo.index.const_types.get_cloned(name) ?? .F32)
+                let dst = alloc_val(mut lo, name, ty, false)
+                emit_op(mut lo, .Const { dst, value: 0, float_text: ftxt, ty })
                 return dst
             }
             if lo.index.global_by_name.get_cloned(name) is .Some(gi) {
@@ -2243,10 +2293,16 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                     }
                 }
             }
+            if op is .Neg && lo.module.exprs[operand.idx.to_u64()].kind is .FloatLit(text) {
+                let literal = "-$text"
+                let dst = alloc_val(mut lo, "fc", .Prim(.F32), false)
+                emit_float_expr(mut lo, dst, .Const { dst, value: 0, float_text: literal, ty: .Prim(.F32) })
+                return dst
+            }
             let is_int_lit = integer_literal(lo.module, operand).is_some()
             let ov = lower_expr(mut lo, operand)
             let oty = val_type(lo, ov)
-            if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu) && oty.is_float() {
+            if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu) && oty.is_float() && !(op is .Neg && oty is .Prim(.F32 | .F64)) {
                 lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point unary op is not supported in x86_64 safe proc"))
             }
             let dst_ty = if op is .Not {
@@ -2261,7 +2317,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                 let tag = expr_tag(lo, operand)
                 tag_value(mut lo, dst, tag)
             }
-            emit_op(mut lo, .UnOp { dst, op, operand: ov })
+            emit_float_expr(mut lo, dst, .UnOp { dst, op, operand: ov })
             dst
         }
         .Binary { op, lhs, rhs } => {
@@ -2300,6 +2356,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                 lv = lower_expr(mut lo, lhs)
                 rv = lower_expr(mut lo, rhs)
             }
+            float_pair(mut lo, lv, rv)
             if op is .Add | .Sub | .Mul | .Div | .Rem {
                 let (left, right) = arithmetic_operands(mut lo, lhs, rhs, lv, rv, sp)
                 lv = left
@@ -2323,7 +2380,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
             check_distinct(tag, expr_tag(lo, rhs), sp, mut lo.diags)
             if !lo.in_unsafe {
                 if (lo.target is .X86_64) && !(lo.proc_kind is .Gpu) && (lt.is_float() || rt.is_float())
-                    && !f32_binary(lt, rt, op) {
+                    && !float_binary(lt, rt, op) {
                     lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point arithmetic/comparison is not supported in x86_64 safe proc"))
                 }
                 let l_handle = lt is .Ptr { .. } | .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. }
@@ -2353,7 +2410,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
             }
             let dst = alloc_val(mut lo, "b", res_ty, false)
             if !is_cmp && !(op is .And | .Or) { tag_value(mut lo, dst, tag) }
-            emit_op(mut lo, .BinOp { dst, op, lhs: lv, rhs: rv })
+            emit_float_expr(mut lo, dst, .BinOp { dst, op, lhs: lv, rhs: rv })
             dst
         }
         .PoolTagCast { layout_name, arg } => {
@@ -2739,7 +2796,7 @@ priv fn construct_distinct(
     sp: mallow.diag.Span
 ) -> ValId {
     let ty = IrType.Prim(base)
-    if !(base is .Bool | .F16 | .F32) && integer_literal(lo.module, arg) is .Some((n, neg)) {
+    if !(base is .Bool | .F16 | .F32 | .F64) && integer_literal(lo.module, arg) is .Some((n, neg)) {
         let signed = is_signed_scalar(ty)
         let limit = scalar_mask(ty.storage_bits().to_u64())
         let max = if signed { (limit >> 1) + (if neg { 1 } else { 0 }) } else { limit }
@@ -2791,6 +2848,49 @@ priv fn lower_call(
     if lo.index.proc_by_name.get_cloned(callee) is .Some(pi) {
         return lower_proc_call(mut lo, callee, args, sp, .Some(pi))
     }
+    if callee == "tzcnt" || callee == "lzcnt" || callee == "popcnt" {
+        if !(lo.target is .X86_64) || args.len() != 1 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects one argument on x86_64"))
+            return alloc_val(mut lo, callee, .Prim(.U64), false)
+        }
+        // TZCNT agrees with BSF on the proven nonzero domain.
+        if callee != "tzcnt" && !lo.index.has_feature(callee) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires +$callee"))
+        }
+        let src = lower_expr(mut lo, args[0])
+        check_distinct("", expr_tag(lo, args[0]), sp, mut lo.diags)
+        let ty = val_type(lo, src)
+        if !(ty is .Prim(.U32 | .U64 | .I32 | .I64)) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects a 32-bit or 64-bit integer"))
+        }
+        let dst = alloc_val(mut lo, callee, ty, false)
+        emit_op(mut lo, .ScalarBitOp { op: callee.clone(), dst, src, bits: ty.storage_bits(), expression: true })
+        return dst
+    }
+    if float_builtin(callee) {
+        if !(lo.target is .X86_64) || args.len() != 1 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects one argument on x86_64"))
+            return alloc_val(mut lo, callee, .Prim(.U64), false)
+        }
+        let v = lower_expr(mut lo, args[0])
+        check_distinct("", expr_tag(lo, args[0]), sp, mut lo.diags)
+        if callee == "f64_to_bits" { float_context(mut lo, v, .Prim(.F64)) }
+        if callee == "f32_from_bits" && lo.module.exprs[args[0].idx.to_u64()].kind is .IntLit { value, .. } && value <= 4294967295 {
+            v = convert(mut lo, v, .Prim(.U32))
+        }
+        let ty = val_type(lo, v)
+        let (valid, out): (bool, IrType) = match callee {
+            "f64_from_bits" => (ty is .Prim(.U64), .Prim(.F64))
+            "f64_to_bits" => (ty is .Prim(.F64), .Prim(.U64))
+            "f32_from_bits" => (ty is .Prim(.U32), .Prim(.F32))
+            "f32_to_bits" => (ty is .Prim(.F32), .Prim(.U32))
+            _ => (ty is .Prim(.F32 | .F64), ty.clone())
+        }
+        if !valid { lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid $callee operand ${ty.display()}")) }
+        let dst = alloc_val(mut lo, callee, out, false)
+        emit_float_expr(mut lo, dst, .Call { dst: .Some(dst), callee: callee.clone(), args: [v] })
+        return dst
+    }
     if callee == "select" {
         if args.len() != 3 {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "select expects a bool and two scalar values"))
@@ -2805,19 +2905,20 @@ priv fn lower_call(
         }
         let tag = expr_tag(lo, args[1])
         check_distinct(tag, expr_tag(lo, args[2]), sp, mut lo.diags)
+        float_pair(mut lo, a, b)
         let at = val_type(lo, a)
         let bt = val_type(lo, b)
         let (true_val, false_val) = if is_integer_primitive(at) && is_integer_primitive(bt) {
             arithmetic_operands(mut lo, args[1], args[2], a, b, sp)
         } else {
-            if at != bt || !(at is .Prim(.Bool) | .Enum { .. }) {
-                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "select requires compatible integer, bool or enum values, got ${at.display()} and ${bt.display()}"))
+            if at != bt || (!(at is .Prim(.Bool) | .Enum { .. }) && !(lo.target is .X86_64 && at is .Prim(.F32 | .F64))) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "select requires compatible scalar values, got ${at.display()} and ${bt.display()}"))
             }
             (a, b)
         }
         let dst = alloc_val(mut lo, callee, val_type(lo, true_val), false)
         tag_value(mut lo, dst, tag)
-        emit_op(mut lo, .Select { dst, cond, true_val, false_val })
+        emit_float_expr(mut lo, dst, .Select { dst, cond, true_val, false_val })
         return dst
     }
     if callee == ".raw" && args.len() == 1 {
@@ -2928,7 +3029,10 @@ priv fn lower_call(
         }
         return alloc_val(mut lo, "void", .Prim(.Void), false)
     }
-    let fixed = callee == "min_u64" || callee == "max_u64"
+    if callee == "mulhi" && !(lo.target is .X86_64) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "mulhi requires x86_64"))
+    }
+    let fixed = callee == "min_u64" || callee == "max_u64" || callee == "mulhi"
     if fixed || callee == "min" || callee == "max" {
         if args.len() != 2 {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects two arguments"))
@@ -2938,6 +3042,7 @@ priv fn lower_call(
         let b = lower_expr(mut lo, args[1])
         let tag = expr_tag(lo, args[0])
         check_distinct(tag, expr_tag(lo, args[1]), sp, mut lo.diags)
+        float_pair(mut lo, a, b)
         let (lv, rv) = if fixed {
             if !(val_type(lo, a) is .Prim(.U64)) || !(val_type(lo, b) is .Prim(.U64)) {
                 lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires u64 operands"))
@@ -2948,13 +3053,13 @@ priv fn lower_call(
         }
         if lo.target is .X86_64 && !(lo.proc_kind is .Gpu)
             && (val_type(lo, lv).is_float() || val_type(lo, rv).is_float())
-            && !(val_type(lo, lv) is .Prim(.F32) && val_type(lo, rv) is .Prim(.F32)) {
-            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires two f32 operands"))
+            && !float_binary(val_type(lo, lv), val_type(lo, rv), .Add) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires matching scalar float operands"))
         }
         let dst = alloc_val(mut lo, callee, val_type(lo, lv), false)
         if fixed && val_type(lo, dst) is .Prim(.U64) { let _ = lo.unsigned_results.insert(dst.idx) }
         tag_value(mut lo, dst, tag)
-        emit_op(mut lo, .Call { dst: .Some(dst), callee: callee.clone(), args: [lv, rv] })
+        emit_float_expr(mut lo, dst, .Call { dst: .Some(dst), callee: callee.clone(), args: [lv, rv] })
         return dst
     }
 
@@ -2963,9 +3068,10 @@ priv fn lower_call(
         if mallow.syntax.PrimType.parse(callee) is .Some(pt) {
             let av = lower_expr(mut lo, args[0])
             let to_ty: IrType = .Prim(pt)
+            float_context(mut lo, av, to_ty)
             check_distinct("", expr_tag(lo, args[0]), sp, mut lo.diags)
             if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu)
-                && (to_ty.is_float() || val_type(lo, av).is_float()) {
+                && (to_ty.is_float() || val_type(lo, av).is_float()) && !float_cast(val_type(lo, av), to_ty) {
                 lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point cast '${to_ty.display()}(...)' is not supported in x86_64 safe proc"))
             }
             let dst = alloc_val(mut lo, "cast", to_ty, false)
@@ -3505,7 +3611,7 @@ priv fn lower_safe_x86_asm(
             if lo.locals.get_cloned(sname) is .Some(sv) {
                 let bits: u8 = if op0.starts_with("reg32") || (val_type(lo, sv) is .Prim(.U32) | .Prim(.I32)) { 32 } else { 64 }
                 let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
-                emit_op(mut lo, .ScalarBitOp { op: mnemonic.clone(), dst, src: sv, bits })
+                emit_op(mut lo, .ScalarBitOp { op: mnemonic.clone(), dst, src: sv, bits, expression: false })
                 lo.locals.insert(dname, dst)
                 return true
             }
@@ -3517,7 +3623,7 @@ priv fn lower_safe_x86_asm(
         if lo.locals.get_cloned(dname) is .Some(old_v) {
             let bits: u8 = if op0.starts_with("reg32") || (val_type(lo, old_v) is .Prim(.U32) | .Prim(.I32)) { 32 } else { 64 }
             let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
-            emit_op(mut lo, .ScalarBitOp { op: "bswap", dst, src: old_v, bits })
+            emit_op(mut lo, .ScalarBitOp { op: "bswap", dst, src: old_v, bits, expression: false })
             lo.locals.insert(dname, dst)
             return true
         }

@@ -1095,7 +1095,7 @@ test "T2.3 FMA needs both features and reads its accumulator across calls" {
     }
     for stmt in ["vaddss ymm0, ymm0, ymm0;", "vmovss ymm0, [xs.ptr];",
         "vbroadcastss ymm0, ymm1;", "vmulps xmm0, ymm0, [xs.ptr];",
-        "lease x:f32 = a / b;", "lease x:bool = a < b;", "lease x:f32 = min(a, 1);"] {
+        "lease x:f32 = a % b;", "lease x:bool = a < 1;", "lease x:f32 = min(a, 1);"] {
         let src = "target x86_64(+avx2); proc f(xs:slice<f32>, a:f32, b:f32) requires xs.len >= 8 { $stmt }"
         assert check_has_code(src, .None, "E0302")
     }
@@ -1109,7 +1109,7 @@ test "T2.3 scalar floats stay out of integer control flow and ABI conversions" {
         "-> f32 requires x > 0 { return x; }",
         "-> f32 ensures ret >= 0 { return x; }",
         "-> f32 { return sqrt_f32(x); }",
-        "-> f32 { return f32(u32(x)); }",
+        "-> f32 { return f32_from_bits(u64(x)); }",
     ] {
         assert check_has_code("target x86_64(+avx2); export proc f(x:f32) $decl", .None, "E0302")
     }
@@ -1381,5 +1381,41 @@ test "Lean diagnostics identify the unproven indexed load and distinguish ELF, w
         let (ok_policy, ok_rep) = generated_cert()?
         assert check_cert_wire_inproc(ok_policy, ok_rep.cert_wire) is .Ok
         assert MwCert.copy_last_error(mut buf) == 0
+    }
+}
+
+test "scalar float slice overreads and overwrites fail in source, wire and ELF" {
+    provide { MwCert } {
+        for target in ["x86_64", "x86_64(+avx2)"] {
+            for stmt in ["return xs[1];", "xs[1] = x;"] {
+                let c = mallow.ir.compile_to_ir("""
+                    target $target;
+                    export proc bad(xs:mut slice<f64>, x:f64) -> f64 {
+                        if xs.len >= 1 { $stmt }
+                        return x;
+                    }
+                    """, .None)
+                assert c.diags.is_empty()
+                assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0341")
+                let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+                let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+                let policy = public_policy_wire(c.ir)
+                assert check_cert_wire_inproc(policy, cert.cert_wire) is .Rejected
+                assert check_object_wire_inproc(policy, cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?) is .Rejected
+            }
+        }
+    }
+}
+
+test "scalar count expressions enforce nonzero tzcnt at both widths" {
+    for ty in ["u32", "u64"] {
+        assert check_has_code("target x86_64; export proc bad(x:$ty)->$ty { return tzcnt(x); }", .None, "E0341")
+    }
+}
+
+test "scalar float f64 reports unsupported targets before emission" {
+    for target in ["arm64", "wasm32", "ptx"] {
+        let c = mallow.ir.compile_to_ir("target $target; export proc dbl(x:f64)->f64 { return x; }", .None)
+        assert has_diag_code(c.diags, "E0302")
     }
 }

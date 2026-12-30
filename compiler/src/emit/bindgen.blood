@@ -82,7 +82,7 @@ pub fn validate_blood_enum_discriminants(ir: mallow.ir.IrModule) -> Vec<str> {
     warnings
 }
 
-/// SysV scalar f32 bindings require the VEX-enabled x86 backend.
+/// SysV scalar f32 and f64 use the baseline SSE register bank.
 pub fn validate_blood_bindings(ir: mallow.ir.IrModule) -> Vec<mallow.diag.Diag> {
     let diags: Vec<mallow.diag.Diag> = []
     if !(ir.target is .X86_64) {
@@ -93,20 +93,20 @@ pub fn validate_blood_bindings(ir: mallow.ir.IrModule) -> Vec<mallow.diag.Diag> 
             continue
         }
         for p in pr.abi_params {
-            if is_unsupported_x86_scalar_fp_ty(ir.index, p.ty) {
+            if is_unsupported_x86_scalar_fp_ty(p.ty) {
                 diags.push(mallow.diag.Diag.with_help(
                     "E0513",
                     pr.span,
-                    "bindgen --blood: x86_64 exported proc '${pr.name}' parameter '${p.name}' uses scalar '${p.ty.display()}', which is unsupported on this target (SysV xmm0 scalar f32 requires +avx or +avx2)",
+                    "bindgen --blood: x86_64 exported proc '${pr.name}' parameter '${p.name}' uses scalar '${p.ty.display()}', which is unsupported on this target",
                     "pass float data via `slice<f32>` or `ptr<Layout>` on x86_64, or target `arm64`/`wasm32`"
                 ))
             }
         }
-        if is_unsupported_x86_scalar_fp_ty(ir.index, pr.ret_ty) {
+        if is_unsupported_x86_scalar_fp_ty(pr.ret_ty) {
             diags.push(mallow.diag.Diag.with_help(
                 "E0513",
                 pr.span,
-                "bindgen --blood: x86_64 exported proc '${pr.name}' return type '${pr.ret_ty.display()}' is scalar FP/SIMD, which is unsupported on this target (SysV xmm0 scalar f32 requires +avx or +avx2)",
+                "bindgen --blood: x86_64 exported proc '${pr.name}' return type '${pr.ret_ty.display()}' is scalar FP/SIMD, which is unsupported on this target",
                 "return float results through a `mut slice<f32>` or `mut ptr<Layout>` out-parameter on x86_64, or target `arm64`/`wasm32`"
             ))
         }
@@ -297,7 +297,7 @@ priv fn collect_exported_cpu_symbols(ir: mallow.ir.IrModule) -> Vec<str> {
     let syms: Vec<str> = []
     for pr in ir.procs {
         if pr.is_export && !(pr.kind is .Gpu) {
-            if (ir.target is .X86_64) && proc_uses_unsupported_x86_scalar_fp(ir, pr) {
+            if (ir.target is .X86_64) && proc_uses_unsupported_x86_scalar_fp(pr) {
                 continue
             }
             syms.push(pr.name.clone())
@@ -306,20 +306,19 @@ priv fn collect_exported_cpu_symbols(ir: mallow.ir.IrModule) -> Vec<str> {
     syms
 }
 
-priv fn is_unsupported_x86_scalar_fp_ty(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> bool {
+priv fn is_unsupported_x86_scalar_fp_ty(ty: mallow.ir.IrType) -> bool {
     if ty is .Prim(pt) {
-        if pt is .F32 { return !idx.has_x86_f32() }
         return pt is .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512
     }
     false
 }
 
-priv fn proc_uses_unsupported_x86_scalar_fp(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> bool {
-    if is_unsupported_x86_scalar_fp_ty(ir.index, pr.ret_ty) {
+priv fn proc_uses_unsupported_x86_scalar_fp(pr: mallow.ir.IrProc) -> bool {
+    if is_unsupported_x86_scalar_fp_ty(pr.ret_ty) {
         return true
     }
     for p in pr.abi_params {
-        if is_unsupported_x86_scalar_fp_ty(ir.index, p.ty) {
+        if is_unsupported_x86_scalar_fp_ty(p.ty) {
             return true
         }
     }
@@ -393,6 +392,7 @@ priv fn blood_prim_type(pt: mallow.syntax.PrimType) -> str {
         .I64 => "i64"
         .F16 => "f16"
         .F32 => "f32"
+        .F64 => "f64"
         .F32x4 => "simd<f32, 4>"
         .U32x4 => "simd<u32, 4>"
         .V128 => "simd<u8, 16>"
@@ -462,6 +462,7 @@ priv fn blood_zero_prim(pt: mallow.syntax.PrimType) -> Option<str> {
         .U64 => .Some("0u64")
         .I64 => .Some("0i64")
         .F32 => .Some("0.0f32")
+        .F64 => .Some("0.0f64")
         .Bool => .Some("false")
         .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void => .None
     }

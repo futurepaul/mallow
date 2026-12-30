@@ -140,10 +140,35 @@ private def transfer (avx store q : Bool) (v : VecOperand) (m : RM) : Encoding :
   if avx then vex (if store then 0x17e else 0x16e) 1 q false (vr v) 0 m
   else legacy (if q then .w64 else .w32) (if store then 0x0f7e else 0x0f6e) (vr v) m false false ⟨#[0x66]⟩
 
+private def scalarFloat (dbl : Bool) (w : Width) (op : UInt32) (r : UInt8) (m : RM) : Encoding :=
+  legacy w op r m false false ⟨#[if dbl then 0xf2 else 0xf3]⟩
+
+private def sse (op : SseOp) (d s : VecOperand) : Encoding :=
+  let m := RM.reg (vr s)
+  let code : UInt32 := match op with
+    | .movss | .movsd => 0x0f10
+    | .addss | .addsd => 0x0f58
+    | .subss | .subsd => 0x0f5c
+    | .mulss | .mulsd => 0x0f59
+    | .divss | .divsd => 0x0f5e
+    | .minss | .minsd => 0x0f5d
+    | .maxss | .maxsd => 0x0f5f
+    | .sqrtss | .sqrtsd => 0x0f51
+    | .cvtss2sd | .cvtsd2ss => 0x0f5a
+    | .ucomiss | .ucomisd => 0x0f2e
+  match op with
+  | .ucomiss => legacy .w32 code (vr d) m
+  | .ucomisd => legacy .w32 code (vr d) m false false ⟨#[0x66]⟩
+  | .movsd | .addsd | .subsd | .mulsd | .divsd | .minsd | .maxsd | .sqrtsd | .cvtsd2ss =>
+    scalarFloat true .w32 code (vr d) m
+  | _ => scalarFloat false .w32 code (vr d) m
+
 private def vecLoad (op : VecLoadOp) (d : VecOperand) (m : RM) : Encoding :=
   let tupleBytes := if op == .vpbroadcastb then 1 else if op == .vbroadcastss || op == .vpbroadcastd then 4 else 64
   let load := fun code pp => vector code pp d 0 m (op == .vmovdqa64 || op == .vmovdqu64) tupleBytes
   match op with
+  | .movss | .movsd => scalarFloat (op == .movsd) .w32 0x0f10 (vr d) m
+  | .vmovsd => load 0x110 3
   | .vmovss => load 0x110 2 | .vmovups => load 0x110 0
   | .vmovaps => load 0x128 0 | .vbroadcastss => load 0x218 1
   | .vmovdqa | .vmovdqa32 | .vmovdqa64 => load 0x16f 1
@@ -156,6 +181,7 @@ private def vecLoad (op : VecLoadOp) (d : VecOperand) (m : RM) : Encoding :=
     transfer (op == .vmovd || op == .vmovq) false (op == .vmovq || op == .movq) d m
 
 private def rrr : VecRRROp → UInt16
+  | .vmovss | .vmovsd => 0x110 | .vdivss => 0x15e
   | .vaddss | .vaddps => 0x158 | .vsubss | .vsubps => 0x15c
   | .vmulss | .vmulps => 0x159 | .vminss | .vminps => 0x15d
   | .vmaxss | .vmaxps => 0x15f | .vfmadd231ps => 0x2b8
@@ -170,11 +196,13 @@ private def rrr : VecRRROp → UInt16
   | .vpminsw => 0x1ea | .vpmaxsw => 0x1ee | .vpcmpgtw => 0x165
 
 private def rrrPrefix : VecRRROp → UInt8
-  | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss => 2
+  | .vmovsd => 3
+  | .vmovss | .vdivss | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss => 2
   | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps => 0
   | _ => 1 -- 66, including FMA3
 
 private def pureVec : VecPureOp → Encoding
+  | .sse op d s => sse op d s
   | .vzeroupper => literal #[0xc5,0xf8,0x77]
   | .rr op d s =>
     let code := match op with
@@ -290,6 +318,8 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
   | .vecLoad op _ d m => return vecLoad op d (.mem m.addr)
   | .vecStore op _ s m =>
     match op with
+    | .movss | .movsd => return scalarFloat (op == .movsd) .w32 0x0f11 (vr s) (.mem m.addr)
+    | .vmovsd => return vector 0x111 3 s 0 (.mem m.addr)
     | .vmovss | .vmovups | .vmovaps =>
       return vector (if op == .vmovaps then 0x129 else 0x111) (if op == .vmovss then 2 else 0)
         s 0 (.mem m.addr)
@@ -298,11 +328,15 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
       return vector 0x17f pp s 0 (.mem m.addr) (op == .vmovdqa64 || op == .vmovdqu64)
     | .vmovd | .vmovq | .movd | .movq =>
       return transfer (op == .vmovd || op == .vmovq) true (op == .vmovq || op == .movq) s (.mem m.addr)
-  | .gprToVec op d s w => return transfer (op == .vmovd || op == .vmovq) false (w == .w64) d (rm s)
+  | .gprToVec op d s w =>
+    if op == .cvtsi2ss || op == .cvtsi2sd then
+      return scalarFloat (op == .cvtsi2sd) w 0x0f2a (vr d) (rm s)
+    return transfer (op == .vmovd || op == .vmovq) false (w == .w64) d (rm s)
   | .vecToGpr op d s w _out =>
     match op with
     | .vmovd | .vmovq | .movd | .movq =>
       return transfer (op == .vmovd || op == .vmovq) true (w == .w64) s (rm d)
+    | .cvttss2si | .cvttsd2si => return scalarFloat (op == .cvttsd2si) w 0x0f2c (gpr d) (.reg (vr s))
     | .vpmovmskb => return vex 0x1d7 1 false (s.w == .w256) (gpr d) 0 (.reg (vr s))
     | .vmovmskpd | .vmovmskps =>
       return vex 0x150 (if op == .vmovmskpd then 1 else 0) false (s.w == .w256) (gpr d) 0 (.reg (vr s))

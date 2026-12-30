@@ -236,6 +236,7 @@ pub struct FrozenParam {
 
 /// Frozen static data (`rodata` or mutable `.bss` `global`) for emission and Lean `GLOBAL`.
 pub struct FrozenGlobal {
+    pub import_line: Option<u32> = .None
     pub origin: str = ""
     pub distinct_name: str = ""
     pub id: u32
@@ -847,7 +848,11 @@ pub fn freeze_module(
         }
         if rd.ty is .Some(rtid) {
             let rty = resolve_ast_type(m, env, idx, rtid, mut diags)
-            if rty is .Array { elem_label, elem_size: esz, elem_align, .. } {
+            if rty is .Array { elem_label, elem_size: esz, elem_align, count: expected, .. } {
+                if rd.bytes_str.is_none() && rd.values.len() != expected.to_u64() {
+                    diags.push(mallow.diag.Diag.at("E0301", rd.span,
+                        "rodata '${rd.name}' declares $expected elements but has ${rd.values.len()} initializers"))
+                }
                 elem_size = if esz == 0 { 1 } else { esz }
                 if mallow.syntax.PrimType.parse(elem_label) is .Some(pt) {
                     elem_ty = .Prim(pt)
@@ -946,6 +951,7 @@ pub fn freeze_module(
         idx.globals.push(FrozenGlobal {
             id: gid
             name: gl.name.clone()
+            import_line: gl.import_line
             distinct_name: distinct_name(m, idx, gl.ty)
             elem_ty
             elem_layout

@@ -112,7 +112,11 @@ pub fn check_workspace_sources(
     }
 
     propagate_workspace_io(mut modules)
+    let messages: Vec<str> = []
     for m in modules {
+        let warnings = LintReport {}
+        lint_imported_globals(m.ir, mut warnings)
+        if warnings.warnings > 0 { messages.push(format_lint_report(m.path, warnings).trim().clone()) }
         let vrep = m.verify_report
         if !vrep.diags.is_empty() {
             error_details.push(mallow.diag.format_diags(vrep.diags, m.path, m.src))
@@ -141,7 +145,7 @@ pub fn check_workspace_sources(
         elided_checks
         max_stack_bytes: max_stack
         assumptions
-        cert_messages: []
+        cert_messages: messages
         diags: all_diags
         error_details
     }
@@ -417,6 +421,9 @@ priv fn workspace_cert_code(
         for orig in part.procs {
             let pr = orig.clone()
             if !pr.is_export { pr.name = "m$i.${orig.name}" }
+            // Keep source names for cross-module calls. Both ELF and GAS
+            // take visibility from this same bit in the linked certificate.
+            if i != 0 { pr.is_export = false }
             for gid in mut pr.used_globals { gid += base }
             for name in mut pr.callee_symbols {
                 if private_names.contains(name) { name = "m$i.$name" }
@@ -1327,7 +1334,7 @@ priv fn resolve_imports_in_memory(
                 if !origins.contains(name) { origins.insert(name.clone(), imported.get_cloned(name) ?? resolved.clone()) }
             }
         }
-        merge_imported_ast(mut dst, sub_mod, imp.is_extern)
+        merge_imported_ast(mut dst, sub_mod, imp.is_extern, imp.span.line)
     }
     origins
 }
@@ -1338,7 +1345,8 @@ priv fn resolve_imports_in_memory(
 priv fn merge_imported_ast(
     mut dst: mallow.syntax.Module,
     src: mallow.syntax.Module,
-    extern_only: bool
+    extern_only: bool,
+    import_line: u32
 ) {
     let e_off = dst.exprs.len().to_u32()
     let s_off = dst.stmts.len().to_u32()
@@ -1394,6 +1402,7 @@ priv fn merge_imported_ast(
         for g in src.globals {
             if seen_gl.insert(g.name.clone()) {
                 dst.globals.push(mallow.syntax.GlobalDecl {
+                    import_line: .Some(import_line)
                     name: g.name.clone()
                     is_export: false
                     ty: shift_tid(g.ty, t_off)

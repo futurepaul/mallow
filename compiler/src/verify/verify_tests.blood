@@ -589,13 +589,15 @@ test "Round 10 arithmetic width, wrap, shift, and narrow param soundness" {
         .Some(.X86_64),
         "E0341"
     )
-    // d04: narrow u8 ABI param cannot assume [0, 255] upper-bit hygiene
+    // d04: x86 normalizes the low byte even with dirty ABI upper bits.
+    let byte = "target x86_64; layout L { arr: [u64; 256], } export proc f(p: ptr<L>, x: u8) -> u64 { return p.arr[u64(x)]; }"
+    assert compile_and_verify(byte, .Some(.X86_64)).diags.is_empty()
     assert check_has_code(
-        "target x86_64;\nlayout L { arr: [u64; 256], }\nexport proc f(p: ptr<L>, x: u8) -> u64 { return p.arr[u64(x)]; }\n",
+        byte.replace("256", "255"),
         .Some(.X86_64),
         "E0341"
     )
-    // c01: explicit truncation bounds the index, unlike a narrow ABI parameter.
+    // c01: explicit truncation also bounds the index.
     let cast = """
         target x86_64;
         export proc f(xs: slice<u64>, x: u64) -> u64 {
@@ -1434,4 +1436,60 @@ test "nested fields require each array bound, pool bound, tag and write permissi
     assert check_has_code("$decl proc bad(p:ptr<S>) { p.w.pct=1; }", .None, "E0302")
     assert check_has_code("$decl proc bad(s:pool<S>,i:i64)->u32 { if s.len>0 && i<16 { return s[0].h[i]; } return 0; }", .None, "E0341")
     assert check_has_code("$decl proc bad(s:mut pool<S>,k:index<u64 in Len>) { if k<s.len { s[k].h[1]=1; } }", .None, "E0359")
+}
+
+test "x86 narrow parameter bounds are exact and target specific" {
+    let src = """
+        target x86_64;
+        export proc signed_byte(c:i8)->i64 ensures ret >= -128 && ret <= 127 { return c; }
+        export proc signed_word(c:i16)->i64 ensures ret >= -32768 && ret <= 32767 { return c; }
+        export proc unsigned_word(c:u16)->u64 ensures ret <= 65535 { return c; }
+        """
+    assert compile_and_verify(src, .None).diags.is_empty()
+    for pair in [("-128", "-127"), ("32767", "32766"), ("65535", "65534")] {
+        assert check_has_code(src.replace(pair.0, pair.1), .None, "E0349")
+    }
+    assert check_has_code(src, .Some(.Arm64), "E0349")
+}
+
+test "short circuit bounds require the enabling edge" {
+    for guard in ["i <= s.len && s[i] == 0", "i < s.len || s[i] == 0", "i > s.len || s[i] == 0"] {
+        assert check_has_code("proc f(s:slice<u8>,i:u64) { if $guard { return; } }", .None, "E0341")
+    }
+}
+
+test "safe x86 single frame limit includes call alignment and excludes descendants" {
+    let src = "target x86_64; export proc huge() { slot buf:[u8;4112]; buf[0] = 1; }"
+    let bad = compile_and_verify(src, .None)
+    assert bad.diags.any { d => d.code == "E0367" && d.message.contains("huge")
+        && d.message.contains("4112") && d.message.contains("4096-byte single-frame") }
+    assert compile_and_verify(src.replace("4112", "4096"), .None).diags.is_empty()
+    assert compile_and_verify(src, .Some(.Arm64)).diags.is_empty()
+    let chain = """
+        target x86_64;
+        proc inner(x:u64)->u64 { slot scratch:[u8;4000]; scratch[0]=u8(x); return scratch[0]; }
+        export proc outer(x:u64)->u64 { slot scratch:[u8;4000]; scratch[0]=u8(x); return inner(scratch[0]); }
+        """
+    let good = compile_and_verify(chain, .None)
+    assert good.diags.is_empty() && good.max_stack_bytes > 8000
+    let aligned = compile_and_verify(chain.replace("4000", "4096"), .None)
+    assert aligned.diags.len() == 1 && aligned.diags[0].code == "E0367"
+    assert aligned.diags[0].message.contains("outer") && aligned.diags[0].message.contains("4104")
+}
+
+test "typed rodata initializer lengths use the declared element count" {
+    for values in ["", "1,2", "1,2,3,4,5"] {
+        let c = mallow.ir.compile_to_ir("target x86_64; rodata t: [u8; 4] = [$values];", .None)
+        assert c.diags.any { d => d.code == "E0301" && d.message.contains("rodata 't' declares 4 elements")
+            && d.message.contains("initializers") }
+    }
+    let c = mallow.ir.compile_to_ir("const N = 2; rodata t: [u16; N] = [1,2];", .None)
+    assert c.diags.is_empty() && c.ir.index.globals[0].total_bytes == 4
+}
+
+test "unsupported safe x86 rotate and crc32 instructions fail during check" {
+    for op in ["rol", "ror", "crc32"] {
+        let r = compile_and_verify("target x86_64; proc f(x:u64,y:u64) { $op x,y; }", .None)
+        assert r.diags.any { d => d.code == "E0302" && d.message.contains(op) && d.message.contains("allowlist") }
+    }
 }

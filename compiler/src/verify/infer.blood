@@ -48,15 +48,18 @@ pub fn assertion_elisions(ir: mallow.ir.IrModule) -> Map<str, Set<u64>> {
         }
     }
     for pr in ir.procs {
-        let dead = skip.get_cloned(pr.name) ?? Set.new()
-        for oi in 0..pr.ops.len() {
-            if pr.ops[oi] is .CheckAssert { is_static: true, .. } { let _ = dead.insert(oi) }
-        }
-        if dead.is_empty() { continue }
-        drop_assertion_inputs(pr, mut dead)
-        skip.insert(pr.name.clone(), move dead)
+        let dead = assertion_inputs(pr, skip.get_cloned(pr.name) ?? Set.new())
+        if !dead.is_empty() { skip.insert(pr.name.clone(), move dead) }
     }
     skip
+}
+
+priv fn assertion_inputs(pr: mallow.ir.IrProc, move dead: Set<u64>) -> Set<u64> {
+    for oi in 0..pr.ops.len() {
+        if pr.ops[oi] is .CheckAssert { is_static: true, .. } { let _ = dead.insert(oi) }
+    }
+    if !dead.is_empty() { drop_assertion_inputs(pr, mut dead) }
+    dead
 }
 
 // Walk backwards from elided checks only. Keep shared values, calls,
@@ -197,6 +200,9 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
             )
         }
 
+        if pr.target is .X86_64 && !(pr.kind is .Unsafe | .Gpu) && !pr.has_unsafe_block && rep.diags.is_empty() {
+            check_x86_frame(ir.index, pr, mut rep)
+        }
         rep.global_accesses = move accesses
         summaries.insert(pr.name.clone(), CalleeSummary {
             key: cg.keys[pi]
@@ -228,6 +234,42 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
     }
 }
 
+// Sparse backwards liveness for DBM projection. Edge arguments are uses
+// in the predecessor, block parameters are already bound on entry. Keep
+// procedure arguments for implicit uses in contracts and capability facts.
+priv fn live_on_entry(pr: mallow.ir.IrProc) -> Vec<Set<u32>> {
+    let nb = pr.blocks.len()
+    let pred: Vec<Vec<u64>> = Vec.filled(nb, [])
+    let defs = Vec.filled(pr.vals.len(), nb)
+    let uses: Vec<(u64, u32)> = []
+    for bi in 0..nb {
+        let blk = pr.blocks[bi]
+        for v in blk.params { defs[v.idx.to_u64()] = bi }
+        let start = blk.op_start.to_u64()
+        for oi in start..(start + blk.op_len.to_u64()) {
+            let op = pr.ops[oi]
+            if op.dst_val() is .Some(v) { defs[v.to_u64()] = bi }
+            for v in op.inputs() { uses.push((bi, v)) }
+        }
+    }
+    for e in pr.edges {
+        let bi = e.from.idx.to_u64()
+        pred[e.to.idx.to_u64()].push(bi)
+        if e.kind is .CondTrue(v) | .CondFalse(v) { uses.push((bi, v.idx)) }
+        for v in e.args { uses.push((bi, v.idx)) }
+    }
+    let live: Vec<Set<u32>> = Vec.filled(nb, Set.new())
+    while !uses.is_empty() {
+        let (bi, v) = uses.pop() ?? break
+        if !live[bi].insert(v) || defs[v.to_u64()] == bi { continue }
+        for from in pred[bi] { uses.push((from, v)) }
+    }
+    for block in mut live {
+        for p in pr.abi_params { let _ = block.insert(p.val.idx) }
+    }
+    live
+}
+
 /// UNTRUSTED worklist + loop-header widening pass synthesizing candidate `BlockInv`s & `pdom`.
 /// Any mistake here is guaranteed to be caught by the straight-line trusted kernel `check.blood`!
 pub fn infer_proc_invs(
@@ -255,6 +297,7 @@ pub fn infer_proc_invs(
     let invs: Vec<Option<BlockInv>> = Vec.filled(nb, .None)
     invs[0] = .Some(build_entry_inv(idx, pr))
 
+    let live: Vec<Set<u32>> = []
     let visits: Vec<u32> = Vec.filled(nb, 0u32)
     let pending: Vec<u64> = [0]
     let in_q: Vec<bool> = Vec.filled(nb, false)
@@ -311,6 +354,17 @@ pub fn infer_proc_invs(
             let dst_bi = edge.to.idx.to_u64()
             let refined = apply_edge_transfer(st, pr, edge, def_op, pdom)
             if refined.dbm.is_bottom { continue }
+            // Sequential phi substitutions can otherwise fill the 4096-edge
+            // budget with dead temporaries and crowd out the next back-edge.
+            // Drop facts only during discovery. Replay checks the projection.
+            if refined.dbm.edges.len() >= DBM_EDGE_LIMIT * 3 / 4 {
+                if live.is_empty() { live = live_on_entry(pr) }
+                let keep = live[dst_bi]
+                refined.dbm.edges = refined.dbm.edges.filter { e =>
+                    (e.lhs >= LEN_NODE_BASE || keep.contains(e.lhs))
+                        && (e.rhs >= LEN_NODE_BASE || keep.contains(e.rhs))
+                }
+            }
 
             let updated = false
             if invs[dst_bi] is .Some(prev) {

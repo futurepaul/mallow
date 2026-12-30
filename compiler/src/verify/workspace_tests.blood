@@ -436,3 +436,43 @@ test "Round 13 extern-only wrappers preserve hidden globals without conflating p
         else { assert ws_has_code(ws.modules[0].verify_report.diags, "E0346") }
     }
 }
+
+test "typed dependency exports stay local in certified importer ELF and link alongside their owner" {
+    provide { std.sys.Host, MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_local_import_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let ws = check_workspace_sources([
+            WorkspaceSource { path: "b.mlw", src: """
+                target x86_64;
+                import "a.mlw";
+                export proc entry(s:slice<u8>)->u64 { return size(s); }
+                """ },
+            WorkspaceSource { path: "a.mlw", src: """
+                target x86_64;
+                export proc size(s:slice<u8>)->u64 { return s.len; }
+                """ }
+        ], .None)
+        assert ws.diags.is_empty()
+        for i in 0..2 {
+            let (xm, policy) = workspace_cert_code(ws.modules, i, .None)?
+            let cert = mallow.emit.serialize_lean_cert(ws.modules[i].ir, xm, .Inproc)?
+            let obj = mallow.emit.emit_x86_elf64(xm)?
+            assert check_object_wire_inproc(policy, cert.cert_wire, obj) is .Ok
+            let (symbols, _) = inspect_object("$dir/$i.o", obj)?
+            let gas = mallow.emit.emit_gas(xm)
+            assert gas.contains(".globl size\n") == (i == 1)
+            if i == 0 {
+                assert symbols.contains("FUNC    LOCAL") && symbols.contains(" size\n")
+                assert gas.contains(".globl entry\n")
+            } else { assert symbols.contains("FUNC    GLOBAL") }
+        }
+        std.sys.write_text("$dir/test.c", """
+            #include <stdint.h>
+            uint64_t entry(const char *,uint64_t), size(const char *,uint64_t);
+            int main(void) { return entry("ab",2) != 2 || size("x",1) != 1; }
+            """)?
+        let _ = elf_tool("cc", ["$dir/test.c", "$dir/0.o", "$dir/1.o", "-o", "$dir/test"])?
+        let _ = elf_tool("$dir/test", [])?
+    }
+}

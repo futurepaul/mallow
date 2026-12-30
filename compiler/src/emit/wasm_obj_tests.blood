@@ -1,0 +1,164 @@
+namespace mallow.emit
+
+priv fn wasm_object_suite() -> str {
+    """
+    target wasm32;
+    layout Row { pad: u32, word: u32, }
+    rodata table: [u8; 4] = [11, 22, 33, 44];
+
+    export proc sum_window(xs: slice<u8>) -> u64 {
+        lease acc: u64 = 0;
+        for i in 0..xs.len { acc += u64(xs[i]); }
+        return acc;
+    }
+    export proc read_word(xs: slice<u8>, i: u64) -> u32 {
+        if i <= xs.len && i + 4 <= xs.len { return load_u32_le(xs, i); }
+        return 0;
+    }
+    export proc scalar(x: i32, y: i32) -> i32 { return x * y - 7; }
+    export proc choose(x: i32, y: i32, c: i32) -> i32 { return select(c > 0, x, y); }
+    export proc fp_math(x: f32, y: f32) -> f32 { return (x + 1.5) * y; }
+    export proc quotient(x: i32, y: i32) -> i32 {
+        if y > 0 { return x / y; }
+        return 0;
+    }
+    export proc remainder(x: u64, y: u64) -> u64 {
+        if y > 0 { return x % y; }
+        return 0;
+    }
+    export proc frame(x: u32) -> u32 {
+        slot tmp: [u32; 4];
+        tmp[1] = x;
+        return tmp[1];
+    }
+    export proc lookup(i: u32) -> u32 {
+        if i < 4 { return u32(table[i]); }
+        return 0;
+    }
+    export proc copy_word(rows: pool<Row>, dst: mut slice<u32>) -> u32 {
+        if rows.len > 0 {
+            if dst.len > 0 {
+                lease idx: index<u32 in Row> = index<Row>(u32(0));
+                if idx < rows.len { dst[0] = rows[idx].word; return dst[0]; }
+            }
+        }
+        return 0;
+    }
+    export proc truncate32(x: f32) -> i32 { return i32(x); }
+    export proc truncate64(x: f32) -> u64 { return u64(x); }
+    export proc call_scalar(x: i32) -> i32 { return scalar(x, 3); }
+    """
+}
+
+priv fn wasm_object_node() -> str {
+    """
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const assert = require('node:assert/strict');
+    function load(name) {
+        const b = fs.readFileSync(path.join(process.argv[1], name + '.wasm'));
+        assert.ok(WebAssembly.validate(b), name);
+        return new WebAssembly.Instance(new WebAssembly.Module(b)).exports;
+    }
+    const f = load('find_byte');
+    new Uint8Array(f.memory.buffer, 4096, 5).set([4,4,9,0,1]);
+    assert.equal(f.find_byte(4096,5,9,0), 2n);
+    assert.equal(f.find_byte(4096,5,4,1), 2n);
+    assert.equal(f.find_byte(4096,5,7,0), 5n);
+    assert.equal(f.find_byte(4096,0,7,0), 0n);
+    const p = load('paeth_select');
+    for (const a of [0,1,100,255]) for (const b of [0,10,255]) for (const c of [0,1,255]) {
+        const x = Math.abs(b-c), y = Math.abs(a-c), z = Math.abs(a+b-2*c);
+        assert.equal(p.paeth(a,b,c), x<=y && x<=z ? a : y<=z ? b : c);
+    }
+    const e = load('suite');
+    new Uint8Array(e.memory.buffer,4096,6).set([1,2,3,4,5,6]);
+    assert.equal(e.sum_window(4096,6),21n);
+    assert.equal(e.sum_window(4096,0),0n);
+    assert.equal(e.read_word(4096,6,2n),0x06050403);
+    assert.equal(e.read_word(4096,6,3n),0);
+    assert.equal(e.scalar(-3,4),-19);
+    assert.equal(e.choose(11,12,-1),12);
+    assert.equal(e.choose(11,12,1),11);
+    assert.equal(e.fp_math(2.25,-2),-7.5);
+    assert.equal(e.truncate32(-12.75),-12);
+    assert.equal(e.truncate64(-0.75),0n);
+    assert.equal(e.truncate64(4294967296),4294967296n);
+    assert.throws(() => e.truncate32(NaN), /unreachable/);
+    assert.throws(() => e.truncate32(2147483648), /unreachable/);
+    assert.throws(() => e.truncate64(-1), /unreachable/);
+    assert.equal(e.call_scalar(7),14);
+    assert.equal(e.quotient(-13,4),-3);
+    assert.equal(e.remainder(123n,10n),3n);
+    for (let i=0;i<100;i++) assert.equal(e.frame(i),i);
+    assert.equal(e.lookup(2),33);
+    const view = new DataView(e.memory.buffer);
+    view.setUint32(8196,0x12345678,true);
+    assert.equal(e.copy_word(8192,1,12288,1),0x12345678);
+    assert.equal(view.getUint32(12288,true),0x12345678);
+    const v = load('simd');
+    const lanes = new Uint32Array(v.memory.buffer,4096,4);
+    lanes.set([0,7,0x80000000,0xffffffff]);
+    v.twice(4096,1);
+    assert.deepEqual(Array.from(lanes),[0,14,0,0xfffffffe]);
+    console.log('WASM_V8_OK');
+    """
+}
+
+test "Wasm object: Lean exact bytes, mutations, truncations and live V8 SIMD128" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_wasm_obj_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let simd = """
+            target wasm32(+simd128);
+            export proc twice(xs: mut slice<u32x4>) {
+                if xs.len > 0 {
+                    lease v: u32x4 = xs[0];
+                    xs[0] = v + v;
+                }
+                return;
+            }
+            """
+        let samples: Vec<(str, str)> = [
+            ("find_byte", std.sys.Fs.read_text("../examples/find_byte.mlw")?),
+            ("paeth_select", std.sys.Fs.read_text("../examples/paeth_select.mlw")?),
+            ("suite", wasm_object_suite()),
+            ("simd", simd),
+        ]
+        for pair in samples {
+            let c = mallow.ir.compile_to_ir(pair.1, .Some(.Wasm32))
+            for d in c.diags { std.sys.Stdio.eprintln("${pair.0}: ${d.message}") }
+            assert c.diags.is_empty()
+            let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            for d in v.diags { std.sys.Stdio.eprintln("${pair.0} line ${d.line}: ${d.message}") }
+            assert v.diags.is_empty()
+            let .Ok(bytes) = emit_wasm_checked(c.ir) else { assert false; return }
+            let summary = decode_wasm_summary(bytes)
+            assert summary.valid_header && summary.type_count == summary.func_count
+            assert summary.data_count == if pair.0 == "suite" { 1u32 } else { 0u32 }
+            std.sys.Fs.write("$dir/${pair.0}.wasm", bytes)?
+        }
+
+        let node = std.sys.command("node")
+        node.args = ["-e", wasm_object_node(), dir.clone()]
+        node.timeout_ns = 30_000_000_000
+        let live = std.sys.Process.run(node)?
+        assert live.stdout.contains("WASM_V8_OK")
+
+        // Run the checker on exactly the files V8 instantiated, with independently
+        // specified source contracts in WasmAudit. No compiler FFI is involved.
+        let build = std.sys.command("lake")
+        build.cwd = "../lean"
+        build.args = ["build", "MallowCert.WasmObject"]
+        build.timeout_ns = 120_000_000_000
+        let _ = std.sys.Process.run(build)?
+        let lean = std.sys.command("lake")
+        lean.cwd = "../lean"
+        lean.args = ["env", "lean", "--run", "MallowCert/WasmAudit.lean", dir]
+        lean.timeout_ns = 60_000_000_000
+        let out = std.sys.Process.run(lean)?
+        std.sys.Stdio.eprintln(out.stdout)
+        assert out.stdout.contains("WASM_OBJECT_OK")
+    }
+}

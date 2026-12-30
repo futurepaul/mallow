@@ -19,7 +19,15 @@ priv struct WasmLocalSlot {
     aux_idx: Option<u32>
 }
 
+@derive(Copy)
+priv enum WasmBound {
+    Handle(u32, u32, u32)
+    Fixed(u32, u32)
+    Static(u32, u32)
+}
+
 priv struct WasmProcCtx {
+    bound: WasmBound
     index: mallow.ir.ModuleIndex
     pr: mallow.ir.IrProc
     proc_indices: Map<str, u32>
@@ -46,6 +54,9 @@ pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
     let proc_indices: Map<str, u32> = Map.new()
     for pr in ir.procs {
         if pr.kind is .Gpu { continue }
+        if (pr.is_export && pr.name == "memory") || proc_indices.contains(pr.name) {
+            return .Err("duplicate wasm32 function or export name '${pr.name}'")
+        }
         proc_indices.insert(pr.name.clone(), procs.len().to_u32())
         procs.push(pr.clone())
     }
@@ -56,7 +67,13 @@ pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
     let data_cursor: u32 = 1024
     for g in ir.index.globals {
         let al = if g.align < 16 { 16u32 } else { g.align }
-        data_cursor = mallow.ir.align_up_u32(data_cursor, al)
+        // Leave a page for the shadow stack and keep its top representable in i32.
+        let aligned = mallow.ir.align_up_u32(data_cursor, al)
+        if aligned < data_cursor || aligned.to_u64() + g.total_bytes.to_u64() > 0xFFFE0000u64
+            || g.bytes.len() > g.total_bytes.to_u64() {
+            return .Err("wasm32 static data exceeds the linear memory layout")
+        }
+        data_cursor = aligned
         global_addrs.insert(g.id, data_cursor)
         data_cursor += g.total_bytes
     }
@@ -245,12 +262,21 @@ priv fn emit_wasm_proc_body(
     next_local += 1
     extra_locals.push(.I32)
 
+    // The certified guard sequences reserve their temporaries after $fp.
+    extra_locals.push(.I32)
+    extra_locals.push(.I32)
+    extra_locals.push(.I64)
+    extra_locals.push(.F32)
+    extra_locals.push(.I64)
+    if idx.has_feature("simd128") { extra_locals.push(.V128) }
+
     let slot_offsets: Vec<u32> = []
     for sl in pr.slots {
         slot_offsets.push(sl.offset)
     }
 
     let ctx = WasmProcCtx {
+        bound: .Fixed(fp_local, pr.slot_frame_bytes)
         index: idx.clone()
         pr: pr.clone()
         proc_indices: proc_indices.clone()
@@ -307,6 +333,7 @@ priv fn emit_wasm_proc_body(
 
     // Allocate shadow stack frame in linear memory with explicit underflow/overflow guard (`unreachable` trap!)
     if pr.slot_frame_bytes > 0 {
+        ctx.body.push(0x01u8) // start of checked frame allocation
         let fb = pr.slot_frame_bytes.to_i32()
         // Check `(old_sp <u frame_bytes) || ((old_sp - frame_bytes) <u stack_limit)` before updating `$sp`!
         ctx.body.push(0x23u8) // global.get 0
@@ -355,7 +382,7 @@ priv fn emit_wasm_proc_body(
             ctx.body.push(0x0Bu8) // end if
         }
         ctx.body.push(0x0Bu8) // end loop
-        if ctx.ret_ty.is_some() {
+        if ctx.ret_ty.is_some() || pr.slot_frame_bytes > 0 {
             ctx.body.push(0x00u8) // unreachable (all paths return cleanly)
         }
     }
@@ -473,6 +500,10 @@ priv fn emit_wasm_coerce(
     signed: bool
 ) {
     if from == to { return }
+    if from is .V128 || to is .V128 {
+        ctx.error = "implicit SIMD128 conversion"
+        return
+    }
     if from is .I64 && to is .I32 {
         ctx.body.push(0xA7u8) // i32.wrap_i64
     } else if from is .I32 && to is .I64 {
@@ -482,8 +513,10 @@ priv fn emit_wasm_coerce(
     } else if from is .I64 && to is .F32 {
         ctx.body.push(if signed { 0xB4u8 } else { 0xB5u8 }) // f32.convert_i64_s / _u
     } else if from is .F32 && to is .I32 {
+        wasm_trunc_guard(mut ctx, false, signed)
         ctx.body.push(if signed { 0xA8u8 } else { 0xA9u8 }) // i32.trunc_f32_s / _u
     } else if from is .F32 && to is .I64 {
+        wasm_trunc_guard(mut ctx, true, signed)
         ctx.body.push(if signed { 0xAEu8 } else { 0xAFu8 }) // i64.trunc_f32_s / _u
     }
 }
@@ -543,6 +576,7 @@ priv fn wasm_slot_scalar_width(sl: mallow.ir.IrSlot, wt: mallow.isa.WasmValType)
     if sl.ty.is_fat_handle() || (sl.ty is .Ptr { .. }) {
         return 4
     }
+    if wt is .V128 { return 16 }
     if sl.size == 1 || sl.size == 2 || sl.size == 4 || sl.size == 8 {
         return sl.size
     }
@@ -550,6 +584,20 @@ priv fn wasm_slot_scalar_width(sl: mallow.ir.IrSlot, wt: mallow.isa.WasmValType)
 }
 
 priv fn emit_wasm_mem_addr(mut ctx: WasmProcCtx, base_vid: u32, idx_vid: Option<u32>, stride: u32, disp: u32) {
+    let base = ctx.locals[base_vid.to_u64()]
+    let ty = ctx.pr.vals[base_vid.to_u64()].ty
+    if base.aux_idx is .Some(n) {
+        let scale = match ty {
+            .Slice { elem_size, .. } => elem_size
+            .Pool { layout_name, .. } => ctx.index.resolve_pointee_size(layout_name) ?? 0u32
+            _ => 0u32
+        }
+        ctx.bound = .Handle(base.idx, n, scale)
+    } else if ty is .Ptr { target_name, .. } {
+        ctx.bound = .Fixed(base.idx, ctx.index.resolve_pointee_size(target_name) ?? 0u32)
+    } else {
+        ctx.error = "missing memory extent"
+    }
     emit_wasm_get_as(mut ctx, base_vid, .I32, false)
     if idx_vid is .Some(iv) {
         emit_wasm_get_as(mut ctx, iv, .I32, false)
@@ -572,65 +620,161 @@ priv fn emit_wasm_value_load(mut ctx: WasmProcCtx, bytes: u32, signed: bool, dst
     }
 }
 
-priv fn emit_wasm_load(mut ctx: WasmProcCtx, bytes: u32, signed: bool, want: mallow.isa.WasmValType) {
-    let loaded: mallow.isa.WasmValType = if bytes == 8 {
-        ctx.body.push(0x29u8) // i64.load
-        write_uleb128(mut ctx.body, 3)
-        write_uleb128(mut ctx.body, 0)
-        .I64
-    } else if bytes == 4 {
-        if want is .F32 {
-            ctx.body.push(0x2Au8) // f32.load
-            write_uleb128(mut ctx.body, 2)
-            write_uleb128(mut ctx.body, 0)
-            .F32
-        } else {
-            ctx.body.push(0x28u8) // i32.load
-            write_uleb128(mut ctx.body, 2)
-            write_uleb128(mut ctx.body, 0)
-            .I32
-        }
-    } else if bytes == 2 {
-        ctx.body.push(if signed { 0x2Eu8 } else { 0x2Fu8 }) // i32.load16_s / _u
-        write_uleb128(mut ctx.body, 1)
-        write_uleb128(mut ctx.body, 0)
-        .I32
-    } else {
-        ctx.body.push(if signed { 0x2Cu8 } else { 0x2Du8 }) // i32.load8_s / _u
-        write_uleb128(mut ctx.body, 0)
-        write_uleb128(mut ctx.body, 0)
-        .I32
+priv fn wasm_local(mut ctx: WasmProcCtx, opcode: u8, idx: u32) {
+    ctx.body.push(opcode)
+    write_uleb128(mut ctx.body, idx)
+}
+
+priv fn wasm_bound_base(mut ctx: WasmProcCtx) {
+    match ctx.bound {
+        .Handle(i, _, _) | .Fixed(i, _) => wasm_local(mut ctx, 0x20, i)
+        .Static(addr, _) => write_i32_const(mut ctx.body, addr.to_i32())
     }
+}
+
+priv fn wasm_static_bound(mut ctx: WasmProcCtx, gid: u32, addr: u32) {
+    for g in ctx.index.globals {
+        if g.id == gid {
+            ctx.bound = .Static(addr, g.total_bytes)
+            return
+        }
+    }
+    ctx.error = "unknown static data region"
+}
+
+// Check the actual address, including all scaled indices and field displacements.
+// Widen both endpoints before adding so the upper bound cannot wrap at 4 GiB.
+priv fn wasm_access_guard(mut ctx: WasmProcCtx, width: u32, store: bool, wt: mallow.isa.WasmValType) {
+    let tmp = ctx.fp_local + 1
+    let value = ctx.fp_local + match wt {
+        .I32 => 2u32
+        .I64 => 3u32
+        .F32 => 4u32
+        .V128 => 6u32
+        .F64 => 0u32
+    }
+    ctx.body.push(0x01u8)
+    if store { wasm_local(mut ctx, 0x21, value) }
+    wasm_local(mut ctx, 0x22, tmp)
+    wasm_bound_base(mut ctx)
+    ctx.body.push(0x49u8)
+    wasm_local(mut ctx, 0x20, tmp)
+    ctx.body.push(0xADu8)
+    ctx.body.push(0x42u8); write_sleb128(mut ctx.body, width.to_i64())
+    ctx.body.push(0x7Cu8)
+    wasm_bound_base(mut ctx)
+    ctx.body.push(0xADu8)
+    match ctx.bound {
+        .Handle(_, n, scale) => {
+            wasm_local(mut ctx, 0x20, n)
+            ctx.body.push(0xADu8)
+            ctx.body.push(0x42u8); write_sleb128(mut ctx.body, scale.to_i64())
+            ctx.body.push(0x7Eu8)
+        }
+        .Fixed(_, size) | .Static(_, size) => {
+            ctx.body.push(0x42u8); write_sleb128(mut ctx.body, size.to_i64())
+        }
+    }
+    ctx.body.push(0x7Cu8)
+    ctx.body.push(0x56u8)
+    ctx.body.push(0x72u8)
+    wasm_trap_if(mut ctx)
+    wasm_local(mut ctx, 0x20, tmp)
+    if store { wasm_local(mut ctx, 0x20, value) }
+}
+
+// A positive conjunction rejects NaNs as well as values outside the
+// truncation range. Unsigned truncation accepts fractions greater than -1.
+priv fn wasm_trunc_guard(mut ctx: WasmProcCtx, is64: bool, signed: bool) {
+    let tmp = ctx.fp_local + 4
+    let limit: f32 = if is64 {
+        if signed { 9223372036854775808.0f32 } else { 18446744073709551616.0f32 }
+    } else {
+        if signed { 2147483648.0f32 } else { 4294967296.0f32 }
+    }
+    ctx.body.push(0x01u8)
+    wasm_local(mut ctx, 0x22, tmp)
+    write_f32_const(mut ctx.body, if signed { -limit } else { -1.0f32 })
+    ctx.body.push(if signed { 0x60u8 } else { 0x5Eu8 })
+    wasm_local(mut ctx, 0x20, tmp)
+    write_f32_const(mut ctx.body, limit)
+    ctx.body.push(0x5Du8)
+    ctx.body.push(0x71u8)
+    ctx.body.push(0x45u8)
+    wasm_trap_if(mut ctx)
+    wasm_local(mut ctx, 0x20, tmp)
+}
+
+priv fn wasm_div_guard(mut ctx: WasmProcCtx, is64: bool, signed_div: bool) {
+    let a = ctx.fp_local + if is64 { 5u32 } else { 1u32 }
+    let b = ctx.fp_local + if is64 { 3u32 } else { 2u32 }
+    ctx.body.push(0x01u8)
+    wasm_local(mut ctx, 0x21, b)
+    wasm_local(mut ctx, 0x21, a)
+    wasm_local(mut ctx, 0x20, b)
+    ctx.body.push(if is64 { 0x50u8 } else { 0x45u8 })
+    wasm_trap_if(mut ctx)
+    if signed_div {
+        wasm_local(mut ctx, 0x20, a)
+        ctx.body.push(if is64 { 0x42u8 } else { 0x41u8 })
+        write_sleb128(mut ctx.body, if is64 { -9223372036854775807i64 - 1 } else { -2147483648i64 })
+        ctx.body.push(if is64 { 0x51u8 } else { 0x46u8 })
+        wasm_local(mut ctx, 0x20, b)
+        ctx.body.push(if is64 { 0x42u8 } else { 0x41u8 })
+        write_sleb128(mut ctx.body, -1)
+        ctx.body.push(if is64 { 0x51u8 } else { 0x46u8 })
+        ctx.body.push(0x71u8)
+        wasm_trap_if(mut ctx)
+    }
+    wasm_local(mut ctx, 0x20, a)
+    wasm_local(mut ctx, 0x20, b)
+}
+
+priv fn wasm_mem_type(mut ctx: WasmProcCtx, bytes: u32, ty: mallow.isa.WasmValType) -> mallow.isa.WasmValType {
+    if ty is .V128 {
+        if bytes != 16 || !ctx.index.has_feature("simd128") { ctx.error = "expected 16-byte SIMD128 access" }
+        return .V128
+    }
+    if bytes == 8 { return .I64 }
+    if bytes == 4 && ty is .F32 { return .F32 }
+    if bytes != 1 && bytes != 2 && bytes != 4 { ctx.error = "invalid scalar access width" }
+    .I32
+}
+
+priv fn wasm_mem_op(mut ctx: WasmProcCtx, bytes: u32, ty: mallow.isa.WasmValType, store: bool, signed: bool) {
+    wasm_access_guard(mut ctx, bytes, store, ty)
+    let align: u32 = if bytes == 16 {
+        ctx.body.push(0xFDu8)
+        ctx.body.push(if store { 11u8 } else { 0u8 })
+        4
+    } else if bytes == 8 {
+        ctx.body.push(if store { 0x37u8 } else { 0x29u8 })
+        3
+    } else if bytes == 4 {
+        if ty is .F32 { ctx.body.push(if store { 0x38u8 } else { 0x2Au8 }) }
+        else { ctx.body.push(if store { 0x36u8 } else { 0x28u8 }) }
+        2
+    } else if bytes == 2 {
+        ctx.body.push(if store { 0x3Bu8 } else if signed { 0x2Eu8 } else { 0x2Fu8 })
+        1
+    } else {
+        ctx.body.push(if store { 0x3Au8 } else if signed { 0x2Cu8 } else { 0x2Du8 })
+        0
+    }
+    write_uleb128(mut ctx.body, align)
+    write_uleb128(mut ctx.body, 0)
+}
+
+priv fn emit_wasm_load(mut ctx: WasmProcCtx, bytes: u32, signed: bool, want: mallow.isa.WasmValType) {
+    let loaded = wasm_mem_type(mut ctx, bytes, want)
+    wasm_mem_op(mut ctx, bytes, loaded, false, signed)
     emit_wasm_coerce(mut ctx, loaded, want, signed)
 }
 
 priv fn emit_wasm_store(mut ctx: WasmProcCtx, val_vid: u32, bytes: u32) {
-    if bytes == 8 {
-        emit_wasm_get_as(mut ctx, val_vid, .I64, wasm_is_signed(ctx.pr, val_vid))
-        ctx.body.push(0x37u8) // i64.store
-        write_uleb128(mut ctx.body, 3)
-        write_uleb128(mut ctx.body, 0)
-    } else if bytes == 4 {
-        if ctx.locals[val_vid.to_u64()].ty is .F32 {
-            emit_wasm_get_as(mut ctx, val_vid, .F32, false)
-            ctx.body.push(0x38u8) // f32.store
-        } else {
-            emit_wasm_get_as(mut ctx, val_vid, .I32, false)
-            ctx.body.push(0x36u8) // i32.store
-        }
-        write_uleb128(mut ctx.body, 2)
-        write_uleb128(mut ctx.body, 0)
-    } else if bytes == 2 {
-        emit_wasm_get_as(mut ctx, val_vid, .I32, false)
-        ctx.body.push(0x3Bu8) // i32.store16
-        write_uleb128(mut ctx.body, 1)
-        write_uleb128(mut ctx.body, 0)
-    } else {
-        emit_wasm_get_as(mut ctx, val_vid, .I32, false)
-        ctx.body.push(0x3Au8) // i32.store8
-        write_uleb128(mut ctx.body, 0)
-        write_uleb128(mut ctx.body, 0)
-    }
+    let wt = wasm_mem_type(mut ctx, bytes, ctx.locals[val_vid.to_u64()].ty)
+    emit_wasm_get_as(mut ctx, val_vid, wt, wasm_is_signed(ctx.pr, val_vid))
+    wasm_mem_op(mut ctx, bytes, wt, true, false)
 }
 
 priv fn emit_wasm_block_ops(mut ctx: WasmProcCtx, bi: u64, elided: Set<u64>) {
@@ -886,6 +1030,27 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
             let sgn = l_sgn || (r_sgn && !(bop is .Shr))
             emit_wasm_get_as(mut ctx, lhs.idx, work_ty, l_sgn)
             emit_wasm_get_as(mut ctx, rhs.idx, work_ty, r_sgn)
+            if work_ty is .V128 {
+                if !ctx.index.has_feature("simd128") || lt != work_ty || rt != work_ty {
+                    ctx.error = "expected SIMD128 vector operands"
+                    return
+                }
+                let fp = dty is .Prim(.F32x4)
+                let simd: u32 = match bop {
+                    .Add => if fp { 228 } else { 174 }
+                    .Sub => if fp { 229 } else { 177 }
+                    .Mul => if fp { 230 } else { 181 }
+                    .Div if fp => 231
+                    .BitAnd => 78
+                    .BitOr => 80
+                    .BitXor => 81
+                    _ => { ctx.error = "unsupported SIMD128 operator"; return }
+                }
+                ctx.body.push(0xFDu8)
+                write_uleb128(mut ctx.body, simd)
+                wasm_local(mut ctx, 0x21, dslot.idx)
+                return
+            }
             if work_ty is .F32 {
                 let fop: u8 = match bop {
                     .Add => 0x92u8 // f32.add
@@ -934,6 +1099,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
                     return
                 }
             }
+            if bop is .Div | .Rem { wasm_div_guard(mut ctx, is64, sgn && (bop is .Div)) }
             ctx.body.push(opcode)
             if is_cmp {
                 emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
@@ -1027,6 +1193,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         .SlotLoad { dst, slot } => {
             let dslot = ctx.locals[dst.idx.to_u64()]
             let sl = ctx.pr.slots[slot.idx.to_u64()]
+            ctx.bound = .Fixed(ctx.fp_local, ctx.pr.slot_frame_bytes)
             let off = ctx.slot_offsets[slot.idx.to_u64()]
             ctx.body.push(0x20u8)
             write_uleb128(mut ctx.body, ctx.fp_local)
@@ -1047,6 +1214,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         .SlotStore { slot, val } => {
             let vslot = ctx.locals[val.idx.to_u64()]
             let sl = ctx.pr.slots[slot.idx.to_u64()]
+            ctx.bound = .Fixed(ctx.fp_local, ctx.pr.slot_frame_bytes)
             let off = ctx.slot_offsets[slot.idx.to_u64()]
             ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
             if off > 0 {
@@ -1058,12 +1226,13 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
                 ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
                 write_i32_const(mut ctx.body, (off + 4).to_i32()); ctx.body.push(0x6Au8)
                 ctx.body.push(0x20u8); write_uleb128(mut ctx.body, va)
-                ctx.body.push(0x36u8); write_uleb128(mut ctx.body, 2); write_uleb128(mut ctx.body, 0)
+                wasm_mem_op(mut ctx, 4, .I32, true, false)
             }
         }
         .SlotArrLoad { dst, slot, index } => {
             let dslot = ctx.locals[dst.idx.to_u64()]
             let sl = ctx.pr.slots[slot.idx.to_u64()]
+            ctx.bound = .Fixed(ctx.fp_local, ctx.pr.slot_frame_bytes)
             let off = ctx.slot_offsets[slot.idx.to_u64()]
             let esz: u32 = if sl.ty is .Array { elem_size, .. } { elem_size } else { 4 }
             ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
@@ -1076,6 +1245,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         }
         .SlotArrStore { slot, index, val } => {
             let sl = ctx.pr.slots[slot.idx.to_u64()]
+            ctx.bound = .Fixed(ctx.fp_local, ctx.pr.slot_frame_bytes)
             let off = ctx.slot_offsets[slot.idx.to_u64()]
             let esz: u32 = if sl.ty is .Array { elem_size, .. } { elem_size } else { 4 }
             ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
@@ -1087,6 +1257,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         }
         .GlobalAddr { dst, gid, .. } => {
             let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            wasm_static_bound(mut ctx, gid, addr)
             let dslot = ctx.locals[dst.idx.to_u64()]
             write_i32_const(mut ctx.body, addr.to_i32())
             emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
@@ -1094,6 +1265,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         }
         .LoadGlobal { dst, gid, index, elem_size, signed, .. } => {
             let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            wasm_static_bound(mut ctx, gid, addr)
             let dslot = ctx.locals[dst.idx.to_u64()]
             let esz = if elem_size == 0 { 1 } else { elem_size }
             write_i32_const(mut ctx.body, addr.to_i32())
@@ -1105,6 +1277,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         }
         .StoreGlobal { gid, index, elem_size, val, .. } => {
             let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            wasm_static_bound(mut ctx, gid, addr)
             let esz = if elem_size == 0 { 1 } else { elem_size }
             write_i32_const(mut ctx.body, addr.to_i32())
             emit_wasm_get_as(mut ctx, index.idx, .I32, false)
@@ -1114,6 +1287,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         }
         .LoadGlobalField { dst, gid, index, stride, field_offset, field_size, signed, .. } => {
             let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            wasm_static_bound(mut ctx, gid, addr)
             let dslot = ctx.locals[dst.idx.to_u64()]
             let esz = if stride == 0 { 1 } else { stride }
             let fsz = if field_size == 0 { 4 } else { field_size }
@@ -1127,6 +1301,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         }
         .StoreGlobalField { gid, index, stride, field_offset, field_size, val, .. } => {
             let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            wasm_static_bound(mut ctx, gid, addr)
             let esz = if stride == 0 { 1 } else { stride }
             let fsz = if field_size == 0 { 4 } else { field_size }
             write_i32_const(mut ctx.body, addr.to_i32())
@@ -1281,12 +1456,6 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
             ctx.body.push(0x0Bu8) // end
         }
         .Return { value } => {
-            if ctx.pr.slot_frame_bytes > 0 {
-                ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
-                write_i32_const(mut ctx.body, ctx.pr.slot_frame_bytes.to_i32())
-                ctx.body.push(0x6Au8)
-                ctx.body.push(0x24u8); write_uleb128(mut ctx.body, 0)
-            }
             if ctx.ret_ty is .Some(rt) {
                 if value is .Some(rv) {
                     let vslot = ctx.locals[rv.idx.to_u64()]
@@ -1306,6 +1475,13 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
                         _ => write_i32_const(mut ctx.body, 0)
                     }
                 }
+            }
+            if ctx.pr.slot_frame_bytes > 0 {
+                ctx.body.push(0x01u8) // checked frame release
+                ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
+                write_i32_const(mut ctx.body, ctx.pr.slot_frame_bytes.to_i32())
+                ctx.body.push(0x6Au8)
+                ctx.body.push(0x24u8); write_uleb128(mut ctx.body, 0)
             }
             ctx.body.push(0x0Fu8) // return
         }
@@ -1364,7 +1540,9 @@ priv fn read_uleb128(bytes: Vec<u8>, mut pos: u64) -> Option<u32> {
         let b = bytes[pos]
         pos += 1
         res |= ((b & 0x7Fu8).to_u32()) << shift
+        if shift == 28 && b > 15 { return .None }
         if (b & 0x80u8) == 0 {
+            if shift > 0 && b == 0 { return .None }
             return .Some(res)
         }
         shift += 7
@@ -1408,7 +1586,9 @@ pub fn decode_wasm_summary(bytes: Vec<u8>) -> WasmDecodedSummary {
         } else if sec_id == 7 {
             let nexp = read_uleb128(bytes, mut sp) ?? 0
             for _ in 0..nexp {
+                if sp >= sec_end { break }
                 let nlen = read_uleb128(bytes, mut sp) ?? 0
+                if sp + nlen.to_u64() + 2 > sec_end { break }
                 let nb: Vec<u8> = []
                 for _ in 0..nlen {
                     if sp < sec_end { nb.push(bytes[sp]); sp += 1 }

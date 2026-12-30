@@ -1,5 +1,5 @@
 import Lean
-import MallowCert.Arm64Object
+import MallowCert.Arm64Ffi
 
 namespace MallowCert.Arm64
 
@@ -83,11 +83,76 @@ run_cmd do
     neonResult .fmla4s 0x3f800000 0x40000000 0x40400000 == 0x40e00000 do
     throwError "bad NEON lanes"
 
+open Lean in
+run_cmd do
+  let p : Arm64Policy := {stackBytes := 32}
+  let check := arm64_certify p []
+  -- A safe nonterminating loop has an inductive invariant. Clobbering
+  -- a register before entering it must still be rejected.
+  unless check #[.b 0] && !check #[.movz .w64 .x19 0 0,.b 0] do
+    throwError "loop closure or intermediate register check failed"
+  let slice : Arm64Policy := {p with slices := [⟨.x0,.x1,1,false⟩]}
+  if arm64_certify slice [] #[.movz .w64 .x3 4 0,.alu .add .w64 .x4 .x2 .x3,
+      .cmp .w64 .x4 .x1,.bCond .ls 2,.ret,.alu .add .w64 .x5 .x0 .x2,
+      .mem (.ldr .w32) .x0 .x5 (.scaled 0),.ret] then
+    throwError "accepted a wrapping index plus four without a prior bound"
+  unless check #[.stp .x19 .x20, .movz .w64 .x19 42 0, .ldp .x19 .x20, .ret] do
+    throwError "universal frame rejected"
+  for bad in [Arm64Insn.movz .w64 .x19 5 0, .movz .w64 .x18 0 0, .movz .w64 .x30 0 0,
+      .neon .add4s .v8 .v1 .v0, .stp .x19 .x20, .brk 0, .b (-1), .b 2,
+      .alu .udiv .w64 .x0 .x0 .x1, .alu .sdiv .w32 .x0 .x0 .x1] do
+    if check #[bad,.ret] then throwError "universal checker accepted {repr bad}"
+  if check #[.stp .x19 .x20, .mem (.str .w64) .x1 .sp (.scaled 0), .ldp .x19 .x20, .ret] then
+    throwError "accepted saved-register corruption"
+  if check #[.cmp .w64 .x0 .x1, .bCond .eq 2, .ret, .mem .ldrb .x0 .x1 (.scaled 0), .ret] then
+    throwError "accepted unsafe alternate branch"
+  for w in [Arm64Width.w32,.w64] do
+    let div : Array Arm64Insn := #[.alu .sdiv w .x0 .x0 .x1,.ret]
+    let bounded := fun (iv : Interval) (tn : Tnum) =>
+      arm64_certify {p with bounds := fun i => if i == 1 then (iv,tn) else (.full,.unknown)} [] div
+    unless bounded (.range 1 127) .unknown && bounded .full ⟨1,0xfffffffc⟩ do
+      throwError "scalar division bounds rejected"
+    if bounded (.singleton (width w).mask64) .unknown ||
+        bounded (.singleton (if w == .w32 then 0x100000000 else 0)) .unknown then
+      throwError "accepted possible signed division fault"
+  logInfo "Universal branch, frame, division and register checks passed"
+
+private def checkWires (dir : String) : IO Unit := do
+  for name in ["find_byte","paeth","sum_window","read_word","neon_loop","unbounded","readonly","imbalance"] do
+    let cert ← IO.FS.readBinFile s!"{dir}/{name}.cert"
+    let some (o,c) := decodeArm64Cert cert | throw (IO.userError s!"invalid certificate for {name}")
+    for ext in ["elf","macho"] do
+      let policy ← IO.FS.readBinFile s!"{dir}/{name}.{ext}.policy"
+      let file ← IO.FS.readBinFile s!"{dir}/{name}.{ext}"
+      let some (f,p) := decodeArm64Policy policy | throw (IO.userError s!"invalid policy for {name}")
+      unless entrySymbol p o && verifyObject f o file do
+        throw (IO.userError s!"object mismatch for {name}.{ext}")
+      let expected : UInt32 := if ["unbounded","readonly","imbalance"].contains name then 1 else 0
+      let status := checkArm64ObjectStatus policy cert file
+      unless status == expected do
+        let g := inferGraph p c o.code (8*o.code.size+1) [] [node c 0 {}]
+        for n in g do
+          if (inspect p c o.code n).isNone then
+            IO.eprintln s!"failed at {n.1}: {repr o.code[n.1]?}"
+        throw (IO.userError s!"{name}.{ext}: expected {expected}, got {status}")
+      if expected == 0 then
+        let some parsed := parse f file | throw (IO.userError "invalid format")
+        for offset in [0,parsed.text,file.size-1] do
+          unless checkArm64ObjectStatus policy cert (file.set! offset (file[offset]! ^^^ 1)) == 1 do
+            throw (IO.userError s!"accepted mutation at {offset}")
+        unless checkArm64ObjectStatus (policy.push 0) cert file == 2 &&
+            checkArm64ObjectStatus policy (cert.push 0) file == 2 &&
+            checkArm64ObjectStatus policy (cert.extract 0 (cert.size-1)) file == 2 &&
+            checkArm64ObjectStatus (policy.extract 0 (policy.size-1)) cert file == 2 do
+          throw (IO.userError "accepted malformed wire")
+    IO.println s!"{name}: ELF64 + Mach-O checks passed"
+
 end MallowCert.Arm64
 
 -- Test entry point. Pass the actual Blood objects to the Lean verifier.
 open MallowCert.Arm64 in
 def main (args : List String) : IO Unit := do
+  if let ["--cert",dir] := args then return ← checkWires dir
   let [dir] := args | throw (IO.userError "expected object test directory")
   for (f, name, words) in [(Format.elf, "arm.o", "words.o"), (.macho, "mac.o", "words-mac.o")] do
     unless mutationsRejected f (← IO.FS.readBinFile s!"{dir}/{name}") do

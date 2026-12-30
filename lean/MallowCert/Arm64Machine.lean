@@ -99,9 +99,11 @@ def neonResult (op : Neon) (d a b : Q) : Q :=
     let get := fun (x : Q) => (x >>> (i * bits)).toNat.toUInt32
     acc ||| (BitVec.ofNat 128 (lane op (get d) (get a) (get b)).toNat <<< (i * bits))) 0
 
-def State.load (s : State) (p size : Nat) : Q :=
+def loadBytes (bytes : Nat → UInt8) (p size : Nat) : Q :=
   (List.range size).foldl (fun acc i =>
-    acc ||| (BitVec.ofNat 128 (s.bytes (p+i)).toNat <<< (8*i))) 0
+    acc ||| (BitVec.ofNat 128 (bytes (p+i)).toNat <<< (8*i))) 0
+
+def State.load (s : State) := loadBytes s.bytes
 
 def State.store (s : State) (p size : Nat) (a : Q) : State :=
   { s with bytes := fun i => if p ≤ i ∧ i < p + size then
@@ -115,15 +117,17 @@ def Image.access (im : Image) (s : State) (p size : Nat) (write : Bool) : Bool :
 def address (im : Image) (s : State) (n : Arm64Reg) (off : Offset)
     (size : Nat) (write : Bool) : Option Nat := do
   guard (n != .xzr)
-  let delta : Int ← match off with
-    | .scaled u => pure (u.toNat * size : Nat)
-    | .unscaled k => pure k.toInt
+  let p ← match off with
+    | .scaled u => pure ((s.read n).toNat + u.toNat * size)
+    | .unscaled k => do
+      let x := Int.ofNat (s.read n).toNat + k.toInt
+      guard (0 ≤ x)
+      pure x.toNat
     | .index r scale => do
       guard (r != .sp)
-      pure ((s.read r).toNat * (if scale then size else 1) : Nat)
-  let p := Int.ofNat (s.read n).toNat + delta
-  guard (0 ≤ p && p + size < 2^64 && im.access s p.toNat size write)
-  return p.toNat
+      pure ((s.read n).toNat + (s.read r).toNat * (if scale then size else 1))
+  guard (p + size < 2^64 && im.access s p size write)
+  return p
 
 def Access.shape : Access → Nat × Bool × Bool
   | .ldr w => (w.bits/8, false, false) | .str w => (w.bits/8, true, false)
@@ -131,7 +135,7 @@ def Access.shape : Access → Nat × Bool × Bool
   | .ldrh => (2,false,false) | .strh => (2,true,false)
   | .ldrsb => (1,false,true) | .ldrsh => (2,false,true) | .ldrsw => (4,false,true)
 
-private def branch (s : State) (take : Bool) (delta : Int) : Option State := do
+def branch (s : State) (take : Bool) (delta : Int) : Option State := do
   let target := Int.ofNat s.pc + (if take then 4 * delta else 4)
   guard (0 ≤ target && target < 2^64)
   return { s with pc := target.toNat }
@@ -188,7 +192,9 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   | .extend e d n =>
     return t.put d (extend (r n) e)
   | .mem op a n off =>
-    let (size, store, sx) := op.shape
+    let size := op.shape.1
+    let store := op.shape.2.1
+    let sx := op.shape.2.2
     let p ← address im s n off size store
     if store then return t.store p size ((r a).zeroExtend 128)
     let v := s.load p size

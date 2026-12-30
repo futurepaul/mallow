@@ -10,7 +10,7 @@ inductive Arm64Reg where
   | x16 | x17 | x18 | x19 | x20 | x21 | x22 | x23
   | x24 | x25 | x26 | x27 | x28 | x29 | x30 | sp
   | xzr
-  deriving BEq, DecidableEq, Repr
+  deriving DecidableEq, Repr
 
 def Arm64Reg.code : Arm64Reg → UInt32
   | .x0 => 0 | .x1 => 1 | .x2 => 2 | .x3 => 3
@@ -28,7 +28,7 @@ inductive Arm64VReg where
   | v8 | v9 | v10 | v11 | v12 | v13 | v14 | v15
   | v16 | v17 | v18 | v19 | v20 | v21 | v22 | v23
   | v24 | v25 | v26 | v27 | v28 | v29 | v30 | v31
-  deriving BEq, DecidableEq, Repr
+  deriving DecidableEq, Repr
 
 def Arm64VReg.code : Arm64VReg → UInt32
   | .v0 => 0 | .v1 => 1 | .v2 => 2 | .v3 => 3
@@ -43,7 +43,7 @@ def Arm64VReg.code : Arm64VReg → UInt32
 inductive Arm64Cond where
   | eq | ne | hs | lo | mi | pl | vs | vc
   | hi | ls | ge | lt | gt | le
-  deriving BEq, DecidableEq, Repr
+  deriving DecidableEq, Repr
 
 def Arm64Cond.code : Arm64Cond → UInt32
   | .eq => 0 | .ne => 1 | .hs => 2 | .lo => 3
@@ -53,7 +53,7 @@ def Arm64Cond.code : Arm64Cond → UInt32
 
 inductive Arm64Width where
   | w32 | w64
-  deriving BEq, DecidableEq, Repr
+  deriving DecidableEq, Repr
 
 def Arm64Width.sf : Arm64Width → UInt32
   | .w32 => 0 | .w64 => 0x80000000
@@ -63,7 +63,7 @@ def Arm64Width.bits : Arm64Width → Nat
 
 inductive Alu where
   | add | sub | and | orr | eor | mul | sdiv | udiv | lsl | lsr | asr
-  deriving BEq, Repr
+  deriving DecidableEq, Repr
 
 def Alu.opcode : Alu → UInt32
   | .add => 0x0b000000 | .sub => 0x4b000000

@@ -1161,3 +1161,72 @@ priv fn ptx_condition(mut b: PtxBuilder, cv: u32) -> str {
         "%_p0"
     }
 }
+
+pub struct PtxArtifact {
+    pub policy: Vec<u8>
+    pub cert: Vec<u8>
+    pub ptx: str
+}
+
+/// PTP1 describes one entry, 16-byte aligned four-byte element buffers,
+/// then f32 scalars. Only source requirements may narrow launch counts.
+priv fn ptx_source_policy(ir: mallow.ir.IrModule) -> Result<PtxPolicy, str> {
+    if !(ir.target is .Ptx) { return .Err("PTP1 requires target ptx") }
+    let policy = PtxPolicy { entry: "", threads: 0, buffers: [], floats: [] }
+    for pr in ir.procs {
+        if !(pr.kind is .Gpu) { continue }
+        if !policy.entry.is_empty() { return .Err("PTP1 supports one GPU entry per artifact") }
+        policy.entry = pr.name.clone()
+        policy.threads = pr.workgroup_size
+        for arg in pr.abi_params {
+            if arg.ty is .Prim(.F32) {
+                policy.floats.push("param_${arg.name}")
+                continue
+            }
+            let .Buffer { elem_size, is_mut, .. } = arg.ty else {
+                return .Err("PTP1 kernel '${pr.name}' requires buffer or f32 arguments")
+            }
+            if elem_size != 4 || !policy.floats.is_empty() {
+                return .Err("PTP1 kernel '${pr.name}' requires 4-byte element buffers before f32 arguments")
+            }
+            let lower = arg.name.clone()
+            let max_count = std.u64.MAX
+            for pred in pr.requires_preds {
+                if pred.lhs is .ParamLen(lhs) && lhs == arg.name {
+                    if pred.rhs is .ParamLen(rhs) && (pred.op is .Ge | .Gt | .Eq) { lower = rhs.clone() }
+                    if pred.rhs is .Const(n) && n >= 0 && (pred.op is .Le | .Eq) {
+                        max_count = std.num.min(max_count, n.to_u64())
+                    }
+                    if pred.rhs is .Const(n) && n > 0 && pred.op is .Lt {
+                        max_count = std.num.min(max_count, n.to_u64() - 1)
+                    }
+                }
+                if pred.rhs is .ParamLen(rhs) && rhs == arg.name {
+                    if pred.lhs is .ParamLen(lhs) && (pred.op is .Le | .Lt | .Eq) { lower = lhs.clone() }
+                    if pred.lhs is .Const(n) && n >= 0 && (pred.op is .Ge | .Eq) {
+                        max_count = std.num.min(max_count, n.to_u64())
+                    }
+                    if pred.lhs is .Const(n) && n > 0 && pred.op is .Gt {
+                        max_count = std.num.min(max_count, n.to_u64() - 1)
+                    }
+                }
+            }
+            policy.buffers.push(PtxBufferSpec { name: arg.name.clone(), writable: is_mut, at_least: lower, max_count })
+        }
+    }
+    if policy.entry.is_empty() { return .Err("PTP1 requires a GPU entry") }
+    .Ok(policy)
+}
+
+pub fn emit_ptx_artifact(ir: mallow.ir.IrModule) -> Result<PtxArtifact, str> {
+    let policy = match ptx_source_policy(ir) {
+        .Ok(p) => encode_ptx_policy(p)
+        .Err(message) => return .Err(message)
+    }
+    let ptx = match emit_ptx_checked(ir) {
+        .Ok(text) => text
+        .Err(ds) => return .Err(ds[0].message.clone())
+    }
+    let cert = encode_ptx_cert(ptx)
+    .Ok(PtxArtifact { policy, cert, ptx })
+}

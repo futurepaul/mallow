@@ -6,6 +6,10 @@ pub extern service MwCert {
     fn abi_version() -> u32 = "mw_cert_abi_version"
     fn check_wire_with_policy(policy: [u8], cert: [u8]) -> u32 = "mw_cert_check_wire_with_policy"
     fn check_object_with_policy(policy: [u8], wire: [u8], elf: [u8]) -> u32 = "mw_cert_check_object_with_policy"
+    fn check_arm64_object(policy: [u8], cert: [u8], obj: [u8]) -> u32 = "mw_cert_check_arm64_object"
+    fn check_wasm_object(policy: [u8], cert: [u8], wasm: [u8]) -> u32 = "mw_cert_check_wasm_object"
+    fn check_ptx(policy: [u8], cert: [u8], ptx: [u8]) -> u32 = "mw_cert_check_ptx"
+    fn copy_last_error(mut buf: [u8]) -> u32 = "mw_cert_copy_last_error"
     fn check_wire(data: [u8]) -> u32 = "mw_cert_check_wire"
     fn check_text(data: [u8]) -> u32 = "mw_cert_check_text"
 }
@@ -27,6 +31,33 @@ pub fn check_cert_wire_inproc(policy: [u8], bytes: [u8]) -> MachCheckStatus need
 pub fn check_object_wire_inproc(policy: [u8], cert_wire: [u8], elf_bytes: [u8]) -> MachCheckStatus needs { MwCert } {
     if MwCert.abi_version() != 1 { return .InitError }
     mach_status(MwCert.check_object_with_policy(policy, cert_wire, elf_bytes))
+}
+
+pub fn check_arm64_object_inproc(policy: [u8], cert: [u8], obj: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_arm64_object(policy, cert, obj))
+}
+
+pub fn check_wasm_object_inproc(policy: [u8], cert: [u8], wasm: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_wasm_object(policy, cert, wasm))
+}
+
+pub fn check_ptx_inproc(policy: [u8], cert: [u8], ptx: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_ptx(policy, cert, ptx))
+}
+
+/// Read on the checking thread, before the next checker invocation.
+pub fn mach_check_error(status: MachCheckStatus) -> str needs { MwCert } {
+    if status is .Ok { return "" }
+    if status is .LimitExceeded { return "Lean input exceeds 32 MiB" }
+    if status is .InitError { return "Lean checker initialization failed" }
+    let buf: Vec<u8> = Vec.filled(2048, 0u8)
+    let n = MwCert.copy_last_error(mut buf).to_u64()
+    if n == 0 || n > buf.len() { return "$status (empty or invalid input)" }
+    let detail = std.text.from_utf8_lossy(buf.view_of()[0..n])
+    if status is .ParseError { "Lean parse error: $detail" } else { "Rejected by Lean: $detail" }
 }
 
 pub fn check_cert_text_inproc(cert_text: str) -> MachCheckStatus needs { MwCert } {
@@ -60,5 +91,25 @@ priv fn mach_status(code: u32) -> MachCheckStatus {
         2 => .ParseError
         4 => .LimitExceeded
         _ => .InitError
+    }
+}
+
+/// Reuse the linked workspace proof for the selected x86 root. Dispatch
+/// uses the active IR target, even for files declaring several targets.
+pub fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u64)
+    -> Result<str, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let m = modules[root]
+    if m.has_gpu_target {
+        return .Err("mixed x86_64 + ptx module requires separate GPU certification with --target ptx")
+    }
+    if !m.ir.procs.any({ pr => !(pr.kind is .Unsafe | .Gpu) }) {
+        return .Ok("CERTIFY SKIPPED (no safe x86_64 procs): ${m.path}")
+    }
+    let (xm, policy) = workspace_cert_code(modules, root, .None) catch {
+        mallow.emit.X86LowerError { message } => return .Err(message)
+    }
+    match mallow.emit.certify_with_policy(m.ir, xm, policy, .Inproc) {
+        .Ok(rep) => .Ok("CERTIFIED OK (${rep.certified_procs.len()} safe proc(s), ${rep.skipped_unsafe.len()} unsafe skipped): ${m.path}")
+        .Err(e) => .Err(e.message)
     }
 }

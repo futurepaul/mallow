@@ -138,7 +138,7 @@ priv fn wasm_object_node() -> str {
 }
 
 test "wasm32 source policy, certificate, guarded memory and division, exact bytes and live V8" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_wasm_obj_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -173,6 +173,13 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
             assert v.diags.is_empty()
             let .Ok(artifact) = emit_wasm_artifact(c.ir) else { assert false; return }
             let bytes = artifact.wasm
+            assert mallow.verify.check_wasm_object_inproc(artifact.policy, artifact.cert, bytes) is .Ok
+            if pair.0 == "find_byte" {
+                let changed = bytes.clone()
+                changed[0] ^= 1
+                let status = mallow.verify.check_wasm_object_inproc(artifact.policy, artifact.cert, changed)
+                assert status is .Rejected && mallow.verify.mach_check_error(status).contains("byte 0")
+            }
             let summary = decode_wasm_summary(bytes)
             assert summary.valid_header && summary.type_count == summary.func_count
             assert summary.data_count == match pair.0 {

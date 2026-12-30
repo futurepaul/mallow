@@ -52,6 +52,9 @@ test "Lean bounds certificate size before parsing" {
         assert check_object_wire_inproc(oversized, [], []) is .LimitExceeded
         assert check_object_wire_inproc([], oversized, []) is .LimitExceeded
         assert check_object_wire_inproc([], [], oversized) is .LimitExceeded
+        assert check_arm64_object_inproc(oversized, [], []) is .LimitExceeded
+        assert check_wasm_object_inproc([], oversized, []) is .LimitExceeded
+        assert check_ptx_inproc([], [], oversized) is .LimitExceeded
     }
 }
 
@@ -1339,5 +1342,44 @@ test "T2.4B calls clobber even a known empty prefix" {
         let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
         assert check_cert_text_inproc(cert.cert_text) is .Rejected
         assert check_cert_wire_inproc(public_policy_wire(c.ir), cert.cert_wire) is .Rejected
+    }
+}
+
+test "Lean diagnostics identify the unproven indexed load and distinguish ELF, wire and policy failures" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("export proc read_at(xs:slice<u8>, i:u64) {}", .None)
+        assert c.diags.is_empty()
+        let policy = public_policy_wire(c.ir)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        xm.procs[0].body = .Safe([.Nop,
+            .LoadMem { w: .W32, dst: .Rax, mem: mallow.isa.MachMem {
+                addr: mallow.isa.MachAddress { base: .Some(.Rdi), index: .Some(.Rdx), scale: 1, disp: 0, global_rid: .None }
+                width: .W32
+            } }, .Ret])
+        let rep = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+        let wire = rep.cert_wire
+        let elf = mallow.emit.emit_x86_elf64(xm)?
+        let status = check_cert_wire_inproc(policy, wire)
+        assert status is .Rejected
+        let reason = mach_check_error(status)
+        assert reason.contains("proc 'read_at', PC 1 (loadMem)") && reason.contains("unproven index bound")
+        assert mach_check_error(check_object_wire_inproc(policy, wire, elf)) == reason
+        elf[641] ^= 1
+        assert mach_check_error(check_object_wire_inproc(policy, wire, elf)).contains(".text proc 'read_at', PC 1, byte +1")
+        elf[641] ^= 1
+        elf[128] ^= 1
+        assert mach_check_error(check_object_wire_inproc(policy, wire, elf)).contains(".text section header byte 0")
+        elf[128] ^= 1
+        // Section 5's sh_offset points at the null symbol, followed by read_at.
+        let sym = elf[408].to_u64() + 256 * elf[409].to_u64() + 24
+        elf[sym + 4] ^= 1
+        assert mach_check_error(check_object_wire_inproc(policy, wire, elf)).contains(".symtab symbol 'read_at', byte +4")
+        assert mach_check_error(check_cert_wire_inproc(wire, wire)).contains("policy decode")
+        assert mach_check_error(check_cert_wire_inproc(policy, policy)).contains("wire decode")
+        let buf: Vec<u8> = [0]
+        assert MwCert.copy_last_error(mut buf) == 1
+        let (ok_policy, ok_rep) = generated_cert()?
+        assert check_cert_wire_inproc(ok_policy, ok_rep.cert_wire) is .Ok
+        assert MwCert.copy_last_error(mut buf) == 0
     }
 }

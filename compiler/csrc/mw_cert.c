@@ -17,7 +17,40 @@ extern uint32_t mw_lean_certify_text(lean_obj_arg text);
 extern uint64_t mw_lean_schema_fingerprint(uint8_t unused);
 extern uint64_t mw_lean_decode_mach_stream(lean_obj_arg bytes);
 
+typedef uint32_t object_check(lean_obj_arg, lean_obj_arg, lean_obj_arg);
+typedef lean_obj_res object_explain(lean_obj_arg, lean_obj_arg, lean_obj_arg);
+extern object_check mw_lean_check_arm64_object, mw_lean_check_wasm_object, mw_lean_check_ptx;
+extern object_explain mw_lean_explain_object_with_policy, mw_lean_explain_arm64_object,
+                      mw_lean_explain_wasm_object, mw_lean_explain_ptx;
+extern lean_obj_res mw_lean_explain_wire_with_policy(lean_obj_arg, lean_obj_arg);
+
+// Only retain a bounded copy. No Lean references survive a call.
+static _Thread_local char last_error[2048];
+static _Thread_local size_t error_len;
+
+static void copy_error(const char *data, size_t len) {
+    error_len = len < sizeof last_error ? len : sizeof last_error;
+    memcpy(last_error, data, error_len);
+}
+
+static void save_error(lean_obj_arg message) {
+    copy_error(lean_string_cstr(message), lean_string_size(message) - 1);
+    lean_dec(message);
+}
+
+uint32_t mw_cert_copy_last_error(uint8_t *dest, size_t capacity) {
+    if (!dest) return 0;
+    size_t n = capacity < error_len ? capacity : error_len;
+    memcpy(dest, last_error, n);
+    return (uint32_t)n;
+}
+
 enum { OK = 0, REJECTED = 1, PARSE_ERROR = 2, INIT_ERROR = 3, LIMIT_EXCEEDED = 4 };
+static uint32_t missing_input(const char *reason) {
+    copy_error(reason, strlen(reason));
+    return PARSE_ERROR;
+}
+
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static _Atomic uint32_t init_status = INIT_ERROR;
 
@@ -45,6 +78,7 @@ uint32_t mw_cert_abi_version(void) {
 }
 
 uint32_t mw_cert_check_text(const uint8_t *data, size_t len) {
+    error_len = 0;
     if (!data || len > 32u * 1024u * 1024u) return LIMIT_EXCEEDED;
     if (memchr(data, 0, len)) return PARSE_ERROR;
     if (!checker_ready()) return INIT_ERROR;
@@ -65,6 +99,7 @@ static lean_obj_res copy_bytes(const uint8_t *data, size_t len) {
 }
 
 uint32_t mw_cert_check_wire(const uint8_t *data, size_t len) {
+    error_len = 0;
     if (len > 32u * 1024u * 1024u) return LIMIT_EXCEEDED;
     if (!data || !len) return PARSE_ERROR;
     if (!checker_ready()) return INIT_ERROR;
@@ -73,26 +108,66 @@ uint32_t mw_cert_check_wire(const uint8_t *data, size_t len) {
 
 uint32_t mw_cert_check_wire_with_policy(const uint8_t *policy, size_t policy_len,
                                         const uint8_t *cert, size_t cert_len) {
+    error_len = 0;
     if (policy_len > 32u * 1024u * 1024u || cert_len > 32u * 1024u * 1024u)
         return LIMIT_EXCEEDED;
-    if (!policy || !policy_len || !cert || !cert_len) return PARSE_ERROR;
+    if (!policy || !policy_len) return missing_input("missing policy");
+    if (!cert || !cert_len) return missing_input("missing certificate");
     if (!checker_ready()) return INIT_ERROR;
-    return mw_lean_certify_wire_with_policy(copy_bytes(policy, policy_len),
-                                            copy_bytes(cert, cert_len));
+    uint32_t status = mw_lean_certify_wire_with_policy(copy_bytes(policy, policy_len),
+                                                        copy_bytes(cert, cert_len));
+    if (status != OK)
+        save_error(mw_lean_explain_wire_with_policy(copy_bytes(policy, policy_len),
+                                                    copy_bytes(cert, cert_len)));
+    return status;
+}
+
+static uint32_t check_object(object_check *check, object_explain *explain,
+                             const uint8_t *pol, size_t pol_len, const uint8_t *cert, size_t cert_len,
+                             const uint8_t *obj, size_t obj_len) {
+    error_len = 0;
+    const size_t limit = 32u * 1024u * 1024u;
+    if (pol_len > limit || cert_len > limit || obj_len > limit) return LIMIT_EXCEEDED;
+    if (!pol || !pol_len) return missing_input("missing policy");
+    if (!cert || !cert_len) return missing_input("missing certificate");
+    if (!obj || !obj_len) return missing_input("missing object bytes");
+    if (!checker_ready()) return INIT_ERROR;
+    uint32_t status = check(copy_bytes(pol, pol_len), copy_bytes(cert, cert_len), copy_bytes(obj, obj_len));
+    if (status != OK)
+        save_error(explain(copy_bytes(pol, pol_len), copy_bytes(cert, cert_len), copy_bytes(obj, obj_len)));
+    return status;
 }
 
 uint32_t mw_cert_check_object_with_policy(const uint8_t *pol, size_t pol_len,
-                                          const uint8_t *wire, size_t wire_len,
-                                          const uint8_t *elf, size_t elf_len) {
-    const size_t limit = 32u * 1024u * 1024u;
-    if (pol_len > limit || wire_len > limit || elf_len > limit) return LIMIT_EXCEEDED;
-    if (!pol || !pol_len || !wire || !wire_len || !elf || !elf_len) return PARSE_ERROR;
-    if (!checker_ready()) return INIT_ERROR;
-    return mw_lean_certify_object_with_policy(copy_bytes(pol, pol_len), copy_bytes(wire, wire_len),
-                                              copy_bytes(elf, elf_len));
+                                          const uint8_t *cert, size_t cert_len,
+                                          const uint8_t *obj, size_t obj_len) {
+    return check_object(mw_lean_certify_object_with_policy, mw_lean_explain_object_with_policy,
+                        pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+uint32_t mw_cert_check_arm64_object(const uint8_t *pol, size_t pol_len,
+                                    const uint8_t *cert, size_t cert_len,
+                                    const uint8_t *obj, size_t obj_len) {
+    return check_object(mw_lean_check_arm64_object, mw_lean_explain_arm64_object,
+                        pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+uint32_t mw_cert_check_wasm_object(const uint8_t *pol, size_t pol_len,
+                                   const uint8_t *cert, size_t cert_len,
+                                   const uint8_t *obj, size_t obj_len) {
+    return check_object(mw_lean_check_wasm_object, mw_lean_explain_wasm_object,
+                        pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+uint32_t mw_cert_check_ptx(const uint8_t *pol, size_t pol_len,
+                           const uint8_t *cert, size_t cert_len,
+                           const uint8_t *obj, size_t obj_len) {
+    return check_object(mw_lean_check_ptx, mw_lean_explain_ptx,
+                        pol, pol_len, cert, cert_len, obj, obj_len);
 }
 
 uint64_t mw_cert_decode_mach_stream(const uint8_t *data, size_t len) {
+    error_len = 0;
     if (len > 32u * 1024u * 1024u) return LIMIT_EXCEEDED;
     if (!data || len < 18) return PARSE_ERROR;
     if (!checker_ready()) return INIT_ERROR;

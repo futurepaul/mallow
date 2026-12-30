@@ -561,3 +561,48 @@ priv fn arm_certificate(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
 priv fn emit_arm64_certificate(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmitError } {
     arm_certificate(arm_object(ir)?)?
 }
+
+/// A6P1 authorizes one exported AAPCS64 entry at text offset zero.
+/// The caller supplies one page of stack, independently of emitted spills.
+/// A scalar or bare pointer never grants access to a memory region.
+pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
+    require_encoding(ir.target is .Arm64, "A6P1 requires target arm64")?
+    let name: str = ""
+    let slices: Vec<Arm64Slice> = []
+    for pr in ir.procs {
+        if pr.kind is .Gpu { continue }
+        if !name.is_empty() {
+            require_encoding(!pr.is_export, "A6P1 supports only one exported procedure")?
+            continue
+        }
+        require_encoding(pr.is_export, "A6P1 requires an exported entry at byte zero")?
+        name = pr.name.clone()
+        for arg in pr.abi_params {
+            let (stride, writable) = match arg.ty {
+                .Slice { elem_size, is_mut, .. } => (elem_size, is_mut)
+                .Pool { layout_name, is_mut } => (ir.index.resolve_pointee_size(layout_name) ?? 0u32, is_mut)
+                _ => continue
+            }
+            let .Reg(base) = arg.loc else { fail ElfEmitError { message: "A6P1 requires register slice bases" } }
+            let .Some(.Reg(count)) = arg.aux_loc else { fail ElfEmitError { message: "A6P1 requires register slice lengths" } }
+            require_encoding(base < 8 && count < 8 && stride > 0 && stride <= 255,
+                "A6P1 cannot describe '${pr.name}' argument '${arg.name}'")?
+            slices.push(Arm64Slice { base, count, stride: stride.to_u8(), writable })
+        }
+    }
+    require_encoding(!name.is_empty(), "A6P1 requires one exported entry")?
+    emit_arm64_policy(format, name, 4096, slices, [])?
+}
+
+/// Generate both witnesses from the same lowering and return only the
+/// bytes whose correspondence and safety Lean has checked.
+pub fn certified_arm64_object(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8>
+    needs { mallow.verify.MwCert } fails { ElfEmitError } {
+    let policy = emit_arm64_policy_from_ir(ir, format)?
+    let obj = arm_object(ir)?
+    let cert = arm_certificate(obj)?
+    let bytes = if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
+    let status = mallow.verify.check_arm64_object_inproc(policy, cert, bytes)
+    if !(status is .Ok) { fail ElfEmitError { message: mallow.verify.mach_check_error(status) } }
+    bytes
+}

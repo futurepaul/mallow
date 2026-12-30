@@ -680,4 +680,62 @@ theorem ObjectCorrespondence.export_safe {p : PublicPolicy} {m : WireMachModule}
   obtain ⟨b, hb, rfl⟩ := List.mem_map.mp mem
   exact ⟨t, b, ht, hb, name, ex, code b hb, run⟩
 
+namespace Elf
+open X86
+
+private def mismatch (elf : ByteArray) (start : Nat) (expected : ByteArray) : Option Nat := Id.run do
+  for i in [:expected.size] do
+    if elf[start+i]? != expected[i]? then return some i
+  return none
+
+private def sectionBytes (s : Section) : ByteArray := Id.run do
+  let mut b := le (le .empty 4 s.name.toUInt64) 4 s.kind.toUInt64
+  for v in [s.flags, 0, s.offset, s.size] do b := le b 8 v.toUInt64
+  b := le (le b 4 s.link.toUInt64) 4 s.info.toUInt64
+  return le (le b 8 s.alignment.toUInt64) 8 s.stride.toUInt64
+
+/-- Compare against the trusted plan even when a malformed section header
+    prevented parsing. Never follow an offset from the rejected file. -/
+def explain (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : String := Id.run do
+  if let some i := mismatch elf 0 header then return s!"ELF header byte {i}"
+  let ps := parts m
+  for (b,e) in ps do
+    if e.isNone then
+      for i in [:b.insns.size] do
+        if let some ins := b.insns[i]? then
+          if let some inv := b.cert.invs[i]? then
+            if (encodeMachInsnBytes inv.spDelta ins).isNone then
+              return s!"proc '{b.name}', PC {i}: instruction has no canonical encoding"
+      return s!"proc '{b.name}': invalid branch or instruction layout"
+  let some t := plan p m ps | return "symbol, global or relocation plan conflicts with policy"
+  let labels := [".text", ".rodata", ".bss", ".rela.text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"]
+  let mut pos := 640
+  for s in t.sections, label in labels, k in [:8] do
+    if let some i := mismatch elf (128 + 64*k) (sectionBytes s) then
+      return s!"{label} section header byte {i} (file byte {128 + 64*k + i})"
+    if k != 2 then
+      for j in [pos:s.offset] do
+        if elf[j]? != some 0 then return s!"padding before {label} at file byte {j}"
+      pos := s.offset + s.size
+  for (b,layout) in ps do
+    let some e := layout | return s!"missing encoding for '{b.name}'"
+    let some loc := t.positions[b.name]? | return s!"missing position for '{b.name}'"
+    if let some i := mismatch elf (640 + loc.text) e.bytes then
+      let pc := (e.offsets.findIdx (· > i)) - 1
+      return s!".text proc '{b.name}', PC {pc}, byte +{i} (file byte {640 + loc.text + i})"
+    let some rel := relaBytes m t loc e | return s!".rela.text invalid target in '{b.name}'"
+    if let some i := mismatch elf (t.relaOffset + loc.rela) rel then
+      return s!".rela.text proc '{b.name}', byte +{i} (file byte {t.relaOffset + loc.rela + i})"
+  if let some i := mismatch elf t.roOffset t.rodata then return s!".rodata byte +{i}"
+  for (label,start,data) in [(".symtab",t.symOffset,t.table.entries),(".strtab",t.strOffset,t.table.strings)] do
+    if let some i := mismatch elf start data then
+      for (name,loc) in t.table.indices do
+        let base := if label == ".symtab" then loc.index*24 else loc.nameOffset
+        let len := if label == ".symtab" then 24 else name.utf8ByteSize+1
+        if base ≤ i && i < base+len then return s!"{label} symbol '{name}', byte +{i-base} (file byte {start+i})"
+      return s!"{label} byte +{i}"
+  if let some i := mismatch elf t.namesOffset sectionNames then return s!".shstrtab byte +{i}"
+  return s!"file size {elf.size}, expected {t.fileSize} bytes"
+
+end Elf
 end MallowCert

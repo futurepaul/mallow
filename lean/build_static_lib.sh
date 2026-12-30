@@ -10,9 +10,9 @@ if [[ $version != "Lean (version ${toolchain##*:v},"* ]]; then
 fi
 
 # Lake's static.export facet uses the pinned llvm-ar and the library's
-# native objects only. Main and Audit belong to separate targets.
+# native objects only. Main and all four audits belong to separate targets.
 export LEAN_NUM_THREADS=2
-lake build MallowCert Audit mallow-cert mw-gen-blood
+lake build MallowCert Audit Arm64Audit WasmAudit PtxAudit mallow-cert mw-gen-blood
 lake exe mw-gen-blood --check
 echo "mw-gen-blood --check passed"
 lake build MallowCert:static.export

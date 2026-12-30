@@ -14,6 +14,18 @@ lean_lib MallowCert where
 lean_lib Audit where
   roots := #[`MallowCert.Audit]
 
+@[default_target]
+lean_lib Arm64Audit where
+  roots := #[`MallowCert.Arm64Audit]
+
+@[default_target]
+lean_lib WasmAudit where
+  roots := #[`MallowCert.WasmAudit]
+
+@[default_target]
+lean_lib PtxAudit where
+  roots := #[`MallowCert.PtxAudit]
+
 lean_exe «mallow-cert» where
   root := `Main
 

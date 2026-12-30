@@ -319,7 +319,7 @@ priv fn arm_write_case(dir: str, label: str, entry: str, obj: ArmObject, slices:
 
 @timeout(ms: 120000)
 test "arm64 universal Blood certificates, Lean FFI rejection and QEMU" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_inv_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -357,6 +357,15 @@ test "arm64 universal Blood certificates, Lean FFI rejection and QEMU" {
             let obj = arm_object(c.ir)?
             assert emit_arm64_certificate(c.ir)? == arm_certificate(obj)?
             arm_write_case(dir, item.0, item.0, obj, item.2, item.3)?
+            if item.0 != "neon_loop" {
+                assert certified_arm64_object(c.ir, .Elf64)? == arm_elf(obj)?
+                let mac = certified_arm64_object(c.ir, .MachO64)?
+                assert mac == arm_macho(obj)?
+                mac[0] ^= 1
+                let policy = emit_arm64_policy_from_ir(c.ir, .MachO64)?
+                let status = mallow.verify.check_arm64_object_inproc(policy, arm_certificate(obj)?, mac)
+                assert status is .Rejected && mallow.verify.mach_check_error(status).contains("byte 0")
+            }
             if item.0 == "neon_loop" {
                 // Identical bytes and certificate. Only the caller's permission changes.
                 let ro = Arm64Slice { base: 0, count: 2, stride: 16, writable: false }

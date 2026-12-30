@@ -190,14 +190,22 @@ test "PTX Lean universal certificates cover maximal grids and unequal counts and
 }
 
 test "PTX Lean certified live CUDA launches match CPU f32 bits across tails, multiple CTAs and loop iterations" {
-    provide { std.sys.Host, mallow.runtime.MwCuda } {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
         assert mallow.runtime.MwCuda.open() == 0
         let sizes: Vec<u64> = [0, 1, 4, 13, 256, 1024, 1037]
-        let texts = [
-            kernel_text(copy_source()),
-            kernel_text(std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?),
-            kernel_text(std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?),
-        ]
+        let texts: Vec<str> = []
+        let rms = std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?
+        for src in [copy_source(), std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?,
+            rms.replace("requires weight.len", "requires x.len <= 4294966271\n  requires weight.len")] {
+            let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+            assert c.diags.is_empty()
+            let .Ok(a) = emit_ptx_artifact(c.ir) else { assert false; return }
+            assert mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx) is .Ok
+            let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, " ${a.ptx}")
+            assert status is .Rejected && mallow.verify.mach_check_error(status).contains("byte 0")
+            assert a.ptx == kernel_text(src)
+            texts.push(move a.ptx)
+        }
         let names = ["copy_v4", "swiglu_f32x4", "rmsnorm_f32x4"]
         let xs = ["src", "gate", "x"]
         let ys = ["aux", "up", "weight"]

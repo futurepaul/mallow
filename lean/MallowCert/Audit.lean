@@ -6,6 +6,7 @@ import MallowCert.Module
 import MallowCert.Policy
 import MallowCert.Wire
 import MallowCert.Object
+import MallowCert.Ffi
 
 open Lean in
 run_cmd do

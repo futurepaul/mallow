@@ -82,4 +82,44 @@ theorem reject_changed_object {policy cert wasm other}
   obtain ⟨p,m,hp,hm,eq,_,_⟩ := checkWasmObjectStatus_sound ok
   simp [checkWasmObjectStatus, hp, hm, checkWasmObject, show other ≠ encode m by rwa [← eq]]
 
+private def funcName (p : Policy) (k : Nat) : String :=
+  ((p.exports.find? (·.2 == k)).map Prod.fst).getD s!"#{k}"
+
+private def explainCert (p : Policy) (cert : ByteArray) : String := Id.run do
+  let header : Reader Nat := do expect [0x4d,0x57,0x43,1]; readU
+  let some (n,rest) := header.run cert.toList | return "malformed MWC v1 header"
+  if n != p.funcs.length then return s!"expected {p.funcs.length} bodies, got {n}"
+  let mut remaining := rest
+  for c in p.funcs, k in [:n] do
+    let some (_,tail) := (sub (readBody p c c.sig)).run remaining
+      | return s!"proc '{funcName p k}': invalid body or unsupported instruction"
+    remaining := tail
+  return "trailing bytes after MWC v1 bodies"
+
+@[export mw_lean_explain_wasm_object]
+def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
+  let some p := decodeWasmPolicy policy | return "wasm32 policy decode: malformed MWP v1"
+  let some m := decodeWasmCert p cert | return "wasm32 wire decode: " ++ explainCert p cert
+  let bytes := encode m
+  for i in [:max bytes.size wasm.size] do
+    if bytes[i]? != wasm[i]? then return s!"wasm32 object differs from canonical module at byte {i}"
+  if parse p wasm != some m then return "wasm32 object parse failed"
+  for c in p.funcs, f in m.funcs, k in [:m.funcs.length] do
+    if checkFunc p c f then continue
+    let name := funcName p k
+    if !c.grants.all (grantOK p c) then return s!"wasm32 proc '{name}': invalid memory grant"
+    let mut t : Types := {}
+    for i in f.code, pc in [:f.code.length] do
+      let op := (((reprStr i).replace "MallowCert.Wasm.WasmInsn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
+      let loc := s!"wasm32 proc '{name}', PC {pc} ({op})"
+      let some u := transfer p c f t i | do
+        if let .call idx := i then return loc ++ s!": call contract mismatch for '{funcName p idx}'"
+        return loc ++ ": operand type or control stack mismatch"
+      if !checkInsn c i then
+        if let .mem .. := i then return loc ++ ": memory bounds or permission not proven"
+        return loc ++ ": division guard not proven"
+      t := u
+    return s!"wasm32 proc '{name}': invalid frame, signature or unclosed control stack"
+  return "wasm32 module certification: invalid memory layout, data segments or exports"
+
 end MallowCert.Wasm

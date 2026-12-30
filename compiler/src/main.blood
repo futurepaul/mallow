@@ -102,7 +102,7 @@ priv fn usage_text() -> str {
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
           mallow freeze <file.mlw> --proc <name> [-o <file.freeze>]
           mallow verify-freeze <file.mlw> --proc <name> (--freeze <file.freeze> | --against <other.mlw>)
-          mallow build [--deny-unsafe] [--emit elf|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
+          mallow build [--deny-unsafe] [--emit elf|macho|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--manifest] [-o out.blood] <file.mlw>
           mallow sim-gpu <file.mlw>
@@ -112,7 +112,8 @@ priv fn usage_text() -> str {
           mallow dump-ir <file.mlw> [--target x86_64|arm64|wasm32|ptx]
           mallow doc-test <file.md>
 
-        Safe x86_64 builds write Lean-verified ELF64 to <input-stem>.o by default.
+        Safe x86_64 and arm64 builds default to Lean-verified ELF64 at <input-stem>.o.
+        Use --emit macho for arm64 Mach-O. Wasm and PTX output also require Lean verification.
         Use --emit gas or -o file.s for assembly. Unsafe modules require GAS.
 
         check verifies protocol declarations and equivalence laws.
@@ -535,6 +536,58 @@ priv fn cmd_diff_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     0
 }
 
+// Check and build use exactly the same policy, certificate and output bytes.
+// Only the build caller is allowed to publish the returned artifact.
+priv enum VerifiedArtifact {
+    Binary(Vec<u8>)
+    Ptx(str)
+}
+
+priv fn verify_target_artifact(ir: mallow.ir.IrModule, macho: bool) -> Result<VerifiedArtifact, str>
+    needs { mallow.verify.MwCert } {
+    match ir.target {
+        .Arm64 => {
+            let format: mallow.emit.Arm64Format = if macho { .MachO64 } else { .Elf64 }
+            let bytes = mallow.emit.certified_arm64_object(ir, format) catch {
+                mallow.emit.ElfEmitError { message } => return .Err(message)
+            }
+            .Ok(.Binary(move bytes))
+        }
+        .Wasm32 => {
+            let a = match mallow.emit.emit_wasm_artifact(ir) {
+                .Ok(data) => data
+                .Err(message) => return .Err(message)
+            }
+            let status = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+            if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
+            .Ok(.Binary(move a.wasm))
+        }
+        .Ptx => {
+            let a = match mallow.emit.emit_ptx_artifact(ir) {
+                .Ok(data) => data
+                .Err(message) => return .Err(message)
+            }
+            let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+            if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
+            .Ok(.Ptx(move a.ptx))
+        }
+        .X86_64 => .Err("x86_64 requires linked workspace certification")
+    }
+}
+
+priv fn check_target_artifact(ir: mallow.ir.IrModule, path: str) -> bool needs { mallow.verify.MwCert, std.sys.Stdio } {
+    match verify_target_artifact(ir, false) {
+        .Ok(_) => {
+            write_stdout("LEAN CERTIFIED (${ir.target.name()}): $path\n")
+            true
+        }
+        .Err(message) => {
+            std.sys.Stdio.eprintln("error[E0701]: $path: $message")
+            false
+        }
+    }
+}
+
 priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let paths: Vec<str> = []
     let certify: Option<mallow.emit.CertMode> = .None
@@ -612,9 +665,12 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     }
 
     if use_workspace {
+        // The legacy workspace shadow pass only understands x86. In-process
+        // verification dispatches per module after import resolution.
+        let shadow: Option<mallow.emit.CertMode> = if certify is .Some(.Shadow) { certify } else { .None }
         let ws = mallow.verify.check_workspace_paths(
             paths,
-            mallow.verify.WorkspaceOptions { target_override, certify, deny_unsafe }
+            mallow.verify.WorkspaceOptions { target_override, certify: shadow, deny_unsafe }
         )
         if !ws.diags.is_empty() {
             for err in ws.error_details {
@@ -625,6 +681,17 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         let valid = true
         for m in ws.modules {
             if !check_declarations(m.ir, m.path, m.src) { valid = false }
+            if certify is .Some(.Inproc) {
+                if m.ir.target is .X86_64 {
+                    match mallow.verify.check_workspace_x86_inproc(ws.modules, m.module_id.to_u64()) {
+                        .Ok(message) => write_stdout("$message\n")
+                        .Err(message) => {
+                            std.sys.Stdio.eprintln("error[E0701]: ${m.path}: $message")
+                            valid = false
+                        }
+                    }
+                } else if !check_target_artifact(m.ir, m.path) { valid = false }
+            }
         }
         if !valid { return 1 }
         let laws_proved: u32 = 0
@@ -723,6 +790,9 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         }
     }
 
+    if certify is .Some(.Inproc) && !(res.ir.target is .X86_64) {
+        return if check_target_artifact(res.ir, path) { 0 } else { 1 }
+    }
     if certify.is_some() || run_objcheck {
         let cg = mallow.verify.analyze_callgraph(res.ir, 0)
         let .Some(xm) = lower_cli_x86(res.ir, cg) else { return 1 }
@@ -1037,12 +1107,12 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
             deny_unsafe = true
         } else if a == "--emit" {
             if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("error: --emit requires a format (elf|gas|wasm|ptx)")
+                std.sys.Stdio.eprintln("error: --emit requires a format (elf|macho|gas|wasm|ptx)")
                 return 2
             }
             emit_kind = args[i + 1].clone()
-            if emit_kind != "elf" && emit_kind != "gas" && emit_kind != "wasm" && emit_kind != "ptx" {
-                std.sys.Stdio.eprintln("error: unsupported --emit format '$emit_kind' (expected elf|gas|wasm|ptx)")
+            if emit_kind != "elf" && emit_kind != "macho" && emit_kind != "gas" && emit_kind != "wasm" && emit_kind != "ptx" {
+                std.sys.Stdio.eprintln("error: unsupported --emit format '$emit_kind' (expected elf|macho|gas|wasm|ptx)")
                 return 2
             }
             i += 2
@@ -1086,16 +1156,13 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--emit elf|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--emit elf|macho|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
         return 2
     }
     if target_override.is_none() {
         if emit_kind == "wasm" { target_override = .Some(.Wasm32) }
         else if emit_kind == "ptx" { target_override = .Some(.Ptx) }
-    }
-    if target_override is .Some(.X86_64) && (emit_kind == "wasm" || emit_kind == "ptx") {
-        std.sys.Stdio.eprintln("error: --target x86_64 requires --emit elf or gas")
-        return 2
+        else if emit_kind == "macho" { target_override = .Some(.Arm64) }
     }
     if mallow.verify.is_directory_path(path) {
         std.sys.Stdio.eprintln("error: build expects a single input file")
@@ -1116,41 +1183,48 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         match ir.target {
             .Wasm32 => "wasm"
             .Ptx => "ptx"
+            .Arm64 if !has_unsafe && !out_path.ends_with(".s") => "elf"
             .X86_64 if out_path.ends_with(".o") || (out_path.is_empty() && !has_unsafe) => "elf"
             _ => "gas"
         }
     }
 
-    if eff_emit == "elf" && !(ir.target is .X86_64) {
-        std.sys.Stdio.eprintln("error: --emit elf requires target x86_64")
+    let compatible = match ir.target {
+        .X86_64 => eff_emit == "elf" || eff_emit == "gas"
+        .Arm64 => eff_emit == "elf" || eff_emit == "macho" || eff_emit == "gas"
+        .Wasm32 => eff_emit == "wasm"
+        .Ptx => eff_emit == "ptx"
+    }
+    if !compatible {
+        std.sys.Stdio.eprintln("error: --emit $eff_emit is incompatible with --target ${ir.target.name()}")
         return 2
     }
-    if ir.target is .X86_64 && has_unsafe && (eff_emit == "elf" || out_path.ends_with(".o")) {
-        std.sys.Stdio.eprintln("error[E0701]: direct Lean-verified ELF64 output requires safe procedures; use `--emit gas` for modules with unsafe blocks")
+    if (ir.target is .X86_64 | .Arm64) && has_unsafe && (eff_emit != "gas" || out_path.ends_with(".o")) {
+        std.sys.Stdio.eprintln("error[E0701]: direct Lean-verified object output requires safe procedures; use `--emit gas` for modules with unsafe blocks")
         return 1
     }
 
-    if eff_emit == "wasm" || (ir.target is .Wasm32) {
-        let bytes = match mallow.emit.emit_wasm_checked(ir) {
-            .Ok(data) => data
+    let text: str = if !(ir.target is .X86_64) && eff_emit != "gas" {
+        match verify_target_artifact(ir, eff_emit == "macho") {
             .Err(message) => {
-                std.sys.Stdio.eprintln("error: $message")
+                std.sys.Stdio.eprintln("error[E0701]: $path: $message")
                 return 1
             }
+            .Ok(.Binary(bytes)) => {
+                let dest = if !out_path.is_empty() { out_path }
+                    else if ir.target is .Wasm32 { "out.wasm" } else { object_path(path) }
+                let summary: str = if ir.target is .Wasm32 {
+                    let dec = mallow.emit.decode_wasm_summary(bytes)
+                    "wasm32 binary -> $dest (${bytes.len()} bytes, funcs=${dec.func_count}, exports=${dec.export_names.len()})"
+                } else {
+                    "arm64 ($eff_emit) -> $dest (${bytes.len()} bytes)"
+                }
+                if !write_binary(dest, bytes) { return 1 }
+                write_stdout("ok: emitted Lean-verified $summary\n")
+                return 0
+            }
+            .Ok(.Ptx(ptx)) => ptx
         }
-        let dec = mallow.emit.decode_wasm_summary(bytes)
-        if !dec.valid_header {
-            std.sys.Stdio.eprintln("error: internal wasm32 binary header check failed")
-            return 1
-        }
-        let dest = if out_path.is_empty() { "out.wasm" } else { out_path }
-        if !write_binary(dest, bytes) { return 1 }
-        write_stdout("ok: emitted wasm32 binary -> $dest (${bytes.len()} bytes, funcs=${dec.func_count}, exports=${dec.export_names.len()})\n")
-        return 0
-    }
-
-    let text: str = if eff_emit == "ptx" || (ir.target is .Ptx) {
-        mallow.emit.emit_ptx(ir)
     } else if ir.target is .Arm64 {
         mallow.emit.emit_arm64_gas(ir)
     } else {

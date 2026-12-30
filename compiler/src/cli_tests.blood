@@ -427,3 +427,72 @@ test "select builds isolated Lean-checked ELF and agrees with branched LRAT refe
         }
     }
 }
+
+@timeout(ms: 90000)
+test "CLI embeds all four Lean targets and fails closed before publishing bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_targets_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/probe.mlw"
+        let find = std.sys.Fs.read_text("../examples/find_byte.mlw")?
+        let swi = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
+        let cases: Vec<(str,str)> = [("x86_64","elf"), ("arm64","elf"), ("arm64","macho"), ("wasm32","wasm"), ("ptx","ptx")]
+        for (target, format) in cases {
+            let src = if target == "ptx" { swi } else { find }
+            std.sys.write_text(file, src)?
+            let dest = "$dir/$target.$format"
+            let _ = isolated_build(bin, ["--deny-unsafe", "--emit", format.clone(), "--target", target.clone(),
+                "-o", dest.clone(), file.clone()], 0)?
+            let bytes = std.sys.Fs.read(dest)?
+            let checked = run_cli("env", ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "check",
+                "--certify-inproc", "--deny-unsafe", "--target", target.clone(), file.clone()], 0)?
+            assert checked.stdout.contains("LEAN CERTIFIED")
+            match format {
+                "elf" => assert bytes[0] == 127 && bytes[18] == if target == "arm64" { 183u8 } else { 62u8 }
+                "macho" => assert bytes[0] == 0xcf && bytes[4] == 12
+                "wasm" => assert mallow.emit.decode_wasm_summary(bytes).valid_header
+                _ => assert std.sys.Fs.read_text(dest)?.contains(".visible .entry swiglu_f32x4(")
+            }
+        }
+        std.sys.write_text(file, find.replace("target x86_64;", "target arm64;"))?
+        let _ = isolated_build(bin, ["--deny-unsafe", file.clone()], 0)?
+        assert std.sys.Fs.read("$dir/probe.o")? == std.sys.Fs.read("$dir/arm64.elf")?
+        let gas = isolated_build(bin, ["--deny-unsafe", "--emit", "gas", file.clone()], 0)?
+        assert gas.stdout.contains("find_byte:")
+
+        std.sys.write_text("$dir/cpu.mlw", "target x86_64; export proc cpu() {}")?
+        std.sys.write_text("$dir/web.mlw", "target wasm32, x86_64; export proc web() {}")?
+        std.sys.write_text("$dir/gpu.mlw", "target ptx; gpu proc k(a:buffer<f32>) workgroup(64) { barrier(); }")?
+        let workspace = run_cli("env", ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "check",
+            "--certify-inproc", "--deny-unsafe", dir.clone()], 0)?
+        for target in ["arm64", "wasm32", "ptx"] { assert workspace.stdout.contains("LEAN CERTIFIED ($target)") }
+        assert workspace.stdout.contains("CERTIFIED OK") && !workspace.stdout.contains("SKIPPED")
+
+        let rms = std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?.replace("target x86_64, ptx;", "target ptx;")
+        let failures: Vec<(str, str, str)> = [
+            ("elf", "target x86_64; export proc big_frame(x:u64)->u64 { slot a:[u64;600]; a[0]=x; return a[0]; }",
+                "proc 'big_frame', PC 1 (aluReg): frame size 4800B exceeds 4096B"),
+            ("macho", "target arm64; export proc ratio(x:u64,y:u64)->u64 { if y>0 { return x/y; } return 0; }",
+                "division guard not proven"),
+            ("wasm", "target wasm32; proc foo(x:slice<u64>) {} export proc f(x:slice<u64>) { lease ys:slice<u64> = x; foo(ys); }",
+                "call contract mismatch"),
+            ("ptx", rms.clone(), "no-wrap bound not proven")
+        ]
+        for (format, src, reason) in failures {
+            std.sys.write_text(file, src)?
+            let dest = "$dir/reject.$format"
+            let rejected = isolated_build(bin, ["--deny-unsafe", "--emit", format.clone(), "-o", dest.clone(), file.clone()], 1)?
+            assert rejected.stderr.contains("E0701") && rejected.stderr.contains(reason)
+            assert !std.sys.Fs.exists(dest)?
+            let check = run_cli("env", ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "check",
+                "--certify-inproc", "--deny-unsafe", file.clone()], 1)?
+            assert check.stderr.contains(reason)
+        }
+        std.sys.write_text(file, rms.replace("requires weight.len", "requires x.len <= 4294966271\n  requires weight.len"))?
+        let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "ptx", "-o", "$dir/rms.ptx", file], 0)?
+        assert std.sys.Fs.read_text("$dir/rms.ptx")?.contains(".visible .entry rmsnorm_f32x4(")
+    }
+}

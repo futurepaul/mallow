@@ -215,7 +215,7 @@ pub fn serialize_lean_cert(
     }
     if xm.has_gpu_procs || ir.index.has_gpu_target {
         return .Err(CertError {
-            message: "mixed x86_64 + ptx / `gpu proc` modules fail closed under MachCheck (PTX kernels are not yet Lean-certified)"
+            message: "mixed x86_64 + ptx / `gpu proc` modules fail closed under MachCheck (use `--target ptx` to certify a kernel separately)"
         })
     }
 
@@ -427,7 +427,7 @@ pub fn certify_with_policy(
             .Err(e) => return .Err(CertError { message: e.message })
         }
         let status = mallow.verify.check_object_wire_inproc(policy, report.cert_wire, elf)
-        if !(status is .Ok) { return .Err(CertError { message: "in-process Lean object: $status" }) }
+        if !(status is .Ok) { return .Err(CertError { message: mallow.verify.mach_check_error(status) }) }
         report.verified_elf = .Some(move elf)
         return .Ok(move report)
     }
@@ -444,11 +444,11 @@ pub fn check_lean_cert(
 ) -> Result<str, CertError> needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let status = mallow.verify.check_cert_wire_inproc(policy, wire)
     if status is .InitError | .LimitExceeded {
-        return .Err(CertError { message: "in-process Lean checker failed: $status" })
+        return .Err(CertError { message: mallow.verify.mach_check_error(status) })
     }
     if mode is .Inproc {
         if status is .Ok { return .Ok("") }
-        return .Err(CertError { message: "in-process Lean certificate: $status" })
+        return .Err(CertError { message: mallow.verify.mach_check_error(status) })
     }
 
     let .Some(bin) = find_mallow_cert_bin() else {

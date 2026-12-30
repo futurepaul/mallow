@@ -149,4 +149,40 @@ theorem checkArm64ObjectStatus_sound {policy cert bytes}
     · contradiction
   · contradiction
 
+@[export mw_lean_explain_arm64_object]
+def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
+  let some (f,p) := decodeArm64Policy policy | return "arm64 policy decode: malformed A6P1"
+  let some (o,c) := decodeArm64Cert cert | do
+    if cert.extract 0 4 != "A6C1".toUTF8 then return "arm64 wire decode: malformed A6C1 header"
+    if let some (n,r) := WireReader.u32.run ⟨cert,4⟩ then
+      let mut reader := r
+      for pc in [:min n.toNat 4096] do
+        let some (w,next) := WireReader.u32.run reader | break
+        if (decodeArm64Word w).isNone then
+          return s!"arm64 A6C1 proc '{p.name}', PC {pc}: unsupported instruction word {w}"
+        reader := next
+    return s!"arm64 wire decode: malformed A6C1 for '{p.name}'"
+  if !entrySymbol p o then return s!"arm64 entry mismatch: expected sole export '{p.name}' at byte 0"
+  if !verifyObject f o object then
+    let some bytes := canonical f o | return "arm64 object: invalid symbol or section layout"
+    for i in [:max bytes.size object.size] do
+      if bytes[i]? != object[i]? then return s!"arm64 object '{p.name}' differs at byte {i}"
+    return "arm64 object parse or instruction correspondence failed"
+  let g := inferGraph p c o.code (8 * o.code.size + 1) [] [node c 0 {}]
+  for n in g.reverse do
+    let loc := s!"arm64 proc '{p.name}', PC {n.1}"
+    let some i := o.code[n.1]? | return loc ++ ": control flow outside code"
+    if ¬ Backed n.2 then return loc ++ ": callee-saved register not backed up"
+    let some next := inspect p c o.code n | do
+      let op := (((reprStr i).replace "MallowCert.Arm64.Arm64Insn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
+      let reason := match i with
+        | .ret => "unbalanced stack or callee-saved registers"
+        | .mem .. | .ldrQ .. | .strQ .. => "memory bounds or permission not proven"
+        | .alu .udiv .. | .alu .sdiv .. => "division guard not proven"
+        | .stp .. | .ldp .. | .addImm .. => "stack budget, alignment or register preservation failed"
+        | _ => "invalid control flow or register transfer"
+      return s!"{loc} ({op}): {reason}"
+    if !next.all (fun k => decide (k ∈ g)) then return loc ++ ": successor missing from inferred graph"
+  return s!"arm64 proc '{p.name}': entry invariant missing"
+
 end MallowCert.Arm64

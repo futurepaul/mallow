@@ -132,7 +132,7 @@ def Round.parse (s : String) : Option Round :=
 
 inductive Scratch where
   | p0 | p1 | h0 | h1 | t0 | t1 | t2 | t3 | st0 | st1 | a0 | a1 | t64 | st64 | st64_b | ft0 | ft1 | ft2 | ft3
-  deriving BEq, Repr, Inhabited
+  deriving DecidableEq, Repr, Inhabited
 
 def Scratch.text : Scratch → String
   | .p0 => "_p0"
@@ -164,7 +164,7 @@ inductive PtxReg where
   | len (idx : Nat)
   | v (idx lane : Nat)
   | tmp (s : Scratch)
-  deriving BEq, Repr, Inhabited
+  deriving DecidableEq, Repr, Inhabited
 
 def PtxReg.text : PtxReg → String
   | .r i => s!"%r{i}"

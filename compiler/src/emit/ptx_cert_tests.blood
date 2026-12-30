@@ -33,8 +33,17 @@ priv fn kernel_text(source: str) -> str {
     text
 }
 
-priv fn gpu_launch(text: str, blocks: u32, n: u64, a: u64, b: u64, dst: u64, x: str, y: str) -> PtxLaunch {
-    PtxLaunch { ptx: text.clone(), blocks, buffers: [
+priv fn gpu_launch(text: str, blocks: u32, n: u64, a: u64, b: u64, dst: u64, entry: str, x: str, y: str) -> PtxLaunch {
+    let max: u64 = 18446744073709551615
+    // RMSNorm's u32 induction variable must allow another increment
+    // of 1024 and a subsequent +4 guard without wrapping.
+    let rms = entry == "rmsnorm_f32x4"
+    let policy = PtxPolicy { entry: entry.clone(), threads: 256, buffers: [
+        PtxBufferSpec { name: x.clone(), writable: false, at_least: x.clone(), max_count: if rms { 4294966271 } else { max } },
+        PtxBufferSpec { name: y.clone(), writable: false, at_least: if entry == "copy_v4" { y.clone() } else { x.clone() }, max_count: max },
+        PtxBufferSpec { name: "out", writable: true, at_least: x.clone(), max_count: max },
+    ], floats: if rms { ["param_eps"] } else { [] } }
+    PtxLaunch { policy, cert: encode_ptx_cert(text), ptx: text.clone(), blocks, buffers: [
         PtxLaunchBuffer { name: x.clone(), base: a, count: n, stride: 4, writable: false },
         PtxLaunchBuffer { name: y.clone(), base: b, count: n, stride: 4, writable: false },
         PtxLaunchBuffer { name: "out", base: dst, count: n, stride: 4, writable: true },
@@ -51,25 +60,41 @@ test "PTX Lean rejects divergent sync, shared/global OOB, aliasing, misalignment
         let div_zero = text.replace("    ret;", "    div.u32 %_t0, %_t1, 0;\n    ret;")
         let launches: Vec<PtxLaunch> = []
         for variant in [text.clone(), divergent, shared_bad, global_bad, div_zero] {
-            launches.push(gpu_launch(variant, 1, 13, 4096, 8192, 12288, "src", "aux"))
+            launches.push(gpu_launch(variant, 1, 13, 4096, 8192, 12288, "copy_v4", "src", "aux"))
         }
-        launches.push(gpu_launch(text, 1, 13, 4096, 8192, 4112, "src", "aux"))
-        launches.push(gpu_launch(text, 1, 13, 4100, 8192, 12288, "src", "aux"))
+        launches.push(gpu_launch(text, 1, 13, 4096, 8192, 4112, "copy_v4", "src", "aux"))
+        launches.push(gpu_launch(text, 1, 13, 4100, 8192, 12288, "copy_v4", "src", "aux"))
         // Swapping two pointer/length pairs must not change which launch
         // descriptor controls a memory instruction.
-        launches.push(gpu_launch(text, 1, 13, 4096, 8192, 12288, "aux", "src"))
-        let readonly = gpu_launch(text, 1, 13, 4096, 8192, 12288, "src", "aux")
+        launches.push(gpu_launch(text, 1, 13, 4096, 8192, 12288, "copy_v4", "aux", "src"))
+        let readonly = gpu_launch(text, 1, 13, 4096, 8192, 12288, "copy_v4", "src", "aux")
         readonly.buffers[2].writable = false
         launches.push(move readonly)
         // The first CTA is safe. Only the second CTA's v4 store is OOB.
-        let short_out = gpu_launch(text, 2, 1028, 16384, 32768, 65536, "src", "aux")
+        let short_out = gpu_launch(text, 2, 1028, 16384, 32768, 65536, "copy_v4", "src", "aux")
         short_out.buffers[2].count = 1027
         launches.push(move short_out)
-        launches.push(gpu_launch(text.replace("bar.sync 0;", "bar.sync 1;"), 1, 13, 4096, 8192, 12288, "src", "aux"))
+        launches.push(gpu_launch(text.replace("bar.sync 0;", "bar.sync 1;"), 1, 13, 4096, 8192, 12288, "copy_v4", "src", "aux"))
+        let changed = gpu_launch(text, 1, 13, 4096, 8192, 12288, "copy_v4", "src", "aux")
+        changed.ptx = text.replace("0f00000000", "0f3F800000")
+        assert changed.ptx != text
+        launches.push(move changed)
+        let denied = gpu_launch(text, 1, 13, 4096, 8192, 12288, "copy_v4", "src", "aux")
+        denied.policy.buffers[2].writable = false
+        denied.buffers[2].writable = false
+        launches.push(move denied)
+        let weak = gpu_launch(text, 1, 13, 4096, 8192, 12288, "copy_v4", "src", "aux")
+        weak.policy.buffers[2].at_least = "out"
+        launches.push(move weak)
+        let malformed = gpu_launch(text, 1, 13, 4096, 8192, 12288, "copy_v4", "src", "aux")
+        malformed.cert.push(0)
+        launches.push(move malformed)
         let results = certify_ptx_batch(launches)?
         assert results[0] is .Accepted
         for i in 1..10 { assert results[i] is .Rejected }
         assert results[10] is .Invalid
+        for i in 11..14 { assert results[i] is .Rejected }
+        assert results[14] is .Invalid
     }
 }
 
@@ -126,6 +151,44 @@ priv fn run_certified_gpu(launch: PtxLaunch, name: str, fn_h: u64) needs { mallo
     }
 }
 
+test "PTX Lean universal certificates cover maximal grids and unequal counts and reject wrapping loops" {
+    provide { std.sys.Host } {
+        let launches: Vec<PtxLaunch> = []
+        let copy = kernel_text(copy_source())
+        let swi = kernel_text(std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?)
+        let rms = kernel_text(std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?)
+        let grid: u32 = 2147483647
+        let n: u64 = 4294966271
+        let b: u64 = 34359738368
+        let dst: u64 = 68719476736
+        launches.push(gpu_launch(copy, grid, n, 4096, b, dst, "copy_v4", "src", "aux"))
+        launches.push(gpu_launch(swi, grid, n, 4096, b, dst, "swiglu_f32x4", "gate", "up"))
+        launches.push(gpu_launch(rms, grid, n, 4096, b, dst, "rmsnorm_f32x4", "x", "weight"))
+        for i in 0..3 {
+            launches[i].buffers[1].count = n + 1
+            launches[i].buffers[2].count = n + 3
+        }
+        let wrapping = gpu_launch(rms, 1, 4, 4096, 8192, 12288, "rmsnorm_f32x4", "x", "weight")
+        wrapping.policy.buffers[0].max_count = 4294967295
+        launches.push(move wrapping)
+        let broken = rms.replace("1024;", "0;")
+        assert broken != rms
+        launches.push(gpu_launch(broken, 1, 0, 4096, 8192, 12288, "rmsnorm_f32x4", "x", "weight"))
+        // Check the inductive invariant independently of the original stride.
+        // A 512-element advance stays aligned. A 1022-element advance does
+        // not, even though the concrete empty launch would return immediately.
+        for step in ["512;", "1022;", "1024;\n    bar.sync 0;"] {
+            let variant = rms.replace("1024;", step)
+            launches.push(gpu_launch(variant, 1, 0, 4096, 8192, 12288, "rmsnorm_f32x4", "x", "weight"))
+        }
+        let results = certify_ptx_batch(launches)?
+        for i in 0..3 { assert results[i] is .Accepted }
+        for i in 3..5 { assert results[i] is .Rejected }
+        assert results[5] is .Accepted
+        for i in 6..8 { assert results[i] is .Rejected }
+    }
+}
+
 test "PTX Lean certified live CUDA launches match CPU f32 bits across tails, multiple CTAs and loop iterations" {
     provide { std.sys.Host, mallow.runtime.MwCuda } {
         assert mallow.runtime.MwCuda.open() == 0
@@ -146,7 +209,7 @@ test "PTX Lean certified live CUDA launches match CPU f32 bits across tails, mul
         for k in 0..texts.len() {
             for n in sizes {
                 let grid: u32 = if k == 2 || n <= 1024 { 1 } else { 2 }
-                launches.push(gpu_launch(texts[k], grid, n, a, b, dst, xs[k], ys[k]))
+                launches.push(gpu_launch(texts[k], grid, n, a, b, dst, names[k], xs[k], ys[k]))
             }
         }
         let results = certify_ptx_batch(launches)?

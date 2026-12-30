@@ -1,5 +1,5 @@
 import Lean
-import MallowCert.PtxCertify
+import MallowCert.PtxFfi
 
 namespace MallowCert.Ptx
 
@@ -9,7 +9,7 @@ private def witness (code : List PtxInsn) : PtxModule :=
   ⟨"probe",[],[],128,[(.u32,[.r 0,.r 1]),(.pred,[.r 2]),(.u64,[.tmp .a0])],
     [("tile",512)],code.toArray⟩
 
-private def probeLaunch : Launch := {blocks := 1, buffers := []}
+private def probePolicy : PtxPolicy := ⟨"probe",128,[],[]⟩
 
 open Lean in
 run_cmd do
@@ -34,13 +34,26 @@ run_cmd do
     ([.trap none,.ret],false),([.label "$L_loop",.bra none "$L_loop"],false)]
   for (code,want) in cases do
     let m := witness code
-    unless decodePtx (renderPtx m) == some m && certify m probeLaunch == want do
+    unless decodePtx (renderPtx m) == some m && certify m probePolicy == want do
       throwError "PTX audit failed for {repr code}"
   logInfo m!"Passed {cases.length} PTX execution checks"
 
-/-- Batch bridge for integration tests, prior to linking the Lean FFI.
-    Each line has PATH BLOCKS followed by name:deviceAddress:count:stride:r|w.
-    A malformed file is distinguished from a rejected *decoded* program. -/
+open Lean in
+run_cmd do
+  let p := ByteArray.mk #[80,84,80,49,5,0,0,0,112,114,111,98,101,128,0,0,0,0,0,0,0,0,0,0,0]
+  let text := (renderPtx (witness [.ret])).toUTF8
+  let mut c := ByteArray.mk #[80,84,67,49]
+  for i in [:4] do c := c.push (text.size >>> (8*i)).toUInt8
+  c := c ++ text
+  unless checkPtx p c text == 0 && checkPtx p c (text.push 0) == 1 &&
+      checkPtx (p.push 0) c text == 2 && checkPtx p (c.push 0) text == 2 &&
+      checkPtx (p.set! 8 255) c text == 2 && checkPtx p (c.set! 0 0) text == 2 do
+    throwError "PTX wire framing, UTF-8 or exact output check failed"
+  for i in [:p.size] do
+    unless (decodePtxPolicy (p.extract 0 i)).isNone do throwError "accepted policy prefix"
+  for i in [:c.size] do
+    unless (decodePtxCert (c.extract 0 i)).isNone do throwError "accepted certificate prefix"
+
 private def readBuffer (s : String) : Option Buffer := do
   let [name,base,count,stride,mode] := s.splitOn ":" | none
   guard (ident name && (mode == "w" || mode == "r"))
@@ -57,10 +70,16 @@ def main (args : List String) : IO Unit := do
     let path :: grid :: desc := row.splitOn " " | throw (IO.userError "invalid launch")
     let some blocks := grid.toNat? | throw (IO.userError "invalid grid size")
     let some buffers := desc.mapM readBuffer | throw (IO.userError "invalid buffer arguments")
-    let text ← IO.FS.readFile path
-    if (certifyText text {blocks,buffers}).isSome then IO.println "accept"
-    else if (decodePtx text).isSome then IO.println "reject"
-    else IO.println "invalid"
+    let policy ← IO.FS.readBinFile (path ++ ".policy")
+    let cert ← IO.FS.readBinFile (path ++ ".cert")
+    let ptx ← IO.FS.readBinFile path
+    match checkPtx policy cert ptx with
+    | 0 =>
+      let some p := decodePtxPolicy policy | throw (IO.userError "invalid policy")
+      if launchOK p ⟨blocks,buffers,fun _ => 0⟩ then IO.println "accept"
+      else IO.println "reject"
+    | 1 => IO.println "reject"
+    | _ => IO.println "invalid"
 
 open Lean in
 run_cmd do

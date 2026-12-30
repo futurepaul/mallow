@@ -1,5 +1,51 @@
 namespace mallow.emit
 
+/// Universal PTX v1 ABI. Each buffer is a 16-byte aligned array of 4-byte
+/// elements with count >= at_least.count and count <= max_count.
+pub struct PtxBufferSpec {
+    pub name: str
+    pub writable: bool
+    pub at_least: str
+    pub max_count: u64
+}
+
+pub struct PtxPolicy {
+    pub entry: str
+    pub threads: u32
+    pub buffers: Vec<PtxBufferSpec>
+    pub floats: Vec<str>
+}
+
+priv fn ptx_wire_string(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+/// PTP1 and PTC1 are decoded by MallowCert.PtxFfi.
+priv fn encode_ptx_policy(policy: PtxPolicy) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x31505450)
+    ptx_wire_string(mut out, policy.entry)
+    out.push_u32_le(policy.threads)
+    out.push_u32_le(policy.buffers.len().to_u32())
+    for b in policy.buffers {
+        ptx_wire_string(mut out, b.name)
+        out.push(if b.writable { 1 } else { 0 })
+        ptx_wire_string(mut out, b.at_least)
+        out.push_u64_le(b.max_count)
+    }
+    out.push_u32_le(policy.floats.len().to_u32())
+    for name in policy.floats { ptx_wire_string(mut out, name) }
+    out
+}
+
+priv fn encode_ptx_cert(canonical: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x31435450)
+    ptx_wire_string(mut out, canonical)
+    out
+}
+
 /// Actual launch facts for the Lean safety interpreter. Addresses and strides
 /// are bytes, counts are elements, as in the two-word Mallow buffer ABI.
 pub struct PtxLaunchBuffer {
@@ -11,6 +57,8 @@ pub struct PtxLaunchBuffer {
 }
 
 pub struct PtxLaunch {
+    pub policy: PtxPolicy
+    pub cert: Vec<u8>
     pub ptx: str
     pub blocks: u32
     pub buffers: Vec<PtxLaunchBuffer>
@@ -23,9 +71,8 @@ pub enum PtxVerdict {
     Invalid
 }
 
-/// Run one process for a batch of launch-specific checks. The interpreter
-/// consumes the exact text later given to CUDA. No host-side safety verdict
-/// or kernel-name shortcut. The runtime data emulator remains independent.
+/// Run the exported checker on independent policy, certificate and object
+/// bytes, then validate the live launch against that same policy.
 priv fn certify_ptx_batch(launches: Vec<PtxLaunch>) -> Vec<PtxVerdict>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero } {
@@ -36,6 +83,8 @@ priv fn certify_ptx_batch(launches: Vec<PtxLaunch>) -> Vec<PtxVerdict>
     for i in 0..launches.len() {
         let launch = launches[i]
         let file = "$root/$i.ptx"
+        std.sys.Fs.write("$file.policy", encode_ptx_policy(launch.policy))?
+        std.sys.Fs.write("$file.cert", launch.cert)?
         std.sys.write_text(file, launch.ptx)?
         manifest.push("$file ${launch.blocks}")
         for buf in launch.buffers {

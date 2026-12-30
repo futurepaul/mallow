@@ -1,34 +1,24 @@
 # `mgrep`
 
-Fast literal file and directory search CLI written in **Blood `v0.0.26`**, backed by **Mallow Lean-verified AVX2 kernels** (`mallow_search.Search.Live`) with a one-line pure-Blood scalar toggle (`--scalar` -> `mallow_search.Search.Scalar`).
+Fast, zero-`SIGILL` multi-tier literal file and directory search CLI written in **Blood**, backed by **Mallow Lean-4-verified kernels** (`mallow_search.Search`) spanning **NVIDIA PTX GPU, AVX-512, AVX2, Baseline x86-64 SWAR, ARM64 SWAR, and Pure Blood Scalar**.
 
 ## Usage
 
 ```sh
-mgrep [-c] [-n] [--scalar] <pattern> <file-or-dir...>
+mgrep [-c] [-n] [--tier auto|gpu|avx512|avx2|base|scalar] [--show-tier] <pattern> <file-or-dir...>
+mgrep -c [--tier auto|gpu|avx512|avx2|base|scalar] -e <pat1> [-e <pat2>...] <file-or-dir...>
+mgrep [--tier <tier>] --show-tier
 ```
 
 | Flag | Description |
 | --- | --- |
 | `-c`, `--count` | Print only matching line counts (`<count>` for a single file, `<path>:<count>` for multiple files / directories) |
 | `-n`, `--line-number` | Prefix each matching line with its 1-based line number |
-| `--scalar` | Switch from `provide { mallow_search.Search.Live }` (Mallow AVX2) to `provide { mallow_search.Search.Scalar }` (pure Blood) |
+| `-e <pattern>` | Add a literal pattern (repeatable in `-c` mode; `--tier gpu` uploads the file once into resident RTX VRAM and executes all queries against VRAM) |
+| `--tier <tier>` | Select execution tier: `auto` (default), `gpu`, `avx512`, `avx2`, `base`, `scalar` (all CPU tiers clamp safely to hardware CPUID; `gpu` silently falls back to CPU if unavailable) |
+| `--scalar` | Alias for `--tier scalar` (pure Blood, zero FFI) |
+| `--show-tier` | Print the resolved active execution tier (standalone or on stderr while searching) |
 | `-h`, `--help` | Show help |
-
-## Architecture
-
-- **Zero-copy L2-hot streaming I/O:** Reads files in 256 KiB chunks via `std.sys.Fs.open` + `std.sys.Fs.read_some`, aligning each chunk to the last `\n` so multi-megabyte and multi-gigabyte files scan in constant memory with zero huge heap allocations.
-- **All four `mallow_search.Search` kernels in production:**
-  - `-c` mode delegates each chunk directly to `mw_count_matching_lines_u8`.
-  - Line-output mode uses `mw_find_literal_u8` to jump between matches, `mw_memchr_u8` to find line endings, and `mw_count_byte_u8` to advance `-n` line numbers across non-matching spans.
-- **One-line backend swap in `src/main.blood`:**
-  ```blood
-  if opts.scalar {
-      provide { mallow_search.Search.Scalar } { run_search(opts) }
-  } else {
-      provide { mallow_search.Search.Live } { run_search(opts) }
-  }
-  ```
 
 ## Build & Test
 
@@ -36,19 +26,44 @@ mgrep [-c] [-n] [--scalar] <pattern> <file-or-dir...>
 BLOOD_JOBS=2 blood check
 BLOOD_JOBS=2 blood lint
 BLOOD_JOBS=2 blood test
-BLOOD_JOBS=2 blood build --release -o ./mgrep
+(cd showcases/mgrep && BLOOD_JOBS=2 blood build --release -o /tmp/mgrep)
+/tmp/mgrep --show-tier
 ```
 
-All checks pass with **0 lint findings** and **5/5 workspace tests passing** (covering CLI parsing, Live/Scalar parity, empty patterns, and multi-block buffers).
+## Parity & Benchmarks (67.64 MiB Corpus, Ryzen 9 9950X3D + RTX 5070 Ti)
 
-## Parity & Benchmarks (33.74 MiB Corpus, AMD Ryzen 9 9950X3D)
+Reproduce corpus & benchmarks:
 
-- **Parity:** 100% byte-for-byte identical output and exit codes across `mgrep` (`Search.Live`), `mgrep --scalar` (`Search.Scalar`), and `rg -F --no-heading --color=never` on single-file (`default`, `-n`, `-c`, absent/rare/medium patterns) and recursive directory searches.
-- **End-to-End CLI Throughput** (35,376,320 B corpus, warm page cache, median of 15 runs):
+```sh
+# Build deterministic 67.64 MiB corpus (70,922,190 B) from repository sources:
+find compiler lean pkg tests showcases examples -type f \
+  \( -name '*.blood' -o -name '*.mlw' -o -name '*.lean' -o -name '*.c' \) | sort | xargs cat > /tmp/one.txt
+python3 -c 'd=open("/tmp/one.txt","rb").read(); open("/tmp/corpus.txt","wb").write(d*((64*1024*1024+len(d)-1)//len(d)))'
 
-| Workload | `mgrep` (Mallow AVX2) | `mgrep --scalar` (Pure Blood) | `rg -F` (ripgrep) | `grep -F` (GNU grep) | Live vs Scalar | Live vs `rg -F` |
+# Verify 100% byte-identical output vs ripgrep across all 6 tiers:
+for t in auto gpu avx512 avx2 base scalar; do
+  diff -u <(rg -F --no-heading --color=never -n MachCheckStatus /tmp/corpus.txt) \
+          <(/tmp/mgrep --tier "$t" -n MachCheckStatus /tmp/corpus.txt)
+done
+```
+
+### Single-Query End-to-End CLI (67.64 MiB = 70,922,190 B, warm page cache, median of 11 runs)
+
+| Workload | `mgrep --tier auto` (AVX-512) | `mgrep --tier avx2` | `mgrep --tier base` (SWAR) | `mgrep --tier scalar` (Blood) | `mgrep --tier gpu` (cold CLI)* | `rg -F` (ripgrep) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `-c` rare (`MachCheckStatus`) | **2.137 ms (16.55 GB/s)** | 9.133 ms (3.87 GB/s) | 2.972 ms (11.90 GB/s) | 0.580 ms (61.02 GB/s) | **4.27×** | **1.39×** |
-| `-c` absent (`ZZZ_NOT_IN_CORPUS_999`) | **2.021 ms (17.50 GB/s)** | 8.631 ms (4.10 GB/s) | 3.004 ms (11.77 GB/s) | 5.101 ms (6.94 GB/s) | **4.27×** | **1.49×** |
-| `-n` rare (`MachCheckStatus`) | **1.780 ms (19.87 GB/s)** | 10.047 ms (3.52 GB/s) | 3.290 ms (10.75 GB/s) | 0.582 ms (60.74 GB/s) | **5.64×** | **1.85×** |
-| `-n` medium (`vpmovmskb`) | **2.029 ms (17.44 GB/s)** | 12.170 ms (2.91 GB/s) | 3.683 ms (9.61 GB/s) | 0.779 ms (45.39 GB/s) | **6.00×** | **1.82×** |
+| `-c` rare (`MachCheckStatus`) | **5.091 ms (13.93 GB/s)** | **4.265 ms (16.63 GB/s)** | 13.959 ms (5.08 GB/s) | 31.755 ms (2.23 GB/s) | 235.37 ms (0.30 GB/s) | 5.430 ms (13.06 GB/s) |
+| `-c` absent (`QQQ_ABSENT_98765_MALLOW`) | **5.098 ms (13.91 GB/s)** | **4.445 ms (15.96 GB/s)** | 13.964 ms (5.08 GB/s) | 28.792 ms (2.46 GB/s) | 285.04 ms (0.25 GB/s) | 4.005 ms (17.71 GB/s) |
+| `-n` rare (`MachCheckStatus`) | **4.408 ms (16.09 GB/s)** | — | 19.879 ms (3.57 GB/s) | 24.086 ms (2.94 GB/s) | — | 6.587 ms (10.77 GB/s) |
+
+*\*Cold-process CLI `--tier gpu` time is dominated by ~230 ms of fresh-process NVIDIA CUDA driver `cuInit` + `cuCtxCreate` + PTX JIT startup. Inside a warm process (see `pkg/search/README.md` kernel table), the same Lean-4-certified RTX 5070 Ti kernels run at **19.5–20.3 GB/s** end-to-end (including PCIe H2D) and **660–697 GB/s** (`memchr`/`count_byte`/`find_literal`) / **193–399 GB/s** (`count_matching_lines`) on resident VRAM.*
+
+### Multi-Query 16-Pattern Batch CLI (`-c -e x16` on 67.64 MiB = 1.08 GB scanned, median of 7 runs)
+
+| Tier | Median Latency | Effective Throughput |
+| --- | ---: | ---: |
+| `mgrep --tier auto` (AVX-512) | **39.946 ms** | **28.41 GB/s** |
+| `mgrep --tier avx512` | **41.717 ms** | **27.20 GB/s** |
+| `mgrep --tier avx2` | **41.855 ms** | **27.11 GB/s** |
+| `mgrep --tier base` (SWAR) | 173.961 ms | 6.52 GB/s |
+| `mgrep --tier scalar` (Blood) | 279.864 ms | 4.05 GB/s |
+| `mgrep --tier gpu` (resident VRAM + ~230 ms cold CUDA init) | 282.995 ms | 4.01 GB/s |

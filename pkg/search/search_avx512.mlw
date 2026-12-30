@@ -1,0 +1,1241 @@
+target x86_64(+avx2, +bmi2, +avx512f, +avx512bw);
+
+// First index of `needle` in `hay`, or `hay.len` if absent.
+// Uses EVEX.512 256 B/iter ZMM loads + vextracti64x4 + k1-masked 1..63 B tail (0 over-reads).
+export proc mw_memchr_u8_avx512(hay: slice<u8>, needle: u8) -> u64
+ensures ret <= hay.len
+{
+  if hay.len == 0 {
+    return 0;
+  }
+  lease i: u64 = 0;
+  lease v_n: v256;
+  lease z0: v512;
+  lease z1: v512;
+  lease z2: v512;
+  lease z3: v512;
+  lease h0: v256;
+  lease h1: v256;
+  lease h2: v256;
+  lease h3: v256;
+  lease va: v256;
+  lease vb: v256;
+  lease n32: u32 = u32(needle);
+  vmovd xmm (v_n), n32;
+  vpbroadcastb v_n, xmm (v_n);
+  loop {
+    if i >= hay.len {
+      break;
+    }
+    lease rem256: u64 = hay.len - i;
+    if rem256 < 256 {
+      break;
+    }
+    vmovdqu8 z0, [hay.ptr + i];
+    vmovdqu8 z1, [hay.ptr + i + 64];
+    vmovdqu8 z2, [hay.ptr + i + 128];
+    vmovdqu8 z3, [hay.ptr + i + 192];
+    vextracti64x4 h0, z0, 1;
+    vextracti64x4 h1, z1, 1;
+    vextracti64x4 h2, z2, 1;
+    vextracti64x4 h3, z3, 1;
+    vpcmpeqb ymm (z0), ymm (z0), v_n;
+    vpcmpeqb h0, h0, v_n;
+    vpcmpeqb ymm (z1), ymm (z1), v_n;
+    vpcmpeqb h1, h1, v_n;
+    vpcmpeqb ymm (z2), ymm (z2), v_n;
+    vpcmpeqb h2, h2, v_n;
+    vpcmpeqb ymm (z3), ymm (z3), v_n;
+    vpcmpeqb h3, h3, v_n;
+    vpor va, ymm (z0), h0;
+    vpor vb, ymm (z1), h1;
+    vpor va, va, vb;
+    vpor vb, ymm (z2), h2;
+    vpor va, va, vb;
+    vpor vb, ymm (z3), h3;
+    vpor va, va, vb;
+    lease any_m: u32 = 0;
+    vpmovmskb any_m, va;
+    if any_m != 0 {
+      lease m0: u32 = 0;
+      vpmovmskb m0, ymm (z0);
+      if m0 != 0 {
+        lease l0: u32 = 0;
+        tzcnt reg32 (l0), m0;
+        vzeroupper;
+        return i + u64(l0);
+      }
+      lease m1: u32 = 0;
+      vpmovmskb m1, h0;
+      if m1 != 0 {
+        lease l1: u32 = 0;
+        tzcnt reg32 (l1), m1;
+        vzeroupper;
+        return i + 32 + u64(l1);
+      }
+      lease m2: u32 = 0;
+      vpmovmskb m2, ymm (z1);
+      if m2 != 0 {
+        lease l2: u32 = 0;
+        tzcnt reg32 (l2), m2;
+        vzeroupper;
+        return i + 64 + u64(l2);
+      }
+      lease m3: u32 = 0;
+      vpmovmskb m3, h1;
+      if m3 != 0 {
+        lease l3: u32 = 0;
+        tzcnt reg32 (l3), m3;
+        vzeroupper;
+        return i + 96 + u64(l3);
+      }
+      lease m4: u32 = 0;
+      vpmovmskb m4, ymm (z2);
+      if m4 != 0 {
+        lease l4: u32 = 0;
+        tzcnt reg32 (l4), m4;
+        vzeroupper;
+        return i + 128 + u64(l4);
+      }
+      lease m5: u32 = 0;
+      vpmovmskb m5, h2;
+      if m5 != 0 {
+        lease l5: u32 = 0;
+        tzcnt reg32 (l5), m5;
+        vzeroupper;
+        return i + 160 + u64(l5);
+      }
+      lease m6: u32 = 0;
+      vpmovmskb m6, ymm (z3);
+      if m6 != 0 {
+        lease l6: u32 = 0;
+        tzcnt reg32 (l6), m6;
+        vzeroupper;
+        return i + 192 + u64(l6);
+      }
+      lease m7: u32 = 0;
+      vpmovmskb m7, h3;
+      if m7 != 0 {
+        lease l7: u32 = 0;
+        tzcnt reg32 (l7), m7;
+        vzeroupper;
+        return i + 224 + u64(l7);
+      }
+    }
+    i += 256;
+  }
+  loop {
+    if i >= hay.len {
+      break;
+    }
+    lease rem64: u64 = hay.len - i;
+    if rem64 < 64 {
+      break;
+    }
+    vmovdqu8 z0, [hay.ptr + i];
+    vextracti64x4 h0, z0, 1;
+    vpcmpeqb ymm (z0), ymm (z0), v_n;
+    vpcmpeqb h0, h0, v_n;
+    lease ml: u32 = 0;
+    vpmovmskb ml, ymm (z0);
+    if ml != 0 {
+      lease ll: u32 = 0;
+      tzcnt reg32 (ll), ml;
+      vzeroupper;
+      return i + u64(ll);
+    }
+    lease mh: u32 = 0;
+    vpmovmskb mh, h0;
+    if mh != 0 {
+      lease lh: u32 = 0;
+      tzcnt reg32 (lh), mh;
+      vzeroupper;
+      return i + 32 + u64(lh);
+    }
+    i += 64;
+  }
+  if i < hay.len {
+    lease rem: u64 = hay.len - i;
+    if rem < 64 {
+      lease km: mask;
+      prefix_mask km, rem;
+      vmovdqu8 z0 {km} {z}, [hay.ptr + i];
+      vextracti64x4 h0, z0, 1;
+      vpcmpeqb ymm (z0), ymm (z0), v_n;
+      vpcmpeqb h0, h0, v_n;
+      lease ml_t: u32 = 0;
+      lease mh_t: u32 = 0;
+      vpmovmskb ml_t, ymm (z0);
+      vpmovmskb mh_t, h0;
+      lease m64: u64 = u64(ml_t) | (u64(mh_t) << 32);
+      lease valid: u64 = (1 << rem) - 1;
+      m64 = m64 & valid;
+      if m64 != 0 {
+        lease lt: u64 = 0;
+        tzcnt lt, m64;
+        lease res: u64 = i + lt;
+        if res <= hay.len {
+          vzeroupper;
+          return res;
+        }
+      }
+    }
+  }
+  vzeroupper;
+  return hay.len;
+}
+
+// Count all occurrences of `needle` in `hay` using EVEX.512 256 B/iter ZMM loads + masked tail.
+export proc mw_count_byte_u8_avx512(hay: slice<u8>, needle: u8) -> u64 {
+  if hay.len == 0 {
+    return 0;
+  }
+  lease i: u64 = 0;
+  lease total: u64 = 0;
+  lease v_n: v256;
+  lease z0: v512;
+  lease z1: v512;
+  lease z2: v512;
+  lease z3: v512;
+  lease h0: v256;
+  lease h1: v256;
+  lease h2: v256;
+  lease h3: v256;
+  lease n32: u32 = u32(needle);
+  vmovd xmm (v_n), n32;
+  vpbroadcastb v_n, xmm (v_n);
+  loop {
+    if i >= hay.len {
+      break;
+    }
+    lease rem256: u64 = hay.len - i;
+    if rem256 < 256 {
+      break;
+    }
+    vmovdqu8 z0, [hay.ptr + i];
+    vmovdqu8 z1, [hay.ptr + i + 64];
+    vmovdqu8 z2, [hay.ptr + i + 128];
+    vmovdqu8 z3, [hay.ptr + i + 192];
+    vextracti64x4 h0, z0, 1;
+    vextracti64x4 h1, z1, 1;
+    vextracti64x4 h2, z2, 1;
+    vextracti64x4 h3, z3, 1;
+    vpcmpeqb ymm (z0), ymm (z0), v_n;
+    vpcmpeqb h0, h0, v_n;
+    vpcmpeqb ymm (z1), ymm (z1), v_n;
+    vpcmpeqb h1, h1, v_n;
+    vpcmpeqb ymm (z2), ymm (z2), v_n;
+    vpcmpeqb h2, h2, v_n;
+    vpcmpeqb ymm (z3), ymm (z3), v_n;
+    vpcmpeqb h3, h3, v_n;
+    lease m0: u32 = 0;
+    lease m1: u32 = 0;
+    lease m2: u32 = 0;
+    lease m3: u32 = 0;
+    lease m4: u32 = 0;
+    lease m5: u32 = 0;
+    lease m6: u32 = 0;
+    lease m7: u32 = 0;
+    vpmovmskb m0, ymm (z0);
+    vpmovmskb m1, h0;
+    vpmovmskb m2, ymm (z1);
+    vpmovmskb m3, h1;
+    vpmovmskb m4, ymm (z2);
+    vpmovmskb m5, h2;
+    vpmovmskb m6, ymm (z3);
+    vpmovmskb m7, h3;
+    lease c0: u32 = 0;
+    lease c1: u32 = 0;
+    lease c2: u32 = 0;
+    lease c3: u32 = 0;
+    lease c4: u32 = 0;
+    lease c5: u32 = 0;
+    lease c6: u32 = 0;
+    lease c7: u32 = 0;
+    popcnt reg32 (c0), m0;
+    popcnt reg32 (c1), m1;
+    popcnt reg32 (c2), m2;
+    popcnt reg32 (c3), m3;
+    popcnt reg32 (c4), m4;
+    popcnt reg32 (c5), m5;
+    popcnt reg32 (c6), m6;
+    popcnt reg32 (c7), m7;
+    total += u64(c0 + c1 + c2 + c3) + u64(c4 + c5 + c6 + c7);
+    i += 256;
+  }
+  loop {
+    if i >= hay.len {
+      break;
+    }
+    lease rem64: u64 = hay.len - i;
+    if rem64 < 64 {
+      break;
+    }
+    vmovdqu8 z0, [hay.ptr + i];
+    vextracti64x4 h0, z0, 1;
+    vpcmpeqb ymm (z0), ymm (z0), v_n;
+    vpcmpeqb h0, h0, v_n;
+    lease ml: u32 = 0;
+    lease mh: u32 = 0;
+    vpmovmskb ml, ymm (z0);
+    vpmovmskb mh, h0;
+    lease q: u64 = u64(ml) | (u64(mh) << 32);
+    lease c: u64 = 0;
+    popcnt c, q;
+    total += c;
+    i += 64;
+  }
+  if i < hay.len {
+    lease rem: u64 = hay.len - i;
+    if rem < 64 {
+      lease km: mask;
+      prefix_mask km, rem;
+      vmovdqu8 z0 {km} {z}, [hay.ptr + i];
+      vextracti64x4 h0, z0, 1;
+      vpcmpeqb ymm (z0), ymm (z0), v_n;
+      vpcmpeqb h0, h0, v_n;
+      lease ml_t: u32 = 0;
+      lease mh_t: u32 = 0;
+      vpmovmskb ml_t, ymm (z0);
+      vpmovmskb mh_t, h0;
+      lease q_t: u64 = (u64(ml_t) | (u64(mh_t) << 32)) & ((1 << rem) - 1);
+      lease c_t: u64 = 0;
+      popcnt c_t, q_t;
+      total += c_t;
+    }
+  }
+  vzeroupper;
+  return total;
+}
+
+// First index of literal `needle` in `hay`, or `hay.len` if absent (EVEX.512 ZMM loads + masked tail).
+export proc mw_find_literal_u8_avx512(hay: slice<u8>, needle: slice<u8>) -> u64
+ensures ret <= hay.len
+{
+  if needle.len == 0 {
+    return 0;
+  }
+  if needle.len > hay.len {
+    return hay.len;
+  }
+  lease z_idx: u64 = 0;
+  lease first_b: u8 = needle[z_idx];
+  lease last_off: u64 = needle.len - 1;
+  lease i: u64 = 0;
+  lease v_first: v256;
+  lease v_last: v256;
+  lease z0: v512;
+  lease z1: v512;
+  lease z2: v512;
+  lease z3: v512;
+  lease h0: v256;
+  lease h1: v256;
+  lease h2: v256;
+  lease h3: v256;
+  lease va: v256;
+  lease vb: v256;
+  if last_off == 0 {
+    lease f32: u32 = u32(first_b);
+    vmovd xmm (v_first), f32;
+    vpbroadcastb v_first, xmm (v_first);
+    loop {
+      if i >= hay.len {
+        break;
+      }
+      lease rem256: u64 = hay.len - i;
+      if rem256 < 256 {
+        break;
+      }
+      vmovdqu8 z0, [hay.ptr + i];
+      vmovdqu8 z1, [hay.ptr + i + 64];
+      vmovdqu8 z2, [hay.ptr + i + 128];
+      vmovdqu8 z3, [hay.ptr + i + 192];
+      vextracti64x4 h0, z0, 1;
+      vextracti64x4 h1, z1, 1;
+      vextracti64x4 h2, z2, 1;
+      vextracti64x4 h3, z3, 1;
+      vpcmpeqb ymm (z0), ymm (z0), v_first;
+      vpcmpeqb h0, h0, v_first;
+      vpcmpeqb ymm (z1), ymm (z1), v_first;
+      vpcmpeqb h1, h1, v_first;
+      vpcmpeqb ymm (z2), ymm (z2), v_first;
+      vpcmpeqb h2, h2, v_first;
+      vpcmpeqb ymm (z3), ymm (z3), v_first;
+      vpcmpeqb h3, h3, v_first;
+      vpor va, ymm (z0), h0;
+      vpor vb, ymm (z1), h1;
+      vpor va, va, vb;
+      vpor vb, ymm (z2), h2;
+      vpor va, va, vb;
+      vpor vb, ymm (z3), h3;
+      vpor va, va, vb;
+      lease any_m: u32 = 0;
+      vpmovmskb any_m, va;
+      if any_m != 0 {
+        lease m0: u32 = 0;
+        vpmovmskb m0, ymm (z0);
+        if m0 != 0 {
+          lease l0: u32 = 0;
+          tzcnt reg32 (l0), m0;
+          vzeroupper;
+          return i + u64(l0);
+        }
+        lease m1: u32 = 0;
+        vpmovmskb m1, h0;
+        if m1 != 0 {
+          lease l1: u32 = 0;
+          tzcnt reg32 (l1), m1;
+          vzeroupper;
+          return i + 32 + u64(l1);
+        }
+        lease m2: u32 = 0;
+        vpmovmskb m2, ymm (z1);
+        if m2 != 0 {
+          lease l2: u32 = 0;
+          tzcnt reg32 (l2), m2;
+          vzeroupper;
+          return i + 64 + u64(l2);
+        }
+        lease m3: u32 = 0;
+        vpmovmskb m3, h1;
+        if m3 != 0 {
+          lease l3: u32 = 0;
+          tzcnt reg32 (l3), m3;
+          vzeroupper;
+          return i + 96 + u64(l3);
+        }
+        lease m4: u32 = 0;
+        vpmovmskb m4, ymm (z2);
+        if m4 != 0 {
+          lease l4: u32 = 0;
+          tzcnt reg32 (l4), m4;
+          vzeroupper;
+          return i + 128 + u64(l4);
+        }
+        lease m5: u32 = 0;
+        vpmovmskb m5, h2;
+        if m5 != 0 {
+          lease l5: u32 = 0;
+          tzcnt reg32 (l5), m5;
+          vzeroupper;
+          return i + 160 + u64(l5);
+        }
+        lease m6: u32 = 0;
+        vpmovmskb m6, ymm (z3);
+        if m6 != 0 {
+          lease l6: u32 = 0;
+          tzcnt reg32 (l6), m6;
+          vzeroupper;
+          return i + 192 + u64(l6);
+        }
+        lease m7: u32 = 0;
+        vpmovmskb m7, h3;
+        if m7 != 0 {
+          lease l7: u32 = 0;
+          tzcnt reg32 (l7), m7;
+          vzeroupper;
+          return i + 224 + u64(l7);
+        }
+      }
+      i += 256;
+    }
+    loop {
+      if i >= hay.len {
+        break;
+      }
+      lease rem64: u64 = hay.len - i;
+      if rem64 < 64 {
+        break;
+      }
+      vmovdqu8 z0, [hay.ptr + i];
+      vextracti64x4 h0, z0, 1;
+      vpcmpeqb ymm (z0), ymm (z0), v_first;
+      vpcmpeqb h0, h0, v_first;
+      lease ml: u32 = 0;
+      vpmovmskb ml, ymm (z0);
+      if ml != 0 {
+        lease ll: u32 = 0;
+        tzcnt reg32 (ll), ml;
+        vzeroupper;
+        return i + u64(ll);
+      }
+      lease mh: u32 = 0;
+      vpmovmskb mh, h0;
+      if mh != 0 {
+        lease lh: u32 = 0;
+        tzcnt reg32 (lh), mh;
+        vzeroupper;
+        return i + 32 + u64(lh);
+      }
+      i += 64;
+    }
+    if i < hay.len {
+      lease rem: u64 = hay.len - i;
+      if rem < 64 {
+        lease km: mask;
+        prefix_mask km, rem;
+        vmovdqu8 z0 {km} {z}, [hay.ptr + i];
+        vextracti64x4 h0, z0, 1;
+        vpcmpeqb ymm (z0), ymm (z0), v_first;
+        vpcmpeqb h0, h0, v_first;
+        lease ml_t: u32 = 0;
+        lease mh_t: u32 = 0;
+        vpmovmskb ml_t, ymm (z0);
+        vpmovmskb mh_t, h0;
+        lease m64: u64 = (u64(ml_t) | (u64(mh_t) << 32)) & ((1 << rem) - 1);
+        if m64 != 0 {
+          lease lt: u64 = 0;
+          tzcnt lt, m64;
+          lease res: u64 = i + lt;
+          if res <= hay.len {
+            vzeroupper;
+            return res;
+          }
+        }
+      }
+    }
+    vzeroupper;
+    return hay.len;
+  }
+  lease last_b: u8 = needle[last_off];
+  lease limit: u64 = hay.len - last_off;
+  lease fc32: u32 = u32(first_b);
+  lease lc32: u32 = u32(last_b);
+  vmovd xmm (v_first), fc32;
+  vpbroadcastb v_first, xmm (v_first);
+  vmovd xmm (v_last), lc32;
+  vpbroadcastb v_last, xmm (v_last);
+  loop {
+    if i >= limit {
+      break;
+    }
+    lease rem128: u64 = limit - i;
+    if rem128 < 128 {
+      break;
+    }
+    lease e: u64 = i + last_off;
+    if hay.len - i < 128 {
+      break;
+    }
+    if hay.len - e < 128 {
+      break;
+    }
+    vmovdqu ymm (z0), [hay.ptr + i];
+    vmovdqu va, [hay.ptr + e];
+    vpcmpeqb ymm (z0), ymm (z0), v_first;
+    vpcmpeqb va, va, v_last;
+    vpand ymm (z0), ymm (z0), va;
+    vmovdqu h0, [hay.ptr + i + 32];
+    vmovdqu va, [hay.ptr + e + 32];
+    vpcmpeqb h0, h0, v_first;
+    vpcmpeqb va, va, v_last;
+    vpand h0, h0, va;
+    vmovdqu ymm (z1), [hay.ptr + i + 64];
+    vmovdqu va, [hay.ptr + e + 64];
+    vpcmpeqb ymm (z1), ymm (z1), v_first;
+    vpcmpeqb va, va, v_last;
+    vpand ymm (z1), ymm (z1), va;
+    vmovdqu h1, [hay.ptr + i + 96];
+    vmovdqu va, [hay.ptr + e + 96];
+    vpcmpeqb h1, h1, v_first;
+    vpcmpeqb va, va, v_last;
+    vpand h1, h1, va;
+    vpor va, ymm (z0), h0;
+    vpor vb, ymm (z1), h1;
+    vpor va, va, vb;
+    lease any_m: u32 = 0;
+    vpmovmskb any_m, va;
+    if any_m != 0 {
+      lease ml0: u32 = 0;
+      lease mh0: u32 = 0;
+      vpmovmskb ml0, ymm (z0);
+      vpmovmskb mh0, h0;
+      lease q0: u64 = u64(ml0) | (u64(mh0) << 32);
+      while q0 != 0 {
+        lease lane0: u64 = 0;
+        tzcnt lane0, q0;
+        q0 = q0 & (q0 - 1);
+        lease cand0: u64 = i + lane0;
+        lease ok0: u64 = 1;
+        lease k0: u64 = 1;
+        while k0 < last_off {
+          lease idx0: u64 = cand0 + k0;
+          if idx0 >= hay.len {
+            ok0 = 0;
+            break;
+          }
+          if hay[idx0] != needle[k0] {
+            ok0 = 0;
+            break;
+          }
+          k0 += 1;
+        }
+        if ok0 != 0 {
+          if cand0 <= hay.len {
+            vzeroupper;
+            return cand0;
+          }
+        }
+      }
+      lease ml1: u32 = 0;
+      lease mh1: u32 = 0;
+      vpmovmskb ml1, ymm (z1);
+      vpmovmskb mh1, h1;
+      lease q1: u64 = u64(ml1) | (u64(mh1) << 32);
+      while q1 != 0 {
+        lease lane1: u64 = 0;
+        tzcnt lane1, q1;
+        q1 = q1 & (q1 - 1);
+        lease cand1: u64 = i + 64 + lane1;
+        lease ok1: u64 = 1;
+        lease k1: u64 = 1;
+        while k1 < last_off {
+          lease idx1: u64 = cand1 + k1;
+          if idx1 >= hay.len {
+            ok1 = 0;
+            break;
+          }
+          if hay[idx1] != needle[k1] {
+            ok1 = 0;
+            break;
+          }
+          k1 += 1;
+        }
+        if ok1 != 0 {
+          if cand1 <= hay.len {
+            vzeroupper;
+            return cand1;
+          }
+        }
+      }
+    }
+    i += 128;
+  }
+  loop {
+    if i >= limit {
+      break;
+    }
+    lease rem64: u64 = limit - i;
+    if rem64 < 64 {
+      break;
+    }
+    lease e64: u64 = i + last_off;
+    if hay.len - i < 64 {
+      break;
+    }
+    if hay.len - e64 < 64 {
+      break;
+    }
+    vmovdqu8 z0, [hay.ptr + i];
+    vmovdqu8 z2, [hay.ptr + e64];
+    vextracti64x4 h0, z0, 1;
+    vextracti64x4 h2, z2, 1;
+    vpcmpeqb ymm (z0), ymm (z0), v_first;
+    vpcmpeqb ymm (z2), ymm (z2), v_last;
+    vpand ymm (z0), ymm (z0), ymm (z2);
+    vpcmpeqb h0, h0, v_first;
+    vpcmpeqb h2, h2, v_last;
+    vpand h0, h0, h2;
+    lease ml: u32 = 0;
+    lease mh: u32 = 0;
+    vpmovmskb ml, ymm (z0);
+    vpmovmskb mh, h0;
+    lease q: u64 = u64(ml) | (u64(mh) << 32);
+    while q != 0 {
+      lease lane: u64 = 0;
+      tzcnt lane, q;
+      q = q & (q - 1);
+      lease cand: u64 = i + lane;
+      lease ok: u64 = 1;
+      lease k: u64 = 1;
+      while k < last_off {
+        lease idx: u64 = cand + k;
+        if idx >= hay.len {
+          ok = 0;
+          break;
+        }
+        if hay[idx] != needle[k] {
+          ok = 0;
+          break;
+        }
+        k += 1;
+      }
+      if ok != 0 {
+        if cand <= hay.len {
+          vzeroupper;
+          return cand;
+        }
+      }
+    }
+    i += 64;
+  }
+  vzeroupper;
+  while i < limit {
+    if hay[i] == first_b {
+      lease end_i: u64 = i + last_off;
+      if hay[end_i] == last_b {
+        lease ok_s: u64 = 1;
+        lease ks: u64 = 1;
+        while ks < last_off {
+          lease idxs: u64 = i + ks;
+          if idxs >= hay.len {
+            ok_s = 0;
+            break;
+          }
+          if hay[idxs] != needle[ks] {
+            ok_s = 0;
+            break;
+          }
+          ks += 1;
+        }
+        if ok_s != 0 {
+          return i;
+        }
+      }
+    }
+    i += 1;
+  }
+  return hay.len;
+}
+
+// Count lines in `hay` containing literal `needle` (EVEX.512 ZMM loads + masked newline tail).
+export proc mw_count_matching_lines_u8_avx512(hay: slice<u8>, needle: slice<u8>) -> u64 {
+  if hay.len == 0 {
+    return 0;
+  }
+  lease count: u64 = 0;
+  lease v_nl: v256;
+  lease v_first: v256;
+  lease v_last: v256;
+  lease z0: v512;
+  lease z1: v512;
+  lease z2: v512;
+  lease z3: v512;
+  lease h0: v256;
+  lease h1: v256;
+  lease h2: v256;
+  lease h3: v256;
+  lease va: v256;
+  lease vb: v256;
+  lease nl32: u32 = 10;
+  vmovd xmm (v_nl), nl32;
+  vpbroadcastb v_nl, xmm (v_nl);
+  if needle.len == 0 {
+    lease p: u64 = 0;
+    loop {
+      if p >= hay.len {
+        break;
+      }
+      lease r256: u64 = hay.len - p;
+      if r256 < 256 {
+        break;
+      }
+      vmovdqu8 z0, [hay.ptr + p];
+      vmovdqu8 z1, [hay.ptr + p + 64];
+      vmovdqu8 z2, [hay.ptr + p + 128];
+      vmovdqu8 z3, [hay.ptr + p + 192];
+      vextracti64x4 h0, z0, 1;
+      vextracti64x4 h1, z1, 1;
+      vextracti64x4 h2, z2, 1;
+      vextracti64x4 h3, z3, 1;
+      vpcmpeqb ymm (z0), ymm (z0), v_nl;
+      vpcmpeqb h0, h0, v_nl;
+      vpcmpeqb ymm (z1), ymm (z1), v_nl;
+      vpcmpeqb h1, h1, v_nl;
+      vpcmpeqb ymm (z2), ymm (z2), v_nl;
+      vpcmpeqb h2, h2, v_nl;
+      vpcmpeqb ymm (z3), ymm (z3), v_nl;
+      vpcmpeqb h3, h3, v_nl;
+      lease m0: u32 = 0;
+      lease m1: u32 = 0;
+      lease m2: u32 = 0;
+      lease m3: u32 = 0;
+      lease m4: u32 = 0;
+      lease m5: u32 = 0;
+      lease m6: u32 = 0;
+      lease m7: u32 = 0;
+      vpmovmskb m0, ymm (z0);
+      vpmovmskb m1, h0;
+      vpmovmskb m2, ymm (z1);
+      vpmovmskb m3, h1;
+      vpmovmskb m4, ymm (z2);
+      vpmovmskb m5, h2;
+      vpmovmskb m6, ymm (z3);
+      vpmovmskb m7, h3;
+      lease q0: u64 = u64(m0) | (u64(m1) << 32);
+      lease q1: u64 = u64(m2) | (u64(m3) << 32);
+      lease q2: u64 = u64(m4) | (u64(m5) << 32);
+      lease q3: u64 = u64(m6) | (u64(m7) << 32);
+      lease c0: u64 = 0;
+      lease c1: u64 = 0;
+      lease c2: u64 = 0;
+      lease c3: u64 = 0;
+      popcnt c0, q0;
+      popcnt c1, q1;
+      popcnt c2, q2;
+      popcnt c3, q3;
+      count += c0 + c1 + c2 + c3;
+      p += 256;
+    }
+    loop {
+      if p >= hay.len {
+        break;
+      }
+      lease r64: u64 = hay.len - p;
+      if r64 < 64 {
+        break;
+      }
+      vmovdqu8 z0, [hay.ptr + p];
+      vextracti64x4 h0, z0, 1;
+      vpcmpeqb ymm (z0), ymm (z0), v_nl;
+      vpcmpeqb h0, h0, v_nl;
+      lease ml: u32 = 0;
+      lease mh: u32 = 0;
+      vpmovmskb ml, ymm (z0);
+      vpmovmskb mh, h0;
+      lease q: u64 = u64(ml) | (u64(mh) << 32);
+      lease c: u64 = 0;
+      popcnt c, q;
+      count += c;
+      p += 64;
+    }
+    if p < hay.len {
+      lease rem: u64 = hay.len - p;
+      if rem < 64 {
+        lease km: mask;
+        prefix_mask km, rem;
+        vmovdqu8 z0 {km} {z}, [hay.ptr + p];
+        vextracti64x4 h0, z0, 1;
+        vpcmpeqb ymm (z0), ymm (z0), v_nl;
+        vpcmpeqb h0, h0, v_nl;
+        lease ml_t: u32 = 0;
+        lease mh_t: u32 = 0;
+        vpmovmskb ml_t, ymm (z0);
+        vpmovmskb mh_t, h0;
+        lease q_t: u64 = (u64(ml_t) | (u64(mh_t) << 32)) & ((1 << rem) - 1);
+        lease c_t: u64 = 0;
+        popcnt c_t, q_t;
+        count += c_t;
+      }
+    }
+    vzeroupper;
+    lease last_i: u64 = hay.len - 1;
+    if hay[last_i] != 10 {
+      count += 1;
+    }
+    return count;
+  }
+  if needle.len > hay.len {
+    vzeroupper;
+    return 0;
+  }
+  lease z_idx: u64 = 0;
+  lease first_b: u8 = needle[z_idx];
+  lease last_off: u64 = needle.len - 1;
+  lease last_b: u8 = needle[last_off];
+  lease limit: u64 = hay.len - last_off;
+  lease fc32: u32 = u32(first_b);
+  lease lc32: u32 = u32(last_b);
+  vmovd xmm (v_first), fc32;
+  vpbroadcastb v_first, xmm (v_first);
+  vmovd xmm (v_last), lc32;
+  vpbroadcastb v_last, xmm (v_last);
+  lease cur: u64 = 0;
+  while cur < limit {
+    lease hit: u64 = hay.len;
+    lease i: u64 = cur;
+    if last_off == 0 {
+      loop {
+        if i >= hay.len {
+          break;
+        }
+        lease rem256: u64 = hay.len - i;
+        if rem256 < 256 {
+          break;
+        }
+        vmovdqu8 z0, [hay.ptr + i];
+        vmovdqu8 z1, [hay.ptr + i + 64];
+        vmovdqu8 z2, [hay.ptr + i + 128];
+        vmovdqu8 z3, [hay.ptr + i + 192];
+        vextracti64x4 h0, z0, 1;
+        vextracti64x4 h1, z1, 1;
+        vextracti64x4 h2, z2, 1;
+        vextracti64x4 h3, z3, 1;
+        vpcmpeqb ymm (z0), ymm (z0), v_first;
+        vpcmpeqb h0, h0, v_first;
+        vpcmpeqb ymm (z1), ymm (z1), v_first;
+        vpcmpeqb h1, h1, v_first;
+        vpcmpeqb ymm (z2), ymm (z2), v_first;
+        vpcmpeqb h2, h2, v_first;
+        vpcmpeqb ymm (z3), ymm (z3), v_first;
+        vpcmpeqb h3, h3, v_first;
+        vpor va, ymm (z0), h0;
+        vpor vb, ymm (z1), h1;
+        vpor va, va, vb;
+        vpor vb, ymm (z2), h2;
+        vpor va, va, vb;
+        vpor vb, ymm (z3), h3;
+        vpor va, va, vb;
+        lease any_m: u32 = 0;
+        vpmovmskb any_m, va;
+        if any_m != 0 {
+          lease m0: u32 = 0;
+          vpmovmskb m0, ymm (z0);
+          if m0 != 0 {
+            lease l0: u32 = 0;
+            tzcnt reg32 (l0), m0;
+            hit = i + u64(l0);
+            break;
+          }
+          lease m1: u32 = 0;
+          vpmovmskb m1, h0;
+          if m1 != 0 {
+            lease l1: u32 = 0;
+            tzcnt reg32 (l1), m1;
+            hit = i + 32 + u64(l1);
+            break;
+          }
+          lease m2: u32 = 0;
+          vpmovmskb m2, ymm (z1);
+          if m2 != 0 {
+            lease l2: u32 = 0;
+            tzcnt reg32 (l2), m2;
+            hit = i + 64 + u64(l2);
+            break;
+          }
+          lease m3: u32 = 0;
+          vpmovmskb m3, h1;
+          if m3 != 0 {
+            lease l3: u32 = 0;
+            tzcnt reg32 (l3), m3;
+            hit = i + 96 + u64(l3);
+            break;
+          }
+          lease m4: u32 = 0;
+          vpmovmskb m4, ymm (z2);
+          if m4 != 0 {
+            lease l4: u32 = 0;
+            tzcnt reg32 (l4), m4;
+            hit = i + 128 + u64(l4);
+            break;
+          }
+          lease m5: u32 = 0;
+          vpmovmskb m5, h2;
+          if m5 != 0 {
+            lease l5: u32 = 0;
+            tzcnt reg32 (l5), m5;
+            hit = i + 160 + u64(l5);
+            break;
+          }
+          lease m6: u32 = 0;
+          vpmovmskb m6, ymm (z3);
+          if m6 != 0 {
+            lease l6: u32 = 0;
+            tzcnt reg32 (l6), m6;
+            hit = i + 192 + u64(l6);
+            break;
+          }
+          lease m7: u32 = 0;
+          vpmovmskb m7, h3;
+          if m7 != 0 {
+            lease l7: u32 = 0;
+            tzcnt reg32 (l7), m7;
+            hit = i + 224 + u64(l7);
+            break;
+          }
+        }
+        i += 256;
+      }
+      if hit == hay.len {
+        loop {
+          if i >= hay.len {
+            break;
+          }
+          lease rem64: u64 = hay.len - i;
+          if rem64 < 64 {
+            break;
+          }
+          vmovdqu8 z0, [hay.ptr + i];
+          vextracti64x4 h0, z0, 1;
+          vpcmpeqb ymm (z0), ymm (z0), v_first;
+          vpcmpeqb h0, h0, v_first;
+          lease ml: u32 = 0;
+          vpmovmskb ml, ymm (z0);
+          if ml != 0 {
+            lease ll: u32 = 0;
+            tzcnt reg32 (ll), ml;
+            hit = i + u64(ll);
+            break;
+          }
+          lease mh: u32 = 0;
+          vpmovmskb mh, h0;
+          if mh != 0 {
+            lease lh: u32 = 0;
+            tzcnt reg32 (lh), mh;
+            hit = i + 32 + u64(lh);
+            break;
+          }
+          i += 64;
+        }
+      }
+      if hit == hay.len {
+        while i < hay.len {
+          if hay[i] == first_b {
+            hit = i;
+            break;
+          }
+          i += 1;
+        }
+      }
+    } else {
+      loop {
+        if i >= limit {
+          break;
+        }
+        lease rem128: u64 = limit - i;
+        if rem128 < 128 {
+          break;
+        }
+        lease e: u64 = i + last_off;
+        if hay.len - i < 128 {
+          break;
+        }
+        if hay.len - e < 128 {
+          break;
+        }
+        vmovdqu ymm (z0), [hay.ptr + i];
+        vmovdqu va, [hay.ptr + e];
+        vpcmpeqb ymm (z0), ymm (z0), v_first;
+        vpcmpeqb va, va, v_last;
+        vpand ymm (z0), ymm (z0), va;
+        vmovdqu h0, [hay.ptr + i + 32];
+        vmovdqu va, [hay.ptr + e + 32];
+        vpcmpeqb h0, h0, v_first;
+        vpcmpeqb va, va, v_last;
+        vpand h0, h0, va;
+        vmovdqu ymm (z1), [hay.ptr + i + 64];
+        vmovdqu va, [hay.ptr + e + 64];
+        vpcmpeqb ymm (z1), ymm (z1), v_first;
+        vpcmpeqb va, va, v_last;
+        vpand ymm (z1), ymm (z1), va;
+        vmovdqu h1, [hay.ptr + i + 96];
+        vmovdqu va, [hay.ptr + e + 96];
+        vpcmpeqb h1, h1, v_first;
+        vpcmpeqb va, va, v_last;
+        vpand h1, h1, va;
+        vpor va, ymm (z0), h0;
+        vpor vb, ymm (z1), h1;
+        vpor va, va, vb;
+        lease any_m: u32 = 0;
+        vpmovmskb any_m, va;
+        if any_m != 0 {
+          lease ml0: u32 = 0;
+          lease mh0: u32 = 0;
+          vpmovmskb ml0, ymm (z0);
+          vpmovmskb mh0, h0;
+          lease q0: u64 = u64(ml0) | (u64(mh0) << 32);
+          while q0 != 0 {
+            lease lane0: u64 = 0;
+            tzcnt lane0, q0;
+            q0 = q0 & (q0 - 1);
+            lease cand0: u64 = i + lane0;
+            lease ok0: u64 = 1;
+            lease k0: u64 = 1;
+            while k0 < last_off {
+              lease idx0: u64 = cand0 + k0;
+              if idx0 >= hay.len {
+                ok0 = 0;
+                break;
+              }
+              if hay[idx0] != needle[k0] {
+                ok0 = 0;
+                break;
+              }
+              k0 += 1;
+            }
+            if ok0 != 0 {
+              hit = cand0;
+              break;
+            }
+          }
+          if hit != hay.len {
+            break;
+          }
+          lease ml1: u32 = 0;
+          lease mh1: u32 = 0;
+          vpmovmskb ml1, ymm (z1);
+          vpmovmskb mh1, h1;
+          lease q1: u64 = u64(ml1) | (u64(mh1) << 32);
+          while q1 != 0 {
+            lease lane1: u64 = 0;
+            tzcnt lane1, q1;
+            q1 = q1 & (q1 - 1);
+            lease cand1: u64 = i + 64 + lane1;
+            lease ok1: u64 = 1;
+            lease k1: u64 = 1;
+            while k1 < last_off {
+              lease idx1: u64 = cand1 + k1;
+              if idx1 >= hay.len {
+                ok1 = 0;
+                break;
+              }
+              if hay[idx1] != needle[k1] {
+                ok1 = 0;
+                break;
+              }
+              k1 += 1;
+            }
+            if ok1 != 0 {
+              hit = cand1;
+              break;
+            }
+          }
+          if hit != hay.len {
+            break;
+          }
+        }
+        i += 128;
+      }
+      if hit == hay.len {
+        loop {
+          if i >= limit {
+            break;
+          }
+          lease rem64: u64 = limit - i;
+          if rem64 < 64 {
+            break;
+          }
+          lease e64: u64 = i + last_off;
+          if hay.len - i < 64 {
+            break;
+          }
+          if hay.len - e64 < 64 {
+            break;
+          }
+          vmovdqu8 z0, [hay.ptr + i];
+          vmovdqu8 z2, [hay.ptr + e64];
+          vextracti64x4 h0, z0, 1;
+          vextracti64x4 h2, z2, 1;
+          vpcmpeqb ymm (z0), ymm (z0), v_first;
+          vpcmpeqb ymm (z2), ymm (z2), v_last;
+          vpand ymm (z0), ymm (z0), ymm (z2);
+          vpcmpeqb h0, h0, v_first;
+          vpcmpeqb h2, h2, v_last;
+          vpand h0, h0, h2;
+          lease ml: u32 = 0;
+          lease mh: u32 = 0;
+          vpmovmskb ml, ymm (z0);
+          vpmovmskb mh, h0;
+          lease q: u64 = u64(ml) | (u64(mh) << 32);
+          while q != 0 {
+            lease lane: u64 = 0;
+            tzcnt lane, q;
+            q = q & (q - 1);
+            lease cand: u64 = i + lane;
+            lease ok: u64 = 1;
+            lease k: u64 = 1;
+            while k < last_off {
+              lease idx: u64 = cand + k;
+              if idx >= hay.len {
+                ok = 0;
+                break;
+              }
+              if hay[idx] != needle[k] {
+                ok = 0;
+                break;
+              }
+              k += 1;
+            }
+            if ok != 0 {
+              hit = cand;
+              break;
+            }
+          }
+          if hit != hay.len {
+            break;
+          }
+          i += 64;
+        }
+      }
+      if hit == hay.len {
+        while i < limit {
+          if hay[i] == first_b {
+            lease end_i: u64 = i + last_off;
+            if hay[end_i] == last_b {
+              lease ok_s: u64 = 1;
+              lease ks: u64 = 1;
+              while ks < last_off {
+                lease idxs: u64 = i + ks;
+                if idxs >= hay.len {
+                  ok_s = 0;
+                  break;
+                }
+                if hay[idxs] != needle[ks] {
+                  ok_s = 0;
+                  break;
+                }
+                ks += 1;
+              }
+              if ok_s != 0 {
+                hit = i;
+                break;
+              }
+            }
+          }
+          i += 1;
+        }
+      }
+    }
+    if hit >= hay.len {
+      break;
+    }
+    count += 1;
+    lease nl_i: u64 = hit;
+    lease nl_found: u64 = hay.len;
+    loop {
+      if nl_i >= hay.len {
+        break;
+      }
+      lease rem_nl: u64 = hay.len - nl_i;
+      if rem_nl < 64 {
+        break;
+      }
+      vmovdqu8 z0, [hay.ptr + nl_i];
+      vextracti64x4 h0, z0, 1;
+      vpcmpeqb ymm (z0), ymm (z0), v_nl;
+      vpcmpeqb h0, h0, v_nl;
+      lease mnl_l: u32 = 0;
+      vpmovmskb mnl_l, ymm (z0);
+      if mnl_l != 0 {
+        lease lnl_l: u32 = 0;
+        tzcnt reg32 (lnl_l), mnl_l;
+        nl_found = nl_i + u64(lnl_l);
+        break;
+      }
+      lease mnl_h: u32 = 0;
+      vpmovmskb mnl_h, h0;
+      if mnl_h != 0 {
+        lease lnl_h: u32 = 0;
+        tzcnt reg32 (lnl_h), mnl_h;
+        nl_found = nl_i + 32 + u64(lnl_h);
+        break;
+      }
+      nl_i += 64;
+    }
+    if nl_found == hay.len {
+      while nl_i < hay.len {
+        if hay[nl_i] == 10 {
+          nl_found = nl_i;
+          break;
+        }
+        nl_i += 1;
+      }
+    }
+    if nl_found >= hay.len {
+      break;
+    }
+    cur = nl_found + 1;
+  }
+  vzeroupper;
+  return count;
+}

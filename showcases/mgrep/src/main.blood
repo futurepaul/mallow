@@ -1,47 +1,87 @@
 namespace mgrep
 
+/// Requested execution tier for `mgrep`.
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    Auto
+    Gpu
+    Avx512
+    Avx2
+    Base
+    Scalar
+}
+
 /// Parsed CLI options for `mgrep`.
 pub struct Options {
     pub count_only: bool
     pub line_numbers: bool
-    pub scalar: bool
-    pub show_help: bool
+    pub tier: Tier
+    pub show_tier: bool
     pub pattern: str
+    pub patterns: Vec<str>
     pub targets: Vec<str>
 }
 
 pub enum ParseResult {
     Ok(Options)
+    ShowTierOnly(Tier)
     Help
     Err(str)
 }
 
 pub fn usage() -> str {
     """
-    mgrep — literal search powered by Mallow Lean-verified AVX2 kernels
+    mgrep — zero-SIGILL multi-tier literal search powered by Mallow Lean-verified kernels
 
     Usage:
-      mgrep [-c] [-n] [--scalar] <pattern> <file-or-dir...>
+      mgrep [-c] [-n] [--tier auto|gpu|avx512|avx2|base|scalar] [--show-tier] <pattern> <file-or-dir...>
+      mgrep -c [--tier auto|gpu|avx512|avx2|base|scalar] -e <pat1> [-e <pat2>...] <file-or-dir...>
+      mgrep [--tier <tier>] --show-tier
 
     Options:
       -c, --count        Print only a count of matching lines per file
       -n, --line-number  Prefix each matching line with its 1-based line number
-      --scalar           Use pure-Blood scalar layer (mallow_search.Search.Scalar)
-                         instead of Mallow AVX2 (mallow_search.Search.Live)
+      -e <pattern>       Add a literal pattern (repeatable in -c mode; uses resident GPU VRAM on --tier gpu)
+      --tier <tier>      Execution tier: auto (default), gpu, avx512, avx2, base, scalar
+      --scalar           Alias for --tier scalar (pure Blood, zero FFI)
+      --show-tier        Print the active resolved execution tier
       -h, --help         Show this help text
     """
+}
+
+priv fn parse_tier_str(s: str) -> Option<Tier> {
+    if s == "auto" {
+        .Some(.Auto)
+    } else if s == "gpu" {
+        .Some(.Gpu)
+    } else if s == "avx512" {
+        .Some(.Avx512)
+    } else if s == "avx2" {
+        .Some(.Avx2)
+    } else if s == "base" {
+        .Some(.Base)
+    } else if s == "scalar" {
+        .Some(.Scalar)
+    } else {
+        .None
+    }
 }
 
 pub fn parse_args(args: Vec<str>) -> ParseResult {
     let count_only = false
     let line_numbers = false
-    let scalar = false
+    let tier = Tier.Auto
+    let show_tier = false
     let after_dd = false
+    let patterns: Vec<str> = []
     let positional: Vec<str> = []
 
-    for a in args {
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx]
         if !after_dd && a == "--" {
             after_dd = true
+            idx += 1
             continue
         }
         if !after_dd && a.starts_with("-") && a.len() > 1 {
@@ -52,7 +92,33 @@ pub fn parse_args(args: Vec<str>) -> ParseResult {
             } else if a == "-n" || a == "--line-number" {
                 line_numbers = true
             } else if a == "--scalar" {
-                scalar = true
+                tier = .Scalar
+            } else if a == "--show-tier" {
+                show_tier = true
+            } else if a == "--tier" {
+                idx += 1
+                if idx >= args.len() {
+                    return .Err("option '--tier' requires a value (auto|gpu|avx512|avx2|base|scalar)")
+                }
+                if parse_tier_str(args[idx]) is .Some(t) {
+                    tier = t
+                } else {
+                    return .Err("unknown tier '${args[idx]}' (expected auto|gpu|avx512|avx2|base|scalar)")
+                }
+            } else if a.starts_with("--tier=") {
+                let val_v: view str = a[7..]
+                let val = val_v.to_owned()
+                if parse_tier_str(val) is .Some(t) {
+                    tier = t
+                } else {
+                    return .Err("unknown tier '$val' (expected auto|gpu|avx512|avx2|base|scalar)")
+                }
+            } else if a == "-e" {
+                idx += 1
+                if idx >= args.len() {
+                    return .Err("option '-e' requires a pattern argument")
+                }
+                patterns.push(args[idx].clone())
             } else if a == "-cn" || a == "-nc" {
                 count_only = true
                 line_numbers = true
@@ -62,24 +128,44 @@ pub fn parse_args(args: Vec<str>) -> ParseResult {
         } else {
             positional.push(a.clone())
         }
+        idx += 1
     }
 
-    if positional.len() < 2 {
-        return .Err("expected <pattern> and at least one <file-or-dir>")
+    if show_tier && positional.is_empty() && patterns.is_empty() {
+        return .ShowTierOnly(tier)
     }
 
-    let pattern = positional[0].clone()
     let targets: Vec<str> = []
-    for i in 1..positional.len() {
-        targets.push(positional[i].clone())
+    let pattern = ""
+    if patterns.is_empty() {
+        if positional.len() < 2 {
+            return .Err("expected <pattern> and at least one <file-or-dir>")
+        }
+        pattern = positional[0].clone()
+        patterns.push(pattern.clone())
+        for i in 1..positional.len() {
+            targets.push(positional[i].clone())
+        }
+    } else {
+        if positional.is_empty() {
+            return .Err("expected at least one <file-or-dir>")
+        }
+        if patterns.len() > 1 && !count_only {
+            return .Err("multiple -e patterns require -c/--count")
+        }
+        pattern = patterns[0].clone()
+        for i in 0..positional.len() {
+            targets.push(positional[i].clone())
+        }
     }
 
     .Ok(Options {
         count_only,
         line_numbers,
-        scalar,
-        show_help: false,
+        tier,
+        show_tier,
         pattern,
+        patterns,
         targets,
     })
 }
@@ -112,7 +198,6 @@ pub fn search_lines_chunk(
         return (0, start_line_no)
     }
 
-    // Empty pattern matches every line (matching `rg -F ""`).
     if pattern.len() == 0 {
         let cur: u64 = 0
         let line_no = start_line_no
@@ -122,14 +207,14 @@ pub fn search_lines_chunk(
             let line_end = cur + nl_rel
             if fmt.show_filename {
                 out.push_str(file_label)
-                out.push_byte(58u8) // ':'
+                out.push_byte(58u8)
             }
             if fmt.show_line_numbers {
                 out.push_u64(line_no)
-                out.push_byte(58u8) // ':'
+                out.push_byte(58u8)
             }
             out.push_bytes(data[cur..line_end])
-            out.push_byte(10u8) // '\n'
+            out.push_byte(10u8)
             matches += 1
             line_no += 1
             if line_end >= n {
@@ -159,13 +244,11 @@ pub fn search_lines_chunk(
         }
         let hit = cur + rel
 
-        // Scan backward within [cur..hit] to find start of the matching line.
         let line_start = hit
         while line_start > cur && data[line_start - 1] != 10u8 {
             line_start -= 1
         }
 
-        // Advance forward with SIMD memchr to find end of the matching line.
         let nl_rel = mallow_search.Search.mw_memchr_u8(data[hit..n], 10u8)
         let line_end = hit + nl_rel
 
@@ -178,14 +261,14 @@ pub fn search_lines_chunk(
 
         if fmt.show_filename {
             out.push_str(file_label)
-            out.push_byte(58u8) // ':'
+            out.push_byte(58u8)
         }
         if fmt.show_line_numbers {
             out.push_u64(line_no)
-            out.push_byte(58u8) // ':'
+            out.push_byte(58u8)
         }
         out.push_bytes(data[line_start..line_end])
-        out.push_byte(10u8) // '\n'
+        out.push_byte(10u8)
         matches += 1
 
         if line_end >= n {
@@ -267,8 +350,7 @@ priv fn last_newline(data: [u8]) -> Option<u64> {
     .None
 }
 
-/// Stream-search a single file using a fixed L2-resident buffer (256 KiB),
-/// avoiding multi-MB heap allocations and anonymous page-fault overhead.
+/// Stream-search a single file using a fixed L2-resident buffer (256 KiB).
 priv fn search_file_streaming(
     path: str,
     opts: Options,
@@ -346,7 +428,60 @@ priv fn search_file_streaming(
     file_matches
 }
 
+/// Whole-file count search used for `--tier gpu` and multi-pattern `-e` queries.
+/// For `--tier gpu`, uploads the file once into resident RTX VRAM (`mw_gpu_haystack_open`)
+/// and executes all `-e` pattern queries directly on resident VRAM!
+priv fn search_file_whole_count(
+    path: str,
+    opts: Options,
+    fmt: LineFormat,
+    mut out: std.bytes.Bytes,
+    mut had_err: bool
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, mallow_search.Search } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("mgrep: cannot read '$path': $kind")
+            had_err = true
+            return 0
+        }
+    }
+    if opts.patterns.len() == 1 {
+        let cnt = count_matching_lines(data, opts.pattern)
+        if cnt > 0 {
+            if fmt.show_filename {
+                out.push_str(path)
+                out.push_byte(58u8)
+            }
+            out.push_u64(cnt)
+            out.push_byte(10u8)
+        }
+        return cnt
+    }
+
+    // Multi-pattern `-e` mode: resident GPU VRAM when on Search.Gpu, else active Search layer.
+    let counts = mallow_search.Search.mw_count_matching_lines_batch(data, opts.patterns)
+    let total_hits: u64 = 0
+    for i in 0..counts.len() {
+        let cnt = counts[i]
+        total_hits += cnt
+        if fmt.show_filename {
+            out.push_str(path)
+            out.push_byte(58u8)
+        }
+        out.push_str(opts.patterns[i])
+        out.push_byte(58u8)
+        out.push_u64(cnt)
+        out.push_byte(10u8)
+    }
+    total_hits
+}
+
 priv fn run_search(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, mallow_search.Search } {
+    if opts.show_tier {
+        let active = mallow_search.tier_name(mallow_search.Search.active_tier())
+        std.sys.Stdio.eprintln("mgrep: active tier = $active")
+    }
+
     let files: Vec<str> = []
     let any_dir = false
     let had_err = false
@@ -357,15 +492,27 @@ priv fn run_search(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, mallo
         show_line_numbers: opts.line_numbers,
     }
     let total_matches: u64 = 0
-    // 256 KiB streaming buffer stays hot in L2 cache across chunks and files.
-    let read_buf = std.bytes.Bytes.with_capacity(262144)
     let out = std.bytes.Bytes.with_capacity(65536)
 
-    for path in files {
-        total_matches += search_file_streaming(path, opts, fmt, mut read_buf, mut out, mut had_err)
-        if out.len() >= 65536 {
-            if !flush_out(mut out) {
-                return 2
+    let whole_file_count = opts.count_only && ((opts.tier is .Gpu) || opts.patterns.len() > 1)
+    if whole_file_count {
+        for path in files {
+            total_matches += search_file_whole_count(path, opts, fmt, mut out, mut had_err)
+            if out.len() >= 65536 {
+                if !flush_out(mut out) {
+                    return 2
+                }
+            }
+        }
+    } else {
+        // 256 KiB streaming buffer stays hot in L2 cache across chunks and files.
+        let read_buf = std.bytes.Bytes.with_capacity(262144)
+        for path in files {
+            total_matches += search_file_streaming(path, opts, fmt, mut read_buf, mut out, mut had_err)
+            if out.len() >= 65536 {
+                if !flush_out(mut out) {
+                    return 2
+                }
             }
         }
     }
@@ -392,20 +539,35 @@ pub fn main() -> u8 {
                 }
                 0
             }
+            .ShowTierOnly(t) => {
+                let tier_id = match t {
+                    .Auto => provide { mallow_search.Search.Auto } { mallow_search.Search.active_tier() }
+                    .Gpu => provide { mallow_search.Search.Gpu } { mallow_search.Search.active_tier() }
+                    .Avx512 => provide { mallow_search.Search.Avx512 } { mallow_search.Search.active_tier() }
+                    .Avx2 => provide { mallow_search.Search.Avx2 } { mallow_search.Search.active_tier() }
+                    .Base => provide { mallow_search.Search.Base } { mallow_search.Search.active_tier() }
+                    .Scalar => provide { mallow_search.Search.Scalar } { mallow_search.Search.active_tier() }
+                }
+                let name = mallow_search.tier_name(tier_id)
+                std.sys.Stdio.write_out("$name\n") catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("mgrep: stdout write failed: $kind")
+                        return 2
+                    }
+                }
+                0
+            }
             .Err(msg) => {
                 std.sys.Stdio.eprintln("mgrep: $msg\n\n${usage()}")
                 2
             }
-            .Ok(opts) => {
-                if opts.scalar {
-                    provide { mallow_search.Search.Scalar } {
-                        run_search(opts)
-                    }
-                } else {
-                    provide { mallow_search.Search.Live } {
-                        run_search(opts)
-                    }
-                }
+            .Ok(opts) => match opts.tier {
+                .Auto => provide { mallow_search.Search.Auto } { run_search(opts) }
+                .Gpu => provide { mallow_search.Search.Gpu } { run_search(opts) }
+                .Avx512 => provide { mallow_search.Search.Avx512 } { run_search(opts) }
+                .Avx2 => provide { mallow_search.Search.Avx2 } { run_search(opts) }
+                .Base => provide { mallow_search.Search.Base } { run_search(opts) }
+                .Scalar => provide { mallow_search.Search.Scalar } { run_search(opts) }
             }
         }
     }

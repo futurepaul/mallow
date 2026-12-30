@@ -197,12 +197,12 @@ pub fn build_entry_inv(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Bloc
             .Index { repr, pool_layout } => {
                 caps.insert(vid, .Int)
                 pool_tags.insert(vid, .Pool(pool_layout.clone()))
-                apply_param_prim_bounds(mut dbm, mut tnums, vid, repr)
+                apply_param_prim_bounds(mut dbm, mut tnums, pr.target, vid, repr)
             }
             .Prim(pt) | .Enum { repr: pt, .. } => {
                 caps.insert(vid, .Int)
                 pool_tags.insert(vid, .Untagged)
-                apply_param_prim_bounds(mut dbm, mut tnums, vid, pt)
+                apply_param_prim_bounds(mut dbm, mut tnums, pr.target, vid, pt)
             }
             .Layout(_) | .Array { .. } => {
                 caps.insert(vid, .Int)
@@ -2766,10 +2766,13 @@ priv fn apply_load_bounds(mut st: BlockInv, d: u32, ty: mallow.ir.IrType) {
     }
 }
 
-/// ABI parameter entry bounds: NEVER assume narrow 8/16-bit (`u8`/`i8`/`u16`/`i16`/`bool`)
-/// register parameters have zero-extended/sign-extended upper bits under SysV64/AAPCS64 C ABI!
-priv fn apply_param_prim_bounds(mut dbm: Dbm, mut tnums: Map<u32, Tnum>, v: u32, pt: mallow.syntax.PrimType) {
-    if pt is .U32 | .U64 | .I32 { apply_prim_bounds(mut dbm, mut tnums, v, pt) }
+// The x86 prologue and caller-stack loads explicitly normalize narrow
+// integers. Other ABIs may still supply arbitrary upper register bits.
+priv fn apply_param_prim_bounds(mut dbm: Dbm, mut tnums: Map<u32, Tnum>,
+    target: mallow.syntax.TargetArch, v: u32, pt: mallow.syntax.PrimType) {
+    if pt is .U32 | .U64 | .I32 || (target is .X86_64 && pt is .U8 | .I8 | .U16 | .I16) {
+        apply_prim_bounds(mut dbm, mut tnums, v, pt)
+    }
 }
 
 /// Canonical 32/64-bit register bounds for ALU/compute results (never narrow 8/16-bit!).

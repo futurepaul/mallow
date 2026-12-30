@@ -3,25 +3,10 @@ namespace mallow.emit
 priv fn compile_verify_lower_r10(
     src: str
 ) -> (mallow.ir.IrModule, X86Module) fails { X86LowerError } {
-    lower_r10_with_bounds_check(src, "", "")?
-}
-
-// Keep the exact ABI/cast regressions live at the emitter boundary even
-// when the verifier cannot establish a particular array bound.
-priv fn lower_r10_with_bounds_check(
-    src: str, rejected_proc: str, expected: str
-) -> (mallow.ir.IrModule, X86Module) fails { X86LowerError } {
     let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
     assert comp.diags.is_empty()
     let vrep = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
-    if expected.is_empty() {
-        assert vrep.diags.is_empty()
-    } else {
-        assert vrep.diags.len() == 1
-        assert vrep.procs.any { pr => pr.name == rejected_proc && pr.diags.len() == 1 }
-        assert vrep.diags[0].code == "E0341"
-        assert vrep.diags[0].message.contains(expected)
-    }
+    assert vrep.diags.is_empty()
     let cg = mallow.verify.analyze_callgraph(comp.ir, 0)
     let xm = lower_to_x86(comp.ir, cg)?
     (comp.ir, xm)
@@ -170,7 +155,7 @@ test "Round 10 P0-2: narrow ABI register and stack arg normalization defeats dir
               return s;
             }
             """
-        let built = lower_r10_with_bounds_check(src, "reg_u8_idx", "cannot prove layout array index")?
+        let built = compile_verify_lower_r10(src)?
         let gas = emit_gas(built.1)
         assert gas.contains("dword ptr [rsp + ")
         assert gas.contains("movzx ")

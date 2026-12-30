@@ -374,3 +374,35 @@ test "lint W0603 distinguishes real HTTP dispatch from byte lengths" {
         }
     }
 }
+
+test "lint W0608 reports actual imported global copies and resolves imported layouts and enums" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_lint_import_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let lib = """
+            target x86_64;
+            global state:[u8;4];
+            rodata lut:[u8;2] = [1,2];
+            layout L { value:u64 }
+            enum E:u8 { A, B }
+            """
+        let entry = """
+            target x86_64;
+            import "types.mlw";
+            proc read_state(p:ptr<L>, e:E)->u64 { return p.value + state[0]; }
+            """
+        std.sys.write_text("$dir/types.mlw", lib)?
+        std.sys.write_text("$dir/main.mlw", entry)?
+        let r = lint_file("$dir/main.mlw", true)
+        assert r.errors == 0 && r.warnings == 1 && r.findings[0].span_line == 2
+        assert has_lint(r, "W0608", "state", "not shared across objects", "Pass shared state")
+        assert !r.failed(false) && r.failed(true)
+        assert lint_file("$dir/types.mlw", true).warnings == 0
+        let ws = check_workspace_sources([
+            WorkspaceSource { path: "main.mlw", src: entry },
+            WorkspaceSource { path: "types.mlw", src: lib }
+        ], .None)
+        assert ws.diags.is_empty() && ws.cert_messages.any { m => m.contains("warning[W0608] state") }
+    }
+}

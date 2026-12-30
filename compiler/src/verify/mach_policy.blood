@@ -37,6 +37,7 @@ priv struct PolicyGlobal {
 }
 
 priv struct PublicPolicy {
+    definitions: Set<str> = Set.new()
     exports: Vec<ExportPolicy> = []
     imports: Vec<(str, bool)> = []
     globals: Vec<PolicyGlobal> = []
@@ -88,15 +89,17 @@ priv fn export_policy(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Optio
     .Some(ExportPolicy { name: pr.name.clone(), io: pr.kind is .Io, regs, slots, transfers })
 }
 
-priv fn add_policy_module(mut policy: PublicPolicy, ir: mallow.ir.IrModule, base: u32, local_prefix: str = "") -> bool {
+priv fn add_policy_module(mut policy: PublicPolicy, ir: mallow.ir.IrModule, base: u32, local_prefix: str = "", root: bool = true) -> bool {
     // Replay source ownership independently of the machine certificate.
     let retained: Map<str, Vec<u32>> = Map.new()
-    if ir.procs.any({ pr => pr.is_export && pr.kind is .Io }) {
+    if root && ir.procs.any({ pr => pr.is_export && pr.kind is .Io }) {
         let report = verify_bodies(ir, VerifyConfig.default(), Map.new())
         for rep in report.procs { retained.insert(rep.name.clone(), rep.io_submitted_globals.clone()) }
     }
     for pr in ir.procs {
         if pr.is_export && !(pr.kind is .Unsafe | .Gpu) && !pr.has_unsafe_block {
+            let _ = policy.definitions.insert(pr.name.clone())
+            if !root { continue }
             let .Some(x) = export_policy(ir.index, pr) else { return false }
             if retained.get_view(pr.name) is .Some(ids) {
                 for g in ir.index.globals {
@@ -170,7 +173,7 @@ priv fn encode_policy(p: PublicPolicy) -> Vec<u8> {
     }
     // A linked definition must remain a body, even when another source
     // module in this proof also declared it as an extern.
-    let imports = p.imports.filter { imp => !p.exports.any({ x => x.name == imp.0 }) }
+    let imports = p.imports.filter { imp => !p.definitions.contains(imp.0) }
     out.push_u32_le(imports.len().to_u32())
     for imp in imports { policy_symbol(mut out, imp.0, imp.1) }
     out.push_u32_le(p.globals.len().to_u32())
@@ -241,7 +244,7 @@ priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>) -
     let next = base
     for j in 0..parts.len() {
         let i = parts[j]
-        if !add_policy_module(mut policy, modules[i].ir, next, if parts.len() > 1 { "m$j." } else { "" }) { return ([], base) }
+        if !add_policy_module(mut policy, modules[i].ir, next, if parts.len() > 1 { "m$j." } else { "" }, j == 0) { return ([], base) }
         next += modules[i].ir.index.globals.len().to_u32()
     }
     (encode_policy(policy), base)

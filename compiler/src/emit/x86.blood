@@ -591,6 +591,12 @@ priv fn x86_fold_integer(
     .Some(mallow.ir.eval_const_cast(raw, .Prim(.U64), ty).to_i64())
 }
 
+// Use the same allocator as emission, without recursively verifying assertions.
+pub fn x86_frame_depth(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>) -> Option<u32> {
+    let lowered: Option<X86Proc> = try lower_proc_x86(idx, pr, 0, 0, 0, elided)
+    if lowered is .Some(x) { .Some(x.real_sp_depth) } else { .None }
+}
+
 priv fn lower_proc_x86(
     idx: mallow.ir.ModuleIndex,
     pr: mallow.ir.IrProc,
@@ -1564,9 +1570,10 @@ priv fn lower_proc_x86(
             homes[vi] = HomePair { primary: h0, aux: h1 }
             pre_placed[vi] = true
         } else if eh.primary is .CallerStack(coff, cnorm) {
-            // Normalize stack bools once on entry, while r11 is free. A later
-            // reload may itself need r11 for an address or another operand.
-            if cnorm is .Bool {
+            // Normalize bools while r11 is free. Keep a single home for
+            // 32-bit indices across comparisons and accesses: Lean assigns
+            // a fresh value ID to each truncating load or sign extension.
+            if cnorm is .Bool | .ZextU32 | .SextI32 {
                 allocable[vi] = true
             } else if !has_raw_asm && use_weight[vi] >= 10 {
                 allocable[vi] = true

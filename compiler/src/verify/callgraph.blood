@@ -174,6 +174,31 @@ priv fn dfs_topo(
     .None
 }
 
+// Lean checks spDelta within each procedure, including alignment, saved
+// registers, outgoing arguments and spills. The call chain has no such cap.
+priv fn check_x86_frame(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut report: ProcVerifyReport) {
+    // Avoid running the allocator when even the worst case fits. Allow
+    // six saved GPRs plus alignment, two words per value/argument, and
+    // each slot's alignment gap and rounding to an eight-byte multiple.
+    let budget: u64 = 4096
+    let outgoing: u64 = 0
+    for op in pr.ops {
+        if op is .Call { args, .. } { outgoing = std.num.max(outgoing, args.len()) }
+    }
+    let upper = 64 + 16 * (pr.vals.len() + outgoing)
+    for sl in pr.slots {
+        upper += std.num.max(sl.size.to_u64(), 8) + std.num.max(sl.align.to_u64(), 8) + 7
+    }
+    if upper <= budget { return }
+    let dead = assertion_inputs(pr, report.proved_assertions.clone())
+    let bytes = mallow.emit.x86_frame_depth(idx, pr, dead) ?? report.local_stack_bytes
+    if bytes.to_u64() > budget {
+        report.diags.push(mallow.diag.Diag.with_help("E0367", pr.span,
+            "procedure '${pr.name}' has a $bytes-byte x86_64 stack frame, exceeding the $budget-byte single-frame limit",
+            "reduce local slots or split work across procedures"))
+    }
+}
+
 /// Local stack frame bytes for one proc: 16B-aligned slot frame + saved callee-saved regs (up to 6 * 8B).
 pub fn compute_local_stack_bytes(pr: mallow.ir.IrProc) -> u32 {
     if pr.target is .Ptx {

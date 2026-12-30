@@ -1754,3 +1754,144 @@ test "SysV bool uses only the low byte of register, stack and external return wo
             """)?
     }
 }
+
+test "ELF64 narrow parameter table lookups normalize dirty SysV words" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64;
+            rodata cls { comptime for i in 0..256 { emit u8(i & 3); } }
+            rodata words { comptime for i in 0..65536 { emit u8(i & 7); } }
+            export proc lookup(c:u8)->u8 { return cls[c]; }
+            export proc wide(c:u8)->u8 { return cls[u64(c)]; }
+            export proc copied(c:u8)->u8 { lease k:u8 = c; return cls[k]; }
+            export proc by_word(c:u16)->u8 { return words[c]; }
+            """)?
+        link_and_run(xm, """
+            uint8_t lookup(uint64_t), wide(uint64_t), copied(uint64_t), by_word(uint64_t);
+            int main(void) {
+                for (unsigned i = 0; i < 256; ++i) {
+                    uint64_t x = UINT64_C(0xffffffffffffff00) | i;
+                    if (lookup(x) != (i & 3) || wide(x) != (i & 3) || copied(x) != (i & 3)) return 1;
+                    if (by_word(x) != (i & 7)) return 2;
+                }
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "ELF64 short circuit guards skip invalid loads, calls and zero divisors" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64;
+            export proc letter(s:slice<u8>, i:u64)->u64 {
+                if i < s.len && s[i] == 'a' { return 1; }
+                return 0;
+            }
+            export proc quotient(x:u64, b:u64)->u64 {
+                if b > 0 && x / b > 2 { return 1; }
+                return 0;
+            }
+            export proc done(s:slice<u8>, i:u64)->u64 {
+                if i >= s.len || s[i] == 0 { return 1; }
+                return 0;
+            }
+            export proc spaces(s:slice<u8>)->u64 {
+                lease i:u64 = 0;
+                while i < s.len && s[i] == ' ' { i += 1; }
+                return i;
+            }
+            export proc nested(s:slice<u8>, i:u64, j:u64)->u8 {
+                if i < s.len && j < i { return s[j]; }
+                return 0;
+            }
+            proc touch(s:mut slice<u8>)->u64 {
+                if s.len > 0 { s[0] = 1; }
+                return 1;
+            }
+            export proc guarded_call(s:mut slice<u8>, enable:u64)->u64 {
+                if !(enable == 0 || touch(s) != 0) { return 1; }
+                return 0;
+            }
+            """)?
+        link_and_run(xm, """
+            uint64_t letter(char *,uint64_t,uint64_t), done(char *,uint64_t,uint64_t);
+            uint64_t spaces(char *,uint64_t), quotient(uint64_t,uint64_t), guarded_call(char *,uint64_t,uint64_t);
+            uint8_t nested(char *,uint64_t,uint64_t,uint64_t);
+            int main(void) {
+                char s[] = "  a";
+                if (letter(0,0,0) || !done(0,0,0) || spaces(0,0) || quotient(9,0)) return 1;
+                if (!letter(s,3,2) || letter(s,3,3) || done(s,3,2) || !done(s,4,3)) return 2;
+                if (spaces(s,3) != 2 || spaces(s,2) != 2 || !quotient(9,3) || quotient(8,3)) return 3;
+                if (nested(s,3,2,1) != ' ' || nested(s,3,3,2)) return 4;
+                if (guarded_call(s,3,0) || s[0] != ' ') return 5;
+                if (guarded_call(s,3,1) || s[0] != 1) return 6;
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "ELF64 loop induction survives 96 sequential guarded updates" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let body = ""
+        for i in 0..96 { body.push("if s[i] == $i { n += 1; }\n") }
+        let src = """
+            target x86_64;
+            export proc scan(s:slice<u8>)->u64 {
+                lease i:u64 = 0;
+                lease n:u64 = 0;
+                while i < s.len {
+                    $body
+                    n += s[i];
+                    i += 1;
+                }
+                return n;
+            }
+            """
+        let xm = verified_probe(src)?
+        link_and_run(xm, """
+            uint64_t scan(uint8_t *,uint64_t);
+            int main(void) {
+                uint8_t s[] = {0, 95, 96, 255};
+                return scan(s,4) != 448 || scan(0,0) != 0;
+            }
+            """)?
+        let bad = mallow.ir.compile_to_ir(src.replace("i < s.len", "i <= s.len"), .None)
+        assert bad.diags.is_empty()
+        assert mallow.verify.verify_module(bad.ir, mallow.verify.VerifyConfig.default()).diags.any { d => d.code == "E0341" }
+    }
+}
+
+test "ELF64 stack u32 and tagged pool indices reuse the guarded normalized value" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64;
+            layout L { value:u32 }
+            export proc write_at(a:mut slice<u8>, b:mut slice<u8>, c:mut slice<u8>, x:u32)->u32 {
+                if x < a.len { a[x] = 1; }
+                return 1;
+            }
+            export proc pool_read(a:pool<L>, b:slice<u8>, c:slice<u8>, x:index<u32 in L>)->u32 {
+                if x < a.len { return a[x].value; }
+                return 0;
+            }
+            """)?
+        for pr in xm.procs {
+            let .Safe(body) = pr.body else { assert false; return }
+            assert body.filter({ op => op is .CallerStackLoad { w: .W32, .. } }).len() == 1
+        }
+        link_and_run(xm, """
+            uint32_t write_at(uint8_t *,uint64_t,void *,uint64_t,void *,uint64_t,uint64_t);
+            uint32_t pool_read(uint32_t *,uint64_t,void *,uint64_t,void *,uint64_t,uint64_t);
+            int main(void) {
+                uint64_t x = UINT64_C(0xffffffff00000001);
+                uint8_t b[] = {0,0};
+                uint32_t p[] = {11,42};
+                write_at(b,2,0,0,0,0,x);
+                if (b[0] || b[1] != 1 || pool_read(p,2,0,0,0,0,x) != 42) return 1;
+                return pool_read(p,1,0,0,0,0,x) != 0;
+            }
+            """)?
+    }
+}

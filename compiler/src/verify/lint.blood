@@ -49,6 +49,24 @@ pub fn lint_source(src: str, strict: bool = false) -> LintReport {
     lint_module(move parsed.module, strict)
 }
 
+/// Resolve the complete import graph when a lint driver has the file path.
+pub fn lint_file(path: str, strict: bool = false) -> LintReport needs { std.sys.Fs } {
+    let root = norm_ws_path(path)
+    let diags: Vec<mallow.diag.Diag> = []
+    let errors: Vec<str> = []
+    let (loaded, target) = load_workspace_files([root.clone()], .None, mut diags, mut errors)
+    if !diags.is_empty() { return lint_errors(diags) }
+    let parsed = mallow.syntax.parse_source(loaded[0].src)
+    if !parsed.diags.is_empty() { return lint_errors(parsed.diags) }
+    let by_path: Map<str, str> = Map.new()
+    for file in loaded { by_path.insert(file.path.clone(), file.src.clone()) }
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(root.clone())
+    let _ = resolve_imports_in_memory(root, target, by_path, mut visited, mut parsed.module, mut diags)
+    if !diags.is_empty() { return lint_errors(diags) }
+    lint_module(move parsed.module, strict)
+}
+
 priv fn lint_errors(diags: Vec<mallow.diag.Diag>) -> LintReport {
     let r = LintReport {}
     for d in diags { r.add(d.code, "frontend", d.line, d.message, d.help, .Error) }
@@ -98,8 +116,19 @@ pub fn lint_ir(ir: mallow.ir.IrModule) -> LintReport {
     lint_ir_with_protocol(ir, .None, 0)
 }
 
+priv fn lint_imported_globals(ir: mallow.ir.IrModule, mut r: LintReport) {
+    for g in ir.index.globals {
+        if g.is_mut && g.import_line is .Some(line) {
+            r.add("W0608", g.name, line,
+                "imported global '${g.name}' is a module-local copy. Its storage is not shared across objects.",
+                "Pass shared state explicitly or access it through procedures in the defining module.")
+        }
+    }
+}
+
 priv fn lint_with_coverage(ir: mallow.ir.IrModule, covered: Set<str>) -> LintReport {
     let r = LintReport {}
+    lint_imported_globals(ir, mut r)
     lint_laws(ir, mut r)
     lint_protocol(ir, covered, mut r)
     for pr in ir.procs {
@@ -709,7 +738,7 @@ priv fn lint_protocol(ir: mallow.ir.IrModule, covered: Set<str>, mut r: LintRepo
 }
 
 /// Standalone driver: blood run mallow.verify.main -- [--deny-warnings] file.mlw
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let deny = !args.is_empty() && args[0] == "--deny-warnings"
@@ -718,8 +747,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             return 2
         }
         let filename = args[args.len() - 1]
-        let src = std.sys.Fs.read_text(filename)?
-        let r = lint_source(src)
+        let r = lint_file(filename)
         std.sys.Stdio.write_out(format_lint_report(filename, r))?
         if r.failed(deny) { 1 } else { 0 }
     }

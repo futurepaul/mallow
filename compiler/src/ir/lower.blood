@@ -1036,6 +1036,75 @@ priv fn lower_match(
     lo.cur_bb = merge
 }
 
+// Delay wiring the exits until their destinations (and merge arguments)
+// are known. Only the enabling edge enters a logical operator's RHS.
+priv struct Condition {
+    yes: Vec<(BlockId, EdgeKind)>
+    no: Vec<(BlockId, EdgeKind)>
+}
+
+priv fn connect_condition(mut lo: ProcLowerer, exits: Vec<(BlockId, EdgeKind)>, target: BlockId, args: Vec<ValId>) {
+    for e in exits { emit_edge_args(mut lo, e.0, target, e.1, args.clone()) }
+}
+
+// Keep comparisons of already available scalars in the compact lazy
+// predicate tree. The x86 emitter branches between its comparisons. Never
+// speculate a call, load or potentially trapping operation this way.
+priv fn simple_predicate(lo: ProcLowerer, id: mallow.syntax.ExprId) -> bool {
+    match lo.module.exprs[id.idx.to_u64()].kind {
+        .Ident(name) => lo.locals.contains(name) || lo.index.consts.contains(name)
+        .IntLit { .. } | .CharLit(_) | .BoolLit(_) => true
+        .Paren(inner) | .Unary { op: .Not, operand: inner } => simple_predicate(lo, inner)
+        .Binary { op, lhs, rhs } => (op is .And | .Or | .Lt | .Le | .Ge | .Gt | .Eq | .Ne)
+            && simple_predicate(lo, lhs) && simple_predicate(lo, rhs)
+        _ => false
+    }
+}
+
+priv fn logical_condition(lo: ProcLowerer, id: mallow.syntax.ExprId) -> bool {
+    match lo.module.exprs[id.idx.to_u64()].kind {
+        .Paren(inner) | .Unary { op: .Not, operand: inner } => logical_condition(lo, inner)
+        .Binary { op: .And | .Or, .. } => true
+        _ => false
+    }
+}
+
+priv fn lower_condition(mut lo: ProcLowerer, id: mallow.syntax.ExprId, logical_operand: bool = false) -> Condition {
+    let expr = lo.module.exprs[id.idx.to_u64()].kind.clone()
+    if expr is .Paren(inner) && logical_condition(lo, inner) { return lower_condition(mut lo, inner, logical_operand) }
+    if expr is .Unary { op: .Not, operand } && logical_condition(lo, operand) {
+        let inner = lower_condition(mut lo, operand)
+        return Condition { yes: inner.no, no: inner.yes }
+    }
+    if expr is .Binary { op, lhs, rhs } && (op is .And | .Or) && !simple_predicate(lo, id) {
+        let left = lower_condition(mut lo, lhs, true)
+        let next = new_block(mut lo, "condition_rhs")
+        if op is .And { connect_condition(mut lo, left.yes, next, []) }
+        else { connect_condition(mut lo, left.no, next, []) }
+        lo.cur_bb = next
+        let right = lower_condition(mut lo, rhs, true)
+        check_distinct(expr_tag(lo, lhs), expr_tag(lo, rhs), lo.module.exprs[id.idx.to_u64()].span, mut lo.diags)
+        if op is .And {
+            left.no.append_move(move right.no)
+            return Condition { yes: right.yes, no: left.no }
+        }
+        left.yes.append_move(move right.yes)
+        return Condition { yes: left.yes, no: right.no }
+    }
+    let v = lower_expr(mut lo, id)
+    if logical_operand && !lo.in_unsafe {
+        let ty = val_type(lo, v)
+        if ty.is_fat_handle() || ty is .Ptr { .. } {
+            lo.diags.push(mallow.diag.Diag.at("E0358", lo.cur_span, "pointer/handle used as a logical operand"))
+        } else if lo.target is .X86_64 && !(lo.proc_kind is .Gpu) && ty.is_float() {
+            lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "floating-point logical operand in safe x86_64 proc"))
+        }
+    }
+    let from = lo.cur_bb
+    lo.block_terminated[from.idx.to_u64()] = true
+    Condition { yes: [(from, .CondTrue(v))], no: [(from, .CondFalse(v))] }
+}
+
 /// CRITICAL INVARIANT (Round 9 P0-1): Always emit BOTH `CondTrue` and `CondFalse`
 /// as two distinct `IrEdge` entries, even for an empty `if cond {}` body!
 /// Immutable SSA: any outer local updated in either branch merges via explicit `merge_bb.params`.
@@ -1045,14 +1114,12 @@ priv fn lower_if(
     then_body: Vec<mallow.syntax.StmtId>,
     else_body: Vec<mallow.syntax.StmtId>
 ) {
-    let cond_v = lower_expr(mut lo, cond)
-    let cond_bb = lo.cur_bb
+    let branches = lower_condition(mut lo, cond)
     let then_bb = new_block(mut lo, "if_then")
     let has_else = !else_body.is_empty()
-    let else_bb = if has_else { new_block(mut lo, "if_else") } else { cond_bb }
-    emit_edge_args(mut lo, cond_bb, then_bb, .CondTrue(cond_v), [])
-    if has_else { emit_edge_args(mut lo, cond_bb, else_bb, .CondFalse(cond_v), []) }
-    lo.block_terminated[cond_bb.idx.to_u64()] = true
+    let else_bb = if has_else { new_block(mut lo, "if_else") } else { lo.cur_bb }
+    connect_condition(mut lo, branches.yes, then_bb, [])
+    if has_else { connect_condition(mut lo, branches.no, else_bb, []) }
 
     let before = lo.locals.clone()
     lo.cur_bb = then_bb
@@ -1095,9 +1162,10 @@ priv fn lower_if(
         emit_edge_args(mut lo, then_end, merge, .Uncond, move then_args)
         lo.block_terminated[then_end.idx.to_u64()] = true
     }
-    if else_live {
-        let kind: EdgeKind = if has_else { .Uncond } else { .CondFalse(cond_v) }
-        emit_edge_args(mut lo, else_end, merge, kind, move else_args)
+    if !has_else {
+        connect_condition(mut lo, branches.no, merge, else_args)
+    } else if else_live {
+        emit_edge_args(mut lo, else_end, merge, .Uncond, move else_args)
         lo.block_terminated[else_end.idx.to_u64()] = true
     }
     lo.cur_bb = merge
@@ -1175,11 +1243,10 @@ priv fn lower_loop(mut lo: ProcLowerer, body: Vec<mallow.syntax.StmtId>, cond: O
     let exit = new_block(mut lo, if cond.is_some() { "while_exit" } else { "loop_exit" })
     let carried = enter_loop(mut lo, body, head, exit, .None, "", [])
     if cond is .Some(eid) {
-        let v = lower_expr(mut lo, eid)
-        emit_edge_args(mut lo, lo.cur_bb, body_bb, .CondTrue(v), [])
+        let branches = lower_condition(mut lo, eid)
+        connect_condition(mut lo, branches.yes, body_bb, [])
         let args = gather_local_args(lo, carried)
-        emit_edge_args(mut lo, lo.cur_bb, exit, .CondFalse(v), move args)
-        lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+        connect_condition(mut lo, branches.no, exit, args)
         lo.cur_bb = body_bb
     }
     lower_loop_body(mut lo, body, LoopTarget {
@@ -3494,7 +3561,7 @@ priv fn check_safe_inline_asm(
     }
 
     // E0354: Narrow 8/16-bit GPR operands forbidden in safe arithmetic/move ops
-    // (widening moves `movzx`/`movsx`/`movsxd`, byte/word stores, `cl` shifts, and `crc32`
+    // (widening moves `movzx`/`movsx`/`movsxd`, byte/word stores, and `cl` shifts
     // are validated cleanly by the declarative ISA table in `mallow.isa`)
     if mnemonic != "movzx"
         && mnemonic != "movsx"
@@ -3502,9 +3569,6 @@ priv fn check_safe_inline_asm(
         && mnemonic != "shl"
         && mnemonic != "shr"
         && mnemonic != "sar"
-        && mnemonic != "rol"
-        && mnemonic != "ror"
-        && mnemonic != "crc32"
         && mnemonic != "mov" {
         for op_str in operands {
             if is_narrow_x86_gpr(op_str) {

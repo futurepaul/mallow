@@ -21,7 +21,9 @@ run_cmd do
   let load := fun off => [PtxInsn.alu .mov .u64 (.tmp .a0) [.symbol "tile"],
     .alu .addOp .u64 (.tmp .a0) [.reg (.tmp .a0),.imm off],
     .mem false .shared .u32 (.tmp .a0) [.r 1],.ret]
+  let depth := [tid,cmp] ++ List.replicate 64 branch ++ [.label "$L_end",.barrier,.ret]
   let cases := [
+    (depth,true),
     ([tid,cmp,branch,.label "$L_end",.barrier,.ret],true),
     ([.alu .mov .u32 (.r 0) [.special .ctaid_x],cmp,branch,.barrier,.label "$L_end",.ret],true),
     ([tid,cmp,.trap (some (.negative (.r 2))),.ret],false),
@@ -37,6 +39,36 @@ run_cmd do
     unless decodePtx (renderPtx m) == some m && certify m probePolicy == want do
       throwError "PTX audit failed for {repr code}"
   logInfo m!"Passed {cases.length} PTX execution checks"
+
+open Lean in
+run_cmd do
+  -- Exercise byte order, sign extension, the accumulator and low-word wrap.
+  unless dp4a true 0x7F80FF01 0xFE0304FB 0 == 2^32 - 647 &&
+         dp4a false 0x7F80FF01 0xFE0304FB 0xffffffff == 1144 do
+    throwError "wrong dp4a lane arithmetic"
+  for op in [Op.dp4a_s,.dp4a_u] do
+    let ins := PtxInsn.alu op .s32 (.r 1) [.reg (.r 0),.imm 0xFE0304FB,.reg (.r 1)]
+    let m := witness [ins,.ret]
+    let regs : Regs := fun r => if r == .r 0 then 0x7F80FF01 else 1
+    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩
+    let some (_,_,after) := advance u 0 regs (fun _ => 42) (fetch m 0)
+      | throwError "dp4a did not execute"
+    unless after (.r 1) == (if op == .dp4a_s then 2^32 - 646 else 1146) &&
+        certifyText (renderPtx m) probePolicy == some m do
+      throwError "dp4a decode or execution failed"
+  for line in ["    dp4a.s32.u32 %r1, %r0, %r0, %r1;",
+      "    dp4a.s32.s32 %r1, %r0, %r1;", "    mul.rn.u32 %r1, %r0, %r1;"] do
+    unless (decodeInsn line).isNone do throwError "accepted invalid PTX {line}"
+  let f := PtxReg.r 3
+  let code := [PtxInsn.alu .mov .b32 f [.reg (.r 1)],
+    .setp .lt .u32 (.r 2) (.reg (.r 0)) (.imm 3),
+    .alu .selp .f32 f [.reg f,.reg f,.reg (.r 2)],
+    .alu .mov .b32 (.r 1) [.reg f],.ret]
+  for op in [Op.mulOp,.addOp,.subOp,.mul_rn,.add_rn,.sub_rn] do
+    let m := witness (.alu op .f32 f [.reg f,.reg f] :: code)
+    let m := {m with regs := (.f32,[f]) :: m.regs}
+    unless certifyText (renderPtx m) probePolicy == some m do
+      throwError "failed to certify bit casts, select or {op.text}"
 
 open Lean in
 run_cmd do
@@ -76,7 +108,7 @@ def main (args : List String) : IO Unit := do
     match checkPtx policy cert ptx with
     | 0 =>
       let some p := decodePtxPolicy policy | throw (IO.userError "invalid policy")
-      if launchOK p ⟨blocks,buffers,fun _ => 0⟩ then IO.println "accept"
+      if launchOK p ⟨blocks,buffers,fun _ => 0,fun _ => 0⟩ then IO.println "accept"
       else IO.println "reject"
     | 1 => IO.println "reject"
     | _ => IO.println "invalid"

@@ -162,7 +162,7 @@ priv fn emit_ptx_proc(pr: mallow.ir.IrProc, elided: Set<u64>) -> Result<str, Vec
         for oi in s..e {
             if elided.contains(oi) { continue }
             let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
-            emit_ptx_op(mut b, pr.ops[oi].clone(), sp)
+            emit_ptx_op(mut b, pr.ops[oi].clone(), sp, bi, oi)
         }
         emit_ptx_block_edges(mut b, bi)
     }
@@ -638,7 +638,51 @@ priv fn emit_ptx_edge_moves(mut b: PtxBuilder, dst_bb: u32, args: Vec<mallow.ir.
     }
 }
 
-priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Span) {
+/// Inline operands retain source names in MwIr. Walk incoming edges to
+/// the nearest binding on each path. Ambiguous bindings fail closed.
+priv fn ptx_word_binding(pr: mallow.ir.IrProc, name: str, bi: u64, oi: u64) -> Option<u32> {
+    let work: Vec<u64> = [bi]
+    let seen: Set<u64> = Set.new()
+    let result: Option<u32> = .None
+    while !work.is_empty() {
+        let bb = work.pop() ?? bi
+        if seen.contains(bb) { continue }
+        seen.insert(bb)
+        let block = pr.blocks[bb]
+        let start = block.op_start.to_u64()
+        let end = if bb == bi { oi } else { start + block.op_len.to_u64() }
+        let found: Option<u32> = .None
+        for i in start..end {
+            if pr.ops[i] is .Copy { dst, .. } | .Cast { dst, .. } | .Const { dst, .. }
+                && pr.vals[dst.idx.to_u64()].name == name {
+                found = .Some(dst.idx)
+            }
+        }
+        if found.is_none() {
+            for v in block.params {
+                if pr.vals[v.idx.to_u64()].name == name { found = .Some(v.idx) }
+            }
+        }
+        if found.is_none() && bb == 0 {
+            for arg in pr.abi_params {
+                if arg.name == name { found = .Some(arg.val.idx) }
+            }
+            if found.is_none() { return .None }
+        }
+        if found is .Some(id) {
+            if !(pr.vals[id.to_u64()].ty is .Prim(.U32 | .I32) | .Index { repr: .U32, .. }) { return .None }
+            if result is .Some(other) && id != other { return .None }
+            result = .Some(id)
+        } else {
+            for edge in pr.edges {
+                if edge.to.idx.to_u64() == bb { work.push(edge.from.idx.to_u64()) }
+            }
+        }
+    }
+    result
+}
+
+priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Span, bi: u64, oi: u64) {
     match op {
         .Const { dst, value, float_text, .. } => {
             let d = dst.idx
@@ -842,6 +886,27 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             if !checked.diags.is_empty() {
                 return ptx_err(mut b, span, "invalid operands for inline PTX instruction `$mnemonic`")
             }
+            // gridDim.x has no dedicated MwIr builtin. Bind its PTX
+            // special register through the same checked word operands.
+            if mnemonic == "mov.u32" && operands[1] == "%nctaid.x" {
+                let .Some(id) = ptx_word_binding(b.pr, operands[0], bi, oi) else {
+                    return ptx_err(mut b, span, "expected a word destination for %nctaid.x")
+                }
+                b.code.push(.Alu { op: "mov.u32", dst: "%r$id", args: ["%nctaid.x"] })
+                return
+            }
+            if mnemonic == "dp4a.s32.s32" || mnemonic == "dp4a.u32.s32" {
+                let regs: Vec<str> = []
+                for operand in operands {
+                    let .Some(id) = ptx_word_binding(b.pr, operand, bi, oi) else {
+                        return ptx_err(mut b, span, "expected an unambiguous u32 or i32 binding for `$operand`")
+                    }
+                    regs.push("%r$id")
+                }
+                b.code.push(.Alu { op: mnemonic.clone(), dst: regs[0].clone(),
+                    args: [regs[1].clone(), regs[2].clone(), regs[3].clone()] })
+                return
+            }
             match spec.class {
                 .Barrier => b.code.push(.Barrier)
                 .GlobalLoadV4 | .GlobalStore | .SharedStore => {
@@ -966,9 +1031,9 @@ priv fn emit_ptx_binop(
     // Vector 4-lane arithmetic (with automatic scalar broadcast!)
     if dt is .F32x4 {
         let mn = match bop {
-            .Add => "add.f32"
-            .Sub => "sub.f32"
-            .Mul => "mul.f32"
+            .Add => "add.rn.f32"
+            .Sub => "sub.rn.f32"
+            .Mul => "mul.rn.f32"
             .Div => "div.rn.f32"
             _ => return ptx_err(mut b, span, "unsupported vector operator '${bop.symbol()}'")
         }
@@ -1023,9 +1088,9 @@ priv fn emit_ptx_binop(
     let op_suf = ptx_reg_op_suffix(dt)
     let bit_suf = ptx_reg_bit_suffix(dt)
     let mn = match bop {
-        .Add => "add.$op_suf"
-        .Sub => "sub.$op_suf"
-        .Mul => if dt.is_float() { "mul.f32" } else { "mul.lo.$op_suf" }
+        .Add => if dt.is_float() { "add.rn.f32" } else { "add.$op_suf" }
+        .Sub => if dt.is_float() { "sub.rn.f32" } else { "sub.$op_suf" }
+        .Mul => if dt.is_float() { "mul.rn.f32" } else { "mul.lo.$op_suf" }
         .Div => if dt.is_float() { "div.rn.f32" } else { "div.$op_suf" }
         .Rem => "rem.$op_suf"
         .BitAnd => "and.$bit_suf"
@@ -1090,6 +1155,15 @@ priv fn emit_ptx_intrinsic(
     span: mallow.diag.Span
 ) {
     let dt = b.val_ty[d.to_u64()]
+    if (callee == "f32_to_bits" || callee == "f32_from_bits") && args.len() == 1 {
+        b.code.push(.Alu { op: "mov.b32", dst: "%r$d", args: ["%r${args[0].idx}"] })
+        return
+    }
+    if (callee == "dp4a_i32" || callee == "dp4a_u32") && args.len() == 3 {
+        let mn = if callee == "dp4a_i32" { "dp4a.s32.s32" } else { "dp4a.u32.s32" }
+        b.code.push(.Alu { op: mn, dst: "%r$d", args: ["%r${args[0].idx}", "%r${args[1].idx}", "%r${args[2].idx}"] })
+        return
+    }
     let fast_mn: Option<str> = if callee == "rsqrt_f32" {
         .Some("rsqrt.approx.f32")
     } else if callee == "exp2_f32" {
@@ -1169,7 +1243,9 @@ pub struct PtxArtifact {
 }
 
 /// PTP1 describes one entry, 16-byte aligned four-byte element buffers,
-/// then f32 scalars. Only source requirements may narrow launch counts.
+/// then scalars in ABI order. PTP1's legacy string list keeps bare f32
+/// names and prefixes integer names with their type. Only source
+/// requirements may narrow launch counts.
 priv fn ptx_source_policy(ir: mallow.ir.IrModule) -> Result<PtxPolicy, str> {
     if !(ir.target is .Ptx) { return .Err("PTP1 requires target ptx") }
     let policy = PtxPolicy { entry: "", threads: 0, buffers: [], floats: [] }
@@ -1183,11 +1259,19 @@ priv fn ptx_source_policy(ir: mallow.ir.IrModule) -> Result<PtxPolicy, str> {
                 policy.floats.push("param_${arg.name}")
                 continue
             }
+            if arg.ty is .Prim(.U32 | .I32 | .U64) {
+                if arg.ty is .Prim(.U64) && (arg.name.ends_with("_ptr") || arg.name.ends_with("_len")) {
+                    return .Err("PTP1 reserves u64 names ending in _ptr or _len for buffer descriptors")
+                }
+                let ty = ptx_param_suffix(mallow.isa.ptx_type_for_ir(arg.ty))
+                policy.floats.push("${ty}:param_${arg.name}")
+                continue
+            }
             let .Buffer { elem_size, is_mut, .. } = arg.ty else {
-                return .Err("PTP1 kernel '${pr.name}' requires buffer or f32 arguments")
+                return .Err("PTP1 kernel '${pr.name}' requires buffer, f32, u32, i32 or u64 arguments")
             }
             if elem_size != 4 || !policy.floats.is_empty() {
-                return .Err("PTP1 kernel '${pr.name}' requires 4-byte element buffers before f32 arguments")
+                return .Err("PTP1 kernel '${pr.name}' requires 4-byte element buffers before scalar arguments")
             }
             let lower = arg.name.clone()
             let max_count = std.u64.MAX

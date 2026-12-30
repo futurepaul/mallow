@@ -238,3 +238,365 @@ test "PTX Lean certified live CUDA launches match CPU f32 bits across tails, mul
         std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} passed ${launches.len()} bit-exact certified launches")
     }
 }
+
+priv fn llm_checked(source: str, accept: bool) -> str needs { mallow.verify.MwCert, std.sys.Stdio } {
+    let c = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    if !c.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(c.diags, "llm.mlw", source))
+        assert false
+    }
+    let artifact = match emit_ptx_artifact(c.ir) {
+        .Ok(a) => a
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); assert false; return "" }
+    }
+    let status = mallow.verify.check_ptx_inproc(artifact.policy, artifact.cert, artifact.ptx)
+    if (accept && !(status is .Ok)) || (!accept && !(status is .Rejected)) {
+        std.sys.Stdio.eprintln("expected accept=$accept ${mallow.verify.mach_check_error(status)}\n${artifact.ptx}")
+        assert false
+    }
+    artifact.ptx
+}
+
+priv fn scatter_source() -> str {
+    """
+    target ptx;
+    gpu proc scatter(idx: buffer<u32>, x: buffer<f32>, out: mut buffer<f32>) workgroup(256) {
+      lease tid: u32 = local_id.x;
+      if u64(tid) < idx.len {
+        lease k: u32 = idx[tid];
+        if u64(k) < out.len { out[k] = 1.0; }
+      }
+    }
+    """
+}
+
+priv fn gemv_source() -> str {
+    """
+    target ptx;
+    gpu proc gemv(w: buffer<u32>, x: buffer<u32>, out: mut buffer<u32>, rows: u32, cols: u32) workgroup(256)
+      requires x.len <= 4294966271
+    {
+      shared sums: [u32; 256];
+      shared mixed: [u32; 256];
+      lease row: u32 = group_id.x;
+      lease tid: u32 = local_id.x;
+      lease col: u32 = tid;
+      lease acc: u32 = 0;
+      lease mix: u32 = 0;
+      if cols > 0 { barrier(); }
+      if row < rows {
+        while u64(col) < x.len {
+          if col < cols {
+            lease idx: u32 = row * cols + col;
+            if u64(idx) < w.len {
+              lease a: u32 = w[idx];
+              lease b: u32 = x[col];
+              dp4a.s32.s32 acc, a, b, acc;
+              dp4a.u32.s32 mix, a, b, mix;
+            }
+          }
+          col += 256;
+        }
+      }
+      sums[tid] = acc;
+      mixed[tid] = mix;
+      barrier();
+      if tid == 0 {
+        lease lane: u32 = 0;
+        lease total: u32 = 0;
+        lease alt: u32 = 0;
+        while lane < 256 {
+          total += sums[lane];
+          alt += mixed[lane];
+          lane += 1;
+        }
+        lease dst: u32 = row * 2;
+        if u64(dst) < out.len { out[dst] = total; }
+        lease other: u32 = dst + 1;
+        if u64(other) < out.len { out[other] = alt; }
+      }
+    }
+    """
+}
+
+priv fn rounded_source() -> str {
+    """
+    target ptx;
+    gpu proc rounded(x: buffer<f32>, y: buffer<f32>, out: mut buffer<f32>) workgroup(256) {
+      lease tid: u32 = local_id.x;
+      if u64(tid) < x.len {
+        if u64(tid) < y.len {
+          if u64(tid) < out.len {
+            lease a: f32 = x[tid];
+            lease b: f32 = y[tid];
+            lease c: f32 = 0.000000059604644775390625;
+            if tid == 0 { out[tid] = a * b + c; }
+            if tid == 1 { out[tid] = fma_f32(a, b, c); }
+            if tid == 2 { out[tid] = a - b; }
+          }
+        }
+      }
+    }
+    """
+}
+
+test "PTX LLM opaque bounds, stale guards, scalar uniformity, nested loops and wide rectangular proofs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let scatter = scatter_source()
+        let _ = llm_checked(scatter, true)
+        let _ = llm_checked(scatter.replace("if u64(k) < out.len { out[k] = 1.0; }", "out[k] = 1.0;"), false)
+        let _ = llm_checked(scatter.replace("out[k] =", "k += 1; out[k] ="), false)
+        let _ = llm_checked(scatter.replace("if u64(k) < out.len { out[k] = 1.0; }", "if k > 0 { barrier(); }"), false)
+        let _ = llm_checked(scatter.replace("u64(k) < out.len", "k < 256 && 256 <= out.len"), true)
+        let _ = llm_checked(scatter.replace("u64(k) < out.len", "k < 256"), false)
+        let _ = llm_checked(scatter.replace("out[k] =", "k = idx[tid]; out[k] ="), false)
+        let divide = scatter.replace("if u64(k) < out.len { out[k] = 1.0; }",
+            "if k > 0 { lease j: u32 = tid / k; if u64(j) < out.len { out[j] = 1.0; } }")
+        let _ = llm_checked(divide, true)
+        let _ = llm_checked(divide.replace("if k > 0", "if tid > 0"), false)
+        let gemv = llm_checked(gemv_source(), true)
+        assert gemv.contains("dp4a.s32.s32 %r") && gemv.contains("dp4a.u32.s32 %r")
+        assert gemv.contains("mul.lo.u32") && gemv.contains("ld.param.u32")
+        let _ = llm_checked(gemv_source().replace("requires x.len <= 4294966271", ""), false)
+        let _ = llm_checked(gemv_source().replace("col += 256;", "col += workgroup_size.x;"), true)
+        let grid = """
+        target ptx;
+        gpu proc grid_stride(w: buffer<u32>, out: mut buffer<u32>) workgroup(256) {
+          lease blocks: u32 = 0;
+          mov.u32 blocks, %nctaid.x;
+          lease step: u32 = blocks * workgroup_size.x;
+          lease i: u32 = global_id.x;
+          if step > 0 {
+            if w.len <= 4294967296 - u64(step) {
+              while u64(i) < w.len {
+                if u64(i) < out.len { out[i] = w[i]; }
+                i += step;
+              }
+            }
+          }
+        }
+        """
+        let _ = llm_checked(grid, true)
+        let _ = llm_checked(grid.replace("step > 0", "blocks > 0"), false)
+        let _ = llm_checked(grid.replace("4294967296", "4294967297"), false)
+        let rect = """
+        target ptx;
+        gpu proc rect(w: mut buffer<u32>, rows: u32, cols: u32) workgroup(256) {
+          lease row: u32 = group_id.x;
+          lease col: u32 = local_id.x;
+          if row < rows && col < cols && u64(rows) * u64(cols) <= w.len {
+            w[row * cols + col] = 1;
+          }
+        }
+        """
+        let _ = llm_checked(rect, true)
+        let _ = llm_checked(rect.replace("col < cols", "col <= cols"), false)
+        let nested = """
+        target ptx;
+        gpu proc nested(w: buffer<u32>, out: mut buffer<u32>, rows: u32, cols: u32) workgroup(256) {
+          lease row: u32 = local_id.x;
+          lease acc: u32 = 0;
+          if u64(rows) * u64(cols) <= w.len {
+            while row < rows {
+              lease col: u32 = 0;
+              while col < cols {
+                lease idx: u32 = row * cols + col;
+                acc += w[idx];
+                col += 1;
+              }
+              if u64(row) < out.len { out[row] = acc; }
+              row += 1;
+            }
+          }
+        }
+        """
+        let _ = llm_checked(nested, true)
+        let _ = llm_checked(nested.replace("u64(rows) * u64(cols)", "u64(rows * cols)"), false)
+    }
+}
+
+test "PTX LLM vector and shared windows, masks, and deep guard chains" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let window = """
+        target ptx;
+        gpu proc window(w: buffer<u32>, out: mut buffer<u32>) workgroup(256) {
+          lease t: u32 = global_id.x;
+          lease b: u32 = t << 6;
+          if u64(b) + 64 <= w.len {
+            lease v0: u32x4 = ld_v4_u32(w, b);
+            lease v1: u32x4 = ld_v4_u32(w, b + 4);
+            lease v2: u32x4 = ld_v4_u32(w, b + 60);
+            if u64(t) < out.len { out[t] = v0.x + v1.y + v2.z; }
+          }
+        }
+        """
+        let _ = llm_checked(window, true)
+        let _ = llm_checked(window.replace("t << 6", "t * 64").replace("+ 64 <=", "+ 63 <"), true)
+        let _ = llm_checked(window.replace("b + 60", "b + 64"), false)
+        let _ = llm_checked(window.replace("b + 60", "b + 59"), false)
+        let shared_src = """
+        target ptx;
+        gpu proc tile(sb: u32, w: u32) workgroup(256) {
+          shared tmp: [u32; 256];
+          lease i: u32 = (sb << 6) + w;
+          lease x: u32 = local_id.x;
+          if i < 256 { tmp[i] = x; }
+          tmp[x & 255] = i;
+          if u64(i) + 8 <= 256 { tmp[i + 7] = i; }
+        }
+        """
+        let _ = llm_checked(shared_src, true)
+        let _ = llm_checked(shared_src.replace("i < 256", "i < 257"), false)
+        let _ = llm_checked(shared_src.replace("x & 255", "x & 511"), false)
+        let _ = llm_checked(shared_src.replace("i + 7", "i + 8"), false)
+        let deep = "target ptx; gpu proc deep(w: buffer<u32>, out: mut buffer<u32>) workgroup(256) {
+          lease t: u32 = global_id.x; lease s: u32 = 0; lease h: u32 = t << 4;"
+        for j in 0..16 {
+            deep.push("lease b$j: u32 = (h + $j) << 2; if b$j + 4 <= w.len { lease v$j: u32x4 = ld_v4_u32(w, b$j); s += v${j}.x; ")
+        }
+        deep.push("if u64(t) < out.len { out[t] = s; }")
+        for _ in 0..17 { deep.push("}") }
+        let _ = llm_checked(deep, true)
+    }
+}
+
+priv fn live_words(name: str, text: str, x: Vec<f32>, y: Vec<f32>, want: Vec<u32>, blocks: u32)
+    needs { mallow.runtime.MwCuda, std.sys.Stdio } {
+    let module_h = mallow.runtime.MwCuda.module_load_ptx(std.bytes.of_str(text))
+    if module_h == 0 {
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_last_error()}\n$text")
+        assert false
+    }
+    let fn_h = mallow.runtime.MwCuda.module_get_fn(module_h, std.bytes.of_str(name))
+    assert fn_h != 0
+    let a = mallow.runtime.MwCuda.alloc(x.len() * 4)
+    let b = mallow.runtime.MwCuda.alloc(y.len() * 4)
+    let got: Vec<f32> = Vec.filled(want.len() + 1, -99.0f32)
+    let dst = mallow.runtime.MwCuda.alloc(got.len() * 4)
+    assert a != 0 && b != 0 && dst != 0
+    assert mallow.runtime.MwCuda.htod_f32(a, x) == 0
+    assert mallow.runtime.MwCuda.htod_f32(b, y) == 0
+    assert mallow.runtime.MwCuda.htod_f32(dst, got) == 0
+    let ms = 0.0f64
+    // The driver takes addresses of argument words. Preserve cols' bits
+    // through the existing shim's second 32-bit scalar slot.
+    let rc = if name == "gemv" {
+        mallow.runtime.MwCuda.launch_3buf_u32_f32(fn_h, blocks, 256, a, x.len(), b, y.len(), dst, want.len(),
+            blocks, std.f32.from_bits(y.len().to_u32()), 1, 1, mut ms)
+    } else {
+        mallow.runtime.MwCuda.launch_3buf(fn_h, blocks, 256, a, x.len(), b, y.len(), dst, want.len(), 1, 1, mut ms)
+    }
+    assert rc == 0 && mallow.runtime.MwCuda.sync() == 0
+    assert mallow.runtime.MwCuda.dtoh_f32(mut got, dst) == 0
+    for i in 0..want.len() {
+        let bits = std.f32.to_bits(got[i])
+        if bits != want[i] {
+            std.sys.Stdio.eprintln("$name word $i got $bits expected ${want[i]}")
+            assert false
+        }
+    }
+    assert got[want.len()] == -99.0f32
+    assert mallow.runtime.MwCuda.free(a) == 0
+    assert mallow.runtime.MwCuda.free(b) == 0
+    assert mallow.runtime.MwCuda.free(dst) == 0
+    assert mallow.runtime.MwCuda.module_unload(module_h) == 0
+    std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} $name matched ${want.len()} words and canary")
+}
+
+priv fn signed_byte(x: u32) -> i32 {
+    let b = (x & 255).to_i32()
+    if b >= 128 { b - 256 } else { b }
+}
+
+test "PTX LLM live certified CUDA indirect stores and full signed and mixed byte GEMV" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let scatter = llm_checked(scatter_source(), true)
+        let idx: Vec<f32> = [std.f32.from_bits(2), std.f32.from_bits(3), std.f32.from_bits(0), std.f32.from_bits(0xFFFFFFFF)]
+        live_words("scatter", scatter, idx, [0.0f32], [0x3F800000, std.f32.to_bits(-99.0f32), 0x3F800000], 1)
+        let gemv = llm_checked(gemv_source(), true)
+        let weights: Vec<f32> = []
+        let inputs: Vec<f32> = []
+        let want: Vec<u32> = []
+        for row in 0..3 {
+            let signed = 0i32
+            let mixed = 0i32
+            for col in 0..519 {
+                let a = 0x7F80FF01u32 ^ (col.to_u32() * 13579 + row.to_u32() * 1000003)
+                let b = 0xFE0304FBu32 ^ (col.to_u32() * 31415)
+                if row == 0 { inputs.push(std.f32.from_bits(b)) }
+                weights.push(std.f32.from_bits(a))
+                for lane in 0..4 {
+                    let ax = a >> (lane * 8).to_u32()
+                    let bx = b >> (lane * 8).to_u32()
+                    signed += signed_byte(ax) * signed_byte(bx)
+                    mixed += (ax & 255).to_i32() * signed_byte(bx)
+                }
+            }
+            want.push(signed.to_u32())
+            want.push(mixed.to_u32())
+        }
+        live_words("gemv", gemv, weights, inputs, want, 3)
+    }
+}
+
+test "PTX LLM live noncontracted f32 differs from explicit fma by one ULP and large unroll runs" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let rounded = llm_checked(rounded_source(), true)
+        for mn in ["mul.rn.f32", "add.rn.f32", "sub.rn.f32", "fma.rn.f32"] { assert rounded.contains(mn) }
+        // (1 + 2^-23)^2 + 2^-24. Rounding the product first removes
+        // 2^-46, so the following add ties and rounds to the even word.
+        let x: Vec<f32> = Vec.filled(3, std.f32.from_bits(0x3F800001))
+        live_words("rounded", rounded, x, x, [0x3F800002, 0x3F800003, 0], 1)
+        let big = """
+        target ptx;
+        gpu proc unrolled(w: buffer<u32>, x: buffer<u32>, out: mut buffer<u32>) workgroup(256) {
+          lease t: u32 = local_id.x;
+          if u64(t) < w.len {
+            if u64(t) < x.len {
+              if u64(t) < out.len {
+                lease a: u32 = w[t];
+                lease b: u32 = x[t];
+                lease acc: u32 = 0;
+        """
+        for _ in 0..1100 { big.push("dp4a.s32.s32 acc, a, b, acc;\n") }
+        big.push("out[t] = acc; } } } }")
+        let large = llm_checked(big, true)
+        assert large.split("dp4a.s32.s32").len() == 1101
+        live_words("unrolled", large, [std.f32.from_bits(0x04030201)], [std.f32.from_bits(0x01010101)], [11000], 1)
+    }
+}
+
+test "PTX LLM exact instruction cap, uniform dot products, mixed scalar ABI and computed indices" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let scalar = """
+        target ptx;
+        gpu proc scalar(a: u32, b: i32, n: u64, eps: f32) workgroup(256) {
+          lease acc: u32 = 0;
+          dp4a.u32.s32 acc, a, b, acc;
+          if acc > 0 { barrier(); }
+          if b < 0 { barrier(); }
+          if n > 0 { barrier(); }
+        }
+        """
+        let _ = llm_checked(scalar, true)
+        let _ = llm_checked(scalar.replace("acc: u32 = 0", "acc: u32 = local_id.x"), false)
+        let _ = llm_checked(scalar.replace("dp4a.u32.s32 acc, a", "lease lane: u32 = local_id.x; dp4a.u32.s32 acc, lane"), false)
+        let _ = llm_checked(scalar.replace("acc, a, b", "acc, a, lane").replace("lease acc:", "lease lane: u32 = local_id.x; lease acc:"), false)
+        for expr in ["k - 1", "k << 3", "k >> 5", "k | 5", "k & 7", "k % 3", "k / 3", "min(k, tid)", "max(k, tid)", "select(k > tid, k, tid)"] {
+            let src = scatter_source().replace("if u64(k)", "k = $expr; if u64(k)")
+            let _ = llm_checked(src, true)
+        }
+        let src = "target ptx; gpu proc cap() workgroup(256) {}"
+        let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+        let .Ok(a) = emit_ptx_artifact(c.ir) else { assert false; return }
+        let insn = "    mov.u32 %_t0, 0;\n"
+        let body = ""
+        for _ in 0..8191 { body.push(insn) }
+        let exact = a.ptx.replace("    ret;", "${body}    ret;")
+        assert mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(exact), exact) is .Ok
+        let over = exact.replace("    ret;", "${insn}    ret;")
+        assert mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(over), over) is .Rejected
+    }
+}

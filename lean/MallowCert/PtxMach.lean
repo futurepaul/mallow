@@ -31,7 +31,7 @@ def PtxType.parse (s : String) : Option PtxType :=
   [.pred, .b16, .b32, .b64, .u8, .u16, .u32, .u64, .s8, .s16, .s32, .s64, .f16, .f32, .v4_f32, .v4_u32].find? fun v => v.text == s
 
 inductive Op where
-  | mov | neg | notOp | addOp | subOp | mulOp | mul_lo | mul_wide | mad_lo | divOp | rem | minOp | maxOp | andOp | orOp | xorOp | shl | shr | selp | div_rn | fma_rn | rsqrt_approx | rcp_approx | ex2_approx | sqrt_rn | sin_approx | cos_approx | lg2_approx | sqrt_approx | absOp | clz | popc | brev
+  | mov | neg | notOp | addOp | subOp | mulOp | mul_lo | mul_wide | mad_lo | divOp | rem | minOp | maxOp | andOp | orOp | xorOp | shl | shr | selp | add_rn | sub_rn | mul_rn | dp4a_s | dp4a_u | div_rn | fma_rn | rsqrt_approx | rcp_approx | ex2_approx | sqrt_rn | sin_approx | cos_approx | lg2_approx | sqrt_approx | absOp | clz | popc | brev
   deriving BEq, Repr, Inhabited
 
 def Op.text : Op → String
@@ -54,6 +54,11 @@ def Op.text : Op → String
   | .shl => "shl"
   | .shr => "shr"
   | .selp => "selp"
+  | .add_rn => "add.rn"
+  | .sub_rn => "sub.rn"
+  | .mul_rn => "mul.rn"
+  | .dp4a_s => "dp4a.s32"
+  | .dp4a_u => "dp4a.u32"
   | .div_rn => "div.rn"
   | .fma_rn => "fma.rn"
   | .rsqrt_approx => "rsqrt.approx"
@@ -70,7 +75,7 @@ def Op.text : Op → String
   | .brev => "brev"
 
 def Op.parse (s : String) : Option Op :=
-  [.mov, .neg, .notOp, .addOp, .subOp, .mulOp, .mul_lo, .mul_wide, .mad_lo, .divOp, .rem, .minOp, .maxOp, .andOp, .orOp, .xorOp, .shl, .shr, .selp, .div_rn, .fma_rn, .rsqrt_approx, .rcp_approx, .ex2_approx, .sqrt_rn, .sin_approx, .cos_approx, .lg2_approx, .sqrt_approx, .absOp, .clz, .popc, .brev].find? fun v => v.text == s
+  [.mov, .neg, .notOp, .addOp, .subOp, .mulOp, .mul_lo, .mul_wide, .mad_lo, .divOp, .rem, .minOp, .maxOp, .andOp, .orOp, .xorOp, .shl, .shr, .selp, .add_rn, .sub_rn, .mul_rn, .dp4a_s, .dp4a_u, .div_rn, .fma_rn, .rsqrt_approx, .rcp_approx, .ex2_approx, .sqrt_rn, .sin_approx, .cos_approx, .lg2_approx, .sqrt_approx, .absOp, .clz, .popc, .brev].find? fun v => v.text == s
 
 inductive Cmp where
   | eq | ne | neu | lt | le | gt | ge
@@ -89,7 +94,7 @@ def Cmp.parse (s : String) : Option Cmp :=
   [.eq, .ne, .neu, .lt, .le, .gt, .ge].find? fun v => v.text == s
 
 inductive Special where
-  | tid_x | tid_y | tid_z | ctaid_x | ctaid_y | ctaid_z | ntid_x | ntid_y | ntid_z
+  | tid_x | tid_y | tid_z | ctaid_x | ctaid_y | ctaid_z | ntid_x | ntid_y | ntid_z | nctaid_x
   deriving BEq, Repr, Inhabited
 
 def Special.text : Special → String
@@ -102,9 +107,10 @@ def Special.text : Special → String
   | .ntid_x => "ntid.x"
   | .ntid_y => "ntid.y"
   | .ntid_z => "ntid.z"
+  | .nctaid_x => "nctaid.x"
 
 def Special.parse (s : String) : Option Special :=
-  [.tid_x, .tid_y, .tid_z, .ctaid_x, .ctaid_y, .ctaid_z, .ntid_x, .ntid_y, .ntid_z].find? fun v => v.text == s
+  [.tid_x, .tid_y, .tid_z, .ctaid_x, .ctaid_y, .ctaid_z, .ntid_x, .ntid_y, .ntid_z, .nctaid_x].find? fun v => v.text == s
 
 inductive Space where
   | global | global_cs | shared
@@ -245,8 +251,8 @@ def Op.arity : Op → Nat
   | .mov | .neg | .notOp | .rsqrt_approx | .rcp_approx | .ex2_approx | .sqrt_rn
   | .sin_approx | .cos_approx | .lg2_approx | .sqrt_approx | .absOp | .clz | .popc | .brev => 1
   | .addOp | .subOp | .mulOp | .mul_lo | .mul_wide | .divOp | .rem | .minOp | .maxOp
-  | .andOp | .orOp | .xorOp | .shl | .shr | .div_rn => 2
-  | .mad_lo | .selp | .fma_rn => 3
+  | .andOp | .orOp | .xorOp | .shl | .shr | .div_rn | .add_rn | .sub_rn | .mul_rn => 2
+  | .mad_lo | .selp | .fma_rn | .dp4a_s | .dp4a_u => 3
 
 inductive PtxInsn where
   | label (name : String)
@@ -370,6 +376,10 @@ def decodeInsn (line : String) : Option PtxInsn := do
     let [a,b] := src | none
     return .setp (← Cmp.parse (← op.head?)) t d (← Arg.parse a) (← Arg.parse b)
   let operation ← Op.parse (String.intercalate "." op.reverse)
+  match operation with
+  | .dp4a_s | .dp4a_u => guard (t == .s32)
+  | .add_rn | .sub_rn | .mul_rn => guard (t == .f32)
+  | _ => pure ()
   guard (src.length == operation.arity)
   return .alu operation t d (← src.mapM Arg.parse)
 

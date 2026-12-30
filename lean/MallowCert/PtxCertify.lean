@@ -38,7 +38,7 @@ structure PtxPolicy where
   entry : String
   threads : Nat
   buffers : List BufferSpec
-  floats : List String := []
+  scalars : List (PtxType × String) := []
   deriving Repr
 
 def conforms (a : Launch) (b : BufferSpec) : Bool :=
@@ -112,11 +112,18 @@ def wellFormed (m : PtxModule) : PtxInsn → Bool
   | .warp op d args => (m.regType d).isSome && args.length == op.arity && args.all m.hasArg
   | .unpack lo hi x => m.regType lo == some .b16 && m.regType hi == some .b16 && m.hasArg x
 
+def scalarOK (ty : PtxType) (name : String) : Bool :=
+  match ty with
+  | .f32 | .u32 | .s32 => true
+  | .u64 => !(name.endsWith "_ptr" || name.endsWith "_len")
+  | _ => false
+
 def structureOK (m : PtxModule) (p : PtxPolicy) : Bool :=
-  m.code.size ≤ 1024 && m.name == p.entry && m.threads == p.threads && 0 < m.threads && m.threads ≤ 1024 &&
+  m.code.size ≤ 8192 && m.name == p.entry && m.threads == p.threads && 0 < m.threads && m.threads ≤ 1024 &&
+  p.scalars.all (fun (t,name) => scalarOK t name) &&
   m.params == (p.buffers.flatMap fun b =>
     [(.u64,"param_" ++ b.name ++ "_ptr"),(.u64,"param_" ++ b.name ++ "_len")]) ++
-      p.floats.map (fun s => (.f32,s)) &&
+      p.scalars &&
   (m.params.map Prod.snd).Nodup && (m.shared.map Prod.fst).Nodup &&
   (m.regs.flatMap fun pair => pair.2.map PtxReg.text).Nodup &&
   (m.code.toList.filterMap fun insn =>
@@ -129,33 +136,24 @@ def Term.val (u : Input) (x : Term) := x.eval u (fun _ => 0)
 
 def Term.known : Term → Bool
   | .reg .. | .top => false
+  | .tri _ x y z => x.known && y.known && z.known
   | .low x => x.known
   | .bin _ x y => x.known && y.known
   | _ => true
 
-def Term.stable : Term → Bool
-  | .idx => false
-  | .low x => x.stable
-  | .bin _ x y => x.stable && y.stable
-  | _ => true
-
 def Term.uniform : Term → Bool
-  | .idx | .tid | .reg .. | .top => false
+  | .idx .. | .sym .. | .tid | .reg .. | .top => false
   | .low x => x.uniform
   | .bin _ x y => x.uniform && y.uniform
+  | .tri _ x y z => x.uniform && y.uniform && z.uniform
   | _ => true
 
-theorem stable_val {x : Term} (h : x.stable) (u : Input) (i : Nat) :
-    x.val {u with idx := i} = x.val u := by
-  unfold Term.val
-  induction x <;> simp_all [Term.stable,Term.eval]
-
-def common (u : Input) : Input := {u with tid := 0, idx := 0}
+def common (u : Input) : Input := {u.real with tid := 0}
 
 theorem uniform_val {x : Term} (h : x.uniform) (u : Input) :
     x.val (common u) = x.val u := by
   unfold Term.val
-  induction x <;> simp_all [Term.uniform,Term.eval,common]
+  induction x <;> simp_all [Term.uniform,Term.eval,common,Input.real]
 
 def narrow : Term → Term
   | .num n => .num (n % 2^32)
@@ -171,7 +169,8 @@ theorem narrow_known (x : Term) : (narrow x).known = x.known := by
 
 def substTerm (s : Symbols) : Term → Term
   | .reg r => s r
-  | .idx => .num 0
+  | .idx .. | .sym .. => .num 0
+  | .tri op x y z => .tri op (substTerm s x) (substTerm s y) (substTerm s z)
   | .low x => narrow (substTerm s x)
   | .bin op x y => .bin op (substTerm s x) (substTerm s y)
   | x => x
@@ -181,11 +180,16 @@ def Models (u : Input) (s : Symbols) (r : Regs) :=
 
 theorem subst_sound {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
     (x : Term) (k : (substTerm s x).known) :
-    x.eval {u with idx := 0} r = (substTerm s x).val u := by
+    x.eval u.real r = (substTerm s x).val u := by
   induction x with
+  | idx => simp [Term.eval,Input.real,Term.val,substTerm]
   | reg d => exact h d k
   | low x ih =>
     rw [substTerm,narrow_val,Term.eval,ih (by simpa [substTerm,narrow_known] using k)]
+  | tri op x y z ih jh kh =>
+    simp only [substTerm,Term.known,Bool.and_eq_true] at k
+    rw [Term.eval,ih k.1.1,jh k.1.2,kh k.2]
+    rfl
   | bin op x y ih jh =>
     simp only [substTerm,Term.known,Bool.and_eq_true] at k
     rw [Term.eval,ih k.1,jh k.2]
@@ -194,24 +198,37 @@ theorem subst_sound {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
 
 theorem model_put {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
     (d : PtxReg) (x : Term) :
-    Models u (put s d (substTerm s x)) (put r d (x.eval {u with idx := 0} r)) := by
+    Models u (put s d (substTerm s x)) (put r d (x.eval u.real r)) := by
   intro i
   unfold put
   split
   · exact subst_sound h x
   · exact h i
 
-theorem model_forget {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
-    (ds : List PtxReg) (data : Regs) :
-    Models u (overwrite s ds (fun _ => .top)) (overwrite r ds data) := by
-  intro i
-  unfold overwrite
-  split
-  · simp [Term.known]
-  · exact h i
-
 abbrev Path := List Term
 def Holds (u : Input) (path : Path) := ∀ x ∈ path, x.val u ≠ 0
+
+/-- A taken and.pred implies both tests. Even for arbitrary bits,
+    a nonzero bitwise conjunction entails two nonzero inputs. -/
+def assumeTrue : Term → Path → Path
+  | .bin .band a b, path => assumeTrue a (assumeTrue b path)
+  | x,path => x :: path
+
+theorem assumeTrue_sound {u path x} (hp : Holds u path) (hx : Term.val u x ≠ 0) :
+    Holds u (assumeTrue x path) := by
+  induction x, path using assumeTrue.induct with
+  | case1 a b path ih jh =>
+    have pair : a.val u ≠ 0 ∧ b.val u ≠ 0 := by
+      change (a.val u &&& b.val u) % 2^32 ≠ 0 at hx
+      constructor <;> intro he <;> simp [he] at hx
+    rw [assumeTrue]
+    exact jh (ih hp pair.2) pair.1
+  | case2 x path he =>
+    rw [assumeTrue] <;> try exact he
+    intro y hy
+    rcases List.mem_cons.mp hy with rfl | hy
+    · exact hx
+    · exact hp _ hy
 
 def threadsIV (m : PtxModule) := tidRange m.threads
 def blocksIV := Interval.range 0#64 2147483646#64
@@ -230,19 +247,34 @@ theorem input_ranges {m p u} (h : Valid m p u) :
 /-- A loop-carried aligned index leaves space for the next guard. -/
 def IndexOK (i : Nat) := i + 4 < 2^32 ∧ i % 4 = 0
 
-def indexBits : Term → Tnum
-  | .low (.bin .shl _ (.num 2)) | .low .idx => Tnum.u32Any.shlConstBits 2#64 .w32
-  | _ => Tnum.unknown
+def aligned4 : Term → Bool
+  | .num n => n % 4 == 0
+  | .idx .. => true
+  | .low x => aligned4 x
+  | .bin .shl _ (.num n) => 2 ≤ n
+  | .bin .mul32 _ (.num n) => n % 4 == 0
+  | .bin .add32 x (.num c) => aligned4 x && c % 4 == 0
+  | _ => false
 
-theorem index_aligned {u : Input} (hi : IndexOK u.idx) (x : Term)
-    (h : (indexBits x).isAligned 4#64) : x.val u % 4 = 0 := by
-  unfold indexBits at h
-  split at h
-  · simp [Term.val,Term.eval,Bin.eval,Nat.shiftLeft_eq]
-  · unfold IndexOK at hi
-    simp [Term.val,Term.eval]
+theorem aligned_sound (u : Input) (x : Term) (h : aligned4 x) : x.val u % 4 = 0 := by
+  induction x using aligned4.induct <;> rw [aligned4] at h <;> try contradiction
+  case case4 a n =>
+    have hn : 2 ≤ min 32 n := by simp at h; omega
+    have hd : 4 ∣ 2 ^ min 32 n := Nat.pow_dvd_pow 2 hn
+    have := Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hd (Nat.dvd_mul_left _ (a.val u)))
+    simp [Term.val,Term.eval,Bin.eval,Nat.shiftLeft_eq] at this ⊢
     omega
-  · contradiction
+  case case5 a n =>
+    have := Nat.mod_eq_zero_of_dvd (Nat.dvd_trans
+      (Nat.dvd_of_mod_eq_zero (beq_iff_eq.mp h)) (Nat.dvd_mul_left _ (a.val u)))
+    simp [Term.val,Term.eval,Bin.eval] at this ⊢
+    omega
+  case case6 a c ih =>
+    obtain ⟨ha,hc⟩ := Bool.and_eq_true_iff.mp h
+    have := ih ha
+    simp [Term.val,Term.eval,Bin.eval] at hc this ⊢
+    omega
+  all_goals simp_all [Term.val,Term.eval] <;> omega
 
 theorem buffer_facts {m p u} (v : Valid m p u) {b} (hb : b ∈ p.buffers) :
     let a := u.launch
@@ -258,49 +290,226 @@ theorem buffer_facts {m p u} (v : Valid m p u) {b} (hb : b ∈ p.buffers) :
   exact ⟨mem,of_decide_eq_true (Bool.and_eq_true_iff.mp
     (List.all_eq_true.mp ha.1.1.2 _ mem)).1,hs,hal,hw,hl,hu⟩
 
-def globalOK (p : PtxPolicy) (path : Path) (name : String) (x : Term)
-    (width : Nat) (w : Bool) : Bool :=
-  let i := Term.low x
-  p.buffers.any fun b => b.name == name && (!w || b.writable) && (
-    (width == 4 && path.contains (.bin .lt i (.len b.atLeast))) ||
-    (width == 16 && (indexBits i).isAligned 4#64 &&
-      path.contains (.bin .le (.bin .add64 i (.num 4)) (.len b.atLeast))))
-
 theorem test_true {P : Prop} [Decidable P] (h : (if P then 1 else 0 : Nat) ≠ 0) : P := by
   split at h <;> simp_all
 
+def word : Term → Bool
+  | .num n => n < 2^32
+  | .low .. | .bin .add32 .. | .bin .mul32 .. => true
+  | _ => false
+
+theorem word_sound {x : Term} (u : Input) (h : word x) : x.val u < 2^32 := by
+  unfold word at h
+  split at h <;> simp [Term.val,Term.eval,Bin.eval] at * <;> omega
+
+def below (path : Path) (a b : Term) : Bool :=
+  a == b || path.contains (.bin .le a b) || match a,b with
+    | .num m,.num n => m ≤ n
+    | .low x,y => x == y
+    | _,_ => false
+
+theorem below_sound {u path a b} (h : Holds u path) (ok : below path a b) :
+    a.val u ≤ b.val u := by
+  simp only [below,Bool.or_eq_true,beq_iff_eq,List.contains_iff_mem] at ok
+  rcases ok with (rfl|hp)|ok
+  · exact Nat.le_refl _
+  · exact test_true (h _ hp)
+  · split at ok <;> try contradiction
+    · exact of_decide_eq_true ok
+    · cases beq_iff_eq.mp ok
+      exact Nat.mod_le _ _
+
+/-- Offsets are added modulo 2^32. This can only reduce the upper bound. -/
+def offsetOK (i base : Term) (w span : Nat) : Bool :=
+  (i == base && w ≤ span) || match i with
+  | .low (.bin .add32 x (.num c)) => narrow x == base && c + w ≤ span
+  | _ => false
+
+theorem offset_sound {i base w span} (u : Input) (ok : offsetOK i base w span) :
+    i.val u + w ≤ base.val u + span := by
+  simp only [offsetOK,Bool.or_eq_true,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  rcases ok with ⟨rfl,hle⟩ | ok
+  · omega
+  split at ok <;> try contradiction
+  simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+  obtain ⟨rfl,hc⟩ := ok
+  rw [narrow_val]
+  simp [Term.val,Term.eval,Bin.eval]
+  omega
+
+def windowOK (i lhs : Term) (w extra : Nat) : Bool :=
+  offsetOK i lhs w extra || match lhs with
+  | .bin .add64 base (.num k) =>
+    word base && k ≤ 2^32 && offsetOK i base w (k+extra)
+  | _ => false
+
+theorem window_sound {i lhs w extra} (u : Input) (ok : windowOK i lhs w extra) :
+    i.val u + w ≤ lhs.val u + extra := by
+  rcases Bool.or_eq_true_iff.mp ok with ok|ok
+  · exact offset_sound u ok
+  split at ok <;> try contradiction
+  simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
+  obtain ⟨⟨hw,hk⟩,ho⟩ := ok
+  have hs := word_sound u hw
+  have hoff := offset_sound u ho
+  simp only [Term.val,Term.eval,Bin.eval] at hs hoff ⊢
+  omega
+
+def constOK (i limit : Term) (w : Nat) : Bool :=
+  match i,limit with
+  | .num j,.num n => j + w ≤ n
+  | .low (.bin .band _ (.num mask)),.num n => mask + w ≤ n
+  | _,_ => false
+
+theorem const_sound {i limit w} (u : Input) (ok : constOK i limit w) :
+    i.val u + w ≤ limit.val u := by
+  unfold constOK at ok
+  split at ok <;> try contradiction
+  · exact of_decide_eq_true ok
+  · rename_i x mask n
+    have := @Nat.and_le_right (x.val u) mask
+    simp [Term.val,Term.eval,Bin.eval] at *
+    omega
+
+/-- Compare the *wide* area. A truncated u32 area alone proves
+    nothing unless the dimensions establish that it did not overflow. -/
+def areaOK (path : Path) (rows cols limit : Term) :=
+  word rows && word cols && (below path (.bin .mul64 rows cols) limit ||
+    match rows,cols with
+    | .num m,.num n => m*n < 2^32 &&
+      (below path (.num (m*n)) limit ||
+       below path (.low (.bin .mul32 rows cols)) limit)
+    | _,_ => false)
+
+theorem area_sound {u path rows cols limit} (h : Holds u path)
+    (ok : areaOK path rows cols limit) : rows.val u * cols.val u ≤ limit.val u := by
+  obtain ⟨hw,ok⟩ := Bool.and_eq_true_iff.mp ok
+  obtain ⟨hr,hc⟩ := Bool.and_eq_true_iff.mp hw
+  rcases Bool.or_eq_true_iff.mp ok with wide|small
+  · have bound := below_sound h wide
+    have sz : rows.val u * cols.val u < 2^64 := by
+      change _ < 2^32 * 2^32
+      exact Nat.mul_lt_mul_of_lt_of_lt (word_sound u hr) (word_sound u hc)
+    change (rows.val u * cols.val u) % 2^64 ≤ limit.val u at bound
+    rwa [Nat.mod_eq_of_lt sz] at bound
+  · split at small <;> try contradiction
+    simp only [Bool.and_eq_true,Bool.or_eq_true,decide_eq_true_eq] at small
+    rcases small with ⟨hn,hb|hb⟩
+    all_goals
+      have := below_sound h hb
+      simp [Term.val,Term.eval,Bin.eval] at this ⊢
+      omega
+
+theorem rectangular_index {r c rows cols : Nat} (hr : r < rows) (hc : c < cols) :
+    r * cols + c < rows * cols := by
+  have := Nat.mul_le_mul_right cols hr
+  rw [Nat.succ_mul] at this
+  omega
+
+theorem rectangular_no_wrap {r c rows cols : Nat} (hr : r < rows) (hc : c < cols)
+    (fits : rows * cols ≤ 2^32) :
+    (r * cols % 2^32 + c) % 2^32 = r * cols + c := by
+  have := rectangular_index hr hc
+  omega
+
+def rowOK (path : Path) (r cols c limit : Term) :=
+  word r && word c && path.contains (.bin .lt c cols) &&
+    path.any fun test => match test with
+    | .bin .lt j rows => j == r && areaOK path rows cols limit
+    | _ => false
+
+theorem row_sound {u path r cols c limit} (h : Holds u path) (ok : rowOK path r cols c limit) :
+    r.val u * cols.val u + c.val u < limit.val u := by
+  simp only [rowOK,Bool.and_eq_true,List.contains_iff_mem,List.any_eq_true] at ok
+  obtain ⟨⟨_,hc⟩,t,ht,hr⟩ := ok
+  split at hr <;> try contradiction
+  simp only [Bool.and_eq_true,beq_iff_eq] at hr
+  obtain ⟨rfl,area⟩ := hr
+  apply Nat.lt_of_lt_of_le _ (area_sound h area)
+  exact rectangular_index (test_true (h _ ht)) (test_true (h _ hc))
+
+def rectOK (path : Path) (i limit : Term) : Bool :=
+  match i with
+  | .low (.bin .add32 (.bin .mul32 r n) c)
+  | .low (.bin .add32 (.low (.bin .mul32 r n)) c) => rowOK path r n c limit
+  | _ => false
+
+theorem rect_sound {u path i limit} (h : Holds u path) (ok : rectOK path i limit) :
+    i.val u + 1 ≤ limit.val u := by
+  unfold rectOK at ok
+  split at ok <;> try contradiction
+  all_goals
+    have := row_sound h ok
+    simp [Term.val,Term.eval,Bin.eval] at this ⊢
+    omega
+
+def covers (path : Path) (i limit : Term) (w : Nat) : Bool :=
+  constOK i limit w || path.any fun test => match test with
+    | .bin .lt lhs rhs => below path rhs limit && windowOK i lhs w 1
+    | .bin .le lhs rhs => below path rhs limit && windowOK i lhs w 0
+    | _ => false
+
+theorem covers_sound {u path i limit w} (h : Holds u path) (ok : covers path i limit w) :
+    i.val u + w ≤ limit.val u := by
+  rcases Bool.or_eq_true_iff.mp ok with hc | ok
+  · exact const_sound u hc
+  obtain ⟨test,ht,hg⟩ := List.any_eq_true.mp ok
+  split at hg <;> try contradiction
+  all_goals
+    obtain ⟨hb,hw⟩ := Bool.and_eq_true_iff.mp hg
+    have := below_sound h hb
+    have := window_sound u hw
+    have hh := h _ ht
+    simp only [Term.val,Term.eval,Bin.eval] at *
+    have := test_true hh
+    omega
+
+def extentOK (path : Path) (i limit : Term) (width : Nat) : Bool :=
+  (width == 4 && (covers path i limit 1 || rectOK path i limit)) ||
+  (width == 16 && aligned4 i && covers path i limit 4)
+
+theorem extent_sound {u path i limit width base} (h : Holds u path) (al : base % 16 = 0)
+    (ok : extentOK path i limit width) :
+    i.val u * 4 + width ≤ limit.val u * 4 ∧ (base + i.val u * 4) % width = 0 := by
+  simp only [extentOK,Bool.or_eq_true,Bool.and_eq_true,beq_iff_eq] at ok
+  rcases ok with ⟨rfl,hc|hr⟩|⟨⟨rfl,ha⟩,hc⟩
+  · have := covers_sound h hc
+    omega
+  · have := rect_sound h hr
+    omega
+  · have := aligned_sound u _ ha
+    have := covers_sound h hc
+    omega
+
+def globalOK (p : PtxPolicy) (path : Path) (name : String) (x : Term)
+    (width : Nat) (w : Bool) : Bool :=
+  p.buffers.any fun b => b.name == name && (!w || b.writable) &&
+    (extentOK path (narrow x) (.len b.atLeast) width ||
+     extentOK path (narrow x) (.len b.name) width)
+
 theorem global_sound {m p u path name x t w sp} (v : Valid m p u) (h : Holds u path)
-    (hi : IndexOK u.idx) (hs : (sp == Space.shared) = false)
+    (hs : (sp == Space.shared) = false)
     (ok : globalOK p path name x (PtxType.bytes t) w) :
     Safe m u.launch (.access sp
-      ((Term.bin .add64 (.base name) (.bin .wide (.low x) (.num 4))).val u) t w) := by
+      ((Term.bin .add64 (.base name) (.bin .wide x (.num 4))).val u) t w) := by
   simp only [globalOK,List.any_eq_true,Bool.and_eq_true,Bool.or_eq_true,
-    Bool.not_eq_true',beq_iff_eq,List.contains_iff_mem] at ok
+    Bool.not_eq_true',beq_iff_eq] at ok
   obtain ⟨b,hb,⟨rfl,hw⟩,cases⟩ := ok
   obtain ⟨mem,⟨_,_,endLt⟩,stride,al,wr,hl,_⟩ := buffer_facts v hb
   rw [Buffer.bytes,stride] at endLt
   simp only [Safe,hs,Bool.false_eq_true,↓reduceIte]
-  suffices bound : (Term.low x).val u * 4 + t.bytes ≤ (u.launch.buf b.name).count * 4 ∧
-      ((u.launch.buf b.name).base + (Term.low x).val u * 4) % t.bytes = 0 by
-    simp only [Term.val,Term.eval,Bin.eval,Nat.mod_mod] at bound ⊢
+  suffices bound : (narrow x).val u * 4 + t.bytes ≤ (u.launch.buf b.name).count * 4 ∧
+      ((u.launch.buf b.name).base + (narrow x).val u * 4) % t.bytes = 0 by
+    rw [narrow_val] at bound
+    simp only [Term.val,Term.eval,Bin.eval] at bound ⊢
     simp only [show 4 % 2^32 = 4 from rfl]
     rw [Nat.mod_eq_of_lt (show (u.launch.buf b.name).base + (x.eval u (fun _ => 0) % 2^32) * 4 < 2^64 by omega)]
     refine ⟨?_,?_,_,mem,by grind,?_,?_⟩ <;> try rw [Buffer.bytes,stride]
     all_goals omega
-  rcases cases with ⟨ht,hp⟩ | ⟨⟨ht,ha⟩,hp⟩
-  · have hh := h _ hp
-    simp [Term.val,Term.eval,Bin.eval] at hh
-    have := test_true hh
-    rw [ht]
-    simp [Term.val,Term.eval]
-    omega
-  · have hh := h _ hp
-    have align := index_aligned hi _ ha
-    simp [Term.val,Term.eval,Bin.eval] at hh align
-    have := test_true hh
-    rw [ht]
-    simp [Term.val,Term.eval]
-    omega
+  rcases cases with hp | hp
+  · obtain ⟨hle,ha⟩ := extent_sound h al hp
+    exact ⟨Nat.le_trans hle (Nat.mul_le_mul_right 4 hl),ha⟩
+  · exact extent_sound h al hp
 
 def tidTerm := Term.low .tid
 
@@ -359,34 +568,44 @@ theorem shared_limit_sound {m p u path x n} (v : Valid m p u) (h : Holds u path)
     <;> omega
 
 def sharedOK (m : PtxModule) (path : Path) (name : String) (x : Term) (width : Nat) : Bool :=
-  width == 4 && (sharedLimit m path x).any fun n =>
-    n % 4 == 0 && m.shared.any fun b => b.1 == name && n + 4 ≤ b.2
+  m.shared.any fun b => b.1 == name && (
+    (width == 4 && (sharedLimit m path x).any fun n => n % 4 == 0 && n + 4 ≤ b.2) ||
+    match x with
+    | .bin .wide i (.num 4) => extentOK path (narrow i) (.num (b.2/4)) width
+    | _ => false)
 
 theorem shared_sound {m p u path name x t w} (v : Valid m p u) (h : Holds u path)
     (ok : sharedOK m path name x (PtxType.bytes t)) :
     Safe m u.launch (.access .shared ((Term.bin .add64 (.shared name) x).val u) t w) := by
-  simp only [sharedOK,Bool.and_eq_true,beq_iff_eq,Option.any_eq_true,
+  simp only [sharedOK,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,Option.any_eq_true,
     List.any_eq_true,decide_eq_true_eq] at ok
-  obtain ⟨ht,n,hn,ha,⟨name,size⟩,hb,rfl,hs⟩ := ok
+  obtain ⟨⟨name,size⟩,hb,rfl,cases⟩ := ok
   obtain ⟨al,bound⟩ := v.shared name size hb
-  obtain ⟨hx,hal⟩ := shared_limit_sound v h hn ha
-  simp only [Safe,ht,Term.val,Term.eval,Bin.eval] at *
-  refine ⟨?_,?_,?_⟩
-  · omega
-  · omega
-  · simp only [show (Space.shared == Space.shared) = true from rfl,↓reduceIte]
-    exact ⟨name,size,hb,by omega,by omega⟩
+  suffices safe : x.val u + t.bytes ≤ size ∧
+      (u.launch.sharedBase name + x.val u) % t.bytes = 0 ∧ 0 < t.bytes by
+    simp only [Safe,Term.val,Term.eval,Bin.eval,show (Space.shared == Space.shared) = true from rfl,↓reduceIte] at safe ⊢
+    rw [Nat.mod_eq_of_lt (show u.launch.sharedBase name + x.eval u (fun _ => 0) < 2^64 by omega)]
+    exact ⟨safe.2.1,by omega,name,size,hb,by omega,by omega⟩
+  rcases cases with ⟨ht,n,hn,ha,hs⟩ | he
+  · obtain ⟨hx,hal⟩ := shared_limit_sound v h hn ha
+    rw [ht]
+    omega
+  · split at he <;> try contradiction
+    obtain ⟨hle,ha⟩ := extent_sound h al he
+    rw [narrow_val] at hle ha
+    simp only [Term.val,Term.eval,Bin.eval,show 4 % 2^32 = 4 from rfl] at hle ha ⊢
+    exact ⟨by omega,ha,by cases t <;> decide⟩
 
 def memoryOK (m : PtxModule) (p : PtxPolicy) (path : Path) (sp : Space)
     (t : PtxType) (w : Bool) (addr : Term) : Bool :=
   addr.known && match addr with
-  | .bin .add64 (.base name) (.bin .wide (.low x) (.num 4)) =>
+  | .bin .add64 (.base name) (.bin .wide x (.num 4)) =>
     sp != .shared && globalOK p path name x t.bytes w
   | .bin .add64 (.shared name) x => sp == .shared && sharedOK m path name x t.bytes
   | _ => false
 
 theorem memory_sound {m p u path sp t w s r d} (v : Valid m p u) (h : Holds u path)
-    (hi : IndexOK u.idx) (hr : Models u s r) (ok : memoryOK m p path sp t w (s d)) :
+    (hr : Models u s r) (ok : memoryOK m p path sp t w (s d)) :
     Safe m u.launch (.access sp (r d) t w) := by
   obtain ⟨k,ok⟩ := Bool.and_eq_true_iff.mp ok
   rw [hr d k]
@@ -394,7 +613,7 @@ theorem memory_sound {m p u path sp t w s r d} (v : Valid m p u) (h : Holds u pa
   · obtain ⟨hs,hg⟩ := Bool.and_eq_true_iff.mp ok
     rename_i he
     rw [he]
-    exact global_sound v h hi (by cases sp <;> first | rfl | contradiction) hg
+    exact global_sound v h (by cases sp <;> first | rfl | contradiction) hg
   · obtain ⟨hs,hg⟩ := Bool.and_eq_true_iff.mp ok
     rename_i he
     rw [he]
@@ -402,17 +621,37 @@ theorem memory_sound {m p u path sp t w s r d} (v : Valid m p u) (h : Holds u pa
     exact shared_sound v h hg
   · contradiction
 
-def divOK (t : PtxType) : Term → Bool
+def positive (path : Path) (step : Term) :=
+  path.contains (.bin .lt (.num 0) step) || path.contains (.bin .ne step (.num 0))
+
+theorem positive_sound {u path step} (h : Holds u path) (ok : positive path step) :
+    0 < step.val u := by
+  simp only [positive,Bool.or_eq_true,List.contains_iff_mem] at ok
+  rcases ok with hp|hp <;> have hl := h _ hp <;>
+    simp only [Term.val,Term.eval,Bin.eval] at hl ⊢ <;> have := test_true hl <;> omega
+
+def constantDivOK (t : PtxType) : Term → Bool
   | .num y => y % t.modulus != 0 && (!t.signed || y % t.modulus != t.modulus - 1)
   | _ => false
 
-theorem div_sound {m : PtxModule} {u s r t x y} (hr : Models u s r)
-    (h : divOK t (substTerm s y)) :
-    Safe m u.launch (division t x (y.eval {u with idx := 0} r)) := by
-  cases e : substTerm s y <;> rw [e] at h <;> try contradiction
-  rw [subst_sound hr y (by rw [e]; rfl),e]
-  simp [divOK,division,Safe,Term.val,Term.eval] at *
-  grind
+def divOK (path : Path) (t : PtxType) (y : Term) :=
+  constantDivOK t y || (t == .u32 && y.known && positive path (narrow y))
+
+theorem div_sound {m : PtxModule} {u s r path t x y} (hr : Models u s r) (hp : Holds u path)
+    (h : divOK path t (substTerm s y)) :
+    Safe m u.launch (division t x (y.eval u.real r)) := by
+  rcases Bool.or_eq_true_iff.mp h with h|h
+  · cases e : substTerm s y <;> rw [e] at h <;> try contradiction
+    rw [subst_sound hr y (by rw [e]; rfl),e]
+    simp [constantDivOK,division,Safe,Term.val,Term.eval] at *
+    grind
+  · simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨ht,hk⟩,hpos⟩ := h
+    cases t <;> try contradiction
+    have := positive_sound hp hpos
+    rw [narrow_val] at this
+    rw [subst_sound hr y hk]
+    exact ⟨Nat.ne_of_gt this,rfl⟩
 
 /-- Only a uniform branch can choose between different barrier schedules.
     A loop backedge has no exit schedule of its own. No sync may occur on
@@ -429,20 +668,21 @@ def Schedule.eval (u : Input) : Schedule → List Nat
   | .choice x a b => if x.val (common u) ≠ 0 then a.eval u else b.eval u
 
 structure Report where
-  back : Bool
+  back : List Nat
   out : Option Schedule
+  cost : Nat := 0
   deriving Repr
 
-def Report.fits (u : Input) (again goal : List Nat) (r : Report) :=
-  (r.back = true → goal = again) ∧ ∀ s, r.out = some s → goal = s.eval u
+def Report.fits (u : Input) (again : Nat → List Nat) (goal : List Nat) (r : Report) :=
+  (∀ id ∈ r.back, goal = again id) ∧ ∀ s, r.out = some s → goal = s.eval u
 
 def merge (x : Term) (a b : Report) : Option Report :=
   match a.out,b.out with
   | some l,some r =>
-    if l = r then some ⟨a.back || b.back,some l⟩
-    else if x.uniform && !a.back && !b.back then some ⟨false,some (.choice x l r)⟩
+    if l = r then some ⟨a.back ++ b.back,some l,a.cost + b.cost + 1⟩
+    else if x.uniform && a.back.isEmpty && b.back.isEmpty then some ⟨[],some (.choice x l r),a.cost + b.cost + 1⟩
     else none
-  | _,_ => some ⟨a.back || b.back,a.out.or b.out⟩
+  | _,_ => some ⟨a.back ++ b.back,a.out.or b.out,a.cost + b.cost + 1⟩
 
 theorem merge_sound {u again goal x a b c} (hm : merge x a b = some c)
     (hf : Report.fits u again goal c) :
@@ -464,8 +704,8 @@ theorem merge_sound {u again goal x a b c} (hm : merge x a b = some c)
       simp [Report.fits,ha,hb,Option.or] at * <;> grind
 
 def pushSync (pc : Nat) (r : Report) : Option Report := do
-  guard (!r.back)
-  return ⟨false,some (.sync pc (← r.out))⟩
+  guard r.back.isEmpty
+  return ⟨[],some (.sync pc (← r.out)),r.cost⟩
 
 theorem sync_sound {u again goal pc a b} (hp : pushSync pc a = some b)
     (hf : Report.fits u again goal b) :
@@ -474,12 +714,13 @@ theorem sync_sound {u again goal pc a b} (hp : pushSync pc a = some b)
   obtain ⟨ha,s,hs,rfl⟩ := hp
   exact ⟨s.eval u,hf.2 _ rfl,by simp [Report.fits,ha,hs]⟩
 
-/-- Header discovery is a heuristic. Both incoming and returning edges
-    must establish the proposed invariant. No trust in block order, names,
-    or the set of apparent writes is needed. -/
+/-- Each proof-search step owns one ghost snapshot. A loop rebinds its
+    snapshot on every iteration, leaving all enclosing snapshots intact. -/
 structure Loop where
   pc : Nat
+  id : Nat
   counter : PtxReg
+  vector : Bool
   keep : List PtxReg
   saved : Symbols
 
@@ -489,146 +730,259 @@ def writes : PtxInsn → List PtxReg
   | .mem false _ _ _ ds => ds
   | _ => []
 
-def suggest (m : PtxModule) (pc : Nat) (s : Symbols) : Option Loop := do
+/-- Discovery is only a heuristic. Both the incoming and returning edges
+    are checked, even when the apparent write set is incomplete. -/
+def suggest (m : PtxModule) (pc id : Nat) (s : Symbols) : Option Loop := do
   let .label label ← m.code[pc]? | none
-  let some endPC := m.code.findIdx? (· == .bra none label) | none
-  guard (endPC > pc)
-  let .alu .addOp .u32 _ [.reg i,_] ← m.code[pc+3]? | none
-  let dirty := (m.code.extract pc endPC).toList.flatMap writes
+  let body := m.code.extract pc m.code.size
+  let endPC ← body.findIdx? (· == .bra none label)
+  let ops := (body.extract 0 endPC).toList
+  let .setp cmp _ _ (.reg lhs) _ ← ops.find? (fun i => i matches .setp ..) | none
+  let vector := cmp == .le
+  let i ← if vector then do
+      let .alu .addOp .u32 _ [.reg i,_] ← ops.find? (fun op => writes op == [lhs]) | none
+      pure i
+    else match ops.find? (fun op => writes op == [lhs]) with
+      | some (.cvt .plain .u64 .u32 _ (.reg i)) => some i
+      | _ => some lhs
+  let dirty := ops.flatMap writes
   let keep := (m.regs.flatMap Prod.snd).filter fun r =>
-    !dirty.contains r && (s r).stable && (s r).known
-  return ⟨pc,i,keep,s⟩
+    !dirty.contains r && (s r).known
+  return ⟨pc,id,i,vector,keep,s⟩
+
+def Loop.index (l : Loop) : Term :=
+  .low (if l.vector then .idx l.id l.counter else .sym l.id l.counter)
 
 def Loop.header (l : Loop) : Symbols := fun d =>
-  if d = l.counter then .low .idx
-  else if l.keep.contains d then l.saved d else .top
+  if d = l.counter then l.index
+  else if l.keep.contains d then l.saved d else .sym l.id d
 
 def Loop.kept (l : Loop) (s : Symbols) :=
-  l.keep.all fun d => (l.saved d).stable && s d == l.saved d
+  l.keep.all fun d => (s d).known && s d == l.saved d
 
-theorem header_sound {l : Loop} {s u r i} (hm : Models u s r) (hk : l.kept s)
-    (hc : (s l.counter).known) (he : (s l.counter).val u = i) (hi : IndexOK i) :
-    Models {u with idx := i} l.header r := by
-  intro d
-  unfold Loop.header
-  split
-  · subst d
-    intro _
-    rw [hm _ hc,he]
-    exact (Nat.mod_eq_of_lt (by unfold IndexOK at hi; omega)).symm
-  · split
-    · rename_i hd
-      have hh := List.all_eq_true.mp hk d (List.contains_iff_mem.mp hd)
-      simp only [Bool.and_eq_true,beq_iff_eq] at hh
-      intro h
-      rw [stable_val hh.1,← hh.2]
-      exact hm _ (hh.2.symm ▸ h)
-    · simp [Term.known]
+def Loop.preserves (l : Loop) (u : Input) (r : Regs) :=
+  ∀ d ∈ l.keep, r d = (l.saved d).val u
+
+theorem kept_sound {l : Loop} {u s r} (h : Models u s r) (k : l.kept s) :
+    l.preserves u r := by
+  intro d hd
+  have hk := List.all_eq_true.mp k d hd
+  simp only [Bool.and_eq_true,beq_iff_eq] at hk
+  rw [h d hk.1,hk.2]
+
+def Loop.inv (l : Loop) (i : Nat) := i < 2^32 ∧ (l.vector → IndexOK i)
 
 def Loop.entryOK (l : Loop) (s : Symbols) :=
-  l.kept s && s l.counter == .low (.bin .shl tidTerm (.num 2))
+  l.kept s && (s l.counter).known && word (s l.counter) &&
+    (!l.vector || s l.counter == .low (.bin .shl tidTerm (.num 2)))
 
 theorem entry_sound {l : Loop} {m p u s r} (v : Valid m p u) (hm : Models u s r)
-    (ok : l.entryOK s) :
-    ∃ i, IndexOK i ∧ Models {u with idx := i} l.header r := by
-  simp only [Loop.entryOK,Bool.and_eq_true,beq_iff_eq] at ok
-  have hi : IndexOK ((s l.counter).val u) := by
-    have := v.tid
-    have := v.threads
-    rw [ok.2]
-    simp [IndexOK,tidTerm,Term.val,Term.eval,Bin.eval,Nat.shiftLeft_eq]
-    omega
-  exact ⟨_,hi,header_sound hm ok.1 (by rw [ok.2]; rfl) rfl hi⟩
+    (ok : l.entryOK s) : l.preserves u r ∧ l.inv (r l.counter) := by
+  simp only [Loop.entryOK,Bool.and_eq_true,Bool.or_eq_true,Bool.not_eq_true',beq_iff_eq] at ok
+  obtain ⟨⟨⟨hk,hc⟩,hw⟩,hv⟩ := ok
+  rw [hm _ hc]
+  refine ⟨kept_sound hm hk,word_sound u hw,fun h => ?_⟩
+  rw [hv.resolve_left (by simp [h])]
+  have := v.tid
+  have := v.threads
+  simp [IndexOK,tidTerm,Term.val,Term.eval,Bin.eval,Nat.shiftLeft_eq]
+  omega
 
-def loopGuard (name : String) : Term :=
-  .bin .le (.low (.bin .add32 (.low .idx) (.num 4)))
+def loopGuard (i : Term) (name : String) : Term :=
+  .bin .le (.low (.bin .add32 i (.num 4)))
     (.low (.bin .band (.low (.len name)) (.num 4294967292)))
 
-/-- Recover the step from the symbolic update. Require strict progress,
-    preserved alignment, and enough headroom for the next guard. -/
+def Term.ceiling : Term → Nat
+  | .num n => n
+  | .low .. => 2^32-1
+  | _ => 2^64
+
+def stepOK (path : Path) (step : Term) (limit : Nat) : Bool :=
+  match step with
+  | .num n => 0 < n && n ≤ limit
+  | _ => positive path step && path.any fun t => match t with
+      | .bin .le x (.num n) => x == step && n ≤ limit
+      | _ => false
+
+theorem step_sound {u path step limit} (h : Holds u path) (ok : stepOK path step limit) :
+    0 < step.val u ∧ step.val u ≤ limit := by
+  unfold stepOK at ok
+  split at ok
+  · simpa [Term.val,Term.eval] using ok
+  · simp only [Bool.and_eq_true,List.any_eq_true] at ok
+    obtain ⟨pos,t,ht,hb⟩ := ok
+    split at hb <;> try contradiction
+    simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at hb
+    obtain ⟨rfl,hn⟩ := hb
+    exact ⟨positive_sound h pos, Nat.le_trans (test_true (h _ ht)) hn⟩
+
+/-- A grid-stride product can itself wrap to zero. Require strict
+    positivity independently of the runtime headroom comparison. -/
+def runtimeStep (path : Path) (bound step : Term) :=
+  positive path step && word step &&
+    path.contains (.bin .le bound (.bin .sub64 (.num (2^32)) step))
+
+theorem runtimeStep_sound {u path bound step} (h : Holds u path) (ok : runtimeStep path bound step) :
+    0 < step.val u ∧ bound.val u + step.val u ≤ 2^32 := by
+  simp only [runtimeStep,Bool.and_eq_true,List.contains_iff_mem] at ok
+  obtain ⟨⟨hp,hw⟩,hh⟩ := ok
+  refine ⟨positive_sound h hp,?_⟩
+  have := word_sound u hw
+  have hb := h _ hh
+  simp only [Term.val,Term.eval,Bin.eval] at this hb ⊢
+  have := test_true hb
+  omega
+
+def strideOK (p : PtxPolicy) (path : Path) (i step : Term) :=
+  (p.buffers.any fun b =>
+    (path.contains (.bin .lt i (.len b.name)) || path.contains (.bin .lt i (.low (.len b.name)))) &&
+    stepOK path step (2^32 - b.maxCount)) ||
+  path.any fun t => match t with
+    | .bin .lt j bound => i == j && (stepOK path step (2^32 - bound.ceiling) || runtimeStep path bound step)
+    | _ => false
+
+theorem stride_sound {m p u path i step} (v : Valid m p u) (h : Holds u path)
+    (ok : strideOK p path i step) :
+    0 < step.val u ∧ i.val u + step.val u < 2^32 := by
+  simp only [strideOK,Bool.or_eq_true,List.any_eq_true,Bool.and_eq_true,List.contains_iff_mem] at ok
+  rcases ok with ⟨b,hb,hg,hs⟩ | ⟨t,ht,hg⟩
+  · obtain ⟨pos,le⟩ := step_sound h hs
+    obtain ⟨_,_,_,_,_,_,hl⟩ := buffer_facts v hb
+    rcases hg with hg|hg <;> have hh := h _ hg <;>
+      simp only [Term.val,Term.eval,Bin.eval] at hh ⊢ le pos <;> have := test_true hh <;> omega
+  · split at hg <;> try contradiction
+    rename_i j bound
+    simp only [Bool.and_eq_true,beq_iff_eq] at hg
+    obtain ⟨rfl,hs⟩ := hg
+    have lt : i.val u < bound.val u := test_true (h _ ht)
+    rcases Bool.or_eq_true_iff.mp hs with hs|hs
+    case inr =>
+      have := runtimeStep_sound h hs
+      omega
+    obtain ⟨pos,le⟩ := step_sound h hs
+    unfold Term.ceiling at le
+    split at le <;> simp [Term.val,Term.eval] at lt <;> unfold Term.val at * <;> omega
+
 def Loop.backOK (l : Loop) (p : PtxPolicy) (path : Path) (s : Symbols) :=
-  l.kept s && match s l.counter with
-  | .low (.bin .add32 (.low .idx) (.num step)) =>
-    0 < step && step % 4 == 0 &&
-    p.buffers.any fun b => b.maxCount + step < 2^32 && path.contains (loopGuard b.name)
-  | _ => false
+  l.kept s && (s l.counter).known && word (s l.counter) &&
+    match narrow (s l.counter) with
+    | .low (.bin .add32 i step) => i == l.index &&
+      if l.vector then
+        match step with
+        | .num n => 0 < n && n % 4 == 0 &&
+          p.buffers.any fun b => b.maxCount + n < 2^32 && path.contains (loopGuard i b.name)
+        | _ => false
+      else strideOK p path i step
+    | _ => false
 
 theorem back_sound {l : Loop} {m p u path s r} (v : Valid m p u) (hm : Models u s r)
-    (h : Holds u path) (hi : IndexOK u.idx) (ok : l.backOK p path s) :
-    ∃ i, u.idx < i ∧ IndexOK i ∧ Models {u with idx := i} l.header r := by
-  obtain ⟨hk,ok⟩ := Bool.and_eq_true_iff.mp ok
+    (h : Holds u path) (ok : l.backOK p path s) :
+    l.preserves u r ∧ l.index.val u < r l.counter ∧ l.inv (r l.counter) := by
+  simp only [Loop.backOK,Bool.and_eq_true] at ok
+  obtain ⟨⟨⟨hk,hc⟩,hw⟩,ok⟩ := ok
+  refine ⟨kept_sound hm hk,?_⟩
+  rw [hm _ hc,← Nat.mod_eq_of_lt (word_sound u hw),← narrow_val]
   split at ok <;> try contradiction
-  rename_i step he
-  simp only [Bool.and_eq_true,beq_iff_eq,List.any_eq_true,
-    decide_eq_true_eq,List.contains_iff_mem] at ok
-  obtain ⟨⟨pos,align⟩,b,hb,hmax,hg⟩ := ok
-  obtain ⟨_,_,_,_,_,_,hl⟩ := buffer_facts v hb
-  have hg := h _ hg
-  simp [loopGuard,Term.val,Term.eval,Bin.eval] at hg
-  have mask := @Nat.and_le_left ((u.launch.buf b.name).count % 4294967296) 4294967292
-  have inc : (s l.counter).val u = u.idx + step ∧ IndexOK (u.idx + step) := by
-    rw [he]
-    unfold IndexOK at *
-    simp [Term.val,Term.eval,Bin.eval]
+  rename_i i step he
+  rw [he]
+  obtain ⟨eq,ok⟩ := Bool.and_eq_true_iff.mp ok
+  have eq' := beq_iff_eq.mp eq
+  subst i
+  split at ok
+  · rename_i vec
+    split at ok <;> try contradiction
+    simp only [Bool.and_eq_true,beq_iff_eq,List.any_eq_true,
+      decide_eq_true_eq,List.contains_iff_mem] at ok
+    obtain ⟨⟨pos,align⟩,b,hb,hmax,hg⟩ := ok
+    obtain ⟨_,_,_,_,_,_,hl⟩ := buffer_facts v hb
+    have hh := h _ hg
+    simp [loopGuard,Loop.index,vec,Term.val,Term.eval,Bin.eval] at hh
+    have mask := @Nat.and_le_left ((u.launch.buf b.name).count % 4294967296) 4294967292
+    simp [Loop.inv,IndexOK,Loop.index,vec,Term.val,Term.eval,Bin.eval]
     omega
-  exact ⟨_,by omega,inc.2,header_sound hm hk (by rw [he]; rfl) inc.1 inc.2⟩
+  · rename_i vec
+    have hs := stride_sound v h ok
+    simp [Loop.inv,vec,Term.val,Term.eval,Bin.eval] at hs ⊢
+    omega
 
-/-- Bound the expanded term size, even when a sequence of arithmetic
-    assignments repeatedly doubles the size of its input expression. -/
+/-- Limit expression expansion. Long dependency chains can always be
+    summarized by an opaque result. This loses information, never safety. -/
 def Term.spend : Term → Nat → Option Nat
   | _, 0 => none
+  | .tri _ a b c, n+1 => ((a.spend n).bind b.spend).bind c.spend
   | .bin _ a b, n+1 => (a.spend n).bind b.spend
   | .low a, n+1 => a.spend n
   | _, n+1 => some n
 
-abbrev Checker := Nat → Symbols → Path → Option Loop → Option Report
+/-- Retain operations used in offset, masking, alignment or stride proofs.
+    Other lane-dependent ALU results only need a stable identity. -/
+def Term.compact : Term → Bool
+  | .tri .. | .bin .sub32 .. | .bin .div32 .. | .bin .rem32 ..
+  | .bin .min32 .. | .bin .max32 .. | .bin .bor .. | .bin .xor32 .. => true
+  | _ => false
 
-def inspect (m : PtxModule) (p : PtxPolicy) (go : Checker)
-    (pc : Nat) (s : Symbols) (path : Path) (lp : Option Loop) : Act → Option Report
+def record (n : Nat) (s : Symbols) (d : PtxReg) (x : Term) : Term :=
+  let t := substTerm s x
+  -- Uniform expressions are evaluated in the common CTA input at schedule choices.
+  if (t.spend 256).isSome && t.known && (t.uniform || !t.compact) then
+    t
+  else .sym n d
+
+def fresh (n : Nat) (s : Symbols) (ds : List PtxReg) : Symbols :=
+  overwrite s ds (.sym n)
+
+abbrev Checker := Nat → Symbols → Path → List Loop → Option Report
+
+def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Checker)
+    (pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Option Report
   | .fault => none
-  | .ret => some ⟨false,some .done⟩
-  | .assign d x =>
-    let term := substTerm s x
-    if (term.spend 256).isSome then go (pc+1) (put s d term) path lp else none
-  | .forget ds => go (pc+1) (overwrite s ds (fun _ => .top)) path lp
-  | .jump dest => go dest s path lp
+  | .ret => some ⟨[],some .done,0⟩
+  | .assign d x => go budget (pc+1) (put s d (record n s d x)) path lp
+  | .forget ds => go budget (pc+1) (fresh n s ds) path lp
+  | .jump dest => go budget dest s path lp
   | .branch d yes no => do
     guard (s d).known
-    let a ← go yes s (s d :: path) lp
-    let b ← go no s path lp
+    let a ← go (budget-1) yes s (assumeTrue (s d) path) lp
+    let b ← go (budget-1-a.cost) no s path lp
     merge (s d) a b
   | .sync ds => do
-    pushSync pc (← go (pc+1) (overwrite s ds (fun _ => .top)) path lp)
+    pushSync pc (← go budget (pc+1) (fresh n s ds) path lp)
   | .mem w sp t a ds =>
     if memoryOK m p path sp t w (s a) then
-      go (pc+1) (overwrite s ds (fun _ => .top)) path lp
+      go budget (pc+1) (fresh n s ds) path lp
     else none
-  | .divide t d _ y =>
-    if divOK t (substTerm s y) then go (pc+1) (overwrite s [d] (fun _ => .top)) path lp
+  | .divide t d x y rem =>
+    if divOK path t (substTerm s y) then
+      let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
+        else fresh n s [d]
+      go budget (pc+1) next path lp
     else none
 
-def closeLoop (r : Report) : Option Report := r.out.map fun plan => ⟨false,some plan⟩
+def closeLoop (id : Nat) (r : Report) : Report :=
+  { r with back := r.back.filter (· != id) }
 
 def check (m : PtxModule) (p : PtxPolicy) : Nat → Nat → Checker
   | 0, _ => fun _ _ _ _ => none
-  | n+1, splits => fun pc s path lp =>
-    let go := check m p n (if let .branch .. := fetch m pc then splits-1 else splits)
-    if splits == 0 then none else
-    if let some l := lp.filter (·.pc == pc) then
-      if l.backOK p path s then some ⟨true,none⟩ else none
-    else if let some l := suggest m pc s then
+  | n+1, budget => fun pc s path lp =>
+    let go := check m p n
+    if budget == 0 then none else
+    if let some l := lp.find? (·.pc == pc) then
+      if l.backOK p path s then some ⟨[l.id],none,0⟩ else none
+    else if let some l := suggest m pc n s then
       match fetch m pc with
       | .jump dest =>
-        if l.pc == pc && l.entryOK s then (go dest l.header [] (some l)).bind closeLoop else none
+        if l.pc == pc && l.id == n && l.entryOK s then
+          (go budget dest l.header path (l :: lp)).map (closeLoop n)
+        else none
       | _ => none
-    else inspect m p go pc s path lp (fetch m pc)
+    else inspect m p n budget go pc s path lp (fetch m pc)
 
 def Good (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r : Regs) (goal : List Nat) :=
-  ∃ es, Executes m {u with idx := 0} data k pc r es ∧
+  ∃ es, Executes m u.real data k pc r es ∧
     (∀ e ∈ es, Safe m u.launch e) ∧ syncs es = goal
 
 theorem Good.next {m u data k pc r e dest t rest goal}
-    (exec : advance {u with idx := 0} pc r (data k) (fetch m pc) = some (e,dest,t))
+    (exec : advance u.real pc r (data k) (fetch m pc) = some (e,dest,t))
     (safe : Safe m u.launch e) (tail : Good m u data (k+1) dest t rest)
     (eq : (e.syncPC.toList ++ rest) = goal) : Good m u data k pc r goal := by
   obtain ⟨es,run,h,hs⟩ := tail
@@ -636,101 +990,209 @@ theorem Good.next {m u data k pc r e dest t rest goal}
   rw [← eq,← hs]
   cases e <;> rfl
 
-def Resume (m : PtxModule) (u : Input) (data : Oracle) (lp : Option Loop)
-    (again : List Nat) :=
-  ∀ l, lp = some l → ∀ i, u.idx < i → IndexOK i → ∀ k r,
-    Models {u with idx := i} l.header r → Good m u data k l.pc r again
+def Resume (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
+    (again : Nat → List Nat) (n : Nat) :=
+  ∀ l ∈ lp, n ≤ l.id ∧ ∀ k r, l.index.val u < r l.counter → l.inv (r l.counter) →
+    l.preserves u r → Good m u data k l.pc r (again l.id)
 
-def Sound (m : PtxModule) (p : PtxPolicy) (go : Checker) :=
+/-- Universally quantify all unused snapshots. Consequently a new load
+    cannot accidentally inherit a bound on a previous register value. -/
+def State (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
+    (again : Nat → List Nat) (n : Nat) (s : Symbols) (path : Path) (r : Regs) :=
+  ∀ g : Oracle, (∀ j, n ≤ j → g j = u.ghosts j) →
+    let w := {u with ghosts := g}
+    Models w s r ∧ Holds w path ∧ Resume m w data lp again n
+
+def bindGhost (u : Input) (n : Nat) (r : Regs) : Input :=
+  { u with ghosts := fun j => if j = n then r else u.ghosts j }
+
+theorem State.next {m u data lp again n s path r t r'}
+    (st : State m u data lp again (n+1) s path r)
+    (transfer : ∀ w : Input, w.real = u.real → w.ghosts n = r' → Models w s r → Models w t r') :
+    State m (bindGhost u n r') data lp again n t path r' := by
+  intro g hg
+  obtain ⟨hm,hp,hr⟩ := st g (fun j hj => by rw [hg j (by omega)]; simp [bindGhost,show j ≠ n by omega])
+  refine ⟨transfer _ rfl (by simpa [bindGhost] using hg n (by omega)) hm,hp,?_⟩
+  intro l hl
+  exact ⟨Nat.le_of_succ_le (hr l hl).1,(hr l hl).2⟩
+
+theorem model_fresh {w s r n ds result} (hg : Input.ghosts w n = overwrite r ds result)
+    (hm : Models w s r) : Models w (fresh n s ds) (overwrite r ds result) := by
+  intro i
+  unfold fresh overwrite
+  split
+  · rename_i h
+    simp only [Term.val,Term.eval,hg,overwrite,h,↓reduceIte,implies_true]
+  · exact hm i
+
+theorem model_record {w s r n d x} (hg : Input.ghosts w n = put r d (x.eval w.real r))
+    (hm : Models w s r) : Models w (put s d (record n s d x)) (put r d (x.eval w.real r)) := by
+  simp only [record]
+  split
+  · exact model_put hm d x
+  · intro i
+    unfold put
+    split
+    · subst i
+      simp [Term.val,Term.eval,hg,put]
+    · exact hm i
+
+theorem schedule_real (s : Schedule) (u : Input) : s.eval u = s.eval u.real := by
+  induction s <;> simp_all [Schedule.eval,common,Input.real] <;> split <;> simp_all
+
+theorem Report.rebind {u again goal a} (fit : Report.fits u again goal a)
+    (n r) : a.fits (bindGhost u n r) again goal :=
+  ⟨fit.1,fun s hs => (fit.2 s hs).trans ((schedule_real s u).trans
+    (schedule_real s (bindGhost u n r)).symm)⟩
+
+def Sound (m : PtxModule) (p : PtxPolicy) (n : Nat) (go : Checker) :=
   ∀ {pc s path lp report}, go pc s path lp = some report →
-  ∀ {u data k r again goal}, Valid m p u → IndexOK u.idx → Models u s r → Holds u path →
-    Resume m u data lp again → report.fits u again goal → Good m u data k pc r goal
+  ∀ {u data k r again goal}, Valid m p u → State m u data lp again n s path r →
+    report.fits u again goal → Good m u data k pc r goal
 
-theorem inspect_sound {m p go} (ih : Sound m p go) {pc s path lp report}
-    (ok : inspect m p go pc s path lp (fetch m pc) = some report)
-    {u data k r again goal} (v : Valid m p u) (hi : IndexOK u.idx) (hr : Models u s r)
-    (h : Holds u path) (resume : Resume m u data lp again) (fit : report.fits u again goal) :
-    Good m u data k pc r goal := by
+theorem Valid.rebind {m p u} (v : Valid m p u) (n r) : Valid m p (bindGhost u n r) :=
+  ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩
+
+theorem Sound.next {m p n go} (ih : Sound m p n go) {pc s path lp report}
+    (ok : go pc s path lp = some report)
+    {u data k r again goal} (v : Valid m p u)
+    (st : State m (bindGhost u n r) data lp again n s path r)
+    (fit : report.fits u again goal) : Good m u data k pc r goal :=
+  ih ok (u := bindGhost u n r) (v.rebind _ _) st (Report.rebind fit _ _)
+
+theorem inspect_sound {m p n budget go} (ih : ∀ b, Sound m p n (go b)) {pc s path lp report}
+    (ok : inspect m p n budget go pc s path lp (fetch m pc) = some report)
+    {u data k r again goal} (v : Valid m p u) (st : State m u data lp again (n+1) s path r)
+    (fit : report.fits u again goal) : Good m u data k pc r goal := by
+  obtain ⟨hr,h,_⟩ := st u.ghosts (by simp)
   cases hf : fetch m pc <;> rw [hf,inspect] at ok
   case fault => contradiction
   case ret =>
     cases Option.some.inj ok
     exact ⟨[],.ret hf,by simp,(fit.2 _ rfl).symm⟩
   case assign d x =>
-    dsimp only at ok
-    split at ok <;> try contradiction
-    apply Good.next (rest := goal) (by rw [hf,advance]) (by trivial)
-      (ih ok v hi (model_put hr d x) h resume fit)
-    rfl
+    refine Good.next (rest := goal) (by rw [hf,advance]) (by trivial)
+      (Sound.next (ih _) ok v (st.next ?_) fit) rfl
+    intro w he hg hm
+    rw [← he] at hg ⊢
+    exact model_record hg hm
   case forget ds =>
-    apply Good.next (rest := goal) (by rw [hf,advance]) (by trivial)
-      (ih ok v hi (model_forget hr ds _) h resume fit)
-    rfl
+    exact Good.next (rest := goal) (by rw [hf,advance]) (by trivial)
+      (Sound.next (ih _) ok v (st.next fun _ _ hg hm => model_fresh hg hm) fit) rfl
   case jump dest =>
-    apply Good.next (rest := goal) (by rw [hf,advance]) (by trivial)
-      (ih ok v hi hr h resume fit)
-    rfl
+    exact Good.next (rest := goal) (by rw [hf,advance]) (by trivial)
+      (Sound.next (ih _) ok v (st.next fun _ _ _ hm => hm) fit) rfl
   case mem w sp t a ds =>
     split at ok <;> try contradiction
     rename_i hm
-    exact Good.next (rest := goal) (by rw [hf,advance]) (memory_sound v h hi hr hm)
-      (ih ok v hi (model_forget hr ds _) h resume fit) rfl
-  case divide t d x y =>
+    exact Good.next (rest := goal) (by rw [hf,advance]) (memory_sound v h hr hm)
+      (Sound.next (ih _) ok v (st.next fun _ _ hg he => model_fresh hg he) fit) rfl
+  case divide t d x y rem =>
     split at ok <;> try contradiction
     rename_i hd
-    exact Good.next (rest := goal) (by rw [hf,advance]) (div_sound hr hd)
-      (ih ok v hi (model_forget hr [d] _) h resume fit) rfl
+    refine Good.next (rest := goal) (by rw [hf,advance]; rfl) (div_sound hr h hd)
+      (Sound.next (ih _) ok v (st.next ?_) fit) rfl
+    intro w he hg hm
+    rw [← he] at hg ⊢
+    by_cases ht : (t == PtxType.u32) = true <;> simp only [ht,↓reduceIte] at hg ⊢
+    · exact model_record (x := .bin (if rem then .rem32 else .div32) x y) hg hm
+    · exact model_fresh hg hm
   case sync ds =>
     simp only [bind,Option.bind_eq_some_iff] at ok
     obtain ⟨a,ha,hp⟩ := ok
     obtain ⟨tail,eq,ft⟩ := sync_sound hp fit
     exact Good.next (e := .sync pc) (rest := tail) (by rw [hf,advance]) (by trivial)
-      (ih ha v hi (model_forget hr ds _) h resume ft) eq.symm
+      (Sound.next (ih _) ha v (st.next fun _ _ hg hm => model_fresh hg hm) ft) eq.symm
   case branch d yes no =>
     simp [guard,Option.bind_eq_some_iff] at ok
     obtain ⟨known,a,ha,b,hb,hm⟩ := ok
     obtain ⟨fa,fb⟩ := merge_sound hm fit
+    have st' := st.next (t := s) (r' := r) fun _ _ _ hm => hm
     refine Good.next (rest := goal) (by rw [hf,advance]) (by trivial) ?_ rfl
-    rw [hr _ known]
     split
     · rename_i ht
-      apply ih ha v hi hr _ resume (fa ht)
-      intro x hx
-      rcases List.mem_cons.mp hx with rfl | hx
-      · exact ht
-      · exact h _ hx
+      refine Sound.next (ih _) ha v ?_ (fa ((hr _ known) ▸ ht))
+      intro g hg
+      obtain ⟨hg',hp,hres⟩ := st' g hg
+      exact ⟨hg',assumeTrue_sound hp ((hg' _ known) ▸ ht),hres⟩
     · rename_i ht
-      exact ih hb v hi hr h resume (fb (by simpa using ht))
+      exact Sound.next (ih _) hb v st' (fb (by rw [← hr _ known]; simpa using ht))
 
-theorem schedule_idx (s : Schedule) (u : Input) (i : Nat) :
-    s.eval {u with idx := i} = s.eval u := by
-  induction s <;> simp_all [Schedule.eval,common] <;> split <;> simp_all
+theorem index_eval {l : Loop} {w : Input} {r : Regs}
+    (hg : w.ghosts l.id = r) (hi : l.inv (r l.counter)) :
+    l.index.val w = r l.counter := by
+  unfold Loop.index
+  split
+  · rename_i hv
+    have := hi.2 hv
+    unfold IndexOK at this
+    simp [Term.val,Term.eval,hg]
+    omega
+  · exact (congrArg (fun f : Regs => f l.counter % 2^32) hg).trans (Nat.mod_eq_of_lt hi.1)
 
-theorem loop_sound {m p go} (ih : Sound m p go) {l : Loop} {dest report plan}
-    (hf : fetch m l.pc = .jump dest) (ok : go dest l.header [] (some l) = some report)
-    (out : report.out = some plan) {u data} (v : Valid m p u)
-    (i : Nat) (hi : IndexOK i) (k r) (hr : Models {u with idx := i} l.header r) :
-    Good m u data k l.pc r (plan.eval u) := by
-  induction i using (measure (fun i => 2^32 - i)).wf.induction generalizing k r with
-  | h i recur =>
-    refine Good.next (rest := plan.eval u) (by rw [hf,advance]) (by trivial) ?_ rfl
-    have vi : Valid m p {u with idx := i} :=
-      ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩
-    refine ih ok (u := {u with idx := i}) vi hi hr (by simp [Holds]) (again := plan.eval u) ?_ ?_
-    · intro other eq j lt hj k' r' hr'
-      cases Option.some.inj eq
-      apply recur j _ hj k' r' hr'
-      change i < j at lt
-      change 2^32 - j < 2^32 - i
-      unfold IndexOK at hi
-      omega
-    · simp [Report.fits,out,schedule_idx]
+/-- Returning to an inner header decreases its own rank. A return to an
+    outer header must instead discharge the outer continuation unchanged. -/
+theorem loop_sound {m p go} {l : Loop} (ih : Sound m p l.id go) {dest report path lp}
+    (hf : fetch m l.pc = .jump dest) (ok : go dest l.header path (l :: lp) = some report)
+    {u data k r again goal s} (v : Valid m p u)
+    (st : State m u data lp again (l.id+1) s path r) (entry : l.entryOK s)
+    (fit : (closeLoop l.id report).fits u again goal) :
+    Good m u data k l.pc r goal := by
+  let next := fun id => if id = l.id then goal else again id
+  have fits : report.fits u next goal := by
+    refine ⟨fun id hid => ?_,fit.2⟩
+    unfold next
+    split
+    · rfl
+    · exact fit.1 id (by simp [closeLoop, *])
+  suffices run : ∀ regs : Regs, l.inv (regs l.counter) →
+      (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good m u data k l.pc regs goal by
+    exact run r (entry_sound v (st u.ghosts (by simp)).1 entry).2 (by simp) k
+  intro regs
+  induction regs using (measure (fun regs : Regs => 2^32 - regs l.counter)).wf.induction with
+  | h regs recur =>
+    intro hi kept k
+    refine Good.next (rest := goal) (by rw [hf,advance]) (by trivial)
+      (Sound.next ih ok v ?_ fits) rfl
+    intro g hg
+    have snap : g l.id = regs := by simpa [bindGhost] using hg l.id (by omega)
+    obtain ⟨hm,hp,resume⟩ := st g (fun j hj => by
+      rw [hg j (by omega)]; simp [bindGhost,show j ≠ l.id by omega])
+    let w := {u with ghosts := g}
+    have vi : Valid m p w := ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩
+    have preserved := (entry_sound vi hm entry).1
+    have idx := index_eval (w := w) snap hi
+    refine ⟨?_,hp,?_⟩
+    · intro d
+      unfold Loop.header
+      split
+      · subst d; exact fun _ => idx.symm
+      · split
+        · rename_i hd
+          have hd' := List.contains_iff_mem.mp hd
+          exact fun _ => (kept d hd').trans (preserved d hd')
+        · exact fun _ => (congrFun snap d).symm
+    · intro other mem
+      rcases List.mem_cons.mp mem with rfl | mem
+      · refine ⟨Nat.le_refl _,?_⟩
+        intro k' regs' lt hi' hk
+        simp only [next,↓reduceIte]
+        apply recur regs' _ hi' (fun d hd => (hk d hd).trans (preserved d hd).symm) k'
+        change 2^32 - regs' _ < 2^32 - regs _
+        change other.index.val w < regs' other.counter at lt
+        rw [idx] at lt
+        have := hi'.1
+        omega
+      · obtain ⟨hge,hr⟩ := resume other mem
+        refine ⟨by omega,?_⟩
+        simp only [next,show other.id ≠ l.id by omega,↓reduceIte]
+        exact hr
 
-theorem check_sound (m p n splits) : Sound m p (check m p n splits) := by
-  induction n generalizing splits with
+theorem check_sound (m p n budget) : Sound m p n (check m p n budget) := by
+  induction n generalizing budget with
   | zero => intro pc s path lp report h; contradiction
   | succ n ih =>
-    intro pc s path lp report ok u data k r again goal v hi hr h resume fit
+    intro pc s path lp report ok u data k r again goal v st fit
     rw [check] at ok
     dsimp only at ok
     split at ok <;> try contradiction
@@ -739,12 +1201,11 @@ theorem check_sound (m p n splits) : Sound m p (check m p n splits) := by
       split at ok <;> try contradiction
       rename_i hk
       cases Option.some.inj ok
-      obtain ⟨i,lt,hidx,hm⟩ := back_sound v hr h hi hk
-      cases lp <;> simp [Option.filter] at eq
-      obtain ⟨he, rfl⟩ := eq
-      rename_i l
-      rw [fit.1 rfl,← he]
-      exact resume l rfl i lt hidx k r hm
+      obtain ⟨hm,h,resume⟩ := st u.ghosts (by simp)
+      obtain ⟨keep,lt,hi⟩ := back_sound v hm h hk
+      have he : l.pc = pc := by simpa using List.find?_some eq
+      rw [fit.1 l.id (by simp),← he]
+      exact (resume l (List.mem_of_find?_eq_some eq)).2 k r lt hi keep
     · split at ok
       · rename_i l hs
         split at ok <;> try contradiction
@@ -752,19 +1213,20 @@ theorem check_sound (m p n splits) : Sound m p (check m p n splits) := by
         split at ok <;> try contradiction
         rename_i entry
         simp only [Bool.and_eq_true,beq_iff_eq] at entry
-        simp [closeLoop,Option.bind_eq_some_iff] at ok
-        obtain ⟨rep,hrep,plan,hplan,rfl⟩ := ok
-        obtain ⟨i,hidx,hm⟩ := entry_sound v hr entry.2
-        rw [fit.2 _ rfl,← entry.1]
-        exact loop_sound (ih _) (by rw [entry.1,hf]) hrep hplan v i hidx k r hm
-      · exact inspect_sound (ih _) ok v hi hr h resume fit
+        obtain ⟨⟨rfl,rfl⟩,entry⟩ := entry
+        obtain ⟨rep,hrep,rfl⟩ := Option.map_eq_some_iff.mp ok
+        exact loop_sound (ih _) hf hrep v st entry fit
+      · exact inspect_sound ih ok v st fit
+
+/-- Total branch visits, debited across both successors. Deeply nested
+    guards cost linearly and sequential diamonds cannot exhaust the host. -/
+def branchBudget := 4096
 
 def analyze (m : PtxModule) (p : PtxPolicy) : Option Schedule := do
   guard (structureOK m p)
-  let report ← check m p (m.code.size + 1) 14 0 (fun _ => .top) [] none
-  guard (!report.back)
+  let report ← check m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
+  guard report.back.isEmpty
   report.out
-
 def certify (m : PtxModule) (p : PtxPolicy) := (analyze m p).isSome
 
 def certifyText (text : String) (p : PtxPolicy) : Option PtxModule := do
@@ -884,16 +1346,14 @@ theorem reachable_safe {n} {m : PtxModule} {a : Launch} {s t : PtxMachine n}
   | initial => exact init
   | next _ st ih => exact preserved ih st
 
-def laneInput (a : Launch) (cta : Nat) (i : Fin n) : Input := ⟨a,cta,i.val,0⟩
+def laneInput (a : Launch) (cta : Nat) (i : Fin n) : Input := ⟨a,cta,i.val,fun _ _ => 0⟩
 
 theorem lane_sound {m p plan} (ok : analyze m p = some plan) {u} (v : Valid m p u)
-    (data : Oracle) (r : Regs) (hi : u.idx = 0) :
-    Good m u data 0 0 r (plan.eval u) := by
+    (data : Oracle) (r : Regs) : Good m u data 0 0 r (plan.eval u) := by
   simp [analyze,guard,Option.bind_eq_some_iff] at ok
   obtain ⟨_,rep,hgo,hb,hout⟩ := ok
-  exact check_sound m p _ _ hgo v (by rw [hi]; unfold IndexOK; decide)
-    (by simp [Models,Term.known]) (by simp [Holds])
-    (again := []) (by simp [Resume]) (by simp [Report.fits,hb,hout])
+  exact check_sound m p _ _ hgo v (again := fun _ => [])
+    (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,hb,hout])
 
 theorem executes_unique {m u data k pc r xs ys}
     (a : Executes m u data k pc r xs) (b : Executes m u data k pc r ys) : xs = ys := by
@@ -930,17 +1390,19 @@ theorem ptx_certify_sound {m p} (ok : certify m p)
           ∀ u, Step t u → work u < work t := by
   obtain ⟨plan,ha⟩ := Option.isSome_iff_exists.mp ok
   have hs := ha
-  simp [analyze,guard,Option.bind_eq_some_iff,structureOK] at hs
+  simp [analyze,guard,Option.bind_eq_some_iff] at hs
+  replace hs := hs.1
+  simp only [structureOK,Bool.and_eq_true,decide_eq_true_eq] at hs
   have hn : 0 < m.threads ∧ m.threads ≤ 1024 := by grind
   have lanes (i : Fin m.threads) := lane_sound ha (u := laneInput a cta i)
-    ⟨launch,hc,i.isLt,hn.2,shared⟩ (data i) (regs i) rfl
+    ⟨launch,hc,i.isLt,hn.2,shared⟩ (data i) (regs i)
   refine ⟨by simp only [launchOK,Bool.and_eq_true] at launch; exact launch.1.1.2,
     fun i => ?_,?_⟩
   · obtain ⟨es,run,_⟩ := lanes i
     exact ⟨es,run⟩
   intro traces runs t reach
   have facts (i : Fin m.threads) :
-      (∀ e ∈ traces i, Safe m a e) ∧ syncs (traces i) = plan.eval ⟨a,cta,0,0⟩ := by
+      (∀ e ∈ traces i, Safe m a e) ∧ syncs (traces i) = plan.eval ⟨a,cta,0,fun _ _ => 0⟩ := by
     obtain ⟨es,run,safe,eq⟩ := lanes i
     rw [executes_unique (runs i) run]
     refine ⟨safe,eq.trans ?_⟩

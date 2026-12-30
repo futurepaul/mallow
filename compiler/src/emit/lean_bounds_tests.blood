@@ -1,0 +1,219 @@
+namespace mallow.emit
+
+test "Lean bounds: browser regressions certify as direct ELF64" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for name in ["regress_attr_find", "loop_return", "kplus1", "fixed_loop", "loop_return2", "gfx_movsxmem",
+                     "same_slice_twice", "const_guard", "loop_return3"] {
+            let _ = verified_probe(std.sys.Fs.read_text("../tests/corpus/$name.mlw")?)?
+        }
+    }
+}
+
+test "Lean bounds: dynamic and constant remainders, mask, predecessor and countdown" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64;
+            export proc rem(t:slice<u8>,h:u64)->u8 {
+                if t.len > 0 { return t[h % t.len]; } return 0;
+            }
+            export proc ten(t:slice<u8>,h:u64)->u8 {
+                if t.len >= 10 { return t[h % 10]; } return 0;
+            }
+            export proc mask(t:slice<u8>,h:u64)->u8 {
+                if t.len > 0 { return t[h & (t.len - 1)]; } return 0;
+            }
+            export proc prev(s:slice<u64>)->u64 {
+                lease acc:u64 = 0;
+                for i in 1..s.len { acc += s[i - 1]; }
+                return acc;
+            }
+            export proc down(s:mut slice<u8>) {
+                lease i:u64 = s.len;
+                while i > 0 { i -= 1; s[i] = 0; }
+            }
+            """)?
+        link_and_run(xm, """
+            uint8_t rem(uint8_t *,uint64_t,uint64_t), ten(uint8_t *,uint64_t,uint64_t);
+            uint8_t mask(uint8_t *,uint64_t,uint64_t);
+            uint64_t prev(uint64_t *,uint64_t);
+            void down(uint8_t *,uint64_t);
+            int main(void) {
+                uint8_t b[12] = {1,2,3,4,5,6,7,8,9,10,11,12};
+                uint64_t a[4] = {3,5,7,9};
+                if (rem(b,0,7) || rem(b,11,UINT64_MAX)!=UINT64_MAX%11+1) return 1;
+                if (ten(b,9,9) || ten(b,10,19)!=10 || mask(b,11,UINT64_MAX)!=11) return 2;
+                if (prev(a,0) || prev(a,1) || prev(a,4)!=15) return 3;
+                down(b,0); down(b+1,10);
+                if (b[0]!=1 || b[11]!=12) return 4;
+                for (int i=1;i<=10;i++) if (b[i]) return 5;
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "Lean bounds: caller requirements and proven private return values" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64;
+            proc g(x:u64)->u64 ensures ret <= 255 { return x & 255; }
+            proc clamp_idx(s:slice<u8>, x:u64)->u64 requires s.len > 0 ensures ret < s.len {
+                if x < s.len { return x; } return 0;
+            }
+            proc get_at(s:slice<u8>, p:u64)->u8 requires p < s.len { return s[p]; }
+            export proc lookup(x:u64,t:slice<u8>)->u8 {
+                if t.len >= 256 { return t[g(x)]; } return 0;
+            }
+            export proc clamp(s:slice<u8>,x:u64)->u8 {
+                if s.len > 0 { return s[clamp_idx(s,x)]; } return 0;
+            }
+            export proc get(s:slice<u8>,p:u64)->u8 {
+                if p < s.len { return get_at(s,p); } return 0;
+            }
+            """)?
+        link_and_run(xm, """
+            uint8_t lookup(uint64_t,uint8_t *,uint64_t);
+            uint8_t clamp(uint8_t *,uint64_t,uint64_t), get(uint8_t *,uint64_t,uint64_t);
+            int main(void) {
+                uint8_t b[256] = {17,9}; b[255]=21;
+                if (lookup(511,b,256)!=21 || lookup(511,b,255)) return 1;
+                if (clamp(b,2,1)!=9 || clamp(b,2,2)!=17 || clamp(b,0,0)) return 2;
+                return get(b,2,1)!=9 || get(b,2,2);
+            }
+            """)?
+    }
+}
+
+// Deliberately bypass source verification. Both Lean readers must reject
+// the well-formed proof, even if the resulting ELF matches it byte for byte.
+priv fn reject_bounds(src: str) needs { mallow.verify.MwCert }
+    fails { X86LowerError, CertError, ElfEmitError } {
+    let c = mallow.ir.compile_to_ir("target x86_64; $src", .None)
+    assert c.diags.is_empty()
+    let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+    let cert = serialize_lean_cert(c.ir, xm)?
+    let policy = mallow.verify.public_policy_wire(c.ir)
+    assert mallow.verify.check_cert_text_inproc(cert.cert_text) is .Rejected
+    assert mallow.verify.check_cert_wire_inproc(policy, cert.cert_wire) is .Rejected
+    assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, deterministic_object(xm)?) is .Rejected
+}
+
+test "Lean bounds: reject missing guards, invalid summaries and unsatisfied calls" {
+    provide { mallow.verify.MwCert } {
+        for expr in ["h % t.len", "h & (t.len - 1)", "h - 1"] {
+            reject_bounds("export proc f(t:slice<u8>,h:u64)->u8 { return t[$expr]; }")?
+        }
+        reject_bounds("export proc f(t:slice<u8>,h:u64)->u8 { if t.len > 0 && t.len < 100 { return t[h % (t.len + 1)]; } return 0; }")?
+        reject_bounds("export proc f(t:slice<u8>,h:u64)->u8 { if t.len >= 9 { return t[h % 10]; } return 0; }")?
+        reject_bounds("export proc f(t:slice<u8>,h:u64)->u8 { if h + 1 < t.len { return t[h + 1]; } return 0; }")?
+        reject_bounds("""
+            proc g(x:u64)->u64 ensures ret <= 255 { if x < 256 { return x; } return 256; }
+            export proc f(x:u64)->u64 { return g(x); }
+            """)?
+        reject_bounds("""
+            proc g(t:slice<u8>,x:u64)->u64 requires t.len > 0 ensures ret < t.len {
+                if x < t.len { return x; } return t.len;
+            }
+            export proc f(t:slice<u8>,x:u64)->u64 { if t.len > 0 { return g(t,x); } return 0; }
+            """)?
+        reject_bounds("""
+            proc g(t:slice<u8>,x:u64)->u8 requires x < t.len { return t[x]; }
+            export proc good(t:slice<u8>,x:u64)->u8 { if x < t.len { return g(t,x); } return 0; }
+            export proc bad(t:slice<u8>,x:u64)->u8 { return g(t,x); }
+            """)?
+    }
+}
+
+test "Lean bounds: pool-array code size and native indexed stores" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let counts: Vec<u64> = []
+        for n in [16u32, 256, 1024] {
+            let xm = verified_probe("""
+                target x86_64;
+                layout S { h:[u32;$n] }
+                export proc first(s:mut pool<S>,i:u64) {
+                    if s.len > 0 && i < $n { s[0].h[i] = 1; }
+                }
+                export proc put(s:mut pool<S>,idx:index<u64 in S>,i:u64) {
+                    if idx < s.len && i < $n { s[idx].h[i] = 1; }
+                }
+                """)?
+            for j in 0..xm.procs.len() {
+                let .Safe(body) = xm.procs[j].body else { assert false; return }
+                assert body.len() < 30
+                if counts.len() <= j { counts.push(body.len()) }
+                assert counts[j] == body.len()
+            }
+            link_and_run(xm, """
+                void first(uint32_t *,uint64_t,uint64_t), put(uint32_t *,uint64_t,uint64_t,uint64_t);
+                int main(void) {
+                    uint32_t a[2][$n] = {0};
+                    first(*a,0,0); first(*a,2,$n-1);
+                    put(*a,2,1,3); put(*a,2,0,$n); put(*a,2,2,0);
+                    for (int i=0;i<$n;i++) if (a[0][i]!=(i==$n-1) || a[1][i]!=(i==3)) return 1;
+                    return 0;
+                }
+                """)?
+        }
+        let bad = """
+            layout S { h:[u32;1024] }
+            export proc put(s:mut pool<S>,idx:index<u64 in S>,i:u64) {
+                if idx < s.len && i < 1025 { s[idx].h[i] = 1; }
+            }
+            """
+        let c = mallow.ir.compile_to_ir("target x86_64; $bad", .None)
+        assert mallow.diag.has_code(mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags, "E0341")
+        reject_bounds(bad)?
+        reject_bounds(bad.replace("idx < s.len && i < 1025", "idx <= s.len && i < 1024"))?
+    }
+}
+
+test "Lean bounds: native nested pool record load and store with field displacement" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64;
+            layout Len { px:i32, pct:i32 }
+            layout S { n:u32, m:[Len;1024], after:u32 }
+            export proc touch(s:mut pool<S>,idx:index<u64 in S>,i:u64)->i32 {
+                if idx < s.len && i < 1024 { s[idx].m[i].px += 3; return s[idx].m[i].px; }
+                return 0;
+            }
+            """)?
+        link_and_run(xm, """
+            typedef struct { int32_t px, pct; } Len;
+            typedef struct { uint32_t n; Len m[1024]; uint32_t after; } S;
+            int32_t touch(S *,uint64_t,uint64_t,uint64_t);
+            int main(void) {
+                S a[2]={0}; a[1].m[1023].px=-7;
+                if (touch(a,2,1,1023)!=-4 || touch(a,2,1,1024) || touch(a,2,2,0)) return 1;
+                return a[1].m[1023].px!=-4 || a[1].m[1023].pct || a[1].after || a[0].m[1023].px;
+            }
+            """)?
+    }
+}
+
+test "Lean bounds: shared read-only borrows preserve caller memory and writable aliases fail" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64;
+            layout Cell { n:u64 }
+            proc add(a:ptr<Cell>,b:ptr<Cell>)->u64 { return a.n + b.n; }
+            proc sum(a:pool<Cell>,b:pool<Cell>)->u64 {
+                if a.len > 0 && b.len > 0 { return a[0].n + b[0].n; }
+                return 0;
+            }
+            export proc twice(p:ptr<Cell>)->u64 { return add(p,p); }
+            export proc pair(p:pool<Cell>)->u64 { return sum(p,p); }
+            """)?
+        link_and_run(xm, """
+            uint64_t twice(uint64_t *), pair(uint64_t *,uint64_t);
+            int main(void) {
+                uint64_t a = 17;
+                return twice(&a)!=34 || pair(&a,1)!=34 || pair(&a,0) || a!=17;
+            }
+            """)?
+        for params in ["a:mut slice<u8>,b:slice<u8>", "a:slice<u8>,b:mut slice<u8>", "a:mut slice<u8>,b:mut slice<u8>"] {
+            reject_bounds("proc g($params)->u64 { return a.len + b.len; } export proc f(p:mut slice<u8>)->u64 { return g(p,p); }")?
+        }
+    }
+}

@@ -719,24 +719,25 @@ structure ScaledBy where
   scaled : ValId
   idx : ValId
   stride : Nat
+  extra : Nat -- upper bound on the intra-element byte offset
   deriving DecidableEq, Repr, BEq
 
 def ScaledBy.holds (env : ValId → BitVec 64) (p : ScaledBy) : Prop :=
-  (env p.scaled).toNat = (env p.idx).toNat * p.stride % 2^64
+  ∃ k ≤ p.extra, (env p.scaled).toNat = ((env p.idx).toNat * p.stride + k) % 2^64
 
 /-- Once the element and field are in range, multiplication was exact and
     the entire field lies within the slice. No assumption about signed IMUL
     overflow or the high bits of the index is needed. -/
 theorem ScaledBy.inBounds {env p} {len disp bytes : Nat}
     (h : ScaledBy.holds env p) (hi : (env p.idx).toNat + 1 ≤ len)
-    (hf : disp + bytes ≤ p.stride) (hn : len * p.stride < 2^64) :
-    (env p.scaled).toNat = (env p.idx).toNat * p.stride ∧
+    (hf : p.extra + disp + bytes ≤ p.stride) (hn : len * p.stride < 2^64) :
+    (∃ k ≤ p.extra, (env p.scaled).toNat = (env p.idx).toNat * p.stride + k) ∧
     (env p.scaled).toNat + disp + bytes ≤ len * p.stride := by
   have hm := Nat.mul_le_mul_right p.stride hi
   rw [Nat.add_mul, Nat.one_mul] at hm
-  unfold ScaledBy.holds at h
+  obtain ⟨k, hk, h⟩ := h
   rw [Nat.mod_eq_of_lt (by omega)] at h
-  exact ⟨h, by omega⟩
+  exact ⟨⟨k, hk, h⟩, by omega⟩
 
 /-- Layer-1 memory capability carried by a register or stack slot. -/
 inductive RegCap where

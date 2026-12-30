@@ -704,7 +704,7 @@ theorem ObjectCorrespondence.export_safe {p : PublicPolicy} {m : WireMachModule}
     ∃ t b, plan p m (parts m) = some t ∧ b ∈ m.procs ∧ b.name = x.name ∧ b.exported = true ∧
       ProcCorrespondence m elf t b ∧
       ∀ s words, PolicyEntry p x b.cert.maxRid s words →
-        let entry := WireMachProc.toBundle m.names b
+        let entry := WireMachProc.toBundle m b
         (∀ n, callStackSafe m.toProgramModule entry s n { cur := entry, active := s }) ∧
         (∀ n, moduleSafe m.toProgramModule n entry s) ∧
         (∀ depth, StackUse m.toProgramModule entry s depth →

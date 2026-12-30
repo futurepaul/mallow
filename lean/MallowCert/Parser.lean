@@ -345,6 +345,7 @@ def parseCertFile (content : String) : Except String ProgramModule := do
   let mut procName := ""
   let mut io := false
   let mut exported := false
+  let mut result : RetBound := .none
   let mut transfers := false
   let mut retained := []
   let mut maxRid : Nat := 16
@@ -392,6 +393,7 @@ def parseCertFile (content : String) : Except String ProgramModule := do
         imports := (name, parseBool01 ioTok) :: imports
     | ["PROC", name, ioTok, exportTok, transferTok] =>
         if ![ioTok, exportTok, transferTok].all (["0","1"].contains ·) then throw "invalid PROC flags"
+        result := .none
         transfers := parseBool01 transferTok
         retained := []
         if inProc || bundles.any (·.name == name) then throw s!"invalid or duplicate PROC {name}"
@@ -410,6 +412,12 @@ def parseCertFile (content : String) : Except String ProgramModule := do
         invs := #[]
         fallRens := #[]
         branchRens := #[]
+    | ["RESULT", "max", k] =>
+        let some v := parseBv64? k | throw "bad result bound"
+        result := .atMost v
+    | ["RESULT", "below", arg] =>
+        let some r := (parseNat? arg).bind Reg.ofNat? | throw "bad result register"
+        result := .below r
     | ["STACK", localTok, totalTok, rankTok] =>
         if stack?.isSome then throw "duplicate STACK"
         match parseNat? localTok, parseNat? totalTok, parseNat? rankTok with
@@ -511,10 +519,11 @@ def parseCertFile (content : String) : Except String ProgramModule := do
         | some a, some b, some sm =>
             curAbs := { curAbs with sums := ⟨a, b, sm⟩ :: curAbs.sums }
         | _, _, _ => throw s!"bad SUM: {line}"
-    | ["SCALED", vTok, iTok, kTok] =>
+    | ["SCALED", vTok, iTok, kTok, eTok] =>
+        let some extra := parseNat? eTok | throw "bad byte offset"
         match parseNat? vTok, parseNat? iTok, parseNat? kTok with
         | some v, some i, some k =>
-            curAbs := { curAbs with scaledBy := ⟨v, i, k⟩ :: curAbs.scaledBy }
+            curAbs := { curAbs with scaledBy := ⟨v, i, k, extra⟩ :: curAbs.scaledBy }
         | _, _, _ => throw s!"bad SCALED: {line}"
     | ["PREFIX", key, v, c, n] =>
         let some k := (if key == "-" then some none else (parseMask key).map some) | throw s!"bad PREFIX: {line}"
@@ -557,12 +566,13 @@ def parseCertFile (content : String) : Except String ProgramModule := do
           let cert : Certificate := { maxRid, globals, invs, fallRens, branchRens, callerArgs, arrays }
           let some (localStackBound, totalStackBound, rank) := stack? | throw "missing STACK"
           bundles := bundles ++ [{ name := procName, io, exported, transfers, retained, prog, cert,
-                                    localStackBound, totalStackBound, rank }]
+                                    localStackBound, totalStackBound, rank, result }]
           inProc := false
     | _ => throw s!"unrecognized line: {line}"
   if inProc || inInv then throw "truncated certificate"
   let some stackBound := stackBound? | throw "missing STACKBOUND"
-  return { imports, publicGlobals, procs := bundles, stackBound }
+  let m : ProgramModule := { imports, publicGlobals, procs := bundles, stackBound }
+  return { m with procs := bundles.map fun b => { b with prog := annotateCalls m.resultOf b.prog } }
 
 /-- Retain the parsed module for the CLI's per-procedure diagnostics. -/
 def certifyText (content : String) : Except String (ProgramModule × Bool) := do

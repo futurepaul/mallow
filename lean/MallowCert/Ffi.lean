@@ -109,7 +109,7 @@ private def instructionReason (b : ProcBundle) (a : AbsState) (i : Insn) : Strin
     if d.lo == 0 && !(a.getTnum v).isNonZero then return "unsigned division guard missing: divisor may be zero"
     if !(hi.hi < d.lo || hi.hi == 0 || proveDiffLe (a.regVals .rdx) v 1 a.diffs) then
       return "unsigned division guard missing: quotient may overflow"
-  | .callSafe name _ args _ =>
+  | .callSafe name _ args _ _ =>
     if !args.all (checkCallArg b.cert.maxRid a) then return s!"call '{name}' argument contract mismatch"
     return s!"call '{name}' postcondition does not imply the successor invariant"
   | .jmp target | .jcc _ target => return s!"branch to PC {target} has an invalid target or successor invariant"
@@ -155,9 +155,10 @@ private def moduleReason (p : PublicPolicy) (w : WireMachModule) : String := Id.
       if !checkStackAt m b pc then return s!"{location w b pc}: frame exceeds declared bound or call rank invalid"
       if !checkInsn b.prog b.cert pc i then return s!"{location w b pc}: {instructionReason b a i}"
       if !checkLink m b pc then
-        if let .callSafe name _ _ tailCall := i then
+        if let .callSafe name _ _ tailCall _ := i then
           if !validCallFrame b pc a.spDelta tailCall then return s!"{location w b pc}: invalid call frame for '{name}'"
           return s!"{location w b pc}: call target '{name}' missing or callee contract mismatch"
+        if !checkReturn a b.result then return s!"{location w b pc}: unproven return bound"
         return s!"{location w b pc}: return does not restore live regions"
       if !validInstructions {b with prog := #[i], cert := {b.cert with invs := #[a]}} then
         return s!"{location w b pc}: invalid stack operand, global reference or I/O effect"

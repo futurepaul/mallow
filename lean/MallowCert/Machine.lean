@@ -439,6 +439,19 @@ inductive AssertFact where
   | aligned (r : FactReg) (align : BitVec 64)
   deriving DecidableEq, Repr, BEq
 
+/-- A local call summary refers to the *incoming* register file. The
+    module checker discharges it at every return, and forbids summaries on imports. -/
+inductive RetBound where
+  | none
+  | atMost (limit : BitVec 64)
+  | below (arg : Reg)
+  deriving DecidableEq, Repr, BEq, Inhabited
+
+def RetBound.accepts (entry : RegFile) (result : BitVec 64) : RetBound → Bool
+  | .none => true
+  | .atMost k => decide (result ≤ k)
+  | .below r => decide (result < entry.get r)
+
 /-- Core x86-64 MIR instruction set modeled by the Lean certifier. -/
 inductive Insn where
   | nop
@@ -497,7 +510,7 @@ inductive Insn where
   | shlx (w : Width) (dst src count : Reg)
   | sarx (w : Width) (dst src count : Reg)
   | adjRsp    (delta : Int) -- managed prologue/epilogue stack alignment padding (`sub rsp, 8` / `add rsp, 8`)
-  | callSafe (callee : String) (io : Bool) (args : List CallArgCheck) (tailCall : Bool)
+  | callSafe (callee : String) (io : Bool) (args : List CallArgCheck) (tailCall : Bool) (bound : RetBound := .none)
   | ioSubmit  (r : Reg)
   | ioReclaim (r : Reg)
   | trap      -- `ud2` intentional safe <Check> trap
@@ -1047,12 +1060,15 @@ def stepConcrete (prog : Array Insn) (s : MachineState) (maxRid : Nat := 16) : S
       | .sarx w dst src count =>
           if dst == .rsp then .fault else
           .next { s with pc := s.pc + 1, regs := s.regs.set dst (evalAlu .sar w (s.regs.get src) (s.regs.get count)) }
-      | .callSafe _ io argChecks _ =>
+      | .callSafe _ io argChecks _ bound =>
           let argsOk := argChecks.all (CallArgCheck.holds s.mem maxRid s.regs)
           if !argsOk then .fault
           else
             let clobber := s.callOracle s.callCount
             let regs' : RegFile := ⟨fun r => if r.isCallerSaved then clobber r else s.regs.get r⟩
+            -- Only the single-procedure model consults an oracle. A real
+            -- internal return is shown to take the next branch in writeBack_preserves.
+            if !bound.accepts s.regs (clobber .rax) then .trap else
             .next { s with pc := s.pc + 1, regs := regs', flags := {}, callCount := s.callCount + 1,
                            kregs := s.maskOracle s.callCount, ioCompleted := s.afterCall io argChecks,
                            vregs := (s.vecOracle s.vecCount).bank, vecCount := s.vecCount+1 }

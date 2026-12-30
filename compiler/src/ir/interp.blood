@@ -405,14 +405,18 @@ priv fn eval_op(mut mem: InterpMem, mut f: InterpFrame, idx: ModuleIndex, pr: Ir
             if elem_size.to_u64() != elem_bytes { fail .TypeMismatch }
             (reg, InterpCell { id: buf_id.to_u64(), off: i * elem_bytes, width: elem_bytes, writable: is_mut })
         }
-        .LoadPoolField { dst: reg, pool, index, layout_name, field, offset }
-        | .StorePoolField { val: reg, pool, index, layout_name, field, offset } => {
+        .LoadPoolField { dst: reg, pool, index, byte_index, layout_name, field, offset }
+        | .StorePoolField { val: reg, pool, index, byte_index, layout_name, field, offset } => {
             let .Pool { buf_id, len, stride, layout_id, is_mut } = f.read(pool)? else { fail .TypeMismatch }
             if layout_id_for(idx, layout_name)? != layout_id.to_u64() { fail .TypeMismatch }
-            let ff = interp_field(idx, layout_name, field)?
-            if ff.offset != offset || offset.to_u64() + ff.size.to_u64() > stride { fail .TypeMismatch }
+            if !field.contains("[]") && !field.contains(".") {
+                if byte_index.is_some() || interp_field(idx, layout_name, field)?.offset != offset { fail .TypeMismatch }
+            }
+            let width = (idx.field_width(layout_name, field) ?? fail .TypeMismatch).to_u64()
+            let extra = if byte_index is .Some(v) { f.index(v)? } else { 0u64 }
+            if offset.to_u64() + width > stride || extra > stride - offset.to_u64() - width { fail .OutOfBounds }
             let ptr: InterpVal = .Ptr { buf_id, off: 0, len: stride * len, is_mut }
-            (reg, indexed_cell(ptr, f.index(index)?, len, stride, offset.to_u64(), ff.size.to_u64())?)
+            (reg, indexed_cell(ptr, f.index(index)?, len, stride, offset.to_u64() + extra, width)?)
         }
         .LoadLayoutField { dst: reg, base, layout_name, field, offset }
         | .StoreLayoutField { val: reg, base, layout_name, field, offset } => {

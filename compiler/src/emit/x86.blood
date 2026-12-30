@@ -690,7 +690,9 @@ priv fn lower_proc_x86(
         if slice_spec(idx, p.ty)? is .Some((elem_size, writable)) {
             let len_val = if h1 is .Some(.Reg(r)) { r.to_u8().to_u32() }
                 else if h0 is .CallerStack(_, _) { vid + 1 } else { vid }
-            cap = .Slice { rid: next_rid, len_val, elem_size, writable }
+            // Empty layouts have no accessible bytes, regardless of length.
+            cap = if elem_size == 0 { .Ptr { rid: next_rid, min_bytes: 0, writable } }
+                else { .Slice { rid: next_rid, len_val, elem_size, writable } }
             next_rid += 1
         } else if p.ty is .Ptr { target_name, is_mut, is_bare: false } {
             cap = .Ptr { rid: next_rid, min_bytes: x86_pointee_size(idx, target_name)?, writable: is_mut }
@@ -734,17 +736,27 @@ priv fn lower_proc_x86(
     let val_block: Vec<u64> = Vec.filled(n_vals, nb)
     let lazy_flags: Vec<bool> = Vec.filled(n_vals, false)
     let const_vals: Map<u32, i64> = Map.new()
-    // Rematerialize shift counts and the cast zero in "0 - x". Other
+    // Rematerialize shift counts, constant guard limits and the cast zero in "0 - x". Other
     // constants may need their original register identity for bounds proofs.
     let sub_lhs: Set<u32> = Set.new()
     let shift_inputs: Set<u32> = Set.new()
+    let guard_inputs: Set<u32> = Set.new()
     let rev = pr.ops.len()
     while rev > 0 {
         rev -= 1
         let op = pr.ops[rev]
         if op is .BinOp { op: .Shl | .Shr, rhs, .. } { let _ = shift_inputs.insert(rhs.idx) }
+        if op is .BinOp { op: .Lt | .Le | .Gt | .Ge, lhs, rhs, .. } {
+            let _ = guard_inputs.insert(lhs.idx)
+            let _ = guard_inputs.insert(rhs.idx)
+        }
         if op is .BinOp { op: .Sub, lhs, .. } { let _ = sub_lhs.insert(lhs.idx) }
         if op is .Copy { dst, .. } | .Cast { dst, .. } | .BinOp { dst, .. } {
+            // Do not rematerialize copies or casts of the index. Its
+            // register identity can tie a later load to this comparison.
+            if guard_inputs.contains(dst.idx) && op is .BinOp { .. } {
+                for input in op.inputs() { let _ = guard_inputs.insert(input) }
+            }
             if shift_inputs.contains(dst.idx) {
                 for input in op.inputs() { let _ = shift_inputs.insert(input) }
             }
@@ -793,7 +805,8 @@ priv fn lower_proc_x86(
                 const_vals.insert(dst.idx, value)
             } else if op is .Copy { dst, .. } | .Cast { dst, .. } | .BinOp { dst, .. } {
                 let cast_zero = sub_lhs.contains(dst.idx) && op is .Cast { src, .. } && const_vals.get_cloned(src.idx) == .Some(0)
-                if (cast_zero || shift_inputs.contains(dst.idx)) && !is_block_param[dst.idx.to_u64()]
+                let limit = guard_inputs.contains(dst.idx) && op is .BinOp { .. }
+                if (cast_zero || limit || shift_inputs.contains(dst.idx)) && !is_block_param[dst.idx.to_u64()]
                     && x86_fold_integer(pr, op, const_vals, dst.idx) is .Some(cv) {
                     const_vals.insert(dst.idx, cv)
                     folded_const[oi] = true
@@ -2215,15 +2228,15 @@ priv fn lower_proc_x86(
             }
         }
     }
-    for bi in 0..nb {
-        if !placed_blk[bi] && !skip_tramp[bi] {
-            emit_order.push(bi)
-        }
-    }
+    // DFS covers all reachable successors. A loop without a break can
+    // leave a synthetic return block with no predecessors or saved frame.
 
     // Lower every non-trampoline basic block & its outgoing CFG edges in hot-first order
     for oi in 0..emit_order.len() {
         let bi = emit_order[oi]
+        // A coalesced preheader may have no instructions. Keep the
+        // canonical ABI entry distinct from the loop's inductive invariant.
+        if b.insns.is_empty() && loop_depths[bi] > 0 { b.insns.push(.Nop) }
         b.block_start_pc[bi] = b.insns.len().to_u32()
         let next_live = if oi + 1 < emit_order.len() { emit_order[oi + 1] } else { nb }
         emit_block_x86(mut b, bi, next_live, tramp_final, dead_ops)?
@@ -3674,7 +3687,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let vr = load_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .Rax)
             b.insns.push(.StoreReg { w, mem, src: vr })
         }
-        .LoadPoolField { dst, pool, index, layout_name, field, offset } => {
+        .LoadPoolField { dst, pool, index, byte_index, layout_name, field, offset } => {
             let d = dst.idx
             let _ = b.val_const.remove(d)
             let dh = b.homes[d.to_u64()].primary
@@ -3684,8 +3697,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 ?? mallow.ir.ir_type_size_align(b.index, b.pr.vals[d.to_u64()].ty).0
             let w = width_from_bytes(fsz)?
             let br = load_home_to_reg(mut b, b.homes[pool.idx.to_u64()].primary, .R10)
-            let ir = emit_scaled_index(mut b, index.idx, esz, .R11)
-            let scale: u8 = if esz == 1 || esz == 2 || esz == 4 || esz == 8 { esz.to_u8() } else { 1 }
+            let (ir, scale) = pool_index_reg(mut b, index.idx, esz, byte_index)
             let mem = mallow.isa.MachMem {
                 addr: mallow.isa.MachAddress { base: .Some(br), index: .Some(ir), scale, disp: offset.to_i64(), global_rid: .None }
                 width: w
@@ -3693,15 +3705,14 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             emit_typed_load(mut b, dst_r, move mem, is_signed_val(b.pr, d), d)
             store_reg_to_home(mut b, dst_r, dh)
         }
-        .StorePoolField { pool, index, layout_name, field, offset, val } => {
+        .StorePoolField { pool, index, byte_index, layout_name, field, offset, val } => {
             let esz = x86_pointee_size(b.index, layout_name)?
             let fsz: u32 = b.index.field_width(layout_name, field)
                 ?? mallow.ir.ir_type_size_align(b.index, b.pr.vals[val.idx.to_u64()].ty).0
             let w = width_from_bytes(fsz)?
             let br = load_home_to_reg(mut b, b.homes[pool.idx.to_u64()].primary, .R10)
-            let ir = emit_scaled_index(mut b, index.idx, esz, .R11)
+            let (ir, scale) = pool_index_reg(mut b, index.idx, esz, byte_index)
             let vr = load_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .Rax)
-            let scale: u8 = if esz == 1 || esz == 2 || esz == 4 || esz == 8 { esz.to_u8() } else { 1 }
             let mem = mallow.isa.MachMem {
                 addr: mallow.isa.MachAddress { base: .Some(br), index: .Some(ir), scale, disp: offset.to_i64(), global_rid: .None }
                 width: w
@@ -3928,8 +3939,8 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             b.insns.push(.Lea { w: .W64, dst: .R10, mem: gmem })
             let esz = if stride == 0 { 1 } else { stride }
             let ir = emit_scaled_index(mut b, index.idx, esz, .R11)
-            let vr = load_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .Rax)
             let scale: u8 = if esz == 1 || esz == 2 || esz == 4 || esz == 8 { esz.to_u8() } else { 1 }
+            let vr = load_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .Rax)
             let w = width_from_bytes(if field_size == 0 { 4 } else { field_size })?
             let smem = mallow.isa.MachMem {
                 addr: mallow.isa.MachAddress { base: .Some(.R10), index: .Some(ir), scale, disp: field_offset.to_i64(), global_rid: .None }
@@ -4024,9 +4035,13 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                             arg_moves.push((a1, .Reg(r1)))
                             reg_slot += 1
                             let (esz, wr) = slice_spec(b.index, param_ty)? ?? (1, false)
-                            call_args.push(.Slice { ptr_reg: r0, len_reg: r1, elem_size: esz, writable: wr })
+                            if esz == 0 { call_args.push(.Ptr { reg: r0, min_bytes: 0, writable: wr }) }
+                            else { call_args.push(.Slice { ptr_reg: r0, len_reg: r1, elem_size: esz, writable: wr }) }
                         } else {
                             // Split fat handle: ptr in r9, len at outgoing stack[+out_stack_off]
+                            if slice_spec(b.index, param_ty)? is .Some((0, wr)) {
+                                call_args.push(.Ptr { reg: r0, min_bytes: 0, writable: wr })
+                            }
                             stack_stores.push((a1, out_stack_off))
                             out_stack_off += 8
                         }
@@ -4650,6 +4665,21 @@ priv fn layout_array_mem(mut b: X86ProcBuilder, base: u32, index: u32,
         addr: mallow.isa.MachAddress { base: .Some(br), index: .Some(ir), scale, disp: offset.to_i64(), global_rid: .None }
         width
     }
+}
+
+priv fn pool_index_reg(mut b: X86ProcBuilder, index: u32, stride: u32,
+    byte_index: Option<mallow.ir.ValId>) -> (mallow.isa.MachReg, u8) {
+    let ir = emit_scaled_index(mut b, index, stride, .R11)
+    let sib = stride == 1 || stride == 2 || stride == 4 || stride == 8
+    if byte_index is .Some(v) {
+        // Materialize the outer product even for SIB strides so the add
+        // carries its original pool index into the memory certificate.
+        if sib { b.insns.push(.ImulImm { w: .W64, dst: .R11, src: ir, imm: stride.to_i64() }) }
+        let inner = load_home_to_reg(mut b, b.homes[v.idx.to_u64()].primary, .Rax)
+        b.insns.push(.AluReg { op: .Add, w: .W64, dst: .R11, src: inner })
+        return (.R11, 1)
+    }
+    (ir, if sib { stride.to_u8() } else { 1 })
 }
 
 priv fn emit_scaled_index(

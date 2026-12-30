@@ -1679,8 +1679,9 @@ priv fn nested_address(mut lo: ProcLowerer, eid: mallow.syntax.ExprId) -> Option
     }
     lo.cur_span = sp
     let addr = NestedAddress { base, pool_index, layout, field, ty, tag, offset: offset.to_u32(), steps }
-    if pool_index.is_none() && lo.target is .X86_64 {
-        // Fixed-region capabilities admit an arbitrary bounded byte index.
+    if lo.target is .X86_64 {
+        // Keep the pool index separate from the bounded byte offset within
+        // its element. Each index expression has already been evaluated once.
         for step in addr.steps {
             let i = convert(mut lo, step.index, .Prim(.U64))
             let term = scale_byte_index(mut lo, i, step.stride)
@@ -1727,7 +1728,7 @@ priv fn nested_leaf(mut lo: ProcLowerer, a: NestedAddress, store: Option<ValId>,
     let base = a.base
     if store is .Some(val) {
         if a.pool_index is .Some(index) {
-            emit_op(mut lo, .StorePoolField { pool: base, index, layout_name, field, offset, val })
+            emit_op(mut lo, .StorePoolField { pool: base, index, byte_index: a.byte_index, layout_name, field, offset, val })
         } else if a.byte_index is .Some(index) {
             emit_op(mut lo, .StoreLayoutArr { base, layout_name, field, index, base_offset: offset, elem_size: 1, val })
         } else {
@@ -1737,7 +1738,7 @@ priv fn nested_leaf(mut lo: ProcLowerer, a: NestedAddress, store: Option<ValId>,
     }
     let dst = alloc_val(mut lo, field, a.ty, false)
     if a.pool_index is .Some(index) {
-        emit_op(mut lo, .LoadPoolField { dst, pool: base, index, layout_name, field, offset })
+        emit_op(mut lo, .LoadPoolField { dst, pool: base, index, byte_index: a.byte_index, layout_name, field, offset })
     } else if a.byte_index is .Some(index) {
         emit_op(mut lo, .LoadLayoutArr { dst, base, layout_name, field, index, base_offset: offset, elem_size: 1 })
     } else {
@@ -1746,7 +1747,7 @@ priv fn nested_leaf(mut lo: ProcLowerer, a: NestedAddress, store: Option<ValId>,
     dst
 }
 
-// Lean's slice rule accepts one scaled pool index plus a constant displacement.
+// Targets without a two-index pool addressing rule use constant displacements.
 // Binary partition of the proven ranges gives exactly sum(i * stride) at
 // each leaf. All leaves retain the original capability and join once.
 priv fn dispatch_index(mut lo: ProcLowerer, a: NestedAddress, store: Option<ValId>,
@@ -2074,6 +2075,7 @@ priv fn lower_assign(
                         emit_op(mut lo, .StorePoolField {
                             pool: container_v
                             index: idx_v
+                            byte_index: .None
                             layout_name
                             field
                             offset: ff.offset
@@ -2671,6 +2673,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                             dst
                             pool: container_v
                             index: idx_v
+                            byte_index: .None
                             layout_name
                             field
                             offset: ff.offset

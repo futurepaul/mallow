@@ -15,6 +15,7 @@ structure ProcBundle where
   localStackBound : Nat
   totalStackBound : Nat
   rank : Nat
+  result : RetBound := .none
 
 /-- Importing a name is an explicit ABI assumption, restricted to scalar calls. -/
 structure ProgramModule where
@@ -27,6 +28,18 @@ structure ProgramModule where
     accessible by name to opaque imports. -/
 def ProgramModule.linkGlobals (m : ProgramModule) : List GlobalSpec :=
   m.publicGlobals.filter GlobalSpec.linkVisible
+
+/-- Attach only summaries of private definitions. checkLink independently
+    checks the annotation, including for modules built without a decoder. -/
+def annotateCalls (lookup : String → RetBound) (prog : Array Insn) : Array Insn :=
+  prog.map fun ins => match ins with
+    | .callSafe name io args tail _ => .callSafe name io args tail (lookup name)
+    | i => i
+
+def ProgramModule.resultOf (m : ProgramModule) (name : String) : RetBound :=
+  match m.procs.find? (·.name == name) with
+  | some c => if c.exported then .none else c.result
+  | none => .none
 
 def entryShape (a : AbsState) (args : List CallerArg := []) : Bool :=
   Reg.all.all (fun r => a.regVals r == r.toNat) &&
@@ -152,8 +165,7 @@ def formal (e : AbsState) (r : Reg) : CallArgCheck :=
     | some lr => .sliceRegion r lr n w
     | none => .scalar
 
-/-- Distinct formal regions must have distinct actuals (checked by the
-    inverse below). Also reject repeated formal IDs, including stack aliases. -/
+/-- Reject repeated formal IDs, including stack aliases. -/
 def uniqueRegions (e : AbsState) (c : ProcBundle) : Bool :=
   decide ((c.cert.globals.map GlobalSpec.rid ++ Reg.all.filterMap (regionOf ∘ e.regCaps) ++
     c.cert.callerArgs.filterMap (regionOf ∘ Slot.cap ∘ CallerArg.slot)).Nodup)
@@ -167,8 +179,15 @@ structure RegionMap where
 def RegionMap.get (ρ : RegionMap) (i : RegionId) : Option RegionId :=
   if i ∈ ρ.ids then ρ.resolve i else none
 
+/-- Only a unique borrower can write back. Shared views of an actual
+    region are read-only, even if the caller owns writable memory. -/
 def RegionMap.inverse (ρ : RegionMap) (j : RegionId) : Option RegionId :=
-  ρ.ids.find? fun i => ρ.resolve i == some j
+  match ρ.ids.filter (fun i => ρ.resolve i == some j) with
+  | [i] => some i
+  | _ => none
+
+def RegionMap.borrow (ρ : RegionMap) (i j : RegionId) (r : Region) : Region :=
+  { r with writable := ρ.inverse j == some i && r.writable }
 
 def regionMap (a e : AbsState) (c : ProcBundle) : RegionMap :=
   ⟨e.liveRegs, fun i =>
@@ -180,7 +199,7 @@ def regionMap (a e : AbsState) (c : ProcBundle) : RegionMap :=
         regionOf (← outgoing a p).cap⟩
 
 def buildCalleeMem (ρ : RegionMap) (caller : Mem) : Mem :=
-  ⟨fun i => (ρ.get i).bind caller.regions, 0⟩
+  ⟨fun i => (ρ.get i).bind fun j => (caller.regions j).map (ρ.borrow i j), 0⟩
 
 /-- A borrow sufficient for an opaque call need not supply the exact
     field layout or slice length required by an internal entry invariant. -/
@@ -189,13 +208,13 @@ def mapsCap (a : AbsState) (c : ProcBundle) (ρ : RegionMap) (src dst : RegCap) 
   | .scalar | .rawPtr => true
   | .ptrRegion i n w fs | .optPtr i n w fs =>
     match src with
-    | .ptrRegion j m wr gs => ρ.get i == some j && decide (gs = fs ∧ n ≤ m ∧ (w = true → wr = true))
-    | .sliceRegion j _ _ wr => ρ.get i == some j && decide ([] = fs ∧ n = 0 ∧ (w = true → wr = true))
+    | .ptrRegion j m wr gs => ρ.get i == some j && decide (gs = fs ∧ n ≤ m ∧ (w = true → wr = true ∧ ρ.inverse j = some i))
+    | .sliceRegion j _ _ wr => ρ.get i == some j && decide ([] = fs ∧ n = 0 ∧ (w = true → wr = true ∧ ρ.inverse j = some i))
     | _ => false
   | .sliceRegion i l n w =>
     match src with
     | .sliceRegion j v m wr => ρ.get i == some j &&
-        decide (v = actual a c l ∧ m = n ∧ (w = true → wr = true))
+        decide (v = actual a c l ∧ m = n ∧ (w = true → wr = true ∧ ρ.inverse j = some i))
     | _ => false
 
 def checkOutgoing (a e : AbsState) (c : ProcBundle) : Bool :=
@@ -207,18 +226,19 @@ def checkOutgoing (a e : AbsState) (c : ProcBundle) : Bool :=
       (p.slot.cap != .scalar || q.cap == .scalar) &&
       mapsCap a c (regionMap a e c) q.cap p.slot.cap
 
-/-- Round trips rule out even read-only aliases of distinct callee IDs.
+/-- Global and potentially retained borrows must always be exclusive.
+    For pure calls mapsCap checks exclusivity of each writable argument.
     Every entry liveness fact must be backed by a live caller region. -/
 def separated (a e : AbsState) (c : ProcBundle) : Bool :=
   let ρ := regionMap a e c
   (uniqueRegions e c && checkOutgoing a e c) &&
-  c.cert.globals.all (fun g => ρ.get g.rid == some g.rid) &&
+  c.cert.globals.all (fun g => ρ.get g.rid == some g.rid && ρ.inverse g.rid == some g.rid) &&
   Reg.all.all (fun r => mapsCap a c ρ (a.regCaps r) (e.regCaps r)) &&
   e.liveRegs.all fun i =>
     decide (i < c.cert.maxRid) &&
     match ρ.get i with
     | none => false
-    | some j => a.liveRegs.contains j && ρ.inverse j == some i
+    | some j => a.liveRegs.contains j && (!c.io || ρ.inverse j == some i)
 
 /-- An I/O procedure may retain any parameter. Only non-retained globals
     have a guaranteed ownership postcondition on such a return. -/
@@ -248,7 +268,7 @@ def validCallABI (b : ProcBundle) (pc : Nat) (io : Bool) (args : List CallArgChe
   (!io || (b.transfers && args.all (fun arg => arg == .scalar ||
     Reg.all.any (fun r => arg == formal e r)))) &&
   (callee.cert.callerArgs.isEmpty || match b.prog[pc]? with
-    | some (.callSafe _ _ _ false) => true
+    | some (.callSafe _ _ _ false _) => true
     | _ => false)
 
 def checkTarget (b : ProcBundle) (pc : Nat) (a : AbsState) (io : Bool) (args : List CallArgCheck)
@@ -285,13 +305,32 @@ def linked (m : ProgramModule) (b : ProcBundle) (a : AbsState)
       globalsAvailable b m.linkGlobals a && externalPost m b pc io
   | some c => checkTarget b pc a io args c
 
+def checkReturn (a : AbsState) : RetBound → Bool
+  | .none => true
+  | .atMost k => decide ((a.getInterval (a.regVals .rax)).hi ≤ k)
+  | .below r => checkSlack a (a.regVals .rax) r.toNat 1
+
+theorem checkReturn_sound {maxRid globals s a env result}
+    (hs : Satisfies maxRid globals s a env) (ok : checkReturn a result = true) :
+    RetBound.accepts s.entry (s.regs.get .rax) result = true := by
+  cases result with
+  | none => rfl
+  | atMost k =>
+    simp only [RetBound.accepts, decide_eq_true_eq, hs.regVals]
+    exact BitVec.le_trans (hs.getInterval_sound _).2 (of_decide_eq_true ok)
+  | below r =>
+    simp only [RetBound.accepts, decide_eq_true_eq, hs.regVals, ← hs.saved r (Reg.mem_all r)]
+    exact BitVec.lt_def.mpr (checkSlack_sound hs ok)
+
 def checkLink (m : ProgramModule) (b : ProcBundle) (pc : Nat) : Bool :=
   match b.prog[pc]?, b.cert.invs[pc]?, b.cert.invs[0]? with
   | some ins, some a, some e =>
     match ins with
-    | .callSafe name io args tailCall => linked m b a pc name io args tailCall
+    | .callSafe name io args tailCall result => linked m b a pc name io args tailCall &&
+        decide (result = m.resultOf name)
     | .ret => (b.io || e.liveRegs.all (fun id => a.liveRegs.contains id)) &&
-        b.cert.globals.all (fun g => b.retained.contains g.rid || a.liveRegs.contains g.rid)
+        b.cert.globals.all (fun g => b.retained.contains g.rid || a.liveRegs.contains g.rid) &&
+        checkReturn a b.result
     | .nop | .assertFact .. | .movReg .. | .movImm .. | .movzxReg .. | .movzxMem ..
     | .movsxReg .. | .movsxMem .. | .cmovReg .. | .loadMem .. | .storeReg .. | .storeImm ..
     | .lea .. | .aluReg .. | .aluImm .. | .imulReg .. | .imulImm .. | .incDec .. | .cmpMem ..
@@ -315,7 +354,7 @@ def checkStackAt (m : ProgramModule) (b : ProcBundle) (pc : Nat) : Bool :=
   | some ins, some a =>
     decide ((-a.spDelta).toNat ≤ b.localStackBound) &&
     match ins with
-    | .callSafe name _ _ tailCall =>
+    | .callSafe name _ _ tailCall _ =>
       let cost := callDepth a.spDelta tailCall
       match m.procs.find? (·.name == name) with
       | none => decide (cost ≤ b.totalStackBound)
@@ -352,14 +391,14 @@ theorem stackChecks {m : ProgramModule} {b : ProcBundle}
 
 /-- All internal calls in the instruction arrays, including unreachable sites. -/
 def CallEdge (m : ProgramModule) (b c : ProcBundle) : Prop :=
-  b ∈ m.procs ∧ ∃ pc name io args tailCall,
-    pc < b.prog.size ∧ b.prog[pc]? = some (.callSafe name io args tailCall) ∧
+  b ∈ m.procs ∧ ∃ pc name io args tailCall result,
+    pc < b.prog.size ∧ b.prog[pc]? = some (.callSafe name io args tailCall result) ∧
     m.procs.find? (·.name == name) = some c
 
 theorem certifyModule_acyclic {m : ProgramModule} (h : certifyModule m = true) :
     ∀ b, ¬ Relation.TransGen (CallEdge m) b b := by
   have edge : ∀ {b c}, CallEdge m b c → c.rank < b.rank := by
-    rintro b c ⟨hb, pc, name, io, args, tailCall, hp, ins, target⟩
+    rintro b c ⟨hb, pc, name, io, args, tailCall, result, hp, ins, target⟩
     have ok := (stackChecks h hb).2 pc hp
     cases ha : b.cert.invs[pc]? with
     | none => simp [checkStackAt, ins, ha] at ok
@@ -450,24 +489,45 @@ structure FrameView (c : ProcBundle) (e : AbsState) (s : MachineState) (mem : Me
     ∃ r, mem.regions id = some r ∧ r.alive = true ∧ r.inFlight = false ∧
          r.base.toNat + r.len < 2^64
 
+private theorem RegionMap.unique {ρ : RegionMap} {i j} (h : ρ.inverse j = some i) :
+    ρ.ids.filter (fun k => ρ.resolve k == some j) = [i] := by
+  unfold RegionMap.inverse at h
+  split at h
+  · cases h; assumption
+  · contradiction
+
 theorem RegionMap.of_inverse {ρ : RegionMap} {i j} (h : ρ.inverse j = some i) :
     ρ.get i = some j := by
-  rw [RegionMap.get, ite_eq_left (List.mem_of_find?_eq_some h)]
-  simpa using List.find?_some h
+  have m : i ∈ ρ.ids.filter (fun k => ρ.resolve k == some j) := by simp [unique h]
+  obtain ⟨mem, eq⟩ := List.mem_filter.mp m
+  simpa [get, mem] using eq
+
+private theorem RegionMap.shared {ρ : RegionMap} {i k j} (ne : i ≠ k)
+    (hi : ρ.get i = some j) (hk : ρ.get k = some j) : ρ.inverse j = none := by
+  cases h : ρ.inverse j with
+  | none => rfl
+  | some l =>
+    have one {x} (hx : ρ.get x = some j) : x = l := by
+      have m : x ∈ ρ.ids.filter (fun y => ρ.resolve y == some j) := by
+        unfold get at hx
+        split at hx
+        · exact List.mem_filter.mpr ⟨by assumption, beq_iff_eq.mpr hx⟩
+        · contradiction
+      simpa [unique h] using m
+    exact (ne ((one hi).trans (one hk).symm)).elim
 
 theorem separated_live {a e c} (sep : separated a e c = true) {i} (hi : i ∈ e.liveRegs) :
     i < c.cert.maxRid ∧ ∃ j, (regionMap a e c).get i = some j ∧
-      j ∈ a.liveRegs ∧ (regionMap a e c).inverse j = some i := by
+      j ∈ a.liveRegs := by
   simp only [separated, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at sep
   have h := sep.2 i hi
   cases hget : (regionMap a e c).get i with
   | none => simp [hget] at h
-  | some j => exact ⟨h.1, j, rfl, by simpa [hget] using h.2⟩
+  | some j => exact ⟨h.1, j, rfl, by simp only [hget, Bool.and_eq_true] at h; simpa using h.2.1⟩
 
 theorem separated_get {a e c} (sep : separated a e c = true) {i j}
     (h : (regionMap a e c).get i = some j) :
-    i ∈ e.liveRegs ∧ i < c.cert.maxRid ∧ j ∈ a.liveRegs ∧
-      (regionMap a e c).inverse j = some i := by
+    i ∈ e.liveRegs ∧ i < c.cert.maxRid ∧ j ∈ a.liveRegs := by
   have hi : i ∈ e.liveRegs := by
     unfold RegionMap.get at h
     split at h
@@ -478,15 +538,15 @@ theorem separated_get {a e c} (sep : separated a e c = true) {i j}
   cases hk
   exact ⟨hi, lt, rest⟩
 
-theorem separated_injective {a e c} (sep : separated a e c = true) {i k j}
-    (hi : (regionMap a e c).get i = some j) (hk : (regionMap a e c).get k = some j) :
-    i = k :=
-  Option.some.inj ((separated_get sep hi).2.2.2.symm.trans (separated_get sep hk).2.2.2)
-
 theorem separated_global {a e c} (sep : separated a e c = true) {g} (hg : g ∈ c.cert.globals) :
     (regionMap a e c).get g.rid = some g.rid := by
   simp only [separated, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at sep
-  exact sep.1.1.2 g hg
+  exact (sep.1.1.2 g hg).1
+
+theorem separated_global_inverse {a e c} (sep : separated a e c = true) {g} (hg : g ∈ c.cert.globals) :
+    (regionMap a e c).inverse g.rid = some g.rid := by
+  simp only [separated, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at sep
+  exact (sep.1.1.2 g hg).2
 
 private theorem mappedCap_valid {maxRid globals s a env e c val src dst}
     (hs : Satisfies maxRid globals s a env) (sep : separated a e c = true)
@@ -494,7 +554,7 @@ private theorem mappedCap_valid {maxRid globals s a env e c val src dst}
     (ok : mapsCap a c (regionMap a e c) src dst = true) :
     CapValid c.cert.maxRid (buildCalleeMem (regionMap a e c) s.mem) (callEnv s c) val dst := by
   have lift {i j reg} (h : (regionMap a e c).get i = some j) (hr : s.mem.regions j = some reg) :
-      (buildCalleeMem (regionMap a e c) s.mem).regions i = some reg := by
+      (buildCalleeMem (regionMap a e c) s.mem).regions i = some ((regionMap a e c).borrow i j reg) := by
     simp [buildCalleeMem, h, hr]
   cases dst with
   | scalar | rawPtr => trivial
@@ -504,20 +564,24 @@ private theorem mappedCap_valid {maxRid globals s a env e c val src dst}
       Bool.false_eq_true] at ok
     case ptrRegion =>
       obtain ⟨_, reg, hr, alive, base, len, nw, perm, fields⟩ := cap
-      exact ⟨(separated_get sep ok.1).2.1, reg, lift ok.1 hr, alive, base,
-        Nat.le_trans ok.2.2.1 len, nw, perm ∘ ok.2.2.2, fields.trans ok.2.1⟩
+      exact ⟨(separated_get sep ok.1).2.1, _, lift ok.1 hr, alive, base,
+        Nat.le_trans ok.2.2.1 len, nw, (fun hw => Bool.and_eq_true_iff.mpr
+          ⟨beq_iff_eq.mpr (ok.2.2.2 hw).2, perm (ok.2.2.2 hw).1⟩), fields.trans ok.2.1⟩
     case sliceRegion =>
       obtain ⟨_, _, _, reg, hr, alive, base, _, nw, perm, fields⟩ := cap
-      exact ⟨(separated_get sep ok.1).2.1, reg, lift ok.1 hr, alive, base,
-        by rw [ok.2.2.1]; exact Nat.zero_le _, nw, perm ∘ ok.2.2.2, fields.trans ok.2.1⟩
+      exact ⟨(separated_get sep ok.1).2.1, _, lift ok.1 hr, alive, base,
+        by rw [ok.2.2.1]; exact Nat.zero_le _, nw, (fun hw => Bool.and_eq_true_iff.mpr
+          ⟨beq_iff_eq.mpr (ok.2.2.2 hw).2, perm (ok.2.2.2 hw).1⟩), fields.trans ok.2.1⟩
   | sliceRegion i l n w =>
     cases src <;> simp only [mapsCap, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
       Bool.false_eq_true] at ok
     case sliceRegion =>
       obtain ⟨_, pos, lt, reg, hr, alive, base, len, nw, perm, fields⟩ := cap
       rw [← ok.2.2.1]
-      refine ⟨(separated_get sep ok.1).2.1, pos, lt, reg, lift ok.1 hr, alive,
-        base, ?_, nw, perm ∘ ok.2.2.2, fields⟩
+      refine ⟨(separated_get sep ok.1).2.1, pos, lt, _, lift ok.1 hr, alive,
+        base, ?_, nw, (fun hw => Bool.and_eq_true_iff.mpr
+          ⟨beq_iff_eq.mpr (ok.2.2.2 hw).2, perm (ok.2.2.2 hw).1⟩), fields⟩
+      change reg.len = _
       rw [len, ok.2.1, callEnv_eq hs sep]
       rfl
 
@@ -533,7 +597,8 @@ theorem buildCalleeMem_frameView {b c : ProcBundle} {s a env pc io args e}
     beq_iff_eq] at available
   have shared (g) (hg : g ∈ c.cert.globals) :
       (buildCalleeMem (regionMap a e c) s.mem).regions g.rid = s.mem.regions g.rid := by
-    simp [buildCalleeMem, separated_global sep hg]
+    cases hr : s.mem.regions g.rid <;>
+      simp [buildCalleeMem, separated_global sep hg, hr, RegionMap.borrow, separated_global_inverse sep hg]
   have maps := sep
   simp only [separated, checkOutgoing, Bool.and_eq_true, List.all_eq_true] at maps
   refine ⟨⟨?_, ?_⟩, rfl, fun r => mappedCap_valid hs sep (hs.regCaps r)
@@ -545,10 +610,19 @@ theorem buildCalleeMem_frameView {b c : ProcBundle} {s a env pc io args e}
       cases fk : (regionMap a e c).get k with
       | none => simp [buildCalleeMem, fk] at hk
       | some l =>
-        simp only [buildCalleeMem, fi, fk, Option.bind_some] at hi hk
-        exact hs.memWf.1 j l ri rk (hs.liveRegs j (separated_get sep fi).2.2.1).1
-          (hs.liveRegs l (separated_get sep fk).2.2.1).1
-          (fun eq => ne (separated_injective sep fi (eq ▸ fk))) hi hk
+        obtain ⟨_, r, hr, _⟩ := hs.liveRegs j (separated_get sep fi).2.2
+        obtain ⟨_, t, ht, _⟩ := hs.liveRegs l (separated_get sep fk).2.2
+        simp [buildCalleeMem, fi, hr] at hi
+        simp [buildCalleeMem, fk, ht] at hk
+        subst ri rk
+        by_cases eq : j = l
+        · subst l
+          simp [Region.separated, RegionMap.borrow, RegionMap.shared ne fi fk]
+        · intro w
+          apply hs.memWf.1 j l r t (hs.liveRegs j (separated_get sep fi).2.2).1
+            (hs.liveRegs l (separated_get sep fk).2.2).1 eq hr ht
+          exact w.imp (fun hw => (Bool.and_eq_true_iff.mp hw).2)
+            (fun hw => (Bool.and_eq_true_iff.mp hw).2)
   · intro g hg
     obtain ⟨_, hg', rfl⟩ := (available g hg).1
     rw [shared _ hg]
@@ -566,9 +640,9 @@ theorem buildCalleeMem_frameView {b c : ProcBundle} {s a env pc io args e}
       rw [eq]
       exact ⟨word.1, mappedCap_valid hs sep word.2 ok.2⟩
   · intro i hi _
-    obtain ⟨lt, j, hj, live, _⟩ := separated_live sep hi
-    refine ⟨lt, ?_⟩
-    simpa [buildCalleeMem, hj] using (hs.liveRegs j live).2
+    obtain ⟨lt, j, hj, live⟩ := separated_live sep hi
+    obtain ⟨r, hr, rest⟩ := (hs.liveRegs j live).2
+    exact ⟨lt, (regionMap a e c).borrow i j r, by simp [buildCalleeMem, hj, hr], rest⟩
 
 /-- Each callee sees arbitrary fresh scalar stack contents, independently
     of the caller's frame. The continuation retains the caller's bytes. -/
@@ -680,7 +754,8 @@ def returnsCleanly (b : ProcBundle) (s : MachineState) : Prop :=
   (b.io = false → ∀ e, b.cert.invs[0]? = some e → ∀ id ∈ e.liveRegs,
     ∃ reg, s.mem.regions id = some reg ∧ reg.alive = true ∧ reg.inFlight = false) ∧
   (∀ g ∈ b.cert.globals, g.rid ∉ b.retained →
-    ∃ reg, s.mem.regions g.rid = some reg ∧ reg.alive = true ∧ reg.inFlight = false)
+    ∃ reg, s.mem.regions g.rid = some reg ∧ reg.alive = true ∧ reg.inFlight = false) ∧
+  RetBound.accepts s.entry (s.regs.get .rax) b.result = true
 
 theorem return_sound {m : ProgramModule} {b : ProcBundle} {s : MachineState} {a env}
     (hp : s.pc < b.prog.size) (ha : b.cert.invs[s.pc]? = some a)
@@ -697,13 +772,13 @@ theorem return_sound {m : ProgramModule} {b : ProcBundle} {s : MachineState} {a 
   · contradiction
   simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at ret
   have exits := hl
-  refine ⟨hs.spDelta.trans ret.1, ?_, ?_, ?_⟩
+  refine ⟨hs.spDelta.trans ret.1, ?_, ?_, ?_, ?_⟩
   · intro r h
-    rw [hs.regVals, ret.2 r h, hs.saved r h]
+    rw [hs.regVals, ret.2 r h, hs.saved r (Reg.mem_all r)]
   · intro pureProc e he id hid
     simp only [checkLink, hr, ha, he, pureProc, Bool.false_or, Bool.and_eq_true, List.all_eq_true,
       List.contains_iff_mem] at hl
-    obtain ⟨_, reg, hr, alive, nf, _⟩ := hs.liveRegs id (hl.1 id hid)
+    obtain ⟨_, reg, hr, alive, nf, _⟩ := hs.liveRegs id (hl.1.1 id hid)
     exact ⟨reg, hr, alive, nf⟩
   · intro g hg hfree
     cases he : b.cert.invs[0]? with
@@ -711,8 +786,14 @@ theorem return_sound {m : ProgramModule} {b : ProcBundle} {s : MachineState} {a 
     | some e =>
       simp only [checkLink, hr, ha, he, Bool.and_eq_true, List.all_eq_true,
         Bool.or_eq_true, List.contains_iff_mem] at exits
-      obtain ⟨_, reg, hr, alive, nf, _⟩ := hs.liveRegs g.rid ((exits.2 g hg).resolve_left hfree)
+      obtain ⟨_, reg, hr, alive, nf, _⟩ := hs.liveRegs g.rid ((exits.1.2 g hg).resolve_left hfree)
       exact ⟨reg, hr, alive, nf⟩
+
+  · cases he : b.cert.invs[0]? with
+    | none => simp [checkLink, hr, ha, he] at hl
+    | some e =>
+      simp only [checkLink, hr, ha, he, Bool.and_eq_true] at hl
+      exact checkReturn_sound hs hl.2
 
 /-- At every certified program point, check both the ordinary continuation
     (arbitrary caller-saved clobbers) and each internal invocation recursively. -/
@@ -721,7 +802,7 @@ def moduleSafe (m : ProgramModule) : Nat → ProcBundle → MachineState → Pro
   | n+1, b, s =>
     runsSafely b.prog b.cert.maxRid (n+1) s ∧
     (b.prog[s.pc]? = some .ret → returnsCleanly b s) ∧
-    (∀ name io args tailCall, b.prog[s.pc]? = some (.callSafe name io args tailCall) →
+    (∀ name io args tailCall result, b.prog[s.pc]? = some (.callSafe name io args tailCall result) →
       validCallFrame b s.pc s.mem.spDelta tailCall = true ∧ (io = true → b.io = true) ∧
       (((name, io) ∈ m.imports ∧ (∀ arg ∈ args, arg = .scalar) ∧
         globalsLive m.linkGlobals s.mem ∧ externalPost m b s.pc io = true) ∨
@@ -767,13 +848,14 @@ theorem certifyModule_sound {m : ProgramModule} (h : certifyModule m = true) :
         cases n with
         | zero => trivial
         | succ _ => exact next.1
-    · intro name io args tailCall hi
+    · intro name io args tailCall result hi
       have link := hl s.pc (List.mem_range.mpr hp)
       unfold checkEntry at he
       cases h0 : b.cert.invs[0]? with
       | none => simp [h0] at he
       | some e =>
         simp only [checkLink, hi, ha, h0, linked, Bool.and_eq_true] at link
+        have link := link.1
         refine ⟨by rw [hs.spDelta]; exact link.1.1, ?_, ?_⟩
         · intro hio
           simpa [hio] using link.1.2
@@ -818,11 +900,11 @@ inductive StackUse (m : ProgramModule) : ProcBundle → MachineState → Nat →
   | here {b s} : StackUse m b s (-s.mem.spDelta).toNat
   | next {b s s' depth} : stepConcrete b.prog s b.cert.maxRid = .next s' →
       StackUse m b s' depth → StackUse m b s depth
-  | call {b s name io args tailCall} :
-      b.prog[s.pc]? = some (.callSafe name io args tailCall) →
+  | call {b s name io args tailCall result} :
+      b.prog[s.pc]? = some (.callSafe name io args tailCall result) →
       StackUse m b s (callDepth s.mem.spDelta tailCall)
-  | enter {b s name io args tailCall c e mem bytes depth} :
-      b.prog[s.pc]? = some (.callSafe name io args tailCall) →
+  | enter {b s name io args tailCall result c e mem bytes depth} :
+      b.prog[s.pc]? = some (.callSafe name io args tailCall result) →
       m.procs.find? (·.name == name) = some c →
       c.cert.invs[0]? = some e → FrameView c e s mem →
       StackUse m c (invoke s mem bytes) depth →
@@ -850,7 +932,7 @@ theorem certifyModule_stack {m : ProgramModule} (h : certifyModule m = true)
     have step := step_preserves_certified b.prog b.cert (checks.2 b hb).1.1 s hp env ⟨a, ha, hs⟩
     rw [hn] at step
     exact ih hb step.1 step.2
-  | @call b s name io args tailCall ins =>
+  | @call b s name io args tailCall result ins =>
     obtain ⟨a, env, ha, hs⟩ := hi
     have ⟨bounds, atPc⟩ := stackChecks h hb
     have ok := atPc s.pc hp
@@ -860,7 +942,7 @@ theorem certifyModule_stack {m : ProgramModule} (h : certifyModule m = true)
       simp only [checkStackAt, ins, ha, target, Bool.and_eq_true, decide_eq_true_eq] at ok
     · exact ok.2
     · exact Nat.le_trans (Nat.le_add_right _ _) ok.2.2
-  | @enter b s name io args tailCall c e mem bytes depth ins target he hv _ ih =>
+  | @enter b s name io args tailCall result c e mem bytes depth ins target he hv _ ih =>
     obtain ⟨a, env, ha, hs⟩ := hi
     have ⟨bounds, atPc⟩ := stackChecks h hb
     have ok := atPc s.pc hp
@@ -870,7 +952,7 @@ theorem certifyModule_stack {m : ProgramModule} (h : certifyModule m = true)
     | none => simp [checkLink, ins, ha, h0] at link
     | some _ =>
       simp only [checkLink, ins, ha, h0, linked, target, checkTarget, he, Bool.and_eq_true] at link
-      obtain ⟨⟨⟨⟨⟨⟨_, _⟩, req⟩, sep⟩, available⟩, _⟩, _⟩ := link.2
+      obtain ⟨⟨⟨⟨⟨⟨_, _⟩, req⟩, sep⟩, available⟩, _⟩, _⟩ := link.1.2
       have hc := List.mem_of_find?_eq_some target
       have ⟨⟨pos, shape⟩, _⟩ := checks.2 c hc
       simp only [checkEntry, he, Bool.and_eq_true] at shape
@@ -1070,10 +1152,9 @@ theorem writeBack_unmapped {ρ : RegionMap} {j} (h : ρ.inverse j = none) (calle
     (writeBack ρ caller callee).regions j = caller.regions j := by
   simp [writeBack, mergeRegions, h]
 
-theorem writeBack_mapped {a e c i j} (sep : separated a e c = true)
-    (h : (regionMap a e c).get i = some j) (caller callee) :
-    (writeBack (regionMap a e c) caller callee).regions j = callee.regions i := by
-  simp [writeBack, mergeRegions, (separated_get sep h).2.2.2]
+theorem writeBack_mapped {ρ : RegionMap} {i j} (h : ρ.inverse j = some i) (caller callee) :
+    (writeBack ρ caller callee).regions j = callee.regions i := by
+  simp [writeBack, mergeRegions, h]
 
 theorem writeBack_effect {ρ caller callee}
     (h : MemEffect (buildCalleeMem ρ caller) callee) :
@@ -1082,7 +1163,9 @@ theorem writeBack_effect {ρ caller callee}
   cases hi : ρ.inverse j with
   | none => rw [writeBack_unmapped hi]; exact RegionEffect.refl _
   | some i =>
-    simpa [buildCalleeMem, RegionMap.of_inverse hi, writeBack, mergeRegions, hi] using h i
+    rw [writeBack_mapped hi]
+    cases hr : caller.regions j <;>
+      simpa [buildCalleeMem, RegionMap.of_inverse hi, hr, RegionMap.borrow, hi] using h i
 
 theorem writeBack_memWF {ρ caller callee maxRid globals}
     (hw : MemWF maxRid globals caller) (h : MemEffect (buildCalleeMem ρ caller) callee) :
@@ -1106,7 +1189,7 @@ private theorem mapped_return_live {b c : ProcBundle} {a e pc io args post t j i
     obtain ⟨g, hg, rfl⟩ := g
     rw [separated_global sep hg] at get
     cases get
-    apply clean.2.2.2 g hg
+    apply clean.2.2.2.1 g hg
     simp only [propagates, hp, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at prop
     intro retained
     exact Bool.false_ne_true ((prop.2 _ retained).symm.trans (List.contains_iff_mem.mpr live))
@@ -1122,7 +1205,7 @@ def restore (s : MachineState) (lookup : RegionId → Option RegionId) (t : Mach
 /-- Issue receipts in the caller namespace using the original argument registers. -/
 def saveCaller (b : ProcBundle) (s : MachineState) : MachineState :=
   { s with ioCompleted := match b.prog[s.pc]? with
-      | some (.callSafe _ io args _) => s.afterCall io args
+      | some (.callSafe _ io args _ _) => s.afterCall io args
       | _ => s.ioCompleted }
 
 def resume (b : ProcBundle) (s : MachineState) (ρ : RegionMap) := restore (saveCaller b s) ρ.inverse
@@ -1145,18 +1228,24 @@ def AtInvariant (b : ProcBundle) (s : MachineState) : Prop :=
 /-- Instantiate the local call rule with the actual result registers.
     Transport its postcondition to the merged memory using ownership
     guarantees from the callee's return and the link checks. -/
-theorem writeBack_preserves {b c : ProcBundle} {s t : MachineState} {a e env name io args tailCall}
+theorem writeBack_preserves {b c : ProcBundle} {s t : MachineState} {a e env name io args tailCall result}
     (cert : certifyProgram b.prog b.cert = true) (hp : s.pc < b.prog.size)
     (ha : b.cert.invs[s.pc]? = some a) (hs : Satisfies b.cert.maxRid b.cert.globals s a env)
-    (ins : b.prog[s.pc]? = some (.callSafe name io args tailCall))
+    (ins : b.prog[s.pc]? = some (.callSafe name io args tailCall result))
     (he : c.cert.invs[0]? = some e) (ht : checkTarget b s.pc a io args c = true)
+    (agrees : result = if c.exported then .none else c.result)
     (entry : t.entry = s.regs) (clean : returnsCleanly c t)
     (effect : MemEffect (buildCalleeMem (regionMap a e c) s.mem) t.mem) :
     AtInvariant b (resume b s (regionMap a e c) t) := by
   let model := { s with maskOracle := fun _ => t.kregs, callOracle := fun _ => t.regs.get }
   have hm : Satisfies b.cert.maxRid b.cert.globals model a env := { hs with }
+  have ok : RetBound.accepts s.regs (t.regs.get .rax) result = true := by
+    rw [agrees]
+    split
+    · rfl
+    · rw [← entry]; exact clean.2.2.2.2
   have step := step_preserves_certified b.prog b.cert cert model hp env ⟨a, ha, hm⟩
-  simp only [stepConcrete, model, ins, Insn.stackSafe, Bool.not_true, Bool.false_eq_true,
+  simp only [stepConcrete, model, ins, ok, Insn.stackSafe, Bool.not_true, Bool.false_eq_true,
     ↓reduceIte] at step
   cases hargs : args.all (CallArgCheck.holds s.mem b.cert.maxRid s.regs) <;>
     simp only [hargs, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte] at step
@@ -1174,7 +1263,7 @@ theorem writeBack_preserves {b c : ProcBundle} {s t : MachineState} {a e env nam
       | some i =>
         have sep := ht
         simp only [checkTarget, he, Bool.and_eq_true] at sep
-        have live := (separated_get sep.1.1.1.2 (RegionMap.of_inverse inv)).2.2.1
+        have live := (separated_get sep.1.1.1.2 (RegionMap.of_inverse inv)).2.2
         obtain ⟨_, _, eq, _, nf, _⟩ := hs.liveRegs j live
         rw [oldEq] at eq; cases eq
         obtain ⟨_, _, new, _⟩ := merged.present oldEq
@@ -1288,7 +1377,7 @@ def localStep (q : ModuleState) : ModuleResult :=
 def stepModule (m : ProgramModule) (q : ModuleState)
     (bytes : Int → UInt8 := fun _ => 0) : ModuleResult :=
   match q.cur.prog[q.active.pc]? with
-  | some (.callSafe name _ _ tailCall) =>
+  | some (.callSafe name _ _ tailCall _) =>
     match m.procs.find? (·.name == name) with
     | none => localStep q
     | some c =>
@@ -1305,7 +1394,7 @@ def frameDepth : List CallFrame → Nat
     for an opaque import. Tail jumps do not allocate an address. -/
 def ModuleState.stackDepth (q : ModuleState) : Nat :=
   frameDepth q.frames + match q.cur.prog[q.active.pc]? with
-  | some (.callSafe _ _ _ tailCall) => callDepth q.active.mem.spDelta tailCall
+  | some (.callSafe _ _ _ tailCall _) => callDepth q.active.mem.spDelta tailCall
   | _ => (-q.active.mem.spDelta).toNat
 
 /-- A clean halt belongs to the original entry, including after a tail
@@ -1381,11 +1470,11 @@ private theorem depth_bound {m root initial q} (cert : certifyModule m = true)
   · exact .call (by assumption)
   · exact .here
 
-private theorem enter_preserves {m root initial q c a env name io args tailCall}
+private theorem enter_preserves {m root initial q c a env name io args tailCall result}
     (cert : certifyModule m = true) (h : StackInvariant m root initial q)
     (ha : q.cur.cert.invs[q.active.pc]? = some a)
     (hs : Satisfies q.cur.cert.maxRid q.cur.cert.globals q.active a env)
-    (ins : q.cur.prog[q.active.pc]? = some (.callSafe name io args tailCall))
+    (ins : q.cur.prog[q.active.pc]? = some (.callSafe name io args tailCall result))
     (find : m.procs.find? (·.name == name) = some c) (bytes) :
     ∃ e, c.cert.invs[0]? = some e ∧
       StackInvariant m root initial (enterModule q c (regionMap a e c) tailCall bytes) := by
@@ -1396,6 +1485,9 @@ private theorem enter_preserves {m root initial q c a env name io args tailCall}
   | none => simp [checkLink, h0] at link
   | some _ =>
     simp only [checkLink, ins, ha, h0, linked, find, Bool.and_eq_true] at link
+    have agrees := of_decide_eq_true link.2
+    simp only [ProgramModule.resultOf, find] at agrees
+    have link := link.1
     have target := link.2
     have hc := List.mem_of_find?_eq_some find
     have ⟨pos, shape⟩ := (checkedProc cert hc).1
@@ -1415,7 +1507,7 @@ private theorem enter_preserves {m root initial q c a env name io args tailCall}
           (globalsAvailable_sound (b := q.cur) hs avail) view⟩
       have resumeOK (t : MachineState) (entry : t.entry = q.active.regs)
           (eff : MemEffect (buildCalleeMem ρ q.active.mem) t.mem) (clean : returnsCleanly c t) :=
-        h.advance (writeBack_preserves checks.1.1 hp ha hs ins he target entry clean eff)
+        h.advance (writeBack_preserves checks.1.1 hp ha hs ins he target agrees entry clean eff)
           rfl (writeBack_effect eff)
       have cost := (stackChecks cert h.member).2 _ hp
       simp only [checkStackAt, ins, ha, find, Bool.and_eq_true, decide_eq_true_eq] at cost
@@ -1440,7 +1532,7 @@ private theorem stepModule_preserves {m root initial q} (cert : certifyModule m 
     ResultInvariant m root initial (stepModule m q bytes) := by
   unfold stepModule
   split
-  · rename_i name io args tailCall ins
+  · rename_i name io args tailCall result ins
     split
     · exact local_preserves cert h
     · rename_i c find
@@ -1510,7 +1602,7 @@ private def testPost (a : AbsState) : AbsState :=
 private def mkProc (name : String) (rank : Nat) (code : Array Insn) (invs : Array AbsState) : ProcBundle :=
   ⟨name, true, false, true, [], code, {
     maxRid := 6, globals := [global0], invs,
-    fallRens := #[], branchRens := #[] }, 0, 0, rank⟩
+    fallRens := #[], branchRens := #[] }, 0, 0, rank, .none⟩
 
 private def call (name : String) (tailCall : Bool) : Insn :=
   .callSafe name true [.ptrRegion .rdi 8 true []] tailCall
@@ -1575,7 +1667,8 @@ private def roArgs (i j : Nat) : AbsState :=
 private def pureLeaf := { leafP with io := false, transfers := false }
 
 #guard separated (roArgs 1 2) (roArgs 3 4) pureLeaf
-#guard !separated (roArgs 1 1) (roArgs 3 4) pureLeaf
+#guard separated (roArgs 1 1) (roArgs 3 4) pureLeaf
+#guard !separated (roArgs 1 1) (roArgs 3 4) leafP
 #guard !separated (roArgs 1 0) (roArgs 3 4) pureLeaf
 #guard !separated (roArgs 1 2) (roArgs 3 3) pureLeaf
 

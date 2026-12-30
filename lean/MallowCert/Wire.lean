@@ -80,8 +80,8 @@ def certSchemaFingerprint : UInt64 :=
     "MWP1/export:name,io:bool,caps*6,args:[slot,bool],transfers:bool,retained:[rid]",
     "MWP1/static:global,name,initializer:writable?empty:size-bytes",
     "global:rid,size,writable:bool,align,fields:[lo,stop],linkVisible:bool",
-    "proc:sym,io:bool,export:bool,transfers:bool,retained:[rid],local,total,rank,maxRid,globals:[global],args:[slot,bool],arrays:[i64,len,elem],n,insn*n,(inv,[fallPair],[branchPair])*n",
-    "inv:sp:i64,next,rdx:?Width,flags,vals*16,caps*16,iv:[id,u64,u64],tn:[id,u64,u64],diff:[id,id,u64],sum:[id,id,id],scale:[id,id,u64],sext32:[id],prefix:[?MaskReg,id,id,u32],live:[rid],pending:[rid],slots:[slot]",
+    "proc:sym,io:bool,export:bool,transfers:bool,retained:[rid],local,total,rank,maxRid,globals:[global],args:[slot,bool],arrays:[i64,len,elem],n,insn*n,(inv,[fallPair],[branchPair])*n,result:u8{none,atMost:u64,below:reg}",
+    "inv:sp:i64,next,rdx:?Width,flags,vals*16,caps*16,iv:[id,u64,u64],tn:[id,u64,u64],diff:[id,id,u64],sum:[id,id,id],scale:[id,id,u64,u64],sext32:[id],prefix:[?MaskReg,id,id,u32],live:[rid],pending:[rid],slots:[slot]",
     "slot:off:i64,id,cap/flags:u8{none,cmpVals:Width,id,id;cmpImm:Width,id,u64;testSelf:Width,id}",
     "cap:u8{scalar,raw,ptr:rid,min,bool,[lo,stop];slice:rid,len,elem,bool;opt:rid,min,bool,[lo,stop]}"]
   schema.toUTF8.data.foldl (fun h b => (h ^^^ b.toUInt64) * 1099511628211) 14695981039346656037
@@ -99,6 +99,7 @@ structure WireMachProc where
   localStackBound : Nat
   totalStackBound : Nat
   rank : Nat
+  result : RetBound
 
 structure WireMachModule where
   names : Array String
@@ -107,14 +108,17 @@ structure WireMachModule where
   procs : List WireMachProc
   stackBound : Nat
 
-def WireMachProc.toBundle (names : Array String) (b : WireMachProc) : ProcBundle :=
+def WireMachProc.toBundle (m : WireMachModule) (b : WireMachProc) : ProcBundle :=
   let prog := b.insns.map fun ins =>
-    if let .callSafe id .. := ins then ins.toInsn (names.getD id.toNat "") else ins.toInsn
-  ⟨b.name, b.io, b.exported, b.transfers, b.retained, prog, b.cert,
-    b.localStackBound, b.totalStackBound, b.rank⟩
+    if let .callSafe id .. := ins then ins.toInsn (m.names.getD id.toNat "") else ins.toInsn
+  let lookup := fun name => match m.procs.find? (·.name == name) with
+    | some c => if c.exported then RetBound.none else c.result
+    | none => .none
+  ⟨b.name, b.io, b.exported, b.transfers, b.retained, annotateCalls lookup prog, b.cert,
+    b.localStackBound, b.totalStackBound, b.rank, b.result⟩
 
 def WireMachModule.toProgramModule (m : WireMachModule) : ProgramModule :=
-  ⟨m.imports, m.publicGlobals, m.procs.map (WireMachProc.toBundle m.names), m.stackBound⟩
+  ⟨m.imports, m.publicGlobals, m.procs.map (WireMachProc.toBundle m), m.stackBound⟩
 
 namespace CertWire
 open WireReader
@@ -190,7 +194,7 @@ private def invariant (inputs : List Slot) : WireDecode AbsState := do
   let tnums ← facts 20 (do return (← nat, Tnum.mk (← word) (← word)))
   let diffs ← facts 16 (do return DiffEdge.mk (← nat) (← nat) (← wide))
   let sums ← facts 12 (do return SumEq.mk (← nat) (← nat) (← nat))
-  let scaledBy ← facts 16 (do return ScaledBy.mk (← nat) (← nat) (← wide))
+  let scaledBy ← facts 24 (do return ScaledBy.mk (← nat) (← nat) (← wide) (← wide))
   let sext32 ← facts 4 nat
   let maskPrefixes ← facts 13 (do return MaskPrefixFact.mk (← WireField.read) (← nat) (← nat) (← nat))
   let liveRegs ← facts 4 nat
@@ -281,7 +285,14 @@ private def bundle (names : Array String) : WireDecode WireMachProc := do
     fallRens := fallRens.push (← facts 8 pair).reverse
     branchRens := branchRens.push (← facts 8 pair).reverse
   let cert := { maxRid, globals, invs, fallRens, branchRens, callerArgs, arrays : Certificate }
-  return { name, io, exported, transfers, retained, insns, cert, localStackBound, totalStackBound, rank }
+  let result ← match ← byte with
+    | 0 => pure RetBound.none
+    | 1 => pure (RetBound.atMost (← word))
+    | 2 => do
+      let some r := Reg.ofNat? (← byte).toNat | failure
+      pure (.below r)
+    | _ => failure
+  return { name, io, exported, transfers, retained, insns, cert, localStackBound, totalStackBound, rank, result }
 
 def read : WireDecode WireMachModule := do
   guard ((← u32) == certWireMagic)
@@ -330,7 +341,7 @@ private def certSample : ByteArray := Id.run do
                           16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 3,0,
                           0,0,0,0,0,0,0,0, 16,0,0,0, 0,0]
   for i in [:16] do b := b ++ ByteArray.mk #[i.toUInt8,0,0,0]
-  return b ++ ByteArray.mk (Array.replicate 64 0)
+  return b ++ ByteArray.mk (Array.replicate 65 0)
 
 #guard certifyWire certSample == 0
 #guard certifyWire (certSample.set! 92 8) == 1

@@ -1,0 +1,56 @@
+// Compiler reproducer, not part of the engine: `mallow check --deny-unsafe --certify-inproc` accepts
+// the bounds (6/6 elided), then the Lean check rejects the `pb[q].ox` load in the inner loop.
+layout B align(16) {
+  box: u32,
+  end: u32,
+  ox: i32,
+}
+
+layout L align(16) {
+  first: u32,
+}
+
+layout S align(16) {
+}
+
+layout F align(16) {
+  x: i32,
+  size: u32,
+}
+
+layout T align(16) {
+  lo: i64,
+}
+
+proc grow(x: i64, m: i64, st: mut ptr<T>) {
+}
+
+export proc bounds(s: u32, st: mut ptr<T>, boxes: pool<L>, frags: pool<F>, styles: pool<S>, aux: slice<u32>, pb: pool<B>) -> bool {
+  lease k: index<u32 in B> = index<B>(s);
+  if k >= pb.len {
+    return false;
+  }
+  lease end: u32 = pb[k].end;
+  lease i: u32 = s;
+  while i < end {
+    lease q: index<u32 in B> = index<B>(i);
+    if q >= pb.len {
+      return false;
+    }
+    lease b: index<u32 in L> = index<L>(pb[q].box);
+    if b >= boxes.len {
+      return false;
+    }
+    lease f: u32 = boxes[b].first;
+    while true {
+      lease fi: index<u32 in F> = index<F>(f);
+      if fi >= frags.len {
+        break;
+      }
+      lease g: i64 = max(i64(frags[fi].size), 256);
+      grow(i64(frags[fi].x) + i64(pb[q].ox), g, st);
+    }
+    i += 1;
+  }
+  return st.lo > 0;
+}

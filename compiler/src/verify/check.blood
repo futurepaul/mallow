@@ -758,13 +758,13 @@ pub fn step_op(
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "slice store", mut diags)
             }
         }
-        .LoadPoolField { dst, pool, index, layout_name, field, offset } => {
+        .LoadPoolField { dst, pool, index, byte_index, layout_name, field, offset } => {
             if check_mode {
                 if pr.kind is .Gpu {
                     diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` load is not supported in `gpu proc`"))
                 }
                 total_checks += 1
-                check_pool_access(st, pool.idx, index.idx, layout_name, offset,
+                check_pool_access(st, pool.idx, index.idx, byte_index, layout_name, offset,
                     idx.field_width(layout_name, field) ?? 0, false, span, mut elided_checks, mut diags)
             }
             init_loaded_val(mut st, pr, dst.idx)
@@ -772,13 +772,13 @@ pub fn step_op(
                 let _ = st.non_uniform.insert(dst.idx)
             }
         }
-        .StorePoolField { pool, index, layout_name, field, offset, val } => {
+        .StorePoolField { pool, index, byte_index, layout_name, field, offset, val } => {
             if check_mode {
                 if pr.kind is .Gpu {
                     diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` store is not supported in `gpu proc`"))
                 }
                 total_checks += 1
-                check_pool_access(st, pool.idx, index.idx, layout_name, offset,
+                check_pool_access(st, pool.idx, index.idx, byte_index, layout_name, offset,
                     idx.field_width(layout_name, field) ?? 0, true, span, mut elided_checks, mut diags)
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "pool field store", mut diags)
                 check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
@@ -2291,7 +2291,7 @@ priv fn check_slice_access(
 }
 
 priv fn check_pool_access(
-    st: BlockInv, pool: u32, index: u32, layout_name: str, offset: u32, width: u32, is_write: bool,
+    st: BlockInv, pool: u32, index: u32, byte_index: Option<mallow.ir.ValId>, layout_name: str, offset: u32, width: u32, is_write: bool,
     span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
 ) {
     if !PoolTag.allows_pool(st.pool_tags.get_cloned(index) ?? .Untagged, layout_name) {
@@ -2299,7 +2299,11 @@ priv fn check_pool_access(
     }
     match st.caps.get_cloned(pool) ?? .RawPtr {
         .PoolPtr { obj, layout, is_mut, len_vid, elem_size } => {
-            if width == 0 || offset.to_u64() + width.to_u64() > elem_size.to_u64() {
+            let available = elem_size.to_i64() - offset.to_i64() - width.to_i64()
+            let fits = if byte_index is .Some(v) {
+                st.dbm.prove_le(ZERO_NODE, v.idx, 0) && st.dbm.prove_le(v.idx, ZERO_NODE, available)
+            } else { true }
+            if width == 0 || available < 0 || !fits {
                 diags.push(mallow.diag.Diag.at("E0341", span, "field access exceeds one pool<$layout_name> element"))
             }
             if layout != layout_name {

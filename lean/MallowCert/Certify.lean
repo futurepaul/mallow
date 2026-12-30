@@ -372,7 +372,7 @@ structure Satisfies (maxRid : Nat) (globals : List GlobalSpec) (s : MachineState
   rdxSignExt : RdxSignExtHolds abs.rdxSignExt s.regs
   spDelta    : s.mem.spDelta = abs.spDelta
   slots      : SlotsValid maxRid s.mem env s.slots abs.slots
-  saved      : ∀ r ∈ Reg.saved, env r.toNat = s.entry.get r
+  saved      : ∀ r ∈ Reg.all, env r.toNat = s.entry.get r
 
 theorem Satisfies.getInterval_sound {maxRid globals s abs env}
     (hs : Satisfies maxRid globals s abs env) (v : ValId) :
@@ -525,7 +525,7 @@ def subsumes (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
       (s2.a == applyRen ren se.a) && (s2.b == applyRen ren se.b) && (s2.sum == applyRen ren se.sum))) &&
   tgt.scaledBy.all (fun p =>
     src.scaledBy.any (fun q => q.scaled == applyRen ren p.scaled &&
-      q.idx == applyRen ren p.idx && q.stride == p.stride)) &&
+      q.idx == applyRen ren p.idx && q.stride == p.stride && q.extra == p.extra)) &&
   (tgt.sext32.all (fun v => src.sext32.contains (applyRen ren v)) &&
    tgt.maskPrefixes.all (fun p => decide (MaskPrefixFact.mk p.k (applyRen ren p.vid) (applyRen ren p.count) p.bits ∈ src.maskPrefixes))) &&
   (tgt.liveRegs.all (fun rid => src.liveRegs.contains rid) &&
@@ -533,7 +533,7 @@ def subsumes (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
   flagSubsumed src.flags tgt.flags ren &&
   (match tgt.rdxSignExt with | none => true | some w => src.rdxSignExt == some w) &&
   (src.spDelta == tgt.spDelta) &&
-  (slotsSubsumed ren src.slots tgt.slots && Reg.saved.all (fun r => applyRen ren r.toNat == r.toNat))
+  (slotsSubsumed ren src.slots tgt.slots && Reg.all.all (fun r => applyRen ren r.toNat == r.toNat))
 
 theorem capSubsumed_sound {maxRid m env val srcCap tgtCap ren}
     (hsub : capSubsumed srcCap tgtCap ren = true)
@@ -623,7 +623,7 @@ theorem subsumes_sound {maxRid globals s src tgt ren env}
         simp only [Bool.and_eq_true, beq_iff_eq] at eq
         have h := hs.scaledBy q hq
         unfold ScaledBy.holds at h ⊢
-        rwa [eq.1.1, eq.1.2, eq.2] at h
+        rwa [eq.1.1.1, eq.1.1.2, eq.1.2, eq.2] at h
       maskPrefixes := fun p hp => hs.maskPrefixes _ (of_decide_eq_true (hmasks p hp))
       sext32 := fun v hv => hs.sext32 _ (List.contains_iff_mem.mp (hsx v hv))
       pending := fun id h => hs.pending id (List.contains_iff_mem.mp (hpending id h))
@@ -713,16 +713,27 @@ theorem checkFixedAccess_sound {maxRid globals s a env index scale disp n size w
 
 def checkSlack (a : AbsState) (idx len needed : Nat) : Bool :=
   proveDiffLe idx len needed a.diffs ||
-    decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval len).lo.toNat)
+    decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval len).lo.toNat) ||
+    a.diffs.any (fun e => e.lhs == idx && decide (needed ≤ e.offset) &&
+      decide ((a.getInterval e.rhs).hi ≤ (a.getInterval len).lo))
 
 theorem checkSlack_sound {maxRid globals s a env idx len needed}
     (hs : Satisfies maxRid globals s a env) (h : checkSlack a idx len needed = true) :
     (env idx).toNat + needed ≤ (env len).toNat := by
   simp only [checkSlack, Bool.or_eq_true, decide_eq_true_eq] at h
-  rcases h with hd | hi
+  rcases h with (hd | hi) | edge
   · exact proveDiffLe_sound env _ _ _ _ hs.diffs hd
   · have := BitVec.le_def.mp (hs.getInterval_sound idx).2
     have := BitVec.le_def.mp (hs.getInterval_sound len).1
+    omega
+
+  · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp edge
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+    have hd := hs.diffs e he
+    unfold DiffEdge.holds at hd
+    rw [ok.1.1] at hd
+    have := BitVec.le_def.mp (BitVec.le_trans (hs.getInterval_sound e.rhs).2
+      (BitVec.le_trans ok.2 (hs.getInterval_sound len).1))
     omega
 
 /-- Check if a `MemOp` access (`isWrite = false` load, `true` store) is provably safe. -/
@@ -761,7 +772,7 @@ def checkAccessBytes (maxRid : Nat) (globals : List GlobalSpec) (abs : AbsState)
                     (memOp.scale == es && checkSlack abs (abs.regVals ix) lenVal needed) ||
                     (memOp.scale == 1 && decide (dispNat + accBytes ≤ es) &&
                       abs.scaledBy.any (fun p => p.scaled == abs.regVals ix &&
-                        p.stride == es && checkSlack abs p.idx lenVal 1))
+                        p.stride == es && decide (p.extra + dispNat + accBytes ≤ es) && checkSlack abs p.idx lenVal 1))
 
 theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
     (hs : Satisfies maxRid globals s abs env)
@@ -859,8 +870,8 @@ theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
                       exact sliceAccess_sound s.mem rid r hr_reg hr_alive hr'_nf hwr_prop hf hr_nw
                         es (env lenVal).toNat memOp.disp.toNat accBytes _ hes1 heslt hr_len
                         (checkSlack_sound hs slack)
-                    · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at scaled
-                      obtain ⟨p, hp, ⟨hval, hstride⟩, slack⟩ := scaled
+                    · simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at scaled
+                      obtain ⟨p, hp, ⟨⟨hval, hstride⟩, fit⟩, slack⟩ := scaled
                       rw [hscale, ← hval]
                       rw [← hstride] at fit hr_len
                       have bound := ScaledBy.inBounds (hs.scaledBy p hp) (checkSlack_sound hs slack) fit
@@ -1790,6 +1801,28 @@ theorem addBelowSum_sound {maxRid globals s a env x y se}
   simp only [addBelowSum, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
   rcases h with ⟨rfl, h⟩ | ⟨rfl, h⟩ <;> have := checkSlack_sound hs h <;> omega
 
+def addScale (a : AbsState) (x y : ValId) (p : ScaledBy) : Option ScaledBy :=
+  if p.scaled == x then
+    some ⟨a.nextVal, p.idx, p.stride, p.extra + (a.getInterval y).hi.toNat⟩
+  else none
+
+theorem addScale_sound {maxRid globals s a env x y p q}
+    (hwf : a.wf = true) (hs : Satisfies maxRid globals s a env) (hm : p ∈ a.scaledBy)
+    (h : addScale a x y p = some q) :
+    q.holds (fun k => if k == a.nextVal then env x + env y else env k) := by
+  unfold addScale at h
+  split at h
+  · rename_i eq
+    cases h
+    simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
+    have lt := (hwf.1.1.2.1.2 p hm).2
+    obtain ⟨k, hk, val⟩ := hs.scaledBy p hm
+    rw [eq_of_beq eq] at val
+    simp only [ScaledBy.holds, beq_self_eq_true, ↓reduceIte, env_upd_old lt]
+    refine ⟨k + (env y).toNat, Nat.add_le_add hk (BitVec.le_def.mp (hs.getInterval_sound y).2), ?_⟩
+    rw [BitVec.toNat_add, val, Nat.mod_add_mod, Nat.add_assoc]
+  · cases h
+
 /-- Compute abstract post-state for an ALU reg-reg op. -/
 def stepAluRegAbs (abs : AbsState) (op : AluOp) (w : Width) (dst src : Reg) : AbsState :=
   let vDst := abs.regVals dst
@@ -1808,7 +1841,10 @@ def stepAluRegAbs (abs : AbsState) (op : AluOp) (w : Width) (dst src : Reg) : Ab
     else if op == .add && w == .w64 then
       let extra : List DiffEdge := abs.sums.filterMap fun se =>
         if addBelowSum abs vDst vSrc se then some ⟨abs.nextVal, se.sum, 1⟩ else none
-      { base with diffs := extra ++ base.diffs }
+      { base with diffs := extra ++ base.diffs
+                  scaledBy := abs.scaledBy.filterMap (addScale abs vDst vSrc) ++ base.scaledBy }
+    else if op == .and && w == .w64 then
+      { base with diffs := ⟨abs.nextVal, vSrc, 0⟩ :: ⟨abs.nextVal, vDst, 0⟩ :: base.diffs }
     else
       base
 
@@ -1834,7 +1870,7 @@ def aluImmTnum (op : AluOp) (w : Width) (tnDst : Tnum) (k : BitVec 64) : Tnum :=
 
 /-- Only full-width products retain the relation to the original index. -/
 def recordScale (a post : AbsState) (src : Reg) (stride : Nat) : AbsState :=
-  { post with scaledBy := ⟨a.nextVal, a.regVals src, stride⟩ :: post.scaledBy }
+  { post with scaledBy := ⟨a.nextVal, a.regVals src, stride, 0⟩ :: post.scaledBy }
 
 theorem recordScale_sound {maxRid globals s a env s' post v src stride}
     (hwf : a.wf = true) (hs : Satisfies maxRid globals s a env)
@@ -1847,7 +1883,7 @@ theorem recordScale_sound {maxRid globals s a env s' post v src stride}
   · simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
     have lt := (hwf.1.1.1.1.1.1 src (Reg.mem_all src)).1
     simp only [ScaledBy.holds, beq_self_eq_true, ↓reduceIte, env_upd_old lt]
-    rwa [hs.regVals src] at hm
+    exact ⟨0, Nat.le_refl _, by simpa [hs.regVals src] using hm⟩
   · exact hp.scaledBy p h
 
 /-- Compute abstract post-state for an ALU reg-imm op. -/
@@ -1865,7 +1901,11 @@ def stepAluImmAbs (abs : AbsState) (op : AluOp) (w : Width) (dst : Reg) (imm : I
     let newDiffs := abs.diffs.filterMap (fun e =>
       if e.lhs == vDst && e.offset ≥ kNat then some ⟨abs.nextVal, e.rhs, e.offset - kNat⟩
       else none)
-    { base with diffs := newDiffs ++ base.diffs }
+    let post := { base with diffs := newDiffs ++ base.diffs }
+    if abs.diffs.any (fun e => e.lhs == vDst && decide (kNat ≤ e.offset)) then
+      { post with diffs := ⟨vDst, abs.nextVal, kNat⟩ :: post.diffs
+                  intervals := (abs.nextVal, ⟨if ivDst.lo ≤ iv'.lo then iv'.lo else ivDst.lo, iv'.hi⟩) :: post.intervals }
+    else post
   else if op == .shl && w == .w64 then
     recordScale abs base dst (2 ^ (k &&& 63#64).toNat)
   else if op == .sub && w == .w64 && k ≤ ivDst.lo then
@@ -2551,6 +2591,66 @@ theorem activeLane_sound {maxRid globals s a env wr lane k m j}
         List.all_nil, Bool.or_true, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
       omega
 
+def returnPost (a post : AbsState) : RetBound → AbsState
+  | .none => post
+  | .atMost k => { post with intervals := (post.regVals .rax, ⟨0, k⟩) :: post.intervals }
+  | .below r => { post with diffs := ⟨post.regVals .rax, a.regVals r, 1⟩ :: post.diffs }
+
+theorem returnPost_sound {maxRid globals s a env t post env' bound}
+    (hwf : a.wf = true) (hs : Satisfies maxRid globals s a env)
+    (hp : Satisfies maxRid globals t post env') (old : ∀ v, v < a.nextVal → env' v = env v)
+    (ok : RetBound.accepts s.regs (t.regs.get .rax) bound = true) :
+    Satisfies maxRid globals t (returnPost a post bound) env' := by
+  cases bound with
+  | none => exact hp
+  | atMost k =>
+    refine { hp with intervals := fun p h => ?_ }
+    rcases List.mem_cons.mp h with rfl | h
+    · exact ⟨by simp [BitVec.le_def], by rw [← hp.regVals]; exact of_decide_eq_true ok⟩
+    · exact hp.intervals p h
+  | below r =>
+    refine { hp with diffs := fun d h => ?_ }
+    rcases List.mem_cons.mp h with rfl | h
+    · simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
+      have lt := (hwf.1.1.1.1.1.1 r (Reg.mem_all r)).1
+      simp only [DiffEdge.holds, old _ lt, ← hs.regVals r, ← hp.regVals]
+      exact BitVec.lt_def.mp (of_decide_eq_true ok)
+    · exact hp.diffs d h
+
+def remPost (a post : AbsState) (d : Reg) : AbsState :=
+  { post with diffs := ⟨post.regVals .rdx, a.regVals d, 1⟩ :: post.diffs }
+
+theorem execDivU_rem {w x y d q r} (wide : w = Width.w32 ∨ w = .w64)
+    (h : execDivU w x y d = some (q,r)) : r.toNat < d.toNat := by
+  have small : (w == Width.w8) = false := by rcases wide with rfl | rfl <;> decide
+  have mask : (readBits w d).toNat ≤ d.toNat := by
+    rw [← BitVec.le_def]; unfold readBits; bv_decide
+  have write (n : Nat) : (writeBits w y (BitVec.ofNat 64 n)).toNat ≤ n := by
+    have le : writeBits w y (BitVec.ofNat 64 n) ≤ BitVec.ofNat 64 n := by
+      rcases wide with rfl | rfl <;> simp only [writeBits] <;> bv_decide
+    exact Nat.le_trans (BitVec.le_def.mp le) (Nat.mod_le _ _)
+  unfold execDivU at h
+  simp only [small, Bool.false_eq_true, ↓reduceIte] at h
+  split at h
+  · cases h
+  · rename_i nz
+    simp only [beq_iff_eq] at nz
+    split at h
+    · cases h
+    · cases h
+      exact Nat.lt_of_le_of_lt (write _) (Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.pos_of_ne_zero nz)) mask)
+
+theorem remPost_sound {maxRid globals s a env t post env' d}
+    (hs : Satisfies maxRid globals s a env) (hp : Satisfies maxRid globals t post env')
+    (old : env' (a.regVals d) = env (a.regVals d))
+    (lt : (t.regs.get .rdx).toNat < (s.regs.get d).toNat) :
+    Satisfies maxRid globals t (remPost a post d) env' := by
+  refine { hp with diffs := fun e h => ?_ }
+  rcases List.mem_cons.mp h with rfl | h
+  · simp only [DiffEdge.holds, old, ← hs.regVals d, ← hp.regVals]
+    exact lt
+  · exact hp.diffs e h
+
 /-- Check a single instruction at `pc` against the certificate `cert`. -/
 def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) : Bool :=
   match cert.invs[pc]? with
@@ -2711,7 +2811,7 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
               let tn := if w == .w32 then Tnum.u32Any else Tnum.unknown
               let post1 := abs.writeFresh .rax iv tn (abs.divCap divisor) false
               let post2 := post1.writeFresh .rdx iv tn (abs.divCap divisor) false
-              checkNext (pc + 1) post2 fallRen
+              checkNext (pc + 1) (remPost abs post2 divisor) fallRen
         | .divS w divisor =>
             if !abs.divSignedSafe w divisor then false
             else
@@ -2818,14 +2918,14 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
             dst != .rsp && (w == .w32 || w == .w64) &&
               checkNext (pc+1) (abs.writeFresh dst (aluRegIv w)
                 (if w == .w32 then Tnum.u32Any else Tnum.unknown) ((abs.regCaps src).derived (abs.regCaps count)) true) fallRen
-        | .callSafe _ io argChecks _ =>
+        | .callSafe _ io argChecks _ bound =>
             if !(argChecks.all (checkCallArg cert.maxRid abs)) then false
             else
               let clobberPost :=
                 Reg.all.foldl (fun st r =>
                   if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false
                   else st) { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks }
-              checkNext (pc + 1) clobberPost fallRen
+              checkNext (pc + 1) (returnPost abs clobberPost bound) fallRen
         | .ioSubmit r =>
             let ridOpt : Option RegionId :=
               match abs.regCaps r with
@@ -3284,21 +3384,43 @@ theorem stepAluRegAbs_sound {maxRid globals s abs env op w dst src}
       · rename_i hadd
         simp only [Bool.and_eq_true, beq_iff_eq] at hadd
         rcases hadd with ⟨rfl, rfl⟩
-        refine { hbase with diffs := fun e he => ?_ }
-        rcases List.mem_append.mp he with hnew | hold
-        · obtain ⟨se, hm, heq⟩ := List.mem_filterMap.mp hnew
-          split at heq
-          · rename_i h
-            cases heq
-            simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
-            have lt := (hwf.1.1.2.1.1 se hm).2
-            simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old lt]
-            dsimp only [v', evalAlu, writeBits]
+        refine { hbase with scaledBy := fun p hp => ?_, diffs := fun e he => ?_ }
+        · rcases List.mem_append.mp he with hnew | hold
+          · obtain ⟨se, hm, heq⟩ := List.mem_filterMap.mp hnew
+            split at heq
+            · rename_i h
+              cases heq
+              simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
+              have lt := (hwf.1.1.2.1.1 se hm).2
+              simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old lt]
+              dsimp only [v', evalAlu, writeBits]
+              rw [readBits_w64, readBits_w64, hs.regVals dst, hs.regVals src]
+              exact addBelowSum_sound hs hm h
+            · cases heq
+          · exact hbase.diffs e hold
+        · rcases List.mem_append.mp hp with hnew | hold
+          · obtain ⟨q, hq, eq⟩ := List.mem_filterMap.mp hnew
+            dsimp only [env', v', evalAlu, writeBits]
             rw [readBits_w64, readBits_w64, hs.regVals dst, hs.regVals src]
-            exact addBelowSum_sound hs hm h
-          · cases heq
-        · exact hbase.diffs e hold
-      · exact hbase
+            exact addScale_sound hwf hs hq eq
+          · exact hbase.scaledBy p hold
+      · split
+        · rename_i h
+          simp only [Bool.and_eq_true, beq_iff_eq] at h
+          rcases h with ⟨rfl, rfl⟩
+          simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
+          have lt := fun r => (hwf.1.1.1.1.1.1 r (Reg.mem_all r)).1
+          refine { hbase with diffs := fun e he => ?_ }
+          rcases List.mem_cons.mp he with rfl | he
+          · simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old (lt src),
+              v', evalAlu, writeBits, readBits_w64, ← hs.regVals src, Nat.add_zero, ← BitVec.le_def]
+            bv_decide
+          rcases List.mem_cons.mp he with rfl | hold
+          · simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old (lt dst),
+              v', evalAlu, writeBits, readBits_w64, ← hs.regVals dst, Nat.add_zero, ← BitVec.le_def]
+            bv_decide
+          exact hbase.diffs e hold
+        · exact hbase
 
 /-- Helper for `stepAluImmAbs` soundness. -/
 theorem stepAluImmAbs_sound {maxRid globals s abs env op w dst imm}
@@ -3353,33 +3475,66 @@ theorem stepAluImmAbs_sound {maxRid globals s abs env op w dst imm}
   · rename_i hadd
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hadd
     rcases hadd with ⟨⟨rfl, rfl⟩, _⟩
-    refine { hbase with diffs := fun e he => ?_ }
-    rcases List.mem_append.mp he with hnew | hold
-    · rw [List.mem_filterMap] at hnew
-      rcases hnew with ⟨e0, he0mem, hsome⟩
-      split at hsome
-      · rename_i hcond
-        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
-        rcases hcond with ⟨hlhs, hoff⟩
-        cases hsome
-        have he0 := hs.diffs e0 he0mem
-        unfold DiffEdge.holds at he0 ⊢
-        have hrhs_lt : e0.rhs < abs.nextVal := by
-          unfold AbsState.wf at hwf; simp only [Bool.and_eq_true] at hwf
-          have hd := (List.all_eq_true.mp hwf.1.1.1.2) e0 he0mem
-          simp only [Bool.and_eq_true, decide_eq_true_eq] at hd; exact hd.2
-        dsimp only [env']
-        rw [env_upd_old hrhs_lt]
-        simp only [beq_self_eq_true, ↓reduceIte]
-        dsimp only [v', evalAlu, writeBits]
-        rw [readBits_w64, readBits_w64, hs.regVals dst]
-        rw [hlhs] at he0
-        have hrhs_lt64 : (env e0.rhs).toNat < 2^64 := (env e0.rhs).isLt
-        have hadd_nat : (env (abs.regVals dst) + BitVec.ofInt 64 imm).toNat = (env (abs.regVals dst)).toNat + (BitVec.ofInt 64 imm).toNat := by
-          rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
-        omega
-      · cases hsome
-    · exact hbase.diffs e hold
+    let post := { abs.writeFresh dst (aluImmIv .add .w64 (abs.getInterval (abs.regVals dst)) k)
+        (aluImmTnum .add .w64 (abs.getTnum (abs.regVals dst)) k) (abs.regCaps dst).derived false with
+      diffs := abs.diffs.filterMap (fun (e : DiffEdge) =>
+        if e.lhs == abs.regVals dst && e.offset ≥ k.toNat then some (DiffEdge.mk abs.nextVal e.rhs (e.offset - k.toNat))
+        else none) ++ abs.diffs }
+    have hp : Satisfies maxRid globals { s with pc := s.pc + 1, regs := s.regs.set dst v', flags := fl } post env' := by
+      refine { hbase with diffs := fun e he => ?_ }
+      rcases List.mem_append.mp he with hnew | hold
+      · rw [List.mem_filterMap] at hnew
+        rcases hnew with ⟨e0, he0mem, hsome⟩
+        split at hsome
+        · rename_i hcond
+          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+          rcases hcond with ⟨hlhs, hoff⟩
+          cases hsome
+          have he0 := hs.diffs e0 he0mem
+          unfold DiffEdge.holds at he0 ⊢
+          have hrhs_lt : e0.rhs < abs.nextVal := by
+            unfold AbsState.wf at hwf; simp only [Bool.and_eq_true] at hwf
+            have hd := (List.all_eq_true.mp hwf.1.1.1.2) e0 he0mem
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hd; exact hd.2
+          dsimp only [env']
+          rw [env_upd_old hrhs_lt]
+          simp only [beq_self_eq_true, ↓reduceIte]
+          dsimp only [v', evalAlu, writeBits]
+          rw [readBits_w64, readBits_w64, hs.regVals dst]
+          rw [hlhs] at he0
+          have hrhs_lt64 : (env e0.rhs).toNat < 2^64 := (env e0.rhs).isLt
+          dsimp only [k] at hoff ⊢
+          have hadd_nat : (env (abs.regVals dst) + BitVec.ofInt 64 imm).toNat = (env (abs.regVals dst)).toNat + (BitVec.ofInt 64 imm).toNat := by
+            rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+          omega
+        · cases hsome
+      · exact hbase.diffs e hold
+    split
+    · rename_i ok
+      obtain ⟨e, hm, h⟩ := List.any_eq_true.mp ok
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+      have edge := hs.diffs e hm
+      unfold DiffEdge.holds at edge
+      rw [h.1] at edge
+      simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
+      have lt := (hwf.1.1.1.1.1.1 dst (Reg.mem_all dst)).1
+      have eq : v'.toNat = (env (abs.regVals dst)).toNat + k.toNat := by
+        dsimp only [v', evalAlu, writeBits, k]
+        rw [readBits_w64, readBits_w64, hs.regVals dst, BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+      refine { hp with diffs := fun d hd => ?_, intervals := fun p hp' => ?_ }
+      · rcases List.mem_cons.mp hp' with rfl | hp'
+        · simp only [env', beq_self_eq_true, ↓reduceIte]
+          refine ⟨?_, hiv_sound.2⟩
+          split
+          · exact hiv_sound.1
+          rw [BitVec.le_def, eq, ← hs.regVals dst]
+          exact Nat.le_trans (BitVec.le_def.mp hiv_dst.1) (Nat.le_add_right _ _)
+        · exact hp.intervals p hp'
+      · rcases List.mem_cons.mp hd with rfl | hd
+        · simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old lt]
+          exact Nat.le_of_eq eq.symm
+        · exact hp.diffs d hd
+    · exact hp
   · split
     · rename_i hshl
       simp only [Bool.and_eq_true, beq_iff_eq] at hshl
@@ -3446,7 +3601,7 @@ theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
     ∀ (rs : List Reg) (s : MachineState) (abs : AbsState) (env : ValId → BitVec 64),
       abs.wf = true →
       Satisfies maxRid globals s abs env →
-      ∃ env',
+      ∃ env', (∀ v, v < abs.nextVal → env' v = env v) ∧
         Satisfies maxRid globals
           { s with regs := ⟨fun r => if r ∈ rs ∧ r.isCallerSaved then clobber r else s.regs.get r⟩ }
           (rs.foldl (fun st r => if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false else st) abs)
@@ -3455,7 +3610,7 @@ theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
   induction rs with
   | nil =>
       intro s abs env _ hs
-      exact ⟨env, by simpa using hs⟩
+      exact ⟨env, fun _ _ => rfl, by simpa using hs⟩
   | cons r rest ih =>
       intro s abs env hwf hs
       simp only [List.foldl_cons]
@@ -3469,8 +3624,8 @@ theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
         let s1 := { s with regs := s.regs.set r (clobber r) }
         have hs1 : Satisfies maxRid globals s1 (abs.writeFresh r Interval.full Tnum.unknown .scalar false) _ :=
           { hstep with }
-        rcases ih s1 _ _ hwf' hs1 with ⟨env', hs'⟩
-        refine ⟨env', ?_⟩
+        rcases ih s1 _ _ hwf' hs1 with ⟨env', old, hs'⟩
+        refine ⟨env', fun v hv => (old v (Nat.lt_succ_of_lt hv)).trans (env_upd_old hv), ?_⟩
         have hregs_eq :
             (⟨fun r' => if r' ∈ rest ∧ r'.isCallerSaved then clobber r' else s1.regs.get r'⟩ : RegFile)
             = ⟨fun r' => if r' ∈ r :: rest ∧ r'.isCallerSaved then clobber r' else s.regs.get r'⟩ := by
@@ -3488,8 +3643,8 @@ theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
               simp [h1, heq]
         rwa [hregs_eq] at hs'
       · simp only [hcs, Bool.false_eq_true, ↓reduceIte]
-        rcases ih s abs env hwf hs with ⟨env', hs'⟩
-        refine ⟨env', ?_⟩
+        rcases ih s abs env hwf hs with ⟨env', old, hs'⟩
+        refine ⟨env', old, ?_⟩
         have hregs_eq :
             (⟨fun r' => if r' ∈ rest ∧ r'.isCallerSaved then clobber r' else s.regs.get r'⟩ : RegFile)
             = ⟨fun r' => if r' ∈ r :: rest ∧ r'.isCallerSaved then clobber r' else s.regs.get r'⟩ := by
@@ -4119,7 +4274,12 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
                   have hstep2 := writeFresh_sound (dst := .rdx) (newVal := newRdx)
                     (iv := Interval.full) (tn := Tnum.unknown) (cap := abs.divCap divisor)
                     (keepFlags := false) (newFlags := {}) hwf1 hstep1' (Interval.full_contains _) (Tnum.unknown_contains _) derived_valid (by intro h; cases h)
-                  exact finishNext hchk hstep2
+                  have old := hwf
+                  simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at old
+                  have lt := (old.1.1.1.1.1.1 divisor (Reg.mem_all divisor)).1
+                  exact finishNext hchk (remPost_sound (d := divisor) hs hstep2
+                    (by simp only [AbsState.writeFresh, beq_iff_eq, Nat.ne_of_lt lt, Nat.ne_of_lt (show abs.regVals divisor < abs.nextVal + 1 from Nat.lt_succ_of_lt lt), ↓reduceIte])
+                    (execDivU_rem (by simp) hd))
         | w32 =>
             dsimp only at hchk
             split at hchk
@@ -4197,7 +4357,12 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
                   have hstep2 := writeFresh_sound (dst := .rdx) (newVal := newRdx)
                     (iv := Interval.u32Any) (tn := Tnum.u32Any) (cap := abs.divCap divisor)
                     (keepFlags := false) (newFlags := {}) hwf1 hstep1' hqr_w32.2.2.1 hqr_w32.2.2.2 derived_valid (by intro h; cases h)
-                  exact finishNext hchk hstep2
+                  have old := hwf
+                  simp only [AbsState.wf, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at old
+                  have lt := (old.1.1.1.1.1.1 divisor (Reg.mem_all divisor)).1
+                  exact finishNext hchk (remPost_sound (d := divisor) hs hstep2
+                    (by simp only [AbsState.writeFresh, beq_iff_eq, Nat.ne_of_lt lt, Nat.ne_of_lt (show abs.regVals divisor < abs.nextVal + 1 from Nat.lt_succ_of_lt lt), ↓reduceIte])
+                    (execDivU_rem (by simp) hd))
     | divS w divisor =>
         rw [h_ins] at hchk; dsimp only
         by_cases hsafe : abs.divSignedSafe w divisor = true
@@ -4532,7 +4697,7 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
             (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains val := scalarWrite_sound _ _ _
         exact finishNext hn (writeFresh_sound (dst := dst) (cap := (abs.regCaps src).derived (abs.regCaps count))
           (keepFlags := true) hwf hs ht.1 ht.2 derived_valid (fun _ => rfl))
-    | callSafe name io argChecks tailCall =>
+    | callSafe name io argChecks tailCall bound =>
         rw [h_ins] at hchk; dsimp only
         by_cases hargs : argChecks.all (checkCallArg cert.maxRid abs) = true
         · simp only [hargs, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hchk
@@ -4540,26 +4705,30 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
             List.all_eq_true.mpr fun chk hmem => checkCallArg_sound hs (List.all_eq_true.mp hargs chk hmem)
           rw [hargsOk]
           simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-          have hwf0 : ({ abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks } : AbsState).wf = true := by
-            unfold AbsState.wf at hwf ⊢; simp only [Bool.and_eq_true] at hwf ⊢
-            exact ⟨⟨⟨⟨⟨⟨hwf.1.1.1.1.1.1, hwf.1.1.1.1.1.2⟩, hwf.1.1.1.1.2⟩, hwf.1.1.1.2⟩, ⟨hwf.1.1.2.1, hwf.1.1.2.2.1, rfl⟩⟩, rfl⟩, hwf.2⟩
-          have hs0 : Satisfies cert.maxRid cert.globals
-              { s with pc := s.pc + 1, flags := {}, callCount := s.callCount + 1,
-                       kregs := s.maskOracle s.callCount, ioCompleted := s.afterCall io argChecks,
-                       vregs := (s.vecOracle s.vecCount).bank, vecCount := s.vecCount+1 }
-              { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks } env :=
-            { hs with
-              flags := trivial, rdxSignExt := trivial
-              maskPrefixes := by simp
-              pending := callPending_sound hs hargs
-              liveRegs := fun id h => hs.liveRegs id (List.mem_filter.mp h).1 }
-          rcases callSafe_fold_sound (clobber := s.callOracle s.callCount) Reg.all _ _ env hwf0 hs0 with ⟨env', hs'⟩
-          have hregs_eq :
-              (⟨fun r => if r ∈ Reg.all ∧ r.isCallerSaved then s.callOracle s.callCount r else s.regs.get r⟩ : RegFile)
-              = ⟨fun r => if r.isCallerSaved then s.callOracle s.callCount r else s.regs.get r⟩ := by
-            congr 1; funext r; simp [Reg.mem_all r]
-          rw [hregs_eq] at hs'
-          exact finishNext hchk hs'
+          cases ok : RetBound.accepts s.regs (s.callOracle s.callCount .rax) bound with
+          | false => simp
+          | true =>
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            have hwf0 : ({ abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks } : AbsState).wf = true := by
+              unfold AbsState.wf at hwf ⊢; simp only [Bool.and_eq_true] at hwf ⊢
+              exact ⟨⟨⟨⟨⟨⟨hwf.1.1.1.1.1.1, hwf.1.1.1.1.1.2⟩, hwf.1.1.1.1.2⟩, hwf.1.1.1.2⟩, ⟨hwf.1.1.2.1, hwf.1.1.2.2.1, rfl⟩⟩, rfl⟩, hwf.2⟩
+            have hs0 : Satisfies cert.maxRid cert.globals
+                { s with pc := s.pc + 1, flags := {}, callCount := s.callCount + 1,
+                         kregs := s.maskOracle s.callCount, ioCompleted := s.afterCall io argChecks,
+                         vregs := (s.vecOracle s.vecCount).bank, vecCount := s.vecCount+1 }
+                { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io argChecks, pending := callPending abs io argChecks } env :=
+              { hs with
+                flags := trivial, rdxSignExt := trivial
+                maskPrefixes := by simp
+                pending := callPending_sound hs hargs
+                liveRegs := fun id h => hs.liveRegs id (List.mem_filter.mp h).1 }
+            rcases callSafe_fold_sound (clobber := s.callOracle s.callCount) Reg.all _ _ env hwf0 hs0 with ⟨env', old, hs'⟩
+            have hregs_eq :
+                (⟨fun r => if r ∈ Reg.all ∧ r.isCallerSaved then s.callOracle s.callCount r else s.regs.get r⟩ : RegFile)
+                = ⟨fun r => if r.isCallerSaved then s.callOracle s.callCount r else s.regs.get r⟩ := by
+              congr 1; funext r; simp [Reg.mem_all r]
+            rw [hregs_eq] at hs'
+            exact finishNext hchk (returnPost_sound (bound := bound) hwf hs hs' old ok)
         · simp [hargs] at hchk
     | ioSubmit r =>
         rw [h_ins] at hchk
@@ -4700,7 +4869,7 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
         have hsave : (Reg.saved.all fun r => s.regs.get r == s.entry.get r) = true := by
           apply List.all_eq_true.mpr
           intro r hr
-          rw [hs.regVals r, hchk.2 r hr, hs.saved r hr]
+          rw [hs.regVals r, hchk.2 r hr, hs.saved r (Reg.mem_all r)]
           simp
         have hsp_s : s.mem.spDelta = 0 := hs.spDelta.trans hsp0
         simp [hsp_s, hsave]

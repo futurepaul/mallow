@@ -63,6 +63,7 @@ priv struct CertScale {
     scaled: u32
     idx: u32
     stride: u64
+    extra: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -193,9 +194,68 @@ priv struct CertAbs {
     next_val: u32
 }
 
+@derive(Copy, Eq, Show)
+priv enum CertResult {
+    None
+    AtMost(u64)
+    Below(u32)
+}
+
+// Only full-width unsigned words may be read as ABI value IDs. Narrow
+// scalar arguments have unspecified high bits until the callee normalizes them.
+priv fn contract_word(pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom) -> Option<u32> {
+    let ids: Vec<u32> = [5, 4, 3, 2, 8, 9]
+    for p in pr.abi_params {
+        let loc: Option<mallow.ir.ParamLoc> = match atom {
+            .ParamLen(name) => if p.name == name { p.aux_loc } else { .None }
+            .Param(name) => if p.name == name && p.ty is .Prim(.U64) { .Some(p.loc) } else { .None }
+            _ => .None
+        }
+        if loc is .Some(.Reg(r)) { return .Some(ids[r.to_u64()]) }
+        if loc is .Some(.StackArg(off)) { return .Some(16 + off / 8) }
+    }
+    .None
+}
+
+priv fn result_bound(pr: mallow.ir.IrProc) -> CertResult {
+    if pr.is_export || !(pr.ret_ty is .Prim(.U64)) { return .None }
+    for pred in pr.ensures_preds {
+        if !(pred.lhs is .Ret) { continue }
+        if pred.rhs is .Const(k) && k >= 0 {
+            if pred.op is .Le { return .AtMost(k.to_u64()) }
+            if pred.op is .Lt && k > 0 { return .AtMost(k.to_u64() - 1) }
+        }
+        if pred.op is .Lt && contract_word(pr, pred.rhs) is .Some(r) && r < 16 { return .Below(r) }
+    }
+    .None
+}
+
+// Module.checkRequires checks these hints against actuals at every call.
+priv fn private_requirements(mut entry: CertAbs, pr: mallow.ir.IrProc) {
+    if pr.is_export { return }
+    for pred in pr.requires_preds {
+        let .Some(l) = contract_word(pr, pred.lhs) else { continue }
+        if pred.rhs is .Const(k) && k >= 0 {
+            let iv = get_cert_iv(entry, l)
+            let next = match pred.op {
+                .Gt => iv.refine_gt(k.to_u64())
+                .Ge => iv.refine_ge(k.to_u64())
+                .Lt => iv.refine_lt(k.to_u64())
+                .Le => iv.refine_le(k.to_u64())
+                _ => continue
+            }
+            entry.ivs.insert(l, next)
+        } else if contract_word(pr, pred.rhs) is .Some(r) {
+            if pred.op is .Lt | .Le { add_cert_diff(mut entry, l, r, if pred.op is .Lt { 1 } else { 0 }) }
+            if pred.op is .Gt | .Ge { add_cert_diff(mut entry, r, l, if pred.op is .Gt { 1 } else { 0 }) }
+        }
+    }
+}
+
 /// Shared result of abstract interpretation. Both encoders consume exactly
 /// these states and edge hints. Caller slots and intervals are implicit.
 priv struct ProcCert {
+    result: CertResult
     proc_index: u64
     transfers: bool
     total_stack: u32
@@ -320,6 +380,8 @@ pub fn serialize_lean_cert(
 
     let certified_procs: Vec<str> = []
     let skipped_unsafe: Vec<str> = []
+    let results: Map<str, CertResult> = Map.new()
+    for source in ir.procs { results.insert(source.name.clone(), result_bound(source)) }
     let bundles: Vec<ProcCert> = []
     let max_stack_bound: u32 = 0
 
@@ -332,7 +394,7 @@ pub fn serialize_lean_cert(
         let eff_tr = proc_transfers.get_cloned(pr.name) ?? false
         let eff_tot = proc_total_stack.get_cloned(pr.name) ?? pr.total_stack_bytes
         let eff_gids = proc_globals_map.get_cloned(pr.name) ?? pr.used_globals.clone()
-        match build_proc_cert(xm.globals, pi, pr, insns, eff_tr, eff_tot, eff_gids) {
+        match build_proc_cert(ir, results, xm.globals, pi, pr, insns, eff_tr, eff_tot, eff_gids) {
             .Err(e) => { return .Err(e) }
             .Ok(bundle) => {
                 if eff_tot > max_stack_bound {
@@ -515,6 +577,7 @@ priv fn cert_entry_cap(entry: X86EntryCap) -> CertRegCap {
 }
 
 priv fn build_proc_cert(
+    ir: mallow.ir.IrModule, results: Map<str, CertResult>,
     globals: Vec<X86Global>,
     proc_index: u64,
     pr: X86Proc,
@@ -577,6 +640,14 @@ priv fn build_proc_cert(
         slots: caller_slots.clone()
         next_val: min_next_val
     }
+
+    if !pr.is_export {
+        for source in ir.procs {
+            if source.name == pr.name { private_requirements(mut entry, source); break }
+        }
+    }
+    let calls: Vec<CertResult> = []
+    for name in pr.callee_symbols { calls.push(results.get_cloned(name) ?? .None) }
 
     // Mark true loop headers via iterative DFS back-edges (avoids false loop headers on backward layout edges!)
     let is_loop_header: Vec<bool> = Vec.filled(n, false)
@@ -644,7 +715,7 @@ priv fn build_proc_cert(
         in_wl[pc] = false
 
         let .Some(cur) = invs[pc].clone() else { continue }
-        let stepped = step_cert_abs(pc, move cur, insns[pc], proc_globals)
+        let stepped = step_cert_abs(pc, move cur, insns[pc], proc_globals, calls)
         let succs: Vec<(u64, CertAbs)> = []
         if stepped.0 is .Some(f) {
             succs.push(f)
@@ -731,7 +802,7 @@ priv fn build_proc_cert(
     let fall: Vec<Vec<(u32, u32)>> = []
     let branch: Vec<Vec<(u32, u32)>> = []
     for pc in 0..n {
-        let stepped = step_cert_abs(pc, final_invs[pc].clone(), insns[pc], proc_globals)
+        let stepped = step_cert_abs(pc, final_invs[pc].clone(), insns[pc], proc_globals, calls)
         fall.push(if stepped.0 is .Some(f) && f.0 < n {
             compute_ren(f.1, final_invs[f.0], min_next_val)
         } else { [] })
@@ -747,7 +818,7 @@ priv fn build_proc_cert(
         }
     }
     .Ok(ProcCert {
-        proc_index, transfers, total_stack: eff_total_stack, globals: proc_globals,
+        result: results.get_cloned(pr.name) ?? .None, proc_index, transfers, total_stack: eff_total_stack, globals: proc_globals,
         retained, invs: final_invs, fall, branch
     })
 }
@@ -766,6 +837,11 @@ priv fn render_proc_cert(
     // stack bound is therefore a decreasing rank even across module IDs.
     out.push("STACK ${pr.local_stack_bytes} $eff_total_stack $eff_total_stack\n")
     out.push("MAXRID ${pr.max_rid}\n")
+    match cert.result {
+        .None => {}
+        .AtMost(k) => out.push("RESULT max $k\n")
+        .Below(r) => out.push("RESULT below $r\n")
+    }
     for g in cert.globals {
         let wr = if g.is_mut { "1" } else { "0" }
         out.push("GLOBAL ${g.rid} ${g.size} $wr ${g.align} -\n")
@@ -831,7 +907,7 @@ priv fn render_proc_cert(
         }
         for v in inv.sext32 { out.push("  SEXT32 $v\n") }
         for sc in inv.scaled {
-            out.push("  SCALED ${sc.scaled} ${sc.idx} ${sc.stride}\n")
+            out.push("  SCALED ${sc.scaled} ${sc.idx} ${sc.stride} ${sc.extra}\n")
         }
         if !inv.live_rids.is_empty() {
             out.push("  LIVE")
@@ -867,7 +943,7 @@ priv fn step_cert_abs(
     pc: u64,
     move cur: CertAbs,
     ins: mallow.isa.MachInsn,
-    globals: Vec<X86Global>
+    globals: Vec<X86Global>, calls: Vec<CertResult>
 ) -> (Option<(u64, CertAbs)>, Option<(u64, CertAbs)>) {
     match ins {
         .Nop | .Fence { .. } => (.Some((pc + 1, cur)), .None)
@@ -1030,7 +1106,16 @@ priv fn step_cert_abs(
                     let nv = st.reg_vals[d]
                     st.sums.push(CertSum { a: nv, b: old_sv, sum: old_dv })
                     add_cert_diff(mut st, nv, old_dv, rhs_iv.lo)
+                } else if (op is .And) && (w is .W64) {
+                    add_cert_diff(mut st, st.reg_vals[d], old_dv, 0)
+                    add_cert_diff(mut st, st.reg_vals[d], old_sv, 0)
                 } else if (op is .Add) && (w is .W64) {
+                    for sc in st.scaled.clone() {
+                        if sc.scaled == old_dv && rhs_iv.hi <= mallow.verify.U64_MAX_U64 - sc.extra {
+                            st.scaled.push(CertScale { scaled: st.reg_vals[d], idx: sc.idx,
+                                stride: sc.stride, extra: sc.extra + rhs_iv.hi })
+                        }
+                    }
                     // Mirror addBelowSum, including a transitive i < w <= limit.
                     let nv = st.reg_vals[d]
                     for se in st.sums.clone() {
@@ -1078,6 +1163,8 @@ priv fn step_cert_abs(
                 for e in existing {
                     if e.lhs == old_v && e.offset >= k {
                         add_cert_diff(mut st, nv, e.rhs, e.offset - k)
+                        add_cert_diff(mut st, old_v, nv, k)
+                        if new_iv.lo < old_iv.lo { st.ivs.insert(nv, CertIv { lo: old_iv.lo, hi: new_iv.hi }) }
                     }
                 }
             } else if (w is .W64) && (op is .Sub) && uv <= old_iv.lo {
@@ -1119,12 +1206,14 @@ priv fn step_cert_abs(
             st.rdx_sign_ext = .Some(w)
             (.Some((pc + 1, st)), .None)
         }
-        .DivU { w, .. } | .DivS { w, .. } => {
+        .DivU { w, divisor } | .DivS { w, divisor } => {
             let st = cur
+            let div = st.reg_vals[divisor.to_u8().to_u64()]
             let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
             let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
             write_cert_fresh(mut st, 0, iv, tn, .Scalar, false)
             write_cert_fresh(mut st, 3, iv, tn, .Scalar, false)
+            if ins is .DivU { .. } { add_cert_diff(mut st, st.reg_vals[3], div, 1) }
             (.Some((pc + 1, st)), .None)
         }
         .CmovReg { cond, w, dst, src } => {
@@ -1369,8 +1458,10 @@ priv fn step_cert_abs(
             st.slots = kept
             (.Some((pc + 1, st)), .None)
         }
-        .CallSafe { io: is_io, args, .. } => {
+        .CallSafe { callee, io: is_io, args, .. } => {
             let st = cur
+            let result = calls[callee.to_u64()]
+            let limit = if result is .Below(r) { st.reg_vals[r.to_u64()] } else { 0u32 }
             st.mask_prefixes.clear()
             if is_io {
                 // Mirror Lean 4 `callLive`: I/O call consumes passed pointer/slice regions until reclaimed!
@@ -1401,6 +1492,11 @@ priv fn step_cert_abs(
             for r in caller_regs {
                 write_cert_fresh(mut st, r, CertIv.full(), mallow.verify.Tnum.unknown(), .Scalar, false)
             }
+            match result {
+                .None => {}
+                .AtMost(k) => st.ivs.insert(st.reg_vals[0], CertIv { lo: 0, hi: k })
+                .Below(_) => add_cert_diff(mut st, st.reg_vals[0], limit, 1)
+            }
             (.Some((pc + 1, st)), .None)
         }
         .IoSubmit { reg } | .IoReclaim { reg } => {
@@ -1418,7 +1514,7 @@ priv fn step_cert_abs(
         }
         .IncDec { is_inc, w, dst } => {
             let op: mallow.isa.MachAluOp = if is_inc { .Add } else { .Sub }
-            step_cert_abs(pc, move cur, .AluImm { op, w, dst, imm: 1 }, globals)
+            step_cert_abs(pc, move cur, .AluImm { op, w, dst, imm: 1 }, globals, calls)
         }
         .AluMem { dst, mem: mallow.isa.MachMem { width: w, .. }, .. } | .RotateCL { dst, w, .. } => {
             let st = cur
@@ -1840,11 +1936,37 @@ priv fn join_cert_abs(
         if best is .Some(fact) { diffs.push(fact) }
     }
 
+    // An incoming value can split into multiple phi values. The first
+    // matching edge alone can lose a second live alias. Project each
+    // register against the lengths, including equality on the initial
+    // edge of a countdown and a transitive inequality on its back edge.
+    let lengths: Vec<u32> = []
+    for cap in rcaps {
+        if cap is .SliceRegion { len_val, .. } && !lengths.contains(len_val) { lengths.push(len_val) }
+    }
+    for sl in slots {
+        if sl.cap is .SliceRegion { len_val, .. } && !lengths.contains(len_val) { lengths.push(len_val) }
+    }
+    for len in lengths {
+        for r in 0..16 {
+            let v = rvals[r]
+            if v == len { continue }
+            let x = prev.reg_vals[r]
+            let y = post.reg_vals[r]
+            let off = if prove_cert_diff(prev.diffs, x, len, 1) && prove_cert_diff(post.diffs, y, len, 1) { 1u64 }
+                else if prove_cert_diff(prev.diffs, x, len, 0) && prove_cert_diff(post.diffs, y, len, 0) { 0u64 }
+                else { continue }
+            if !diffs.any({ d => d.lhs == v && d.rhs == len && d.offset >= off }) {
+                diffs.push(CertDiff { lhs: v, rhs: len, offset: off })
+            }
+        }
+    }
+
     // Keep scaled entries present on BOTH paths (identical or mapped via `pair_vid`)
     let scaled: Vec<CertScale> = []
     for sa in prev.scaled {
         for sb in post.scaled {
-            if sa.stride == sb.stride {
+            if sa.stride == sb.stride && sa.extra == sb.extra {
                 let ms_opt: Option<u32> = if sa.scaled == sb.scaled {
                     .Some(sa.scaled)
                 } else {
@@ -1857,7 +1979,7 @@ priv fn join_cert_abs(
                 }
                 if ms_opt is .Some(ms) {
                     if mi_opt is .Some(mi) {
-                        scaled.push(CertScale { scaled: ms, idx: mi, stride: sa.stride })
+                        scaled.push(CertScale { scaled: ms, idx: mi, stride: sa.stride, extra: sa.extra })
                         break
                     }
                 }
@@ -1875,6 +1997,10 @@ priv fn join_cert_abs(
             if ma_opt is .Some(ma) {
                 if mb_opt is .Some(mb) {
                     if ms_opt is .Some(ms) {
+                        // The lower bound on a difference can outlive the
+                        // register holding it (e.g. len - p >= 8).
+                        join_cert_interval(prev, post, sa.a, sb.a, ma, widen, mut ivs)
+                        join_cert_interval(prev, post, sa.b, sb.b, mb, widen, mut ivs)
                         sums.push(CertSum { a: ma, b: mb, sum: ms })
                         break
                     }
@@ -1883,6 +2009,22 @@ priv fn join_cert_abs(
         }
     }
 
+    // A phi renaming is defined by live registers, capabilities and
+    // slots. Equal numeric IDs for dead temporaries on two paths do not
+    // provide a renaming on a third predecessor.
+    let visible = rvals.clone()
+    for sl in slots { visible.push(sl.vid) }
+    for len in lengths { visible.push(len) }
+    for sm in sums { visible.push(sm.a); visible.push(sm.b); visible.push(sm.sum) }
+    for sc in scaled { visible.push(sc.idx); visible.push(sc.scaled) }
+    // Interior vertices still connect live bounds (i <= len - width,
+    // len - width + width <= len). Drop only unreferenced endpoints.
+    let left = diffs.map { d => d.lhs }
+    let right = diffs.map { d => d.rhs }
+    let projected = diffs.filter { d =>
+        (d.lhs < 16 || visible.contains(d.lhs) || right.contains(d.lhs)) &&
+        (d.rhs < 16 || visible.contains(d.rhs) || left.contains(d.rhs))
+    }
     let flags: CertFlagFact = .None
 
     CertAbs {
@@ -1890,7 +2032,7 @@ priv fn join_cert_abs(
         reg_caps: rcaps
         ivs
         tnums
-        diffs
+        diffs: projected
         sums
         scaled
         sext32
@@ -1973,16 +2115,7 @@ priv fn cert_subsumed_identity(src: CertAbs, tgt: CertAbs, min_next_val: u32) ->
     for td in tgt.diffs {
         let ml = ren_map.get_cloned(td.lhs) ?? td.lhs
         let mr = ren_map.get_cloned(td.rhs) ?? td.rhs
-        let found = for sd in src.diffs {
-            if sd.lhs == ml && sd.rhs == mr && sd.offset >= td.offset {
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            return false
-        }
+        if !prove_cert_diff(src.diffs, ml, mr, td.offset) { return false }
     }
     for ts in tgt.sums {
         let ma = ren_map.get_cloned(ts.a) ?? ts.a
@@ -2003,7 +2136,7 @@ priv fn cert_subsumed_identity(src: CertAbs, tgt: CertAbs, min_next_val: u32) ->
         let ms = ren_map.get_cloned(tsc.scaled) ?? tsc.scaled
         let mi = ren_map.get_cloned(tsc.idx) ?? tsc.idx
         let found = for ssc in src.scaled {
-            if ssc.scaled == ms && ssc.idx == mi && ssc.stride == tsc.stride {
+            if ssc.scaled == ms && ssc.idx == mi && ssc.stride == tsc.stride && ssc.extra == tsc.extra {
                 break true
             }
         } else {
@@ -2060,12 +2193,9 @@ priv fn cert_cap_subsumed(src: CertRegCap, tgt: CertRegCap, ren: Map<u32, u32>) 
     }
 }
 
-priv fn is_saved_entry_vid(v: u32) -> bool {
-    v == 1 || v == 6 || v == 12 || v == 13 || v == 14 || v == 15
-}
-
+// Return contracts may refer to any incoming register, even after a clobber.
 priv fn is_pinned_vid(v: u32, min_next_val: u32) -> bool {
-    is_saved_entry_vid(v) || (v >= 16 && v < min_next_val)
+    v < min_next_val
 }
 
 priv fn compute_ren(src: CertAbs, tgt: CertAbs, min_next_val: u32) -> Vec<(u32, u32)> {

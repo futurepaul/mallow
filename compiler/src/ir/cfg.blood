@@ -103,8 +103,8 @@ pub enum IrOp {
     LoadLe { dst: ValId, base: ValId, index: ValId, bytes: u32 }
     LoadSlice { dst: ValId, base: ValId, index: ValId, elem_size: u32 }
     StoreSlice { base: ValId, index: ValId, val: ValId, elem_size: u32 }
-    LoadPoolField { dst: ValId, pool: ValId, index: ValId, layout_name: str, field: str, offset: u32 }
-    StorePoolField { pool: ValId, index: ValId, layout_name: str, field: str, offset: u32, val: ValId }
+    LoadPoolField { dst: ValId, pool: ValId, index: ValId, byte_index: Option<ValId>, layout_name: str, field: str, offset: u32 }
+    StorePoolField { pool: ValId, index: ValId, byte_index: Option<ValId>, layout_name: str, field: str, offset: u32, val: ValId }
     LoadLayoutField { dst: ValId, base: ValId, layout_name: str, field: str, offset: u32 }
     StoreLayoutField { base: ValId, layout_name: str, field: str, offset: u32, val: ValId }
     LoadLayoutArr {
@@ -401,11 +401,13 @@ priv fn format_ir_op(op: IrOp) -> str {
         .LoadLe { dst, base, index, bytes } => "v${dst.idx} = load_u${bytes * 8}_le v${base.idx}[v${index.idx}]"
         .LoadSlice { dst, base, index, elem_size } => "v${dst.idx} = load_slice v${base.idx}[v${index.idx}] (stride=$elem_size)"
         .StoreSlice { base, index, val, elem_size } => "store_slice v${base.idx}[v${index.idx}] = v${val.idx} (stride=$elem_size)"
-        .LoadPoolField { dst, pool, index, layout_name, field, offset } => {
-            "v${dst.idx} = load_pool<$layout_name> v${pool.idx}[v${index.idx}].$field (+$offset)"
+        .LoadPoolField { dst, pool, index, byte_index, layout_name, field, offset } => {
+            let extra = if byte_index is .Some(i) { " + v${i.idx}" } else { "" }
+            "v${dst.idx} = load_pool<$layout_name> v${pool.idx}[v${index.idx}].$field (+$offset$extra)"
         }
-        .StorePoolField { pool, index, layout_name, field, offset, val } => {
-            "store_pool<$layout_name> v${pool.idx}[v${index.idx}].$field (+$offset) = v${val.idx}"
+        .StorePoolField { pool, index, byte_index, layout_name, field, offset, val } => {
+            let extra = if byte_index is .Some(i) { " + v${i.idx}" } else { "" }
+            "store_pool<$layout_name> v${pool.idx}[v${index.idx}].$field (+$offset$extra) = v${val.idx}"
         }
         .LoadLayoutField { dst, base, layout_name, field, offset } => {
             "v${dst.idx} = load_field<$layout_name> v${base.idx}.$field (+$offset)"

@@ -1,0 +1,289 @@
+namespace mallow.emit
+
+priv fn arm_fixture() -> ArmObject fails { ElfEmitError } {
+    let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 16,
+        ro_align: 8, bss_align: 16, symbols: [], indices: Map.new(), fixes: [] }
+    obj.ro.push_u64_le(42)
+    arm_append(mut obj, ["stp x29, x30, [sp, #-16]!", "mov x29, sp", "adrp x9, bias",
+        "add x9, x9, :lo12:bias", "ldr x0, [x9]", "bl inc", "ldp x29, x30, [sp], #16", "ret"])?
+    arm_symbol(mut obj, ElfSymbol { name: "bias", exported: false, section: 2, value: 0, size: 8 })?
+    arm_symbol(mut obj, ElfSymbol { name: "scratch", exported: false, section: 3, value: 0, size: 16 })?
+    arm_symbol(mut obj, ElfSymbol { name: "answer", exported: true, section: 1, value: 0, size: 32 })?
+    arm_symbol(mut obj, ElfSymbol { name: "inc", exported: true, section: 0, value: 0, size: 0 })?
+    obj
+}
+
+test "A64 direct ELF64 and Mach-O symbols and relocation records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_reloc_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let obj = arm_fixture()?
+        std.sys.Fs.write("$dir/arm.o", arm_elf(obj)?)?
+        std.sys.Fs.write("$dir/mac.o", arm_macho(obj)?)?
+        let elf = mallow.verify.elf_tool("readelf", ["-aW", "$dir/arm.o"])?
+        for word in ["AArch64", "R_AARCH64_CALL26", "R_AARCH64_ADR_PREL_PG_HI21",
+            "R_AARCH64_ADD_ABS_LO12_NC", "bias", "scratch", "answer", "inc"] { assert elf.contains(word) }
+        let mac = mallow.verify.elf_tool("llvm-objdump", ["--macho", "-dr", "--syms", "$dir/mac.o"])?
+        for word in ["_answer", "_inc", "_bias", "_scratch", "BR26", "PAGE21", "PAGOF12"] { assert mac.contains(word) }
+        assert !mac.contains("<unknown>")
+    }
+}
+
+@timeout(ms: 120000)
+test "A64 direct Lean accepts Blood files and rejects every byte flip and truncation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_lean_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let obj = arm_fixture()?
+        std.sys.Fs.write("$dir/arm.o", arm_elf(obj)?)?
+        std.sys.Fs.write("$dir/mac.o", arm_macho(obj)?)?
+        let matrix = arm_matrix(arm_matrix_lines())?
+        std.sys.Fs.write("$dir/words.o", arm_elf(matrix)?)?
+        std.sys.Fs.write("$dir/words-mac.o", arm_macho(matrix)?)?
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-ec", """
+            cd ../lean
+            export LEAN_NUM_THREADS=2
+            lake build MallowCert.Arm64Object
+            lake env lean --run MallowCert/Arm64Audit.lean "$1"
+            """, "check-arm64", dir.clone()]
+        cmd.timeout_ns = 110_000_000_000
+        let _ = std.sys.Process.run(cmd)?
+    }
+}
+
+priv fn arm_parity(dir: str, gas: str, elf: Vec<u8>, mac: Vec<u8>) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.write("$dir/direct.o", elf)?
+    std.sys.Fs.write("$dir/mac.o", mac)?
+    std.sys.write_text("$dir/oracle.s", gas)?
+    let _ = mallow.verify.elf_tool("clang", ["--target=aarch64-linux-gnu", "-c", "$dir/oracle.s", "-o", "$dir/ref.o"])?
+    for name in ["ref", "direct"] {
+        let _ = mallow.verify.elf_tool("llvm-objcopy", ["--dump-section", ".text=$dir/$name.bin", "$dir/$name.o", "$dir/copy.o"])?
+        let dis = mallow.verify.elf_tool("llvm-objdump", ["-dz", "$dir/$name.o"])?
+        assert !dis.contains("<unknown>") && !dis.contains(".word")
+    }
+    let mach = mallow.verify.elf_tool("llvm-objdump", ["--macho", "-d", "$dir/mac.o"])?
+    assert !mach.contains("<unknown>") && !mach.contains(".long") && mach.contains("ret")
+    let _ = mallow.verify.elf_tool("llvm-objcopy", ["--dump-section", "__TEXT,__text=$dir/mac.bin", "$dir/mac.o", "$dir/copy.o"])?
+    let ref_bytes = std.sys.Fs.read("$dir/ref.bin")?
+    let direct = std.sys.Fs.read("$dir/direct.bin")?
+    assert direct.len() == ref_bytes.len() && direct.len() > 0 && direct.len() % 4 == 0
+    for i in 0..direct.len() {
+        if direct[i] != ref_bytes[i] { std.sys.Stdio.eprintln("A64 mismatch at word ${i / 4} byte $i: ${direct[i]} vs ${ref_bytes[i]}") }
+        assert direct[i] == ref_bytes[i]
+    }
+    assert direct == std.sys.Fs.read("$dir/mac.bin")?
+    direct.len() / 4
+}
+
+priv fn arm_kernels() -> str {
+    """
+    target arm64;
+    rodata bias: [u64; 2] = [17, 42];
+    export proc sum_window(xs:slice<u64>) -> u64 {
+      lease sum:u64 = 0;
+      for i in 0..xs.len { sum += xs[i]; }
+      return sum;
+    }
+    export proc narrower(x:i8,y:u16)->i64 { return i64(x) + i64(y); }
+    export proc smaller(x:u64,y:u64)->u64 { return select(x < y,x,y); }
+    export proc cap_bias(x:u64)->u64 { return smaller(x,bias[1]); }
+    export proc float_mul_add(x:f32,y:f32)->f32 { return x * y + y; }
+    """
+}
+
+test "A64 direct corpus Clang word parity and Mach-O disassembly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_compare_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let count: u64 = 0
+        for src in [arm_kernels(), std.sys.Fs.read_text("../examples/find_byte.mlw")?,
+            std.sys.Fs.read_text("../examples/paeth_select.mlw")?,
+            std.sys.Fs.read_text("../tests/corpus/switchblade_search.mlw")?,
+            std.sys.Fs.read_text("../tests/corpus/pool_and_layout_arr.mlw")?,
+            std.sys.Fs.read_text("../tests/corpus/dom_codec.mlw")?,
+            std.sys.Fs.read_text("../tests/corpus/scalar_select.mlw")?] {
+            let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+            if !c.diags.is_empty() { dbg(c.diags.clone()) }
+            assert c.diags.is_empty()
+            let .Object(elf) = emit_arm64(c.ir, .Elf64)? else { assert false; return }
+            let .Object(mac) = emit_arm64(c.ir, .MachO64)? else { assert false; return }
+            assert elf == emit_arm64_elf64(c.ir)? && mac == emit_arm64_macho64(c.ir)?
+            count += arm_parity(tmp.path(), emit_arm64_gas(c.ir), elf, mac)?
+        }
+        std.sys.Stdio.eprintln("A64 corpus $count identical words")
+        assert count == 1389
+    }
+}
+
+priv fn arm_matrix_lines() -> Vec<str> {
+    let lines: Vec<str> = [".Lbegin:", "stp x29, x30, [sp, #-16]!", "mov x29, sp", "sub sp, sp, #4080",
+        "add sp, sp, x16", "add x16, x2, x5, lsl #3", "movz x0, #65535, lsl #48", "movk w12, #9, lsl #16",
+        "cmp x2, #4095", "tst x6, x7", "tst w17, #0xff", "and w5, w6, #1", "eor w5, w6, #1",
+        "madd x9, x1, x2, x3", "msub w9, w1, w2, w3", "neg w1, w2", "mvn x1, x2",
+        "sxtb x4, w3", "sxth x0, w8", "sxtw x5, w11", "uxtb w4, w9", "uxth w10, w3",
+        "ldr x1, [sp, #32760]", "str w2, [x3, #4]", "ldur x4, [x3, #-256]", "stur w3, [x1, #255]",
+        "ldrb w8, [x5, x9]", "strb w0, [x2, #4095]", "ldrh w9, [x0, x3, lsl #1]", "strh w6, [x7, #8]",
+        "ldrsb x9, [x0]", "ldrsh x8, [x7]", "ldrsw x9, [x17]", "ldr q31, [x19, #16]",
+        "str q17, [x20, x2, lsl #4]", "ldr s0, [sp, x16]", "str s31, [sp, #12]",
+        "fmov s16, wzr", "fmov w2, s9", "fmov s3, s2", "fcmp s5, #0.0", "fcmp s1, s3",
+        "fmadd s1, s2, s3, s4", "fneg s19, s18", "fsqrt s0, s1", "scvtf s9, x10", "ucvtf s10, x0",
+        "fcvtzs x2, s4", "fcvtzu x3, s9", "add v31.16b, v17.16b, v0.16b",
+        "cbz x0, .Lend", "cbnz w1, .Lbegin", "tbnz x9, #63, .Lend", "b .Lbegin", "brk #1"]
+    for op in ["add", "sub", "and", "orr", "eor", "mul", "sdiv", "udiv", "lsl", "lsr", "asr"] {
+        lines.push("$op x30, x0, x17")
+        lines.push("$op w19, w29, w4")
+    }
+    for cc in ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"] {
+        lines.push("b.$cc .Lbegin")
+        lines.push("cset w3, $cc")
+        lines.push("csel x8, x19, x20, $cc")
+    }
+    for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax"] { lines.push("$op s17, s0, s31") }
+    for op in ["add", "fadd", "fmin", "fmax", "fmul", "fmla"] { lines.push("$op v31.4s, v17.4s, v8.4s") }
+    lines.push(".Lend:")
+    lines.push("ldp x29, x30, [sp], #16")
+    lines.push("ret")
+    lines
+}
+
+priv fn arm_matrix(lines: Vec<str>) -> ArmObject fails { ElfEmitError } {
+    let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
+        ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
+    arm_append(mut obj, lines)?
+    arm_symbol(mut obj, ElfSymbol { name: "probe", exported: true, section: 1, value: 0, size: obj.text.len() })?
+    obj
+}
+
+test "A64 direct shifted ALU, memory, conditions, FP and NEON Clang word parity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_words_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lines = arm_matrix_lines()
+        let obj = arm_matrix(lines)?
+        let gas = ".text\n.globl probe\nprobe:\n"
+        for line in lines { gas.push("$line\n") }
+        let count = arm_parity(tmp.path(), gas, arm_elf(obj)?, arm_macho(obj)?)?
+        std.sys.Stdio.eprintln("A64 instruction matrix $count identical words")
+        assert count == 132 && count == lines.len() - 2
+    }
+}
+
+test "A64 direct invalid encodings fail closed" {
+    for line in ["b .Lmissing", "movk w5, #1, lsl #32", "brk #65536", "movz x31, #0",
+        "ldp x0, x0, [sp], #16", "ret!", "ldrb w0, [x1, ##1]", "ldr x0, [x1, #32768]", "ldur w1, [x2, #-257]", "add x1, x2, w3",
+        "ldr q0, [sp, x2, lsl #3]", "cset x9, bad", "add v32.4s, v0.4s, v1.4s", ".error unsupported"] {
+        let fixes: Vec<ArmFix> = []
+        let result: Option<u32> = try arm_word(line, Map.new(), 0, mut fixes)
+        assert result.is_none()
+    }
+}
+
+priv fn arm_neon_kernel() -> ArmObject fails { ElfEmitError } {
+    let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
+        ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
+    let lines: Vec<str> = ["ldr q0, [x1]", "ldr q1, [x2]", "add v2.16b, v0.16b, v1.16b", "str q2, [x0]"]
+    let off: u32 = 16
+    for op in ["add", "fadd", "fmin", "fmax", "fmul", "fmla"] {
+        lines.push("$op v2.4s, v0.4s, v1.4s")
+        lines.push("str q2, [x0, #$off]")
+        off += 16
+    }
+    lines.push("ret")
+    arm_append(mut obj, lines)?
+    arm_symbol(mut obj, ElfSymbol { name: "neon_probe", exported: true, section: 1, value: 0, size: obj.text.len() })?
+    obj
+}
+
+// The only Clang input here is the freestanding C harness. No target libc
+// or sysroot is needed. Rust installations also ship a GNU-flavour LLD.
+test "A64 direct QEMU find_byte, Paeth, sum_window, narrow ABI, csel, FP, NEON, calls and constants" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_live_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for item in [("kernels", arm_kernels()), ("find", std.sys.Fs.read_text("../examples/find_byte.mlw")?),
+            ("paeth", std.sys.Fs.read_text("../examples/paeth_select.mlw")?)] {
+            let c = mallow.ir.compile_to_ir(item.1, .Some(.Arm64))
+            assert c.diags.is_empty()
+            let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            if !v.diags.is_empty() { dbg(v.diags.clone()) }
+            assert v.diags.is_empty()
+            std.sys.Fs.write("$dir/${item.0}.o", emit_arm64_elf64(c.ir)?)?
+        }
+        std.sys.Fs.write("$dir/fixture.o", arm_elf(arm_fixture()?)?)?
+        std.sys.Fs.write("$dir/neon.o", arm_elf(arm_neon_kernel()?)?)?
+        std.sys.write_text("$dir/driver.c", """
+            typedef unsigned long U;
+            extern U find_byte(const unsigned char *, U, unsigned char, unsigned char);
+            extern int paeth(int, int, int);
+            extern U sum_window(const U *, U);
+            extern long narrower(signed char, unsigned short);
+            extern U smaller(U, U);
+            extern U cap_bias(U);
+            extern float float_mul_add(float, float);
+            extern U answer(void);
+            typedef union { float f; unsigned u; } Lane;
+            extern void neon_probe(Lane *, const Lane *, const Lane *);
+            U inc(U x) { return x + 1; }
+            static int check(void) {
+                static const unsigned char data[] = {128,128,0,255,42};
+                static const U values[] = {3,8,11,23,55};
+                if (find_byte(data,5,255,0) != 3 || find_byte(data,5,128,1) != 2 ||
+                    find_byte(data,5,17,0) != 5 || find_byte(data,0,42,0) != 0) return 1;
+                if (sum_window(values,5) != 100 || sum_window(values,0) != 0 ||
+                    sum_window(values+1,2) != 19) return 2;
+                if (narrower(-127,65535) != 65408 || narrower(-5,2) != -3) return 3;
+                if (smaller(~0UL,5) != 5 || smaller(3,7) != 3) return 4;
+                if (cap_bias(73) != 42 || cap_bias(13) != 13 || answer() != 43) return 5;
+                if (float_mul_add(3.0f,2.0f) != 8.0f) return 6;
+                for (int a=0; a<256; a+=17) for (int b=0; b<256; b+=17)
+                  for (int c=0; c<256; c+=17) {
+                    int p=b-c, q=a-c, r=p+q;
+                    if (p<0) p=-p;
+                    if (q<0) q=-q;
+                    if (r<0) r=-r;
+                    if (paeth(a,b,c) != (p<=q && p<=r ? a : q<=r ? b : c)) return 7;
+                  }
+                static const Lane x[] = {{2.0f},{3.0f},{-4.0f},{0.5f}};
+                static const Lane y[] = {{4.0f},{1.0f},{2.0f},{-8.0f}};
+                Lane output[28];
+                neon_probe(output,x,y);
+                for (int i=0; i<4; i++) {
+                    float a=x[i].f, b=y[i].f;
+                    unsigned bytes=0;
+                    for (int j=0; j<32; j+=8)
+                        bytes |= (((x[i].u>>j)+(y[i].u>>j)) & 255u) << j;
+                    if (output[i].u!=bytes || output[4+i].u!=x[i].u+y[i].u ||
+                        output[8+i].f!=a+b || output[12+i].f!=(a<b?a:b) ||
+                        output[16+i].f!=(a>b?a:b) || output[20+i].f!=a*b ||
+                        output[24+i].f!=2*a*b) return 8;
+                }
+                return 0;
+            }
+            void _start(void) {
+                register long status asm("x0") = check();
+                register long nr asm("x8") = 93;
+                asm volatile("svc #0" :: "r"(status), "r"(nr) : "memory");
+                __builtin_unreachable();
+            }
+            """)?
+        let _ = mallow.verify.elf_tool("clang", ["--target=aarch64-linux-gnu", "-ffreestanding", "-fno-stack-protector",
+            "-O2", "-c", "$dir/driver.c", "-o", "$dir/driver.o"])?
+        let link = std.sys.command("sh")
+        link.args = ["-ec", """
+            cd "$1"
+            set -- -m aarch64elf -static -o live driver.o kernels.o find.o paeth.o fixture.o neon.o
+            if command -v ld.lld >/dev/null; then exec ld.lld "$@"; fi
+            exec "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"
+            """, "link-arm64", dir.clone()]
+        let _ = std.sys.Process.run(link)?
+        let run = std.sys.command("qemu-aarch64-static")
+        run.args = ["$dir/live"]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+    }
+}

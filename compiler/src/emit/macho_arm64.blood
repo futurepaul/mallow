@@ -1,0 +1,90 @@
+namespace mallow.emit
+
+// MH_OBJECT: one unnamed segment with __TEXT,__text, __TEXT,__const,
+// __DATA,__bss, followed by LC_SYMTAB and LC_BUILD_VERSION (macOS 11).
+// The nlist_64 symbol index is zero-based. Relocation records are sorted
+// by descending address and use symbol references even for local targets.
+priv fn mach_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_str(name)
+    zero_pad(mut b, 16 - name.len())
+}
+
+priv fn mach_section(mut b: std.bytes.Bytes, name: str, seg: str, addr: u64, size: u64,
+    off: u64, alignment: u64, reloc: u64, count: u64, flags: u32) {
+    mach_name(mut b, name)
+    mach_name(mut b, seg)
+    b.push_u64_le(addr)
+    b.push_u64_le(size)
+    b.push_u32_le(off.to_u32())
+    let log: u32 = 0
+    while (1u64 << log.to_u64()) < alignment { log += 1 }
+    b.push_u32_le(log)
+    b.push_u32_le(reloc.to_u32())
+    b.push_u32_le(count.to_u32())
+    b.push_u32_le(flags)
+    zero_pad(mut b, 12)
+}
+
+pub fn emit_arm64_macho64(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmitError } {
+    arm_macho(arm_object(ir)?)?
+}
+
+priv fn arm_macho(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
+    let text_off = align_offset(392, std.num.max(16u64, obj.ro_align))
+    let ro_addr = align_offset(obj.text.len(), obj.ro_align)
+    let data_size = ro_addr + obj.ro.len()
+    let bss_addr = align_offset(data_size, obj.bss_align)
+    let reloc_off = align_offset(text_off + data_size, 8)
+    let sym_off = reloc_off + obj.fixes.len() * 8
+    let str_off = sym_off + obj.symbols.len() * 16
+    let strings = std.bytes.Bytes.new()
+    strings.push_byte(0)
+    let nlist = std.bytes.Bytes.new()
+    for sym in obj.symbols {
+        nlist.push_u32_le(strings.len().to_u32())
+        strings.push_str("_${sym.name}\0")
+        let kind: u8 = if sym.section == 0 { 0 } else { 0x0e }
+        if sym.exported { kind |= 1 }
+        nlist.push_byte(kind)
+        nlist.push_byte(sym.section.to_u8())
+        nlist.push_u16_le(0)
+        let base = if sym.section == 2 { ro_addr } else if sym.section == 3 { bss_addr } else { 0u64 }
+        nlist.push_u64_le(base + sym.value)
+    }
+    require_encoding(str_off + strings.len() <= 2147483647, "Mach-O file too large")?
+    let b = std.bytes.Bytes.new()
+    for n in [0xfeedfacfu32, 0x0100000c, 0, 1, 3, 360, 0, 0, 0x19, 312] { b.push_u32_le(n) }
+    zero_pad(mut b, 16)
+    b.push_u64_le(0)
+    b.push_u64_le(bss_addr + obj.bss)
+    b.push_u64_le(text_off)
+    b.push_u64_le(data_size)
+    for n in [7u32, 7, 3, 0] { b.push_u32_le(n) }
+    let count = obj.fixes.len()
+    mach_section(mut b, "__text", "__TEXT", 0, obj.text.len(), text_off, 4,
+        if count == 0 { 0 } else { reloc_off }, count, 0x80000400)
+    mach_section(mut b, "__const", "__TEXT", ro_addr, obj.ro.len(), text_off + ro_addr, obj.ro_align, 0, 0, 0)
+    mach_section(mut b, "__bss", "__DATA", bss_addr, obj.bss, 0, obj.bss_align, 0, 0, 1)
+    for n in [2u32, 24, sym_off.to_u32(), obj.symbols.len().to_u32(), str_off.to_u32(), strings.len().to_u32(),
+        0x32, 24, 1, 0x000b0000, 0, 0] { b.push_u32_le(n) }
+    require_encoding(b.len() == 392, "invalid Mach-O load command size")?
+    zero_pad(mut b, text_off - 392)
+    b.push_bytes(obj.text.view_of())
+    zero_pad(mut b, ro_addr - obj.text.len())
+    b.push_bytes(obj.ro.view_of())
+    zero_pad(mut b, reloc_off - (text_off + data_size))
+    for i in 0..count {
+        let f = obj.fixes[count - 1 - i]
+        let .Some(index) = obj.indices.get_cloned(f.name) else { fail ElfEmitError { message: "missing Mach-O symbol" } }
+        let flags: u32 = match f.kind {
+            .Call => 0x2d000000 // BRANCH26, pcrel, length 2, extern
+            .Page => 0x3d000000 // PAGE21
+            .Low => 0x4c000000  // PAGEOFF12
+        }
+        b.push_u32_le(f.offset.to_u32())
+        b.push_u32_le(flags | index)
+    }
+    b.push_bytes(nlist.view_of())
+    b.push_bytes(strings.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}

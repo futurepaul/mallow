@@ -95,7 +95,7 @@ priv fn abi_atom(pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom, positional: boo
     }
 }
 
-priv fn abi_signature(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> str {
+priv fn abi_signature(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc, name: str) -> str {
     let params: Vec<str> = []
     let sig = ir.index.proc_by_name.get_cloned(pr.name)
     for i in 0..pr.abi_params.len() {
@@ -104,7 +104,7 @@ priv fn abi_signature(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> str {
     }
     let tag = if sig is .Some(pi) { ir.index.procs[pi].ret_distinct.clone() } else { "" }
     let ret = abi_type(pr.ret_ty, tag)
-    let out = "proc ${pr.name}(${std.text.join(params, ",")})->$ret"
+    let out = "proc $name(${std.text.join(params, ",")})->$ret"
     let clauses: Vec<str> = []
     for pred in pr.requires_preds {
         clauses.push("${abi_atom(pr, pred.lhs)} ${pred.op.symbol()} ${abi_atom(pr, pred.rhs)}")
@@ -117,8 +117,14 @@ priv fn abi_signature(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> str {
 /// First 64 bits of SHA-256 over the signature and its transitive type definitions.
 /// Parameter names, source spans, declaration order and procedure bodies are excluded.
 pub fn compute_proc_abi_hash(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> str {
+    abi_digest(proc_abi_record(ir, pr, pr.name))
+}
+
+/// Compare complete records before hashing. Tier symbols may differ, but their
+/// public name, distinct tags, preconditions and reachable definitions must agree.
+pub fn proc_abi_record(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc, logical: str) -> str {
     let pending: Vec<str> = []
-    let sig = abi_signature(ir, pr)
+    let sig = abi_signature(ir, pr, logical)
     for p in pr.abi_params { abi_dependency(p.ty, mut pending) }
     abi_dependency(pr.ret_ty, mut pending)
     // Visit each definition once, including self-referencing indices.
@@ -141,7 +147,7 @@ pub fn compute_proc_abi_hash(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> st
         }
     }
     records.sort()
-    abi_digest("$ABI_VERSION\n$sig\n${std.text.join(records, "\n")}")
+    "$ABI_VERSION\n$sig\n${std.text.join(records, "\n")}"
 }
 
 /// Include all types exposed by the header, even in layout-only modules.
@@ -155,7 +161,7 @@ pub fn compute_module_abi_hash(ir: mallow.ir.IrModule) -> str {
     for en in ir.index.enums { records.push(abi_enum(en)) }
     for fl in ir.index.layouts { records.push(abi_layout(fl)) }
     for pr in ir.procs {
-        if abi_export(pr) { records.push(abi_signature(ir, pr)) }
+        if abi_export(pr) { records.push(abi_signature(ir, pr, pr.name)) }
     }
     records.sort()
     abi_digest("$ABI_VERSION\nmodule\n${std.text.join(records, "\n")}")
@@ -309,39 +315,80 @@ priv fn emit_c_layout(mut out: str, idx: mallow.ir.ModuleIndex, fl: mallow.ir.Fr
     out.push("#endif\n")
 }
 
+/// Shared flattened external calling convention for ordinary and tiered exports.
+pub struct CFlatSignature {
+    pub ret: str
+    pub params: str
+    pub args: str
+}
+
+pub fn c_flat_signature(pr: mallow.ir.IrProc) -> CFlatSignature {
+    let raw: Vec<str> = []
+    let args: Vec<str> = []
+    for p in pr.abi_params {
+        if p.ty.is_fat_handle() {
+            raw.push("${c_handle_pointer(p.ty)}ptr_${p.name}")
+            raw.push("size_t len_${p.name}")
+            args.push("ptr_${p.name}")
+            args.push("len_${p.name}")
+        } else {
+            raw.push("${c_type(p.ty)} arg_${p.name}")
+            args.push("arg_${p.name}")
+        }
+    }
+    if raw.is_empty() { raw.push("void") }
+    CFlatSignature { ret: c_type(pr.ret_ty), params: std.text.join(raw, ", "), args: std.text.join(args, ", ") }
+}
+
 // A two-word C aggregate can skip r9 when only one integer register remains.
 // Only the inline wrapper takes aggregates. The external ABI always takes words.
 priv fn emit_c_proc(mut out: str, pr: mallow.ir.IrProc) {
-    let raw: Vec<str> = []
+    let flat = c_flat_signature(pr)
     let wrapped: Vec<str> = []
     let args: Vec<str> = []
     for p in pr.abi_params {
         let name = "arg_${p.name}"
-        let decl = "${c_type(p.ty)} $name"
-        wrapped.push(decl.clone())
+        wrapped.push("${c_type(p.ty)} $name")
         if p.ty.is_fat_handle() {
-            raw.push("${c_handle_pointer(p.ty)}ptr_${p.name}")
-            raw.push("size_t len_${p.name}")
             args.push("$name.ptr")
             args.push("$name.len")
         } else {
-            raw.push(decl.clone())
             args.push(name.clone())
         }
     }
-    if raw.is_empty() {
-        raw.push("void")
-        wrapped.push("void")
-    }
+    if wrapped.is_empty() { wrapped.push("void") }
     let ret = c_type(pr.ret_ty)
     let prefix = if pr.ret_ty is .Prim(.Void) { "" } else { "return " }
     out.push("\n")
     for pred in pr.requires_preds {
         out.push("/* requires: ${abi_atom(pr, pred.lhs, false)} ${pred.op.symbol()} ${abi_atom(pr, pred.rhs, false)} */\n")
     }
-    out.push("extern $ret ${pr.name}(${std.text.join(raw, ", ")});\n")
+    out.push("extern $ret ${pr.name}(${flat.params});\n")
     out.push("static inline $ret mw_${pr.name}(${std.text.join(wrapped, ", ")}) {\n")
     out.push("    ${prefix}${pr.name}(${std.text.join(args, ", ")});\n}\n")
+}
+
+pub fn emit_c_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
+    for name in idx.distinct_types.keys_view() {
+        if idx.distinct_types.get_view(name) is .Some(d) {
+            out.push("typedef ${c_primitive(d.base)} $name;\n")
+        }
+    }
+    for en in idx.enums { emit_c_enum(mut out, en) }
+    for fl in idx.layouts {
+        out.push("#ifndef MW_FWD_${fl.name}\n#define MW_FWD_${fl.name}\n")
+        out.push("typedef struct ${fl.name} ${fl.name};\n#endif\n")
+    }
+    for elem in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "bool"] {
+        emit_c_handles(mut out, "slice", elem)
+    }
+    for en in idx.enums { emit_c_handles(mut out, "slice", en.name) }
+    for fl in idx.layouts {
+        emit_c_handles(mut out, "pool", fl.name)
+        emit_c_handles(mut out, "slice", fl.name)
+    }
+    // Freeze places by-value dependencies before their users.
+    for fl in idx.layouts { emit_c_layout(mut out, idx, fl) }
 }
 
 /// Generate a standalone GCC/Clang SysV64 header for the module's exported CPU ABI.
@@ -367,26 +414,7 @@ pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
         MW_ABI_ASSERT(sizeof(void *) == 8, "Mallow requires 64-bit pointers");
         """
     out.push("\n")
-    for name in ir.index.distinct_types.keys_view() {
-        if ir.index.distinct_types.get_view(name) is .Some(d) {
-            out.push("typedef ${c_primitive(d.base)} $name;\n")
-        }
-    }
-    for en in ir.index.enums { emit_c_enum(mut out, en) }
-    for fl in ir.index.layouts {
-        out.push("#ifndef MW_FWD_${fl.name}\n#define MW_FWD_${fl.name}\n")
-        out.push("typedef struct ${fl.name} ${fl.name};\n#endif\n")
-    }
-    for elem in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "bool"] {
-        emit_c_handles(mut out, "slice", elem)
-    }
-    for en in ir.index.enums { emit_c_handles(mut out, "slice", en.name) }
-    for fl in ir.index.layouts {
-        emit_c_handles(mut out, "pool", fl.name)
-        emit_c_handles(mut out, "slice", fl.name)
-    }
-    // Freeze places by-value dependencies before their users.
-    for fl in ir.index.layouts { emit_c_layout(mut out, ir.index, fl) }
+    emit_c_abi_types(mut out, ir.index)
 
     // A discarded expression like (void)sym leaves no relocation at -O2.
     // Pin one table per translation unit, outside the wrappers' hot paths.
@@ -409,6 +437,7 @@ pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "--dispatch" { return dispatch_bindgen(args)? }
         if args.len() != 4 || args[0] != "--c" || args[2] != "-o" || args[3].is_empty() || args[3].ends_with("/") {
             std.sys.Stdio.eprintln("usage: bindgen --c <file.mlw> -o <output-prefix>")
             return 2
@@ -438,5 +467,116 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         std.sys.write_text("$prefix.s", gas)?
         std.sys.write_text("$prefix.h", generate_c_header(comp.ir, name))?
         0
+    }
+}
+
+/// A dispatch manifest uses the logical export, independent of CPU symbol spelling.
+pub fn dispatch_abi_fingerprint(record: str) -> str {
+    abi_digest(record)
+}
+
+/// Combine the frozen type dictionaries needed by multi-module dispatch headers.
+pub fn merge_dispatch_types(mut dst: mallow.ir.ModuleIndex, src: mallow.ir.ModuleIndex, mut errors: Vec<str>) {
+    for name in src.distinct_types.keys_view() {
+        if src.distinct_types.get_cloned(name) is .Some(def) {
+            if dst.distinct_types.get_view(name) is .Some(old) && old.base != def.base {
+                errors.push("conflicting distinct definitions for '$name'")
+            } else {
+                dst.distinct_types.insert(name.clone(), def.clone())
+            }
+        }
+    }
+    for en in src.enums {
+        if dst.enum_by_name.get_cloned(en.name) is .Some(i) {
+            if abi_enum(dst.enums[i]) != abi_enum(en) { errors.push("conflicting enum definitions for '${en.name}'") }
+        } else {
+            dst.enum_by_name.insert(en.name.clone(), dst.enums.len())
+            dst.enums.push(en.clone())
+        }
+    }
+    for fl in src.layouts {
+        if dst.layout_by_name.get_cloned(fl.name) is .Some(i) {
+            if abi_layout(dst.layouts[i]) != abi_layout(fl) { errors.push("conflicting layout definitions for '${fl.name}'") }
+        } else {
+            dst.layout_by_name.insert(fl.name.clone(), dst.layouts.len())
+            dst.layouts.push(fl.clone())
+        }
+    }
+}
+
+/// Standalone multi-target bindgen. The caller supplies already-built objects
+/// under distinct export names and chooses the native or portable Blood module.
+priv fn dispatch_bindgen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    if args.len() < 7 || (args.len() - 3) % 4 != 0 {
+        std.sys.Stdio.eprintln("usage: bindgen --dispatch <output-prefix> <scalar-namespace> (<logical> <base|avx2|avx512|neon|wasm32|scalar|gpu:index:min_len> <symbol> <file.mlw>)+")
+        return 2
+    }
+    let prefix = args[1]
+    let parts = prefix.split("/")
+    let name = parts[parts.len() - 1]
+    let entries: Vec<DispatchEntry> = []
+    let i: u64 = 3
+    while i < args.len() {
+        let kind = args[i + 1]
+        let length: Option<u64> = .None
+        let threshold: u64 = 0
+        let tier: DispatchTierKind = match kind {
+            "base" => .X86Base
+            "avx2" => .X86Avx2
+            "avx512" => .X86Avx512
+            "neon" => .Arm64Neon
+            "wasm32" => .Wasm32
+            "scalar" => .HostScalar
+            "gpu" => .GpuPtx
+            _ => {
+                let gpu = kind.split(":")
+                if gpu.len() != 3 || gpu[0] != "gpu" {
+                    std.sys.Stdio.eprintln("unknown dispatch tier '$kind'")
+                    return 2
+                }
+                length = try std.num.parse_u64(gpu[1])
+                let min_len: Option<u64> = try std.num.parse_u64(gpu[2])
+                let .Some(n) = min_len else { std.sys.Stdio.eprintln("invalid GPU min_len"); return 2 }
+                if length.is_none() { std.sys.Stdio.eprintln("invalid GPU len_param"); return 2 }
+                threshold = n
+                .GpuPtx
+            }
+        }
+        let path = args[i + 3]
+        let src = std.sys.Fs.read_text(path)?
+        let comp = mallow.ir.compile_to_ir(src, .None)
+        if !comp.diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(comp.diags, path, src))
+            return 1
+        }
+        let verified = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+        if !verified.diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(verified.diags, path, src))
+            return 1
+        }
+        entries.push(DispatchEntry {
+            name: args[i].clone(), ir: comp.ir.clone(), len_param: length,
+            target: DispatchTarget { tier, symbol: args[i + 2].clone(), min_len: threshold }
+        })
+        i += 4
+    }
+    let opts = BloodBindgenOpts.default()
+    opts.lib_name = name.clone()
+    let files = generate_dispatch_bindings(name, entries, opts, args[2])
+    match files {
+        .Err(errors) => {
+            for message in errors { std.sys.Stdio.eprintln(message) }
+            1
+        }
+        .Ok(bindings) => {
+            std.sys.write_text("${prefix}_dispatch.h", bindings.header)?
+            std.sys.write_text("${prefix}_dispatch.c", bindings.source)?
+            std.sys.write_text("${prefix}_native.blood", bindings.service)?
+            std.sys.write_text("${prefix}_portable.blood", bindings.portable_service)?
+            std.sys.write_text("${prefix}_ffi.txt", bindings.manifest)?
+            std.sys.write_text("${prefix}_workspace_ffi.txt", bindings.workspace_manifest)?
+            0
+        }
     }
 }

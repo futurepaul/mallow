@@ -21,6 +21,7 @@ structure Launch where
   blocks : Nat
   buffers : List Buffer
   sharedBase : String → Nat
+  scalar : String → Nat := fun _ => 0
 
 def Launch.buf (a : Launch) (name : String) : Buffer :=
   (a.buffers.find? (·.name == name)).getD ⟨name,0,0,0,false⟩
@@ -36,22 +37,53 @@ def PtxType.modulus (t : PtxType) := if t == .pred then 2 else 2 ^ (8 * t.bytes)
 def PtxType.signed (t : PtxType) := [.s8,.s16,.s32,.s64].contains t
 def PtxType.floating (t : PtxType) := [.f16,.f32,.v4_f32].contains t
 
+abbrev Regs := PtxReg → Nat
+abbrev Oracle := Nat → Regs
+
 structure Input where
   launch : Launch
   cta : Nat
   tid : Nat
-  /-- Only used to interpret an abstract loop header. -/
-  idx : Nat := 0
+  /-- Ghost snapshots for the verifier only. The machine always runs with these erased. -/
+  ghosts : Oracle := fun _ _ => 0
 
-abbrev Regs := PtxReg → Nat
-abbrev Oracle := Nat → Regs
+def Input.real (u : Input) : Input := { u with ghosts := fun _ _ => 0 }
+
+def byteLane (signed : Bool) (word lane : Nat) : Int :=
+  let byte := (word >>> (8*lane)) % 256
+  if signed && byte ≥ 128 then (byte : Int) - 256 else byte
+
+/-- Lane 0 is the low byte. PTX sign-extends the second operand in both
+    variants. Signed and unsigned accumulator interpretations agree mod 2^32. -/
+def dp4a (signed : Bool) (a b acc : Nat) : Nat :=
+  let product := fun i => byteLane signed a i * byteLane true b i
+  (((acc : Int) + product 0 + product 1 + product 2 + product 3) % (2^32)).toNat
+
+inductive Tri where
+  | sel | dotS | dotU
+  deriving DecidableEq, Repr
+
+def Tri.eval : Tri → Nat → Nat → Nat → Nat
+  | .sel, x,y,p => (if p ≠ 0 then x else y) % 2^32
+  | .dotS, a,b,c => dp4a true a b c
+  | .dotU, a,b,c => dp4a false a b c
 
 inductive Bin where
-  | add32 | add64 | mul32 | wide | mul64 | band | shl | shr | lt | le | eq
+  | sub32 | sub64 | xor32 | xor64 | min32 | max32 | bor | div32 | rem32 | ne | add32 | add64 | mul32 | wide | mul64 | band | shl | shr | lt | le | eq
   deriving DecidableEq, Repr
 
 def Bin.eval (op : Bin) (x y : Nat) : Nat :=
   match op with
+  | .sub64 => (x % 2^64 + 2^64 - y % 2^64) % 2^64
+  | .xor64 => (x ^^^ y) % 2^64
+  | .xor32 => (x ^^^ y) % 2^32
+  | .sub32 => (x % 2^32 + 2^32 - y % 2^32) % 2^32
+  | .min32 => min (x % 2^32) (y % 2^32)
+  | .max32 => max (x % 2^32) (y % 2^32)
+  | .bor => (x ||| y) % 2^32
+  | .div32 => (x % 2^32) / (y % 2^32)
+  | .rem32 => (x % 2^32) % (y % 2^32)
+  | .ne => if x ≠ y then 1 else 0
   | .add32 => (x + y) % 2^32
   | .add64 => (x + y) % 2^64
   | .mul32 => (x * y) % 2^32
@@ -65,10 +97,14 @@ def Bin.eval (op : Bin) (x y : Nat) : Nat :=
   | .eq => if x = y then 1 else 0
 
 /-- The same syntax describes an instruction RHS and a symbolic value.
-    idx and top never occur in decoded instructions. -/
+    sym, idx and top never occur in decoded instructions. -/
 inductive Term where
   | num (n : Nat)
-  | tid | cta | idx | top
+  | tid | cta | grid | top
+  | scalar (name : String)
+  | sym (id : Nat) (r : PtxReg)
+  | idx (id : Nat) (r : PtxReg)
+  | tri (op : Tri) (x y z : Term)
   | base (name : String)
   | len (name : String)
   | shared (name : String)
@@ -81,7 +117,11 @@ def Term.eval (u : Input) (r : Regs) : Term → Nat
   | .num n => n
   | .tid => u.tid
   | .cta => u.cta
-  | .idx => u.idx
+  | .grid => u.launch.blocks
+  | .scalar s => u.launch.scalar s
+  | .sym id d => u.ghosts id d
+  | .idx id d => ((u.ghosts id d % (2^32-4)) / 4) * 4
+  | .tri op x y z => op.eval (x.eval u r) (y.eval u r) (z.eval u r)
   | .base s => (u.launch.buf s).base
   | .len s => (u.launch.buf s).count
   | .shared s => u.launch.sharedBase s
@@ -97,7 +137,7 @@ inductive Act where
   | branch (p : PtxReg) (yes no : Nat)
   | sync (ds : List PtxReg)
   | mem (write : Bool) (sp : Space) (t : PtxType) (addr : PtxReg) (ds : List PtxReg)
-  | divide (t : PtxType) (d : PtxReg) (x y : Term)
+  | divide (t : PtxType) (d : PtxReg) (x y : Term) (rem : Bool)
   | ret | fault
   deriving Repr
 
@@ -108,6 +148,7 @@ def arg (m : PtxModule) : Arg → Option Term
   | .floatBits .. => none
   | .special .tid_x => some .tid
   | .special .ctaid_x => some .cta
+  | .special .nctaid_x => some .grid
   | .special .ntid_x => some (.num m.threads)
   | .special .ntid_y | .special .ntid_z => some (.num 1)
   | .special _ => some (.num 0)
@@ -116,6 +157,20 @@ def alu (op : Op) (t : PtxType) (xs : List Term) : Option Term :=
   match op,t,xs with
   | .mov,.u64,[x] | .mov,.b64,[x] => some x
   | .mov,.u32,[x] | .mov,.b32,[x] => some (.low x)
+  | .dp4a_s,.s32,[x,y,z] => some (.tri .dotS x y z)
+  | .dp4a_u,.s32,[x,y,z] => some (.tri .dotU x y z)
+  | .selp,.f32,[x,y,z] | .selp,.u32,[x,y,z] | .selp,.b32,[x,y,z] => some (.tri .sel x y z)
+  | .mov,.s32,[x] => some (.low x)
+  | .mov,.pred,[x] => some x
+  | .subOp,.u64,[x,y] => some (.bin .sub64 x y)
+  | .xorOp,.b32,[x,y] => some (.bin .xor32 x y)
+  | .subOp,.u32,[x,y] => some (.bin .sub32 x y)
+  | .minOp,.u32,[x,y] => some (.bin .min32 x y)
+  | .maxOp,.u32,[x,y] => some (.bin .max32 x y)
+  | .orOp,.b32,[x,y] => some (.bin .bor x y)
+  | .andOp,.pred,[x,y] => some (.bin .band x y)
+  | .orOp,.pred,[x,y] => some (.bin .bor x y)
+  | .mul_lo,.u32,[x,y] => some (.bin .mul32 x y)
   | .addOp,.u32,[x,y] => some (.bin .add32 x y)
   | .addOp,.u64,[x,y] => some (.bin .add64 x y)
   | .mul_wide,.u32,[x,y] => some (.bin .wide x y)
@@ -150,26 +205,36 @@ def lower (m : PtxModule) (pc : Nat) : PtxInsn → Act
     let n := ((name.drop 6).dropEnd 4).toString
     if name == "param_" ++ n ++ "_ptr" then .assign d (.base n)
     else if name == "param_" ++ n ++ "_len" then .assign d (.len n)
-    else .fault
+    else .assign d (.scalar name)
+  | .param .u32 d name | .param .s32 d name => .assign d (.low (.scalar name))
   | .param _ d _ => .forget [d]
+  | .cvt .plain .s64 .s32 d x =>
+    assign d do
+      let sign := Term.num (2^31)
+      return .bin .sub64 (.bin .xor32 (← arg m x) sign) sign
   | .cvt .plain .u32 .u64 d x | .cvt .plain .u64 .u32 d x =>
     assign d ((arg m x).map Term.low)
   | .cvt _ _ _ d _ => .forget [d]
   | .setp c t d x y => assign d do
     let b ← match c with
       | .eq => some Bin.eq
-      | .le => some Bin.le
-      | .lt => some Bin.lt
+      | .ne => some Bin.ne
+      | .ge | .le => some Bin.le
+      | .gt | .lt => some Bin.lt
       | _ => none
     let narrow ← match t with
       | .u32 => some Term.low
+      | .s32 => some (fun x => Term.bin .xor32 x (.num 2147483648))
+      | .s64 => some (fun x => Term.bin .xor64 x (.num (2^63)))
       | .u64 => some id
       | _ => none
-    return .bin b (narrow (← arg m x)) (narrow (← arg m y))
+    let l := narrow (← arg m x)
+    let r := narrow (← arg m y)
+    return if c == .gt || c == .ge then .bin b r l else .bin b l r
   | .alu op t d args =>
     if (op == .divOp || op == .rem) && !t.floating then
       match args.mapM (arg m) with
-      | some [x,y] => .divide t d x y
+      | some [x,y] => .divide t d x y (op == .rem)
       | _ => .fault
     else assign d ((args.mapM (arg m)).bind (alu op t))
 
@@ -201,13 +266,17 @@ def division (t : PtxType) (x y : Nat) : Event :=
 /-- Oracle time advances on every instruction, even on a backedge. -/
 def advance (u : Input) (pc : Nat) (r data : Regs) : Act → Option (Event × Nat × Regs)
   | .ret | .fault => none
-  | .assign d x => some (.localOp,pc+1,put r d (x.eval {u with idx := 0} r))
+  | .assign d x => some (.localOp,pc+1,put r d (x.eval u.real r))
   | .forget ds => some (.localOp,pc+1,overwrite r ds data)
   | .jump to => some (.localOp,to,r)
   | .branch p yes no => some (.localOp,if r p ≠ 0 then yes else no,r)
   | .sync ds => some (.sync pc,pc+1,overwrite r ds data)
   | .mem w sp t a ds => some (.access sp (r a) t w,pc+1,overwrite r ds data)
-  | .divide t d x y => some (division t (x.eval {u with idx := 0} r) (y.eval {u with idx := 0} r),pc+1,overwrite r [d] data)
+  | .divide t d x y rem =>
+    let result := if t == .u32 then
+        put r d ((if rem then Bin.rem32 else Bin.div32).eval (x.eval u.real r) (y.eval u.real r))
+      else overwrite r [d] data
+    some (division t (x.eval u.real r) (y.eval u.real r),pc+1,result)
 
 inductive Executes (m : PtxModule) (u : Input) (data : Oracle) :
     Nat → Nat → Regs → List Event → Prop where

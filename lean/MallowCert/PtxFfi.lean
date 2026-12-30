@@ -6,7 +6,8 @@ namespace MallowCert.Ptx
 /- PTX wire v1. Little endian. Strings are u32 byte length + UTF-8, lists
    start with u32 counts. No NUL terminators, padding or trailing data.
    PTP1: entry, threads:u32, [name, writable:u8, atLeast, maxCount:u64],
-         [f32 parameter name]. Buffers have stride 4 and alignment 16.
+         [scalar name]. Legacy bare names are f32. Integer names use a
+         u32:, s32: or u64: prefix in the same ordered string list. Buffers have stride 4 and alignment 16.
    PTC1: canonical PTX string. The symbolic proof is reconstructed from
          this witness. The separate object argument is exactly what CUDA
          will receive, and must equal the checked rendering byte for byte. -/
@@ -45,11 +46,21 @@ def decodePtxPolicy := framed 0x31505450 do
     return ⟨← readIdent,← WireField.read,← readIdent,(← WireReader.u64).toNat⟩
   let names := buffers.map BufferSpec.name
   guard (names.Nodup && buffers.all fun b => names.contains b.atLeast)
-  let floats ← readList readIdent
-  return PtxPolicy.mk entry threads buffers floats
+  let scalars ← readList do
+    let raw ← readString 1028
+    let (ty,name) ← match raw.splitOn ":" with
+      | [name] => pure (PtxType.f32,name)
+      | ["u32",name] => pure (.u32,name)
+      | ["s32",name] => pure (.s32,name)
+      | ["u64",name] => pure (.u64,name)
+      | _ => failure
+    guard (ident name && name.utf8ByteSize ≤ 1024)
+    guard (scalarOK ty name)
+    return (ty,name)
+  return PtxPolicy.mk entry threads buffers scalars
 
 def decodePtxCert (bytes : ByteArray) : Option PtxModule := do
-  decodePtx (← framed 0x31435450 (readString (1024*1024)) bytes)
+  decodePtx (← framed 0x31435450 (readString (2*1024*1024)) bytes)
 
 /-- ABI status codes match mw_cert.c. Owned ByteArray references. -/
 @[export mw_lean_check_ptx]
@@ -72,52 +83,46 @@ theorem checkPtx_sound {policy cert ptx} (ok : checkPtx policy cert ptx = 0) :
 /-- Replay the bounded traversal with the same transfer predicates, retaining
     the first failed obligation. No report here can authorize execution. -/
 private def diagnose (m : PtxModule) (p : PtxPolicy) :
-    Nat → Nat → Nat → Symbols → Path → Option Loop → Except String Report
+    Nat → Nat → Nat → Symbols → Path → List Loop → Except String Report
   | 0, _, pc, _, _, _ => .error s!"PC {pc}: control-flow budget exceeded"
   | n+1, splits, pc, s, path, lp => do
     let failAt := fun msg => Except.error s!"PC {pc} ({((m.code[pc]?).map PtxInsn.render).getD "<end>" |>.trimAscii}): {msg}"
     if splits == 0 then return ← failAt "branch budget exceeded"
     let act := fetch m pc
-    let go := diagnose m p n (if let .branch .. := act then splits-1 else splits)
-    if let some l := lp.filter (·.pc == pc) then
+    let go := diagnose m p n splits
+    if let some l := lp.find? (·.pc == pc) then
       if !l.backOK p path s then
         if !l.kept s then return ← failAt "loop modifies a preserved register"
-        if let .low (.bin .add32 (.low .idx) (.num step)) := s l.counter then
-          if step == 0 || step % 4 != 0 then return ← failAt "loop stride must be a positive multiple of four"
-          if let some b := p.buffers.find? (fun b => path.contains (loopGuard b.name)) then
-            return ← failAt s!"no-wrap bound not proven: {b.name}.len + {step} must be below 2^32"
-        return ← failAt "unsupported induction step or missing loop length guard"
-      return ⟨true,none⟩
-    if let some l := suggest m pc s then
+        return ← failAt "loop stride, guard or no-wrap bound not proven"
+      return ⟨[l.id],none,0⟩
+    if let some l := suggest m pc n s then
       let .jump dest := act | return ← failAt "unsupported loop header"
-      if !(l.pc == pc && l.entryOK s) then return ← failAt "loop entry invariant failed"
-      let some r := closeLoop (← go dest l.header [] (some l)) | return ← failAt "loop has no exit schedule"
-      return r
+      if !(l.pc == pc && l.id == n && l.entryOK s) then return ← failAt "loop entry invariant failed"
+      return closeLoop n (← go dest l.header path (l :: lp))
     match act with
     | .fault => failAt "unsupported or invalid instruction"
-    | .ret => return ⟨false,some .done⟩
-    | .assign d x =>
-      let term := substTerm s x
-      if (term.spend 256).isNone then return ← failAt "symbolic expression budget exceeded"
-      go (pc+1) (put s d term) path lp
-    | .forget ds => go (pc+1) (overwrite s ds (fun _ => .top)) path lp
+    | .ret => return ⟨[],some .done,0⟩
+    | .assign d x => go (pc+1) (put s d (record n s d x)) path lp
+    | .forget ds => go (pc+1) (fresh n s ds) path lp
     | .jump dest => go dest s path lp
     | .branch d yes no =>
       if !(s d).known then return ← failAt "unknown branch predicate"
-      let a ← go yes s (s d :: path) lp
-      let b ← go no s path lp
+      let a ← diagnose m p n (splits-1) yes s (assumeTrue (s d) path) lp
+      let b ← diagnose m p n (splits-1-a.cost) no s path lp
       let some r := merge (s d) a b | return ← failAt "divergent barrier or warp synchronization"
       return r
     | .sync ds =>
-      let some r := pushSync pc (← go (pc+1) (overwrite s ds (fun _ => .top)) path lp)
+      let some r := pushSync pc (← go (pc+1) (fresh n s ds) path lp)
         | return ← failAt "synchronization inside loop"
       return r
     | .mem w sp t a ds =>
       if !memoryOK m p path sp t w (s a) then return ← failAt "memory bounds, alignment or permissions not proven"
-      go (pc+1) (overwrite s ds (fun _ => .top)) path lp
-    | .divide t d _ y =>
-      if !divOK t (substTerm s y) then return ← failAt "division guard not proven"
-      go (pc+1) (overwrite s [d] (fun _ => .top)) path lp
+      go (pc+1) (fresh n s ds) path lp
+    | .divide t d x y rem =>
+      if !divOK path t (substTerm s y) then return ← failAt "division guard not proven"
+      let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
+        else fresh n s [d]
+      go (pc+1) next path lp
 
 @[export mw_lean_explain_ptx]
 def explainPtx (policy cert ptx : ByteArray) : String := Id.run do
@@ -131,7 +136,7 @@ def explainPtx (policy cert ptx : ByteArray) : String := Id.run do
     for ins in m.code, pc in [:m.code.size] do
       if !wellFormed m ins then return s!"{loc}, PC {pc} ({ins.render.trimAscii}): invalid operands"
     return loc ++ ": entry, workgroup, ABI, declarations or code size do not satisfy PTP1"
-  match diagnose m p (m.code.size + 1) 14 0 (fun _ => .top) [] none with
+  match diagnose m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] [] with
   | .error reason => return s!"{loc}, {reason}"
   | .ok _ => return loc ++ ": incomplete synchronization schedule"
 

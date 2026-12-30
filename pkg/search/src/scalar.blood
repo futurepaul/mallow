@@ -1,0 +1,148 @@
+namespace mallow_search.Search
+
+/// Pure-Blood scalar implementation of `mallow_search.Search`.
+/// Switch between Mallow Lean-verified SIMD and pure Blood in one line:
+///   `provide { mallow_search.Search.Live }   { ... }`
+///   `provide { mallow_search.Search.Scalar } { ... }`
+pub layer Scalar: mallow_search.Search {
+    fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
+        let i: u64 = 0
+        while i < hay.len() {
+            if hay[i] == needle {
+                return i
+            }
+            i += 1
+        }
+        hay.len()
+    }
+
+    fn mw_count_byte_u8(hay: [u8], needle: u8) -> u64 {
+        let count: u64 = 0
+        let i: u64 = 0
+        while i < hay.len() {
+            if hay[i] == needle {
+                count += 1
+            }
+            i += 1
+        }
+        count
+    }
+
+    fn mw_find_literal_u8(hay: [u8], needle: [u8]) -> u64 {
+        if needle.len() == 0 {
+            return 0
+        }
+        if needle.len() > hay.len() {
+            return hay.len()
+        }
+        let first = needle[0]
+        let last_off = needle.len() - 1
+        let last = needle[last_off]
+        let limit = hay.len() - last_off
+        let i: u64 = 0
+        while i < limit {
+            if hay[i] == first && hay[i + last_off] == last {
+                let matched = true
+                let k: u64 = 1
+                while k < last_off {
+                    if hay[i + k] != needle[k] {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched {
+                    return i
+                }
+            }
+            i += 1
+        }
+        hay.len()
+    }
+
+    fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
+        if hay.len() == 0 {
+            return 0
+        }
+        if needle.len() == 0 {
+            let lines: u64 = 0
+            let i: u64 = 0
+            while i < hay.len() {
+                if hay[i] == 10 {
+                    lines += 1
+                }
+                i += 1
+            }
+            if hay[hay.len() - 1] != 10 {
+                lines += 1
+            }
+            return lines
+        }
+        if needle.len() > hay.len() {
+            return 0
+        }
+        let first = needle[0]
+        let last_off = needle.len() - 1
+        let last = needle[last_off]
+        let limit = hay.len() - last_off
+        let count: u64 = 0
+        let cur: u64 = 0
+        while cur < limit {
+            let hit = hay.len()
+            let i = cur
+            while i < limit {
+                if hay[i] == first && hay[i + last_off] == last {
+                    let matched = true
+                    let k: u64 = 1
+                    while k < last_off {
+                        if hay[i + k] != needle[k] {
+                            matched = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if matched {
+                        hit = i
+                        break
+                    }
+                }
+                i += 1
+            }
+            if hit >= hay.len() {
+                break
+            }
+            count += 1
+            let nl = hit
+            while nl < hay.len() && hay[nl] != 10 {
+                nl += 1
+            }
+            if nl >= hay.len() {
+                break
+            }
+            cur = nl + 1
+        }
+        count
+    }
+}
+
+/// Internal adapter binding `mallow_search.Search` to the Lean-verified Mallow FFI service.
+pub layer Native: mallow_search.Search needs { mallow_search.SearchRaw } {
+    fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_memchr_u8(hay, needle)
+    }
+
+    fn mw_count_byte_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_count_byte_u8(hay, needle)
+    }
+
+    fn mw_find_literal_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_find_literal_u8(hay, needle)
+    }
+
+    fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_count_matching_lines_u8(hay, needle)
+    }
+}
+
+/// One-line bundle providing the Mallow Lean-verified AVX2 implementation of `mallow_search.Search`.
+pub bundle Live = { mallow_search.SearchRaw, mallow_search.Search.Native }

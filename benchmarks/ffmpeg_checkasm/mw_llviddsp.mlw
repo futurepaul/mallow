@@ -1,0 +1,314 @@
+// benchmarks/ffmpeg_checkasm/mw_llviddsp.mlw
+// Lean-4 MachCheck-verified x86-64 (+AVX2, +BMI2, +AVX-512F, +AVX-512BW) FFmpeg Lossless Video DSP kernels.
+// 0 unsafe, 0 assumptions, 100% bounds-elided.
+
+target x86_64(+avx2, +bmi2, +avx512f, +avx512bw);
+
+// AVX2 lane-local byte Sklansky prefix-sum shuffle masks (each 128-bit lane identical).
+// Stage 1 uses vpsllw v_t, v_x, 8 (offloaded off shuffle port, zero mask load).
+rodata prefix_shuf_s2 align(32) {
+  comptime for half in range(0, 2) {
+    comptime for g in range(0, 4) {
+      emit u8(255);
+      emit u8(255);
+      emit u8(g * 4 + 1);
+      emit u8(g * 4 + 1);
+    }
+  }
+}
+
+rodata prefix_shuf_s4 align(32) {
+  comptime for half in range(0, 2) {
+    comptime for g in range(0, 2) {
+      comptime for z in range(0, 4) {
+        emit u8(255);
+      }
+      comptime for k in range(0, 4) {
+        emit u8(g * 8 + 3);
+      }
+    }
+  }
+}
+
+rodata prefix_shuf_s8 align(32) {
+  comptime for half in range(0, 2) {
+    comptime for z in range(0, 8) {
+      emit u8(255);
+    }
+    comptime for k in range(0, 8) {
+      emit u8(7);
+    }
+  }
+}
+
+rodata prefix_shuf_b15 align(32) {
+  comptime for k in range(0, 32) {
+    emit u8(15);
+  }
+}
+
+// In-place modular bytewise addition: dst[i] = (dst[i] + src[i]) & 0xff.
+// 4x unrolled 256-byte rotated fused-memory AVX-512 loop + 128B/64B steps + single masked k-reg tail.
+export proc mw_llvid_add_bytes(dst: mut slice<u8>, src: slice<u8>) {
+  if dst.len > src.len {
+    return;
+  }
+  lease i: u64 = 0;
+  lease vd0: v512;
+  lease vd1: v512;
+  lease vd2: v512;
+  lease vd3: v512;
+
+  if dst.len >= 256 {
+    lease lim256: u64 = dst.len - 256;
+    while i <= lim256 {
+      vmovdqu8 vd0, [dst.ptr + i];
+      vmovdqu8 vd1, [dst.ptr + i + 64];
+      vmovdqu8 vd2, [dst.ptr + i + 128];
+      vmovdqu8 vd3, [dst.ptr + i + 192];
+      vpaddb vd0, vd0, [src.ptr + i];
+      vpaddb vd1, vd1, [src.ptr + i + 64];
+      vpaddb vd2, vd2, [src.ptr + i + 128];
+      vpaddb vd3, vd3, [src.ptr + i + 192];
+      vmovdqu8 [dst.ptr + i], vd0;
+      vmovdqu8 [dst.ptr + i + 64], vd1;
+      vmovdqu8 [dst.ptr + i + 128], vd2;
+      vmovdqu8 [dst.ptr + i + 192], vd3;
+      i += 256;
+    }
+  }
+
+  if dst.len >= 128 {
+    lease lim128: u64 = dst.len - 128;
+    if i <= lim128 {
+      vmovdqu8 vd0, [dst.ptr + i];
+      vmovdqu8 vd1, [dst.ptr + i + 64];
+      vpaddb vd0, vd0, [src.ptr + i];
+      vpaddb vd1, vd1, [src.ptr + i + 64];
+      vmovdqu8 [dst.ptr + i], vd0;
+      vmovdqu8 [dst.ptr + i + 64], vd1;
+      i += 128;
+    }
+  }
+
+  if dst.len >= 64 {
+    lease lim64: u64 = dst.len - 64;
+    if i <= lim64 {
+      vmovdqu8 vd0, [dst.ptr + i];
+      vpaddb vd0, vd0, [src.ptr + i];
+      vmovdqu8 [dst.ptr + i], vd0;
+      i += 64;
+    }
+  }
+
+  if i < dst.len {
+    lease rem: u64 = dst.len - i;
+    if rem < 64 {
+      lease km: mask;
+      prefix_mask km, rem;
+      vmovdqu8 vd0 {km} {z}, [dst.ptr + i];
+      vmovdqu8 vd1 {km} {z}, [src.ptr + i];
+      vpaddb vd0, vd0, vd1;
+      vmovdqu8 [dst.ptr + i] {km}, vd0;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// Running modular byte prefix sum: acc = (acc + src[i]) & 0xff; dst[i] = acc.
+// Returns final acc & 0xff.
+// 2x unrolled 64-byte + 32-byte + 16-byte AVX2 rotated Sklansky prefix sum (vpsllw stage-1) + scalar tail.
+export proc mw_llvid_add_left_pred(dst: mut slice<u8>, src: slice<u8>, acc_in: u32) -> u32 {
+  lease i: u64 = 0;
+  lease acc: u32 = acc_in & 0xFF;
+
+  lease v_s2: v256;
+  lease v_s4: v256;
+  lease v_s8: v256;
+  lease v_b15: v256;
+  lease v_acc: v256;
+  lease v_x: v256;
+  lease v_t: v256;
+  lease v_hi: v256;
+  lease v_x1: v256;
+  lease v_t1: v256;
+  lease v_hi1: v256;
+
+  if dst.len <= src.len {
+    if dst.len >= 32 {
+      lease p_mask = &prefix_shuf_s2;
+      vmovdqa v_s2, [p_mask];
+      p_mask = &prefix_shuf_s4;
+      vmovdqa v_s4, [p_mask];
+      p_mask = &prefix_shuf_s8;
+      vmovdqa v_s8, [p_mask];
+      p_mask = &prefix_shuf_b15;
+      vmovdqa v_b15, [p_mask];
+
+      vmovd xmm(v_acc), acc;
+      vpbroadcastb xmm(v_acc), xmm(v_acc);
+
+      if dst.len >= 64 {
+        lease lim64: u64 = dst.len - 64;
+        while i <= lim64 {
+          vmovdqu v_x, [src.ptr + i];
+          vmovdqu v_x1, [src.ptr + i + 32];
+          vpsllw v_t, v_x, 8;
+          vpsllw v_t1, v_x1, 8;
+          vpaddb v_x, v_x, v_t;
+          vpaddb v_x1, v_x1, v_t1;
+          vpshufb v_t, v_x, v_s2;
+          vpshufb v_t1, v_x1, v_s2;
+          vpaddb v_x, v_x, v_t;
+          vpaddb v_x1, v_x1, v_t1;
+          vpshufb v_t, v_x, v_s4;
+          vpshufb v_t1, v_x1, v_s4;
+          vpaddb v_x, v_x, v_t;
+          vpaddb v_x1, v_x1, v_t1;
+          vpshufb v_t, v_x, v_s8;
+          vpshufb v_t1, v_x1, v_s8;
+          vpaddb v_x, v_x, v_t;
+          vpaddb v_x1, v_x1, v_t1;
+
+          vpshufb xmm(v_t), xmm(v_x), xmm(v_b15);
+          vextracti128 xmm(v_hi), v_x, 1;
+          vpaddb xmm(v_hi), xmm(v_hi), xmm(v_t);
+
+          vpshufb xmm(v_t1), xmm(v_x1), xmm(v_b15);
+          vextracti128 xmm(v_hi1), v_x1, 1;
+          vpaddb xmm(v_hi1), xmm(v_hi1), xmm(v_t1);
+
+          vpaddb xmm(v_x), xmm(v_x), xmm(v_acc);
+          vmovdqu [dst.ptr + i], xmm(v_x);
+
+          vpaddb xmm(v_acc), xmm(v_acc), xmm(v_hi);
+          vmovdqu [dst.ptr + i + 16], xmm(v_acc);
+          vpshufb xmm(v_acc), xmm(v_acc), xmm(v_b15);
+
+          vpaddb xmm(v_x1), xmm(v_x1), xmm(v_acc);
+          vmovdqu [dst.ptr + i + 32], xmm(v_x1);
+
+          vpaddb xmm(v_acc), xmm(v_acc), xmm(v_hi1);
+          vmovdqu [dst.ptr + i + 48], xmm(v_acc);
+          vpshufb xmm(v_acc), xmm(v_acc), xmm(v_b15);
+
+          i += 64;
+        }
+      }
+
+      lease lim32: u64 = dst.len - 32;
+      if i <= lim32 {
+        vmovdqu v_x, [src.ptr + i];
+        vpsllw v_t, v_x, 8;
+        vpaddb v_x, v_x, v_t;
+        vpshufb v_t, v_x, v_s2;
+        vpaddb v_x, v_x, v_t;
+        vpshufb v_t, v_x, v_s4;
+        vpaddb v_x, v_x, v_t;
+        vpshufb v_t, v_x, v_s8;
+        vpaddb v_x, v_x, v_t;
+
+        vpshufb xmm(v_t), xmm(v_x), xmm(v_b15);
+        vextracti128 xmm(v_hi), v_x, 1;
+        vpaddb xmm(v_hi), xmm(v_hi), xmm(v_t);
+
+        vpaddb xmm(v_x), xmm(v_x), xmm(v_acc);
+        vmovdqu [dst.ptr + i], xmm(v_x);
+
+        vpaddb xmm(v_acc), xmm(v_acc), xmm(v_hi);
+        vmovdqu [dst.ptr + i + 16], xmm(v_acc);
+        vpshufb xmm(v_acc), xmm(v_acc), xmm(v_b15);
+
+        i += 32;
+      }
+
+      lease lim16: u64 = dst.len - 16;
+      if i <= lim16 {
+        vmovdqu xmm(v_x), [src.ptr + i];
+        vpsllw xmm(v_t), xmm(v_x), 8;
+        vpaddb xmm(v_x), xmm(v_x), xmm(v_t);
+        vpshufb xmm(v_t), xmm(v_x), xmm(v_s2);
+        vpaddb xmm(v_x), xmm(v_x), xmm(v_t);
+        vpshufb xmm(v_t), xmm(v_x), xmm(v_s4);
+        vpaddb xmm(v_x), xmm(v_x), xmm(v_t);
+        vpshufb xmm(v_t), xmm(v_x), xmm(v_s8);
+        vpaddb xmm(v_x), xmm(v_x), xmm(v_t);
+        vpaddb xmm(v_acc), xmm(v_acc), xmm(v_x);
+        vmovdqu [dst.ptr + i], xmm(v_acc);
+        vpshufb xmm(v_acc), xmm(v_acc), xmm(v_b15);
+        i += 16;
+      }
+
+      vmovd acc, xmm(v_acc);
+      acc &= 0xFF;
+      vzeroupper;
+    }
+
+    while i < dst.len {
+      acc = (acc + u32(src[i])) & 0xFF;
+      dst[i] = u8(acc);
+      i += 1;
+    }
+    return acc & 0xFF;
+  }
+
+  while i < src.len {
+    acc = (acc + u32(src[i])) & 0xFF;
+    dst[i] = u8(acc);
+    i += 1;
+  }
+
+  return acc & 0xFF;
+}
+
+// Median prediction filter matching ff_llvid_add_median_pred_c:
+//   l = (mid_pred(l, top[i], (l + top[i] - lt) & 0xff) + diff[i]) & 0xff
+//   lt = top[i]; dst[i] = l
+// Returns packed (u64(l & 0xff) | (u64(lt & 0xff) << 32)).
+export proc mw_llvid_add_median_pred(
+  dst: mut slice<u8>,
+  top: slice<u8>,
+  diff: slice<u8>,
+  left_in: u32,
+  left_top_in: u32,
+) -> u64 {
+  lease l: u64 = u64(left_in & 0xFF);
+  lease lt: u64 = u64(left_top_in & 0xFF);
+  lease min_len: u64 = select(top.len < diff.len, top.len, diff.len);
+  min_len = select(dst.len < min_len, dst.len, min_len);
+  if min_len > dst.len || min_len > top.len || min_len > diff.len {
+    return 0;
+  }
+  lease i: u64 = 0;
+
+  while i < min_len {
+    lease t: u64 = u64(top[i]);
+    lease d: u64 = u64(diff[i]);
+    lease grad: u64 = (l + t - lt) & 0xFF;
+
+    lease max2: u64 = l;
+    lease min2: u64 = t;
+    if t > l {
+      max2 = t;
+      min2 = l;
+    }
+
+    lease pred: u64 = grad;
+    if pred > max2 {
+      pred = max2;
+    }
+    if pred < min2 {
+      pred = min2;
+    }
+
+    l = (pred + d) & 0xFF;
+    lt = t;
+    dst[i] = u8(l);
+    i += 1;
+  }
+
+  lease res: u64 = (l & 0xFF) | ((lt & 0xFF) << 32);
+  return res;
+}

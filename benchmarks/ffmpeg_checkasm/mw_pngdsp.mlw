@@ -1,0 +1,293 @@
+// benchmarks/ffmpeg_checkasm/mw_pngdsp.mlw
+// Lean-4 MachCheck-verified x86-64 (+AVX2, +BMI2, +AVX-512F, +AVX-512BW) FFmpeg PNG DSP kernels.
+// 0 unsafe, 0 assumptions, 100% bounds-elided.
+
+target x86_64(+avx2, +bmi2, +avx512f, +avx512bw);
+
+// Shuffle mask packing the low byte of each i16 lane (0,2,4,6,8,10,12,14) into bytes 0..7.
+rodata paeth_pack_b align(16) {
+  comptime for k in range(0, 8) {
+    emit u8(k * 2);
+  }
+  comptime for k in range(0, 8) {
+    emit u8(255);
+  }
+}
+
+// Branchless 7-cycle critical-path 16-bit SIMD Paeth prediction + residual add (mod 256).
+// Uses vpaddb on zero-extended i16 lanes to compute (x + s) & 0xFF off the critical path
+// (eliminating & 0xFF masking) and 3 parallel vpcmpgtw predicates for minimum loop-carried latency.
+component PaethStep16(
+  va,
+  vb,
+  vc,
+  vs,
+  v_pack,
+  vp,
+  vq,
+  vr,
+  va_s,
+  vb_s,
+  vc_s,
+  vgt_ab,
+  vgt_ac,
+  vgt_bc,
+  vout,
+) {
+  vpsubw xmm(vp), xmm(vb), xmm(vc);
+  vpsubw xmm(vq), xmm(va), xmm(vc);
+  vpaddw xmm(vr), xmm(vp), xmm(vq);
+  vpabsw xmm(vp), xmm(vp);
+  vpabsw xmm(vq), xmm(vq);
+  vpabsw xmm(vr), xmm(vr);
+
+  vpaddb xmm(va_s), xmm(va), xmm(vs);
+  vpaddb xmm(vb_s), xmm(vb), xmm(vs);
+  vpaddb xmm(vc_s), xmm(vc), xmm(vs);
+
+  vpcmpgtw xmm(vgt_ab), xmm(vp), xmm(vq);
+  vpcmpgtw xmm(vgt_ac), xmm(vp), xmm(vr);
+  vpcmpgtw xmm(vgt_bc), xmm(vq), xmm(vr);
+
+  vpandn xmm(vp), xmm(vgt_ab), xmm(va_s);
+  vpand xmm(vq), xmm(vgt_ab), xmm(vb_s);
+  vpandn xmm(vp), xmm(vgt_ac), xmm(vp);
+  vpandn xmm(vq), xmm(vgt_bc), xmm(vq);
+  vpand xmm(vr), xmm(vgt_ac), xmm(vc_s);
+  vpor xmm(vp), xmm(vp), xmm(vq);
+  vpand xmm(vr), xmm(vgt_bc), xmm(vr);
+  vpor xmm(va), xmm(vp), xmm(vr);
+
+  vmovdqa xmm(vc), xmm(vb);
+  vpshufb xmm(vout), xmm(va), xmm(v_pack);
+}
+
+// Modular bytewise addition: dst[i] = (src1[i] + src2[i]) & 0xff.
+// 4x unrolled 256-byte rotated fused-memory AVX-512 loop + 64B cleanup + single masked k-reg tail.
+export proc mw_png_add_bytes_l2(dst: mut slice<u8>, src1: slice<u8>, src2: slice<u8>) {
+  if dst.len > src1.len || dst.len > src2.len {
+    return;
+  }
+  lease i: u64 = 0;
+  lease va0: v512;
+  lease va1: v512;
+  lease va2: v512;
+  lease va3: v512;
+
+  if dst.len >= 256 {
+    lease lim256: u64 = dst.len - 256;
+    while i <= lim256 {
+      vmovdqu8 va0, [src1.ptr + i];
+      vmovdqu8 va1, [src1.ptr + i + 64];
+      vmovdqu8 va2, [src1.ptr + i + 128];
+      vmovdqu8 va3, [src1.ptr + i + 192];
+      vpaddb va0, va0, [src2.ptr + i];
+      vpaddb va1, va1, [src2.ptr + i + 64];
+      vpaddb va2, va2, [src2.ptr + i + 128];
+      vpaddb va3, va3, [src2.ptr + i + 192];
+      vmovdqu8 [dst.ptr + i], va0;
+      vmovdqu8 [dst.ptr + i + 64], va1;
+      vmovdqu8 [dst.ptr + i + 128], va2;
+      vmovdqu8 [dst.ptr + i + 192], va3;
+      i += 256;
+    }
+  }
+
+  if dst.len >= 64 {
+    lease lim64: u64 = dst.len - 64;
+    while i <= lim64 {
+      vmovdqu8 va0, [src1.ptr + i];
+      vpaddb va0, va0, [src2.ptr + i];
+      vmovdqu8 [dst.ptr + i], va0;
+      i += 64;
+    }
+  }
+
+  if i < dst.len {
+    lease rem: u64 = dst.len - i;
+    if rem < 64 {
+      lease km: mask;
+      prefix_mask km, rem;
+      vmovdqu8 va0 {km} {z}, [src1.ptr + i];
+      vmovdqu8 va1 {km} {z}, [src2.ptr + i];
+      vpaddb va0, va0, va1;
+      vmovdqu8 [dst.ptr + i] {km}, va0;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// Exact PNG Paeth prediction filter over non-negative slice buffers:
+//   dst_buf = dst - bpp (len >= w + bpp)
+//   top_buf = top - bpp (len >= w + bpp)
+//   src     = residual  (len >= w)
+// 16-bit VEX AVX2 SIMD Paeth for bpp=3,4,6,8 (register-carried a/c, 7-cycle critical path)
+// + exact hoisted-limit scalar tail for final pixels and arbitrary bpp.
+export proc mw_png_add_paeth_prediction(
+  dst_buf: mut slice<u8>,
+  src: slice<u8>,
+  top_buf: slice<u8>,
+  w: u64,
+  bpp: u64,
+) {
+  if w == 0 || bpp == 0 {
+    return;
+  }
+  if bpp > dst_buf.len || bpp > top_buf.len {
+    return;
+  }
+  lease lim_dst: u64 = dst_buf.len - bpp;
+  lease lim_top: u64 = top_buf.len - bpp;
+  if w > src.len || w > lim_dst || w > lim_top {
+    return;
+  }
+
+  lease i: u64 = 0;
+
+  if w >= 8 {
+    lease va: v128;
+    lease vb: v128;
+    lease vc: v128;
+    lease vs: v128;
+    lease v_pack: v128;
+    lease vp: v128;
+    lease vq: v128;
+    lease vr: v128;
+    lease va_s: v128;
+    lease vb_s: v128;
+    lease vc_s: v128;
+    lease vgt_ab: v128;
+    lease vgt_ac: v128;
+    lease vgt_bc: v128;
+
+    if bpp == 8 {
+      if dst_buf.len >= 16 && top_buf.len >= 16 {
+        if w <= dst_buf.len - 8 && w <= top_buf.len - 8 {
+          lease p_c = &paeth_pack_b;
+          vmovdqa xmm(v_pack), [p_c];
+          vmovq xmm(va), [dst_buf.ptr];
+          vpmovzxbw xmm(va), xmm(va);
+          vmovq xmm(vc), [top_buf.ptr];
+          vpmovzxbw xmm(vc), xmm(vc);
+
+          lease lim8: u64 = w - 8;
+          while i <= lim8 {
+            vmovq xmm(vb), [top_buf.ptr + i + 8];
+            vpmovzxbw xmm(vb), xmm(vb);
+            vmovq xmm(vs), [src.ptr + i];
+            vpmovzxbw xmm(vs), xmm(vs);
+            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            vmovq [dst_buf.ptr + i + 8], xmm(vp);
+            i += 8;
+          }
+        }
+      }
+    } else if bpp == 6 {
+      if dst_buf.len >= 14 && top_buf.len >= 14 {
+        if w <= dst_buf.len - 6 && w <= top_buf.len - 6 {
+          lease p_c = &paeth_pack_b;
+          vmovdqa xmm(v_pack), [p_c];
+          vmovq xmm(va), [dst_buf.ptr];
+          vpmovzxbw xmm(va), xmm(va);
+          vmovq xmm(vc), [top_buf.ptr];
+          vpmovzxbw xmm(vc), xmm(vc);
+
+          lease lim6: u64 = w - 8;
+          while i <= lim6 {
+            vmovq xmm(vb), [top_buf.ptr + i + 6];
+            vpmovzxbw xmm(vb), xmm(vb);
+            vmovq xmm(vs), [src.ptr + i];
+            vpmovzxbw xmm(vs), xmm(vs);
+            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            vmovq [dst_buf.ptr + i + 6], xmm(vp);
+            i += 6;
+          }
+        }
+      }
+    } else if bpp == 4 {
+      if dst_buf.len >= 12 && top_buf.len >= 12 {
+        if w <= dst_buf.len - 4 && w <= top_buf.len - 4 {
+          lease p_c = &paeth_pack_b;
+          vmovdqa xmm(v_pack), [p_c];
+          vmovd xmm(va), [dst_buf.ptr];
+          vpmovzxbw xmm(va), xmm(va);
+          vmovd xmm(vc), [top_buf.ptr];
+          vpmovzxbw xmm(vc), xmm(vc);
+
+          lease lim4: u64 = w - 4;
+          while i <= lim4 {
+            vmovd xmm(vb), [top_buf.ptr + i + 4];
+            vpmovzxbw xmm(vb), xmm(vb);
+            vmovd xmm(vs), [src.ptr + i];
+            vpmovzxbw xmm(vs), xmm(vs);
+            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            vmovd [dst_buf.ptr + i + 4], xmm(vp);
+            i += 4;
+          }
+        }
+      }
+    } else if bpp == 3 {
+      if dst_buf.len >= 11 && top_buf.len >= 11 {
+        if w <= dst_buf.len - 3 && w <= top_buf.len - 3 {
+          lease p_c = &paeth_pack_b;
+          vmovdqa xmm(v_pack), [p_c];
+          vmovd xmm(va), [dst_buf.ptr];
+          vpmovzxbw xmm(va), xmm(va);
+          vmovd xmm(vc), [top_buf.ptr];
+          vpmovzxbw xmm(vc), xmm(vc);
+
+          lease lim3: u64 = w - 4;
+          while i <= lim3 {
+            vmovd xmm(vb), [top_buf.ptr + i + 3];
+            vpmovzxbw xmm(vb), xmm(vb);
+            vmovd xmm(vs), [src.ptr + i];
+            vpmovzxbw xmm(vs), xmm(vs);
+            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            vmovd [dst_buf.ptr + i + 3], xmm(vp);
+            i += 3;
+          }
+        }
+      }
+    }
+  }
+
+  while i < w {
+    lease idx: u64 = i + bpp;
+    lease a: i64 = i64(dst_buf[i]);
+    lease b: i64 = i64(top_buf[idx]);
+    lease c: i64 = i64(top_buf[i]);
+
+    lease p: i64 = b - c;
+    lease q: i64 = a - c;
+    lease r: i64 = p + q;
+
+    lease pa: i64 = p;
+    if pa < 0 {
+      pa = -pa;
+    }
+    lease pb: i64 = q;
+    if pb < 0 {
+      pb = -pb;
+    }
+    lease pc: i64 = r;
+    if pc < 0 {
+      pc = -pc;
+    }
+
+    lease pred: i64 = c;
+    if pa <= pb {
+      if pa <= pc {
+        pred = a;
+      }
+    } else if pb <= pc {
+      pred = b;
+    }
+
+    lease s: i64 = i64(src[i]);
+    dst_buf[idx] = u8((pred + s) & 0xFF);
+    i += 1;
+  }
+  return;
+}

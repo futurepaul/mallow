@@ -1,0 +1,92 @@
+namespace mgrep
+
+test "parse_args handles flags, combined flags, and double-dash" {
+    match parse_args(["-c", "-n", "--scalar", "needle", "a.txt", "b.txt"]) {
+        .Ok(o) => {
+            assert o.count_only
+            assert o.line_numbers
+            assert o.scalar
+            assert o.pattern == "needle"
+            assert o.targets.len() == 2
+        }
+        _ => assert false
+    }
+
+    match parse_args(["--", "-flaglike", "file.txt"]) {
+        .Ok(o) => {
+            assert !o.count_only
+            assert !o.line_numbers
+            assert !o.scalar
+            assert o.pattern == "-flaglike"
+            assert o.targets.len() == 1
+        }
+        _ => assert false
+    }
+
+    assert parse_args(["--help"]) is .Help
+    assert parse_args(["only_pattern"]) is .Err(_)
+}
+
+test "Live (Mallow AVX2) and Scalar (pure Blood) produce identical line output and counts" {
+    let sample = "alpha beta gamma\nfoo bar foo\nno match here\nfinal foo without newline"
+    let pat = "foo"
+
+    let fmt = LineFormat { show_filename: true, show_line_numbers: true }
+    let live_out = std.bytes.Bytes.new()
+    let live_n = provide { mallow_search.Search.Live } {
+        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut live_out).0
+    }
+    let live_cnt = provide { mallow_search.Search.Live } {
+        count_matching_lines(sample, pat)
+    }
+
+    let scalar_out = std.bytes.Bytes.new()
+    let scalar_n = provide { mallow_search.Search.Scalar } {
+        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut scalar_out).0
+    }
+    let scalar_cnt = provide { mallow_search.Search.Scalar } {
+        count_matching_lines(sample, pat)
+    }
+
+    assert live_n == 2
+    assert live_cnt == 2
+    assert live_n == scalar_n
+    assert live_cnt == scalar_cnt
+    assert live_out.to_str()? == scalar_out.to_str()?
+    assert live_out.to_str()? == "sample.txt:2:foo bar foo\nsample.txt:4:final foo without newline\n"
+}
+
+test "Empty pattern and long multi-block haystack agree across Live and Scalar" {
+    let sb = std.bytes.Bytes.new()
+    for i in 0..20 {
+        sb.push_str("line_")
+        sb.push_u64(i)
+        sb.push_str("_0123456789abcdef0123456789abcdef")
+        if i == 7 || i == 19 {
+            sb.push_str("_MALLOW_HIT_")
+        }
+        sb.push_byte(10u8)
+    }
+
+    let fmt = LineFormat { show_filename: false, show_line_numbers: true }
+    let live_out = std.bytes.Bytes.new()
+    let live_n = provide { mallow_search.Search.Live } {
+        search_lines_chunk(sb, "_MALLOW_HIT_", "big.txt", fmt, 1, mut live_out).0
+    }
+    let scalar_out = std.bytes.Bytes.new()
+    let scalar_n = provide { mallow_search.Search.Scalar } {
+        search_lines_chunk(sb, "_MALLOW_HIT_", "big.txt", fmt, 1, mut scalar_out).0
+    }
+    assert live_n == 2
+    assert live_n == scalar_n
+    assert live_out.to_str()? == scalar_out.to_str()?
+
+    let live_empty = provide { mallow_search.Search.Live } {
+        count_matching_lines(sb, "")
+    }
+    let scalar_empty = provide { mallow_search.Search.Scalar } {
+        count_matching_lines(sb, "")
+    }
+    assert live_empty == 20
+    assert live_empty == scalar_empty
+}

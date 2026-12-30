@@ -1,0 +1,1204 @@
+target x86_64, arm64, wasm32;
+
+const Q16_ONE = 65536;
+
+const Q16_HALF = 32768;
+
+const Q16_MAX_COORD = 4194304;
+
+const Q16_MAX_T = 4194304;
+
+const Q16_EPS = 768;
+
+const Q16_MUL_CLAMP = 268435456;
+
+const BVH_NONE = 4294967295;
+
+const BVH_CAP = 32;
+
+const STACK_CAP = 32;
+
+const MAX_BVH_LEAVES = 16;
+
+const MAX_SCENE_SPHERES = 64;
+
+const MAX_DIM = 4096;
+
+const FLOOR_Y = -65536;
+
+const CAM_BASE_Y = 55706;
+
+const CAM_BASE_Z = -275251;
+
+const SUN_X = 36093;
+
+const SUN_Y = 47249;
+
+const SUN_Z = -27562;
+
+layout Sphere {
+  cx: i32,
+  cy: i32,
+  cz: i32,
+  radius: i32,
+  color_r: u32,
+  color_g: u32,
+  color_b: u32,
+  refl: u32,
+}
+
+layout BvhNode {
+  bx: i32,
+  by: i32,
+  bz: i32,
+  br: i32,
+  left: index<u32 in BvhNode>,
+  right: index<u32 in BvhNode>,
+  sphere_idx: index<u32 in Sphere>,
+  is_leaf: u32,
+}
+
+law rt_layouts_abi {
+  sizeof(Sphere) == 32 && offsetof(Sphere, radius) == 12 && offsetof(Sphere, color_r) == 16 && offsetof(Sphere, refl) == 28 && is_pow2(sizeof(Sphere)) && sizeof(BvhNode) == 32 && offsetof(BvhNode, left) == 16 && offsetof(BvhNode, right) == 20 && offsetof(BvhNode, sphere_idx) == 24 && offsetof(BvhNode, is_leaf) == 28 && is_pow2(sizeof(BvhNode))
+}
+
+rodata rt_sin256_biased: [u16; 256] = [32768, 33170, 33572, 33973, 34374, 34774, 35172, 35569, 35964, 36358, 36749, 37138, 37524, 37907, 38288, 38665, 39038, 39407, 39773, 40134, 40491, 40844, 41191, 41533, 41870, 42202, 42528, 42848, 43162, 43470, 43771, 44065, 44353, 44634, 44908, 45174, 45433, 45684, 45928, 46163, 46391, 46610, 46821, 47024, 47217, 47403, 47579, 47746, 47905, 48054, 48194, 48325, 48447, 48559, 48661, 48754, 48837, 48911, 48975, 49029, 49073, 49108, 49132, 49147, 49152, 49147, 49132, 49108, 49073, 49029, 48975, 48911, 48837, 48754, 48661, 48559, 48447, 48325, 48194, 48054, 47905, 47746, 47579, 47403, 47217, 47024, 46821, 46610, 46391, 46163, 45928, 45684, 45433, 45174, 44908, 44634, 44353, 44065, 43771, 43470, 43162, 42848, 42528, 42202, 41870, 41533, 41191, 40844, 40491, 40134, 39773, 39407, 39038, 38665, 38288, 37907, 37524, 37138, 36749, 36358, 35964, 35569, 35172, 34774, 34374, 33973, 33572, 33170, 32768, 32366, 31964, 31563, 31162, 30762, 30364, 29967, 29572, 29178, 28787, 28398, 28012, 27629, 27248, 26871, 26498, 26129, 25763, 25402, 25045, 24692, 24345, 24003, 23666, 23334, 23008, 22688, 22374, 22066, 21765, 21471, 21183, 20902, 20628, 20362, 20103, 19852, 19608, 19373, 19145, 18926, 18715, 18512, 18319, 18133, 17957, 17790, 17631, 17482, 17342, 17211, 17089, 16977, 16875, 16782, 16699, 16625, 16561, 16507, 16463, 16428, 16404, 16389, 16384, 16389, 16404, 16428, 16463, 16507, 16561, 16625, 16699, 16782, 16875, 16977, 17089, 17211, 17342, 17482, 17631, 17790, 17957, 18133, 18319, 18512, 18715, 18926, 19145, 19373, 19608, 19852, 20103, 20362, 20628, 20902, 21183, 21471, 21765, 22066, 22374, 22688, 23008, 23334, 23666, 24003, 24345, 24692, 25045, 25402, 25763, 26129, 26498, 26871, 27248, 27629, 28012, 28398, 28787, 29178, 29572, 29967, 30364, 30762, 31162, 31563, 31964, 32366];
+
+global rt_bvh_pool: [BvhNode; 32];
+
+global rt_frame_cfg: [i64; 8];
+
+global rt_ray_io: [i64; 8];
+
+proc rt_sx32(v: i32) -> i64 {
+  lease u: u64 = u64(u32(v)) & 4294967295;
+  if u >= 2147483648 {
+    lease mag: u64 = 4294967296 - u;
+    return 0 - i64(mag);
+  }
+  return i64(u);
+}
+
+proc rt_clamp_coord(v: i64) -> i64 {
+  if v < -4194304 {
+    return -4194304;
+  }
+  if v > 4194304 {
+    return 4194304;
+  }
+  return v;
+}
+
+proc rt_clamp_byte(v: i64) -> u64 {
+  if v < 0 {
+    return 0;
+  }
+  if v > 255 {
+    return 255;
+  }
+  return u64(v);
+}
+
+export proc rt_isqrt_u64(x: u64) -> u64 {
+  lease rem: u64 = x;
+  lease res: u64 = 0;
+  lease bit: u64 = 4611686018427387904;
+  for step in 0..32 {
+    lease trial: u64 = res + bit;
+    res >>= 1;
+    if rem >= trial {
+      rem -= trial;
+      res += bit;
+    }
+    bit >>= 2;
+  }
+  return res;
+}
+
+// Fast Q16 multiply for internal ray math where |a|, |b| <= 2^28 (|a*b| <= 2^56 < 2^62).
+// Pure unsigned right-shift guarantees bit-exact parity across x86_64, arm64, and wasm32.
+proc rt_qmul_fast(a: i64, b: i64) -> i64 {
+  lease p: i64 = a * b;
+  if p < 0 {
+    return 0 - i64(u64(0 - p) >> 16);
+  }
+  return i64(u64(p) >> 16);
+}
+
+// Fast 24-step exact integer sqrt for values < 2^48 (used on clamped Q32 squared distances).
+proc rt_isqrt_u48(x: u64) -> u64 {
+  lease rem: u64 = x;
+  lease res: u64 = 0;
+  lease bit: u64 = 70368744177664;
+  for step in 0..24 {
+    lease trial: u64 = res + bit;
+    res >>= 1;
+    if rem >= trial {
+      rem -= trial;
+      res += bit;
+    }
+    bit >>= 2;
+  }
+  return res;
+}
+
+export proc rt_qmul(a: i64, b: i64) -> i64 {
+  lease neg: u32 = 0;
+  lease ua: u64 = 0;
+  lease ub: u64 = 0;
+  if a < 0 {
+    neg ^= 1;
+    if a < -268435456 {
+      ua = 268435456;
+    } else {
+      ua = u64(0 - a);
+    }
+  } else {
+    if a > 268435456 {
+      ua = 268435456;
+    } else {
+      ua = u64(a);
+    }
+  }
+  if b < 0 {
+    neg ^= 1;
+    if b < -268435456 {
+      ub = 268435456;
+    } else {
+      ub = u64(0 - b);
+    }
+  } else {
+    if b > 268435456 {
+      ub = 268435456;
+    } else {
+      ub = u64(b);
+    }
+  }
+  lease prod: u64 = (ua * ub) >> 16;
+  if neg != 0 {
+    return 0 - i64(prod);
+  }
+  return i64(prod);
+}
+
+export proc rt_qdiv(num: i64, den: i64) -> i64 {
+  if den == 0 {
+    return 0;
+  }
+  lease neg: u32 = 0;
+  lease un: u64 = 0;
+  lease ud: u64 = 0;
+  if num < 0 {
+    neg ^= 1;
+    if num < -268435456 {
+      un = 268435456;
+    } else {
+      un = u64(0 - num);
+    }
+  } else {
+    if num > 268435456 {
+      un = 268435456;
+    } else {
+      un = u64(num);
+    }
+  }
+  if den < 0 {
+    neg ^= 1;
+    if den < -268435456 {
+      ud = 268435456;
+    } else {
+      ud = u64(0 - den);
+    }
+  } else {
+    if den > 268435456 {
+      ud = 268435456;
+    } else {
+      ud = u64(den);
+    }
+  }
+  if ud >= 1 {
+    lease q: u64 = (un << 16) / ud;
+    if q > 268435456 {
+      q = 268435456;
+    }
+    if neg != 0 {
+      return 0 - i64(q);
+    }
+    return i64(q);
+  }
+  return 0;
+}
+
+proc rt_sin_q16(angle: u32) -> i64 {
+  lease idx: u32 = angle & 255;
+  lease raw: u16 = rt_sin256_biased[idx];
+  lease centered: i64 = i64(u64(raw)) - 32768;
+  return centered * 4;
+}
+
+proc rt_cos_q16(angle: u32) -> i64 {
+  lease idx: u32 = (angle + 64) & 255;
+  lease raw: u16 = rt_sin256_biased[idx];
+  lease centered: i64 = i64(u64(raw)) - 32768;
+  return centered * 4;
+}
+
+proc rt_vec_len_q16(x: i64, y: i64, z: i64) -> u64 {
+  lease ux: u64 = 0;
+  lease uy: u64 = 0;
+  lease uz: u64 = 0;
+  if x < 0 {
+    if x < -16777216 {
+      ux = 16777216;
+    } else {
+      ux = u64(0 - x);
+    }
+  } else {
+    if x > 16777216 {
+      ux = 16777216;
+    } else {
+      ux = u64(x);
+    }
+  }
+  if y < 0 {
+    if y < -16777216 {
+      uy = 16777216;
+    } else {
+      uy = u64(0 - y);
+    }
+  } else {
+    if y > 16777216 {
+      uy = 16777216;
+    } else {
+      uy = u64(y);
+    }
+  }
+  if z < 0 {
+    if z < -16777216 {
+      uz = 16777216;
+    } else {
+      uz = u64(0 - z);
+    }
+  } else {
+    if z > 16777216 {
+      uz = 16777216;
+    } else {
+      uz = u64(z);
+    }
+  }
+  lease sq: u64 = (ux * ux) + (uy * uy) + (uz * uz);
+  if sq < 281474976710656 {
+    return rt_isqrt_u48(sq);
+  }
+  return rt_isqrt_u64(sq);
+}
+
+proc rt_inv_len_q16(x: i64, y: i64, z: i64) -> i64 {
+  lease len_q16: u64 = rt_vec_len_q16(x, y, z);
+  if len_q16 >= 1 {
+    lease inv: u64 = 4294967296 / len_q16;
+    if inv > 268435456 {
+      inv = 268435456;
+    }
+    return i64(inv);
+  }
+  return Q16_ONE;
+}
+
+proc rt_solve_sphere_t(b: i64, c: i64) -> i64 {
+  lease bb: i64 = rt_qmul_fast(b, b);
+  lease disc: i64 = bb - c;
+  if disc < 0 {
+    return -1;
+  }
+  lease udisc: u64 = u64(disc);
+  lease root: i64 = 0;
+  if udisc < 4294967296 {
+    root = i64(rt_isqrt_u48(udisc << 16));
+  } else {
+    if udisc > 281474976710655 {
+      udisc = 281474976710655;
+    }
+    root = i64(rt_isqrt_u64(udisc << 16));
+  }
+  lease t0: i64 = (0 - b) - root;
+  if t0 > Q16_EPS {
+    return t0;
+  }
+  return -1;
+}
+
+proc rt_hits_bsphere(b: i64, c: i64, best_t: i64) -> u32 {
+  if c <= 0 {
+    return 1;
+  }
+  if b >= 0 {
+    return 0;
+  }
+  lease bb: i64 = rt_qmul_fast(b, b);
+  if bb < c {
+    return 0;
+  }
+  lease neg_b: i64 = 0 - b;
+  if neg_b <= best_t {
+    return 1;
+  }
+  lease d: i64 = neg_b - best_t;
+  if rt_qmul_fast(d, d) < bb - c {
+    return 1;
+  }
+  return 0;
+}
+
+proc rt_pack_rgba(r: i64, g: i64, b: i64) -> u32 {
+  lease rb: u64 = rt_clamp_byte(r);
+  lease gb: u64 = rt_clamp_byte(g);
+  lease bb: u64 = rt_clamp_byte(b);
+  lease packed: u64 = rb | (gb << 8) | (bb << 16) | 4278190080;
+  return u32(packed);
+}
+
+proc rt_sky_color(dx: i64, dy: i64, dz: i64) -> u32 {
+  lease t: i64 = dy;
+  if t < 0 {
+    t = 0;
+  }
+  if t > Q16_ONE {
+    t = Q16_ONE;
+  }
+  lease inv_t: i64 = Q16_ONE - t;
+  // Blend warm sunset horizon (238, 212, 188) toward deep azure zenith (22, 62, 148)
+  lease r: i64 = (238 * inv_t) + (22 * t);
+  lease g: i64 = (212 * inv_t) + (62 * t);
+  lease b: i64 = (188 * inv_t) + (148 * t);
+  r = i64(u64(r) >> 16);
+  g = i64(u64(g) >> 16);
+  b = i64(u64(b) >> 16);
+
+  // Subtle solar disc & halo around directional sun vector
+  lease sdot: i64 = rt_qmul_fast(dx, SUN_X) + rt_qmul_fast(dy, SUN_Y) + rt_qmul_fast(dz, SUN_Z);
+  if sdot > 60000 {
+    lease glow: i64 = rt_qmul_fast(sdot, sdot);
+    glow = rt_qmul_fast(glow, glow);
+    glow = rt_qmul_fast(glow, glow);
+    glow = rt_qmul_fast(glow, glow);
+    lease add_r: i64 = i64((u64(glow) * 240) >> 16);
+    lease add_g: i64 = i64((u64(glow) * 210) >> 16);
+    lease add_b: i64 = i64((u64(glow) * 140) >> 16);
+    r += add_r;
+    g += add_g;
+    b += add_b;
+    if sdot > 65050 {
+      r += 160;
+      g += 150;
+      b += 120;
+    }
+  }
+  return rt_pack_rgba(r, g, b);
+}
+
+proc rt_floor_checker_rgb(hx: i64, hz: i64, t_dist: i64) -> u32 {
+  lease bx: i64 = hx + 67108864;
+  lease bz: i64 = hz + 67108864;
+  if bx < 0 {
+    bx = 0;
+  }
+  if bz < 0 {
+    bz = 0;
+  }
+  lease tx: u64 = (u64(bx) >> 16) & 1;
+  lease tz: u64 = (u64(bz) >> 16) & 1;
+  lease chk: u64 = tx ^ tz;
+  lease r: i64 = 232;
+  lease g: i64 = 224;
+  lease b: i64 = 208;
+  if chk != 0 {
+    r = 34;
+    g = 44;
+    b = 64;
+  }
+  // Gentle horizon fog blend so far checkerboard tiles fade smoothly
+  lease fog: u64 = 0;
+  if t_dist > 131072 {
+    lease d_off: u64 = u64(t_dist - 131072);
+    fog = (d_off * 240) >> 21;
+    if fog > 235 {
+      fog = 235;
+    }
+  }
+  lease inv_f: u64 = 256 - fog;
+  lease fr: u64 = ((u64(r) * inv_f) + (216 * fog)) >> 8;
+  lease fg: u64 = ((u64(g) * inv_f) + (200 * fog)) >> 8;
+  lease fb: u64 = ((u64(b) * inv_f) + (186 * fog)) >> 8;
+  return rt_pack_rgba(i64(fr), i64(fg), i64(fb));
+}
+
+export proc rt_init_demo_scene(spheres: mut pool<Sphere>, tick: u32) {
+  if spheres.len == 0 {
+    return;
+  }
+  lease a0: u32 = tick & 255;
+  lease a1: u32 = (tick + 85) & 255;
+  lease a2: u32 = (tick + 170) & 255;
+  lease bob0: i64 = rt_qmul(rt_sin_q16((tick * 2) & 255), 5243);
+  lease bob1: i64 = rt_qmul(rt_sin_q16((tick * 3) & 255), 6554);
+  lease bob2: i64 = rt_qmul(rt_cos_q16((tick * 2) & 255), 6554);
+  lease bob3: i64 = rt_qmul(rt_sin_q16(((tick + 40) * 2) & 255), 6554);
+
+  // Sphere 0: Large central chrome metallic hero sphere
+  lease s0: index<u32 in Sphere> = index<Sphere>(0);
+  if u64(s0) < spheres.len {
+    spheres[s0].cx = 0;
+    spheres[s0].cy = i32(14418 + bob0);
+    spheres[s0].cz = 0;
+    spheres[s0].radius = 75366;
+    spheres[s0].color_r = 216;
+    spheres[s0].color_g = 230;
+    spheres[s0].color_b = 248;
+    spheres[s0].refl = 212;
+  }
+
+  // Sphere 1: Orbiting ruby crimson glossy sphere
+  lease s1: index<u32 in Sphere> = index<Sphere>(1);
+  if u64(s1) < spheres.len {
+    spheres[s1].cx = i32(rt_qmul(140902, rt_cos_q16(a0)));
+    spheres[s1].cy = i32(-17039 + bob1);
+    spheres[s1].cz = i32(rt_qmul(140902, rt_sin_q16(a0)));
+    spheres[s1].radius = 45875;
+    spheres[s1].color_r = 240;
+    spheres[s1].color_g = 56;
+    spheres[s1].color_b = 72;
+    spheres[s1].refl = 104;
+  }
+
+  // Sphere 2: Orbiting emerald teal glossy sphere
+  lease s2: index<u32 in Sphere> = index<Sphere>(2);
+  if u64(s2) < spheres.len {
+    spheres[s2].cx = i32(rt_qmul(140902, rt_cos_q16(a1)));
+    spheres[s2].cy = i32(-17039 + bob2);
+    spheres[s2].cz = i32(rt_qmul(140902, rt_sin_q16(a1)));
+    spheres[s2].radius = 45875;
+    spheres[s2].color_r = 40;
+    spheres[s2].color_g = 220;
+    spheres[s2].color_b = 156;
+    spheres[s2].refl = 104;
+  }
+
+  // Sphere 3: Orbiting warm gold metallic sphere
+  lease s3: index<u32 in Sphere> = index<Sphere>(3);
+  if u64(s3) < spheres.len {
+    spheres[s3].cx = i32(rt_qmul(140902, rt_cos_q16(a2)));
+    spheres[s3].cy = i32(-17039 + bob3);
+    spheres[s3].cz = i32(rt_qmul(140902, rt_sin_q16(a2)));
+    spheres[s3].radius = 45875;
+    spheres[s3].color_r = 250;
+    spheres[s3].color_g = 194;
+    spheres[s3].color_b = 54;
+    spheres[s3].refl = 156;
+  }
+
+  // Additional orbiting satellites if caller provides > 4 spheres
+  lease lim: u64 = spheres.len;
+  if lim > MAX_SCENE_SPHERES {
+    lim = MAX_SCENE_SPHERES;
+  }
+  for i in 4..lim {
+    lease si: index<u32 in Sphere> = index<Sphere>(u32(i));
+    if u64(si) < spheres.len {
+      lease ang: u32 = ((tick * 2) + (u32(i) * 43)) & 255;
+      spheres[si].cx = i32(rt_qmul(176947, rt_cos_q16(ang)));
+      spheres[si].cy = i32(65536 + rt_qmul(26214, rt_sin_q16((ang * 2) & 255)));
+      spheres[si].cz = i32(rt_qmul(176947, rt_sin_q16(ang)));
+      spheres[si].radius = 24904;
+      spheres[si].color_r = 128;
+      spheres[si].color_g = 148;
+      spheres[si].color_b = 248;
+      spheres[si].refl = 132;
+    }
+  }
+  return;
+}
+
+// Build a bottom-up bounding-sphere BVH inside a dynamic `mut pool<BvhNode>`.
+// Returns the root node index (or `BVH_NONE` if empty).
+export proc rt_build_bvh(spheres: pool<Sphere>, bvh: mut pool<BvhNode>) -> u32 {
+  if spheres.len == 0 {
+    return BVH_NONE;
+  }
+  if bvh.len == 0 {
+    return BVH_NONE;
+  }
+  lease n: u64 = spheres.len;
+  if n > MAX_BVH_LEAVES {
+    n = MAX_BVH_LEAVES;
+  }
+  if n > bvh.len {
+    n = bvh.len;
+  }
+  lease none_bvh: index<u32 in BvhNode> = index<BvhNode>(BVH_NONE);
+  lease none_sph: index<u32 in Sphere> = index<Sphere>(BVH_NONE);
+  for i in 0..n {
+    lease si: index<u32 in Sphere> = index<Sphere>(u32(i));
+    lease bi: index<u32 in BvhNode> = index<BvhNode>(u32(i));
+    if u64(si) < spheres.len {
+      lease raw_r: i32 = spheres[si].radius;
+      lease raw_cx: i32 = spheres[si].cx;
+      lease raw_cy: i32 = spheres[si].cy;
+      lease raw_cz: i32 = spheres[si].cz;
+      lease r_raw: i64 = rt_sx32(raw_r);
+      if r_raw < 0 {
+        r_raw = 0;
+      }
+      if r_raw > Q16_MAX_COORD {
+        r_raw = Q16_MAX_COORD;
+      }
+      lease out_bx: i32 = i32(rt_clamp_coord(rt_sx32(raw_cx)));
+      lease out_by: i32 = i32(rt_clamp_coord(rt_sx32(raw_cy)));
+      lease out_bz: i32 = i32(rt_clamp_coord(rt_sx32(raw_cz)));
+      lease out_br: i32 = i32(r_raw);
+      if bi < bvh.len {
+        bvh[bi].bx = out_bx;
+        bvh[bi].by = out_by;
+        bvh[bi].bz = out_bz;
+        bvh[bi].br = out_br;
+        bvh[bi].left = none_bvh;
+        bvh[bi].right = none_bvh;
+        bvh[bi].sphere_idx = si;
+        bvh[bi].is_leaf = 1;
+      }
+    }
+  }
+  lease q_head: u32 = 0;
+  lease q_tail: u32 = u32(n);
+  for step in 0..MAX_BVH_LEAVES {
+    if q_head + 1 >= q_tail {
+      break;
+    }
+    lease li: index<u32 in BvhNode> = index<BvhNode>(q_head);
+    lease ri: index<u32 in BvhNode> = index<BvhNode>(q_head + 1);
+    lease pi: index<u32 in BvhNode> = index<BvhNode>(q_tail);
+    if li >= bvh.len {
+      break;
+    }
+    if ri >= bvh.len {
+      break;
+    }
+    if pi >= bvh.len {
+      break;
+    }
+    lease raw_ax: i32 = bvh[li].bx;
+    lease raw_ay: i32 = bvh[li].by;
+    lease raw_az: i32 = bvh[li].bz;
+    lease raw_ar: i32 = bvh[li].br;
+    lease raw_bx: i32 = bvh[ri].bx;
+    lease raw_by: i32 = bvh[ri].by;
+    lease raw_bz: i32 = bvh[ri].bz;
+    lease raw_br: i32 = bvh[ri].br;
+    lease ax: i64 = rt_sx32(raw_ax);
+    lease ay: i64 = rt_sx32(raw_ay);
+    lease az: i64 = rt_sx32(raw_az);
+    lease ar: i64 = rt_sx32(raw_ar);
+    lease bx: i64 = rt_sx32(raw_bx);
+    lease by: i64 = rt_sx32(raw_by);
+    lease bz: i64 = rt_sx32(raw_bz);
+    lease br: i64 = rt_sx32(raw_br);
+    lease mx: i64 = rt_qmul(ax + bx, Q16_HALF);
+    lease my: i64 = rt_qmul(ay + by, Q16_HALF);
+    lease mz: i64 = rt_qmul(az + bz, Q16_HALF);
+    lease dist: u64 = rt_vec_len_q16(ax - bx, ay - by, az - bz);
+    lease max_r: i64 = ar;
+    if br > max_r {
+      max_r = br;
+    }
+    lease mr: i64 = i64(dist >> 1) + max_r + 1024;
+    if mr > Q16_MAX_COORD {
+      mr = Q16_MAX_COORD;
+    }
+    lease out_mx: i32 = i32(rt_clamp_coord(mx));
+    lease out_my: i32 = i32(rt_clamp_coord(my));
+    lease out_mz: i32 = i32(rt_clamp_coord(mz));
+    lease out_mr: i32 = i32(mr);
+    if pi < bvh.len {
+      bvh[pi].bx = out_mx;
+      bvh[pi].by = out_my;
+      bvh[pi].bz = out_mz;
+      bvh[pi].br = out_mr;
+      bvh[pi].left = li;
+      bvh[pi].right = ri;
+      bvh[pi].sphere_idx = none_sph;
+      bvh[pi].is_leaf = 0;
+    }
+    q_head += 2;
+    q_tail += 1;
+  }
+  if q_tail == 0 {
+    return BVH_NONE;
+  }
+  return q_tail - 1;
+}
+
+// Stackless iterative traversal over dynamic `pool<BvhNode>` + `pool<Sphere>` using `slot stack: [u32; 32]`.
+// Returns the count of reachable valid sphere leaves (zero recursion, E0359 cross-pool safe!).
+export proc rt_bvh_count_leaves(
+  bvh: pool<BvhNode>,
+  spheres: pool<Sphere>,
+  root: index<u32 in BvhNode>,
+) -> u32 {
+  slot stack: [u32; 32];
+  lease sp: u32 = 0;
+  lease leaves: u32 = 0;
+  if u64(root) < bvh.len {
+    if sp < STACK_CAP {
+      stack[sp] = u32(root);
+      sp += 1;
+    }
+  }
+  for step in 0..64 {
+    if sp == 0 {
+      break;
+    }
+    sp -= 1;
+    if sp < STACK_CAP {
+      lease nid_u: u32 = stack[sp];
+      lease ni: index<u32 in BvhNode> = index<BvhNode>(nid_u);
+      if u64(ni) < bvh.len {
+        if bvh[ni].is_leaf != 0 {
+          lease si: index<u32 in Sphere> = bvh[ni].sphere_idx;
+          if u64(si) < spheres.len {
+            leaves += 1;
+          }
+        } else {
+          lease lc: index<u32 in BvhNode> = bvh[ni].left;
+          lease rc: index<u32 in BvhNode> = bvh[ni].right;
+          if u64(lc) < bvh.len {
+            if sp < STACK_CAP {
+              stack[sp] = u32(lc);
+              sp += 1;
+            }
+          }
+          if u64(rc) < bvh.len {
+            if sp < STACK_CAP {
+              stack[sp] = u32(rc);
+              sp += 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  return leaves;
+}
+
+// Build internal frame BVH inside static pool `rt_bvh_pool: [BvhNode; 32]`.
+proc rt_build_frame_bvh(spheres: pool<Sphere>) -> u32 {
+  if spheres.len == 0 {
+    return BVH_NONE;
+  }
+  lease n: u64 = spheres.len;
+  if n > MAX_BVH_LEAVES {
+    n = MAX_BVH_LEAVES;
+  }
+  lease none_bvh: index<u32 in BvhNode> = index<BvhNode>(BVH_NONE);
+  lease none_sph: index<u32 in Sphere> = index<Sphere>(BVH_NONE);
+  for i in 0..n {
+    lease si: index<u32 in Sphere> = index<Sphere>(u32(i));
+    lease bi_u: u32 = u32(i);
+    if u64(si) < spheres.len {
+      lease raw_r: i32 = spheres[si].radius;
+      lease raw_cx: i32 = spheres[si].cx;
+      lease raw_cy: i32 = spheres[si].cy;
+      lease raw_cz: i32 = spheres[si].cz;
+      lease r_raw: i64 = rt_sx32(raw_r);
+      if r_raw < 0 {
+        r_raw = 0;
+      }
+      if r_raw > Q16_MAX_COORD {
+        r_raw = Q16_MAX_COORD;
+      }
+      lease out_bx: i32 = i32(rt_clamp_coord(rt_sx32(raw_cx)));
+      lease out_by: i32 = i32(rt_clamp_coord(rt_sx32(raw_cy)));
+      lease out_bz: i32 = i32(rt_clamp_coord(rt_sx32(raw_cz)));
+      lease out_br: i32 = i32(r_raw);
+      if bi_u < BVH_CAP {
+        lease bi: index<u32 in BvhNode> = index<BvhNode>(bi_u);
+        rt_bvh_pool[bi].bx = out_bx;
+        rt_bvh_pool[bi].by = out_by;
+        rt_bvh_pool[bi].bz = out_bz;
+        rt_bvh_pool[bi].br = out_br;
+        rt_bvh_pool[bi].left = none_bvh;
+        rt_bvh_pool[bi].right = none_bvh;
+        rt_bvh_pool[bi].sphere_idx = si;
+        rt_bvh_pool[bi].is_leaf = 1;
+      }
+    }
+  }
+  lease q_head: u32 = 0;
+  lease q_tail: u32 = u32(n);
+  for step in 0..MAX_BVH_LEAVES {
+    if q_head + 1 >= q_tail {
+      break;
+    }
+    if q_tail >= BVH_CAP {
+      break;
+    }
+    lease q_next: u32 = q_head + 1;
+    if q_head >= BVH_CAP {
+      break;
+    }
+    if q_next >= BVH_CAP {
+      break;
+    }
+    lease li: index<u32 in BvhNode> = index<BvhNode>(q_head);
+    lease ri: index<u32 in BvhNode> = index<BvhNode>(q_next);
+    lease raw_ax: i32 = rt_bvh_pool[li].bx;
+    lease raw_ay: i32 = rt_bvh_pool[li].by;
+    lease raw_az: i32 = rt_bvh_pool[li].bz;
+    lease raw_ar: i32 = rt_bvh_pool[li].br;
+    lease raw_bx: i32 = rt_bvh_pool[ri].bx;
+    lease raw_by: i32 = rt_bvh_pool[ri].by;
+    lease raw_bz: i32 = rt_bvh_pool[ri].bz;
+    lease raw_br: i32 = rt_bvh_pool[ri].br;
+    lease ax: i64 = rt_sx32(raw_ax);
+    lease ay: i64 = rt_sx32(raw_ay);
+    lease az: i64 = rt_sx32(raw_az);
+    lease ar: i64 = rt_sx32(raw_ar);
+    lease bx: i64 = rt_sx32(raw_bx);
+    lease by: i64 = rt_sx32(raw_by);
+    lease bz: i64 = rt_sx32(raw_bz);
+    lease br: i64 = rt_sx32(raw_br);
+    lease mx: i64 = rt_qmul(ax + bx, Q16_HALF);
+    lease my: i64 = rt_qmul(ay + by, Q16_HALF);
+    lease mz: i64 = rt_qmul(az + bz, Q16_HALF);
+    lease dist: u64 = rt_vec_len_q16(ax - bx, ay - by, az - bz);
+    lease max_r: i64 = ar;
+    if br > max_r {
+      max_r = br;
+    }
+    lease mr: i64 = i64(dist >> 1) + max_r + 1024;
+    if mr > Q16_MAX_COORD {
+      mr = Q16_MAX_COORD;
+    }
+    lease out_mx: i32 = i32(rt_clamp_coord(mx));
+    lease out_my: i32 = i32(rt_clamp_coord(my));
+    lease out_mz: i32 = i32(rt_clamp_coord(mz));
+    lease out_mr: i32 = i32(mr);
+    if q_tail < BVH_CAP {
+      lease pi: index<u32 in BvhNode> = index<BvhNode>(q_tail);
+      rt_bvh_pool[pi].bx = out_mx;
+      rt_bvh_pool[pi].by = out_my;
+      rt_bvh_pool[pi].bz = out_mz;
+      rt_bvh_pool[pi].br = out_mr;
+      rt_bvh_pool[pi].left = li;
+      rt_bvh_pool[pi].right = ri;
+      rt_bvh_pool[pi].sphere_idx = none_sph;
+      rt_bvh_pool[pi].is_leaf = 0;
+    }
+    q_head += 2;
+    q_tail += 1;
+  }
+  if q_tail == 0 {
+    return BVH_NONE;
+  }
+  return q_tail - 1;
+}
+
+// Stackless BVH ray trace reading ray `(ox, oy, oz, dx, dy, dz)` from `rt_ray_io[0..5]`
+// and writing `(best_t, best_sphere_idx)` into `rt_ray_io[6..7]`.
+// When `shadow_only != 0`, early-exits as soon as ANY occluder is found!
+proc rt_bvh_intersect_ray(spheres: pool<Sphere>, root_u: u32, shadow_only: u64) -> u32 {
+  slot stack: [u32; 32];
+  lease ox: i64 = rt_ray_io[0];
+  lease oy: i64 = rt_ray_io[1];
+  lease oz: i64 = rt_ray_io[2];
+  lease dx: i64 = rt_ray_io[3];
+  lease dy: i64 = rt_ray_io[4];
+  lease dz: i64 = rt_ray_io[5];
+  lease best_t: i64 = Q16_MAX_T;
+  lease best_idx: u32 = BVH_NONE;
+  lease sp: u32 = 0;
+
+  if root_u < BVH_CAP {
+    if sp < STACK_CAP {
+      stack[sp] = root_u;
+      sp += 1;
+    }
+  }
+
+  for bstep in 0..64 {
+    if sp == 0 {
+      break;
+    }
+    sp -= 1;
+    if sp < STACK_CAP {
+      lease nid_u: u32 = stack[sp];
+      if nid_u < BVH_CAP {
+        lease ni: index<u32 in BvhNode> = index<BvhNode>(nid_u);
+        lease bx: i64 = rt_sx32(rt_bvh_pool[ni].bx);
+        lease by: i64 = rt_sx32(rt_bvh_pool[ni].by);
+        lease bz: i64 = rt_sx32(rt_bvh_pool[ni].bz);
+        lease br: i64 = rt_sx32(rt_bvh_pool[ni].br);
+        if br > 0 {
+          lease ocx: i64 = ox - bx;
+          lease ocy: i64 = oy - by;
+          lease ocz: i64 = oz - bz;
+          lease b_dot: i64 = rt_qmul_fast(ocx, dx) + rt_qmul_fast(ocy, dy) + rt_qmul_fast(ocz, dz);
+          lease c_val: i64 = rt_qmul_fast(ocx, ocx) + rt_qmul_fast(ocy, ocy) + rt_qmul_fast(ocz, ocz) - rt_qmul_fast(br, br);
+          if rt_bvh_pool[ni].is_leaf != 0 {
+            lease t_hit: i64 = rt_solve_sphere_t(b_dot, c_val);
+            if t_hit > 0 {
+              if t_hit < best_t {
+                best_t = t_hit;
+                best_idx = u32(rt_bvh_pool[ni].sphere_idx);
+                if shadow_only != 0 {
+                  rt_ray_io[6] = best_t;
+                  rt_ray_io[7] = i64(u64(best_idx));
+                  return 1;
+                }
+              }
+            }
+          } else {
+            if rt_hits_bsphere(b_dot, c_val, best_t) != 0 {
+              lease lc: index<u32 in BvhNode> = rt_bvh_pool[ni].left;
+              lease rc: index<u32 in BvhNode> = rt_bvh_pool[ni].right;
+              if u32(lc) < BVH_CAP {
+                if sp < STACK_CAP {
+                  stack[sp] = u32(lc);
+                  sp += 1;
+                }
+              }
+              if u32(rc) < BVH_CAP {
+                if sp < STACK_CAP {
+                  stack[sp] = u32(rc);
+                  sp += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Handle any extra tail spheres beyond the 16-leaf BVH cleanly
+  if spheres.len > MAX_BVH_LEAVES {
+    lease tail_lim: u64 = spheres.len;
+    if tail_lim > MAX_SCENE_SPHERES {
+      tail_lim = MAX_SCENE_SPHERES;
+    }
+    for i in MAX_BVH_LEAVES..tail_lim {
+      lease si: index<u32 in Sphere> = index<Sphere>(u32(i));
+      if u64(si) < spheres.len {
+        lease sr: i64 = rt_sx32(spheres[si].radius);
+        if sr > 0 {
+          if sr > Q16_MAX_COORD {
+            sr = Q16_MAX_COORD;
+          }
+          lease scx: i64 = rt_clamp_coord(rt_sx32(spheres[si].cx));
+          lease scy: i64 = rt_clamp_coord(rt_sx32(spheres[si].cy));
+          lease scz: i64 = rt_clamp_coord(rt_sx32(spheres[si].cz));
+          lease ocx2: i64 = ox - scx;
+          lease ocy2: i64 = oy - scy;
+          lease ocz2: i64 = oz - scz;
+          lease b2: i64 = rt_qmul_fast(ocx2, dx) + rt_qmul_fast(ocy2, dy) + rt_qmul_fast(ocz2, dz);
+          lease c2: i64 = rt_qmul_fast(ocx2, ocx2) + rt_qmul_fast(ocy2, ocy2) + rt_qmul_fast(ocz2, ocz2) - rt_qmul_fast(sr, sr);
+          lease th2: i64 = rt_solve_sphere_t(b2, c2);
+          if th2 > 0 {
+            if th2 < best_t {
+              best_t = th2;
+              best_idx = u32(i);
+              if shadow_only != 0 {
+                rt_ray_io[6] = best_t;
+                rt_ray_io[7] = i64(u64(best_idx));
+                return 1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  rt_ray_io[6] = best_t;
+  rt_ray_io[7] = i64(u64(best_idx));
+  if best_idx != BVH_NONE {
+    return 1;
+  }
+  return 0;
+}
+
+proc rt_trace_pixel(spheres: pool<Sphere>, px: u32, py: u32) -> u32 {
+  lease width_i: i64 = rt_frame_cfg[0];
+  lease height_i: i64 = rt_frame_cfg[1];
+  lease half_step: i64 = rt_frame_cfg[2];
+  lease ox: i64 = rt_frame_cfg[3];
+  lease oy: i64 = rt_frame_cfg[4];
+  lease oz: i64 = rt_frame_cfg[5];
+  lease root_u: u32 = u32(u64(rt_frame_cfg[6]));
+
+  // Aspect-corrected primary ray direction with slight downward pitch
+  lease rx: i64 = ((i64(u64(px)) * 2) + 1 - width_i) * half_step;
+  lease ry: i64 = ((height_i - 1) - (i64(u64(py)) * 2)) * half_step - 9175;
+  lease rz: i64 = 104858;
+  lease inv_l: i64 = rt_inv_len_q16(rx, ry, rz);
+  lease dx: i64 = rt_qmul_fast(rx, inv_l);
+  lease dy: i64 = rt_qmul_fast(ry, inv_l);
+  lease dz: i64 = rt_qmul_fast(rz, inv_l);
+
+  lease acc_r: u64 = 0;
+  lease acc_g: u64 = 0;
+  lease acc_b: u64 = 0;
+  lease weight: u64 = 256;
+
+  // Iterative 2-bounce reflection loop (zero recursion!)
+  for bounce in 0..2 {
+    if weight == 0 {
+      break;
+    }
+    rt_ray_io[0] = ox;
+    rt_ray_io[1] = oy;
+    rt_ray_io[2] = oz;
+    rt_ray_io[3] = dx;
+    rt_ray_io[4] = dy;
+    rt_ray_io[5] = dz;
+    lease hit_sph: u32 = rt_bvh_intersect_ray(spheres, root_u, 0);
+    lease best_t: i64 = rt_ray_io[6];
+    lease hit_idx: u32 = u32(u64(rt_ray_io[7]));
+    lease hit_kind: u32 = 0;
+    if hit_sph != 0 {
+      hit_kind = 1;
+    }
+
+    // Infinite checkerboard floor plane intersection at y = FLOOR_Y (-1.0)
+    if dy < -128 {
+      if oy > FLOOR_Y {
+        lease t_fl: i64 = rt_qdiv(oy - FLOOR_Y, 0 - dy);
+        if t_fl > Q16_EPS {
+          if t_fl < best_t {
+            if t_fl < 2621440 {
+              best_t = t_fl;
+              hit_kind = 2;
+            }
+          }
+        }
+      }
+    }
+
+    if hit_kind == 0 {
+      lease sky_p: u32 = rt_sky_color(dx, dy, dz);
+      lease sr: u64 = u64(sky_p & 255);
+      lease sg: u64 = u64((sky_p >> 8) & 255);
+      lease sb: u64 = u64((sky_p >> 16) & 255);
+      acc_r += (sr * weight) >> 8;
+      acc_g += (sg * weight) >> 8;
+      acc_b += (sb * weight) >> 8;
+      break;
+    }
+
+    // Compute hit point P = O + best_t * D
+    lease hx: i64 = ox + rt_qmul_fast(best_t, dx);
+    lease hy: i64 = oy + rt_qmul_fast(best_t, dy);
+    lease hz: i64 = oz + rt_qmul_fast(best_t, dz);
+
+    lease nx: i64 = 0;
+    lease ny: i64 = Q16_ONE;
+    lease nz: i64 = 0;
+    lease alb_r: u64 = 200;
+    lease alb_g: u64 = 200;
+    lease alb_b: u64 = 200;
+    lease refl: u64 = 0;
+
+    if hit_kind == 1 {
+      lease si: index<u32 in Sphere> = index<Sphere>(hit_idx);
+      if u64(si) < spheres.len {
+        lease scx: i64 = rt_clamp_coord(rt_sx32(spheres[si].cx));
+        lease scy: i64 = rt_clamp_coord(rt_sx32(spheres[si].cy));
+        lease scz: i64 = rt_clamp_coord(rt_sx32(spheres[si].cz));
+        lease gx: i64 = hx - scx;
+        lease gy: i64 = hy - scy;
+        lease gz: i64 = hz - scz;
+        lease inv_n: i64 = rt_inv_len_q16(gx, gy, gz);
+        nx = rt_qmul_fast(gx, inv_n);
+        ny = rt_qmul_fast(gy, inv_n);
+        nz = rt_qmul_fast(gz, inv_n);
+        alb_r = u64(spheres[si].color_r) & 255;
+        alb_g = u64(spheres[si].color_g) & 255;
+        alb_b = u64(spheres[si].color_b) & 255;
+        refl = u64(spheres[si].refl) & 255;
+      }
+    } else {
+      hy = FLOOR_Y;
+      lease fl_p: u32 = rt_floor_checker_rgb(hx, hz, best_t);
+      alb_r = u64(fl_p & 255);
+      alb_g = u64((fl_p >> 8) & 255);
+      alb_b = u64((fl_p >> 16) & 255);
+      refl = 76;
+    }
+
+    // Shadow ray test toward directional sun via BVH (primary surface bounce)
+    lease sh_ox: i64 = hx + rt_qmul_fast(nx, 1536);
+    lease sh_oy: i64 = hy + rt_qmul_fast(ny, 1536);
+    lease sh_oz: i64 = hz + rt_qmul_fast(nz, 1536);
+    lease in_shadow: u32 = 0;
+    if bounce == 0 {
+      rt_ray_io[0] = sh_ox;
+      rt_ray_io[1] = sh_oy;
+      rt_ray_io[2] = sh_oz;
+      rt_ray_io[3] = SUN_X;
+      rt_ray_io[4] = SUN_Y;
+      rt_ray_io[5] = SUN_Z;
+      in_shadow = rt_bvh_intersect_ray(spheres, root_u, 1);
+    }
+
+    // Hemisphere sky/ground ambient lighting (gives soft blue-tinted shadows!)
+    lease hemi: i64 = rt_qmul_fast(ny + Q16_ONE, Q16_HALF);
+    if hemi < 0 {
+      hemi = 0;
+    }
+    if hemi > Q16_ONE {
+      hemi = Q16_ONE;
+    }
+    lease amb_r: u64 = 24 + ((u64(hemi) * 40) >> 16);
+    lease amb_g: u64 = 28 + ((u64(hemi) * 48) >> 16);
+    lease amb_b: u64 = 36 + ((u64(hemi) * 68) >> 16);
+
+    lease lit_r: u64 = (alb_r * amb_r) >> 8;
+    lease lit_g: u64 = (alb_g * amb_g) >> 8;
+    lease lit_b: u64 = (alb_b * amb_b) >> 8;
+
+    if in_shadow == 0 {
+      lease ndotl: i64 = rt_qmul_fast(nx, SUN_X) + rt_qmul_fast(ny, SUN_Y) + rt_qmul_fast(nz, SUN_Z);
+      if ndotl > 0 {
+        lease diff_q8: u64 = (u64(ndotl) * 235) >> 16;
+        lit_r += (alb_r * diff_q8) >> 8;
+        lit_g += (alb_g * diff_q8) >> 8;
+        lit_b += (alb_b * diff_q8) >> 8;
+
+        // Blinn-Phong specular highlight on spheres
+        if hit_kind == 1 {
+          lease hvx: i64 = SUN_X - dx;
+          lease hvy: i64 = SUN_Y - dy;
+          lease hvz: i64 = SUN_Z - dz;
+          lease inv_h: i64 = rt_inv_len_q16(hvx, hvy, hvz);
+          lease hnx: i64 = rt_qmul_fast(hvx, inv_h);
+          lease hny: i64 = rt_qmul_fast(hvy, inv_h);
+          lease hnz: i64 = rt_qmul_fast(hvz, inv_h);
+          lease ndoth: i64 = rt_qmul_fast(nx, hnx) + rt_qmul_fast(ny, hny) + rt_qmul_fast(nz, hnz);
+          if ndoth > 0 {
+            lease s2: i64 = rt_qmul_fast(ndoth, ndoth);
+            lease s4: i64 = rt_qmul_fast(s2, s2);
+            lease s8: i64 = rt_qmul_fast(s4, s4);
+            lease s16: i64 = rt_qmul_fast(s8, s8);
+            lease spec_v: u64 = (u64(s16) * 245) >> 16;
+            lit_r += spec_v;
+            lit_g += spec_v;
+            lit_b += (spec_v * 235) >> 8;
+          }
+        }
+      }
+    }
+
+    if lit_r > 255 {
+      lit_r = 255;
+    }
+    if lit_g > 255 {
+      lit_g = 255;
+    }
+    if lit_b > 255 {
+      lit_b = 255;
+    }
+
+    // Blend local shaded surface color vs reflected ray energy
+    lease local_w: u64 = weight;
+    if bounce == 0 {
+      if refl > 0 {
+        local_w = (weight * (256 - refl)) >> 8;
+      }
+    }
+    acc_r += (lit_r * local_w) >> 8;
+    acc_g += (lit_g * local_w) >> 8;
+    acc_b += (lit_b * local_w) >> 8;
+
+    if bounce == 0 {
+      if refl > 0 {
+        lease dn: i64 = rt_qmul_fast(dx, nx) + rt_qmul_fast(dy, ny) + rt_qmul_fast(dz, nz);
+        lease two_dn: i64 = dn * 2;
+        dx -= rt_qmul_fast(two_dn, nx);
+        dy -= rt_qmul_fast(two_dn, ny);
+        dz -= rt_qmul_fast(two_dn, nz);
+        ox = sh_ox;
+        oy = sh_oy;
+        oz = sh_oz;
+        weight = (weight * refl) >> 8;
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+
+  return rt_pack_rgba(i64(acc_r), i64(acc_g), i64(acc_b));
+}
+
+export proc rt_render_frame(
+  spheres: pool<Sphere>,
+  fb: mut slice<u32>,
+  width: u32,
+  height: u32,
+  cam_x: i32,
+  cam_z: i32,
+) -> u64 {
+  if width == 0 {
+    return 0;
+  }
+  if height == 0 {
+    return 0;
+  }
+  if fb.len == 0 {
+    return 0;
+  }
+  lease w: u64 = u64(width);
+  lease h: u64 = u64(height);
+  if w > MAX_DIM {
+    w = MAX_DIM;
+  }
+  if h > MAX_DIM {
+    h = MAX_DIM;
+  }
+  lease half_step: u64 = 0;
+  if h >= 1 {
+    half_step = 65536 / h;
+    if half_step == 0 {
+      half_step = 1;
+    }
+  }
+  lease cx_i64: i64 = rt_clamp_coord(rt_sx32(cam_x));
+  lease cz_i64: i64 = rt_clamp_coord(rt_sx32(cam_z));
+  lease root_u: u32 = rt_build_frame_bvh(spheres);
+
+  rt_frame_cfg[0] = i64(w);
+  rt_frame_cfg[1] = i64(h);
+  rt_frame_cfg[2] = i64(half_step);
+  rt_frame_cfg[3] = cx_i64;
+  rt_frame_cfg[4] = CAM_BASE_Y;
+  rt_frame_cfg[5] = CAM_BASE_Z + cz_i64;
+  rt_frame_cfg[6] = i64(u64(root_u));
+  rt_frame_cfg[7] = 0;
+
+  lease pix: u64 = 0;
+  for py in 0..h {
+    if pix >= fb.len {
+      break;
+    }
+    for px in 0..w {
+      if pix < fb.len {
+        lease rgba: u32 = rt_trace_pixel(spheres, u32(px), u32(py));
+        fb[pix] = rgba;
+        pix += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  return pix;
+}

@@ -1,0 +1,44 @@
+namespace mallow_search
+
+priv fn run_all_queries(hay: [u8], needle: [u8], byte: u8) -> (u64, u64, u64, u64) needs { Search } {
+    (
+        Search.mw_memchr_u8(hay, byte),
+        Search.mw_count_byte_u8(hay, byte),
+        Search.mw_find_literal_u8(hay, needle),
+        Search.mw_count_matching_lines_u8(hay, needle),
+    )
+}
+
+test "Live (Mallow AVX2) and Scalar (pure Blood) agree on edge cases and multi-block buffers" {
+    let cases: Vec<(str, str, u8)> = [
+        ("", "", 10u8),
+        ("", "a", 97u8),
+        ("a", "", 97u8),
+        ("a", "a", 97u8),
+        ("a", "ab", 97u8),
+        ("hello\nworld\n", "world", 10u8),
+        ("foofoo\nbar\nfoo", "foo", 10u8),
+        ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaneedle\nsecond needle needle\nthird", "needle", 10u8),
+        ("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!", "!", 33u8),
+        ("fn main() -> u8 {\n    provide { mallow_search.Search.Live } {\n        0\n    }\n}\n", "mallow_search.Search", 10u8),
+    ]
+    for tc in cases {
+        let hay = std.bytes.of_str(tc.0)
+        let ned = std.bytes.of_str(tc.1)
+        let b = tc.2
+        let live = provide { Search.Live } {
+            run_all_queries(hay, ned, b)
+        }
+        let scalar = provide { Search.Scalar } {
+            run_all_queries(hay, ned, b)
+        }
+        assert live == scalar
+    }
+}
+
+test "ABI fingerprints match non-zero generated hashes" {
+    assert mw_abi_fingerprint_mw_memchr_u8() == 0x13f1be92dfda9463
+    assert mw_abi_fingerprint_mw_count_byte_u8() == 0x4348ef054c753e4c
+    assert mw_abi_fingerprint_mw_find_literal_u8() == 0xfe21fb179faa7e4a
+    assert mw_abi_fingerprint_mw_count_matching_lines_u8() == 0x13c986072e5cb0fb
+}

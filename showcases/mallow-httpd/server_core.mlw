@@ -1,0 +1,1424 @@
+target x86_64(+avx2, +bmi2);
+
+const HTTP_METHOD_INVALID = 0;
+
+const HTTP_METHOD_GET = 1;
+
+const HTTP_METHOD_PUT = 2;
+
+const HTTP_METHOD_DELETE = 3;
+
+const HTTP_ROUTE_INVALID = 0;
+
+const HTTP_ROUTE_RAYTRACER_HTML = 1;
+
+const HTTP_ROUTE_RAYTRACER_WASM = 2;
+
+const HTTP_ROUTE_KV_GET = 3;
+
+const HTTP_ROUTE_KV_PUT = 4;
+
+const HTTP_ROUTE_RAYTRACER_WGPU_HTML = 5;
+
+const HTTP_ROUTE_RAYTRACER_WGPU_WGSL = 6;
+
+const HTTP_ROUTE_NOT_FOUND = 7;
+
+const HTTP_ROUTE_INDEX = 8;
+
+const HTTP_ROUTE_KV_DELETE = 9;
+
+const HTTP_PARSE_OK = 0;
+
+const HTTP_PARSE_INCOMPLETE = 1;
+
+const HTTP_STATUS_OK = 200;
+
+const HTTP_STATUS_CREATED = 201;
+
+const HTTP_STATUS_BAD_REQUEST = 400;
+
+const HTTP_STATUS_NOT_FOUND = 404;
+
+const HTTP_STATUS_TOO_LARGE = 413;
+
+const HTTP_CTYPE_HTML = 0;
+
+const HTTP_CTYPE_WASM = 1;
+
+const HTTP_CTYPE_TEXT = 2;
+
+const HTTP_CTYPE_JSON = 3;
+
+const HTTP_MAX_HEADERS = 64;
+
+const HTTP_MAX_KEY_BYTES = 256;
+
+const HTTP_MAX_BODY_BYTES = 1048576;
+
+const HTTP_MAX_U31 = 2147483647;
+
+const LEN_RAY_HTML = 15;
+
+const LEN_RAY_WASM = 15;
+
+const LEN_RAY_WGPU_HTML = 22;
+
+const LEN_RAY_WGPU_WGSL = 22;
+
+const LEN_API_KV = 8;
+
+const LEN_KV = 4;
+
+const LEN_VER = 8;
+
+const LEN_HDR_CLEN = 14;
+
+const LEN_HDR_CTYPE = 12;
+
+const LEN_HDR_TE = 17;
+
+const LEN_CT_VAL_HTML = 9;
+
+const LEN_CT_VAL_WASM = 16;
+
+const LEN_CT_VAL_JSON = 16;
+
+const LEN_ST_200 = 17;
+
+const LEN_ST_201 = 22;
+
+const LEN_ST_400 = 26;
+
+const LEN_ST_404 = 24;
+
+const LEN_ST_413 = 32;
+
+const LEN_CT_HTML = 40;
+
+const LEN_CT_WASM = 32;
+
+const LEN_CT_TEXT = 41;
+
+const LEN_CT_JSON = 32;
+
+const LEN_CT_BIN = 40;
+
+const LEN_CL_PFX = 35;
+
+const LEN_CRLF2 = 4;
+
+const LEN_BODY_201 = 21;
+
+const LEN_BODY_400 = 24;
+
+const LEN_BODY_404 = 22;
+
+const LEN_BODY_413 = 30;
+
+rodata http_lower_lut align(16) {
+  comptime for c in 0..256 {
+    comptime if c >= 'A' && c <= 'Z' {
+      emit u8(c + 32);
+    } else {
+      emit u8(c);
+    }
+  }
+}
+
+rodata http_tchar_lut align(16) {
+  comptime for c in 0..256 {
+    comptime if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~' {
+      emit u8(1);
+    } else {
+      emit u8(0);
+    }
+  }
+}
+
+rodata http_keychar_lut align(16) {
+  comptime for c in 0..256 {
+    comptime if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '.' {
+      emit u8(1);
+    } else {
+      emit u8(0);
+    }
+  }
+}
+
+rodata http_lit_ray_html: bytes = "/raytracer.html";
+
+rodata http_lit_ray_wasm: bytes = "/raytracer.wasm";
+
+rodata http_lit_ray_wgpu_html: bytes = "/raytracer_webgpu.html";
+
+rodata http_lit_ray_wgpu_wgsl: bytes = "/raytracer_webgpu.wgsl";
+
+rodata http_lit_api_kv: bytes = "/api/kv/";
+
+rodata http_lit_kv: bytes = "/kv/";
+
+rodata http_lit_ver_11: bytes = "HTTP/1.1";
+
+rodata http_lit_ver_10: bytes = "HTTP/1.0";
+
+rodata http_lit_hdr_clen: bytes = "content-length";
+
+rodata http_lit_hdr_ctype: bytes = "content-type";
+
+rodata http_lit_hdr_te: bytes = "transfer-encoding";
+
+rodata http_lit_ct_val_html: bytes = "text/html";
+
+rodata http_lit_ct_val_wasm: bytes = "application/wasm";
+
+rodata http_lit_ct_val_json: bytes = "application/json";
+
+rodata http_st_200: bytes = "HTTP/1.1 200 OK\r\n";
+
+rodata http_st_201: bytes = "HTTP/1.1 201 Created\r\n";
+
+rodata http_st_400: bytes = "HTTP/1.1 400 Bad Request\r\n";
+
+rodata http_st_404: bytes = "HTTP/1.1 404 Not Found\r\n";
+
+rodata http_st_413: bytes = "HTTP/1.1 413 Payload Too Large\r\n";
+
+rodata http_ct_html: bytes = "Content-Type: text/html; charset=utf-8\r\n";
+
+rodata http_ct_wasm: bytes = "Content-Type: application/wasm\r\n";
+
+rodata http_ct_text: bytes = "Content-Type: text/plain; charset=utf-8\r\n";
+
+rodata http_ct_json: bytes = "Content-Type: application/json\r\n";
+
+rodata http_ct_bin: bytes = "Content-Type: application/octet-stream\r\n";
+
+rodata http_cl_pfx: bytes = "Connection: close\r\nContent-Length: ";
+
+rodata http_crlf2: bytes = "\r\n\r\n";
+
+rodata http_body_201: bytes = "{\"status\":\"created\"}\n";
+
+rodata http_body_400: bytes = "{\"error\":\"bad request\"}\n";
+
+rodata http_body_404: bytes = "{\"error\":\"not found\"}\n";
+
+rodata http_body_413: bytes = "{\"error\":\"payload too large\"}\n";
+
+layout KvEntry align(32) {
+  hash: u64,
+  key_off: u32,
+  key_len: u32,
+  val_off: u32,
+  val_len: u32,
+  ctype: u8,
+  occupied: u8,
+  _pad: [u8; 6],
+}
+
+layout KvHit {
+  val_off: u32,
+  val_len: u32,
+  ctype: u8,
+  _pad: [u8; 7],
+}
+
+layout HttpReq align(64) {
+  method: u32,
+  route: u32,
+  status: u32,
+  header_end: u32,
+  path_off: u32,
+  path_len: u32,
+  key_off: u32,
+  key_len: u32,
+  body_off: u32,
+  body_len: u32,
+  content_length: u64,
+  has_content_length: u32,
+  ctype: u32,
+  _pad0: u32,
+  _pad1: u32,
+}
+
+law server_core_abi {
+  sizeof(HttpReq) == 64 && alignof(HttpReq) == 64 && offsetof(HttpReq, method) == 0 && offsetof(HttpReq, route) == 4 && offsetof(HttpReq, status) == 8 && offsetof(HttpReq, header_end) == 12 && offsetof(HttpReq, path_off) == 16 && offsetof(HttpReq, path_len) == 20 && offsetof(HttpReq, key_off) == 24 && offsetof(HttpReq, key_len) == 28 && offsetof(HttpReq, body_off) == 32 && offsetof(HttpReq, body_len) == 36 && offsetof(HttpReq, content_length) == 40 && offsetof(HttpReq, has_content_length) == 48 && offsetof(HttpReq, ctype) == 52 && sizeof(KvEntry) == 32 && sizeof(KvHit) == 16
+}
+
+proc http_find_crlf(rx: slice<u8>, start: u64) -> i64 {
+  lease i: u64 = start;
+  while i < rx.len {
+    lease b: u8 = rx[i];
+    if b == 0 {
+      return -2;
+    }
+    if b == 10 {
+      return -2;
+    }
+    if b == 13 {
+      lease next_i: u64 = i + 1;
+      if next_i >= rx.len {
+        return -1;
+      }
+      if rx[next_i] != 10 {
+        return -2;
+      }
+      return i64(i);
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+proc http_eq_ray_html(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len != LEN_RAY_HTML {
+    return 0;
+  }
+  for i in 0..LEN_RAY_HTML {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    if rx[p] != http_lit_ray_html[i] {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_eq_ray_wasm(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len != LEN_RAY_WASM {
+    return 0;
+  }
+  for i in 0..LEN_RAY_WASM {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    if rx[p] != http_lit_ray_wasm[i] {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_eq_ray_wgpu_html(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len != LEN_RAY_WGPU_HTML {
+    return 0;
+  }
+  for i in 0..LEN_RAY_WGPU_HTML {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    if rx[p] != http_lit_ray_wgpu_html[i] {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_eq_ray_wgpu_wgsl(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len != LEN_RAY_WGPU_WGSL {
+    return 0;
+  }
+  for i in 0..LEN_RAY_WGPU_WGSL {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    if rx[p] != http_lit_ray_wgpu_wgsl[i] {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_has_api_kv_pfx(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len < LEN_API_KV {
+    return 0;
+  }
+  for i in 0..LEN_API_KV {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    if rx[p] != http_lit_api_kv[i] {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_has_kv_pfx(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len < LEN_KV {
+    return 0;
+  }
+  for i in 0..LEN_KV {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    if rx[p] != http_lit_kv[i] {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_kv_prefix_len(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if http_has_api_kv_pfx(rx, off, len) != 0 {
+    return LEN_API_KV;
+  }
+  if http_has_kv_pfx(rx, off, len) != 0 {
+    return LEN_KV;
+  }
+  return 0;
+}
+
+proc http_check_version(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len != LEN_VER {
+    return 0;
+  }
+  lease ok11: u64 = 1;
+  for i in 0..LEN_VER {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    if rx[p] != http_lit_ver_11[i] {
+      ok11 = 0;
+      break;
+    }
+  }
+  if ok11 != 0 {
+    return 1;
+  }
+  for j in 0..LEN_VER {
+    lease q: u64 = off + j;
+    if q >= rx.len {
+      return 0;
+    }
+    if rx[q] != http_lit_ver_10[j] {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_match_hdr_name_ci(rx: slice<u8>, off: u64, len: u64) -> u32 {
+  if len == LEN_HDR_CLEN {
+    lease ok_cl: u64 = 1;
+    for i in 0..LEN_HDR_CLEN {
+      lease p: u64 = off + i;
+      if p >= rx.len {
+        return 0;
+      }
+      lease b: u8 = rx[p];
+      if http_lower_lut[b] != http_lit_hdr_clen[i] {
+        ok_cl = 0;
+        break;
+      }
+    }
+    if ok_cl != 0 {
+      return 1;
+    }
+  } else if len == LEN_HDR_CTYPE {
+    lease ok_ct: u64 = 1;
+    for j in 0..LEN_HDR_CTYPE {
+      lease q: u64 = off + j;
+      if q >= rx.len {
+        return 0;
+      }
+      lease b2: u8 = rx[q];
+      if http_lower_lut[b2] != http_lit_hdr_ctype[j] {
+        ok_ct = 0;
+        break;
+      }
+    }
+    if ok_ct != 0 {
+      return 2;
+    }
+  } else if len == LEN_HDR_TE {
+    lease ok_te: u64 = 1;
+    for k in 0..LEN_HDR_TE {
+      lease r: u64 = off + k;
+      if r >= rx.len {
+        return 0;
+      }
+      lease b3: u8 = rx[r];
+      if http_lower_lut[b3] != http_lit_hdr_te[k] {
+        ok_te = 0;
+        break;
+      }
+    }
+    if ok_te != 0 {
+      return 3;
+    }
+  }
+  return 0;
+}
+
+proc http_parse_cl_val(rx: slice<u8>, start: u64, end_off: u64) -> i64 {
+  lease lo: u64 = start;
+  lease hi: u64 = end_off;
+  while lo < hi {
+    if lo >= rx.len {
+      return -1;
+    }
+    lease c: u8 = rx[lo];
+    if c == 32 {
+      lo += 1;
+    } else if c == 9 {
+      lo += 1;
+    } else {
+      break;
+    }
+  }
+  while hi > lo {
+    lease prev: u64 = hi - 1;
+    if prev >= rx.len {
+      return -1;
+    }
+    lease c2: u8 = rx[prev];
+    if c2 == 32 {
+      hi -= 1;
+    } else if c2 == 9 {
+      hi -= 1;
+    } else {
+      break;
+    }
+  }
+  if lo >= hi {
+    return -1;
+  }
+  lease acc: u64 = 0;
+  lease i: u64 = lo;
+  while i < hi {
+    if i >= rx.len {
+      return -1;
+    }
+    lease d: u8 = rx[i];
+    if d < 48 {
+      return -1;
+    }
+    if d > 57 {
+      return -1;
+    }
+    lease dig: u64 = u64(d - 48);
+    if acc > HTTP_MAX_BODY_BYTES {
+      return -2;
+    }
+    acc = acc * 10 + dig;
+    if acc > HTTP_MAX_BODY_BYTES {
+      return -2;
+    }
+    i += 1;
+  }
+  return i64(acc);
+}
+
+proc http_classify_ctype_val(rx: slice<u8>, start: u64, end_off: u64) -> u32 {
+  lease lo: u64 = start;
+  while lo < end_off {
+    if lo >= rx.len {
+      return HTTP_CTYPE_TEXT;
+    }
+    lease c: u8 = rx[lo];
+    if c == 32 {
+      lo += 1;
+    } else if c == 9 {
+      lo += 1;
+    } else {
+      break;
+    }
+  }
+  lease vlen: u64 = end_off - lo;
+  if vlen >= LEN_CT_VAL_JSON {
+    lease ok_j: u64 = 1;
+    for i in 0..LEN_CT_VAL_JSON {
+      lease p: u64 = lo + i;
+      if p >= rx.len {
+        ok_j = 0;
+        break;
+      }
+      lease b: u8 = rx[p];
+      if http_lower_lut[b] != http_lit_ct_val_json[i] {
+        ok_j = 0;
+        break;
+      }
+    }
+    if ok_j != 0 {
+      return HTTP_CTYPE_JSON;
+    }
+  }
+  if vlen >= LEN_CT_VAL_WASM {
+    lease ok_w: u64 = 1;
+    for j in 0..LEN_CT_VAL_WASM {
+      lease q: u64 = lo + j;
+      if q >= rx.len {
+        ok_w = 0;
+        break;
+      }
+      lease b2: u8 = rx[q];
+      if http_lower_lut[b2] != http_lit_ct_val_wasm[j] {
+        ok_w = 0;
+        break;
+      }
+    }
+    if ok_w != 0 {
+      return HTTP_CTYPE_WASM;
+    }
+  }
+  if vlen >= LEN_CT_VAL_HTML {
+    lease ok_h: u64 = 1;
+    for k in 0..LEN_CT_VAL_HTML {
+      lease r: u64 = lo + k;
+      if r >= rx.len {
+        ok_h = 0;
+        break;
+      }
+      lease b3: u8 = rx[r];
+      if http_lower_lut[b3] != http_lit_ct_val_html[k] {
+        ok_h = 0;
+        break;
+      }
+    }
+    if ok_h != 0 {
+      return HTTP_CTYPE_HTML;
+    }
+  }
+  return HTTP_CTYPE_TEXT;
+}
+
+proc http_path_is_safe(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len == 0 {
+    return 0;
+  }
+  if off >= rx.len {
+    return 0;
+  }
+  if rx[off] != 47 {
+    return 0;
+  }
+  lease prev_dot: u64 = 0;
+  for i in 0..len {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    lease c: u8 = rx[p];
+    if c < 33 {
+      return 0;
+    }
+    if c > 126 {
+      return 0;
+    }
+    if c == 92 {
+      return 0;
+    }
+    if c == 37 {
+      return 0;
+    }
+    if c == 63 {
+      return 0;
+    }
+    if c == 35 {
+      return 0;
+    }
+    if c == 46 {
+      if prev_dot != 0 {
+        return 0;
+      }
+      prev_dot = 1;
+    } else {
+      prev_dot = 0;
+    }
+  }
+  return 1;
+}
+
+proc http_key_chars_valid(rx: slice<u8>, off: u64, len: u64) -> u64 {
+  if len == 0 {
+    return 0;
+  }
+  if len > HTTP_MAX_KEY_BYTES {
+    return 0;
+  }
+  for i in 0..len {
+    lease p: u64 = off + i;
+    if p >= rx.len {
+      return 0;
+    }
+    lease c: u8 = rx[p];
+    if http_keychar_lut[c] == 0 {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+proc http_validate_hdr_line(rx: slice<u8>, line_start: u64, line_end: u64) -> i64 {
+  if line_start >= line_end {
+    return -1;
+  }
+  lease colon_pos: i64 = -1;
+  lease i: u64 = line_start;
+  while i < line_end {
+    if i >= rx.len {
+      return -1;
+    }
+    lease c: u8 = rx[i];
+    if c == 58 {
+      colon_pos = i64(i);
+      break;
+    }
+    if http_tchar_lut[c] == 0 {
+      return -1;
+    }
+    i += 1;
+  }
+  if colon_pos <= i64(line_start) {
+    return -1;
+  }
+  lease vi: u64 = u64(colon_pos) + 1;
+  while vi < line_end {
+    if vi >= rx.len {
+      return -1;
+    }
+    lease vc: u8 = rx[vi];
+    if vc == 0 {
+      return -1;
+    }
+    if vc == 127 {
+      return -1;
+    }
+    if vc < 32 {
+      if vc != 9 {
+        return -1;
+      }
+    }
+    vi += 1;
+  }
+  return colon_pos;
+}
+
+proc http_parse_headers(rx: slice<u8>, hdr_start: u64, out_req: mut ptr<HttpReq>) -> i64 {
+  lease cur: u64 = hdr_start;
+  lease seen_cl: u64 = 0;
+  lease cl_val: u64 = 0;
+  lease parsed_ct: u32 = HTTP_CTYPE_TEXT;
+  lease hdr_count: u64 = 0;
+  while hdr_count < HTTP_MAX_HEADERS {
+    lease cr: i64 = http_find_crlf(rx, cur);
+    if cr == -2 {
+      return HTTP_STATUS_BAD_REQUEST;
+    }
+    if cr < 0 {
+      return HTTP_PARSE_INCOMPLETE;
+    }
+    lease line_end: u64 = u64(cr);
+    if line_end == cur {
+      lease h_end: u64 = line_end + 2;
+      if h_end > HTTP_MAX_U31 {
+        return HTTP_STATUS_BAD_REQUEST;
+      }
+      out_req.header_end = u32(h_end);
+      out_req.has_content_length = u32(seen_cl);
+      out_req.content_length = cl_val;
+      if out_req.route == HTTP_ROUTE_KV_PUT {
+        out_req.ctype = parsed_ct;
+      }
+      return HTTP_PARSE_OK;
+    }
+    lease colon: i64 = http_validate_hdr_line(rx, cur, line_end);
+    if colon < 0 {
+      return HTTP_STATUS_BAD_REQUEST;
+    }
+    lease name_len: u64 = u64(colon) - cur;
+    lease val_start: u64 = u64(colon) + 1;
+    lease kind: u32 = http_match_hdr_name_ci(rx, cur, name_len);
+    if kind == 3 {
+      return HTTP_STATUS_BAD_REQUEST;
+    }
+    if kind == 1 {
+      if seen_cl != 0 {
+        return HTTP_STATUS_BAD_REQUEST;
+      }
+      lease cl_res: i64 = http_parse_cl_val(rx, val_start, line_end);
+      if cl_res == -2 {
+        return HTTP_STATUS_TOO_LARGE;
+      }
+      if cl_res < 0 {
+        return HTTP_STATUS_BAD_REQUEST;
+      }
+      seen_cl = 1;
+      cl_val = u64(cl_res);
+    } else if kind == 2 {
+      parsed_ct = http_classify_ctype_val(rx, val_start, line_end);
+    }
+    cur = line_end + 2;
+    hdr_count += 1;
+  }
+  return HTTP_STATUS_BAD_REQUEST;
+}
+
+export proc http_parse_request(rx: slice<u8>, out_req: mut ptr<HttpReq>) -> i64 {
+  out_req.method = HTTP_METHOD_INVALID;
+  out_req.route = HTTP_ROUTE_INVALID;
+  out_req.status = HTTP_STATUS_BAD_REQUEST;
+  out_req.header_end = 0;
+  out_req.path_off = 0;
+  out_req.path_len = 0;
+  out_req.key_off = 0;
+  out_req.key_len = 0;
+  out_req.body_off = 0;
+  out_req.body_len = 0;
+  out_req.content_length = 0;
+  out_req.has_content_length = 0;
+  out_req.ctype = HTTP_CTYPE_TEXT;
+  if rx.len == 0 {
+    return HTTP_PARSE_INCOMPLETE;
+  }
+  if rx.len > HTTP_MAX_U31 {
+    return HTTP_STATUS_TOO_LARGE;
+  }
+  lease cr0: i64 = http_find_crlf(rx, 0);
+  if cr0 == -2 {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  if cr0 < 0 {
+    return HTTP_PARSE_INCOMPLETE;
+  }
+  lease line0_end: u64 = u64(cr0);
+  if line0_end < 14 {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  lease sp1: u64 = 0;
+  lease found_sp1: u64 = 0;
+  for i in 0..line0_end {
+    if i >= rx.len {
+      return HTTP_STATUS_BAD_REQUEST;
+    }
+    if rx[i] == 32 {
+      sp1 = i;
+      found_sp1 = 1;
+      break;
+    }
+  }
+  if found_sp1 == 0 {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  lease method: u32 = HTTP_METHOD_INVALID;
+  if sp1 == 3 {
+    if rx.len < 4 {
+      return HTTP_STATUS_BAD_REQUEST;
+    }
+    lease m0: u8 = rx[0];
+    lease m1: u8 = rx[1];
+    lease m2: u8 = rx[2];
+    if m0 == 71 {
+      if m1 == 69 {
+        if m2 == 84 {
+          method = HTTP_METHOD_GET;
+        }
+      }
+    }
+    if m0 == 80 {
+      if m1 == 85 {
+        if m2 == 84 {
+          method = HTTP_METHOD_PUT;
+        }
+      }
+    }
+  } else if sp1 == 6 {
+    if rx.len < 7 {
+      return HTTP_STATUS_BAD_REQUEST;
+    }
+    if rx[0] == 68 {
+      if rx[1] == 69 {
+        if rx[2] == 76 {
+          if rx[3] == 69 {
+            if rx[4] == 84 {
+              if rx[5] == 69 {
+                method = HTTP_METHOD_DELETE;
+              }
+            }
+          }
+        }
+      }
+    }
+  } else {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  if method == HTTP_METHOD_INVALID {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  lease path_off: u64 = sp1 + 1;
+  if path_off >= line0_end {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  lease sp2: u64 = path_off;
+  lease found_sp2: u64 = 0;
+  lease scan: u64 = path_off;
+  while scan < line0_end {
+    if scan >= rx.len {
+      return HTTP_STATUS_BAD_REQUEST;
+    }
+    if rx[scan] == 32 {
+      sp2 = scan;
+      found_sp2 = 1;
+      break;
+    }
+    scan += 1;
+  }
+  if found_sp2 == 0 {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  lease path_len: u64 = sp2 - path_off;
+  lease ver_off: u64 = sp2 + 1;
+  if ver_off > line0_end {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  lease ver_len: u64 = line0_end - ver_off;
+  lease ver_ok: u64 = http_check_version(rx, ver_off, ver_len);
+  if ver_ok == 0 {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  lease safe_path: u64 = http_path_is_safe(rx, path_off, path_len);
+  if safe_path == 0 {
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  out_req.method = method;
+  out_req.path_off = u32(path_off);
+  out_req.path_len = u32(path_len);
+  if method == HTTP_METHOD_GET {
+    if path_len == 1 {
+      out_req.route = HTTP_ROUTE_INDEX;
+      out_req.key_off = u32(path_off);
+      out_req.key_len = 1;
+      out_req.ctype = HTTP_CTYPE_HTML;
+    } else if http_eq_ray_html(rx, path_off, path_len) != 0 {
+      out_req.route = HTTP_ROUTE_RAYTRACER_HTML;
+      out_req.key_off = u32(path_off);
+      out_req.key_len = u32(path_len);
+      out_req.ctype = HTTP_CTYPE_HTML;
+    } else if http_eq_ray_wasm(rx, path_off, path_len) != 0 {
+      out_req.route = HTTP_ROUTE_RAYTRACER_WASM;
+      out_req.key_off = u32(path_off);
+      out_req.key_len = u32(path_len);
+      out_req.ctype = HTTP_CTYPE_WASM;
+    } else if http_eq_ray_wgpu_html(rx, path_off, path_len) != 0 {
+      out_req.route = HTTP_ROUTE_RAYTRACER_WGPU_HTML;
+      out_req.key_off = u32(path_off);
+      out_req.key_len = u32(path_len);
+      out_req.ctype = HTTP_CTYPE_HTML;
+    } else if http_eq_ray_wgpu_wgsl(rx, path_off, path_len) != 0 {
+      out_req.route = HTTP_ROUTE_RAYTRACER_WGPU_WGSL;
+      out_req.key_off = u32(path_off);
+      out_req.key_len = u32(path_len);
+      out_req.ctype = HTTP_CTYPE_TEXT;
+    } else {
+      lease pfx_len: u64 = http_kv_prefix_len(rx, path_off, path_len);
+      if pfx_len != 0 {
+        lease k_off: u64 = path_off + pfx_len;
+        lease k_len: u64 = path_len - pfx_len;
+        lease k_ok: u64 = http_key_chars_valid(rx, k_off, k_len);
+        if k_ok == 0 {
+          return HTTP_STATUS_BAD_REQUEST;
+        }
+        out_req.route = HTTP_ROUTE_KV_GET;
+        out_req.key_off = u32(k_off);
+        out_req.key_len = u32(k_len);
+      } else {
+        out_req.route = HTTP_ROUTE_NOT_FOUND;
+      }
+    }
+  } else if method == HTTP_METHOD_PUT {
+    lease put_pfx: u64 = http_kv_prefix_len(rx, path_off, path_len);
+    if put_pfx == 0 {
+      out_req.route = HTTP_ROUTE_NOT_FOUND;
+    } else {
+      lease pk_off: u64 = path_off + put_pfx;
+      lease pk_len: u64 = path_len - put_pfx;
+      lease pk_ok: u64 = http_key_chars_valid(rx, pk_off, pk_len);
+      if pk_ok == 0 {
+        return HTTP_STATUS_BAD_REQUEST;
+      }
+      out_req.route = HTTP_ROUTE_KV_PUT;
+      out_req.key_off = u32(pk_off);
+      out_req.key_len = u32(pk_len);
+    }
+  } else {
+    lease del_pfx: u64 = http_kv_prefix_len(rx, path_off, path_len);
+    if del_pfx == 0 {
+      out_req.route = HTTP_ROUTE_NOT_FOUND;
+    } else {
+      lease dk_off: u64 = path_off + del_pfx;
+      lease dk_len: u64 = path_len - del_pfx;
+      lease dk_ok: u64 = http_key_chars_valid(rx, dk_off, dk_len);
+      if dk_ok == 0 {
+        return HTTP_STATUS_BAD_REQUEST;
+      }
+      out_req.route = HTTP_ROUTE_KV_DELETE;
+      out_req.key_off = u32(dk_off);
+      out_req.key_len = u32(dk_len);
+    }
+  }
+  lease hdr_rc: i64 = http_parse_headers(rx, line0_end + 2, out_req);
+  if hdr_rc != HTTP_PARSE_OK {
+    if hdr_rc != HTTP_PARSE_INCOMPLETE {
+      out_req.status = u32(hdr_rc);
+    }
+    return hdr_rc;
+  }
+  lease h_end: u64 = u64(out_req.header_end);
+  lease has_cl: u32 = out_req.has_content_length;
+  lease cl: u64 = out_req.content_length;
+  if method == HTTP_METHOD_GET || method == HTTP_METHOD_DELETE {
+    if has_cl != 0 {
+      if cl != 0 {
+        out_req.status = HTTP_STATUS_BAD_REQUEST;
+        return HTTP_STATUS_BAD_REQUEST;
+      }
+    }
+    if out_req.route == HTTP_ROUTE_NOT_FOUND {
+      out_req.status = HTTP_STATUS_NOT_FOUND;
+      return HTTP_STATUS_NOT_FOUND;
+    }
+    out_req.status = HTTP_STATUS_OK;
+    return HTTP_PARSE_OK;
+  }
+  if out_req.route == HTTP_ROUTE_NOT_FOUND {
+    out_req.status = HTTP_STATUS_NOT_FOUND;
+    return HTTP_STATUS_NOT_FOUND;
+  }
+  if has_cl == 0 {
+    out_req.status = HTTP_STATUS_BAD_REQUEST;
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  if h_end > rx.len {
+    return HTTP_PARSE_INCOMPLETE;
+  }
+  lease avail: u64 = rx.len - h_end;
+  if avail < cl {
+    return HTTP_PARSE_INCOMPLETE;
+  }
+  out_req.body_off = u32(h_end);
+  out_req.body_len = u32(cl);
+  out_req.status = HTTP_STATUS_CREATED;
+  return HTTP_PARSE_OK;
+}
+
+proc http_append_status_line(dst: mut slice<u8>, status: u32) -> i64 {
+  if status == HTTP_STATUS_OK {
+    if dst.len < LEN_ST_200 {
+      return -1;
+    }
+    for i in 0..LEN_ST_200 {
+      dst[i] = http_st_200[i];
+    }
+    return LEN_ST_200;
+  }
+  if status == HTTP_STATUS_CREATED {
+    if dst.len < LEN_ST_201 {
+      return -1;
+    }
+    for i in 0..LEN_ST_201 {
+      dst[i] = http_st_201[i];
+    }
+    return LEN_ST_201;
+  }
+  if status == HTTP_STATUS_NOT_FOUND {
+    if dst.len < LEN_ST_404 {
+      return -1;
+    }
+    for i in 0..LEN_ST_404 {
+      dst[i] = http_st_404[i];
+    }
+    return LEN_ST_404;
+  }
+  if status == HTTP_STATUS_TOO_LARGE {
+    if dst.len < LEN_ST_413 {
+      return -1;
+    }
+    for i in 0..LEN_ST_413 {
+      dst[i] = http_st_413[i];
+    }
+    return LEN_ST_413;
+  }
+  if dst.len < LEN_ST_400 {
+    return -1;
+  }
+  for i in 0..LEN_ST_400 {
+    dst[i] = http_st_400[i];
+  }
+  return LEN_ST_400;
+}
+
+proc http_append_ctype_hdr(dst: mut slice<u8>, pos: u64, ctype: u8) -> i64 {
+  if pos > dst.len {
+    return -1;
+  }
+  lease rem: u64 = dst.len - pos;
+  if ctype == HTTP_CTYPE_HTML {
+    if rem < LEN_CT_HTML {
+      return -1;
+    }
+    for i in 0..LEN_CT_HTML {
+      lease p: u64 = pos + i;
+      if p >= dst.len {
+        return -1;
+      }
+      dst[p] = http_ct_html[i];
+    }
+    return i64(pos + LEN_CT_HTML);
+  }
+  if ctype == HTTP_CTYPE_WASM {
+    if rem < LEN_CT_WASM {
+      return -1;
+    }
+    for i in 0..LEN_CT_WASM {
+      lease p: u64 = pos + i;
+      if p >= dst.len {
+        return -1;
+      }
+      dst[p] = http_ct_wasm[i];
+    }
+    return i64(pos + LEN_CT_WASM);
+  }
+  if ctype == HTTP_CTYPE_TEXT {
+    if rem < LEN_CT_TEXT {
+      return -1;
+    }
+    for i in 0..LEN_CT_TEXT {
+      lease p: u64 = pos + i;
+      if p >= dst.len {
+        return -1;
+      }
+      dst[p] = http_ct_text[i];
+    }
+    return i64(pos + LEN_CT_TEXT);
+  }
+  if ctype == HTTP_CTYPE_JSON {
+    if rem < LEN_CT_JSON {
+      return -1;
+    }
+    for i in 0..LEN_CT_JSON {
+      lease p: u64 = pos + i;
+      if p >= dst.len {
+        return -1;
+      }
+      dst[p] = http_ct_json[i];
+    }
+    return i64(pos + LEN_CT_JSON);
+  }
+  if rem < LEN_CT_BIN {
+    return -1;
+  }
+  for i in 0..LEN_CT_BIN {
+    lease p: u64 = pos + i;
+    if p >= dst.len {
+      return -1;
+    }
+    dst[p] = http_ct_bin[i];
+  }
+  return i64(pos + LEN_CT_BIN);
+}
+
+proc http_append_u64_dec(dst: mut slice<u8>, pos: u64, val: u64) -> i64 {
+  if pos >= dst.len {
+    return -1;
+  }
+  if val == 0 {
+    dst[pos] = 48;
+    return i64(pos + 1);
+  }
+  lease lo_nib: u64 = 0;
+  lease hi_nib: u64 = 0;
+  lease ndig: u64 = 0;
+  lease n: u64 = val;
+  while n > 0 {
+    lease dig: u64 = n % 10;
+    n = n / 10;
+    if ndig < 16 {
+      lo_nib = (lo_nib << 4) | dig;
+    } else {
+      hi_nib = (hi_nib << 4) | dig;
+    }
+    ndig += 1;
+  }
+  lease rem: u64 = dst.len - pos;
+  if ndig > rem {
+    return -1;
+  }
+  lease out_pos: u64 = pos;
+  lease emit_i: u64 = ndig;
+  while emit_i > 0 {
+    emit_i -= 1;
+    lease ch_dig: u64 = 0;
+    if emit_i >= 16 {
+      ch_dig = hi_nib & 15;
+      hi_nib = hi_nib >> 4;
+    } else {
+      ch_dig = lo_nib & 15;
+      lo_nib = lo_nib >> 4;
+    }
+    if out_pos >= dst.len {
+      return -1;
+    }
+    dst[out_pos] = u8(ch_dig + 48);
+    out_pos += 1;
+  }
+  return i64(out_pos);
+}
+
+proc http_write_headers(
+  dst: mut slice<u8>,
+  status: u32,
+  ctype: u8,
+  body_len: u64,
+) -> i64 {
+  lease p1: i64 = http_append_status_line(dst, status);
+  if p1 < 0 {
+    return -1;
+  }
+  lease p2: i64 = http_append_ctype_hdr(dst, u64(p1), ctype);
+  if p2 < 0 {
+    return -1;
+  }
+  lease pos: u64 = u64(p2);
+  if pos > dst.len {
+    return -1;
+  }
+  lease rem1: u64 = dst.len - pos;
+  if rem1 < LEN_CL_PFX {
+    return -1;
+  }
+  for i in 0..LEN_CL_PFX {
+    lease dp: u64 = pos + i;
+    if dp >= dst.len {
+      return -1;
+    }
+    dst[dp] = http_cl_pfx[i];
+  }
+  lease p3: i64 = http_append_u64_dec(dst, pos + LEN_CL_PFX, body_len);
+  if p3 < 0 {
+    return -1;
+  }
+  lease pos3: u64 = u64(p3);
+  if pos3 > dst.len {
+    return -1;
+  }
+  lease rem2: u64 = dst.len - pos3;
+  if rem2 < LEN_CRLF2 {
+    return -1;
+  }
+  for j in 0..LEN_CRLF2 {
+    lease dp2: u64 = pos3 + j;
+    if dp2 >= dst.len {
+      return -1;
+    }
+    dst[dp2] = http_crlf2[j];
+  }
+  return i64(pos3 + LEN_CRLF2);
+}
+
+export proc http_build_response(
+  status: u32,
+  ctype: u8,
+  body: slice<u8>,
+  dst: mut slice<u8>,
+) -> i64 {
+  lease hdr_end: i64 = http_write_headers(dst, status, ctype, body.len);
+  if hdr_end < 0 {
+    return -1;
+  }
+  lease pos: u64 = u64(hdr_end);
+  if pos > dst.len {
+    return -1;
+  }
+  lease rem: u64 = dst.len - pos;
+  if body.len > rem {
+    return -1;
+  }
+  for i in 0..body.len {
+    lease dp: u64 = pos + i;
+    if dp >= dst.len {
+      return -1;
+    }
+    dst[dp] = body[i];
+  }
+  return i64(pos + body.len);
+}
+
+export proc http_build_kv_hit_response(arena: slice<u8>, hit: ptr<KvHit>, dst: mut slice<u8>) -> i64 {
+  lease v_off: u64 = u64(hit.val_off);
+  lease v_len: u64 = u64(hit.val_len);
+  lease ct: u8 = hit.ctype;
+  if v_off > arena.len {
+    return -1;
+  }
+  lease arem: u64 = arena.len - v_off;
+  if v_len > arem {
+    return -1;
+  }
+  lease hdr_end: i64 = http_write_headers(dst, HTTP_STATUS_OK, ct, v_len);
+  if hdr_end < 0 {
+    return -1;
+  }
+  lease pos: u64 = u64(hdr_end);
+  if pos > dst.len {
+    return -1;
+  }
+  lease drem: u64 = dst.len - pos;
+  if v_len > drem {
+    return -1;
+  }
+  for i in 0..v_len {
+    lease sp: u64 = v_off + i;
+    lease dp: u64 = pos + i;
+    if sp >= arena.len {
+      return -1;
+    }
+    if dp >= dst.len {
+      return -1;
+    }
+    dst[dp] = arena[sp];
+  }
+  return i64(pos + v_len);
+}
+
+export proc http_build_kv_entry_response(
+  entries: pool<KvEntry>,
+  slot_idx: index<u32 in KvEntry>,
+  arena: slice<u8>,
+  dst: mut slice<u8>,
+) -> i64 {
+  if slot_idx >= entries.len {
+    return -1;
+  }
+  if entries[slot_idx].occupied != 1 {
+    return -1;
+  }
+  lease v_off: u64 = u64(entries[slot_idx].val_off);
+  lease v_len: u64 = u64(entries[slot_idx].val_len);
+  lease ct: u8 = entries[slot_idx].ctype;
+  if v_off > arena.len {
+    return -1;
+  }
+  lease arem: u64 = arena.len - v_off;
+  if v_len > arem {
+    return -1;
+  }
+  lease hdr_end: i64 = http_write_headers(dst, HTTP_STATUS_OK, ct, v_len);
+  if hdr_end < 0 {
+    return -1;
+  }
+  lease pos: u64 = u64(hdr_end);
+  if pos > dst.len {
+    return -1;
+  }
+  lease drem: u64 = dst.len - pos;
+  if v_len > drem {
+    return -1;
+  }
+  for i in 0..v_len {
+    lease sp: u64 = v_off + i;
+    lease dp: u64 = pos + i;
+    if sp >= arena.len {
+      return -1;
+    }
+    if dp >= dst.len {
+      return -1;
+    }
+    dst[dp] = arena[sp];
+  }
+  return i64(pos + v_len);
+}
+
+export proc http_build_error(status: u32, dst: mut slice<u8>) -> i64 {
+  if status == HTTP_STATUS_CREATED {
+    lease h201: i64 = http_write_headers(dst, HTTP_STATUS_CREATED, HTTP_CTYPE_JSON, LEN_BODY_201);
+    if h201 < 0 {
+      return -1;
+    }
+    lease p201: u64 = u64(h201);
+    if p201 > dst.len {
+      return -1;
+    }
+    if dst.len - p201 < LEN_BODY_201 {
+      return -1;
+    }
+    for i in 0..LEN_BODY_201 {
+      lease dp: u64 = p201 + i;
+      if dp >= dst.len {
+        return -1;
+      }
+      dst[dp] = http_body_201[i];
+    }
+    return i64(p201 + LEN_BODY_201);
+  }
+  if status == HTTP_STATUS_NOT_FOUND {
+    lease h404: i64 = http_write_headers(dst, HTTP_STATUS_NOT_FOUND, HTTP_CTYPE_JSON, LEN_BODY_404);
+    if h404 < 0 {
+      return -1;
+    }
+    lease p404: u64 = u64(h404);
+    if p404 > dst.len {
+      return -1;
+    }
+    if dst.len - p404 < LEN_BODY_404 {
+      return -1;
+    }
+    for i in 0..LEN_BODY_404 {
+      lease dp: u64 = p404 + i;
+      if dp >= dst.len {
+        return -1;
+      }
+      dst[dp] = http_body_404[i];
+    }
+    return i64(p404 + LEN_BODY_404);
+  }
+  if status == HTTP_STATUS_TOO_LARGE {
+    lease h413: i64 = http_write_headers(dst, HTTP_STATUS_TOO_LARGE, HTTP_CTYPE_JSON, LEN_BODY_413);
+    if h413 < 0 {
+      return -1;
+    }
+    lease p413: u64 = u64(h413);
+    if p413 > dst.len {
+      return -1;
+    }
+    if dst.len - p413 < LEN_BODY_413 {
+      return -1;
+    }
+    for i in 0..LEN_BODY_413 {
+      lease dp: u64 = p413 + i;
+      if dp >= dst.len {
+        return -1;
+      }
+      dst[dp] = http_body_413[i];
+    }
+    return i64(p413 + LEN_BODY_413);
+  }
+  lease h400: i64 = http_write_headers(dst, HTTP_STATUS_BAD_REQUEST, HTTP_CTYPE_JSON, LEN_BODY_400);
+  if h400 < 0 {
+    return -1;
+  }
+  lease p400: u64 = u64(h400);
+  if p400 > dst.len {
+    return -1;
+  }
+  if dst.len - p400 < LEN_BODY_400 {
+    return -1;
+  }
+  for i in 0..LEN_BODY_400 {
+    lease dp: u64 = p400 + i;
+    if dp >= dst.len {
+      return -1;
+    }
+    dst[dp] = http_body_400[i];
+  }
+  return i64(p400 + LEN_BODY_400);
+}

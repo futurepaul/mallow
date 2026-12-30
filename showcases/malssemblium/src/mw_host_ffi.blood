@@ -1,0 +1,115 @@
+namespace malssemblium.host
+
+/// ABI-exact 64-byte `LayoutInput` matching `kernels/render_layout.mlw`
+/// (`layout LayoutInput align(32)` -> `sizeof == 64`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct LayoutInput64 {
+    pub kind: u8
+    pub tag: u8
+    pub display: u8
+    pub _p0: u8 = 0u8
+    pub parent: u32
+    pub first_child: u32
+    pub next_sibling: u32
+    pub text_len: u32
+    pub req_w: u16
+    pub req_h: u16
+    pub pad_px: u16
+    pub margin_px: u16
+    pub font_px: u16
+    pub _p1: u16 = 0u16
+    pub _p2: u32 = 0u32
+    pub _pad_tail: [u8; 28] = [0u8; 28]
+}
+
+/// 64-byte Wayland/xkbcommon event snapshot matching `csrc/mw_wayland_wgpu_window.h`.
+@repr(C)
+@derive(Copy)
+pub struct MwWinEvents {
+    pub width: u32
+    pub height: u32
+    pub resized: u32
+    pub should_close: u32
+    pub reload_requested: u32
+    pub pointer_down: u32
+    pub pointer_x: f32
+    pub pointer_y: f32
+    pub drag_dx: f32
+    pub drag_dy: f32
+    pub move_x: f32
+    pub move_z: f32
+    pub move_y: f32
+    pub clicked: u32
+    pub click_x: f32
+    pub click_y: f32
+}
+
+pub fn MwWinEvents.zeroed() -> MwWinEvents {
+    MwWinEvents {
+        width: 0u32
+        height: 0u32
+        resized: 0u32
+        should_close: 0u32
+        reload_requested: 0u32
+        pointer_down: 0u32
+        pointer_x: 0.0f32
+        pointer_y: 0.0f32
+        drag_dx: 0.0f32
+        drag_dy: 0.0f32
+        move_x: 0.0f32
+        move_z: 0.0f32
+        move_y: 0.0f32
+        clicked: 0u32
+        click_x: 0.0f32
+        click_y: 0.0f32
+    }
+}
+
+/// Verified Mallow layout kernel bound with exact 64-byte `LayoutInput64` stride.
+pub shareable extern service MwRenderLayout64 {
+    fn layout_compute_tree(
+        nodes: [LayoutInput64],
+        node_count: u32,
+        viewport_w: u32,
+        viewport_h: u32,
+        mut out_boxes: [malssemblium.mw_layout.LayoutBox]
+    ) -> u32 = "layout_compute_tree"
+}
+
+/// Native wgpu-native v29.0.1.1 WebGPU compute host (`csrc/mw_webgpu_host.c`).
+pub extern service MwWebGpuHost {
+    fn create() -> u64 = "mw_wgpu_host_create"
+    fn adapter_name(host: u64, mut out_buf: [u8]) -> u64 = "mw_wgpu_host_adapter_name"
+    fn compile_compute(host: u64, wgsl: [u8], entry: [u8]) -> u64 = "mw_wgpu_host_compile_compute"
+    fn dispatch_raytracer(
+        host: u64,
+        pipe: u64,
+        width: u32,
+        height: u32,
+        tick: u32,
+        cam_x: f32,
+        cam_y: f32,
+        cam_z: f32,
+        yaw: f32,
+        pitch: f32,
+        mut out_rgba: [u32],
+        mut out_gpu_ms: f64
+    ) -> i32 = "mw_wgpu_host_dispatch_raytracer"
+    fn save_png(path: std.ffi.CStr, @ptr rgba: [u32], width: u32, height: u32) -> i32 = "mw_wgpu_host_save_png"
+    fn destroy_pipeline(pipe: u64) = "mw_wgpu_host_destroy_pipeline"
+    fn destroy(host: u64) = "mw_wgpu_host_destroy"
+}
+
+/// Native Wayland + xdg-shell + xkbcommon + wgpu-native window (`csrc/mw_wayland_wgpu_window.c`).
+pub extern service MwWindowHost {
+    fn create(title: std.ffi.CStr, width: u32, height: u32) -> u64 = "mw_win_create"
+    fn poll_events(win: u64, mut out_ev: MwWinEvents) -> i32 = "mw_win_poll_events"
+    fn present_rgba(win: u64, @ptr rgba: [u32], width: u32, height: u32) -> i32 = "mw_win_present_rgba"
+    fn destroy(win: u64) = "mw_win_destroy"
+}
+
+/// POSIX TCP HTTP/1.1 transport helper (`csrc/mw_wayland_wgpu_window.c`).
+pub extern service MwNetHost {
+    fn http_get(host: std.ffi.CStr, port: u32, path: std.ffi.CStr, mut out_buf: [u8]) -> i64 = "mw_net_http_get"
+}

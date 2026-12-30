@@ -1,0 +1,340 @@
+// kernels/render_layout.mlw
+// 100%-SAFE, Lean-certified Mallow x86-64 Stackless Block/Viewport Box Layout Engine
+// for Malssemblium (Blood UI via mallow bindgen --blood).
+
+target x86_64;
+
+const LAYOUT_NONE = 0xFFFFFFFF;
+const LAYOUT_MAX_DEPTH = 64;
+
+const NODE_ELEMENT = 1;
+const NODE_TEXT = 2;
+const NODE_DOCUMENT = 3;
+
+const TAG_CANVAS = 44;
+
+const DISPLAY_NONE = 0;
+const DISPLAY_BLOCK = 1;
+const DISPLAY_INLINE = 2;
+const DISPLAY_INLINE_BLOCK = 3;
+const DISPLAY_FLEX = 4;
+const DISPLAY_GRID = 5;
+
+const DEFAULT_FONT_PX = 16;
+const DEFAULT_CANVAS_W = 300;
+const DEFAULT_CANVAS_H = 150;
+
+layout LayoutInput align(32) {
+  kind: u8,
+  tag: u8,
+  display: u8,
+  _p0: u8,
+  parent: u32,
+  first_child: u32,
+  next_sibling: u32,
+  text_len: u32,
+  req_w: u16,
+  req_h: u16,
+  pad_px: u16,
+  margin_px: u16,
+  font_px: u16,
+  _p1: u16,
+  _p2: u32,
+}
+
+layout LayoutBox align(32) {
+  x: i32,
+  y: i32,
+  w: i32,
+  h: i32,
+  content_x: i32,
+  content_y: i32,
+  content_w: i32,
+  content_h: i32,
+}
+
+law layout_abi {
+  sizeof(LayoutInput) == 64
+    && alignof(LayoutInput) == 32
+    && offsetof(LayoutInput, kind) == 0
+    && offsetof(LayoutInput, tag) == 1
+    && offsetof(LayoutInput, display) == 2
+    && offsetof(LayoutInput, parent) == 4
+    && offsetof(LayoutInput, first_child) == 8
+    && offsetof(LayoutInput, next_sibling) == 12
+    && offsetof(LayoutInput, text_len) == 16
+    && offsetof(LayoutInput, req_w) == 20
+    && offsetof(LayoutInput, req_h) == 22
+    && offsetof(LayoutInput, pad_px) == 24
+    && offsetof(LayoutInput, margin_px) == 26
+    && offsetof(LayoutInput, font_px) == 28
+    && sizeof(LayoutBox) == 32
+    && alignof(LayoutBox) == 32
+    && offsetof(LayoutBox, x) == 0
+    && offsetof(LayoutBox, y) == 4
+    && offsetof(LayoutBox, w) == 8
+    && offsetof(LayoutBox, h) == 12
+    && offsetof(LayoutBox, content_x) == 16
+    && offsetof(LayoutBox, content_y) == 20
+    && offsetof(LayoutBox, content_w) == 24
+    && offsetof(LayoutBox, content_h) == 28
+}
+
+inline proc layout_clamp_i32(v: u64) -> i32 {
+  lease c: u64 = min(v, 0x7FFFFFFF);
+  return i32(c);
+}
+
+inline proc layout_clamp_u32(v: u64) -> u32 {
+  lease c: u64 = min(v, 0xFFFFFFFF);
+  return u32(c);
+}
+
+export proc layout_compute_tree(
+  nodes: pool<LayoutInput>,
+  node_count: u32,
+  viewport_w: u32,
+  viewport_h: u32,
+  out_boxes: mut pool<LayoutBox>,
+) -> u32 {
+  slot stack_node: [u32; 64];
+  slot stack_y: [u32; 64];
+  slot stack_x: [u32; 64];
+  slot stack_w: [u32; 64];
+  slot stack_next: [u32; 64];
+
+  lease limit: u64 = u64(node_count);
+  if limit == 0 || nodes.len == 0 || out_boxes.len == 0 {
+    return 0;
+  }
+
+  // Zero-initialize all output boxes so skipped/unreachable nodes have empty rects.
+  for zi in 0..out_boxes.len {
+    if zi >= limit {
+      break;
+    }
+    lease bi: index<u64 in LayoutBox> = index<LayoutBox>(zi);
+    out_boxes[bi].x = 0;
+    out_boxes[bi].y = 0;
+    out_boxes[bi].w = 0;
+    out_boxes[bi].h = 0;
+    out_boxes[bi].content_x = 0;
+    out_boxes[bi].content_y = 0;
+    out_boxes[bi].content_w = 0;
+    out_boxes[bi].content_h = 0;
+  }
+
+  // Seed root viewport frame on the explicit stack (no recursion).
+  stack_node[0] = LAYOUT_NONE;
+  stack_x[0] = 0;
+  stack_y[0] = 0;
+  stack_w[0] = viewport_w;
+  stack_next[0] = 0;
+
+  lease sp: u64 = 0;
+  lease steps: u64 = 0;
+  lease max_steps: u64 = limit * 2 + 4;
+  lease vh_hint: u64 = u64(viewport_h);
+
+  while steps < max_steps && sp < LAYOUT_MAX_DEPTH {
+    steps += 1;
+    lease cur_u32: u32 = stack_next[sp];
+    lease cur: u64 = u64(cur_u32);
+
+    if cur < limit && cur < nodes.len && cur < out_boxes.len {
+      lease ni: index<u64 in LayoutInput> = index<LayoutInput>(cur);
+      lease bi: index<u64 in LayoutBox> = index<LayoutBox>(cur);
+
+      // Advance sibling pointer for current container frame before descending.
+      stack_next[sp] = nodes[ni].next_sibling;
+
+      lease disp: u8 = nodes[ni].display;
+      if disp == DISPLAY_NONE {
+        continue;
+      }
+
+      lease kind: u8 = nodes[ni].kind;
+      lease tag: u8 = nodes[ni].tag;
+      lease margin: u64 = u64(nodes[ni].margin_px);
+      lease pad: u64 = u64(nodes[ni].pad_px);
+      lease req_w: u64 = u64(nodes[ni].req_w);
+      lease req_h: u64 = u64(nodes[ni].req_h);
+      lease text_len: u64 = u64(nodes[ni].text_len);
+      lease font_px: u64 = u64(nodes[ni].font_px);
+
+      lease px: u64 = u64(stack_x[sp]);
+      lease py: u64 = u64(stack_y[sp]);
+      lease pw: u64 = u64(stack_w[sp]);
+
+      lease bx: u64 = px + margin;
+      lease by: u64 = py + margin;
+      lease margin2: u64 = margin * 2;
+      lease pad2: u64 = pad * 2;
+
+      lease bw: u64 = 0;
+      if req_w > 0 {
+        bw = req_w;
+      } else if tag == TAG_CANVAS {
+        bw = DEFAULT_CANVAS_W;
+      } else if pw > margin2 {
+        bw = pw - margin2;
+      }
+
+      lease cx: u64 = bx + pad;
+      lease cy: u64 = by + pad;
+      lease cw: u64 = 0;
+      if bw > pad2 {
+        cw = bw - pad2;
+      }
+
+      // Compute intrinsic content height for text, canvas, or explicit req_h.
+      lease ih: u64 = 0;
+      if kind == NODE_TEXT {
+        if text_len > 0 {
+          lease fpx: u64 = font_px;
+          if fpx == 0 {
+            fpx = DEFAULT_FONT_PX;
+          }
+          lease char_w: u64 = fpx >> 1;
+          if char_w == 0 {
+            char_w = 1;
+          }
+          lease line_h: u64 = fpx + (fpx >> 2);
+          lease chars_per_line: u64 = 1;
+          if cw >= char_w {
+            chars_per_line = cw / char_w;
+            if chars_per_line == 0 {
+              chars_per_line = 1;
+            }
+          }
+          lease lines: u64 = (text_len + chars_per_line - 1) / chars_per_line;
+          ih = lines * line_h;
+        }
+      } else if tag == TAG_CANVAS {
+        if req_h > 0 {
+          if req_h > pad2 {
+            ih = req_h - pad2;
+          }
+        } else {
+          ih = DEFAULT_CANVAS_H;
+        }
+      } else if req_h > 0 {
+        if req_h > pad2 {
+          ih = req_h - pad2;
+        }
+      }
+
+      out_boxes[bi].x = layout_clamp_i32(v: bx);
+      out_boxes[bi].y = layout_clamp_i32(v: by);
+      out_boxes[bi].w = layout_clamp_i32(v: bw);
+      out_boxes[bi].content_x = layout_clamp_i32(v: cx);
+      out_boxes[bi].content_y = layout_clamp_i32(v: cy);
+      out_boxes[bi].content_w = layout_clamp_i32(v: cw);
+
+      lease fc: u32 = nodes[ni].first_child;
+      lease fc_u64: u64 = u64(fc);
+      lease next_sp: u64 = sp + 1;
+      if fc_u64 < limit && fc_u64 < nodes.len && fc_u64 < out_boxes.len && kind != NODE_TEXT && tag != TAG_CANVAS && next_sp < LAYOUT_MAX_DEPTH {
+        // Save minimum intrinsic content height while laying out children.
+        out_boxes[bi].content_h = layout_clamp_i32(v: ih);
+        out_boxes[bi].h = layout_clamp_i32(v: ih + pad2);
+        sp = next_sp;
+        stack_node[sp] = cur_u32;
+        stack_x[sp] = layout_clamp_u32(v: cx);
+        stack_y[sp] = layout_clamp_u32(v: cy);
+        stack_w[sp] = layout_clamp_u32(v: cw);
+        stack_next[sp] = fc;
+      } else {
+        lease bh: u64 = ih + pad2;
+        if req_h > bh {
+          bh = req_h;
+        }
+        out_boxes[bi].content_h = layout_clamp_i32(v: ih);
+        out_boxes[bi].h = layout_clamp_i32(v: bh);
+        lease leaf_sp: u64 = sp & 63;
+        stack_y[leaf_sp] = layout_clamp_u32(v: by + bh + margin);
+      }
+    } else {
+      if sp == 0 {
+        break;
+      }
+      lease done_u32: u32 = stack_node[sp];
+      lease end_y: u64 = u64(stack_y[sp]);
+      sp -= 1;
+
+      lease done_idx: u64 = u64(done_u32);
+      if done_idx < limit && done_idx < nodes.len && done_idx < out_boxes.len {
+        lease dni: index<u64 in LayoutInput> = index<LayoutInput>(done_idx);
+        lease dbi: index<u64 in LayoutBox> = index<LayoutBox>(done_idx);
+
+        lease d_cy: u64 = u64(out_boxes[dbi].content_y);
+        lease child_h: u64 = 0;
+        if end_y > d_cy {
+          child_h = end_y - d_cy;
+        }
+        lease min_ch: u64 = u64(out_boxes[dbi].content_h);
+        lease final_ch: u64 = child_h;
+        if min_ch > final_ch {
+          final_ch = min_ch;
+        }
+
+        lease d_pad2: u64 = u64(nodes[dni].pad_px) * 2;
+        lease d_margin: u64 = u64(nodes[dni].margin_px);
+        lease d_req_h: u64 = u64(nodes[dni].req_h);
+        lease final_bh: u64 = final_ch + d_pad2;
+        if d_req_h > final_bh {
+          final_bh = d_req_h;
+          if final_bh > d_pad2 {
+            final_ch = final_bh - d_pad2;
+          } else {
+            final_ch = 0;
+          }
+        }
+
+        out_boxes[dbi].content_h = layout_clamp_i32(v: final_ch);
+        out_boxes[dbi].h = layout_clamp_i32(v: final_bh);
+
+        lease d_by: u64 = u64(out_boxes[dbi].y);
+        lease parent_sp: u64 = sp & 63;
+        stack_y[parent_sp] = layout_clamp_u32(v: d_by + final_bh + d_margin);
+      }
+    }
+  }
+
+  lease doc_h: u32 = stack_y[0];
+  if doc_h == 0 && vh_hint == 0 {
+    return 0;
+  }
+  return doc_h;
+}
+
+export proc layout_hit_test(
+  boxes: pool<LayoutBox>,
+  node_count: u32,
+  px: i32,
+  py: i32,
+) -> u32 {
+  lease limit: u64 = u64(node_count);
+  lease hit: u32 = LAYOUT_NONE;
+  lease px64: i64 = i64(px);
+  lease py64: i64 = i64(py);
+
+  for i in 0..boxes.len {
+    if i >= limit {
+      break;
+    }
+    lease bi: index<u64 in LayoutBox> = index<LayoutBox>(i);
+    lease bw: i64 = i64(boxes[bi].w);
+    lease bh: i64 = i64(boxes[bi].h);
+    if bw > 0 && bh > 0 {
+      lease bx: i64 = i64(boxes[bi].x);
+      lease by: i64 = i64(boxes[bi].y);
+      if px64 >= bx && py64 >= by {
+        if px64 < bx + bw && py64 < by + bh {
+          hit = u32(i);
+        }
+      }
+    }
+  }
+  return hit;
+}

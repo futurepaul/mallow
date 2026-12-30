@@ -1,0 +1,412 @@
+namespace mgrep
+
+/// Parsed CLI options for `mgrep`.
+pub struct Options {
+    pub count_only: bool
+    pub line_numbers: bool
+    pub scalar: bool
+    pub show_help: bool
+    pub pattern: str
+    pub targets: Vec<str>
+}
+
+pub enum ParseResult {
+    Ok(Options)
+    Help
+    Err(str)
+}
+
+pub fn usage() -> str {
+    """
+    mgrep — literal search powered by Mallow Lean-verified AVX2 kernels
+
+    Usage:
+      mgrep [-c] [-n] [--scalar] <pattern> <file-or-dir...>
+
+    Options:
+      -c, --count        Print only a count of matching lines per file
+      -n, --line-number  Prefix each matching line with its 1-based line number
+      --scalar           Use pure-Blood scalar layer (mallow_search.Search.Scalar)
+                         instead of Mallow AVX2 (mallow_search.Search.Live)
+      -h, --help         Show this help text
+    """
+}
+
+pub fn parse_args(args: Vec<str>) -> ParseResult {
+    let count_only = false
+    let line_numbers = false
+    let scalar = false
+    let after_dd = false
+    let positional: Vec<str> = []
+
+    for a in args {
+        if !after_dd && a == "--" {
+            after_dd = true
+            continue
+        }
+        if !after_dd && a.starts_with("-") && a.len() > 1 {
+            if a == "-h" || a == "--help" {
+                return .Help
+            } else if a == "-c" || a == "--count" {
+                count_only = true
+            } else if a == "-n" || a == "--line-number" {
+                line_numbers = true
+            } else if a == "--scalar" {
+                scalar = true
+            } else if a == "-cn" || a == "-nc" {
+                count_only = true
+                line_numbers = true
+            } else {
+                return .Err("unknown option '$a'")
+            }
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    if positional.len() < 2 {
+        return .Err("expected <pattern> and at least one <file-or-dir>")
+    }
+
+    let pattern = positional[0].clone()
+    let targets: Vec<str> = []
+    for i in 1..positional.len() {
+        targets.push(positional[i].clone())
+    }
+
+    .Ok(Options {
+        count_only,
+        line_numbers,
+        scalar,
+        show_help: false,
+        pattern,
+        targets,
+    })
+}
+
+/// Count matching lines in `data` using the provided `mallow_search.Search` layer.
+pub fn count_matching_lines(data: [u8], pattern: [u8]) -> u64 needs { mallow_search.Search } {
+    mallow_search.Search.mw_count_matching_lines_u8(data, pattern)
+}
+
+/// Formatting options for emitted matching lines.
+@derive(Copy)
+pub struct LineFormat {
+    pub show_filename: bool
+    pub show_line_numbers: bool
+}
+
+/// Search one chunk of complete lines (or final chunk at EOF), returning `(matches, next_line_no)`.
+/// Uses `mw_find_literal_u8`, `mw_memchr_u8`, and `mw_count_byte_u8` from `mallow_search.Search`
+/// so non-matching regions are scanned entirely inside the active search layer.
+pub fn search_lines_chunk(
+    data: [u8],
+    pattern: [u8],
+    file_label: str,
+    fmt: LineFormat,
+    start_line_no: u64,
+    mut out: std.bytes.Bytes
+) -> (u64, u64) needs { mallow_search.Search } {
+    let n = data.len()
+    if n == 0 {
+        return (0, start_line_no)
+    }
+
+    // Empty pattern matches every line (matching `rg -F ""`).
+    if pattern.len() == 0 {
+        let cur: u64 = 0
+        let line_no = start_line_no
+        let matches: u64 = 0
+        while cur < n {
+            let nl_rel = mallow_search.Search.mw_memchr_u8(data[cur..n], 10u8)
+            let line_end = cur + nl_rel
+            if fmt.show_filename {
+                out.push_str(file_label)
+                out.push_byte(58u8) // ':'
+            }
+            if fmt.show_line_numbers {
+                out.push_u64(line_no)
+                out.push_byte(58u8) // ':'
+            }
+            out.push_bytes(data[cur..line_end])
+            out.push_byte(10u8) // '\n'
+            matches += 1
+            line_no += 1
+            if line_end >= n {
+                break
+            }
+            cur = line_end + 1
+        }
+        return (matches, line_no)
+    }
+
+    let line_no = start_line_no
+    if pattern.len() > n {
+        if fmt.show_line_numbers {
+            line_no += mallow_search.Search.mw_count_byte_u8(data, 10u8)
+        }
+        return (0, line_no)
+    }
+
+    let cur: u64 = 0
+    let counted_up_to: u64 = 0
+    let matches: u64 = 0
+
+    while cur < n {
+        let rel = mallow_search.Search.mw_find_literal_u8(data[cur..n], pattern)
+        if rel >= n - cur {
+            break
+        }
+        let hit = cur + rel
+
+        // Scan backward within [cur..hit] to find start of the matching line.
+        let line_start = hit
+        while line_start > cur && data[line_start - 1] != 10u8 {
+            line_start -= 1
+        }
+
+        // Advance forward with SIMD memchr to find end of the matching line.
+        let nl_rel = mallow_search.Search.mw_memchr_u8(data[hit..n], 10u8)
+        let line_end = hit + nl_rel
+
+        if fmt.show_line_numbers {
+            if line_start > counted_up_to {
+                line_no += mallow_search.Search.mw_count_byte_u8(data[counted_up_to..line_start], 10u8)
+            }
+            counted_up_to = line_start
+        }
+
+        if fmt.show_filename {
+            out.push_str(file_label)
+            out.push_byte(58u8) // ':'
+        }
+        if fmt.show_line_numbers {
+            out.push_u64(line_no)
+            out.push_byte(58u8) // ':'
+        }
+        out.push_bytes(data[line_start..line_end])
+        out.push_byte(10u8) // '\n'
+        matches += 1
+
+        if line_end >= n {
+            counted_up_to = n
+            break
+        }
+        cur = line_end + 1
+        if fmt.show_line_numbers {
+            line_no += 1
+            counted_up_to = cur
+        }
+    }
+
+    if fmt.show_line_numbers && counted_up_to < n {
+        line_no += mallow_search.Search.mw_count_byte_u8(data[counted_up_to..n], 10u8)
+    }
+    (matches, line_no)
+}
+
+priv fn flush_out(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    if out.is_empty() {
+        return true
+    }
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("mgrep: stdout write failed: $kind")
+            false
+        }
+    }
+    out.clear()
+    ok
+}
+
+priv fn walk_dir_rec(dir: str, mut files: Vec<str>, mut had_err: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("mgrep: cannot read directory '$dir': $kind")
+            had_err = true
+            return
+        }
+    }
+    for e in entries {
+        let child = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => {
+                walk_dir_rec(child, mut files, mut had_err)
+            }
+            .File => {
+                files.push(move child)
+            }
+            .Symlink | .Other => {}
+        }
+    }
+}
+
+priv fn collect_targets(targets: Vec<str>, mut files: Vec<str>, mut any_dir: bool, mut had_err: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    for t in targets {
+        let listed = try std.sys.Fs.list(t)
+        if listed.is_ok() {
+            any_dir = true
+            walk_dir_rec(t, mut files, mut had_err)
+        } else {
+            files.push(t.clone())
+        }
+    }
+}
+
+priv fn last_newline(data: [u8]) -> Option<u64> {
+    let i = data.len()
+    while i > 0 {
+        i -= 1
+        if data[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Stream-search a single file using a fixed L2-resident buffer (256 KiB),
+/// avoiding multi-MB heap allocations and anonymous page-fault overhead.
+priv fn search_file_streaming(
+    path: str,
+    opts: Options,
+    fmt: LineFormat,
+    mut read_buf: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+    mut had_err: bool
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, mallow_search.Search } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("mgrep: cannot open '$path': $kind")
+            had_err = true
+            return 0
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    read_buf.clear()
+    let file_matches: u64 = 0
+    let line_no: u64 = 1
+
+    loop {
+        let n_read = std.sys.Fs.read_some(fd, mut read_buf) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("mgrep: cannot read '$path': $kind")
+                had_err = true
+                return file_matches
+            }
+        }
+        if n_read == 0 {
+            if !read_buf.is_empty() {
+                if opts.count_only {
+                    file_matches += count_matching_lines(read_buf, opts.pattern)
+                } else {
+                    let res = search_lines_chunk(read_buf, opts.pattern, path, fmt, line_no, mut out)
+                    file_matches += res.0
+                }
+            }
+            break
+        }
+        if last_newline(read_buf) is .Some(last_nl) {
+            let chunk_end = last_nl + 1
+            if opts.count_only {
+                file_matches += count_matching_lines(read_buf.view_of()[0..chunk_end], opts.pattern)
+            } else {
+                let res = search_lines_chunk(
+                    read_buf.view_of()[0..chunk_end],
+                    opts.pattern,
+                    path,
+                    fmt,
+                    line_no,
+                    mut out
+                )
+                file_matches += res.0
+                line_no = res.1
+            }
+            read_buf.consume(chunk_end)
+            if out.len() >= 65536 {
+                if !flush_out(mut out) {
+                    had_err = true
+                    return file_matches
+                }
+            }
+        }
+    }
+
+    if opts.count_only && file_matches > 0 {
+        if fmt.show_filename {
+            out.push_str(path)
+            out.push_byte(58u8)
+        }
+        out.push_u64(file_matches)
+        out.push_byte(10u8)
+    }
+    file_matches
+}
+
+priv fn run_search(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, mallow_search.Search } {
+    let files: Vec<str> = []
+    let any_dir = false
+    let had_err = false
+    collect_targets(opts.targets, mut files, mut any_dir, mut had_err)
+
+    let fmt = LineFormat {
+        show_filename: any_dir || files.len() > 1,
+        show_line_numbers: opts.line_numbers,
+    }
+    let total_matches: u64 = 0
+    // 256 KiB streaming buffer stays hot in L2 cache across chunks and files.
+    let read_buf = std.bytes.Bytes.with_capacity(262144)
+    let out = std.bytes.Bytes.with_capacity(65536)
+
+    for path in files {
+        total_matches += search_file_streaming(path, opts, fmt, mut read_buf, mut out, mut had_err)
+        if out.len() >= 65536 {
+            if !flush_out(mut out) {
+                return 2
+            }
+        }
+    }
+
+    if !flush_out(mut out) {
+        return 2
+    }
+    if had_err {
+        return 2
+    }
+    if total_matches > 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        match parse_args(args) {
+            .Help => {
+                std.sys.Stdio.write_out(usage()) catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("mgrep: stdout write failed: $kind")
+                        return 2
+                    }
+                }
+                0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("mgrep: $msg\n\n${usage()}")
+                2
+            }
+            .Ok(opts) => {
+                if opts.scalar {
+                    provide { mallow_search.Search.Scalar } {
+                        run_search(opts)
+                    }
+                } else {
+                    provide { mallow_search.Search.Live } {
+                        run_search(opts)
+                    }
+                }
+            }
+        }
+    }
+}

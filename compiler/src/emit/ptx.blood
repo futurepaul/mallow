@@ -56,11 +56,48 @@ pub fn emit_ptx(ir: mallow.ir.IrModule) -> str {
     }
 }
 
+// Keep control flow, memory operands and predication structured until the
+// final render. PtxMach.decodePtx checks the resulting bytes independently.
+priv enum PtxInsn {
+    Label(str)
+    Bra { guard: str, target: str }
+    Param { ty: str, dst: str, name: str }
+    Alu { op: str, dst: str, args: Vec<str> }
+    Cvt { types: str, dst: str, src: str }
+    Setp { cmp_ty: str, dst: str, lhs: str, rhs: str }
+    Unpack(str)
+    Warp { op: str, dst: str, args: Vec<str> }
+    Mem { write: bool, space: str, ty: str, addr: str, regs: str }
+    Barrier
+    Ret
+    Trap(str)
+}
+
+priv fn render_ptx_insn(insn: PtxInsn) -> str {
+    match insn {
+        .Label(name) => "$name:"
+        .Bra { guard, target } => if guard.is_empty() { "    bra $target;" } else { "    $guard bra $target;" }
+        .Param { ty, dst, name } => "    ld.param.$ty $dst, [$name];"
+        .Alu { op, dst, args } => "    $op $dst, ${std.text.join(args, ", ")};"
+        .Cvt { types, dst, src } => "    cvt.$types $dst, $src;"
+        .Setp { cmp_ty, dst, lhs, rhs } => "    setp.$cmp_ty $dst, $lhs, $rhs;"
+        .Unpack(src) => "    mov.b32 {%_h0, %_h1}, $src;"
+        .Warp { op, dst, args } => "    $op $dst, ${std.text.join(args, ", ")}, 0xffffffff;"
+        .Mem { write, space, ty, addr, regs } => {
+            if write { "    st.$space.$ty [$addr], $regs;" }
+            else { "    ld.$space.$ty $regs, [$addr];" }
+        }
+        .Barrier => "    bar.sync 0;"
+        .Ret => "    ret;"
+        .Trap(pred) => "    @!$pred trap;"
+    }
+}
+
 priv struct PtxBuilder {
     pr: mallow.ir.IrProc
     val_ty: Vec<mallow.isa.PtxType>
     is_fat: Vec<bool>
-    lines: Vec<str>
+    code: Vec<PtxInsn>
     diags: Vec<mallow.diag.Diag>
 }
 
@@ -76,7 +113,7 @@ priv fn emit_ptx_proc(pr: mallow.ir.IrProc, elided: Set<u64>) -> Result<str, Vec
         is_fat.push(vm.ty.is_fat_handle())
     }
 
-    let b = PtxBuilder { pr: pr.clone(), val_ty, is_fat, lines: [], diags: [] }
+    let b = PtxBuilder { pr: pr.clone(), val_ty, is_fat, code: [], diags: [] }
 
     // Validate slots up front: PTX only supports `shared` arrays (`[T; N]`), never non-shared `slot` or scalar `shared`.
     for sl in pr.slots {
@@ -99,16 +136,16 @@ priv fn emit_ptx_proc(pr: mallow.ir.IrProc, elided: Set<u64>) -> Result<str, Vec
             continue
         }
         if p.ty.is_fat_handle() {
-            b.lines.push("    ld.param.u64 %p$vi, [param_${p.name}_ptr];")
-            b.lines.push("    ld.param.u64 %l$vi, [param_${p.name}_len];")
+            b.code.push(.Param { ty: "u64", dst: "%p$vi", name: "param_${p.name}_ptr" })
+            b.code.push(.Param { ty: "u64", dst: "%l$vi", name: "param_${p.name}_len" })
         } else {
             let pt = b.val_ty[vi.to_u64()]
             if pt is .Pred {
-                b.lines.push("    ld.param.u32 %_t0, [param_${p.name}];")
-                b.lines.push("    setp.ne.u32 %r$vi, %_t0, 0;")
+                b.code.push(.Param { ty: "u32", dst: "%_t0", name: "param_${p.name}" })
+                b.code.push(.Setp { cmp_ty: "ne.u32", dst: "%r$vi", lhs: "%_t0", rhs: "0" })
             } else {
                 let param_suf = ptx_param_suffix(pt)
-                b.lines.push("    ld.param.$param_suf %r$vi, [param_${p.name}];")
+                b.code.push(.Param { ty: param_suf.clone(), dst: "%r$vi", name: "param_${p.name}" })
                 emit_ptx_narrow_trunc(mut b, vi)
             }
         }
@@ -117,7 +154,7 @@ priv fn emit_ptx_proc(pr: mallow.ir.IrProc, elided: Set<u64>) -> Result<str, Vec
     // Lower every basic block & CFG edge
     for bi in 0..pr.blocks.len() {
         if bi > 0 {
-            b.lines.push("$$L_${pr.name}_bb${bi}:")
+            b.code.push(.Label("$$L_${pr.name}_bb${bi}"))
         }
         let blk = pr.blocks[bi]
         let s = blk.op_start.to_u64()
@@ -201,8 +238,8 @@ priv fn emit_ptx_proc(pr: mallow.ir.IrProc, elided: Set<u64>) -> Result<str, Vec
     }
     out.push("\n")
 
-    for line in b.lines {
-        out.push(line)
+    for insn in b.code {
+        out.push(render_ptx_insn(insn))
         out.push("\n")
     }
     out.push("}\n")
@@ -247,16 +284,16 @@ priv fn ptx_reg_move(mut b: PtxBuilder, dst_vi: u32, src_vi: u32) {
     if dt.is_vec4() && st.is_vec4() {
         let suf = if dt is .F32x4 { "f32" } else { "u32" }
         for lane in 0..4 {
-            b.lines.push("    mov.$suf %v${dst_vi}_$lane, %v${src_vi}_$lane;")
+            b.code.push(.Alu { op: "mov.$suf", dst: "%v${dst_vi}_$lane", args: ["%v${src_vi}_$lane"] })
         }
     } else if dt.is_vec4() && !st.is_vec4() {
         let suf = if dt is .F32x4 { "f32" } else { "u32" }
         for lane in 0..4 {
-            b.lines.push("    mov.$suf %v${dst_vi}_$lane, %r$src_vi;")
+            b.code.push(.Alu { op: "mov.$suf", dst: "%v${dst_vi}_$lane", args: ["%r$src_vi"] })
         }
     } else if dt == st {
         let suf = ptx_reg_op_suffix(dt)
-        b.lines.push("    mov.$suf %r$dst_vi, %r$src_vi;")
+        b.code.push(.Alu { op: "mov.$suf", dst: "%r$dst_vi", args: ["%r$src_vi"] })
     } else {
         emit_ptx_cvt(mut b, "%r$dst_vi", dt, "%r$src_vi", st)
     }
@@ -283,14 +320,14 @@ priv fn emit_ptx_narrow_trunc(mut b: PtxBuilder, vi: u32) {
     let reg = "%r$vi"
     let bits = mallow.ir.storage_bytes(ty).to_u64() * 8
     if ty is .Prim(.F16) {
-        b.lines.push("    cvt.rn.f16.f32 %_h0, $reg;")
-        b.lines.push("    cvt.f32.f16 $reg, %_h0;")
+        b.code.push(.Cvt { types: "rn.f16.f32", dst: "%_h0", src: reg.clone() })
+        b.code.push(.Cvt { types: "f32.f16", dst: reg.clone(), src: "%_h0" })
     } else if mallow.ir.is_signed_scalar(ty) {
         let shift = mallow.ir.compute_bits(ty) - bits
-        b.lines.push("    shl.b32 $reg, $reg, $shift;")
-        b.lines.push("    shr.s32 $reg, $reg, $shift;")
+        b.code.push(.Alu { op: "shl.b32", dst: reg.clone(), args: [reg.clone(), "$shift"] })
+        b.code.push(.Alu { op: "shr.s32", dst: reg.clone(), args: [reg.clone(), "$shift"] })
     } else {
-        b.lines.push("    and.b32 $reg, $reg, ${mallow.ir.scalar_mask(bits)};")
+        b.code.push(.Alu { op: "and.b32", dst: reg.clone(), args: [reg.clone(), "${mallow.ir.scalar_mask(bits)}"] })
     }
 }
 
@@ -332,30 +369,30 @@ priv fn emit_ptx_cvt(
     let ss = ptx_reg_op_suffix(st)
     if st is .Pred {
         if dt is .Pred {
-            b.lines.push("    mov.pred $dst, $src;")
+            b.code.push(.Alu { op: "mov.pred", dst: dst.clone(), args: [src.clone()] })
         } else if dt.is_float() {
-            b.lines.push("    selp.f32 $dst, 0f3F800000, 0f00000000, $src;")
+            b.code.push(.Alu { op: "selp.f32", dst: dst.clone(), args: ["0f3F800000", "0f00000000", src.clone()] })
         } else {
-            b.lines.push("    selp.$ds $dst, 1, 0, $src;")
+            b.code.push(.Alu { op: "selp.$ds", dst: dst.clone(), args: ["1", "0", src.clone()] })
         }
     } else if dt is .Pred {
         if st.is_float() {
-            b.lines.push("    setp.neu.f32 $dst, $src, 0f00000000;")
+            b.code.push(.Setp { cmp_ty: "neu.f32", dst: dst.clone(), lhs: src.clone(), rhs: "0f00000000" })
         } else {
-            b.lines.push("    setp.ne.$ss $dst, $src, 0;")
+            b.code.push(.Setp { cmp_ty: "ne.$ss", dst: dst.clone(), lhs: src.clone(), rhs: "0" })
         }
     } else if ds == ss {
-        b.lines.push("    mov.$ds $dst, $src;")
+        b.code.push(.Alu { op: "mov.$ds", dst: dst.clone(), args: [src.clone()] })
     } else if dt.is_float() && !st.is_float() {
-        b.lines.push("    cvt.rn.f32.$ss $dst, $src;")
+        b.code.push(.Cvt { types: "rn.f32.$ss", dst: dst.clone(), src: src.clone() })
     } else if !dt.is_float() && st.is_float() {
-        b.lines.push("    cvt.rzi.$ds.f32 $dst, $src;")
+        b.code.push(.Cvt { types: "rzi.$ds.f32", dst: dst.clone(), src: src.clone() })
     } else if (ds == "u32" && ss == "s32") || (ds == "s32" && ss == "u32") {
-        b.lines.push("    mov.b32 $dst, $src;")
+        b.code.push(.Alu { op: "mov.b32", dst: dst.clone(), args: [src.clone()] })
     } else if (ds == "u64" && ss == "s64") || (ds == "s64" && ss == "u64") {
-        b.lines.push("    mov.b64 $dst, $src;")
+        b.code.push(.Alu { op: "mov.b64", dst: dst.clone(), args: [src.clone()] })
     } else {
-        b.lines.push("    cvt.$ds.$ss $dst, $src;")
+        b.code.push(.Cvt { types: "$ds.$ss", dst: dst.clone(), src: src.clone() })
     }
 }
 
@@ -363,19 +400,19 @@ priv fn emit_ptx_typed_load(mut b: PtxBuilder, space: str, d: u32, et: mallow.is
     let dt = b.val_ty[d.to_u64()]
     match et {
         .F16 => {
-            b.lines.push("    ld.$space.u16 %_h0, [%_a0];")
+            b.code.push(.Mem { write: false, space: space.clone(), ty: "u16", addr: "%_a0", regs: "%_h0" })
             if dt is .F16 | .F32 {
-                b.lines.push("    cvt.f32.f16 %r$d, %_h0;")
+                b.code.push(.Cvt { types: "f32.f16", dst: "%r$d", src: "%_h0" })
             } else {
-                b.lines.push("    cvt.f32.f16 %_ft0, %_h0;")
+                b.code.push(.Cvt { types: "f32.f16", dst: "%_ft0", src: "%_h0" })
                 emit_ptx_cvt(mut b, "%r$d", dt, "%_ft0", .F32)
             }
         }
         .Pred => {
-            b.lines.push("    ld.$space.u8 %_t0, [%_a0];")
-            b.lines.push("    and.b32 %_t0, %_t0, 1;")
+            b.code.push(.Mem { write: false, space: space.clone(), ty: "u8", addr: "%_a0", regs: "%_t0" })
+            b.code.push(.Alu { op: "and.b32", dst: "%_t0", args: ["%_t0", "1"] })
             if dt is .Pred {
-                b.lines.push("    setp.ne.u32 %r$d, %_t0, 0;")
+                b.code.push(.Setp { cmp_ty: "ne.u32", dst: "%r$d", lhs: "%_t0", rhs: "0" })
             } else {
                 emit_ptx_cvt(mut b, "%r$d", dt, "%_t0", .U32)
             }
@@ -383,10 +420,10 @@ priv fn emit_ptx_typed_load(mut b: PtxBuilder, space: str, d: u32, et: mallow.is
         _ => {
             let suf = et.ptx_suffix()
             if ptx_reg_op_suffix(dt) == ptx_reg_op_suffix(et) {
-                b.lines.push("    ld.$space.$suf %r$d, [%_a0];")
+                b.code.push(.Mem { write: false, space: space.clone(), ty: suf.clone(), addr: "%_a0", regs: "%r$d" })
             } else {
                 let tmp = ptx_scratch_for_type(et, false)
-                b.lines.push("    ld.$space.$suf $tmp, [%_a0];")
+                b.code.push(.Mem { write: false, space: space.clone(), ty: suf.clone(), addr: "%_a0", regs: tmp.clone() })
                 emit_ptx_cvt(mut b, "%r$d", dt, tmp, et)
             }
         }
@@ -397,19 +434,19 @@ priv fn emit_ptx_typed_store(mut b: PtxBuilder, space: str, val_vi: u32, et: mal
     match et {
         .F16 => {
             let vreg = ensure_ptx_operand_ex(mut b, val_vi, .F32, false)
-            b.lines.push("    cvt.rn.f16.f32 %_h0, $vreg;")
-            b.lines.push("    st.$space.u16 [%_a0], %_h0;")
+            b.code.push(.Cvt { types: "rn.f16.f32", dst: "%_h0", src: vreg.clone() })
+            b.code.push(.Mem { write: true, space: space.clone(), ty: "u16", addr: "%_a0", regs: "%_h0" })
         }
         .Pred => {
             let vreg = ensure_ptx_operand_ex(mut b, val_vi, .U32, false)
-            b.lines.push("    st.$space.u8 [%_a0], $vreg;")
+            b.code.push(.Mem { write: true, space: space.clone(), ty: "u8", addr: "%_a0", regs: vreg.clone() })
         }
         .U8 | .U16 | .U32 | .S8 | .S16 | .S32 | .F32 | .U64 | .S64 => {
             let rt = if et is .U8 | .U16 { mallow.isa.PtxType.U32 }
                 else if et is .S8 | .S16 { mallow.isa.PtxType.S32 }
                 else { et }
             let vreg = ensure_ptx_operand_ex(mut b, val_vi, rt, false)
-            b.lines.push("    st.$space.${et.ptx_suffix()} [%_a0], $vreg;")
+            b.code.push(.Mem { write: true, space: space.clone(), ty: "${et.ptx_suffix()}", addr: "%_a0", regs: vreg.clone() })
         }
         .F32x4 | .U32x4 => ptx_err(mut b, b.pr.span, "vector value requires a vector store")
     }
@@ -422,13 +459,13 @@ priv fn emit_ptx_addr(mut b: PtxBuilder, base_expr: str, idx_vi: u32, elem_size:
         let ireg = if it is .U64 {
             "%r$idx_vi"
         } else {
-            b.lines.push("    mov.b64 %_t64, %r$idx_vi;")
+            b.code.push(.Alu { op: "mov.b64", dst: "%_t64", args: ["%r$idx_vi"] })
             "%_t64"
         }
         if elem_size <= 1 {
-            b.lines.push("    mov.u64 %_a1, $ireg;")
+            b.code.push(.Alu { op: "mov.u64", dst: "%_a1", args: [ireg.clone()] })
         } else {
-            b.lines.push("    mul.lo.u64 %_a1, $ireg, $elem_size;")
+            b.code.push(.Alu { op: "mul.lo.u64", dst: "%_a1", args: [ireg.clone(), "$elem_size"] })
         }
     } else {
         let ireg = if it is .U8 | .U16 | .U32 {
@@ -437,16 +474,16 @@ priv fn emit_ptx_addr(mut b: PtxBuilder, base_expr: str, idx_vi: u32, elem_size:
             ensure_ptx_operand_ex(mut b, idx_vi, .U32, false)
         }
         if elem_size <= 1 {
-            b.lines.push("    cvt.u64.u32 %_a1, $ireg;")
+            b.code.push(.Cvt { types: "u64.u32", dst: "%_a1", src: ireg.clone() })
         } else {
-            b.lines.push("    mul.wide.u32 %_a1, $ireg, $elem_size;")
+            b.code.push(.Alu { op: "mul.wide.u32", dst: "%_a1", args: [ireg.clone(), "$elem_size"] })
         }
     }
     if base_expr.starts_with("%") {
-        b.lines.push("    add.u64 %_a0, $base_expr, %_a1;")
+        b.code.push(.Alu { op: "add.u64", dst: "%_a0", args: [base_expr.clone(), "%_a1"] })
     } else {
-        b.lines.push("    mov.u64 %_a0, $base_expr;")
-        b.lines.push("    add.u64 %_a0, %_a0, %_a1;")
+        b.code.push(.Alu { op: "mov.u64", dst: "%_a0", args: [base_expr.clone()] })
+        b.code.push(.Alu { op: "add.u64", dst: "%_a0", args: ["%_a0", "%_a1"] })
     }
 }
 
@@ -469,25 +506,25 @@ priv fn emit_ptx_block_edges(mut b: PtxBuilder, bi: u64) {
         let cv = if te.kind is .CondTrue(v) { v.idx } else { 0u32 }
         let p_reg = ptx_condition(mut b, cv)
         if te.args.is_empty() {
-            b.lines.push("    @$p_reg bra $$L_${b.pr.name}_bb${te.to.idx};")
+            b.code.push(.Bra { guard: "@$p_reg", target: "$$L_${b.pr.name}_bb${te.to.idx}" })
             if false_ei is .Some(fei) {
                 let fe = b.pr.edges[fei]
                 emit_ptx_edge_moves(mut b, fe.to.idx, fe.args.clone())
                 if fe.to.idx.to_u64() != bi + 1 {
-                    b.lines.push("    bra $$L_${b.pr.name}_bb${fe.to.idx};")
+                    b.code.push(.Bra { guard: "", target: "$$L_${b.pr.name}_bb${fe.to.idx}" })
                 }
             }
         } else {
             let skip = "$$L_${b.pr.name}_f${bi}"
-            b.lines.push("    @!$p_reg bra $skip;")
+            b.code.push(.Bra { guard: "@!$p_reg", target: skip.clone() })
             emit_ptx_edge_moves(mut b, te.to.idx, te.args.clone())
-            b.lines.push("    bra $$L_${b.pr.name}_bb${te.to.idx};")
-            b.lines.push("$skip:")
+            b.code.push(.Bra { guard: "", target: "$$L_${b.pr.name}_bb${te.to.idx}" })
+            b.code.push(.Label(skip.clone()))
             if false_ei is .Some(fei) {
                 let fe = b.pr.edges[fei]
                 emit_ptx_edge_moves(mut b, fe.to.idx, fe.args.clone())
                 if fe.to.idx.to_u64() != bi + 1 {
-                    b.lines.push("    bra $$L_${b.pr.name}_bb${fe.to.idx};")
+                    b.code.push(.Bra { guard: "", target: "$$L_${b.pr.name}_bb${fe.to.idx}" })
                 }
             }
         }
@@ -495,7 +532,7 @@ priv fn emit_ptx_block_edges(mut b: PtxBuilder, bi: u64) {
         let ue = b.pr.edges[uei]
         emit_ptx_edge_moves(mut b, ue.to.idx, ue.args.clone())
         if ue.to.idx.to_u64() != bi + 1 {
-            b.lines.push("    bra $$L_${b.pr.name}_bb${ue.to.idx};")
+            b.code.push(.Bra { guard: "", target: "$$L_${b.pr.name}_bb${ue.to.idx}" })
         }
     }
 }
@@ -545,7 +582,7 @@ priv fn emit_ptx_edge_moves(mut b: PtxBuilder, dst_bb: u32, args: Vec<mallow.ir.
                 let suf = if hdt is .F32x4 { "f32" } else { "u32" }
                 let spref = if hdt is .F32x4 { "%_ft" } else { "%_t" }
                 for lane in 0..4 {
-                    b.lines.push("    mov.$suf ${spref}$lane, %v${hd}_$lane;")
+                    b.code.push(.Alu { op: "mov.$suf", dst: "${spref}$lane", args: ["%v${hd}_$lane"] })
                 }
                 let cur_d = hd
                 while true {
@@ -562,7 +599,7 @@ priv fn emit_ptx_edge_moves(mut b: PtxBuilder, dst_bb: u32, args: Vec<mallow.ir.
                     rem -= 1
                     if s == hd {
                         for lane in 0..4 {
-                            b.lines.push("    mov.$suf %v${cur_d}_$lane, ${spref}$lane;")
+                            b.code.push(.Alu { op: "mov.$suf", dst: "%v${cur_d}_$lane", args: ["${spref}$lane"] })
                         }
                         break
                     } else {
@@ -573,7 +610,7 @@ priv fn emit_ptx_edge_moves(mut b: PtxBuilder, dst_bb: u32, args: Vec<mallow.ir.
             } else {
                 let tmp = ptx_scratch_for_type(hdt, true)
                 let hsuf = ptx_reg_op_suffix(hdt)
-                b.lines.push("    mov.$hsuf $tmp, %r$hd;")
+                b.code.push(.Alu { op: "mov.$hsuf", dst: tmp.clone(), args: ["%r$hd"] })
                 let cur_d = hd
                 while true {
                     let next_idx: Option<u64> = .None
@@ -609,18 +646,18 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             if dt is .F32x4 {
                 let lit = if !float_text.is_empty() { ptx_float_hex(float_text) } else { ptx_float_hex("$value.0") }
                 for lane in 0..4 {
-                    b.lines.push("    mov.f32 %v${d}_$lane, $lit;")
+                    b.code.push(.Alu { op: "mov.f32", dst: "%v${d}_$lane", args: [lit.clone()] })
                 }
             } else if dt is .F32 | .F16 {
                 let lit = if !float_text.is_empty() { ptx_float_hex(float_text) } else { ptx_float_hex("$value.0") }
-                b.lines.push("    mov.f32 %r$d, $lit;")
+                b.code.push(.Alu { op: "mov.f32", dst: "%r$d", args: [lit.clone()] })
                 if dt is .F16 {
                     emit_ptx_narrow_trunc(mut b, d)
                 }
             } else if dt is .Pred {
-                b.lines.push("    setp.ne.u32 %r$d, $value, 0;")
+                b.code.push(.Setp { cmp_ty: "ne.u32", dst: "%r$d", lhs: "$value", rhs: "0" })
             } else {
-                b.lines.push("    mov.${ptx_reg_op_suffix(dt)} %r$d, $value;")
+                b.code.push(.Alu { op: "mov.${ptx_reg_op_suffix(dt)}", dst: "%r$d", args: ["$value"] })
                 emit_ptx_narrow_trunc(mut b, d)
             }
         }
@@ -629,8 +666,8 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             let narrow = dt.narrows_copy_from(b.pr.vals[src.idx.to_u64()].ty)
             if narrow && dt is .Prim(.Bool) {
                 let s = ensure_ptx_operand_ex(mut b, src.idx, .U32, false)
-                b.lines.push("    and.b32 %_t0, $s, 1;")
-                b.lines.push("    setp.ne.u32 %r${dst.idx}, %_t0, 0;")
+                b.code.push(.Alu { op: "and.b32", dst: "%_t0", args: [s.clone(), "1"] })
+                b.code.push(.Setp { cmp_ty: "ne.u32", dst: "%r${dst.idx}", lhs: "%_t0", rhs: "0" })
             } else {
                 ptx_reg_move(mut b, dst.idx, src.idx)
                 if narrow { emit_ptx_narrow_trunc(mut b, dst.idx) }
@@ -655,8 +692,8 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             let a = ensure_ptx_operand_ex(mut b, true_val.idx, ty, false)
             let f = ensure_ptx_operand_ex(mut b, false_val.idx, ty, true)
             let out = if dt is .Pred { "%_t0" } else { "%r${dst.idx}" }
-            b.lines.push("    selp.${ptx_reg_op_suffix(ty)} $out, $a, $f, %r${cond.idx};")
-            if dt is .Pred { b.lines.push("    setp.ne.u32 %r${dst.idx}, $out, 0;") }
+            b.code.push(.Alu { op: "selp.${ptx_reg_op_suffix(ty)}", dst: out.clone(), args: [a.clone(), f.clone(), "%r${cond.idx}"] })
+            if dt is .Pred { b.code.push(.Setp { cmp_ty: "ne.u32", dst: "%r${dst.idx}", lhs: out.clone(), rhs: "0" }) }
         }
         .UnOp { dst, op: uop, operand } => {
             let d = dst.idx
@@ -669,36 +706,36 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             }
             if dt is .F32x4 {
                 for lane in 0..4 {
-                    b.lines.push("    neg.f32 %v${d}_$lane, %v${s}_$lane;")
+                    b.code.push(.Alu { op: "neg.f32", dst: "%v${d}_$lane", args: ["%v${s}_$lane"] })
                 }
             } else if uop is .BitNot && dt is .Pred && !(st is .Pred) {
                 let sreg = ensure_ptx_operand_ex(mut b, s, .U32, false)
-                b.lines.push("    and.b32 %_t0, $sreg, 1;")
-                b.lines.push("    setp.eq.u32 %r$d, %_t0, 0;")
+                b.code.push(.Alu { op: "and.b32", dst: "%_t0", args: [sreg.clone(), "1"] })
+                b.code.push(.Setp { cmp_ty: "eq.u32", dst: "%r$d", lhs: "%_t0", rhs: "0" })
             } else if uop is .Not || (uop is .BitNot && st is .Pred) {
                 if st is .Pred {
                     if dt is .Pred {
-                        b.lines.push("    not.pred %r$d, %r$s;")
+                        b.code.push(.Alu { op: "not.pred", dst: "%r$d", args: ["%r$s"] })
                     } else {
-                        b.lines.push("    not.pred %_p0, %r$s;")
+                        b.code.push(.Alu { op: "not.pred", dst: "%_p0", args: ["%r$s"] })
                         emit_ptx_cvt(mut b, "%r$d", dt, "%_p0", .Pred)
                     }
                 } else {
                     let sreg = ensure_ptx_operand_ex(mut b, s, st, false)
                     if dt is .Pred {
-                        b.lines.push("    setp.eq.${ptx_reg_op_suffix(st)} %r$d, $sreg, 0;")
+                        b.code.push(.Setp { cmp_ty: "eq.${ptx_reg_op_suffix(st)}", dst: "%r$d", lhs: sreg.clone(), rhs: "0" })
                     } else {
-                        b.lines.push("    setp.eq.${ptx_reg_op_suffix(st)} %_p0, $sreg, 0;")
+                        b.code.push(.Setp { cmp_ty: "eq.${ptx_reg_op_suffix(st)}", dst: "%_p0", lhs: sreg.clone(), rhs: "0" })
                         emit_ptx_cvt(mut b, "%r$d", dt, "%_p0", .Pred)
                     }
                 }
             } else if uop is .Neg {
                 let sreg = ensure_ptx_operand_ex(mut b, s, dt, false)
-                b.lines.push("    neg.${ptx_reg_op_suffix(dt)} %r$d, $sreg;")
+                b.code.push(.Alu { op: "neg.${ptx_reg_op_suffix(dt)}", dst: "%r$d", args: [sreg.clone()] })
                 emit_ptx_narrow_trunc(mut b, d)
             } else {
                 let sreg = ensure_ptx_operand_ex(mut b, s, dt, false)
-                b.lines.push("    not.${ptx_reg_bit_suffix(dt)} %r$d, $sreg;")
+                b.code.push(.Alu { op: "not.${ptx_reg_bit_suffix(dt)}", dst: "%r$d", args: [sreg.clone()] })
                 emit_ptx_narrow_trunc(mut b, d)
             }
         }
@@ -708,22 +745,22 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
         .LoadLayoutField { dst, base, layout_name, field, offset } => {
             let d = dst.idx
             if layout_name == "fat_handle" && field == "len" {
-                b.lines.push("    mov.u64 %r$d, %l${base.idx};")
+                b.code.push(.Alu { op: "mov.u64", dst: "%r$d", args: ["%l${base.idx}"] })
             } else if layout_name == "local_id" {
-                b.lines.push("    mov.u32 %r$d, %tid.$field;")
+                b.code.push(.Alu { op: "mov.u32", dst: "%r$d", args: ["%tid.$field"] })
             } else if layout_name == "group_id" {
-                b.lines.push("    mov.u32 %r$d, %ctaid.$field;")
+                b.code.push(.Alu { op: "mov.u32", dst: "%r$d", args: ["%ctaid.$field"] })
             } else if layout_name == "workgroup_size" {
-                b.lines.push("    mov.u32 %r$d, %ntid.$field;")
+                b.code.push(.Alu { op: "mov.u32", dst: "%r$d", args: ["%ntid.$field"] })
             } else if layout_name == "global_id" {
-                b.lines.push("    mov.u32 %_t0, %ctaid.$field;")
-                b.lines.push("    mov.u32 %_t1, %ntid.$field;")
-                b.lines.push("    mov.u32 %_t2, %tid.$field;")
-                b.lines.push("    mad.lo.u32 %r$d, %_t0, %_t1, %_t2;")
+                b.code.push(.Alu { op: "mov.u32", dst: "%_t0", args: ["%ctaid.$field"] })
+                b.code.push(.Alu { op: "mov.u32", dst: "%_t1", args: ["%ntid.$field"] })
+                b.code.push(.Alu { op: "mov.u32", dst: "%_t2", args: ["%tid.$field"] })
+                b.code.push(.Alu { op: "mad.lo.u32", dst: "%r$d", args: ["%_t0", "%_t1", "%_t2"] })
             } else if layout_name == "f32x4" || layout_name == "u32x4" {
                 let lane = offset / 4
                 let suf = if layout_name == "f32x4" { "f32" } else { "u32" }
-                b.lines.push("    mov.$suf %r$d, %v${base.idx}_$lane;")
+                b.code.push(.Alu { op: "mov.$suf", dst: "%r$d", args: ["%v${base.idx}_$lane"] })
             } else {
                 ptx_err(mut b, span, "layout field load `${layout_name}.${field}` is unsupported in PTX emitter")
             }
@@ -769,24 +806,24 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             let regs = "{%v${v}_0, %v${v}_1, %v${v}_2, %v${v}_3}"
             if op is .VecLoad4 { .. } {
                 let cache = if vt is .U32x4 { ".cs" } else { "" }
-                b.lines.push("    ld.global${cache}.$suf $regs, [%_a0];")
+                b.code.push(.Mem { write: false, space: "global${cache}", ty: suf.clone(), addr: "%_a0", regs: regs.clone() })
             } else {
-                b.lines.push("    st.global.$suf [%_a0], $regs;")
+                b.code.push(.Mem { write: true, space: "global", ty: suf.clone(), addr: "%_a0", regs: regs.clone() })
             }
         }
         .UnpackF16x2 { dst_vec, lane_lo, lane_hi, packed } => {
-            b.lines.push("    mov.b32 {%_h0, %_h1}, %r${packed.idx};")
-            b.lines.push("    cvt.f32.f16 %v${dst_vec.idx}_$lane_lo, %_h0;")
-            b.lines.push("    cvt.f32.f16 %v${dst_vec.idx}_$lane_hi, %_h1;")
+            b.code.push(.Unpack("%r${packed.idx}"))
+            b.code.push(.Cvt { types: "f32.f16", dst: "%v${dst_vec.idx}_$lane_lo", src: "%_h0" })
+            b.code.push(.Cvt { types: "f32.f16", dst: "%v${dst_vec.idx}_$lane_hi", src: "%_h1" })
         }
         .WarpShflDown { dst, val, delta } => {
             let dreg = ensure_ptx_operand(mut b, delta.idx, .U32, "%_t2", "%_t64", "%_ft2")
-            b.lines.push("    mov.b32 %_t0, %r${val.idx};")
-            b.lines.push("    shfl.sync.down.b32 %_t1, %_t0, $dreg, 31, 0xffffffff;")
-            b.lines.push("    mov.b32 %r${dst.idx}, %_t1;")
+            b.code.push(.Alu { op: "mov.b32", dst: "%_t0", args: ["%r${val.idx}"] })
+            b.code.push(.Warp { op: "shfl.sync.down.b32", dst: "%_t1", args: ["%_t0", dreg.clone(), "31"] })
+            b.code.push(.Alu { op: "mov.b32", dst: "%r${dst.idx}", args: ["%_t1"] })
         }
         .Barrier => {
-            b.lines.push("    bar.sync 0;")
+            b.code.push(.Barrier)
         }
         .Call { dst, callee, args } => {
             if dst is .Some(dv) {
@@ -796,27 +833,58 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             }
         }
         .InlineAsm { mnemonic, operands, .. } => {
-            let line = "    $mnemonic"
-            if !operands.is_empty() {
-                line.push(" ")
-                for i in 0..operands.len() {
-                    if i > 0 { line.push(", ") }
-                    line.push(operands[i])
+            // Preserve the existing inline allowlist. Lean independently decodes
+            // the exact operation and rejects unsupported forms before launch.
+            let .Some(spec) = mallow.isa.lookup_ptx_safe_insn(mnemonic) else {
+                return ptx_err(mut b, span, "unsupported inline PTX instruction `$mnemonic`")
+            }
+            let checked = mallow.isa.check_ptx_safe_asm(mnemonic, operands, b.pr.workgroup_size, false, span)
+            if !checked.diags.is_empty() {
+                return ptx_err(mut b, span, "invalid operands for inline PTX instruction `$mnemonic`")
+            }
+            match spec.class {
+                .Barrier => b.code.push(.Barrier)
+                .GlobalLoadV4 | .GlobalStore | .SharedStore => {
+                    let write = !(spec.class is .GlobalLoadV4)
+                    let addr = operands[if write { 0 } else { 1 }].trim()
+                    if !addr.starts_with("[") || !addr.ends_with("]") {
+                        return ptx_err(mut b, span, "inline PTX memory access needs a bracketed address")
+                    }
+                    let inner: view str = addr[1..(addr.len() - 1)]
+                    let space = if spec.class is .SharedStore { "shared" }
+                        else if mnemonic.starts_with("ld.global.cs.") { "global.cs" }
+                        else { "global" }
+                    let suffix: view str = mnemonic[(space.len() + 4)..mnemonic.len()]
+                    let regs = operands[if write { 1 } else { 0 }].clone()
+                    b.code.push(.Mem { write, space, ty: suffix.to_owned(), addr: inner.to_owned(), regs })
+                }
+                .WarpSync => {
+                    let args: Vec<str> = []
+                    for i in 1..(operands.len() - 1) { args.push(operands[i].clone()) }
+                    b.code.push(.Warp { op: mnemonic.clone(), dst: operands[0].clone(), args })
+                }
+                .Setp => {
+                    let cmp_ty: view str = mnemonic[5..mnemonic.len()]
+                    b.code.push(.Setp { cmp_ty: cmp_ty.to_owned(), dst: operands[0].clone(),
+                        lhs: operands[1].clone(), rhs: operands[2].clone() })
+                }
+                .PureAlu | .FastMath | .MoveCvt => {
+                    let args: Vec<str> = []
+                    for i in 1..operands.len() { args.push(operands[i].clone()) }
+                    b.code.push(.Alu { op: mnemonic.clone(), dst: operands[0].clone(), args })
                 }
             }
-            line.push(";")
-            b.lines.push(move line)
         }
         .CheckAssert { cond, is_static } => {
             if is_static { return }
             let pred = ptx_condition(mut b, cond.idx)
-            b.lines.push("    @!$pred trap;")
+            b.code.push(.Trap(pred.clone()))
         }
         .Return { value } => {
             if value.is_some() {
                 ptx_err(mut b, span, "value-returning `return` is unsupported in PTX `.entry` kernel")
             } else {
-                b.lines.push("    ret;")
+                b.code.push(.Ret)
             }
         }
         .SlotLoad { slot, .. } => {
@@ -907,7 +975,7 @@ priv fn emit_ptx_binop(
         for lane in 0..4 {
             let lo = if lt is .F32x4 { "%v${l}_$lane" } else { "%r$l" }
             let ro = if rt is .F32x4 { "%v${r}_$lane" } else { "%r$r" }
-            b.lines.push("    $mn %v${d}_$lane, $lo, $ro;")
+            b.code.push(.Alu { op: mn.clone(), dst: "%v${d}_$lane", args: [lo.clone(), ro.clone()] })
         }
         return
     }
@@ -916,17 +984,17 @@ priv fn emit_ptx_binop(
         let lp = if lt is .Pred {
             "%r$l"
         } else {
-            b.lines.push("    setp.ne.${ptx_reg_op_suffix(lt)} %_p0, %r$l, 0;")
+            b.code.push(.Setp { cmp_ty: "ne.${ptx_reg_op_suffix(lt)}", dst: "%_p0", lhs: "%r$l", rhs: "0" })
             "%_p0"
         }
         let rp = if rt is .Pred {
             "%r$r"
         } else {
-            b.lines.push("    setp.ne.${ptx_reg_op_suffix(rt)} %_p1, %r$r, 0;")
+            b.code.push(.Setp { cmp_ty: "ne.${ptx_reg_op_suffix(rt)}", dst: "%_p1", lhs: "%r$r", rhs: "0" })
             "%_p1"
         }
         let mn = if bop is .And { "and.pred" } else { "or.pred" }
-        b.lines.push("    $mn %r$d, $lp, $rp;")
+        b.code.push(.Alu { op: mn.clone(), dst: "%r$d", args: [lp.clone(), rp.clone()] })
         return
     }
 
@@ -942,7 +1010,7 @@ priv fn emit_ptx_binop(
         let lreg = ensure_ptx_operand_ex(mut b, l, cmp_ty, false)
         let rreg = ensure_ptx_operand_ex(mut b, r, cmp_ty, true)
         let csuf = mallow.isa.ptx_cmp_suffix(bop, cmp_ty.is_float())
-        b.lines.push("    setp.$csuf.${ptx_reg_op_suffix(cmp_ty)} %r$d, $lreg, $rreg;")
+        b.code.push(.Setp { cmp_ty: "$csuf.${ptx_reg_op_suffix(cmp_ty)}", dst: "%r$d", lhs: lreg.clone(), rhs: rreg.clone() })
         return
     }
 
@@ -967,7 +1035,7 @@ priv fn emit_ptx_binop(
         .Shr => if dt.is_signed() { "shr.$op_suf" } else { "shr.$bit_suf" }
         _ => return ptx_err(mut b, span, "unsupported scalar operator '${bop.symbol()}'")
     }
-    b.lines.push("    $mn %r$d, $lreg, $rreg;")
+    b.code.push(.Alu { op: mn.clone(), dst: "%r$d", args: [lreg.clone(), rreg.clone()] })
     emit_ptx_narrow_trunc(mut b, d)
 }
 
@@ -1041,11 +1109,11 @@ priv fn emit_ptx_intrinsic(
         let a0 = args[0].idx
         if dt is .F32x4 {
             for lane in 0..4 {
-                b.lines.push("    $mn %v${d}_$lane, %v${a0}_$lane;")
+                b.code.push(.Alu { op: mn.clone(), dst: "%v${d}_$lane", args: ["%v${a0}_$lane"] })
             }
         } else {
             let s0 = ensure_ptx_operand_ex(mut b, a0, .F32, false)
-            b.lines.push("    $mn %r$d, $s0;")
+            b.code.push(.Alu { op: mn.clone(), dst: "%r$d", args: [s0.clone()] })
         }
         return
     }
@@ -1058,11 +1126,11 @@ priv fn emit_ptx_intrinsic(
         let rreg = ensure_ptx_operand_ex(mut b, a1, ty, true)
         let suf = ptx_reg_op_suffix(ty)
         if ty is .U64 && !(dt is .U64 | .S64) {
-            b.lines.push("    $mn_name.$suf %_t64, $lreg, $rreg;")
+            b.code.push(.Alu { op: "$mn_name.$suf", dst: "%_t64", args: [lreg.clone(), rreg.clone()] })
             emit_ptx_cvt(mut b, "%r$d", dt, "%_t64", .U64)
             emit_ptx_narrow_trunc(mut b, d)
         } else {
-            b.lines.push("    $mn_name.$suf %r$d, $lreg, $rreg;")
+            b.code.push(.Alu { op: "$mn_name.$suf", dst: "%r$d", args: [lreg.clone(), rreg.clone()] })
         }
         return
     }
@@ -1075,10 +1143,10 @@ priv fn emit_ptx_intrinsic(
                 let s0 = if b.val_ty[a0.to_u64()] is .F32x4 { "%v${a0}_$lane" } else { "%r$a0" }
                 let s1 = if b.val_ty[a1.to_u64()] is .F32x4 { "%v${a1}_$lane" } else { "%r$a1" }
                 let s2 = if b.val_ty[a2.to_u64()] is .F32x4 { "%v${a2}_$lane" } else { "%r$a2" }
-                b.lines.push("    fma.rn.f32 %v${d}_$lane, $s0, $s1, $s2;")
+                b.code.push(.Alu { op: "fma.rn.f32", dst: "%v${d}_$lane", args: [s0.clone(), s1.clone(), s2.clone()] })
             }
         } else {
-            b.lines.push("    fma.rn.f32 %r$d, %r$a0, %r$a1, %r$a2;")
+            b.code.push(.Alu { op: "fma.rn.f32", dst: "%r$d", args: ["%r$a0", "%r$a1", "%r$a2"] })
         }
         return
     }
@@ -1089,7 +1157,7 @@ priv fn ptx_condition(mut b: PtxBuilder, cv: u32) -> str {
     if b.val_ty[cv.to_u64()] is .Pred {
         "%r$cv"
     } else {
-        b.lines.push("    setp.ne.${ptx_reg_op_suffix(b.val_ty[cv.to_u64()])} %_p0, %r$cv, 0;")
+        b.code.push(.Setp { cmp_ty: "ne.${ptx_reg_op_suffix(b.val_ty[cv.to_u64()])}", dst: "%_p0", lhs: "%r$cv", rhs: "0" })
         "%_p0"
     }
 }

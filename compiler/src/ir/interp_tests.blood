@@ -1,0 +1,602 @@
+namespace mallow.ir
+
+priv fn interp_module(src: str) -> IrModule {
+    let c = compile_to_ir(src, .Some(.X86_64))
+    if !c.diags.is_empty() { dbg(c.diags.clone()) }
+    assert c.diags.is_empty()
+    c.ir
+}
+
+priv fn run_case(ir: IrModule, name: str, args: Vec<InterpArg>) -> InterpOutcome {
+    let r = eval_proc(ir, name, args, DEFAULT_INTERP_STEPS)
+    match r {
+        .Ok(out) => out
+        .Err(e) => {
+            dbg(e)
+            assert false
+            InterpOutcome { value: .Void, buffers: [], steps: 0 }
+        }
+    }
+}
+
+priv fn check_int(ir: IrModule, name: str, args: Vec<InterpArg>, expected: u64) {
+    let out = run_case(ir, name, args)
+    if out.value != InterpVal.Int(expected) { dbg(name.clone()); dbg(out.value) }
+    assert out.value == InterpVal.Int(expected)
+}
+
+test "interp promotes narrow ALU operands, wraps register widths, sign extends casts and distinguishes logical and arithmetic shifts" {
+    let ir = interp_module("""
+        proc a(x:u8) -> u64 { return u64(x + 1); }
+        proc b(x:u16) -> u64 { return u64(x * 3); }
+        proc c(x:u32) -> u64 { return u64(x + 2); }
+        proc d(x:i32) -> i64 { return i64(x + 1); }
+        proc e(x:u64) -> u64 { return x + 1; }
+        proc f(x:i64) -> i64 { return x * i64(2); }
+        proc g(x:u64) -> i64 { return i64(i8(x)) + i64(i16(x)); }
+        proc ar(x:i32, n:u64) -> i64 { return i64(x >> n); }
+        proc lshr(x:u32, n:u64) -> u64 { return u64(x >> n); }
+        proc sh(x:u8, n:u64) -> u64 { return u64(x << n); }
+        proc divmin(x:i64) -> i64 { return x / i64(-1); }
+        proc rem(x:i64) -> i64 { return x % i64(3); }
+        proc inv(x:u8) -> u64 { return u64(~x); }
+        proc inv8(x:u8) -> u64 { return u64(u8(~x)); }
+        """)
+    check_int(ir, "a", [.Int(255)], 256)
+    check_int(ir, "b", [.Int(65535)], 196605)
+    check_int(ir, "c", [.Int(0xffff_ffff)], 1)
+    check_int(ir, "d", [.Int(0x7fff_ffff)], 0xffff_ffff_8000_0000)
+    check_int(ir, "e", [.Int(std.u64.MAX)], 0)
+    check_int(ir, "f", [.Int(0x7fff_ffff_ffff_ffff)], std.u64.MAX - 1)
+    check_int(ir, "g", [.Int(0xffff)], std.u64.MAX - 1)
+    check_int(ir, "ar", [.Int(0x8000_0000), .Int(33)], 0xffff_ffff_c000_0000)
+    check_int(ir, "lshr", [.Int(0x8000_0000), .Int(33)], 0x4000_0000)
+    check_int(ir, "sh", [.Int(7), .Int(9)], 3584)
+    check_int(ir, "divmin", [.Int(0x8000_0000_0000_0000)], 0x8000_0000_0000_0000)
+    check_int(ir, "rem", [.Int(std.u64.MAX - 3)], std.u64.MAX)
+    check_int(ir, "inv", [.Int(128)], std.u64.MAX - 128)
+    check_int(ir, "inv8", [.Int(128)], 127)
+}
+
+test "interp PTX shift counts clamp and CPU counts wrap" {
+    let src = "proc shift(x:i64,n:u64)->i64 { return x >> n; } proc left(x:u32,n:u64)->u32 { return x << n; }"
+    let targets: Vec<mallow.syntax.TargetArch> = [.Ptx, .X86_64, .Arm64, .Wasm32]
+    for t in targets {
+        let c = compile_to_ir(src, .Some(t))
+        assert c.diags.is_empty()
+        check_int(c.ir, "shift", [.Int(std.u64.MAX - 3), .Int(64)], if t is .Ptx { std.u64.MAX } else { std.u64.MAX - 3 })
+        check_int(c.ir, "left", [.Int(1), .Int(33)], if t is .Ptx { 0 } else { 2 })
+    }
+}
+
+test "interp f32 arithmetic, signed zero, NaN payloads, comparison and conversion" {
+    let c = compile_to_ir("""
+        target wasm32;
+        proc math(x:f32) -> f32 { return -(x * 3.0 - 1.0) / 2.0 + 0.5; }
+        proc neg(x:f32) -> f32 { return -x; }
+        proc neq(x:f32) -> bool { return x != x; }
+        proc cast(x:i32) -> i64 { return i64(f32(x) / 2.0); }
+        proc load(x:mut slice<f32>) -> f32 { x[0] = -x[0]; return x[0]; }
+        """, .Some(.Wasm32))
+    if !c.diags.is_empty() { dbg(c.diags.clone()) }
+    assert c.diags.is_empty()
+    let ir = c.ir
+    assert run_case(ir, "math", [.Float32(0x4000_0000)]).value == InterpVal.Float32(0xc000_0000)
+    assert run_case(ir, "neg", [.Float32(0)]).value == InterpVal.Float32(0x8000_0000)
+    assert run_case(ir, "neg", [.Float32(0x7fc0_1234)]).value == InterpVal.Float32(0xffc0_1234)
+    check_int(ir, "neq", [.Float32(0x7fc0_1234)], 1)
+    check_int(ir, "cast", [.Int(0xffff_fffb)], std.u64.MAX - 1)
+    let out = run_case(ir, "load", [.Buffer { bytes: [0, 0, 128, 63], is_mut: true }])
+    assert out.value == InterpVal.Float32(0xbf80_0000)
+    assert out.buffers[0][3] == 191
+}
+
+test "interp CFG loop and branch phis, min/max, independent call frames, exact budget" {
+    let ir = interp_module("""
+        proc add(a:u64,b:u64) -> u64 { return a + b; }
+        proc fib(n:u64) -> u64 {
+          lease a:u64 = 0;
+          lease b:u64 = 1;
+          for i in 0..n {
+            lease tmp:u64 = a;
+            a = b;
+            b = add(tmp,b);
+          }
+          if a > 10 { a = min(a,100); } else { a = max(a,5); }
+          return a;
+        }
+        proc inner(x:u64) -> u64 { slot s:u64 = x; return s + 1; }
+        proc outer(x:u64) -> u64 { slot s:u64 = 10; return inner(x) + s; }
+        proc clamp(x:i32) -> i32 { return min(max(x,i32(-5)), i32(5)); }
+        proc twice(x:u64) -> u64 { return add(x,x); }
+        """)
+    check_int(ir, "fib", [.Int(0)], 5)
+    check_int(ir, "fib", [.Int(10)], 55)
+    check_int(ir, "fib", [.Int(20)], 100)
+    check_int(ir, "outer", [.Int(8)], 19)
+    check_int(ir, "clamp", [.Int(0xffff_fff0)], std.u64.MAX - 4)
+    assert run_case(ir, "twice", [.Int(7)]).steps == 4
+    assert eval_proc(ir, "twice", [.Int(7)], 3) is .Err(.StepLimitExceeded)
+    assert eval_proc(ir, "twice", [.Int(7)], 4).is_ok()
+}
+
+test "interp uses storage widths for slices, rodata, slot arrays, typed handles and globals" {
+    let ir = interp_module("""
+        rodata lut: [u16; 4] = [5, 10, 15, 20];
+        global scratch: [u32; 2];
+        proc fill(out:mut slice<u16>,i:u64,v:u64) { out[i] = v; }
+        proc copy(xs:slice<u8>, out:mut slice<u16>) -> u64 {
+          slot saved:slice<u8> = xs;
+          slot tmp:[u8;4];
+          lease src:slice<u8> = saved;
+          for i in 0..src.len {
+            tmp[i] = src[i];
+            fill(out,i,u64(lut[tmp[i]]) + 65536);
+          }
+          scratch[1] = out[1];
+          return u64(scratch[1]) + out.len;
+        }
+        """)
+    let out = run_case(ir, "copy", [
+        .Buffer { bytes: [3, 1, 2], is_mut: false },
+        .Buffer { bytes: [255, 255, 255, 255, 255, 255, 67, 89], is_mut: true }
+    ])
+    assert out.value == InterpVal.Int(14)
+    let expected: Vec<u8> = [20, 0, 10, 0, 15, 0, 67, 89]
+    assert out.buffers.len() == 2 && out.buffers[1] == expected
+}
+
+test "interp layout and pool fields, nested array stride, little endian and field-local bounds" {
+    let ir = interp_module("""
+        layout Item { key:u32, tag:i8 }
+        layout State { count:u16, bins:[u16;2], items:[Item;2] }
+        proc edit(st:mut ptr<State>, p:mut pool<Item>, raw:u32) -> u64 {
+          lease i:index<u32 in Item> = index<Item>(raw);
+          st.count = p.len;
+          st.bins[1] = p[i].key;
+          st.items[1].tag = p[i].tag;
+          p[i].key = 123;
+          return u64(st.bins[1]) + u64(st.count) + u64(st.items[1].tag);
+        }
+        proc bad(st:ptr<State>) -> u16 { return st.bins[2]; }
+        """)
+    let state: InterpArg = .Buffer { bytes: Vec.filled(24, 99u8), is_mut: true }
+    let pool: InterpArg = .Buffer { bytes: [0,0,0,0,0,0,0,0,52,18,1,2,255,7,8,9], is_mut: true }
+    let out = run_case(ir, "edit", [state.clone(), pool.clone(), .Int(1)])
+    assert out.value == InterpVal.Int(4661)
+    assert out.buffers[0][4] == 52 && out.buffers[0][5] == 18 && out.buffers[0][6] == 99
+    assert out.buffers[0][20] == 255 && out.buffers[0][21] == 99
+    assert out.buffers[1][8] == 123 && out.buffers[1][11] == 0 && out.buffers[1][12] == 255
+    assert eval_proc(ir, "edit", [state.clone(), pool, .Int(2)], 100) is .Err(.OutOfBounds)
+    assert eval_proc(ir, "bad", [state], 100) is .Err(.OutOfBounds)
+}
+
+test "interp reports bounded traps for invalid memory, undefined values, division and nontermination" {
+    let ir = interp_module("""
+        rodata table: [u8; 2] = [1,2];
+        proc bad(i:u64) -> u8 { return table[i]; }
+        proc store(xs:mut slice<u64>,i:u64) { xs[i] = 0; }
+        proc readonly(xs:slice<u64>) { xs[0] = 1; }
+        proc write_static() { table[0] = 2; }
+        proc div(x:u64) -> u64 { return 12 / x; }
+        proc forever() { loop {} }
+        proc uninit() -> u32 { slot x:[u32;2]; x[0] = 4; return x[1]; }
+        proc missing() -> u64 {}
+        """)
+    let buf: InterpArg = .Buffer { bytes: Vec.filled(8, 0u8), is_mut: true }
+    let ro: InterpArg = .Buffer { bytes: Vec.filled(8, 0u8), is_mut: false }
+    assert eval_proc(ir, "bad", [.Int(2)], 100) is .Err(.OutOfBounds)
+    assert eval_proc(ir, "store", [buf.clone(), .Int(std.u64.MAX)], 100) is .Err(.OutOfBounds)
+    assert eval_proc(ir, "store", [ro, .Int(0)], 100) is .Err(.ReadOnlyWrite)
+    assert eval_proc(ir, "readonly", [buf], 100) is .Err(.ReadOnlyWrite)
+    assert eval_proc(ir, "write_static", [], 100) is .Err(.ReadOnlyWrite)
+    assert eval_proc(ir, "div", [.Int(0)], 100) is .Err(.DivByZero)
+    assert eval_proc(ir, "forever", [], 17) is .Err(.StepLimitExceeded)
+    assert eval_proc(ir, "uninit", [], 100) is .Err(.UninitRead)
+    assert eval_proc(ir, "missing", [], 100) is .Err(.MissingReturn)
+    assert eval_proc(ir, "div", [], 100) is .Err(.TypeMismatch)
+}
+
+priv fn expect_vectors(r: Result<u32, str>, n: u64, src: str) {
+    if r is .Err(e) {
+        dbg(src.clone())
+        dbg(e.clone())
+    }
+    assert r is .Ok(count) && count.to_u64() == n
+}
+
+priv fn compare_both(src: str, name: str, cases: Vec<Vec<u64>>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    expect_vectors(compare_with_wasm(src, name, cases), cases.len(), src)
+    expect_vectors(compare_with_x86(src, name, cases), cases.len(), src)
+}
+
+test "interp live x86 and Wasm Q16 helpers, branch phis and bitwise operations" {
+    provide { std.sys.Host } {
+        let src = """
+            target x86_64, wasm32;
+            proc qmul(x:u64, y:u64) -> u64 { return (x * y) >> 16; }
+            proc tone(x:u64) -> u64 {
+              lease t:u64 = min(x,65535);
+              if t < 256 { t = max(t,8); } else { t = t >> 8; }
+              return t;
+            }
+            export proc shade(x:u64, y:u64) -> u64 {
+              lease c:u64 = tone(qmul(x,y));
+              return (c << 16) | (c << 8) | c;
+            }
+            """
+        compare_both(src, "shade", [[0,0], [17,65536], [32768,65536], [65536,65536], [123456,234567]])
+    }
+}
+
+test "interp live x86 and Wasm loop, narrow casts, slot array and rodata LUT" {
+    provide { std.sys.Host } {
+        let src = """
+            target x86_64, wasm32;
+            rodata lut: [u32; 4] = [3, 7, 11, 17];
+            proc lookup(x:u64) -> u64 { return u64(lut[x & 3]); }
+            export proc fold(x:u64,n:u64) -> u64 {
+              slot tmp:[u64;8];
+              lease acc:u64 = u64(u16(x));
+              for i in 0..n {
+                tmp[i] = lookup(acc ^ i);
+                acc = (acc << 1) ^ tmp[i];
+              }
+              return acc;
+            }
+            """
+        compare_both(src, "fold", [[0,0], [4,1], [127,4], [65535,8], [0x1234_abcd,5]])
+    }
+}
+
+test "interp live x86 and Wasm slice, layout arrays, pool and all output bytes" {
+    provide { std.sys.Host } {
+        let src = """
+            target x86_64, wasm32;
+            layout Frame { tag:u32, bins:[u32;3] }
+            layout Item { tag:u32, other:u32 }
+            proc bump(x:u32) -> u32 { return x + 1; }
+            export proc edit(st:mut ptr<Frame>, xs:mut slice<u32>, i:u64) -> u64 {
+              st.bins[i] = bump(xs[i]);
+              xs[i] = st.tag;
+              return u64(st.bins[i]) + xs.len;
+            }
+            export proc tag(p:mut pool<Item>, i:index<u32 in Item>) -> u64 {
+              p[i].tag = p[i].tag + 1;
+              return u64(p[i].tag) + p.len;
+            }
+            """
+        compare_both(src, "edit", [
+            [16, 0x2222_0000_0007, 0x8888_9999, 12, 0x1234_0000_0001, 22, 0],
+            [16, 0x1111_0000_0008, 0x5555_aaaa, 12, 0x1234_0000_0002, 23, 1],
+            [16, 0x3333_0000_0009, 0x5555_bbbb, 12, 0x1234_0000_0003, 24, 2]
+        ])
+        compare_both(src, "tag", [[16, 0x1111_0000_0001, 0xffff_0000_0002, 0], [16, 11, 22, 1]])
+    }
+}
+
+test "interp live Wasm signed Q16, narrow signed casts, variable shifts and float bit patterns" {
+    provide { std.sys.Host } {
+        let src = """
+            target wasm32, x86_64;
+            proc qmul(x:i64,y:i64)->i64 { return (x*y) >> 16; }
+            export proc fixed(x:i64,y:i64,n:u64)->i64 {
+              return (qmul(x,y) >> n) + i64(i8(x)) + i64(i16(y));
+            }
+            export proc blend(x:f32,y:f32)->f32 { return (x-y)*0.5; }
+            """
+        let vectors: Vec<Vec<u64>> = [[65536,32768,0], [std.u64.MAX - 65535, 32768, 1], [255,65535,65], [1234,5678,63]]
+        expect_vectors(compare_with_wasm(src, "fixed", vectors), vectors.len(), src)
+        expect_vectors(compare_with_wasm(src, "blend", [[0x4000_0000,0x3f80_0000], [0x8000_0000,0], [0x3f80_0000,0x4000_0000]]), 3, src)
+    }
+}
+
+priv fn generated_program(seed: u64) -> str {
+    let c = mallow.fuzz.Choices.from_seed(seed, 96)
+    let src = "target wasm32;\nproc mix(x:u64,y:u64)->u64 {\n  lease v:u64 = x ^ ${seed + 1};\n"
+    let count = 4 + c.pick(8)
+    for _ in 0..count.to_u64() {
+        let k = c.pick(251) + 1
+        let n = c.pick(64)
+        let stmt = match c.pick(12) {
+            0 => "v = v + y * $k;"
+            1 => "v = (v >> $n) ^ y;"
+            2 => "v = (v << $n) | $k;"
+            3 => "v = u64(u8(v)) + y;"
+            4 => "v = u64(i16(v)) ^ y;"
+            5 => "v = min(v, y + $k);"
+            6 => "v = max(v, y ^ $k);"
+            7 => "if (v & 1) == 0 { v = v + $k; } else { v = v - y; }"
+            8 => "v = (v % $k) + (y / $k);"
+            9 => "v = u64(u32(v) * u32($k));"
+            10 => "v = (v ^ y) * $k;"
+            _ => "for i in 0..${1 + n % 4} { v = (v + i) ^ y; }"
+        }
+        src.push("  $stmt\n")
+    }
+    src.push("  return v;\n}\nexport proc run(x:u64,y:u64)->u64 { return mix(x,y) ^ (x >> (y & 63)); }\n")
+    src
+}
+
+test "interp live Wasm property 50 deterministic generated programs times four vectors" {
+    provide { std.sys.Host } {
+        let total: u32 = 0
+        for seed in 0..50 {
+            let src = generated_program(seed)
+            let state = seed
+            let x = mallow.fuzz.splitmix64(mut state)
+            let y = mallow.fuzz.splitmix64(mut state)
+            let vectors: Vec<Vec<u64>> = [[0,0], [std.u64.MAX,1], [x,y], [y,x]]
+            let r = compare_with_wasm(src, "run", vectors)
+            expect_vectors(r, vectors.len(), src)
+            if r is .Ok(n) { total += n }
+        }
+        assert total == 200
+    }
+}
+
+test "interp live x86 and Wasm 32-bit truncation and empty slices" {
+    provide { std.sys.Host } {
+        let src = """
+            target x86_64, wasm32;
+            export proc trunc(x:u64) -> u64 { return u64(u32(x)); }
+            export proc size(xs:slice<u8>) -> u64 { return xs.len; }
+            """
+        compare_both(src, "trunc", [[0], [std.u64.MAX], [0xaaaa_bbbb_cccc_dddd]])
+        compare_both(src, "size", [[0], [3, 0x30201]])
+    }
+}
+
+test "interp live Wasm global reset, void result and f32 conversion" {
+    provide { std.sys.Host } {
+        let src = """
+            target wasm32, x86_64;
+            global cache: [u32; 2];
+            export proc store(out:mut slice<u16>,x:u64) {
+              cache[0] += u32(x);
+              out[1] = cache[0];
+            }
+            export proc convert(x:i32) -> f32 { return f32(x) / 3.0; }
+            """
+        let cases: Vec<Vec<u64>> = [[6,0x1234_5678_9abc,0x1234_5678], [6,0xeeee_ffff_aaaa,65537]]
+        expect_vectors(compare_with_wasm(src, "store", cases), 2, src)
+        expect_vectors(compare_with_wasm(src, "convert", [[0], [0xffff_fffb], [0x7fff_ffff]]), 3, src)
+    }
+}
+
+test "interp scalar bit ops, logical not and select" {
+    let ir = interp_module("""
+        proc scan(x:u32)->u64 {
+          lease lo:u32 = 0;
+          lease hi:u32 = 0;
+          lease count:u32 = 0;
+          tzcnt reg32 (lo), x;
+          lzcnt reg32 (hi), x;
+          popcnt reg32 (count), x;
+          return u64(lo) + (u64(hi) << 8) + (u64(count) << 16);
+        }
+        proc swap(x:u64)->u64 { bswap x; return x; }
+        proc choose(x:u64)->u64 { return select(!(x == 0),x,42); }
+        """)
+    check_int(ir, "scan", [.Int(0)], 0x2020)
+    check_int(ir, "scan", [.Int(0x8100_0004)], 0x30002)
+    check_int(ir, "swap", [.Int(0x1234_5678_90ab_cdef)], 0xefcd_ab90_7856_3412)
+    check_int(ir, "choose", [.Int(0)], 42)
+    check_int(ir, "choose", [.Int(7)], 7)
+}
+
+test "interp read-only capabilities survive calls and static layout fields use fresh BSS" {
+    let ir = interp_module("""
+        layout Item { tag:u16, flags:u8 }
+        global items:[Item;2];
+        proc set(xs:mut slice<u8>) { xs[0] = 22; }
+        proc forward(xs:slice<u8>) { set(xs); }
+        proc update(i:index<u32 in Item>)->u64 {
+          items[i].tag += 65539;
+          items[i].flags = 5;
+          return u64(items[i].tag) + u64(items[i].flags);
+        }
+        """)
+    assert eval_proc(ir, "forward", [.Buffer { bytes: [1], is_mut: true }], 50) is .Err(.ReadOnlyWrite)
+    check_int(ir, "update", [.Int(1)], 8)
+    check_int(ir, "update", [.Int(1)], 8)
+    assert eval_proc(ir, "update", [.Int(2)], 50) is .Err(.OutOfBounds)
+}
+
+test "interp validation rejects malformed inputs and trapped cases before running target code" {
+    provide { std.sys.Host } {
+        let src = "export proc get(xs:slice<u32>,i:u64)->u32 { return xs[i]; }"
+        assert compare_with_wasm(src, "get", [[4,1]]).is_err()
+        assert compare_with_x86(src, "get", [[std.u64.MAX,0,0]]).is_err()
+        let r = compare_with_wasm(src, "get", [[4,1,1]])
+        assert r is .Err(e) && e.contains("OutOfBounds")
+    }
+}
+
+test "little-endian slice loads read exactly the requested bytes and trap past the end" {
+    let ir = interp_module("""
+        proc r16(b:slice<u8>, i:u64)->u16 { return load_u16_le(b,i); }
+        proc r32(b:mut slice<u8>, i:u64)->u32 { return load_u32_le(b,i); }
+        proc r64(b:slice<u8>, i:u64)->u64 { return load_u64_le(b,i); }
+        """)
+    let buf: InterpArg = .Buffer { bytes: [0,1,254,3,252,5,250,7,248], is_mut: true }
+    check_int(ir, "r16", [buf.clone(), .Int(1)], 0xfe01)
+    check_int(ir, "r32", [buf.clone(), .Int(1)], 0xfc03_fe01)
+    check_int(ir, "r64", [buf.clone(), .Int(1)], 0xf807_fa05_fc03_fe01)
+    for pair in [("r16", 2u64), ("r32", 4u64), ("r64", 8u64)] {
+        for i in [10 - pair.1, std.u64.MAX] {
+            assert eval_proc(ir, pair.0, [buf.clone(), .Int(i)], 100) is .Err(.OutOfBounds)
+        }
+    }
+}
+
+test "little-endian slice loads agree across interp, native x86 and Node V8" {
+    provide { std.sys.Host } {
+        for width in [2u64, 4u64, 8u64] {
+            let bits = width * 8
+            let qualifier = if width == 4 { "mut " } else { "" }
+            let src = """
+                target x86_64, wasm32;
+                export proc read_le(buf:${qualifier}slice<u8>, idx:u64)->u$bits {
+                  if idx > buf.len { return 0; }
+                  if idx + $width > buf.len { return 0; }
+                  return load_u${bits}_le(buf, idx);
+                }
+                """
+            let cases: Vec<Vec<u64>> = [[0,0], [width, std.u64.MAX,0], [width - 1, std.u64.MAX,0]]
+            for i in 0..=10 {
+                cases.push([9, 0x80ff_1234_5678_9abc, 0xef, i])
+            }
+            cases.push([8, 0x8000_0000_8000_8000, std.u64.MAX])
+            compare_both(src, "read_le", cases)
+            let compound = src.replace("if idx > buf.len { return 0; }", "")
+                .replace("if idx +", "if idx > buf.len || idx +")
+            compare_both(compound, "read_le", cases)
+        }
+    }
+}
+
+test "check assertions preserve paired runtime checks and trap in the interpreter" {
+    let ir = interp_module("""
+        proc guard(x: u64) -> u64 {
+          check x < 10 pair "limit";
+          check static x < 10;
+          return x;
+        }
+        """)
+    let dump = dump_ir_module(ir)
+    assert dump.contains("check v") && dump.contains("check static v")
+    check_int(ir, "guard", [.Int(5)], 5)
+    assert eval_proc(ir, "guard", [.Int(20)], 100) is .Err(.AssertionFailed)
+}
+
+test "narrow casts and boolean complements agree with native x86 and Wasm while the source stays live" {
+    provide { std.sys.Host } {
+        let src = """
+            target x86_64, wasm32;
+            export proc copies(x:u64)->u64 {
+              lease a:u8 = x;
+              lease b:i8 = x;
+              lease c:u16 = x;
+              lease d:i16 = x;
+              lease nonzero:bool = x;
+              return x + u64(a) + u64(b) + u64(c) + u64(d) + u64(~nonzero);
+            }
+            export proc flip(x:bool)->u64 { return u64(~x); }
+            export proc smaller(x:i64,y:u64)->u64 { return min_u64(u64(x),y); }
+            export proc mixed(x:i32,y:u64)->i64 { return i64(max_u64(u64(x),y)); }
+            export proc larger(x:u64,y:i64)->u64 { return max_u64(x,u64(y)); }
+            """
+        let ir = interp_module(src)
+        check_int(ir, "copies", [.Int(0x1ffff)], 0x1ffff + 254 + 65534)
+        check_int(ir, "copies", [.Int(0x10000)], 0x10000)
+        check_int(ir, "copies", [.Int(0)], 1)
+        check_int(ir, "flip", [.Int(0)], 1)
+        check_int(ir, "flip", [.Int(1)], 0)
+        check_int(ir, "flip", [.Int(254)], 0)
+        check_int(ir, "smaller", [.Int(std.u64.MAX), .Int(2)], 2)
+        check_int(ir, "larger", [.Int(2), .Int(std.u64.MAX)], std.u64.MAX)
+        compare_both(src, "copies", [[0], [1], [2], [0x180fe], [0x10000], [0x1ffff], [std.u64.MAX]])
+        compare_both(src, "flip", [[0], [1], [254], [255]])
+        compare_both(src, "smaller", [[std.u64.MAX,2], [2,3], [0x8000000000000000,1]])
+        compare_both(src, "larger", [[2,std.u64.MAX], [2,3], [1,0x8000000000000000]])
+        compare_both(src, "mixed", [[4,0x100000001], [0xffffffff,0x100000001], [3,0x80000000]])
+    }
+}
+
+test "interp normalizes dirty bool memory and calls user extrema procedures first" {
+    let ir = interp_module("""
+        proc read(xs:slice<bool>)->u64 { return u64(xs[0]); }
+        proc bool_arg(b:bool)->u64 { return u64(b); }
+        proc min(x:u64,y:u64)->u64 { return x + y; }
+        proc caller(x:u64)->u64 { return min(x, 7); }
+        """)
+    check_int(ir, "bool_arg", [.Int(254)], 1)
+    check_int(ir, "bool_arg", [.Int(255)], 1)
+    check_int(ir, "bool_arg", [.Int(0)], 0)
+    check_int(ir, "read", [.Buffer { bytes: [255], is_mut: false }], 1)
+    check_int(ir, "read", [.Buffer { bytes: [254], is_mut: false }], 1)
+    check_int(ir, "read", [.Buffer { bytes: [0], is_mut: false }], 0)
+    check_int(ir, "caller", [.Int(4)], 11)
+}
+
+test "select accepts compatible scalars and respects nominal types and procedure shadowing" {
+    let ir = interp_module("""
+        type Off = distinct u32;
+        @repr(u8) enum Route { Html, Js }
+        proc tagged(c:bool,a:Off,b:Off)->Off { return select(c,a,b); }
+        proc routed(c:bool,a:Route,b:Route)->Route { return select(c,a,b); }
+        """)
+    check_int(ir, "tagged", [.Int(1), .Int(123), .Int(17)], 123)
+    check_int(ir, "routed", [.Int(0), .Int(0), .Int(1)], 1)
+    let shadow = interp_module("""
+        proc go(x:u32)->u32 { return select(x); }
+        proc select(x:u32)->u32 { return x + 1; }
+        """)
+    check_int(shadow, "go", [.Int(8)], 9)
+    let external = interp_module("""
+        extern proc select(c:bool, a:u64, b:u64) -> u64;
+        proc go(x:u64)->u64 { return select(true,x,0); }
+        """)
+    assert eval_proc(external, "go", [.Int(8)], 50) is .Err(.UnsupportedOp)
+    for expr in ["select(c,x,y)", "select(x,x,x)", "select(c,x,c)", "select(c,x)", "select(c,a,b)",
+                 "select(c,xs,xs)", "select(c,p,p)"] {
+        let c = compile_to_ir("""
+            type Off = distinct u32;
+            type Count = distinct u32;
+            layout Item { x:u32 }
+            proc bad(c:bool,x:i32,y:u32,a:Off,b:Count,xs:slice<u8>,p:ptr<Item>) { $expr; }
+            """, .Some(.X86_64))
+        assert mallow.diag.has_code(c.diags, "E0302")
+    }
+}
+
+test "select always checks eager loads and rejects an out of range fallback" {
+    for expr in ["xs[select(i < xs.len,i,xs.len)]", "select(i < xs.len,xs[i],u8(0))",
+                 "select(true,u8(0),xs[i])"] {
+        let ir = interp_module("proc bad(xs:slice<u8>,i:u64)->u8 { if xs.len > 0 { return $expr; } return 0; }")
+        let v = mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default())
+        assert mallow.diag.has_code(v.diags, "E0341")
+    }
+}
+
+test "select signed and unsigned comparisons match native and Wasm on scalar boundaries" {
+    provide { std.sys.Host } {
+        let cases: Vec<Vec<u64>> = [[0,0], [0,1], [1,0], [std.u64.MAX,1], [1,std.u64.MAX],
+            [2147483648,2147483647], [0x8000_0000_0000_0000,0], [std.u64.MAX,std.u64.MAX]]
+        for ty in ["u64", "i64", "u32", "i32", "u8"] {
+            let src = """
+                target x86_64, wasm32;
+                export proc compare_bits(x:$ty,y:$ty)->u64 {
+                    return select(x < y,1,0) + select(x <= y,2,0) + select(x > y,4,0)
+                         + select(x >= y,8,0) + select(x == y,16,0) + select(x != y,32,0);
+                }
+                """
+            compare_both(src, "compare_bits", cases)
+        }
+        let src = """
+            target x86_64, wasm32;
+            export proc byte_pick(c:bool,a:u8,b:u8)->u8 { return select(c,a,b); }
+            export proc flag_pick(c:bool,a:bool,b:bool)->bool { return select(c,a,b); }
+            export proc wide(a:i64,b:i64)->i64 { return select(a >= b,a,b); }
+            """
+        compare_both(src, "byte_pick", [[1,255,128], [0,0,254]])
+        compare_both(src, "flag_pick", [[0,1,0], [1,1,0], [0,0,1], [1,0,1]])
+        compare_both(src, "wide", cases)
+    }
+}
+
+test "T2.3 x86 min and max preserve operand two on NaNs and signed-zero ties" {
+    let ir = interp_module("""
+        target x86_64(+avx2);
+        proc low(a:f32,b:f32) -> f32 { return min(a,b); }
+        proc high(a:f32,b:f32) -> f32 { return max(a,b); }
+        """)
+    for name in ["low", "high"] {
+        for pair in [(0u32, 0x80000000u32), (0x80000000, 0), (0x7fc01234, 0x3f800000),
+            (0x3f800000, 0x7fc01234), (0x7fc01234, 0x7fc05678)] {
+            let out = run_case(ir, name, [.Float32(pair.0), .Float32(pair.1)])
+            assert out.value == InterpVal.Float32(pair.1)
+        }
+    }
+}

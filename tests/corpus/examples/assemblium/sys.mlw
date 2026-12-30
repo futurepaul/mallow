@@ -1,0 +1,454 @@
+// examples/assemblium/sys.mlw
+// Complete 100% Strangler Fig replacement for abedelez/assemblium/src/sys.asm
+// - Comptime-generated seccomp BPF table (eliminates hand-counted 41..1 jump offsets!)
+// - Hygienic LinuxSyscall component (impossible to forget `mov r10, rcx`!)
+
+target x86_64;
+import "abi.mlw";
+
+// Classic BPF constants
+const BPF_LD_W_ABS          = 0x20;
+const BPF_JMP_JEQ_K         = 0x15;
+const BPF_RET_K             = 0x06;
+const AUDIT_ARCH_X86_64     = 0xC000003E;
+const SECCOMP_RET_KILL_PROC = 0x80000000;
+const SECCOMP_RET_ALLOW     = 0x7FFF0000;
+
+const VMRS_U32              = 0x53526D56; // "VmRS" LE
+const S_COLON_U16           = 0x3A53;     // "S:" LE
+
+rodata proc_status_path: cstr = "/proc/self/status";
+rodata proc_exe_path:    cstr = "/proc/self/exe";
+
+// Allowlisted syscalls for --sandbox (order/length changes auto-recompute every BPF jump!)
+const SECCOMP_ALLOWLIST = [
+  SYS_read,
+  SYS_write,
+  SYS_close,
+  SYS_stat,
+  SYS_fstat,
+  SYS_poll,
+  SYS_lseek,
+  SYS_mmap,
+  SYS_mprotect,
+  SYS_munmap,
+  SYS_ioctl,
+  SYS_pread64,
+  SYS_pwrite64,
+  SYS_sched_yield,
+  SYS_nanosleep,
+  SYS_getpid,
+  SYS_socket,
+  SYS_connect,
+  SYS_accept,
+  SYS_sendto,
+  SYS_recvfrom,
+  SYS_sendmsg,
+  SYS_recvmsg,
+  SYS_shutdown,
+  SYS_bind,
+  SYS_listen,
+  SYS_getsockname,
+  SYS_setsockopt,
+  SYS_clone,
+  SYS_exit,
+  SYS_fcntl,
+  SYS_fsync,
+  SYS_futex,
+  SYS_getdents64,
+  SYS_clock_gettime,
+  SYS_exit_group,
+  SYS_openat,
+  SYS_mkdirat,
+  SYS_unlinkat,
+  SYS_renameat,
+  SYS_getrandom,
+];
+
+const SECCOMP_BPF_COUNT = len(SECCOMP_ALLOWLIST) + 6;
+
+law seccomp_allowlist_count {
+  len(SECCOMP_ALLOWLIST) == 41 && SECCOMP_BPF_COUNT == 47
+}
+
+export rodata seccomp_bpf_insns align(8) {
+  // [0] Load seccomp_data.arch (offset 4)
+  emit u16(BPF_LD_W_ABS);
+  emit u8(0);
+  emit u8(0);
+  emit u32(4);
+  // [1] If arch == AUDIT_ARCH_X86_64, skip kill to [3]
+  emit u16(BPF_JMP_JEQ_K);
+  emit u8(1);
+  emit u8(0);
+  emit u32(AUDIT_ARCH_X86_64);
+  // [2] Wrong arch -> KILL_PROCESS
+  emit u16(BPF_RET_K);
+  emit u8(0);
+  emit u8(0);
+  emit u32(SECCOMP_RET_KILL_PROC);
+  // [3] Load seccomp_data.nr (offset 0)
+  emit u16(BPF_LD_W_ABS);
+  emit u8(0);
+  emit u8(0);
+  emit u32(0);
+  // [4..4+N-1] Comptime-verified jump offsets -> always land exactly on ALLOW!
+  comptime for (i, nr) in SECCOMP_ALLOWLIST {
+    emit u16(BPF_JMP_JEQ_K);
+    emit u8(len(SECCOMP_ALLOWLIST) - i);
+    emit u8(0);
+    emit u32(nr);
+  }
+  // [4+N] Default: KILL_PROCESS
+  emit u16(BPF_RET_K);
+  emit u8(0);
+  emit u8(0);
+  emit u32(SECCOMP_RET_KILL_PROC);
+  // [5+N] ALLOW
+  emit u16(BPF_RET_K);
+  emit u8(0);
+  emit u8(0);
+  emit u32(SECCOMP_RET_ALLOW);
+}
+
+export global g_sys_syscall_count: u64;
+export global g_sys_sandbox_active: u32;
+
+// Hygienic component for Linux x86-64 System V -> Kernel syscall ABI adaptation.
+component LinuxSyscall(nr, has_arg4) {
+  lock inc qword [rel g_sys_syscall_count];
+  mov eax, nr;
+  comptime if has_arg4 {
+    mov r10, rcx;
+  }
+  syscall;
+  ret;
+}
+
+// 50 counted Linux syscall wrappers
+export io unsafe proc sys_read() -> rax as i64 { <LinuxSyscall nr={SYS_read} has_arg4={false} /> }
+export io unsafe proc sys_write() -> rax as i64 { <LinuxSyscall nr={SYS_write} has_arg4={false} /> }
+export io unsafe proc sys_openat() -> rax as i64 { <LinuxSyscall nr={SYS_openat} has_arg4={true} /> }
+export io unsafe proc sys_close() -> rax as i64 { <LinuxSyscall nr={SYS_close} has_arg4={false} /> }
+export io unsafe proc sys_lseek() -> rax as i64 { <LinuxSyscall nr={SYS_lseek} has_arg4={false} /> }
+export io unsafe proc sys_mmap() -> rax as i64 { <LinuxSyscall nr={SYS_mmap} has_arg4={true} /> }
+export io unsafe proc sys_mprotect() -> rax as i64 { <LinuxSyscall nr={SYS_mprotect} has_arg4={false} /> }
+export io unsafe proc sys_munmap() -> rax as i64 { <LinuxSyscall nr={SYS_munmap} has_arg4={false} /> }
+export io unsafe proc sys_poll() -> rax as i64 { <LinuxSyscall nr={SYS_poll} has_arg4={false} /> }
+export io unsafe proc sys_socket() -> rax as i64 { <LinuxSyscall nr={SYS_socket} has_arg4={false} /> }
+export io unsafe proc sys_connect() -> rax as i64 { <LinuxSyscall nr={SYS_connect} has_arg4={false} /> }
+export io unsafe proc sys_accept() -> rax as i64 { <LinuxSyscall nr={SYS_accept} has_arg4={false} /> }
+export io unsafe proc sys_sendto() -> rax as i64 { <LinuxSyscall nr={SYS_sendto} has_arg4={true} /> }
+export io unsafe proc sys_recvfrom() -> rax as i64 { <LinuxSyscall nr={SYS_recvfrom} has_arg4={true} /> }
+export io unsafe proc sys_bind() -> rax as i64 { <LinuxSyscall nr={SYS_bind} has_arg4={false} /> }
+export io unsafe proc sys_listen() -> rax as i64 { <LinuxSyscall nr={SYS_listen} has_arg4={false} /> }
+export io unsafe proc sys_setsockopt() -> rax as i64 { <LinuxSyscall nr={SYS_setsockopt} has_arg4={true} /> }
+export io unsafe proc sys_shutdown() -> rax as i64 { <LinuxSyscall nr={SYS_shutdown} has_arg4={false} /> }
+export io unsafe proc sys_getsockname() -> rax as i64 { <LinuxSyscall nr={SYS_getsockname} has_arg4={false} /> }
+export io unsafe proc sys_clock_gettime() -> rax as i64 { <LinuxSyscall nr={SYS_clock_gettime} has_arg4={false} /> }
+export io unsafe proc sys_getrandom() -> rax as i64 { <LinuxSyscall nr={SYS_getrandom} has_arg4={false} /> }
+export io unsafe proc sys_stat() -> rax as i64 { <LinuxSyscall nr={SYS_stat} has_arg4={false} /> }
+export io unsafe proc sys_fstat() -> rax as i64 { <LinuxSyscall nr={SYS_fstat} has_arg4={false} /> }
+export io unsafe proc sys_fcntl() -> rax as i64 { <LinuxSyscall nr={SYS_fcntl} has_arg4={false} /> }
+export io unsafe proc sys_nanosleep() -> rax as i64 { <LinuxSyscall nr={SYS_nanosleep} has_arg4={false} /> }
+export io unsafe proc sys_getpid() -> rax as i64 { <LinuxSyscall nr={SYS_getpid} has_arg4={false} /> }
+export io unsafe proc sys_prctl() -> rax as i64 { <LinuxSyscall nr={SYS_prctl} has_arg4={true} /> }
+export io unsafe proc sys_seccomp() -> rax as i64 { <LinuxSyscall nr={SYS_seccomp} has_arg4={false} /> }
+export io unsafe proc sys_futex() -> rax as i64 { <LinuxSyscall nr={SYS_futex} has_arg4={true} /> }
+export io unsafe proc sys_sched_yield() -> rax as i64 { <LinuxSyscall nr={SYS_sched_yield} has_arg4={false} /> }
+export io unsafe proc sys_socketpair() -> rax as i64 { <LinuxSyscall nr={SYS_socketpair} has_arg4={true} /> }
+export io unsafe proc sys_sendmsg() -> rax as i64 { <LinuxSyscall nr={SYS_sendmsg} has_arg4={false} /> }
+export io unsafe proc sys_recvmsg() -> rax as i64 { <LinuxSyscall nr={SYS_recvmsg} has_arg4={false} /> }
+export io unsafe proc sys_fork() -> rax as i64 { <LinuxSyscall nr={SYS_fork} has_arg4={false} /> }
+export io unsafe proc sys_wait4() -> rax as i64 { <LinuxSyscall nr={SYS_wait4} has_arg4={true} /> }
+export io unsafe proc sys_kill() -> rax as i64 { <LinuxSyscall nr={SYS_kill} has_arg4={false} /> }
+export io unsafe proc sys_ftruncate() -> rax as i64 { <LinuxSyscall nr={SYS_ftruncate} has_arg4={false} /> }
+export io unsafe proc sys_memfd_create() -> rax as i64 { <LinuxSyscall nr={SYS_memfd_create} has_arg4={false} /> }
+export io unsafe proc sys_unshare() -> rax as i64 { <LinuxSyscall nr={SYS_unshare} has_arg4={false} /> }
+export io unsafe proc sys_landlock_create_ruleset() -> rax as i64 { <LinuxSyscall nr={SYS_landlock_create_ruleset} has_arg4={false} /> }
+export io unsafe proc sys_landlock_add_rule() -> rax as i64 { <LinuxSyscall nr={SYS_landlock_add_rule} has_arg4={true} /> }
+export io unsafe proc sys_landlock_restrict_self() -> rax as i64 { <LinuxSyscall nr={SYS_landlock_restrict_self} has_arg4={false} /> }
+export io unsafe proc sys_ioctl() -> rax as i64 { <LinuxSyscall nr={SYS_ioctl} has_arg4={false} /> }
+export io unsafe proc sys_pread64() -> rax as i64 { <LinuxSyscall nr={SYS_pread64} has_arg4={true} /> }
+export io unsafe proc sys_pwrite64() -> rax as i64 { <LinuxSyscall nr={SYS_pwrite64} has_arg4={true} /> }
+export io unsafe proc sys_fsync() -> rax as i64 { <LinuxSyscall nr={SYS_fsync} has_arg4={false} /> }
+export io unsafe proc sys_getdents64() -> rax as i64 { <LinuxSyscall nr={SYS_getdents64} has_arg4={false} /> }
+export io unsafe proc sys_mkdirat() -> rax as i64 { <LinuxSyscall nr={SYS_mkdirat} has_arg4={false} /> }
+export io unsafe proc sys_unlinkat() -> rax as i64 { <LinuxSyscall nr={SYS_unlinkat} has_arg4={false} /> }
+export io unsafe proc sys_renameat() -> rax as i64 { <LinuxSyscall nr={SYS_renameat} has_arg4={true} /> }
+
+export io unsafe proc sys_exit(code: rdi as u64) {
+  mov eax, SYS_exit_group;
+  syscall;
+  mov eax, SYS_exit;
+  syscall;
+  hlt;
+}
+
+export io unsafe proc sys_exit_group(code: rdi as u64) {
+  mov eax, SYS_exit_group;
+  syscall;
+  hlt;
+}
+
+// ----------------------------------------------------------------------------
+// sys_install_seccomp_sandbox() -> rax = 0 ok, <0 errno
+// ----------------------------------------------------------------------------
+export io unsafe proc sys_install_seccomp_sandbox() -> rax as i64 {
+  sub rsp, 24;
+  mov edi, PR_SET_NO_NEW_PRIVS;
+  mov esi, 1;
+  xor edx, edx;
+  xor r10d, r10d;
+  xor r8d, r8d;
+  mov eax, SYS_prctl;
+  lock inc qword [rel g_sys_syscall_count];
+  syscall;
+  test rax, rax;
+  js .fail;
+
+  // struct sock_fprog { u16 len; pad[6]; ptr filter; }
+  mov word [rsp], SECCOMP_BPF_COUNT;
+  mov word [rsp + 2], 0;
+  mov dword [rsp + 4], 0;
+  lea rcx, [rel seccomp_bpf_insns];
+  mov [rsp + 8], rcx;
+
+  mov edi, SECCOMP_SET_MODE_FILTER;
+  xor esi, esi;
+  mov rdx, rsp;
+  mov eax, SYS_seccomp;
+  lock inc qword [rel g_sys_syscall_count];
+  syscall;
+  test rax, rax;
+  js .fail;
+
+  @g_sys_sandbox_active = 1;
+  xor eax, eax;
+.fail:
+  add rsp, 24;
+  ret;
+}
+
+export io unsafe proc sys_test_seccomp_violation() -> rax as i64 {
+  xor edi, edi;
+  xor esi, esi;
+  xor edx, edx;
+  xor r10d, r10d;
+  mov eax, 101;
+  syscall;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// sys_write_all(rdi=fd, rsi=buf, rdx=len) -> rax = total written or <0
+// ----------------------------------------------------------------------------
+export io unsafe proc sys_write_all(fd: rdi as u64, buf: rsi as ptr, len: rdx as u64) -> rax as i64 {
+  push rbx;
+  push r12;
+  push r13;
+  push r14;
+  mov rbx, fd;
+  mov r12, buf;
+  mov r13, len;
+  xor r14, r14;
+.loop:
+  test r13, r13;
+  jz .done;
+  mov rdi, rbx;
+  mov rsi, r12;
+  mov rdx, r13;
+  mov eax, SYS_write;
+  syscall;
+  cmp rax, -EINTR;
+  je .loop;
+  cmp rax, -EAGAIN;
+  je .loop;
+  test rax, rax;
+  jle .err;
+  add r12, rax;
+  sub r13, rax;
+  add r14, rax;
+  jmp .loop;
+.done:
+  mov rax, r14;
+  jmp .exit;
+.err:
+  test rax, rax;
+  js .exit;
+  mov rax, -1;
+.exit:
+  pop r14;
+  pop r13;
+  pop r12;
+  pop rbx;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// sys_read_full(rdi=fd, rsi=buf, rdx=len) -> rax = bytes read or <0
+// ----------------------------------------------------------------------------
+export io unsafe proc sys_read_full(fd: rdi as u64, buf: rsi as ptr, len: rdx as u64) -> rax as i64 {
+  push rbx;
+  push r12;
+  push r13;
+  push r14;
+  mov rbx, fd;
+  mov r12, buf;
+  mov r13, len;
+  xor r14, r14;
+.loop:
+  test r13, r13;
+  jz .done;
+  mov rdi, rbx;
+  mov rsi, r12;
+  mov rdx, r13;
+  mov eax, SYS_read;
+  syscall;
+  cmp rax, -EINTR;
+  je .loop;
+  test rax, rax;
+  js .exit;
+  jz .done;
+  add r12, rax;
+  sub r13, rax;
+  add r14, rax;
+  jmp .loop;
+.done:
+  mov rax, r14;
+.exit:
+  pop r14;
+  pop r13;
+  pop r12;
+  pop rbx;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// sys_now_us() -> rax = CLOCK_MONOTONIC timestamp in microseconds
+// ----------------------------------------------------------------------------
+export io unsafe proc sys_now_us() -> rax as u64 {
+  sub rsp, 24;
+  mov edi, CLOCK_MONOTONIC;
+  mov rsi, rsp;
+  mov eax, SYS_clock_gettime;
+  syscall;
+  mov r9, [rsp];
+  imul r9, 1000000;
+  mov rax, [rsp + 8];
+  xor edx, edx;
+  mov r8, 1000;
+  div r8;
+  add rax, r9;
+  add rsp, 24;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// sys_now_unix_sec() -> rax = CLOCK_REALTIME seconds
+// ----------------------------------------------------------------------------
+export io unsafe proc sys_now_unix_sec() -> rax as u64 {
+  sub rsp, 24;
+  mov edi, CLOCK_REALTIME;
+  mov rsi, rsp;
+  mov eax, SYS_clock_gettime;
+  syscall;
+  mov rax, [rsp];
+  add rsp, 24;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// sys_get_rss_kb() -> rax = current VmRSS in KB from /proc/self/status
+// ----------------------------------------------------------------------------
+export io unsafe proc sys_get_rss_kb() -> rax as u64 {
+  push rbx;
+  push r12;
+  sub rsp, 2056;
+  mov edi, AT_FDCWD;
+  lea rsi, [rel proc_status_path];
+  xor edx, edx;
+  xor r10d, r10d;
+  mov eax, SYS_openat;
+  syscall;
+  test rax, rax;
+  js .fail;
+  mov rbx, rax;
+  mov rdi, rbx;
+  mov rsi, rsp;
+  mov edx, 2047;
+  mov eax, SYS_read;
+  syscall;
+  mov r12, rax;
+  mov rdi, rbx;
+  mov eax, SYS_close;
+  syscall;
+  test r12, r12;
+  jle .fail;
+  mov byte [rsp + r12], 0;
+  mov rsi, rsp;
+  lea rdi, [rsp + r12];
+.scan:
+  cmp rsi, rdi;
+  jae .fail;
+  cmp dword [rsi], VMRS_U32;
+  jne .next;
+  cmp word [rsi + 4], S_COLON_U16;
+  jne .next;
+  add rsi, 6;
+.ws:
+  cmp rsi, rdi;
+  jae .fail;
+  movzx eax, byte [rsi];
+  cmp al, ' ';
+  je .ws_inc;
+  cmp al, 9;
+  je .ws_inc;
+  jmp .parse_num;
+.ws_inc:
+  inc rsi;
+  jmp .ws;
+.parse_num:
+  xor eax, eax;
+.dig:
+  cmp rsi, rdi;
+  jae .done;
+  movzx ecx, byte [rsi];
+  sub ecx, '0';
+  cmp ecx, 9;
+  ja .done;
+  imul rax, 10;
+  add rax, rcx;
+  inc rsi;
+  jmp .dig;
+.next:
+  inc rsi;
+  jmp .scan;
+.fail:
+  xor eax, eax;
+.done:
+  add rsp, 2056;
+  pop r12;
+  pop rbx;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// sys_get_self_size() -> rax = byte size of /proc/self/exe
+// ----------------------------------------------------------------------------
+export io unsafe proc sys_get_self_size() -> rax as u64 {
+  sub rsp, STAT_SIZE;
+  lea rdi, [rel proc_exe_path];
+  mov rsi, rsp;
+  mov eax, SYS_stat;
+  syscall;
+  test rax, rax;
+  js .fail;
+  mov rax, [rsp + STAT_ST_SIZE];
+  jmp .done;
+.fail:
+  xor eax, eax;
+.done:
+  add rsp, STAT_SIZE;
+  ret;
+}

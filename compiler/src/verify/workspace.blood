@@ -1,0 +1,1650 @@
+namespace mallow.verify
+
+/// One source file loaded into a Mallow workspace.
+pub struct WorkspaceSource {
+    pub path: str
+    pub src: str
+}
+
+/// Options controlling multi-file workspace checking and certification.
+@derive(Copy, Eq, Show)
+pub struct WorkspaceOptions {
+    pub target_override: Option<mallow.syntax.TargetArch>
+    pub certify: Option<mallow.emit.CertMode>
+    pub deny_unsafe: bool = false
+}
+
+pub fn WorkspaceOptions.default() -> WorkspaceOptions {
+    WorkspaceOptions { target_override: .None, certify: .None }
+}
+
+/// One checked module inside a verified workspace.
+pub struct WorkspaceModuleResult {
+    pub module_id: u32
+    pub path: str
+    pub src: str
+    pub ir: mallow.ir.IrModule
+    pub verify_report: ModuleVerifyReport
+    pub declared_targets: Vec<mallow.syntax.TargetArch>
+    pub has_x86_target: bool
+    pub has_gpu_target: bool
+    pub has_unsafe: bool
+}
+
+/// Full multi-file workspace verification report.
+pub struct WorkspaceReport {
+    pub modules: Vec<WorkspaceModuleResult>
+    pub total_procs: u32
+    pub total_checks: u32
+    pub elided_checks: u32
+    pub max_stack_bytes: u32
+    pub assumptions: Vec<str>
+    pub cert_messages: Vec<str>
+    pub diags: Vec<mallow.diag.Diag>
+    pub error_details: Vec<str>
+}
+
+/// Check an in-memory multi-file workspace (pure! auto-cached in `blood test`).
+/// Resolves `import "path.mlw";`, enforces `E0510` duplicate exports, `E0511` ABI/contract drift,
+/// Round 7 P0-1 private-proc isolation via `ProcKey { module_id, proc_id }`, cross-module
+/// acyclicity (`E0356`), and exact bottom-up workspace `max_stack_bytes`.
+pub fn check_workspace_sources(
+    sources: Vec<WorkspaceSource>,
+    target_override: Option<mallow.syntax.TargetArch>
+) -> WorkspaceReport {
+    let by_path: Map<str, str> = Map.new()
+    for s in sources {
+        by_path.insert(norm_ws_path(s.path), s.src.clone())
+    }
+
+    let modules: Vec<WorkspaceModuleResult> = []
+    let all_diags: Vec<mallow.diag.Diag> = []
+    let error_details: Vec<str> = []
+    let total_procs: u32 = 0
+    let total_checks: u32 = 0
+    let elided_checks: u32 = 0
+    let assumptions: Vec<str> = []
+
+    for mi in 0..sources.len() {
+        let entry = sources[mi]
+        let norm_p = norm_ws_path(entry.path)
+        let parsed = mallow.syntax.parse_source(entry.src)
+        let m_diags = parsed.diags
+
+        // Record declared targets BEFORE import merging so `--certify` knows each module's own targets!
+        let declared_targets: Vec<mallow.syntax.TargetArch> = []
+        let has_x86 = false
+        let has_gpu = false
+        for ts in parsed.module.targets {
+            declared_targets.push(ts.arch)
+            if ts.arch is .X86_64 { has_x86 = true }
+            if ts.arch is .Ptx { has_gpu = true }
+        }
+        if declared_targets.is_empty() {
+            declared_targets.push(.X86_64)
+            has_x86 = true
+        }
+        for pr in parsed.module.procs {
+            if pr.kind is .Gpu { has_gpu = true }
+        }
+
+        let explicit_unsafe = declares_unsafe(parsed.module)
+        let target = target_override ?? declared_targets[0]
+        let ir = compile_with_imports(norm_p, target, by_path, move parsed.module, mut m_diags)
+        let has_unsafe = explicit_unsafe || ir.procs.any { p => p.has_unsafe_block }
+        let vrep = verify_module(ir, VerifyConfig.default())
+        if !m_diags.is_empty() {
+            error_details.push(mallow.diag.format_diags(m_diags, entry.path, entry.src))
+            all_diags.append_move(move m_diags)
+        }
+
+        modules.push(WorkspaceModuleResult {
+            module_id: mi.to_u32()
+            path: entry.path.clone()
+            src: entry.src.clone()
+            ir
+            verify_report: vrep
+            declared_targets
+            has_x86_target: has_x86
+            has_gpu_target: has_gpu
+            has_unsafe
+        })
+    }
+
+    propagate_workspace_io(mut modules)
+    for m in modules {
+        let vrep = m.verify_report
+        if !vrep.diags.is_empty() {
+            error_details.push(mallow.diag.format_diags(vrep.diags, m.path, m.src))
+            for d in vrep.diags { all_diags.push(d.clone()) }
+        }
+        total_procs += vrep.procs.len().to_u32()
+        total_checks += vrep.total_checks
+        elided_checks += vrep.elided_checks
+        for a in vrep.assumptions { assumptions.push("${m.path}: $a") }
+    }
+
+    // Cross-module validation: E0510 duplicate exports, E0511 ABI/contract/enum drift,
+    // Round 7 P0-1 private-proc isolation, E0356 cross-module cycles, bottom-up max_stack_bytes,
+    // and explicit `[ExternProc]` trust assumptions for unresolved external procedures!
+    let ws_diags: Vec<mallow.diag.Diag> = []
+    let max_stack = validate_workspace_contracts(modules, mut ws_diags, mut assumptions)
+    for d in ws_diags {
+        error_details.push("error[${d.code}]: ${d.message}\n")
+        all_diags.push(d.clone())
+    }
+
+    WorkspaceReport {
+        modules
+        total_procs
+        total_checks
+        elided_checks
+        max_stack_bytes: max_stack
+        assumptions
+        cert_messages: []
+        diags: all_diags
+        error_details
+    }
+}
+
+// A module may know an export only through an extern signature. Intern
+// those globals after its real ones so even an opaque wrapper can carry
+// ownership through a call and back out in its own summary.
+priv struct GlobalNames {
+    keys: Vec<str> = []
+    ids: Map<str, u32> = Map.new()
+}
+
+priv fn GlobalNames.intern(mut names: GlobalNames, key: str) -> u32 {
+    if names.ids.get_cloned(key) is .Some(id) { return id }
+    let id = names.keys.len().to_u32()
+    names.keys.push(key.clone())
+    names.ids.insert(key.clone(), id)
+    id
+}
+
+priv struct ExportEffects {
+    params: Set<u32> = Set.new()
+    globals: Set<str> = Set.new()
+    accesses: Set<str> = Set.new()
+}
+
+priv fn localize_effects(effects: ExportEffects, mut names: GlobalNames) -> ExternEffects {
+    let result = ExternEffects {}
+    for pos in effects.params.items_view() { result.params.push(pos) }
+    for key in effects.globals.items_view() { result.globals.push(names.intern(key)) }
+    for key in effects.accesses.items_view() { let _ = result.accesses.insert(names.intern(key)) }
+    result
+}
+
+// Replay importers whenever a new parameter, submission or access is
+// discovered. Each export's sets grow monotonically even for invalid cycles.
+priv fn propagate_workspace_io(mut modules: Vec<WorkspaceModuleResult>) {
+    let exports: Map<str, ExportEffects> = Map.new()
+    let names: Vec<GlobalNames> = []
+    let pending: Vec<u64> = []
+    for mi in 0..modules.len() {
+        pending.push(mi)
+        let local = GlobalNames {}
+        for g in modules[mi].ir.index.globals { let _ = local.intern("${g.origin}:${g.name}") }
+        names.push(move local)
+    }
+    while !pending.is_empty() {
+        let changed: Set<str> = Set.new()
+        for mi in pending {
+            let m = modules[mi]
+            for rep in m.verify_report.procs {
+                let .Some(si) = m.ir.index.proc_by_name.get_cloned(rep.name) else { continue }
+                if !m.ir.index.procs[si].is_export { continue }
+                let effects = exports.get_cloned(rep.name) ?? ExportEffects {}
+                for pos in rep.io_submitted_params {
+                    if effects.params.insert(pos) { let _ = changed.insert(rep.name.clone()) }
+                }
+                for gid in rep.io_submitted_globals {
+                    if effects.globals.insert(names[mi].keys[gid.to_u64()].clone()) { let _ = changed.insert(rep.name.clone()) }
+                }
+                for gid in rep.global_accesses.items_view() {
+                    if effects.accesses.insert(names[mi].keys[gid.to_u64()].clone()) { let _ = changed.insert(rep.name.clone()) }
+                }
+                exports.insert(rep.name.clone(), move effects)
+            }
+        }
+        if changed.is_empty() { break }
+        pending.clear()
+        for mi in 0..modules.len() {
+            for sig in modules[mi].ir.index.procs {
+                if sig.is_extern && changed.contains(sig.name) {
+                    pending.push(mi)
+                    break
+                }
+            }
+        }
+        for mi in pending {
+            let externs: Map<str, ExternEffects> = Map.new()
+            for sig in modules[mi].ir.index.procs {
+                if sig.is_extern && exports.get_view(sig.name) is .Some(effects) {
+                    externs.insert(sig.name.clone(), localize_effects(effects, mut names[mi]))
+                }
+            }
+            let report = verify_with_effects(modules[mi].ir, VerifyConfig.default(), externs)
+            modules[mi].verify_report = move report
+        }
+    }
+}
+
+/// Load a directory or file list from disk, transitively discover any `import "..."` targets,
+/// run workspace checking, and optionally run Lean 4 `--certify` across every `x86_64` module.
+pub fn check_workspace_paths(
+    paths: Vec<str>,
+    opts: WorkspaceOptions
+) -> WorkspaceReport needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let file_paths: Vec<str> = []
+    let io_diags: Vec<mallow.diag.Diag> = []
+    let io_errs: Vec<str> = []
+
+    for p in paths {
+        collect_mw_paths(p, mut file_paths, mut io_diags, mut io_errs)
+    }
+
+    let loaded: Vec<WorkspaceSource> = []
+    if io_diags.is_empty() {
+        let sources = load_workspace_files(file_paths, opts.target_override, mut io_diags, mut io_errs)
+        loaded = sources.0
+    }
+    if !io_diags.is_empty() {
+        return WorkspaceReport {
+            modules: []
+            total_procs: 0
+            total_checks: 0
+            elided_checks: 0
+            max_stack_bytes: 0
+            assumptions: []
+            cert_messages: []
+            diags: io_diags
+            error_details: io_errs
+        }
+    }
+
+    let report = check_workspace_sources(loaded, opts.target_override)
+    if !report.diags.is_empty() { return report }
+    if opts.deny_unsafe {
+        for m in report.modules {
+            if m.has_unsafe {
+                let msg = "--deny-unsafe: '${m.path}' contains an unsafe procedure or <Unsafe> block"
+                report.diags.push(mallow.diag.Diag.at("E0701", mallow.diag.Span.zero(), msg))
+                report.error_details.push("error[E0701]: $msg\n")
+            }
+        }
+        if !report.diags.is_empty() { return report }
+    }
+    let .Some(mode) = opts.certify else { return report }
+
+    // Workspace `--certify`: certify every x86_64 module, skip purely non-x86_64 modules with
+    // explicit `CERTIFY SKIPPED (non-x86_64)`, and fail closed on mixed x86_64 + ptx modules!
+    for m in report.modules {
+        let targets_x86 = m.has_x86_target && !(opts.target_override is .Some(.Arm64) | .Some(.Wasm32) | .Some(.Ptx))
+        if !targets_x86 {
+            report.cert_messages.push("CERTIFY SKIPPED (non-x86_64): ${m.path}")
+            continue
+        }
+        if m.has_gpu_target {
+            let msg = "workspace --certify: mixed x86_64 + ptx module '${m.path}' fails closed (PTX kernels are not yet Lean-certified)"
+            report.diags.push(mallow.diag.Diag.at("E0512", mallow.diag.Span.zero(), msg))
+            report.error_details.push("error[certify]: $msg\n")
+            continue
+        }
+        let has_safe_proc = for pr in m.ir.procs {
+            if !(pr.kind is .Unsafe) && !(pr.kind is .Gpu) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_safe_proc {
+            report.cert_messages.push("CERTIFY SKIPPED (no safe x86_64 procs): ${m.path}")
+            continue
+        }
+        let (xm, policy) = workspace_cert_code(report.modules, m.module_id.to_u64(), .None) catch {
+            mallow.emit.X86LowerError { message } => {
+                let msg = "x86 lowering failed on '${m.path}': $message"
+                report.diags.push(mallow.diag.Diag.at("E0512", mallow.diag.Span.zero(), msg))
+                report.error_details.push("error[certify]: $msg\n")
+                continue
+            }
+        }
+        match mallow.emit.certify_with_policy(m.ir, xm, policy, mode) {
+            .Ok(crep) => {
+                report.cert_messages.push("CERTIFIED OK (${crep.certified_procs.len()} safe proc(s), ${crep.skipped_unsafe.len()} unsafe skipped): ${m.path}")
+            }
+            .Err(ce) => {
+                let msg = "workspace --certify failed on '${m.path}': ${ce.message}"
+                report.diags.push(mallow.diag.Diag.at("E0512", mallow.diag.Span.zero(), msg))
+                report.error_details.push("error[certify]: $msg\n")
+            }
+        }
+    }
+
+    report
+}
+
+/// Check before expansion so an unused component or an unreachable block
+/// cannot hide an explicit unsafe boundary from --deny-unsafe.
+pub fn declares_unsafe(m: mallow.syntax.Module) -> bool {
+    m.procs.any { p => p.kind is .Unsafe } || m.extern_procs.any { p => p.kind is .Unsafe }
+        || m.stmts.any { s => s.kind is .Jsx { tag: "Unsafe", .. } }
+}
+
+pub struct CheckedX86Build {
+    pub safe_count: u64
+    pub verified_elf: Option<Vec<u8>>
+}
+
+/// A direct object includes any typed dependencies linked into the proof.
+/// Never publish a filtered proof of just the safe subset as a whole build.
+pub fn check_build_x86(
+    modules: Vec<WorkspaceModuleResult>, xm: mallow.emit.X86Module
+) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ir = modules[0].ir
+    let safe_count: u64 = 0
+    for pr in ir.procs {
+        if pr.kind is .Gpu | .Unsafe || pr.has_unsafe_block { continue }
+        if !xm.procs.any({ p => p.name == pr.name && p.body is .Safe(_) }) {
+            return .Err(mallow.emit.CertError { message: "missing safe x86 body for '${pr.name}'" })
+        }
+        safe_count += 1
+    }
+    if safe_count == 0 {
+        if xm.procs.any({ p => p.body is .Safe(_) }) {
+            return .Err(mallow.emit.CertError { message: "unexpected safe x86 body in a module without safe procedures" })
+        }
+        return .Ok(CheckedX86Build { safe_count, verified_elf: .None })
+    }
+    let result = if modules.len() == 1 && safe_count == xm.procs.len() {
+        mallow.emit.certify_with_lean(ir, xm, .Inproc)
+    } else {
+        let (linked, policy) = workspace_cert_code(modules, 0, .Some(xm.clone())) catch {
+            mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
+        }
+        if linked.procs.any({ pr => pr.body is .Unsafe { declared: false, .. } }) {
+            linked.procs = linked.procs.filter { pr => pr.body is .Safe(_) }
+        }
+        mallow.emit.certify_with_policy(ir, linked, policy, .Inproc)
+    }
+    match move result {
+        .Ok(report) => {
+            let verified_elf: Option<Vec<u8>> = if modules.any({ m => m.has_unsafe }) { .None } else { move report.verified_elf }
+            .Ok(CheckedX86Build { safe_count, verified_elf })
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+// Lean's EXTERN rule covers scalar arguments only. Link the actual
+// workspace definitions for pointer/slice calls into the same proof.
+priv fn workspace_cert_code(
+    modules: Vec<WorkspaceModuleResult>, root: u64, root_code: Option<mallow.emit.X86Module>
+) -> (mallow.emit.X86Module, Vec<u8>) fails { mallow.emit.X86LowerError } {
+    let pending = policy_modules(modules, root)
+    let (policy, base) = workspace_policy(modules, pending)
+    let parts: Vec<mallow.emit.X86Module> = []
+    for index in pending {
+        let m = modules[index]
+        let part = if index == root && root_code is .Some(code) {
+            code.clone()
+        } else {
+            mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id))?
+        }
+        if pending.len() == 1 { return (move part, move policy) }
+        parts.push(move part)
+    }
+
+    // Global IDs are module-local. Move them above all argument regions
+    // while preserving each procedure's private names and local calls.
+    let linked = mallow.emit.X86Module { globals: [], procs: [], has_gpu_procs: false, max_stack_bytes: 0 }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let private_names: Set<str> = Set.new()
+        for pr in part.procs {
+            if !pr.is_export { let _ = private_names.insert(pr.name.clone()) }
+        }
+        for g in part.globals {
+            let spec = g.clone()
+            // A linked proof may include private data with identical names.
+            if !g.is_export { spec.name = "m$i.${g.name}" }
+            spec.rid += base
+            linked.globals.push(move spec)
+        }
+        for orig in part.procs {
+            let pr = orig.clone()
+            if !pr.is_export { pr.name = "m$i.${orig.name}" }
+            for gid in mut pr.used_globals { gid += base }
+            for name in mut pr.callee_symbols {
+                if private_names.contains(name) { name = "m$i.$name" }
+            }
+            if pr.body is .Safe(insns) {
+                let rebased = insns.clone()
+                for ins in mut rebased {
+                    if ins is .Lea { w, dst, mem } && mem.addr.global_rid is .Some(gid) {
+                        let operand = mem
+                        operand.addr.global_rid = .Some(gid + base)
+                        ins = .Lea { w, dst, mem: operand }
+                    }
+                }
+                pr.body = .Safe(rebased)
+            }
+            linked.procs.push(move pr)
+        }
+        base += part.globals.len().to_u32()
+    }
+    for pr in mut linked.procs { pr.max_rid = base }
+    (move linked, move policy)
+}
+
+/// Load a single `.mlw` file plus any transitive `import` / `import target` files from disk
+/// and compile the entry module to IR.
+pub fn load_file_ir(
+    path: str,
+    target_override: Option<mallow.syntax.TargetArch>
+) -> (mallow.ir.IrModule, Vec<str>) needs { std.sys.Fs } {
+    let np = norm_ws_path(path)
+    let diags: Vec<mallow.diag.Diag> = []
+    let errs: Vec<str> = []
+    let (loaded, target) = load_workspace_files([np.clone()], target_override, mut diags, mut errs)
+    if !errs.is_empty() { return (mallow.ir.IrModule.empty(target), errs) }
+    let by_path: Map<str, str> = Map.new()
+    for entry in loaded { by_path.insert(entry.path.clone(), entry.src.clone()) }
+    let src = loaded[0].src
+    let parsed = mallow.syntax.parse_source(src)
+    diags = parsed.diags
+    let ir = compile_with_imports(np, target, by_path, move parsed.module, mut diags)
+    if !diags.is_empty() { errs.push(mallow.diag.format_diags(diags, path, src)) }
+    (ir, errs)
+}
+
+priv fn compile_with_imports(
+    path: str, target: mallow.syntax.TargetArch, by_path: Map<str, str>,
+    move merged: mallow.syntax.Module, mut diags: Vec<mallow.diag.Diag>
+) -> mallow.ir.IrModule {
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(path.clone())
+    let origins = resolve_imports_in_memory(path, target, by_path, mut visited, mut merged, mut diags)
+    let expanded = mallow.syntax.expand_module(move merged, target)
+    diags.append_move(move expanded.diags)
+    let lowered = mallow.ir.lower_module(expanded.module, expanded.env, target)
+    diags.append_move(move lowered.diags)
+    for g in mut lowered.ir.index.globals { g.origin = origins.get_cloned(g.name) ?? path.clone() }
+    lowered.ir
+}
+
+// Breadth-first discovery keeps the entry file first and visits each normalized path once.
+priv fn load_workspace_files(
+    file_paths: Vec<str>, target_override: Option<mallow.syntax.TargetArch>,
+    mut io_diags: Vec<mallow.diag.Diag>, mut io_errs: Vec<str>
+) -> (Vec<WorkspaceSource>, mallow.syntax.TargetArch) needs { std.sys.Fs } {
+    let first_target: mallow.syntax.TargetArch = .X86_64
+    let loaded: Vec<WorkspaceSource> = []
+    let seen: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    for fp in file_paths {
+        let np = norm_ws_path(fp)
+        if seen.insert(np.clone()) {
+            queue.push(np)
+        }
+    }
+
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur_path = queue[qi].clone()
+        qi += 1
+        let src = std.sys.Fs.read_text(cur_path) catch {
+            std.sys.IoError { kind, .. } => {
+                let d = mallow.diag.Diag.at("E0501", mallow.diag.Span.zero(), "failed to read module '$cur_path': $kind")
+                io_errs.push("error[E0501]: ${d.message}\n")
+                io_diags.push(d)
+                continue
+            }
+            std.Malformed { .. } => {
+                let d = mallow.diag.Diag.at("E0501", mallow.diag.Span.zero(), "module '$cur_path' is not valid UTF-8")
+                io_errs.push("error[E0501]: ${d.message}\n")
+                io_diags.push(d)
+                continue
+            }
+        }
+        let parsed = mallow.syntax.parse_source(src)
+        let active_target: mallow.syntax.TargetArch = if target_override is .Some(t) {
+            t
+        } else if !parsed.module.targets.is_empty() {
+            parsed.module.targets[0].arch
+        } else {
+            .X86_64
+        }
+        for imp in parsed.module.imports {
+            let resolved = import_path(cur_path, imp, active_target)
+            if (std.sys.Fs.exists(resolved) ?? false) && seen.insert(resolved.clone()) {
+                queue.push(resolved)
+            }
+        }
+        if qi == 1 { first_target = active_target }
+        loaded.push(WorkspaceSource { path: cur_path, src })
+    }
+    (loaded, first_target)
+}
+
+/// True if `path` is a directory containing `.mlw` files.
+pub fn is_directory_path(path: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    let _ = entries
+    true
+}
+
+priv fn collect_mw_paths(
+    p: str,
+    mut out: Vec<str>,
+    mut diags: Vec<mallow.diag.Diag>,
+    mut errs: Vec<str>
+) needs { std.sys.Fs } {
+    let list_res: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(p)
+    if list_res is .Some(entries) {
+        let names: Vec<str> = []
+        for e in entries {
+            if e.name.ends_with(".mlw") && !is_target_sibling(e.name) {
+                names.push(e.name.clone())
+            }
+        }
+        names.sort()
+        for nm in names {
+            out.push(std.path.join(p, nm))
+        }
+        if names.is_empty() {
+            let d = mallow.diag.Diag.at("E0501", mallow.diag.Span.zero(), "directory '$p' contains no `.mlw` files")
+            errs.push("error[E0501]: ${d.message}\n")
+            diags.push(d)
+        }
+    } else {
+        if !(std.sys.Fs.exists(p) ?? false) {
+            let d = mallow.diag.Diag.at("E0501", mallow.diag.Span.zero(), "path '$p' does not exist")
+            errs.push("error[E0501]: ${d.message}\n")
+            diags.push(d)
+        } else {
+            out.push(p.clone())
+        }
+    }
+}
+
+priv fn is_target_sibling(name: str) -> bool {
+    name.ends_with(".x86_64.mlw")
+        || name.ends_with(".arm64.mlw")
+        || name.ends_with(".wasm32.mlw")
+        || name.ends_with(".ptx.mlw")
+}
+
+priv fn norm_ws_path(p: str) -> str {
+    std.path.normalize(p)
+}
+
+priv fn import_path(cur_file: str, imp: mallow.syntax.ImportDecl, target: mallow.syntax.TargetArch) -> str {
+    let rel = if imp.is_target { "${imp.path}.${target.name()}.mlw" } else { imp.path.clone() }
+    let dir_opt: Option<str> = try std.path.parent(cur_file)
+    let dir = dir_opt ?? ""
+    if dir.is_empty() || dir == "." {
+        norm_ws_path(rel)
+    } else {
+        norm_ws_path(std.path.join(dir, rel))
+    }
+}
+
+// =========================================================================
+// Cross-Module Contract, Isolation & Call-Graph Validation
+// =========================================================================
+
+priv struct ExportDef {
+    module_idx: u64
+    path: str
+    sig: mallow.ir.FrozenProcSig
+}
+
+priv fn validate_workspace_contracts(
+    modules: Vec<WorkspaceModuleResult>,
+    mut diags: Vec<mallow.diag.Diag>,
+    mut assumptions: Vec<str>
+) -> u32 {
+    let n_mods = modules.len()
+    let exports: Map<str, ExportDef> = Map.new()
+    let private_names: Set<str> = Set.new()
+
+    // 1. E0510: Duplicate `export proc` across modules; track private names per-workspace
+    for mi in 0..n_mods {
+        let m = modules[mi]
+        for sig in m.ir.index.procs {
+            if sig.is_extern || (sig.kind is .Inline) {
+                continue
+            }
+            if sig.is_export {
+                if exports.get_view(sig.name) is .Some(prev) {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0510",
+                        sig.span,
+                        "duplicate exported proc '${sig.name}' defined in both '${prev.path}' and '${m.path}'"
+                    ))
+                } else {
+                    exports.insert(sig.name.clone(), ExportDef {
+                        module_idx: mi
+                        path: m.path.clone()
+                        sig: sig.clone()
+                    })
+                }
+            } else {
+                let _ = private_names.insert(sig.name.clone())
+            }
+        }
+    }
+
+    // 1.5. P1-7 (E0511): Compare every shared/imported `enum` across modules for identical
+    // backing width (`u8`/`u32`/etc.), variant names, and exact integer discriminants!
+    let seen_enums: Map<str, (str, mallow.ir.FrozenEnum)> = Map.new()
+    for mi in 0..n_mods {
+        let m = modules[mi]
+        for en in m.ir.index.enums {
+            if seen_enums.get_view(en.name) is .Some(prev) {
+                if enum_drift_reason(prev.1, en) is .Some(reason) {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0511",
+                        en.span,
+                        "enum '${en.name}' drift between '${m.path}' and '${prev.0}' ($reason)"
+                    ))
+                }
+            } else {
+                seen_enums.insert(en.name.clone(), (m.path.clone(), en.clone()))
+            }
+        }
+    }
+
+    // 2. E0511: Structural ABI, layout, enum, `requires`, `ensures`, and clobber contract validation
+    for mi in 0..n_mods {
+        let m = modules[mi]
+        let called_in_mod: Set<str> = Set.new()
+        for pr in m.ir.procs {
+            for op in pr.ops {
+                if op is .Call { callee, .. } {
+                    let _ = called_in_mod.insert(callee.clone())
+                }
+            }
+        }
+        for sig in m.ir.index.procs {
+            if !sig.is_extern {
+                continue
+            }
+            if exports.get_view(sig.name) is .Some(def) {
+                let def_mod = modules[def.module_idx]
+                let drift: Vec<str> = []
+                if sig.kind != def.sig.kind {
+                    drift.push("proc kind (safe/io/unsafe)")
+                }
+                if sig.params.len() != def.sig.params.len() {
+                    drift.push("parameter count")
+                } else {
+                    for pi in 0..sig.params.len() {
+                        if sig.params[pi].ty != def.sig.params[pi].ty
+                            || sig.params[pi].distinct_name != def.sig.params[pi].distinct_name {
+                            drift.push("parameter #${pi} type")
+                        } else if !types_structurally_equal(m.ir.index, def_mod.ir.index, sig.params[pi].ty) {
+                            drift.push("parameter #${pi} layout/enum geometry")
+                        }
+                    }
+                }
+                if sig.ret_ty != def.sig.ret_ty || sig.ret_distinct != def.sig.ret_distinct {
+                    drift.push("return type")
+                } else if !types_structurally_equal(m.ir.index, def_mod.ir.index, sig.ret_ty) {
+                    drift.push("return layout/enum geometry")
+                }
+                if sig.params.len() == def.sig.params.len() {
+                    if !contract_requires_compatible(sig, def.sig) {
+                        drift.push("requires contract")
+                    }
+                    if !contract_ensures_compatible(sig, def.sig) {
+                        drift.push("ensures contract")
+                    }
+                }
+                if !sig.clobbers.is_empty() && !(m.ir.target is .Ptx) {
+                    // Reject clobber contract declaring invalid/callee-saved clobber drift on safe SysV64 export
+                    for reg_name in sig.clobbers {
+                        if mallow.isa.parse_gpr(reg_name) is .Some(ri) {
+                            if ri.family.is_callee_saved() {
+                                drift.push("clobber contract mentions callee-saved register '$reg_name'")
+                            }
+                        }
+                    }
+                }
+                if !drift.is_empty() {
+                    let reasons = std.text.join(drift, ", ")
+                    diags.push(mallow.diag.Diag.at(
+                        "E0511",
+                        sig.span,
+                        "contract drift on '${sig.name}' between '${m.path}' and '${def.path}' ($reasons)"
+                    ))
+                }
+            } else if private_names.contains(sig.name) {
+                diags.push(mallow.diag.Diag.at(
+                    "E0511",
+                    sig.span,
+                    "'${sig.name}' is not an exported procedure"
+                ))
+            } else if called_in_mod.contains(sig.name) || !sig.ensures_clauses.is_empty() {
+                // P0-15: External proc outside the checked workspace is an explicit trust boundary!
+                if !sig.ensures_clauses.is_empty() {
+                    let ens_s = std.text.join(sig.ensures_clauses, " && ")
+                    assumptions.push("[ExternProc] ${m.path}: extern proc '${sig.name}' (unverified external ABI; trusts ensures: $ens_s)")
+                } else {
+                    assumptions.push("[ExternProc] ${m.path}: extern proc '${sig.name}' (unverified external ABI trust boundary)")
+                }
+            }
+        }
+    }
+
+    // 3. Round 7 P0-1: Workspace call graph strictly keyed by `ProcKey { module_id, proc_id }`!
+    // Same-named private procs in different modules get distinct node IDs and NEVER collide!
+    let node_keys: Vec<ProcKey> = []
+    let node_names: Vec<str> = []
+    let node_spans: Vec<mallow.diag.Span> = []
+    let node_local_stack: Vec<u32> = []
+    let node_is_safe: Vec<bool> = []
+    let node_target: Vec<mallow.syntax.TargetArch> = []
+    let local_lookup: Vec<Map<str, u64>> = []
+    let export_lookup: Map<str, u64> = Map.new()
+
+    for mi in 0..n_mods {
+        let m = modules[mi]
+        let lmap: Map<str, u64> = Map.new()
+        for pr in m.ir.procs {
+            let nid = node_keys.len()
+            let key = ProcKey { module_id: m.module_id, proc_id: pr.id }
+            node_keys.push(key)
+            node_names.push("${m.path}::${pr.name}")
+            node_spans.push(pr.span)
+            node_local_stack.push(compute_local_stack_bytes(pr))
+            node_is_safe.push(!(pr.kind is .Unsafe) && !(pr.kind is .Gpu))
+            node_target.push(pr.target)
+            lmap.insert(pr.name.clone(), nid)
+            if pr.is_export && !export_lookup.contains(pr.name) {
+                export_lookup.insert(pr.name.clone(), nid)
+            }
+        }
+        local_lookup.push(move lmap)
+    }
+
+    let total_nodes = node_keys.len()
+    let adj: Vec<Vec<u64>> = Vec.filled(total_nodes, [])
+    let has_ext_call: Vec<bool> = Vec.filled(total_nodes, false)
+
+    for mi in 0..n_mods {
+        let m = modules[mi]
+        for pr in m.ir.procs {
+            let .Some(src_nid) = local_lookup[mi].get_cloned(pr.name) else { continue }
+            for op in pr.ops {
+                if op is .Call { callee, .. } {
+                    // Resolution order: (1) own module's proc (private or exported), (2) workspace export!
+                    if local_lookup[mi].get_cloned(callee) is .Some(dst_nid) {
+                        if !adj[src_nid].contains(dst_nid) {
+                            adj[src_nid].push(dst_nid)
+                        }
+                    } else if export_lookup.get_cloned(callee) is .Some(dst_nid) {
+                        if !adj[src_nid].contains(dst_nid) {
+                            adj[src_nid].push(dst_nid)
+                        }
+                    } else if !is_math_intrinsic(callee) {
+                        has_ext_call[src_nid] = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Cross-module 3-color DFS cycle check (`E0356`) + callee-first topological order
+    let color: Vec<u8> = Vec.filled(total_nodes, 0u8)
+    let order: Vec<u64> = []
+    let found_cycle = false
+    for u in 0..total_nodes {
+        if color[u] == 0 {
+            if ws_dfs_topo(u, adj, mut color, mut order) is .Some(bad) {
+                found_cycle = true
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0356",
+                    node_spans[bad],
+                    "cross-module call graph cycle involving '${node_names[bad]}' is forbidden",
+                    "Mallow requires an acyclic workspace call graph for static stack bounds"
+                ))
+                break
+            }
+        }
+    }
+    if found_cycle {
+        return 0
+    }
+
+    // 5. Exact bottom-up workspace `max_stack_bytes` across safe procs
+    let total_stack: Vec<u32> = Vec.filled(total_nodes, 0u32)
+    let max_stack: u32 = 0
+    for u in order {
+        let ret_cost: u32 = match node_target[u] {
+            .X86_64 => 8
+            .Arm64 => 16
+            .Wasm32 | .Ptx => 0
+        }
+        let loc = node_local_stack[u]
+        let worst = loc
+        for v in adj[u] {
+            let needed = loc + ret_cost + total_stack[v]
+            if needed > worst {
+                worst = needed
+            }
+        }
+        if has_ext_call[u] {
+            let needed = loc + ret_cost
+            if needed > worst {
+                worst = needed
+            }
+        }
+        total_stack[u] = worst
+        if node_is_safe[u] && worst > max_stack {
+            max_stack = worst
+        }
+    }
+    max_stack
+}
+
+priv fn ws_dfs_topo(
+    u: u64,
+    adj: Vec<Vec<u64>>,
+    mut color: Vec<u8>,
+    mut order: Vec<u64>
+) -> Option<u64> {
+    color[u] = 1
+    let neighbors = adj[u].clone()
+    for v in neighbors {
+        if color[v] == 1 {
+            return .Some(v)
+        }
+        if color[v] == 0 {
+            if ws_dfs_topo(v, adj, mut color, mut order) is .Some(bad) {
+                return .Some(bad)
+            }
+        }
+    }
+    color[u] = 2
+    order.push(u)
+    .None
+}
+
+priv const WS_RET_NODE: u32 = 1
+priv const WS_PARAM_NODE_BASE: u32 = 10
+
+/// Compare two `FrozenEnum` definitions for exact ABI equivalence: backing width (`repr`),
+/// identical variant names, and identical integer discriminant values.
+priv fn enum_drift_reason(ea: mallow.ir.FrozenEnum, eb: mallow.ir.FrozenEnum) -> Option<str> {
+    if ea.repr != eb.repr {
+        return .Some("backing repr ${ea.repr.name()} vs ${eb.repr.name()}")
+    }
+    let a_names: Vec<str> = []
+    for k in ea.variants.keys_view() {
+        a_names.push(k.clone())
+    }
+    a_names.sort()
+    for nm in a_names {
+        let va = ea.variants.get_cloned(nm) ?? 0
+        if eb.variants.get_cloned(nm) is .Some(vb) {
+            if va != vb {
+                return .Some("variant '$nm' discriminant $va vs $vb")
+            }
+        } else {
+            return .Some("variant '$nm' missing")
+        }
+    }
+    let b_names: Vec<str> = []
+    for k in eb.variants.keys_view() {
+        b_names.push(k.clone())
+    }
+    b_names.sort()
+    for nm in b_names {
+        if !ea.variants.contains(nm) {
+            return .Some("extra variant '$nm'")
+        }
+    }
+    .None
+}
+
+/// Importer `sig.requires` MUST imply exporter `def_sig.requires` (contravariant soundness).
+priv fn contract_requires_compatible(
+    imp_sig: mallow.ir.FrozenProcSig,
+    def_sig: mallow.ir.FrozenProcSig
+) -> bool {
+    if def_sig.requires_clauses.is_empty() && def_sig.requires_preds.is_empty() {
+        return true
+    }
+    if !unparsed_clauses_covered(def_sig.requires_clauses, def_sig.requires_preds, imp_sig.requires_clauses) {
+        return false
+    }
+    preds_imply_all(def_sig, imp_sig, imp_sig.requires_preds, def_sig, def_sig.requires_preds)
+}
+
+/// Exporter `def_sig.ensures` (given verified preconditions) MUST imply importer `imp_sig.ensures`
+/// (covariant soundness: an importer can never claim a stronger postcondition than the exporter proves!).
+priv fn contract_ensures_compatible(
+    imp_sig: mallow.ir.FrozenProcSig,
+    def_sig: mallow.ir.FrozenProcSig
+) -> bool {
+    if imp_sig.ensures_clauses.is_empty() && imp_sig.ensures_preds.is_empty() {
+        return true
+    }
+    if !unparsed_clauses_covered(imp_sig.ensures_clauses, imp_sig.ensures_preds, def_sig.ensures_clauses) {
+        return false
+    }
+    // Check `(type bounds) ∧ def.requires ∧ def.ensures ⊨ imp.ensures` first;
+    // if importer has stronger consistent `requires`, also allow `(type bounds) ∧ imp.requires ∧ def.ensures ⊨ imp.ensures`
+    // (NEVER vacuously proving from contradictory/bottom assumptions!).
+    let def_assumps: Vec<(mallow.ir.FrozenProcSig, mallow.ir.IrPred)> = []
+    for p in def_sig.requires_preds {
+        def_assumps.push((def_sig.clone(), p.clone()))
+    }
+    for p in def_sig.ensures_preds {
+        def_assumps.push((def_sig.clone(), p.clone()))
+    }
+    if tagged_preds_imply_all(def_sig, def_assumps, imp_sig, imp_sig.ensures_preds) {
+        return true
+    }
+    if !imp_sig.requires_preds.is_empty() {
+        let combined: Vec<(mallow.ir.FrozenProcSig, mallow.ir.IrPred)> = []
+        for p in imp_sig.requires_preds {
+            combined.push((imp_sig.clone(), p.clone()))
+        }
+        for p in def_sig.ensures_preds {
+            combined.push((def_sig.clone(), p.clone()))
+        }
+        return tagged_preds_imply_all(def_sig, combined, imp_sig, imp_sig.ensures_preds)
+    }
+    false
+}
+
+/// Fail closed if any atomic conjunct in `req_clauses` was not captured by `req_preds`
+/// and does not appear verbatim in `avail_clauses`.
+priv fn unparsed_clauses_covered(
+    req_clauses: Vec<str>,
+    req_preds: Vec<mallow.ir.IrPred>,
+    avail_clauses: Vec<str>
+) -> bool {
+    let pred_texts: Set<str> = Set.new()
+    for p in req_preds {
+        let _ = pred_texts.insert(strip_outer_parens(p.text.trim()))
+    }
+    let avail_set: Set<str> = Set.new()
+    for c in avail_clauses {
+        for part in split_conjuncts_ws(c) {
+            let _ = avail_set.insert(strip_outer_parens(part))
+        }
+    }
+    for c in req_clauses {
+        for part in split_conjuncts_ws(c) {
+            let norm = strip_outer_parens(part)
+            if !pred_texts.contains(norm) && !avail_set.contains(norm) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn split_conjuncts_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = s.split(" && ")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn strip_outer_parens(s: str) -> str {
+    let cur = s.trim()
+    while cur.starts_with("(") && cur.ends_with(")") && cur.len() >= 2 {
+        let bytes = std.bytes.of_str(cur)
+        let depth: i32 = 0
+        let wraps_whole = for i in 0..bytes.len() {
+            if bytes[i] == '(' {
+                depth += 1
+            } else if bytes[i] == ')' {
+                depth -= 1
+                if depth == 0 && i + 1 < bytes.len() {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if wraps_whole && depth == 0 {
+            let inner: view str = cur[1..(cur.len() - 1)]
+            cur = inner.to_owned().trim()
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn preds_imply_all(
+    bounds_sig: mallow.ir.FrozenProcSig,
+    assump_sig: mallow.ir.FrozenProcSig,
+    assump_preds: Vec<mallow.ir.IrPred>,
+    target_sig: mallow.ir.FrozenProcSig,
+    target_preds: Vec<mallow.ir.IrPred>
+) -> bool {
+    let tagged: Vec<(mallow.ir.FrozenProcSig, mallow.ir.IrPred)> = []
+    for p in assump_preds {
+        tagged.push((assump_sig.clone(), p.clone()))
+    }
+    tagged_preds_imply_all(bounds_sig, tagged, target_sig, target_preds)
+}
+
+priv fn tagged_preds_imply_all(
+    bounds_sig: mallow.ir.FrozenProcSig,
+    assumps: Vec<(mallow.ir.FrozenProcSig, mallow.ir.IrPred)>,
+    target_sig: mallow.ir.FrozenProcSig,
+    target_preds: Vec<mallow.ir.IrPred>
+) -> bool {
+    let dbm = Dbm.empty()
+    // Seed canonical parameter & return type bounds (by parameter index, never by name!).
+    for pi in 0..bounds_sig.params.len() {
+        let pnode = WS_PARAM_NODE_BASE + (pi.to_u32() * 2)
+        let lnode = pnode + 1
+        match bounds_sig.params[pi].ty {
+            .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => {
+                dbm.set_bounds(lnode, 0, MAX_LEN_63)
+            }
+            .Prim(pt) | .Enum { repr: pt, .. } | .Index { repr: pt, .. } => {
+                ws_apply_prim_bounds(mut dbm, pnode, pt)
+            }
+            .Layout(_) | .Ptr { .. } | .Array { .. } => {}
+        }
+    }
+    match bounds_sig.ret_ty {
+        .Prim(pt) | .Enum { repr: pt, .. } | .Index { repr: pt, .. } => {
+            ws_apply_prim_bounds(mut dbm, WS_RET_NODE, pt)
+        }
+        .Layout(_) | .Ptr { .. } | .Array { .. } | .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => {}
+    }
+
+    let ne_pairs: Vec<((u32, i64), (u32, i64))> = []
+    for pair in assumps {
+        let asig = pair.0
+        let pred = pair.1
+        if ws_resolve_atom(asig, pred.lhs) is .Some(la) {
+            if ws_resolve_atom(asig, pred.rhs) is .Some(ra) {
+                if pred.op is .Ne {
+                    ne_pairs.push((la, ra))
+                } else {
+                    ws_dbm_add_cmp(mut dbm, la, ra, pred.op)
+                }
+            }
+        }
+    }
+    // Fail closed if assumptions are contradictory (never allow vacuous implication!).
+    if dbm.is_bottom {
+        return false
+    }
+
+    for tp in target_preds {
+        let .Some(la) = ws_resolve_atom(target_sig, tp.lhs) else { return false }
+        let .Some(ra) = ws_resolve_atom(target_sig, tp.rhs) else { return false }
+        if !ws_dbm_prove_cmp(dbm, ne_pairs, la, ra, tp.op) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_apply_prim_bounds(mut dbm: Dbm, v: u32, pt: mallow.syntax.PrimType) {
+    match pt {
+        .U8 => dbm.set_bounds(v, 0, 255)
+        .U16 => dbm.set_bounds(v, 0, 65_535)
+        .U32 => dbm.set_bounds(v, 0, 4_294_967_295)
+        .U64 => dbm.add(ZERO_NODE, v, 0)
+        .I8 => dbm.set_bounds(v, -128, 127)
+        .I16 => dbm.set_bounds(v, -32_768, 32_767)
+        .I32 => dbm.set_bounds(v, -2_147_483_648, 2_147_483_647)
+        .Bool => dbm.set_bounds(v, 0, 1)
+        .I64 | .F16 | .F32 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void => {}
+    }
+}
+
+priv fn ws_resolve_atom(sig: mallow.ir.FrozenProcSig, atom: mallow.ir.PredAtom) -> Option<(u32, i64)> {
+    match atom {
+        .Const(k) => {
+            if k < MIN_BOUND_I64 || k > MAX_LEN_63 {
+                return .None
+            }
+            .Some((ZERO_NODE, k))
+        }
+        .Ret => .Some((WS_RET_NODE, 0))
+        .Param(nm) | .ParamLen(nm) => {
+            for pi in 0..sig.params.len() {
+                if sig.params[pi].name != nm { continue }
+                let node = WS_PARAM_NODE_BASE + (pi.to_u32() * 2)
+                if atom is .Param(_) { return .Some((node, 0)) }
+                if sig.params[pi].ty.is_fat_handle() { return .Some((node + 1, 0)) }
+                return .None
+            }
+            .None
+        }
+    }
+}
+
+priv fn ws_checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b < MIN_BOUND_I64 || b > MAX_LEN_63 {
+        return .None
+    }
+    checked_add_i64(a, 0 - b)
+}
+
+priv fn ws_dbm_add_cmp(mut dbm: Dbm, la: (u32, i64), ra: (u32, i64), op: mallow.syntax.BinOp) {
+    let .Some(off) = ws_checked_sub_i64(ra.1, la.1) else { return }
+    let .Some(neg_off) = ws_checked_sub_i64(la.1, ra.1) else { return }
+    match op {
+        .Lt => {
+            if checked_add_i64(off, -1) is .Some(b) { dbm.add(la.0, ra.0, b) }
+        }
+        .Le => dbm.add(la.0, ra.0, off)
+        .Gt => {
+            if checked_add_i64(neg_off, -1) is .Some(b) { dbm.add(ra.0, la.0, b) }
+        }
+        .Ge => dbm.add(ra.0, la.0, neg_off)
+        .Eq => {
+            dbm.add(la.0, ra.0, off)
+            dbm.add(ra.0, la.0, neg_off)
+        }
+        .Ne | .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .And | .Or => {}
+    }
+}
+
+priv fn ws_dbm_prove_cmp(
+    dbm: Dbm,
+    ne_pairs: Vec<((u32, i64), (u32, i64))>,
+    la: (u32, i64),
+    ra: (u32, i64),
+    op: mallow.syntax.BinOp
+) -> bool {
+    let .Some(off) = ws_checked_sub_i64(ra.1, la.1) else { return false }
+    let .Some(neg_off) = ws_checked_sub_i64(la.1, ra.1) else { return false }
+    match op {
+        .Lt => if checked_add_i64(off, -1) is .Some(b) { dbm.prove_le(la.0, ra.0, b) } else { false }
+        .Le => dbm.prove_le(la.0, ra.0, off)
+        .Gt => if checked_add_i64(neg_off, -1) is .Some(b) { dbm.prove_le(ra.0, la.0, b) } else { false }
+        .Ge => dbm.prove_le(ra.0, la.0, neg_off)
+        .Eq => dbm.prove_le(la.0, ra.0, off) && dbm.prove_le(ra.0, la.0, neg_off)
+        .Ne => {
+            if checked_add_i64(off, -1) is .Some(b1) {
+                if dbm.prove_le(la.0, ra.0, b1) { return true }
+            }
+            if checked_add_i64(neg_off, -1) is .Some(b2) {
+                if dbm.prove_le(ra.0, la.0, b2) { return true }
+            }
+            for np in ne_pairs {
+                if (np.0 == la && np.1 == ra) || (np.0 == ra && np.1 == la) {
+                    return true
+                }
+            }
+            false
+        }
+        .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .And | .Or => false
+    }
+}
+
+priv fn types_structurally_equal(
+    idx_a: mallow.ir.ModuleIndex,
+    idx_b: mallow.ir.ModuleIndex,
+    ty: mallow.ir.IrType
+) -> bool {
+    let visited: Set<str> = Set.new()
+    types_structurally_equal_rec(idx_a, idx_b, ty, mut visited)
+}
+
+priv fn types_structurally_equal_rec(
+    idx_a: mallow.ir.ModuleIndex,
+    idx_b: mallow.ir.ModuleIndex,
+    ty: mallow.ir.IrType,
+    mut visited: Set<str>
+) -> bool {
+    match ty {
+        .Enum { name, .. } => named_type_structurally_equal(idx_a, idx_b, name, mut visited)
+        .Layout(nm) => named_type_structurally_equal(idx_a, idx_b, nm, mut visited)
+        .Pool { layout_name, .. } => named_type_structurally_equal(idx_a, idx_b, layout_name, mut visited)
+        .Index { pool_layout, .. } => {
+            if pool_layout.is_empty() { true } else { named_type_structurally_equal(idx_a, idx_b, pool_layout, mut visited) }
+        }
+        .Ptr { target_name, is_bare, .. } => {
+            if is_bare || target_name.is_empty() { true } else { named_type_structurally_equal(idx_a, idx_b, target_name, mut visited) }
+        }
+        .Slice { elem_label, .. } | .Vram { elem_label, .. } | .Buffer { elem_label, .. } | .Array { elem_label, .. } => {
+            named_type_structurally_equal(idx_a, idx_b, elem_label, mut visited)
+        }
+        .Prim(_) => true
+    }
+}
+
+priv fn named_type_structurally_equal(
+    idx_a: mallow.ir.ModuleIndex,
+    idx_b: mallow.ir.ModuleIndex,
+    name: str,
+    mut visited: Set<str>
+) -> bool {
+    let clean = name.trim()
+    if clean.is_empty() || mallow.syntax.PrimType.parse(clean).is_some() {
+        return true
+    }
+    // Unwrap array element labels like `[Q; 4]` recursively
+    if clean.starts_with("[") && clean.ends_with("]") {
+        if (try clean.find(";")) is .Ok(semi) && semi > 1 {
+            let inner: view str = clean[1..semi]
+            return named_type_structurally_equal(idx_a, idx_b, inner.to_owned(), mut visited)
+        }
+    }
+    if !visited.insert(clean.clone()) {
+        return true
+    }
+
+    if idx_a.distinct_types.get_view(clean) is .Some(a) {
+        return idx_b.distinct_types.get_view(clean) is .Some(b) && a.base == b.base
+    }
+    if idx_b.distinct_types.contains(clean) { return false }
+    let ea_opt = idx_a.enum_by_name.get_cloned(clean)
+    let eb_opt = idx_b.enum_by_name.get_cloned(clean)
+    if ea_opt.is_some() || eb_opt.is_some() {
+        let .Some(eai) = ea_opt else { return false }
+        let .Some(ebi) = eb_opt else { return false }
+        if enum_drift_reason(idx_a.enums[eai], idx_b.enums[ebi]).is_some() {
+            return false
+        }
+    }
+
+    let la_opt = idx_a.layout_by_name.get_cloned(clean)
+    let lb_opt = idx_b.layout_by_name.get_cloned(clean)
+    if la_opt.is_some() || lb_opt.is_some() {
+        let .Some(lai) = la_opt else { return false }
+        let .Some(lbi) = lb_opt else { return false }
+        let la = idx_a.layouts[lai]
+        let lb = idx_b.layouts[lbi]
+        if la.size != lb.size || la.align != lb.align || la.fields.len() != lb.fields.len() {
+            return false
+        }
+        for i in 0..la.fields.len() {
+            let fa = la.fields[i]
+            let fb = lb.fields[i]
+            if fa.name != fb.name || fa.offset != fb.offset || fa.size != fb.size || fa.ty != fb.ty || fa.distinct_name != fb.distinct_name {
+                return false
+            }
+            if !types_structurally_equal_rec(idx_a, idx_b, fa.ty, mut visited) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// =========================================================================
+// Arena-Safe AST Import Resolution (`import "mod.mlw";`)
+// =========================================================================
+
+priv fn resolve_imports_in_memory(
+    cur_path: str,
+    target: mallow.syntax.TargetArch,
+    by_path: Map<str, str>,
+    mut visited: Set<str>,
+    mut dst: mallow.syntax.Module,
+    mut diags: Vec<mallow.diag.Diag>
+) -> Map<str, str> {
+    // Match the first-declaration-wins rule in merge_imported_ast. Private
+    // globals of the same name in unrelated modules are separate objects.
+    let origins: Map<str, str> = Map.new()
+    for g in dst.globals { origins.insert(g.name.clone(), cur_path.clone()) }
+    for r in dst.rodatas { origins.insert(r.name.clone(), cur_path.clone()) }
+    let imports = dst.imports.clone()
+    for imp in imports {
+        let resolved = import_path(cur_path, imp, target)
+        let .Some(src_text) = by_path.get_cloned(resolved) else {
+            diags.push(mallow.diag.Diag.at("E0501", imp.span, "imported module '${imp.path}' (resolved '$resolved') not found"))
+            continue
+        }
+        if !visited.insert(resolved.clone()) {
+            continue
+        }
+        let sub_parsed = mallow.syntax.parse_source(src_text)
+        diags.append_move(move sub_parsed.diags)
+        let sub_mod = sub_parsed.module
+        let imported = resolve_imports_in_memory(resolved, target, by_path, mut visited, mut sub_mod, mut diags)
+        if !imp.is_extern {
+            for name in imported.keys_view() {
+                if !origins.contains(name) { origins.insert(name.clone(), imported.get_cloned(name) ?? resolved.clone()) }
+            }
+        }
+        merge_imported_ast(mut dst, sub_mod, imp.is_extern)
+    }
+    origins
+}
+
+/// Merge an imported module's shared declarations (`const`, `enum`, `layout`, `rodata`,
+/// `component`, `inline proc`) and `export proc` signatures (as `extern_procs`, NEVER duplicating
+/// bodies and NEVER exposing private procs!) into `dst`, remapping all arena indices cleanly.
+priv fn merge_imported_ast(
+    mut dst: mallow.syntax.Module,
+    src: mallow.syntax.Module,
+    extern_only: bool
+) {
+    let e_off = dst.exprs.len().to_u32()
+    let s_off = dst.stmts.len().to_u32()
+    let t_off = dst.types.len().to_u32()
+
+    for e in src.exprs {
+        dst.exprs.push(shift_expr(e, e_off))
+    }
+    for st in src.stmts {
+        dst.stmts.push(shift_stmt(st, e_off, s_off, t_off))
+    }
+    for tn in src.types {
+        dst.types.push(shift_type(tn, e_off, t_off))
+    }
+
+    if !extern_only {
+        let seen_consts: Set<str> = Set.new()
+        for c in dst.consts { let _ = seen_consts.insert(c.name.clone()) }
+        for c in src.consts {
+            if seen_consts.insert(c.name.clone()) {
+                dst.consts.push(mallow.syntax.ConstDecl {
+                    name: c.name.clone()
+                    ty: shift_opt_tid(c.ty, t_off)
+                    value: shift_eid(c.value, e_off)
+                    span: c.span
+                })
+            }
+        }
+
+        let seen_ro: Set<str> = Set.new()
+        for r in dst.rodatas { let _ = seen_ro.insert(r.name.clone()) }
+        for r in src.rodatas {
+            if seen_ro.insert(r.name.clone()) {
+                dst.rodatas.push(mallow.syntax.RodataDecl {
+                    name: r.name.clone()
+                    is_export: false
+                    is_cstr: r.is_cstr
+                    align_expr: shift_opt_eid(r.align_expr, e_off)
+                    ty: shift_opt_tid(r.ty, t_off)
+                    values: shift_eids(r.values, e_off)
+                    bytes_str: r.bytes_str.clone()
+                    gen_body: shift_sids(r.gen_body, s_off)
+                    emitted_bytes: r.emitted_bytes.clone()
+                    emitted_elem_size: r.emitted_elem_size
+                    emitted_elem_signed: r.emitted_elem_signed
+                    span: r.span
+                })
+            }
+        }
+
+        let seen_gl: Set<str> = Set.new()
+        for g in dst.globals { let _ = seen_gl.insert(g.name.clone()) }
+        for g in src.globals {
+            if seen_gl.insert(g.name.clone()) {
+                dst.globals.push(mallow.syntax.GlobalDecl {
+                    name: g.name.clone()
+                    is_export: false
+                    ty: shift_tid(g.ty, t_off)
+                    init: shift_opt_eid(g.init, e_off)
+                    span: g.span
+                })
+            }
+        }
+
+        let seen_enums: Set<str> = Set.new()
+        for en in dst.enums { let _ = seen_enums.insert(en.name.clone()) }
+        for en in src.enums {
+            if seen_enums.insert(en.name.clone()) {
+                let vars: Vec<mallow.syntax.EnumVariant> = []
+                for v in en.variants {
+                    vars.push(mallow.syntax.EnumVariant {
+                        name: v.name.clone()
+                        value: shift_opt_eid(v.value, e_off)
+                        span: v.span
+                    })
+                }
+                dst.enums.push(mallow.syntax.EnumDecl {
+                    name: en.name.clone()
+                    repr: en.repr
+                    variants: vars
+                    span: en.span
+                })
+            }
+        }
+
+        let seen_layouts: Set<str> = Set.new()
+        for l in dst.layouts { let _ = seen_layouts.insert(l.name.clone()) }
+        for l in src.layouts {
+            if seen_layouts.insert(l.name.clone()) {
+                let fields: Vec<mallow.syntax.LayoutField> = []
+                for f in l.fields {
+                    fields.push(mallow.syntax.LayoutField {
+                        name: f.name.clone()
+                        ty: shift_tid(f.ty, t_off)
+                        span: f.span
+                    })
+                }
+                dst.layouts.push(mallow.syntax.LayoutDecl {
+                    name: l.name.clone()
+                    is_packed: l.is_packed
+                    align_expr: shift_opt_eid(l.align_expr, e_off)
+                    is_imported: true
+                    fields
+                    span: l.span
+                })
+            }
+        }
+
+        let seen_comps: Set<str> = Set.new()
+        for cp in dst.components { let _ = seen_comps.insert(cp.name.clone()) }
+        for cp in src.components {
+            if seen_comps.insert(cp.name.clone()) {
+                dst.components.push(mallow.syntax.ComponentDecl {
+                    name: cp.name.clone()
+                    params: cp.params.clone()
+                    body: shift_sids(cp.body, s_off)
+                    span: cp.span
+                })
+            }
+        }
+
+        // Import `inline proc` bodies for compile-time expansion (deduplicated by name)
+        let seen_procs: Set<str> = Set.new()
+        for pr in dst.procs { let _ = seen_procs.insert(pr.name.clone()) }
+        for pr in src.procs {
+            if pr.kind is .Inline && seen_procs.insert(pr.name.clone()) {
+                dst.procs.push(mallow.syntax.ProcDecl {
+                    name: pr.name.clone()
+                    kind: .Inline
+                    is_export: false
+                    params: shift_params(pr.params, t_off)
+                    ret_ty: shift_opt_tid(pr.ret_ty, t_off)
+                    workgroup_expr: shift_opt_eid(pr.workgroup_expr, e_off)
+                    requires_clauses: shift_eids(pr.requires_clauses, e_off)
+                    ensures_clauses: shift_eids(pr.ensures_clauses, e_off)
+                    body: shift_sids(pr.body, s_off)
+                    span: pr.span
+                })
+            }
+        }
+    }
+
+    // Import `extern proc` declarations (e.g. `std/sim_io.mlw` I/O contracts)
+    let seen_ext: Set<str> = Set.new()
+    for ep in dst.extern_procs { let _ = seen_ext.insert(ep.name.clone()) }
+    for pr in dst.procs { let _ = seen_ext.insert(pr.name.clone()) }
+    for ep in src.extern_procs {
+        if seen_ext.insert(ep.name.clone()) {
+            dst.extern_procs.push(mallow.syntax.ExternProcDecl {
+                name: ep.name.clone()
+                kind: ep.kind
+                params: shift_params(ep.params, t_off)
+                ret_ty: shift_opt_tid(ep.ret_ty, t_off)
+                requires_clauses: shift_eids(ep.requires_clauses, e_off)
+                ensures_clauses: shift_eids(ep.ensures_clauses, e_off)
+                clobbers: ep.clobbers.clone()
+                span: ep.span
+            })
+        }
+    }
+
+    // Import ONLY `export proc` signatures as `extern_procs` (NEVER private procs!)
+    for pr in src.procs {
+        if pr.is_export && !(pr.kind is .Inline) && seen_ext.insert(pr.name.clone()) {
+            dst.extern_procs.push(mallow.syntax.ExternProcDecl {
+                name: pr.name.clone()
+                kind: pr.kind
+                params: shift_params(pr.params, t_off)
+                ret_ty: shift_opt_tid(pr.ret_ty, t_off)
+                requires_clauses: shift_eids(pr.requires_clauses, e_off)
+                ensures_clauses: shift_eids(pr.ensures_clauses, e_off)
+                clobbers: []
+                span: pr.span
+            })
+        }
+    }
+}
+
+priv fn shift_params(params: Vec<mallow.syntax.Param>, off: u32) -> Vec<mallow.syntax.Param> {
+    let result: Vec<mallow.syntax.Param> = []
+    for p in params {
+        result.push(mallow.syntax.Param { name: p.name.clone(), ty: shift_tid(p.ty, off), span: p.span })
+    }
+    result
+}
+
+priv fn shift_eid(id: mallow.syntax.ExprId, off: u32) -> mallow.syntax.ExprId {
+    mallow.syntax.ExprId { idx: id.idx + off }
+}
+priv fn shift_sid(id: mallow.syntax.StmtId, off: u32) -> mallow.syntax.StmtId {
+    mallow.syntax.StmtId { idx: id.idx + off }
+}
+priv fn shift_tid(id: mallow.syntax.TypeId, off: u32) -> mallow.syntax.TypeId {
+    mallow.syntax.TypeId { idx: id.idx + off }
+}
+priv fn shift_opt_eid(o: Option<mallow.syntax.ExprId>, off: u32) -> Option<mallow.syntax.ExprId> {
+    if o is .Some(id) { .Some(shift_eid(id, off)) } else { .None }
+}
+priv fn shift_opt_tid(o: Option<mallow.syntax.TypeId>, off: u32) -> Option<mallow.syntax.TypeId> {
+    if o is .Some(id) { .Some(shift_tid(id, off)) } else { .None }
+}
+priv fn shift_eids(vs: Vec<mallow.syntax.ExprId>, off: u32) -> Vec<mallow.syntax.ExprId> {
+    let out: Vec<mallow.syntax.ExprId> = []
+    for v in vs { out.push(shift_eid(v, off)) }
+    out
+}
+priv fn shift_sids(vs: Vec<mallow.syntax.StmtId>, off: u32) -> Vec<mallow.syntax.StmtId> {
+    let out: Vec<mallow.syntax.StmtId> = []
+    for v in vs { out.push(shift_sid(v, off)) }
+    out
+}
+
+priv fn shift_expr(e: mallow.syntax.Expr, e_off: u32) -> mallow.syntax.Expr {
+    let kind: mallow.syntax.ExprKind = match e.kind {
+        .Binary { op, lhs, rhs } => .Binary { op, lhs: shift_eid(lhs, e_off), rhs: shift_eid(rhs, e_off) }
+        .Unary { op, operand } => .Unary { op, operand: shift_eid(operand, e_off) }
+        .Field { base, field } => .Field { base: shift_eid(base, e_off), field: field.clone() }
+        .Index { base, index } => .Index { base: shift_eid(base, e_off), index: shift_eid(index, e_off) }
+        .Call { callee, args } => .Call { callee: callee.clone(), args: shift_eids(args, e_off) }
+        .NamedCall { callee, args } => {
+            let nargs: Vec<mallow.syntax.NamedArg> = []
+            for a in args {
+                nargs.push(mallow.syntax.NamedArg { name: a.name.clone(), value: shift_eid(a.value, e_off), span: a.span })
+            }
+            .NamedCall { callee: callee.clone(), args: nargs }
+        }
+        .PoolTagCast { layout_name, arg } => .PoolTagCast { layout_name: layout_name.clone(), arg: shift_eid(arg, e_off) }
+        .Tuple(items) => .Tuple(shift_eids(items, e_off))
+        .ArrayLit(items) => .ArrayLit(shift_eids(items, e_off))
+        .Paren(inner) => .Paren(shift_eid(inner, e_off))
+        .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_)
+        | .Ident(_) | .GlobalRef(_) => e.kind.clone()
+    }
+    mallow.syntax.Expr { kind, span: e.span }
+}
+
+priv fn shift_stmt(st: mallow.syntax.Stmt, e_off: u32, s_off: u32, t_off: u32) -> mallow.syntax.Stmt {
+    let kind: mallow.syntax.StmtKind = match st.kind {
+        .Lease { name, saved, ty, init } => .Lease { name: name.clone(), saved, ty: shift_opt_tid(ty, t_off), init: shift_opt_eid(init, e_off) }
+        .Slot { name, ty, init } => .Slot { name: name.clone(), ty: shift_tid(ty, t_off), init: shift_opt_eid(init, e_off) }
+        .Shared { name, ty } => .Shared { name: name.clone(), ty: shift_tid(ty, t_off) }
+        .Assign { target, op, value } => .Assign { target: shift_eid(target, e_off), op, value: shift_eid(value, e_off) }
+        .ExprStmt(eid) => .ExprStmt(shift_eid(eid, e_off))
+        .If { cond, then_body, else_body } => .If {
+            cond: shift_eid(cond, e_off), then_body: shift_sids(then_body, s_off), else_body: shift_sids(else_body, s_off)
+        }
+        .Loop { body } => .Loop { body: shift_sids(body, s_off) }
+        .While { cond, body } => .While { cond: shift_eid(cond, e_off), body: shift_sids(body, s_off) }
+        .For { var, start, end, inclusive, body } => .For {
+            var: var.clone(), start: shift_eid(start, e_off), end: shift_eid(end, e_off), inclusive, body: shift_sids(body, s_off)
+        }
+        .Return { value } => .Return { value: shift_opt_eid(value, e_off) }
+        .ComptimeIf { cond, then_body, else_body } => .ComptimeIf {
+            cond: shift_eid(cond, e_off), then_body: shift_sids(then_body, s_off), else_body: shift_sids(else_body, s_off)
+        }
+        .ComptimeFor { var, var2, start, end, inclusive, iter_expr, body } => .ComptimeFor {
+            var: var.clone()
+            var2: var2.clone()
+            start: shift_opt_eid(start, e_off)
+            end: shift_opt_eid(end, e_off)
+            inclusive
+            iter_expr: shift_opt_eid(iter_expr, e_off)
+            body: shift_sids(body, s_off)
+        }
+        .ComptimeLet { name, value } => .ComptimeLet { name: name.clone(), value: shift_eid(value, e_off) }
+        .Emit { ty, value } => .Emit { ty, value: shift_eid(value, e_off) }
+        .Check { cond, is_static, pair_tag } => .Check { cond: shift_eid(cond, e_off), is_static, pair_tag: pair_tag.clone() }
+        .GlobalStore { name, value } => .GlobalStore { name: name.clone(), value: shift_eid(value, e_off) }
+        .CompileError(eid) => .CompileError(shift_eid(eid, e_off))
+        .MatchTarget { arms } => {
+            let new_arms: Vec<mallow.syntax.TargetArm> = []
+            for a in arms {
+                new_arms.push(mallow.syntax.TargetArm { arch: a.arch, body: shift_sids(a.body, s_off), span: a.span })
+            }
+            .MatchTarget { arms: new_arms }
+        }
+        .Jsx { tag, attrs, children } => {
+            let nattrs: Vec<mallow.syntax.JsxAttr> = []
+            for a in attrs {
+                nattrs.push(mallow.syntax.JsxAttr { name: a.name.clone(), value: shift_eid(a.value, e_off), span: a.span })
+            }
+            .Jsx { tag: tag.clone(), attrs: nattrs, children: shift_sids(children, s_off) }
+        }
+        .InlineScope { ret_var, body } => .InlineScope { ret_var: ret_var.clone(), body: shift_sids(body, s_off) }
+        .MatchEnum { subject, arms } => {
+            let shifted: Vec<mallow.syntax.MatchArm> = []
+            for a in arms {
+                shifted.push(mallow.syntax.MatchArm {
+                    patterns: a.patterns.clone(), body: shift_sids(a.body, s_off), span: a.span
+                })
+            }
+            .MatchEnum { subject: shift_eid(subject, e_off), arms: shifted }
+        }
+        .Break | .Continue | .Label(_) | .Asm { .. } => st.kind.clone()
+    }
+    mallow.syntax.Stmt { kind, span: st.span }
+}
+
+priv fn shift_type(tn: mallow.syntax.TypeNode, e_off: u32, t_off: u32) -> mallow.syntax.TypeNode {
+    let kind: mallow.syntax.TypeKind = match tn.kind {
+        .Opt(inner) => .Opt(shift_tid(inner, t_off))
+        .Slice { elem, is_mut } => .Slice { elem: shift_tid(elem, t_off), is_mut }
+        .Vram { elem, is_mut } => .Vram { elem: shift_tid(elem, t_off), is_mut }
+        .Buffer { elem, is_mut } => .Buffer { elem: shift_tid(elem, t_off), is_mut }
+        .Array { elem, len_expr } => .Array { elem: shift_tid(elem, t_off), len_expr: shift_eid(len_expr, e_off) }
+        .Prim(_) | .Named(_) | .Pool { .. } | .Index { .. } | .Count { .. } | .Ptr { .. } => tn.kind.clone()
+    }
+    mallow.syntax.TypeNode { kind, span: tn.span }
+}

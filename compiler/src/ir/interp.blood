@@ -1,0 +1,996 @@
+namespace mallow.ir
+
+pub const DEFAULT_INTERP_STEPS: u64 = 100_000
+
+@derive(Copy, Eq, Show)
+pub enum InterpTrap {
+    AssertionFailed
+    OutOfBounds
+    ReadOnlyWrite
+    DivByZero
+    StepLimitExceeded
+    UninitRead
+    MissingReturn
+    UnsupportedOp
+    TypeMismatch
+}
+
+/// Signed integers are sign extended to 64 bits. Float32 carries raw IEEE bits.
+@derive(Copy, Eq, Show)
+pub enum InterpVal {
+    Int(u64)
+    Float32(u32)
+    Ptr { buf_id: u32, off: u64, len: u64, is_mut: bool }
+    Slice { buf_id: u32, len: u64, elem_bytes: u64, is_mut: bool }
+    Pool { buf_id: u32, len: u64, stride: u64, layout_id: u32, is_mut: bool }
+    Void
+}
+
+/// Each buffer is a separate allocation. The formal type supplies its shape
+/// and can restrict, but never grant, write access.
+pub enum InterpArg {
+    Int(u64)
+    Float32(u32)
+    Buffer { bytes: Vec<u8>, is_mut: bool }
+}
+
+pub struct InterpOutcome {
+    pub value: InterpVal
+    /// Caller buffers in argument order, excluding scalar arguments.
+    pub buffers: Vec<Vec<u8>>
+    pub steps: u64
+}
+
+pub struct InterpMem {
+    buffers: Vec<Vec<u8>>
+    // Only slots require initialization tracking. Caller and static bytes
+    // are defined from the start, including zero-initialized BSS.
+    initialized: Vec<Vec<bool>>
+    global_base: u64
+    steps: u64
+    limit: u64
+    free_bytes: u64
+}
+
+priv fn scalar_repr(ty: IrType) -> mallow.syntax.PrimType fails { InterpTrap } {
+    let .Some(p) = scalar_prim(ty) else { fail .TypeMismatch }
+    match p {
+        .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 | .Bool | .F32 => p
+        .Void | .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 => fail .UnsupportedOp
+    }
+}
+
+priv fn boolean_val(b: bool) -> InterpVal {
+    .Int(if b { 1 } else { 0 })
+}
+
+priv fn InterpVal.integer(v: InterpVal) -> u64 fails { InterpTrap } {
+    let .Int(x) = v else { fail .TypeMismatch }
+    x
+}
+
+priv fn InterpVal.bits(v: InterpVal) -> u64 fails { InterpTrap } {
+    match v {
+        .Int(x) => x
+        .Float32(x) => x.to_u64()
+        _ => fail .TypeMismatch
+    }
+}
+
+priv fn InterpVal.truth(v: InterpVal) -> bool fails { InterpTrap } {
+    match v {
+        .Int(x) => x != 0
+        .Float32(x) => std.f32.from_bits(x) != 0.0f32
+        _ => fail .TypeMismatch
+    }
+}
+
+priv fn as_float(v: InterpVal, ty: IrType) -> f32 fails { InterpTrap } {
+    match v {
+        .Float32(x) => std.f32.from_bits(x)
+        .Int(x) => if is_signed_scalar(ty) { x.to_i64().to_f32() } else { x.to_f32() }
+        _ => fail .TypeMismatch
+    }
+}
+
+/// Integer copies truncate to the destination representation. Bool has
+/// one value bit even though its addressable storage occupies a byte.
+pub fn IrType.narrows_copy_from(dst: IrType, src: IrType) -> bool {
+    if dst.is_float() || src.is_float() { return false }
+    if dst is .Prim(.Bool) { return !(src is .Prim(.Bool)) }
+    dst.storage_bits() < src.storage_bits()
+}
+
+priv fn convert_val(v: InterpVal, src: IrType, dst: IrType) -> InterpVal fails { InterpTrap } {
+    match v {
+        .Ptr { buf_id, off, len, is_mut } => {
+            if dst is .Ptr { is_mut: writable, .. } {
+                return .Ptr { buf_id, off, len, is_mut: is_mut && writable }
+            }
+            if dst is .Array { .. } { return v }
+            fail .TypeMismatch
+        }
+        .Slice { buf_id, len, elem_bytes, is_mut } => {
+            let .Slice { elem_size, is_mut: writable, .. }
+                | .Buffer { elem_size, is_mut: writable, .. }
+                | .Vram { elem_size, is_mut: writable, .. } = dst else { fail .TypeMismatch }
+            if elem_size.to_u64() != elem_bytes { fail .TypeMismatch }
+            return .Slice { buf_id, len, elem_bytes, is_mut: is_mut && writable }
+        }
+        .Pool { buf_id, len, stride, layout_id, is_mut } => {
+            let .Pool { is_mut: writable, .. } = dst else { fail .TypeMismatch }
+            return .Pool { buf_id, len, stride, layout_id, is_mut: is_mut && writable }
+        }
+        .Void => fail .UninitRead
+        _ => {}
+    }
+    let p = scalar_repr(dst)?
+    if p is .Bool { return boolean_val(v.truth()?) }
+    if p is .F32 {
+        if v is .Float32(_) { return v }
+        return .Float32(std.f32.to_bits(as_float(v, src)?))
+    }
+    let signed = is_signed_scalar(dst)
+    let bits = compute_bits(dst)
+    let x = if v is .Float32(raw) {
+        let f = std.f32.from_bits(raw)
+        // Wasm truncates via i32 or i64 before narrowing. Reject NaNs and
+        // out-of-range conversions before the host conversion can trap.
+        let bound: f32 = if bits == 64 { 18446744073709551616.0f32 } else { 4294967296.0f32 }
+        if signed {
+            if !(f >= -bound / 2.0f32 && f < bound / 2.0f32) { fail .TypeMismatch }
+            f.to_i64().to_u64()
+        } else {
+            if !(f > -1.0f32 && f < bound) { fail .TypeMismatch }
+            if f < 0.0f32 { 0u64 } else { f.to_u64() }
+        }
+    } else {
+        v.integer()?
+    }
+    // InterpVal already contains the full register word. Truncate only
+    // at the destination so a promoted ALU result keeps its high bits.
+    .Int(eval_const_cast(x, .Prim(.U64), dst))
+}
+
+priv fn float_bin(op: mallow.syntax.BinOp, a: f32, b: f32) -> InterpVal fails { InterpTrap } {
+    match op {
+        .Add => .Float32(std.f32.to_bits(a + b))
+        .Sub => .Float32(std.f32.to_bits(a - b))
+        .Mul => .Float32(std.f32.to_bits(a * b))
+        .Div => .Float32(std.f32.to_bits(a / b))
+        .Lt => boolean_val(a < b)
+        .Le => boolean_val(a <= b)
+        .Gt => boolean_val(a > b)
+        .Ge => boolean_val(a >= b)
+        .Eq => boolean_val(a == b)
+        .Ne => boolean_val(a != b)
+        _ => fail .UnsupportedOp
+    }
+}
+
+priv fn binary_val(
+    op: mallow.syntax.BinOp, a: InterpVal, b: InterpVal, lt: IrType, rt: IrType, dst: IrType,
+    target: mallow.syntax.TargetArch
+) -> InterpVal fails { InterpTrap } {
+    if op is .And { return boolean_val(a.truth()? && b.truth()?) }
+    if op is .Or { return boolean_val(a.truth()? || b.truth()?) }
+    let lp = scalar_repr(lt)?
+    let rp = scalar_repr(rt)?
+    if lp is .F32 || rp is .F32 { return float_bin(op, as_float(a, lt)?, as_float(b, rt)?)? }
+    // Lowering promotes the ALU destination. A comparison's destination is
+    // bool, so its operation width comes from the operands instead.
+    let cmp = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+    let bits = if cmp { std.num.max(compute_bits(lt), compute_bits(rt)) } else { compute_bits(dst) }
+    let sign: Signedness = if is_signed_scalar(lt) || is_signed_scalar(rt) { .Signed } else { .Unsigned }
+    let resolved = const_op(op, is_signed_scalar(lt))
+    let .Some(raw) = fold_integer(resolved, a.integer()?, b.integer()?, bits, sign, target is .Ptx)
+        else { fail .DivByZero }
+    .Int(if is_signed_scalar(dst) { sign_extend_word(raw, bits).to_u64() } else { raw })
+}
+
+priv fn scalar_bit_op(op: str, x: u64, bits: u64) -> InterpVal fails { InterpTrap } {
+    if bits != 32 && bits != 64 { fail .TypeMismatch }
+    let n: u64 = 0
+    for i in 0..bits {
+        if ((x >> i) & 1) == 0 { continue }
+        if op == "tzcnt" || op == "bsf" { return .Int(i) }
+        if op == "lzcnt" || op == "bsr" { n = i + 1 }
+        if op == "popcnt" { n += 1 }
+        if op == "bswap" { n |= 1u64 << (bits - 8 - (i / 8) * 8 + i % 8) }
+    }
+    if op == "bswap" || op == "popcnt" { return .Int(n) }
+    if op == "lzcnt" { return .Int(bits - n) }
+    if op == "tzcnt" { return .Int(bits) }
+    if op == "bsr" && n > 0 { return .Int(n - 1) }
+    if op == "bsr" || op == "bsf" { fail .UninitRead }
+    fail .UnsupportedOp
+}
+
+priv struct InterpFrame {
+    proc_idx: u64
+    block: u64
+    pc: u64
+    regs: Vec<InterpVal>
+    slot_base: u64
+    // Preserve provenance for typed handle slots without encoding host pointers.
+    handles: Vec<InterpVal>
+    return_dst: Option<ValId>
+}
+
+priv fn InterpFrame.read(f: InterpFrame, id: ValId) -> InterpVal fails { InterpTrap } {
+    let .Some(v) = f.regs.get_cloned(id.idx.to_u64()) else { fail .TypeMismatch }
+    if v is .Void { fail .UninitRead }
+    v
+}
+
+priv fn InterpFrame.index(f: InterpFrame, id: ValId) -> u64 fails { InterpTrap } {
+    f.read(id)?.integer()?
+}
+
+priv fn reg_ty(pr: IrProc, id: ValId) -> IrType fails { InterpTrap } {
+    let .Some(meta) = pr.vals.get_view(id.idx.to_u64()) else { fail .TypeMismatch }
+    meta.ty.clone()
+}
+
+priv fn InterpFrame.write(mut f: InterpFrame, id: ValId, v: InterpVal) fails { InterpTrap } {
+    if id.idx.to_u64() >= f.regs.len() { fail .TypeMismatch }
+    f.regs[id.idx.to_u64()] = v
+}
+
+priv fn layout_id_for(idx: ModuleIndex, name: str) -> u64 fails { InterpTrap } {
+    let .Some(li) = idx.layout_by_name.get_cloned(name) else { fail .TypeMismatch }
+    if li >= idx.layouts.len() { fail .TypeMismatch }
+    li
+}
+
+priv fn interp_field(idx: ModuleIndex, layout: str, field: str) -> FrozenField fails { InterpTrap } {
+    let li = layout_id_for(idx, layout)?
+    for ff in idx.layouts[li].fields {
+        if ff.name == field { return ff.clone() }
+    }
+    fail .TypeMismatch
+}
+
+priv fn buffer_arg(idx: ModuleIndex, ty: IrType, id: u32, size: u64, writable: bool) -> InterpVal fails { InterpTrap } {
+    match ty {
+        .Slice { elem_size, is_mut, .. } | .Buffer { elem_size, is_mut, .. } | .Vram { elem_size, is_mut, .. } => {
+            let elem_bytes = elem_size.to_u64()
+            if elem_bytes == 0 || size % elem_bytes != 0 { fail .TypeMismatch }
+            .Slice { buf_id: id, len: size / elem_bytes, elem_bytes, is_mut: writable && is_mut }
+        }
+        .Ptr { is_mut, .. } => .Ptr { buf_id: id, off: 0, len: size, is_mut: writable && is_mut }
+        .Pool { layout_name, is_mut } => {
+            let li = layout_id_for(idx, layout_name)?
+            let stride = idx.layouts[li].size.to_u64()
+            if stride == 0 || size % stride != 0 { fail .TypeMismatch }
+            .Pool { buf_id: id, len: size / stride, stride, layout_id: li.to_u32(), is_mut: writable && is_mut }
+        }
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Array { .. } | .Layout(_) => fail .TypeMismatch
+    }
+}
+
+priv fn global_ptr(mem: InterpMem, idx: ModuleIndex, gid: u32) -> InterpVal fails { InterpTrap } {
+    let .Some(g) = idx.globals.get_view(gid.to_u64()) else { fail .TypeMismatch }
+    if mem.global_base + gid.to_u64() > std.u32.MAX.to_u64() { fail .OutOfBounds }
+    .Ptr { buf_id: (mem.global_base + gid.to_u64()).to_u32(), off: 0, len: g.total_bytes.to_u64(), is_mut: g.is_mut }
+}
+
+@derive(Copy)
+priv struct InterpCell {
+    id: u64
+    off: u64
+    width: u64
+    writable: bool
+}
+
+/// Index is checked before multiplication. All strides and array counts in
+/// the frozen IR are u32. Slice/pool lengths come from actual allocations.
+priv fn indexed_cell(
+    ptr: InterpVal, i: u64, count: u64, stride: u64, offset: u64, width: u64
+) -> InterpCell fails { InterpTrap } {
+    let .Ptr { buf_id, off, len, is_mut } = ptr else { fail .TypeMismatch }
+    if i >= count || stride == 0 || offset > len || i > (len - offset) / stride { fail .OutOfBounds }
+    let pos = i * stride + offset
+    if width > len - pos || off > std.u64.MAX - pos { fail .OutOfBounds }
+    InterpCell { id: buf_id.to_u64(), off: off + pos, width, writable: is_mut }
+}
+
+priv fn InterpMem.transfer(
+    mut mem: InterpMem, mut f: InterpFrame, pr: IrProc, reg: ValId, store: bool, cell: InterpCell
+) fails { InterpTrap } {
+    let id = cell.id
+    let off = cell.off
+    let w = cell.width
+    if w != 1 && w != 2 && w != 4 && w != 8 { fail .UnsupportedOp }
+    if id >= mem.buffers.len() || off > mem.buffers[id].len() || w > mem.buffers[id].len() - off {
+        fail .OutOfBounds
+    }
+    let tracked = !mem.initialized[id].is_empty()
+    if store {
+        if !cell.writable { fail .ReadOnlyWrite }
+        let x = f.read(reg)?.bits()?
+        for k in 0..w {
+            mem.buffers[id][off + k] = ((x >> (k * 8)) & 255).to_u8()
+            if tracked { mem.initialized[id][off + k] = true }
+        }
+    } else {
+        let x: u64 = 0
+        for k in 0..w {
+            if tracked && !mem.initialized[id][off + k] { fail .UninitRead }
+            x |= mem.buffers[id][off + k].to_u64() << (k * 8)
+        }
+        let ty = reg_ty(pr, reg)?
+        let v: InterpVal = if scalar_repr(ty)? is .F32 {
+            .Float32(x.to_u32())
+        } else if ty is .Prim(.Bool) {
+            boolean_val(x != 0)
+        } else if is_signed_scalar(ty) {
+            .Int(sign_extend_word(x, w * 8).to_u64())
+        } else { .Int(x) }
+        f.write(reg, v)?
+    }
+}
+
+priv fn eval_op(mut mem: InterpMem, mut f: InterpFrame, idx: ModuleIndex, pr: IrProc, op: IrOp) fails { InterpTrap } {
+    let store = op is .StoreSlice { .. } | .StoreLayoutField { .. } | .StoreLayoutArr { .. }
+        | .StorePoolField { .. } | .StoreGlobal { .. } | .StoreGlobalField { .. } | .SlotStore { .. } | .SlotArrStore { .. }
+    let pair = match op {
+        .CheckAssert { cond, .. } => {
+            if !f.read(cond)?.truth()? { fail .AssertionFailed }
+            return
+        }
+        .Const { dst, value, float_text, ty } => {
+            let v: InterpVal = if !float_text.is_empty() {
+                let parsed: Option<f32> = try std.num.parse_f32(float_text)
+                let .Some(x) = parsed else { fail .TypeMismatch }
+                .Float32(std.f32.to_bits(x))
+            } else {
+                convert_val(.Int(value.to_u64()), .Prim(.I64), ty)?
+            }
+            f.write(dst, v)?
+            return
+        }
+        .Copy { dst, src } | .PoolTagCast { dst, src, .. } | .Cast { dst, src, .. } => {
+            let dt = reg_ty(pr, dst)?
+            let st = reg_ty(pr, src)?
+            let v = if op is .Copy { .. } && dt is .Prim(.Bool) && dt.narrows_copy_from(st) {
+                InterpVal.Int(f.read(src)?.integer()? & 1)
+            } else { convert_val(f.read(src)?, st, dt)? }
+            f.write(dst, v)?
+            return
+        }
+        .BinOp { dst, op: bop, lhs, rhs } => {
+            let v = binary_val(bop, f.read(lhs)?, f.read(rhs)?, reg_ty(pr, lhs)?, reg_ty(pr, rhs)?, reg_ty(pr, dst)?, pr.target)?
+            f.write(dst, v)?
+            return
+        }
+        .Select { dst, cond, true_val, false_val } => {
+            let take = f.read(cond)?.truth()?
+            let a = f.read(true_val)?
+            let b = f.read(false_val)?
+            f.write(dst, if take { a } else { b })?
+            return
+        }
+        .UnOp { dst, op: uop, operand } => {
+            let a = f.read(operand)?
+            let v: InterpVal = match uop {
+                .AddrOf => a
+                .Not => boolean_val(!a.truth()?)
+                .BitNot => if reg_ty(pr, operand)? is .Prim(.Bool) || reg_ty(pr, dst)? is .Prim(.Bool) {
+                    .Int((a.integer()? ^ 1) & 1)
+                } else { .Int(std.u64.MAX ^ a.integer()?) }
+                .Neg => if a is .Float32(x) { .Float32(x ^ 0x8000_0000u32) } else { .Int(0u64.wrapping_sub(a.integer()?)) }
+            }
+            let result = convert_val(v, reg_ty(pr, operand)?, reg_ty(pr, dst)?)?
+            f.write(dst, result)?
+            return
+        }
+        .ScalarBitOp { op: bit_op, dst, src, bits } => {
+            let v = scalar_bit_op(bit_op, f.index(src)?, bits.to_u64())?
+            f.write(dst, convert_val(v, .Prim(.U64), reg_ty(pr, dst)?)?)?
+            return
+        }
+        .GlobalAddr { dst, gid, .. } => return f.write(dst, global_ptr(mem, idx, gid)?)?
+        .LoadLe { dst, base, index, bytes } => {
+            let .Slice { buf_id, len, elem_bytes, .. } = f.read(base)? else { fail .TypeMismatch }
+            if elem_bytes != 1 { fail .TypeMismatch }
+            let i = f.index(index)?
+            if i > len || bytes.to_u64() > len - i { fail .OutOfBounds }
+            (dst, InterpCell { id: buf_id.to_u64(), off: i, width: bytes.to_u64(), writable: false })
+        }
+        .LoadSlice { dst: reg, base, index, elem_size } | .StoreSlice { val: reg, base, index, elem_size } => {
+            let .Slice { buf_id, len, elem_bytes, is_mut } = f.read(base)? else { fail .TypeMismatch }
+            let i = f.index(index)?
+            if i >= len { fail .OutOfBounds }
+            if elem_size.to_u64() != elem_bytes { fail .TypeMismatch }
+            (reg, InterpCell { id: buf_id.to_u64(), off: i * elem_bytes, width: elem_bytes, writable: is_mut })
+        }
+        .LoadPoolField { dst: reg, pool, index, layout_name, field, offset }
+        | .StorePoolField { val: reg, pool, index, layout_name, field, offset } => {
+            let .Pool { buf_id, len, stride, layout_id, is_mut } = f.read(pool)? else { fail .TypeMismatch }
+            if layout_id_for(idx, layout_name)? != layout_id.to_u64() { fail .TypeMismatch }
+            let ff = interp_field(idx, layout_name, field)?
+            if ff.offset != offset || offset.to_u64() + ff.size.to_u64() > stride { fail .TypeMismatch }
+            let ptr: InterpVal = .Ptr { buf_id, off: 0, len: stride * len, is_mut }
+            (reg, indexed_cell(ptr, f.index(index)?, len, stride, offset.to_u64(), ff.size.to_u64())?)
+        }
+        .LoadLayoutField { dst: reg, base, layout_name, field, offset }
+        | .StoreLayoutField { val: reg, base, layout_name, field, offset } => {
+            let ptr = f.read(base)?
+            if layout_name == "fat_handle" && field == "len" {
+                if store { fail .ReadOnlyWrite }
+                let n = match ptr {
+                    .Slice { len, .. } | .Pool { len, .. } => len
+                    _ => fail .TypeMismatch
+                }
+                f.write(reg, .Int(n))?
+                return
+            }
+            let ff = interp_field(idx, layout_name, field)?
+            if ff.offset != offset { fail .TypeMismatch }
+            (reg, indexed_cell(ptr, 0, 1, 1, offset.to_u64(), ff.size.to_u64())?)
+        }
+        .LoadLayoutArr { dst: reg, base, layout_name, field, index, base_offset, elem_size }
+        | .StoreLayoutArr { val: reg, base, layout_name, field, index, base_offset, elem_size } => {
+            let path = field.split(".")
+            if path.is_empty() || path.len() > 2 { fail .TypeMismatch }
+            let ff = interp_field(idx, layout_name, path[0])?
+            let .Array { count, elem_label, elem_size: stride, .. } = ff.ty else { fail .TypeMismatch }
+            if stride != elem_size { fail .TypeMismatch }
+            let offset = ff.offset.to_u64()
+            let width = stride.to_u64()
+            if path.len() == 2 {
+                let inner = interp_field(idx, elem_label, path[1])?
+                offset += inner.offset.to_u64()
+                width = inner.size.to_u64()
+                if inner.offset.to_u64() + width > stride.to_u64() { fail .TypeMismatch }
+            }
+            if offset != base_offset.to_u64() { fail .TypeMismatch }
+            (reg, indexed_cell(f.read(base)?, f.index(index)?, count.to_u64(), stride.to_u64(), offset, width)?)
+        }
+        .LoadGlobal { dst: reg, gid, index, elem_size, .. } | .StoreGlobal { val: reg, gid, index, elem_size, .. } => {
+            let ptr = global_ptr(mem, idx, gid)?
+            let g = idx.globals[gid.to_u64()]
+            if g.elem_size != elem_size { fail .TypeMismatch }
+            (reg, indexed_cell(ptr, f.index(index)?, g.count.to_u64(), elem_size.to_u64(), 0, elem_size.to_u64())?)
+        }
+        .LoadGlobalField { dst: reg, gid, index, stride, field_offset, field_size, .. }
+        | .StoreGlobalField { val: reg, gid, index, stride, field_offset, field_size, .. } => {
+            let ptr = global_ptr(mem, idx, gid)?
+            let g = idx.globals[gid.to_u64()]
+            if stride != g.elem_size || field_offset.to_u64() + field_size.to_u64() > stride.to_u64() { fail .TypeMismatch }
+            (reg, indexed_cell(ptr, f.index(index)?, g.count.to_u64(), stride.to_u64(), field_offset.to_u64(), field_size.to_u64())?)
+        }
+        .SlotLoad { dst: reg, slot } | .SlotStore { val: reg, slot } => {
+            let s = slot.idx.to_u64()
+            let .Some(sl) = pr.slots.get_view(s) else { fail .TypeMismatch }
+            if sl.ty.is_fat_handle() || sl.ty is .Ptr { .. } {
+                if store {
+                    let v = convert_val(f.read(reg)?, reg_ty(pr, reg)?, sl.ty)?
+                    f.handles[s] = v
+                } else {
+                    let v = f.handles[s]
+                    if v is .Void { fail .UninitRead }
+                    f.write(reg, v)?
+                }
+                return
+            }
+            (reg, InterpCell { id: f.slot_base + s, off: 0, width: sl.size.to_u64(), writable: true })
+        }
+        .SlotArrLoad { dst: reg, slot, index } | .SlotArrStore { val: reg, slot, index } => {
+            let s = slot.idx.to_u64()
+            let .Some(sl) = pr.slots.get_view(s) else { fail .TypeMismatch }
+            let .Array { elem_size, count, .. } = sl.ty else { fail .TypeMismatch }
+            let i = f.index(index)?
+            if i >= count.to_u64() { fail .OutOfBounds }
+            (reg, InterpCell { id: f.slot_base + s, off: i * elem_size.to_u64(), width: elem_size.to_u64(), writable: true })
+        }
+        .VecLoad4 { .. } | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. }
+        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .UnpackF16x2 { .. }
+        | .WarpShflDown { .. } | .Barrier | .IoSubmit { .. } | .IoReclaim { .. }
+        | .GpuSubmit { .. } | .GpuWait | .InlineAsm { .. } | .Call { .. } | .Return { .. } => fail .UnsupportedOp
+    }
+    mem.transfer(mut f, pr, pair.0, store, pair.1)?
+}
+
+priv fn interp_proc(ir: IrModule, name: str) -> u64 fails { InterpTrap } {
+    for i in 0..ir.procs.len() {
+        if ir.procs[i].name == name { return i }
+    }
+    fail .UnsupportedOp
+}
+
+priv fn enter_frame(
+    mut mem: InterpMem, pr: IrProc, pi: u64, args: Vec<InterpVal>, dst: Option<ValId>
+) -> InterpFrame fails { InterpTrap } {
+    if args.len() != pr.abi_params.len() { fail .TypeMismatch }
+    if pr.blocks.is_empty() { fail .MissingReturn }
+    let f = InterpFrame {
+        proc_idx: pi, block: 0, pc: 0, slot_base: mem.buffers.len(), return_dst: dst
+        regs: Vec.filled(pr.vals.len(), InterpVal.Void)
+        handles: Vec.filled(pr.slots.len(), InterpVal.Void)
+    }
+    for i in 0..args.len() {
+        let param = pr.abi_params[i]
+        let v = convert_val(args[i], param.ty, param.ty)?
+        f.write(param.val, v)?
+    }
+    for sl in pr.slots {
+        let n = sl.size.to_u64()
+        if n > mem.free_bytes { fail .OutOfBounds }
+        mem.free_bytes -= n
+        mem.buffers.push(Vec.filled(n, 0u8))
+        mem.initialized.push(Vec.filled(n, false))
+    }
+    f
+}
+
+priv fn transfer_edge(mut f: InterpFrame, pr: IrProc) fails { InterpTrap } {
+    for edge in pr.edges {
+        if edge.from.idx.to_u64() != f.block { continue }
+        let taken = match edge.kind {
+            .CondTrue(v) => f.read(v)?.truth()?
+            .CondFalse(v) => !f.read(v)?.truth()?
+            .Uncond | .Fallthrough => true
+        }
+        if !taken { continue }
+        let next = edge.to.idx.to_u64()
+        let .Some(bb) = pr.blocks.get_view(next) else { fail .MissingReturn }
+        if edge.args.len() != bb.params.len() { fail .TypeMismatch }
+        // Snapshot all sources before assigning any phi. The predecessor and
+        // branch polarity both matter when two edges share a destination.
+        let incoming: Vec<InterpVal> = []
+        for i in 0..edge.args.len() {
+            let src = edge.args[i]
+            incoming.push(convert_val(f.read(src)?, reg_ty(pr, src)?, reg_ty(pr, bb.params[i])?)?)
+        }
+        for i in 0..incoming.len() { f.write(bb.params[i], incoming[i])? }
+        f.block = next
+        f.pc = 0
+        return
+    }
+    fail .MissingReturn
+}
+
+priv fn intrinsic_val(
+    name: str, pr: IrProc, ids: Vec<ValId>, args: Vec<InterpVal>, dst: IrType
+) -> InterpVal fails { InterpTrap } {
+    let minimum = name == "min" || name == "min_u64"
+    if (minimum || name == "max" || name == "max_u64") && args.len() == 2 {
+        let lt = reg_ty(pr, ids[0])?
+        let rt = reg_ty(pr, ids[1])?
+        if name == "min_u64" || name == "max_u64" {
+            let x = args[0].integer()?
+            let y = args[1].integer()?
+            let raw = if minimum { std.num.min(x, y) } else { std.num.max(x, y) }
+            return convert_val(.Int(raw), .Prim(.U64), dst)?
+        }
+        let a = convert_val(args[0], lt, dst)?
+        let b = convert_val(args[1], rt, dst)?
+        if dst is .Prim(.F32) {
+            let x = as_float(a, dst)?
+            let y = as_float(b, dst)?
+            // x86 MINSS/MAXSS select the second operand on unordered inputs
+            // and ties (including +/-0). Preserve its exact bits and NaN payload.
+            if pr.target is .X86_64 {
+                return if (minimum && x < y) || (!minimum && x > y) { a } else { b }
+            }
+            if x != x || y != y { return .Float32(std.f32.to_bits(x + y)) }
+            if x == y {
+                let ab = std.f32.to_bits(x)
+                let bb = std.f32.to_bits(y)
+                return .Float32(if minimum { ab | bb } else { ab & bb })
+            }
+            return if (x < y) == minimum { a } else { b }
+        }
+        let signed = is_signed_scalar(lt) || is_signed_scalar(rt)
+        let op: ConstBinOp = if minimum { .Min } else { .Max }
+        let .Some(raw) = fold_integer(op, a.integer()?, b.integer()?, 64, if signed { .Signed } else { .Unsigned }, false) else { fail .UnsupportedOp }
+        return .Int(raw)
+    }
+    if args.len() == 1 && dst is .Prim(.F32) {
+        let x = as_float(args[0], reg_ty(pr, ids[0])?)?
+        if name == "sqrt_f32" { return .Float32(std.f32.to_bits(std.f32.sqrt(x))) }
+        if name == "rcp_f32" { return .Float32(std.f32.to_bits(1.0f32 / x)) }
+        if name == "rsqrt_f32" { return .Float32(std.f32.to_bits(1.0f32 / std.f32.sqrt(x))) }
+        if name == "sin_f32" { return .Float32(std.f32.to_bits(std.f32.sin(x))) }
+        if name == "cos_f32" { return .Float32(std.f32.to_bits(std.f32.cos(x))) }
+        if name == "exp2_f32" { return .Float32(std.f32.to_bits(std.f32.exp2(x))) }
+    }
+    if (name == "fma" || name == "fma_f32") && args.len() == 3 {
+        let a = as_float(args[0], reg_ty(pr, ids[0])?)?
+        let b = as_float(args[1], reg_ty(pr, ids[1])?)?
+        let c = as_float(args[2], reg_ty(pr, ids[2])?)?
+        return .Float32(std.f32.to_bits(std.f32.fma(a, b, c)))
+    }
+    fail .UnsupportedOp
+}
+
+priv fn execute(mut mem: InterpMem, ir: IrModule, entry: u64, inputs: Vec<InterpVal>) -> InterpVal fails { InterpTrap } {
+    let stack: Vec<InterpFrame> = []
+    let f = enter_frame(mut mem, ir.procs[entry], entry, inputs, .None)?
+    loop {
+        let pr = ir.procs[f.proc_idx]
+        let bb = pr.blocks[f.block]
+        if f.pc == bb.op_len.to_u64() {
+            // Empty-block cycles have no ops to charge. Count each such
+            // transfer as one step, otherwise only executed IrOps count.
+            if bb.op_len == 0 {
+                if mem.steps == mem.limit { fail .StepLimitExceeded }
+                mem.steps += 1
+            }
+            transfer_edge(mut f, pr)?
+            continue
+        }
+        if mem.steps == mem.limit { fail .StepLimitExceeded }
+        mem.steps += 1
+        let .Some(op) = pr.ops.get_view(bb.op_start.to_u64() + f.pc) else { fail .MissingReturn }
+        f.pc += 1
+        if op is .Return { value } {
+            let result: InterpVal = if value is .Some(id) {
+                convert_val(f.read(id)?, reg_ty(pr, id)?, pr.ret_ty)?
+            } else if pr.ret_ty is .Prim(.Void) {
+                .Void
+            } else {
+                fail .MissingReturn
+            }
+            if stack.is_empty() { return result }
+            for sl in pr.slots { mem.free_bytes += sl.size.to_u64() }
+            mem.buffers.truncate(f.slot_base)
+            mem.initialized.truncate(f.slot_base)
+            let dst = f.return_dst
+            let .Ok(parent) = try stack.pop() else { fail .MissingReturn }
+            f = parent
+            if dst is .Some(id) { f.write(id, result)? }
+        } else if op is .Call { dst, callee, args } {
+            let values: Vec<InterpVal> = []
+            for id in args { values.push(f.read(id)?) }
+            if (try interp_proc(ir, callee)) is .Ok(pi) {
+                if stack.len() + 1 >= ir.procs.len() { fail .UnsupportedOp }
+                let child = ir.procs[pi]
+                if child.abi_params.len() != values.len() { fail .TypeMismatch }
+                for i in 0..values.len() {
+                    let v = convert_val(values[i], reg_ty(pr, args[i])?, child.abi_params[i].ty)?
+                    values[i] = v
+                }
+                let next = enter_frame(mut mem, child, pi, values, dst)?
+                stack.push(move f)
+                f = next
+            } else {
+                // A declared procedure without an executable body is not an intrinsic.
+                if (callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64")
+                    && ir.index.proc_by_name.contains(callee) { fail .UnsupportedOp }
+                let .Some(id) = dst else { fail .UnsupportedOp }
+                let result = intrinsic_val(callee, pr, args, values, reg_ty(pr, id)?)?
+                f.write(id, result)?
+            }
+        } else {
+            eval_op(mut mem, mut f, ir.index, pr, op)?
+        }
+    }
+}
+
+priv fn run_interp(ir: IrModule, name: str, args: Vec<InterpArg>, limit: u64) -> InterpOutcome fails { InterpTrap } {
+    let entry = interp_proc(ir, name)?
+    let pr = ir.procs[entry]
+    if pr.abi_params.len() != args.len() { fail .TypeMismatch }
+    // Bound IR-controlled allocations independently of the instruction budget.
+    let mem = InterpMem {
+        buffers: [], initialized: [], global_base: 0, steps: 0, limit
+        free_bytes: 64 * 1024 * 1024
+    }
+    let inputs: Vec<InterpVal> = []
+    for i in 0..args.len() {
+        let ty = pr.abi_params[i].ty
+        match args[i] {
+            .Int(x) => {
+                if ty is .Prim(.F32) { fail .TypeMismatch }
+                inputs.push(.Int(x))
+            }
+            .Float32(x) => {
+                if !(ty is .Prim(.F32)) { fail .TypeMismatch }
+                inputs.push(.Float32(x))
+            }
+            .Buffer { bytes, is_mut } => {
+                inputs.push(buffer_arg(ir.index, ty, mem.buffers.len().to_u32(), bytes.len(), is_mut)?)
+                mem.buffers.push(bytes.clone())
+                mem.initialized.push([])
+            }
+        }
+    }
+    mem.global_base = mem.buffers.len()
+    for g in ir.index.globals {
+        let n = g.total_bytes.to_u64()
+        if n > mem.free_bytes || g.bytes.len() > n { fail .OutOfBounds }
+        mem.free_bytes -= n
+        let bytes = g.bytes.clone()
+        if bytes.len() < n { bytes.resize_u8(n, 0u8) }
+        mem.buffers.push(move bytes)
+        mem.initialized.push([])
+    }
+    let value = execute(mut mem, ir, entry, inputs)?
+    mem.buffers.truncate(mem.global_base)
+    InterpOutcome { value, buffers: mem.buffers, steps: mem.steps }
+}
+
+/// Interpret one call with fresh globals. Use DEFAULT_INTERP_STEPS for
+/// ordinary calls. A zero budget allows no execution. Globals and live stack
+/// slots share a 64 MiB allocation limit. Exceeding it returns OutOfBounds.
+pub fn eval_proc(ir: IrModule, proc_name: str, args: Vec<InterpArg>, max_steps: u64) -> Result<InterpOutcome, InterpTrap> {
+    try run_interp(ir, proc_name, args, max_steps)
+}
+
+// Translation validation. Each scalar consumes one word (raw bits for f32).
+// Each handle consumes its byte length and ceil(length/8) little-endian words.
+// Both drivers use fresh static storage per vector and report the typed return
+// bits followed by every buffer, including padding and read-only inputs.
+priv fn vector_args(pr: IrProc, words: Vec<u64>) -> Vec<InterpArg> fails { InterpTrap } {
+    let args: Vec<InterpArg> = []
+    let pos: u64 = 0
+    for param in pr.abi_params {
+        if pos >= words.len() { fail .TypeMismatch }
+        let x = words[pos]
+        pos += 1
+        match param.ty {
+            .Ptr { is_mut, .. } | .Pool { is_mut, .. } | .Slice { is_mut, .. }
+            | .Buffer { is_mut, .. } | .Vram { is_mut, .. } => {
+                if x > 16_777_216 || (x + 7) / 8 > words.len() - pos { fail .OutOfBounds }
+                let bytes: Vec<u8> = Vec.with_capacity(x)
+                for i in 0..x {
+                    bytes.push(((words[pos + i / 8] >> ((i % 8) * 8)) & 255).to_u8())
+                }
+                pos += (x + 7) / 8
+                args.push(.Buffer { bytes, is_mut })
+            }
+            .Prim(.F32) => args.push(.Float32(x.to_u32()))
+            .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => {
+                let v = convert_val(.Int(x), .Prim(.U64), param.ty)?
+                args.push(.Int(v.integer()?))
+            }
+        }
+    }
+    if pos != words.len() { fail .TypeMismatch }
+    args
+}
+
+priv fn validation_driver(pr: IrProc, wasm: bool) -> str {
+    if wasm {
+        return """
+            const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[2]));
+            const scratch = new DataView(new ArrayBuffer(4));
+            function asFloat(x) { scratch.setUint32(0,x); return scratch.getFloat32(0); }
+            function bits(x) { scratch.setFloat32(0,x); return scratch.getUint32(0); }
+            function alloc(e, hex) {
+              const data = Buffer.from(hex, 'hex');
+              const addr = e.memory.grow(Math.max(1, Math.ceil(data.length / 65536))) * 65536;
+              new Uint8Array(e.memory.buffer, addr, data.length).set(data);
+              return addr;
+            }
+            """
+    }
+    let params: Vec<str> = []
+    for param in pr.abi_params {
+        if param.ty.is_fat_handle() {
+            params.push("void *, uint64_t")
+        } else if param.ty is .Ptr { .. } {
+            params.push("void *")
+        } else if param.ty is .Prim(.F32) {
+            params.push("float")
+        } else {
+            params.push("uint64_t")
+        }
+    }
+    let signature = if params.is_empty() { "void" } else { std.text.join(params, ", ") }
+    let ret = if pr.ret_ty is .Prim(.Void) { "void" } else if pr.ret_ty is .Prim(.F32) { "float" } else { "uint64_t" }
+    let s = """
+        #include <stdint.h>
+        #include <stdlib.h>
+        #include <stdio.h>
+        #include <string.h>
+        static float asFloat(uint32_t x) { float y; memcpy(&y,&x,4); return y; }
+        static uint32_t bits(float x) { uint32_t y; memcpy(&y,&x,4); return y; }
+        """
+    s.push("\nextern $ret mw_entry($signature) __asm__(\"${pr.name}\");\n")
+    s.push("int main(int argc, char **argv) { if (argc != 2) return 2; switch (atoi(argv[1])) {\n")
+    s
+}
+
+priv fn append_vector(
+    mut driver: str, ir: IrModule, pr: IrProc, wasm: bool, k: u64, args: Vec<InterpArg>, out: InterpOutcome
+) -> str fails { InterpTrap } {
+    if wasm {
+        driver.push("\n{ const e = new WebAssembly.Instance(mod).exports;\n")
+    } else {
+        driver.push("case $k: {\n")
+    }
+    let actuals: Vec<str> = []
+    let report: str = ""
+    for i in 0..args.len() {
+        let ty = pr.abi_params[i].ty
+        match args[i] {
+            .Int(x) => {
+                if !wasm {
+                    actuals.push("${x}ULL")
+                } else if mallow.isa.wasm_scalar_type(ty) is .Some(.I64) {
+                    actuals.push("${x}n")
+                } else {
+                    actuals.push("${x.to_u32()}")
+                }
+            }
+            .Float32(x) => actuals.push("asFloat($x)")
+            .Buffer { bytes, is_mut } => {
+                let n = bytes.len()
+                if wasm {
+                    driver.push("const b$i = alloc(e, '${mallow.runtime.bytes_to_hex(bytes)}');\n")
+                    report.push(" + ':' + Buffer.from(e.memory.buffer,b$i,$n).toString('hex')")
+                } else {
+                    driver.push("static _Alignas(16) uint8_t b$i[${n + 1}] = {")
+                    for byte in bytes { driver.push("$byte,") }
+                    driver.push("0};\n")
+                    report.push("putchar(':'); for (size_t j=0; j<$n; j++) printf(\"%02x\", (unsigned)b$i[j]);\n")
+                }
+                actuals.push("b$i")
+                let v = buffer_arg(ir.index, ty, 0, n, is_mut)?
+                if v is .Slice { len, .. } | .Pool { len, .. } { actuals.push("$len") }
+            }
+        }
+    }
+    let fun = if wasm { "e['${pr.name}']" } else { "mw_entry" }
+    let call = "$fun(${std.text.join(actuals, ",")})"
+    let width: u64 = if pr.ret_ty is .Prim(.Void) { 64 } else { storage_bytes(.Prim(scalar_repr(pr.ret_ty)?)).to_u64() * 8 }
+    let mask = scalar_mask(width)
+    let val = if pr.ret_ty is .Prim(.Void) {
+        driver.push("$call;\n")
+        "0"
+    } else if pr.ret_ty is .Prim(.F32) {
+        "bits($call)"
+    } else {
+        call
+    }
+    if wasm {
+        driver.push("console.log(BigInt.asUintN($width,BigInt($val)).toString()$report); }\n")
+    } else {
+        driver.push("printf(\"%llu\", (unsigned long long)($val) & ${mask}ULL);\n")
+        driver.push(report)
+        driver.push("return 0; }\n")
+    }
+    let raw = if out.value is .Void { 0u64 } else { out.value.bits()? & mask }
+    let expected = "$raw"
+    for bytes in out.buffers {
+        expected.push(":")
+        if !bytes.is_empty() { expected.push(mallow.runtime.bytes_to_hex(bytes)) }
+    }
+    expected
+}
+
+priv fn run_driver(program: str, move args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.timeout_ns = 15_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot run $program: $kind")
+        std.sys.Nonzero { output, .. } => return .Err("$program failed: ${output.stderr}")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn validate_vectors(
+    src: str, name: str, vectors: Vec<Vec<u64>>, target: mallow.syntax.TargetArch
+) -> Result<u32, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let c = compile_to_ir(src, .Some(target))
+    if !c.diags.is_empty() { return .Err(mallow.diag.format_diag(c.diags[0], "validation.mlw", src)) }
+    let .Ok(pi) = try interp_proc(c.ir, name) else { return .Err("unknown procedure '$name'") }
+    let pr = c.ir.procs[pi]
+    if !pr.is_export || pr.kind is .Gpu { return .Err("'$name' must be a CPU export") }
+    let wasm = target is .Wasm32
+    let driver = validation_driver(pr, wasm)
+    let expected: Vec<str> = []
+    for k in 0..vectors.len() {
+        let args = match try vector_args(pr, vectors[k]) {
+            .Ok(a) => a
+            .Err(e) => return .Err("$name vector $k: malformed arguments ($e)")
+        }
+        let out = match eval_proc(c.ir, name, args, DEFAULT_INTERP_STEPS) {
+            .Ok(o) => o
+            .Err(e) => return .Err("$name vector $k: interpreter trapped ($e)")
+        }
+        match try append_vector(mut driver, c.ir, pr, wasm, k, args, out) {
+            .Ok(s) => expected.push(s)
+            .Err(e) => return .Err("$name vector $k: unsupported ABI ($e)")
+        }
+    }
+    let tmp = std.r#test.TempDir.with_prefix("mw_interp_test_") catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot create temporary directory: $kind")
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let actual: Vec<str> = []
+    if wasm {
+        let module_path = std.path.join(dir, "mod.wasm")
+        let script = std.path.join(dir, "driver.cjs")
+        let binary = match mallow.emit.emit_wasm_checked(c.ir) {
+            .Ok(bytes) => bytes
+            .Err(reason) => return .Err(reason)
+        }
+        if (try std.sys.Fs.write(module_path, binary)).is_err() || (try std.sys.write_text(script, driver)).is_err() {
+            return .Err("cannot write Wasm driver")
+        }
+        match run_driver("node", [script, module_path]) {
+            .Ok(s) => actual = s.trim().lines()
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        driver.push("default: return 2; }}\n")
+        let asm_path = std.path.join(dir, "mod.s")
+        let obj = std.path.join(dir, "mod.o")
+        let c_path = std.path.join(dir, "driver.c")
+        let exe = std.path.join(dir, "driver")
+        let cg = mallow.verify.analyze_callgraph(c.ir, 0)
+        let xm = mallow.emit.lower_to_x86(c.ir, cg) catch {
+            mallow.emit.X86LowerError { message } => return .Err(message)
+        }
+        let gas = mallow.emit.emit_gas(xm)
+        if (try std.sys.write_text(asm_path, gas)).is_err() || (try std.sys.write_text(c_path, driver)).is_err() {
+            return .Err("cannot write native driver")
+        }
+        if run_driver("as", ["--64", "-o", obj.clone(), asm_path]) is .Err(e) { return .Err(e) }
+        if run_driver("cc", ["-O2", "-no-pie", "-o", exe.clone(), c_path, obj]) is .Err(e) { return .Err(e) }
+        for k in 0..vectors.len() {
+            match run_driver(exe, ["$k"]) {
+                .Ok(s) => actual.push(s)
+                .Err(e) => return .Err("$name vector $k: $e")
+            }
+        }
+    }
+    if expected.len() != actual.len() { return .Err("$name: expected ${expected.len()} results, got ${actual.len()}") }
+    for k in 0..expected.len() {
+        if expected[k] != actual[k] {
+            return .Err("$name vector $k: MwIr=${expected[k]}, ${target.name()}=${actual[k]}")
+        }
+    }
+    .Ok(expected.len().to_u32())
+}
+
+/// Execute one Wasm instance per vector in Node. Scalars are raw words.
+/// For buffers pass a byte count, then packed little-endian u64 words.
+pub fn compare_with_wasm(src: str, proc_name: str, test_vectors: Vec<Vec<u64>>) -> Result<u32, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    validate_vectors(src, proc_name, test_vectors, .Wasm32)
+}
+
+/// Assemble and link trusted test sources, then execute each vector in a
+/// separate native process. Uses the same input format as compare_with_wasm.
+pub fn compare_with_x86(src: str, proc_name: str, test_vectors: Vec<Vec<u64>>) -> Result<u32, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    validate_vectors(src, proc_name, test_vectors, .X86_64)
+}
+
+/// Standalone validation entry for replaying a failing corpus without
+/// changing the compiler CLI. Only run trusted Mallow sources.
+/// blood run mallow.ir.main -- wasm32 file.mlw entry '[[1,2],[3,4]]'
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 || (args[0] != "wasm32" && args[0] != "x86_64") {
+            std.sys.Stdio.eprintln("usage: (wasm32|x86_64) SOURCE PROC JSON_VECTORS")
+            return 2
+        }
+        let src: Option<str> = try std.sys.Fs.read_text(args[1])
+        let .Some(text) = src else {
+            std.sys.Stdio.eprintln("cannot read ${args[1]}")
+            return 2
+        }
+        let vectors: Option<Vec<Vec<u64>>> = try std.json.decode<Vec<Vec<u64>>>(args[3])
+        let .Some(cases) = vectors else {
+            std.sys.Stdio.eprintln("expected a JSON array of u64 arrays")
+            return 2
+        }
+        let r = if args[0] == "wasm32" {
+            compare_with_wasm(text, args[2], cases)
+        } else {
+            compare_with_x86(text, args[2], cases)
+        }
+        match r {
+            .Ok(n) => { std.sys.Stdio.eprintln("$n vectors matched"); 0 }
+            .Err(e) => { std.sys.Stdio.eprintln(e); 1 }
+        }
+    }
+}

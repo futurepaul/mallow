@@ -1,0 +1,2572 @@
+// examples/assemblium/render_jpeg.mlw
+// 100%-SAFE, Lean-certified x86-64 Baseline JPEG (SOF0) Decoder ported from
+// abedelez/assemblium/src/render/jpeg.asm.
+//
+// Features:
+//   - JFIF/EXIF/SOF0/APPn/COM/DRI marker scanner & parser (`jpeg_parse_header`)
+//   - 8-bit & 16-bit Quantization Table (DQT) parser
+//   - Canonical DC/AC Huffman Table (DHT) builder (tables 0..3 DC, 4..7 AC)
+//   - MSB-aligned 64-bit entropy bit-reader with 0xFF 0x00 byte unstuffing & marker stop
+//   - Huffman symbol decoder & ITU-T T.81 EXTEND sign-extension
+//   - 8x8 dequantization, zigzag un-ordering, and exact 12-bit integer Loeffler/IJG 2D IDCT
+//   - DRI restart interval handling (RST0..RST7)
+//   - YCbCr -> RGBA8888 conversion supporting Grayscale, 4:4:4 (1x1), 4:2:2 (2x1),
+//     4:4:0 (1x2), and 4:2:0 (2x2) chroma subsampling with an AVX2 8-pixel/32B SIMD fast path!
+//   - Zero `unsafe`, zero bare `ptr`, zero pointers in memory, zero recursion, zero syscalls.
+
+target x86_64(+avx2, +bmi2);
+
+import target "../../std/std";
+
+// ============================================================================
+// Baseline JPEG Constants & Layout Offsets
+// ============================================================================
+
+const JPEG_MAX_DIM      = 4096;
+const JPEG_HEADER_SIZE  = 48;
+const JPEG_COMP_SIZE    = 16;
+const JPEG_HUFF_SIZE    = 512;
+const JPEG_STATE_SIZE   = 6176;
+
+// JpegState byte offsets (verified at compile time by `law jpeg_state_abi`)
+const JS_DQT            = 0;
+const JS_DQT_VALID      = 512;
+const JS_SRC_POS        = 520;
+const JS_BIT_BUF        = 528;
+const JS_BIT_CNT        = 536;
+const JS_HIT_MARKER     = 540;
+const JS_WIDTH          = 544;
+const JS_HEIGHT         = 548;
+const JS_NCOMP          = 552;
+const JS_MAX_H          = 556;
+const JS_MAX_V          = 560;
+const JS_DRI            = 564;
+const JS_HAS_SOF        = 568;
+const JS_MCU_W          = 572;
+const JS_MCU_H          = 576;
+const JS_MCU_COLS       = 580;
+const JS_MCU_ROWS       = 584;
+const JS_TOTAL_MCUS     = 588;
+const JS_SCAN_ORDER     = 592;
+const JS_COMP           = 608;
+const JS_BLOCK          = 672;
+const JS_IDCT_TMP       = 928;
+const JS_IDCT_IN8       = 1184;
+const JS_IDCT_OUT8      = 1216;
+const JS_MCU_PLANES     = 1248;
+const JS_IDCT_X         = 2016;
+const JS_HUFF           = 2048;
+const JS_CUR_MCU_X      = 6144;
+const JS_CUR_MCU_Y      = 6148;
+const JS_CUR_MCU_DONE   = 6152;
+const JS_CUR_MCU_IN_RST = 6156;
+
+// JpegComp field offsets (16 bytes per component)
+const COMP_ID           = 0;
+const COMP_H_SAMP       = 1;
+const COMP_V_SAMP       = 2;
+const COMP_QT_ID        = 3;
+const COMP_DC_TBL       = 4;
+const COMP_AC_TBL       = 5;
+const COMP_H_SHIFT      = 6;
+const COMP_V_SHIFT      = 7;
+const COMP_DC_PRED      = 8;
+const COMP_STRIDE       = 12;
+
+// JpegHuffTable field offsets (512 bytes per table)
+const HT_MINCODE        = 0;
+const HT_MAXCODE        = 68;
+const HT_VALPTR         = 136;
+const HT_VALID          = 204;
+const HT_HUFFVAL        = 208;
+
+// Exact 12-bit scaled Loeffler/IJG 1D 8-point IDCT fixed-point constants
+const IDCT_C1           = 2217;
+const IDCT_C2           = -7567;
+const IDCT_C3           = 3135;
+const IDCT_C4           = 4816;
+const IDCT_C5           = 1223;
+const IDCT_C6           = 8410;
+const IDCT_C7           = 12586;
+const IDCT_C8           = 6149;
+const IDCT_C9           = -3685;
+const IDCT_C10          = -10497;
+const IDCT_C11          = -8034;
+const IDCT_C12          = -1598;
+const IDCT_ROW_BIAS     = 512;
+const IDCT_ROW_SHIFT    = 10;
+const IDCT_COL_BIAS     = 0x01010000;
+const IDCT_COL_SHIFT    = 17;
+
+// Standard ITU-T T.81 zigzag-to-natural index mapping (64 bytes)
+const JPEG_ZIGZAG_VALS = [
+  0, 1, 8, 16, 9, 2, 3, 10,
+  17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+// ============================================================================
+// Pure-Data Layouts (ZERO Pointers in Memory — Constitution Pillar 3 Clean!)
+// ============================================================================
+
+// Decoded baseline JPEG frame & scan metadata (48 bytes, 8-byte aligned).
+layout JpegHeader {
+  width:    u32,
+  height:   u32,
+  ncomp:    u32,
+  max_h:    u32,
+  max_v:    u32,
+  dri:      u32,
+  mcu_w:    u32,
+  mcu_h:    u32,
+  mcu_cols: u32,
+  mcu_rows: u32,
+  sos_pos:  u64,
+}
+
+// Per-component sampling, quantization, Huffman, and DC predictor state (16 bytes).
+layout JpegComp {
+  id:      u8,
+  h_samp:  u8,
+  v_samp:  u8,
+  qt_id:   u8,
+  dc_tbl:  u8,
+  ac_tbl:  u8,
+  h_shift: u8,
+  v_shift: u8,
+  dc_pred: i32,
+  stride:  u32,
+}
+
+// Canonical Huffman decoding table (512 bytes exact).
+layout JpegHuffTable {
+  mincode: [i32; 17],
+  maxcode: [i32; 17],
+  valptr:  [i32; 17],
+  valid:   u32,
+  huffval: [u8; 256],
+  _pad:    [u8; 48],
+}
+
+// Self-contained pure-data JPEG decoder scratch state (6176 bytes, 0 pointer fields!).
+layout JpegState {
+  dqt:            [u16; 256],
+  dqt_valid:      [u8; 4],
+  _pad0:          u32,
+  src_pos:        u64,
+  bit_buf:        u64,
+  bit_cnt:        u32,
+  hit_marker:     u32,
+  width:          u32,
+  height:         u32,
+  ncomp:          u32,
+  max_h:          u32,
+  max_v:          u32,
+  dri:            u32,
+  has_sof:        u32,
+  mcu_w:          u32,
+  mcu_h:          u32,
+  mcu_cols:       u32,
+  mcu_rows:       u32,
+  total_mcus:     u32,
+  scan_order:     [u32; 4],
+  comp:           [JpegComp; 4],
+  block:          [i32; 64],
+  idct_tmp:       [i32; 64],
+  idct_in8:       [i32; 8],
+  idct_out8:      [i32; 8],
+  mcu_planes:     [u8; 768],
+  idct_x:         [i32; 4],
+  _pad1:          [u32; 4],
+  huff:           [JpegHuffTable; 8],
+  cur_mcu_x:      u32,
+  cur_mcu_y:      u32,
+  cur_mcu_done:   u32,
+  cur_mcu_in_rst: u32,
+  _pad_end:       [u32; 4],
+}
+
+// ============================================================================
+// Tier-1 Compile-Time ABI & Mathematical Laws
+// ============================================================================
+
+law jpeg_header_abi {
+  sizeof(JpegHeader) == JPEG_HEADER_SIZE
+    && alignof(JpegHeader) == 8
+    && offsetof(JpegHeader, width) == 0
+    && offsetof(JpegHeader, height) == 4
+    && offsetof(JpegHeader, ncomp) == 8
+    && offsetof(JpegHeader, max_h) == 12
+    && offsetof(JpegHeader, max_v) == 16
+    && offsetof(JpegHeader, dri) == 20
+    && offsetof(JpegHeader, mcu_w) == 24
+    && offsetof(JpegHeader, mcu_h) == 28
+    && offsetof(JpegHeader, mcu_cols) == 32
+    && offsetof(JpegHeader, mcu_rows) == 36
+    && offsetof(JpegHeader, sos_pos) == 40
+}
+
+law jpeg_comp_and_huff_abi {
+  sizeof(JpegComp) == JPEG_COMP_SIZE
+    && is_pow2(sizeof(JpegComp))
+    && offsetof(JpegComp, id) == COMP_ID
+    && offsetof(JpegComp, h_samp) == COMP_H_SAMP
+    && offsetof(JpegComp, v_samp) == COMP_V_SAMP
+    && offsetof(JpegComp, qt_id) == COMP_QT_ID
+    && offsetof(JpegComp, dc_tbl) == COMP_DC_TBL
+    && offsetof(JpegComp, ac_tbl) == COMP_AC_TBL
+    && offsetof(JpegComp, h_shift) == COMP_H_SHIFT
+    && offsetof(JpegComp, v_shift) == COMP_V_SHIFT
+    && offsetof(JpegComp, dc_pred) == COMP_DC_PRED
+    && offsetof(JpegComp, stride) == COMP_STRIDE
+    && sizeof(JpegHuffTable) == JPEG_HUFF_SIZE
+    && is_pow2(sizeof(JpegHuffTable))
+    && offsetof(JpegHuffTable, mincode) == HT_MINCODE
+    && offsetof(JpegHuffTable, maxcode) == HT_MAXCODE
+    && offsetof(JpegHuffTable, valptr) == HT_VALPTR
+    && offsetof(JpegHuffTable, valid) == HT_VALID
+    && offsetof(JpegHuffTable, huffval) == HT_HUFFVAL
+}
+
+law jpeg_state_abi {
+  sizeof(JpegState) == JPEG_STATE_SIZE
+    && (JPEG_STATE_SIZE & 31) == 0
+    && offsetof(JpegState, dqt) == JS_DQT
+    && offsetof(JpegState, dqt_valid) == JS_DQT_VALID
+    && offsetof(JpegState, src_pos) == JS_SRC_POS
+    && offsetof(JpegState, bit_buf) == JS_BIT_BUF
+    && offsetof(JpegState, bit_cnt) == JS_BIT_CNT
+    && offsetof(JpegState, hit_marker) == JS_HIT_MARKER
+    && offsetof(JpegState, width) == JS_WIDTH
+    && offsetof(JpegState, height) == JS_HEIGHT
+    && offsetof(JpegState, ncomp) == JS_NCOMP
+    && offsetof(JpegState, max_h) == JS_MAX_H
+    && offsetof(JpegState, max_v) == JS_MAX_V
+    && offsetof(JpegState, dri) == JS_DRI
+    && offsetof(JpegState, has_sof) == JS_HAS_SOF
+    && offsetof(JpegState, mcu_w) == JS_MCU_W
+    && offsetof(JpegState, mcu_h) == JS_MCU_H
+    && offsetof(JpegState, mcu_cols) == JS_MCU_COLS
+    && offsetof(JpegState, mcu_rows) == JS_MCU_ROWS
+    && offsetof(JpegState, total_mcus) == JS_TOTAL_MCUS
+    && offsetof(JpegState, scan_order) == JS_SCAN_ORDER
+    && offsetof(JpegState, comp) == JS_COMP
+    && offsetof(JpegState, block) == JS_BLOCK
+    && offsetof(JpegState, idct_tmp) == JS_IDCT_TMP
+    && offsetof(JpegState, idct_in8) == JS_IDCT_IN8
+    && offsetof(JpegState, idct_out8) == JS_IDCT_OUT8
+    && offsetof(JpegState, mcu_planes) == JS_MCU_PLANES
+    && offsetof(JpegState, idct_x) == JS_IDCT_X
+    && offsetof(JpegState, huff) == JS_HUFF
+    && offsetof(JpegState, cur_mcu_x) == JS_CUR_MCU_X
+    && offsetof(JpegState, cur_mcu_y) == JS_CUR_MCU_Y
+    && offsetof(JpegState, cur_mcu_done) == JS_CUR_MCU_DONE
+    && offsetof(JpegState, cur_mcu_in_rst) == JS_CUR_MCU_IN_RST
+}
+
+law jpeg_constants_exact {
+  len(JPEG_ZIGZAG_VALS) == 64
+    && JPEG_MAX_DIM == 4096
+    && IDCT_ROW_BIAS == (1 << (IDCT_ROW_SHIFT - 1))
+    && IDCT_COL_BIAS == (1 << (IDCT_COL_SHIFT - 1)) + (128 << IDCT_COL_SHIFT)
+}
+
+// ============================================================================
+// Comptime Read-Only Tables
+// ============================================================================
+
+// Standard 64-byte zigzag-to-natural block index LUT.
+export rodata jpeg_zigzag align(16) {
+  comptime for v in JPEG_ZIGZAG_VALS {
+    emit u8(v);
+  }
+}
+
+// 32-byte aligned AVX2 constant table for YCbCr -> RGBA8888 (7 x 32B = 224B):
+//   +0   : 8x i32(128)
+//   +32  : 8x i32(255)
+//   +64  : 8x u32(0xFF000000)
+//   +96  : 8x i32(359)
+//   +128 : 8x i32(88)
+//   +160 : 8x i32(183)
+//   +192 : 8x i32(454)
+rodata jpeg_avx_consts align(32) {
+  comptime for i in range(0, 8) { emit u32(128); }
+  comptime for i in range(0, 8) { emit u32(255); }
+  comptime for i in range(0, 8) { emit u32(0xFF000000); }
+  comptime for i in range(0, 8) { emit u32(359); }
+  comptime for i in range(0, 8) { emit u32(88); }
+  comptime for i in range(0, 8) { emit u32(183); }
+  comptime for i in range(0, 8) { emit u32(454); }
+}
+
+// ============================================================================
+// Pure-v2 Slice Read/Write Helpers & Reusable AVX2 Component
+// ============================================================================
+
+proc jpeg_rd16_be(s: slice<u8>, off: u64) -> u32 {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease hi: u32 = 0;
+  lease lo: u32 = 0;
+  if i >= s.len { return 0; }
+  rem -= i;
+  if rem < 2 { return 0; }
+  hi = s[i];
+  hi <<= 8;
+  i += 1;
+  lo = s[i];
+  hi |= lo;
+  return hi;
+}
+
+proc jpeg_rd16_le(s: slice<u8>, off: u64) -> u32 {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease lo: u32 = 0;
+  lease hi: u32 = 0;
+  if i >= s.len { return 0; }
+  rem -= i;
+  if rem < 2 { return 0; }
+  lo = s[i];
+  i += 1;
+  hi = s[i];
+  hi <<= 8;
+  lo |= hi;
+  return lo;
+}
+
+proc jpeg_wr16_le(s: mut slice<u8>, off: u64, val: u32) {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease b: u32 = 0;
+  if i >= s.len { return; }
+  rem -= i;
+  if rem < 2 { return; }
+  b = val & 0xFF;
+  s[i] = b;
+  i += 1;
+  b = val >> 8;
+  b &= 0xFF;
+  s[i] = b;
+  return;
+}
+
+proc jpeg_rd32_le(s: slice<u8>, off: u64) -> u32 {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease acc: u32 = 0;
+  lease b: u32 = 0;
+  if i >= s.len { return 0; }
+  rem -= i;
+  if rem < 4 { return 0; }
+  acc = s[i];
+  i += 1;
+  b = s[i];
+  b <<= 8;
+  acc |= b;
+  i += 1;
+  b = s[i];
+  b <<= 16;
+  acc |= b;
+  i += 1;
+  b = s[i];
+  b <<= 24;
+  acc |= b;
+  return acc;
+}
+
+proc jpeg_rd32_s(s: slice<u8>, off: u64) -> i64 {
+  lease raw: u32 = jpeg_rd32_le(s: s, off: off);
+  lease v: i64 = raw;
+  lease sign_bit: i64 = 0x80000000;
+  lease mod32: i64 = 0x100000000;
+  if v >= sign_bit {
+    v -= mod32;
+  }
+  return v;
+}
+
+proc jpeg_wr32_le(s: mut slice<u8>, off: u64, val: u32) {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease v: u32 = val;
+  lease b: u32 = 0;
+  if i >= s.len { return; }
+  rem -= i;
+  if rem < 4 { return; }
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  return;
+}
+
+proc jpeg_wr32_s(s: mut slice<u8>, off: u64, val: i64) {
+  lease u: u32 = val & 0xFFFFFFFF;
+  jpeg_wr32_le(s: s, off: off, val: u);
+  return;
+}
+
+proc jpeg_rd64_le(s: slice<u8>, off: u64) -> u64 {
+  lease lo: u64 = jpeg_rd32_le(s: s, off: off);
+  lease hi_off: u64 = off + 4;
+  lease hi: u64 = jpeg_rd32_le(s: s, off: hi_off);
+  hi <<= 32;
+  lo |= hi;
+  return lo;
+}
+
+proc jpeg_wr64_le(s: mut slice<u8>, off: u64, val: u64) {
+  lease lo: u32 = val & 0xFFFFFFFF;
+  lease hi_v: u64 = val >> 32;
+  lease hi: u32 = hi_v & 0xFFFFFFFF;
+  lease hi_off: u64 = off + 4;
+  jpeg_wr32_le(s: s, off: off, val: lo);
+  jpeg_wr32_le(s: s, off: hi_off, val: hi);
+  return;
+}
+
+// Exact integer 8-pixel AVX2 YCbCr -> RGBA8888 (32 bytes = 8 packed u32 pixels).
+// Inputs: `vy`, `vcb`, `vcr` hold 8x u8 values zero-extended to 8x i32 in YMM lanes.
+// Constants: `vzero`, `v128`, `v255`, `valpha`, `v359`, `v88`, `v183`, `v454`.
+// Output: `vr` holds 8 packed RGBA8888 pixels (LE: R | (G << 8) | (B << 16) | 0xFF000000).
+component Avx2Ycbcr8ToRgba(vy, vcb, vcr, vr, vg, vb, vtmp, vzero, v128, v255, valpha, v359, v88, v183, v454) {
+  vpsubd vcb, vcb, v128;
+  vpsubd vcr, vcr, v128;
+
+  // R = clamp(Y + ((359 * cr + 128) >> 8), 0, 255)
+  vpmulld vr, vcr, v359;
+  vpaddd vr, vr, v128;
+  vpsrad vr, vr, 8;
+  vpaddd vr, vr, vy;
+  vpmaxsd vr, vr, vzero;
+  vpminsd vr, vr, v255;
+
+  // G = clamp(Y - ((88 * cb + 183 * cr + 128) >> 8), 0, 255)
+  vpmulld vg, vcb, v88;
+  vpmulld vtmp, vcr, v183;
+  vpaddd vg, vg, vtmp;
+  vpaddd vg, vg, v128;
+  vpsrad vg, vg, 8;
+  vpsubd vg, vy, vg;
+  vpmaxsd vg, vg, vzero;
+  vpminsd vg, vg, v255;
+
+  // B = clamp(Y + ((454 * cb + 128) >> 8), 0, 255)
+  vpmulld vb, vcb, v454;
+  vpaddd vb, vb, v128;
+  vpsrad vb, vb, 8;
+  vpaddd vb, vb, vy;
+  vpmaxsd vb, vb, vzero;
+  vpminsd vb, vb, v255;
+
+  // Pack RGBA8888: R | (G << 8) | (B << 16) | 0xFF000000
+  vpslld vg, vg, 8;
+  vpslld vb, vb, 16;
+  vpor vr, vr, vg;
+  vpor vr, vr, vb;
+  vpor vr, vr, valpha;
+}
+
+// ============================================================================
+// 1. State Initialization & Header Extraction
+// ============================================================================
+
+// Zeroes a 6176-byte `JpegState` scratch slice using AVX2 32-byte stores.
+// Returns 0 on success, -1 if `st.len < JPEG_STATE_SIZE`.
+export proc jpeg_state_init(st: mut slice<u8>) -> i64 {
+  lease off: u64 = 0;
+  lease vzero: v256;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  vpxor vzero, vzero, vzero;
+  for idx in 0..193 {
+    off = idx << 5;
+    if off <= 6144 {
+      vmovdqu [st.ptr + off], vzero;
+    }
+  }
+  vzeroupper;
+  return 0;
+}
+
+// Copies decoded frame metadata from `st` into `out: mut ptr<JpegHeader>`.
+// Returns 0 on success, -1 if `st.len < JPEG_STATE_SIZE`.
+export proc jpeg_state_get_header(st: slice<u8>, out: mut ptr<JpegHeader>) -> i64 {
+  lease tmp32: u32 = 0;
+  lease tmp64: u64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  tmp32 = jpeg_rd32_le(s: st, off: JS_WIDTH);
+  out.width = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_HEIGHT);
+  out.height = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_NCOMP);
+  out.ncomp = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_MAX_H);
+  out.max_h = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_MAX_V);
+  out.max_v = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_DRI);
+  out.dri = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_MCU_W);
+  out.mcu_w = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_MCU_H);
+  out.mcu_h = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_MCU_COLS);
+  out.mcu_cols = tmp32;
+  tmp32 = jpeg_rd32_le(s: st, off: JS_MCU_ROWS);
+  out.mcu_rows = tmp32;
+  tmp64 = jpeg_rd64_le(s: st, off: JS_SRC_POS);
+  out.sos_pos = tmp64;
+  return 0;
+}
+
+// ============================================================================
+// 2. Marker Segment Parsers (DQT, DHT, SOF0, SOS) & Header Scanner
+// ============================================================================
+
+// DQT (0xDB): parses 1 or more 8-bit or 16-bit quantization tables.
+proc jpeg_parse_dqt(src: slice<u8>, seg_off: u64, seg_len: u64, st: mut slice<u8>) -> i64 {
+  lease saved cur: u64 = seg_off;
+  lease saved end_pos: u64 = seg_off;
+  lease saved pq: u64 = 0;
+  lease saved qt_base: u64 = 0;
+  lease saved b: u64 = 0;
+  lease rem: u64 = 0;
+  lease dst_off: u64 = 0;
+  lease val32: u32 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  if seg_off > src.len { return -1; }
+  rem = src.len - seg_off;
+  if seg_len > rem { return -1; }
+  end_pos += seg_len;
+
+  while cur < end_pos {
+    if cur >= src.len { return -1; }
+    b = src[cur];
+    cur += 1;
+
+    pq = b >> 4;
+    b &= 0x0F;
+    if b > 3 { return -1; }
+    if pq > 1 { return -1; }
+
+    dst_off = b + JS_DQT_VALID;
+    st[dst_off] = 1;
+    qt_base = b << 6;
+
+    rem = end_pos - cur;
+    if pq == 0 {
+      if rem < 64 { return -1; }
+      for k in 0..64 {
+        if cur >= src.len { return -1; }
+        b = src[cur];
+        cur += 1;
+        dst_off = qt_base + k;
+        dst_off <<= 1;
+        if dst_off <= 510 {
+          dst_off += JS_DQT;
+          val32 = b & 0xFFFF;
+          jpeg_wr16_le(s: st, off: dst_off, val: val32);
+        }
+      }
+    } else {
+      if rem < 128 { return -1; }
+      for k in 0..64 {
+        if cur >= src.len { return -1; }
+        rem = src.len - cur;
+        if rem < 2 { return -1; }
+        val32 = jpeg_rd16_be(s: src, off: cur);
+        cur += 2;
+        dst_off = qt_base + k;
+        dst_off <<= 1;
+        if dst_off <= 510 {
+          dst_off += JS_DQT;
+          jpeg_wr16_le(s: st, off: dst_off, val: val32);
+        }
+      }
+    }
+  }
+
+  return 0;
+}
+
+// DHT (0xC4): parses 1 or more canonical DC/AC Huffman tables.
+proc jpeg_parse_dht(src: slice<u8>, seg_off: u64, seg_len: u64, st: mut slice<u8>) -> i64 {
+  lease saved cur: u64 = seg_off;
+  lease saved end_pos: u64 = seg_off;
+  lease saved tbl_off: u64 = 0;
+  lease saved bits_pos: u64 = 0;
+  lease saved total_syms: u64 = 0;
+  lease saved code: i64 = 0;
+  lease rem: u64 = 0;
+  lease b: u64 = 0;
+  lease off_w: u64 = 0;
+  lease tmp_i: i64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  if seg_off > src.len { return -1; }
+  rem = src.len - seg_off;
+  if seg_len > rem { return -1; }
+  end_pos += seg_len;
+
+  while cur < end_pos {
+    rem = end_pos - cur;
+    if rem < 17 { return -1; }
+
+    if cur >= src.len { return -1; }
+    b = src[cur];
+    cur += 1;
+
+    rem = b >> 4;
+    b &= 0x0F;
+    if rem > 1 { return -1; }
+    if b > 3 { return -1; }
+
+    rem <<= 2;
+    b |= rem;
+    tbl_off = b << 9;
+
+    bits_pos = cur;
+    total_syms = 0;
+    for idx in 0..16 {
+      if cur >= src.len { return -1; }
+      b = src[cur];
+      cur += 1;
+      total_syms += b;
+    }
+
+    if total_syms > 256 { return -1; }
+    if cur > end_pos { return -1; }
+    rem = end_pos - cur;
+    if rem < total_syms { return -1; }
+
+    // Copy HUFFVAL[0..total_syms - 1]
+    for idx in 0..total_syms {
+      if cur >= src.len { return -1; }
+      b = src[cur];
+      cur += 1;
+      rem = tbl_off + idx;
+      if rem <= 3839 {
+        off_w = rem + JS_HUFF;
+        off_w += HT_HUFFVAL;
+        if off_w < st.len {
+          st[off_w] = b;
+        }
+      }
+    }
+
+    // Build canonical mincode[1..16], maxcode[1..16], valptr[1..16]
+    // Reuse `total_syms` as running `k_val` (symbol table offset 0..256)
+    code = 0;
+    total_syms = 0;
+    for idx in 0..16 {
+      rem = bits_pos + idx;
+      if rem >= src.len { return -1; }
+      b = src[rem];
+
+      // slot_off = tbl_off + (idx + 1) * 4 (max 3584 + 64 = 3648)
+      rem = idx + 1;
+      rem <<= 2;
+      rem += tbl_off;
+      if rem <= 3648 {
+        if b == 0 {
+          off_w = rem + JS_HUFF;
+          off_w += HT_MAXCODE;
+          jpeg_wr32_s(s: st, off: off_w, val: -1);
+          off_w = rem + JS_HUFF;
+          off_w += HT_MINCODE;
+          jpeg_wr32_le(s: st, off: off_w, val: 0);
+          off_w = rem + JS_HUFF;
+          off_w += HT_VALPTR;
+          jpeg_wr32_le(s: st, off: off_w, val: 0);
+        } else {
+          off_w = rem + JS_HUFF;
+          off_w += HT_VALPTR;
+          jpeg_wr32_s(s: st, off: off_w, val: total_syms);
+          off_w = rem + JS_HUFF;
+          off_w += HT_MINCODE;
+          jpeg_wr32_s(s: st, off: off_w, val: code);
+          total_syms += b;
+          code += b;
+          tmp_i = code - 1;
+          off_w = rem + JS_HUFF;
+          off_w += HT_MAXCODE;
+          jpeg_wr32_s(s: st, off: off_w, val: tmp_i);
+        }
+      } else {
+        return -1;
+      }
+      code <<= 1;
+    }
+
+    if tbl_off <= 3584 {
+      off_w = tbl_off + JS_HUFF;
+      off_w += HT_VALID;
+      jpeg_wr32_le(s: st, off: off_w, val: 1);
+    }
+  }
+
+  return 0;
+}
+
+// SOF0 (0xC0): parses baseline DCT frame header and computes MCU geometry.
+proc jpeg_parse_sof0(src: slice<u8>, seg_off: u64, seg_len: u64, st: mut slice<u8>) -> i64 {
+  lease saved cur: u64 = seg_off;
+  lease saved ncomp: u64 = 0;
+  lease saved max_h: u64 = 1;
+  lease saved max_v: u64 = 1;
+  lease saved c_off: u64 = 0;
+  lease saved comp_id: u64 = 0;
+  lease rem: u64 = 0;
+  lease a: u64 = 0;
+  lease b: u64 = 0;
+  lease off_w: u64 = 0;
+  lease v32: u32 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  if seg_off > src.len { return -1; }
+  rem = src.len - seg_off;
+  if seg_len > rem { return -1; }
+  if seg_len < 6 { return -1; }
+
+  // Precision must be 8 bits
+  if cur >= src.len { return -1; }
+  a = src[cur];
+  if a != 8 { return -1; }
+  cur += 1;
+
+  // Height (big-endian u16, 1..4096)
+  if cur >= src.len { return -1; }
+  rem = src.len - cur;
+  if rem < 2 { return -1; }
+  v32 = jpeg_rd16_be(s: src, off: cur);
+  if v32 == 0 { return -1; }
+  if v32 > JPEG_MAX_DIM { return -1; }
+  jpeg_wr32_le(s: st, off: JS_HEIGHT, val: v32);
+  cur += 2;
+
+  // Width (big-endian u16, 1..4096)
+  if cur >= src.len { return -1; }
+  rem = src.len - cur;
+  if rem < 2 { return -1; }
+  v32 = jpeg_rd16_be(s: src, off: cur);
+  if v32 == 0 { return -1; }
+  if v32 > JPEG_MAX_DIM { return -1; }
+  jpeg_wr32_le(s: st, off: JS_WIDTH, val: v32);
+  cur += 2;
+
+  // Number of components: 1 (grayscale) or 3 (YCbCr)
+  if cur >= src.len { return -1; }
+  ncomp = src[cur];
+  cur += 1;
+  if ncomp != 1 {
+    if ncomp != 3 { return -1; }
+  }
+  v32 = ncomp & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_NCOMP, val: v32);
+
+  // Need 6 + ncomp * 3 bytes in SOF0 segment
+  a = ncomp + ncomp;
+  a += ncomp;
+  a += 6;
+  if seg_len < a { return -1; }
+
+  max_h = 1;
+  max_v = 1;
+  for idx in 0..ncomp {
+    if cur >= src.len { return -1; }
+    comp_id = src[cur];
+    cur += 1;
+    if cur >= src.len { return -1; }
+    a = src[cur];
+    cur += 1;
+    if cur >= src.len { return -1; }
+    rem = src[cur]; // qt_id
+    cur += 1;
+
+    b = a & 0x0F;
+    a >>= 4;
+    if a < 1 { return -1; }
+    if a > 2 { return -1; }
+    if b < 1 { return -1; }
+    if b > 2 { return -1; }
+    if rem > 3 { return -1; }
+
+    if a > max_h { max_h = a; }
+    if b > max_v { max_v = b; }
+
+    c_off = idx << 4;
+    if c_off <= 48 {
+      off_w = c_off + JS_COMP;
+      off_w += COMP_H_SAMP;
+      if off_w < st.len { st[off_w] = a; }
+      off_w = c_off + JS_COMP;
+      off_w += COMP_V_SAMP;
+      if off_w < st.len { st[off_w] = b; }
+      a <<= 3;
+      v32 = a & 0xFFFFFFFF;
+      off_w = c_off + JS_COMP;
+      off_w += COMP_STRIDE;
+      jpeg_wr32_le(s: st, off: off_w, val: v32);
+      off_w = c_off + JS_COMP;
+      off_w += COMP_DC_PRED;
+      jpeg_wr32_le(s: st, off: off_w, val: 0);
+      off_w = c_off + JS_COMP;
+      off_w += COMP_QT_ID;
+      if off_w < st.len { st[off_w] = rem; }
+      off_w = c_off + JS_COMP;
+      off_w += COMP_ID;
+      if off_w < st.len { st[off_w] = comp_id; }
+    } else {
+      return -1;
+    }
+  }
+
+  v32 = max_h & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_MAX_H, val: v32);
+  v32 = max_v & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_MAX_V, val: v32);
+
+  // Compute per-component horizontal/vertical subsampling shifts (0 or 1)
+  for idx in 0..ncomp {
+    c_off = idx << 4;
+    if c_off <= 48 {
+      off_w = c_off + JS_COMP;
+      off_w += COMP_H_SAMP;
+      if off_w >= st.len { return -1; }
+      a = st[off_w];
+      b = 0;
+      if a < max_h { b = 1; }
+      off_w = c_off + JS_COMP;
+      off_w += COMP_H_SHIFT;
+      if off_w < st.len { st[off_w] = b; }
+
+      off_w = c_off + JS_COMP;
+      off_w += COMP_V_SAMP;
+      if off_w >= st.len { return -1; }
+      a = st[off_w];
+      b = 0;
+      if a < max_v { b = 1; }
+      off_w = c_off + JS_COMP;
+      off_w += COMP_V_SHIFT;
+      if off_w < st.len { st[off_w] = b; }
+    } else {
+      return -1;
+    }
+  }
+
+  // Compute MCU dimensions (8 or 16) and grid counts without division
+  a = max_h << 3;
+  v32 = a & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_MCU_W, val: v32);
+  b = max_v << 3;
+  v32 = b & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_MCU_H, val: v32);
+
+  a = jpeg_rd32_le(s: st, off: JS_WIDTH);
+  if max_h == 2 {
+    a += 15;
+    a >>= 4;
+  } else {
+    a += 7;
+    a >>= 3;
+  }
+  v32 = a & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_MCU_COLS, val: v32);
+
+  b = jpeg_rd32_le(s: st, off: JS_HEIGHT);
+  if max_v == 2 {
+    b += 15;
+    b >>= 4;
+  } else {
+    b += 7;
+    b >>= 3;
+  }
+  v32 = b & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_MCU_ROWS, val: v32);
+
+  a *= b;
+  v32 = a & 0xFFFFFFFF;
+  jpeg_wr32_le(s: st, off: JS_TOTAL_MCUS, val: v32);
+  jpeg_wr32_le(s: st, off: JS_HAS_SOF, val: 1);
+  return 0;
+}
+
+// SOS (0xDA): validates Start of Scan component mapping & referenced tables.
+proc jpeg_parse_sos(src: slice<u8>, seg_off: u64, seg_len: u64, st: mut slice<u8>) -> i64 {
+  lease saved cur: u64 = seg_off;
+  lease saved ncomp: u64 = 0;
+  lease saved td: u64 = 0;
+  lease saved ta: u64 = 0;
+  lease rem: u64 = 0;
+  lease cs: u64 = 0;
+  lease off_w: u64 = 0;
+  lease v32: u32 = 0;
+  lease matched: i64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  rem = jpeg_rd32_le(s: st, off: JS_HAS_SOF);
+  if rem != 1 { return -1; }
+
+  if seg_off > src.len { return -1; }
+  rem = src.len - seg_off;
+  if seg_len > rem { return -1; }
+  if seg_len < 1 { return -1; }
+
+  if cur >= src.len { return -1; }
+  cs = src[cur];
+  cur += 1;
+
+  ncomp = jpeg_rd32_le(s: st, off: JS_NCOMP);
+  if ncomp > 3 { return -1; }
+  if cs != ncomp { return -1; }
+
+  rem = ncomp << 1;
+  rem += 4;
+  if seg_len < rem { return -1; }
+
+  for s_idx in 0..ncomp {
+    if cur >= src.len { return -1; }
+    cs = src[cur];
+    cur += 1;
+    if cur >= src.len { return -1; }
+    ta = src[cur];
+    cur += 1;
+
+    td = ta >> 4;
+    ta &= 0x0F;
+    if td > 3 { return -1; }
+    if ta > 3 { return -1; }
+
+    // Match scan component ID Cs against SOF0 comp[0..ncomp-1].id
+    matched = -1;
+    for c_idx in 0..ncomp {
+      rem = c_idx << 4;
+      if rem <= 48 {
+        off_w = rem + JS_COMP;
+        off_w += COMP_ID;
+        if off_w < st.len {
+          rem = st[off_w];
+          if rem == cs {
+            matched = c_idx;
+            break;
+          }
+        }
+      }
+    }
+    if matched < 0 { return -1; }
+    if matched > 3 { return -1; }
+
+    // Validate DQT and DC/AC Huffman tables are defined
+    cs = matched;
+    cs <<= 4;
+    if cs <= 48 {
+      off_w = cs + JS_COMP;
+      off_w += COMP_QT_ID;
+      if off_w >= st.len { return -1; }
+      rem = st[off_w];
+    } else {
+      return -1;
+    }
+    if rem > 3 { return -1; }
+    off_w = rem + JS_DQT_VALID;
+    if off_w >= st.len { return -1; }
+    rem = st[off_w];
+    if rem != 1 { return -1; }
+
+    rem = td << 9;
+    off_w = rem + JS_HUFF;
+    off_w += HT_VALID;
+    rem = jpeg_rd32_le(s: st, off: off_w);
+    if rem != 1 { return -1; }
+
+    rem = ta + 4;
+    rem <<= 9;
+    off_w = rem + JS_HUFF;
+    off_w += HT_VALID;
+    rem = jpeg_rd32_le(s: st, off: off_w);
+    if rem != 1 { return -1; }
+
+    if cs <= 48 {
+      off_w = cs + JS_COMP;
+      off_w += COMP_DC_TBL;
+      if off_w < st.len { st[off_w] = td; }
+      off_w = cs + JS_COMP;
+      off_w += COMP_AC_TBL;
+      if off_w < st.len { st[off_w] = ta; }
+    } else {
+      return -1;
+    }
+
+    rem = s_idx << 2;
+    if rem <= 12 {
+      off_w = rem + JS_SCAN_ORDER;
+      v32 = matched & 0xFFFFFFFF;
+      jpeg_wr32_le(s: st, off: off_w, val: v32);
+    }
+  }
+
+  return 0;
+}
+
+// Internal marker scanner from SOI through SOS, populating `st` directly.
+// Returns 0 on success (with `st.src_pos` set to the entropy stream start), or -1 on error.
+proc jpeg_parse_headers_state(src: slice<u8>, st: mut slice<u8>) -> i64 {
+  lease saved pos: u64 = 2;
+  lease saved marker: u64 = 0;
+  lease b: u64 = 0;
+  lease seg_len: u64 = 0;
+  lease seg_off: u64 = 0;
+  lease rem: u64 = 0;
+  lease v32: u32 = 0;
+  lease res: i64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  if src.len < 4 { return -1; }
+  b = src[0];
+  if b != 0xFF { return -1; }
+  b = src[1];
+  if b != 0xD8 { return -1; }
+
+  res = jpeg_state_init(st: st);
+  if res < 0 { return -1; }
+
+  loop {
+    if pos >= src.len { return -1; }
+    b = src[pos];
+    pos += 1;
+    if b != 0xFF { continue; }
+
+    // Skip 0xFF fill bytes
+    loop {
+      if pos >= src.len { return -1; }
+      b = src[pos];
+      pos += 1;
+      if b != 0xFF { break; }
+    }
+    if b == 0 { continue; }
+
+    // Standalone markers (no 2-byte length)
+    if b == 0xD9 { return -1; } // EOI before SOS -> error
+    if b == 0xD8 { continue; }  // SOI
+    if b == 0x01 { continue; }  // TEM
+    if b >= 0xD0 {
+      if b <= 0xD7 { continue; } // RST0..RST7
+    }
+
+    // Reject progressive / lossless / hierarchical / arithmetic markers cleanly
+    if b == 0xC1 { return -1; }
+    if b == 0xC2 { return -1; }
+    if b == 0xC3 { return -1; }
+    if b >= 0xC5 {
+      if b <= 0xCF {
+        if b != 0xC8 { return -1; }
+      }
+    }
+
+    marker = b;
+
+    // Read big-endian 16-bit segment length
+    if pos >= src.len { return -1; }
+    rem = src.len - pos;
+    if rem < 2 { return -1; }
+    seg_len = jpeg_rd16_be(s: src, off: pos);
+    if seg_len < 2 { return -1; }
+    if seg_len > rem { return -1; }
+
+    seg_off = pos + 2;
+    pos += seg_len;
+    seg_len -= 2;
+
+    if marker == 0xDB {
+      res = jpeg_parse_dqt(src: src, seg_off: seg_off, seg_len: seg_len, st: st);
+      if res < 0 { return -1; }
+    } else if marker == 0xC4 {
+      res = jpeg_parse_dht(src: src, seg_off: seg_off, seg_len: seg_len, st: st);
+      if res < 0 { return -1; }
+    } else if marker == 0xC0 {
+      res = jpeg_parse_sof0(src: src, seg_off: seg_off, seg_len: seg_len, st: st);
+      if res < 0 { return -1; }
+    } else if marker == 0xDD {
+      if seg_len < 2 { return -1; }
+      if seg_off >= src.len { return -1; }
+      rem = src.len - seg_off;
+      if rem < 2 { return -1; }
+      v32 = jpeg_rd16_be(s: src, off: seg_off);
+      jpeg_wr32_le(s: st, off: JS_DRI, val: v32);
+    } else if marker == 0xDA {
+      res = jpeg_parse_sos(src: src, seg_off: seg_off, seg_len: seg_len, st: st);
+      if res < 0 { return -1; }
+      break;
+    }
+  }
+
+  // Initialize bitstream state at first byte of entropy-coded data
+  jpeg_wr64_le(s: st, off: JS_SRC_POS, val: pos);
+  jpeg_wr64_le(s: st, off: JS_BIT_BUF, val: 0);
+  jpeg_wr32_le(s: st, off: JS_BIT_CNT, val: 0);
+  jpeg_wr32_le(s: st, off: JS_HIT_MARKER, val: 0);
+  return 0;
+}
+
+// Parse baseline JPEG markers from SOI through SOS, populating `st` and `out`.
+// Returns 0 on success (with `out.sos_pos` set to the entropy stream start), or -1 on error.
+export proc jpeg_parse_header(src: slice<u8>, st: mut slice<u8>, out: mut ptr<JpegHeader>) -> i64 {
+  lease res: i64 = 0;
+
+  res = jpeg_parse_headers_state(src: src, st: st);
+  if res < 0 { return -1; }
+  res = jpeg_state_get_header(st: st, out: out);
+  return res;
+}
+
+// ============================================================================
+// 3. Entropy Bitstream Reader, Huffman Decoder & Sign Extension (EXTEND)
+// ============================================================================
+
+// Refills MSB-aligned 64-bit `bit_buf` while `bit_cnt <= 56`, handling
+// JPEG 0xFF 0x00 byte unstuffing and stopping cleanly before any real marker.
+export proc jpeg_refill_bits(src: slice<u8>, st: mut slice<u8>) {
+  lease saved b: u64 = 0;
+  lease saved bit_buf: u64 = 0;
+  lease saved bit_cnt: u32 = 0;
+  lease pos: u64 = 0;
+  lease d: u64 = 0;
+  lease sh: u64 = 0;
+  lease hit: u32 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return; }
+  hit = jpeg_rd32_le(s: st, off: JS_HIT_MARKER);
+  if hit != 0 { return; }
+
+  pos = jpeg_rd64_le(s: st, off: JS_SRC_POS);
+  bit_buf = jpeg_rd64_le(s: st, off: JS_BIT_BUF);
+  bit_cnt = jpeg_rd32_le(s: st, off: JS_BIT_CNT);
+
+  while bit_cnt <= 56 {
+    if pos >= src.len {
+      hit = 1;
+      break;
+    }
+    b = src[pos];
+    pos += 1;
+
+    if b == 0xFF {
+      loop {
+        if pos >= src.len {
+          hit = 1;
+          break;
+        }
+        d = src[pos];
+        pos += 1;
+        if d != 0xFF {
+          if d != 0 {
+            // Real marker encountered: back up 2 bytes to the 0xFF before marker
+            if pos >= 2 {
+              pos -= 2;
+            }
+            hit = 1;
+          }
+          break;
+        }
+      }
+      if hit != 0 { break; }
+    }
+
+    sh = 56 - bit_cnt;
+    b <<= sh;
+    bit_buf |= b;
+    bit_cnt += 8;
+  }
+
+  jpeg_wr64_le(s: st, off: JS_SRC_POS, val: pos);
+  jpeg_wr64_le(s: st, off: JS_BIT_BUF, val: bit_buf);
+  jpeg_wr32_le(s: st, off: JS_BIT_CNT, val: bit_cnt);
+  jpeg_wr32_le(s: st, off: JS_HIT_MARKER, val: hit);
+  return;
+}
+
+// ITU-T T.81 Fig. F.12 EXTEND(val, nbits): converts an unsigned `nbits`-bit
+// magnitude value into a signed coefficient difference (nbits in 1..15).
+export proc jpeg_extend(val: u32, nbits: u32) -> i64 {
+  lease half: u64 = 1;
+  lease sh: u64 = 0;
+  lease res: i64 = 0;
+
+  if nbits == 0 { return 0; }
+  if nbits > 15 { return 0; }
+
+  res = val;
+  sh = nbits - 1;
+  half <<= sh;
+
+  if val < half {
+    half <<= 1;
+    res -= half;
+    res += 1;
+  }
+
+  return res;
+}
+
+// Decodes one canonical Huffman symbol (0..255) from table `tbl_idx` (0..3 DC, 4..7 AC).
+// Returns 0..255 on success, or -1 on invalid code.
+export proc jpeg_huff_decode(src: slice<u8>, st: mut slice<u8>, tbl_idx: u32) -> i64 {
+  lease saved tbl_off: u64 = 0;
+  lease saved bit_buf: u64 = 0;
+  lease saved bit_cnt: u32 = 0;
+  lease code: i64 = 0;
+  lease slot_off: u64 = 0;
+  lease off_r: u64 = 0;
+  lease maxc: i64 = 0;
+  lease tmp: u64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  if tbl_idx >= 8 { return -1; }
+  tbl_off = tbl_idx;
+  tbl_off <<= 9;
+
+  bit_cnt = jpeg_rd32_le(s: st, off: JS_BIT_CNT);
+  if bit_cnt < 16 {
+    tmp = jpeg_rd32_le(s: st, off: JS_HIT_MARKER);
+    if tmp == 0 {
+      jpeg_refill_bits(src: src, st: st);
+    }
+  }
+
+  bit_buf = jpeg_rd64_le(s: st, off: JS_BIT_BUF);
+  bit_cnt = jpeg_rd32_le(s: st, off: JS_BIT_CNT);
+  code = 0;
+
+  for l_idx in 0..16 {
+    if bit_cnt > 0 {
+      tmp = bit_buf >> 63;
+      code <<= 1;
+      code |= tmp;
+      bit_buf <<= 1;
+      bit_cnt -= 1;
+    } else {
+      code <<= 1;
+    }
+
+    // slot_off = tbl_off + (l_idx + 1) * 4 (max 3584 + 64 = 3648)
+    slot_off = l_idx + 1;
+    slot_off <<= 2;
+    slot_off += tbl_off;
+    if slot_off <= 3648 {
+      off_r = slot_off + JS_HUFF;
+      off_r += HT_MAXCODE;
+      maxc = jpeg_rd32_s(s: st, off: off_r);
+      if code <= maxc {
+        jpeg_wr64_le(s: st, off: JS_BIT_BUF, val: bit_buf);
+        jpeg_wr32_le(s: st, off: JS_BIT_CNT, val: bit_cnt);
+
+        off_r = slot_off + JS_HUFF;
+        off_r += HT_MINCODE;
+        maxc = jpeg_rd32_s(s: st, off: off_r);
+        code -= maxc;
+        off_r = slot_off + JS_HUFF;
+        off_r += HT_VALPTR;
+        maxc = jpeg_rd32_s(s: st, off: off_r);
+        code += maxc;
+        if code < 0 { return -1; }
+        if code > 255 { return -1; }
+
+        tmp = code;
+        tmp += tbl_off;
+        if tmp <= 3839 {
+          off_r = tmp + JS_HUFF;
+          off_r += HT_HUFFVAL;
+          if off_r >= st.len { return -1; }
+          tmp = st[off_r];
+          return tmp;
+        } else {
+          return -1;
+        }
+      }
+    } else {
+      return -1;
+    }
+  }
+
+  jpeg_wr64_le(s: st, off: JS_BIT_BUF, val: bit_buf);
+  jpeg_wr32_le(s: st, off: JS_BIT_CNT, val: bit_cnt);
+  return -1;
+}
+
+// Reads `nbits` (1..15) bits from the entropy stream and returns EXTEND(bits, nbits).
+export proc jpeg_get_bits_extend(src: slice<u8>, st: mut slice<u8>, nbits: u32) -> i64 {
+  lease saved nb: u64 = nbits;
+  lease saved bit_buf: u64 = 0;
+  lease saved val: u64 = 0;
+  lease bit_cnt: u32 = 0;
+  lease sh: u64 = 0;
+  lease hit: u32 = 0;
+  lease res: i64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return 0; }
+  if nb == 0 { return 0; }
+  if nb > 15 { return 0; }
+
+  bit_cnt = jpeg_rd32_le(s: st, off: JS_BIT_CNT);
+  if bit_cnt < nb {
+    hit = jpeg_rd32_le(s: st, off: JS_HIT_MARKER);
+    if hit == 0 {
+      jpeg_refill_bits(src: src, st: st);
+    }
+  }
+
+  bit_buf = jpeg_rd64_le(s: st, off: JS_BIT_BUF);
+  bit_cnt = jpeg_rd32_le(s: st, off: JS_BIT_CNT);
+
+  sh = 64 - nb;
+  val = bit_buf >> sh;
+  bit_buf <<= nb;
+
+  if bit_cnt >= nb {
+    bit_cnt -= nb;
+  } else {
+    bit_cnt = 0;
+  }
+  jpeg_wr64_le(s: st, off: JS_BIT_BUF, val: bit_buf);
+  jpeg_wr32_le(s: st, off: JS_BIT_CNT, val: bit_cnt);
+
+  // ITU-T T.81 EXTEND(val, nb)
+  hit = val & 0xFFFF;
+  res = jpeg_extend(val: hit, nbits: nbits);
+  return res;
+}
+
+// ============================================================================
+// 4. Exact 12-bit Integer Loeffler/IJG 1D & 2D 8x8 IDCT
+// ============================================================================
+
+// Internal 1D 8-point IDCT operating directly inside `st` (`in_off`, `out_off` <= 1216).
+// Uses `st[JS_IDCT_X .. +31]` for temporaries -> ZERO stack frame!
+proc jpeg_idct_1d_state(st: mut slice<u8>, in_off: u64, out_off: u64, bias: i64, shift: u32) {
+  lease saved out_s: u64 = out_off;
+  lease saved sh_s: u64 = shift;
+  lease saved o0: i64 = 0;
+  lease saved o1: i64 = 0;
+  lease saved o2: i64 = 0;
+  lease saved o3: i64 = 0;
+  lease p1: i64 = 0;
+  lease p2: i64 = 0;
+  lease p3: i64 = 0;
+  lease off_t: u64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return; }
+  if in_off > 1216 { return; }
+  if out_s > 1216 { return; }
+  if sh_s > 31 { return; }
+
+  // --- Even part: s0, s2, s4, s6 ---
+  off_t = in_off + 8;
+  p2 = jpeg_rd32_s(s: st, off: off_t);
+  off_t = in_off + 24;
+  p3 = jpeg_rd32_s(s: st, off: off_t);
+  p1 = p2 + p3;
+  p1 *= IDCT_C1;
+  o2 = p3 * IDCT_C2;
+  o2 += p1; // t2
+  o3 = p2 * IDCT_C3;
+  o3 += p1; // t3
+
+  p2 = jpeg_rd32_s(s: st, off: in_off); // s0
+  off_t = in_off + 16;
+  p3 = jpeg_rd32_s(s: st, off: off_t);   // s4
+  o0 = p2 + p3;
+  o0 <<= 12; // even_t0 = (s0 + s4) << 12
+  o1 = p2 - p3;
+  o1 <<= 12; // even_t1 = (s0 - s4) << 12
+
+  // x0 = even_t0 + t3 + bias; x3 = even_t0 - t3 + bias
+  p1 = o0 + o3;
+  p1 += bias;
+  jpeg_wr32_s(s: st, off: JS_IDCT_X, val: p1);
+  p1 = o0 - o3;
+  p1 += bias;
+  jpeg_wr32_s(s: st, off: JS_IDCT_X + 12, val: p1);
+
+  // x1 = even_t1 + t2 + bias; x2 = even_t1 - t2 + bias
+  p1 = o1 + o2;
+  p1 += bias;
+  jpeg_wr32_s(s: st, off: JS_IDCT_X + 4, val: p1);
+  p1 = o1 - o2;
+  p1 += bias;
+  jpeg_wr32_s(s: st, off: JS_IDCT_X + 8, val: p1);
+
+  // --- Odd part: o0=s7, o1=s5, o2=s3, o3=s1 ---
+  off_t = in_off + 28;
+  o0 = jpeg_rd32_s(s: st, off: off_t);
+  off_t = in_off + 20;
+  o1 = jpeg_rd32_s(s: st, off: off_t);
+  off_t = in_off + 12;
+  o2 = jpeg_rd32_s(s: st, off: off_t);
+  off_t = in_off + 4;
+  o3 = jpeg_rd32_s(s: st, off: off_t);
+
+  p3 = o0 + o2; // p3 = o0 + o2
+  p1 = o1 + o3; // p4 = o1 + o3
+  jpeg_wr32_s(s: st, off: JS_IDCT_X + 16, val: p1); // save p4
+
+  p2 = p3 + p1;
+  p2 *= IDCT_C4; // p5 = (p3 + p4) * 4816
+  jpeg_wr32_s(s: st, off: JS_IDCT_X + 20, val: p2); // save p5
+
+  p1 = o0 + o3;
+  p1 *= IDCT_C9;
+  p1 += p2; // p1 = p5 + (o0 + o3) * -3685
+
+  p2 = o1 + o2;
+  p2 *= IDCT_C10;
+  p2 += jpeg_rd32_s(s: st, off: JS_IDCT_X + 20); // p2 = p5 + (o1 + o2) * -10497
+
+  p3 *= IDCT_C11; // p3 *= -8034
+
+  o0 *= IDCT_C5;
+  o1 *= IDCT_C6;
+  o2 *= IDCT_C7;
+  o3 *= IDCT_C8;
+
+  // Apply p1 to o0 and o3 first, freeing p1 to hold p4 * -1598
+  o0 += p1;
+  o0 += p3;
+  o3 += p1;
+
+  p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 16);
+  p1 *= IDCT_C12; // p4 *= -1598
+  o3 += p1;
+  o1 += p2;
+  o1 += p1;
+  o2 += p2;
+  o2 += p3;
+
+  // --- Combine even & odd parts and arithmetic right shift by `sh_s` ---
+  if sh_s == 10 {
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X);
+    p2 = p1 + o3;
+    p2 >>= 10;
+    jpeg_wr32_s(s: st, off: out_s, val: p2);
+    p1 -= o3;
+    p1 >>= 10;
+    off_t = out_s + 28;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 4);
+    p2 = p1 + o2;
+    p2 >>= 10;
+    off_t = out_s + 4;
+    jpeg_wr32_s(s: st, off: off_t, val: p2);
+    p1 -= o2;
+    p1 >>= 10;
+    off_t = out_s + 24;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 8);
+    p2 = p1 + o1;
+    p2 >>= 10;
+    off_t = out_s + 8;
+    jpeg_wr32_s(s: st, off: off_t, val: p2);
+    p1 -= o1;
+    p1 >>= 10;
+    off_t = out_s + 20;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 12);
+    p2 = p1 + o0;
+    p2 >>= 10;
+    off_t = out_s + 12;
+    jpeg_wr32_s(s: st, off: off_t, val: p2);
+    p1 -= o0;
+    p1 >>= 10;
+    off_t = out_s + 16;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+    return;
+  }
+
+  if sh_s == 17 {
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X);
+    p2 = p1 + o3;
+    p2 >>= 17;
+    jpeg_wr32_s(s: st, off: out_s, val: p2);
+    p1 -= o3;
+    p1 >>= 17;
+    off_t = out_s + 28;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 4);
+    p2 = p1 + o2;
+    p2 >>= 17;
+    off_t = out_s + 4;
+    jpeg_wr32_s(s: st, off: off_t, val: p2);
+    p1 -= o2;
+    p1 >>= 17;
+    off_t = out_s + 24;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 8);
+    p2 = p1 + o1;
+    p2 >>= 17;
+    off_t = out_s + 8;
+    jpeg_wr32_s(s: st, off: off_t, val: p2);
+    p1 -= o1;
+    p1 >>= 17;
+    off_t = out_s + 20;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+
+    p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 12);
+    p2 = p1 + o0;
+    p2 >>= 17;
+    off_t = out_s + 12;
+    jpeg_wr32_s(s: st, off: off_t, val: p2);
+    p1 -= o0;
+    p1 >>= 17;
+    off_t = out_s + 16;
+    jpeg_wr32_s(s: st, off: off_t, val: p1);
+    return;
+  }
+
+  // General shift fallback (shift in 0..31)
+  jpeg_wr32_s(s: st, off: JS_IDCT_X + 28, val: o0);
+
+  p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X);
+  o0 = p1 + o3;
+  o0 >>= sh_s;
+  jpeg_wr32_s(s: st, off: out_s, val: o0);
+  o0 = p1 - o3;
+  o0 >>= sh_s;
+  off_t = out_s + 28;
+  jpeg_wr32_s(s: st, off: off_t, val: o0);
+
+  p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 4);
+  o0 = p1 + o2;
+  o0 >>= sh_s;
+  off_t = out_s + 4;
+  jpeg_wr32_s(s: st, off: off_t, val: o0);
+  o0 = p1 - o2;
+  o0 >>= sh_s;
+  off_t = out_s + 24;
+  jpeg_wr32_s(s: st, off: off_t, val: o0);
+
+  p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 8);
+  o0 = p1 + o1;
+  o0 >>= sh_s;
+  off_t = out_s + 8;
+  jpeg_wr32_s(s: st, off: off_t, val: o0);
+  o0 = p1 - o1;
+  o0 >>= sh_s;
+  off_t = out_s + 20;
+  jpeg_wr32_s(s: st, off: off_t, val: o0);
+
+  o1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 28);
+  p1 = jpeg_rd32_s(s: st, off: JS_IDCT_X + 12);
+  o0 = p1 + o1;
+  o0 >>= sh_s;
+  off_t = out_s + 12;
+  jpeg_wr32_s(s: st, off: off_t, val: o0);
+  o0 = p1 - o1;
+  o0 >>= sh_s;
+  off_t = out_s + 16;
+  jpeg_wr32_s(s: st, off: off_t, val: o0);
+  return;
+}
+
+// Separable 2D 8x8 integer IDCT: transforms `st.block[0..63]` -> clamped uint8
+// inside `st.mcu_planes[plane_off + r * out_stride + c]` (`plane_off <= 640`, `out_stride <= 16`).
+proc jpeg_idct_8x8_to_plane(st: mut slice<u8>, plane_off: u64, out_stride: u64) {
+  lease saved plane_s: u64 = plane_off;
+  lease saved stride_s: u64 = out_stride;
+  lease off1: u64 = 0;
+  lease off2: u64 = 0;
+  lease off_w: u64 = 0;
+  lease val: i64 = 0;
+  lease b: u32 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return; }
+  if plane_s > 640 { return; }
+  if stride_s > 16 { return; }
+
+  // Pass 1: 8 rows (st.block -> st.idct_tmp, bias=512, shift=10)
+  for rc in 0..8 {
+    off1 = rc << 5;
+    off2 = off1 + JS_IDCT_TMP;
+    off1 += JS_BLOCK;
+    jpeg_idct_1d_state(
+      st: st,
+      in_off: off1,
+      out_off: off2,
+      bias: IDCT_ROW_BIAS,
+      shift: IDCT_ROW_SHIFT
+    );
+  }
+
+  // Pass 2: 8 columns (st.idct_tmp -> st.idct_in8 -> st.idct_out8 -> clamped u8 in st.mcu_planes)
+  for rc in 0..8 {
+    // Gather column `rc` into st.idct_in8[0..7]
+    for i in 0..8 {
+      val = 0;
+      off1 = i << 3;
+      off1 += rc;
+      off1 <<= 2;
+      if off1 <= 252 {
+        off_w = off1 + JS_IDCT_TMP;
+        val = jpeg_rd32_s(s: st, off: off_w);
+      }
+      off2 = i << 2;
+      if off2 <= 28 {
+        off_w = off2 + JS_IDCT_IN8;
+        jpeg_wr32_s(s: st, off: off_w, val: val);
+      }
+    }
+
+    jpeg_idct_1d_state(
+      st: st,
+      in_off: JS_IDCT_IN8,
+      out_off: JS_IDCT_OUT8,
+      bias: IDCT_COL_BIAS,
+      shift: IDCT_COL_SHIFT
+    );
+
+    // Clamp [0, 255] and scatter down column `rc`
+    off2 = plane_s + rc;
+    for i in 0..8 {
+      val = 0;
+      off1 = i << 2;
+      if off1 <= 28 {
+        off_w = off1 + JS_IDCT_OUT8;
+        val = jpeg_rd32_s(s: st, off: off_w);
+      }
+      if val < 0 { val = 0; }
+      if val > 255 { val = 255; }
+      b = val & 0xFF;
+      if off2 < 768 {
+        off_w = off2 + JS_MCU_PLANES;
+        if off_w < st.len {
+          st[off_w] = b;
+        }
+      }
+      off2 += stride_s;
+    }
+  }
+
+  return;
+}
+
+// Exported standalone 2D 8x8 integer IDCT: transforms 64 dequantized i32 coefficients
+// in `block[0..64]` into 64 clamped uint8 pixels (row-major, stride 8) in `out_pixels[0..64]`.
+// Returns 0 on success, -1 if any slice is too small.
+export proc jpeg_idct_8x8(
+  block: slice<i32>,
+  out_pixels: mut slice<u8>,
+  st: mut slice<u8>
+) -> i64 {
+  lease off: u64 = 0;
+  lease off_w: u64 = 0;
+  lease val: i64 = 0;
+  lease b: u32 = 0;
+
+  if block.len < 64 { return -1; }
+  if out_pixels.len < 64 { return -1; }
+  if st.len < JPEG_STATE_SIZE { return -1; }
+
+  // Copy 64 i32 coefficients into st.block
+  for i in 0..64 {
+    val = block[i];
+    off = i << 2;
+    if off <= 252 {
+      off_w = off + JS_BLOCK;
+      jpeg_wr32_s(s: st, off: off_w, val: val);
+    }
+  }
+
+  jpeg_idct_8x8_to_plane(st: st, plane_off: 0, out_stride: 8);
+
+  // Copy 64 clamped bytes from st.mcu_planes[0..63] into caller's out_pixels[0..63]
+  for i in 0..64 {
+    off_w = i + JS_MCU_PLANES;
+    if off_w < st.len {
+      b = st[off_w];
+      out_pixels[i] = b;
+    }
+  }
+
+  return 0;
+}
+
+// ============================================================================
+// 5. Block & MCU Entropy Decoding (DC/AC Huffman + Zigzag + Dequantization)
+// ============================================================================
+
+// Decodes one 8x8 DCT block for component `comp_idx` into `st.block[0..63]`
+// (dequantized and un-zigzagged to natural 8x8 order). Returns 0 or -1 on error.
+proc jpeg_decode_blk(src: slice<u8>, st: mut slice<u8>, comp_idx: u32) -> i64 {
+  lease saved comp_off: u64 = 0;
+  lease saved k: u64 = 1;
+  lease tbl: u64 = 0;
+  lease off_r: u64 = 0;
+  lease v32: u32 = 0;
+  lease sym: i64 = 0;
+  lease diff: i64 = 0;
+  lease dc_pred: i64 = 0;
+  lease qval: i64 = 0;
+  lease vzero: v256;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  if comp_idx >= 4 { return -1; }
+  comp_off = comp_idx;
+  comp_off <<= 4;
+
+  // Fast AVX2 zeroing of st.block (256 bytes = 8 x 32B)
+  vpxor vzero, vzero, vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 0], vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 32], vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 64], vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 96], vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 128], vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 160], vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 192], vzero;
+  vmovdqu [st.ptr + JS_BLOCK + 224], vzero;
+  vzeroupper;
+
+  // --- Decode DC coefficient ---
+  off_r = comp_off + JS_COMP;
+  off_r += COMP_DC_TBL;
+  if off_r >= st.len { return -1; }
+  tbl = st[off_r];
+  if tbl > 3 { return -1; }
+  v32 = tbl & 0xFFFFFFFF;
+  sym = jpeg_huff_decode(src: src, st: st, tbl_idx: v32);
+  if sym < 0 { return -1; }
+  if sym > 15 { return -1; }
+
+  diff = 0;
+  if sym != 0 {
+    v32 = sym & 0xFFFF;
+    diff = jpeg_get_bits_extend(src: src, st: st, nbits: v32);
+  }
+
+  if comp_off > 48 { return -1; }
+  off_r = comp_off + JS_COMP;
+  off_r += COMP_DC_PRED;
+  dc_pred = jpeg_rd32_s(s: st, off: off_r);
+  diff += dc_pred;
+  jpeg_wr32_s(s: st, off: off_r, val: diff);
+
+  off_r = comp_off + JS_COMP;
+  off_r += COMP_QT_ID;
+  if off_r >= st.len { return -1; }
+  tbl = st[off_r];
+  if tbl > 3 { return -1; }
+  tbl <<= 7; // qt_id * 128 bytes
+  off_r = tbl + JS_DQT;
+  qval = jpeg_rd16_le(s: st, off: off_r);
+  diff *= qval;
+  jpeg_wr32_s(s: st, off: JS_BLOCK, val: diff);
+
+  // --- Decode AC coefficients (k = 1..63) ---
+  k = 1;
+  while k < 64 {
+    if comp_off > 48 { return -1; }
+    off_r = comp_off + JS_COMP;
+    off_r += COMP_AC_TBL;
+    if off_r >= st.len { return -1; }
+    tbl = st[off_r];
+    if tbl > 3 { return -1; }
+    tbl += 4;
+    v32 = tbl & 0xFFFFFFFF;
+
+    sym = jpeg_huff_decode(src: src, st: st, tbl_idx: v32);
+    if sym < 0 { return -1; }
+
+    tbl = sym & 0x0F; // s_bits
+    sym >>= 4;        // r_run (0..15)
+
+    if tbl == 0 {
+      if sym == 15 {
+        k += 16;
+        continue;
+      }
+      // EOB -> done with block
+      break;
+    }
+
+    k += sym;
+    if k >= 64 { break; }
+
+    v32 = tbl & 0xFFFF;
+    diff = jpeg_get_bits_extend(src: src, st: st, nbits: v32);
+
+    if comp_off > 48 { return -1; }
+
+    // Dequantize with dqt[qt_id][k]: byte offset = (qt_id << 7) + (k << 1) <= 510
+    off_r = comp_off + JS_COMP;
+    off_r += COMP_QT_ID;
+    if off_r >= st.len { return -1; }
+    tbl = st[off_r];
+    if tbl > 3 { return -1; }
+    tbl <<= 6;
+    tbl += k;
+    tbl <<= 1;
+    if tbl > 510 { return -1; }
+    off_r = tbl + JS_DQT;
+    qval = jpeg_rd16_le(s: st, off: off_r);
+    diff *= qval;
+
+    tbl = jpeg_zigzag[k];
+    if tbl < 64 {
+      tbl <<= 2;
+      off_r = tbl + JS_BLOCK;
+      jpeg_wr32_s(s: st, off: off_r, val: diff);
+    }
+    k += 1;
+  }
+
+  return 0;
+}
+
+// Decodes all 1..4 8x8 blocks (h_samp in 1..2, v_samp in 1..2) for one component `comp_idx`
+// and runs 2D IDCT into `st.mcu_planes`. Straight-line DAG: zero loops, zero stack frame!
+proc jpeg_decode_comp_blocks(src: slice<u8>, st: mut slice<u8>, comp_idx: u32) -> i64 {
+  lease saved c_idx: u64 = comp_idx;
+  lease saved hv_pack: u64 = 0;
+  lease t0: u64 = 0;
+  lease t1: u64 = 0;
+  lease off_r: u64 = 0;
+  lease c32: u32 = comp_idx;
+  lease res: i64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  if comp_idx >= 3 { return -1; }
+
+  // Read h_samp (1..2) and v_samp (1..2) and pack: hv_pack = (v_samp << 8) | h_samp
+  t0 = c_idx << 4;
+  if t0 > 48 { return -1; }
+  off_r = t0 + JS_COMP;
+  off_r += COMP_V_SAMP;
+  if off_r >= st.len { return -1; }
+  t1 = st[off_r];
+  off_r = t0 + JS_COMP;
+  off_r += COMP_H_SAMP;
+  if off_r >= st.len { return -1; }
+  t0 = st[off_r];
+  if t0 < 1 { return -1; }
+  if t0 > 2 { return -1; }
+  if t1 < 1 { return -1; }
+  if t1 > 2 { return -1; }
+  hv_pack = t1 << 8;
+  hv_pack |= t0;
+
+  // Block (bv=0, bh=0): always present at plane_off = c_idx * 256, stride = h_samp * 8
+  res = jpeg_decode_blk(src: src, st: st, comp_idx: c32);
+  if res < 0 { return -1; }
+  t0 = hv_pack & 0xFF;
+  t0 <<= 3; // stride (8 or 16)
+  t1 = c_idx << 8; // comp_idx * 256
+  jpeg_idct_8x8_to_plane(st: st, plane_off: t1, out_stride: t0);
+
+  // Block (bv=0, bh=1): present when h_samp == 2 (plane_off = c_idx * 256 + 8, stride = 16)
+  t0 = hv_pack & 0xFF;
+  if t0 == 2 {
+    res = jpeg_decode_blk(src: src, st: st, comp_idx: c32);
+    if res < 0 { return -1; }
+    t1 = c_idx << 8;
+    t1 += 8;
+    jpeg_idct_8x8_to_plane(st: st, plane_off: t1, out_stride: 16);
+  }
+
+  // Row bv=1: present when v_samp == 2
+  t0 = hv_pack >> 8;
+  if t0 == 2 {
+    // Block (bv=1, bh=0): plane_off = c_idx * 256 + 8 * stride
+    res = jpeg_decode_blk(src: src, st: st, comp_idx: c32);
+    if res < 0 { return -1; }
+    t0 = hv_pack & 0xFF;
+    t0 <<= 3; // stride (8 or 16)
+    t1 = t0 << 3; // 8 * stride (64 or 128)
+    off_r = c_idx << 8;
+    t1 += off_r;
+    jpeg_idct_8x8_to_plane(st: st, plane_off: t1, out_stride: t0);
+
+    // Block (bv=1, bh=1): present when h_samp == 2 (plane_off = c_idx * 256 + 136, stride = 16)
+    t0 = hv_pack & 0xFF;
+    if t0 == 2 {
+      res = jpeg_decode_blk(src: src, st: st, comp_idx: c32);
+      if res < 0 { return -1; }
+      t1 = c_idx << 8;
+      t1 += 136;
+      jpeg_idct_8x8_to_plane(st: st, plane_off: t1, out_stride: 16);
+    }
+  }
+
+  return 0;
+}
+
+// Decodes all component blocks for one MCU in SOS scan order (single flat loop, zero stack frame!).
+proc jpeg_decode_mcu(src: slice<u8>, st: mut slice<u8>) -> i64 {
+  lease saved ncomp: u64 = 0;
+  lease t0: u32 = 0;
+  lease t1: u64 = 0;
+  lease off_r: u64 = 0;
+  lease res: i64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+  ncomp = jpeg_rd32_le(s: st, off: JS_NCOMP);
+  if ncomp > 3 { return -1; }
+
+  for s_idx in 0..ncomp {
+    t1 = s_idx << 2;
+    if t1 <= 12 {
+      off_r = t1 + JS_SCAN_ORDER;
+      t0 = jpeg_rd32_le(s: st, off: off_r);
+    } else {
+      return -1;
+    }
+    res = jpeg_decode_comp_blocks(src: src, st: st, comp_idx: t0);
+    if res < 0 { return -1; }
+  }
+
+  return 0;
+}
+
+// ============================================================================
+// 6. YCbCr -> RGBA8888 MCU Blitter (AVX2 8-pixel/32B Fast Path + Scalar Tail)
+// ============================================================================
+
+// Converts decoded `st.mcu_planes` for the MCU at `(px0, py0)` into RGBA8888 pixels
+// inside `dst`. Handles grayscale (1-comp), 4:4:4, 4:2:2, 4:4:0, and 4:2:0 with an
+// AVX2 8-pixel/32B SIMD fast path and exact bit-identical scalar tail.
+// Returns 0 on success, -1 if parameters or `dst` are out of bounds.
+export proc jpeg_ycbcr_mcu_to_rgba(
+  st: slice<u8>,
+  dst: mut slice<u8>,
+  px0: u64,
+  py0: u64
+) -> i64 {
+  lease saved dy: u64 = 0;
+  lease saved dx: u64 = 0;
+  lease saved y_row: u64 = 0;
+  lease saved cb_row: u64 = 0;
+  lease saved cr_row: u64 = 0;
+  lease saved dst_off: u64 = 0;
+
+  lease t0: u64 = 0;
+  lease t1: u64 = 0;
+  lease sv: i64 = 0;
+  lease st1: i64 = 0;
+  lease b0: u32 = 0;
+  lease b1: u32 = 0;
+  lease b2: u32 = 0;
+  lease cptr = &jpeg_avx_consts;
+
+  // 15 YMM registers (all 8-wide 32-bit lanes; zero memory reloads inside pixel loop!)
+  lease vy: v256;
+  lease vcb: v256;
+  lease vcr: v256;
+  lease vr: v256;
+  lease vg: v256;
+  lease vb: v256;
+  lease vtmp: v256;
+  lease vzero: v256;
+  lease v128: v256;
+  lease v255: v256;
+  lease valpha: v256;
+  lease v359: v256;
+  lease v88: v256;
+  lease v183: v256;
+  lease v454: v256;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+
+  // Read & validate frame + component metadata BEFORE activating YMM state (`E0324` clean!)
+  t0 = jpeg_rd32_le(s: st, off: JS_WIDTH);
+  t1 = jpeg_rd32_le(s: st, off: JS_HEIGHT);
+  if t0 == 0 { return -1; }
+  if t0 > JPEG_MAX_DIM { return -1; }
+  if t1 == 0 { return -1; }
+  if t1 > JPEG_MAX_DIM { return -1; }
+  if px0 >= t0 { return -1; }
+  if py0 >= t1 { return -1; }
+
+  slot f_width: u64 = t0;
+  slot f_height: u64 = t1;
+
+  // Clipped width for this MCU: min(mcu_w, width - px0)
+  t0 -= px0;
+  t1 = jpeg_rd32_le(s: st, off: JS_MCU_W);
+  if t1 > 16 { return -1; }
+  if t0 > t1 { t0 = t1; }
+  slot row_w: u64 = t0;
+
+  t0 = jpeg_rd32_le(s: st, off: JS_MCU_H);
+  if t0 > 16 { return -1; }
+  slot f_mcu_h: u64 = t0;
+
+  t0 = jpeg_rd32_le(s: st, off: JS_NCOMP);
+  slot f_ncomp: u64 = t0;
+
+  t0 = jpeg_rd32_le(s: st, off: JS_COMP + COMP_STRIDE);
+  if t0 > 16 { return -1; }
+  slot c0_stride: u64 = t0;
+
+  t0 = jpeg_rd32_le(s: st, off: JS_COMP + 16 + COMP_STRIDE);
+  if t0 > 16 { return -1; }
+  slot c1_stride: u64 = t0;
+
+  t0 = jpeg_rd32_le(s: st, off: JS_COMP + 32 + COMP_STRIDE);
+  if t0 > 16 { return -1; }
+  slot c2_stride: u64 = t0;
+
+  t0 = st[JS_COMP + COMP_H_SHIFT];
+  slot c0_hs: u64 = t0;
+  t0 = st[JS_COMP + COMP_V_SHIFT];
+  slot c0_vs: u64 = t0;
+  t0 = st[JS_COMP + 16 + COMP_H_SHIFT];
+  slot c1_hs: u64 = t0;
+  t0 = st[JS_COMP + 16 + COMP_V_SHIFT];
+  slot c1_vs: u64 = t0;
+  t0 = st[JS_COMP + 32 + COMP_H_SHIFT];
+  slot c2_hs: u64 = t0;
+  t0 = st[JS_COMP + 32 + COMP_V_SHIFT];
+  slot c2_vs: u64 = t0;
+
+  slot s_y: i64 = 0;
+  slot s_cb: i64 = 0;
+  slot s_cr: i64 = 0;
+
+  // Preload AVX2 constants once per MCU
+  vpxor vzero, vzero, vzero;
+  cptr = &jpeg_avx_consts;
+  vmovdqa v128, [cptr + 0];
+  vmovdqa v255, [cptr + 32];
+  vmovdqa valpha, [cptr + 64];
+  vmovdqa v359, [cptr + 96];
+  vmovdqa v88, [cptr + 128];
+  vmovdqa v183, [cptr + 160];
+  vmovdqa v454, [cptr + 192];
+
+  dy = 0;
+  loop {
+    t0 = f_mcu_h;
+    if dy >= t0 { break; }
+
+    t1 = py0 + dy;
+    t0 = f_height;
+    if t1 >= t0 { break; }
+
+    // dst_off = ((py0 + dy) * width + px0) * 4
+    t0 = f_width;
+    t1 *= t0;
+    t1 += px0;
+    t1 <<= 2;
+    dst_off = t1;
+
+    t0 = f_ncomp;
+    if t0 == 1 {
+      // --- Grayscale 1-component row ---
+      t1 = c0_stride;
+      y_row = dy * t1;
+      if y_row > 240 {
+        vzeroupper;
+        return -1;
+      }
+
+      dx = 0;
+      // AVX2 fast path: 8 grayscale pixels -> 32B RGBA8888 per iteration
+      loop {
+        t0 = row_w;
+        if dx >= t0 { break; }
+        t0 -= dx;
+        if t0 < 8 { break; }
+
+        t0 = y_row + dx;
+        if t0 > 248 {
+          vzeroupper;
+          return -1;
+        }
+        vpmovzxbd vy, qword [st.ptr + t0 + JS_MCU_PLANES];
+        vmovdqa vr, vy;
+        vpslld vg, vy, 8;
+        vpslld vb, vy, 16;
+        vpor vr, vr, vg;
+        vpor vr, vr, vb;
+        vpor vr, vr, valpha;
+
+        if dst_off < dst.len {
+          t0 = dst.len - dst_off;
+          if t0 >= 32 {
+            vmovdqu [dst.ptr + dst_off], vr;
+          } else {
+            vzeroupper;
+            return -1;
+          }
+        } else {
+          vzeroupper;
+          return -1;
+        }
+
+        dx += 8;
+        dst_off += 32;
+      }
+
+      // Scalar tail for remaining 0..7 grayscale pixels
+      loop {
+        t0 = row_w;
+        if dx >= t0 { break; }
+        t0 = y_row + dx;
+        if t0 >= 256 {
+          vzeroupper;
+          return -1;
+        }
+        t0 += JS_MCU_PLANES;
+        b0 = st[t0];
+
+        if dst_off < dst.len {
+          t1 = dst.len - dst_off;
+          if t1 >= 4 {
+            dst[dst_off] = b0;
+            dst_off += 1;
+            dst[dst_off] = b0;
+            dst_off += 1;
+            dst[dst_off] = b0;
+            dst_off += 1;
+            dst[dst_off] = 255;
+            dst_off += 1;
+          } else {
+            vzeroupper;
+            return -1;
+          }
+        } else {
+          vzeroupper;
+          return -1;
+        }
+
+        dx += 1;
+      }
+    } else {
+      // --- 3-component YCbCr row ---
+      t0 = c0_vs;
+      y_row = dy;
+      if t0 != 0 { y_row >>= 1; }
+      t1 = c0_stride;
+      y_row *= t1;
+      if y_row > 240 {
+        vzeroupper;
+        return -1;
+      }
+
+      t0 = c1_vs;
+      cb_row = dy;
+      if t0 != 0 { cb_row >>= 1; }
+      t1 = c1_stride;
+      cb_row *= t1;
+      if cb_row > 240 {
+        vzeroupper;
+        return -1;
+      }
+
+      t0 = c2_vs;
+      cr_row = dy;
+      if t0 != 0 { cr_row >>= 1; }
+      t1 = c2_stride;
+      cr_row *= t1;
+      if cr_row > 240 {
+        vzeroupper;
+        return -1;
+      }
+
+      dx = 0;
+
+      // Check if Y has h_shift == 0 and Cb/Cr share h_shift (4:4:4, 4:4:0, 4:2:2, 4:2:0)
+      t0 = c0_hs;
+      if t0 == 0 {
+        t0 = c1_hs;
+        t1 = c2_hs;
+        if t0 == 0 {
+          if t1 == 0 {
+            // AVX2 4:4:4 / 4:4:0 fast path: 8 pixels -> 32B RGBA8888 per step
+            loop {
+              t0 = row_w;
+              if dx >= t0 { break; }
+              t0 -= dx;
+              if t0 < 8 { break; }
+
+              t0 = y_row + dx;
+              if t0 > 248 {
+                vzeroupper;
+                return -1;
+              }
+              vpmovzxbd vy, qword [st.ptr + t0 + JS_MCU_PLANES];
+
+              t0 = cb_row + dx;
+              if t0 > 248 {
+                vzeroupper;
+                return -1;
+              }
+              vpmovzxbd vcb, qword [st.ptr + t0 + JS_MCU_PLANES + 256];
+
+              t0 = cr_row + dx;
+              if t0 > 248 {
+                vzeroupper;
+                return -1;
+              }
+              vpmovzxbd vcr, qword [st.ptr + t0 + JS_MCU_PLANES + 512];
+
+              <Avx2Ycbcr8ToRgba vy={vy} vcb={vcb} vcr={vcr} vr={vr} vg={vg} vb={vb} vtmp={vtmp} vzero={vzero} v128={v128} v255={v255} valpha={valpha} v359={v359} v88={v88} v183={v183} v454={v454} />
+
+              if dst_off < dst.len {
+                t0 = dst.len - dst_off;
+                if t0 >= 32 {
+                  vmovdqu [dst.ptr + dst_off], vr;
+                } else {
+                  vzeroupper;
+                  return -1;
+                }
+              } else {
+                vzeroupper;
+                return -1;
+              }
+
+              dx += 8;
+              dst_off += 32;
+            }
+          }
+        } else if t0 == 1 {
+          if t1 == 1 {
+            // AVX2 4:2:0 / 4:2:2 fast path: 8 Y + 4 duplicated Cb/Cr -> 32B RGBA8888
+            loop {
+              t0 = row_w;
+              if dx >= t0 { break; }
+              t0 -= dx;
+              if t0 < 8 { break; }
+
+              t0 = y_row + dx;
+              if t0 > 248 {
+                vzeroupper;
+                return -1;
+              }
+              vpmovzxbd vy, qword [st.ptr + t0 + JS_MCU_PLANES];
+
+              t1 = dx >> 1;
+              t0 = cb_row + t1;
+              if t0 > 252 {
+                vzeroupper;
+                return -1;
+              }
+              vmovd xmm(vcb), dword [st.ptr + t0 + JS_MCU_PLANES + 256];
+              vpunpcklbw xmm(vcb), xmm(vcb), xmm(vcb);
+              vpmovzxbd vcb, xmm(vcb);
+
+              t0 = cr_row + t1;
+              if t0 > 252 {
+                vzeroupper;
+                return -1;
+              }
+              vmovd xmm(vcr), dword [st.ptr + t0 + JS_MCU_PLANES + 512];
+              vpunpcklbw xmm(vcr), xmm(vcr), xmm(vcr);
+              vpmovzxbd vcr, xmm(vcr);
+
+              <Avx2Ycbcr8ToRgba vy={vy} vcb={vcb} vcr={vcr} vr={vr} vg={vg} vb={vb} vtmp={vtmp} vzero={vzero} v128={v128} v255={v255} valpha={valpha} v359={v359} v88={v88} v183={v183} v454={v454} />
+
+              if dst_off < dst.len {
+                t0 = dst.len - dst_off;
+                if t0 >= 32 {
+                  vmovdqu [dst.ptr + dst_off], vr;
+                } else {
+                  vzeroupper;
+                  return -1;
+                }
+              } else {
+                vzeroupper;
+                return -1;
+              }
+
+              dx += 8;
+              dst_off += 32;
+            }
+          }
+        }
+      }
+
+      // Exact scalar tail (handles right-edge partial MCUs and any general h_shift)
+      loop {
+        t0 = row_w;
+        if dx >= t0 { break; }
+
+        t1 = c0_hs;
+        t0 = dx;
+        if t1 != 0 { t0 >>= 1; }
+        t0 += y_row;
+        if t0 >= 256 {
+          vzeroupper;
+          return -1;
+        }
+        t0 += JS_MCU_PLANES;
+        sv = st[t0];
+        s_y = sv;
+
+        t1 = c1_hs;
+        t0 = dx;
+        if t1 != 0 { t0 >>= 1; }
+        t0 += cb_row;
+        if t0 >= 256 {
+          vzeroupper;
+          return -1;
+        }
+        t0 += JS_MCU_PLANES + 256;
+        sv = st[t0];
+        sv -= 128;
+        s_cb = sv;
+
+        t1 = c2_hs;
+        t0 = dx;
+        if t1 != 0 { t0 >>= 1; }
+        t0 += cr_row;
+        if t0 >= 256 {
+          vzeroupper;
+          return -1;
+        }
+        t0 += JS_MCU_PLANES + 512;
+        sv = st[t0];
+        sv -= 128;
+        s_cr = sv;
+
+        // R = clamp(Y + ((359 * cr + 128) >> 8), 0, 255)
+        sv *= 359;
+        sv += 128;
+        sv >>= 8;
+        st1 = s_y;
+        sv += st1;
+        if sv < 0 { sv = 0; }
+        if sv > 255 { sv = 255; }
+        b0 = sv & 0xFF;
+
+        // G = clamp(Y - ((88 * cb + 183 * cr + 128) >> 8), 0, 255)
+        sv = s_cb;
+        sv *= 88;
+        st1 = s_cr;
+        st1 *= 183;
+        sv += st1;
+        sv += 128;
+        sv >>= 8;
+        st1 = s_y;
+        st1 -= sv;
+        if st1 < 0 { st1 = 0; }
+        if st1 > 255 { st1 = 255; }
+        b1 = st1 & 0xFF;
+
+        // B = clamp(Y + ((454 * cb + 128) >> 8), 0, 255)
+        sv = s_cb;
+        sv *= 454;
+        sv += 128;
+        sv >>= 8;
+        st1 = s_y;
+        sv += st1;
+        if sv < 0 { sv = 0; }
+        if sv > 255 { sv = 255; }
+        b2 = sv & 0xFF;
+
+        if dst_off < dst.len {
+          t1 = dst.len - dst_off;
+          if t1 >= 4 {
+            dst[dst_off] = b0;
+            dst_off += 1;
+            dst[dst_off] = b1;
+            dst_off += 1;
+            dst[dst_off] = b2;
+            dst_off += 1;
+            dst[dst_off] = 255;
+            dst_off += 1;
+          } else {
+            vzeroupper;
+            return -1;
+          }
+        } else {
+          vzeroupper;
+          return -1;
+        }
+
+        dx += 1;
+      }
+    }
+
+    dy += 1;
+  }
+
+  vzeroupper;
+  return 0;
+}
+
+// ============================================================================
+// 7. DRI Restart Marker Synchronization
+// ============================================================================
+
+// Resets DC predictors and bit buffer, then scans forward to consume the next
+// RST0..RST7 marker (returns 0), or EOI 0xFFD9 (returns 1).
+proc jpeg_consume_rst(src: slice<u8>, st: mut slice<u8>) -> i64 {
+  lease pos: u64 = 0;
+  lease b: u64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return 0; }
+  jpeg_wr32_le(s: st, off: JS_COMP + COMP_DC_PRED, val: 0);
+  jpeg_wr32_le(s: st, off: JS_COMP + 16 + COMP_DC_PRED, val: 0);
+  jpeg_wr32_le(s: st, off: JS_COMP + 32 + COMP_DC_PRED, val: 0);
+  jpeg_wr64_le(s: st, off: JS_BIT_BUF, val: 0);
+  jpeg_wr32_le(s: st, off: JS_BIT_CNT, val: 0);
+  jpeg_wr32_le(s: st, off: JS_HIT_MARKER, val: 0);
+
+  pos = jpeg_rd64_le(s: st, off: JS_SRC_POS);
+  while pos < src.len {
+    b = src[pos];
+    pos += 1;
+    if b != 0xFF { continue; }
+
+    loop {
+      if pos >= src.len {
+        jpeg_wr64_le(s: st, off: JS_SRC_POS, val: pos);
+        return 0;
+      }
+      b = src[pos];
+      pos += 1;
+      if b != 0xFF { break; }
+    }
+
+    if b >= 0xD0 {
+      if b <= 0xD7 {
+        jpeg_wr64_le(s: st, off: JS_SRC_POS, val: pos);
+        return 0;
+      }
+    }
+    if b == 0xD9 {
+      jpeg_wr64_le(s: st, off: JS_SRC_POS, val: pos);
+      return 1;
+    }
+  }
+
+  jpeg_wr64_le(s: st, off: JS_SRC_POS, val: pos);
+  return 0;
+}
+
+// ============================================================================
+// 8. Top-Level Baseline JPEG Decoder (`jpeg_decode`)
+// ============================================================================
+
+// Decodes a complete baseline JPEG image from `src` into caller-provided RGBA8888
+// pixel slice `dst` (at least `width * height * 4` bytes), using pure-data 6176-byte
+// scratch slice `st`. Callers can inspect decoded dimensions via `jpeg_state_get_header`.
+// Returns 0 on success, -1 on malformed/unsupported JPEG, -2 if `dst` is too small.
+export proc jpeg_decode(
+  src: slice<u8>,
+  dst: mut slice<u8>,
+  st: mut slice<u8>
+) -> i64 {
+  lease tmp1: u64 = 0;
+  lease tmp2: u64 = 0;
+  lease px0: u64 = 0;
+  lease py0: u64 = 0;
+  lease v32: u32 = 0;
+  lease res: i64 = 0;
+
+  if st.len < JPEG_STATE_SIZE { return -1; }
+
+  // Step 1: Parse SOI/DQT/DHT/SOF0/DRI/SOS headers into `st`
+  res = jpeg_parse_headers_state(src: src, st: st);
+  if res < 0 { return -1; }
+
+  // Step 2: Validate RGBA8888 output buffer capacity (`width * height * 4`)
+  tmp1 = jpeg_rd32_le(s: st, off: JS_WIDTH);
+  tmp2 = jpeg_rd32_le(s: st, off: JS_HEIGHT);
+  tmp1 *= tmp2;
+  tmp1 <<= 2;
+  if dst.len < tmp1 { return -2; }
+
+  // Initialize raster MCU iterator inside pure-data `JpegState`
+  jpeg_wr32_le(s: st, off: JS_CUR_MCU_X, val: 0);
+  jpeg_wr32_le(s: st, off: JS_CUR_MCU_Y, val: 0);
+  jpeg_wr32_le(s: st, off: JS_CUR_MCU_DONE, val: 0);
+  jpeg_wr32_le(s: st, off: JS_CUR_MCU_IN_RST, val: 0);
+
+  // Step 3: Decode every MCU in raster order with DRI restart handling
+  loop {
+    tmp1 = jpeg_rd32_le(s: st, off: JS_CUR_MCU_Y);
+    tmp2 = jpeg_rd32_le(s: st, off: JS_MCU_ROWS);
+    if tmp1 >= tmp2 { break; }
+
+    res = jpeg_decode_mcu(src: src, st: st);
+    if res < 0 { return -1; }
+
+    // Emit MCU pixels into RGBA8888 output slice at (mcu_x * mcu_w, mcu_y * mcu_h)
+    px0 = jpeg_rd32_le(s: st, off: JS_CUR_MCU_X);
+    tmp1 = jpeg_rd32_le(s: st, off: JS_MCU_W);
+    px0 *= tmp1;
+    py0 = jpeg_rd32_le(s: st, off: JS_CUR_MCU_Y);
+    tmp1 = jpeg_rd32_le(s: st, off: JS_MCU_H);
+    py0 *= tmp1;
+
+    res = jpeg_ycbcr_mcu_to_rgba(st: st, dst: dst, px0: px0, py0: py0);
+    if res < 0 { return -1; }
+
+    // Advance raster coordinates: mcu_x += 1; if mcu_x >= mcu_cols { mcu_x = 0; mcu_y += 1; }
+    tmp2 = jpeg_rd32_le(s: st, off: JS_CUR_MCU_X);
+    tmp2 += 1;
+    tmp1 = jpeg_rd32_le(s: st, off: JS_MCU_COLS);
+    if tmp2 >= tmp1 {
+      jpeg_wr32_le(s: st, off: JS_CUR_MCU_X, val: 0);
+      tmp2 = jpeg_rd32_le(s: st, off: JS_CUR_MCU_Y);
+      tmp2 += 1;
+      v32 = tmp2 & 0xFFFFFFFF;
+      jpeg_wr32_le(s: st, off: JS_CUR_MCU_Y, val: v32);
+    } else {
+      v32 = tmp2 & 0xFFFFFFFF;
+      jpeg_wr32_le(s: st, off: JS_CUR_MCU_X, val: v32);
+    }
+
+    // DRI restart interval handling
+    tmp2 = jpeg_rd32_le(s: st, off: JS_CUR_MCU_DONE);
+    tmp2 += 1;
+    v32 = tmp2 & 0xFFFFFFFF;
+    jpeg_wr32_le(s: st, off: JS_CUR_MCU_DONE, val: v32);
+
+    tmp1 = jpeg_rd32_le(s: st, off: JS_DRI);
+    if tmp1 != 0 {
+      tmp1 = jpeg_rd32_le(s: st, off: JS_TOTAL_MCUS);
+      if tmp2 < tmp1 {
+        tmp1 = jpeg_rd32_le(s: st, off: JS_DRI);
+        tmp2 = jpeg_rd32_le(s: st, off: JS_CUR_MCU_IN_RST);
+        tmp2 += 1;
+        if tmp2 >= tmp1 {
+          jpeg_wr32_le(s: st, off: JS_CUR_MCU_IN_RST, val: 0);
+          res = jpeg_consume_rst(src: src, st: st);
+          if res != 0 {
+            // Early EOI marker encountered cleanly
+            return 0;
+          }
+        } else {
+          v32 = tmp2 & 0xFFFFFFFF;
+          jpeg_wr32_le(s: st, off: JS_CUR_MCU_IN_RST, val: v32);
+        }
+      }
+    }
+  }
+
+  return 0;
+}

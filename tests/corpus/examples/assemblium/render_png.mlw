@@ -1,0 +1,370 @@
+// examples/assemblium/render_png.mlw
+// Verified x86-64 PNG core routines ported from abedelez/assemblium/src/render/png.asm
+// (RFC 2083 signature check, IHDR header parser, Paeth predictor, Sub/Up/Average/Paeth
+// scanline unfilters, AVX2 Up filter, and comptime bit-reversed Fixed-Huffman literal LUT).
+
+target x86_64(+avx2);
+
+import target "../../std/std";
+
+const PNG_SIG_LEN = 8;
+const PNG_IHDR_MIN_LEN = 33;
+const PNG_IHDR_DATA_LEN = 13;
+const PNG_IHDR_TAG_BE = 0x49484452;
+const PNG_MAX_DIM = 4096;
+
+const PNG_CT_GRAY = 0;
+const PNG_CT_RGB = 2;
+const PNG_CT_INDEXED = 3;
+const PNG_CT_GRAY_ALPHA = 4;
+const PNG_CT_RGBA = 6;
+
+// Decoded PNG IHDR metadata (12 bytes, 4-byte aligned, zero padding).
+layout PngHeader {
+  width:      u32,
+  height:     u32,
+  bit_depth:  u8,
+  color_type: u8,
+  interlace:  u8,
+  bpp:        u8,
+}
+
+law png_header_abi {
+  sizeof(PngHeader) == 12
+    && alignof(PngHeader) == 4
+    && offsetof(PngHeader, width) == 0
+    && offsetof(PngHeader, height) == 4
+    && offsetof(PngHeader, bit_depth) == 8
+    && offsetof(PngHeader, color_type) == 9
+    && offsetof(PngHeader, interlace) == 10
+    && offsetof(PngHeader, bpp) == 11
+}
+
+law png_ihdr_framing {
+  PNG_SIG_LEN == 8
+    && PNG_IHDR_DATA_LEN == 13
+    && PNG_IHDR_TAG_BE == (('I' << 24) | ('H' << 16) | ('D' << 8) | 'R')
+    && PNG_SIG_LEN + 4 + 4 + PNG_IHDR_DATA_LEN + 4 == PNG_IHDR_MIN_LEN
+    && PNG_MAX_DIM == 4096
+}
+
+// 8-byte PNG file signature (RFC 2083 Section 3.1).
+rodata png_sig align(8) {
+  emit u8(0x89);
+  emit u8(0x50);
+  emit u8(0x4E);
+  emit u8(0x47);
+  emit u8(0x0D);
+  emit u8(0x0A);
+  emit u8(0x1A);
+  emit u8(0x0A);
+}
+
+// Comptime-generated 256-entry bit-reversed Fixed-Huffman literal table (RFC 1951 Section 3.2.6).
+// Replaces `_png_enc_init_tables` runtime .bss initialization in png.asm:
+//   0..143:   8-bit codes 0x30..0xBF, bit-reversed over 8 bits
+//   144..255: 9-bit codes 0x190..0x1FF, bit-reversed over 9 bits
+rodata png_lit_rev_lut align(16) {
+  comptime for i in range(0, 256) {
+    comptime if i < 144 {
+      emit u16(
+        (((i + 0x30) & 1) << 7)
+        | ((((i + 0x30) >> 1) & 1) << 6)
+        | ((((i + 0x30) >> 2) & 1) << 5)
+        | ((((i + 0x30) >> 3) & 1) << 4)
+        | ((((i + 0x30) >> 4) & 1) << 3)
+        | ((((i + 0x30) >> 5) & 1) << 2)
+        | ((((i + 0x30) >> 6) & 1) << 1)
+        | (((i + 0x30) >> 7) & 1)
+      );
+    } else {
+      emit u16(
+        (((i + 0x100) & 1) << 8)
+        | ((((i + 0x100) >> 1) & 1) << 7)
+        | ((((i + 0x100) >> 2) & 1) << 6)
+        | ((((i + 0x100) >> 3) & 1) << 5)
+        | ((((i + 0x100) >> 4) & 1) << 4)
+        | ((((i + 0x100) >> 5) & 1) << 3)
+        | ((((i + 0x100) >> 6) & 1) << 2)
+        | ((((i + 0x100) >> 7) & 1) << 1)
+        | (((i + 0x100) >> 8) & 1)
+      );
+    }
+  }
+}
+
+// Validate 8-byte PNG signature against `rodata png_sig`. Returns 1 if valid, 0 otherwise.
+export proc png_check_sig(src: slice<u8>) -> u64 {
+  if src.len < PNG_SIG_LEN {
+    return 0;
+  }
+  for i in 0..PNG_SIG_LEN {
+    lease a: u32 = src[i];
+    lease b: u32 = png_sig[i];
+    if a != b {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+// Look up the bit-reversed Fixed-Huffman literal code for byte `sym` (0..255)
+// from the comptime-generated `png_lit_rev_lut` table (returns 0 if sym >= 256).
+export proc png_lit_rev_code(sym: u64) -> u64 {
+  if sym >= 256 {
+    return 0;
+  }
+  lease code: u64 = png_lit_rev_lut[sym];
+  return code;
+}
+
+// Portable bounds-checked big-endian u32 read (inlined at compile time, 0 traps!).
+inline proc png_load_be32(src: slice<u8>, off: u64) -> u32 {
+  lease b0: u32 = src[off];
+  lease b1: u32 = src[off + 1];
+  lease b2: u32 = src[off + 2];
+  lease b3: u32 = src[off + 3];
+  return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+// Validate PNG signature + IHDR first chunk (exact length 13, type "IHDR"), decode header fields,
+// validate dimensions/color_type/bit_depth/compression/filter/interlace, and compute filter bpp.
+// Returns 0 on success, -1 on error.
+export proc png_parse_ihdr(src: slice<u8>, out: mut ptr<PngHeader>) -> i64 {
+  lease saved hdr: mut ptr<PngHeader> = out;
+  lease sig_ok: u64 = 0;
+  lease tmp: u32 = 0;
+  lease acc: u32 = 0;
+  lease bd: u8 = 0;
+  lease ct: u8 = 0;
+  lease bpp: u8 = 0;
+
+  if src.len < PNG_IHDR_MIN_LEN {
+    return -1;
+  }
+
+  sig_ok = png_check_sig(src: src);
+  if sig_ok == 0 {
+    return -1;
+  }
+
+  // First chunk length (big-endian u32 at offset 8) must be exactly 13
+  acc = png_load_be32(src, 8);
+  if acc != PNG_IHDR_DATA_LEN {
+    return -1;
+  }
+
+  // First chunk type at offset 12..15 must be "IHDR"
+  tmp = png_load_be32(src, 12);
+  if tmp != PNG_IHDR_TAG_BE {
+    return -1;
+  }
+
+  // Width (big-endian u32 at offset 16..19): 1..4096
+  acc = png_load_be32(src, 16);
+  if acc == 0 { return -1; }
+  if acc > PNG_MAX_DIM { return -1; }
+  hdr.width = acc;
+
+  // Height (big-endian u32 at offset 20..23): 1..4096
+  acc = png_load_be32(src, 20);
+  if acc == 0 { return -1; }
+  if acc > PNG_MAX_DIM { return -1; }
+  hdr.height = acc;
+
+  // Compression (offset 26), filter (offset 27), interlace (offset 28) must all be 0
+  tmp = src[26];
+  if tmp != 0 { return -1; }
+  tmp = src[27];
+  if tmp != 0 { return -1; }
+  tmp = src[28];
+  if tmp != 0 { return -1; }
+
+  bd = src[24];
+  ct = src[25];
+
+  if ct == PNG_CT_GRAY {
+    if bd != 1 {
+      if bd != 2 {
+        if bd != 4 {
+          if bd != 8 { return -1; }
+        }
+      }
+    }
+    bpp = 1;
+  } else if ct == PNG_CT_INDEXED {
+    if bd != 1 {
+      if bd != 2 {
+        if bd != 4 {
+          if bd != 8 { return -1; }
+        }
+      }
+    }
+    bpp = 1;
+  } else if ct == PNG_CT_RGB {
+    if bd != 8 { return -1; }
+    bpp = 3;
+  } else if ct == PNG_CT_GRAY_ALPHA {
+    if bd != 8 { return -1; }
+    bpp = 2;
+  } else if ct == PNG_CT_RGBA {
+    if bd != 8 { return -1; }
+    bpp = 4;
+  } else {
+    return -1;
+  }
+
+  hdr.bit_depth = bd;
+  hdr.color_type = ct;
+  hdr.interlace = 0;
+  hdr.bpp = bpp;
+  return 0;
+}
+
+// Inline RFC 2083 Section 6.6 Paeth predictor (zero per-byte calls!).
+// Computes p = a + b - c and returns the nearest of (a, b, c) with tie-break (a, b, c).
+inline proc paeth_core(a: u64, b: u64, c: u64) -> u64 {
+  lease pa: u64 = 0;
+  if b >= c { pa = b - c; } else { pa = c - b; }
+
+  lease pb: u64 = 0;
+  if a >= c { pb = a - c; } else { pb = c - a; }
+
+  lease ab: u64 = a + b;
+  lease c2: u64 = c + c;
+  lease pc: u64 = 0;
+  if ab >= c2 { pc = ab - c2; } else { pc = c2 - ab; }
+
+  if pa <= pb {
+    if pa <= pc { return a; }
+    return c;
+  }
+  if pb <= pc { return b; }
+  return c;
+}
+
+// RFC 2083 Section 6.6 Paeth predictor: p = a + b - c, returning nearest of a, b, c
+// (tie-breaking order: a, then b, then c).
+export proc png_paeth_predictor(a: u64, b: u64, c: u64) -> u64 {
+  return paeth_core(a, b, c);
+}
+
+// In-place PNG Filter Type 1: Sub.
+// Recon(x) = Filt(x) + Recon(x - bpp) (mod 256).
+export proc png_unfilter_sub(row: mut slice<u8>, bpp: u64) {
+  lease left_idx: index<u64> = 0;
+  lease left_val: u32 = 0;
+  lease cur_val: u32 = 0;
+
+  if bpp == 0 {
+    return;
+  }
+
+  for idx in 0..row.len {
+    if idx >= bpp {
+      left_idx = idx;
+      left_idx -= bpp;
+      left_val = row[left_idx];
+      cur_val = row[idx];
+      cur_val += left_val;
+      row[idx] = cur_val;
+    }
+  }
+  return;
+}
+
+// In-place PNG Filter Type 2: Up (AVX2 32-byte vectorized + verified scalar tail).
+// Recon(x) = Filt(x) + Prior(x) (mod 256).
+export proc png_unfilter_up(row: mut slice<u8>, prev: slice<u8>) {
+  lease idx: index<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease n: count<u64> = min(row.len, prev.len);
+  lease a: u32 = 0;
+  lease b: u32 = 0;
+  lease va: v256;
+  lease vb: v256;
+
+  loop {
+    if idx > n { break; }
+    rem = n - idx;
+    if rem < 32 { break; }
+    vmovdqu va, [row.ptr + idx];
+    vmovdqu vb, [prev.ptr + idx];
+    vpaddb va, va, vb;
+    vmovdqu [row.ptr + idx], va;
+    idx += 32;
+  }
+  vzeroupper;
+  while idx < n {
+    a = row[idx];
+    b = prev[idx];
+    a += b;
+    row[idx] = a;
+    idx += 1;
+  }
+  return;
+}
+
+// In-place PNG Filter Type 3: Average.
+// Recon(x) = Filt(x) + floor((Recon(x - bpp) + Prior(x)) / 2) (mod 256).
+export proc png_unfilter_avg(row: mut slice<u8>, prev: slice<u8>, bpp: u64) {
+  lease left_idx: index<u64> = 0;
+  lease a: u32 = 0;
+  lease b: u32 = 0;
+  lease cur: u32 = 0;
+
+  for idx in 0..row.len {
+    a = 0;
+    if bpp != 0 {
+      if idx >= bpp {
+        left_idx = idx;
+        left_idx -= bpp;
+        a = row[left_idx];
+      }
+    }
+    b = 0;
+    if idx < prev.len {
+      b = prev[idx];
+    }
+    a += b;
+    a >>= 1;
+    cur = row[idx];
+    cur += a;
+    row[idx] = cur;
+  }
+  return;
+}
+
+// In-place PNG Filter Type 4: Paeth (inlined `paeth_core`, zero per-byte calls!).
+// Recon(x) = Filt(x) + PaethPredictor(Recon(x - bpp), Prior(x), Prior(x - bpp)) (mod 256).
+export proc png_unfilter_paeth(row: mut slice<u8>, prev: slice<u8>, bpp: u64) {
+  lease left_idx: index<u64> = 0;
+  lease a: u64 = 0;
+  lease b: u64 = 0;
+  lease c: u64 = 0;
+  lease res: u64 = 0;
+
+  for idx in 0..row.len {
+    a = 0;
+    b = 0;
+    c = 0;
+    if bpp != 0 {
+      if idx >= bpp {
+        left_idx = idx;
+        left_idx -= bpp;
+        a = row[left_idx];
+        if left_idx < prev.len {
+          c = prev[left_idx];
+        }
+      }
+    }
+    if idx < prev.len {
+      b = prev[idx];
+    }
+    res = paeth_core(a, b, c);
+    b = row[idx];
+    b += res;
+    row[idx] = b;
+  }
+  return;
+}

@@ -1,0 +1,916 @@
+namespace mallow.emit
+
+/// Restricted x86-64 ELF writer. No assembler, relaxation, or host ABI dependency.
+pub struct ElfEmitError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ElfTarget {
+    Global(u32) // module region id
+    Callee(u32) // index in the enclosing procedure's callee_symbols
+}
+
+@derive(Copy, Eq, Show)
+pub struct ElfFixup {
+    pub offset: u64
+    pub target: ElfTarget
+    pub addend: i64
+}
+
+/// PC i occupies [offsets[i], offsets[i+1]). Zero-length ownership markers
+/// share an offset with the next PC. Relocation fields are four zero bytes.
+pub struct EncodedProcLayout {
+    pub bytes: Vec<u8>
+    pub offsets: Vec<u64>
+    pub relocations: Vec<ElfFixup>
+}
+
+priv struct Code {
+    buf: std.bytes.Bytes
+    branches: Vec<(u64, u32)>
+    relocs: Vec<ElfFixup>
+}
+
+priv fn require_encoding(ok: bool, message: str) fails { ElfEmitError } {
+    if !ok { fail ElfEmitError { message: message.clone() } }
+}
+
+// MachReg's wire tag is NOT the ModRM encoding.
+priv fn gpr(r: mallow.isa.MachReg) -> u8 {
+    match r {
+        .Rax => 0
+        .Rcx => 1
+        .Rdx => 2
+        .Rbx => 3
+        .Rsp => 4
+        .Rbp => 5
+        .Rsi => 6
+        .Rdi => 7
+        .R8 => 8
+        .R9 => 9
+        .R10 => 10
+        .R11 => 11
+        .R12 => 12
+        .R13 => 13
+        .R14 => 14
+        .R15 => 15
+    }
+}
+
+priv fn vr(v: mallow.isa.MachVecOperand) -> u8 {
+    v.reg.number()
+}
+
+priv fn cc(c: mallow.isa.MachCond) -> u8 {
+    match c {
+        .LtU => 2
+        .GeU => 3
+        .Eq => 4
+        .Ne => 5
+        .LeU => 6
+        .GtU => 7
+        .Sign => 8
+        .NotSign => 9
+        .LtS => 12
+        .GeS => 13
+        .LeS => 14
+        .GtS => 15
+    }
+}
+
+priv fn fits_i32(n: i64) -> bool { n >= -2147483648 && n <= 2147483647 }
+
+priv fn wide(w: mallow.isa.MachWidth) -> bool { w is .W32 | .W64 }
+
+// Non-mov r/m64 immediate operands are sign-extended from 32 bits.
+priv fn Code.imm(mut c: Code, w: mallow.isa.MachWidth, n: i64) fails { ElfEmitError } {
+    let valid = match w {
+        .W8 => n >= -128 && n <= 255
+        .W16 => n >= -32768 && n <= 65535
+        .W32 => n >= -2147483648 && n <= 4294967295
+        .W64 => fits_i32(n)
+    }
+    require_encoding(valid, "immediate $n does not fit $w")?
+    match w {
+        .W8 => c.buf.push_byte(n.to_u8())
+        .W16 => c.buf.push_u16_le(n.to_u16())
+        .W32 | .W64 => c.buf.push_u32_le(n.to_u32())
+    }
+}
+
+@derive(Copy)
+priv enum RM {
+    Reg(u8)
+    Mem(mallow.isa.MachAddress)
+}
+
+priv fn rm(r: mallow.isa.MachReg) -> RM { .Reg(gpr(r)) }
+
+priv fn stack_addr(disp: i64, index: Option<mallow.isa.MachReg>, scale: u8) -> RM {
+    .Mem(mallow.isa.MachAddress { base: .Some(.Rsp), index, scale, disp, global_rid: .None })
+}
+
+// Low three REX bits, also used (inverted) for VEX.RXB.
+priv fn rxb(reg: u8, operand: RM) -> u8 {
+    let bits = (reg >> 3) << 2
+    match operand {
+        .Reg(r) => bits | (r >> 3)
+        .Mem(a) => {
+            if a.index is .Some(i) { bits |= (gpr(i) >> 3) << 1 }
+            if a.base is .Some(b) { bits |= gpr(b) >> 3 }
+            bits
+        }
+    }
+}
+
+priv fn Code.modrm(mut c: Code, reg: u8, operand: RM) fails { ElfEmitError } {
+    c.scaled_modrm(reg, operand, 1)?
+}
+
+priv fn Code.scaled_modrm(mut c: Code, reg: u8, operand: RM, tuple_bytes: i64) fails { ElfEmitError } {
+    let field = (reg & 7) << 3
+    let .Mem(a) = operand else {
+        if operand is .Reg(r) { c.buf.push_byte(0xc0 | field | (r & 7)) }
+        return
+    }
+    require_encoding(fits_i32(a.disp), "displacement outside signed disp32")?
+    require_encoding(a.index.is_some() || a.scale == 1, "scale without index")?
+    if a.global_rid is .Some(id) {
+        require_encoding(a.base.is_none() && a.index.is_none(), "RIP-relative address with base or index")?
+        c.buf.push_byte(field | 5)
+        c.relocs.push(ElfFixup { offset: c.buf.len(), target: .Global(id), addend: a.disp })
+        c.buf.push_u32_le(0)
+        return
+    }
+    let ss: u8 = if a.scale == 1 { 0 } else if a.scale == 2 { 1 }
+        else if a.scale == 4 { 2 } else if a.scale == 8 { 3 }
+        else { fail ElfEmitError { message: "invalid SIB scale" } }
+    require_encoding(a.index != .Some(.Rsp), "rsp cannot index a SIB operand")?
+    let index: u8 = if a.index is .Some(i) { gpr(i) & 7 } else { 4 }
+    // No base: SIB.base=5, mod=00, mandatory disp32 (including zero).
+    let .Some(b) = a.base else {
+        c.buf.push_byte(field | 4)
+        c.buf.push_byte((ss << 6) | (index << 3) | 5)
+        c.buf.push_u32_le(a.disp.to_u32())
+        return
+    }
+    let base = gpr(b) & 7
+    let scaled = a.disp / tuple_bytes
+    let mode: u8 = if a.disp == 0 && base != 5 { 0 }
+        else if a.disp % tuple_bytes == 0 && scaled >= -128 && scaled <= 127 { 1 } else { 2 }
+    let sib = base == 4 || a.index.is_some()
+    c.buf.push_byte((mode << 6) | field | (if sib { 4 } else { base }))
+    if sib { c.buf.push_byte((ss << 6) | (index << 3) | base) }
+    if mode == 1 { c.buf.push_byte(scaled.to_u8()) }
+    if mode == 2 { c.buf.push_u32_le(a.disp.to_u32()) }
+}
+
+priv fn Code.rex(mut c: Code, w: mallow.isa.MachWidth, bits: u8, force: bool) {
+    if w is .W16 { c.buf.push_byte(0x66) }
+    let prefix: u8 = if w is .W64 { 0x48 } else { 0x40 }
+    if force || bits != 0 || w is .W64 { c.buf.push_byte(prefix | bits) }
+}
+
+// Mandatory F2/F3/66 (if any) precedes this helper. A neutral REX selects
+// spl/bpl/sil/dil instead of the legacy high byte register bank.
+priv fn Code.legacy(mut c: Code, w: mallow.isa.MachWidth, opcode: u32,
+    reg: u8, operand: RM, byte_rm: bool, byte_reg: bool) fails { ElfEmitError } {
+    let force = (byte_reg && reg >= 4) || (byte_rm && operand is .Reg(r) && r >= 4)
+    c.rex(w, rxb(reg, operand), force)
+    if opcode > 0xffff { c.buf.push_byte((opcode >> 16).to_u8()) }
+    if opcode > 0xff { c.buf.push_byte((opcode >> 8).to_u8()) }
+    c.buf.push_byte(opcode.to_u8())
+    c.modrm(reg, operand)?
+}
+
+// The byte opcode is the even member of each scalar opcode pair.
+priv fn Code.pair(mut c: Code, w: mallow.isa.MachWidth, opcode: u32,
+    reg: u8, operand: RM) fails { ElfEmitError } {
+    let byte = w is .W8
+    c.legacy(w, if byte { opcode } else { opcode + 1 }, reg, operand, byte, byte)?
+}
+
+priv fn Code.group(mut c: Code, w: mallow.isa.MachWidth, opcode: u32,
+    digit: u8, operand: RM) fails { ElfEmitError } {
+    let byte = w is .W8
+    c.legacy(w, if byte { opcode } else { opcode + 1 }, digit, operand, byte, false)?
+}
+
+priv fn Code.extend(mut c: Code, signed: bool, dst_w: mallow.isa.MachWidth,
+    src_w: mallow.isa.MachWidth, dst: mallow.isa.MachReg, src: RM) fails { ElfEmitError } {
+    require_encoding(dst_w.bytes() > src_w.bytes() && (signed || src_w != .W32), "invalid extension widths")?
+    let op: u32 = if src_w is .W32 { 0x63 } else if signed { 0x0fbe } else { 0x0fb6 }
+    if src_w is .W16 { op += 1 }
+    c.legacy(dst_w, op, gpr(dst), src, src_w is .W8, false)?
+}
+
+priv fn Code.scalar(mut c: Code, op: mallow.isa.MachScalarOp, w: mallow.isa.MachWidth,
+    dst: mallow.isa.MachReg, src: RM) fails { ElfEmitError } {
+    require_encoding(wide(w) || op is .Crc32, "invalid scalar bit operation width")?
+    if op is .Crc32 { c.buf.push_byte(0xf2) }
+    if op is .Popcnt | .Tzcnt | .Lzcnt { c.buf.push_byte(0xf3) }
+    let opcode: u32 = match op {
+        .Crc32 => if w is .W8 { 0x0f38f0 } else { 0x0f38f1 }
+        .Popcnt => 0x0fb8
+        .Tzcnt | .Bsf => 0x0fbc
+        .Lzcnt | .Bsr => 0x0fbd
+    }
+    c.legacy(w, opcode, gpr(dst), src, w is .W8, false)?
+}
+
+priv fn alu_digit(op: mallow.isa.MachAluOp) -> u8 {
+    match op {
+        .Add => 0
+        .Or => 1
+        .And => 4
+        .Sub => 5
+        .Xor => 6
+        .Shl => 4
+        .Shr => 5
+        .Sar => 7
+    }
+}
+
+priv fn is_shift(op: mallow.isa.MachAluOp) -> bool { op is .Shl | .Shr | .Sar }
+
+// VEX.3 for all ModRM forms. The high byte of op selects 0F (1),
+// 0F38 (2), or 0F3A (3). pp = none/66/F3/F2. Unused vvvv encodes 1111.
+priv fn Code.vex(mut c: Code, op: u16, pp: u8, w: bool, long: bool,
+    reg: u8, v: u8, operand: RM) fails { ElfEmitError } {
+    require_encoding(reg < 16 && v < 16 && !(operand is .Reg(r) && r >= 16), "VEX register out of range")?
+    c.buf.push_byte(0xc4)
+    c.buf.push_byte(((7 ^ rxb(reg, operand)) << 5) | (op >> 8).to_u8())
+    let flags: u8 = if w { 0x80 } else { 0 }
+    if long { flags |= 4 }
+    c.buf.push_byte(flags | ((15 ^ v) << 3) | pp)
+    c.buf.push_byte(op.to_u8())
+    c.modrm(reg, operand)?
+}
+
+// EVEX.512. For a register source X:B encodes r/m[4:3],
+// while memory uses X and B for the SIB index and base. Only disp8 scales.
+priv fn Code.evex(mut c: Code, op: u16, pp: u8, w: bool, reg: u8, v: u8, operand: RM,
+    tuple_bytes: i64, mask_flags: u8) fails { ElfEmitError } {
+    let extensions = (rxb(reg & 15, operand) << 5) | (reg & 16)
+    c.buf.push_byte(0x62)
+    c.buf.push_byte((extensions ^ 0xf0) | (op >> 8).to_u8())
+    c.buf.push_byte((if w { 0x84 } else { 4 }) | (((v ^ 15) & 15) << 3) | pp)
+    c.buf.push_byte((((v ^ 16) & 16) >> 1) | 0x40 | mask_flags)
+    c.buf.push_byte(op.to_u8())
+    c.scaled_modrm(reg, operand, tuple_bytes)?
+}
+
+priv fn Code.vector(mut c: Code, op: u16, pp: u8, w: bool, dst: mallow.isa.MachVecOperand,
+    v: u8, operand: RM, tuple_bytes: i64) fails { ElfEmitError } {
+    if dst.w is .W512 {
+        c.evex(op, pp, w, vr(dst), v, operand, tuple_bytes, 0)?
+    } else {
+        c.vex(op, pp, false, dst.w is .W256, vr(dst), v, operand)?
+    }
+}
+
+priv fn Code.bmi(mut c: Code, w: mallow.isa.MachWidth, pp: u8, dst: mallow.isa.MachReg,
+    src: mallow.isa.MachReg, count: mallow.isa.MachReg) fails { ElfEmitError } {
+    require_encoding(wide(w), "invalid BMI2 width")?
+    c.vex(0x2f7, pp, w is .W64, false, gpr(dst), gpr(count), rm(src))?
+}
+
+// Legacy and VEX movd/movq use 66 0F 6E/7E with W selecting qword.
+// Vector register-to-register vmovq uses F3 0F 7E instead.
+priv fn Code.transfer(mut c: Code, avx: bool, store: bool, qword: bool,
+    vec: mallow.isa.MachVecOperand, operand: RM) fails { ElfEmitError } {
+    require_encoding(vec.w is .W128 && vr(vec) < 16, "scalar transfer requires xmm")?
+    let opcode: u16 = if store { 0x7e } else { 0x6e }
+    if avx {
+        c.vex(0x100 | opcode, 1, qword, false, vr(vec), 0, operand)?
+    } else {
+        c.buf.push_byte(0x66)
+        c.legacy(if qword { .W64 } else { .W32 }, 0x0f00 | opcode.to_u32(), vr(vec), operand, false, false)?
+    }
+}
+
+priv fn Code.vec_load(mut c: Code, op: mallow.isa.MachVecLoadOp, aligned: bool,
+    dst: mallow.isa.MachVecOperand, mem: mallow.isa.MachVecMem) fails { ElfEmitError } {
+    let size = vec_load_bytes(op, dst.w) catch { X86LowerError { message } => fail ElfEmitError { message } }
+    require_encoding(size == mem.bytes.to_u32() && aligned == (op is .Vmovdqa | .Vmovdqa32 | .Vmovdqa64 | .Vmovaps), "invalid vector load")?
+    let opcode: u16 = match op {
+        .Vmovss | .Vmovups => 0x110
+        .Vmovaps => 0x128
+        .Vbroadcastss => 0x218
+        .Vmovdqa | .Vmovdqu | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => 0x16f
+        .Vpmovzxbd => 0x231
+        .Vpmovzxbw => 0x230
+        .Vpbroadcastb => 0x278
+        .Vpbroadcastw => 0x279
+        .Vpbroadcastd => 0x258
+        .Vpbroadcastq => 0x259
+        .Vmovd | .Vmovq | .Movd | .Movq => {
+            c.transfer(op is .Vmovd | .Vmovq, false, size == 8, dst, .Mem(mem.addr))?
+            return
+        }
+    }
+    let pp: u8 = if op is .Vmovups | .Vmovaps { 0 } else if op is .Vmovdqu8 { 3 }
+        else if op is .Vmovdqu | .Vmovdqu32 | .Vmovdqu64 | .Vmovss { 2 } else { 1 }
+    c.vector(opcode, pp, op is .Vmovdqa64 | .Vmovdqu64, dst, 0, .Mem(mem.addr), size.to_i64())?
+}
+
+priv fn Code.vec_store(mut c: Code, op: mallow.isa.MachVecStoreOp, aligned: bool,
+    src: mallow.isa.MachVecOperand, mem: mallow.isa.MachVecMem) fails { ElfEmitError } {
+    let size = vec_store_bytes(op, src.w) catch { X86LowerError { message } => fail ElfEmitError { message } }
+    require_encoding(size == mem.bytes.to_u32() && aligned == (op is .Vmovdqa | .Vmovdqa32 | .Vmovdqa64 | .Vmovaps), "invalid vector store")?
+    match op {
+        .Vmovss | .Vmovups | .Vmovaps => c.vector(if op is .Vmovaps { 0x129 } else { 0x111 },
+            if op is .Vmovss { 2 } else { 0 }, false, src, 0, .Mem(mem.addr), size.to_i64())?
+        .Vmovdqa | .Vmovdqu | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => {
+            let pp: u8 = if op is .Vmovdqu8 { 3 } else if op is .Vmovdqu | .Vmovdqu32 | .Vmovdqu64 { 2 } else { 1 }
+            c.vector(0x17f, pp, op is .Vmovdqa64 | .Vmovdqu64, src, 0, .Mem(mem.addr), size.to_i64())?
+        }
+        .Vmovd | .Vmovq | .Movd | .Movq =>
+            c.transfer(op is .Vmovd | .Vmovq, true, size == 8, src, .Mem(mem.addr))?
+    }
+}
+
+priv fn Code.from_vec(mut c: Code, op: mallow.isa.MachVecToGprOp, dst: mallow.isa.MachReg,
+    src: mallow.isa.MachVecOperand, w: mallow.isa.MachWidth, out_w: mallow.isa.MachWidth) fails { ElfEmitError } {
+    require_encoding(!(src.w is .W512), "invalid vector output width")?
+    let long = src.w is .W256
+    let result: mallow.isa.MachWidth = match op {
+        .Vmovd | .Movd => .W32
+        .Vmovq | .Movq => .W64
+        .Vpmovmskb => if long { .W32 } else { .W16 }
+        .Vmovmskpd | .Vmovmskps => .W8
+    }
+    require_encoding(result == out_w && w == (if result is .W64 { .W64 } else { .W32 }), "invalid vector result width")?
+    match op {
+        .Vmovd | .Vmovq | .Movd | .Movq => c.transfer(op is .Vmovd | .Vmovq, true, w is .W64, src, rm(dst))?
+        .Vpmovmskb => c.vex(0x1d7, 1, false, long, gpr(dst), 0, .Reg(vr(src)))?
+        .Vmovmskpd | .Vmovmskps => c.vex(0x150, if op is .Vmovmskpd { 1 } else { 0 },
+            false, long, gpr(dst), 0, .Reg(vr(src)))?
+    }
+}
+
+// VEX.pp: scalar single uses F3, packed single has no prefix, FMA3 uses 66.
+priv fn rrr_prefix(op: mallow.isa.MachVecRRROp) -> u8 {
+    match op {
+        .Vaddss | .Vsubss | .Vmulss | .Vminss | .Vmaxss => 2
+        .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps => 0
+        _ => 1
+    }
+}
+
+priv fn rrr_opcode(op: mallow.isa.MachVecRRROp) -> u16 {
+    match op {
+        .Vpand | .Vpandd => 0x1db
+        .Vpandn => 0x1df
+        .Vpor | .Vpord => 0x1eb
+        .Vpxor | .Vpxord => 0x1ef
+        .Vpcmpeqb => 0x174
+        .Vpcmpeqw => 0x175
+        .Vpcmpeqd => 0x176
+        .Vpcmpeqq => 0x229
+        .Vpaddb => 0x1fc
+        .Vpaddw => 0x1fd
+        .Vpaddd => 0x1fe
+        .Vpaddq => 0x1d4
+        .Vpsubb => 0x1f8
+        .Vpsubw => 0x1f9
+        .Vpsubd => 0x1fa
+        .Vpsubq => 0x1fb
+        .Vpmulld => 0x240
+        .Vpmaddubsw => 0x204
+        .Vpmaddwd => 0x1f5
+        .Vpsadbw => 0x1f6
+        .Vpshufb => 0x200
+        .Vpunpcklbw => 0x160
+        .Vpunpckhbw => 0x168
+        .Vpslld => 0x1f2
+        .Vpsrld => 0x1d2
+        .Vpsrad => 0x1e2
+        .Vpminub => 0x1da
+        .Vpmaxub => 0x1de
+        .Vpminsd => 0x239
+        .Vpmaxsd => 0x23d
+        .Vpminsw => 0x1ea
+        .Vpmaxsw => 0x1ee
+        .Vpcmpgtw => 0x165
+        .Vaddss | .Vaddps => 0x158
+        .Vsubss | .Vsubps => 0x15c
+        .Vmulss | .Vmulps => 0x159
+        .Vminss | .Vminps => 0x15d
+        .Vmaxss | .Vmaxps => 0x15f
+        .Vfmadd231ps => 0x2b8
+    }
+}
+
+priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmitError } {
+    match ins {
+        .Vzeroupper => c.buf.push_bytes([0xc5, 0xf8, 0x77])
+        .RR { op, dst, src } => {
+            require_encoding(op.widths_ok(dst.w, src.w), "invalid vector RR widths")?
+            let opcode: u16 = match op {
+                .Vmovups => 0x110
+                .Vmovaps => 0x128
+                .Vbroadcastss => 0x218
+                .Vmovdqa | .Vmovdqu | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => 0x16f
+                .Vmovq => 0x17e
+                .Vpbroadcastb => 0x278
+                .Vpbroadcastw => 0x279
+                .Vpbroadcastd => 0x258
+                .Vpbroadcastq => 0x259
+                .Vpmovzxbd => 0x231
+                .Vpmovzxbw => 0x230
+                .Vptest => 0x217
+                .Vpabsw => 0x21d
+            }
+            let pp: u8 = if op is .Vmovups | .Vmovaps { 0 } else if op is .Vmovdqu8 { 3 }
+                else if op is .Vmovdqu | .Vmovdqu32 | .Vmovdqu64 | .Vmovq { 2 } else { 1 }
+            c.vector(opcode, pp, op is .Vmovdqa64 | .Vmovdqu64, dst, 0, .Reg(vr(src)), 64)?
+        }
+        .RRR { op, dst, lhs, rhs } => {
+            let shift = op is .Vpslld | .Vpsrld | .Vpsrad
+            require_encoding(dst.w == lhs.w && rhs.w == (if shift { .W128 } else { dst.w }), "invalid vector RRR widths")?
+            require_encoding(op.width_ok(dst.w), "invalid vector ALU width")?
+            c.vector(rrr_opcode(op), rrr_prefix(op), false, dst, vr(lhs), .Reg(vr(rhs)), 64)?
+        }
+        .RRI { op, dst, src, imm } => {
+            let long = src.w is .W256
+            if op is .Vextracti64x4 {
+                require_encoding(src.w is .W512 && dst.w is .W256 && imm <= 1, "invalid ZMM extract")?
+            } else if op is .Vextracti128 {
+                require_encoding(long && dst.w is .W128, "invalid extract widths")?
+            } else { require_encoding(dst.w == src.w && !(src.w is .W512), "invalid vector RRI widths")? }
+            match op {
+                .Vextracti64x4 => c.evex(0x33b, 1, true, vr(src), 0, .Reg(vr(dst)), 64, 0)?
+                .Vextracti128 => c.vex(0x339, 1, false, true, vr(src), 0, .Reg(vr(dst)))?
+                .Vpshufd => c.vex(0x170, 1, false, long, vr(dst), 0, .Reg(vr(src)))?
+                .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => {
+                    let word = op is .Vpsllw | .Vpsrlw | .Vpsraw
+                    let digit: u8 = if op is .Vpslld | .Vpsllw { 6 } else if op is .Vpsrld | .Vpsrlw { 2 } else { 4 }
+                    c.vex(if word { 0x171 } else { 0x172 }, 1, false, long, digit, vr(dst), .Reg(vr(src)))?
+                }
+            }
+            c.buf.push_byte(imm)
+        }
+    }
+}
+
+priv fn Code.branch(mut c: Code, target: u32) {
+    c.branches.push((c.buf.len(), target))
+    c.buf.push_u32_le(0)
+}
+
+priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { ElfEmitError } {
+    match ins {
+        .Nop => c.buf.push_byte(0x90)
+        .Trap => c.buf.push_bytes([0x0f, 0x0b])
+        .Ret => c.buf.push_byte(0xc3)
+        .Fence { op } => {
+            c.buf.push_bytes([0x0f, 0xae])
+            c.buf.push_byte(match op {
+                .Lfence => 0xe8
+                .Sfence => 0xf8
+                .Mfence => 0xf0
+            })
+        }
+        .MovReg { w, dst, src } => c.pair(w, 0x88, gpr(src), rm(dst))?
+        .MovImm { w, dst, imm } => {
+            if w is .W64 && fits_i32(imm) {
+                c.group(w, 0xc6, 0, rm(dst))?
+                c.imm(w, imm)?
+            } else {
+                let d = gpr(dst)
+                c.rex(w, d >> 3, w is .W8 && d >= 4)
+                c.buf.push_byte((if w is .W8 { 0xb0 } else { 0xb8 }) | (d & 7))
+                if w is .W64 { c.buf.push_u64_le(imm.to_u64()) } else { c.imm(w, imm)? }
+            }
+        }
+        .MovzxReg { dst_w, src_w, dst, src } => c.extend(false, dst_w, src_w, dst, rm(src))?
+        .MovsxReg { dst_w, src_w, dst, src } => c.extend(true, dst_w, src_w, dst, rm(src))?
+        .CmovReg { cond, w, dst, src } => {
+            require_encoding(w != .W8, "byte cmov")?
+            c.legacy(w, 0x0f40 | cc(cond).to_u32(), gpr(dst), rm(src), false, false)?
+        }
+        .Xchg { w, lhs, rhs } => c.pair(w, 0x86, gpr(rhs), rm(lhs))?
+        .MovzxMem { dst_w, dst, mem } => c.extend(false, dst_w, mem.width, dst, .Mem(mem.addr))?
+        .MovsxMem { dst_w, dst, mem } => c.extend(true, dst_w, mem.width, dst, .Mem(mem.addr))?
+        .LoadMem { w, dst, mem } => {
+            require_encoding(w == mem.width, "load width mismatch")?
+            c.pair(w, 0x8a, gpr(dst), .Mem(mem.addr))?
+        }
+        .StoreReg { w, mem, src } => {
+            require_encoding(w == mem.width, "store width mismatch")?
+            c.pair(w, 0x88, gpr(src), .Mem(mem.addr))?
+        }
+        .StoreImm { w, mem, imm } => {
+            require_encoding(w == mem.width, "immediate store width mismatch")?
+            c.group(w, 0xc6, 0, .Mem(mem.addr))?
+            c.imm(w, imm)?
+        }
+        .Lea { w, dst, mem } => {
+            require_encoding(w != .W8, "byte lea")?
+            c.legacy(w, 0x8d, gpr(dst), .Mem(mem.addr), false, false)?
+        }
+        .AluReg { op, w, dst, src } => {
+            if is_shift(op) {
+                require_encoding(src is .Rcx, "variable shift requires cl")?
+                c.group(w, 0xd2, alu_digit(op), rm(dst))?
+            } else { c.pair(w, alu_digit(op).to_u32() << 3, gpr(src), rm(dst))? }
+        }
+        .AluImm { op, w, dst, imm } => {
+            if is_shift(op) {
+                require_encoding(imm >= 0 && imm <= 255, "shift count outside imm8")?
+                if imm == 1 {
+                    c.group(w, 0xd0, alu_digit(op), rm(dst))?
+                } else {
+                    c.group(w, 0xc0, alu_digit(op), rm(dst))?
+                    c.buf.push_byte(imm.to_u8())
+                }
+            } else {
+                c.group(w, 0x80, alu_digit(op), rm(dst))?
+                c.imm(w, imm)?
+            }
+        }
+        .AluMem { op, dst, mem } => {
+            // x86 has no shift reg,[mem] form.
+            require_encoding(!is_shift(op), "memory shift count is not encodable")?
+            c.pair(mem.width, (alu_digit(op).to_u32() << 3) | 2, gpr(dst), .Mem(mem.addr))?
+        }
+        .IncDec { is_inc, w, dst } => c.group(w, 0xfe, if is_inc { 0 } else { 1 }, rm(dst))?
+        .UnaryNot { dst } => c.group(.W64, 0xf6, 2, rm(dst))?
+        .Neg { w, dst } => c.group(w, 0xf6, 3, rm(dst))?
+        .Bswap { w, dst } => {
+            require_encoding(wide(w), "invalid bswap width")?
+            c.rex(w, gpr(dst) >> 3, false)
+            c.buf.push_byte(0x0f)
+            c.buf.push_byte(0xc8 | (gpr(dst) & 7))
+        }
+        .ScalarReg { op, w, dst, src } => c.scalar(op, w, dst, rm(src))?
+        .ScalarMem { op, dst, mem } => c.scalar(op, mem.width, dst, .Mem(mem.addr))?
+        .RotateCL { right, w, dst } => c.group(w, 0xd2, if right { 1 } else { 0 }, rm(dst))?
+        .Shlx { w, dst, src, count } => c.bmi(w, 1, dst, src, count)?
+        .Bzhi { w, dst, src, count } => {
+            require_encoding(wide(w), "invalid BZHI width")?
+            c.vex(0x2f5, 0, w is .W64, false, gpr(dst), gpr(count), rm(src))?
+        }
+        .KmovFromGpr { w, dst, src } => {
+            // 0F 92 uses NP for KMOVW and F2 for KMOVD/Q. Match GAS VEX2 when possible.
+            if !(w is .W64) && gpr(src) < 8 {
+                c.buf.push_byte(0xc5)
+                c.buf.push_byte(if w is .W16 { 0xf8 } else { 0xfb })
+                c.buf.push_byte(0x92)
+                c.modrm(dst.number(), rm(src))?
+            } else {
+                c.vex(0x192, if w is .W16 { 0 } else { 3 }, w is .W64, false, dst.number(), 0, rm(src))?
+            }
+        }
+        .Shrx { w, dst, src, count } => c.bmi(w, 3, dst, src, count)?
+        .Sarx { w, dst, src, count } => c.bmi(w, 2, dst, src, count)?
+        .ImulReg { w, dst, src } => {
+            require_encoding(w != .W8, "byte imul with two operands")?
+            c.legacy(w, 0x0faf, gpr(dst), rm(src), false, false)?
+        }
+        .ImulImm { w, dst, src, imm } => {
+            require_encoding(w != .W8, "byte imul with immediate")?
+            c.legacy(w, 0x69, gpr(dst), rm(src), false, false)?
+            c.imm(w, imm)?
+        }
+        .Cqo { w } => {
+            require_encoding(wide(w), "invalid cdq/cqo width")?
+            c.rex(w, 0, false)
+            c.buf.push_byte(0x99)
+        }
+        .DivU { w, divisor } => c.group(w, 0xf6, 6, rm(divisor))?
+        .DivS { w, divisor } => c.group(w, 0xf6, 7, rm(divisor))?
+        .Mul { w, src } => c.group(w, 0xf6, 4, rm(src))?
+        .CmpReg { w, lhs, rhs } => c.pair(w, 0x38, gpr(rhs), rm(lhs))?
+        .CmpImm { w, lhs, imm } => {
+            c.group(w, 0x80, 7, rm(lhs))?
+            c.imm(w, imm)?
+        }
+        .CmpMem { lhs, mem, reverse } => c.pair(mem.width, if reverse { 0x38 } else { 0x3a }, gpr(lhs), .Mem(mem.addr))?
+        .TestReg { w, lhs, rhs } => c.pair(w, 0x84, gpr(rhs), rm(lhs))?
+        .Jmp { target_pc } => {
+            c.buf.push_byte(0xe9)
+            c.branch(target_pc)
+        }
+        .Jcc { cond, target_pc } => {
+            c.buf.push_byte(0x0f)
+            c.buf.push_byte(0x80 | cc(cond))
+            c.branch(target_pc)
+        }
+        .StackStore { reg, disp, is_push } => {
+            if is_push {
+                require_encoding(disp == 0, "push with displacement")?
+                c.rex(.W32, gpr(reg) >> 3, false)
+                c.buf.push_byte(0x50 | (gpr(reg) & 7))
+            } else { c.pair(.W64, 0x88, gpr(reg), stack_addr(disp, .None, 1))? }
+        }
+        .StackLoad { reg, disp, is_pop } => {
+            if is_pop {
+                require_encoding(disp == 0, "pop with displacement")?
+                c.rex(.W32, gpr(reg) >> 3, false)
+                c.buf.push_byte(0x58 | (gpr(reg) & 7))
+            } else { c.pair(.W64, 0x8a, gpr(reg), stack_addr(disp, .None, 1))? }
+        }
+        .StackArrLoad { w, dst, base_disp, index, scale } => {
+            let src = stack_addr(base_disp, .Some(index), scale)
+            if wide(w) { c.pair(w, 0x8a, gpr(dst), src)? } else { c.extend(false, .W64, w, dst, src)? }
+        }
+        .StackArrStore { w, base_disp, index, scale, src } =>
+            c.pair(w, 0x88, gpr(src), stack_addr(base_disp, .Some(index), scale))?
+        .CallerStackLoad { w, dst, caller_off } => {
+            require_encoding(wide(w), "invalid caller stack load width")?
+            let disp = pr.real_sp_depth.to_i64() + 8 + caller_off.to_i64()
+            c.pair(w, 0x8a, gpr(dst), stack_addr(disp, .None, 1))?
+        }
+        .AdjRsp { delta } => {
+            require_encoding(delta >= -2147483647 && delta <= 2147483647, "stack adjustment outside imm32")?
+            c.group(.W64, 0x80, if delta < 0 { 5 } else { 0 }, rm(.Rsp))?
+            c.imm(.W64, if delta < 0 { 0 - delta } else { delta })?
+        }
+        .CallSafe { callee, tail_call, .. } => {
+            require_encoding(callee.to_u64() < pr.callee_symbols.len(), "invalid callee index")?
+            c.buf.push_byte(if tail_call { 0xe9 } else { 0xe8 })
+            c.relocs.push(ElfFixup { offset: c.buf.len(), target: .Callee(callee), addend: 0 })
+            c.buf.push_u32_le(0)
+        }
+        .IoSubmit { .. } | .IoReclaim { .. } => {}
+        .VecLoadMasked { op, dst, mask, zeroing, mem } => {
+            require_encoding(mask != .K0 && dst.w is .W512 && mem.bytes == 64
+                && mallow.isa.mask_lane(op.mnem()) > 0, "invalid masked load")?
+            let flags = mask.number() | (if zeroing { 0x80 } else { 0 })
+            c.evex(if op is .Vmovups { 0x110 } else { 0x16f },
+                if op is .Vmovups { 0 } else if op is .Vmovdqu8 { 3 } else { 2 },
+                op is .Vmovdqu64, vr(dst), 0, .Mem(mem.addr), 64, flags)?
+        }
+        .VecStoreMasked { op, src, mask, mem } => {
+            require_encoding(mask != .K0 && src.w is .W512 && mem.bytes == 64
+                && mallow.isa.mask_lane(op.mnem()) > 0, "invalid masked store")?
+            c.evex(if op is .Vmovups { 0x111 } else { 0x17f },
+                if op is .Vmovups { 0 } else if op is .Vmovdqu8 { 3 } else { 2 },
+                op is .Vmovdqu64, vr(src), 0, .Mem(mem.addr), 64, mask.number())?
+        }
+        .VecLoad { op, aligned, dst, mem } => c.vec_load(op, aligned, dst, mem)?
+        .VecStore { op, aligned, src, mem } => c.vec_store(op, aligned, src, mem)?
+        .GprToVec { op, dst, src, w } => {
+            let qword = match op {
+                .Vmovd | .Movd => false
+                .Vmovq | .Movq => true
+            }
+            require_encoding(w == (if qword { .W64 } else { .W32 }), "invalid vector input width")?
+            c.transfer(op is .Vmovd | .Vmovq, false, qword, dst, rm(src))?
+        }
+        .VecToGpr { op, dst, src, w, out_w } => c.from_vec(op, dst, src, w, out_w)?
+        .VecPure { op } => c.pure_vec(op)?
+        .VecAluMem { op, dst, lhs, mem } => {
+            require_encoding(op.rrr().width_ok(dst.w) && dst.w == lhs.w && mem.bytes.to_u32() == dst.w.bytes(), "invalid vector memory ALU widths")?
+            c.vector(rrr_opcode(op.rrr()), rrr_prefix(op.rrr()), false, dst, vr(lhs), .Mem(mem.addr), 64)?
+        }
+        .VecPtestMem { lhs, mem } => {
+            require_encoding(!(lhs.w is .W512) && mem.bytes == (if lhs.w is .W256 { 32 } else { 16 }), "invalid vptest width")?
+            c.vex(0x217, 1, false, lhs.w is .W256, vr(lhs), 0, .Mem(mem.addr))?
+        }
+    }
+}
+
+/// First emit fixed-length forms and record all PC boundaries, then patch
+/// local rel32 fields. Symbol fixups remain relative to the start of the proc.
+pub fn encode_x86_proc_bytes(pr: X86Proc) -> Result<EncodedProcLayout, ElfEmitError> {
+    try encode_proc(pr)
+}
+
+priv fn encode_proc(pr: X86Proc) -> EncodedProcLayout fails { ElfEmitError } {
+    let .Safe(insns) = pr.body else { fail ElfEmitError { message: "unsafe procedure '${pr.name}'" } }
+    let c = Code { buf: std.bytes.Bytes.new(), branches: [], relocs: [] }
+    let offsets: Vec<u64> = [0]
+    for pc in 0..insns.len() {
+        let first = c.relocs.len()
+        c.insn(insns[pc], pr) catch {
+            ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
+        }
+        let end = c.buf.len()
+        require_encoding(end - offsets[pc] <= 15 && end <= 2147483647, "x86 instruction or procedure too large")?
+        offsets.push(end)
+        // ELF P names the field, whereas RIP points past the entire insn,
+        // including a possible trailing immediate (e.g. C7 /0).
+        for i in first..c.relocs.len() {
+            let bias = end - c.relocs[i].offset
+            c.relocs[i].addend -= bias.to_i64()
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move c.buf)
+    for fix in c.branches {
+        let target = fix.1.to_u64()
+        require_encoding(target < insns.len() && offsets[target] < bytes.len(), "branch target outside procedure")?
+        let delta = offsets[target].to_i64() - (fix.0 + 4).to_i64()
+        require_encoding(fits_i32(delta), "branch outside rel32")?
+        for i in 0..4 { bytes[fix.0 + i] = (delta.to_u64() >> (8 * i)).to_u8() }
+    }
+    EncodedProcLayout { bytes, offsets, relocations: c.relocs }
+}
+
+// ET_REL: fixed section indices, shdrs immediately after the ELF header.
+// All multi-byte fields are written explicitly in little-endian order.
+priv const ELF_TEXT: u16 = 1
+priv const ELF_RODATA: u16 = 2
+priv const ELF_BSS: u16 = 3
+priv const ELF_SYMTAB: u32 = 5
+priv const ELF_STRTAB: u32 = 6
+priv const ELF_SHSTRTAB: u16 = 7
+priv const ELF_SECTIONS: u16 = 9
+priv const ELF_DATA_OFFSET: u64 = 640 // 64 + 9 * 64
+
+priv fn align_offset(pos: u64, alignment: u64) -> u64 {
+    (pos + (alignment - 1)) & ~(alignment - 1)
+}
+
+priv fn zero_pad(mut buf: std.bytes.Bytes, n: u64) {
+    for _ in 0..n { buf.push_byte(0) }
+}
+
+priv struct ElfSymbol {
+    name: str
+    exported: bool
+    section: u16
+    value: u64
+    size: u64
+}
+
+priv struct SymbolTable {
+    indices: Map<str, u32>
+    strings: std.bytes.Bytes
+    entries: std.bytes.Bytes
+}
+
+priv fn SymbolTable.add(mut tab: SymbolTable, sym: ElfSymbol) fails { ElfEmitError } {
+    require_encoding(!sym.name.is_empty() && !sym.name.contains("\0"), "invalid ELF symbol name")?
+    require_encoding(!tab.indices.contains(sym.name), "duplicate symbol '${sym.name}'")?
+    let idx = tab.entries.len() / 24
+    require_encoding(idx < 0xffffffff && tab.strings.len() + sym.name.len() < 0xffffffff, "ELF symbol table overflow")?
+    tab.indices.insert(sym.name.clone(), idx.to_u32())
+    tab.entries.push_u32_le(tab.strings.len().to_u32())
+    tab.strings.push_str(sym.name)
+    tab.strings.push_byte(0)
+    let info: u8 = if sym.section == ELF_TEXT { 2 } else if sym.section == 0 { 0 } else { 1 }
+    if sym.exported { info |= 0x10 }
+    tab.entries.push_byte(info)
+    tab.entries.push_byte(0)
+    tab.entries.push_u16_le(sym.section)
+    tab.entries.push_u64_le(sym.value)
+    tab.entries.push_u64_le(sym.size)
+}
+
+priv struct ElfImage {
+    headers: std.bytes.Bytes
+    names: std.bytes.Bytes
+    data: std.bytes.Bytes
+}
+
+priv fn ElfImage.new() -> ElfImage {
+    let h = std.bytes.Bytes.new()
+    h.push_bytes([0x7f, 69, 76, 70, 2, 1, 1])
+    zero_pad(mut h, 9)
+    h.push_u16_le(1) // ET_REL
+    h.push_u16_le(62) // EM_X86_64
+    h.push_u32_le(1)
+    h.push_u64_le(0)
+    h.push_u64_le(0)
+    h.push_u64_le(64)
+    h.push_u32_le(0)
+    h.push_u16_le(64)
+    h.push_u16_le(0)
+    h.push_u16_le(0)
+    h.push_u16_le(64)
+    h.push_u16_le(ELF_SECTIONS)
+    h.push_u16_le(ELF_SHSTRTAB)
+    zero_pad(mut h, 64) // SHT_NULL
+    let names = std.bytes.Bytes.new()
+    names.push_byte(0)
+    ElfImage { headers: h, names, data: std.bytes.Bytes.new() }
+}
+
+priv fn ElfImage.section(mut img: ElfImage, name: str, kind: u32, flags: u64,
+    alignment: u64, link: u32, info: u32, entsize: u64, bytes: [u8], nobits: u64) fails { ElfEmitError } {
+    let pos = ELF_DATA_OFFSET + img.data.len()
+    let offset = align_offset(pos, alignment)
+    let size = if kind == 8 { nobits } else { bytes.len() }
+    img.headers.push_u32_le(img.names.len().to_u32())
+    img.names.push_str(name)
+    img.names.push_byte(0)
+    img.headers.push_u32_le(kind)
+    img.headers.push_u64_le(flags)
+    img.headers.push_u64_le(0)
+    img.headers.push_u64_le(offset)
+    img.headers.push_u64_le(size)
+    img.headers.push_u32_le(link)
+    img.headers.push_u32_le(info)
+    img.headers.push_u64_le(alignment)
+    img.headers.push_u64_le(entsize)
+    if kind != 8 {
+        require_encoding(offset + size <= 2147483647, "ELF file exceeds small code model")?
+        zero_pad(mut img.data, offset - pos)
+        img.data.push_bytes(bytes)
+    }
+}
+
+/// Produce the complete, deterministic relocatable object for a safe module.
+pub fn emit_x86_elf64(xm: X86Module) -> Result<Vec<u8>, ElfEmitError> {
+    try build_elf(xm)
+}
+
+priv fn build_elf(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
+    let defs: Vec<ElfSymbol> = []
+    let globals: Map<u32, str> = Map.new()
+    let objects: Set<str> = Set.new()
+    let rodata = std.bytes.Bytes.new()
+    let ro_align: u64 = 1
+    let bss_align: u64 = 1
+    let bss: u64 = 0
+    for g in xm.globals {
+        let a = g.align.to_u64()
+        let size = g.size.to_u64()
+        require_encoding(a != 0 && (a & (a - 1)) == 0, "invalid alignment for '${g.name}'")?
+        require_encoding(!globals.contains(g.rid), "duplicate global region")?
+        globals.insert(g.rid, g.name.clone())
+        let _ = objects.insert(g.name.clone())
+        let value = align_offset(if g.is_mut { bss } else { rodata.len() }, a)
+        require_encoding(value + size <= 2147483647, "global exceeds small code model")?
+        if g.is_mut {
+            require_encoding(g.bytes.is_empty(), "initialized mutable global")?
+            bss_align = std.num.max(bss_align, a)
+            bss = value + size
+        } else {
+            require_encoding(g.bytes.len() == size, "rodata initializer size mismatch")?
+            ro_align = std.num.max(ro_align, a)
+            let padding = value - rodata.len()
+            zero_pad(mut rodata, padding)
+            rodata.push_bytes(g.bytes)
+        }
+        defs.push(ElfSymbol { name: g.name.clone(), exported: g.is_export,
+            section: if g.is_mut { ELF_BSS } else { ELF_RODATA }, value, size })
+    }
+
+    // No intra-section padding: every text byte belongs to exactly one PC.
+    let code = std.bytes.Bytes.new()
+    let layouts: Vec<Vec<ElfFixup>> = []
+    for pr in xm.procs {
+        let layout = encode_x86_proc_bytes(pr)?
+        let value = code.len()
+        let size = layout.bytes.len()
+        require_encoding(value + size <= 2147483647, "text exceeds small code model")?
+        defs.push(ElfSymbol { name: pr.name.clone(), exported: pr.is_export, section: ELF_TEXT, value, size })
+        code.push_bytes(layout.bytes)
+        layouts.push(move layout.relocations)
+    }
+
+    let tab = SymbolTable { indices: Map.new(), strings: std.bytes.Bytes.new(), entries: std.bytes.Bytes.new() }
+    tab.strings.push_byte(0)
+    zero_pad(mut tab.entries, 24)
+    for sym in defs { if !sym.exported { tab.add(sym)? } }
+    let first_global = (tab.entries.len() / 24).to_u32()
+    for sym in defs { if sym.exported { tab.add(sym)? } }
+
+    // All calls (including local and tail calls) use PLT32. Undefined
+    // symbols follow definitions, in first-reference order.
+    let rela = std.bytes.Bytes.new()
+    for i in 0..layouts.len() {
+        let base = defs[xm.globals.len() + i].value
+        for fix in layouts[i] {
+            let name = match fix.target {
+                .Global(id) => {
+                    let .Some(n) = globals.get_cloned(id) else { fail ElfEmitError { message: "unknown global $id" } }
+                    n
+                }
+                .Callee(id) => {
+                    let n = xm.procs[i].callee_symbols[id.to_u64()]
+                    require_encoding(!objects.contains(n), "call targets an object")?
+                    if !tab.indices.contains(n) {
+                        tab.add(ElfSymbol { name: n.clone(), exported: true, section: 0, value: 0, size: 0 })?
+                    }
+                    n.clone()
+                }
+            }
+            let .Some(idx) = tab.indices.get_cloned(name) else { fail ElfEmitError { message: "unknown ELF symbol" } }
+            rela.push_u64_le(base + fix.offset)
+            rela.push_u32_le(if fix.target is .Global(_) { 2 } else { 4 })
+            rela.push_u32_le(idx)
+            rela.push_u64_le(fix.addend.to_u64())
+        }
+    }
+
+    let img = ElfImage.new()
+    img.section(".text", 1, 6, 16, 0, 0, 0, code.view_of(), 0)?
+    img.section(".rodata", 1, 2, ro_align, 0, 0, 0, rodata.view_of(), 0)?
+    img.section(".bss", 8, 3, bss_align, 0, 0, 0, [], bss)?
+    img.section(".rela.text", 4, 0x40, 8, ELF_SYMTAB, ELF_TEXT.to_u32(), 24, rela.view_of(), 0)?
+    img.section(".symtab", 2, 0, 8, ELF_STRTAB, first_global, 24, tab.entries.view_of(), 0)?
+    img.section(".strtab", 3, 0, 1, 0, 0, 0, tab.strings.view_of(), 0)?
+    let names = img.names.clone()
+    names.push_str(".shstrtab\0.note.GNU-stack\0")
+    img.section(".shstrtab", 3, 0, 1, 0, 0, 0, names.view_of(), 0)?
+    img.section(".note.GNU-stack", 1, 0, 1, 0, 0, 0, [], 0)?
+    require_encoding(img.headers.len() == ELF_DATA_OFFSET && img.names.view_of() == names.view_of(), "ELF table layout mismatch")?
+    img.headers.push_bytes(img.data.view_of())
+    std.bytes.Bytes.into_vec(move img.headers)
+}

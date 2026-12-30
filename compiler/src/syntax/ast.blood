@@ -1,0 +1,606 @@
+namespace mallow.syntax
+
+/// Arena index into `Module.exprs`.
+@derive(Copy, Eq, Show)
+pub struct ExprId {
+    pub idx: u32
+}
+
+/// Arena index into `Module.stmts`.
+@derive(Copy, Eq, Show)
+pub struct StmtId {
+    pub idx: u32
+}
+
+/// Arena index into `Module.types`.
+@derive(Copy, Eq, Show)
+pub struct TypeId {
+    pub idx: u32
+}
+
+/// Supported Mallow compilation targets.
+@derive(Copy, Eq, Show)
+pub enum TargetArch {
+    X86_64
+    Arm64
+    Wasm32
+    Ptx
+}
+
+pub fn TargetArch.name(t: TargetArch) -> str {
+    match t {
+        .X86_64 => "x86_64"
+        .Arm64 => "arm64"
+        .Wasm32 => "wasm32"
+        .Ptx => "ptx"
+    }
+}
+
+pub fn TargetArch.parse(name: str) -> Option<TargetArch> {
+    if name == "x86_64" || name == "x64" { return .Some(.X86_64) }
+    if name == "arm64" || name == "aarch64" { return .Some(.Arm64) }
+    if name == "wasm32" || name == "wasm" { return .Some(.Wasm32) }
+    if name == "ptx" || name == "cuda" { return .Some(.Ptx) }
+    .None
+}
+
+/// Target entry in a `target` declaration, e.g. `x86_64(+avx2, +bmi2)`.
+pub struct TargetSpec {
+    pub arch: TargetArch
+    pub features: Vec<str>
+    pub span: mallow.diag.Span
+}
+
+/// Primitive scalar and SIMD vector types in Mallow.
+@derive(Copy, Eq, Show)
+pub enum PrimType {
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    F16
+    F32
+    F32x4
+    U32x4
+    V128
+    V256
+    V512
+    Bool
+    Void
+}
+
+pub fn PrimType.name(p: PrimType) -> str {
+    match p {
+        .U8 => "u8"
+        .I8 => "i8"
+        .U16 => "u16"
+        .I16 => "i16"
+        .U32 => "u32"
+        .I32 => "i32"
+        .U64 => "u64"
+        .I64 => "i64"
+        .F16 => "f16"
+        .F32 => "f32"
+        .F32x4 => "f32x4"
+        .U32x4 => "u32x4"
+        .V128 => "v128"
+        .V256 => "v256"
+        .V512 => "v512"
+        .Bool => "bool"
+        .Void => "void"
+    }
+}
+
+pub fn PrimType.parse(name: str) -> Option<PrimType> {
+    if name == "u8" { return .Some(.U8) }
+    if name == "i8" { return .Some(.I8) }
+    if name == "u16" { return .Some(.U16) }
+    if name == "i16" { return .Some(.I16) }
+    if name == "u32" { return .Some(.U32) }
+    if name == "i32" { return .Some(.I32) }
+    if name == "u64" { return .Some(.U64) }
+    if name == "i64" { return .Some(.I64) }
+    if name == "f16" { return .Some(.F16) }
+    if name == "f32" { return .Some(.F32) }
+    if name == "f32x4" { return .Some(.F32x4) }
+    if name == "u32x4" { return .Some(.U32x4) }
+    if name == "v128" { return .Some(.V128) }
+    if name == "v256" { return .Some(.V256) }
+    if name == "v512" { return .Some(.V512) }
+    if name == "bool" { return .Some(.Bool) }
+    if name == "void" { return .Some(.Void) }
+    .None
+}
+
+pub fn PrimType.byte_size(p: PrimType) -> u32 {
+    match p {
+        .U8 => 1
+        .I8 => 1
+        .Bool => 1
+        .U16 => 2
+        .I16 => 2
+        .F16 => 2
+        .U32 => 4
+        .I32 => 4
+        .F32 => 4
+        .U64 => 8
+        .I64 => 8
+        .F32x4 => 16
+        .U32x4 => 16
+        .V128 => 16
+        .V256 => 32
+        .V512 => 64
+        .Void => 0
+    }
+}
+
+pub fn PrimType.align(p: PrimType) -> u32 {
+    let sz = p.byte_size()
+    if sz == 0 { 1 } else { sz }
+}
+
+/// AST type syntax.
+pub enum TypeKind {
+    Opt(TypeId)
+    Prim(PrimType)
+    Named(str)
+    Slice { elem: TypeId, is_mut: bool }
+    Pool { layout_name: str, is_mut: bool }
+    Index { repr: PrimType, pool_layout: str }
+    Count { repr: PrimType }
+    Ptr { target_name: str, is_mut: bool, is_bare: bool }
+    Vram { elem: TypeId, is_mut: bool }
+    Buffer { elem: TypeId, is_mut: bool }
+    Array { elem: TypeId, len_expr: ExprId }
+}
+
+pub struct TypeNode {
+    pub kind: TypeKind
+    pub span: mallow.diag.Span
+}
+
+/// Binary operators.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+pub fn BinOp.symbol(op: BinOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .BitAnd => "&"
+        .BitOr => "|"
+        .BitXor => "^"
+        .Shl => "<<"
+        .Shr => ">>"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+    }
+}
+
+/// Unary operators.
+@derive(Copy, Eq, Show)
+pub enum UnOp {
+    Neg
+    Not
+    BitNot
+    AddrOf
+}
+
+pub fn UnOp.symbol(op: UnOp) -> str {
+    match op {
+        .Neg => "-"
+        .Not => "!"
+        .BitNot => "~"
+        .AddrOf => "&"
+    }
+}
+
+/// Compound or plain assignment operators.
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    RemAssign
+    AndAssign
+    OrAssign
+    XorAssign
+    ShlAssign
+    ShrAssign
+}
+
+pub fn AssignOp.symbol(op: AssignOp) -> str {
+    match op {
+        .Assign => "="
+        .AddAssign => "+="
+        .SubAssign => "-="
+        .MulAssign => "*="
+        .DivAssign => "/="
+        .RemAssign => "%="
+        .AndAssign => "&="
+        .OrAssign => "|="
+        .XorAssign => "^="
+        .ShlAssign => "<<="
+        .ShrAssign => ">>="
+    }
+}
+
+pub fn AssignOp.to_binop(op: AssignOp) -> Option<BinOp> {
+    match op {
+        .Assign => .None
+        .AddAssign => .Some(.Add)
+        .SubAssign => .Some(.Sub)
+        .MulAssign => .Some(.Mul)
+        .DivAssign => .Some(.Div)
+        .RemAssign => .Some(.Rem)
+        .AndAssign => .Some(.BitAnd)
+        .OrAssign => .Some(.BitOr)
+        .XorAssign => .Some(.BitXor)
+        .ShlAssign => .Some(.Shl)
+        .ShrAssign => .Some(.Shr)
+    }
+}
+
+/// Named call argument `param: expr`.
+pub struct NamedArg {
+    pub name: str
+    pub value: ExprId
+    pub span: mallow.diag.Span
+}
+
+/// Expression node stored in `Module.exprs`.
+pub enum ExprKind {
+    IntLit { value: u64, raw: str }
+    FloatLit(str)
+    BoolLit(bool)
+    StrLit(str)
+    CharLit(u8)
+    Ident(str)
+    GlobalRef(str)
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId }
+    Unary { op: UnOp, operand: ExprId }
+    Field { base: ExprId, field: str }
+    Index { base: ExprId, index: ExprId }
+    Call { callee: str, args: Vec<ExprId> }
+    NamedCall { callee: str, args: Vec<NamedArg> }
+    PoolTagCast { layout_name: str, arg: ExprId }
+    Tuple(Vec<ExprId>)
+    ArrayLit(Vec<ExprId>)
+    Paren(ExprId)
+}
+
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: mallow.diag.Span
+}
+
+/// JSX attribute `name={expr}` or `name="str"`.
+pub struct JsxAttr {
+    pub name: str
+    pub value: ExprId
+    pub span: mallow.diag.Span
+}
+
+/// One arm of a `match target { arch => { ... }, _ => { ... } }` statement.
+/// `arch == .None` represents the wildcard `_` arm.
+pub struct TargetArm {
+    pub arch: Option<TargetArch>
+    pub body: Vec<StmtId>
+    pub span: mallow.diag.Span
+}
+
+/// Qualified enum alternatives. An empty list denotes the wildcard.
+pub struct MatchArm {
+    pub patterns: Vec<str>
+    pub body: Vec<StmtId>
+    pub span: mallow.diag.Span
+}
+
+/// Statement node stored in `Module.stmts`.
+pub enum StmtKind {
+    Lease { name: str, saved: bool, ty: Option<TypeId>, init: Option<ExprId> }
+    Slot { name: str, ty: TypeId, init: Option<ExprId> }
+    Shared { name: str, ty: TypeId }
+    Assign { target: ExprId, op: AssignOp, value: ExprId }
+    ExprStmt(ExprId)
+    If { cond: ExprId, then_body: Vec<StmtId>, else_body: Vec<StmtId> }
+    Loop { body: Vec<StmtId> }
+    While { cond: ExprId, body: Vec<StmtId> }
+    For { var: str, start: ExprId, end: ExprId, inclusive: bool, body: Vec<StmtId> }
+    Break
+    Continue
+    Return { value: Option<ExprId> }
+    ComptimeIf { cond: ExprId, then_body: Vec<StmtId>, else_body: Vec<StmtId> }
+    ComptimeFor {
+        var: str
+        var2: str
+        start: Option<ExprId>
+        end: Option<ExprId>
+        inclusive: bool
+        iter_expr: Option<ExprId>
+        body: Vec<StmtId>
+    }
+    ComptimeLet { name: str, value: ExprId }
+    Emit { ty: PrimType, value: ExprId }
+    Check { cond: ExprId, is_static: bool, pair_tag: str }
+    GlobalStore { name: str, value: ExprId }
+    Label(str)
+    CompileError(ExprId)
+    MatchEnum { subject: ExprId, arms: Vec<MatchArm> }
+    MatchTarget { arms: Vec<TargetArm> }
+    Jsx { tag: str, attrs: Vec<JsxAttr>, children: Vec<StmtId> }
+    Asm { mnemonic: str, operands: Vec<str> }
+    /// Hygienic scope emitted by Phase 2 `inline proc` / component expansion.
+    /// `Return` inside this scope assigns `ret_var` (if `.Some`) and jumps to scope exit.
+    InlineScope { ret_var: Option<str>, body: Vec<StmtId> }
+}
+
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: mallow.diag.Span
+}
+
+/// Constant declaration: `const N = 64;` or `const N: u64 = 64;`.
+pub struct ConstDecl {
+    pub name: str
+    pub ty: Option<TypeId>
+    pub value: ExprId
+    pub span: mallow.diag.Span
+}
+
+/// Read-only static data declaration.
+pub struct RodataDecl {
+    pub name: str
+    pub is_export: bool
+    pub is_cstr: bool
+    pub align_expr: Option<ExprId>
+    pub ty: Option<TypeId>
+    pub values: Vec<ExprId>
+    pub bytes_str: Option<str>
+    pub gen_body: Vec<StmtId>
+    pub emitted_bytes: Vec<u8>
+    pub emitted_elem_size: u32
+    pub emitted_elem_signed: bool
+    pub span: mallow.diag.Span
+}
+
+/// Mutable static global (`.bss`) declaration: `[export] global name: Type;`.
+pub struct GlobalDecl {
+    pub name: str
+    pub is_export: bool
+    pub ty: TypeId
+    pub init: Option<ExprId>
+    pub span: mallow.diag.Span
+}
+
+/// Field inside a `layout` declaration.
+pub struct LayoutField {
+    pub name: str
+    pub ty: TypeId
+    pub span: mallow.diag.Span
+}
+
+/// Layout declaration (explicit C-like record).
+pub struct LayoutDecl {
+    pub name: str
+    pub is_packed: bool
+    pub align_expr: Option<ExprId>
+    pub is_imported: bool
+    pub fields: Vec<LayoutField>
+    pub span: mallow.diag.Span
+}
+
+/// Enum variant inside an `enum` declaration.
+pub struct EnumVariant {
+    pub name: str
+    pub value: Option<ExprId>
+    pub span: mallow.diag.Span
+}
+
+/// Typed integer enum declaration: `enum MatchClass: u8 { ... }`.
+pub struct EnumDecl {
+    pub repr_attr: bool = false
+    pub name: str
+    pub repr: PrimType
+    pub variants: Vec<EnumVariant>
+    pub span: mallow.diag.Span
+}
+
+/// Procedure parameter.
+pub struct Param {
+    pub name: str
+    pub ty: TypeId
+    pub span: mallow.diag.Span
+}
+
+/// Procedure safety & execution category.
+@derive(Copy, Eq, Show)
+pub enum ProcKind {
+    Safe
+    Inline
+    Io
+    Gpu
+    Unsafe
+}
+
+/// Procedure declaration.
+pub struct ProcDecl {
+    pub name: str
+    pub kind: ProcKind
+    pub is_export: bool
+    pub params: Vec<Param>
+    pub ret_ty: Option<TypeId>
+    pub workgroup_expr: Option<ExprId>
+    pub requires_clauses: Vec<ExprId>
+    pub ensures_clauses: Vec<ExprId>
+    pub body: Vec<StmtId>
+    pub span: mallow.diag.Span
+}
+
+/// Parameterized JSX template component.
+pub struct ComponentDecl {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Vec<StmtId>
+    pub span: mallow.diag.Span
+}
+
+/// Module import declaration: `import "path.mlw";`, `import extern "path.mlw";`, or `import target "prefix";`.
+pub struct ImportDecl {
+    pub path: str
+    pub is_extern: bool
+    pub is_target: bool
+    pub span: mallow.diag.Span
+}
+
+/// External procedure declaration: `extern [io|unsafe] proc foo(...) -> T [requires ...] [clobbers(...)];`.
+pub struct ExternProcDecl {
+    pub name: str
+    pub kind: ProcKind
+    pub params: Vec<Param>
+    pub ret_ty: Option<TypeId>
+    pub requires_clauses: Vec<ExprId>
+    pub ensures_clauses: Vec<ExprId>
+    pub clobbers: Vec<str>
+    pub span: mallow.diag.Span
+}
+
+pub struct DistinctTypeDef {
+    pub name: str
+    pub base: PrimType
+    pub span: mallow.diag.Span
+}
+
+pub struct ProtocolTransition {
+    pub name: str
+    pub from_state: str
+    pub to_state: str
+    pub span: mallow.diag.Span
+}
+
+/// count(state) op bound
+pub struct ProtocolInvariant {
+    pub name: str
+    pub state: str
+    pub op: BinOp
+    pub bound: u32
+    pub span: mallow.diag.Span
+}
+
+pub enum ProtocolLiveness {
+    NoDeadlock
+    AlwaysCanReach(str)
+}
+
+pub struct ProtocolDecl {
+    pub name: str
+    pub slots: u32
+    pub states: Vec<str>
+    pub transitions: Vec<ProtocolTransition>
+    pub invariants: Vec<ProtocolInvariant>
+    pub liveness: Vec<ProtocolLiveness>
+    pub span: mallow.diag.Span
+}
+
+/// Compile-time or behavioral law declaration (`law name(x: u64) [for proc] { ... }`).
+pub struct LawDecl {
+    pub equiv: bool = false
+    pub name: str
+    pub params: Vec<Param>
+    pub for_proc: Option<str>
+    pub expr: ExprId
+    pub span: mallow.diag.Span
+}
+
+/// Flat arena-indexed AST for one Mallow module.
+pub struct Module {
+    pub distinct_types: Vec<DistinctTypeDef> = []
+    pub protocols: Vec<ProtocolDecl> = []
+    pub strict_tiger: bool
+    pub targets: Vec<TargetSpec>
+    pub imports: Vec<ImportDecl>
+    pub consts: Vec<ConstDecl>
+    pub rodatas: Vec<RodataDecl>
+    pub globals: Vec<GlobalDecl>
+    pub layouts: Vec<LayoutDecl>
+    pub enums: Vec<EnumDecl>
+    pub extern_procs: Vec<ExternProcDecl>
+    pub procs: Vec<ProcDecl>
+    pub components: Vec<ComponentDecl>
+    pub laws: Vec<LawDecl>
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub types: Vec<TypeNode>
+}
+
+pub fn Module.empty() -> Module {
+    Module {
+        strict_tiger: false
+        targets: []
+        imports: []
+        consts: []
+        rodatas: []
+        globals: []
+        layouts: []
+        enums: []
+        extern_procs: []
+        procs: []
+        components: []
+        laws: []
+        exprs: []
+        stmts: []
+        types: []
+    }
+}
+
+pub fn Module.add_expr(mut m: Module, move expr: Expr) -> ExprId {
+    let idx = m.exprs.len().to_u32()
+    m.exprs.push(move expr)
+    ExprId { idx }
+}
+
+pub fn Module.add_stmt(mut m: Module, move stmt: Stmt) -> StmtId {
+    let idx = m.stmts.len().to_u32()
+    m.stmts.push(move stmt)
+    StmtId { idx }
+}
+
+pub fn Module.add_type(mut m: Module, move ty: TypeNode) -> TypeId {
+    let idx = m.types.len().to_u32()
+    m.types.push(move ty)
+    TypeId { idx }
+}

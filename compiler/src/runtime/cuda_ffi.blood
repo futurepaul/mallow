@@ -1,0 +1,634 @@
+namespace mallow.runtime
+
+/// C-ABI device attributes returned by `mw_cuda_device_info`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct MwCudaDeviceInfo {
+    pub cc_major: i32
+    pub cc_minor: i32
+    pub sm_count: i32
+    pub mem_clock_khz: i32
+    pub mem_bus_width_bits: i32
+    pub l2_cache_bytes: i32
+    pub peak_bw_gb_s: f64
+}
+
+/// Zero-SDK CUDA Driver API service backed by `csrc/mw_cuda_shim.c` (`dlopen("libcuda.so.1")`).
+pub extern service MwCuda {
+    fn open() -> i32 = "mw_cuda_open"
+    fn device_info(mut out: MwCudaDeviceInfo) -> i32 = "mw_cuda_device_info"
+    fn device_name(mut buf: [u8]) -> i32 = "mw_cuda_device_name"
+    fn last_error(mut buf: [u8]) -> i32 = "mw_cuda_last_error"
+    fn module_load_ptx(ptx: [u8]) -> u64 = "mw_cuda_module_load_ptx"
+    fn module_unload(mod_h: u64) -> i32 = "mw_cuda_module_unload"
+    fn module_get_fn(mod_h: u64, name: [u8]) -> u64 = "mw_cuda_module_get_fn"
+    fn alloc(byte_size: u64) -> u64 = "mw_cuda_alloc"
+    fn free(dptr: u64) -> i32 = "mw_cuda_free"
+    fn htod_f32(dptr: u64, src: [f32]) -> i32 = "mw_cuda_htod_f32"
+    fn dtoh_f32(mut dst: [f32], dptr: u64) -> i32 = "mw_cuda_dtoh_f32"
+    fn launch_3buf(
+        fn_h: u64, grid_x: u32, block_x: u32,
+        p0: u64, l0: u64, p1: u64, l1: u64, p2: u64, l2: u64,
+        require_align16: i32, iters: u32, mut out_ms: f64
+    ) -> i32 = "mw_cuda_launch_3buf"
+    fn launch_3buf_f32(
+        fn_h: u64, grid_x: u32, block_x: u32,
+        p0: u64, l0: u64, p1: u64, l1: u64, p2: u64, l2: u64,
+        scalar_f32: f32, require_align16: i32, iters: u32, mut out_ms: f64
+    ) -> i32 = "mw_cuda_launch_3buf_f32"
+    fn launch_3buf_u32_f32(
+        fn_h: u64, grid_x: u32, block_x: u32,
+        p0: u64, l0: u64, p1: u64, l1: u64, p2: u64, l2: u64,
+        scalar_u32: u32, scalar_f32: f32, require_align16: i32, iters: u32, mut out_ms: f64
+    ) -> i32 = "mw_cuda_launch_3buf_u32_f32"
+    fn sync() -> i32 = "mw_cuda_sync"
+    fn launch_isolated(
+        ptx: [u8], fn_name: [u8],
+        grid_x: u32, block_x: u32,
+        elem_count: u64, ptr0_misalign: u64, timeout_ms: i32,
+        mut out_cuda_rc: i32
+    ) -> i32 = "mw_cuda_launch_isolated"
+}
+
+/// Summary of one live RTX GPU benchmark run with ABBA/BAAB interleaved timing,
+/// warmed A/A noise floor, L2-cached labeling, and f64 numerical reference parity.
+pub struct GpuBenchResult {
+    pub device_name: str
+    pub info: MwCudaDeviceInfo
+    pub kernel_name: str
+    pub elements: u64
+    pub bytes_moved: u64
+    pub l2_cached: bool
+    pub v4_ms: f64
+    pub v4_gb_s: f64
+    pub pct_peak: f64
+    pub baseline_ms: f64
+    pub baseline_gb_s: f64
+    pub speedup_x: f64
+    pub aa_noise_pct: f64
+    pub max_abs_err: f64
+    pub max_rel_err: f64
+    pub report_text: str
+}
+
+/// Result of a fork-isolated GPU sandbox execution (`mw_cuda_launch_isolated`).
+pub struct IsolatedLaunchResult {
+    pub status: i32
+    pub cuda_rc: i32
+    pub message: str
+}
+
+pub fn cuda_get_last_error() -> str needs { MwCuda } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = MwCuda.last_error(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+}
+
+pub fn cuda_get_device_name() -> str needs { MwCuda } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = MwCuda.device_name(mut buf)
+    if n <= 0 { return "CUDA GPU" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+}
+
+/// Run a kernel inside the pre-`cuInit` fork-isolated GPU sandbox with a strict timeout.
+/// Any hardware trap (e.g., `CUDA_ERROR_MISALIGNED_ADDRESS` / `ILLEGAL_ADDRESS`) returns
+/// a clean `IsolatedLaunchResult` without ever poisoning the parent's CUDA context!
+pub fn cuda_run_isolated(
+    ptx: str,
+    fn_name: str,
+    grid_x: u32,
+    block_x: u32,
+    elem_count: u64,
+    ptr0_misalign: u64,
+    timeout_ms: i32
+) -> IsolatedLaunchResult needs { MwCuda } {
+    let ptx_b = std.bytes.of_str(ptx)
+    let fn_b = std.bytes.of_str(fn_name)
+    let cuda_rc: i32 = 0
+    let st = MwCuda.launch_isolated(
+        ptx_b, fn_b, grid_x, block_x, elem_count, ptr0_misalign, timeout_ms, mut cuda_rc
+    )
+    let msg = cuda_get_last_error()
+    IsolatedLaunchResult { status: st, cuda_rc, message: msg }
+}
+
+/// Benchmark a verified Mallow GPU module (`swiglu_f32x4` or `rmsnorm_f32x4`) on the live
+/// NVIDIA GPU using resident VRAM buffers, ABBA/BAAB interleaved timing against a fair scalar
+/// PTX baseline, warmed A/A noise floor, honest L2-cached labeling (`< 32 MiB`), and `f64` parity!
+pub fn run_gpu_bench_module(
+    ir: mallow.ir.IrModule,
+    mb_per_buf: u64
+) -> Result<GpuBenchResult, str> needs { MwCuda } {
+    let open_rc = MwCuda.open()
+    if open_rc != 0 {
+        return .Err("CUDA driver unavailable (rc=$open_rc): ${cuda_get_last_error()}")
+    }
+    let info = MwCudaDeviceInfo {
+        cc_major: 0, cc_minor: 0, sm_count: 0,
+        mem_clock_khz: 0, mem_bus_width_bits: 0, l2_cache_bytes: 0, peak_bw_gb_s: 0.0
+    }
+    let _ = MwCuda.device_info(mut info)
+    let dev_name = cuda_get_device_name()
+
+    // Find the first `gpu proc`
+    let gpu_name: str = ""
+    let wg_size: u32 = 256
+    let gpu_param_count: u64 = 0
+    for pr in ir.procs {
+        if pr.kind is .Gpu {
+            gpu_name = pr.name.clone()
+            gpu_param_count = pr.abi_params.len()
+            if pr.workgroup_size > 0 { wg_size = pr.workgroup_size }
+            break
+        }
+    }
+    if gpu_name.is_empty() {
+        return .Err("module contains no `gpu proc` kernel to benchmark")
+    }
+
+    let ptx = mallow.emit.emit_ptx(ir)
+    let ptx_b = std.bytes.of_str(ptx)
+    let mod_h = MwCuda.module_load_ptx(ptx_b)
+    if mod_h == 0 {
+        return .Err("PTX JIT failed for '$gpu_name': ${cuda_get_last_error()}")
+    }
+    let fn_h = MwCuda.module_get_fn(mod_h, std.bytes.of_str(gpu_name))
+    if fn_h == 0 {
+        let _ = MwCuda.module_unload(mod_h)
+        return .Err("cuModuleGetFunction('$gpu_name') failed: ${cuda_get_last_error()}")
+    }
+
+    let base_ptx = scalar_baseline_ptx()
+    let base_mod = MwCuda.module_load_ptx(std.bytes.of_str(base_ptx))
+    if base_mod == 0 {
+        let _ = MwCuda.module_unload(mod_h)
+        return .Err("scalar baseline PTX JIT failed: ${cuda_get_last_error()}")
+    }
+
+    let res = if gpu_name.contains("rmsnorm") {
+        bench_rmsnorm_live(dev_name, info, gpu_name, wg_size, fn_h, base_mod, mb_per_buf, gpu_param_count == 5)
+    } else {
+        bench_swiglu_live(dev_name, info, gpu_name, wg_size, fn_h, base_mod, mb_per_buf)
+    }
+
+    let _ = MwCuda.module_unload(base_mod)
+    let _ = MwCuda.module_unload(mod_h)
+    res
+}
+
+priv fn bench_swiglu_live(
+    dev_name: str,
+    info: MwCudaDeviceInfo,
+    kernel_name: str,
+    wg_size: u32,
+    fn_v4: u64,
+    base_mod: u64,
+    mb_per_buf: u64
+) -> Result<GpuBenchResult, str> needs { MwCuda } {
+    let fn_scalar = MwCuda.module_get_fn(base_mod, std.bytes.of_str("scalar_swiglu_f32"))
+    if fn_scalar == 0 {
+        return .Err("missing scalar_swiglu_f32 baseline")
+    }
+
+    let eff_mb = if mb_per_buf == 0 { 32u64 } else { mb_per_buf }
+    let elems: u64 = ((eff_mb * 1024 * 1024) / 4 / 1024) * 1024
+    if elems < 4096 { elems = 4096 }
+    let byte_len = elems * 4
+
+    // Deterministic host data (non-trivial values across [-4, 4] and [-2.5, 2.5])
+    let h_gate: Vec<f32> = Vec.with_capacity(elems)
+    let h_up: Vec<f32> = Vec.with_capacity(elems)
+    for i in 0..elems {
+        let g = ((((i * 29 + 7) % 400).to_i64() - 200).to_f64() * 0.02).to_f32()
+        let u = ((((i * 53 + 13) % 200).to_i64() - 100).to_f64() * 0.025).to_f32()
+        h_gate.push(g)
+        h_up.push(u)
+    }
+
+    let d_gate = MwCuda.alloc(byte_len)
+    let d_up = MwCuda.alloc(byte_len)
+    let d_out = MwCuda.alloc(byte_len)
+    if d_gate == 0 || d_up == 0 || d_out == 0 {
+        if d_gate != 0 { let _ = MwCuda.free(d_gate) }
+        if d_up != 0 { let _ = MwCuda.free(d_up) }
+        if d_out != 0 { let _ = MwCuda.free(d_out) }
+        return .Err("VRAM allocation failed for swiglu_f32x4")
+    }
+
+    let _ = MwCuda.htod_f32(d_gate, h_gate)
+    let _ = MwCuda.htod_f32(d_up, h_up)
+
+    let grid_v4: u32 = (((elems / 4) + wg_size.to_u64() - 1) / wg_size.to_u64()).to_u32()
+    let grid_sc: u32 = ((elems + 255) / 256).to_u32()
+
+    // 1. Correctness & f64 reference parity check
+    let warm_ms: f64 = 0.0
+    let lrc = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, 1, mut warm_ms)
+    if lrc != 0 {
+        let _ = MwCuda.free(d_gate); let _ = MwCuda.free(d_up); let _ = MwCuda.free(d_out)
+        return .Err("swiglu_f32x4 launch failed (rc=$lrc): ${cuda_get_last_error()}")
+    }
+    let check_n: u64 = if elems < 16384 { elems } else { 16384 }
+    let h_out: Vec<f32> = Vec.filled(check_n, 0.0f32)
+    let _ = MwCuda.dtoh_f32(mut h_out, d_out)
+
+    let max_abs: f64 = 0.0
+    let max_rel: f64 = 0.0
+    for i in 0..check_n {
+        let g = h_gate[i].to_f64()
+        let u = h_up[i].to_f64()
+        let sig = 1.0 / (1.0 + std.f64.exp(0.0 - g))
+        let want = (g * sig) * u
+        let got = h_out[i].to_f64()
+        let ae = abs_f64(got - want)
+        let denom = if abs_f64(want) > 1e-6 { abs_f64(want) } else { 1e-6 }
+        let re = ae / denom
+        if ae > max_abs { max_abs = ae }
+        if re > max_rel { max_rel = re }
+    }
+
+    // 2. Warmup both kernels
+    let _ = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, 4, mut warm_ms)
+    let _ = MwCuda.launch_3buf(fn_scalar, grid_sc, 256, d_gate, elems, d_up, elems, d_out, elems, 0, 4, mut warm_ms)
+
+    // 3. Warmed A/A noise floor (6 pairs of verified kernel A vs A)
+    let aa_diffs: Vec<f64> = []
+    let inner_iters: u32 = if elems >= 4_194_304 { 10 } else { 20 }
+    for _ in 0..6 {
+        let t1: f64 = 0.0
+        let t2: f64 = 0.0
+        let _ = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, inner_iters, mut t1)
+        let _ = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, inner_iters, mut t2)
+        let mean = (t1 + t2) * 0.5
+        if mean > 0.0 {
+            aa_diffs.push(100.0 * abs_f64(t1 - t2) / mean)
+        }
+    }
+    let aa_noise = median_f64(aa_diffs)
+
+    // 4. Interleaved ABBA + BAAB timing (8 samples each of verified v4 A vs scalar baseline B)
+    let a_samples: Vec<f64> = []
+    let b_samples: Vec<f64> = []
+    for round in 0..4 {
+        let ta1: f64 = 0.0
+        let ta2: f64 = 0.0
+        let tb1: f64 = 0.0
+        let tb2: f64 = 0.0
+        if (round % 2) == 0 {
+            // ABBA
+            let _ = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, inner_iters, mut ta1)
+            let _ = MwCuda.launch_3buf(fn_scalar, grid_sc, 256, d_gate, elems, d_up, elems, d_out, elems, 0, inner_iters, mut tb1)
+            let _ = MwCuda.launch_3buf(fn_scalar, grid_sc, 256, d_gate, elems, d_up, elems, d_out, elems, 0, inner_iters, mut tb2)
+            let _ = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, inner_iters, mut ta2)
+        } else {
+            // BAAB
+            let _ = MwCuda.launch_3buf(fn_scalar, grid_sc, 256, d_gate, elems, d_up, elems, d_out, elems, 0, inner_iters, mut tb1)
+            let _ = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, inner_iters, mut ta1)
+            let _ = MwCuda.launch_3buf(fn_v4, grid_v4, wg_size, d_gate, elems, d_up, elems, d_out, elems, 1, inner_iters, mut ta2)
+            let _ = MwCuda.launch_3buf(fn_scalar, grid_sc, 256, d_gate, elems, d_up, elems, d_out, elems, 0, inner_iters, mut tb2)
+        }
+        a_samples.push(ta1); a_samples.push(ta2)
+        b_samples.push(tb1); b_samples.push(tb2)
+    }
+
+    let _ = MwCuda.free(d_gate)
+    let _ = MwCuda.free(d_up)
+    let _ = MwCuda.free(d_out)
+
+    let v4_ms = median_f64(a_samples)
+    let base_ms = median_f64(b_samples)
+    let bytes_moved = elems * 4 * 3
+    let v4_gb_s = if v4_ms > 0.0 { bytes_moved.to_f64() / (v4_ms * 1_000_000.0) } else { 0.0 }
+    let base_gb_s = if base_ms > 0.0 { bytes_moved.to_f64() / (base_ms * 1_000_000.0) } else { 0.0 }
+    let pct_peak = if info.peak_bw_gb_s > 0.0 { 100.0 * v4_gb_s / info.peak_bw_gb_s } else { 0.0 }
+    let speedup_x = if v4_ms > 0.0 { base_ms / v4_ms } else { 0.0 }
+    let l2_cached = bytes_moved < 32 * 1024 * 1024 || (info.peak_bw_gb_s > 0.0 && v4_gb_s > info.peak_bw_gb_s * 1.05)
+
+    let text = format_gpu_bench_report(
+        dev_name, info, kernel_name, elems, bytes_moved, l2_cached,
+        v4_ms, v4_gb_s, pct_peak, base_ms, base_gb_s, speedup_x, aa_noise, max_abs, max_rel
+    )
+    .Ok(GpuBenchResult {
+        device_name: dev_name.clone(), info, kernel_name: kernel_name.clone(), elements: elems, bytes_moved, l2_cached,
+        v4_ms, v4_gb_s, pct_peak, baseline_ms: base_ms, baseline_gb_s: base_gb_s,
+        speedup_x, aa_noise_pct: aa_noise, max_abs_err: max_abs, max_rel_err: max_rel,
+        report_text: text
+    })
+}
+
+priv fn launch_rmsnorm_v4(
+    fn_v4: u64,
+    wg_size: u32,
+    d_x: u64,
+    d_w: u64,
+    d_out: u64,
+    elems: u64,
+    eps: f32,
+    iters: u32,
+    has_cols_param: bool,
+    mut out_ms: f64
+) -> i32 needs { MwCuda } {
+    if has_cols_param {
+        MwCuda.launch_3buf_u32_f32(fn_v4, 1, wg_size, d_x, elems, d_w, elems, d_out, elems, elems.to_u32(), eps, 1, iters, mut out_ms)
+    } else {
+        MwCuda.launch_3buf_f32(fn_v4, 1, wg_size, d_x, elems, d_w, elems, d_out, elems, eps, 1, iters, mut out_ms)
+    }
+}
+
+priv fn bench_rmsnorm_live(
+    dev_name: str,
+    info: MwCudaDeviceInfo,
+    kernel_name: str,
+    wg_size: u32,
+    fn_v4: u64,
+    base_mod: u64,
+    mb_per_buf: u64,
+    has_cols_param: bool
+) -> Result<GpuBenchResult, str> needs { MwCuda } {
+    let fn_scalar = MwCuda.module_get_fn(base_mod, std.bytes.of_str("scalar_rmsnorm_f32"))
+    if fn_scalar == 0 {
+        return .Err("missing scalar_rmsnorm_f32 baseline")
+    }
+
+    // Single-CTA RMSNorm over `elems` floats (default 1 MiB = 262,144 elems, or `--mb N`)
+    let elems: u64 = if mb_per_buf == 0 { 262_144u64 } else { ((mb_per_buf * 1024 * 1024) / 4 / 1024) * 1024 }
+    if elems < 4096 { elems = 4096 }
+    let byte_len = elems * 4
+    let eps: f32 = 0.00001f32
+
+    let h_x: Vec<f32> = Vec.with_capacity(elems)
+    let h_w: Vec<f32> = Vec.with_capacity(elems)
+    for i in 0..elems {
+        let xv = ((((i * 37 + 11) % 200).to_i64() - 100).to_f64() * 0.015).to_f32()
+        let wv = (0.5 + (((i * 19 + 3) % 100).to_f64() * 0.01)).to_f32()
+        h_x.push(xv)
+        h_w.push(wv)
+    }
+
+    let d_x = MwCuda.alloc(byte_len)
+    let d_w = MwCuda.alloc(byte_len)
+    let d_out = MwCuda.alloc(byte_len)
+    if d_x == 0 || d_w == 0 || d_out == 0 {
+        if d_x != 0 { let _ = MwCuda.free(d_x) }
+        if d_w != 0 { let _ = MwCuda.free(d_w) }
+        if d_out != 0 { let _ = MwCuda.free(d_out) }
+        return .Err("VRAM allocation failed for rmsnorm_f32x4")
+    }
+
+    let _ = MwCuda.htod_f32(d_x, h_x)
+    let _ = MwCuda.htod_f32(d_w, h_w)
+
+    // 1. Correctness & f64 reference parity check
+    let warm_ms: f64 = 0.0
+    let lrc = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, 1, has_cols_param, mut warm_ms)
+    if lrc != 0 {
+        let _ = MwCuda.free(d_x); let _ = MwCuda.free(d_w); let _ = MwCuda.free(d_out)
+        return .Err("$kernel_name launch failed (rc=$lrc): ${cuda_get_last_error()}")
+    }
+    let h_out: Vec<f32> = Vec.filled(elems, 0.0f32)
+    let _ = MwCuda.dtoh_f32(mut h_out, d_out)
+
+    let sum_sq: f64 = 0.0
+    for i in 0..elems {
+        let xf = h_x[i].to_f64()
+        sum_sq += xf * xf
+    }
+    let inv_rms = 1.0 / std.f64.sqrt(sum_sq / elems.to_f64() + eps.to_f64())
+
+    let check_n: u64 = if elems < 16384 { elems } else { 16384 }
+    let max_abs: f64 = 0.0
+    let max_rel: f64 = 0.0
+    for i in 0..check_n {
+        let want = (h_x[i].to_f64() * inv_rms) * h_w[i].to_f64()
+        let got = h_out[i].to_f64()
+        let ae = abs_f64(got - want)
+        let denom = if abs_f64(want) > 1e-6 { abs_f64(want) } else { 1e-6 }
+        let re = ae / denom
+        if ae > max_abs { max_abs = ae }
+        if re > max_rel { max_rel = re }
+    }
+
+    // 2. Warmup + warmed A/A noise floor + interleaved ABBA/BAAB
+    let _ = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, 4, has_cols_param, mut warm_ms)
+    let _ = MwCuda.launch_3buf_f32(fn_scalar, 1, 256, d_x, elems, d_w, elems, d_out, elems, eps, 0, 4, mut warm_ms)
+
+    let inner_iters: u32 = 20
+    let aa_diffs: Vec<f64> = []
+    for _ in 0..6 {
+        let t1: f64 = 0.0
+        let t2: f64 = 0.0
+        let _ = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, inner_iters, has_cols_param, mut t1)
+        let _ = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, inner_iters, has_cols_param, mut t2)
+        let mean = (t1 + t2) * 0.5
+        if mean > 0.0 { aa_diffs.push(100.0 * abs_f64(t1 - t2) / mean) }
+    }
+    let aa_noise = median_f64(aa_diffs)
+
+    let a_samples: Vec<f64> = []
+    let b_samples: Vec<f64> = []
+    for round in 0..4 {
+        let ta1: f64 = 0.0
+        let ta2: f64 = 0.0
+        let tb1: f64 = 0.0
+        let tb2: f64 = 0.0
+        if (round % 2) == 0 {
+            let _ = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, inner_iters, has_cols_param, mut ta1)
+            let _ = MwCuda.launch_3buf_f32(fn_scalar, 1, 256, d_x, elems, d_w, elems, d_out, elems, eps, 0, inner_iters, mut tb1)
+            let _ = MwCuda.launch_3buf_f32(fn_scalar, 1, 256, d_x, elems, d_w, elems, d_out, elems, eps, 0, inner_iters, mut tb2)
+            let _ = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, inner_iters, has_cols_param, mut ta2)
+        } else {
+            let _ = MwCuda.launch_3buf_f32(fn_scalar, 1, 256, d_x, elems, d_w, elems, d_out, elems, eps, 0, inner_iters, mut tb1)
+            let _ = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, inner_iters, has_cols_param, mut ta1)
+            let _ = launch_rmsnorm_v4(fn_v4, wg_size, d_x, d_w, d_out, elems, eps, inner_iters, has_cols_param, mut ta2)
+            let _ = MwCuda.launch_3buf_f32(fn_scalar, 1, 256, d_x, elems, d_w, elems, d_out, elems, eps, 0, inner_iters, mut tb2)
+        }
+        a_samples.push(ta1); a_samples.push(ta2)
+        b_samples.push(tb1); b_samples.push(tb2)
+    }
+
+    let _ = MwCuda.free(d_x)
+    let _ = MwCuda.free(d_w)
+    let _ = MwCuda.free(d_out)
+
+    let v4_ms = median_f64(a_samples)
+    let base_ms = median_f64(b_samples)
+    // Two-pass RMSNorm moves: read x (pass1) + read x, read w, write out (pass2) = 4 * elems * 4 bytes
+    let bytes_moved = elems * 4 * 4
+    let v4_gb_s = if v4_ms > 0.0 { bytes_moved.to_f64() / (v4_ms * 1_000_000.0) } else { 0.0 }
+    let base_gb_s = if base_ms > 0.0 { bytes_moved.to_f64() / (base_ms * 1_000_000.0) } else { 0.0 }
+    let pct_peak = if info.peak_bw_gb_s > 0.0 { 100.0 * v4_gb_s / info.peak_bw_gb_s } else { 0.0 }
+    let speedup_x = if v4_ms > 0.0 { base_ms / v4_ms } else { 0.0 }
+    let l2_cached = bytes_moved < 32 * 1024 * 1024 || (info.peak_bw_gb_s > 0.0 && v4_gb_s > info.peak_bw_gb_s * 1.05)
+
+    let text = format_gpu_bench_report(
+        dev_name, info, kernel_name, elems, bytes_moved, l2_cached,
+        v4_ms, v4_gb_s, pct_peak, base_ms, base_gb_s, speedup_x, aa_noise, max_abs, max_rel
+    )
+    .Ok(GpuBenchResult {
+        device_name: dev_name.clone(), info, kernel_name: kernel_name.clone(), elements: elems, bytes_moved, l2_cached,
+        v4_ms, v4_gb_s, pct_peak, baseline_ms: base_ms, baseline_gb_s: base_gb_s,
+        speedup_x, aa_noise_pct: aa_noise, max_abs_err: max_abs, max_rel_err: max_rel,
+        report_text: text
+    })
+}
+
+priv fn format_gpu_bench_report(
+    dev_name: str,
+    info: MwCudaDeviceInfo,
+    kernel_name: str,
+    elems: u64,
+    bytes_moved: u64,
+    l2_cached: bool,
+    v4_ms: f64,
+    v4_gb_s: f64,
+    pct_peak: f64,
+    base_ms: f64,
+    base_gb_s: f64,
+    speedup_x: f64,
+    aa_noise: f64,
+    max_abs: f64,
+    max_rel: f64
+) -> str {
+    let mem_tag = if l2_cached { "[L2-cached]" } else { "[DRAM]" }
+    let mb_moved = bytes_moved.to_f64() / (1024.0 * 1024.0)
+    let parity_tag = if max_rel < 1e-4 { "PASS (rtol < 1e-4)" } else { "FAIL" }
+    let out: str = "GPU: $dev_name (CC ${info.cc_major}.${info.cc_minor}, ${info.sm_count} SMs, peak ${fmt_f1(info.peak_bw_gb_s)} GB/s)\n"
+    out.push("kernel: $kernel_name | elems=$elems | traffic=${fmt_f1(mb_moved)} MiB $mem_tag\n")
+    out.push("  ABBA/BAAB verified f32x4 : ${fmt_f4(v4_ms)} ms | ${fmt_f1(v4_gb_s)} GB/s (${fmt_f1(pct_peak)}% peak)\n")
+    out.push("  ABBA/BAAB scalar PTX base: ${fmt_f4(base_ms)} ms | ${fmt_f1(base_gb_s)} GB/s | speedup=${fmt_f2(speedup_x)}x\n")
+    out.push("  warmed A/A noise floor   : ${fmt_f2(aa_noise)}%\n")
+    out.push("  f64 reference parity     : max_abs=${fmt_f6(max_abs)}, max_rel=${fmt_f6(max_rel)} -> $parity_tag\n")
+    out
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn median_f64(vals: Vec<f64>) -> f64 {
+    if vals.is_empty() { return 0.0 }
+    let a = vals.clone()
+    let n = a.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if a[j] < a[i] {
+                let tmp = a[i]
+                a[i] = a[j]
+                a[j] = tmp
+            }
+        }
+    }
+    if (n % 2) == 1 { a[n / 2] } else { (a[n / 2 - 1] + a[n / 2]) * 0.5 }
+}
+
+priv fn fmt_fixed(v: f64, decimals: u32) -> str {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scale: u64 = 1
+    for _ in 0..decimals { scale *= 10 }
+    let scaled = (av * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let fs = "$frac"
+    while fs.len() < decimals.to_u64() {
+        fs = "0$fs"
+    }
+    let sign = if neg { "-" } else { "" }
+    "${sign}${whole}.${fs}"
+}
+
+priv fn fmt_f1(v: f64) -> str { fmt_fixed(v, 1) }
+priv fn fmt_f2(v: f64) -> str { fmt_fixed(v, 2) }
+priv fn fmt_f4(v: f64) -> str { fmt_fixed(v, 4) }
+priv fn fmt_f6(v: f64) -> str { fmt_fixed(v, 6) }
+
+/// Fair scalar PTX baselines (no v4 vectorization, no warp shuffles) matching Mallow's
+/// `(ptr: u64, len: u64)` fat-handle ABI for honest ABBA/BAAB apples-to-apples comparison!
+priv fn scalar_baseline_ptx() -> str {
+    let s: str = ".version 8.5\n.target sm_80\n.address_size 64\n\n"
+    s.push(".visible .entry scalar_swiglu_f32(\n")
+    s.push("    .param .u64 p_g, .param .u64 p_gl,\n")
+    s.push("    .param .u64 p_u, .param .u64 p_ul,\n")
+    s.push("    .param .u64 p_o, .param .u64 p_ol\n")
+    s.push(")\n.reqntid 256, 1, 1\n{\n")
+    s.push("    .reg .u32 %t0, %t1, %t2, %gid;\n")
+    s.push("    .reg .u64 %gp, %up, %op, %n, %gid64, %off, %addr;\n")
+    s.push("    .reg .f32 %g, %u, %e, %s, %o;\n")
+    s.push("    .reg .pred %p;\n")
+    s.push("    ld.param.u64 %gp, [p_g]; ld.param.u64 %n, [p_gl];\n")
+    s.push("    ld.param.u64 %up, [p_u]; ld.param.u64 %op, [p_o];\n")
+    s.push("    mov.u32 %t0, %ctaid.x; mov.u32 %t1, %ntid.x; mov.u32 %t2, %tid.x;\n")
+    s.push("    mad.lo.u32 %gid, %t0, %t1, %t2;\n")
+    s.push("    cvt.u64.u32 %gid64, %gid;\n")
+    s.push("    setp.ge.u64 %p, %gid64, %n;\n")
+    s.push("    @%p bra $$L_sswi_e;\n")
+    s.push("    mul.lo.u64 %off, %gid64, 4;\n")
+    s.push("    add.u64 %addr, %gp, %off; ld.global.f32 %g, [%addr];\n")
+    s.push("    add.u64 %addr, %up, %off; ld.global.f32 %u, [%addr];\n")
+    s.push("    mul.f32 %e, %g, 0fBFB8AA3B;\n")
+    s.push("    ex2.approx.f32 %e, %e;\n")
+    s.push("    add.f32 %e, %e, 0f3F800000;\n")
+    s.push("    rcp.approx.f32 %s, %e;\n")
+    s.push("    mul.f32 %s, %g, %s;\n")
+    s.push("    mul.f32 %o, %s, %u;\n")
+    s.push("    add.u64 %addr, %op, %off; st.global.f32 [%addr], %o;\n")
+    s.push("$$L_sswi_e:\n    ret;\n}\n\n")
+    s.push(".visible .entry scalar_rmsnorm_f32(\n")
+    s.push("    .param .u64 p_x, .param .u64 p_xl,\n")
+    s.push("    .param .u64 p_w, .param .u64 p_wl,\n")
+    s.push("    .param .u64 p_o, .param .u64 p_ol,\n")
+    s.push("    .param .f32 p_eps\n")
+    s.push(")\n.reqntid 256, 1, 1\n{\n")
+    s.push("    .reg .u32 %ltid, %s, %other_i;\n")
+    s.push("    .reg .u64 %xp, %wp, %op, %n, %i, %off, %addr;\n")
+    s.push("    .reg .f32 %eps, %acc, %v, %w, %other, %inv, %fn;\n")
+    s.push("    .reg .pred %p;\n")
+    s.push("    .shared .align 16 .b8 sh[1024];\n")
+    s.push("    ld.param.u64 %xp, [p_x]; ld.param.u64 %n, [p_xl];\n")
+    s.push("    ld.param.u64 %wp, [p_w]; ld.param.u64 %op, [p_o];\n")
+    s.push("    ld.param.f32 %eps, [p_eps];\n")
+    s.push("    mov.u32 %ltid, %tid.x;\n")
+    s.push("    mov.f32 %acc, 0f00000000;\n")
+    s.push("    cvt.u64.u32 %i, %ltid;\n")
+    s.push("$$L_srms_1:\n")
+    s.push("    setp.ge.u64 %p, %i, %n;\n")
+    s.push("    @%p bra $$L_srms_1e;\n")
+    s.push("    mul.lo.u64 %off, %i, 4; add.u64 %addr, %xp, %off;\n")
+    s.push("    ld.global.f32 %v, [%addr];\n")
+    s.push("    fma.rn.f32 %acc, %v, %v, %acc;\n")
+    s.push("    add.u64 %i, %i, 256;\n")
+    s.push("    bra $$L_srms_1;\n")
+    s.push("$$L_srms_1e:\n")
+    s.push("    mul.wide.u32 %off, %ltid, 4; mov.u64 %addr, sh; add.u64 %addr, %addr, %off;\n")
+    s.push("    st.shared.f32 [%addr], %acc;\n")
+    s.push("    mov.u32 %s, 128;\n")
+    s.push("$$L_srms_red:\n")
+    s.push("    bar.sync 0;\n")
+    s.push("    setp.ge.u32 %p, %ltid, %s;\n")
+    s.push("    @%p bra $$L_srms_skip;\n")
+    s.push("    add.u32 %other_i, %ltid, %s;\n")
+    s.push("    mul.wide.u32 %off, %other_i, 4; mov.u64 %addr, sh; add.u64 %addr, %addr, %off;\n")
+    s.push("    ld.shared.f32 %other, [%addr];\n")
+    s.push("    mul.wide.u32 %off, %ltid, 4; mov.u64 %addr, sh; add.u64 %addr, %addr, %off;\n")
+    s.push("    ld.shared.f32 %v, [%addr]; add.f32 %v, %v, %other; st.shared.f32 [%addr], %v;\n")
+    s.push("$$L_srms_skip:\n")
+    s.push("    shr.b32 %s, %s, 1; setp.gt.u32 %p, %s, 0; @%p bra $$L_srms_red;\n")
+    s.push("    bar.sync 0;\n")
+    s.push("    ld.shared.f32 %acc, [sh];\n")
+    s.push("    cvt.rn.f32.u64 %fn, %n; div.rn.f32 %acc, %acc, %fn;\n")
+    s.push("    add.f32 %acc, %acc, %eps; rsqrt.approx.f32 %inv, %acc;\n")
+    s.push("    cvt.u64.u32 %i, %ltid;\n")
+    s.push("$$L_srms_2:\n")
+    s.push("    setp.ge.u64 %p, %i, %n;\n")
+    s.push("    @%p bra $$L_srms_2e;\n")
+    s.push("    mul.lo.u64 %off, %i, 4;\n")
+    s.push("    add.u64 %addr, %xp, %off; ld.global.f32 %v, [%addr];\n")
+    s.push("    add.u64 %addr, %wp, %off; ld.global.f32 %w, [%addr];\n")
+    s.push("    mul.f32 %v, %v, %inv; mul.f32 %v, %v, %w;\n")
+    s.push("    add.u64 %addr, %op, %off; st.global.f32 [%addr], %v;\n")
+    s.push("    add.u64 %i, %i, 256;\n")
+    s.push("    bra $$L_srms_2;\n")
+    s.push("$$L_srms_2e:\n    ret;\n}\n")
+    s
+}

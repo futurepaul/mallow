@@ -1,0 +1,946 @@
+// examples/assemblium/util_url.mlw
+// 100%-SAFE, Lean-certified x86-64 URL parser, resolver & encoder ported from
+// abedelez/assemblium/src/util.asm (Constitution Phase 1: zero `unsafe`, zero bare `ptr`).
+//
+// Preserves exact binary parity with `layout Url` (1088 bytes) from `abi.mlw` while
+// eliminating every bare pointer, external unsafe call, stack-alignment hazard,
+// buffer-cap underflow, and unguarded 8-byte scheme write.
+
+target x86_64;
+
+import "abi.mlw";
+import target "../../std/std";
+
+const URL_STRUCT_SIZE  = 1088;
+const URL_OFF_SCHEME   = 0;
+const URL_OFF_PORT     = 4;
+const URL_OFF_HOST_LEN = 8;
+const URL_OFF_PATH_LEN = 12;
+const URL_OFF_HOST     = 16;
+const URL_OFF_PATH     = 272;
+
+law url_layout_offsets_exact {
+  URL_STRUCT_SIZE == sizeof(Url)
+    && URL_OFF_SCHEME == offsetof(Url, scheme)
+    && URL_OFF_PORT == offsetof(Url, port)
+    && URL_OFF_HOST_LEN == offsetof(Url, host_len)
+    && URL_OFF_PATH_LEN == offsetof(Url, path_len)
+    && URL_OFF_HOST == offsetof(Url, host)
+    && URL_OFF_PATH == offsetof(Url, path)
+    && URL_OFF_HOST + HOST_MAX_LEN == URL_OFF_PATH
+    && URL_OFF_PATH + PATH_MAX_LEN <= URL_STRUCT_SIZE
+}
+
+rodata str_http_pre:   bytes = "http://";
+rodata str_https_pre:  bytes = "https://";
+rodata str_file_pre:   bytes = "file://";
+rodata str_http_col:   bytes = "http:";
+rodata str_https_col:  bytes = "https:";
+rodata url_hex_digits: bytes = "0123456789abcdef";
+
+// Comptime-generated 256-byte RFC 3986 / form-urlencoded char class table:
+//   0 = percent-escape (%XX)
+//   1 = unreserved safe byte (A-Z, a-z, 0-9, '-', '_', '.', '~')
+//   2 = space (' ' -> '+')
+rodata url_char_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if (c >= 'A' && c <= 'Z')
+      || (c >= 'a' && c <= 'z')
+      || (c >= '0' && c <= '9')
+      || c == '-' || c == '_' || c == '.' || c == '~'
+    {
+      emit u8(1);
+    } else if c == ' ' {
+      emit u8(2);
+    } else {
+      emit u8(0);
+    }
+  }
+}
+
+// 256-byte ASCII whitespace classifier: 1 for ' ', '\t', '\n', '\r'; 0 otherwise.
+rodata url_ws_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      emit u8(1);
+    } else {
+      emit u8(0);
+    }
+  }
+}
+
+// Pure-v2 little-endian u32 read/write helpers over byte slices (preserves exact `Url` ABI).
+proc url_read_u32_le(s: slice<u8>, off: u64) -> u32 {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease b: u32 = 0;
+  lease acc: u32 = 0;
+
+  if i >= s.len { return 0; }
+  rem -= i;
+  if rem < 4 { return 0; }
+
+  acc = s[i];
+  i += 1;
+  b = s[i];
+  b <<= 8;
+  acc |= b;
+  i += 1;
+  b = s[i];
+  b <<= 16;
+  acc |= b;
+  i += 1;
+  b = s[i];
+  b <<= 24;
+  acc |= b;
+  return acc;
+}
+
+proc url_write_u32_le(s: mut slice<u8>, off: u64, val: u32) {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease v: u32 = val;
+  lease b: u32 = 0;
+
+  if i >= s.len { return; }
+  rem -= i;
+  if rem < 4 { return; }
+
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  return;
+}
+
+// Helper: compares `src[off..end_pos]` case-insensitively against a scheme literal:
+//   lit_id == 0 -> "https://" (8B)
+//   lit_id == 1 -> "http://"  (7B)
+//   lit_id == 2 -> "file://"  (7B)
+proc url_eq_ci_scheme(src: slice<u8>, off: u64, end_pos: u64, lit_id: u32) -> u64 {
+  lease pos: u64 = 0;
+  lease ch: u32 = 0;
+  lease wb: u32 = 0;
+  lease rem: u64 = 0;
+
+  if off >= end_pos { return 0; }
+  if end_pos > src.len { return 0; }
+  rem = end_pos - off;
+
+  if lit_id == 0 {
+    if rem < 8 { return 0; }
+    for i in 0..8 {
+      wb = str_https_pre[i];
+      pos = off + i;
+      if pos >= src.len { return 0; }
+      ch = src[pos];
+      if ch >= 'A' {
+        if ch <= 'Z' { ch += 32; }
+      }
+      if ch != wb { return 0; }
+    }
+    return 1;
+  }
+
+  if rem < 7 { return 0; }
+  if lit_id == 1 {
+    for i in 0..7 {
+      wb = str_http_pre[i];
+      pos = off + i;
+      if pos >= src.len { return 0; }
+      ch = src[pos];
+      if ch >= 'A' {
+        if ch <= 'Z' { ch += 32; }
+      }
+      if ch != wb { return 0; }
+    }
+    return 1;
+  }
+
+  for i in 0..7 {
+    wb = str_file_pre[i];
+    pos = off + i;
+    if pos >= src.len { return 0; }
+    ch = src[pos];
+    if ch >= 'A' {
+      if ch <= 'Z' { ch += 32; }
+    }
+    if ch != wb { return 0; }
+  }
+  return 1;
+}
+
+// Helper: appends a static protocol literal into `dst[pos..dst.len - 1]` (reserving NUL):
+//   0 = "https://" (8B), 1 = "http://" (7B), 2 = "file://" (7B), 3 = "http:" (5B), 4 = "https:" (6B)
+proc url_append_lit(dst: mut slice<u8>, pos: u64, lit_id: u32) -> u64 {
+  lease cur: u64 = pos;
+  lease rem: u64 = 0;
+  lease ch: u32 = 0;
+
+  if lit_id == 0 {
+    for i in 0..8 {
+      if cur >= dst.len { break; }
+      rem = dst.len - cur;
+      if rem <= 1 { break; }
+      ch = str_https_pre[i];
+      dst[cur] = ch;
+      cur += 1;
+    }
+    return cur;
+  }
+  if lit_id == 1 {
+    for i in 0..7 {
+      if cur >= dst.len { break; }
+      rem = dst.len - cur;
+      if rem <= 1 { break; }
+      ch = str_http_pre[i];
+      dst[cur] = ch;
+      cur += 1;
+    }
+    return cur;
+  }
+  if lit_id == 2 {
+    for i in 0..7 {
+      if cur >= dst.len { break; }
+      rem = dst.len - cur;
+      if rem <= 1 { break; }
+      ch = str_file_pre[i];
+      dst[cur] = ch;
+      cur += 1;
+    }
+    return cur;
+  }
+  if lit_id == 3 {
+    for i in 0..5 {
+      if cur >= dst.len { break; }
+      rem = dst.len - cur;
+      if rem <= 1 { break; }
+      ch = str_http_col[i];
+      dst[cur] = ch;
+      cur += 1;
+    }
+    return cur;
+  }
+  for i in 0..6 {
+    if cur >= dst.len { break; }
+    rem = dst.len - cur;
+    if rem <= 1 { break; }
+    ch = str_https_col[i];
+    dst[cur] = ch;
+    cur += 1;
+  }
+  return cur;
+}
+
+// Helper: parses strict decimal port in `src[start..end_pos]` -> 1..=65535 or -1.
+proc url_parse_port(src: slice<u8>, start: u64, end_pos: u64) -> i64 {
+  lease idx: u64 = start;
+  lease acc: u64 = 0;
+  lease tmp: u64 = 0;
+  lease ch: u64 = 0;
+  lease res: i64 = 0;
+
+  if end_pos > src.len { return -1; }
+  if start >= end_pos { return -1; }
+
+  while idx < end_pos {
+    if idx >= src.len { return -1; }
+    ch = src[idx];
+    if ch < '0' { return -1; }
+    if ch > '9' { return -1; }
+    ch -= '0';
+    tmp = acc;
+    acc <<= 3;
+    tmp <<= 1;
+    acc += tmp;
+    acc += ch;
+    if acc > 65535 { return -1; }
+    idx += 1;
+  }
+
+  if acc == 0 { return -1; }
+  res = acc;
+  return res;
+}
+
+// Helper: copies up to `max_cnt` bytes from `src[src_off..]` into `dst[dst_off..]`, returns bytes copied.
+// `dst_spec = (dst_off << 32) | max_cnt` keeps all arguments in <= 6 SysV64 registers.
+proc url_copy_field(
+  dst: mut slice<u8>,
+  src: slice<u8>,
+  src_off: u64,
+  dst_spec: u64
+) -> u64 {
+  lease saved dpos: u64 = dst_spec >> 32;
+  lease saved rem_cnt: u64 = dst_spec & 0xFFFFFFFF;
+  lease saved spos: u64 = src_off;
+  lease saved written: u64 = 0;
+  lease ch: u32 = 0;
+
+  while written < rem_cnt {
+    if spos >= src.len { break; }
+    if dpos >= dst.len { break; }
+    ch = src[spos];
+    dst[dpos] = ch;
+    spos += 1;
+    dpos += 1;
+    written += 1;
+  }
+
+  return written;
+}
+
+// Helper: appends `src[src_off..src.len]` into `dst[pos..dst.len - 1]` (reserving NUL).
+proc url_append_from(
+  dst: mut slice<u8>,
+  pos: u64,
+  src: slice<u8>,
+  src_off: u64
+) -> u64 {
+  lease saved cur: u64 = pos;
+  lease saved rem: u64 = 0;
+  lease saved spos: u64 = src_off;
+  lease ch: u32 = 0;
+
+  while spos < src.len {
+    if cur >= dst.len { break; }
+    rem = dst.len - cur;
+    if rem <= 1 { break; }
+    ch = src[spos];
+    dst[cur] = ch;
+    spos += 1;
+    cur += 1;
+  }
+
+  return cur;
+}
+
+// Helper: appends `src[off..end_pos]` (`span = (end_pos << 32) | off`) into `dst[pos..dst.len - 1]`.
+proc url_append_span(
+  dst: mut slice<u8>,
+  pos: u64,
+  src: slice<u8>,
+  span: u64
+) -> u64 {
+  lease saved cur: u64 = pos;
+  lease saved rem: u64 = 0;
+  lease saved spos: u64 = span & 0xFFFFFFFF;
+  lease saved send: u64 = span >> 32;
+  lease limit: u64 = min(send, src.len);
+  lease ch: u32 = 0;
+
+  while spos < limit {
+    if spos >= src.len { break; }
+    if cur >= dst.len { break; }
+    rem = dst.len - cur;
+    if rem <= 1 { break; }
+    ch = src[spos];
+    dst[cur] = ch;
+    spos += 1;
+    cur += 1;
+  }
+
+  return cur;
+}
+
+// Helper: appends unsigned decimal `val` into `dst[pos..dst.len - 1]` (reserving NUL).
+// Packs up to 10 decimal digits as nibbles into a single 64-bit register (zero stack array!).
+proc url_append_u32(dst: mut slice<u8>, pos: u64, val: u32) -> u64 {
+  lease saved cur: u64 = pos;
+  lease saved packed: u64 = 0;
+  lease saved ndigits: count<u64> = 0;
+  lease saved n: u64 = val;
+  lease rem: u64 = 0;
+  lease dig: u64 = 0;
+  lease ch: u32 = 0;
+
+  if dst.len == 0 { return cur; }
+
+  if n == 0 {
+    if cur < dst.len {
+      rem = dst.len - cur;
+      if rem > 1 {
+        dst[cur] = '0';
+        cur += 1;
+      }
+    }
+    return cur;
+  }
+
+  while n != 0 {
+    dig = n % 10;
+    n /= 10;
+    packed <<= 4;
+    packed |= dig;
+    ndigits += 1;
+  }
+
+  while ndigits > 0 {
+    ndigits -= 1;
+    if cur >= dst.len { break; }
+    rem = dst.len - cur;
+    if rem <= 1 { break; }
+    ch = packed & 15;
+    ch += '0';
+    dst[cur] = ch;
+    cur += 1;
+    packed >>= 4;
+  }
+
+  return cur;
+}
+
+// Helper: parses authority (`host[:port]`) + path from `url[start..end_pos]` into `out_url`.
+proc url_parse_authority(
+  url: slice<u8>,
+  end_pos: u64,
+  start: u64,
+  out_url: mut slice<u8>
+) -> i64 {
+  lease saved auth_end: u64 = start;
+  lease saved host_end: u64 = start;
+  lease saved s_start: u64 = start;
+  lease saved limit: u64 = min(end_pos, url.len);
+  lease i: u64 = start;
+  lease tmp: u64 = 0;
+  lease ch: u32 = 0;
+  lease port_res: i64 = 0;
+
+  if out_url.len < URL_STRUCT_SIZE { return -1; }
+  if s_start >= limit { return -1; }
+
+  // Find first '/' or '?' to split host[:port] from path
+  while auth_end < limit {
+    if auth_end >= url.len { break; }
+    ch = url[auth_end];
+    if ch == '/' { break; }
+    if ch == '?' { break; }
+    auth_end += 1;
+  }
+
+  if auth_end <= s_start { return -1; }
+
+  // Search for ':' (port) inside [s_start..auth_end)
+  host_end = auth_end;
+  i = s_start;
+  while i < auth_end {
+    if i >= url.len { break; }
+    ch = url[i];
+    if ch == ':' {
+      host_end = i;
+      break;
+    }
+    i += 1;
+  }
+
+  if host_end < auth_end {
+    i = host_end + 1;
+    port_res = url_parse_port(src: url, start: i, end_pos: auth_end);
+    if port_res < 0 { return -1; }
+    ch = port_res & 0xFFFF;
+    url_write_u32_le(s: out_url, off: URL_OFF_PORT, val: ch);
+  }
+
+  // Validate and copy host [s_start..host_end)
+  if host_end <= s_start { return -1; }
+  tmp = host_end - s_start;
+  if tmp >= HOST_MAX_LEN { return -1; }
+
+  i = URL_OFF_HOST;
+  i <<= 32;
+  i |= tmp;
+  tmp = url_copy_field(dst: out_url, src: url, src_off: s_start, dst_spec: i);
+  i = URL_OFF_HOST + tmp;
+  if i < out_url.len {
+    out_url[i] = 0;
+  }
+  ch = tmp & 0xFFFFFFFF;
+  url_write_u32_le(s: out_url, off: URL_OFF_HOST_LEN, val: ch);
+
+  // Copy path [auth_end..limit) (default "/", prepend '/' for "?...", else copy slice)
+  if auth_end >= limit {
+    out_url[URL_OFF_PATH] = '/';
+    out_url[URL_OFF_PATH + 1] = 0;
+    url_write_u32_le(s: out_url, off: URL_OFF_PATH_LEN, val: 1);
+    return 0;
+  }
+
+  if auth_end >= url.len { return -1; }
+  ch = url[auth_end];
+  tmp = limit - auth_end;
+
+  if ch == '?' {
+    if tmp > PATH_MAX_LEN - 2 {
+      tmp = PATH_MAX_LEN - 2;
+    }
+    out_url[URL_OFF_PATH] = '/';
+    i = URL_OFF_PATH + 1;
+    i <<= 32;
+    i |= tmp;
+    tmp = url_copy_field(dst: out_url, src: url, src_off: auth_end, dst_spec: i);
+    tmp += 1;
+    i = URL_OFF_PATH + tmp;
+    if i < out_url.len {
+      out_url[i] = 0;
+    }
+    ch = tmp & 0xFFFFFFFF;
+    url_write_u32_le(s: out_url, off: URL_OFF_PATH_LEN, val: ch);
+    return 0;
+  }
+
+  if tmp > PATH_MAX_LEN - 1 {
+    tmp = PATH_MAX_LEN - 1;
+  }
+  i = URL_OFF_PATH;
+  i <<= 32;
+  i |= tmp;
+  tmp = url_copy_field(dst: out_url, src: url, src_off: auth_end, dst_spec: i);
+  i = URL_OFF_PATH + tmp;
+  if i < out_url.len {
+    out_url[i] = 0;
+  }
+  ch = tmp & 0xFFFFFFFF;
+  url_write_u32_le(s: out_url, off: URL_OFF_PATH_LEN, val: ch);
+  return 0;
+}
+
+// ============================================================================
+// url_parse(url: slice<u8>, out_url: mut slice<u8>) -> 0 ok, -1 err
+// Populates the exact 1088-byte `Url` struct layout inside `out_url`.
+// ============================================================================
+export proc url_parse(url: slice<u8>, out_url: mut slice<u8>) -> i64 {
+  lease saved start: u64 = 0;
+  lease saved end_pos: u64 = url.len;
+  lease i: u64 = 0;
+  lease tmp: u64 = 0;
+  lease ch: u32 = 0;
+  lease res: i64 = 0;
+
+  if out_url.len < URL_STRUCT_SIZE { return -1; }
+
+  // Zero entire 1088-byte `Url` struct
+  for z in 0..URL_STRUCT_SIZE {
+    out_url[z] = 0;
+  }
+
+  // Trim leading & trailing ASCII whitespace
+  while start < end_pos {
+    if start >= url.len { break; }
+    ch = url[start];
+    ch = url_ws_lut[ch];
+    if ch == 0 { break; }
+    start += 1;
+  }
+
+  while end_pos > start {
+    i = end_pos - 1;
+    if i >= url.len { break; }
+    ch = url[i];
+    ch = url_ws_lut[ch];
+    if ch == 0 { break; }
+    end_pos = i;
+  }
+
+  if start >= end_pos { return -1; }
+
+  // Strip #fragment
+  i = start;
+  while i < end_pos {
+    if i >= url.len { break; }
+    ch = url[i];
+    if ch == '#' {
+      end_pos = i;
+      break;
+    }
+    i += 1;
+  }
+
+  if start >= end_pos { return -1; }
+
+  // Match scheme prefix (https://, http://, file://)
+  tmp = end_pos - start;
+
+  if tmp >= 8 {
+    res = url_eq_ci_scheme(src: url, off: start, end_pos: end_pos, lit_id: 0);
+    if res != 0 {
+      url_write_u32_le(s: out_url, off: URL_OFF_SCHEME, val: SCHEME_HTTPS);
+      url_write_u32_le(s: out_url, off: URL_OFF_PORT, val: 443);
+      start += 8;
+      res = url_parse_authority(url: url, end_pos: end_pos, start: start, out_url: out_url);
+      return res;
+    }
+  }
+
+  tmp = end_pos - start;
+  if tmp >= 7 {
+    res = url_eq_ci_scheme(src: url, off: start, end_pos: end_pos, lit_id: 1);
+    if res != 0 {
+      url_write_u32_le(s: out_url, off: URL_OFF_SCHEME, val: SCHEME_HTTP);
+      url_write_u32_le(s: out_url, off: URL_OFF_PORT, val: 80);
+      start += 7;
+      res = url_parse_authority(url: url, end_pos: end_pos, start: start, out_url: out_url);
+      return res;
+    }
+
+    res = url_eq_ci_scheme(src: url, off: start, end_pos: end_pos, lit_id: 2);
+    if res != 0 {
+      url_write_u32_le(s: out_url, off: URL_OFF_SCHEME, val: SCHEME_FILE);
+      url_write_u32_le(s: out_url, off: URL_OFF_PORT, val: 0);
+      start += 7;
+      tmp = end_pos - start;
+      if tmp > PATH_MAX_LEN - 1 {
+        tmp = PATH_MAX_LEN - 1;
+      }
+      i = URL_OFF_PATH;
+      i <<= 32;
+      i |= tmp;
+      tmp = url_copy_field(dst: out_url, src: url, src_off: start, dst_spec: i);
+      i = URL_OFF_PATH + tmp;
+      if i < out_url.len {
+        out_url[i] = 0;
+      }
+      ch = tmp & 0xFFFFFFFF;
+      url_write_u32_le(s: out_url, off: URL_OFF_PATH_LEN, val: ch);
+      return 0;
+    }
+  }
+
+  return -1;
+}
+
+// Helper: emits `scheme://[host[:port]]` from 1088-byte `base` into `out[0..out.len-1]`.
+proc url_emit_base_origin(base: slice<u8>, out: mut slice<u8>) -> u64 {
+  lease saved pos: u64 = 0;
+  lease saved scheme: u32 = 0;
+  lease flen: u64 = 0;
+  lease idx: u64 = 0;
+  lease port_v: u32 = 0;
+  lease tmp: u64 = 0;
+
+  if base.len < URL_STRUCT_SIZE { return 0; }
+  if out.len == 0 { return 0; }
+
+  scheme = url_read_u32_le(s: base, off: URL_OFF_SCHEME);
+  if scheme == SCHEME_FILE {
+    pos = url_append_lit(dst: out, pos: 0, lit_id: 2);
+    return pos;
+  }
+
+  if scheme == SCHEME_HTTP {
+    pos = url_append_lit(dst: out, pos: 0, lit_id: 1);
+  } else {
+    pos = url_append_lit(dst: out, pos: 0, lit_id: 0);
+  }
+
+  // Emit host
+  flen = url_read_u32_le(s: base, off: URL_OFF_HOST_LEN);
+  if flen > HOST_MAX_LEN { flen = HOST_MAX_LEN; }
+  tmp = URL_OFF_HOST + flen;
+  if tmp <= base.len {
+    tmp <<= 32;
+    tmp |= URL_OFF_HOST;
+    pos = url_append_span(dst: out, pos: pos, src: base, span: tmp);
+  }
+
+  // Emit :port if non-default
+  port_v = url_read_u32_le(s: base, off: URL_OFF_PORT);
+  idx = 0;
+  if scheme == SCHEME_HTTPS {
+    if port_v != 443 { idx = 1; }
+  } else {
+    if port_v != 80 { idx = 1; }
+  }
+  if idx != 0 {
+    if pos < out.len {
+      tmp = out.len - pos;
+      if tmp > 1 {
+        out[pos] = ':';
+        pos += 1;
+        pos = url_append_u32(dst: out, pos: pos, val: port_v);
+      }
+    }
+  }
+
+  return pos;
+}
+
+// Helper: appends base path from `base` into `out[pos..out.len-1]`:
+//   mode == 0: full base path
+//   mode == 1: base path up to '?' (for query-relative)
+//   mode == 2: base path up to and including last '/' before '?' (or "/" if none)
+proc url_append_base_path(
+  base: slice<u8>,
+  out: mut slice<u8>,
+  pos: u64,
+  mode: u32
+) -> u64 {
+  lease saved cur: u64 = pos;
+  lease saved stop_len: u64 = 0;
+  lease flen: u64 = 0;
+  lease idx: u64 = 0;
+  lease ch: u32 = 0;
+
+  if base.len < URL_STRUCT_SIZE { return cur; }
+  if out.len == 0 { return cur; }
+
+  flen = url_read_u32_le(s: base, off: URL_OFF_PATH_LEN);
+  if flen > PATH_MAX_LEN { flen = PATH_MAX_LEN; }
+
+  if mode == 0 {
+    stop_len = URL_OFF_PATH + flen;
+    if stop_len <= base.len {
+      stop_len <<= 32;
+      stop_len |= URL_OFF_PATH;
+      cur = url_append_span(dst: out, pos: cur, src: base, span: stop_len);
+    }
+    return cur;
+  }
+
+  if mode == 1 {
+    stop_len = URL_OFF_PATH;
+    idx = 0;
+    while idx < flen {
+      if stop_len >= base.len { break; }
+      ch = base[stop_len];
+      if ch == '?' { break; }
+      stop_len += 1;
+      idx += 1;
+    }
+    if stop_len <= base.len {
+      stop_len <<= 32;
+      stop_len |= URL_OFF_PATH;
+      cur = url_append_span(dst: out, pos: cur, src: base, span: stop_len);
+    }
+    return cur;
+  }
+
+  // mode == 2: directory prefix up to & including last '/' before '?'
+  stop_len = 0;
+  idx = URL_OFF_PATH;
+  flen += URL_OFF_PATH;
+  while idx < flen {
+    if idx >= base.len { break; }
+    ch = base[idx];
+    if ch == '?' { break; }
+    if ch == '/' {
+      stop_len = idx + 1;
+    }
+    idx += 1;
+  }
+
+  if stop_len == 0 {
+    if cur < out.len {
+      flen = out.len - cur;
+      if flen > 1 {
+        out[cur] = '/';
+        cur += 1;
+      }
+    }
+    return cur;
+  }
+
+  if stop_len <= base.len {
+    stop_len <<= 32;
+    stop_len |= URL_OFF_PATH;
+    cur = url_append_span(dst: out, pos: cur, src: base, span: stop_len);
+  }
+  return cur;
+}
+
+// Helper: skips leading ASCII whitespace in `s`, returns first non-whitespace index.
+proc url_trim_left(s: slice<u8>) -> u64 {
+  lease idx: u64 = 0;
+  lease ch: u32 = 0;
+
+  while idx < s.len {
+    ch = s[idx];
+    ch = url_ws_lut[ch];
+    if ch == 0 { break; }
+    idx += 1;
+  }
+  return idx;
+}
+
+// Helper: returns 1 if `s[start..]` begins with `https://`, `http://`, or `file://` (CI).
+proc url_is_absolute(s: slice<u8>, start: u64) -> u64 {
+  lease rem: u64 = 0;
+  lease hit: u64 = 0;
+
+  if start >= s.len { return 0; }
+  rem = s.len - start;
+
+  if rem >= 8 {
+    hit = url_eq_ci_scheme(src: s, off: start, end_pos: s.len, lit_id: 0);
+    if hit != 0 { return 1; }
+  }
+  if rem >= 7 {
+    hit = url_eq_ci_scheme(src: s, off: start, end_pos: s.len, lit_id: 1);
+    if hit != 0 { return 1; }
+    hit = url_eq_ci_scheme(src: s, off: start, end_pos: s.len, lit_id: 2);
+    if hit != 0 { return 1; }
+  }
+  return 0;
+}
+
+// Helper: emits `"http:"` or `"https:"` from `base.scheme` into `out[0..out.len-1]`.
+proc url_emit_scheme_colon(base: slice<u8>, out: mut slice<u8>) -> u64 {
+  lease scheme: u32 = 0;
+  lease pos: u64 = 0;
+
+  if base.len < URL_STRUCT_SIZE { return 0; }
+  scheme = url_read_u32_le(s: base, off: URL_OFF_SCHEME);
+  if scheme == SCHEME_HTTP {
+    pos = url_append_lit(dst: out, pos: 0, lit_id: 3);
+  } else {
+    pos = url_append_lit(dst: out, pos: 0, lit_id: 4);
+  }
+  return pos;
+}
+
+// ============================================================================
+// url_resolve(base: slice<u8>, rel: slice<u8>, out: mut slice<u8>) -> out_len
+// `base` holds a 1088-byte `Url` struct; resolves `rel` into NUL-terminated `out`.
+// ============================================================================
+export proc url_resolve(base: slice<u8>, rel: slice<u8>, out: mut slice<u8>) -> count<u64> {
+  lease saved start: u64 = 0;
+  lease saved pos: u64 = 0;
+  lease next_i: u64 = 0;
+  lease hit: u64 = 0;
+  lease ch: u32 = 0;
+
+  if out.len == 0 { return 0; }
+  if base.len < URL_STRUCT_SIZE {
+    out[0] = 0;
+    return 0;
+  }
+
+  start = url_trim_left(s: rel);
+
+  // Already absolute? (https://, http://, file://)
+  hit = url_is_absolute(s: rel, start: start);
+  if hit != 0 {
+    pos = url_append_from(dst: out, pos: 0, src: rel, src_off: start);
+    if pos < out.len { out[pos] = 0; }
+    return pos;
+  }
+
+  // Protocol-relative ("//host/...")
+  if start < rel.len {
+    ch = rel[start];
+    if ch == '/' {
+      next_i = start + 1;
+      if next_i < rel.len {
+        ch = rel[next_i];
+        if ch == '/' {
+          pos = url_emit_scheme_colon(base: base, out: out);
+          pos = url_append_from(dst: out, pos: pos, src: rel, src_off: start);
+          if pos < out.len { out[pos] = 0; }
+          return pos;
+        }
+      }
+    }
+  }
+
+  // Emit base scheme://[host[:port]]
+  pos = url_emit_base_origin(base: base, out: out);
+
+  // Strip leading "./" segments
+  while start < rel.len {
+    ch = rel[start];
+    if ch != '.' { break; }
+    next_i = start + 1;
+    if next_i >= rel.len { break; }
+    ch = rel[next_i];
+    if ch != '/' { break; }
+    start += 2;
+  }
+
+  // Empty rel -> reconstruct base path
+  if start >= rel.len {
+    pos = url_append_base_path(base: base, out: out, pos: pos, mode: 0);
+    if pos < out.len { out[pos] = 0; }
+    return pos;
+  }
+
+  ch = rel[start];
+  if ch != '/' {
+    if ch == '?' {
+      pos = url_append_base_path(base: base, out: out, pos: pos, mode: 1);
+    } else {
+      pos = url_append_base_path(base: base, out: out, pos: pos, mode: 2);
+    }
+  }
+
+  pos = url_append_from(dst: out, pos: pos, src: rel, src_off: start);
+  if pos < out.len { out[pos] = 0; }
+
+  return pos;
+}
+
+// ============================================================================
+// url_encode(src: slice<u8>, dst: mut slice<u8>) -> out_len
+// Uses comptime-generated 256-byte `url_char_lut` (zero 30-line ASCII branch tree!).
+// ============================================================================
+export proc url_encode(src: slice<u8>, dst: mut slice<u8>) -> count<u64> {
+  lease saved out_pos: count<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease ch: u32 = 0;
+  lease cls: u32 = 0;
+  lease nib: u32 = 0;
+
+  if dst.len == 0 { return 0; }
+
+  for idx in 0..src.len {
+    ch = src[idx];
+    cls = url_char_lut[ch];
+
+    if cls == 1 {
+      if out_pos >= dst.len { break; }
+      rem = dst.len - out_pos;
+      if rem <= 1 { break; }
+      dst[out_pos] = ch;
+      out_pos += 1;
+      continue;
+    }
+
+    if cls == 2 {
+      if out_pos >= dst.len { break; }
+      rem = dst.len - out_pos;
+      if rem <= 1 { break; }
+      dst[out_pos] = '+';
+      out_pos += 1;
+      continue;
+    }
+
+    if out_pos >= dst.len { break; }
+    rem = dst.len - out_pos;
+    if rem <= 3 { break; }
+
+    dst[out_pos] = '%';
+    out_pos += 1;
+    nib = ch >> 4;
+    nib &= 15;
+    cls = url_hex_digits[nib];
+    dst[out_pos] = cls;
+    out_pos += 1;
+    nib = ch & 15;
+    cls = url_hex_digits[nib];
+    dst[out_pos] = cls;
+    out_pos += 1;
+  }
+
+  if out_pos < dst.len {
+    dst[out_pos] = 0;
+  }
+  return out_pos;
+}

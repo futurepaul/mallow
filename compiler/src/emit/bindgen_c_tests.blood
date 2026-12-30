@@ -1,0 +1,318 @@
+namespace mallow.emit
+
+priv fn c_test_ir(src: str) -> mallow.ir.IrModule {
+    let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert comp.diags.is_empty()
+    comp.ir
+}
+
+priv fn c_test_run(root: str, tool: str, move args: Vec<str>)
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(tool)
+    cmd.args = move args
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 30_000_000_000
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn c_test_build(root: str, name: str, header_ir: mallow.ir.IrModule,
+    object_ir: mallow.ir.IrModule, caller: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, X86LowerError } {
+    let verified = mallow.verify.verify_module(object_ir, mallow.verify.VerifyConfig.default())
+    assert verified.diags.is_empty()
+    let gas = emit_gas(lower_to_x86(object_ir, mallow.verify.analyze_callgraph(object_ir, 0))?)
+    gas.push(emit_abi_fingerprint_asm(object_ir, name))
+    std.sys.write_text("$root/kernel.s", gas)?
+    std.sys.write_text("$root/kernel.h", generate_c_header(header_ir, name))?
+    std.sys.write_text("$root/caller.c", caller)?
+    c_test_run(root, "as", ["--64", "kernel.s", "-o", "kernel.o"])?
+    c_test_run(root, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-c", "caller.c", "-o", "caller.o"])?
+}
+
+priv fn c_test_execute(root: str)
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    c_test_run(root, "cc", ["caller.o", "kernel.o", "-o", "caller"])?
+    c_test_run(root, "$root/caller", [])?
+}
+
+test "bindgen --c: real kv_store round-trip splits key across r9 and caller stack" {
+    provide { std.sys.Host } {
+        let ir = c_test_ir(std.sys.Fs.read_text("../tests/corpus/web_kv_server/kv_store.mlw")?)
+        let header = generate_c_header(ir, "kv-store")
+        assert header.contains("__mw_abi_mod_kv_store_")
+        assert !header.contains("kv_key_eq")
+        for pr in ir.procs {
+            if pr.name == "kv_put" {
+                assert pr.abi_params[3].loc is .Reg(5)
+                assert pr.abi_params[3].aux_loc == .Some(.StackArg(0))
+            }
+        }
+        let caller = """
+            #include "kernel.h"
+            int main(void) {
+                KvEntry entries[8];
+                uint8_t arena[128];
+                KvHit hit;
+                mw_mut_pool_KvEntry_t table = {entries, 8};
+                mw_mut_slice_u8_t dst = {arena, sizeof arena};
+                mw_slice_u8_t key = {(const uint8_t *)"foobar", 6};
+                mw_slice_u8_t val = {(const uint8_t *)"value", 5};
+                entries[0].occupied = 1;
+                mw_kv_init(table);
+                if (entries[0].occupied != 0) return 1;
+                if (mw_kv_hash_fnv1a((mw_slice_u8_t){NULL, 0}) != UINT64_C(0xcbf29ce484222325)) return 2;
+                if (mw_kv_hash_fnv1a((mw_slice_u8_t){key.ptr + 4, 1}) != UINT64_C(0xaf63dc4c8601ec8c)) return 3;
+                if (mw_kv_hash_fnv1a(key) != UINT64_C(0x85944171f73967e8)) return 4;
+                if (mw_kv_put(table, dst, 3, key, val, 42) != 14) return 5;
+                mw_pool_KvEntry_t ro = {entries, 8};
+                mw_slice_u8_t src = {arena, sizeof arena};
+                if (mw_kv_get(ro, src, key, &hit) != 0) return 6;
+                if (hit.val_off != 9 || hit.val_len != val.len || hit.ctype != 42) return 7;
+                for (size_t i = 0; i < val.len; ++i)
+                    if (src.ptr[hit.val_off + i] != val.ptr[i]) return 8;
+                return 0;
+            }
+            """
+        let tmp = std.r#test.TempDir.with_prefix("mw_bindgenc_kv_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        c_test_build(tmp.path(), "kv-store", ir, ir, caller)?
+        c_test_execute(tmp.path())?
+        // Both modules expose KvEntry and KvHit. Their headers must compose.
+        let http = c_test_ir(std.sys.Fs.read_text("../tests/corpus/web_kv_server/server_core.mlw")?)
+        std.sys.write_text("${tmp.path()}/http.h", generate_c_header(http, "server_core"))?
+        c_test_run(tmp.path(), "cc", ["-include", "http.h", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-pedantic-errors", "-fsyntax-only", "caller.c"])?
+    }
+}
+
+test "bindgen --c: stale foo header fails at link time even with -O2 and section GC" {
+    provide { std.sys.Host } {
+        let src = "target x86_64; export proc foo(a: slice<u8>, b: u64) -> u64 { return a.len + u64(b); }"
+        let a = c_test_ir(src)
+        let b = c_test_ir(src.replace("b: u64", "b: u32"))
+        let hash = compute_proc_abi_hash(a, a.procs[0])
+        // Golden prefixes independently checked with sha256sum.
+        assert hash == "0e31a2c557423253"
+        assert compute_module_abi_hash(a) == "2a6bbdb4359abdae"
+        assert hash != compute_proc_abi_hash(b, b.procs[0])
+        let caller = """
+            #include "kernel.h"
+            int main(void) { return mw_foo((mw_slice_u8_t){NULL, 0}, 7) != 7; }
+            """
+        let tmp = std.r#test.TempDir.with_prefix("mw_bindgenc_drift_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        c_test_build(tmp.path(), "drift", a, b, caller)?
+        let link = std.sys.command("cc")
+        link.cwd = tmp.path()
+        link.args = ["-O2", "-Wl,--gc-sections", "caller.o", "kernel.o", "-o", "caller"]
+        link.timeout_ns = 30_000_000_000
+        let _ = std.sys.Process.run(link) catch {
+            std.sys.Nonzero { output, .. } => {
+                std.sys.Stdio.eprintln(output.stderr)
+                assert output.stderr.contains("undefined")
+                assert output.stderr.contains("__mw_abi_foo_$hash")
+                assert output.stderr.contains("__mw_abi_mod_drift_${compute_module_abi_hash(a)}")
+                return
+            }
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert false
+    }
+}
+
+test "bindgen --c: aligned nested layouts, enum, arrays, pool, mutable slice and XMM float" {
+    provide { std.sys.Host } {
+        // Inspect the incoming SysV float register directly, without a numeric cast.
+        let src = """
+            target x86_64(+avx2);
+            enum Tag: u8 { Empty = 0, Full = 251, }
+            layout Record align(32) {
+              meta: Header,
+              word: u32,
+              more: [Header; 2],
+            }
+            layout Header { tag: Tag, bytes: [u8; 6], }
+            packed layout Wire { tag: Tag, refs: [index<u32 in Record>; 2], }
+            export proc read_word(rows: pool<Record>, dst: mut slice<u32>, tag: Tag) -> Tag {
+              if rows.len > 0 {
+                if dst.len > 0 {
+                  lease idx: index<u32 in Record> = index<Record>(u32(0));
+                  if idx < rows.len {
+                    dst[0] = rows[idx].word;
+                  }
+                }
+              }
+              return tag;
+            }
+            export proc float_bits(x: f32) -> u32 {
+              lease bits: u32 = 0;
+              vmovd reg32(bits), xmm0;
+              return bits;
+            }
+            """
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let ir = comp.ir
+        assert generate_c_header(ir, "layout").contains("float_bits(float")
+        let caller = """
+            #include "kernel.h"
+            #include "kernel.h"
+            int main(void) {
+                Record row = {0};
+                row.meta.tag = Tag_Full;
+                row.more[1].bytes[5] = 123;
+                row.word = UINT32_C(0xeecd4567);
+                uint32_t result = 0;
+                mw_pool_Record_t rows = {&row, 1};
+                mw_mut_slice_u32_t dst = {&result, 1};
+                if (sizeof(Tag) != 1 || sizeof(Record) != 32 || offsetof(Record, word) != 8) return 1;
+                if (sizeof(Wire) != 9 || offsetof(Wire, refs) != 1) return 4;
+                if (mw_read_word(rows, dst, row.meta.tag) != 251 || result != row.word) return 2;
+                if (mw_float_bits(-13.25f) != UINT32_C(0xc1540000)) return 3;
+                return 0;
+            }
+            """
+        let tmp = std.r#test.TempDir.with_prefix("mw_bindgenc_layout_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        c_test_build(tmp.path(), "layout", ir, ir, caller)?
+        c_test_execute(tmp.path())?
+        c_test_run(tmp.path(), "c++", ["-x", "c++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
+            "-fsyntax-only", "-include", "kernel.h", "/dev/null"])?
+    }
+}
+
+test "bindgen --c: fingerprints track transitive ABI only, including cyclic index references" {
+    let src = """
+        target x86_64;
+        enum Tag: u8 { Cold = 0, Hot = 2, }
+        layout Link { next: index<u32 in Node>, tag: Tag, }
+        layout Node { links: [Link; 2], }
+        export proc visit(items: pool<Node>) -> u64 { return items.len; }
+        """
+    let a = c_test_ir(src)
+    let hash = compute_proc_abi_hash(a, a.procs[0])
+    for change in [("Hot = 2", "Hot = 3"), ("tag: Tag", "flag: Tag"), ("[Link; 2]", "[Link; 3]"),
+        ("pool<Node>", "mut pool<Node>"), ("-> u64", "-> i64"), ("Link {", "Link align(16) {")] {
+        let b = c_test_ir(src.replace(change.0, change.1))
+        assert hash != compute_proc_abi_hash(b, b.procs[0])
+        assert compute_module_abi_hash(a) != compute_module_abi_hash(b)
+    }
+    let renamed = c_test_ir(src.replace("items", "nodes").replace("nodes.len", "0"))
+    assert hash == compute_proc_abi_hash(renamed, renamed.procs[0])
+    assert compute_module_abi_hash(a) == compute_module_abi_hash(renamed)
+    let extra = c_test_ir("$src\nlayout Extra { word: u32, }")
+    assert hash == compute_proc_abi_hash(extra, extra.procs[0])
+    assert compute_module_abi_hash(a) != compute_module_abi_hash(extra)
+}
+
+test "C fingerprints track nominal names and resolved preconditions independently" {
+    let src = """
+        target x86_64;
+        type Meters = distinct u32;
+        type Feet = distinct u32;
+        const LIMIT = 42;
+        export proc f(m: Meters, i: u64, xs: slice<u64>) -> Meters
+            requires i < xs.len && i < LIMIT { return Meters(0); }
+        """
+    let a = c_test_ir(src)
+    let hash = compute_proc_abi_hash(a, a.procs[0])
+    for variant in [
+        src.replace("m: Meters", "m: Feet"),
+        src.replace("-> Meters", "-> Feet").replace("return Meters(0)", "return Feet(0)"),
+        src.replace("i < xs.len", "i <= xs.len"),
+        src.replace("42", "43"),
+        src.replace(" requires i < xs.len && i < LIMIT", "")
+    ] {
+        let b = c_test_ir(variant)
+        assert hash != compute_proc_abi_hash(b, b.procs[0])
+        assert compute_module_abi_hash(a) != compute_module_abi_hash(b)
+    }
+    let renamed = c_test_ir(src.replace("xs", "values"))
+    assert hash == compute_proc_abi_hash(renamed, renamed.procs[0])
+}
+
+test "T2.3 bindgen splits f32 slices and keeps scalar SSE slots independent" {
+    provide { std.sys.Host } {
+        let ir = c_test_ir("""
+            target x86_64(+avx2);
+            export proc mix(a:f32, dst:mut slice<f32>, b:f32, src:slice<f32>) -> f32 {
+                if dst.len > 0 && src.len > 0 {
+                    dst[0] = a * src[0] + b;
+                    return dst[0];
+                }
+                return a;
+            }
+            """)
+        let ps = ir.procs[0].abi_params
+        assert ps[0].loc is .Reg(0) && ps[2].loc is .Reg(1)
+        assert ps[1].loc is .Reg(0) && ps[1].aux_loc == .Some(.Reg(1))
+        assert ps[3].loc is .Reg(2) && ps[3].aux_loc == .Some(.Reg(3))
+        let header = generate_c_header(ir, "mixed")
+        assert header.contains("extern float mix(float arg_a, float *ptr_dst, size_t len_dst, float arg_b, const float *ptr_src, size_t len_src)")
+        assert validate_blood_bindings(ir).is_empty()
+        let tmp = std.r#test.TempDir.with_prefix("mw_c_f32_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        c_test_build(tmp.path(), "mixed", ir, ir, """
+            #include "kernel.h"
+            int main(void) {
+                if (!__builtin_cpu_supports("avx2")) return 0;
+                float x = 2.5f, y = 0;
+                mw_mut_slice_f32_t d = {&y,1};
+                mw_slice_f32_t s = {&x,1};
+                return mw_mix(3,d,1,s) != 8.5f || y != 8.5f;
+            }
+            """)?
+        c_test_execute(tmp.path())?
+    }
+}
+
+test "MWP1 pointer extents and slice and pool strides equal C11 sizeof on the generated ABI" {
+    provide { std.sys.Host } {
+        let ir = c_test_ir("""
+            target x86_64;
+            @repr(u8) enum EnumU8 { A = 0, B = 1 }
+            layout Cell { a: u32, b: u32, c: u32 }
+            export proc f(a:ptr<u8>, b:ptr<u16>, c:ptr<u32>, d:ptr<u64>,
+                          e:ptr<EnumU8>, l:ptr<Cell>, s:slice<u16>, p:pool<Cell>) {}
+            """)
+        let wire = mallow.verify.public_policy_wire(ir)
+        let tmp = std.r#test.TempDir.with_prefix("mw_policy_size_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text("${tmp.path()}/kernel.h", generate_c_header(ir, "sizes"))?
+        // Defining f checks that these pointers agree with bindgen's declaration.
+        let c = """
+            #include "kernel.h"
+            void f(const uint8_t *a, const uint16_t *b, const uint32_t *c, const uint64_t *d,
+                   const EnumU8 *e, const Cell *l, const uint16_t *s, size_t ns, const Cell *p, size_t np) {
+            """
+        // MWP1 header, export count, one-character symbol and IO flag.
+        let pos: u64 = 22
+        for name in ["a", "b", "c", "d", "e", "l", "s", "p"] {
+            let fat = name == "s" || name == "p"
+            if name == "s" { pos += 4 } // caller slot count
+            if fat { pos += 12 } // slot offset and value ID
+            assert wire[pos] == (if fat { 3u8 } else { 2u8 })
+            let off = pos + (if fat { 9u64 } else { 5u64 })
+            let size = wire[off].to_u32() | (wire[off + 1].to_u32() << 8)
+                | (wire[off + 2].to_u32() << 16) | (wire[off + 3].to_u32() << 24)
+            c.push("\n_Static_assert(sizeof(*$name) == $size, \"MWP1 $name\");")
+            pos += 14 // capability
+            if fat { pos += 15 } // narrow flag and scalar length slot
+        }
+        c.push("\n}\n")
+        std.sys.write_text("${tmp.path()}/sizes.c", c)?
+        c_test_run(tmp.path(), "cc", ["-std=c11", "-Werror", "-fsyntax-only", "sizes.c"])?
+    }
+}
+
+test "C header states requires clauses using source names" {
+    let ir = c_test_ir("export proc f(s:slice<u32>, x:u64) -> u32 requires x < s.len { return s[x]; }")
+    assert generate_c_header(ir, "req").contains("/* requires: x < s.len */\nextern uint32_t f(")
+}

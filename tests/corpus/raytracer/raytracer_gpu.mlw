@@ -1,0 +1,424 @@
+target x86_64, ptx;
+
+const WG_SIZE = 256;
+
+const NUM_SPHERES = 4;
+
+const SCENE_FLOATS = 32;
+
+law rt_gpu_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024 && SCENE_FLOATS == NUM_SPHERES * 8
+}
+
+// Animated 3D Raytracer GPU Kernel (NVIDIA PTX 8.5, sm_80).
+// Renders the same central chrome hero sphere + 3 orbiting glossy/metallic spheres
+// over an infinite reflective checkerboard floor with directional sunlight, shadows,
+// Blinn-Phong specular highlights, 1-bounce reflection, and sky gradient.
+// Zero `unsafe`, 100% static bounds elision, zero divergent barriers (0 E0365).
+gpu proc rt_render_gpu(
+  fb: mut buffer<u32>,
+  width: u32,
+  height: u32,
+  tick: u32,
+) workgroup(WG_SIZE) {
+  shared scene: [f32; SCENE_FLOATS];
+
+  // Uniform early exit on degenerate framebuffers/dimensions (safe before barrier)
+  if width == 0 {
+    return;
+  }
+  if height == 0 {
+    return;
+  }
+  if fb.len == 0 {
+    return;
+  }
+
+  lease tid: index<u32> = local_id.x;
+  lease idx: u32 = global_id.x;
+
+  // Thread 0 builds the animated 4-sphere scene in CTA shared memory
+  if tid == 0 {
+    lease ang0: f32 = f32(tick & 255) * 0.02454369;
+    lease ang1: f32 = f32((tick + 85) & 255) * 0.02454369;
+    lease ang2: f32 = f32((tick + 170) & 255) * 0.02454369;
+    lease bob0: f32 = sin_f32(f32((tick * 2) & 255) * 0.02454369) * 0.08;
+    lease bob1: f32 = sin_f32(f32((tick * 3) & 255) * 0.02454369) * 0.10;
+    lease bob2: f32 = cos_f32(f32((tick * 2) & 255) * 0.02454369) * 0.10;
+    lease bob3: f32 = sin_f32(f32(((tick + 40) * 2) & 255) * 0.02454369) * 0.10;
+
+    // Sphere 0: Central Chrome Hero Sphere
+    scene[0] = 0.0;
+    scene[1] = 0.22 + bob0;
+    scene[2] = 0.0;
+    scene[3] = 1.15;
+    scene[4] = 216.0;
+    scene[5] = 230.0;
+    scene[6] = 248.0;
+    scene[7] = 0.828125;
+
+    // Sphere 1: Orbiting Ruby Crimson Glossy Sphere
+    scene[8] = cos_f32(ang0) * 2.15;
+    scene[9] = -0.26 + bob1;
+    scene[10] = sin_f32(ang0) * 2.15;
+    scene[11] = 0.70;
+    scene[12] = 240.0;
+    scene[13] = 56.0;
+    scene[14] = 72.0;
+    scene[15] = 0.40625;
+
+    // Sphere 2: Orbiting Emerald Teal Glossy Sphere
+    scene[16] = cos_f32(ang1) * 2.15;
+    scene[17] = -0.26 + bob2;
+    scene[18] = sin_f32(ang1) * 2.15;
+    scene[19] = 0.70;
+    scene[20] = 40.0;
+    scene[21] = 220.0;
+    scene[22] = 156.0;
+    scene[23] = 0.40625;
+
+    // Sphere 3: Orbiting Warm Gold Metallic Sphere
+    scene[24] = cos_f32(ang2) * 2.15;
+    scene[25] = -0.26 + bob3;
+    scene[26] = sin_f32(ang2) * 2.15;
+    scene[27] = 0.70;
+    scene[28] = 250.0;
+    scene[29] = 194.0;
+    scene[30] = 54.0;
+    scene[31] = 0.609375;
+  }
+
+  // Uniform CTA barrier: all 256 threads observe populated shared scene
+  barrier();
+
+  lease total_px: u64 = u64(width) * u64(height);
+  if u64(idx) >= total_px {
+    return;
+  }
+  if u64(idx) >= fb.len {
+    return;
+  }
+
+  lease px: u32 = idx % width;
+  lease py: u32 = idx / width;
+  lease inv_h: f32 = rcp_f32(f32(height));
+
+  // Aspect-corrected primary ray direction normalized via hardware `rsqrt_f32`
+  lease rx: f32 = (f32(px * 2 + 1) - f32(width)) * inv_h;
+  lease ry: f32 = (f32(height) - f32(py * 2 + 1)) * inv_h - 0.14;
+  lease rz: f32 = 1.60;
+  lease inv_len: f32 = rsqrt_f32((rx * rx) + (ry * ry) + (rz * rz));
+  lease dx: f32 = rx * inv_len;
+  lease dy: f32 = ry * inv_len;
+  lease dz: f32 = rz * inv_len;
+
+  lease ox: f32 = 0.0;
+  lease oy: f32 = 0.85;
+  lease oz: f32 = -4.20;
+
+  lease sun_x: f32 = 0.550735;
+  lease sun_y: f32 = 0.720962;
+  lease sun_z: f32 = -0.420561;
+
+  lease acc_r: f32 = 0.0;
+  lease acc_g: f32 = 0.0;
+  lease acc_b: f32 = 0.0;
+  lease weight: f32 = 1.0;
+
+  // Iterative 2-bounce reflection loop (zero recursion!)
+  for bounce in 0..2 {
+    if weight <= 0.004 {
+      break;
+    }
+
+    lease best_t: f32 = 64.0;
+    lease hit_kind: u32 = 0;
+    lease hit_sph: u32 = 0;
+
+    // Test all 4 spheres from fast CTA shared memory
+    for si in 0..NUM_SPHERES {
+      lease base: u32 = si << 3;
+      if base + 3 < SCENE_FLOATS {
+        lease scx: f32 = scene[base];
+        lease scy: f32 = scene[base + 1];
+        lease scz: f32 = scene[base + 2];
+        lease sr: f32 = scene[base + 3];
+        lease ocx: f32 = ox - scx;
+        lease ocy: f32 = oy - scy;
+        lease ocz: f32 = oz - scz;
+        lease b_dot: f32 = (ocx * dx) + (ocy * dy) + (ocz * dz);
+        lease c_val: f32 = ((ocx * ocx) + (ocy * ocy) + (ocz * ocz)) - (sr * sr);
+        lease disc: f32 = (b_dot * b_dot) - c_val;
+        if disc > 0.0 {
+          lease root: f32 = disc * rsqrt_f32(disc);
+          lease t0: f32 = (0.0 - b_dot) - root;
+          if t0 > 0.012 {
+            if t0 < best_t {
+              best_t = t0;
+              hit_kind = 1;
+              hit_sph = si;
+            }
+          }
+        }
+      }
+    }
+
+    // Infinite checkerboard floor plane at y = -1.0
+    if dy < -0.002 {
+      if oy > -1.0 {
+        lease t_fl: f32 = (oy + 1.0) / (0.0 - dy);
+        if t_fl > 0.012 {
+          if t_fl < best_t {
+            if t_fl < 40.0 {
+              best_t = t_fl;
+              hit_kind = 2;
+            }
+          }
+        }
+      }
+    }
+
+    // Sky miss: atmospheric horizon-to-zenith gradient + solar halo
+    if hit_kind == 0 {
+      lease ty: f32 = dy;
+      if ty < 0.0 {
+        ty = 0.0;
+      }
+      if ty > 1.0 {
+        ty = 1.0;
+      }
+      lease inv_ty: f32 = 1.0 - ty;
+      lease sky_r: f32 = (238.0 * inv_ty) + (22.0 * ty);
+      lease sky_g: f32 = (212.0 * inv_ty) + (62.0 * ty);
+      lease sky_b: f32 = (188.0 * inv_ty) + (148.0 * ty);
+      lease sdot: f32 = (dx * sun_x) + (dy * sun_y) + (dz * sun_z);
+      if sdot > 0.915 {
+        lease g2: f32 = sdot * sdot;
+        lease g4: f32 = g2 * g2;
+        lease g8: f32 = g4 * g4;
+        lease g16: f32 = g8 * g8;
+        sky_r += g16 * 240.0;
+        sky_g += g16 * 210.0;
+        sky_b += g16 * 140.0;
+        if sdot > 0.992 {
+          sky_r += 160.0;
+          sky_g += 150.0;
+          sky_b += 120.0;
+        }
+      }
+      if sky_r > 255.0 {
+        sky_r = 255.0;
+      }
+      if sky_g > 255.0 {
+        sky_g = 255.0;
+      }
+      if sky_b > 255.0 {
+        sky_b = 255.0;
+      }
+      acc_r += sky_r * weight;
+      acc_g += sky_g * weight;
+      acc_b += sky_b * weight;
+      break;
+    }
+
+    // Hit point P = O + best_t * D
+    lease hx: f32 = ox + (best_t * dx);
+    lease hy: f32 = oy + (best_t * dy);
+    lease hz: f32 = oz + (best_t * dz);
+
+    lease nx: f32 = 0.0;
+    lease ny: f32 = 1.0;
+    lease nz: f32 = 0.0;
+    lease alb_r: f32 = 200.0;
+    lease alb_g: f32 = 200.0;
+    lease alb_b: f32 = 200.0;
+    lease refl: f32 = 0.0;
+
+    if hit_kind == 1 {
+      lease hbase: u32 = hit_sph << 3;
+      if hbase + 7 < SCENE_FLOATS {
+        lease gx: f32 = hx - scene[hbase];
+        lease gy: f32 = hy - scene[hbase + 1];
+        lease gz: f32 = hz - scene[hbase + 2];
+        lease inv_n: f32 = rsqrt_f32((gx * gx) + (gy * gy) + (gz * gz) + 0.000001);
+        nx = gx * inv_n;
+        ny = gy * inv_n;
+        nz = gz * inv_n;
+        alb_r = scene[hbase + 4];
+        alb_g = scene[hbase + 5];
+        alb_b = scene[hbase + 6];
+        refl = scene[hbase + 7];
+      }
+    } else {
+      hy = -1.0;
+      lease bx_f: f32 = hx + 1024.0;
+      lease bz_f: f32 = hz + 1024.0;
+      if bx_f < 0.0 {
+        bx_f = 0.0;
+      }
+      if bz_f < 0.0 {
+        bz_f = 0.0;
+      }
+      lease chk: u32 = (u32(bx_f) ^ u32(bz_f)) & 1;
+      alb_r = 232.0;
+      alb_g = 224.0;
+      alb_b = 208.0;
+      if chk != 0 {
+        alb_r = 34.0;
+        alb_g = 44.0;
+        alb_b = 64.0;
+      }
+      // Distance horizon fog
+      lease fog: f32 = 0.0;
+      if best_t > 2.0 {
+        fog = (best_t - 2.0) * 0.0293;
+        if fog > 0.92 {
+          fog = 0.92;
+        }
+      }
+      lease inv_f: f32 = 1.0 - fog;
+      alb_r = (alb_r * inv_f) + (216.0 * fog);
+      alb_g = (alb_g * inv_f) + (200.0 * fog);
+      alb_b = (alb_b * inv_f) + (186.0 * fog);
+      refl = 0.296875;
+    }
+
+    // Shadow ray occlusion check toward sun on primary bounce
+    lease sh_ox: f32 = hx + (nx * 0.0234);
+    lease sh_oy: f32 = hy + (ny * 0.0234);
+    lease sh_oz: f32 = hz + (nz * 0.0234);
+    lease in_shadow: u32 = 0;
+    if bounce == 0 {
+      for sj in 0..NUM_SPHERES {
+        lease sbase: u32 = sj << 3;
+        if sbase + 3 < SCENE_FLOATS {
+          lease ocx2: f32 = sh_ox - scene[sbase];
+          lease ocy2: f32 = sh_oy - scene[sbase + 1];
+          lease ocz2: f32 = sh_oz - scene[sbase + 2];
+          lease sr2: f32 = scene[sbase + 3];
+          lease b2: f32 = (ocx2 * sun_x) + (ocy2 * sun_y) + (ocz2 * sun_z);
+          lease c2: f32 = ((ocx2 * ocx2) + (ocy2 * ocy2) + (ocz2 * ocz2)) - (sr2 * sr2);
+          lease d2: f32 = (b2 * b2) - c2;
+          if d2 > 0.0 {
+            lease r2: f32 = d2 * rsqrt_f32(d2);
+            lease ts: f32 = (0.0 - b2) - r2;
+            if ts > 0.012 {
+              in_shadow = 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Hemisphere ambient lighting
+    lease hemi: f32 = (ny + 1.0) * 0.5;
+    if hemi < 0.0 {
+      hemi = 0.0;
+    }
+    if hemi > 1.0 {
+      hemi = 1.0;
+    }
+    lease amb_r: f32 = (24.0 + (hemi * 40.0)) * 0.00390625;
+    lease amb_g: f32 = (28.0 + (hemi * 48.0)) * 0.00390625;
+    lease amb_b: f32 = (36.0 + (hemi * 68.0)) * 0.00390625;
+
+    lease lit_r: f32 = alb_r * amb_r;
+    lease lit_g: f32 = alb_g * amb_g;
+    lease lit_b: f32 = alb_b * amb_b;
+
+    if in_shadow == 0 {
+      lease ndotl: f32 = (nx * sun_x) + (ny * sun_y) + (nz * sun_z);
+      if ndotl > 0.0 {
+        lease diff: f32 = ndotl * 0.918;
+        lit_r += alb_r * diff;
+        lit_g += alb_g * diff;
+        lit_b += alb_b * diff;
+
+        // Blinn-Phong specular highlight on spheres
+        if hit_kind == 1 {
+          lease hvx: f32 = sun_x - dx;
+          lease hvy: f32 = sun_y - dy;
+          lease hvz: f32 = sun_z - dz;
+          lease inv_hv: f32 = rsqrt_f32((hvx * hvx) + (hvy * hvy) + (hvz * hvz) + 0.000001);
+          lease ndoth: f32 = ((nx * hvx) + (ny * hvy) + (nz * hvz)) * inv_hv;
+          if ndoth > 0.0 {
+            lease s2: f32 = ndoth * ndoth;
+            lease s4: f32 = s2 * s2;
+            lease s8: f32 = s4 * s4;
+            lease s16: f32 = s8 * s8;
+            lease spec: f32 = s16 * 245.0;
+            lit_r += spec;
+            lit_g += spec;
+            lit_b += spec * 0.918;
+          }
+        }
+      }
+    }
+
+    if lit_r > 255.0 {
+      lit_r = 255.0;
+    }
+    if lit_g > 255.0 {
+      lit_g = 255.0;
+    }
+    if lit_b > 255.0 {
+      lit_b = 255.0;
+    }
+
+    lease local_w: f32 = weight;
+    if bounce == 0 {
+      if refl > 0.0 {
+        local_w = weight * (1.0 - refl);
+      }
+    }
+    acc_r += lit_r * local_w;
+    acc_g += lit_g * local_w;
+    acc_b += lit_b * local_w;
+
+    if bounce == 0 {
+      if refl > 0.0 {
+        lease dn: f32 = (dx * nx) + (dy * ny) + (dz * nz);
+        lease two_dn: f32 = dn * 2.0;
+        dx -= two_dn * nx;
+        dy -= two_dn * ny;
+        dz -= two_dn * nz;
+        ox = sh_ox;
+        oy = sh_oy;
+        oz = sh_oz;
+        weight *= refl;
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+
+  if acc_r < 0.0 {
+    acc_r = 0.0;
+  }
+  if acc_r > 255.0 {
+    acc_r = 255.0;
+  }
+  if acc_g < 0.0 {
+    acc_g = 0.0;
+  }
+  if acc_g > 255.0 {
+    acc_g = 255.0;
+  }
+  if acc_b < 0.0 {
+    acc_b = 0.0;
+  }
+  if acc_b > 255.0 {
+    acc_b = 255.0;
+  }
+
+  lease ru: u32 = u32(acc_r) & 255;
+  lease gu: u32 = u32(acc_g) & 255;
+  lease bu: u32 = u32(acc_b) & 255;
+  lease alpha: u32 = 255;
+  alpha = alpha << 24;
+  lease rgba: u32 = ru | (gu << 8) | (bu << 16) | alpha;
+  fb[idx] = rgba;
+}

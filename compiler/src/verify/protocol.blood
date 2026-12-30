@@ -1,0 +1,1041 @@
+namespace mallow.verify
+
+// All indices are zero based. State zero is the initial, idle state.
+// One tag per physical slot makes simultaneous ownership unrepresentable.
+// Counter guards read the old state and all effects commit atomically.
+@derive(Copy, Eq)
+pub enum ProtocolTarget {
+    SingleSlot  // one instance per slot
+    NextInRing  // only the cursor, then advance modulo slots
+    Global      // counter-only action, slot field ignored
+}
+
+@derive(Copy, Eq)
+pub enum ProtocolRole { Host, Device, Kernel, Fault }
+
+pub struct ProtocolCounter {
+    pub name: str
+    pub initial: u32 = 0
+    pub max: u32
+}
+
+@derive(Copy)
+pub struct CounterDelta {
+    pub counter: u64
+    pub amount: i32
+}
+
+pub enum ProtocolPredicate {
+    True
+    CountLe(u64, u32)
+    CountEq(u64, u32)
+    CounterLe(u64, u32)
+    CounterEq(u64, u32)
+    CounterMatchesCount(u64, Vec<u64>)
+    SlotState(u64, u64)
+    SumConservation(Vec<u64>, u64)
+    And(ProtocolPredicate, ProtocolPredicate)
+    Or(ProtocolPredicate, ProtocolPredicate)
+    Not(ProtocolPredicate)
+    Implies(ProtocolPredicate, ProtocolPredicate)
+}
+
+pub struct ProtocolTransition {
+    pub name: str
+    pub role: ProtocolRole
+    pub target: ProtocolTarget = .SingleSlot
+    pub from_state: u64 = 0
+    pub to_state: u64 = 0
+    pub guard: ProtocolPredicate = .True
+    pub deltas: Vec<CounterDelta> = []
+}
+
+pub struct ProtocolInvariant {
+    pub name: str
+    pub predicate: ProtocolPredicate
+}
+
+pub enum LivenessProp {
+    NoDeadlock
+    AlwaysCanReach(ProtocolPredicate)
+    EventualProgressUnderFairness(u64, u64)
+}
+
+pub struct ProtocolSpec {
+    pub name: str
+    pub states: Vec<str>
+    pub slots: u32
+    pub counters: Vec<ProtocolCounter> = []
+    pub transitions: Vec<ProtocolTransition>
+    pub invariants: Vec<ProtocolInvariant> = []
+    pub liveness: Vec<LivenessProp> = []
+    pub final_states: Vec<u64> = [0]
+}
+
+@derive(Eq)
+pub struct TraceStep {
+    pub transition: str
+    pub slot: u64
+    pub state: str
+}
+
+@derive(Eq)
+pub struct CounterexampleTrace {
+    pub reason: str
+    pub initial: str
+    pub steps: Vec<TraceStep> = []
+    // After the shortest failing prefix, follow stem to the start of cycle.
+    pub stem: Vec<TraceStep> = []
+    pub cycle: Vec<TraceStep> = []
+}
+
+pub struct ProtocolCheckReport {
+    pub ok: bool = false
+    pub states_explored: u64 = 0
+    pub transitions_explored: u64 = 0
+    pub sccs_checked: u64 = 0
+    pub counterexample: Option<CounterexampleTrace> = .None
+}
+
+priv fn valid_predicate(p: ProtocolPredicate, s: ProtocolSpec) -> bool {
+    match p {
+        .True => true
+        .CountLe(i, _) => i < s.states.len()
+        .CountEq(i, _) => i < s.states.len()
+        .CounterLe(i, _) => i < s.counters.len()
+        .CounterEq(i, _) => i < s.counters.len()
+        .CounterMatchesCount(i, tags) => {
+            for j in tags { if j >= s.states.len() { return false } }
+            i < s.counters.len()
+        }
+        .SlotState(i, j) => i < s.slots.to_u64() && j < s.states.len()
+        .SumConservation(ids, _) => {
+            for i in ids { if i >= s.counters.len() { return false } }
+            true
+        }
+        .And(a, b) => valid_predicate(a, s) && valid_predicate(b, s)
+        .Or(a, b) => valid_predicate(a, s) && valid_predicate(b, s)
+        .Not(a) => valid_predicate(a, s)
+        .Implies(a, b) => valid_predicate(a, s) && valid_predicate(b, s)
+    }
+}
+
+priv fn protocol_identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if i == 0 || (c != 95 && (c < 48 || c > 57)) { return false }
+    }
+    true
+}
+
+priv fn validate_protocol(s: ProtocolSpec) -> Option<str> {
+    if !protocol_identifier(s.name) || s.slots == 0 || s.states.is_empty() || s.states.len() > 32 {
+        return .Some("Invalid protocol name, slot count or state count")
+    }
+    let names: Set<str> = Set.new()
+    for name in s.states {
+        if !protocol_identifier(name) || !names.insert(name.clone()) { return .Some("Invalid or duplicate state $name") }
+    }
+    for i in s.final_states {
+        if i >= s.states.len() { return .Some("Invalid final state $i") }
+    }
+    let counters: Set<str> = Set.new()
+    for c in s.counters {
+        if c.initial > c.max || !protocol_identifier(c.name) || !counters.insert(c.name.clone()) {
+            return .Some("Invalid counter ${c.name}")
+        }
+    }
+    let actions: Set<str> = Set.new()
+    for t in s.transitions {
+        if !protocol_identifier(t.name) || !actions.insert(t.name.clone()) ||
+            t.from_state >= s.states.len() || t.to_state >= s.states.len() || !valid_predicate(t.guard, s) {
+            return .Some("Invalid transition ${t.name}")
+        }
+        let changed: Set<u64> = Set.new()
+        for d in t.deltas {
+            if d.counter >= s.counters.len() || !changed.insert(d.counter) {
+                return .Some("Invalid counter update in ${t.name}")
+            }
+        }
+    }
+    let predicates: Set<str> = Set.new()
+    for inv in s.invariants {
+        if !protocol_identifier(inv.name) || !predicates.insert(inv.name.clone()) || !valid_predicate(inv.predicate, s) {
+            return .Some("Invalid invariant ${inv.name}")
+        }
+    }
+    for prop in s.liveness {
+        if prop is .AlwaysCanReach(p) {
+            if !valid_predicate(p, s) { return .Some("Invalid reachability goal") }
+        }
+        if prop is .EventualProgressUnderFairness(a, b) {
+            if a >= s.states.len() || b >= s.states.len() { return .Some("Invalid progress goal") }
+        }
+    }
+    .None
+}
+
+// The byte vector is ordered by physical slot. Hash collisions are resolved by
+// structural equality including the cursor and the entire bounded counter tuple.
+@derive(Eq, Hash)
+priv struct RingState {
+    tags: Vec<u8>
+    cursor: u64 = 0
+    values: Vec<u32> = []
+}
+
+priv fn initial_ring(s: ProtocolSpec) -> RingState {
+    let st = RingState { tags: Vec.filled(s.slots.to_u64(), 0) }
+    for c in s.counters { st.values.push(c.initial) }
+    st
+}
+
+priv fn ring_dump(s: ProtocolSpec, st: RingState) -> str {
+    let parts: Vec<str> = []
+    for i in 0..st.tags.len() { parts.push("$i=${s.states[st.tags[i].to_u64()]}") }
+    parts.push("cursor=${st.cursor}")
+    for i in 0..s.counters.len() { parts.push("${s.counters[i].name}=${st.values[i]}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn tag_count(st: RingState, tag: u64) -> u32 {
+    let count: u32 = 0
+    for v in st.tags { if v.to_u64() == tag { count += 1 } }
+    count
+}
+
+priv fn holds(p: ProtocolPredicate, st: RingState) -> bool {
+    match p {
+        .True => true
+        .CountLe(i, n) => tag_count(st, i) <= n
+        .CountEq(i, n) => tag_count(st, i) == n
+        .CounterLe(i, n) => st.values[i] <= n
+        .CounterEq(i, n) => st.values[i] == n
+        .CounterMatchesCount(i, tags) => {
+            let count: u64 = 0
+            for j in tags { count += tag_count(st, j).to_u64() }
+            st.values[i].to_u64() == count
+        }
+        .SlotState(i, j) => st.tags[i].to_u64() == j
+        .SumConservation(ids, n) => {
+            let sum: u64 = 0
+            for i in ids { sum += st.values[i].to_u64() }
+            sum == n
+        }
+        .And(a, b) => holds(a, st) && holds(b, st)
+        .Or(a, b) => holds(a, st) || holds(b, st)
+        .Not(a) => !holds(a, st)
+        .Implies(a, b) => !holds(a, st) || holds(b, st)
+    }
+}
+
+priv fn safety_failure(s: ProtocolSpec, st: RingState) -> Option<str> {
+    for inv in s.invariants {
+        if !holds(inv.predicate, st) { return .Some(inv.name.clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RingAction {
+    index: u64
+    slot: u64
+}
+
+priv fn enabled(s: ProtocolSpec, st: RingState, a: RingAction) -> bool {
+    let t = s.transitions[a.index]
+    if t.target != .Global && (a.slot >= st.tags.len() || st.tags[a.slot].to_u64() != t.from_state) { return false }
+    if t.target == .NextInRing && a.slot != st.cursor { return false }
+    if t.target == .Global && a.slot != 0 { return false }
+    for d in t.deltas {
+        let next = st.values[d.counter].to_i64() + d.amount.to_i64()
+        if next < 0 || next > s.counters[d.counter].max.to_i64() { return false }
+    }
+    holds(t.guard, st)
+}
+
+// An enabled poll still participates in scheduling and fairness, but cannot
+// witness progress. Validation guarantees at most one delta per counter.
+priv fn changes_state(t: ProtocolTransition, slots: u32) -> bool {
+    if t.target != .Global && t.from_state != t.to_state { return true }
+    if t.target == .NextInRing && slots > 1 { return true }
+    for d in t.deltas { if d.amount != 0 { return true } }
+    false
+}
+
+priv fn choices(s: ProtocolSpec, st: RingState, mut out: Vec<RingAction>) -> bool {
+    out.clear()
+    let normal = false
+    for i in 0..s.transitions.len() {
+        let t = s.transitions[i]
+        let n = if t.target == .Global { 1u64 } else { st.tags.len() }
+        for slot in 0..n {
+            let a = RingAction { index: i, slot }
+            if enabled(s, st, a) {
+                out.push(a)
+                if t.role != .Fault && changes_state(t, s.slots) { normal = true }
+            }
+        }
+    }
+    normal
+}
+
+priv fn fire(s: ProtocolSpec, mut st: RingState, a: RingAction) {
+    let t = s.transitions[a.index]
+    if t.target != .Global { st.tags[a.slot] = t.to_state.to_u8() }
+    if t.target == .NextInRing { st.cursor = (st.cursor + 1) % st.tags.len() }
+    for d in t.deltas {
+        st.values[d.counter] = (st.values[d.counter].to_i64() + d.amount.to_i64()).to_u32()
+    }
+}
+
+priv fn describe_step(s: ProtocolSpec, st: RingState, a: RingAction) -> TraceStep {
+    TraceStep { transition: s.transitions[a.index].name.clone(), slot: a.slot, state: ring_dump(s, st) }
+}
+
+@derive(Copy)
+priv struct RingEdge {
+    node: u64
+    action: RingAction
+}
+
+priv struct RingGraph {
+    states: Vec<RingState>
+    parents: Vec<RingEdge>
+    forward: Vec<Vec<RingEdge>> = []
+    reverse: Vec<Vec<u64>> = []
+}
+
+priv fn prefix(s: ProtocolSpec, g: RingGraph, node: u64, reason: str) -> CounterexampleTrace {
+    let path: Vec<u64> = []
+    let v = node
+    while v != 0 {
+        path.push(v)
+        v = g.parents[v].node
+    }
+    let trace = CounterexampleTrace { reason: reason.clone(), initial: ring_dump(s, g.states[0]) }
+    for i in 0..path.len() {
+        let j = path[path.len() - 1 - i]
+        trace.steps.push(describe_step(s, g.states[j], g.parents[j].action))
+    }
+    trace
+}
+
+priv struct Components {
+    id: Vec<u64>
+    terminal: Vec<bool>
+}
+
+// Iterative Tarjan. The DFS stack and active SCC stack have different
+// lifetimes. Only edges to vertices still on the latter lower a back-link.
+priv fn ring_components(g: RingGraph) -> Components {
+    let n = g.states.len()
+    let id = Vec.filled(n, n)
+    let order = Vec.filled(n, n)
+    let low = Vec.filled(n, n)
+    let next = Vec.filled(n, 0u64)
+    let dfs: Vec<u64> = []
+    let active: Vec<u64> = []
+    let serial: u64 = 0
+    let count: u64 = 0
+    for root in 0..n {
+        if order[root] != n { continue }
+        dfs.push(root)
+        while !dfs.is_empty() {
+            let v = dfs[dfs.len() - 1]
+            if order[v] == n {
+                order[v] = serial
+                low[v] = serial
+                serial += 1
+                active.push(v)
+            }
+            if next[v] < g.forward[v].len() {
+                let w = g.forward[v][next[v]].node
+                next[v] += 1
+                if order[w] == n {
+                    dfs.push(w)
+                } else if id[w] == n {
+                    low[v] = std.num.min(low[v], order[w])
+                }
+                continue
+            }
+            let _ = dfs.pop() ?? n
+            if !dfs.is_empty() {
+                let parent = dfs[dfs.len() - 1]
+                low[parent] = std.num.min(low[parent], low[v])
+            }
+            if low[v] == order[v] {
+                loop {
+                    let w = active.pop() ?? n
+                    id[w] = count
+                    if w == v { break }
+                }
+                count += 1
+            }
+        }
+    }
+    let terminal = Vec.filled(count, true)
+    for v in 0..n {
+        for e in g.forward[v] {
+            if id[v] != id[e.node] { terminal[id[v]] = false }
+        }
+    }
+    Components { id, terminal }
+}
+
+// Multi-source reverse BFS. A distance of n denotes an unreachable goal.
+// For progress, block every state that would discharge the outstanding request.
+priv fn distances(g: RingGraph, move goals: Vec<u64>, avoid: Option<(u64, u64)>) -> Vec<u64> {
+    let n = g.states.len()
+    let dist = Vec.filled(n, n)
+    for v in goals { dist[v] = 0 }
+    let i: u64 = 0
+    while i < goals.len() {
+        let v = goals[i]
+        i += 1
+        for w in g.reverse[v] {
+            if dist[w] != n { continue }
+            if avoid is .Some(pair) {
+                if g.states[w].tags[pair.0].to_u64() == pair.1 { continue }
+            }
+            dist[w] = dist[v] + 1
+            goals.push(w)
+        }
+    }
+    dist
+}
+
+// One BFS segment to the nearest unused edge. When the component is
+// exhausted, close the walk at its entry. Since the SCC is terminal, every
+// target is reachable and repeating this walk witnesses strong fairness.
+priv fn tour_segment(g: RingGraph, start: u64, entry: u64, next: Vec<u64>) -> Vec<RingEdge> {
+    let queue: Vec<u64> = [start]
+    let parent: Map<u64, RingEdge> = Map.new()
+    let i: u64 = 0
+    let end = entry
+    while i < queue.len() {
+        let v = queue[i]
+        i += 1
+        if next[v] < g.forward[v].len() {
+            end = v
+            break
+        }
+        for e in g.forward[v] {
+            if e.node != start && !parent.contains(e.node) {
+                parent.insert(e.node, RingEdge { node: v, action: e.action })
+                queue.push(e.node)
+            }
+        }
+    }
+    let back: Vec<RingEdge> = []
+    while end != start {
+        let .Some(p) = parent.lookup(end) else { break }
+        back.push(RingEdge { node: end, action: p.action })
+        end = p.node
+    }
+    back
+}
+
+priv fn trapped_trace(s: ProtocolSpec, g: RingGraph, start: u64, dist: Vec<u64>, reason: str) -> CounterexampleTrace {
+    let trace = prefix(s, g, start, reason)
+    let v = start
+    while dist[v] > 0 {
+        for e in g.forward[v] {
+            if dist[e.node] + 1 == dist[v] {
+                v = e.node
+                trace.stem.push(describe_step(s, g.states[v], e.action))
+                break
+            }
+        }
+    }
+    if g.forward[v].is_empty() {
+        trace.cycle.push(TraceStep { transition: "<stutter>", slot: 0, state: ring_dump(s, g.states[v]) })
+        return trace
+    }
+    let entry = v
+    let next = Vec.filled(g.states.len(), 0u64)
+    loop {
+        if next[v] == g.forward[v].len() {
+            let back = tour_segment(g, v, entry, next)
+            for i in 0..back.len() {
+                let e = back[back.len() - 1 - i]
+                v = e.node
+                trace.cycle.push(describe_step(s, g.states[v], e.action))
+            }
+            if next[v] == g.forward[v].len() { break }
+        }
+        let e = g.forward[v][next[v]]
+        next[v] += 1
+        v = e.node
+        trace.cycle.push(describe_step(s, g.states[v], e.action))
+    }
+    trace
+}
+
+priv fn reach_failure(s: ProtocolSpec, g: RingGraph, c: Components, p: ProtocolPredicate) -> Option<CounterexampleTrace> {
+    let goals: Vec<u64> = []
+    let sinks: Vec<u64> = []
+    let n = g.states.len()
+    for v in 0..n {
+        if holds(p, g.states[v]) { goals.push(v) }
+        if c.terminal[c.id[v]] { sinks.push(v) }
+    }
+    let dist = distances(g, move goals, .None)
+    for v in 0..n {
+        if dist[v] == n {
+            return .Some(trapped_trace(s, g, v, distances(g, move sinks, .None), "AlwaysCanReach"))
+        }
+    }
+    .None
+}
+
+// Strong fairness per concrete non-fault edge: an infinitely recurrent
+// state must take each outgoing edge infinitely often. A bad suffix thus
+// ends in a terminal SCC missing the target for this SAME physical slot.
+// Include obligations raised before entry into that SCC as well.
+priv fn fair_failure(s: ProtocolSpec, g: RingGraph, c: Components, source: u64, goal: u64) -> Option<CounterexampleTrace> {
+    let n = g.states.len()
+    let best = n
+    let chosen: u64 = 0
+    let route: Vec<u64> = []
+    for slot in 0..s.slots.to_u64() {
+        let bad = c.terminal.clone()
+        for v in 0..n {
+            if g.states[v].tags[slot].to_u64() == goal { bad[c.id[v]] = false }
+        }
+        let sinks: Vec<u64> = []
+        for v in 0..n { if bad[c.id[v]] { sinks.push(v) } }
+        if sinks.is_empty() { continue }
+        let dist = distances(g, move sinks, .Some((slot, goal)))
+        for v in 0..best {
+            if dist[v] < n && g.states[v].tags[slot].to_u64() == source {
+                best = v
+                chosen = slot
+                route = dist
+                break
+            }
+        }
+    }
+    if best == n { return .None }
+    .Some(trapped_trace(s, g, best, route, "EventualProgressUnderFairness slot $chosen"))
+}
+
+priv fn requires_progress(s: ProtocolSpec) -> bool {
+    for p in s.liveness { if p is .NoDeadlock { return true } }
+    false
+}
+
+/// BFS includes faults. Recovery, deadlock and fairness consider ordinary
+/// actions only, so recovery cannot rely on a future injected failure.
+pub fn check_protocol(s: ProtocolSpec, max_states: u64) -> ProtocolCheckReport {
+    let report = ProtocolCheckReport {}
+    if validate_protocol(s) is .Some(reason) {
+        report.counterexample = .Some(CounterexampleTrace { reason, initial: "" })
+        return report
+    }
+    let initial = initial_ring(s)
+    if max_states == 0 {
+        report.counterexample = .Some(CounterexampleTrace { reason: "StateSpaceLimitExceeded", initial: ring_dump(s, initial) })
+        return report
+    }
+    let seen: Map<RingState, u64> = Map.new()
+    seen.insert(initial.clone(), 0)
+    let root = RingEdge { node: 0, action: RingAction { index: 0, slot: 0 } }
+    let g = RingGraph { states: [initial], parents: [root], reverse: [[]] }
+    let deadlock = requires_progress(s)
+    let stalled: Option<u64> = .None
+    let actions: Vec<RingAction> = []
+    let capped = false
+    while report.states_explored < g.states.len() {
+        let v = report.states_explored
+        report.states_explored += 1
+        if safety_failure(s, g.states[v]) is .Some(reason) {
+            report.counterexample = .Some(prefix(s, g, v, reason))
+            return report
+        }
+        if !choices(s, g.states[v], mut actions) && deadlock && stalled.is_none() {
+            // Keep enabled self-loops in the graph so an explicit recovery
+            // goal can still report its earlier, irrevocable failure.
+            for a in actions {
+                if s.transitions[a.index].role != .Fault { stalled = .Some(v); break }
+            }
+            if stalled.is_none() {
+                report.counterexample = .Some(prefix(s, g, v, "NoDeadlock"))
+                return report
+            }
+        }
+        let edges: Vec<RingEdge> = []
+        for a in actions {
+            report.transitions_explored += 1
+            let successor = g.states[v].clone()
+            fire(s, mut successor, a)
+            let w = seen.get(successor) ?? g.states.len()
+            if w == g.states.len() {
+                if w >= max_states {
+                    capped = true
+                    continue
+                }
+                seen.insert(successor.clone(), w)
+                g.states.push(successor)
+                g.parents.push(RingEdge { node: v, action: a })
+                g.reverse.push([])
+            }
+            if s.transitions[a.index].role != .Fault {
+                edges.push(RingEdge { node: w, action: a })
+                g.reverse[w].push(v)
+            }
+        }
+        g.forward.push(edges)
+    }
+    if capped {
+        if stalled is .Some(v) {
+            report.counterexample = .Some(prefix(s, g, v, "NoDeadlock"))
+            return report
+        }
+        report.counterexample = .Some(prefix(s, g, 0, "StateSpaceLimitExceeded"))
+        return report
+    }
+    let c = ring_components(g)
+    report.sccs_checked = c.terminal.len()
+    for prop in s.liveness {
+        report.counterexample = match prop {
+            .NoDeadlock => .None
+            .AlwaysCanReach(p) => reach_failure(s, g, c, p)
+            .EventualProgressUnderFairness(a, b) => fair_failure(s, g, c, a, b)
+        }
+        if report.counterexample.is_some() { return report }
+    }
+    if stalled is .Some(v) {
+        report.counterexample = .Some(prefix(s, g, v, "NoDeadlock"))
+        return report
+    }
+    report.ok = true
+    report
+}
+
+pub struct TlaBundle {
+    pub tla: str
+    pub cfg: str
+    pub error: Option<str> = .None
+}
+
+priv fn tla_pred(s: ProtocolSpec, p: ProtocolPredicate) -> str {
+    match p {
+        .True => "TRUE"
+        .CountLe(i, n) => "CountSlots(\"${s.states[i]}\") <= $n"
+        .CountEq(i, n) => "CountSlots(\"${s.states[i]}\") = $n"
+        .CounterLe(i, n) => "ctr_${s.counters[i].name} <= $n"
+        .CounterEq(i, n) => "ctr_${s.counters[i].name} = $n"
+        .CounterMatchesCount(i, tags) => {
+            let terms: Vec<str> = ["0"]
+            for j in tags { terms.push("CountSlots(\"${s.states[j]}\")") }
+            let sum = std.text.join(terms, " + ")
+            "ctr_${s.counters[i].name} = $sum"
+        }
+        .SlotState(i, j) => "slotState[$i] = \"${s.states[j]}\""
+        .SumConservation(ids, n) => {
+            let terms: Vec<str> = ["0"]
+            for i in ids { terms.push("ctr_${s.counters[i].name}") }
+            let sum = std.text.join(terms, " + ")
+            "$sum = $n"
+        }
+        .And(a, b) => "(${tla_pred(s, a)} /\\ ${tla_pred(s, b)})"
+        .Or(a, b) => "(${tla_pred(s, a)} \\/ ${tla_pred(s, b)})"
+        .Not(a) => "~(${tla_pred(s, a)})"
+        .Implies(a, b) => "(${tla_pred(s, a)} => ${tla_pred(s, b)})"
+    }
+}
+
+priv fn tla_action(s: ProtocolSpec, t: ProtocolTransition) -> str {
+    let out = "Act_${t.name}"
+    let unchanged: Vec<str> = []
+    if t.target == .Global {
+        out.push(" ==\n")
+        unchanged.push("slotState")
+    } else {
+        out.push("(i) ==\n  /\\ slotState[i] = \"${s.states[t.from_state]}\"\n")
+        out.push("  /\\ slotState' = [slotState EXCEPT ![i] = \"${s.states[t.to_state]}\"]\n")
+    }
+    if t.target == .NextInRing {
+        out.push("  /\\ i = cursor\n  /\\ cursor' = (cursor + 1) % ${s.slots}\n")
+    } else {
+        unchanged.push("cursor")
+    }
+    if !(t.guard is .True) { out.push("  /\\ ${tla_pred(s, t.guard)}\n") }
+    for i in 0..s.counters.len() {
+        let name = "ctr_${s.counters[i].name}"
+        let amount: i64 = 0
+        for d in t.deltas { if d.counter == i { amount = d.amount.to_i64() } }
+        if amount == 0 {
+            unchanged.push(name)
+        } else if amount > 0 {
+            out.push("  /\\ $name + $amount <= ${s.counters[i].max}\n  /\\ $name' = $name + $amount\n")
+        } else {
+            let dec = -amount
+            out.push("  /\\ $name >= $dec\n  /\\ $name' = $name - $dec\n")
+        }
+    }
+    if !unchanged.is_empty() {
+        let fields = std.text.join(unchanged, ", ")
+        out.push("  /\\ UNCHANGED <<$fields>>\n")
+    }
+    out
+}
+
+priv fn tla_disjunction(actions: Vec<str>) -> str {
+    if actions.is_empty() { return "FALSE" }
+    std.text.join(actions, "\n  \\/ ")
+}
+
+/// TLC checks the transition relation, safety and optional non-fault
+/// deadlock freedom. Existential recovery is a branching-time property
+/// checked in-process, not a universal temporal assertion in the cfg.
+pub fn export_tla(s: ProtocolSpec) -> TlaBundle {
+    if validate_protocol(s) is .Some(reason) {
+        return TlaBundle { tla: "", cfg: "", error: .Some(reason) }
+    }
+    let out = "---- MODULE ${s.name} ----\nEXTENDS Naturals, FiniteSets\n\n"
+    let vars: Vec<str> = ["slotState", "cursor"]
+    let init = "Init ==\n  /\\ slotState = [i \\in Slots |-> \"${s.states[0]}\"]\n  /\\ cursor = 0\n"
+    let types = "TypeOK ==\n  /\\ slotState \\in [Slots -> States]\n  /\\ cursor \\in Slots\n"
+    for c in s.counters {
+        vars.push("ctr_${c.name}")
+        init.push("  /\\ ctr_${c.name} = ${c.initial}\n")
+        types.push("  /\\ ctr_${c.name} \\in 0..${c.max}\n")
+    }
+    let names = std.text.join(vars, ", ")
+    let states = std.text.join(s.states, "\", \"")
+    out.push("VARIABLES $names\nvars == <<$names>>\nSlots == 0..${s.slots - 1}\n")
+    out.push("States == {\"$states\"}\nCountSlots(tag) == Cardinality({i \\in Slots : slotState[i] = tag})\n\n")
+    out.push("$init\n$types\n")
+    let normal: Vec<str> = []
+    let actions: Vec<str> = []
+    for t in s.transitions {
+        out.push(tla_action(s, t))
+        out.push("\n")
+        let act = if t.target == .Global { "Act_${t.name}" } else { "\\E i \\in Slots : Act_${t.name}(i)" }
+        if t.role != .Fault && changes_state(t, s.slots) { normal.push(act.clone()) }
+        actions.push(act)
+    }
+    out.push("Next ==\n  \\/ ${tla_disjunction(actions)}\n\nSpec == Init /\\ [][Next]_vars\n")
+    let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n"
+    if requires_progress(s) {
+        out.push("\nOrdinary ==\n  \\/ ${tla_disjunction(normal)}\nNoDeadlock == ENABLED Ordinary\n")
+        cfg.push("INVARIANT NoDeadlock\n")
+    } else {
+        cfg.push("CHECK_DEADLOCK FALSE\n")
+    }
+    for inv in s.invariants {
+        out.push("\nInv_${inv.name} == ${tla_pred(s, inv.predicate)}\n")
+        cfg.push("INVARIANT Inv_${inv.name}\n")
+    }
+    out.push("====\n")
+    TlaBundle { tla: out, cfg }
+}
+
+@derive(Copy, Eq)
+pub enum DstProfile {
+    FairRoundRobin
+    OutOfOrderCompletions
+    BackpressureBurst
+    DropAndRetry
+    RandomAdversarialSchedule
+}
+
+pub struct DstConfig {
+    pub seeds: Vec<u64>
+    pub steps: u64
+    pub profile: DstProfile
+    // Maximum consecutive operations away from the idle state. Zero disables.
+    pub max_wait_steps: u64 = 0
+}
+
+pub struct DstReport {
+    pub ok: bool = false
+    pub operations: u64 = 0
+    // Indexed in declaration order, accumulated over all seeds.
+    pub coverage: Vec<u64>
+    pub seed: u64 = 0
+    // Number of operations through first failure. Zero denotes Init.
+    pub step: u64 = 0
+    pub counterexample: Option<CounterexampleTrace> = .None
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut seed: u64) -> u64 {
+    seed += 0x9e3779b97f4a7c15
+    let z = seed
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@derive(Copy)
+priv struct Scheduler {
+    rng: u64
+    cursor: u64 = 0
+    retry: Option<RingAction> = .None
+}
+
+// A dropped delivery stutters for one tick, then retries exactly that
+// instance. Declared fault actions remain real, guarded state changes.
+priv fn schedule(s: ProtocolSpec, profile: DstProfile, step: u64, actions: Vec<RingAction>, mut sched: Scheduler) -> Option<RingAction> {
+    if sched.retry is .Some(a) {
+        sched.retry = .None
+        return .Some(a)
+    }
+    let r = splitmix64(mut sched.rng)
+    let pick = actions[r % actions.len()]
+    match profile {
+        .FairRoundRobin => {
+            // Rotate over a stable action/slot universe, even as guards change.
+            let n = s.slots.to_u64()
+            let chosen = actions[0]
+            for a in actions {
+                if a.index * n + a.slot >= sched.cursor {
+                    chosen = a
+                    break
+                }
+            }
+            sched.cursor = chosen.index * n + chosen.slot + 1
+            .Some(chosen)
+        }
+        .DropAndRetry => {
+            if r % 4 == 0 {
+                sched.retry = .Some(pick)
+                return .None
+            }
+            .Some(pick)
+        }
+        .RandomAdversarialSchedule => .Some(pick)
+        _ => {
+            // Alternate producer and consumer bursts to fill bounded queues.
+            // In completion mode, sample across eligible devices without FIFO.
+            let host = if profile == .BackpressureBurst { step % 16 < 8 } else { r % 3 == 0 }
+            let chosen = pick
+            let count: u64 = 0
+            for a in actions {
+                let role = s.transitions[a.index].role
+                if role == .Fault || (role == .Host) != host { continue }
+                count += 1
+                if splitmix64(mut sched.rng) % count == 0 { chosen = a }
+            }
+            .Some(chosen)
+        }
+    }
+}
+
+@derive(Eq, Hash)
+priv struct Simulation {
+    state: RingState
+    wait: Vec<u64>
+}
+
+priv fn simulation(s: ProtocolSpec) -> Simulation {
+    Simulation { state: initial_ring(s), wait: Vec.filled(s.slots.to_u64(), 0u64) }
+}
+
+priv fn monitor(s: ProtocolSpec, mut sim: Simulation, limit: u64, mut actions: Vec<RingAction>) -> Option<str> {
+    if safety_failure(s, sim.state) is .Some(reason) { return .Some(reason) }
+    if limit != 0 {
+        for i in 0..sim.wait.len() {
+            if sim.state.tags[i] == 0 {
+                sim.wait[i] = 0
+            } else {
+                sim.wait[i] += 1
+                if sim.wait[i] > limit { return .Some("MaxWaitExceeded slot $i") }
+            }
+        }
+    }
+    let normal = choices(s, sim.state, mut actions)
+    if !normal && (actions.is_empty() || requires_progress(s)) { return .Some("NoDeadlock") }
+    .None
+}
+
+priv struct Replay {
+    sim: Simulation
+    parent: u64
+    next: u64
+}
+
+priv fn first_available(positions: Vec<u64>, start: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = positions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if positions[mid] < start { lo = mid + 1 } else { hi = mid }
+    }
+    positions.get_cloned(lo)
+}
+
+// BFS over subsequences of the recorded operations, only on failure. For
+// each choice, taking its first remaining occurrence leaves the largest
+// possible suffix. A previously reached simulator state (including ages)
+// at an earlier log position dominates a later one at equal or greater depth.
+priv fn reduced_trace(s: ProtocolSpec, log: Vec<Option<RingAction>>, limit: u64, reason: str) -> CounterexampleTrace {
+    let trace = CounterexampleTrace { reason: reason.clone(), initial: ring_dump(s, initial_ring(s)) }
+    if log.is_empty() { return trace }
+    let groups: Map<Option<RingAction>, u64> = Map.new()
+    let positions: Vec<Vec<u64>> = []
+    for i in 0..log.len() {
+        let id = groups.get(log[i]) ?? positions.len()
+        if id == positions.len() {
+            groups.insert(log[i], id)
+            positions.push([])
+        }
+        positions[id].push(i)
+    }
+    let earliest: Map<Simulation, u64> = Map.new()
+    let queue: Vec<Replay> = [Replay { sim: simulation(s), parent: 0, next: 0 }]
+    earliest.insert(queue[0].sim.clone(), 0)
+    let actions: Vec<RingAction> = []
+    let v: u64 = 0
+    while v < queue.len() {
+        for group in positions {
+            let .Some(i) = first_available(group, queue[v].next) else { continue }
+            let sim = queue[v].sim.clone()
+            if log[i] is .Some(a) {
+                if !enabled(s, sim.state, a) { continue }
+                fire(s, mut sim.state, a)
+            }
+            if monitor(s, mut sim, limit, mut actions) is .Some(failure) {
+                if failure != reason { continue }
+                let path: Vec<u64> = [queue.len()]
+                queue.push(Replay { sim, parent: v, next: i + 1 })
+                let w = v
+                while w != 0 {
+                    path.push(w)
+                    w = queue[w].parent
+                }
+                for j in 0..path.len() {
+                    let item = queue[path[path.len() - 1 - j]]
+                    if log[item.next - 1] is .Some(a) {
+                        trace.steps.push(describe_step(s, item.sim.state, a))
+                    } else {
+                        trace.steps.push(TraceStep { transition: "<drop>", slot: 0, state: ring_dump(s, item.sim.state) })
+                    }
+                }
+                return trace
+            }
+            if (earliest.get(sim) ?? std.u64.MAX) <= i + 1 { continue }
+            earliest.insert(sim.clone(), i + 1)
+            queue.push(Replay { sim, parent: v, next: i + 1 })
+        }
+        v += 1
+    }
+    // The unmodified log always reproduces its own failure.
+    assert false
+    trace
+}
+
+pub fn run_protocol_dst(s: ProtocolSpec, config: DstConfig) -> DstReport {
+    let report = DstReport { coverage: Vec.filled(s.transitions.len(), 0u64) }
+    if validate_protocol(s) is .Some(reason) {
+        report.counterexample = .Some(CounterexampleTrace { reason, initial: "" })
+        return report
+    }
+    if config.seeds.is_empty() {
+        report.counterexample = .Some(CounterexampleTrace { reason: "No seeds", initial: "" })
+        return report
+    }
+    for seed in config.seeds {
+        let sim = simulation(s)
+        let sched = Scheduler { rng: seed }
+        let log: Vec<Option<RingAction>> = []
+        let actions: Vec<RingAction> = []
+        loop {
+            if monitor(s, mut sim, config.max_wait_steps, mut actions) is .Some(reason) {
+                report.seed = seed
+                report.step = log.len()
+                report.counterexample = .Some(reduced_trace(s, log, config.max_wait_steps, reason))
+                return report
+            }
+            if log.len() == config.steps { break }
+            let tick = schedule(s, config.profile, log.len(), actions, mut sched)
+            if tick is .Some(a) {
+                fire(s, mut sim.state, a)
+                report.coverage[a.index] += 1
+            }
+            log.push(tick)
+            report.operations += 1
+        }
+    }
+    report.ok = true
+    report
+}
+
+pub struct ProtocolCall {
+    pub slot_var: u64
+    pub transition_name: str
+}
+
+/// Straight-line abstract interpretation. The caller resolves aliases to
+/// physical slot IDs. Diagnostics use zero-based instruction and slot indices.
+priv fn check_ir_protocol_sequence(s: ProtocolSpec, calls: Vec<ProtocolCall>) -> Result<(), str> {
+    if validate_protocol(s) is .Some(reason) { return .Err(reason) }
+    let st = initial_ring(s)
+    if safety_failure(s, st) is .Some(reason) { return .Err("Init violates $reason") }
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let slot = call.slot_var
+        let name = call.transition_name
+        if slot >= st.tags.len() { return .Err("instruction $i invalid slot $slot") }
+        let index: u64 = 0
+        while index < s.transitions.len() && s.transitions[index].name != name { index += 1 }
+        if index == s.transitions.len() { return .Err("instruction $i unknown transition $name") }
+        let t = s.transitions[index]
+        let current = st.tags[slot].to_u64()
+        if t.target != .Global && t.from_state != current {
+            return .Err("instruction $i slot $slot $name requires ${s.states[t.from_state]}, found ${s.states[current]}")
+        }
+        let a = RingAction { index, slot }
+        if !enabled(s, st, a) { return .Err("instruction $i slot $slot $name disabled by cursor, guard or counter bounds") }
+        fire(s, mut st, a)
+        if safety_failure(s, st) is .Some(reason) { return .Err("instruction $i slot $slot $name violates $reason") }
+    }
+    for i in 0..st.tags.len() {
+        let current = st.tags[i].to_u64()
+        if !s.final_states.contains(current) { return .Err("return leaks slot $i in ${s.states[current]}") }
+    }
+    .Ok(())
+}
+
+/// Surface transitions act on any one slot. The first state initializes every
+/// slot, and a recovery goal means the entire ring can return to that state.
+pub fn protocol_spec(decl: mallow.syntax.ProtocolDecl) -> Result<ProtocolSpec, str> {
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..decl.states.len() {
+        let name = decl.states[i]
+        if ids.contains(name) { return .Err("duplicate state '$name'") }
+        ids.insert(name.clone(), i)
+    }
+    // A declared protocol must make progress even without a liveness clause.
+    let s = ProtocolSpec {
+        name: decl.name.clone(), states: decl.states.clone(), slots: decl.slots,
+        transitions: [], liveness: [.NoDeadlock]
+    }
+    for t in decl.transitions {
+        let .Some(from_state) = ids.get_cloned(t.from_state) else { return .Err("unknown state '${t.from_state}'") }
+        let .Some(to_state) = ids.get_cloned(t.to_state) else { return .Err("unknown state '${t.to_state}'") }
+        s.transitions.push(ProtocolTransition { name: t.name.clone(), role: .Host, from_state, to_state })
+    }
+    for inv in decl.invariants {
+        let .Some(id) = ids.get_cloned(inv.state) else { return .Err("unknown state '${inv.state}'") }
+        let predicate: ProtocolPredicate = match inv.op {
+            .Eq => .CountEq(id, inv.bound)
+            .Le => .CountLe(id, inv.bound)
+            _ => return .Err("unsupported invariant '${inv.name}'")
+        }
+        s.invariants.push(ProtocolInvariant { name: inv.name.clone(), predicate })
+    }
+    for prop in decl.liveness {
+        if prop is .AlwaysCanReach(name) {
+            let .Some(id) = ids.get_cloned(name) else { return .Err("unknown state '$name'") }
+            s.liveness.push(.AlwaysCanReach(.CountEq(id, decl.slots)))
+        }
+    }
+    if validate_protocol(s) is .Some(reason) { return .Err(reason) }
+    .Ok(s)
+}

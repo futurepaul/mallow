@@ -1,0 +1,70 @@
+namespace mallow.runtime
+
+test "live RTX 5070 Ti executes gpu_swiglu_f32x4.mlw and gpu_rmsnorm_f32x4.mlw with f64 parity and ABBA/A-A timing" {
+    provide { std.sys.Host } {
+        provide { MwCuda } {
+            let swi_src = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
+            let swi_c = mallow.ir.compile_to_ir(swi_src, .Some(.Ptx))
+            assert swi_c.diags.is_empty()
+            let swi_v = mallow.verify.verify_module(swi_c.ir, mallow.verify.VerifyConfig.default())
+            assert swi_v.diags.is_empty()
+
+            let swi_res = run_gpu_bench_module(swi_c.ir, 16)
+            assert swi_res.is_ok()
+            let .Ok(sr) = swi_res else { assert false; return }
+            assert sr.info.sm_count > 0
+            assert sr.info.peak_bw_gb_s > 100.0
+            assert sr.v4_ms > 0.0
+            assert sr.v4_gb_s > 0.0
+            assert sr.max_rel_err < 1e-4
+            assert sr.report_text.contains("ABBA/BAAB")
+            assert sr.report_text.contains("PASS (rtol < 1e-4)")
+
+            let rms_src = std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?
+            let rms_c = mallow.ir.compile_to_ir(rms_src, .Some(.Ptx))
+            assert rms_c.diags.is_empty()
+            let rms_v = mallow.verify.verify_module(rms_c.ir, mallow.verify.VerifyConfig.default())
+            assert rms_v.diags.is_empty()
+
+            let rms_res = run_gpu_bench_module(rms_c.ir, 1)
+            assert rms_res.is_ok()
+            let .Ok(rr) = rms_res else { assert false; return }
+            assert rr.v4_ms > 0.0
+            assert rr.max_rel_err < 1e-4
+            assert rr.l2_cached
+            assert rr.report_text.contains("[L2-cached]")
+        }
+    }
+}
+
+test "fork-isolated GPU sandbox catches misaligned dptr+4 hardware trap with zero parent CUDA context poisoning" {
+    provide { std.sys.Host } {
+        provide { MwCuda } {
+            // 1. Open live parent CUDA context FIRST
+            assert MwCuda.open() == 0
+
+            let swi_src = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
+            let swi_c = mallow.ir.compile_to_ir(swi_src, .Some(.Ptx))
+            assert swi_c.diags.is_empty()
+            let ptx = mallow.emit.emit_ptx(swi_c.ir)
+
+            // 2. Deliberately launch swiglu_f32x4 with misaligned `dptr + 4` INSIDE fork sandbox!
+            //    Hardware MUST trap with CUDA_ERROR_MISALIGNED_ADDRESS (716) or ILLEGAL_ADDRESS (700)
+            //    inside the disposable child process!
+            let trapped = cuda_run_isolated(ptx, "swiglu_f32x4", 1, 256, 1024, 4, 5000)
+            assert trapped.status != 0
+            assert trapped.cuda_rc != 0
+
+            // 3. Clean isolated launch in a second child MUST succeed cleanly (status == 0)
+            let clean_iso = cuda_run_isolated(ptx, "swiglu_f32x4", 1, 256, 1024, 0, 5000)
+            assert clean_iso.status == 0
+            assert clean_iso.cuda_rc == 0
+
+            // 4. Parent's live CUDA context MUST STILL be 100% healthy and run swiglu_f32x4 immediately afterward!
+            let post_res = run_gpu_bench_module(swi_c.ir, 4)
+            assert post_res.is_ok()
+            let .Ok(pr) = post_res else { assert false; return }
+            assert pr.max_rel_err < 1e-4
+        }
+    }
+}

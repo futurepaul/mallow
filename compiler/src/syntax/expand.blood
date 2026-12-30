@@ -1,0 +1,1583 @@
+namespace mallow.syntax
+
+/// Pre-computed layout geometry available to `comptime` (`sizeof`, `alignof`, `offsetof`).
+pub struct LayoutMeta {
+    pub size: u32
+    pub align: u32
+    pub field_offsets: Map<str, u32>
+}
+
+/// Evaluated compile-time constants, enums, and layout sizes.
+pub struct ComptimeEnv {
+    pub consts: Map<str, i64>
+    pub proc_names: Set<str> = Set.new()
+    pub unsigned_consts: Set<str> = Set.new()
+    pub distinct_consts: Map<str, u64> = Map.new()
+    pub float_consts: Map<str, str>
+    pub list_consts: Map<str, Vec<ExprId>>
+    pub enum_reprs: Map<str, PrimType>
+    pub enum_values: Map<str, i64>
+    pub layouts: Map<str, LayoutMeta>
+    pub laws_checked: u32
+}
+
+/// Result of Phase 2 expansion (`comptime`, JSX templates, `inline proc`).
+pub struct ExpandResult {
+    pub module: Module
+    pub env: ComptimeEnv
+    pub target: TargetArch
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+priv const MAX_EXPANDED_STMTS: u32 = 100000
+priv const MAX_COMPTIME_ITERS: u32 = 65536
+
+priv struct Expander {
+    module: Module
+    env: ComptimeEnv
+    target: TargetArch
+    diags: Vec<mallow.diag.Diag>
+    next_hygiene: u32
+    expanded_stmts: u32
+}
+
+/// Run Phase 2 expansion on a parsed module for a specific target architecture.
+/// Evaluates `const`/`comptime`/`law`, checks `inline proc` acyclicity (`E0356`),
+/// resolves `comptime if` and `match target`, and expands JSX components and `inline proc`s.
+pub fn expand_module(move m: Module, target: TargetArch) -> ExpandResult {
+    let env = ComptimeEnv {
+        consts: Map.new()
+        float_consts: Map.new()
+        list_consts: Map.new()
+        enum_reprs: Map.new()
+        enum_values: Map.new()
+        layouts: Map.new()
+        laws_checked: 0
+    }
+    let ex = Expander {
+        module: m
+        env
+        target
+        diags: []
+        next_hygiene: 1
+        expanded_stmts: 0
+    }
+
+    // A call to a declared procedure cannot be folded as a same-named intrinsic.
+    for pr in ex.module.procs { let _ = ex.env.proc_names.insert(pr.name.clone()) }
+    for ep in ex.module.extern_procs { let _ = ex.env.proc_names.insert(ep.name.clone()) }
+
+    // 1. Evaluate constants, enums, and layout geometry to a fixed point
+    evaluate_comptime_items(mut ex)
+
+    // 1.5. Evaluate comptime `rodata { ... }` generator blocks into concrete byte tables
+    evaluate_rodata_generators(mut ex)
+
+    // 2. Check compile-time laws (non-`for proc` laws)
+    evaluate_laws(mut ex)
+
+    // 3. Verify acyclic `inline proc` call graph before any expansion (E0356)
+    check_inline_cycles(mut ex)
+
+    // 4. Expand bodies of all non-inline procedures (if no inline cycles were found)
+    if !mallow.diag.has_code(ex.diags, "E0356") {
+        let proc_count = ex.module.procs.len()
+        for i in 0..proc_count {
+            if !(ex.module.procs[i].kind is .Inline) {
+                let body = ex.module.procs[i].body.clone()
+                let expanded = expand_stmts(mut ex, body, 0)
+                ex.module.procs[i].body = expanded
+            }
+        }
+    }
+
+    ExpandResult {
+        module: ex.module
+        env: ex.env
+        target: ex.target
+        diags: ex.diags
+    }
+}
+
+/// Evaluate a compile-time integer expression against `ComptimeEnv`.
+pub fn eval_comptime_expr(m: Module, env: ComptimeEnv, eid: ExprId) -> Option<i64> {
+    let .Some(v) = eval_const(m, env, eid) else { return .None }
+    .Some(v.bits)
+}
+
+// Keep raw words in i64 for existing consumers. Literals default to u64,
+// except that unary minus on an untyped literal produces a signed word.
+@derive(Copy)
+priv struct ConstVal {
+    bits: i64
+    unsigned: bool = true
+    literal: bool = false
+    distinct: Option<u64> = .None
+}
+
+@overflow(wrap)
+priv fn eval_const(m: Module, env: ComptimeEnv, eid: ExprId) -> Option<ConstVal> {
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .IntLit { value, .. } => .Some(ConstVal { bits: value.to_i64(), literal: true })
+        .Ident(name) => {
+            let .Some(bits) = env.consts.get_cloned(name) else { return .None }
+            .Some(ConstVal { bits, unsigned: env.unsigned_consts.contains(name), distinct: env.distinct_consts.get_cloned(name) })
+        }
+        .Paren(inner) => eval_const(m, env, inner)
+        .Unary { op, operand } => {
+            let .Some(v) = eval_const(m, env, operand) else { return .None }
+            match op {
+                .Neg => .Some(ConstVal { bits: 0 - v.bits, unsigned: v.unsigned && !v.literal, literal: v.literal, distinct: v.distinct })
+                .Not => .Some(ConstVal { bits: if v.bits == 0 { 1 } else { 0 } })
+                .BitNot => .Some(ConstVal { bits: ~v.bits, unsigned: v.unsigned, distinct: v.distinct })
+                .AddrOf => .None
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            if (op is .Eq | .Ne) {
+                let le = m.exprs[lhs.idx.to_u64()]
+                let re = m.exprs[rhs.idx.to_u64()]
+                if le.kind is .StrLit(ls) {
+                    if re.kind is .StrLit(rs) {
+                        let eq = ls == rs
+                        return .Some(ConstVal { bits: if (op is .Eq) == eq { 1 } else { 0 } })
+                    }
+                }
+                if le.kind is .Ident(ln) {
+                    if re.kind is .Ident(rn) {
+                        if !env.consts.contains(ln) && !env.consts.contains(rn) {
+                            let eq = ln == rn
+                            return .Some(ConstVal { bits: if (op is .Eq) == eq { 1 } else { 0 } })
+                        }
+                    }
+                }
+            }
+            let .Some(a) = eval_const(m, env, lhs) else { return .None }
+            let .Some(b) = eval_const(m, env, rhs) else { return .None }
+            if a.distinct != b.distinct { return .None }
+            let unsigned = a.unsigned && (b.unsigned || op is .Shl | .Shr)
+            let .Some(bits) = eval_binop(op, a.bits, b.bits, unsigned) else { return .None }
+            let predicate = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or
+            let distinct: Option<u64> = if predicate { .None } else { a.distinct }
+            .Some(ConstVal { bits, unsigned: unsigned || predicate, distinct })
+        }
+        .Index { base, index } => {
+            let be = m.exprs[base.idx.to_u64()]
+            if be.kind is .Ident(lname) {
+                if env.list_consts.get_view(lname) is .Some(items) {
+                    if eval_comptime_expr(m, env, index) is .Some(idx_v) {
+                        if idx_v >= 0 && idx_v.to_u64() < items.len() {
+                            return eval_const(m, env, items[idx_v.to_u64()])
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .Call { callee, args } => {
+            if env.proc_names.contains(callee) { return .None }
+            if args.len() == 1 && callee == ".raw" {
+                let .Some(v) = eval_const(m, env, args[0]) else { return .None }
+                if v.distinct.is_none() { return .None }
+                return .Some(ConstVal { bits: v.bits, unsigned: v.unsigned })
+            }
+            if args.len() == 1 {
+                for i in 0..m.distinct_types.len() {
+                    let d = m.distinct_types[i]
+                    if callee == d.name {
+                        let .Some(v) = eval_const(m, env, args[0]) else { return .None }
+                        if v.distinct.is_some() || (d.base is .F16 | .F32) { return .None }
+                        return .Some(ConstVal { bits: v.bits, unsigned: !mallow.ir.is_signed_scalar(.Prim(d.base)), distinct: .Some(i) })
+                    }
+                }
+            }
+            if args.len() == 1 && PrimType.parse(callee) is .Some(pt) {
+                let .Some(v) = eval_const(m, env, args[0]) else { return .None }
+                if v.distinct.is_some() { return .None }
+                let bits = if pt is .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .Bool {
+                    mallow.ir.eval_const_cast(v.bits.to_u64(), .Prim(.U64), .Prim(pt)).to_i64()
+                } else { v.bits }
+                return .Some(ConstVal { bits, unsigned: !mallow.ir.is_signed_scalar(.Prim(pt)) })
+            }
+            if (callee == "min" || callee == "max") && args.len() == 2 {
+                let .Some(a) = eval_const(m, env, args[0]) else { return .None }
+                let .Some(b) = eval_const(m, env, args[1]) else { return .None }
+                if a.distinct != b.distinct { return .None }
+                let unsigned = a.unsigned && b.unsigned
+                let op: mallow.ir.ConstBinOp = if callee == "min" { .Min } else { .Max }
+                let .Some(bits) = eval_word(op, a.bits, b.bits, unsigned) else { return .None }
+                return .Some(ConstVal { bits, unsigned, distinct: a.distinct })
+            }
+            let .Some(bits) = eval_builtin(m, env, callee, args) else { return .None }
+            .Some(ConstVal { bits })
+        }
+        .BoolLit(b) => .Some(ConstVal { bits: if b { 1 } else { 0 } })
+        .CharLit(c) => .Some(ConstVal { bits: c.to_i64() })
+        .Field { base, field } => {
+            let be = m.exprs[base.idx.to_u64()]
+            if be.kind is .Ident(ename) {
+                let key = "${ename}.${field}"
+                let .Some(bits) = env.enum_values.get_cloned(key) else { return .None }
+                return .Some(ConstVal { bits, unsigned: !mallow.ir.is_signed_scalar(.Prim(env.enum_reprs.get_cloned(ename) ?? .U32)) })
+            }
+            .None
+        }
+        .FloatLit(_) | .StrLit(_) | .GlobalRef(_) | .NamedCall { .. }
+        | .PoolTagCast { .. } | .Tuple(_) | .ArrayLit(_) => .None
+    }
+}
+
+pub fn eval_builtin(m: Module, env: ComptimeEnv, callee: str, args: Vec<ExprId>) -> Option<i64> {
+    if (callee == "sizeof" || callee == "alignof" || callee == "cache_lines") && args.len() == 1 {
+        let .Ident(name) = m.exprs[args[0].idx.to_u64()].kind else { return .None }
+        let .Some((size, align)) = named_size_align(env, name) else { return .None }
+        if callee == "alignof" { return .Some(align.to_i64()) }
+        if callee == "cache_lines" { return .Some((size.to_i64() + 63) / 64) }
+        return .Some(size.to_i64())
+    }
+    if callee == "offsetof" && args.len() == 2 {
+        return eval_offsetof(m, env, args[0], args[1])
+    }
+    if callee == "is_pow2" && args.len() == 1 {
+        let .Some(n) = eval_const(m, env, args[0]) else { return .None }
+        let v = n.bits.to_u64()
+        let ok = (n.unsigned || n.bits > 0) && v != 0 && ((v & (v - 1)) == 0)
+        return .Some(if ok { 1 } else { 0 })
+    }
+    if callee == "log2" && args.len() == 1 {
+        let .Some(n) = eval_const(m, env, args[0]) else { return .None }
+        if n.bits == 0 || (n.bits < 0 && !n.unsigned) { return .None }
+        let res: i64 = 0
+        let cur = n.bits.to_u64()
+        while cur > 1 {
+            cur >>= 1
+            res += 1
+        }
+        return .Some(res)
+    }
+    if callee == "len" && args.len() == 1 {
+        let ae = m.exprs[args[0].idx.to_u64()]
+        if ae.kind is .Ident(lname) {
+            if env.list_consts.get_view(lname) is .Some(items) {
+                return .Some(items.len().to_i64())
+            }
+        }
+        if ae.kind is .ArrayLit(items) {
+            return .Some(items.len().to_i64())
+        }
+        if ae.kind is .StrLit(s) {
+            return .Some(std.bytes.of_str(s).len().to_i64())
+        }
+        return .None
+    }
+    if callee == "pack_u16" && args.len() == 2 {
+        let .Some(a) = eval_comptime_expr(m, env, args[0]) else { return .None }
+        let .Some(b) = eval_comptime_expr(m, env, args[1]) else { return .None }
+        return .Some((a & 0xFF) | ((b & 0xFF) << 8))
+    }
+    if callee == "pack_u32" && args.len() == 4 {
+        let .Some(a) = eval_comptime_expr(m, env, args[0]) else { return .None }
+        let .Some(b) = eval_comptime_expr(m, env, args[1]) else { return .None }
+        let .Some(c) = eval_comptime_expr(m, env, args[2]) else { return .None }
+        let .Some(d) = eval_comptime_expr(m, env, args[3]) else { return .None }
+        return .Some((a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((d & 0xFF) << 24))
+    }
+    if callee == "is_imm" && args.len() == 1 {
+        let is_i = eval_comptime_expr(m, env, args[0]).is_some()
+        return .Some(if is_i { 1 } else { 0 })
+    }
+    if callee == "bitwidth" && args.len() == 1 {
+        return .Some(64)
+    }
+    .None
+}
+
+priv fn eval_binop(op: BinOp, a: i64, b: i64, unsigned: bool) -> Option<i64> {
+    // Comptime expressions reject out-of-range shifts before target selection.
+    if (op is .Shl | .Shr) && (b < 0 || b >= 64) { return .None }
+    eval_word(mallow.ir.const_op(op, !unsigned), a, b, unsigned)
+}
+
+priv fn eval_word(op: mallow.ir.ConstBinOp, a: i64, b: i64, unsigned: bool) -> Option<i64> {
+    let sign: mallow.ir.Signedness = if unsigned { .Unsigned } else { .Signed }
+    let .Some(v) = mallow.ir.fold_integer(op, a.to_u64(), b.to_u64(), 64, sign, false) else { return .None }
+    .Some(v.to_i64())
+}
+
+priv fn named_size_align(env: ComptimeEnv, name: str) -> Option<(u32, u32)> {
+    if PrimType.parse(name) is .Some(pt) {
+        return .Some((mallow.ir.storage_bytes(.Prim(pt)), pt.align()))
+    }
+    if env.enum_reprs.get_cloned(name) is .Some(pt) {
+        return .Some((mallow.ir.storage_bytes(.Prim(pt)), pt.align()))
+    }
+    let .Some(lm) = env.layouts.get_view(name) else { return .None }
+    .Some((lm.size, lm.align))
+}
+
+priv fn eval_offsetof(m: Module, env: ComptimeEnv, layout_arg: ExprId, field_arg: ExprId) -> Option<i64> {
+    let .Ident(lname) = m.exprs[layout_arg.idx.to_u64()].kind else { return .None }
+    let .Ident(fname) = m.exprs[field_arg.idx.to_u64()].kind else { return .None }
+    let .Some(lm) = env.layouts.get_view(lname) else { return .None }
+    let .Some(off) = lm.field_offsets.get_cloned(fname) else { return .None }
+    .Some(off.to_i64())
+}
+
+priv fn align_up(offset: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return offset
+    }
+    let rem = offset % align
+    if rem == 0 { offset } else { offset + (align - rem) }
+}
+
+priv fn type_size_align(m: Module, env: ComptimeEnv, tid: TypeId) -> Option<(u32, u32)> {
+    let tn = m.types[tid.idx.to_u64()]
+    match tn.kind {
+        .Prim(pt) | .Index { repr: pt, .. } | .Count { repr: pt } => {
+            .Some((mallow.ir.storage_bytes(.Prim(pt)), pt.align()))
+        }
+        .Slice { .. } | .Pool { .. } | .Buffer { .. } | .Vram { .. } => .Some((16, 8))
+        .Ptr { .. } => .Some((8, 8))
+        .Opt(inner) => type_size_align(m, env, inner)
+        .Named(name) => named_size_align(env, name)
+        .Array { elem, len_expr } => {
+            let .Some(sa) = type_size_align(m, env, elem) else { return .None }
+            let .Some(cnt) = eval_comptime_expr(m, env, len_expr) else { return .None }
+            if cnt < 0 {
+                return .None
+            }
+            .Some((sa.0 * cnt.to_u32(), sa.1))
+        }
+    }
+}
+
+priv fn eval_float_const(m: Module, env: ComptimeEnv, eid: ExprId) -> Option<str> {
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .FloatLit(s) => .Some(s.clone())
+        .Ident(name) => env.float_consts.get_cloned(name)
+        .Paren(inner) => eval_float_const(m, env, inner)
+        .Unary { op: .Neg, operand } => {
+            if eval_float_const(m, env, operand) is .Some(fs) {
+                if fs.starts_with("-") {
+                    let tail: view str = fs[1..]
+                    .Some(tail.to_owned())
+                } else {
+                    .Some("-${fs}")
+                }
+            } else {
+                .None
+            }
+        }
+        .IntLit { .. } | .BoolLit(_) | .StrLit(_) | .CharLit(_) | .GlobalRef(_)
+        | .Binary { .. } | .Unary { op: .Not | .BitNot | .AddrOf, .. } | .Field { .. } | .Index { .. }
+        | .Call { .. } | .NamedCall { .. } | .PoolTagCast { .. } | .Tuple(_) | .ArrayLit(_) => .None
+    }
+}
+
+// The enum table stores raw i64 words, including the high half of u64.
+// Check automatic successors against the declared repr during freezing.
+@overflow(wrap)
+priv fn next_discriminant(v: i64) -> i64 { v + 1 }
+
+pub fn comptime_unsigned(m: Module, env: ComptimeEnv, eid: ExprId) -> bool {
+    eval_const(m, env, eid) is .Some(v) && v.unsigned
+}
+
+priv fn evaluate_comptime_items(mut ex: Expander) {
+    // Register enum reprs and list constants first
+    for d in ex.module.distinct_types {
+        ex.env.enum_reprs.insert(d.name.clone(), d.base)
+    }
+    for e in ex.module.enums {
+        ex.env.enum_reprs.insert(e.name.clone(), e.repr)
+    }
+    for c in ex.module.consts {
+        let ve = ex.module.exprs[c.value.idx.to_u64()]
+        if ve.kind is .ArrayLit(items) {
+            ex.env.list_consts.insert(c.name.clone(), items.clone())
+        }
+    }
+
+    // Iterate to a fixed point so constants, enum values, and layout sizes can depend on each other
+    let max_rounds = ex.module.consts.len() + ex.module.enums.len() + ex.module.layouts.len() + 6
+    for _ in 0..max_rounds {
+        let changed = false
+
+        // Evaluate constants (int, float, or already-recorded list)
+        for c in ex.module.consts {
+            if !ex.env.consts.contains(c.name) && !ex.env.float_consts.contains(c.name) && !ex.env.list_consts.contains(c.name) {
+                if eval_const(ex.module, ex.env, c.value) is .Some(v) {
+                    ex.env.consts.insert(c.name.clone(), v.bits)
+                    if v.distinct is .Some(i) { ex.env.distinct_consts.insert(c.name.clone(), i) }
+                    let unsigned = if c.ty is .Some(tid) {
+                        let kind = ex.module.types[tid.idx.to_u64()].kind
+                        if kind is .Prim(pt) { !mallow.ir.is_signed_scalar(.Prim(pt)) } else { v.unsigned }
+                    } else { v.unsigned }
+                    if unsigned { let _ = ex.env.unsigned_consts.insert(c.name.clone()) }
+                    changed = true
+                } else if eval_float_const(ex.module, ex.env, c.value) is .Some(fs) {
+                    ex.env.float_consts.insert(c.name.clone(), fs)
+                    changed = true
+                }
+            }
+        }
+
+        // Evaluate enum variants
+        for e in ex.module.enums {
+            let next_val: i64 = 0
+            let _ = for v in e.variants {
+                let key = "${e.name}.${v.name}"
+                if ex.env.enum_values.get_cloned(key) is .Some(existing) {
+                    next_val = next_discriminant(existing)
+                } else if v.value is .Some(vid) {
+                    if eval_comptime_expr(ex.module, ex.env, vid) is .Some(val) {
+                        ex.env.enum_values.insert(key, val)
+                        next_val = next_discriminant(val)
+                        changed = true
+                    } else {
+                        break false
+                    }
+                } else {
+                    ex.env.enum_values.insert(key, next_val)
+                    next_val = next_discriminant(next_val)
+                    changed = true
+                }
+            } else {
+                true
+            }
+        }
+
+        // Evaluate layout sizes and field offsets (honoring `packed` and `align(N)`)
+        for l in ex.module.layouts {
+            if !ex.env.layouts.contains(l.name) {
+                let explicit_align: Option<u32> = if l.align_expr is .Some(ae) {
+                    if eval_comptime_expr(ex.module, ex.env, ae) is .Some(av) {
+                        .Some(if av > 0 { av.to_u32() } else { 1 })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .Some(1)
+                }
+                let .Some(min_align) = explicit_align else { continue }
+                let offset: u32 = 0
+                let max_align: u32 = min_align
+                let field_offsets: Map<str, u32> = Map.new()
+                let resolved = for f in l.fields {
+                    if type_size_align(ex.module, ex.env, f.ty) is .Some(sa) {
+                        let fsize = sa.0
+                        let falign = if l.is_packed { 1u32 } else if sa.1 == 0 { 1u32 } else { sa.1 }
+                        offset = align_up(offset, falign)
+                        field_offsets.insert(f.name.clone(), offset)
+                        offset += fsize
+                        if falign > max_align {
+                            max_align = falign
+                        }
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if resolved {
+                    let total_size = if l.is_packed { offset } else { align_up(offset, max_align) }
+                    ex.env.layouts.insert(l.name.clone(), LayoutMeta {
+                        size: total_size
+                        align: max_align
+                        field_offsets
+                    })
+                    changed = true
+                }
+            }
+        }
+
+        if !changed {
+            break
+        }
+    }
+
+    // Report unresolved constants
+    for c in ex.module.consts {
+        if !ex.env.consts.contains(c.name) && !ex.env.float_consts.contains(c.name) && !ex.env.list_consts.contains(c.name) {
+            ex.diags.push(mallow.diag.Diag.at(
+                "E0201",
+                c.span,
+                "could not evaluate comptime constant '${c.name}'"
+            ))
+        }
+    }
+}
+
+priv fn evaluate_rodata_generators(mut ex: Expander) {
+    let n = ex.module.rodatas.len()
+    for i in 0..n {
+        if ex.module.rodatas[i].gen_body.is_empty() {
+            continue
+        }
+        let body = ex.module.rodatas[i].gen_body.clone()
+        let bytes: Vec<u8> = []
+        let first_elem_size: u32 = 0
+        let first_elem_signed = false
+        let local_env = ex.env.clone()
+        eval_rodata_stmts(ex.module, mut local_env, body, mut bytes, mut first_elem_size, mut first_elem_signed, mut ex.diags)
+        ex.module.rodatas[i].emitted_bytes = bytes
+        ex.module.rodatas[i].emitted_elem_size = if first_elem_size == 0 { 1 } else { first_elem_size }
+        ex.module.rodatas[i].emitted_elem_signed = first_elem_signed
+    }
+}
+
+priv fn comptime_range(
+    m: Module, env: ComptimeEnv, start: ExprId, end: Option<ExprId>, inclusive: bool
+) -> Option<(i64, i64)> {
+    let .Some(last) = end else { return .None }
+    let .Some(lo) = eval_comptime_expr(m, env, start) else { return .None }
+    let .Some(hi) = eval_comptime_expr(m, env, last) else { return .None }
+    .Some((lo, if inclusive { hi + 1 } else { hi }))
+}
+
+priv fn comptime_items(m: Module, env: ComptimeEnv, eid: ExprId) -> Vec<ExprId> {
+    let e = m.exprs[eid.idx.to_u64()]
+    if e.kind is .Ident(name) { return env.list_consts.get_cloned(name) ?? [] }
+    if e.kind is .ArrayLit(items) { return items.clone() }
+    []
+}
+
+priv fn restore_const(mut env: ComptimeEnv, name: str, prev: Option<i64>) {
+    if prev is .Some(v) { env.consts.insert(name.clone(), v) } else { let _ = env.consts.remove(name) }
+}
+
+priv fn eval_rodata_stmts(
+    m: Module,
+    mut env: ComptimeEnv,
+    stmts: Vec<StmtId>,
+    mut bytes: Vec<u8>,
+    mut elem_size: u32,
+    mut elem_signed: bool,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    for sid in stmts {
+        let st = m.stmts[sid.idx.to_u64()]
+        match st.kind {
+            .ComptimeLet { name, value } => {
+                if eval_comptime_expr(m, env, value) is .Some(v) {
+                    env.consts.insert(name.clone(), v)
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0201", st.span, "could not evaluate comptime let '$name' in rodata"))
+                }
+            }
+            .Emit { ty, value } => {
+                let sz = mallow.ir.storage_bytes(.Prim(ty))
+                if elem_size == 0 {
+                    elem_size = if sz == 0 { 1 } else { sz }
+                    elem_signed = ty is .I8 | .I16 | .I32 | .I64
+                }
+                let ve = m.exprs[value.idx.to_u64()]
+                if ve.kind is .StrLit(s) {
+                    let raw = std.bytes.of_str(s)
+                    for b in raw { bytes.push(b) }
+                } else if eval_comptime_expr(m, env, value) is .Some(v) {
+                    let uv = v.to_u64()
+                    let nbytes = if sz == 0 { 1u64 } else { sz.to_u64() }
+                    for bi in 0..nbytes {
+                        bytes.push(((uv >> (bi * 8)) & 255).to_u8())
+                    }
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0201", st.span, "could not evaluate emit expression in rodata"))
+                }
+            }
+            .ComptimeIf { cond, then_body, else_body } => {
+                if eval_comptime_expr(m, env, cond) is .Some(cv) {
+                    let branch = if cv != 0 { then_body } else { else_body }
+                    eval_rodata_stmts(m, mut env, branch, mut bytes, mut elem_size, mut elem_signed, mut diags)
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0201", st.span, "comptime if condition in rodata is not constant"))
+                }
+            }
+            .ComptimeFor { var, var2, start, end, inclusive, iter_expr, body } => {
+                if start is .Some(se) {
+                    let .Some((cur, lim)) = comptime_range(m, env, se, end, inclusive) else { continue }
+                    while cur < lim {
+                        let prev = env.consts.get_cloned(var)
+                        env.consts.insert(var.clone(), cur)
+                        eval_rodata_stmts(m, mut env, body, mut bytes, mut elem_size, mut elem_signed, mut diags)
+                        restore_const(mut env, var, prev)
+                        cur += 1
+                    }
+                } else if iter_expr is .Some(ie) {
+                    let items = comptime_items(m, env, ie)
+                    let idx: i64 = 0
+                    for item in items {
+                        let it_node = m.exprs[item.idx.to_u64()]
+                        let prev1 = env.consts.get_cloned(var)
+                        let prev2: Option<i64> = if !var2.is_empty() { env.consts.get_cloned(var2) } else { .None }
+                        if !var2.is_empty() && (it_node.kind is .Tuple(tup)) && tup.len() >= 2 {
+                            if eval_comptime_expr(m, env, tup[0]) is .Some(v0) {
+                                env.consts.insert(var.clone(), v0)
+                            }
+                            if eval_comptime_expr(m, env, tup[1]) is .Some(v1) {
+                                env.consts.insert(var2.clone(), v1)
+                            }
+                            eval_rodata_stmts(m, mut env, body, mut bytes, mut elem_size, mut elem_signed, mut diags)
+                        } else if !var2.is_empty() {
+                            if eval_comptime_expr(m, env, item) is .Some(v1) {
+                                env.consts.insert(var.clone(), idx)
+                                env.consts.insert(var2.clone(), v1)
+                                eval_rodata_stmts(m, mut env, body, mut bytes, mut elem_size, mut elem_signed, mut diags)
+                            }
+                        } else if eval_comptime_expr(m, env, item) is .Some(v0) {
+                            env.consts.insert(var.clone(), v0)
+                            eval_rodata_stmts(m, mut env, body, mut bytes, mut elem_size, mut elem_signed, mut diags)
+                        }
+                        restore_const(mut env, var, prev1)
+                        if !var2.is_empty() { restore_const(mut env, var2, prev2) }
+                        idx += 1
+                    }
+                }
+            }
+            .Lease { .. } | .Slot { .. } | .Shared { .. } | .Assign { .. } | .ExprStmt(_)
+            | .If { .. } | .Loop { .. } | .While { .. } | .For { .. } | .Break | .Continue | .Return { .. }
+            | .Check { .. } | .GlobalStore { .. } | .Label(_) | .CompileError(_) | .MatchEnum { .. }
+            | .MatchTarget { .. } | .Jsx { .. } | .Asm { .. } | .InlineScope { .. } => {}
+        }
+    }
+}
+
+priv fn evaluate_laws(mut ex: Expander) {
+    for law in ex.module.laws {
+        if !law.equiv && law.for_proc is .None && law.params.is_empty() {
+            if eval_comptime_expr(ex.module, ex.env, law.expr) is .Some(v) {
+                ex.env.laws_checked += 1
+                if v == 0 {
+                    ex.diags.push(mallow.diag.Diag.at(
+                        "E0205",
+                        law.span,
+                        "compile-time law '${law.name}' evaluated to false"
+                    ))
+                }
+            } else {
+                ex.diags.push(mallow.diag.Diag.at(
+                    "E0205",
+                    law.span,
+                    "compile-time law '${law.name}' could not be evaluated statically"
+                ))
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Acyclic `inline proc` Call-Graph Verification (E0356)
+// =========================================================================
+
+priv fn check_inline_cycles(mut ex: Expander) {
+    let inline_idx: Map<str, u64> = Map.new()
+    let inline_procs: Vec<u64> = []
+    for i in 0..ex.module.procs.len() {
+        if ex.module.procs[i].kind is .Inline {
+            inline_idx.insert(ex.module.procs[i].name.clone(), inline_procs.len())
+            inline_procs.push(i)
+        }
+    }
+    let adj: Vec<Vec<u64>> = []
+    for pi in inline_procs {
+        let edges: Vec<u64> = []
+        for call in proc_calls(ex.module, ex.module.procs[pi].body, true) {
+            if inline_idx.get_cloned(call.0) is .Some(dst) { edges.push(dst) }
+        }
+        adj.push(move edges)
+    }
+    if first_call_cycle(adj) is .Some(bad) {
+        let pr = ex.module.procs[inline_procs[bad]]
+        ex.diags.push(mallow.diag.Diag.with_help(
+            "E0356",
+            pr.span,
+            "recursive or cyclic inline proc '${pr.name}' is forbidden",
+            "Mallow forbids recursion; rewrite the loop iteratively with `loop`/`while`/`for`"
+        ))
+    }
+}
+
+/// Return the first back-edge destination in source order, for stable diagnostics.
+pub fn first_call_cycle(adj: Vec<Vec<u64>>) -> Option<u64> {
+    let color: Vec<u8> = Vec.filled(adj.len(), 0u8)
+    for start in 0..adj.len() {
+        if color[start] == 0 && dfs_call_cycle(start, adj, mut color) is .Some(bad) {
+            return .Some(bad)
+        }
+    }
+    .None
+}
+
+priv fn dfs_call_cycle(u: u64, adj: Vec<Vec<u64>>, mut color: Vec<u8>) -> Option<u64> {
+    color[u] = 1
+    for v in adj[u] {
+        if color[v] == 1 { return .Some(v) }
+        if color[v] == 0 && dfs_call_cycle(v, adj, mut color) is .Some(bad) {
+            return .Some(bad)
+        }
+    }
+    color[u] = 2
+    .None
+}
+
+/// Before expansion include named calls, compile-time branches and JSX attributes.
+/// After expansion only ordinary calls in runtime expressions form graph edges.
+pub fn proc_calls(m: Module, body: Vec<StmtId>, before_expansion: bool) -> Vec<(str, mallow.diag.Span)> {
+    let calls: Vec<(str, mallow.diag.Span)> = []
+    collect_calls(m, body, before_expansion, mut calls)
+    calls
+}
+
+priv fn collect_calls(m: Module, stmts: Vec<StmtId>, early: bool, mut calls: Vec<(str, mallow.diag.Span)>) {
+    for sid in stmts {
+        match m.stmts[sid.idx.to_u64()].kind {
+            .Lease { init, .. } | .Slot { init, .. } | .Return { value: init } => {
+                if init is .Some(eid) { expr_calls(m, eid, early, mut calls) }
+            }
+            .Assign { target, value, .. } => {
+                expr_calls(m, target, early, mut calls)
+                expr_calls(m, value, early, mut calls)
+            }
+            .ExprStmt(eid) => expr_calls(m, eid, early, mut calls)
+            .If { cond, then_body, else_body } => {
+                expr_calls(m, cond, early, mut calls)
+                collect_calls(m, then_body, early, mut calls)
+                collect_calls(m, else_body, early, mut calls)
+            }
+            .Loop { body } | .InlineScope { body, .. } => collect_calls(m, body, early, mut calls)
+            .While { cond, body } => {
+                expr_calls(m, cond, early, mut calls)
+                collect_calls(m, body, early, mut calls)
+            }
+            .For { start, end, body, .. } => {
+                expr_calls(m, start, early, mut calls)
+                expr_calls(m, end, early, mut calls)
+                collect_calls(m, body, early, mut calls)
+            }
+            .ComptimeIf { then_body, else_body, .. } => {
+                if !early { continue }
+                collect_calls(m, then_body, early, mut calls)
+                collect_calls(m, else_body, early, mut calls)
+            }
+            .MatchEnum { subject, arms } => {
+                expr_calls(m, subject, early, mut calls)
+                for arm in arms { collect_calls(m, arm.body, early, mut calls) }
+            }
+            .MatchTarget { arms } => {
+                if !early { continue }
+                for arm in arms { collect_calls(m, arm.body, early, mut calls) }
+            }
+            .Jsx { attrs, children, .. } => {
+                if early {
+                    for a in attrs { expr_calls(m, a.value, early, mut calls) }
+                }
+                collect_calls(m, children, early, mut calls)
+            }
+            .Check { cond, .. } | .GlobalStore { value: cond, .. } => expr_calls(m, cond, early, mut calls)
+            .ComptimeFor { body, .. } => if early { collect_calls(m, body, early, mut calls) }
+            .Shared { .. } | .Break | .Continue | .ComptimeLet { .. }
+            | .Emit { .. } | .Label(_) | .CompileError(_) | .Asm { .. } => {}
+        }
+    }
+}
+
+priv fn expr_calls(m: Module, eid: ExprId, early: bool, mut calls: Vec<(str, mallow.diag.Span)>) {
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .Call { callee, args } => {
+            calls.push((callee.clone(), e.span))
+            for a in args { expr_calls(m, a, early, mut calls) }
+        }
+        .NamedCall { callee, args } => {
+            if !early { return }
+            calls.push((callee.clone(), e.span))
+            for a in args { expr_calls(m, a.value, early, mut calls) }
+        }
+        .Binary { lhs, rhs, .. } | .Index { base: lhs, index: rhs } => {
+            expr_calls(m, lhs, early, mut calls)
+            expr_calls(m, rhs, early, mut calls)
+        }
+        .Unary { operand: v, .. } | .Field { base: v, .. } | .PoolTagCast { arg: v, .. }
+        | .Paren(v) => expr_calls(m, v, early, mut calls)
+        .Tuple(items) | .ArrayLit(items) => {
+            for item in items { expr_calls(m, item, early, mut calls) }
+        }
+        .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_)
+        | .Ident(_) | .GlobalRef(_) => {}
+    }
+}
+
+// =========================================================================
+// Statement & Template Expansion (comptime if, match target, JSX, inline proc)
+// =========================================================================
+
+priv fn find_inline_proc(m: Module, name: str) -> Option<u64> {
+    for i in 0..m.procs.len() {
+        if m.procs[i].kind is .Inline && m.procs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_component(m: Module, name: str) -> Option<u64> {
+    for i in 0..m.components.len() {
+        if m.components[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_builtin_jsx_tag(tag: str) -> bool {
+    tag == "GpuDispatch"
+        || tag == "GpuWait"
+        || tag == "GpuUpload"
+        || tag == "GpuDownload"
+        || tag == "GpuBatch"
+        || tag == "IoSubmit"
+        || tag == "IoReclaim"
+        || tag == "IoWait"
+        || tag == "Unsafe"
+        || tag == "SaveRegs"
+        || tag == "EventLoop"
+        || tag == "LoopScope"
+}
+
+priv fn is_legacy_jsx_tag(tag: str) -> bool {
+    tag == "Loop"
+        || tag == "ForRange"
+        || tag == "ForRangeFrom"
+        || tag == "RepeatDown"
+        || tag == "StackFrame"
+        || tag == "Leave"
+}
+
+priv fn expand_stmts(mut ex: Expander, stmts: Vec<StmtId>, depth: u32) -> Vec<StmtId> {
+    let out: Vec<StmtId> = []
+    if depth > 32 || ex.expanded_stmts >= MAX_EXPANDED_STMTS {
+        if !stmts.is_empty() && ex.diags.len() < 64 {
+            let sp = ex.module.stmts[stmts[0].idx.to_u64()].span
+            ex.diags.push(mallow.diag.Diag.at("E0204", sp, "expansion depth/size limit exceeded"))
+        }
+        return out
+    }
+    for sid in stmts {
+        ex.expanded_stmts += 1
+        if ex.expanded_stmts >= MAX_EXPANDED_STMTS {
+            let sp = ex.module.stmts[sid.idx.to_u64()].span
+            ex.diags.push(mallow.diag.Diag.at("E0204", sp, "expansion size limit exceeded"))
+            break
+        }
+        expand_one_stmt(mut ex, sid, depth, mut out)
+    }
+    out
+}
+
+priv fn expand_iteration(mut ex: Expander, body: Vec<StmtId>, subst: Map<str, ExprId>, depth: u32) -> Vec<StmtId> {
+    let rename: Map<str, str> = Map.new()
+    let hid = ex.next_hygiene
+    ex.next_hygiene += 1
+    let cloned = clone_stmts_hygienic(mut ex.module, body, "__cf_${hid}_", mut rename, subst, [])
+    expand_stmts(mut ex, cloned, depth + 1)
+}
+
+priv fn inline_result(
+    mut ex: Expander, pi: u64, args: Vec<ExprId>, sp: mallow.diag.Span, depth: u32, mut out: Vec<StmtId>
+) -> ExprId {
+    let tmp = "__inl_${ex.next_hygiene}_ret"
+    ex.next_hygiene += 1
+    let ty = ex.module.procs[pi].ret_ty
+    let kind: StmtKind = .Lease { name: tmp.clone(), saved: false, ty, init: .None }
+    out.push(ex.module.add_stmt(Stmt { kind, span: sp }))
+    expand_inline_proc_call(mut ex, pi, args, .Some(tmp.clone()), sp, depth + 1, mut out)
+    ex.module.add_expr(Expr { kind: .Ident(tmp), span: sp })
+}
+
+priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<StmtId>) {
+    let st = ex.module.stmts[sid.idx.to_u64()].clone()
+    let sp = st.span
+    match st.kind {
+        .ComptimeIf { cond, then_body, else_body } => {
+            if eval_comptime_expr(ex.module, ex.env, cond) is .Some(v) {
+                let chosen = if v != 0 { then_body } else { else_body }
+                out.append_move(expand_stmts(mut ex, chosen, depth + 1))
+            } else {
+                ex.diags.push(mallow.diag.Diag.at("E0201", sp, "comptime if condition is not a compile-time constant"))
+            }
+        }
+        .ComptimeFor { var, var2, start, end, inclusive, iter_expr, body } => {
+            if start is .Some(se) {
+                let .Some((cur, lim)) = comptime_range(ex.module, ex.env, se, end, inclusive) else { return }
+                let iters: u32 = 0
+                while cur < lim && iters < MAX_COMPTIME_ITERS {
+                    let subst: Map<str, ExprId> = Map.new()
+                    let lit = ex.module.add_expr(Expr { kind: .IntLit { value: cur.to_u64(), raw: "$cur" }, span: sp })
+                    subst.insert(var.clone(), lit)
+                    out.append_move(expand_iteration(mut ex, body, subst, depth))
+                    cur += 1
+                    iters += 1
+                }
+            } else if iter_expr is .Some(ie) {
+                let items = comptime_items(ex.module, ex.env, ie)
+                let idx: u64 = 0
+                for item in items {
+                    let subst: Map<str, ExprId> = Map.new()
+                    let it_node = ex.module.exprs[item.idx.to_u64()].clone()
+                    if !var2.is_empty() && (it_node.kind is .Tuple(tup)) && tup.len() >= 2 {
+                        subst.insert(var.clone(), tup[0])
+                        subst.insert(var2.clone(), tup[1])
+                    } else if !var2.is_empty() {
+                        let idx_id = ex.module.add_expr(Expr { kind: .IntLit { value: idx, raw: "$idx" }, span: sp })
+                        subst.insert(var.clone(), idx_id)
+                        subst.insert(var2.clone(), item)
+                    } else {
+                        subst.insert(var.clone(), item)
+                    }
+                    out.append_move(expand_iteration(mut ex, body, subst, depth))
+                    idx += 1
+                }
+            }
+        }
+        .MatchEnum { subject, arms } => {
+            let subject = expand_expr(mut ex, subject, depth, mut out)
+            let expanded: Vec<MatchArm> = []
+            for a in arms {
+                let body = expand_stmts(mut ex, a.body, depth + 1)
+                expanded.push(MatchArm { patterns: a.patterns.clone(), body, span: a.span })
+            }
+            out.push(ex.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms: expanded }, span: sp }))
+        }
+        .MatchTarget { arms } => {
+            // Prefer the first exact match, even when a wildcard precedes it.
+            let priority: Vec<Option<TargetArch>> = [.Some(ex.target), .None]
+            for wanted in priority {
+                for arm in arms {
+                    if arm.arch == wanted {
+                        out.append_move(expand_stmts(mut ex, arm.body, depth + 1))
+                        return
+                    }
+                }
+            }
+        }
+        .Jsx { tag, attrs, children } => {
+            if is_legacy_jsx_tag(tag) {
+                // Already diagnosed with E0103 during parse; drop cleanly.
+                return
+            }
+            if is_builtin_jsx_tag(tag) {
+                let attrs = attrs.clone()
+                for i in 0..attrs.len() {
+                    attrs[i].value = expand_expr(mut ex, attrs[i].value, depth, mut out)
+                }
+                let exp_children = expand_stmts(mut ex, children, depth + 1)
+                let new_sid = ex.module.add_stmt(Stmt {
+                    kind: .Jsx { tag, attrs, children: exp_children }
+                    span: sp
+                })
+                out.push(new_sid)
+                return
+            }
+            if find_component(ex.module, tag) is .Some(ci) {
+                expand_component_call(mut ex, ci, attrs, children, sp, depth + 1, mut out)
+            } else {
+                ex.diags.push(mallow.diag.Diag.at("E0202", sp, "unknown JSX component '<$tag>'"))
+            }
+        }
+        .Lease { name, saved, ty, init } => {
+            let init = expand_optional(mut ex, init, depth, mut out)
+            out.push(ex.module.add_stmt(Stmt { kind: .Lease { name, saved, ty, init }, span: sp }))
+        }
+        .Slot { name, ty, init } => {
+            let init = expand_optional(mut ex, init, depth, mut out)
+            out.push(ex.module.add_stmt(Stmt { kind: .Slot { name, ty, init }, span: sp }))
+        }
+        .Assign { target, op, value } => {
+            let pair = expand_values(mut ex, [value, target], depth, mut out)
+            out.push(ex.module.add_stmt(Stmt { kind: .Assign { target: pair[1], op, value: pair[0] }, span: sp }))
+        }
+        .ExprStmt(eid) => {
+            let norm_e = expand_expr_inner(mut ex, eid, depth, false, mut out)
+            let e = ex.module.exprs[norm_e.idx.to_u64()].clone()
+            if e.kind is .Call { callee, args } {
+                if callee == "io_submit" || callee == "io_reclaim" {
+                    let tag = if callee == "io_submit" { "IoSubmit" } else { "IoReclaim" }
+                    let jattrs: Vec<JsxAttr> = []
+                    for ai in 0..args.len() {
+                        jattrs.push(JsxAttr { name: "arg$ai", value: args[ai], span: sp })
+                    }
+                    out.push(ex.module.add_stmt(Stmt { kind: .Jsx { tag, attrs: jattrs, children: [] }, span: sp }))
+                    return
+                }
+                if find_inline_proc(ex.module, callee) is .Some(pi) {
+                    if ex.module.procs[pi].ret_ty.is_some() {
+                        let _ = inline_result(mut ex, pi, args, sp, depth, mut out)
+                    } else {
+                        expand_inline_proc_call(mut ex, pi, args, .None, sp, depth + 1, mut out)
+                    }
+                    return
+                }
+            }
+            if norm_e.idx != eid.idx {
+                out.push(ex.module.add_stmt(Stmt { kind: .ExprStmt(norm_e), span: sp }))
+                return
+            }
+            out.push(sid)
+        }
+        .CompileError(msg_eid) => {
+            let me = ex.module.exprs[msg_eid.idx.to_u64()]
+            let msg = if me.kind is .StrLit(s) { s.clone() } else { "compile_error triggered" }
+            ex.diags.push(mallow.diag.Diag.at("E0205", sp, msg))
+        }
+        .If { cond, then_body, else_body } => {
+            let cond = expand_expr(mut ex, cond, depth, mut out)
+            let nt = expand_stmts(mut ex, then_body, depth + 1)
+            let ne = expand_stmts(mut ex, else_body, depth + 1)
+            out.push(ex.module.add_stmt(Stmt { kind: .If { cond, then_body: nt, else_body: ne }, span: sp }))
+        }
+        .Loop { body } => {
+            let nb = expand_stmts(mut ex, body, depth + 1)
+            out.push(ex.module.add_stmt(Stmt { kind: .Loop { body: nb }, span: sp }))
+        }
+        .While { cond, body } => {
+            // Inline condition statements must run on every iteration, including continue.
+            let prefix: Vec<StmtId> = []
+            let cond = expand_expr(mut ex, cond, depth, mut prefix)
+            let nb = expand_stmts(mut ex, body, depth + 1)
+            if prefix.is_empty() {
+                out.push(ex.module.add_stmt(Stmt { kind: .While { cond, body: nb }, span: sp }))
+            } else {
+                let stop = ex.module.add_stmt(Stmt { kind: .Break, span: sp })
+                let guard: StmtKind = .If { cond, then_body: [], else_body: [stop] }
+                prefix.push(ex.module.add_stmt(Stmt { kind: guard, span: sp }))
+                prefix.append_move(move nb)
+                out.push(ex.module.add_stmt(Stmt { kind: .Loop { body: prefix }, span: sp }))
+            }
+        }
+        .For { var, start, end, inclusive, body } => {
+            let bounds = expand_values(mut ex, [start, end], depth, mut out)
+            let start = bounds[0]
+            let end = bounds[1]
+            let nb = expand_stmts(mut ex, body, depth + 1)
+            out.push(ex.module.add_stmt(Stmt { kind: .For { var, start, end, inclusive, body: nb }, span: sp }))
+        }
+        .InlineScope { ret_var, body } => {
+            let nb = expand_stmts(mut ex, body, depth + 1)
+            out.push(ex.module.add_stmt(Stmt { kind: .InlineScope { ret_var, body: nb }, span: sp }))
+        }
+        .Return { value } => {
+            let value = expand_optional(mut ex, value, depth, mut out)
+            out.push(ex.module.add_stmt(Stmt { kind: .Return { value }, span: sp }))
+        }
+        .Check { cond, is_static, pair_tag } => {
+            let cond = expand_expr(mut ex, cond, depth, mut out)
+            out.push(ex.module.add_stmt(Stmt { kind: .Check { cond, is_static, pair_tag }, span: sp }))
+        }
+        .GlobalStore { name, value } => {
+            let value = expand_expr(mut ex, value, depth, mut out)
+            out.push(ex.module.add_stmt(Stmt { kind: .GlobalStore { name, value }, span: sp }))
+        }
+        .Shared { .. } | .Break | .Continue | .ComptimeLet { .. } | .Emit { .. }
+        | .Label(_) | .Asm { .. } => out.push(sid)
+    }
+}
+
+priv fn find_proc_param_names(m: Module, callee: str) -> Option<Vec<str>> {
+    for pr in m.procs {
+        if pr.name == callee {
+            let names: Vec<str> = []
+            for p in pr.params { names.push(p.name.clone()) }
+            return .Some(names)
+        }
+    }
+    for ep in m.extern_procs {
+        if ep.name == callee {
+            let names: Vec<str> = []
+            for p in ep.params { names.push(p.name.clone()) }
+            return .Some(names)
+        }
+    }
+    .None
+}
+
+priv fn expand_optional(mut ex: Expander, id: Option<ExprId>, depth: u32, mut out: Vec<StmtId>) -> Option<ExprId> {
+    if id is .Some(eid) { .Some(expand_expr(mut ex, eid, depth, mut out)) } else { .None }
+}
+
+// Postorder expansion replaces each value call with a temporary of the
+// callee's declared return type. inline_result recursively expands the cloned
+// body under the existing cycle, depth and statement limits.
+priv fn expand_expr(mut ex: Expander, eid: ExprId, depth: u32, mut out: Vec<StmtId>) -> ExprId {
+    expand_expr_inner(mut ex, eid, depth, true, mut out)
+}
+
+// Hoisting an inline body must not reorder it ahead of an earlier load
+// or call. Materialize pending expressions before emitting the next body.
+priv fn expand_values(mut ex: Expander, move values: Vec<ExprId>, depth: u32, mut out: Vec<StmtId>) -> Vec<ExprId> {
+    let pending: u64 = 0
+    for i in 0..values.len() {
+        let prefix: Vec<StmtId> = []
+        values[i] = expand_expr(mut ex, values[i], depth, mut prefix)
+        if prefix.is_empty() { continue }
+        for j in pending..i {
+            let prev = ex.module.exprs[values[j].idx.to_u64()]
+            if prev.kind is .Ident(_) | .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .CharLit(_) | .StrLit(_) { continue }
+            let sp = prev.span
+            let name = "__inl_${ex.next_hygiene}_arg"
+            ex.next_hygiene += 1
+            let kind: StmtKind = .Lease { name: name.clone(), saved: false, ty: .None, init: .Some(values[j]) }
+            out.push(ex.module.add_stmt(Stmt { kind, span: sp }))
+            values[j] = ex.module.add_expr(Expr { kind: .Ident(name), span: sp })
+        }
+        pending = i
+        out.append_move(move prefix)
+    }
+    values
+}
+
+priv fn expand_expr_inner(
+    mut ex: Expander, eid: ExprId, depth: u32, value: bool, mut out: Vec<StmtId>
+) -> ExprId {
+    let e = ex.module.exprs[eid.idx.to_u64()].clone()
+    let sp = e.span
+    let before = ex.module.exprs.len()
+    let tuple = e.kind is .Tuple(_)
+    let kind: ExprKind = match move e.kind {
+        .NamedCall { callee, args } => {
+            let pos: Vec<ExprId> = []
+            if find_proc_param_names(ex.module, callee) is .Some(pnames) {
+                for pn in pnames {
+                    let found = for a in args {
+                        if a.name == pn {
+                            pos.push(a.value)
+                            break true
+                        }
+                    } else { false }
+                    if !found {
+                        ex.diags.push(mallow.diag.Diag.at("E0203", sp, "call to '$callee' missing named argument '$pn'"))
+                    }
+                }
+            } else {
+                for a in args { pos.push(a.value) }
+            }
+            let call = ex.module.add_expr(Expr { kind: .Call { callee, args: pos }, span: sp })
+            return expand_expr_inner(mut ex, call, depth, value, mut out)
+        }
+        .Call { callee, args } => {
+            let args = expand_values(mut ex, move args, depth, mut out)
+            if value && find_inline_proc(ex.module, callee) is .Some(pi) {
+                return inline_result(mut ex, pi, args, sp, depth, mut out)
+            }
+            .Call { callee, args }
+        }
+        .Binary { op, lhs, rhs } => {
+            let pair = expand_values(mut ex, [lhs, rhs], depth, mut out)
+            .Binary { op, lhs: pair[0], rhs: pair[1] }
+        }
+        .Unary { op, operand } => .Unary { op, operand: expand_expr(mut ex, operand, depth, mut out) }
+        .Paren(inner) => .Paren(expand_expr(mut ex, inner, depth, mut out))
+        .Field { base, field } => .Field { base: expand_expr(mut ex, base, depth, mut out), field }
+        .Index { base, index } => {
+            let index = expand_expr(mut ex, index, depth, mut out)
+            let base = expand_expr(mut ex, base, depth, mut out)
+            .Index { base, index }
+        }
+        .PoolTagCast { layout_name, arg } => .PoolTagCast { layout_name, arg: expand_expr(mut ex, arg, depth, mut out) }
+        .Tuple(items) | .ArrayLit(items) => {
+            let items = expand_values(mut ex, move items, depth, mut out)
+            if tuple { .Tuple(items) } else { .ArrayLit(items) }
+        }
+        .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_)
+        | .Ident(_) | .GlobalRef(_) => return eid
+    }
+    if ex.module.exprs.len() == before { return eid }
+    ex.module.add_expr(Expr { kind, span: sp })
+}
+
+priv fn expand_component_call(
+    mut ex: Expander,
+    comp_idx: u64,
+    attrs: Vec<JsxAttr>,
+    children: Vec<StmtId>,
+    sp: mallow.diag.Span,
+    depth: u32,
+    mut out: Vec<StmtId>
+) {
+    let comp = ex.module.components[comp_idx].clone()
+    let expr_subst: Map<str, ExprId> = Map.new()
+    for a in attrs {
+        expr_subst.insert(a.name.clone(), a.value)
+    }
+    for pname in comp.params {
+        if !expr_subst.contains(pname) {
+            ex.diags.push(mallow.diag.Diag.at(
+                "E0203",
+                sp,
+                "component '<${comp.name}>' missing required attribute '$pname'"
+            ))
+            return
+        }
+    }
+    let hid = ex.next_hygiene
+    ex.next_hygiene += 1
+    let prefix = "__cmp_${hid}_"
+    let rename: Map<str, str> = Map.new()
+    let cloned = clone_stmts_hygienic(mut ex.module, comp.body, prefix, mut rename, expr_subst, children)
+    out.append_move(expand_stmts(mut ex, cloned, depth))
+}
+
+priv fn expand_inline_proc_call(
+    mut ex: Expander,
+    proc_idx: u64,
+    args: Vec<ExprId>,
+    ret_var: Option<str>,
+    sp: mallow.diag.Span,
+    depth: u32,
+    mut out: Vec<StmtId>
+) {
+    let pr = ex.module.procs[proc_idx].clone()
+    if args.len() != pr.params.len() {
+        ex.diags.push(mallow.diag.Diag.at(
+            "E0203",
+            sp,
+            "inline proc '${pr.name}' expects ${pr.params.len()} argument(s), got ${args.len()}"
+        ))
+        return
+    }
+    let hid = ex.next_hygiene
+    ex.next_hygiene += 1
+    let prefix = "__inl_${hid}_"
+    let rename: Map<str, str> = Map.new()
+    let empty_subst: Map<str, ExprId> = Map.new()
+
+    // Bind every parameter (works for >6 parameters cleanly!) into hygienic leases
+    let scope_stmts: Vec<StmtId> = []
+    for i in 0..pr.params.len() {
+        let param = pr.params[i].clone()
+        let fresh = "${prefix}${param.name}"
+        rename.insert(param.name, fresh.clone())
+        let bind_sid = ex.module.add_stmt(Stmt {
+            kind: .Lease { name: fresh, saved: false, ty: .Some(param.ty), init: .Some(args[i]) }
+            span: sp
+        })
+        scope_stmts.push(bind_sid)
+    }
+
+    let cloned_body = clone_stmts_hygienic(mut ex.module, pr.body, prefix, mut rename, empty_subst, [])
+    let expanded_body = expand_stmts(mut ex, cloned_body, depth)
+    scope_stmts.append_move(move expanded_body)
+
+    let scope = ex.module.add_stmt(Stmt {
+        kind: .InlineScope { ret_var: ret_var.clone(), body: scope_stmts }
+        span: sp
+    })
+    out.push(scope)
+}
+
+priv fn clone_optional_expr(
+    mut m: Module, expr: Option<ExprId>, rename: Map<str, str>, subst: Map<str, ExprId>
+) -> Option<ExprId> {
+    let .Some(id) = expr else { return .None }
+    .Some(clone_expr_hygienic(mut m, id, rename, subst))
+}
+
+priv fn clone_stmts_hygienic(
+    mut m: Module,
+    stmts: Vec<StmtId>,
+    prefix: str,
+    mut rename: Map<str, str>,
+    expr_subst: Map<str, ExprId>,
+    children_subst: Vec<StmtId>
+) -> Vec<StmtId> {
+    let out: Vec<StmtId> = []
+    for sid in stmts {
+        let st = m.stmts[sid.idx.to_u64()].clone()
+        let sp = st.span
+        if st.kind is .Jsx { tag, .. } {
+            if tag == "Children" {
+                for ch in children_subst {
+                    out.push(ch)
+                }
+                continue
+            }
+        }
+        let kind: StmtKind = match st.kind {
+            .Lease { name, saved, ty, init } => {
+                let new_init = clone_optional_expr(mut m, init, rename, expr_subst)
+                let fresh = "${prefix}${name}"
+                rename.insert(name, fresh.clone())
+                .Lease { name: fresh, saved, ty, init: new_init }
+            }
+            .Slot { name, ty, init } => {
+                let new_init = clone_optional_expr(mut m, init, rename, expr_subst)
+                let fresh = "${prefix}${name}"
+                rename.insert(name, fresh.clone())
+                .Slot { name: fresh, ty, init: new_init }
+            }
+            .Shared { name, ty } => {
+                let fresh = "${prefix}${name}"
+                rename.insert(name, fresh.clone())
+                .Shared { name: fresh, ty }
+            }
+            .Assign { target, op, value } => {
+                let nt = clone_expr_hygienic(mut m, target, rename, expr_subst)
+                let nv = clone_expr_hygienic(mut m, value, rename, expr_subst)
+                .Assign { target: nt, op, value: nv }
+            }
+            .ExprStmt(eid) => .ExprStmt(clone_expr_hygienic(mut m, eid, rename, expr_subst))
+            .If { cond, then_body, else_body } => {
+                let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)
+                let then_names = rename.clone()
+                let else_names = rename.clone()
+                let nt = clone_stmts_hygienic(mut m, then_body, prefix, mut then_names, expr_subst, children_subst)
+                let ne = clone_stmts_hygienic(mut m, else_body, prefix, mut else_names, expr_subst, children_subst)
+                .If { cond: nc, then_body: nt, else_body: ne }
+            }
+            .Loop { body } => {
+                let names = rename.clone()
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst, children_subst)
+                .Loop { body: nb }
+            }
+            .While { cond, body } => {
+                let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)
+                let names = rename.clone()
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst, children_subst)
+                .While { cond: nc, body: nb }
+            }
+            .For { var, start, end, inclusive, body } => {
+                let ns = clone_expr_hygienic(mut m, start, rename, expr_subst)
+                let ne = clone_expr_hygienic(mut m, end, rename, expr_subst)
+                let fresh = "${prefix}${var}"
+                let names = rename.clone()
+                names.insert(var, fresh.clone())
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst, children_subst)
+                .For { var: fresh, start: ns, end: ne, inclusive, body: nb }
+            }
+            .Break => .Break
+            .Continue => .Continue
+            .Return { value } => {
+                let nv = clone_optional_expr(mut m, value, rename, expr_subst)
+                .Return { value: nv }
+            }
+            .ComptimeIf { cond, then_body, else_body } => {
+                let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)
+                let nt = clone_stmts_hygienic(mut m, then_body, prefix, mut rename, expr_subst, children_subst)
+                let ne = clone_stmts_hygienic(mut m, else_body, prefix, mut rename, expr_subst, children_subst)
+                .ComptimeIf { cond: nc, then_body: nt, else_body: ne }
+            }
+            .ComptimeFor { var, var2, start, end, inclusive, iter_expr, body } => {
+                let ns = clone_optional_expr(mut m, start, rename, expr_subst)
+                let ne = clone_optional_expr(mut m, end, rename, expr_subst)
+                let ni = clone_optional_expr(mut m, iter_expr, rename, expr_subst)
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut rename, expr_subst, children_subst)
+                .ComptimeFor { var, var2, start: ns, end: ne, inclusive, iter_expr: ni, body: nb }
+            }
+            .ComptimeLet { name, value } => {
+                let nv = clone_expr_hygienic(mut m, value, rename, expr_subst)
+                .ComptimeLet { name, value: nv }
+            }
+            .Emit { ty, value } => {
+                let nv = clone_expr_hygienic(mut m, value, rename, expr_subst)
+                .Emit { ty, value: nv }
+            }
+            .Check { cond, is_static, pair_tag } => {
+                let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)
+                .Check { cond: nc, is_static, pair_tag }
+            }
+            .GlobalStore { name, value } => {
+                let nv = clone_expr_hygienic(mut m, value, rename, expr_subst)
+                .GlobalStore { name, value: nv }
+            }
+            .Label(lname) => .Label("${prefix}${lname}")
+            .CompileError(msg) => .CompileError(clone_expr_hygienic(mut m, msg, rename, expr_subst))
+            .MatchEnum { subject, arms } => {
+                let value = clone_expr_hygienic(mut m, subject, rename, expr_subst)
+                let new_arms: Vec<MatchArm> = []
+                for a in arms {
+                    let local = rename.clone()
+                    let body = clone_stmts_hygienic(mut m, a.body, prefix, mut local, expr_subst, children_subst)
+                    new_arms.push(MatchArm { patterns: a.patterns.clone(), body, span: a.span })
+                }
+                .MatchEnum { subject: value, arms: new_arms }
+            }
+            .MatchTarget { arms } => {
+                let new_arms: Vec<TargetArm> = []
+                for arm in arms {
+                    let nb = clone_stmts_hygienic(mut m, arm.body, prefix, mut rename, expr_subst, children_subst)
+                    new_arms.push(TargetArm { arch: arm.arch, body: nb, span: arm.span })
+                }
+                .MatchTarget { arms: new_arms }
+            }
+            .Jsx { tag, attrs, children } => {
+                let new_attrs: Vec<JsxAttr> = []
+                for a in attrs {
+                    let nv = clone_expr_hygienic(mut m, a.value, rename, expr_subst)
+                    new_attrs.push(JsxAttr { name: a.name.clone(), value: nv, span: a.span })
+                }
+                let nc = clone_stmts_hygienic(mut m, children, prefix, mut rename, expr_subst, children_subst)
+                .Jsx { tag, attrs: new_attrs, children: nc }
+            }
+            .Asm { mnemonic, operands } => {
+                let new_ops: Vec<str> = []
+                for op_text in operands {
+                    new_ops.push(subst_asm_operand(m, op_text, rename, expr_subst))
+                }
+                .Asm { mnemonic, operands: new_ops }
+            }
+            .InlineScope { ret_var, body } => {
+                let nr: Option<str> = if ret_var is .Some(rv) {
+                    .Some(rename.get_cloned(rv) ?? rv)
+                } else {
+                    .None
+                }
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut rename, expr_subst, children_subst)
+                .InlineScope { ret_var: nr, body: nb }
+            }
+        }
+        out.push(m.add_stmt(Stmt { kind, span: sp }))
+    }
+    out
+}
+
+priv fn expr_to_asm_text(m: Module, eid: ExprId) -> str {
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .Ident(name) => name.clone()
+        .IntLit { raw, .. } => raw.clone()
+        .Field { base, field } => "${expr_to_asm_text(m, base)}.$field"
+        .Binary { op, lhs, rhs } => "${expr_to_asm_text(m, lhs)} ${op.symbol()} ${expr_to_asm_text(m, rhs)}"
+        .GlobalRef(g) => "@$g"
+        .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_) | .Unary { .. } | .Index { .. }
+        | .Call { .. } | .NamedCall { .. } | .PoolTagCast { .. } | .Tuple(_) | .ArrayLit(_) | .Paren(_) => ""
+    }
+}
+
+priv fn is_asm_id_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn subst_asm_operand(
+    m: Module,
+    op_text: str,
+    rename: Map<str, str>,
+    expr_subst: Map<str, ExprId>
+) -> str {
+    if expr_subst.get_cloned(op_text) is .Some(eid) {
+        let rep = expr_to_asm_text(m, eid)
+        if !rep.is_empty() { return rep }
+    }
+    if rename.get_cloned(op_text) is .Some(fresh) {
+        return fresh
+    }
+    // Token-boundary identifier substitution (handles `[base + off]`, `reg32(dst)`, `xmm(v)`, etc.)
+    let bs = std.bytes.of_str(op_text)
+    let n = bs.len()
+    let out: str = ""
+    let i: u64 = 0
+    while i < n {
+        let c = bs[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+            let start = i
+            while i < n && is_asm_id_char(bs[i]) { i += 1 }
+            let tok_v: view str = op_text[start..i]
+            let tok = tok_v.to_owned()
+            if expr_subst.get_cloned(tok) is .Some(eid) {
+                let rep = expr_to_asm_text(m, eid)
+                if !rep.is_empty() {
+                    out.push(rep)
+                } else {
+                    out.push(tok)
+                }
+            } else if rename.get_view(tok) is .Some(fresh) {
+                out.push(fresh)
+            } else {
+                out.push(tok)
+            }
+        } else {
+            let ch_v: view str = op_text[i..(i + 1)]
+            out.push(ch_v)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn clone_expr_hygienic(
+    mut m: Module,
+    eid: ExprId,
+    rename: Map<str, str>,
+    expr_subst: Map<str, ExprId>
+) -> ExprId {
+    let e = m.exprs[eid.idx.to_u64()].clone()
+    let sp = e.span
+    match e.kind {
+        .Ident(name) => {
+            if expr_subst.get_cloned(name) is .Some(sub_id) {
+                return sub_id
+            }
+            if rename.get_cloned(name) is .Some(fresh) {
+                return m.add_expr(Expr { kind: .Ident(fresh), span: sp })
+            }
+            eid
+        }
+        .Binary { op, lhs, rhs } => {
+            let nl = clone_expr_hygienic(mut m, lhs, rename, expr_subst)
+            let nr = clone_expr_hygienic(mut m, rhs, rename, expr_subst)
+            m.add_expr(Expr { kind: .Binary { op, lhs: nl, rhs: nr }, span: sp })
+        }
+        .Unary { op, operand } => {
+            let no = clone_expr_hygienic(mut m, operand, rename, expr_subst)
+            m.add_expr(Expr { kind: .Unary { op, operand: no }, span: sp })
+        }
+        .Field { base, field } => {
+            let nb = clone_expr_hygienic(mut m, base, rename, expr_subst)
+            m.add_expr(Expr { kind: .Field { base: nb, field }, span: sp })
+        }
+        .Index { base, index } => {
+            let nb = clone_expr_hygienic(mut m, base, rename, expr_subst)
+            let ni = clone_expr_hygienic(mut m, index, rename, expr_subst)
+            m.add_expr(Expr { kind: .Index { base: nb, index: ni }, span: sp })
+        }
+        .Call { callee, args } => {
+            let new_args: Vec<ExprId> = []
+            for a in args {
+                new_args.push(clone_expr_hygienic(mut m, a, rename, expr_subst))
+            }
+            m.add_expr(Expr { kind: .Call { callee, args: new_args }, span: sp })
+        }
+        .NamedCall { callee, args } => {
+            let new_args: Vec<NamedArg> = []
+            for a in args {
+                let nv = clone_expr_hygienic(mut m, a.value, rename, expr_subst)
+                new_args.push(NamedArg { name: a.name.clone(), value: nv, span: a.span })
+            }
+            m.add_expr(Expr { kind: .NamedCall { callee, args: new_args }, span: sp })
+        }
+        .ArrayLit(items) => {
+            let new_items: Vec<ExprId> = []
+            for it in items {
+                new_items.push(clone_expr_hygienic(mut m, it, rename, expr_subst))
+            }
+            m.add_expr(Expr { kind: .ArrayLit(new_items), span: sp })
+        }
+        .PoolTagCast { layout_name, arg } => {
+            let na = clone_expr_hygienic(mut m, arg, rename, expr_subst)
+            m.add_expr(Expr { kind: .PoolTagCast { layout_name, arg: na }, span: sp })
+        }
+        .Tuple(items) => {
+            let new_items: Vec<ExprId> = []
+            for it in items {
+                new_items.push(clone_expr_hygienic(mut m, it, rename, expr_subst))
+            }
+            m.add_expr(Expr { kind: .Tuple(new_items), span: sp })
+        }
+        .Paren(inner) => {
+            let ni = clone_expr_hygienic(mut m, inner, rename, expr_subst)
+            m.add_expr(Expr { kind: .Paren(ni), span: sp })
+        }
+        .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_) | .GlobalRef(_) => eid
+    }
+}

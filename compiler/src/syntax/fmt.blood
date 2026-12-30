@@ -1,0 +1,971 @@
+namespace mallow.syntax
+
+/// Parse and canonically format Mallow source text.
+/// Preserves doc comments on commented source files using canonical 2-space block formatting,
+/// and uses full canonical AST formatting on comment-free modules.
+pub fn format_source(src: str) -> Result<str, Vec<mallow.diag.Diag>> {
+    let parsed = parse_source(src)
+    if !parsed.diags.is_empty() {
+        return .Err(parsed.diags)
+    }
+    if src.contains("//") || src.contains("/*") {
+        return .Ok(format_preserving_comments(src))
+    }
+    .Ok(format_module(parsed.module))
+}
+
+priv fn format_preserving_comments(src: str) -> str {
+    let out: str = ""
+    let indent: u32 = 0
+    let prev_blank = false
+    let started = false
+    let lines = src.lines()
+
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            if started && !prev_blank {
+                out.push("\n")
+                prev_blank = true
+            }
+            continue
+        }
+        started = true
+        prev_blank = false
+
+        let code_t = strip_line_comment(trimmed).trim()
+        let leading_closes = count_leading_closes(code_t)
+        let is_label = is_asm_label_line(code_t)
+        let is_cont = code_t.starts_with("&&") || code_t.starts_with("||")
+
+        let line_indent: u32 = if indent >= leading_closes { indent - leading_closes } else { 0 }
+        let eff_indent: u32 = if is_label && line_indent > 0 {
+            line_indent - 1
+        } else if is_cont {
+            line_indent + 1
+        } else {
+            line_indent
+        }
+
+        push_indent(eff_indent, mut out)
+        out.push(trimmed)
+        out.push("\n")
+
+        let (opens, closes) = count_block_deltas(code_t)
+        let total = indent + opens
+        indent = if total >= closes { total - closes } else { 0 }
+    }
+
+    while out.ends_with("\n\n") {
+        let cut: view str = out[0..(out.len() - 1)]
+        out = cut.to_owned()
+    }
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+priv fn strip_line_comment(line: str) -> str {
+    let bs = std.bytes.of_str(line)
+    let n = bs.len()
+    let i: u64 = 0
+    let in_str = false
+    let in_chr = false
+    while i < n {
+        let b = bs[i]
+        if in_str {
+            if b == '\\' { i += 2; continue }
+            if b == '"' { in_str = false }
+        } else if in_chr {
+            if b == '\\' { i += 2; continue }
+            if b == '\'' { in_chr = false }
+        } else {
+            if b == '"' { in_str = true }
+            else if b == '\'' { in_chr = true }
+            else if b == '/' && i + 1 < n && bs[i + 1] == '/' {
+                let prefix: view str = line[0..i]
+                return prefix.to_owned()
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn is_asm_label_line(code: str) -> bool {
+    if code.is_empty() || !code.ends_with(":") { return false }
+    let bs = std.bytes.of_str(code)
+    let n = bs.len()
+    if n < 2 { return false }
+    let start: u64 = if bs[0] == '.' { 1 } else { 0 }
+    if start >= n - 1 { return false }
+    for i in start..(n - 1) {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn count_leading_closes(code: str) -> u32 {
+    let bs = std.bytes.of_str(code)
+    let n = bs.len()
+    let i: u64 = 0
+    let closes: u32 = 0
+    while i < n {
+        if bs[i] == ' ' || bs[i] == '\t' {
+            i += 1
+        } else if bs[i] == '}' || bs[i] == ')' || bs[i] == ']' {
+            closes += 1
+            i += 1
+        } else if bs[i] == '<' && i + 1 < n && bs[i + 1] == '/' {
+            closes += 1
+            break
+        } else {
+            break
+        }
+    }
+    closes
+}
+
+priv fn count_block_deltas(code: str) -> (u32, u32) {
+    let bs = std.bytes.of_str(code)
+    let n = bs.len()
+    let i: u64 = 0
+    let opens: u32 = 0
+    let closes: u32 = 0
+    let in_str = false
+    let in_chr = false
+    while i < n {
+        let b = bs[i]
+        if in_str {
+            if b == '\\' { i += 2; continue }
+            if b == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_chr {
+            if b == '\\' { i += 2; continue }
+            if b == '\'' { in_chr = false }
+            i += 1
+            continue
+        }
+        if b == '"' { in_str = true; i += 1; continue }
+        if b == '\'' { in_chr = true; i += 1; continue }
+        if b == '{' || b == '(' || b == '[' {
+            opens += 1
+        } else if b == '}' || b == ')' || b == ']' {
+            closes += 1
+        } else if b == '<' && i + 1 < n {
+            let nxt = bs[i + 1]
+            if nxt == '/' {
+                closes += 1
+            } else if nxt >= 'A' && nxt <= 'Z' {
+                // Only count as block open if NOT self-closing `/>` and NOT type generic like `<Node>`
+                let j = i + 1
+                let is_type_or_self = false
+                let closed_gt = false
+                while j < n {
+                    if bs[j] == '/' && j + 1 < n && bs[j + 1] == '>' {
+                        is_type_or_self = true
+                        closed_gt = true
+                        break
+                    }
+                    if bs[j] == '>' {
+                        // Distinguish JSX `<Comp ...>` (at start of line or after space) from `ptr<Node>`
+                        if i > 0 {
+                            let prev = bs[i - 1]
+                            if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || prev == '_' {
+                                is_type_or_self = true
+                            }
+                        }
+                        closed_gt = true
+                        break
+                    }
+                    j += 1
+                }
+                if closed_gt && !is_type_or_self {
+                    opens += 1
+                }
+            }
+        }
+        i += 1
+    }
+    (opens, closes)
+}
+
+/// Format a parsed Mallow AST into canonical, idempotent source text.
+pub fn format_module(m: Module) -> str {
+    let out: str = ""
+
+    // Target declaration
+    if !m.targets.is_empty() {
+        out.push("target ")
+        for i in 0..m.targets.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            let t = m.targets[i]
+            out.push(t.arch.name())
+            if !t.features.is_empty() {
+                out.push("(")
+                out.push(std.text.join(t.features, ", "))
+                out.push(")")
+            }
+        }
+        out.push(";\n")
+    }
+
+    // Strict mode
+    if m.strict_tiger {
+        if !out.is_empty() { out.push("\n") }
+        out.push("strict tiger;\n")
+    }
+
+    // Import declarations
+    for imp in m.imports {
+        if !out.is_empty() { out.push("\n") }
+        out.push("import ")
+        if imp.is_extern {
+            out.push("extern ")
+        }
+        if imp.is_target {
+            out.push("target ")
+        }
+        fmt_escaped_str(imp.path, mut out)
+        out.push(";\n")
+    }
+
+    // Const declarations
+    for c in m.consts {
+        if !out.is_empty() { out.push("\n") }
+        out.push("const ")
+        out.push(c.name)
+        if c.ty is .Some(tid) {
+            out.push(": ")
+            fmt_type(m, tid, mut out)
+        }
+        out.push(" = ")
+        fmt_expr(m, c.value, mut out)
+        out.push(";\n")
+    }
+
+    // Rodata declarations
+    for r in m.rodatas {
+        if !out.is_empty() { out.push("\n") }
+        if r.is_export {
+            out.push("export ")
+        }
+        out.push("rodata ")
+        out.push(r.name)
+        if !r.gen_body.is_empty() {
+            if r.align_expr is .Some(ae) {
+                out.push(" align(")
+                fmt_expr(m, ae, mut out)
+                out.push(")")
+            }
+            fmt_block(m, r.gen_body, 0, mut out)
+            out.push("\n")
+        } else {
+            if r.ty is .Some(tid) {
+                out.push(": ")
+                fmt_type(m, tid, mut out)
+            } else if r.is_cstr {
+                out.push(": cstr")
+            } else if r.bytes_str.is_some() {
+                out.push(": bytes")
+            }
+            out.push(" = ")
+            if r.bytes_str is .Some(s) {
+                fmt_escaped_str(s, mut out)
+            } else {
+                out.push("[")
+                fmt_expr_list(m, r.values, mut out)
+                out.push("]")
+            }
+            out.push(";\n")
+        }
+    }
+
+    // Global declarations
+    for g in m.globals {
+        if !out.is_empty() { out.push("\n") }
+        if g.is_export {
+            out.push("export ")
+        }
+        out.push("global ")
+        out.push(g.name)
+        out.push(": ")
+        fmt_type(m, g.ty, mut out)
+        if g.init is .Some(ie) {
+            out.push(" = ")
+            fmt_expr(m, ie, mut out)
+        }
+        out.push(";\n")
+    }
+
+    for d in m.distinct_types {
+        if !out.is_empty() { out.push("\n") }
+        out.push("type ${d.name} = distinct ${d.base.name()};\n")
+    }
+
+    for p in m.protocols {
+        if !out.is_empty() { out.push("\n") }
+        out.push("protocol ${p.name} {\n  slots: ${p.slots};\n  states: ")
+        out.push(std.text.join(p.states, " | "))
+        out.push(";\n")
+        for t in p.transitions {
+            out.push("  transition ${t.name}: ${t.from_state} -> ${t.to_state};\n")
+        }
+        for i in p.invariants {
+            out.push("  invariant ${i.name}: count(${i.state}) ${i.op.symbol()} ${i.bound};\n")
+        }
+        if !p.liveness.is_empty() {
+            out.push("  liveness: ")
+            for i in 0..p.liveness.len() {
+                if i != 0 { out.push(", ") }
+                match p.liveness[i] {
+                    .NoDeadlock => out.push("no_deadlock")
+                    .AlwaysCanReach(state) => out.push("always_can_reach($state)")
+                }
+            }
+            out.push(";\n")
+        }
+        out.push("}\n")
+    }
+
+    // Enum declarations
+    for e in m.enums {
+        if !out.is_empty() { out.push("\n") }
+        if e.repr_attr {
+            out.push("@repr(${e.repr.name()}) enum ${e.name}")
+        } else {
+            out.push("enum ${e.name}: ${e.repr.name()}")
+        }
+        out.push(" {\n")
+        for v in e.variants {
+            out.push("  ")
+            out.push(v.name)
+            if v.value is .Some(eid) {
+                out.push(" = ")
+                fmt_expr(m, eid, mut out)
+            }
+            out.push(",\n")
+        }
+        out.push("}\n")
+    }
+
+    // Layout declarations
+    for l in m.layouts {
+        if !out.is_empty() { out.push("\n") }
+        if l.is_packed {
+            out.push("packed ")
+        }
+        out.push("layout ")
+        out.push(l.name)
+        if l.align_expr is .Some(ae) {
+            out.push(" align(")
+            fmt_expr(m, ae, mut out)
+            out.push(")")
+        }
+        out.push(" {\n")
+        for f in l.fields {
+            out.push("  ")
+            out.push(f.name)
+            out.push(": ")
+            fmt_type(m, f.ty, mut out)
+            out.push(",\n")
+        }
+        out.push("}\n")
+    }
+
+    // Law declarations
+    for law in m.laws {
+        if !out.is_empty() { out.push("\n") }
+        out.push("law ")
+        out.push(law.name)
+        if law.equiv { out.push(" equiv") }
+        if !law.params.is_empty() {
+            if law.equiv { out.push(" ") }
+            fmt_params(m, law.params, false, mut out)
+        }
+        if law.for_proc is .Some(pname) {
+            out.push(" for ")
+            out.push(pname)
+        }
+        out.push(" {\n  ")
+        fmt_expr(m, law.expr, mut out)
+        out.push("\n}\n")
+    }
+
+    // Extern proc declarations
+    for ep in m.extern_procs {
+        if !out.is_empty() { out.push("\n") }
+        out.push("extern ")
+        match ep.kind {
+            .Io => out.push("io ")
+            .Unsafe => out.push("unsafe ")
+            .Safe | .Gpu | .Inline => {}
+        }
+        out.push("proc ")
+        out.push(ep.name)
+        fmt_params(m, ep.params, false, mut out)
+        if ep.ret_ty is .Some(rt) {
+            out.push(" -> ")
+            fmt_type(m, rt, mut out)
+        }
+        out.push(";\n")
+    }
+
+    // Component declarations
+    for comp in m.components {
+        if !out.is_empty() { out.push("\n") }
+        out.push("component ")
+        out.push(comp.name)
+        out.push("(")
+        out.push(std.text.join(comp.params, ", "))
+        out.push(")")
+        fmt_block(m, comp.body, 0, mut out)
+        out.push("\n")
+    }
+
+    // Procedure declarations
+    for pr in m.procs {
+        if !out.is_empty() { out.push("\n") }
+        fmt_proc(m, pr, mut out)
+    }
+
+    out
+}
+
+priv fn fmt_params(m: Module, params: Vec<Param>, multiline: bool, mut out: str) {
+    out.push(if multiline { "(\n" } else { "(" })
+    for i in 0..params.len() {
+        if multiline { out.push("  ") } else if i > 0 { out.push(", ") }
+        out.push(params[i].name)
+        out.push(": ")
+        fmt_type(m, params[i].ty, mut out)
+        if multiline { out.push(",\n") }
+    }
+    out.push(")")
+}
+
+priv fn fmt_proc(m: Module, pr: ProcDecl, mut out: str) {
+    if pr.is_export {
+        out.push("export ")
+    }
+    match pr.kind {
+        .Safe => {}
+        .Inline => out.push("inline ")
+        .Io => out.push("io ")
+        .Gpu => out.push("gpu ")
+        .Unsafe => out.push("unsafe ")
+    }
+    out.push("proc ")
+    out.push(pr.name)
+    fmt_params(m, pr.params, pr.params.len() > 3, mut out)
+    if pr.ret_ty is .Some(rt) {
+        out.push(" -> ")
+        fmt_type(m, rt, mut out)
+    }
+    if pr.workgroup_expr is .Some(wg) {
+        out.push(" workgroup(")
+        fmt_expr(m, wg, mut out)
+        out.push(")")
+    }
+    if !pr.requires_clauses.is_empty() || !pr.ensures_clauses.is_empty() {
+        out.push("\n")
+        for req in pr.requires_clauses {
+            out.push("  requires ")
+            fmt_expr(m, req, mut out)
+            out.push("\n")
+        }
+        for ens in pr.ensures_clauses {
+            out.push("  ensures ")
+            fmt_expr(m, ens, mut out)
+            out.push("\n")
+        }
+        out.push("{\n")
+    } else {
+        out.push(" {\n")
+    }
+    for sid in pr.body {
+        fmt_stmt(m, sid, 1, mut out)
+    }
+    out.push("}\n")
+}
+
+priv fn push_indent(depth: u32, mut out: str) {
+    for _ in 0..depth.to_u64() {
+        out.push("  ")
+    }
+}
+
+priv fn fmt_type(m: Module, tid: TypeId, mut out: str) {
+    let tn = m.types[tid.idx.to_u64()]
+    match tn.kind {
+        .Prim(pt) => out.push(pt.name())
+        .Named(n) => out.push(n)
+        .Opt(inner) => {
+            out.push("opt<")
+            fmt_type(m, inner, mut out)
+            out.push(">")
+        }
+        .Slice { elem, is_mut } => {
+            if is_mut {
+                out.push("mut ")
+            }
+            out.push("slice<")
+            fmt_type(m, elem, mut out)
+            out.push(">")
+        }
+        .Pool { layout_name, is_mut } => {
+            if is_mut {
+                out.push("mut ")
+            }
+            out.push("pool<")
+            out.push(layout_name)
+            out.push(">")
+        }
+        .Index { repr, pool_layout } => {
+            out.push("index<")
+            out.push(repr.name())
+            if !pool_layout.is_empty() {
+                out.push(" in ")
+                out.push(pool_layout)
+            }
+            out.push(">")
+        }
+        .Count { repr } => {
+            out.push("count<")
+            out.push(repr.name())
+            out.push(">")
+        }
+        .Ptr { target_name, is_mut, is_bare } => {
+            if is_mut {
+                out.push("mut ")
+            }
+            out.push("ptr")
+            if !is_bare {
+                out.push("<")
+                out.push(target_name)
+                out.push(">")
+            }
+        }
+        .Vram { elem, is_mut } => {
+            if is_mut {
+                out.push("mut ")
+            }
+            out.push("vram<")
+            fmt_type(m, elem, mut out)
+            out.push(">")
+        }
+        .Buffer { elem, is_mut } => {
+            if is_mut {
+                out.push("mut ")
+            }
+            out.push("buffer<")
+            fmt_type(m, elem, mut out)
+            out.push(">")
+        }
+        .Array { elem, len_expr } => {
+            out.push("[")
+            fmt_type(m, elem, mut out)
+            out.push("; ")
+            fmt_expr(m, len_expr, mut out)
+            out.push("]")
+        }
+    }
+}
+
+priv fn fmt_block(m: Module, body: Vec<StmtId>, depth: u32, mut out: str) {
+    out.push(" {\n")
+    for sid in body { fmt_stmt(m, sid, depth + 1, mut out) }
+    push_indent(depth, mut out)
+    out.push("}")
+}
+
+priv fn fmt_stmt(m: Module, sid: StmtId, depth: u32, mut out: str) {
+    let st = m.stmts[sid.idx.to_u64()]
+    if !(st.kind is .Label(_) | .InlineScope { .. }) { push_indent(depth, mut out) }
+    match st.kind {
+        .Lease { name, saved, ty, init } => {
+            out.push("lease ")
+            if saved {
+                out.push("saved ")
+            }
+            out.push(name)
+            if ty is .Some(tid) {
+                out.push(": ")
+                fmt_type(m, tid, mut out)
+            }
+            if init is .Some(eid) {
+                out.push(" = ")
+                fmt_expr(m, eid, mut out)
+            }
+            out.push(";\n")
+        }
+        .Slot { name, ty, init } => {
+            out.push("slot ")
+            out.push(name)
+            out.push(": ")
+            fmt_type(m, ty, mut out)
+            if init is .Some(eid) {
+                out.push(" = ")
+                fmt_expr(m, eid, mut out)
+            }
+            out.push(";\n")
+        }
+        .Shared { name, ty } => {
+            out.push("shared ")
+            out.push(name)
+            out.push(": ")
+            fmt_type(m, ty, mut out)
+            out.push(";\n")
+        }
+        .Assign { target, op, value } => {
+            fmt_expr(m, target, mut out)
+            out.push(" ")
+            out.push(op.symbol())
+            out.push(" ")
+            fmt_expr(m, value, mut out)
+            out.push(";\n")
+        }
+        .ExprStmt(eid) => {
+            fmt_expr(m, eid, mut out)
+            out.push(";\n")
+        }
+        .If { cond, then_body, else_body } => {
+            fmt_if_chain(m, cond, then_body, else_body, depth, true, mut out)
+        }
+        .Loop { body } => {
+            out.push("loop")
+            fmt_block(m, body, depth, mut out)
+            out.push("\n")
+        }
+        .While { cond, body } => {
+            out.push("while ")
+            fmt_expr(m, cond, mut out)
+            fmt_block(m, body, depth, mut out)
+            out.push("\n")
+        }
+        .For { var, start, end, inclusive, body } => {
+            out.push("for ")
+            out.push(var)
+            out.push(" in ")
+            fmt_expr(m, start, mut out)
+            out.push(if inclusive { "..=" } else { ".." })
+            fmt_expr(m, end, mut out)
+            fmt_block(m, body, depth, mut out)
+            out.push("\n")
+        }
+        .Break => {
+            out.push("break;\n")
+        }
+        .Continue => {
+            out.push("continue;\n")
+        }
+        .Return { value } => {
+            out.push("return")
+            if value is .Some(eid) {
+                out.push(" ")
+                fmt_expr(m, eid, mut out)
+            }
+            out.push(";\n")
+        }
+        .ComptimeIf { cond, then_body, else_body } => {
+            out.push("comptime ")
+            fmt_if_chain(m, cond, then_body, else_body, depth, false, mut out)
+        }
+        .ComptimeFor { var, var2, start, end, inclusive, iter_expr, body } => {
+            out.push("comptime for ")
+            if !var2.is_empty() {
+                out.push("($var, $var2)")
+            } else {
+                out.push(var)
+            }
+            out.push(" in ")
+            if start is .Some(se) {
+                if end is .Some(ee) {
+                    fmt_expr(m, se, mut out)
+                    out.push(if inclusive { "..=" } else { ".." })
+                    fmt_expr(m, ee, mut out)
+                }
+            } else if iter_expr is .Some(ie) {
+                fmt_expr(m, ie, mut out)
+            }
+            fmt_block(m, body, depth, mut out)
+            out.push("\n")
+        }
+        .ComptimeLet { name, value } => {
+            out.push("let $name = ")
+            fmt_expr(m, value, mut out)
+            out.push(";\n")
+        }
+        .Emit { ty, value } => {
+            out.push("emit ${ty.name()}(")
+            fmt_expr(m, value, mut out)
+            out.push(");\n")
+        }
+        .Check { cond, is_static, pair_tag } => {
+            out.push("check ")
+            if is_static { out.push("static ") }
+            fmt_expr(m, cond, mut out)
+            if !pair_tag.is_empty() {
+                out.push(" pair ")
+                fmt_escaped_str(pair_tag, mut out)
+            }
+            out.push(";\n")
+        }
+        .GlobalStore { name, value } => {
+            out.push("@$name = ")
+            fmt_expr(m, value, mut out)
+            out.push(";\n")
+        }
+        .Label(lbl) => {
+            let d = if depth > 0 { depth - 1 } else { 0 }
+            push_indent(d, mut out)
+            out.push("$lbl:\n")
+        }
+        .CompileError(msg) => {
+            out.push("compile_error(")
+            fmt_expr(m, msg, mut out)
+            out.push(");\n")
+        }
+        .MatchEnum { subject, arms } => {
+            out.push("match ")
+            fmt_expr(m, subject, mut out)
+            out.push(" {\n")
+            for arm in arms {
+                push_indent(depth + 1, mut out)
+                out.push(if arm.patterns.is_empty() { "_" } else { std.text.join(arm.patterns, " | ") })
+                if arm.body.len() == 1 && m.stmts[arm.body[0].idx.to_u64()].kind is .ExprStmt(expr) {
+                    out.push(" => ")
+                    fmt_expr(m, expr, mut out)
+                    out.push(";\n")
+                    continue
+                }
+                out.push(" =>")
+                fmt_block(m, arm.body, depth + 1, mut out)
+                out.push("\n")
+            }
+            push_indent(depth, mut out)
+            out.push("}\n")
+        }
+        .MatchTarget { arms } => {
+            out.push("match target {\n")
+            for arm in arms {
+                push_indent(depth + 1, mut out)
+                if arm.arch is .Some(a) {
+                    out.push(a.name())
+                } else {
+                    out.push("_")
+                }
+                out.push(" =>")
+                fmt_block(m, arm.body, depth + 1, mut out)
+                out.push("\n")
+            }
+            push_indent(depth, mut out)
+            out.push("}\n")
+        }
+        .Jsx { tag, attrs, children } => {
+            out.push("<")
+            out.push(tag)
+            for a in attrs {
+                out.push(" ")
+                out.push(a.name)
+                out.push("={")
+                fmt_expr(m, a.value, mut out)
+                out.push("}")
+            }
+            if children.is_empty() {
+                out.push(" />\n")
+            } else {
+                out.push(">\n")
+                for c in children {
+                    fmt_stmt(m, c, depth + 1, mut out)
+                }
+                push_indent(depth, mut out)
+                out.push("</")
+                out.push(tag)
+                out.push(">\n")
+            }
+        }
+        .Asm { mnemonic, operands } => {
+            out.push(mnemonic)
+            if !operands.is_empty() {
+                out.push(" ")
+                out.push(std.text.join(operands, ", "))
+            }
+            out.push(";\n")
+        }
+        .InlineScope { body, .. } => {
+            for b in body {
+                fmt_stmt(m, b, depth, mut out)
+            }
+        }
+    }
+}
+
+priv fn fmt_if_chain(
+    m: Module,
+    cond: ExprId,
+    then_body: Vec<StmtId>,
+    else_body: Vec<StmtId>,
+    depth: u32,
+    chain: bool,
+    mut out: str
+) {
+    out.push("if ")
+    fmt_expr(m, cond, mut out)
+    fmt_block(m, then_body, depth, mut out)
+    if else_body.is_empty() {
+        out.push("\n")
+        return
+    }
+    out.push(" else")
+    if chain && else_body.len() == 1 {
+        let only = m.stmts[else_body[0].idx.to_u64()]
+        if only.kind is .If { cond: ec, then_body: et, else_body: ee } {
+            out.push(" ")
+            fmt_if_chain(m, ec, et, ee, depth, true, mut out)
+            return
+        }
+    }
+    fmt_block(m, else_body, depth, mut out)
+    out.push("\n")
+}
+
+priv fn fmt_expr_list(m: Module, items: Vec<ExprId>, mut out: str) {
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        fmt_expr(m, items[i], mut out)
+    }
+}
+
+priv fn fmt_expr(m: Module, eid: ExprId, mut out: str) {
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .IntLit { raw, .. } => out.push(raw)
+        .FloatLit(s) => out.push(s)
+        .BoolLit(b) => out.push(if b { "true" } else { "false" })
+        .StrLit(s) => fmt_escaped_str(s, mut out)
+        .CharLit(c) => {
+            out.push("'")
+            if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == '\'' {
+                out.push("\\'")
+            } else if c == 0 {
+                out.push("\\0")
+            } else {
+                let bs: Vec<u8> = [c]
+                let s = std.text.from_utf8(bs) catch { std.Malformed { .. } => "?" }
+                out.push(s)
+            }
+            out.push("'")
+        }
+        .Ident(s) => out.push(s)
+        .GlobalRef(s) => out.push("@$s")
+        .Binary { op, lhs, rhs } => {
+            fmt_expr(m, lhs, mut out)
+            out.push(" ")
+            out.push(op.symbol())
+            out.push(" ")
+            fmt_expr(m, rhs, mut out)
+        }
+        .Unary { op, operand } => {
+            out.push(op.symbol())
+            fmt_expr(m, operand, mut out)
+        }
+        .Field { base, field } => {
+            fmt_expr(m, base, mut out)
+            out.push(".")
+            out.push(field)
+        }
+        .Index { base, index } => {
+            fmt_expr(m, base, mut out)
+            out.push("[")
+            fmt_expr(m, index, mut out)
+            out.push("]")
+        }
+        .Call { callee, args } => {
+            if callee == ".raw" && args.len() == 1 {
+                fmt_expr(m, args[0], mut out)
+                out.push(".raw()")
+                return
+            }
+            out.push(callee)
+            out.push("(")
+            fmt_expr_list(m, args, mut out)
+            out.push(")")
+        }
+        .NamedCall { callee, args } => {
+            out.push(callee)
+            out.push("(")
+            for i in 0..args.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(args[i].name)
+                out.push(": ")
+                fmt_expr(m, args[i].value, mut out)
+            }
+            out.push(")")
+        }
+        .ArrayLit(items) => {
+            out.push("[")
+            fmt_expr_list(m, items, mut out)
+            out.push("]")
+        }
+        .PoolTagCast { layout_name, arg } => {
+            out.push("index<")
+            out.push(layout_name)
+            out.push(">(")
+            fmt_expr(m, arg, mut out)
+            out.push(")")
+        }
+        .Tuple(items) => {
+            out.push("(")
+            fmt_expr_list(m, items, mut out)
+            out.push(")")
+        }
+        .Paren(inner) => {
+            out.push("(")
+            fmt_expr(m, inner, mut out)
+            out.push(")")
+        }
+    }
+}
+
+priv fn fmt_escaped_str(s: str, mut out: str) {
+    out.push("\"")
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '"' {
+            out.push("\\\"")
+        } else if b == 0 {
+            out.push("\\0")
+        } else {
+            let one: Vec<u8> = [b]
+            let ch = std.text.from_utf8(one) catch { std.Malformed { .. } => "?" }
+            out.push(ch)
+        }
+    }
+    out.push("\"")
+}

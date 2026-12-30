@@ -1,0 +1,523 @@
+target x86_64(+avx2, +bmi2);
+
+const I64_MAX_SAFE = 9223372036854775807;
+
+const I64_MIN_SAFE = -9223372036854775807;
+
+const MUL_FAST_LIM = 2147483647;
+
+const MUL_FAST_SPAN = 4294967294;
+
+const SUM_FAST_LIM = 4611686018427387903;
+
+const SUM_FAST_SPAN = 9223372036854775806;
+
+export proc mw_lrat_check_step(
+  clause_offs: slice<u32>,
+  clause_lens: slice<u32>,
+  lits: slice<i32>,
+  hints: slice<u32>,
+  assign: mut slice<i8>,
+) -> u64 {
+  lease n_hints: u64 = hints.len;
+  if n_hints < 1 {
+    return 0;
+  }
+  lease n_offs: u64 = clause_offs.len;
+  lease n_lens: u64 = clause_lens.len;
+  lease n_lits: u64 = lits.len;
+  lease n_assign: u64 = assign.len;
+  for hi in 0..n_hints {
+    lease hid: u64 = u64(hints[hi]);
+    if hid >= n_offs {
+      return 0;
+    }
+    if hid >= n_lens {
+      return 0;
+    }
+    lease off: u64 = u64(clause_offs[hid]);
+    lease clen: u64 = u64(clause_lens[hid]);
+    if clen == 3 {
+      if off >= n_lits {
+        return 0;
+      }
+      lease rem3: u64 = n_lits - off;
+      if rem3 < 3 {
+        return 0;
+      }
+      lease l0: i64 = i64(lits[off]);
+      if l0 == 0 {
+        return 0;
+      }
+      lease sm0: i64 = l0 >> 63;
+      lease v0: u64 = u64((l0 ^ sm0) - sm0);
+      if v0 >= n_assign {
+        return 0;
+      }
+      lease a0: i64 = i64(assign[v0]);
+      lease s0: i64 = a0 + (sm0 | 1);
+      if s0 == 0 {
+        lease l1: i64 = i64(lits[off + 1]);
+        if l1 == 0 {
+          return 0;
+        }
+        lease sm1: i64 = l1 >> 63;
+        lease v1: u64 = u64((l1 ^ sm1) - sm1);
+        if v1 >= n_assign {
+          return 0;
+        }
+        lease a1: i64 = i64(assign[v1]);
+        lease s1: i64 = a1 + (sm1 | 1);
+        if s1 == 0 {
+          lease l2: i64 = i64(lits[off + 2]);
+          if l2 == 0 {
+            return 0;
+          }
+          lease sm2: i64 = l2 >> 63;
+          lease v2: u64 = u64((l2 ^ sm2) - sm2);
+          if v2 >= n_assign {
+            return 0;
+          }
+          lease a2: i64 = i64(assign[v2]);
+          lease s2: i64 = a2 + (sm2 | 1);
+          if s2 == 0 {
+            return 1;
+          }
+          if a2 != 0 {
+            return 0;
+          }
+          assign[v2] = i8(s2);
+          continue;
+        }
+        if a1 != 0 {
+          return 0;
+        }
+        lease ul1: i64 = i64(lits[off + 1]);
+        lease l2b: i64 = i64(lits[off + 2]);
+        if l2b == 0 {
+          return 0;
+        }
+        lease sm2b: i64 = l2b >> 63;
+        lease v2b: u64 = u64((l2b ^ sm2b) - sm2b);
+        if v2b >= n_assign {
+          return 0;
+        }
+        lease a2b: i64 = i64(assign[v2b]);
+        lease s2b: i64 = a2b + (sm2b | 1);
+        if s2b != 0 {
+          if a2b != 0 || l2b != ul1 {
+            return 0;
+          }
+        }
+        lease usm1: i64 = ul1 >> 63;
+        lease uv1: u64 = u64((ul1 ^ usm1) - usm1);
+        if uv1 >= n_assign {
+          return 0;
+        }
+        assign[uv1] = i8(usm1 | 1);
+        continue;
+      }
+      if a0 != 0 {
+        return 0;
+      }
+      lease ul0: i64 = i64(lits[off]);
+      lease l1c: i64 = i64(lits[off + 1]);
+      if l1c == 0 {
+        return 0;
+      }
+      lease sm1c: i64 = l1c >> 63;
+      lease v1c: u64 = u64((l1c ^ sm1c) - sm1c);
+      if v1c >= n_assign {
+        return 0;
+      }
+      lease a1c: i64 = i64(assign[v1c]);
+      lease s1c: i64 = a1c + (sm1c | 1);
+      if s1c != 0 {
+        if a1c != 0 || l1c != ul0 {
+          return 0;
+        }
+      }
+      lease l2c: i64 = i64(lits[off + 2]);
+      if l2c == 0 {
+        return 0;
+      }
+      lease sm2c: i64 = l2c >> 63;
+      lease v2c: u64 = u64((l2c ^ sm2c) - sm2c);
+      if v2c >= n_assign {
+        return 0;
+      }
+      lease a2c: i64 = i64(assign[v2c]);
+      lease s2c: i64 = a2c + (sm2c | 1);
+      if s2c != 0 {
+        if a2c != 0 || l2c != ul0 {
+          return 0;
+        }
+      }
+      lease usm0: i64 = ul0 >> 63;
+      lease uv0: u64 = u64((ul0 ^ usm0) - usm0);
+      if uv0 >= n_assign {
+        return 0;
+      }
+      assign[uv0] = i8(usm0 | 1);
+      continue;
+    } else if clen == 2 {
+      if off >= n_lits {
+        return 0;
+      }
+      lease rem2: u64 = n_lits - off;
+      if rem2 < 2 {
+        return 0;
+      }
+      lease b0: i64 = i64(lits[off]);
+      if b0 == 0 {
+        return 0;
+      }
+      lease bsm0: i64 = b0 >> 63;
+      lease bv0: u64 = u64((b0 ^ bsm0) - bsm0);
+      if bv0 >= n_assign {
+        return 0;
+      }
+      lease ba0: i64 = i64(assign[bv0]);
+      lease bs0: i64 = ba0 + (bsm0 | 1);
+      if bs0 == 0 {
+        lease b1: i64 = i64(lits[off + 1]);
+        if b1 == 0 {
+          return 0;
+        }
+        lease bsm1: i64 = b1 >> 63;
+        lease bv1: u64 = u64((b1 ^ bsm1) - bsm1);
+        if bv1 >= n_assign {
+          return 0;
+        }
+        lease ba1: i64 = i64(assign[bv1]);
+        lease bs1: i64 = ba1 + (bsm1 | 1);
+        if bs1 == 0 {
+          return 1;
+        }
+        if ba1 != 0 {
+          return 0;
+        }
+        assign[bv1] = i8(bs1);
+        continue;
+      }
+      if ba0 != 0 {
+        return 0;
+      }
+      lease ub0: i64 = i64(lits[off]);
+      lease b1b: i64 = i64(lits[off + 1]);
+      if b1b == 0 {
+        return 0;
+      }
+      lease bsm1b: i64 = b1b >> 63;
+      lease bv1b: u64 = u64((b1b ^ bsm1b) - bsm1b);
+      if bv1b >= n_assign {
+        return 0;
+      }
+      lease ba1b: i64 = i64(assign[bv1b]);
+      lease bs1b: i64 = ba1b + (bsm1b | 1);
+      if bs1b != 0 {
+        if ba1b != 0 || b1b != ub0 {
+          return 0;
+        }
+      }
+      lease ubsm0: i64 = ub0 >> 63;
+      lease ubv0: u64 = u64((ub0 ^ ubsm0) - ubsm0);
+      if ubv0 >= n_assign {
+        return 0;
+      }
+      assign[ubv0] = i8(ubsm0 | 1);
+      continue;
+    }
+    lease end_pos: u64 = off + clen;
+    if end_pos > n_lits {
+      return 0;
+    }
+    lease unit_lit: i64 = 0;
+    lease idx: u64 = off;
+    while idx < end_pos {
+      lease raw_lit: i32 = lits[idx];
+      lease lit64: i64 = i64(raw_lit);
+      if lit64 == 0 {
+        return 0;
+      }
+      lease sm: i64 = lit64 >> 63;
+      lease v: u64 = u64((lit64 ^ sm) - sm);
+      if v >= n_assign {
+        return 0;
+      }
+      lease a: i64 = i64(assign[v]);
+      lease sum: i64 = a + (sm | 1);
+      if sum != 0 {
+        if a != 0 {
+          return 0;
+        }
+        lease ul: i64 = i64(lits[idx]);
+        if unit_lit == 0 {
+          unit_lit = ul;
+        } else if ul != unit_lit {
+          return 0;
+        }
+      }
+      idx += 1;
+    }
+    if unit_lit == 0 {
+      return 1;
+    }
+    lease u_sm: i64 = unit_lit >> 63;
+    lease unit_var: u64 = u64((unit_lit ^ u_sm) - u_sm);
+    if unit_var >= n_assign {
+      return 0;
+    }
+    assign[unit_var] = i8(u_sm | 1);
+  }
+  return 0;
+}
+
+export proc mw_farkas_check(
+  A_flat: slice<i64>,
+  b_rhs: slice<i64>,
+  lam: slice<i64>,
+  n_rows: u64,
+  n_cols: u64,
+) -> u64 {
+  if n_rows < 1 {
+    return 0;
+  }
+  if n_rows > b_rhs.len {
+    return 0;
+  }
+  if n_rows > lam.len {
+    return 0;
+  }
+  if n_cols > 0 {
+    lease max_cols: u64 = A_flat.len / n_rows;
+    if n_cols > max_cols {
+      return 0;
+    }
+  }
+  lease any_pos: u64 = 0;
+  lease lam_or: u64 = 0;
+  for r in 0..n_rows {
+    lease lv: i64 = lam[r];
+    if lv < 0 {
+      return 0;
+    }
+    if lv > 0 {
+      any_pos = 1;
+      lam_or |= u64(lv);
+    }
+  }
+  if any_pos == 0 {
+    return 0;
+  }
+  lease c: u64 = 0;
+  if lam_or <= MUL_FAST_LIM {
+    while c + 4 <= n_cols {
+      lease s0: i64 = 0;
+      lease s1: i64 = 0;
+      lease s2: i64 = 0;
+      lease s3: i64 = 0;
+      lease row_idx: u64 = c;
+      lease fallback: u64 = 0;
+      for r in 0..n_rows {
+        lease l: i64 = lam[r];
+        if l > 0 {
+          if row_idx >= A_flat.len {
+            return 0;
+          }
+          lease rem_a: u64 = A_flat.len - row_idx;
+          if rem_a < 4 {
+            return 0;
+          }
+          lease a0: i64 = A_flat[row_idx];
+          lease a1: i64 = A_flat[row_idx + 1];
+          lease a2: i64 = A_flat[row_idx + 2];
+          lease a3: i64 = A_flat[row_idx + 3];
+          lease ok0: u64 = u64(a0) + MUL_FAST_LIM;
+          lease ok1: u64 = u64(a1) + MUL_FAST_LIM;
+          lease ok2: u64 = u64(a2) + MUL_FAST_LIM;
+          lease ok3: u64 = u64(a3) + MUL_FAST_LIM;
+          if ok0 <= MUL_FAST_SPAN && ok1 <= MUL_FAST_SPAN && ok2 <= MUL_FAST_SPAN && ok3 <= MUL_FAST_SPAN {
+            lease sk0: u64 = u64(s0) + SUM_FAST_LIM;
+            lease sk1: u64 = u64(s1) + SUM_FAST_LIM;
+            lease sk2: u64 = u64(s2) + SUM_FAST_LIM;
+            lease sk3: u64 = u64(s3) + SUM_FAST_LIM;
+            if sk0 <= SUM_FAST_SPAN && sk1 <= SUM_FAST_SPAN && sk2 <= SUM_FAST_SPAN && sk3 <= SUM_FAST_SPAN {
+              s0 += l * a0;
+              s1 += l * a1;
+              s2 += l * a2;
+              s3 += l * a3;
+            } else {
+              fallback = 1;
+              break;
+            }
+          } else {
+            fallback = 1;
+            break;
+          }
+        }
+        row_idx += n_cols;
+      }
+      if fallback != 0 {
+        break;
+      }
+      if (s0 | s1 | s2 | s3) != 0 {
+        return 0;
+      }
+      c += 4;
+    }
+  }
+  while c < n_cols {
+    lease col_sum: i64 = 0;
+    lease idx: u64 = c;
+    for r in 0..n_rows {
+      if idx >= A_flat.len {
+        return 0;
+      }
+      lease l: i64 = lam[r];
+      if l > 0 {
+        lease a: i64 = A_flat[idx];
+        if a != 0 {
+          lease a_chk: u64 = u64(a) + MUL_FAST_LIM;
+          lease s_chk: u64 = u64(col_sum) + SUM_FAST_LIM;
+          if u64(l) <= MUL_FAST_LIM && a_chk <= MUL_FAST_SPAN && s_chk <= SUM_FAST_SPAN {
+            col_sum += l * a;
+          } else {
+            if a < I64_MIN_SAFE {
+              return 0;
+            }
+            lease ul: u64 = u64(l);
+            lease ux: u64 = 0;
+            if a > 0 {
+              ux = u64(a);
+            } else {
+              ux = u64(0 - a);
+            }
+            if (ul | ux) > MUL_FAST_LIM {
+              if ul < 1 {
+                return 0;
+              }
+              lease max_ux: u64 = I64_MAX_SAFE / ul;
+              if ux > max_ux {
+                return 0;
+              }
+            }
+            lease prod_u: u64 = ul * ux;
+            lease term: i64 = i64(prod_u);
+            if a < 0 {
+              term = 0 - term;
+            }
+            if term > 0 {
+              if col_sum > I64_MAX_SAFE - term {
+                return 0;
+              }
+            } else if term < 0 {
+              if col_sum < I64_MIN_SAFE - term {
+                return 0;
+              }
+            }
+            col_sum += term;
+          }
+        }
+      }
+      idx += n_cols;
+    }
+    if col_sum != 0 {
+      return 0;
+    }
+    c += 1;
+  }
+  lease rhs_sum: i64 = 0;
+  for r in 0..n_rows {
+    lease l: i64 = lam[r];
+    if l > 0 {
+      lease bv: i64 = b_rhs[r];
+      if bv != 0 {
+        lease b_chk: u64 = u64(bv) + MUL_FAST_LIM;
+        lease rs_chk: u64 = u64(rhs_sum) + SUM_FAST_LIM;
+        if u64(l) <= MUL_FAST_LIM && b_chk <= MUL_FAST_SPAN && rs_chk <= SUM_FAST_SPAN {
+          rhs_sum += l * bv;
+        } else {
+          if bv < I64_MIN_SAFE {
+            return 0;
+          }
+          lease ul: u64 = u64(l);
+          lease ux: u64 = 0;
+          if bv > 0 {
+            ux = u64(bv);
+          } else {
+            ux = u64(0 - bv);
+          }
+          if (ul | ux) > MUL_FAST_LIM {
+            if ul < 1 {
+              return 0;
+            }
+            lease max_ux: u64 = I64_MAX_SAFE / ul;
+            if ux > max_ux {
+              return 0;
+            }
+          }
+          lease prod_u: u64 = ul * ux;
+          lease term: i64 = i64(prod_u);
+          if bv < 0 {
+            term = 0 - term;
+          }
+          if term > 0 {
+            if rhs_sum > I64_MAX_SAFE - term {
+              return 0;
+            }
+          } else if term < 0 {
+            if rhs_sum < I64_MIN_SAFE - term {
+              return 0;
+            }
+          }
+          rhs_sum += term;
+        }
+      }
+    }
+  }
+  if rhs_sum < 0 {
+    return 1;
+  }
+  return 0;
+}
+
+export proc mw_dbm_find_edge(
+  lhs: slice<u32>,
+  rhs: slice<u32>,
+  target_lhs: u32,
+  target_rhs: u32,
+) -> i64
+  ensures ret >= -1
+  ensures ret < lhs.len
+{
+  lease n: u64 = lhs.len;
+  if n < 1 {
+    return -1;
+  }
+  if rhs.len < n {
+    return -1;
+  }
+  lease target_key: u64 = (u64(target_lhs) << 32) | u64(target_rhs);
+  lease base: u64 = 0;
+  lease rem: u64 = n;
+  while rem > 1 {
+    lease half: u64 = rem >> 1;
+    lease mid: u64 = base + half;
+    if mid >= n {
+      return -1;
+    }
+    lease mk: u64 = (u64(lhs[mid]) << 32) | u64(rhs[mid]);
+    lease adv: u64 = u64(mk <= target_key);
+    lease step_mask: u64 = 0 - adv;
+    base += step_mask & half;
+    rem -= half;
+  }
+  if base < n {
+    lease fk: u64 = (u64(lhs[base]) << 32) | u64(rhs[base]);
+    if fk == target_key {
+      return i64(base);
+    }
+  }
+  return -1;
+}

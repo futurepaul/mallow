@@ -1,0 +1,328 @@
+namespace mallow.isa
+
+/// Canonical AArch64 (ARM64) GPR register families (`x0..x30`, `sp`, `xzr`).
+@derive(Copy, Eq, Show)
+pub enum Arm64Reg {
+    X(u8)
+    Sp
+    Xzr
+}
+
+pub fn Arm64Reg.name64(r: Arm64Reg) -> str {
+    match r {
+        .X(n) => "x$n"
+        .Sp => "sp"
+        .Xzr => "xzr"
+    }
+}
+
+pub fn Arm64Reg.name32(r: Arm64Reg) -> str {
+    match r {
+        .X(n) => "w$n"
+        .Sp => "wsp"
+        .Xzr => "wzr"
+    }
+}
+
+pub fn Arm64Reg.is_callee_saved(r: Arm64Reg) -> bool {
+    if r is .X(n) {
+        return n >= 19 && n <= 30
+    }
+    false
+}
+
+pub fn Arm64Reg.is_platform_reserved(r: Arm64Reg) -> bool {
+    if r is .X(n) {
+        return n == 18
+    }
+    false
+}
+
+/// AAPCS64 integer argument register order: `x0..x7` (excess args spill to caller stack).
+pub fn aapcs64_arg_reg(idx: u8) -> Option<Arm64Reg> {
+    if idx < 8 {
+        .Some(.X(idx))
+    } else {
+        .None
+    }
+}
+
+/// AAPCS64 callee-saved GPR pool (`x19..x28`; `x29`/`x30` are FP/LR).
+pub fn aapcs64_callee_saved_pool() -> Vec<Arm64Reg> {
+    [
+        .X(19), .X(20), .X(21), .X(22), .X(23),
+        .X(24), .X(25), .X(26), .X(27), .X(28)
+    ]
+}
+
+/// AAPCS64 scratch/caller-saved leaf pool (`x9..x15`; excludes `x16`/`x17` IP0/IP1 and `x18` platform reg).
+pub fn aapcs64_caller_temp_pool() -> Vec<Arm64Reg> {
+    [.X(9), .X(10), .X(11), .X(12), .X(13), .X(14), .X(15)]
+}
+
+/// Parsed ARM64 GPR spelling with bit width (`32` for `wN`, `64` for `xN`/`sp`/`xzr`).
+@derive(Copy, Eq, Show)
+pub struct Arm64RegInfo {
+    pub family: Arm64Reg
+    pub bits: u8
+}
+
+pub fn parse_arm64_gpr(raw: str) -> Option<Arm64RegInfo> {
+    let s = raw.trim()
+    if s == "sp" { return .Some(Arm64RegInfo { family: .Sp, bits: 64 }) }
+    if s == "wsp" { return .Some(Arm64RegInfo { family: .Sp, bits: 32 }) }
+    if s == "xzr" { return .Some(Arm64RegInfo { family: .Xzr, bits: 64 }) }
+    if s == "wzr" { return .Some(Arm64RegInfo { family: .Xzr, bits: 32 }) }
+    if s == "fp" { return .Some(Arm64RegInfo { family: .X(29), bits: 64 }) }
+    if s == "lr" { return .Some(Arm64RegInfo { family: .X(30), bits: 64 }) }
+    if s.starts_with("x") && s.len() >= 2 && s.len() <= 3 {
+        let tail: view str = s[1..]
+        let parsed: Option<u8> = try std.num.parse_u8(tail.to_owned())
+        if parsed is .Some(n) && n <= 30 {
+            return .Some(Arm64RegInfo { family: .X(n), bits: 64 })
+        }
+    }
+    if s.starts_with("w") && s.len() >= 2 && s.len() <= 3 {
+        let tail: view str = s[1..]
+        let parsed: Option<u8> = try std.num.parse_u8(tail.to_owned())
+        if parsed is .Some(n) && n <= 30 {
+            return .Some(Arm64RegInfo { family: .X(n), bits: 32 })
+        }
+    }
+    .None
+}
+
+pub fn is_arm64_vec_reg(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() < 2 {
+        return false
+    }
+    let head_ok = s.starts_with("h") || s.starts_with("b") || s.starts_with("v") || s.starts_with("q") || s.starts_with("d") || s.starts_with("s")
+    if !head_ok {
+        return false
+    }
+    let rest: view str = s[1..]
+    let num_part = if (try rest.find(".")) is .Ok(dot) {
+        let p: view str = rest[0..dot]
+        p.to_owned()
+    } else {
+        rest.to_owned()
+    }
+    let parsed: Option<u8> = try std.num.parse_u8(num_part)
+    if parsed is .Some(n) {
+        n <= 31
+    } else {
+        false
+    }
+}
+
+pub fn is_arm64_cond(code: str) -> bool {
+    code == "eq" || code == "ne" || code == "cs" || code == "hs"
+        || code == "cc" || code == "lo" || code == "mi" || code == "pl"
+        || code == "vs" || code == "vc" || code == "hi" || code == "ls"
+        || code == "ge" || code == "lt" || code == "gt" || code == "le"
+        || code == "al"
+}
+
+/// Declarative ARM64 safe instruction category.
+@derive(Copy, Eq, Show)
+pub enum Arm64InsnClass {
+    Alu
+    MulDiv
+    Move
+    CmpTest
+    Cmov
+    Load
+    Store
+    StorePair
+    CondBranch
+    VecPure
+    VecGprToVec
+    Crc32
+    NopFence
+}
+
+/// Declarative ARM64 instruction metadata entry.
+@derive(Copy, Eq, Show)
+pub struct Arm64InsnSpec {
+    pub class: Arm64InsnClass
+    pub min_ops: u8
+    pub max_ops: u8
+    pub needs_crc32: bool
+    pub clobbers_flags: bool
+}
+
+/// Explicit safe AArch64 inline-asm allowlist (NO denylists!).
+pub fn lookup_arm64_safe_insn(mnem: str) -> Option<Arm64InsnSpec> {
+    if mnem == "add" || mnem == "sub" || mnem == "and" || mnem == "orr" || mnem == "eor"
+        || mnem == "bic" || mnem == "lsl" || mnem == "lsr" || mnem == "asr" || mnem == "ror" {
+        return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "adds" || mnem == "subs" || mnem == "ands" {
+        return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: true })
+    }
+    if mnem == "neg" || mnem == "negs" || mnem == "mvn" || mnem == "clz" || mnem == "rbit"
+        || mnem == "rev" || mnem == "rev16" || mnem == "rev32" {
+        return .Some(Arm64InsnSpec { class: .Alu, min_ops: 2, max_ops: 2, needs_crc32: false, clobbers_flags: mnem == "negs" })
+    }
+    if mnem == "mul" || mnem == "udiv" || mnem == "sdiv" {
+        return .Some(Arm64InsnSpec { class: .MulDiv, min_ops: 3, max_ops: 3, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "madd" || mnem == "msub" {
+        return .Some(Arm64InsnSpec { class: .MulDiv, min_ops: 4, max_ops: 4, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "mov" || mnem == "movz" || mnem == "movk" || mnem == "movn"
+        || mnem == "sxtb" || mnem == "sxth" || mnem == "sxtw"
+        || mnem == "uxtb" || mnem == "uxth" || mnem == "uxtw" {
+        return .Some(Arm64InsnSpec { class: .Move, min_ops: 2, max_ops: 3, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "cmp" || mnem == "cmn" || mnem == "tst" {
+        return .Some(Arm64InsnSpec { class: .CmpTest, min_ops: 2, max_ops: 3, needs_crc32: false, clobbers_flags: true })
+    }
+    if mnem == "csel" || mnem == "csinc" || mnem == "csinv" || mnem == "csneg" {
+        return .Some(Arm64InsnSpec { class: .Cmov, min_ops: 4, max_ops: 4, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "cset" || mnem == "csetm" {
+        return .Some(Arm64InsnSpec { class: .Cmov, min_ops: 2, max_ops: 2, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "ldr" || mnem == "ldrb" || mnem == "ldrh" || mnem == "ldrsb" || mnem == "ldrsh" || mnem == "ldrsw" {
+        return .Some(Arm64InsnSpec { class: .Load, min_ops: 2, max_ops: 3, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "ldp" {
+        return .Some(Arm64InsnSpec { class: .Load, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "str" || mnem == "strb" || mnem == "strh" {
+        return .Some(Arm64InsnSpec { class: .Store, min_ops: 2, max_ops: 3, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "stp" {
+        return .Some(Arm64InsnSpec { class: .StorePair, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "cbz" || mnem == "cbnz" {
+        return .Some(Arm64InsnSpec { class: .CondBranch, min_ops: 2, max_ops: 2, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "tbz" || mnem == "tbnz" {
+        return .Some(Arm64InsnSpec { class: .CondBranch, min_ops: 3, max_ops: 3, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem.starts_with("b.") {
+        let cond_tail: view str = mnem[2..]
+        if is_arm64_cond(cond_tail.to_owned()) {
+            return .Some(Arm64InsnSpec { class: .CondBranch, min_ops: 1, max_ops: 1, needs_crc32: false, clobbers_flags: false })
+        }
+    }
+    if mnem == "fmov" || mnem == "dup" || mnem == "ins" {
+        return .Some(Arm64InsnSpec { class: .VecGprToVec, min_ops: 2, max_ops: 2, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "addv" || mnem == "cmeq" || mnem == "cmhi" || mnem == "cmhs"
+        || mnem == "umin" || mnem == "umax" || mnem == "tbl" || mnem == "cnt" {
+        return .Some(Arm64InsnSpec { class: .VecPure, min_ops: 2, max_ops: 3, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "crc32b" || mnem == "crc32h" || mnem == "crc32w" || mnem == "crc32x"
+        || mnem == "crc32cb" || mnem == "crc32ch" || mnem == "crc32cw" || mnem == "crc32cx" {
+        return .Some(Arm64InsnSpec { class: .Crc32, min_ops: 3, max_ops: 3, needs_crc32: true, clobbers_flags: false })
+    }
+    if mnem == "nop" || mnem == "dmb" || mnem == "dsb" || mnem == "isb" || mnem == "yield" {
+        return .Some(Arm64InsnSpec { class: .NopFence, min_ops: 0, max_ops: 1, needs_crc32: false, clobbers_flags: false })
+    }
+    .None
+}
+
+/// Outcome of declarative ARM64 safe inline-asm checking.
+pub struct Arm64AsmCheckOutcome {
+    pub store_src_regs: Vec<str>
+    pub gpr_to_vec_src: Option<str>
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+/// Validate a safe ARM64 inline assembly statement against the explicit allowlist,
+/// Round 7 P1-2 local-label-only conditional branches (`E0308`), and non-stack
+/// pointer-store / NEON-pointer-escape hooks (`E0358`).
+pub fn check_arm64_safe_asm(
+    mnem: str,
+    operands: Vec<str>,
+    has_crc32: bool,
+    span: mallow.diag.Span
+) -> Arm64AsmCheckOutcome {
+    let diags: Vec<mallow.diag.Diag> = []
+    let store_src_regs: Vec<str> = []
+    let gpr_to_vec_src: Option<str> = .None
+
+    let .Some(spec) = lookup_arm64_safe_insn(mnem) else {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0302",
+            span,
+            "instruction '$mnem' is not in the safe arm64 allowlist",
+            "use an allowlisted safe AArch64 instruction or wrap privileged/raw ops in `<Unsafe>`"
+        ))
+        return Arm64AsmCheckOutcome { store_src_regs, gpr_to_vec_src, diags }
+    }
+
+    let n = operands.len().to_u8()
+    if n < spec.min_ops || n > spec.max_ops {
+        diags.push(mallow.diag.Diag.at(
+            "E0302",
+            span,
+            "arm64 instruction '$mnem' expects ${spec.min_ops}..${spec.max_ops} operand(s), got $n"
+        ))
+    }
+
+    if spec.needs_crc32 && !has_crc32 {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0302",
+            span,
+            "arm64 instruction '$mnem' requires target feature `+crc32`",
+            "declare `target arm64(+crc32);` to enable hardware CRC32 instructions"
+        ))
+    }
+
+    // Forbid Apple platform-reserved `x18` and raw `sp` operands in safe procs
+    for op_s in operands {
+        let clean = op_s.trim()
+        if parse_arm64_gpr(clean) is .Some(ri) {
+            if ri.family.is_platform_reserved() {
+                diags.push(mallow.diag.Diag.at(
+                    "E0302",
+                    span,
+                    "platform-reserved register '$clean' is forbidden in safe arm64 proc"
+                ))
+            } else if ri.family is .Sp {
+                diags.push(mallow.diag.Diag.at(
+                    "E0355",
+                    span,
+                    "raw stack pointer '$clean' is forbidden in safe arm64 proc"
+                ))
+            }
+        }
+    }
+
+    // Round 7 P1-2: Conditional branches (`cbz`, `cbnz`, `tbz`, `tbnz`, `b.cond`) MUST ONLY
+    // target a local label (starting with `.`), NEVER a procedure symbol!
+    if spec.class is .CondBranch && !operands.is_empty() {
+        let target = operands[operands.len() - 1].trim()
+        if !target.starts_with(".") {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0308",
+                span,
+                "conditional branch '$mnem' requires a local label; cannot branch to symbol '$target'",
+                "conditional branches (`cbz`, `cbnz`, `tbz`, `tbnz`, `b.cond`) may only target local labels (e.g. `.done`)"
+            ))
+        }
+    }
+
+    // Record stored source registers for non-stack pointer-store ban (`E0358`)!
+    // Covers BOTH `str`/`strb`/`strh` (op0) AND `stp` (op0 AND op1, Round 7)!
+    if spec.class is .Store && operands.len() >= 2 {
+        store_src_regs.push(operands[0].trim())
+    } else if spec.class is .StorePair && operands.len() >= 3 {
+        store_src_regs.push(operands[0].trim())
+        store_src_regs.push(operands[1].trim())
+    }
+
+    // Record GPR -> NEON vector register transfer (`E0358`)
+    if spec.class is .VecGprToVec && operands.len() == 2 {
+        if is_arm64_vec_reg(operands[0]) && parse_arm64_gpr(operands[1]).is_some() {
+            gpr_to_vec_src = .Some(operands[1].trim())
+        }
+    }
+
+    Arm64AsmCheckOutcome { store_src_regs, gpr_to_vec_src, diags }
+}

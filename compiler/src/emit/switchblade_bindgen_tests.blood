@@ -1,0 +1,548 @@
+namespace mallow.emit
+
+test "switchblade_fast_search.mlw passes fmt, split-kernel verify (100% bounds elided), Lean 4 certify, and ELF objcheck" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = std.sys.Fs.read_text("../tests/corpus/switchblade_fast_search.mlw")?
+
+        // 1. Canonical formatting check
+        let fmt_res = mallow.syntax.format_source(src)
+        assert fmt_res.is_ok()
+        let .Ok(formatted) = fmt_res else {
+            assert false
+            return
+        }
+        assert formatted == src
+
+        // 2. Compile to MwIr and verify with 0 diagnostics, 0 assumptions, 100% bounds elision
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let vrep = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        assert vrep.assumptions.is_empty()
+        assert vrep.total_checks > 0
+        assert vrep.elided_checks == vrep.total_checks
+        assert vrep.procs.len() == 6
+
+        // 3. Lower to x86-64, run real Lean 4 `mallow-cert`, and run real ELF `objcheck`
+        let cg = mallow.verify.analyze_callgraph(comp.ir, 0)
+        let xm = lower_to_x86(comp.ir, cg)?
+
+        let cert_res = certify_with_lean(comp.ir, xm)
+        assert cert_res.is_ok()
+        let .Ok(crep) = cert_res else {
+            assert false
+            return
+        }
+        assert crep.certified_procs.len() == 6
+        assert crep.skipped_unsafe.is_empty()
+        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_name_soa")
+        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_soa")
+        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_multi_soa")
+        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_stage2_soa")
+        assert crep.lean_stdout.contains("CERTIFIED OK: sb_compute_word_starts")
+        assert crep.lean_stdout.contains("CERTIFIED OK: sb_score_exact_prefix_sub")
+
+        let obj_res = mallow.verify.verify_x86_object(comp.ir, xm)
+        assert obj_res.is_ok()
+        let .Ok(orep) = obj_res else {
+            assert false
+            return
+        }
+        assert orep.verified_procs == 6
+        assert orep.verified_insns >= 1000
+        assert orep.elf_bytes > 0
+    }
+}
+
+test "LIVE Blood binary calls bindgen-generated SwitchbladeSearch service with bit-exact parity" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../tests/corpus/switchblade_fast_search.mlw")?
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let vrep = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+        assert vrep.diags.is_empty()
+
+        let cg = mallow.verify.analyze_callgraph(comp.ir, 0)
+        let xm = lower_to_x86(comp.ir, cg)?
+        let gas = emit_gas(xm)
+
+        let bind_opts = BloodBindgenOpts {
+            namespace_name: "sb_live.mw"
+            service_name: "SwitchbladeSearch"
+            lib_name: "switchblade_fast"
+            lib_dir: "vendor/lib"
+        }
+        let bindings = emit_blood_bindings(comp.ir, bind_opts)
+        let manifest_snip = emit_blood_manifest_snippet(comp.ir, bind_opts)
+        assert bindings.contains("@repr(u8)")
+        assert bindings.contains("pub enum MatchClass")
+        assert bindings.contains("@repr(C)")
+        assert bindings.contains("pub struct MatchReceipt")
+        assert bindings.contains("pub _pad: [u8; 7] = [0u8; 7]")
+        assert bindings.contains("pub const HIT_BOTH_TAG: u64 = 1073741824")
+        assert bindings.contains("pub const HIT_PATH_TAG: u64 = 2147483648")
+        assert bindings.contains("pub const WORD_START_CAP: u64 = 64")
+        assert bindings.contains("ffi: Ffi {")
+        assert bindings.contains("ffi: .Some { value: Ffi {")
+        assert bindings.contains("pub shareable extern service SwitchbladeSearch")
+        assert bindings.contains("= \"sb_prefilter_name_soa\"")
+        assert bindings.contains("= \"sb_prefilter_soa\"")
+        assert bindings.contains("= \"sb_prefilter_multi_soa\"")
+        assert bindings.contains("= \"sb_prefilter_stage2_soa\"")
+        assert bindings.contains("= \"sb_compute_word_starts\"")
+        assert bindings.contains("= \"sb_score_exact_prefix_sub\"")
+
+        // Build and execute a real standalone Blood package using the untouched generated bindings
+        let tmp_dir = std.r#test.TempDir.with_prefix("mallow_sb_bindgen_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let root = tmp_dir.path()
+        let src_dir = std.path.join(root, "src")
+        let lib_dir = std.path.join(root, "vendor/lib")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(lib_dir)?
+
+        let s_path = std.path.join(root, "sb_fast.s")
+        let o_path = std.path.join(root, "sb_fast.o")
+        let a_path = std.path.join(lib_dir, "libswitchblade_fast.a")
+        std.sys.write_text(s_path, gas)?
+
+        let as_cmd = std.sys.command("as")
+        as_cmd.args = ["--64", "-o", o_path.clone(), s_path]
+        let _ = std.sys.Process.run(as_cmd)?
+
+        let ar_cmd = std.sys.command("ar")
+        ar_cmd.args = ["rcs", a_path, o_path]
+        let _ = std.sys.Process.run(ar_cmd)?
+
+        let pkg_blood = "Package {\n    name: \"sb_live\"\n    entry: \"sb_live.main\"\n    $manifest_snip}\n"
+        std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)?
+        std.sys.write_text(std.path.join(src_dir, "mw.blood"), bindings)?
+
+        let main_blood = """
+            namespace sb_live
+
+            priv const APP_BIT: u64 = 1 << 63
+            priv const HIT_BOTH_TAG: u32 = sb_live.mw.HIT_BOTH_TAG.to_u32()
+            priv const HIT_PATH_TAG: u32 = sb_live.mw.HIT_PATH_TAG.to_u32()
+
+            priv fn is_sep(b: u8) -> bool {
+                b == ' ' || b == '/' || b == 92u8 || b == '-' || b == '_' || b == '.'
+                    || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == ':'
+            }
+
+            priv fn ref_word_starts(raw: str) -> u64 {
+                let n = std.num.min(raw.len(), 64)
+                let mask: u64 = 0
+                let i: u64 = 0
+                while i < n {
+                    while i < n && is_sep(raw.byte(i)) { i = i + 1 }
+                    if i >= n { break }
+                    let start = i
+                    mask = mask | (1 << start)
+                    let has_digit = false
+                    let caps: u64 = 0
+                    let j = i
+                    while j < n && !is_sep(raw.byte(j)) {
+                        let b = raw.byte(j)
+                        if std.text.is_ascii_digit(b) { has_digit = true }
+                        else if std.text.is_ascii_upper(b) { caps = caps + 1 }
+                        j = j + 1
+                    }
+                    let tok_len = j - start
+                    if !has_digit && caps <= 4 && tok_len <= 24 {
+                        let k = start + 1
+                        while k < j {
+                            if std.text.is_ascii_upper(raw.byte(k)) && std.text.is_ascii_lower(raw.byte(k - 1)) {
+                                mask = mask | (1 << k)
+                            }
+                            k = k + 1
+                        }
+                    }
+                    i = j
+                }
+                mask
+            }
+
+            pub fn main() -> u8 {
+                provide { std.sys.Host, std.tasks.PoolTasks, sb_live.mw.SwitchbladeSearch } {
+                    // 1. Verify @repr(C) / @repr(u8) ABI matches `law match_receipt_abi`
+                    if std.mem.size_of<sb_live.mw.MatchReceipt>() != 24 { return 10 }
+                    if std.mem.align_of<sb_live.mw.MatchReceipt>() != 8 { return 11 }
+                    if std.mem.size_of<sb_live.mw.MatchClass>() != 1 { return 12 }
+
+                    // 2. Empty `[]` `(NULL, 0)` slice safety
+                    let e64: Vec<u64> = []
+                    let e32: Vec<u32> = []
+                    let e8: Vec<u8> = []
+                    if sb_live.mw.SwitchbladeSearch.sb_prefilter_name_soa(e64, e64, mut e32, 0x15, 0x33) != 0 { return 20 }
+                    if sb_live.mw.SwitchbladeSearch.sb_prefilter_soa(e64, e64, e64, e64, mut e32, 0x15, 0x33, 1) != 0 { return 21 }
+                    if sb_live.mw.SwitchbladeSearch.sb_prefilter_multi_soa(e64, e64, e64, mut e32, 0x15, 0x05, 0x33) != 0 { return 22 }
+                    if sb_live.mw.SwitchbladeSearch.sb_prefilter_stage2_soa(e64, e8, e64, mut e32, 0x15, 'm') != 0 { return 23 }
+                    if sb_live.mw.SwitchbladeSearch.sb_compute_word_starts(e8) != 0 { return 24 }
+
+                    // 3. Prefilter parity: APP_MASK_BIT skip, name/both/path tags, truncation, multi-term, stage2
+                    let nm: [u64; 6] = [0x15u64 | APP_BIT, 0x15u64, 0x15u64, 0x01u64, 0x15u64, 0x00u64]
+                    let nb: [u64; 6] = [0x33u64, 0x33u64, 0x33u64, 0x00u64, 0x01u64, 0x33u64]
+                    let pm: [u64; 6] = [0x15u64, 0x01u64, 0x15u64, 0x15u64, 0x15u64, 0x00u64]
+                    let pb: [u64; 6] = [0x33u64, 0x00u64, 0x33u64, 0x33u64, 0x33u64, 0x00u64]
+                    let out: [u32; 6] = [0u32; 6]
+
+                    let n_name = sb_live.mw.SwitchbladeSearch.sb_prefilter_name_soa(nm, nb, mut out, 0x15, 0x33)
+                    if n_name != 2 || out[0] != 1 || out[1] != 2 { return 30 }
+
+                    // Truncation check: output len=1 caps ret <= 1
+                    let out1: [u32; 1] = [99u32]
+                    let n_trunc = sb_live.mw.SwitchbladeSearch.sb_prefilter_name_soa(nm, nb, mut out1, 0x15, 0x33)
+                    if n_trunc != 1 || out1[0] != 1 { return 31 }
+
+                    // Name + Path tagged prefilter:
+                    // idx 0 = APP (skipped), idx 1 = name only, idx 2 = both, idx 3 = path only, idx 4 = path only
+                    let n_full = sb_live.mw.SwitchbladeSearch.sb_prefilter_soa(nm, nb, pm, pb, mut out, 0x15, 0x33, 1)
+                    if n_full != 4 { return 32 }
+                    if out[0] != 1u32 { return 33 }
+                    if out[1] != (2u32 | HIT_BOTH_TAG) { return 34 }
+                    if out[2] != (3u32 | HIT_PATH_TAG) { return 35 }
+                    if out[3] != (4u32 | HIT_PATH_TAG) { return 36 }
+
+                    // Multi-term Stage 1 prefilter
+                    let n_multi = sb_live.mw.SwitchbladeSearch.sb_prefilter_multi_soa(nm, pm, pb, mut out, 0x15, 0x15, 0x33)
+                    if n_multi != 3 || out[0] != 2 || out[1] != 3 || out[2] != 4 { return 37 }
+
+                    // Stage 2 prefilter
+                    let fb: [u8; 6] = ['m', 'm', 'x', 'm', 'x', 'm']
+                    let ws: [u64; 6] = [1u64, 1u64, 1u64, 1u64, 0x11u64, 1u64]
+                    let n_s2 = sb_live.mw.SwitchbladeSearch.sb_prefilter_stage2_soa(nm, fb, ws, mut out, 0x15, 'm')
+                    if n_s2 != 2 || out[0] != 1 || out[1] != 4 { return 38 }
+
+                    // 3b. Full 8-wide AVX2 + scalar-tail parity across lengths 8, 9, 15, 16, 31, 32, 33, 65
+                    let test_lens: [u64; 8] = [8, 9, 15, 16, 31, 32, 33, 65]
+                    for n_len in test_lens {
+                        let a_nm: Vec<u64> = []
+                        let a_nb: Vec<u64> = []
+                        let a_pm: Vec<u64> = []
+                        let a_pb: Vec<u64> = []
+                        let a_fb: Vec<u8> = []
+                        let a_ws: Vec<u64> = []
+                        let s: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (n_len * 0x1000_0001u64)
+                        for idx in 0..n_len {
+                            s = s ^ (s << 13)
+                            s = s ^ (s >> 7)
+                            s = s ^ (s << 17)
+                            let is_app = (idx % 11) == 0
+                            let m_nm: u64 = if (idx % 3) == 0 { 0x15u64 | (s & 0xFFu64) } else { s & 0x14u64 }
+                            if is_app { m_nm = m_nm | APP_BIT }
+                            let m_nb: u64 = if (idx % 2) == 0 { 0x33u64 | ((s >> 8) & 0xFFu64) } else { 0x11u64 }
+                            let m_pm: u64 = if (idx % 5) == 0 || (idx % 3) == 0 { 0x15u64 | ((s >> 16) & 0xFFu64) } else { 0x05u64 }
+                            let m_pb: u64 = if (idx % 4) == 0 || (idx % 5) == 0 { 0x33u64 } else { 0x02u64 }
+                            let f_b: u8 = if (idx % 4) == 0 { 'm' } else { 'x' }
+                            let w_s: u64 = if (idx % 7) == 0 { 0x11u64 } else { 1u64 }
+                            a_nm.push(m_nm)
+                            a_nb.push(m_nb)
+                            a_pm.push(m_pm)
+                            a_pb.push(m_pb)
+                            a_fb.push(f_b)
+                            a_ws.push(w_s)
+                        }
+                        let a_out: Vec<u32> = Vec.filled(n_len, 0u32)
+
+                        // (a) sb_prefilter_name_soa
+                        let got_n = sb_live.mw.SwitchbladeSearch.sb_prefilter_name_soa(a_nm, a_nb, mut a_out, 0x15, 0x33)
+                        let exp_name: Vec<u32> = []
+                        for idx in 0..n_len {
+                            if (a_nm[idx] & (0x15u64 | APP_BIT)) == 0x15u64 && (a_nb[idx] & 0x33u64) == 0x33u64 {
+                                exp_name.push(idx.to_u32())
+                            }
+                        }
+                        if got_n != exp_name.len() { return 70 }
+                        for k in 0..got_n { if a_out[k] != exp_name[k] { return 71 } }
+
+                        // (b) sb_prefilter_soa (allow_path = 0)
+                        let got_p0 = sb_live.mw.SwitchbladeSearch.sb_prefilter_soa(a_nm, a_nb, a_pm, a_pb, mut a_out, 0x15, 0x33, 0)
+                        if got_p0 != exp_name.len() { return 72 }
+                        for k in 0..got_p0 { if a_out[k] != exp_name[k] { return 73 } }
+
+                        // (c) sb_prefilter_soa (allow_path = 1)
+                        let got_p1 = sb_live.mw.SwitchbladeSearch.sb_prefilter_soa(a_nm, a_nb, a_pm, a_pb, mut a_out, 0x15, 0x33, 1)
+                        let exp_p1: Vec<u32> = []
+                        for idx in 0..n_len {
+                            if (a_nm[idx] & APP_BIT) != 0 { continue }
+                            let nok = (a_nm[idx] & 0x15u64) == 0x15u64 && (a_nb[idx] & 0x33u64) == 0x33u64
+                            let pok = (a_pm[idx] & 0x15u64) == 0x15u64 && (a_pb[idx] & 0x33u64) == 0x33u64
+                            if nok || pok {
+                                let t = idx.to_u32()
+                                if !nok { t = t | HIT_PATH_TAG }
+                                else if pok { t = t | HIT_BOTH_TAG }
+                                exp_p1.push(t)
+                            }
+                        }
+                        if got_p1 != exp_p1.len() { return 74 }
+                        for k in 0..got_p1 { if a_out[k] != exp_p1[k] { return 75 } }
+
+                        // (d) sb_prefilter_multi_soa
+                        let got_m = sb_live.mw.SwitchbladeSearch.sb_prefilter_multi_soa(a_nm, a_pm, a_pb, mut a_out, 0x15, 0x15, 0x33)
+                        let exp_m: Vec<u32> = []
+                        for idx in 0..n_len {
+                            if (a_nm[idx] & APP_BIT) != 0 { continue }
+                            if (a_pm[idx] & 0x15u64) != 0x15u64 { continue }
+                            if (a_nm[idx] & 0x15u64) == 0x15u64 || (a_pb[idx] & 0x33u64) == 0x33u64 {
+                                exp_m.push(idx.to_u32())
+                            }
+                        }
+                        if got_m != exp_m.len() { return 76 }
+                        for k in 0..got_m { if a_out[k] != exp_m[k] { return 77 } }
+
+                        // (e) sb_prefilter_stage2_soa
+                        let got_s2 = sb_live.mw.SwitchbladeSearch.sb_prefilter_stage2_soa(a_nm, a_fb, a_ws, mut a_out, 0x15, 'm')
+                        let exp_s2: Vec<u32> = []
+                        for idx in 0..n_len {
+                            if (a_nm[idx] & (0x15u64 | APP_BIT)) == 0x15u64 {
+                                if a_fb[idx] == 'm' || (a_ws[idx] & ~1u64) != 0 {
+                                    exp_s2.push(idx.to_u32())
+                                }
+                            }
+                        }
+                        if got_s2 != exp_s2.len() { return 78 }
+                        for k in 0..got_s2 { if a_out[k] != exp_s2[k] { return 79 } }
+                    }
+
+                    // 4. `sb_compute_word_starts` bit-exact parity across delimiters, camelCase, digits, >4 caps, >24 chars, >64 bytes
+                    let samples: [str; 8] = [
+                        "",
+                        "///---___",
+                        "SwitchbladeSearch.blood",
+                        "aBcDeFgHiJ",
+                        "base62Hash9AbCd",
+                        "aVeryLongCamelCaseTokenExceedingTwentyFourBytes",
+                        "src/search/Fast_Index(v2):main.blood",
+                        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_past64_ignored",
+                    ]
+                    for s in samples {
+                        if sb_live.mw.SwitchbladeSearch.sb_compute_word_starts(s) != ref_word_starts(s) {
+                            return 40
+                        }
+                    }
+
+                    // 5. `sb_score_exact_prefix_sub` Exact, PrefixWord, WholeWord, Substring, None parity
+                    // Note: `_pad` omitted cleanly thanks to bindgen's generated `= [0u8; 7]` default!
+                    let rec = sb_live.mw.MatchReceipt { class: .None, lexical_cb: 0, hl_mask64: 0 }
+                    let ws_m = sb_live.mw.SwitchbladeSearch.sb_compute_word_starts("main.blood")
+                    let c_exact = sb_live.mw.SwitchbladeSearch.sb_score_exact_prefix_sub("main.blood", "main.blood", "main.blood", ws_m, mut rec)
+                    if !(c_exact is .Exact) || !(rec.class is .Exact) || rec.lexical_cb != 3870 || rec.hl_mask64 != 0x3FF { return 50 }
+
+                    let c_pw = sb_live.mw.SwitchbladeSearch.sb_score_exact_prefix_sub("main.blood", "main.blood", "main", ws_m, mut rec)
+                    if !(c_pw is .PrefixWord) || rec.lexical_cb != 1430 || rec.hl_mask64 != 0xF { return 51 }
+
+                    let ws_ww = sb_live.mw.SwitchbladeSearch.sb_compute_word_starts("xmain_main.blood")
+                    let c_ww = sb_live.mw.SwitchbladeSearch.sb_score_exact_prefix_sub("xmain_main.blood", "xmain_main.blood", "main", ws_ww, mut rec)
+                    if !(c_ww is .WholeWord) || rec.lexical_cb != 1342 || rec.hl_mask64 != (0xFu64 << 6) { return 52 }
+
+                    let c_none = sb_live.mw.SwitchbladeSearch.sb_score_exact_prefix_sub("main.blood", "main.blood", "zzzz", ws_m, mut rec)
+                    if !(c_none is .None) || rec.lexical_cb != 0 || rec.hl_mask64 != 0 { return 53 }
+
+                    // 6. Structured concurrency (`scope` + `fork`) verifying `shareable extern service`
+                    let ok1 = false
+                    let ok2 = false
+                    scope {
+                        let t1 = fork {
+                            let o1: [u32; 4] = [0u32; 4]
+                            sb_live.mw.SwitchbladeSearch.sb_prefilter_name_soa(nm, nb, mut o1, 0x15, 0x33) == 2
+                        }
+                        let t2 = fork {
+                            sb_live.mw.SwitchbladeSearch.sb_compute_word_starts("SwitchbladeSearch") == ref_word_starts("SwitchbladeSearch")
+                        }
+                        ok1 = t1.join_ok()
+                        ok2 = t2.join_ok()
+                    }
+                    if !ok1 || !ok2 { return 60 }
+
+                    std.sys.Stdio.write_out("SWITCHBLADE_BINDGEN_LIVE_OK\n") catch {
+                        std.sys.IoError { .. } => {}
+                    }
+                    0
+                }
+            }
+            """
+        std.sys.write_text(std.path.join(src_dir, "main.blood"), main_blood)?
+
+        let bin_path = std.path.join(root, "sb_live_bin")
+        let bcmd = std.sys.command("blood")
+        bcmd.cwd = root.clone()
+        bcmd.args = ["build", "sb_live.main", "-o", bin_path.clone()]
+        let bout = std.sys.Process.run(bcmd) catch {
+            std.sys.Nonzero { output, .. } => {
+                std.sys.Stdio.eprintln("blood build failed:\n${output.stdout}\n${output.stderr}")
+                assert false
+                return
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("blood build io error: $kind")
+                assert false
+                return
+            }
+        }
+        let _ = bout
+
+        let rcmd = std.sys.command(bin_path)
+        let rout = std.sys.Process.run(rcmd) catch {
+            std.sys.Nonzero { output, .. } => {
+                std.sys.Stdio.eprintln("sb_live_bin failed:\n${output.stdout}\n${output.stderr}")
+                assert false
+                return
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("sb_live_bin io error: $kind")
+                assert false
+                return
+            }
+        }
+        assert rout.stdout.contains("SWITCHBLADE_BINDGEN_LIVE_OK")
+    }
+}
+
+test "odd-slot SysV64 r9 fat-handle regression passes Lean 4 certify, ELF objcheck, and live Blood binary" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx2, +bmi2);
+
+            enum MatchClass: u8 {
+              Exact = 0,
+              Prefix = 1,
+              None = 2,
+            }
+
+            layout MatchReceipt {
+              class: MatchClass,
+              _pad: [u8; 7],
+              lexical_cb: i64,
+              hl_mask64: u64,
+            }
+
+            export proc odd_slot_r9_match(
+              a: slice<u8>,
+              b: slice<u8>,
+              extra: u64,
+              split_slice: slice<u8>,
+              out: mut ptr<MatchReceipt>,
+            ) -> u64 {
+              lease acc: u64 = extra;
+              for i in 0..a.len {
+                acc += u64(a[i]);
+              }
+              for j in 0..b.len {
+                acc += u64(b[j]);
+              }
+              lease split_sum: u64 = 0;
+              for k in 0..split_slice.len {
+                split_sum += u64(split_slice[k]);
+              }
+              out.class = MatchClass.Exact;
+              out.lexical_cb = i64(split_sum);
+              out.hl_mask64 = split_slice.len;
+              return acc + split_sum;
+            }
+            """
+
+        // 1. Verify IR ABI placement: split_slice takes (r9=Reg(5), StackArg(0)) and out takes StackArg(8)
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let pr = comp.ir.procs[0]
+        assert pr.abi_params[3].loc is .Reg(5)
+        assert pr.abi_params[3].aux_loc == .Some(.StackArg(0))
+        assert pr.abi_params[4].loc is .StackArg(8)
+
+        let vrep = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        assert vrep.assumptions.is_empty()
+        assert vrep.total_checks > 0 && vrep.elided_checks == vrep.total_checks
+
+        // 2. Certify with real Lean 4 mallow-cert AND ELF objcheck
+        let cg = mallow.verify.analyze_callgraph(comp.ir, 0)
+        let xm = lower_to_x86(comp.ir, cg)?
+        let cert_res = certify_with_lean(comp.ir, xm)
+        assert cert_res.is_ok()
+        let .Ok(crep) = cert_res else {
+            assert false
+            return
+        }
+        assert crep.lean_stdout.contains("CERTIFIED OK: odd_slot_r9_match")
+        assert crep.cert_text.contains("CALLER_ARG 8 16 u64")
+        assert crep.cert_text.contains("CALLER_ARG 16 17 ptr:")
+
+        let obj_res = mallow.verify.verify_x86_object(comp.ir, xm)
+        assert obj_res.is_ok()
+
+        // 3. Compile & execute a real Blood binary via bindgen --blood (would SIGSEGV before P0 fix!)
+        let gas = emit_gas(xm)
+        let bind_opts = BloodBindgenOpts {
+            namespace_name: "r9_live.mw"
+            service_name: "OddSlotSvc"
+            lib_name: "odd_slot_r9"
+            lib_dir: "vendor/lib"
+        }
+        let bindings = emit_blood_bindings(comp.ir, bind_opts)
+        let manifest_snip = emit_blood_manifest_snippet(comp.ir, bind_opts)
+
+        let tmp_dir = std.r#test.TempDir.with_prefix("mallow_r9_abi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let root = tmp_dir.path()
+        let src_dir = std.path.join(root, "src")
+        let lib_dir = std.path.join(root, "vendor/lib")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(lib_dir)?
+
+        let s_path = std.path.join(root, "r9.s")
+        let o_path = std.path.join(root, "r9.o")
+        let a_path = std.path.join(lib_dir, "libodd_slot_r9.a")
+        std.sys.write_text(s_path, gas)?
+
+        let as_cmd = std.sys.command("as")
+        as_cmd.args = ["--64", "-o", o_path.clone(), s_path]
+        let _ = std.sys.Process.run(as_cmd)?
+
+        let ar_cmd = std.sys.command("ar")
+        ar_cmd.args = ["rcs", a_path, o_path]
+        let _ = std.sys.Process.run(ar_cmd)?
+
+        let pkg_blood = "Package {\n    name: \"r9_live\"\n    entry: \"r9_live.main\"\n    $manifest_snip}\n"
+        std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)?
+        std.sys.write_text(std.path.join(src_dir, "mw.blood"), bindings)?
+
+        let main_blood = """
+            namespace r9_live
+
+            pub fn main() -> u8 {
+                provide { std.sys.Host, r9_live.mw.OddSlotSvc } {
+                    let rec = r9_live.mw.MatchReceipt { class: .None, _pad: [0u8; 7], lexical_cb: 0, hl_mask64: 0 }
+                    // "AB" (65+66=131), "CD" (67+68=135), extra=1000, split="xyz" (120+121+122=363)
+                    let total = r9_live.mw.OddSlotSvc.odd_slot_r9_match("AB", "CD", 1000u64, "xyz", mut rec)
+                    if total != (1000 + 131 + 135 + 363) { return 10 }
+                    if !(rec.class is .Exact) { return 11 }
+                    if rec.lexical_cb != 363 { return 12 }
+                    if rec.hl_mask64 != 3 { return 13 }
+
+                    // Also test empty split_slice `""` at odd slot r9
+                    let empty_u8: Vec<u8> = []
+                    let total2 = r9_live.mw.OddSlotSvc.odd_slot_r9_match("A", "B", 7u64, empty_u8, mut rec)
+                    if total2 != (7 + 65 + 66) { return 20 }
+                    if rec.lexical_cb != 0 || rec.hl_mask64 != 0 { return 21 }
+
+                    std.sys.Stdio.write_out("ODD_SLOT_R9_ABI_OK\n") catch {
+                        std.sys.IoError { .. } => {}
+                    }
+                    0
+                }
+            }
+            """
+        std.sys.write_text(std.path.join(src_dir, "main.blood"), main_blood)?
+
+        let bin_path = std.path.join(root, "r9_live_bin")
+        let bcmd = std.sys.command("blood")
+        bcmd.cwd = root.clone()
+        bcmd.args = ["build", "r9_live.main", "-o", bin_path.clone()]
+        let _ = std.sys.Process.run(bcmd)?
+
+        let rcmd = std.sys.command(bin_path)
+        let rout = std.sys.Process.run(rcmd)?
+        assert rout.stdout.contains("ODD_SLOT_R9_ABI_OK")
+    }
+}

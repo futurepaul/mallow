@@ -1,0 +1,1756 @@
+namespace mallow.verify
+
+pub fn elf_tool(program: str, move args: Vec<str>) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    let output = std.sys.Process.run(cmd)?
+    assert output.stderr.is_empty()
+    output.stdout
+}
+
+pub fn inspect_object(path: str, bytes: Vec<u8>) -> (str, str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.write(path, bytes)?
+    let report = elf_tool("readelf", ["-aW", path.clone()])?
+    assert report.contains("ELF64") && report.contains("REL (Relocatable file)")
+    assert report.contains(".note.GNU-stack") && report.contains(".rela.text")
+    let symbols = elf_tool("readelf", ["-sW", path.clone()])?
+    let disasm = elf_tool("objdump", ["-d", "-M", "intel", "-r", "-z", path.clone()])?
+    assert !disasm.contains("(bad)") && !disasm.contains(".byte ")
+    (symbols, disasm)
+}
+
+// Share the exact roots with the Lean corpus gate, including transitive imports.
+@timeout(ms: 60000)
+test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objcheck" {
+    provide { std.sys.Host, MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_elf_corpus_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "direct.o")
+        let seen: Set<str> = Set.new()
+        let procs: u64 = 0
+        let insns: u64 = 0
+        let ghosts: u64 = 0
+        for row in x86_corpus() {
+            let rep = check_workspace_paths([row.0.clone()], WorkspaceOptions {
+                target_override: .Some(.X86_64)
+                certify: .None
+            })
+            assert rep.diags.is_empty()
+            let count: u64 = 0
+            let modules: u64 = 0
+            for m in rep.modules {
+                if !seen.insert(m.path.clone()) { continue }
+                let xm = mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id))?
+                xm.procs = xm.procs.filter { pr => pr.body is .Safe(_) }
+                if xm.procs.is_empty() { continue }
+                modules += 1
+                let expected: u64 = 0
+                for pr in xm.procs {
+                    let .Safe(body) = pr.body else { assert false; return }
+                    insns += body.len()
+                    for ins in body {
+                        if ins is .IoSubmit { .. } | .IoReclaim { .. } { ghosts += 1 }
+                        else { expected += 1 }
+                    }
+                }
+                let bytes = mallow.emit.deterministic_object(xm)?
+                let (symbols, dump) = inspect_object(path, bytes)?
+                let audit = audit_elf_outputs_inner(m.ir, xm, symbols, dump, bytes.len(), [])?
+                assert audit.verified_insns.to_u64() == expected
+                mallow.emit.compare_gas(tmp.path(), xm, expected)?
+                count += audit.verified_procs.to_u64()
+            }
+            if row.0.ends_with("switchblade_fast_search.mlw") { assert count == 6 }
+            if row.0.ends_with("mw_trusted_accel.mlw") { assert count == 3 }
+            if row.0.ends_with("assemblium") { assert modules == 15 && count == 210 }
+            if row.0.ends_with("web_kv_server") { assert count == 29 }
+            if row.0.ends_with("raytracer.mlw") { assert count == 24 }
+            procs += count
+        }
+        assert ghosts == 34
+        assert procs == 306
+        assert insns == 40627
+    }
+}
+
+namespace mallow.emit
+
+pub fn deterministic_object(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
+    let bytes = emit_x86_elf64(xm)?
+    assert bytes == emit_x86_elf64(xm)?
+    bytes
+}
+
+priv fn elf_fixture() -> X86Module fails { X86LowerError } {
+    let comp = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+    assert comp.diags.is_empty()
+    lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0))?
+}
+
+test "ELF64 PC boundaries include ghost instructions and both rel32 directions" {
+    let xm = elf_fixture()?
+    xm.procs[0].body = .Safe([
+        .Jmp { target_pc: 3 }, .Nop, .IoSubmit { reg: .Rdi }, .IoReclaim { reg: .Rdi },
+        .Jcc { cond: .Ne, target_pc: 0 }, .Ret,
+    ])
+    let p = encode_x86_proc_bytes(xm.procs[0])?
+    assert p.offsets == [0, 5, 6, 6, 6, 12, 13]
+    assert p.bytes == [0xe9, 1, 0, 0, 0, 0x90, 0x0f, 0x85, 0xf4, 0xff, 0xff, 0xff, 0xc3]
+}
+
+// Clang's integrated assembler compiles just the C driver. GCC is used
+// strictly as a linker driver, with no assembler on the Mallow path.
+priv fn run_direct(src: str, harness: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, X86LowerError, ElfEmitError } {
+    let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert comp.diags.is_empty()
+    assert mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+    let xm = lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0))?
+    link_and_run(xm, harness)?
+}
+
+priv fn link_and_run(xm: X86Module, harness: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, ElfEmitError } {
+    let tmp = std.r#test.TempDir.with_prefix("mw_elf_live_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    std.sys.Fs.write("$dir/direct.o", deterministic_object(xm)?)?
+    std.sys.write_text("$dir/main.c", "#include <stdint.h>\n$harness")?
+    let compile = std.sys.command("clang")
+    compile.args = ["-fintegrated-as", "-c", "$dir/main.c", "-o", "$dir/main.o"]
+    let _ = std.sys.Process.run(compile)?
+    let link = std.sys.command("gcc")
+    link.args = ["$dir/main.o", "$dir/direct.o", "-o", "$dir/live"]
+    let _ = std.sys.Process.run(link)?
+    let _ = std.sys.Process.run(std.sys.command("$dir/live"))?
+}
+
+test "ELF64 native Switchblade AVX2 prefilter, scalar tail and rodata" {
+    provide { std.sys.Host } {
+        run_direct(std.sys.Fs.read_text("../tests/corpus/switchblade_fast_search.mlw")?, """
+            extern uint64_t sb_compute_word_starts(const char *, uint64_t);
+            extern uint64_t sb_prefilter_name_soa(uint64_t *, uint64_t, uint64_t *, uint64_t,
+                                                  uint32_t *, uint64_t, uint64_t, uint64_t);
+            int main(void) {
+                uint64_t names[] = {1,2,3,4,5,6,7,8,9};
+                uint64_t pairs[] = {2,2,2,2,0,0,2,2,2};
+                uint32_t out[9] = {0};
+                if (sb_prefilter_name_soa(names,9,pairs,9,out,9,1,2) != 4) return 1;
+                if (out[0] || out[1] != 2 || out[2] != 6 || out[3] != 8) return 2;
+                return sb_compute_word_starts("abCd ef", 7) != 37;
+            }
+            """)?
+    }
+}
+
+test "ELF64 native Trusted Accelerator DBM, Farkas and LRAT" {
+    provide { std.sys.Host } {
+        run_direct(std.sys.Fs.read_text("../tests/corpus/mw_trusted_accel.mlw")?, """
+            extern int64_t mw_dbm_find_edge(uint32_t *, uint64_t, uint32_t *, uint64_t, uint32_t, uint32_t);
+            extern uint64_t mw_farkas_check(int64_t *, uint64_t, int64_t *, uint64_t, int64_t *, uint64_t,
+                                            uint64_t, uint64_t);
+            extern uint64_t mw_lrat_check_step(uint32_t *, uint64_t, uint32_t *, uint64_t, int32_t *,
+                                              uint64_t, uint32_t *, uint64_t, int8_t *, uint64_t);
+            int main(void) {
+                uint32_t lhs[] = {1,2,2,4}, rhs[] = {3,1,5,2};
+                if (mw_dbm_find_edge(lhs,4,rhs,4,2,5) != 2) return 1;
+                if (mw_dbm_find_edge(lhs,4,rhs,4,2,4) != -1) return 2;
+                int64_t a[] = {2,-1}, b[] = {1,-1}, lam[] = {1,2};
+                if (mw_farkas_check(a,2,b,2,lam,2,2,1) != 1) return 3;
+                lam[1] = -2;
+                if (mw_farkas_check(a,2,b,2,lam,2,2,1)) return 4;
+                uint32_t offsets[] = {0,1}, lens[] = {1,1}, hints[] = {0,1};
+                int32_t lits[] = {1,-1};
+                int8_t assign[] = {0,0};
+                if (mw_lrat_check_step(offsets,2,lens,2,lits,2,hints,2,assign,2) != 1) return 5;
+                return assign[1] != 1;
+            }
+            """)?
+    }
+}
+
+test "ELF64 native wide internal call, rodata and signed division" {
+    provide { std.sys.Host } {
+        run_direct("""
+            target x86_64;
+            rodata bias: [i64; 2] = [4, 17];
+            proc quotient(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,x:i64)->i64 {
+                return (x + a + bias[1]) / 3;
+            }
+            export proc wide(x:i64)->i64 { return quotient(2,3,4,5,6,7,x) + 1; }
+            """, """
+            extern int64_t wide(int64_t);
+            int main(void) {
+                if (wide(-33) != -3) return 1;
+                if (wide(33) != 18) return 2;
+                return wide(0x100000003LL) != (0x100000003LL + 19) / 3 + 1;
+            }
+            """)?
+    }
+}
+
+priv fn edge_addr(base: mallow.isa.MachReg, index: Option<mallow.isa.MachReg>, scale: u8,
+    disp: i64) -> mallow.isa.MachAddress {
+    mallow.isa.MachAddress { base: .Some(base), index, scale, disp, global_rid: .None }
+}
+
+priv fn edge_mem(w: mallow.isa.MachWidth) -> mallow.isa.MachMem {
+    mallow.isa.MachMem { addr: edge_addr(.R13, .Some(.R12), 8, -129), width: w }
+}
+
+priv fn rip_mem(w: mallow.isa.MachWidth, disp: i64) -> mallow.isa.MachMem {
+    mallow.isa.MachMem { width: w, addr: mallow.isa.MachAddress {
+        base: .None, index: .None, scale: 1, disp, global_rid: .Some(17)
+    } }
+}
+
+test "ELF64 native RIP-relative store with trailing immediate and external tail call" {
+    provide { std.sys.Host } {
+        let xm = elf_fixture()?
+        xm.globals.push(X86Global {
+            rid: 17, name: "slots", size: 32, align: 32, is_mut: true, is_export: true, bytes: []
+        })
+        xm.procs[0].callee_symbols = ["observe"]
+        xm.procs[0].body = .Safe([
+            .StoreImm { w: .W64, mem: rip_mem(.W64, 16), imm: -23 },
+            .LoadMem { w: .W64, dst: .Rdi, mem: rip_mem(.W64, 16) },
+            .CallSafe { callee: 0, io: false, args: [.Scalar], tail_call: true },
+        ])
+        link_and_run(xm, """
+            extern int64_t slots[4], f(void);
+            int64_t observe(int64_t x) { return x + 9; }
+            int main(void) {
+                if ((uintptr_t)slots % 32 || slots[2] != 0) return 1;
+                if (f() != -14) return 2;
+                return slots[0] || slots[1] || slots[2] != -23 || slots[3];
+            }
+            """)?
+    }
+}
+
+priv fn scalar_cases() -> Vec<mallow.isa.MachInsn> {
+    let body: Vec<mallow.isa.MachInsn> = [
+        .Nop, .Jmp { target_pc: 3 }, .Trap,
+        .Fence { op: .Lfence }, .Fence { op: .Sfence }, .Fence { op: .Mfence },
+        .MovImm { w: .W64, dst: .R12, imm: std.i64.MIN },
+        .MovImm { w: .W64, dst: .R13, imm: std.i64.MAX },
+        .MovImm { w: .W64, dst: .R8, imm: -2147483648 },
+        .MovImm { w: .W32, dst: .R9, imm: 4294967295 },
+        .MovImm { w: .W16, dst: .R10, imm: 65535 },
+        .MovImm { w: .W8, dst: .Rdi, imm: 255 },
+        .MovzxReg { dst_w: .W16, src_w: .W8, dst: .Rbx, src: .Rbp },
+        .MovsxReg { dst_w: .W32, src_w: .W8, dst: .Rcx, src: .Rsp },
+        .MovsxReg { dst_w: .W64, src_w: .W32, dst: .R14, src: .R15 },
+        .MovzxMem { dst_w: .W64, dst: .R15, mem: edge_mem(.W16) },
+        .MovsxMem { dst_w: .W64, dst: .R8, mem: edge_mem(.W32) },
+        .Lea { w: .W64, dst: .Rdi, mem: rip_mem(.W64, 12) },
+        .UnaryNot { dst: .R10 }, .Bswap { w: .W64, dst: .R11 },
+        .Shlx { w: .W32, dst: .R8, src: .R12, count: .R15 },
+        .Shrx { w: .W64, dst: .R9, src: .R13, count: .R10 },
+        .Sarx { w: .W64, dst: .R11, src: .R14, count: .Rdx },
+        .ImulReg { w: .W32, dst: .Rcx, src: .R13 },
+        .ImulImm { w: .W64, dst: .Rdi, src: .R14, imm: -2147483648 },
+        .Cqo { w: .W32 }, .Cqo { w: .W64 },
+        .DivU { w: .W64, divisor: .Rsi }, .DivS { w: .W32, divisor: .R15 },
+        .Mul { w: .W64, src: .R8 },
+        .StackStore { reg: .R12, disp: 0, is_push: true },
+        .StackStore { reg: .R13, disp: 128, is_push: false },
+        .StackLoad { reg: .R14, disp: 0, is_pop: false },
+        .StackLoad { reg: .R15, disp: 0, is_pop: true },
+        .CallerStackLoad { w: .W64, dst: .R12, caller_off: 120 },
+        .CallerStackLoad { w: .W32, dst: .Rax, caller_off: 0 },
+        .AdjRsp { delta: -32 }, .AdjRsp { delta: 32 },
+        .CallSafe { callee: 0, io: false, args: [], tail_call: false },
+        .CallSafe { callee: 0, io: false, args: [], tail_call: true },
+        .IoSubmit { reg: .Rax }, .IoReclaim { reg: .Rax },
+    ]
+    let widths: Vec<mallow.isa.MachWidth> = [.W8, .W16, .W32, .W64]
+    let ops: Vec<mallow.isa.MachAluOp> = [.Add, .Or, .And, .Sub, .Xor, .Shl, .Shr, .Sar]
+    let bits: Vec<mallow.isa.MachScalarOp> = [.Crc32, .Popcnt, .Tzcnt, .Lzcnt, .Bsf, .Bsr]
+    for w in widths {
+        let mem = edge_mem(w)
+        body.push(.MovReg { w, dst: .Rsi, src: .Rdi })
+        body.push(.Xchg { w, lhs: .R8, rhs: .R9 })
+        body.push(.LoadMem { w, dst: .Rdi, mem })
+        body.push(.StoreReg { w, mem, src: .Rbp })
+        body.push(.StoreImm { w, mem: rip_mem(w, 0), imm: -1 })
+        body.push(.Neg { w, dst: .Rsi })
+        body.push(.CmpReg { w, lhs: .Rbx, rhs: .Rdx })
+        body.push(.CmpImm { w, lhs: .R15, imm: -128 })
+        body.push(.TestReg { w, lhs: .R14, rhs: .R15 })
+        body.push(.StackArrLoad { w, dst: .R10, base_disp: -128, index: .R12, scale: w.bytes().to_u8() })
+        body.push(.StackArrStore { w, base_disp: 127, index: .Rdx, scale: w.bytes().to_u8(), src: .Rsi })
+        for flag in [true, false] {
+            body.push(.CmpMem { lhs: .R11, mem, reverse: flag })
+            body.push(.IncDec { is_inc: flag, w, dst: .Rdi })
+            body.push(.RotateCL { right: flag, w, dst: .R8 })
+        }
+        for op in ops {
+            let shift = op is .Shl | .Shr | .Sar
+            body.push(.AluReg { op, w, dst: .R14, src: if shift { .Rcx } else { .R10 } })
+            body.push(.AluImm { op, w, dst: .Rbx, imm: if shift { 7 } else { -1 } })
+            if !shift { body.push(.AluMem { op, dst: .Rsi, mem }) }
+        }
+        for op in bits {
+            if op != .Crc32 && w is .W8 | .W16 { continue }
+            body.push(.ScalarReg { op, w, dst: .R10, src: .Rdi })
+            body.push(.ScalarMem { op, dst: .R11, mem })
+        }
+    }
+    let conds: Vec<mallow.isa.MachCond> = [.Sign, .NotSign, .Eq, .Ne, .LtU, .GeU, .GtU, .LeU, .LtS, .GeS, .GtS, .LeS]
+    for cond in conds {
+        body.push(.Jcc { cond, target_pc: 0 })
+        body.push(.CmovReg { cond, w: .W64, dst: .R9, src: .R8 })
+    }
+    let bases: Vec<mallow.isa.MachReg> = [.Rsp, .Rbp, .R12, .R13]
+    let disps: Vec<i64> = [-2147483648, -129, -128, 0, 127, 128, 2147483647]
+    for base in bases {
+        for disp in disps {
+            let mem = mallow.isa.MachMem { width: .W64, addr: edge_addr(base, .None, 1, disp) }
+            body.push(.LoadMem { w: .W64, dst: .R10, mem })
+        }
+    }
+    body
+}
+
+priv fn vec_cases(mut body: Vec<mallow.isa.MachInsn>) {
+    let loads: Vec<(mallow.isa.MachVecLoadOp, u8)> = [
+        (.Vmovdqa, 16), (.Vmovdqu, 16), (.Vmovd, 4), (.Vmovq, 8), (.Vpmovzxbd, 4), (.Vpmovzxbw, 8),
+        (.Vpbroadcastb, 1), (.Vpbroadcastw, 2), (.Vpbroadcastd, 4), (.Vpbroadcastq, 8), (.Movd, 4), (.Movq, 8),
+    ]
+    let stores: Vec<(mallow.isa.MachVecStoreOp, u8)> = [
+        (.Vmovdqa, 16), (.Vmovdqu, 16), (.Vmovd, 4), (.Vmovq, 8), (.Movd, 4), (.Movq, 8),
+    ]
+    let inputs: Vec<mallow.isa.MachGprToVecOp> = [.Vmovd, .Vmovq, .Movd, .Movq]
+    let outputs: Vec<mallow.isa.MachVecToGprOp> = [.Vmovd, .Vmovq, .Movd, .Movq, .Vpmovmskb, .Vmovmskpd, .Vmovmskps]
+    let rr: Vec<mallow.isa.MachVecRROp> = [.Vmovdqa, .Vmovdqu, .Vmovq, .Vpbroadcastb, .Vpbroadcastw,
+        .Vpbroadcastd, .Vpbroadcastq, .Vpmovzxbd, .Vpmovzxbw, .Vptest, .Vpabsw]
+    let rrr: Vec<mallow.isa.MachVecRRROp> = [
+        .Vpand, .Vpandn, .Vpor, .Vpxor, .Vpcmpeqb, .Vpcmpeqw, .Vpcmpeqd, .Vpcmpeqq,
+        .Vpaddb, .Vpaddw, .Vpaddd, .Vpaddq, .Vpsubb, .Vpsubw, .Vpsubd, .Vpsubq,
+        .Vpmulld, .Vpmaddubsw, .Vpmaddwd, .Vpsadbw, .Vpshufb, .Vpunpcklbw, .Vpunpckhbw,
+        .Vpslld, .Vpsrld, .Vpsrad, .Vpminub, .Vpmaxub, .Vpminsd, .Vpmaxsd, .Vpminsw, .Vpmaxsw, .Vpcmpgtw,
+    ]
+    let rri: Vec<mallow.isa.MachVecRRIOp> = [.Vpshufd, .Vpslld, .Vpsrld, .Vpsrad, .Vpsllw, .Vpsrlw, .Vpsraw]
+    let alu: Vec<mallow.isa.MachVecMemAluOp> = [
+        .Vpaddb, .Vpaddw, .Vpaddd, .Vpsubb, .Vpsubw, .Vpsubd, .Vpand, .Vpor, .Vpxor,
+        .Vpmaddwd, .Vpmaddubsw, .Vpmaxsd, .Vpminsd, .Vpminsw, .Vpmaxsw, .Vpcmpgtw,
+    ]
+    let x = mallow.isa.MachVecOperand { reg: .V15, w: .W128 }
+    let addr = edge_addr(.R12, .Some(.R14), 4, 128)
+    for op in inputs {
+        body.push(.GprToVec { op, dst: x, src: .R9, w: if op is .Vmovq | .Movq { .W64 } else { .W32 } })
+    }
+    for long in [false, true] {
+        let width: mallow.isa.MachVecWidth = if long { .W256 } else { .W128 }
+        let dst = mallow.isa.MachVecOperand { reg: .V8, w: width }
+        let lhs = mallow.isa.MachVecOperand { reg: .V9, w: width }
+        let rhs = mallow.isa.MachVecOperand { reg: .V10, w: width }
+        for row in loads {
+            let op = row.0
+            if long && op is .Vmovd | .Vmovq | .Movd | .Movq { continue }
+            let grow = op is .Vmovdqa | .Vmovdqu | .Vpmovzxbd | .Vpmovzxbw
+            let bytes = if long && grow { row.1 * 2 } else { row.1 }
+            let mem = mallow.isa.MachVecMem { addr, bytes }
+            body.push(.VecLoad { op, aligned: op is .Vmovdqa, dst: mallow.isa.MachVecOperand { reg: .V11, w: width }, mem })
+        }
+        for row in stores {
+            let op = row.0
+            if long && !(op is .Vmovdqa | .Vmovdqu) { continue }
+            let mem = mallow.isa.MachVecMem { addr, bytes: if long { 32 } else { row.1 } }
+            body.push(.VecStore { op, aligned: op is .Vmovdqa, src: mallow.isa.MachVecOperand { reg: .V12, w: width }, mem })
+        }
+        for op in outputs {
+            if long && op is .Vmovd | .Vmovq | .Movd | .Movq { continue }
+            let out_w: mallow.isa.MachWidth = match op {
+                .Vmovq | .Movq => .W64
+                .Vmovd | .Movd => .W32
+                .Vpmovmskb => if long { .W32 } else { .W16 }
+                .Vmovmskpd | .Vmovmskps => .W8
+            }
+            body.push(.VecToGpr { op, dst: .R13, src: mallow.isa.MachVecOperand { reg: .V13, w: width },
+                w: if out_w is .W64 { .W64 } else { .W32 }, out_w })
+        }
+        for op in rr {
+            if long && op is .Vmovq { continue }
+            let src = if op is .Vmovdqa | .Vmovdqu | .Vptest | .Vpabsw { lhs } else { x }
+            body.push(.VecPure { op: .RR { op, dst, src } })
+        }
+        for op in rrr {
+            let count = op is .Vpslld | .Vpsrld | .Vpsrad
+            body.push(.VecPure { op: .RRR { op, dst, lhs, rhs: if count { x } else { rhs } } })
+        }
+        for op in rri { body.push(.VecPure { op: .RRI { op, dst, src: rhs, imm: 255 } }) }
+        if long { body.push(.VecPure { op: .RRI { op: .Vextracti128, dst: x, src: lhs, imm: 1 } }) }
+        let mem = mallow.isa.MachVecMem { addr, bytes: if long { 32 } else { 16 } }
+        for op in alu { body.push(.VecAluMem { op, dst, lhs, mem }) }
+        body.push(.VecPtestMem { lhs: mallow.isa.MachVecOperand { reg: .V14, w: width }, mem })
+    }
+    body.push(.VecPure { op: .Vzeroupper })
+    body.push(.Ret)
+}
+
+// Compare decoded operands, replacing byte addresses by instruction ordinals
+// to allow branch relaxation, immediate shortening and different VEX lengths.
+// Relocations compare by kind, target and addend on the owning instruction.
+priv fn decoded(path: str) -> Vec<str> needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let dump = mallow.verify.elf_tool("objdump", ["-drz", "-M", "intel", "--no-show-raw-insn", path.clone()])?
+    assert !dump.contains("(bad)") && !dump.contains(".byte ")
+    let pcs: Map<str, u64> = Map.new()
+    let lines: Vec<str> = []
+    let relocs: Map<u64, str> = Map.new()
+    for line in dump.lines() {
+        let fields = line.trim().split("\t")
+        if fields.len() != 2 { continue }
+        if fields[0].contains("R_X86_64_") {
+            relocs.insert(lines.len() - 1, "${fields[0].split(" ")[1]} ${fields[1]}")
+        } else {
+            assert fields[0].ends_with(":")
+            pcs.insert(fields[0].replace(":", ""), lines.len())
+            lines.push(fields[1].split("#")[0].trim())
+        }
+    }
+    let result: Vec<str> = []
+    for i in 0..lines.len() {
+        let words = lines[i].split(" ").filter { word => !word.is_empty() }
+        let asm = lines[i].clone()
+        if words[0].starts_with("j") || words[0] == "call" {
+            if relocs.contains(i) {
+                asm = words[0].clone()
+            } else {
+                let .Some(pc) = pcs.get_cloned(words[1]) else { assert false; return [] }
+                asm = "${words[0]} pc=$pc"
+            }
+        }
+        if relocs.get_cloned(i) is .Some(r) { asm.push(" $r") }
+        result.push(move asm)
+    }
+    result
+}
+
+pub fn compare_gas(dir: str, xm: X86Module, count: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    // Make GAS preserve symbolic references even to private definitions:
+    // otherwise it may fold calls or relocate against a section symbol.
+    let oracle = xm.clone()
+    for pr in mut oracle.procs { pr.is_export = true }
+    for g in mut oracle.globals { g.is_export = true }
+    // The legacy printer uses a nop for each ownership-only PC.
+    let gas = emit_gas(oracle).replace("nop # io_submit", "").replace("nop # io_reclaim", "")
+    std.sys.write_text("$dir/ref.s", gas)?
+    let _ = mallow.verify.elf_tool("as", ["--64", "-o", "$dir/ref.o", "$dir/ref.s"])?
+    let direct = decoded("$dir/direct.o")?
+    let reference = decoded("$dir/ref.o")?
+    assert direct.len() == count && reference.len() == count
+    for i in 0..count {
+        if direct[i] != reference[i] {
+            std.sys.Stdio.eprintln("instruction $i direct '${direct[i]}' GAS '${reference[i]}'")
+        }
+        assert direct[i] == reference[i]
+    }
+}
+
+test "ELF64 canonical VEX3 vpaddb ymm0, ymm0, [rsi + rcx + 32]" {
+    let xm = elf_fixture()?
+    let v = mallow.isa.MachVecOperand { reg: .V0, w: .W256 }
+    let mem = mallow.isa.MachVecMem { addr: edge_addr(.Rsi, .Some(.Rcx), 1, 32), bytes: 32 }
+    xm.procs[0].body = .Safe([.VecAluMem { op: .Vpaddb, dst: v, lhs: v, mem }])
+    let layout = encode_x86_proc_bytes(xm.procs[0])?
+    assert layout.bytes == [0xc4, 0xe1, 0x7d, 0xfc, 0x44, 0x0e, 0x20]
+}
+
+test "ELF64 all MachInsn forms and vector subops agree with GNU as after decoding" {
+    provide { std.sys.Host } {
+        let xm = elf_fixture()?
+        let body = scalar_cases()
+        vec_cases(mut body)
+        let count = body.len() - 2
+        xm.procs[0].body = .Safe(body)
+        xm.procs[0].pc_labels.insert(0, ".Lstart")
+        xm.procs[0].pc_labels.insert(3, ".Lforward")
+        xm.procs[0].callee_symbols = ["external"]
+        xm.procs[0].real_sp_depth = 24
+        xm.globals.push(X86Global {
+            rid: 17, name: "data_slot", size: 32, align: 32, is_mut: true, is_export: true, bytes: []
+        })
+        let tmp = std.r#test.TempDir.with_prefix("mw_elf_diff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bytes = deterministic_object(xm)?
+        let _ = mallow.verify.inspect_object("$dir/direct.o", bytes)?
+        compare_gas(dir, xm, count)?
+    }
+}
+
+test "ELF64 rejects unsafe bodies, invalid operands, unresolved symbols and overflows" {
+    let xm = elf_fixture()?
+    let bad: Vec<mallow.isa.MachInsn> = [
+        .Jmp { target_pc: 1 },
+        .Jcc { cond: .Eq, target_pc: std.u32.MAX },
+        .CallSafe { callee: 0, io: false, args: [], tail_call: false },
+        .AdjRsp { delta: std.i64.MIN },
+        .StackLoad { reg: .Rax, disp: 2147483648, is_pop: false },
+        .StackStore { reg: .Rcx, disp: -2147483649, is_push: false },
+        .CallerStackLoad { dst: .Rdi, w: .W64, caller_off: std.u32.MAX },
+        .CallerStackLoad { dst: .Rdi, w: .W16, caller_off: 0 },
+        .StackArrLoad { w: .W8, dst: .Rsi, base_disp: 0, index: .Rsp, scale: 1 },
+        .StackArrStore { w: .W32, src: .Rax, base_disp: 0, index: .R8, scale: 3 },
+        .MovImm { w: .W8, dst: .Rsi, imm: 256 },
+        .MovImm { w: .W16, dst: .Rsi, imm: -32769 },
+        .MovImm { w: .W32, dst: .Rsi, imm: 4294967296 },
+        .AluImm { op: .Add, w: .W64, dst: .Rsi, imm: 2147483648 },
+        .AluImm { op: .Shr, w: .W64, dst: .Rsi, imm: 256 },
+        .AluReg { op: .Shl, w: .W32, dst: .R8, src: .R9 },
+        .AluMem { op: .Sar, dst: .R8, mem: edge_mem(.W64) },
+        .ImulImm { w: .W64, dst: .R11, src: .R12, imm: -2147483649 },
+        .MovzxReg { dst_w: .W64, src_w: .W32, dst: .R8, src: .R9 },
+        .MovsxMem { dst_w: .W16, dst: .R10, mem: edge_mem(.W16) },
+        .StoreImm { w: .W64, mem: edge_mem(.W64), imm: 4294967295 },
+        .LoadMem { w: .W16, dst: .R11, mem: edge_mem(.W32) },
+        .VecLoad { op: .Vmovdqu, aligned: false, dst: mallow.isa.MachVecOperand { reg: .V15, w: .W256 },
+            mem: mallow.isa.MachVecMem { addr: edge_addr(.Rax, .None, 1, 0), bytes: 16 } },
+        .VecPure { op: .RRI { op: .Vextracti128, dst: mallow.isa.MachVecOperand { reg: .V0, w: .W256 },
+            src: mallow.isa.MachVecOperand { reg: .V1, w: .W256 }, imm: 0 } },
+    ]
+    for ins in bad {
+        xm.procs[0].body = .Safe([ins.clone()])
+        assert encode_x86_proc_bytes(xm.procs[0]).is_err()
+        assert emit_x86_elf64(xm).is_err()
+    }
+    for declared in [true, false] {
+        xm.procs[0].body = .Unsafe { declared, insns: [] }
+        assert emit_x86_elf64(xm).is_err()
+    }
+    let mem = rip_mem(.W64, 0)
+    xm.procs[0].body = .Safe([.Lea { w: .W64, dst: .Rax, mem }])
+    assert emit_x86_elf64(xm).is_err()
+    mem.addr.base = .Some(.Rax)
+    xm.procs[0].body = .Safe([.Lea { w: .W64, dst: .Rax, mem }])
+    assert encode_x86_proc_bytes(xm.procs[0]).is_err()
+    xm.procs[0].body = .Safe([.Ret])
+    xm.globals.push(X86Global {
+        rid: 17, name: "data_slot", size: 1, align: 3, is_mut: false, is_export: true, bytes: [4]
+    })
+    assert emit_x86_elf64(xm).is_err()
+    xm.globals[0].align = 1
+    xm.globals[0].size = 2
+    assert emit_x86_elf64(xm).is_err()
+    xm.globals[0].size = 1
+    xm.globals[0].name = "f"
+    assert emit_x86_elf64(xm).is_err()
+    xm.globals[0].name = "f\0x"
+    assert emit_x86_elf64(xm).is_err()
+}
+
+priv fn elf_word(bytes: [u8], offset: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..size { n |= bytes[offset + i].to_u64() << (i * 8) }
+    n
+}
+
+test "ELF64 section offsets, local-first bindings, alignments, symbol sizes and RELA fields" {
+    let xm = elf_fixture()?
+    xm.globals = [
+        X86Global { rid: 1, name: "a", size: 1, align: 1, is_mut: false, is_export: true, bytes: [99] },
+        X86Global { rid: 2, name: "b", size: 2, align: 32, is_mut: false, is_export: false, bytes: [42, 43] },
+        X86Global { rid: 3, name: "c", size: 3, align: 1, is_mut: true, is_export: true, bytes: [] },
+        X86Global { rid: 17, name: "d", size: 4096, align: 64, is_mut: true, is_export: false, bytes: [] },
+    ]
+    xm.procs[0].callee_symbols = ["foreign"]
+    xm.procs[0].body = .Safe([
+        .StoreImm { w: .W64, mem: rip_mem(.W64, 16), imm: -23 },
+        .CallSafe { callee: 0, io: false, args: [], tail_call: false }, .Ret,
+    ])
+    let b = deterministic_object(xm)?
+    assert b.len() < 4096 // NOBITS occupies no file bytes
+    let sh = elf_word(b, 40, 8)
+    assert sh == 64 && elf_word(b, 58, 2) == 64 && elf_word(b, 60, 2) == 9 && elf_word(b, 62, 2) == 7
+    let flags: Vec<u64> = [0, 6, 2, 3, 64, 0, 0, 0, 0]
+    let kinds: Vec<u64> = [0, 1, 1, 8, 4, 2, 3, 3, 1]
+    let alignments: Vec<u64> = [0, 16, 32, 64, 8, 8, 1, 1, 1]
+    for i in 0..9 {
+        let off = sh + i * 64
+        assert elf_word(b, off + 4, 4) == kinds[i] && elf_word(b, off + 8, 8) == flags[i]
+        assert elf_word(b, off + 48, 8) == alignments[i]
+        if i != 0 { assert elf_word(b, off + 24, 8) % alignments[i] == 0 }
+    }
+    let ro = elf_word(b, sh + 2 * 64 + 24, 8)
+    assert b[ro] == 99 && b[ro+32] == 42 && b[ro+33] == 43
+    assert elf_word(b, sh + 2 * 64 + 32, 8) == 34
+    assert elf_word(b, sh + 3 * 64 + 32, 8) == 4160
+    assert elf_word(b, sh + 8 * 64 + 32, 8) == 0
+    let syms = sh + 5 * 64
+    let sym = elf_word(b, syms + 24, 8)
+    assert elf_word(b, syms + 40, 4) == 6 && elf_word(b, syms + 44, 4) == 3
+    let info: Vec<u8> = [0, 1, 1, 17, 17, 18, 16]
+    let ndx: Vec<u64> = [0, 2, 3, 2, 3, 1, 0]
+    let values: Vec<u64> = [0, 32, 64, 0, 0, 0, 0]
+    let sizes: Vec<u64> = [0, 2, 4096, 1, 3, 17, 0]
+    for i in 0..7 {
+        let off = sym + i * 24
+        assert b[off+4] == info[i] && elf_word(b, off+6, 2) == ndx[i]
+        assert elf_word(b, off+8, 8) == values[i] && elf_word(b, off+16, 8) == sizes[i]
+    }
+    let rela = elf_word(b, sh + 4 * 64 + 24, 8)
+    assert elf_word(b, rela, 8) == 3 && elf_word(b, rela+8, 8) == (2u64 << 32 | 2)
+    assert elf_word(b, rela+16, 8) == 8 // disp 16 - disp32 - imm32
+    assert elf_word(b, rela+24, 8) == 12 && elf_word(b, rela+32, 8) == (6u64 << 32 | 4)
+    assert elf_word(b, rela+40, 8).to_i64() == -4
+}
+
+priv fn reject_elf_change(policy: [u8], wire: [u8], elf: Vec<u8>, at: u64, mask: u8)
+    needs { mallow.verify.MwCert } {
+    let bad = elf.clone()
+    bad[at] ^= mask
+    let status = mallow.verify.check_object_wire_inproc(policy, wire, bad)
+    assert status is .Rejected | .ParseError
+}
+
+test "Lean rejects byte mutations across ELF headers, text, RELA, symbols, data and permissions" {
+    provide { mallow.verify.MwCert } {
+        let source = """
+            target x86_64;
+            rodata bias: [u64; 1] = [42];
+            global slots: [u64; 4];
+            extern proc observe();
+            proc helper() {}
+            export proc f() {}
+            """
+        let comp = mallow.ir.compile_to_ir(source, .None)
+        assert comp.diags.is_empty()
+        let xm = lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0))?
+        for pr in mut xm.procs {
+            if pr.name == "helper" {
+                pr.body = .Safe([.Ret])
+                continue
+            }
+            let mem = rip_mem(.W64, 8)
+            mem.addr.global_rid = .Some(xm.globals[1].rid)
+            let data = rip_mem(.W64, 0)
+            data.addr.global_rid = .Some(xm.globals[0].rid)
+            pr.used_globals = [0, 1]
+            pr.callee_symbols = ["observe"]
+            pr.body = .Safe([
+                .Lea { w: .W64, dst: .R10, mem: data },
+                .StoreImm { w: .W64, mem, imm: -23 },
+                .TestReg { w: .W64, lhs: .Rdi, rhs: .Rdi },
+                .Jcc { cond: .Eq, target_pc: 5 }, .Nop,
+                .CallSafe { callee: 0, io: false, args: [], tail_call: true }, .Ret,
+            ])
+        }
+        let policy = mallow.verify.public_policy_wire(comp.ir)
+        let wire = serialize_lean_cert(comp.ir, xm, .Inproc)?.cert_wire
+        let elf = emit_x86_elf64(xm)?
+        assert mallow.verify.check_cert_wire_inproc(policy, wire) is .Ok
+        assert mallow.verify.check_object_wire_inproc(policy, wire, elf) is .Ok
+        // Authorize a different external name, keeping ELF and MWC1 intact.
+        let other = mallow.ir.compile_to_ir(source.replace("observe", "another"), .None)
+        assert other.diags.is_empty()
+        let other_policy = mallow.verify.public_policy_wire(other.ir)
+        assert mallow.verify.check_object_wire_inproc(other_policy, wire, elf) is .Rejected
+        let text = elf_word(elf, 128 + 24, 8)
+        let size = elf_word(elf, 128 + 32, 8)
+        let rela = elf_word(elf, 320 + 24, 8)
+        let sym = elf_word(elf, 384 + 24, 8)
+        assert elf_word(elf, 320 + 32, 8) == 72
+        assert elf_word(elf, rela + 24 + 16, 8) == 0 // disp 8 minus disp32 and imm32
+        assert elf_word(elf, rela + 48 + 8, 4) == 4 // PLT32
+        assert elf[sym + 72 + 4] == 2 && elf[sym + 96 + 4] == 18
+        // Exercise every byte, including REX, opcode, ModRM, the branch
+        // rel32, all RELA fields, st_size, strings and alignment padding.
+        for i in 0..elf.len() { reject_elf_change(policy, wire, elf, i, 1) }
+        // Specifically toggle STB_GLOBAL for the helper and export.
+        for i in [sym + 72 + 4, sym + 96 + 4] { reject_elf_change(policy, wire, elf, i, 16) }
+        reject_elf_change(policy, wire, elf, 192 + 8, 1) // writable rodata
+        reject_elf_change(policy, wire, elf, 256 + 8, 4) // executable bss
+        reject_elf_change(policy, wire, elf, 576 + 8, 4) // executable GNU stack
+        let extra = elf.clone()
+        extra[60] = 10
+        assert mallow.verify.check_object_wire_inproc(policy, wire, extra) is .ParseError
+        let longer = elf.clone()
+        longer[128 + 32] += 1
+        assert text + size < elf.len()
+        assert !(mallow.verify.check_object_wire_inproc(policy, wire, longer) is .Ok)
+        for i in 0..elf.len() {
+            assert mallow.verify.check_object_wire_inproc(policy, wire, elf.view_of()[0..i]) is .ParseError
+        }
+        let trailing = elf.clone()
+        trailing.push(0)
+        assert mallow.verify.check_object_wire_inproc(policy, wire, trailing) is .ParseError
+        assert mallow.verify.check_object_wire_inproc([], wire, elf) is .ParseError
+        assert mallow.verify.check_object_wire_inproc(policy, [], elf) is .ParseError
+    }
+}
+
+test "select cmov encoding agrees with GAS for every width condition and GPR pair" {
+    provide { std.sys.Host } {
+        let xm = elf_fixture()?
+        let body: Vec<mallow.isa.MachInsn> = []
+        let regs: Vec<mallow.isa.MachReg> = [
+            .Rax, .Rcx, .Rdx, .Rbx, .Rsp, .Rbp, .Rsi, .Rdi, .R8, .R9, .R10, .R11, .R12, .R13, .R14, .R15,
+        ]
+        let conds: Vec<mallow.isa.MachCond> = [.Sign, .NotSign, .Eq, .Ne, .LtU, .GeU, .GtU, .LeU, .LtS, .GeS, .GtS, .LeS]
+        for cond in conds {
+            for w in [mallow.isa.MachWidth.W32, .W64] {
+                for dst in regs {
+                    for src in regs { body.push(.CmovReg { cond, w, dst, src }) }
+                }
+            }
+        }
+        xm.procs[0].body = .Safe(body)
+        let tmp = std.r#test.TempDir.with_prefix("mw_cmov_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/direct.o", deterministic_object(xm)?)?
+        compare_gas(dir, xm, 6144)?
+    }
+}
+
+test "select reuses either dying input and protects both live inputs" {
+    provide { std.sys.Host } {
+        let src = """
+            target x86_64;
+            export proc keep_x(c:bool,x:u64,y:u64)->u64 { return select(c,x,y) + x; }
+            export proc keep_y(c:bool,x:u64,y:u64)->u64 { return select(c,x,y) + y; }
+            export proc fresh(c:bool,x:u64,y:u64)->u64 { return select(c,x,y) + x - y; }
+            export proc same(x:u64,y:u64)->u64 { return select(x < y,x,x); }
+            export proc stacked(x:u64,y:u64,a:u64,b:u64,d:u64,e:u64,f:bool,g:bool)->bool {
+                return select(x < y,f,g);
+            }
+            proc adjust(n:u64)->u64 { return n + 3; }
+            export proc late(x:u64,y:u64,a:u64,b:u64)->u64 { return select(x > y,adjust(a),adjust(b)); }
+            """
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let gas = emit_gas(xm)
+        assert gas.contains("test rdi, rdi\n  cmovne rdx, rsi")
+        assert gas.contains("test rdi, rdi\n  cmove rsi, rdx")
+        assert gas.contains("same:\n  mov rax, rdi\n  ret")
+        run_direct(src, """
+            extern uint64_t keep_x(int,uint64_t,uint64_t), keep_y(int,uint64_t,uint64_t), fresh(int,uint64_t,uint64_t);
+            extern uint64_t same(uint64_t,uint64_t), late(uint64_t,uint64_t,uint64_t,uint64_t);
+            extern int stacked(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,int,int);
+            int main(void) {
+                for (int c = 0; c < 2; c++) {
+                    uint64_t pick = c ? 17 : 9;
+                    if (keep_x(c,17,9) != pick+17 || keep_y(c,17,9) != pick+9 || fresh(c,17,9) != pick+8) return 1;
+                    if (stacked(0,c,0,0,0,0,1,0) != c || stacked(0,c,0,0,0,0,0,1) == c) return 2;
+                    if (late(c,0,17,9) != pick+3 || same(17,c) != 17) return 3;
+                }
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "select certifies refined intervals, known bits and relational bounds at both widths" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc fixed(xs:slice<u8>,i:u64)->u8 {
+              if xs.len >= 4 { return xs[select(i < 4, i, 0)]; }
+              return 0;
+            }
+            export proc minindex(xs:slice<u8>,i:u64,j:u64)->u8 {
+              if j < xs.len { return xs[select(i < j, i, j)]; }
+              return 0;
+            }
+            export proc mask(x:u64)->u64 {
+              lease a:u64 = select(x == 8, x, 16);
+              check (a & 7) == 0;
+              return a;
+            }
+            export proc small(xs:slice<u8>,i:u32)->u8 {
+              if xs.len > 0 { return xs[select(i < xs.len, i, 0)]; }
+              return 0;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let verified = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert verified.diags.is_empty() && verified.elided_checks == 4
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        assert !emit_gas(xm).contains("ud2")
+        let cert = serialize_lean_cert(c.ir, xm, .Inproc)?
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let bytes = deterministic_object(xm)?
+        assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, bytes) is .Ok
+    }
+}
+
+priv fn verified_probe(src: str) -> X86Module needs { mallow.verify.MwCert }
+    fails { X86LowerError, CertError, ElfEmitError } {
+    let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert c.diags.is_empty()
+    let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+    assert v.diags.is_empty() && v.total_checks == v.elided_checks
+    let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+    let cert = serialize_lean_cert(c.ir, xm, .Inproc)?
+    let policy = mallow.verify.public_policy_wire(c.ir)
+    assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, deterministic_object(xm)?) is .Ok
+    xm
+}
+
+test "direct ELF hoisted limits leave one comparison in each loop and fold SIMD displacements" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let _ = verified_probe(mallow.verify.limit_probe())?
+        let strict = mallow.verify.limit_probe().replace("len - 4", "len - 3").replace("i <= lim", "i < lim")
+        let _ = verified_probe(strict)?
+        let avx = verified_probe(mallow.verify.unroll_probe())?
+        let _ = verified_probe(mallow.verify.unroll_probe().replace("i + 32], va", "i + 16], xmm(va)"))?
+        let row = verified_probe(mallow.verify.row_probe())?
+        let _ = verified_probe(mallow.verify.row_probe().replace("i + bpp", "bpp + i"))?
+        for xm in [avx.clone(), row.clone()] {
+            let .Safe(body) = xm.procs[0].body else { assert false; return }
+            let back = false
+            for pc in 0..body.len() {
+                if body[pc] is .Jcc { target_pc, cond } && target_pc.to_u64() < pc {
+                    assert cond is .LeU | .LtU
+                    assert body[pc - 1] is .CmpReg { .. }
+                    for j in target_pc.to_u64()..pc {
+                        assert !(body[j] is .Jcc { .. } | .Jmp { .. })
+                        assert !(body[j] is .AluImm { op: .Sub, .. } | .AluReg { op: .Sub, .. })
+                    }
+                    back = true
+                }
+            }
+            assert back
+        }
+        let tmp = std.r#test.TempDir.with_prefix("mw_limit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_, dump) = mallow.verify.inspect_object("${tmp.path()}/swap.o", deterministic_object(avx)?)?
+        assert dump.split("*1+0x20]").len() == 3 && dump.split("\tadd").len() == 2
+        link_and_run(avx, """
+            extern void swap64(uint8_t *, uint64_t);
+            int main(void) {
+                if (!__builtin_cpu_supports("avx2")) return 0;
+                uint8_t xs[145];
+                for (int n = 0; n <= 145; n++) {
+                    for (int i = 0; i < 145; i++) xs[i] = i;
+                    swap64(xs,n);
+                    for (int i = 0; i < 145; i++)
+                        if (xs[i] != (i < (n / 64) * 64 ? (i ^ 32) : i)) return 1;
+                }
+                return 0;
+            }
+            """)?
+        link_and_run(row, """
+            extern void row(uint8_t *,uint64_t,uint8_t *,uint64_t,uint8_t *,uint64_t,uint64_t,uint64_t);
+            int main(void) {
+                uint8_t d[8] = {1,2}, src[6] = {2,3,4,5,6,7}, top[8] = {8,9,10,11,12,13,14,15};
+                row(d,8,src,6,top,8,6,UINT64_MAX);
+                row(d,8,src,6,top,7,6,2);
+                for (int i = 2; i < 8; i++) if (d[i]) return 1;
+                row(d,8,src,6,top,8,6,2);
+                for (int i = 0; i < 6; i++)
+                    if (d[i+2] != (top[i+2] ^ src[i] ^ d[i] ^ top[i])) return 2;
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "direct ELF negation widths, live zero moves and paired select flags match MwIr and Wasm" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64, wasm32;
+            export proc unary(x:i32)->i32 { return -x; }
+            export proc binary(x:i32)->i32 { return 0 - x; }
+            export proc wide(x:i64)->i64 { return -x; }
+            export proc pair(pa:i32,pb:i32,a:i32,b:i32)->i32 {
+                lease p:i32 = select(pa <= pb, a, b);
+                lease m:i32 = select(pa <= pb, pa, pb);
+                return p ^ m;
+            }
+            export proc zero(x:i64)->i64 { if x < 0 { return 0; } return x; }
+            export proc live(x:u64,y:u64)->u64 { return select(x <= y, 0, y); }
+            """
+        let xm = verified_probe(src)?
+        let tmp = std.r#test.TempDir.with_prefix("mw_flags_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_, dump) = mallow.verify.inspect_object("${tmp.path()}/flags.o", deterministic_object(xm)?)?
+        assert !dump.contains("imul") && dump.split("\tneg").len() == 4
+        assert dump.contains("movsxd") && dump.contains("\ttest") && dump.contains("\txor")
+        let pair = dump.split("<pair>:")[1].split("<zero>:")[0]
+        assert pair.split("\tcmp").len() == 2 && pair.split("\tcmov").len() == 3
+        let live = dump.split("<live>:")[1].split("\tcmp")[1].split("\tcmov")[0]
+        assert live.contains("\tmov") && !live.contains("\txor")
+        for name in ["unary", "binary", "wide", "pair", "zero", "live"] {
+            let cases: Vec<Vec<u64>> = if name == "pair" {
+                [[1,2,11,22],[2,1,11,22],[5,5,11,22],[0x80000000,0,11,22]]
+            } else if name == "live" {
+                [[1,2],[2,1],[1,1],[std.u64.MAX,17]]
+            } else {
+                [[0],[1],[0x80000000],[0x8000000000000000],[std.u64.MAX]]
+            }
+            assert mallow.ir.compare_with_x86(src, name, cases) is .Ok(n) && n.to_u64() == cases.len()
+            assert mallow.ir.compare_with_wasm(src, name, cases) is .Ok(n) && n.to_u64() == cases.len()
+        }
+    }
+}
+
+test "fused AVX2 add_bytes rotates to nine instructions and one branch per 64 bytes" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx2);
+            export proc add_bytes(dst:mut slice<u8>, src:slice<u8>) {
+                if dst.len < 64 || dst.len > src.len { return; }
+                lease lim:u64 = dst.len - 64;
+                lease i:u64 = 0;
+                lease vd:v256;
+                lease vd1:v256;
+                while i <= lim {
+                    vmovdqu vd, [dst.ptr + i];
+                    vmovdqu vd1, [dst.ptr + i + 32];
+                    vpaddb vd, vd, [src.ptr + i];
+                    vpaddb vd1, vd1, [src.ptr + i + 32];
+                    vmovdqu [dst.ptr + i], vd;
+                    vmovdqu [dst.ptr + i + 32], vd1;
+                    i += 64;
+                }
+                vzeroupper;
+            }
+            """
+        let xm = verified_probe(src)?
+        let .Safe(body) = xm.procs[0].body else { assert false; return }
+        let found = false
+        for pc in 0..body.len() {
+            if body[pc] is .Jcc { cond: .LeU, target_pc } && target_pc.to_u64() < pc {
+                let first = target_pc.to_u64()
+                assert first >= 2 && pc == first + 8
+                assert body[first - 1] is .Jcc { cond: .GtU, target_pc: end } && end.to_u64() == pc + 1
+                assert body[first - 2] == body[pc - 1] && body[pc - 1] is .CmpReg { .. }
+                for j in 0..2 {
+                    assert body[first + j] is .VecLoad { op: .Vmovdqu, .. }
+                    let .VecAluMem { op: .Vpaddb, dst, lhs, mem } = body[first + j + 2] else { assert false; return }
+                    assert dst == lhs && dst.w is .W256 && mem.bytes == 32
+                    assert mem.addr.index.is_some() && mem.addr.disp == j.to_i64() * 32
+                    assert body[first + j + 4] is .VecStore { op: .Vmovdqu, .. }
+                }
+                assert body[first + 6] is .AluImm { op: .Add, imm: 64, .. }
+                found = true
+            }
+        }
+        assert found
+        let tmp = std.r#test.TempDir.with_prefix("mw_fused_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_, dump) = mallow.verify.inspect_object("${tmp.path()}/direct.o", deterministic_object(xm)?)?
+        assert dump.split("\tvpaddb").len() == 3 && dump.split("*1+0x20]").len() == 4
+        assert dump.contains("\tjbe") && !dump.contains("\tjmp")
+        compare_gas(tmp.path(), xm, body.len())?
+        link_and_run(xm, """
+            extern void add_bytes(uint8_t *, uint64_t, const uint8_t *, uint64_t);
+            int main(void) {
+                if (!__builtin_cpu_supports("avx2")) return 0;
+                uint8_t d[202], s[202];
+                for (int n = 0; n <= 200; ++n) {
+                    for (int i = 0; i < 202; ++i) { d[i] = 3*i+1; s[i] = 7*i-2; }
+                    if (n) add_bytes(d+1,n,s+1,n-1);
+                    add_bytes(d+1,n,s+1,n);
+                    for (int i = 0; i < 202; ++i) {
+                        int add = i && i <= (n/64)*64 ? s[i] : 0;
+                        if (d[i] != (uint8_t)(3*i+1+add)) return 1;
+                    }
+                }
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "fused AVX2 memory and word operations match Clang intrinsics at both widths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let ops = [
+            "vpaddb", "vpaddw", "vpaddd", "vpsubb", "vpsubw", "vpsubd", "vpand", "vpor", "vpxor",
+            "vpmaddwd", "vpmaddubsw", "vpmaxsd", "vpminsd", "vpminsw", "vpmaxsw", "vpcmpgtw",
+        ]
+        let src = """
+            target x86_64(+avx2);
+            export proc vectors(dst:mut slice<u8>, src:slice<u8>, i:u64) {
+                if dst.len < 736 || src.len < 64 { return; }
+                if i > src.len - 64 { return; }
+                lease va:v256;
+                lease vb:v256;
+                lease result:v256;
+                vmovdqu va, [src.ptr + i];
+                vmovdqu vb, [src.ptr + i + 32];
+            """
+        let tests: Vec<str> = []
+        for op in ops { tests.push("$op result, va, [src.ptr + i + 32]") }
+        for ins in ["vpsllw result, va, 8", "vpsrlw result, va, 3", "vpsraw result, va, 5", "vpabsw result, va",
+            "vpminsw result, va, vb", "vpmaxsw result, va, vb", "vpcmpgtw result, va, vb"] {
+            tests.push(ins.clone())
+        }
+        for j in 0..tests.len() {
+            src.push("${tests[j]}; vmovdqu [dst.ptr + ${j * 32}], result;\n")
+        }
+        src.push("vzeroupper; }")
+        let harness = """
+            #include <immintrin.h>
+            #include <string.h>
+            extern void vectors(uint8_t *, uint64_t, const uint8_t *, uint64_t, uint64_t);
+            __attribute__((target("avx2"))) static int run(void) {
+                uint8_t src[65], dst[736];
+                for (int k = 0; k < 32; ++k) {
+                    for (int i = 0; i < 65; ++i) src[i] = (i*73 + k*47) ^ (i*k);
+                    src[1] = 0; src[2] = 128;
+                    memset(dst, 0xa5, sizeof(dst));
+                    vectors(dst,sizeof(dst),src,sizeof(src),1);
+                    __m256i a = _mm256_loadu_si256((const __m256i *)(src+1));
+                    __m256i b = _mm256_loadu_si256((const __m256i *)(src+33));
+                    __m256i ref[] = {
+                        _mm256_add_epi8(a,b), _mm256_add_epi16(a,b), _mm256_add_epi32(a,b),
+                        _mm256_sub_epi8(a,b), _mm256_sub_epi16(a,b), _mm256_sub_epi32(a,b),
+                        _mm256_and_si256(a,b), _mm256_or_si256(a,b), _mm256_xor_si256(a,b),
+                        _mm256_madd_epi16(a,b), _mm256_maddubs_epi16(a,b), _mm256_max_epi32(a,b),
+                        _mm256_min_epi32(a,b), _mm256_min_epi16(a,b), _mm256_max_epi16(a,b),
+                        _mm256_cmpgt_epi16(a,b), _mm256_slli_epi16(a,8), _mm256_srli_epi16(a,3),
+                        _mm256_srai_epi16(a,5), _mm256_abs_epi16(a), _mm256_min_epi16(a,b),
+                        _mm256_max_epi16(a,b), _mm256_cmpgt_epi16(a,b)
+                    };
+                    for (int i = 0; i < 23; ++i) {
+                        if (memcmp(dst+32*i, ref+i, WIDTH)) return i+1;
+                        for (int j = WIDTH; j < 32; ++j) if (dst[32*i+j] != 0xa5) return 24;
+                    }
+                }
+                return 0;
+            }
+            int main(void) { return __builtin_cpu_supports("avx2") ? run() : 0; }
+            """
+        for long in [true, false] {
+            let xm = verified_probe(src.replace("v256", if long { "v256" } else { "v128" }))?
+            let .Safe(body) = xm.procs[0].body else { assert false; return }
+            assert body.filter({ ins => ins is .VecAluMem { .. } }).len() == ops.len()
+            let tmp = std.r#test.TempDir.with_prefix("mw_words_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let _ = mallow.verify.inspect_object("${tmp.path()}/direct.o", deterministic_object(xm)?)?
+            compare_gas(tmp.path(), xm, body.len())?
+            link_and_run(xm, harness.replace("WIDTH", if long { "32" } else { "16" }))?
+        }
+    }
+}
+
+test "rotated immediate limits preserve zero trips and strict and inclusive bounds" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            export proc fill(xs:mut slice<u8>, start:u64) {
+                if xs.len < 16 { return; }
+                lease i:u64 = start;
+                while i < 16 { xs[i] = 1; i += 1; }
+            }
+            """
+        for cond in ["i < 16", "i <= 15"] {
+            let xm = verified_probe(src.replace("i < 16", cond))?
+            let .Safe(body) = xm.procs[0].body else { assert false; return }
+            assert !body.any({ ins => ins is .Jmp { .. } })
+            let back: mallow.isa.MachCond = if cond == "i < 16" { .LtU } else { .LeU }
+            assert body.any { ins => ins is .Jcc { cond: cc, .. } && cc == back }
+            link_and_run(xm, """
+                extern void fill(uint8_t *, uint64_t, uint64_t);
+                int main(void) {
+                    for (int i = 0; i <= 17; ++i) {
+                        uint8_t xs[18] = {0};
+                        fill(xs,16,i);
+                        for (int j = 0; j < 18; ++j)
+                            if (xs[j] != (j >= i && j < 16)) return 1;
+                    }
+                    return 0;
+                }
+                """)?
+        }
+    }
+}
+
+pub fn float_kernels() -> str {
+    """
+        target x86_64(+avx2);
+
+        export proc vector_clipf(dst: mut slice<f32>, src: slice<f32>, min_v: f32, max_v: f32) {
+            if dst.len > src.len { return; }
+            lease i: u64 = 0;
+            if dst.len >= 16 {
+                lease lim: u64 = dst.len - 16;
+                lease v_min: v256;
+                lease v_max: v256;
+                lease va: v256;
+                lease vb: v256;
+                vbroadcastss v_min, min_v;
+                vbroadcastss v_max, max_v;
+                while i <= lim {
+                    vmovups va, [src.ptr + i * 4];
+                    vmovups vb, [src.ptr + i * 4 + 32];
+                    vmaxps va, va, v_min;
+                    vmaxps vb, vb, v_min;
+                    vminps va, va, v_max;
+                    vminps vb, vb, v_max;
+                    vmovups [dst.ptr + i * 4], va;
+                    vmovups [dst.ptr + i * 4 + 32], vb;
+                    i += 16;
+                }
+                vzeroupper;
+            }
+            while i < dst.len {
+                lease x: f32 = src[i];
+                dst[i] = min(max(x, min_v), max_v);
+                i += 1;
+            }
+        }
+
+        export proc vector_fmul(dst: mut slice<f32>, src0: slice<f32>, src1: slice<f32>) {
+            if dst.len > src0.len || dst.len > src1.len { return; }
+            lease i: u64 = 0;
+            if dst.len >= 8 {
+                lease lim: u64 = dst.len - 8;
+                lease va: v256;
+                while i <= lim {
+                    vmovups va, [src0.ptr + i * 4];
+                    vmulps va, va, [src1.ptr + i * 4];
+                    vmovups [dst.ptr + i * 4], va;
+                    i += 8;
+                }
+                vzeroupper;
+            }
+            while i < dst.len {
+                dst[i] = src0[i] * src1[i];
+                i += 1;
+            }
+        }
+
+        export proc f32_add_mul(a: f32, b: f32, c: f32) -> f32 {
+            return (a + b) * c;
+        }
+
+        export proc eight(a:f32, b:f32, c:f32, d:f32, e:f32, f:f32, g:f32, h:f32) -> f32 {
+            return (a - b) * (c + d) + (e - f) * (g + h);
+        }
+        """
+}
+
+pub fn float_harness() -> str {
+    """
+        #include <stdint.h>
+        #include <stddef.h>
+        #include <string.h>
+        #include <math.h>
+        extern void vector_clipf(float *, size_t, const float *, size_t, float, float);
+        extern void vector_fmul(float *, size_t, const float *, size_t, const float *, size_t);
+        extern float f32_add_mul(float, float, float);
+        extern float eight(float, float, float, float, float, float, float, float);
+        int main(void) {
+            if (!__builtin_cpu_supports("avx2")) return 0;
+            if (f32_add_mul(1.5f, 2.25f, -4.f) != -15.f) return 1;
+            if (eight(9, 2, 3, 4, 5, 6, 7, 8) != 34) return 2;
+            const int lengths[] = {0, 1, 7, 8, 15, 16, 17, 63, 64, 65, 4096};
+            const float samples[] = {-16.f, 0.f, 16.f, -2.f, 3.f, -0.f, -INFINITY, INFINITY, NAN, 1.25f};
+            float a[4098], b[4098], d[4098];
+            for (unsigned k = 0; k < sizeof(lengths)/sizeof(*lengths); k++) {
+                int n = lengths[k];
+                for (int i = 0; i < 4098; ++i) {
+                    a[i] = samples[(i+8)%10];
+                    b[i] = (i%7+1)*0.5f;
+                    d[i] = 123.f;
+                }
+                for (int j = 0; j < 2; ++j) {
+                    float lo = j ? 0.f : -2.f, hi = 3.f;
+                    vector_clipf(d+1,n,a+1,n,lo,hi);
+                    for (int i = 1; i <= n; ++i) {
+                        // MAXSS/MINSS choose operand two on NaN and equal signed zeros.
+                        float x = a[i] > lo ? a[i] : lo;
+                        float want = x < hi ? x : hi;
+                        if (memcmp(&want,d+i,4)) return 3;
+                    }
+                    if (d[0] != 123.f || d[n+1] != 123.f) return 4;
+                }
+                vector_fmul(d+1,n,a+1,n,b+1,n);
+                for (int i = 1; i <= n; ++i) {
+                    float want = a[i]*b[i];
+                    if (isnan(want) ? !isnan(d[i]) : memcmp(&want,d+i,4)) return 5;
+                }
+                if (d[0] != 123.f || d[n+1] != 123.f) return 6;
+            }
+            return 0;
+        }
+        """
+}
+
+test "T2.3 f32 kernels use a rotated two-vector loop, scalar tail and independent SSE ABI" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe(float_kernels())?
+        let .Safe(body) = xm.procs[0].body else { assert false; return }
+        let rotated = false
+        for pc in 0..body.len() {
+            if body[pc] is .Jcc { cond: .LeU, target_pc } && pc == target_pc.to_u64() + 10 {
+                let first = target_pc.to_u64()
+                assert body[first] is .VecLoad { op: .Vmovups, .. }
+                assert body[first + 7] is .VecStore { op: .Vmovups, .. }
+                assert body[pc - 2] is .AluImm { op: .Add, imm: 16, .. }
+                assert body[pc - 1] is .CmpReg { .. }
+                rotated = true
+            }
+        }
+        assert rotated
+        let tmp = std.r#test.TempDir.with_prefix("mw_clipf_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_, dump) = mallow.verify.inspect_object("${tmp.path()}/direct.o", deterministic_object(xm)?)?
+        for op in ["vbroadcastss", "vmaxss", "vminss", "vmovss", "vmulps", "vmulss", "vaddss", "vsubss", "xmm7"] {
+            assert dump.contains(op)
+        }
+        assert dump.contains("ymm0,ymm0,YMMWORD PTR")
+        let count: u64 = 0
+        for pr in xm.procs { if pr.body is .Safe(insns) { count += insns.len() } }
+        compare_gas(tmp.path(), xm, count)?
+    }
+}
+
+test "T2.3 float VEX3 forms agree with GNU as and Lean at both vector widths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for reg in ["xmm", "ymm"] {
+            let src = """
+                target x86_64(+avx2, +fma);
+                layout Block align(32) { lanes: [u64; 4], }
+                global buf: [Block; 1];
+                export proc floats(dst:mut slice<f32>, src:slice<f32>) {
+                    if dst.len < 8 || src.len < 8 { return; }
+                    lease p = &buf;
+                    vmovaps ${reg}10, [p];
+                    vmovaps [p], ${reg}10;
+                    vmovaps ${reg}11, ${reg}10;
+                    vmovups ${reg}12, ${reg}11;
+                    vbroadcastss ${reg}12, xmm10;
+                    vbroadcastss ${reg}12, [src.ptr];
+                    vmovups ${reg}10, [src.ptr];
+                """
+            for op in ["vaddps", "vsubps", "vmulps", "vminps", "vmaxps", "vfmadd231ps"] {
+                src.push("$op ${reg}12, ${reg}10, ${reg}11;\n")
+                src.push("$op ${reg}12, ${reg}10, [src.ptr];\n")
+            }
+            src.push("vmovups [dst.ptr], ${reg}12; vmovss xmm12, [src.ptr];\n")
+            for op in ["vaddss", "vsubss", "vmulss", "vminss", "vmaxss"] {
+                src.push("$op xmm12, xmm10, xmm11;\n")
+            }
+            src.push("vmovss [dst.ptr], xmm12; vzeroupper; }")
+            let xm = verified_probe(src)?
+            let .Safe(body) = xm.procs[0].body else { assert false; return }
+            let tmp = std.r#test.TempDir.with_prefix("mw_float_ops_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let (_, dump) = mallow.verify.inspect_object("${tmp.path()}/direct.o", deterministic_object(xm)?)?
+            assert dump.split("vfmadd231ps").len() == 3
+            assert body.filter({ i => i is .VecAluMem { .. } }).len() == 6
+            compare_gas(tmp.path(), xm, body.len())?
+        }
+    }
+}
+
+test "T2.3 f32 caller-saved values, argument permutations and stack overflow arguments" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64(+avx2);
+            proc inner(x:f32,y:f32) -> f32 { return x - y; }
+            export proc outer(x:f32,y:f32) -> f32 { return inner(y,x) * x + 1.5; }
+            export proc ninth(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,i:f32) -> f32 { return i - a; }
+            export proc permute(x:f32,y:f32) -> f32 { return inner(y,x); }
+            export proc constants(x:f32) -> f32 { return x * 2.5 + 1.25; }
+            """)?
+        link_and_run(xm, """
+            extern float outer(float,float), permute(float,float), constants(float);
+            extern float ninth(float,float,float,float,float,float,float,float,float);
+            int main(void) {
+                if (!__builtin_cpu_supports("avx2")) return 0;
+                if (outer(3,7) != 13.5f || permute(3,7) != 4.f) return 1;
+                if (constants(3) != 8.75f) return 2;
+                return ninth(1,2,3,4,5,6,7,8,9) != 8.f;
+            }
+            """)?
+    }
+}
+
+test "T2.3 FMA3 consumes the old destination and rounds once for register and memory operands" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64(+avx2, +fma);
+            export proc accumulate(dst:mut slice<f32>, a:slice<f32>, b:slice<f32>) {
+                if dst.len < 16 || a.len < 8 || b.len < 8 { return; }
+                lease x:v256;
+                lease y:v256;
+                lease acc:v256;
+                vmovups x, [a.ptr];
+                vmovups y, [b.ptr];
+                vmovups acc, [dst.ptr];
+                vfmadd231ps acc, x, y;
+                vmovups [dst.ptr], acc;
+                vmovups acc, [dst.ptr + 32];
+                vfmadd231ps acc, x, [b.ptr];
+                vmovups [dst.ptr + 32], acc;
+                vzeroupper;
+            }
+            """)?
+        link_and_run(xm, """
+            extern void accumulate(float *,uint64_t,const float *,uint64_t,const float *,uint64_t);
+            int main(void) {
+                if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return 0;
+                float a[8], b[9], d[16];
+                for (int i = 0; i < 8; ++i) {
+                    a[i] = 1.f + 0x1p-23f;
+                    b[i+1] = 1.f - 0x1p-23f;
+                    d[i] = d[i+8] = -1.f;
+                }
+                accumulate(d,16,a,8,b+1,8);
+                for (int i = 0; i < 16; ++i) if (d[i] != -0x1p-46f) return 1;
+                return 0;
+            }
+            """)?
+    }
+}
+
+// Compare each EVEX encoding as well as the entire decoded instruction stream.
+// Non-vector instructions and branches can have different canonical lengths.
+priv fn evex_bytes(path: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dump = mallow.verify.elf_tool("objdump", ["-dw", "-M", "intel", path.clone()])?
+    let result: Vec<str> = []
+    for line in dump.lines() {
+        let parts = line.split("\t")
+        if parts.len() >= 3 && parts[1].trim().starts_with("62 ") { result.push(parts[1].trim()) }
+    }
+    result
+}
+
+priv fn compare_evex(dir: str, xm: X86Module, expected: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, ElfEmitError } {
+    let .Safe(body) = xm.procs[0].body else { assert false; return }
+    let _ = mallow.verify.inspect_object("$dir/direct.o", deterministic_object(xm)?)?
+    compare_gas(dir, xm, body.len())?
+    let encodings = evex_bytes("$dir/direct.o")?
+    assert encodings.len() == expected && encodings == evex_bytes("$dir/ref.o")?
+}
+
+test "T2.4A every EVEX form agrees byte-for-byte with GNU as and Lean" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx512f, +avx512bw, +avx512vl);
+            layout Block align(64) { lanes: [u64; 8], }
+            global buf: [Block; 2];
+            export proc evex(src:slice<u32>, i:u64) {
+                if src.len < 32 { return; }
+                lease lim:u64 = src.len - 32;
+                if i > lim { return; }
+                lease p = &buf;
+            """
+        for op in ["vmovdqu8", "vmovdqu32", "vmovdqu64", "vmovdqa32", "vmovdqa64", "vmovups", "vmovaps"] {
+            src.push("$op zmm31, [p + 64]; $op zmm16, zmm31; $op [p], zmm16;\n")
+        }
+        for op in ["vpbroadcastb", "vpbroadcastd", "vbroadcastss"] {
+            src.push("$op zmm17, xmm30; $op zmm24, [src.ptr + i * 4 + 64];\n")
+        }
+        for op in ["vpaddb", "vpaddw", "vpaddd", "vpsubb", "vpsubd", "vpandd", "vpord", "vpxord",
+            "vpmaddwd", "vpmaxsd", "vpminsd", "vaddps", "vsubps", "vmulps", "vminps", "vmaxps", "vfmadd231ps"] {
+            src.push("$op zmm20, zmm27, zmm31; $op zmm9, zmm16, [src.ptr + i * 4 + 64];\n")
+        }
+        src.push("vextracti64x4 ymm19, zmm24, 0; vextracti64x4 ymm5, zmm17, 1; vzeroupper; }")
+        let xm = verified_probe(src)?
+        let tmp = std.r#test.TempDir.with_prefix("mw_evex_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        compare_evex(tmp.path(), xm, 63)?
+    }
+}
+
+test "T2.4A EVEX high SIB registers and signed tuple compression boundaries" {
+    provide { std.sys.Host } {
+        let xm = elf_fixture()?
+        let body: Vec<mallow.isa.MachInsn> = []
+        let regs: Vec<mallow.isa.MachReg> = [.R8, .R9, .R10, .R11, .R12, .R13, .R14, .R15]
+        let z = mallow.isa.MachVecOperand { reg: .V31, w: .W512 }
+        let lhs = mallow.isa.MachVecOperand { reg: .V16, w: .W512 }
+        let offsets: Vec<i64> = [-8256, -8192, -64, -1, 0, 1, 64, 127, 8128, 8192]
+        for i in 0..regs.len() {
+            for disp in offsets {
+                let addr = edge_addr(regs[i], .Some(regs[7 - i]), 4, disp)
+                body.push(.VecAluMem { op: .Vpaddd, dst: z, lhs, mem: mallow.isa.MachVecMem { addr, bytes: 64 } })
+                body.push(.VecLoad { op: .Vpbroadcastd, aligned: false, dst: z, mem: mallow.isa.MachVecMem { addr, bytes: 4 } })
+                body.push(.VecLoad { op: .Vpbroadcastb, aligned: false, dst: z, mem: mallow.isa.MachVecMem { addr, bytes: 1 } })
+            }
+        }
+        xm.procs[0].body = .Safe(body)
+        let tmp = std.r#test.TempDir.with_prefix("mw_evex_addr_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        compare_evex(tmp.path(), xm, 240)?
+    }
+}
+
+test "T2.4A native rotated ZMM kernels, scalar tails, lane reduction and zmm16 through zmm31" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64(+avx512f, +avx512bw, +avx2, +bmi2);
+
+            export proc add_bytes_avx512(dst:mut slice<u8>, src:slice<u8>) {
+                if dst.len > src.len { return; }
+                lease i:u64 = 0;
+                if dst.len >= 128 {
+                    lease lim:u64 = dst.len - 128;
+                    lease a:v512;
+                    lease b:v512;
+                    while i <= lim {
+                        vmovdqu8 a, [dst.ptr + i];
+                        vmovdqu8 b, [dst.ptr + i + 64];
+                        vpaddb a, a, [src.ptr + i];
+                        vpaddb b, b, [src.ptr + i + 64];
+                        vmovdqu8 [dst.ptr + i], a;
+                        vmovdqu8 [dst.ptr + i + 64], b;
+                        i += 128;
+                    }
+                    vzeroupper;
+                }
+                while i < dst.len {
+                    dst[i] = u8((u32(dst[i]) + u32(src[i])) & 255);
+                    i += 1;
+                }
+            }
+
+            export proc vector_clip_int32_avx512(dst:mut slice<i32>, src:slice<i32>, lo:i32, hi:i32) {
+                if dst.len > src.len { return; }
+                lease i:u64 = 0;
+                if dst.len >= 16 {
+                    lease lim:u64 = dst.len - 16;
+                    lease a:v512;
+                    lease lower:v512;
+                    lease upper:v512;
+                    vmovd xmm(lower), lo;
+                    vmovd xmm(upper), hi;
+                    vpbroadcastd lower, xmm(lower);
+                    vpbroadcastd upper, xmm(upper);
+                    while i <= lim {
+                        vpmaxsd a, lower, [src.ptr + i * 4];
+                        vpminsd a, a, upper;
+                        vmovdqu32 [dst.ptr + i * 4], a;
+                        i += 16;
+                    }
+                    vzeroupper;
+                }
+                while i < dst.len {
+                    lease x:i32 = src[i];
+                    x = select(x < lo, lo, x);
+                    dst[i] = select(x > hi, hi, x);
+                    i += 1;
+                }
+            }
+
+            export proc vector_clipf_avx512(dst:mut slice<f32>, src:slice<f32>, lo:f32, hi:f32) {
+                if dst.len > src.len { return; }
+                lease i:u64 = 0;
+                if dst.len >= 32 {
+                    lease lim:u64 = dst.len - 32;
+                    lease lower:v512;
+                    lease upper:v512;
+                    lease a:v512;
+                    lease b:v512;
+                    vbroadcastss lower, lo;
+                    vbroadcastss upper, hi;
+                    while i <= lim {
+                        vmaxps a, lower, [src.ptr + i * 4];
+                        vmaxps b, lower, [src.ptr + i * 4 + 64];
+                        vminps a, a, upper;
+                        vminps b, b, upper;
+                        vmovups [dst.ptr + i * 4], a;
+                        vmovups [dst.ptr + i * 4 + 64], b;
+                        i += 32;
+                    }
+                    vzeroupper;
+                }
+                while i < dst.len {
+                    dst[i] = min(max(lo, src[i]), hi);
+                    i += 1;
+                }
+            }
+
+            export proc scalarproduct_int16_avx512(a:slice<i16>, b:slice<i16>) -> i32 {
+                if a.len > b.len { return 0; }
+                lease total:i32 = 0;
+                lease i:u64 = 0;
+                if a.len >= 32 {
+                    lease lim:u64 = a.len - 32;
+                    lease acc:v512;
+                    lease t:v512;
+                    vpxord acc, acc, acc;
+                    while i <= lim {
+                        vmovdqu64 t, [a.ptr + i * 2];
+                        vpmaddwd t, t, [b.ptr + i * 2];
+                        vpaddd acc, acc, t;
+                        i += 32;
+                    }
+                    vextracti64x4 ymm(t), acc, 1;
+                    vpaddd ymm(acc), ymm(acc), ymm(t);
+                    vextracti128 xmm(t), ymm(acc), 1;
+                    vpaddd xmm(acc), xmm(acc), xmm(t);
+                    vpshufd xmm(t), xmm(acc), 0xEE;
+                    vpaddd xmm(acc), xmm(acc), xmm(t);
+                    vpshufd xmm(t), xmm(acc), 0x55;
+                    vpaddd xmm(acc), xmm(acc), xmm(t);
+                    vmovd total, xmm(acc);
+                    vzeroupper;
+                }
+                while i < a.len {
+                    total += i32(a[i]) * i32(b[i]);
+                    i += 1;
+                }
+                return total;
+            }
+
+            export proc high_avx512(s:mut slice<u32>) {
+                if s.len < 16 { return; }
+                vmovdqu32 zmm16, [s.ptr];
+                vpaddd zmm17, zmm16, zmm16;
+                vpaddd zmm18, zmm17, zmm16;
+                vpaddd zmm19, zmm18, zmm16;
+                vpaddd zmm20, zmm19, zmm16;
+                vpaddd zmm21, zmm20, zmm16;
+                vpaddd zmm22, zmm21, zmm16;
+                vpaddd zmm23, zmm22, zmm16;
+                vpaddd zmm24, zmm23, zmm16;
+                vpaddd zmm25, zmm24, zmm16;
+                vpaddd zmm26, zmm25, zmm16;
+                vpaddd zmm27, zmm26, zmm16;
+                vpaddd zmm28, zmm27, zmm16;
+                vpaddd zmm29, zmm28, zmm16;
+                vpaddd zmm30, zmm29, zmm16;
+                vpaddd zmm31, zmm30, zmm16;
+                vmovdqu32 [s.ptr], zmm31;
+                vzeroupper;
+            }
+            """)?
+        for index in [0u64, 2] {
+            let .Safe(body) = xm.procs[index].body else { assert false; return }
+            let rotated = false
+            for pc in 0..body.len() {
+                if body[pc] is .Jcc { cond: .LeU, target_pc } && target_pc.to_u64() < pc {
+                    let first = target_pc.to_u64()
+                    assert pc == first + 8 && body[pc - 1] is .CmpReg { .. }
+                    assert body[first - 1] is .Jcc { cond: .GtU, .. }
+                    assert body[first + 4] is .VecStore { mem, .. } && mem.bytes == 64
+                    assert body[first + 5] is .VecStore { mem, .. } && mem.addr.disp == 64
+                    rotated = true
+                }
+            }
+            assert rotated
+        }
+        link_and_run(xm, """
+            extern void add_bytes_avx512(uint8_t *,uint64_t,const uint8_t *,uint64_t);
+            extern void vector_clip_int32_avx512(int32_t *,uint64_t,const int32_t *,uint64_t,int32_t,int32_t);
+            extern void vector_clipf_avx512(float *,uint64_t,const float *,uint64_t,float,float);
+            extern int32_t scalarproduct_int16_avx512(const int16_t *,uint64_t,const int16_t *,uint64_t);
+            extern void high_avx512(uint32_t *,uint64_t);
+
+            int main(void) {
+                if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512bw")) return 0;
+                uint8_t d[390], s[390];
+                int32_t x[390], y[390];
+                float f[390], g[390];
+                int16_t a[390], b[390];
+                for (int n = 0; n <= 388; ++n) {
+                    int32_t dot = 0;
+                    for (int i = 0; i < 390; ++i) {
+                        d[i] = 13*i+5;
+                        s[i] = 17*i-1;
+                        x[i] = i%89-44;
+                        f[i] = x[i]*0.25f;
+                        y[i] = 99;
+                        g[i] = 99.f;
+                        a[i] = i%67-31;
+                        b[i] = i%113-53;
+                        if (i && i <= n) dot += a[i]*b[i];
+                    }
+                    add_bytes_avx512(d+1,n,s+1,n);
+                    vector_clip_int32_avx512(y+1,n,x+1,n,-13,27);
+                    vector_clipf_avx512(g+1,n,f+1,n,-3.5f,6.75f);
+                    if (scalarproduct_int16_avx512(a+1,n,b+1,n) != dot) return 1;
+                    for (int i = 0; i < 390; ++i) {
+                        int live = i && i <= n;
+                        if (d[i] != (uint8_t)(13*i+5+(live ? s[i] : 0))) return 2;
+                        if (y[i] != (!live ? 99 : x[i]<-13 ? -13 : x[i]>27 ? 27 : x[i])) return 3;
+                        if (g[i] != (!live ? 99.f : f[i]<-3.5f ? -3.5f : f[i]>6.75f ? 6.75f : f[i])) return 4;
+                    }
+                }
+                uint32_t w[16];
+                for (int i = 0; i < 16; ++i) w[i] = i+1;
+                high_avx512(w,16);
+                for (int i = 0; i < 16; ++i) if (w[i] != (uint32_t)(16*(i+1))) return 5;
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "T2.4A Lean verifies every high base and index with a displaced full tuple" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64(+avx512f); global data:[u64;32]; export proc sib() {}", .None)
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let body: Vec<mallow.isa.MachInsn> = []
+        let regs: Vec<mallow.isa.MachReg> = [.R8, .R9, .R10, .R11, .R12, .R13, .R14, .R15]
+        let data = mallow.isa.MachMem { width: .W64, addr: mallow.isa.MachAddress {
+            base: .None, index: .None, scale: 1, disp: 0, global_rid: .Some(0)
+        } }
+        for i in 0..regs.len() {
+            let base = regs[i]
+            let index = regs[7 - i]
+            body.push(.MovReg { w: .W64, dst: .Rax, src: base })
+            body.push(.MovReg { w: .W64, dst: .Rcx, src: index })
+            body.push(.Lea { w: .W64, dst: base, mem: data })
+            body.push(.MovImm { w: .W64, dst: index, imm: 1 })
+            let mem = mallow.isa.MachVecMem { addr: edge_addr(base, .Some(index), 4, 64), bytes: 64 }
+            let v = mallow.isa.MachVecOperand { reg: .V29, w: .W512 }
+            body.push(.VecLoad { op: .Vmovdqu32, dst: v, aligned: false, mem })
+            body.push(.VecAluMem { op: .Vpaddd, dst: v, lhs: v, mem })
+            body.push(.VecStore { op: .Vmovdqu32, src: v, aligned: false, mem })
+            body.push(.MovReg { w: .W64, dst: base, src: .Rax })
+            body.push(.MovReg { w: .W64, dst: index, src: .Rcx })
+        }
+        body.push(.Ret)
+        xm.procs[0].body = .Safe(body)
+        xm.procs[0].used_globals = [0]
+        let cert = serialize_lean_cert(c.ir, xm, .Inproc)?
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, deterministic_object(xm)?) is .Ok
+        let tmp = std.r#test.TempDir.with_prefix("mw_evex_sib_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        compare_evex(tmp.path(), xm, 24)?
+    }
+}
+
+test "T2.4A allocator uses all ZMM registers and keeps narrow views in the VEX bank" {
+    provide { mallow.verify.MwCert } {
+        let src = "target x86_64(+avx512f, +avx2); export proc pressure() {"
+        for i in 0..32 { src.push("lease a$i:v512; vpxord a$i, a$i, a$i;\n") }
+        for i in 1..32 { src.push("vpaddd a0, a0, a$i;\n") }
+        src.push("vpaddd ymm(a31), ymm(a31), ymm(a0); vzeroupper; }")
+        let xm = verified_probe(src)?
+        let .Safe(body) = xm.procs[0].body else { assert false; return }
+        let regs: Set<u8> = Set.new()
+        for ins in body {
+            if ins is .VecPure { op: .RRR { op: .Vpxord, dst, .. } } { let _ = regs.insert(dst.reg.number()) }
+            if ins is .VecPure { op: .RRR { dst, .. } } && dst.w is .W256 { assert dst.reg.number() < 16 }
+        }
+        assert regs.len() == 32
+    }
+}
+
+// Include both VEX widths and exact prefix bytes. Other instructions (e.g.
+// mov immediates) can differ in length between GAS and the direct encoder.
+priv fn mask_bytes(path: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dump = mallow.verify.elf_tool("objdump", ["-dw", "-M", "intel", path.clone()])?
+    let result: Vec<str> = []
+    for line in dump.lines() {
+        let parts = line.split("\t")
+        if parts.len() >= 3 && (parts[2].starts_with("kmov") || parts[2].starts_with("bzhi") || parts[2].contains("{k")) {
+            result.push(parts[1].trim())
+        }
+    }
+    result
+}
+
+@timeout(ms: 60000)
+test "T2.4B GNU as and Lean agree for both BZHI widths, all KMOVs, masks, merge and zero loads and stores" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64(+bmi2, +avx512f, +avx512bw); export proc forms() {}", .None)
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let tmp = std.r#test.TempDir.with_prefix("mw_mask_bytes_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for n in 1..=7 {
+            let .Some(mask) = mallow.isa.mask_reg(n.to_u8()) else { assert false; return }
+            // The zero prefix must suppress every access, even with no region
+            // and a displaced address using extended base and index registers.
+            let body: Vec<mallow.isa.MachInsn> = [
+                .MovImm { w: .W64, dst: .Rcx, imm: 0 },
+                .MovImm { w: .W64, dst: .R10, imm: -1 },
+                .Bzhi { w: .W32, dst: .Rax, src: .R10, count: .Rcx },
+                .Bzhi { w: .W64, dst: .R11, src: .R10, count: .Rcx },
+                .KmovFromGpr { w: .W16, dst: mask, src: .Rax },
+                .KmovFromGpr { w: .W32, dst: mask, src: .Rax },
+                .KmovFromGpr { w: .W64, dst: .K0, src: .Rax },
+                .KmovFromGpr { w: .W16, dst: mask, src: .R11 },
+                .KmovFromGpr { w: .W32, dst: mask, src: .R11 },
+                .KmovFromGpr { w: .W64, dst: mask, src: .R11 },
+            ]
+            for i in 16..32 {
+                let .Some(reg) = mallow.isa.vec_reg(i.to_u8()) else { assert false; return }
+                let v = mallow.isa.MachVecOperand { reg, w: .W512 }
+                let mem = mallow.isa.MachVecMem { addr: edge_addr(.R9, .Some(.R8), 4, 64), bytes: 64 }
+                for m in ["vmovdqu8", "vmovdqu32", "vmovdqu64", "vmovups"] {
+                    let .Some(load) = mallow.isa.vec_load_op(m) else { assert false; return }
+                    let .Some(store) = mallow.isa.vec_store_op(m) else { assert false; return }
+                    for zeroing in [true, false] { body.push(.VecLoadMasked { op: load, dst: v, mask, zeroing, mem }) }
+                    body.push(.VecStoreMasked { op: store, src: v, mask, mem })
+                }
+            }
+            body.push(.Ret)
+            let count = body.len()
+            xm.procs[0].body = .Safe(body)
+            let cert = serialize_lean_cert(c.ir, xm)?
+            assert mallow.verify.check_cert_text_inproc(cert.cert_text) is .Ok
+            let elf = deterministic_object(xm)?
+            assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+            std.sys.Fs.write("$dir/direct.o", elf)?
+            compare_gas(dir, xm, count)?
+            let actual = mask_bytes("$dir/direct.o")?
+            assert actual.len() == 200 && actual == mask_bytes("$dir/ref.o")?
+        }
+    }
+}
+
+test "T2.4B direct Lean-checked ELF masked tails touch neither guard page for all lengths 0..129" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_mask_guard_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", "-Wall", "-Wextra", "-Werror", "../tests/csrc/masked_guard_test.c", "-o", "$dir/live"]
+        for name in ["hello_add_bytes", "vector_clipf"] {
+            let src = std.sys.Fs.read_text("../examples/$name.mlw")?
+            let xm = verified_probe(src)?
+            let .Safe(body) = xm.procs[0].body else { assert false; return }
+            let loops: u64 = 0
+            let masks: u64 = 0
+            let stores: u64 = 0
+            for pc in 0..body.len() {
+                if body[pc] is .Jcc { target_pc, .. } | .Jmp { target_pc } && target_pc.to_u64() < pc { loops += 1 }
+                if body[pc] is .KmovFromGpr { dst: .K1, .. } { masks += 1 }
+                if body[pc] is .VecStoreMasked { mask: .K1, .. } { stores += 1 }
+            }
+            assert loops == 1 && masks == 1 && stores == 1
+            std.sys.Fs.write("$dir/$name.o", deterministic_object(xm)?)?
+            cc.args.push("$dir/$name.o")
+        }
+        let _ = std.sys.Process.run(cc)?
+        let _ = std.sys.Process.run(std.sys.command("$dir/live"))?
+    }
+}
+
+test "SysV bool uses only the low byte of register, stack and external return words" {
+    provide { std.sys.Host } {
+        run_direct("""
+            target x86_64;
+            extern proc low_byte(x:u64) -> bool;
+            export proc reg_bit(x:bool) -> u32 { return select(x, 1, 0); }
+            export proc stack_bit(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,x:bool) -> u32 {
+                if x { return 1; } return 0;
+            }
+            export proc call_bit(x:u64) -> u32 { return select(low_byte(x), 1, 0); }
+            """, """
+            uint64_t low_byte(uint64_t x) { return x; }
+            uint32_t reg_bit(uint64_t), call_bit(uint64_t);
+            uint32_t stack_bit(int,int,int,int,int,int,uint64_t);
+            int main(void) {
+                for (unsigned i = 0; i < 256; ++i) {
+                    uint64_t x = UINT64_C(0xffffffffffffff00) | i;
+                    if (reg_bit(x) != !!i || stack_bit(0,0,0,0,0,0,x) != !!i || call_bit(x) != !!i) return 1;
+                }
+                return 0;
+            }
+            """)?
+    }
+}

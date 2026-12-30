@@ -1,0 +1,197 @@
+namespace mallow.verify
+
+/// Private-proc identity keyed by `(module_id, proc_id)` (Round 7 P0-1 permanent fix!).
+@derive(Copy, Eq, Hash, Show)
+pub struct ProcKey {
+    pub module_id: u32
+    pub proc_id: u32
+}
+
+/// Summary of one verified callee exported to callers in callee-first order.
+pub struct CalleeSummary {
+    pub key: ProcKey
+    pub name: str
+    pub is_io: bool
+    pub is_unsafe: bool
+    pub return_pool_tag: PoolTag
+    pub ensures_preds: Vec<mallow.ir.IrPred>
+    pub requires_preds: Vec<mallow.ir.IrPred>
+    pub io_submitted_params: Vec<u32>
+    pub io_submitted_globals: Vec<u32>
+    pub total_stack_bytes: u32
+}
+
+/// Call-graph, acyclicity (`E0356`), topological rank, and static stack-depth report.
+pub struct CallGraphReport {
+    pub order: Vec<u64>
+    pub ranks: Vec<u32>
+    pub local_stack: Vec<u32>
+    pub total_stack: Vec<u32>
+    pub max_stack_bytes: u32
+    pub keys: Vec<ProcKey>
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+/// Analyze module call graph:
+/// - Keys every proc by `(module_id, proc_id)` (Round 7 P0-1)
+/// - Verifies strict acyclicity (`E0356`) across all calls
+/// - Produces callee-first topological order + strictly decreasing call ranks for Lean
+/// - Computes exact bottom-up `max_stack_bytes` (including `slot_frame_bytes`, callee-saved
+///   pushes, and 8-byte return addresses on x86-64)
+pub fn analyze_callgraph(ir: mallow.ir.IrModule, module_id: u32) -> CallGraphReport {
+    let n = ir.procs.len()
+    let diags: Vec<mallow.diag.Diag> = []
+    let name_to_idx: Map<str, u64> = Map.new()
+    let keys: Vec<ProcKey> = []
+
+    for i in 0..n {
+        let pr = ir.procs[i]
+        name_to_idx.insert(pr.name.clone(), i)
+        keys.push(ProcKey { module_id, proc_id: pr.id })
+    }
+
+    // Build adjacency list of internal calls
+    let adj: Vec<Vec<u64>> = []
+    let has_extern_call: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let pr = ir.procs[i]
+        let callees: Vec<u64> = []
+        for op in pr.ops {
+            if op is .Call { callee, .. } {
+                if name_to_idx.get_cloned(callee) is .Some(ci) {
+                    if !callees.contains(ci) {
+                        callees.push(ci)
+                    }
+                } else if !is_math_intrinsic(callee) {
+                    has_extern_call[i] = true
+                }
+            }
+        }
+        adj.push(move callees)
+    }
+
+    // 3-color DFS producing callee-first postorder and catching any cycle (E0356)
+    let color: Vec<u8> = Vec.filled(n, 0u8)
+    let order: Vec<u64> = []
+    let found_cycle = false
+    for i in 0..n {
+        if color[i] == 0 {
+            if dfs_topo(i, adj, mut color, mut order) is .Some(bad) {
+                found_cycle = true
+                let pr = ir.procs[bad]
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0356",
+                    pr.span,
+                    "call graph cycle involving procedure '${pr.name}' is forbidden",
+                    "Mallow requires an acyclic call graph for static stack bounds"
+                ))
+                break
+            }
+        }
+    }
+
+    if found_cycle {
+        order = []
+        for i in 0..n {
+            order.push(i)
+        }
+    }
+
+    let ranks: Vec<u32> = Vec.filled(n, 0u32)
+    for pos in 0..order.len() {
+        ranks[order[pos]] = pos.to_u32()
+    }
+
+    // Compute exact local & bottom-up total stack depth
+    let local_stack: Vec<u32> = Vec.filled(n, 0u32)
+    let total_stack: Vec<u32> = Vec.filled(n, 0u32)
+    let call_ret_cost: u32 = match ir.target {
+        .X86_64 => 8
+        .Arm64 => 16
+        .Wasm32 => 0
+        .Ptx => 0
+    }
+
+    for i in 0..n {
+        local_stack[i] = compute_local_stack_bytes(ir.procs[i])
+    }
+
+    let max_stack: u32 = 0
+    for pi in order {
+        let loc = local_stack[pi]
+        let worst = loc
+        let callees = adj[pi].clone()
+        for ci in callees {
+            let child_total = total_stack[ci]
+            let needed = loc + call_ret_cost + child_total
+            if needed > worst {
+                worst = needed
+            }
+        }
+        if has_extern_call[pi] {
+            let ext_needed = loc + call_ret_cost
+            if ext_needed > worst {
+                worst = ext_needed
+            }
+        }
+        total_stack[pi] = worst
+        if worst > max_stack {
+            max_stack = worst
+        }
+    }
+
+    CallGraphReport {
+        order
+        ranks
+        local_stack
+        total_stack
+        max_stack_bytes: max_stack
+        keys
+        diags
+    }
+}
+
+priv fn dfs_topo(
+    u: u64,
+    adj: Vec<Vec<u64>>,
+    mut color: Vec<u8>,
+    mut order: Vec<u64>
+) -> Option<u64> {
+    color[u] = 1
+    let neighbors = adj[u].clone()
+    for v in neighbors {
+        if color[v] == 1 {
+            return .Some(v)
+        }
+        if color[v] == 0 {
+            if dfs_topo(v, adj, mut color, mut order) is .Some(bad) {
+                return .Some(bad)
+            }
+        }
+    }
+    color[u] = 2
+    order.push(u)
+    .None
+}
+
+/// Local stack frame bytes for one proc: 16B-aligned slot frame + saved callee-saved regs (up to 6 * 8B).
+pub fn compute_local_stack_bytes(pr: mallow.ir.IrProc) -> u32 {
+    if pr.target is .Ptx {
+        return 0
+    }
+    let saved_count: u32 = 0
+    for v in pr.vals {
+        if v.is_saved {
+            saved_count += 1
+        }
+    }
+    let clamped = if saved_count > 6 { 6 } else { saved_count }
+    // Callee-saved pushes (8B each) + 16B-aligned slot frame
+    pr.slot_frame_bytes + clamped * 8
+}
+
+pub fn is_math_intrinsic(name: str) -> bool {
+    name == "rcp_f32" || name == "exp2_f32" || name == "sqrt_f32" || name == "rsqrt_f32"
+        || name == "sin_f32" || name == "cos_f32" || name == "fma" || name == "fma_f32"
+        || name == "min" || name == "max" || name == "min_u64" || name == "max_u64"
+}

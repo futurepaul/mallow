@@ -1,0 +1,64 @@
+namespace mallow.verify
+
+pub extern service MwCert {
+    fn schema_fingerprint() -> u64 = "mw_cert_schema_fingerprint"
+    fn decode_mach_stream(data: [u8]) -> u64 = "mw_cert_decode_mach_stream"
+    fn abi_version() -> u32 = "mw_cert_abi_version"
+    fn check_wire_with_policy(policy: [u8], cert: [u8]) -> u32 = "mw_cert_check_wire_with_policy"
+    fn check_object_with_policy(policy: [u8], wire: [u8], elf: [u8]) -> u32 = "mw_cert_check_object_with_policy"
+    fn check_wire(data: [u8]) -> u32 = "mw_cert_check_wire"
+    fn check_text(data: [u8]) -> u32 = "mw_cert_check_text"
+}
+
+@derive(Copy, Eq, Show)
+pub enum MachCheckStatus {
+    Ok
+    Rejected
+    ParseError
+    InitError
+    LimitExceeded
+}
+
+pub fn check_cert_wire_inproc(policy: [u8], bytes: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_wire_with_policy(policy, bytes))
+}
+
+pub fn check_object_wire_inproc(policy: [u8], cert_wire: [u8], elf_bytes: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_object_with_policy(policy, cert_wire, elf_bytes))
+}
+
+pub fn check_cert_text_inproc(cert_text: str) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_text(cert_text))
+}
+
+/// Validate the generated wire framing, fingerprint and every instruction
+/// with the linked Lean decoder before projecting a text certificate.
+pub fn check_mach_insns(insns: [mallow.isa.MachInsn]) -> MachCheckStatus needs { MwCert } {
+    if insns.len() > std.u32.MAX.to_u64() { return .LimitExceeded }
+    match probe_mach_stream(mallow.isa.encode_mach_stream(insns)) {
+        .Ok(count) => if count.to_u64() == insns.len() { .Ok } else { .Rejected }
+        .Err(status) => status
+    }
+}
+
+/// Structural wire probe only. Success returns the number of well-formed instructions.
+pub fn probe_mach_stream(data: [u8]) -> Result<u32, MachCheckStatus> needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .Err(.InitError) }
+    let result = MwCert.decode_mach_stream(data)
+    let status = mach_status(result.to_u32())
+    if status is .Ok { return .Ok((result >> 32).to_u32()) }
+    .Err(status)
+}
+
+priv fn mach_status(code: u32) -> MachCheckStatus {
+    match code {
+        0 => .Ok
+        1 => .Rejected
+        2 => .ParseError
+        4 => .LimitExceeded
+        _ => .InitError
+    }
+}

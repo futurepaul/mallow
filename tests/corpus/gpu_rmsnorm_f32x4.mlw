@@ -1,0 +1,85 @@
+target x86_64, ptx;
+
+const WG_SIZE = 256;
+
+const NUM_WARPS = 8;
+
+law rmsnorm_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32
+}
+
+gpu proc rmsnorm_f32x4(
+  x: buffer<f32>,
+  weight: buffer<f32>,
+  out: mut buffer<f32>,
+  eps: f32,
+) workgroup(WG_SIZE)
+  requires weight.len >= x.len
+  requires out.len >= x.len
+{
+  shared warp_sums: [f32; NUM_WARPS];
+  if x.len == 0 {
+    return;
+  }
+  lease tid: index<u32> = local_id.x;
+  lease lane: u32 = tid & 31;
+  lease warp: u32 = tid >> 5;
+  lease n: u32 = u32(x.len);
+  lease vec_end: u32 = n & 4294967292;
+  lease sum_sq: f32 = 0.0;
+  lease idx: u32 = tid << 2;
+  while idx + 4 <= vec_end {
+    if u64(idx) + 4 <= x.len {
+      lease xv: f32x4 = ld_v4_f32(x, idx);
+      lease sq: f32x4 = xv * xv;
+      sum_sq += (sq.x + sq.y) + (sq.z + sq.w);
+    }
+    idx += 1024;
+  }
+  if tid < 4 {
+    lease tail_i: u32 = vec_end + tid;
+    if u64(tail_i) < x.len {
+      lease xt: f32 = x[tail_i];
+      sum_sq += xt * xt;
+    }
+  }
+  sum_sq += warp_shfl_down_f32(sum_sq, 16);
+  sum_sq += warp_shfl_down_f32(sum_sq, 8);
+  sum_sq += warp_shfl_down_f32(sum_sq, 4);
+  sum_sq += warp_shfl_down_f32(sum_sq, 2);
+  sum_sq += warp_shfl_down_f32(sum_sq, 1);
+  if lane == 0 {
+    warp_sums[warp] = sum_sq;
+  }
+  barrier();
+  lease total: f32 = 0.0;
+  if tid < NUM_WARPS {
+    total = warp_sums[tid];
+  }
+  total += warp_shfl_down_f32(total, 4);
+  total += warp_shfl_down_f32(total, 2);
+  total += warp_shfl_down_f32(total, 1);
+  if tid == 0 {
+    lease mean_sq: f32 = total / f32(n);
+    warp_sums[0] = rsqrt_f32(mean_sq + eps);
+  }
+  barrier();
+  lease inv_rms: f32 = warp_sums[0];
+  lease j: u32 = tid << 2;
+  while j + 4 <= vec_end {
+    if u64(j) + 4 <= x.len {
+      lease xv2: f32x4 = ld_v4_f32(x, j);
+      lease wv: f32x4 = ld_v4_f32(weight, j);
+      st_v4_f32(out, j, (xv2 * inv_rms) * wv);
+    }
+    j += 1024;
+  }
+  if tid < 4 {
+    lease tail_j: u32 = vec_end + tid;
+    if u64(tail_j) < x.len {
+      lease xt2: f32 = x[tail_j];
+      lease wt2: f32 = weight[tail_j];
+      out[tail_j] = (xt2 * inv_rms) * wt2;
+    }
+  }
+}

@@ -1,0 +1,507 @@
+// examples/assemblium/dom_core.mlw
+// 100%-SAFE, Lean-certified x86-64 DOM tree & attribute core ported from
+// abedelez/assemblium/src/dom/html.asm using Constitution Phase 1 Goose typed pools.
+//
+// Zero `unsafe`, zero bare `ptr`, zero pointers in memory, zero recursion:
+// - Nodes live in `pool<DomPoolNode>` indexed exclusively by `index<u32 in DomPoolNode>`.
+// - Attributes live in `pool<DomPoolAttr>` indexed exclusively by `index<u32 in DomPoolAttr>`.
+// - Attribute/text bytes live in a flat `slice<u8>` arena referenced by `(off, len)` offsets.
+// - Mixing node and attribute indices is rejected statically at compile time (`E0359`).
+
+target x86_64;
+
+import target "../../std/std";
+
+const DOM_NONE_NODE     = 0xFFFFFFFF;
+const DOM_NONE_ATTR     = 0xFFFFFFFF;
+const DOM_NODE_ELEMENT  = 1;
+const DOM_NODE_TEXT     = 2;
+const DOM_NODE_DOCUMENT = 3;
+
+// 32-byte pure-data DOM header (zero pointers in memory).
+// `next_node` and `next_attr` carry pool tags so bump allocation stays `E0359`-clean.
+layout DomPoolHeader {
+  next_node: index<u32 in DomPoolNode>,
+  next_attr: index<u32 in DomPoolAttr>,
+  body_node: index<u32 in DomPoolNode>,
+  dirty:     u32,
+  text_used: u32,
+  title_off: u32,
+  title_len: u32,
+  _pad:      u32,
+}
+
+// 64-byte (exact 1 cache line) pure-data DOM node: zero pointers in memory!
+layout DomPoolNode {
+  node_type:     u32,
+  tag_id:        u32,
+  parent:        index<u32 in DomPoolNode>,
+  first_child:   index<u32 in DomPoolNode>,
+  last_child:    index<u32 in DomPoolNode>,
+  next_sibling:  index<u32 in DomPoolNode>,
+  first_attr:    index<u32 in DomPoolAttr>,
+  text_off:      u32,
+  text_len:      u32,
+  flags:         u32,
+  style_fg:      u32,
+  style_bg:      u32,
+  img_index:     i32,
+  style_scale:   u8,
+  style_display: u8,
+  style_weight:  u8,
+  style_flags:   u8,
+  _pad0:         u32,
+  _pad1:         u32,
+}
+
+// 32-byte (power-of-2) pure-data DOM attribute entry: arena offsets + typed next index.
+layout DomPoolAttr {
+  name_off: u32,
+  name_len: u32,
+  val_off:  u32,
+  val_len:  u32,
+  next:     index<u32 in DomPoolAttr>,
+  _pad0:    u32,
+  _pad1:    u32,
+  _pad2:    u32,
+}
+
+// 24-byte pure-data attribute descriptor for 6-register SysV64 lookup/insert calls.
+layout DomAttrSpec {
+  node:     index<u32 in DomPoolNode>,
+  name_off: u32,
+  name_len: u32,
+  val_off:  u32,
+  val_len:  u32,
+  _pad:     u32,
+}
+
+law dom_pool_layouts_exact {
+  sizeof(DomPoolHeader) == 32
+    && sizeof(DomPoolNode) == 64
+    && cache_lines(DomPoolNode) == 1
+    && is_pow2(sizeof(DomPoolNode))
+    && offsetof(DomPoolNode, parent) == 8
+    && offsetof(DomPoolNode, first_child) == 12
+    && offsetof(DomPoolNode, last_child) == 16
+    && offsetof(DomPoolNode, next_sibling) == 20
+    && offsetof(DomPoolNode, first_attr) == 24
+    && sizeof(DomPoolAttr) == 32
+    && is_pow2(sizeof(DomPoolAttr))
+    && offsetof(DomPoolAttr, next) == 16
+    && sizeof(DomAttrSpec) == 24
+}
+
+// ============================================================================
+// dom_init / dom_reset — pure-data header lifecycle
+// ============================================================================
+export proc dom_init(hdr: mut ptr<DomPoolHeader>) {
+  hdr.next_node = 0;
+  hdr.next_attr = 0;
+  hdr.body_node = DOM_NONE_NODE;
+  hdr.dirty = 0;
+  hdr.text_used = 0;
+  hdr.title_off = 0;
+  hdr.title_len = 0;
+  return;
+}
+
+export proc dom_reset(hdr: mut ptr<DomPoolHeader>) {
+  hdr.next_node = 0;
+  hdr.next_attr = 0;
+  hdr.body_node = DOM_NONE_NODE;
+  hdr.dirty = 0;
+  hdr.text_used = 0;
+  hdr.title_off = 0;
+  hdr.title_len = 0;
+  return;
+}
+
+// ============================================================================
+// dom_arena_strdup — bounds-checked NUL-terminated copy into byte arena
+// Returns starting offset (>= 0) on success, or -1 if arena capacity exceeded.
+// ============================================================================
+export proc dom_arena_strdup(
+  hdr: mut ptr<DomPoolHeader>,
+  arena: mut slice<u8>,
+  src: slice<u8>
+) -> i64 {
+  lease saved used: u64 = 0;
+  lease saved rem: u64 = 0;
+  lease saved need: u64 = src.len;
+  lease dst_i: u64 = 0;
+  lease ch: u32 = 0;
+  lease res: i64 = 0;
+
+  used = hdr.text_used;
+  if used >= arena.len { return -1; }
+  rem = arena.len;
+  rem -= used;
+  if need >= rem { return -1; }
+
+  for idx in 0..src.len {
+    ch = src[idx];
+    dst_i = used;
+    dst_i += idx;
+    if dst_i >= arena.len { return -1; }
+    arena[dst_i] = ch;
+  }
+
+  dst_i = used;
+  dst_i += src.len;
+  if dst_i >= arena.len { return -1; }
+  arena[dst_i] = 0;
+  dst_i += 1;
+
+  rem = 0xFFFFFFFF;
+  if dst_i > rem { return -1; }
+  hdr.text_used = u32(dst_i);
+  res = used;
+  return res;
+}
+
+// ============================================================================
+// dom_alloc_node — bump-allocates a `DomPoolNode` and optionally links into `parent`
+// Returns typed `index<u32 in DomPoolNode>`, or `DOM_NONE_NODE` if pool is full.
+// ============================================================================
+export proc dom_alloc_node(
+  hdr: mut ptr<DomPoolHeader>,
+  nodes: mut pool<DomPoolNode>,
+  ntype: u32,
+  tag_id: u32,
+  parent: index<u32 in DomPoolNode>
+) -> index<u32 in DomPoolNode> {
+  lease saved slot: index<u32 in DomPoolNode> = 0;
+  lease saved next_slot: index<u32 in DomPoolNode> = 0;
+  lease saved prev_last: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease saved none_node: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease saved none_attr: index<u32 in DomPoolAttr> = DOM_NONE_ATTR;
+
+  slot = hdr.next_node;
+  if slot >= nodes.len { return none_node; }
+  if slot == DOM_NONE_NODE { return none_node; }
+
+  next_slot = slot;
+  next_slot += 1;
+  hdr.next_node = next_slot;
+
+  nodes[slot].node_type = ntype;
+  nodes[slot].tag_id = tag_id;
+  nodes[slot].parent = parent;
+  nodes[slot].first_child = none_node;
+  nodes[slot].last_child = none_node;
+  nodes[slot].next_sibling = none_node;
+  nodes[slot].first_attr = none_attr;
+  nodes[slot].text_off = 0;
+  nodes[slot].text_len = 0;
+  nodes[slot].flags = 0;
+  nodes[slot].style_fg = 0;
+  nodes[slot].style_bg = 0;
+  nodes[slot].img_index = -1;
+  nodes[slot].style_scale = 1;
+  nodes[slot].style_display = 0;
+  nodes[slot].style_weight = 0;
+  nodes[slot].style_flags = 0;
+
+  if parent < slot {
+    prev_last = nodes[parent].last_child;
+    if prev_last < nodes.len {
+      nodes[prev_last].next_sibling = slot;
+      nodes[parent].last_child = slot;
+    } else {
+      nodes[parent].first_child = slot;
+      nodes[parent].last_child = slot;
+    }
+  } else {
+    nodes[slot].parent = none_node;
+  }
+
+  return slot;
+}
+
+export proc dom_create_node(
+  hdr: mut ptr<DomPoolHeader>,
+  nodes: mut pool<DomPoolNode>,
+  ntype: u32,
+  tag_id: u32
+) -> index<u32 in DomPoolNode> {
+  lease none_node: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease res: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  res = dom_alloc_node(hdr: hdr, nodes: nodes, ntype: ntype, tag_id: tag_id, parent: none_node);
+  return res;
+}
+
+export proc dom_create_element(
+  hdr: mut ptr<DomPoolHeader>,
+  nodes: mut pool<DomPoolNode>,
+  tag_id: u32
+) -> index<u32 in DomPoolNode> {
+  lease none_node: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease res: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  res = dom_alloc_node(
+    hdr: hdr,
+    nodes: nodes,
+    ntype: DOM_NODE_ELEMENT,
+    tag_id: tag_id,
+    parent: none_node
+  );
+  return res;
+}
+
+// ============================================================================
+// dom_remove_child — unlinks `child` from `parent`'s intrusive child list
+// Returns `child` on success, or `DOM_NONE_NODE` if not found / OOB.
+// ============================================================================
+export proc dom_remove_child(
+  hdr: mut ptr<DomPoolHeader>,
+  nodes: mut pool<DomPoolNode>,
+  parent: index<u32 in DomPoolNode>,
+  child: index<u32 in DomPoolNode>
+) -> index<u32 in DomPoolNode> {
+  lease saved prev: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease saved cur: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease saved nxt: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease saved none_node: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease saved cnt: index<u32 in DomPoolNode> = 0;
+  lease found: u32 = 0;
+
+  cnt = hdr.next_node;
+  if parent >= cnt { return none_node; }
+  if child >= cnt { return none_node; }
+  if parent >= nodes.len { return none_node; }
+  if child >= nodes.len { return none_node; }
+
+  cur = nodes[parent].first_child;
+  for step in 0..nodes.len {
+    if cur >= nodes.len { break; }
+    if cur == child {
+      found = 1;
+      break;
+    }
+    prev = cur;
+    cur = nodes[cur].next_sibling;
+  }
+
+  if found == 0 { return none_node; }
+
+  nxt = nodes[child].next_sibling;
+  if prev < nodes.len {
+    nodes[prev].next_sibling = nxt;
+  } else {
+    nodes[parent].first_child = nxt;
+  }
+
+  cur = nodes[parent].last_child;
+  if cur == child {
+    nodes[parent].last_child = prev;
+  }
+
+  nodes[child].parent = none_node;
+  nodes[child].next_sibling = none_node;
+  hdr.dirty = 1;
+  return child;
+}
+
+// ============================================================================
+// dom_append_child — detaches `child` from any old parent and appends to `parent`
+// Returns `child` on success, or `DOM_NONE_NODE` on error.
+// ============================================================================
+export proc dom_append_child(
+  hdr: mut ptr<DomPoolHeader>,
+  nodes: mut pool<DomPoolNode>,
+  parent: index<u32 in DomPoolNode>,
+  child: index<u32 in DomPoolNode>
+) -> index<u32 in DomPoolNode> {
+  lease saved hdr_s: mut ptr<DomPoolHeader> = hdr;
+  lease saved par_s: index<u32 in DomPoolNode> = parent;
+  lease saved ch_s: index<u32 in DomPoolNode> = child;
+  lease saved none_node: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+  lease aux: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+
+  aux = hdr_s.next_node;
+  if par_s >= aux { return none_node; }
+  if ch_s >= aux { return none_node; }
+  if par_s >= nodes.len { return none_node; }
+  if ch_s >= nodes.len { return none_node; }
+  if par_s == ch_s { return none_node; }
+
+  aux = nodes[ch_s].parent;
+  if aux < nodes.len {
+    aux = dom_remove_child(hdr: hdr_s, nodes: nodes, parent: aux, child: ch_s);
+  }
+
+  nodes[ch_s].parent = par_s;
+  nodes[ch_s].next_sibling = none_node;
+
+  aux = nodes[par_s].last_child;
+  if aux < nodes.len {
+    nodes[aux].next_sibling = ch_s;
+    nodes[par_s].last_child = ch_s;
+  } else {
+    nodes[par_s].first_child = ch_s;
+    nodes[par_s].last_child = ch_s;
+  }
+
+  hdr_s.dirty = 1;
+  return ch_s;
+}
+
+// ============================================================================
+// dom_count_children — bounded sibling traversal returning direct child count
+// ============================================================================
+export proc dom_count_children(
+  nodes: pool<DomPoolNode>,
+  parent: index<u32 in DomPoolNode>
+) -> count<u64> {
+  lease saved total: count<u64> = 0;
+  lease saved cur: index<u32 in DomPoolNode> = DOM_NONE_NODE;
+
+  if parent < nodes.len {
+    cur = nodes[parent].first_child;
+    for step in 0..nodes.len {
+      if cur >= nodes.len { break; }
+      total += 1;
+      cur = nodes[cur].next_sibling;
+    }
+  }
+
+  return total;
+}
+
+// Helper: compares `arena[a_off..+spec.name_len]` vs `arena[spec.name_off..+spec.name_len]` (ASCII CI).
+proc dom_arena_eq_ci(
+  arena: slice<u8>,
+  a_off: u32,
+  spec: ptr<DomAttrSpec>
+) -> u64 {
+  lease saved b_off: u32 = 0;
+  lease saved n: count<u64> = 0;
+  lease pa: index<u64> = 0;
+  lease pb: index<u64> = 0;
+  lease ca: u32 = 0;
+  lease cb: u32 = 0;
+
+  b_off = spec.name_off;
+  n = spec.name_len;
+
+  for i in 0..n {
+    pa = a_off;
+    pa += i;
+    if pa >= arena.len { return 0; }
+    pb = b_off;
+    pb += i;
+    if pb >= arena.len { return 0; }
+    ca = arena[pa];
+    cb = arena[pb];
+    if ca >= 'A' {
+      if ca <= 'Z' { ca += 32; }
+    }
+    if cb >= 'A' {
+      if cb <= 'Z' { cb += 32; }
+    }
+    if ca != cb { return 0; }
+  }
+
+  return 1;
+}
+
+// ============================================================================
+// dom_get_attr — searches `head`'s `DomPoolAttr` list for ASCII CI name match
+// Returns matching `index<u32 in DomPoolAttr>`, or `DOM_NONE_ATTR` if not found.
+// ============================================================================
+export proc dom_get_attr(
+  attrs: pool<DomPoolAttr>,
+  arena: slice<u8>,
+  head: index<u32 in DomPoolAttr>,
+  spec: ptr<DomAttrSpec>
+) -> index<u32 in DomPoolAttr> {
+  lease saved cur: index<u32 in DomPoolAttr> = head;
+  lease saved step: index<u64> = 0;
+  lease saved spec_s: ptr<DomAttrSpec> = spec;
+  lease v1: u32 = 0;
+  lease v2: u32 = 0;
+  lease eq: u64 = 0;
+
+  loop {
+    if step >= attrs.len { break; }
+    if cur >= attrs.len { break; }
+    v1 = attrs[cur].name_len;
+    v2 = spec_s.name_len;
+    if v1 == v2 {
+      v1 = attrs[cur].name_off;
+      eq = dom_arena_eq_ci(arena: arena, a_off: v1, spec: spec_s);
+      if eq != 0 {
+        return cur;
+      }
+    }
+    if cur < attrs.len {
+      cur = attrs[cur].next;
+    }
+    step += 1;
+  }
+
+  return DOM_NONE_ATTR;
+}
+
+// ============================================================================
+// dom_set_attr — allocates a `DomPoolAttr` from `attrs` and prepends to `spec.node`
+// Returns new `index<u32 in DomPoolAttr>`, or `DOM_NONE_ATTR` if OOB / pool full.
+// ============================================================================
+export proc dom_set_attr(
+  hdr: mut ptr<DomPoolHeader>,
+  nodes: mut pool<DomPoolNode>,
+  attrs: mut pool<DomPoolAttr>,
+  spec: ptr<DomAttrSpec>
+) -> index<u32 in DomPoolAttr> {
+  lease saved node_idx: index<u32 in DomPoolNode> = 0;
+  lease saved node_cnt: index<u32 in DomPoolNode> = 0;
+  lease saved slot: index<u32 in DomPoolAttr> = 0;
+  lease saved next_slot: index<u32 in DomPoolAttr> = 0;
+  lease saved old_head: index<u32 in DomPoolAttr> = DOM_NONE_ATTR;
+  lease saved none_attr: index<u32 in DomPoolAttr> = DOM_NONE_ATTR;
+  lease tmp: u32 = 0;
+
+  node_idx = spec.node;
+  node_cnt = hdr.next_node;
+  slot = hdr.next_attr;
+
+  if node_idx >= node_cnt { return none_attr; }
+  if node_idx >= nodes.len { return none_attr; }
+  if slot >= attrs.len { return none_attr; }
+  if slot == DOM_NONE_ATTR { return none_attr; }
+
+  next_slot = slot;
+  next_slot += 1;
+  hdr.next_attr = next_slot;
+
+  tmp = spec.name_off;
+  attrs[slot].name_off = tmp;
+  tmp = spec.name_len;
+  attrs[slot].name_len = tmp;
+  tmp = spec.val_off;
+  attrs[slot].val_off = tmp;
+  tmp = spec.val_len;
+  attrs[slot].val_len = tmp;
+
+  old_head = nodes[node_idx].first_attr;
+  attrs[slot].next = old_head;
+  nodes[node_idx].first_attr = slot;
+  hdr.dirty = 1;
+  return slot;
+}
+
+// ============================================================================
+// dom_update_attr — updates an existing attribute's value span in-place
+// Returns 0 on success, or -1 if `attr_idx` is out of bounds.
+// ============================================================================
+export proc dom_update_attr(
+  attrs: mut pool<DomPoolAttr>,
+  attr_idx: index<u32 in DomPoolAttr>,
+  val_off: u32,
+  val_len: u32
+) -> i64 {
+  if attr_idx >= attrs.len { return -1; }
+  attrs[attr_idx].val_off = val_off;
+  attrs[attr_idx].val_len = val_len;
+  return 0;
+}

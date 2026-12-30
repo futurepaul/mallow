@@ -1,0 +1,1506 @@
+namespace mallow.ir
+
+/// Resolved, non-recursive type descriptor used throughout `MwIr`.
+@derive(Eq, Show)
+pub enum IrType {
+    Prim(mallow.syntax.PrimType)
+    Enum { name: str, repr: mallow.syntax.PrimType }
+    Layout(str)
+    Slice { elem_label: str, elem_size: u32, elem_align: u32, elem_is_ptr: bool, is_mut: bool }
+    Pool { layout_name: str, is_mut: bool }
+    Index { repr: mallow.syntax.PrimType, pool_layout: str }
+    Ptr { target_name: str, is_mut: bool, is_bare: bool }
+    Vram { elem_label: str, elem_size: u32, is_mut: bool }
+    Buffer { elem_label: str, elem_size: u32, is_mut: bool }
+    Array { elem_label: str, elem_size: u32, elem_align: u32, elem_is_ptr: bool, count: u32 }
+}
+
+/// Format an `IrType` for readable dumps and diagnostics.
+pub fn IrType.display(ty: IrType) -> str {
+    match ty {
+        .Prim(pt) => pt.name()
+        .Enum { name, repr } => {
+            let _ = repr
+            name.clone()
+        }
+        .Layout(name) => name.clone()
+        .Slice { elem_label, elem_size, elem_align, elem_is_ptr, is_mut } => {
+            let _ = elem_size
+            let _ = elem_align
+            let _ = elem_is_ptr
+            if is_mut { "mut slice<${elem_label}>" } else { "slice<${elem_label}>" }
+        }
+        .Pool { layout_name, is_mut } => {
+            if is_mut { "mut pool<${layout_name}>" } else { "pool<${layout_name}>" }
+        }
+        .Index { repr, pool_layout } => {
+            if pool_layout.is_empty() {
+                "index<${repr.name()}>"
+            } else {
+                "index<${repr.name()} in ${pool_layout}>"
+            }
+        }
+        .Ptr { target_name, is_mut, is_bare } => {
+            let pref = if is_mut { "mut " } else { "" }
+            if is_bare { "${pref}ptr" } else { "${pref}ptr<${target_name}>" }
+        }
+        .Vram { elem_label, elem_size, is_mut } => {
+            let _ = elem_size
+            if is_mut { "mut vram<${elem_label}>" } else { "vram<${elem_label}>" }
+        }
+        .Buffer { elem_label, elem_size, is_mut } => {
+            let _ = elem_size
+            if is_mut { "mut buffer<${elem_label}>" } else { "buffer<${elem_label}>" }
+        }
+        .Array { elem_label, elem_size, elem_align, elem_is_ptr, count } => {
+            let _ = elem_size
+            let _ = elem_align
+            let _ = elem_is_ptr
+            "[${elem_label}; ${count}]"
+        }
+    }
+}
+
+/// True if this type is a two-word fat descriptor `(ptr, len)`.
+pub fn IrType.is_fat_handle(ty: IrType) -> bool {
+    ty is .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. }
+}
+
+/// True if this type is floating-point scalar or vector.
+pub fn IrType.is_float(ty: IrType) -> bool {
+    if ty is .Prim(pt) {
+        return pt is .F16 | .F32 | .F32x4
+    }
+    false
+}
+
+/// Canonical hardware compute register width (`32` or `64` bits — NEVER 8 or 16!).
+/// Compact widths (`u8`, `i8`, `u16`, `i16`, `f16`) exist strictly as storage widths in memory.
+@derive(Copy, Eq, Show)
+pub enum ComputeWidth {
+    W32
+    W64
+}
+
+pub fn ComputeWidth.bits(w: ComputeWidth) -> u8 {
+    match w {
+        .W32 => 32
+        .W64 => 64
+    }
+}
+
+/// Explicit signedness for canonical compute operations.
+@derive(Copy, Eq, Show)
+pub enum Signedness {
+    Unsigned
+    Signed
+}
+
+/// Exact storage bit width of a type in memory (`8`, `16`, `32`, or `64`).
+pub fn IrType.storage_bits(ty: IrType) -> u8 {
+    match ty {
+        .Prim(.U8) | .Prim(.I8) | .Prim(.Bool)
+        | .Enum { repr: .U8, .. } | .Enum { repr: .I8, .. }
+        | .Index { repr: .U8, .. } | .Index { repr: .I8, .. } => 8
+        .Prim(.U16) | .Prim(.I16) | .Prim(.F16)
+        | .Enum { repr: .U16, .. } | .Enum { repr: .I16, .. }
+        | .Index { repr: .U16, .. } | .Index { repr: .I16, .. } => 16
+        .Prim(.U32) | .Prim(.I32) | .Prim(.F32)
+        | .Enum { repr: .U32, .. } | .Enum { repr: .I32, .. }
+        | .Index { repr: .U32, .. } | .Index { repr: .I32, .. } => 32
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. }
+        | .Array { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => 64
+    }
+}
+
+/// True if this type is a narrow sub-32-bit storage type (`u8`, `i8`, `u16`, `i16`, `bool`, `f16`).
+pub fn IrType.is_narrow_storage(ty: IrType) -> bool {
+    ty.storage_bits() < 32
+}
+
+/// Canonical signedness shared between IR, checker, and all backends.
+pub fn IrType.signedness(ty: IrType) -> Signedness {
+    match ty {
+        .Prim(.I8) | .Prim(.I16) | .Prim(.I32) | .Prim(.I64)
+        | .Prim(.F16) | .Prim(.F32) | .Prim(.F32x4)
+        | .Enum { repr: .I8 | .I16 | .I32 | .I64, .. }
+        | .Index { repr: .I8 | .I16 | .I32 | .I64, .. } => .Signed
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. }
+        | .Array { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => .Unsigned
+    }
+}
+
+/// Canonical hardware register compute width (`32` or `64`) for a type on `target`.
+pub fn IrType.compute_width(ty: IrType, target: mallow.syntax.TargetArch) -> ComputeWidth {
+    match ty {
+        .Prim(.U32) | .Prim(.I32) | .Prim(.F32)
+        | .Index { repr: .U32 | .I32, .. }
+        | .Enum { repr: .U32 | .I32, .. } => .W32
+        .Prim(.U8 | .I8 | .U16 | .I16 | .Bool | .F16)
+        | .Index { repr: .U8 | .I8 | .U16 | .I16, .. }
+        | .Enum { repr: .U8 | .I8 | .U16 | .I16, .. } => {
+            if target is .Wasm32 | .Ptx { .W32 } else { .W64 }
+        }
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. }
+        | .Array { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => .W64
+    }
+}
+
+/// Canonical register compute type for ALU operations (never 8-bit or 16-bit!).
+pub fn IrType.canonical_compute_type(ty: IrType, target: mallow.syntax.TargetArch) -> IrType {
+    match ty {
+        .Prim(.U8) | .Prim(.U16) => if target is .Wasm32 | .Ptx { .Prim(.U32) } else { .Prim(.U64) }
+        .Prim(.I8) | .Prim(.I16) => if target is .Wasm32 | .Ptx { .Prim(.I32) } else { .Prim(.I64) }
+        .Enum { repr, .. } => IrType.canonical_compute_type(.Prim(repr), target)
+        .Index { repr, .. } => IrType.canonical_compute_type(.Prim(repr), target)
+        .Prim(_) | .Ptr { .. } | .Slice { .. } | .Array { .. }
+        | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => ty.clone()
+    }
+}
+
+/// True if `name` collides with a reserved x86-64/ARM64 register or GAS operand keyword.
+pub fn is_reserved_asm_symbol(name: str) -> bool {
+    let s = name.trim()
+    if mallow.isa.parse_gpr(s).is_some()
+        || mallow.isa.is_xmm_reg(s)
+        || mallow.isa.is_ymm_reg(s)
+        || mallow.isa.is_zmm_reg(s)
+        || mallow.isa.parse_arm64_gpr(s).is_some()
+        || mallow.isa.is_arm64_vec_reg(s) {
+        return true
+    }
+    if s.len() == 3 && (s.starts_with("st") || s.starts_with("mm"))
+        && s.byte(2) >= '0' && s.byte(2) <= '7' { return true }
+    if s.len() >= 2 && s.starts_with("k") {
+        let n: Option<u8> = try std.num.parse_u8(s[1..])
+        if n is .Some(i) && i <= 7 { return true }
+    }
+    if s.len() >= 3 && s.starts_with("cr") {
+        let n: Option<u8> = try std.num.parse_u8(s[2..])
+        if n is .Some(i) && i <= 15 { return true }
+    }
+    s == "nzcv" || s == "and" || s == "shl" || s == "eq" || s == "st" || s == "ST" || s == "ip" || s == "flags"
+        || s == "rip" || s == "eip" || s == "rflags" || s == "eflags"
+        || s == "cs" || s == "ds" || s == "es" || s == "fs" || s == "gs" || s == "ss"
+        || s == "pc" || s == "cpsr"
+        || s == "byte" || s == "word" || s == "dword" || s == "qword"
+        || s == "xmmword" || s == "ymmword" || s == "zmmword" || s == "ptr" || s == "offset"
+        || s == "flat" || s == "short" || s == "near" || s == "far"
+}
+
+priv fn is_reserved_layout_name(name: str) -> bool {
+    name == "local_id" || name == "global_id" || name == "group_id" || name == "workgroup_size"
+        || name == "fat_handle" || name == "f32x4" || name == "u32x4"
+}
+
+/// One frozen field inside a `FrozenLayout`.
+pub struct FrozenField {
+    pub distinct_name: str = ""
+    pub name: str
+    pub ty: IrType
+    pub offset: u32
+    pub size: u32
+    pub align: u32
+    pub contains_ptr: bool
+}
+
+/// Frozen, fully-sized `layout` definition (Parallel Compiler Rule #2).
+pub struct FrozenLayout {
+    pub name: str
+    pub fields: Vec<FrozenField>
+    pub size: u32
+    pub align: u32
+    pub contains_ptr: bool
+    pub is_imported: bool
+    pub span: mallow.diag.Span
+}
+
+/// Frozen `enum` definition.
+pub struct FrozenEnum {
+    pub name: str
+    pub repr: mallow.syntax.PrimType
+    pub variants: Map<str, i64>
+    pub span: mallow.diag.Span
+}
+
+/// Frozen procedure parameter.
+pub struct FrozenParam {
+    pub distinct_name: str = ""
+    pub name: str
+    pub ty: IrType
+    pub span: mallow.diag.Span
+}
+
+/// Frozen static data (`rodata` or mutable `.bss` `global`) for emission and Lean `GLOBAL`.
+pub struct FrozenGlobal {
+    pub origin: str = ""
+    pub distinct_name: str = ""
+    pub id: u32
+    pub name: str
+    pub elem_ty: IrType
+    pub elem_layout: str
+    pub elem_size: u32
+    pub count: u32
+    pub total_bytes: u32
+    pub align: u32
+    pub is_mut: bool
+    pub is_export: bool
+    pub bytes: Vec<u8>
+    pub span: mallow.diag.Span
+}
+
+/// Structured operand in a `requires` / `ensures` contract predicate.
+@derive(Eq, Show)
+pub enum PredAtom {
+    Param(str)
+    ParamLen(str)
+    Ret
+    Const(i64)
+}
+
+/// One atomic comparison predicate extracted from `requires` / `ensures` clauses.
+@derive(Eq, Show)
+pub struct IrPred {
+    pub lhs: PredAtom
+    pub op: mallow.syntax.BinOp
+    pub rhs: PredAtom
+    pub text: str
+}
+
+/// Frozen procedure signature (Parallel Compiler Rule #1).
+pub struct FrozenProcSig {
+    pub ret_distinct: str = ""
+    pub id: u32
+    pub name: str
+    pub kind: mallow.syntax.ProcKind
+    pub is_export: bool
+    pub is_extern: bool
+    pub params: Vec<FrozenParam>
+    pub ret_ty: IrType
+    pub workgroup_size: u32
+    pub requires_clauses: Vec<str>
+    pub ensures_clauses: Vec<str>
+    pub requires_preds: Vec<IrPred>
+    pub ensures_preds: Vec<IrPred>
+    pub clobbers: Vec<str>
+    pub span: mallow.diag.Span
+}
+
+pub struct EquivLaw {
+    pub law_name: str
+    pub fast_proc: str
+    pub ref_proc: str
+    pub span: mallow.diag.Span
+}
+
+/// SSA definitions and expression views have separate identities because
+/// constructing or unwrapping a newtype reuses the operand's ValId.
+pub struct DistinctValues {
+    pub values: Map<u32, str> = Map.new()
+    pub expressions: Map<u32, str> = Map.new()
+}
+
+/// Immutable module-wide symbol & layout table computed BEFORE lowering any proc body.
+pub struct ModuleIndex {
+    pub protocols: Vec<mallow.syntax.ProtocolDecl> = []
+    pub equiv_laws: Vec<EquivLaw> = []
+    pub distinct_types: Map<str, mallow.syntax.DistinctTypeDef> = Map.new()
+    pub distinct_values: Map<str, DistinctValues> = Map.new()
+    pub target: mallow.syntax.TargetArch
+    pub target_features: Vec<str>
+    pub has_gpu_target: bool
+    pub layouts: Vec<FrozenLayout>
+    pub layout_by_name: Map<str, u64>
+    pub enums: Vec<FrozenEnum>
+    pub enum_by_name: Map<str, u64>
+    pub globals: Vec<FrozenGlobal>
+    pub global_by_name: Map<str, u64>
+    pub procs: Vec<FrozenProcSig>
+    pub proc_by_name: Map<str, u64>
+    pub consts: Map<str, i64>
+    pub const_types: Map<str, mallow.syntax.PrimType>
+    pub unsigned_consts: Set<str> = Set.new()
+    pub enum_values: Map<str, i64>
+    pub laws_checked: u32
+}
+
+/// Check if the active target declared a CPU feature (e.g. `"bmi2"` or `"+bmi2"`).
+pub fn ModuleIndex.empty(target: mallow.syntax.TargetArch) -> ModuleIndex {
+    ModuleIndex {
+        target
+        target_features: []
+        has_gpu_target: false
+        layouts: []
+        layout_by_name: Map.new()
+        enums: []
+        enum_by_name: Map.new()
+        globals: []
+        global_by_name: Map.new()
+        procs: []
+        proc_by_name: Map.new()
+        consts: Map.new()
+        const_types: Map.new()
+        enum_values: Map.new()
+        laws_checked: 0
+    }
+}
+
+/// Byte extent promised by a typed pointer or one pool element.
+pub fn ModuleIndex.resolve_pointee_size(idx: ModuleIndex, name: str) -> Option<u32> {
+    if idx.layout_by_name.get_cloned(name) is .Some(i) { return .Some(idx.layouts[i].size) }
+    if idx.enum_by_name.get_cloned(name) is .Some(i) { return .Some(idx.enums[i].repr.byte_size()) }
+    if idx.distinct_types.get_view(name) is .Some(d) { return .Some(d.base.byte_size()) }
+    if mallow.syntax.PrimType.parse(name) is .Some(pt) && !(pt is .Void) { return .Some(pt.byte_size()) }
+    .None
+}
+
+pub fn ModuleIndex.has_x86_f32(idx: ModuleIndex) -> bool {
+    idx.has_feature("avx") || idx.has_feature("avx2") || idx.has_feature("avx512f")
+}
+
+pub fn ModuleIndex.has_feature(idx: ModuleIndex, feat: str) -> bool {
+    let plus = if feat.starts_with("+") { feat.clone() } else { "+$feat" }
+    for f in idx.target_features {
+        if f == plus || f == feat {
+            return true
+        }
+    }
+    false
+}
+
+/// Result of Phase 3 signature & layout freeze.
+pub struct FreezeResult {
+    pub index: ModuleIndex
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+pub const MAX_WORKGROUP_SIZE: i64 = 1024
+pub const MAX_GPU_SHARED_BYTES: u32 = 49152
+
+/// Compute byte size and alignment of a resolved `IrType`.
+pub fn ir_type_size_align(idx: ModuleIndex, ty: IrType) -> (u32, u32) {
+    match ty {
+        .Prim(pt) => (pt.byte_size(), pt.align())
+        .Enum { name, repr } => {
+            let _ = name
+            (repr.byte_size(), repr.align())
+        }
+        .Layout(name) => {
+            if idx.layout_by_name.get_cloned(name) is .Some(li) {
+                let fl = idx.layouts[li]
+                return (fl.size, fl.align)
+            }
+            (0, 1)
+        }
+        .Slice { .. } => (16, 8)
+        .Pool { .. } => (16, 8)
+        .Vram { .. } => (16, 8)
+        .Buffer { .. } => (16, 8)
+        .Index { repr, pool_layout } => {
+            let _ = pool_layout
+            (repr.byte_size(), repr.align())
+        }
+        .Ptr { .. } => (8, 8)
+        .Array { elem_label, elem_size, elem_align, elem_is_ptr, count } => {
+            let _ = elem_label
+            let _ = elem_is_ptr
+            let total64 = elem_size.to_u64() * count.to_u64()
+            let total = if total64 > 2_147_483_647u64 { 2_147_483_647u32 } else { total64.to_u32() }
+            (total, elem_align)
+        }
+    }
+}
+
+/// Check whether an `IrType` directly is or transitively contains a pointer.
+pub fn ir_type_contains_ptr(idx: ModuleIndex, ty: IrType) -> bool {
+    match ty {
+        .Ptr { .. } => true
+        .Layout(name) => {
+            if idx.layout_by_name.get_cloned(name) is .Some(li) {
+                return idx.layouts[li].contains_ptr
+            }
+            false
+        }
+        .Array { elem_is_ptr, .. } => elem_is_ptr
+        .Slice { elem_is_ptr, .. } => elem_is_ptr
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => false
+    }
+}
+
+/// Resolve an AST `TypeId` into a frozen `IrType`.
+pub fn resolve_ast_type(
+    m: mallow.syntax.Module,
+    env: mallow.syntax.ComptimeEnv,
+    idx: ModuleIndex,
+    tid: mallow.syntax.TypeId,
+    mut diags: Vec<mallow.diag.Diag>
+) -> IrType {
+    let tn = m.types[tid.idx.to_u64()]
+    match tn.kind {
+        // The parser permits this ABI representation only on unsafe signatures.
+        .Opt(inner) => resolve_ast_type(m, env, idx, inner, mut diags)
+        .Prim(pt) => .Prim(pt)
+        .Named(name) => {
+            if idx.distinct_types.get_view(name) is .Some(d) { return .Prim(d.base) }
+            if idx.enum_by_name.get_cloned(name) is .Some(ei) {
+                return .Enum { name: name.clone(), repr: idx.enums[ei].repr }
+            }
+            if idx.layout_by_name.get_cloned(name) is .Some(_) {
+                return .Layout(name.clone())
+            }
+            diags.push(mallow.diag.Diag.at("E0301", tn.span, "unknown type '$name'"))
+            .Prim(.U64)
+        }
+        .Slice { elem, is_mut } => {
+            let et = resolve_ast_type(m, env, idx, elem, mut diags)
+            let sa = ir_type_size_align(idx, et)
+            let has_ptr = ir_type_contains_ptr(idx, et)
+            .Slice {
+                elem_label: et.display()
+                elem_size: sa.0
+                elem_align: sa.1
+                elem_is_ptr: has_ptr
+                is_mut
+            }
+        }
+        .Pool { layout_name, is_mut } => {
+            if !has_declared_layout(m, idx, layout_name) {
+                diags.push(mallow.diag.Diag.at("E0301", tn.span, "unknown pool layout '$layout_name'"))
+            }
+            .Pool { layout_name: layout_name.clone(), is_mut }
+        }
+        .Index { repr, pool_layout } => {
+            if !pool_layout.is_empty() && !has_declared_layout(m, idx, pool_layout) {
+                diags.push(mallow.diag.Diag.at("E0301", tn.span, "unknown pool layout '$pool_layout' in index type"))
+            }
+            .Index { repr, pool_layout: pool_layout.clone() }
+        }
+        .Count { repr } => .Prim(repr)
+        .Ptr { target_name, is_mut, is_bare } => {
+            // Pointers may refer to layouts still being frozen.
+            if !is_bare && idx.resolve_pointee_size(target_name).is_none() && !has_declared_layout(m, idx, target_name) {
+                diags.push(mallow.diag.Diag.at("E0301", tn.span, "unknown ptr target type '$target_name'"))
+            }
+            .Ptr { target_name: target_name.clone(), is_mut, is_bare }
+        }
+        .Vram { elem, is_mut } => {
+            let et = resolve_ast_type(m, env, idx, elem, mut diags)
+            let sa = ir_type_size_align(idx, et)
+            .Vram { elem_label: et.display(), elem_size: sa.0, is_mut }
+        }
+        .Buffer { elem, is_mut } => {
+            let et = resolve_ast_type(m, env, idx, elem, mut diags)
+            let sa = ir_type_size_align(idx, et)
+            .Buffer { elem_label: et.display(), elem_size: sa.0, is_mut }
+        }
+        .Array { elem, len_expr } => {
+            let et = resolve_ast_type(m, env, idx, elem, mut diags)
+            let sa = ir_type_size_align(idx, et)
+            let has_ptr = ir_type_contains_ptr(idx, et)
+            let cnt: u32 = if mallow.syntax.eval_comptime_expr(m, env, len_expr) is .Some(v) {
+                if v < 0 {
+                    diags.push(mallow.diag.Diag.at("E0302", tn.span, "array length must be non-negative"))
+                    0
+                } else if v > 2_147_483_647 || (sa.0.to_u64() > 0 && v.to_u64() > (2_147_483_647u64 / sa.0.to_u64())) {
+                    diags.push(mallow.diag.Diag.at("E0302", tn.span, "array byte size overflows maximum representable size (2 GiB)"))
+                    0
+                } else {
+                    v.to_u32()
+                }
+            } else {
+                diags.push(mallow.diag.Diag.at("E0201", tn.span, "array length must be a compile-time constant"))
+                0
+            }
+            .Array {
+                elem_label: et.display()
+                elem_size: sa.0
+                elem_align: sa.1
+                elem_is_ptr: has_ptr
+                count: cnt
+            }
+        }
+    }
+}
+
+// A scalar's nominal ID is its unique module-local name. For memory
+// containers the ID describes the stored element, keeping ABI labels primitive.
+priv fn distinct_name(m: mallow.syntax.Module, idx: ModuleIndex, tid: mallow.syntax.TypeId) -> str {
+    if idx.distinct_types.is_empty() { return "" }
+    match m.types[tid.idx.to_u64()].kind {
+        .Named(name) => if idx.distinct_types.contains(name) { name.clone() } else { "" }
+        .Slice { elem, .. } => distinct_name(m, idx, elem)
+        .Array { elem, .. } => distinct_name(m, idx, elem)
+        .Vram { elem, .. } => distinct_name(m, idx, elem)
+        .Buffer { elem, .. } => distinct_name(m, idx, elem)
+        _ => ""
+    }
+}
+
+priv fn equiv_operand(m: mallow.syntax.Module, id: mallow.syntax.ExprId) -> Option<str> {
+    match m.exprs[id.idx.to_u64()].kind {
+        .Call { callee, .. } => .Some(callee.clone())
+        .Ident(name) => .Some(name.clone())
+        .Paren(inner) => equiv_operand(m, inner)
+        _ => .None
+    }
+}
+
+priv fn freeze_equiv_law(m: mallow.syntax.Module, law: mallow.syntax.LawDecl) -> Option<EquivLaw> {
+    let expr = law.expr
+    while m.exprs[expr.idx.to_u64()].kind is .Paren(inner) { expr = inner }
+    let .Binary { op: .Eq, lhs, rhs } = m.exprs[expr.idx.to_u64()].kind else { return .None }
+    let .Some(fast_proc) = equiv_operand(m, lhs) else { return .None }
+    let .Some(ref_proc) = equiv_operand(m, rhs) else { return .None }
+    .Some(EquivLaw { law_name: law.name.clone(), fast_proc, ref_proc, span: law.span })
+}
+
+// Preserve geometry for error recovery, but never accept a failed fold.
+priv fn required_constant(
+    m: mallow.syntax.Module, env: mallow.syntax.ComptimeEnv, id: mallow.syntax.ExprId,
+    purpose: str, mut diags: Vec<mallow.diag.Diag>
+) -> i64 {
+    if mallow.syntax.eval_comptime_expr(m, env, id) is .Some(v) { return v }
+    diags.push(mallow.diag.Diag.at("E0302", m.exprs[id.idx.to_u64()].span, "$purpose requires a compile-time integer"))
+    0
+}
+
+/// Phase 3: Freeze all enum definitions, layout sizes/offsets, and procedure signatures,
+/// enforcing Mallow Constitution structural rules (`E0357`, `E0358`, `E0366`) before body lowering.
+pub fn freeze_module(
+    m: mallow.syntax.Module,
+    env: mallow.syntax.ComptimeEnv,
+    target: mallow.syntax.TargetArch
+) -> FreezeResult {
+    let diags: Vec<mallow.diag.Diag> = []
+    let target_features: Vec<str> = []
+    let has_gpu_target = false
+    for ts in m.targets {
+        if ts.arch is .Ptx {
+            has_gpu_target = true
+        }
+        if ts.arch == target {
+            for feat in ts.features {
+                target_features.push(feat.clone())
+            }
+        }
+    }
+    let const_types: Map<str, mallow.syntax.PrimType> = Map.new()
+    for c in m.consts {
+        if c.ty is .Some(tid) {
+            let tn = m.types[tid.idx.to_u64()]
+            if tn.kind is .Prim(pt) {
+                const_types.insert(c.name.clone(), pt)
+            }
+        }
+    }
+    let idx = ModuleIndex {
+        protocols: m.protocols.clone()
+        target
+        target_features
+        has_gpu_target
+        layouts: []
+        layout_by_name: Map.new()
+        enums: []
+        enum_by_name: Map.new()
+        globals: []
+        global_by_name: Map.new()
+        procs: []
+        proc_by_name: Map.new()
+        consts: env.consts.clone()
+        unsigned_consts: env.unsigned_consts.clone()
+        const_types
+        enum_values: env.enum_values.clone()
+        laws_checked: env.laws_checked
+    }
+
+    for d in m.distinct_types {
+        let conflict = mallow.syntax.PrimType.parse(d.name).is_some() || idx.distinct_types.contains(d.name)
+        for en in m.enums { if en.name == d.name { conflict = true } }
+        for l in m.layouts { if l.name == d.name { conflict = true } }
+        for pr in m.procs { if pr.name == d.name { conflict = true } }
+        for ep in m.extern_procs { if ep.name == d.name { conflict = true } }
+        if conflict {
+            diags.push(mallow.diag.Diag.at("E0302", d.span, "duplicate type or constructor '${d.name}'"))
+        } else {
+            idx.distinct_types.insert(d.name.clone(), d.clone())
+        }
+    }
+    for c in m.consts {
+        let tag = if env.distinct_consts.get_cloned(c.name) is .Some(i) {
+            let d = m.distinct_types[i]
+            idx.const_types.insert(c.name.clone(), d.base)
+            d.name.clone()
+        } else { "" }
+        if c.ty is .Some(tid) {
+            check_distinct(distinct_name(m, idx, tid), tag, c.span, mut diags)
+        }
+    }
+    for law in m.laws {
+        if law.equiv {
+            if freeze_equiv_law(m, law) is .Some(eq) {
+                idx.equiv_laws.push(eq)
+            } else {
+                diags.push(mallow.diag.Diag.at("E0302", law.span, "equiv law requires equality between two procedures or calls"))
+            }
+        }
+    }
+
+    let has_any_unsafe_proc = false
+    for pr in m.procs {
+        if pr.kind is .Unsafe {
+            has_any_unsafe_proc = true
+        }
+    }
+
+    // 1. Freeze enums
+    for e in m.enums {
+        if idx.enum_by_name.contains(e.name) || mallow.syntax.PrimType.parse(e.name).is_some() {
+            diags.push(mallow.diag.Diag.at("E0301", e.span, "duplicate or reserved enum name '${e.name}'"))
+            continue
+        }
+        let variants: Map<str, i64> = Map.new()
+        let seen: Set<i64> = Set.new()
+        let ty = IrType.Prim(e.repr)
+        let signed = is_signed_scalar(ty)
+        let mask = scalar_mask(ty.storage_bits().to_u64())
+        let max = if signed { mask >> 1 } else { mask }
+        let at_max = false
+        for v in e.variants {
+            let key = "${e.name}.${v.name}"
+            let .Some(val) = env.enum_values.get_cloned(key) else {
+                diags.push(mallow.diag.Diag.at("E0302", v.span, "unresolved discriminant for '$key'"))
+                continue
+            }
+            let high = if v.value is .Some(id) { mallow.syntax.comptime_unsigned(m, env, id) } else { !signed }
+            if (v.value.is_none() && at_max) || (val < 0 && high == signed)
+                || eval_const_cast(val.to_u64(), .Prim(.U64), ty) != val.to_u64() {
+                diags.push(mallow.diag.Diag.at("E0302", v.span, "discriminant for '$key' is out of range for ${ty.display()}"))
+            }
+            if !seen.insert(val) {
+                diags.push(mallow.diag.Diag.at("E0302", v.span, "duplicate discriminant for '$key'"))
+            }
+            variants.insert(v.name.clone(), val)
+            at_max = val.to_u64() == max
+        }
+        idx.enum_by_name.insert(e.name.clone(), idx.enums.len())
+        idx.enums.push(FrozenEnum { name: e.name.clone(), repr: e.repr, variants, span: e.span })
+    }
+
+    // 2. Freeze layouts (multi-pass for nested layouts)
+    let resolved_layout: Vec<bool> = Vec.filled(m.layouts.len(), false)
+    let seen_layout_names: Set<str> = Set.new()
+    for l in m.layouts {
+        if is_reserved_layout_name(l.name) || mallow.syntax.PrimType.parse(l.name).is_some() || idx.enum_by_name.contains(l.name) {
+            diags.push(mallow.diag.Diag.at("E0301", l.span, "layout name '${l.name}' is reserved"))
+        }
+        if !seen_layout_names.insert(l.name.clone()) {
+            diags.push(mallow.diag.Diag.at("E0301", l.span, "duplicate layout '${l.name}'"))
+        }
+    }
+
+    let max_rounds = m.layouts.len() + 2
+    for _ in 0..max_rounds {
+        let progressed = false
+        for li in 0..m.layouts.len() {
+            if resolved_layout[li] {
+                continue
+            }
+            let l = m.layouts[li]
+            if layout_deps_ready(m, idx, l) {
+                let min_align: u32 = if l.align_expr is .Some(ae) {
+                    let av = required_constant(m, env, ae, "layout alignment", mut diags)
+                    if av > 0 { av.to_u32() } else { 1 }
+                } else {
+                    1
+                }
+                let offset: u32 = 0
+                let max_align: u32 = min_align
+                let contains_ptr = false
+                let fields: Vec<FrozenField> = []
+                for f in l.fields {
+                    let fty = resolve_ast_type(m, env, idx, f.ty, mut diags)
+                    let sa = ir_type_size_align(idx, fty)
+                    let fsize = sa.0
+                    let falign = if l.is_packed { 1u32 } else if sa.1 == 0 { 1u32 } else { sa.1 }
+                    let fptr = ir_type_contains_ptr(idx, fty)
+                    if fptr {
+                        contains_ptr = true
+                    }
+                    offset = align_up_u32(offset, falign)
+                    fields.push(FrozenField {
+                        distinct_name: distinct_name(m, idx, f.ty)
+                        name: f.name.clone()
+                        ty: fty
+                        offset
+                        size: fsize
+                        align: falign
+                        contains_ptr: fptr
+                    })
+                    offset += fsize
+                    if falign > max_align {
+                        max_align = falign
+                    }
+                }
+                let total_size = if l.is_packed { offset } else { align_up_u32(offset, max_align) }
+                idx.layout_by_name.insert(l.name.clone(), idx.layouts.len())
+                idx.layouts.push(FrozenLayout {
+                    name: l.name.clone()
+                    fields
+                    size: total_size
+                    align: max_align
+                    contains_ptr
+                    is_imported: l.is_imported
+                    span: l.span
+                })
+                resolved_layout[li] = true
+                progressed = true
+            }
+        }
+        if !progressed {
+            break
+        }
+    }
+
+    for li in 0..m.layouts.len() {
+        if !resolved_layout[li] {
+            let l = m.layouts[li]
+            diags.push(mallow.diag.Diag.at(
+                "E0301",
+                l.span,
+                "could not resolve layout '${l.name}' (cyclic or unknown field type)"
+            ))
+        }
+    }
+
+    let has_any_safe_proc = for pr in m.procs {
+        if !(pr.kind is .Unsafe) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    // Constitution E0358: if safe procs exist (and no unsafe proc exists), local pointer-containing layouts are forbidden.
+    // Header-only modules (0 procs, e.g. `abi.mlw`) and unused imported layouts are allowed; any safe proc
+    // referencing a pointer-containing layout is still rejected by `check_safe_type_constitution`.
+    if !has_any_unsafe_proc && has_any_safe_proc {
+        for fl in idx.layouts {
+            if fl.contains_ptr && !fl.is_imported {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0358",
+                    fl.span,
+                    "pointer-containing layout '${fl.name}' is forbidden in safe Mallow",
+                    "replace pointer fields with Goose typed pool handles `index<u32 in Layout>`"
+                ))
+            }
+        }
+    }
+
+    // 2.5. Freeze read-only static data (`rodata`)
+    let gid: u32 = 0
+    for rd in m.rodatas {
+        if is_reserved_asm_symbol(rd.name) {
+            diags.push(mallow.diag.Diag.at("E0301", rd.span, "rodata symbol name '${rd.name}' collides with a reserved CPU register or assembler keyword"))
+        }
+        if idx.global_by_name.contains(rd.name) {
+            diags.push(mallow.diag.Diag.at("E0301", rd.span, "duplicate rodata '${rd.name}'"))
+            continue
+        }
+        let elem_ty: IrType = .Prim(.U8)
+        let elem_size: u32 = 1
+        let align: u32 = 16
+        if rd.align_expr is .Some(ae) {
+            let av = required_constant(m, env, ae, "rodata alignment", mut diags)
+            if av > 0 { align = av.to_u32() }
+        }
+        if rd.ty is .Some(rtid) {
+            let rty = resolve_ast_type(m, env, idx, rtid, mut diags)
+            if rty is .Array { elem_label, elem_size: esz, elem_align, .. } {
+                elem_size = if esz == 0 { 1 } else { esz }
+                if mallow.syntax.PrimType.parse(elem_label) is .Some(pt) {
+                    elem_ty = .Prim(pt)
+                }
+                if elem_align > align {
+                    align = elem_align
+                }
+            }
+        }
+        let bytes: Vec<u8> = []
+        let count: u32 = 0
+        if !rd.gen_body.is_empty() {
+            elem_size = if rd.emitted_elem_size == 0 { 1 } else { rd.emitted_elem_size }
+            elem_ty = if elem_size == 1 {
+                if rd.emitted_elem_signed { .Prim(.I8) } else { .Prim(.U8) }
+            } else if elem_size == 2 {
+                if rd.emitted_elem_signed { .Prim(.I16) } else { .Prim(.U16) }
+            } else if elem_size == 4 {
+                if rd.emitted_elem_signed { .Prim(.I32) } else { .Prim(.U32) }
+            } else {
+                if rd.emitted_elem_signed { .Prim(.I64) } else { .Prim(.U64) }
+            }
+            bytes = rd.emitted_bytes.clone()
+            count = bytes.len().to_u32() / elem_size
+        } else if rd.bytes_str is .Some(s) {
+            let raw = std.bytes.of_str(s)
+            bytes.append_move(move raw)
+            if rd.is_cstr {
+                bytes.push(0u8)
+            }
+            count = bytes.len().to_u32()
+        } else {
+            count = rd.values.len().to_u32()
+            for veid in rd.values {
+                let v = required_constant(m, env, veid, "rodata initializer", mut diags)
+                let uv = v.to_u64()
+                for bi in 0..elem_size.to_u64() {
+                    let sh = bi * 8
+                    let b = ((uv >> sh) & 255).to_u8()
+                    bytes.push(b)
+                }
+            }
+        }
+        let total_bytes = bytes.len().to_u32()
+        idx.global_by_name.insert(rd.name.clone(), idx.globals.len())
+        idx.globals.push(FrozenGlobal {
+            id: gid
+            name: rd.name.clone()
+            distinct_name: if rd.ty is .Some(tid) { distinct_name(m, idx, tid) } else { "" }
+            elem_ty
+            elem_layout: ""
+            elem_size
+            count
+            total_bytes
+            align
+            is_mut: false
+            is_export: rd.is_export
+            bytes
+            span: rd.span
+        })
+        gid += 1
+    }
+
+    // 2.6. Freeze mutable static globals (`global name: Type;`) into `.bss`
+    for gl in m.globals {
+        if is_reserved_asm_symbol(gl.name) {
+            diags.push(mallow.diag.Diag.at("E0301", gl.span, "global symbol name '${gl.name}' collides with a reserved CPU register or assembler keyword"))
+        }
+        if idx.global_by_name.contains(gl.name) {
+            diags.push(mallow.diag.Diag.at("E0301", gl.span, "duplicate global '${gl.name}'"))
+            continue
+        }
+        let gty = resolve_ast_type(m, env, idx, gl.ty, mut diags)
+        let sa = ir_type_size_align(idx, gty)
+        let total_bytes = if sa.0 == 0 { 8 } else { sa.0 }
+        let align = if sa.1 == 0 { 8 } else { sa.1 }
+        let elem_ty: IrType = gty.clone()
+        let elem_layout: str = ""
+        let elem_size: u32 = total_bytes
+        let count: u32 = 1
+        if gty is .Array { elem_label, elem_size: esz, count: cnt, .. } {
+            elem_size = if esz == 0 { 1 } else { esz }
+            count = cnt
+            if mallow.syntax.PrimType.parse(elem_label) is .Some(pt) {
+                elem_ty = .Prim(pt)
+            } else if idx.layout_by_name.contains(elem_label) {
+                elem_ty = .Layout(elem_label.clone())
+                elem_layout = elem_label.clone()
+            } else {
+                elem_ty = .Prim(.U8)
+            }
+        } else if gty is .Layout(lname) {
+            elem_layout = lname.clone()
+        }
+        idx.global_by_name.insert(gl.name.clone(), idx.globals.len())
+        idx.globals.push(FrozenGlobal {
+            id: gid
+            name: gl.name.clone()
+            distinct_name: distinct_name(m, idx, gl.ty)
+            elem_ty
+            elem_layout
+            elem_size
+            count
+            total_bytes
+            align
+            is_mut: true
+            is_export: gl.is_export
+            bytes: []
+            span: gl.span
+        })
+        gid += 1
+    }
+
+    // 3. Freeze procedure signatures + check Constitution rules on signatures
+    let proc_id: u32 = 0
+    for pr in m.procs {
+        if is_reserved_asm_symbol(pr.name) {
+            diags.push(mallow.diag.Diag.at(
+                "E0301",
+                pr.span,
+                "procedure name '${pr.name}' collides with a reserved CPU register or assembler keyword"
+            ))
+        }
+        if idx.proc_by_name.contains(pr.name) {
+            diags.push(mallow.diag.Diag.at("E0301", pr.span, "duplicate procedure '${pr.name}'"))
+            continue
+        }
+        let is_safe = !(pr.kind is .Unsafe)
+        let params: Vec<FrozenParam> = []
+        for param in pr.params {
+            let pty = resolve_ast_type(m, env, idx, param.ty, mut diags)
+            if is_safe {
+                check_safe_type_constitution(idx, pty, param.span, "parameter '${param.name}'", mut diags)
+            }
+            if pr.kind is .Gpu {
+                let gpu_ok = pty is .Buffer { .. } | .Vram { .. } | .Prim(_) | .Enum { .. } | .Index { .. }
+                if !gpu_ok {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0366",
+                        param.span,
+                        "gpu proc '${pr.name}' parameter '${param.name}: ${pty.display()}' is not supported on PTX",
+                        "gpu proc parameters must be `buffer<T>`, `vram<T>`, or scalar types"
+                    ))
+                }
+            } else if (target is .X86_64) && (pr.kind is .Safe) && pty.is_float() && !(pty is .Prim(.F32) && idx.has_x86_f32()) {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0302",
+                    param.span,
+                    "scalar floating-point parameter '${param.name}: ${pty.display()}' is not supported in x86_64 safe proc '${pr.name}'",
+                    "use scalar `f32` with +avx or +avx2"
+                ))
+            }
+            params.push(FrozenParam { name: param.name.clone(), ty: pty, span: param.span, distinct_name: distinct_name(m, idx, param.ty) })
+        }
+        let ret_ty: IrType = if pr.ret_ty is .Some(rtid) {
+            let rt = resolve_ast_type(m, env, idx, rtid, mut diags)
+            if is_safe {
+                check_safe_type_constitution(idx, rt, pr.span, "return type of '${pr.name}'", mut diags)
+            }
+            rt
+        } else {
+            .Prim(.Void)
+        }
+        if (pr.kind is .Gpu) && !(ret_ty is .Prim(.Void)) {
+            diags.push(mallow.diag.Diag.at(
+                "E0366",
+                pr.span,
+                "gpu proc '${pr.name}' must return `void` (got '${ret_ty.display()}')"
+            ))
+        }
+        if (target is .X86_64) && is_safe && !(pr.kind is .Gpu) && ret_ty.is_float() && !(ret_ty is .Prim(.F32) && idx.has_x86_f32()) {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0302",
+                pr.span,
+                "scalar floating-point return type '${ret_ty.display()}' is not supported in x86_64 safe proc '${pr.name}'",
+                "use scalar `f32` with +avx or +avx2"
+            ))
+        }
+
+        // GPU workgroup(N) check (E0366)
+        let wg_size: u32 = 0
+        if pr.kind is .Gpu {
+            if pr.workgroup_expr is .Some(wg_eid) {
+                if mallow.syntax.eval_comptime_expr(m, env, wg_eid) is .Some(v) {
+                    if v < 1 || v > MAX_WORKGROUP_SIZE || (v & (v - 1)) != 0 {
+                        diags.push(mallow.diag.Diag.with_help(
+                            "E0366",
+                            pr.span,
+                            "gpu proc '${pr.name}' workgroup($v) must be a power of 2 in 1..=1024",
+                            "use a power-of-2 workgroup size such as workgroup(64), workgroup(128), or workgroup(256)"
+                        ))
+                    } else {
+                        wg_size = v.to_u32()
+                    }
+                } else {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0366",
+                        pr.span,
+                        "gpu proc '${pr.name}' workgroup size must be a compile-time constant"
+                    ))
+                }
+            } else {
+                diags.push(mallow.diag.Diag.at(
+                    "E0366",
+                    pr.span,
+                    "gpu proc '${pr.name}' must declare workgroup(N)"
+                ))
+            }
+        }
+
+        let reqs: Vec<str> = []
+        let req_preds: Vec<IrPred> = []
+        for r in pr.requires_clauses {
+            reqs.push(format_clause_expr(m, r))
+            extract_preds(m, env, r, params, false, pr.span, mut req_preds, mut diags)
+        }
+        let enss: Vec<str> = []
+        let ens_preds: Vec<IrPred> = []
+        for e in pr.ensures_clauses {
+            enss.push(format_clause_expr(m, e))
+            extract_preds(m, env, e, params, true, pr.span, mut ens_preds, mut diags)
+        }
+
+        idx.proc_by_name.insert(pr.name.clone(), idx.procs.len())
+        idx.procs.push(FrozenProcSig {
+            id: proc_id
+            name: pr.name.clone()
+            ret_distinct: if pr.ret_ty is .Some(tid) { distinct_name(m, idx, tid) } else { "" }
+            kind: pr.kind
+            is_export: pr.is_export
+            is_extern: false
+            params
+            ret_ty
+            workgroup_size: wg_size
+            requires_clauses: reqs
+            ensures_clauses: enss
+            requires_preds: req_preds
+            ensures_preds: ens_preds
+            clobbers: []
+            span: pr.span
+        })
+        proc_id += 1
+    }
+
+    // 3b. Freeze `extern proc` declarations (callable across modules, verified by workspace checker!)
+    for ep in m.extern_procs {
+        if is_reserved_asm_symbol(ep.name) {
+            diags.push(mallow.diag.Diag.at(
+                "E0301",
+                ep.span,
+                "extern procedure name '${ep.name}' collides with a reserved CPU register or assembler keyword"
+            ))
+        }
+        if idx.proc_by_name.contains(ep.name) {
+            continue
+        }
+        let is_safe = !(ep.kind is .Unsafe)
+        let params: Vec<FrozenParam> = []
+        for param in ep.params {
+            let pty = resolve_ast_type(m, env, idx, param.ty, mut diags)
+            if is_safe {
+                check_safe_type_constitution(idx, pty, param.span, "extern parameter '${param.name}'", mut diags)
+            }
+            params.push(FrozenParam { name: param.name.clone(), ty: pty, span: param.span, distinct_name: distinct_name(m, idx, param.ty) })
+        }
+        let ret_ty: IrType = if ep.ret_ty is .Some(rtid) {
+            let rt = resolve_ast_type(m, env, idx, rtid, mut diags)
+            if is_safe {
+                check_safe_type_constitution(idx, rt, ep.span, "extern return type of '${ep.name}'", mut diags)
+            }
+            rt
+        } else {
+            .Prim(.Void)
+        }
+        let reqs: Vec<str> = []
+        let req_preds: Vec<IrPred> = []
+        for r in ep.requires_clauses {
+            reqs.push(format_clause_expr(m, r))
+            extract_preds(m, env, r, params, false, ep.span, mut req_preds, mut diags)
+        }
+        let enss: Vec<str> = []
+        let ens_preds: Vec<IrPred> = []
+        for e in ep.ensures_clauses {
+            enss.push(format_clause_expr(m, e))
+            extract_preds(m, env, e, params, true, ep.span, mut ens_preds, mut diags)
+        }
+        idx.proc_by_name.insert(ep.name.clone(), idx.procs.len())
+        idx.procs.push(FrozenProcSig {
+            id: proc_id
+            name: ep.name.clone()
+            ret_distinct: if ep.ret_ty is .Some(tid) { distinct_name(m, idx, tid) } else { "" }
+            kind: ep.kind
+            is_export: false
+            is_extern: true
+            params
+            ret_ty
+            workgroup_size: 0
+            requires_clauses: reqs
+            ensures_clauses: enss
+            requires_preds: req_preds
+            ensures_preds: ens_preds
+            clobbers: ep.clobbers.clone()
+            span: ep.span
+        })
+        proc_id += 1
+    }
+
+    // Integer difference constraints cannot model unordered float comparisons.
+    if target is .X86_64 {
+        for sig in idx.procs {
+            if sig.kind is .Gpu | .Unsafe { continue }
+            if has_float_pred(sig, sig.requires_preds) || has_float_pred(sig, sig.ensures_preds) {
+                diags.push(mallow.diag.Diag.at("E0302", sig.span, "floating-point comparisons in contracts are unsupported"))
+            }
+        }
+    }
+
+    // Predicates and laws bypass body lowering. Check identity before the
+    // solver sees only the primitive representations.
+    if !idx.distinct_types.is_empty() {
+        for pr in m.procs {
+            check_contract_tags(m, env, idx, pr.name, pr.requires_clauses, pr.ensures_clauses, mut diags)
+        }
+        for ep in m.extern_procs {
+            check_contract_tags(m, env, idx, ep.name, ep.requires_clauses, ep.ensures_clauses, mut diags)
+        }
+        for law in m.laws {
+            let tags: Map<str, str> = Map.new()
+            if law.for_proc is .Some(name) && idx.proc_by_name.get_cloned(name) is .Some(pi) {
+                let sig = idx.procs[pi]
+                tags.insert("result", sig.ret_distinct.clone())
+                if law.params.is_empty() {
+                    for p in sig.params { tags.insert(p.name.clone(), p.distinct_name.clone()) }
+                } else {
+                    for i in 0..std.num.min(law.params.len(), sig.params.len()) {
+                        let p = law.params[i]
+                        check_distinct(sig.params[i].distinct_name, distinct_name(m, idx, p.ty), p.span, mut diags)
+                    }
+                }
+            }
+            for p in law.params { tags.insert(p.name.clone(), distinct_name(m, idx, p.ty)) }
+            let _ = proof_tag(m, env, idx, tags, law.expr, mut diags)
+        }
+    }
+    FreezeResult { index: idx, diags }
+}
+
+/// Check Constitution rules E0357 (bare ptr) and E0358 (pointer-containing layout / ptr in memory)
+/// for a type used inside a safe procedure.
+pub fn check_safe_type_constitution(
+    idx: ModuleIndex,
+    ty: IrType,
+    span: mallow.diag.Span,
+    context: str,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    match ty {
+        .Ptr { target_name, is_mut, is_bare } => {
+            let _ = is_mut
+            if is_bare {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0357",
+                    span,
+                    "bare `ptr` is forbidden in safe proc ($context)",
+                    "use typed `slice<T>`, `pool<L>`, or `ptr<Layout>`"
+                ))
+            } else if idx.layout_by_name.get_cloned(target_name) is .Some(li) {
+                if idx.layouts[li].contains_ptr {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0358",
+                        span,
+                        "pointer-containing layout '$target_name' is forbidden in safe proc ($context)",
+                        "replace pointer fields with Goose `index<u32 in Layout>`"
+                    ))
+                }
+            }
+        }
+        .Layout(name) => {
+            if idx.layout_by_name.get_cloned(name) is .Some(li) {
+                if idx.layouts[li].contains_ptr {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0358",
+                        span,
+                        "pointer-containing layout '$name' is forbidden in safe proc ($context)",
+                        "replace pointer fields with Goose `index<u32 in Layout>`"
+                    ))
+                }
+            }
+        }
+        .Pool { layout_name, is_mut } => {
+            let _ = is_mut
+            if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
+                if idx.layouts[li].contains_ptr {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0358",
+                        span,
+                        "pool of pointer-containing layout '$layout_name' is forbidden in safe proc ($context)",
+                        "replace pointer fields with Goose `index<u32 in Layout>`"
+                    ))
+                }
+            }
+        }
+        .Slice { elem_label, elem_is_ptr, .. } => {
+            if elem_is_ptr {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0358",
+                    span,
+                    "slice element '$elem_label' contains pointers, forbidden in safe proc ($context)",
+                    "store pure data or `index<u32 in Layout>` in memory"
+                ))
+            }
+        }
+        .Array { elem_label, elem_is_ptr, .. } => {
+            if elem_is_ptr {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0358",
+                    span,
+                    "array element '$elem_label' contains pointers, forbidden in safe proc ($context)",
+                    "store pure data or `index<u32 in Layout>` in slot arrays"
+                ))
+            }
+        }
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Vram { .. } | .Buffer { .. } => {}
+    }
+}
+
+priv fn has_declared_layout(m: mallow.syntax.Module, idx: ModuleIndex, name: str) -> bool {
+    if idx.layout_by_name.contains(name) {
+        return true
+    }
+    for l in m.layouts {
+        if l.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn layout_deps_ready(m: mallow.syntax.Module, idx: ModuleIndex, l: mallow.syntax.LayoutDecl) -> bool {
+    for f in l.fields {
+        if !type_dep_ready(m, idx, f.ty) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn type_dep_ready(m: mallow.syntax.Module, idx: ModuleIndex, tid: mallow.syntax.TypeId) -> bool {
+    let tn = m.types[tid.idx.to_u64()]
+    match tn.kind {
+        .Named(name) => idx.enum_by_name.contains(name) || idx.layout_by_name.contains(name) || idx.distinct_types.contains(name)
+        .Array { elem, len_expr } => {
+            let _ = len_expr
+            type_dep_ready(m, idx, elem)
+        }
+        _ => true
+    }
+}
+
+pub fn align_up_u32(offset: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return offset
+    }
+    let rem = offset % align
+    if rem == 0 { offset } else { offset + (align - rem) }
+}
+
+priv fn check_contract_tags(
+    m: mallow.syntax.Module, env: mallow.syntax.ComptimeEnv, idx: ModuleIndex, name: str,
+    pre: Vec<mallow.syntax.ExprId>, post: Vec<mallow.syntax.ExprId>, mut diags: Vec<mallow.diag.Diag>
+) {
+    let .Some(pi) = idx.proc_by_name.get_cloned(name) else { return }
+    let sig = idx.procs[pi]
+    let tags: Map<str, str> = Map.new()
+    for p in sig.params { tags.insert(p.name.clone(), p.distinct_name.clone()) }
+    tags.insert("ret", sig.ret_distinct.clone())
+    for e in pre { let _ = proof_tag(m, env, idx, tags, e, mut diags) }
+    for e in post { let _ = proof_tag(m, env, idx, tags, e, mut diags) }
+}
+
+priv fn proof_tag(
+    m: mallow.syntax.Module, env: mallow.syntax.ComptimeEnv, idx: ModuleIndex,
+    tags: Map<str, str>, eid: mallow.syntax.ExprId, mut diags: Vec<mallow.diag.Diag>
+) -> str {
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .Ident(name) => {
+            if tags.get_cloned(name) is .Some(tag) { return tag }
+            if env.distinct_consts.get_cloned(name) is .Some(i) { return m.distinct_types[i].name.clone() }
+            ""
+        }
+        .Paren(inner) => proof_tag(m, env, idx, tags, inner, mut diags)
+        .Unary { op, operand } => {
+            let tag = proof_tag(m, env, idx, tags, operand, mut diags)
+            if op is .Not { "" } else { tag }
+        }
+        .Binary { op, lhs, rhs } => {
+            let l = proof_tag(m, env, idx, tags, lhs, mut diags)
+            let r = proof_tag(m, env, idx, tags, rhs, mut diags)
+            check_distinct(l, r, e.span, mut diags)
+            if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or { "" } else { l }
+        }
+        .Call { callee, args } => {
+            let pi = idx.proc_by_name.get_cloned(callee)
+            let mm = callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64"
+            let result = ""
+            for i in 0..args.len() {
+                let tag = proof_tag(m, env, idx, tags, args[i], mut diags)
+                if pi is .Some(p) && i < idx.procs[p].params.len() {
+                    check_distinct(idx.procs[p].params[i].distinct_name, tag, e.span, mut diags)
+                } else if callee == "select" && i > 0 {
+                    if i == 1 { result = tag } else { check_distinct(result, tag, e.span, mut diags) }
+                } else if mm {
+                    if i == 0 { result = tag } else { check_distinct(result, tag, e.span, mut diags) }
+                } else if callee != ".raw" {
+                    check_distinct("", tag, e.span, mut diags)
+                }
+            }
+            if pi is .Some(p) { return idx.procs[p].ret_distinct.clone() }
+            if idx.distinct_types.contains(callee) { return callee.clone() }
+            result
+        }
+        _ => ""
+    }
+}
+
+priv fn extract_preds(
+    m: mallow.syntax.Module,
+    env: mallow.syntax.ComptimeEnv,
+    eid: mallow.syntax.ExprId,
+    params: Vec<FrozenParam>,
+    is_ensures: bool,
+    fallback_span: mallow.diag.Span,
+    mut out: Vec<IrPred>,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    let e = m.exprs[eid.idx.to_u64()]
+    let sp = if e.span.line > 0 { e.span } else { fallback_span }
+    let clause_kw = if is_ensures { "ensures" } else { "requires" }
+    if e.kind is .Paren(inner) {
+        extract_preds(m, env, inner, params, is_ensures, sp, mut out, mut diags)
+        return
+    }
+    if e.kind is .Binary { op: .And, lhs, rhs } {
+        extract_preds(m, env, lhs, params, is_ensures, sp, mut out, mut diags)
+        extract_preds(m, env, rhs, params, is_ensures, sp, mut out, mut diags)
+        return
+    }
+    if e.kind is .Binary { op, lhs, rhs } {
+        if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne {
+            if extract_pred_atom(m, env, lhs) is .Some(la) {
+                if extract_pred_atom(m, env, rhs) is .Some(ra) {
+                    if validate_pred_atom(la, params, is_ensures, clause_kw, sp, mut diags)
+                        && validate_pred_atom(ra, params, is_ensures, clause_kw, sp, mut diags) {
+                        out.push(IrPred { lhs: la, op, rhs: ra, text: format_clause_expr(m, eid) })
+                    }
+                    return
+                }
+            }
+        }
+    }
+    diags.push(mallow.diag.Diag.with_help(
+        "E0302",
+        sp,
+        "unsupported `$clause_kw` contract expression '${format_clause_expr(m, eid)}'",
+        "contracts support conjunctions (`&&`) of comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) over parameters, `param.len`, `ret`, and compile-time constants"
+    ))
+}
+
+priv fn has_float_pred(sig: FrozenProcSig, preds: Vec<IrPred>) -> bool {
+    for p in preds {
+        if float_atom(sig, p.lhs) || float_atom(sig, p.rhs) { return true }
+    }
+    false
+}
+
+priv fn float_atom(sig: FrozenProcSig, atom: PredAtom) -> bool {
+    match atom {
+        .Ret => sig.ret_ty.is_float()
+        .Param(name) => sig.params.any({ p => p.name == name && p.ty.is_float() })
+        .ParamLen(_) | .Const(_) => false
+    }
+}
+
+priv fn validate_pred_atom(
+    atom: PredAtom,
+    params: Vec<FrozenParam>,
+    is_ensures: bool,
+    clause_kw: str,
+    sp: mallow.diag.Span,
+    mut diags: Vec<mallow.diag.Diag>
+) -> bool {
+    match atom {
+        .Const(_) => true
+        .Ret => {
+            if !is_ensures {
+                diags.push(mallow.diag.Diag.at("E0302", sp, "`ret` is only allowed in `ensures`, not `$clause_kw`"))
+                return false
+            }
+            true
+        }
+        .Param(nm) => {
+            for p in params {
+                if p.name == nm {
+                    if p.ty.is_fat_handle() {
+                        diags.push(mallow.diag.Diag.at("E0302", sp, "cannot compare fat handle '$nm' directly in `$clause_kw`; use '$nm.len'"))
+                        return false
+                    }
+                    return true
+                }
+            }
+            diags.push(mallow.diag.Diag.at("E0301", sp, "unknown parameter '$nm' in `$clause_kw` contract"))
+            false
+        }
+        .ParamLen(nm) => {
+            for p in params {
+                if p.name == nm {
+                    if !p.ty.is_fat_handle() {
+                        diags.push(mallow.diag.Diag.at("E0302", sp, "parameter '$nm' in `$clause_kw` has no `.len` field"))
+                        return false
+                    }
+                    return true
+                }
+            }
+            diags.push(mallow.diag.Diag.at("E0301", sp, "unknown parameter '$nm' in `$clause_kw` contract"))
+            false
+        }
+    }
+}
+
+priv fn extract_pred_atom(
+    m: mallow.syntax.Module,
+    env: mallow.syntax.ComptimeEnv,
+    eid: mallow.syntax.ExprId
+) -> Option<PredAtom> {
+    if mallow.syntax.eval_comptime_expr(m, env, eid) is .Some(v) {
+        return .Some(.Const(v))
+    }
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .Paren(inner) => extract_pred_atom(m, env, inner)
+        .Ident(name) => {
+            if name == "ret" {
+                .Some(.Ret)
+            } else {
+                .Some(.Param(name.clone()))
+            }
+        }
+        .Field { base, field } => {
+            if field == "len" {
+                let be = m.exprs[base.idx.to_u64()]
+                if be.kind is .Ident(pname) {
+                    return .Some(.ParamLen(pname.clone()))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn format_clause_expr(m: mallow.syntax.Module, eid: mallow.syntax.ExprId) -> str {
+    let e = m.exprs[eid.idx.to_u64()]
+    match e.kind {
+        .IntLit { value, raw } => {
+            let _ = value
+            raw.clone()
+        }
+        .FloatLit(s) => s.clone()
+        .BoolLit(b) => if b { "true" } else { "false" }
+        .Ident(s) => s.clone()
+        .Binary { op, lhs, rhs } => {
+            let l = format_clause_expr(m, lhs)
+            let r = format_clause_expr(m, rhs)
+            "$l ${op.symbol()} $r"
+        }
+        .Unary { op, operand } => {
+            let o = format_clause_expr(m, operand)
+            "${op.symbol()}$o"
+        }
+        .Field { base, field } => {
+            let b = format_clause_expr(m, base)
+            "$b.$field"
+        }
+        .Paren(inner) => "(${format_clause_expr(m, inner)})"
+        _ => "<expr>"
+    }
+}

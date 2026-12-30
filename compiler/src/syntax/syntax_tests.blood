@@ -1,0 +1,357 @@
+namespace mallow.syntax
+
+test "lexer scans literals operators and exact spans" {
+    let src = "const X = 0xff + 0b1010 + 1.5e2;\nlease c: u8 = 'A';\nx <<= 2; y >>= 1; a ..= b;"
+    let res = lex(src)
+    assert res.diags.is_empty()
+    assert res.tokens[0].kind is .KwConst
+    assert res.tokens[0].span.line == 1 && res.tokens[0].span.col == 1
+    assert res.tokens[3].kind is .IntLit && res.tokens[3].text == "0xff"
+    assert parse_int_lit("0xff") == .Some(255)
+    assert parse_int_lit("0b1010_0101") == .Some(165)
+    assert res.tokens[7].kind is .FloatLit && res.tokens[7].text == "1.5e2"
+    let found_shleq = false
+    let found_shreq = false
+    let found_dotdoteq = false
+    for tok in res.tokens {
+        if tok.kind is .ShlEq {
+            found_shleq = true
+        }
+        if tok.kind is .ShrEq {
+            found_shreq = true
+        }
+        if tok.kind is .DotDotEq {
+            found_dotdoteq = true
+        }
+    }
+    assert found_shleq && found_shreq && found_dotdoteq
+}
+
+test "lexer reports unterminated string and unknown char" {
+    let res = lex("const S = \"unterminated\nconst B = $;")
+    assert res.diags.len() == 2
+    assert mallow.diag.has_code(res.diags, "E0101")
+}
+
+test "parser handles target features enums layouts rodata and contracts" {
+    let src = """
+        target x86_64(+avx2, +bmi2), arm64, wasm32, ptx;
+        const N = 4;
+        rodata LUT: [u8; 4] = [1, 2, 3, 4];
+        enum Kind: u8 { A = 0, B = 1 }
+        layout Header { kind: Kind, pad: [u8; 3], len: u32 }
+        export proc check_hdr(h: ptr<Header>, xs: slice<u64>) -> u64
+          requires xs.len >= 1
+          ensures ret <= xs.len
+        {
+          lease saved acc: u64 = 0;
+          for i in 0..xs.len {
+            acc += xs[i];
+          }
+          return acc;
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    assert parsed.module.targets.len() == 4
+    assert parsed.module.targets[0].features.len() == 2
+    assert parsed.module.targets[0].features[0] == "+avx2"
+    assert parsed.module.targets[0].features[1] == "+bmi2"
+    assert parsed.module.consts.len() == 1
+    assert parsed.module.rodatas.len() == 1
+    assert parsed.module.enums.len() == 1
+    assert parsed.module.layouts.len() == 1
+    assert parsed.module.procs.len() == 1
+    assert parsed.module.procs[0].requires_clauses.len() == 1
+    assert parsed.module.procs[0].ensures_clauses.len() == 1
+}
+
+test "parser parses inline asm including dotted ptx mnemonics" {
+    let src = """
+        target x86_64, ptx;
+        gpu proc saxpy(a: f32, x: buffer<f32>, y: mut buffer<f32>) workgroup(64) {
+          lease gid: index<u32> = global_id.x;
+          if gid < x.len {
+            lease xv: f32 = x[gid];
+            lease yv: f32 = y[gid];
+            fma.rn.f32 yv, a, xv, yv;
+            y[gid] = yv;
+          }
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let found_asm = false
+    for st in parsed.module.stmts {
+        if st.kind is .Asm { mnemonic, operands } {
+            if mnemonic == "fma.rn.f32" && operands.len() == 4 {
+                found_asm = true
+            }
+        }
+    }
+    assert found_asm
+}
+
+test "parser rejects deleted legacy jsx constructs with E0103 migration hints" {
+    let src = """
+        target x86_64;
+        proc old_stuff(n: u64) {
+          <StackFrame size={64}>
+            <ForRange idx={i} len={n}>
+              <Loop>
+                <Leave />
+              </Loop>
+            </ForRange>
+          </StackFrame>
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.len() == 4
+    for d in parsed.diags {
+        assert d.code == "E0103"
+        assert !d.help.is_empty()
+    }
+}
+
+test "formatter is canonical and idempotent on messy source" {
+    let messy = "target x86_64(+avx2),arm64;const K=16;enum E:u8{A=0,B=2}layout S{a:E,pad:[u8;7],v:u64}export proc f(xs:slice<u64>,out:mut slice<u32>)->u64 requires out.len>=xs.len ensures ret<=out.len{slot tmp:[u32;4];lease acc:u64=0;for i in 0..xs.len{if xs[i]>0{acc+=1;}else if xs[i]==0{continue;}else{break;}}return acc;}"
+    let once = format_source(messy)
+    assert once.is_ok()
+    let .Ok(fmt1) = once else {
+        assert false
+        return
+    }
+    let twice = format_source(fmt1)
+    assert twice.is_ok()
+    let .Ok(fmt2) = twice else {
+        assert false
+        return
+    }
+    assert fmt1 == fmt2
+}
+
+test "expander evaluates comptime sizeof offsetof alignof is_pow2 and laws" {
+    let src = """
+        target x86_64;
+        const PAD = 7;
+        enum Tag: u8 { A = 0, B = 1 }
+        layout Entry { tag: Tag, pad: [u8; PAD], val: u64 }
+        const ENTRY_SZ = sizeof(Entry);
+        const VAL_OFF = offsetof(Entry, val);
+        law ok_law {
+          ENTRY_SZ == 16 && alignof(Entry) == 8 && VAL_OFF == 8 && is_pow2(ENTRY_SZ)
+        }
+        proc dummy() {
+          comptime if ENTRY_SZ == 16 {
+            lease x: u64 = VAL_OFF;
+          } else {
+            lease bad: u64 = 999;
+          }
+          return;
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let exp = expand_module(move parsed.module, .X86_64)
+    assert exp.diags.is_empty()
+    assert exp.env.consts.get_cloned("ENTRY_SZ") == .Some(16)
+    assert exp.env.consts.get_cloned("VAL_OFF") == .Some(8)
+    assert exp.env.laws_checked == 1
+    assert exp.module.procs[0].body.len() == 2
+}
+
+test "expander rejects false comptime law with E0205" {
+    let src = """
+        target x86_64;
+        layout Pair { a: u32, b: u32 }
+        law broken { sizeof(Pair) == 16 }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let exp = expand_module(move parsed.module, .X86_64)
+    assert mallow.diag.has_code(exp.diags, "E0205")
+}
+
+test "expander resolves match target and user jsx components hygienically" {
+    let src = """
+        target x86_64, arm64;
+        component AddTwice(dst, amt) {
+          lease tmp: u64 = amt;
+          dst += tmp;
+          dst += tmp;
+        }
+        proc bump(x: u64) -> u64 {
+          lease acc: u64 = x;
+          match target {
+            x86_64 => {
+              <AddTwice dst={acc} amt={3} />
+            }
+            arm64 => {
+              <AddTwice dst={acc} amt={5} />
+            }
+          }
+          return acc;
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let exp = expand_module(move parsed.module, .Arm64)
+    assert exp.diags.is_empty()
+    // lease acc + 3 expanded component stmts + return = 5 stmts
+    assert exp.module.procs[0].body.len() == 5
+}
+
+test "expander hygienically expands multi-call >6-arg inline proc" {
+    let src = """
+        target x86_64;
+        inline proc sum7(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+          lease t: u64 = a + b + c + d + e + f + g;
+          if t == 0 {
+            return 1;
+          }
+          return t;
+        }
+        export proc caller(x: u64) -> u64 {
+          lease r1: u64 = sum7(x, 1, 2, 3, 4, 5, 6);
+          lease r2: u64 = sum7(r1, 7, 8, 9, 10, 11, 12);
+          return r2;
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let exp = expand_module(move parsed.module, .X86_64)
+    assert exp.diags.is_empty()
+    // Two distinct InlineScope blocks emitted for r1 and r2
+    let scopes: u32 = 0
+    for sid in exp.module.procs[1].body {
+        if exp.module.stmts[sid.idx.to_u64()].kind is .InlineScope { .. } {
+            scopes += 1
+        }
+    }
+    assert scopes == 2
+}
+
+test "expander rejects self and mutual inline proc cycles with E0356" {
+    let self_rec = """
+        target x86_64;
+        inline proc self_loop(n: u64) -> u64 {
+          return self_loop(n);
+        }
+        proc entry(n: u64) -> u64 {
+          return self_loop(n);
+        }
+        """
+    let p1 = parse_source(self_rec)
+    assert p1.diags.is_empty()
+    let e1 = expand_module(move p1.module, .X86_64)
+    assert mallow.diag.has_code(e1.diags, "E0356")
+
+    let mutual_rec = """
+        target x86_64;
+        inline proc ping(n: u64) -> u64 {
+          return pong(n);
+        }
+        inline proc pong(n: u64) -> u64 {
+          return ping(n);
+        }
+        proc entry(n: u64) -> u64 {
+          return ping(n);
+        }
+        """
+    let p2 = parse_source(mutual_rec)
+    assert p2.diags.is_empty()
+    let e2 = expand_module(move p2.module, .X86_64)
+    assert mallow.diag.has_code(e2.diags, "E0356")
+}
+
+test "surface syntax round trips distinct match protocol and equiv" {
+    let src = """
+        type Off=distinct u32;
+        @repr(u8) enum Route{Html,Wasm,Other}
+        protocol GpuRing {
+          slots:3; states:Free|CpuWriting|GpuInFlight|FenceSignaled;
+          transition begin_write:Free->CpuWriting;
+          transition submit:CpuWriting->GpuInFlight;
+          transition signal:GpuInFlight->FenceSignaled;
+          transition recycle:FenceSignaled->Free;
+          invariant no_race:count(CpuWriting)<=1;
+          liveness:no_deadlock,always_can_reach(Free);
+        }
+        law same equiv(x:u32){fast(x)==slow(x)}
+        law bare equiv{fast==slow}
+        proc fast(x:u32)->u32{return Off(x).raw();}
+        proc slow(x:u32)->u32{return x;}
+        proc f(r:Route)->u32{match r {Route.Html|Route.Wasm=>return 1;,_=>{return 0;}}}
+        proc expr(r:Route){ match r {Route.Html => 1 + 2; _ => fast(4);} }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    assert parsed.module.distinct_types[0].base is .U32
+    assert parsed.module.enums[0].repr is .U8
+    let ring = parsed.module.protocols[0]
+    assert ring.slots == 3 && ring.states.len() == 4
+    assert ring.transitions[1].to_state == "GpuInFlight"
+    assert ring.invariants[0].bound == 1
+    assert ring.liveness[1] is .AlwaysCanReach(state) && state == "Free"
+    assert parsed.module.laws[0].equiv && parsed.module.laws[1].equiv
+    let .Ok(once) = format_source(src) else { assert false; return }
+    assert once.contains("type Off = distinct u32;")
+    assert once.contains("Off(x).raw()")
+    assert once.contains("Route.Html | Route.Wasm => {")
+    assert once.contains("Route.Html => 1 + 2;")
+    assert once.contains("law same equiv (x: u32)")
+    assert once.contains("invariant no_race: count(CpuWriting) <= 1;")
+    let .Ok(twice) = format_source(once) else { assert false; return }
+    assert once == twice
+}
+
+test "comptime laws diagnose s2 and ct while preserving signed comparisons" {
+    let src = """
+        target x86_64;
+        const BIG: u64 = 18446744073709551615;
+        const ALIAS = BIG;
+        export proc f(x: u64) -> u64 { return x; }
+        law s1 { (1 << 64) == 0 }
+        law s2 { 18446744073709551615 < 1 }
+        law s3 { nosuch(3) == 4 }
+        law every_u64_exceeds_max(x: u64) { x > BIG }
+        law ct { 18446744073709551615 < 1 }
+        law indirect { ALIAS <= 1 }
+        law signed { -1 < 1 && i64(BIG) < 0 }
+        law high_bit { (1 << 63) > 1 && is_pow2(1 << 63) && log2(BIG) == 63 }
+        law high { BIG > 1 && (BIG >> 63) == 1 && BIG / 2 == 9223372036854775807 }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let ex = expand_module(move parsed.module, .X86_64)
+    assert ex.diags.len() == 5
+    for d in ex.diags { assert d.code == "E0205" }
+    assert ex.diags[1].message.contains("'s2' evaluated to false")
+    assert ex.diags[3].message.contains("'ct' evaluated to false")
+    assert ex.diags[4].message.contains("'indirect' evaluated to false")
+}
+
+test "Round 12 constant laws use unsigned wrapping words and signed negative literals" {
+    let parsed = parse_source("""
+        const WRAP = 0 - 1;
+        const INVERT = ~0;
+        law sub { 0 - 1 < 5 }
+        law inv { ~0 < 5 }
+        law wrap { WRAP == INVERT && WRAP > 5 && INVERT / 2 == 9223372036854775807 }
+        law shifts { (WRAP >> 63) == 1 && (~0 + 1) == 0 && min(WRAP, 5) == 5 }
+        law signed { -(16) < 0 && -1 < 5 && i64(~0) < 5 && i32(0) - 1 < 0 }
+        law unsigned { -u64(1) > 5 && u64(-1) > 5 }
+        """)
+    assert parsed.diags.is_empty()
+    let ex = expand_module(move parsed.module, .X86_64)
+    assert ex.env.laws_checked == 6 && ex.diags.len() == 2
+    assert ex.diags[0].code == "E0205" && ex.diags[0].message.contains("'sub' evaluated to false")
+    assert ex.diags[1].code == "E0205" && ex.diags[1].message.contains("'inv' evaluated to false")
+}
+
+test "Round 12 a declared procedure cannot be folded as a builtin inside a law" {
+    let parsed = parse_source("law shadowed { is_pow2(8) } proc is_pow2(x:u64)->u64 { return 0; }")
+    assert parsed.diags.is_empty()
+    let ex = expand_module(move parsed.module, .X86_64)
+    assert mallow.diag.has_code(ex.diags, "E0205")
+}

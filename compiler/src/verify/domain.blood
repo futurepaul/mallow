@@ -1,0 +1,495 @@
+namespace mallow.verify
+
+/// Distinguished zero node in the unified sparse Difference-Bound Graph (`ValId ∪ {ZERO_NODE}`).
+/// Constant bounds `[lo, hi]` are encoded directly as difference edges:
+/// - `x <= hi`  <=>  `x - ZERO_NODE <= hi`
+/// - `lo <= x`  <=>  `ZERO_NODE - x <= -lo`
+pub const ZERO_NODE: u32 = 2_147_483_647
+pub const LEN_NODE_BASE: u32 = 500_000_000
+pub const TEMP_NODE_BASE: u32 = 1_000_000_000
+
+/// Mallow 63-bit slice/pool/buffer length invariant (`len <= i64::MAX`).
+pub const MAX_LEN_63: i64 = 9_223_372_036_854_775_807
+pub const MIN_BOUND_I64: i64 = -9_223_372_036_854_775_807
+pub const U64_MAX_U64: u64 = 18_446_744_073_709_551_615
+pub const U32_MAX_U64: u64 = 4_294_967_295
+pub const U16_MAX_U64: u64 = 65_535
+pub const U8_MAX_U64: u64 = 255
+
+/// One directed difference constraint `val(lhs) - val(rhs) <= bound` in exact mathematical integers.
+@derive(Copy, Eq, Show)
+pub struct DbmEdge {
+    pub lhs: u32
+    pub rhs: u32
+    pub bound: i64
+}
+
+/// Unified sparse Difference-Bound Graph over `ValId ∪ {ZERO_NODE}`.
+/// Unifies constant intervals (`[lo, hi]`) and relational difference bounds (`x - y <= c`)
+/// into a single small canonical data structure.
+@derive(Eq)
+pub struct Dbm {
+    pub edges: Vec<DbmEdge>
+    pub is_bottom: bool
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > MAX_LEN_63 - b {
+        return .None
+    }
+    if b < 0 && a < MIN_BOUND_I64 - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+pub fn Dbm.empty() -> Dbm {
+    Dbm { edges: [], is_bottom: false }
+}
+
+pub fn Dbm.bottom() -> Dbm {
+    Dbm { edges: [], is_bottom: true }
+}
+
+/// Binary search for exact directed edge `(lhs, rhs)` in canonically sorted `g.edges`.
+pub fn Dbm.find_edge_direct(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    find_edge(g, lhs, rhs)
+}
+
+/// Fast O(log |E|) 1-hop interval bound `lhs - rhs <= upper(lhs) - lower(rhs)` via `ZERO_NODE` only.
+/// Avoids scanning `deg(ZERO_NODE)` edges during `Dbm.join` and `Dbm.widen`.
+pub fn Dbm.direct_zero_dist(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    if lhs == rhs {
+        return .Some(0)
+    }
+    if lhs == ZERO_NODE || rhs == ZERO_NODE {
+        return .None
+    }
+    if find_edge(g, lhs, ZERO_NODE) is .Some(hi) {
+        if find_edge(g, ZERO_NODE, rhs) is .Some(neg_lo) {
+            return checked_add_i64(hi, neg_lo)
+        }
+    }
+    .None
+}
+
+/// Binary search for exact directed edge `(lhs, rhs)` in canonically sorted `g.edges`.
+priv fn find_edge(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    let lo: u64 = 0
+    let hi: u64 = g.edges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = g.edges[mid]
+        if e.lhs == lhs && e.rhs == rhs {
+            return .Some(e.bound)
+        }
+        if e.lhs < lhs || (e.lhs == lhs && e.rhs < rhs) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Binary search for the first index in sorted `g.edges` with `edge.lhs >= lhs`.
+priv fn lower_bound_lhs(g: Dbm, lhs: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = g.edges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if g.edges[mid].lhs < lhs {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dist_2hop(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    if lhs == rhs {
+        return .Some(0)
+    }
+    let best = find_edge(g, lhs, rhs)
+    let i = lower_bound_lhs(g, lhs)
+    let n = g.edges.len()
+    while i < n && g.edges[i].lhs == lhs {
+        let e1 = g.edges[i]
+        if find_edge(g, e1.rhs, rhs) is .Some(b2) {
+            if checked_add_i64(e1.bound, b2) is .Some(sum) {
+                best = min_opt_i64(best, sum)
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+/// Query tightest implied upper bound on `lhs - rhs` via direct edge or 2-hop path (including `ZERO_NODE`).
+pub fn Dbm.dist(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    let best = dist_2hop(g, lhs, rhs)
+    if lhs != ZERO_NODE && rhs != ZERO_NODE {
+        if dist_2hop(g, lhs, ZERO_NODE) is .Some(hi) {
+            if dist_2hop(g, ZERO_NODE, rhs) is .Some(neg_lo) {
+                if checked_add_i64(hi, neg_lo) is .Some(sum) {
+                    best = min_opt_i64(best, sum)
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn Dbm.prove_le(g: Dbm, lhs: u32, rhs: u32, bound: i64) -> bool {
+    if g.is_bottom {
+        return true
+    }
+    if lhs == rhs {
+        return 0 <= bound
+    }
+    if find_edge(g, lhs, rhs) is .Some(d) {
+        if d <= bound {
+            return true
+        }
+    }
+    if g.dist(lhs, rhs) is .Some(d) {
+        d <= bound
+    } else {
+        false
+    }
+}
+
+pub fn Dbm.upper_i64(g: Dbm, v: u32) -> Option<i64> {
+    g.dist(v, ZERO_NODE)
+}
+
+pub fn Dbm.lower_i64(g: Dbm, v: u32) -> Option<i64> {
+    if g.dist(ZERO_NODE, v) is .Some(neg_lo) {
+        if neg_lo >= MIN_BOUND_I64 && neg_lo <= MAX_LEN_63 {
+            return .Some(0 - neg_lo)
+        }
+    }
+    .None
+}
+
+pub fn Dbm.const_i64(g: Dbm, v: u32) -> Option<i64> {
+    if g.upper_i64(v) is .Some(hi) {
+        if g.lower_i64(v) is .Some(lo) {
+            if lo == hi {
+                return .Some(lo)
+            }
+        }
+    }
+    .None
+}
+
+/// Insert `lhs - rhs <= bound` with sound 1-hop transitive closure (never materializing
+/// `x -> ZERO_NODE -> y` cross-edges since `dist` computes those on the fly).
+pub fn Dbm.add(mut g: Dbm, lhs: u32, rhs: u32, bound: i64) {
+    if g.is_bottom || bound < MIN_BOUND_I64 || bound > MAX_LEN_63 {
+        return
+    }
+    if lhs == rhs {
+        if bound < 0 {
+            g.is_bottom = true
+            g.edges = []
+        }
+        return
+    }
+    if g.dist(rhs, lhs) is .Some(rev) {
+        if checked_add_i64(rev, bound) is .Some(cyc) {
+            if cyc < 0 {
+                g.is_bottom = true
+                g.edges = []
+                return
+            }
+        }
+    }
+    if !insert_edge_raw(mut g, lhs, rhs, bound) {
+        return
+    }
+    let derived: Vec<DbmEdge> = []
+    let allow_general = g.edges.len() < 512
+    if rhs != ZERO_NODE {
+        let i = lower_bound_lhs(g, rhs)
+        let n = g.edges.len()
+        while i < n && g.edges[i].lhs == rhs {
+            let e = g.edges[i]
+            if e.rhs != lhs {
+                if allow_general || lhs == ZERO_NODE || e.rhs == ZERO_NODE || lhs >= LEN_NODE_BASE || e.rhs >= LEN_NODE_BASE {
+                    if checked_add_i64(bound, e.bound) is .Some(nb) {
+                        derived.push(DbmEdge { lhs, rhs: e.rhs, bound: nb })
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if lhs != ZERO_NODE {
+        for e in g.edges {
+            if e.rhs == lhs && e.lhs != rhs {
+                if allow_general || e.lhs == ZERO_NODE || rhs == ZERO_NODE || e.lhs >= LEN_NODE_BASE || rhs >= LEN_NODE_BASE {
+                    if checked_add_i64(e.bound, bound) is .Some(nb) {
+                        derived.push(DbmEdge { lhs: e.lhs, rhs, bound: nb })
+                    }
+                }
+            }
+        }
+    }
+    for d in derived {
+        let _ = insert_edge_raw(mut g, d.lhs, d.rhs, d.bound)
+    }
+}
+
+pub fn Dbm.set_const(mut g: Dbm, v: u32, k: i64) {
+    if k >= MIN_BOUND_I64 && k <= MAX_LEN_63 {
+        g.add(v, ZERO_NODE, k)
+        g.add(ZERO_NODE, v, 0 - k)
+    }
+}
+
+pub fn Dbm.set_bounds(mut g: Dbm, v: u32, lo: i64, hi: i64) {
+    if lo >= MIN_BOUND_I64 && lo <= MAX_LEN_63 {
+        g.add(ZERO_NODE, v, 0 - lo)
+    }
+    if hi >= MIN_BOUND_I64 && hi <= MAX_LEN_63 {
+        g.add(v, ZERO_NODE, hi)
+    }
+}
+
+pub fn Dbm.set_eq(mut g: Dbm, a: u32, b: u32) {
+    g.add(a, b, 0)
+    g.add(b, a, 0)
+}
+
+/// Remove every edge mentioning any node in `nodes` (for SSA loop back-edge parameter rebinding).
+pub fn Dbm.drop_nodes(mut g: Dbm, nodes: Vec<u32>) {
+    if g.is_bottom || nodes.is_empty() {
+        return
+    }
+    let kept: Vec<DbmEdge> = []
+    for e in g.edges {
+        if !nodes.contains(e.lhs) && !nodes.contains(e.rhs) {
+            kept.push(e)
+        }
+    }
+    g.edges = kept
+}
+
+/// Rename every occurrence of `from` to `to` in `g.edges` (maintaining canonical sorted order).
+pub fn Dbm.rename_nodes(mut g: Dbm, pairs: Vec<(u32, u32)>) {
+    if g.is_bottom || pairs.is_empty() {
+        return
+    }
+    let out = Dbm.empty()
+    for e in g.edges {
+        let nl = map_node(e.lhs, pairs)
+        let nr = map_node(e.rhs, pairs)
+        if nl != nr {
+            let _ = insert_edge_raw(mut out, nl, nr, e.bound)
+        }
+    }
+    g.edges = out.edges
+}
+
+/// Trusted subsumption check: `src ⊑ tgt` iff every edge in `tgt` is mathematically implied by `src`.
+/// Uses an O(|E_src| + |E_tgt|) sorted two-pointer fast-path before falling back to `prove_le`.
+pub fn Dbm.subsumed_by(src: Dbm, tgt: Dbm) -> bool {
+    if src.is_bottom {
+        return true
+    }
+    if tgt.is_bottom {
+        return false
+    }
+    let si: u64 = 0
+    let sn = src.edges.len()
+    for e in tgt.edges {
+        while si < sn && (src.edges[si].lhs < e.lhs || (src.edges[si].lhs == e.lhs && src.edges[si].rhs < e.rhs)) {
+            si += 1
+        }
+        if si < sn && src.edges[si].lhs == e.lhs && src.edges[si].rhs == e.rhs {
+            if src.edges[si].bound <= e.bound {
+                si += 1
+                continue
+            }
+            si += 1
+        }
+        if !src.prove_le(e.lhs, e.rhs, e.bound) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn min_opt_i64(cur: Option<i64>, v: i64) -> Option<i64> {
+    if cur is .Some(c) {
+        .Some(if v < c { v } else { c })
+    } else {
+        .Some(v)
+    }
+}
+
+priv fn map_node(n: u32, pairs: Vec<(u32, u32)>) -> u32 {
+    for p in pairs {
+        if p.0 == n {
+            return p.1
+        }
+    }
+    n
+}
+
+pub fn insert_edge_raw(mut g: Dbm, lhs: u32, rhs: u32, bound: i64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = g.edges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = g.edges[mid]
+        if e.lhs == lhs && e.rhs == rhs {
+            if bound < e.bound {
+                g.edges[mid] = DbmEdge { lhs, rhs, bound }
+                return true
+            }
+            return false
+        }
+        if e.lhs < lhs || (e.lhs == lhs && e.rhs < rhs) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let pos = lo
+    if g.edges.len() >= 4096 {
+        return false
+    }
+    g.edges.push(DbmEdge { lhs, rhs, bound })
+    let j = g.edges.len() - 1
+    while j > pos {
+        g.edges[j] = g.edges[j - 1]
+        j -= 1
+    }
+    g.edges[pos] = DbmEdge { lhs, rhs, bound }
+    true
+}
+
+// =========================================================================
+// Bitwise Known-Bits Domain (`Tnum`) for 16B/32B Alignment & Shift/Mask Proofs
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Tnum {
+    pub value: u64
+    pub mask: u64
+}
+
+pub fn Tnum.const_val(v: u64) -> Tnum {
+    Tnum { value: v, mask: 0 }
+}
+
+pub fn Tnum.unknown() -> Tnum {
+    Tnum { value: 0, mask: U64_MAX_U64 }
+}
+
+pub fn Tnum.u32_any() -> Tnum {
+    Tnum { value: 0, mask: U32_MAX_U64 }
+}
+
+pub fn Tnum.u16_any() -> Tnum {
+    Tnum { value: 0, mask: U16_MAX_U64 }
+}
+
+pub fn Tnum.u8_any() -> Tnum {
+    Tnum { value: 0, mask: U8_MAX_U64 }
+}
+
+pub fn Tnum.trunc_bits(t: Tnum, bits: u8) -> Tnum {
+    let m: u64 = if bits >= 64 { U64_MAX_U64 } else { (1u64 << bits.to_u64()) - 1 }
+    Tnum { value: t.value & m, mask: t.mask & m }
+}
+
+// The top bit of the source register supplies every new bit. An unknown
+// sign leaves the extension unknown while retaining low-bit alignment.
+pub fn Tnum.sign_extend(t: Tnum, src_bits: u8, dst_bits: u8) -> Tnum {
+    if src_bits >= dst_bits { return t.trunc_bits(dst_bits) }
+    if src_bits == 0 { return Tnum.unknown().trunc_bits(dst_bits) }
+    let low = t.trunc_bits(src_bits)
+    let sign = 1u64 << (src_bits.to_u64() - 1)
+    let high = mallow.ir.scalar_mask(dst_bits.to_u64()) & ~mallow.ir.scalar_mask(src_bits.to_u64())
+    if (low.mask & sign) != 0 { return Tnum { value: low.value, mask: low.mask | high } }
+    if (low.value & sign) != 0 { return Tnum { value: low.value | high, mask: low.mask } }
+    low
+}
+
+pub fn Tnum.is_aligned(t: Tnum, align: u64) -> bool {
+    if align <= 1 {
+        return true
+    }
+    let low = align - 1
+    (t.value & low) == 0 && (t.mask & low) == 0
+}
+
+pub fn Tnum.add(a: Tnum, b: Tnum) -> Tnum {
+    let sm = a.mask.wrapping_add(b.mask)
+    let sv = a.value.wrapping_add(b.value)
+    let sigma = sm.wrapping_add(sv)
+    let chi = sigma ^ sv
+    let mu = chi | a.mask | b.mask
+    Tnum { value: sv & (~mu), mask: mu }
+}
+
+pub fn Tnum.sub(a: Tnum, b: Tnum) -> Tnum {
+    let dv = a.value.wrapping_sub(b.value)
+    let alpha = dv.wrapping_add(a.mask)
+    let beta = dv.wrapping_sub(b.mask)
+    let chi = alpha ^ beta
+    let mu = chi | a.mask | b.mask
+    Tnum { value: dv & (~mu), mask: mu }
+}
+
+pub fn Tnum.bit_and(a: Tnum, b: Tnum) -> Tnum {
+    let alpha = a.value | a.mask
+    let beta = b.value | b.mask
+    let v = a.value & b.value
+    Tnum { value: v, mask: (alpha & beta) & (~v) }
+}
+
+pub fn Tnum.bit_or(a: Tnum, b: Tnum) -> Tnum {
+    let v = a.value | b.value
+    let mu = a.mask | b.mask
+    Tnum { value: v, mask: mu & (~v) }
+}
+
+pub fn Tnum.bit_xor(a: Tnum, b: Tnum) -> Tnum {
+    let v = a.value ^ b.value
+    let mu = a.mask | b.mask
+    Tnum { value: v & (~mu), mask: mu }
+}
+
+pub fn Tnum.shl_const(a: Tnum, k: u64, bits: u8) -> Tnum {
+    if k >= bits.to_u64() {
+        return Tnum.const_val(0)
+    }
+    Tnum { value: a.value << k, mask: a.mask << k }.trunc_bits(bits)
+}
+
+/// CPU/Wasm masked shift-left: shift count is masked modulo `bits` (`k & (bits - 1)`).
+pub fn Tnum.shl_masked(a: Tnum, k: u64, bits: u8) -> Tnum {
+    Tnum.shl_const(a, mallow.ir.mask_shift_count(k, bits.to_u64(), false), bits)
+}
+
+pub fn Tnum.shr_const(a: Tnum, k: u64, bits: u8) -> Tnum {
+    if k >= bits.to_u64() {
+        return Tnum.const_val(0)
+    }
+    let tr = a.trunc_bits(bits)
+    Tnum { value: tr.value >> k, mask: tr.mask >> k }
+}
+
+/// CPU/Wasm masked unsigned shift-right: shift count is masked modulo `bits` (`k & (bits - 1)`).
+pub fn Tnum.shr_masked(a: Tnum, k: u64, bits: u8) -> Tnum {
+    Tnum.shr_const(a, mallow.ir.mask_shift_count(k, bits.to_u64(), false), bits)
+}
+
+pub fn Tnum.subsumed_by(src: Tnum, tgt: Tnum) -> bool {
+    ((src.mask | (src.value ^ tgt.value)) & (~tgt.mask)) == 0
+}

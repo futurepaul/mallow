@@ -1,0 +1,1222 @@
+target x86_64(+avx2, +bmi2);
+
+const WORD_START_CAP = 64;
+
+const CAMEL_MAX_CAPS = 4;
+
+const CAMEL_MAX_LEN = 24;
+
+const HIT_BOTH_TAG = 1073741824;
+
+const HIT_PATH_TAG = 2147483648;
+
+rodata sb_char_class_lut: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 0, 1, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+enum MatchClass: u8 {
+  Exact = 0,
+  PrefixWord = 1,
+  Prefix = 2,
+  Acronym = 3,
+  WholeWord = 4,
+  WordPrefix = 5,
+  TypoSwap = 6,
+  Substring = 7,
+  TightFuzzy = 8,
+  LooseFuzzy = 9,
+  PathOnly = 10,
+  TypoOsa1 = 11,
+  None = 12,
+}
+
+layout MatchReceipt {
+  class: MatchClass,
+  _pad: [u8; 7],
+  lexical_cb: i64,
+  hl_mask64: u64,
+}
+
+law match_receipt_abi {
+  sizeof(MatchReceipt) == 24 && alignof(MatchReceipt) == 8 && offsetof(MatchReceipt, lexical_cb) == 8 && offsetof(MatchReceipt, hl_mask64) == 16
+}
+
+export proc sb_prefilter_name_soa(
+  name_masks: slice<u64>,
+  name_bigrams: slice<u64>,
+  out_ids: mut slice<u32>,
+  q_mask: u64,
+  q_bigram: u64,
+) -> u64
+  requires name_bigrams.len >= name_masks.len
+  ensures ret <= out_ids.len
+{
+  lease app_bit: u64 = 1;
+  app_bit = app_bit << 63;
+  lease check_mask: u64 = q_mask | app_bit;
+  lease out_n: u64 = 0;
+  lease i: u64 = 0;
+  lease v_chk: v256;
+  lease v_qm: v256;
+  lease v_qb: v256;
+  lease v_m0: v256;
+  lease v_m1: v256;
+  lease v_m2: v256;
+  lease v_m3: v256;
+  lease v_b0: v256;
+  lease v_b1: v256;
+  lease v_any: v256;
+  if name_masks.len >= 8 {
+    vmovq xmm (v_chk), check_mask;
+    vpbroadcastq v_chk, xmm (v_chk);
+    vmovq xmm (v_qm), q_mask;
+    vpbroadcastq v_qm, xmm (v_qm);
+    vmovq xmm (v_qb), q_bigram;
+    vpbroadcastq v_qb, xmm (v_qb);
+    loop {
+      if i >= name_masks.len {
+        break;
+      }
+      lease rem16: u64 = name_masks.len - i;
+      if rem16 < 16 {
+        break;
+      }
+      vmovdqu v_m0, [name_masks.ptr + i * 8];
+      vmovdqu v_m1, [name_masks.ptr + i * 8 + 32];
+      vmovdqu v_m2, [name_masks.ptr + i * 8 + 64];
+      vmovdqu v_m3, [name_masks.ptr + i * 8 + 96];
+      vpand v_m0, v_m0, v_chk;
+      vpand v_m1, v_m1, v_chk;
+      vpand v_m2, v_m2, v_chk;
+      vpand v_m3, v_m3, v_chk;
+      vpcmpeqq v_m0, v_m0, v_qm;
+      vpcmpeqq v_m1, v_m1, v_qm;
+      vpcmpeqq v_m2, v_m2, v_qm;
+      vpcmpeqq v_m3, v_m3, v_qm;
+      vpor v_b0, v_m0, v_m1;
+      vpor v_b1, v_m2, v_m3;
+      vpor v_any, v_b0, v_b1;
+      lease any_m: u32 = 0;
+      vmovmskpd any_m, v_any;
+      if any_m != 0 {
+        vmovdqu v_b0, [name_bigrams.ptr + i * 8];
+        vmovdqu v_b1, [name_bigrams.ptr + i * 8 + 32];
+        vpand v_b0, v_b0, v_qb;
+        vpand v_b1, v_b1, v_qb;
+        vpcmpeqq v_b0, v_b0, v_qb;
+        vpcmpeqq v_b1, v_b1, v_qb;
+        vpand v_m0, v_m0, v_b0;
+        vpand v_m1, v_m1, v_b1;
+        lease m0: u32 = 0;
+        lease m1: u32 = 0;
+        vmovmskpd m0, v_m0;
+        vmovmskpd m1, v_m1;
+        vmovdqu v_b0, [name_bigrams.ptr + i * 8 + 64];
+        vmovdqu v_b1, [name_bigrams.ptr + i * 8 + 96];
+        vpand v_b0, v_b0, v_qb;
+        vpand v_b1, v_b1, v_qb;
+        vpcmpeqq v_b0, v_b0, v_qb;
+        vpcmpeqq v_b1, v_b1, v_qb;
+        vpand v_m2, v_m2, v_b0;
+        vpand v_m3, v_m3, v_b1;
+        lease m2: u32 = 0;
+        lease m3: u32 = 0;
+        vmovmskpd m2, v_m2;
+        vmovmskpd m3, v_m3;
+        lease mask16: u32 = m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
+        lease lane: u32 = 0;
+        while mask16 != 0 {
+          tzcnt reg32 (lane), mask16;
+          if out_n < out_ids.len {
+            out_ids[out_n] = u32(i + u64(lane));
+            out_n += 1;
+          }
+          mask16 = mask16 & (mask16 - 1);
+        }
+      }
+      i += 16;
+    }
+    loop {
+      if i >= name_masks.len {
+        break;
+      }
+      lease rem: u64 = name_masks.len - i;
+      if rem < 8 {
+        break;
+      }
+      vmovdqu v_m0, [name_masks.ptr + i * 8];
+      vmovdqu v_m1, [name_masks.ptr + i * 8 + 32];
+      vpand v_m0, v_m0, v_chk;
+      vpand v_m1, v_m1, v_chk;
+      vpcmpeqq v_m0, v_m0, v_qm;
+      vpcmpeqq v_m1, v_m1, v_qm;
+      vpor v_any, v_m0, v_m1;
+      lease any_m: u32 = 0;
+      vmovmskpd any_m, v_any;
+      if any_m != 0 {
+        vmovdqu v_b0, [name_bigrams.ptr + i * 8];
+        vmovdqu v_b1, [name_bigrams.ptr + i * 8 + 32];
+        vpand v_b0, v_b0, v_qb;
+        vpand v_b1, v_b1, v_qb;
+        vpcmpeqq v_b0, v_b0, v_qb;
+        vpcmpeqq v_b1, v_b1, v_qb;
+        vpand v_m0, v_m0, v_b0;
+        vpand v_m1, v_m1, v_b1;
+        lease m0: u32 = 0;
+        lease m1: u32 = 0;
+        vmovmskpd m0, v_m0;
+        vmovmskpd m1, v_m1;
+        lease mask8: u32 = m0 | (m1 << 4);
+        lease lane: u32 = 0;
+        while mask8 != 0 {
+          tzcnt reg32 (lane), mask8;
+          if out_n < out_ids.len {
+            out_ids[out_n] = u32(i + u64(lane));
+            out_n += 1;
+          }
+          mask8 = mask8 & (mask8 - 1);
+        }
+      }
+      i += 8;
+    }
+    vzeroupper;
+  }
+  while i < name_masks.len {
+    lease nm: u64 = name_masks[i];
+    if (nm & check_mask) == q_mask {
+      lease nb: u64 = name_bigrams[i];
+      if (nb & q_bigram) == q_bigram {
+        if out_n < out_ids.len {
+          out_ids[out_n] = u32(i);
+          out_n += 1;
+        }
+      }
+    }
+    i += 1;
+  }
+  return out_n;
+}
+
+export proc sb_prefilter_soa(
+  name_masks: slice<u64>,
+  name_bigrams: slice<u64>,
+  path_masks: slice<u64>,
+  path_bigrams: slice<u64>,
+  out_ids: mut slice<u32>,
+  q_mask: u64,
+  q_bigram: u64,
+  allow_path: u64,
+) -> u64
+  requires name_bigrams.len >= name_masks.len
+  requires path_masks.len >= name_masks.len
+  requires path_bigrams.len >= name_masks.len
+  ensures ret <= out_ids.len
+{
+  lease app_bit: u64 = 1;
+  app_bit = app_bit << 63;
+  lease out_n: u64 = 0;
+  lease i: u64 = 0;
+  lease v_zero: v256;
+  lease v_app: v256;
+  lease v_qm: v256;
+  lease v_qb: v256;
+  lease v_na0: v256;
+  lease v_na1: v256;
+  lease v_nm0: v256;
+  lease v_nm1: v256;
+  lease v_pm0: v256;
+  lease v_pm1: v256;
+  lease v_b0: v256;
+  lease v_b1: v256;
+  lease v_any: v256;
+  if name_masks.len >= 8 {
+    vpxor v_zero, v_zero, v_zero;
+    vmovq xmm (v_app), app_bit;
+    vpbroadcastq v_app, xmm (v_app);
+    vmovq xmm (v_qm), q_mask;
+    vpbroadcastq v_qm, xmm (v_qm);
+    vmovq xmm (v_qb), q_bigram;
+    vpbroadcastq v_qb, xmm (v_qb);
+    if allow_path == 0 {
+      loop {
+        if i >= name_masks.len {
+          break;
+        }
+        lease rem: u64 = name_masks.len - i;
+        if rem < 8 {
+          break;
+        }
+        vmovdqu v_nm0, [name_masks.ptr + i * 8];
+        vmovdqu v_nm1, [name_masks.ptr + i * 8 + 32];
+        vpand v_na0, v_nm0, v_app;
+        vpand v_na1, v_nm1, v_app;
+        vpcmpeqq v_na0, v_na0, v_zero;
+        vpcmpeqq v_na1, v_na1, v_zero;
+        vpand v_nm0, v_nm0, v_qm;
+        vpand v_nm1, v_nm1, v_qm;
+        vpcmpeqq v_nm0, v_nm0, v_qm;
+        vpcmpeqq v_nm1, v_nm1, v_qm;
+        vpand v_nm0, v_nm0, v_na0;
+        vpand v_nm1, v_nm1, v_na1;
+        vpor v_any, v_nm0, v_nm1;
+        lease any_m: u32 = 0;
+        vmovmskpd any_m, v_any;
+        if any_m != 0 {
+          vmovdqu v_b0, [name_bigrams.ptr + i * 8];
+          vmovdqu v_b1, [name_bigrams.ptr + i * 8 + 32];
+          vpand v_b0, v_b0, v_qb;
+          vpand v_b1, v_b1, v_qb;
+          vpcmpeqq v_b0, v_b0, v_qb;
+          vpcmpeqq v_b1, v_b1, v_qb;
+          vpand v_nm0, v_nm0, v_b0;
+          vpand v_nm1, v_nm1, v_b1;
+          lease m0: u32 = 0;
+          lease m1: u32 = 0;
+          vmovmskpd m0, v_nm0;
+          vmovmskpd m1, v_nm1;
+          lease combined: u32 = m0 | (m1 << 4);
+          lease lane: u32 = 0;
+          while combined != 0 {
+            tzcnt reg32 (lane), combined;
+            if out_n < out_ids.len {
+              out_ids[out_n] = u32(i + u64(lane));
+              out_n += 1;
+            }
+            combined = combined & (combined - 1);
+          }
+        }
+        i += 8;
+      }
+    } else {
+      loop {
+        if i >= name_masks.len {
+          break;
+        }
+        lease rem: u64 = name_masks.len - i;
+        if rem < 8 {
+          break;
+        }
+        vmovdqu v_nm0, [name_masks.ptr + i * 8];
+        vmovdqu v_nm1, [name_masks.ptr + i * 8 + 32];
+        vpand v_na0, v_nm0, v_app;
+        vpand v_na1, v_nm1, v_app;
+        vpcmpeqq v_na0, v_na0, v_zero;
+        vpcmpeqq v_na1, v_na1, v_zero;
+        vpand v_nm0, v_nm0, v_qm;
+        vpand v_nm1, v_nm1, v_qm;
+        vpcmpeqq v_nm0, v_nm0, v_qm;
+        vpcmpeqq v_nm1, v_nm1, v_qm;
+        vpand v_nm0, v_nm0, v_na0;
+        vpand v_nm1, v_nm1, v_na1;
+        vmovdqu v_pm0, [path_masks.ptr + i * 8];
+        vmovdqu v_pm1, [path_masks.ptr + i * 8 + 32];
+        vpand v_pm0, v_pm0, v_qm;
+        vpand v_pm1, v_pm1, v_qm;
+        vpcmpeqq v_pm0, v_pm0, v_qm;
+        vpcmpeqq v_pm1, v_pm1, v_qm;
+        vpand v_pm0, v_pm0, v_na0;
+        vpand v_pm1, v_pm1, v_na1;
+        vpor v_any, v_nm0, v_nm1;
+        vpor v_b0, v_pm0, v_pm1;
+        vpor v_any, v_any, v_b0;
+        lease any_m: u32 = 0;
+        vmovmskpd any_m, v_any;
+        if any_m != 0 {
+          vmovdqu v_b0, [name_bigrams.ptr + i * 8];
+          vmovdqu v_b1, [name_bigrams.ptr + i * 8 + 32];
+          vpand v_b0, v_b0, v_qb;
+          vpand v_b1, v_b1, v_qb;
+          vpcmpeqq v_b0, v_b0, v_qb;
+          vpcmpeqq v_b1, v_b1, v_qb;
+          vpand v_nm0, v_nm0, v_b0;
+          vpand v_nm1, v_nm1, v_b1;
+          lease m0: u32 = 0;
+          lease m1: u32 = 0;
+          vmovmskpd m0, v_nm0;
+          vmovmskpd m1, v_nm1;
+          lease name_m8: u32 = m0 | (m1 << 4);
+          vmovdqu v_b0, [path_bigrams.ptr + i * 8];
+          vmovdqu v_b1, [path_bigrams.ptr + i * 8 + 32];
+          vpand v_b0, v_b0, v_qb;
+          vpand v_b1, v_b1, v_qb;
+          vpcmpeqq v_b0, v_b0, v_qb;
+          vpcmpeqq v_b1, v_b1, v_qb;
+          vpand v_pm0, v_pm0, v_b0;
+          vpand v_pm1, v_pm1, v_b1;
+          vmovmskpd m0, v_pm0;
+          vmovmskpd m1, v_pm1;
+          lease path_m8: u32 = m0 | (m1 << 4);
+          lease combined: u32 = name_m8 | path_m8;
+          lease lane: u32 = 0;
+          while combined != 0 {
+            tzcnt reg32 (lane), combined;
+            lease bit_l: u32 = u32(1) << lane;
+            lease tagged: u32 = u32(i + u64(lane));
+            if (name_m8 & bit_l) == 0 {
+              tagged |= HIT_PATH_TAG;
+            } else if (path_m8 & bit_l) != 0 {
+              tagged |= HIT_BOTH_TAG;
+            }
+            if out_n < out_ids.len {
+              out_ids[out_n] = tagged;
+              out_n += 1;
+            }
+            combined = combined & (combined - 1);
+          }
+        }
+        i += 8;
+      }
+    }
+    vzeroupper;
+  }
+  while i < name_masks.len {
+    lease nm: u64 = name_masks[i];
+    if (nm & app_bit) != 0 {
+      i += 1;
+      continue;
+    }
+    lease nb: u64 = name_bigrams[i];
+    lease pm: u64 = path_masks[i];
+    lease pb: u64 = path_bigrams[i];
+    lease name_ok: u64 = 0;
+    if (nm & q_mask) == q_mask {
+      if (nb & q_bigram) == q_bigram {
+        name_ok = 1;
+      }
+    }
+    lease path_ok: u64 = 0;
+    if allow_path != 0 {
+      if (pm & q_mask) == q_mask {
+        if (pb & q_bigram) == q_bigram {
+          path_ok = 1;
+        }
+      }
+    }
+    lease any_hit: u64 = name_ok | path_ok;
+    if any_hit != 0 {
+      lease tagged: u32 = u32(i);
+      if name_ok == 0 {
+        tagged |= HIT_PATH_TAG;
+      } else if path_ok != 0 {
+        tagged |= HIT_BOTH_TAG;
+      }
+      if out_n < out_ids.len {
+        out_ids[out_n] = tagged;
+        out_n += 1;
+      }
+    }
+    i += 1;
+  }
+  return out_n;
+}
+
+export proc sb_prefilter_multi_soa(
+  name_masks: slice<u64>,
+  path_masks: slice<u64>,
+  path_bigrams: slice<u64>,
+  out_ids: mut slice<u32>,
+  all_cm: u64,
+  last_cm: u64,
+  last_bm: u64,
+) -> u64
+  requires path_masks.len >= name_masks.len
+  requires path_bigrams.len >= name_masks.len
+  ensures ret <= out_ids.len
+{
+  lease app_bit: u64 = 1;
+  app_bit = app_bit << 63;
+  lease out_n: u64 = 0;
+  lease i: u64 = 0;
+  lease v_zero: v256;
+  lease v_app: v256;
+  lease v_all: v256;
+  lease v_lcm: v256;
+  lease v_lbm: v256;
+  lease v_nm0: v256;
+  lease v_nm1: v256;
+  lease v_pm0: v256;
+  lease v_pm1: v256;
+  lease v_t0: v256;
+  lease v_t1: v256;
+  lease v_any: v256;
+  if name_masks.len >= 8 {
+    vpxor v_zero, v_zero, v_zero;
+    vmovq xmm (v_app), app_bit;
+    vpbroadcastq v_app, xmm (v_app);
+    vmovq xmm (v_all), all_cm;
+    vpbroadcastq v_all, xmm (v_all);
+    vmovq xmm (v_lcm), last_cm;
+    vpbroadcastq v_lcm, xmm (v_lcm);
+    vmovq xmm (v_lbm), last_bm;
+    vpbroadcastq v_lbm, xmm (v_lbm);
+    loop {
+      if i >= name_masks.len {
+        break;
+      }
+      lease rem: u64 = name_masks.len - i;
+      if rem < 8 {
+        break;
+      }
+      vmovdqu v_nm0, [name_masks.ptr + i * 8];
+      vmovdqu v_nm1, [name_masks.ptr + i * 8 + 32];
+      vpand v_t0, v_nm0, v_app;
+      vpand v_t1, v_nm1, v_app;
+      vpcmpeqq v_t0, v_t0, v_zero;
+      vpcmpeqq v_t1, v_t1, v_zero;
+      vmovdqu v_pm0, [path_masks.ptr + i * 8];
+      vmovdqu v_pm1, [path_masks.ptr + i * 8 + 32];
+      vpand v_pm0, v_pm0, v_all;
+      vpand v_pm1, v_pm1, v_all;
+      vpcmpeqq v_pm0, v_pm0, v_all;
+      vpcmpeqq v_pm1, v_pm1, v_all;
+      vpand v_pm0, v_pm0, v_t0;
+      vpand v_pm1, v_pm1, v_t1;
+      vpor v_any, v_pm0, v_pm1;
+      lease any_m: u32 = 0;
+      vmovmskpd any_m, v_any;
+      if any_m != 0 {
+        vpand v_nm0, v_nm0, v_lcm;
+        vpand v_nm1, v_nm1, v_lcm;
+        vpcmpeqq v_nm0, v_nm0, v_lcm;
+        vpcmpeqq v_nm1, v_nm1, v_lcm;
+        vmovdqu v_t0, [path_bigrams.ptr + i * 8];
+        vmovdqu v_t1, [path_bigrams.ptr + i * 8 + 32];
+        vpand v_t0, v_t0, v_lbm;
+        vpand v_t1, v_t1, v_lbm;
+        vpcmpeqq v_t0, v_t0, v_lbm;
+        vpcmpeqq v_t1, v_t1, v_lbm;
+        vpor v_nm0, v_nm0, v_t0;
+        vpor v_nm1, v_nm1, v_t1;
+        vpand v_pm0, v_pm0, v_nm0;
+        vpand v_pm1, v_pm1, v_nm1;
+        lease m0: u32 = 0;
+        lease m1: u32 = 0;
+        vmovmskpd m0, v_pm0;
+        vmovmskpd m1, v_pm1;
+        lease mask8: u32 = m0 | (m1 << 4);
+        lease lane: u32 = 0;
+        while mask8 != 0 {
+          tzcnt reg32 (lane), mask8;
+          if out_n < out_ids.len {
+            out_ids[out_n] = u32(i + u64(lane));
+            out_n += 1;
+          }
+          mask8 = mask8 & (mask8 - 1);
+        }
+      }
+      i += 8;
+    }
+    vzeroupper;
+  }
+  while i < name_masks.len {
+    lease nm: u64 = name_masks[i];
+    if (nm & app_bit) != 0 {
+      i += 1;
+      continue;
+    }
+    lease pm: u64 = path_masks[i];
+    if (pm & all_cm) != all_cm {
+      i += 1;
+      continue;
+    }
+    lease pass: u64 = 0;
+    if (nm & last_cm) == last_cm {
+      pass = 1;
+    } else {
+      lease pb: u64 = path_bigrams[i];
+      if (pb & last_bm) == last_bm {
+        pass = 1;
+      }
+    }
+    if pass != 0 {
+      if out_n < out_ids.len {
+        out_ids[out_n] = u32(i);
+        out_n += 1;
+      }
+    }
+    i += 1;
+  }
+  return out_n;
+}
+
+export proc sb_prefilter_stage2_soa(
+  name_masks: slice<u64>,
+  first_bytes: slice<u8>,
+  word_starts: slice<u64>,
+  out_ids: mut slice<u32>,
+  q_mask: u64,
+  first_byte: u8,
+) -> u64
+  requires first_bytes.len >= name_masks.len
+  requires word_starts.len >= name_masks.len
+  ensures ret <= out_ids.len
+{
+  lease app_bit: u64 = 1;
+  app_bit = app_bit << 63;
+  lease check_mask: u64 = q_mask | app_bit;
+  lease hi_mask: u64 = ~u64(1);
+  lease out_n: u64 = 0;
+  lease i: u64 = 0;
+  lease v_chk: v256;
+  lease v_qm: v256;
+  lease v_m0: v256;
+  lease v_m1: v256;
+  lease v_any: v256;
+  if name_masks.len >= 8 {
+    vmovq xmm (v_chk), check_mask;
+    vpbroadcastq v_chk, xmm (v_chk);
+    vmovq xmm (v_qm), q_mask;
+    vpbroadcastq v_qm, xmm (v_qm);
+    loop {
+      if i >= name_masks.len {
+        break;
+      }
+      lease rem: u64 = name_masks.len - i;
+      if rem < 8 {
+        break;
+      }
+      vmovdqu v_m0, [name_masks.ptr + i * 8];
+      vmovdqu v_m1, [name_masks.ptr + i * 8 + 32];
+      vpand v_m0, v_m0, v_chk;
+      vpand v_m1, v_m1, v_chk;
+      vpcmpeqq v_m0, v_m0, v_qm;
+      vpcmpeqq v_m1, v_m1, v_qm;
+      vpor v_any, v_m0, v_m1;
+      lease any_m: u32 = 0;
+      vmovmskpd any_m, v_any;
+      if any_m != 0 {
+        lease m0: u32 = 0;
+        lease m1: u32 = 0;
+        vmovmskpd m0, v_m0;
+        vmovmskpd m1, v_m1;
+        lease mask8: u32 = m0 | (m1 << 4);
+        lease lane: u32 = 0;
+        while mask8 != 0 {
+          tzcnt reg32 (lane), mask8;
+          lease cand: u64 = i + u64(lane);
+          if cand < name_masks.len {
+            lease ok: u64 = 0;
+            if first_bytes[cand] == first_byte {
+              ok = 1;
+            } else {
+              lease ws_hi: u64 = word_starts[cand] & hi_mask;
+              if ws_hi != 0 {
+                ok = 1;
+              }
+            }
+            if ok != 0 {
+              if out_n < out_ids.len {
+                out_ids[out_n] = u32(cand);
+                out_n += 1;
+              }
+            }
+          }
+          mask8 = mask8 & (mask8 - 1);
+        }
+      }
+      i += 8;
+    }
+    vzeroupper;
+  }
+  while i < name_masks.len {
+    lease nm: u64 = name_masks[i];
+    if (nm & check_mask) == q_mask {
+      lease ok: u64 = 0;
+      if first_bytes[i] == first_byte {
+        ok = 1;
+      } else {
+        lease ws_hi: u64 = word_starts[i] & hi_mask;
+        if ws_hi != 0 {
+          ok = 1;
+        }
+      }
+      if ok != 0 {
+        if out_n < out_ids.len {
+          out_ids[out_n] = u32(i);
+          out_n += 1;
+        }
+      }
+    }
+    i += 1;
+  }
+  return out_n;
+}
+
+export proc sb_compute_word_starts(raw: slice<u8>) -> u64 {
+  lease n: u64 = min(raw.len, WORD_START_CAP);
+  lease mask: u64 = 0;
+  lease i: u64 = 0;
+  lease one: u64 = 1;
+  while i < n {
+    while i < n {
+      lease b0: u8 = raw[i];
+      lease c0: u8 = sb_char_class_lut[b0];
+      if c0 != 1 {
+        break;
+      }
+      i += 1;
+    }
+    if i >= n {
+      break;
+    }
+    lease start: u64 = i;
+    mask |= one << start;
+    lease has_digit: u64 = 0;
+    lease caps: u64 = 0;
+    lease camel_mask: u64 = 0;
+    lease prev_lower: u64 = 0;
+    lease j: u64 = start;
+    while j < n {
+      lease b: u8 = raw[j];
+      lease cls: u8 = sb_char_class_lut[b];
+      if cls == 4 {
+        prev_lower = 1;
+        j += 1;
+        continue;
+      }
+      if cls == 1 {
+        break;
+      }
+      if cls == 3 {
+        caps += 1;
+        if prev_lower != 0 {
+          camel_mask |= one << j;
+        }
+        prev_lower = 0;
+      } else if cls == 2 {
+        has_digit = 1;
+        prev_lower = 0;
+      } else {
+        prev_lower = 0;
+      }
+      j += 1;
+    }
+    lease tok_len: u64 = j - start;
+    if has_digit == 0 {
+      if caps <= CAMEL_MAX_CAPS {
+        if tok_len <= CAMEL_MAX_LEN {
+          mask |= camel_mask;
+        }
+      }
+    }
+    i = j;
+  }
+  return mask;
+}
+
+export proc sb_score_exact_prefix_sub(
+  raw: slice<u8>,
+  low: slice<u8>,
+  term: slice<u8>,
+  ws_mask: u64,
+  out: mut ptr<MatchReceipt>,
+) -> MatchClass {
+  lease z0: u64 = 0;
+  if z0 >= term.len {
+    out.class = MatchClass.None;
+    out.lexical_cb = 0;
+    out.hl_mask64 = 0;
+    return MatchClass.None;
+  }
+  lease tl: u64 = term.len;
+  lease nl: u64 = low.len;
+  if tl > nl {
+    out.class = MatchClass.None;
+    out.lexical_cb = 0;
+    out.hl_mask64 = 0;
+    return MatchClass.None;
+  }
+  lease first_ch: u8 = term[z0];
+  lease last_off: u64 = tl - 1;
+  if last_off >= tl {
+    out.class = MatchClass.None;
+    out.lexical_cb = 0;
+    out.hl_mask64 = 0;
+    return MatchClass.None;
+  }
+  lease last_ch: u8 = term[last_off];
+  if nl == tl {
+    if low[z0] != first_ch {
+      out.class = MatchClass.None;
+      out.lexical_cb = 0;
+      out.hl_mask64 = 0;
+      return MatchClass.None;
+    }
+    if low[last_off] != last_ch {
+      out.class = MatchClass.None;
+      out.lexical_cb = 0;
+      out.hl_mask64 = 0;
+      return MatchClass.None;
+    }
+    lease eq: u64 = 1;
+    lease i: u64 = 1;
+    while i < last_off {
+      if low[i] != term[i] {
+        eq = 0;
+        break;
+      }
+      i += 1;
+    }
+    if eq != 0 {
+      lease tli: i64 = i64(tl);
+      lease exact_cb: i64 = 570 + tli * 330;
+      lease hl: u64 = ~u64(0);
+      if nl < WORD_START_CAP {
+        lease one_e: u64 = 1;
+        hl = (one_e << nl) - 1;
+      }
+      out.class = MatchClass.Exact;
+      out.lexical_cb = exact_cb;
+      out.hl_mask64 = hl;
+      return MatchClass.Exact;
+    }
+    out.class = MatchClass.None;
+    out.lexical_cb = 0;
+    out.hl_mask64 = 0;
+    return MatchClass.None;
+  }
+  lease limit: u64 = nl - last_off;
+  lease best_pack: u64 = 0;
+  lease v_first: v128;
+  lease v_last: v128;
+  lease v_c0: v128;
+  lease v_c1: v128;
+  if limit >= 16 {
+    lease fc32: u32 = u32(first_ch);
+    vmovd xmm (v_first), fc32;
+    vpbroadcastb xmm (v_first), xmm (v_first);
+    if last_off != 0 {
+      lease lc32: u32 = u32(last_ch);
+      vmovd xmm (v_last), lc32;
+      vpbroadcastb xmm (v_last), xmm (v_last);
+    }
+    lease pos: u64 = 0;
+    lease done16: u64 = 0;
+    while done16 == 0 {
+      lease base_p: u64 = pos;
+      lease skip: u32 = 0;
+      lease rem_lim: u64 = limit - pos;
+      if rem_lim < 16 {
+        base_p = limit - 16;
+        skip = u32(pos - base_p);
+        done16 = 1;
+      }
+      lease hit_mask: u32 = 0;
+      if base_p < nl {
+        lease rem_p: u64 = nl - base_p;
+        if rem_p >= 16 {
+          if last_off == 0 {
+            vmovdqu xmm (v_c0), [low.ptr + base_p];
+            vpcmpeqb xmm (v_c0), xmm (v_c0), xmm (v_first);
+            vpmovmskb hit_mask, xmm (v_c0);
+          } else {
+            lease base_e: u64 = base_p + last_off;
+            if base_e < nl {
+              lease rem_e: u64 = nl - base_e;
+              if rem_e >= 16 {
+                vmovdqu xmm (v_c0), [low.ptr + base_p];
+                vmovdqu xmm (v_c1), [low.ptr + base_e];
+                vpcmpeqb xmm (v_c0), xmm (v_c0), xmm (v_first);
+                vpcmpeqb xmm (v_c1), xmm (v_c1), xmm (v_last);
+                vpand xmm (v_c0), xmm (v_c0), xmm (v_c1);
+                vpmovmskb hit_mask, xmm (v_c0);
+              }
+            }
+          }
+        }
+      }
+      hit_mask = hit_mask >> skip;
+      while hit_mask != 0 {
+        lease lane: u32 = 0;
+        tzcnt reg32 (lane), hit_mask;
+        hit_mask = hit_mask & (hit_mask - 1);
+        lease cand: u64 = pos + u64(lane);
+        if cand >= limit {
+          break;
+        }
+        lease matched: u64 = 1;
+        lease k: u64 = 1;
+        while k < last_off {
+          lease idx: u64 = cand + k;
+          if idx >= nl {
+            matched = 0;
+            break;
+          }
+          if low[idx] != term[k] {
+            matched = 0;
+            break;
+          }
+          k += 1;
+        }
+        if matched == 0 {
+          continue;
+        }
+        lease end_pos: u64 = cand + tl;
+        lease is_ws: u64 = 0;
+        if cand < WORD_START_CAP {
+          lease ws_bit: u64 = (ws_mask >> cand) & 1;
+          if ws_bit != 0 {
+            is_ws = 1;
+          }
+        }
+        lease is_we: u64 = 0;
+        if end_pos >= raw.len {
+          is_we = 1;
+        }
+        if is_we == 0 {
+          if end_pos < raw.len {
+            lease eb: u8 = raw[end_pos];
+            if sb_char_class_lut[eb] == 1 {
+              is_we = 1;
+            }
+          }
+        }
+        if is_we == 0 {
+          if end_pos < WORD_START_CAP {
+            lease we_bit: u64 = (ws_mask >> end_pos) & 1;
+            if we_bit != 0 {
+              is_we = 1;
+            }
+          }
+        }
+        lease cls_u: u64 = 7;
+        lease bonus_u: u64 = 256;
+        if cand == 0 {
+          if is_we != 0 {
+            lease tli_pw: i64 = i64(tl);
+            lease base_pw: i64 = tli_pw * 180;
+            if tli_pw > 1 {
+              base_pw += (tli_pw - 1) * 90;
+            }
+            lease hl_pw: u64 = ~u64(0);
+            if tl < WORD_START_CAP {
+              lease one_pw: u64 = 1;
+              hl_pw = (one_pw << tl) - 1;
+            }
+            out.class = MatchClass.PrefixWord;
+            out.lexical_cb = base_pw + 440;
+            out.hl_mask64 = hl_pw;
+            return MatchClass.PrefixWord;
+          }
+          cls_u = 2;
+          bonus_u = 516;
+        } else if is_ws != 0 {
+          lease p_pen: u64 = 120;
+          if cand < 15 {
+            p_pen = cand * 8;
+          }
+          if is_we != 0 {
+            cls_u = 4;
+            bonus_u = 656 - p_pen;
+          } else {
+            cls_u = 5;
+            bonus_u = 476 - p_pen;
+          }
+        } else {
+          lease p_pen: u64 = 160;
+          if cand < 16 {
+            p_pen = cand * 10;
+          }
+          cls_u = 7;
+          bonus_u = 256 - p_pen;
+        }
+        if bonus_u > (best_pack >> 48) {
+          best_pack = (bonus_u << 48) | (cls_u << 40) | cand;
+        }
+      }
+      if done16 == 0 {
+        pos += 16;
+        if pos >= limit {
+          done16 = 1;
+        }
+      }
+    }
+  } else if limit >= 8 {
+    lease fc32: u32 = u32(first_ch);
+    vmovd xmm (v_first), fc32;
+    vpbroadcastb xmm (v_first), xmm (v_first);
+    if last_off != 0 {
+      lease lc32: u32 = u32(last_ch);
+      vmovd xmm (v_last), lc32;
+      vpbroadcastb xmm (v_last), xmm (v_last);
+    }
+    lease pos: u64 = 0;
+    lease done8: u64 = 0;
+    while done8 == 0 {
+      lease base_p: u64 = pos;
+      lease skip: u32 = 0;
+      if pos != 0 {
+        base_p = limit - 8;
+        skip = u32(pos - base_p);
+        done8 = 1;
+      }
+      lease hit_mask: u32 = 0;
+      if base_p < nl {
+        lease rem_p: u64 = nl - base_p;
+        if rem_p >= 8 {
+          if last_off == 0 {
+            vmovq xmm (v_c0), [low.ptr + base_p];
+            vpcmpeqb xmm (v_c0), xmm (v_c0), xmm (v_first);
+            vpmovmskb hit_mask, xmm (v_c0);
+          } else {
+            lease base_e: u64 = base_p + last_off;
+            if base_e < nl {
+              lease rem_e: u64 = nl - base_e;
+              if rem_e >= 8 {
+                vmovq xmm (v_c0), [low.ptr + base_p];
+                vmovq xmm (v_c1), [low.ptr + base_e];
+                vpcmpeqb xmm (v_c0), xmm (v_c0), xmm (v_first);
+                vpcmpeqb xmm (v_c1), xmm (v_c1), xmm (v_last);
+                vpand xmm (v_c0), xmm (v_c0), xmm (v_c1);
+                vpmovmskb hit_mask, xmm (v_c0);
+              }
+            }
+          }
+        }
+      }
+      hit_mask = (hit_mask & 255) >> skip;
+      while hit_mask != 0 {
+        lease lane: u32 = 0;
+        tzcnt reg32 (lane), hit_mask;
+        hit_mask = hit_mask & (hit_mask - 1);
+        lease cand: u64 = pos + u64(lane);
+        if cand >= limit {
+          break;
+        }
+        lease matched: u64 = 1;
+        lease k: u64 = 1;
+        while k < last_off {
+          lease idx: u64 = cand + k;
+          if idx >= nl {
+            matched = 0;
+            break;
+          }
+          if low[idx] != term[k] {
+            matched = 0;
+            break;
+          }
+          k += 1;
+        }
+        if matched == 0 {
+          continue;
+        }
+        lease end_pos: u64 = cand + tl;
+        lease is_ws: u64 = 0;
+        if cand < WORD_START_CAP {
+          lease ws_bit: u64 = (ws_mask >> cand) & 1;
+          if ws_bit != 0 {
+            is_ws = 1;
+          }
+        }
+        lease is_we: u64 = 0;
+        if end_pos >= raw.len {
+          is_we = 1;
+        }
+        if is_we == 0 {
+          if end_pos < raw.len {
+            lease eb: u8 = raw[end_pos];
+            if sb_char_class_lut[eb] == 1 {
+              is_we = 1;
+            }
+          }
+        }
+        if is_we == 0 {
+          if end_pos < WORD_START_CAP {
+            lease we_bit: u64 = (ws_mask >> end_pos) & 1;
+            if we_bit != 0 {
+              is_we = 1;
+            }
+          }
+        }
+        lease cls_u: u64 = 7;
+        lease bonus_u: u64 = 256;
+        if cand == 0 {
+          if is_we != 0 {
+            lease tli_pw: i64 = i64(tl);
+            lease base_pw: i64 = tli_pw * 180;
+            if tli_pw > 1 {
+              base_pw += (tli_pw - 1) * 90;
+            }
+            lease hl_pw: u64 = ~u64(0);
+            if tl < WORD_START_CAP {
+              lease one_pw: u64 = 1;
+              hl_pw = (one_pw << tl) - 1;
+            }
+            out.class = MatchClass.PrefixWord;
+            out.lexical_cb = base_pw + 440;
+            out.hl_mask64 = hl_pw;
+            return MatchClass.PrefixWord;
+          }
+          cls_u = 2;
+          bonus_u = 516;
+        } else if is_ws != 0 {
+          lease p_pen: u64 = 120;
+          if cand < 15 {
+            p_pen = cand * 8;
+          }
+          if is_we != 0 {
+            cls_u = 4;
+            bonus_u = 656 - p_pen;
+          } else {
+            cls_u = 5;
+            bonus_u = 476 - p_pen;
+          }
+        } else {
+          lease p_pen: u64 = 160;
+          if cand < 16 {
+            p_pen = cand * 10;
+          }
+          cls_u = 7;
+          bonus_u = 256 - p_pen;
+        }
+        if bonus_u > (best_pack >> 48) {
+          best_pack = (bonus_u << 48) | (cls_u << 40) | cand;
+        }
+      }
+      if done8 == 0 {
+        pos += 8;
+        if pos >= limit {
+          done8 = 1;
+        }
+      }
+    }
+  } else {
+    for cand in 0..limit {
+      if cand >= nl {
+        break;
+      }
+      if low[cand] != first_ch {
+        continue;
+      }
+      lease end_chk: u64 = cand + last_off;
+      if end_chk >= nl {
+        continue;
+      }
+      if low[end_chk] != last_ch {
+        continue;
+      }
+      lease matched: u64 = 1;
+      lease k: u64 = 1;
+      while k < last_off {
+        lease idx: u64 = cand + k;
+        if idx >= nl {
+          matched = 0;
+          break;
+        }
+        if low[idx] != term[k] {
+          matched = 0;
+          break;
+        }
+        k += 1;
+      }
+      if matched == 0 {
+        continue;
+      }
+      lease end_pos: u64 = cand + tl;
+      lease is_ws: u64 = 0;
+      if cand < WORD_START_CAP {
+        lease ws_bit: u64 = (ws_mask >> cand) & 1;
+        if ws_bit != 0 {
+          is_ws = 1;
+        }
+      }
+      lease is_we: u64 = 0;
+      if end_pos >= raw.len {
+        is_we = 1;
+      }
+      if is_we == 0 {
+        if end_pos < raw.len {
+          lease eb: u8 = raw[end_pos];
+          if sb_char_class_lut[eb] == 1 {
+            is_we = 1;
+          }
+        }
+      }
+      if is_we == 0 {
+        if end_pos < WORD_START_CAP {
+          lease we_bit: u64 = (ws_mask >> end_pos) & 1;
+          if we_bit != 0 {
+            is_we = 1;
+          }
+        }
+      }
+      lease cls_u: u64 = 7;
+      lease bonus_u: u64 = 256;
+      if cand == 0 {
+        if is_we != 0 {
+          lease tli_pw: i64 = i64(tl);
+          lease base_pw: i64 = tli_pw * 180;
+          if tli_pw > 1 {
+            base_pw += (tli_pw - 1) * 90;
+          }
+          lease hl_pw: u64 = ~u64(0);
+          if tl < WORD_START_CAP {
+            lease one_pw: u64 = 1;
+            hl_pw = (one_pw << tl) - 1;
+          }
+          out.class = MatchClass.PrefixWord;
+          out.lexical_cb = base_pw + 440;
+          out.hl_mask64 = hl_pw;
+          return MatchClass.PrefixWord;
+        }
+        cls_u = 2;
+        bonus_u = 516;
+      } else if is_ws != 0 {
+        lease p_pen: u64 = 120;
+        if cand < 15 {
+          p_pen = cand * 8;
+        }
+        if is_we != 0 {
+          cls_u = 4;
+          bonus_u = 656 - p_pen;
+        } else {
+          cls_u = 5;
+          bonus_u = 476 - p_pen;
+        }
+      } else {
+        lease p_pen: u64 = 160;
+        if cand < 16 {
+          p_pen = cand * 10;
+        }
+        cls_u = 7;
+        bonus_u = 256 - p_pen;
+      }
+      if bonus_u > (best_pack >> 48) {
+        best_pack = (bonus_u << 48) | (cls_u << 40) | cand;
+      }
+    }
+  }
+  if best_pack == 0 {
+    out.class = MatchClass.None;
+    out.lexical_cb = 0;
+    out.hl_mask64 = 0;
+    return MatchClass.None;
+  }
+  lease best_bonus: i64 = i64(best_pack >> 48) - 256;
+  lease cls_code: u64 = (best_pack >> 40) & 255;
+  lease best_pos: u64 = best_pack & 1099511627775;
+  lease best_cls: MatchClass = MatchClass.Substring;
+  if cls_code == 2 {
+    best_cls = MatchClass.Prefix;
+  } else if cls_code == 4 {
+    best_cls = MatchClass.WholeWord;
+  } else if cls_code == 5 {
+    best_cls = MatchClass.WordPrefix;
+  }
+  lease tli: i64 = i64(tl);
+  lease base: i64 = tli * 180;
+  if tli > 1 {
+    base += (tli - 1) * 90;
+  }
+  lease hl_out: u64 = 0;
+  if best_pos < WORD_START_CAP {
+    lease bits: u64 = ~u64(0);
+    if tl < WORD_START_CAP {
+      lease one_h: u64 = 1;
+      bits = (one_h << tl) - 1;
+    }
+    hl_out = bits << best_pos;
+  }
+  out.class = best_cls;
+  out.lexical_cb = base + best_bonus;
+  out.hl_mask64 = hl_out;
+  return best_cls;
+}

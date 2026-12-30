@@ -1,0 +1,153 @@
+namespace mallow.verify
+
+test "objcheck passes on dom_codec.mlw, pool_and_layout_arr.mlw, and switchblade_search.mlw ELF objects" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "../tests/corpus/dom_codec.mlw",
+            "../tests/corpus/pool_and_layout_arr.mlw",
+            "../tests/corpus/switchblade_search.mlw",
+        ]
+        for path in files {
+            let src = std.sys.Fs.read_text(path)?
+            let compiled = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+            assert compiled.diags.is_empty()
+            let vrep = verify_module(compiled.ir, VerifyConfig.default())
+            assert vrep.diags.is_empty()
+            let cg = analyze_callgraph(compiled.ir, 0)
+            let xm = mallow.emit.lower_to_x86(compiled.ir, cg)?
+            let obj_res = verify_x86_object(compiled.ir, xm)
+            assert obj_res.is_ok()
+            let .Ok(rep) = obj_res else {
+                assert false
+                return
+            }
+            assert rep.verified_procs >= 1
+            assert rep.verified_insns >= 10
+            assert rep.elf_bytes > 0
+        }
+    }
+}
+
+test "objcheck rejects tampered ELF objects: indirect call r10, ud2 trap, syscall, narrow add al, and rogue external relocation" {
+    provide { std.sys.Host } {
+        let src = "target x86_64;\nexport proc clean_add(x: u64) -> u64 {\n  return x + 1;\n}\n"
+        let compiled = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert compiled.diags.is_empty()
+        let cg = analyze_callgraph(compiled.ir, 0)
+        let xm = mallow.emit.lower_to_x86(compiled.ir, cg)?
+        let good_gas = mallow.emit.emit_gas(xm)
+        assert verify_x86_gas_object(compiled.ir, xm, good_gas).is_ok()
+
+        // 1. GAS indirect `call r10` bug!
+        let bad_indirect = good_gas.replace("  ret\n", "  call r10\n  ret\n")
+        let r_ind = verify_x86_gas_object(compiled.ir, xm, bad_indirect)
+        assert r_ind.is_err()
+        let .Err(e_ind) = r_ind else { assert false; return }
+        assert e_ind.message.contains("indirect")
+
+        // 2. Forbidden `ud2` trap in 100%-elided safe proc!
+        let bad_ud2 = good_gas.replace("  ret\n", "  ud2\n  ret\n")
+        assert verify_x86_gas_object(compiled.ir, xm, bad_ud2).is_err()
+
+        // 3. Forbidden raw `syscall`!
+        let bad_sys = good_gas.replace("  ret\n", "  syscall\n  ret\n")
+        assert verify_x86_gas_object(compiled.ir, xm, bad_sys).is_err()
+
+        // 4. Forbidden 8-bit GPR instruction `add al, 1` (E0354)!
+        let bad_narrow = good_gas.replace("  ret\n", "  add al, 1\n  ret\n")
+        let r_nar = verify_x86_gas_object(compiled.ir, xm, bad_narrow)
+        assert r_nar.is_err()
+        let .Err(e_nar) = r_nar else { assert false; return }
+        assert e_nar.message.contains("E0354")
+
+        // 5. Unexpected unresolved external relocation `call rogue_external`!
+        let bad_ext = good_gas.replace("  ret\n", "  call rogue_external\n  ret\n")
+        let r_ext = verify_x86_gas_object(compiled.ir, xm, bad_ext)
+        assert r_ext.is_err()
+        let .Err(e_ext) = r_ext else { assert false; return }
+        assert e_ext.message.contains("rogue_external")
+
+        // 6. Prefix bypasses (`bnd call r10`, `notrack jmp rax`, `lock add al, 1`) MUST be caught!
+        let bad_bnd = good_gas.replace("  ret\n", "  bnd call r10\n  ret\n")
+        assert verify_x86_gas_object(compiled.ir, xm, bad_bnd).is_err()
+
+        let bad_notrack = good_gas.replace("  ret\n", "  notrack jmp rax\n  ret\n")
+        assert verify_x86_gas_object(compiled.ir, xm, bad_notrack).is_err()
+
+        let bad_fs = good_gas.replace("  ret\n", "  mov rax, qword ptr fs:[0x28]\n  ret\n")
+        assert verify_x86_gas_object(compiled.ir, xm, bad_fs).is_err()
+
+        // 7. Hidden non-`.L` label inside safe proc attempting to switch `cur_proc` out of safe audit!
+        let bad_lbl = good_gas.replace("  ret\n", "evil_bypass:\n  syscall\n  ret\n")
+        assert verify_x86_gas_object(compiled.ir, xm, bad_lbl).is_err()
+
+        // 8. Extra undeclared `.globl` FUNC backdoor appended to `.text`!
+        let bad_backdoor = "${good_gas}\n.text\n.globl backdoor\n.type backdoor, @function\nbackdoor:\n  syscall\n  ret\n.size backdoor, .-backdoor\n"
+        assert verify_x86_gas_object(compiled.ir, xm, bad_backdoor).is_err()
+
+        // 9. Extra executable section `.text.evil` smuggling forbidden code!
+        let bad_sec = "${good_gas}\n.section .text.evil,\"ax\",@progbits\nevil_sec:\n  syscall\n  ret\n"
+        assert verify_x86_gas_object(compiled.ir, xm, bad_sec).is_err()
+
+        // 10. Symbol binding downgrade (removing `.globl clean_add`) MUST be caught!
+        let bad_bind = good_gas.replace(".globl clean_add\n", "")
+        assert verify_x86_gas_object(compiled.ir, xm, bad_bind).is_err()
+    }
+}
+
+test "objcheck verifies safe proc in mixed unsafe/safe examples/assemblium/mem.mlw and flags unsafe-only modules" {
+    provide { std.sys.Host, MwCert } {
+        // 1. Mixed module `examples/assemblium/mem.mlw`: 13 legacy NASM `unsafe proc`s + 1 safe `gen_pool_read_proven`
+        let rep = check_workspace_paths(
+            ["../tests/corpus/examples/assemblium/mem.mlw"],
+            WorkspaceOptions { target_override: .Some(.X86_64), certify: .None }
+        )
+        assert rep.diags.is_empty()
+        let checked_mem = false
+        let checked_sys = false
+        for m in rep.modules {
+            if m.path.ends_with("mem.mlw") {
+                checked_mem = true
+                // Unsafe procs MUST be recorded as explicit assumptions!
+                assert !m.verify_report.assumptions.is_empty()
+                let cg = analyze_callgraph(m.ir, m.module_id)
+                let xm = mallow.emit.lower_to_x86(m.ir, cg)?
+                let ores = verify_x86_object(m.ir, xm)
+                assert ores.is_ok()
+                let .Ok(orep) = ores else { assert false; return }
+                // Verifies the 1 safe proc `gen_pool_read_proven` strictly!
+                assert orep.verified_procs == 1
+                assert orep.verified_insns >= 2
+                assert orep.verified_relocs == 0
+                assert orep.elf_bytes > 0
+            }
+            if m.path.ends_with("sys.mlw") {
+                checked_sys = true
+                // Unsafe-only module with raw NASM syntax fails closed in `verify_x86_object`
+                let cg = analyze_callgraph(m.ir, m.module_id)
+                let xm = mallow.emit.lower_to_x86(m.ir, cg)?
+                let sres = verify_x86_object(m.ir, xm)
+                assert sres.is_err()
+            }
+        }
+        assert checked_mem
+        assert checked_sys
+
+        // 2. Mixed GAS-compatible `unsafe proc` (with `syscall`) + safe proc:
+        //    `syscall` is allowed ONLY in the declared `unsafe proc`, NEVER in the safe proc!
+        let mixed_src = "target x86_64;\nexport unsafe proc raw_sys() {\n  syscall;\n  ret;\n}\nexport proc safe_inc(x: u64) -> u64 {\n  return x + 1;\n}\n"
+        let comp = mallow.ir.compile_to_ir(mixed_src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let vrep = verify_module(comp.ir, VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        assert !vrep.assumptions.is_empty()
+        let cg = analyze_callgraph(comp.ir, 0)
+        let xm = mallow.emit.lower_to_x86(comp.ir, cg)?
+        assert verify_x86_object(comp.ir, xm).is_ok()
+
+        // Injecting `syscall` into `safe_inc` in the same mixed module MUST fail closed!
+        let gas = mallow.emit.emit_gas(xm)
+        let bad_safe = gas.replace("safe_inc:\n", "safe_inc:\n  syscall\n")
+        assert verify_x86_gas_object(comp.ir, xm, bad_safe).is_err()
+    }
+}

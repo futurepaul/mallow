@@ -1,0 +1,490 @@
+// examples/assemblium/util_str.mlw
+// Strangler Fig replacement for the string, integer & I/O core of abedelez/assemblium/src/util.asm
+// Refactored onto Mallow v2 structured control flow & `std/std.x86_64.mlw` hardware templates.
+
+target x86_64;
+import "abi.mlw";
+import target "../../std/std";
+
+import extern "sys.mlw";
+
+export rodata hex_digits: bytes = "0123456789abcdef";
+
+// ----------------------------------------------------------------------------
+// str_len(rdi=cstr) -> rax = length
+// ----------------------------------------------------------------------------
+export unsafe proc str_len(s: rdi as ptr) -> rax as u64 {
+  xor eax, eax;
+.top:
+  cmp byte [s + rax], 0;
+  je .done;
+  inc rax;
+  jmp .top;
+.done:
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_cmp(rdi=a, rsi=b) -> rax
+// ----------------------------------------------------------------------------
+export unsafe proc str_cmp(a: rdi as ptr, b: rsi as ptr) -> rax as i64 {
+.top:
+  movzx eax, byte [a];
+  movzx ecx, byte [b];
+  cmp eax, ecx;
+  jne .diff;
+  test eax, eax;
+  jz .eq;
+  inc a;
+  inc b;
+  jmp .top;
+.diff:
+  sub eax, ecx;
+  movsxd rax, eax;
+  ret;
+.eq:
+  xor eax, eax;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_ncmp(rdi=a, rsi=b, rdx=n) -> rax
+// ----------------------------------------------------------------------------
+export unsafe proc str_ncmp(a: rdi as ptr, b: rsi as ptr, n: rdx as u64) -> rax as i64 {
+.top:
+  test n, n;
+  jz .eq;
+  movzx eax, byte [a];
+  movzx ecx, byte [b];
+  cmp eax, ecx;
+  jne .diff;
+  test eax, eax;
+  jz .eq;
+  inc a;
+  inc b;
+  dec n;
+  jmp .top;
+.diff:
+  sub eax, ecx;
+  movsxd rax, eax;
+  ret;
+.eq:
+  xor eax, eax;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_casecmp(rdi=a, rsi=b, rdx=n) -> rax = 0 if equal (ASCII CI)
+// ----------------------------------------------------------------------------
+export unsafe proc str_casecmp(a: rdi as ptr, b: rsi as ptr, n: rdx as u64) -> rax as i64 {
+.top:
+  test n, n;
+  jz .eq;
+  movzx eax, byte [a];
+  movzx ecx, byte [b];
+  <AsciiLower reg={al} />
+  <AsciiLower reg={cl} />
+  cmp eax, ecx;
+  jne .diff;
+  inc a;
+  inc b;
+  dec n;
+  jmp .top;
+.diff:
+  sub eax, ecx;
+  movsxd rax, eax;
+  ret;
+.eq:
+  xor eax, eax;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_eq(rdi=a, rsi=alen, rdx=b, rcx=blen) -> rax = 1 if equal else 0
+// ----------------------------------------------------------------------------
+export unsafe proc str_eq(a: rdi as ptr, alen: rsi as u64, b: rdx as ptr, blen: rcx as u64) -> rax as u64 {
+  cmp alen, blen;
+  jne .ne;
+.top:
+  test alen, alen;
+  jz .eq;
+  mov al, [a];
+  mov r8b, [b];
+  cmp al, r8b;
+  jne .ne;
+  inc a;
+  inc b;
+  dec alen;
+  jmp .top;
+.ne:
+  xor eax, eax;
+  ret;
+.eq:
+  mov eax, 1;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_eq_ci(rdi=a, rsi=alen, rdx=b, rcx=blen) -> rax = 1 if equal CI else 0
+// ----------------------------------------------------------------------------
+export unsafe proc str_eq_ci(a: rdi as ptr, alen: rsi as u64, b: rdx as ptr, blen: rcx as u64) -> rax as u64 {
+  cmp alen, blen;
+  jne .ne;
+  mov r8, alen;
+  mov rsi, b;
+  mov rdx, r8;
+  sub rsp, 8;
+  call str_casecmp;
+  add rsp, 8;
+  test rax, rax;
+  jnz .ne;
+  mov eax, 1;
+  ret;
+.ne:
+  xor eax, eax;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_find_char(rdi=buf, rsi=len, rdx=ch) -> rax = index or -1
+// ----------------------------------------------------------------------------
+export unsafe proc str_find_char(buf: rdi as ptr, len: rsi as u64, ch: rdx as u64) -> rax as i64 {
+  xor ecx, ecx;
+.top:
+  cmp rcx, len;
+  jae .nf;
+  movzx eax, byte [buf + rcx];
+  cmp al, dl;
+  je .found;
+  inc rcx;
+  jmp .top;
+.found:
+  mov rax, rcx;
+  ret;
+.nf:
+  mov rax, -1;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_find_substr(rdi=hay, rsi=hay_len, rdx=needle, rcx=needle_len) -> rax = idx or -1
+// ----------------------------------------------------------------------------
+export unsafe proc str_find_substr(hay: rdi as ptr, hay_len: rsi as u64, needle: rdx as ptr, needle_len: rcx as u64) -> rax as i64 {
+  test needle_len, needle_len;
+  jz .zero;
+  cmp needle_len, hay_len;
+  ja .nf_early;
+  push rbx;
+  push r12;
+  push r13;
+  push r14;
+  mov rbx, hay;
+  mov r12, hay_len;
+  sub r12, needle_len;
+  inc r12;
+  mov r13, needle;
+  mov r14, needle_len;
+  xor r8d, r8d;
+.outer:
+  cmp r8, r12;
+  jae .nf;
+  lea r10, [rbx + r8];
+  xor r9d, r9d;
+.inner:
+  cmp r9, r14;
+  jae .hit;
+  mov al, [r10 + r9];
+  cmp al, [r13 + r9];
+  jne .next;
+  inc r9;
+  jmp .inner;
+.hit:
+  mov rax, r8;
+  jmp .done;
+.next:
+  inc r8;
+  jmp .outer;
+.nf:
+  mov rax, -1;
+.done:
+  pop r14;
+  pop r13;
+  pop r12;
+  pop rbx;
+  ret;
+.zero:
+  xor eax, eax;
+  ret;
+.nf_early:
+  mov rax, -1;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// str_find_substr_ci(rdi=hay, rsi=hay_len, rdx=needle, rcx=needle_len) -> rax = idx or -1
+// ----------------------------------------------------------------------------
+export unsafe proc str_find_substr_ci(hay: rdi as ptr, hay_len: rsi as u64, needle: rdx as ptr, needle_len: rcx as u64) -> rax as i64 {
+  test needle_len, needle_len;
+  jz .zero;
+  cmp needle_len, hay_len;
+  ja .nf_early;
+  push rbx;
+  push r12;
+  push r13;
+  push r14;
+  push r15;
+  mov rbx, hay;
+  mov r12, hay_len;
+  sub r12, needle_len;
+  inc r12;
+  mov r13, needle;
+  mov r14, needle_len;
+  xor r15d, r15d;
+.outer:
+  cmp r15, r12;
+  jae .nf;
+  lea rdi, [rbx + r15];
+  mov rsi, r13;
+  mov rdx, r14;
+  call str_casecmp;
+  test rax, rax;
+  jz .hit;
+  inc r15;
+  jmp .outer;
+.hit:
+  mov rax, r15;
+  jmp .done;
+.nf:
+  mov rax, -1;
+.done:
+  pop r15;
+  pop r14;
+  pop r13;
+  pop r12;
+  pop rbx;
+  ret;
+.zero:
+  xor eax, eax;
+  ret;
+.nf_early:
+  mov rax, -1;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// u64_to_dec(rdi=val, rsi=buf) -> rax = length (NUL-terminated ASCII)
+// Reuses <FormatU64> from `std/std.x86_64.mlw`!
+// ----------------------------------------------------------------------------
+export unsafe proc u64_to_dec(val: rdi as u64, buf: rsi as ptr) -> rax as u64 {
+  <FormatU64 val={val} out={buf} trailer={0} />
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// i64_to_dec(rdi=val, rsi=buf) -> rax = length
+// ----------------------------------------------------------------------------
+export unsafe proc i64_to_dec(val: rdi as i64, buf: rsi as ptr) -> rax as u64 {
+  test val, val;
+  jns u64_to_dec;
+  mov byte [buf], '-';
+  inc buf;
+  neg val;
+  sub rsp, 8;
+  call u64_to_dec;
+  add rsp, 8;
+  inc rax;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// u64_to_hex(rdi=val, rsi=buf, rdx=min_digits) -> rax = length
+// ----------------------------------------------------------------------------
+export unsafe proc u64_to_hex(val: rdi as u64, buf: rsi as ptr, min_digits: rdx as u64) -> rax as u64 {
+  sub rsp, 32;
+  lea r9, [rel hex_digits];
+  mov rax, val;
+  lea r8, [rsp + 31];
+  xor ecx, ecx;
+  cmp min_digits, 1;
+  jae .dig;
+  mov min_digits, 1;
+.dig:
+  mov r10, rax;
+  and r10d, 0xF;
+  mov r10b, [r9 + r10];
+  mov [r8], r10b;
+  dec r8;
+  inc rcx;
+  shr rax, 4;
+  test rax, rax;
+  jnz .dig;
+  cmp rcx, min_digits;
+  jb .dig;
+  inc r8;
+  xor r10d, r10d;
+.copy:
+  cmp r10, rcx;
+  jae .finish;
+  mov r11b, [r8 + r10];
+  mov [buf + r10], r11b;
+  inc r10;
+  jmp .copy;
+.finish:
+  mov byte [buf + rcx], 0;
+  mov rax, rcx;
+  add rsp, 32;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// dec_to_i64(rdi=buf, rsi=len, rdx=out_val_ptr) -> rax = chars consumed
+// ----------------------------------------------------------------------------
+export unsafe proc dec_to_i64(buf: rdi as ptr, len: rsi as u64, out_ptr: rdx as ptr) -> rax as u64 {
+  xor r8, r8;
+  xor r9d, r9d;
+  xor rax, rax;
+.ws:
+  cmp r8, len;
+  jae .end;
+  movzx ecx, byte [buf + r8];
+  cmp cl, ' ';
+  je .ws_inc;
+  cmp cl, 9;
+  jne .sign;
+.ws_inc:
+  inc r8;
+  jmp .ws;
+.sign:
+  movzx ecx, byte [buf + r8];
+  cmp cl, '-';
+  jne .plus;
+  mov r9d, 1;
+  inc r8;
+  jmp .dig;
+.plus:
+  cmp cl, '+';
+  jne .dig;
+  inc r8;
+.dig:
+  cmp r8, len;
+  jae .end;
+  movzx ecx, byte [buf + r8];
+  sub ecx, '0';
+  cmp ecx, 9;
+  ja .end;
+  imul rax, 10;
+  add rax, rcx;
+  inc r8;
+  jmp .dig;
+.end:
+  test r9d, r9d;
+  jz .store;
+  neg rax;
+.store:
+  test out_ptr, out_ptr;
+  jz .ret;
+  mov [out_ptr], rax;
+.ret:
+  mov rax, r8;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// hex_to_u64(rdi=buf, rsi=len, rdx=out_val_ptr) -> rax = chars consumed
+// ----------------------------------------------------------------------------
+export unsafe proc hex_to_u64(buf: rdi as ptr, len: rsi as u64, out_ptr: rdx as ptr) -> rax as u64 {
+  xor r8, r8;
+  xor rax, rax;
+.ws:
+  cmp r8, len;
+  jae .end;
+  movzx ecx, byte [buf + r8];
+  cmp cl, ' ';
+  je .ws_inc;
+  cmp cl, 9;
+  jne .dig;
+.ws_inc:
+  inc r8;
+  jmp .ws;
+.dig:
+  cmp r8, len;
+  jae .end;
+  movzx ecx, byte [buf + r8];
+  cmp cl, '0';
+  jb .end;
+  cmp cl, '9';
+  ja .lower;
+  sub ecx, '0';
+  shl rax, 4;
+  or rax, rcx;
+  inc r8;
+  jmp .dig;
+.lower:
+  cmp cl, 'a';
+  jb .upper;
+  cmp cl, 'f';
+  ja .end;
+  sub ecx, 'a' - 10;
+  shl rax, 4;
+  or rax, rcx;
+  inc r8;
+  jmp .dig;
+.upper:
+  cmp cl, 'A';
+  jb .end;
+  cmp cl, 'F';
+  ja .end;
+  sub ecx, 'A' - 10;
+  shl rax, 4;
+  or rax, rcx;
+  inc r8;
+  jmp .dig;
+.end:
+  test out_ptr, out_ptr;
+  jz .ret;
+  mov [out_ptr], rax;
+.ret:
+  mov rax, r8;
+  ret;
+}
+
+// ----------------------------------------------------------------------------
+// print_str / print_cstr / print_u64
+// ----------------------------------------------------------------------------
+export unsafe proc print_str(fd: rdi as u64, buf: rsi as ptr, len: rdx as u64) -> rax as i64 {
+  jmp sys_write_all;
+}
+
+export unsafe proc print_cstr(fd: rdi as u64, s: rsi as ptr) -> rax as i64 {
+  push rbx;
+  push r12;
+  sub rsp, 8;
+  mov rbx, fd;
+  mov r12, s;
+  mov rdi, r12;
+  call str_len;
+  mov rdi, rbx;
+  mov rsi, r12;
+  mov rdx, rax;
+  call sys_write_all;
+  add rsp, 8;
+  pop r12;
+  pop rbx;
+  ret;
+}
+
+export unsafe proc print_u64(fd: rdi as u64, val: rsi as u64) -> rax as i64 {
+  push rbx;
+  sub rsp, 32;
+  mov rbx, fd;
+  mov rdi, val;
+  mov rsi, rsp;
+  call u64_to_dec;
+  mov rdi, rbx;
+  mov rsi, rsp;
+  mov rdx, rax;
+  call sys_write_all;
+  add rsp, 32;
+  pop rbx;
+  ret;
+}

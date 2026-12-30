@@ -1,0 +1,1429 @@
+namespace mallow
+
+/// One fenced ```` ```mlw ```` block extracted from a Markdown document.
+pub struct DocFence {
+    pub index: u32
+    pub start_line: u32
+    pub code: str
+}
+
+/// Summary of checking all ```` ```mlw ```` fences in a Markdown document.
+pub struct DocTestReport {
+    pub total: u32
+    pub passed: u32
+    pub failures: Vec<str>
+}
+
+/// Extract every ```` ```mlw ```` fenced code block from a Markdown string.
+pub fn extract_mlw_fences(md: str) -> Vec<DocFence> {
+    let fences: Vec<DocFence> = []
+    let lines = md.lines()
+    let in_mlw = false
+    let start_line: u32 = 0
+    let cur: str = ""
+    let fence_idx: u32 = 0
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if !in_mlw {
+            if trimmed == "```mlw" || trimmed.starts_with("```mlw ") {
+                in_mlw = true
+                start_line = (i + 2).to_u32()
+                cur = ""
+            }
+        } else {
+            if trimmed == "```" || trimmed.starts_with("```") {
+                fence_idx += 1
+                fences.push(DocFence { index: fence_idx, start_line, code: cur.clone() })
+                in_mlw = false
+                cur = ""
+            } else {
+                cur.push(line)
+                cur.push("\n")
+            }
+        }
+    }
+    fences
+}
+
+/// Verify that every ```` ```mlw ```` block in a Markdown doc parses, expands, and lowers cleanly.
+pub fn run_doc_tests(md: str, filename: str) -> DocTestReport {
+    let fences = extract_mlw_fences(md)
+    let total = fences.len().to_u32()
+    let passed: u32 = 0
+    let failures: Vec<str> = []
+
+    for f in fences {
+        let res = mallow.ir.compile_to_ir(f.code, .None)
+        if res.diags.is_empty() {
+            passed += 1
+        } else {
+            let label = "$filename (block #${f.index}, line ${f.start_line})"
+            failures.push(mallow.diag.format_diags(res.diags, label, f.code))
+        }
+    }
+    DocTestReport { total, passed, failures }
+}
+
+/// Format the concise module summary printed by `mallow parse <file.mlw>`.
+pub fn format_parse_summary(filename: str, ir: mallow.ir.IrModule) -> str {
+    let sum = mallow.ir.summarize_ir(ir)
+    let out: str = "ok: $filename (target=${ir.target.name()}, procs=${sum.procs}, layouts=${sum.layouts}, enums=${sum.enums}, blocks=${sum.blocks}, ops=${sum.ops}, edges=${sum.edges}, slots=${sum.slots}, laws=${sum.laws})\n"
+    for pr in ir.procs {
+        let kind_s = match pr.kind {
+            .Safe => "safe"
+            .Inline => "inline"
+            .Io => "io"
+            .Gpu => "gpu"
+            .Unsafe => "unsafe"
+        }
+        let exp = if pr.is_export { "export " } else { "" }
+        out.push("  ${exp}${kind_s} ${pr.name}: params=${pr.abi_params.len()}, blocks=${pr.blocks.len()}, ops=${pr.ops.len()}, edges=${pr.edges.len()}, slots=${pr.slots.len()}, frame=${pr.slot_frame_bytes}B")
+        if pr.workgroup_size > 0 {
+            out.push(", workgroup=${pr.workgroup_size}, shared=${pr.shared_bytes}B")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn usage_text() -> str {
+    """
+        mallow — Mallow compiler and verifier (x86_64, arm64, wasm32, ptx)
+
+        Usage:
+          mallow check [--deny-unsafe] [--certify | --certify-inproc] [--objcheck] [--assumptions] [--target x86_64|arm64|wasm32|ptx] <file.mlw|dir> [...]
+          mallow probe-mach
+          mallow lint [--deny-warnings] <file.mlw|dir>
+          mallow protocol <file.mlw> [--export-tla <dir>] [--dst-steps <N>]
+          mallow diff-check <file.mlw> [--proc <name>]
+          mallow objcheck <file.mlw>
+          mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
+          mallow freeze <file.mlw> --proc <name> [-o <file.freeze>]
+          mallow verify-freeze <file.mlw> --proc <name> (--freeze <file.freeze> | --against <other.mlw>)
+          mallow build [--deny-unsafe] [--emit elf|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
+          mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
+          mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--manifest] [-o out.blood] <file.mlw>
+          mallow sim-gpu <file.mlw>
+          mallow fuzz [--seeds N]
+          mallow parse <file.mlw>
+          mallow fmt [--check] <file.mlw>
+          mallow dump-ir <file.mlw> [--target x86_64|arm64|wasm32|ptx]
+          mallow doc-test <file.md>
+
+        Safe x86_64 builds write Lean-verified ELF64 to <input-stem>.o by default.
+        Use --emit gas or -o file.s for assembly. Unsafe modules require GAS.
+
+        check verifies protocol declarations and equivalence laws.
+        Use trusted sources for diff-check and check with equiv laws. Differential tests run compiled code.
+        protocol explores up to 100,000 states and defaults to 1,000 DST steps.
+
+        """
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: stdout write failed: $kind")
+        }
+    }
+}
+
+priv fn read_file_text(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: failed to read '$path': $kind")
+            return .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: file '$path' is not valid UTF-8")
+            return .None
+        }
+    }
+    .Some(text)
+}
+
+priv fn cmd_parse(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: mallow parse <file.mlw>")
+        return 2
+    }
+    let path = args[1]
+    let loaded = mallow.verify.load_file_ir(path, .None)
+    if !loaded.1.is_empty() {
+        for err in loaded.1 {
+            std.sys.Stdio.eprintln(err)
+        }
+        return 1
+    }
+    write_stdout(format_parse_summary(path, loaded.0))
+    0
+}
+
+priv fn cmd_fmt(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let check_only = false
+    let path: str = ""
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--check" {
+            check_only = true
+        } else if path.is_empty() {
+            path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("usage: mallow fmt [--check] <file.mlw>")
+        return 2
+    }
+    let .Some(src) = read_file_text(path) else { return 1 }
+    match mallow.syntax.format_source(src) {
+        .Err(diags) => {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(diags, path, src))
+            1
+        }
+        .Ok(formatted) => {
+            if check_only {
+                if formatted == src {
+                    write_stdout("ok: $path is canonically formatted\n")
+                    0
+                } else {
+                    std.sys.Stdio.eprintln("fmt: $path is not canonically formatted")
+                    1
+                }
+            } else {
+                write_stdout(formatted)
+                0
+            }
+        }
+    }
+}
+
+priv fn cmd_dump_ir(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let target_override: Option<mallow.syntax.TargetArch> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--target" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --target requires an architecture (x86_64|arm64|wasm32|ptx)")
+                return 2
+            }
+            let tname = args[i + 1]
+            if mallow.syntax.TargetArch.parse(tname) is .Some(t) {
+                target_override = .Some(t)
+            } else {
+                std.sys.Stdio.eprintln("error: unknown target '$tname' (expected x86_64|arm64|wasm32|ptx)")
+                return 2
+            }
+            i += 2
+            continue
+        } else if a.starts_with("--target=") {
+            let tail: view str = a[9..]
+            let tname = tail.to_owned()
+            if mallow.syntax.TargetArch.parse(tname) is .Some(t) {
+                target_override = .Some(t)
+            } else {
+                std.sys.Stdio.eprintln("error: unknown target '$tname' (expected x86_64|arm64|wasm32|ptx)")
+                return 2
+            }
+        } else if path.is_empty() {
+            path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("usage: mallow dump-ir <file.mlw> [--target x86_64|arm64|wasm32|ptx]")
+        return 2
+    }
+    let loaded = mallow.verify.load_file_ir(path, target_override)
+    if !loaded.1.is_empty() {
+        for err in loaded.1 {
+            std.sys.Stdio.eprintln(err)
+        }
+        return 1
+    }
+    write_stdout(mallow.ir.dump_ir_module(loaded.0))
+    0
+}
+
+priv fn cmd_doc_test(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: mallow doc-test <file.md>")
+        return 2
+    }
+    let path = args[1]
+    let .Some(md) = read_file_text(path) else { return 1 }
+    let report = run_doc_tests(md, path)
+    if !report.failures.is_empty() {
+        for f in report.failures {
+            std.sys.Stdio.eprintln(f)
+        }
+        std.sys.Stdio.eprintln("doc-test failed: ${report.passed}/${report.total} mlw block(s) passed in $path")
+        return 1
+    }
+    write_stdout("ok: $path (${report.passed}/${report.total} mlw code block(s) parsed & lowered cleanly)\n")
+    0
+}
+
+priv fn write_artifact(path: str, contents: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.write_text(path, contents) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: failed to write '$path': $kind")
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmd_lint(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let deny = args.len() > 1 && args[1] == "--deny-warnings"
+    if args.len() != (if deny { 3u64 } else { 2u64 }) || args[args.len() - 1].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: mallow lint [--deny-warnings] <file.mlw|dir>")
+        return 2
+    }
+    let path = args[args.len() - 1]
+    let files: Vec<str> = []
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    if entries is .Some(items) {
+        for e in items {
+            if e.name.ends_with(".mlw") { files.push(std.path.join(path, e.name)) }
+        }
+        files.sort()
+    } else {
+        files.push(path.clone())
+    }
+    let failed = false
+    for file in files {
+        let .Some(src) = read_file_text(file) else { failed = true; continue }
+        let report = mallow.verify.lint_source(src, true)
+        write_stdout(mallow.verify.format_lint_report(file, report))
+        if report.failed(deny) { failed = true }
+    }
+    if failed { 1 } else { 0 }
+}
+
+priv fn show_trace(trace: mallow.verify.CounterexampleTrace) needs { std.sys.Stdio } {
+    if trace.initial.is_empty() || trace.reason == "StateSpaceLimitExceeded" {
+        std.sys.Stdio.eprintln(trace.reason)
+        return
+    }
+    let unit = if trace.steps.len() == 1 { "step" } else { "steps" }
+    std.sys.Stdio.eprintln("${trace.reason}: shortest counterexample (${trace.steps.len()} $unit)\n  init: ${trace.initial}")
+    for step in trace.steps { std.sys.Stdio.eprintln("  ${step.transition}[${step.slot}] -> ${step.state}") }
+    for step in trace.stem { std.sys.Stdio.eprintln("  stem: ${step.transition}[${step.slot}] -> ${step.state}") }
+    for step in trace.cycle { std.sys.Stdio.eprintln("  cycle: ${step.transition}[${step.slot}] -> ${step.state}") }
+}
+
+priv fn check_protocols(ir: mallow.ir.IrModule, path: str, export_dir: str, dst_steps: Option<u64>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = true
+    let names: Set<str> = Set.new()
+    for decl in ir.index.protocols {
+        let label = "$path:${decl.span.line}: protocol ${decl.name}"
+        if !names.insert(decl.name.clone()) {
+            std.sys.Stdio.eprintln("error: $label: duplicate declaration")
+            ok = false
+            continue
+        }
+        let spec = match mallow.verify.protocol_spec(decl) {
+            .Ok(s) => s
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("error: $label: $reason")
+                ok = false
+                continue
+            }
+        }
+        if !export_dir.is_empty() {
+            let bundle = mallow.verify.export_tla(spec)
+            if bundle.error is .Some(e) { std.sys.Stdio.eprintln("error: $label: $e"); return false }
+            let base = std.path.join(export_dir, spec.name)
+            if !write_artifact("$base.tla", bundle.tla) || !write_artifact("$base.cfg", bundle.cfg) { return false }
+        }
+        let result = mallow.verify.check_protocol(spec, 100_000)
+        let counts = "states=${result.states_explored}, transitions=${result.transitions_explored}, SCCs=${result.sccs_checked}"
+        let simulation: Option<mallow.verify.DstReport> = .None
+        if dst_steps is .Some(steps) {
+            simulation = .Some(mallow.verify.run_protocol_dst(spec, mallow.verify.DstConfig {
+                seeds: [1], steps, profile: .RandomAdversarialSchedule
+            }))
+        }
+        // Prefer the BFS witness over a failure from a sampled schedule.
+        if !result.ok {
+            std.sys.Stdio.eprintln("error: $label ($counts)")
+            if result.counterexample is .Some(t) { show_trace(t) }
+            ok = false
+            continue
+        }
+        let coverage: str = ""
+        if simulation is .Some(dst) {
+            if !dst.ok {
+                std.sys.Stdio.eprintln("error: $label DST seed=${dst.seed} step=${dst.step}")
+                if dst.counterexample is .Some(t) { show_trace(t) }
+                ok = false
+                continue
+            }
+            let hits: Vec<str> = []
+            for i in 0..dst.coverage.len() { hits.push("${spec.transitions[i].name}=${dst.coverage[i]}") }
+            coverage = ", DST steps=${dst.operations}, coverage: ${std.text.join(hits, ", ")}"
+        }
+        write_stdout("ok: $label ($counts$coverage)\n")
+    }
+    ok
+}
+
+priv fn cmd_protocol(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args[1].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: mallow protocol <file.mlw> [--export-tla <dir>] [--dst-steps <N>]")
+        return 2
+    }
+    let path = args[1]
+    let dir: str = ""
+    let steps: u64 = 1000
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--export-tla" && i + 1 < args.len() && !args[i + 1].is_empty() {
+            dir = args[i + 1].clone()
+        } else if args[i] == "--dst-steps" && i + 1 < args.len() {
+            let n: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(value) = n else { std.sys.Stdio.eprintln("error: expected unsigned --dst-steps"); return 2 }
+            steps = value
+        } else {
+            std.sys.Stdio.eprintln("error: invalid protocol option '${args[i]}' or missing value")
+            return 2
+        }
+        i += 2
+    }
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, .None)
+    if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    if res.ir.index.protocols.is_empty() { std.sys.Stdio.eprintln("error: $path: no protocol declarations"); return 1 }
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("error: cannot create '$dir': $kind"); return 1 }
+        }
+    }
+    if check_protocols(res.ir, path, dir, .Some(steps)) { 0 } else { 1 }
+}
+
+priv fn equiv_error(label: str, e: mallow.verify.EquivError) needs { std.sys.Stdio } {
+    let code = if e is .TrivialSelfEquiv | .DegenerateConstantOutputs { "E0602" } else { "E0205" }
+    std.sys.Stdio.eprintln("error[$code]: $label: $e")
+}
+
+priv fn check_declarations(ir: mallow.ir.IrModule, path: str, src: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ok = check_protocols(ir, path, "", .None)
+    let invalid = mallow.verify.validate_equiv_inputs(ir, src)
+    if !invalid.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(invalid, path, src))
+        return false
+    }
+    for law in ir.index.equiv_laws {
+        let label = "$path:${law.span.line}: law ${law.law_name} equiv ${law.fast_proc} == ${law.ref_proc}"
+        match mallow.verify.prove_procs_equiv_lrat(ir, law.fast_proc, law.ref_proc) {
+            .Err(e) => { equiv_error(label, e); ok = false }
+            .Ok(.ProvedLrat { clauses, lrat_steps }) => {
+                write_stdout("ok: $label proved by LRAT ($clauses clauses, $lrat_steps steps)\n")
+            }
+            .Ok(.Counterexample { inputs, fast_out, ref_out }) => {
+                std.sys.Stdio.eprintln("error[E0205]: $label: counterexample inputs=$inputs, fast=$fast_out, reference=$ref_out")
+                ok = false
+            }
+            .Ok(.NeedsDifferential(reason)) => {
+                match mallow.verify.check_procs_equiv_differential(ir, law.fast_proc, law.ref_proc) {
+                    .Err(e) => { equiv_error(label, e); ok = false }
+                    .Ok(.Agreed { cases, distinct_outputs }) => {
+                        write_stdout("ok: $label sampled differential agreement ($cases cases, $distinct_outputs distinct outputs, LRAT unavailable: $reason)\n")
+                    }
+                    .Ok(.Mismatch { case_index, inputs, fast_out, ref_out, .. }) => {
+                        std.sys.Stdio.eprintln("error[E0205]: $label: differential counterexample $case_index: $inputs, fast=$fast_out, reference=$ref_out")
+                        ok = false
+                    }
+                }
+            }
+        }
+    }
+    ok
+}
+
+// Exercise scalar boundaries and short, nonuniform buffers. The interpreter
+// consumes a byte count followed by packed little-endian words for handles.
+priv fn diff_vectors(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> Result<Vec<Vec<u64>>, str> {
+    let edges: Vec<u64> = [0, 1, 2, 127, 128, 255, 256, 2147483647, 2147483648, 4294967295, 0x8000_0000_0000_0000, std.u64.MAX]
+    let cases: Vec<Vec<u64>> = []
+    for k in 0..edges.len() {
+        let words: Vec<u64> = []
+        for i in 0..pr.abi_params.len() {
+            let ty = pr.abi_params[i].ty
+            let x = edges[(k + i) % edges.len()]
+            let size: u64 = match ty {
+                .Slice { elem_size, .. } | .Buffer { elem_size, .. } | .Vram { elem_size, .. } => elem_size.to_u64()
+                .Pool { layout_name, .. } | .Ptr { target_name: layout_name, .. } => {
+                    let .Some(li) = ir.index.layout_by_name.get_cloned(layout_name) else { return .Err("unknown layout '$layout_name'") }
+                    ir.index.layouts[li].size.to_u64()
+                }
+                .Prim(.Bool) => { words.push(x & 1); continue }
+                .Prim(_) | .Index { .. } | .Enum { .. } | .Array { .. } | .Layout(_) => { words.push(x); continue }
+            }
+            let n = if ty is .Ptr { .. } { size } else { k * size }
+            if n > 65536 { return .Err("buffer exceeds differential test limit") }
+            words.push(n)
+            for j in 0..(n + 7) / 8 { words.push(x ^ (0x0123456789abcdefu64 + j)) }
+        }
+        cases.push(words)
+        if pr.abi_params.is_empty() { break }
+    }
+    .Ok(cases)
+}
+
+priv fn cmd_diff_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() != 2 && !(args.len() == 4 && args[2] == "--proc" && !args[3].is_empty()) {
+        std.sys.Stdio.eprintln("usage: mallow diff-check <file.mlw> [--proc <name>]")
+        return 2
+    }
+    let path = args[1]
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let parsed = mallow.syntax.parse_source(src)
+    let targets: Vec<mallow.syntax.TargetArch> = []
+    if parsed.module.targets.is_empty() { targets.push(.X86_64) }
+    for t in parsed.module.targets {
+        if t.arch is .X86_64 | .Wasm32 { targets.push(t.arch) }
+    }
+    if targets.is_empty() { std.sys.Stdio.eprintln("error: diff-check requires x86_64 or wasm32"); return 1 }
+    for target in targets {
+        let res = mallow.ir.compile_to_ir(src, .Some(target))
+        if !res.diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+            return 1
+        }
+        let verified = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+        if !verified.diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(verified.diags, path, src))
+            return 1
+        }
+        let found = false
+        for pr in res.ir.procs {
+            if !pr.is_export || pr.kind is .Gpu || (args.len() == 4 && args[3] != pr.name) { continue }
+            found = true
+            let vectors = match diff_vectors(res.ir, pr) {
+                .Ok(cases) => cases
+                .Err(e) => { std.sys.Stdio.eprintln("error: ${pr.name}: $e"); return 1 }
+            }
+            let result = if target is .Wasm32 {
+                mallow.ir.compare_with_wasm(src, pr.name, vectors)
+            } else {
+                mallow.ir.compare_with_x86(src, pr.name, vectors)
+            }
+            match result {
+                .Ok(n) => write_stdout("ok: ${pr.name}: MwIr vs ${target.name()}: $n vectors matched\n")
+                .Err(e) => { std.sys.Stdio.eprintln("error: ${target.name()}: $e"); return 1 }
+            }
+        }
+        if !found { std.sys.Stdio.eprintln("error: no matching CPU export in '$path'"); return 1 }
+    }
+    0
+}
+
+priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let paths: Vec<str> = []
+    let certify: Option<mallow.emit.CertMode> = .None
+    let deny_unsafe = false
+    let run_objcheck = false
+    let show_assumptions = false
+    let target_override: Option<mallow.syntax.TargetArch> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--certify" || a == "--certify-inproc" {
+            let mode: mallow.emit.CertMode = if a == "--certify" { .Shadow } else { .Inproc }
+            if certify.is_some() && certify != .Some(mode) {
+                std.sys.Stdio.eprintln("error: choose either --certify or --certify-inproc")
+                return 2
+            }
+            certify = .Some(mode)
+        } else if a == "--deny-unsafe" {
+            deny_unsafe = true
+        } else if a == "--objcheck" {
+            run_objcheck = true
+        } else if a == "--assumptions" {
+            show_assumptions = true
+        } else if a == "--target" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --target requires an architecture (x86_64|arm64|wasm32|ptx)")
+                return 2
+            }
+            let tname = args[i + 1]
+            if mallow.syntax.TargetArch.parse(tname) is .Some(t) {
+                target_override = .Some(t)
+            } else {
+                std.sys.Stdio.eprintln("error: unknown target '$tname'")
+                return 2
+            }
+            i += 2
+            continue
+        } else if a.starts_with("--target=") {
+            let tail: view str = a[9..]
+            let tname = tail.to_owned()
+            if mallow.syntax.TargetArch.parse(tname) is .Some(t) {
+                target_override = .Some(t)
+            } else {
+                std.sys.Stdio.eprintln("error: unknown target '$tname'")
+                return 2
+            }
+        } else if !a.starts_with("-") {
+            paths.push(a.clone())
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if paths.is_empty() {
+        std.sys.Stdio.eprintln("usage: mallow check [--deny-unsafe] [--certify | --certify-inproc] [--objcheck] [--assumptions] [--target ...] <file.mlw|dir> [...]")
+        return 2
+    }
+
+    // Use multi-file workspace checker when given a directory, multiple paths, or a file with `import "..."`
+    let use_workspace = paths.len() > 1
+    if !use_workspace {
+        let is_dir = (try std.sys.Fs.list(paths[0])).is_ok()
+        if is_dir {
+            use_workspace = true
+        } else {
+            let preview_opt: Option<str> = try std.sys.Fs.read_text(paths[0])
+            if preview_opt is .Some(preview_src) {
+                let p_check = mallow.syntax.parse_source(preview_src)
+                if !p_check.module.imports.is_empty() {
+                    use_workspace = true
+                }
+            }
+        }
+    }
+
+    if use_workspace {
+        let ws = mallow.verify.check_workspace_paths(
+            paths,
+            mallow.verify.WorkspaceOptions { target_override, certify, deny_unsafe }
+        )
+        if !ws.diags.is_empty() {
+            for err in ws.error_details {
+                std.sys.Stdio.eprintln(err)
+            }
+            return 1
+        }
+        let valid = true
+        for m in ws.modules {
+            if !check_declarations(m.ir, m.path, m.src) { valid = false }
+        }
+        if !valid { return 1 }
+        let laws_proved: u32 = 0
+        for m in ws.modules { laws_proved += m.verify_report.law_proofs.len().to_u32() }
+        let law_s = if laws_proved > 0 { ", laws proved=$laws_proved (LRAT/Farkas)" } else { "" }
+        write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${ws.max_stack_bytes}B${law_s})\n")
+        if show_assumptions {
+            // Workspace resolution reports only unresolved externs. Discard
+            // provisional per-module notes, including imported exports.
+            let resolved: Vec<str> = []
+            for a in ws.assumptions {
+                if !a.contains(": [ExternProc] extern proc ") { resolved.push(a.clone()) }
+            }
+            if resolved.is_empty() {
+                write_stdout("assumptions: none (0 trust boundaries)\n")
+            } else {
+                write_stdout("assumptions (${resolved.len()}):\n")
+                for asmp in resolved { write_stdout("  - $asmp\n") }
+            }
+        }
+        for cm in ws.cert_messages {
+            write_stdout("$cm\n")
+        }
+        if run_objcheck || certify is .Some(.Shadow) {
+            for m in ws.modules {
+                if m.ir.target is .X86_64 {
+                    let has_safe_proc = for pr in m.ir.procs {
+                        if !(pr.kind is .Unsafe) && !(pr.kind is .Gpu) { break true }
+                    } else {
+                        false
+                    }
+                    if !has_safe_proc && !m.ir.procs.is_empty() {
+                        write_stdout("ELF OBJCHECK SKIPPED (unsafe-only): ${m.path}\n")
+                        continue
+                    }
+                    let cg = mallow.verify.analyze_callgraph(m.ir, m.module_id)
+                    let .Some(xm) = lower_cli_x86(m.ir, cg) else { return 1 }
+                    match mallow.verify.verify_x86_object(m.ir, xm) {
+                        .Ok(orep) => {
+                            write_stdout("ELF OBJCHECK OK: ${m.path} (${orep.verified_procs} proc(s), ${orep.verified_insns} insns, ${orep.verified_relocs} relocs, ${orep.elf_bytes}B .o)\n")
+                        }
+                        .Err(oe) => {
+                            std.sys.Stdio.eprintln("error[objcheck]: ${m.path}: ${oe.message}")
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+        return 0
+    }
+
+    let path = paths[0]
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, target_override)
+    if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+    if !vrep.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
+        return 1
+    }
+
+    if deny_unsafe && mallow.verify.declares_unsafe(mallow.syntax.parse_source(src).module) {
+        std.sys.Stdio.eprintln("error[E0701]: --deny-unsafe: '$path' contains an unsafe procedure or <Unsafe> block")
+        return 1
+    }
+    if !check_declarations(res.ir, path, src) { return 1 }
+
+    let law_tag = if !vrep.law_proofs.is_empty() {
+        let lrat_n: u32 = 0
+        let farkas_n: u32 = 0
+        for lp in vrep.law_proofs {
+            match lp.kind {
+                .Lrat => lrat_n += 1
+                .Farkas => farkas_n += 1
+            }
+        }
+        ", laws proved=${vrep.law_proofs.len()} (LRAT=$lrat_n, Farkas=$farkas_n)"
+    } else {
+        ""
+    }
+    let summary = "ok: $path (target=${res.ir.target.name()}, procs=${vrep.procs.len()}, bounds elided=${vrep.elided_checks}/${vrep.total_checks}, max stack=${vrep.max_stack_bytes}B${law_tag})\n"
+    write_stdout(summary)
+
+    if show_assumptions {
+        if vrep.assumptions.is_empty() {
+            write_stdout("assumptions: none (0 trust boundaries)\n")
+        } else {
+            write_stdout("assumptions (${vrep.assumptions.len()}):\n")
+            for asmp in vrep.assumptions {
+                write_stdout("  - $asmp\n")
+            }
+        }
+    }
+
+    if certify.is_some() || run_objcheck {
+        let cg = mallow.verify.analyze_callgraph(res.ir, 0)
+        let .Some(xm) = lower_cli_x86(res.ir, cg) else { return 1 }
+        if certify is .Some(mode) {
+            let policy = mallow.verify.public_policy_wire(res.ir)
+            match mallow.emit.certify_with_policy(res.ir, xm, policy, mode) {
+                .Ok(crep) => {
+                    write_stdout("LEAN CERTIFIED (${crep.certified_procs.len()} safe proc(s), ${crep.skipped_unsafe.len()} unsafe skipped)\n")
+                    if !crep.lean_stdout.is_empty() {
+                        write_stdout(crep.lean_stdout)
+                    }
+                }
+                .Err(ce) => {
+                    std.sys.Stdio.eprintln("error[certify]: ${ce.message}")
+                    return 1
+                }
+            }
+        }
+        if res.ir.target is .X86_64 && (run_objcheck || certify is .Some(.Shadow)) {
+            match mallow.verify.verify_x86_object(res.ir, xm) {
+                .Ok(orep) => {
+                    write_stdout("ELF OBJCHECK OK: $path (${orep.verified_procs} proc(s), ${orep.verified_insns} insns, ${orep.verified_relocs} relocs, ${orep.elf_bytes}B .o)\n")
+                }
+                .Err(oe) => {
+                    std.sys.Stdio.eprintln("error[objcheck]: ${oe.message}")
+                    return 1
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn lower_cli_x86(ir: mallow.ir.IrModule, cg: mallow.verify.CallGraphReport, code: str = "x86")
+    -> Option<mallow.emit.X86Module> needs { std.sys.Stdio } {
+    let xm = mallow.emit.lower_to_x86(ir, cg) catch {
+        mallow.emit.X86LowerError { message } => {
+            std.sys.Stdio.eprintln("error[$code]: $message")
+            return .None
+        }
+    }
+    .Some(xm)
+}
+
+priv fn cmd_objcheck(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: mallow objcheck <file.mlw>")
+        return 2
+    }
+    let path = args[1]
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+    if !vrep.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
+        return 1
+    }
+    let cg = mallow.verify.analyze_callgraph(res.ir, 0)
+    let .Some(xm) = lower_cli_x86(res.ir, cg) else { return 1 }
+    match mallow.verify.verify_x86_object(res.ir, xm) {
+        .Ok(orep) => {
+            write_stdout("ELF OBJCHECK OK: $path (${orep.verified_procs} proc(s), ${orep.verified_insns} insns, ${orep.verified_relocs} relocs, ${orep.elf_bytes}B .o)\n")
+            0
+        }
+        .Err(oe) => {
+            std.sys.Stdio.eprintln("error[objcheck]: ${oe.message}")
+            1
+        }
+    }
+}
+
+priv fn cmd_gpu_bench(args: Vec<str>) -> u8 needs { mallow.runtime.MwCuda, std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let mb: u64 = 0
+    let sandbox_only = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--sandbox" {
+            sandbox_only = true
+        } else if a == "--mb" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(n) = parsed else {
+                std.sys.Stdio.eprintln("error: --mb expects a positive integer")
+                return 2
+            }
+            mb = n
+            i += 2
+            continue
+        } else if path.is_empty() && !a.starts_with("-") {
+            path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("usage: mallow gpu-bench <file.mlw> [--mb N] [--sandbox]")
+        return 2
+    }
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+    if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+    if !vrep.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
+        return 1
+    }
+    if sandbox_only {
+        let kname: str = ""
+        let wg: u32 = 256
+        for pr in res.ir.procs {
+            if pr.kind is .Gpu {
+                kname = pr.name.clone()
+                if pr.workgroup_size > 0 { wg = pr.workgroup_size }
+                break
+            }
+        }
+        let ptx = mallow.emit.emit_ptx(res.ir)
+        let iso = mallow.runtime.cuda_run_isolated(ptx, kname, 1, wg, 1024, 0, 5000)
+        if iso.status == 0 {
+            write_stdout("GPU SANDBOX OK: $kname (fork-isolated grandchild exited cleanly, cuda_rc=0)\n")
+            return 0
+        }
+        std.sys.Stdio.eprintln("GPU SANDBOX TRAP/ERROR: $kname (status=${iso.status}, cuda_rc=${iso.cuda_rc}): ${iso.message}")
+        return 1
+    }
+    match mallow.runtime.run_gpu_bench_module(res.ir, mb) {
+        .Ok(rep) => {
+            write_stdout(rep.report_text)
+            if rep.max_rel_err >= 1e-4 { return 1 }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error[gpu-bench]: $msg")
+            1
+        }
+    }
+}
+
+priv fn cmd_freeze(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path: str = ""
+    let proc_name: str = ""
+    let out_path: str = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--proc" && i + 1 < args.len() {
+            proc_name = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "-o" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+            continue
+        } else if path.is_empty() && !a.starts_with("-") {
+            path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if path.is_empty() || proc_name.is_empty() {
+        std.sys.Stdio.eprintln("usage: mallow freeze <file.mlw> --proc <name> [-o <file.freeze>]")
+        return 2
+    }
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+    if !vrep.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
+        return 1
+    }
+    match mallow.runtime.freeze_proc(res.ir, proc_name) {
+        .Ok(ledger) => {
+            let text = mallow.runtime.serialize_freeze_ledger(ledger)
+            if out_path.is_empty() {
+                write_stdout(text)
+            } else {
+                std.sys.write_text(out_path, text) catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("error: failed to write '$out_path': $kind")
+                        return 1
+                    }
+                }
+                write_stdout("FREEZE OK: $proc_name (${ledger.cases.len()} vectors, sha256=${ledger.ledger_sha256}) -> $out_path\n")
+            }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error[freeze]: $msg")
+            1
+        }
+    }
+}
+
+priv fn cmd_verify_freeze(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path: str = ""
+    let proc_name: str = ""
+    let freeze_path: str = ""
+    let against_path: str = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--proc" && i + 1 < args.len() {
+            proc_name = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "--freeze" && i + 1 < args.len() {
+            freeze_path = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "--against" && i + 1 < args.len() {
+            against_path = args[i + 1].clone()
+            i += 2
+            continue
+        } else if path.is_empty() && !a.starts_with("-") {
+            path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if path.is_empty() || proc_name.is_empty() || (freeze_path.is_empty() && against_path.is_empty()) {
+        std.sys.Stdio.eprintln("usage: mallow verify-freeze <file.mlw> --proc <name> (--freeze <file.freeze> | --against <other.mlw>)")
+        return 2
+    }
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+    if !vrep.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
+        return 1
+    }
+
+    let rep_res: Result<mallow.runtime.FreezeVerifyReport, str> = if !freeze_path.is_empty() {
+        let .Some(ftext) = read_file_text(freeze_path) else { return 1 }
+        match mallow.runtime.parse_freeze_ledger(ftext) {
+            .Ok(ledger) => mallow.runtime.verify_against_ledger(res.ir, proc_name, ledger)
+            .Err(msg) => .Err(msg)
+        }
+    } else {
+        let .Some(bsrc) = read_file_text(against_path) else { return 1 }
+        let bres = mallow.ir.compile_to_ir(bsrc, .Some(.X86_64))
+        if !bres.diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(bres.diags, against_path, bsrc))
+            return 1
+        }
+        mallow.runtime.verify_against_module(res.ir, bres.ir, proc_name)
+    }
+
+    match rep_res {
+        .Ok(rep) => {
+            if rep.mismatch is .Some(detail) {
+                std.sys.Stdio.eprintln("VERIFY-FREEZE FAILED: $detail")
+                return 1
+            }
+            write_stdout("VERIFY-FREEZE OK: ${rep.proc_name} (${rep.passed_cases}/${rep.total_cases} vectors bit-exact, sha256=${rep.ledger_sha256})\n")
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error[verify-freeze]: $msg")
+            1
+        }
+    }
+}
+
+priv fn write_binary(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: failed to write '$path': $kind")
+            return false
+        }
+    }
+    true
+}
+
+priv fn object_path(path: str) -> str {
+    if !path.ends_with(".mlw") { return "$path.o" }
+    let stem: view str = path[0..path.len() - 4]
+    "${stem.to_owned()}.o"
+}
+
+priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let deny_unsafe = false
+    let path: str = ""
+    let out_path: str = ""
+    let emit_kind: str = ""
+    let target_override: Option<mallow.syntax.TargetArch> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--deny-unsafe" {
+            deny_unsafe = true
+        } else if a == "--emit" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --emit requires a format (elf|gas|wasm|ptx)")
+                return 2
+            }
+            emit_kind = args[i + 1].clone()
+            if emit_kind != "elf" && emit_kind != "gas" && emit_kind != "wasm" && emit_kind != "ptx" {
+                std.sys.Stdio.eprintln("error: unsupported --emit format '$emit_kind' (expected elf|gas|wasm|ptx)")
+                return 2
+            }
+            i += 2
+            continue
+        } else if a == "-o" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: -o requires an output path")
+                return 2
+            }
+            out_path = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "--target" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --target requires an architecture (x86_64|arm64|wasm32|ptx)")
+                return 2
+            }
+            let tname = args[i + 1]
+            if mallow.syntax.TargetArch.parse(tname) is .Some(t) {
+                target_override = .Some(t)
+            } else {
+                std.sys.Stdio.eprintln("error: unknown target '$tname'")
+                return 2
+            }
+            i += 2
+            continue
+        } else if a.starts_with("--target=") {
+            let tail: view str = a[9..]
+            if mallow.syntax.TargetArch.parse(tail.to_owned()) is .Some(t) {
+                target_override = .Some(t)
+            } else {
+                std.sys.Stdio.eprintln("error: unknown target '${tail.to_owned()}'")
+                return 2
+            }
+        } else if path.is_empty() {
+            path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--emit elf|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        return 2
+    }
+    if target_override.is_none() {
+        if emit_kind == "wasm" { target_override = .Some(.Wasm32) }
+        else if emit_kind == "ptx" { target_override = .Some(.Ptx) }
+    }
+    if target_override is .Some(.X86_64) && (emit_kind == "wasm" || emit_kind == "ptx") {
+        std.sys.Stdio.eprintln("error: --target x86_64 requires --emit elf or gas")
+        return 2
+    }
+    if mallow.verify.is_directory_path(path) {
+        std.sys.Stdio.eprintln("error: build expects a single input file")
+        return 2
+    }
+    let ws = mallow.verify.check_workspace_paths([path.clone()], mallow.verify.WorkspaceOptions {
+        target_override, certify: .None, deny_unsafe
+    })
+    if !ws.diags.is_empty() {
+        for err in ws.error_details { std.sys.Stdio.eprintln(err) }
+        return 1
+    }
+    let ir = ws.modules[0].ir
+    let has_unsafe = ws.modules.any { m => m.has_unsafe }
+    let eff_emit = if !emit_kind.is_empty() {
+        emit_kind
+    } else {
+        match ir.target {
+            .Wasm32 => "wasm"
+            .Ptx => "ptx"
+            .X86_64 if out_path.ends_with(".o") || (out_path.is_empty() && !has_unsafe) => "elf"
+            _ => "gas"
+        }
+    }
+
+    if eff_emit == "elf" && !(ir.target is .X86_64) {
+        std.sys.Stdio.eprintln("error: --emit elf requires target x86_64")
+        return 2
+    }
+    if ir.target is .X86_64 && has_unsafe && (eff_emit == "elf" || out_path.ends_with(".o")) {
+        std.sys.Stdio.eprintln("error[E0701]: direct Lean-verified ELF64 output requires safe procedures; use `--emit gas` for modules with unsafe blocks")
+        return 1
+    }
+
+    if eff_emit == "wasm" || (ir.target is .Wasm32) {
+        let bytes = match mallow.emit.emit_wasm_checked(ir) {
+            .Ok(data) => data
+            .Err(message) => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 1
+            }
+        }
+        let dec = mallow.emit.decode_wasm_summary(bytes)
+        if !dec.valid_header {
+            std.sys.Stdio.eprintln("error: internal wasm32 binary header check failed")
+            return 1
+        }
+        let dest = if out_path.is_empty() { "out.wasm" } else { out_path }
+        if !write_binary(dest, bytes) { return 1 }
+        write_stdout("ok: emitted wasm32 binary -> $dest (${bytes.len()} bytes, funcs=${dec.func_count}, exports=${dec.export_names.len()})\n")
+        return 0
+    }
+
+    let text: str = if eff_emit == "ptx" || (ir.target is .Ptx) {
+        mallow.emit.emit_ptx(ir)
+    } else if ir.target is .Arm64 {
+        mallow.emit.emit_arm64_gas(ir)
+    } else {
+        let cg = mallow.verify.analyze_callgraph(ir, 0)
+        let .Some(xm) = lower_cli_x86(ir, cg, "E0701") else { return 1 }
+        if has_unsafe {
+            std.sys.Stdio.eprintln("note: unsafe boundary in '$path' or its imports — unsafe procedures and <Unsafe> blocks are outside Lean certification")
+        }
+        let checked = match mallow.verify.check_build_x86(ws.modules, xm) {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error[E0701]: MachCheck failed for '$path': ${e.message}")
+                return 1
+            }
+            .Ok(result) => result
+        }
+        if checked.safe_count > 0 {
+            std.sys.Stdio.eprintln("MachCheck OK: ${checked.safe_count} safe x86_64 proc(s) in '$path'")
+        }
+        if eff_emit == "elf" {
+            let .Some(bytes) = move checked.verified_elf else {
+                std.sys.Stdio.eprintln("error[E0701]: no complete Lean-verified ELF64 object for '$path' (safe procedures required)")
+                return 1
+            }
+            let dest = if out_path.is_empty() { object_path(path) } else { out_path }
+            if !write_binary(dest, bytes) { return 1 }
+            write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${bytes.len()} bytes)\n")
+            return 0
+        }
+        mallow.emit.emit_gas(xm)
+    }
+
+    if out_path.is_empty() {
+        write_stdout(text)
+        0
+    } else {
+        std.sys.write_text(out_path, text) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: failed to write '$out_path': $kind")
+                return 1
+            }
+        }
+        write_stdout("ok: emitted ${ir.target.name()} ($eff_emit) -> $out_path\n")
+        0
+    }
+}
+
+priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: str = ""
+    let out_path: str = ""
+    let is_blood = false
+    let is_c = false
+    let asm_path: str = ""
+    let blood_options = false
+    let manifest_only = false
+    let opts = mallow.emit.BloodBindgenOpts.default()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--service" || a == "--namespace" || a == "--lib" || a == "--manifest" { blood_options = true }
+        if a == "--c" {
+            is_c = true
+        } else if a == "--c-abi-asm" && i + 1 < args.len() {
+            asm_path = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "--blood" {
+            is_blood = true
+        } else if a == "--manifest" {
+            manifest_only = true
+        } else if a == "--service" && i + 1 < args.len() {
+            opts.service_name = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "--namespace" && i + 1 < args.len() {
+            opts.namespace_name = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "--lib" && i + 1 < args.len() {
+            opts.lib_name = args[i + 1].clone()
+            i += 2
+            continue
+        } else if a == "-o" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+            continue
+        } else if path.is_empty() && !a.starts_with("-") {
+            path = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+            return 2
+        }
+        i += 1
+    }
+    if path.is_empty() || is_blood == is_c || (is_c && blood_options)
+        || (!asm_path.is_empty() && (!is_c || asm_path == out_path)) {
+        std.sys.Stdio.eprintln("usage: mallow bindgen --c <file.mlw> [-o out.h] [--c-abi-asm out.s]")
+        std.sys.Stdio.eprintln("usage: mallow bindgen --blood [--service Name] [--namespace Name] [--manifest] [-o out.blood] <file.mlw>")
+        return 2
+    }
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, .None)
+    let code: str = ""
+    if is_blood {
+        match mallow.emit.try_emit_blood_bindings(res.ir, opts, res.diags) {
+            .Err(diags) => {
+                std.sys.Stdio.eprintln(mallow.diag.format_diags(diags, path, src))
+                return 1
+            }
+            .Ok(bindings) => code = bindings
+        }
+    } else if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+    if !vrep.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
+        return 1
+    }
+    if is_c {
+        let parts = path.split("/")
+        let filename = parts[parts.len() - 1]
+        let name = if filename.ends_with(".mlw") {
+            let stem: view str = filename[0..filename.len() - 4]
+            stem.to_owned()
+        } else { filename.clone() }
+        code = mallow.emit.generate_c_header(res.ir, name)
+        if asm_path.is_empty() {
+            std.sys.Stdio.eprintln("hint: add --c-abi-asm out.s and link it to supply __mw_abi_* symbols")
+        } else if !write_artifact(asm_path, mallow.emit.emit_abi_fingerprint_asm(res.ir, name)) {
+            return 1
+        }
+    } else {
+        for w in mallow.emit.validate_blood_enum_discriminants(res.ir) {
+            std.sys.Stdio.eprintln("warning[bindgen]: $w")
+        }
+        if manifest_only { code = mallow.emit.emit_blood_manifest_snippet(res.ir, opts) }
+    }
+    if out_path.is_empty() {
+        write_stdout(code)
+    } else {
+        if !write_artifact(out_path, code) { return 1 }
+        let kind = if is_c { "C header" } else { "Blood bindings" }
+        write_stdout("ok: emitted $kind -> $out_path\n")
+    }
+    0
+}
+
+priv fn cmd_sim_gpu(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: mallow sim-gpu <file.mlw>")
+        return 2
+    }
+    let path = args[1]
+    let .Some(src) = read_file_text(path) else { return 1 }
+    let res = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+    if !res.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
+        return 1
+    }
+    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+    if !vrep.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
+        return 1
+    }
+    match mallow.runtime.sim_gpu_module(res.ir) {
+        .Ok(report) => {
+            write_stdout(report)
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error[sim-gpu]: $msg")
+            1
+        }
+    }
+}
+
+priv fn cmd_fuzz(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let seeds: u32 = 1000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--seeds" && i + 1 < args.len() {
+            let parsed: Option<u32> = try std.num.parse_u32(args[i + 1])
+            if parsed is .Some(n) && n > 0 {
+                seeds = n
+            } else {
+                std.sys.Stdio.eprintln("error: --seeds expects a positive integer")
+                return 2
+            }
+            i += 2
+            continue
+        }
+        std.sys.Stdio.eprintln("error: unexpected argument '$a'")
+        return 2
+    }
+    let rep = mallow.fuzz.run_fuzz_campaign(seeds)
+    let total_progs = rep.valid_passed + rep.valid_failed + rep.metamorphic_matched + rep.metamorphic_mismatched + rep.mutations_tested
+    write_stdout("mw-gen fuzz (${rep.seeds_run} seeds, $total_progs programs checked): valid=${rep.valid_passed}/${rep.seeds_run}, metamorphic=${rep.metamorphic_matched}/${rep.seeds_run}, single-mistake rejected=${rep.mutations_rejected}/${rep.mutations_tested} (escapes=${rep.mutations_escaped})\n")
+    if rep.valid_failed > 0 || rep.metamorphic_mismatched > 0 || rep.mutations_escaped > 0 {
+        std.sys.Stdio.eprintln("FUZZ FAILURE:\n${rep.first_failure}")
+        return 1
+    }
+    0
+}
+
+/// CLI entrypoint for `mallow`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            write_stdout(usage_text())
+            return 0
+        }
+        let sub = args[0]
+        if sub == "probe-mach" {
+            if args.len() != 1 { return 2 }
+            let fingerprint = mallow.verify.MwCert.schema_fingerprint()
+            let bytes = mallow.isa.encode_mach_stream([
+                .CallerStackLoad { w: .W32, dst: .Rax, caller_off: 0 },
+                .Ret,
+            ])
+            if fingerprint != mallow.isa.MACH_SCHEMA_FINGERPRINT
+                || !(mallow.verify.probe_mach_stream(bytes) is .Ok(2)) {
+                std.sys.Stdio.eprintln("MWM1 wire probe failed (Lean schema $fingerprint)")
+                return 1
+            }
+            write_stdout("MWM1 schema $fingerprint, 2 instructions decoded by Lean\n")
+            return 0
+        }
+        if sub == "lint" { return cmd_lint(args) }
+        if sub == "protocol" { return cmd_protocol(args) }
+        if sub == "diff-check" { return cmd_diff_check(args) }
+        if sub == "check" {
+            return cmd_check(args)
+        }
+        if sub == "objcheck" {
+            return cmd_objcheck(args)
+        }
+        if sub == "gpu-bench" {
+            return cmd_gpu_bench(args)
+        }
+        if sub == "freeze" {
+            return cmd_freeze(args)
+        }
+        if sub == "verify-freeze" {
+            return cmd_verify_freeze(args)
+        }
+        if sub == "build" {
+            return cmd_build(args)
+        }
+        if sub == "bindgen" {
+            return cmd_bindgen(args)
+        }
+        if sub == "sim-gpu" {
+            return cmd_sim_gpu(args)
+        }
+        if sub == "fuzz" {
+            return cmd_fuzz(args)
+        }
+        if sub == "parse" {
+            return cmd_parse(args)
+        }
+        if sub == "fmt" {
+            return cmd_fmt(args)
+        }
+        if sub == "dump-ir" {
+            return cmd_dump_ir(args)
+        }
+        if sub == "doc-test" {
+            return cmd_doc_test(args)
+        }
+        std.sys.Stdio.eprintln("error: unknown subcommand '$sub'\n\n${usage_text()}")
+        2
+    }
+}

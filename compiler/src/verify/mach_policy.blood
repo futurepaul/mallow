@@ -1,0 +1,248 @@
+namespace mallow.verify
+
+// MWP1 is built exclusively from the frozen source IR. Names are inline and
+// ABI locations are SysV word indices, independent of machine symbol tables,
+// register allocation, proof hints and the MWC1 encoder.
+@derive(Copy)
+priv enum PolicyCap {
+    Scalar
+    Ptr { rid: u32, size: u32, writable: bool }
+    Slice { rid: u32, length: u32, stride: u32, writable: bool }
+}
+
+@derive(Copy)
+priv struct PolicySlot {
+    offset: u32
+    cap: PolicyCap
+    narrow: bool
+}
+
+priv struct ExportPolicy {
+    name: str
+    io: bool
+    regs: Vec<PolicyCap>
+    slots: Vec<PolicySlot>
+    transfers: bool
+    retained: Vec<u32> = []
+}
+
+priv struct PolicyGlobal {
+    rid: u32
+    size: u32
+    writable: bool
+    align: u32
+    exported: bool
+    name: str
+    bytes: Vec<u8>
+}
+
+priv struct PublicPolicy {
+    exports: Vec<ExportPolicy> = []
+    imports: Vec<(str, bool)> = []
+    globals: Vec<PolicyGlobal> = []
+}
+
+priv fn export_policy(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Option<ExportPolicy> {
+    let regs: Vec<PolicyCap> = Vec.filled(6, .Scalar)
+    let slots: Vec<PolicySlot> = []
+    let rid = idx.globals.len().to_u32()
+    // Canonical Lean entry value IDs for rdi, rsi, rdx, rcx, r8, r9.
+    let ids: Vec<u32> = [5, 4, 3, 2, 8, 9]
+    for p in pr.abi_params {
+        let length: u32 = match p.aux_loc {
+            .Some(.Reg(i)) => ids[i.to_u64()]
+            .Some(.StackArg(off)) => 16 + off / 8
+            .None => 0
+        }
+        let cap: PolicyCap = match p.ty {
+            .Slice { elem_size, is_mut, .. } => .Slice {
+                rid, length, stride: std.num.max(elem_size, 1), writable: is_mut
+            }
+            .Pool { layout_name, is_mut } => .Slice {
+                rid, length, stride: idx.resolve_pointee_size(layout_name) ?? return .None, writable: is_mut
+            }
+            .Ptr { target_name, is_mut, is_bare: false } => .Ptr {
+                rid, size: idx.resolve_pointee_size(target_name) ?? return .None, writable: is_mut
+            }
+            _ => .Scalar
+        }
+        if !(cap is .Scalar) { rid += 1 }
+        match p.loc {
+            .Reg(i) => if !p.ty.is_float() { regs[i.to_u64()] = cap }
+            .StackArg(offset) => {
+                let narrow = p.ty is .Prim(.U32) | .Index { repr: .U32, .. } | .Enum { repr: .U32, .. }
+                slots.push(PolicySlot { offset, cap, narrow })
+            }
+        }
+        if p.aux_loc is .Some(.StackArg(offset)) {
+            slots.push(PolicySlot { offset, cap: .Scalar, narrow: false })
+        }
+    }
+    let transfers = pr.ops.any { op =>
+        if op is .Call { callee, .. } && idx.proc_by_name.get_cloned(callee) is .Some(i) {
+            idx.procs[i].kind is .Io
+        } else {
+            op is .IoSubmit { .. } | .IoReclaim { .. }
+        }
+    }
+    .Some(ExportPolicy { name: pr.name.clone(), io: pr.kind is .Io, regs, slots, transfers })
+}
+
+priv fn add_policy_module(mut policy: PublicPolicy, ir: mallow.ir.IrModule, base: u32, local_prefix: str = "") -> bool {
+    // Replay source ownership independently of the machine certificate.
+    let retained: Map<str, Vec<u32>> = Map.new()
+    if ir.procs.any({ pr => pr.is_export && pr.kind is .Io }) {
+        let report = verify_bodies(ir, VerifyConfig.default(), Map.new())
+        for rep in report.procs { retained.insert(rep.name.clone(), rep.io_submitted_globals.clone()) }
+    }
+    for pr in ir.procs {
+        if pr.is_export && !(pr.kind is .Unsafe | .Gpu) && !pr.has_unsafe_block {
+            let .Some(x) = export_policy(ir.index, pr) else { return false }
+            if retained.get_view(pr.name) is .Some(ids) {
+                for g in ir.index.globals {
+                    if ids.contains(g.id) { x.retained.push(base + g.id) }
+                }
+            }
+            policy.exports.push(move x)
+        }
+    }
+    for sig in ir.index.procs {
+        if sig.is_extern && !(sig.kind is .Unsafe | .Gpu) {
+            policy.imports.push((sig.name.clone(), sig.kind is .Io))
+        }
+    }
+    // FrozenGlobal covers both mutable data and rodata. The current IR
+    // exposes no protected field spans in the machine ABI.
+    for g in ir.index.globals {
+        let name = if g.is_export { g.name.clone() } else { "$local_prefix${g.name}" }
+        policy.globals.push(PolicyGlobal {
+            rid: base + g.id, size: g.total_bytes, writable: g.is_mut, align: g.align,
+            exported: g.is_export, name, bytes: g.bytes.clone()
+        })
+    }
+    true
+}
+
+priv fn policy_symbol(mut out: Vec<u8>, name: str, io: bool) {
+    out.push_u32_le(name.len().to_u32())
+    for i in 0..name.len() { out.push(name.byte(i)) }
+    out.push(if io { 1 } else { 0 })
+}
+
+priv fn policy_cap(mut out: Vec<u8>, cap: PolicyCap) {
+    match cap {
+        .Scalar => out.push(0)
+        .Ptr { rid, size, writable } => {
+            out.push(2)
+            out.push_u32_le(rid)
+            out.push_u32_le(size)
+            out.push(if writable { 1 } else { 0 })
+            out.push_u32_le(0)
+        }
+        .Slice { rid, length, stride, writable } => {
+            out.push(3)
+            out.push_u32_le(rid)
+            out.push_u32_le(length)
+            out.push_u32_le(stride)
+            out.push(if writable { 1 } else { 0 })
+        }
+    }
+}
+
+priv fn encode_policy(p: PublicPolicy) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(mallow.isa.POLICY_WIRE_MAGIC)
+    out.push_u64_le(mallow.isa.CERT_SCHEMA_FINGERPRINT)
+    out.push_u32_le(p.exports.len().to_u32())
+    for x in p.exports {
+        policy_symbol(mut out, x.name, x.io)
+        for cap in x.regs { policy_cap(mut out, cap) }
+        out.push_u32_le(x.slots.len().to_u32())
+        for slot in x.slots {
+            out.push_u64_le(8 + slot.offset.to_u64())
+            out.push_u32_le(16 + slot.offset / 8)
+            policy_cap(mut out, slot.cap)
+            out.push(if slot.narrow { 1 } else { 0 })
+        }
+        out.push(if x.transfers { 1 } else { 0 })
+        out.push_u32_le(x.retained.len().to_u32())
+        for id in x.retained { out.push_u32_le(id) }
+    }
+    // A linked definition must remain a body, even when another source
+    // module in this proof also declared it as an extern.
+    let imports = p.imports.filter { imp => !p.exports.any({ x => x.name == imp.0 }) }
+    out.push_u32_le(imports.len().to_u32())
+    for imp in imports { policy_symbol(mut out, imp.0, imp.1) }
+    out.push_u32_le(p.globals.len().to_u32())
+    for g in p.globals {
+        out.push_u32_le(g.rid)
+        out.push_u32_le(g.size)
+        out.push(if g.writable { 1 } else { 0 })
+        out.push_u32_le(g.align)
+        out.push_u32_le(0)
+        out.push(if g.exported { 1 } else { 0 })
+        out.push_u32_le(g.name.len().to_u32())
+        for i in 0..g.name.len() { out.push(g.name.byte(i)) }
+        for byte in g.bytes { out.push(byte) }
+    }
+    out
+}
+
+pub fn public_policy_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
+    let policy = PublicPolicy {}
+    if !add_policy_module(mut policy, ir, 0) { return [] }
+    encode_policy(policy)
+}
+
+// Scalar calls can use Lean's EXTERN rule. Select the transitive typed
+// dependencies from source calls before looking at any machine program.
+priv fn policy_modules(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u64> {
+    let pending: Vec<u64> = [root]
+    let cursor: u64 = 0
+    while cursor < pending.len() {
+        let ir = modules[pending[cursor]].ir
+        cursor += 1
+        for pr in ir.procs {
+            if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block { continue }
+            for op in pr.ops {
+                let .Call { callee, .. } = op else { continue }
+                let .Some(si) = ir.index.proc_by_name.get_cloned(callee) else { continue }
+                let sig = ir.index.procs[si]
+                if !sig.is_extern || !sig.params.any({ a => a.ty.is_fat_handle() || a.ty is .Ptr { is_bare: false, .. } }) {
+                    continue
+                }
+                for i in 0..modules.len() {
+                    let dep = modules[i]
+                    if pending.contains(i) || !(dep.ir.target is .X86_64) || dep.has_gpu_target { continue }
+                    if dep.ir.index.proc_by_name.get_cloned(callee) is .Some(di) {
+                        let target = dep.ir.index.procs[di]
+                        if target.is_export && !target.is_extern { pending.push(i) }
+                    }
+                }
+            }
+        }
+    }
+    pending
+}
+
+priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>) -> (Vec<u8>, u32) {
+    let base: u32 = 0
+    // At most one region per source parameter. Local argument IDs start
+    // after the module's own globals, and are unchanged by proof linking.
+    if parts.len() > 1 {
+        for i in parts {
+            let ir = modules[i].ir
+            for pr in ir.procs {
+                base = std.num.max(base, (ir.index.globals.len() + pr.abi_params.len()).to_u32())
+            }
+        }
+    }
+    let policy = PublicPolicy {}
+    let next = base
+    for j in 0..parts.len() {
+        let i = parts[j]
+        if !add_policy_module(mut policy, modules[i].ir, next, if parts.len() > 1 { "m$j." } else { "" }) { return ([], base) }
+        next += modules[i].ir.index.globals.len().to_u32()
+    }
+    (encode_policy(policy), base)
+}

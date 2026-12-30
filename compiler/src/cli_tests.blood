@@ -1,0 +1,366 @@
+namespace mallow
+
+test "doc-test extracts and validates mlw fences and catches broken snippets" {
+    let good_md = "# Demo\n\n```mlw\ntarget x86_64;\nexport proc id(x: u64) -> u64 {\n  return x;\n}\n```\n\n```rust\n// ignored non-mlw fence\nfn foo() {}\n```\n\n```mlw\ntarget x86_64, ptx;\ngpu proc k(a: buffer<f32>) workgroup(64) {\n  barrier();\n}\n```\n"
+    let fences = extract_mlw_fences(good_md)
+    assert fences.len() == 2
+    let rep = run_doc_tests(good_md, "demo.md")
+    assert rep.total == 2
+    assert rep.passed == 2
+    assert rep.failures.is_empty()
+
+    let bad_md = "# Bad\n\n```mlw\ntarget x86_64;\nproc bad(p: ptr) {\n  push rbx;\n}\n```\n"
+    let bad_rep = run_doc_tests(bad_md, "bad.md")
+    assert bad_rep.total == 1
+    assert bad_rep.passed == 0
+    assert bad_rep.failures.len() == 1
+    assert bad_rep.failures[0].contains("E0357")
+    assert bad_rep.failures[0].contains("E0355")
+}
+
+test "golden examples parse format idempotently and lower cleanly across targets" {
+    provide { std.sys.Host } {
+        let paths: Vec<str> = [
+            "../tests/corpus/switchblade_search.mlw",
+            "../tests/corpus/pool_and_layout_arr.mlw",
+            "../tests/corpus/gpu_swiglu_f32x4.mlw",
+            "../tests/corpus/gpu_rmsnorm_f32x4.mlw",
+            "../tests/corpus/dom_codec.mlw",
+        ]
+        for path in paths {
+            let src = std.sys.Fs.read_text(path)?
+            let formatted = mallow.syntax.format_source(src)
+            assert formatted.is_ok()
+            let .Ok(fmt1) = formatted else {
+                assert false
+                return
+            }
+            let fmt2_res = mallow.syntax.format_source(fmt1)
+            assert fmt2_res.is_ok()
+            let .Ok(fmt2) = fmt2_res else {
+                assert false
+                return
+            }
+            assert fmt1 == fmt2
+            // On-disk golden examples must already be canonically formatted
+            assert fmt1 == src
+
+            let res = mallow.ir.compile_to_ir(src, .None)
+            assert res.diags.is_empty()
+            let summary = format_parse_summary(path, res.ir)
+            assert summary.starts_with("ok: ")
+        }
+    }
+}
+
+test "golden examples lower cleanly for all 4 targets x86_64 arm64 wasm32 ptx" {
+    provide { std.sys.Host } {
+        let sb = std.sys.Fs.read_text("../tests/corpus/switchblade_search.mlw")?
+        let pl = std.sys.Fs.read_text("../tests/corpus/pool_and_layout_arr.mlw")?
+        let gp = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
+        let dc = std.sys.Fs.read_text("../tests/corpus/dom_codec.mlw")?
+
+        assert mallow.ir.compile_to_ir(sb, .Some(.X86_64)).diags.is_empty()
+        assert mallow.ir.compile_to_ir(sb, .Some(.Arm64)).diags.is_empty()
+        assert mallow.ir.compile_to_ir(sb, .Some(.Wasm32)).diags.is_empty()
+
+        assert mallow.ir.compile_to_ir(pl, .Some(.X86_64)).diags.is_empty()
+        assert mallow.ir.compile_to_ir(pl, .Some(.Arm64)).diags.is_empty()
+        assert mallow.ir.compile_to_ir(pl, .Some(.Wasm32)).diags.is_empty()
+
+        assert mallow.ir.compile_to_ir(dc, .Some(.X86_64)).diags.is_empty()
+        assert mallow.ir.compile_to_ir(dc, .Some(.Arm64)).diags.is_empty()
+        assert mallow.ir.compile_to_ir(dc, .Some(.Wasm32)).diags.is_empty()
+
+        assert mallow.ir.compile_to_ir(gp, .Some(.X86_64)).diags.is_empty()
+        assert mallow.ir.compile_to_ir(gp, .Some(.Ptx)).diags.is_empty()
+    }
+}
+
+test "Mallow README doc-test passes with zero doc rot" {
+    provide { std.sys.Host } {
+        let md = std.sys.Fs.read_text("../README.md")?
+        let rep = run_doc_tests(md, "../README.md")
+        assert rep.total == 3
+        assert rep.passed == 3
+        assert rep.failures.is_empty()
+    }
+}
+
+priv fn run_cli(bin: str, args: Vec<str>, expected: u8) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", "ulimit -v 2097152; exec timeout 20 \"$@\"", "cli-test", bin.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => output
+        e => fail e
+    }
+    if out.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("CLI $args: ${out.status}\n${out.stdout}\n${out.stderr}")
+        assert false
+    }
+    out
+}
+
+priv fn build_cli(bin: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let build = std.sys.command("env")
+    build.args = ["BLOOD_JOBS=2", "blood", "build", "--dev", "-o", bin.clone()]
+    let _ = std.sys.Process.run(build)?
+}
+
+priv fn isolated_build(bin: str, move args: Vec<str>, expected: u8) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "build"]
+    argv.append_move(move args)
+    run_cli("env", argv, expected)?
+}
+
+test "CLI direct ELF builds publish only the accepted bytes without external tools" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_elf_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/main.mlw"
+        let src = """
+            target x86_64;
+            proc helper(x:u64)->u64 { return x + 1; }
+            export proc entry(x:u64)->u64 { return helper(x); }
+            """
+        std.sys.write_text(file, src)?
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let expected = mallow.emit.emit_x86_elf64(xm)?
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        let cert = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+        let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", "$dir/out.o", file.clone()], 0)?
+        let _ = isolated_build(bin, ["-o", "$dir/implicit.o", file.clone()], 0)?
+        let _ = isolated_build(bin, [file.clone()], 0)?
+        for path in ["$dir/out.o", "$dir/implicit.o", "$dir/main.o"] {
+            let bytes = std.sys.Fs.read(path)?
+            assert bytes == expected
+            assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, bytes) is .Ok
+        }
+        let gas = isolated_build(bin, ["--emit", "gas", file.clone()], 0)?
+        assert gas.stderr.contains("MachCheck OK") && gas.stdout == mallow.emit.emit_gas(xm)
+        let _ = isolated_build(bin, ["-o", "$dir/main.s", file.clone()], 0)?
+        assert std.sys.Fs.read_text("$dir/main.s")? == gas.stdout
+
+        std.sys.write_text("$dir/float.mlw", mallow.emit.float_kernels())?
+        let fp = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", "$dir/float.o", "$dir/float.mlw"], 0)?
+        assert fp.stderr.contains("MachCheck OK")
+        std.sys.write_text("$dir/float.c", mallow.emit.float_harness())?
+        let _ = run_cli("cc", ["-std=c11", "-O2", "-Wall", "-Werror", "$dir/float.c", "$dir/float.o", "-o", "$dir/live"], 0)?
+        let _ = run_cli("$dir/live", [], 0)?
+
+        let bad = "$dir/bad.o"
+        std.sys.write_text(file, """
+            layout Cell { n: u64 }
+            export io proc wrong(p:mut ptr<Cell>) { io_reclaim(comp: p); }
+            """)?
+        let rejected = isolated_build(bin, ["--emit", "elf", "-o", bad.clone(), file.clone()], 1)?
+        assert rejected.stderr.contains("E0701") && rejected.stderr.contains("Rejected")
+        assert !std.sys.Fs.exists(bad)?
+        std.sys.write_text(file, "unsafe proc raw() { nop; } export proc safe_fn() {}")?
+        let unsafe_elf = isolated_build(bin, ["--emit", "elf", "-o", bad.clone(), file.clone()], 1)?
+        assert unsafe_elf.stderr.contains("E0701") && unsafe_elf.stderr.contains("--emit gas")
+        assert !std.sys.Fs.exists(bad)?
+        assert isolated_build(bin, ["-o", bad.clone(), file.clone()], 1)?.stderr.contains("E0701")
+        assert !std.sys.Fs.exists(bad)?
+        let fallback = isolated_build(bin, [file], 0)?
+        assert fallback.stdout.contains("raw:") && fallback.stderr.contains("unsafe boundary")
+        assert std.sys.Fs.read("$dir/main.o")? == expected
+    }
+}
+
+// Build once, then check the actual dispatch, exit status, streams and files.
+test "CLI lint, bindgen, protocol, equiv, diff-check and external assumptions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = std.path.join(dir, "mallow")
+        build_cli(bin)?
+        let file = std.path.join(dir, "test.mlw")
+        let clamp = """
+            target x86_64, wasm32;
+            export proc clamp_fast(x: u32) -> u32 {
+                if x >= 256 { return 255; }
+                return x;
+            }
+            proc clamp_ref(x: u32) -> u32 {
+                if x > 255 { return 255; }
+                return x;
+            }
+            law same equiv(x: u32) { clamp_fast(x) == clamp_ref(x) }
+            """
+        std.sys.write_text(file, clamp)?
+        assert run_cli(bin, ["lint", file.clone()], 0)?.stdout.is_empty()
+        assert run_cli(bin, ["lint", "--deny-warnings", dir.clone()], 0)?.stdout.is_empty()
+        let kv = "../tests/corpus/web_kv_server/kv_store.mlw"
+        let warnings = run_cli(bin, ["lint", kv.clone()], 0)?.stdout
+        for code in ["W0603", "W0606", "W0607"] { assert warnings.contains(code) }
+        assert run_cli(bin, ["lint", "--deny-warnings", kv], 1)?.stdout == warnings
+
+        let bad = std.path.join(dir, "broken.mlw")
+        std.sys.write_text(bad, "proc unfinished(")?
+        assert run_cli(bin, ["lint", dir.clone()], 1)?.stdout.contains("broken.mlw:")
+        std.sys.write_text(bad, "proc done() { return; }")?
+
+        let h = std.path.join(dir, "test.h")
+        let asm = std.path.join(dir, "test.s")
+        let _ = run_cli(bin, ["bindgen", "--c", file.clone(), "-o", h.clone(), "--c-abi-asm", asm.clone()], 0)?
+        let header = std.sys.Fs.read_text(h)?
+        assert header.contains("_Static_assert") && header.contains("__mw_abi_clamp_fast_")
+        assert std.sys.Fs.read_text(asm)?.contains(".globl __mw_abi_clamp_fast_")
+        let gas = std.path.join(dir, "clamp.s")
+        let _ = run_cli(bin, ["build", "--emit", "gas", file.clone(), "-o", gas.clone()], 0)?
+        let c = std.path.join(dir, "caller.c")
+        std.sys.write_text(c, """
+            #include "test.h"
+            int main(void) { return mw_clamp_fast(256) == 255 && mw_clamp_fast(7) == 7 ? 0 : 1; }
+            """)?
+        let caller = std.path.join(dir, "caller")
+        let _ = run_cli("cc", ["-std=c11", "-Werror", c, gas, asm, "-o", caller.clone()], 0)?
+        let _ = run_cli(caller, [], 0)?
+        let proof = run_cli(bin, ["check", file.clone()], 0)?
+        assert proof.stdout.contains("clamp_fast == clamp_ref proved by LRAT")
+        let diff = run_cli(bin, ["diff-check", file.clone(), "--proc", "clamp_fast"], 0)?
+        assert diff.stdout.contains("MwIr vs x86_64") && diff.stdout.contains("MwIr vs wasm32")
+        std.sys.write_text(file, clamp.replace(">= 256", "> 256"))?
+        let bug = run_cli(bin, ["check", file.clone()], 1)?
+        assert bug.stderr.contains("E0205") && bug.stderr.contains("counterexample inputs=[256]")
+        std.sys.write_text(file, clamp.replace("== clamp_ref(x)", "== clamp_ref(0)"))?
+        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("E0205")
+        std.sys.write_text(file, "proc first(x:u32)->u32{return 7;} proc second(x:u32)->u32{return 7;} law same equiv {first == second}")?
+        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("E0602")
+        std.sys.write_text(file, clamp.replace("== clamp_ref(x)", "== clamp_fast(x)"))?
+        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("E0602")
+        std.sys.write_text(file, """
+            proc first(xs: slice<u32>) -> u32 { if xs.len == 0 { return 0; } return xs[0]; }
+            proc first_ref(xs: slice<u32>) -> u32 { if xs.len > 0 { return xs[0]; } return 0; }
+            law same equiv { first == first_ref }
+            """)?
+        assert run_cli(bin, ["check", file.clone()], 0)?.stdout.contains("sampled differential agreement")
+        std.sys.write_text(file, "target x86_64; export proc f(x: f32) -> f32 { return x + 1.5; }")?
+        let fp = run_cli(bin, ["bindgen", "--blood", file.clone()], 1)?
+        assert fp.stderr.contains("error[E0513]") && fp.stdout.is_empty()
+
+        std.sys.write_text(file, """
+            target wasm32;
+            extern proc c_eq(x:u64, y:u64) -> bool;
+            export proc use_eq(x:u64, y:u64) -> bool { return c_eq(x, y); }
+            """)?
+        let wasm = run_cli(bin, ["build", "--emit", "wasm", "-o", "$dir/test.wasm", file.clone()], 1)?
+        assert wasm.stderr.contains("unsupported call 'c_eq'") && !wasm.stderr.contains("header check")
+
+        let ring = """
+            protocol GpuRing {
+              slots: 2; states: Free | Busy;
+              transition submit: Free -> Busy;
+              transition recycle: Busy -> Free;
+              invariant limit: count(Busy) <= 2;
+              liveness: no_deadlock, always_can_reach(Free);
+            }
+            """
+        std.sys.write_text(file, ring)?
+        let tla = std.path.join(dir, "tla")
+        let checked = run_cli(bin, ["protocol", file.clone(), "--dst-steps", "20", "--export-tla", tla.clone()], 0)?
+        assert checked.stdout.contains("states=4, transitions=8, SCCs=1")
+        assert checked.stdout.contains("DST steps=20, coverage: submit=")
+        assert std.sys.Fs.read_text(std.path.join(tla, "GpuRing.tla"))?.contains("MODULE GpuRing")
+        assert std.sys.Fs.read_text(std.path.join(tla, "GpuRing.cfg"))?.contains("INVARIANT Inv_limit")
+        std.sys.write_text(file, ring.replace("transition recycle: Busy -> Free;", ""))?
+        let dead = run_cli(bin, ["protocol", file.clone()], 1)?
+        assert dead.stderr.contains("NoDeadlock: shortest counterexample (2 steps)")
+        assert dead.stderr.contains("submit[0]") && dead.stderr.contains("submit[1]")
+        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("NoDeadlock")
+        std.sys.write_text(file, ring.replace("<= 2", "== 0"))?
+        assert run_cli(bin, ["check", dir.clone()], 1)?.stderr.contains("limit: shortest counterexample (1 step)")
+        std.sys.write_text(file, ring.replace("transition recycle: Busy -> Free;", "transition spin: Busy -> Busy;"))?
+        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("AlwaysCanReach")
+        std.sys.write_text(file, "extern proc lookup(x: u64) -> u64 ensures ret < 4;")?
+        let notes = run_cli(bin, ["check", "--assumptions", file], 0)?
+        assert notes.stdout.contains("[ExternProc] extern proc 'lookup'") && notes.stdout.contains("ret < 4")
+    }
+}
+
+test "CLI lint distinguishes wildcard match arms from explicit last alternatives" {
+    let r = mallow.verify.lint_source("""
+        @repr(u8) enum Route { Html, Wasm, Json, Other }
+        proc dispatch(route: Route) { match route { Route.Html | Route.Wasm => 1 + 2; _ => return; } }
+        proc full(route: Route) { match route { Route.Html | Route.Wasm => return; Route.Json | Route.Other => return; } }
+        proc all(route: Route) { match route { _ => return; } }
+        """, true)
+    assert r.warnings == 2 && r.errors == 0
+    let out = mallow.verify.format_lint_report("match.mlw", r)
+    assert out.contains("[W0604] dispatch: Route dispatch on route misses Json, Other")
+    assert out.contains("[W0604] all: Route dispatch on route misses Html, Wasm, Json, Other")
+}
+
+test "CLI verifier proves unguarded KV offsets only with nonwrapping strict bounds" {
+    // Keep mutations independent of the demo's two-cursor while loop.
+    let clean = """
+        proc kv_key_eq(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
+          if off > arena.len { return 0; }
+          lease rem: u64 = arena.len - off;
+          if key.len > rem { return 0; }
+          for i in 0..key.len {
+            lease pos: u64 = off + i;
+            if arena[pos] != key[i] { return 0; }
+          }
+          return 1;
+        }
+        """
+    let good = mallow.ir.compile_to_ir(clean, .None)
+    assert good.diags.is_empty()
+    let report = mallow.verify.verify_module(good.ir, mallow.verify.VerifyConfig.default())
+    assert report.diags.is_empty() && report.total_checks == 2 && report.elided_checks == 2
+    for variant in [clean.replace("if off > arena.len", "if off == arena.len"),
+                    clean.replace("if key.len > rem", "if key.len == rem"),
+                    clean.replace("0..key.len", "0..=key.len"), clean.replace("off + i;", "off + i + 1;")] {
+        assert variant != clean
+        let res = mallow.ir.compile_to_ir(variant, .None)
+        assert res.diags.is_empty()
+        let v = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
+        assert mallow.diag.has_code(v.diags, "E0341")
+    }
+}
+
+@timeout(ms: 60000)
+test "select builds isolated Lean-checked ELF and agrees with branched LRAT references and V8" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_select_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bin = "${tmp.path()}/mallow"
+        build_cli(bin)?
+        let src = "../tests/corpus/scalar_select.mlw"
+        let obj = "${tmp.path()}/select.o"
+        let built = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", obj.clone(), src.clone()], 0)?
+        assert built.stderr.contains("MachCheck OK")
+        let proof = run_cli(bin, ["check", src.clone()], 0)?
+        assert proof.stdout.contains("LRAT=1") && proof.stdout.contains("bounds elided=1/1")
+        for name in ["magnitude", "smaller", "paeth"] {
+            assert proof.stdout.contains("$name == ${name}_ref proved by LRAT")
+        }
+        let diff = run_cli(bin, ["diff-check", src.clone()], 0)?
+        for name in ["magnitude", "smaller", "bigger", "paeth", "safe_at"] {
+            for target in ["x86_64", "wasm32"] {
+                assert diff.stdout.contains("$name: MwIr vs $target: 12 vectors matched")
+            }
+            if name == "safe_at" { continue }
+            let dis = run_cli("objdump", ["-d", "-Mintel", "--disassemble=$name", obj.clone()], 0)?.stdout
+            assert !dis.contains("\tj") && !dis.contains("\tset")
+            let count: u64 = if name == "paeth" { 6 } else { 1 }
+            assert dis.split("\tcmov").len() == count + 1
+            // Paeth shares the pa <= pb flags across its two adjacent selects.
+            let tests: u64 = if name == "paeth" { 3 } else if name == "magnitude" { 1 } else { 0 }
+            let cmps: u64 = if name == "paeth" { 2 } else { 1 - tests }
+            assert dis.split("\ttest").len() == tests + 1
+            assert dis.split("\tcmp").len() == cmps + 1
+        }
+    }
+}

@@ -1,0 +1,269 @@
+target x86_64(+avx2, +bmi2);
+
+const KV_CTYPE_HTML = 0;
+
+const KV_CTYPE_WASM = 1;
+
+const KV_CTYPE_TEXT = 2;
+
+const KV_CTYPE_JSON = 3;
+
+const KV_EMPTY = 0;
+
+const KV_OCCUPIED = 1;
+
+const KV_MAX_U31 = 2147483647;
+
+const FNV_BASIS_HI = 3421674724;
+
+const FNV_BASIS_LO = 2216829733;
+
+const FNV_PRIME_HI = 256;
+
+const FNV_PRIME_LO = 435;
+
+layout KvEntry align(32) {
+  hash: u64,
+  key_off: u32,
+  key_len: u32,
+  val_off: u32,
+  val_len: u32,
+  ctype: u8,
+  occupied: u8,
+  _pad: [u8; 6],
+}
+
+layout KvHit {
+  val_off: u32,
+  val_len: u32,
+  ctype: u8,
+  _pad: [u8; 7],
+}
+
+law kv_store_abi {
+  sizeof(KvEntry) == 32 && alignof(KvEntry) == 32 && offsetof(KvEntry, hash) == 0 && offsetof(KvEntry, key_off) == 8 && offsetof(KvEntry, key_len) == 12 && offsetof(KvEntry, val_off) == 16 && offsetof(KvEntry, val_len) == 20 && offsetof(KvEntry, ctype) == 24 && offsetof(KvEntry, occupied) == 25 && sizeof(KvHit) == 16 && offsetof(KvHit, val_off) == 0 && offsetof(KvHit, val_len) == 4 && offsetof(KvHit, ctype) == 8
+}
+
+proc kv_key_eq(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
+  if off > arena.len {
+    return 0;
+  }
+  lease rem: u64 = arena.len - off;
+  if key.len > rem {
+    return 0;
+  }
+  lease i: u64 = 0;
+  lease pos: u64 = off;
+  while i < key.len && pos < arena.len {
+    if arena[pos] != key[i] {
+      return 0;
+    }
+    i += 1;
+    pos += 1;
+  }
+  return 1;
+}
+
+proc kv_copy_to_arena(arena: mut slice<u8>, dst_off: u64, src: slice<u8>) -> u64 {
+  if dst_off > arena.len {
+    return 0;
+  }
+  lease rem: u64 = arena.len - dst_off;
+  if src.len > rem {
+    return 0;
+  }
+  lease i: u64 = 0;
+  lease pos: u64 = dst_off;
+  while i < src.len && pos < arena.len {
+    arena[pos] = src[i];
+    i += 1;
+    pos += 1;
+  }
+  return 1;
+}
+
+export proc kv_init(entries: mut pool<KvEntry>) {
+  for i in 0..entries.len {
+    if i >= KV_MAX_U31 {
+      break;
+    }
+    lease slot_idx: index<u32 in KvEntry> = index<KvEntry>(u32(i));
+    if slot_idx < entries.len {
+      entries[slot_idx].hash = 0;
+      entries[slot_idx].key_off = 0;
+      entries[slot_idx].key_len = 0;
+      entries[slot_idx].val_off = 0;
+      entries[slot_idx].val_len = 0;
+      entries[slot_idx].ctype = 0;
+      entries[slot_idx].occupied = KV_EMPTY;
+    }
+  }
+  return;
+}
+
+export proc kv_hash_fnv1a(key: slice<u8>) -> u64 {
+  lease h: u64 = (u64(FNV_BASIS_HI) << 32) | u64(FNV_BASIS_LO);
+  lease prime: u64 = (u64(FNV_PRIME_HI) << 32) | u64(FNV_PRIME_LO);
+  for i in 0..key.len {
+    lease b: u8 = key[i];
+    h ^= u64(b);
+    h *= prime;
+  }
+  return h;
+}
+
+export proc kv_put(
+  entries: mut pool<KvEntry>,
+  arena: mut slice<u8>,
+  arena_used: u64,
+  key: slice<u8>,
+  val: slice<u8>,
+  ctype: u8,
+) -> i64 {
+  if entries.len == 0 {
+    return -1;
+  }
+  if entries.len > KV_MAX_U31 {
+    return -1;
+  }
+  if arena.len > KV_MAX_U31 {
+    return -1;
+  }
+  if arena_used > arena.len {
+    return -1;
+  }
+  if key.len > KV_MAX_U31 {
+    return -1;
+  }
+  if val.len > KV_MAX_U31 {
+    return -1;
+  }
+  lease h: u64 = kv_hash_fnv1a(key);
+  lease n: u64 = entries.len;
+  lease start: u64 = h % n;
+  lease rem_arena: u64 = arena.len - arena_used;
+  for step in 0..n {
+    lease pos: u64 = start + step;
+    if pos >= n {
+      pos -= n;
+    }
+    lease slot_idx: index<u32 in KvEntry> = index<KvEntry>(u32(pos));
+    if slot_idx >= entries.len {
+      return -1;
+    }
+    lease occ: u8 = entries[slot_idx].occupied;
+    if occ == KV_EMPTY {
+      if key.len > rem_arena {
+        return -1;
+      }
+      lease rem_after_key: u64 = rem_arena - key.len;
+      if val.len > rem_after_key {
+        return -1;
+      }
+      lease k_off: u64 = arena_used;
+      lease ok_k: u64 = kv_copy_to_arena(arena, k_off, key);
+      if ok_k == 0 {
+        return -1;
+      }
+      lease v_off: u64 = k_off + key.len;
+      lease ok_v: u64 = kv_copy_to_arena(arena, v_off, val);
+      if ok_v == 0 {
+        return -1;
+      }
+      entries[slot_idx].hash = h;
+      entries[slot_idx].key_off = u32(k_off);
+      entries[slot_idx].key_len = u32(key.len);
+      entries[slot_idx].val_off = u32(v_off);
+      entries[slot_idx].val_len = u32(val.len);
+      entries[slot_idx].ctype = ctype;
+      entries[slot_idx].occupied = KV_OCCUPIED;
+      lease new_used: u64 = v_off + val.len;
+      return i64(new_used);
+    }
+    lease eh: u64 = entries[slot_idx].hash;
+    lease ek_len: u64 = u64(entries[slot_idx].key_len);
+    if eh == h {
+      if ek_len == key.len {
+        lease ek_off: u64 = u64(entries[slot_idx].key_off);
+        lease eq: u64 = kv_key_eq(arena, ek_off, key);
+        if eq != 0 {
+          lease old_v_off: u64 = u64(entries[slot_idx].val_off);
+          lease old_v_len: u64 = u64(entries[slot_idx].val_len);
+          if val.len <= old_v_len {
+            lease ok_in: u64 = kv_copy_to_arena(arena, old_v_off, val);
+            if ok_in == 0 {
+              return -1;
+            }
+            entries[slot_idx].val_len = u32(val.len);
+            entries[slot_idx].ctype = ctype;
+            return i64(arena_used);
+          } else {
+            if val.len > rem_arena {
+              return -1;
+            }
+            lease nv_off: u64 = arena_used;
+            lease ok_nv: u64 = kv_copy_to_arena(arena, nv_off, val);
+            if ok_nv == 0 {
+              return -1;
+            }
+            entries[slot_idx].val_off = u32(nv_off);
+            entries[slot_idx].val_len = u32(val.len);
+            entries[slot_idx].ctype = ctype;
+            lease upd_used: u64 = nv_off + val.len;
+            return i64(upd_used);
+          }
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+export proc kv_get(
+  entries: pool<KvEntry>,
+  arena: slice<u8>,
+  key: slice<u8>,
+  out_meta: mut ptr<KvHit>,
+) -> i64 {
+  out_meta.val_off = 0;
+  out_meta.val_len = 0;
+  out_meta.ctype = 0;
+  if entries.len == 0 {
+    return -1;
+  }
+  if entries.len > KV_MAX_U31 {
+    return -1;
+  }
+  lease h: u64 = kv_hash_fnv1a(key);
+  lease n: u64 = entries.len;
+  lease start: u64 = h % n;
+  for step in 0..n {
+    lease pos: u64 = start + step;
+    if pos >= n {
+      pos -= n;
+    }
+    lease slot_idx: index<u32 in KvEntry> = index<KvEntry>(u32(pos));
+    if slot_idx >= entries.len {
+      return -1;
+    }
+    lease occ: u8 = entries[slot_idx].occupied;
+    if occ == KV_EMPTY {
+      return -1;
+    }
+    lease eh: u64 = entries[slot_idx].hash;
+    lease ek_len: u64 = u64(entries[slot_idx].key_len);
+    if eh == h {
+      if ek_len == key.len {
+        lease ek_off: u64 = u64(entries[slot_idx].key_off);
+        lease eq: u64 = kv_key_eq(arena, ek_off, key);
+        if eq != 0 {
+          out_meta.val_off = entries[slot_idx].val_off;
+          out_meta.val_len = entries[slot_idx].val_len;
+          out_meta.ctype = entries[slot_idx].ctype;
+          return i64(u64(slot_idx));
+        }
+      }
+    }
+  }
+  return -1;
+}

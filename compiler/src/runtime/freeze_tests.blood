@@ -1,0 +1,74 @@
+namespace mallow.runtime
+
+test "pure-Blood SHA-256 matches FIPS 180-4 reference vectors" {
+    assert sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex([97u8, 98u8, 99u8]) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "behavioral freeze captures dom_codec.mlw base64_decode, verifies equivalent refactor, and catches 1-bit bug" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../tests/corpus/dom_codec.mlw")?
+        let base_c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert base_c.diags.is_empty()
+        let base_v = mallow.verify.verify_module(base_c.ir, mallow.verify.VerifyConfig.default())
+        assert base_v.diags.is_empty()
+
+        // 1. Freeze baseline `base64_decode` and round-trip serialize/parse `.freeze` ledger
+        let f_res = freeze_proc(base_c.ir, "base64_decode")
+        assert f_res.is_ok()
+        let .Ok(ledger) = f_res else { assert false; return }
+        assert ledger.cases.len() == 48
+        assert ledger.ledger_sha256.len() == 64
+
+        let serialized = serialize_freeze_ledger(ledger)
+        assert serialized.starts_with("MALLOW_FREEZE_V2\n")
+        let p_res = parse_freeze_ledger(serialized)
+        assert p_res.is_ok()
+        let .Ok(parsed_ledger) = p_res else { assert false; return }
+        assert parsed_ledger.cases.len() == 48
+        assert parsed_ledger.ledger_sha256 == ledger.ledger_sha256
+
+        // 2. Optimized / refactored semantically-equivalent `base64_decode` MUST pass 48/48 bit-exact!
+        let equiv_src = src.replace(
+            "lease out_b: u64 = (acc >> bits) & 255;\n        dst[out_n] = u8(out_b);",
+            "lease masked: u64 = (acc >> bits) & 0xFF;\n        dst[out_n] = u8(masked);"
+        )
+        assert equiv_src != src
+        let equiv_c = mallow.ir.compile_to_ir(equiv_src, .Some(.X86_64))
+        assert equiv_c.diags.is_empty()
+        let equiv_v = mallow.verify.verify_module(equiv_c.ir, mallow.verify.VerifyConfig.default())
+        assert equiv_v.diags.is_empty()
+
+        let eq_rep = verify_against_ledger(equiv_c.ir, "base64_decode", parsed_ledger)
+        assert eq_rep.is_ok()
+        let .Ok(er) = eq_rep else { assert false; return }
+        assert er.mismatch.is_none()
+        assert er.passed_cases == 48
+
+        // 3. Direct `--against` differential verification also passes 48/48!
+        let diff_rep = verify_against_module(equiv_c.ir, base_c.ir, "base64_decode")
+        assert diff_rep.is_ok()
+        let .Ok(dr) = diff_rep else { assert false; return }
+        assert dr.mismatch.is_none()
+        assert dr.passed_cases == 48
+
+        // 4. 1-bit buggy mutation (`& 254` drops LSB of every decoded byte!) MUST fail cleanly with counterexample!
+        let buggy_src = src.replace(
+            "lease out_b: u64 = (acc >> bits) & 255;",
+            "lease out_b: u64 = (acc >> bits) & 254;"
+        )
+        assert buggy_src != src
+        let bug_c = mallow.ir.compile_to_ir(buggy_src, .Some(.X86_64))
+        assert bug_c.diags.is_empty()
+        let bug_v = mallow.verify.verify_module(bug_c.ir, mallow.verify.VerifyConfig.default())
+        assert bug_v.diags.is_empty()
+
+        let bug_rep = verify_against_ledger(bug_c.ir, "base64_decode", parsed_ledger)
+        assert bug_rep.is_ok()
+        let .Ok(br) = bug_rep else { assert false; return }
+        assert br.mismatch.is_some()
+        let .Some(msg) = br.mismatch else { assert false; return }
+        assert msg.contains("behavioral mismatch in 'base64_decode'")
+        assert msg.contains("first differing output byte")
+    }
+}

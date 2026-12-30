@@ -1,0 +1,188 @@
+namespace mallow.fuzz
+
+test "mw-gen 1,000-seed fuzz campaign: 100% valid pass, 100% metamorphic match, 0 single-mistake escapes" {
+    let rep = run_fuzz_campaign(1000)
+    assert rep.seeds_run == 1000
+    assert rep.valid_failed == 0
+    assert rep.valid_passed == 1000
+    assert rep.metamorphic_mismatched == 0
+    assert rep.metamorphic_matched == 1000
+    assert rep.mutations_escaped == 0
+    assert rep.mutations_rejected == 1000
+    assert rep.first_failure.is_empty()
+}
+
+test "mw-gen decision-list span shrinker minimizes a failing witness to near-zero choices" {
+    let ch = Choices.from_seed(0xC001_CAFEu64, 32)
+    let orig = generate_program(mut ch)
+    let orig_nz: u32 = 0
+    for b in ch.data {
+        if b != 0 { orig_nz += 1 }
+    }
+    assert orig_nz > 10
+
+    // Synthetic failure predicate: fails iff program is a CPU proc containing `if idx < xs.len`
+    let shrunk = shrink_choices(ch, { data =>
+        let replay = Choices.from_bytes(data.clone())
+        let p = generate_program(mut replay)
+        !p.is_gpu && p.source.contains("if idx < xs.len")
+    })
+    let shrunk_nz: u32 = 0
+    for b in shrunk {
+        if b != 0 { shrunk_nz += 1 }
+    }
+    // Verify shrinking strictly simplified the decision list while preserving the witness!
+    assert shrunk_nz < orig_nz
+    let verify_c = Choices.from_bytes(move shrunk)
+    let shrunk_prog = generate_program(mut verify_c)
+    assert !shrunk_prog.is_gpu && shrunk_prog.source.contains("if idx < xs.len")
+    assert passes_verifier(shrunk_prog.source, shrunk_prog.target)
+    let _ = orig
+}
+
+test "mw-gen covers all 6 single-mistake mutation classes with 0 verifier escapes" {
+    // Explicit coverage check across CPU and GPU seeds so every MistakeKind is exercised
+    let seen_drop = false
+    let seen_off1 = false
+    let seen_align = false
+    let seen_pool = false
+    let seen_bar = false
+    let seen_ptr = false
+
+    for s in 0..80u32 {
+        let ch = Choices.from_seed((s.to_u64() + 101) * 7919u64, 32)
+        let prog = generate_program(mut ch)
+        let m = mutate_single_mistake(prog, s)
+        assert !passes_verifier(m.source, m.target)
+        match m.kind {
+            .DropBoundsGuard => seen_drop = true
+            .OffByOneIndex => seen_off1 = true
+            .BreakAlign16V4 => seen_align = true
+            .SwapPoolTag => seen_pool = true
+            .DivergentBarrier => seen_bar = true
+            .StorePtrToMem => seen_ptr = true
+        }
+    }
+    assert seen_drop && seen_off1 && seen_align && seen_pool && seen_bar && seen_ptr
+}
+
+test "mw-gen translation validation for 128 boundary programs on V8 and native x86-64" {
+    provide { std.sys.Host } {
+        let programs: Set<str> = Set.new()
+        let checked: u64 = 0
+        for seed in 0..128 {
+            let p = generate_boundary_program(seed)
+            assert programs.insert(p.source.clone())
+            assert p.vectors.len() >= 2
+            for target in [mallow.syntax.TargetArch.Wasm32, .X86_64] {
+                if !passes_verifier(p.source, target) {
+                    dbg("seed $seed rejected for $target: ${p.source}")
+                    assert false
+                    return
+                }
+                let result = if target is .Wasm32 {
+                    mallow.ir.compare_with_wasm(p.source, "run", p.vectors)
+                } else {
+                    mallow.ir.compare_with_x86(p.source, "run", p.vectors)
+                }
+                if result is .Err(msg) {
+                    dbg("seed $seed $target: ${p.source} $msg")
+                }
+                assert result is .Ok(n) && n.to_u64() == p.vectors.len()
+                checked += p.vectors.len()
+            }
+        }
+        assert programs.len() == 128
+        // Both backends run 112 scalar/slot cases and 16 buffer cases.
+        assert checked == 2 * (112 * 12 + 16 * 5)
+    }
+}
+
+priv fn abi_run(root: str, tool: str, move args: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(tool)
+    cmd.cwd = root.clone()
+    cmd.args = move args
+    cmd.timeout_ns = 15_000_000_000
+    std.sys.Process.run(cmd)?.stdout
+}
+
+test "mw-gen raw x86 register and stack arguments match MwIr with dirty upper bits" {
+    provide { std.sys.Host } {
+        // compare_with_x86 normalizes scalar words before passing them to C.
+        // Keep a 64-bit prototype here so the caller preserves every high bit.
+        let src = """
+            export proc dirty(a:u8, b:u16, c:u32, d:u64, e:u64, f:u64,
+                              g:u8, h:u16, j:u32) -> u64 {
+              return u64(a) + u64(b) + u64(c) + u64(g) + u64(h) + u64(j);
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert c.diags.is_empty()
+        assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let cg = mallow.verify.analyze_callgraph(c.ir, 0)
+        let gas = mallow.emit.emit_gas(mallow.emit.lower_to_x86(c.ir, cg)?)
+        let driver = """
+            #include <stdint.h>
+            #include <stdio.h>
+            extern uint64_t dirty(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t, uint64_t, uint64_t, uint64_t);
+            int main(void) {
+            """
+        let expected: Vec<str> = []
+        let state: u64 = 73
+        for low in [0u64, 1, 0xFFFF_FFFF, 0x8000_8080, 0xDEAD_BEEF] {
+            let args: Vec<mallow.ir.InterpArg> = []
+            let actual: Vec<str> = []
+            for i in 0..9 {
+                let hi = (splitmix64(mut state) | 1) << 32
+                let word = hi | ((low + i) & 0xFFFF_FFFF)
+                args.push(.Int(word))
+                actual.push("${word}ULL")
+            }
+            let .Ok(out) = mallow.ir.eval_proc(c.ir, "dirty", args, mallow.ir.DEFAULT_INTERP_STEPS) else {
+                assert false
+                return
+            }
+            let .Int(value) = out.value else { assert false; return }
+            expected.push("$value")
+            driver.push("\nprintf(\"%llu\\n\", (unsigned long long)dirty(${std.text.join(actual, ",")}));")
+        }
+        driver.push("\nreturn 0; }\n")
+        let tmp = std.r#test.TempDir.with_prefix("mw_gen_abi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/kernel.s", gas)?
+        std.sys.write_text("$root/driver.c", driver)?
+        let _ = abi_run(root, "as", ["--64", "-o", "kernel.o", "kernel.s"])?
+        let _ = abi_run(root, "cc", ["-O2", "-no-pie", "driver.c", "kernel.o", "-o", "driver"])?
+        let got = abi_run(root, "$root/driver", [])?
+        assert got.trim() == std.text.join(expected, "\n")
+    }
+}
+
+test "mw-gen narrow arithmetic before widening agrees across MwIr, Wasm and x86-64" {
+    provide { std.sys.Host } {
+        for row in [
+            ("u8(x) >> 8", 1u64, 0u64),
+            ("u8(x) + 1", 255, 256),
+            ("u16(x) + 1", 65535, 65536),
+            ("bool(x)", 4294967296, 1),
+        ] {
+            let src = "export proc run(x:u64)->u64 { return u64(${row.0}); }"
+            let vectors: Vec<Vec<u64>> = [[row.1]]
+            for target in [mallow.syntax.TargetArch.Wasm32, .X86_64] {
+                assert passes_verifier(src, target)
+                let result = if target is .Wasm32 {
+                    mallow.ir.compare_with_wasm(src, "run", vectors)
+                } else {
+                    mallow.ir.compare_with_x86(src, "run", vectors)
+                }
+                assert result is .Ok(1)
+                let c = mallow.ir.compile_to_ir(src, .Some(target))
+                let out = mallow.ir.eval_proc(c.ir, "run", [.Int(row.1)], mallow.ir.DEFAULT_INTERP_STEPS)
+                assert out is .Ok(v) && v.value == mallow.ir.InterpVal.Int(row.2)
+            }
+        }
+    }
+}

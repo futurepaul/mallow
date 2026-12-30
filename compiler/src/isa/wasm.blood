@@ -1,0 +1,195 @@
+namespace mallow.isa
+
+/// WebAssembly 1.0 + SIMD128 value types.
+@derive(Copy, Eq, Show)
+pub enum WasmValType {
+    I32
+    I64
+    F32
+    F64
+    V128
+}
+
+pub fn WasmValType.encoding(wt: WasmValType) -> u8 {
+    match wt {
+        .I32 => 0x7Fu8
+        .I64 => 0x7Eu8
+        .F32 => 0x7Du8
+        .F64 => 0x7Cu8
+        .V128 => 0x7Bu8
+    }
+}
+
+pub fn WasmValType.wat_name(wt: WasmValType) -> str {
+    match wt {
+        .I32 => "i32"
+        .I64 => "i64"
+        .F32 => "f32"
+        .F64 => "f64"
+        .V128 => "v128"
+    }
+}
+
+/// Map a resolved `IrType` to its single Wasm32 scalar value type (or `.None` for `void`).
+pub fn wasm_scalar_type(ty: mallow.ir.IrType) -> Option<WasmValType> {
+    match ty {
+        .Prim(pt) => match pt {
+            .Void => .None
+            .U64 | .I64 => .Some(.I64)
+            .F32 => .Some(.F32)
+            .F32x4 | .U32x4 => .Some(.V128)
+            _ => .Some(.I32)
+        }
+        .Enum { repr, .. } => match repr {
+            .U64 | .I64 => .Some(.I64)
+            _ => .Some(.I32)
+        }
+        .Index { repr, .. } => match repr {
+            .U64 | .I64 => .Some(.I64)
+            _ => .Some(.I32)
+        }
+        .Ptr { .. } => .Some(.I32)
+        .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => .Some(.I32)
+        .Layout(_) | .Array { .. } => .Some(.I32)
+    }
+}
+
+/// Expand one ABI parameter `IrType` into its Wasm32 parameter types
+/// (`slice<T>` / `pool<L>` expand to `(ptr: i32, len: i32)`).
+pub fn wasm_param_types(ty: mallow.ir.IrType) -> Vec<WasmValType> {
+    if ty.is_fat_handle() {
+        return [.I32, .I32]
+    }
+    if wasm_scalar_type(ty) is .Some(wt) {
+        [wt]
+    } else {
+        []
+    }
+}
+
+/// Declarative Wasm32 safe inline-instruction specification.
+@derive(Copy, Eq, Show)
+pub struct WasmInsnSpec {
+    pub needs_simd128: bool
+    pub pops: u8
+    pub pushes: u8
+}
+
+/// Explicit safe Wasm32 instruction allowlist (NO denylists!).
+pub fn lookup_wasm_safe_insn(mnem: str) -> Option<WasmInsnSpec> {
+    if mnem == "nop" {
+        return .Some(WasmInsnSpec { needs_simd128: false, pops: 0, pushes: 0 })
+    }
+    if mnem == "i32.add" || mnem == "i32.sub" || mnem == "i32.mul"
+        || mnem == "i32.and" || mnem == "i32.or" || mnem == "i32.xor"
+        || mnem == "i32.shl" || mnem == "i32.shr_u" || mnem == "i32.shr_s"
+        || mnem == "i32.rotl" || mnem == "i32.rotr"
+        || mnem == "i32.eq" || mnem == "i32.ne"
+        || mnem == "i32.lt_u" || mnem == "i32.lt_s" || mnem == "i32.le_u" || mnem == "i32.le_s"
+        || mnem == "i32.gt_u" || mnem == "i32.gt_s" || mnem == "i32.ge_u" || mnem == "i32.ge_s" {
+        return .Some(WasmInsnSpec { needs_simd128: false, pops: 2, pushes: 1 })
+    }
+    if mnem == "i64.add" || mnem == "i64.sub" || mnem == "i64.mul"
+        || mnem == "i64.and" || mnem == "i64.or" || mnem == "i64.xor"
+        || mnem == "i64.shl" || mnem == "i64.shr_u" || mnem == "i64.shr_s"
+        || mnem == "i64.rotl" || mnem == "i64.rotr"
+        || mnem == "i64.eq" || mnem == "i64.ne"
+        || mnem == "i64.lt_u" || mnem == "i64.lt_s" || mnem == "i64.le_u" || mnem == "i64.le_s"
+        || mnem == "i64.gt_u" || mnem == "i64.gt_s" || mnem == "i64.ge_u" || mnem == "i64.ge_s" {
+        return .Some(WasmInsnSpec { needs_simd128: false, pops: 2, pushes: 1 })
+    }
+    if mnem == "i32.clz" || mnem == "i32.ctz" || mnem == "i32.popcnt" || mnem == "i32.eqz"
+        || mnem == "i64.clz" || mnem == "i64.ctz" || mnem == "i64.popcnt" || mnem == "i64.eqz"
+        || mnem == "i32.wrap_i64" || mnem == "i64.extend_i32_u" || mnem == "i64.extend_i32_s" {
+        return .Some(WasmInsnSpec { needs_simd128: false, pops: 1, pushes: 1 })
+    }
+    if mnem == "select" {
+        return .Some(WasmInsnSpec { needs_simd128: false, pops: 3, pushes: 1 })
+    }
+    if mnem.starts_with("v128.") || mnem.starts_with("i8x16.") || mnem.starts_with("i16x8.")
+        || mnem.starts_with("i32x4.") || mnem.starts_with("i64x2.") || mnem.starts_with("f32x4.") {
+        return .Some(WasmInsnSpec { needs_simd128: true, pops: 2, pushes: 1 })
+    }
+    .None
+}
+
+/// Validate a safe Wasm32 inline instruction against the explicit allowlist.
+pub fn check_wasm_safe_asm(
+    mnem: str,
+    has_simd128: bool,
+    span: mallow.diag.Span
+) -> Vec<mallow.diag.Diag> {
+    let diags: Vec<mallow.diag.Diag> = []
+    let .Some(spec) = lookup_wasm_safe_insn(mnem) else {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0302",
+            span,
+            "instruction '$mnem' is not in the safe wasm32 allowlist",
+            "use structured Mallow expressions or an allowlisted Wasm32 pure instruction"
+        ))
+        return diags
+    }
+    if spec.needs_simd128 && !has_simd128 {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0302",
+            span,
+            "Wasm32 SIMD128 instruction '$mnem' requires target feature `+simd128`",
+            "declare `target wasm32(+simd128);` to enable 128-bit Wasm SIMD instructions"
+        ))
+    }
+    diags
+}
+
+/// Reject GPU-only `vram<T>` / `buffer<T>` / `<GpuDispatch>` constructs on target `wasm32` (`E0366`).
+/// Note: Goose `pool<L>` & `E0359` pool tags are verified directly by the shared Split-Kernel SSA verifier.
+pub fn check_wasm_proc_legal(
+    pr: mallow.ir.IrProc,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if pr.kind is .Gpu {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0366",
+            pr.span,
+            "gpu proc '${pr.name}' is not supported on target `wasm32`",
+            "compile GPU kernels with `--target ptx`"
+        ))
+    }
+    for p in pr.abi_params {
+        if p.ty is .Vram { .. } | .Buffer { .. } {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0366",
+                pr.span,
+                "GPU handle parameter '${p.name}: ${p.ty.display()}' is forbidden on target `wasm32`",
+                "Wasm32 linear memory does not support GPU `vram<T>` / `buffer<T>` handles; use `slice<T>` or `pool<L>`"
+            ))
+        }
+    }
+    if pr.ret_ty is .Vram { .. } | .Buffer { .. } {
+        diags.push(mallow.diag.Diag.at(
+            "E0366",
+            pr.span,
+            "GPU handle return type '${pr.ret_ty.display()}' is forbidden on target `wasm32`"
+        ))
+    }
+    for sl in pr.slots {
+        if sl.ty is .Vram { .. } | .Buffer { .. } {
+            diags.push(mallow.diag.Diag.at(
+                "E0366",
+                pr.span,
+                "GPU handle slot '${sl.name}' is forbidden on target `wasm32`"
+            ))
+        }
+    }
+    for oi in 0..pr.ops.len() {
+        let op = pr.ops[oi]
+        let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+        if op is .GpuSubmit { .. } | .GpuWait | .VecLoad4 { .. } | .VecStore4 { .. } | .WarpShflDown { .. } | .Barrier {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0366",
+                sp,
+                "GPU / warp operation is forbidden on target `wasm32`",
+                "use `--target ptx` for GPU kernels and `--target x86_64` for host GPU dispatchers"
+            ))
+        }
+    }
+}

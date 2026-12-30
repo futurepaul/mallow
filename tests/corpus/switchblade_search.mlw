@@ -1,0 +1,59 @@
+target x86_64(+avx2, +bmi2), arm64, wasm32;
+
+const SCRATCH_LEN = 64;
+
+enum MatchClass: u8 {
+  None = 0,
+  Substring = 1,
+  Prefix = 2,
+  Exact = 3,
+}
+
+layout MatchReceipt {
+  class: MatchClass,
+  _pad: [u8; 7],
+  lexical_cb: i64,
+  hl_mask64: u64,
+}
+
+law match_receipt_abi {
+  sizeof(MatchReceipt) == 24 && alignof(MatchReceipt) == 8 && offsetof(MatchReceipt, lexical_cb) == 8 && offsetof(MatchReceipt, hl_mask64) == 16
+}
+
+export proc prefilter_soa(
+  name_masks: slice<u64>,
+  name_bigrams: slice<u64>,
+  path_masks: slice<u64>,
+  path_bigrams: slice<u64>,
+  out_ids: mut slice<u32>,
+  q_mask: u64,
+  q_bigram: u64,
+) -> u64
+  requires name_bigrams.len >= name_masks.len
+  requires path_masks.len >= name_masks.len
+  requires path_bigrams.len >= name_masks.len
+  ensures ret <= out_ids.len
+{
+  slot scratch: [u32; SCRATCH_LEN];
+  lease out_n: u64 = 0;
+  lease scratch_n: u64 = 0;
+  for i in 0..name_masks.len {
+    lease nm: u64 = name_masks[i];
+    nm &= q_mask;
+    if nm == q_mask {
+      lease nb: u64 = name_bigrams[i];
+      nb &= q_bigram;
+      if nb == q_bigram {
+        if scratch_n < SCRATCH_LEN {
+          scratch[scratch_n] = u32(i);
+          scratch_n += 1;
+        }
+        if out_n < out_ids.len {
+          out_ids[out_n] = u32(i);
+          out_n += 1;
+        }
+      }
+    }
+  }
+  return out_n;
+}

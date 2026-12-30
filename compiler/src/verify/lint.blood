@@ -1,0 +1,726 @@
+namespace mallow.verify
+
+/// Advisory diagnostics are separate from the compiler's E0xxx errors.
+@derive(Copy, Eq, Show)
+pub enum LintSeverity { Warning, Error }
+
+pub struct LintFinding {
+    pub code: str
+    pub severity: LintSeverity
+    pub proc_name: str
+    pub span_line: u32
+    pub message: str
+    pub suggestion: str
+}
+
+pub struct LintReport {
+    pub findings: Vec<LintFinding> = []
+    pub warnings: u32 = 0
+    pub errors: u32 = 0
+}
+
+priv fn LintReport.add(mut r: LintReport, code: str, name: str, line: u32, message: str, suggestion: str,
+                       severity: LintSeverity = .Warning) {
+    if severity is .Warning { r.warnings += 1 } else { r.errors += 1 }
+    r.findings.push(LintFinding {
+        code: code.clone(), severity, proc_name: name.clone(), span_line: line,
+        message: message.clone(), suggestion: suggestion.clone()
+    })
+}
+
+/// Optional policy for lint drivers. This never changes compilation or verification.
+pub fn LintReport.failed(r: LintReport, deny_warnings: bool) -> bool {
+    r.errors > 0 || (deny_warnings && r.warnings > 0)
+}
+
+pub fn format_lint_report(filename: str, report: LintReport) -> str {
+    let out: str = ""
+    for f in report.findings {
+        let level = if f.severity is .Warning { "warning" } else { "error" }
+        out.push("$filename:${f.span_line}: $level[${f.code}] ${f.proc_name}: ${f.message}\n")
+        if !f.suggestion.is_empty() { out.push("  help: ${f.suggestion}\n") }
+    }
+    out
+}
+
+pub fn lint_source(src: str, strict: bool = false) -> LintReport {
+    let parsed = mallow.syntax.parse_source(src)
+    if !parsed.diags.is_empty() { return lint_errors(parsed.diags) }
+    lint_module(move parsed.module, strict)
+}
+
+priv fn lint_errors(diags: Vec<mallow.diag.Diag>) -> LintReport {
+    let r = LintReport {}
+    for d in diags { r.add(d.code, "frontend", d.line, d.message, d.help, .Error) }
+    r
+}
+
+/// Follow the frontend's target selection and expansion. Preserve
+/// compile-time laws too, since only behavioral laws survive lowering.
+pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintReport {
+    let target = if m.targets.is_empty() { mallow.syntax.TargetArch.X86_64 } else { m.targets[0].arch }
+    // Normalize the wait spelling for this analysis only. Let expansion
+    // discard inactive target arms and unused components before linting.
+    for st in mut m.stmts {
+        if st.kind is .Jsx { tag, attrs, children } {
+            if tag == "IoWait" {
+                st.kind = .Jsx { tag: "IoReclaim", attrs: attrs.clone(), children: children.clone() }
+            }
+        }
+    }
+    let ex = mallow.syntax.expand_module(move m, target)
+    if !ex.diags.is_empty() { return lint_errors(ex.diags) }
+    let lowered = mallow.ir.lower_module(ex.module, ex.env, target)
+    // Advisory callers can lint partially lowered contracts, including
+    // syntax that the verifier cannot yet freeze. The CLI requests strict mode.
+    if strict && !lowered.diags.is_empty() { return lint_errors(lowered.diags) }
+    let ir = lowered.ir
+    let r = lint_ir(ir)
+    let pi: u64 = 0
+    for proc in ex.module.procs {
+        if proc.kind is .Inline { continue }
+        lint_matches(ex.module, ir.index, ir.procs[pi], proc.body, mut r)
+        pi += 1
+    }
+    let empty: Set<str> = Set.new()
+    let ignored: Set<str> = Set.new()
+    for law in ex.module.laws {
+        if !law.equiv && law.params.is_empty() && law.for_proc.is_none()
+            && inspect_equivalence(ex.module.exprs, law.expr, "", empty, mut ignored) {
+            r.add("W0602", law.name, law.span.line, "law compares a result with itself",
+                "Compare against an independent pure scalar reference procedure.")
+        }
+    }
+    r
+}
+
+pub fn lint_ir(ir: mallow.ir.IrModule) -> LintReport {
+    lint_ir_with_protocol(ir, .None, 0)
+}
+
+priv fn lint_with_coverage(ir: mallow.ir.IrModule, covered: Set<str>) -> LintReport {
+    let r = LintReport {}
+    lint_laws(ir, mut r)
+    lint_protocol(ir, covered, mut r)
+    for pr in ir.procs {
+        let defs = build_def_op_map(pr)
+        lint_contracts(ir.index, pr, mut r)
+        lint_signature(pr, mut r)
+        lint_dispatch(ir.index, pr, defs, mut r)
+        lint_stored_tags(ir.index, pr, mut r)
+        lint_guards(ir.index, pr, defs, mut r)
+    }
+    r
+}
+
+priv fn lint_line(pr: mallow.ir.IrProc, oi: u64) -> u32 {
+    if oi < pr.op_spans.len() { pr.op_spans[oi].line } else { pr.span.line }
+}
+
+// W0607. Use strongly connected components to find exactly the
+// blocks on cycles, including nested loops but excluding exit arms.
+// A singleton is a loop only if it has a back-edge to itself.
+priv fn lint_postorder(u: u64, succ: Vec<Vec<u64>>, mut seen: Vec<bool>, mut order: Vec<u64>) {
+    seen[u] = true
+    for v in succ[u] {
+        if !seen[v] { lint_postorder(v, succ, mut seen, mut order) }
+    }
+    order.push(u)
+}
+
+priv fn cyclic_blocks(pr: mallow.ir.IrProc) -> Vec<bool> {
+    let n = pr.blocks.len()
+    let cyclic = Vec.filled(n, false)
+    if n == 0 { return cyclic }
+    let succ: Vec<Vec<u64>> = Vec.filled(n, [])
+    let pred: Vec<Vec<u64>> = Vec.filled(n, [])
+    for e in pr.edges {
+        succ[e.from.idx.to_u64()].push(e.to.idx.to_u64())
+        pred[e.to.idx.to_u64()].push(e.from.idx.to_u64())
+    }
+    let seen = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    lint_postorder(0, succ, mut seen, mut order)
+    let component: Vec<u64> = []
+    while !order.is_empty() {
+        let root = order.pop() ?? break
+        if !seen[root] { continue }
+        seen[root] = false
+        component.clear()
+        component.push(root)
+        let i: u64 = 0
+        while i < component.len() {
+            for v in pred[component[i]] {
+                if seen[v] {
+                    seen[v] = false
+                    component.push(v)
+                }
+            }
+            i += 1
+        }
+        if component.len() > 1 || succ[root].contains(root) {
+            for v in component { cyclic[v] = true }
+        }
+    }
+    cyclic
+}
+
+priv fn lint_guards(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc,
+                    defs: Map<u32, u64>, mut report: LintReport) {
+    let cyclic = cyclic_blocks(pr)
+    if !cyclic.contains(true) { return }
+    let summaries: Map<str, CalleeSummary> = Map.new()
+    let facts = infer_proc_invs(idx, pr, summaries, VerifyConfig.default())
+    if !facts.diags.is_empty() { return }
+    // Inference produces candidates. Only use them after the same
+    // independent edge and entry checks used by the soundness verifier.
+    let checked = check_proc_with_invs(idx, pr, facts.invs, facts.pdom, summaries, 0, 0)
+    if !checked.diags.is_empty() { return }
+    let total: u32 = 0
+    let elided: u32 = 0
+    let ignored: Vec<mallow.diag.Diag> = []
+    for e in pr.edges {
+        let .CondTrue(cv) = e.kind else { continue }
+        let bi = e.from.idx.to_u64()
+        if !cyclic[bi] { continue }
+        let .Some(entry) = facts.invs[bi] else { continue }
+        let .Some(oi) = defs.get_cloned(cv.idx) else { continue }
+        let block = pr.blocks[bi]
+        let st = entry.clone()
+        // Replay only this block. Applying either outgoing edge would
+        // assume the very condition we're trying to prove.
+        let start = block.op_start.to_u64()
+        for j in start..start + block.op_len.to_u64() {
+            step_op(mut st, idx, pr, defs, pr.ops[j], pr.span, summaries, false, mut total, mut elided, mut ignored)
+        }
+        if st.dbm.is_bottom { continue }
+        if implied_condition(pr, st, defs, cv.idx) is .Some(b) {
+            report.add("W0607", pr.name, lint_line(pr, oi), "loop guard is always $b under the inferred bounds",
+                "Keep the taken path and remove the redundant branch for a branchless loop, then re-run verification.")
+        }
+    }
+}
+
+// W0601. The contract freezer spells the return atom "ret"; laws and
+// some source contracts use "result". Both denote the same lint subject.
+priv fn return_atom(a: mallow.ir.PredAtom) -> bool {
+    if a is .Param(name) { return name == "result" }
+    a is .Ret
+}
+
+priv fn vacuous_pred(pred: mallow.ir.IrPred, ty: mallow.ir.IrType) -> bool {
+    if pred.lhs == pred.rhs && (pred.op is .Eq | .Le | .Ge) { return !ty.is_float() }
+    let .Prim(pt) = ty else { return false }
+    if !(pt is .U8 | .U16 | .U32 | .U64) { return false }
+    let reverse = return_atom(pred.rhs)
+    if !reverse && !return_atom(pred.lhs) { return false }
+    let .Const(k) = if reverse { pred.lhs } else { pred.rhs } else { return false }
+    if k == 0 && pred.op == (if reverse { mallow.syntax.BinOp.Le } else { mallow.syntax.BinOp.Ge }) {
+        return true
+    }
+    let max: i64 = match pt {
+        .U8 => 255
+        .U16 => 65535
+        .U32 => 4294967295
+        _ => return false
+    }
+    k >= max && pred.op == (if reverse { mallow.syntax.BinOp.Ge } else { mallow.syntax.BinOp.Le })
+}
+
+priv fn independent_scalar(name: str) -> bool {
+    for part in name.split("_") {
+        if part == "hash" || part == "hash32" || part == "hash64" || part == "checksum"
+            || part == "crc" || part == "crc32" || part == "digest" || part == "sum"
+            || part == "fingerprint" || part == "equals" || part == "eq" { return true }
+    }
+    name.starts_with("is_") || name.starts_with("has_")
+}
+
+priv fn span_contract(pr: mallow.ir.IrProc, off: str, len: str) -> bool {
+    for p in pr.abi_params {
+        if !p.ty.is_fat_handle() { continue }
+        let off_bound = false
+        let len_bound = false
+        for clause in pr.ensures_clauses {
+            for atom in clause.split("&&") {
+                let words = atom.replace("(", " ").replace(")", " ").split(" ")
+                if !words.contains("${p.name}.len") { continue }
+                if !words.contains("<") && !words.contains("<=") && !words.contains(">") && !words.contains(">=")
+                    && !words.contains("==") { continue }
+                if words.contains(off) { off_bound = true }
+                if words.contains(len) { len_bound = true }
+            }
+        }
+        if off_bound && len_bound { return true }
+    }
+    false
+}
+
+priv fn lint_contracts(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut r: LintReport) {
+    let line = pr.span.line
+    let contradiction = false
+    for clause in pr.requires_clauses {
+        for atom in clause.split("&&") {
+            if atom.replace("(", "").replace(")", "").trim() == "false" { contradiction = true }
+        }
+    }
+    if contradiction || (!pr.requires_preds.is_empty() && build_entry_inv(idx, pr).dbm.is_bottom) {
+        r.add("W0601", pr.name, line, "contradictory requires make the procedure unreachable",
+            "Correct the requires bounds so at least one input satisfies them.", .Error)
+    }
+    let vacuous: str = ""
+    for clause in pr.ensures_clauses {
+        // Retain diagnostics even when the contract freezer rejects
+        // the law-style "result" spelling and drops its structured atom.
+        let text = clause.replace("(", "").replace(")", "")
+        if text == "true" || text == "result == result" { vacuous = clause.clone() }
+        if pr.ret_ty is .Prim(.U8 | .U16 | .U32 | .U64) {
+            if text == "result >= 0" || text == "0 <= result"
+                || ((pr.ret_ty is .Prim(.U8)) && text == "result <= 255")
+                || ((pr.ret_ty is .Prim(.U16)) && text == "result <= 65535") {
+                vacuous = clause.clone()
+            }
+        }
+    }
+    for pred in pr.ensures_preds {
+        if vacuous_pred(pred, pr.ret_ty) { vacuous = pred.text.clone() }
+    }
+    if !vacuous.is_empty() {
+        r.add("W0601", pr.name, line, "vacuous ensures $vacuous",
+            "Replace the tautology with an ensures clause relating the output to the inputs.", .Error)
+    }
+    if !pr.is_export { return }
+    let input: str = ""
+    for p in pr.abi_params {
+        if p.ty is .Slice { .. } | .Pool { .. } {
+            input = p.name.clone()
+            if p.ty is .Slice { .. } { break }
+        }
+    }
+    if !input.is_empty() && pr.ensures_clauses.is_empty() && (pr.ret_ty is .Prim(.U32 | .U64 | .I64))
+        && !independent_scalar(pr.name) {
+        r.add("W0601", pr.name, line, "bare ${pr.ret_ty.display()} result has no boundary contract",
+            "Bound the result against the relevant input (e.g. ensures ret <= $input.len for a count), or return a distinct type or @repr enum.")
+    }
+    for p in pr.abi_params {
+        let .Ptr { target_name, is_mut: true, .. } = p.ty else { continue }
+        let .Some(li) = idx.layout_by_name.get_cloned(target_name) else { continue }
+        let layout = idx.layouts[li]
+        let missing: Vec<str> = []
+        for f in layout.fields {
+            if !f.name.ends_with("_off") { continue }
+            let prefix = f.name[0..f.name.len() - 4]
+            let len = "${prefix}_len"
+            for g in layout.fields {
+                if g.name == len && !span_contract(pr, "${p.name}.${f.name}", "${p.name}.$len") {
+                    missing.push("${p.name}.${f.name} + ${p.name}.$len")
+                }
+            }
+        }
+        if !missing.is_empty() {
+            r.add("W0601", pr.name, line, "unbounded output spans in $target_name: ${std.text.join(missing, ", ")}",
+                "Add ensures bounding each output offset and length by its input length, including overflow checks.")
+        }
+    }
+}
+
+// W0603A and W0606. Integer and floating-point arguments use separate
+// register files. A slice or pool consumes two consecutive integer slots.
+priv fn lint_bare_integer(ty: mallow.ir.IrType) -> bool {
+    ty is .Prim(.U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64)
+}
+
+priv fn lint_signature(pr: mallow.ir.IrProc, mut r: LintReport) {
+    if !pr.is_export { return }
+    let slots: u64 = 0
+    let split: str = ""
+    let run: u64 = 0
+    for i in 0..pr.abi_params.len() {
+        let p = pr.abi_params[i]
+        if p.ty.is_fat_handle() {
+            if slots == 5 { split = ", splitting ${p.name} across r9 and the stack" }
+            slots += 2
+        } else if !p.ty.is_float() {
+            slots += 1
+        }
+        if !lint_bare_integer(p.ty) { run = 0; continue }
+        if i == 0 || p.ty != pr.abi_params[i - 1].ty { run = 0 }
+        run += 1
+        if run == 3 {
+            r.add("W0603", pr.name, pr.span.line,
+                "adjacent ${p.ty.display()} parameters starting at ${pr.abi_params[i - 2].name} can be swapped",
+                "Use distinct types or group the arguments in a layout with named fields.")
+        }
+    }
+    if slots > 6 {
+        r.add("W0606", pr.name, pr.span.line, "$slots integer ABI slots exceed six SysV64 registers$split",
+            "Use mallow bindgen --c or bindgen --blood with link-time __mw_abi_* fingerprints.")
+    }
+}
+
+// W0603B / W0604. Keep the SSA identity of each subject. A field
+// load has a fresh value on every read, so identify it by its address.
+priv fn subject_id(pr: mallow.ir.IrProc, defs: Map<u32, u64>, v: u32) -> str {
+    if defs.get_cloned(v) is .Some(oi) {
+        if pr.ops[oi] is .LoadLayoutField { base, field, .. } { return "${base.idx}.$field" }
+        if pr.ops[oi] is .LoadPoolField { pool, index, field, .. } { return "${pool.idx}[${index.idx}].$field" }
+        if pr.ops[oi] is .LoadGlobalField { gid, index, field, .. } { return "g$gid[${index.idx}].$field" }
+        if pr.ops[oi] is .SlotLoad { slot, .. } { return "slot${slot.idx}" }
+    }
+    "v$v"
+}
+
+priv struct Dispatch {
+    id: str
+    subject: str
+    enum_name: str
+    line: u32
+    next_block: u32
+    tags: Vec<str> = []
+}
+
+priv fn mark_branch(pr: mallow.ir.IrProc, defs: Map<u32, u64>, cv: u32, mut used: Set<u32>) {
+    if !used.insert(cv) { return }
+    let .Some(oi) = defs.get_cloned(cv) else { return }
+    if pr.ops[oi] is .BinOp { op: .Or | .And, lhs, rhs, .. } {
+        mark_branch(pr, defs, lhs.idx, mut used)
+        mark_branch(pr, defs, rhs.idx, mut used)
+    } else if pr.ops[oi] is .UnOp { op: .Not, operand: src, .. } | .Copy { src, .. } {
+        mark_branch(pr, defs, src.idx, mut used)
+    }
+}
+
+// Lowering turns the final arm into an unconditional jump. Only the
+// expanded AST distinguishes an explicit final variant from a wildcard.
+priv fn lint_matches(m: mallow.syntax.Module, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc,
+                     body: Vec<mallow.syntax.StmtId>, mut r: LintReport) {
+    for id in body {
+        let st = m.stmts[id.idx.to_u64()]
+        match st.kind {
+            .If { then_body, else_body, .. } => {
+                lint_matches(m, idx, pr, then_body, mut r)
+                lint_matches(m, idx, pr, else_body, mut r)
+            }
+            .Loop { body: nested } | .For { body: nested, .. } | .While { body: nested, .. }
+            | .InlineScope { body: nested, .. } | .Jsx { children: nested, .. } =>
+                lint_matches(m, idx, pr, nested, mut r)
+            .MatchEnum { subject, arms } => {
+                let tags: Vec<str> = []
+                for arm in arms {
+                    for pat in arm.patterns { tags.push(pat.clone()) }
+                    lint_matches(m, idx, pr, arm.body, mut r)
+                }
+                let expr = subject
+                while m.exprs[expr.idx.to_u64()].kind is .Paren(inner) { expr = inner }
+                let label = match m.exprs[expr.idx.to_u64()].kind {
+                    .Ident(name) | .Field { field: name, .. } | .Call { callee: name, .. } => name.clone()
+                    _ => "match"
+                }
+                let enum_name: str = ""
+                if !tags.is_empty() {
+                    enum_name = tags[0].split(".")[0].clone()
+                } else {
+                    // A lone wildcard has no pattern from which to read the type.
+                    for v in pr.vals {
+                        if v.name == label && v.ty is .Enum { name, .. } { enum_name = name.clone(); break }
+                    }
+                    if m.exprs[expr.idx.to_u64()].kind is .Call { callee, .. }
+                        && idx.proc_by_name.get_cloned(callee) is .Some(pi)
+                        && idx.procs[pi].ret_ty is .Enum { name, .. } { enum_name = name.clone() }
+                }
+                lint_enum_coverage(idx, pr.name, enum_name, label, tags, st.span.line, mut r)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn lint_enum_coverage(idx: mallow.ir.ModuleIndex, proc_name: str, enum_name: str, subject: str,
+                           tags: Vec<str>, line: u32, mut r: LintReport) {
+    let .Some(ei) = idx.enum_by_name.get_cloned(enum_name) else { return }
+    let en = idx.enums[ei]
+    if en.variants.len() > 16 { return }
+    let missing: Vec<str> = []
+    for variant in en.variants.keys_view() {
+        if !tags.contains("${en.name}.$variant") { missing.push(variant.clone()) }
+    }
+    if !missing.is_empty() {
+        r.add("W0604", proc_name, line,
+            "${en.name} dispatch on $subject misses ${std.text.join(missing, ", ")}",
+            "Handle every variant explicitly instead of relying on a catch-all.")
+    }
+}
+
+priv fn lint_dispatch(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, defs: Map<u32, u64>, mut r: LintReport) {
+    let branches: Set<u32> = Set.new()
+    let fallthrough: Map<u32, u32> = Map.new()
+    for e in pr.edges {
+        if e.kind is .CondFalse(cv) {
+            if pr.blocks[e.to.idx.to_u64()].label == "match_next" { continue }
+            mark_branch(pr, defs, cv.idx, mut branches)
+            fallthrough.insert(e.from.idx, e.to.idx)
+        }
+    }
+    let groups: Vec<Dispatch> = []
+    for block in pr.blocks {
+        let bi = block.id.idx
+        let next = fallthrough.get_cloned(bi) ?? bi
+        let start = block.op_start.to_u64()
+        for oi in start..start + block.op_len.to_u64() {
+            let .BinOp { op, lhs, rhs, dst } = pr.ops[oi] else { continue }
+            if !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) { continue }
+            for pair in [(lhs.idx, rhs.idx), (rhs.idx, lhs.idx)] {
+                let .Some(ci) = defs.get_cloned(pair.1) else { continue }
+                if !(pr.ops[ci] is .Const { .. }) { continue }
+                let tag = pr.vals[pair.1.to_u64()].name
+                let subject = pr.vals[pair.0.to_u64()]
+                let enum_name: str = ""
+                if subject.ty is .Enum { name, .. } {
+                    if !(op is .Eq | .Ne) || !branches.contains(dst.idx)
+                        || !tag.starts_with("$name.") || !idx.enum_values.contains(tag) { continue }
+                    enum_name = name.clone()
+                } else if !lint_bare_integer(subject.ty) || !idx.consts.contains(tag) { continue }
+                let id = subject_id(pr, defs, pair.0)
+                let gi = groups.len()
+                for i in 0..groups.len() {
+                    if groups[i].id == id && (enum_name.is_empty() || groups[i].next_block == bi || groups[i].next_block == next) {
+                        gi = i
+                        break
+                    }
+                }
+                if gi == groups.len() {
+                    groups.push(Dispatch { id, subject: subject.name.clone(), enum_name, line: lint_line(pr, oi), next_block: next })
+                }
+                groups[gi].next_block = next
+                if !groups[gi].tags.contains(tag) { groups[gi].tags.push(tag.clone()) }
+            }
+        }
+    }
+    for group in groups {
+        if group.enum_name.is_empty() {
+            // A run of named byte lengths is common in parsers and
+            // capacity checks. Those measurements are not a tag domain.
+            let lengths = for tag in group.tags {
+                if !tag.starts_with("LEN_") { break false }
+            } else { true }
+            if group.tags.len() >= 3 && !lengths {
+                r.add("W0603", pr.name, group.line,
+                    "${group.subject} is compared with ${std.text.join(group.tags, ", ")}",
+                    "Use a @repr(uN) enum and an exhaustive match for this dispatch.")
+            }
+            continue
+        }
+        lint_enum_coverage(idx, pr.name, group.enum_name, group.subject, group.tags, group.line, mut r)
+    }
+}
+
+// A tag can also flow straight through an API into storage, without
+// local dispatch. Require an actual same-named field store and a family
+// of at least four consecutive zero-based constants before reporting.
+priv fn lint_stored_tags(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut r: LintReport) {
+    if !pr.is_export || idx.consts.len() < 4 { return }
+    for p in pr.abi_params {
+        if !lint_bare_integer(p.ty) { continue }
+        let stored = false
+        for op in pr.ops {
+            if op is .StorePoolField { field, val, .. } | .StoreLayoutField { field, val, .. } {
+                if field == p.name && val == p.val { stored = true }
+            }
+        }
+        if !stored { continue }
+        let suffix = "_${std.text.ascii_upper_str(p.name)}_"
+        for name in idx.consts.keys_view() {
+            if idx.consts.get_cloned(name) != .Some(0) { continue }
+            let pos = name.find(suffix) ?? name.len()
+            if pos == name.len() { continue }
+            let prefix = name[0..pos + suffix.len()]
+            let values: Set<i64> = Set.new()
+            for key in idx.consts.keys_view() {
+                if key.starts_with(prefix) { let _ = values.insert(idx.consts.get_cloned(key) ?? -1) }
+            }
+            if values.contains(1) && values.contains(2) && values.contains(3) {
+                r.add("W0603", pr.name, pr.span.line, "raw ${p.name} stores a ${prefix}* tag",
+                    "Use a @repr(${p.ty.display()}) enum for the parameter and field with exhaustive match at dispatch.")
+                break
+            }
+        }
+    }
+}
+
+// W0602. A scalar wrapper around a kernel is not an independent reference.
+// Check callees first and exclude side effects observable by the caller.
+priv fn lint_kernel(pr: mallow.ir.IrProc) -> bool {
+    if pr.shared_bytes > 0 { return true }
+    for v in pr.vals {
+        if v.ty is .Prim(.V128 | .V256 | .V512 | .F32x4 | .U32x4) { return true }
+    }
+    for op in pr.ops {
+        if op is .InlineAsm { .. } | .VecLoad4 { .. } | .VecStore4 { .. }
+            | .SimdLoad { .. } | .SimdStore { .. } | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. }
+            | .SimdPure { .. } | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier { return true }
+    }
+    false
+}
+
+priv fn lint_scalar_reference(pr: mallow.ir.IrProc, scalar: Set<str>) -> bool {
+    if !(pr.kind is .Safe) || pr.has_unsafe_block || lint_kernel(pr) { return false }
+    for op in pr.ops {
+        if op is .Call { callee, .. } {
+            if !scalar.contains(callee) && !is_math_intrinsic(callee) { return false }
+        }
+        if op is .CheckAssert { is_static: false, .. }
+            | .StoreSlice { .. } | .StorePoolField { .. } | .StoreLayoutField { .. }
+            | .StoreLayoutArr { .. } | .StoreGlobal { .. } | .StoreGlobalField { .. }
+            | .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait { return false }
+    }
+    true
+}
+
+// Compare the structure of call arguments, ignoring parentheses and
+// spans. In particular f(x) == f(y) need not be a tautology.
+priv fn law_key(xs: Vec<mallow.syntax.Expr>, id: mallow.syntax.ExprId) -> str {
+    match xs[id.idx.to_u64()].kind {
+        .Ident(name) => name.clone()
+        .IntLit { value, .. } => "$value"
+        .BoolLit(b) => "$b"
+        .FloatLit(s) => s.clone()
+        .Paren(inner) => law_key(xs, inner)
+        .Binary { op, lhs, rhs } => "(${law_key(xs, lhs)}${op.symbol()}${law_key(xs, rhs)})"
+        .Unary { op, operand } => "${op.symbol()}${law_key(xs, operand)}"
+        .Field { base, field } => "${law_key(xs, base)}.$field"
+        .Index { base, index } => "${law_key(xs, base)}[${law_key(xs, index)}]"
+        .Call { callee, args } => {
+            let parts: Vec<str> = []
+            for arg in args { parts.push(law_key(xs, arg)) }
+            "$callee(${std.text.join(parts, ",")})"
+        }
+        .NamedCall { callee, args } => {
+            let parts: Vec<str> = []
+            for arg in args { parts.push("${arg.name}:${law_key(xs, arg.value)}") }
+            "$callee(${std.text.join(parts, ",")})"
+        }
+        _ => "#${id.idx}"
+    }
+}
+
+priv fn law_subject(xs: Vec<mallow.syntax.Expr>, id: mallow.syntax.ExprId, target: str) -> str {
+    match xs[id.idx.to_u64()].kind {
+        .Paren(inner) => law_subject(xs, inner, target)
+        .Call { callee, .. } | .NamedCall { callee, .. } => callee.clone()
+        .Ident(name) if name == "result" || name == "ret" => target.clone()
+        _ => ""
+    }
+}
+
+priv fn inspect_equivalence(xs: Vec<mallow.syntax.Expr>, id: mallow.syntax.ExprId, target: str,
+                            scalar: Set<str>, mut covered: Set<str>) -> bool {
+    match xs[id.idx.to_u64()].kind {
+        .Paren(inner) => inspect_equivalence(xs, inner, target, scalar, mut covered)
+        .Binary { op: .And | .Or, lhs, rhs } => {
+            let left = inspect_equivalence(xs, lhs, target, scalar, mut covered)
+            let right = inspect_equivalence(xs, rhs, target, scalar, mut covered)
+            left || right
+        }
+        .Binary { op: .Eq, lhs, rhs } => {
+            let a = law_subject(xs, lhs, target)
+            let b = law_subject(xs, rhs, target)
+            if a.is_empty() || b.is_empty() { return false }
+            if a == b { return law_key(xs, lhs) == law_key(xs, rhs) }
+            if scalar.contains(b) { let _ = covered.insert(a.clone()) }
+            if scalar.contains(a) { let _ = covered.insert(b.clone()) }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn lint_laws(ir: mallow.ir.IrModule, mut r: LintReport) {
+    let scalar: Set<str> = Set.new()
+    for pi in analyze_callgraph(ir, 0).order {
+        let pr = ir.procs[pi]
+        if lint_scalar_reference(pr, scalar) { let _ = scalar.insert(pr.name.clone()) }
+    }
+    let covered: Set<str> = Set.new()
+    for law in ir.index.equiv_laws {
+        if law.fast_proc == law.ref_proc {
+            r.add("W0602", law.law_name, law.span.line, "law compares a result with itself",
+                "Compare against an independent pure scalar reference procedure.")
+        } else if scalar.contains(law.ref_proc) {
+            let _ = covered.insert(law.fast_proc.clone())
+        }
+    }
+    for law in ir.laws {
+        let target = law.for_proc.clone() ?? ""
+        if inspect_equivalence(law.exprs, law.expr, target, scalar, mut covered) {
+            r.add("W0602", law.name, law.span.line, "law compares a result with itself",
+                "Compare against an independent pure scalar reference procedure.")
+        }
+    }
+    for pr in ir.procs {
+        if (pr.is_export || (pr.kind is .Gpu)) && lint_kernel(pr) && !covered.contains(pr.name) {
+            r.add("W0602", pr.name, pr.span.line, "kernel lacks a scalar equivalence law",
+                "Add a law comparing ${pr.name} with a pure scalar reference on the same inputs.")
+        }
+    }
+}
+
+// Associate each verified witness by layout or async procedure name.
+pub fn lint_ir_with_protocol(ir: mallow.ir.IrModule, spec: Option<ProtocolSpec>, max_states: u64) -> LintReport {
+    let covered: Set<str> = Set.new()
+    if spec is .Some(s) && !s.transitions.is_empty() && (!s.invariants.is_empty() || !s.liveness.is_empty())
+        && check_protocol(s, max_states).ok {
+        let _ = covered.insert(s.name.clone())
+    }
+    for decl in ir.index.protocols {
+        if protocol_spec(decl) is .Ok(s) && check_protocol(s, 100_000).ok {
+            let _ = covered.insert(s.name.clone())
+        }
+    }
+    lint_with_coverage(ir, covered)
+}
+
+priv fn lint_protocol(ir: mallow.ir.IrModule, covered: Set<str>, mut r: LintReport) {
+    for layout in ir.index.layouts {
+        if layout.is_imported || covered.contains(layout.name) { continue }
+        let head = false
+        let tail = false
+        let state = false
+        for f in layout.fields {
+            if f.name == "head" { head = true }
+            if f.name == "tail" { tail = true }
+            if f.name == "occupied" || f.name == "in_flight" || f.name == "fence" { state = true }
+        }
+        if state || (head && tail) {
+            r.add("W0605", layout.name, layout.span.line, "lifecycle state has no protocol witness",
+                "Check a protocol for ${layout.name} with lint_ir_with_protocol, including slot reuse and progress.")
+            return
+        }
+    }
+    for pr in ir.procs {
+        if covered.contains(pr.name) { continue }
+        for oi in 0..pr.ops.len() {
+            if pr.ops[oi] is .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait {
+                r.add("W0605", pr.name, lint_line(pr, oi), "async operations have no protocol witness",
+                    "Verify the submit/wait protocol for ${pr.name} with lint_ir_with_protocol.")
+                return
+            }
+        }
+    }
+}
+
+/// Standalone driver: blood run mallow.verify.main -- [--deny-warnings] file.mlw
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let deny = !args.is_empty() && args[0] == "--deny-warnings"
+        if args.len() != (if deny { 2u64 } else { 1u64 }) {
+            std.sys.Stdio.eprintln("usage: lint [--deny-warnings] file.mlw")
+            return 2
+        }
+        let filename = args[args.len() - 1]
+        let src = std.sys.Fs.read_text(filename)?
+        let r = lint_source(src)
+        std.sys.Stdio.write_out(format_lint_report(filename, r))?
+        if r.failed(deny) { 1 } else { 0 }
+    }
+}

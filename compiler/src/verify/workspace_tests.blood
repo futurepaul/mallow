@@ -1,0 +1,438 @@
+namespace mallow.verify
+
+priv fn ws_has_code(diags: Vec<mallow.diag.Diag>, code: str) -> bool {
+    for d in diags {
+        if d.code == code { return true }
+    }
+    false
+}
+
+test "multi-file import resolves shared layouts, enums, consts, components, inline procs, and export proc calls" {
+    let types_src = "target x86_64;\nconst SCALE = 4;\nenum Tag: u8 { Zero = 0, One = 1 }\nlayout Pair { a: u64, b: u64 }\ncomponent Bump(v) {\n  v += SCALE;\n}\ninline proc add_pair(x: u64, y: u64) -> u64 {\n  return x + y;\n}\n"
+    let lib_src = "target x86_64;\nimport \"types.mlw\";\nproc secret_helper(v: u64) -> u64 {\n  return v + 1;\n}\nexport proc compute_pair(p: ptr<Pair>) -> u64 {\n  lease acc: u64 = add_pair(p.a, p.b);\n  <Bump v={acc} />\n  return secret_helper(acc);\n}\n"
+    let main_src = "target x86_64;\nimport \"types.mlw\";\nimport \"lib.mlw\";\nexport proc entry_fn(p: ptr<Pair>) -> u64 {\n  return compute_pair(p);\n}\n"
+
+    let rep = check_workspace_sources(
+        [
+            WorkspaceSource { path: "pkg/types.mlw", src: types_src },
+            WorkspaceSource { path: "pkg/lib.mlw", src: lib_src },
+            WorkspaceSource { path: "pkg/main.mlw", src: main_src },
+        ],
+        .Some(.X86_64)
+    )
+    assert rep.diags.is_empty()
+    assert rep.modules.len() == 3
+    assert rep.total_procs == 3
+}
+
+test "Round 7 P0-1 ws_stack: private helper isolation is order-independent (exact 4024B in both (a,b) and (b,a))" {
+    let mod_big = "target x86_64;\nproc helper(x: u64) -> u64 {\n  slot buf: [u64; 500];\n  buf[0] = x;\n  return buf[0];\n}\nexport proc big(x: u64) -> u64 {\n  slot pad: u64 = x;\n  return helper(pad);\n}\n"
+    let mod_small = "target x86_64;\nproc helper(x: u64) -> u64 {\n  return x;\n}\nexport proc small(x: u64) -> u64 {\n  return helper(x);\n}\n"
+
+    let rep_ab = check_workspace_sources(
+        [
+            WorkspaceSource { path: "ws/a.mlw", src: mod_big.clone() },
+            WorkspaceSource { path: "ws/b.mlw", src: mod_small.clone() },
+        ],
+        .Some(.X86_64)
+    )
+    assert rep_ab.diags.is_empty()
+    assert rep_ab.max_stack_bytes == 4024
+
+    let rep_ba = check_workspace_sources(
+        [
+            WorkspaceSource { path: "ws/a_small.mlw", src: mod_small },
+            WorkspaceSource { path: "ws/z_big.mlw", src: mod_big },
+        ],
+        .Some(.X86_64)
+    )
+    assert rep_ba.diags.is_empty()
+    assert rep_ba.max_stack_bytes == 4024
+}
+
+test "Round 7 P2: same-named private procs across modules do not trigger phantom E0356 cycle" {
+    let mod_a = "target x86_64;\nextern proc bmain(x: u64) -> u64;\nproc h(x: u64) -> u64 {\n  return bmain(x);\n}\nexport proc amain(x: u64) -> u64 {\n  return h(x);\n}\n"
+    let mod_b = "target x86_64;\nproc h(x: u64) -> u64 {\n  return x;\n}\nexport proc bmain(x: u64) -> u64 {\n  return h(x);\n}\n"
+    let rep = check_workspace_sources(
+        [
+            WorkspaceSource { path: "ws/a.mlw", src: mod_a },
+            WorkspaceSource { path: "ws/b.mlw", src: mod_b },
+        ],
+        .Some(.X86_64)
+    )
+    assert rep.diags.is_empty()
+    // Call chain: amain -> a::h -> bmain -> b::h (3 x86-64 calls * 8B return addr = 24B)
+    assert rep.max_stack_bytes == 24
+}
+
+test "workspace rejects duplicate export proc (E0510), ABI drift (E0511), and cross-module cycle (E0356)" {
+    // 1. Duplicate export proc (E0510)
+    let dup = check_workspace_sources(
+        [
+            WorkspaceSource { path: "d/a.mlw", src: "target x86_64;\nexport proc collide(x: u64) -> u64 { return x; }\n" },
+            WorkspaceSource { path: "d/b.mlw", src: "target x86_64;\nexport proc collide(x: u64) -> u64 { return x + 1; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(dup.diags, "E0510")
+
+    // 2. Cross-module ABI contract drift (E0511)
+    let drift = check_workspace_sources(
+        [
+            WorkspaceSource { path: "c/a.mlw", src: "target x86_64;\nextern proc target_fn(x: u32) -> u64;\nexport proc caller(x: u32) -> u64 { return target_fn(x); }\n" },
+            WorkspaceSource { path: "c/b.mlw", src: "target x86_64;\nexport proc target_fn(x: u64) -> u64 { return x; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(drift.diags, "E0511")
+
+    // 3. Cross-module mutual recursion cycle (E0356)
+    let cyc = check_workspace_sources(
+        [
+            WorkspaceSource { path: "r/a.mlw", src: "target x86_64;\nextern proc fb(x: u64) -> u64;\nexport proc fa(x: u64) -> u64 { return fb(x); }\n" },
+            WorkspaceSource { path: "r/b.mlw", src: "target x86_64;\nextern proc fa(x: u64) -> u64;\nexport proc fb(x: u64) -> u64 { return fa(x); }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(cyc.diags, "E0356")
+}
+
+test "workspace directory scan & --certify certifies x86_64, skips pure non-x86_64, and fails closed on mixed x86_64+ptx" {
+    provide { std.sys.Host, MwCert } {
+        let tmp_ok = std.r#test.TempDir.with_prefix("mw_ws_cert_ok_")?
+        let ok_dir = tmp_ok.path()
+        let cpu_path = std.path.join(ok_dir, "cpu_mod.mlw")
+        let gpu_path = std.path.join(ok_dir, "gpu_only.mlw")
+        let w1 = try std.sys.write_text(cpu_path, "target x86_64;\nexport proc add1(x: u64) -> u64 {\n  return x + 1;\n}\n")
+        let w2 = try std.sys.write_text(gpu_path, "target ptx;\ngpu proc k(a: mut buffer<f32>) workgroup(64) {\n  lease tid: u32 = local_id.x;\n  if u64(tid) < a.len {\n    a[tid] = 1.0;\n  }\n}\n")
+        let rep_ok = check_workspace_paths([ok_dir], WorkspaceOptions { target_override: .None, certify: .Some(.Shadow) })
+        std.r#test.TempDir.close_quiet(move tmp_ok)
+        assert w1.is_ok() && w2.is_ok()
+        assert rep_ok.diags.is_empty()
+        let saw_cert = false
+        let saw_skip = false
+        for msg in rep_ok.cert_messages {
+            if msg.contains("CERTIFIED OK") && msg.contains("cpu_mod.mlw") { saw_cert = true }
+            if msg.contains("CERTIFY SKIPPED (non-x86_64)") && msg.contains("gpu_only.mlw") { saw_skip = true }
+        }
+        assert saw_cert
+        assert saw_skip
+
+        // Mixed x86_64 + ptx module MUST fail closed under workspace `--certify`!
+        let tmp_mix = std.r#test.TempDir.with_prefix("mw_ws_cert_mix_")?
+        let mix_dir = tmp_mix.path()
+        let mix_path = std.path.join(mix_dir, "mixed.mlw")
+        let w3 = try std.sys.write_text(mix_path, "target x86_64, ptx;\ngpu proc k(a: mut buffer<f32>) workgroup(64) {\n}\nexport proc host_fn(x: u64) -> u64 { return x; }\n")
+        let rep_mix = check_workspace_paths([mix_dir], WorkspaceOptions { target_override: .None, certify: .Some(.Shadow) })
+        std.r#test.TempDir.close_quiet(move tmp_mix)
+        assert w3.is_ok()
+        assert ws_has_code(rep_mix.diags, "E0512")
+    }
+}
+
+test "Round 10 P0-15 wsA: cross-module ensures/requires contract drift (E0511) and [ExternProc] trust assumptions" {
+    // 1. Exact wsA reproducer: importer claims `ensures ret < 4` that exporter does NOT guarantee -> E0511
+    let wsa_a = "target x86_64;\nextern proc idx(x: u64) -> u64 ensures ret < 4;\nexport proc main_f(xs: slice<u64>, x: u64) -> u64 {\n  if xs.len >= 4 { return xs[idx(x)]; }\n  return 0;\n}\n"
+    let wsa_b = "target x86_64;\nexport proc idx(x: u64) -> u64 { return x; }\n"
+    let rep_wsa = check_workspace_sources(
+        [
+            WorkspaceSource { path: "wsA/a.mlw", src: wsa_a.clone() },
+            WorkspaceSource { path: "wsA/b.mlw", src: wsa_b },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(rep_wsa.diags, "E0511")
+
+    // 2. Importer claims stronger `ensures ret < 4` while exporter only proves `ensures ret < 8` -> E0511
+    let stronger = check_workspace_sources(
+        [
+            WorkspaceSource { path: "s/a.mlw", src: "target x86_64;\nextern proc idx(x: u64) -> u64 ensures ret < 4;\nexport proc g(x: u64) -> u64 { return idx(x); }\n" },
+            WorkspaceSource { path: "s/b.mlw", src: "target x86_64;\nexport proc idx(x: u64) -> u64 ensures ret < 8 { return x & 7; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(stronger.diags, "E0511")
+
+    // 3. Sound implication: exporter proves `ensures ret < 4` (and `ensures ret <= x`);
+    //    importer claims weaker `ret < 8`, equivalent `ret <= 3`, renamed param `ret <= y`, or omits `ensures` -> OK!
+    let weaker_ok = check_workspace_sources(
+        [
+            WorkspaceSource { path: "ok/a.mlw", src: "target x86_64;\nextern proc idx(y: u64) -> u64 ensures ret < 8 && ret <= 3 && ret <= y;\nexport proc g(x: u64) -> u64 { return idx(x); }\n" },
+            WorkspaceSource { path: "ok/b.mlw", src: "target x86_64;\nexport proc idx(x: u64) -> u64 ensures ret < 4 && ret <= x { return x & 3; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert weaker_ok.diags.is_empty()
+
+    let omitted_ok = check_workspace_sources(
+        [
+            WorkspaceSource { path: "om/a.mlw", src: "target x86_64;\nextern proc idx(x: u64) -> u64;\nexport proc g(x: u64) -> u64 { return idx(x); }\n" },
+            WorkspaceSource { path: "om/b.mlw", src: "target x86_64;\nexport proc idx(x: u64) -> u64 ensures ret < 4 { return x & 3; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert omitted_ok.diags.is_empty()
+
+    // 4. Parameter-swapped `ensures` and `requires` MUST be rejected (canonicalized by index, not name!)
+    let swapped_ens = check_workspace_sources(
+        [
+            WorkspaceSource { path: "sw/a.mlw", src: "target x86_64;\nextern proc pick(b: u64, a: u64) -> u64 ensures ret <= a;\nexport proc g(x: u64, y: u64) -> u64 { return pick(x, y); }\n" },
+            WorkspaceSource { path: "sw/b.mlw", src: "target x86_64;\nexport proc pick(a: u64, b: u64) -> u64 ensures ret <= a { return a; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(swapped_ens.diags, "E0511")
+
+    let swapped_req = check_workspace_sources(
+        [
+            WorkspaceSource { path: "swr/a.mlw", src: "target x86_64;\nextern proc need(b: u64, a: u64) -> u64 requires a < 4;\nexport proc g() -> u64 { return need(99, 1); }\n" },
+            WorkspaceSource { path: "swr/b.mlw", src: "target x86_64;\nexport proc need(a: u64, b: u64) -> u64 requires a < 4 { return a; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(swapped_req.diags, "E0511")
+
+    // 5. wsE: importer dropping exporter's `requires i < xs.len` -> E0511
+    let wse = check_workspace_sources(
+        [
+            WorkspaceSource { path: "wsE/a.mlw", src: "target x86_64;\nextern proc r(xs: slice<u64>, i: u64) -> u64;\nexport proc g(xs: slice<u64>, i: u64) -> u64 { return r(xs, i); }\n" },
+            WorkspaceSource { path: "wsE/b.mlw", src: "target x86_64;\nexport proc r(xs: slice<u64>, i: u64) -> u64 requires i < xs.len { return xs[i]; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(wse.diags, "E0511")
+
+    // 6. Contradictory importer `requires` cannot vacuously prove unverified `ensures`
+    let vacuous = check_workspace_sources(
+        [
+            WorkspaceSource { path: "vac/a.mlw", src: "target x86_64;\nextern proc idx(x: u64) -> u64 requires x < 0 ensures ret < 4;\nexport proc g(x: u64) -> u64 { return x; }\n" },
+            WorkspaceSource { path: "vac/b.mlw", src: "target x86_64;\nexport proc idx(x: u64) -> u64 { return x; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(vacuous.diags, "E0511")
+
+    // 7. Single-file / unresolved `extern proc` records explicit `[ExternProc]` trust assumption (never empty!)
+    let solo_ext = check_workspace_sources(
+        [WorkspaceSource { path: "solo/a.mlw", src: wsa_a }],
+        .Some(.X86_64)
+    )
+    assert solo_ext.diags.is_empty()
+    let saw_ext_assump = false
+    for a in solo_ext.assumptions {
+        if a.contains("[ExternProc]") && a.contains("idx") && a.contains("ret < 4") {
+            saw_ext_assump = true
+        }
+    }
+    assert saw_ext_assump
+}
+
+test "Round 10 P1-7 wsF: cross-module enum discriminant/repr/variant drift and recursive slice layout drift (E0511)" {
+    // 1. Exact wsF reproducer: `enum M` discriminant swap `A=1, B=2` vs `A=2, B=1` -> E0511
+    let wsf = check_workspace_sources(
+        [
+            WorkspaceSource { path: "wsF/a.mlw", src: "target x86_64;\nenum M : u8 { A = 1, B = 2, }\nextern proc m(x: M) -> u64;\nexport proc g() -> u64 { return m(M.A); }\n" },
+            WorkspaceSource { path: "wsF/b.mlw", src: "target x86_64;\nenum M : u8 { A = 2, B = 1, }\nexport proc m(x: M) -> u64 { return u64(x); }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(wsf.diags, "E0511")
+
+    // 2. Enum backing width drift (`u8` vs `u32`) -> E0511
+    let enum_width = check_workspace_sources(
+        [
+            WorkspaceSource { path: "ew/a.mlw", src: "target x86_64;\nenum M : u8 { A = 0, B = 1, }\nexport proc fa() -> u64 { return u64(M.B); }\n" },
+            WorkspaceSource { path: "ew/b.mlw", src: "target x86_64;\nenum M : u32 { A = 0, B = 1, }\nexport proc fb() -> u64 { return u64(M.B); }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(enum_width.diags, "E0511")
+
+    // 3. Enum variant name drift (`B` vs `C`) -> E0511
+    let enum_name = check_workspace_sources(
+        [
+            WorkspaceSource { path: "en/a.mlw", src: "target x86_64;\nenum M : u8 { A = 0, B = 1, }\nexport proc fa() -> u64 { return u64(M.A); }\n" },
+            WorkspaceSource { path: "en/b.mlw", src: "target x86_64;\nenum M : u8 { A = 0, C = 1, }\nexport proc fb() -> u64 { return u64(M.A); }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(enum_name.diags, "E0511")
+
+    // 4. Same-size layout field-swap inside `mut slice<Q>` -> E0511 (recursive structural equality!)
+    let slice_layout_swap = check_workspace_sources(
+        [
+            WorkspaceSource { path: "sq/a.mlw", src: "target x86_64;\nlayout Q { a: u32, b: u32, }\nextern proc q(p: mut slice<Q>) -> u64;\nexport proc g(p: mut slice<Q>) -> u64 { return q(p); }\n" },
+            WorkspaceSource { path: "sq/b.mlw", src: "target x86_64;\nlayout Q { b: u32, a: u32, }\nexport proc q(p: mut slice<Q>) -> u64 { return p.len; }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ws_has_code(slice_layout_swap.diags, "E0511")
+
+    // 5. Identical enums across modules + wsC private proc isolation -> OK!
+    let ok_enum_wsc = check_workspace_sources(
+        [
+            WorkspaceSource { path: "ok/a.mlw", src: "target x86_64;\nenum M : u8 { A = 1, B = 5, }\nproc h(x: u64) -> u64 ensures ret < 4 { return x & 3; }\nexport proc fa(xs: slice<u64>, x: u64) -> u64 { if xs.len >= 4 { return xs[h(x)]; } return 0; }\n" },
+            WorkspaceSource { path: "ok/b.mlw", src: "target x86_64;\nenum M : u8 { A = 1, B = 5, }\nproc h(x: u64) -> u64 { return x; }\nexport proc fb(x: u64) -> u64 { return h(x) + u64(M.B); }\n" },
+        ],
+        .Some(.X86_64)
+    )
+    assert ok_enum_wsc.diags.is_empty()
+}
+
+test "workspace checks distinct parameter, result and nested field names across modules" {
+    let lib = """
+        target x86_64;
+        type Meters = distinct u32;
+        layout Size { width: Meters, }
+        export proc area(m: Meters) -> Meters { return m; }
+        export proc inspect(s: ptr<Size>) -> u64 { return 0; }
+        """
+    let app = """
+        target x86_64;
+        type Meters = distinct u32;
+        type Feet = distinct u32;
+        layout Size { width: Meters, }
+        extern proc area(m: Meters) -> Meters;
+        extern proc inspect(s: ptr<Size>) -> u64;
+        """
+    for change in [("Meters", "Meters"), ("m: Meters", "m: Feet"), ("m: Meters", "m: u32"),
+        ("-> Meters", "-> Feet"), ("-> Meters", "-> u32"), ("width: Meters", "width: Feet")] {
+        let rep = check_workspace_sources([
+            WorkspaceSource { path: "app.mlw", src: app.replace(change.0, change.1) },
+            WorkspaceSource { path: "lib.mlw", src: lib.clone() },
+        ], .Some(.X86_64))
+        if change.0 == change.1 { assert rep.diags.is_empty() }
+        else { assert ws_has_code(rep.diags, "E0511") }
+    }
+}
+
+test "Round 12 extern io submissions follow parameter positions and allow reclaim" {
+    let exporter = """
+        export io proc send(first: mut slice<u8>, second: mut slice<u8>) {
+          <IoSubmit buf={second} />
+        }
+        """
+    let importer = """
+        extern io proc send(second: mut slice<u8>, first: mut slice<u8>);
+        export io proc run(a: mut slice<u8>, b: mut slice<u8>) {
+          send(a, b);
+          if b.len > 0 { b[0] = 1; }
+        }
+        """
+    let safe = importer.replace("send(a, b);", "send(a, b); <IoReclaim buf={b} />")
+    let other = importer.replace("b.len", "a.len").replace("b[0]", "a[0]")
+    for (src, code) in [
+        (importer.clone(), "E0346"),
+        (importer.replace("extern io proc", "extern proc"), "E0511"),
+        (safe, ""),
+        (other, "")
+    ] {
+        let ws = check_workspace_sources([
+            WorkspaceSource { path: "a.mlw", src: src.clone() },
+            WorkspaceSource { path: "b.mlw", src: exporter.clone() }
+        ], .Some(.X86_64))
+        if code.is_empty() {
+            assert ws.diags.is_empty()
+        } else {
+            assert ws_has_code(ws.diags, code)
+        }
+    }
+}
+
+test "Round 12 imported io ownership propagates through local and cross-module wrappers" {
+    let leaf = """
+        export io proc submit(buf: mut slice<u8>) {
+          <IoSubmit buf={buf} />
+        }
+        """
+    let relay = """
+        import "leaf.mlw";
+        io proc forward(buf: mut slice<u8>) { submit(buf); }
+        export io proc relay(buf: mut slice<u8>) { forward(buf); }
+        """
+    let root = """
+        import "relay.mlw";
+        export io proc run(xs: mut slice<u8>) -> u8 {
+          relay(xs);
+          if xs.len > 0 { return xs[0]; }
+          return 0;
+        }
+        """
+    for reclaim in [false, true] {
+        let middle = if reclaim { relay.replace("forward(buf);", "forward(buf); <IoReclaim buf={buf} />") } else { relay.clone() }
+        let ws = check_workspace_sources([
+            WorkspaceSource { path: "io/root.mlw", src: root.clone() },
+            WorkspaceSource { path: "io/relay.mlw", src: middle },
+            WorkspaceSource { path: "io/leaf.mlw", src: leaf.clone() }
+        ], .Some(.X86_64))
+        if reclaim {
+            assert ws.diags.is_empty()
+            assert ws.modules[0].verify_report.procs[0].io_submitted_params.is_empty()
+        } else {
+            assert ws_has_code(ws.modules[0].verify_report.diags, "E0346")
+            assert ws.modules[0].verify_report.procs[0].io_submitted_params.contains(0)
+        }
+    }
+}
+
+test "Round 13 shared global submissions survive imports, reordered globals and reclaim" {
+    let leaf = """
+        global data:[u64;8];
+        export io proc start() { <IoSubmit buf={data} /> }
+        export proc peek()->u64 { return data[0]; }
+        export proc poke() { data[0] = 1; }
+        """
+    let relay = """
+        import "leaf.mlw";
+        io proc forward() { start(); }
+        export io proc send() { forward(); }
+        export proc read_data()->u64 { return peek(); }
+        export proc write_data() { poke(); }
+        """
+    for action in ["read_data();", "write_data();", "send();", "data[0] = 2;", "lease x:u64 = data[0];"] {
+        for reclaim in [true, false] {
+            let release = if reclaim { "<IoReclaim buf={data} />" } else { "" }
+            let root = """
+                import "relay.mlw";
+                global other:[u64;8];
+                export io proc run() { send(); other[0] = 1; $release $action }
+                """
+            let ws = check_workspace_sources([
+                WorkspaceSource { path: "root.mlw", src: root },
+                WorkspaceSource { path: "relay.mlw", src: relay.clone() },
+                WorkspaceSource { path: "leaf.mlw", src: leaf.clone() }
+            ], .None)
+            if reclaim { assert ws.diags.is_empty() }
+            else { assert ws_has_code(ws.modules[0].verify_report.diags, "E0346") }
+        }
+    }
+}
+
+test "Round 13 extern-only wrappers preserve hidden globals without conflating private names" {
+    let lib = """
+        global data:[u64;8];
+        export io proc start() { <IoSubmit buf={data} /> }
+        export proc poke() { data[0] = 1; }
+        """
+    let relay = """
+        extern io proc start();
+        extern proc poke();
+        export io proc submit() { start(); }
+        export proc write_data() { poke(); }
+        """
+    for action in ["write_data();", "submit();", "data[0] = 2;"] {
+        let root = """
+            global data:[u64;8];
+            extern io proc submit();
+            extern proc write_data();
+            export io proc run() { submit(); $action }
+            """
+        let ws = check_workspace_sources([
+            WorkspaceSource { path: "root.mlw", src: root },
+            WorkspaceSource { path: "relay.mlw", src: relay.clone() },
+            WorkspaceSource { path: "lib.mlw", src: lib.clone() }
+        ], .None)
+        if action == "data[0] = 2;" { assert ws.diags.is_empty() }
+        else { assert ws_has_code(ws.modules[0].verify_report.diags, "E0346") }
+    }
+}

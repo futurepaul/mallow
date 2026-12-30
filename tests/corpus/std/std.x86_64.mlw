@@ -1,0 +1,359 @@
+// std/std.x86_64.mlw — Mallow v2 Standard Hardware & Capability Component Library for x86-64
+//
+// Zero-overhead, hygienic, statically verified assembly templates.
+// Legacy `<Loop>`, `<ForRange>`, `<ForRangeFrom>`, `<ForChunks>`, `<RepeatDown>`,
+// `<ScanSlice>`, `<StackFrame>`, and `<Leave />` have been removed in favor of
+// native Mallow v2 `loop`, `while`, `for`, typed `slot`, and `return`.
+
+target x86_64;
+
+// ============================================================================
+// Raw C-String Scanners (for unsafe FFI / benchmark harnesses)
+// ============================================================================
+
+// Scans every non-NUL byte of `ptr` into `reg32(ch)` and increments `ptr` per step.
+component ScanCstr(ptr, ch) {
+  let top = fresh_label("cstr_top");
+  let step = fresh_label("cstr_step");
+  let end = fresh_label("cstr_end");
+top:
+  movzx reg32(ch), byte [ptr];
+  test reg32(ch), reg32(ch);
+  jz end;
+  <LoopScope cont={step} end={end}>
+    <Children />
+  </LoopScope>
+step:
+  inc ptr;
+  jmp top;
+end:
+}
+
+// Advances `end_reg` from `start` to the NUL terminator byte using scratch `tmp`.
+component FindCstrEnd(start, end_reg, tmp) {
+  let top = fresh_label("find_nul");
+  let done = fresh_label("found_nul");
+  mov end_reg, start;
+top:
+  movzx reg32(tmp), byte [end_reg];
+  test reg32(tmp), reg32(tmp);
+  jz done;
+  inc end_reg;
+  jmp top;
+done:
+}
+
+// Walks backward from `cursor` down to `start`, loading each byte into `reg32(ch)`.
+component ScanRev(start, cursor, ch) {
+  let top = fresh_label("rev_top");
+  let end = fresh_label("rev_end");
+top:
+  cmp cursor, start;
+  jbe end;
+  dec cursor;
+  movzx reg32(ch), byte [cursor];
+  <LoopScope cont={top} end={end}>
+    <Children />
+  </LoopScope>
+  jmp top;
+end:
+}
+
+// Bounded NUL-terminated string scanner: scans at most `max` bytes.
+component ScanCstrBounded(ptr, max, ch, rem) {
+  let top = fresh_label("scb_top");
+  let step = fresh_label("scb_step");
+  let end = fresh_label("scb_end");
+  mov rem, max;
+top:
+  test rem, rem;
+  jz end;
+  movzx ch, byte [ptr];
+  test ch, ch;
+  jz end;
+  <LoopScope cont={step} end={end}>
+    <Children />
+  </LoopScope>
+step:
+  inc ptr;
+  dec rem;
+  jmp top;
+end:
+}
+
+// ============================================================================
+// Branchless, Bit-Scan, Endian & Modular Arithmetic Primitives
+// ============================================================================
+
+// Fast unaligned big-endian u32 load (`mov` + `bswap`, 2 instructions).
+component LoadBe32(dst, base, off) {
+  mov reg32(dst), dword [base + off];
+  bswap reg32(dst);
+}
+
+// Branchless clamp: `if reg < 0 { reg = zero_reg }`
+component ClampMinZero(reg, zero_reg) {
+  test reg, reg;
+  cmovl reg, zero_reg;
+}
+
+// Branchless signed max: `if src > dst { dst = src }`
+component MaxInto(dst, src) {
+  cmp src, dst;
+  cmovg dst, src;
+}
+
+// Branchless unsigned min: `if src < dst { dst = src }`
+component MinUInto(dst, src) {
+  cmp dst, src;
+  cmova dst, src;
+}
+
+// Modular addition assuming `acc < mod_reg` and `val <= mod_reg` (zero division!).
+component AddMod(acc, val, mod_reg) {
+  add acc, val;
+  if acc >= mod_reg {
+    sub acc, mod_reg;
+  }
+}
+
+// Count trailing zeros (`dst = ctz(src)`).
+component Tzcnt(dst, src) {
+  tzcnt dst, src;
+}
+
+// Branchless strip of all trailing zero bits: shifts `val` right by `ctz(val)` and adds count to `acc`.
+component StripTrailingZeros(val, acc, tmp) {
+  tzcnt tmp, val;
+  comptime if tmp == rcx {
+    shr val, cl;
+  } else {
+    shrx val, val, tmp;
+  }
+  add acc, tmp;
+}
+
+// Unsigned 64-bit remainder by constant: `dst = dst % divisor`.
+component RemU64(dst, divisor, tmp1, tmp2) {
+  comptime if dst != rax {
+    mov rax, dst;
+  }
+  xor edx, edx;
+  comptime if tmp1 != rax && tmp1 != rdx {
+    mov tmp1, divisor;
+    div tmp1;
+  } else {
+    mov tmp2, divisor;
+    div tmp2;
+  }
+  comptime if dst != rdx {
+    mov dst, rdx;
+  }
+}
+
+// In-place ASCII uppercase -> lowercase for a character register.
+component AsciiLower(reg) {
+  if reg >= 'A' {
+    if reg <= 'Z' {
+      add reg, 32;
+    }
+  }
+}
+
+// ============================================================================
+// Parsing, Formatting & Dispatch Primitives
+// ============================================================================
+
+// Parses NUL-terminated unsigned decimal from `ptr` into `dst` using scratch `tmp`.
+component ParseU64(ptr, dst, tmp) {
+  xor dst, dst;
+  loop {
+    movzx reg32(tmp), byte [ptr];
+    sub reg32(tmp), '0';
+    if reg32(tmp) > 9 { break; }
+    imul dst, 10;
+    add dst, reg64(tmp);
+    inc ptr;
+  }
+}
+
+// Formats unsigned 64-bit `val` into `out`, appending `trailer` byte (0 or '\n').
+// Leaves digit count (excluding trailer) in `rax`. Clobbers rax, rcx, rdx, r8, r9, r10.
+component FormatU64(val, out, trailer) {
+  slot tmp_digits: [u8; 32];
+  mov rax, val;
+  lea r8, [rsp + 31];
+  xor ecx, ecx;
+  mov r9, 10;
+  if rax == 0 {
+    mov byte [out], '0';
+    mov byte [out + 1], trailer;
+    mov eax, 1;
+    return;
+  }
+  loop {
+    xor edx, edx;
+    div r9;
+    add edx, '0';
+    mov byte [r8], dl;
+    dec r8;
+    inc rcx;
+    if rax == 0 { break; }
+  }
+  inc r8;
+  xor edx, edx;
+  while rdx < rcx {
+    movzx r10d, byte [r8 + rdx];
+    mov byte [out + rdx], r10b;
+    inc rdx;
+  }
+  mov byte [out + rcx], trailer;
+  mov rax, rcx;
+}
+
+// Comptime dispatch table: matches `key` against `[(id, target), ...]` and calls target.
+component DispatchCall(key, table, on_default) {
+  let done = fresh_label("disp_done");
+  comptime for (id, target) in table {
+    let next = fresh_label("disp_next");
+    cmp key, id;
+    jne next;
+    call target;
+    jmp done;
+  next:
+  }
+  jmp on_default;
+done:
+}
+
+// Linux x86-64 process termination (`sys_exit_group`).
+component LinuxExit(code) {
+  comptime if code == 0 {
+    xor edi, edi;
+  } else {
+    mov edi, code;
+  }
+  mov eax, 231;
+  syscall;
+  hlt;
+}
+
+// ============================================================================
+// Bounded Buffers, Whitespace Trimming, Table Indexing & Division Intent
+// ============================================================================
+
+// Trims leading ASCII whitespace (' ', '\t', '\n', '\r') from slice `(ptr, len)`.
+component TrimSpaceLeft(ptr, len) {
+  loop {
+    if len == 0 { break; }
+    movzx eax, byte [ptr];
+    if eax != ' ' {
+      if eax != 9 {
+        if eax != 10 {
+          if eax != 13 { break; }
+        }
+      }
+    }
+    inc ptr;
+    dec len;
+  }
+}
+
+// Trims trailing ASCII whitespace (' ', '\t', '\n', '\r') from slice `(ptr, len)`.
+component TrimSpaceRight(ptr, len) {
+  loop {
+    if len == 0 { break; }
+    movzx eax, byte [ptr + len - 1];
+    if eax != ' ' {
+      if eax != 9 {
+        if eax != 10 {
+          if eax != 13 { break; }
+        }
+      }
+    }
+    dec len;
+  }
+}
+
+// Case-insensitive prefix check on slice `(ptr, len)` against rodata `prefix` of `plen` bytes.
+component MatchPrefixCI(ptr, len, prefix_sym, plen) {
+  let skip = fresh_label("mpfx_skip");
+  cmp len, plen;
+  jb skip;
+  mov rdi, ptr;
+  rsi = &prefix_sym;
+  mov edx, plen;
+  call str_casecmp;
+  test rax, rax;
+  jnz skip;
+  <Children />
+skip:
+}
+
+// Bounded buffer append (safe StringBuilder primitive).
+component BufAppend(buf, pos, cap, src, len) {
+  let skip = fresh_label("bapp_skip");
+  cmp pos, cap;
+  jae skip;
+  mov r11, cap;
+  sub r11, pos;
+  mov rdx, len;
+  cmp rdx, r11;
+  cmova rdx, r11;
+  test rdx, rdx;
+  jz skip;
+  lea rdi, [buf + pos];
+  comptime if src != rsi {
+    mov rsi, src;
+  }
+  push rdx;
+  push pos;
+  call mem_copy;
+  pop pos;
+  pop rdx;
+  add pos, rdx;
+skip:
+}
+
+// Power-of-two table slot addressing: `dst = base + (sext(idx32) << log2(stride))`.
+component TableSlot(base, idx32, stride, dst) {
+  movsxd dst, idx32;
+  shl dst, log2(stride);
+  add dst, base;
+}
+
+// Explicit unsigned floor division: `dst = floor(dst / divisor)` (shift if power-of-two).
+component DivFloor(dst, divisor, tmp) {
+  comptime if (divisor & (divisor - 1)) == 0 {
+    shr dst, log2(divisor);
+  } else {
+    mov rax, dst;
+    xor edx, edx;
+    mov tmp, divisor;
+    div tmp;
+    comptime if dst != rax { mov dst, rax; }
+  }
+}
+
+// Explicit unsigned ceiling division: `dst = ceil(dst / divisor)`.
+component DivCeil(dst, divisor, tmp) {
+  add dst, divisor - 1;
+  <DivFloor dst={dst} divisor={divisor} tmp={tmp} />
+}
+
+// Explicit exact unsigned division: traps via `check` if `dst % divisor != 0`.
+component DivExact(dst, divisor, tmp1, tmp2) {
+  comptime if (divisor & (divisor - 1)) == 0 {
+    mov tmp1, dst;
+    and tmp1, divisor - 1;
+    check tmp1 == 0;
+    shr dst, log2(divisor);
+  } else {
+    mov rax, dst;
+    xor edx, edx;
+    mov tmp1, divisor;
+    div tmp1;
+    check rdx == 0;
+    comptime if dst != rax { mov dst, rax; }
+  }
+}

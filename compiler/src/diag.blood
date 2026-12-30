@@ -1,0 +1,111 @@
+namespace mallow.diag
+
+/// Byte and line/column source location (1-based line and column).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+    pub line: u32
+    pub col: u32
+}
+
+pub fn Span.new(start: u32, end: u32, line: u32, col: u32) -> Span {
+    Span { start, end, line, col }
+}
+
+pub fn Span.zero() -> Span {
+    Span { start: 0, end: 0, line: 1, col: 1 }
+}
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let s = if a.start <= b.start { a.start } else { b.start }
+    let e = if a.end >= b.end { a.end } else { b.end }
+    Span { start: s, end: e, line: a.line, col: a.col }
+}
+
+/// Structured compiler diagnostic preserving Mallow's E0100..E0366 error code space.
+@derive(Eq, Show)
+pub struct Diag {
+    pub code: str
+    pub line: u32
+    pub col: u32
+    pub message: str
+    pub help: str
+}
+
+pub fn Diag.error(code: str, line: u32, col: u32, message: str) -> Diag {
+    Diag {
+        code: code.clone()
+        line
+        col
+        message: message.clone()
+        help: ""
+    }
+}
+
+pub fn Diag.at(code: str, span: Span, message: str) -> Diag {
+    Diag {
+        code: code.clone()
+        line: span.line
+        col: span.col
+        message: message.clone()
+        help: ""
+    }
+}
+
+pub fn Diag.with_help(code: str, span: Span, message: str, help: str) -> Diag {
+    Diag {
+        code: code.clone()
+        line: span.line
+        col: span.col
+        message: message.clone()
+        help: help.clone()
+    }
+}
+
+/// Format a diagnostic with source snippet and optional help note.
+pub fn format_diag(d: Diag, filename: str, source: str) -> str {
+    let out: str = "error[${d.code}]: ${d.message}\n  --> $filename:${d.line}:${d.col}\n"
+    if d.line > 0 {
+        let lines = source.lines()
+        let idx = (d.line - 1).to_u64()
+        if idx < lines.len() {
+            let line_str = lines[idx]
+            let gutter = "${d.line}"
+            let pad = repeat_char(" ", gutter.len())
+            let col_pad = if d.col > 1 { repeat_char(" ", (d.col - 1).to_u64()) } else { "" }
+            out.push(" $pad |\n $gutter | $line_str\n $pad | $col_pad^\n")
+        }
+    }
+    if !d.help.is_empty() {
+        out.push("  = help: ${d.help}\n")
+    }
+    out
+}
+
+/// Format all diagnostics in a list into one printable report.
+pub fn format_diags(diags: Vec<Diag>, filename: str, source: str) -> str {
+    let out: str = ""
+    for d in diags {
+        out.push(format_diag(d, filename, source))
+    }
+    out
+}
+
+/// Check if a list of diagnostics contains any entry with the given code.
+pub fn has_code(diags: Vec<Diag>, code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(ch)
+    }
+    out
+}

@@ -1,0 +1,620 @@
+namespace mallow.verify
+
+@derive(Eq, Show)
+pub enum EquivError {
+    MissingProc(str)
+    SignatureMismatch
+    TrivialSelfEquiv
+    RefNotPureScalar
+    DegenerateConstantOutputs
+    SolverFailure(str)
+    DriverFailure(str)
+}
+
+@derive(Eq, Show)
+pub enum EquivResult {
+    ProvedLrat { clauses: u32, lrat_steps: u32 }
+    Counterexample { inputs: Vec<i64>, fast_out: i64, ref_out: i64 }
+    NeedsDifferential(str)
+}
+
+priv fn equiv_proc_index(ir: mallow.ir.IrModule, name: str) -> Option<u64> {
+    for i in 0..ir.procs.len() {
+        if ir.procs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn equiv_vector_type(ty: mallow.ir.IrType) -> bool {
+    match ty {
+        .Prim(.V128) | .Prim(.V256) | .Prim(.V512) | .Prim(.F32x4) | .Prim(.U32x4) => true
+        .Array { elem_label, .. } | .Slice { elem_label, .. } =>
+            elem_label == "v128" || elem_label == "v256" || elem_label == "v512" || elem_label == "f32x4" || elem_label == "u32x4"
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Pool { .. } | .Layout(_) | .Ptr { .. } | .Vram { .. } | .Buffer { .. } => false
+    }
+}
+
+// Inspect callees too. A wrapper around the fast procedure is not an independent oracle.
+priv fn scalar_reference(ir: mallow.ir.IrModule, fast: u64, reference: u64) -> bool {
+    let work: Vec<u64> = [reference]
+    let seen: Set<u64> = Set.new()
+    while !work.is_empty() {
+        let i = work.pop() ?? reference
+        if i == fast { return false }
+        if !seen.insert(i) { continue }
+        let pr = ir.procs[i]
+        if pr.kind is .Gpu | .Io || pr.shared_bytes != 0 || equiv_vector_type(pr.ret_ty) { return false }
+        for slot in pr.slots {
+            if slot.is_shared || equiv_vector_type(slot.ty) { return false }
+        }
+        for v in pr.vals {
+            if equiv_vector_type(v.ty) { return false }
+        }
+        for op in pr.ops {
+            match op {
+                .InlineAsm { .. } | .SimdLoad { .. } | .SimdStore { .. } | .SimdPure { .. }
+                | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .VecLoad4 { .. } | .VecStore4 { .. }
+                | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .GpuSubmit { .. }
+                | .GpuWait | .IoSubmit { .. } | .IoReclaim { .. } => return false
+                .LoadLayoutField { layout_name, .. } => {
+                    if layout_name == "global_id" || layout_name == "local_id"
+                        || layout_name == "group_id" || layout_name == "workgroup_size" {
+                        return false
+                    }
+                }
+                .Call { callee, .. } => {
+                    if equiv_proc_index(ir, callee) is .Some(j) {
+                        work.push(j)
+                    } else if !is_math_intrinsic(callee) {
+                        return false
+                    }
+                }
+                .Const { .. } | .Copy { .. } | .Select { .. } | .BinOp { .. } | .UnOp { .. } | .Cast { .. }
+                | .PoolTagCast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. }
+                | .LoadPoolField { .. } | .StorePoolField { .. } | .StoreLayoutField { .. }
+                | .LoadLayoutArr { .. } | .StoreLayoutArr { .. } | .SlotLoad { .. } | .SlotStore { .. }
+                | .SlotArrLoad { .. } | .SlotArrStore { .. } | .GlobalAddr { .. } | .LoadGlobal { .. }
+                | .StoreGlobal { .. } | .LoadGlobalField { .. } | .StoreGlobalField { .. }
+                | .ScalarBitOp { .. } | .CheckAssert { .. } | .Return { .. } => {}
+            }
+        }
+    }
+    true
+}
+
+priv fn ungroup(m: mallow.syntax.Module, id: mallow.syntax.ExprId) -> mallow.syntax.ExprId {
+    let e = id
+    while m.exprs[e.idx.to_u64()].kind is .Paren(inner) { e = inner }
+    e
+}
+
+// The frozen pair retains only procedure names. Verify that the written
+// equality really asks about both procedures on the same arbitrary inputs.
+priv fn same_inputs(ex: mallow.syntax.ExpandResult, idx: mallow.ir.ModuleIndex,
+                    law: mallow.syntax.LawDecl) -> bool {
+    let m = ex.module
+    let .Binary { op: .Eq, lhs, rhs } = m.exprs[ungroup(m, law.expr).idx.to_u64()].kind else { return false }
+    let left = m.exprs[ungroup(m, lhs).idx.to_u64()].kind
+    let right = m.exprs[ungroup(m, rhs).idx.to_u64()].kind
+    if left is .Ident(_) && right is .Ident(_) { return law.params.is_empty() }
+    let .Call { callee, args } = left else { return false }
+    let .Call { args: other, .. } = right else { return false }
+    if args.len() != law.params.len() || args.len() != other.len() { return false }
+    // A missing procedure is diagnosed separately by equiv_pair.
+    let .Some(pi) = idx.proc_by_name.get_cloned(callee) else { return true }
+    let sig = idx.procs[pi]
+    if sig.params.len() != args.len() { return false }
+    let used: Set<str> = Set.new()
+    let diags: Vec<mallow.diag.Diag> = []
+    for i in 0..args.len() {
+        let .Ident(x) = m.exprs[ungroup(m, args[i]).idx.to_u64()].kind else { return false }
+        let .Ident(y) = m.exprs[ungroup(m, other[i]).idx.to_u64()].kind else { return false }
+        if x != y || !used.insert(x.clone()) { return false }
+        let matched = false
+        for p in law.params {
+            if p.name != x { continue }
+            if mallow.ir.resolve_ast_type(m, ex.env, idx, p.ty, mut diags) != sig.params[i].ty { return false }
+            matched = true
+        }
+        if !matched { return false }
+    }
+    diags.is_empty()
+}
+
+pub fn validate_equiv_inputs(ir: mallow.ir.IrModule, src: str) -> Vec<mallow.diag.Diag> {
+    let diags: Vec<mallow.diag.Diag> = []
+    if ir.index.equiv_laws.is_empty() { return diags }
+    let ex = mallow.syntax.expand_module(move mallow.syntax.parse_source(src).module, ir.target)
+    for law in ex.module.laws {
+        if law.equiv && !same_inputs(ex, ir.index, law) {
+            diags.push(mallow.diag.Diag.at("E0205", law.span,
+                "equiv law '${law.name}' must compare two procedure names or pass the same typed parameters to both calls"))
+        }
+    }
+    diags
+}
+
+priv fn equiv_pair(
+    ir: mallow.ir.IrModule, fast_name: str, ref_name: str
+) -> Result<(u64, u64), EquivError> {
+    if fast_name == ref_name { return .Err(.TrivialSelfEquiv) }
+    let .Some(fi) = equiv_proc_index(ir, fast_name) else { return .Err(.MissingProc(fast_name.clone())) }
+    let .Some(ri) = equiv_proc_index(ir, ref_name) else { return .Err(.MissingProc(ref_name.clone())) }
+    let f = ir.procs[fi]
+    let r = ir.procs[ri]
+    if f.abi_params.len() != r.abi_params.len() || f.ret_ty != r.ret_ty || f.target != r.target {
+        return .Err(.SignatureMismatch)
+    }
+    for i in 0..f.abi_params.len() {
+        if f.abi_params[i].ty != r.abi_params[i].ty { return .Err(.SignatureMismatch) }
+    }
+    if ir.index.proc_by_name.get_cloned(fast_name) is .Some(a)
+        && ir.index.proc_by_name.get_cloned(ref_name) is .Some(b) {
+        let fast = ir.index.procs[a]
+        let reference = ir.index.procs[b]
+        if fast.ret_distinct != reference.ret_distinct { return .Err(.SignatureMismatch) }
+        for i in 0..fast.params.len() {
+            if fast.params[i].distinct_name != reference.params[i].distinct_name { return .Err(.SignatureMismatch) }
+        }
+    }
+    if !scalar_reference(ir, fi, ri) { return .Err(.RefNotPureScalar) }
+    .Ok((fi, ri))
+}
+
+// Both clients use the same trust boundary. Validate positive witnesses as well as
+// negative certificates, and never turn an inconclusive solve into a verdict.
+priv fn checked_bv_query(c: BvCnf) -> SatResult {
+    let formula = CnfFormula { num_vars: c.next_var, clauses: c.clauses.clone() }
+    // CDCL breaks activity ties by lowest variable number. Number gates from
+    // the asserted output back to the inputs so it splits on the miter first.
+    let end = c.next_var.to_i32() + 1
+    for clause in mut formula.clauses {
+        for lit in mut clause {
+            lit = if lit > 0 { end - lit } else { -end - lit }
+        }
+    }
+    match cdcl_solve_lrat(formula, 20_000) {
+        .Unsat(proof) => {
+            if verify_lrat_proof(formula, proof) is .Err(reason) { return .Unknown(reason) }
+            .Unsat(proof)
+        }
+        .Sat(model) => {
+            for clause in formula.clauses {
+                let satisfied = for lit in clause {
+                    if model[lit_var(lit).to_u64()] == (lit > 0) { break true }
+                } else { false }
+                if !satisfied { return .Unknown("CDCL returned an invalid witness") }
+            }
+            let original: Vec<bool> = [false]
+            for i in 1..model.len() { original.push(model[model.len() - i]) }
+            .Sat(original)
+        }
+        .Unknown(reason) => .Unknown(reason)
+    }
+}
+
+priv fn equiv_model_value(v: BvVal, model: Vec<bool>) -> i64 {
+    let raw = eval_bv_model(v, model)
+    if v.is_signed { sign_extend_u64(raw, v.bits.len()) } else { raw.to_i64() }
+}
+
+/// Prove total bit-exact agreement on every input, independently of contracts.
+/// Unsigned 64-bit counterexamples use the same bit pattern in an i64.
+pub fn prove_procs_equiv_lrat(
+    ir: mallow.ir.IrModule, fast_name: str, ref_name: str
+) -> Result<EquivResult, EquivError> {
+    let (fi, ri) = match equiv_pair(ir, fast_name, ref_name) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let c = BvCnf { next_var: 0, clauses: [], unsat_const: false }
+    let args: Vec<BvVal> = []
+    for p in ir.procs[fi].abi_params {
+        let .Some((w, signed)) = ir_type_bv_spec(p.ty) else {
+            return .Ok(.NeedsDifferential("parameter '${p.name}' has type ${p.ty.display()}"))
+        }
+        args.push(bv_fresh(mut c, w, signed))
+    }
+    let (f, f_ok) = match encode_proc_to_bv(mut c, ir.procs[fi], args) {
+        .Ok(pair) => pair
+        .Err(.Invalid(reason)) => return .Err(.SolverFailure(reason))
+        .Err(.Unsupported(reason)) => return .Ok(.NeedsDifferential(reason))
+    }
+    let (r, r_ok) = match encode_proc_to_bv(mut c, ir.procs[ri], args) {
+        .Ok(pair) => pair
+        .Err(.Invalid(reason)) => return .Err(.SolverFailure(reason))
+        .Err(.Unsupported(reason)) => return .Ok(.NeedsDifferential(reason))
+    }
+    if !args.is_empty() && bv_try_const_u64(f) is .Some(x) && bv_try_const_u64(r) == .Some(x) {
+        return .Err(.DegenerateConstantOutputs)
+    }
+    // A missing return is a failure of totality, never a don't-care input.
+    let eq = bv_eq(mut c, f, r)
+    bv_add_clause(mut c, [bit_not(eq), bit_not(f_ok), bit_not(r_ok)])
+    match checked_bv_query(c) {
+        .Unsat(proof) => .Ok(.ProvedLrat {
+            clauses: c.clauses.len().to_u32()
+            lrat_steps: proof.steps.len().to_u32()
+        })
+        .Sat(model) => {
+            if eval_bv_model(bv_from_bool(f_ok), model) == 0 || eval_bv_model(bv_from_bool(r_ok), model) == 0 {
+                return .Ok(.NeedsDifferential("a reachable path has no defined return value"))
+            }
+            let inputs: Vec<i64> = []
+            for a in args { inputs.push(equiv_model_value(a, model)) }
+            .Ok(.Counterexample {
+                inputs
+                fast_out: equiv_model_value(f, model)
+                ref_out: equiv_model_value(r, model)
+            })
+        }
+        .Unknown(reason) => .Err(.SolverFailure(reason))
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VacuityKind {
+    VacuousRequires
+    VacuousEnsures
+    Inconclusive
+}
+
+@derive(Eq, Show)
+pub struct VacuityIssue {
+    pub kind: VacuityKind
+    pub clauses: Vec<str>
+    pub diag: mallow.diag.Diag
+}
+
+@derive(Eq, Show)
+pub struct VacuityReport {
+    pub issues: Vec<VacuityIssue>
+}
+
+priv fn vacuity_issue(
+    pr: mallow.ir.IrProc, kind: VacuityKind, clauses: Vec<str>, detail: str
+) -> VacuityIssue {
+    let (code, message, hint) = match kind {
+        .VacuousRequires => ("E0602", "no typed input satisfies these preconditions",
+            "relax the contradictory bounds so at least one input is admissible")
+        .VacuousEnsures => ("E0601", "the signature and preconditions already imply this postcondition",
+            "specify a relationship that excludes at least one otherwise legal return value")
+        .Inconclusive => ("E0205", "could not decide contract non-vacuity", detail.clone())
+    }
+    let text = std.text.join(clauses, " && ")
+    VacuityIssue {
+        kind
+        clauses: clauses.clone()
+        diag: mallow.diag.Diag.with_help(code, pr.span, "'${pr.name}': $message ($text)", hint)
+    }
+}
+
+// The frozen predicate lists omit e.g. disjunctions and literal true. Reparse
+// each complete frozen clause, preserving the scope of negation for ensures.
+// A dotted identifier cannot collide with a source parameter.
+priv fn contract_bit(
+    mut c: BvCnf, ir: mallow.ir.IrModule, env: Map<str, BvVal>, text: str
+) -> Result<i32, str> {
+    let parsed = mallow.syntax.parse_source("law contract { $text }")
+    if !parsed.diags.is_empty() || parsed.module.laws.len() != 1 {
+        return .Err("unsupported frozen contract expression '$text'")
+    }
+    let decl = parsed.module.laws[0].clone()
+    let exprs = parsed.module.exprs
+    for i in 0..exprs.len() {
+        if exprs[i].kind is .Field { base, field } {
+            if field == "len" {
+                if exprs[base.idx.to_u64()].kind is .Ident(name) {
+                    let key = "$name.len"
+                    if env.contains(key) { exprs[i].kind = .Ident(key) }
+                }
+            }
+        }
+        if exprs[i].kind is .Call { .. } {
+            return .Err("contract calls cannot be evaluated independently of procedure bodies")
+        }
+    }
+    let law = mallow.ir.IrLaw {
+        name: decl.name
+        params: []
+        for_proc: .None
+        expr: decl.expr
+        exprs
+        span: decl.span
+    }
+    match eval_law_expr_bv(mut c, ir, law, law.expr, env) {
+        .Ok(v) => .Ok(bv_to_bool(mut c, v))
+        .Err(reason) => .Err(reason)
+    }
+}
+
+// Keep clause definitions separate from assertions so we can find an
+// irreducible set of inconsistent requires, excluding unrelated bounds.
+priv fn contract_assumptions(base: BvCnf, bits: Vec<i32>) -> BvCnf {
+    let c = base.clone()
+    for b in bits { bv_add_clause(mut c, [b]) }
+    c
+}
+
+priv fn contradictory_requires(
+    base: BvCnf, bits: Vec<i32>, clauses: Vec<str>
+) -> Vec<str> {
+    let keep = bits.clone()
+    for i in 0..bits.len() {
+        keep[i] = bit_true()
+        if !(checked_bv_query(contract_assumptions(base, keep)) is .Unsat(_)) {
+            keep[i] = bits[i]
+        }
+    }
+    let core: Vec<str> = []
+    for i in 0..bits.len() {
+        if keep[i] != bit_true() { core.push(clauses[i].clone()) }
+    }
+    core
+}
+
+/// Width and signedness give the exact bit-vector domains. The return is
+/// fresh, unrelated to the body, and shared by the aliases ret and result.
+/// A failure to encode or verify evidence is explicitly inconclusive.
+priv fn check_proc_contracts_non_vacuous(
+    ir: mallow.ir.IrModule, pr: mallow.ir.IrProc
+) -> VacuityReport {
+    let report = VacuityReport { issues: [] }
+    if pr.requires_clauses.is_empty() && pr.ensures_clauses.is_empty() { return report }
+    let base = BvCnf { next_var: 0, clauses: [], unsat_const: false }
+    let env: Map<str, BvVal> = Map.new()
+    for p in pr.abi_params {
+        if ir_type_bv_spec(p.ty) is .Some((w, signed)) {
+            env.insert(p.name.clone(), bv_fresh(mut base, w, signed))
+        } else if p.ty.is_fat_handle() {
+            env.insert("${p.name}.len", bv_fresh(mut base, 64, false))
+        }
+    }
+    let bits: Vec<i32> = []
+    for text in pr.requires_clauses {
+        match contract_bit(mut base, ir, env, text) {
+            .Ok(bit) => bits.push(bit)
+            .Err(reason) => {
+                report.issues.push(vacuity_issue(pr, .Inconclusive, [text.clone()], reason))
+                return report
+            }
+        }
+    }
+    let pre = contract_assumptions(base, bits)
+    match checked_bv_query(pre) {
+        .Unsat(_) => {
+            let core = contradictory_requires(base, bits, pr.requires_clauses)
+            report.issues.push(vacuity_issue(pr, .VacuousRequires, core, ""))
+            return report
+        }
+        .Unknown(reason) => {
+            report.issues.push(vacuity_issue(pr, .Inconclusive, pr.requires_clauses, reason))
+            return report
+        }
+        .Sat(_) => {}
+    }
+    if ir_type_bv_spec(pr.ret_ty) is .Some((w, signed)) {
+        let result = bv_fresh(mut pre, w, signed)
+        env.insert("ret", result.clone())
+        if !env.contains("result") { env.insert("result", result) }
+    }
+    for text in pr.ensures_clauses {
+        let query = pre.clone()
+        let bit = match contract_bit(mut query, ir, env, text) {
+            .Ok(b) => b
+            .Err(reason) => {
+                report.issues.push(vacuity_issue(pr, .Inconclusive, [text.clone()], reason))
+                continue
+            }
+        }
+        bv_add_clause(mut query, [bit_not(bit)])
+        match checked_bv_query(query) {
+            .Sat(_) => {}
+            .Unsat(_) => report.issues.push(vacuity_issue(pr, .VacuousEnsures, [text.clone()], ""))
+            .Unknown(reason) => report.issues.push(vacuity_issue(pr, .Inconclusive, [text.clone()], reason))
+        }
+    }
+    report
+}
+
+@derive(Eq, Show)
+pub enum DifferentialResult {
+    Agreed { cases: u32, distinct_outputs: u32 }
+    Mismatch { case_index: u32, length: u32, inputs: str, fast_out: i64, ref_out: i64 }
+}
+
+priv fn equiv_c_integer(ty: mallow.ir.IrType) -> Option<str> {
+    let .Some((w, signed)) = ir_type_bv_spec(ty) else { return .None }
+    if w == 1 { return .Some("_Bool") }
+    .Some(if signed { "int${w}_t" } else { "uint${w}_t" })
+}
+
+// The first slice covers every length 0..257. Include equal and independent
+// lengths on subsequent slices. Each call gets its own aligned input copy.
+priv fn equiv_driver(f: mallow.ir.IrProc, r: mallow.ir.IrProc) -> Result<(str, u32), EquivError> {
+    let .Some(ret) = equiv_c_integer(f.ret_ty) else {
+        return .Err(.DriverFailure("expected an integer or boolean return"))
+    }
+    let types: Vec<str> = []
+    let fast_args: Vec<str> = []
+    let ref_args: Vec<str> = []
+    let scalars: str = ""
+    let slices: str = ""
+    let dump: str = ""
+    let needle: str = "65"
+    let have_slice = false
+    for i in 0..f.abi_params.len() {
+        let p = f.abi_params[i]
+        if p.ty is .Slice { elem_label, is_mut, .. } {
+            if is_mut || (elem_label != "u8" && elem_label != "u32") {
+                return .Err(.DriverFailure("expected immutable slice<u8> or slice<u32>"))
+            }
+            let ty = if elem_label == "u8" { "uint8_t" } else { "uint32_t" }
+            let len = if have_slice { "pattern >= 12 ? rng() % 258 : n" } else { "n" }
+            have_slice = true
+            types.push("const $ty *, uint64_t")
+            fast_args.push("a$i, n$i")
+            ref_args.push("b$i, n$i")
+            slices.push("    uint64_t n$i = $len;\n")
+            slices.push("    _Alignas(32) $ty a$i[257], b$i[257], original$i[257];\n")
+            slices.push("    for (unsigned j=0; j<n$i; ++j) a$i[j] = b$i[j] = original$i[j] = element(pattern, j, n$i, needle);\n")
+            dump.push("      printf(\" arg$i[%u]=\", (unsigned)n$i);\n")
+            dump.push("      for (unsigned j=0; j<n$i; ++j) printf(\"%0*x\", (int)sizeof($ty)*2, (unsigned)original$i[j]);\n")
+        } else if equiv_c_integer(p.ty) is .Some(ty) {
+            if scalars.is_empty() { needle = "x$i" }
+            types.push(ty.clone())
+            fast_args.push("x$i")
+            ref_args.push("x$i")
+            let cast = if p.ty is .Prim(.Bool) { " & 1" } else { "" }
+            scalars.push("    $ty x$i = ($ty)(scalar(k, $i)$cast);\n")
+            dump.push("      printf(\" arg$i=%llu\", (unsigned long long)x$i);\n")
+        } else {
+            return .Err(.DriverFailure("unsupported parameter type '${p.ty.display()}'"))
+        }
+    }
+    let cases: u32 = if have_slice { 258 * 16 } else if types.is_empty() { 1 } else { 4096 }
+    let params = if types.is_empty() { "void" } else { std.text.join(types, ", ") }
+    let code = """
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+
+        static uint64_t state = UINT64_C(0x726f6f745f637732);
+        static uint64_t rng(void) {
+          state ^= state << 13;
+          state ^= state >> 7;
+          state ^= state << 17;
+          return state;
+        }
+        static uint64_t scalar(unsigned k, unsigned arg) {
+          static const uint64_t edges[] = {
+            0, 1, UINT64_MAX, INT32_MIN, INT32_MAX, INT64_MIN, INT64_MAX,
+            UINT32_MAX, 255, 256, 32767, 32768, 127, 128, 42, 65
+          };
+          if (k < 16) return edges[(k + arg) % 16];
+          if (k < 272) return edges[((k-16) >> (4*(arg%2))) % 16];
+          return rng();
+        }
+        static uint32_t element(unsigned p, unsigned j, unsigned n, uint32_t needle) {
+          if (p == 0) return 0;
+          if (p == 1) return UINT32_MAX;
+          if (p >= 11) return rng();
+          uint32_t target = p < 5 ? 0 : p < 8 ? UINT32_MAX : needle;
+          unsigned pos = (p-2)%3;
+          return j == (pos == 0 ? 0 : pos == 1 ? n/2 : n-1) ? target : ~target;
+        }
+        static int compare(const void *a, const void *b) {
+          uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+          return (x > y) - (x < y);
+        }
+        """
+    code.push("\nextern $ret mw_fast($params) __asm__(\"${f.name}\");\n")
+    code.push("extern $ret mw_ref($params) __asm__(\"${r.name}\");\n")
+    code.push("int main(void) {\n  uint64_t outputs[$cases];\n  for (unsigned k=0; k<$cases; ++k) {\n")
+    code.push(if have_slice { "    unsigned n = k/16, pattern = k%16;\n" } else { "    unsigned n = 0;\n" })
+    code.push(scalars)
+    code.push("    uint32_t needle = $needle;\n")
+    code.push(slices)
+    code.push("    uint64_t a = mw_fast(${std.text.join(fast_args, ", ")});\n")
+    code.push("    uint64_t b = mw_ref(${std.text.join(ref_args, ", ")});\n")
+    code.push("    if (a != b) {\n      printf(\"FAIL %u %u %llu %llu\", k, n, (unsigned long long)a, (unsigned long long)b);\n")
+    code.push(dump)
+    code.push("      return 0;\n    }\n    outputs[k] = a;\n  }\n")
+    code.push("  qsort(outputs, $cases, sizeof(*outputs), compare);\n  unsigned distinct = 1;\n")
+    code.push("  for (unsigned i=1; i<$cases; ++i) distinct += outputs[i] != outputs[i-1];\n")
+    code.push("  printf(\"OK $cases %u\", distinct);\n  return 0;\n}\n")
+    .Ok((code, cases))
+}
+
+priv fn equiv_command(exe: str, args: Vec<str>) -> Result<str, EquivError> needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err(.DriverFailure("$exe: $kind"))
+        std.sys.Nonzero { output, .. } => return .Err(.DriverFailure("$exe failed: ${output.stderr}"))
+    }
+    .Ok(out.stdout)
+}
+
+priv fn differential_verdict(output: str, cases: u32) -> Result<DifferentialResult, EquivError> {
+    let parts = output.trim().split(" ")
+    let invalid: EquivError = .DriverFailure("invalid differential runner output: $output")
+    if parts.len() == 3 && parts[0] == "OK" && parts[1] == "$cases" {
+        let count: Option<u32> = try std.num.parse_u32(parts[2])
+        let .Some(distinct) = count else { return .Err(invalid) }
+        if distinct == 0 || distinct > cases { return .Err(invalid) }
+        if cases > 1 && distinct == 1 { return .Err(.DegenerateConstantOutputs) }
+        return .Ok(.Agreed { cases, distinct_outputs: distinct })
+    }
+    if parts.len() < 5 || parts[0] != "FAIL" { return .Err(invalid) }
+    let k: Option<u32> = try std.num.parse_u32(parts[1])
+    let n: Option<u32> = try std.num.parse_u32(parts[2])
+    let a: Option<u64> = try std.num.parse_u64(parts[3])
+    let b: Option<u64> = try std.num.parse_u64(parts[4])
+    let .Some(case_index) = k else { return .Err(invalid) }
+    let .Some(length) = n else { return .Err(invalid) }
+    let .Some(fast) = a else { return .Err(invalid) }
+    let .Some(reference) = b else { return .Err(invalid) }
+    if fast == reference || case_index >= cases { return .Err(invalid) }
+    .Ok(.Mismatch {
+        case_index
+        length
+        inputs: std.text.join(parts.slice(5, parts.len()), " ")
+        fast_out: fast.to_i64()
+        ref_out: reference.to_i64()
+    })
+}
+
+/// Execute trusted x86-64 modules on a deterministic corpus. This is sampled
+/// evidence only and deliberately has a different result type from an LRAT proof.
+pub fn check_procs_equiv_differential(
+    ir: mallow.ir.IrModule, fast_name: str, ref_name: str
+) -> Result<DifferentialResult, EquivError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (fi, ri) = match equiv_pair(ir, fast_name, ref_name) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    if !(ir.target is .X86_64) || ir.procs[fi].kind is .Gpu {
+        return .Err(.DriverFailure("differential execution requires x86_64 host procedures"))
+    }
+    // Automatic check may only execute verified host code. The runner
+    // links the entire module, including private and unused symbols.
+    for pr in ir.procs {
+        if pr.kind is .Unsafe | .Io || pr.has_unsafe_block {
+            return .Err(.DriverFailure("cannot automatically execute unverified or IO code in '${pr.name}'"))
+        }
+    }
+    for sig in ir.index.procs {
+        if sig.is_extern { return .Err(.DriverFailure("cannot automatically execute external code '${sig.name}'")) }
+    }
+    let (driver, cases) = match equiv_driver(ir.procs[fi], ir.procs[ri]) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let cg = analyze_callgraph(ir, 0)
+    if !cg.diags.is_empty() { return .Err(.DriverFailure(cg.diags[0].message.clone())) }
+    let xm = mallow.emit.lower_to_x86(ir, cg) catch {
+        mallow.emit.X86LowerError { message } => return .Err(.DriverFailure(message))
+    }
+    let gas = mallow.emit.emit_gas(xm)
+    // Expose private symbols to the driver without enabling export guards.
+    gas.push("\n.globl $fast_name\n.globl $ref_name\n")
+    let tmp = std.r#test.TempDir.with_prefix("mw_equiv_") catch {
+        std.sys.IoError { kind, .. } => return .Err(.DriverFailure("temporary directory: $kind"))
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let asm_path = std.path.join(tmp.path(), "module.s")
+    let obj = std.path.join(tmp.path(), "module.o")
+    let src = std.path.join(tmp.path(), "driver.c")
+    let bin = std.path.join(tmp.path(), "driver")
+    if (try std.sys.write_text(asm_path, gas)).is_err() || (try std.sys.write_text(src, driver)).is_err() {
+        return .Err(.DriverFailure("cannot write differential driver or assembly"))
+    }
+    if equiv_command("as", ["--64", asm_path, "-o", obj.clone()]) is .Err(e) { return .Err(e) }
+    if equiv_command("cc", ["-O2", src, obj, "-o", bin.clone()]) is .Err(e) { return .Err(e) }
+    match equiv_command(bin, []) {
+        .Ok(output) => differential_verdict(output, cases)
+        .Err(e) => .Err(e)
+    }
+}

@@ -1,0 +1,1825 @@
+namespace mallow.syntax
+
+/// Result of parsing Mallow source code.
+pub struct ParseResult {
+    pub module: Module
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+    module: Module
+    diags: Vec<mallow.diag.Diag>
+}
+
+/// Lex and parse a Mallow source string into a flat arena-indexed `Module`.
+pub fn parse_source(src: str) -> ParseResult {
+    let lexed = lex(src)
+    let p = Parser {
+        tokens: lexed.tokens
+        pos: 0
+        module: Module.empty()
+        diags: lexed.diags
+    }
+    parse_module_items(mut p)
+    ParseResult { module: p.module, diags: p.diags }
+}
+
+priv fn peek_kind(p: Parser) -> TokenKind {
+    peek_kind_at(p, 0)
+}
+
+priv fn peek_kind_at(p: Parser, offset: u64) -> TokenKind {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+priv fn peek_text(p: Parser) -> str {
+    peek_text_at(p, 0)
+}
+
+priv fn peek_text_at(p: Parser, offset: u64) -> str {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].text.clone() } else { "" }
+}
+
+priv fn peek_span(p: Parser) -> mallow.diag.Span {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].span
+    } else if p.tokens.len() > 0 {
+        p.tokens[p.tokens.len() - 1].span
+    } else {
+        mallow.diag.Span.zero()
+    }
+}
+
+priv fn at_eof(p: Parser) -> bool {
+    peek_kind(p) is .Eof
+}
+
+priv fn advance(mut p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        let tok = p.tokens[p.pos].clone()
+        p.pos += 1
+        tok
+    } else {
+        Token { kind: .Eof, text: "", span: mallow.diag.Span.zero() }
+    }
+}
+
+priv fn eat(mut p: Parser, kind: TokenKind) -> bool {
+    if peek_kind(p) == kind {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv const MAX_PARSE_DIAGS: u64 = 256
+
+priv fn push_diag(mut p: Parser, d: mallow.diag.Diag) {
+    if p.diags.len() < MAX_PARSE_DIAGS {
+        p.diags.push(d.clone())
+    }
+}
+
+priv fn expect(mut p: Parser, kind: TokenKind, what: str) -> bool {
+    if eat(mut p, kind) {
+        true
+    } else {
+        let sp = peek_span(p)
+        let got = peek_text(p)
+        let shown = if got.is_empty() { "end of file" } else { got }
+        push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "expected $what, found '$shown'"))
+        false
+    }
+}
+
+priv fn expect_ident(mut p: Parser, what: str) -> str {
+    if peek_kind(p) is .Ident {
+        let tok = advance(mut p)
+        tok.text
+    } else {
+        let sp = peek_span(p)
+        let got = peek_text(p)
+        let shown = if got.is_empty() { "end of file" } else { got }
+        push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "expected $what, found '$shown'"))
+        ""
+    }
+}
+
+priv fn is_name_like(k: TokenKind) -> bool {
+    match k {
+        .Ident => true
+        .KwTarget => true
+        .KwIo => true
+        .KwGpu => true
+        .KwShared => true
+        .KwSlot => true
+        .KwLaw => true
+        .KwLayout => true
+        .KwEnum => true
+        .KwInline => true
+        .KwExport => true
+        .KwUnsafe => true
+        .KwComponent => true
+        _ => false
+    }
+}
+
+priv fn is_asm_ident(k: TokenKind) -> bool {
+    match k {
+        .Ident => true
+        .KwTarget | .KwImport | .KwExtern | .KwConst | .KwRodata | .KwLayout | .KwEnum => true
+        .KwProc | .KwInline | .KwExport | .KwIo | .KwGpu | .KwUnsafe => true
+        .KwComponent | .KwLaw | .KwRequires | .KwEnsures | .KwLease | .KwSlot | .KwShared => true
+        .KwMut | .KwIf | .KwElse | .KwLoop | .KwWhile | .KwFor | .KwIn => true
+        .KwBreak | .KwContinue | .KwReturn | .KwComptime | .KwMatch => true
+        .KwTrue | .KwFalse => true
+        _ => false
+    }
+}
+
+priv fn expect_field_name(mut p: Parser, what: str) -> str {
+    if is_name_like(peek_kind(p)) {
+        let tok = advance(mut p)
+        tok.text
+    } else {
+        expect_ident(mut p, what)
+    }
+}
+
+priv fn expect_ident_like(mut p: Parser, what: str) -> str {
+    if is_name_like(peek_kind(p)) {
+        let tok = advance(mut p)
+        tok.text
+    } else {
+        expect_ident(mut p, what)
+    }
+}
+
+priv fn sync_top_level(mut p: Parser) {
+    while !at_eof(p) {
+        let k = peek_kind(p)
+        if k is .KwTarget | .KwImport | .KwExtern | .KwConst | .KwRodata | .KwLayout | .KwEnum
+            | .KwProc | .KwInline | .KwExport | .KwIo | .KwGpu | .KwUnsafe
+            | .KwComponent | .KwLaw {
+            return
+        }
+        if k is .Ident && (peek_text(p) == "global" || peek_text(p) == "packed" || peek_text(p) == "strict" || peek_text(p) == "type" || peek_text(p) == "protocol") {
+            return
+        }
+        p.pos += 1
+    }
+}
+
+priv fn sync_stmt(mut p: Parser) {
+    while !at_eof(p) {
+        let k = peek_kind(p)
+        if k is .Semi {
+            p.pos += 1
+            return
+        }
+        if k is .RBrace {
+            return
+        }
+        p.pos += 1
+    }
+}
+
+priv fn parse_module_items(mut p: Parser) {
+    while !at_eof(p) {
+        let before = p.pos
+        let k = peek_kind(p)
+        if k is .KwTarget {
+            parse_target_decl(mut p)
+        } else if k is .Ident && peek_text(p) == "strict" {
+            p.pos += 1
+            let mode = expect_ident(mut p, "strict mode (tiger)")
+            if mode == "tiger" {
+                p.module.strict_tiger = true
+            }
+            let _ = expect(mut p, .Semi, "';'")
+        } else if k is .KwImport {
+            parse_import_decl(mut p)
+        } else if k is .KwExtern {
+            parse_extern_proc_decl(mut p)
+        } else if k is .KwConst {
+            parse_const_decl(mut p)
+        } else if k is .KwRodata {
+            parse_rodata_decl(mut p, false)
+        } else if k is .Ident && peek_text(p) == "global" {
+            parse_global_decl(mut p, false)
+        } else if k is .Ident && peek_text(p) == "packed" && (peek_kind_at(p, 1) is .KwLayout) {
+            p.pos += 1
+            parse_layout_decl(mut p, true)
+        } else if k is .KwLayout {
+            parse_layout_decl(mut p, false)
+        } else if k is .Ident && peek_text(p) == "type" {
+            parse_distinct_decl(mut p)
+        } else if k is .Ident && peek_text(p) == "protocol" {
+            parse_protocol_decl(mut p)
+        } else if k is .KwEnum || (k is .At && peek_text_at(p, 1) == "repr") {
+            parse_enum_decl(mut p)
+        } else if k is .KwComponent {
+            parse_component_decl(mut p)
+        } else if k is .KwLaw {
+            parse_law_decl(mut p)
+        } else if k is .KwExport && (peek_kind_at(p, 1) is .KwRodata) {
+            p.pos += 1
+            parse_rodata_decl(mut p, true)
+        } else if k is .KwExport && (peek_kind_at(p, 1) is .Ident) && peek_text_at(p, 1) == "global" {
+            p.pos += 1
+            parse_global_decl(mut p, true)
+        } else if k is .KwProc | .KwInline | .KwExport | .KwIo | .KwGpu | .KwUnsafe {
+            parse_proc_decl(mut p)
+        } else if k is .Ident && (peek_text(p) == "entry" || peek_text(p) == "init") {
+            parse_proc_decl(mut p)
+        } else {
+            let sp = peek_span(p)
+            let got = peek_text(p)
+            push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "unexpected top-level token '$got'"))
+            p.pos += 1
+            sync_top_level(mut p)
+        }
+        if p.pos == before {
+            p.pos += 1
+        }
+    }
+}
+
+priv fn parse_target_decl(mut p: Parser) {
+    let _ = advance(mut p)
+    while !at_eof(p) {
+        let sp = peek_span(p)
+        let arch_name = expect_ident(mut p, "target architecture (x86_64, arm64, wasm32, ptx)")
+        let features: Vec<str> = []
+        if eat(mut p, .LParen) {
+            while !at_eof(p) && !(peek_kind(p) is .RParen) {
+                let prefix = if eat(mut p, .Plus) {
+                    "+"
+                } else if eat(mut p, .Minus) {
+                    "-"
+                } else {
+                    ""
+                }
+                let feat = expect_ident(mut p, "target feature name")
+                if !feat.is_empty() {
+                    features.push("${prefix}${feat}")
+                }
+                if !eat(mut p, .Comma) {
+                    break
+                }
+            }
+            let _ = expect(mut p, .RParen, "')'")
+        }
+        if TargetArch.parse(arch_name) is .Some(arch) {
+            p.module.targets.push(TargetSpec { arch, features, span: sp })
+        } else if !arch_name.is_empty() {
+            p.diags.push(mallow.diag.Diag.at(
+                "E0102",
+                sp,
+                "unknown target architecture '$arch_name'; expected x86_64, arm64, wasm32, or ptx"
+            ))
+        }
+        if !eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = expect(mut p, .Semi, "';'")
+}
+
+priv fn parse_import_decl(mut p: Parser) {
+    let start_sp = advance(mut p).span
+    let is_extern = eat(mut p, .KwExtern)
+    let is_target = eat(mut p, .KwTarget)
+    let path: str = ""
+    if peek_kind(p) is .StrLit {
+        path = advance(mut p).text
+    } else {
+        let sp = peek_span(p)
+        p.diags.push(mallow.diag.Diag.at("E0102", sp, "expected string path after 'import'"))
+    }
+    let _ = expect(mut p, .Semi, "';'")
+    if !path.is_empty() {
+        p.module.imports.push(ImportDecl { path, is_extern, is_target, span: start_sp })
+    }
+}
+
+priv fn parse_param_type_maybe_reg(mut p: Parser, is_unsafe: bool) -> TypeId {
+    // Support both clean `x: u64` and unsafe register-bound `x: rdi as u64` / `x: rdi as mut ptr<T>`
+    if (peek_kind(p) is .Ident) && (peek_kind_at(p, 1) is .Ident) && peek_text_at(p, 1) == "as" {
+        p.pos += 2
+    }
+    parse_type(mut p, is_unsafe)
+}
+
+priv struct ProcSignature {
+    params: Vec<Param>
+    ret_ty: Option<TypeId>
+    requires_clauses: Vec<ExprId>
+    ensures_clauses: Vec<ExprId>
+    clobbers: Vec<str>
+    workgroup_expr: Option<ExprId>
+}
+
+priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool) -> ProcSignature {
+    let _ = expect(mut p, .LParen, "'('")
+    let params: Vec<Param> = []
+    while !at_eof(p) && !(peek_kind(p) is .RParen) {
+        let psp = peek_span(p)
+        let pname = expect_ident_like(mut p, "parameter name")
+        let _ = expect(mut p, .Colon, "':'")
+        let pty = parse_param_type_maybe_reg(mut p, is_unsafe)
+        params.push(Param { name: pname, ty: pty, span: psp })
+        if !eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = expect(mut p, .RParen, "')'")
+
+    let ret_ty: Option<TypeId> = if eat(mut p, .Arrow) {
+        .Some(parse_param_type_maybe_reg(mut p, is_unsafe))
+    } else {
+        .None
+    }
+
+    let requires_clauses: Vec<ExprId> = []
+    let ensures_clauses: Vec<ExprId> = []
+    let clobbers: Vec<str> = []
+    let workgroup_expr: Option<ExprId> = .None
+    while !at_eof(p) {
+        if peek_kind(p) is .KwRequires {
+            p.pos += 1
+            requires_clauses.push(parse_expr(mut p))
+        } else if peek_kind(p) is .KwEnsures {
+            p.pos += 1
+            ensures_clauses.push(parse_expr(mut p))
+        } else if !is_extern && peek_kind(p) is .Ident && peek_text(p) == "workgroup" {
+            p.pos += 1
+            let _ = expect(mut p, .LParen, "'('")
+            workgroup_expr = .Some(parse_expr(mut p))
+            let _ = expect(mut p, .RParen, "')'")
+        } else if peek_kind(p) is .Ident && peek_text(p) == "abi" {
+            p.pos += 1
+            let _ = expect_ident(mut p, "ABI name")
+        } else if peek_kind(p) is .Ident && peek_text(p) == "clobbers" {
+            p.pos += 1
+            let _ = expect(mut p, .LParen, "'('")
+            while !at_eof(p) && !(peek_kind(p) is .RParen) {
+                let r = expect_ident(mut p, "register name")
+                if !r.is_empty() { clobbers.push(r) }
+                if !eat(mut p, .Comma) { break }
+            }
+            let _ = expect(mut p, .RParen, "')'")
+        } else {
+            break
+        }
+    }
+    ProcSignature { params, ret_ty, requires_clauses, ensures_clauses, clobbers, workgroup_expr }
+}
+
+priv fn parse_extern_proc_decl(mut p: Parser) {
+    let start_sp = advance(mut p).span
+    let is_io = false
+    let is_unsafe = false
+    while !at_eof(p) {
+        let k = peek_kind(p)
+        if k is .KwIo {
+            is_io = true
+            p.pos += 1
+        } else if k is .KwUnsafe {
+            is_unsafe = true
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    let _ = expect(mut p, .KwProc, "'proc'")
+    let name = expect_ident(mut p, "extern procedure name")
+    let kind: ProcKind = if is_unsafe { .Unsafe } else if is_io { .Io } else { .Safe }
+
+    let sig = parse_proc_signature(mut p, true, is_unsafe)
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.extern_procs.push(ExternProcDecl {
+        name
+        kind
+        params: sig.params
+        ret_ty: sig.ret_ty
+        requires_clauses: sig.requires_clauses
+        ensures_clauses: sig.ensures_clauses
+        clobbers: sig.clobbers
+        span: start_sp
+    })
+}
+
+priv fn parse_const_decl(mut p: Parser) {
+    let start_sp = advance(mut p).span
+    let name = expect_ident(mut p, "constant name")
+    let ty: Option<TypeId> = if eat(mut p, .Colon) {
+        .Some(parse_type(mut p))
+    } else {
+        .None
+    }
+    let _ = expect(mut p, .Eq, "'='")
+    let value = parse_expr(mut p)
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.consts.push(ConstDecl { name, ty, value, span: start_sp })
+}
+
+priv fn parse_rodata_decl(mut p: Parser, is_export: bool) {
+    let start_sp = advance(mut p).span
+    let name = expect_ident_like(mut p, "rodata name")
+    let is_cstr = false
+    let align_expr: Option<ExprId> = .None
+    let ty: Option<TypeId> = .None
+    let values: Vec<ExprId> = []
+    let bytes_str: Option<str> = .None
+    let gen_body: Vec<StmtId> = []
+
+    if peek_kind(p) is .Ident && peek_text(p) == "align" {
+        p.pos += 1
+        let _ = expect(mut p, .LParen, "'('")
+        align_expr = .Some(parse_expr(mut p))
+        let _ = expect(mut p, .RParen, "')'")
+    }
+
+    if peek_kind(p) is .LBrace {
+        gen_body = parse_block(mut p)
+        p.module.rodatas.push(RodataDecl {
+            name
+            is_export
+            is_cstr
+            align_expr
+            ty
+            values
+            bytes_str
+            gen_body
+            emitted_bytes: []
+            emitted_elem_size: 1
+            emitted_elem_signed: false
+            span: start_sp
+        })
+        return
+    }
+
+    if eat(mut p, .Colon) {
+        if peek_kind(p) is .Ident && peek_text(p) == "bytes" {
+            p.pos += 1
+        } else if peek_kind(p) is .Ident && peek_text(p) == "cstr" {
+            is_cstr = true
+            p.pos += 1
+        } else {
+            ty = .Some(parse_type(mut p))
+        }
+    }
+    if peek_kind(p) is .Ident && peek_text(p) == "align" {
+        p.pos += 1
+        let _ = expect(mut p, .LParen, "'('")
+        align_expr = .Some(parse_expr(mut p))
+        let _ = expect(mut p, .RParen, "')'")
+    }
+    let _ = expect(mut p, .Eq, "'='")
+    if peek_kind(p) is .StrLit {
+        let tok = advance(mut p)
+        bytes_str = .Some(tok.text)
+    } else if eat(mut p, .LBracket) {
+        parse_expr_list(mut p, .RBracket, mut values)
+        let _ = expect(mut p, .RBracket, "']'")
+    } else {
+        values.push(parse_expr(mut p))
+    }
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.rodatas.push(RodataDecl {
+        name
+        is_export
+        is_cstr
+        align_expr
+        ty
+        values
+        bytes_str
+        gen_body
+        emitted_bytes: []
+        emitted_elem_size: 1
+        emitted_elem_signed: false
+        span: start_sp
+    })
+}
+
+priv fn parse_global_decl(mut p: Parser, is_export: bool) {
+    let start_sp = advance(mut p).span
+    let name = expect_ident_like(mut p, "global name")
+    let _ = expect(mut p, .Colon, "':'")
+    let ty = parse_type(mut p)
+    let init: Option<ExprId> = if eat(mut p, .Eq) {
+        .Some(parse_expr(mut p))
+    } else {
+        .None
+    }
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.globals.push(GlobalDecl { name, is_export, ty, init, span: start_sp })
+}
+
+priv fn parse_layout_decl(mut p: Parser, is_packed: bool) {
+    let start_sp = advance(mut p).span
+    let name = expect_ident(mut p, "layout name")
+    let align_expr: Option<ExprId> = .None
+    if peek_kind(p) is .Ident && peek_text(p) == "align" {
+        p.pos += 1
+        let _ = expect(mut p, .LParen, "'('")
+        align_expr = .Some(parse_expr(mut p))
+        let _ = expect(mut p, .RParen, "')'")
+    }
+    let _ = expect(mut p, .LBrace, "'{'")
+    let fields: Vec<LayoutField> = []
+    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
+        let fsp = peek_span(p)
+        let fname = expect_field_name(mut p, "layout field name")
+        let _ = expect(mut p, .Colon, "':'")
+        let fty = parse_type(mut p)
+        fields.push(LayoutField { name: fname, ty: fty, span: fsp })
+        if !eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = expect(mut p, .RBrace, "'}'")
+    p.module.layouts.push(LayoutDecl { name, is_packed, align_expr, is_imported: false, fields, span: start_sp })
+}
+
+priv fn expect_word(mut p: Parser, word: str) {
+    let sp = peek_span(p)
+    if expect_ident(mut p, word) != word {
+        push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "expected '$word'"))
+    }
+}
+
+priv fn parse_distinct_decl(mut p: Parser) {
+    let span = advance(mut p).span
+    let name = expect_ident(mut p, "type name")
+    let _ = expect(mut p, .Eq, "'='")
+    expect_word(mut p, "distinct")
+    let base_name = expect_ident(mut p, "scalar base type")
+    let _ = expect(mut p, .Semi, "';'")
+    let base = PrimType.parse(base_name) ?? .Void
+    if base is .Void | .F32x4 | .U32x4 | .V128 | .V256 | .V512 {
+        push_diag(mut p, mallow.diag.Diag.at("E0302", span, "distinct '$name' requires a scalar integer, float or bool base, got '$base_name'"))
+        return
+    }
+    p.module.distinct_types.push(DistinctTypeDef { name, base, span })
+}
+
+priv fn protocol_number(mut p: Parser) -> u32 {
+    let sp = peek_span(p)
+    let text = peek_text(p)
+    if !expect(mut p, .IntLit, "unsigned integer") { return 0 }
+    let n = parse_int_lit(text) ?? std.u64.MAX
+    if n > 4294967295 {
+        push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "protocol number exceeds u32"))
+        return 0
+    }
+    n.to_u32()
+}
+
+priv fn parse_protocol_decl(mut p: Parser) {
+    let span = advance(mut p).span
+    let name = expect_ident(mut p, "protocol name")
+    let _ = expect(mut p, .LBrace, "'{'")
+    let slots: u32 = 0
+    let states: Vec<str> = []
+    let transitions: Vec<ProtocolTransition> = []
+    let invariants: Vec<ProtocolInvariant> = []
+    let liveness: Vec<ProtocolLiveness> = []
+    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
+        let clause = advance(mut p)
+        let sp = clause.span
+        if clause.text == "slots" {
+            let _ = expect(mut p, .Colon, "':'")
+            if slots != 0 { push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "duplicate slots")) }
+            slots = protocol_number(mut p)
+        } else if clause.text == "states" {
+            let _ = expect(mut p, .Colon, "':'")
+            states.push(expect_ident(mut p, "state"))
+            while eat(mut p, .Pipe) { states.push(expect_ident(mut p, "state")) }
+        } else if clause.text == "transition" {
+            let action = expect_ident(mut p, "transition name")
+            let _ = expect(mut p, .Colon, "':'")
+            let from_state = expect_ident(mut p, "source state")
+            let _ = expect(mut p, .Arrow, "'->'")
+            let to_state = expect_ident(mut p, "destination state")
+            transitions.push(ProtocolTransition { name: action, from_state, to_state, span: sp })
+        } else if clause.text == "invariant" {
+            let inv = expect_ident(mut p, "invariant name")
+            let _ = expect(mut p, .Colon, "':'")
+            expect_word(mut p, "count")
+            let _ = expect(mut p, .LParen, "'('")
+            let state = expect_ident(mut p, "state")
+            let _ = expect(mut p, .RParen, "')'")
+            let op: BinOp = if eat(mut p, .EqEq) {
+                .Eq
+            } else {
+                let _ = expect(mut p, .LtEq, "'<=' or '=='")
+                .Le
+            }
+            let bound = protocol_number(mut p)
+            invariants.push(ProtocolInvariant { name: inv, state, op, bound, span: sp })
+        } else if clause.text == "liveness" {
+            let _ = expect(mut p, .Colon, "':'")
+            while !at_eof(p) {
+                let prop = expect_ident(mut p, "liveness property")
+                if prop == "no_deadlock" {
+                    liveness.push(.NoDeadlock)
+                } else if prop == "always_can_reach" {
+                    let _ = expect(mut p, .LParen, "'('")
+                    liveness.push(.AlwaysCanReach(expect_ident(mut p, "state")))
+                    let _ = expect(mut p, .RParen, "')'")
+                } else {
+                    push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "unknown liveness property '$prop'"))
+                }
+                if !eat(mut p, .Comma) { break }
+            }
+        } else {
+            push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "unknown protocol clause '${clause.text}'"))
+        }
+        let _ = expect(mut p, .Semi, "';'")
+    }
+    let _ = expect(mut p, .RBrace, "'}'")
+    if slots == 0 || states.is_empty() {
+        push_diag(mut p, mallow.diag.Diag.at("E0102", span, "protocol requires positive slots and states"))
+    }
+    p.module.protocols.push(ProtocolDecl { name, slots, states, transitions, invariants, liveness, span })
+}
+
+priv fn parse_enum_decl(mut p: Parser) {
+    let start_sp = peek_span(p)
+    let repr_attr = eat(mut p, .At)
+    if repr_attr {
+        expect_word(mut p, "repr")
+        let _ = expect(mut p, .LParen, "'('")
+    } else {
+        let _ = advance(mut p)
+    }
+    let name = if repr_attr { "" } else { expect_ident(mut p, "enum name") }
+    let repr: PrimType = .U32
+    if repr_attr || eat(mut p, .Colon) {
+        let r_sp = peek_span(p)
+        let r_name = expect_ident(mut p, "enum integer repr (u8, u16, u32, u64)")
+        if PrimType.parse(r_name) is .Some(pt) {
+            if pt is .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64 {
+                repr = pt
+            } else {
+                p.diags.push(mallow.diag.Diag.at("E0102", r_sp, "enum repr '$r_name' must be an integer type"))
+            }
+        } else {
+            p.diags.push(mallow.diag.Diag.at("E0102", r_sp, "unknown enum repr '$r_name'"))
+        }
+    }
+    if repr_attr {
+        let _ = expect(mut p, .RParen, "')'")
+        let _ = expect(mut p, .KwEnum, "'enum'")
+        name = expect_ident(mut p, "enum name")
+    }
+    let _ = expect(mut p, .LBrace, "'{'")
+    let variants: Vec<EnumVariant> = []
+    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
+        let vsp = peek_span(p)
+        let vname = expect_ident(mut p, "enum variant name")
+        let vval: Option<ExprId> = if eat(mut p, .Eq) {
+            .Some(parse_expr(mut p))
+        } else {
+            .None
+        }
+        variants.push(EnumVariant { name: vname, value: vval, span: vsp })
+        if !eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = expect(mut p, .RBrace, "'}'")
+    p.module.enums.push(EnumDecl { name, repr, repr_attr, variants, span: start_sp })
+}
+
+priv fn parse_component_decl(mut p: Parser) {
+    let start_sp = advance(mut p).span
+    let name = expect_ident(mut p, "component name")
+    let params: Vec<str> = []
+    if eat(mut p, .LParen) {
+        while !at_eof(p) && !(peek_kind(p) is .RParen) {
+            let pname = expect_ident_like(mut p, "component parameter name")
+            if !pname.is_empty() {
+                params.push(pname)
+            }
+            // Optional `: Type` annotation on component parameter
+            if eat(mut p, .Colon) {
+                let _ = parse_type(mut p)
+            }
+            if !eat(mut p, .Comma) {
+                break
+            }
+        }
+        let _ = expect(mut p, .RParen, "')'")
+    }
+    let body = parse_block(mut p)
+    p.module.components.push(ComponentDecl { name, params, body, span: start_sp })
+}
+
+priv fn parse_law_decl(mut p: Parser) {
+    let start_sp = advance(mut p).span
+    let name = expect_ident(mut p, "law name")
+    let equiv = peek_kind(p) is .Ident && peek_text(p) == "equiv"
+    if equiv { p.pos += 1 }
+    let params: Vec<Param> = []
+    if eat(mut p, .LParen) {
+        while !at_eof(p) && !(peek_kind(p) is .RParen) {
+            let psp = peek_span(p)
+            let pname = expect_ident(mut p, "law parameter name")
+            let _ = expect(mut p, .Colon, "':'")
+            let pty = parse_type(mut p)
+            params.push(Param { name: pname, ty: pty, span: psp })
+            if !eat(mut p, .Comma) {
+                break
+            }
+        }
+        let _ = expect(mut p, .RParen, "')'")
+    }
+    let for_proc: Option<str> = if eat(mut p, .KwFor) {
+        .Some(expect_ident(mut p, "procedure name"))
+    } else {
+        .None
+    }
+    let _ = expect(mut p, .LBrace, "'{'")
+    // Support `forall x: u64, y: u64 => expr` or `forall x: u64. expr` syntax inside law blocks!
+    while peek_kind(p) is .Ident && peek_text(p) == "forall" {
+        p.pos += 1
+        while !at_eof(p) {
+            let psp = peek_span(p)
+            let pname = expect_ident(mut p, "quantified variable name")
+            let _ = expect(mut p, .Colon, "':'")
+            let pty = parse_type(mut p)
+            params.push(Param { name: pname, ty: pty, span: psp })
+            if eat(mut p, .Comma) {
+                // Check if another `ident: type` follows or if the body expression begins
+                if (peek_kind(p) is .Ident) && (peek_kind_at(p, 1) is .Colon) {
+                    continue
+                }
+                break
+            }
+            if eat(mut p, .Dot) || eat(mut p, .FatArrow) || eat(mut p, .Semi) {
+                break
+            }
+            break
+        }
+    }
+    let expr = parse_law_expr(mut p)
+    let _ = expect(mut p, .RBrace, "'}'")
+    p.module.laws.push(LawDecl { name, equiv, params, for_proc, expr, span: start_sp })
+}
+
+priv fn parse_law_expr(mut p: Parser) -> ExprId {
+    let lhs = parse_expr(mut p)
+    if eat(mut p, .FatArrow) {
+        let sp = p.module.exprs[lhs.idx.to_u64()].span
+        let rhs = parse_law_expr(mut p)
+        // Desugar logical implication `A => B` as `(!A) || B`
+        let not_lhs = p.module.add_expr(Expr { kind: .Unary { op: .Not, operand: lhs }, span: sp })
+        return p.module.add_expr(Expr { kind: .Binary { op: .Or, lhs: not_lhs, rhs }, span: sp })
+    }
+    lhs
+}
+
+priv fn parse_proc_decl(mut p: Parser) {
+    let start_sp = peek_span(p)
+    let is_export = false
+    let is_inline = false
+    let is_io = false
+    let is_gpu = false
+    let is_unsafe = false
+
+    while !at_eof(p) {
+        let k = peek_kind(p)
+        if k is .KwExport {
+            is_export = true
+            p.pos += 1
+        } else if k is .KwInline {
+            is_inline = true
+            p.pos += 1
+        } else if k is .KwIo {
+            is_io = true
+            p.pos += 1
+        } else if k is .KwGpu {
+            is_gpu = true
+            p.pos += 1
+        } else if k is .KwUnsafe {
+            is_unsafe = true
+            p.pos += 1
+        } else if k is .Ident && (peek_text(p) == "entry" || peek_text(p) == "init") {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+
+    let _ = expect(mut p, .KwProc, "'proc'")
+    let name = expect_ident(mut p, "procedure name")
+
+    let kind: ProcKind = if is_unsafe {
+        .Unsafe
+    } else if is_gpu {
+        .Gpu
+    } else if is_inline {
+        .Inline
+    } else if is_io {
+        .Io
+    } else {
+        .Safe
+    }
+
+    if is_gpu && is_inline {
+        p.diags.push(mallow.diag.Diag.at("E0102", start_sp, "procedure '$name' cannot be both 'gpu' and 'inline'"))
+    }
+    if is_gpu && is_io {
+        p.diags.push(mallow.diag.Diag.at("E0102", start_sp, "procedure '$name' cannot be both 'gpu' and 'io'"))
+    }
+
+    let sig = parse_proc_signature(mut p, false, is_unsafe)
+    let body = parse_block(mut p)
+    p.module.procs.push(ProcDecl {
+        name
+        kind
+        is_export
+        params: sig.params
+        ret_ty: sig.ret_ty
+        workgroup_expr: sig.workgroup_expr
+        requires_clauses: sig.requires_clauses
+        ensures_clauses: sig.ensures_clauses
+        body
+        span: start_sp
+    })
+}
+
+// Inside nested type arguments the lexer token >> closes two types.
+priv fn close_type_arg(mut p: Parser) {
+    if peek_kind(p) is .Shr {
+        p.tokens[p.pos].kind = .Gt
+        p.tokens[p.pos].text = ">"
+    } else {
+        let _ = expect(mut p, .Gt, "'>'")
+    }
+}
+
+priv fn parse_type(mut p: Parser, unsafe_signature: bool = false) -> TypeId {
+    let sp = peek_span(p)
+
+    // Fixed array type: [T; N]
+    if eat(mut p, .LBracket) {
+        let elem = parse_type(mut p)
+        let _ = expect(mut p, .Semi, "';'")
+        let len_expr = parse_expr(mut p)
+        let _ = expect(mut p, .RBracket, "']'")
+        return p.module.add_type(TypeNode { kind: .Array { elem, len_expr }, span: sp })
+    }
+
+    let is_mut = false
+    if eat(mut p, .KwMut) {
+        is_mut = true
+    } else if peek_kind(p) is .Ident && peek_text(p) == "out" {
+        is_mut = true
+        p.pos += 1
+    } else if peek_kind(p) is .Ident && peek_text(p) == "readonly" {
+        p.pos += 1
+    }
+
+    let name = expect_ident(mut p, "type name")
+
+    if name == "opt" {
+        if !unsafe_signature {
+            push_diag(mut p, mallow.diag.Diag.at("E0302", sp, "nullable opt<T> is allowed only in unsafe proc signatures"))
+        }
+        let _ = expect(mut p, .Lt, "'<'")
+        let inner = parse_type(mut p)
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Opt(inner), span: sp })
+    }
+    if name == "slice" {
+        let _ = expect(mut p, .Lt, "'<'")
+        let elem = parse_type(mut p)
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Slice { elem, is_mut }, span: sp })
+    }
+    if name == "vram" {
+        let _ = expect(mut p, .Lt, "'<'")
+        let elem = parse_type(mut p)
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Vram { elem, is_mut }, span: sp })
+    }
+    if name == "buffer" {
+        let _ = expect(mut p, .Lt, "'<'")
+        let elem = parse_type(mut p)
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Buffer { elem, is_mut }, span: sp })
+    }
+    if name == "pool" {
+        let _ = expect(mut p, .Lt, "'<'")
+        let layout_name = expect_ident(mut p, "pool layout name")
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Pool { layout_name, is_mut }, span: sp })
+    }
+    if name == "ptr" {
+        if eat(mut p, .Lt) {
+            let target_name = expect_ident(mut p, "pointed layout or type name")
+            close_type_arg(mut p)
+            return p.module.add_type(TypeNode { kind: .Ptr { target_name, is_mut, is_bare: false }, span: sp })
+        }
+        return p.module.add_type(TypeNode { kind: .Ptr { target_name: "", is_mut, is_bare: true }, span: sp })
+    }
+    if name == "index" {
+        let _ = expect(mut p, .Lt, "'<'")
+        let r_sp = peek_span(p)
+        let r_name = expect_ident(mut p, "index width (u32 or u64)")
+        let repr: PrimType = if r_name == "u64" {
+            .U64
+        } else if r_name == "u32" {
+            .U32
+        } else {
+            p.diags.push(mallow.diag.Diag.at("E0102", r_sp, "index width must be 'u32' or 'u64', found '$r_name'"))
+            .U32
+        }
+        let pool_layout: str = ""
+        if eat(mut p, .KwIn) {
+            pool_layout = expect_ident(mut p, "pool layout name")
+        }
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Index { repr, pool_layout }, span: sp })
+    }
+    if name == "count" || name == "size" {
+        let _ = expect(mut p, .Lt, "'<'")
+        let r_name = expect_ident(mut p, "count/size width (u32 or u64)")
+        let repr: PrimType = if r_name == "u32" { .U32 } else { .U64 }
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Count { repr }, span: sp })
+    }
+    if name == "err" {
+        let _ = expect(mut p, .Lt, "'<'")
+        let r_name = expect_ident(mut p, "error integer type (i32 or i64)")
+        let repr: PrimType = PrimType.parse(r_name) ?? .I64
+        close_type_arg(mut p)
+        return p.module.add_type(TypeNode { kind: .Prim(repr), span: sp })
+    }
+
+    if PrimType.parse(name) is .Some(pt) {
+        return p.module.add_type(TypeNode { kind: .Prim(pt), span: sp })
+    }
+    p.module.add_type(TypeNode { kind: .Named(name), span: sp })
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<StmtId> {
+    let stmts: Vec<StmtId> = []
+    if !expect(mut p, .LBrace, "'{'") {
+        return stmts
+    }
+    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
+        let before = p.pos
+        if peek_kind(p) is .Semi {
+            p.pos += 1
+            continue
+        }
+        if parse_stmt(mut p) is .Some(sid) {
+            stmts.push(sid)
+        }
+        if p.pos == before {
+            p.pos += 1
+        }
+    }
+    let _ = expect(mut p, .RBrace, "'}'")
+    stmts
+}
+
+priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
+    let k = peek_kind(p)
+    let sp = peek_span(p)
+
+    if k is .KwLease {
+        return .Some(parse_lease_stmt(mut p))
+    }
+    if k is .KwSlot {
+        // Distinguish `slot x: T;` declaration from variable assignment `slot = ...;` / `slot += ...;`
+        if is_assign_stmt(p) {
+            return .Some(parse_assign_stmt(mut p))
+        }
+        return .Some(parse_slot_stmt(mut p))
+    }
+    if k is .KwShared {
+        return .Some(parse_shared_stmt(mut p))
+    }
+    if k is .KwIf {
+        return .Some(parse_if_stmt(mut p))
+    }
+    if k is .KwLoop {
+        if peek_kind_at(p, 1) is .Semi {
+            return .Some(parse_asm_stmt(mut p))
+        }
+        p.pos += 1
+        let body = parse_block(mut p)
+        return .Some(p.module.add_stmt(Stmt { kind: .Loop { body }, span: sp }))
+    }
+    if k is .KwWhile {
+        p.pos += 1
+        let cond = parse_expr(mut p)
+        let body = parse_block(mut p)
+        return .Some(p.module.add_stmt(Stmt { kind: .While { cond, body }, span: sp }))
+    }
+    if k is .KwFor {
+        return .Some(parse_for_stmt(mut p))
+    }
+    if k is .KwBreak {
+        p.pos += 1
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .Break, span: sp }))
+    }
+    if k is .KwContinue {
+        p.pos += 1
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .Continue, span: sp }))
+    }
+    if k is .KwReturn {
+        p.pos += 1
+        let value: Option<ExprId> = if peek_kind(p) is .Semi {
+            .None
+        } else {
+            .Some(parse_expr(mut p))
+        }
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .Return { value }, span: sp }))
+    }
+    if k is .KwComptime {
+        return .Some(parse_comptime_stmt(mut p))
+    }
+    if k is .KwMatch {
+        if !(peek_kind_at(p, 1) is .KwTarget) {
+            return .Some(parse_match_enum_stmt(mut p))
+        }
+        return .Some(parse_match_target_stmt(mut p))
+    }
+    if k is .Lt {
+        return .Some(parse_jsx_stmt(mut p))
+    }
+    if k is .At {
+        p.pos += 1
+        let gname = expect_ident_like(mut p, "global name")
+        let _ = expect(mut p, .Eq, "'='")
+        let val = parse_expr(mut p)
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .GlobalStore { name: gname, value: val }, span: sp }))
+    }
+    if k is .Dot && is_asm_ident(peek_kind_at(p, 1)) && (peek_kind_at(p, 2) is .Colon) {
+        p.pos += 1
+        let lname = advance(mut p).text
+        p.pos += 1
+        return .Some(p.module.add_stmt(Stmt { kind: .Label(".${lname}"), span: sp }))
+    }
+    if is_name_like(k) && (peek_kind_at(p, 1) is .Colon) {
+        let lname = advance(mut p).text
+        p.pos += 1
+        return .Some(p.module.add_stmt(Stmt { kind: .Label(lname), span: sp }))
+    }
+    if k is .Ident && peek_text(p) == "let" {
+        p.pos += 1
+        let cname = expect_ident_like(mut p, "comptime variable name")
+        let _ = expect(mut p, .Eq, "'='")
+        let cval = parse_expr(mut p)
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .ComptimeLet { name: cname, value: cval }, span: sp }))
+    }
+    if k is .Ident && peek_text(p) == "emit" {
+        p.pos += 1
+        let ty_name = expect_ident(mut p, "emit type (u8, i8, u16, i16, u32, i32, u64, i64)")
+        let pt = PrimType.parse(ty_name) ?? .U8
+        let _ = expect(mut p, .LParen, "'('")
+        let eval = parse_expr(mut p)
+        let _ = expect(mut p, .RParen, "')'")
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .Emit { ty: pt, value: eval }, span: sp }))
+    }
+    if k is .Ident && peek_text(p) == "check" {
+        p.pos += 1
+        let is_static = false
+        if peek_kind(p) is .Ident && peek_text(p) == "static" {
+            is_static = true
+            p.pos += 1
+        }
+        let cond = parse_expr(mut p)
+        let pair_tag: str = ""
+        if peek_kind(p) is .Ident && peek_text(p) == "pair" {
+            p.pos += 1
+            if peek_kind(p) is .StrLit {
+                pair_tag = advance(mut p).text
+            }
+        }
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .Check { cond, is_static, pair_tag }, span: sp }))
+    }
+    if k is .Ident && peek_text(p) == "compile_error" {
+        p.pos += 1
+        let _ = expect(mut p, .LParen, "'('")
+        let msg = parse_expr(mut p)
+        let _ = expect(mut p, .RParen, "')'")
+        let _ = expect(mut p, .Semi, "';'")
+        return .Some(p.module.add_stmt(Stmt { kind: .CompileError(msg), span: sp }))
+    }
+    if k is .Ident {
+        if is_assign_stmt(p) {
+            return .Some(parse_assign_stmt(mut p))
+        }
+        if peek_kind_at(p, 1) is .LParen {
+            let expr = parse_expr(mut p)
+            let _ = expect(mut p, .Semi, "';'")
+            return .Some(p.module.add_stmt(Stmt { kind: .ExprStmt(expr), span: sp }))
+        }
+        return .Some(parse_asm_stmt(mut p))
+    }
+    if is_name_like(k) && is_assign_stmt(p) {
+        return .Some(parse_assign_stmt(mut p))
+    }
+
+    let got = peek_text(p)
+    p.diags.push(mallow.diag.Diag.at("E0102", sp, "unexpected token '$got' at start of statement"))
+    p.pos += 1
+    sync_stmt(mut p)
+    .None
+}
+
+priv fn parse_lease_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    let saved = false
+    if peek_kind(p) is .Ident && peek_text(p) == "saved" {
+        saved = true
+        p.pos += 1
+    }
+    let name = expect_ident_like(mut p, "lease variable name")
+    let ty: Option<TypeId> = if eat(mut p, .Colon) {
+        .Some(parse_type(mut p))
+    } else {
+        .None
+    }
+    let init: Option<ExprId> = if eat(mut p, .Eq) {
+        .Some(parse_expr(mut p))
+    } else {
+        .None
+    }
+    // Optional register pool hint `from [r0, r1]` on unsafe/low-level leases
+    if peek_kind(p) is .Ident && peek_text(p) == "from" {
+        p.pos += 1
+        if eat(mut p, .LBracket) {
+            while !at_eof(p) && !(peek_kind(p) is .RBracket) {
+                let _ = advance(mut p)
+            }
+            let _ = expect(mut p, .RBracket, "']'")
+        }
+    }
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.add_stmt(Stmt { kind: .Lease { name, saved, ty, init }, span: sp })
+}
+
+priv fn parse_slot_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    let name = expect_ident_like(mut p, "slot variable name")
+    let _ = expect(mut p, .Colon, "':'")
+    let ty = parse_type(mut p)
+    let init: Option<ExprId> = if eat(mut p, .Eq) {
+        .Some(parse_expr(mut p))
+    } else {
+        .None
+    }
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.add_stmt(Stmt { kind: .Slot { name, ty, init }, span: sp })
+}
+
+priv fn parse_shared_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    let name = expect_ident_like(mut p, "shared memory name")
+    let _ = expect(mut p, .Colon, "':'")
+    let ty = parse_type(mut p)
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.add_stmt(Stmt { kind: .Shared { name, ty }, span: sp })
+}
+
+priv fn parse_if_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    let cond = parse_expr(mut p)
+    let then_body = parse_block(mut p)
+    let else_body: Vec<StmtId> = []
+    if eat(mut p, .KwElse) {
+        if peek_kind(p) is .KwIf {
+            else_body.push(parse_if_stmt(mut p))
+        } else {
+            else_body = parse_block(mut p)
+        }
+    }
+    p.module.add_stmt(Stmt { kind: .If { cond, then_body, else_body }, span: sp })
+}
+
+priv fn parse_for_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    let var = expect_ident_like(mut p, "loop variable")
+    let _ = expect(mut p, .KwIn, "'in'")
+    let start = parse_expr(mut p)
+    let inclusive = false
+    if eat(mut p, .DotDotEq) {
+        inclusive = true
+    } else {
+        let _ = expect(mut p, .DotDot, "'..' or '..='")
+    }
+    let end = parse_expr(mut p)
+    let body = parse_block(mut p)
+    p.module.add_stmt(Stmt { kind: .For { var, start, end, inclusive, body }, span: sp })
+}
+
+priv fn parse_comptime_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    if peek_kind(p) is .KwFor {
+        p.pos += 1
+        let var: str = ""
+        let var2: str = ""
+        if eat(mut p, .LParen) {
+            var = expect_ident_like(mut p, "first tuple loop variable")
+            let _ = expect(mut p, .Comma, "','")
+            var2 = expect_ident_like(mut p, "second tuple loop variable")
+            let _ = expect(mut p, .RParen, "')'")
+        } else {
+            var = expect_ident_like(mut p, "comptime loop variable")
+        }
+        let _ = expect(mut p, .KwIn, "'in'")
+        let start: Option<ExprId> = .None
+        let end: Option<ExprId> = .None
+        let inclusive = false
+        let iter_expr: Option<ExprId> = .None
+        if (peek_kind(p) is .Ident) && peek_text(p) == "range" && (peek_kind_at(p, 1) is .LParen) {
+            p.pos += 2
+            start = .Some(parse_expr(mut p))
+            let _ = expect(mut p, .Comma, "','")
+            end = .Some(parse_expr(mut p))
+            let _ = expect(mut p, .RParen, "')'")
+        } else {
+            let first = parse_expr(mut p)
+            if eat(mut p, .DotDotEq) {
+                start = .Some(first)
+                end = .Some(parse_expr(mut p))
+                inclusive = true
+            } else if eat(mut p, .DotDot) {
+                start = .Some(first)
+                end = .Some(parse_expr(mut p))
+            } else {
+                iter_expr = .Some(first)
+            }
+        }
+        let body = parse_block(mut p)
+        return p.module.add_stmt(Stmt {
+            kind: .ComptimeFor { var, var2, start, end, inclusive, iter_expr, body }
+            span: sp
+        })
+    }
+    let _ = expect(mut p, .KwIf, "'if'")
+    parse_comptime_if_after_kw(mut p, sp)
+}
+
+priv fn parse_comptime_if_after_kw(mut p: Parser, sp: mallow.diag.Span) -> StmtId {
+    let cond = parse_expr(mut p)
+    let then_body = parse_block(mut p)
+    let else_body: Vec<StmtId> = []
+    if eat(mut p, .KwElse) {
+        if peek_kind(p) is .KwComptime {
+            else_body.push(parse_comptime_stmt(mut p))
+        } else if peek_kind(p) is .KwIf {
+            let esp = advance(mut p).span
+            else_body.push(parse_comptime_if_after_kw(mut p, esp))
+        } else {
+            else_body = parse_block(mut p)
+        }
+    }
+    p.module.add_stmt(Stmt { kind: .ComptimeIf { cond, then_body, else_body }, span: sp })
+}
+
+priv fn parse_match_enum_stmt(mut p: Parser) -> StmtId {
+    let span = advance(mut p).span
+    let subject = parse_expr(mut p)
+    let _ = expect(mut p, .LBrace, "'{'")
+    let arms: Vec<MatchArm> = []
+    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
+        let before = p.pos
+        let sp = peek_span(p)
+        let patterns: Vec<str> = []
+        if peek_text(p) == "_" {
+            p.pos += 1
+        } else {
+            while !at_eof(p) {
+                let en = expect_ident(mut p, "enum name or '_'")
+                let _ = expect(mut p, .Dot, "'.'")
+                let variant = expect_ident(mut p, "enum variant")
+                patterns.push("$en.$variant")
+                if !eat(mut p, .Pipe) && !eat(mut p, .Comma) { break }
+            }
+        }
+        let _ = expect(mut p, .FatArrow, "'=>'")
+        let body: Vec<StmtId> = []
+        if peek_kind(p) is .LBrace {
+            body = parse_block(mut p)
+        } else if (peek_kind(p) is .IntLit | .FloatLit | .StrLit | .CharLit | .KwTrue | .KwFalse
+                   | .LParen | .Minus | .Bang | .Tilde | .Amp)
+            || (peek_kind(p) is .Ident && !is_assign_stmt(p) && peek_text(p) != "check" && peek_text(p) != "compile_error") {
+            let esp = peek_span(p)
+            let expr = parse_expr(mut p)
+            let _ = expect(mut p, .Semi, "';'")
+            body.push(p.module.add_stmt(Stmt { kind: .ExprStmt(expr), span: esp }))
+        } else if parse_stmt(mut p) is .Some(sid) {
+            body.push(sid)
+        }
+        arms.push(MatchArm { patterns, body, span: sp })
+        let _ = eat(mut p, .Comma)
+        if p.pos == before { p.pos += 1 }
+    }
+    let _ = expect(mut p, .RBrace, "'}'")
+    p.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms }, span })
+}
+
+priv fn parse_match_target_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    let _ = expect(mut p, .KwTarget, "'target'")
+    let _ = expect(mut p, .LBrace, "'{'")
+    let arms: Vec<TargetArm> = []
+    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
+        let before = p.pos
+        let asp = peek_span(p)
+        let arch_name = expect_ident(mut p, "target architecture or '_'")
+        let _ = expect(mut p, .FatArrow, "'=>'")
+        let body = parse_block(mut p)
+        let _ = eat(mut p, .Comma)
+        if arch_name == "_" {
+            arms.push(TargetArm { arch: .None, body, span: asp })
+        } else if TargetArch.parse(arch_name) is .Some(arch) {
+            arms.push(TargetArm { arch: .Some(arch), body, span: asp })
+        } else if !arch_name.is_empty() {
+            push_diag(mut p, mallow.diag.Diag.at("E0102", asp, "unknown target '$arch_name' in match target"))
+        }
+        if p.pos == before {
+            p.pos += 1
+        }
+    }
+    let _ = expect(mut p, .RBrace, "'}'")
+    p.module.add_stmt(Stmt { kind: .MatchTarget { arms }, span: sp })
+}
+
+priv fn legacy_jsx_migration_hint(tag: str) -> Option<str> {
+    if tag == "Loop" {
+        return .Some("legacy <Loop> was removed in Mallow; replace with `loop { ... }`")
+    }
+    if tag == "ForRange" || tag == "ForRangeFrom" {
+        return .Some("legacy <$tag> was removed in Mallow; replace with `for i in start..end { ... }`")
+    }
+    if tag == "RepeatDown" {
+        return .Some("legacy <RepeatDown> was removed in Mallow; replace with `while` or `for`")
+    }
+    if tag == "StackFrame" {
+        return .Some("legacy <StackFrame> was removed in Mallow; replace with typed `slot x: T;` or `slot arr: [T; N];`")
+    }
+    if tag == "Leave" {
+        return .Some("legacy <Leave /> was removed in Mallow; replace with `return;`")
+    }
+    .None
+}
+
+priv fn parse_jsx_stmt(mut p: Parser) -> StmtId {
+    let sp = advance(mut p).span
+    let tag = expect_ident(mut p, "JSX tag name")
+    let attrs: Vec<JsxAttr> = []
+
+    while !at_eof(p) && !(peek_kind(p) is .Gt | .SlashGt) {
+        let before = p.pos
+        let asp = peek_span(p)
+        let aname = expect_field_name(mut p, "JSX attribute name")
+        let _ = expect(mut p, .Eq, "'='")
+        let aval = if eat(mut p, .LBrace) {
+            let e = parse_expr(mut p)
+            let _ = expect(mut p, .RBrace, "'}'")
+            e
+        } else {
+            parse_primary(mut p)
+        }
+        attrs.push(JsxAttr { name: aname, value: aval, span: asp })
+        if p.pos == before {
+            p.pos += 1
+        }
+    }
+
+    let children: Vec<StmtId> = []
+    if eat(mut p, .SlashGt) {
+        // Self-closing tag
+    } else if eat(mut p, .Gt) {
+        while !at_eof(p) && !(peek_kind(p) is .LtSlash) {
+            let before = p.pos
+            if peek_kind(p) is .Semi {
+                p.pos += 1
+                continue
+            }
+            if parse_stmt(mut p) is .Some(sid) {
+                children.push(sid)
+            }
+            if p.pos == before {
+                p.pos += 1
+            }
+        }
+        if eat(mut p, .LtSlash) {
+            let close_sp = peek_span(p)
+            let close_tag = expect_ident(mut p, "closing JSX tag name")
+            if !close_tag.is_empty() && close_tag != tag {
+                p.diags.push(mallow.diag.Diag.at(
+                    "E0102",
+                    close_sp,
+                    "mismatched JSX closing tag '</$close_tag>'; expected '</$tag>'"
+                ))
+            }
+            let _ = expect(mut p, .Gt, "'>'")
+        } else {
+            p.diags.push(mallow.diag.Diag.at("E0102", sp, "unclosed JSX tag '<$tag>'"))
+        }
+    } else {
+        p.diags.push(mallow.diag.Diag.at("E0102", sp, "expected '>' or '/>' to close '<$tag'"))
+    }
+
+    if legacy_jsx_migration_hint(tag) is .Some(hint) {
+        p.diags.push(mallow.diag.Diag.with_help(
+            "E0103",
+            sp,
+            "deleted legacy safe construct '<$tag>' is not permitted in Mallow",
+            hint
+        ))
+    }
+
+    p.module.add_stmt(Stmt { kind: .Jsx { tag, attrs, children }, span: sp })
+}
+
+priv fn token_assign_op(k: TokenKind) -> Option<AssignOp> {
+    match k {
+        .Eq => .Some(.Assign)
+        .PlusEq => .Some(.AddAssign)
+        .MinusEq => .Some(.SubAssign)
+        .StarEq => .Some(.MulAssign)
+        .SlashEq => .Some(.DivAssign)
+        .PercentEq => .Some(.RemAssign)
+        .AmpEq => .Some(.AndAssign)
+        .PipeEq => .Some(.OrAssign)
+        .CaretEq => .Some(.XorAssign)
+        .ShlEq => .Some(.ShlAssign)
+        .ShrEq => .Some(.ShrAssign)
+        _ => .None
+    }
+}
+
+priv fn is_assign_stmt(p: Parser) -> bool {
+    let i: u64 = p.pos
+    let n = p.tokens.len()
+    if i >= n || !is_name_like(p.tokens[i].kind) {
+        return false
+    }
+    i += 1
+    while i < n {
+        let k = p.tokens[i].kind
+        if k is .Dot {
+            i += 1
+            if i < n && is_name_like(p.tokens[i].kind) {
+                i += 1
+            } else {
+                return false
+            }
+        } else if k is .LBracket {
+            let depth: u32 = 1
+            i += 1
+            while i < n && depth > 0 {
+                let bk = p.tokens[i].kind
+                if bk is .LBracket {
+                    depth += 1
+                } else if bk is .RBracket {
+                    depth -= 1
+                } else if bk is .Semi || bk is .LBrace || bk is .RBrace {
+                    return false
+                }
+                i += 1
+            }
+            if depth != 0 {
+                return false
+            }
+        } else {
+            break
+        }
+    }
+    if i < n {
+        token_assign_op(p.tokens[i].kind).is_some()
+    } else {
+        false
+    }
+}
+
+priv fn parse_assign_stmt(mut p: Parser) -> StmtId {
+    let sp = peek_span(p)
+    let base_tok = advance(mut p)
+    let target = p.module.add_expr(Expr { kind: .Ident(base_tok.text), span: base_tok.span })
+
+    while !at_eof(p) {
+        if eat(mut p, .Dot) {
+            let fsp = peek_span(p)
+            let field = expect_field_name(mut p, "field name")
+            target = p.module.add_expr(Expr { kind: .Field { base: target, field }, span: fsp })
+        } else if eat(mut p, .LBracket) {
+            let idx = parse_expr(mut p)
+            let isp = peek_span(p)
+            let _ = expect(mut p, .RBracket, "']'")
+            target = p.module.add_expr(Expr { kind: .Index { base: target, index: idx }, span: isp })
+        } else {
+            break
+        }
+    }
+
+    let op: AssignOp = if token_assign_op(peek_kind(p)) is .Some(aop) {
+        p.pos += 1
+        aop
+    } else {
+        p.diags.push(mallow.diag.Diag.at("E0102", peek_span(p), "expected assignment operator"))
+        .Assign
+    }
+    let value = parse_expr(mut p)
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.add_stmt(Stmt { kind: .Assign { target, op, value }, span: sp })
+}
+
+priv fn parse_asm_stmt(mut p: Parser) -> StmtId {
+    let first = advance(mut p)
+    let sp = first.span
+    let mnemonic = first.text
+    let prev_end = first.span.end
+    while (peek_kind(p) is .Dot) && peek_span(p).start == prev_end {
+        p.pos += 1
+        if is_asm_ident(peek_kind(p)) || (peek_kind(p) is .IntLit) {
+            let seg = advance(mut p)
+            mnemonic.push(".")
+            mnemonic.push(seg.text)
+            prev_end = seg.span.end
+        } else {
+            p.diags.push(mallow.diag.Diag.at("E0102", peek_span(p), "expected mnemonic modifier after '.'"))
+            break
+        }
+    }
+
+    let operands: Vec<str> = []
+    if !(peek_kind(p) is .Semi) {
+        let cur: str = ""
+        let depth: u32 = 0
+        while !at_eof(p) {
+            let k = peek_kind(p)
+            if depth == 0 && (k is .Semi || k is .RBrace) {
+                break
+            }
+            if depth == 0 && k is .Comma {
+                p.pos += 1
+                let trimmed = cur.trim()
+                if !trimmed.is_empty() {
+                    operands.push(trimmed)
+                }
+                cur = ""
+                continue
+            }
+            let tok = advance(mut p)
+            if tok.kind is .LBracket | .LParen | .LBrace {
+                depth += 1
+            } else if tok.kind is .RBracket | .RParen | .RBrace {
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            if !cur.is_empty() && needs_asm_space(cur, tok.kind) {
+                cur.push(" ")
+            }
+            cur.push(tok.text)
+        }
+        let trimmed = cur.trim()
+        if !trimmed.is_empty() {
+            operands.push(trimmed)
+        }
+    }
+    let _ = expect(mut p, .Semi, "';'")
+    p.module.add_stmt(Stmt { kind: .Asm { mnemonic, operands }, span: sp })
+}
+
+priv fn needs_asm_space(cur: str, next_kind: TokenKind) -> bool {
+    if cur.ends_with("[") || cur.ends_with("(") || cur.ends_with("{") || cur.ends_with(".") || cur.ends_with("%") {
+        return false
+    }
+    if next_kind is .RBracket | .RParen | .RBrace | .Comma | .Dot | .Colon {
+        return false
+    }
+    true
+}
+
+// =========================================================================
+// Expression Parsing (Recursive Descent with Standard Precedence)
+// =========================================================================
+
+priv fn parse_expr(mut p: Parser) -> ExprId {
+    parse_binary(mut p, 1)
+}
+
+// Higher numbers bind more tightly. Keep comparisons below bitwise operators.
+priv fn binary_operator(k: TokenKind) -> Option<(BinOp, u8)> {
+    match k {
+        .PipePipe => .Some((.Or, 1))
+        .AmpAmp => .Some((.And, 2))
+        .EqEq => .Some((.Eq, 3))
+        .BangEq => .Some((.Ne, 3))
+        .Lt => .Some((.Lt, 4))
+        .LtEq => .Some((.Le, 4))
+        .Gt => .Some((.Gt, 4))
+        .GtEq => .Some((.Ge, 4))
+        .Pipe => .Some((.BitOr, 5))
+        .Caret => .Some((.BitXor, 6))
+        .Amp => .Some((.BitAnd, 7))
+        .Shl => .Some((.Shl, 8))
+        .Shr => .Some((.Shr, 8))
+        .Plus => .Some((.Add, 9))
+        .Minus => .Some((.Sub, 9))
+        .Star => .Some((.Mul, 10))
+        .Slash => .Some((.Div, 10))
+        .Percent => .Some((.Rem, 10))
+        _ => .None
+    }
+}
+
+priv fn parse_binary(mut p: Parser, min_prec: u8) -> ExprId {
+    let lhs = parse_unary(mut p)
+    while true {
+        let .Some((op, prec)) = binary_operator(peek_kind(p)) else { break }
+        if prec < min_prec { break }
+        p.pos += 1
+        // Equal precedence stays in this loop, making every binary operator left-associative.
+        let rhs = parse_binary(mut p, prec + 1)
+        let span = p.module.exprs[lhs.idx.to_u64()].span
+        lhs = p.module.add_expr(Expr { kind: .Binary { op, lhs, rhs }, span })
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser) -> ExprId {
+    let op: UnOp = match peek_kind(p) {
+        .Minus => .Neg
+        .Bang => .Not
+        .Tilde => .BitNot
+        .Amp => .AddrOf
+        _ => return parse_postfix(mut p)
+    }
+    let span = peek_span(p)
+    p.pos += 1
+    let operand = parse_unary(mut p)
+    p.module.add_expr(Expr { kind: .Unary { op, operand }, span })
+}
+
+priv fn parse_postfix(mut p: Parser) -> ExprId {
+    let base = parse_primary(mut p)
+    while !at_eof(p) {
+        if eat(mut p, .Dot) {
+            let fsp = peek_span(p)
+            let field = expect_field_name(mut p, "field name")
+            if field == "raw" && eat(mut p, .LParen) {
+                let _ = expect(mut p, .RParen, "')'")
+                base = p.module.add_expr(Expr { kind: .Call { callee: ".raw", args: [base] }, span: fsp })
+            } else {
+                base = p.module.add_expr(Expr { kind: .Field { base, field }, span: fsp })
+            }
+        } else if eat(mut p, .LBracket) {
+            let idx = parse_expr(mut p)
+            let isp = peek_span(p)
+            let _ = expect(mut p, .RBracket, "']'")
+            base = p.module.add_expr(Expr { kind: .Index { base, index: idx }, span: isp })
+        } else {
+            break
+        }
+    }
+    base
+}
+
+priv fn parse_expr_list(mut p: Parser, close: TokenKind, mut items: Vec<ExprId>) {
+    while !at_eof(p) && peek_kind(p) != close {
+        items.push(parse_expr(mut p))
+        if !eat(mut p, .Comma) { break }
+    }
+}
+
+priv fn parse_primary(mut p: Parser) -> ExprId {
+    let sp = peek_span(p)
+    let k = peek_kind(p)
+
+    if k is .IntLit {
+        let tok = advance(mut p)
+        let val = parse_int_lit(tok.text) ?? 0
+        return p.module.add_expr(Expr { kind: .IntLit { value: val, raw: tok.text }, span: sp })
+    }
+    if k is .FloatLit {
+        let tok = advance(mut p)
+        return p.module.add_expr(Expr { kind: .FloatLit(tok.text), span: sp })
+    }
+    if k is .KwTrue {
+        p.pos += 1
+        return p.module.add_expr(Expr { kind: .BoolLit(true), span: sp })
+    }
+    if k is .KwFalse {
+        p.pos += 1
+        return p.module.add_expr(Expr { kind: .BoolLit(false), span: sp })
+    }
+    if k is .StrLit {
+        let tok = advance(mut p)
+        return p.module.add_expr(Expr { kind: .StrLit(tok.text), span: sp })
+    }
+    if k is .CharLit {
+        let tok = advance(mut p)
+        let v = std.num.parse_u8(tok.text) catch {
+            std.Malformed { .. } => 0u8
+            std.Overflow { .. } => 0u8
+        }
+        return p.module.add_expr(Expr { kind: .CharLit(v), span: sp })
+    }
+    if k is .LParen {
+        p.pos += 1
+        if eat(mut p, .RParen) {
+            return p.module.add_expr(Expr { kind: .Tuple([]), span: sp })
+        }
+        let first = parse_expr(mut p)
+        if eat(mut p, .Comma) {
+            let items: Vec<ExprId> = [first]
+            parse_expr_list(mut p, .RParen, mut items)
+            let _ = expect(mut p, .RParen, "')'")
+            return p.module.add_expr(Expr { kind: .Tuple(items), span: sp })
+        }
+        let _ = expect(mut p, .RParen, "')'")
+        return p.module.add_expr(Expr { kind: .Paren(first), span: sp })
+    }
+    if k is .LBracket {
+        p.pos += 1
+        let items: Vec<ExprId> = []
+        parse_expr_list(mut p, .RBracket, mut items)
+        let _ = expect(mut p, .RBracket, "']'")
+        return p.module.add_expr(Expr { kind: .ArrayLit(items), span: sp })
+    }
+    if k is .At {
+        p.pos += 1
+        let gname = expect_ident_like(mut p, "global name after '@'")
+        return p.module.add_expr(Expr { kind: .GlobalRef(gname), span: sp })
+    }
+    if k is .Dot && is_asm_ident(peek_kind_at(p, 1)) {
+        p.pos += 1
+        let lname = advance(mut p).text
+        return p.module.add_expr(Expr { kind: .Ident(".${lname}"), span: sp })
+    }
+    if is_name_like(k) {
+        // Explicit pool-tag cast: `index<Layout>(expr)`
+        if peek_text(p) == "index"
+            && peek_kind_at(p, 1) is .Lt
+            && peek_kind_at(p, 2) is .Ident
+            && peek_kind_at(p, 3) is .Gt
+            && peek_kind_at(p, 4) is .LParen {
+            p.pos += 2
+            let layout_name = advance(mut p).text
+            p.pos += 2
+            let arg = parse_expr(mut p)
+            let _ = expect(mut p, .RParen, "')'")
+            return p.module.add_expr(Expr { kind: .PoolTagCast { layout_name, arg }, span: sp })
+        }
+
+        let name = advance(mut p).text
+        if eat(mut p, .LParen) {
+            // Detect named call syntax `foo(a: x, b: y)` vs positional `foo(x, y)`
+            if is_name_like(peek_kind(p)) && (peek_kind_at(p, 1) is .Colon) {
+                let nargs: Vec<NamedArg> = []
+                while !at_eof(p) && !(peek_kind(p) is .RParen) {
+                    let asp = peek_span(p)
+                    let aname = expect_ident_like(mut p, "argument name")
+                    let _ = expect(mut p, .Colon, "':'")
+                    let aval = parse_expr(mut p)
+                    nargs.push(NamedArg { name: aname, value: aval, span: asp })
+                    if !eat(mut p, .Comma) {
+                        break
+                    }
+                }
+                let _ = expect(mut p, .RParen, "')'")
+                return p.module.add_expr(Expr { kind: .NamedCall { callee: name, args: nargs }, span: sp })
+            }
+            let args: Vec<ExprId> = []
+            parse_expr_list(mut p, .RParen, mut args)
+            let _ = expect(mut p, .RParen, "')'")
+            return p.module.add_expr(Expr { kind: .Call { callee: name, args }, span: sp })
+        }
+        return p.module.add_expr(Expr { kind: .Ident(name), span: sp })
+    }
+
+    let got = peek_text(p)
+    push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "expected expression, found '$got'"))
+    if !at_eof(p) && !(k is .Semi | .RBrace | .RParen | .RBracket | .Gt | .SlashGt) {
+        p.pos += 1
+    }
+    p.module.add_expr(Expr { kind: .IntLit { value: 0, raw: "0" }, span: sp })
+}

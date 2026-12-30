@@ -1,0 +1,213 @@
+namespace mallow.isa
+
+priv fn wire_address() -> MachAddress {
+    MachAddress { base: .Some(.Rdi), index: .Some(.R8), scale: 4, disp: -32, global_rid: .None }
+}
+
+priv fn wire_examples() -> Vec<MachInsn> {
+    let addr = wire_address()
+    let mem = MachMem { addr, width: .W64 }
+    let byte_mem = MachMem { addr, width: .W8 }
+    let vector_mem = MachVecMem { addr, bytes: 32 }
+    let xmm = MachVecOperand { reg: .V15, w: .W128 }
+    let ymm = MachVecOperand { reg: .V9, w: .W256 }
+    let zmm = MachVecOperand { reg: .V31, w: .W512 }
+    let full = MachVecMem { addr, bytes: 64 }
+    [
+        .Nop,
+        .Trap,
+        .Ret,
+        .Fence { op: .Mfence },
+        .MovReg { w: .W64, dst: .Rax, src: .R15 },
+        .MovImm { w: .W64, dst: .R11, imm: -1234567891234 },
+        .MovzxReg { dst_w: .W32, src_w: .W8, dst: .R8, src: .Rdi },
+        .MovsxReg { dst_w: .W64, src_w: .W32, dst: .R10, src: .Rsi },
+        .CmovReg { cond: .LeS, w: .W64, dst: .R9, src: .R14 },
+        .Xchg { w: .W64, lhs: .Rcx, rhs: .R11 },
+        .MovzxMem { dst_w: .W32, dst: .Rax, mem: byte_mem },
+        .MovsxMem { dst_w: .W64, dst: .Rsi, mem: byte_mem },
+        .LoadMem { w: .W64, dst: .Rbx, mem },
+        .StoreReg { w: .W8, mem: byte_mem, src: .R13 },
+        .StoreImm { w: .W64, mem, imm: -1 },
+        .Lea { w: .W64, dst: .R10, mem: MachMem {
+            addr: MachAddress { base: .None, index: .None, scale: 1, disp: 0, global_rid: .Some(42) }
+            width: .W64
+        } },
+        .AluReg { op: .Sar, w: .W32, dst: .R14, src: .Rcx },
+        .AluImm { op: .Sub, w: .W64, dst: .Rdx, imm: -257 },
+        .AluMem { op: .And, dst: .Rdx, mem },
+        .IncDec { is_inc: true, w: .W64, dst: .Rax },
+        .UnaryNot { dst: .R10 },
+        .Neg { w: .W32, dst: .Rdx },
+        .Bswap { w: .W64, dst: .R13 },
+        .ScalarReg { op: .Crc32, w: .W8, dst: .Rax, src: .Rbx },
+        .ScalarMem { op: .Bsr, dst: .Rcx, mem },
+        .RotateCL { right: true, w: .W64, dst: .Rbx },
+        .Shlx { w: .W64, dst: .R11, src: .Rax, count: .Rdx },
+        .Shrx { w: .W32, dst: .Rsi, src: .R9, count: .R10 },
+        .Sarx { w: .W64, dst: .Rbp, src: .Rsi, count: .R8 },
+        .Bzhi { w: .W64, dst: .R10, src: .R9, count: .R8 },
+        .KmovFromGpr { w: .W32, dst: .K7, src: .R10 },
+        .ImulReg { w: .W32, dst: .Rax, src: .Rcx },
+        .ImulImm { w: .W64, dst: .Rax, src: .Rbx, imm: -3 },
+        .Cqo { w: .W64 },
+        .DivU { w: .W32, divisor: .R8 },
+        .DivS { w: .W64, divisor: .R9 },
+        .Mul { w: .W32, src: .R11 },
+        .CmpReg { w: .W64, lhs: .Rax, rhs: .Rdi },
+        .CmpImm { w: .W32, lhs: .R9, imm: 65536 },
+        .CmpMem { lhs: .Rax, mem, reverse: true },
+        .TestReg { w: .W32, lhs: .Rax, rhs: .Rax },
+        .Jmp { target_pc: 0 },
+        .Jcc { cond: .LtU, target_pc: 7 },
+        .StackStore { reg: .Rbx, disp: 0, is_push: true },
+        .StackLoad { reg: .Rbp, disp: 24, is_pop: false },
+        .StackArrLoad { w: .W16, dst: .Rax, base_disp: 16, index: .R10, scale: 2 },
+        .StackArrStore { w: .W32, base_disp: 32, index: .R9, scale: 4, src: .R11 },
+        .CallerStackLoad { w: .W32, dst: .R15, caller_off: 0x12345678 },
+        .AdjRsp { delta: -32 },
+        .CallSafe { callee: 13, io: true, args: [
+            .Scalar,
+            .Ptr { reg: .Rsi, min_bytes: 64, writable: true },
+            .Slice { ptr_reg: .Rdx, len_reg: .Rcx, elem_size: 8, writable: false },
+        ], tail_call: false },
+        .IoSubmit { reg: .Rdi },
+        .IoReclaim { reg: .Rdi },
+        .VecLoadMasked { op: .Vmovdqu32, dst: zmm, mask: .K2, zeroing: true, mem: full },
+        .VecStoreMasked { op: .Vmovdqu64, src: zmm, mask: .K5, mem: full },
+        .VecLoad { op: .Vmovdqa, aligned: true, dst: ymm, mem: vector_mem },
+        .VecStore { op: .Vmovdqu, aligned: false, src: ymm, mem: vector_mem },
+        .GprToVec { op: .Vmovq, dst: xmm, src: .R10, w: .W64 },
+        .VecToGpr { op: .Vpmovmskb, dst: .R11, src: xmm, w: .W32, out_w: .W16 },
+        .VecPure { op: .RRR { op: .Vpxor, dst: ymm, lhs: ymm, rhs: ymm } },
+        .VecPtestMem { lhs: ymm, mem: vector_mem },
+        .VecAluMem { op: .Vpaddb, dst: ymm, lhs: ymm, mem: vector_mem },
+    ]
+}
+
+test "MWM1 schema matches live Lean and preserves little-endian caller width and offset" {
+    provide { mallow.verify.MwCert } {
+        assert mallow.verify.MwCert.schema_fingerprint() == MACH_SCHEMA_FINGERPRINT
+        let payload: Vec<u8> = []
+        encode_mach_insn(mut payload, .CallerStackLoad { w: .W32, dst: .R15, caller_off: 0x12345678 })
+        assert payload == [0x74, 0, 2, 15, 0x78, 0x56, 0x34, 0x12]
+        let wide: Vec<u8> = []
+        encode_mach_insn(mut wide, .CallerStackLoad { w: .W64, dst: .R15, caller_off: 0x12345678 })
+        assert wide == [0x74, 0, 3, 15, 0x78, 0x56, 0x34, 0x12]
+        assert mallow.verify.probe_mach_stream(encode_mach_stream([])) is .Ok(0)
+    }
+}
+
+test "every distinct MachInsn tag round trips individually and together through Lean" {
+    provide { mallow.verify.MwCert } {
+        let insns = wire_examples()
+        assert insns.len() == MACH_INSN_COUNT
+        let tags: Vec<u16> = []
+        for insn in insns {
+            let stream = encode_mach_stream([insn.clone()])
+            let tag = stream[18].to_u16() | (stream[19].to_u16() << 8)
+            assert !tags.contains(tag)
+            tags.push(tag)
+            assert mallow.verify.probe_mach_stream(stream) is .Ok(1)
+        }
+        assert mallow.verify.probe_mach_stream(encode_mach_stream(insns)) is .Ok(n) && n.to_u64() == MACH_INSN_COUNT
+    }
+}
+
+test "MWM1 pure vector shapes and mixed physical widths pass live Lean" {
+    provide { mallow.verify.MwCert } {
+        let x = MachVecOperand { reg: .V0, w: .W128 }
+        let y = MachVecOperand { reg: .V15, w: .W256 }
+        let stream = encode_mach_stream([
+            .VecPure { op: .Vzeroupper },
+            .VecPure { op: .RR { op: .Vpbroadcastq, dst: y, src: x } },
+            .VecPure { op: .RR { op: .Vptest, dst: y, src: y } },
+            .VecPure { op: .RRI { op: .Vextracti128, dst: x, src: y, imm: 1 } },
+            .VecPure { op: .RRI { op: .Vpshufd, dst: y, src: y, imm: 255 } },
+            .VecPure { op: .RRR { op: .Vpsrld, dst: y, lhs: y, rhs: x } },
+            .VecLoad { op: .Vpmovzxbd, aligned: false, dst: y, mem: MachVecMem { addr: wire_address(), bytes: 8 } },
+        ])
+        assert mallow.verify.probe_mach_stream(stream) is .Ok(7)
+    }
+}
+
+test "MWM1 rejects corrupt headers tags enums truncation and trailing bytes" {
+    provide { mallow.verify.MwCert } {
+        let stream = encode_mach_stream([.AluReg { op: .Add, w: .W64, dst: .Rax, src: .Rdi }])
+        // Magic, version, fingerprint, count, tag, opcode, width, both GPRs.
+        let offsets: Vec<u64> = [0, 4, 6, 17, 19, 20, 21, 22, 23]
+        for i in offsets {
+            let bad = stream.clone()
+            bad[i] = bad[i] ^ 255
+            assert mallow.verify.probe_mach_stream(bad) is .Err(.ParseError)
+        }
+        for n in 0..stream.len() {
+            assert mallow.verify.probe_mach_stream(stream.slice(0, n)) is .Err(.ParseError)
+        }
+        stream.push(0)
+        assert mallow.verify.probe_mach_stream(stream) is .Err(.ParseError)
+        let branch = encode_mach_stream([.Jcc { cond: .Eq, target_pc: 1 }])
+        branch[20] = 12
+        assert mallow.verify.probe_mach_stream(branch) is .Err(.ParseError)
+        let call = encode_mach_stream([.CallSafe { callee: 1, io: false, args: [], tail_call: false }])
+        call[28] = 255
+        assert mallow.verify.probe_mach_stream(call) is .Err(.ParseError)
+        let vector = encode_mach_stream([.GprToVec {
+            op: .Vmovd, dst: MachVecOperand { reg: .V0, w: .W128 }, src: .Rax, w: .W32
+        }])
+        vector[21] = 32
+        assert mallow.verify.probe_mach_stream(vector) is .Err(.ParseError)
+    }
+}
+
+test "well-formedness rejects legal enum bytes in illegal operand combinations" {
+    provide { mallow.verify.MwCert } {
+        let x = MachVecOperand { reg: .V0, w: .W128 }
+        let addr = wire_address()
+        let y = MachVecOperand { reg: .V1, w: .W256 }
+        let bad: Vec<MachInsn> = [
+            .MovReg { w: .W64, dst: .Rsp, src: .Rax },
+            .MovReg { w: .W64, dst: .Rax, src: .Rsp },
+            .AluReg { op: .Shr, w: .W64, dst: .Rax, src: .Rdx },
+            .CallerStackLoad { w: .W16, dst: .Rax, caller_off: 0 },
+            .StackArrLoad { w: .W16, dst: .Rax, base_disp: 0, index: .Rdx, scale: 3 },
+            .VecLoad { op: .Vmovss, aligned: false, dst: y, mem: MachVecMem { addr, bytes: 4 } },
+            .VecLoad { op: .Vbroadcastss, aligned: false, dst: y, mem: MachVecMem { addr, bytes: 32 } },
+            .VecStore { op: .Vmovss, aligned: false, src: x, mem: MachVecMem { addr, bytes: 1 } },
+            .VecStore { op: .Vmovaps, aligned: false, src: y, mem: MachVecMem { addr, bytes: 32 } },
+            .VecPure { op: .RRR { op: .Vminss, dst: y, lhs: y, rhs: y } },
+            .VecPure { op: .RR { op: .Vbroadcastss, dst: y, src: y } },
+            .VecAluMem { op: .Vmulps, dst: y, lhs: y, mem: MachVecMem { addr, bytes: 4 } },
+            .VecLoad { op: .Vmovdqa, aligned: false, dst: x, mem: MachVecMem { addr, bytes: 16 } },
+            .VecStore { op: .Vmovdqu, aligned: false, src: x, mem: MachVecMem { addr, bytes: 32 } },
+            .VecAluMem { op: .Vpaddb, dst: x, lhs: x, mem: MachVecMem { addr, bytes: 32 } },
+            .VecAluMem { op: .Vpminsw, dst: x, lhs: MachVecOperand { reg: .V1, w: .W256 }, mem: MachVecMem { addr, bytes: 16 } },
+            .VecPure { op: .RRI { op: .Vextracti128, dst: x, src: x, imm: 0 } },
+            .VecToGpr { op: .Vpmovmskb, dst: .Rcx, src: x, w: .W32, out_w: .W8 },
+        ]
+        for insn in bad {
+            assert mallow.verify.probe_mach_stream(encode_mach_stream([insn.clone()])) is .Err(.Rejected)
+        }
+    }
+}
+
+test "MWM1 admits narrow local slots only for the corresponding scalar array accesses" {
+    provide { mallow.verify.MwCert } {
+        let addr = MachAddress { base: .Some(.Rsp), index: .None, scale: 1, disp: 8, global_rid: .None }
+        let byte = MachMem { addr, width: .W8 }
+        let word = MachMem { addr, width: .W32 }
+        assert mallow.verify.check_mach_insns([
+            .MovzxMem { dst_w: .W64, dst: .Rax, mem: byte },
+            .LoadMem { w: .W32, dst: .Rax, mem: word },
+            .StoreReg { w: .W8, mem: byte, src: .Rax },
+        ]) is .Ok
+        let bad: Vec<MachInsn> = [
+            .Lea { w: .W64, dst: .Rax, mem: byte },
+            .MovsxMem { dst_w: .W64, dst: .Rax, mem: byte },
+            .LoadMem { w: .W64, dst: .Rax, mem: word },
+            .StoreReg { w: .W32, mem: byte, src: .Rax },
+            .LoadMem { w: .W64, dst: .Rax, mem: MachMem { addr, width: .W64 } },
+        ]
+        for i in bad { assert mallow.verify.check_mach_insns([i.clone()]) is .Rejected }
+    }
+}

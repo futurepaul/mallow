@@ -1,0 +1,327 @@
+// examples/assemblium/abi.mlw
+// Strangler Fig replacement for abedelez/assemblium/include/abi.inc + syscall.inc
+// Comptime layouts + Tier-1 laws make struct offset drift impossible.
+
+target x86_64;
+
+// ============================================================================
+// Page, Memory & Browser Constants
+// ============================================================================
+const PAGE_SIZE            = 4096;
+const PROT_NONE            = 0;
+const PROT_READ            = 1;
+const PROT_WRITE           = 2;
+const PROT_RW              = 3;
+const PROT_EXEC            = 4;
+const PROT_RX              = 5;
+const MAP_SHARED           = 0x01;
+const MAP_PRIVATE          = 0x02;
+const MAP_ANONYMOUS        = 0x20;
+const MAP_PRIV_ANON        = 0x22;
+
+const STDIN_FD             = 0;
+const STDOUT_FD            = 1;
+const STDERR_FD            = 2;
+
+const URL_MAX_LEN          = 1024;
+const HOST_MAX_LEN         = 256;
+const PATH_MAX_LEN         = 768;
+const CTYPE_MAX_LEN        = 128;
+
+const SCHEME_HTTP          = 1;
+const SCHEME_HTTPS         = 2;
+const SCHEME_FILE          = 3;
+
+// Linux x86-64 syscall numbers
+const SYS_read             = 0;
+const SYS_write            = 1;
+const SYS_open             = 2;
+const SYS_close            = 3;
+const SYS_stat             = 4;
+const SYS_fstat            = 5;
+const SYS_poll             = 7;
+const SYS_lseek            = 8;
+const SYS_mmap             = 9;
+const SYS_mprotect         = 10;
+const SYS_munmap           = 11;
+const SYS_ioctl            = 16;
+const SYS_pread64          = 17;
+const SYS_pwrite64         = 18;
+const SYS_sched_yield      = 24;
+const SYS_nanosleep        = 35;
+const SYS_getpid           = 39;
+const SYS_socket           = 41;
+const SYS_connect          = 42;
+const SYS_accept           = 43;
+const SYS_sendto           = 44;
+const SYS_recvfrom         = 45;
+const SYS_sendmsg          = 46;
+const SYS_recvmsg          = 47;
+const SYS_shutdown         = 48;
+const SYS_bind             = 49;
+const SYS_listen           = 50;
+const SYS_getsockname      = 51;
+const SYS_socketpair       = 53;
+const SYS_setsockopt       = 54;
+const SYS_clone            = 56;
+const SYS_fork             = 57;
+const SYS_exit             = 60;
+const SYS_wait4            = 61;
+const SYS_kill             = 62;
+const SYS_fcntl            = 72;
+const SYS_fsync            = 74;
+const SYS_ftruncate        = 77;
+const SYS_prctl            = 157;
+const SYS_futex            = 202;
+const SYS_getdents64       = 217;
+const SYS_clock_gettime    = 228;
+const SYS_exit_group       = 231;
+const SYS_openat           = 257;
+const SYS_mkdirat          = 258;
+const SYS_unlinkat         = 263;
+const SYS_renameat         = 264;
+const SYS_unshare          = 272;
+const SYS_seccomp          = 317;
+const SYS_getrandom        = 318;
+const SYS_memfd_create     = 319;
+const SYS_landlock_create_ruleset = 444;
+const SYS_landlock_add_rule       = 445;
+const SYS_landlock_restrict_self  = 446;
+
+const AT_FDCWD             = -100;
+const CLOCK_REALTIME       = 0;
+const CLOCK_MONOTONIC      = 1;
+const EINTR                = 4;
+const EAGAIN               = 11;
+const STAT_SIZE            = 144;
+const STAT_ST_SIZE         = 48;
+const PR_SET_NO_NEW_PRIVS  = 38;
+const SECCOMP_SET_MODE_FILTER = 1;
+
+// ============================================================================
+// Core ABI Layouts (auto-computed offsets, zero manual %define arithmetic)
+// ============================================================================
+layout Arena {
+  base: ptr,
+  used: u64,
+  cap:  u64,
+}
+
+layout Url {
+  scheme:          u32,
+  port:            u32,
+  host_len:        u32,
+  path_len:        u32,
+  host:            [u8; 256],
+  path:            [u8; 768],
+  // Explicit Strangler Fig ABI pad: 272 + 768 = 1040, but Assemblium's abi.inc defined URL_SIZE = 1088
+  _assemblium_pad: [u8; 48],
+}
+
+layout HttpResponse {
+  status:          u32,
+  used_tls:        u32,
+  body_ptr:        ptr,
+  body_len:        u64,
+  body_cap:        u64,
+  elapsed_us:      u64,
+  final_url_len:   u32,
+  ctype_len:       u32,
+  final_url:       [u8; 1024],
+  ctype:           [u8; 128],
+  // Explicit Strangler Fig ABI gap: 1072 + 128 = 1200, but Assemblium's abi.inc jumped RESP_USED_H2 to 1280
+  _assemblium_gap: [u8; 80],
+  used_h2:         u32,
+  cert_verified:   u32,
+  dns_us:          u32,
+  tls_us:          u32,
+  raw_wire_len:    u64,
+  used_h3:         u32,
+  _pad_tail:       u32,
+}
+
+// Blood-style generational pool header (pure data — zero pointers in memory)
+layout GenPool {
+  generation: u64,
+  used:       u64,
+  cap:        u64,
+}
+
+// ============================================================================
+// DOM Constants & Packed ABI Layouts (matching abedelez/assemblium/include/abi.inc)
+// ============================================================================
+const DOM_MAX_NODES        = 131072;
+const DOM_MAX_ATTRS        = 131072;
+const DOM_MAX_IMAGES       = 128;
+const DOM_MAX_CSS_RULES    = 65536;
+const DOM_ARENA_CAP        = 8 * 1024 * 1024;
+const CSS_RULE_SIZE        = 96;
+
+const NODE_ELEMENT         = 1;
+const NODE_TEXT            = 2;
+const NODE_DOCUMENT        = 3;
+
+const TAG_NONE             = 0;
+const TAG_UNKNOWN          = 56;
+const TAG_AUDIO            = 57;
+
+// Packed DomNode (128 bytes exact; notice `input_buf: ptr` sits at unaligned offset 108!)
+packed layout DomNode {
+  node_type:        u32,
+  tag_id:           u32,
+  parent:           i32,
+  first_child:      i32,
+  last_child:       i32,
+  next_sibling:     i32,
+  text_ptr:         ptr,
+  text_len:         u32,
+  flags:            u32,
+  first_attr:       i32,
+  style_flex_dir:   u8,
+  style_flex_just:  u8,
+  style_flex_align: u8,
+  style_flex_grow:  u8,
+  style_fg:         u32,
+  style_bg:         u32,
+  style_display:    u8,
+  style_weight:     u8,
+  style_italic:     u8,
+  style_align:      u8,
+  style_scale:      u8,
+  style_flags:      u8,
+  style_radius:     u8,
+  style_flex_gap:   u8,
+  style_border_col: u32,
+  style_m_top:      u32,
+  style_m_bot:      u32,
+  style_m_left:     u32,
+  style_m_right:    u32,
+  style_p_top:      u32,
+  style_p_bot:      u32,
+  style_p_left:     u32,
+  style_p_right:    u32,
+  img_index:        i32,
+  js_click_fn:      i32,
+  input_buf:        ptr,
+  input_len:        u32,
+  js_click_src:     ptr,
+}
+
+layout DomAttr {
+  name_ptr: ptr,
+  name_len: u32,
+  next:     i32,
+  val_ptr:  ptr,
+  val_len:  u32,
+  _pad:     u32,
+}
+
+layout ImageAsset {
+  pixels:     ptr,
+  alloc_size: u64,
+  width:      u32,
+  height:     u32,
+  src_ptr:    ptr,
+  src_len:    u32,
+  valid:      u32,
+  _pad:       u64,
+}
+
+layout DomDoc {
+  arena:          Arena,
+  nodes_ptr:      ptr,
+  node_count:     u32,
+  node_cap:       u32,
+  attrs_ptr:      ptr,
+  attr_count:     u32,
+  attr_cap:       u32,
+  title_ptr:      ptr,
+  title_len:      u32,
+  body_node:      i32,
+  images_ptr:     ptr,
+  image_count:    u32,
+  image_cap:      u32,
+  css_rules_ptr:  ptr,
+  css_rule_count: u32,
+  css_rule_cap:   u32,
+  js_vm_ptr:      ptr,
+  base_url_ptr:   ptr,
+  raw_html_ptr:   ptr,
+  raw_html_len:   u32,
+  dirty:          u32,
+  ext_css_count:  u32,
+  _reserved:      [u8; 116],
+}
+
+// ============================================================================
+// Tier-1 ABI Laws — binary parity with abedelez/assemblium/include/abi.inc
+// ============================================================================
+law page_size_pow2 {
+  is_pow2(PAGE_SIZE) && PAGE_SIZE == 4096
+}
+
+law arena_abi_exact {
+  sizeof(Arena) == 24
+    && offsetof(Arena, base) == 0
+    && offsetof(Arena, used) == 8
+    && offsetof(Arena, cap)  == 16
+}
+
+law url_abi_exact {
+  sizeof(Url) == 1088
+    && offsetof(Url, scheme) == 0
+    && offsetof(Url, host)   == 16
+    && offsetof(Url, path)   == 272
+}
+
+law dom_node_abi_exact {
+  sizeof(DomNode) == 128
+    && is_pow2(sizeof(DomNode))
+    && log2(sizeof(DomNode)) == 7
+    && offsetof(DomNode, text_ptr)     == 24
+    && offsetof(DomNode, first_attr)   == 40
+    && offsetof(DomNode, style_scale)  == 60
+    && offsetof(DomNode, img_index)    == 100
+    && offsetof(DomNode, input_buf)    == 108
+    && offsetof(DomNode, js_click_src) == 120
+}
+
+law dom_attr_abi_exact {
+  sizeof(DomAttr) == 32
+    && is_pow2(sizeof(DomAttr))
+    && log2(sizeof(DomAttr)) == 5
+    && offsetof(DomAttr, name_len) == 8
+    && offsetof(DomAttr, next)     == 12
+    && offsetof(DomAttr, val_ptr)  == 16
+    && offsetof(DomAttr, val_len)  == 24
+}
+
+law image_asset_abi_exact {
+  sizeof(ImageAsset) == 48
+    && offsetof(ImageAsset, alloc_size) == 8
+    && offsetof(ImageAsset, valid)      == 36
+}
+
+law dom_doc_abi_exact {
+  sizeof(DomDoc) == 256
+    && offsetof(DomDoc, arena)          == 0
+    && offsetof(DomDoc, nodes_ptr)      == 24
+    && offsetof(DomDoc, attrs_ptr)      == 40
+    && offsetof(DomDoc, body_node)      == 68
+    && offsetof(DomDoc, images_ptr)     == 72
+    && offsetof(DomDoc, css_rules_ptr)  == 88
+    && offsetof(DomDoc, raw_html_ptr)   == 120
+    && offsetof(DomDoc, dirty)          == 132
+    && offsetof(DomDoc, ext_css_count)  == 136
+}
+
+// Notice: in Assemblium's abi.inc, the comment still said "(1280 bytes)"
+// while fields grew to RESP_USED_H3 = 1304. Mallow proves exact offsets!
+law http_response_abi_exact {
+  offsetof(HttpResponse, body_ptr)     == 8
+    && offsetof(HttpResponse, final_url) == 48
+    && offsetof(HttpResponse, ctype)     == 1072
+    && offsetof(HttpResponse, used_h2)   == 1280
+    && offsetof(HttpResponse, used_h3)   == 1304
+    && sizeof(HttpResponse)              == 1312
+}

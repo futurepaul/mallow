@@ -1,0 +1,848 @@
+namespace mallow.isa
+
+pub fn MachReg.to_u8(r: MachReg) -> u8 {
+    match r {
+        .Rax => 0
+        .Rbx => 1
+        .Rcx => 2
+        .Rdx => 3
+        .Rsi => 4
+        .Rdi => 5
+        .Rbp => 6
+        .Rsp => 7
+        .R8 => 8
+        .R9 => 9
+        .R10 => 10
+        .R11 => 11
+        .R12 => 12
+        .R13 => 13
+        .R14 => 14
+        .R15 => 15
+    }
+}
+
+pub fn MachReg.from_u8(n: u8) -> Option<MachReg> {
+    match n {
+        0 => .Some(.Rax)
+        1 => .Some(.Rbx)
+        2 => .Some(.Rcx)
+        3 => .Some(.Rdx)
+        4 => .Some(.Rsi)
+        5 => .Some(.Rdi)
+        6 => .Some(.Rbp)
+        7 => .Some(.Rsp)
+        8 => .Some(.R8)
+        9 => .Some(.R9)
+        10 => .Some(.R10)
+        11 => .Some(.R11)
+        12 => .Some(.R12)
+        13 => .Some(.R13)
+        14 => .Some(.R14)
+        15 => .Some(.R15)
+        _ => .None
+    }
+}
+
+pub fn MachReg.name64(r: MachReg) -> str {
+    match r {
+        .Rax => "rax"
+        .Rbx => "rbx"
+        .Rcx => "rcx"
+        .Rdx => "rdx"
+        .Rsi => "rsi"
+        .Rdi => "rdi"
+        .Rbp => "rbp"
+        .Rsp => "rsp"
+        .R8 => "r8"
+        .R9 => "r9"
+        .R10 => "r10"
+        .R11 => "r11"
+        .R12 => "r12"
+        .R13 => "r13"
+        .R14 => "r14"
+        .R15 => "r15"
+    }
+}
+
+pub fn MachReg.name32(r: MachReg) -> str {
+    match r {
+        .Rax => "eax"
+        .Rbx => "ebx"
+        .Rcx => "ecx"
+        .Rdx => "edx"
+        .Rsi => "esi"
+        .Rdi => "edi"
+        .Rbp => "ebp"
+        .Rsp => "esp"
+        .R8 => "r8d"
+        .R9 => "r9d"
+        .R10 => "r10d"
+        .R11 => "r11d"
+        .R12 => "r12d"
+        .R13 => "r13d"
+        .R14 => "r14d"
+        .R15 => "r15d"
+    }
+}
+
+pub fn MachReg.name16(r: MachReg) -> str {
+    match r {
+        .Rax => "ax"
+        .Rbx => "bx"
+        .Rcx => "cx"
+        .Rdx => "dx"
+        .Rsi => "si"
+        .Rdi => "di"
+        .Rbp => "bp"
+        .Rsp => "sp"
+        .R8 => "r8w"
+        .R9 => "r9w"
+        .R10 => "r10w"
+        .R11 => "r11w"
+        .R12 => "r12w"
+        .R13 => "r13w"
+        .R14 => "r14w"
+        .R15 => "r15w"
+    }
+}
+
+pub fn MachReg.name8(r: MachReg) -> str {
+    match r {
+        .Rax => "al"
+        .Rbx => "bl"
+        .Rcx => "cl"
+        .Rdx => "dl"
+        .Rsi => "sil"
+        .Rdi => "dil"
+        .Rbp => "bpl"
+        .Rsp => "spl"
+        .R8 => "r8b"
+        .R9 => "r9b"
+        .R10 => "r10b"
+        .R11 => "r11b"
+        .R12 => "r12b"
+        .R13 => "r13b"
+        .R14 => "r14b"
+        .R15 => "r15b"
+    }
+}
+
+pub fn MachReg.is_callee_saved(r: MachReg) -> bool {
+    r is .Rbx | .Rbp | .R12 | .R13 | .R14 | .R15
+}
+
+pub fn MachReg.is_caller_saved(r: MachReg) -> bool {
+    !(r.is_callee_saved()) && !(r is .Rsp)
+}
+
+/// SysV AMD64 integer argument register order: rdi, rsi, rdx, rcx, r8, r9.
+pub fn sysv_arg_reg(idx: u8) -> Option<MachReg> {
+    match idx {
+        0 => .Some(.Rdi)
+        1 => .Some(.Rsi)
+        2 => .Some(.Rdx)
+        3 => .Some(.Rcx)
+        4 => .Some(.R8)
+        5 => .Some(.R9)
+        _ => .None
+    }
+}
+
+/// Parsed GPR register spelling with bit width and high-byte marker.
+@derive(Copy, Eq, Show)
+pub struct RegInfo {
+    pub family: MachReg
+    pub bits: u8
+    pub is_high8: bool
+}
+
+pub fn parse_gpr(raw: str) -> Option<RegInfo> {
+    let s = raw.trim()
+    // 64-bit
+    if s == "rax" { return .Some(RegInfo { family: .Rax, bits: 64, is_high8: false }) }
+    if s == "rbx" { return .Some(RegInfo { family: .Rbx, bits: 64, is_high8: false }) }
+    if s == "rcx" { return .Some(RegInfo { family: .Rcx, bits: 64, is_high8: false }) }
+    if s == "rdx" { return .Some(RegInfo { family: .Rdx, bits: 64, is_high8: false }) }
+    if s == "rsi" { return .Some(RegInfo { family: .Rsi, bits: 64, is_high8: false }) }
+    if s == "rdi" { return .Some(RegInfo { family: .Rdi, bits: 64, is_high8: false }) }
+    if s == "rbp" { return .Some(RegInfo { family: .Rbp, bits: 64, is_high8: false }) }
+    if s == "rsp" { return .Some(RegInfo { family: .Rsp, bits: 64, is_high8: false }) }
+    if s == "r8" { return .Some(RegInfo { family: .R8, bits: 64, is_high8: false }) }
+    if s == "r9" { return .Some(RegInfo { family: .R9, bits: 64, is_high8: false }) }
+    if s == "r10" { return .Some(RegInfo { family: .R10, bits: 64, is_high8: false }) }
+    if s == "r11" { return .Some(RegInfo { family: .R11, bits: 64, is_high8: false }) }
+    if s == "r12" { return .Some(RegInfo { family: .R12, bits: 64, is_high8: false }) }
+    if s == "r13" { return .Some(RegInfo { family: .R13, bits: 64, is_high8: false }) }
+    if s == "r14" { return .Some(RegInfo { family: .R14, bits: 64, is_high8: false }) }
+    if s == "r15" { return .Some(RegInfo { family: .R15, bits: 64, is_high8: false }) }
+    // 32-bit
+    if s == "eax" { return .Some(RegInfo { family: .Rax, bits: 32, is_high8: false }) }
+    if s == "ebx" { return .Some(RegInfo { family: .Rbx, bits: 32, is_high8: false }) }
+    if s == "ecx" { return .Some(RegInfo { family: .Rcx, bits: 32, is_high8: false }) }
+    if s == "edx" { return .Some(RegInfo { family: .Rdx, bits: 32, is_high8: false }) }
+    if s == "esi" { return .Some(RegInfo { family: .Rsi, bits: 32, is_high8: false }) }
+    if s == "edi" { return .Some(RegInfo { family: .Rdi, bits: 32, is_high8: false }) }
+    if s == "ebp" { return .Some(RegInfo { family: .Rbp, bits: 32, is_high8: false }) }
+    if s == "esp" { return .Some(RegInfo { family: .Rsp, bits: 32, is_high8: false }) }
+    if s == "r8d" { return .Some(RegInfo { family: .R8, bits: 32, is_high8: false }) }
+    if s == "r9d" { return .Some(RegInfo { family: .R9, bits: 32, is_high8: false }) }
+    if s == "r10d" { return .Some(RegInfo { family: .R10, bits: 32, is_high8: false }) }
+    if s == "r11d" { return .Some(RegInfo { family: .R11, bits: 32, is_high8: false }) }
+    if s == "r12d" { return .Some(RegInfo { family: .R12, bits: 32, is_high8: false }) }
+    if s == "r13d" { return .Some(RegInfo { family: .R13, bits: 32, is_high8: false }) }
+    if s == "r14d" { return .Some(RegInfo { family: .R14, bits: 32, is_high8: false }) }
+    if s == "r15d" { return .Some(RegInfo { family: .R15, bits: 32, is_high8: false }) }
+    // 16-bit
+    if s == "ax" { return .Some(RegInfo { family: .Rax, bits: 16, is_high8: false }) }
+    if s == "bx" { return .Some(RegInfo { family: .Rbx, bits: 16, is_high8: false }) }
+    if s == "cx" { return .Some(RegInfo { family: .Rcx, bits: 16, is_high8: false }) }
+    if s == "dx" { return .Some(RegInfo { family: .Rdx, bits: 16, is_high8: false }) }
+    if s == "si" { return .Some(RegInfo { family: .Rsi, bits: 16, is_high8: false }) }
+    if s == "di" { return .Some(RegInfo { family: .Rdi, bits: 16, is_high8: false }) }
+    if s == "bp" { return .Some(RegInfo { family: .Rbp, bits: 16, is_high8: false }) }
+    if s == "sp" { return .Some(RegInfo { family: .Rsp, bits: 16, is_high8: false }) }
+    if s == "r8w" { return .Some(RegInfo { family: .R8, bits: 16, is_high8: false }) }
+    if s == "r9w" { return .Some(RegInfo { family: .R9, bits: 16, is_high8: false }) }
+    if s == "r10w" { return .Some(RegInfo { family: .R10, bits: 16, is_high8: false }) }
+    if s == "r11w" { return .Some(RegInfo { family: .R11, bits: 16, is_high8: false }) }
+    if s == "r12w" { return .Some(RegInfo { family: .R12, bits: 16, is_high8: false }) }
+    if s == "r13w" { return .Some(RegInfo { family: .R13, bits: 16, is_high8: false }) }
+    if s == "r14w" { return .Some(RegInfo { family: .R14, bits: 16, is_high8: false }) }
+    if s == "r15w" { return .Some(RegInfo { family: .R15, bits: 16, is_high8: false }) }
+    // 8-bit low
+    if s == "al" { return .Some(RegInfo { family: .Rax, bits: 8, is_high8: false }) }
+    if s == "bl" { return .Some(RegInfo { family: .Rbx, bits: 8, is_high8: false }) }
+    if s == "cl" { return .Some(RegInfo { family: .Rcx, bits: 8, is_high8: false }) }
+    if s == "dl" { return .Some(RegInfo { family: .Rdx, bits: 8, is_high8: false }) }
+    if s == "sil" { return .Some(RegInfo { family: .Rsi, bits: 8, is_high8: false }) }
+    if s == "dil" { return .Some(RegInfo { family: .Rdi, bits: 8, is_high8: false }) }
+    if s == "bpl" { return .Some(RegInfo { family: .Rbp, bits: 8, is_high8: false }) }
+    if s == "spl" { return .Some(RegInfo { family: .Rsp, bits: 8, is_high8: false }) }
+    if s == "r8b" { return .Some(RegInfo { family: .R8, bits: 8, is_high8: false }) }
+    if s == "r9b" { return .Some(RegInfo { family: .R9, bits: 8, is_high8: false }) }
+    if s == "r10b" { return .Some(RegInfo { family: .R10, bits: 8, is_high8: false }) }
+    if s == "r11b" { return .Some(RegInfo { family: .R11, bits: 8, is_high8: false }) }
+    if s == "r12b" { return .Some(RegInfo { family: .R12, bits: 8, is_high8: false }) }
+    if s == "r13b" { return .Some(RegInfo { family: .R13, bits: 8, is_high8: false }) }
+    if s == "r14b" { return .Some(RegInfo { family: .R14, bits: 8, is_high8: false }) }
+    if s == "r15b" { return .Some(RegInfo { family: .R15, bits: 8, is_high8: false }) }
+    // Legacy high-byte 8-bit registers (ALWAYS forbidden in safe procs)
+    if s == "ah" { return .Some(RegInfo { family: .Rax, bits: 8, is_high8: true }) }
+    if s == "bh" { return .Some(RegInfo { family: .Rbx, bits: 8, is_high8: true }) }
+    if s == "ch" { return .Some(RegInfo { family: .Rcx, bits: 8, is_high8: true }) }
+    if s == "dh" { return .Some(RegInfo { family: .Rdx, bits: 8, is_high8: true }) }
+    .None
+}
+
+pub fn is_zmm_reg(raw: str) -> bool {
+    let s = raw.trim()
+    s.starts_with("zmm") && s.len() >= 4 && s.len() <= 5
+}
+
+pub fn MachVecWidth.bytes(w: MachVecWidth) -> u32 {
+    match w {
+        .W128 => 16
+        .W256 => 32
+        .W512 => 64
+    }
+}
+
+pub fn is_ymm_reg(raw: str) -> bool {
+    let s = raw.trim()
+    s.starts_with("ymm") && s.len() >= 4 && s.len() <= 5
+}
+
+pub fn is_xmm_reg(raw: str) -> bool {
+    let s = raw.trim()
+    s.starts_with("xmm") && s.len() >= 4 && s.len() <= 5
+}
+
+pub fn mem_width_bits(raw: str) -> Option<u16> {
+    let s = raw.trim()
+    if s.starts_with("byte ") || s.starts_with("byte ptr ") { return .Some(8) }
+    if s.starts_with("word ") || s.starts_with("word ptr ") { return .Some(16) }
+    if s.starts_with("dword ") || s.starts_with("dword ptr ") { return .Some(32) }
+    if s.starts_with("qword ") || s.starts_with("qword ptr ") { return .Some(64) }
+    if s.starts_with("xmmword ") { return .Some(128) }
+    if s.starts_with("zmmword ") { return .Some(512) }
+    if s.starts_with("ymmword ") { return .Some(256) }
+    .None
+}
+
+/// Declarative x86-64 instruction category for the explicit safe allowlist.
+@derive(Copy, Eq, Show)
+pub enum X86InsnClass {
+    Alu
+    ShiftCl
+    ShiftBmi2
+    MulDiv
+    Move
+    WidenMove
+    Cmov
+    CmpTest
+    BitCount
+    Crc32
+    VecPure
+    VecGprToVec
+    VecZeroUpper
+    NopFence
+}
+
+/// Declarative x86-64 instruction metadata entry.
+@derive(Copy, Eq, Show)
+pub struct X86InsnSpec {
+    pub class: X86InsnClass
+    pub min_ops: u8
+    pub max_ops: u8
+    pub needs_bmi2: bool
+    pub needs_avx2: bool
+    pub clobbers_flags: bool
+}
+
+pub fn float_move(mnem: str) -> bool {
+    mnem == "vmovss" || mnem == "vmovups" || mnem == "vmovaps" || mnem == "vbroadcastss"
+}
+
+pub fn float_alu(mnem: str) -> bool {
+    match mnem {
+        "vaddss" | "vsubss" | "vmulss" | "vminss" | "vmaxss"
+        | "vaddps" | "vsubps" | "vmulps" | "vminps" | "vmaxps" | "vfmadd231ps" => true
+        _ => false
+    }
+}
+
+/// Explicit safe x86-64 inline-asm allowlist.
+pub fn lookup_x86_safe_insn(mnem: str) -> Option<X86InsnSpec> {
+    if mnem == "add" || mnem == "sub" || mnem == "and" || mnem == "or" || mnem == "xor" {
+        return .Some(X86InsnSpec { class: .Alu, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: true })
+    }
+    if mnem == "inc" || mnem == "dec" || mnem == "neg" || mnem == "not" || mnem == "bswap" {
+        return .Some(X86InsnSpec { class: .Alu, min_ops: 1, max_ops: 1, needs_bmi2: false, needs_avx2: false, clobbers_flags: mnem != "bswap" })
+    }
+    if mnem == "imul" {
+        return .Some(X86InsnSpec { class: .Alu, min_ops: 2, max_ops: 3, needs_bmi2: false, needs_avx2: false, clobbers_flags: true })
+    }
+    if mnem == "mul" || mnem == "div" || mnem == "idiv" {
+        return .Some(X86InsnSpec { class: .MulDiv, min_ops: 1, max_ops: 1, needs_bmi2: false, needs_avx2: false, clobbers_flags: true })
+    }
+    if mnem == "cdq" || mnem == "cqo" {
+        return .Some(X86InsnSpec { class: .NopFence, min_ops: 0, max_ops: 0, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if mnem == "shl" || mnem == "shr" || mnem == "sar" || mnem == "rol" || mnem == "ror" {
+        return .Some(X86InsnSpec { class: .ShiftCl, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: true })
+    }
+    if mnem == "shlx" || mnem == "shrx" || mnem == "sarx" {
+        return .Some(X86InsnSpec { class: .ShiftBmi2, min_ops: 3, max_ops: 3, needs_bmi2: true, needs_avx2: false, clobbers_flags: false })
+    }
+    if mnem == "mov" || mnem == "lea" || mnem == "xchg" {
+        return .Some(X86InsnSpec { class: .Move, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if mnem == "movzx" || mnem == "movsx" || mnem == "movsxd" {
+        return .Some(X86InsnSpec { class: .WidenMove, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if mnem.starts_with("cmov") {
+        return .Some(X86InsnSpec { class: .Cmov, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if mnem == "cmp" || mnem == "test" {
+        return .Some(X86InsnSpec { class: .CmpTest, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: true })
+    }
+    if mnem == "popcnt" || mnem == "lzcnt" || mnem == "tzcnt" || mnem == "bsf" || mnem == "bsr" {
+        return .Some(X86InsnSpec { class: .BitCount, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: true })
+    }
+    if mnem == "crc32" {
+        return .Some(X86InsnSpec { class: .Crc32, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if mnem == "vzeroupper" {
+        return .Some(X86InsnSpec { class: .VecZeroUpper, min_ops: 0, max_ops: 0, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if mnem == "movq" || mnem == "vmovq" || mnem == "movd" || mnem == "vmovd"
+        || mnem == "vpbroadcastb" || mnem == "vpbroadcastw" || mnem == "vpbroadcastd" || mnem == "vpbroadcastq" {
+        return .Some(X86InsnSpec { class: .VecGprToVec, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: mnem.starts_with("vpbroadcast"), clobbers_flags: false })
+    }
+    if evex_only(mnem) {
+        let n: u8 = if evex_move(mnem) { 2 } else { 3 }
+        return .Some(X86InsnSpec { class: .VecPure, min_ops: n, max_ops: n, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if float_move(mnem) || float_alu(mnem) {
+        let n: u8 = if float_move(mnem) { 2 } else { 3 }
+        return .Some(X86InsnSpec { class: .VecPure, min_ops: n, max_ops: n, needs_bmi2: false, needs_avx2: true, clobbers_flags: false })
+    }
+    if mnem == "vmovdqa" || mnem == "vmovdqu" || mnem == "vpmovmskb" || mnem == "vmovmskpd" || mnem == "vmovmskps" || mnem == "vptest"
+        || mnem == "vpaddb" || mnem == "vpaddw" || mnem == "vpaddd" || mnem == "vpaddq"
+        || mnem == "vpsubb" || mnem == "vpsubw" || mnem == "vpsubd" || mnem == "vpsubq"
+        || mnem == "vpmulld" || mnem == "vpmaddubsw" || mnem == "vpmaddwd" || mnem == "vpsadbw"
+        || mnem == "vpand" || mnem == "vpandn" || mnem == "vpor" || mnem == "vpxor"
+        || mnem == "vpcmpeqb" || mnem == "vpcmpeqw" || mnem == "vpcmpeqd" || mnem == "vpcmpeqq"
+        || mnem == "vpshufb" || mnem == "vpshufd" || mnem == "vextracti128"
+        || mnem == "vpmovzxbd" || mnem == "vpmovzxbw" || mnem == "vpunpcklbw" || mnem == "vpunpckhbw"
+        || mnem == "vpslld" || mnem == "vpsrld" || mnem == "vpsrad"
+        || mnem == "vpsllw" || mnem == "vpsrlw" || mnem == "vpsraw" || mnem == "vpabsw"
+        || mnem == "vpminsw" || mnem == "vpmaxsw" || mnem == "vpcmpgtw"
+        || mnem == "vpminub" || mnem == "vpmaxub" || mnem == "vpminsd" || mnem == "vpmaxsd" {
+        return .Some(X86InsnSpec { class: .VecPure, min_ops: 2, max_ops: 3, needs_bmi2: false, needs_avx2: true, clobbers_flags: mnem == "vptest" })
+    }
+    if mnem == "nop" || mnem == "lfence" || mnem == "sfence" || mnem == "mfence" {
+        return .Some(X86InsnSpec { class: .NopFence, min_ops: 0, max_ops: 0, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    .None
+}
+
+/// Outcome of declarative x86-64 safe inline-asm checking.
+pub struct AsmCheckOutcome {
+    pub touches_ymm: bool
+    pub clears_ymm: bool
+    pub gpr_to_vec_src: Option<str>
+    pub clobbers_flags: bool
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+/// Declarative x86-64 target feature flags (avoids ambiguous boolean parameter pairs).
+@derive(Copy, Eq, Show)
+pub struct X86Features {
+    pub bmi2: bool
+    pub avx2: bool
+    pub avx512f: bool = false
+    pub avx512bw: bool = false
+    pub avx512vl: bool = false
+}
+
+pub fn evex_move(m: str) -> bool {
+    m == "vmovdqu8" || m == "vmovdqu32" || m == "vmovdqu64" || m == "vmovdqa32" || m == "vmovdqa64"
+}
+
+pub fn evex_only(m: str) -> bool {
+    evex_move(m) || m == "vpandd" || m == "vpord" || m == "vpxord" || m == "vextracti64x4"
+}
+
+// AVX-512VL is a separate feature. This encoder admits only EVEX.L'L=10.
+pub fn MachVecRRROp.width_ok(op: MachVecRRROp, w: MachVecWidth) -> bool {
+    match op {
+        .Vpandd | .Vpord | .Vpxord => w is .W512
+        .Vpaddb | .Vpaddw | .Vpaddd | .Vpsubb | .Vpsubd | .Vpmaddwd | .Vpmaxsd | .Vpminsd
+        | .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps | .Vfmadd231ps => true
+        .Vaddss | .Vsubss | .Vmulss | .Vminss | .Vmaxss => w is .W128
+        _ => !(w is .W512)
+    }
+}
+
+pub fn MachVecRROp.widths_ok(op: MachVecRROp, dst: MachVecWidth, src: MachVecWidth) -> bool {
+    match op {
+        .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => dst == .W512 && src == dst
+        .Vmovaps | .Vmovups => dst == src
+        .Vmovdqa | .Vmovdqu | .Vptest | .Vpabsw => dst != .W512 && dst == src
+        .Vmovq => dst == .W128 && src == .W128
+        .Vbroadcastss | .Vpbroadcastb | .Vpbroadcastd => src == .W128
+        .Vpbroadcastw | .Vpbroadcastq | .Vpmovzxbd | .Vpmovzxbw => dst != .W512 && src == .W128
+    }
+}
+
+priv fn supports_zmm(m: str) -> bool {
+    if vec_rrr_op(m) is .Some(op) { return op.width_ok(.W512) }
+    if vec_rr_op(m) is .Some(op) { return op.widths_ok(.W512, .W512) || op.widths_ok(.W512, .W128) }
+    m == "vextracti64x4"
+}
+
+pub fn check_evex(m: str, zmm: bool, features: X86Features, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    if !zmm && !evex_only(m) { return }
+    let bw = m == "vmovdqu8" || m == "vpbroadcastb" || m == "vpaddb" || m == "vpaddw" || m == "vpsubb" || m == "vpmaddwd"
+    if !features.avx512f {
+        diags.push(mallow.diag.Diag.at("E0302", span, "$m requires target feature `+avx512f`"))
+    } else if bw && !features.avx512bw {
+        diags.push(mallow.diag.Diag.at("E0302", span, "$m requires target feature `+avx512bw`"))
+    } else if !zmm || !supports_zmm(m) {
+        diags.push(mallow.diag.Diag.at("E0302", span, "unsupported vector width for $m"))
+    }
+}
+
+/// Validate a safe x86-64 inline assembly statement against the explicit allowlist & width rules.
+pub fn check_x86_safe_asm(
+    mnem: str,
+    operands: Vec<str>,
+    features: X86Features,
+    span: mallow.diag.Span
+) -> AsmCheckOutcome {
+    check_x86_asm_width(mnem, operands, features, span, operands.any({ raw => is_zmm_reg(raw) }))
+}
+
+pub fn check_x86_asm_width(
+    mnem: str, operands: Vec<str>, features: X86Features, span: mallow.diag.Span, zmm: bool
+) -> AsmCheckOutcome {
+    let has_bmi2 = features.bmi2
+    let has_avx2 = features.avx2
+    let diags: Vec<mallow.diag.Diag> = []
+    let touches_ymm = false
+    let clears_ymm = false
+    let gpr_to_vec_src: Option<str> = .None
+
+    let .Some(spec) = lookup_x86_safe_insn(mnem) else {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0302",
+            span,
+            "instruction '$mnem' is not in the safe x86-64 allowlist",
+            "use an allowlisted safe x86-64 instruction or wrap privileged/raw ops in `<Unsafe>`"
+        ))
+        return AsmCheckOutcome { touches_ymm, clears_ymm, gpr_to_vec_src, clobbers_flags: true, diags }
+    }
+
+    let n = operands.len().to_u8()
+    if n < spec.min_ops || n > spec.max_ops {
+        diags.push(mallow.diag.Diag.at(
+            "E0302",
+            span,
+            "instruction '$mnem' expects ${spec.min_ops}..${spec.max_ops} operand(s), got $n"
+        ))
+    }
+
+    let uses_ymm = false
+    for op_s in operands {
+        if is_ymm_reg(op_s) {
+            uses_ymm = true
+        }
+    }
+    if spec.needs_bmi2 && !has_bmi2 {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0302",
+            span,
+            "instruction '$mnem' requires target feature `+bmi2`",
+            "declare `target x86_64(+bmi2);` to enable BMI2 shift instructions"
+        ))
+    }
+    check_evex(mnem, zmm, features, span, mut diags)
+    if !zmm && (spec.needs_avx2 || uses_ymm) && !has_avx2 {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0302",
+            span,
+            "AVX2/YMM instruction '$mnem' requires target feature `+avx2`",
+            "declare `target x86_64(+avx2);` to enable 256-bit AVX2 instructions"
+        ))
+    }
+
+    if spec.class is .VecZeroUpper {
+        clears_ymm = true
+    } else if zmm || (uses_ymm && !operands.is_empty() && is_ymm_reg(operands[0])) {
+        touches_ymm = true
+    }
+
+    // Track GPR -> vector register transfer (verified against E0358 pointer-to-vector ban!)
+    if spec.class is .VecGprToVec && operands.len() == 2 {
+        if is_xmm_reg(operands[0]) || is_ymm_reg(operands[0]) {
+            let src_s = operands[1].trim()
+            if !is_xmm_reg(src_s) && !is_ymm_reg(src_s) && !src_s.contains("[") {
+                gpr_to_vec_src = .Some(src_s)
+            }
+        }
+    }
+
+    // Mul/Div memory and register width validation (E0302 / E0354)
+    if spec.class is .MulDiv && operands.len() == 1 {
+        let op0 = operands[0].trim()
+        if mem_width_bits(op0) is .Some(mb) {
+            if mb == 8 || mb == 16 {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0302",
+                    span,
+                    "8/16-bit memory operand '$op0' is forbidden on '$mnem' in safe proc",
+                    "widen with `movzx`/`movsx` into a 32-bit or 64-bit register before '$mnem'"
+                ))
+            }
+        } else if parse_gpr(op0) is .Some(ri) {
+            if ri.bits < 32 {
+                diags.push(mallow.diag.Diag.at(
+                    "E0354",
+                    span,
+                    "narrow ${ri.bits}-bit register '$op0' is forbidden on '$mnem' in safe proc"
+                ))
+            }
+        }
+    }
+
+    // Check narrow 8/16-bit GPR operands (E0354) & width mismatches (E0302)
+    for idx in 0..operands.len() {
+        let op_s = operands[idx].trim()
+        if parse_gpr(op_s) is .Some(ri) {
+            if ri.is_high8 {
+                diags.push(mallow.diag.Diag.at(
+                    "E0354",
+                    span,
+                    "legacy high-byte register '$op_s' is forbidden in safe proc"
+                ))
+            } else if ri.bits < 32 {
+                let allowed = match spec.class {
+                    .WidenMove => idx == 1
+                    .Crc32 => idx == 1
+                    .ShiftCl => idx == 1 && op_s == "cl"
+                    .Move => {
+                        if mnem == "mov" && idx == 1 && operands.len() == 2 {
+                            let dst_w = mem_width_bits(operands[0])
+                            dst_w == .Some(ri.bits.to_u16())
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false
+                }
+                if !allowed {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0354",
+                        span,
+                        "narrow ${ri.bits}-bit GPR '$op_s' in '$mnem' is forbidden in safe proc",
+                        "use 32-bit or 64-bit registers (only `mov byte/word [mem], r8/16`, `movzx`/`movsx`, shift `cl`, and `crc32` allow narrow GPRs)"
+                    ))
+                }
+            }
+        }
+    }
+
+    // Binary GPR/memory width match check (E0302) for Alu / Move / CmpTest / Cmov
+    if (spec.class is .Alu | .Move | .CmpTest | .Cmov) && operands.len() == 2 && mnem != "lea" {
+        let w0 = operand_width_bits(operands[0])
+        let w1 = operand_width_bits(operands[1])
+        if w0 is .Some(a) {
+            if w1 is .Some(b) {
+                if a != b {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0302",
+                        span,
+                        "operand width mismatch in '$mnem': ${a}-bit vs ${b}-bit"
+                    ))
+                }
+            }
+        }
+    }
+
+    AsmCheckOutcome { touches_ymm, clears_ymm, gpr_to_vec_src, clobbers_flags: spec.clobbers_flags, diags }
+}
+
+priv fn operand_width_bits(raw: str) -> Option<u16> {
+    if parse_gpr(raw) is .Some(ri) {
+        return .Some(ri.bits.to_u16())
+    }
+    mem_width_bits(raw)
+}
+
+/// Assembly-honest variable shift check on x86-64:
+/// Under `+bmi2` (`shlx`/`shrx`/`sarx`), any shift-count register lowers 1-to-1.
+/// Without `+bmi2`, non-constant variable shifts require `rcx` (zero hidden `push rcx / pop rcx`!).
+pub fn check_x86_var_shift(
+    features: X86Features,
+    rhs_is_const: bool,
+    rhs_name: str,
+    span: mallow.diag.Span
+) -> Option<mallow.diag.Diag> {
+    if rhs_is_const || features.bmi2 {
+        return .None
+    }
+    let clean = rhs_name.trim()
+    if clean == "rcx" || clean == "ecx" || clean == "cl" {
+        return .None
+    }
+    .Some(mallow.diag.Diag.with_help(
+        "E0302",
+        span,
+        "variable shift by '$rhs_name' without `+bmi2` requires shift count in `rcx` (zero hidden spills)",
+        "enable `target x86_64(+bmi2);` for 1-to-1 `shlx`/`shrx`, or bind the shift count to `rcx`"
+    ))
+}
+
+/// Compute per-arg-kind mangled GPU dispatch bridge symbol (Round 9 P0-2):
+/// `mw_gpu_dispatch_<kernel>__<kind1>_<kind2>...`
+pub fn mangle_gpu_dispatch_symbol(kernel: str, arg_types: Vec<mallow.ir.IrType>) -> str {
+    let out: str = "mw_gpu_dispatch_${kernel}__"
+    for i in 0..arg_types.len() {
+        if i > 0 {
+            out.push("_")
+        }
+        out.push(mangle_arg_kind(arg_types[i]))
+    }
+    out
+}
+
+priv fn mangle_arg_kind(ty: mallow.ir.IrType) -> str {
+    match ty {
+        .Prim(pt) => pt.name()
+        .Enum { repr, .. } => repr.name()
+        .Slice { elem_label, is_mut, .. } => if is_mut { "mslice_${elem_label}" } else { "slice_${elem_label}" }
+        .Pool { layout_name, is_mut } => if is_mut { "mpool_${layout_name}" } else { "pool_${layout_name}" }
+        .Vram { elem_label, is_mut, .. } => if is_mut { "mvram_${elem_label}" } else { "vram_${elem_label}" }
+        .Buffer { elem_label, is_mut, .. } => if is_mut { "mbuf_${elem_label}" } else { "buf_${elem_label}" }
+        .Index { repr, .. } => repr.name()
+        .Ptr { is_mut, .. } => if is_mut { "mptr" } else { "ptr" }
+        .Layout(_) | .Array { .. } => "u64"
+    }
+}
+
+pub fn MachWidth.bytes(w: MachWidth) -> u32 {
+    match w {
+        .W8 => 1
+        .W16 => 2
+        .W32 => 4
+        .W64 => 8
+    }
+}
+
+pub fn MachWidth.bits(w: MachWidth) -> u32 {
+    w.bytes() * 8
+}
+
+pub fn MachWidth.cert_name(w: MachWidth) -> str {
+    match w {
+        .W8 => "w8"
+        .W16 => "w16"
+        .W32 => "w32"
+        .W64 => "w64"
+    }
+}
+
+pub fn MachWidth.gas_ptr(w: MachWidth) -> str {
+    match w {
+        .W8 => "byte ptr"
+        .W16 => "word ptr"
+        .W32 => "dword ptr"
+        .W64 => "qword ptr"
+    }
+}
+
+pub fn MachWidth.reg_name(w: MachWidth, r: MachReg) -> str {
+    match w {
+        .W8 => r.name8()
+        .W16 => r.name16()
+        .W32 => r.name32()
+        .W64 => r.name64()
+    }
+}
+
+
+pub fn MachAluOp.mnem(op: MachAluOp) -> str {
+    match op {
+        .Add => "add"
+        .Sub => "sub"
+        .And => "and"
+        .Or => "or"
+        .Xor => "xor"
+        .Shl => "shl"
+        .Shr => "shr"
+        .Sar => "sar"
+    }
+}
+
+
+pub fn MachCond.gas_jcc(c: MachCond) -> str {
+    match c {
+        .Sign => "js"
+        .NotSign => "jns"
+        .Eq => "je"
+        .Ne => "jne"
+        .LtU => "jb"
+        .LeU => "jbe"
+        .GtU => "ja"
+        .GeU => "jae"
+        .LtS => "jl"
+        .LeS => "jle"
+        .GtS => "jg"
+        .GeS => "jge"
+    }
+}
+
+pub fn MachCond.gas_cmov(c: MachCond) -> str {
+    match c {
+        .Sign => "cmovs"
+        .NotSign => "cmovns"
+        .Eq => "cmove"
+        .Ne => "cmovne"
+        .LtU => "cmovb"
+        .LeU => "cmovbe"
+        .GtU => "cmova"
+        .GeU => "cmovae"
+        .LtS => "cmovl"
+        .LeS => "cmovle"
+        .GtS => "cmovg"
+        .GeS => "cmovge"
+    }
+}
+
+pub fn MachCond.cert_name(c: MachCond) -> str {
+    match c {
+        .Sign => "sign"
+        .NotSign => "notSign"
+        .Eq => "eq"
+        .Ne => "ne"
+        .LtU => "ltU"
+        .LeU => "leU"
+        .GtU => "gtU"
+        .GeU => "geU"
+        .LtS => "ltS"
+        .LeS => "leS"
+        .GtS => "gtS"
+        .GeS => "geS"
+    }
+}
+
+pub fn MachCond.neg(c: MachCond) -> MachCond {
+    match c {
+        .Sign => .NotSign
+        .NotSign => .Sign
+        .Eq => .Ne
+        .Ne => .Eq
+        .LtU => .GeU
+        .GeU => .LtU
+        .LeU => .GtU
+        .GtU => .LeU
+        .LtS => .GeS
+        .GeS => .LtS
+        .LeS => .GtS
+        .GtS => .LeS
+    }
+}
+
+pub fn MachGprToVecOp.mnem(op: MachGprToVecOp) -> str {
+    match op {
+        .Vmovd => "vmovd"
+        .Vmovq => "vmovq"
+        .Movd => "movd"
+        .Movq => "movq"
+    }
+}
+
+pub fn MachVecToGprOp.mnem(op: MachVecToGprOp) -> str {
+    match op {
+        .Vmovd => "vmovd"
+        .Vmovq => "vmovq"
+        .Movd => "movd"
+        .Movq => "movq"
+        .Vpmovmskb => "vpmovmskb"
+        .Vmovmskpd => "vmovmskpd"
+        .Vmovmskps => "vmovmskps"
+    }
+}
+
+pub fn MachScalarOp.mnem(op: MachScalarOp) -> str {
+    match op {
+        .Crc32 => "crc32"
+        .Popcnt => "popcnt"
+        .Tzcnt => "tzcnt"
+        .Lzcnt => "lzcnt"
+        .Bsf => "bsf"
+        .Bsr => "bsr"
+    }
+}
+
+pub fn MachFenceOp.mnem(op: MachFenceOp) -> str {
+    match op {
+        .Lfence => "lfence"
+        .Sfence => "sfence"
+        .Mfence => "mfence"
+    }
+}
+
+pub fn mask_lane(mnemonic: str) -> u32 {
+    match mnemonic {
+        "vmovdqu8" => 1
+        "vmovups" | "vmovdqu32" => 4
+        "vmovdqu64" => 8
+        _ => 0
+    }
+}
+
+pub fn MachMaskWidth.bits(w: MachMaskWidth) -> u32 {
+    match w { .W16 => 16, .W32 => 32, .W64 => 64 }
+}

@@ -1,0 +1,117 @@
+// examples/cross/tiger_sim.mlw
+// Three-target (x86_64, arm64, wasm32) TigerStyle showcase & Deterministic Simulation Test!
+//
+// Exercises every TigerStyle encoding in Mallow v2 with ZERO `match target` blocks:
+// - `strict tiger;` (<=70-line procs, structural bounded loops)
+// - Zero-bleed `layout WalEntry` (`cache_lines(WalEntry) == 1`)
+// - Dimensional types (`index<u64>`, `count<u64>`, `size<u64>`)
+// - Paired runtime assertions (`check ... pair "slot_bounds";`)
+// - Zero-cost direct named calls + mandatory `err<i64>` handling
+// - Ambient-I/O isolation (`std/sim_io.mlw`) + bit-identical cross-target DST
+
+target x86_64, arm64, wasm32;
+strict tiger;
+
+import target "../../std/std";
+import "../../std/sim_io.mlw";
+
+const WAL_SLOTS = 64;
+const WAL_ENTRY_BYTES = 32;
+
+// Zero-bleed 32-byte WAL entry (fits 2 entries per 64B cache line)
+layout WalEntry {
+  slot:      u64,
+  timestamp: u64,
+  payload:   u64,
+  checksum:  u64,
+}
+
+law wal_entry_layout_sketch {
+  sizeof(WalEntry) == WAL_ENTRY_BYTES
+    && cache_lines(WalEntry) == 1
+    && offsetof(WalEntry, checksum) == 24
+}
+
+// Compute byte offset for a validated 0-based WAL slot index (< cap <= WAL_SLOTS)
+export proc wal_slot_offset(slot: index<u64>, cap: count<u64>) -> size<u64> {
+  check slot < cap pair "slot_bounds";
+  check cap <= WAL_SLOTS;
+  lease byte_off: size<u64> = slot * WAL_ENTRY_BYTES;
+  return byte_off;
+}
+
+// In-place out-pointer initializer (`out ptr<WalEntry>` enforces every field is stored before return!)
+export proc wal_entry_init(entry: out ptr<WalEntry>, slot: u64, ts: u64, payload: u64) {
+  check slot < WAL_SLOTS;
+  lease csum: u64 = slot;
+  csum ^= ts;
+  csum ^= payload;
+  entry.slot = slot;
+  entry.timestamp = ts;
+  entry.payload = payload;
+  entry.checksum = csum;
+  return;
+}
+
+// Leaf storage step: writes to fault-injecting disk, fsyncs, and returns durable XOR contribution
+io proc sim_disk_step(slot: index<u64>, val: u64) -> u64 {
+  lease saved s_val: u64 = val;
+  lease saved cap: count<u64> = WAL_SLOTS;
+  lease saved out_v: u64 = 0;
+  lease rc: err<i64> = 0;
+  check slot < cap pair "slot_bounds";
+  check s_val <= 0x7fffffff;
+
+  rc = sim_disk_write(slot: slot, val: s_val);
+  if rc >= 0 {
+    rc = sim_disk_fsync();
+    if rc >= 0 {
+      out_v = s_val;
+    }
+  }
+  return out_v;
+}
+
+// Leaf network step: sends + receives across fault-injecting network (drops/dups/reorders/EAGAIN)
+io proc sim_net_step(peer: u64, msg: u64) -> u64 {
+  lease saved s_peer: u64 = peer;
+  lease saved out_v: u64 = 0;
+  lease rc: err<i64> = 0;
+  check s_peer < WAL_SLOTS;
+  check msg <= 0x7fffffff;
+
+  rc = sim_net_send(peer: s_peer, msg: msg);
+  if rc >= 0 {
+    rc = sim_net_recv(peer: s_peer);
+    if rc >= 0 {
+      out_v = rc;
+    }
+  }
+  return out_v;
+}
+
+// Top-level DST coordinator: drives mock clock + RNG + disk + network!
+export io proc sim_step(step: u64, seed: u64) -> u64 {
+  lease saved s_step: u64 = step;
+  lease saved slot: index<u64> = 0;
+  lease saved val: u64 = 0;
+  lease saved ts: u64 = 0;
+  lease saved acc: u64 = seed;
+  lease tmp: u64 = 0;
+
+  ts = sim_clock_ns();
+  check ts != 0;
+  val = sim_rand_u64();
+  val ^= ts;
+  val ^= s_step;
+  val &= 0x7fffffff;
+  slot = s_step;
+  slot &= 63;
+  check slot < WAL_SLOTS;
+
+  tmp = sim_disk_step(slot: slot, val: val);
+  acc ^= tmp;
+  tmp = sim_net_step(peer: slot, msg: val);
+  acc += tmp;
+  return acc;
+}

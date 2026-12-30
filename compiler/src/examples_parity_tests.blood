@@ -1,0 +1,171 @@
+namespace mallow
+
+priv fn assert_canonical_fmt(path: str) needs { std.sys.Fs } {
+    let src = std.sys.Fs.read_text(path) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let formatted = mallow.syntax.format_source(src)
+    assert formatted.is_ok()
+    let .Ok(fmt1) = formatted else {
+        assert false
+        return
+    }
+    assert fmt1 == src
+}
+
+priv fn assert_ws_check(path: str, target: Option<mallow.syntax.TargetArch>) needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let rep = mallow.verify.check_workspace_paths(
+        [path.clone()],
+        mallow.verify.WorkspaceOptions { target_override: target, certify: .None }
+    )
+    assert rep.diags.is_empty()
+    assert rep.error_details.is_empty()
+}
+
+test "all 7 std/*.mlw files format canonically and check cleanly for their targets" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let cases: Vec<(str, mallow.syntax.TargetArch)> = [
+            ("../tests/corpus/std/std.x86_64.mlw", .X86_64),
+            ("../tests/corpus/std/std.arm64.mlw", .Arm64),
+            ("../tests/corpus/std/std.wasm32.mlw", .Wasm32),
+            ("../tests/corpus/std/io.x86_64.mlw", .X86_64),
+            ("../tests/corpus/std/io.arm64.mlw", .Arm64),
+            ("../tests/corpus/std/io.wasm32.mlw", .Wasm32),
+            ("../tests/corpus/std/sim_io.mlw", .X86_64),
+        ]
+        for c in cases {
+            assert_canonical_fmt(c.0)
+            assert_ws_check(c.0, .Some(c.1))
+        }
+    }
+}
+
+test "all examples/cross and examples/http modules format canonically and check across targets" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let multi_target: Vec<str> = [
+            "../tests/corpus/examples/cross/base64.mlw",
+            "../tests/corpus/examples/cross/lang_index.mlw",
+            "../tests/corpus/examples/cross/tiger_sim.mlw",
+            "../tests/corpus/examples/http/http_sim.mlw",
+        ]
+        for p in multi_target {
+            assert_canonical_fmt(p)
+            assert_ws_check(p, .Some(.X86_64))
+            assert_ws_check(p, .Some(.Arm64))
+            assert_ws_check(p, .Some(.Wasm32))
+        }
+
+        let single_target: Vec<(str, mallow.syntax.TargetArch)> = [
+            ("../tests/corpus/examples/cross/kraken_proofs.mlw", .X86_64),
+            ("../tests/corpus/examples/cross/entry.x86_64.mlw", .X86_64),
+            ("../tests/corpus/examples/cross/entry.arm64.mlw", .Arm64),
+            ("../tests/corpus/examples/cross/entry.wasm32.mlw", .Wasm32),
+            ("../tests/corpus/examples/http/http_proactor.mlw", .X86_64),
+            ("../tests/corpus/examples/http/http_server.mlw", .X86_64),
+        ]
+        for c in single_target {
+            assert_canonical_fmt(c.0)
+            assert_ws_check(c.0, .Some(c.1))
+        }
+    }
+}
+
+test "root examples format canonically, check across targets, and emit valid wasm binary" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        assert_canonical_fmt("../tests/corpus/examples/goose_pool_tree.mlw")
+        assert_ws_check("../tests/corpus/examples/goose_pool_tree.mlw", .Some(.X86_64))
+        assert_ws_check("../tests/corpus/examples/goose_pool_tree.mlw", .Some(.Arm64))
+        assert_ws_check("../tests/corpus/examples/goose_pool_tree.mlw", .Some(.Wasm32))
+
+        assert_canonical_fmt("../tests/corpus/examples/gpu_offload.mlw")
+        assert_ws_check("../tests/corpus/examples/gpu_offload.mlw", .Some(.X86_64))
+        assert_ws_check("../tests/corpus/examples/gpu_offload.mlw", .Some(.Ptx))
+
+        assert_canonical_fmt("../tests/corpus/examples/gpu_inference.mlw")
+        assert_ws_check("../tests/corpus/examples/gpu_inference.mlw", .Some(.X86_64))
+        assert_ws_check("../tests/corpus/examples/gpu_inference.mlw", .Some(.Ptx))
+
+        assert_canonical_fmt("../tests/corpus/examples/wasm_demo.mlw")
+        let wasm_rep = mallow.verify.check_workspace_paths(
+            ["../tests/corpus/examples/wasm_demo.mlw"],
+            mallow.verify.WorkspaceOptions { target_override: .Some(.Wasm32), certify: .None }
+        )
+        assert wasm_rep.diags.is_empty()
+        assert wasm_rep.error_details.is_empty()
+        assert !wasm_rep.modules.is_empty()
+        let .Ok(bytes) = mallow.emit.emit_wasm_checked(wasm_rep.modules[0].ir) else { assert false; return }
+        assert bytes.len() > 8
+        assert bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6D
+    }
+}
+
+test "all 15 examples/assemblium modules format canonically and pass full multi-file workspace check" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let files: Vec<str> = [
+            "../tests/corpus/examples/assemblium/abi.mlw",
+            "../tests/corpus/examples/assemblium/cli_markdown.mlw",
+            "../tests/corpus/examples/assemblium/dom_codec.mlw",
+            "../tests/corpus/examples/assemblium/dom_core.mlw",
+            "../tests/corpus/examples/assemblium/mem.mlw",
+            "../tests/corpus/examples/assemblium/net_dns.mlw",
+            "../tests/corpus/examples/assemblium/net_http.mlw",
+            "../tests/corpus/examples/assemblium/net_inflate.mlw",
+            "../tests/corpus/examples/assemblium/render_gif.mlw",
+            "../tests/corpus/examples/assemblium/render_jpeg.mlw",
+            "../tests/corpus/examples/assemblium/render_png.mlw",
+            "../tests/corpus/examples/assemblium/sys.mlw",
+            "../tests/corpus/examples/assemblium/dom_css.mlw",
+            "../tests/corpus/examples/assemblium/dom_html.mlw",
+            "../tests/corpus/examples/assemblium/render_fb.mlw",
+            "../tests/corpus/examples/assemblium/render_layout.mlw",
+            "../tests/corpus/examples/assemblium/test_native.mlw",
+            "../tests/corpus/examples/assemblium/util_str.mlw",
+            "../tests/corpus/examples/assemblium/util_url.mlw",
+        ]
+        for f in files {
+            assert_canonical_fmt(f)
+        }
+        let rep = mallow.verify.check_workspace_paths(
+            ["../tests/corpus/examples/assemblium"],
+            mallow.verify.WorkspaceOptions { target_override: .None, certify: .None }
+        )
+        assert rep.diags.is_empty()
+        assert rep.error_details.is_empty()
+        assert rep.modules.len() == 20
+        assert rep.total_procs >= 290
+        assert rep.total_checks > 0 && rep.total_checks == rep.elided_checks
+    }
+}
+
+test "Lean 4 --certify succeeds on migrated cross, http, goose, and assemblium examples" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let cert_paths: Vec<str> = [
+            "../tests/corpus/examples/cross/tiger_sim.mlw",
+            "../tests/corpus/examples/http/http_sim.mlw",
+            "../tests/corpus/examples/cross/base64.mlw",
+            "../tests/corpus/examples/cross/kraken_proofs.mlw",
+            "../tests/corpus/examples/goose_pool_tree.mlw",
+            "../tests/corpus/examples/http/http_proactor.mlw",
+            "../tests/corpus/examples/assemblium/dom_codec.mlw",
+            "../tests/corpus/examples/assemblium/render_png.mlw",
+        ]
+        for p in cert_paths {
+            let rep = mallow.verify.check_workspace_paths(
+                [p.clone()],
+                mallow.verify.WorkspaceOptions { target_override: .Some(.X86_64), certify: .Some(.Shadow) }
+            )
+            assert rep.diags.is_empty()
+            assert rep.error_details.is_empty()
+            let saw_cert = false
+            for m in rep.cert_messages {
+                if m.contains("CERTIFIED OK") {
+                    saw_cert = true
+                }
+            }
+            assert saw_cert
+        }
+    }
+}

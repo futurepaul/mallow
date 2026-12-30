@@ -1,0 +1,495 @@
+namespace mallow.ir
+
+/// Flat arena index into `IrProc.blocks`.
+@derive(Copy, Eq, Show)
+pub struct BlockId {
+    pub idx: u32
+}
+
+/// Monotonic SSA-like value identifier (`IrProc.vals`). Never `pc * 512 + reg`!
+@derive(Copy, Eq, Show)
+pub struct ValId {
+    pub idx: u32
+}
+
+/// Typed stack or shared-memory slot index (`IrProc.slots`).
+@derive(Copy, Eq, Show)
+pub struct SlotId {
+    pub idx: u32
+}
+
+/// Calling-convention parameter location (register index or stack/param byte offset).
+@derive(Copy, Eq, Show)
+pub enum ParamLoc {
+    Reg(u8)
+    StackArg(u32)
+}
+
+pub fn ParamLoc.display(loc: ParamLoc) -> str {
+    match loc {
+        .Reg(r) => "reg($r)"
+        .StackArg(off) => "stack(+$off)"
+    }
+}
+
+/// One lowered ABI parameter for an `IrProc`.
+pub struct IrParam {
+    pub name: str
+    pub ty: IrType
+    pub val: ValId
+    pub loc: ParamLoc
+    pub aux_loc: Option<ParamLoc>
+}
+
+/// One compiler-allocated typed stack local (`slot`) or GPU shared array (`shared`).
+pub struct IrSlot {
+    pub id: SlotId
+    pub name: str
+    pub ty: IrType
+    pub offset: u32
+    pub size: u32
+    pub align: u32
+    pub is_shared: bool
+}
+
+/// Metadata for every value allocated inside an `IrProc`.
+pub struct ValMeta {
+    pub id: ValId
+    pub name: str
+    pub ty: IrType
+    pub is_saved: bool
+}
+
+/// Explicit CFG edge kind.
+/// INVARIANT (Round 9 P0-1): every conditional branch emits BOTH `CondTrue` and `CondFalse`
+/// as distinct `IrEdge` entries, even when both target the same block or a branch body is empty!
+@derive(Copy, Eq, Show)
+pub enum EdgeKind {
+    Fallthrough
+    CondTrue(ValId)
+    CondFalse(ValId)
+    Uncond
+}
+
+/// Explicit CFG edge entry (multiplicity strictly preserved; carries SSA block-param arguments).
+@derive(Eq, Show)
+pub struct IrEdge {
+    pub from: BlockId
+    pub to: BlockId
+    pub kind: EdgeKind
+    pub args: Vec<ValId>
+}
+
+/// Basic block referencing a contiguous slice `(op_start, op_len)` of `IrProc.ops`,
+/// with explicit immutable SSA block parameters (`params`).
+pub struct IrBlock {
+    pub id: BlockId
+    pub label: str
+    pub params: Vec<ValId>
+    pub op_start: u32
+    pub op_len: u32
+}
+
+/// Unified typed `MwIr` operations shared across `x86_64`, `arm64`, `wasm32`, and `ptx`.
+pub enum IrOp {
+    Const { dst: ValId, value: i64, float_text: str, ty: IrType }
+    Copy { dst: ValId, src: ValId }
+    Select { dst: ValId, cond: ValId, true_val: ValId, false_val: ValId }
+    BinOp { dst: ValId, op: mallow.syntax.BinOp, lhs: ValId, rhs: ValId }
+    UnOp { dst: ValId, op: mallow.syntax.UnOp, operand: ValId }
+    Cast { dst: ValId, src: ValId, to_ty: IrType }
+    PoolTagCast { dst: ValId, src: ValId, layout_name: str }
+    // Unaligned little-endian read. The index is in bytes, regardless of result width.
+    LoadLe { dst: ValId, base: ValId, index: ValId, bytes: u32 }
+    LoadSlice { dst: ValId, base: ValId, index: ValId, elem_size: u32 }
+    StoreSlice { base: ValId, index: ValId, val: ValId, elem_size: u32 }
+    LoadPoolField { dst: ValId, pool: ValId, index: ValId, layout_name: str, field: str, offset: u32 }
+    StorePoolField { pool: ValId, index: ValId, layout_name: str, field: str, offset: u32, val: ValId }
+    LoadLayoutField { dst: ValId, base: ValId, layout_name: str, field: str, offset: u32 }
+    StoreLayoutField { base: ValId, layout_name: str, field: str, offset: u32, val: ValId }
+    LoadLayoutArr {
+        dst: ValId
+        base: ValId
+        layout_name: str
+        field: str
+        index: ValId
+        base_offset: u32
+        elem_size: u32
+    }
+    StoreLayoutArr {
+        base: ValId
+        layout_name: str
+        field: str
+        index: ValId
+        base_offset: u32
+        elem_size: u32
+        val: ValId
+    }
+    SlotLoad { dst: ValId, slot: SlotId }
+    SlotStore { slot: SlotId, val: ValId }
+    SlotArrLoad { dst: ValId, slot: SlotId, index: ValId }
+    SlotArrStore { slot: SlotId, index: ValId, val: ValId }
+    GlobalAddr { dst: ValId, gid: u32, name: str }
+    LoadGlobal { dst: ValId, gid: u32, name: str, index: ValId, elem_size: u32, signed: bool }
+    StoreGlobal { gid: u32, name: str, index: ValId, elem_size: u32, val: ValId }
+    LoadGlobalField {
+        dst: ValId
+        gid: u32
+        name: str
+        index: ValId
+        layout_name: str
+        field: str
+        stride: u32
+        field_offset: u32
+        field_size: u32
+        signed: bool
+    }
+    StoreGlobalField {
+        gid: u32
+        name: str
+        index: ValId
+        layout_name: str
+        field: str
+        stride: u32
+        field_offset: u32
+        field_size: u32
+        val: ValId
+    }
+    VecLoad4 { dst: ValId, buf: ValId, index: ValId }
+    VecStore4 { buf: ValId, index: ValId, val: ValId }
+    // A memory-source ALU reads lhs_vec before overwriting dst_vec.
+    // Both forms use the same address, access width and slice proof.
+    SimdLoad {
+        mask: Option<u8>
+        zeroing: bool
+        mnemonic: str
+        dst_vec: str
+        lhs_vec: Option<str>
+        aligned: bool
+        bytes: u32
+        base: ValId
+        index: Option<ValId>
+        scale: u64
+        disp: i64
+    }
+    SimdStore {
+        mask: Option<u8>
+        mnemonic: str
+        src_vec: str
+        aligned: bool
+        bytes: u32
+        base: ValId
+        index: Option<ValId>
+        scale: u64
+        disp: i64
+    }
+    PrefixMask { mask: u8, src: ValId, bits: u32 }
+    SimdFromGpr { mnemonic: str, dst_vec: str, src: ValId }
+    SimdToGpr { mnemonic: str, dst: ValId, src_vec: str, out_bytes: u32 }
+    SimdPure { mnemonic: str, operands: Vec<str> }
+    ScalarBitOp { op: str, dst: ValId, src: ValId, bits: u8 }
+    UnpackF16x2 { dst_vec: ValId, lane_lo: u8, lane_hi: u8, packed: ValId }
+    WarpShflDown { dst: ValId, val: ValId, delta: ValId }
+    Barrier
+    CheckAssert { cond: ValId, is_static: bool }
+    Call { dst: Option<ValId>, callee: str, args: Vec<ValId> }
+    IoSubmit { args: Vec<ValId> }
+    IoReclaim { args: Vec<ValId> }
+    GpuSubmit { kernel: str, grid: ValId, args: Vec<ValId> }
+    GpuWait
+    InlineAsm { mnemonic: str, operands: Vec<str>, in_unsafe: bool }
+    Return { value: Option<ValId> }
+}
+
+/// One lowered procedure in flat arena-indexed `MwIr` form.
+pub struct IrProc {
+    pub id: u32
+    pub name: str
+    pub target: mallow.syntax.TargetArch
+    pub kind: mallow.syntax.ProcKind
+    pub is_export: bool
+    pub workgroup_size: u32
+    pub ret_ty: IrType
+    pub abi_params: Vec<IrParam>
+    pub slots: Vec<IrSlot>
+    pub slot_frame_bytes: u32
+    pub shared_bytes: u32
+    pub vals: Vec<ValMeta>
+    pub blocks: Vec<IrBlock>
+    pub ops: Vec<IrOp>
+    pub op_spans: Vec<mallow.diag.Span>
+    pub edges: Vec<IrEdge>
+    pub requires_clauses: Vec<str>
+    pub ensures_clauses: Vec<str>
+    pub requires_preds: Vec<IrPred>
+    pub ensures_preds: Vec<IrPred>
+    pub has_unsafe_block: bool
+    pub span: mallow.diag.Span
+}
+
+/// One Tier-2 behavioral or quantified law preserved for the proof-checked LRAT/Farkas solver.
+pub struct IrLaw {
+    pub name: str
+    pub params: Vec<FrozenParam>
+    pub for_proc: Option<str>
+    pub expr: mallow.syntax.ExprId
+    pub exprs: Vec<mallow.syntax.Expr>
+    pub span: mallow.diag.Span
+}
+
+/// One lowered module in `MwIr` form.
+pub struct IrModule {
+    pub target: mallow.syntax.TargetArch
+    pub index: ModuleIndex
+    pub procs: Vec<IrProc>
+    pub laws: Vec<IrLaw>
+}
+
+pub fn IrModule.empty(target: mallow.syntax.TargetArch) -> IrModule {
+    IrModule { target, index: ModuleIndex.empty(target), procs: [], laws: [] }
+}
+
+/// Aggregate counts across an `IrModule` for concise CLI summaries and tests.
+@derive(Copy, Eq, Show)
+pub struct IrSummary {
+    pub procs: u64
+    pub layouts: u64
+    pub enums: u64
+    pub blocks: u64
+    pub ops: u64
+    pub edges: u64
+    pub slots: u64
+    pub laws: u64
+}
+
+pub fn summarize_ir(m: IrModule) -> IrSummary {
+    let blocks: u64 = 0
+    let ops: u64 = 0
+    let edges: u64 = 0
+    let slots: u64 = 0
+    for pr in m.procs {
+        blocks += pr.blocks.len()
+        ops += pr.ops.len()
+        edges += pr.edges.len()
+        slots += pr.slots.len()
+    }
+    IrSummary {
+        procs: m.procs.len()
+        layouts: m.index.layouts.len()
+        enums: m.index.enums.len()
+        blocks
+        ops
+        edges
+        slots
+        laws: m.index.laws_checked.to_u64()
+    }
+}
+
+/// Render a readable text dump of an `IrModule` (blocks, typed slots, explicit CFG edges, ops).
+pub fn dump_ir_module(m: IrModule) -> str {
+    let out: str = "; MwIr module target=${m.target.name()}\n"
+
+    for e in m.index.enums {
+        out.push("enum ${e.name}: ${e.repr.name()} (${e.variants.len()} variants)\n")
+    }
+    for l in m.index.layouts {
+        out.push("layout ${l.name} (size=${l.size}, align=${l.align}, ptr=${l.contains_ptr}) {\n")
+        for f in l.fields {
+            out.push("  +${f.offset} ${f.name}: ${f.ty.display()} (size=${f.size})\n")
+        }
+        out.push("}\n")
+    }
+
+    for pr in m.procs {
+        out.push("\n")
+        let exp = if pr.is_export { "export " } else { "" }
+        let kind_s = match pr.kind {
+            .Safe => "safe"
+            .Inline => "inline"
+            .Io => "io"
+            .Gpu => "gpu"
+            .Unsafe => "unsafe"
+        }
+        out.push("${exp}${kind_s} proc ${pr.name} [target=${pr.target.name()}")
+        if pr.workgroup_size > 0 {
+            out.push(", workgroup=${pr.workgroup_size}")
+        }
+        out.push(", frame=${pr.slot_frame_bytes}B")
+        if pr.shared_bytes > 0 {
+            out.push(", shared=${pr.shared_bytes}B")
+        }
+        out.push("]\n")
+
+        for param in pr.abi_params {
+            let loc_s = if param.aux_loc is .Some(aux) {
+                "${param.loc.display()}, ${aux.display()}"
+            } else {
+                param.loc.display()
+            }
+            out.push("  param v${param.val.idx} ${param.name}: ${param.ty.display()} @ [$loc_s]\n")
+        }
+        for req in pr.requires_clauses {
+            out.push("  requires $req\n")
+        }
+        for ens in pr.ensures_clauses {
+            out.push("  ensures $ens\n")
+        }
+        for sl in pr.slots {
+            let kind_tag = if sl.is_shared { "shared" } else { "slot" }
+            out.push("  $kind_tag s${sl.id.idx} ${sl.name}: ${sl.ty.display()} @ +${sl.offset} (${sl.size}B, align=${sl.align})\n")
+        }
+        for blk in pr.blocks {
+            if blk.params.is_empty() {
+                out.push("  bb${blk.id.idx} (${blk.label}):\n")
+            } else {
+                out.push("  bb${blk.id.idx} (${blk.label})(${format_val_list(blk.params)}):\n")
+            }
+            let start = blk.op_start.to_u64()
+            let end = start + blk.op_len.to_u64()
+            for i in start..end {
+                out.push("    ")
+                out.push(format_ir_op(pr.ops[i]))
+                out.push("\n")
+            }
+        }
+        out.push("  edges (${pr.edges.len()}):\n")
+        for edge in pr.edges {
+            let ek = match edge.kind {
+                .Fallthrough => "fallthrough"
+                .CondTrue(v) => "true(v${v.idx})"
+                .CondFalse(v) => "false(v${v.idx})"
+                .Uncond => "uncond"
+            }
+            if edge.args.is_empty() {
+                out.push("    bb${edge.from.idx} -> bb${edge.to.idx} [$ek]\n")
+            } else {
+                out.push("    bb${edge.from.idx} -> bb${edge.to.idx}(${format_val_list(edge.args)}) [$ek]\n")
+            }
+        }
+    }
+
+    out
+}
+
+priv fn format_val_list(vals: Vec<ValId>) -> str {
+    let s: str = ""
+    for i in 0..vals.len() {
+        if i > 0 {
+            s.push(", ")
+        }
+        s.push("v${vals[i].idx}")
+    }
+    s
+}
+
+priv fn format_ir_op(op: IrOp) -> str {
+    match op {
+        .Const { dst, value, float_text, ty } => {
+            if !float_text.is_empty() {
+                "v${dst.idx} = const ${ty.display()} $float_text"
+            } else {
+                "v${dst.idx} = const ${ty.display()} $value"
+            }
+        }
+        .CheckAssert { cond, is_static } => if is_static { "check static v${cond.idx}" } else { "check v${cond.idx}" }
+        .Copy { dst, src } => "v${dst.idx} = copy v${src.idx}"
+        .BinOp { dst, op: bop, lhs, rhs } => "v${dst.idx} = binop(${bop.symbol()}) v${lhs.idx}, v${rhs.idx}"
+        .Select { dst, cond, true_val, false_val } => "v${dst.idx} = select v${cond.idx}, v${true_val.idx}, v${false_val.idx}"
+        .UnOp { dst, op: uop, operand } => "v${dst.idx} = unop(${uop.symbol()}) v${operand.idx}"
+        .Cast { dst, src, to_ty } => "v${dst.idx} = cast v${src.idx} -> ${to_ty.display()}"
+        .PoolTagCast { dst, src, layout_name } => "v${dst.idx} = pool_tag<$layout_name>(v${src.idx})"
+        .LoadLe { dst, base, index, bytes } => "v${dst.idx} = load_u${bytes * 8}_le v${base.idx}[v${index.idx}]"
+        .LoadSlice { dst, base, index, elem_size } => "v${dst.idx} = load_slice v${base.idx}[v${index.idx}] (stride=$elem_size)"
+        .StoreSlice { base, index, val, elem_size } => "store_slice v${base.idx}[v${index.idx}] = v${val.idx} (stride=$elem_size)"
+        .LoadPoolField { dst, pool, index, layout_name, field, offset } => {
+            "v${dst.idx} = load_pool<$layout_name> v${pool.idx}[v${index.idx}].$field (+$offset)"
+        }
+        .StorePoolField { pool, index, layout_name, field, offset, val } => {
+            "store_pool<$layout_name> v${pool.idx}[v${index.idx}].$field (+$offset) = v${val.idx}"
+        }
+        .LoadLayoutField { dst, base, layout_name, field, offset } => {
+            "v${dst.idx} = load_field<$layout_name> v${base.idx}.$field (+$offset)"
+        }
+        .StoreLayoutField { base, layout_name, field, offset, val } => {
+            "store_field<$layout_name> v${base.idx}.$field (+$offset) = v${val.idx}"
+        }
+        .LoadLayoutArr { dst, base, layout_name, field, index, base_offset, elem_size } => {
+            "v${dst.idx} = load_layout_arr<$layout_name> v${base.idx}.$field[v${index.idx}] (+$base_offset, stride=$elem_size)"
+        }
+        .StoreLayoutArr { base, layout_name, field, index, base_offset, elem_size, val } => {
+            "store_layout_arr<$layout_name> v${base.idx}.$field[v${index.idx}] (+$base_offset, stride=$elem_size) = v${val.idx}"
+        }
+        .SlotLoad { dst, slot } => "v${dst.idx} = slot_load s${slot.idx}"
+        .SlotStore { slot, val } => "slot_store s${slot.idx} = v${val.idx}"
+        .SlotArrLoad { dst, slot, index } => "v${dst.idx} = slot_arr_load s${slot.idx}[v${index.idx}]"
+        .SlotArrStore { slot, index, val } => "slot_arr_store s${slot.idx}[v${index.idx}] = v${val.idx}"
+        .GlobalAddr { dst, gid, name } => "v${dst.idx} = global_addr @$name (gid=$gid)"
+        .LoadGlobal { dst, gid, name, index, elem_size, signed } => {
+            let sgn = if signed { "s" } else { "u" }
+            "v${dst.idx} = load_global @$name (gid=$gid)[v${index.idx}] (${sgn}stride=$elem_size)"
+        }
+        .StoreGlobal { gid, name, index, elem_size, val } => {
+            "store_global @$name (gid=$gid)[v${index.idx}] (stride=$elem_size) = v${val.idx}"
+        }
+        .LoadGlobalField { dst, gid, name, index, layout_name, field, stride, field_offset, .. } => {
+            "v${dst.idx} = load_global_field<$layout_name> @$name (gid=$gid)[v${index.idx}].$field (+$field_offset, stride=$stride)"
+        }
+        .StoreGlobalField { gid, name, index, layout_name, field, stride, field_offset, val, .. } => {
+            "store_global_field<$layout_name> @$name (gid=$gid)[v${index.idx}].$field (+$field_offset, stride=$stride) = v${val.idx}"
+        }
+        .VecLoad4 { dst, buf, index } => "v${dst.idx} = vec_load4 v${buf.idx}[v${index.idx}]"
+        .VecStore4 { buf, index, val } => "vec_store4 v${buf.idx}[v${index.idx}] = v${val.idx}"
+        .SimdLoad { mnemonic, dst_vec, lhs_vec, bytes, base, index, scale, disp, mask, zeroing, .. } => {
+            let ix_s = if index is .Some(ix) {
+                if scale > 1 { "+v${ix.idx}*$scale" } else { "+v${ix.idx}" }
+            } else { "" }
+            let lhs = if lhs_vec is .Some(v) { ", $v," } else { "" }
+            let k = if mask is .Some(n) { "{k$n}" } else { "" }
+            let z = if zeroing { "{z}" } else { "" }
+            "simd_load $mnemonic $dst_vec$k$z$lhs (${bytes}B) [v${base.idx}${ix_s}+$disp]"
+        }
+        .SimdStore { mnemonic, src_vec, bytes, base, index, scale, disp, mask, .. } => {
+            let ix_s = if index is .Some(ix) {
+                if scale > 1 { "+v${ix.idx}*$scale" } else { "+v${ix.idx}" }
+            } else { "" }
+            let k = if mask is .Some(n) { "{k$n}" } else { "" }
+            "simd_store $mnemonic [v${base.idx}${ix_s}+$disp]$k (${bytes}B) = $src_vec"
+        }
+        .PrefixMask { mask, src, bits } => "prefix_mask$bits k$mask, v${src.idx}"
+        .SimdFromGpr { mnemonic, dst_vec, src } => "simd_from_gpr $mnemonic $dst_vec, v${src.idx}"
+        .SimdToGpr { mnemonic, dst, src_vec, out_bytes } => "v${dst.idx} = simd_to_gpr $mnemonic $src_vec (${out_bytes}B)"
+        .SimdPure { mnemonic, .. } => "simd_pure $mnemonic"
+        .ScalarBitOp { op: bop, dst, src, bits } => "v${dst.idx} = bitop_${bits}($bop) v${src.idx}"
+        .UnpackF16x2 { dst_vec, lane_lo, lane_hi, packed } => {
+            "unpack_f16x2 v${dst_vec.idx}[$lane_lo,$lane_hi] = v${packed.idx}"
+        }
+        .WarpShflDown { dst, val, delta } => "v${dst.idx} = warp_shfl_down v${val.idx}, v${delta.idx}"
+        .Barrier => "barrier"
+        .Call { dst, callee, args } => {
+            let a = format_val_list(args)
+            if dst is .Some(d) {
+                "v${d.idx} = call $callee($a)"
+            } else {
+                "call $callee($a)"
+            }
+        }
+        .IoSubmit { args } => "io_submit(${format_val_list(args)})"
+        .IoReclaim { args } => "io_reclaim(${format_val_list(args)})"
+        .GpuSubmit { kernel, grid, args } => "gpu_submit $kernel grid=v${grid.idx} args=(${format_val_list(args)})"
+        .GpuWait => "gpu_wait"
+        .InlineAsm { mnemonic, operands, in_unsafe } => {
+            let ops_s: str = ""
+            for i in 0..operands.len() {
+                if i > 0 {
+                    ops_s.push(", ")
+                }
+                ops_s.push(operands[i])
+            }
+            let tag = if in_unsafe { "unsafe_asm" } else { "asm" }
+            if ops_s.is_empty() { "$tag \"$mnemonic\"" } else { "$tag \"$mnemonic $ops_s\"" }
+        }
+        .Return { value } => {
+            if value is .Some(v) { "return v${v.idx}" } else { "return" }
+        }
+    }
+}

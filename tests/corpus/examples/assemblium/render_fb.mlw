@@ -1,0 +1,376 @@
+// examples/assemblium/render_fb.mlw
+// 100%-SAFE, Lean-certified x86-64 (+AVX2, +BMI2) Software Framebuffer & 8x8 Bitmap Font Engine
+// ported from Assemblium (src/render/fb.asm + font.asm) for Blood UI via bindgen --blood.
+
+target x86_64(+avx2, +bmi2);
+
+const FONT8X8_FIRST_CHAR = 32;
+const FONT8X8_LAST_CHAR = 127;
+const FONT8X8_GLYPHS = 96;
+const FONT8X8_BYTES = 768;
+const FONT8X8_DIM = 8;
+const FONT_MAX_SCALE = 4;
+
+layout FbRect {
+  x: u32,
+  y: u32,
+  w: u32,
+  h: u32,
+}
+
+law fb_rect_abi {
+  sizeof(FbRect) == 16
+    && alignof(FbRect) == 4
+    && offsetof(FbRect, x) == 0
+    && offsetof(FbRect, y) == 4
+    && offsetof(FbRect, w) == 8
+    && offsetof(FbRect, h) == 12
+    && FONT8X8_BYTES == FONT8X8_GLYPHS * FONT8X8_DIM
+}
+
+// Embedded 8x8 bitmap font covering printable ASCII 32..=127 (96 glyphs x 8 rows, MSB = left pixel).
+rodata font8x8: [u8; 768] = [0, 0, 0, 0, 0, 0, 0, 0, 24, 60, 60, 24, 24, 0, 24, 0, 102, 102, 36, 0, 0, 0, 0, 0, 108, 108, 254, 108, 254, 108, 108, 0, 24, 126, 192, 124, 6, 252, 24, 0, 0, 198, 204, 24, 48, 102, 198, 0, 56, 108, 56, 118, 220, 204, 118, 0, 24, 24, 48, 0, 0, 0, 0, 0, 12, 24, 48, 48, 48, 24, 12, 0, 48, 24, 12, 12, 12, 24, 48, 0, 0, 102, 60, 255, 60, 102, 0, 0, 0, 24, 24, 126, 24, 24, 0, 0, 0, 0, 0, 0, 0, 24, 24, 48, 0, 0, 0, 126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24, 24, 0, 6, 12, 24, 48, 96, 192, 128, 0, 124, 198, 206, 222, 246, 230, 124, 0, 24, 56, 24, 24, 24, 24, 126, 0, 124, 198, 6, 28, 48, 102, 254, 0, 124, 198, 6, 60, 6, 198, 124, 0, 28, 60, 108, 204, 254, 12, 30, 0, 254, 192, 252, 6, 6, 198, 124, 0, 56, 96, 192, 252, 198, 198, 124, 0, 254, 198, 12, 24, 48, 48, 48, 0, 124, 198, 198, 124, 198, 198, 124, 0, 124, 198, 198, 126, 6, 12, 120, 0, 0, 24, 24, 0, 0, 24, 24, 0, 0, 24, 24, 0, 0, 24, 24, 48, 12, 24, 48, 96, 48, 24, 12, 0, 0, 0, 126, 0, 0, 126, 0, 0, 96, 48, 24, 12, 24, 48, 96, 0, 124, 198, 12, 24, 24, 0, 24, 0, 124, 198, 222, 222, 222, 192, 120, 0, 56, 108, 198, 198, 254, 198, 198, 0, 252, 102, 102, 124, 102, 102, 252, 0, 60, 102, 192, 192, 192, 102, 60, 0, 248, 108, 102, 102, 102, 108, 248, 0, 254, 98, 104, 120, 104, 98, 254, 0, 254, 98, 104, 120, 104, 96, 240, 0, 60, 102, 192, 192, 206, 102, 62, 0, 198, 198, 198, 254, 198, 198, 198, 0, 60, 24, 24, 24, 24, 24, 60, 0, 30, 12, 12, 12, 204, 204, 120, 0, 230, 102, 108, 120, 108, 102, 230, 0, 240, 96, 96, 96, 98, 102, 254, 0, 198, 238, 254, 254, 214, 198, 198, 0, 198, 230, 246, 222, 206, 198, 198, 0, 124, 198, 198, 198, 198, 198, 124, 0, 252, 102, 102, 124, 96, 96, 240, 0, 124, 198, 198, 198, 214, 222, 124, 14, 252, 102, 102, 124, 108, 102, 230, 0, 124, 198, 96, 56, 12, 198, 124, 0, 126, 126, 90, 24, 24, 24, 60, 0, 198, 198, 198, 198, 198, 198, 124, 0, 198, 198, 198, 198, 198, 108, 56, 0, 198, 198, 198, 214, 254, 238, 198, 0, 198, 198, 108, 56, 108, 198, 198, 0, 102, 102, 102, 60, 24, 24, 60, 0, 254, 198, 140, 24, 50, 102, 254, 0, 60, 48, 48, 48, 48, 48, 60, 0, 192, 96, 48, 24, 12, 6, 2, 0, 60, 12, 12, 12, 12, 12, 60, 0, 16, 56, 108, 198, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 48, 24, 12, 0, 0, 0, 0, 0, 0, 0, 120, 12, 124, 204, 118, 0, 224, 96, 124, 102, 102, 102, 220, 0, 0, 0, 124, 198, 192, 198, 124, 0, 28, 12, 124, 204, 204, 204, 118, 0, 0, 0, 124, 198, 254, 192, 124, 0, 56, 108, 96, 248, 96, 96, 240, 0, 0, 0, 118, 204, 204, 124, 12, 248, 224, 96, 108, 118, 102, 102, 230, 0, 24, 0, 56, 24, 24, 24, 60, 0, 6, 0, 14, 6, 6, 102, 102, 60, 224, 96, 102, 108, 120, 108, 230, 0, 56, 24, 24, 24, 24, 24, 60, 0, 0, 0, 236, 254, 214, 214, 198, 0, 0, 0, 220, 102, 102, 102, 102, 0, 0, 0, 124, 198, 198, 198, 124, 0, 0, 0, 220, 102, 102, 124, 96, 240, 0, 0, 118, 204, 204, 124, 12, 30, 0, 0, 220, 118, 102, 96, 240, 0, 0, 0, 124, 192, 124, 6, 252, 0, 48, 48, 252, 48, 48, 54, 28, 0, 0, 0, 204, 204, 204, 204, 118, 0, 0, 0, 198, 198, 198, 108, 56, 0, 0, 0, 198, 214, 214, 254, 108, 0, 0, 0, 198, 108, 56, 108, 198, 0, 0, 0, 198, 198, 198, 126, 6, 252, 0, 0, 254, 140, 24, 50, 254, 0, 14, 24, 24, 112, 24, 24, 14, 0, 24, 24, 24, 0, 24, 24, 24, 0, 112, 24, 24, 14, 24, 24, 112, 0, 118, 220, 0, 0, 0, 0, 0, 0, 126, 126, 126, 126, 126, 126, 126, 0];
+
+// Pure scalar reference fill for RGBA8888 slice<u32>.
+export proc fb_fill_u32_scalar(fb: mut slice<u32>, color: u32) {
+  for i in 0..fb.len {
+    fb[i] = color;
+  }
+  return;
+}
+
+// AVX2 8-pixel vectorized fill (`vpbroadcastd` + `vmovdqu`) with scalar tail.
+export proc fb_fill_u32_avx2(fb: mut slice<u32>, color: u32) {
+  lease i: u64 = 0;
+  lease v_col: v256;
+  if fb.len >= 8 {
+    vmovd xmm (v_col), color;
+    vpbroadcastd v_col, xmm (v_col);
+    loop {
+      if i >= fb.len {
+        break;
+      }
+      lease rem: u64 = fb.len - i;
+      if rem < 8 {
+        break;
+      }
+      vmovdqu [fb.ptr + i * 4], v_col;
+      i += 8;
+    }
+    vzeroupper;
+  }
+  while i < fb.len {
+    fb[i] = color;
+    i += 1;
+  }
+  return;
+}
+
+// Clipped rectangle fill with AVX2 8-pixel fast path per horizontal span.
+export proc fb_fill_rect(
+  fb: mut slice<u32>,
+  fb_w: u32,
+  fb_h: u32,
+  rect: ptr<FbRect>,
+  color: u32,
+) {
+  lease fw: u64 = u64(fb_w);
+  lease fh: u64 = u64(fb_h);
+  if fw == 0 || fh == 0 {
+    return;
+  }
+
+  lease x0: u64 = u64(rect.x);
+  lease rw: u64 = u64(rect.w);
+  if x0 >= fw || rw == 0 {
+    return;
+  }
+  lease x1: u64 = x0 + rw;
+  if x1 > fw {
+    x1 = fw;
+  }
+
+  lease y0: u64 = u64(rect.y);
+  lease rh: u64 = u64(rect.h);
+  if y0 >= fh || rh == 0 {
+    return;
+  }
+  lease y1: u64 = y0 + rh;
+  if y1 > fh {
+    y1 = fh;
+  }
+
+  lease span_w: u64 = x1 - x0;
+  lease v_col: v256;
+  if span_w >= 8 {
+    vmovd xmm (v_col), color;
+    vpbroadcastd v_col, xmm (v_col);
+  }
+
+  lease cy: u64 = y0;
+  while cy < y1 {
+    lease off: u64 = cy * fw + x0;
+    lease xrem: u64 = span_w;
+    if span_w >= 8 {
+      loop {
+        if xrem < 8 {
+          break;
+        }
+        if off >= fb.len {
+          break;
+        }
+        lease rem: u64 = fb.len - off;
+        if rem < 8 {
+          break;
+        }
+        vmovdqu [fb.ptr + off * 4], v_col;
+        off += 8;
+        xrem -= 8;
+      }
+    }
+    while xrem > 0 && off < fb.len {
+      fb[off] = color;
+      off += 1;
+      xrem -= 1;
+    }
+    cy += 1;
+  }
+
+  if span_w >= 8 {
+    vzeroupper;
+  }
+  return;
+}
+
+// 1px crisp clipped rectangle border.
+export proc fb_draw_border(
+  fb: mut slice<u32>,
+  fb_w: u32,
+  fb_h: u32,
+  rect: ptr<FbRect>,
+  color: u32,
+) {
+  lease fw: u64 = u64(fb_w);
+  lease fh: u64 = u64(fb_h);
+  if fw == 0 || fh == 0 {
+    return;
+  }
+
+  lease x0: u64 = u64(rect.x);
+  lease y0: u64 = u64(rect.y);
+  lease rw: u64 = u64(rect.w);
+  lease rh: u64 = u64(rect.h);
+  if rw == 0 || rh == 0 || x0 >= fw || y0 >= fh {
+    return;
+  }
+
+  lease x1: u64 = x0 + rw;
+  if x1 > fw {
+    x1 = fw;
+  }
+  lease y1: u64 = y0 + rh;
+  if y1 > fh {
+    y1 = fh;
+  }
+
+  // Top edge (y = y0)
+  lease top_off: u64 = y0 * fw + x0;
+  lease x: u64 = x0;
+  while x < x1 && top_off < fb.len {
+    fb[top_off] = color;
+    top_off += 1;
+    x += 1;
+  }
+
+  // Bottom edge (y = y0 + rh - 1, if inside framebuffer and distinct from top)
+  if rh > 1 {
+    lease y_bot: u64 = y0 + rh - 1;
+    if y_bot < fh {
+      lease bot_off: u64 = y_bot * fw + x0;
+      x = x0;
+      while x < x1 && bot_off < fb.len {
+        fb[bot_off] = color;
+        bot_off += 1;
+        x += 1;
+      }
+    }
+  }
+
+  // Left edge (x = x0)
+  lease cy: u64 = y0;
+  while cy < y1 {
+    lease left_off: u64 = cy * fw + x0;
+    if left_off < fb.len {
+      fb[left_off] = color;
+    }
+    cy += 1;
+  }
+
+  // Right edge (x = x0 + rw - 1, if inside framebuffer and distinct from left)
+  if rw > 1 {
+    lease x_right: u64 = x0 + rw - 1;
+    if x_right < fw {
+      cy = y0;
+      while cy < y1 {
+        lease right_off: u64 = cy * fw + x_right;
+        if right_off < fb.len {
+          fb[right_off] = color;
+        }
+        cy += 1;
+      }
+    }
+  }
+  return;
+}
+
+// Clipped AVX2 8-pixel row blit from RGBA8888 src buffer into dst framebuffer.
+export proc fb_blit_rgba(
+  dst: mut slice<u32>,
+  dst_w: u32,
+  dst_h: u32,
+  dst_x: u32,
+  dst_y: u32,
+  src: slice<u32>,
+  src_w: u32,
+  src_h: u32,
+) {
+  lease dw: u64 = u64(dst_w);
+  lease dh: u64 = u64(dst_h);
+  lease dx: u64 = u64(dst_x);
+  lease dy: u64 = u64(dst_y);
+  lease sw: u64 = u64(src_w);
+  lease sh: u64 = u64(src_h);
+
+  if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+    return;
+  }
+  if dx >= dw || dy >= dh {
+    return;
+  }
+
+  lease copy_w: u64 = dw - dx;
+  if sw < copy_w {
+    copy_w = sw;
+  }
+  lease copy_h: u64 = dh - dy;
+  if sh < copy_h {
+    copy_h = sh;
+  }
+
+  lease v_pix: v256;
+  lease row: u64 = 0;
+  while row < copy_h {
+    lease s_off: u64 = row * sw;
+    lease d_off: u64 = (dy + row) * dw + dx;
+    lease xrem: u64 = copy_w;
+    if copy_w >= 8 {
+      loop {
+        if xrem < 8 {
+          break;
+        }
+        if s_off >= src.len || d_off >= dst.len {
+          break;
+        }
+        lease s_rem: u64 = src.len - s_off;
+        lease d_rem: u64 = dst.len - d_off;
+        if s_rem < 8 || d_rem < 8 {
+          break;
+        }
+        vmovdqu v_pix, [src.ptr + s_off * 4];
+        vmovdqu [dst.ptr + d_off * 4], v_pix;
+        s_off += 8;
+        d_off += 8;
+        xrem -= 8;
+      }
+    }
+    while xrem > 0 && s_off < src.len && d_off < dst.len {
+      dst[d_off] = src[s_off];
+      s_off += 1;
+      d_off += 1;
+      xrem -= 1;
+    }
+    row += 1;
+  }
+
+  if copy_w >= 8 {
+    vzeroupper;
+  }
+  return;
+}
+
+// Crisp clipped 8x8 ASCII bitmap text renderer with integer scale clamped to 1..=4.
+// Returns total horizontal advance width in pixels.
+export proc fb_draw_text(
+  fb: mut slice<u32>,
+  fb_w: u32,
+  fb_h: u32,
+  x: u32,
+  y: u32,
+  text: slice<u8>,
+  fg_color: u32,
+  scale: u32,
+) -> u32 {
+  lease fw: u64 = u64(fb_w);
+  lease fh: u64 = u64(fb_h);
+  lease sc: u64 = u64(scale);
+  if sc == 0 {
+    sc = 1;
+  }
+  if sc > FONT_MAX_SCALE {
+    sc = FONT_MAX_SCALE;
+  }
+
+  lease adv_char: u64 = FONT8X8_DIM * sc;
+  lease cur_x: u64 = u64(x);
+  lease base_y: u64 = u64(y);
+  lease total_adv: u64 = 0;
+
+  for ci in 0..text.len {
+    lease ch: u64 = u64(text[ci]);
+    lease g_idx: u64 = 0;
+    if ch >= FONT8X8_FIRST_CHAR && ch <= FONT8X8_LAST_CHAR {
+      g_idx = ch - FONT8X8_FIRST_CHAR;
+    }
+    lease g_base: u64 = g_idx * FONT8X8_DIM;
+
+    if fw > 0 && fh > 0 && cur_x < fw && base_y < fh {
+      for gy in 0..FONT8X8_DIM {
+        lease fi: u64 = g_base + gy;
+        if fi < FONT8X8_BYTES {
+          lease row_bits: u64 = u64(font8x8[fi]);
+          if row_bits != 0 {
+            for gx in 0..FONT8X8_DIM {
+              lease shift: u64 = 7 - gx;
+              lease bit: u64 = (row_bits >> shift) & 1;
+              if bit != 0 {
+                lease px0: u64 = cur_x + gx * sc;
+                lease py0: u64 = base_y + gy * sc;
+                for sy in 0..sc {
+                  lease py: u64 = py0 + sy;
+                  if py < fh {
+                    lease row_off: u64 = py * fw;
+                    for sx in 0..sc {
+                      lease px: u64 = px0 + sx;
+                      if px < fw {
+                        lease idx: u64 = row_off + px;
+                        if idx < fb.len {
+                          fb[idx] = fg_color;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    cur_x += adv_char;
+    total_adv += adv_char;
+  }
+
+  lease clamped: u64 = min(total_adv, 0xFFFFFFFF);
+  return u32(clamped);
+}

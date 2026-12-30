@@ -1,0 +1,342 @@
+namespace mallow.isa
+
+/// NVIDIA PTX 8.5 (`sm_80`) value & register types.
+@derive(Copy, Eq, Show)
+pub enum PtxType {
+    Pred
+    U8
+    S8
+    U16
+    S16
+    F16
+    U32
+    S32
+    F32
+    U64
+    S64
+    F32x4
+    U32x4
+}
+
+pub fn PtxType.ptx_suffix(t: PtxType) -> str {
+    match t {
+        .Pred => "pred"
+        .U8 => "u8"
+        .S8 => "s8"
+        .U16 => "u16"
+        .S16 => "s16"
+        .F16 => "f16"
+        .U32 => "u32"
+        .S32 => "s32"
+        .F32 => "f32"
+        .U64 => "u64"
+        .S64 => "s64"
+        .F32x4 => "v4.f32"
+        .U32x4 => "v4.u32"
+    }
+}
+
+pub fn PtxType.reg_decl(t: PtxType) -> str {
+    match t {
+        .Pred => ".pred"
+        .U8 | .U16 | .U32 => ".u32"
+        .S8 | .S16 | .S32 => ".s32"
+        .F16 | .F32 => ".f32"
+        .U64 => ".u64"
+        .S64 => ".s64"
+        .F32x4 => ".f32"
+        .U32x4 => ".u32"
+    }
+}
+
+pub fn PtxType.bit_suffix(t: PtxType) -> str {
+    match t {
+        .U64 | .S64 => "b64"
+        .U16 | .S16 | .F16 => "b16"
+        _ => "b32"
+    }
+}
+
+pub fn PtxType.is_float(t: PtxType) -> bool {
+    t is .F16 | .F32 | .F32x4
+}
+
+pub fn PtxType.is_signed(t: PtxType) -> bool {
+    t is .S8 | .S16 | .S32 | .S64
+}
+
+pub fn PtxType.is_vec4(t: PtxType) -> bool {
+    t is .F32x4 | .U32x4
+}
+
+pub fn ptx_type_for_ir(ty: mallow.ir.IrType) -> PtxType {
+    match ty {
+        .Prim(pt) => match pt {
+            .Bool => .Pred
+            .U8 => .U8
+            .I8 => .S8
+            .U16 => .U16
+            .I16 => .S16
+            .F16 => .F16
+            .U32 => .U32
+            .I32 => .S32
+            .F32 => .F32
+            .U64 => .U64
+            .I64 => .S64
+            .F32x4 => .F32x4
+            .U32x4 => .U32x4
+            .V128 | .V256 | .V512 => .U32x4
+            .Void => .U32
+        }
+        .Enum { repr, .. } | .Index { repr, .. } => ptx_type_for_ir(.Prim(repr))
+        .Slice { .. } | .Pool { .. } | .Buffer { .. } | .Vram { .. } | .Ptr { .. } | .Array { .. } | .Layout(_) => .U64
+    }
+}
+
+/// PTX comparison suffix: IEEE-754 `f32 != NaN` MUST use unordered `neu` (`setp.neu.f32`)!
+pub fn ptx_cmp_suffix(op: mallow.syntax.BinOp, is_float: bool) -> str {
+    match op {
+        .Eq => "eq"
+        .Ne => if is_float { "neu" } else { "ne" }
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+        _ => "ne"
+    }
+}
+
+/// PTX entry masking for narrow `u8` parameters (PTX loads `.param .u32`, masks low 8 bits).
+pub fn ptx_mask_entry_u8(val: u32) -> u32 {
+    val & 0xFFu32
+}
+
+/// Clamped PTX shift-left semantics: shift amount >= bit width produces `0` (NOT modular!).
+pub fn ptx_shl_clamped(val: u64, shift: u64, bits: u8) -> u64 {
+    if shift >= bits.to_u64() {
+        return 0
+    }
+    let mask: u64 = if bits >= 64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << bits.to_u64()) - 1 }
+    (val << shift) & mask
+}
+
+/// Clamped PTX shift-right semantics: unsigned >= bits -> 0; signed >= bits -> sign fill.
+pub fn ptx_shr_clamped(val: u64, shift: u64, bits: u8, signed: bool) -> u64 {
+    let mask: u64 = if bits >= 64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << bits.to_u64()) - 1 }
+    let v = val & mask
+    let sign_bit: u64 = 1u64 << (bits.to_u64() - 1)
+    let is_neg = signed && ((v & sign_bit) != 0)
+    if shift >= bits.to_u64() {
+        return if is_neg { mask } else { 0 }
+    }
+    if !is_neg {
+        v >> shift
+    } else {
+        let shifted = v >> shift
+        let fill = if shift == 0 { 0u64 } else { (~((1u64 << (bits.to_u64() - shift)) - 1)) & mask }
+        shifted | fill
+    }
+}
+
+/// Declarative PTX safe instruction category.
+@derive(Copy, Eq, Show)
+pub enum PtxInsnClass {
+    PureAlu
+    FastMath
+    MoveCvt
+    Setp
+    WarpSync
+    Barrier
+    GlobalLoadV4
+    GlobalStore
+    SharedStore
+}
+
+/// Declarative PTX instruction specification.
+@derive(Copy, Eq, Show)
+pub struct PtxInsnSpec {
+    pub class: PtxInsnClass
+    pub min_ops: u8
+    pub max_ops: u8
+    pub requires_align16: bool
+}
+
+/// Explicit safe PTX 8.5 (`sm_80`) inline-PTX allowlist (Round 8/9: NO denylists!).
+pub fn lookup_ptx_safe_insn(mnem: str) -> Option<PtxInsnSpec> {
+    if mnem == "bar.sync" {
+        return .Some(PtxInsnSpec { class: .Barrier, min_ops: 1, max_ops: 1, requires_align16: false })
+    }
+    if mnem == "shfl.sync.down.b32" || mnem == "shfl.sync.up.b32"
+        || mnem == "shfl.sync.bfly.b32" || mnem == "shfl.sync.idx.b32" {
+        return .Some(PtxInsnSpec { class: .WarpSync, min_ops: 5, max_ops: 5, requires_align16: false })
+    }
+    if mnem == "vote.sync.all.pred" || mnem == "vote.sync.any.pred" || mnem == "vote.sync.ballot.b32" {
+        return .Some(PtxInsnSpec { class: .WarpSync, min_ops: 3, max_ops: 3, requires_align16: false })
+    }
+    if mnem == "rsqrt.approx.f32" || mnem == "ex2.approx.f32" || mnem == "rcp.approx.f32"
+        || mnem == "sin.approx.f32" || mnem == "cos.approx.f32" || mnem == "lg2.approx.f32"
+        || mnem == "sqrt.approx.f32" || mnem == "sqrt.rn.f32" {
+        return .Some(PtxInsnSpec { class: .FastMath, min_ops: 2, max_ops: 2, requires_align16: false })
+    }
+    if mnem.starts_with("fma.") || mnem.starts_with("mad.") {
+        return .Some(PtxInsnSpec { class: .PureAlu, min_ops: 4, max_ops: 4, requires_align16: false })
+    }
+    if mnem.starts_with("add.") || mnem.starts_with("sub.") || mnem.starts_with("mul.")
+        || mnem.starts_with("div.") || mnem.starts_with("rem.") || mnem.starts_with("min.")
+        || mnem.starts_with("max.") || mnem.starts_with("and.") || mnem.starts_with("or.")
+        || mnem.starts_with("xor.") || mnem.starts_with("shl.") || mnem.starts_with("shr.") {
+        return .Some(PtxInsnSpec { class: .PureAlu, min_ops: 3, max_ops: 3, requires_align16: false })
+    }
+    if mnem.starts_with("neg.") || mnem.starts_with("not.") || mnem.starts_with("abs.")
+        || mnem.starts_with("clz.") || mnem.starts_with("popc.") || mnem.starts_with("brev.") {
+        return .Some(PtxInsnSpec { class: .PureAlu, min_ops: 2, max_ops: 2, requires_align16: false })
+    }
+    if mnem.starts_with("mov.") || mnem.starts_with("cvt.") {
+        return .Some(PtxInsnSpec { class: .MoveCvt, min_ops: 2, max_ops: 2, requires_align16: false })
+    }
+    if mnem.starts_with("selp.") {
+        return .Some(PtxInsnSpec { class: .PureAlu, min_ops: 4, max_ops: 4, requires_align16: false })
+    }
+    if mnem.starts_with("setp.") {
+        return .Some(PtxInsnSpec { class: .Setp, min_ops: 3, max_ops: 3, requires_align16: false })
+    }
+    if mnem == "ld.global.v4.f32" || mnem == "ld.global.cs.v4.f32"
+        || mnem == "ld.global.v4.u32" || mnem == "ld.global.cs.v4.u32" {
+        return .Some(PtxInsnSpec { class: .GlobalLoadV4, min_ops: 2, max_ops: 2, requires_align16: true })
+    }
+    if mnem.starts_with("st.global.") {
+        let is_v4 = mnem.contains(".v4.")
+        return .Some(PtxInsnSpec { class: .GlobalStore, min_ops: 2, max_ops: 2, requires_align16: is_v4 })
+    }
+    if mnem.starts_with("st.shared.") {
+        return .Some(PtxInsnSpec { class: .SharedStore, min_ops: 2, max_ops: 2, requires_align16: false })
+    }
+    .None
+}
+
+/// Outcome of declarative PTX inline-asm checking.
+pub struct PtxAsmCheckOutcome {
+    pub store_src: Option<str>
+    pub requires_align16: bool
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+/// Validate a safe inline PTX instruction (Round 8/9 soundness rules):
+/// - Explicit allowlist (`E0300` if unknown)
+/// - `bar.sync` ONLY accepts `bar.sync 0` (`E0302`) and must be uniform (`E0365`)
+/// - `shfl.sync.*` / `vote.sync.*` require `workgroup(N)` with `N >= 32 && N % 32 == 0` (`E0366`),
+///   literal full-warp member mask `0xffffffff` as final operand (`E0302`), and uniform CFG (`E0365`)
+/// - `st.global.*` / `st.shared.*` exports stored source for `E0358` buffer `.ptr` store ban!
+pub fn check_ptx_safe_asm(
+    mnem: str,
+    operands: Vec<str>,
+    wg_size: u32,
+    is_divergent: bool,
+    span: mallow.diag.Span
+) -> PtxAsmCheckOutcome {
+    let diags: Vec<mallow.diag.Diag> = []
+    let store_src: Option<str> = .None
+
+    let .Some(spec) = lookup_ptx_safe_insn(mnem) else {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0300",
+            span,
+            "inline PTX instruction '$mnem' is not in the safe PTX 8.5 allowlist",
+            "use structured Mallow GPU ops, `barrier()`, or allowlisted pure/warp PTX instructions"
+        ))
+        return PtxAsmCheckOutcome { store_src, requires_align16: false, diags }
+    }
+
+    let n = operands.len().to_u8()
+    if n < spec.min_ops || n > spec.max_ops {
+        diags.push(mallow.diag.Diag.at(
+            "E0302",
+            span,
+            "inline PTX '$mnem' expects ${spec.min_ops}..${spec.max_ops} operand(s), got $n"
+        ))
+    }
+
+    if spec.class is .Barrier {
+        let ok_zero = operands.len() == 1 && operands[0].trim() == "0"
+        if !ok_zero {
+            diags.push(mallow.diag.Diag.at(
+                "E0302",
+                span,
+                "inline `bar.sync` only permits `bar.sync 0` (no partial counts or non-zero barrier IDs)"
+            ))
+        }
+        if is_divergent {
+            diags.push(mallow.diag.Diag.at(
+                "E0365",
+                span,
+                "inline `bar.sync 0` reached under thread-divergent control flow (warp deadlock hazard)"
+            ))
+        }
+    }
+
+    if spec.class is .WarpSync {
+        if wg_size < 32 || (wg_size % 32) != 0 {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0366",
+                span,
+                "warp-synchronous `$mnem` requires `workgroup(N)` with `N >= 32 && N % 32 == 0` (got workgroup($wg_size))",
+                "use a multiple of 32 threads per workgroup such as workgroup(32), workgroup(64), or workgroup(256)"
+            ))
+        }
+        let mask_ok = !operands.is_empty() && is_full_warp_mask(operands[operands.len() - 1])
+        if !mask_ok {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0302",
+                span,
+                "inline `$mnem` requires literal full-warp member mask `0xffffffff` as its final operand",
+                "pass literal `0xffffffff` as the final operand so all 32 lanes participate"
+            ))
+        }
+        if is_divergent {
+            diags.push(mallow.diag.Diag.at(
+                "E0365",
+                span,
+                "warp-synchronous `$mnem` reached under thread-divergent control flow (warp deadlock hazard)"
+            ))
+        }
+    }
+
+    if spec.class is .GlobalStore | .SharedStore && operands.len() >= 2 {
+        store_src = .Some(operands[1].trim())
+    }
+
+    PtxAsmCheckOutcome { store_src, requires_align16: spec.requires_align16, diags }
+}
+
+/// Check if an operand token spells the literal full-warp 32-lane mask `0xffffffff` (or `4294967295`).
+pub fn is_full_warp_mask(raw: str) -> bool {
+    let s = raw.trim()
+    s == "0xffffffff" || s == "0xFFFFFFFF" || s == "0xffff_ffff" || s == "4294967295"
+}
+
+/// Explicit `requires_align16` tracking for `v4` (`VecLoad4`/`VecStore4`) buffer parameters.
+/// Returns the sorted list of buffer parameter names in `pr` whose base pointer MUST be 16-byte aligned.
+pub fn ptx_requires_align16_params(pr: mallow.ir.IrProc) -> Vec<str> {
+    let root_param: Map<u32, str> = Map.new()
+    for p in pr.abi_params {
+        if p.ty is .Buffer { .. } | .Vram { .. } | .Slice { .. } {
+            root_param.insert(p.val.idx, p.name.clone())
+        }
+    }
+    // Propagate through `Copy` aliases
+    for op in pr.ops {
+        if op is .Copy { dst, src } {
+            if root_param.get_cloned(src.idx) is .Some(pname) {
+                root_param.insert(dst.idx, pname)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for op in pr.ops {
+        if op is .VecLoad4 { buf, .. } | .VecStore4 { buf, .. }
+            && root_param.get_cloned(buf.idx) is .Some(pname) && !out.contains(pname) {
+            out.push(pname)
+        }
+    }
+    out
+}

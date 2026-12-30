@@ -1,0 +1,1425 @@
+namespace mallow.emit
+
+priv fn has_code(diags: Vec<mallow.diag.Diag>, code: str) -> bool {
+    mallow.diag.has_code(diags, code)
+}
+
+test "arm64 backend verifies and emits valid AArch64 GAS for switchblade_search and pool_and_layout_arr" {
+    provide { std.sys.Host } {
+        let sb_src = std.sys.Fs.read_text("../tests/corpus/switchblade_search.mlw")?
+        let sb = mallow.ir.compile_to_ir(sb_src, .Some(.Arm64))
+        assert sb.diags.is_empty()
+        let sb_v = mallow.verify.verify_module(sb.ir, mallow.verify.VerifyConfig.default())
+        assert sb_v.diags.is_empty()
+        let sb_gas = emit_arm64_gas(sb.ir)
+        assert sb_gas.contains(".globl prefilter_soa")
+        assert sb_gas.contains("stp ")
+        assert sb_gas.contains("ldp ")
+        assert sb_gas.contains("sub sp, sp, #")
+        assert sb_gas.contains(".L_prefilter_soa_bb")
+        assert sb_gas.contains("ret")
+
+        let pl_src = std.sys.Fs.read_text("../tests/corpus/pool_and_layout_arr.mlw")?
+        let pl = mallow.ir.compile_to_ir(pl_src, .Some(.Arm64))
+        assert pl.diags.is_empty()
+        let pl_v = mallow.verify.verify_module(pl.ir, mallow.verify.VerifyConfig.default())
+        assert pl_v.diags.is_empty()
+        let pl_gas = emit_arm64_gas(pl.ir)
+        assert pl_gas.contains(".globl walk_pool_and_state")
+        assert pl_gas.contains("str ")
+        assert pl_gas.contains("ldr ")
+        assert pl_gas.contains("ret")
+
+        // Verify emitted AArch64 assembly passes real LLVM `clang --target=aarch64-linux-gnu -c` when available
+        let tmp_dir = std.r#test.TempDir.with_prefix("mallow_arm64_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let s1 = std.path.join(tmp_dir.path(), "sb.s")
+        let o1 = std.path.join(tmp_dir.path(), "sb.o")
+        let s2 = std.path.join(tmp_dir.path(), "pl.s")
+        let o2 = std.path.join(tmp_dir.path(), "pl.o")
+        std.sys.write_text(s1, sb_gas)?
+        std.sys.write_text(s2, pl_gas)?
+        let cmd1 = std.sys.command("clang")
+        cmd1.args = ["--target=aarch64-linux-gnu", "-c", s1, "-o", o1]
+        cmd1.timeout_ns = 30_000_000_000
+        let _ = std.sys.Process.run(cmd1)?
+        let cmd2 = std.sys.command("clang")
+        cmd2.args = ["--target=aarch64-linux-gnu", "-c", s2, "-o", o2]
+        cmd2.timeout_ns = 30_000_000_000
+        let _ = std.sys.Process.run(cmd2)?
+    }
+}
+
+test "arm64 ISA table rejects Round 7 cbz-to-proc (E0308), b.eq-to-proc (E0308), stp ptr-escape (E0358), and NEON ptr-escape (E0358)" {
+    let bad_cbz = """
+        target arm64;
+        proc helper(x: u64) -> u64 {
+          return x;
+        }
+        export proc bad_br(a: u64) -> u64 {
+          cbz x0, helper;
+          return a;
+        }
+        """
+    let c1 = mallow.ir.compile_to_ir(bad_cbz, .Some(.Arm64))
+    assert c1.diags.is_empty()
+    let v1 = mallow.verify.verify_module(c1.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v1.diags, "E0308")
+
+    let bad_beq = """
+        target arm64;
+        proc helper(x: u64) -> u64 {
+          return x;
+        }
+        export proc bad_beq(a: u64) -> u64 {
+          cmp x0, #0;
+          b.eq helper;
+          return a;
+        }
+        """
+    let c2 = mallow.ir.compile_to_ir(bad_beq, .Some(.Arm64))
+    let v2 = mallow.verify.verify_module(c2.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v2.diags, "E0308")
+
+    let bad_stp = """
+        target arm64;
+        export proc bad_stp(xs: slice<u64>, dst: mut slice<u64>) {
+          stp x0, x1, [x2];
+        }
+        """
+    let c3 = mallow.ir.compile_to_ir(bad_stp, .Some(.Arm64))
+    let v3 = mallow.verify.verify_module(c3.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v3.diags, "E0358")
+
+    let bad_neon = """
+        target arm64;
+        export proc bad_neon(xs: slice<u64>) {
+          fmov d0, x0;
+        }
+        """
+    let c4 = mallow.ir.compile_to_ir(bad_neon, .Some(.Arm64))
+    let v4 = mallow.verify.verify_module(c4.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v4.diags, "E0358")
+
+    // Local label conditional branch MUST pass ISA table check
+    let sp0 = mallow.diag.Span.zero()
+    assert mallow.isa.check_arm64_safe_asm("cbz", ["x0", ".L_done"], false, sp0).diags.is_empty()
+    assert has_code(mallow.isa.check_arm64_safe_asm("cbz", ["x0", "other_proc"], false, sp0).diags, "E0308")
+}
+
+test "wasm32 backend emits spec-valid binary .wasm modules for pool_and_layout_arr and dom_codec and rejects E0359 and vram" {
+    provide { std.sys.Host } {
+        let pl_src = std.sys.Fs.read_text("../tests/corpus/pool_and_layout_arr.mlw")?
+        let pl = mallow.ir.compile_to_ir(pl_src, .Some(.Wasm32))
+        assert pl.diags.is_empty()
+        let pl_v = mallow.verify.verify_module(pl.ir, mallow.verify.VerifyConfig.default())
+        assert pl_v.diags.is_empty()
+        let .Ok(pl_wasm) = emit_wasm_checked(pl.ir) else { assert false; return }
+        let pl_dec = decode_wasm_summary(pl_wasm)
+        assert pl_dec.valid_header && pl_dec.version == 1
+        assert pl_dec.func_count == 1 && pl_dec.type_count == 1
+        assert pl_dec.export_names.contains("memory")
+        assert pl_dec.export_names.contains("walk_pool_and_state")
+
+        let dc_src = std.sys.Fs.read_text("../tests/corpus/dom_codec.mlw")?
+        let dc = mallow.ir.compile_to_ir(dc_src, .Some(.Wasm32))
+        assert dc.diags.is_empty()
+        let dc_v = mallow.verify.verify_module(dc.ir, mallow.verify.VerifyConfig.default())
+        assert dc_v.diags.is_empty()
+        let .Ok(dc_wasm) = emit_wasm_checked(dc.ir) else { assert false; return }
+        let dc_dec = decode_wasm_summary(dc_wasm)
+        assert dc_dec.valid_header && dc_dec.version == 1
+        assert dc_dec.func_count == 3 && dc_dec.data_count == 2
+        assert dc_dec.export_names.contains("memory")
+        assert dc_dec.export_names.contains("base64_decode")
+        assert dc_dec.export_names.contains("codec_pct_decode")
+        assert dc_dec.export_names.contains("codec_slice_eq_ci")
+
+        // Real V8 WebAssembly.validate check via `node`!
+        let tmp_dir = std.r#test.TempDir.with_prefix("mallow_wasm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let w1 = std.path.join(tmp_dir.path(), "pool.wasm")
+        let w2 = std.path.join(tmp_dir.path(), "codec.wasm")
+        std.sys.Fs.write(w1, pl_wasm)?
+        std.sys.Fs.write(w2, dc_wasm)?
+        let js = "const fs=require('fs'); for (const p of [process.argv[1], process.argv[2]]) { const b=fs.readFileSync(p); if (!WebAssembly.validate(b)) { console.error('INVALID', p); process.exit(1); } const m=new WebAssembly.Module(b); } console.log('WASM_VALID_OK');"
+        let ncmd = std.sys.command("node")
+        ncmd.args = ["-e", js, w1, w2]
+        ncmd.timeout_ns = 30_000_000_000
+        let out = std.sys.Process.run(ncmd)?
+        assert out.stdout.contains("WASM_VALID_OK")
+    }
+
+    // E0359 pool tag mismatch on wasm32
+    let bad_tag = """
+        target wasm32;
+        layout A { x: u32 }
+        layout B { y: u32 }
+        export proc bad_wasm_pool(pa: pool<A>, ib: index<u32 in B>) -> u32 {
+          if u64(ib) < pa.len {
+            return pa[ib].x;
+          }
+          return 0;
+        }
+        """
+    let c_tag = mallow.ir.compile_to_ir(bad_tag, .Some(.Wasm32))
+    let v_tag = mallow.verify.verify_module(c_tag.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(c_tag.diags, "E0359") || has_code(v_tag.diags, "E0359")
+
+    // vram<T> rejection on wasm32 (`E0366`)
+    let bad_vram = """
+        target wasm32;
+        export proc bad_wasm_vram(v: vram<f32>) -> u64 {
+          return v.len;
+        }
+        """
+    let c_vram = mallow.ir.compile_to_ir(bad_vram, .Some(.Wasm32))
+    let v_vram = mallow.verify.verify_module(c_vram.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v_vram.diags, "E0366")
+}
+
+test "ptx backend verifies and emits PTX 8.5 for gpu_swiglu_f32x4 and gpu_rmsnorm_f32x4 and enforces Round 8/9 rules" {
+    provide { std.sys.Host } {
+        let sw_src = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
+        let sw = mallow.ir.compile_to_ir(sw_src, .Some(.Ptx))
+        assert sw.diags.is_empty()
+        let sw_v = mallow.verify.verify_module(sw.ir, mallow.verify.VerifyConfig.default())
+        assert sw_v.diags.is_empty()
+        let sw_ptx = emit_ptx(sw.ir)
+        assert sw_ptx.contains(".version 8.5")
+        assert sw_ptx.contains(".target sm_80")
+        assert sw_ptx.contains(".visible .entry swiglu_f32x4")
+        assert sw_ptx.contains(".reqntid 256, 1, 1")
+        assert sw_ptx.contains("ld.global.v4.f32")
+        assert sw_ptx.contains("st.global.v4.f32")
+        assert sw_ptx.contains("ex2.approx.f32")
+        assert sw_ptx.contains("rcp.approx.f32")
+        assert sw_ptx.contains("shfl.sync.down.b32")
+        assert sw_ptx.contains("0xffffffff")
+        assert sw_ptx.contains("bar.sync 0;")
+        assert sw_ptx.contains("requires_align16: gate up out")
+
+        let rms_src = std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?
+        // Canonical formatting check on new example!
+        let fmt_res = mallow.syntax.format_source(rms_src)
+        assert fmt_res.is_ok()
+        let rms = mallow.ir.compile_to_ir(rms_src, .Some(.Ptx))
+        assert rms.diags.is_empty()
+        let rms_v = mallow.verify.verify_module(rms.ir, mallow.verify.VerifyConfig.default())
+        assert rms_v.diags.is_empty()
+        let rms_ptx = emit_ptx(rms.ir)
+        assert rms_ptx.contains(".visible .entry rmsnorm_f32x4")
+        assert rms_ptx.contains("rsqrt.approx.f32")
+        assert rms_ptx.contains("shfl.sync.down.b32")
+        assert rms_ptx.contains("bar.sync 0;")
+        assert rms_ptx.contains(".shared .align 16 .b8 warp_sums[32];")
+    }
+
+    // PTX u8 entry masking + f32 != NaN (`setp.neu.f32`) + clamped shift semantics
+    let edge_src = """
+        target ptx;
+        gpu proc ptx_edges(dst: mut buffer<f32>, tag: u8, a: f32, b: f32) workgroup(32) {
+          lease tid: u32 = local_id.x;
+          if a != b {
+            if u64(tid) < dst.len {
+              dst[tid] = a;
+            }
+          }
+        }
+        """
+    let ec = mallow.ir.compile_to_ir(edge_src, .Some(.Ptx))
+    assert ec.diags.is_empty()
+    let ev = mallow.verify.verify_module(ec.ir, mallow.verify.VerifyConfig.default())
+    assert ev.diags.is_empty()
+    let eptx = emit_ptx(ec.ir)
+    assert eptx.contains("and.b32") && eptx.contains(", 255;")
+    assert eptx.contains("setp.neu.f32")
+    assert mallow.isa.ptx_shl_clamped(1u64, 32u64, 32u8) == 0u64
+    assert mallow.isa.ptx_shr_clamped(0xFFFF_FFFFu64, 32u64, 32u8, false) == 0u64
+    assert mallow.isa.ptx_shr_clamped(0x8000_0000u64, 32u64, 32u8, true) == 0xFFFF_FFFFu64
+
+    // Round 8/9 inline-PTX negative checks: bad mask, workgroup(16) shuffle, buffer .ptr store
+    let sp0 = mallow.diag.Span.zero()
+    assert has_code(mallow.isa.check_ptx_safe_asm("shfl.sync.down.b32", ["%r1", "%r0", "16", "31", "0x0000ffff"], 64, false, sp0).diags, "E0302")
+    assert has_code(mallow.isa.check_ptx_safe_asm("shfl.sync.down.b32", ["%r1", "%r0", "16", "31", "0xffffffff"], 16, false, sp0).diags, "E0366")
+    assert has_code(mallow.isa.check_ptx_safe_asm("bar.sync", ["1"], 64, false, sp0).diags, "E0302")
+    assert has_code(mallow.isa.check_ptx_safe_asm("bar.sync", ["0"], 64, true, sp0).diags, "E0365")
+
+    let bad_wg_shfl = """
+        target ptx;
+        gpu proc bad_wg16(x: buffer<f32>) workgroup(16) {
+          lease v: f32 = warp_shfl_down_f32(1.0, 4);
+        }
+        """
+    let c_wg = mallow.ir.compile_to_ir(bad_wg_shfl, .Some(.Ptx))
+    let v_wg = mallow.verify.verify_module(c_wg.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v_wg.diags, "E0366")
+
+    let bad_ptr_store = """
+        target ptx;
+        gpu proc bad_store_ptr(x: buffer<f32>, out: mut buffer<u64>) workgroup(32) {
+          st.global.u64 [%_a0], x.ptr;
+        }
+        """
+    let c_ps = mallow.ir.compile_to_ir(bad_ptr_store, .Some(.Ptx))
+    let v_ps = mallow.verify.verify_module(c_ps.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v_ps.diags, "E0358")
+}
+
+test "Phase A alignment: 3-target Goose cross-pool, slot ptr array E0358, and non-rcx shift E0302" {
+    let cross_pool = """
+        target x86_64, arm64, wasm32;
+        layout StyleEntry { fg: u32, bg: u32 }
+        layout StyledLink { next_sibling: index<u32 in StyledLink>, style: index<u32 in StyleEntry> }
+        export proc read_fg(
+          links: pool<StyledLink>,
+          styles: pool<StyleEntry>,
+          i: index<u32 in StyledLink>,
+        ) -> u32 {
+          lease out: u32 = 0;
+          if i < links.len {
+            lease sidx: index<u32 in StyleEntry> = links[i].style;
+            if sidx < styles.len {
+              out = styles[sidx].fg;
+            }
+          }
+          return out;
+        }
+        """
+    for tgt in [mallow.syntax.TargetArch.X86_64, mallow.syntax.TargetArch.Arm64, mallow.syntax.TargetArch.Wasm32] {
+        let cr = mallow.ir.compile_to_ir(cross_pool, .Some(tgt))
+        assert cr.diags.is_empty()
+        let vr = mallow.verify.verify_module(cr.ir, mallow.verify.VerifyConfig.default())
+        assert vr.diags.is_empty()
+        assert vr.total_checks > 0 && vr.elided_checks == vr.total_checks
+    }
+
+    // Slot pointer array must be rejected with E0358
+    let bad_slot_arr = """
+        target x86_64;
+        layout Node { val: u32 }
+        export proc bad_arr() -> u32 {
+          slot ptrs: [ptr<Node>; 4];
+          return 0;
+        }
+        """
+    let c_sa = mallow.ir.compile_to_ir(bad_slot_arr, .Some(.X86_64))
+    assert has_code(c_sa.diags, "E0358")
+
+    // Baseline x86_64 variable shift without +bmi2 or rcx binding must be rejected with E0302
+    let bad_shift = """
+        target x86_64;
+        export proc bad_shl(x: u64, sh: u64) -> u64 {
+          return x << sh;
+        }
+        """
+    let c_sh = mallow.ir.compile_to_ir(bad_shift, .Some(.X86_64))
+    let v_sh = mallow.verify.verify_module(c_sh.ir, mallow.verify.VerifyConfig.default())
+    assert has_code(v_sh.diags, "E0302")
+}
+
+// GPU lowering rejects these operations before creating their IR nodes.
+// Lower equivalent CPU operations, then inject them into the PTX emitter.
+priv fn unsupported_gpu_ir(src: str) -> mallow.ir.IrModule {
+    let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert c.diags.is_empty()
+    let ir = c.ir
+    ir.target = .Ptx
+    ir.procs[0].kind = .Gpu
+    ir.procs[0].target = .Ptx
+    ir.procs[0].workgroup_size = 64
+    ir
+}
+
+priv fn expect_ptx_rejection(ir: mallow.ir.IrModule, reason: str) {
+    let .Err(ds) = emit_ptx_checked(ir) else { assert false; return }
+    assert has_code(ds, "E0366")
+    let msg = emit_ptx(ir)
+    assert msg.contains("ERROR[E0366]") && msg.contains(reason)
+    assert !msg.contains(".visible .entry")
+    assert mallow.runtime.sim_gpu_module(ir).is_err()
+}
+
+test "Round 10 PTX soundness: exact storage widths (g06/g09), narrow cast truncation (g10), and no silent drops (g12/g19/g20)" {
+    // 1. g06: literal store into buffer<u32> MUST emit 4B st.global.u32 (NEVER 8B st.global.u64!)
+    let g06_src = """
+        target x86_64, ptx;
+        gpu proc k(dst: mut buffer<u32>) workgroup(64) {
+          lease t: u32 = global_id.x;
+          if t < dst.len {
+            dst[t] = 1;
+          }
+        }
+        """
+    let g06_c = mallow.ir.compile_to_ir(g06_src, .Some(.Ptx))
+    assert g06_c.diags.is_empty()
+    let g06_v = mallow.verify.verify_module(g06_c.ir, mallow.verify.VerifyConfig.default())
+    assert g06_v.diags.is_empty()
+    let g06_res = emit_ptx_checked(g06_c.ir)
+    assert g06_res.is_ok()
+    let .Ok(g06_ptx) = g06_res else { assert false; return }
+    assert g06_ptx.contains("st.global.u32 ")
+    assert !g06_ptx.contains("st.global.u64 ")
+    assert mallow.runtime.sim_gpu_module(g06_c.ir).is_ok()
+
+    // Exact buffer<u8>, buffer<u16>, buffer<f16>, buffer<u32>, buffer<f32>, buffer<u64> storage widths!
+    let widths_src = """
+        target ptx;
+        gpu proc all_widths(
+          b8: mut buffer<u8>,
+          b16: mut buffer<u16>,
+          bf16: mut buffer<f16>,
+          b32: mut buffer<u32>,
+          bf32: mut buffer<f32>,
+          b64: mut buffer<u64>,
+        ) workgroup(32) {
+          lease t: u32 = global_id.x;
+          if t < b8.len { b8[t] = 1; }
+          if t < b16.len { b16[t] = 2; }
+          if t < bf16.len { lease fv: f32 = 1.5; bf16[t] = fv; }
+          if t < b32.len { b32[t] = 3; }
+          if t < bf32.len { bf32[t] = 2.5; }
+          if t < b64.len { b64[t] = 4; }
+        }
+        """
+    let wc = mallow.ir.compile_to_ir(widths_src, .Some(.Ptx))
+    assert wc.diags.is_empty()
+    let wres = emit_ptx_checked(wc.ir)
+    assert wres.is_ok()
+    let .Ok(wptx) = wres else { assert false; return }
+    assert wptx.contains("st.global.u8 ")
+    assert wptx.contains("st.global.u16 ")
+    assert wptx.contains("cvt.rn.f16.f32 ")
+    assert wptx.contains("st.global.u32 ")
+    assert wptx.contains("st.global.f32 ")
+    assert wptx.contains("st.global.u64 ")
+
+    // 2. g09: shared [f16; 64] MUST use 2-byte stride AND 2-byte st.shared.u16 / ld.shared.u16 (NEVER .f32!)
+    let g09_src = """
+        target x86_64, ptx;
+        gpu proc k(dst: mut buffer<f32>) workgroup(64) {
+          shared s: [f16; 64];
+          lease t: u32 = local_id.x;
+          lease v: f32 = 1.5;
+          s[t] = v;
+          barrier();
+          if t < dst.len {
+            dst[t] = s[t];
+          }
+        }
+        """
+    let g09_c = mallow.ir.compile_to_ir(g09_src, .Some(.Ptx))
+    assert g09_c.diags.is_empty()
+    let g09_v = mallow.verify.verify_module(g09_c.ir, mallow.verify.VerifyConfig.default())
+    assert g09_v.diags.is_empty()
+    let g09_res = emit_ptx_checked(g09_c.ir)
+    assert g09_res.is_ok()
+    let .Ok(g09_ptx) = g09_res else { assert false; return }
+    assert g09_ptx.contains(".shared .align 16 .b8 s[128];")
+    assert g09_ptx.contains("mul.wide.u32 %_a1, %r3, 2;")
+    assert g09_ptx.contains("cvt.rn.f16.f32 %_h0,")
+    assert g09_ptx.contains("st.shared.u16 [%_a0], %_h0;")
+    assert g09_ptx.contains("ld.shared.u16 %_h0, [%_a0];")
+    assert g09_ptx.contains("cvt.f32.f16 ")
+    assert !g09_ptx.contains("st.shared.f32")
+    assert mallow.runtime.sim_gpu_module(g09_c.ir).is_ok()
+
+    // Verify g09 round-trip produces exact 1.5f32 on ptx_emu across all 64 lanes with 0 OOB traps
+    let g09_out: Vec<f32> = Vec.filled(64, 0.0f32)
+    let g09_bufs: Vec<mallow.runtime.EmuBuffer> = [mallow.runtime.emu_buf_from_f32("dst", g09_out, 0, true)]
+    let g09_run = mallow.runtime.run_ptx_kernel(
+        g09_ptx, "k", 1, [.Buf { name: "dst", buf_idx: 0 }], mut g09_bufs, 200_000
+    )
+    assert g09_run.is_ok()
+    let g09_vals = mallow.runtime.emu_buf_to_f32(g09_bufs[0])
+    assert g09_vals.len() == 64 && g09_vals[0] == 1.5f32 && g09_vals[63] == 1.5f32
+
+    // 3. g10: narrow cast truncation (`u8`, `u16`, `i8`, `i16`) MUST mask / sign-extend!
+    let g10_src = """
+        target x86_64, ptx;
+        gpu proc k(src: buffer<u32>, dst: mut buffer<u32>) workgroup(64) {
+          shared s: [u32; 256];
+          lease t: u32 = global_id.x;
+          if t < src.len {
+            lease w: u32 = src[t];
+            lease b: u8 = u8(w);
+            s[b] = w;
+          }
+        }
+        """
+    let g10_c = mallow.ir.compile_to_ir(g10_src, .Some(.Ptx))
+    assert g10_c.diags.is_empty()
+    let g10_v = mallow.verify.verify_module(g10_c.ir, mallow.verify.VerifyConfig.default())
+    assert g10_v.diags.is_empty() && g10_v.elided_checks == g10_v.total_checks
+    let g10_res = emit_ptx_checked(g10_c.ir)
+    assert g10_res.is_ok()
+    let .Ok(g10_ptx) = g10_res else { assert false; return }
+    assert g10_ptx.contains("and.b32 ") && g10_ptx.contains(", 255;")
+
+    // Feed huge raw u32 words (0xDEADBEEF, 0xFFFFFFFF) into ptx_emu — MUST stay in-bounds [0..255]!
+    let raw_src: Vec<u8> = []
+    for k in 0..64u32 {
+        let word: u32 = 0xDEAD_BE00u32 | ((k * 7u32 + 13u32) & 0xFFu32)
+        raw_src.push((word & 0xFFu32).to_u8())
+        raw_src.push(((word >> 8) & 0xFFu32).to_u8())
+        raw_src.push(((word >> 16) & 0xFFu32).to_u8())
+        raw_src.push(((word >> 24) & 0xFFu32).to_u8())
+    }
+    let g10_bufs: Vec<mallow.runtime.EmuBuffer> = [
+        mallow.runtime.EmuBuffer { name: "src", base_addr: 0x1000_0000u64, elem_count: 64, bytes: raw_src, writable: false },
+        mallow.runtime.EmuBuffer { name: "dst", base_addr: 0x2000_0000u64, elem_count: 64, bytes: Vec.filled(256, 0u8), writable: true },
+    ]
+    let g10_run = mallow.runtime.run_ptx_kernel(
+        g10_ptx, "k", 1,
+        [.Buf { name: "src", buf_idx: 0 }, .Buf { name: "dst", buf_idx: 1 }],
+        mut g10_bufs, 200_000
+    )
+    assert g10_run.is_ok()
+
+    // Also verify u16 / i8 / i16 cast masks and sign extensions in emitted PTX
+    let narrow_casts_src = """
+        target ptx;
+        gpu proc narrow_casts(src: buffer<u32>, dst: mut buffer<i32>) workgroup(32) {
+          lease t: u32 = global_id.x;
+          if t < src.len {
+            if t < dst.len {
+              lease w: u32 = src[t];
+              lease a: u16 = u16(w);
+              lease b: i8 = i8(w);
+              lease c: i16 = i16(w);
+              dst[t] = i32(a) + i32(b) + i32(c);
+            }
+          }
+        }
+        """
+    let nc = mallow.ir.compile_to_ir(narrow_casts_src, .Some(.Ptx))
+    assert nc.diags.is_empty()
+    let nres = emit_ptx_checked(nc.ir)
+    assert nres.is_ok()
+    let .Ok(nptx) = nres else { assert false; return }
+    assert nptx.contains(", 65535;")
+    assert nptx.contains("shl.b32 ") && nptx.contains(", 24;") && nptx.contains("shr.s32 ")
+    assert nptx.contains(", 16;")
+
+    // 4. g12: scalar shared + rodata global MUST return explicit error diagnostic (no silent drop!)
+    let g12_src = """
+        target x86_64, ptx;
+        rodata lut: [u32; 4] = [1, 2, 3, 4];
+        gpu proc k(dst: mut buffer<u32>) workgroup(64) {
+          shared acc: u32;
+          lease t: u32 = global_id.x;
+          if t == 0 {
+            acc = t;
+          }
+          barrier();
+          lease q: u32 = acc;
+          lease r: u32 = lut[1];
+          if t < dst.len {
+            dst[t] = q + r;
+          }
+        }
+        """
+    let g12_c = mallow.ir.compile_to_ir(g12_src, .Some(.Ptx))
+    assert g12_c.diags[0].code == "E0366" && g12_c.diags[0].message.contains("fixed-size array")
+    assert g12_c.diags.any { d => d.code == "E0366" && d.message.contains("global/rodata") }
+    let scalar = unsupported_gpu_ir("proc k() { slot acc: u32 = 0; }")
+    scalar.procs[0].slots[0].is_shared = true
+    expect_ptx_rejection(scalar, "scalar shared slot")
+    let global_load = unsupported_gpu_ir("rodata lut: [u32; 2] = [1, 2]; proc k() { lease r: u32 = lut[1]; }")
+    expect_ptx_rejection(global_load, "rodata/global load")
+
+    // 5. g19: non-shared slot array in gpu proc MUST return explicit error diagnostic!
+    let g19_src = """
+        target x86_64, ptx;
+        gpu proc k(dst: mut buffer<u64>, src: buffer<u64>) workgroup(64) {
+          slot tmp: [u32; 4];
+          lease t: u32 = 0;
+          tmp[t] = 5;
+        }
+        """
+    let g19_c = mallow.ir.compile_to_ir(g19_src, .Some(.Ptx))
+    assert g19_c.diags[0].code == "E0366" && g19_c.diags[0].message.contains("stack allocation")
+    let stack = unsupported_gpu_ir("proc k() { slot tmp: [u32; 4]; tmp[0] = 5; }")
+    expect_ptx_rejection(stack, "non-shared slot array store")
+
+    // 6. g20: pool<L> load in gpu proc MUST return explicit error diagnostic!
+    let g20_src = """
+        target x86_64, ptx;
+        layout L { a: u32, b: u32, }
+        gpu proc k(dst: mut buffer<u32>, p: pool<L>) workgroup(64) {
+          lease t: u32 = global_id.x;
+          if t < p.len {
+            if t < dst.len {
+              dst[t] = p[index<L>(t)].b;
+            }
+          }
+        }
+        """
+    let g20_c = mallow.ir.compile_to_ir(g20_src, .Some(.Ptx))
+    assert g20_c.diags[0].code == "E0366" && g20_c.diags[0].message.contains("pool<L>")
+    let pool_load = unsupported_gpu_ir("layout L { a: u32, b: u32 } proc k(p: pool<L>) { lease r: u32 = p[index<L>(u32(0))].b; }")
+    expect_ptx_rejection(pool_load, "pool field load")
+}
+
+test "Round 10 ARM64 soundness: !cond, returned cmp, inline min/max, exact store widths, real f32, clang + llvm-objdump" {
+    provide { std.sys.Host } {
+        let src = """
+            target arm64;
+            layout Hdr { name: [u8; 8], tag: u16, flags: u32, uid: u64, }
+            export proc test_not(xs: slice<u64>, i: u64) -> u64 {
+              if !(i < xs.len) { return 7; }
+              return xs[i];
+            }
+            export proc test_ret_cmp(x: u64) -> bool {
+              return x < 5;
+            }
+            export proc test_minmax(a: u64, b: u64, s1: i64, s2: i64) -> u64 {
+              lease m1: u64 = min(a, 7);
+              lease m2: u64 = max(m1, b);
+              lease sm: i64 = min(s1, s2);
+              if sm < 0 { return m2; }
+              return m1;
+            }
+            export proc test_stores(p: mut ptr<Hdr>, i: u64) -> u64 {
+              if i < 8 { p.name[i] = 0; }
+              p.tag = 0;
+              p.flags = 0;
+              return p.uid;
+            }
+            export proc test_f32(x: f32, y: f32) -> f32 {
+              lease a: f32 = x + 1.5;
+              lease b: f32 = a * y;
+              lease c: f32 = b - 0.25;
+              return c / 2.0;
+            }
+            export proc test_i32neg(x: i32) -> u64 {
+              if x - 1 < 0 { return 1; }
+              return 2;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert v.diags.is_empty()
+        let gas = emit_arm64_gas(c.ir)
+
+        // 1. `!cond` and returned comparison materialize cleanly via `cset` — NEVER uninit `x9`!
+        assert !gas.contains("eor x9, x9")
+        assert !gas.contains("mov x0, x9")
+        assert gas.contains("cset ")
+        assert gas.contains(", eq")
+        assert gas.contains(", lo")
+
+        // 2. `min` / `max` emit inline branchless `csel`, NEVER `bl min` / `bl max`!
+        assert !gas.contains("bl min")
+        assert !gas.contains("bl max")
+        assert gas.contains("csel ")
+        assert gas.contains(", hi")
+        assert gas.contains(", lt")
+
+        // 3. Exact storage-element store widths: `strb` (1B), `strh` (2B), `str w` (4B)!
+        assert gas.contains("strb ")
+        assert gas.contains("strh ")
+        assert gas.contains("str w")
+
+        // 4. Real ARM64 scalar FP (`fmov`/`fadd`/`fmul`/`fsub`/`fdiv` on `s` regs)!
+        assert gas.contains("fmov s")
+        assert gas.contains("fadd s")
+        assert gas.contains("fmul s")
+        assert gas.contains("fsub s")
+        assert gas.contains("fdiv s")
+
+        // 5. Signed i32 arithmetic sign-extends cleanly via `sxtw`!
+        assert gas.contains("sxtw ")
+
+        // Assemble with real `clang --target=aarch64-linux-gnu -c` and verify `llvm-objdump -d` disassembly!
+        let tmp_dir = std.r#test.TempDir.with_prefix("mallow_r10_arm64_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let s_path = std.path.join(tmp_dir.path(), "r10_arm64.s")
+        let o_path = std.path.join(tmp_dir.path(), "r10_arm64.o")
+        std.sys.write_text(s_path, gas)?
+        let cc = std.sys.command("clang")
+        cc.args = ["--target=aarch64-linux-gnu", "-c", s_path, "-o", o_path.clone()]
+        cc.timeout_ns = 30_000_000_000
+        let _ = std.sys.Process.run(cc)?
+
+        let od = std.sys.command("llvm-objdump")
+        od.args = ["-d", o_path]
+        od.timeout_ns = 30_000_000_000
+        let od_out = std.sys.Process.run(od)?
+        let dis = od_out.stdout
+        assert dis.contains("cset")
+        assert dis.contains("csel")
+        assert dis.contains("strb")
+        assert dis.contains("strh")
+        assert dis.contains("fadd")
+        assert dis.contains("fsub")
+        assert dis.contains("fmul")
+        assert dis.contains("fdiv")
+        assert dis.contains("fmov")
+        assert !dis.contains("bl\t")
+    }
+}
+
+test "Round 10 Wasm32 soundness: w2/w3/w6/w7/w8/w10 validated and executed live in Node V8" {
+    provide { std.sys.Host } {
+        let w2_src = """
+            target wasm32;
+            export proc test_u8_idx(xs: slice<u64>, x: u32) -> u64 {
+              if xs.len >= 256 { return xs[u8(x)]; }
+              return 0;
+            }
+            export proc test_narrow_casts(x: u32) -> i64 {
+              lease a: u16 = u16(x);
+              lease b: i8 = i8(x);
+              lease c: i16 = i16(x);
+              return i64(a) * 1000000 + i64(b) * 1000 + i64(c);
+            }
+            """
+        let w3_src = """
+            target wasm32;
+            export proc test_min_u64(xs: slice<u64>, i: u64) -> u64 {
+              return min(i, 7);
+            }
+            export proc test_max_u64(a: u64, b: u64) -> u64 {
+              return max(a, b);
+            }
+            export proc test_min_i64(a: i64, b: i64) -> i64 {
+              return min(a, b);
+            }
+            export proc test_max_i32(a: i32, b: i32) -> i32 {
+              return max(a, b);
+            }
+            """
+        let w6_src = """
+            target wasm32;
+            export proc f(x: f32) -> f32 {
+              return x + 1.5;
+            }
+            export proc fp_ops(a: f32, b: f32) -> f32 {
+              return (a - b) * 2.5 / 0.5;
+            }
+            export proc fp_lt(a: f32, b: f32) -> bool {
+              return a < b;
+            }
+            """
+        let w7_src = """
+            target wasm32;
+            layout Hdr { name: [u8; 8], uid: u64, }
+            layout Pack { a: u8, b: u8, c: u16, d: u32, }
+            export proc f(p: mut ptr<Hdr>, i: u64) -> u64 {
+              if i < 8 { p.name[i] = 0; }
+              return p.uid;
+            }
+            export proc clear_pack(p: mut ptr<Pack>) -> u32 {
+              p.a = 0;
+              p.c = 0;
+              return u32(p.b) + p.d;
+            }
+            """
+        let w8_src = """
+            target wasm32;
+            export proc big_frame(i: u64, v: u64) -> u64 {
+              slot tmp: [u64; 131000];
+              if i < 131000 { tmp[i] = v; return tmp[i]; }
+              return 0;
+            }
+            export proc small_frame(i: u64, v: u64) -> u64 {
+              slot tmp: [u64; 16];
+              if i < 16 { tmp[i] = v; return tmp[i]; }
+              return 0;
+            }
+            """
+        let w10_src = """
+            target wasm32;
+            proc g(x: u32) -> u32 { return x + 1; }
+            proc h(a: u8, b: i16) -> i32 { return i32(a) + i32(b); }
+            export proc f(x: u32) -> u32 { return g(5); }
+            export proc call_narrow() -> i32 { return h(259, 65535); }
+            """
+
+        let tmp_dir = std.r#test.TempDir.with_prefix("mallow_r10_wasm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+
+        let srcs: Vec<(str, str)> = [
+            ("w2.wasm", w2_src),
+            ("w3.wasm", w3_src),
+            ("w6.wasm", w6_src),
+            ("w7.wasm", w7_src),
+            ("w8.wasm", w8_src),
+            ("w10.wasm", w10_src),
+        ]
+        for pair in srcs {
+            let c = mallow.ir.compile_to_ir(pair.1, .Some(.Wasm32))
+            assert c.diags.is_empty()
+            let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            assert v.diags.is_empty()
+            let .Ok(wasm) = emit_wasm_checked(c.ir) else { assert false; return }
+            let p = std.path.join(tmp_dir.path(), pair.0)
+            std.sys.Fs.write(p, wasm)?
+        }
+
+        let js = """
+const fs = require('fs');
+const path = require('path');
+const dir = process.argv[1];
+function inst(name) {
+  const b = fs.readFileSync(path.join(dir, name));
+  if (!WebAssembly.validate(b)) throw new Error('WebAssembly.validate failed: ' + name);
+  return new WebAssembly.Instance(new WebAssembly.Module(b)).exports;
+}
+function eq(got, want, label) {
+  if (got !== want) throw new Error(label + ': got ' + got + ', want ' + want);
+}
+// w2: exact narrow cast truncation & sign-extension
+{
+  const e = inst('w2.wasm');
+  const u64 = new BigUint64Array(e.memory.buffer, 4096, 256);
+  for (let i = 0; i < 256; i++) u64[i] = BigInt(1000 + i);
+  eq(e.test_u8_idx(4096, 256, 3), 1003n, 'w2 u8(3)');
+  eq(e.test_u8_idx(4096, 256, 259), 1003n, 'w2 u8(259)');
+  eq(e.test_u8_idx(4096, 256, 0x12345605), 1005n, 'w2 u8(0x12345605)');
+  // x = 0x1234FFFF -> u16=65535, i8=-1, i16=-1
+  eq(e.test_narrow_casts(0x1234FFFF), 65535n * 1000000n - 1000n - 1n, 'w2 narrow casts 0x1234FFFF');
+  // x = 0x0000007F -> u16=127, i8=127, i16=127
+  eq(e.test_narrow_casts(0x0000007F), 127n * 1000000n + 127000n + 127n, 'w2 narrow casts 0x7F');
+}
+// w3: min / max lowering via select
+{
+  const e = inst('w3.wasm');
+  eq(e.test_min_u64(0, 0, 3n), 3n, 'w3 min(3,7)');
+  eq(e.test_min_u64(0, 0, 7n), 7n, 'w3 min(7,7)');
+  eq(e.test_min_u64(0, 0, 99n), 7n, 'w3 min(99,7)');
+  eq(e.test_max_u64(3n, 7n), 7n, 'w3 max(3,7)');
+  eq(e.test_max_u64(42n, 7n), 42n, 'w3 max(42,7)');
+  eq(e.test_min_i64(-5n, 3n), -5n, 'w3 min_i64(-5,3)');
+  eq(e.test_max_i32(-5, 3), 3, 'w3 max_i32(-5,3)');
+}
+// w6: f32 IEEE-754 constants, arithmetic, comparisons
+{
+  const e = inst('w6.wasm');
+  eq(e.f(2.25), 3.75, 'w6 2.25+1.5');
+  eq(e.f(-1.5), 0, 'w6 -1.5+1.5');
+  eq(e.fp_ops(3.0, 1.0), 10.0, 'w6 (3-1)*2.5/0.5');
+  eq(e.fp_lt(1.25, 2.5), 1, 'w6 1.25<2.5');
+  eq(e.fp_lt(2.5, 1.25), 0, 'w6 2.5<1.25');
+}
+// w7: exact storage-element store widths (no neighbor corruption!)
+{
+  const e = inst('w7.wasm');
+  const u8 = new Uint8Array(e.memory.buffer, 4096, 16);
+  const dv = new DataView(e.memory.buffer, 4096, 16);
+  for (let i = 0; i < 8; i++) u8[i] = 0xAA;
+  dv.setBigUint64(8, 0x1122334455667788n, true);
+  eq(e.f(4096, 7n), 0x1122334455667788n, 'w7 uid intact');
+  eq(u8[6], 0xAA, 'w7 name[6] intact');
+  eq(u8[7], 0, 'w7 name[7] cleared');
+
+  const p8 = new Uint8Array(e.memory.buffer, 8192, 8);
+  const pdv = new DataView(e.memory.buffer, 8192, 8);
+  p8[0] = 0xFF; p8[1] = 0x33;
+  pdv.setUint16(2, 0xBEEF, true);
+  pdv.setUint32(4, 0x12340000, true);
+  eq(e.clear_pack(8192), 0x12340033, 'w7 pack neighbors intact');
+  eq(p8[0], 0, 'w7 pack.a cleared');
+  eq(p8[1], 0x33, 'w7 pack.b intact');
+  eq(pdv.getUint16(2, true), 0, 'w7 pack.c cleared');
+}
+// w8: shadow-stack guard traps on oversized frame & works cleanly on normal frame
+{
+  const e = inst('w8.wasm');
+  let trapped = false;
+  try { e.big_frame(0n, 42n); } catch (err) {
+    trapped = (err instanceof WebAssembly.RuntimeError);
+  }
+  if (!trapped) throw new Error('w8 big_frame failed to trap!');
+  // Repeated calls to small_frame must restore sp and never overflow!
+  for (let k = 0; k < 200; k++) {
+    eq(e.small_frame(BigInt(k % 16), BigInt(700 + k)), BigInt(700 + k), 'w8 small_frame');
+  }
+}
+// w10: literal u32 & narrow call argument coercion
+{
+  const e = inst('w10.wasm');
+  eq(e.f(99), 6, 'w10 g(5)==6');
+  eq(e.call_narrow(), 2, 'w10 h(259->3, 65535->-1)==2');
+}
+console.log('R10_WASM_ALL_OK');
+"""
+        let ncmd = std.sys.command("node")
+        ncmd.args = ["-e", js, tmp_dir.path()]
+        ncmd.timeout_ns = 30_000_000_000
+        let out = std.sys.Process.run(ncmd)?
+        assert out.stdout.contains("R10_WASM_ALL_OK")
+    }
+}
+
+test "little-endian slice loads verify, certify, fold byte offsets and assemble for AArch64" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            export proc read16(b: slice<u8>, i: u64) -> u16 {
+              if i <= b.len && i + 2 <= b.len { return load_u16_le(b, i); }
+              return 0;
+            }
+            export proc read32(b: mut slice<u8>, i: u64) -> u32 {
+              if i > b.len { return 0; }
+              if b.len - i < 7 { return 0; }
+              return load_u32_le(b, i + 3);
+            }
+            export proc read64(b: slice<u8>, i: u64) -> u64 {
+              if i > b.len { return 0; }
+              if i + 8 > b.len { return 0; }
+              return load_u64_le(b, i);
+            }
+            """
+        for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+            let c = mallow.ir.compile_to_ir(src, .Some(target))
+            assert c.diags.is_empty()
+            let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            assert v.diags.is_empty() && v.total_checks == 3 && v.elided_checks == 3
+            if target is .X86_64 {
+                let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+                let gas = emit_gas(xm)
+                assert gas.contains("movzx ") && gas.contains(", word ptr [rdi + rdx]")
+                assert gas.contains(", dword ptr [rdi + rdx + 3]")
+                assert gas.contains(", qword ptr [rdi + rdx]")
+                assert certify_with_lean(c.ir, xm) is .Ok(rep) && rep.certified_procs.len() == 3
+                assert mallow.verify.verify_x86_object(c.ir, xm) is .Ok(obj) && obj.verified_procs == 3
+            } else if target is .Arm64 {
+                let asm = emit_arm64_gas(c.ir)
+                assert asm.contains("ldrh w") && asm.contains("ldr w") && asm.contains("ldr x")
+                let dir = std.r#test.TempDir.with_prefix("mw_load_le_")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(dir.path(), "reads.s")
+                std.sys.write_text(path, asm)?
+                let cmd = std.sys.command("clang")
+                cmd.args = ["--target=aarch64-linux-gnu", "-c", path, "-o", std.path.join(dir.path(), "reads.o")]
+                let _ = std.sys.Process.run(cmd)?
+            }
+        }
+    }
+}
+
+test "little-endian slice loads reject undersized proofs, negative offsets, wrong types and PTX" {
+    let src = """
+        proc read_le(b: slice<u8>, i: u64) -> u32 {
+          if i > b.len { return 0; }
+          if i + 4 <= b.len { return load_u32_le(b, i); }
+          return 0;
+        }
+        """
+    for n in [3u64, 4u64] {
+        let c = mallow.ir.compile_to_ir(src.replace("i + 4", "i + $n"), .Some(.X86_64))
+        assert c.diags.is_empty()
+        let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        if n == 4 {
+            assert v.diags.is_empty() && v.elided_checks == 1
+        } else {
+            assert has_code(v.diags, "E0341") && v.elided_checks == 0
+        }
+    }
+    for bad in [src.replace("i: u64", "i: i64"), src.replace("if i > b.len { return 0; }", ""),
+                src.replace("load_u32_le(b, i)", "load_u32_le(b, -1)")] {
+        let c = mallow.ir.compile_to_ir(bad, .Some(.X86_64))
+        assert c.diags.is_empty()
+        assert has_code(mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags, "E0341")
+    }
+    for bad in [src.replace("slice<u8>", "slice<u16>"), src.replace("slice<u8>", "slice<i8>"),
+                src.replace("(b, i)", "(b, b)"), src.replace("(b, i)", "(b)")] {
+        assert has_code(mallow.ir.compile_to_ir(bad, .Some(.X86_64)).diags, "E0302")
+    }
+    let gpu = unsupported_gpu_ir("proc k(b:slice<u8>) { if b.len >= 4 { lease x:u32 = load_u32_le(b,0); } }")
+    assert has_code(mallow.verify.verify_module(gpu, mallow.verify.VerifyConfig.default()).diags, "E0366")
+    expect_ptx_rejection(gpu, "unaligned little-endian")
+}
+
+test "JPEG slice length invariants survive clobbered argument registers at loop joins" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let (ir, errs) = mallow.verify.load_file_ir("../tests/corpus/examples/assemblium/render_jpeg.mlw", .Some(.X86_64))
+        assert errs.is_empty() && ir.procs.len() == 30
+        let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
+        assert certify_with_lean(ir, xm) is .Ok(rep) && rep.certified_procs.len() == 30 && rep.skipped_unsafe.is_empty()
+        assert mallow.verify.verify_x86_object(ir, xm) is .Ok(obj) && obj.verified_procs == 30
+    }
+}
+
+test "check assertions trap in native x86 and V8 and elide only proved guards" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            export proc guard(x: u64) -> u64 {
+              check x < 10;
+              check static x < 10;
+              check x < 10;
+              return x;
+            }
+            """
+        let tmp = std.r#test.TempDir.with_prefix("mw_assert_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let gas = emit_gas(xm)
+        assert gas.split("ud2").len() == 2
+        assert certify_with_lean(c.ir, xm).is_ok()
+        assert mallow.verify.verify_x86_object(c.ir, xm).is_ok()
+        assert mallow.verify.verify_x86_gas_object(c.ir, xm, gas.replace("ud2", "nop")).is_err()
+        assert mallow.verify.verify_x86_gas_object(c.ir, xm, gas.replace("ud2", "ud2\n  ud2")).is_err()
+        std.sys.write_text("$dir/guard.s", gas)?
+        std.sys.write_text("$dir/driver.c", """
+            #include <signal.h>
+            #include <stdlib.h>
+            #include <stdint.h>
+            extern uint64_t guard(uint64_t);
+            static void trapped(int sig) { _Exit(sig == SIGILL ? 0 : 1); }
+            int main(void) {
+                if (guard(5) != 5) return 1;
+                signal(SIGILL, trapped);
+                guard(20);
+                return 2;
+            }
+            """)?
+        let cc = std.sys.command("cc")
+        cc.args = ["$dir/driver.c", "$dir/guard.s", "-o", "$dir/native"]
+        let _ = std.sys.Process.run(cc)?
+        let _ = std.sys.Process.run(std.sys.command("$dir/native"))?
+
+        let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert w.diags.is_empty()
+        let .Ok(bytes) = emit_wasm_checked(w.ir) else { assert false; return }
+        std.sys.Fs.write("$dir/guard.wasm", bytes)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));
+            const {guard} = new WebAssembly.Instance(mod, {}).exports;
+            if (guard(5n) !== 5n) throw Error('wrong result');
+            try { guard(20n); throw Error('missing trap'); }
+            catch (e) { if (!(e instanceof WebAssembly.RuntimeError) || !/unreachable/.test(e.message)) throw e; }
+            """, "$dir/guard.wasm"]
+        let _ = std.sys.Process.run(node)?
+
+        let a = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert a.diags.is_empty()
+        let arm = emit_arm64_gas(a.ir)
+        assert arm.split("brk #1").len() == 2
+        std.sys.write_text("$dir/arm.s", arm)?
+        let clang = std.sys.command("clang")
+        clang.args = ["--target=aarch64-linux-gnu", "-c", "$dir/arm.s", "-o", "$dir/arm.o"]
+        let _ = std.sys.Process.run(clang)?
+    }
+}
+
+test "check assertions generate PTX predicate traps and certify guarded x86 loads" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let gpu = mallow.ir.compile_to_ir("""
+            target ptx;
+            gpu proc guard(x: u64) workgroup(32) { check x < 10; check static x < 10; return; }
+            """, .Some(.Ptx))
+        assert gpu.diags.is_empty()
+        let ptx = emit_ptx(gpu.ir)
+        assert ptx.contains("@!%") && ptx.split(" trap;").len() == 2
+        let c = mallow.ir.compile_to_ir("""
+            export proc get(xs: slice<u64>, i: u64) -> u64 { check i < xs.len; return xs[i]; }
+            """, .Some(.X86_64))
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        assert certify_with_lean(c.ir, xm).is_ok()
+    }
+}
+
+test "check assertion elision removes unused predicates but preserves calls and shared values" {
+    let src = """
+        proc one() -> u64 ensures ret == 1 { return 1; }
+        export proc guarded() -> u64 {
+          lease y: i64 = 10;
+          check static y >= 5;
+          check y >= 5;
+          check static one() == 1;
+          return y;
+        }
+        """
+    for target in [mallow.syntax.TargetArch.Arm64, .X86_64] {
+        let c = mallow.ir.compile_to_ir(src, .Some(target))
+        assert c.diags.is_empty()
+        let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert v.diags.is_empty() && v.elided_checks == 3
+        let asm = if target is .Arm64 { emit_arm64_gas(c.ir) }
+            else { emit_gas(lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?) }
+        assert !asm.contains("cmp ") && !asm.contains("brk ") && !asm.contains("ud2")
+        assert asm.contains("10") && !asm.contains(", #5")
+        assert asm.contains("bl one") || asm.contains("call one")
+    }
+}
+
+test "AArch64 passes stack arguments after x7, preserves locals and normalizes dirty leaf parameters" {
+    provide { std.sys.Host } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            extern proc external_sum(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:u64,j:u64)->u64;
+            proc narrow(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,
+                        p:u8,q:i8,r:u16,s:i16,t:u32,u:i32,v:bool)->u64 {
+              if u64(p) != 254 { return 7; }
+              if i64(q) != -2 { return 2; }
+              if u64(r) != 65534 { return 3; }
+              if i64(s) != -2 { return 4; }
+              if u64(t) != 4294967294 { return 5; }
+              if i64(u) != -2 { return 6; }
+              return u64(~v);
+            }
+            proc split(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,xs:slice<u8>,tail:u64)->u64 {
+              return xs.len + tail;
+            }
+            proc nonleaf(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:i8,j:bool)->u64 {
+              lease sum:u64 = external_sum(a,b,c,d,e,f,g,h,9,10);
+              return sum + u64(i) + u64(j);
+            }
+            export proc caller(xs:slice<u8>,x:u64)->u64 {
+              slot saved_value:u64 = 101;
+              lease result:u64 = narrow(1,2,3,4,5,6,7,8,x,x,x,x,x,x,x);
+              lease pair:u64 = split(1,2,3,4,5,6,7,xs,11);
+              lease sum:u64 = nonleaf(1,2,3,4,5,6,7,8,510,x);
+              return result + pair + sum + saved_value;
+            }
+            export proc bool_pair(b:bool, xs:slice<bool>)->u64 requires xs.len > 0 {
+              return u64(b) + u64(xs[0]);
+            }
+            export proc unsigned_choice(x:i64,y:u64)->u64 {
+              lease n:u8 = x;
+              return min_u64(u64(x),y) + max_u64(u64(x),y) + u64(n) + min_u64(u64(x),y);
+            }
+            """, .Some(.Arm64))
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        let gas = emit_arm64_gas(c.ir)
+        for op in ["uxtb ", "sxtb ", "uxth ", "sxth ", "sxtw ", "mov w", "cset w", "eor w", ", lo", ", hi"] {
+            assert gas.contains(op)
+        }
+        assert gas.contains("bl narrow") && gas.contains("bl external_sum")
+        assert gas.contains("[sp, #0]") && gas.contains("[sp, #48]")
+        let harness = """
+            .text
+            external_sum:
+              ldp x9, x10, [sp]
+              add x0, x9, x10
+              ret
+            .globl _start
+            _start:
+              mov x0, #0
+              mov x1, #13
+              mov x2, #-2
+              bl caller
+              cmp x0, #143
+              b.ne fail
+              mov x0, #-2
+              mov x1, #3
+              bl unsigned_choice
+              cmp x0, #258
+              b.ne fail
+              sub sp, sp, #16
+              mov w0, #254
+              strb w0, [sp]
+              mov x1, sp
+              mov x2, #1
+              bl bool_pair
+              cmp x0, #2
+              b.ne fail
+              mov w0, #0
+              strb w0, [sp]
+              mov x1, sp
+              mov x2, #1
+              bl bool_pair
+              add sp, sp, #16
+              cbnz x0, fail
+              mov x0, #0
+              b done
+            fail:
+              mov x0, #1
+            done:
+              mov x8, #93
+              svc #0
+            """
+        run_arm64_harness(gas, harness)?
+    }
+}
+
+priv fn run_arm64_harness(gas: str, harness: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.r#test.TempDir.with_prefix("mw_arm_args_")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let asm_path = std.path.join(dir.path(), "args.s")
+    let obj = std.path.join(dir.path(), "args.o")
+    let exe = std.path.join(dir.path(), "args")
+    std.sys.write_text(asm_path, "$gas\n$harness\n")?
+    let cc = std.sys.command("clang")
+    cc.args = ["--target=aarch64-linux-gnu", "-c", asm_path, "-o", obj.clone()]
+    let _ = std.sys.Process.run(cc)?
+    let probe = std.sys.command("sh")
+    probe.args = ["-c", "command -v qemu-aarch64-static && command -v ld.lld"]
+    let available: Option<std.sys.Output> = try std.sys.Process.run(probe)
+    if available.is_some() {
+        let ld = std.sys.command("ld.lld")
+        ld.args = ["-m", "aarch64elf", "-static", "-o", exe.clone(), obj]
+        let _ = std.sys.Process.run(ld)?
+        let qemu = std.sys.command("qemu-aarch64-static")
+        qemu.args = [exe]
+        qemu.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(qemu)?
+    }
+}
+
+test "select fuses AArch64 cmp and csel and runs under QEMU when available" {
+    provide { std.sys.Host } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc magnitude(p:i32)->i32 { return select(p < 0,-p,p); }
+            export proc smaller(x:u64,y:u64)->u64 { return select(x < y,x,y); }
+            export proc stacked(x:u64,y:u64,a:u64,b:u64,d:u64,e:u64,f:u64,g:u64,h:bool,i:bool)->bool {
+                return select(x < y,h,i);
+            }
+            """, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let gas = emit_arm64_gas(c.ir)
+        assert gas.split("  csel ").len() == 4 && gas.split("  cset ").len() == 2
+        assert !gas.contains("  b.") && !gas.contains("  cb")
+        run_arm64_harness(gas, """
+            .text
+            .globl _start
+            _start:
+              mov x0, #-7
+              bl magnitude
+              cmp x0, #7
+              b.ne fail
+              mov x0, #-1
+              mov x1, #4
+              bl smaller
+              cmp x0, #4
+              b.ne fail
+              mov x0, #0
+              mov x1, #1
+              stp x1, x0, [sp, #-16]!
+              bl stacked
+              add sp, sp, #16
+              cmp x0, #1
+              b.ne fail
+              mov x0, #0
+              b done
+            fail:
+              mov x0, #1
+            done:
+              mov x8, #93
+              svc #0
+            """)?
+    }
+}
+
+test "select PTX selp handles words and predicates in the GPU emulator" {
+    let c = mallow.ir.compile_to_ir("""
+        target ptx;
+        gpu proc picks(x:u64,y:u64,flag:bool) workgroup(1) {
+            check select(x < y,x,y) == 3;
+            check select(x > y,x,y) == x;
+            check select(flag,u32(17),u32(4)) == 17;
+            check select(flag,x > y,x < y);
+            check select(x < y,false,flag);
+        }
+        """, .Some(.Ptx))
+    assert c.diags.is_empty()
+    assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+    let .Ok(ptx) = emit_ptx_checked(c.ir) else { assert false; return }
+    assert ptx.contains("selp.u64 ") && ptx.contains("selp.u32 ") && !ptx.contains("selp.pred")
+    let buffers: Vec<mallow.runtime.EmuBuffer> = []
+    let args: Vec<mallow.runtime.PtxArg> = [
+        .ScalarU64 { name: "x", value: std.u64.MAX },
+        .ScalarU64 { name: "y", value: 3 },
+        .ScalarU64 { name: "flag", value: 1 },
+    ]
+    let run = mallow.runtime.run_ptx_kernel(ptx, "picks", 1, args, mut buffers, 1000)
+    if run is .Err(e) { dbg(e.clone()); dbg(ptx.clone()) }
+    assert run.is_ok()
+}
+
+test "PTX uses predicates for boolean complement and unsigned 64-bit min and max with signed inputs" {
+    let c = mallow.ir.compile_to_ir("""
+        target ptx;
+        gpu proc choices(x:i64, y:u64, flag:bool) workgroup(1) {
+          lease byte_value:u8 = x;
+          lease signed_value:i16 = x;
+          lease nonzero:bool = x;
+          check u64(byte_value) == 254;
+          check i64(signed_value) == -2;
+          check u64(~nonzero) == 0;
+          check u64(~flag) == 0;
+          check min_u64(u64(x),y) == y;
+          check max_u64(u64(x),y) == u64(x);
+        }
+        """, .Some(.Ptx))
+    assert c.diags.is_empty()
+    let .Ok(ptx) = emit_ptx_checked(c.ir) else { assert false; return }
+    assert ptx.contains("not.pred ") && ptx.contains("min.u64 ") && ptx.contains("max.u64 ")
+    assert ptx.contains("and.b32 ") && ptx.contains("shr.s32 ")
+    let buffers: Vec<mallow.runtime.EmuBuffer> = []
+    let args: Vec<mallow.runtime.PtxArg> = [
+        .ScalarU64 { name: "x", value: std.u64.MAX - 1 },
+        .ScalarU64 { name: "y", value: 3 },
+        .ScalarU64 { name: "flag", value: 1 },
+    ]
+    let run = mallow.runtime.run_ptx_kernel(ptx, "choices", 1, args, mut buffers, 1000)
+    if run is .Err(e) { dbg(e.clone()); dbg(ptx.clone()) }
+    assert run.is_ok()
+}
+
+// Exercise the emitter paths no longer reachable from well-typed source.
+// For x = -65538 and y = 3, a raw bool copy takes bit zero, whereas a
+// cast would produce true. Both extrema must compare the full unsigned word.
+priv fn raw_copy_and_extrema_ir(target: mallow.syntax.TargetArch) -> mallow.ir.IrModule {
+    let head = if target is .Ptx { "gpu proc choices(x:i64, y:i64) workgroup(1)" }
+        else { "export proc choices(x:i64, y:i64)" }
+    let c = mallow.ir.compile_to_ir("""
+        $head {
+          lease n:u8 = x;
+          lease s:i16 = x;
+          lease bit:bool = x;
+          check u64(n) == 254;
+          check i64(s) == -2;
+          check u64(~bit) == 1;
+          check min(x,y) == y;
+          check max(x,y) == x;
+        }
+        """, .Some(target))
+    assert c.diags.is_empty()
+    for i in 0..c.ir.procs[0].ops.len() {
+        if c.ir.procs[0].ops[i] is .Cast { dst, src, to_ty: .Prim(.U8 | .I16 | .Bool) } {
+            c.ir.procs[0].ops[i] = .Copy { dst, src }
+        } else if c.ir.procs[0].ops[i] is .Call { dst, callee, args } {
+            assert callee == "min" || callee == "max"
+            c.ir.procs[0].ops[i] = .Call { dst, callee: "${callee}_u64", args: args.clone() }
+        }
+    }
+    c.ir
+}
+
+test "raw narrowing copies preserve live sources and fixed unsigned extrema ignore signed IR metadata" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let x = std.u64.MAX - 65537
+        let ir = raw_copy_and_extrema_ir(.X86_64)
+        assert mallow.ir.eval_proc(ir, "choices", [.Int(x), .Int(3)], 100).is_ok()
+        let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
+        assert certify_with_lean(ir, xm).is_ok()
+        assert mallow.verify.verify_x86_object(ir, xm).is_ok()
+        assert run_native_r10_harness(emit_gas(xm), """
+            extern void choices(long, long);
+            int main(void) { choices(-65538, 3); return 0; }
+            """)
+
+        let arm = emit_arm64_gas(raw_copy_and_extrema_ir(.Arm64))
+        assert arm.contains(", lo") && arm.contains(", hi")
+        let tmp = std.r#test.TempDir.with_prefix("mw_raw_copy_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "choices.wasm")
+        let .Ok(bytes) = emit_wasm_checked(raw_copy_and_extrema_ir(.Wasm32)) else { assert false; return }
+        std.sys.Fs.write(path, bytes)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));
+            new WebAssembly.Instance(mod, {}).exports.choices(-65538n, 3n);
+            """, path]
+        let _ = std.sys.Process.run(node)?
+
+        let .Ok(ptx) = emit_ptx_checked(raw_copy_and_extrema_ir(.Ptx)) else { assert false; return }
+        let buffers: Vec<mallow.runtime.EmuBuffer> = []
+        let args: Vec<mallow.runtime.PtxArg> = [
+            .ScalarU64 { name: "x", value: x },
+            .ScalarU64 { name: "y", value: 3 },
+        ]
+        assert mallow.runtime.run_ptx_kernel(ptx, "choices", 1, args, mut buffers, 1000).is_ok()
+    }
+}
+
+test "ARM64 and Wasm guard exported requires, normalize bool loads and call declared min" {
+    provide { std.sys.Host } {
+        let src = """
+            proc min(x:u64,y:u64)->u64 { return x + y; }
+            export proc caller(x:u64)->u64 { return min(x, 7); }
+            export proc read_bit(xs:slice<bool>)->u64 requires xs.len > 0 { return u64(xs[0]); }
+            export proc bool_arg(b:bool)->u64 { return u64(b); }
+            export proc mixed(xs:slice<u8>, n:i32)->u64 requires n < xs.len { return 1; }
+            export proc signed(n:i64)->u64 requires -5 <= n { return 1; }
+            export proc high(n:u64)->u64 requires n >= 9223372036854775808 { return 1; }
+            """
+        let a = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert a.diags.is_empty()
+        let arm = emit_arm64_gas(a.ir)
+        assert arm.contains("bl min") && arm.contains("stp x29, x30")
+        assert arm.contains("ldrb w9") && arm.contains("tst w9, #0xff\n  cset w9, ne")
+        assert arm.contains("tst w0, #0xff\n  cset w0, ne")
+        assert arm.contains("tbnz x9, #63, .L_mixed_req_0_fail") && arm.contains("b.lo .L_mixed_req_0_ok")
+        assert arm.contains("b.le .L_signed_req_0_ok") && arm.contains("b.hs .L_high_req_0_ok")
+        assert arm.split("brk #1").len() == 5
+        let tmp = std.r#test.TempDir.with_prefix("mw_export_guards_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("$dir/arm.s", arm)?
+        let clang = std.sys.command("clang")
+        clang.args = ["--target=aarch64-linux-gnu", "-c", "$dir/arm.s", "-o", "$dir/arm.o"]
+        let _ = std.sys.Process.run(clang)?
+
+        let w = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+        assert w.diags.is_empty()
+        let .Ok(bytes) = emit_wasm_checked(w.ir) else { assert false; return }
+        std.sys.Fs.write("$dir/guard.wasm", bytes)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));
+            const e = new WebAssembly.Instance(mod, {}).exports;
+            new Uint8Array(e.memory.buffer).set([255, 254, 0]);
+            if(e.caller(4n)!==11n || e.read_bit(0,3)!==1n || e.read_bit(1,2)!==1n || e.read_bit(2,1)!==0n) throw Error('call or load');
+            if(e.bool_arg(254)!==1n || e.bool_arg(255)!==1n || e.bool_arg(0)!==0n) throw Error('bool parameter');
+            if(e.mixed(0,-1,7)!==1n || e.signed(-5n)!==1n || e.high(-1n)!==1n) throw Error('guard');
+            for(const f of [()=>e.read_bit(0,0), ()=>e.mixed(0,1,1), ()=>e.mixed(0,-1,-2),
+                            ()=>e.signed(-6n), ()=>e.high(0n)]) {
+              try { f(); throw Error('missing trap'); }
+              catch(err) { if(!(err instanceof WebAssembly.RuntimeError) || !/unreachable/.test(err.message)) throw err; }
+            }
+            """, "$dir/guard.wasm"]
+        let _ = std.sys.Process.run(node)?
+    }
+}
+
+test "PTX bool memory loads select the low bit before forming a predicate" {
+    let c = mallow.ir.compile_to_ir("""
+        target ptx;
+        gpu proc bits(src:buffer<bool>, dst:mut buffer<u32>) workgroup(32) {
+            lease i:u32 = global_id.x;
+            dst[i] = u32(src[i]);
+        }
+        """, .Some(.Ptx))
+    assert c.diags.is_empty()
+    let .Ok(ptx) = emit_ptx_checked(c.ir) else { assert false; return }
+    assert ptx.contains("ld.global.u8 %_t0") && ptx.contains("and.b32 %_t0, %_t0, 1;")
+    let raw = Vec.filled(32, 255u8)
+    raw[1] = 254
+    let buffers: Vec<mallow.runtime.EmuBuffer> = [
+        mallow.runtime.EmuBuffer { name: "src", base_addr: 0x1000_0000, elem_count: 32, bytes: raw, writable: false },
+        mallow.runtime.EmuBuffer { name: "dst", base_addr: 0x2000_0000, elem_count: 32, bytes: Vec.filled(128, 0u8), writable: true },
+    ]
+    let run = mallow.runtime.run_ptx_kernel(ptx, "bits", 1,
+        [.Buf { name: "src", buf_idx: 0 }, .Buf { name: "dst", buf_idx: 1 }], mut buffers, 200_000)
+    assert run.is_ok()
+    assert buffers[1].bytes[0] == 1 && buffers[1].bytes[4] == 0
+}
+
+test "AAPCS64 narrows external scalar and enum results immediately after bl" {
+    for (ty, insn) in [
+        ("u8", "uxtb w0, w0"), ("u16", "uxth w0, w0"), ("u32", "mov w0, w0"),
+        ("i8", "sxtb x0, w0"), ("i16", "sxth x0, w0"), ("i32", "sxtw x0, w0"),
+        ("bool", "tst w0, #0xff\n  cset w0, ne"), ("Kind", "uxtb w0, w0")
+    ] {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            @repr(u8) enum Kind { A = 0 }
+            extern proc ext() -> $ty;
+            export proc f() -> $ty { return ext(); }
+            """, .None)
+        assert c.diags.is_empty()
+        assert emit_arm64_gas(c.ir).contains("bl ext\n  $insn")
+    }
+}

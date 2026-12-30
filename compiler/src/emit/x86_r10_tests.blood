@@ -1,0 +1,1044 @@
+namespace mallow.emit
+
+priv fn compile_verify_lower_r10(
+    src: str
+) -> (mallow.ir.IrModule, X86Module) fails { X86LowerError } {
+    lower_r10_with_bounds_check(src, "", "")?
+}
+
+// Keep the exact ABI/cast regressions live at the emitter boundary even
+// when the verifier cannot establish a particular array bound.
+priv fn lower_r10_with_bounds_check(
+    src: str, rejected_proc: str, expected: str
+) -> (mallow.ir.IrModule, X86Module) fails { X86LowerError } {
+    let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert comp.diags.is_empty()
+    let vrep = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+    if expected.is_empty() {
+        assert vrep.diags.is_empty()
+    } else {
+        assert vrep.diags.len() == 1
+        assert vrep.procs.any { pr => pr.name == rejected_proc && pr.diags.len() == 1 }
+        assert vrep.diags[0].code == "E0341"
+        assert vrep.diags[0].message.contains(expected)
+    }
+    let cg = mallow.verify.analyze_callgraph(comp.ir, 0)
+    let xm = lower_to_x86(comp.ir, cg)?
+    (comp.ir, xm)
+}
+
+priv fn run_native_r10_harness(gas: str, c_src: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tmp_dir = std.r#test.TempDir.with_prefix("mallow_r10_") catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    let s_path = std.path.join(tmp_dir.path(), "kernel.s")
+    let c_path = std.path.join(tmp_dir.path(), "harness.c")
+    let bin_path = std.path.join(tmp_dir.path(), "harness")
+    std.sys.write_text(s_path, gas) catch {
+        std.sys.IoError { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return false
+        }
+    }
+    std.sys.write_text(c_path, c_src) catch {
+        std.sys.IoError { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return false
+        }
+    }
+    let cc = std.sys.command("gcc")
+    cc.args = ["-O1", "-w", "-no-pie", c_path, s_path, "-o", bin_path.clone()]
+    cc.timeout_ns = 30_000_000_000
+    let _ = std.sys.Process.run(cc) catch {
+        std.sys.IoError { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return false
+        }
+        std.sys.Nonzero { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return false
+        }
+    }
+    let run = std.sys.command(bin_path)
+    run.timeout_ns = 10_000_000_000
+    let _ = std.sys.Process.run(run) catch {
+        std.sys.IoError { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return false
+        }
+        std.sys.Nonzero { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return false
+        }
+    }
+    std.r#test.TempDir.close_quiet(move tmp_dir)
+    true
+}
+
+test "Round 10 P0-1: exact layout array store widths (u8, u16) pass Lean 4, objcheck, and silicon" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        // b01_arrwidth + b02_arrend + d02_u16arr combined
+        let src = """
+            target x86_64;
+            layout HdrA { name: [u8; 8], uid: u64, }
+            layout HdrB { uid: u64, name: [u8; 8], }
+            layout HdrU16 { a: [u16; 4], b: u64, c: u64, }
+            export proc set_nul_a(p: mut ptr<HdrA>, i: u64) -> u64 {
+              if i < 8 {
+                p.name[i] = 0;
+              }
+              return p.uid;
+            }
+            export proc set_nul_b(p: mut ptr<HdrB>, i: u64) -> u64 {
+              if i < 8 {
+                p.name[i] = 0;
+              }
+              return p.uid;
+            }
+            export proc set_u16(p: mut ptr<HdrU16>, i: u64) -> u64 {
+              if i < 4 {
+                p.a[i] = 7;
+              }
+              return p.b;
+            }
+            """
+        let built = compile_verify_lower_r10(src)?
+        let gas = emit_gas(built.1)
+        assert gas.contains("mov byte ptr [rdi + rsi], ")
+        assert gas.contains("mov byte ptr [rdi + rsi + 8], ")
+        assert gas.contains("mov word ptr [rdi + rsi*2], ")
+
+        let cert = certify_with_lean(built.0, built.1)
+        assert cert.is_ok()
+        let obj = mallow.verify.verify_x86_object(built.0, built.1)
+        assert obj.is_ok()
+
+        let c_src = """
+            #include <stdint.h>
+            #include <string.h>
+            #include <assert.h>
+            struct HdrA { uint8_t name[8]; uint64_t uid; };
+            struct HdrB { uint64_t uid; uint8_t name[8]; };
+            struct HdrU16 { uint16_t a[4]; uint64_t b, c; };
+            extern uint64_t set_nul_a(struct HdrA*, uint64_t);
+            extern uint64_t set_nul_b(struct HdrB*, uint64_t);
+            extern uint64_t set_u16(struct HdrU16*, uint64_t);
+            int main(void) {
+              struct HdrA a; memset(&a, 0xff, sizeof(a)); a.uid = 1000;
+              assert(set_nul_a(&a, 7) == 1000);
+              assert(a.name[7] == 0 && a.name[6] == 0xff && a.uid == 1000);
+
+              struct HdrB b[2]; memset(b, 0xff, sizeof(b)); b[0].uid = 42; b[1].uid = 1000;
+              assert(set_nul_b(&b[0], 7) == 42);
+              assert(b[0].name[7] == 0 && b[1].uid == 1000);
+
+              struct HdrU16 u = {{1, 2, 3, 4}, 1000, 999};
+              assert(set_u16(&u, 3) == 1000);
+              assert(u.a[3] == 7 && u.b == 1000 && u.c == 999);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(gas, c_src)
+    }
+}
+
+test "Round 10 P0-2: narrow ABI register and stack arg normalization defeats dirty upper bits under Lean 4 and silicon" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            rodata one: [u64; 1] = [42];
+            layout Table256 { v: [u64; 256], }
+            export proc stack_u32(a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, x: u32) -> u64 {
+              lease y: u64 = u64(x);
+              lease hi: u64 = y >> 32;
+              return one[hi];
+            }
+            export proc reg_u8_idx(t: ptr<Table256>, i: u8) -> u64 {
+              return t.v[u64(i)];
+            }
+            export proc reg_narrow_sum(a: u8, b: i8, c: u16, d: i16, e: u32, f: i32) -> i64 {
+              return i64(a) + i64(b) + i64(c) + i64(d) + i64(e) + i64(f);
+            }
+            export proc stack_narrow_sum(
+              p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64,
+              a: u8, b: i8, c: u16, d: i16, e: u32, f: i32, flag: bool,
+            ) -> i64 {
+              lease s: i64 = i64(a) + i64(b) + i64(c) + i64(d) + i64(e) + i64(f);
+              if flag {
+                return s + 100;
+              }
+              return s;
+            }
+            """
+        let built = lower_r10_with_bounds_check(src, "reg_u8_idx", "cannot prove layout array index")?
+        let gas = emit_gas(built.1)
+        assert gas.contains("dword ptr [rsp + ")
+        assert gas.contains("movzx ")
+        assert gas.contains("movsx ")
+        assert gas.contains("movsxd ")
+
+        let cert = certify_with_lean(built.0, built.1)
+        assert cert.is_ok()
+        let obj = mallow.verify.verify_x86_object(built.0, built.1)
+        assert obj.is_ok()
+
+        let c_src = """
+            #include <stdint.h>
+            #include <assert.h>
+            extern uint64_t stack_u32(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t);
+            extern uint64_t reg_u8_idx(const uint64_t*, uint8_t);
+            extern int64_t reg_narrow_sum(uint8_t, int8_t, uint16_t, int16_t, uint32_t, int32_t);
+            extern int64_t stack_narrow_sum(
+              uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+              uint8_t, int8_t, uint16_t, int16_t, uint32_t, int32_t, uint8_t);
+            int main(void) {
+              uint64_t (*fp_u32)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = (void*)stack_u32;
+              assert(fp_u32(1, 2, 3, 4, 5, 6, 0xDEADBEEF00000005ULL) == 42);
+              assert(fp_u32(1, 2, 3, 4, 5, 6, 0x4000000000000005ULL) == 42);
+
+              uint64_t tbl[256] = { 7, 11, 13 };
+              uint64_t (*fp_u8)(const uint64_t*, uint64_t) = (void*)reg_u8_idx;
+              assert(fp_u8(tbl, 0x7000000000000000ULL) == 7);
+              assert(fp_u8(tbl, 0xDEADBEEF00000002ULL) == 13);
+
+              int64_t (*fp_reg)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = (void*)reg_narrow_sum;
+              // 5 + (-2) + 1000 + (-500) + 10 + (-20) = 493
+              int64_t r1 = fp_reg(
+                0xDEADBEEF00000005ULL,
+                0xDEADBEEF000000FEULL,
+                0xDEADBEEF000003E8ULL,
+                0xDEADBEEF0000FE0CULL,
+                0xDEADBEEF0000000AULL,
+                0xDEADBEEFFFFFFFECULL
+              );
+              assert(r1 == 493);
+
+              int64_t (*fp_stk)(
+                uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = (void*)stack_narrow_sum;
+              int64_t r2 = fp_stk(
+                0, 0, 0, 0, 0, 0,
+                0xDEADBEEF00000005ULL,
+                0xDEADBEEF000000FEULL,
+                0xDEADBEEF000003E8ULL,
+                0xDEADBEEF0000FE0CULL,
+                0xDEADBEEF0000000AULL,
+                0xDEADBEEFFFFFFFECULL,
+                0xDEADBEEF000000FEULL
+              );
+              assert(r2 == 593);
+              int64_t r3 = fp_stk(
+                0, 0, 0, 0, 0, 0,
+                0xDEADBEEF00000005ULL,
+                0xDEADBEEF000000FEULL,
+                0xDEADBEEF000003E8ULL,
+                0xDEADBEEF0000FE0CULL,
+                0xDEADBEEF0000000AULL,
+                0xDEADBEEFFFFFFFECULL,
+                0xDEADBEEF00000000ULL
+              );
+              assert(r3 == 493);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(gas, c_src)
+    }
+}
+
+test "Round 10 P0-8 and P2-2: !cond, stored bool, nested &&/||, and scalar comparisons pass Lean 4 and silicon" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            export proc not_bounds(xs: slice<u64>, i: u64) -> u64 {
+              if !(i < xs.len) {
+                return 7;
+              }
+              return xs[i];
+            }
+            export proc stored_bool(x: u64) -> u64 {
+              lease c: bool = x < 5;
+              if c {
+                return 1;
+              }
+              return 0;
+            }
+            export proc param_bool(b: bool) -> u64 {
+              if !b {
+                return 9;
+              }
+              return 3;
+            }
+            export proc and2_bounds(xs: slice<u64>, ys: slice<u64>, i: u64) -> u64 {
+              if i < xs.len && i < ys.len {
+                return xs[i];
+              }
+              return 7;
+            }
+            export proc and3_bounds(xs: slice<u64>, i: u64, j: u64) -> u64 {
+              if i < xs.len && j < 10 && j > 2 {
+                return xs[i];
+              }
+              return 7;
+            }
+            export proc nested_or_and(a: u64, b: u64, c: u64, d: u64) -> u64 {
+              if (a < 10 && b < 20) || (c < 30 && d < 40) {
+                return 1;
+              }
+              return 0;
+            }
+            export proc ret_cmp(x: u64) -> bool {
+              return x < 5;
+            }
+            export proc ret_not_cmp(x: u64) -> bool {
+              return !(x < 5);
+            }
+            export proc store_cmp(x: u64, o: mut slice<u64>) -> void {
+              if o.len > 0 {
+                o[0] = u64(x < 5);
+              }
+            }
+            """
+        let built = compile_verify_lower_r10(src)?
+        let gas = emit_gas(built.1)
+        assert gas.contains("cmovb ")
+
+        let cert = certify_with_lean(built.0, built.1)
+        assert cert.is_ok()
+        let obj = mallow.verify.verify_x86_object(built.0, built.1)
+        assert obj.is_ok()
+
+        let c_src = """
+            #include <stdint.h>
+            #include <assert.h>
+            extern uint64_t not_bounds(const uint64_t*, uint64_t, uint64_t);
+            extern uint64_t stored_bool(uint64_t);
+            extern uint64_t param_bool(uint8_t);
+            extern uint64_t and2_bounds(const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint64_t);
+            extern uint64_t and3_bounds(const uint64_t*, uint64_t, uint64_t, uint64_t);
+            extern uint64_t nested_or_and(uint64_t, uint64_t, uint64_t, uint64_t);
+            extern uint8_t ret_cmp(uint64_t);
+            extern uint8_t ret_not_cmp(uint64_t);
+            extern void store_cmp(uint64_t, uint64_t*, uint64_t);
+            int main(void) {
+              uint64_t a[4] = { 10, 20, 30, 40 };
+              assert(not_bounds(a, 4, 2) == 30);
+              assert(not_bounds(a, 4, 1ULL << 50) == 7);
+              assert(stored_bool(0) == 1 && stored_bool(6) == 0);
+              uint64_t (*fp_pb)(uint64_t) = (void*)param_bool;
+              assert(fp_pb(0xDEADBEEF00000001ULL) == 3);
+              assert(fp_pb(0xDEADBEEF000000FEULL) == 3);
+              assert(fp_pb(0xDEADBEEF00000000ULL) == 9);
+              assert(and2_bounds(a, 4, a, 4, 0) == 10);
+              assert(and2_bounds(a, 4, a, 4, 9) == 7);
+              assert(and2_bounds(a, 4, a, 1ULL << 62, 1ULL << 50) == 7);
+              assert(and3_bounds(a, 4, 1, 5) == 20);
+              assert(and3_bounds(a, 4, 1ULL << 50, 5) == 7);
+              assert(and3_bounds(a, 4, 1, 2) == 7);
+              assert(nested_or_and(5, 5, 99, 99) == 1);
+              assert(nested_or_and(5, 99, 10, 10) == 1);
+              assert(nested_or_and(5, 99, 10, 99) == 0);
+              assert(nested_or_and(99, 5, 99, 10) == 0);
+              assert(ret_cmp(0) == 1 && ret_cmp(5) == 0 && ret_cmp(99) == 0);
+              assert(ret_not_cmp(0) == 0 && ret_not_cmp(5) == 1 && ret_not_cmp(99) == 1);
+              uint64_t out = 99;
+              store_cmp(1, &out, 1);
+              assert(out == 1);
+              store_cmp(9, &out, 1);
+              assert(out == 0);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(gas, c_src)
+    }
+}
+
+test "Round 10 P0-10: exact narrow cast truncation and sign extension pass Lean 4 and silicon" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            export proc u8_trunc_idx(xs: slice<u64>, x: u64) -> u64 {
+              lease b: u8 = u8(x);
+              if xs.len > 0 {
+                return xs[u64(b >> 8)];
+              }
+              return 7;
+            }
+            export proc cast_u16(x: u64) -> u64 {
+              return u64(u16(x));
+            }
+            export proc cast_u32(x: u64) -> u64 {
+              return u64(u32(x));
+            }
+            export proc cast_i8(x: u64) -> i64 {
+              return i64(i8(x));
+            }
+            export proc cast_i16(x: u64) -> i64 {
+              return i64(i16(x));
+            }
+            export proc cast_i32(x: u64) -> i64 {
+              return i64(i32(x));
+            }
+            """
+        let built = compile_verify_lower_r10(src)?
+        let gas = emit_gas(built.1)
+        assert gas.contains(", 255")
+        assert gas.contains(", 65535")
+        assert gas.contains(", 56")
+        assert gas.contains(", 48")
+        assert gas.contains("movsxd ")
+
+        let cert = certify_with_lean(built.0, built.1)
+        assert cert.is_ok()
+        let obj = mallow.verify.verify_x86_object(built.0, built.1)
+        assert obj.is_ok()
+
+        let c_src = """
+            #include <stdint.h>
+            #include <assert.h>
+            extern uint64_t u8_trunc_idx(const uint64_t*, uint64_t, uint64_t);
+            extern uint64_t cast_u16(uint64_t);
+            extern uint64_t cast_u32(uint64_t);
+            extern int64_t cast_i8(uint64_t);
+            extern int64_t cast_i16(uint64_t);
+            extern int64_t cast_i32(uint64_t);
+            int main(void) {
+              uint64_t a[4] = { 1, 2, 3, 4 };
+              assert(u8_trunc_idx(a, 4, 1) == 1);
+              assert(u8_trunc_idx(a, 4, 1ULL << 50) == 1);
+              assert(cast_u16(0xDEADBEEF12345678ULL) == 0x5678ULL);
+              assert(cast_u32(0xDEADBEEF12345678ULL) == 0x12345678ULL);
+              assert(cast_i8(0x123456FEULL) == -2);
+              assert(cast_i8(0x1234567FULL) == 127);
+              assert(cast_i16(0x1234FFFBULL) == -5);
+              assert(cast_i32(0x00000000FFFFFFFFULL) == -1);
+              assert(cast_i32(0xDEADBEEF80000000ULL) == -2147483648LL);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(gas, c_src)
+    }
+}
+
+test "Round 10 P0-11, P1-14, P2-1: signed i32 cmp, arithmetic sar/sarx, and signed export requires guards" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        // Part 1: Certifiable signed sar + sarx (+bmi2) + signed i32 arithmetic
+        let cert_src = """
+            target x86_64(+bmi2);
+            export proc sar_i64(x: u64) -> i64 {
+              lease a: i64 = 0 - i64(x);
+              return a >> 1;
+            }
+            export proc sarx_i64(x: i64, k: u64) -> i64 {
+              return x >> k;
+            }
+            export proc i32_sub_cmp(x: i32) -> i64 {
+              lease y: i32 = x - 1;
+              if y < 0 {
+                return i64(y);
+              }
+              return 99;
+            }
+            """
+        let built1 = compile_verify_lower_r10(cert_src)?
+        let gas1 = emit_gas(built1.1)
+        assert gas1.contains("sar ")
+        assert gas1.contains("sarx ")
+        assert gas1.contains("movsxd ")
+        assert certify_with_lean(built1.0, built1.1).is_ok()
+        assert mallow.verify.verify_x86_object(built1.0, built1.1).is_ok()
+
+        let c1 = """
+            #include <stdint.h>
+            #include <assert.h>
+            extern int64_t sar_i64(uint64_t);
+            extern int64_t sarx_i64(int64_t, uint64_t);
+            extern int64_t i32_sub_cmp(int32_t);
+            int main(void) {
+              assert(sar_i64(0) == 0);
+              assert(sar_i64(16) == -8);
+              assert(sarx_i64(-64, 2) == -16);
+              assert(i32_sub_cmp(0) == -1);
+              assert(i32_sub_cmp(-5) == -6);
+              assert(i32_sub_cmp(5) == 99);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(gas1, c1)
+
+        // Part 2: c14_requires (signed export requires guard on i64 and i32) + c03_i32neg
+        let req_src = """
+            target x86_64;
+            export proc req_i64(xs: slice<u64>, n: i64) -> u64
+              requires n >= 0
+            {
+              if n < xs.len {
+                return xs[n];
+              }
+              return 7;
+            }
+            export proc req_i32(xs: slice<u64>, n: i32) -> u64
+              requires n >= 0
+            {
+              if u64(n) < xs.len {
+                return xs[u64(n)];
+              }
+              return 7;
+            }
+            export proc i32_neg_branch(xs: slice<u64>) -> u64 {
+              lease a: i32 = 0;
+              lease y: i32 = a - 1;
+              if y < 0 {
+                return 7;
+              }
+              return xs[1125899906842624];
+            }
+            """
+        let built2 = compile_verify_lower_r10(req_src)?
+        let gas2 = emit_gas(built2.1)
+        assert gas2.contains("jl .L_req_i64_req_fail")
+        assert gas2.contains("jl .L_req_i32_req_fail")
+        assert mallow.verify.verify_x86_object(built2.0, built2.1).is_ok()
+
+        let c2 = """
+            #include <stdint.h>
+            #include <assert.h>
+            extern uint64_t req_i64(const uint64_t*, uint64_t, int64_t);
+            extern uint64_t req_i32(const uint64_t*, uint64_t, int32_t);
+            extern uint64_t i32_neg_branch(const uint64_t*, uint64_t);
+            int main(void) {
+              uint64_t a[4] = { 11, 22, 33, 44 };
+              assert(req_i64(a, 4, 0) == 11);
+              assert(req_i64(a, 4, 2) == 33);
+              assert(req_i64(a, 4, (int64_t)(1ULL << 63)) == 0);
+              assert(req_i64(a, 4, -1) == 0);
+              assert(req_i32(a, 4, 1) == 22);
+              assert(req_i32(a, 4, -5) == 0);
+              assert(i32_neg_branch(a, 4) == 7);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(gas2, c2)
+    }
+}
+
+test "Round 10 P0-14 and P2-10: >6-arg outgoing SysV64 calls, Lean cert, and spill stack accounting" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        // 1. Outgoing >6-arg calls (both non-export and export callees, plus split fat-handle at slot 5)
+        let call_src = """
+            target x86_64;
+            proc callee_priv(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, xs: mut slice<u64>) -> u64 {
+              if xs.len > 0 {
+                xs[0] = a;
+              }
+              return b + f;
+            }
+            export proc callee_exp(a: u64, b: u64, c: u64, d: u64, e: u64, xs: mut slice<u64>) -> u64 {
+              if xs.len > 1 {
+                xs[1] = e;
+              }
+              return c + d;
+            }
+            export proc top_calls(ys: mut slice<u64>) -> u64 {
+              lease r1: u64 = callee_priv(1, 2, 3, 4, 5, 6, ys);
+              lease r2: u64 = callee_exp(10, 20, 30, 40, 50, ys);
+              return r1 + r2;
+            }
+            """
+        let built = compile_verify_lower_r10(call_src)?
+        let gas = emit_gas(built.1)
+        assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
+        // Both stack-only and split writable handles must reach the same caller buffer.
+        assert certify_with_lean(built.0, built.1, .Shadow).is_ok()
+
+        let c_call = """
+            #include <stdint.h>
+            #include <assert.h>
+            extern uint64_t top_calls(uint64_t*, uint64_t);
+            int main(void) {
+              uint64_t a[4] = { 9, 9, 9, 9 };
+              uint64_t r = top_calls(a, 4);
+              assert(r == (2 + 6) + (30 + 40));
+              assert(a[0] == 1 && a[1] == 50 && a[2] == 9);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(gas, c_call)
+
+        // 2. P2-10 Spill stack accounting across caller -> spilling callee
+        let spill_src = """
+            target x86_64;
+            proc heavy_spiller(x: u64) -> u64 {
+              lease v0: u64 = x + 1;
+              lease v1: u64 = v0 + 2;
+              lease v2: u64 = v1 + 3;
+              lease v3: u64 = v2 + 4;
+              lease v4: u64 = v3 + 5;
+              lease v5: u64 = v4 + 6;
+              lease v6: u64 = v5 + 7;
+              lease v7: u64 = v6 + 8;
+              lease v8: u64 = v7 + 9;
+              lease v9: u64 = v8 + 10;
+              lease v10: u64 = v9 + 11;
+              lease v11: u64 = v10 + 12;
+              lease v12: u64 = v11 + 13;
+              lease v13: u64 = v12 + 14;
+              lease v14: u64 = v13 + 15;
+              lease v15: u64 = v14 + 16;
+              return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15;
+            }
+            export proc call_spiller(x: u64) -> u64 {
+              return heavy_spiller(x) + 1;
+            }
+            """
+        let sp = compile_verify_lower_r10(spill_src)?
+        let xm = sp.1
+        assert xm.procs.len() == 2
+        let callee_p = xm.procs[0]
+        let caller_p = xm.procs[1]
+        assert callee_p.spill_bytes > 0
+        assert callee_p.local_stack_bytes >= callee_p.real_sp_depth
+        assert callee_p.local_stack_bytes >= callee_p.spill_bytes
+        assert caller_p.total_stack_bytes >= caller_p.local_stack_bytes + 8 + callee_p.total_stack_bytes
+        assert xm.max_stack_bytes >= caller_p.total_stack_bytes
+
+        // Lean 4 independently verifies `STACK` & `STACKBOUND` cover actual spills!
+        assert certify_with_lean(sp.0, sp.1).is_ok()
+        assert mallow.verify.verify_x86_object(sp.0, sp.1).is_ok()
+
+        let c_spill = """
+            #include <stdint.h>
+            #include <assert.h>
+            extern uint64_t call_spiller(uint64_t);
+            int main(void) {
+              uint64_t x = 10;
+              uint64_t sum = 0;
+              uint64_t v = x;
+              for (uint64_t i = 1; i <= 16; i++) {
+                v += i;
+                sum += v;
+              }
+              assert(call_spiller(x) == sum + 1);
+              return 0;
+            }
+            """
+        assert run_native_r10_harness(emit_gas(xm), c_spill)
+    }
+}
+
+test "narrow scalar slots certify exact loads and stores and preserve signed values on x86" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let built = compile_verify_lower_r10("""
+            export proc slot_u8(x:u64)->u64 { slot s:u8 = x; return u64(s); }
+            export proc slot_i8(x:u64)->i64 { slot s:i8 = x; return i64(s); }
+            export proc slot_u16(x:u64)->u64 { slot s:u16 = x; return u64(s); }
+            export proc slot_i16(x:u64)->i64 { slot s:i16 = x; return i64(s); }
+            export proc slot_u32(x:u64)->u64 { slot s:u32 = x; return u64(s); }
+            export proc slot_i32(x:u64)->i64 { slot s:i32 = x; return i64(s); }
+            export proc slot_bool(x:u64)->u64 { slot s:bool = x; return u64(~s); }
+            """)?
+        let gas = emit_gas(built.1)
+        for width in ["byte", "word", "dword"] {
+            assert gas.contains("mov $width ptr [rsp], ")
+            assert gas.contains(", $width ptr [rsp]")
+        }
+        assert !gas.contains("qword ptr [rsp]")
+        assert gas.contains("movzx ") && gas.contains("movsx ") && gas.contains("movsxd ")
+        let cert = certify_with_lean(built.0, built.1)
+        if cert is .Err(e) { dbg(e.message.clone()) }
+        let .Ok(report) = cert else { assert false; return }
+        assert report.certified_procs.len() == 7
+        assert report.cert_text.split("STACK_ARR ").len() == 8
+        assert report.cert_text.contains("storeReg w8 ") && report.cert_text.contains("movsxReg w64 ")
+        assert report.cert_text.contains("aluImm xor w32 ") && report.cert_text.contains("cmovReg ne w32 ")
+        assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
+        assert run_native_r10_harness(gas, """
+            #include <stdint.h>
+            extern uint64_t slot_u8(uint64_t), slot_u16(uint64_t), slot_u32(uint64_t), slot_bool(uint64_t);
+            extern int64_t slot_i8(uint64_t), slot_i16(uint64_t), slot_i32(uint64_t);
+            int main(void) {
+              uint64_t x = 0x12345678800180feULL;
+              return slot_u8(x)!=254 || slot_i8(x)!=-2 || slot_u16(x)!=0x80fe || slot_i16(x)!=-32514 ||
+                     slot_u32(x)!=0x800180fe || slot_i32(x)!=(int32_t)x || slot_bool(0)!=1 || slot_bool(x)!=0 || slot_bool(x+1)!=0;
+            }
+            """)
+    }
+}
+
+test "literal-left export guards match reversed comparisons for scalar parameters and slice lengths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let pairs: Vec<(str,str)> = [
+            ("100000 < xs.len", "xs.len > 100000"), ("0 <= n", "n >= 0"),
+            ("5 > n", "n < 5"), ("5 >= n", "n <= 5"), ("5 == n", "n == 5"), ("5 != n", "n != 5"),
+        ]
+        for pair in pairs {
+            let head = "export proc guarded(xs:slice<u64>, n:i64)->u64 requires "
+            let body = " { return 1; }"
+            let left = compile_verify_lower_r10("$head${pair.0}$body")?
+            let right = compile_verify_lower_r10("$head${pair.1}$body")?
+            let gas = emit_gas(left.1)
+            assert gas.contains(".L_guarded_req_fail")
+            assert gas == emit_gas(right.1)
+            assert certify_with_lean(left.0, left.1).is_ok()
+            assert mallow.verify.verify_x86_object(left.0, left.1).is_ok()
+        }
+    }
+}
+
+test "layout displacement folding stays inside disp32 and formats the minimum signed word" {
+    assert x86_fold_disp(7, 268435455, 8) == .Some(2147483647)
+    assert x86_fold_disp(8, 268435455, 8).is_none()
+    assert x86_fold_disp(0, -268435456, 8) == .Some(-2147483648)
+    assert x86_fold_disp(0, -268435457, 8).is_none()
+    assert x86_fold_disp(8, std.i64.MAX, 8).is_none()
+    assert x86_fold_disp(8, std.i64.MIN, 8).is_none()
+    let mem = mallow.isa.MachAddress {
+        base: .Some(.Rdi), index: .None, scale: 1, disp: std.i64.MIN, global_rid: .None
+    }
+    assert format_gas_mem(mem, []) == "[rdi - 9223372036854775808]"
+
+    // Exercise the emitter directly. These indices are outside the array and
+    // should never be executed, but lowering them must not overflow or wrap.
+    let c = mallow.ir.compile_to_ir("""
+        layout Record { tag:u64, data:[u64;4], }
+        proc large_index(p:mut ptr<Record>)->u64 {
+          p.data[268435455] = 7;
+          return p.data[9223372036854775807];
+        }
+        """, .Some(.X86_64))
+    assert c.diags.is_empty()
+    let gas = emit_gas(lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?)
+    assert gas.split("*8 + 8]").len() == 3
+    assert gas.contains("9223372036854775807")
+}
+
+test "certifier resolves the local binary before the parent directory fallback" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let here = "/repo/compiler/lean/.lake/build/bin/mallow-cert"
+            let parent = "/repo/compiler/../lean/.lake/build/bin/mallow-cert"
+            for path in [parent, here] {
+                std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+                std.sys.write_text(path, "")?
+                assert find_mallow_cert_bin("/repo/compiler") == .Some(path.clone())
+            }
+        }
+    }
+}
+
+test "unsigned min and max with signed inputs and live narrowing casts certify on x86" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let built = compile_verify_lower_r10("""
+            export proc pick(x:i64, y:u64)->u64 {
+              lease low:u8 = x;
+              lease signed_low:i16 = x;
+              return min_u64(u64(x),y) ^ max_u64(y,u64(x)) ^ u64(low) ^ u64(signed_low);
+            }
+            """)?
+        let gas = emit_gas(built.1)
+        assert gas.contains("cmova ") && gas.contains("cmovb ")
+        assert certify_with_lean(built.0, built.1).is_ok()
+        assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
+    }
+}
+
+test "x86 normalizes bool bytes, calls declared extrema and guards high unsigned lengths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let built = compile_verify_lower_r10("""
+            proc min(x:u64, y:u64)->u64 { return x + y; }
+            export proc caller(x:u64)->u64 { return min(x, 7) + x; }
+            export proc read_bit(xs:slice<bool>)->u64 requires xs.len > 0 { return u64(xs[0]); }
+            export proc bool_arg(b:bool)->u64 { return u64(b); }
+            export proc high(n:u64)->u64 requires n >= 9223372036854775808 { return 1; }
+            """)?
+        let gas = emit_gas(built.1)
+        assert gas.contains("call min")
+        let .Ok(cert) = certify_with_lean(built.0, built.1) else { assert false; return }
+        assert cert.cert_text.contains("cmovReg ne w32 ")
+        assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
+        // Mixed-sign `requires` is rejected by check.blood (E0302); also verify x86 defense-in-depth guards on raw lowered IR.
+        let mixed_c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc mixed(xs:slice<u8>, n:i64)->u64 requires n < xs.len { return 1; }
+            export proc reversed(xs:slice<u8>, n:i64)->u64 requires xs.len > n { return 1; }
+            """, .Some(.X86_64))
+        assert mixed_c.diags.is_empty()
+        let mixed_cg = mallow.verify.analyze_callgraph(mixed_c.ir, 0)
+        let mixed_xm = lower_to_x86(mixed_c.ir, mixed_cg)?
+        let mixed_gas = emit_gas(mixed_xm)
+        assert mixed_gas.contains("jl .L_mixed_req_fail") && mixed_gas.contains("jae .L_mixed_req_fail")
+        assert mixed_gas.contains("jbe .L_reversed_req_fail")
+        assert run_native_r10_harness(gas, """
+            #include <stdint.h>
+            extern uint64_t caller(uint64_t), high(uint64_t);
+            extern uint64_t read_bit(uint8_t*,uint64_t), bool_arg(uint8_t);
+            int main(void) {
+              uint8_t data[] = {255,254,0};
+              return caller(4)!=15 || read_bit(data,3)!=1 || read_bit(data+1,2)!=1 || read_bit(data+2,1)!=0 ||
+                  bool_arg(254)!=1 || bool_arg(255)!=1 || bool_arg(0)!=0 || high(0)!=0 || high(UINT64_MAX)!=1;
+            }
+            """)
+        assert run_native_r10_harness(mixed_gas, """
+            #include <stdint.h>
+            extern uint64_t mixed(uint8_t*,uint64_t,int64_t), reversed(uint8_t*,uint64_t,int64_t);
+            int main(void) {
+              uint8_t data[] = {1,2};
+              return mixed(data,UINT64_MAX,1)!=1 || mixed(data,UINT64_MAX,-2)!=0 ||
+                  reversed(data,UINT64_MAX,1)!=1 || reversed(data,UINT64_MAX,-2)!=0;
+            }
+            """)
+    }
+}
+
+test "Lean vector widths follow typed operands even with misleading variable prefixes" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64(+avx2);
+            export proc masks(xs:slice<u8>)->u32 requires xs.len >= 32 {
+                lease xmm_wide:v256;
+                lease ymm_small:v128;
+                lease a:u32 = 0;
+                lease b:u32 = 0;
+                vmovdqu xmm_wide, [xs.ptr];
+                vpmovmskb a, xmm_wide;
+                vmovdqu ymm_small, [xs.ptr];
+                vpmovmskb b, ymm_small;
+                return a ^ b;
+            }
+            """, .Some(.X86_64))
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let gas = emit_gas(xm)
+        assert gas.contains("vmovdqu ymm0, ymmword ptr") && gas.contains("vmovdqu xmm1, xmmword ptr")
+        let .Ok(cert) = certify_with_lean(c.ir, xm) else { assert false; return }
+        assert cert.cert_text.contains(" w256") && cert.cert_text.contains(" w128")
+        assert cert.cert_text.contains(" w32 w32") && cert.cert_text.contains(" w32 w16")
+        assert mallow.verify.verify_x86_object(c.ir, xm).is_ok()
+    }
+}
+
+test "Round 13 baseline x86 folds arithmetic, cast, copied and compound shift counts" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let built = compile_verify_lower_r10("""
+            target x86_64;
+            const K = 2;
+            export proc sum_shift(x:u64)->u64 { return x >> (1 + 1); }
+            export proc cast_shift(x:u64)->u64 { return x >> u64(K); }
+            export proc copy_shift(x:u64)->u64 { lease n = 2; return x >> n; }
+            export proc assign_shift(x:u64)->u64 { lease n = 2; lease y = x; y >>= n; return y; }
+            export proc wrap_shift(x:u64)->u64 { lease n = u8(258); return x >> u64(n); }
+            """)?
+        let gas = emit_gas(built.1)
+        assert !gas.contains(", cl") && !gas.contains("shrx")
+        for pr in built.1.procs {
+            let .Safe(insns) = pr.body else { assert false; return }
+            assert insns.any { ins => ins is .AluImm { op: .Shr, imm: 2, .. } }
+        }
+        assert certify_with_lean(built.0, built.1).is_ok()
+        assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
+        assert run_native_r10_harness(gas, """
+            #include <stdint.h>
+            extern uint64_t sum_shift(uint64_t), cast_shift(uint64_t), copy_shift(uint64_t),
+                            assign_shift(uint64_t), wrap_shift(uint64_t);
+            int main(void) {
+              uint64_t x = 0xfedcba9876543210ULL, y = x >> 2;
+              return sum_shift(x)!=y || cast_shift(x)!=y || copy_shift(x)!=y ||
+                     assign_shift(x)!=y || wrap_shift(x)!=y;
+            }
+            """)
+    }
+}
+
+test "Round 13 variable shifts load cl and preserve live rcx, including counts and destinations in rcx" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let body = """
+            export proc keep(x:u64,n:u64,p:u64,live:u64)->u64 { return (x >> n) + live; }
+            export proc dest(a:u64,b:u64,c:u64,x:u64,n:u64)->u64 { return x << n; }
+            export proc count(x:u64,b:u64,c:u64,n:u64)->u64 { return (x >> n) + n; }
+            export proc signed_shift(x:i64,n:u64)->i64 { return x >> n; }
+            export proc small(x:u32,n:u32)->u32 { lease y = x; y >>= n; return y; }
+            export proc stack_shift(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,x:u64,n:u64)->u64 {
+                return (x >> n) ^ d;
+            }
+            """
+        // The verifier accepts AVX2 variable shifts. Also exercise plain
+        // baseline emission independently of its frontend E0302 restriction.
+        let built = compile_verify_lower_r10("target x86_64(+avx2);\n$body")?
+        let c = mallow.ir.compile_to_ir("target x86_64;\n$body", .Some(.X86_64))
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let gas = emit_gas(xm)
+        assert gas == emit_gas(built.1)
+        assert gas.contains("mov r11, rcx") && gas.contains("mov rcx, r11")
+        assert gas.contains("shl rax, cl\n  mov rcx, rax")
+        assert gas.contains("mov ecx, ecx") && gas.contains("sar rax, cl") && gas.contains("shr eax, cl")
+        for pr in xm.procs {
+            let .Safe(insns) = pr.body else { assert false; return }
+            for i in 0..insns.len() {
+                if insns[i] is .AluReg { op: .Shl | .Shr | .Sar, .. } {
+                    assert i > 0 && insns[i - 1] is .MovReg { w: .W32, dst: .Rcx, .. }
+                }
+            }
+        }
+        let .Ok(report) = certify_with_lean(c.ir, xm) else { assert false; return }
+        assert report.cert_text.contains("movReg w32 rcx rsi")
+        assert report.cert_text.contains("aluReg shr w64 rax rcx")
+        assert mallow.verify.verify_x86_object(c.ir, xm).is_ok()
+        assert run_native_r10_harness(gas, """
+            #include <stdint.h>
+            extern uint64_t keep(uint64_t,uint64_t,uint64_t,uint64_t), count(uint64_t,uint64_t,uint64_t,uint64_t);
+            extern uint64_t dest(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+            extern uint64_t stack_shift(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+            extern int64_t signed_shift(int64_t,uint64_t);
+            extern uint32_t small(uint32_t,uint32_t);
+            int main(void) {
+              uint64_t x = 0xf123456789abcdefULL, live = 0x123456780000001dULL;
+              for (uint64_t n=0; n<130; n++) {
+                uint64_t y = x >> (n&63);
+                if (keep(x,n,0,live)!=y+live || dest(0,0,0,x,n)!=(x<<(n&63)) ||
+                    count(x,0,0,n+(1ULL<<40))!=y+n+(1ULL<<40) ||
+                    signed_shift(x,n)!=((int64_t)x>>(n&63)) || small(x,n)!=((uint32_t)x>>(n&31)) ||
+                    stack_shift(0,0,0,live,0,0,x,n)!=(y^live)) return 1;
+              }
+              return 0;
+            }
+            """)
+    }
+}
+
+test "Round 13 sibling vector declarations retain their own register widths and mask sizes" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let built = compile_verify_lower_r10("""
+            target x86_64(+avx2);
+            export proc sibling(xs:slice<u8>, wide:u64)->u32 requires xs.len >= 32 {
+                lease mask:u32 = 0;
+                if wide != 0 {
+                    lease v:v256;
+                    vmovdqu v, [xs.ptr];
+                    vpor v, v, v;
+                    vpmovmskb mask, v;
+                } else {
+                    lease v:v128;
+                    vmovdqu v, [xs.ptr];
+                    vpor v, v, v;
+                    vpmovmskb mask, v;
+                }
+                return mask;
+            }
+            """)?
+        let gas = emit_gas(built.1)
+        assert gas.contains("vpor xmm1, xmm1, xmm1") && gas.contains("vpor ymm0, ymm0, ymm0")
+        let .Ok(cert) = certify_with_lean(built.0, built.1) else { assert false; return }
+        assert cert.cert_text.contains(" w128") && cert.cert_text.contains(" w256")
+        assert cert.cert_text.contains(" w32 w16") && cert.cert_text.contains(" w32 w32")
+        assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
+        assert run_native_r10_harness(gas, """
+            #include <stdint.h>
+            extern uint32_t sibling(uint8_t*,uint64_t,uint64_t);
+            int main(void) {
+              uint8_t xs[32] = {0}; xs[0]=128; xs[31]=128;
+              return sibling(xs,32,0)!=1 || sibling(xs,32,1)!=0x80000001u;
+            }
+            """)
+    }
+}
+
+test "Round 13 vector allocation reuses dead registers and rejects 17 live values" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let head = """
+            target x86_64(+avx2);
+            export proc many(xs:slice<u8>)->u32 requires xs.len >= 32 {
+                lease mask:u32 = 0;
+                lease keep:v128;
+                vmovdqu keep, [xs.ptr];
+            """
+        let loads = ""
+        let uses = ""
+        let sequential = ""
+        for i in 0..20 {
+            let load = "lease t$i:v128; vmovdqu t$i, [xs.ptr + 16];\n"
+            let read = "vpmovmskb mask, t$i;\n"
+            sequential.push(load)
+            sequential.push(read)
+            if i < 16 { loads.push(load); uses.push(read) }
+        }
+        let tail = "vpmovmskb mask, keep; return mask; }"
+        // Verifier conservatively rejects >16 vector locals (E0302); also verify emitter liveness reuse & 17-live pressure guard directly.
+        let seq_c = mallow.ir.compile_to_ir("$head\n$sequential$tail", .Some(.X86_64))
+        assert seq_c.diags.is_empty()
+        let seq_v = mallow.verify.verify_module(seq_c.ir, mallow.verify.VerifyConfig.default())
+        assert !seq_v.diags.is_empty()
+        let seq_cg = mallow.verify.analyze_callgraph(seq_c.ir, 0)
+        let seq_xm = lower_to_x86(seq_c.ir, seq_cg)?
+        let gas = emit_gas(seq_xm)
+        assert gas.split("vmovdqu xmm1, ").len() == 21
+        assert certify_with_lean(seq_c.ir, seq_xm).is_ok()
+        assert mallow.verify.verify_x86_object(seq_c.ir, seq_xm).is_ok()
+        assert run_native_r10_harness(gas, """
+            #include <stdint.h>
+            extern uint32_t many(uint8_t*,uint64_t);
+            int main(void) {
+              uint8_t xs[32] = {128};
+              return many(xs,32)!=1;
+            }
+            """)
+        let over_c = mallow.ir.compile_to_ir("$head\n$loads$uses$tail", .Some(.X86_64))
+        assert over_c.diags.is_empty()
+        let over_v = mallow.verify.verify_module(over_c.ir, mallow.verify.VerifyConfig.default())
+        assert !over_v.diags.is_empty()
+        let over_cg = mallow.verify.analyze_callgraph(over_c.ir, 0)
+        let result = try lower_to_x86(over_c.ir, over_cg)
+        let .Err(err) = result else { assert false; return }
+        assert err.message.contains("vector register pressure")
+    }
+}
+
+test "Round 13 vector reuse respects loop backedges and rejects fixed xmm aliasing" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        // Direct physical xmm0 alongside vector locals is rejected by frontend/verifier (E0302).
+        let aliased = mallow.ir.compile_to_ir("""
+            target x86_64(+avx2);
+            export proc bad_alias(xs:slice<u8>)->u32 requires xs.len >= 32 {
+                lease mask:u32 = 0;
+                lease keep:v128;
+                vmovdqu keep, [xs.ptr];
+                vmovdqu xmm0, [xs.ptr + 16];
+                vpmovmskb mask, keep;
+                return mask;
+            }
+            """, .Some(.X86_64))
+        let alias_rejected = !aliased.diags.is_empty()
+            || !mallow.verify.verify_module(aliased.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        assert alias_rejected
+        // Clean loop-carried vector local with 12 sequential loop temps (<= 16 locals) reuses xmm1 without clobbering keep (xmm0).
+        let temps = ""
+        for i in 0..12 {
+            temps.push("lease t$i:v128; vmovdqu t$i, [xs.ptr + 16];\n")
+        }
+        let built = compile_verify_lower_r10("""
+            target x86_64(+avx2);
+            export proc across_loop(xs:slice<u8>)->u32 requires xs.len >= 32 {
+                lease mask:u32 = 0;
+                lease keep:v128;
+                vmovdqu keep, [xs.ptr];
+                for i in 0..2 {
+                    vpmovmskb mask, keep;
+                    $temps
+                }
+                return mask;
+            }
+            """)?
+        let gas = emit_gas(built.1)
+        // Loop-carried `keep` stays in xmm0 across the backedge and is never overwritten by the 12 loop temps.
+        assert gas.split("vmovdqu xmm0, ").len() == 2 && gas.contains("vmovdqu xmm1, ")
+        assert certify_with_lean(built.0, built.1).is_ok()
+        assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
+        assert run_native_r10_harness(gas, """
+            #include <stdint.h>
+            extern uint32_t across_loop(uint8_t*,uint64_t);
+            int main(void) {
+              uint8_t xs[32] = {128};
+              return across_loop(xs,32)!=1;
+            }
+            """)
+    }
+}

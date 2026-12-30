@@ -1,0 +1,385 @@
+import MallowCert.Mach
+import MallowCert.Policy
+
+namespace MallowCert
+
+/-- One tagged instruction. Primitive reads, including nested enum and option
+    discriminants, come from the typed schema in Mach.lean. -/
+def decodeMachInsn (r : WireReader) : Option (MachInsn × WireReader) :=
+  WireField.read.run r
+
+def machMaxInsns : Nat := 1_000_000
+
+/-- Framing and syntactic decoding only. The FFI probe additionally checks
+    every operand with wellFormed. No certificate is implied by either step. -/
+def decodeMachInsnStream (bytes : ByteArray) : Option (Array MachInsn) := do
+  let (magic, r) ← WireReader.u32.run ⟨bytes, 0⟩
+  guard (magic == machWireMagic)
+  let (version, r) ← WireReader.u16.run r
+  guard (version == machWireVersion)
+  let (fingerprint, r) ← WireReader.u64.run r
+  guard (fingerprint == machSchemaFingerprint)
+  let (count, r) ← WireReader.u32.run r
+  let n := count.toNat
+  guard (n ≤ machMaxInsns && 2 * n ≤ r.remaining)
+  let mut cursor := r
+  let mut insns := Array.emptyWithCapacity n
+  for _ in [:n] do
+    let (ins, next) ← decodeMachInsn cursor
+    insns := insns.push ins
+    cursor := next
+  guard (cursor.pos == bytes.size)
+  return insns
+
+private def sample : ByteArray := Id.run do
+  let mut b := ByteArray.mk #[77, 87, 77, 49, 1, 0]
+  for i in [:8] do
+    b := b.push (machSchemaFingerprint >>> (8 * i).toUInt64).toUInt8
+  -- callerStackLoad w32 r15 0x12345678, then ret
+  return b ++ ByteArray.mk #[2,0,0,0, 0x74,0, 2,15, 0x78,0x56,0x34,0x12, 3,0]
+
+#guard decodeMachInsnStream sample == some #[.callerStackLoad .w32 .r15 0x12345678, .ret]
+#guard (decodeMachInsnStream (sample.set! 0 0)).isNone
+#guard (decodeMachInsnStream (sample.set! 4 2)).isNone
+#guard (decodeMachInsnStream (sample.set! 6 (sample[6]! ^^^ 1))).isNone
+#guard (decodeMachInsnStream (sample.set! 17 255)).isNone
+#guard (decodeMachInsnStream (sample.set! 19 255)).isNone
+#guard (decodeMachInsnStream (sample.set! 20 4)).isNone
+#guard (decodeMachInsnStream (sample.set! 21 16)).isNone
+#guard (List.range sample.size).all fun n => (decodeMachInsnStream (sample.extract 0 n)).isNone
+#guard (decodeMachInsnStream (sample.push 0)).isNone
+
+
+-- Permanent memory-ALU tags, including the last legal opcode and an invalid one.
+private def memSample : ByteArray := ByteArray.mk #[
+  0x96,0, 15, 1,1, 2,1, 1,4, 1,2, 1, 32,0,0,0,0,0,0,0, 0,32]
+#guard ((decodeMachInsn ⟨memSample, 0⟩).map Prod.fst) == some
+  (.vecAluMem .vpcmpgtw ⟨.v1,.w256⟩ ⟨.v2,.w256⟩ ⟨⟨some .rsi, some .rcx, 1, 32, none⟩, 32⟩)
+#guard ((decodeMachInsn ⟨memSample.set! 2 21, 0⟩).map Prod.fst) == some
+  (.vecAluMem .vfmadd231ps ⟨.v1,.w256⟩ ⟨.v2,.w256⟩ ⟨⟨some .rsi, some .rcx, 1, 32, none⟩, 32⟩)
+private def zmmSample : ByteArray := ByteArray.mk #[
+  0x96,0, 24, 31,2, 16,2, 1,4, 1,2, 1, 64,0,0,0,0,0,0,0, 0,64]
+#guard ((decodeMachInsn ⟨zmmSample, 0⟩).map Prod.fst) == some
+  (.vecAluMem .vpxord ⟨.v31,.w512⟩ ⟨.v16,.w512⟩ ⟨⟨some .rsi, some .rcx, 1, 64, none⟩, 64⟩)
+#guard (decodeMachInsn ⟨zmmSample.set! 2 25, 0⟩).isNone
+#guard (decodeMachInsn ⟨zmmSample.set! 3 32, 0⟩).isNone
+#guard (decodeMachInsn ⟨zmmSample.set! 4 3, 0⟩).isNone
+
+/- MWC1. All integers are little endian. Counts, lengths, IDs and sizes
+   are u32 unless marked otherwise. Variable lists use u32 element counts.
+   One count covers instructions and all three per-PC certificate arrays.
+   Like the text format, facts are prepended in encounter order, and caller
+   slots and u32 intervals are shared implicit tails of every invariant. -/
+def certWireMagic : UInt32 := 0x3143574d
+def policyWireMagic : UInt32 := 0x3150574d
+def certWireVersion : UInt16 := 1
+
+def certSchemaFingerprint : UInt64 :=
+  let schema := String.intercalate "\n" [
+    "MWC1/v1/mach:u64/schema:u64/symbols:[utf8]/stack/imports:[sym,bool]/public:[global]/procs:[proc]",
+    "MWP1/export:name,io:bool,caps*6,args:[slot,bool],transfers:bool,retained:[rid]",
+    "MWP1/static:global,name,initializer:writable?empty:size-bytes",
+    "global:rid,size,writable:bool,align,fields:[lo,stop],linkVisible:bool",
+    "proc:sym,io:bool,export:bool,transfers:bool,retained:[rid],local,total,rank,maxRid,globals:[global],args:[slot,bool],arrays:[i64,len,elem],n,insn*n,(inv,[fallPair],[branchPair])*n",
+    "inv:sp:i64,next,rdx:?Width,flags,vals*16,caps*16,iv:[id,u64,u64],tn:[id,u64,u64],diff:[id,id,u64],sum:[id,id,id],scale:[id,id,u64],sext32:[id],prefix:[?MaskReg,id,id,u32],live:[rid],pending:[rid],slots:[slot]",
+    "slot:off:i64,id,cap/flags:u8{none,cmpVals:Width,id,id;cmpImm:Width,id,u64;testSelf:Width,id}",
+    "cap:u8{scalar,raw,ptr:rid,min,bool,[lo,stop];slice:rid,len,elem,bool;opt:rid,min,bool,[lo,stop]}"]
+  schema.toUTF8.data.foldl (fun h b => (h ^^^ b.toUInt64) * 1099511628211) 14695981039346656037
+
+/-- Preserve the concrete operands until after object verification. There is
+    only one instruction array. The safety program is its projection. -/
+structure WireMachProc where
+  name : String
+  io : Bool
+  exported : Bool
+  transfers : Bool
+  retained : List RegionId
+  insns : Array MachInsn
+  cert : Certificate
+  localStackBound : Nat
+  totalStackBound : Nat
+  rank : Nat
+
+structure WireMachModule where
+  names : Array String
+  imports : List (String × Bool)
+  publicGlobals : List GlobalSpec
+  procs : List WireMachProc
+  stackBound : Nat
+
+def WireMachProc.toBundle (names : Array String) (b : WireMachProc) : ProcBundle :=
+  let prog := b.insns.map fun ins =>
+    if let .callSafe id .. := ins then ins.toInsn (names.getD id.toNat "") else ins.toInsn
+  ⟨b.name, b.io, b.exported, b.transfers, b.retained, prog, b.cert,
+    b.localStackBound, b.totalStackBound, b.rank⟩
+
+def WireMachModule.toProgramModule (m : WireMachModule) : ProgramModule :=
+  ⟨m.imports, m.publicGlobals, m.procs.map (WireMachProc.toBundle m.names), m.stackBound⟩
+
+namespace CertWire
+open WireReader
+
+private def nat : WireDecode Nat := return (← u32).toNat
+private def wide : WireDecode Nat := return (← u64).toNat
+private def signed : WireDecode Int := return (← u64).toInt64.toInt
+private def bit : WireDecode Bool := WireField.read
+private def word : WireDecode (BitVec 64) := return (← u64).toBitVec
+
+private def count (limit minBytes : Nat) : WireDecode Nat := do
+  let n ← nat
+  guard (n ≤ limit && minBytes * n ≤ (← get).remaining)
+  return n
+
+private def fixed (n : Nat) (item : WireDecode α) : WireDecode (Array α) := do
+  let mut xs := Array.emptyWithCapacity n
+  for _ in [:n] do xs := xs.push (← item)
+  return xs
+
+private def facts (minBytes : Nat) (item : WireDecode α) (tail : List α := [])
+    (limit : Nat := 4096) : WireDecode (List α) := do
+  let n ← count limit minBytes
+  let mut xs := tail
+  for _ in [:n] do xs := (← item) :: xs
+  return xs
+
+private def pair : WireDecode (Nat × Nat) := return (← nat, ← nat)
+
+private def fields (size : Nat) : WireDecode FieldSpans := do
+  let spans ← facts 8 pair
+  guard (spans.all fun (lo, stop) => lo < stop && stop ≤ size)
+  return spans.reverse
+
+private def global : WireDecode GlobalSpec := do
+  let rid ← nat
+  let size ← nat
+  return ⟨rid, size, ← bit, ← nat, ← fields size, ← bit⟩
+
+private def cap : WireDecode RegCap := do
+  let tag ← byte
+  match tag with
+  | 0 => return .scalar
+  | 1 => return .rawPtr
+  | 2 | 4 =>
+    let rid ← nat
+    let size ← nat
+    let wr ← bit
+    let fs ← fields size
+    return if tag == 2 then .ptrRegion rid size wr fs else .optPtr rid size wr fs
+  | 3 => return .sliceRegion (← nat) (← nat) (← nat) (← bit)
+  | _ => failure
+
+private def slot : WireDecode Slot := return ⟨← signed, ← nat, ← cap⟩
+
+private def flags : WireDecode FlagFact := do
+  match ← byte with
+  | 0 => return .none
+  | 1 => return .cmpVals (← WireField.read) (← nat) (← nat)
+  | 2 => return .cmpImm (← WireField.read) (← nat) (← word)
+  | 3 => return .testSelf (← WireField.read) (← nat)
+  | _ => failure
+
+private def invariant (inputs : List Slot) : WireDecode AbsState := do
+  let spDelta ← signed
+  let nextVal ← nat
+  let rdxSignExt : Option Width ← WireField.read
+  guard (rdxSignExt.all Width.wide)
+  let fl ← flags
+  let vals ← fixed 16 nat
+  let caps ← fixed 16 cap
+  let intervals ← facts 20 (do return (← nat, Interval.mk (← word) (← word)))
+  let tnums ← facts 20 (do return (← nat, Tnum.mk (← word) (← word)))
+  let diffs ← facts 16 (do return DiffEdge.mk (← nat) (← nat) (← wide))
+  let sums ← facts 12 (do return SumEq.mk (← nat) (← nat) (← nat))
+  let scaledBy ← facts 16 (do return ScaledBy.mk (← nat) (← nat) (← wide))
+  let sext32 ← facts 4 nat
+  let maskPrefixes ← facts 13 (do return MaskPrefixFact.mk (← WireField.read) (← nat) (← nat) (← nat))
+  let liveRegs ← facts 4 nat
+  let pending ← facts 4 nat
+  let slots ← facts 13 (do let s ← slot; guard (s.off < 0); return s) inputs
+  return { regVals := fun r => vals.getD r.toNat 0, regCaps := fun r => caps.getD r.toNat .scalar
+           intervals, tnums, diffs, sums, scaledBy, sext32, maskPrefixes, liveRegs := liveRegs.reverse, flags := fl
+           rdxSignExt, spDelta, slots, nextVal, pending }
+
+private def symbol : WireDecode String := do
+  let len ← count 4096 1
+  guard (len > 0)
+  let r ← get
+  let some name := String.fromUTF8? (r.bytes.extract r.pos (r.pos + len)) | failure
+  guard (!name.contains '\x00' && !name.any Char.isWhitespace)
+  set { r with pos := r.pos + len }
+  return name
+
+private def symbols : WireDecode (Array String) := do
+  let n ← count 8192 5
+  let mut names := Array.emptyWithCapacity n
+  let mut seen : Std.HashSet String := {}
+  for _ in [:n] do
+    let name ← symbol
+    guard (!seen.contains name)
+    names := names.push name
+    seen := seen.insert name
+  return names
+
+private def resolve (names : Array String) (id : Nat) : WireDecode String := do
+  let some name := names[id]? | failure
+  return name
+
+private def instruction (names : Array String) : WireDecode MachInsn := do
+  let ins ← (decodeMachInsn : WireDecode MachInsn)
+  guard ins.wellFormed
+  if let .callSafe id .. := ins then
+    guard (id.toNat < names.size)
+  return ins
+
+private def args : WireDecode (List CallerArg) :=
+  facts 14 (do return CallerArg.mk (← slot) (← bit)) [] 256
+
+/-- MWP1 uses inline names, never IDs from the untrusted symbol table.
+    The MWC1 fingerprint covers the shared cap, slot and global encodings.
+    Both readers prepend caller arguments and globals in encounter order. -/
+def readPolicy : WireDecode PublicPolicy := do
+  guard ((← u32) == policyWireMagic)
+  guard ((← u64) == certSchemaFingerprint)
+  let exports ← facts 16 (do
+    return ExportPolicy.mk (← symbol) (← bit) (← cap) (← cap) (← cap) (← cap) (← cap) (← cap) (← args) (← bit) (← facts 4 nat))
+  let imports ← facts 6 (do return ImportPolicy.mk (← symbol) (← bit))
+  let statics ← facts 23 (do
+    let g ← global
+    let name ← symbol
+    let n := if g.writable then 0 else g.size
+    let r ← get
+    guard (n ≤ r.remaining)
+    set { r with pos := r.pos + n }
+    return (g, name, r.bytes.extract r.pos (r.pos + n)))
+  guard ((← get).remaining == 0)
+  return { exports, imports, publicGlobals := statics.map Prod.fst, objects := statics.map Prod.snd }
+
+private def bundle (names : Array String) : WireDecode WireMachProc := do
+  let name ← resolve names (← nat)
+  let io ← bit
+  let exported ← bit
+  let transfers ← bit
+  let retained ← facts 4 nat
+  let localStackBound ← nat
+  let totalStackBound ← nat
+  let rank ← nat
+  let maxRid ← nat
+  guard (maxRid ≤ 65536)
+  let globals ← facts 18 global
+  let callerArgs ← args
+  let arrays ← facts 16 (do return StackArray.mk (← signed) (← nat) (← nat))
+  -- Minimum 2 opcode bytes + 14 header + 80 registers + 10 counts per PC.
+  let n ← count machMaxInsns 136
+  guard (n > 0)
+  let insns ← fixed n (instruction names)
+  let inputs := callerArgs.map CallerArg.slot
+  let mut invs := Array.emptyWithCapacity n
+  let mut fallRens := Array.emptyWithCapacity n
+  let mut branchRens := Array.emptyWithCapacity n
+  for _ in [:n] do
+    invs := invs.push (← invariant inputs)
+    fallRens := fallRens.push (← facts 8 pair).reverse
+    branchRens := branchRens.push (← facts 8 pair).reverse
+  let cert := { maxRid, globals, invs, fallRens, branchRens, callerArgs, arrays : Certificate }
+  return { name, io, exported, transfers, retained, insns, cert, localStackBound, totalStackBound, rank }
+
+def read : WireDecode WireMachModule := do
+  guard ((← u32) == certWireMagic)
+  guard ((← u16) == certWireVersion)
+  guard ((← u64) == machSchemaFingerprint)
+  guard ((← u64) == certSchemaFingerprint)
+  let names ← symbols
+  let stackBound ← nat
+  let imports ← facts 5 (do return (← resolve names (← nat), ← bit))
+  let publicGlobals ← facts 18 global
+  guard (publicGlobals.map GlobalSpec.rid).Nodup
+  let procs ← fixed (← count 4096 175) (bundle names)
+  guard ((← get).remaining == 0)
+  return { names, imports, publicGlobals, procs := procs.toList, stackBound }
+
+end CertWire
+
+def decodeWireMachModule (bytes : ByteArray) : Option WireMachModule := do
+  guard (bytes.size ≤ 32 * 1024 * 1024)
+  return (← CertWire.read.run ⟨bytes, 0⟩).1
+
+def decodeCertModule (bytes : ByteArray) : Option ProgramModule :=
+  (decodeWireMachModule bytes).map WireMachModule.toProgramModule
+
+def certifyWire (bytes : ByteArray) : UInt32 :=
+  match decodeCertModule bytes with
+  | none => 2
+  | some m => if certifyModule m then 0 else 1
+
+def decodePublicPolicy (bytes : ByteArray) : Option PublicPolicy := do
+  guard (bytes.size ≤ 32 * 1024 * 1024)
+  return (← CertWire.readPolicy.run ⟨bytes, 0⟩).1
+
+def certifyWireWithPolicy (policy cert : ByteArray) : UInt32 :=
+  match decodePublicPolicy policy, decodeCertModule cert with
+  | some p, some m => if checkModuleWithPolicy p m then 0 else 1
+  | _, _ => 2
+
+private def certSample : ByteArray := Id.run do
+  let mut b := ByteArray.mk #[77,87,67,49,1,0]
+  for fp in [machSchemaFingerprint, certSchemaFingerprint] do
+    for i in [:8] do b := b.push (fp >>> (8 * i).toUInt64).toUInt8
+  -- One symbol "f", no imports/public globals, one exported procedure.
+  b := b ++ ByteArray.mk #[1,0,0,0, 1,0,0,0, 102, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0,
+                          0,0,0,0, 0,1,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+                          16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 3,0,
+                          0,0,0,0,0,0,0,0, 16,0,0,0, 0,0]
+  for i in [:16] do b := b ++ ByteArray.mk #[i.toUInt8,0,0,0]
+  return b ++ ByteArray.mk (Array.replicate 64 0)
+
+#guard certifyWire certSample == 0
+#guard certifyWire (certSample.set! 92 8) == 1
+#guard certifyWire (certSample.set! 0 0) == 2
+#guard certifyWire (certSample.set! 4 2) == 2
+#guard certifyWire (certSample.set! 6 (certSample[6]! ^^^ 1)) == 2
+#guard certifyWire (certSample.set! 14 (certSample[14]! ^^^ 1)) == 2
+#guard certifyWire (certSample.set! 25 255) == 2
+#guard certifyWire (certSample.set! 30 255) == 2
+#guard certifyWire (certSample.set! 47 1) == 2
+#guard certifyWire (certSample.set! 51 2) == 2
+#guard certifyWire (certSample.set! 105 255) == 2
+#guard certifyWire (certSample.extract 0 (certSample.size - 1)) == 2
+#guard certifyWire (certSample.push 0) == 2
+
+-- Replace ret with a syntactically valid call carrying an out-of-range ID.
+#guard certifyWire (certSample.extract 0 90 ++ ByteArray.mk #[128,0, 1,0,0,0, 0, 0,0,0,0, 0] ++
+  certSample.extract 92 certSample.size) == 2
+
+private def policySample : ByteArray :=
+  ByteArray.mk #[77,87,80,49] ++ certSample.extract 14 22 ++
+    ByteArray.mk #[1,0,0,0, 1,0,0,0, 102, 0, 0,0,0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,0]
+
+#guard certifyWireWithPolicy policySample certSample == 0
+#guard certifyWireWithPolicy certSample policySample == 2
+#guard certifyWireWithPolicy (policySample.push 0) certSample == 2
+#guard (List.range policySample.size).all fun n =>
+  (decodePublicPolicy (policySample.extract 0 n)).isNone
+-- Valid MWC1 in isolation, but no longer the exported scalar f.
+#guard certifyWireWithPolicy policySample (certSample.set! 52 0) == 1
+#guard certifyWireWithPolicy policySample (certSample.set! 51 1) == 1
+#guard certifyWireWithPolicy policySample (certSample.set! 175 1) == 1
+#guard certifyWireWithPolicy policySample (certSample.set! 170 1) == 1
+#guard certifyWireWithPolicy policySample (certSample.extract 0 35 ++
+  ByteArray.mk #[1,0,0,0, 0,0,0,0, 0] ++ certSample.extract 39 certSample.size) == 1
+#guard certifyWireWithPolicy policySample (certSample.extract 0 39 ++
+  ByteArray.mk #[1,0,0,0, 0,0,0,0, 8,0,0,0, 1, 8,0,0,0, 0,0,0,0, 1] ++
+  certSample.extract 43 certSample.size) == 1
+
+-- Both widths certify alone. Only the width specified by the caller is allowed.
+private def callerSample : ByteArray :=
+  ByteArray.mk #[1,0,0,0, 8,0,0,0,0,0,0,0, 16,0,0,0, 0,0]
+private def stackPolicySample : ByteArray :=
+  policySample.extract 0 28 ++ callerSample ++ policySample.extract 32 policySample.size
+private def stackCertSample : ByteArray :=
+  certSample.extract 0 78 ++ callerSample ++ (certSample.set! 100 17).extract 82 certSample.size
+
+#guard certifyWireWithPolicy stackPolicySample stackCertSample == 0
+#guard certifyWire (stackCertSample.set! 95 1) == 0
+#guard certifyWireWithPolicy stackPolicySample (stackCertSample.set! 95 1) == 1
+
+end MallowCert

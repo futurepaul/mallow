@@ -1,0 +1,45 @@
+target x86_64, ptx;
+
+const WG_SIZE = 256;
+
+law gpu_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+gpu proc swiglu_f32x4(gate: buffer<f32>, up: buffer<f32>, out: mut buffer<f32>) workgroup(WG_SIZE)
+  requires up.len >= gate.len
+  requires out.len >= gate.len
+{
+  shared tile: [f32; WG_SIZE];
+  lease tid: index<u32> = local_id.x;
+  lease base: u32 = global_id.x << 2;
+  tile[tid] = 0.0;
+  barrier();
+  if base + 4 <= gate.len {
+    lease g: f32x4 = ld_v4_f32(gate, base);
+    lease u: f32x4 = ld_v4_f32(up, base);
+    lease sig: f32x4 = rcp_f32(1.0 + exp2_f32(g * -1.44269504));
+    st_v4_f32(out, base, (g * sig) * u);
+  }
+  lease lane_sum: f32 = warp_shfl_down(tile[tid], 16);
+  tile[tid] = lane_sum;
+}
+
+export io proc dispatch_swiglu(gate: vram<f32>, up: vram<f32>, out: mut vram<f32>) {
+  if gate.len == 0 {
+    return;
+  }
+  if up.len < gate.len {
+    return;
+  }
+  if out.len < gate.len {
+    return;
+  }
+  lease ctas: u64 = gate.len;
+  ctas -= 1;
+  ctas >>= 10;
+  ctas += 1;
+  <GpuDispatch kernel={swiglu_f32x4} grid={ctas} args={(gate, up, out)} />
+  <GpuWait />
+  return;
+}

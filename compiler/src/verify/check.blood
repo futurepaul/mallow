@@ -1,0 +1,3289 @@
+namespace mallow.verify
+
+/// Full-width unsigned subtraction with no borrow: limit + offset = length.
+@derive(Copy, Eq)
+pub struct LimitSum {
+    pub limit: u32
+    pub offset: u32
+    pub length: u32
+}
+
+/// Candidate abstract invariant at basic-block entry.
+/// Synthesized by untrusted `infer.blood` and independently verified in ONE straight-line
+/// pass by the trusted kernel `check_proc_with_invs` (ZERO fixpoint loops, ZERO widening!).
+pub struct BlockInv {
+    pub dbm: Dbm
+    pub limits: Vec<LimitSum> = []
+    pub mask_prefixes: Map<u8, (u32, u32)> = Map.new()
+    pub tnums: Map<u32, Tnum>
+    pub caps: Map<u32, RegCap>
+    pub pool_tags: Map<u32, PoolTag>
+    pub slot_caps: Map<u32, RegCap>
+    pub slot_tags: Map<u32, PoolTag>
+    pub in_flight: InFlightState
+    pub ymm_live: bool
+    pub non_uniform: Set<u32>
+    pub div_origins: Set<u32>
+    // Unlike a single DBM interval, these facts can exclude zero while
+    // retaining both negative and positive divisors.
+    pub excluded_divisors: Set<(u32, i64)> = Set.new()
+}
+
+pub struct ProcVerifyReport {
+    pub name: str
+    pub total_checks: u32
+    pub elided_checks: u32
+    pub proved_assertions: Set<u64> = Set.new()
+    pub local_stack_bytes: u32
+    pub total_stack_bytes: u32
+    pub return_pool_tag: PoolTag
+    pub io_submitted_params: Vec<u32>
+    pub io_submitted_globals: Vec<u32>
+    pub global_accesses: Set<u32> = Set.new()
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+pub struct ModuleVerifyReport {
+    pub procs: Vec<ProcVerifyReport>
+    pub total_checks: u32
+    pub elided_checks: u32
+    pub max_stack_bytes: u32
+    pub law_proofs: Vec<LawProofSummary>
+    pub assumptions: Vec<str>
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+/// Straight-line trusted subsumption check: `src ⊑ tgt` across every abstract domain.
+pub fn BlockInv.subsumed_by(src: BlockInv, tgt: BlockInv) -> bool {
+    if src.dbm.is_bottom { return true }
+    if tgt.dbm.is_bottom { return false }
+    if !Dbm.subsumed_by(src.dbm, tgt.dbm) { return false }
+    for k in tgt.mask_prefixes.keys_view() {
+        if src.mask_prefixes.get_cloned(k) != tgt.mask_prefixes.get_cloned(k) { return false }
+    }
+    for sum in tgt.limits {
+        if !src.limits.contains(sum) { return false }
+    }
+    for vid in tgt.tnums.keys_view() {
+        if tgt.tnums.get_cloned(vid) is .Some(tt) {
+            let st = src.tnums.get_cloned(vid) ?? Tnum.unknown()
+            if !Tnum.subsumed_by(st, tt) { return false }
+        }
+    }
+    for vid in tgt.caps.keys_view() {
+        if tgt.caps.get_view(vid) is .Some(tc) {
+            let sc = src.caps.get_cloned(vid) ?? .RawPtr
+            if !RegCap.subsumed_by(sc, tc) { return false }
+        }
+    }
+    for vid in tgt.pool_tags.keys_view() {
+        if tgt.pool_tags.get_view(vid) is .Some(tg) {
+            let sg = src.pool_tags.get_cloned(vid) ?? .Conflict
+            if !PoolTag.subsumed_by(sg, tg) { return false }
+        }
+    }
+    for sid in tgt.slot_caps.keys_view() {
+        if tgt.slot_caps.get_view(sid) is .Some(tc) {
+            let sc = src.slot_caps.get_cloned(sid) ?? .RawPtr
+            if !RegCap.subsumed_by(sc, tc) { return false }
+        }
+    }
+    for sid in tgt.slot_tags.keys_view() {
+        if tgt.slot_tags.get_view(sid) is .Some(tg) {
+            let sg = src.slot_tags.get_cloned(sid) ?? .Conflict
+            if !PoolTag.subsumed_by(sg, tg) { return false }
+        }
+    }
+    if !InFlightState.subsumed_by(src.in_flight, tgt.in_flight) { return false }
+    if src.ymm_live && !tgt.ymm_live { return false }
+    for v in src.non_uniform.items_view() {
+        if !tgt.non_uniform.contains(v) { return false }
+    }
+    for fact in tgt.excluded_divisors.items_view() {
+        if !src.excluded_divisors.contains(fact) { return false }
+    }
+    for o in src.div_origins.items_view() {
+        if !tgt.div_origins.contains(o) { return false }
+    }
+    true
+}
+
+/// Build the canonical entry state for `pr` from its frozen ABI signature and `requires` clauses.
+pub fn build_entry_inv(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> BlockInv {
+    let dbm = Dbm.empty()
+    let tnums: Map<u32, Tnum> = Map.new()
+    let caps: Map<u32, RegCap> = Map.new()
+    let pool_tags: Map<u32, PoolTag> = Map.new()
+    let non_uniform: Set<u32> = Set.new()
+    let next_obj: u32 = 1
+
+    for p in pr.abi_params {
+        let vid = p.val.idx
+        match p.ty {
+            .Slice { elem_size, elem_align, is_mut, elem_is_ptr, .. } => {
+                let lvid = LEN_NODE_BASE + vid
+                dbm.set_bounds(lvid, 0, MAX_LEN_63)
+                caps.insert(vid, .SlicePtr { obj: next_obj, elem_size, elem_align, is_mut, len_vid: lvid, elem_is_ptr })
+                pool_tags.insert(vid, .Untagged)
+                next_obj += 1
+            }
+            .Pool { layout_name, is_mut } => {
+                let lvid = LEN_NODE_BASE + vid
+                let .Some(esz) = idx.resolve_pointee_size(layout_name) else {
+                    caps.insert(vid, .RawPtr)
+                    continue
+                }
+                dbm.set_bounds(lvid, 0, MAX_LEN_63)
+                caps.insert(vid, .PoolPtr { obj: next_obj, layout: layout_name.clone(), elem_size: esz, is_mut, len_vid: lvid })
+                pool_tags.insert(vid, .Untagged)
+                next_obj += 1
+            }
+            .Vram { elem_size, is_mut, .. } | .Buffer { elem_size, is_mut, .. } => {
+                let lvid = LEN_NODE_BASE + vid
+                dbm.set_bounds(lvid, 0, MAX_LEN_63)
+                caps.insert(vid, .VramPtr { obj: next_obj, elem_size, is_mut, len_vid: lvid })
+                pool_tags.insert(vid, .Untagged)
+                next_obj += 1
+            }
+            .Ptr { target_name, is_mut, is_bare } => {
+                if !is_bare && idx.resolve_pointee_size(target_name) is .Some(mb) {
+                    caps.insert(vid, .TypedPtr { obj: next_obj, layout: target_name.clone(), min_bytes: mb, is_mut })
+                    next_obj += 1
+                } else {
+                    caps.insert(vid, .RawPtr)
+                }
+                pool_tags.insert(vid, .Untagged)
+            }
+            .Index { repr, pool_layout } => {
+                caps.insert(vid, .Int)
+                pool_tags.insert(vid, .Pool(pool_layout.clone()))
+                apply_param_prim_bounds(mut dbm, mut tnums, vid, repr)
+            }
+            .Prim(pt) | .Enum { repr: pt, .. } => {
+                caps.insert(vid, .Int)
+                pool_tags.insert(vid, .Untagged)
+                apply_param_prim_bounds(mut dbm, mut tnums, vid, pt)
+            }
+            .Layout(_) | .Array { .. } => {
+                caps.insert(vid, .Int)
+                pool_tags.insert(vid, .Untagged)
+            }
+        }
+    }
+
+    // Inject `requires` contracts into entry DBM
+    for pred in pr.requires_preds {
+        inject_pred_dbm(mut dbm, pr, caps, pred, .None)
+    }
+
+    BlockInv {
+        dbm
+        tnums
+        caps
+        pool_tags
+        slot_caps: Map.new()
+        slot_tags: Map.new()
+        in_flight: InFlightState.empty()
+        ymm_live: false
+        non_uniform
+        div_origins: Set.new()
+    }
+}
+
+/// Build immutable SSA `ValId -> op_index` definition table once per proc.
+pub fn build_def_op_map(pr: mallow.ir.IrProc) -> Map<u32, u64> {
+    let m: Map<u32, u64> = Map.new()
+    for oi in 0..pr.ops.len() {
+        if pr.ops[oi].dst_val() is .Some(d) {
+            m.insert(d, oi)
+        }
+    }
+    m
+}
+
+/// TRUSTED KERNEL: Straight-line verifier with ZERO CFG fixpoint loops, ZERO worklists,
+/// ZERO widening, and ZERO step caps!
+/// Independently validates:
+/// 1. Candidate post-dominator relation `pdom` (for sound GPU uniformity reconvergence `E0365`).
+/// 2. Entry invariant `entry_inv ⊑ invs[0]`.
+/// 3. Every reachable block linearly across its ops (checking ALL safety preconditions).
+/// 4. Every explicit `IrEdge` independently (NEVER deduplicating parallel edges!): `refined ⊑ invs[dst]`.
+pub fn check_proc_with_invs(
+    idx: mallow.ir.ModuleIndex,
+    pr: mallow.ir.IrProc,
+    invs: Vec<Option<BlockInv>>,
+    pdom: Vec<Set<u32>>,
+    summaries: Map<str, CalleeSummary>,
+    local_stack: u32,
+    total_stack: u32,
+    global_accesses: Map<str, Set<u32>> = Map.new()
+) -> ProcVerifyReport {
+    let diags: Vec<mallow.diag.Diag> = []
+    if pr.kind is .Unsafe {
+        for oi in 0..pr.ops.len() {
+            if pr.ops[oi] is .CheckAssert { is_static: true, .. } {
+                let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+                diags.push(mallow.diag.Diag.at("E0341", sp, "cannot prove a static assertion in an unverified unsafe proc"))
+            }
+        }
+        return ProcVerifyReport {
+            name: pr.name.clone(), total_checks: 0, elided_checks: 0
+            local_stack_bytes: local_stack, total_stack_bytes: total_stack
+            return_pool_tag: .Untagged
+            io_submitted_params: [], io_submitted_globals: []
+            diags
+        }
+    }
+    if pr.target is .Wasm32 {
+        mallow.isa.check_wasm_proc_legal(pr, mut diags)
+    }
+
+    let nb = pr.blocks.len()
+    let safe_pdom = verify_pdom_sound(pr, pdom)
+    let def_op = build_def_op_map(pr)
+    let entry = build_entry_inv(idx, pr)
+    for p in pr.abi_params {
+        if p.ty is .Ptr { is_bare: false, .. } | .Pool { .. } {
+            if entry.caps.get_cloned(p.val.idx) is .Some(.RawPtr) {
+                diags.push(mallow.diag.Diag.at("E0301", pr.span, "unknown pointee in '${p.ty.display()}'"))
+            }
+        }
+    }
+
+    // 1. Check entry invariant `entry ⊑ invs[0]`
+    if invs.len() != nb {
+        diags.push(mallow.diag.Diag.at("E0341", pr.span, "invariant vector length mismatch in '${pr.name}'"))
+        return ProcVerifyReport {
+            name: pr.name.clone(), total_checks: 0, elided_checks: 0
+            local_stack_bytes: local_stack, total_stack_bytes: total_stack
+            return_pool_tag: .Untagged
+            io_submitted_params: [], io_submitted_globals: []
+            diags
+        }
+    }
+    if invs[0] is .Some(inv0) {
+        if !BlockInv.subsumed_by(entry, inv0) {
+            diags.push(mallow.diag.Diag.at("E0341", pr.span, "entry invariant for '${pr.name}' is not subsumed by proc signature"))
+        }
+    } else {
+        diags.push(mallow.diag.Diag.at("E0341", pr.span, "missing entry block invariant for '${pr.name}'"))
+    }
+
+    // 2. Linear pass over each reachable block: step every op & record exit state
+    let exits: Vec<Option<BlockInv>> = Vec.filled(nb, .None)
+    let total_checks: u32 = 0
+    let elided_checks: u32 = 0
+    let proved_assertions: Set<u64> = Set.new()
+    let ret_tag: PoolTag = .Const
+    let saw_ret = false
+    let io_submitted_params: Vec<u32> = []
+    let io_submitted_globals: Vec<u32> = []
+
+    for bi in 0..nb {
+        if invs[bi] is .Some(start_inv) {
+            if start_inv.dbm.is_bottom {
+                diags.push(mallow.diag.Diag.at("E0341", pr.span, "contradictory bottom block invariant on bb$bi in '${pr.name}' (fail-closed)"))
+                continue
+            }
+            let st = start_inv.clone()
+            let blk = pr.blocks[bi]
+            let s = blk.op_start.to_u64()
+            let e = s + blk.op_len.to_u64()
+            for oi in s..e {
+                let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+                let op = pr.ops[oi]
+                if op is .Return { value } {
+                    saw_ret = true
+                    if value is .Some(rv) {
+                        let rt = st.pool_tags.get_cloned(rv.idx) ?? .Untagged
+                        ret_tag = PoolTag.join(ret_tag, rt)
+                    }
+                    // Record any parameter or global left in-flight in `io` for caller propagation (P1-9)
+                    for pk in 0..pr.abi_params.len() {
+                        if entry.caps.get_view(pr.abi_params[pk].val.idx) is .Some(pcap) {
+                            if pcap.obj_id() is .Some(pobj) {
+                                if st.in_flight.io.contains(pobj) {
+                                    let pidx = pk.to_u32()
+                                    if !io_submitted_params.contains(pidx) {
+                                        io_submitted_params.push(pidx)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for obj in st.in_flight.io.items_view() {
+                        if obj >= GLOBAL_OBJ_BASE {
+                            let gid = obj - GLOBAL_OBJ_BASE
+                            if !io_submitted_globals.contains(gid) {
+                                io_submitted_globals.push(gid)
+                            }
+                        }
+                    }
+                }
+                if op is .Call { callee, .. } && global_accesses.get_view(callee) is .Some(accesses) {
+                    for gid in accesses.items_view() {
+                        if st.in_flight.is_in_flight(GLOBAL_OBJ_BASE + gid) {
+                            diags.push(mallow.diag.Diag.at("E0346", sp, "call to '$callee' may read or write an in-flight global"))
+                        }
+                    }
+                }
+                let was_bottom = st.dbm.is_bottom
+                if op is .CheckAssert { cond, is_static } {
+                    total_checks += 1
+                    if implied_condition(pr, st, def_op, cond.idx) == .Some(true) {
+                        elided_checks += 1
+                        if !is_static { let _ = proved_assertions.insert(oi) }
+                    } else if is_static {
+                        diags.push(mallow.diag.Diag.at("E0341", sp, "cannot prove `check static` condition in '${pr.name}'"))
+                    }
+                }
+                step_op(
+                    mut st, idx, pr, def_op, op, sp, summaries, true,
+                    mut total_checks, mut elided_checks, mut diags
+                )
+                if !was_bottom && st.dbm.is_bottom {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0341", sp,
+                        "verifier internal inconsistency (contradictory state) in '${pr.name}' (fail-closed)"
+                    ))
+                    st.dbm = Dbm.empty()
+                }
+            }
+            exits[bi] = .Some(move st)
+        }
+    }
+
+    // 3. Linear pass over EVERY explicit `IrEdge` (NEVER deduplicating parallel edges!)
+    for edge in pr.edges {
+        let src_bi = edge.from.idx.to_u64()
+        let dst_bi = edge.to.idx.to_u64()
+        if exits[src_bi] is .Some(exit_st) {
+            let dst_blk = pr.blocks[dst_bi]
+            if edge.args.len() != dst_blk.params.len() {
+                diags.push(mallow.diag.Diag.at("E0341", pr.span, "SSA edge arg count mismatch on bb${edge.from.idx} -> bb${edge.to.idx}"))
+                continue
+            }
+            let refined = apply_edge_transfer(exit_st, pr, edge, def_op, safe_pdom)
+            if refined.dbm.is_bottom {
+                continue
+            }
+            if invs[dst_bi] is .Some(target_inv) {
+                if !BlockInv.subsumed_by(refined, target_inv) {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0341", pr.span,
+                        "CFG edge bb${edge.from.idx} -> bb${edge.to.idx} violates target block invariant in '${pr.name}'",
+                        "candidate invariant could not be proved inductively on every incoming edge"
+                    ))
+                }
+            } else {
+                diags.push(mallow.diag.Diag.at(
+                    "E0341", pr.span,
+                    "reachable block bb${edge.to.idx} missing invariant in '${pr.name}'"
+                ))
+            }
+        }
+    }
+
+    let final_ret_tag: PoolTag = if saw_ret { ret_tag } else { .Untagged }
+    ProcVerifyReport {
+        name: pr.name.clone(), total_checks, elided_checks, proved_assertions
+        local_stack_bytes: local_stack, total_stack_bytes: total_stack
+        return_pool_tag: final_ret_tag
+        io_submitted_params, io_submitted_globals
+        diags
+    }
+}
+
+/// Straight-line trusted verification of a candidate post-dominator map (ZERO loops!).
+/// Returns `pdom` if valid, or empty post-dominators (conservative fail-closed) if unsound.
+priv fn verify_pdom_sound(pr: mallow.ir.IrProc, pdom: Vec<Set<u32>>) -> Vec<Set<u32>> {
+    let nb = pr.blocks.len()
+    if pdom.len() != nb {
+        return Vec.filled(nb, Set.new())
+    }
+    let has_out: Vec<bool> = Vec.filled(nb, false)
+    for e in pr.edges {
+        has_out[e.from.idx.to_u64()] = true
+    }
+    // Exit blocks (no outgoing edges) can only be post-dominated by themselves
+    for bi in 0..nb {
+        if !has_out[bi] {
+            for w in pdom[bi].items_view() {
+                if w != bi.to_u32() {
+                    return Vec.filled(nb, Set.new())
+                }
+            }
+        }
+    }
+    // Every edge u -> v must satisfy: pdom[u] \ {u} ⊆ pdom[v]
+    for e in pr.edges {
+        let u = e.from.idx
+        let v = e.to.idx
+        for w in pdom[u.to_u64()].items_view() {
+            if w != u && !pdom[v.to_u64()].contains(w) {
+                return Vec.filled(nb, Set.new())
+            }
+        }
+    }
+    pdom.clone()
+}
+
+/// Edge transfer: refine branch condition, reconverge verified post-dominators, and
+/// perform simultaneous parallel SSA substitution `edge.args -> dst.params`.
+pub fn apply_edge_transfer(
+    exit_st: BlockInv,
+    pr: mallow.ir.IrProc,
+    edge: mallow.ir.IrEdge,
+    def_op: Map<u32, u64>,
+    pdom: Vec<Set<u32>>
+) -> BlockInv {
+    let st = exit_st.clone()
+    match edge.kind {
+        .CondTrue(cv) => {
+            if st.non_uniform.contains(cv.idx) {
+                let _ = st.div_origins.insert(edge.from.idx)
+            }
+            refine_cond(mut st, pr, def_op, cv.idx, true)
+        }
+        .CondFalse(cv) => {
+            if st.non_uniform.contains(cv.idx) {
+                let _ = st.div_origins.insert(edge.from.idx)
+            }
+            refine_cond(mut st, pr, def_op, cv.idx, false)
+        }
+        .Fallthrough | .Uncond => {}
+    }
+    if st.dbm.is_bottom {
+        return st
+    }
+
+    // Any edge arriving from a divergent control-flow region (including an edge reconverging at `dst_id`
+    // or exiting/looping back on a divergent loop!) MUST taint all merged block-param values `non_uniform` (P1-1)!
+    let edge_divergent = !st.div_origins.is_empty()
+
+    // Reconverge divergent origins post-dominated by `edge.to`
+    let dst_id = edge.to.idx
+    let keep_div: Set<u32> = Set.new()
+    for orig in st.div_origins.items_view() {
+        let oi = orig.to_u64()
+        let reconverged = oi < pdom.len() && pdom[oi].contains(dst_id)
+        if !reconverged {
+            let _ = keep_div.insert(orig)
+        }
+    }
+    st.div_origins = keep_div
+
+    // Parallel SSA block-parameter substitution: `edge.args[k] -> dst.params[k]`
+    let dst_params = pr.blocks[dst_id.to_u64()].params
+    if !dst_params.is_empty() && edge.args.len() == dst_params.len() {
+        let snap_tn: Vec<Tnum> = []
+        let snap_cap: Vec<RegCap> = []
+        let snap_tag: Vec<PoolTag> = []
+        let snap_nu: Vec<bool> = []
+        let drop_list: Vec<u32> = []
+        let rename_pairs: Vec<(u32, u32)> = []
+
+        for k in 0..dst_params.len() {
+            let arg = edge.args[k].idx
+            let param = dst_params[k].idx
+            let tmp = TEMP_NODE_BASE + k.to_u32()
+            let dty = pr.vals[param.to_u64()].ty
+            if fits_integer(st.dbm, pr, arg, dty) {
+                st.dbm.set_eq(tmp, arg)
+                snap_tn.push(copy_tnum(st, pr, arg, dty))
+            } else {
+                if mallow.ir.scalar_prim(dty).is_some() && !dty.is_float() && !mallow.ir.is_signed_scalar(dty) {
+                    st.dbm.add(ZERO_NODE, tmp, 0)
+                }
+                snap_tn.push(Tnum.unknown())
+            }
+            snap_cap.push(st.caps.get_cloned(arg) ?? .Int)
+            snap_tag.push(st.pool_tags.get_cloned(arg) ?? .Untagged)
+            snap_nu.push(st.non_uniform.contains(arg) || edge_divergent)
+            drop_list.push(param)
+            rename_pairs.push((tmp, param))
+        }
+        st.dbm.drop_nodes(drop_list)
+        st.dbm.rename_nodes(rename_pairs)
+        for k in 0..dst_params.len() {
+            let param = dst_params[k].idx
+            forget_relations(mut st, param)
+            st.tnums.insert(param, snap_tn[k])
+            st.caps.insert(param, snap_cap[k].clone())
+            st.pool_tags.insert(param, snap_tag[k].clone())
+            if snap_nu[k] {
+                let _ = st.non_uniform.insert(param)
+            } else {
+                let _ = st.non_uniform.remove(param)
+            }
+        }
+    }
+    st
+}
+
+priv fn forget_relations(mut st: BlockInv, v: u32) {
+    // A loop parameter or re-executed definition may have new bits.
+    for k in st.mask_prefixes.keys_view().to_vec() {
+        if st.mask_prefixes.get_cloned(k) is .Some(p) && p.0 == v { let _ = st.mask_prefixes.remove(k) }
+    }
+    if st.limits.any({ s => s.limit == v || s.offset == v || s.length == v }) {
+        st.limits = st.limits.filter { s => s.limit != v && s.offset != v && s.length != v }
+    }
+    let _ = st.excluded_divisors.remove((v, 0))
+    let _ = st.excluded_divisors.remove((v, -1))
+}
+
+/// Pure linear single-op transfer & safety checker (shared by `check.blood` and `infer.blood`).
+pub fn step_op(
+    mut st: BlockInv,
+    idx: mallow.ir.ModuleIndex,
+    pr: mallow.ir.IrProc,
+    def_op: Map<u32, u64>,
+    op: mallow.ir.IrOp,
+    span: mallow.diag.Span,
+    summaries: Map<str, CalleeSummary>,
+    check_mode: bool,
+    mut total_checks: u32,
+    mut elided_checks: u32,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if (!st.mask_prefixes.is_empty() || !st.limits.is_empty() || !st.excluded_divisors.is_empty()) && op.dst_val() is .Some(d) {
+        forget_relations(mut st, d)
+    }
+    if op is .Call { .. } { st.mask_prefixes = Map.new() }
+    let features = mallow.isa.X86Features {
+        bmi2: idx.has_feature("bmi2") || idx.has_feature("avx2")
+        avx2: idx.has_feature("avx2")
+        avx512f: idx.has_feature("avx512f")
+        avx512bw: idx.has_feature("avx512bw")
+        avx512vl: idx.has_feature("avx512vl")
+    }
+    let zmm = match op {
+        .SimdLoad { dst_vec: v, .. } | .SimdStore { src_vec: v, .. }
+        | .SimdFromGpr { dst_vec: v, .. } | .SimdToGpr { src_vec: v, .. } => zmm_operand(pr, v)
+        .SimdPure { operands, .. } => operands.any({ v => zmm_operand(pr, v) })
+        _ => false
+    }
+    if check_mode && op is .SimdLoad { mnemonic, .. } | .SimdPure { mnemonic, .. }
+        | .SimdStore { mnemonic, .. } | .SimdFromGpr { mnemonic, .. } | .SimdToGpr { mnemonic, .. } {
+        if !(op is .SimdPure { .. }) {
+            mallow.isa.check_evex(mnemonic, zmm, features, span, mut diags)
+        }
+        // The EVEX form is part of AVX-512F. VEX FMA3 has its own CPUID bit.
+        if !zmm && mnemonic == "vfmadd231ps" && !idx.has_feature("fma") {
+            diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature `+fma`"))
+        }
+        if !zmm && (mallow.isa.float_move(mnemonic) || mnemonic.starts_with("vpbroadcast"))
+            && !features.avx2 && !(op is .SimdPure { .. }) {
+            diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature `+avx2`"))
+        }
+    }
+    match op {
+        .CheckAssert { cond, is_static } => {
+            if check_mode && pr.target is .X86_64 && pr.vals[cond.idx.to_u64()].ty.is_float() {
+                diags.push(mallow.diag.Diag.at("E0302", span, "floating-point assertion condition is unsupported"))
+            }
+            // Only runtime checks guard the continuation. A static obligation
+            // must never supply its own proof during fixpoint discovery.
+            if !is_static {
+                let next = st.clone()
+                refine_cond(mut next, pr, def_op, cond.idx, true)
+                // An always-failing check is a legal trap. Keep the original
+                // facts conservatively instead of admitting bottom as a proof.
+                if !next.dbm.is_bottom { st = move next }
+            }
+        }
+        .Const { dst, value, float_text, ty } => {
+            let d = dst.idx
+            st.caps.insert(d, .Int)
+            st.pool_tags.insert(d, .Const)
+            if !float_text.is_empty() || ty.is_float() {
+                if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && !(ty is .Prim(.F32)) {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "floating-point constant is not supported in x86_64 safe proc"))
+                }
+            } else {
+                record_integer(mut st, d, value.to_u64(), mallow.ir.register_bits(ty, pr.target), mallow.ir.is_signed_scalar(ty))
+            }
+        }
+        .Copy { dst, src } => {
+            let d = dst.idx
+            let s = src.idx
+            transfer_copy(mut st, pr, d, s)
+            st.caps.insert(d, st.caps.get_cloned(s) ?? .Int)
+            st.pool_tags.insert(d, st.pool_tags.get_cloned(s) ?? .Untagged)
+            if st.non_uniform.contains(s) { let _ = st.non_uniform.insert(d) }
+        }
+        .Select { dst, cond, true_val, false_val } => {
+            let d = dst.idx
+            let x = true_val.idx
+            let y = false_val.idx
+            let t = st.clone()
+            let f = st.clone()
+            refine_cond(mut t, pr, def_op, cond.idx, true)
+            refine_cond(mut f, pr, def_op, cond.idx, false)
+            // Both arms already have the destination type. Close the equality
+            // before joining so each arm can prove the same bound differently.
+            t.dbm.set_eq(d, x)
+            f.dbm.set_eq(d, y)
+            let tx = t.tnums.get_cloned(x) ?? Tnum.unknown()
+            let fy = f.tnums.get_cloned(y) ?? Tnum.unknown()
+            let tn = if t.dbm.is_bottom { fy } else if f.dbm.is_bottom { tx } else { Tnum.join(tx, fy) }
+            if tn != Tnum.unknown() { st.tnums.insert(d, tn) }
+            st.dbm = Dbm.join(t.dbm, f.dbm)
+            st.caps.insert(d, RegCap.derived(st.caps.get_cloned(x) ?? .Int, st.caps.get_cloned(y) ?? .Int))
+            st.pool_tags.insert(d, PoolTag.join(st.pool_tags.get_cloned(x) ?? .Untagged, st.pool_tags.get_cloned(y) ?? .Untagged))
+            if st.non_uniform.contains(cond.idx) || st.non_uniform.contains(x) || st.non_uniform.contains(y) {
+                let _ = st.non_uniform.insert(d)
+            }
+        }
+        .UnOp { dst, op: uop, operand } => {
+            let d = dst.idx
+            let s = operand.idx
+            let dty = pr.vals[d.to_u64()].ty
+            let sty = pr.vals[s.to_u64()].ty
+            if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && (dty.is_float() || sty.is_float()) {
+                diags.push(mallow.diag.Diag.at("E0302", span, "floating-point unary op is not supported in x86_64 safe proc"))
+            }
+            st.caps.insert(d, RegCap.derived(st.caps.get_cloned(s) ?? .Int, .Int))
+            st.pool_tags.insert(d, st.pool_tags.get_cloned(s) ?? .Untagged)
+            if st.non_uniform.contains(s) { let _ = st.non_uniform.insert(d) }
+            if !dty.is_float() && !sty.is_float() {
+                if uop is .Neg {
+                    let bits = mallow.ir.register_bits(dty, pr.target)
+                    if known_word(st, s, sty, pr.target) is .Some(word) {
+                        // Modular subtraction preserves INT_MIN at both widths.
+                        record_integer(mut st, d, 0u64.wrapping_sub(word), bits, mallow.ir.is_signed_scalar(dty))
+                    } else {
+                        apply_compute_type_bounds(mut st.dbm, mut st.tnums, d, dty, pr.target)
+                        let safe_min = if bits == 32 { -2_147_483_647i64 } else { MIN_BOUND_I64 }
+                        if mallow.ir.is_signed_scalar(dty) && st.dbm.lower_i64(s) is .Some(lo) && lo >= safe_min
+                            && st.dbm.upper_i64(s) is .Some(hi) && hi <= 0 - safe_min {
+                            st.dbm.set_bounds(d, 0 - hi, 0 - lo)
+                        }
+                    }
+                } else if uop is .Not && st.dbm.const_i64(s) is .Some(v) {
+                    st.dbm.set_const(d, if v == 0 { 1 } else { 0 })
+                }
+            }
+        }
+        .BinOp { dst, op: bop, lhs, rhs } => {
+            step_binop(mut st, pr, dst.idx, bop, lhs.idx, rhs.idx, features, span, check_mode, mut diags)
+        }
+        .Cast { dst, src, to_ty } => {
+            step_cast(mut st, pr, dst.idx, src.idx, to_ty, span, check_mode, mut diags)
+        }
+        .PoolTagCast { dst, src, layout_name } => {
+            let d = dst.idx
+            let s = src.idx
+            transfer_copy(mut st, pr, d, s)
+            let sc = st.caps.get_cloned(s) ?? .Int
+            st.caps.insert(d, if sc.is_int() { .Int } else { .RawPtr })
+            st.pool_tags.insert(d, .Pool(layout_name.clone()))
+            if st.non_uniform.contains(s) { let _ = st.non_uniform.insert(d) }
+        }
+        .LoadSlice { dst, base, index, .. } | .LoadLe { dst, base, index, .. } => {
+            // Shared by inference and replay. Loaded values have storage bounds,
+            // even when subsequent arithmetic promotes them to wider registers.
+            if check_mode {
+                total_checks += 1
+                let count = if op is .LoadLe { bytes, .. } {
+                    if pr.kind is .Gpu || pr.target is .Ptx {
+                        diags.push(mallow.diag.Diag.at("E0366", span, "unaligned little-endian slice loads are unsupported on PTX"))
+                    }
+                    let ty = pr.vals[dst.idx.to_u64()].ty
+                    if !(pr.vals[base.idx.to_u64()].ty is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
+                        || !(st.caps.get_cloned(base.idx) is .Some(.SlicePtr { elem_size: 1, .. }))
+                        || !(ty is .Prim(.U16 | .U32 | .U64)) || mallow.ir.storage_bytes(ty) != bytes {
+                        diags.push(mallow.diag.Diag.at("E0341", span, "invalid little-endian byte slice load"))
+                        return
+                    }
+                    bytes
+                } else { 1 }
+                check_slice_access(st, base.idx, index.idx, count, false, span, mut elided_checks, mut diags)
+            }
+            init_loaded_val(mut st, pr, dst.idx)
+            let bcap = st.caps.get_cloned(base.idx) ?? .RawPtr
+            if st.non_uniform.contains(index.idx)
+                || st.non_uniform.contains(base.idx)
+                || !st.div_origins.is_empty()
+                || ((pr.kind is .Gpu) && bcap.is_mutable()) {
+                let _ = st.non_uniform.insert(dst.idx)
+            }
+        }
+        .StoreSlice { base, index, val, .. } => {
+            if check_mode {
+                total_checks += 1
+                check_slice_access(st, base.idx, index.idx, 1, true, span, mut elided_checks, mut diags)
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "slice store", mut diags)
+            }
+        }
+        .LoadPoolField { dst, pool, index, layout_name, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` load is not supported in `gpu proc`"))
+                }
+                total_checks += 1
+                check_pool_access(st, pool.idx, index.idx, layout_name, false, span, mut elided_checks, mut diags)
+            }
+            init_loaded_val(mut st, pr, dst.idx)
+            if st.non_uniform.contains(index.idx) || !st.div_origins.is_empty() {
+                let _ = st.non_uniform.insert(dst.idx)
+            }
+        }
+        .StorePoolField { pool, index, layout_name, field, val, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` store is not supported in `gpu proc`"))
+                }
+                total_checks += 1
+                check_pool_access(st, pool.idx, index.idx, layout_name, true, span, mut elided_checks, mut diags)
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "pool field store", mut diags)
+                check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
+            }
+        }
+        .LoadLayoutField { dst, base, layout_name, field, offset } => {
+            let d = dst.idx
+            let bname = pr.vals[base.idx.to_u64()].name
+            if layout_name == "fat_handle" && field == "len" {
+                let bcap = st.caps.get_cloned(base.idx) ?? .RawPtr
+                if cap_len_vid(bcap) is .Some(lvid) {
+                    st.dbm.set_eq(d, lvid)
+                    if st.tnums.get_cloned(lvid) is .Some(t) { st.tnums.insert(d, t) }
+                } else {
+                    st.dbm.set_bounds(d, 0, MAX_LEN_63)
+                }
+                st.caps.insert(d, .Int)
+                st.pool_tags.insert(d, .Untagged)
+            } else if (pr.kind is .Gpu)
+                && (layout_name == "local_id" || layout_name == "global_id" || layout_name == "group_id" || layout_name == "workgroup_size")
+                && bname == "__gpu_coord_${layout_name}" {
+                st.caps.insert(d, .Int)
+                st.pool_tags.insert(d, .Untagged)
+                apply_prim_bounds(mut st.dbm, mut st.tnums, d, .U32)
+                if layout_name == "local_id" {
+                    let _ = st.non_uniform.insert(d)
+                    if pr.workgroup_size > 0 {
+                        st.dbm.set_bounds(d, 0, pr.workgroup_size.to_i64() - 1)
+                    }
+                } else if layout_name == "global_id" {
+                    let _ = st.non_uniform.insert(d)
+                }
+            } else if layout_name == "f32x4" || layout_name == "u32x4" {
+                st.caps.insert(d, .Int)
+                st.pool_tags.insert(d, .Untagged)
+                if st.non_uniform.contains(base.idx) || !st.div_origins.is_empty() {
+                    let _ = st.non_uniform.insert(d)
+                }
+                apply_ir_type_bounds(mut st.dbm, mut st.tnums, d, pr.vals[d.to_u64()].ty)
+            } else {
+                if check_mode {
+                    if pr.kind is .Gpu {
+                        diags.push(mallow.diag.Diag.at("E0366", span, "layout field load '$layout_name.$field' is not supported in `gpu proc`"))
+                    }
+                    check_typed_ptr(st, idx, base.idx, layout_name, field, offset, false, span, mut diags)
+                }
+                init_loaded_val(mut st, pr, d)
+                if st.non_uniform.contains(base.idx) || !st.div_origins.is_empty() {
+                    let _ = st.non_uniform.insert(d)
+                }
+            }
+        }
+        .StoreLayoutField { base, layout_name, field, offset, val, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "layout field store '$layout_name.$field' is not supported in `gpu proc`"))
+                }
+                check_typed_ptr(st, idx, base.idx, layout_name, field, offset, true, span, mut diags)
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "layout field store", mut diags)
+                check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
+            }
+        }
+        .LoadLayoutArr { dst, base, layout_name, field, index, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "layout array load '$layout_name.$field' is not supported in `gpu proc`"))
+                }
+                total_checks += 1
+                check_layout_arr(st, idx, base.idx, layout_name, field, index.idx, false, span, mut elided_checks, mut diags)
+            }
+            init_loaded_val(mut st, pr, dst.idx)
+            if st.non_uniform.contains(index.idx) || st.non_uniform.contains(base.idx) || !st.div_origins.is_empty() {
+                let _ = st.non_uniform.insert(dst.idx)
+            }
+        }
+        .StoreLayoutArr { base, layout_name, field, index, val, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "layout array store '$layout_name.$field' is not supported in `gpu proc`"))
+                }
+                total_checks += 1
+                check_layout_arr(st, idx, base.idx, layout_name, field, index.idx, true, span, mut elided_checks, mut diags)
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "layout array store", mut diags)
+            }
+        }
+        .SlotLoad { dst, slot } => {
+            if check_mode && (pr.kind is .Gpu) {
+                diags.push(mallow.diag.Diag.at("E0366", span, "scalar slot/shared load is not supported in `gpu proc`"))
+            }
+            let d = dst.idx
+            st.caps.insert(d, st.slot_caps.get_cloned(slot.idx) ?? .Int)
+            st.pool_tags.insert(d, st.slot_tags.get_cloned(slot.idx) ?? .Untagged)
+            apply_load_bounds(mut st, d, pr.vals[d.to_u64()].ty)
+            if pr.slots[slot.idx.to_u64()].is_shared || !st.div_origins.is_empty() {
+                let _ = st.non_uniform.insert(d)
+            }
+        }
+        .SlotStore { slot, val } => {
+            if check_mode && (pr.kind is .Gpu) {
+                diags.push(mallow.diag.Diag.at("E0366", span, "scalar slot/shared store is not supported in `gpu proc`"))
+            }
+            let vc = st.caps.get_cloned(val.idx) ?? .Int
+            if check_mode {
+                if vc is .RawPtr {
+                    check_scalar_store_cap(vc, span, "slot store", mut diags)
+                }
+                if pr.slots[slot.idx.to_u64()].ty is .Index { pool_layout, .. } && !pool_layout.is_empty() {
+                    if !PoolTag.allows_pool(st.pool_tags.get_cloned(val.idx) ?? .Untagged, pool_layout) {
+                        diags.push(mallow.diag.Diag.at("E0359", span, "pool tag mismatch storing into slot '${pr.slots[slot.idx.to_u64()].name}' (expected `index<... in $pool_layout>`)"))
+                    }
+                }
+            }
+            st.slot_caps.insert(slot.idx, vc)
+            st.slot_tags.insert(slot.idx, st.pool_tags.get_cloned(val.idx) ?? .Untagged)
+        }
+        .SlotArrLoad { dst, slot, index } => {
+            let sl = pr.slots[slot.idx.to_u64()]
+            if check_mode {
+                if (pr.kind is .Gpu) && !sl.is_shared {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "CPU stack `slot` array '${sl.name}' is not supported in `gpu proc`"))
+                }
+                total_checks += 1
+                check_slot_arr(st, pr, slot.idx, index.idx, span, mut elided_checks, mut diags)
+            }
+            init_loaded_val(mut st, pr, dst.idx)
+            if sl.is_shared || st.non_uniform.contains(index.idx) || !st.div_origins.is_empty() {
+                let _ = st.non_uniform.insert(dst.idx)
+            }
+        }
+        .SlotArrStore { slot, index, val } => {
+            let sl = pr.slots[slot.idx.to_u64()]
+            if check_mode {
+                if (pr.kind is .Gpu) && !sl.is_shared {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "CPU stack `slot` array '${sl.name}' is not supported in `gpu proc`"))
+                }
+                total_checks += 1
+                check_slot_arr(st, pr, slot.idx, index.idx, span, mut elided_checks, mut diags)
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "slot array store", mut diags)
+            }
+        }
+        .GlobalAddr { dst, gid, name } => {
+            if check_mode && (pr.kind is .Gpu) {
+                diags.push(mallow.diag.Diag.at("E0366", span, "CPU global/rodata '$name' is not supported in `gpu proc`"))
+            }
+            if gid.to_u64() < idx.globals.len() {
+                let g = idx.globals[gid.to_u64()]
+                if g.count == 1 && !g.elem_layout.is_empty() {
+                    st.caps.insert(dst.idx, .TypedPtr { obj: GLOBAL_OBJ_BASE + gid, layout: g.elem_layout.clone(), min_bytes: g.total_bytes, is_mut: g.is_mut })
+                } else {
+                    st.caps.insert(dst.idx, .GlobalPtr { gid, size: g.total_bytes, is_mut: g.is_mut })
+                }
+            } else {
+                st.caps.insert(dst.idx, .GlobalPtr { gid, size: 0, is_mut: false })
+            }
+            st.pool_tags.insert(dst.idx, .Untagged)
+        }
+        .LoadGlobal { dst, gid, name, index, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "CPU global/rodata '$name' load is not supported in `gpu proc`"))
+                }
+                if st.in_flight.is_in_flight(GLOBAL_OBJ_BASE + gid) {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "cannot read global '$name' while in-flight"))
+                }
+                total_checks += 1
+                let cnt: i64 = if gid.to_u64() < idx.globals.len() { idx.globals[gid.to_u64()].count.to_i64() } else { 0 }
+                if cnt > 0 && st.dbm.prove_le(ZERO_NODE, index.idx, 0) && st.dbm.prove_le(index.idx, ZERO_NODE, cnt - 1) {
+                    elided_checks += 1
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove global index is within [0, $cnt)"))
+                }
+            }
+            init_loaded_val(mut st, pr, dst.idx)
+            let g_mut = gid.to_u64() < idx.globals.len() && idx.globals[gid.to_u64()].is_mut
+            if st.non_uniform.contains(index.idx) || g_mut || !st.div_origins.is_empty() {
+                let _ = st.non_uniform.insert(dst.idx)
+            }
+        }
+        .StoreGlobal { gid, name, index, val, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "CPU global '$name' store is not supported in `gpu proc`"))
+                }
+                if st.in_flight.is_in_flight(GLOBAL_OBJ_BASE + gid) {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "cannot write global '$name' while in-flight"))
+                }
+                total_checks += 1
+                let is_mut = if gid.to_u64() < idx.globals.len() { idx.globals[gid.to_u64()].is_mut } else { false }
+                let cnt: i64 = if gid.to_u64() < idx.globals.len() { idx.globals[gid.to_u64()].count.to_i64() } else { 0 }
+                if !is_mut {
+                    diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only `rodata` global"))
+                }
+                if cnt > 0 && st.dbm.prove_le(ZERO_NODE, index.idx, 0) && st.dbm.prove_le(index.idx, ZERO_NODE, cnt - 1) {
+                    elided_checks += 1
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove global store index is within [0, $cnt)"))
+                }
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "global store", mut diags)
+            }
+        }
+        .LoadGlobalField { dst, gid, name, index, layout_name, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "CPU global pool '$name' load is not supported in `gpu proc`"))
+                }
+                if st.in_flight.is_in_flight(GLOBAL_OBJ_BASE + gid) {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "cannot read static pool '$name' while in-flight"))
+                }
+                total_checks += 1
+                let cnt: i64 = if gid.to_u64() < idx.globals.len() { idx.globals[gid.to_u64()].count.to_i64() } else { 0 }
+                if cnt > 0 && st.dbm.prove_le(ZERO_NODE, index.idx, 0) && st.dbm.prove_le(index.idx, ZERO_NODE, cnt - 1) {
+                    elided_checks += 1
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove static pool<$layout_name> index is within [0, $cnt)"))
+                }
+            }
+            init_loaded_val(mut st, pr, dst.idx)
+            let g_mut = gid.to_u64() < idx.globals.len() && idx.globals[gid.to_u64()].is_mut
+            if st.non_uniform.contains(index.idx) || g_mut || !st.div_origins.is_empty() {
+                let _ = st.non_uniform.insert(dst.idx)
+            }
+        }
+        .StoreGlobalField { gid, name, index, layout_name, field, val, .. } => {
+            if check_mode {
+                if pr.kind is .Gpu {
+                    diags.push(mallow.diag.Diag.at("E0366", span, "CPU global pool '$name' store is not supported in `gpu proc`"))
+                }
+                if st.in_flight.is_in_flight(GLOBAL_OBJ_BASE + gid) {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "cannot write static pool '$name' while in-flight"))
+                }
+                total_checks += 1
+                let is_mut = if gid.to_u64() < idx.globals.len() { idx.globals[gid.to_u64()].is_mut } else { false }
+                let cnt: i64 = if gid.to_u64() < idx.globals.len() { idx.globals[gid.to_u64()].count.to_i64() } else { 0 }
+                if !is_mut {
+                    diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only static pool<$layout_name>"))
+                }
+                if cnt > 0 && st.dbm.prove_le(ZERO_NODE, index.idx, 0) && st.dbm.prove_le(index.idx, ZERO_NODE, cnt - 1) {
+                    elided_checks += 1
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove static pool<$layout_name> index is within [0, $cnt)"))
+                }
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "static pool store", mut diags)
+                check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
+            }
+        }
+        .UnpackF16x2 { dst_vec, packed, .. } => {
+            st.caps.insert(dst_vec.idx, .Int)
+            st.pool_tags.insert(dst_vec.idx, .Untagged)
+            if st.non_uniform.contains(packed.idx) || !st.div_origins.is_empty() {
+                let _ = st.non_uniform.insert(dst_vec.idx)
+            }
+        }
+        .VecLoad4 { dst, buf, index } => {
+            if check_mode {
+                total_checks += 1
+                check_vec4(st, buf.idx, index.idx, false, span, mut elided_checks, mut diags)
+            }
+            st.caps.insert(dst.idx, .Int)
+            st.pool_tags.insert(dst.idx, .Untagged)
+            let bcap = st.caps.get_cloned(buf.idx) ?? .RawPtr
+            if st.non_uniform.contains(index.idx)
+                || st.non_uniform.contains(buf.idx)
+                || !st.div_origins.is_empty()
+                || ((pr.kind is .Gpu) && bcap.is_mutable()) {
+                let _ = st.non_uniform.insert(dst.idx)
+            }
+        }
+        .VecStore4 { buf, index, val } => {
+            if check_mode {
+                total_checks += 1
+                check_vec4(st, buf.idx, index.idx, true, span, mut elided_checks, mut diags)
+                check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "vector store", mut diags)
+            }
+        }
+        .PrefixMask { mask, src, bits } => {
+            let _ = st.mask_prefixes.remove(mask)
+            if check_mode {
+                if !idx.has_feature("bmi2") || !features.avx512f || (bits > 16 && !features.avx512bw) {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "prefix_mask requires +bmi2 and +avx512f, plus +avx512bw for kmovd/kmovq"))
+                }
+                check_scalar_store_cap(st.caps.get_cloned(src.idx) ?? .RawPtr, span, "prefix_mask", mut diags)
+            }
+            if mask > 0 && mask <= 7 && st.dbm.prove_le(src.idx, ZERO_NODE, 255) && st.dbm.prove_le(ZERO_NODE, src.idx, 0) {
+                st.mask_prefixes.insert(mask, (src.idx, bits))
+            } else if check_mode {
+                diags.push(mallow.diag.Diag.at("E0341", span, "prefix_mask needs k1..k7 and a count in 0..255 (BZHI reads the low byte)"))
+            }
+        }
+        .SimdLoad { mnemonic, mask: .Some(k), base, index, scale, disp, .. }
+        | .SimdStore { mnemonic, mask: .Some(k), base, index, scale, disp, .. } => {
+            if check_mode {
+                total_checks += 1
+                if check_masked_mem(st, k, mallow.isa.mask_lane(mnemonic), base.idx, index, scale, disp, op is .SimdStore { .. }) {
+                    elided_checks += 1
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove active mask lanes fit the remaining accessible slice"))
+                }
+            }
+            st.ymm_live = true
+        }
+        .SimdLoad { mnemonic, lhs_vec, aligned, bytes, base, index, scale, disp, .. } => {
+            if check_mode {
+                if lhs_vec.is_some() && !zmm && !features.avx2 {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature `+avx2`"))
+                }
+                total_checks += 1
+                check_simd_mem(st, idx, base.idx, index, scale, disp, bytes, aligned, false, span, mut elided_checks, mut diags)
+            }
+            if zmm || bytes >= 32 { st.ymm_live = true }
+        }
+        .SimdStore { aligned, bytes, base, index, scale, disp, .. } => {
+            if check_mode {
+                total_checks += 1
+                check_simd_mem(st, idx, base.idx, index, scale, disp, bytes, aligned, true, span, mut elided_checks, mut diags)
+            }
+            if zmm || bytes >= 32 { st.ymm_live = true }
+        }
+        .SimdFromGpr { src, .. } => {
+            if zmm { st.ymm_live = true }
+            if check_mode {
+                check_scalar_store_cap(st.caps.get_cloned(src.idx) ?? .RawPtr, span, "GPR-to-vector move", mut diags)
+            }
+        }
+        .SimdToGpr { dst, out_bytes, .. } => {
+            let d = dst.idx
+            st.caps.insert(d, .Int)
+            st.pool_tags.insert(d, .Untagged)
+            if out_bytes <= 1 {
+                st.dbm.set_bounds(d, 0, 255)
+                st.tnums.insert(d, Tnum.u8_any())
+            } else if out_bytes <= 2 {
+                st.dbm.set_bounds(d, 0, 65_535)
+                st.tnums.insert(d, Tnum.u16_any())
+            } else {
+                apply_hardware_bounds(mut st, pr, d, if out_bytes <= 4 { 32 } else { 64 })
+            }
+        }
+        .SimdPure { mnemonic, operands } => {
+            if mnemonic == "vzeroupper" {
+                st.ymm_live = false
+            } else {
+                if check_mode && (pr.target is .X86_64) {
+                    let out = mallow.isa.check_x86_asm_width(mnemonic, operands, features, span, zmm)
+                    for dg in move out.diags { diags.push(move dg) }
+                    if out.touches_ymm { st.ymm_live = true }
+                } else {
+                    st.ymm_live = true
+                }
+            }
+        }
+        .ScalarBitOp { op: bop, dst, src, bits } => {
+            let d = dst.idx
+            let s = src.idx
+            if check_mode && (bop == "bsf" || bop == "bsr" || (bop == "tzcnt" && bits == 32)) {
+                if !nonzero_at_width(st, s, bits) {
+                    diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove operand to '$bop' is non-zero"))
+                }
+            }
+            st.caps.insert(d, .Int)
+            st.pool_tags.insert(d, .Untagged)
+            if bop == "bsf" || bop == "bsr" {
+                let hi: i64 = if bits <= 32 { 31 } else { 63 }
+                st.dbm.set_bounds(d, 0, hi)
+                st.tnums.insert(d, Tnum.u8_any())
+            } else if bop == "tzcnt" || bop == "lzcnt" || bop == "popcnt" {
+                let hi: i64 = if bits <= 32 { 32 } else { 64 }
+                st.dbm.set_bounds(d, 0, hi)
+                st.tnums.insert(d, Tnum.u8_any())
+            } else {
+                apply_hardware_bounds(mut st, pr, d, bits)
+            }
+        }
+        .WarpShflDown { dst, val, .. } => {
+            if check_mode {
+                if pr.workgroup_size < 32 || (pr.workgroup_size % 32) != 0 {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0366",
+                        span,
+                        "`warp_shfl_down` requires `workgroup(N)` with `N >= 32 && N % 32 == 0` (got workgroup(${pr.workgroup_size}))",
+                        "use a multiple of 32 threads per workgroup (e.g. workgroup(32), workgroup(64), or workgroup(256))"
+                    ))
+                }
+                if !st.div_origins.is_empty() {
+                    diags.push(mallow.diag.Diag.at("E0365", span, "`warp_shfl_down` executed under thread-divergent branch"))
+                }
+            }
+            st.caps.insert(dst.idx, .Int)
+            st.pool_tags.insert(dst.idx, st.pool_tags.get_cloned(val.idx) ?? .Untagged)
+            let _ = st.non_uniform.insert(dst.idx)
+        }
+        .Barrier => {
+            if check_mode && !st.div_origins.is_empty() {
+                diags.push(mallow.diag.Diag.at("E0365", span, "`barrier()` executed under thread-divergent branch"))
+            }
+        }
+        .IoSubmit { args } => {
+            for a in args {
+                let cap = st.caps.get_cloned(a.idx) ?? .RawPtr
+                if cap.obj_id() is .Some(obj) {
+                    if check_mode && !cap.is_mutable() {
+                        diags.push(mallow.diag.Diag.at("E0346", span, "I/O ownership transfer requires a mutable buffer with a unique base"))
+                    }
+                    let dummy: Vec<mallow.diag.Diag> = []
+                    if check_mode {
+                        st.in_flight.submit_io(obj, span, mut diags)
+                    } else {
+                        st.in_flight.submit_io(obj, span, mut dummy)
+                    }
+                } else if check_mode {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "cannot resolve a unique I/O buffer for submit"))
+                }
+            }
+        }
+        .IoReclaim { args } => {
+            for a in args {
+                let cap = st.caps.get_cloned(a.idx) ?? .RawPtr
+                if cap.obj_id() is .Some(obj) {
+                    if check_mode && !cap.is_mutable() {
+                        diags.push(mallow.diag.Diag.at("E0346", span, "I/O ownership transfer requires a mutable buffer with a unique base"))
+                    }
+                    let dummy: Vec<mallow.diag.Diag> = []
+                    if check_mode {
+                        st.in_flight.reclaim_io(obj, span, mut diags)
+                    } else {
+                        st.in_flight.reclaim_io(obj, span, mut dummy)
+                    }
+                } else if check_mode {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "cannot resolve a unique I/O buffer for reclaim"))
+                }
+            }
+        }
+        .GpuSubmit { kernel, args, .. } => {
+            if check_mode {
+                if st.ymm_live {
+                    diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans `<GpuDispatch>` without `vzeroupper`"))
+                }
+                check_arg_aliasing(st, args, span, mut diags)
+                if idx.proc_by_name.get_cloned(kernel) is .Some(ki) {
+                    let sig = idx.procs[ki]
+                    if !(sig.kind is .Gpu) {
+                        diags.push(mallow.diag.Diag.at("E0341", span, "dispatch target '$kernel' is not a GPU kernel"))
+                    }
+                    check_call_args(st, pr, sig, args, true, span, mut diags)
+                    for rp in sig.requires_preds {
+                        if !prove_call_pred(st, pr, idx, kernel, args, rp) {
+                            diags.push(mallow.diag.Diag.at("E0341", span, "dispatch to '$kernel' does not satisfy kernel `requires` contract"))
+                        }
+                    }
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0341", span, "cannot resolve GPU kernel '$kernel'"))
+                }
+            }
+            for a in args {
+                if (st.caps.get_cloned(a.idx) ?? .RawPtr).obj_id() is .Some(obj) {
+                    let dummy: Vec<mallow.diag.Diag> = []
+                    if check_mode {
+                        st.in_flight.submit_gpu(obj, span, mut diags)
+                    } else {
+                        st.in_flight.submit_gpu(obj, span, mut dummy)
+                    }
+                }
+            }
+        }
+        .GpuWait => {
+            if check_mode && st.ymm_live {
+                diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans `<GpuWait />` without `vzeroupper`"))
+            }
+            st.in_flight.wait_gpu()
+        }
+        .Call { dst, callee, args } => {
+            if check_mode {
+                if st.ymm_live && !inline_min_max(idx, callee, args.len()) {
+                    diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans call to '$callee' without `vzeroupper`"))
+                }
+                check_arg_aliasing(st, args, span, mut diags)
+                for a in args {
+                    if (st.caps.get_cloned(a.idx) ?? .RawPtr).obj_id() is .Some(obj) {
+                        if st.in_flight.is_in_flight(obj) {
+                            diags.push(mallow.diag.Diag.at("E0346", span, "cannot pass in-flight buffer to '$callee'"))
+                        }
+                    }
+                }
+                if idx.proc_by_name.get_cloned(callee) is .Some(ci) {
+                    check_call_args(st, pr, idx.procs[ci], args, false, span, mut diags)
+                }
+            }
+            let rtag: PoolTag = .Untagged
+            if summaries.get_cloned(callee) is .Some(sum) {
+                rtag = sum.return_pool_tag
+                if check_mode {
+                    for rp in sum.requires_preds {
+                        if !prove_call_pred(st, pr, idx, callee, args, rp) {
+                            diags.push(mallow.diag.Diag.at("E0341", span, "call to '$callee' does not satisfy callee `requires` contract"))
+                        }
+                    }
+                }
+                // Propagate callee `io_submits` (for both pointer/slice args AND globals!) (P1-9)
+                for pidx in sum.io_submitted_params {
+                    if pidx.to_u64() < args.len() {
+                        if (st.caps.get_cloned(args[pidx.to_u64()].idx) ?? .RawPtr).obj_id() is .Some(obj) {
+                            let dummy: Vec<mallow.diag.Diag> = []
+                            if check_mode {
+                                st.in_flight.submit_io(obj, span, mut diags)
+                            } else {
+                                st.in_flight.submit_io(obj, span, mut dummy)
+                            }
+                        } else if check_mode {
+                            diags.push(mallow.diag.Diag.at("E0346", span, "cannot resolve a unique I/O buffer submitted by '$callee'"))
+                        }
+                    }
+                }
+                for gid in sum.io_submitted_globals {
+                    let dummy: Vec<mallow.diag.Diag> = []
+                    if check_mode {
+                        st.in_flight.submit_io(GLOBAL_OBJ_BASE + gid, span, mut diags)
+                    } else {
+                        st.in_flight.submit_io(GLOBAL_OBJ_BASE + gid, span, mut dummy)
+                    }
+                }
+                if dst is .Some(d) {
+                    for ep in sum.ensures_preds {
+                        inject_call_ensures(mut st, pr, idx, callee, args, d.idx, ep)
+                    }
+                }
+            }
+            let any_arg_nu = !st.div_origins.is_empty()
+            for a in args {
+                if st.non_uniform.contains(a.idx) {
+                    any_arg_nu = true
+                }
+            }
+            if dst is .Some(d) {
+                st.caps.insert(d.idx, .Int)
+                st.pool_tags.insert(d.idx, rtag)
+                if any_arg_nu {
+                    let _ = st.non_uniform.insert(d.idx)
+                }
+                if inline_min_max(idx, callee, args.len()) {
+                    transfer_min_max(mut st, pr, d.idx, callee, args[0].idx, args[1].idx, span, check_mode, mut diags)
+                } else {
+                    apply_ir_type_bounds(mut st.dbm, mut st.tnums, d.idx, pr.vals[d.idx.to_u64()].ty)
+                }
+            }
+        }
+        .InlineAsm { mnemonic, operands, in_unsafe } => {
+            if !in_unsafe {
+                if pr.target is .X86_64 {
+                    let out = mallow.isa.check_x86_safe_asm(mnemonic, operands, features, span)
+                    if check_mode {
+                        for dg in move out.diags { diags.push(move dg) }
+                        if out.gpr_to_vec_src is .Some(src_reg) {
+                            check_gpr_to_vec_cap(st, pr, src_reg, span, mut diags)
+                        }
+                        check_safe_raw_asm_strict(pr.target, mnemonic, operands, span, mut diags)
+                    }
+                    if out.clears_ymm { st.ymm_live = false }
+                    if out.touches_ymm { st.ymm_live = true }
+                } else if pr.target is .Arm64 {
+                    let out = mallow.isa.check_arm64_safe_asm(mnemonic, operands, idx.has_feature("crc32"), span)
+                    if check_mode {
+                        for dg in move out.diags { diags.push(move dg) }
+                        for sreg in out.store_src_regs {
+                            check_arm64_src_cap(st, pr, sreg, span, "arm64 non-stack store", mut diags)
+                        }
+                        if out.gpr_to_vec_src is .Some(vreg) {
+                            check_arm64_src_cap(st, pr, vreg, span, "arm64 GPR-to-NEON move", mut diags)
+                        }
+                        check_safe_raw_asm_strict(pr.target, mnemonic, operands, span, mut diags)
+                    }
+                } else if pr.target is .Wasm32 {
+                    if check_mode {
+                        let wdiags = mallow.isa.check_wasm_safe_asm(mnemonic, idx.has_feature("simd128"), span)
+                        for dg in move wdiags { diags.push(move dg) }
+                        check_safe_raw_asm_strict(pr.target, mnemonic, operands, span, mut diags)
+                    }
+                } else if pr.target is .Ptx {
+                    let out = mallow.isa.check_ptx_safe_asm(
+                        mnemonic, operands, pr.workgroup_size, !st.div_origins.is_empty(), span
+                    )
+                    if check_mode {
+                        for dg in move out.diags { diags.push(move dg) }
+                        if out.store_src is .Some(src_s) {
+                            check_ptx_store_cap(st, pr, src_s, span, mut diags)
+                        }
+                        check_safe_raw_asm_strict(pr.target, mnemonic, operands, span, mut diags)
+                    }
+                }
+            }
+        }
+        .Return { value } => {
+            if check_mode {
+                if !st.in_flight.gpu.is_empty() || (!st.in_flight.io.is_empty() && !(pr.kind is .Io)) {
+                    diags.push(mallow.diag.Diag.at("E0346", span, "procedure '${pr.name}' returns with un-reclaimed in-flight buffer(s)"))
+                }
+                if value.is_none() && !(pr.ret_ty is .Prim(.Void)) {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0302", span,
+                        "non-void procedure '${pr.name}' reaches exit without returning a value of type '${pr.ret_ty.display()}'"
+                    ))
+                }
+                if value is .Some(rv) {
+                    if pr.ret_ty is .Prim(.Void) {
+                        diags.push(mallow.diag.Diag.at("E0302", span, "void procedure '${pr.name}' cannot return a value"))
+                    } else if pr.ret_ty is .Prim(_) | .Enum { .. } | .Index { .. } {
+                        let rcap = st.caps.get_cloned(rv.idx) ?? .RawPtr
+                        if !rcap.is_int() {
+                            diags.push(mallow.diag.Diag.with_help(
+                                "E0358", span,
+                                "cannot return pointer or handle capability as scalar '${pr.ret_ty.display()}' from '${pr.name}'",
+                                "Mallow forbids escaping pointers or handles as integer return values"
+                            ))
+                        }
+                        if pr.ret_ty is .Index { pool_layout, .. } && !pool_layout.is_empty() {
+                            let rtag = st.pool_tags.get_cloned(rv.idx) ?? .Untagged
+                            if !PoolTag.allows_pool(rtag, pool_layout) {
+                                diags.push(mallow.diag.Diag.at(
+                                    "E0359", span,
+                                    "return value of '${pr.name}' is not validly tagged for `index<... in $pool_layout>`"
+                                ))
+                            }
+                        }
+                    }
+                }
+                for ep in pr.ensures_preds {
+                    // A narrowing ABI return need not equal the value in the body.
+                    let rv: Option<u32> = if value is .Some(v) && fits_integer(st.dbm, pr, v.idx, pr.ret_ty) {
+                        .Some(v.idx)
+                    } else { .None }
+                    if !prove_pred_dbm(st, pr, ep, rv) {
+                        diags.push(mallow.diag.Diag.at("E0349", span, "procedure '${pr.name}' return violates `ensures` contract"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A copy can change representation without an explicit cast (including
+// an inline return carried by a block argument). Check storage width here:
+// some targets retain the whole register while others truncate it.
+priv fn fits_integer(dbm: Dbm, pr: mallow.ir.IrProc, s: u32, dst: mallow.ir.IrType) -> bool {
+    let src = pr.vals[s.to_u64()].ty
+    if src.is_float() || dst.is_float() || mallow.ir.scalar_prim(dst).is_none() { return false }
+    let bits = dst.storage_bits()
+    let signed = mallow.ir.is_signed_scalar(dst)
+    if bits == 64 {
+        if signed == mallow.ir.is_signed_scalar(src) { return true }
+        if signed { return dbm.prove_le(s, ZERO_NODE, MAX_LEN_63) }
+        return dbm.prove_le(ZERO_NODE, s, 0)
+    }
+    if bits == 0 || bits > 32 { return false }
+    let mask = mallow.ir.scalar_mask(bits.to_u64()).to_i64()
+    let hi = if dst is .Prim(.Bool) { 1i64 } else if signed { mask >> 1 } else { mask }
+    let lo = if signed { -hi - 1 } else { 0i64 }
+    dbm.prove_le(ZERO_NODE, s, 0 - lo) && dbm.prove_le(s, ZERO_NODE, hi)
+}
+
+priv fn copy_tnum(st: BlockInv, pr: mallow.ir.IrProc, s: u32, dst: mallow.ir.IrType) -> Tnum {
+    let src = pr.vals[s.to_u64()].ty
+    let bits = mallow.ir.register_bits(dst, pr.target)
+    if mallow.ir.is_signed_scalar(src) && mallow.ir.register_bits(src, pr.target) < bits {
+        return Tnum.unknown()
+    }
+    (st.tnums.get_cloned(s) ?? Tnum.unknown()).trunc_bits(bits)
+}
+
+priv fn transfer_copy(mut st: BlockInv, pr: mallow.ir.IrProc, d: u32, s: u32) {
+    let dst = pr.vals[d.to_u64()].ty
+    if fits_integer(st.dbm, pr, s, dst) {
+        st.dbm.set_eq(d, s)
+        let tn = copy_tnum(st, pr, s, dst)
+        if tn != Tnum.unknown() { st.tnums.insert(d, tn) }
+    } else if !dst.is_float() && mallow.ir.scalar_prim(dst).is_some() {
+        // Native home moves need not clear high bits. Wasm and PTX use
+        // typed registers but still promote small storage types to 32 bits.
+        if pr.target is .Wasm32 | .Ptx {
+            apply_compute_type_bounds(mut st.dbm, mut st.tnums, d, dst, pr.target)
+        } else if !mallow.ir.is_signed_scalar(dst) {
+            st.dbm.add(ZERO_NODE, d, 0)
+        }
+    }
+}
+
+priv fn inline_min_max(idx: mallow.ir.ModuleIndex, callee: str, argc: u64) -> bool {
+    argc == 2 && !idx.proc_by_name.contains(callee)
+        && (callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64")
+}
+
+priv fn transfer_min_max(
+    mut st: BlockInv, pr: mallow.ir.IrProc, d: u32, callee: str, l: u32, r: u32,
+    span: mallow.diag.Span, check_mode: bool, mut diags: Vec<mallow.diag.Diag>
+) {
+    let ty = pr.vals[d.to_u64()].ty
+    if ty.is_float() { return }
+    let force_unsigned = callee == "min_u64" || callee == "max_u64"
+    let signed = mallow.ir.is_signed_scalar(pr.vals[l.to_u64()].ty) || mallow.ir.is_signed_scalar(pr.vals[r.to_u64()].ty)
+    // The _u64 intrinsics have unsigned order. Some backends select
+    // signed comparisons for signed inputs, so require agreement.
+    if force_unsigned && signed && !(st.dbm.prove_le(ZERO_NODE, l, 0) && st.dbm.prove_le(ZERO_NODE, r, 0)
+        && st.dbm.prove_le(l, ZERO_NODE, MAX_LEN_63) && st.dbm.prove_le(r, ZERO_NODE, MAX_LEN_63)) {
+        if check_mode {
+            diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove signed operands agree with unsigned '$callee' comparison"))
+        }
+        return
+    }
+    if !fits_integer(st.dbm, pr, l, ty) || !fits_integer(st.dbm, pr, r, ty) || !dbm_comparable(st, pr, l, r) {
+        return
+    }
+    apply_ir_type_bounds(mut st.dbm, mut st.tnums, d, ty)
+    if callee == "min" || callee == "min_u64" {
+        st.dbm.add(d, l, 0)
+        st.dbm.add(d, r, 0)
+        if st.dbm.prove_le(ZERO_NODE, l, 0) && st.dbm.prove_le(ZERO_NODE, r, 0) {
+            st.dbm.add(ZERO_NODE, d, 0)
+        }
+    } else {
+        st.dbm.add(l, d, 0)
+        st.dbm.add(r, d, 0)
+    }
+}
+
+priv fn apply_hardware_bounds(mut st: BlockInv, pr: mallow.ir.IrProc, d: u32, bits: u8) {
+    let ty = pr.vals[d.to_u64()].ty
+    if bits == 32 {
+        let signed32 = mallow.ir.is_signed_scalar(ty) && mallow.ir.register_bits(ty, pr.target) == 32
+        apply_prim_bounds(mut st.dbm, mut st.tnums, d, if signed32 { .I32 } else { .U32 })
+    } else if !mallow.ir.is_signed_scalar(ty) {
+        st.dbm.add(ZERO_NODE, d, 0)
+    }
+}
+
+// A nonzero high word cannot justify a scan or division of the low word.
+priv fn nonzero_at_width(st: BlockInv, v: u32, bits: u8) -> bool {
+    let tn = st.tnums.get_cloned(v) ?? Tnum.unknown()
+    if tn.trunc_bits(bits).value != 0 { return true }
+    if st.dbm.prove_le(ZERO_NODE, v, -1) {
+        return bits == 64 || st.dbm.prove_le(v, ZERO_NODE, 4_294_967_295)
+    }
+    st.dbm.prove_le(v, ZERO_NODE, -1) && (bits == 64 || st.dbm.prove_le(ZERO_NODE, v, 4_294_967_295))
+}
+
+priv fn operand_tnum(st: BlockInv, pr: mallow.ir.IrProc, v: u32, bits: u8) -> Tnum {
+    let ty = pr.vals[v.to_u64()].ty
+    let t = st.tnums.get_cloned(v) ?? Tnum.unknown()
+    if mallow.ir.is_signed_scalar(ty) {
+        return t.sign_extend(mallow.ir.register_bits(ty, pr.target), bits)
+    }
+    t.trunc_bits(bits)
+}
+
+priv fn step_binop(
+    mut st: BlockInv, pr: mallow.ir.IrProc, d: u32, bop: mallow.syntax.BinOp,
+    l: u32, r: u32, features: mallow.isa.X86Features, span: mallow.diag.Span,
+    check_mode: bool, mut diags: Vec<mallow.diag.Diag>
+) {
+    let ty = pr.vals[d.to_u64()].ty
+    let lty = pr.vals[l.to_u64()].ty
+    let rty = pr.vals[r.to_u64()].ty
+    let is_fp = ty.is_float() || lty.is_float() || rty.is_float()
+    if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) && is_fp
+        && !(ty is .Prim(.F32) && mallow.ir.f32_binary(lty, rty, bop)) {
+        diags.push(mallow.diag.Diag.at("E0302", span, "floating-point binary operation is not supported in x86_64 safe proc"))
+    }
+
+    st.caps.insert(d, RegCap.derived(st.caps.get_cloned(l) ?? .Int, st.caps.get_cloned(r) ?? .Int))
+    st.pool_tags.insert(d, PoolTag.combine_alu(st.pool_tags.get_cloned(l) ?? .Untagged, st.pool_tags.get_cloned(r) ?? .Untagged))
+    if st.non_uniform.contains(l) || st.non_uniform.contains(r) { let _ = st.non_uniform.insert(d) }
+
+    if is_fp {
+        return
+    }
+
+    if (bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) && ambiguous_comparison(lty, rty) {
+        if check_mode {
+            diags.push(mallow.diag.Diag.at("E0302", span, "mixed signed and unsigned comparison of ${lty.display()} and ${rty.display()} requires an explicit cast"))
+        }
+        return
+    }
+    let bits = mallow.ir.register_bits(ty, pr.target)
+    let is_u = !mallow.ir.is_signed_scalar(ty)
+    let max_ty: i64 = if bits == 32 {
+        if is_u { 4_294_967_295 } else { 2_147_483_647 }
+    } else {
+        MAX_LEN_63
+    }
+    let min_ty: i64 = if is_u {
+        0
+    } else if bits == 32 {
+        -2_147_483_648
+    } else {
+        MIN_BOUND_I64
+    }
+    let rconst = st.dbm.const_i64(r)
+    let lconst = st.dbm.const_i64(l)
+
+    if check_mode && (pr.target is .X86_64) && (bop is .Shl | .Shr) {
+        if mallow.isa.check_x86_var_shift(features, rconst.is_some(), pr.vals[r.to_u64()].name, span) is .Some(dg) {
+            diags.push(dg)
+        }
+    }
+    let signed_div = !is_u || mallow.ir.is_signed_scalar(lty) || mallow.ir.is_signed_scalar(rty)
+    if check_mode && (bop is .Div | .Rem) {
+        let same_width = mallow.ir.register_bits(rty, pr.target) == bits
+        if !nonzero_at_width(st, r, bits) && !(same_width && st.excluded_divisors.contains((r, 0))) {
+            diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove divisor is non-zero"))
+        }
+        if signed_div {
+            // Signed `INT_MIN / -1` traps with `#DE` (SIGFPE) on x86-64 and Wasm32 (P1-13)!
+            let limit: i64 = if bits == 32 { 2_147_483_647 } else { MAX_LEN_63 }
+            // A signed i64 already has this upper bound. The DBM omits it
+            // for unconstrained i64 inputs, even after a signed lower guard.
+            let r_fits = (bits == 64 && mallow.ir.is_signed_scalar(rty)) || st.dbm.prove_le(r, ZERO_NODE, limit)
+            let l_fits = (bits == 64 && mallow.ir.is_signed_scalar(lty)) || st.dbm.prove_le(l, ZERO_NODE, limit)
+            let r_pos = st.dbm.prove_le(ZERO_NODE, r, -1) && r_fits
+            let r_le_m2 = st.dbm.prove_le(r, ZERO_NODE, -2) && (bits == 64 || st.dbm.prove_le(ZERO_NODE, r, 2_147_483_648))
+            let l_safe = st.dbm.prove_le(ZERO_NODE, l, limit) && l_fits
+            if !r_pos && !r_le_m2 && !l_safe && !(same_width && st.excluded_divisors.contains((r, -1))) {
+                diags.push(mallow.diag.Diag.at(
+                    "E0341", span,
+                    "cannot prove signed division/remainder cannot overflow `INT_MIN / -1` (prove divisor > 0, divisor <= -2, or dividend > INT_MIN)"
+                ))
+            }
+        }
+    }
+
+    apply_compute_type_bounds(mut st.dbm, mut st.tnums, d, ty, pr.target)
+
+    let tl = operand_tnum(st, pr, l, bits)
+    let tr = operand_tnum(st, pr, r, bits)
+    let sign_bit_mask: u64 = 1u64 << (bits.to_u64() - 1)
+    match bop {
+        .Add => {
+            // A negative signed addend may wrap an unsigned sum. A narrower
+            // operand may also be extended differently across targets.
+            if is_u && mallow.ir.is_signed_scalar(rty) && !st.dbm.prove_le(ZERO_NODE, r, 0) { return }
+            st.tnums.insert(d, Tnum.add(tl, tr).trunc_bits(bits))
+            if rconst is .Some(k) {
+                if k >= 0 && (!is_u || st.dbm.prove_le(ZERO_NODE, l, 0 - k)) {
+                    if st.dbm.upper_i64(l) is .Some(hi) {
+                        if checked_add_i64(hi, k) is .Some(nhi) && nhi <= max_ty {
+                            st.dbm.add(d, l, k)
+                            st.dbm.add(l, d, 0 - k)
+                        }
+                    }
+                }
+            } else if lconst is .Some(k) {
+                if k >= 0 && (!is_u || st.dbm.prove_le(ZERO_NODE, r, 0 - k)) {
+                    if st.dbm.upper_i64(r) is .Some(hi) {
+                        if checked_add_i64(hi, k) is .Some(nhi) && nhi <= max_ty {
+                            st.dbm.add(d, r, k)
+                            st.dbm.add(r, d, 0 - k)
+                        }
+                    }
+                }
+            } else if st.dbm.lower_i64(l) is .Some(ll) {
+                if st.dbm.upper_i64(l) is .Some(lh) {
+                    if st.dbm.lower_i64(r) is .Some(rl) {
+                        if st.dbm.upper_i64(r) is .Some(rh) {
+                            if checked_add_i64(ll, rl) is .Some(nlo) && nlo >= min_ty {
+                                if checked_add_i64(lh, rh) is .Some(nhi) && nhi <= max_ty {
+                                    st.dbm.set_bounds(d, nlo, nhi)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Bounded-offset add: strictly guard against 32-bit wrap (`l <= U32_MAX - rh`) and 64-bit wrap (P0-9)!
+            if is_u && st.dbm.prove_le(ZERO_NODE, l, 0) && st.dbm.prove_le(ZERO_NODE, r, 0) {
+                if st.dbm.upper_i64(r) is .Some(rh) && rh >= 0 && rh <= 1_000_000_000 {
+                    let lim_l: i64 = if bits == 32 { 4_294_967_295 - rh } else { MAX_LEN_63 }
+                    if st.dbm.prove_le(l, ZERO_NODE, lim_l) {
+                        st.dbm.add(ZERO_NODE, d, 0)
+                        st.dbm.add(d, l, rh)
+                        if st.dbm.lower_i64(r) is .Some(rl) && rl >= 0 {
+                            st.dbm.add(l, d, 0 - rl)
+                        }
+                    }
+                }
+                if st.dbm.upper_i64(l) is .Some(lh) && lh >= 0 && lh <= 1_000_000_000 {
+                    let lim_r: i64 = if bits == 32 { 4_294_967_295 - lh } else { MAX_LEN_63 }
+                    if st.dbm.prove_le(r, ZERO_NODE, lim_r) {
+                        st.dbm.add(ZERO_NODE, d, 0)
+                        st.dbm.add(d, r, lh)
+                        if st.dbm.lower_i64(l) is .Some(ll) && ll >= 0 {
+                            st.dbm.add(r, d, 0 - ll)
+                        }
+                    }
+                }
+            }
+            // Non-overflowing row-stride transfer: if `sum = l + b` with `sum >= l` (no wrap)
+            // and `0 <= r <= b + diff` (with `diff <= 0`), then `0 <= (l + r) <= sum + diff`!
+            if is_u && st.dbm.prove_le(ZERO_NODE, l, 0) && st.dbm.prove_le(ZERO_NODE, r, 0) {
+                if ty is .Prim(.U64) {
+                    for sum in st.limits {
+                        let i = if sum.offset == l { r } else if sum.offset == r { l } else { continue }
+                        if st.dbm.dist(i, sum.limit) is .Some(diff) && diff <= 0 {
+                            // i + offset <= length + diff, so addition cannot wrap.
+                            st.dbm.add(d, sum.length, diff)
+                        }
+                    }
+                }
+                for oi in 0..pr.ops.len() {
+                    if pr.ops[oi] is .BinOp { dst: sum_v, op: .Add, lhs: sl, rhs: sr } {
+                        if sl.idx == l && st.dbm.prove_le(l, sum_v.idx, 0) {
+                            if st.dbm.dist(r, sr.idx) is .Some(diff) && diff <= 0 {
+                                st.dbm.add(ZERO_NODE, d, 0)
+                                st.dbm.add(d, sum_v.idx, diff)
+                            }
+                        } else if sr.idx == l && st.dbm.prove_le(l, sum_v.idx, 0) {
+                            if st.dbm.dist(r, sl.idx) is .Some(diff) && diff <= 0 {
+                                st.dbm.add(ZERO_NODE, d, 0)
+                                st.dbm.add(d, sum_v.idx, diff)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Sub => {
+            st.tnums.insert(d, Tnum.sub(tl, tr).trunc_bits(bits))
+            if ty is .Prim(.U64) && lty is .Prim(.U64) && rty is .Prim(.U64) && st.dbm.prove_le(r, l, 0) {
+                st.limits.push(LimitSum { limit: d, offset: r, length: l })
+            }
+            if rconst is .Some(k) {
+                if k >= 0 && (!is_u || st.dbm.prove_le(ZERO_NODE, l, 0 - k)) {
+                    if is_u || (st.dbm.lower_i64(l) is .Some(ll) && checked_add_i64(ll, 0 - k) is .Some(nlo) && nlo >= min_ty) {
+                        st.dbm.add(d, l, 0 - k)
+                        st.dbm.add(l, d, k)
+                    }
+                }
+            } else if is_u && st.dbm.prove_le(r, l, 0) {
+                st.dbm.add(ZERO_NODE, d, 0)
+                if st.dbm.lower_i64(r) is .Some(lo) && lo >= 0 { st.dbm.add(d, l, 0 - lo) }
+            }
+        }
+        .Mul => {
+            if lconst is .Some(a) {
+                if rconst is .Some(b) {
+                    if mallow.ir.eval_const_binop_u64(.Mul, a.to_u64(), b.to_u64(), bits.to_u64(), pr.target is .Ptx) is .Some(raw) {
+                        record_integer(mut st, d, raw, bits, !is_u)
+                    }
+                    return
+                }
+            }
+            if rconst is .Some(k) {
+                if k > 0 && is_pow2_i64(k) {
+                    st.tnums.insert(d, Tnum.shl_const(tl, log2_i64(k), bits))
+                }
+            } else if lconst is .Some(k) {
+                if k > 0 && is_pow2_i64(k) {
+                    st.tnums.insert(d, Tnum.shl_const(tr, log2_i64(k), bits))
+                }
+            } else {
+                // Preserve power-of-2 alignment factor across `row * cols`!
+                let align_bits: u64 = 0
+                if tl.is_aligned(16) || tr.is_aligned(16) { align_bits = 4 }
+                else if tl.is_aligned(8) || tr.is_aligned(8) { align_bits = 3 }
+                else if tl.is_aligned(4) || tr.is_aligned(4) { align_bits = 2 }
+                else if tl.is_aligned(2) || tr.is_aligned(2) { align_bits = 1 }
+                if align_bits > 0 {
+                    let cur_tn = st.tnums.get_cloned(d) ?? Tnum.unknown()
+                    let low_mask = (1u64 << align_bits) - 1
+                    st.tnums.insert(d, Tnum { value: cur_tn.value & (~low_mask), mask: cur_tn.mask & (~low_mask) }.trunc_bits(bits))
+                }
+            }
+        }
+        .BitAnd | .BitOr | .BitXor => {
+            let raw = if bop is .BitAnd { Tnum.bit_and(tl, tr) }
+                else if bop is .BitOr { Tnum.bit_or(tl, tr) }
+                else { Tnum.bit_xor(tl, tr) }
+            let tn = raw.trunc_bits(bits)
+            st.tnums.insert(d, tn)
+            let hi_u = tn.value | tn.mask
+            if (is_u || (hi_u & sign_bit_mask) == 0) && hi_u <= MAX_LEN_63.to_u64() {
+                st.dbm.set_bounds(d, tn.value.to_i64(), hi_u.to_i64())
+            }
+            if is_u && (bop is .BitAnd) {
+                if st.dbm.prove_le(ZERO_NODE, l, 0) { st.dbm.add(d, l, 0) }
+                if st.dbm.prove_le(ZERO_NODE, r, 0) { st.dbm.add(d, r, 0) }
+            }
+        }
+        .Shl => {
+            if rconst is .Some(k) && k >= 0 {
+                if (pr.target is .Ptx) && k >= bits.to_i64() {
+                    st.dbm.set_const(d, 0)
+                    st.tnums.insert(d, Tnum.const_val(0))
+                } else {
+                    // On x86_64/arm64/wasm32, shift count is masked `k & (bits - 1)` (P0-9 `c02_shl64`)!
+                    let shift = mallow.ir.mask_shift_count(k.to_u64(), bits.to_u64(), pr.target is .Ptx)
+                    let eff_k = shift.to_i64()
+                    let tn = Tnum.shl_const(tl, shift, bits)
+                    st.tnums.insert(d, tn)
+                    let hi_u = tn.value | tn.mask
+                    if (is_u || (hi_u & sign_bit_mask) == 0) && hi_u <= MAX_LEN_63.to_u64() {
+                        st.dbm.set_bounds(d, tn.value.to_i64(), hi_u.to_i64())
+                    }
+                    if is_u && eff_k >= 1 && eff_k <= 8 && eff_k < bits.to_i64() {
+                        if st.dbm.upper_i64(l) is .Some(lhi) && lhi >= 0 && lhi <= (max_ty >> eff_k) {
+                            let scaled = lhi << eff_k
+                            if scaled >= 0 && scaled <= max_ty {
+                                st.dbm.set_bounds(d, 0, scaled)
+                            }
+                        }
+                        // Sound shift-back identity: if `sv = orig >> eff_k` and `0 <= l < sv`,
+                        // then `(l << eff_k) + (1 << eff_k) <= orig`!
+                        if st.dbm.prove_le(ZERO_NODE, l, 0) {
+                            let stride = 1i64 << eff_k
+                            for oi in 0..pr.ops.len() {
+                                if pr.ops[oi] is .BinOp { dst: sv, op: .Shr, lhs: orig, rhs: rk } {
+                                    if st.dbm.const_i64(rk.idx) == .Some(eff_k) && st.dbm.prove_le(l, sv.idx, -1) {
+                                        st.dbm.add(ZERO_NODE, d, 0)
+                                        st.dbm.add(d, orig.idx, 0 - stride)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Shr => {
+            if rconst is .Some(k) && k >= 0 {
+                if (pr.target is .Ptx) && is_u && k >= bits.to_i64() {
+                    st.dbm.set_const(d, 0)
+                    st.tnums.insert(d, Tnum.const_val(0))
+                } else if is_u || st.dbm.prove_le(ZERO_NODE, l, 0) {
+                    let shift = mallow.ir.mask_shift_count(k.to_u64(), bits.to_u64(), pr.target is .Ptx)
+                    let eff_k = shift.to_i64()
+                    let tn = Tnum.shr_const(tl, shift, bits)
+                    st.tnums.insert(d, tn)
+                    let hi_u = tn.value | tn.mask
+                    if is_u && hi_u <= MAX_LEN_63.to_u64() {
+                        st.dbm.set_bounds(d, tn.value.to_i64(), hi_u.to_i64())
+                    }
+                    if is_u && st.dbm.prove_le(ZERO_NODE, l, 0) {
+                        st.dbm.add(d, l, 0)
+                        if st.dbm.upper_i64(l) is .Some(hi) && eff_k < 63 {
+                            st.dbm.add(d, ZERO_NODE, hi >> eff_k)
+                        }
+                    }
+                }
+            }
+        }
+        .Rem => {
+            if !signed_div && st.dbm.prove_le(ZERO_NODE, l, 0)
+                && (bits == 64 || st.dbm.prove_le(r, ZERO_NODE, 4_294_967_295)) {
+                if rconst is .Some(m) && m > 0 { st.dbm.set_bounds(d, 0, m - 1) }
+                else if st.dbm.prove_le(ZERO_NODE, r, -1) { st.dbm.add(d, r, -1) }
+            }
+        }
+        .Div => {
+            if !signed_div && st.dbm.prove_le(ZERO_NODE, l, 0)
+                && (bits == 64 || st.dbm.prove_le(r, ZERO_NODE, 4_294_967_295)) {
+                if rconst is .Some(k) && k > 0 {
+                    st.dbm.add(d, l, 0)
+                    if st.dbm.upper_i64(l) is .Some(hi) { st.dbm.add(d, ZERO_NODE, hi / k) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn step_cast(
+    mut st: BlockInv, pr: mallow.ir.IrProc, d: u32, s: u32, to_ty: mallow.ir.IrType,
+    span: mallow.diag.Span, check_mode: bool, mut diags: Vec<mallow.diag.Diag>
+) {
+    let sc = st.caps.get_cloned(s) ?? .Int
+    st.caps.insert(d, if sc.is_int() { .Int } else { .RawPtr })
+    st.pool_tags.insert(d, st.pool_tags.get_cloned(s) ?? .Untagged)
+    if st.non_uniform.contains(s) { let _ = st.non_uniform.insert(d) }
+    let from_ty = pr.vals[s.to_u64()].ty
+    if to_ty.is_float() || from_ty.is_float() {
+        if check_mode && (pr.target is .X86_64) && !(pr.kind is .Gpu) {
+            diags.push(mallow.diag.Diag.at("E0302", span, "floating-point cast is not supported in x86_64 safe proc"))
+        }
+        return
+    }
+    // Only explicit integer casts normalize storage bits. ABI parameters
+    // and arbitrary ALU results do not inherit these narrow bounds.
+    let .Some(pt) = mallow.ir.scalar_prim(to_ty) else { return }
+    apply_prim_bounds(mut st.dbm, mut st.tnums, d, pt)
+    let dst_bits = to_ty.storage_bits()
+    let dst_signed = mallow.ir.is_signed_scalar(to_ty)
+    let src_signed = mallow.ir.is_signed_scalar(from_ty)
+    if st.dbm.const_i64(s) is .Some(v) {
+        let raw = mallow.ir.eval_const_cast(v.to_u64(), .Prim(.U64), to_ty)
+        record_integer(mut st, d, raw, mallow.ir.register_bits(to_ty, pr.target), dst_signed)
+        return
+    }
+    let nonnegative = st.dbm.prove_le(ZERO_NODE, s, 0)
+    if !dst_signed && !(pt is .Bool) && (!src_signed || nonnegative) {
+        if st.tnums.get_cloned(s) is .Some(tn) {
+            st.tnums.insert(d, tn.trunc_bits(dst_bits))
+        }
+        if nonnegative { st.dbm.add(d, s, 0) }
+    }
+    // Preserve relations only for values representable without wrapping.
+    if dst_bits == 64 {
+        // Keep a direct interval edge as well as equality. Loop widening
+        // can drop the transitive path through the 32-bit source.
+        if !src_signed && from_ty.storage_bits() == 32 && st.dbm.prove_le(s, ZERO_NODE, 4_294_967_295) {
+            st.dbm.set_bounds(d, 0, 4_294_967_295)
+        }
+        if dst_signed == src_signed || (!dst_signed && nonnegative)
+            || (dst_signed && st.dbm.prove_le(s, ZERO_NODE, MAX_LEN_63)) {
+            st.dbm.set_eq(d, s)
+        }
+        return
+    }
+    let mask = mallow.ir.scalar_mask(dst_bits.to_u64()).to_i64()
+    let hi = if pt is .Bool { 1i64 } else if dst_signed { mask >> 1 } else { mask }
+    let lo = if dst_signed { -hi - 1 } else { 0i64 }
+    if st.dbm.prove_le(ZERO_NODE, s, 0 - lo) && st.dbm.prove_le(s, ZERO_NODE, hi) {
+        st.dbm.set_eq(d, s)
+    }
+}
+
+// The DBM represents mathematical integers. Tnums retain high-bit
+// constants (including u64 values beyond the DBM's signed range).
+priv fn known_word(st: BlockInv, v: u32, ty: mallow.ir.IrType, target: mallow.syntax.TargetArch) -> Option<u64> {
+    if st.tnums.get_cloned(v) is .Some(t) && t.mask == 0 {
+        let bits = mallow.ir.register_bits(ty, target).to_u64()
+        if mallow.ir.is_signed_scalar(ty) { return .Some(mallow.ir.sign_extend_word(t.value, bits).to_u64()) }
+        return .Some(t.value & mallow.ir.scalar_mask(bits))
+    }
+    if st.dbm.const_i64(v) is .Some(k) { return .Some(k.to_u64()) }
+    .None
+}
+
+// At 32 bits, a high u32 becomes negative in signed order. Native
+// comparisons can instead use zero-extended operands in 64-bit registers.
+priv fn ambiguous_comparison(lt: mallow.ir.IrType, rt: mallow.ir.IrType) -> bool {
+    mallow.ir.is_signed_scalar(lt) != mallow.ir.is_signed_scalar(rt)
+        && mallow.ir.compute_bits(lt) == 32 && mallow.ir.compute_bits(rt) == 32
+}
+
+// Comparisons use signed order if either operand is signed. In that
+// case a high unsigned operand can change sign at the operation width.
+priv fn dbm_comparable(st: BlockInv, pr: mallow.ir.IrProc, l: u32, r: u32) -> bool {
+    let lt = pr.vals[l.to_u64()].ty
+    let rt = pr.vals[r.to_u64()].ty
+    if lt.is_float() || rt.is_float() { return false }
+    let ls = mallow.ir.is_signed_scalar(lt)
+    let rs = mallow.ir.is_signed_scalar(rt)
+    if ls == rs { return true }
+    let bits = std.num.max(mallow.ir.compute_bits(lt), mallow.ir.compute_bits(rt))
+    let max = if bits == 64 { MAX_LEN_63 } else { 2_147_483_647i64 }
+    st.dbm.prove_le(if ls { r } else { l }, ZERO_NODE, max)
+}
+
+priv fn implied_condition(pr: mallow.ir.IrProc, st: BlockInv, defs: Map<u32, u64>, v: u32) -> Option<bool> {
+    if !(pr.vals[v.to_u64()].ty is .Prim(.Bool)) || st.dbm.is_bottom { return .None }
+    let dbm = st.dbm
+    if dbm.const_i64(v) is .Some(k) { return .Some(k != 0) }
+    if dbm.prove_le(ZERO_NODE, v, -1) { return .Some(true) }
+    let .Some(oi) = defs.get_cloned(unwrap_copy_node(st.dbm, pr, defs, v)) else { return .None }
+    if pr.ops[oi] is .UnOp { op: .Not, operand, .. } {
+        if implied_condition(pr, st, defs, operand.idx) is .Some(b) { return .Some(!b) }
+        return .None
+    }
+    let .BinOp { op, lhs, rhs, .. } = pr.ops[oi] else { return .None }
+    if op is .And | .Or {
+        let decisive = op is .Or
+        let a = implied_condition(pr, st, defs, lhs.idx)
+        let b = implied_condition(pr, st, defs, rhs.idx)
+        if a == .Some(decisive) || b == .Some(decisive) { return .Some(decisive) }
+        if a.is_some() && b.is_some() { return .Some(!decisive) }
+        return .None
+    }
+    if !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) { return .None }
+    if pr.vals[lhs.idx.to_u64()].ty.is_float() || pr.vals[rhs.idx.to_u64()].ty.is_float() { return .None }
+    let l = lhs.idx
+    let r = rhs.idx
+    let lty = pr.vals[l.to_u64()].ty
+    let rty = pr.vals[r.to_u64()].ty
+    if ambiguous_comparison(lty, rty) { return .None }
+    let signed = mallow.ir.is_signed_scalar(lty) || mallow.ir.is_signed_scalar(rty)
+    let bits = std.num.max(mallow.ir.compute_bits(lty), mallow.ir.compute_bits(rty))
+    if known_word(st, l, lty, pr.target) is .Some(x) && known_word(st, r, rty, pr.target) is .Some(y) {
+        let sign: mallow.ir.Signedness = if signed { .Signed } else { .Unsigned }
+        let result = mallow.ir.fold_integer(mallow.ir.const_op(op, signed), x, y, bits, sign, pr.target is .Ptx)
+        if result is .Some(word) { return .Some(word != 0) }
+        return .None
+    }
+    // A non-singleton unsigned Tnum can distinguish disjoint ranges
+    // even when the high bit prevents an integer DBM upper bound.
+    if !signed && st.tnums.get_cloned(l) is .Some(a) && st.tnums.get_cloned(r) is .Some(b) {
+        if (a.value | a.mask) < b.value { return .Some(op is .Lt | .Le | .Ne) }
+        if (b.value | b.mask) < a.value { return .Some(op is .Gt | .Ge | .Ne) }
+        if (op is .Eq | .Ne) && ((a.value ^ b.value) & ~(a.mask | b.mask)) != 0 {
+            return .Some(op is .Ne)
+        }
+    }
+    if !dbm_comparable(st, pr, l, r) { return .None }
+    let lt = dbm.prove_le(l, r, -1)
+    let gt = dbm.prove_le(r, l, -1)
+    if lt && gt { return .None }
+    if lt { return .Some(op is .Lt | .Le | .Ne) }
+    if gt { return .Some(op is .Gt | .Ge | .Ne) }
+    if dbm_prove_cmp(dbm, l, r, 0, op) { return .Some(true) }
+    if dbm_prove_cmp(dbm, l, r, 0, negate_cmp(op)) { return .Some(false) }
+    .None
+}
+
+priv fn refine_cond(mut st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u32, u64>, cv: u32, want_true: bool) {
+    if pr.vals[cv.to_u64()].ty is .Prim(.Bool) {
+        if want_true { st.dbm.add(ZERO_NODE, cv, -1) } else { st.dbm.set_const(cv, 0) }
+    }
+    let .Some(oi) = def_op.get_cloned(unwrap_copy_node(st.dbm, pr, def_op, cv)) else { return }
+    let op = pr.ops[oi]
+    if op is .UnOp { op: .Not, operand, .. } {
+        refine_cond(mut st, pr, def_op, operand.idx, !want_true)
+        return
+    }
+    let .BinOp { op: bop, lhs, rhs, .. } = op else { return }
+    if (bop is .And && want_true) || (bop is .Or && !want_true) {
+        refine_cond(mut st, pr, def_op, lhs.idx, want_true)
+        refine_cond(mut st, pr, def_op, rhs.idx, want_true)
+        return
+    }
+    // NEVER feed IEEE-754 floating-point comparisons (which can be NaN!) into the integer DBM (P1-4 `g11`)!
+    let lt = pr.vals[lhs.idx.to_u64()].ty
+    let rt = pr.vals[rhs.idx.to_u64()].ty
+    if ambiguous_comparison(lt, rt) || !dbm_comparable(st, pr, lhs.idx, rhs.idx) {
+        return
+    }
+    let eff = if want_true { bop } else { negate_cmp(bop) }
+    let l = lhs.idx
+    let r = rhs.idx
+    match eff {
+        .Lt | .Le | .Gt | .Ge => {
+            let reverse = eff is .Gt | .Ge
+            let a = if reverse { r } else { l }
+            let b = if reverse { l } else { r }
+            let step: i64 = if eff is .Lt | .Gt { 1 } else { 0 }
+            if step != 0 && st.tnums.get_cloned(l) is .Some(tl) && st.tnums.get_cloned(r) is .Some(tr) {
+                if tl.is_aligned(16) && tr.is_aligned(16) { step = 16 }
+                else if tl.is_aligned(8) && tr.is_aligned(8) { step = 8 }
+                else if tl.is_aligned(4) && tr.is_aligned(4) { step = 4 }
+                else if tl.is_aligned(2) && tr.is_aligned(2) { step = 2 }
+            }
+            st.dbm.add(a, b, 0 - step)
+            refine_compound_le(mut st, pr, def_op, a, b, 0 - step)
+        }
+        .Eq => {
+            st.dbm.set_eq(l, r)
+            // Equality of mathematical values need not mean identical register bits.
+            if mallow.ir.register_bits(lt, pr.target) == mallow.ir.register_bits(rt, pr.target)
+                && mallow.ir.is_signed_scalar(lt) == mallow.ir.is_signed_scalar(rt) {
+                if st.tnums.get_cloned(r) is .Some(tr) && tr.mask == 0 { st.tnums.insert(l, tr) }
+                if st.tnums.get_cloned(l) is .Some(tl) && tl.mask == 0 { st.tnums.insert(r, tl) }
+            }
+            // Refine `(x & mask) == 0` -> clear `mask` bits in `x`'s Tnum!
+            if st.dbm.const_i64(r) == .Some(0) {
+                if def_op.get_cloned(l) is .Some(loi) {
+                    if pr.ops[loi] is .BinOp { op: .BitAnd, lhs: bx, rhs: bm, .. } {
+                        if st.dbm.const_i64(bm.idx) is .Some(mk) && mk > 0 {
+                            let old_tn = st.tnums.get_cloned(bx.idx) ?? Tnum.unknown()
+                            let m = mk.to_u64()
+                            st.tnums.insert(bx.idx, Tnum { value: old_tn.value & (~m), mask: old_tn.mask & (~m) })
+                        }
+                    }
+                }
+            }
+        }
+        .Ne => {
+            if lt is .Prim(.I32 | .I64) && st.dbm.const_i64(r) is .Some(k) && (k == 0 || k == -1) {
+                let _ = st.excluded_divisors.insert((l, k))
+            }
+            if st.dbm.const_i64(r) == .Some(0) && st.dbm.prove_le(ZERO_NODE, l, 0) {
+                st.dbm.add(ZERO_NODE, l, -1)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn unwrap_copy_node(dbm: Dbm, pr: mallow.ir.IrProc, def_op: Map<u32, u64>, v: u32) -> u32 {
+    let cur = v
+    for _ in 0..8 {
+        if def_op.get_cloned(cur) is .Some(oi) {
+            if pr.ops[oi] is .Copy { src, .. } && dbm.prove_le(cur, src.idx, 0) && dbm.prove_le(src.idx, cur, 0) {
+                cur = src.idx
+                continue
+            }
+        }
+        break
+    }
+    cur
+}
+
+/// Refine compound `a + k <= r` and `len - a >= k` (`k <= len - a`) conditions directly into DBM.
+priv fn refine_compound_le(mut st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u32, u64>, l: u32, r: u32, slack: i64) {
+    let ul = unwrap_copy_node(st.dbm, pr, def_op, l)
+    let ur = unwrap_copy_node(st.dbm, pr, def_op, r)
+    // Pattern 1: `(a + k) - r <= slack` when wrap-free at the exact compute width of `a + k`!
+    if def_op.get_cloned(ul) is .Some(loi) {
+        if pr.ops[loi] is .BinOp { op: .Add, lhs: a, rhs: b, .. } {
+            if st.dbm.const_i64(b.idx) is .Some(k) {
+                let add_ty = pr.vals[ul.to_u64()].ty
+                let add_bits = mallow.ir.register_bits(add_ty, pr.target)
+                let add_u = !mallow.ir.is_signed_scalar(add_ty)
+                if add_u && k >= 0 && k <= 1_000_000_000 {
+                    let lim: i64 = if add_bits == 32 { 4_294_967_295 - k } else { MAX_LEN_63 }
+                    if st.dbm.prove_le(a.idx, ZERO_NODE, lim) {
+                        st.dbm.add(a.idx, ur, slack - k)
+                    }
+                }
+            }
+        }
+    }
+    // Pattern 2: `k <= (len - a)` (i.e. `l - r <= slack` where `l` is const `k` and `r = len - a`, `a <= len`)
+    if st.dbm.const_i64(ul) is .Some(k) {
+        if def_op.get_cloned(ur) is .Some(roi) {
+            if pr.ops[roi] is .BinOp { op: .Sub, lhs: len_v, rhs: a_v, .. } {
+                if k >= 0 && k <= 1_000_000_000 && st.dbm.prove_le(a_v.idx, len_v.idx, 0) {
+                    st.dbm.add(a_v.idx, len_v.idx, slack - k)
+                }
+            }
+        }
+    }
+}
+
+priv fn check_masked_mem(st: BlockInv, k: u8, lane: u32, base: u32, index: Option<mallow.ir.ValId>,
+    scale: u64, disp: i64, store: bool) -> bool {
+    let .Some(p) = st.mask_prefixes.get_cloned(k) else { return false }
+    if lane == 0 || p.1 < 64 / lane || disp != 0 { return false }
+    let .Some(cap) = st.caps.get_cloned(base) else { return false }
+    let .SlicePtr { len_vid, is_mut, elem_size, .. } = cap else { return false }
+    if (store && !is_mut) || elem_size.to_u64() != lane.to_u64() { return false }
+    if cap.obj_id() is .Some(obj) && st.in_flight.is_in_flight(obj) { return false }
+    let count = p.0
+    let need = std.num.min(st.dbm.upper_i64(count) ?? 255, 64 / lane.to_i64())
+    if index is .Some(i) {
+        if std.num.max(scale, 1) != lane.to_u64() || !st.dbm.prove_le(ZERO_NODE, i.idx, 0) { return false }
+        if st.dbm.prove_le(i.idx, len_vid, 0 - need) { return true }
+        for sum in st.limits {
+            if sum.offset == i.idx && st.dbm.prove_le(count, sum.limit, 0)
+                && st.dbm.prove_le(sum.length, len_vid, 0) { return true }
+        }
+        return false
+    }
+    st.dbm.prove_le(count, len_vid, 0) || st.dbm.prove_le(ZERO_NODE, len_vid, 0 - need)
+}
+
+priv fn check_simd_mem(
+    st: BlockInv,
+    idx: mallow.ir.ModuleIndex,
+    base: u32,
+    index: Option<mallow.ir.ValId>,
+    scale: u64,
+    disp: i64,
+    bytes: u32,
+    aligned: bool,
+    is_write: bool,
+    span: mallow.diag.Span,
+    mut elided_checks: u32,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if disp > 2_147_483_647 {
+        diags.push(mallow.diag.Diag.at("E0341", span, "SIMD displacement $disp exceeds signed disp32"))
+        return
+    }
+    if disp < 0 {
+        diags.push(mallow.diag.Diag.at("E0341", span, "SIMD memory access has negative displacement $disp"))
+        return
+    }
+    let eff_scale: u64 = if scale == 0 { 1 } else { scale }
+    let need = disp + bytes.to_i64()
+    let cap = st.caps.get_cloned(base) ?? .RawPtr
+    if cap.obj_id() is .Some(obj) {
+        if st.in_flight.is_in_flight(obj) {
+            diags.push(mallow.diag.Diag.at("E0346", span, "cannot access buffer while in-flight"))
+            return
+        }
+    }
+    // Aligned moves require alignment to the entire vector width.
+    if aligned {
+        let req_align = bytes.to_u64()
+        let base_align: u64 = match cap {
+            .GlobalPtr { gid, .. } => {
+                if gid.to_u64() < idx.globals.len() { idx.globals[gid.to_u64()].align.to_u64() } else { 1 }
+            }
+            .TypedPtr { layout, .. } => {
+                if idx.layout_by_name.get_cloned(layout) is .Some(li) { idx.layouts[li].align.to_u64() } else { 1 }
+            }
+            .SlicePtr { elem_align, .. } => elem_align.to_u64()
+            _ => 1
+        }
+        let disp_ok = (disp.to_u64() % req_align) == 0
+        let idx_ok = if index is .Some(ix) {
+            let idx_need: u64 = if eff_scale >= req_align {
+                1
+            } else if (req_align % eff_scale) == 0 {
+                req_align / eff_scale
+            } else {
+                req_align
+            }
+            (st.tnums.get_cloned(ix.idx) ?? Tnum.unknown()).is_aligned(idx_need)
+        } else {
+            true
+        }
+        if base_align < req_align || !disp_ok || !idx_ok {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0344",
+                span,
+                "aligned ${bytes}-byte SIMD memory op (`vmovdqa`/`vmovaps`) requires ${req_align}-byte aligned base (got ${base_align}B), displacement, and index",
+                "use unaligned `vmovdqu`/`vmovups` for slices/unaligned pointers, or `rodata ... align($req_align)`"
+            ))
+        }
+    }
+    match cap {
+        .SlicePtr { is_mut, len_vid, elem_size, .. } => {
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "SIMD store to immutable `slice`"))
+                return
+            }
+            let es: i64 = if elem_size == 0 { 1 } else { elem_size.to_i64() }
+            if index.is_some() && eff_scale != es.to_u64() {
+                diags.push(mallow.diag.Diag.at("E0341", span, "SIMD indexed slice access scale $eff_scale does not match element size $es"))
+                return
+            }
+            let needed_elems = (need + es - 1) / es
+            let ok = if index is .Some(ix) {
+                st.dbm.prove_le(ZERO_NODE, ix.idx, 0) && st.dbm.prove_le(ix.idx, len_vid, 0 - needed_elems)
+            } else {
+                st.dbm.prove_le(ZERO_NODE, len_vid, 0 - needed_elems)
+            }
+            if ok {
+                elided_checks += 1
+            } else {
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove ${bytes}-byte SIMD slice access is within bounds"))
+            }
+        }
+        .GlobalPtr { size, is_mut, .. } => {
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "SIMD store to read-only `rodata` global"))
+                return
+            }
+            if index.is_some() && eff_scale != 1 {
+                diags.push(mallow.diag.Diag.at("E0341", span, "SIMD global access requires byte scale 1"))
+                return
+            }
+            let ok = if index is .Some(ix) {
+                st.dbm.prove_le(ZERO_NODE, ix.idx, 0) && st.dbm.prove_le(ix.idx, ZERO_NODE, size.to_i64() - need)
+            } else {
+                need <= size.to_i64()
+            }
+            if ok {
+                elided_checks += 1
+            } else {
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove ${bytes}-byte SIMD global access is within ${size}B"))
+            }
+        }
+        .TypedPtr { min_bytes, is_mut, .. } => {
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "SIMD store to immutable typed pointer"))
+                return
+            }
+            if index.is_some() && eff_scale != 1 {
+                diags.push(mallow.diag.Diag.at("E0341", span, "SIMD typed pointer access requires byte scale 1"))
+                return
+            }
+            let ok = if index is .Some(ix) {
+                st.dbm.prove_le(ZERO_NODE, ix.idx, 0) && st.dbm.prove_le(ix.idx, ZERO_NODE, min_bytes.to_i64() - need)
+            } else {
+                need <= min_bytes.to_i64()
+            }
+            if ok {
+                elided_checks += 1
+            } else {
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove ${bytes}-byte SIMD pointer access is within ${min_bytes}B"))
+            }
+        }
+        _ => {
+            diags.push(mallow.diag.Diag.at("E0341", span, "SIMD memory access requires valid slice, global, or typed pointer"))
+        }
+    }
+}
+
+priv fn check_slice_access(
+    st: BlockInv, base: u32, index: u32, count: u32, is_write: bool, span: mallow.diag.Span,
+    mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    match st.caps.get_cloned(base) ?? .RawPtr {
+        .SlicePtr { obj, is_mut, len_vid, .. } | .VramPtr { obj, is_mut, len_vid, .. } => {
+            if st.in_flight.is_in_flight(obj) {
+                diags.push(mallow.diag.Diag.at("E0346", span, "cannot access buffer while in-flight"))
+            }
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only slice/buffer"))
+            }
+            if st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, len_vid, 0 - count.to_i64()) {
+                elided += 1
+            } else {
+                let bound = if count == 1 { "idx < len" } else { "idx + $count <= len" }
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove slice index is within bounds `0 <= $bound`"))
+            }
+        }
+        _ => diags.push(mallow.diag.Diag.at("E0341", span, "slice access requires valid slice/buffer capability"))
+    }
+}
+
+priv fn check_pool_access(
+    st: BlockInv, pool: u32, index: u32, layout_name: str, is_write: bool,
+    span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    if !PoolTag.allows_pool(st.pool_tags.get_cloned(index) ?? .Untagged, layout_name) {
+        diags.push(mallow.diag.Diag.at("E0359", span, "pool index is not validly tagged for `pool<$layout_name>`"))
+    }
+    match st.caps.get_cloned(pool) ?? .RawPtr {
+        .PoolPtr { obj, layout, is_mut, len_vid, .. } => {
+            if layout != layout_name {
+                diags.push(mallow.diag.Diag.at("E0359", span, "pool layout mismatch: expected '$layout_name', got '$layout'"))
+            }
+            if st.in_flight.is_in_flight(obj) {
+                diags.push(mallow.diag.Diag.at("E0346", span, "cannot access pool while in-flight"))
+            }
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only `pool<$layout_name>`"))
+            }
+            if st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, len_vid, -1) {
+                elided += 1
+            } else {
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove pool index is within bounds `0 <= idx < pool.len`"))
+            }
+        }
+        _ => diags.push(mallow.diag.Diag.at("E0341", span, "pool access requires valid `pool<$layout_name>` capability"))
+    }
+}
+
+priv fn check_typed_ptr(
+    st: BlockInv, idx: mallow.ir.ModuleIndex, base: u32, layout_name: str, field: str,
+    offset: u32, is_write: bool, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>
+) {
+    let fsz: u32 = lookup_field_size_check(idx, layout_name, field)
+    match st.caps.get_cloned(base) ?? .RawPtr {
+        .TypedPtr { obj, layout, min_bytes, is_mut } => {
+            if layout != layout_name || offset >= min_bytes || offset + fsz > min_bytes {
+                diags.push(mallow.diag.Diag.at("E0341", span, "layout field access out of bounds on '$layout_name.$field'"))
+            }
+            if st.in_flight.is_in_flight(obj) {
+                diags.push(mallow.diag.Diag.at("E0346", span, "cannot access typed pointer while in-flight"))
+            }
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only `ptr<$layout_name>`"))
+            }
+        }
+        _ => diags.push(mallow.diag.Diag.at("E0341", span, "layout field access requires valid `ptr<$layout_name>` capability"))
+    }
+}
+
+priv fn lookup_field_size_check(idx: mallow.ir.ModuleIndex, layout_name: str, field: str) -> u32 {
+    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
+        for f in idx.layouts[li].fields {
+            if f.name == field {
+                return if f.size == 0 { 1 } else { f.size }
+            }
+        }
+    }
+    1
+}
+
+priv fn check_field_store_pool_tag(
+    st: BlockInv,
+    idx: mallow.ir.ModuleIndex,
+    layout_name: str,
+    field: str,
+    val_vid: u32,
+    span: mallow.diag.Span,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
+        for f in idx.layouts[li].fields {
+            if f.name == field {
+                if f.ty is .Index { pool_layout, .. } && !pool_layout.is_empty() {
+                    let vtag = st.pool_tags.get_cloned(val_vid) ?? .Untagged
+                    if !PoolTag.allows_pool(vtag, pool_layout) {
+                        diags.push(mallow.diag.Diag.with_help(
+                            "E0359",
+                            span,
+                            "pool tag mismatch storing into field '${layout_name}.${field}' (expected `index<... in $pool_layout>`)",
+                            "use explicit `index<$pool_layout>(expr)` if cross-pool conversion is intentional"
+                        ))
+                    }
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Strict per-argument type, capability, mutability, and `PoolTag` validation on `Call` and `GpuSubmit` (P0-13, P1-8).
+priv fn check_call_args(
+    st: BlockInv,
+    pr: mallow.ir.IrProc,
+    sig: mallow.ir.FrozenProcSig,
+    args: Vec<mallow.ir.ValId>,
+    is_gpu_dispatch: bool,
+    span: mallow.diag.Span,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if args.len() != sig.params.len() {
+        diags.push(mallow.diag.Diag.at(
+            "E0302",
+            span,
+            "call to '${sig.name}' expects ${sig.params.len()} argument(s), got ${args.len()}"
+        ))
+        return
+    }
+    for k in 0..args.len() {
+        let param = sig.params[k]
+        let av = args[k].idx
+        let arg_ty = pr.vals[av.to_u64()].ty
+        let arg_cap = st.caps.get_cloned(av) ?? .RawPtr
+        let arg_tag = st.pool_tags.get_cloned(av) ?? .Untagged
+        let arg_num = k + 1
+        match param.ty {
+            .Slice { elem_label: pe, is_mut: pm, .. } => {
+                if arg_cap is .SlicePtr { is_mut: am, .. } {
+                    if pm && !am {
+                        diags.push(mallow.diag.Diag.at("E0342", span, "argument $arg_num of '${sig.name}' requires `mut slice<$pe>`"))
+                    }
+                    if arg_ty is .Slice { elem_label: ae, .. } {
+                        if ae != pe {
+                            diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects `slice<$pe>`, got `slice<$ae>`"))
+                        }
+                    }
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects '${param.ty.display()}', got '${arg_ty.display()}'"))
+                }
+            }
+            .Pool { layout_name: pl, is_mut: pm } => {
+                if arg_cap is .PoolPtr { layout: al, is_mut: am, .. } {
+                    if al != pl {
+                        diags.push(mallow.diag.Diag.at("E0359", span, "argument $arg_num of '${sig.name}' expects `pool<$pl>`, got `pool<$al>`"))
+                    }
+                    if pm && !am {
+                        diags.push(mallow.diag.Diag.at("E0342", span, "argument $arg_num of '${sig.name}' requires `mut pool<$pl>`"))
+                    }
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects '${param.ty.display()}', got '${arg_ty.display()}'"))
+                }
+            }
+            .Vram { elem_label: pe, is_mut: pm, .. } | .Buffer { elem_label: pe, is_mut: pm, .. } => {
+                if arg_cap is .VramPtr { is_mut: am, .. } {
+                    if pm && !am {
+                        diags.push(mallow.diag.Diag.at("E0342", span, "argument $arg_num of '${sig.name}' requires mutable `${param.ty.display()}`"))
+                    }
+                    let ae = match arg_ty {
+                        .Vram { elem_label, .. } | .Buffer { elem_label, .. } => elem_label
+                        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_)
+                        | .Slice { .. } | .Pool { .. } | .Ptr { .. } | .Array { .. } => ""
+                    }
+                    if !ae.is_empty() && ae != pe {
+                        diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects element '$pe', got '$ae'"))
+                    }
+                } else if is_gpu_dispatch && (arg_cap is .SlicePtr { is_mut: am, .. }) {
+                    if pm && !am {
+                        diags.push(mallow.diag.Diag.at("E0342", span, "GPU dispatch argument $arg_num of '${sig.name}' requires mutable slice"))
+                    }
+                    if arg_ty is .Slice { elem_label: ae, .. } && ae != pe {
+                        diags.push(mallow.diag.Diag.at("E0302", span, "GPU dispatch argument $arg_num of '${sig.name}' expects element '$pe', got '$ae'"))
+                    }
+                } else {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects '${param.ty.display()}', got '${arg_ty.display()}'"))
+                }
+            }
+            .Ptr { target_name: pt, is_mut: pm, is_bare } => {
+                if !is_bare {
+                    if arg_cap is .TypedPtr { layout: al, is_mut: am, .. } {
+                        if al != pt {
+                            diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects `ptr<$pt>`, got `ptr<$al>`"))
+                        }
+                        if pm && !am {
+                            diags.push(mallow.diag.Diag.at("E0342", span, "argument $arg_num of '${sig.name}' requires `mut ptr<$pt>`"))
+                        }
+                    } else {
+                        diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects '${param.ty.display()}', got '${arg_ty.display()}'"))
+                    }
+                }
+            }
+            .Index { pool_layout: pl, .. } => {
+                if !arg_cap.is_int() {
+                    diags.push(mallow.diag.Diag.at("E0358", span, "cannot pass pointer/handle as scalar argument $arg_num of '${sig.name}'"))
+                } else if !pl.is_empty() && !PoolTag.allows_pool(arg_tag, pl) {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0359",
+                        span,
+                        "pool tag mismatch in argument $arg_num of '${sig.name}': expected `index<... in $pl>`",
+                        "use explicit `index<$pl>(expr)` if cross-pool conversion is intentional"
+                    ))
+                }
+            }
+            .Prim(_) | .Enum { .. } => {
+                if !arg_cap.is_int() {
+                    diags.push(mallow.diag.Diag.at("E0358", span, "cannot pass pointer/handle '${arg_ty.display()}' as scalar argument $arg_num of '${sig.name}'"))
+                } else if param.ty.is_float() != arg_ty.is_float() {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "argument $arg_num of '${sig.name}' expects '${param.ty.display()}', got '${arg_ty.display()}'"))
+                }
+            }
+            .Layout(_) | .Array { .. } => {}
+        }
+    }
+}
+
+/// Strict safe inline-asm rules outside `<Unsafe>` (P0-7 `e01..e03,c12` & P1-2 `g08,g18`):
+/// - Reject ANY raw `[...]` memory operand (typed SIMD memory ops already lowered to `SimdLoad`/`SimdStore`!)
+/// - Reject raw x86 `div`/`idiv` (unverified `#DE` trap & implicit `rax`/`rdx` clobber)
+/// - Reject writing callee-saved registers (`rbx`/`rbp`/`r12..r15`/`rsp`, `x19..x30`/`sp`) or ANY raw physical GPR!
+priv fn check_safe_raw_asm_strict(
+    target: mallow.syntax.TargetArch,
+    mnem: str,
+    operands: Vec<str>,
+    span: mallow.diag.Span,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    for op_s in operands {
+        if op_s.contains("[") || op_s.contains("]") {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0302",
+                span,
+                "raw memory operand '$op_s' in safe inline asm '$mnem' is forbidden outside `<Unsafe>`",
+                "use verified slice/pool/layout/buffer indexing or typed SIMD vector ops (`vmovdqu`/`vmovdqa`)"
+            ))
+            break
+        }
+    }
+    if target is .X86_64 {
+        if mnem == "div" || mnem == "idiv" || mnem == "mul" || mnem == "cdq" || mnem == "cqo" {
+            diags.push(mallow.diag.Diag.at(
+                "E0302",
+                span,
+                "raw x86 '$mnem' is forbidden in safe proc outside `<Unsafe>` (untracked `rax`/`rdx` clobber / `#DE` hazard)"
+            ))
+            return
+        }
+        let writes_op0 = mnem != "cmp" && mnem != "test" && mnem != "vptest" && mnem != "nop"
+            && mnem != "lfence" && mnem != "sfence" && mnem != "mfence" && mnem != "vzeroupper"
+        if writes_op0 && !operands.is_empty() {
+            let op0 = operands[0].trim()
+            if mallow.isa.parse_gpr(op0) is .Some(ri) {
+                if ri.family.is_callee_saved() || (ri.family is .Rsp) {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0355",
+                        span,
+                        "safe inline asm '$mnem' cannot write callee-saved or stack register '$op0' outside `<Unsafe>`"
+                    ))
+                } else {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0302",
+                        span,
+                        "raw physical GPR write to '$op0' in safe inline asm '$mnem' is forbidden outside `<Unsafe>`"
+                    ))
+                }
+            }
+        }
+        if mnem == "xchg" && operands.len() >= 2 {
+            let op1 = operands[1].trim()
+            if mallow.isa.parse_gpr(op1) is .Some(ri) {
+                if ri.family.is_callee_saved() || (ri.family is .Rsp) {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0355",
+                        span,
+                        "safe inline asm 'xchg' cannot write callee-saved or stack register '$op1' outside `<Unsafe>`"
+                    ))
+                } else {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0302",
+                        span,
+                        "raw physical GPR write to '$op1' in safe inline asm 'xchg' is forbidden outside `<Unsafe>`"
+                    ))
+                }
+            }
+        }
+    } else if target is .Arm64 {
+        let writes_op0 = mnem != "cmp" && mnem != "cmn" && mnem != "tst"
+            && mnem != "cbz" && mnem != "cbnz" && mnem != "tbz" && mnem != "tbnz"
+            && !mnem.starts_with("b.") && mnem != "nop" && mnem != "dmb" && mnem != "dsb" && mnem != "isb" && mnem != "yield"
+            && mnem != "str" && mnem != "strb" && mnem != "strh" && mnem != "stp"
+        if writes_op0 && !operands.is_empty() {
+            let op0 = operands[0].trim()
+            if mallow.isa.parse_arm64_gpr(op0) is .Some(ri) {
+                if ri.family.is_callee_saved() || (ri.family is .Sp) {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0355",
+                        span,
+                        "safe arm64 inline asm '$mnem' cannot write callee-saved or stack register '$op0' outside `<Unsafe>`"
+                    ))
+                } else {
+                    diags.push(mallow.diag.Diag.at(
+                        "E0302",
+                        span,
+                        "raw physical GPR write to '$op0' in safe arm64 inline asm '$mnem' is forbidden outside `<Unsafe>`"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+priv fn check_layout_arr(
+    st: BlockInv, idx: mallow.ir.ModuleIndex, base: u32, layout_name: str, field: str,
+    index: u32, is_write: bool, span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    match st.caps.get_cloned(base) ?? .RawPtr {
+        .TypedPtr { obj, layout, is_mut, .. } => {
+            if layout != layout_name {
+                diags.push(mallow.diag.Diag.at("E0341", span, "layout mismatch on array access '$layout_name.$field'"))
+            }
+            if st.in_flight.is_in_flight(obj) {
+                diags.push(mallow.diag.Diag.at("E0346", span, "cannot access pointer while in-flight"))
+            }
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only `ptr<$layout_name>` array field"))
+            }
+            let cnt = lookup_layout_arr_count(idx, layout_name, field)
+            if cnt > 0 && st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, ZERO_NODE, cnt - 1) {
+                elided += 1
+            } else {
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove layout array index is within [0, $cnt)"))
+            }
+        }
+        _ => diags.push(mallow.diag.Diag.at("E0341", span, "layout array access requires valid `ptr<$layout_name>`"))
+    }
+}
+
+priv fn check_slot_arr(
+    st: BlockInv, pr: mallow.ir.IrProc, slot_id: u32, index: u32,
+    span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    let cnt: i64 = if pr.slots[slot_id.to_u64()].ty is .Array { count, .. } { count.to_i64() } else { 0 }
+    if cnt > 0 && st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, ZERO_NODE, cnt - 1) {
+        elided += 1
+    } else {
+        diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove slot array index is within [0, $cnt)"))
+    }
+}
+
+priv fn check_vec4(
+    st: BlockInv, buf: u32, index: u32, is_write: bool, span: mallow.diag.Span,
+    mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    match st.caps.get_cloned(buf) ?? .RawPtr {
+        .VramPtr { obj, elem_size, is_mut, len_vid } | .SlicePtr { obj, elem_size, is_mut, len_vid, .. } => {
+            if st.in_flight.is_in_flight(obj) {
+                diags.push(mallow.diag.Diag.at("E0346", span, "cannot access buffer while in-flight"))
+            }
+            if is_write && !is_mut {
+                diags.push(mallow.diag.Diag.at("E0342", span, "cannot vector-store to read-only buffer"))
+            }
+            let esz: u64 = if elem_size == 0 { 4 } else { elem_size.to_u64() }
+            let idx_align: u64 = if esz >= 16 { 1 } else { 16 / esz }
+            let tn = st.tnums.get_cloned(index) ?? Tnum.unknown()
+            if !tn.is_aligned(idx_align) {
+                diags.push(mallow.diag.Diag.at("E0344", span, "16-byte vector load/store requires index aligned to $idx_align elements"))
+            }
+            if st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, len_vid, 0 - idx_align.to_i64()) {
+                elided += 1
+            } else {
+                diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove 16-byte vector access `idx + $idx_align <= len`"))
+            }
+        }
+        _ => diags.push(mallow.diag.Diag.at("E0341", span, "vector access requires valid vram/slice capability"))
+    }
+}
+
+priv fn check_arg_aliasing(st: BlockInv, args: Vec<mallow.ir.ValId>, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    for i in 0..args.len() {
+        let ci = st.caps.get_cloned(args[i].idx) ?? .Int
+        if ci.obj_id() is .Some(oi) {
+            for j in (i + 1)..args.len() {
+                let cj = st.caps.get_cloned(args[j].idx) ?? .Int
+                if cj.obj_id() is .Some(oj) && oi == oj && (ci.is_mutable() || cj.is_mutable()) {
+                    diags.push(mallow.diag.Diag.at("E0348", span, "aliased mutable buffer/slice arguments are forbidden"))
+                }
+            }
+        }
+    }
+}
+
+priv fn check_gpr_to_vec_cap(st: BlockInv, pr: mallow.ir.IrProc, src_reg: str, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    if mallow.isa.parse_gpr(src_reg) is .Some(ri) {
+        for p in pr.abi_params {
+            if p.loc is .Reg(ridx) {
+                if mallow.isa.sysv_arg_reg(ridx) == .Some(ri.family) {
+                    let c = st.caps.get_cloned(p.val.idx) ?? .RawPtr
+                    if !c.is_int() {
+                        diags.push(mallow.diag.Diag.at("E0358", span, "cannot move pointer register '$src_reg' into vector register"))
+                        return
+                    }
+                }
+            }
+        }
+    }
+    for vm in pr.vals {
+        if vm.name == src_reg {
+            let c = st.caps.get_cloned(vm.id.idx) ?? .Int
+            if !c.is_int() {
+                diags.push(mallow.diag.Diag.at("E0358", span, "cannot move pointer value '$src_reg' into vector register"))
+                return
+            }
+        }
+    }
+}
+
+priv fn check_arm64_src_cap(
+    st: BlockInv,
+    pr: mallow.ir.IrProc,
+    src_reg: str,
+    span: mallow.diag.Span,
+    ctx: str,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if mallow.isa.parse_arm64_gpr(src_reg) is .Some(ri) {
+        for p in pr.abi_params {
+            if p.loc is .Reg(ridx) {
+                if mallow.isa.aapcs64_arg_reg(ridx) == .Some(ri.family) {
+                    let c = st.caps.get_cloned(p.val.idx) ?? .RawPtr
+                    if !c.is_int() {
+                        diags.push(mallow.diag.Diag.with_help(
+                            "E0358",
+                            span,
+                            "cannot escape pointer register '$src_reg' via $ctx",
+                            "Mallow forbids storing pointers in memory or moving them into NEON registers"
+                        ))
+                        return
+                    }
+                }
+            }
+        }
+    }
+    for vm in pr.vals {
+        if vm.name == src_reg {
+            let c = st.caps.get_cloned(vm.id.idx) ?? .Int
+            if !c.is_int() {
+                diags.push(mallow.diag.Diag.at("E0358", span, "cannot escape pointer value '$src_reg' via $ctx"))
+                return
+            }
+        }
+    }
+}
+
+priv fn check_ptx_store_cap(
+    st: BlockInv,
+    pr: mallow.ir.IrProc,
+    src_s: str,
+    span: mallow.diag.Span,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if src_s.ends_with(".ptr") || src_s.ends_with("_ptr") {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0358",
+            span,
+            "cannot store GPU buffer pointer '$src_s' into memory",
+            "Mallow forbids storing buffer `.ptr` addresses into global or shared memory"
+        ))
+        return
+    }
+    for vm in pr.vals {
+        if vm.name == src_s || "%${vm.name}" == src_s {
+            let c = st.caps.get_cloned(vm.id.idx) ?? .Int
+            if !c.is_int() {
+                diags.push(mallow.diag.Diag.at("E0358", span, "cannot store GPU buffer pointer '$src_s' into memory"))
+                return
+            }
+        }
+    }
+}
+
+priv fn init_loaded_val(mut st: BlockInv, pr: mallow.ir.IrProc, d: u32) {
+    let ty = pr.vals[d.to_u64()].ty
+    st.caps.insert(d, .Int)
+    if ty is .Index { pool_layout, .. } {
+        st.pool_tags.insert(d, .Pool(pool_layout.clone()))
+    } else {
+        st.pool_tags.insert(d, .Untagged)
+    }
+    apply_load_bounds(mut st, d, ty)
+}
+
+// Raw bool storage can contain any byte. Only explicit normalization
+// (e.g. a cast or a mask) establishes the narrower boolean range.
+priv fn apply_load_bounds(mut st: BlockInv, d: u32, ty: mallow.ir.IrType) {
+    if ty is .Prim(.Bool) {
+        apply_prim_bounds(mut st.dbm, mut st.tnums, d, .U8)
+    } else {
+        apply_ir_type_bounds(mut st.dbm, mut st.tnums, d, ty)
+    }
+}
+
+/// ABI parameter entry bounds: NEVER assume narrow 8/16-bit (`u8`/`i8`/`u16`/`i16`/`bool`)
+/// register parameters have zero-extended/sign-extended upper bits under SysV64/AAPCS64 C ABI!
+priv fn apply_param_prim_bounds(mut dbm: Dbm, mut tnums: Map<u32, Tnum>, v: u32, pt: mallow.syntax.PrimType) {
+    if pt is .U32 | .U64 | .I32 { apply_prim_bounds(mut dbm, mut tnums, v, pt) }
+}
+
+/// Canonical 32/64-bit register bounds for ALU/compute results (never narrow 8/16-bit!).
+priv fn apply_compute_type_bounds(
+    mut dbm: Dbm,
+    mut tnums: Map<u32, Tnum>,
+    v: u32,
+    ty: mallow.ir.IrType,
+    target: mallow.syntax.TargetArch
+) {
+    if ty.is_float() {
+        return
+    }
+    if mallow.ir.register_bits(ty, target) == 32 {
+        apply_prim_bounds(mut dbm, mut tnums, v, if mallow.ir.is_signed_scalar(ty) { .I32 } else { .U32 })
+    } else if !mallow.ir.is_signed_scalar(ty) {
+        dbm.add(ZERO_NODE, v, 0)
+    }
+}
+
+priv fn record_integer(mut st: BlockInv, d: u32, raw: u64, bits: u8, signed: bool) {
+    let tn = Tnum.const_val(raw).trunc_bits(bits)
+    st.tnums.insert(d, tn)
+    if signed {
+        let n = mallow.ir.sign_extend_word(tn.value, bits.to_u64())
+        if n >= MIN_BOUND_I64 { st.dbm.set_const(d, n) }
+    } else if tn.value <= MAX_LEN_63.to_u64() {
+        st.dbm.set_const(d, tn.value.to_i64())
+    } else {
+        st.dbm.add(ZERO_NODE, d, 0)
+    }
+}
+
+priv fn apply_prim_bounds(mut dbm: Dbm, mut tnums: Map<u32, Tnum>, v: u32, pt: mallow.syntax.PrimType) {
+    match pt {
+        .U8 => { dbm.set_bounds(v, 0, 255); tnums.insert(v, Tnum.u8_any()) }
+        .U16 => { dbm.set_bounds(v, 0, 65_535); tnums.insert(v, Tnum.u16_any()) }
+        .U32 => { dbm.set_bounds(v, 0, 4_294_967_295); tnums.insert(v, Tnum.u32_any()) }
+        .U64 => { dbm.add(ZERO_NODE, v, 0) }
+        .I8 => { dbm.set_bounds(v, -128, 127) }
+        .I16 => { dbm.set_bounds(v, -32_768, 32_767) }
+        .I32 => { dbm.set_bounds(v, -2_147_483_648, 2_147_483_647) }
+        .Bool => { dbm.set_bounds(v, 0, 1); tnums.insert(v, Tnum { value: 0, mask: 1 }) }
+        _ => {}
+    }
+}
+
+priv fn apply_ir_type_bounds(mut dbm: Dbm, mut tnums: Map<u32, Tnum>, v: u32, ty: mallow.ir.IrType) {
+    if mallow.ir.scalar_prim(ty) is .Some(pt) { apply_prim_bounds(mut dbm, mut tnums, v, pt) }
+}
+
+// PredAtom.Const stores raw bits in an i64. Interpret them using the
+// *formal* type of the other operand, even after call/return substitution.
+@derive(Copy)
+priv struct PredTerm {
+    node: u32
+    raw: u64 = 0
+    signed: bool = false
+}
+
+priv fn resolve_pred_atom(pr: mallow.ir.IrProc, caps: Map<u32, RegCap>, atom: mallow.ir.PredAtom, ret_val: Option<u32>) -> Option<PredTerm> {
+    match atom {
+        .Const(k) => .Some(PredTerm { node: ZERO_NODE, raw: k.to_u64() })
+        .Ret => if ret_val is .Some(rv) { .Some(PredTerm { node: rv, signed: mallow.ir.is_signed_scalar(pr.ret_ty) }) } else { .None }
+        .Param(nm) => {
+            for p in pr.abi_params {
+                if p.name == nm { return .Some(PredTerm { node: p.val.idx, signed: mallow.ir.is_signed_scalar(p.ty) }) }
+            }
+            .None
+        }
+        .ParamLen(nm) => {
+            for p in pr.abi_params {
+                if p.name == nm {
+                    if cap_len_vid(caps.get_cloned(p.val.idx) ?? .RawPtr) is .Some(lvid) {
+                        return .Some(PredTerm { node: lvid })
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+// DBM offsets must be representable in both directions. At most one
+// side has a nonzero offset unless this is a constant-only comparison.
+priv fn pred_offset(la: PredTerm, ra: PredTerm) -> Option<i64> {
+    if !la.signed && !ra.signed && (la.raw > MAX_LEN_63.to_u64() || ra.raw > MAX_LEN_63.to_u64()) {
+        return .None
+    }
+    let l = la.raw.to_i64()
+    let r = ra.raw.to_i64()
+    if l < MIN_BOUND_I64 || r < MIN_BOUND_I64 { return .None }
+    checked_add_i64(r, 0 - l)
+}
+
+priv fn dbm_add_cmp(mut dbm: Dbm, la: PredTerm, ra: PredTerm, op: mallow.syntax.BinOp) {
+    let .Some(off) = pred_offset(la, ra) else { return }
+    match op {
+        .Lt => dbm.add(la.node, ra.node, off - 1)
+        .Le => dbm.add(la.node, ra.node, off)
+        .Gt => dbm.add(ra.node, la.node, (0 - off) - 1)
+        .Ge => dbm.add(ra.node, la.node, 0 - off)
+        .Eq => { dbm.add(la.node, ra.node, off); dbm.add(ra.node, la.node, 0 - off) }
+        _ => {}
+    }
+}
+
+// Unsigned constants beyond the signed DBM domain remain exact in Tnums.
+priv fn unsigned_pred_range(st: BlockInv, atom: PredTerm) -> (u64, u64) {
+    let v = atom.node
+    if v == ZERO_NODE { return (atom.raw, atom.raw) }
+    if v >= LEN_NODE_BASE { return (0, MAX_LEN_63.to_u64()) }
+    let tn = st.tnums.get_cloned(v) ?? Tnum.unknown()
+    let hi = tn.value | tn.mask
+    if st.dbm.upper_i64(v) is .Some(limit) && limit >= 0 { hi = std.num.min(hi, limit.to_u64()) }
+    (tn.value, hi)
+}
+
+priv fn prove_terms(st: BlockInv, la: PredTerm, ra: PredTerm, op: mallow.syntax.BinOp) -> bool {
+    let .Some(off) = pred_offset(la, ra) else {
+        if la.signed || ra.signed { return false }
+        let l = unsigned_pred_range(st, la)
+        let r = unsigned_pred_range(st, ra)
+        return match op {
+            .Lt => l.1 < r.0
+            .Le => l.1 <= r.0
+            .Gt => l.0 > r.1
+            .Ge => l.0 >= r.1
+            .Eq => l.0 == r.1 && l.1 == r.0
+            .Ne => l.1 < r.0 || r.1 < l.0
+            _ => false
+        }
+    }
+    dbm_prove_cmp(st.dbm, la.node, ra.node, off, op)
+}
+
+priv fn dbm_prove_cmp(dbm: Dbm, l: u32, r: u32, off: i64, op: mallow.syntax.BinOp) -> bool {
+    match op {
+        .Lt => dbm.prove_le(l, r, off - 1)
+        .Le => dbm.prove_le(l, r, off)
+        .Gt => dbm.prove_le(r, l, (0 - off) - 1)
+        .Ge => dbm.prove_le(r, l, 0 - off)
+        .Eq => dbm.prove_le(l, r, off) && dbm.prove_le(r, l, 0 - off)
+        _ => false
+    }
+}
+
+// Constants take the other operand's type. Lengths are unsigned, even
+// when the other operand is a signed parameter in an export guard.
+priv fn contract_signed(sig: mallow.ir.FrozenProcSig, atom: mallow.ir.PredAtom) -> Option<bool> {
+    if atom is .Ret { return .Some(mallow.ir.is_signed_scalar(sig.ret_ty)) }
+    if atom is .ParamLen(_) { return .Some(false) }
+    if atom is .Param(name) {
+        for p in sig.params {
+            if p.name == name { return .Some(mallow.ir.is_signed_scalar(p.ty)) }
+        }
+    }
+    .None
+}
+
+// A signed search index has an explicit negative sentinel and a strict
+// upper bound. Lengths fit in i64 (MAX_LEN_63), so the whole range can
+// be checked in the signed DBM domain without a conversion. Require both
+// bounds to be proved on every return, never trusted from an extern.
+priv fn signed_index_bound(sig: mallow.ir.FrozenProcSig, pred: mallow.ir.IrPred) -> bool {
+    if sig.is_extern || !(sig.kind is .Safe | .Io) || !(sig.ret_ty is .Prim(.I64)) { return false }
+    if !(pred.lhs is .Ret && pred.op is .Lt && pred.rhs is .ParamLen(_)) { return false }
+    for lower in sig.ensures_preds {
+        if lower.lhs is .Ret && lower.op is .Ge && lower.rhs is .Const(k) && k == -1 { return true }
+    }
+    false
+}
+
+priv fn check_contract_signs(
+    sig: mallow.ir.FrozenProcSig, clause: str, preds: Vec<mallow.ir.IrPred>, mut diags: Vec<mallow.diag.Diag>
+) {
+    for pred in preds {
+        if contract_signed(sig, pred.lhs) is .Some(ls) && contract_signed(sig, pred.rhs) is .Some(rs) && ls != rs {
+            if signed_index_bound(sig, pred) { continue }
+            diags.push(mallow.diag.Diag.at("E0302", sig.span, "mixed signed and unsigned operands in $clause clause '${pred.text}' of '${sig.name}'"))
+        }
+    }
+}
+
+priv fn inject_pred_dbm(mut dbm: Dbm, pr: mallow.ir.IrProc, caps: Map<u32, RegCap>, pred: mallow.ir.IrPred, ret_val: Option<u32>) {
+    if resolve_pred_atom(pr, caps, pred.lhs, ret_val) is .Some(la) {
+        if resolve_pred_atom(pr, caps, pred.rhs, ret_val) is .Some(ra) {
+            if la.node != ZERO_NODE && ra.node != ZERO_NODE && la.signed != ra.signed { return }
+            dbm_add_cmp(mut dbm, la, ra, pred.op)
+        }
+    }
+}
+
+priv fn prove_pred_dbm(st: BlockInv, pr: mallow.ir.IrProc, pred: mallow.ir.IrPred, ret_val: Option<u32>) -> bool {
+    if resolve_pred_atom(pr, st.caps, pred.lhs, ret_val) is .Some(la) {
+        if resolve_pred_atom(pr, st.caps, pred.rhs, ret_val) is .Some(ra) {
+            return prove_terms(st, la, ra, pred.op)
+        }
+    }
+    false
+}
+
+priv fn resolve_call_atom(st: BlockInv, pr: mallow.ir.IrProc, idx: mallow.ir.ModuleIndex, callee: str, args: Vec<mallow.ir.ValId>, atom: mallow.ir.PredAtom, ret_val: Option<u32>) -> Option<PredTerm> {
+    match atom {
+        .Const(k) => .Some(PredTerm { node: ZERO_NODE, raw: k.to_u64() })
+        .Ret => if ret_val is .Some(rv) { .Some(PredTerm { node: rv, signed: mallow.ir.is_signed_scalar(pr.vals[rv.to_u64()].ty) }) } else { .None }
+        .Param(nm) => {
+            if idx.proc_by_name.get_cloned(callee) is .Some(pi) {
+                let sig = idx.procs[pi]
+                for i in 0..sig.params.len() {
+                    if sig.params[i].name == nm && i < args.len() && fits_integer(st.dbm, pr, args[i].idx, sig.params[i].ty) {
+                        return .Some(PredTerm { node: args[i].idx, signed: mallow.ir.is_signed_scalar(sig.params[i].ty) })
+                    }
+                }
+            }
+            .None
+        }
+        .ParamLen(nm) => {
+            if idx.proc_by_name.get_cloned(callee) is .Some(pi) {
+                let sig = idx.procs[pi]
+                for i in 0..sig.params.len() {
+                    if sig.params[i].name == nm && i < args.len() {
+                        if cap_len_vid(st.caps.get_cloned(args[i].idx) ?? .RawPtr) is .Some(lvid) {
+                            return .Some(PredTerm { node: lvid })
+                        }
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn prove_call_pred(st: BlockInv, pr: mallow.ir.IrProc, idx: mallow.ir.ModuleIndex, callee: str, args: Vec<mallow.ir.ValId>, pred: mallow.ir.IrPred) -> bool {
+    if resolve_call_atom(st, pr, idx, callee, args, pred.lhs, .None) is .Some(la) {
+        if resolve_call_atom(st, pr, idx, callee, args, pred.rhs, .None) is .Some(ra) {
+            return prove_terms(st, la, ra, pred.op)
+        }
+    }
+    false
+}
+
+priv fn inject_call_ensures(mut st: BlockInv, pr: mallow.ir.IrProc, idx: mallow.ir.ModuleIndex, callee: str, args: Vec<mallow.ir.ValId>, dst: u32, pred: mallow.ir.IrPred) {
+    if resolve_call_atom(st, pr, idx, callee, args, pred.lhs, .Some(dst)) is .Some(la) {
+        if resolve_call_atom(st, pr, idx, callee, args, pred.rhs, .Some(dst)) is .Some(ra) {
+            dbm_add_cmp(mut st.dbm, la, ra, pred.op)
+        }
+    }
+}
+
+priv fn lookup_layout_arr_count(idx: mallow.ir.ModuleIndex, layout_name: str, field: str) -> i64 {
+    let base_field = if (try field.find(".")) is .Ok(pos) {
+        let prefix: view str = field[0..pos]
+        prefix.to_owned()
+    } else {
+        field.clone()
+    }
+    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
+        for f in idx.layouts[li].fields {
+            if f.name == base_field {
+                if f.ty is .Array { count, .. } { return count.to_i64() }
+            }
+        }
+    }
+    0
+}
+
+priv fn cap_len_vid(cap: RegCap) -> Option<u32> {
+    match cap {
+        .SlicePtr { len_vid, .. } | .PoolPtr { len_vid, .. } | .VramPtr { len_vid, .. } => .Some(len_vid)
+        _ => .None
+    }
+}
+
+priv fn negate_cmp(op: mallow.syntax.BinOp) -> mallow.syntax.BinOp {
+    match op {
+        .Eq => .Ne
+        .Ne => .Eq
+        .Lt => .Ge
+        .Le => .Gt
+        .Gt => .Le
+        .Ge => .Lt
+        _ => op
+    }
+}
+
+priv fn is_pow2_i64(n: i64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+priv fn log2_i64(n: i64) -> u64 {
+    let k: u64 = 0
+    let v = n
+    while v > 1 {
+        v = v >> 1
+        k += 1
+    }
+    k
+}
+
+test "only explicit unsigned casts prove the full destination range" {
+    for row in [("bool", 2u64), ("u8", 256), ("u16", 65536), ("u32", 4294967296)] {
+        for size in [row.1, row.1 - 1] {
+            let src = """
+                export proc f(xs: slice<u64>, x: u64) -> u64 {
+                  if xs.len >= $size { return xs[u64(${row.0}(x))]; }
+                  return 0;
+                }
+                """
+            let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let report = verify_module(c.ir, VerifyConfig.default())
+            if size == row.1 {
+                assert report.diags.is_empty() && report.elided_checks == 1
+            } else {
+                assert mallow.diag.has_code(report.diags, "E0341")
+            }
+        }
+    }
+}
+
+// Lowering gives locals unique keys. A narrow view has a different spelling.
+priv fn zmm_operand(pr: mallow.ir.IrProc, raw: str) -> bool {
+    if mallow.ir.physical_vector_bytes(raw) == .Some(64) { return true }
+    pr.vals.any({ v => v.ty is .Prim(.V512) && v.name == raw })
+}
+
+// XMM, YMM and ZMM views of a local share one liveness bit across blocks.
+priv fn vector_bit(mut regs: Map<str, u64>, raw: str) -> u64 {
+    let name = mallow.ir.simd_vector_base(raw)
+    if mallow.ir.physical_vector_bytes(name).is_some() { return 0 }
+    if regs.get_cloned(name) is .Some(bit) { return bit }
+    if regs.len() > 32 { return 0 }
+    let bit = 1u64 << regs.len()
+    regs.insert(name, bit)
+    bit
+}
+
+@derive(Copy)
+priv struct VectorEffect {
+    reads: u64 = 0
+    writes: u64 = 0
+}
+
+priv fn vector_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp, mut regs: Map<str, u64>) -> VectorEffect {
+    let effect = VectorEffect {}
+    match op {
+        .SimdLoad { mnemonic, dst_vec, lhs_vec: .Some(lhs), .. } => {
+            effect.reads = vector_bit(mut regs, lhs)
+            effect.writes = vector_bit(mut regs, dst_vec)
+            if mnemonic == "vfmadd231ps" { effect.reads |= effect.writes }
+        }
+        .SimdLoad { dst_vec, mask: .Some(_), zeroing: false, .. } => {
+            effect.writes = vector_bit(mut regs, dst_vec)
+            effect.reads = effect.writes
+        }
+        .SimdLoad { dst_vec, lhs_vec: .None, .. } | .SimdFromGpr { dst_vec, .. } => {
+            effect.writes = vector_bit(mut regs, dst_vec)
+        }
+        .SimdStore { src_vec, .. } | .SimdToGpr { src_vec, .. } => {
+            effect.reads = vector_bit(mut regs, src_vec)
+        }
+        .SimdPure { mnemonic, operands } => {
+            // Identical inputs to these instructions produce a constant.
+            let constant = (mnemonic == "vpxor" || mnemonic == "vpxord" || mnemonic.starts_with("vpcmpeq"))
+                && operands.len() == 3 && operands[1] == operands[2]
+            for i in 0..operands.len() {
+                let raw = operands[i].trim()
+                if raw.is_empty() || raw.starts_with("-") || (raw.byte(0) >= '0' && raw.byte(0) <= '9')
+                    || idx.consts.contains(raw) { continue }
+                let bit = vector_bit(mut regs, raw)
+                if i == 0 && mnemonic != "vptest" {
+                    effect.writes = bit
+                    if mnemonic == "vfmadd231ps" { effect.reads |= bit }
+                }
+                else if !constant { effect.reads |= bit }
+            }
+        }
+        _ => {}
+    }
+    effect
+}
+
+// A broadcast and its use can have separate tests of the same SSA value.
+// Track one such comparison per lease, keeping the two outcomes separate
+// at joins. Only recognize integer comparisons with a literal in this block.
+priv struct VectorGuard {
+    lhs: u32
+    op: mallow.syntax.BinOp
+    value: i64
+    ty: mallow.ir.IrType
+}
+
+priv fn vector_guard(pr: mallow.ir.IrProc, defs: Map<u32, u64>, edge: mallow.ir.IrEdge) -> Option<VectorGuard> {
+    let cv = match edge.kind {
+        .CondTrue(v) | .CondFalse(v) => v
+        _ => return .None
+    }
+    let start = pr.blocks[edge.from.idx.to_u64()].op_start.to_u64()
+    let oi = defs.get_cloned(cv.idx) ?? return .None
+    let .BinOp { op, lhs, rhs, .. } = pr.ops[oi] else { return .None }
+    if oi < start || !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) || pr.vals[lhs.idx.to_u64()].ty.is_float() {
+        return .None
+    }
+    let ri = defs.get_cloned(rhs.idx) ?? return .None
+    let .Const { value, ty, .. } = pr.ops[ri] else { return .None }
+    if ri < start || ty.is_float() { return .None }
+    .Some(VectorGuard { lhs: lhs.idx, op: if edge.kind is .CondTrue(_) { op } else { negate_cmp(op) }, value, ty: ty.clone() })
+}
+
+// Follow only paths along which the lease is still uninitialized. Each
+// block can acquire at most two bits, even with nested loops.
+priv fn vector_guarded(pr: mallow.ir.IrProc, effects: Vec<VectorEffect>, bit: u64) -> bool {
+    let defs = build_def_op_map(pr)
+    let succ: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
+    let guard: Option<VectorGuard> = .None
+    for ei in 0..pr.edges.len() {
+        let edge = pr.edges[ei]
+        succ[edge.from.idx.to_u64()].push(ei)
+        if guard.is_some() { continue }
+        let block = pr.blocks[edge.to.idx.to_u64()]
+        for oi in block.op_start.to_u64()..(block.op_start.to_u64() + block.op_len.to_u64()) {
+            if (effects[oi].writes & bit) != 0 {
+                guard = vector_guard(pr, defs, edge)
+                break
+            }
+        }
+    }
+    let .Some(g) = guard else { return false }
+    let pending: Vec<u64> = [0]
+    let incoming = Vec.filled(pr.blocks.len(), 0u8)
+    incoming[0] = 3
+    while !pending.is_empty() {
+        let bi = pending.pop() ?? break
+        let block = pr.blocks[bi]
+        let paths = incoming[bi]
+        // A new dynamic definition (including a loop phi) forgets the test.
+        if block.params.any({ v => v.idx == g.lhs }) { paths = 3 }
+        for oi in block.op_start.to_u64()..(block.op_start.to_u64() + block.op_len.to_u64()) {
+            if (effects[oi].reads & bit) != 0 { return false }
+            if (effects[oi].writes & bit) != 0 { paths = 0; break }
+            if pr.ops[oi].dst_val() == .Some(g.lhs) { paths = 3 }
+        }
+        if paths == 0 { continue }
+        for ei in succ[bi] {
+            let edge = pr.edges[ei]
+            let next = paths
+            if vector_guard(pr, defs, edge) is .Some(h) && h.lhs == g.lhs && h.value == g.value && h.ty == g.ty {
+                if h.op == g.op { next &= 1 }
+                if h.op == negate_cmp(g.op) { next &= 2 }
+            }
+            let to = edge.to.idx.to_u64()
+            if (next & ~incoming[to]) != 0 {
+                incoming[to] |= next
+                pending.push(to)
+            }
+        }
+    }
+    true
+}
+
+priv fn check_vector_registers(
+    idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut diags: Vec<mallow.diag.Diag>
+) {
+    let regs: Map<str, u64> = Map.new()
+    if !(pr.kind is .Gpu | .Unsafe) && pr.vals.any({ v => v.ty is .Prim(.F32) }) {
+        // A host IO procedure may simply forward an ABI argument to GPU dispatch.
+        if !idx.has_x86_f32() && pr.ops.any({ op =>
+            op.dst_val() is .Some(d) && pr.vals[d.to_u64()].ty is .Prim(.F32)
+        }) {
+            diags.push(mallow.diag.Diag.at("E0302", pr.span, "x86 f32 operations require target feature `+avx` or `+avx2`"))
+        }
+        for edge in pr.edges {
+            if edge.kind is .CondTrue(c) && pr.vals[c.idx.to_u64()].ty.is_float() {
+                diags.push(mallow.diag.Diag.at("E0302", pr.span, "floating-point branch condition is unsupported"))
+            }
+        }
+    }
+    let wide = 0u64
+    for vm in pr.vals {
+        if vm.ty is .Prim(.V512) && !idx.has_feature("avx512f") {
+            diags.push(mallow.diag.Diag.at("E0302", pr.span, "v512 requires target feature `+avx512f`"))
+            return
+        }
+        if vm.ty is .Prim(.V128 | .V256 | .V512) {
+            let bit = vector_bit(mut regs, vm.name)
+            if vm.ty is .Prim(.V256 | .V512) { wide |= bit }
+        }
+    }
+    if regs.is_empty() {
+        let has_simd = for op in pr.ops {
+            if op is .SimdLoad { .. } | .SimdStore { .. } | .SimdFromGpr { .. }
+                | .SimdToGpr { .. } | .SimdPure { .. } { break true }
+        } else { false }
+        if !has_simd { return }
+    }
+    let effects: Vec<VectorEffect> = Vec.with_capacity(pr.ops.len())
+    for op in pr.ops {
+        effects.push(vector_effect(idx, op, mut regs))
+    }
+    let limit: u64 = if pr.vals.any({ v => v.ty is .Prim(.V512) }) { 32 } else { 16 }
+    if regs.len() > limit {
+        diags.push(mallow.diag.Diag.at("E0302", pr.span, "procedure '${pr.name}' needs more than $limit distinct vector registers"))
+        return
+    }
+    if regs.is_empty() { return }
+
+    // A bit means some successor path reads a lease before writing it.
+    // Union of these obligations is dual to intersecting defined leases
+    // at joins. None may reach entry or cross a clobber, even via a loop.
+    let preds: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
+    for edge in pr.edges { preds[edge.to.idx.to_u64()].push(edge.from.idx.to_u64()) }
+    let guarded = 0u64
+    let live_out = Vec.filled(pr.blocks.len(), 0u64)
+    let pending: Vec<u64> = []
+    for bi in 0..pr.blocks.len() { pending.push(bi) }
+    while !pending.is_empty() {
+        let bi = pending.pop() ?? break
+        let block = pr.blocks[bi]
+        let live = live_out[bi]
+        let oi = block.op_start.to_u64() + block.op_len.to_u64()
+        while oi > block.op_start.to_u64() {
+            oi -= 1
+            if (live & wide) != 0 && pr.ops[oi] is .SimdPure { mnemonic: "vzeroupper", .. } {
+                let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+                diags.push(mallow.diag.Diag.at("E0302", sp, "wide vector lease read after vzeroupper without reinitialization"))
+                return
+            }
+            if live != 0 && pr.ops[oi] is .Call { callee, args, .. } && !inline_min_max(idx, callee, args.len()) {
+                let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+                diags.push(mallow.diag.Diag.at("E0302", sp, "vector value live across call to '$callee' in a caller-saved vector register"))
+                return
+            }
+            live = (live & ~effects[oi].writes) | effects[oi].reads
+        }
+        if bi == 0 && (live & ~guarded) != 0 {
+            for vm in pr.vals {
+                let bit = regs.get_cloned(vm.name) ?? 0
+                if (live & ~guarded & bit) != 0 {
+                    if vector_guarded(pr, effects, bit) { guarded |= bit; continue }
+                    let name = vm.name.split("#")[0]
+                    diags.push(mallow.diag.Diag.at("E0302", pr.span, "vector lease '$name' may be read before initialization"))
+                    return
+                }
+            }
+        }
+        for pred in preds[bi] {
+            if (live & ~live_out[pred]) != 0 {
+                live_out[pred] |= live
+                pending.push(pred)
+            }
+        }
+    }
+}

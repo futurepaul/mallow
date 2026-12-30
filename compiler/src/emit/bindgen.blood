@@ -1,0 +1,450 @@
+namespace mallow.emit
+
+/// Options controlling Blood `v0.0.26` binding generation (`mallow bindgen --blood`).
+pub struct BloodBindgenOpts {
+    pub namespace_name: str
+    pub service_name: str
+    pub lib_name: str
+    pub lib_dir: str
+}
+
+pub fn BloodBindgenOpts.default() -> BloodBindgenOpts {
+    BloodBindgenOpts {
+        namespace_name: "mw_ffi"
+        service_name: "MallowKernels"
+        lib_name: "mallow_kernels"
+        lib_dir: "vendor/lib"
+    }
+}
+
+/// Emit the exact standalone `package.blood` `Ffi { ... }` manifest snippet for all exported CPU symbols.
+pub fn emit_blood_manifest_snippet(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> str {
+    blood_manifest(ir, opts, "Ffi {", "}")
+}
+
+/// Emit the workspace member `package.blood` `ffi: .Some { value: Ffi { ... } }` manifest snippet.
+pub fn emit_blood_workspace_manifest_snippet(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> str {
+    blood_manifest(ir, opts, ".Some { value: Ffi {", "} }")
+}
+
+priv fn blood_manifest(ir: mallow.ir.IrModule, opts: BloodBindgenOpts, opening: str, closing: str) -> str {
+    let syms = collect_exported_cpu_symbols(ir)
+    let out = "ffi: $opening\n"
+    out.push("    symbols: [")
+    for i in 0..syms.len() {
+        if i > 0 { out.push(", ") }
+        out.push("\"${syms[i]}\"")
+    }
+    out.push("]\n")
+    out.push("    common: Link {\n")
+    out.push("        lib_dirs: [\"${opts.lib_dir}\"]\n")
+    out.push("        libs: [\"${opts.lib_name}\"]\n")
+    out.push("    }\n")
+    out.push("$closing\n")
+    out
+}
+
+/// Validate that all Mallow `@repr(uN|iN)` enums have contiguous 0-based discriminants
+/// matching Blood `v0.0.26`'s enum layout, returning human-readable warnings for any non-contiguous
+/// or non-zero-based enums (which `emit_blood_bindings` emits as ABI-exact `@repr(transparent)` newtypes).
+pub fn validate_blood_enum_discriminants(ir: mallow.ir.IrModule) -> Vec<str> {
+    let warnings: Vec<str> = []
+    for en in ir.index.enums {
+        let sorted = sort_enum_variants(en.variants)
+        if sorted.is_empty() {
+            warnings.push("enum '${en.name}' has no variants (emitting ABI-exact @repr(transparent) wrapper)")
+            continue
+        }
+        let prev_opt: Option<i64> = .None
+        let expected: i64 = 0
+        for pair in sorted {
+            let vname = pair.0
+            let disc = pair.1
+            if disc < 0 {
+                warnings.push("enum '${en.name}' variant '$vname' has negative discriminant $disc (emitting ABI-exact @repr(transparent) wrapper + pub const constants)")
+                break
+            }
+            if prev_opt is .Some(pv) && pv == disc {
+                warnings.push("enum '${en.name}' has duplicate discriminant $disc at variant '$vname' (emitting ABI-exact @repr(transparent) wrapper + pub const constants)")
+                break
+            }
+            if disc != expected {
+                warnings.push("enum '${en.name}' has non-contiguous discriminant at variant '$vname' (expected $expected, got $disc; emitting ABI-exact @repr(transparent) wrapper + pub const constants)")
+                break
+            }
+            prev_opt = .Some(disc)
+            expected = disc + 1
+        }
+    }
+    warnings
+}
+
+/// SysV scalar f32 bindings require the VEX-enabled x86 backend.
+pub fn validate_blood_bindings(ir: mallow.ir.IrModule) -> Vec<mallow.diag.Diag> {
+    let diags: Vec<mallow.diag.Diag> = []
+    if !(ir.target is .X86_64) {
+        return diags
+    }
+    for pr in ir.procs {
+        if !pr.is_export || (pr.kind is .Gpu) {
+            continue
+        }
+        for p in pr.abi_params {
+            if is_unsupported_x86_scalar_fp_ty(ir.index, p.ty) {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0513",
+                    pr.span,
+                    "bindgen --blood: x86_64 exported proc '${pr.name}' parameter '${p.name}' uses scalar '${p.ty.display()}', which is unsupported on this target (SysV xmm0 scalar f32 requires +avx or +avx2)",
+                    "pass float data via `slice<f32>` or `ptr<Layout>` on x86_64, or target `arm64`/`wasm32`"
+                ))
+            }
+        }
+        if is_unsupported_x86_scalar_fp_ty(ir.index, pr.ret_ty) {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0513",
+                pr.span,
+                "bindgen --blood: x86_64 exported proc '${pr.name}' return type '${pr.ret_ty.display()}' is scalar FP/SIMD, which is unsupported on this target (SysV xmm0 scalar f32 requires +avx or +avx2)",
+                "return float results through a `mut slice<f32>` or `mut ptr<Layout>` out-parameter on x86_64, or target `arm64`/`wasm32`"
+            ))
+        }
+    }
+    diags
+}
+
+/// Fallible Blood `v0.0.26` FFI binding generator: returns `.Err(diags)` on unsupported target ABIs
+/// such as x86-64 SIMD parameters and returns.
+pub fn try_emit_blood_bindings(
+    ir: mallow.ir.IrModule,
+    opts: BloodBindgenOpts,
+    frontend_diags: Vec<mallow.diag.Diag> = []
+) -> Result<str, Vec<mallow.diag.Diag>> {
+    let diags = validate_blood_bindings(ir)
+    if !diags.is_empty() {
+        return .Err(diags)
+    }
+    // Prefer the actionable ABI error above when lowering also rejected
+    // FP arithmetic. Never generate bindings from a partial module.
+    if !frontend_diags.is_empty() { return .Err(frontend_diags.clone()) }
+    .Ok(emit_blood_bindings(ir, opts))
+}
+
+/// Emit ready-to-compile Blood `v0.0.26` FFI bindings from a verified Mallow `IrModule`:
+/// 1. `package.blood` `Ffi` header comment (both standalone and workspace `.Some { value: Ffi { ... } }` forms)
+/// 2. Mallow `const` ABI tag constants as `pub const`
+/// 3. `@repr(u8|u32)` enums (for exact contiguous 0-based tags) OR `@repr(transparent)` newtype structs
+///    with typed `pub const` values (for ANY non-0-based, non-contiguous, sparse, negative, or duplicate enum!)
+///    plus `@repr(C)` structs with default zero initializers on `_pad*` fields and exact layout comments
+/// 4. Per-export ABI fingerprints and `shareable extern service <Name>` (for pure 0-`unsafe` Mallow procs) mapping
+///    `slice<T>` -> `[T]`, `mut slice<T>` -> `mut [T]`, `pool<L>` -> `[L]`, `mut pool<L>` -> `mut [L]`,
+///    `ptr<L>` -> `L`, `mut ptr<L>` -> `mut L`, and exact scalar / enum / `index<u32 in L>` types.
+/// Fails closed with an explicit `E0513` diagnostic (and non-compilable marker) if `validate_blood_bindings` rejects any proc.
+pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> str {
+    let diags = validate_blood_bindings(ir)
+    if !diags.is_empty() {
+        let out: str = "// ERROR[E0513]: mallow bindgen --blood failed closed (refusing to emit broken x86_64 FFI):\n"
+        for d in diags {
+            out.push("//   error[${d.code}]: ${d.message}\n")
+            if !d.help.is_empty() {
+                out.push("//   help: ${d.help}\n")
+            }
+        }
+        out.push("#error_bindgen_x86_64_unsupported_scalar_fp_abi\n")
+        return out
+    }
+    let out: str = "// Generated by mallow bindgen --blood\n"
+    out.push("// Standalone `package.blood` snippet:\n")
+    let manifest = emit_blood_manifest_snippet(ir, opts)
+    for line in manifest.lines() {
+        if !line.is_empty() {
+            out.push("//   $line\n")
+        }
+    }
+    out.push("// Workspace member `package.blood` snippet (optional `ffi` field):\n")
+    let ws_manifest = emit_blood_workspace_manifest_snippet(ir, opts)
+    for line in ws_manifest.lines() {
+        if !line.is_empty() {
+            out.push("//   $line\n")
+        }
+    }
+    out.push("\nnamespace ${opts.namespace_name}\n")
+
+    // 1. Emit Mallow `const` ABI constants sorted deterministically by name
+    let sorted_consts = binding_pairs(ir.index.consts)
+    sorted_consts.sort_by { a, b => a.0.cmp(b.0) }
+    if !sorted_consts.is_empty() {
+        out.push("\n")
+        for pair in sorted_consts {
+            let cname = escape_blood_ident(pair.0)
+            let cval = pair.1
+            let cty: str = if ir.index.const_types.get_cloned(pair.0) is .Some(pt) {
+                blood_prim_type(pt)
+            } else if cval < 0 {
+                "i64"
+            } else {
+                "u64"
+            }
+            out.push("pub const $cname: $cty = $cval\n")
+        }
+    }
+
+    // 2. Emit `@repr(uN|iN)` enums ONLY when discriminants are exact contiguous `0, 1, 2, ...`;
+    //    otherwise emit a 100% ABI-exact `@repr(transparent)` newtype + typed `pub const` constants!
+    for en in ir.index.enums {
+        out.push("\n")
+        let sorted = sort_enum_variants(en.variants)
+        let repr_name = en.repr.name()
+        if is_contiguous_zero_based_enum(sorted) {
+            out.push("/// Mallow enum `${en.name}` (repr=$repr_name, sizeof=${en.repr.byte_size()})\n")
+            out.push("@repr($repr_name)\n")
+            out.push("@derive(Copy, Eq, Show)\n")
+            out.push("pub enum ${en.name} {\n")
+            for pair in sorted {
+                out.push("    ${pair.0} // = ${pair.1}\n")
+            }
+            out.push("}\n")
+        } else {
+            let bprim = blood_prim_type(en.repr)
+            out.push("/// Mallow enum `${en.name}` (repr=$repr_name, sizeof=${en.repr.byte_size()}; non-contiguous/non-zero discriminants -> ABI-exact `@repr(transparent)` newtype)\n")
+            out.push("@repr(transparent)\n")
+            out.push("@derive(Copy, Eq, Show)\n")
+            out.push("pub struct ${en.name} {\n")
+            out.push("    pub raw: $bprim\n")
+            out.push("}\n")
+            for pair in sorted {
+                out.push("pub const ${en.name}_${pair.0}: ${en.name} = ${en.name} { raw: ${pair.1}$bprim }\n")
+            }
+        }
+    }
+
+    // 3. Emit `@repr(C)` structs with default zero initializers on `_pad*` fields and exact layout comments
+    for fl in ir.index.layouts {
+        out.push("\n")
+        out.push("/// Mallow layout `${fl.name}` (sizeof=${fl.size}, alignof=${fl.align})\n")
+        out.push("@repr(C)\n")
+        out.push("@derive(Copy, Eq, Show)\n")
+        out.push("pub struct ${fl.name} {\n")
+        for f in fl.fields {
+            let bty = blood_field_type(f.ty)
+            let fname = escape_blood_ident(f.name)
+            let def_s: str = if f.name.starts_with("_pad") {
+                if blood_zero_default(f.ty) is .Some(z) { " = $z" } else { "" }
+            } else {
+                ""
+            }
+            out.push("    pub $fname: $bty$def_s // offsetof=${f.offset}, sizeof=${f.size}\n")
+        }
+        out.push("}\n")
+    }
+
+    // 4. Emit fingerprints for the same CPU exports as the extern service.
+    let all_pure_safe = true
+    // Keep the object symbol optional for archives built without fingerprint assembly.
+    for pr in ir.procs {
+        if !pr.is_export || pr.kind is .Gpu { continue }
+        if pr.kind is .Unsafe | .Io || pr.has_unsafe_block { all_pure_safe = false }
+        let hash = compute_proc_abi_hash(ir, pr)
+        out.push("\n/// Optional GNU ld check: --require-defined=__mw_abi_${pr.name}_$hash\n")
+        out.push("pub fn mw_abi_fingerprint_${pr.name}() -> u64 { 0x$hash }\n")
+    }
+
+    out.push("\n")
+    if all_pure_safe {
+        out.push("/// Verified pure 0-unsafe Mallow kernels (safe for Blood structured concurrency).\n")
+        out.push("pub shareable extern service ${opts.service_name} {\n")
+    } else {
+        out.push("/// Mallow FFI kernels (contains I/O or unsafe procs).\n")
+        out.push("pub extern service ${opts.service_name} {\n")
+    }
+
+    for pr in ir.procs {
+        if !pr.is_export || pr.kind is .Gpu { continue }
+        out.push("    fn ${pr.name}(")
+        for i in 0..pr.abi_params.len() {
+            if i > 0 { out.push(", ") }
+            let p = pr.abi_params[i]
+            let pname = escape_blood_ident(p.name)
+            out.push(blood_extern_param(pname, p.ty))
+        }
+        out.push(")")
+        if !(pr.ret_ty is .Prim(.Void)) {
+            out.push(" -> ${blood_scalar_type(pr.ret_ty)}")
+        }
+        out.push(" = \"${pr.name}\"\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn collect_exported_cpu_symbols(ir: mallow.ir.IrModule) -> Vec<str> {
+    let syms: Vec<str> = []
+    for pr in ir.procs {
+        if pr.is_export && !(pr.kind is .Gpu) {
+            if (ir.target is .X86_64) && proc_uses_unsupported_x86_scalar_fp(ir, pr) {
+                continue
+            }
+            syms.push(pr.name.clone())
+        }
+    }
+    syms
+}
+
+priv fn is_unsupported_x86_scalar_fp_ty(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> bool {
+    if ty is .Prim(pt) {
+        if pt is .F32 { return !idx.has_x86_f32() }
+        return pt is .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512
+    }
+    false
+}
+
+priv fn proc_uses_unsupported_x86_scalar_fp(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> bool {
+    if is_unsupported_x86_scalar_fp_ty(ir.index, pr.ret_ty) {
+        return true
+    }
+    for p in pr.abi_params {
+        if is_unsupported_x86_scalar_fp_ty(ir.index, p.ty) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn binding_pairs(values: Map<str, i64>) -> Vec<(str, i64)> {
+    let pairs: Vec<(str, i64)> = []
+    for k in values.keys_view() {
+        if values.get_cloned(k) is .Some(v) { pairs.push((k.clone(), v)) }
+    }
+    pairs
+}
+
+priv fn sort_enum_variants(variants: Map<str, i64>) -> Vec<(str, i64)> {
+    let pairs = binding_pairs(variants)
+    pairs.sort_by { a, b =>
+        if a.1 == b.1 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    pairs
+}
+
+priv fn blood_extern_param(pname: str, ty: mallow.ir.IrType) -> str {
+    match ty {
+        .Pool { layout_name, is_mut } => {
+            if is_mut { "mut $pname: [$layout_name]" } else { "$pname: [$layout_name]" }
+        }
+        .Ptr { target_name, is_mut, is_bare } => {
+            if is_bare {
+                if is_mut { "$pname: std.ffi.MutPtr<u8>" } else { "$pname: std.ffi.Ptr<u8>" }
+            } else {
+                let target = blood_elem_label(target_name)
+                if is_mut { "mut $pname: $target" } else { "$pname: $target" }
+            }
+        }
+        .Slice { elem_label, is_mut, .. } | .Vram { elem_label, is_mut, .. } | .Buffer { elem_label, is_mut, .. } => {
+            let elem = blood_elem_label(elem_label)
+            if is_mut { "mut $pname: [$elem]" } else { "$pname: [$elem]" }
+        }
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => "$pname: ${blood_scalar_type(ty)}"
+    }
+}
+
+priv fn blood_field_type(ty: mallow.ir.IrType) -> str {
+    match ty {
+        .Array { elem_label, count, .. } => "[${blood_elem_label(elem_label)}; $count]"
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Slice { .. }
+        | .Pool { .. } | .Ptr { .. } | .Vram { .. } | .Buffer { .. } => blood_scalar_type(ty)
+    }
+}
+
+priv fn blood_scalar_type(ty: mallow.ir.IrType) -> str {
+    match ty {
+        .Prim(pt) => blood_prim_type(pt)
+        .Enum { name, .. } => name.clone()
+        .Layout(name) => name.clone()
+        .Index { repr, .. } => blood_prim_type(repr)
+        .Slice { .. } | .Pool { .. } | .Ptr { .. } | .Vram { .. } | .Buffer { .. } | .Array { .. } => "u64"
+    }
+}
+
+priv fn blood_prim_type(pt: mallow.syntax.PrimType) -> str {
+    match pt {
+        .U8 => "u8"
+        .I8 => "i8"
+        .U16 => "u16"
+        .I16 => "i16"
+        .U32 => "u32"
+        .I32 => "i32"
+        .U64 => "u64"
+        .I64 => "i64"
+        .F16 => "f16"
+        .F32 => "f32"
+        .F32x4 => "simd<f32, 4>"
+        .U32x4 => "simd<u32, 4>"
+        .V128 => "simd<u8, 16>"
+        .V256 => "simd<u8, 32>"
+        .V512 => "simd<u8, 64>"
+        .Bool => "bool"
+        .Void => "()"
+    }
+}
+
+priv fn blood_elem_label(label: str) -> str {
+    if mallow.syntax.PrimType.parse(label) is .Some(pt) {
+        return blood_prim_type(pt)
+    }
+    label.clone()
+}
+
+priv fn escape_blood_ident(name: str) -> str {
+    if name == "type" || name == "in" || name == "match" || name == "loop"
+        || name == "fn" || name == "let" || name == "mut" || name == "move"
+        || name == "region" || name == "recur" || name == "test" || name == "service" {
+        "r#$name"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn is_contiguous_zero_based_enum(sorted: Vec<(str, i64)>) -> bool {
+    if sorted.is_empty() {
+        return false
+    }
+    let expected: i64 = 0
+    for pair in sorted {
+        if pair.1 != expected {
+            return false
+        }
+        expected += 1
+    }
+    true
+}
+
+priv fn blood_zero_default(ty: mallow.ir.IrType) -> Option<str> {
+    match ty {
+        .Prim(pt) => blood_zero_prim(pt)
+        .Index { repr, .. } => blood_zero_prim(repr)
+        .Array { elem_label, count, .. } => {
+            if mallow.syntax.PrimType.parse(elem_label) is .Some(pt) {
+                if blood_zero_prim(pt) is .Some(ez) {
+                    return .Some("[$ez; $count]")
+                }
+            }
+            .None
+        }
+        .Enum { .. } | .Layout(_) | .Slice { .. } | .Pool { .. }
+        | .Ptr { .. } | .Vram { .. } | .Buffer { .. } => .None
+    }
+}
+
+priv fn blood_zero_prim(pt: mallow.syntax.PrimType) -> Option<str> {
+    match pt {
+        .U8 => .Some("0u8")
+        .I8 => .Some("0i8")
+        .U16 => .Some("0u16")
+        .I16 => .Some("0i16")
+        .U32 => .Some("0u32")
+        .I32 => .Some("0i32")
+        .U64 => .Some("0u64")
+        .I64 => .Some("0i64")
+        .F32 => .Some("0.0f32")
+        .Bool => .Some("false")
+        .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void => .None
+    }
+}

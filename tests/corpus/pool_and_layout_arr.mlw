@@ -1,0 +1,76 @@
+target x86_64, arm64, wasm32;
+
+const MAX_COMP = 4;
+
+const DQT_LEN = 64;
+
+layout Node {
+  parent: index<u32 in Node>,
+  first_child: index<u32 in Node>,
+  next_sibling: index<u32 in Node>,
+  tag: u32,
+}
+
+layout CompState {
+  id: u32,
+  dc_pred: i32,
+  h_samp: u32,
+  v_samp: u32,
+}
+
+layout DecoderState {
+  dqt: [u16; DQT_LEN],
+  comp: [CompState; MAX_COMP],
+  num_comp: u32,
+  _pad: u32,
+}
+
+law pool_and_decoder_layouts {
+  sizeof(Node) == 16 && offsetof(Node, tag) == 12 && sizeof(CompState) == 16 && sizeof(DecoderState) == 200 && offsetof(DecoderState, comp) == 128 && offsetof(DecoderState, num_comp) == 192
+}
+
+inline proc mix_eight(
+  a: u64,
+  b: u64,
+  c: u64,
+  d: u64,
+  e: u64,
+  f: u64,
+  g: u64,
+  h: u64,
+) -> u64 {
+  lease acc: u64 = a + b;
+  acc ^= c + d;
+  acc += e ^ f;
+  acc += g + h;
+  if acc == 0 {
+    return 1;
+  }
+  return acc;
+}
+
+export proc walk_pool_and_state(
+  nodes: mut pool<Node>,
+  st: mut ptr<DecoderState>,
+  raw_slice: slice<u64>,
+  c_idx: u32,
+) -> u64 {
+  slot saved_slice: slice<u64> = raw_slice;
+  lease total: u64 = 0;
+  for i in 0..nodes.len {
+    lease ni: index<u64 in Node> = index<Node>(i);
+    lease t: u32 = nodes[ni].tag;
+    nodes[ni].tag = t + 1;
+    total += u64(t);
+  }
+  if c_idx < MAX_COMP {
+    lease prev_dc: i32 = st.comp[c_idx].dc_pred;
+    st.comp[c_idx].dc_pred = prev_dc + 1;
+    lease q0: u16 = st.dqt[0];
+    st.dqt[1] = q0;
+  }
+  lease restored: slice<u64> = saved_slice;
+  lease mixed: u64 = mix_eight(total, restored.len, 1, 2, 3, 4, 5, 6);
+  lease mixed2: u64 = mix_eight(mixed, total, 7, 8, 9, 10, 11, 12);
+  return mixed2;
+}

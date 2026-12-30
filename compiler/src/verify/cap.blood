@@ -1,0 +1,194 @@
+namespace mallow.verify
+
+/// Unified pointer & scalar capability lattice shared across all 4 targets.
+/// INVARIANT: Mixing incompatible pointers or pointer + integer degrades to `RawPtr`
+/// (NEVER to `Int`), blocking dereference, non-stack stores, and vector moves (`E0358`).
+@derive(Eq, Show)
+pub enum RegCap {
+    Int
+    SlicePtr { obj: u32, elem_size: u32, is_mut: bool, len_vid: u32, elem_is_ptr: bool, elem_align: u32 }
+    PoolPtr { obj: u32, layout: str, elem_size: u32, is_mut: bool, len_vid: u32 }
+    TypedPtr { obj: u32, layout: str, min_bytes: u32, is_mut: bool }
+    VramPtr { obj: u32, elem_size: u32, is_mut: bool, len_vid: u32 }
+    StackSlot { slot_id: u32 }
+    GlobalPtr { gid: u32, size: u32, is_mut: bool }
+    RawPtr
+}
+
+pub fn RegCap.is_int(cap: RegCap) -> bool {
+    cap is .Int
+}
+
+/// Base object ID reserved for static globals (`GLOBAL_OBJ_BASE + gid`) in `InFlightState`.
+pub const GLOBAL_OBJ_BASE: u32 = 100_000
+
+pub fn RegCap.obj_id(cap: RegCap) -> Option<u32> {
+    match cap {
+        .SlicePtr { obj, .. } => .Some(obj)
+        .PoolPtr { obj, .. } => .Some(obj)
+        .TypedPtr { obj, .. } => .Some(obj)
+        .VramPtr { obj, .. } => .Some(obj)
+        .GlobalPtr { gid, .. } => .Some(GLOBAL_OBJ_BASE + gid)
+        _ => .None
+    }
+}
+
+pub fn RegCap.is_mutable(cap: RegCap) -> bool {
+    match cap {
+        .SlicePtr { is_mut, .. } => is_mut
+        .PoolPtr { is_mut, .. } => is_mut
+        .TypedPtr { is_mut, .. } => is_mut
+        .VramPtr { is_mut, .. } => is_mut
+        .GlobalPtr { is_mut, .. } => is_mut
+        .StackSlot { .. } => true
+        _ => false
+    }
+}
+
+pub fn RegCap.derived(a: RegCap, b: RegCap) -> RegCap {
+    if a is .Int && b is .Int { .Int } else { .RawPtr }
+}
+
+pub fn RegCap.subsumed_by(src: RegCap, tgt: RegCap) -> bool {
+    if tgt is .RawPtr { return true }
+    match src {
+        .Int => tgt is .Int
+        .SlicePtr { obj: o1, elem_size: e1, is_mut: m1, len_vid: l1, elem_is_ptr: p1, elem_align: a1 } => {
+            tgt is .SlicePtr { obj: o2, elem_size: e2, is_mut: m2, len_vid: l2, elem_is_ptr: p2, elem_align: a2 }
+                && o1 == o2 && e1 == e2 && l1 == l2 && p1 == p2 && a1 == a2 && (!m2 || m1)
+        }
+        .PoolPtr { obj: o1, layout: ly1, elem_size: e1, is_mut: m1, len_vid: l1 } => {
+            tgt is .PoolPtr { obj: o2, layout: ly2, elem_size: e2, is_mut: m2, len_vid: l2 }
+                && o1 == o2 && ly1 == ly2 && e1 == e2 && l1 == l2 && (!m2 || m1)
+        }
+        .TypedPtr { obj: o1, layout: ly1, min_bytes: mb1, is_mut: m1 } => {
+            tgt is .TypedPtr { obj: o2, layout: ly2, min_bytes: mb2, is_mut: m2 }
+                && o1 == o2 && ly1 == ly2 && mb2 <= mb1 && (!m2 || m1)
+        }
+        .VramPtr { obj: o1, elem_size: e1, is_mut: m1, len_vid: l1 } => {
+            tgt is .VramPtr { obj: o2, elem_size: e2, is_mut: m2, len_vid: l2 }
+                && o1 == o2 && e1 == e2 && l1 == l2 && (!m2 || m1)
+        }
+        .StackSlot { slot_id: s1 } => tgt is .StackSlot { slot_id: s2 } && s1 == s2
+        .GlobalPtr { gid: g1, size: sz1, is_mut: m1 } => {
+            tgt is .GlobalPtr { gid: g2, size: sz2, is_mut: m2 } && g1 == g2 && sz1 == sz2 && (!m2 || m1)
+        }
+        .RawPtr => false
+    }
+}
+
+/// Height-2 PoolTag lattice: `Const < { Untagged, Pool(L) } < Conflict` (E0359).
+@derive(Eq, Show)
+pub enum PoolTag {
+    Const
+    Untagged
+    Pool(str)
+    Conflict
+}
+
+pub fn PoolTag.join(a: PoolTag, b: PoolTag) -> PoolTag {
+    if a is .Const { return b.clone() }
+    if b is .Const { return a.clone() }
+    if a is .Conflict || b is .Conflict { return .Conflict }
+    if a is .Untagged && b is .Untagged { return .Untagged }
+    if a is .Pool(la) {
+        if b is .Pool(lb) && la == lb { return .Pool(la.clone()) }
+    }
+    .Conflict
+}
+
+pub fn PoolTag.subsumed_by(src: PoolTag, tgt: PoolTag) -> bool {
+    if tgt is .Conflict || src is .Const { return true }
+    match src {
+        .Untagged => tgt is .Untagged
+        .Pool(la) => tgt is .Pool(lb) && la == lb
+        _ => false
+    }
+}
+
+pub fn PoolTag.combine_alu(a: PoolTag, b: PoolTag) -> PoolTag {
+    if a is .Const { return b.clone() }
+    if b is .Const { return a.clone() }
+    if a is .Conflict || b is .Conflict { return .Conflict }
+    if a is .Pool(la) {
+        if b is .Pool(lb) && la == lb { return .Pool(la.clone()) }
+        return .Conflict
+    }
+    if b is .Pool(_) { return .Conflict }
+    .Untagged
+}
+
+pub fn PoolTag.allows_pool(tag: PoolTag, expected_layout: str) -> bool {
+    match tag {
+        .Const => true
+        .Pool(la) => la == expected_layout
+        .Untagged | .Conflict => false
+    }
+}
+
+/// Strictly disjoint I/O vs GPU in-flight ownership sets (Round 9 P0-4!).
+pub struct InFlightState {
+    pub io: Set<u32>
+    pub gpu: Set<u32>
+}
+
+pub fn InFlightState.empty() -> InFlightState {
+    InFlightState { io: Set.new(), gpu: Set.new() }
+}
+
+pub fn InFlightState.is_in_flight(st: InFlightState, obj: u32) -> bool {
+    st.io.contains(obj) || st.gpu.contains(obj)
+}
+
+pub fn InFlightState.submit_io(mut st: InFlightState, obj: u32, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    if st.is_in_flight(obj) {
+        diags.push(mallow.diag.Diag.at("E0346", span, "cannot submit buffer for I/O while already in-flight"))
+        return
+    }
+    let _ = st.io.insert(obj)
+}
+
+pub fn InFlightState.reclaim_io(mut st: InFlightState, obj: u32, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    if st.gpu.contains(obj) {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0346", span,
+            "cannot reclaim GPU in-flight buffer with `<IoReclaim />`",
+            "GPU-dispatched buffers are tracked in `gpu_in_flight` and must be reclaimed with `<GpuWait />`"
+        ))
+        return
+    }
+    let _ = st.io.remove(obj)
+}
+
+pub fn InFlightState.submit_gpu(mut st: InFlightState, obj: u32, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    if st.is_in_flight(obj) {
+        diags.push(mallow.diag.Diag.at("E0346", span, "cannot dispatch buffer to GPU while already in-flight"))
+        return
+    }
+    let _ = st.gpu.insert(obj)
+}
+
+pub fn InFlightState.wait_gpu(mut st: InFlightState) {
+    st.gpu = Set.new()
+}
+
+pub fn InFlightState.subsumed_by(src: InFlightState, tgt: InFlightState) -> bool {
+    for x in src.io.items_view() {
+        if !tgt.io.contains(x) { return false }
+    }
+    for x in src.gpu.items_view() {
+        if !tgt.gpu.contains(x) { return false }
+    }
+    true
+}
+
+/// Non-stack pointer-store ban (`E0358`, Round 7 P0-3).
+pub fn check_scalar_store_cap(val_cap: RegCap, span: mallow.diag.Span, ctx: str, mut diags: Vec<mallow.diag.Diag>) {
+    if !val_cap.is_int() {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0358", span,
+            "cannot store pointer or derived pointer capability into memory ($ctx)",
+            "Mallow forbids storing pointers in memory; store pure scalars or `index<u32 in Layout>`"
+        ))
+    }
+}

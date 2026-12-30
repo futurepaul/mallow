@@ -1,0 +1,442 @@
+namespace mallow.emit
+
+priv const ABI_VERSION: str = "mw-abi-v2-flat-sysv64"
+
+priv fn abi_digest(text: str) -> str {
+    let hex = mallow.runtime.sha256_hex(std.bytes.of_str(text))
+    let prefix: view str = hex[0..16]
+    prefix.to_owned()
+}
+
+priv fn abi_identifier(name: str) -> str {
+    let bytes: Vec<u8> = []
+    for b in std.bytes.of_str(name) {
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+            bytes.push(b)
+        } else {
+            bytes.push(95)
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn abi_export(pr: mallow.ir.IrProc) -> bool {
+    pr.is_export && !(pr.kind is .Gpu)
+}
+
+// The non-recursive IR stores array and slice elements as display strings.
+// An index element uses its integer representation in C, but its domain is
+// still a dependency of the ABI, even through an array.
+priv fn index_element(label: str) -> Option<(str, str)> {
+    if !label.starts_with("index<") || !label.ends_with(">") { return .None }
+    let inner: view str = label[6..(label.len() - 1)]
+    let parts = inner.to_owned().split(" in ")
+    let domain = if parts.len() == 2 { parts[1].clone() } else { "" }
+    .Some((parts[0].clone(), domain))
+}
+
+priv fn abi_dependency(ty: mallow.ir.IrType, mut pending: Vec<str>) {
+    match ty {
+        .Prim(_) => {}
+        .Enum { name, .. } | .Layout(name) => pending.push(name.clone())
+        .Ptr { target_name, .. } => pending.push(target_name.clone())
+        .Pool { layout_name, .. } => pending.push(layout_name.clone())
+        .Index { pool_layout, .. } => pending.push(pool_layout.clone())
+        .Slice { elem_label, .. } | .Array { elem_label, .. }
+        | .Vram { elem_label, .. } | .Buffer { elem_label, .. } => {
+            if index_element(elem_label) is .Some(index) {
+                pending.push(index.1)
+            } else {
+                pending.push(elem_label.clone())
+            }
+        }
+    }
+}
+
+priv fn abi_enum(en: mallow.ir.FrozenEnum) -> str {
+    let variants: Vec<str> = []
+    for key in en.variants.keys_view() {
+        if en.variants.get_cloned(key) is .Some(v) {
+            variants.push("$key=$v")
+        }
+    }
+    variants.sort()
+    "enum ${en.name}:${en.repr.name()}{${std.text.join(variants, ",")}}"
+}
+
+priv fn abi_layout(fl: mallow.ir.FrozenLayout) -> str {
+    let out = "layout ${fl.name}:${fl.size}:${fl.align}{"
+    for f in fl.fields {
+        let ty = abi_type(f.ty, f.distinct_name)
+        out.push("${f.name}:${f.offset}:${f.size}:${f.align}:$ty;")
+    }
+    out.push("}")
+    out
+}
+
+priv fn abi_type(ty: mallow.ir.IrType, distinct: str) -> str {
+    if distinct.is_empty() { ty.display() } else { "distinct $distinct:${ty.display()}" }
+}
+
+// Frozen predicates retain resolved constants. Refer to parameters by position
+// so a spelling change alone never invalidates a header.
+priv fn abi_atom(pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom, positional: bool = true) -> str {
+    match atom {
+        .Param(name) | .ParamLen(name) => {
+            let suffix = if atom is .ParamLen(_) { ".len" } else { "" }
+            if !positional { return "$name$suffix" }
+            for i in 0..pr.abi_params.len() {
+                if pr.abi_params[i].name == name { return "p$i$suffix" }
+            }
+            "$name$suffix"
+        }
+        .Const(value) => "$value"
+        .Ret => "ret"
+    }
+}
+
+priv fn abi_signature(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> str {
+    let params: Vec<str> = []
+    let sig = ir.index.proc_by_name.get_cloned(pr.name)
+    for i in 0..pr.abi_params.len() {
+        let tag = if sig is .Some(pi) { ir.index.procs[pi].params[i].distinct_name.clone() } else { "" }
+        params.push(abi_type(pr.abi_params[i].ty, tag))
+    }
+    let tag = if sig is .Some(pi) { ir.index.procs[pi].ret_distinct.clone() } else { "" }
+    let ret = abi_type(pr.ret_ty, tag)
+    let out = "proc ${pr.name}(${std.text.join(params, ",")})->$ret"
+    let clauses: Vec<str> = []
+    for pred in pr.requires_preds {
+        clauses.push("${abi_atom(pr, pred.lhs)} ${pred.op.symbol()} ${abi_atom(pr, pred.rhs)}")
+    }
+    clauses.sort()
+    for clause in clauses { out.push(" requires $clause") }
+    out
+}
+
+/// First 64 bits of SHA-256 over the signature and its transitive type definitions.
+/// Parameter names, source spans, declaration order and procedure bodies are excluded.
+pub fn compute_proc_abi_hash(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> str {
+    let pending: Vec<str> = []
+    let sig = abi_signature(ir, pr)
+    for p in pr.abi_params { abi_dependency(p.ty, mut pending) }
+    abi_dependency(pr.ret_ty, mut pending)
+    // Visit each definition once, including self-referencing indices.
+    let seen: Set<str> = Set.new()
+    let records: Vec<str> = []
+    let i: u64 = 0
+    while i < pending.len() {
+        let name = pending[i].clone()
+        i += 1
+        if seen.contains(name) { continue }
+        seen.insert(name.clone())
+        if ir.index.layout_by_name.get_cloned(name) is .Some(li) {
+            let layout = ir.index.layouts[li]
+            records.push(abi_layout(layout))
+            for field in layout.fields { abi_dependency(field.ty, mut pending) }
+        } else if ir.index.enum_by_name.get_cloned(name) is .Some(ei) {
+            records.push(abi_enum(ir.index.enums[ei]))
+        } else if ir.index.distinct_types.get_view(name) is .Some(d) {
+            records.push("distinct $name:${d.base.name()}")
+        }
+    }
+    records.sort()
+    abi_digest("$ABI_VERSION\n$sig\n${std.text.join(records, "\n")}")
+}
+
+/// Include all types exposed by the header, even in layout-only modules.
+pub fn compute_module_abi_hash(ir: mallow.ir.IrModule) -> str {
+    let records: Vec<str> = []
+    for name in ir.index.distinct_types.keys_view() {
+        if ir.index.distinct_types.get_view(name) is .Some(d) {
+            records.push("distinct $name:${d.base.name()}")
+        }
+    }
+    for en in ir.index.enums { records.push(abi_enum(en)) }
+    for fl in ir.index.layouts { records.push(abi_layout(fl)) }
+    for pr in ir.procs {
+        if abi_export(pr) { records.push(abi_signature(ir, pr)) }
+    }
+    records.sort()
+    abi_digest("$ABI_VERSION\nmodule\n${std.text.join(records, "\n")}")
+}
+
+priv fn abi_symbols(ir: mallow.ir.IrModule, mod_name: str) -> Vec<(str, str)> {
+    let result: Vec<(str, str)> = []
+    for pr in ir.procs {
+        if abi_export(pr) {
+            let hash = compute_proc_abi_hash(ir, pr)
+            result.push(("__mw_abi_${pr.name}_$hash", hash))
+        }
+    }
+    let hash = compute_module_abi_hash(ir)
+    result.push(("__mw_abi_mod_${abi_identifier(mod_name)}_$hash", hash))
+    result
+}
+
+/// Append to emit_gas output. No code or changes to procedure sizes.
+pub fn emit_abi_fingerprint_asm(ir: mallow.ir.IrModule, mod_name: str) -> str {
+    let out = "\n.section .rodata\n.p2align 3\n"
+    for item in abi_symbols(ir, mod_name) {
+        let sym = item.0
+        out.push(".globl $sym\n.type $sym, @object\n$sym:\n  .quad 0x${item.1}\n.size $sym, 8\n")
+    }
+    out
+}
+
+priv fn c_primitive(pt: mallow.syntax.PrimType) -> str {
+    match pt {
+        .U8 => "uint8_t"
+        .I8 => "int8_t"
+        .U16 => "uint16_t"
+        .I16 => "int16_t"
+        .U32 => "uint32_t"
+        .I32 => "int32_t"
+        .U64 => "uint64_t"
+        .I64 => "int64_t"
+        .F32 => "float"
+        .Bool => "bool"
+        .Void => "void"
+        .F16 => "_Float16"
+        .F32x4 => "float __attribute__((vector_size(16)))"
+        .U32x4 => "uint32_t __attribute__((vector_size(16)))"
+        .V128 => "uint8_t __attribute__((vector_size(16)))"
+        .V256 => "uint8_t __attribute__((vector_size(32)))"
+        .V512 => "uint8_t __attribute__((vector_size(64)))"
+    }
+}
+
+priv fn c_element(label: str) -> str {
+    if index_element(label) is .Some(index) { return c_element(index.0) }
+    if mallow.syntax.PrimType.parse(label) is .Some(pt) {
+        return c_primitive(pt)
+    }
+    label.clone()
+}
+
+priv fn c_pointer(elem: str, is_mut: bool) -> str {
+    let base = c_element(elem)
+    if is_mut { "$base *" } else { "const $base *" }
+}
+
+priv fn c_handle_name(kind: str, elem: str, is_mut: bool) -> str {
+    let prefix = if is_mut { "mw_mut_" } else { "mw_" }
+    let label = if index_element(elem) is .Some(index) { index.0 } else { elem.clone() }
+    "${prefix}${kind}_${label}_t"
+}
+
+priv fn c_type(ty: mallow.ir.IrType) -> str {
+    match ty {
+        .Prim(pt) => c_primitive(pt)
+        .Enum { name, .. } | .Layout(name) => name.clone()
+        .Index { repr, .. } => c_primitive(repr)
+        .Ptr { target_name, is_mut, is_bare } => {
+            c_pointer(if is_bare { "void" } else { target_name }, is_mut)
+        }
+        .Pool { layout_name, is_mut } => c_handle_name("pool", layout_name, is_mut)
+        .Slice { elem_label, is_mut, .. } | .Vram { elem_label, is_mut, .. }
+        | .Buffer { elem_label, is_mut, .. } => c_handle_name("slice", elem_label, is_mut)
+        .Array { elem_label, .. } => c_element(elem_label)
+    }
+}
+
+priv fn c_handle_pointer(ty: mallow.ir.IrType) -> str {
+    match ty {
+        .Pool { layout_name, is_mut } => c_pointer(layout_name, is_mut)
+        .Slice { elem_label, is_mut, .. } | .Vram { elem_label, is_mut, .. }
+        | .Buffer { elem_label, is_mut, .. } => c_pointer(elem_label, is_mut)
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Ptr { .. } | .Array { .. } => c_type(ty)
+    }
+}
+
+priv fn emit_c_handles(mut out: str, kind: str, elem: str) {
+    let guard = "MW_DEFINED_${kind}_$elem"
+    out.push("#ifndef $guard\n#define $guard\n")
+    for writable in [false, true] {
+        let name = c_handle_name(kind, elem, writable)
+        let ptr = c_pointer(elem, writable)
+        out.push("typedef struct { ${ptr}ptr; size_t len; } $name;\n")
+    }
+    out.push("#endif\n")
+}
+
+priv fn emit_c_enum(mut out: str, en: mallow.ir.FrozenEnum) {
+    let guard = "MW_ENUM_${en.name}_${abi_digest(abi_enum(en))}"
+    out.push("\n#ifndef $guard\n#define $guard\n")
+    out.push("typedef ${c_primitive(en.repr)} ${en.name};\n")
+    for key in en.variants.keys_view() {
+        if en.variants.get_cloned(key) is .Some(v) {
+            let name = "${en.name}_$key"
+            // C99 enumerators must fit int. Keep wider values constant expressions.
+            if v >= -2147483648 && v <= 2147483647 {
+                out.push("enum { $name = $v };\n")
+            } else {
+                let value = if v == std.i64.MIN { "INT64_MIN" } else { "$v" }
+                out.push("#define $name ((${en.name})($value))\n")
+            }
+        }
+    }
+    out.push("#endif\n")
+}
+
+priv fn c_field_name(name: str) -> str {
+    // In particular, MatchReceipt.class is a valid Mallow field.
+    let keywords = " alignas alignof asm auto break case catch char class const constexpr continue default delete do double else enum explicit extern false float for friend goto if inline int long namespace new operator private protected public register restrict return short signed sizeof static struct switch template this throw true try typedef typename union unsigned using virtual void volatile while "
+    if keywords.contains(" $name ") { "mw_$name" } else { name.clone() }
+}
+
+priv fn emit_c_layout(mut out: str, idx: mallow.ir.ModuleIndex, fl: mallow.ir.FrozenLayout) {
+    let name = fl.name
+    let guard = "MW_LAYOUT_${name}_${abi_digest(abi_layout(fl))}"
+    let packed = for f in fl.fields {
+        if f.align < mallow.ir.ir_type_size_align(idx, f.ty).1 { break true }
+    } else { false }
+    let attr = if packed { "packed, " } else { "" }
+    out.push("\n#ifndef $guard\n#define $guard\n")
+    out.push("struct __attribute__((${attr}aligned(${fl.align}))) $name {\n")
+    for f in fl.fields {
+        let suffix = if f.ty is .Array { count, .. } { "[$count]" } else { "" }
+        out.push("    ${c_type(f.ty)} ${c_field_name(f.name)}$suffix;\n")
+    }
+    out.push("};\n")
+    out.push("MW_ABI_ASSERT(sizeof($name) == ${fl.size}, \"$name size\");\n")
+    out.push("MW_ABI_ASSERT(MW_ABI_ALIGNOF($name) == ${fl.align}, \"$name alignment\");\n")
+    for f in fl.fields {
+        let field = c_field_name(f.name)
+        out.push("MW_ABI_ASSERT(offsetof($name, $field) == ${f.offset}, \"$name.$field offset\");\n")
+        out.push("MW_ABI_ASSERT(sizeof((($name *)0)->$field) == ${f.size}, \"$name.$field size\");\n")
+    }
+    out.push("#endif\n")
+}
+
+// A two-word C aggregate can skip r9 when only one integer register remains.
+// Only the inline wrapper takes aggregates. The external ABI always takes words.
+priv fn emit_c_proc(mut out: str, pr: mallow.ir.IrProc) {
+    let raw: Vec<str> = []
+    let wrapped: Vec<str> = []
+    let args: Vec<str> = []
+    for p in pr.abi_params {
+        let name = "arg_${p.name}"
+        let decl = "${c_type(p.ty)} $name"
+        wrapped.push(decl.clone())
+        if p.ty.is_fat_handle() {
+            raw.push("${c_handle_pointer(p.ty)}ptr_${p.name}")
+            raw.push("size_t len_${p.name}")
+            args.push("$name.ptr")
+            args.push("$name.len")
+        } else {
+            raw.push(decl.clone())
+            args.push(name.clone())
+        }
+    }
+    if raw.is_empty() {
+        raw.push("void")
+        wrapped.push("void")
+    }
+    let ret = c_type(pr.ret_ty)
+    let prefix = if pr.ret_ty is .Prim(.Void) { "" } else { "return " }
+    out.push("\n")
+    for pred in pr.requires_preds {
+        out.push("/* requires: ${abi_atom(pr, pred.lhs, false)} ${pred.op.symbol()} ${abi_atom(pr, pred.rhs, false)} */\n")
+    }
+    out.push("extern $ret ${pr.name}(${std.text.join(raw, ", ")});\n")
+    out.push("static inline $ret mw_${pr.name}(${std.text.join(wrapped, ", ")}) {\n")
+    out.push("    ${prefix}${pr.name}(${std.text.join(args, ", ")});\n}\n")
+}
+
+/// Generate a standalone GCC/Clang SysV64 header for the module's exported CPU ABI.
+pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
+    let out = """
+        /* Generated by mallow bindgen --c. */
+        #pragma once
+        #include <stdint.h>
+        #include <stddef.h>
+        #include <stdbool.h>
+
+        #ifdef __cplusplus
+        extern "C" {
+        #define MW_ABI_ASSERT static_assert
+        #define MW_ABI_ALIGNOF alignof
+        #elif __STDC_VERSION__ >= 201112L
+        #define MW_ABI_ASSERT _Static_assert
+        #define MW_ABI_ALIGNOF _Alignof
+        #else
+        #define MW_ABI_ASSERT __extension__ _Static_assert
+        #define MW_ABI_ALIGNOF __alignof__
+        #endif
+        MW_ABI_ASSERT(sizeof(void *) == 8, "Mallow requires 64-bit pointers");
+        """
+    out.push("\n")
+    for name in ir.index.distinct_types.keys_view() {
+        if ir.index.distinct_types.get_view(name) is .Some(d) {
+            out.push("typedef ${c_primitive(d.base)} $name;\n")
+        }
+    }
+    for en in ir.index.enums { emit_c_enum(mut out, en) }
+    for fl in ir.index.layouts {
+        out.push("#ifndef MW_FWD_${fl.name}\n#define MW_FWD_${fl.name}\n")
+        out.push("typedef struct ${fl.name} ${fl.name};\n#endif\n")
+    }
+    for elem in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "bool"] {
+        emit_c_handles(mut out, "slice", elem)
+    }
+    for en in ir.index.enums { emit_c_handles(mut out, "slice", en.name) }
+    for fl in ir.index.layouts {
+        emit_c_handles(mut out, "pool", fl.name)
+        emit_c_handles(mut out, "slice", fl.name)
+    }
+    // Freeze places by-value dependencies before their users.
+    for fl in ir.index.layouts { emit_c_layout(mut out, ir.index, fl) }
+
+    // A discarded expression like (void)sym leaves no relocation at -O2.
+    // Pin one table per translation unit, outside the wrappers' hot paths.
+    let symbols = abi_symbols(ir, mod_name)
+    out.push("\n")
+    for item in symbols { out.push("extern const uint64_t ${item.0};\n") }
+    out.push("#if defined(__has_attribute)\n#if __has_attribute(retain)\n__attribute__((retain))\n#endif\n#endif\n")
+    out.push("static const uint64_t *const mw_abi_refs_${abi_identifier(mod_name)}[] __attribute__((used)) = {\n")
+    for item in symbols { out.push("    &${item.0},\n") }
+    out.push("};\n")
+    for pr in ir.procs {
+        if abi_export(pr) { emit_c_proc(mut out, pr) }
+    }
+    out.push("\n#undef MW_ABI_ASSERT\n#undef MW_ABI_ALIGNOF\n#ifdef __cplusplus\n}\n#endif\n")
+    out
+}
+
+/// Standalone paired output: blood run mallow.emit.main -- --c input.mlw -o path/prefix
+/// The prefix basename identifies the module regardless of the output directory.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 || args[0] != "--c" || args[2] != "-o" || args[3].is_empty() || args[3].ends_with("/") {
+            std.sys.Stdio.eprintln("usage: bindgen --c <file.mlw> -o <output-prefix>")
+            return 2
+        }
+        let src = std.sys.Fs.read_text(args[1])?
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        if !comp.diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(comp.diags, args[1], src))
+            return 1
+        }
+        let verified = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
+        if !verified.diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(verified.diags, args[1], src))
+            return 1
+        }
+        let prefix = args[3]
+        let parts = prefix.split("/")
+        let name = parts[parts.len() - 1]
+        let xm = lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0)) catch {
+            mallow.emit.X86LowerError { message } => {
+                std.sys.Stdio.eprintln("error[x86]: $message")
+                return 1
+            }
+        }
+        let gas = emit_gas(xm)
+        gas.push(emit_abi_fingerprint_asm(comp.ir, name))
+        std.sys.write_text("$prefix.s", gas)?
+        std.sys.write_text("$prefix.h", generate_c_header(comp.ir, name))?
+        0
+    }
+}

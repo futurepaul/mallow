@@ -1,0 +1,155 @@
+// examples/gpu_offload.mlw
+// GPU Milestone 1: Verified One-Shot GPU Offload to NVIDIA PTX (zero nvcc / CUDA Toolkit!).
+//
+// Heterogeneous host + GPU module (`target x86_64, ptx;`):
+// - 4 statically verified GPU kernels (0 runtime bounds checks, 0 divergent barriers):
+//     1. `png_up_gpu`        — verified GPU port of Assemblium's RFC 2083 PNG Up scanline filter
+//     2. `saxpy_f32`         — FP32 FMA vector kernel (`fma.rn.f32`)
+//     3. `workgroup_sum_f32` — shared-memory tree reduction (`shared tile: [f32; 256]`, uniform `barrier()`)
+//     4. `ascii_match_gpu`   — `gpucc`-inspired parallel case-insensitive ASCII byte classifier
+// - Host `io proc` dispatchers demonstrating `<GpuDispatch>` + `<GpuWait />` with verified
+//   `InFlight` slice ownership (`E0346`) and disjoint mutable aliasing (`E0348`).
+
+target x86_64, ptx;
+
+const WG_SIZE = 256;
+
+law gpu_workgroup_pow2 {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// 1. Verified GPU port of Assemblium's PNG Filter Type 2 (Up):
+//    row[i] = (row[i] + prev[i]) mod 256 for all i < min(row.len, prev.len).
+gpu proc png_up_gpu(row: mut buffer<u8>, prev: buffer<u8>)
+workgroup(WG_SIZE)
+{
+  lease gid: index<u32> = global_id.x;
+  if gid >= row.len { return; }
+  if gid >= prev.len { return; }
+  lease r: u32 = row[gid];
+  lease p: u32 = prev[gid];
+  r += p;
+  row[gid] = r;
+}
+
+// 2. Classic FP32 SAXPY kernel using explicit hardware FMA (`fma.rn.f32`):
+//    y[i] = fma(a, x[i], y[i]) for all i < min(x.len, y.len).
+gpu proc saxpy_f32(a: f32, x: buffer<f32>, y: mut buffer<f32>)
+workgroup(WG_SIZE)
+{
+  lease gid: index<u32> = global_id.x;
+  if gid >= x.len { return; }
+  if gid >= y.len { return; }
+  lease xv: f32 = x[gid];
+  lease yv: f32 = y[gid];
+  fma.rn.f32 yv, a, xv, yv;
+  y[gid] = yv;
+}
+
+// 3. Verified shared-memory tree reduction:
+//    Each workgroup of 256 threads sums its 256-element tile into `block_sums[group_id.x]`.
+//    Statically proves:
+//      - `tile[tid]` in-bounds (`local_id.x ∈ [0, 255] < 256`)
+//      - `tile[tid + stride]` in-bounds inside `if tid < stride` (`stride ∈ [1, 128] => tid + stride ∈ [1, 255] < 256`)
+//      - `barrier()` reached under uniform control flow (0 warp deadlock hazards!)
+gpu proc workgroup_sum_f32(src: buffer<f32>, block_sums: mut buffer<f32>)
+workgroup(WG_SIZE)
+{
+  shared tile: [f32; 256];
+  lease tid: index<u32> = local_id.x;
+  lease gid: index<u32> = global_id.x;
+  lease acc: f32 = 0.0;
+  if gid < src.len {
+    acc = src[gid];
+  }
+  tile[tid] = acc;
+
+  lease stride: u32 = 128;
+  while stride > 0 {
+    barrier();
+    if tid < stride {
+      lease other: u32 = tid + stride;
+      lease lhs: f32 = tile[tid];
+      lease rhs: f32 = tile[other];
+      tile[tid] = lhs + rhs;
+    }
+    stride >>= 1;
+  }
+
+  if tid == 0 {
+    lease bid: index<u32> = group_id.x;
+    if bid < block_sums.len {
+      block_sums[bid] = tile[0];
+    }
+  }
+}
+
+// 4. `gpucc`-inspired parallel case-insensitive ASCII byte classifier:
+//    Folds 'A'..'Z' -> 'a'..'z' without corrupting non-alpha bytes, writes 1 if byte == target_lo else 0.
+gpu proc ascii_match_gpu(haystack: buffer<u8>, flags: mut buffer<u8>, target_lo: u32)
+workgroup(WG_SIZE)
+{
+  lease gid: index<u32> = global_id.x;
+  if gid >= haystack.len { return; }
+  if gid >= flags.len { return; }
+  lease ch: u32 = haystack[gid];
+  if ch >= 65 {
+    if ch <= 90 {
+      ch |= 32;
+    }
+  }
+  lease matched: u32 = 0;
+  if ch == target_lo {
+    matched = 1;
+  }
+  flags[gid] = matched;
+}
+
+// Host-side verified GPU offload dispatchers (`target x86_64`):
+// Host slices become `InFlight` at `<GpuDispatch>` (touching before `<GpuWait />` is E0346!)
+// and are cleanly reclaimed at `<GpuWait />`.
+// `grid` specifies the exact 1D workgroup (CTA) count (`gridDim.x` / `%nctaid.x`):
+// for `workgroup(256)` with 1 element/thread, `grid = ceil(len / 256)`.
+export io proc offload_png_up(row: mut slice<u8>, prev: slice<u8>) {
+  if row.len == 0 { return; }
+  lease ctas: u64 = row.len;
+  ctas -= 1;
+  ctas >>= 8;
+  ctas += 1;
+  <GpuDispatch kernel={png_up_gpu} grid={ctas} args={(row, prev)} />
+  <GpuWait />
+  return;
+}
+
+export io proc offload_saxpy(a: f32, x: slice<f32>, y: mut slice<f32>) {
+  if y.len == 0 { return; }
+  lease ctas: u64 = y.len;
+  ctas -= 1;
+  ctas >>= 8;
+  ctas += 1;
+  <GpuDispatch kernel={saxpy_f32} grid={ctas} args={(a, x, y)} />
+  <GpuWait />
+  return;
+}
+
+export io proc offload_workgroup_sum(src: slice<f32>, block_sums: mut slice<f32>) {
+  if src.len == 0 { return; }
+  lease ctas: u64 = src.len;
+  ctas -= 1;
+  ctas >>= 8;
+  ctas += 1;
+  <GpuDispatch kernel={workgroup_sum_f32} grid={ctas} args={(src, block_sums)} />
+  <GpuWait />
+  return;
+}
+
+export io proc offload_ascii_match(haystack: slice<u8>, flags: mut slice<u8>, target_lo: u32) {
+  if haystack.len == 0 { return; }
+  lease ctas: u64 = haystack.len;
+  ctas -= 1;
+  ctas >>= 8;
+  ctas += 1;
+  <GpuDispatch kernel={ascii_match_gpu} grid={ctas} args={(haystack, flags, target_lo)} />
+  <GpuWait />
+  return;
+}

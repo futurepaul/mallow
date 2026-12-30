@@ -1,0 +1,2296 @@
+namespace mallow.emit
+
+@derive(Copy, Eq, Show)
+pub enum CertMode {
+    Shadow
+    Inproc
+}
+
+/// Certificate and optional CLI diagnostics.
+pub struct LeanCertReport {
+    pub certified_procs: Vec<str>
+    pub skipped_unsafe: Vec<str>
+    pub cert_wire: Vec<u8>
+    pub cert_text: str
+    pub lean_stdout: str
+    // Present only after Lean accepts this entire object against cert_wire.
+    pub verified_elf: Option<Vec<u8>> = .None
+}
+
+/// Failure modes for Lean 4 certification (fail-closed!).
+pub struct CertError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum CertRegCap {
+    Scalar
+    RawPtr
+    PtrRegion { rid: u32, min_bytes: u32, writable: bool }
+    SliceRegion { rid: u32, len_val: u32, elem_size: u32, writable: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CertFlagFact {
+    None
+    CmpVals { w: mallow.isa.MachWidth, lhs: u32, rhs: u32 }
+    CmpImm { w: mallow.isa.MachWidth, lhs: u32, imm: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct CertSlot {
+    off: i64
+    vid: u32
+    cap: CertRegCap
+}
+
+@derive(Copy, Eq, Show)
+priv struct CertDiff {
+    lhs: u32
+    rhs: u32
+    offset: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CertSum {
+    a: u32
+    b: u32
+    sum: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct CertScale {
+    scaled: u32
+    idx: u32
+    stride: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CertIv {
+    lo: u64
+    hi: u64
+}
+
+priv fn CertIv.full() -> CertIv { CertIv { lo: 0, hi: mallow.verify.U64_MAX_U64 } }
+priv fn CertIv.u32_any() -> CertIv { CertIv { lo: 0, hi: mallow.verify.U32_MAX_U64 } }
+priv fn CertIv.u16_any() -> CertIv { CertIv { lo: 0, hi: mallow.verify.U16_MAX_U64 } }
+priv fn CertIv.u8_any() -> CertIv { CertIv { lo: 0, hi: mallow.verify.U8_MAX_U64 } }
+priv fn CertIv.singleton(v: u64) -> CertIv { CertIv { lo: v, hi: v } }
+
+priv fn CertIv.trunc_bits(iv: CertIv, bits: u8) -> CertIv {
+    if bits >= 64 { return iv }
+    let m = (1u64 << bits.to_u64()) - 1
+    if iv.hi <= m { iv } else { CertIv { lo: 0, hi: m } }
+}
+
+priv fn CertIv.add_u64(a: CertIv, b: CertIv) -> CertIv {
+    if a.lo <= mallow.verify.U64_MAX_U64 - b.lo && a.hi <= mallow.verify.U64_MAX_U64 - b.hi {
+        CertIv { lo: a.lo + b.lo, hi: a.hi + b.hi }
+    } else {
+        CertIv.full()
+    }
+}
+
+priv fn CertIv.sub_u64(a: CertIv, b: CertIv) -> CertIv {
+    if a.lo >= b.hi {
+        CertIv { lo: a.lo - b.hi, hi: a.hi - b.lo }
+    } else {
+        CertIv.full()
+    }
+}
+
+priv fn CertIv.bit_and(a: CertIv, b: CertIv) -> CertIv {
+    let hi = if a.hi <= b.hi { a.hi } else { b.hi }
+    CertIv { lo: 0, hi }
+}
+
+priv fn CertIv.bit_or(a: CertIv, b: CertIv) -> CertIv {
+    let lo = if a.lo >= b.lo { a.lo } else { b.lo }
+    CertIv { lo, hi: mallow.verify.U64_MAX_U64 }
+}
+
+priv fn CertIv.bit_xor(a: CertIv, b: CertIv) -> CertIv {
+    if a.lo == a.hi && b.lo == b.hi { CertIv.singleton(a.lo ^ b.lo) } else { CertIv.full() }
+}
+
+priv fn CertIv.shl_const(a: CertIv, k: u64, bits: u8) -> CertIv {
+    if k >= bits.to_u64() { return CertIv.singleton(0) }
+    let m: u64 = if bits >= 64 { mallow.verify.U64_MAX_U64 } else { (1u64 << bits.to_u64()) - 1 }
+    if a.hi <= (m >> k) {
+        CertIv { lo: a.lo << k, hi: a.hi << k }
+    } else {
+        CertIv { lo: 0, hi: m }
+    }
+}
+
+priv fn CertIv.shr_const(a: CertIv, k: u64, bits: u8) -> CertIv {
+    if k >= bits.to_u64() { return CertIv.singleton(0) }
+    let tr = a.trunc_bits(bits)
+    CertIv { lo: tr.lo >> k, hi: tr.hi >> k }
+}
+
+priv fn CertIv.join(a: CertIv, b: CertIv) -> CertIv {
+    CertIv { lo: if a.lo <= b.lo { a.lo } else { b.lo }, hi: if a.hi >= b.hi { a.hi } else { b.hi } }
+}
+
+priv fn CertIv.widen(prev: CertIv, next: CertIv) -> CertIv {
+    CertIv {
+        lo: if next.lo < prev.lo { 0 } else { prev.lo }
+        hi: if next.hi > prev.hi { mallow.verify.U64_MAX_U64 } else { prev.hi }
+    }
+}
+
+priv fn CertIv.refine_lt(a: CertIv, k: u64) -> CertIv {
+    if k == 0 { return a }
+    let nh = if a.hi <= k - 1 { a.hi } else { k - 1 }
+    CertIv { lo: if a.lo <= nh { a.lo } else { nh }, hi: nh }
+}
+
+priv fn CertIv.refine_le(a: CertIv, k: u64) -> CertIv {
+    let nh = if a.hi <= k { a.hi } else { k }
+    CertIv { lo: if a.lo <= nh { a.lo } else { nh }, hi: nh }
+}
+
+priv fn CertIv.refine_gt(a: CertIv, k: u64) -> CertIv {
+    if k == mallow.verify.U64_MAX_U64 { return a }
+    let nl = if a.lo >= k + 1 { a.lo } else { k + 1 }
+    CertIv { lo: nl, hi: if nl <= a.hi { a.hi } else { nl } }
+}
+
+priv fn CertIv.refine_ge(a: CertIv, k: u64) -> CertIv {
+    let nl = if a.lo >= k { a.lo } else { k }
+    CertIv { lo: nl, hi: if nl <= a.hi { a.hi } else { nl } }
+}
+
+priv fn CertIv.subsumed_by(src: CertIv, tgt: CertIv) -> bool {
+    src.lo >= tgt.lo && src.hi <= tgt.hi
+}
+
+@derive(Copy, Eq)
+priv struct CertPrefix {
+    k: Option<mallow.isa.MachMaskReg>
+    vid: u32
+    count: u32
+    bits: u32
+}
+
+priv struct CertAbs {
+    mask_prefixes: Vec<CertPrefix> = []
+    reg_vals: Vec<u32>
+    reg_caps: Vec<CertRegCap>
+    ivs: Map<u32, CertIv>
+    tnums: Map<u32, mallow.verify.Tnum>
+    diffs: Vec<CertDiff>
+    sums: Vec<CertSum>
+    scaled: Vec<CertScale>
+    sext32: Vec<u32>
+    live_rids: Vec<u32>
+    pending: Vec<u32> = []
+    flags: CertFlagFact
+    rdx_sign_ext: Option<mallow.isa.MachWidth>
+    sp_delta: i64
+    slots: Vec<CertSlot>
+    next_val: u32
+}
+
+/// Shared result of abstract interpretation. Both encoders consume exactly
+/// these states and edge hints. Caller slots and intervals are implicit.
+priv struct ProcCert {
+    proc_index: u64
+    transfers: bool
+    total_stack: u32
+    globals: Vec<X86Global>
+    retained: Vec<u32>
+    invs: Vec<CertAbs>
+    fall: Vec<Vec<(u32, u32)>>
+    branch: Vec<Vec<(u32, u32)>>
+}
+
+/// Inproc builds only MWC1. Shadow also renders the legacy CLI certificate.
+pub fn serialize_lean_cert(
+    ir: mallow.ir.IrModule, xm: X86Module, mode: CertMode = .Shadow
+) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert } {
+    if !(ir.target is .X86_64) {
+        return .Err(CertError { message: "Lean 4 certification requires target `x86_64`" })
+    }
+    if xm.has_gpu_procs || ir.index.has_gpu_target {
+        return .Err(CertError {
+            message: "mixed x86_64 + ptx / `gpu proc` modules fail closed under MachCheck (PTX kernels are not yet Lean-certified)"
+        })
+    }
+
+    // Pre-pass: collect local safe proc names, external `CallSafe` imports, transitive
+    // `transfers` flags, and exact `total_stack_bytes` (including extern return-address cost!).
+    let local_safe: Set<str> = Set.new()
+    for pr in xm.procs {
+        if pr.body is .Unsafe { declared: false, .. } {
+            return .Err(CertError {
+                message: "proc '${pr.name}' contains an unproved `<Unsafe>` block (rejected under `--certify`)"
+            })
+        }
+        if pr.body is .Safe(insns) {
+            // Only text projection needs a separate structural probe.
+            // The MWC1 decoder checks every instruction before certification.
+            if mode is .Shadow {
+                let status = mallow.verify.check_mach_insns(insns)
+                if !(status is .Ok) {
+                    return .Err(CertError { message: "proc '${pr.name}': Lean rejected MachInsn stream ($status)" })
+                }
+            }
+            let _ = local_safe.insert(pr.name.clone())
+        }
+    }
+    let extern_imports: Vec<(str, bool)> = []
+    let seen_ext_imp: Set<str> = Set.new()
+    let proc_transfers: Map<str, bool> = Map.new()
+    let proc_total_stack: Map<str, u32> = Map.new()
+    let proc_globals_map: Map<str, Vec<u32>> = Map.new()
+    for pr in xm.procs {
+        let .Safe(insns) = pr.body else { continue }
+        let tr = false
+        let calls_import = false
+        let tot = pr.total_stack_bytes
+        if pr.local_stack_bytes > tot { tot = pr.local_stack_bytes }
+        for ins in insns {
+            if ins is .IoSubmit { .. } | .IoReclaim { .. } {
+                tr = true
+            } else if ins is .CallSafe { callee, io: is_io, .. } {
+                let .Some(name) = pr.callee_symbols.get_cloned(callee.to_u64()) else {
+                    return .Err(CertError { message: "proc '${pr.name}': unknown callee ID $callee" })
+                }
+                if is_io { tr = true }
+                if local_safe.contains(name) { continue }
+                if pr.stack_callees.contains(callee) {
+                    return .Err(CertError { message: "opaque import '$name' has no checked stack argument contract" })
+                }
+                calls_import = true
+                if seen_ext_imp.insert(name.clone()) { extern_imports.push((name.clone(), is_io)) }
+                tot = std.num.max(tot, pr.local_stack_bytes + 8)
+            }
+        }
+        proc_transfers.insert(pr.name.clone(), tr)
+        proc_total_stack.insert(pr.name.clone(), tot)
+        let gids = pr.used_globals.clone()
+        // A scalar import may access every public global, even if this
+        // procedure never addresses one directly (Module.globalsAvailable).
+        if calls_import {
+            for g in xm.globals {
+                if g.is_export && !gids.contains(g.rid) { gids.push(g.rid) }
+            }
+        }
+        proc_globals_map.insert(pr.name.clone(), gids)
+    }
+    // Fixed-point propagate `transfers`, `total_stack_bytes`, and `used_globals` across internal calls
+    for _ in 0..xm.procs.len() + 1 {
+        let changed = false
+        for pr in xm.procs {
+            if pr.body is .Unsafe { .. } { continue }
+            let tr = proc_transfers.get_cloned(pr.name) ?? false
+            let tot = proc_total_stack.get_cloned(pr.name) ?? pr.total_stack_bytes
+            let gids = proc_globals_map.get_cloned(pr.name) ?? []
+            for name in pr.callee_symbols {
+                if proc_transfers.get_cloned(name) is .Some(ctr) {
+                    if ctr && !tr {
+                        tr = true
+                        changed = true
+                    }
+                }
+                if proc_total_stack.get_cloned(name) is .Some(ctot) {
+                    let need = pr.local_stack_bytes + 8 + ctot
+                    if need > tot {
+                        tot = need
+                        changed = true
+                    }
+                }
+                if proc_globals_map.get_cloned(name) is .Some(cgids) {
+                    for cg in cgids {
+                        if !gids.contains(cg) {
+                            gids.push(cg)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            proc_transfers.insert(pr.name.clone(), tr)
+            proc_total_stack.insert(pr.name.clone(), tot)
+            proc_globals_map.insert(pr.name.clone(), gids)
+        }
+        if !changed { break }
+    }
+
+    let certified_procs: Vec<str> = []
+    let skipped_unsafe: Vec<str> = []
+    let bundles: Vec<ProcCert> = []
+    let max_stack_bound: u32 = 0
+
+    for pi in 0..xm.procs.len() {
+        let pr = xm.procs[pi]
+        let .Safe(insns) = pr.body else {
+            skipped_unsafe.push(pr.name.clone())
+            continue
+        }
+        let eff_tr = proc_transfers.get_cloned(pr.name) ?? false
+        let eff_tot = proc_total_stack.get_cloned(pr.name) ?? pr.total_stack_bytes
+        let eff_gids = proc_globals_map.get_cloned(pr.name) ?? pr.used_globals.clone()
+        match build_proc_cert(xm.globals, pi, pr, insns, eff_tr, eff_tot, eff_gids) {
+            .Err(e) => { return .Err(e) }
+            .Ok(bundle) => {
+                if eff_tot > max_stack_bound {
+                    max_stack_bound = eff_tot
+                }
+                certified_procs.push(pr.name.clone())
+                bundles.push(move bundle)
+            }
+        }
+    }
+
+    if certified_procs.is_empty() {
+        return .Err(CertError { message: "no safe x86-64 procedures available to certify" })
+    }
+
+    let wire = encode_cert_module_wire(xm, max_stack_bound, extern_imports, bundles) catch {
+        e => return .Err(e)
+    }
+    let out: str = ""
+    if mode is .Shadow {
+        out.push("STACKBOUND $max_stack_bound\n")
+        for imp in extern_imports {
+            let io_b = if imp.1 { "1" } else { "0" }
+            out.push("EXTERN ${imp.0} $io_b\n")
+        }
+        for g in xm.globals {
+            if g.is_export {
+                let wr = if g.is_mut { "1" } else { "0" }
+                out.push("PUBLIC ${g.rid} ${g.size} $wr ${g.align} -\n")
+            }
+        }
+        for b in bundles {
+            let pr = xm.procs[b.proc_index]
+            let .Safe(insns) = pr.body else { return .Err(CertError { message: "unsafe certificate bundle" }) }
+            match render_proc_cert(pr, insns, b) {
+                .Ok(text) => out.push(text)
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+
+    .Ok(LeanCertReport {
+        certified_procs
+        skipped_unsafe
+        cert_wire: wire
+        cert_text: out
+        lean_stdout: ""
+    })
+}
+
+/// Locate the compiled Lean 4 `mallow-cert` binary.
+pub fn find_mallow_cert_bin(root: str = ".") -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("MALLOW_CERT_BIN") is .Some(p) {
+        if !p.is_empty() && (std.sys.Fs.exists(p) ?? false) {
+            return .Some(p)
+        }
+    }
+    let candidates: Vec<str> = [
+        "$root/lean/.lake/build/bin/mallow-cert",
+        "$root/../lean/.lake/build/bin/mallow-cert",
+    ]
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Compare MWC1 against the independent subprocess text parser in shadow mode.
+pub fn certify_with_lean(
+    ir: mallow.ir.IrModule,
+    xm: X86Module,
+    mode: CertMode = .Shadow
+) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    certify_with_policy(ir, xm, mallow.verify.public_policy_wire(ir), mode)
+}
+
+pub fn certify_with_policy(
+    ir: mallow.ir.IrModule, xm: X86Module, policy: [u8], mode: CertMode
+) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let report = match serialize_lean_cert(ir, xm, mode) {
+        .Ok(r) => r
+        .Err(e) => { return .Err(e) }
+    }
+    // A wholly safe proof module has a canonical direct object. Check the
+    // bytes and the certificate in one pass. Mixed modules still have only
+    // a certificate for the safe subset, and shadow mode compares parsers.
+    if mode is .Inproc && report.skipped_unsafe.is_empty() {
+        let elf = match emit_x86_elf64(xm) {
+            .Ok(bytes) => bytes
+            .Err(e) => return .Err(CertError { message: e.message })
+        }
+        let status = mallow.verify.check_object_wire_inproc(policy, report.cert_wire, elf)
+        if !(status is .Ok) { return .Err(CertError { message: "in-process Lean object: $status" }) }
+        report.verified_elf = .Some(move elf)
+        return .Ok(move report)
+    }
+    match check_lean_cert(policy, report.cert_wire, report.cert_text, mode) {
+        .Ok(stdout) => report.lean_stdout = stdout
+        .Err(e) => return .Err(e)
+    }
+    .Ok(report)
+}
+
+/// In shadow mode a normal rejection must agree too, including its exit code.
+pub fn check_lean_cert(
+    policy: [u8], wire: [u8], text: str, mode: CertMode
+) -> Result<str, CertError> needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let status = mallow.verify.check_cert_wire_inproc(policy, wire)
+    if status is .InitError | .LimitExceeded {
+        return .Err(CertError { message: "in-process Lean checker failed: $status" })
+    }
+    if mode is .Inproc {
+        if status is .Ok { return .Ok("") }
+        return .Err(CertError { message: "in-process Lean certificate: $status" })
+    }
+
+    let .Some(bin) = find_mallow_cert_bin() else {
+        return .Err(CertError {
+            message: "Lean 4 certifier binary `mallow-cert` not found (set MALLOW_CERT_BIN or build `lean/`)"
+        })
+    }
+
+    let tmp_dir = std.r#test.TempDir.with_prefix("mallow_cert_") catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(CertError { message: "failed to create temp cert dir: $kind" })
+        }
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp_dir)
+    let cert_path = std.path.join(tmp_dir.path(), "module.cert")
+    std.sys.write_text(cert_path, text) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(CertError { message: "failed to write cert file: $kind" })
+        }
+    }
+
+    let cmd = std.sys.command(bin)
+    cmd.args = ["certify", cert_path]
+    cmd.env = .Some(["LEAN_NUM_THREADS=1", "LEAN_STACK_SIZE_KB=65536"])
+    cmd.timeout_ns = 30_000_000_000
+
+    let run_res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(CertError { message: "failed to run mallow-cert: $kind" })
+        }
+        std.sys.Nonzero { output, .. } => output
+    }
+    let msg = if !run_res.stderr.is_empty() { run_res.stderr } else { run_res.stdout }
+    let external: mallow.verify.MachCheckStatus = match run_res.status {
+        .Code { code: 0 } => .Ok
+        .Code { code: 1 } => .Rejected
+        .Code { code: 2 } => .ParseError
+        failure => return .Err(CertError { message: "mallow-cert failed ($failure):\n$msg" })
+    }
+    if status != external {
+        // Diagnose binary/text drift separately from a stale CLI. This
+        // extra verdict is diagnostic only and can never enable acceptance.
+        let local_text = mallow.verify.check_cert_text_inproc(text)
+        return .Err(CertError {
+            message: "Lean checker disagreement: MWP1+MWC1=$status, mallow-cert=$external, embedded text=$local_text\n$msg"
+        })
+    }
+    if !(status is .Ok) {
+        return .Err(CertError { message: "mallow-cert rejected certificate:\n$msg" })
+    }
+    .Ok(run_res.stdout)
+}
+
+// =========================================================================
+// Single-Proc Forward Abstract Interpreter Matching `MallowCert/Certify.lean`
+// =========================================================================
+
+priv fn cert_entry_cap(entry: X86EntryCap) -> CertRegCap {
+    match entry {
+        .Scalar => .Scalar
+        .Ptr { rid, min_bytes, writable } => .PtrRegion { rid, min_bytes, writable }
+        .Slice { rid, len_val, elem_size, writable } => .SliceRegion { rid, len_val, elem_size, writable }
+    }
+}
+
+priv fn build_proc_cert(
+    globals: Vec<X86Global>,
+    proc_index: u64,
+    pr: X86Proc,
+    insns: [mallow.isa.MachInsn],
+    transfers: bool,
+    eff_total_stack: u32,
+    eff_gids: Vec<u32>
+) -> Result<ProcCert, CertError> {
+    let n = insns.len()
+    if n == 0 {
+        return .Err(CertError { message: "empty instruction list in proc '${pr.name}'" })
+    }
+
+    // Collect global specs referenced by this proc (and transitively by any local callees)
+    let proc_globals: Vec<X86Global> = []
+    // Keep retained global IDs in source declaration order for MWP1.
+    for g in globals {
+        if eff_gids.contains(g.rid) { proc_globals.push(g.clone()) }
+    }
+
+    // Entry state strictly satisfies `Module.lean`'s `entryShape`:
+    // regVals[r] == r, spDelta == 0, nextVal == 16 + caller_args.len(), flags == none,
+    // slots == caller_args slots, intervals == [] (upper bits of stack words are unspecified)
+    let entry_vals: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let entry_caps: Vec<CertRegCap> = []
+    let live_rids: Vec<u32> = []
+    for g in proc_globals {
+        if !live_rids.contains(g.rid) {
+            live_rids.push(g.rid)
+        }
+    }
+    for r in 0..16 {
+        let cap = cert_entry_cap(pr.entry_caps[r])
+        if cap.region() is .Some(rid) && !live_rids.contains(rid) { live_rids.push(rid) }
+        entry_caps.push(cap)
+    }
+
+    let caller_slots: Vec<CertSlot> = []
+    for ca in pr.caller_args {
+        let ccap = cert_entry_cap(ca.cap)
+        if ccap.region() is .Some(rid) && !live_rids.contains(rid) { live_rids.push(rid) }
+        caller_slots.push(CertSlot { off: ca.off, vid: ca.vid, cap: ccap })
+    }
+    let min_next_val: u32 = 16 + pr.caller_args.len().to_u32()
+
+    let entry_live_rids = live_rids.clone()
+    let entry = CertAbs {
+        reg_vals: entry_vals
+        reg_caps: entry_caps
+        ivs: Map.new()
+        tnums: Map.new()
+        diffs: []
+        sums: []
+        scaled: []
+        sext32: []
+        live_rids
+        flags: .None
+        rdx_sign_ext: .None
+        sp_delta: 0
+        slots: caller_slots.clone()
+        next_val: min_next_val
+    }
+
+    // Mark true loop headers via iterative DFS back-edges (avoids false loop headers on backward layout edges!)
+    let is_loop_header: Vec<bool> = Vec.filled(n, false)
+    let pred_count: Vec<u32> = Vec.filled(n, 0u32)
+    let succ_list: Vec<Vec<u64>> = Vec.filled(n, [])
+    for pc in 0..n {
+        let ins = insns[pc]
+        if !(ins is .Jmp { .. } | .Ret | .Trap) && pc + 1 < n {
+            pred_count[pc + 1] += 1
+            succ_list[pc].push(pc + 1)
+        }
+        if ins is .Jmp { target_pc, .. } | .Jcc { target_pc, .. } {
+            let t = target_pc.to_u64()
+            if t < n {
+                // A branch to fallthrough still has two distinct postconditions.
+                pred_count[t] += 1
+                if !succ_list[pc].contains(t) { succ_list[pc].push(t) }
+            }
+        }
+    }
+    if n > 0 {
+        let color: Vec<u8> = Vec.filled(n, 0u8)
+        let dfs_node: Vec<u64> = [0]
+        let dfs_edge: Vec<u64> = [0]
+        color[0] = 1
+        while !dfs_node.is_empty() {
+            let top = dfs_node.len() - 1
+            let u = dfs_node[top]
+            let ei = dfs_edge[top]
+            if ei < succ_list[u].len() {
+                dfs_edge[top] = ei + 1
+                let v = succ_list[u][ei]
+                if color[v] == 1 {
+                    is_loop_header[v] = true
+                } else if color[v] == 0 {
+                    color[v] = 1
+                    dfs_node.push(v)
+                    dfs_edge.push(0)
+                }
+            } else {
+                color[u] = 2
+                dfs_node.truncate(top)
+                dfs_edge.truncate(top)
+            }
+        }
+    }
+
+    // Forward fixpoint over PCs 0..n-1 (deduplicated FIFO queue for rapid nested-loop convergence)
+    let invs: Vec<Option<CertAbs>> = Vec.filled(n, .None)
+    let visits: Vec<u32> = Vec.filled(n, 0u32)
+    invs[0] = .Some(entry)
+    let worklist: Vec<u64> = [0]
+    let in_wl: Vec<bool> = Vec.filled(n, false)
+    if n > 0 { in_wl[0] = true }
+    let wl_head: u64 = 0
+    let budget: u32 = n.to_u32() * 128 + 4096
+
+    while wl_head < worklist.len() {
+        if budget == 0 {
+            return .Err(CertError { message: "certificate fixpoint did not converge for '${pr.name}'" })
+        }
+        budget -= 1
+        let pc = worklist[wl_head]
+        wl_head += 1
+        in_wl[pc] = false
+
+        let .Some(cur) = invs[pc].clone() else { continue }
+        let stepped = step_cert_abs(pc, move cur, insns[pc], proc_globals)
+        let succs: Vec<(u64, CertAbs)> = []
+        if stepped.0 is .Some(f) {
+            succs.push(f)
+        }
+        if stepped.1 is .Some(b) {
+            succs.push(b)
+        }
+
+        for sc in move succs {
+            let tgt = sc.0
+            if tgt >= n {
+                continue
+            }
+            let post = sc.1
+            fix_next_val(mut post, min_next_val)
+            let changed = false
+            match invs[tgt].clone() {
+                .None => {
+                    invs[tgt] = .Some(post)
+                    visits[tgt] += 1
+                    changed = true
+                }
+                .Some(prev) => {
+                    if !cert_subsumed_identity(post, prev, min_next_val) {
+                        let next_inv = if pred_count[tgt] <= 1 {
+                            post
+                        } else {
+                            let widen = (is_loop_header[tgt] && visits[tgt] >= 2) || visits[tgt] >= 8
+                            let latch: Option<mallow.isa.MachCond> = if pc > tgt && insns[pc] is .Jcc { cond, .. } { .Some(cond) } else { .None }
+                            let merged = join_cert_abs(prev, post, widen, latch)
+                            fix_next_val(mut merged, min_next_val)
+                            merged
+                        }
+                        invs[tgt] = .Some(next_inv)
+                        visits[tgt] += 1
+                        changed = true
+                    }
+                }
+            }
+            if changed && !in_wl[tgt] {
+                in_wl[tgt] = true
+                worklist.push(tgt)
+            }
+        }
+    }
+
+    // Fill unreachable PCs cleanly
+    let final_invs: Vec<CertAbs> = []
+    for pc in 0..n {
+        if invs[pc].clone() is .Some(inv) {
+            final_invs.push(inv)
+        } else {
+            final_invs.push(CertAbs {
+                reg_vals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                reg_caps: Vec.filled(16, .Scalar)
+                ivs: Map.new()
+                tnums: Map.new()
+                diffs: []
+                sums: []
+                scaled: []
+                sext32: []
+                live_rids: entry_live_rids.clone()
+                flags: .None
+                rdx_sign_ext: .None
+                sp_delta: 0
+                slots: caller_slots.clone()
+                next_val: min_next_val
+            })
+        }
+    }
+
+    let retained: Vec<u32> = []
+    if pr.is_io {
+        for g in proc_globals {
+            for pc in 0..n {
+                if insns[pc] is .Ret && !final_invs[pc].live_rids.contains(g.rid) {
+                    retained.push(g.rid)
+                    break
+                }
+            }
+        }
+    }
+    // Resolve both successor renamings before removing the implicit facts.
+    let fall: Vec<Vec<(u32, u32)>> = []
+    let branch: Vec<Vec<(u32, u32)>> = []
+    for pc in 0..n {
+        let stepped = step_cert_abs(pc, final_invs[pc].clone(), insns[pc], proc_globals)
+        fall.push(if stepped.0 is .Some(f) && f.0 < n {
+            compute_ren(f.1, final_invs[f.0], min_next_val)
+        } else { [] })
+        branch.push(if stepped.1 is .Some(b) && b.0 < n {
+            compute_ren(b.1, final_invs[b.0], min_next_val)
+        } else { [] })
+    }
+    if pr.is_export { final_invs[0].ivs = Map.new() }
+    if !pr.caller_args.is_empty() {
+        for pc in 0..n {
+            let slots = final_invs[pc].slots.filter { sl => sl.off < 0 }
+            final_invs[pc].slots = move slots
+        }
+    }
+    .Ok(ProcCert {
+        proc_index, transfers, total_stack: eff_total_stack, globals: proc_globals,
+        retained, invs: final_invs, fall, branch
+    })
+}
+
+priv fn render_proc_cert(
+    pr: X86Proc, insns: [mallow.isa.MachInsn], cert: ProcCert
+) -> Result<str, CertError> {
+    let n = insns.len()
+    let transfers = cert.transfers
+    let eff_total_stack = cert.total_stack
+    let io_bit = if pr.is_io { "1" } else { "0" }
+    let exp_bit = if pr.is_export { "1" } else { "0" }
+    let tr_bit = if transfers { "1" } else { "0" }
+    let out: str = "PROC ${pr.name} $io_bit $exp_bit $tr_bit\n"
+    // Every internal call costs at least the return address. The linked
+    // stack bound is therefore a decreasing rank even across module IDs.
+    out.push("STACK ${pr.local_stack_bytes} $eff_total_stack $eff_total_stack\n")
+    out.push("MAXRID ${pr.max_rid}\n")
+    for g in cert.globals {
+        let wr = if g.is_mut { "1" } else { "0" }
+        out.push("GLOBAL ${g.rid} ${g.size} $wr ${g.align} -\n")
+    }
+    for rid in cert.retained { out.push("RETAIN $rid\n") }
+    for ca in pr.caller_args {
+        let ty_tok = match ca.cap {
+            .Scalar => if ca.is_u32 { "u32" } else if ca.is_signed { "i64" } else { "u64" }
+            .Ptr { rid, min_bytes, writable } => {
+                let wr = if writable { "1" } else { "0" }
+                "ptr:$rid:$min_bytes:$wr:-"
+            }
+            .Slice { rid, len_val, elem_size, writable } => {
+                let wr = if writable { "1" } else { "0" }
+                "slice:$rid:$len_val:$elem_size:$wr"
+            }
+        }
+        out.push("CALLER_ARG ${ca.off} ${ca.vid} $ty_tok\n")
+    }
+    for ar in pr.stack_arrays {
+        out.push("STACK_ARR ${ar.base_off} ${ar.byte_len} ${ar.elem_bytes}\n")
+    }
+    out.push("PROG $n\n")
+    for pc in 0..n {
+        match serialize_cert_insn(insns[pc], pr.callee_symbols) {
+            .Ok(s) => out.push("INSN $pc $s\n")
+            .Err(e) => { return .Err(e) }
+        }
+    }
+
+    for pc in 0..n {
+        let inv = cert.invs[pc]
+        let sign = if inv.rdx_sign_ext is .Some(w) { w.cert_name() } else { "none" }
+        out.push("INV $pc ${inv.sp_delta} ${inv.next_val} $sign ${serialize_flag_fact(inv.flags)}\n")
+        out.push("  REGS")
+        for r in 0..16 {
+            out.push(" ${inv.reg_vals[r]}")
+        }
+        out.push("\n  CAPS")
+        for r in 0..16 {
+            out.push(" ${serialize_cert_cap(inv.reg_caps[r])}")
+        }
+        out.push("\n")
+        for k in inv.ivs.keys_view() {
+            if inv.ivs.get_cloned(k) is .Some(iv) {
+                out.push("  IV $k ${iv.lo} ${iv.hi}\n")
+            }
+        }
+        for k in inv.tnums.keys_view() {
+            if inv.tnums.get_cloned(k) is .Some(tn) {
+                out.push("  TN $k ${tn.value} ${tn.mask}\n")
+            }
+        }
+        for d in inv.diffs {
+            out.push("  DIFF ${d.lhs} ${d.rhs} ${d.offset}\n")
+        }
+        for sm in inv.sums {
+            out.push("  SUM ${sm.a} ${sm.b} ${sm.sum}\n")
+        }
+        for fact in inv.mask_prefixes {
+            let k = if fact.k is .Some(reg) { "${reg.number()}" } else { "-" }
+            out.push("  PREFIX $k ${fact.vid} ${fact.count} ${fact.bits}\n")
+        }
+        for v in inv.sext32 { out.push("  SEXT32 $v\n") }
+        for sc in inv.scaled {
+            out.push("  SCALED ${sc.scaled} ${sc.idx} ${sc.stride}\n")
+        }
+        if !inv.live_rids.is_empty() {
+            out.push("  LIVE")
+            for rid in inv.live_rids {
+                out.push(" $rid")
+            }
+            out.push("\n")
+        }
+        if !inv.pending.is_empty() {
+            out.push("  PENDING")
+            for rid in inv.pending { out.push(" $rid") }
+            out.push("\n")
+        }
+        for sl in inv.slots {
+            out.push("  SLOT ${sl.off} ${sl.vid} ${serialize_cert_cap(sl.cap)}\n")
+        }
+        render_ren(mut out, "FREN", cert.fall[pc])
+        render_ren(mut out, "BREN", cert.branch[pc])
+        out.push("ENDINV\n")
+    }
+    out.push("ENDPROC\n")
+    .Ok(out)
+}
+
+priv fn render_ren(mut out: str, tag: str, ren: Vec<(u32, u32)>) {
+    if ren.is_empty() { return }
+    out.push("  $tag")
+    for pair in ren { out.push(" ${pair.0}=${pair.1}") }
+    out.push("\n")
+}
+
+priv fn step_cert_abs(
+    pc: u64,
+    move cur: CertAbs,
+    ins: mallow.isa.MachInsn,
+    globals: Vec<X86Global>
+) -> (Option<(u64, CertAbs)>, Option<(u64, CertAbs)>) {
+    match ins {
+        .Nop | .Fence { .. } => (.Some((pc + 1, cur)), .None)
+        .Ret | .Trap => (.None, .None)
+        .Jmp { target_pc, .. } => (.None, .Some((target_pc.to_u64(), cur)))
+        .Jcc { cond, target_pc, .. } => {
+            let taken = refine_cert_cond(cur.clone(), cond, true)
+            let fall = refine_cert_cond(move cur, cond, false)
+            (.Some((pc + 1, fall)), .Some((target_pc.to_u64(), taken)))
+        }
+        .MovReg { w, dst, src } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            if w is .W64 {
+                set_cert_reg(mut st, d, st.reg_vals[s], st.reg_caps[s])
+            } else {
+                let sv = st.reg_vals[s]
+                let scap = st.reg_caps[s]
+                let iv = get_cert_iv(st, sv).trunc_bits(w.bits().to_u8())
+                let tn = get_cert_tn(st, sv).trunc_bits(w.bits().to_u8())
+                let cap = cert_cap_derived(scap, .Scalar)
+                write_cert_fresh(mut st, d, iv, tn, cap, true)
+                // Mirror Lean 4 `truncPost`: scalar `movReg w32` yields `DIFF fresh old 0` (`u32(i) <= i`)!
+                if (w is .W32) && (scap is .Scalar) {
+                    add_cert_diff(mut st, st.reg_vals[d], sv, 0)
+                }
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .MovImm { w, dst, imm } => {
+            let st = cur
+            let uv = imm.to_u64()
+            let iv = CertIv.singleton(uv & mallow.ir.scalar_mask(w.bits().to_u64()))
+            let tn = mallow.verify.Tnum.const_val(uv).trunc_bits(w.bits().to_u8())
+            write_cert_fresh(mut st, dst.to_u8().to_u64(), iv, tn, .Scalar, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .MovzxReg { dst_w, src_w, dst, src } => {
+            let st = cur
+            let s = src.to_u8().to_u64()
+            let sv = st.reg_vals[s]
+            let iv: CertIv = if dst_w is .W32 | .W64 {
+                match src_w {
+                    .W8 => CertIv.u8_any()
+                    .W16 => CertIv.u16_any()
+                    .W32 => CertIv.u32_any()
+                    .W64 => if dst_w is .W64 { get_cert_iv(st, sv) } else { CertIv.u32_any() }
+                }
+            } else {
+                CertIv.full()
+            }
+            let tn: mallow.verify.Tnum = if dst_w is .W32 | .W64 {
+                match src_w {
+                    .W8 => mallow.verify.Tnum.u8_any()
+                    .W16 => mallow.verify.Tnum { value: 0, mask: mallow.verify.U16_MAX_U64 }
+                    .W32 => mallow.verify.Tnum.u32_any()
+                    .W64 => if dst_w is .W64 { get_cert_tn(st, sv) } else { mallow.verify.Tnum.u32_any() }
+                }
+            } else {
+                mallow.verify.Tnum.unknown()
+            }
+            let cap = cert_cap_derived(st.reg_caps[s], .Scalar)
+            write_cert_fresh(mut st, dst.to_u8().to_u64(), iv, tn, cap, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .MovsxReg { dst_w, src_w, dst, src } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let old = get_cert_iv(st, st.reg_vals[s])
+            let iv = if dst_w is .W64 && old.lo == old.hi {
+                CertIv.singleton(mallow.ir.sign_extend_word(old.lo, src_w.bits().to_u64()).to_u64())
+            } else if dst_w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if dst_w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            let cap = cert_cap_derived(st.reg_caps[s], .Scalar)
+            write_cert_fresh(mut st, d, iv, tn, cap, true)
+            if dst_w is .W64 && src_w is .W32 { st.sext32.push(st.reg_vals[d]) }
+            (.Some((pc + 1, st)), .None)
+        }
+        .MovzxMem { dst_w, dst, mem } => {
+            let _ = dst_w
+            let st = cur
+            let iv = if mem.width is .W8 {
+                CertIv.u8_any()
+            } else {
+                CertIv.u16_any()
+            }
+            let tn = if mem.width is .W8 {
+                mallow.verify.Tnum.u8_any()
+            } else {
+                mallow.verify.Tnum { value: 0, mask: mallow.verify.U16_MAX_U64 }
+            }
+            write_cert_fresh(mut st, dst.to_u8().to_u64(), iv, tn, .Scalar, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .MovsxMem { dst_w, dst, .. } => {
+            let st = cur
+            let iv = if dst_w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if dst_w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, dst.to_u8().to_u64(), iv, tn, .Scalar, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .LoadMem { w, dst, .. } => {
+            let st = cur
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, dst.to_u8().to_u64(), iv, tn, .Scalar, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .StoreReg { .. } | .StoreImm { .. } => (.Some((pc + 1, cur)), .None)
+        .Lea { w, dst, mem } => {
+            let st = cur
+            let cap: CertRegCap = if w is .W64 && mem.addr.index.is_none() && mem.addr.disp == 0 {
+                if mem.addr.global_rid is .Some(gid) {
+                    let found: CertRegCap = .RawPtr
+                    for g in globals {
+                        if g.rid == gid {
+                            found = .PtrRegion { rid: gid, min_bytes: g.size, writable: g.is_mut }
+                        }
+                    }
+                    found
+                } else if mem.addr.base is .Some(br) {
+                    st.reg_caps[br.to_u8().to_u64()]
+                } else {
+                    .Scalar
+                }
+            } else {
+                .RawPtr
+            }
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, dst.to_u8().to_u64(), iv, tn, cap, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .AluReg { op, w, dst, src } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let old_dv = st.reg_vals[d]
+            let old_sv = st.reg_vals[s]
+            if d == s && (op is .Xor | .Sub) && (w is .W32 | .W64) {
+                write_cert_fresh(mut st, d, CertIv.singleton(0), mallow.verify.Tnum.const_val(0), .Scalar, false)
+            } else {
+                let bits = w.bits().to_u8()
+                let iv = if op is .Add {
+                    CertIv.add_u64(get_cert_iv(st, old_dv), get_cert_iv(st, old_sv)).trunc_bits(bits)
+                } else if w is .W32 {
+                    CertIv.u32_any()
+                } else {
+                    CertIv.full()
+                }
+                let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+                let cap = cert_cap_derived(st.reg_caps[d], st.reg_caps[s])
+                let rhs_iv = get_cert_iv(st, old_sv)
+                let can_sub_sum = (op is .Sub) && (w is .W64)
+                    && (rhs_iv.hi <= get_cert_iv(st, old_dv).lo || prove_cert_diff(st.diffs, old_sv, old_dv, 0))
+                write_cert_fresh(mut st, d, iv, tn, cap, false)
+                if can_sub_sum {
+                    let nv = st.reg_vals[d]
+                    st.sums.push(CertSum { a: nv, b: old_sv, sum: old_dv })
+                    add_cert_diff(mut st, nv, old_dv, rhs_iv.lo)
+                } else if (op is .Add) && (w is .W64) {
+                    // Mirror addBelowSum, including a transitive i < w <= limit.
+                    let nv = st.reg_vals[d]
+                    for se in st.sums.clone() {
+                        let i = if old_sv == se.b { old_dv } else if old_dv == se.b { old_sv } else { continue }
+                        if get_cert_iv(st, i).hi < get_cert_iv(st, se.a).lo || prove_cert_diff(st.diffs, i, se.a, 1) {
+                            add_cert_diff(mut st, nv, se.sum, 1)
+                        }
+                    }
+                }
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .AluImm { op, w, dst, imm } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let old_v = st.reg_vals[d]
+            let old_iv = get_cert_iv(st, old_v)
+            let old_tn = get_cert_tn(st, old_v)
+            let cap = cert_cap_derived(st.reg_caps[d], .Scalar)
+            let uv = imm.to_u64()
+            let bits = w.bits().to_u8()
+            let new_iv = match op {
+                .Add => CertIv.add_u64(old_iv, CertIv.singleton(uv)).trunc_bits(bits)
+                .Sub => CertIv.sub_u64(old_iv, CertIv.singleton(uv)).trunc_bits(bits)
+                .And => CertIv.bit_and(old_iv, CertIv.singleton(uv)).trunc_bits(bits)
+                .Or | .Xor => if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+                .Shl => CertIv.shl_const(old_iv, uv, bits)
+                .Shr => CertIv.shr_const(old_iv, uv, bits)
+                .Sar => if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            }
+            let new_tn = match op {
+                .Add => mallow.verify.Tnum.add(old_tn, mallow.verify.Tnum.const_val(uv)).trunc_bits(bits)
+                .And => mallow.verify.Tnum.bit_and(old_tn, mallow.verify.Tnum.const_val(uv)).trunc_bits(bits)
+                .Shl => mallow.verify.Tnum.shl_const(old_tn, uv, bits)
+                .Shr => mallow.verify.Tnum.shr_const(old_tn, uv, bits)
+                .Or => mallow.verify.Tnum.bit_or(old_tn, mallow.verify.Tnum.const_val(uv)).trunc_bits(bits)
+                .Sub | .Xor | .Sar => if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            }
+            write_cert_fresh(mut st, d, new_iv, new_tn, cap, false)
+            // Mirror `Certify.lean` `stepAluImmAbs`: propagate difference slack across `add w64 dst, k`!
+            if (w is .W64) && (op is .Add) && imm >= 0 {
+                let nv = st.reg_vals[d]
+                let k = imm.to_u64()
+                let existing = st.diffs.clone()
+                for e in existing {
+                    if e.lhs == old_v && e.offset >= k {
+                        add_cert_diff(mut st, nv, e.rhs, e.offset - k)
+                    }
+                }
+            } else if (w is .W64) && (op is .Sub) && uv <= old_iv.lo {
+                add_cert_diff(mut st, st.reg_vals[d], old_v, uv)
+            } else if (w is .W64) && (op is .Shl) && imm >= 1 && imm < 64 {
+                // Mirror `Certify.lean` `recordScale` for `shl w64 dst k`!
+                let stride = 1u64 << imm.to_u64()
+                st.scaled.push(CertScale { scaled: st.reg_vals[d], idx: old_v, stride })
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .ImulReg { w, dst, src } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, d, iv, tn, cert_cap_derived(st.reg_caps[d], st.reg_caps[s]), false)
+            (.Some((pc + 1, st)), .None)
+        }
+        .ImulImm { w, dst, src, imm } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let old_sv = st.reg_vals[s]
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, d, iv, tn, cert_cap_derived(st.reg_caps[s], .Scalar), false)
+            if (w is .W64) && imm > 0 {
+                st.scaled.push(CertScale { scaled: st.reg_vals[d], idx: old_sv, stride: imm.to_u64() })
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .Cqo { w } => {
+            let st = cur
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, 3, iv, tn, .Scalar, true)
+            st.rdx_sign_ext = .Some(w)
+            (.Some((pc + 1, st)), .None)
+        }
+        .DivU { w, .. } | .DivS { w, .. } => {
+            let st = cur
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, 0, iv, tn, .Scalar, false)
+            write_cert_fresh(mut st, 3, iv, tn, .Scalar, false)
+            (.Some((pc + 1, st)), .None)
+        }
+        .CmovReg { cond, w, dst, src } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let old_d = st.reg_vals[d]
+            let old_s = st.reg_vals[s]
+            let t = refine_cert_cond(st.clone(), cond, true)
+            let f = refine_cert_cond(st.clone(), cond, false)
+            let iv = CertIv.join(get_cert_iv(f, old_d), get_cert_iv(t, old_s)).trunc_bits(w.bits().to_u8())
+            let tn = mallow.verify.Tnum.join(get_cert_tn(f, old_d), get_cert_tn(t, old_s)).trunc_bits(w.bits().to_u8())
+            let cap = cert_cap_derived(st.reg_caps[d], st.reg_caps[s])
+            write_cert_fresh(mut st, d, iv, tn, cap, true)
+            if (w is .W64) || ((w is .W32) && get_cert_iv(t, old_s).hi <= 0xFFFF_FFFFu64
+                && get_cert_iv(f, old_d).hi <= 0xFFFF_FFFFu64) {
+                let fresh = st.reg_vals[d]
+                cmov_candidates(mut st, fresh, t, old_s, f, old_d)
+                cmov_candidates(mut st, fresh, f, old_d, t, old_s)
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .Bswap { w, dst } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, d, iv, tn, cert_cap_derived(st.reg_caps[d], .Scalar), true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .ScalarReg { op, w, dst, .. } | .ScalarMem { op, dst, mem: mallow.isa.MachMem { width: w, .. } } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            if op is .Crc32 {
+                write_cert_fresh(mut st, d, CertIv.u32_any(), mallow.verify.Tnum.u32_any(), .Scalar, true)
+                return (.Some((pc + 1, st)), .None)
+            }
+            let hi: u64 = if op is .Bsf | .Bsr {
+                if w is .W32 { 31 } else { 63 }
+            } else {
+                if w is .W32 { 32 } else { 64 }
+            }
+            let iv = CertIv { lo: 0, hi }
+            let tn = mallow.verify.Tnum.u8_any()
+            write_cert_fresh(mut st, d, iv, tn, .Scalar, false)
+            (.Some((pc + 1, st)), .None)
+        }
+        .TestReg { w, lhs, rhs } => {
+            let st = cur
+            st.flags = if lhs == rhs {
+                .CmpImm { w, lhs: st.reg_vals[lhs.to_u8().to_u64()], imm: 0 }
+            } else { .None }
+            (.Some((pc + 1, st)), .None)
+        }
+        .VecPtestMem { .. } | .CmpMem { .. } => {
+            let st = cur
+            st.flags = .None
+            (.Some((pc + 1, st)), .None)
+        }
+        .VecPure { op } => {
+            let st = cur
+            if op is .RR { op: .Vptest, .. } { st.flags = .None }
+            (.Some((pc + 1, st)), .None)
+        }
+        .VecLoadMasked { .. } | .VecStoreMasked { .. } | .VecLoad { .. } | .VecAluMem { .. } | .VecStore { .. } | .GprToVec { .. } => {
+            (.Some((pc + 1, cur)), .None)
+        }
+        .VecToGpr { dst, out_w, .. } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let iv = match out_w {
+                .W8 => CertIv.u8_any()
+                .W16 => CertIv.u16_any()
+                .W32 => CertIv.u32_any()
+                .W64 => CertIv.full()
+            }
+            let tn = match out_w {
+                .W8 => mallow.verify.Tnum.u8_any()
+                .W16 => mallow.verify.Tnum { value: 0, mask: mallow.verify.U16_MAX_U64 }
+                .W32 => mallow.verify.Tnum.u32_any()
+                .W64 => mallow.verify.Tnum.unknown()
+            }
+            write_cert_fresh(mut st, d, iv, tn, .Scalar, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .Bzhi { w, dst, src, count } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let c = count.to_u8().to_u64()
+            let cv = st.reg_vals[c]
+            let x = get_cert_iv(st, st.reg_vals[s])
+            let ones = mallow.ir.scalar_mask(w.bits().to_u64())
+            let known = x.lo == x.hi && (x.lo & ones) == ones && get_cert_iv(st, cv).hi <= 255
+            write_cert_fresh(mut st, d, CertIv.full(), mallow.verify.Tnum.unknown(),
+                cert_cap_derived(st.reg_caps[s], st.reg_caps[c]), false)
+            if known { st.mask_prefixes.push(CertPrefix { k: .None, vid: st.reg_vals[d], count: cv, bits: w.bits() }) }
+            (.Some((pc + 1, st)), .None)
+        }
+        .KmovFromGpr { w, dst, src } => {
+            let st = cur
+            let vid = st.reg_vals[src.to_u8().to_u64()]
+            let facts = st.mask_prefixes.filter { p => p.k != .Some(dst) }
+            for p in st.mask_prefixes {
+                if p.k.is_none() && p.vid == vid && w.bits() <= p.bits {
+                    facts.push(CertPrefix { k: .Some(dst), vid, count: p.count, bits: w.bits() })
+                }
+            }
+            st.mask_prefixes = move facts
+            (.Some((pc + 1, st)), .None)
+        }
+        .Shrx { w, dst, src, count } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let c = count.to_u8().to_u64()
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, d, iv, tn, cert_cap_derived(st.reg_caps[s], st.reg_caps[c]), true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .Shlx { w, dst, src, count } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let c = count.to_u8().to_u64()
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, d, iv, tn, cert_cap_derived(st.reg_caps[s], st.reg_caps[c]), true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .Sarx { w, dst, src, count } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let s = src.to_u8().to_u64()
+            let c = count.to_u8().to_u64()
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            write_cert_fresh(mut st, d, iv, tn, cert_cap_derived(st.reg_caps[s], st.reg_caps[c]), true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .UnaryNot { dst } | .Neg { dst, .. } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            write_cert_fresh(mut st, d, CertIv.full(), mallow.verify.Tnum.unknown(), cert_cap_derived(st.reg_caps[d], .Scalar), false)
+            (.Some((pc + 1, st)), .None)
+        }
+        .CmpReg { w, lhs, rhs } => {
+            let st = cur
+            st.flags = .CmpVals { w, lhs: st.reg_vals[lhs.to_u8().to_u64()], rhs: st.reg_vals[rhs.to_u8().to_u64()] }
+            (.Some((pc + 1, st)), .None)
+        }
+        .CmpImm { w, lhs, imm } => {
+            let st = cur
+            st.flags = .CmpImm { w, lhs: st.reg_vals[lhs.to_u8().to_u64()], imm: imm.to_u64() }
+            (.Some((pc + 1, st)), .None)
+        }
+        .StackStore { reg, disp, is_push } => {
+            let st = cur
+            let r = reg.to_u8().to_u64()
+            let sp = if is_push { st.sp_delta - 8 } else { st.sp_delta }
+            let addr = sp + disp
+            let kept: Vec<CertSlot> = []
+            for sl in st.slots {
+                if sl.off != addr {
+                    kept.push(sl)
+                }
+            }
+            kept.push(CertSlot { off: addr, vid: st.reg_vals[r], cap: st.reg_caps[r] })
+            st.sp_delta = sp
+            st.slots = kept
+            (.Some((pc + 1, st)), .None)
+        }
+        .StackLoad { reg, disp, is_pop } => {
+            let st = cur
+            let r = reg.to_u8().to_u64()
+            let addr = st.sp_delta + disp
+            let sp = if is_pop { st.sp_delta + 8 } else { st.sp_delta }
+            for sl in st.slots {
+                if sl.off == addr {
+                    set_cert_reg(mut st, r, sl.vid, sl.cap)
+                    break
+                }
+            }
+            let kept: Vec<CertSlot> = []
+            for sl in st.slots {
+                if sp <= sl.off {
+                    kept.push(sl)
+                }
+            }
+            st.sp_delta = sp
+            st.slots = kept
+            (.Some((pc + 1, st)), .None)
+        }
+        .CallerStackLoad { w, dst, caller_off } => {
+            let st = cur
+            let addr = 8 + caller_off.to_i64()
+            let d = dst.to_u8().to_u64()
+            for sl in st.slots {
+                if sl.off != addr { continue }
+                if w is .W64 {
+                    // Preserve slice-length identities on full caller-word copies.
+                    set_cert_reg(mut st, d, sl.vid, sl.cap)
+                } else {
+                    let cap = cert_cap_derived(sl.cap, .Scalar)
+                    write_cert_fresh(mut st, d, CertIv.u32_any(), mallow.verify.Tnum.u32_any(), cap, true)
+                }
+                break
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .StackArrLoad { w, dst, .. } => {
+            let st = cur
+            let iv = match w {
+                .W8 => CertIv.u8_any()
+                .W16 => CertIv.u16_any()
+                .W32 => CertIv.u32_any()
+                .W64 => CertIv.full()
+            }
+            let tn = match w {
+                .W8 => mallow.verify.Tnum.u8_any()
+                .W16 => mallow.verify.Tnum { value: 0, mask: mallow.verify.U16_MAX_U64 }
+                .W32 => mallow.verify.Tnum.u32_any()
+                .W64 => mallow.verify.Tnum.unknown()
+            }
+            write_cert_fresh(mut st, dst.to_u8().to_u64(), iv, tn, .Scalar, true)
+            (.Some((pc + 1, st)), .None)
+        }
+        .StackArrStore { .. } => (.Some((pc + 1, cur)), .None)
+        .AdjRsp { delta } => {
+            let st = cur
+            let sp = st.sp_delta + delta
+            let hi_sp = if sp >= st.sp_delta { sp } else { st.sp_delta }
+            let kept: Vec<CertSlot> = []
+            for sl in st.slots {
+                if hi_sp <= sl.off {
+                    kept.push(sl)
+                }
+            }
+            st.sp_delta = sp
+            st.flags = .None
+            st.slots = kept
+            (.Some((pc + 1, st)), .None)
+        }
+        .CallSafe { io: is_io, args, .. } => {
+            let st = cur
+            st.mask_prefixes.clear()
+            if is_io {
+                // Mirror Lean 4 `callLive`: I/O call consumes passed pointer/slice regions until reclaimed!
+                let dropped: Vec<u32> = []
+                for a in args {
+                    let reg_opt: Option<mallow.isa.MachReg> = match a {
+                        .Scalar => .None
+                        .Ptr { reg, .. } => .Some(reg)
+                        .Slice { ptr_reg, .. } => .Some(ptr_reg)
+                    }
+                    if reg_opt is .Some(rg) {
+                        if st.reg_caps[rg.to_u8().to_u64()].region() is .Some(rid) { dropped.push(rid) }
+                    }
+                }
+                if !dropped.is_empty() {
+                    let kept: Vec<u32> = []
+                    for id in st.live_rids {
+                        if !dropped.contains(id) {
+                            kept.push(id)
+                        }
+                    }
+                    st.live_rids = kept
+                    for id in dropped { if !st.pending.contains(id) { st.pending.push(id) } }
+                }
+            }
+            st.flags = .None
+            let caller_regs: Vec<u64> = [0, 2, 3, 4, 5, 8, 9, 10, 11]
+            for r in caller_regs {
+                write_cert_fresh(mut st, r, CertIv.full(), mallow.verify.Tnum.unknown(), .Scalar, false)
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .IoSubmit { reg } | .IoReclaim { reg } => {
+            let st = cur
+            if st.reg_caps[reg.to_u8().to_u64()].region() is .Some(rid) {
+                if ins is .IoSubmit { .. } {
+                    st.live_rids = st.live_rids.filter { x => x != rid }
+                    if !st.pending.contains(rid) { st.pending.push(rid) }
+                } else if !st.live_rids.contains(rid) {
+                    st.pending = st.pending.filter { x => x != rid }
+                    st.live_rids.push(rid)
+                }
+            }
+            (.Some((pc + 1, st)), .None)
+        }
+        .IncDec { is_inc, w, dst } => {
+            let op: mallow.isa.MachAluOp = if is_inc { .Add } else { .Sub }
+            step_cert_abs(pc, move cur, .AluImm { op, w, dst, imm: 1 }, globals)
+        }
+        .AluMem { dst, mem: mallow.isa.MachMem { width: w, .. }, .. } | .RotateCL { dst, w, .. } => {
+            let st = cur
+            let d = dst.to_u8().to_u64()
+            let iv = if w is .W32 { CertIv.u32_any() } else { CertIv.full() }
+            let tn = if w is .W32 { mallow.verify.Tnum.u32_any() } else { mallow.verify.Tnum.unknown() }
+            let count_cap = if ins is .RotateCL { .. } { st.reg_caps[2] } else { CertRegCap.Scalar }
+            write_cert_fresh(mut st, d, iv, tn, cert_cap_derived(st.reg_caps[d], count_cap), false)
+            (.Some((pc + 1, st)), .None)
+        }
+        .Xchg { lhs, rhs, .. } => cert_write_pair(pc, move cur, lhs, rhs, rhs)
+        .Mul { src, .. } => cert_write_pair(pc, move cur, .Rax, .Rdx, src)
+    }
+}
+
+priv fn cert_write_pair(
+    pc: u64, move st: CertAbs, lhs: mallow.isa.MachReg, rhs: mallow.isa.MachReg, src: mallow.isa.MachReg
+) -> (Option<(u64, CertAbs)>, Option<(u64, CertAbs)>) {
+    let l = lhs.to_u8().to_u64()
+    let cap = cert_cap_derived(st.reg_caps[l], st.reg_caps[src.to_u8().to_u64()])
+    write_cert_fresh(mut st, l, CertIv.full(), mallow.verify.Tnum.unknown(), cap, false)
+    write_cert_fresh(mut st, rhs.to_u8().to_u64(), CertIv.full(), mallow.verify.Tnum.unknown(), cap, false)
+    (.Some((pc + 1, st)), .None)
+}
+
+priv fn CertRegCap.region(cap: CertRegCap) -> Option<u32> {
+    match cap {
+        .PtrRegion { rid, .. } | .SliceRegion { rid, .. } => .Some(rid)
+        .RawPtr | .Scalar => .None
+    }
+}
+
+// Copies, reloads and fresh definitions all invalidate the RDX:RAX relation.
+priv fn set_cert_reg(mut st: CertAbs, reg: u64, v: u32, cap: CertRegCap) {
+    if reg == 0 || reg == 3 { st.rdx_sign_ext = .None }
+    st.reg_vals[reg] = v
+    st.reg_caps[reg] = cap
+}
+
+priv fn write_cert_fresh(
+    mut st: CertAbs,
+    reg_idx: u64,
+    iv: CertIv,
+    tn: mallow.verify.Tnum,
+    cap: CertRegCap,
+    keep_flags: bool
+) {
+    let v = st.next_val
+    st.next_val += 1
+    set_cert_reg(mut st, reg_idx, v, cap)
+    if iv != CertIv.full() {
+        st.ivs.insert(v, iv)
+    }
+    if tn != mallow.verify.Tnum.unknown() {
+        st.tnums.insert(v, tn)
+    }
+    if !keep_flags {
+        st.flags = .None
+    }
+}
+
+priv fn get_cert_iv(st: CertAbs, v: u32) -> CertIv {
+    st.ivs.get_cloned(v) ?? CertIv.full()
+}
+
+priv fn get_cert_tn(st: CertAbs, v: u32) -> mallow.verify.Tnum {
+    st.tnums.get_cloned(v) ?? mallow.verify.Tnum.unknown()
+}
+
+priv fn cert_cap_derived(a: CertRegCap, b: CertRegCap) -> CertRegCap {
+    if a is .Scalar && b is .Scalar { .Scalar } else { .RawPtr }
+}
+
+// Normalize signed comparisons to a < b or a <= b. The last result
+// authorizes an unsigned difference edge only if the signs must agree.
+priv fn signed_pair(w: mallow.isa.MachWidth, a: CertIv, b: CertIv, strict: bool) -> (CertIv, CertIv, bool) {
+    let sign: u64 = if w is .W32 { 0x8000_0000 } else { 0x8000_0000_0000_0000 }
+    if a.hi < sign || b.lo >= sign {
+        let left = if strict { a.refine_lt(b.hi) } else { a.refine_le(b.hi) }
+        let right = if strict { b.refine_gt(a.lo) } else { b.refine_ge(a.lo) }
+        if a.hi < sign { return (left, right.refine_lt(sign), true) }
+        return (left.refine_ge(sign), right, true)
+    }
+    if strict && b.hi == 0 { return (a.refine_ge(sign), b, false) }
+    let mask = if w is .W32 { std.u32.MAX.to_u64() } else { std.u64.MAX }
+    if strict && a.lo == mask { return (a, b.refine_lt(sign), false) }
+    (a, b, false)
+}
+
+priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bool) -> CertAbs {
+    let st = cur
+    let eff = if taken { cond } else { cond.neg() }
+    match st.flags {
+        .CmpVals { w, lhs, rhs } => {
+            let fits = (w is .W64) || ((w is .W32) && get_cert_iv(st, lhs).hi <= 0xFFFF_FFFFu64 && get_cert_iv(st, rhs).hi <= 0xFFFF_FFFFu64)
+            if fits {
+                match eff {
+                    .LtU => add_cert_diff(mut st, lhs, rhs, 1)
+                    .LeU => add_cert_diff(mut st, lhs, rhs, 0)
+                    .GtU => add_cert_diff(mut st, rhs, lhs, 1)
+                    .GeU => add_cert_diff(mut st, rhs, lhs, 0)
+                    .Eq => {
+                        add_cert_diff(mut st, lhs, rhs, 0)
+                        add_cert_diff(mut st, rhs, lhs, 0)
+                    }
+                    .LtS | .LeS | .GtS | .GeS => {
+                        let (x, y) = if eff is .LtS | .LeS { (lhs, rhs) } else { (rhs, lhs) }
+                        let strict = eff is .LtS | .GtS
+                        let (a, b, same) = signed_pair(w, get_cert_iv(st, x), get_cert_iv(st, y), strict)
+                        if b != CertIv.full() { st.ivs.insert(y, b) }
+                        if a != CertIv.full() { st.ivs.insert(x, a) }
+                        if same { add_cert_diff(mut st, x, y, if strict { 1 } else { 0 }) }
+                    }
+                    .Ne | .Sign | .NotSign => {}
+                }
+            }
+        }
+        .CmpImm { w, lhs, imm: raw } => {
+            let imm = if w is .W32 { raw & 0xFFFF_FFFFu64 } else { raw }
+            let liv = get_cert_iv(st, lhs)
+            let fits = (w is .W64) || ((w is .W32) && liv.hi <= 0xFFFF_FFFFu64)
+            if fits {
+                let new_iv = match eff {
+                    .LtU => CertIv.refine_lt(liv, imm)
+                    .LeU => CertIv.refine_le(liv, imm)
+                    .GtU => CertIv.refine_gt(liv, imm)
+                    .GeU => CertIv.refine_ge(liv, imm)
+                    .Eq => CertIv.singleton(imm)
+                    .Ne => {
+                        if imm == 0 { liv.refine_ge(1) }
+                        else if imm == mallow.ir.scalar_mask(w.bits().to_u64()) { liv.refine_lt(imm) }
+                        else { liv }
+                    }
+                    .LtS | .LeS => signed_pair(w, liv, CertIv.singleton(imm), eff is .LtS).0
+                    .GtS | .GeS => signed_pair(w, CertIv.singleton(imm), liv, eff is .GtS).1
+                    .Sign | .NotSign => liv
+                }
+                if new_iv != CertIv.full() {
+                    st.ivs.insert(lhs, new_iv)
+                }
+                if eff is .Eq {
+                    st.tnums.insert(lhs, mallow.verify.Tnum.const_val(imm))
+                }
+                // Mirror Lean 4 `refineCond` SUM -> DIFF derivation on `GeU` / `GtU`!
+                if (eff is .GeU) || ((eff is .GtU) && imm < mallow.verify.U64_MAX_U64) {
+                    let bound = if eff is .GtU { imm + 1 } else { imm }
+                    let existing_sums = st.sums.clone()
+                    for se in existing_sums {
+                        if se.b == lhs {
+                            add_cert_diff(mut st, se.a, se.sum, bound)
+                        } else if se.a == lhs {
+                            add_cert_diff(mut st, se.b, se.sum, bound)
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    st
+}
+
+// Mirror Lean cmovCandidates/cmovCheck. The originating arm supplies
+// the edge directly. The other can establish it by order or intervals.
+priv fn cmov_candidates(mut st: CertAbs, fresh: u32, arm: CertAbs, v: u32, other: CertAbs, alt: u32) {
+    for e in arm.diffs {
+        if e.lhs != v && e.rhs != v { continue }
+        let l = if e.lhs == v { alt } else { e.lhs }
+        let r = if e.rhs == v { alt } else { e.rhs }
+        let hi = get_cert_iv(other, l).hi
+        let lo = get_cert_iv(other, r).lo
+        let slack = if (hi <= lo && lo - hi >= e.offset) || prove_cert_diff(other.diffs, l, r, e.offset) {
+            e.offset
+        } else if e.offset > 0 && (hi <= lo || prove_cert_diff(other.diffs, l, r, 0)) {
+            0u64
+        } else { continue }
+        add_cert_diff(mut st, if e.lhs == v { fresh } else { e.lhs }, if e.rhs == v { fresh } else { e.rhs }, slack)
+    }
+}
+
+priv fn prove_cert_diff(diffs: Vec<CertDiff>, lhs: u32, rhs: u32, needed: u64) -> bool {
+    if lhs == rhs {
+        return needed == 0
+    }
+    for d in diffs {
+        if d.lhs == lhs && d.rhs == rhs && d.offset >= needed {
+            return true
+        }
+    }
+    // 2-hop transitive check: lhs + o1 <= mid && mid + o2 <= rhs
+    for d1 in diffs {
+        if d1.lhs == lhs {
+            for d2 in diffs {
+                if d2.lhs == d1.rhs && d2.rhs == rhs {
+                    if d1.offset <= mallow.verify.U64_MAX_U64 - d2.offset && d1.offset + d2.offset >= needed {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn add_cert_diff(mut st: CertAbs, lhs: u32, rhs: u32, off: u64) {
+    if lhs == rhs {
+        return
+    }
+    for i in 0..st.diffs.len() {
+        if st.diffs[i].lhs == lhs && st.diffs[i].rhs == rhs {
+            if off > st.diffs[i].offset {
+                st.diffs[i] = CertDiff { lhs, rhs, offset: off }
+            }
+            return
+        }
+    }
+    st.diffs.push(CertDiff { lhs, rhs, offset: off })
+}
+
+priv fn fix_next_val(mut st: CertAbs, min_next_val: u32) {
+    let mx: u32 = if min_next_val > 16 { min_next_val } else { 16 }
+    for v in st.reg_vals {
+        if v + 1 > mx { mx = v + 1 }
+    }
+    for c in st.reg_caps {
+        if c is .SliceRegion { len_val, .. } {
+            if len_val + 1 > mx { mx = len_val + 1 }
+        }
+    }
+    for k in st.ivs.keys_view() {
+        if k + 1 > mx { mx = k + 1 }
+    }
+    for k in st.tnums.keys_view() {
+        if k + 1 > mx { mx = k + 1 }
+    }
+    for d in st.diffs {
+        if d.lhs + 1 > mx { mx = d.lhs + 1 }
+        if d.rhs + 1 > mx { mx = d.rhs + 1 }
+    }
+    for sm in st.sums {
+        if sm.a + 1 > mx { mx = sm.a + 1 }
+        if sm.b + 1 > mx { mx = sm.b + 1 }
+        if sm.sum + 1 > mx { mx = sm.sum + 1 }
+    }
+    for p in st.mask_prefixes {
+        mx = std.num.max(mx, std.num.max(p.vid, p.count) + 1)
+    }
+    for v in st.sext32 { if v + 1 > mx { mx = v + 1 } }
+    for sc in st.scaled {
+        if sc.scaled + 1 > mx { mx = sc.scaled + 1 }
+        if sc.idx + 1 > mx { mx = sc.idx + 1 }
+    }
+    for sl in st.slots {
+        if sl.vid + 1 > mx { mx = sl.vid + 1 }
+        if sl.cap is .SliceRegion { len_val, .. } {
+            if len_val + 1 > mx { mx = len_val + 1 }
+        }
+    }
+    if st.flags is .CmpVals { lhs, rhs, .. } {
+        if lhs + 1 > mx { mx = lhs + 1 }
+        if rhs + 1 > mx { mx = rhs + 1 }
+    } else if st.flags is .CmpImm { lhs, .. } {
+        if lhs + 1 > mx { mx = lhs + 1 }
+    }
+    st.next_val = mx
+}
+
+priv fn cert_cap_join(a: CertRegCap, b: CertRegCap) -> CertRegCap {
+    match a {
+        .Scalar => if b is .Scalar { .Scalar } else { .RawPtr }
+        .RawPtr => .RawPtr
+        .PtrRegion { rid: r1, min_bytes: m1, writable: w1 } => {
+            if b is .PtrRegion { rid: r2, min_bytes: m2, writable: w2 } {
+                if r1 == r2 {
+                    let mb = if m1 <= m2 { m1 } else { m2 }
+                    return .PtrRegion { rid: r1, min_bytes: mb, writable: w1 && w2 }
+                }
+            }
+            .RawPtr
+        }
+        .SliceRegion { rid: r1, len_val: l1, elem_size: e1, writable: w1 } => {
+            if b is .SliceRegion { rid: r2, len_val: l2, elem_size: e2, writable: w2 } {
+                if r1 == r2 && l1 == l2 && e1 == e2 {
+                    return .SliceRegion { rid: r1, len_val: l1, elem_size: e1, writable: w1 && w2 }
+                }
+            }
+            .RawPtr
+        }
+    }
+}
+
+priv fn joined_vid(a: u32, b: u32, mut pairs: Map<u64, u32>, mut next: u32) -> u32 {
+    if a == b { return a }
+    let key = (a.to_u64() << 32) | b.to_u64()
+    if pairs.get_cloned(key) is .Some(v) { return v }
+    let fresh = next
+    next += 1
+    pairs.insert(key, fresh)
+    fresh
+}
+
+priv fn join_cert_interval(
+    prev: CertAbs, post: CertAbs, a: u32, b: u32, vid: u32, widen: bool, mut ivs: Map<u32, CertIv>
+) {
+    let ia = get_cert_iv(prev, a)
+    let ib = get_cert_iv(post, b)
+    let iv = if widen { CertIv.widen(ia, ib) } else { CertIv.join(ia, ib) }
+    if iv != CertIv.full() { ivs.insert(vid, iv) }
+}
+
+// A slice capability still refers to its original length after the ABI register
+// holding that length dies. Join the bounds on that value on both incoming paths.
+priv fn join_cert_length(cap: CertRegCap, prev: CertAbs, post: CertAbs, widen: bool, mut ivs: Map<u32, CertIv>) {
+    if cap is .SliceRegion { len_val, .. } {
+        join_cert_interval(prev, post, len_val, len_val, len_val, widen, mut ivs)
+    }
+}
+
+priv fn join_cert_abs(
+    prev: CertAbs, post: CertAbs, widen: bool, latch: Option<mallow.isa.MachCond>
+) -> CertAbs {
+    let next_v = if prev.next_val >= post.next_val { prev.next_val } else { post.next_val }
+    let rvals: Vec<u32> = []
+    let rcaps: Vec<CertRegCap> = []
+    let ivs: Map<u32, CertIv> = Map.new()
+    let tnums: Map<u32, mallow.verify.Tnum> = Map.new()
+
+    let sext32: Vec<u32> = []
+    // Merge registers; preserve shared ValIds whenever both paths agree!
+    let pair_vid: Map<u64, u32> = Map.new()
+    for r in 0..16 {
+        let va = prev.reg_vals[r]
+        let vb = post.reg_vals[r]
+        let cap = cert_cap_join(prev.reg_caps[r], post.reg_caps[r])
+        rcaps.push(cap)
+        let vid = joined_vid(va, vb, mut pair_vid, mut next_v)
+        rvals.push(vid)
+        if prev.sext32.contains(va) && post.sext32.contains(vb) && !sext32.contains(vid) {
+            sext32.push(vid)
+        }
+        join_cert_length(cap, prev, post, widen, mut ivs)
+        join_cert_interval(prev, post, va, vb, vid, widen, mut ivs)
+        // Widen a rotated counter to the comparison threshold before
+        // infinity, but only if both incoming intervals imply the bound.
+        if widen && latch is .Some(cond) && (cond is .LtU | .LeU)
+            && post.flags is .CmpImm { w, lhs, imm } && lhs == vb {
+            let limit = imm & mallow.ir.scalar_mask(w.bits().to_u64())
+            let hi = if cond is .LtU && limit > 0 { limit - 1 } else { limit }
+            let iv = ivs.get_cloned(vid) ?? CertIv.full()
+            if iv.hi > hi && get_cert_iv(prev, va).hi <= hi && get_cert_iv(post, vb).hi <= hi {
+                ivs.insert(vid, CertIv { lo: iv.lo, hi })
+            }
+        }
+        let ta = get_cert_tn(prev, va)
+        let tb = get_cert_tn(post, vb)
+        let tn = if widen { mallow.verify.Tnum.widen(ta, tb) } else { mallow.verify.Tnum.join(ta, tb) }
+        if tn != mallow.verify.Tnum.unknown() { tnums.insert(vid, tn) }
+    }
+
+    // Merge slots present on BOTH paths
+    let slots: Vec<CertSlot> = []
+    for sa in prev.slots {
+        for sb in post.slots {
+            if sa.off == sb.off {
+                let cap = cert_cap_join(sa.cap, sb.cap)
+                let vid = joined_vid(sa.vid, sb.vid, mut pair_vid, mut next_v)
+                join_cert_length(cap, prev, post, widen, mut ivs)
+                join_cert_interval(prev, post, sa.vid, sb.vid, vid, widen, mut ivs)
+                slots.push(CertSlot { off: sa.off, vid, cap })
+                break
+            }
+        }
+    }
+
+    // Intersect live region IDs
+    let live: Vec<u32> = []
+    for rid in prev.live_rids {
+        if post.live_rids.contains(rid) {
+            live.push(rid)
+        }
+    }
+
+    // Keep diffs present on BOTH paths (either identical ValIds OR mapped via `pair_vid`!)
+    let diffs: Vec<CertDiff> = []
+    for da in prev.diffs {
+        // The latch can carry both the old i <= limit and the new
+        // i' <= limit. Prefer the relation on the joined register over
+        // an identity match on a value that no longer names the counter.
+        let best: Option<CertDiff> = .None
+        for db in post.diffs {
+            let ml_opt: Option<u32> = if da.lhs == db.lhs {
+                .Some(da.lhs)
+            } else {
+                pair_vid.get_cloned((da.lhs.to_u64() << 32) | db.lhs.to_u64())
+            }
+            let mr_opt: Option<u32> = if da.rhs == db.rhs {
+                .Some(da.rhs)
+            } else {
+                pair_vid.get_cloned((da.rhs.to_u64() << 32) | db.rhs.to_u64())
+            }
+            if ml_opt is .Some(ml) {
+                if mr_opt is .Some(mr) && ml != mr {
+                    let off = if widen && db.offset < da.offset {
+                        0u64
+                    } else if da.offset <= db.offset {
+                        da.offset
+                    } else {
+                        db.offset
+                    }
+                    let fact = CertDiff { lhs: ml, rhs: mr, offset: off }
+                    if latch.is_none() || (post.flags is .CmpVals { lhs, rhs, .. } && db.lhs == lhs && db.rhs == rhs) {
+                        best = .Some(fact)
+                        break
+                    }
+                    if best.is_none() { best = .Some(fact) }
+                }
+            }
+        }
+        if best is .Some(fact) { diffs.push(fact) }
+    }
+
+    // Keep scaled entries present on BOTH paths (identical or mapped via `pair_vid`)
+    let scaled: Vec<CertScale> = []
+    for sa in prev.scaled {
+        for sb in post.scaled {
+            if sa.stride == sb.stride {
+                let ms_opt: Option<u32> = if sa.scaled == sb.scaled {
+                    .Some(sa.scaled)
+                } else {
+                    pair_vid.get_cloned((sa.scaled.to_u64() << 32) | sb.scaled.to_u64())
+                }
+                let mi_opt: Option<u32> = if sa.idx == sb.idx {
+                    .Some(sa.idx)
+                } else {
+                    pair_vid.get_cloned((sa.idx.to_u64() << 32) | sb.idx.to_u64())
+                }
+                if ms_opt is .Some(ms) {
+                    if mi_opt is .Some(mi) {
+                        scaled.push(CertScale { scaled: ms, idx: mi, stride: sa.stride })
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep sums present on BOTH paths (identical or mapped via `pair_vid`)
+    let sums: Vec<CertSum> = []
+    for sa in prev.sums {
+        for sb in post.sums {
+            let ma_opt: Option<u32> = if sa.a == sb.a { .Some(sa.a) } else { pair_vid.get_cloned((sa.a.to_u64() << 32) | sb.a.to_u64()) }
+            let mb_opt: Option<u32> = if sa.b == sb.b { .Some(sa.b) } else { pair_vid.get_cloned((sa.b.to_u64() << 32) | sb.b.to_u64()) }
+            let ms_opt: Option<u32> = if sa.sum == sb.sum { .Some(sa.sum) } else { pair_vid.get_cloned((sa.sum.to_u64() << 32) | sb.sum.to_u64()) }
+            if ma_opt is .Some(ma) {
+                if mb_opt is .Some(mb) {
+                    if ms_opt is .Some(ms) {
+                        sums.push(CertSum { a: ma, b: mb, sum: ms })
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let flags: CertFlagFact = .None
+
+    CertAbs {
+        reg_vals: rvals
+        reg_caps: rcaps
+        ivs
+        tnums
+        diffs
+        sums
+        scaled
+        sext32
+        live_rids: live
+        mask_prefixes: prev.mask_prefixes.filter { p => post.mask_prefixes.contains(p) }
+        pending: prev.pending.filter { id => post.pending.contains(id) }
+        flags
+        rdx_sign_ext: if prev.rdx_sign_ext == post.rdx_sign_ext { prev.rdx_sign_ext } else { .None }
+        sp_delta: prev.sp_delta
+        slots
+        next_val: next_v
+    }
+}
+
+priv fn cert_subsumed_identity(src: CertAbs, tgt: CertAbs, min_next_val: u32) -> bool {
+    if tgt.rdx_sign_ext.is_some() && src.rdx_sign_ext != tgt.rdx_sign_ext { return false }
+    if src.sp_delta != tgt.sp_delta {
+        return false
+    }
+    let ren = compute_ren(src, tgt, min_next_val)
+    let ren_map: Map<u32, u32> = Map.new()
+    for p in ren {
+        ren_map.insert(p.0, p.1)
+    }
+    for r in 0..16 {
+        let tv = tgt.reg_vals[r]
+        let mapped = ren_map.get_cloned(tv) ?? tv
+        if mapped != src.reg_vals[r] {
+            return false
+        }
+        if !cert_cap_subsumed(src.reg_caps[r], tgt.reg_caps[r], ren_map) {
+            return false
+        }
+    }
+    for k in tgt.ivs.keys_view() {
+        let mapped = ren_map.get_cloned(k) ?? k
+        if tgt.ivs.get_cloned(k) is .Some(tiv) {
+            if !get_cert_iv(src, mapped).subsumed_by(tiv) {
+                return false
+            }
+        }
+    }
+    for k in tgt.tnums.keys_view() {
+        let mapped = ren_map.get_cloned(k) ?? k
+        if tgt.tnums.get_cloned(k) is .Some(ttn) {
+            if !get_cert_tn(src, mapped).subsumed_by(ttn) {
+                return false
+            }
+        }
+    }
+    for p in tgt.mask_prefixes {
+        let mapped = CertPrefix { k: p.k, vid: ren_map.get_cloned(p.vid) ?? p.vid,
+            count: ren_map.get_cloned(p.count) ?? p.count, bits: p.bits }
+        if !src.mask_prefixes.contains(mapped) { return false }
+    }
+    for v in tgt.sext32 {
+        if !src.sext32.contains(ren_map.get_cloned(v) ?? v) { return false }
+    }
+    for rid in tgt.pending { if !src.pending.contains(rid) { return false } }
+    for rid in tgt.live_rids {
+        if !src.live_rids.contains(rid) {
+            return false
+        }
+    }
+    for ts in tgt.slots {
+        let matched = for ss in src.slots {
+            if ss.off == ts.off {
+                let mapped = ren_map.get_cloned(ts.vid) ?? ts.vid
+                if mapped == ss.vid && cert_cap_subsumed(ss.cap, ts.cap, ren_map) {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !matched {
+            return false
+        }
+    }
+    for td in tgt.diffs {
+        let ml = ren_map.get_cloned(td.lhs) ?? td.lhs
+        let mr = ren_map.get_cloned(td.rhs) ?? td.rhs
+        let found = for sd in src.diffs {
+            if sd.lhs == ml && sd.rhs == mr && sd.offset >= td.offset {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    for ts in tgt.sums {
+        let ma = ren_map.get_cloned(ts.a) ?? ts.a
+        let mb = ren_map.get_cloned(ts.b) ?? ts.b
+        let ms = ren_map.get_cloned(ts.sum) ?? ts.sum
+        let found = for ss in src.sums {
+            if ss.a == ma && ss.b == mb && ss.sum == ms {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    for tsc in tgt.scaled {
+        let ms = ren_map.get_cloned(tsc.scaled) ?? tsc.scaled
+        let mi = ren_map.get_cloned(tsc.idx) ?? tsc.idx
+        let found = for ssc in src.scaled {
+            if ssc.scaled == ms && ssc.idx == mi && ssc.stride == tsc.stride {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    match tgt.flags {
+        .None => {}
+        .CmpVals { w: wt, lhs: lt, rhs: rt } => {
+            if src.flags is .CmpVals { w: ws, lhs: ls, rhs: rs } {
+                let ml = ren_map.get_cloned(lt) ?? lt
+                let mr = ren_map.get_cloned(rt) ?? rt
+                if ws != wt || ml != ls || mr != rs {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        .CmpImm { w: wt, lhs: lt, imm: it } => {
+            if src.flags is .CmpImm { w: ws, lhs: ls, imm: is_imm } {
+                let ml = ren_map.get_cloned(lt) ?? lt
+                if ws != wt || ml != ls || is_imm != it {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn cert_cap_subsumed(src: CertRegCap, tgt: CertRegCap, ren: Map<u32, u32>) -> bool {
+    match tgt {
+        .RawPtr => true
+        .Scalar => src is .Scalar
+        .PtrRegion { rid: rt, min_bytes: mt, writable: wt } => {
+            if src is .PtrRegion { rid: rs, min_bytes: ms, writable: ws } {
+                return rs == rt && mt <= ms && (!wt || ws)
+            }
+            false
+        }
+        .SliceRegion { rid: rt, len_val: lt, elem_size: et, writable: wt } => {
+            if src is .SliceRegion { rid: rs, len_val: ls, elem_size: es, writable: ws } {
+                let mapped = ren.get_cloned(lt) ?? lt
+                return rs == rt && mapped == ls && es == et && (!wt || ws)
+            }
+            false
+        }
+    }
+}
+
+priv fn is_saved_entry_vid(v: u32) -> bool {
+    v == 1 || v == 6 || v == 12 || v == 13 || v == 14 || v == 15
+}
+
+priv fn is_pinned_vid(v: u32, min_next_val: u32) -> bool {
+    is_saved_entry_vid(v) || (v >= 16 && v < min_next_val)
+}
+
+priv fn compute_ren(src: CertAbs, tgt: CertAbs, min_next_val: u32) -> Vec<(u32, u32)> {
+    let m: Map<u32, u32> = Map.new()
+    for r in 0..16 {
+        let tv = tgt.reg_vals[r]
+        let sv = src.reg_vals[r]
+        if tv != sv && !is_pinned_vid(tv, min_next_val) && !m.contains(tv) {
+            m.insert(tv, sv)
+        }
+        if tgt.reg_caps[r] is .SliceRegion { len_val: lt, .. } {
+            if src.reg_caps[r] is .SliceRegion { len_val: ls, .. } {
+                if lt != ls && !is_pinned_vid(lt, min_next_val) && !m.contains(lt) {
+                    m.insert(lt, ls)
+                }
+            }
+        }
+    }
+    for ts in tgt.slots {
+        for ss in src.slots {
+            if ss.off == ts.off {
+                if ts.vid != ss.vid && !is_pinned_vid(ts.vid, min_next_val) && !m.contains(ts.vid) {
+                    m.insert(ts.vid, ss.vid)
+                }
+                if ts.cap is .SliceRegion { len_val: lt, .. } {
+                    if ss.cap is .SliceRegion { len_val: ls, .. } {
+                        if lt != ls && !is_pinned_vid(lt, min_next_val) && !m.contains(lt) {
+                            m.insert(lt, ls)
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    match tgt.flags {
+        .CmpVals { lhs: lt, rhs: rt, .. } => {
+            if src.flags is .CmpVals { lhs: ls, rhs: rs, .. } {
+                if lt != ls && !is_pinned_vid(lt, min_next_val) && !m.contains(lt) { m.insert(lt, ls) }
+                if rt != rs && !is_pinned_vid(rt, min_next_val) && !m.contains(rt) { m.insert(rt, rs) }
+            }
+        }
+        .CmpImm { lhs: lt, .. } => {
+            if src.flags is .CmpImm { lhs: ls, .. } {
+                if lt != ls && !is_pinned_vid(lt, min_next_val) && !m.contains(lt) { m.insert(lt, ls) }
+            }
+        }
+        .None => {}
+    }
+    let out: Vec<(u32, u32)> = []
+    for k in m.keys_view() {
+        if m.get_cloned(k) is .Some(v) {
+            out.push((k, v))
+        }
+    }
+    out
+}
+
+// =========================================================================
+// Wire Serialization Helpers Matching `lean/Main.lean`
+// =========================================================================
+
+priv fn serialize_cert_cap(c: CertRegCap) -> str {
+    match c {
+        .Scalar => "scalar"
+        .RawPtr => "rawPtr"
+        .PtrRegion { rid, min_bytes, writable } => {
+            let wr = if writable { "1" } else { "0" }
+            "ptr:$rid:$min_bytes:$wr:-"
+        }
+        .SliceRegion { rid, len_val, elem_size, writable } => {
+            let wr = if writable { "1" } else { "0" }
+            "slice:$rid:$len_val:$elem_size:$wr"
+        }
+    }
+}
+
+priv fn serialize_flag_fact(f: CertFlagFact) -> str {
+    match f {
+        .None => "none"
+        .CmpVals { w, lhs, rhs } => "cmpVals ${w.cert_name()} $lhs $rhs"
+        .CmpImm { w, lhs, imm } => "cmpImm ${w.cert_name()} $lhs $imm"
+    }
+}
+
+priv fn serialize_cert_address(m: mallow.isa.MachAddress) -> str {
+    let b = if m.base is .Some(r) { r.name64() } else { "-" }
+    let ix = if m.index is .Some(r) { r.name64() } else { "-" }
+    let g = if m.global_rid is .Some(gid) { "$gid" } else { "-" }
+    "$b $ix ${m.scale} ${m.disp} $g"
+}
+
+priv fn serialize_cert_mem(m: mallow.isa.MachMem) -> str {
+    "${serialize_cert_address(m.addr)} ${m.width.cert_name()}"
+}
+
+// Project memory bytes, including 64-byte ZMM operands and scalar broadcasts.
+priv fn serialize_cert_vec_mem(m: mallow.isa.MachVecMem) -> str {
+    "${serialize_cert_address(m.addr)} w${m.bytes.to_u32() * 8}"
+}
+
+priv fn serialize_cert_call_arg(a: mallow.isa.MachCallArg) -> str {
+    match a {
+        .Scalar => "scalar"
+        .Ptr { reg, min_bytes, writable } => {
+            let wr = if writable { "1" } else { "0" }
+            "ptr:${reg.name64()}:$min_bytes:$wr:-"
+        }
+        .Slice { ptr_reg, len_reg, elem_size, writable } => {
+            let wr = if writable { "1" } else { "0" }
+            "slice:${ptr_reg.name64()}:${len_reg.name64()}:$elem_size:$wr"
+        }
+    }
+}
+
+priv fn serialize_cert_insn(ins: mallow.isa.MachInsn, symbols: Vec<str>) -> Result<str, CertError> {
+    match ins {
+        .Nop | .Fence { .. } => .Ok("nop")
+        .Xchg { w, lhs, rhs } => .Ok("xchg ${w.cert_name()} ${lhs.name64()} ${rhs.name64()}")
+        .Mul { w, src } => .Ok("mul ${w.cert_name()} ${src.name64()}")
+        .Neg { w, dst } => .Ok("neg ${w.cert_name()} ${dst.name64()}")
+        .StoreImm { w, mem, imm } => .Ok("storeImm ${w.cert_name()} $imm ${serialize_cert_mem(mem)}")
+        .AluMem { op, dst, mem } => .Ok("aluMem ${op.mnem()} ${dst.name64()} ${serialize_cert_mem(mem)}")
+        .ScalarMem { op, dst, mem } => .Ok("scalarMem ${op.mnem()} ${dst.name64()} ${serialize_cert_mem(mem)}")
+        .IncDec { is_inc, w, dst } => .Ok("incDec $is_inc ${w.cert_name()} ${dst.name64()}")
+        .CmpMem { lhs, mem, reverse } => .Ok("cmpMem ${lhs.name64()} $reverse ${serialize_cert_mem(mem)}")
+        .TestReg { w, lhs, rhs } => .Ok("testReg ${w.cert_name()} ${lhs.name64()} ${rhs.name64()}")
+        .RotateCL { right, w, dst } => {
+            let m = if right { "rorCL" } else { "rolCL" }
+            .Ok("$m ${w.cert_name()} ${dst.name64()}")
+        }
+        .MovReg { w, dst, src } => .Ok("movReg ${w.cert_name()} ${dst.name64()} ${src.name64()}")
+        .MovImm { w, dst, imm } => .Ok("movImm ${w.cert_name()} ${dst.name64()} $imm")
+        .MovzxReg { dst_w, src_w, dst, src } => .Ok("movzxReg ${dst_w.cert_name()} ${src_w.cert_name()} ${dst.name64()} ${src.name64()}")
+        .MovzxMem { dst_w, dst, mem } => .Ok("movzxMem ${dst_w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
+        .MovsxReg { dst_w, src_w, dst, src } => .Ok("movsxReg ${dst_w.cert_name()} ${src_w.cert_name()} ${dst.name64()} ${src.name64()}")
+        .MovsxMem { dst_w, dst, mem } => .Ok("movsxMem ${dst_w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
+        .LoadMem { w, dst, mem } => .Ok("loadMem ${w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
+        .StoreReg { w, mem, src } => .Ok("storeReg ${w.cert_name()} ${src.name64()} ${serialize_cert_mem(mem)}")
+        .Lea { w, dst, mem } => .Ok("lea ${w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
+        .AluReg { op, w, dst, src } => {
+            // GAS encodes CL implicitly. Lean reads the explicit source,
+            // including the preceding movReg w32 into rcx.
+            if (op is .Shl | .Shr | .Sar) && src != .Rcx {
+                return .Err(CertError { message: "x86 variable shift requires rcx" })
+            }
+            .Ok("aluReg ${op.mnem()} ${w.cert_name()} ${dst.name64()} ${src.name64()}")
+        }
+        .AluImm { op, w, dst, imm } => .Ok("aluImm ${op.mnem()} ${w.cert_name()} ${dst.name64()} $imm")
+        .ImulReg { w, dst, src } => .Ok("imulReg ${w.cert_name()} ${dst.name64()} ${src.name64()}")
+        .ImulImm { w, dst, src, imm } => .Ok("imulImm ${w.cert_name()} ${dst.name64()} ${src.name64()} $imm")
+        .Cqo { w } => .Ok("cqo ${w.cert_name()}")
+        .DivU { w, divisor } => .Ok("divU ${w.cert_name()} ${divisor.name64()}")
+        .DivS { w, divisor } => .Ok("divS ${w.cert_name()} ${divisor.name64()}")
+        .CmovReg { cond, w, dst, src } => .Ok("cmovReg ${cond.cert_name()} ${w.cert_name()} ${dst.name64()} ${src.name64()}")
+        .Bswap { w, dst } => .Ok("bswap ${w.cert_name()} ${dst.name64()}")
+        .ScalarReg { op, w, dst, src } => .Ok("scalarReg ${op.mnem()} ${w.cert_name()} ${dst.name64()} ${src.name64()}")
+        .VecLoad { aligned, mem, .. } | .VecStore { aligned, mem, .. } => {
+            let kind = if ins is .VecLoad { .. } { "vecLoad" } else { "vecStore" }
+            let a = if aligned { "1" } else { "0" }
+            .Ok("$kind $a ${serialize_cert_vec_mem(mem)}")
+        }
+        .VecAluMem { mem, .. } => .Ok("vecLoad 0 ${serialize_cert_vec_mem(mem)}")
+        .VecPtestMem { mem, .. } => .Ok("vecPtest 0 ${serialize_cert_vec_mem(mem)}")
+        .GprToVec { src, .. } => .Ok("gprToVec ${src.name64()}")
+        .VecToGpr { dst, w, out_w, .. } => .Ok("vecToGpr ${dst.name64()} ${w.cert_name()} ${out_w.cert_name()}")
+        .VecPure { op } => if op is .RR { op: .Vptest, .. } { .Ok("vecPtest") } else { .Ok("vecPure") }
+        .Bzhi { w, dst, src, count } => .Ok("bzhi ${w.cert_name()} ${dst.name64()} ${src.name64()} ${count.name64()}")
+        .KmovFromGpr { w, dst, src } => .Ok("kmov ${w.bits()} ${dst.number()} ${src.name64()}")
+        .VecLoadMasked { op, dst, mask, zeroing, mem } => {
+            let z: u8 = if zeroing { 1 } else { 0 }
+            .Ok("maskedMove 0 ${mallow.isa.mask_lane(op.mnem())} ${dst.reg.number()} ${mask.number()} $z ${serialize_cert_vec_mem(mem)}")
+        }
+        .VecStoreMasked { op, src, mask, mem } =>
+            .Ok("maskedMove 1 ${mallow.isa.mask_lane(op.mnem())} ${src.reg.number()} ${mask.number()} 0 ${serialize_cert_vec_mem(mem)}")
+        .Shrx { w, dst, src, count } => {
+            let kind = if w is .W32 { "shrx32" } else { "shrx" }
+            .Ok("$kind ${dst.name64()} ${src.name64()} ${count.name64()}")
+        }
+        .Shlx { w, dst, src, count } => {
+            let kind = if w is .W32 { "shlx32" } else { "shlx" }
+            .Ok("$kind ${dst.name64()} ${src.name64()} ${count.name64()}")
+        }
+        .Sarx { w, dst, src, count } => {
+            let kind = if w is .W32 { "sarx32" } else { "sarx" }
+            .Ok("$kind ${dst.name64()} ${src.name64()} ${count.name64()}")
+        }
+        .UnaryNot { dst } => .Ok("not64 ${dst.name64()}")
+        .CmpReg { w, lhs, rhs } => .Ok("cmpReg ${w.cert_name()} ${lhs.name64()} ${rhs.name64()}")
+        .CmpImm { w, lhs, imm } => .Ok("cmpImm ${w.cert_name()} ${lhs.name64()} $imm")
+        .Jmp { target_pc, .. } => .Ok("jmp $target_pc")
+        .Jcc { cond, target_pc, .. } => .Ok("jcc ${cond.cert_name()} $target_pc")
+        .StackStore { reg, disp, is_push } => {
+            let b = if is_push { "1" } else { "0" }
+            .Ok("stackStore ${reg.name64()} $disp $b")
+        }
+        .StackLoad { reg, disp, is_pop } => {
+            let b = if is_pop { "1" } else { "0" }
+            .Ok("stackLoad ${reg.name64()} $disp $b")
+        }
+        .CallerStackLoad { w, dst, caller_off } => .Ok("callerStackLoad ${w.cert_name()} ${dst.name64()} $caller_off")
+        .StackArrLoad { w, dst, base_disp, index, scale } => {
+            if w is .W8 | .W16 {
+                .Ok("movzxMem w64 ${dst.name64()} rsp ${index.name64()} $scale $base_disp - ${w.cert_name()}")
+            } else {
+                .Ok("loadMem ${w.cert_name()} ${dst.name64()} rsp ${index.name64()} $scale $base_disp - ${w.cert_name()}")
+            }
+        }
+        .StackArrStore { w, base_disp, index, scale, src } => {
+            .Ok("storeReg ${w.cert_name()} ${src.name64()} rsp ${index.name64()} $scale $base_disp - ${w.cert_name()}")
+        }
+        .AdjRsp { delta } => .Ok("adjRsp $delta")
+        .CallSafe { callee, io, args, tail_call } => {
+            let kind = if tail_call { "tailSafe" } else { "callSafe" }
+            let io_b = if io { "1" } else { "0" }
+            let s: str = "$kind ${symbols[callee.to_u64()]} $io_b"
+            for a in args {
+                s.push(" ")
+                s.push(serialize_cert_call_arg(a))
+            }
+            .Ok(s)
+        }
+        .IoSubmit { reg } => .Ok("ioSubmit ${reg.name64()}")
+        .IoReclaim { reg } => .Ok("ioReclaim ${reg.name64()}")
+        .Trap => .Ok("trap")
+        .Ret => .Ok("ret")
+    }
+}

@@ -1,0 +1,210 @@
+// Keep the interpreter's private certificate types inside mallow.emit.
+namespace mallow.emit
+
+// MWC1 v1. See MallowCert/Wire.lean for the layout and decoding limits.
+// Every symbol reference, including procedure-local CallSafe operands, is
+// rewritten against this module's single insertion-ordered name table.
+priv fn encode_cert_module_wire(
+    xm: X86Module, stack_bound: u32, imports: Vec<(str, bool)>, bundles: Vec<ProcCert>
+) -> Vec<u8> fails { CertError } {
+    let ids: Map<str, u32> = Map.new()
+    for imp in imports { ids.insert(imp.0.clone(), ids.len().to_u32()) }
+    for b in bundles {
+        let name = xm.procs[b.proc_index].name
+        if ids.contains(name) { fail CertError { message: "duplicate certificate symbol '$name'" } }
+        ids.insert(name.clone(), ids.len().to_u32())
+    }
+    let out: Vec<u8> = []
+    out.push_u32_le(mallow.isa.CERT_WIRE_MAGIC)
+    out.push_u16_le(mallow.isa.CERT_WIRE_VERSION)
+    out.push_u64_le(mallow.isa.MACH_SCHEMA_FINGERPRINT)
+    out.push_u64_le(mallow.isa.CERT_SCHEMA_FINGERPRINT)
+    out.push_u32_le(ids.len().to_u32())
+    for name in ids.keys_view() {
+        out.push_u32_le(name.len().to_u32())
+        for i in 0..name.len() { out.push(name.byte(i)) }
+    }
+    out.push_u32_le(stack_bound)
+    out.push_u32_le(imports.len().to_u32())
+    for i in 0..imports.len() {
+        out.push_u32_le(i.to_u32())
+        out.push(if imports[i].1 { 1 } else { 0 })
+    }
+    // All statics, including private data, must be authorized by MWP1.
+    out.push_u32_le(xm.globals.len().to_u32())
+    for g in xm.globals { wire_global(mut out, g) }
+    out.push_u32_le(bundles.len().to_u32())
+    for i in 0..bundles.len() {
+        let b = bundles[i]
+        let pr = xm.procs[b.proc_index]
+        let .Safe(insns) = pr.body else { fail CertError { message: "unsafe certificate bundle" } }
+        out.push_u32_le((imports.len() + i).to_u32())
+        out.push(if pr.is_io { 1 } else { 0 })
+        out.push(if pr.is_export { 1 } else { 0 })
+        out.push(if b.transfers { 1 } else { 0 })
+        wire_ids(mut out, b.retained)
+        out.push_u32_le(pr.local_stack_bytes)
+        out.push_u32_le(b.total_stack)
+        // The total stack bound is also the decreasing internal-call rank.
+        out.push_u32_le(b.total_stack)
+        out.push_u32_le(pr.max_rid)
+        out.push_u32_le(b.globals.len().to_u32())
+        for g in b.globals { wire_global(mut out, g) }
+        out.push_u32_le(pr.caller_args.len().to_u32())
+        for ca in pr.caller_args {
+            out.push_u64_le(ca.off.to_u64())
+            out.push_u32_le(ca.vid)
+            wire_cap(mut out, cert_entry_cap(ca.cap))
+            out.push(if ca.is_u32 { 1 } else { 0 })
+        }
+        out.push_u32_le(pr.stack_arrays.len().to_u32())
+        for ar in pr.stack_arrays {
+            out.push_u64_le(ar.base_off.to_u64())
+            out.push_u32_le(ar.byte_len)
+            out.push_u32_le(ar.elem_bytes)
+        }
+        out.push_u32_le(insns.len().to_u32())
+        for ins in insns {
+            if ins is .CallSafe { callee, io, args, tail_call } {
+                // The certificate pre-pass already checked the local index.
+                let name = pr.callee_symbols[callee.to_u64()]
+                let .Some(id) = ids.get_cloned(name) else { fail CertError { message: "unknown symbol '$name'" } }
+                mallow.isa.encode_mach_insn(mut out, .CallSafe { callee: id, io, args: args.clone(), tail_call })
+            } else {
+                mallow.isa.encode_mach_insn(mut out, ins)
+            }
+        }
+        for pc in 0..insns.len() {
+            wire_inv(mut out, b.invs[pc])
+            wire_ren(mut out, b.fall[pc])
+            wire_ren(mut out, b.branch[pc])
+            if out.len() > 32 * 1024 * 1024 { fail CertError { message: "MWC1 exceeds 32 MiB" } }
+        }
+    }
+    out
+}
+
+priv fn wire_ids(mut out: Vec<u8>, ids: Vec<u32>) {
+    out.push_u32_le(ids.len().to_u32())
+    for id in ids { out.push_u32_le(id) }
+}
+
+priv fn wire_global(mut out: Vec<u8>, g: X86Global) {
+    out.push_u32_le(g.rid)
+    out.push_u32_le(g.size)
+    out.push(if g.is_mut { 1 } else { 0 })
+    out.push_u32_le(g.align)
+    out.push_u32_le(0) // No typed field spans in X86Global.
+    out.push(if g.is_export { 1 } else { 0 })
+}
+
+priv fn wire_cap(mut out: Vec<u8>, cap: CertRegCap) {
+    match cap {
+        .Scalar => out.push(0)
+        .RawPtr => out.push(1)
+        .PtrRegion { rid, min_bytes, writable } => {
+            out.push(2)
+            out.push_u32_le(rid)
+            out.push_u32_le(min_bytes)
+            out.push(if writable { 1 } else { 0 })
+            out.push_u32_le(0)
+        }
+        .SliceRegion { rid, len_val, elem_size, writable } => {
+            out.push(3)
+            out.push_u32_le(rid)
+            out.push_u32_le(len_val)
+            out.push_u32_le(elem_size)
+            out.push(if writable { 1 } else { 0 })
+        }
+    }
+}
+
+priv fn wire_inv(mut out: Vec<u8>, inv: CertAbs) {
+    out.push_u64_le(inv.sp_delta.to_u64())
+    out.push_u32_le(inv.next_val)
+    if inv.rdx_sign_ext is .Some(w) {
+        out.push(1)
+        mallow.isa.write_mach_width(mut out, w)
+    } else {
+        out.push(0)
+    }
+    match inv.flags {
+        .None => out.push(0)
+        .CmpVals { w, lhs, rhs } => {
+            out.push(1)
+            mallow.isa.write_mach_width(mut out, w)
+            out.push_u32_le(lhs)
+            out.push_u32_le(rhs)
+        }
+        .CmpImm { w, lhs, imm } => {
+            out.push(2)
+            mallow.isa.write_mach_width(mut out, w)
+            out.push_u32_le(lhs)
+            out.push_u64_le(imm)
+        }
+    }
+    for id in inv.reg_vals { out.push_u32_le(id) }
+    for cap in inv.reg_caps { wire_cap(mut out, cap) }
+    out.push_u32_le(inv.ivs.len().to_u32())
+    for k in inv.ivs.keys_view() {
+        if inv.ivs.get_cloned(k) is .Some(iv) {
+            out.push_u32_le(k)
+            out.push_u64_le(iv.lo)
+            out.push_u64_le(iv.hi)
+        }
+    }
+    out.push_u32_le(inv.tnums.len().to_u32())
+    for k in inv.tnums.keys_view() {
+        if inv.tnums.get_cloned(k) is .Some(tn) {
+            out.push_u32_le(k)
+            out.push_u64_le(tn.value)
+            out.push_u64_le(tn.mask)
+        }
+    }
+    out.push_u32_le(inv.diffs.len().to_u32())
+    for d in inv.diffs {
+        out.push_u32_le(d.lhs)
+        out.push_u32_le(d.rhs)
+        out.push_u64_le(d.offset)
+    }
+    out.push_u32_le(inv.sums.len().to_u32())
+    for sm in inv.sums {
+        out.push_u32_le(sm.a)
+        out.push_u32_le(sm.b)
+        out.push_u32_le(sm.sum)
+    }
+    out.push_u32_le(inv.scaled.len().to_u32())
+    for sc in inv.scaled {
+        out.push_u32_le(sc.scaled)
+        out.push_u32_le(sc.idx)
+        out.push_u64_le(sc.stride)
+    }
+    wire_ids(mut out, inv.sext32)
+    out.push_u32_le(inv.mask_prefixes.len().to_u32())
+    for p in inv.mask_prefixes {
+        if p.k is .Some(k) {
+            out.push(1)
+            mallow.isa.write_mach_mask_reg(mut out, k)
+        } else { out.push(0) }
+        out.push_u32_le(p.vid)
+        out.push_u32_le(p.count)
+        out.push_u32_le(p.bits)
+    }
+    wire_ids(mut out, inv.live_rids)
+    wire_ids(mut out, inv.pending)
+    // Includes the caller's initialized outgoing argument area at call PCs.
+    out.push_u32_le(inv.slots.len().to_u32())
+    for sl in inv.slots {
+        out.push_u64_le(sl.off.to_u64())
+        out.push_u32_le(sl.vid)
+        wire_cap(mut out, sl.cap)
+    }
+}
+
+priv fn wire_ren(mut out: Vec<u8>, ren: Vec<(u32, u32)>) {
+    out.push_u32_le(ren.len().to_u32())
+    for pair in ren {
+        out.push_u32_le(pair.0)
+        out.push_u32_le(pair.1)
+    }
+}

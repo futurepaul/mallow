@@ -1,0 +1,376 @@
+namespace mallow.verify
+
+priv fn lint_case(src: str) -> LintReport {
+    let res = mallow.ir.compile_to_ir(src, .None)
+    assert res.diags.is_empty()
+    lint_ir(res.ir)
+}
+
+priv fn has_lint(r: LintReport, code: str, name: str, message: str, help: str) -> bool {
+    for f in r.findings {
+        if f.code == code && f.proc_name == name && f.message.contains(message)
+            && f.suggestion.contains(help) && f.span_line > 0 { return true }
+    }
+    false
+}
+
+test "lint clean typed interface and tight loop" {
+    let src = """
+        target x86_64;
+        enum Mode: u8 { Fast, Slow }
+        export proc fill(dst: mut slice<u8>, a: u8, b: u8, mode: Mode) -> u64
+          ensures ret <= dst.len
+        {
+          for i in 0..dst.len { dst[i] = a + b; }
+          return dst.len;
+        }
+        export proc classify(src: slice<u8>) -> Mode { return Mode.Fast; }
+        export proc kv_hash_fnv1a(key: slice<u8>) -> u64 { return 42; }
+        """
+    let r = lint_case(src)
+    assert r.findings.is_empty()
+    assert !r.failed(true)
+    assert format_lint_report("clean.mlw", r) == ""
+}
+
+test "lint W0601 missing slice and pool bounds and optional deny warnings" {
+    let r = lint_case("""
+        target x86_64;
+        layout Node { key: u64 }
+        export proc find(src: slice<u8>) -> u32 { return 0; }
+        export proc locate(nodes: pool<Node>) -> i64 { return -1; }
+        """)
+    assert r.warnings == 2 && r.errors == 0
+    assert has_lint(r, "W0601", "find", "boundary", "ensures ret <= src.len")
+    assert has_lint(r, "W0601", "locate", "boundary", "distinct")
+    assert !r.failed(false) && r.failed(true)
+    assert format_lint_report("index.mlw", r).contains("warning[W0601] find")
+}
+
+test "lint W0601 rejects vacuity and impossible inputs without treating signed bounds as tautologies" {
+    let r = lint_source("""
+        target x86_64;
+        export proc identity(x: u64) -> u64 ensures result >= 0 { return x; }
+        proc byte(x: u8) -> u8 ensures ret <= 255 { return x; }
+        proc word(x: u16) -> u16 ensures 65535 >= ret { return x; }
+        proc same() -> u32 ensures result == result { return 1; }
+        proc truth() -> u8 ensures true { return 0; }
+        proc impossible(x: u64) requires x < 4 && x > 7 { return; }
+        proc never() requires false { return; }
+        proc signed(x: i64) -> i64 ensures ret >= 0 { return 0; }
+        proc narrow(x: u16) -> u16 ensures ret <= 255 { return 1; }
+        proc feasible(x: u64) requires x <= 4 && x >= 4 { return; }
+        """)
+    assert r.errors == 7 && r.warnings == 0 && r.failed(false)
+    for name in ["identity", "byte", "word", "same", "truth"] {
+        assert has_lint(r, "W0601", name, "vacuous", "ensures")
+    }
+    for name in ["impossible", "never"] {
+        assert has_lint(r, "W0601", name, "contradictory", "requires")
+    }
+}
+
+test "lint W0601 checks each output span and ignores ordinary mut pointers" {
+    let r = lint_source("""
+        target x86_64;
+        layout Hit { key_off: u32, key_len: u32, other_off: u32 }
+        export proc bad(src: slice<u8>, hit: mut ptr<Hit>) ensures hit.key_off <= src.len { return; }
+        export proc good(src: slice<u8>, hit: mut ptr<Hit>)
+          ensures hit.key_off <= src.len && hit.key_len <= src.len - hit.key_off { return; }
+        proc internal(hit: mut ptr<Hit>) { return; }
+        """)
+    assert r.warnings == 1
+    assert has_lint(r, "W0601", "bad", "hit.key_len", "offset")
+}
+
+test "lint W0602 vector, assembly and GPU kernels require independent scalar laws" {
+    let r = lint_case("""
+        target x86_64(+avx2), ptx;
+        export proc vector(x: u32x4) -> u32x4 { return x + x; }
+        export unsafe proc raw() { push rbx; pop rbx; return; }
+        gpu proc sync() workgroup(32) { barrier(); }
+        proc internal(x: v128) -> v128 { return x; }
+        proc plain(x: u64) -> u64 { return x; }
+        """)
+    assert r.warnings == 3
+    for name in ["vector", "raw", "sync"] {
+        assert has_lint(r, "W0602", name, "law", "pure scalar")
+    }
+}
+
+test "lint W0602 accepts result and direct scalar comparisons but rejects wrappers and self laws" {
+    let src = """
+        target x86_64(+avx2);
+        proc reference(x: u64) -> u64 { return x; }
+        export proc fast(x: u64) -> u64 { vpxor ymm0, ymm0, ymm0; return x; }
+        proc wrapper(x: u64) -> u64 { return fast(x); }
+        """
+    assert lint_case("$src\nlaw same(x: u64) for fast { result == reference(x) }").findings.is_empty()
+    assert lint_case("$src\nlaw same(x: u64) { reference(x) == fast(x) }").findings.is_empty()
+    let r = lint_case("$src\nlaw bogus(x: u64) { fast(x) == fast((x)) }\nlaw circular(x: u64) { fast(x) == wrapper(x) }")
+    assert r.warnings == 2
+    assert has_lint(r, "W0602", "bogus", "itself", "independent")
+    assert has_lint(r, "W0602", "fast", "law", "scalar")
+    assert lint_case("$src\nlaw different(x: u64) { fast(x) == fast(x + 1) }").warnings == 1
+}
+
+test "lint W0603 adjacent runs stop at type boundaries and private interfaces" {
+    let r = lint_case("""
+        target x86_64;
+        export proc put(k_off: u32, k_len: u32, v_off: u32, v_len: u32) { return; }
+        export proc mixed(a: u32, b: u32, c: i32, d: u32, e: u32) { return; }
+        proc internal(a: u64, b: u64, c: u64) { return; }
+        """)
+    assert r.warnings == 1
+    assert has_lint(r, "W0603", "put", "k_off", "distinct")
+}
+
+test "lint W0603 counts distinct named tags per field and variable" {
+    let r = lint_case("""
+        target x86_64;
+        const ROUTE_HTML = 0;
+        const ROUTE_WASM = 1;
+        const ROUTE_GET = 2;
+        const ROUTE_PUT = 3;
+        layout Request { route: u32 }
+        proc dispatch(req: ptr<Request>) {
+          if req.route == ROUTE_HTML { return; }
+          if ROUTE_WASM == req.route { return; }
+          if req.route == ROUTE_GET { return; }
+          if req.route == ROUTE_PUT { return; }
+        }
+        proc tags(x: u32) {
+          if x == ROUTE_HTML || x == ROUTE_WASM || x == ROUTE_GET { return; }
+        }
+        proc separate(a: ptr<Request>, b: ptr<Request>) {
+          if a.route == ROUTE_HTML || b.route == ROUTE_WASM || b.route == ROUTE_GET { return; }
+          if b.route == ROUTE_GET || b.route == 7 { return; }
+        }
+        """)
+    assert r.warnings == 2
+    assert has_lint(r, "W0603", "dispatch", "ROUTE_PUT", "exhaustive match")
+    assert has_lint(r, "W0603", "tags", "ROUTE_GET", "@repr")
+}
+
+test "lint W0604 lists only missing variants, including a catch-all" {
+    let src = """
+        target x86_64;
+        enum Route: u8 { Html, Wasm, Get, Put }
+        proc dispatch(route: Route) {
+          if route == Route.Html { return; }
+          else if route == Route.Wasm { return; }
+          else { return; }
+        }
+        """
+    let r = lint_case(src)
+    assert r.warnings == 1
+    assert has_lint(r, "W0604", "dispatch", "misses Get, Put", "explicitly")
+    let full = src.replace("else {", "else if route == Route.Get { return; } else if route == Route.Put {")
+    assert lint_case(full).findings.is_empty()
+    let large = src.replace("Get, Put", "Get, Put, A, B, C, D, E, F, G, H, I, J, K, L, M")
+    assert lint_case(large).findings.is_empty()
+}
+
+test "lint W0605 verified ring witness must match and pass exploration" {
+    let ir = mallow.ir.compile_to_ir("target x86_64; layout Ring { head: u32, tail: u32 }", .None).ir
+    assert has_lint(lint_ir(ir), "W0605", "Ring", "witness", "protocol")
+    let spec = ProtocolSpec {
+        name: "Ring", slots: 1, states: ["Free", "Busy"],
+        transitions: [
+            ProtocolTransition { name: "push", role: .Host, to_state: 1 },
+            ProtocolTransition { name: "pop", role: .Device, from_state: 1 }
+        ],
+        liveness: [.NoDeadlock]
+    }
+    assert lint_ir_with_protocol(ir, .Some(spec.clone()), 8).findings.is_empty()
+    assert lint_ir_with_protocol(ir, .Some(spec.clone()), 1).warnings == 1
+    spec.name = "Other"
+    assert lint_ir_with_protocol(ir, .Some(spec.clone()), 8).warnings == 1
+    assert lint_case("target x86_64; layout Header { head: u32 }").findings.is_empty()
+}
+
+test "lint W0605 async operations and lifecycle fields" {
+    let r = lint_case("""
+        target x86_64, ptx;
+        gpu proc k(v: mut vram<f32>) workgroup(64) {}
+        io proc submit(v: mut vram<f32>) {
+          <GpuDispatch kernel={k} grid={1} args={(v)} />
+          <GpuWait />
+        }
+        """)
+    assert has_lint(r, "W0605", "submit", "async", "protocol")
+    assert lint_source("target x86_64; io proc wait() { <IoWait /> }").warnings == 1
+    for field in ["occupied", "in_flight", "fence"] {
+        assert lint_case("target x86_64; layout State { $field: u8 }").warnings == 1
+    }
+}
+
+test "lint W0606 counts fat handles and excludes separate floating point registers" {
+    let r = lint_case("""
+        target arm64;
+        export proc split(a: slice<u8>, b: slice<u8>, n: u64, key: slice<u8>) {}
+        export proc six(a: slice<u8>, b: slice<u8>, c: slice<u8>, f: f32) {}
+        proc internal(a: slice<u8>, b: slice<u8>, c: slice<u8>, d: slice<u8>) {}
+        """)
+    assert r.warnings == 1
+    assert has_lint(r, "W0606", "split", "key across r9", "bindgen --c")
+    assert r.findings[0].suggestion.contains("bindgen --blood")
+    assert r.findings[0].suggestion.contains("__mw_abi_*")
+}
+
+test "lint W0607 offset proof needs both prechecks and an exclusive loop bound" {
+    let src = """
+        target x86_64;
+        proc compare(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
+          if off > arena.len { return 0; }
+          lease rem: u64 = arena.len - off;
+          if key.len > rem { return 0; }
+          for i in 0..key.len {
+            lease pos: u64 = off + i;
+            if pos >= arena.len { return 0; }
+            if arena[pos] != key[i] { return 0; }
+          }
+          return 1;
+        }
+        """
+    let r = lint_case(src)
+    assert r.warnings == 1
+    assert has_lint(r, "W0607", "compare", "always false", "branchless")
+    assert lint_case(src.replace("if pos >= arena.len { return 0; }", "")).findings.is_empty()
+    assert lint_case(src.replace("if off > arena.len { return 0; }", "")).findings.is_empty()
+    assert lint_case(src.replace("if key.len > rem { return 0; }", "")).findings.is_empty()
+    assert lint_case(src.replace("0..key.len", "0..=key.len")).findings.is_empty()
+    assert lint_case(src.replace("off + i", "off + i + 1")).findings.is_empty()
+}
+
+test "lint W0607 uses block entry facts, excludes exits, and preserves dynamic checks" {
+    let r = lint_case("""
+        target x86_64;
+        proc walk(xs: slice<u8>, n: u64) {
+          if n >= 0 {}
+          for i in 0..xs.len {
+            if i < xs.len {}
+            if i == xs.len { return; }
+            if i == 0 {}
+            if i >= n { break; }
+          }
+          if n >= 0 {}
+        }
+        proc no_cycle(xs: slice<u8>) {
+          for i in 0..xs.len {
+            if i < xs.len {}
+            return;
+          }
+        }
+        """)
+    assert r.warnings == 2
+    assert has_lint(r, "W0607", "walk", "always true", "branchless")
+    assert has_lint(r, "W0607", "walk", "always false", "branchless")
+}
+
+test "lint W0607 diagnoses redundant KV read and write guards" {
+    let r = lint_case("""
+        proc kv_key_eq(arena: slice<u8>, off: u64, key: slice<u8>) -> u64 {
+          if off > arena.len { return 0; }
+          lease rem: u64 = arena.len - off;
+          if key.len > rem { return 0; }
+          for i in 0..key.len {
+            lease pos: u64 = off + i;
+            if pos >= arena.len { return 0; }
+            if arena[pos] != key[i] { return 0; }
+          }
+          return 1;
+        }
+        proc kv_copy_to_arena(arena: mut slice<u8>, dst_off: u64, src: slice<u8>) -> u64 {
+          if dst_off > arena.len { return 0; }
+          lease rem: u64 = arena.len - dst_off;
+          if src.len > rem { return 0; }
+          for i in 0..src.len {
+            lease pos: u64 = dst_off + i;
+            if pos >= arena.len { return 0; }
+            arena[pos] = src[i];
+          }
+          return 1;
+        }
+        """)
+    assert r.warnings == 2
+    assert has_lint(r, "W0607", "kv_key_eq", "always false", "branchless")
+    assert has_lint(r, "W0607", "kv_copy_to_arena", "always false", "branchless")
+}
+
+test "lint KV demo reports split ABI and stored tags without redundant copy or compare guards" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../tests/corpus/web_kv_server/kv_store.mlw")?
+        let timer = std.time.Timer.start()
+        let r = lint_source(src)
+        let ms = timer.elapsed_ms()
+        let output = format_lint_report("kv_store.mlw", r)
+        std.sys.Stdio.eprintln("lint_source took $ms ms\n$output")
+        assert r.errors == 0
+        assert has_lint(r, "W0606", "kv_put", "10 integer ABI slots", "__mw_abi_")
+        assert has_lint(r, "W0603", "kv_put", "KV_CTYPE_", "@repr(u8)")
+        assert has_lint(r, "W0601", "kv_get", "out_meta.val_off", "input length")
+        for f in r.findings {
+            if f.proc_name == "kv_key_eq" || f.proc_name == "kv_copy_to_arena" {
+                assert f.code != "W0607"
+            }
+        }
+        assert !output.contains("kv_hash_fnv1a")
+    }
+}
+
+test "lint W0604 distinct dispatches cannot cover one another" {
+    let r = lint_case("""
+        target x86_64;
+        enum Mode: u8 { A, B, C, D }
+        proc classify(m: Mode, flag: u8) {
+          if flag == 0 {
+            if m == Mode.A || m == Mode.B { return; }
+          } else {
+            if m == Mode.C || m == Mode.D { return; }
+          }
+        }
+        """)
+    assert r.warnings == 2
+    assert has_lint(r, "W0604", "classify", "misses C, D", "explicitly")
+    assert has_lint(r, "W0604", "classify", "misses A, B", "explicitly")
+}
+
+test "lint W0605 ignores waits in inactive target arms" {
+    let r = lint_source("""
+        target x86_64;
+        io proc work() {
+          match target {
+            arm64 => { <IoWait /> }
+            _ => { return; }
+          }
+        }
+        """)
+    assert r.findings.is_empty()
+}
+
+test "lint W0607 handles compound loop conditions" {
+    let r = lint_case("""
+        target x86_64;
+        proc scan(xs: slice<u8>, stop: u64) {
+          for i in 0..xs.len {
+            if i >= xs.len && i == stop { break; }
+            if i == stop { break; }
+          }
+        }
+        """)
+    assert r.warnings == 1
+    assert has_lint(r, "W0607", "scan", "always false", "branchless")
+}
+
+test "lint W0603 distinguishes real HTTP dispatch from byte lengths" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../tests/corpus/web_kv_server/server_core.mlw")?
+        let r = lint_source(src)
+        assert has_lint(r, "W0603", "http_append_ctype_hdr", "HTTP_CTYPE_JSON", "enum")
+        assert has_lint(r, "W0603", "http_append_status_line", "HTTP_STATUS_CREATED", "match")
+        for f in r.findings {
+            if f.code == "W0603" { assert !f.message.contains("with LEN_") }
+        }
+    }
+}

@@ -1,0 +1,1992 @@
+// examples/assemblium/render_gif.mlw
+// 100%-SAFE, Lean-certified x86-64 (+AVX2, +BMI2) GIF87a/GIF89a & LZW decoder ported from
+// abedelez/assemblium/src/render/gif.asm.
+//
+// Constitution Phase 1 clean:
+// - 0 `unsafe` procs, 0 `<Unsafe>`, 0 bare `ptr`, 0 pointers in memory, 0 recursion.
+// - 32/64-bit register ops only; 0 external calls -> 0 assumptions.
+// - Goose-style `mut pool<LzwEntry>` + `index<u32 in LzwEntry>` with zero-cost `index<LzwEntry>(...)`
+//   constructor for the 4096-entry variable-width LZW dictionary and bounded unwind stack.
+// - Typed `slot` stack locals (0 raw `[rsp+N]` / `<StackFrame>` / `<Leave />`), BMI2 `<<=`/`>>=`,
+//   and structured `loop` / `for` control flow.
+// - AVX2 32-byte fast paths for RGBA canvas fill, snapshot/restore copy, rect disposal,
+//   and palette transfer.
+
+target x86_64(+avx2, +bmi2);
+
+import target "../../std/std";
+
+// ============================================================================
+// GIF87a / GIF89a & LZW Constants
+// ============================================================================
+
+const GIF_MAX_DIM          = 4096;
+const GIF_HEADER_LEN       = 13;
+const GIF_SIG_PREFIX_LE    = 0x38464947; // "GIF8"
+const GIF_SIG_87A_LE       = 0x6137;     // "7a"
+const GIF_SIG_89A_LE       = 0x6139;     // "9a"
+const GIF_VERSION_87A      = 87;
+const GIF_VERSION_89A      = 89;
+
+const GIF_BLOCK_EXT        = 0x21;
+const GIF_BLOCK_IMG        = 0x2C;
+const GIF_BLOCK_TRAILER    = 0x3B;
+const GIF_EXT_GCE          = 0xF9;
+
+const GIF_MAX_PALETTE      = 256;
+const GIF_PALETTE_BYTES    = 1024;
+const GIF_LZW_TABLE_CAP    = 4096;
+const GIF_LZW_MAX_BITS     = 12;
+const GIF_LZW_NONE         = 0xFFFFFFFF;
+
+const GIF_MAX_FRAMES       = 32;
+const GIF_DEFAULT_DELAY_MS = 100;
+const GIF_MIN_DELAY_MS     = 10;
+
+const GIF_DISPOSAL_NONE    = 0;
+const GIF_DISPOSAL_KEEP    = 1;
+const GIF_DISPOSAL_BG      = 2;
+const GIF_DISPOSAL_PREV    = 3;
+
+// GifFrameCtx byte offsets (1064 bytes)
+const GIF_FCTX_CANVAS_W    = 0;
+const GIF_FCTX_CANVAS_H    = 4;
+const GIF_FCTX_IMG_LEFT    = 8;
+const GIF_FCTX_IMG_TOP     = 12;
+const GIF_FCTX_IMG_W       = 16;
+const GIF_FCTX_IMG_H       = 20;
+const GIF_FCTX_INTERLACED  = 24;
+const GIF_FCTX_HAS_TRANS   = 28;
+const GIF_FCTX_TRANS_IDX   = 32;
+const GIF_FCTX_PAD0        = 36;
+const GIF_FCTX_PAL_OFF     = 40;
+const GIF_FCTX_SIZE        = 1064;
+
+// GifDecoderState byte offsets (2160 bytes)
+const GIF_ST_WIDTH         = 0;
+const GIF_ST_HEIGHT        = 4;
+const GIF_ST_VERSION       = 8;
+const GIF_ST_HAS_GCT       = 12;
+const GIF_ST_GCT_ENTRIES   = 16;
+const GIF_ST_COLOR_RES     = 20;
+const GIF_ST_BG_INDEX      = 24;
+const GIF_ST_ASPECT_RATIO  = 28;
+const GIF_ST_DATA_OFFSET   = 32;
+const GIF_ST_CUR_OFF       = 36;
+const GIF_ST_FRAME_COUNT   = 40;
+const GIF_ST_DONE          = 44;
+const GIF_ST_GCE_DISPOSAL  = 48;
+const GIF_ST_GCE_USER_IN   = 52;
+const GIF_ST_GCE_HAS_TRANS = 56;
+const GIF_ST_GCE_TRANS_IDX = 60;
+const GIF_ST_GCE_DELAY_CS  = 64;
+const GIF_ST_GCE_DELAY_MS  = 68;
+const GIF_ST_IMG_LEFT      = 72;
+const GIF_ST_IMG_TOP       = 76;
+const GIF_ST_IMG_W         = 80;
+const GIF_ST_IMG_H         = 84;
+const GIF_ST_IMG_HAS_LCT   = 88;
+const GIF_ST_IMG_INTERLACE = 92;
+const GIF_ST_IMG_LCT_ENT   = 96;
+const GIF_ST_IMG_LCT_OFF   = 100;
+const GIF_ST_IMG_LZW_OFF   = 104;
+const GIF_ST_USE_LCT       = 108;
+const GIF_ST_GCT_OFF       = 112;
+const GIF_ST_LCT_OFF       = 1136;
+const GIF_ST_SIZE          = 2160;
+
+// GifAnimState byte offsets (160 bytes)
+const GIF_ANIM_ACTIVE      = 0;
+const GIF_ANIM_WIDTH       = 4;
+const GIF_ANIM_HEIGHT      = 8;
+const GIF_ANIM_FRAME_CNT   = 12;
+const GIF_ANIM_CUR_FRAME   = 16;
+const GIF_ANIM_LAST_MS     = 24;
+const GIF_ANIM_DELAYS_OFF  = 32;
+const GIF_ANIM_SIZE        = 160;
+
+const GIF_INTERLACE_START_VALS = [0, 4, 2, 1];
+const GIF_INTERLACE_STEP_VALS  = [8, 8, 4, 2];
+
+// ============================================================================
+// Pure-Data ABI Layouts (Zero Pointers in Memory)
+// ============================================================================
+
+// Decoded GIF87a/GIF89a header + Logical Screen Descriptor (32 bytes).
+layout GifInfo {
+  width:        u32,
+  height:       u32,
+  version:      u32,
+  has_gct:      u32,
+  gct_entries:  u32,
+  color_res:    u32,
+  bg_index:     u8,
+  aspect_ratio: u8,
+  gct_sorted:   u8,
+  _pad:         u8,
+  data_offset:  u32,
+}
+
+// Decoded Graphic Control Extension (0x21 0xF9, 24 bytes).
+layout GifGce {
+  disposal:   u32,
+  user_input: u32,
+  has_trans:  u32,
+  trans_idx:  u32,
+  delay_cs:   u32,
+  delay_ms:   u32,
+}
+
+// Decoded Image Descriptor (0x2C, 40 bytes).
+layout GifImageDesc {
+  left:        u32,
+  top:         u32,
+  width:       u32,
+  height:      u32,
+  has_lct:     u32,
+  interlaced:  u32,
+  lct_sorted:  u32,
+  lct_entries: u32,
+  lct_offset:  u32,
+  lzw_offset:  u32,
+}
+
+// 16-byte (power-of-2) Goose-typed LZW dictionary & unwind-stack slot.
+// Zero pointers in memory: `prefix` is a pool-tagged `index<u32 in LzwEntry>`.
+layout LzwEntry {
+  prefix:     index<u32 in LzwEntry>,
+  _pad_self:  u32,
+  suffix:     u8,
+  stack_byte: u8,
+  _pad0:      u16,
+  _pad1:      u32,
+}
+
+// Pure-data rectangle specification for clipped disposal clears (24 bytes).
+layout GifRectSpec {
+  canvas_w: u32,
+  canvas_h: u32,
+  left:     u32,
+  top:      u32,
+  width:    u32,
+  height:   u32,
+}
+
+// Pure-data frame compositing descriptor + 256-entry RGBA palette (1064 bytes).
+layout GifFrameCtx {
+  canvas_w:   u32,
+  canvas_h:   u32,
+  img_left:   u32,
+  img_top:    u32,
+  img_w:      u32,
+  img_h:      u32,
+  interlaced: u32,
+  has_trans:  u32,
+  trans_idx:  u32,
+  _pad0:      u32,
+  palette:    [u32; 256],
+}
+
+// Pure-data multi-frame GIF decoder state + GCT/LCT RGBA palettes (2160 bytes).
+layout GifDecoderState {
+  width:           u32,
+  height:          u32,
+  version:         u32,
+  has_gct:         u32,
+  gct_entries:     u32,
+  color_res:       u32,
+  bg_index:        u32,
+  aspect_ratio:    u32,
+  data_offset:     u32,
+  cur_off:         u32,
+  frame_count:     u32,
+  done:            u32,
+  gce_disposal:    u32,
+  gce_user_input:  u32,
+  gce_has_trans:   u32,
+  gce_trans_idx:   u32,
+  gce_delay_cs:    u32,
+  gce_delay_ms:    u32,
+  img_left:        u32,
+  img_top:         u32,
+  img_w:           u32,
+  img_h:           u32,
+  img_has_lct:     u32,
+  img_interlaced:  u32,
+  img_lct_entries: u32,
+  img_lct_offset:  u32,
+  img_lzw_offset:  u32,
+  use_lct:         u32,
+  gct:             [u32; 256],
+  lct:             [u32; 256],
+}
+
+// Pure-data animation scheduler state matching gif.asm (160 bytes, zero pointers).
+layout GifAnimState {
+  active:      u32,
+  width:       u32,
+  height:      u32,
+  frame_count: u32,
+  cur_frame:   u32,
+  _pad:        u32,
+  last_ms:     u64,
+  delays:      [u32; 32],
+}
+
+// ============================================================================
+// Comptime ABI & Specification Laws
+// ============================================================================
+
+law gif_layouts_abi {
+  sizeof(GifInfo) == 32
+    && alignof(GifInfo) == 4
+    && offsetof(GifInfo, bg_index) == 24
+    && offsetof(GifInfo, data_offset) == 28
+    && sizeof(GifGce) == 24
+    && offsetof(GifGce, delay_ms) == 20
+    && sizeof(GifImageDesc) == 40
+    && offsetof(GifImageDesc, lzw_offset) == 36
+    && sizeof(LzwEntry) == 16
+    && is_pow2(sizeof(LzwEntry))
+    && offsetof(LzwEntry, prefix) == 0
+    && offsetof(LzwEntry, suffix) == 8
+    && offsetof(LzwEntry, stack_byte) == 9
+    && sizeof(GifRectSpec) == 24
+    && sizeof(GifFrameCtx) == GIF_FCTX_SIZE
+    && offsetof(GifFrameCtx, canvas_w) == GIF_FCTX_CANVAS_W
+    && offsetof(GifFrameCtx, canvas_h) == GIF_FCTX_CANVAS_H
+    && offsetof(GifFrameCtx, img_left) == GIF_FCTX_IMG_LEFT
+    && offsetof(GifFrameCtx, img_top) == GIF_FCTX_IMG_TOP
+    && offsetof(GifFrameCtx, img_w) == GIF_FCTX_IMG_W
+    && offsetof(GifFrameCtx, img_h) == GIF_FCTX_IMG_H
+    && offsetof(GifFrameCtx, interlaced) == GIF_FCTX_INTERLACED
+    && offsetof(GifFrameCtx, has_trans) == GIF_FCTX_HAS_TRANS
+    && offsetof(GifFrameCtx, trans_idx) == GIF_FCTX_TRANS_IDX
+    && offsetof(GifFrameCtx, palette) == GIF_FCTX_PAL_OFF
+}
+
+law gif_state_and_anim_abi {
+  sizeof(GifDecoderState) == GIF_ST_SIZE
+    && offsetof(GifDecoderState, width) == GIF_ST_WIDTH
+    && offsetof(GifDecoderState, cur_off) == GIF_ST_CUR_OFF
+    && offsetof(GifDecoderState, gce_disposal) == GIF_ST_GCE_DISPOSAL
+    && offsetof(GifDecoderState, img_left) == GIF_ST_IMG_LEFT
+    && offsetof(GifDecoderState, use_lct) == GIF_ST_USE_LCT
+    && offsetof(GifDecoderState, gct) == GIF_ST_GCT_OFF
+    && offsetof(GifDecoderState, lct) == GIF_ST_LCT_OFF
+    && sizeof(GifAnimState) == GIF_ANIM_SIZE
+    && offsetof(GifAnimState, active) == GIF_ANIM_ACTIVE
+    && offsetof(GifAnimState, frame_count) == GIF_ANIM_FRAME_CNT
+    && offsetof(GifAnimState, cur_frame) == GIF_ANIM_CUR_FRAME
+    && offsetof(GifAnimState, last_ms) == GIF_ANIM_LAST_MS
+    && offsetof(GifAnimState, delays) == GIF_ANIM_DELAYS_OFF
+}
+
+law gif_constants_valid {
+  GIF_HEADER_LEN == 13
+    && GIF_MAX_DIM == 4096
+    && GIF_LZW_TABLE_CAP == 4096
+    && is_pow2(GIF_LZW_TABLE_CAP)
+    && GIF_MAX_PALETTE == 256
+    && GIF_PALETTE_BYTES == GIF_MAX_PALETTE * 4
+    && GIF_SIG_PREFIX_LE == ('G' | ('I' << 8) | ('F' << 16) | ('8' << 24))
+    && GIF_SIG_87A_LE == ('7' | ('a' << 8))
+    && GIF_SIG_89A_LE == ('9' | ('a' << 8))
+    && len(GIF_INTERLACE_START_VALS) == 4
+    && len(GIF_INTERLACE_STEP_VALS) == 4
+}
+
+// ============================================================================
+// Comptime Read-Only Interlace Tables (GIF89a Appendix E)
+// ============================================================================
+
+export rodata gif_interlace_start align(16) {
+  comptime for v in GIF_INTERLACE_START_VALS {
+    emit u32(v);
+  }
+}
+
+export rodata gif_interlace_step align(16) {
+  comptime for v in GIF_INTERLACE_STEP_VALS {
+    emit u32(v);
+  }
+}
+
+// ============================================================================
+// Pure-v2 Little-Endian Slice Read/Write Helpers
+// ============================================================================
+
+proc gif_rd16(s: slice<u8>, off: u64) -> u32 {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease lo: u32 = 0;
+  lease hi: u32 = 0;
+  if i >= s.len { return 0; }
+  rem -= i;
+  if rem < 2 { return 0; }
+  lo = s[i];
+  i += 1;
+  hi = s[i];
+  hi <<= 8;
+  lo |= hi;
+  return lo;
+}
+
+proc gif_rd32(s: slice<u8>, off: u64) -> u32 {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease acc: u32 = 0;
+  lease b: u32 = 0;
+  if i >= s.len { return 0; }
+  rem -= i;
+  if rem < 4 { return 0; }
+  acc = s[i];
+  i += 1;
+  b = s[i];
+  b <<= 8;
+  acc |= b;
+  i += 1;
+  b = s[i];
+  b <<= 16;
+  acc |= b;
+  i += 1;
+  b = s[i];
+  b <<= 24;
+  acc |= b;
+  return acc;
+}
+
+proc gif_wr32(s: mut slice<u8>, off: u64, val: u32) {
+  lease i: u64 = off;
+  lease rem: u64 = s.len;
+  lease v: u32 = val;
+  lease b: u32 = 0;
+  if i >= s.len { return; }
+  rem -= i;
+  if rem < 4 { return; }
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  i += 1;
+  v >>= 8;
+  b = v & 0xFF;
+  s[i] = b;
+  return;
+}
+
+proc gif_rd64(s: slice<u8>, off: u64) -> u64 {
+  lease lo: u64 = gif_rd32(s: s, off: off);
+  lease hi_off: u64 = off + 4;
+  lease hi: u64 = gif_rd32(s: s, off: hi_off);
+  hi <<= 32;
+  lo |= hi;
+  return lo;
+}
+
+proc gif_wr64(s: mut slice<u8>, off: u64, val: u64) {
+  lease lo: u32 = val & 0xFFFFFFFF;
+  lease hi_v: u64 = val >> 32;
+  lease hi: u32 = hi_v & 0xFFFFFFFF;
+  lease hi_off: u64 = off + 4;
+  gif_wr32(s: s, off: off, val: lo);
+  gif_wr32(s: s, off: hi_off, val: hi);
+  return;
+}
+
+// ============================================================================
+// 1. gif_check_sig(src: slice<u8>) -> u64
+// Validates 6-byte GIF87a / GIF89a signature. Returns 87, 89, or 0.
+// ============================================================================
+
+export proc gif_check_sig(src: slice<u8>) -> u64 {
+  lease prefix: u32 = 0;
+  lease ver: u32 = 0;
+
+  if src.len < 6 { return 0; }
+
+  prefix = gif_rd32(s: src, off: 0);
+  if prefix != GIF_SIG_PREFIX_LE { return 0; }
+
+  ver = gif_rd16(s: src, off: 4);
+  if ver == GIF_SIG_89A_LE { return GIF_VERSION_89A; }
+  if ver == GIF_SIG_87A_LE { return GIF_VERSION_87A; }
+  return 0;
+}
+
+// ============================================================================
+// 2. gif_parse_header(src: slice<u8>, info: mut ptr<GifInfo>) -> i64
+// Parses 6-byte signature + 7-byte Logical Screen Descriptor, validates dims
+// (1..=4096) and GCT bounds, writes `info`, and returns `data_offset` or -1.
+// ============================================================================
+
+export proc gif_parse_header(src: slice<u8>, info: mut ptr<GifInfo>) -> i64 {
+  lease saved ver: u64 = 0;
+  lease saved packed: u64 = 0;
+  lease saved gct_cnt: u64 = 0;
+  lease w: u32 = 0;
+  lease h: u32 = 0;
+  lease tmp: u64 = 0;
+  lease tmp32: u32 = 0;
+
+  if src.len < GIF_HEADER_LEN { return -1; }
+
+  ver = gif_check_sig(src: src);
+  if ver == 0 { return -1; }
+
+  w = gif_rd16(s: src, off: 6);
+  h = gif_rd16(s: src, off: 8);
+  if w == 0 { return -1; }
+  if h == 0 { return -1; }
+  if w > GIF_MAX_DIM { return -1; }
+  if h > GIF_MAX_DIM { return -1; }
+
+  packed = src[10];
+
+  info.width = w;
+  info.height = h;
+  tmp32 = ver & 0xFFFFFFFF;
+  info.version = tmp32;
+
+  tmp = packed >> 4;
+  tmp &= 7;
+  tmp += 1;
+  tmp32 = tmp & 0xFFFFFFFF;
+  info.color_res = tmp32;
+
+  w = src[11];
+  info.bg_index = w;
+  h = src[12];
+  info.aspect_ratio = h;
+
+  tmp = packed >> 3;
+  tmp &= 1;
+  tmp32 = tmp & 0xFF;
+  info.gct_sorted = tmp32;
+  info._pad = 0;
+
+  tmp = packed & 0x80;
+  if tmp != 0 {
+    info.has_gct = 1;
+    tmp = packed & 7;
+    tmp += 1;
+    gct_cnt = 1;
+    gct_cnt <<= tmp;
+
+    // gct_bytes = gct_cnt * 3; verify 13 + gct_bytes <= src.len
+    tmp = gct_cnt + gct_cnt;
+    tmp += gct_cnt;
+    tmp += GIF_HEADER_LEN;
+    if tmp > src.len { return -1; }
+
+    tmp32 = gct_cnt & 0xFFFFFFFF;
+    info.gct_entries = tmp32;
+    tmp32 = tmp & 0xFFFFFFFF;
+    info.data_offset = tmp32;
+    return tmp;
+  }
+
+  info.has_gct = 0;
+  info.gct_entries = 0;
+  info.data_offset = GIF_HEADER_LEN;
+  return GIF_HEADER_LEN;
+}
+
+// ============================================================================
+// 3. gif_expand_palette(src, off, num_entries, dst_rgba) -> i64
+// Expands `num_entries` (1..=256) RGB triplets from `src[off..]` into RGBA
+// `(R, G, B, 255)` 4-byte pixels in `dst_rgba`. Returns `off + num_entries*3`
+// or -1 on error / insufficient space.
+// ============================================================================
+
+export proc gif_expand_palette(
+  src: slice<u8>,
+  off: index<u64>,
+  num_entries: u64,
+  dst_rgba: mut slice<u8>
+) -> i64 {
+  lease saved pos: index<u64> = off;
+  lease saved dst_pos: index<u64> = 0;
+  lease saved cnt: count<u64> = num_entries;
+  lease saved cval: u32 = 0;
+  lease rem: count<u64> = 0;
+  lease need: count<u64> = 0;
+  lease pix: u32 = 0;
+
+  if cnt == 0 { return -1; }
+  if cnt > GIF_MAX_PALETTE { return -1; }
+  if pos >= src.len { return -1; }
+
+  // Overflow-safe check: pos + cnt * 3 <= src.len
+  need = cnt + cnt;
+  need += cnt;
+  rem = src.len - pos;
+  if need > rem { return -1; }
+
+  // Verify dst_rgba holds cnt * 4 bytes
+  need = cnt << 2;
+  if need > dst_rgba.len { return -1; }
+
+  while cnt > 0 {
+    if pos >= src.len { break; }
+    rem = src.len - pos;
+    if rem < 3 { break; }
+
+    // Little-endian RGBA: byte0=R, byte1=G, byte2=B, byte3=0xFF
+    pix = src[pos];
+    pos += 1;
+    cval = src[pos];
+    cval <<= 8;
+    pix |= cval;
+    pos += 1;
+    cval = src[pos];
+    cval <<= 16;
+    pix |= cval;
+    pos += 1;
+    pix |= 0xFF000000;
+
+    if dst_pos >= dst_rgba.len { break; }
+    rem = dst_rgba.len - dst_pos;
+    if rem < 4 { break; }
+    gif_wr32(s: dst_rgba, off: dst_pos, val: pix);
+    dst_pos += 4;
+    cnt -= 1;
+  }
+
+  if cnt != 0 { return -1; }
+  return pos;
+}
+
+// ============================================================================
+// 4. gif_skip_subblocks(src: slice<u8>, off: index<u64>) -> i64
+// Advances past a GIF sub-block chain terminated by a 0x00 length byte.
+// Returns the byte offset immediately after 0x00, or -1 on truncation.
+// ============================================================================
+
+export proc gif_skip_subblocks(src: slice<u8>, off: index<u64>) -> i64 {
+  lease pos: index<u64> = off;
+  lease blen: u64 = 0;
+  lease rem: count<u64> = 0;
+
+  while pos < src.len {
+    blen = src[pos];
+    pos += 1;
+    if blen == 0 {
+      return pos;
+    }
+    if pos >= src.len { return -1; }
+    rem = src.len - pos;
+    if blen > rem { return -1; }
+    pos += blen;
+  }
+
+  return -1;
+}
+
+// ============================================================================
+// 5. gif_parse_gce(src: slice<u8>, off: index<u64>, gce: mut ptr<GifGce>) -> i64
+// Parses Graphic Control Extension (0x21 0xF9) starting at `off`, fills `gce`,
+// and skips trailing sub-blocks through 0x00. Returns next offset or -1.
+// ============================================================================
+
+export proc gif_parse_gce(
+  src: slice<u8>,
+  off: index<u64>,
+  gce: mut ptr<GifGce>
+) -> i64 {
+  lease saved pos: index<u64> = off;
+  lease rem: count<u64> = 0;
+  lease b: u32 = 0;
+  lease blk_sz: u64 = 0;
+  lease tmp: u32 = 0;
+  lease off_t: u64 = 0;
+  lease res: i64 = 0;
+
+  if pos >= src.len { return -1; }
+  rem = src.len - pos;
+  if rem < 8 { return -1; }
+
+  b = src[pos];
+  if b != GIF_BLOCK_EXT { return -1; }
+  pos += 1;
+
+  b = src[pos];
+  if b != GIF_EXT_GCE { return -1; }
+  pos += 1;
+
+  blk_sz = src[pos];
+  pos += 1;
+  if blk_sz < 4 { return -1; }
+
+  if pos >= src.len { return -1; }
+  rem = src.len - pos;
+  if blk_sz > rem { return -1; }
+
+  // Packed byte: bits 4..2 disposal, bit 1 user_input, bit 0 transparent flag
+  b = src[pos];
+  tmp = b >> 2;
+  tmp &= 7;
+  gce.disposal = tmp;
+
+  tmp = b >> 1;
+  tmp &= 1;
+  gce.user_input = tmp;
+
+  tmp = b & 1;
+  gce.has_trans = tmp;
+
+  // Delay time in centiseconds (LE u16 at pos+1..pos+2)
+  off_t = pos + 1;
+  tmp = gif_rd16(s: src, off: off_t);
+  gce.delay_cs = tmp;
+
+  // Convert centiseconds -> milliseconds (default 100ms if 0, matching gif.asm)
+  if tmp == 0 {
+    gce.delay_ms = GIF_DEFAULT_DELAY_MS;
+  } else {
+    tmp *= 10;
+    gce.delay_ms = tmp;
+  }
+
+  // Transparent color index at pos+3
+  off_t = pos + 3;
+  if off_t >= src.len { return -1; }
+  tmp = src[off_t];
+  gce.trans_idx = tmp;
+
+  pos += blk_sz;
+  res = gif_skip_subblocks(src: src, off: pos);
+  return res;
+}
+
+// ============================================================================
+// 6. gif_parse_image_desc(src, off, desc) -> i64
+// Parses Image Descriptor (0x2C) starting at `off`, validates dims (1..=4096)
+// and optional LCT bounds, writes `desc`, and returns `lzw_offset` or -1.
+// ============================================================================
+
+export proc gif_parse_image_desc(
+  src: slice<u8>,
+  off: index<u64>,
+  desc: mut ptr<GifImageDesc>
+) -> i64 {
+  lease saved pos: index<u64> = off;
+  lease saved packed: u64 = 0;
+  lease saved lct_cnt: u64 = 0;
+  lease rem: count<u64> = 0;
+  lease v: u32 = 0;
+  lease off_t: u64 = 0;
+  lease tmp: u64 = 0;
+  lease tmp32: u32 = 0;
+
+  if pos >= src.len { return -1; }
+  rem = src.len - pos;
+  if rem < 11 { return -1; }
+
+  v = src[pos];
+  if v != GIF_BLOCK_IMG { return -1; }
+
+  off_t = pos + 1;
+  v = gif_rd16(s: src, off: off_t);
+  desc.left = v;
+  off_t = pos + 3;
+  v = gif_rd16(s: src, off: off_t);
+  desc.top = v;
+  off_t = pos + 5;
+  v = gif_rd16(s: src, off: off_t);
+  if v == 0 { return -1; }
+  if v > GIF_MAX_DIM { return -1; }
+  desc.width = v;
+  off_t = pos + 7;
+  v = gif_rd16(s: src, off: off_t);
+  if v == 0 { return -1; }
+  if v > GIF_MAX_DIM { return -1; }
+  desc.height = v;
+
+  off_t = pos + 9;
+  if off_t >= src.len { return -1; }
+  packed = src[off_t];
+  pos += 10;
+
+  tmp = packed >> 6;
+  tmp &= 1;
+  tmp32 = tmp & 0xFFFFFFFF;
+  desc.interlaced = tmp32;
+
+  tmp = packed >> 5;
+  tmp &= 1;
+  tmp32 = tmp & 0xFFFFFFFF;
+  desc.lct_sorted = tmp32;
+
+  tmp = packed & 0x80;
+  if tmp != 0 {
+    desc.has_lct = 1;
+    tmp = packed & 7;
+    tmp += 1;
+    lct_cnt = 1;
+    lct_cnt <<= tmp;
+
+    // Require lct_cnt * 3 bytes for LCT + at least 1 byte for LZW min_code_size
+    tmp = lct_cnt + lct_cnt;
+    tmp += lct_cnt;
+    if pos >= src.len { return -1; }
+    rem = src.len - pos;
+    if tmp >= rem { return -1; }
+
+    tmp32 = lct_cnt & 0xFFFFFFFF;
+    desc.lct_entries = tmp32;
+    tmp32 = pos & 0xFFFFFFFF;
+    desc.lct_offset = tmp32;
+    pos += tmp;
+    tmp32 = pos & 0xFFFFFFFF;
+    desc.lzw_offset = tmp32;
+    return pos;
+  }
+
+  desc.has_lct = 0;
+  desc.lct_entries = 0;
+  desc.lct_offset = 0;
+  tmp32 = pos & 0xFFFFFFFF;
+  desc.lzw_offset = tmp32;
+  return pos;
+}
+
+// ============================================================================
+// 7. LZW Helpers & Full Decoder:
+//    gif_lzw_decode(src: slice<u8>, dst: mut slice<u8>, dict: mut pool<LzwEntry>) -> i64
+// Full variable-width (2..12 bit) LSB-first GIF LZW decoder.
+// - `src[0]` is `min_code_size` (2..=8), followed by GIF sub-blocks ending in 0x00.
+// - `dict` is a Goose-typed `mut pool<LzwEntry>` (>= 4096 slots, zero pointers!).
+// - Handles Clear code, EOI code, code-size growth (3..12 bits), deferred clear
+//   (full 4096-entry table), KwKwK special case, and bounded iterative stack unwind.
+// - Returns decoded index count (>= 0), or -1 on malformed/truncated input.
+// ============================================================================
+
+proc gif_lzw_init_dict(
+  dict: mut pool<LzwEntry>,
+  clear_code: u64
+) {
+  lease cur: index<u32 in LzwEntry> = 0;
+  lease lim: u64 = clear_code;
+  lease b: u32 = 0;
+
+  if dict.len < GIF_LZW_TABLE_CAP { return; }
+
+  loop {
+    if cur >= lim { break; }
+    if cur >= dict.len { break; }
+    dict[cur].prefix = GIF_LZW_NONE;
+    b = cur & 0xFF;
+    dict[cur].suffix = b;
+    dict[cur].stack_byte = 0;
+    cur += 1;
+  }
+
+  return;
+}
+
+// Iteratively walks LZW prefix chain down to base symbol (< clear_code), zero recursion!
+// If `kwkwk_byte <= 255`, seeds `dict[0].stack_byte = kwkwk_byte` and starts at `sp = 1`
+// (KwKwK edge case); otherwise starts at `sp = 0`.
+// Returns `(first_char << 32) | new_stack_sp` (non-zero, `new_stack_sp >= 1`), or 0 on cycle/OOB.
+proc gif_lzw_walk_dict(
+  dict: mut pool<LzwEntry>,
+  start_cur: index<u32 in LzwEntry>,
+  clear_code: u64,
+  kwkwk_byte: u64
+) -> u64 {
+  lease saved cur: index<u32 in LzwEntry> = start_cur;
+  lease saved sp: index<u32 in LzwEntry> = 0;
+  lease saved sp_cnt: u64 = 0;
+  lease ch: u64 = 0;
+  lease res: u64 = 0;
+
+  if dict.len < GIF_LZW_TABLE_CAP { return 0; }
+
+  if kwkwk_byte < 256 {
+    dict[0].stack_byte = kwkwk_byte;
+    sp = 1;
+    sp_cnt = 1;
+  }
+
+  loop {
+    if cur < clear_code { break; }
+    if sp >= 4095 { return 0; }
+    if cur >= GIF_LZW_TABLE_CAP { return 0; }
+    if cur >= dict.len { return 0; }
+    if sp >= dict.len { return 0; }
+    ch = dict[cur].suffix;
+    dict[sp].stack_byte = ch;
+    sp += 1;
+    sp_cnt += 1;
+    cur = dict[cur].prefix;
+  }
+
+  if sp >= GIF_LZW_TABLE_CAP { return 0; }
+  if cur >= GIF_LZW_TABLE_CAP { return 0; }
+  if cur >= dict.len { return 0; }
+  if sp >= dict.len { return 0; }
+  ch = dict[cur].suffix;
+  dict[sp].stack_byte = ch;
+  sp_cnt += 1;
+
+  res = ch << 32;
+  res |= sp_cnt;
+  return res;
+}
+
+// Inserts `(prefix, slot_idx, suffix)` into `dict[slot_idx]` when `slot_idx < 4096`.
+proc gif_lzw_insert_entry(
+  dict: mut pool<LzwEntry>,
+  slot_idx: index<u32 in LzwEntry>,
+  suffix: u64,
+  prefix: index<u32 in LzwEntry>
+) {
+  if slot_idx >= dict.len { return; }
+  dict[slot_idx].prefix = prefix;
+  dict[slot_idx].suffix = suffix;
+  return;
+}
+
+// Pops `init_sp` bytes from `dict[sp-1..0].stack_byte` into `dst[init_dst_pos..]`.
+// Param order aligns `dst` (rdx,rcx) and `dict` (r8,r9) directly with `gif_lzw_decode`!
+proc gif_lzw_pop_stack(
+  init_dst_pos: u64,
+  init_sp: u64,
+  dst: mut slice<u8>,
+  dict: pool<LzwEntry>
+) -> u64 {
+  lease saved dst_pos: u64 = init_dst_pos;
+  lease saved sp: u64 = init_sp;
+  lease ch: u32 = 0;
+
+  if dict.len < GIF_LZW_TABLE_CAP { return dst_pos; }
+
+  loop {
+    if sp == 0 { break; }
+    sp -= 1;
+    if sp >= GIF_LZW_TABLE_CAP { break; }
+    if sp >= dict.len { break; }
+    lease idx: index<u32 in LzwEntry> = index<LzwEntry>(sp);
+    if idx >= dict.len { break; }
+    ch = dict[idx].stack_byte;
+    if dst_pos < dst.len {
+      dst[dst_pos] = ch;
+      dst_pos += 1;
+    }
+  }
+
+  return dst_pos;
+}
+
+// Drains remaining `sub_rem` bytes of active sub-block and trailing sub-blocks to 0x00.
+// Returns 1 on success, 0 on truncation.
+proc gif_lzw_drain_subblocks(
+  src: slice<u8>,
+  init_pos: index<u64>,
+  sub_rem: u64
+) -> u64 {
+  lease saved pos: index<u64> = init_pos;
+  lease rem: count<u64> = 0;
+  lease res: i64 = 0;
+
+  if sub_rem != 0 {
+    if pos >= src.len { return 0; }
+    rem = src.len - pos;
+    if sub_rem > rem { return 0; }
+    pos += sub_rem;
+  }
+
+  res = gif_skip_subblocks(src: src, off: pos);
+  if res < 0 { return 0; }
+  return 1;
+}
+
+export proc gif_lzw_decode(
+  src: slice<u8>,
+  dst: mut slice<u8>,
+  dict: mut pool<LzwEntry>
+) -> i64 {
+  lease saved src_pos: index<u64> = 1;
+  lease saved dst_pos: u64 = 0;
+  lease saved old_code: index<u32 in LzwEntry> = GIF_LZW_NONE;
+  lease saved next_code: index<u32 in LzwEntry> = 0;
+  lease saved cur: index<u32 in LzwEntry> = 0;
+  lease t0: u64 = 0;
+  lease t1: u64 = 0;
+
+  if src.len < 2 { return -1; }
+  if dict.len < GIF_LZW_TABLE_CAP { return -1; }
+
+  // Typed stack locals (automatically 16-byte aligned and torn down on every `return`)
+  slot min_code_size: u64 = 0;
+  slot clear_code: u64 = 0;
+  slot eoi_code: u64 = 0;
+  slot code_size: u64 = 0;
+  slot first_char: u64 = 0;
+  slot sub_rem: u64 = 0;
+  slot bit_buf: u64 = 0;
+  slot bit_cnt: u64 = 0;
+  slot in_code_raw: u64 = 0;
+
+  t0 = src[0];
+  if t0 < 2 { return -1; }
+  if t0 > 8 { return -1; }
+  min_code_size = t0;
+
+  // clear_code = 1 << min_code_size (4..=256)
+  t1 = 1;
+  t1 <<= t0;
+  clear_code = t1;
+
+  // eoi_code = clear_code + 1
+  t1 += 1;
+  eoi_code = t1;
+
+  // code_size = min_code_size + 1
+  t0 += 1;
+  code_size = t0;
+
+  // Initialize base dictionary 0..clear_code-1 and set next_code = eoi_code + 1
+  t1 = clear_code;
+  gif_lzw_init_dict(dict: dict, clear_code: t1);
+  t1 = eoi_code;
+  t1 += 1;
+  next_code = index<LzwEntry>(t1);
+  old_code = GIF_LZW_NONE;
+
+  // Main LZW decode loop
+  loop {
+    // Refill bit_buf until bit_cnt >= code_size
+    loop {
+      t0 = bit_cnt;
+      t1 = code_size;
+      if t0 >= t1 { break; }
+
+      t0 = sub_rem;
+      if t0 == 0 {
+        if src_pos >= src.len { return -1; }
+        t0 = src[src_pos];
+        src_pos += 1;
+        if t0 == 0 {
+          // Reached 0x00 terminator cleanly without explicit EOI
+          if dst_pos == 0 { return -1; }
+          return dst_pos;
+        }
+        sub_rem = t0;
+      }
+
+      if src_pos >= src.len { return -1; }
+      t0 = src[src_pos];
+      src_pos += 1;
+
+      t1 = sub_rem;
+      t1 -= 1;
+      sub_rem = t1;
+
+      t1 = bit_cnt;
+      t0 <<= t1;
+      t1 += 8;
+      bit_cnt = t1;
+
+      t1 = bit_buf;
+      t1 |= t0;
+      bit_buf = t1;
+    }
+
+    // Extract `code_size`-bit code LSB-first from bit_buf
+    t1 = code_size;
+    t0 = 1;
+    t0 <<= t1;
+    t0 -= 1; // mask = (1 << code_size) - 1
+
+    t1 = bit_buf;
+    t0 &= t1;        // t0 = code (0..=4095)
+    in_code_raw = t0;
+
+    t0 = code_size;
+    t1 >>= t0;
+    bit_buf = t1;
+
+    t1 = bit_cnt;
+    t1 -= t0;
+    bit_cnt = t1;
+
+    // Load raw decoded code into t0
+    t0 = in_code_raw;
+
+    // Handle Clear Code
+    t1 = clear_code;
+    if t0 == t1 {
+      t0 = min_code_size;
+      t0 += 1;
+      code_size = t0;
+      t1 = eoi_code;
+      t1 += 1;
+      next_code = index<LzwEntry>(t1);
+      old_code = GIF_LZW_NONE;
+      continue;
+    }
+
+    // Handle EOI Code
+    t1 = eoi_code;
+    if t0 == t1 {
+      break;
+    }
+
+    // First code after initial / Clear Code
+    if old_code == GIF_LZW_NONE {
+      t1 = clear_code;
+      if t0 >= t1 { return -1; }
+      old_code = index<LzwEntry>(t0);
+      first_char = t0;
+      if dst_pos < dst.len {
+        dst[dst_pos] = t0;
+        dst_pos += 1;
+      }
+      continue;
+    }
+
+    // Normal LZW code: must satisfy code <= next_code
+    if t0 > next_code { return -1; }
+
+    if t0 == next_code {
+      // KwKwK edge case: pass first_char (0..255) as kwkwk_byte, walk from old_code
+      t1 = first_char;
+      cur = old_code;
+    } else {
+      cur = index<LzwEntry>(t0);
+      t1 = 256; // sentinel: not KwKwK
+    }
+
+    // Walk prefix chain via verified helper -> (first_char << 32) | new_stack_sp
+    t0 = clear_code;
+    t0 = gif_lzw_walk_dict(
+      dict: dict,
+      start_cur: cur,
+      clear_code: t0,
+      kwkwk_byte: t1
+    );
+    if t0 == 0 { return -1; }
+
+    // Extract new_stack_sp (low 32) and first_char (high 32)
+    t1 = t0 >> 32;
+    first_char = t1;
+    t0 &= 0xFFFF; // new_stack_sp in 1..=4096
+
+    // Pop stack into dst via verified helper
+    dst_pos = gif_lzw_pop_stack(
+      init_dst_pos: dst_pos,
+      init_sp: t0,
+      dst: dst,
+      dict: dict
+    );
+
+    // Insert new entry (old_code, first_char) if next_code < 4096
+    if next_code < GIF_LZW_TABLE_CAP {
+      t0 = first_char;
+      gif_lzw_insert_entry(
+        dict: dict,
+        slot_idx: next_code,
+        suffix: t0,
+        prefix: old_code
+      );
+      next_code += 1;
+
+      // Grow code_size when next_code == (1 << code_size) && code_size < 12
+      t0 = code_size;
+      t0 &= 15;
+      if t0 < GIF_LZW_MAX_BITS {
+        t1 = 1;
+        t1 <<= t0;
+        if next_code == t1 {
+          t0 += 1;
+          code_size = t0;
+        }
+      }
+    }
+
+    // Update old_code = in_code
+    t1 = in_code_raw;
+    old_code = index<LzwEntry>(t1);
+  }
+
+  // EOI reached cleanly: drain remainder of active sub-block and trailing sub-blocks
+  t0 = sub_rem;
+  t1 = gif_lzw_drain_subblocks(src: src, init_pos: src_pos, sub_rem: t0);
+  if t1 == 0 { return -1; }
+
+  return dst_pos;
+}
+
+// ============================================================================
+// 8. gif_fill_rgba(dst: mut slice<u8>, rgba: u32)
+// AVX2 32-byte vectorized RGBA fill (8 pixels per iteration) + 4B scalar tail.
+// ============================================================================
+
+export proc gif_fill_rgba(dst: mut slice<u8>, rgba: u32) {
+  lease idx: index<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease v_fill: v256;
+
+  vmovd xmm(v_fill), rgba;
+  vpbroadcastd v_fill, xmm(v_fill);
+
+  loop {
+    if idx >= dst.len { break; }
+    rem = dst.len - idx;
+    if rem < 32 { break; }
+    vmovdqu [dst.ptr + idx], v_fill;
+    idx += 32;
+  }
+  vzeroupper;
+
+  loop {
+    if idx >= dst.len { break; }
+    rem = dst.len - idx;
+    if rem < 4 { break; }
+    gif_wr32(s: dst, off: idx, val: rgba);
+    idx += 4;
+  }
+
+  return;
+}
+
+// ============================================================================
+// 9. gif_copy_rgba(dst: mut slice<u8>, src: slice<u8>) -> count<u64>
+// AVX2 32-byte vectorized canvas snapshot/restore (Disposal Method 3).
+// Copies min(dst.len, src.len) bytes and returns byte count copied.
+// ============================================================================
+
+export proc gif_copy_rgba(dst: mut slice<u8>, src: slice<u8>) -> count<u64> {
+  lease idx: index<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease n: count<u64> = min(dst.len, src.len);
+  lease b: u32 = 0;
+  lease v_tmp: v256;
+
+  loop {
+    if idx >= n { break; }
+    rem = n - idx;
+    if rem < 32 { break; }
+    vmovdqu v_tmp, [src.ptr + idx];
+    vmovdqu [dst.ptr + idx], v_tmp;
+    idx += 32;
+  }
+  vzeroupper;
+
+  while idx < n {
+    b = src[idx];
+    dst[idx] = b;
+    idx += 1;
+  }
+
+  return n;
+}
+
+// ============================================================================
+// 10. gif_clear_rect_rgba(canvas, rect, rgba) -> i64
+// Disposal Method 2: clips (left, top, width, height) to (canvas_w, canvas_h)
+// and clears visible rows via AVX2 32-byte bulk stores + 4-byte scalar tail.
+// Returns count of pixels cleared, or -1 if canvas dimensions/buffer invalid.
+// ============================================================================
+
+export proc gif_clear_rect_rgba(
+  canvas: mut slice<u8>,
+  rect: ptr<GifRectSpec>,
+  rgba: u32
+) -> i64 {
+  lease saved cw: u64 = 0;
+  lease saved ch: u64 = 0;
+  lease saved x0: u64 = 0;
+  lease saved x1: u64 = 0;
+  lease saved cy: u64 = 0;
+  lease saved y1: u64 = 0;
+  lease cleared: count<u64> = 0;
+  lease off: index<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease xrem: count<u64> = 0;
+  lease b0: u32 = rgba & 0xFF;
+  lease b1: u32 = (rgba >> 8) & 0xFF;
+  lease b2: u32 = (rgba >> 16) & 0xFF;
+  lease b3: u32 = (rgba >> 24) & 0xFF;
+  lease v_fill: v256;
+
+  cw = rect.canvas_w;
+  ch = rect.canvas_h;
+  if cw == 0 { return -1; }
+  if ch == 0 { return -1; }
+  if cw > GIF_MAX_DIM { return -1; }
+  if ch > GIF_MAX_DIM { return -1; }
+
+  // Verify canvas.len >= cw * ch * 4
+  rem = cw * ch;
+  rem <<= 2;
+  if rem > canvas.len { return -1; }
+
+  x0 = rect.left;
+  if x0 >= cw { return 0; }
+  x1 = rect.width;
+  if x1 == 0 { return 0; }
+  x1 += x0;
+  if x1 > cw { x1 = cw; }
+
+  cy = rect.top;
+  if cy >= ch { return 0; }
+  y1 = rect.height;
+  if y1 == 0 { return 0; }
+  y1 += cy;
+  if y1 > ch { y1 = ch; }
+
+  vmovd xmm(v_fill), rgba;
+  vpbroadcastd v_fill, xmm(v_fill);
+
+  while cy < y1 {
+    // Row start byte offset = (cy * cw + x0) * 4
+    off = cy * cw;
+    off += x0;
+    off <<= 2;
+
+    xrem = x1 - x0;
+
+    // AVX2 8-pixel (32-byte) row fast path
+    while xrem >= 8 {
+      if off >= canvas.len { break; }
+      rem = canvas.len - off;
+      if rem < 32 { break; }
+      vmovdqu [canvas.ptr + off], v_fill;
+      off += 32;
+      xrem -= 8;
+      cleared += 8;
+    }
+
+    // Scalar 1-pixel (4-byte) row tail (inline bytes so ymm stays live without calling a helper!)
+    while xrem != 0 {
+      if off >= canvas.len { break; }
+      rem = canvas.len - off;
+      if rem < 4 { break; }
+      canvas[off] = b0;
+      off += 1;
+      canvas[off] = b1;
+      off += 1;
+      canvas[off] = b2;
+      off += 1;
+      canvas[off] = b3;
+      off += 1;
+      xrem -= 1;
+      cleared += 1;
+    }
+
+    cy += 1;
+  }
+
+  vzeroupper;
+  return cleared;
+}
+
+// ============================================================================
+// 11. gif_composite_frame(indices, canvas, ctx) -> i64
+// Renders decoded palette indices onto RGBA `canvas` using `ctx` (`GifFrameCtx`
+// bytes, len >= 1064). Handles non-interlaced AND 4-pass GIF interlacing
+// (`[0,4,2,1]` / `[8,8,4,2]`), GCE transparency, and full canvas clipping.
+// Returns count of source pixels consumed, or -1 on invalid canvas/dimensions.
+// ============================================================================
+
+export proc gif_composite_frame(
+  indices: slice<u8>,
+  canvas: mut slice<u8>,
+  ctx: slice<u8>
+) -> i64 {
+  lease saved src_i: index<u64> = 0;
+  lease saved iy: u64 = 0;
+  lease saved ix: u64 = 0;
+  lease saved row_base: u64 = 0;
+  lease saved istep: u64 = 0;
+  lease t0: u64 = 0;
+  lease t1: u64 = 0;
+  lease pix: u32 = 0;
+
+  if ctx.len < GIF_FCTX_SIZE { return -1; }
+
+  // Validate canvas dimensions (1..=4096) and canvas buffer size >= cw * ch * 4
+  t0 = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_W);
+  t1 = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_H);
+  if t0 == 0 { return -1; }
+  if t1 == 0 { return -1; }
+  if t0 > GIF_MAX_DIM { return -1; }
+  if t1 > GIF_MAX_DIM { return -1; }
+  t0 *= t1;
+  t0 <<= 2;
+  if t0 > canvas.len { return -1; }
+
+  t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_W);
+  t1 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_H);
+  if t0 == 0 { return 0; }
+  if t1 == 0 { return 0; }
+  if t0 > GIF_MAX_DIM { return -1; }
+  if t1 > GIF_MAX_DIM { return -1; }
+
+  t0 = gif_rd32(s: ctx, off: GIF_FCTX_INTERLACED);
+  if t0 == 0 {
+    // Non-interlaced scanline order: iy = 0 .. img_h - 1
+    iy = 0;
+    loop {
+      t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_H);
+      if iy >= t0 { break; }
+
+      t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_TOP);
+      t0 += iy; // cy = img_top + iy
+      t1 = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_H);
+      if t0 >= t1 {
+        t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_W);
+        src_i += t0;
+        iy += 1;
+        continue;
+      }
+
+      t1 = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_W);
+      t0 *= t1;
+      row_base = t0;
+
+      ix = 0;
+      loop {
+        t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_W);
+        if ix >= t0 { break; }
+        if src_i >= indices.len { break; }
+
+        t0 = indices[src_i]; // color index in 0..=255
+        src_i += 1;
+
+        t1 = gif_rd32(s: ctx, off: GIF_FCTX_HAS_TRANS);
+        if t1 != 0 {
+          t1 = gif_rd32(s: ctx, off: GIF_FCTX_TRANS_IDX);
+          if t0 == t1 {
+            ix += 1;
+            continue;
+          }
+        }
+
+        // Check horizontal clipping: cx = img_left + ix < canvas_w
+        t1 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_LEFT);
+        t1 += ix;
+        pix = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_W);
+        if t1 < pix {
+          // Palette lookup: t0 in [0..255] => t0*4 + 40 in [40..1060], +4 <= 1064 <= ctx.len
+          t0 <<= 2;
+          t0 += GIF_FCTX_PAL_OFF;
+          pix = gif_rd32(s: ctx, off: t0);
+
+          // Plot RGBA pixel at (row_base + cx) * 4
+          t0 = row_base + t1;
+          t0 <<= 2;
+          if t0 < canvas.len {
+            t1 = canvas.len - t0;
+            if t1 >= 4 {
+              gif_wr32(s: canvas, off: t0, val: pix);
+            }
+          }
+        }
+
+        ix += 1;
+      }
+
+      iy += 1;
+    }
+
+    return src_i;
+  }
+
+  // Interlaced 4-pass scanline order (GIF89a Appendix E)
+  for pass in 0..4 {
+    iy = gif_interlace_start[pass];
+    istep = gif_interlace_step[pass];
+
+    loop {
+      t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_H);
+      if iy >= t0 { break; }
+
+      t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_TOP);
+      t0 += iy;
+      t1 = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_H);
+      if t0 >= t1 {
+        t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_W);
+        src_i += t0;
+        iy += istep;
+        continue;
+      }
+
+      t1 = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_W);
+      t0 *= t1;
+      row_base = t0;
+
+      ix = 0;
+      loop {
+        t0 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_W);
+        if ix >= t0 { break; }
+        if src_i >= indices.len { break; }
+
+        t0 = indices[src_i];
+        src_i += 1;
+
+        t1 = gif_rd32(s: ctx, off: GIF_FCTX_HAS_TRANS);
+        if t1 != 0 {
+          t1 = gif_rd32(s: ctx, off: GIF_FCTX_TRANS_IDX);
+          if t0 == t1 {
+            ix += 1;
+            continue;
+          }
+        }
+
+        t1 = gif_rd32(s: ctx, off: GIF_FCTX_IMG_LEFT);
+        t1 += ix;
+        pix = gif_rd32(s: ctx, off: GIF_FCTX_CANVAS_W);
+        if t1 < pix {
+          t0 <<= 2;
+          t0 += GIF_FCTX_PAL_OFF;
+          pix = gif_rd32(s: ctx, off: t0);
+
+          t0 = row_base + t1;
+          t0 <<= 2;
+          if t0 < canvas.len {
+            t1 = canvas.len - t0;
+            if t1 >= 4 {
+              gif_wr32(s: canvas, off: t0, val: pix);
+            }
+          }
+        }
+
+        ix += 1;
+      }
+
+      iy += istep;
+    }
+  }
+
+  return src_i;
+}
+
+// ============================================================================
+// Internal component & helpers: zero + expand a 256-entry RGBA palette inside
+// `state` (`GifDecoderState` slice) at comptime byte offset `pal_off`.
+// ============================================================================
+
+component LoadStatePaletteBody(src, pos, cnt, state, pal_off, idx, cval, rem, need, pix, v_zero) {
+  if state.len < GIF_ST_SIZE { return -1; }
+  if cnt == 0 { return -1; }
+  if cnt > GIF_MAX_PALETTE { return -1; }
+  if pos >= src.len { return -1; }
+
+  need = cnt + cnt;
+  need += cnt;
+  rem = src.len - pos;
+  if need > rem { return -1; }
+
+  // Zero-initialize all 256 RGBA entries (32 x 32B AVX2 stores: idx in 0..=992)
+  vpxor v_zero, v_zero, v_zero;
+  idx = 0;
+  while idx <= 992 {
+    need = idx + pal_off;
+    vmovdqu [state.ptr + need], v_zero;
+    idx += 32;
+  }
+  vzeroupper;
+
+  idx = 0;
+  while idx < cnt {
+    if idx >= GIF_MAX_PALETTE { break; }
+    if pos >= src.len { break; }
+    rem = src.len - pos;
+    if rem < 3 { break; }
+
+    pix = src[pos];
+    pos += 1;
+    cval = src[pos];
+    cval <<= 8;
+    pix |= cval;
+    pos += 1;
+    cval = src[pos];
+    cval <<= 16;
+    pix |= cval;
+    pos += 1;
+    pix |= 0xFF000000;
+
+    need = idx << 2;
+    need += pal_off;
+    gif_wr32(s: state, off: need, val: pix);
+    idx += 1;
+  }
+
+  if idx != cnt { return -1; }
+  return pos;
+}
+
+proc gif_load_state_gct(
+  src: slice<u8>,
+  off: index<u64>,
+  num_entries: u64,
+  state: mut slice<u8>
+) -> i64 {
+  lease saved pos: index<u64> = off;
+  lease saved cnt: count<u64> = num_entries;
+  lease saved idx: u64 = 0;
+  lease saved cval: u32 = 0;
+  lease rem: count<u64> = 0;
+  lease need: u64 = 0;
+  lease pix: u32 = 0;
+  lease v_zero: v256;
+
+  <LoadStatePaletteBody src={src} pos={pos} cnt={cnt} state={state} pal_off={GIF_ST_GCT_OFF} idx={idx} cval={cval} rem={rem} need={need} pix={pix} v_zero={v_zero} />
+}
+
+proc gif_load_state_lct(
+  src: slice<u8>,
+  off: index<u64>,
+  num_entries: u64,
+  state: mut slice<u8>
+) -> i64 {
+  lease saved pos: index<u64> = off;
+  lease saved cnt: count<u64> = num_entries;
+  lease saved idx: u64 = 0;
+  lease saved cval: u32 = 0;
+  lease rem: count<u64> = 0;
+  lease need: u64 = 0;
+  lease pix: u32 = 0;
+  lease v_zero: v256;
+
+  <LoadStatePaletteBody src={src} pos={pos} cnt={cnt} state={state} pal_off={GIF_ST_LCT_OFF} idx={idx} cval={cval} rem={rem} need={need} pix={pix} v_zero={v_zero} />
+}
+
+// ============================================================================
+// 12. gif_init_state(src: slice<u8>, state: mut slice<u8>) -> i64
+// Parses GIF header + LSD, expands optional GCT into `state` (`GifDecoderState`,
+// len >= 2160), initializes decoder cursor & default GCE. Returns 0 or -1.
+// ============================================================================
+
+export proc gif_init_state(
+  src: slice<u8>,
+  state: mut slice<u8>
+) -> i64 {
+  lease saved packed: u64 = 0;
+  lease saved gct_cnt: u64 = 0;
+  lease ver: u64 = 0;
+  lease w: u32 = 0;
+  lease h: u32 = 0;
+  lease tmp: i64 = 0;
+  lease tmp32: u32 = 0;
+
+  if src.len < GIF_HEADER_LEN { return -1; }
+  if state.len < GIF_ST_SIZE { return -1; }
+
+  ver = gif_check_sig(src: src);
+  if ver == 0 { return -1; }
+
+  w = gif_rd16(s: src, off: 6);
+  h = gif_rd16(s: src, off: 8);
+  if w == 0 { return -1; }
+  if h == 0 { return -1; }
+  if w > GIF_MAX_DIM { return -1; }
+  if h > GIF_MAX_DIM { return -1; }
+
+  packed = src[10];
+
+  gif_wr32(s: state, off: GIF_ST_WIDTH, val: w);
+  gif_wr32(s: state, off: GIF_ST_HEIGHT, val: h);
+  tmp32 = ver & 0xFFFFFFFF;
+  gif_wr32(s: state, off: GIF_ST_VERSION, val: tmp32);
+
+  w = packed >> 4;
+  w &= 7;
+  w += 1;
+  gif_wr32(s: state, off: GIF_ST_COLOR_RES, val: w);
+
+  w = src[11];
+  gif_wr32(s: state, off: GIF_ST_BG_INDEX, val: w);
+  h = src[12];
+  gif_wr32(s: state, off: GIF_ST_ASPECT_RATIO, val: h);
+
+  gif_wr32(s: state, off: GIF_ST_FRAME_COUNT, val: 0);
+  gif_wr32(s: state, off: GIF_ST_DONE, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_DISPOSAL, val: GIF_DISPOSAL_NONE);
+  gif_wr32(s: state, off: GIF_ST_GCE_USER_IN, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_HAS_TRANS, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_TRANS_IDX, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_DELAY_CS, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_DELAY_MS, val: GIF_DEFAULT_DELAY_MS);
+  gif_wr32(s: state, off: GIF_ST_IMG_LEFT, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_TOP, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_W, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_H, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_HAS_LCT, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_INTERLACE, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_LCT_ENT, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_LCT_OFF, val: 0);
+  gif_wr32(s: state, off: GIF_ST_IMG_LZW_OFF, val: 0);
+  gif_wr32(s: state, off: GIF_ST_USE_LCT, val: 0);
+
+  w = packed & 0x80;
+  if w != 0 {
+    gif_wr32(s: state, off: GIF_ST_HAS_GCT, val: 1);
+    w = packed & 7;
+    w += 1;
+    gct_cnt = 1;
+    gct_cnt <<= w;
+
+    tmp32 = gct_cnt & 0xFFFFFFFF;
+    gif_wr32(s: state, off: GIF_ST_GCT_ENTRIES, val: tmp32);
+    tmp = gif_load_state_gct(
+      src: src,
+      off: GIF_HEADER_LEN,
+      num_entries: gct_cnt,
+      state: state
+    );
+    if tmp < 0 { return -1; }
+    tmp32 = tmp & 0xFFFFFFFF;
+    gif_wr32(s: state, off: GIF_ST_DATA_OFFSET, val: tmp32);
+    gif_wr32(s: state, off: GIF_ST_CUR_OFF, val: tmp32);
+    return 0;
+  }
+
+  gif_wr32(s: state, off: GIF_ST_HAS_GCT, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCT_ENTRIES, val: 0);
+  gif_wr32(s: state, off: GIF_ST_DATA_OFFSET, val: GIF_HEADER_LEN);
+  gif_wr32(s: state, off: GIF_ST_CUR_OFF, val: GIF_HEADER_LEN);
+  return 0;
+}
+
+// ============================================================================
+// 13. gif_next_frame_meta(src: slice<u8>, state: mut slice<u8>) -> i64
+// Walks the GIF block stream from `state.cur_off`:
+//   - Resets per-frame GCE defaults before scanning blocks for the next frame.
+//   - Parses Graphic Control Extensions (0x21 0xF9) into `state`.
+//   - Safely skips non-GCE extensions (NETSCAPE2.0, comments, plain text).
+//   - On Trailer (0x3B): sets `state.done = 1` and returns 0.
+//   - On Image Descriptor (0x2C): parses image geometry, expands LCT if present,
+//     validates LZW min_code_size (2..=8) and sub-blocks, advances `state.cur_off`
+//     past the image sub-blocks, increments `state.frame_count`, and returns 1.
+//   - Returns -1 on malformed or truncated input.
+// ============================================================================
+
+export proc gif_next_frame_meta(
+  src: slice<u8>,
+  state: mut slice<u8>
+) -> i64 {
+  lease saved pos: index<u64> = 0;
+  lease saved tmp_s: u64 = 0;
+  lease b: u32 = 0;
+  lease tmp32: u32 = 0;
+  lease off_t: u64 = 0;
+  lease rem: count<u64> = 0;
+  lease next_pos: i64 = 0;
+
+  if state.len < GIF_ST_SIZE { return -1; }
+
+  b = gif_rd32(s: state, off: GIF_ST_DONE);
+  if b != 0 { return 0; }
+
+  // Reset per-frame GCE defaults (matching gif.asm .reset_gce)
+  gif_wr32(s: state, off: GIF_ST_GCE_DISPOSAL, val: GIF_DISPOSAL_NONE);
+  gif_wr32(s: state, off: GIF_ST_GCE_USER_IN, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_HAS_TRANS, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_TRANS_IDX, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_DELAY_CS, val: 0);
+  gif_wr32(s: state, off: GIF_ST_GCE_DELAY_MS, val: GIF_DEFAULT_DELAY_MS);
+  gif_wr32(s: state, off: GIF_ST_USE_LCT, val: 0);
+
+  pos = gif_rd32(s: state, off: GIF_ST_CUR_OFF);
+
+  loop {
+    if pos >= src.len {
+      b = gif_rd32(s: state, off: GIF_ST_FRAME_COUNT);
+      if b == 0 { return -1; }
+      gif_wr32(s: state, off: GIF_ST_DONE, val: 1);
+      tmp32 = pos & 0xFFFFFFFF;
+      gif_wr32(s: state, off: GIF_ST_CUR_OFF, val: tmp32);
+      return 0;
+    }
+
+    b = src[pos];
+
+    // Trailer (0x3B)
+    if b == GIF_BLOCK_TRAILER {
+      pos += 1;
+      gif_wr32(s: state, off: GIF_ST_DONE, val: 1);
+      tmp32 = pos & 0xFFFFFFFF;
+      gif_wr32(s: state, off: GIF_ST_CUR_OFF, val: tmp32);
+      return 0;
+    }
+
+    // Image Descriptor (0x2C): break out of scan loop to parse cleanly outside loop!
+    if b == GIF_BLOCK_IMG {
+      break;
+    }
+
+    // Zero padding byte or Extension (0x21); reject unknown/corrupt block introducers
+    if b == 0 {
+      pos += 1;
+    } else if b == GIF_BLOCK_EXT {
+      pos += 1;
+      if pos >= src.len { return -1; }
+      b = src[pos];
+      pos += 1;
+
+      if b == GIF_EXT_GCE {
+        if pos >= src.len { return -1; }
+        tmp_s = src[pos]; // block size
+        pos += 1;
+        if tmp_s < 4 { return -1; }
+        if pos >= src.len { return -1; }
+        rem = src.len - pos;
+        if rem < 4 { return -1; }
+        if tmp_s > rem { return -1; }
+
+        b = src[pos];
+        next_pos = b;
+        b >>= 2;
+        b &= 7;
+        gif_wr32(s: state, off: GIF_ST_GCE_DISPOSAL, val: b);
+
+        b = next_pos >> 1;
+        b &= 1;
+        gif_wr32(s: state, off: GIF_ST_GCE_USER_IN, val: b);
+
+        b = next_pos & 1;
+        gif_wr32(s: state, off: GIF_ST_GCE_HAS_TRANS, val: b);
+
+        off_t = pos + 3;
+        if off_t >= src.len { return -1; }
+        b = src[off_t];
+        gif_wr32(s: state, off: GIF_ST_GCE_TRANS_IDX, val: b);
+
+        off_t = pos + 1;
+        b = gif_rd16(s: src, off: off_t);
+        gif_wr32(s: state, off: GIF_ST_GCE_DELAY_CS, val: b);
+        if b == 0 {
+          gif_wr32(s: state, off: GIF_ST_GCE_DELAY_MS, val: GIF_DEFAULT_DELAY_MS);
+        } else {
+          b *= 10;
+          gif_wr32(s: state, off: GIF_ST_GCE_DELAY_MS, val: b);
+        }
+
+        pos += tmp_s;
+      }
+
+      next_pos = gif_skip_subblocks(src: src, off: pos);
+      if next_pos < 0 { return -1; }
+      pos = next_pos;
+    } else {
+      return -1;
+    }
+  }
+
+  // Parse Image Descriptor (0x2C) sequentially outside loop
+  if pos < src.len {
+    rem = src.len - pos;
+    if rem >= 11 {
+      off_t = pos + 1;
+      b = gif_rd16(s: src, off: off_t);
+      gif_wr32(s: state, off: GIF_ST_IMG_LEFT, val: b);
+      off_t = pos + 3;
+      b = gif_rd16(s: src, off: off_t);
+      gif_wr32(s: state, off: GIF_ST_IMG_TOP, val: b);
+      off_t = pos + 5;
+      b = gif_rd16(s: src, off: off_t);
+      gif_wr32(s: state, off: GIF_ST_IMG_W, val: b);
+      off_t = pos + 7;
+      b = gif_rd16(s: src, off: off_t);
+      gif_wr32(s: state, off: GIF_ST_IMG_H, val: b);
+      off_t = pos + 9;
+      if off_t >= src.len { return -1; }
+      tmp_s = src[off_t];
+      pos += 10;
+
+      b = gif_rd32(s: state, off: GIF_ST_IMG_W);
+      if b == 0 { return -1; }
+      if b > GIF_MAX_DIM { return -1; }
+      b = gif_rd32(s: state, off: GIF_ST_IMG_H);
+      if b == 0 { return -1; }
+      if b > GIF_MAX_DIM { return -1; }
+
+      b = tmp_s >> 6;
+      b &= 1;
+      gif_wr32(s: state, off: GIF_ST_IMG_INTERLACE, val: b);
+
+      b = tmp_s & 0x80;
+      if b != 0 {
+        gif_wr32(s: state, off: GIF_ST_IMG_HAS_LCT, val: 1);
+        gif_wr32(s: state, off: GIF_ST_USE_LCT, val: 1);
+        b = tmp_s & 7;
+        b += 1;
+        tmp_s = 1;
+        tmp_s <<= b;
+
+        tmp32 = tmp_s & 0xFFFFFFFF;
+        gif_wr32(s: state, off: GIF_ST_IMG_LCT_ENT, val: tmp32);
+        tmp32 = pos & 0xFFFFFFFF;
+        gif_wr32(s: state, off: GIF_ST_IMG_LCT_OFF, val: tmp32);
+        next_pos = gif_load_state_lct(
+          src: src,
+          off: pos,
+          num_entries: tmp_s,
+          state: state
+        );
+        if next_pos < 0 { return -1; }
+        pos = next_pos;
+      } else {
+        gif_wr32(s: state, off: GIF_ST_IMG_HAS_LCT, val: 0);
+        gif_wr32(s: state, off: GIF_ST_IMG_LCT_ENT, val: 0);
+        gif_wr32(s: state, off: GIF_ST_IMG_LCT_OFF, val: 0);
+        gif_wr32(s: state, off: GIF_ST_USE_LCT, val: 0);
+      }
+
+      // Validate LZW min_code_size byte (2..=8) and sub-block chain
+      if pos >= src.len { return -1; }
+      b = src[pos];
+      if b < 2 { return -1; }
+      if b > 8 { return -1; }
+      tmp32 = pos & 0xFFFFFFFF;
+      gif_wr32(s: state, off: GIF_ST_IMG_LZW_OFF, val: tmp32);
+
+      pos += 1;
+      next_pos = gif_skip_subblocks(src: src, off: pos);
+      if next_pos < 0 { return -1; }
+
+      tmp32 = next_pos & 0xFFFFFFFF;
+      gif_wr32(s: state, off: GIF_ST_CUR_OFF, val: tmp32);
+      b = gif_rd32(s: state, off: GIF_ST_FRAME_COUNT);
+      b += 1;
+      gif_wr32(s: state, off: GIF_ST_FRAME_COUNT, val: b);
+      return 1;
+    }
+  }
+  return -1;
+}
+
+// ============================================================================
+// 14. gif_prepare_frame_ctx(state: slice<u8>, ctx: mut slice<u8>) -> i64
+// Populates `ctx` (`GifFrameCtx`, len >= 1064) from `state` (`GifDecoderState`,
+// len >= 2160) and copies the active 1024-byte RGBA palette (LCT or GCT) via
+// AVX2 32-byte vector loads/stores. Returns 0 on ok, -1 if slices too small.
+// ============================================================================
+
+export proc gif_prepare_frame_ctx(
+  state: slice<u8>,
+  ctx: mut slice<u8>
+) -> i64 {
+  lease idx: index<u64> = 0;
+  lease src_off: index<u64> = 0;
+  lease dst_off: index<u64> = 0;
+  lease v: u32 = 0;
+  lease v_pal: v256;
+
+  if state.len < GIF_ST_SIZE { return -1; }
+  if ctx.len < GIF_FCTX_SIZE { return -1; }
+
+  v = gif_rd32(s: state, off: GIF_ST_WIDTH);
+  gif_wr32(s: ctx, off: GIF_FCTX_CANVAS_W, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_HEIGHT);
+  gif_wr32(s: ctx, off: GIF_FCTX_CANVAS_H, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_IMG_LEFT);
+  gif_wr32(s: ctx, off: GIF_FCTX_IMG_LEFT, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_IMG_TOP);
+  gif_wr32(s: ctx, off: GIF_FCTX_IMG_TOP, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_IMG_W);
+  gif_wr32(s: ctx, off: GIF_FCTX_IMG_W, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_IMG_H);
+  gif_wr32(s: ctx, off: GIF_FCTX_IMG_H, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_IMG_INTERLACE);
+  gif_wr32(s: ctx, off: GIF_FCTX_INTERLACED, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_GCE_HAS_TRANS);
+  gif_wr32(s: ctx, off: GIF_FCTX_HAS_TRANS, val: v);
+  v = gif_rd32(s: state, off: GIF_ST_GCE_TRANS_IDX);
+  gif_wr32(s: ctx, off: GIF_FCTX_TRANS_IDX, val: v);
+  gif_wr32(s: ctx, off: GIF_FCTX_PAD0, val: 0);
+
+  v = gif_rd32(s: state, off: GIF_ST_USE_LCT);
+  idx = 0;
+  if v == 0 {
+    while idx <= 992 {
+      src_off = idx + GIF_ST_GCT_OFF;
+      dst_off = idx + GIF_FCTX_PAL_OFF;
+      vmovdqu v_pal, [state.ptr + src_off];
+      vmovdqu [ctx.ptr + dst_off], v_pal;
+      idx += 32;
+    }
+  } else {
+    while idx <= 992 {
+      src_off = idx + GIF_ST_LCT_OFF;
+      dst_off = idx + GIF_FCTX_PAL_OFF;
+      vmovdqu v_pal, [state.ptr + src_off];
+      vmovdqu [ctx.ptr + dst_off], v_pal;
+      idx += 32;
+    }
+  }
+  vzeroupper;
+  return 0;
+}
+
+// ============================================================================
+// 15. gif_anim_tick(anim: mut slice<u8>, now_ms: u64) -> i64
+// Pure-data animation scheduler matching gif.asm `gif_tick_animations`.
+// `anim` holds a `GifAnimState` (len >= 160). Returns new `cur_frame`
+// (0..frame_count-1) when frame advances, or -1 if inactive / not elapsed.
+// ============================================================================
+
+export proc gif_anim_tick(
+  anim: mut slice<u8>,
+  now_ms: u64
+) -> i64 {
+  lease active: u32 = 0;
+  lease fcnt: u64 = 0;
+  lease cur: u64 = 0;
+  lease last: u64 = 0;
+  lease elapsed: u64 = 0;
+  lease delay: u64 = 0;
+  lease cur32: u32 = 0;
+
+  if anim.len < GIF_ANIM_SIZE { return -1; }
+
+  active = gif_rd32(s: anim, off: GIF_ANIM_ACTIVE);
+  if active == 0 { return -1; }
+
+  fcnt = gif_rd32(s: anim, off: GIF_ANIM_FRAME_CNT);
+  if fcnt < 2 { return -1; }
+  if fcnt > GIF_MAX_FRAMES { return -1; }
+
+  last = gif_rd64(s: anim, off: GIF_ANIM_LAST_MS);
+  if last == 0 {
+    gif_wr64(s: anim, off: GIF_ANIM_LAST_MS, val: now_ms);
+    return -1;
+  }
+
+  if now_ms < last { return -1; }
+  elapsed = now_ms - last;
+
+  cur = gif_rd32(s: anim, off: GIF_ANIM_CUR_FRAME);
+  if cur >= fcnt { cur = 0; }
+  if cur >= GIF_MAX_FRAMES { return -1; }
+
+  // cur in [0..31] => delay_off = cur * 4 + 32 in [32..156], +4 <= 160 <= anim.len
+  delay = cur << 2;
+  delay += GIF_ANIM_DELAYS_OFF;
+  delay = gif_rd32(s: anim, off: delay);
+  if delay < GIF_MIN_DELAY_MS {
+    delay = GIF_DEFAULT_DELAY_MS;
+  }
+
+  if elapsed < delay { return -1; }
+
+  cur += 1;
+  if cur >= fcnt {
+    cur = 0;
+  }
+  cur32 = cur & 0xFFFFFFFF;
+  gif_wr32(s: anim, off: GIF_ANIM_CUR_FRAME, val: cur32);
+  gif_wr64(s: anim, off: GIF_ANIM_LAST_MS, val: now_ms);
+  return cur;
+}

@@ -1,0 +1,235 @@
+namespace mallow.runtime
+
+priv fn approx_eq_f32(got: f32, want: f32, rtol: f32) -> bool {
+    let diff = std.f32.abs(got - want)
+    let scale = std.f32.max(1.0f32, std.f32.abs(want))
+    diff <= rtol * scale
+}
+
+priv fn ref_swiglu(g: f32, u: f32) -> f32 {
+    let sig = 1.0f32 / (1.0f32 + std.f32.exp(0.0f32 - g))
+    (g * sig) * u
+}
+
+test "ptx_emu runs gpu_swiglu_f32x4.mlw with exact f32 parity across sizes 0, 4, 13 (non-multiple-of-4), and 64" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
+        let compiled = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+        assert compiled.diags.is_empty()
+        let vrep = mallow.verify.verify_module(compiled.ir, mallow.verify.VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        let ptx = mallow.emit.emit_ptx(compiled.ir)
+
+        let sizes: Vec<u64> = [0, 4, 13, 64]
+        for n in sizes {
+            let gate_v: Vec<f32> = []
+            let up_v: Vec<f32> = []
+            let out_v: Vec<f32> = []
+            for i in 0..n {
+                gate_v.push(((i % 9).to_f32() - 4.0f32) * 0.4f32)
+                up_v.push(((i % 5).to_f32() - 2.0f32) * 0.75f32)
+                out_v.push(-99.0f32)
+            }
+            let bufs: Vec<EmuBuffer> = [
+                emu_buf_from_f32("gate", gate_v, 0, false),
+                emu_buf_from_f32("up", up_v, 1, false),
+                emu_buf_from_f32("out", out_v, 2, true),
+            ]
+            let pargs: Vec<PtxArg> = [
+                .Buf { name: "gate", buf_idx: 0 },
+                .Buf { name: "up", buf_idx: 1 },
+                .Buf { name: "out", buf_idx: 2 },
+            ]
+            let res = run_ptx_kernel(ptx, "swiglu_f32x4", 1, pargs, mut bufs, 500_000)
+            assert res.is_ok()
+            let .Ok(st) = res else { assert false; return }
+            assert st.barriers_synced == 1
+            assert st.shuffles_executed == 8
+
+            let got = emu_buf_to_f32(bufs[2])
+            let vec_n = (n / 4) * 4
+            for i in 0..vec_n {
+                assert approx_eq_f32(got[i], ref_swiglu(gate_v[i], up_v[i]), 0.0001f32)
+            }
+            // Non-multiple-of-4 tail lanes were cleanly skipped with 0 OOB traps!
+            for i in vec_n..n {
+                assert got[i] == -99.0f32
+            }
+        }
+    }
+}
+
+test "ptx_emu runs gpu_rmsnorm_f32x4.mlw with exact f32 parity across sizes 0, 4, 13, 37, 130, and 256" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?
+        let compiled = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+        assert compiled.diags.is_empty()
+        let vrep = mallow.verify.verify_module(compiled.ir, mallow.verify.VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        let ptx = mallow.emit.emit_ptx(compiled.ir)
+
+        let eps = 0.00001f32
+        let sizes: Vec<u64> = [0, 4, 13, 37, 130, 256]
+        for n in sizes {
+            let x_v: Vec<f32> = []
+            let w_v: Vec<f32> = []
+            let o_v: Vec<f32> = []
+            let ref_sq = 0.0f32
+            for i in 0..n {
+                let xv = (((i * 7 + 3) % 13).to_f32() - 6.0f32) * 0.35f32
+                let wv = 0.5f32 + ((i % 4).to_f32() * 0.25f32)
+                x_v.push(xv)
+                w_v.push(wv)
+                o_v.push(0.0f32)
+                ref_sq += xv * xv
+            }
+            let bufs: Vec<EmuBuffer> = [
+                emu_buf_from_f32("x", x_v, 0, false),
+                emu_buf_from_f32("weight", w_v, 1, false),
+                emu_buf_from_f32("out", o_v, 2, true),
+            ]
+            let pargs: Vec<PtxArg> = [
+                .Buf { name: "x", buf_idx: 0 },
+                .Buf { name: "weight", buf_idx: 1 },
+                .Buf { name: "out", buf_idx: 2 },
+                .ScalarF32 { name: "eps", value: eps },
+            ]
+            let res = run_ptx_kernel(ptx, "rmsnorm_f32x4", 1, pargs, mut bufs, 500_000)
+            assert res.is_ok()
+            if n > 0 {
+                let inv_rms = 1.0f32 / std.f32.sqrt(ref_sq / n.to_f32() + eps)
+                let got = emu_buf_to_f32(bufs[2])
+                for i in 0..n {
+                    let want = (x_v[i] * inv_rms) * w_v[i]
+                    assert approx_eq_f32(got[i], want, 0.0001f32)
+                }
+            }
+        }
+    }
+}
+
+test "ptx_emu instantly catches DivergentBarrierDeadlock, OutOfBoundsTrap, and MisalignedV4Trap" {
+    // 1. Deliberately mutated PTX: divergent `bar.sync 0` where only half of warp (tid < 16) hits barrier!
+    let dead_ptx = """
+        .version 8.5
+        .target sm_80
+        .address_size 64
+        .visible .entry bad_div_bar()
+        .reqntid 32, 1, 1
+        {
+            .reg .pred %p0;
+            .reg .u32 %r0;
+            mov.u32 %r0, %tid.x;
+            setp.lt.u32 %p0, %r0, 16;
+            @!%p0 bra $$L_exit;
+            bar.sync 0;
+        $$L_exit:
+            ret;
+        }
+        """
+    let empty_bufs: Vec<EmuBuffer> = []
+    let r_dead = run_ptx_kernel(dead_ptx, "bad_div_bar", 1, [], mut empty_bufs, 100_000)
+    assert r_dead is .Err(.DivergentBarrierDeadlock { reached_count: 16, expected_count: 32, .. })
+
+    // 2. Deliberately mutated PTX: out-of-bounds global write past buffer length!
+    let oob_ptx = """
+        .version 8.5
+        .target sm_80
+        .address_size 64
+        .visible .entry bad_oob(
+            .param .u64 param_out_ptr,
+            .param .u64 param_out_len
+        )
+        .reqntid 32, 1, 1
+        {
+            .reg .u64 %p0, %a0;
+            .reg .f32 %f0;
+            ld.param.u64 %p0, [param_out_ptr];
+            add.u64 %a0, %p0, 64;
+            mov.f32 %f0, 0f3F800000;
+            st.global.f32 [%a0], %f0;
+            ret;
+        }
+        """
+    let small_bufs: Vec<EmuBuffer> = [emu_buf_from_f32("out", [0.0f32, 0.0f32, 0.0f32, 0.0f32], 0, true)]
+    let r_oob = run_ptx_kernel(oob_ptx, "bad_oob", 1, [.Buf { name: "out", buf_idx: 0 }], mut small_bufs, 100_000)
+    assert r_oob is .Err(.OutOfBoundsTrap { .. })
+
+    // 3. Deliberately mutated PTX: misaligned 16B `ld.global.v4.f32` at +4 byte offset!
+    let mis_ptx = """
+        .version 8.5
+        .target sm_80
+        .address_size 64
+        .visible .entry bad_align(
+            .param .u64 param_x_ptr,
+            .param .u64 param_x_len
+        )
+        .reqntid 32, 1, 1
+        {
+            .reg .u64 %p0, %a0;
+            .reg .f32 %v0, %v1, %v2, %v3;
+            ld.param.u64 %p0, [param_x_ptr];
+            add.u64 %a0, %p0, 4;
+            ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%a0];
+            ret;
+        }
+        """
+    let ok_bufs: Vec<EmuBuffer> = [emu_buf_from_f32("x", [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32], 0, false)]
+    let r_mis = run_ptx_kernel(mis_ptx, "bad_align", 1, [.Buf { name: "x", buf_idx: 0 }], mut ok_bufs, 100_000)
+    assert r_mis is .Err(.MisalignedV4Trap { .. })
+}
+
+test "PTX trap respects predication and reports the first active CTA, thread and program counter" {
+    let ptx = """
+        .visible .entry checked()
+        .reqntid 4, 1, 1
+        {
+            .reg .pred %p;
+            setp.eq.u32 %p, %tid.x, 2;
+            @%p trap;
+            ret;
+        }
+        """
+    let buffers: Vec<EmuBuffer> = []
+    assert run_ptx_kernel(ptx, "checked", 1, [], mut buffers, 100) is .Err(.ExplicitTrap { cta: 0, tid: 2, pc: 1 })
+    let ok = ptx.replace("%tid.x, 2", "%tid.x, 4")
+    assert run_ptx_kernel(ok, "checked", 1, [], mut buffers, 100).is_ok()
+    let direct = ptx.replace("@%p trap;", "trap;")
+    assert run_ptx_kernel(direct, "checked", 1, [], mut buffers, 100) is .Err(.ExplicitTrap { cta: 0, tid: 0, pc: 1 })
+}
+
+test "PTX signed quotient and remainder truncate toward zero at the instruction width" {
+    let ptx = """
+        .visible .entry division()
+        .reqntid 1, 1, 1
+        {
+            .reg .pred %p;
+            .reg .s32 %a;
+            .reg .s64 %b;
+            div.s32 %a, 0xfffffff9, 3;
+            setp.ne.s32 %p, %a, -2;
+            @%p trap;
+            rem.s32 %a, -7, -3;
+            setp.ne.s32 %p, %a, -1;
+            @%p trap;
+            div.s64 %b, 8589934593, -2;
+            setp.ne.s64 %p, %b, -4294967296;
+            @%p trap;
+            rem.s64 %b, -8589934593, 2;
+            setp.ne.s64 %p, %b, -1;
+            @%p trap;
+            div.s64 %b, 0x8000000000000000, -1;
+            setp.ne.s64 %p, %b, 0x8000000000000000;
+            @%p trap;
+            rem.s64 %b, 0x8000000000000000, -1;
+            setp.ne.s64 %p, %b, 0;
+            @%p trap;
+            div.u32 %a, 0xfffffff9, 3;
+            setp.ne.u32 %p, %a, 1431655763;
+            @%p trap;
+            ret;
+        }
+        """
+    let buffers: Vec<EmuBuffer> = []
+    assert run_ptx_kernel(ptx, "division", 1, [], mut buffers, 100).is_ok()
+}

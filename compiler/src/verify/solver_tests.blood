@@ -1,0 +1,763 @@
+namespace mallow.verify
+
+test "CDCL SAT + LRAT solver discharges genuine QF_BV laws including http_is_redirect_exact" {
+    let src = "
+target x86_64;
+
+export proc http_is_redirect(status: u64) -> u64 {
+    if status == 301 { return 1; }
+    if status == 302 { return 1; }
+    if status == 307 { return 1; }
+    if status == 308 { return 1; }
+    return 0;
+}
+
+law mask_15_lt_16 {
+    forall x: u64 => (x & 15) < 16
+}
+
+law mask_sum_bound(x: u64, y: u64) {
+    ((x & 7) + (y & 7)) <= 14
+}
+
+law xor_involution(x: u32, y: u32) {
+    ((x ^ y) ^ y) == x
+}
+
+law http_is_redirect_exact(status: u64) for http_is_redirect {
+    (result == 1) == (status == 301 || status == 302 || status == 307 || status == 308)
+}
+
+law http_redirect_direct_call(status: u64) {
+    (status == 301 || status == 308) => http_is_redirect(status) == 1
+}
+"
+    let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert comp.diags.is_empty()
+    let vrep = verify_module(comp.ir, VerifyConfig.default())
+    assert vrep.diags.is_empty()
+    assert vrep.law_proofs.len() == 5
+    for lp in vrep.law_proofs {
+        assert lp.kind is .Lrat
+    }
+}
+
+test "Phase-I Simplex + Farkas solver discharges pure linear QF_LIA laws and checks direct systems" {
+    // 1. Direct multi-variable infeasible linear system: x + y <= 10, x >= 6, y >= 5
+    //    Written as A x <= b:
+    //      row 0:  1*x + 1*y <=  10
+    //      row 1: -1*x + 0*y <=  -6
+    //      row 2:  0*x - 1*y <=  -5
+    let sys = LinearSystem {
+        num_vars: 2
+        rows: [
+            LinearConstraint { coeffs: [1, 1], rhs: 10 },
+            LinearConstraint { coeffs: [-1, 0], rhs: -6 },
+            LinearConstraint { coeffs: [0, -1], rhs: -5 }
+        ]
+    }
+    let res = simplex_solve_farkas(sys, 512)
+    assert res is .Unsat(_)
+    let .Unsat(cert) = res else { assert false; return }
+    assert verify_farkas_proof(sys, cert).is_ok()
+
+    // 2. End-to-end Mallow pure linear laws discharged via Farkas
+    let src = "
+target x86_64;
+
+law interval_transitivity {
+    forall x: u64 => (x >= 10 && x <= 20) => x < 30
+}
+
+law order_chain(x: u64, y: u64, z: u64) {
+    (x <= y && y <= z) => x <= z
+}
+
+law u8_always_lt_256(b: u8) {
+    b <= 255
+}
+"
+    let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert comp.diags.is_empty()
+    let vrep = verify_module(comp.ir, VerifyConfig.default())
+    assert vrep.diags.is_empty()
+    assert vrep.law_proofs.len() == 3
+    for lp in vrep.law_proofs {
+        assert lp.kind is .Farkas
+        assert lp.proof_steps >= 1
+    }
+}
+
+test "false behavioral and arithmetic laws return concrete counterexamples (E0205)" {
+    let bad_mask = "
+target x86_64;
+law false_mask {
+    forall x: u64 => (x & 15) < 15
+}
+"
+    let c1 = mallow.ir.compile_to_ir(bad_mask, .Some(.X86_64))
+    assert c1.diags.is_empty()
+    let v1 = verify_module(c1.ir, VerifyConfig.default())
+    assert !v1.diags.is_empty()
+    assert v1.diags[0].code == "E0205"
+    assert v1.diags[0].message.contains("counterexample")
+
+    let bad_http = "
+target x86_64;
+export proc http_is_redirect(status: u64) -> u64 {
+    if status == 301 { return 1; }
+    if status == 302 { return 1; }
+    if status == 307 { return 1; }
+    return 0;
+}
+law http_is_redirect_exact(status: u64) for http_is_redirect {
+    (result == 1) == (status == 301 || status == 302 || status == 307 || status == 308)
+}
+"
+    let c2 = mallow.ir.compile_to_ir(bad_http, .Some(.X86_64))
+    assert c2.diags.is_empty()
+    let v2 = verify_module(c2.ir, VerifyConfig.default())
+    assert !v2.diags.is_empty()
+    assert v2.diags[0].code == "E0205"
+    assert v2.diags[0].message.contains("status = 308")
+}
+
+test "independent LRAT and Farkas proof checkers reject forged and corrupted certificates" {
+    // Unsatisfiable 2-var CNF: (1 v 2), (1 v -2), (-1 v 2), (-1 v -2)
+    let f = CnfFormula {
+        num_vars: 2
+        clauses: [
+            [1, 2],
+            [1, -2],
+            [-1, 2],
+            [-1, -2]
+        ]
+    }
+    // Real solver proof MUST pass independent LRAT checker!
+    let sat_res = cdcl_solve_lrat(f, 1000)
+    assert sat_res is .Unsat(_)
+    let .Unsat(good_proof) = sat_res else { assert false; return }
+    assert verify_lrat_proof(f, good_proof).is_ok()
+
+    // Forged LRAT #1: empty proof (never derives [])
+    assert verify_lrat_proof(f, LratProof { steps: [] }).is_err()
+
+    // Forged LRAT #2: claim empty clause with insufficient hints (only 1 non-unit clause)
+    let forged_short = LratProof {
+        steps: [.Add { id: 5, clause: [], hints: [1] }]
+    }
+    assert verify_lrat_proof(f, forged_short).is_err()
+
+    // Forged LRAT #3: claim unit clause [1] using wrong/satisfied hint clause [3] = (-1 v 2)
+    let forged_bad_hint = LratProof {
+        steps: [
+            .Add { id: 5, clause: [1], hints: [3, 4] },
+            .Add { id: 6, clause: [], hints: [5, 3, 4] }
+        ]
+    }
+    assert verify_lrat_proof(f, forged_bad_hint).is_err()
+
+    // Forged LRAT #4: delete clause 1 then reference deleted clause 1 in hint
+    let forged_deleted = LratProof {
+        steps: [
+            .Delete { ids: [1] },
+            .Add { id: 5, clause: [1], hints: [1, 2] },
+            .Add { id: 6, clause: [], hints: [5, 3, 4] }
+        ]
+    }
+    assert verify_lrat_proof(f, forged_deleted).is_err()
+
+    // Valid hand-written LRAT proof passes:
+    //   5: [1] via hints [1, 2] (-1 forces 2 from c1, then c2 = (1 v -2) conflicts!)
+    //   6: []  via hints [5, 3, 4] (c5 sets 1, c3 forces 2, c4 conflicts!)
+    let hand_valid = LratProof {
+        steps: [
+            .Add { id: 5, clause: [1], hints: [1, 2] },
+            .Add { id: 6, clause: [], hints: [5, 3, 4] }
+        ]
+    }
+    assert verify_lrat_proof(f, hand_valid).is_ok()
+
+    // ---- Independent Farkas checker forgery tests ----
+    let sys = LinearSystem {
+        num_vars: 1
+        rows: [
+            LinearConstraint { coeffs: [1], rhs: 5 },
+            LinearConstraint { coeffs: [-1], rhs: -10 }
+        ]
+    }
+    // Valid Farkas: λ = [1, 1] -> 0*x <= -5 < 0
+    assert verify_farkas_proof(sys, FarkasCert { multipliers: [Rat.one(), Rat.one()] }).is_ok()
+
+    // Forged Farkas #1: negative multiplier λ_0 = -1 (illegal!)
+    assert verify_farkas_proof(sys, FarkasCert { multipliers: [Rat.from_i64(-1), Rat.one()] }).is_err()
+
+    // Forged Farkas #2: variable column does NOT cancel (λ = [2, 1] -> 1*x <= 0)
+    assert verify_farkas_proof(sys, FarkasCert { multipliers: [Rat.from_i64(2), Rat.one()] }).is_err()
+
+    // Forged Farkas #3: feasible system where combined RHS >= 0 (x <= 10, -x <= -5 -> 0 <= 5)
+    let feas = LinearSystem {
+        num_vars: 1
+        rows: [
+            LinearConstraint { coeffs: [1], rhs: 10 },
+            LinearConstraint { coeffs: [-1], rhs: -5 }
+        ]
+    }
+    assert verify_farkas_proof(feas, FarkasCert { multipliers: [Rat.one(), Rat.one()] }).is_err()
+
+    // Forged Farkas #4: zero denominator or wrong multiplier count
+    assert verify_farkas_proof(sys, FarkasCert { multipliers: [Rat { num: 1, den: 0 }, Rat.one()] }).is_err()
+    assert verify_farkas_proof(sys, FarkasCert { multipliers: [Rat.one()] }).is_err()
+}
+
+test "Round 10 P0-3 & P2-5: unsigned u64::MAX constants and constant laws reject false comparisons" {
+    // l03_bigconst & l15_allbig: const BIG = u64::MAX MUST NEVER become signed -1 in Farkas or QF_BV!
+    let src_big = "
+target x86_64;
+const BIG: u64 = 18446744073709551615;
+export proc f(x: u64) -> u64 { return x; }
+law every_u64_exceeds_max(x: u64) { x > BIG }
+law small_exceeds_max(x: u64) { x < 10 => x > BIG }
+"
+    let c1 = mallow.ir.compile_to_ir(src_big, .Some(.X86_64))
+    assert c1.diags.is_empty()
+    let v1 = verify_module(c1.ir, VerifyConfig.default())
+    assert v1.law_proofs.is_empty()
+    assert v1.diags.len() == 2
+    assert v1.diags[0].code == "E0205"
+    assert v1.diags[0].message.contains("counterexample")
+    assert v1.diags[1].code == "E0205"
+    assert v1.diags[1].message.contains("counterexample")
+
+    // Genuine true law with u64::MAX MUST still be proved via LRAT!
+    let src_big_true = "
+target x86_64;
+const BIG: u64 = 18446744073709551615;
+law every_u64_le_max(x: u64) { x <= BIG }
+"
+    let c2 = mallow.ir.compile_to_ir(src_big_true, .Some(.X86_64))
+    assert c2.diags.is_empty()
+    let v2 = verify_module(c2.ir, VerifyConfig.default())
+    assert v2.diags.is_empty()
+    assert v2.law_proofs.len() == 1
+    assert v2.law_proofs[0].kind is .Lrat
+
+    // P2-5: parameterless constant law `18446744073709551615 < 1` passed directly to `verify_module_laws`
+    // MUST evaluate with exact unsigned 64-bit semantics (false -> E0205), while `> 1` is proved!
+    let parsed_ct = mallow.syntax.parse_source("
+target x86_64;
+law ct_false { 18446744073709551615 < 1 }
+law ct_true { 18446744073709551615 > 1 }
+")
+    assert parsed_ct.diags.is_empty()
+    let ir_ct = mallow.ir.IrModule.empty(.X86_64)
+    for lw in parsed_ct.module.laws {
+        ir_ct.laws.push(mallow.ir.IrLaw {
+            name: lw.name.clone()
+            params: []
+            for_proc: .None
+            expr: lw.expr
+            exprs: parsed_ct.module.exprs.clone()
+            span: lw.span
+        })
+    }
+    let lrep = verify_module_laws(ir_ct)
+    assert lrep.proved.len() == 1
+    assert lrep.proved[0].name == "ct_true"
+    assert lrep.diags.len() == 1
+    assert lrep.diags[0].code == "E0205"
+    assert lrep.diags[0].message.contains("ct_false")
+}
+
+test "Round 10 P2-4: mixed-sign comparisons route to QF_BV so Farkas and LRAT always agree (l04)" {
+    let src_l04 = "
+target x86_64;
+export proc f(x: i64, y: u64) -> u64 { if x < y { return 1; } return 0; }
+law mix(x: i64, y: u64) { x >= 0 || x < y }
+law mixbv(x: i64, y: u64) { x >= 0 || x < (y & 18446744073709551615) }
+"
+    let comp = mallow.ir.compile_to_ir(src_l04, .Some(.X86_64))
+    assert comp.diags.is_empty()
+    let vrep = verify_module(comp.ir, VerifyConfig.default())
+    assert vrep.law_proofs.is_empty()
+    assert vrep.diags.len() == 2
+    assert vrep.diags[0].code == "E0205"
+    assert vrep.diags[0].message.contains("'mix'")
+    assert vrep.diags[0].message.contains("mixed-sign comparison")
+    assert vrep.diags[1].code == "E0205"
+    assert vrep.diags[1].message.contains("'mixbv'")
+    assert vrep.diags[1].message.contains("mixed-sign comparison")
+}
+
+test "Round 10 P0-4: exact IR bit-widths, shift masking, and missing return counterexamples (l01, l02, l08, l11, l13, l17)" {
+    // l01_wrap: u32 addition wraps mod 2^32 (counterexample x = 4294967295)
+    let c01 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u32) -> u64 { return u64(x + 1); }
+law wrap(x: u32) for f { result == u64(x) + 1 }
+", .Some(.X86_64))
+    assert c01.diags.is_empty()
+    let v01 = verify_module(c01.ir, VerifyConfig.default())
+    assert v01.law_proofs.is_empty()
+    assert v01.diags.len() == 1
+    assert v01.diags[0].code == "E0205"
+    assert v01.diags[0].message.contains("x = 4294967295")
+
+    // l02_shl64: x86_64 masks 64-bit shift count mod 64, so `x << 64 == x`, NOT `0`!
+    let c02 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u64) -> u64 { return x << 64; }
+law shz(x: u64) for f { result == 0 }
+", .Some(.X86_64))
+    assert c02.diags.is_empty()
+    let v02 = verify_module(c02.ir, VerifyConfig.default())
+    assert v02.law_proofs.is_empty()
+    assert v02.diags.len() == 1
+    assert v02.diags[0].code == "E0205"
+    assert v02.diags[0].message.contains("counterexample")
+
+    // True masked-shift identity on x86_64: `x << 64 == x`!
+    let c02_true = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u64) -> u64 { return x << 64; }
+law sh_id(x: u64) for f { result == x }
+", .Some(.X86_64))
+    assert c02_true.diags.is_empty()
+    let v02_true = verify_module(c02_true.ir, VerifyConfig.default())
+    assert v02_true.diags.is_empty()
+    assert v02_true.law_proofs.len() == 1
+    assert v02_true.law_proofs[0].kind is .Lrat
+
+    // l08_noret: missing return path on non-void proc MUST fail (even for tautology `result == result`!)
+    let c08 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u64) -> u64 { if x < 5 { return 7; } }
+law s(x: u64) for f { result == 7 }
+law taut(x: u64) for f { result == result }
+", .Some(.X86_64))
+    assert c08.diags.is_empty()
+    let checked = verify_module(c08.ir, VerifyConfig.default())
+    assert checked.law_proofs.is_empty()
+    assert checked.diags.len() == 3
+    assert checked.diags[0].code == "E0302"
+    assert checked.diags[0].message.contains("without returning a value")
+    assert checked.diags[1].code == "E0205" && checked.diags[2].code == "E0205"
+    // The solver must independently refute both laws on the missing return path.
+    let v08 = verify_module_laws(c08.ir)
+    assert v08.proved.is_empty()
+    assert v08.diags.len() == 2
+    assert v08.diags[0].code == "E0205"
+    assert v08.diags[0].message.contains("counterexample")
+    assert v08.diags[1].code == "E0205"
+    assert v08.diags[1].message.contains("counterexample")
+
+    // l11_u32shl: u32 shift drops top 4 bits (counterexample x >= 2^28)
+    let c11 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u32) -> u64 { return u64(x << 4); }
+law s(x: u32) for f { (result >> 4) == u64(x) }
+", .Some(.X86_64))
+    assert c11.diags.is_empty()
+    let v11 = verify_module(c11.ir, VerifyConfig.default())
+    assert v11.law_proofs.is_empty()
+    assert v11.diags.len() == 1
+    assert v11.diags[0].code == "E0205"
+    assert v11.diags[0].message.contains("counterexample")
+
+    // l13_minmax: rejected on x86_64 (unfaithful i32->i64 cast) AND catches i32::MIN wraparound on arm64/i32!
+    let c13_x86 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: i32) -> i64 { return i64(x - 1); }
+law s(x: i32) for f { result == i64(x) - 1 }
+", .Some(.X86_64))
+    assert c13_x86.diags.is_empty()
+    let v13_x86 = verify_module(c13_x86.ir, VerifyConfig.default())
+    assert v13_x86.law_proofs.is_empty()
+    assert v13_x86.diags.len() == 1
+    assert v13_x86.diags[0].code == "E0205"
+
+    let c13_arm = mallow.ir.compile_to_ir("
+target arm64;
+export proc f(x: i32) -> i64 { return i64(x - 1); }
+law s(x: i32) for f { result == i64(x) - 1 }
+", .Some(.Arm64))
+    assert c13_arm.diags.is_empty()
+    let v13_arm = verify_module(c13_arm.ir, VerifyConfig.default())
+    assert v13_arm.law_proofs.is_empty()
+    assert v13_arm.diags.len() == 1
+    assert v13_arm.diags[0].code == "E0205"
+    assert v13_arm.diags[0].message.contains("x = -2147483648")
+
+    // l17_varshl with +bmi2: 32-bit shift count masks mod 32, so k = 32 shifts by 0 (NOT 32)!
+    let c17 = mallow.ir.compile_to_ir("
+target x86_64(+bmi2);
+export proc f(x: u32, k: u64) -> u32 { return x << k; }
+law s(x: u32, k: u64) for f { (k & 63) != 32 || result == 0 }
+", .Some(.X86_64))
+    assert c17.diags.is_empty()
+    let v17 = verify_module(c17.ir, VerifyConfig.default())
+    assert v17.law_proofs.is_empty()
+    assert v17.diags.len() == 1
+    assert v17.diags[0].code == "E0205"
+    assert v17.diags[0].message.contains("k = 32")
+}
+
+test "Round 10 P0-4: fail-closed on unfaithful x86_64 casts, signed shr, bool returns, and narrow ALU (l05, l06, l07, l16)" {
+    // l05_u8cast: x86_64 does not truncate cast to u8 -> fail closed!
+    let c05 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u32) -> u32 { return u32(u8(x)); }
+law c(x: u32) for f { result < 256 }
+", .Some(.X86_64))
+    assert c05.diags.is_empty()
+    let v05 = verify_module(c05.ir, VerifyConfig.default())
+    assert v05.law_proofs.is_empty()
+    assert v05.diags.len() == 1
+    assert v05.diags[0].code == "E0205"
+
+    // l06_sar: x86_64 lowers signed `>>` as logical `shr`, NOT arithmetic `sar` -> fail closed on x86_64!
+    let c06_x86 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: i64) -> i64 { return x >> 1; }
+law s(x: i64) for f { x >= 0 || result < 0 }
+", .Some(.X86_64))
+    assert c06_x86.diags.is_empty()
+    let v06_x86 = verify_module(c06_x86.ir, VerifyConfig.default())
+    assert v06_x86.law_proofs.is_empty()
+    assert v06_x86.diags.len() == 1
+    assert v06_x86.diags[0].code == "E0205"
+
+    // On arm64 (which genuinely emits `asr`), signed `>>` models exact arithmetic shift (`sar`)!
+    let c06_arm = mallow.ir.compile_to_ir("
+target arm64;
+export proc f(x: i64) -> i64 { return x >> 1; }
+law s_true(x: i64) for f { x >= 0 || result < 0 }
+law s_false(x: i64) for f { result >= 0 }
+", .Some(.Arm64))
+    assert c06_arm.diags.is_empty()
+    let v06_arm = verify_module(c06_arm.ir, VerifyConfig.default())
+    assert v06_arm.law_proofs.len() == 1
+    assert v06_arm.law_proofs[0].name == "s_true"
+    assert v06_arm.diags.len() == 1
+    assert v06_arm.diags[0].code == "E0205"
+    assert v06_arm.diags[0].message.contains("'s_false'")
+
+    // l07_cmp: returning unmaterialized comparison `x < 5` -> fail closed!
+    let c07 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u64) -> bool { return x < 5; }
+law s(x: u64) for f { x >= 5 || result }
+", .Some(.X86_64))
+    assert c07.diags.is_empty()
+    let v07 = verify_module(c07.ir, VerifyConfig.default())
+    assert v07.law_proofs.is_empty()
+    assert v07.diags.len() == 1
+    assert v07.diags[0].code == "E0205"
+
+    // l16_u8add: promoted addition can exceed 255.
+    let c16 = mallow.ir.compile_to_ir("
+target x86_64;
+export proc f(x: u8, y: u8) -> u64 { return u64(x + y); }
+law s(x: u8, y: u8) for f { result < 256 }
+", .Some(.X86_64))
+    assert c16.diags.is_empty()
+    let v16 = verify_module(c16.ir, VerifyConfig.default())
+    assert v16.law_proofs.is_empty()
+    assert v16.diags.len() == 1
+    assert v16.diags[0].code == "E0205"
+    assert v16.diags[0].message.contains("counterexample")
+}
+
+test "Kraken showcase laws and min/max proc laws continue to discharge cleanly" {
+    let src = "
+target x86_64(+bmi2);
+
+export proc fast_double(x: u64) -> u64 {
+    return x + x;
+}
+
+law fast_double_exact(x: u64) for fast_double {
+    result == x + x
+}
+
+export proc xor_low_byte(a: u64, b: u64) -> u64 {
+    return (a ^ b) & 255;
+}
+
+law xor_low_byte_exact(a: u64, b: u64) for xor_low_byte {
+    result == ((a ^ b) & 255)
+}
+
+law aligned_pair_bound(x: u64) {
+    (x <= 62) => x < 64
+}
+
+export proc clamp_1_6(level: u64) -> u64 {
+    lease out: u64 = max(level, 1);
+    out = min(out, 6);
+    return out;
+}
+
+law clamp_1_6_range(level: u64) for clamp_1_6 {
+    result >= 1 && result <= 6
+}
+"
+    let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert comp.diags.is_empty()
+    let vrep = verify_module(comp.ir, VerifyConfig.default())
+    assert vrep.diags.is_empty()
+    assert vrep.law_proofs.len() == 4
+    assert vrep.law_proofs[0].kind is .Lrat
+    assert vrep.law_proofs[1].kind is .Lrat
+    assert vrep.law_proofs[2].kind is .Farkas
+    assert vrep.law_proofs[3].kind is .Lrat
+}
+
+test "check assertions require defined returns in behavioral and direct-call laws" {
+    let src = """
+        proc guarded(x: u64) -> u64 { check x < 10; return x; }
+        law behavioral(x: u64) for guarded { result == x }
+        law direct(x: u64) { guarded(x) == x }
+        """
+    let bad = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert bad.diags.is_empty()
+    let failures = verify_module(bad.ir, VerifyConfig.default())
+    assert failures.diags.len() == 2
+    for d in failures.diags { assert d.code == "E0205" && d.message.contains("counterexample") }
+    let good = mallow.ir.compile_to_ir(src.replace("x < 10", "x >= 0"), .Some(.X86_64))
+    assert good.diags.is_empty()
+    let proofs = verify_module(good.ir, VerifyConfig.default())
+    assert proofs.diags.is_empty() && proofs.law_proofs.len() == 2
+}
+
+test "narrow law operands promote before arithmetic, shifts and unary operations" {
+    let src = """
+        law u8sum(a: u8, b: u8) { a + b <= 255 }
+        law u8shl(a: u8) { (a << 8) == a }
+        law i8inc(a: i8) { (a + 1 == -128) == (a == 127) }
+        law u16sum(x: u16) { x + 1 <= 65535 }
+        law i16neg(x: i16) { -x <= 32767 }
+        law invert(x: u8) { ~x <= 255 }
+        """
+    let targets: Vec<mallow.syntax.TargetArch> = [.X86_64, .Arm64, .Wasm32, .Ptx]
+    for target in targets {
+        let comp = mallow.ir.compile_to_ir(src, .Some(target))
+        assert comp.diags.is_empty()
+        let report = verify_module_laws(comp.ir)
+        assert report.proved.is_empty() && report.diags.len() == 6
+        for d in report.diags { assert d.code == "E0205" && d.message.contains("counterexample") }
+    }
+}
+
+test "law compute widths follow lowering and preserve parameter domains and explicit casts" {
+    let src = """
+        law bounded(a: u8, b: u8) { a + b <= 510 }
+        law mixed(a: u8, b: i8) { a != 255 || b != -1 || a > b }
+        law signed(a: i8) { a + 1 >= -127 && a + 1 <= 128 }
+        law trunc(a: u16) { u8(a + 1) == ((a + 1) & 255) }
+        law sign(a: i16) { i8(a) + 1 <= 128 }
+        law width(x: u8) { (~x >> 31) == TOP }
+        proc inc(x: u8) -> u64 { return u64(x + 1); }
+        law agrees(x: u8) for inc { result == u64(x + 1) }
+        """
+    let targets: Vec<mallow.syntax.TargetArch> = [.X86_64, .Arm64, .Wasm32, .Ptx]
+    for target in targets {
+        let top = if target is .Wasm32 | .Ptx { "1" } else { "8589934591" }
+        let comp = mallow.ir.compile_to_ir(src.replace("TOP", top), .Some(target))
+        assert comp.diags.is_empty()
+        let report = verify_module_laws(comp.ir)
+        assert report.diags.is_empty() && report.proved.len() == 7
+    }
+}
+
+test "min_u64 and max_u64 reject signed or narrow operands and compare the high bit unsigned" {
+    let bad = mallow.ir.compile_to_ir("""
+        law mn(a: i64) { min_u64(a, 5) <= 5 && (a >= 0 || min_u64(a, 5) == 5) }
+        law mx(a: u32) { max_u64(5, a) >= 5 }
+        proc wrong(a: i64) -> i64 { return max_u64(a, 5); }
+        law call(a: i64) for wrong { result == result }
+        """, .None)
+    assert bad.diags.len() == 1 && bad.diags[0].code == "E0302"
+    assert bad.diags[0].message.contains("max_u64 requires u64 operands")
+    // Check both direct laws and the invalid call retained in recovery IR.
+    let rejected = verify_module_laws(bad.ir)
+    assert rejected.proved.is_empty() && rejected.diags.len() == 3
+    for d in rejected.diags { assert d.code == "E0205" && d.message.contains("two u64 arguments") }
+    let good = mallow.ir.compile_to_ir("""
+        proc smaller(a: u64) -> u64 { return min_u64(a, 5); }
+        law mn(a: u64) for smaller { result <= 5 && result <= a }
+        law mx(a: u64) { max_u64(a, 5) >= a && max_u64(a, 5) >= 5 }
+        """, .None)
+    assert good.diags.is_empty()
+    let proved = verify_module_laws(good.ir)
+    assert proved.diags.is_empty() && proved.proved.len() == 2
+}
+
+test "laws prove lowered casts and reject implicit narrowing at calls, returns and slots" {
+    let comp = mallow.ir.compile_to_ir("""
+        proc take(x: u32) -> u32 { return x; }
+        proc narrow(x: u64) -> u32 { return x; }
+        proc store(x: u64) -> u64 { slot s: u32 = 0; s = x; return u64(s); }
+        law arg(x: u64) { take(x) == u32(x) }
+        law retcheck(x: u64) for narrow { result == u32(x) }
+        law slotcheck(x: u64) for store { result == u64(u32(x)) }
+        """, .None)
+    assert comp.diags.is_empty()
+    let report = verify_module_laws(comp.ir)
+    // The direct law calls take without a cast. Only the procedure bodies
+    // pass through lowering and receive explicit conversions.
+    assert report.proved.len() == 2 && report.diags.len() == 1
+    assert report.diags[0].code == "E0205" && report.diags[0].message.contains("implicitly narrows argument")
+    for i in 0..comp.ir.procs[1].ops.len() {
+        if comp.ir.procs[1].ops[i] is .Return { .. } {
+            comp.ir.procs[1].ops[i] = .Return { value: .Some(comp.ir.procs[1].abi_params[0].val) }
+        }
+    }
+    bypass_slot_cast(mut comp.ir.procs[2])
+    let bad = verify_module_laws(comp.ir)
+    assert bad.proved.is_empty() && bad.diags.len() == 3
+    for site in ["argument", "its return value", "slot store"] {
+        assert bad.diags.any { d => d.code == "E0205" && d.message.contains("implicitly narrows $site") }
+    }
+}
+
+test "law arithmetic and extrema use both operand types before compute promotion" {
+    let src = """
+        const LIMIT: u32 = 4294967295;
+        law add(x:u32) { x == 1 => 4294967295 + x >= x }
+        law named(x:u32) { x == 1 => LIMIT + x >= x }
+        law minimum(x:u32) { x == 4294967295 => min(4294967295, x) + 1 > x }
+        law maximum(x:u32) { x == 4294967295 => max(0, x) + 1 > x }
+        law widening(x:u32) { x + u64(4294967296) > x }
+        law signed(x:i32) { x == -1 => min(1, x) == -1 }
+        law oversized(x:u32) { 4294967296 + x > x }
+        """
+    let targets: Vec<mallow.syntax.TargetArch> = [.X86_64, .Arm64, .Wasm32, .Ptx]
+    for target in targets {
+        let comp = mallow.ir.compile_to_ir(src, .Some(target))
+        assert comp.diags.is_empty()
+        let report = verify_module_laws(comp.ir)
+        assert report.proved.len() == 3 && report.diags.len() == 4
+        for d in report.diags { assert d.code == "E0205" && d.message.contains("counterexample") }
+    }
+}
+
+test "law negative constants, grouped negation and mixed comparisons follow IR signedness" {
+    let comp = mallow.ir.compile_to_ir("""
+        const NT = -1;
+        const BYTE: i8 = -1;
+        law negative(a:u32) { a <= NT }
+        law grouped(a:u64) { a == 0 => -(16) < a }
+        law direct(a:i64) { a == 0 => -16 < a }
+        law signed(a:i64) { a == 0 => NT < a && BYTE < a }
+        law mixed8(a:u32, b:i8) { b != -1 || a != 4294967295 || a == b }
+        law mixed16(a:u32, b:i16) { b != -1 || a != 4294967295 || b == a }
+        law mixed32(a:u32, b:i32) { b != -1 || a != 4294967295 || a == b }
+        """, .None)
+    assert comp.diags.is_empty()
+    let report = verify_module_laws(comp.ir)
+    assert report.diags.len() == 5 && report.proved.len() == 2
+    assert report.proved[0].name == "direct" && report.proved[1].name == "signed"
+    assert report.diags[1].message.contains("counterexample")
+    for i in 2..5 { assert report.diags[i].message.contains("mixed-sign comparison") }
+}
+
+test "law slot joins keep the previous value and require initialization on every path" {
+    let comp = mallow.ir.compile_to_ir("""
+        proc update(x:u64)->u64 { slot s:u64 = x; if x == 0 { s = 7; } return s; }
+        proc partial(x:u64)->u64 { slot s:u64; if x == 0 { s = x; } return s; }
+        law wrong(x:u64) for update { result == 7 }
+        law right(x:u64) for update { (x == 0 || result == x) && (x != 0 || result == 7) }
+        law missing(x:u64) for partial { result == x }
+        """, .None)
+    assert comp.diags.is_empty()
+    let report = verify_module_laws(comp.ir)
+    assert report.proved.len() == 1 && report.proved[0].name == "right"
+    assert report.diags.len() == 2
+    assert report.diags[0].message.contains("counterexample")
+    assert report.diags[1].message.contains("uninitialized")
+}
+
+test "law calls honor declarations that shadow min and max intrinsics" {
+    for name in ["min", "max", "min_u64", "max_u64"] {
+        let comp = mallow.ir.compile_to_ir("""
+            proc $name(x:u64,y:u64)->u64 { return x + y; }
+            proc wrapper(x:u64)->u64 { return $name(x, 1); }
+            law correct(x:u64) { $name(x, 1) == x + 1 }
+            law wrong(x:u64) { $name(x, x) == x }
+            law nested(x:u64) for wrapper { result == x || result == 1 }
+            """, .None)
+        assert comp.diags.is_empty()
+        let report = verify_module_laws(comp.ir)
+        assert report.proved.len() == 1 && report.proved[0].name == "correct"
+        assert report.diags.len() == 2
+    }
+}
+
+test "untyped high unsigned constants cannot silently become negative in laws" {
+    for value in ["18446744073709551615", "1 << 63"] {
+        let comp = mallow.ir.compile_to_ir("""
+            const HIGH = $value;
+            law bad(a:i64) { a == 0 => HIGH < a }
+            """, .None)
+        assert comp.diags.is_empty()
+        let report = verify_module_laws(comp.ir)
+        assert report.proved.is_empty() && report.diags.len() == 1
+    }
+}
+
+test "direct addition compared to a u64 bound widens exactly as in lowering" {
+    let comp = mallow.ir.compile_to_ir("""
+        law wide(x:u32) { x == 4294967295 => x + 1 <= u64(4294967295) }
+        law grouped(x:u32) { x == 4294967295 => (x + 1) <= u64(4294967295) }
+        """, .None)
+    assert comp.diags.is_empty()
+    let report = verify_module_laws(comp.ir)
+    assert report.proved.len() == 1 && report.proved[0].name == "grouped"
+    assert report.diags.len() == 1 && report.diags[0].message.contains("counterexample")
+}
+
+test "Round 13 law calls resolve user procedures before builtins and scalar casts" {
+    for name in ["is_pow2", "log2", "bitwidth", "sizeof", "alignof", "cache_lines",
+        "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool"] {
+        let c = mallow.ir.compile_to_ir("""
+            proc $name(x:u64)->u64 { return x + 11; }
+            law correct(x:u64) { $name(x) == x + 11 }
+            law wrong(x:u64) { $name(1) == 1 }
+            """, .None)
+        assert c.diags.is_empty()
+        let r = verify_module_laws(c.ir)
+        assert r.proved.len() == 1 && r.proved[0].name == "correct"
+        assert r.diags.len() == 1 && r.diags[0].message.contains("counterexample")
+    }
+    for name in ["offsetof", "min", "max", "min_u64", "max_u64"] {
+        let c = mallow.ir.compile_to_ir("""
+            proc $name(x:u64,y:u64)->u64 { return x + y; }
+            law correct(x:u64) { $name(x, 1) == x + 1 }
+            """, .None)
+        assert c.diags.is_empty()
+        assert verify_module_laws(c.ir).proved.len() == 1
+    }
+    let ext = mallow.ir.compile_to_ir("extern proc u64(x:u64)->u64; law bad(x:u64) { u64(x) == x }", .None)
+    assert ext.diags.is_empty() && verify_module_laws(ext.ir).proved.is_empty()
+}
+
+test "Round 13 unsigned wrapped constants retain their sign in both law paths" {
+    for expr in ["0 - 1", "~0", "u64(0) - 1", "max(0 - 1, 3)"] {
+        let c = mallow.ir.compile_to_ir("""
+            const A = $expr;
+            const B = A;
+            const NEG = -1;
+            law good { A > 5 && NEG < 5 }
+            law bad { A < 5 }
+            law wide(x:u64) { B > 5 && NEG < 5 && x <= A }
+            law wrong(x:u64) { A < 5 }
+            """, .None)
+        assert c.diags.len() == 1 && c.diags[0].message.contains("'bad' evaluated to false")
+        assert c.ir.index.unsigned_consts.contains("A") && c.ir.index.unsigned_consts.contains("B")
+        assert !c.ir.index.unsigned_consts.contains("NEG")
+        let r = verify_module_laws(c.ir)
+        assert r.proved.len() == 1 && r.proved[0].name == "wide"
+        assert r.diags.len() == 1 && r.diags[0].message.contains("counterexample")
+    }
+}

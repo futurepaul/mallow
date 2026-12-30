@@ -1,0 +1,459 @@
+// std/io.arm64.mlw — Pure Mallow Apple Silicon macOS `kqueue`/`kevent` Proactor!
+//
+// Zero C files, zero mutexes, zero runtime heap allocations:
+// - Verified `Kevent` (32 B) & `MacSockAddrIn` (16 B) ABI layouts checked via `law`
+// - Uses `EV_ONESHOT` on `EVFILT_READ` / `EVFILT_WRITE` / `EVFILT_TIMER` for
+//   one-shot libxev completion semantics with batched `kevent()` syscalls
+// - Calls the exact same 100%-safe `http_conn_step` as Linux `io_uring` & Wasm32!
+
+target arm64;
+
+import target "./std";
+
+const CONN_SLOT_BYTES  = 4096;
+
+layout ConnHeader align(64) {
+  state:      u32,
+  fd:         i32,
+  route:      u32,
+  delay_ms:   u32,
+  keep_alive: u32,
+  op_flags:   u32,
+  rx_len:     count<u64>,
+  tx_len:     count<u64>,
+  tx_sent:    count<u64>,
+  ts_sec:     i64,
+  ts_nsec:    i64,
+}
+
+const AF_INET          = 2;
+const SOCK_STREAM      = 1;
+const SOL_SOCKET       = 0xffff;
+const SO_REUSEADDR     = 0x4;
+const SO_REUSEPORT     = 0x200;
+const SO_NOSIGPIPE     = 0x1022;
+const IPPROTO_TCP      = 6;
+const TCP_NODELAY      = 1;
+const F_SETFL          = 4;
+const O_NONBLOCK       = 4;
+const PROT_RW          = 3;
+const MAP_PRIV_ANON    = 0x1002;
+const EVFILT_READ      = -1;
+const EVFILT_WRITE     = -2;
+const EVFILT_TIMER     = -7;
+const EV_ADD_ONESHOT   = 0x15;
+const EV_ADD_ENABLE    = 0x5;
+
+const MAC_MAX_CONNS    = 8192;
+const MAC_SLAB_BYTES   = MAC_MAX_CONNS * CONN_SLOT_BYTES;
+const MAC_FREE_BYTES   = 32768;
+const MAC_BATCH_CAP    = 256;
+const MAC_TAG_ACCEPT   = 0x10000000;
+const MAC_TIMER_BASE   = 0x40000000;
+
+layout Kevent align(8) {
+  ident:  u64,
+  filter: i16,
+  flags:  u16,
+  fflags: u32,
+  data:   i64,
+  udata:  u64,
+}
+
+layout MacSockAddrIn align(4) {
+  sin_len:    u8,
+  sin_family: u8,
+  sin_port:   u16,
+  sin_addr:   u32,
+  sin_zero:   u64,
+}
+
+layout MacWorker align(64) {
+  kq_fd:     i32,
+  listen_fd: i32,
+  delay_ms:  u32,
+  free_top:  u32,
+  nchanges:  u32,
+  _pad0:     u32,
+  slab_ptr:  ptr,
+  free_ptr:  ptr,
+  ch_ptr:    ptr,
+  ev_ptr:    ptr,
+  _pad1:     u64,
+}
+
+law macos_kqueue_abi_verified {
+  sizeof(Kevent) == 32
+    && offsetof(Kevent, filter) == 8
+    && offsetof(Kevent, flags) == 10
+    && offsetof(Kevent, data) == 16
+    && offsetof(Kevent, udata) == 24
+    && sizeof(MacSockAddrIn) == 16
+    && sizeof(MacWorker) == 64
+}
+
+extern unsafe io proc kqueue() -> x0 as i64 abi aapcs64;
+extern unsafe io proc kevent(
+  kq: x0 as i64, ch: x1 as ptr, nch: x2 as i64, ev: x3 as ptr, nev: x4 as i64, ts: x5 as ptr
+) -> x0 as i64 abi aapcs64;
+extern unsafe io proc socket(dom: x0 as i64, ty: x1 as i64, proto: x2 as i64) -> x0 as i64 abi aapcs64;
+extern unsafe io proc setsockopt(
+  fd: x0 as i64, lvl: x1 as i64, opt: x2 as i64, val: x3 as ptr, len: x4 as i64
+) -> x0 as i64 abi aapcs64;
+extern unsafe io proc bind(fd: x0 as i64, addr: x1 as ptr, len: x2 as i64) -> x0 as i64 abi aapcs64;
+extern unsafe io proc listen(fd: x0 as i64, backlog: x1 as i64) -> x0 as i64 abi aapcs64;
+extern unsafe io proc accept(fd: x0 as i64, addr: x1 as ptr, len: x2 as ptr) -> x0 as i64 abi aapcs64;
+extern unsafe io proc recv(fd: x0 as i64, buf: x1 as ptr, len: x2 as u64, fl: x3 as i64)
+-> x0 as i64 abi aapcs64;
+extern unsafe io proc send(fd: x0 as i64, buf: x1 as ptr, len: x2 as u64, fl: x3 as i64)
+-> x0 as i64 abi aapcs64;
+extern unsafe io proc close(fd: x0 as i64) -> x0 as i64 abi aapcs64;
+extern unsafe io proc fcntl(fd: x0 as i64, cmd: x1 as i64) -> x0 as i64 abi aapcs64;
+extern unsafe io proc mmap(
+  addr: x0 as ptr, len: x1 as u64, prot: x2 as i64, fl: x3 as i64, fd: x4 as i64, off: x5 as i64
+) -> x0 as ptr abi aapcs64;
+
+io unsafe proc mac_set_nonblock(fd: x0 as i64) abi aapcs64 {
+  <SaveRegs regs={[x19]}>
+    slot flags_buf: [u8; 16];
+    mov x19, x0;
+    mov x8, O_NONBLOCK;
+    str x8, [sp];
+    mov x0, x19;
+    mov x1, F_SETFL;
+    bl fcntl;
+  </SaveRegs>
+  ret;
+}
+
+io unsafe proc mac_kevent_push(
+  w: x0 as mut ptr<MacWorker>,
+  ident: x1 as u64,
+  filter: x2 as i64,
+  flags: x3 as u64,
+  data: x4 as i64,
+  udata: x5 as u64
+) abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21, x22, x23, x24]}>
+    mov x19, x0; mov x20, x1; mov x21, x2;
+    mov x22, x3; mov x23, x4; mov x24, x5;
+    ldr w8, [x19, 16];
+    cmp w8, MAC_BATCH_CAP;
+    b.lo .append;
+    ldrsw x0, [x19, 0];
+    ldr x1, [x19, 40];
+    mov x2, x8;
+    mov x3, 0; mov x4, 0; mov x5, 0;
+    bl kevent;
+    str wzr, [x19, 16];
+    mov w8, 0;
+  .append:
+    ldr x9, [x19, 40];
+    lsl x10, x8, 5;
+    add x9, x9, x10;
+    str x20, [x9, 0];
+    strh w21, [x9, 8];
+    strh w22, [x9, 10];
+    str wzr, [x9, 12];
+    str x23, [x9, 16];
+    str x24, [x9, 24];
+    add w8, w8, 1;
+    str w8, [x19, 16];
+  </SaveRegs>
+  ret;
+}
+
+io unsafe proc mac_submit_action(
+  w: x0 as mut ptr<MacWorker>,
+  slot_id: x1 as u64,
+  slot: x2 as mut ptr<ConnHeader>,
+  act: x3 as i64
+) abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21, x22]}>
+    mov x19, x0; mov x20, x1; mov x21, x2; mov x22, x3;
+    cmp x22, ACT_RECV;    b.eq .m_recv;
+    cmp x22, ACT_TIMEOUT; b.eq .m_timer;
+    cmp x22, ACT_SEND;    b.eq .m_send;
+    ldrsw x0, [x21, 4];
+    bl close;
+    ldr w8, [x19, 12];
+    ldr x9, [x19, 32];
+    add x10, x9, x8, lsl 2;
+    str w20, [x10];
+    add w8, w8, 1;
+    str w8, [x19, 12];
+    return;
+  .m_recv:
+    mov x0, x19; ldrsw x1, [x21, 4]; mov x2, EVFILT_READ;
+    mov x3, EV_ADD_ONESHOT; mov x4, 0; mov x5, x20;
+    bl mac_kevent_push;
+    return;
+  .m_timer:
+    mov x0, x19; mov x8, MAC_TIMER_BASE; add x1, x20, x8;
+    mov x2, EVFILT_TIMER; mov x3, EV_ADD_ONESHOT; ldr w4, [x21, 12]; mov x5, x20;
+    bl mac_kevent_push;
+    return;
+  .m_send:
+    mov x0, x19; ldrsw x1, [x21, 4]; mov x2, EVFILT_WRITE;
+    mov x3, EV_ADD_ONESHOT; mov x4, 0; mov x5, x20;
+    bl mac_kevent_push;
+  </SaveRegs>
+  ret;
+}
+
+init io unsafe proc mac_sockopt_one(fd: x0 as i64, lvl: x1 as i64, opt: x2 as i64) abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21]}>
+    slot opt_val: [u8; 16];
+    mov x19, x0; mov x20, x1; mov x21, x2;
+    mov w8, 1;
+    str w8, [sp, 0];
+    mov x0, x19; mov x1, x20; mov x2, x21; mov x3, sp; mov x4, 4;
+    bl setsockopt;
+  </SaveRegs>
+  ret;
+}
+
+init io unsafe proc mac_listen_tcp(port: x0 as u64) -> x0 as i64 abi aapcs64 {
+  <SaveRegs regs={[x19, x20]}>
+    slot addr_buf: [u8; 32];
+    mov x20, x0;
+    mov x0, AF_INET; mov x1, SOCK_STREAM; mov x2, 0;
+    bl socket;
+    cmp x0, 0;
+    b.lt .mfail;
+    mov x19, x0;
+    mov x0, x19; mov x1, SOL_SOCKET; mov x2, SO_REUSEADDR; bl mac_sockopt_one;
+    mov x0, x19; mov x1, SOL_SOCKET; mov x2, SO_REUSEPORT; bl mac_sockopt_one;
+    mov x0, x19; mov x1, SOL_SOCKET; mov x2, SO_NOSIGPIPE; bl mac_sockopt_one;
+    mov x0, x19; mov x1, IPPROTO_TCP; mov x2, TCP_NODELAY; bl mac_sockopt_one;
+    mov x0, x19; bl mac_set_nonblock;
+    mov w8, 16; strb w8, [sp, 0];
+    mov w8, AF_INET; strb w8, [sp, 1];
+    rev16 w9, w20; strh w9, [sp, 2];
+    mov w8, 0x007f; movk w8, 0x0100, lsl 16; str w8, [sp, 4];
+    str xzr, [sp, 8];
+    mov x0, x19; mov x1, sp; mov x2, 16;
+    bl bind;
+    cmp x0, 0; b.lt .mfail_close;
+    mov x0, x19; mov x1, 4096;
+    bl listen;
+    cmp x0, 0; b.lt .mfail_close;
+    mov x0, x19;
+    b .mdone;
+  .mfail_close:
+    mov x0, x19; bl close;
+  .mfail:
+    mov x0, -1;
+  .mdone:
+  </SaveRegs>
+  ret;
+}
+
+init io unsafe proc mac_worker_init(
+  w: x0 as mut ptr<MacWorker>,
+  port: x1 as u64,
+  delay_ms: x2 as u64
+) -> x0 as i64 abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21]}>
+    mov x19, x0; mov x20, x1; mov x21, x2;
+    str w21, [x19, 8];
+    str wzr, [x19, 16];
+    bl kqueue;
+    cmp x0, 0; b.lt .merr;
+    str w0, [x19, 0];
+    mov x0, x20;
+    bl mac_listen_tcp;
+    cmp x0, 0; b.lt .merr;
+    str w0, [x19, 4];
+    mov x0, 0; mov x1, MAC_SLAB_BYTES; mov x2, PROT_RW;
+    mov x3, MAP_PRIV_ANON; mov x4, -1; mov x5, 0;
+    bl mmap;
+    str x0, [x19, 24];
+    mov x0, 0; mov x1, 16384; mov x2, PROT_RW;
+    mov x3, MAP_PRIV_ANON; mov x4, -1; mov x5, 0;
+    bl mmap;
+    str x0, [x19, 40];
+    add x8, x0, 8192;
+    str x8, [x19, 48];
+    mov x0, 0; mov x1, MAC_FREE_BYTES; mov x2, PROT_RW;
+    mov x3, MAP_PRIV_ANON; mov x4, -1; mov x5, 0;
+    bl mmap;
+    str x0, [x19, 32];
+    mov w8, MAC_MAX_CONNS;
+    str w8, [x19, 12];
+    mov w9, 0;
+  .mfill:
+    cmp w9, w8; b.hs .mreg;
+    add x10, x0, x9, lsl 2;
+    str w9, [x10];
+    add w9, w9, 1;
+    b .mfill;
+  .mreg:
+    mov x0, x19; ldrsw x1, [x19, 4]; mov x2, EVFILT_READ;
+    mov x3, EV_ADD_ENABLE; mov x4, 0; mov x5, MAC_TAG_ACCEPT;
+    bl mac_kevent_push;
+    mov x0, 0;
+    return;
+  .merr:
+    mov x0, -1;
+  </SaveRegs>
+  ret;
+}
+
+io unsafe proc mac_drain_accepts(w: x0 as mut ptr<MacWorker>) abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21, x22]}>
+    mov x19, x0;
+    <EventLoop reason="drain non-blocking accept queue">
+    .lp:
+      ldrsw x0, [x19, 4]; mov x1, 0; mov x2, 0;
+      bl accept;
+      cmp x0, 0; b.lt .done;
+      mov x20, x0;
+      ldr w8, [x19, 12];
+      cbz w8, .drop;
+      sub w8, w8, 1;
+      str w8, [x19, 12];
+      ldr x9, [x19, 32];
+      add x10, x9, x8, lsl 2;
+      ldr w21, [x10];
+      mov x0, x20;
+      bl mac_set_nonblock;
+      ldr x8, [x19, 24];
+      add x22, x8, x21, lsl log2(CONN_SLOT_BYTES);
+      str xzr, [x22, 0];  str xzr, [x22, 8];
+      str xzr, [x22, 16]; str xzr, [x22, 24];
+      str xzr, [x22, 32]; str xzr, [x22, 40];
+      str xzr, [x22, 48]; str xzr, [x22, 56];
+      str w20, [x22, 4];
+      ldr w8, [x19, 8]; str w8, [x22, 12];
+      mov w8, 1; str w8, [x22, 16];
+      mov x0, x22;
+      add x1, x22, CONN_RX_OFFSET; mov x2, CONN_RX_CAP;
+      add x3, x22, CONN_TX_OFFSET; mov x4, CONN_TX_CAP;
+      mov x5, 0;
+      bl http_conn_step;
+      mov x3, x0; mov x0, x19; mov x1, x21; mov x2, x22;
+      bl mac_submit_action;
+      b .lp;
+    .drop:
+      mov x0, x20; bl close;
+      b .lp;
+    .done:
+    </EventLoop>
+  </SaveRegs>
+  ret;
+}
+
+io unsafe proc mac_handle_conn(
+  w: x0 as mut ptr<MacWorker>,
+  slot_id: x1 as u64,
+  filter: x2 as i64
+) abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21, x22]}>
+    mov x19, x0; mov x20, x1; mov x21, x2;
+    ldr x8, [x19, 24];
+    add x22, x8, x20, lsl log2(CONN_SLOT_BYTES);
+    cmp w21, EVFILT_TIMER; b.eq .m_tm;
+    cmp w21, EVFILT_WRITE; b.eq .m_wr;
+    ldrsw x0, [x22, 4];
+    ldr x8, [x22, 24];
+    add x1, x22, CONN_RX_OFFSET; add x1, x1, x8;
+    mov x2, CONN_RX_CAP; sub x2, x2, x8;
+    mov x3, 0;
+    bl recv;
+    mov x5, x0;
+    b .m_step;
+  .m_tm:
+    mov x5, 0;
+    b .m_step;
+  .m_wr:
+    ldrsw x0, [x22, 4];
+    ldr x8, [x22, 40];
+    add x1, x22, CONN_TX_OFFSET; add x1, x1, x8;
+    ldr x2, [x22, 32]; sub x2, x2, x8;
+    mov x3, 0;
+    bl send;
+    mov x5, x0;
+  .m_step:
+    mov x0, x22;
+    add x1, x22, CONN_RX_OFFSET; mov x2, CONN_RX_CAP;
+    add x3, x22, CONN_TX_OFFSET; mov x4, CONN_TX_CAP;
+    bl http_conn_step;
+    mov x3, x0; mov x0, x19; mov x1, x20; mov x2, x22;
+    bl mac_submit_action;
+  </SaveRegs>
+  ret;
+}
+
+io unsafe proc mac_worker_loop(w: x0 as mut ptr<MacWorker>) abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21, x22]}>
+    mov x19, x0;
+    <EventLoop reason="Apple Silicon kqueue proactor completion loop">
+    .mloop:
+      ldrsw x0, [x19, 0];
+      ldr x1, [x19, 40];
+      ldr w2, [x19, 16];
+      str wzr, [x19, 16];
+      ldr x3, [x19, 48];
+      mov x4, MAC_BATCH_CAP;
+      mov x5, 0;
+      bl kevent;
+      cmp x0, 0; b.le .mloop;
+      mov x20, x0;
+      mov x21, 0;
+    .mev:
+      cmp x21, x20; b.hs .mloop;
+      ldr x8, [x19, 48];
+      add x22, x8, x21, lsl 5;
+      add x21, x21, 1;
+      ldr x1, [x22, 24];
+      ldrsh w2, [x22, 8];
+      mov x8, MAC_TAG_ACCEPT;
+      cmp x1, x8;
+      b.ne .mconn;
+      mov x0, x19;
+      bl mac_drain_accepts;
+      b .mev;
+    .mconn:
+      mov x0, x19;
+      bl mac_handle_conn;
+      b .mev;
+    </EventLoop>
+  </SaveRegs>
+  ret;
+}
+
+init io unsafe proc io_server_start(port: x0 as u64, delay_ms: x1 as u64, workers: x2 as u64)
+abi aapcs64
+{
+  <SaveRegs regs={[x19, x20, x21]}>
+    slot worker_buf: [u8; 64];
+    mov x20, x0; mov x21, x1;
+    mov x19, sp;
+    mov x0, x19; mov x1, x20; mov x2, x21;
+    bl mac_worker_init;
+    cmp x0, 0; b.lt .mac_exit;
+    mov x0, x19;
+    bl mac_worker_loop;
+  .mac_exit:
+  </SaveRegs>
+  ret;
+}
+
+entry init io unsafe proc main(argc: x0 as i64, argv: x1 as ptr) -> x0 as i64 abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21, x22, x23]}>
+    mov x19, x0; mov x20, x1;
+    mov x21, 8080; mov x22, 50; mov x23, 1;
+    cmp x19, 2; b.lo .mgo;
+    ldr x0, [x20, 8];  <ParseU64 ptr={x0} dst={x21} tmp={x8} />
+    cmp x19, 3; b.lo .mgo;
+    ldr x0, [x20, 16]; <ParseU64 ptr={x0} dst={x22} tmp={x8} />
+    cmp x19, 4; b.lo .mgo;
+    ldr x0, [x20, 24]; <ParseU64 ptr={x0} dst={x23} tmp={x8} />
+  .mgo:
+    mov x0, x21; mov x1, x22; mov x2, x23;
+    bl io_server_start;
+    mov x0, 0;
+  </SaveRegs>
+  ret;
+}

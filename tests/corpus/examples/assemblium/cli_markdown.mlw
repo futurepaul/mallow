@@ -1,0 +1,605 @@
+// examples/assemblium/cli_markdown.mlw
+// Core Assemblium CLI Markdown & JSON rendering routines ported from `src/cli/markdown.asm`.
+// 100% safe x86-64 procedures verified by Mallow v2 verifier + Lean 4 PCC certifier + LRAT + ELF objcheck.
+
+target x86_64(+avx2);
+
+import target "../../std/std";
+
+const MD_HEX_LEN     = 16;
+const MD_LUT_SIZE    = 256;
+const MD_HEADING_MIN = 1;
+const MD_HEADING_MAX = 6;
+const MD_OUT_BUF_CAP = 4096;
+
+const MD_ESC_NONE = 0;
+const MD_ESC_CTRL = 1;
+
+// 64-byte single-cache-line header of `OutCtx` from `src/cli/markdown.asm` (lines 16-26).
+// Exact field offsets match upstream NASM `%define OUT_*` with zero implicit padding.
+layout MdOutState align(64) {
+  fd:        i64,
+  pos:       count<u64>,
+  nl_count:  u32,
+  need_sp:   u32,
+  in_pre:    u32,
+  any:       u32,
+  mode:      u32,
+  main_only: u32,
+  dst_ptr:   u64,
+  dst_cap:   count<u64>,
+  dst_len:   count<u64>,
+}
+
+law md_constants_valid {
+  MD_HEX_LEN == 16
+    && MD_LUT_SIZE == 256
+    && is_pow2(MD_LUT_SIZE)
+    && MD_HEADING_MIN == 1
+    && MD_HEADING_MAX == 6
+    && MD_OUT_BUF_CAP == 4096
+}
+
+law md_out_state_abi {
+  sizeof(MdOutState) == 64
+    && cache_lines(MdOutState) == 1
+    && offsetof(MdOutState, fd) == 0
+    && offsetof(MdOutState, pos) == 8
+    && offsetof(MdOutState, nl_count) == 16
+    && offsetof(MdOutState, need_sp) == 20
+    && offsetof(MdOutState, in_pre) == 24
+    && offsetof(MdOutState, any) == 28
+    && offsetof(MdOutState, mode) == 32
+    && offsetof(MdOutState, main_only) == 36
+    && offsetof(MdOutState, dst_ptr) == 40
+    && offsetof(MdOutState, dst_cap) == 48
+    && offsetof(MdOutState, dst_len) == 56
+}
+
+// Lowercase hexadecimal digit table for `\u00xx` JSON control-character escapes.
+rodata md_hex_lc: bytes = "0123456789abcdef";
+
+// 256-byte ASCII whitespace classifier: 1 for ' ', '\t', '\n', '\r'; 0 otherwise.
+rodata md_ws_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      emit u8(1);
+    } else {
+      emit u8(0);
+    }
+  }
+}
+
+// 256-byte RFC 8259 JSON string escape classifier:
+//   0       = passthrough
+//   1       = control character (< 0x20) needing `\u00xx`
+//   nonzero = second byte of 2-byte escape `\<byte>` (`"`, `\`, `b`, `f`, `n`, `r`, `t`)
+rodata md_json_esc_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if c == '"' {
+      emit u8('"');
+    } else if c == '\\' {
+      emit u8('\\');
+    } else if c == 8 {
+      emit u8('b');
+    } else if c == '\t' {
+      emit u8('t');
+    } else if c == '\n' {
+      emit u8('n');
+    } else if c == 12 {
+      emit u8('f');
+    } else if c == '\r' {
+      emit u8('r');
+    } else if c < 32 {
+      emit u8(1);
+    } else {
+      emit u8(0);
+    }
+  }
+}
+
+// 256-byte ASCII lowercase folding table for case-insensitive boilerplate matching.
+rodata md_lower_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if c >= 'A' && c <= 'Z' {
+      emit u8(c + 32);
+    } else {
+      emit u8(c);
+    }
+  }
+}
+
+// Boilerplate tokens from `md_bp_tokens` for Readability `--main-only` filtering.
+rodata md_bp_cookie:     bytes = "cookie";
+rodata md_bp_banner:     bytes = "banner";
+rodata md_bp_sidebar:    bytes = "sidebar";
+rodata md_bp_advert:     bytes = "advert";
+rodata md_bp_promo:      bytes = "promo";
+rodata md_bp_newsletter: bytes = "newsletter";
+rodata md_bp_popup:      bytes = "popup";
+rodata md_bp_modal:      bytes = "modal";
+
+// Extract high hex nibble (0..15) of a byte for `\u00xx` formatting; functionally proved via LRAT.
+export proc md_hex_hi_nibble(ch: u64) -> u64 {
+  lease nib: u64 = ch;
+  nib >>= 4;
+  nib &= 15;
+  return nib;
+}
+
+law md_hex_hi_nibble_exact(ch: u64) for md_hex_hi_nibble {
+  result == ((ch >> 4) & 15) && result < 16
+}
+
+// Extract low hex nibble (0..15) of a byte for `\u00xx` formatting; functionally proved via LRAT.
+export proc md_hex_lo_nibble(ch: u64) -> u64 {
+  lease nib: u64 = ch;
+  nib &= 15;
+  return nib;
+}
+
+law md_hex_lo_nibble_exact(ch: u64) for md_hex_lo_nibble {
+  result == (ch & 15) && result < 16
+}
+
+// Branchless clamp of a Markdown heading level into 1..=6.
+export proc md_clamp_heading_level(level: u64) -> u64 {
+  lease out: u64 = max(level, MD_HEADING_MIN);
+  out = min(out, MD_HEADING_MAX);
+  return out;
+}
+
+// Initialize all fields of `MdOutState` cleanly (prevents upstream `cli_render_links` uninit `mode`).
+export proc md_out_init(st: mut ptr<MdOutState>, fd: i64, mode: u32, main_only: u32) {
+  st.fd = fd;
+  st.pos = 0;
+  st.nl_count = 2;
+  st.need_sp = 0;
+  st.in_pre = 0;
+  st.any = 0;
+  st.mode = mode;
+  st.main_only = main_only;
+  st.dst_ptr = 0;
+  st.dst_cap = 0;
+  st.dst_len = 0;
+  return;
+}
+
+// Bounds-safe single-byte append (ports `mdb_ch`): writes `ch` at `dst[pos]` if `pos < dst.len`.
+export proc md_emit_byte(dst: mut slice<u8>, pos: count<u64>, ch: u32) -> count<u64> {
+  lease cur: count<u64> = pos;
+  if cur < dst.len {
+    dst[cur] = ch;
+    cur += 1;
+  }
+  return cur;
+}
+
+// Bounds-safe slice append (ports `mdb_append`): copies `src` into `dst[pos..dst.len]`, returning new `pos`.
+export proc md_append_slice(dst: mut slice<u8>, pos: count<u64>, src: slice<u8>) -> count<u64> {
+  lease saved cur: count<u64> = pos;
+  lease b: u32 = 0;
+
+  for idx in 0..src.len {
+    if cur >= dst.len { break; }
+    b = src[idx];
+    dst[cur] = b;
+    cur += 1;
+  }
+  return cur;
+}
+
+// RFC 8259 JSON string escaping (AVX2 32-byte clean-chunk fast path + exact byte escape).
+//   `"` -> `\"`, `\` -> `\\`, `\b` -> `\b`, `\f` -> `\f`, `\n` -> `\n`, `\r` -> `\r`, `\t` -> `\t`,
+//   other control bytes (< 0x20) -> `\u00xx` using `md_hex_lc`.
+export proc md_json_escape(src: slice<u8>, dst: mut slice<u8>) -> count<u64> {
+  lease saved out_pos: count<u64> = 0;
+  lease idx: index<u64> = 0;
+  lease ch: u32 = 0;
+  lease esc: u32 = 0;
+  lease rem: count<u64> = 0;
+  lease nib: u32 = 0;
+  lease v_1f: v256;
+  lease v_quote: v256;
+  lease v_bslash: v256;
+  lease v_chunk: v256;
+  lease v_tmp: v256;
+  lease v_q: v256;
+
+  // Broadcast RFC 8259 escape thresholds: ctrl <= 0x1F, '"', '\\'
+  ch = 31;
+  vmovd xmm(v_1f), ch;
+  vpbroadcastb v_1f, xmm(v_1f);
+  ch = '"';
+  vmovd xmm(v_quote), ch;
+  vpbroadcastb v_quote, xmm(v_quote);
+  ch = '\\';
+  vmovd xmm(v_bslash), ch;
+  vpbroadcastb v_bslash, xmm(v_bslash);
+
+  loop {
+    if idx >= src.len { break; }
+    // AVX2 32-byte bulk passthrough whenever >= 32 bytes remain in BOTH src and dst
+    rem = src.len - idx;
+    if rem >= 32 {
+      if out_pos <= dst.len {
+        rem = dst.len - out_pos;
+        if rem >= 32 {
+          vmovdqu v_chunk, [src.ptr + idx];
+          vpmaxub v_tmp, v_chunk, v_1f;
+          vpcmpeqb v_tmp, v_tmp, v_1f;
+          vpcmpeqb v_q, v_chunk, v_quote;
+          vpor v_tmp, v_tmp, v_q;
+          vpcmpeqb v_q, v_chunk, v_bslash;
+          vpor v_tmp, v_tmp, v_q;
+          vpmovmskb esc, v_tmp;
+          if esc == 0 {
+            vmovdqu [dst.ptr + out_pos], v_chunk;
+            idx += 32;
+            out_pos += 32;
+            continue;
+          }
+        }
+      }
+    }
+
+    ch = src[idx];
+    esc = md_json_esc_lut[ch];
+    if esc == MD_ESC_NONE {
+      if out_pos >= dst.len { break; }
+      dst[out_pos] = ch;
+      out_pos += 1;
+    } else if esc == MD_ESC_CTRL {
+      if out_pos >= dst.len { break; }
+      rem = dst.len - out_pos;
+      if rem < 6 { break; }
+      dst[out_pos] = '\\';
+      out_pos += 1;
+      dst[out_pos] = 'u';
+      out_pos += 1;
+      dst[out_pos] = '0';
+      out_pos += 1;
+      dst[out_pos] = '0';
+      out_pos += 1;
+      nib = ch;
+      nib >>= 4;
+      nib &= 15;
+      esc = md_hex_lc[nib];
+      dst[out_pos] = esc;
+      out_pos += 1;
+      nib = ch;
+      nib &= 15;
+      esc = md_hex_lc[nib];
+      dst[out_pos] = esc;
+      out_pos += 1;
+    } else {
+      if out_pos >= dst.len { break; }
+      rem = dst.len - out_pos;
+      if rem < 2 { break; }
+      dst[out_pos] = '\\';
+      out_pos += 1;
+      dst[out_pos] = esc;
+      out_pos += 1;
+    }
+    idx += 1;
+  }
+  vzeroupper;
+  return out_pos;
+}
+
+// Collapses runs of ASCII whitespace (' ', '\t', '\n', '\r') into single spaces (ports `mdb_collapse`),
+// trimming leading/trailing whitespace safely (including avoiding trailing space on buffer truncation).
+export proc md_collapse_ws(src: slice<u8>, dst: mut slice<u8>) -> count<u64> {
+  lease saved out_pos: count<u64> = 0;
+  lease saved pending_sp: u32 = 0;
+  lease ch: u32 = 0;
+  lease is_ws: u32 = 0;
+  lease rem: count<u64> = 0;
+
+  for idx in 0..src.len {
+    ch = src[idx];
+    is_ws = md_ws_lut[ch];
+    if is_ws != 0 {
+      if out_pos != 0 {
+        pending_sp = 1;
+      }
+    } else {
+      if pending_sp != 0 {
+        if out_pos >= dst.len { break; }
+        rem = dst.len - out_pos;
+        if rem < 2 { break; }
+        dst[out_pos] = ' ';
+        out_pos += 1;
+        pending_sp = 0;
+      }
+      if out_pos >= dst.len { break; }
+      dst[out_pos] = ch;
+      out_pos += 1;
+    }
+  }
+  return out_pos;
+}
+
+// Clamps heading level to 1..=6 and safely emits `<level '#'> <title>\n` into `dst[pos..dst.len]`.
+export proc md_emit_heading(
+  level: u64,
+  title: slice<u8>,
+  dst: mut slice<u8>,
+  pos: count<u64>
+) -> count<u64> {
+  lease saved cur: count<u64> = pos;
+  lease hashes: u64 = 0;
+
+  hashes = md_clamp_heading_level(level: level);
+
+  for idx in 0..hashes {
+    if cur >= dst.len { break; }
+    dst[cur] = '#';
+    cur += 1;
+  }
+
+  if cur < dst.len {
+    dst[cur] = ' ';
+    cur += 1;
+  }
+
+  cur = md_append_slice(dst: dst, pos: cur, src: title);
+
+  if cur < dst.len {
+    dst[cur] = '\n';
+    cur += 1;
+  }
+
+  return cur;
+}
+
+// Safely emits Markdown link `[label](url)` into `dst[pos..dst.len]`, returning new `pos`.
+export proc md_emit_link(
+  label: slice<u8>,
+  url: slice<u8>,
+  dst: mut slice<u8>,
+  pos: count<u64>
+) -> count<u64> {
+  lease saved cur: count<u64> = pos;
+  lease b: u32 = 0;
+
+  if cur < dst.len {
+    dst[cur] = '[';
+    cur += 1;
+  }
+
+  for idx in 0..label.len {
+    if cur >= dst.len { break; }
+    b = label[idx];
+    dst[cur] = b;
+    cur += 1;
+  }
+
+  if cur < dst.len {
+    dst[cur] = ']';
+    cur += 1;
+  }
+  if cur < dst.len {
+    dst[cur] = '(';
+    cur += 1;
+  }
+
+  for idx in 0..url.len {
+    if cur >= dst.len { break; }
+    b = url[idx];
+    dst[cur] = b;
+    cur += 1;
+  }
+
+  if cur < dst.len {
+    dst[cur] = ')';
+    cur += 1;
+  }
+
+  return cur;
+}
+
+// Safely emits Markdown image `![alt](url)` into `dst[pos..dst.len]` (ports `.do_img`).
+// Emits nothing if both `alt` and `url` are empty.
+export proc md_emit_image(
+  alt: slice<u8>,
+  url: slice<u8>,
+  dst: mut slice<u8>,
+  pos: count<u64>
+) -> count<u64> {
+  lease saved cur: count<u64> = pos;
+  lease b: u32 = 0;
+
+  if alt.len == 0 {
+    if url.len == 0 {
+      return cur;
+    }
+  }
+
+  if cur < dst.len {
+    dst[cur] = '!';
+    cur += 1;
+  }
+  if cur < dst.len {
+    dst[cur] = '[';
+    cur += 1;
+  }
+
+  for idx in 0..alt.len {
+    if cur >= dst.len { break; }
+    b = alt[idx];
+    dst[cur] = b;
+    cur += 1;
+  }
+
+  if cur < dst.len {
+    dst[cur] = ']';
+    cur += 1;
+  }
+  if cur < dst.len {
+    dst[cur] = '(';
+    cur += 1;
+  }
+
+  for idx in 0..url.len {
+    if cur >= dst.len { break; }
+    b = url[idx];
+    dst[cur] = b;
+    cur += 1;
+  }
+
+  if cur < dst.len {
+    dst[cur] = ')';
+    cur += 1;
+  }
+
+  return cur;
+}
+
+// Case-insensitive ASCII substring search (AVX2 32-byte first-byte SIMD filter + verified tail).
+// Returns 1 if `needle` occurs in `haystack`, else 0.
+export proc md_contains_ascii_ci(haystack: slice<u8>, needle: slice<u8>) -> u64 {
+  lease saved limit: count<u64> = 0;
+  lease saved start: index<u64> = 0;
+  lease saved hit_mask: u32 = 0;
+  lease saved cand_pos: count<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease j: count<u64> = 0;
+  lease h_idx: index<u64> = 0;
+  lease hc: u32 = 0;
+  lease nc: u32 = 0;
+  lease v_c0: v256;
+  lease v_mask: v256;
+  lease v_chunk: v256;
+
+  if needle.len == 0 {
+    return 1;
+  }
+  if needle.len > haystack.len {
+    return 0;
+  }
+
+  // Compute limit = haystack.len - (needle.len - 1) and record `limit <= haystack.len`.
+  rem = needle.len - 1;
+  if rem > haystack.len {
+    return 0;
+  }
+  limit = haystack.len - rem;
+  if limit > haystack.len {
+    return 0;
+  }
+
+  // First needle byte folded to lowercase; if ASCII letter ('a'..'z'), `(x | 0x20) == c0` is exact CI match!
+  hc = needle[0];
+  hc = md_lower_lut[hc];
+  nc = 0;
+  if hc >= 'a' {
+    if hc <= 'z' {
+      nc = 32;
+    }
+  }
+  vmovd xmm(v_c0), hc;
+  vpbroadcastb v_c0, xmm(v_c0);
+  vmovd xmm(v_mask), nc;
+  vpbroadcastb v_mask, xmm(v_mask);
+
+  start = 0;
+  loop {
+    if start > limit { break; }
+    rem = limit - start;
+    if rem < 32 { break; }
+    vmovdqu v_chunk, [haystack.ptr + start];
+    vpor v_chunk, v_chunk, v_mask;
+    vpcmpeqb v_chunk, v_chunk, v_c0;
+    vpmovmskb hit_mask, v_chunk;
+    loop {
+      if hit_mask == 0 { break; }
+      bsf reg32(cand_pos), hit_mask;
+      j = 1;
+      while j < needle.len {
+        h_idx = start + cand_pos;
+        h_idx += j;
+        if h_idx >= haystack.len { break; }
+        hc = haystack[h_idx];
+        hc = md_lower_lut[hc];
+        nc = needle[j];
+        nc = md_lower_lut[nc];
+        if hc != nc { break; }
+        j += 1;
+      }
+      if j == needle.len {
+        vzeroupper;
+        return 1;
+      }
+      // Clear lowest set bit: hit_mask &= hit_mask - 1
+      hc = hit_mask - 1;
+      hit_mask &= hc;
+    }
+    start += 32;
+  }
+  vzeroupper;
+
+  // Verified scalar tail for remaining < 32 start positions
+  while start < limit {
+    j = 0;
+    while j < needle.len {
+      h_idx = start + j;
+      if h_idx >= haystack.len { break; }
+      hc = haystack[h_idx];
+      hc = md_lower_lut[hc];
+      nc = needle[j];
+      nc = md_lower_lut[nc];
+      if hc != nc { break; }
+      j += 1;
+    }
+    if j == needle.len {
+      return 1;
+    }
+    start += 1;
+  }
+
+  return 0;
+}
+
+// Reusable comptime matcher for a rodata lowercase token inside `hay`.
+component MdMatchBpToken(hay, tok, tlen) {
+  if hay.len >= tlen {
+    lease max_s: count<u64> = hay.len - tlen + 1;
+    for s in 0..max_s {
+      lease ok: u64 = 1;
+      for j in 0..tlen {
+        lease hi: index<u64> = s + j;
+        if hi >= hay.len {
+          ok = 0;
+          break;
+        }
+        lease hc: u32 = hay[hi];
+        hc = md_lower_lut[hc];
+        lease nc: u32 = tok[j];
+        if hc != nc {
+          ok = 0;
+          break;
+        }
+      }
+      if ok != 0 {
+        return 1;
+      }
+    }
+  }
+}
+
+// Readability `--main-only` boilerplate class/id matcher (ports `md_match_bp_str`).
+export proc md_is_boilerplate(attr_val: slice<u8>) -> u64 {
+  if attr_val.len == 0 {
+    return 0;
+  }
+  <MdMatchBpToken hay={attr_val} tok={md_bp_cookie} tlen={6} />
+  <MdMatchBpToken hay={attr_val} tok={md_bp_banner} tlen={6} />
+  <MdMatchBpToken hay={attr_val} tok={md_bp_sidebar} tlen={7} />
+  <MdMatchBpToken hay={attr_val} tok={md_bp_advert} tlen={6} />
+  <MdMatchBpToken hay={attr_val} tok={md_bp_promo} tlen={5} />
+  <MdMatchBpToken hay={attr_val} tok={md_bp_newsletter} tlen={10} />
+  <MdMatchBpToken hay={attr_val} tok={md_bp_popup} tlen={5} />
+  <MdMatchBpToken hay={attr_val} tok={md_bp_modal} tlen={5} />
+  return 0;
+}

@@ -1,0 +1,345 @@
+namespace mallow.ir
+
+/// Scalar representation, including nominal enum and pool-index types.
+pub fn scalar_prim(ty: IrType) -> Option<mallow.syntax.PrimType> {
+    match ty {
+        .Prim(p) | .Enum { repr: p, .. } | .Index { repr: p, .. } => .Some(p)
+        .Layout(_) | .Slice { .. } | .Pool { .. } | .Ptr { .. }
+        | .Vram { .. } | .Buffer { .. } | .Array { .. } => .None
+    }
+}
+
+/// Width of a scalar in memory, including enum and index representations.
+pub fn storage_bytes(ty: IrType) -> u32 {
+    if scalar_prim(ty) is .Some(p) { p.byte_size() } else { ty.storage_bits().to_u32() / 8 }
+}
+
+/// Target-independent integer compute width. A backend may use a wider
+/// physical register for a narrow value (see IrType.compute_width).
+pub fn compute_bits(ty: IrType) -> u64 {
+    std.num.max(32u64, ty.storage_bits().to_u64())
+}
+
+/// Register width for IR that still carries a compact storage type (such as
+/// an ABI argument). Lowered ALU destinations already encode this promotion.
+pub fn register_bits(ty: IrType, target: mallow.syntax.TargetArch) -> u8 {
+    if ty.is_narrow_storage() { ty.compute_width(target).bits() } else { compute_bits(ty).to_u8() }
+}
+
+/// Only integer representations participate in signed integer operations.
+pub fn is_signed_scalar(ty: IrType) -> bool {
+    !ty.is_float() && ty.signedness() is .Signed
+}
+
+/// PTX clamps at the width (all bits shifted out). CPU and Wasm mask
+/// counts modulo the operation width, including negative counts as bits.
+pub fn mask_shift_count(count: u64, bits: u64, is_ptx: bool) -> u64 {
+    if is_ptx { std.num.min(count, bits) } else { count & (bits - 1) }
+}
+
+// The syntax uses >> for both shifts and calls for min/max. Make the
+// resolved operation explicit so folding never guesses from the host type.
+@derive(Copy, Eq, Show)
+pub enum ConstBinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    Sar
+    Min
+    Max
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+pub fn scalar_mask(bits: u64) -> u64 {
+    if bits == 0 { return 0 }
+    if bits >= 64 { return std.u64.MAX }
+    std.u64.MAX >> (64 - bits)
+}
+
+pub fn sign_extend_word(x: u64, bits: u64) -> i64 {
+    if bits == 0 { return 0 }
+    if bits >= 64 { return x.to_i64() }
+    let shift = 64 - bits
+    (x << shift).to_i64() >> shift.to_i64()
+}
+
+priv fn canonical_word(x: u64, ty: IrType) -> u64 {
+    if ty is .Prim(.Bool) { return if x == 0 { 0 } else { 1 } }
+    let bits = ty.storage_bits().to_u64()
+    if is_signed_scalar(ty) { sign_extend_word(x, bits).to_u64() } else { x & scalar_mask(bits) }
+}
+
+/// Integer cast on raw words. Normalize the source first, including dirty
+/// ABI high bits, then truncate and extend according to the destination.
+pub fn eval_const_cast(x: u64, src: IrType, dst: IrType) -> u64 {
+    canonical_word(canonical_word(x, src), dst)
+}
+
+priv fn truth_word(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+/// Resolve the overloaded right shift before folding.
+pub fn const_op(op: mallow.syntax.BinOp, signed: bool) -> ConstBinOp {
+    match op {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Div => .Div
+        .Rem => .Rem
+        .BitAnd => .BitAnd
+        .BitOr => .BitOr
+        .BitXor => .BitXor
+        .Shl => .Shl
+        .Eq => .Eq
+        .Ne => .Ne
+        .Lt => .Lt
+        .Le => .Le
+        .Gt => .Gt
+        .Ge => .Ge
+        .And => .And
+        .Or => .Or
+        .Shr => if signed { .Sar } else { .Shr }
+    }
+}
+
+/// Evaluate at the operation width. The result is a raw bit pattern.
+pub fn fold_integer(
+    op: ConstBinOp, lhs: u64, rhs: u64, bits: u64, sign: Signedness, is_ptx: bool
+) -> Option<u64> {
+    let signed = sign is .Signed
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 { return .None }
+    let mask = scalar_mask(bits)
+    let x = lhs & mask
+    let y = rhs & mask
+    let sx = sign_extend_word(x, bits)
+    let sy = sign_extend_word(y, bits)
+    let less = if signed { sx < sy } else { x < y }
+    let r = match op {
+        .Add => x.wrapping_add(y)
+        .Sub => x.wrapping_sub(y)
+        .Mul => x.wrapping_mul(y)
+        .Div | .Rem => {
+            if y == 0 { return .None }
+            if !signed {
+                if op is .Div { x / y } else { x % y }
+            } else if sx == std.i64.MIN && sy == -1 {
+                // Do not execute an overflowing host division.
+                if op is .Div { x } else { 0u64 }
+            } else if op is .Div {
+                (sx / sy).to_u64()
+            } else {
+                (sx % sy).to_u64()
+            }
+        }
+        .BitAnd => x & y
+        .BitOr => x | y
+        .BitXor => x ^ y
+        .Shl | .Shr | .Sar => {
+            let n = mask_shift_count(rhs, bits, is_ptx)
+            if n == bits {
+                if op is .Sar && sx < 0 { mask } else { 0u64 }
+            } else if op is .Sar {
+                (sx >> n.to_i64()).to_u64()
+            } else if op is .Shr {
+                x >> n
+            } else {
+                x << n
+            }
+        }
+        .Min => if less { x } else { y }
+        .Max => if less { y } else { x }
+        .Eq => truth_word(x == y)
+        .Ne => truth_word(x != y)
+        .Lt => truth_word(less)
+        .Le => truth_word(less || x == y)
+        .Gt => truth_word(!less && x != y)
+        .Ge => truth_word(!less)
+        .And => truth_word(x != 0 && y != 0)
+        .Or => truth_word(x != 0 || y != 0)
+    }
+    .Some(r & mask)
+}
+
+/// Unsigned modular arithmetic. Invalid widths and zero divisors cannot fold.
+pub fn eval_const_binop_u64(op: ConstBinOp, lhs: u64, rhs: u64, bits: u64, is_ptx: bool) -> Option<u64> {
+    fold_integer(op, lhs, rhs, bits, .Unsigned, is_ptx)
+}
+
+/// Signed modular arithmetic with a sign-extended result. Shr always shifts
+/// in zeroes, Sar always replicates the sign bit.
+pub fn eval_const_binop_i64(op: ConstBinOp, lhs: i64, rhs: i64, bits: u64, is_ptx: bool) -> Option<i64> {
+    let .Some(r) = fold_integer(op, lhs.to_u64(), rhs.to_u64(), bits, .Signed, is_ptx) else { return .None }
+    .Some(sign_extend_word(r, bits))
+}
+
+/// Return the new SSA definition. UnpackF16x2 updates lanes of an existing vector.
+pub fn IrOp.dst_val(op: IrOp) -> Option<u32> {
+    match op {
+        .Const { dst, .. } | .Copy { dst, .. } | .Select { dst, .. } | .BinOp { dst, .. } | .UnOp { dst, .. }
+        | .Cast { dst, .. } | .PoolTagCast { dst, .. } | .LoadSlice { dst, .. } | .LoadLe { dst, .. }
+        | .LoadPoolField { dst, .. } | .LoadLayoutField { dst, .. } | .LoadLayoutArr { dst, .. }
+        | .SlotLoad { dst, .. } | .SlotArrLoad { dst, .. } | .GlobalAddr { dst, .. }
+        | .LoadGlobal { dst, .. } | .LoadGlobalField { dst, .. } | .VecLoad4 { dst, .. } | .WarpShflDown { dst, .. }
+        | .SimdToGpr { dst, .. } | .ScalarBitOp { dst, .. } => .Some(dst.idx)
+        .Call { dst, .. } => if dst is .Some(d) { .Some(d.idx) } else { .None }
+        .StoreSlice { .. } | .StorePoolField { .. } | .StoreLayoutField { .. } | .StoreLayoutArr { .. }
+        | .SlotStore { .. } | .SlotArrStore { .. } | .StoreGlobal { .. } | .StoreGlobalField { .. }
+        | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. } | .PrefixMask { .. } | .SimdFromGpr { .. }
+        | .SimdPure { .. } | .UnpackF16x2 { .. } | .Barrier | .IoSubmit { .. } | .IoReclaim { .. }
+        | .GpuSubmit { .. } | .GpuWait | .CheckAssert { .. } | .InlineAsm { .. } | .Return { .. } => .None
+    }
+}
+
+/// Input value IDs, retaining multiplicity for use counts.
+pub fn IrOp.inputs(op: IrOp) -> Vec<u32> {
+    match op {
+        .Copy { src, .. } | .Cast { src, .. } | .PoolTagCast { src, .. } | .ScalarBitOp { src, .. } => [src.idx]
+        .Select { cond, true_val, false_val, .. } => [cond.idx, true_val.idx, false_val.idx]
+        .UnOp { operand, .. } => [operand.idx]
+        .BinOp { lhs, rhs, .. } => [lhs.idx, rhs.idx]
+        .LoadSlice { base, index, .. } | .LoadLe { base, index, .. } => [base.idx, index.idx]
+        .StoreSlice { base, index, val, .. } => [base.idx, index.idx, val.idx]
+        .LoadPoolField { pool, index, .. } => [pool.idx, index.idx]
+        .StorePoolField { pool, index, val, .. } => [pool.idx, index.idx, val.idx]
+        .LoadLayoutField { base, .. } => [base.idx]
+        .StoreLayoutField { base, val, .. } => [base.idx, val.idx]
+        .LoadLayoutArr { base, index, .. } => [base.idx, index.idx]
+        .StoreLayoutArr { base, index, val, .. } => [base.idx, index.idx, val.idx]
+        .SlotStore { val, .. } => [val.idx]
+        .SlotArrLoad { index, .. } => [index.idx]
+        .SlotArrStore { index, val, .. } => [index.idx, val.idx]
+        .LoadGlobal { index, .. } | .LoadGlobalField { index, .. } => [index.idx]
+        .StoreGlobal { index, val, .. } | .StoreGlobalField { index, val, .. } => [index.idx, val.idx]
+        .VecLoad4 { buf, index, .. } => [buf.idx, index.idx]
+        .VecStore4 { buf, index, val } => [buf.idx, index.idx, val.idx]
+        .SimdLoad { base, index, .. } | .SimdStore { base, index, .. } => {
+            if index is .Some(ix) { [base.idx, ix.idx] } else { [base.idx] }
+        }
+        .PrefixMask { src, .. } | .SimdFromGpr { src, .. } => [src.idx]
+        .UnpackF16x2 { packed, .. } => [packed.idx]
+        .WarpShflDown { val, delta, .. } => [val.idx, delta.idx]
+        .Call { args, .. } | .IoSubmit { args } | .IoReclaim { args } => {
+            let out: Vec<u32> = []
+            for a in args { out.push(a.idx) }
+            out
+        }
+        .GpuSubmit { grid, args, .. } => {
+            let out: Vec<u32> = [grid.idx]
+            for a in args { out.push(a.idx) }
+            out
+        }
+        .CheckAssert { cond, .. } => [cond.idx]
+        .Return { value } => if value is .Some(v) { [v.idx] } else { [] }
+        .Const { .. } | .SlotLoad { .. } | .GlobalAddr { .. } | .SimdPure { .. }
+        | .SimdToGpr { .. } | .Barrier | .GpuWait | .InlineAsm { .. } => []
+    }
+}
+
+test "scalar storage, canonical compute width and integer representation" {
+    let unsigned: Vec<IrType> = [.Prim(.U8), .Prim(.U16), .Prim(.U32), .Prim(.U64)]
+    let signed: Vec<IrType> = [.Prim(.I8), .Prim(.I16), .Prim(.I32), .Prim(.I64)]
+    for i in 0..4 {
+        let n = 1u32 << i.to_u32()
+        assert storage_bytes(unsigned[i]) == n && storage_bytes(signed[i]) == n
+        let w: u64 = if i == 3 { 64 } else { 32 }
+        assert compute_bits(unsigned[i]) == w && compute_bits(signed[i]) == w
+        assert is_signed_scalar(signed[i]) && !is_signed_scalar(unsigned[i])
+        let mask = std.u64.MAX >> (64 - 8 * n.to_u64())
+        assert eval_const_cast(std.u64.MAX, .Prim(.U64), unsigned[i]) == mask
+        assert eval_const_cast(mask, signed[i], .Prim(.I64)) == std.u64.MAX
+        assert eval_const_cast(mask, unsigned[i], .Prim(.U64)) == mask
+    }
+    let tag = IrType.Enum { name: "Tag", repr: .I8 }
+    let idx = IrType.Index { repr: .U16, pool_layout: "Item" }
+    assert storage_bytes(tag) == 1 && is_signed_scalar(tag)
+    assert storage_bytes(idx) == 2 && !is_signed_scalar(idx)
+    assert eval_const_cast(0xDEAD_BE80, tag, idx) == 0xFF80
+    assert eval_const_cast(0x100, .Prim(.U8), .Prim(.Bool)) == 0
+    assert eval_const_cast(0x100, .Prim(.U64), .Prim(.Bool)) == 1
+    assert storage_bytes(.Prim(.Bool)) == 1
+    assert storage_bytes(.Prim(.F16)) == 2 && !is_signed_scalar(.Prim(.F32))
+}
+
+test "scalar comptime casts and signed comparisons use normalized words" {
+    let compiled = compile_to_ir("""
+        law byte_trunc { u8(256) == 0 }
+        law byte_sign { i8(255) == -1 }
+        law half_trunc { u16(65537) == 1 }
+        law word_sign { i32(4294967295) == -1 }
+        law truth { bool(4294967296) == true }
+        """, .Some(.X86_64))
+    assert compiled.diags.is_empty()
+    assert compiled.ir.index.laws_checked == 5
+}
+
+test "constant arithmetic wraps at every declared width" {
+    for bits in [8u64, 16, 32, 64] {
+        let mask = std.u64.MAX >> (64 - bits)
+        let hi = (mask >> 1).to_i64()
+        let lo = -hi - 1
+        assert eval_const_binop_u64(.Add, mask, 1, bits, false) == .Some(0)
+        assert eval_const_binop_u64(.Sub, 0, 1, bits, false) == .Some(mask)
+        assert eval_const_binop_u64(.Mul, mask, mask, bits, false) == .Some(1)
+        assert eval_const_binop_i64(.Add, hi, 1, bits, false) == .Some(lo)
+        assert eval_const_binop_i64(.Sub, lo, 1, bits, false) == .Some(hi)
+        assert eval_const_binop_i64(.Mul, hi, 2, bits, false) == .Some(-2)
+        assert eval_const_binop_i64(.Div, lo, -1, bits, false) == .Some(lo)
+        assert eval_const_binop_i64(.Rem, lo, -1, bits, false) == .Some(0)
+        assert eval_const_binop_i64(.Rem, -7, 3, bits, false) == .Some(-1)
+        assert eval_const_binop_u64(.Div, mask, 2, bits, false) == .Some(mask >> 1)
+        assert eval_const_binop_u64(.Rem, mask, 2, bits, false) == .Some(1)
+    }
+    assert eval_const_binop_u64(.Div, 1, 256, 8, false).is_none()
+    assert eval_const_binop_i64(.Rem, 1, 0, 32, false).is_none()
+    assert eval_const_binop_i64(.Add, 1, 1, 0, false).is_none()
+}
+
+test "constant logical and arithmetic shifts mask or saturate the full count" {
+    for bits in [8u64, 16, 32, 64] {
+        let high = 1u64 << (bits - 1)
+        assert mask_shift_count(bits + 1, bits, false) == 1
+        assert mask_shift_count(std.u64.MAX, bits, true) == bits
+        assert eval_const_binop_u64(.Shl, 1, bits, bits, false) == .Some(1)
+        assert eval_const_binop_u64(.Shl, 1, bits, bits, true) == .Some(0)
+        assert eval_const_binop_u64(.Shr, high, bits + 1, bits, true) == .Some(0)
+        assert eval_const_binop_i64(.Sar, -2, bits.to_i64(), bits, true) == .Some(-1)
+        assert eval_const_binop_i64(.Sar, -2, bits.to_i64(), bits, false) == .Some(-2)
+        assert eval_const_binop_i64(.Sar, -2, 1, bits, false) == .Some(-1)
+        assert eval_const_binop_i64(.Shr, -2, 1, bits, false) == .Some((high - 1).to_i64())
+    }
+}
+
+test "constant comparison and min/max preserve unsigned high bits and signed order" {
+    let m = std.u64.MAX
+    assert eval_const_binop_u64(.Lt, m, 1, 64, false) == .Some(0)
+    assert eval_const_binop_u64(.Ge, m, 1, 64, false) == .Some(1)
+    assert eval_const_binop_u64(.Gt, m, m - 1, 64, false) == .Some(1)
+    assert eval_const_binop_u64(.Le, m, m, 64, false) == .Some(1)
+    assert eval_const_binop_u64(.Min, m, 1, 64, false) == .Some(1)
+    assert eval_const_binop_u64(.Max, m, 1, 64, false) == .Some(m)
+    assert eval_const_binop_i64(.Lt, -1, 1, 64, false) == .Some(1)
+    assert eval_const_binop_i64(.Min, 255, 1, 8, false) == .Some(-1)
+    assert eval_const_binop_i64(.Max, 255, 1, 8, false) == .Some(1)
+    assert eval_const_binop_u64(.Eq, 256, 0, 8, false) == .Some(1)
+    assert eval_const_binop_u64(.Ne, 256, 0, 8, false) == .Some(0)
+    assert eval_const_binop_u64(.BitAnd, 6, 3, 8, false) == .Some(2)
+    assert eval_const_binop_u64(.BitOr, 6, 3, 8, false) == .Some(7)
+    assert eval_const_binop_u64(.BitXor, 6, 3, 8, false) == .Some(5)
+    assert eval_const_binop_u64(.And, 6, 0, 8, false) == .Some(0)
+    assert eval_const_binop_u64(.Or, 0, 3, 8, false) == .Some(1)
+}

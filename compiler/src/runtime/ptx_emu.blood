@@ -1,0 +1,979 @@
+namespace mallow.runtime
+
+/// Structured trap returned immediately by `ptx_emu` on any safety, alignment, or divergence error.
+@derive(Eq, Show)
+pub enum PtxTrap {
+    ParseError { detail: str }
+    ExplicitTrap { cta: u32, tid: u32, pc: u32 }
+    OutOfBoundsTrap { cta: u32, tid: u32, pc: u32, addr: u64, width: u32 }
+    MisalignedV4Trap { cta: u32, tid: u32, pc: u32, addr: u64 }
+    ReadOnlyWriteTrap { cta: u32, tid: u32, pc: u32, addr: u64 }
+    DivergentBarrierDeadlock { cta: u32, reached_count: u32, expected_count: u32, pc: u32 }
+    DivergentWarpShuffle { cta: u32, warp: u32, active_count: u32, pc: u32 }
+    StepBudgetExceeded { cta: u32, steps: u64 }
+}
+
+/// Guard-checked simulated GPU global buffer (`buffer<T>` / `mut buffer<T>`).
+pub struct EmuBuffer {
+    pub name: str
+    pub base_addr: u64
+    pub elem_count: u64
+    pub bytes: Vec<u8>
+    pub writable: bool
+}
+
+/// Kernel launch argument for `run_ptx_kernel`.
+pub enum PtxArg {
+    Buf { name: str, buf_idx: u64 }
+    ScalarU64 { name: str, value: u64 }
+    ScalarF32 { name: str, value: f32 }
+}
+
+/// Execution summary returned after a successful GPU CTA/grid simulation.
+@derive(Eq, Show)
+pub struct PtxRunStats {
+    pub kernel: str
+    pub grid_ctas: u32
+    pub workgroup_size: u32
+    pub total_steps: u64
+    pub barriers_synced: u64
+    pub shuffles_executed: u64
+}
+
+/// Build an `EmuBuffer` holding `f32` values with deterministic 16B-aligned virtual base address.
+pub fn emu_buf_from_f32(name: str, vals: Vec<f32>, slot_idx: u64, writable: bool) -> EmuBuffer {
+    let bytes: Vec<u8> = []
+    for f in vals {
+        let bits = std.f32.to_bits(f)
+        bytes.push((bits & 0xFFu32).to_u8())
+        bytes.push(((bits >> 8) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 16) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 24) & 0xFFu32).to_u8())
+    }
+    EmuBuffer {
+        name: name.clone()
+        base_addr: (slot_idx + 1) * 0x1000_0000u64
+        elem_count: vals.len()
+        bytes
+        writable
+    }
+}
+
+/// Read `f32` values back from an `EmuBuffer`.
+pub fn emu_buf_to_f32(buf: EmuBuffer) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i + 4 <= buf.bytes.len() {
+        let bits = buf.bytes[i].to_u32()
+            | (buf.bytes[i + 1].to_u32() << 8)
+            | (buf.bytes[i + 2].to_u32() << 16)
+            | (buf.bytes[i + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(bits))
+        i += 4
+    }
+    out
+}
+
+// =========================================================================
+// Parsed PTX 8.5 Representation (Dense Register IDs for Fast Simulation)
+// =========================================================================
+
+priv struct EmuInsn {
+    pred: Option<(u32, bool)>
+    op: str
+    args: Vec<str>
+    vec_regs: Vec<u32>
+}
+
+priv struct EmuSharedDecl {
+    name: str
+    base_addr: u64
+    size: u64
+}
+
+priv struct EmuKernel {
+    name: str
+    wg_size: u32
+    reg_ids: Map<str, u32>
+    num_regs: u32
+    shared_decls: Vec<EmuSharedDecl>
+    shared_by_name: Map<str, u32>
+    labels: Map<str, u32>
+    insns: Vec<EmuInsn>
+}
+
+/// Parse emitted PTX 8.5 text into an executable `EmuKernel` (first `.visible .entry` matching `entry_name`,
+/// or the first entry if `entry_name` is empty).
+priv fn parse_ptx_kernel(ptx: str, entry_name: str) -> Result<EmuKernel, PtxTrap> {
+    let lines = ptx.lines()
+    let in_entry = false
+    let found_name: str = ""
+    let wg_size: u32 = 32
+    let reg_ids: Map<str, u32> = Map.new()
+    let num_regs: u32 = 0
+    let shared_decls: Vec<EmuSharedDecl> = []
+    let shared_by_name: Map<str, u32> = Map.new()
+    let shared_cursor: u64 = 0x0001_0000u64
+    let labels: Map<str, u32> = Map.new()
+    let insns: Vec<EmuInsn> = []
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = strip_ptx_comment(lines[i]).trim()
+        i += 1
+        if raw.is_empty() { continue }
+
+        if !in_entry {
+            if raw.starts_with(".visible .entry ") || raw.starts_with(".entry ") {
+                let after = if raw.starts_with(".visible .entry ") {
+                    let t: view str = raw[16..]
+                    t.to_owned()
+                } else {
+                    let t: view str = raw[7..]
+                    t.to_owned()
+                }
+                let kname = if (try after.find("(")) is .Ok(pos) {
+                    let p: view str = after[0..pos]
+                    p.to_owned().trim()
+                } else {
+                    after.trim()
+                }
+                if entry_name.is_empty() || kname == entry_name {
+                    found_name = kname
+                    in_entry = true
+                }
+            }
+            continue
+        }
+
+        if raw == "}" { break }
+        if raw == "{" || raw == ")" || raw.starts_with(".param ") { continue }
+        if raw.starts_with(".reqntid ") {
+            let tail: view str = raw[9..]
+            let parts = split_commas(tail.to_owned())
+            if !parts.is_empty() {
+                let p0: Option<u32> = try std.num.parse_u32(parts[0].trim())
+                if p0 is .Some(n) && n > 0 { wg_size = n }
+            }
+            continue
+        }
+        if raw.starts_with(".reg ") {
+            let semi = strip_trailing_semi(raw)
+            let toks = split_ws(semi)
+            for ti in 2..toks.len() {
+                let rnames = split_commas(toks[ti])
+                for rn in rnames {
+                    let clean = rn.trim()
+                    if clean.starts_with("%") && !reg_ids.contains(clean) {
+                        reg_ids.insert(clean, num_regs)
+                        num_regs += 1
+                    }
+                }
+            }
+            continue
+        }
+        if raw.starts_with(".shared ") {
+            let semi = strip_trailing_semi(raw)
+            if (try semi.find("[")) is .Ok(lb) {
+                if (try semi.find("]")) is .Ok(rb) && rb > lb {
+                    let before: view str = semi[0..lb]
+                    let btoks = split_ws(before.to_owned())
+                    let sname = if !btoks.is_empty() { btoks[btoks.len() - 1].clone() } else { "smem" }
+                    let sz_v: view str = semi[(lb + 1)..rb]
+                    let sz_opt: Option<u64> = try std.num.parse_u64(sz_v.to_owned().trim())
+                    let sz = sz_opt ?? 4
+                    let sid = shared_decls.len().to_u32()
+                    shared_by_name.insert(sname.clone(), sid)
+                    shared_decls.push(EmuSharedDecl { name: sname, base_addr: shared_cursor, size: sz })
+                    shared_cursor += ((sz + 255) / 256) * 256
+                }
+            }
+            continue
+        }
+        if raw.ends_with(":") {
+            let lbl_v: view str = raw[0..(raw.len() - 1)]
+            labels.insert(lbl_v.to_owned().trim(), insns.len().to_u32())
+            continue
+        }
+
+        let stmt = strip_trailing_semi(raw).trim()
+        if stmt.is_empty() { continue }
+        let pred: Option<(u32, bool)> = .None
+        let rest = stmt
+        if rest.starts_with("@") {
+            if (try rest.find(" ")) is .Ok(sp) {
+                let ptok_v: view str = rest[1..sp]
+                let ptok = ptok_v.to_owned()
+                let neg = ptok.starts_with("!")
+                let pname = if neg {
+                    let t: view str = ptok[1..]
+                    t.to_owned()
+                } else {
+                    ptok
+                }
+                let pid = intern_reg(mut reg_ids, mut num_regs, pname)
+                pred = .Some((pid, neg))
+                let rtail: view str = rest[(sp + 1)..]
+                rest = rtail.to_owned().trim()
+            }
+        }
+        let op_name: str = rest.clone()
+        let arg_str: str = ""
+        if (try rest.find(" ")) is .Ok(sp) {
+            let o_v: view str = rest[0..sp]
+            op_name = o_v.to_owned().trim()
+            let a_v: view str = rest[(sp + 1)..]
+            arg_str = a_v.to_owned().trim()
+        }
+        let args = split_ptx_args(arg_str)
+        let vec_regs: Vec<u32> = []
+        for a in args {
+            let cl = a.trim()
+            if cl.starts_with("{") && cl.ends_with("}") && cl.len() >= 2 {
+                let inner: view str = cl[1..(cl.len() - 1)]
+                for vr in split_commas(inner.to_owned()) {
+                    let rn = vr.trim()
+                    if rn.starts_with("%") {
+                        vec_regs.push(intern_reg(mut reg_ids, mut num_regs, rn))
+                    }
+                }
+            } else if cl.starts_with("%") && !cl.starts_with("%tid") && !cl.starts_with("%ctaid") && !cl.starts_with("%ntid") {
+                let _ = intern_reg(mut reg_ids, mut num_regs, cl)
+            }
+        }
+        insns.push(EmuInsn { pred, op: op_name, args, vec_regs })
+    }
+
+    if found_name.is_empty() {
+        return .Err(.ParseError { detail: "no matching `.entry` found in PTX source" })
+    }
+    .Ok(EmuKernel {
+        name: found_name, wg_size, reg_ids, num_regs, shared_decls, shared_by_name, labels, insns
+    })
+}
+
+priv fn intern_reg(mut reg_ids: Map<str, u32>, mut num_regs: u32, name: str) -> u32 {
+    if reg_ids.get_cloned(name) is .Some(id) {
+        return id
+    }
+    let id = num_regs
+    num_regs += 1
+    reg_ids.insert(name.clone(), id)
+    id
+}
+
+/// Execute a PTX 8.5 kernel on the CPU-side 32-lane warp/CTA emulator!
+/// Guard-checks every global/shared access, detects misaligned `v4` loads/stores,
+/// enforces exact 32-lane `shfl.sync.down.b32`, and instantly detects divergent `bar.sync 0` deadlocks!
+pub fn run_ptx_kernel(
+    ptx: str,
+    entry_name: str,
+    grid_ctas: u32,
+    args: Vec<PtxArg>,
+    mut buffers: Vec<EmuBuffer>,
+    max_steps_per_cta: u64
+) -> Result<PtxRunStats, PtxTrap> {
+    let kern = match parse_ptx_kernel(ptx, entry_name) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+
+    // Build param table (`param_<name>_ptr`, `param_<name>_len`, `param_<name>`)
+    let param_vals: Map<str, u64> = Map.new()
+    for a in args {
+        match a {
+            .Buf { name, buf_idx } => {
+                if buf_idx < buffers.len() {
+                    param_vals.insert("param_${name}_ptr", buffers[buf_idx].base_addr)
+                    param_vals.insert("param_${name}_len", buffers[buf_idx].elem_count)
+                }
+            }
+            .ScalarU64 { name, value } => param_vals.insert("param_$name", value)
+            .ScalarF32 { name, value } => param_vals.insert("param_$name", std.f32.to_bits(value).to_u64())
+        }
+    }
+
+    let wg = kern.wg_size
+    let total_steps: u64 = 0
+    let barriers_synced: u64 = 0
+    let shuffles_executed: u64 = 0
+
+    for cta in 0..grid_ctas {
+        // Fresh CTA shared memory + per-thread register files
+        let shared_mem: Vec<Vec<u8>> = []
+        for sd in kern.shared_decls {
+            shared_mem.push(Vec.filled(sd.size, 0u8))
+        }
+        let n = wg.to_u64()
+        let regs: Vec<Vec<u64>> = []
+        for _ in 0..n {
+            regs.push(Vec.filled(kern.num_regs.to_u64() + 1, 0u64))
+        }
+        let pcs: Vec<u32> = Vec.filled(n, 0u32)
+        let exited: Vec<bool> = Vec.filled(n, false)
+        let at_bar: Vec<bool> = Vec.filled(n, false)
+        let at_shfl: Vec<bool> = Vec.filled(n, false)
+        let cta_steps: u64 = 0
+
+        while true {
+            // Advance every runnable thread until exit, barrier, or warp shuffle
+            for t in 0..n {
+                while !exited[t] && !at_bar[t] && !at_shfl[t] {
+                    if pcs[t].to_u64() >= kern.insns.len() {
+                        exited[t] = true
+                        break
+                    }
+                    cta_steps += 1
+                    total_steps += 1
+                    if cta_steps > max_steps_per_cta {
+                        return .Err(.StepBudgetExceeded { cta, steps: cta_steps })
+                    }
+                    let pc = pcs[t]
+                    let ins = kern.insns[pc.to_u64()]
+                    if ins.pred is .Some(pinfo) {
+                        let pv = regs[t][pinfo.0.to_u64()] != 0
+                        let active = if pinfo.1 { !pv } else { pv }
+                        if !active {
+                            pcs[t] = pc + 1
+                            continue
+                        }
+                    }
+                    if ins.op == "trap" {
+                        return .Err(.ExplicitTrap { cta, tid: t.to_u32(), pc })
+                    }
+                    if ins.op == "ret" {
+                        exited[t] = true
+                        break
+                    }
+                    if ins.op == "bar.sync" {
+                        at_bar[t] = true
+                        break
+                    }
+                    if ins.op == "shfl.sync.down.b32" {
+                        at_shfl[t] = true
+                        break
+                    }
+                    match step_ptx_thread(
+                        kern, ins, cta, t.to_u32(), pc, param_vals,
+                        mut regs[t], mut buffers, mut shared_mem
+                    ) {
+                        .Ok(next_pc) => pcs[t] = next_pc
+                        .Err(trap) => return .Err(trap)
+                    }
+                }
+            }
+
+            // 1. Resolve warp-synchronous `shfl.sync.down.b32` per 32-lane warp
+            let resolved_shfl = false
+            let num_warps = (wg + 31) / 32
+            for w in 0..num_warps {
+                let t0 = (w * 32).to_u64()
+                let t1 = if t0 + 32 < n { t0 + 32 } else { n }
+                let shfl_cnt: u32 = 0
+                let shfl_pc: u32 = 0
+                for t in t0..t1 {
+                    if at_shfl[t] {
+                        if shfl_cnt == 0 { shfl_pc = pcs[t] }
+                        shfl_cnt += 1
+                    }
+                }
+                if shfl_cnt > 0 {
+                    let expected_lanes = (t1 - t0).to_u32()
+                    if shfl_cnt != expected_lanes || expected_lanes < 32 {
+                        return .Err(.DivergentWarpShuffle { cta, warp: w, active_count: shfl_cnt, pc: shfl_pc })
+                    }
+                    for t in t0..t1 {
+                        if pcs[t] != shfl_pc {
+                            return .Err(.DivergentWarpShuffle { cta, warp: w, active_count: shfl_cnt, pc: shfl_pc })
+                        }
+                    }
+                    let ins = kern.insns[shfl_pc.to_u64()]
+                    let dst_r = kern.reg_ids.get_cloned(ins.args[0]) ?? 0
+                    let src_vals: Vec<u64> = []
+                    let deltas: Vec<u64> = []
+                    for t in t0..t1 {
+                        src_vals.push(eval_ptx_val(kern, ins.args[1], cta, t.to_u32(), regs[t]))
+                        deltas.push(eval_ptx_val(kern, ins.args[2], cta, t.to_u32(), regs[t]))
+                    }
+                    for lane in 0..32u64 {
+                        let t = t0 + lane
+                        let src_lane = lane + deltas[lane]
+                        let picked = if src_lane < 32 { src_vals[src_lane] } else { src_vals[lane] }
+                        regs[t][dst_r.to_u64()] = picked & 0xFFFF_FFFFu64
+                        pcs[t] = shfl_pc + 1
+                        at_shfl[t] = false
+                    }
+                    shuffles_executed += 1
+                    resolved_shfl = true
+                }
+            }
+            if resolved_shfl { continue }
+
+            // 2. Resolve CTA-wide `bar.sync 0` or catch divergent barrier deadlock IMMEDIATELY!
+            let bar_cnt: u32 = 0
+            let exit_cnt: u32 = 0
+            let bar_pc: u32 = 0
+            for t in 0..n {
+                if at_bar[t] {
+                    if bar_cnt == 0 { bar_pc = pcs[t] }
+                    bar_cnt += 1
+                }
+                if exited[t] { exit_cnt += 1 }
+            }
+            if exit_cnt == wg { break }
+            if bar_cnt == wg {
+                for t in 0..n {
+                    at_bar[t] = false
+                    pcs[t] += 1
+                }
+                barriers_synced += 1
+                continue
+            }
+            return .Err(.DivergentBarrierDeadlock { cta, reached_count: bar_cnt, expected_count: wg, pc: bar_pc })
+        }
+    }
+
+    .Ok(PtxRunStats {
+        kernel: kern.name
+        grid_ctas
+        workgroup_size: wg
+        total_steps
+        barriers_synced
+        shuffles_executed
+    })
+}
+
+priv fn step_ptx_thread(
+    kern: EmuKernel,
+    ins: EmuInsn,
+    cta: u32,
+    tid: u32,
+    pc: u32,
+    param_vals: Map<str, u64>,
+    mut tregs: Vec<u64>,
+    mut buffers: Vec<EmuBuffer>,
+    mut shared_mem: Vec<Vec<u8>>
+) -> Result<u32, PtxTrap> {
+    let op = ins.op
+    let args = ins.args
+
+    if op == "bra" && !args.is_empty() {
+        let tgt = kern.labels.get_cloned(args[0]) ?? (pc + 1)
+        return .Ok(tgt)
+    }
+
+    if op.starts_with("ld.param.") && args.len() >= 2 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let pname = unwrap_brackets(args[1])
+        tregs[dst.to_u64()] = param_vals.get_cloned(pname) ?? 0
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("mov.") && args.len() >= 2 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        tregs[dst.to_u64()] = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("cvt.") && args.len() >= 2 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let sv = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        let res = eval_ptx_cvt(op, sv)
+        tregs[dst.to_u64()] = res
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("setp.") && args.len() >= 3 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let lv = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        let rv = eval_ptx_val(kern, args[2], cta, tid, tregs)
+        tregs[dst.to_u64()] = if eval_ptx_setp(op, lv, rv) { 1 } else { 0 }
+        return .Ok(pc + 1)
+    }
+
+    if (op.starts_with("ld.global.v4.") || op.starts_with("ld.global.cs.v4.")) && args.len() >= 2 && ins.vec_regs.len() == 4 {
+        let addr = eval_ptx_mem_addr(kern, args[1], cta, tid, tregs)
+        if (addr % 16) != 0 {
+            return .Err(.MisalignedV4Trap { cta, tid, pc, addr })
+        }
+        for lane in 0..4u64 {
+            let word = match read_global_bytes(buffers, addr + lane * 4, 4, cta, tid, pc) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            tregs[ins.vec_regs[lane].to_u64()] = word
+        }
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("st.global.v4.") && args.len() >= 2 && ins.vec_regs.len() == 4 {
+        let addr = eval_ptx_mem_addr(kern, args[0], cta, tid, tregs)
+        if (addr % 16) != 0 {
+            return .Err(.MisalignedV4Trap { cta, tid, pc, addr })
+        }
+        for lane in 0..4u64 {
+            let wv = tregs[ins.vec_regs[lane].to_u64()]
+            if write_global_bytes(mut buffers, addr + lane * 4, 4, wv, cta, tid, pc) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("ld.global.") && args.len() >= 2 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let addr = eval_ptx_mem_addr(kern, args[1], cta, tid, tregs)
+        let w = ptx_mem_width(op)
+        let v = match read_global_bytes(buffers, addr, w, cta, tid, pc) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        tregs[dst.to_u64()] = v
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("st.global.") && args.len() >= 2 {
+        let addr = eval_ptx_mem_addr(kern, args[0], cta, tid, tregs)
+        let val = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        let w = ptx_mem_width(op)
+        if write_global_bytes(mut buffers, addr, w, val, cta, tid, pc) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("ld.shared.") && args.len() >= 2 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let addr = eval_ptx_mem_addr(kern, args[1], cta, tid, tregs)
+        let w = ptx_mem_width(op)
+        let v = match read_shared_bytes(kern, shared_mem, addr, w, cta, tid, pc) {
+            .Ok(x) => x
+            .Err(e) => return .Err(e)
+        }
+        tregs[dst.to_u64()] = v
+        return .Ok(pc + 1)
+    }
+
+    if op.starts_with("st.shared.") && args.len() >= 2 {
+        let addr = eval_ptx_mem_addr(kern, args[0], cta, tid, tregs)
+        let val = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        let w = ptx_mem_width(op)
+        if write_shared_bytes(kern, mut shared_mem, addr, w, val, cta, tid, pc) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(pc + 1)
+    }
+
+    // Fast-math unary f32 intrinsics & unary ops
+    if args.len() == 2 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let sv = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        let sf = std.f32.from_bits(sv.to_u32())
+        if op == "rsqrt.approx.f32" {
+            tregs[dst.to_u64()] = std.f32.to_bits(1.0f32 / std.f32.sqrt(sf)).to_u64()
+        } else if op == "ex2.approx.f32" {
+            tregs[dst.to_u64()] = std.f32.to_bits(std.f32.exp2(sf)).to_u64()
+        } else if op == "rcp.approx.f32" {
+            tregs[dst.to_u64()] = std.f32.to_bits(1.0f32 / sf).to_u64()
+        } else if op == "sqrt.rn.f32" || op == "sqrt.approx.f32" {
+            tregs[dst.to_u64()] = std.f32.to_bits(std.f32.sqrt(sf)).to_u64()
+        } else if op == "sin.approx.f32" {
+            tregs[dst.to_u64()] = std.f32.to_bits(std.f32.sin(sf)).to_u64()
+        } else if op == "cos.approx.f32" {
+            tregs[dst.to_u64()] = std.f32.to_bits(std.f32.cos(sf)).to_u64()
+        } else if op == "neg.f32" {
+            tregs[dst.to_u64()] = std.f32.to_bits(0.0f32 - sf).to_u64()
+        } else if op.starts_with("neg.") {
+            tregs[dst.to_u64()] = (0u64).wrapping_sub(sv)
+        } else if op == "not.pred" {
+            tregs[dst.to_u64()] = if sv == 0 { 1 } else { 0 }
+        } else if op.starts_with("not.") {
+            tregs[dst.to_u64()] = ~sv
+        }
+        return .Ok(pc + 1)
+    }
+
+    // 4-operand `mad.lo.u32` and `fma.rn.f32`
+    if args.len() == 4 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let a = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        let b = eval_ptx_val(kern, args[2], cta, tid, tregs)
+        let c = eval_ptx_val(kern, args[3], cta, tid, tregs)
+        if op.starts_with("selp.") {
+            tregs[dst.to_u64()] = if c != 0 { a } else { b }
+        } else if op == "mad.lo.u32" {
+            tregs[dst.to_u64()] = a.wrapping_mul(b).wrapping_add(c) & 0xFFFF_FFFFu64
+        } else if op.starts_with("fma.") {
+            let fa = std.f32.from_bits(a.to_u32())
+            let fb = std.f32.from_bits(b.to_u32())
+            let fc = std.f32.from_bits(c.to_u32())
+            tregs[dst.to_u64()] = std.f32.to_bits(std.f32.fma(fa, fb, fc)).to_u64()
+        }
+        return .Ok(pc + 1)
+    }
+
+    // 3-operand binary arithmetic / bitwise / clamped shifts
+    if args.len() == 3 {
+        let dst = kern.reg_ids.get_cloned(args[0]) ?? 0
+        let lv = eval_ptx_val(kern, args[1], cta, tid, tregs)
+        let rv = eval_ptx_val(kern, args[2], cta, tid, tregs)
+        tregs[dst.to_u64()] = eval_ptx_binop(op, lv, rv)
+        return .Ok(pc + 1)
+    }
+
+    .Ok(pc + 1)
+}
+
+priv fn eval_ptx_binop(op: str, l: u64, r: u64) -> u64 {
+    if op.ends_with(".f32") {
+        let fl = std.f32.from_bits(l.to_u32())
+        let fr = std.f32.from_bits(r.to_u32())
+        let out_f: f32 = if op.starts_with("add.") { fl + fr }
+            else if op.starts_with("sub.") { fl - fr }
+            else if op.starts_with("mul.") { fl * fr }
+            else if op.starts_with("div.") { fl / fr }
+            else { fl }
+        return std.f32.to_bits(out_f).to_u64()
+    }
+    if op == "and.pred" { return if l != 0 && r != 0 { 1 } else { 0 } }
+    if op == "or.pred" { return if l != 0 || r != 0 { 1 } else { 0 } }
+    let is64 = op.ends_with(".u64") || op.ends_with(".s64") || op.ends_with(".b64")
+    let bits: u8 = if is64 { 64 } else { 32 }
+    let mask: u64 = if is64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+    if op.starts_with("mul.wide.u32") {
+        return (l & 0xFFFF_FFFFu64).wrapping_mul(r & 0xFFFF_FFFFu64)
+    }
+    if op.starts_with("add.") { return l.wrapping_add(r) & mask }
+    if op.starts_with("sub.") { return l.wrapping_sub(r) & mask }
+    if op.starts_with("mul.") { return l.wrapping_mul(r) & mask }
+    if op.starts_with("and.") { return (l & r) & mask }
+    if op.starts_with("or.") { return (l | r) & mask }
+    if op.starts_with("xor.") { return (l ^ r) & mask }
+    if op.starts_with("shl.") { return mallow.isa.ptx_shl_clamped(l, r, bits) }
+    if op.starts_with("shr.") { return mallow.isa.ptx_shr_clamped(l, r, bits, op.ends_with(".s32") || op.ends_with(".s64")) }
+    if op.starts_with("div.") || op.starts_with("rem.") || op.starts_with("min.") || op.starts_with("max.") {
+        let kind: mallow.ir.ConstBinOp = if op.starts_with("div.") { .Div }
+            else if op.starts_with("rem.") { .Rem }
+            else if op.starts_with("min.") { .Min } else { .Max }
+        let sign: mallow.ir.Signedness = if op.ends_with(".s32") || op.ends_with(".s64") { .Signed } else { .Unsigned }
+        // Match IR word division, including MIN / -1. Keep the simulator's zero-divisor result.
+        return mallow.ir.fold_integer(kind, l, r, bits.to_u64(), sign, true) ?? 0
+    }
+    0
+}
+
+priv fn eval_ptx_cvt(op: str, sv: u64) -> u64 {
+    if op.contains(".f32.u32") { return std.f32.to_bits((sv & 0xFFFF_FFFFu64).to_u32().to_f32()).to_u64() }
+    if op.contains(".f32.s32") { return std.f32.to_bits((sv & 0xFFFF_FFFFu64).to_i32().to_f32()).to_u64() }
+    if op.contains(".f32.u64") { return std.f32.to_bits(sv.to_f32()).to_u64() }
+    if op.contains(".f32.s64") { return std.f32.to_bits(sv.to_i64().to_f32()).to_u64() }
+    if op.contains(".u32.f32") { return std.f32.from_bits(sv.to_u32()).to_u32().to_u64() }
+    if op.contains(".s32.f32") { return std.f32.from_bits(sv.to_u32()).to_i32().to_u32().to_u64() }
+    if op.ends_with("64.s32") { return mallow.ir.sign_extend_word(sv, 32).to_u64() }
+    if op.ends_with("64.u32") || op.ends_with("32.u64") || op.ends_with("32.s64") { return sv & 0xFFFF_FFFFu64 }
+    if op.contains(".f32.f16") { return std.f32.to_bits(std.f16.from_bits(sv.to_u16()).to_f32()).to_u64() }
+    if op.contains(".f16.f32") { return std.f16.to_bits(std.f32.from_bits(sv.to_u32()).to_f16()).to_u64() }
+    sv
+}
+
+priv fn eval_ptx_setp(op: str, l: u64, r: u64) -> bool {
+    if op.ends_with(".f32") {
+        let fl = std.f32.from_bits(l.to_u32())
+        let fr = std.f32.from_bits(r.to_u32())
+        if op.starts_with("setp.eq.") { return fl == fr }
+        if op.starts_with("setp.neu.") || op.starts_with("setp.ne.") { return fl != fr }
+        if op.starts_with("setp.lt.") { return fl < fr }
+        if op.starts_with("setp.le.") { return fl <= fr }
+        if op.starts_with("setp.gt.") { return fl > fr }
+        if op.starts_with("setp.ge.") { return fl >= fr }
+        return false
+    }
+    let is64 = op.ends_with(".u64") || op.ends_with(".s64")
+    let is_s = op.ends_with(".s32") || op.ends_with(".s64")
+    if is_s {
+        let sl: i64 = if is64 { l.to_i64() } else { l.to_u32().to_i32().to_i64() }
+        let sr: i64 = if is64 { r.to_i64() } else { r.to_u32().to_i32().to_i64() }
+        if op.starts_with("setp.eq.") { return sl == sr }
+        if op.starts_with("setp.ne.") { return sl != sr }
+        if op.starts_with("setp.lt.") { return sl < sr }
+        if op.starts_with("setp.le.") { return sl <= sr }
+        if op.starts_with("setp.gt.") { return sl > sr }
+        if op.starts_with("setp.ge.") { return sl >= sr }
+        return false
+    }
+    let ul: u64 = if is64 { l } else { l & 0xFFFF_FFFFu64 }
+    let ur: u64 = if is64 { r } else { r & 0xFFFF_FFFFu64 }
+    if op.starts_with("setp.eq.") { return ul == ur }
+    if op.starts_with("setp.ne.") { return ul != ur }
+    if op.starts_with("setp.lt.") { return ul < ur }
+    if op.starts_with("setp.le.") { return ul <= ur }
+    if op.starts_with("setp.gt.") { return ul > ur }
+    if op.starts_with("setp.ge.") { return ul >= ur }
+    false
+}
+
+priv fn eval_ptx_val(kern: EmuKernel, raw: str, cta: u32, tid: u32, tregs: Vec<u64>) -> u64 {
+    let s = raw.trim()
+    if s == "%tid.x" { return tid.to_u64() }
+    if s == "%ctaid.x" { return cta.to_u64() }
+    if s == "%ntid.x" { return kern.wg_size.to_u64() }
+    if s == "%tid.y" || s == "%tid.z" || s == "%ctaid.y" || s == "%ctaid.z" { return 0 }
+    if s == "%ntid.y" || s == "%ntid.z" { return 1 }
+    if kern.reg_ids.get_cloned(s) is .Some(rid) {
+        return tregs[rid.to_u64()]
+    }
+    if kern.shared_by_name.get_cloned(s) is .Some(sid) {
+        return kern.shared_decls[sid.to_u64()].base_addr
+    }
+    if s.starts_with("0f") || s.starts_with("0F") {
+        let hex_v: view str = s[2..]
+        return parse_hex_u64(hex_v.to_owned())
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let hex_v: view str = s[2..]
+        return parse_hex_u64(hex_v.to_owned())
+    }
+    let pi: Option<i64> = try std.num.parse_i64(s)
+    if pi is .Some(iv) { return iv.to_u64() }
+    let pu: Option<u64> = try std.num.parse_u64(s)
+    pu ?? 0
+}
+
+priv fn eval_ptx_mem_addr(kern: EmuKernel, raw: str, cta: u32, tid: u32, tregs: Vec<u64>) -> u64 {
+    let inner = unwrap_brackets(raw)
+    if (try inner.find("+")) is .Ok(pos) {
+        let lv: view str = inner[0..pos]
+        let ls = lv.to_owned()
+        let rv: view str = inner[(pos + 1)..]
+        let rs = rv.to_owned()
+        return eval_ptx_val(kern, ls, cta, tid, tregs)
+            .wrapping_add(eval_ptx_val(kern, rs, cta, tid, tregs))
+    }
+    eval_ptx_val(kern, inner, cta, tid, tregs)
+}
+
+priv fn ptx_mem_width(op: str) -> u32 {
+    if op.ends_with(".u8") || op.ends_with(".s8") || op.ends_with(".b8") { 1 }
+    else if op.ends_with(".u16") || op.ends_with(".s16") || op.ends_with(".b16") || op.ends_with(".f16") { 2 }
+    else if op.ends_with(".u64") || op.ends_with(".s64") || op.ends_with(".b64") { 8 }
+    else { 4 }
+}
+
+priv fn read_global_bytes(buffers: Vec<EmuBuffer>, addr: u64, width: u32, cta: u32, tid: u32, pc: u32) -> Result<u64, PtxTrap> {
+    let w64 = width.to_u64()
+    for b in buffers {
+        if addr >= b.base_addr && addr - b.base_addr + w64 <= b.bytes.len() {
+            let off = addr - b.base_addr
+            let acc: u64 = 0
+            for k in 0..w64 {
+                acc |= b.bytes[off + k].to_u64() << (k * 8)
+            }
+            return .Ok(acc)
+        }
+    }
+    .Err(.OutOfBoundsTrap { cta, tid, pc, addr, width })
+}
+
+priv fn write_global_bytes(mut buffers: Vec<EmuBuffer>, addr: u64, width: u32, val: u64, cta: u32, tid: u32, pc: u32) -> Result<(), PtxTrap> {
+    let w64 = width.to_u64()
+    for bi in 0..buffers.len() {
+        let base = buffers[bi].base_addr
+        let blen = buffers[bi].bytes.len()
+        if addr >= base && addr - base + w64 <= blen {
+            if !buffers[bi].writable {
+                return .Err(.ReadOnlyWriteTrap { cta, tid, pc, addr })
+            }
+            let off = addr - base
+            for k in 0..w64 {
+                buffers[bi].bytes[off + k] = ((val >> (k * 8)) & 0xFFu64).to_u8()
+            }
+            return .Ok(())
+        }
+    }
+    .Err(.OutOfBoundsTrap { cta, tid, pc, addr, width })
+}
+
+priv fn read_shared_bytes(kern: EmuKernel, smem: Vec<Vec<u8>>, addr: u64, width: u32, cta: u32, tid: u32, pc: u32) -> Result<u64, PtxTrap> {
+    let w64 = width.to_u64()
+    for si in 0..kern.shared_decls.len() {
+        let base = kern.shared_decls[si].base_addr
+        let slen = smem[si].len()
+        if addr >= base && addr - base + w64 <= slen {
+            let off = addr - base
+            let acc: u64 = 0
+            for k in 0..w64 {
+                acc |= smem[si][off + k].to_u64() << (k * 8)
+            }
+            return .Ok(acc)
+        }
+    }
+    .Err(.OutOfBoundsTrap { cta, tid, pc, addr, width })
+}
+
+priv fn write_shared_bytes(kern: EmuKernel, mut smem: Vec<Vec<u8>>, addr: u64, width: u32, val: u64, cta: u32, tid: u32, pc: u32) -> Result<(), PtxTrap> {
+    let w64 = width.to_u64()
+    for si in 0..kern.shared_decls.len() {
+        let base = kern.shared_decls[si].base_addr
+        let slen = smem[si].len()
+        if addr >= base && addr - base + w64 <= slen {
+            let off = addr - base
+            for k in 0..w64 {
+                smem[si][off + k] = ((val >> (k * 8)) & 0xFFu64).to_u8()
+            }
+            return .Ok(())
+        }
+    }
+    .Err(.OutOfBoundsTrap { cta, tid, pc, addr, width })
+}
+
+/// High-level CLI driver (`mallow sim-gpu <file.mlw>`): verifies, emits PTX 8.5, and simulates
+/// every `gpu proc` on deterministic inputs (including 0-length & non-multiple-of-4 tail sizes!).
+pub fn sim_gpu_module(ir: mallow.ir.IrModule) -> Result<str, str> {
+    let ptx = mallow.emit.emit_ptx(ir)
+    let out: str = ""
+    let ran_any = false
+    for pr in ir.procs {
+        if !(pr.kind is .Gpu) { continue }
+        ran_any = true
+        let sizes: Vec<u64> = [0, 13, 64]
+        for sz in sizes {
+            let bufs: Vec<EmuBuffer> = []
+            let pargs: Vec<PtxArg> = []
+            let slot: u64 = 0
+            for p in pr.abi_params {
+                if p.ty is .Buffer { is_mut, .. } | .Vram { is_mut, .. } {
+                    let vals: Vec<f32> = []
+                    for k in 0..sz {
+                        vals.push(if is_mut { 0.0f32 } else { ((k % 7).to_f32() - 3.0f32) * 0.5f32 + 1.0f32 })
+                    }
+                    let bidx = bufs.len()
+                    bufs.push(emu_buf_from_f32(p.name, vals, slot, is_mut))
+                    pargs.push(.Buf { name: p.name.clone(), buf_idx: bidx })
+                    slot += 1
+                } else if p.ty is .Prim(.F32) {
+                    pargs.push(.ScalarF32 { name: p.name.clone(), value: 0.00001f32 })
+                } else {
+                    pargs.push(.ScalarU64 { name: p.name.clone(), value: sz })
+                }
+            }
+            match run_ptx_kernel(ptx, pr.name, 1, pargs, mut bufs, 500_000) {
+                .Ok(st) => {
+                    let sample_s: str = ""
+                    for b in bufs {
+                        if b.writable {
+                            let outs = emu_buf_to_f32(b)
+                            if !outs.is_empty() {
+                                sample_s = ", ${b.name}[0]=${outs[0]}"
+                            }
+                            break
+                        }
+                    }
+                    out.push("ok: sim-gpu ${st.kernel} (n=$sz, wg=${st.workgroup_size}, steps=${st.total_steps}, barriers=${st.barriers_synced}, shuffles=${st.shuffles_executed}$sample_s)\n")
+                }
+                .Err(tr) => {
+                    return .Err("sim-gpu trap in '${pr.name}' (n=$sz): $tr")
+                }
+            }
+        }
+    }
+    if !ran_any {
+        return .Err("no `gpu proc` found in module")
+    }
+    .Ok(out)
+}
+
+// =========================================================================
+// String Parsing Helpers
+// =========================================================================
+
+priv fn strip_ptx_comment(line: str) -> str {
+    if (try line.find("//")) is .Ok(pos) {
+        let p: view str = line[0..pos]
+        p.to_owned()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn strip_trailing_semi(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(";") && t.len() >= 1 {
+        let p: view str = t[0..(t.len() - 1)]
+        p.to_owned()
+    } else {
+        t
+    }
+}
+
+priv fn unwrap_brackets(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+        let p: view str = t[1..(t.len() - 1)]
+        p.to_owned().trim()
+    } else {
+        t
+    }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            if !cur.is_empty() { out.push(cur); cur = "" }
+        } else if b < 128 {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+priv fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        if b == 44 {
+            out.push(cur.trim())
+            cur = ""
+        } else if b < 128 {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.trim().is_empty() { out.push(cur.trim()) }
+    out
+}
+
+priv fn split_ptx_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    let depth: u32 = 0
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        if b == 123 || b == 91 { depth += 1; cur.push_byte(b) }
+        else if b == 125 || b == 93 { if depth > 0 { depth -= 1 }; cur.push_byte(b) }
+        else if b == 44 && depth == 0 {
+            out.push(cur.trim())
+            cur = ""
+        } else if b < 128 {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.trim().is_empty() { out.push(cur.trim()) }
+    out
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let acc: u64 = 0
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else { continue }
+        acc = (acc << 4) | d
+    }
+    acc
+}

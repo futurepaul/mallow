@@ -1,0 +1,683 @@
+import MallowCert.Wire
+
+/-! Canonical relocatable x86-64 objects. Check the file before linking.
+    The correspondence is to the existing Mach projection and its safety
+    semantics. Linker relocation, CPU execution and the loader remain trusted. -/
+
+namespace MallowCert
+namespace X86
+
+open Mach
+
+def le (b : ByteArray) (n : Nat) (v : UInt64) : ByteArray := Id.run do
+  let mut out := b
+  for i in [:n] do out := out.push (v >>> (8*i).toUInt64).toUInt8
+  return out
+
+private def gpr : Reg → UInt8
+  | .rax => 0 | .rcx => 1 | .rdx => 2 | .rbx => 3
+  | .rsp => 4 | .rbp => 5 | .rsi => 6 | .rdi => 7
+  | .r8 => 8 | .r9 => 9 | .r10 => 10 | .r11 => 11
+  | .r12 => 12 | .r13 => 13 | .r14 => 14 | .r15 => 15
+
+private def vr := VecOperand.number
+
+private def cc : Cond → UInt8
+  | .ltU => 2 | .geU => 3 | .eq => 4 | .ne => 5 | .leU => 6 | .gtU => 7
+  | .sign => 8 | .notSign => 9 | .ltS => 12 | .geS => 13 | .leS => 14 | .gtS => 15
+
+inductive Target where
+  | global (rid : Nat)
+  | callee (id : Nat)
+
+structure Fixup where
+  offset : Nat
+  target : Target
+  addend : Int
+
+structure Encoding where
+  bytes : ByteArray
+  fixup : Option Fixup := none
+  branch : Option Nat := none
+
+private def literal (xs : Array UInt8) : Encoding := { bytes := ⟨xs⟩ }
+
+private def imm (e : Encoding) (w : Width) (n : Int64) : Encoding :=
+  { e with bytes := le e.bytes (min 4 w.bytes) n.toUInt64 }
+
+private inductive RM where
+  | reg (r : UInt8)
+  | mem (a : Address)
+
+private def rm (r : Reg) := RM.reg (gpr r)
+private def stack (d : Int64) (i : Option Reg := none) (s : UInt8 := 1) : RM :=
+  .mem ⟨some .rsp, i, s, d, none⟩
+
+private def rxb (r : UInt8) (m : RM) : UInt8 :=
+  let hi := (r >>> 3) <<< 2
+  match m with
+  | .reg v => hi ||| (v >>> 3)
+  | .mem a => hi ||| (((a.index.map gpr).getD 0 >>> 3) <<< 1) ||| ((a.base.map gpr).getD 0 >>> 3)
+
+private def modrm (b : ByteArray) (r : UInt8) (m : RM) (tupleBytes : Int64 := 1) : Encoding := Id.run do
+  let field := (r &&& 7) <<< 3
+  match m with
+  | .reg v => return { bytes := b.push (0xc0 ||| field ||| (v &&& 7)) }
+  | .mem a =>
+    if let some id := a.globalRid then
+      let start := b.push (field ||| 5)
+      return ⟨le start 4 0, some ⟨start.size, .global id.toNat, a.disp.toInt⟩, none⟩
+    let ss : UInt8 := if a.scale == 1 then 0 else if a.scale == 2 then 1 else if a.scale == 4 then 2 else 3
+    let index := (a.index.map gpr).getD 4 &&& 7
+    let base := (a.base.map gpr).getD 5 &&& 7
+    let sib := base == 4 || a.index.isSome || a.base.isNone
+    let scaled := a.disp / tupleBytes
+    let mode : UInt8 := if a.base.isNone || (a.disp == 0 && base != 5) then 0
+      else if a.disp % tupleBytes == 0 && scaled >= -128 && scaled <= 127 then 1 else 2
+    let mut out := b.push ((mode <<< 6) ||| field ||| (if sib then 4 else base))
+    if sib then out := out.push ((ss <<< 6) ||| (index <<< 3) ||| base)
+    if mode == 1 then out := out.push scaled.toUInt64.toUInt8
+    if mode == 2 || a.base.isNone then out := le out 4 a.disp.toUInt64
+    return { bytes := out }
+
+private def rex (w : Width) (bits : UInt8) (force := false) (pre : ByteArray := .empty) : ByteArray :=
+  let b := if w == .w16 then pre.push 0x66 else pre
+  if force || bits != 0 || w == .w64 then b.push ((if w == .w64 then 0x48 else 0x40) ||| bits) else b
+
+private def legacy (w : Width) (op : UInt32) (r : UInt8) (m : RM)
+    (byteRM := false) (byteReg := false) (pre : ByteArray := .empty) : Encoding :=
+  let force := (byteReg && r >= 4) || (byteRM && match m with
+    | .reg v => v >= 4
+    | .mem _a => false)
+  let b := rex w (rxb r m) force pre
+  let b := if op > 0xffff then b.push (op >>> 16).toUInt8 else b
+  let b := if op > 0xff then b.push (op >>> 8).toUInt8 else b
+  modrm (b.push op.toUInt8) r m
+
+private def pair (w : Width) (op : UInt32) (r : UInt8) (m : RM) (group := false) : Encoding :=
+  let byte := w == .w8
+  legacy w (if byte then op else op+1) r m byte (byte && !group)
+
+private def extend (signed : Bool) (w src : Width) (d : Reg) (m : RM) : Encoding :=
+  let op := if src == .w32 then 0x63 else if signed then 0x0fbe else 0x0fb6
+  legacy w (op + if src == .w16 then 1 else 0) (gpr d) m (src == .w8)
+
+private def scalar (op : ScalarOp) (w : Width) (d : Reg) (m : RM) : Encoding :=
+  let (pre, code) : Array UInt8 × UInt32 := match op with
+    | .crc32 => (#[0xf2], if w == .w8 then 0x0f38f0 else 0x0f38f1)
+    | .popcnt => (#[0xf3], 0x0fb8)
+    | .tzcnt => (#[0xf3], 0x0fbc) | .bsf => (#[], 0x0fbc)
+    | .lzcnt => (#[0xf3], 0x0fbd) | .bsr => (#[], 0x0fbd)
+  legacy w code (gpr d) m (w == .w8) false ⟨pre⟩
+
+private def digit : AluOp → UInt8
+  | .add => 0 | .or => 1 | .and | .shl => 4 | .sub | .shr => 5 | .xor => 6 | .sar => 7
+
+private def vex (op : UInt16) (pp : UInt8) (w long : Bool) (r v : UInt8) (m : RM) : Encoding :=
+  let map := ((7 ^^^ rxb r m) <<< 5) ||| (op >>> 8).toUInt8
+  let flags := (if w then 128 else 0 : UInt8) ||| (if long then 4 else 0 : UInt8) ||| ((15 ^^^ v) <<< 3) ||| pp
+  modrm ⟨#[0xc4, map, flags, op.toUInt8]⟩ r m
+
+/-- EVEX.512. X extends register r/m to five bits or selects the high
+    SIB index bank. Full tuples use 64, broadcasts use the scalar size. -/
+private def evex (op : UInt16) (pp : UInt8) (w : Bool) (r v : UInt8) (m : RM)
+    (tupleBytes : Int64 := 64) (mask : UInt8 := 0) (zeroing := false) : Encoding :=
+  let extensions : UInt8 := (rxb (r &&& 15) m <<< 5) ||| (r &&& 16)
+  let p0 : UInt8 := (extensions ^^^ (0xf0 : UInt8)) ||| (op >>> 8).toUInt8
+  let p1 : UInt8 := (if w then 0x84 else 4 : UInt8) ||| (((v ^^^ 15) &&& 15) <<< 3) ||| pp
+  let p2 : UInt8 := (((v ^^^ 16) &&& 16) >>> 1) ||| 0x40 ||| mask ||| (if zeroing then 0x80 else 0)
+  modrm ⟨#[0x62, p0, p1, p2, op.toUInt8]⟩ r m tupleBytes
+
+private def vector (op : UInt16) (pp : UInt8) (d : VecOperand) (v : UInt8) (m : RM)
+    (w := false) (tupleBytes : Int64 := 64) : Encoding :=
+  if d.w == .w512 then evex op pp w (vr d) v m tupleBytes
+  else vex op pp false (d.w == .w256) (vr d) v m
+
+private def bmi (w : Width) (pp : UInt8) (d s c : Reg) : Encoding :=
+  vex 0x2f7 pp (w == .w64) false (gpr d) (gpr c) (rm s)
+
+private def transfer (avx store q : Bool) (v : VecOperand) (m : RM) : Encoding :=
+  if avx then vex (if store then 0x17e else 0x16e) 1 q false (vr v) 0 m
+  else legacy (if q then .w64 else .w32) (if store then 0x0f7e else 0x0f6e) (vr v) m false false ⟨#[0x66]⟩
+
+private def vecLoad (op : VecLoadOp) (d : VecOperand) (m : RM) : Encoding :=
+  let tupleBytes := if op == .vpbroadcastb then 1 else if op == .vbroadcastss || op == .vpbroadcastd then 4 else 64
+  let load := fun code pp => vector code pp d 0 m (op == .vmovdqa64 || op == .vmovdqu64) tupleBytes
+  match op with
+  | .vmovss => load 0x110 2 | .vmovups => load 0x110 0
+  | .vmovaps => load 0x128 0 | .vbroadcastss => load 0x218 1
+  | .vmovdqa | .vmovdqa32 | .vmovdqa64 => load 0x16f 1
+  | .vmovdqu | .vmovdqu32 | .vmovdqu64 => load 0x16f 2
+  | .vmovdqu8 => load 0x16f 3
+  | .vpmovzxbd => load 0x231 1 | .vpmovzxbw => load 0x230 1
+  | .vpbroadcastb => load 0x278 1 | .vpbroadcastw => load 0x279 1
+  | .vpbroadcastd => load 0x258 1 | .vpbroadcastq => load 0x259 1
+  | .vmovd | .vmovq | .movd | .movq =>
+    transfer (op == .vmovd || op == .vmovq) false (op == .vmovq || op == .movq) d m
+
+private def rrr : VecRRROp → UInt16
+  | .vaddss | .vaddps => 0x158 | .vsubss | .vsubps => 0x15c
+  | .vmulss | .vmulps => 0x159 | .vminss | .vminps => 0x15d
+  | .vmaxss | .vmaxps => 0x15f | .vfmadd231ps => 0x2b8
+  | .vpand | .vpandd => 0x1db | .vpandn => 0x1df | .vpor | .vpord => 0x1eb | .vpxor | .vpxord => 0x1ef
+  | .vpcmpeqb => 0x174 | .vpcmpeqw => 0x175 | .vpcmpeqd => 0x176 | .vpcmpeqq => 0x229
+  | .vpaddb => 0x1fc | .vpaddw => 0x1fd | .vpaddd => 0x1fe | .vpaddq => 0x1d4
+  | .vpsubb => 0x1f8 | .vpsubw => 0x1f9 | .vpsubd => 0x1fa | .vpsubq => 0x1fb
+  | .vpmulld => 0x240 | .vpmaddubsw => 0x204 | .vpmaddwd => 0x1f5 | .vpsadbw => 0x1f6
+  | .vpshufb => 0x200 | .vpunpcklbw => 0x160 | .vpunpckhbw => 0x168
+  | .vpslld => 0x1f2 | .vpsrld => 0x1d2 | .vpsrad => 0x1e2
+  | .vpminub => 0x1da | .vpmaxub => 0x1de | .vpminsd => 0x239 | .vpmaxsd => 0x23d
+  | .vpminsw => 0x1ea | .vpmaxsw => 0x1ee | .vpcmpgtw => 0x165
+
+private def rrrPrefix : VecRRROp → UInt8
+  | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss => 2
+  | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps => 0
+  | _ => 1 -- 66, including FMA3
+
+private def pureVec : VecPureOp → Encoding
+  | .vzeroupper => literal #[0xc5,0xf8,0x77]
+  | .rr op d s =>
+    let code := match op with
+      | .vmovaps => 0x128 | .vmovups => 0x110 | .vbroadcastss => 0x218
+      | .vmovdqa | .vmovdqu | .vmovdqu8 | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 => 0x16f | .vmovq => 0x17e
+      | .vpbroadcastb => 0x278 | .vpbroadcastw => 0x279
+      | .vpbroadcastd => 0x258 | .vpbroadcastq => 0x259
+      | .vpmovzxbd => 0x231 | .vpmovzxbw => 0x230 | .vptest => 0x217 | .vpabsw => 0x21d
+    let pp := if op == .vmovaps || op == .vmovups then 0 else if op == .vmovdqu8 then 3
+      else if op == .vmovdqu || op == .vmovdqu32 || op == .vmovdqu64 || op == .vmovq then 2 else 1
+    vector code pp d 0 (.reg (vr s)) (op == .vmovdqa64 || op == .vmovdqu64)
+  | .rrr op d l r => vector (rrr op) (rrrPrefix op) d (vr l) (.reg (vr r))
+  | .rri op d s n =>
+    let long := s.w == .w256
+    let shift := fun code digit => vex code 1 false long digit (vr d) (.reg (vr s))
+    let e := match op with
+      | .vextracti64x4 => evex 0x33b 1 true (vr s) 0 (.reg (vr d))
+      | .vextracti128 => vex 0x339 1 false true (vr s) 0 (.reg (vr d))
+      | .vpshufd => vex 0x170 1 false long (vr d) 0 (.reg (vr s))
+      | .vpslld => shift 0x172 6 | .vpsrld => shift 0x172 2 | .vpsrad => shift 0x172 4
+      | .vpsllw => shift 0x171 6 | .vpsrlw => shift 0x171 2 | .vpsraw => shift 0x171 4
+    { e with bytes := e.bytes.push n }
+
+/-- The first pass emits fixed-length local branches. Only their last
+    four bytes are patched. The caller supplies the certified SP delta. -/
+def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
+  match ins with
+  | .nop => return literal #[0x90]
+  | .trap => return literal #[0x0f,0x0b]
+  | .ret => return literal #[0xc3]
+  | .fence op => return literal #[0x0f,0xae, match op with
+      | .lfence => 0xe8 | .sfence => 0xf8 | .mfence => 0xf0]
+  | .movReg w d s => return pair w 0x88 (gpr s) (rm d)
+  | .movImm w d n =>
+    if w == .w64 && dispOK n then return imm (pair w 0xc6 0 (rm d) true) w n
+    let r := gpr d
+    let b := rex w (r >>> 3) (w == .w8 && r >= 4)
+    let op : UInt8 := if w == .w8 then 0xb0 else 0xb8
+    return { bytes := le (b.push (op ||| (r &&& 7))) w.bytes n.toUInt64 }
+  | .movzxReg w v d s => return extend false w v d (rm s)
+  | .movsxReg w v d s => return extend true w v d (rm s)
+  | .cmovReg c w d s => return legacy w (0x0f40 ||| (cc c).toUInt32) (gpr d) (rm s)
+  | .xchg w l r => return pair w 0x86 (gpr r) (rm l)
+  | .movzxMem w d m => return extend false w m.width d (.mem m.addr)
+  | .movsxMem w d m => return extend true w m.width d (.mem m.addr)
+  | .loadMem w d m => return pair w 0x8a (gpr d) (.mem m.addr)
+  | .storeReg w m s => return pair w 0x88 (gpr s) (.mem m.addr)
+  | .storeImm w m n => return imm (pair w 0xc6 0 (.mem m.addr) true) w n
+  | .lea w d m => return legacy w 0x8d (gpr d) (.mem m.addr)
+  | .aluReg op w d s =>
+    if isShift op then return pair w 0xd2 (digit op) (rm d) true
+    return pair w ((digit op).toUInt32 <<< 3) (gpr s) (rm d)
+  | .aluImm op w d n =>
+    if !isShift op then return imm (pair w 0x80 (digit op) (rm d) true) w n
+    if n == 1 then return pair w 0xd0 (digit op) (rm d) true
+    return imm (pair w 0xc0 (digit op) (rm d) true) .w8 n
+  | .aluMem op d m => return pair m.width (((digit op).toUInt32 <<< 3) ||| 2) (gpr d) (.mem m.addr)
+  | .incDec inc w d => return pair w 0xfe (if inc then 0 else 1) (rm d) true
+  | .unaryNot d => return pair .w64 0xf6 2 (rm d) true
+  | .neg w d => return pair w 0xf6 3 (rm d) true
+  | .bswap w d => return { bytes := ((rex w (gpr d >>> 3)).push 0x0f).push (0xc8 ||| (gpr d &&& 7)) }
+  | .scalarReg op w d s => return scalar op w d (rm s)
+  | .scalarMem op d m => return scalar op m.width d (.mem m.addr)
+  | .rotateCL right w d => return pair w 0xd2 (if right then 1 else 0) (rm d) true
+  | .bzhi w d s c => return vex 0x2f5 0 (w == .w64) false (gpr d) (gpr c) (rm s)
+  | .kmovFromGpr w k r =>
+    if w != .w64 && gpr r < 8 then
+      return modrm ⟨#[0xc5, if w == .w16 then 0xf8 else 0xfb, 0x92]⟩ k.index.val.toUInt8 (rm r)
+    return vex 0x192 (if w == .w16 then 0 else 3) (w == .w64) false k.index.val.toUInt8 0 (rm r)
+  | .vecLoadMasked op v k z m =>
+    return evex (if op == .vmovups then 0x110 else 0x16f)
+      (if op == .vmovups then 0 else if op == .vmovdqu8 then 3 else 2)
+      (op == .vmovdqu64) (vr v) 0 (.mem m.addr) 64 k.index.val.toUInt8 z
+  | .vecStoreMasked op v k m =>
+    return evex (if op == .vmovups then 0x111 else 0x17f)
+      (if op == .vmovups then 0 else if op == .vmovdqu8 then 3 else 2)
+      (op == .vmovdqu64) (vr v) 0 (.mem m.addr) 64 k.index.val.toUInt8
+  | .shlx w d s c => return bmi w 1 d s c
+  | .shrx w d s c => return bmi w 3 d s c
+  | .sarx w d s c => return bmi w 2 d s c
+  | .imulReg w d s => return legacy w 0x0faf (gpr d) (rm s)
+  | .imulImm w d s n => return imm (legacy w 0x69 (gpr d) (rm s)) w n
+  | .cqo w => return { bytes := (rex w 0).push 0x99 }
+  | .divU w r => return pair w 0xf6 6 (rm r) true
+  | .divS w r => return pair w 0xf6 7 (rm r) true
+  | .mul w r => return pair w 0xf6 4 (rm r) true
+  | .cmpReg w l r => return pair w 0x38 (gpr r) (rm l)
+  | .cmpImm w r n => return imm (pair w 0x80 7 (rm r) true) w n
+  | .cmpMem r m rev => return pair m.width (if rev then 0x38 else 0x3a) (gpr r) (.mem m.addr)
+  | .testReg w l r => return pair w 0x84 (gpr r) (rm l)
+  | .jmp t => return ⟨⟨#[0xe9,0,0,0,0]⟩, none, some t.toNat⟩
+  | .jcc c t => return ⟨⟨#[0x0f,0x80 ||| cc c,0,0,0,0]⟩, none, some t.toNat⟩
+  | .stackStore r d push =>
+    if push then return { bytes := (rex .w32 (gpr r >>> 3)).push (0x50 ||| (gpr r &&& 7)) }
+    return pair .w64 0x88 (gpr r) (stack d)
+  | .stackLoad r d pop =>
+    if pop then return { bytes := (rex .w32 (gpr r >>> 3)).push (0x58 ||| (gpr r &&& 7)) }
+    return pair .w64 0x8a (gpr r) (stack d)
+  | .stackArrLoad w d b i s =>
+    if w.wide then return pair w 0x8a (gpr d) (stack b (some i) s)
+    return extend false .w64 w d (stack b (some i) s)
+  | .stackArrStore w b i s r => return pair w 0x88 (gpr r) (stack b (some i) s)
+  | .callerStackLoad w d off =>
+    let disp := (8 + off.toNat : Int) - sp
+    guard (0 ≤ disp && disp ≤ 2147483647)
+    return pair w 0x8a (gpr d) (stack disp.toInt64)
+  | .adjRsp n => return imm (pair .w64 0x80 (if n < 0 then 5 else 0) (rm .rsp) true) .w64 n.abs
+  | .callSafe id _ _ tail =>
+    return ⟨⟨#[if tail then 0xe9 else 0xe8,0,0,0,0]⟩, some ⟨1, .callee id.toNat, 0⟩, none⟩
+  | .ioSubmit _reg | .ioReclaim _reg => return literal #[]
+  | .vecAluMem op d l m =>
+    return vector (rrr op.rrr) (rrrPrefix op.rrr) d (vr l) (.mem m.addr)
+  | .vecLoad op _ d m => return vecLoad op d (.mem m.addr)
+  | .vecStore op _ s m =>
+    match op with
+    | .vmovss | .vmovups | .vmovaps =>
+      return vector (if op == .vmovaps then 0x129 else 0x111) (if op == .vmovss then 2 else 0)
+        s 0 (.mem m.addr)
+    | .vmovdqa | .vmovdqu | .vmovdqu8 | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 =>
+      let pp := if op == .vmovdqu8 then 3 else if op == .vmovdqu || op == .vmovdqu32 || op == .vmovdqu64 then 2 else 1
+      return vector 0x17f pp s 0 (.mem m.addr) (op == .vmovdqa64 || op == .vmovdqu64)
+    | .vmovd | .vmovq | .movd | .movq =>
+      return transfer (op == .vmovd || op == .vmovq) true (op == .vmovq || op == .movq) s (.mem m.addr)
+  | .gprToVec op d s w => return transfer (op == .vmovd || op == .vmovq) false (w == .w64) d (rm s)
+  | .vecToGpr op d s w _out =>
+    match op with
+    | .vmovd | .vmovq | .movd | .movq =>
+      return transfer (op == .vmovd || op == .vmovq) true (w == .w64) s (rm d)
+    | .vpmovmskb => return vex 0x1d7 1 false (s.w == .w256) (gpr d) 0 (.reg (vr s))
+    | .vmovmskpd | .vmovmskps =>
+      return vex 0x150 (if op == .vmovmskpd then 1 else 0) false (s.w == .w256) (gpr d) 0 (.reg (vr s))
+  | .vecPure op => return pureVec op
+  | .vecPtestMem l m => return vex 0x217 1 false (l.w == .w256) (vr l) 0 (.mem m.addr)
+
+structure Layout where
+  bytes : ByteArray
+  offsets : Array Nat
+  fixups : Array Fixup
+
+def encodeProc (p : WireMachProc) : Option Layout := do
+  let mut bytes := ByteArray.empty
+  let mut offsets := #[0]
+  let mut branches := #[]
+  let mut fixups := #[]
+  for pc in [:p.insns.size] do
+    let ins ← p.insns[pc]?
+    let inv ← p.cert.invs[pc]?
+    let e ← encodeMachInsnBytes inv.spDelta ins
+    let start := bytes.size
+    guard (e.bytes.size ≤ 15 && start + e.bytes.size ≤ 2147483647)
+    bytes := bytes ++ e.bytes
+    offsets := offsets.push bytes.size
+    if let some t := e.branch then branches := branches.push (bytes.size, t)
+    if let some f := e.fixup then
+      -- ELF P is the displacement field. RIP includes trailing immediates.
+      guard (f.offset + 4 ≤ e.bytes.size)
+      fixups := fixups.push { f with
+        offset := start + f.offset
+        addend := f.addend - (e.bytes.size - f.offset : Nat) }
+  for (stop, target) in branches do
+    let dest ← offsets[target]?
+    guard (dest < bytes.size && stop ≥ 4 && stop ≤ bytes.size)
+    let delta := ((dest : Int) - stop).toInt64.toUInt64
+    for j in [:4] do
+      let i := stop - 4 + j
+      if h : i < bytes.size then bytes := bytes.set i (delta >>> (8*j).toUInt64).toUInt8
+      else failure
+  return ⟨bytes, offsets, fixups⟩
+
+end X86
+
+namespace Elf
+open X86
+
+def limit : Nat := 32 * 1024 * 1024
+
+private def align (pos a : Nat) := (pos + a - 1) / a * a
+
+private def zeros (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩
+
+-- Every byte of the ELF header and the null section is fixed, including
+-- e_shoff=64, e_shentsize=64, e_shnum=9 and e_shstrndx=7.
+def header : ByteArray :=
+  ByteArray.mk #[127,69,76,70,2,1,1] ++ zeros 9 ++
+  ByteArray.mk #[1,0,62,0,1,0,0,0] ++ zeros 16 ++ le .empty 8 64 ++ zeros 4 ++
+  ByteArray.mk #[64,0,0,0,0,0,64,0,9,0,7,0] ++ zeros 64
+
+def sectionNames : ByteArray :=
+  "\x00.text\x00.rodata\x00.bss\x00.rela.text\x00.symtab\x00.strtab\x00.shstrtab\x00.note.GNU-stack\x00".toUTF8
+
+structure Section where
+  name : Nat
+  kind : Nat
+  flags : Nat
+  offset : Nat
+  size : Nat
+  link : Nat
+  info : Nat
+  alignment : Nat
+  stride : Nat
+  deriving BEq, ReflBEq, LawfulBEq
+
+private def readSection : WireDecode Section := do
+  let name ← WireReader.u32
+  let kind ← WireReader.u32
+  let flags ← WireReader.u64
+  guard ((← WireReader.u64) == 0)
+  return ⟨name.toNat, kind.toNat, flags.toNat, (← WireReader.u64).toNat,
+    (← WireReader.u64).toNat, (← WireReader.u32).toNat, (← WireReader.u32).toNat,
+    (← WireReader.u64).toNat, (← WireReader.u64).toNat⟩
+
+/-- Parse only the eight non-null headers. Nat arithmetic never wraps.
+    Check canonical order and zero gaps before extracting any payload.
+    NOBITS occupies no file space, even when aligned beyond EOF. -/
+def parse (elf : ByteArray) : Option (Array Section) := do
+  guard (640 ≤ elf.size && elf.size ≤ limit && elf.extract 0 128 == header)
+  let mut sections := #[]
+  let mut pos := 640
+  for i in [1:9] do
+    let (s, _) ← readSection.run ⟨elf, 64 + i * 64⟩
+    guard (s.alignment > 0 && s.offset == align pos s.alignment)
+    if i != 3 then
+      guard (s.offset + s.size ≤ elf.size)
+      guard (elf.extract pos s.offset == zeros (s.offset - pos))
+      pos := s.offset + s.size
+    sections := sections.push s
+  guard (pos == elf.size)
+  return sections
+
+structure Symbol where
+  name : String
+  exported : Bool
+  shndx : Nat
+  value : Nat
+  size : Nat
+
+def Symbol.record (s : Symbol) (nameOffset : Nat) : ByteArray :=
+  let info : UInt8 := if s.shndx == 0 then 0 else if s.shndx == 1 then 2 else 1
+  let b := le .empty 4 nameOffset.toUInt64
+  let b := le ((b.push (if s.exported then info + 16 else info)).push 0) 2 s.shndx.toUInt64
+  le (le b 8 s.value.toUInt64) 8 s.size.toUInt64
+
+structure SymbolLocation where
+  index : Nat
+  nameOffset : Nat
+
+structure Table where
+  indices : Std.HashMap String SymbolLocation := {}
+  strings : ByteArray := ⟨#[0]⟩
+  entries : ByteArray := zeros 24
+
+/-- Construct exact records instead of accepting alternate string offsets,
+    suffix aliases or unused bytes. The zero symbol and string are implicit. -/
+private def Table.add (t : Table) (s : Symbol) : Option Table := do
+  guard (!s.name.isEmpty && !s.name.contains '\x00' && !t.indices.contains s.name)
+  guard (t.strings.size + s.name.utf8ByteSize + 1 ≤ limit)
+  let loc : SymbolLocation := ⟨t.entries.size / 24, t.strings.size⟩
+  return ⟨t.indices.insert s.name loc, (t.strings ++ s.name.toUTF8).push 0,
+    t.entries ++ s.record loc.nameOffset⟩
+
+structure Position where
+  text : Nat
+  rela : Nat
+
+structure Plan where
+  globals : Std.HashMap Nat String
+  positions : Std.HashMap String Position
+  table : Table
+  firstGlobal : Nat
+  textSize : Nat
+  relaSize : Nat
+  rodata : ByteArray
+  roAlign : Nat
+  bssSize : Nat
+  bssAlign : Nat
+
+abbrev Part := WireMachProc × Option Layout
+
+def parts (m : WireMachModule) : List Part := m.procs.map fun b => (b, encodeProc b)
+
+/-- Definitions are in source order within each binding class. Undefined
+    symbols follow in first-use order and must be authorized imports. -/
+def plan (p : PublicPolicy) (m : WireMachModule) (ps : List Part) : Option Plan := do
+  guard (p.publicGlobals == m.publicGlobals && p.publicGlobals.length == p.objects.length)
+  let mut globals : Std.HashMap Nat String := {}
+  let mut defs : Array Symbol := #[]
+  let mut ro := ByteArray.empty
+  let mut ra := 1
+  let mut bss := 0
+  let mut ba := 1
+  for g in p.publicGlobals.reverse, (name, data) in p.objects.reverse do
+    guard (!globals.contains g.rid && g.align > 0 && (g.align &&& (g.align - 1)) == 0)
+    globals := globals.insert g.rid name
+    let off := align (if g.writable then bss else ro.size) g.align
+    guard (off + g.size ≤ 2147483647)
+    if g.writable then
+      guard (data.size == 0)
+      ba := max ba g.align
+      bss := off + g.size
+    else
+      guard (data.size == g.size && off + g.size ≤ limit)
+      ra := max ra g.align
+      ro := ro ++ zeros (off - ro.size) ++ data
+    defs := defs.push ⟨name, g.linkVisible, if g.writable then 3 else 2, off, g.size⟩
+  let mut positions : Std.HashMap String Position := {}
+  let mut text := 0
+  let mut rela := 0
+  for (b, code) in ps do
+    let e ← code
+    guard (b.exported == p.exports.any (·.name == b.name))
+    defs := defs.push ⟨b.name, b.exported, 1, text, e.bytes.size⟩
+    positions := positions.insert b.name ⟨text, rela⟩
+    text := text + e.bytes.size
+    rela := rela + 24 * e.fixups.size
+  let mut tab : Table := {}
+  for s in defs do
+    if !s.exported then tab ← tab.add s
+  let first := tab.entries.size / 24
+  for s in defs do
+    if s.exported then tab ← tab.add s
+  for (_, code) in ps do
+    let e ← code
+    for f in e.fixups do
+      if let .callee id := f.target then
+        let name ← m.names[id]?
+        if positions.contains name then continue
+        if let some loc := tab.indices[name]? then
+          -- Only previously introduced imports can follow all definitions.
+          guard (loc.index > defs.size)
+        else
+          let imp ← m.imports.find? (·.1 == name)
+          guard (ImportPolicy.mk name imp.2 ∈ p.imports)
+          tab ← tab.add ⟨name, true, 0, 0, 0⟩
+  return ⟨globals, positions, tab, first, text, rela, ro, ra, bss, ba⟩
+
+def Plan.roOffset (t : Plan) := align (640 + t.textSize) t.roAlign
+def Plan.relaOffset (t : Plan) := align (t.roOffset + t.rodata.size) 8
+def Plan.symOffset (t : Plan) := t.relaOffset + t.relaSize
+def Plan.strOffset (t : Plan) := t.symOffset + t.table.entries.size
+def Plan.namesOffset (t : Plan) := t.strOffset + t.table.strings.size
+def Plan.fileSize (t : Plan) := t.namesOffset + sectionNames.size
+
+def Plan.sections (t : Plan) : Array Section := #[
+  ⟨1, 1, 6, 640, t.textSize, 0, 0, 16, 0⟩,
+  ⟨7, 1, 2, t.roOffset, t.rodata.size, 0, 0, t.roAlign, 0⟩,
+  ⟨15, 8, 3, align (t.roOffset + t.rodata.size) t.bssAlign, t.bssSize, 0, 0, t.bssAlign, 0⟩,
+  ⟨20, 4, 64, t.relaOffset, t.relaSize, 5, 1, 8, 24⟩,
+  ⟨31, 2, 0, t.symOffset, t.table.entries.size, 6, t.firstGlobal, 8, 24⟩,
+  ⟨39, 3, 0, t.strOffset, t.table.strings.size, 0, 0, 1, 0⟩,
+  ⟨47, 3, 0, t.namesOffset, sectionNames.size, 0, 0, 1, 0⟩,
+  ⟨57, 1, 0, t.fileSize, 0, 0, 0, 1, 0⟩]
+
+def relaBytes (m : WireMachModule) (t : Plan) (pos : Position) (e : Layout) : Option ByteArray := do
+  let mut out := ByteArray.empty
+  let mut next := 0
+  for f in e.fixups do
+    guard (next ≤ f.offset && f.offset + 4 ≤ e.bytes.size)
+    next := f.offset + 4
+    let (name, kind) ← match f.target with
+      | .global id => do pure (← t.globals[id]?, 2)
+      | .callee id => do pure (← m.names[id]?, 4)
+    let idx ← t.table.indices[name]?
+    out := le out 8 (pos.text + f.offset).toUInt64
+    out := le (le out 4 kind) 4 idx.index.toUInt64
+    out := le out 8 f.addend.toInt64.toUInt64
+  return out
+
+def functionSymbol (b : WireMachProc) (pos : Position) (e : Layout) : Symbol :=
+  ⟨b.name, b.exported, 1, pos.text, e.bytes.size⟩
+
+def matchesPart (m : WireMachModule) (elf : ByteArray) (t : Plan) (part : Part) : Bool :=
+  match part.2, t.positions[part.1.name]?, t.table.indices[part.1.name]? with
+  | some e, some pos, some loc =>
+    let sym := t.symOffset + loc.index * 24
+    let str := t.strOffset + loc.nameOffset
+    part.1.insns.all MachInsn.wellFormed &&
+    elf.extract sym (sym + 24) == (functionSymbol part.1 pos e).record loc.nameOffset &&
+    elf.extract str (str + part.1.name.utf8ByteSize + 1) == part.1.name.toUTF8.push 0 &&
+    elf.extract (640 + pos.text) (640 + pos.text + e.bytes.size) == e.bytes &&
+    relaBytes m t pos e == some (elf.extract (t.relaOffset + pos.rela)
+      (t.relaOffset + pos.rela + 24 * e.fixups.size))
+  | none, _, _ | some _, none, _ | some _, some _, none => false
+
+def matchesFile (m : WireMachModule) (elf : ByteArray) (ss : Array Section) (t : Plan)
+    (ps : List Part) : Bool :=
+  ss == t.sections && elf.size == t.fileSize &&
+  elf.extract t.roOffset (t.roOffset + t.rodata.size) == t.rodata &&
+  elf.extract t.symOffset t.strOffset == t.table.entries &&
+  elf.extract t.strOffset t.namesOffset == t.table.strings &&
+  elf.extract t.namesOffset t.fileSize == sectionNames &&
+  ps.all (matchesPart m elf t)
+
+end Elf
+open Elf
+
+private def inspectObject (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : Option Bool := do
+  let ss ← parse elf
+  let ps := parts m
+  match plan p m ps with
+  | none => return false
+  | some t => return matchesFile m elf ss t ps
+
+def validateElfAgainstModule (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : Bool :=
+  (inspectObject p m elf).getD false
+
+def checkObjectWithPolicy (policyBytes wireBytes elfBytes : ByteArray) : UInt32 :=
+  match decodePublicPolicy policyBytes, decodeWireMachModule wireBytes with
+  | some p, some m =>
+    match inspectObject p m elfBytes with
+    | none => 2
+    | some valid => if valid && checkModuleWithPolicy p m.toProgramModule then 0 else 1
+  | none, _ | some _, none => 2
+
+/-- Each certified body has an exact byte slice and an exact contiguous
+    stream of RELA records, including the case of no fixups. -/
+def ProcCorrespondence (m : WireMachModule) (elf : ByteArray) (t : Plan) (b : WireMachProc) : Prop :=
+  (∀ i ∈ b.insns, i.wellFormed = true) ∧
+  ∃ e pos loc, X86.encodeProc b = some e ∧ t.positions[b.name]? = some pos ∧
+    t.table.indices[b.name]? = some loc ∧
+    elf.extract (t.symOffset + loc.index * 24) (t.symOffset + loc.index * 24 + 24) =
+      (functionSymbol b pos e).record loc.nameOffset ∧
+    elf.extract (t.strOffset + loc.nameOffset) (t.strOffset + loc.nameOffset + b.name.utf8ByteSize + 1) =
+      b.name.toUTF8.push 0 ∧
+    elf.extract (640 + pos.text) (640 + pos.text + e.bytes.size) = e.bytes ∧
+    relaBytes m t pos e = some (elf.extract (t.relaOffset + pos.rela)
+      (t.relaOffset + pos.rela + 24 * e.fixups.size))
+
+/-- The section table is exactly the canonical one. The plan fixes every
+    symbol, including local-first order, binding, visibility, size and name.
+    The procedure slices partition the text and relocation payloads by the
+    running offsets and sizes in that same plan. -/
+def ObjectCorrespondence (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : Prop :=
+  ∃ t, plan p m (parts m) = some t ∧ parse elf = some t.sections ∧
+    elf.size = t.fileSize ∧
+    elf.extract t.roOffset (t.roOffset + t.rodata.size) = t.rodata ∧
+    elf.extract t.symOffset t.strOffset = t.table.entries ∧
+    elf.extract t.strOffset t.namesOffset = t.table.strings ∧
+    elf.extract t.namesOffset t.fileSize = sectionNames ∧
+    (∀ b ∈ m.procs, ProcCorrespondence m elf t b) ∧
+    ModulePolicySound p m.toProgramModule
+
+theorem checkObjectWithPolicy_sound {p : PublicPolicy} {wm : WireMachModule} {elf : ByteArray}
+    (valid : validateElfAgainstModule p wm elf = true)
+    (safe : checkModuleWithPolicy p wm.toProgramModule = true) :
+    ObjectCorrespondence p wm elf := by
+  unfold validateElfAgainstModule inspectObject at valid
+  cases hs : parse elf with
+  | none => simp [hs] at valid
+  | some ss =>
+    cases ht : plan p wm (parts wm) with
+    | none => simp [hs, ht] at valid
+    | some t =>
+      simp only [hs, Option.bind_eq_bind, Option.bind_some, pure, Option.getD, ht, matchesFile, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at valid
+      obtain ⟨⟨⟨⟨⟨⟨eq, size⟩, ro⟩, syms⟩, strs⟩, names⟩, all⟩ := valid
+      refine ⟨t, ht, eq ▸ hs, size, ro, syms, strs, names, ?_, checkModuleWithPolicy_sound safe⟩
+      intro b hb
+      have h := all (b, X86.encodeProc b) (List.mem_map.mpr ⟨b, hb, rfl⟩)
+      cases he : X86.encodeProc b <;> cases hp : t.positions[b.name]? <;>
+        cases hl : t.table.indices[b.name]? <;>
+        simp only [matchesPart, he, hp, hl, Bool.and_eq_true, beq_iff_eq, Array.all_eq_true,
+          Bool.false_eq_true] at h
+      obtain ⟨⟨⟨⟨wf, sym⟩, name⟩, text⟩, rela⟩ := h
+      refine ⟨?_, _, _, _, he, hp, hl, sym, name, text, rela⟩
+      intro i hi
+      obtain ⟨j, hj, rfl⟩ := Array.mem_iff_getElem.mp hi
+      exact wf j hj
+
+/-- A successful FFI result carries both decoding witnesses. -/
+theorem checkObjectWithPolicy_status_sound {pb wb elf : ByteArray}
+    (ok : checkObjectWithPolicy pb wb elf = 0) :
+    ∃ p wm, decodePublicPolicy pb = some p ∧ decodeWireMachModule wb = some wm ∧
+      ObjectCorrespondence p wm elf := by
+  unfold checkObjectWithPolicy at ok
+  split at ok
+  · rename_i p wm hp hm
+    cases hv : inspectObject p wm elf with
+    | none => simp [hv] at ok
+    | some valid =>
+      simp only [hv] at ok
+      split at ok
+      · rename_i both
+        obtain ⟨hv', safe⟩ := Bool.and_eq_true_iff.mp both
+        exact ⟨p, wm, hp, hm, checkObjectWithPolicy_sound
+          (by simp [validateElfAgainstModule, hv, hv']) safe⟩
+      · contradiction
+  · contradiction
+  · contradiction
+
+/-- The body to which the entry theorem applies is the projection of the
+    same concrete array whose text and relocations were checked. -/
+theorem ObjectCorrespondence.export_safe {p : PublicPolicy} {m : WireMachModule} {elf : ByteArray}
+    (ok : ObjectCorrespondence p m elf) {x : ExportPolicy} (hx : x ∈ p.exports) :
+    ∃ t b, plan p m (parts m) = some t ∧ b ∈ m.procs ∧ b.name = x.name ∧ b.exported = true ∧
+      ProcCorrespondence m elf t b ∧
+      ∀ s words, PolicyEntry p x b.cert.maxRid s words →
+        let entry := WireMachProc.toBundle m.names b
+        (∀ n, callStackSafe m.toProgramModule entry s n { cur := entry, active := s }) ∧
+        (∀ n, moduleSafe m.toProgramModule n entry s) ∧
+        (∀ depth, StackUse m.toProgramModule entry s depth →
+          depth ≤ b.totalStackBound ∧ b.totalStackBound ≤ m.stackBound) := by
+  obtain ⟨t, ht, _, _, _, _, _, _, code, safe⟩ := ok
+  obtain ⟨entry, mem, ex, name, _, _, _, run⟩ := safe.2.2.2.2 x hx
+  obtain ⟨b, hb, rfl⟩ := List.mem_map.mp mem
+  exact ⟨t, b, ht, hb, name, ex, code b hb, run⟩
+
+end MallowCert

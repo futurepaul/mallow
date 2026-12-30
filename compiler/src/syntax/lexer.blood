@@ -1,0 +1,627 @@
+namespace mallow.syntax
+
+/// Token kinds for Mallow source code.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    // Literals & identifiers
+    Ident
+    IntLit
+    FloatLit
+    StrLit
+    CharLit
+    // Keywords
+    KwTarget
+    KwImport
+    KwExtern
+    KwConst
+    KwRodata
+    KwLayout
+    KwEnum
+    KwProc
+    KwInline
+    KwExport
+    KwIo
+    KwGpu
+    KwUnsafe
+    KwComponent
+    KwLaw
+    KwLease
+    KwSlot
+    KwShared
+    KwMut
+    KwIf
+    KwElse
+    KwLoop
+    KwWhile
+    KwFor
+    KwIn
+    KwBreak
+    KwContinue
+    KwReturn
+    KwComptime
+    KwMatch
+    KwRequires
+    KwEnsures
+    KwTrue
+    KwFalse
+    // Delimiters
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    // Punctuation
+    Semi
+    Colon
+    Comma
+    Dot
+    DotDot
+    DotDotEq
+    Arrow
+    FatArrow
+    At
+    Hash
+    Percent
+    Tilde
+    Bang
+    Question
+    // Arithmetic & bitwise operators
+    Plus
+    Minus
+    Star
+    Slash
+    Amp
+    Pipe
+    Caret
+    // Comparisons & shifts
+    Eq
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Shl
+    Shr
+    // Compound assignments
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    // Logical
+    AmpAmp
+    PipePipe
+    // JSX delimiters
+    SlashGt
+    LtSlash
+    // End of file
+    Eof
+}
+
+/// A scanned source token with exact byte/line/column span.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub text: str
+    pub span: mallow.diag.Span
+}
+
+/// Result of lexing a Mallow source file.
+pub struct LexResult {
+    pub tokens: Vec<Token>
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+/// Lex Mallow source text into tokens and diagnostics.
+pub fn lex(src: str) -> LexResult {
+    let tokens: Vec<Token> = []
+    let diags: Vec<mallow.diag.Diag> = []
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let pos: u64 = 0
+    let line: u32 = 1
+    let col: u32 = 1
+
+    while pos < n {
+        let b = bytes[pos]
+
+        // Whitespace
+        if b == ' ' || b == '\t' || b == '\r' {
+            pos += 1
+            col += 1
+            continue
+        }
+        if b == '\n' {
+            pos += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // Line comment: // ...
+        if b == '/' && pos + 1 < n && bytes[pos + 1] == '/' {
+            pos += 2
+            col += 2
+            while pos < n && bytes[pos] != '\n' {
+                pos += 1
+                col += 1
+            }
+            continue
+        }
+
+        // Block comment: /* ... */
+        if b == '/' && pos + 1 < n && bytes[pos + 1] == '*' {
+            let start_line = line
+            let start_col = col
+            let start_pos = pos
+            pos += 2
+            col += 2
+            let closed = false
+            while pos + 1 < n {
+                if bytes[pos] == '*' && bytes[pos + 1] == '/' {
+                    pos += 2
+                    col += 2
+                    closed = true
+                    break
+                }
+                if bytes[pos] == '\n' {
+                    pos += 1
+                    line += 1
+                    col = 1
+                } else {
+                    pos += 1
+                    col += 1
+                }
+            }
+            if !closed {
+                pos = n
+                let sp = mallow.diag.Span.new(start_pos.to_u32(), n.to_u32(), start_line, start_col)
+                diags.push(mallow.diag.Diag.at("E0101", sp, "unterminated block comment"))
+            }
+            continue
+        }
+
+        let start = pos
+        let start_line = line
+        let start_col = col
+
+        // String literal
+        if b == '"' {
+            pos += 1
+            col += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while pos < n {
+                let c = bytes[pos]
+                if c == '"' {
+                    pos += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if c == '\n' {
+                    break
+                }
+                if c == '\\' && pos + 1 < n {
+                    let esc = bytes[pos + 1]
+                    pos += 2
+                    col += 2
+                    if esc == 'n' {
+                        buf.push_byte('\n')
+                    } else if esc == 'r' {
+                        buf.push_byte('\r')
+                    } else if esc == 't' {
+                        buf.push_byte('\t')
+                    } else if esc == '0' {
+                        buf.push_byte(0)
+                    } else if esc == '\\' {
+                        buf.push_byte('\\')
+                    } else if esc == '"' {
+                        buf.push_byte('"')
+                    } else if esc == 'x' && pos + 1 < n {
+                        let hi = hex_val(bytes[pos])
+                        let lo = hex_val(bytes[pos + 1])
+                        if hi < 16 && lo < 16 {
+                            buf.push_byte(hi * 16 + lo)
+                            pos += 2
+                            col += 2
+                        } else {
+                            let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+                            diags.push(mallow.diag.Diag.at("E0101", sp, "invalid hex escape in string literal"))
+                        }
+                    } else {
+                        buf.push_byte(esc)
+                    }
+                } else {
+                    buf.push_byte(c)
+                    pos += 1
+                    col += 1
+                }
+            }
+            let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+            if !closed {
+                diags.push(mallow.diag.Diag.at("E0101", sp, "unterminated string literal"))
+            }
+            let s = std.text.from_utf8_lossy(buf.view_of())
+            tokens.push(Token { kind: .StrLit, text: s, span: sp })
+            continue
+        }
+
+        // Char literal
+        if b == '\'' {
+            pos += 1
+            col += 1
+            let ch_val: u8 = 0
+            let valid = false
+            if pos < n && bytes[pos] == '\\' && pos + 1 < n {
+                let esc = bytes[pos + 1]
+                pos += 2
+                col += 2
+                valid = true
+                if esc == 'n' {
+                    ch_val = '\n'
+                } else if esc == 'r' {
+                    ch_val = '\r'
+                } else if esc == 't' {
+                    ch_val = '\t'
+                } else if esc == '0' {
+                    ch_val = 0
+                } else if esc == '\\' {
+                    ch_val = '\\'
+                } else if esc == '\'' {
+                    ch_val = '\''
+                } else {
+                    ch_val = esc
+                }
+            } else if pos < n && bytes[pos] != '\'' && bytes[pos] != '\n' {
+                ch_val = bytes[pos]
+                pos += 1
+                col += 1
+                valid = true
+            }
+            if pos < n && bytes[pos] == '\'' && valid {
+                pos += 1
+                col += 1
+                let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+                tokens.push(Token { kind: .CharLit, text: "${ch_val}", span: sp })
+            } else {
+                while pos < n && bytes[pos] != '\'' && bytes[pos] != '\n' {
+                    pos += 1
+                    col += 1
+                }
+                if pos < n && bytes[pos] == '\'' {
+                    pos += 1
+                    col += 1
+                }
+                let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+                diags.push(mallow.diag.Diag.at("E0101", sp, "invalid or unterminated character literal"))
+            }
+            continue
+        }
+
+        // Identifiers & keywords
+        if is_ident_start(b) {
+            pos += 1
+            col += 1
+            while pos < n && is_ident_continue(bytes[pos]) {
+                pos += 1
+                col += 1
+            }
+            let text = slice_bytes(bytes, start, pos)
+            let kind = keyword_kind(text)
+            let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+            tokens.push(Token { kind, text, span: sp })
+            continue
+        }
+
+        // Numeric literals (hex, binary, octal, decimal, float)
+        if is_digit(b) {
+            let is_float = false
+            if b == '0' && pos + 1 < n && (bytes[pos + 1] == 'x' || bytes[pos + 1] == 'X') {
+                pos += 2
+                col += 2
+                let digits: u64 = 0
+                while pos < n && (is_hex_digit(bytes[pos]) || bytes[pos] == '_') {
+                    if bytes[pos] != '_' {
+                        digits += 1
+                    }
+                    pos += 1
+                    col += 1
+                }
+                if digits == 0 {
+                    let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+                    diags.push(mallow.diag.Diag.at("E0101", sp, "expected hex digits after '0x'"))
+                }
+            } else if b == '0' && pos + 1 < n && (bytes[pos + 1] == 'b' || bytes[pos + 1] == 'B') {
+                pos += 2
+                col += 2
+                let digits: u64 = 0
+                while pos < n && (bytes[pos] == '0' || bytes[pos] == '1' || bytes[pos] == '_') {
+                    if bytes[pos] != '_' {
+                        digits += 1
+                    }
+                    pos += 1
+                    col += 1
+                }
+                if digits == 0 {
+                    let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+                    diags.push(mallow.diag.Diag.at("E0101", sp, "expected binary digits after '0b'"))
+                }
+            } else if b == '0' && pos + 1 < n && (bytes[pos + 1] == 'o' || bytes[pos + 1] == 'O') {
+                pos += 2
+                col += 2
+                while pos < n && ((bytes[pos] >= '0' && bytes[pos] <= '7') || bytes[pos] == '_') {
+                    pos += 1
+                    col += 1
+                }
+            } else {
+                while pos < n && (is_digit(bytes[pos]) || bytes[pos] == '_') {
+                    pos += 1
+                    col += 1
+                }
+                // Fractional part: only when '.' is followed by a digit (so '0..n' is not float!)
+                if pos + 1 < n && bytes[pos] == '.' && is_digit(bytes[pos + 1]) {
+                    is_float = true
+                    pos += 1
+                    col += 1
+                    while pos < n && (is_digit(bytes[pos]) || bytes[pos] == '_') {
+                        pos += 1
+                        col += 1
+                    }
+                }
+                // Exponent part
+                if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+                    is_float = true
+                    pos += 1
+                    col += 1
+                    if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') {
+                        pos += 1
+                        col += 1
+                    }
+                    while pos < n && (is_digit(bytes[pos]) || bytes[pos] == '_') {
+                        pos += 1
+                        col += 1
+                    }
+                }
+            }
+            let text = slice_bytes(bytes, start, pos)
+            let sp = mallow.diag.Span.new(start.to_u32(), pos.to_u32(), start_line, start_col)
+            let kind: TokenKind = if is_float { .FloatLit } else { .IntLit }
+            tokens.push(Token { kind, text, span: sp })
+            continue
+        }
+
+        // Three-char operators: <<= >>= ..=
+        if pos + 2 < n {
+            let b1 = bytes[pos + 1]
+            let b2 = bytes[pos + 2]
+            if b == '<' && b1 == '<' && b2 == '=' {
+                let sp = mallow.diag.Span.new(start.to_u32(), (pos + 3).to_u32(), start_line, start_col)
+                tokens.push(Token { kind: .ShlEq, text: "<<=", span: sp })
+                pos += 3
+                col += 3
+                continue
+            }
+            if b == '>' && b1 == '>' && b2 == '=' {
+                let sp = mallow.diag.Span.new(start.to_u32(), (pos + 3).to_u32(), start_line, start_col)
+                tokens.push(Token { kind: .ShrEq, text: ">>=", span: sp })
+                pos += 3
+                col += 3
+                continue
+            }
+            if b == '.' && b1 == '.' && b2 == '=' {
+                let sp = mallow.diag.Span.new(start.to_u32(), (pos + 3).to_u32(), start_line, start_col)
+                tokens.push(Token { kind: .DotDotEq, text: "..=", span: sp })
+                pos += 3
+                col += 3
+                continue
+            }
+        }
+
+        // Two-char operators
+        if pos + 1 < n {
+            let b1 = bytes[pos + 1]
+            let two_kind = match_two_char(b, b1)
+            if two_kind is .Some(k) {
+                let text = slice_bytes(bytes, pos, pos + 2)
+                let sp = mallow.diag.Span.new(start.to_u32(), (pos + 2).to_u32(), start_line, start_col)
+                tokens.push(Token { kind: k, text, span: sp })
+                pos += 2
+                col += 2
+                continue
+            }
+        }
+
+        // Single-char tokens
+        let one_kind = match_one_char(b)
+        if one_kind is .Some(k) {
+            let text = slice_bytes(bytes, pos, pos + 1)
+            let sp = mallow.diag.Span.new(start.to_u32(), (pos + 1).to_u32(), start_line, start_col)
+            tokens.push(Token { kind: k, text, span: sp })
+            pos += 1
+            col += 1
+            continue
+        }
+
+        // Unknown character
+        let bad = slice_bytes(bytes, pos, pos + 1)
+        let sp = mallow.diag.Span.new(start.to_u32(), (pos + 1).to_u32(), start_line, start_col)
+        diags.push(mallow.diag.Diag.at("E0101", sp, "unexpected character '$bad'"))
+        pos += 1
+        col += 1
+    }
+
+    let eof_sp = mallow.diag.Span.new(n.to_u32(), n.to_u32(), line, col)
+    tokens.push(Token { kind: .Eof, text: "", span: eof_sp })
+    LexResult { tokens, diags }
+}
+
+/// Parse an integer literal token string (decimal, 0x hex, 0b bin, 0o oct, with underscores).
+pub fn parse_int_lit(raw: str) -> Option<u64> {
+    let clean = raw.replace("_", "")
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let tail: view str = clean[2..]
+        let s = tail.to_owned()
+        let v = std.num.parse_u64_radix(s, 16) catch {
+            std.Malformed { .. } => { return .None }
+            std.Overflow { .. } => { return .None }
+        }
+        return .Some(v)
+    }
+    if clean.starts_with("0b") || clean.starts_with("0B") {
+        let tail: view str = clean[2..]
+        let s = tail.to_owned()
+        let v = std.num.parse_u64_radix(s, 2) catch {
+            std.Malformed { .. } => { return .None }
+            std.Overflow { .. } => { return .None }
+        }
+        return .Some(v)
+    }
+    if clean.starts_with("0o") || clean.starts_with("0O") {
+        let tail: view str = clean[2..]
+        let s = tail.to_owned()
+        let v = std.num.parse_u64_radix(s, 8) catch {
+            std.Malformed { .. } => { return .None }
+            std.Overflow { .. } => { return .None }
+        }
+        return .Some(v)
+    }
+    let v = std.num.parse_u64(clean) catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(v)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10
+    } else {
+        255
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn slice_bytes(bytes: Vec<u8>, start: u64, end: u64) -> str {
+    let sub = bytes.view_of()[start..end]
+    std.text.from_utf8_lossy(sub)
+}
+
+priv fn keyword_kind(text: str) -> TokenKind {
+    if text == "target" { return .KwTarget }
+    if text == "import" { return .KwImport }
+    if text == "extern" { return .KwExtern }
+    if text == "const" { return .KwConst }
+    if text == "rodata" { return .KwRodata }
+    if text == "layout" { return .KwLayout }
+    if text == "enum" { return .KwEnum }
+    if text == "proc" { return .KwProc }
+    if text == "inline" { return .KwInline }
+    if text == "export" { return .KwExport }
+    if text == "io" { return .KwIo }
+    if text == "gpu" { return .KwGpu }
+    if text == "unsafe" { return .KwUnsafe }
+    if text == "component" { return .KwComponent }
+    if text == "law" { return .KwLaw }
+    if text == "lease" { return .KwLease }
+    if text == "slot" { return .KwSlot }
+    if text == "shared" { return .KwShared }
+    if text == "mut" { return .KwMut }
+    if text == "if" { return .KwIf }
+    if text == "else" { return .KwElse }
+    if text == "loop" { return .KwLoop }
+    if text == "while" { return .KwWhile }
+    if text == "for" { return .KwFor }
+    if text == "in" { return .KwIn }
+    if text == "break" { return .KwBreak }
+    if text == "continue" { return .KwContinue }
+    if text == "return" { return .KwReturn }
+    if text == "comptime" { return .KwComptime }
+    if text == "match" { return .KwMatch }
+    if text == "requires" { return .KwRequires }
+    if text == "ensures" { return .KwEnsures }
+    if text == "true" { return .KwTrue }
+    if text == "false" { return .KwFalse }
+    .Ident
+}
+
+priv fn match_two_char(a: u8, b: u8) -> Option<TokenKind> {
+    if a == '.' && b == '.' { return .Some(.DotDot) }
+    if a == '-' && b == '>' { return .Some(.Arrow) }
+    if a == '=' && b == '>' { return .Some(.FatArrow) }
+    if a == '=' && b == '=' { return .Some(.EqEq) }
+    if a == '!' && b == '=' { return .Some(.BangEq) }
+    if a == '<' && b == '=' { return .Some(.LtEq) }
+    if a == '>' && b == '=' { return .Some(.GtEq) }
+    if a == '<' && b == '<' { return .Some(.Shl) }
+    if a == '>' && b == '>' { return .Some(.Shr) }
+    if a == '&' && b == '&' { return .Some(.AmpAmp) }
+    if a == '|' && b == '|' { return .Some(.PipePipe) }
+    if a == '+' && b == '=' { return .Some(.PlusEq) }
+    if a == '-' && b == '=' { return .Some(.MinusEq) }
+    if a == '*' && b == '=' { return .Some(.StarEq) }
+    if a == '/' && b == '=' { return .Some(.SlashEq) }
+    if a == '%' && b == '=' { return .Some(.PercentEq) }
+    if a == '&' && b == '=' { return .Some(.AmpEq) }
+    if a == '|' && b == '=' { return .Some(.PipeEq) }
+    if a == '^' && b == '=' { return .Some(.CaretEq) }
+    if a == '/' && b == '>' { return .Some(.SlashGt) }
+    if a == '<' && b == '/' { return .Some(.LtSlash) }
+    .None
+}
+
+priv fn match_one_char(b: u8) -> Option<TokenKind> {
+    if b == '(' { return .Some(.LParen) }
+    if b == ')' { return .Some(.RParen) }
+    if b == '{' { return .Some(.LBrace) }
+    if b == '}' { return .Some(.RBrace) }
+    if b == '[' { return .Some(.LBracket) }
+    if b == ']' { return .Some(.RBracket) }
+    if b == ';' { return .Some(.Semi) }
+    if b == ':' { return .Some(.Colon) }
+    if b == ',' { return .Some(.Comma) }
+    if b == '.' { return .Some(.Dot) }
+    if b == '@' { return .Some(.At) }
+    if b == '#' { return .Some(.Hash) }
+    if b == '%' { return .Some(.Percent) }
+    if b == '~' { return .Some(.Tilde) }
+    if b == '!' { return .Some(.Bang) }
+    if b == '?' { return .Some(.Question) }
+    if b == '+' { return .Some(.Plus) }
+    if b == '-' { return .Some(.Minus) }
+    if b == '*' { return .Some(.Star) }
+    if b == '/' { return .Some(.Slash) }
+    if b == '&' { return .Some(.Amp) }
+    if b == '|' { return .Some(.Pipe) }
+    if b == '^' { return .Some(.Caret) }
+    if b == '=' { return .Some(.Eq) }
+    if b == '<' { return .Some(.Lt) }
+    if b == '>' { return .Some(.Gt) }
+    .None
+}

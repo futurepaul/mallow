@@ -1,0 +1,1447 @@
+namespace mallow.emit
+
+/// Decoded summary of a binary `.wasm` module (for verification tests and CLI inspection).
+@derive(Eq, Show)
+pub struct WasmDecodedSummary {
+    pub valid_header: bool
+    pub version: u32
+    pub section_ids: Vec<u8>
+    pub type_count: u32
+    pub func_count: u32
+    pub export_names: Vec<str>
+    pub data_count: u32
+}
+
+@derive(Copy)
+priv struct WasmLocalSlot {
+    idx: u32
+    ty: mallow.isa.WasmValType
+    aux_idx: Option<u32>
+}
+
+priv struct WasmProcCtx {
+    index: mallow.ir.ModuleIndex
+    pr: mallow.ir.IrProc
+    proc_indices: Map<str, u32>
+    global_addrs: Map<u32, u32>
+    stack_limit: u32
+    locals: Vec<WasmLocalSlot>
+    extra_locals: Vec<mallow.isa.WasmValType>
+    pc_local: u32
+    fp_local: u32
+    slot_offsets: Vec<u32>
+    ret_ty: Option<mallow.isa.WasmValType>
+    error: str = ""
+    body: Vec<u8>
+}
+
+/// Emit a valid standalone WebAssembly 1.0 binary (`.wasm`) directly from verified `MwIr`.
+/// Produces exact `\0asm` magic, version 1, LEB128-encoded Type/Function/Memory/Global/Export/Code/Data
+/// sections, linear-memory rodata & stack slots with shadow-stack underflow/overflow guard,
+/// exact IEEE-754 `f32` constants & ops, exact narrow cast masking/sign-extension,
+/// inline `min`/`max` (`select`), exact storage-width loads/stores, typed call argument coercion,
+/// and spec-valid structured loop/if CFG dispatch.
+pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
+    let procs: Vec<mallow.ir.IrProc> = []
+    let proc_indices: Map<str, u32> = Map.new()
+    for pr in ir.procs {
+        if pr.kind is .Gpu { continue }
+        proc_indices.insert(pr.name.clone(), procs.len().to_u32())
+        procs.push(pr.clone())
+    }
+
+    // Place `.rodata`/`.bss` tables in linear memory starting at address 1024 (16B aligned).
+    // Reserve at least the first 64 KiB page (or past all static data) as shadow-stack floor (`stack_limit`).
+    let global_addrs: Map<u32, u32> = Map.new()
+    let data_cursor: u32 = 1024
+    for g in ir.index.globals {
+        let al = if g.align < 16 { 16u32 } else { g.align }
+        data_cursor = mallow.ir.align_up_u32(data_cursor, al)
+        global_addrs.insert(g.id, data_cursor)
+        data_cursor += g.total_bytes
+    }
+    let stack_limit = mallow.ir.align_up_u32(if data_cursor > 65536 { data_cursor } else { 65536 }, 16)
+    let min_pages: u32 = if stack_limit + 65536 > 1_048_576 {
+        (stack_limit + 65536 + 65535) / 65536
+    } else {
+        16
+    }
+    let stack_top: u32 = min_pages * 65536
+
+    let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // Section 1: Type section
+    let type_sec: Vec<u8> = []
+    write_uleb128(mut type_sec, procs.len().to_u32())
+    for pr in procs {
+        type_sec.push(0x60u8)
+        let ptypes: Vec<mallow.isa.WasmValType> = []
+        for p in pr.abi_params {
+            for wt in mallow.isa.wasm_param_types(p.ty) {
+                ptypes.push(wt)
+            }
+        }
+        write_uleb128(mut type_sec, ptypes.len().to_u32())
+        for wt in ptypes {
+            type_sec.push(wt.encoding())
+        }
+        if mallow.isa.wasm_scalar_type(pr.ret_ty) is .Some(rt) {
+            write_uleb128(mut type_sec, 1)
+            type_sec.push(rt.encoding())
+        } else {
+            write_uleb128(mut type_sec, 0)
+        }
+    }
+    write_wasm_section(mut out, 1, type_sec)
+
+    // Section 3: Function section
+    let func_sec: Vec<u8> = []
+    write_uleb128(mut func_sec, procs.len().to_u32())
+    for i in 0..procs.len() {
+        write_uleb128(mut func_sec, i.to_u32())
+    }
+    write_wasm_section(mut out, 3, func_sec)
+
+    // Section 5: Memory section (1 linear memory, min 16 pages = 1 MiB)
+    let mem_sec: Vec<u8> = []
+    write_uleb128(mut mem_sec, 1)
+    mem_sec.push(0x00u8)
+    write_uleb128(mut mem_sec, min_pages)
+    write_wasm_section(mut out, 5, mem_sec)
+
+    // Section 6: Global section (global 0 = mutable i32 shadow stack pointer initialized to `stack_top`)
+    let glob_sec: Vec<u8> = []
+    write_uleb128(mut glob_sec, 1)
+    glob_sec.push(0x7Fu8)
+    glob_sec.push(0x01u8)
+    write_i32_const(mut glob_sec, stack_top.to_i32())
+    glob_sec.push(0x0Bu8)
+    write_wasm_section(mut out, 6, glob_sec)
+
+    // Section 7: Export section (`memory` + every `export proc`)
+    let exp_names: Vec<str> = ["memory"]
+    let exp_kinds: Vec<u8> = [0x02u8]
+    let exp_idxs: Vec<u32> = [0u32]
+    for i in 0..procs.len() {
+        if procs[i].is_export {
+            exp_names.push(procs[i].name.clone())
+            exp_kinds.push(0x00u8)
+            exp_idxs.push(i.to_u32())
+        }
+    }
+    let exp_sec: Vec<u8> = []
+    write_uleb128(mut exp_sec, exp_names.len().to_u32())
+    for i in 0..exp_names.len() {
+        let nb = std.bytes.of_str(exp_names[i])
+        write_uleb128(mut exp_sec, nb.len().to_u32())
+        exp_sec.append_move(move nb)
+        exp_sec.push(exp_kinds[i])
+        write_uleb128(mut exp_sec, exp_idxs[i])
+    }
+    write_wasm_section(mut out, 7, exp_sec)
+
+    // Section 10: Code section
+    let elisions = mallow.verify.assertion_elisions(ir)
+    let code_sec: Vec<u8> = []
+    write_uleb128(mut code_sec, procs.len().to_u32())
+    for pr in procs {
+        let elided = elisions.get_cloned(pr.name) ?? Set.new()
+        let body = match emit_wasm_proc_body(ir.index, pr, proc_indices, global_addrs, stack_limit, elided) {
+            .Ok(bytes) => bytes
+            .Err(reason) => return .Err("wasm32 emit (${pr.name}): $reason")
+        }
+        write_uleb128(mut code_sec, body.len().to_u32())
+        code_sec.append_move(move body)
+    }
+    write_wasm_section(mut out, 10, code_sec)
+
+    // Section 11: Data section (rodata tables in linear memory)
+    let non_empty_globals: Vec<u64> = []
+    for gi in 0..ir.index.globals.len() {
+        if !ir.index.globals[gi].bytes.is_empty() {
+            non_empty_globals.push(gi)
+        }
+    }
+    if !non_empty_globals.is_empty() {
+        let data_sec: Vec<u8> = []
+        write_uleb128(mut data_sec, non_empty_globals.len().to_u32())
+        for gi in non_empty_globals {
+            let g = ir.index.globals[gi]
+            let addr = global_addrs.get_cloned(g.id) ?? 1024u32
+            data_sec.push(0x00u8)
+            write_i32_const(mut data_sec, addr.to_i32())
+            data_sec.push(0x0Bu8)
+            write_uleb128(mut data_sec, g.bytes.len().to_u32())
+            for byte in g.bytes {
+                data_sec.push(byte)
+            }
+        }
+        write_wasm_section(mut out, 11, data_sec)
+    }
+
+    .Ok(out)
+}
+
+priv fn emit_wasm_proc_body(
+    idx: mallow.ir.ModuleIndex,
+    pr: mallow.ir.IrProc,
+    proc_indices: Map<str, u32>,
+    global_addrs: Map<u32, u32>,
+    stack_limit: u32,
+    elided: Set<u64>
+) -> Result<Vec<u8>, str> {
+    let n_vals = pr.vals.len()
+    let locals: Vec<WasmLocalSlot> = Vec.filled(n_vals, WasmLocalSlot { idx: 0, ty: .I32, aux_idx: .None })
+    let is_param: Vec<bool> = Vec.filled(n_vals, false)
+    let next_local: u32 = 0
+
+    // 1. Parameter locals come first in WebAssembly
+    for p in pr.abi_params {
+        let vi = p.val.idx.to_u64()
+        is_param[vi] = true
+        if p.ty.is_fat_handle() {
+            let l0 = next_local
+            let l1 = next_local + 1
+            next_local += 2
+            locals[vi] = WasmLocalSlot { idx: l0, ty: .I32, aux_idx: .Some(l1) }
+        } else {
+            let wt = mallow.isa.wasm_scalar_type(p.ty) ?? .I32
+            let l0 = next_local
+            next_local += 1
+            locals[vi] = WasmLocalSlot { idx: l0, ty: wt, aux_idx: .None }
+        }
+    }
+
+    // 2. Non-parameter locals (`extra_locals`)
+    let extra_locals: Vec<mallow.isa.WasmValType> = []
+    for vi in 0..n_vals {
+        if is_param[vi] { continue }
+        let vm = pr.vals[vi]
+        if vm.ty is .Prim(.Void) {
+            locals[vi] = WasmLocalSlot { idx: 0, ty: .I32, aux_idx: .None }
+            continue
+        }
+        if vm.ty.is_fat_handle() {
+            let l0 = next_local
+            let l1 = next_local + 1
+            next_local += 2
+            extra_locals.push(.I32)
+            extra_locals.push(.I32)
+            locals[vi] = WasmLocalSlot { idx: l0, ty: .I32, aux_idx: .Some(l1) }
+        } else {
+            let wt = mallow.isa.wasm_scalar_type(vm.ty) ?? .I32
+            let l0 = next_local
+            next_local += 1
+            extra_locals.push(wt)
+            locals[vi] = WasmLocalSlot { idx: l0, ty: wt, aux_idx: .None }
+        }
+    }
+
+    // Dedicated `$pc` and `$fp` locals
+    let pc_local = next_local
+    next_local += 1
+    extra_locals.push(.I32)
+    let fp_local = next_local
+    next_local += 1
+    extra_locals.push(.I32)
+
+    let slot_offsets: Vec<u32> = []
+    for sl in pr.slots {
+        slot_offsets.push(sl.offset)
+    }
+
+    let ctx = WasmProcCtx {
+        index: idx.clone()
+        pr: pr.clone()
+        proc_indices: proc_indices.clone()
+        global_addrs: global_addrs.clone()
+        stack_limit
+        locals
+        extra_locals
+        pc_local
+        fp_local
+        slot_offsets
+        ret_ty: mallow.isa.wasm_scalar_type(pr.ret_ty)
+        body: []
+    }
+
+    // Normalize narrow entry parameters (`u8`/`i8`/`u16`/`i16`) against untrusted JS callers
+    for p in pr.abi_params {
+        if wasm_needs_narrow_trunc(p.ty) {
+            let pslot = ctx.locals[p.val.idx.to_u64()]
+            ctx.body.push(0x20u8)
+            write_uleb128(mut ctx.body, pslot.idx)
+            emit_wasm_narrow_trunc(mut ctx, p.ty)
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, pslot.idx)
+        }
+    }
+
+    // Trap before changing the shadow stack, even on re-entry after a trap.
+    if pr.is_export && !(pr.kind is .Unsafe) {
+        for pred in pr.requires_preds {
+            let (ls, rs) = guard_signs(pr, pred)
+            if ls != rs {
+                wasm_guard_atom(mut ctx, if ls { pred.lhs } else { pred.rhs }, true)
+                ctx.body.push(0x42u8); write_sleb128(mut ctx.body, 0)
+                ctx.body.push(0x53u8) // i64.lt_s
+                wasm_trap_if(mut ctx)
+            }
+            wasm_guard_atom(mut ctx, pred.lhs, ls)
+            wasm_guard_atom(mut ctx, pred.rhs, rs)
+            let signed = ls && rs
+            let cmp: u8 = match pred.op {
+                .Eq => 0x51
+                .Ne => 0x52
+                .Lt => if signed { 0x53 } else { 0x54 }
+                .Gt => if signed { 0x55 } else { 0x56 }
+                .Le => if signed { 0x57 } else { 0x58 }
+                .Ge => if signed { 0x59 } else { 0x5A }
+                _ => return .Err("invalid requires comparison")
+            }
+            ctx.body.push(cmp)
+            ctx.body.push(0x45u8) // i32.eqz
+            wasm_trap_if(mut ctx)
+        }
+    }
+
+    // Allocate shadow stack frame in linear memory with explicit underflow/overflow guard (`unreachable` trap!)
+    if pr.slot_frame_bytes > 0 {
+        let fb = pr.slot_frame_bytes.to_i32()
+        // Check `(old_sp <u frame_bytes) || ((old_sp - frame_bytes) <u stack_limit)` before updating `$sp`!
+        ctx.body.push(0x23u8) // global.get 0
+        write_uleb128(mut ctx.body, 0)
+        write_i32_const(mut ctx.body, fb)
+        ctx.body.push(0x49u8) // i32.lt_u
+        ctx.body.push(0x23u8) // global.get 0
+        write_uleb128(mut ctx.body, 0)
+        write_i32_const(mut ctx.body, fb)
+        ctx.body.push(0x6Bu8) // i32.sub
+        ctx.body.push(0x22u8) // local.tee $fp
+        write_uleb128(mut ctx.body, fp_local)
+        write_i32_const(mut ctx.body, ctx.stack_limit.to_i32())
+        ctx.body.push(0x49u8) // i32.lt_u
+        ctx.body.push(0x72u8) // i32.or
+        ctx.body.push(0x04u8) // if (void)
+        ctx.body.push(0x40u8)
+        ctx.body.push(0x00u8) // unreachable
+        ctx.body.push(0x0Bu8) // end if
+        ctx.body.push(0x20u8) // local.get $fp
+        write_uleb128(mut ctx.body, fp_local)
+        ctx.body.push(0x24u8) // global.set 0
+        write_uleb128(mut ctx.body, 0)
+    }
+
+    let nb = pr.blocks.len()
+    if nb == 1 {
+        emit_wasm_block_ops(mut ctx, 0, elided)
+    } else if nb > 1 {
+        // Constant-depth (depth=2) structured loop/if dispatcher — 100% valid Wasm 1.0 for ANY CFG!
+        write_i32_const(mut ctx.body, 0)
+        ctx.body.push(0x21u8) // local.set $pc = 0
+        write_uleb128(mut ctx.body, pc_local)
+
+        ctx.body.push(0x03u8) // loop (void)
+        ctx.body.push(0x40u8)
+        for bi in 0..nb {
+            ctx.body.push(0x20u8) // local.get $pc
+            write_uleb128(mut ctx.body, pc_local)
+            write_i32_const(mut ctx.body, bi.to_i32())
+            ctx.body.push(0x46u8) // i32.eq
+            ctx.body.push(0x04u8) // if (void)
+            ctx.body.push(0x40u8)
+            emit_wasm_block_ops(mut ctx, bi, elided)
+            emit_wasm_block_edges(mut ctx, bi)
+            ctx.body.push(0x0Bu8) // end if
+        }
+        ctx.body.push(0x0Bu8) // end loop
+        if ctx.ret_ty.is_some() {
+            ctx.body.push(0x00u8) // unreachable (all paths return cleanly)
+        }
+    }
+
+    ctx.body.push(0x0Bu8) // end func
+
+    if !ctx.error.is_empty() { return .Err(ctx.error) }
+    // Assemble function body: local decls + instructions
+    let full: Vec<u8> = []
+    write_uleb128(mut full, ctx.extra_locals.len().to_u32())
+    for wt in ctx.extra_locals {
+        write_uleb128(mut full, 1)
+        full.push(wt.encoding())
+    }
+    full.append_move(move ctx.body)
+    .Ok(full)
+}
+
+priv fn wasm_trap_if(mut ctx: WasmProcCtx) {
+    ctx.body.push(0x04u8) // if (void)
+    ctx.body.push(0x40u8)
+    ctx.body.push(0x00u8) // unreachable
+    ctx.body.push(0x0Bu8)
+}
+
+priv fn wasm_guard_atom(mut ctx: WasmProcCtx, atom: mallow.ir.PredAtom, signed: bool) {
+    if atom is .Const(k) {
+        ctx.body.push(0x42u8)
+        write_sleb128(mut ctx.body, k)
+        return
+    }
+    for p in ctx.pr.abi_params {
+        if atom is .Param(name) && name == p.name {
+            emit_wasm_get_as(mut ctx, p.val.idx, .I64, signed)
+            return
+        }
+        if atom is .ParamLen(name) && name == p.name && ctx.locals[p.val.idx.to_u64()].aux_idx is .Some(aux) {
+            ctx.body.push(0x20u8)
+            write_uleb128(mut ctx.body, aux)
+            ctx.body.push(0xADu8) // i64.extend_i32_u
+            return
+        }
+    }
+    ctx.error = "invalid requires operand"
+}
+
+priv fn write_i32_const(mut out: Vec<u8>, val: i32) {
+    out.push(0x41u8)
+    write_sleb128(mut out, val.to_i64())
+}
+
+priv fn write_f32_const(mut out: Vec<u8>, f: f32) {
+    let bits = std.f32.to_bits(f)
+    out.push(0x43u8)
+    out.push((bits & 0xFFu32).to_u8())
+    out.push(((bits >> 8) & 0xFFu32).to_u8())
+    out.push(((bits >> 16) & 0xFFu32).to_u8())
+    out.push(((bits >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn wasm_needs_narrow_trunc(ty: mallow.ir.IrType) -> bool {
+    ty.is_narrow_storage() && !ty.is_float()
+}
+
+priv fn emit_wasm_narrow_trunc(mut ctx: WasmProcCtx, ty: mallow.ir.IrType) {
+    if !wasm_needs_narrow_trunc(ty) { return }
+    let bits = mallow.ir.storage_bytes(ty) * 8
+    if ty is .Prim(.Bool) {
+        write_i32_const(mut ctx.body, 0)
+        ctx.body.push(0x47u8) // i32.ne
+    } else if mallow.ir.is_signed_scalar(ty) {
+        let shift = (mallow.ir.compute_bits(ty) - bits.to_u64()).to_i32()
+        write_i32_const(mut ctx.body, shift)
+        ctx.body.push(0x74u8) // i32.shl
+        write_i32_const(mut ctx.body, shift)
+        ctx.body.push(0x75u8) // i32.shr_s
+    } else {
+        write_i32_const(mut ctx.body, mallow.ir.scalar_mask(bits.to_u64()).to_i32())
+        ctx.body.push(0x71u8) // i32.and
+    }
+}
+
+priv fn emit_wasm_truthy_i32(mut ctx: WasmProcCtx, vid: u32) {
+    let slot = ctx.locals[vid.to_u64()]
+    ctx.body.push(0x20u8)
+    write_uleb128(mut ctx.body, slot.idx)
+    match slot.ty {
+        .I64 => {
+            ctx.body.push(0x42u8)
+            write_sleb128(mut ctx.body, 0)
+            ctx.body.push(0x52u8) // i64.ne
+        }
+        .F32 => {
+            write_f32_const(mut ctx.body, 0.0f32)
+            ctx.body.push(0x5Cu8) // f32.ne
+        }
+        _ => {
+            write_i32_const(mut ctx.body, 0)
+            ctx.body.push(0x47u8) // i32.ne
+        }
+    }
+}
+
+priv fn emit_wasm_get_as(mut ctx: WasmProcCtx, vid: u32, want: mallow.isa.WasmValType, signed: bool) {
+    let slot = ctx.locals[vid.to_u64()]
+    ctx.body.push(0x20u8)
+    write_uleb128(mut ctx.body, slot.idx)
+    emit_wasm_coerce(mut ctx, slot.ty, want, signed)
+}
+
+priv fn emit_wasm_coerce(
+    mut ctx: WasmProcCtx,
+    from: mallow.isa.WasmValType,
+    to: mallow.isa.WasmValType,
+    signed: bool
+) {
+    if from == to { return }
+    if from is .I64 && to is .I32 {
+        ctx.body.push(0xA7u8) // i32.wrap_i64
+    } else if from is .I32 && to is .I64 {
+        ctx.body.push(if signed { 0xACu8 } else { 0xADu8 }) // i64.extend_i32_s / _u
+    } else if from is .I32 && to is .F32 {
+        ctx.body.push(if signed { 0xB2u8 } else { 0xB3u8 }) // f32.convert_i32_s / _u
+    } else if from is .I64 && to is .F32 {
+        ctx.body.push(if signed { 0xB4u8 } else { 0xB5u8 }) // f32.convert_i64_s / _u
+    } else if from is .F32 && to is .I32 {
+        ctx.body.push(if signed { 0xA8u8 } else { 0xA9u8 }) // i32.trunc_f32_s / _u
+    } else if from is .F32 && to is .I64 {
+        ctx.body.push(if signed { 0xAEu8 } else { 0xAFu8 }) // i64.trunc_f32_s / _u
+    }
+}
+
+priv fn wasm_is_signed(pr: mallow.ir.IrProc, vid: u32) -> bool {
+    if vid.to_u64() >= pr.vals.len() { return false }
+    mallow.ir.is_signed_scalar(pr.vals[vid.to_u64()].ty)
+}
+
+priv fn wasm_lookup_field_size(idx: mallow.ir.ModuleIndex, layout_name: str, field: str) -> Option<u32> {
+    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
+        for ff in idx.layouts[li].fields {
+            if ff.name == field {
+                return .Some(ff.size)
+            }
+        }
+    }
+    .None
+}
+
+priv fn wasm_lookup_layout_arr_elem_size(
+    idx: mallow.ir.ModuleIndex,
+    layout_name: str,
+    field: str,
+    fallback_stride: u32
+) -> u32 {
+    if (try field.find(".")) is .Ok(dot) {
+        let arr_v: view str = field[0..dot]
+        let inner_v: view str = field[(dot + 1)..]
+        let arr_name = arr_v.to_owned()
+        let inner_name = inner_v.to_owned()
+        if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
+            for ff in idx.layouts[li].fields {
+                if ff.name == arr_name {
+                    if ff.ty is .Array { elem_label, .. } {
+                        if wasm_lookup_field_size(idx, elem_label, inner_name) is .Some(sz) && sz > 0 {
+                            return sz
+                        }
+                    }
+                }
+            }
+        }
+    } else if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
+        for ff in idx.layouts[li].fields {
+            if ff.name == field {
+                if ff.ty is .Array { elem_size, .. } {
+                    return if elem_size == 0 { fallback_stride } else { elem_size }
+                }
+                return if ff.size == 0 { fallback_stride } else { ff.size }
+            }
+        }
+    }
+    fallback_stride
+}
+
+priv fn wasm_slot_scalar_width(sl: mallow.ir.IrSlot, wt: mallow.isa.WasmValType) -> u32 {
+    if sl.ty.is_fat_handle() || (sl.ty is .Ptr { .. }) {
+        return 4
+    }
+    if sl.size == 1 || sl.size == 2 || sl.size == 4 || sl.size == 8 {
+        return sl.size
+    }
+    if wt is .I64 { 8 } else { 4 }
+}
+
+priv fn emit_wasm_mem_addr(mut ctx: WasmProcCtx, base_vid: u32, idx_vid: Option<u32>, stride: u32, disp: u32) {
+    emit_wasm_get_as(mut ctx, base_vid, .I32, false)
+    if idx_vid is .Some(iv) {
+        emit_wasm_get_as(mut ctx, iv, .I32, false)
+        if stride > 1 {
+            write_i32_const(mut ctx.body, stride.to_i32())
+            ctx.body.push(0x6Cu8) // i32.mul
+        }
+        ctx.body.push(0x6Au8) // i32.add
+    }
+    if disp > 0 {
+        write_i32_const(mut ctx.body, disp.to_i32())
+        ctx.body.push(0x6Au8) // i32.add
+    }
+}
+
+priv fn emit_wasm_value_load(mut ctx: WasmProcCtx, bytes: u32, signed: bool, dst: u32) {
+    emit_wasm_load(mut ctx, bytes, signed, ctx.locals[dst.to_u64()].ty)
+    if ctx.pr.vals[dst.to_u64()].ty is .Prim(.Bool) {
+        emit_wasm_narrow_trunc(mut ctx, .Prim(.Bool))
+    }
+}
+
+priv fn emit_wasm_load(mut ctx: WasmProcCtx, bytes: u32, signed: bool, want: mallow.isa.WasmValType) {
+    let loaded: mallow.isa.WasmValType = if bytes == 8 {
+        ctx.body.push(0x29u8) // i64.load
+        write_uleb128(mut ctx.body, 3)
+        write_uleb128(mut ctx.body, 0)
+        .I64
+    } else if bytes == 4 {
+        if want is .F32 {
+            ctx.body.push(0x2Au8) // f32.load
+            write_uleb128(mut ctx.body, 2)
+            write_uleb128(mut ctx.body, 0)
+            .F32
+        } else {
+            ctx.body.push(0x28u8) // i32.load
+            write_uleb128(mut ctx.body, 2)
+            write_uleb128(mut ctx.body, 0)
+            .I32
+        }
+    } else if bytes == 2 {
+        ctx.body.push(if signed { 0x2Eu8 } else { 0x2Fu8 }) // i32.load16_s / _u
+        write_uleb128(mut ctx.body, 1)
+        write_uleb128(mut ctx.body, 0)
+        .I32
+    } else {
+        ctx.body.push(if signed { 0x2Cu8 } else { 0x2Du8 }) // i32.load8_s / _u
+        write_uleb128(mut ctx.body, 0)
+        write_uleb128(mut ctx.body, 0)
+        .I32
+    }
+    emit_wasm_coerce(mut ctx, loaded, want, signed)
+}
+
+priv fn emit_wasm_store(mut ctx: WasmProcCtx, val_vid: u32, bytes: u32) {
+    if bytes == 8 {
+        emit_wasm_get_as(mut ctx, val_vid, .I64, wasm_is_signed(ctx.pr, val_vid))
+        ctx.body.push(0x37u8) // i64.store
+        write_uleb128(mut ctx.body, 3)
+        write_uleb128(mut ctx.body, 0)
+    } else if bytes == 4 {
+        if ctx.locals[val_vid.to_u64()].ty is .F32 {
+            emit_wasm_get_as(mut ctx, val_vid, .F32, false)
+            ctx.body.push(0x38u8) // f32.store
+        } else {
+            emit_wasm_get_as(mut ctx, val_vid, .I32, false)
+            ctx.body.push(0x36u8) // i32.store
+        }
+        write_uleb128(mut ctx.body, 2)
+        write_uleb128(mut ctx.body, 0)
+    } else if bytes == 2 {
+        emit_wasm_get_as(mut ctx, val_vid, .I32, false)
+        ctx.body.push(0x3Bu8) // i32.store16
+        write_uleb128(mut ctx.body, 1)
+        write_uleb128(mut ctx.body, 0)
+    } else {
+        emit_wasm_get_as(mut ctx, val_vid, .I32, false)
+        ctx.body.push(0x3Au8) // i32.store8
+        write_uleb128(mut ctx.body, 0)
+        write_uleb128(mut ctx.body, 0)
+    }
+}
+
+priv fn emit_wasm_block_ops(mut ctx: WasmProcCtx, bi: u64, elided: Set<u64>) {
+    let blk = ctx.pr.blocks[bi]
+    let s = blk.op_start.to_u64()
+    let e = s + blk.op_len.to_u64()
+    for oi in s..e {
+        if elided.contains(oi) { continue }
+        let op = ctx.pr.ops[oi].clone()
+        emit_wasm_op(mut ctx, op)
+    }
+}
+
+priv fn emit_wasm_block_edges(mut ctx: WasmProcCtx, bi: u64) {
+    let true_ei: Option<u64> = .None
+    let false_ei: Option<u64> = .None
+    let uncond_ei: Option<u64> = .None
+    for ei in 0..ctx.pr.edges.len() {
+        let e = ctx.pr.edges[ei]
+        if e.from.idx.to_u64() == bi {
+            match e.kind {
+                .CondTrue(_) => true_ei = .Some(ei)
+                .CondFalse(_) => false_ei = .Some(ei)
+                .Uncond | .Fallthrough => uncond_ei = .Some(ei)
+            }
+        }
+    }
+    if true_ei is .Some(tei) {
+        let te = ctx.pr.edges[tei]
+        let cv = if te.kind is .CondTrue(v) { v.idx } else { 0u32 }
+        emit_wasm_truthy_i32(mut ctx, cv)
+        ctx.body.push(0x04u8) // if (void)
+        ctx.body.push(0x40u8)
+        emit_wasm_edge_moves(mut ctx, te.to.idx, te.args.clone())
+        write_i32_const(mut ctx.body, te.to.idx.to_i32())
+        ctx.body.push(0x21u8)
+        write_uleb128(mut ctx.body, ctx.pc_local)
+        ctx.body.push(0x0Cu8) // br 2 -> loop
+        write_uleb128(mut ctx.body, 2)
+        if false_ei is .Some(fei) {
+            let fe = ctx.pr.edges[fei]
+            ctx.body.push(0x05u8) // else
+            emit_wasm_edge_moves(mut ctx, fe.to.idx, fe.args.clone())
+            write_i32_const(mut ctx.body, fe.to.idx.to_i32())
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, ctx.pc_local)
+            ctx.body.push(0x0Cu8) // br 2 -> loop
+            write_uleb128(mut ctx.body, 2)
+        }
+        ctx.body.push(0x0Bu8) // end if
+    } else if uncond_ei is .Some(uei) {
+        let ue = ctx.pr.edges[uei]
+        emit_wasm_edge_moves(mut ctx, ue.to.idx, ue.args.clone())
+        write_i32_const(mut ctx.body, ue.to.idx.to_i32())
+        ctx.body.push(0x21u8)
+        write_uleb128(mut ctx.body, ctx.pc_local)
+        ctx.body.push(0x0Cu8) // br 1 -> loop
+        write_uleb128(mut ctx.body, 1)
+    }
+}
+
+priv fn emit_wasm_edge_moves(mut ctx: WasmProcCtx, dst_bb: u32, args: Vec<mallow.ir.ValId>) {
+    let params = ctx.pr.blocks[dst_bb.to_u64()].params
+    if args.is_empty() || args.len() != params.len() { return }
+    // True simultaneous parallel copy using the Wasm value stack: push all args, then pop in reverse!
+    for k in 0..params.len() {
+        let a = args[k].idx
+        let p = params[k].idx
+        if a == p { continue }
+        let dslot = ctx.locals[p.to_u64()]
+        emit_wasm_get_as(mut ctx, a, dslot.ty, wasm_is_signed(ctx.pr, a))
+        if ctx.locals[a.to_u64()].aux_idx is .Some(sa) {
+            if dslot.aux_idx is .Some(_) {
+                ctx.body.push(0x20u8)
+                write_uleb128(mut ctx.body, sa)
+            }
+        }
+    }
+    let k = params.len()
+    while k > 0 {
+        k -= 1
+        let a = args[k].idx
+        let p = params[k].idx
+        if a == p { continue }
+        let dslot = ctx.locals[p.to_u64()]
+        if ctx.locals[a.to_u64()].aux_idx is .Some(_) {
+            if dslot.aux_idx is .Some(da) {
+                ctx.body.push(0x21u8)
+                write_uleb128(mut ctx.body, da)
+            }
+        }
+        ctx.body.push(0x21u8)
+        write_uleb128(mut ctx.body, dslot.idx)
+    }
+}
+
+priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
+    match op {
+        .Const { dst, value, float_text, .. } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            match dslot.ty {
+                .I64 => {
+                    ctx.body.push(0x42u8)
+                    write_sleb128(mut ctx.body, value)
+                }
+                .F32 => {
+                    let f: f32 = if !float_text.is_empty() {
+                        let parsed: Option<f32> = try std.num.parse_f32(float_text)
+                        parsed ?? 0.0f32
+                    } else {
+                        value.to_f32()
+                    }
+                    write_f32_const(mut ctx.body, f)
+                }
+                _ => {
+                    write_i32_const(mut ctx.body, value.to_u32().to_i32())
+                }
+            }
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .Copy { dst, src } | .PoolTagCast { dst, src, .. } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            emit_wasm_get_as(mut ctx, src.idx, dslot.ty, wasm_is_signed(ctx.pr, src.idx))
+            let ty = ctx.pr.vals[dst.idx.to_u64()].ty
+            if op is .Copy { .. } && dslot.ty is .I32 && ty.narrows_copy_from(ctx.pr.vals[src.idx.to_u64()].ty) {
+                if ty is .Prim(.Bool) {
+                    write_i32_const(mut ctx.body, 1)
+                    ctx.body.push(0x71u8) // i32.and
+                } else { emit_wasm_narrow_trunc(mut ctx, ty) }
+            }
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+            if ctx.locals[src.idx.to_u64()].aux_idx is .Some(sa) {
+                if dslot.aux_idx is .Some(da) {
+                    ctx.body.push(0x20u8)
+                    write_uleb128(mut ctx.body, sa)
+                    ctx.body.push(0x21u8)
+                    write_uleb128(mut ctx.body, da)
+                }
+            }
+        }
+        .Cast { dst, src, to_ty } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            if to_ty is .Prim(.Bool) {
+                // Test the full operand before i32.wrap_i64 or float conversion.
+                emit_wasm_truthy_i32(mut ctx, src.idx)
+            } else {
+                let signed = if ctx.locals[src.idx.to_u64()].ty is .F32 {
+                    mallow.ir.is_signed_scalar(to_ty)
+                } else { wasm_is_signed(ctx.pr, src.idx) }
+                emit_wasm_get_as(mut ctx, src.idx, dslot.ty, signed)
+                if dslot.ty is .I32 { emit_wasm_narrow_trunc(mut ctx, to_ty) }
+            }
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .Select { dst, cond, true_val, false_val } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            emit_wasm_get_as(mut ctx, true_val.idx, dslot.ty, wasm_is_signed(ctx.pr, true_val.idx))
+            emit_wasm_get_as(mut ctx, false_val.idx, dslot.ty, wasm_is_signed(ctx.pr, false_val.idx))
+            emit_wasm_get_as(mut ctx, cond.idx, .I32, false)
+            ctx.body.push(0x1Bu8) // select
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .UnOp { dst, op: uop, operand } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let dty = ctx.pr.vals[dst.idx.to_u64()].ty
+            let is64 = dslot.ty is .I64
+            match uop {
+                .Neg => {
+                    if dslot.ty is .F32 {
+                        emit_wasm_get_as(mut ctx, operand.idx, .F32, true)
+                        ctx.body.push(0x8Cu8) // f32.neg
+                    } else {
+                        if is64 {
+                            ctx.body.push(0x42u8)
+                            write_sleb128(mut ctx.body, 0)
+                        } else {
+                            write_i32_const(mut ctx.body, 0)
+                        }
+                        emit_wasm_get_as(mut ctx, operand.idx, dslot.ty, true)
+                        ctx.body.push(if is64 { 0x7Du8 } else { 0x6Bu8 })
+                        if dslot.ty is .I32 {
+                            emit_wasm_narrow_trunc(mut ctx, dty)
+                        }
+                    }
+                }
+                .BitNot => {
+                    if dty is .Prim(.Bool) || ctx.pr.vals[operand.idx.to_u64()].ty is .Prim(.Bool) {
+                        emit_wasm_get_as(mut ctx, operand.idx, .I32, false)
+                        write_i32_const(mut ctx.body, 1)
+                        ctx.body.push(0x73u8) // i32.xor
+                        write_i32_const(mut ctx.body, 1)
+                        ctx.body.push(0x71u8) // i32.and
+                        emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
+                        ctx.body.push(0x21u8)
+                        write_uleb128(mut ctx.body, dslot.idx)
+                        return
+                    }
+                    emit_wasm_get_as(mut ctx, operand.idx, dslot.ty, false)
+                    if is64 {
+                        ctx.body.push(0x42u8)
+                        write_sleb128(mut ctx.body, -1)
+                    } else {
+                        write_i32_const(mut ctx.body, -1)
+                    }
+                    ctx.body.push(if is64 { 0x85u8 } else { 0x73u8 })
+                    if dslot.ty is .I32 {
+                        emit_wasm_narrow_trunc(mut ctx, dty)
+                    }
+                }
+                .Not => {
+                    emit_wasm_truthy_i32(mut ctx, operand.idx)
+                    ctx.body.push(0x45u8) // i32.eqz
+                    emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
+                }
+                .AddrOf => emit_wasm_get_as(mut ctx, operand.idx, dslot.ty, false)
+            }
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .BinOp { dst, op: bop, lhs, rhs } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let dty = ctx.pr.vals[dst.idx.to_u64()].ty
+            let is_cmp = bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+            let is_logic = bop is .And | .Or
+            if is_logic {
+                emit_wasm_truthy_i32(mut ctx, lhs.idx)
+                emit_wasm_truthy_i32(mut ctx, rhs.idx)
+                ctx.body.push(if bop is .And { 0x71u8 } else { 0x72u8 })
+                emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
+                ctx.body.push(0x21u8)
+                write_uleb128(mut ctx.body, dslot.idx)
+                return
+            }
+            let lt = ctx.locals[lhs.idx.to_u64()].ty
+            let rt = ctx.locals[rhs.idx.to_u64()].ty
+            let work_ty: mallow.isa.WasmValType = if is_cmp {
+                if lt is .F32 || rt is .F32 {
+                    .F32
+                } else if lt is .I64 || rt is .I64 {
+                    .I64
+                } else {
+                    .I32
+                }
+            } else {
+                dslot.ty
+            }
+            let l_sgn = wasm_is_signed(ctx.pr, lhs.idx)
+            let r_sgn = wasm_is_signed(ctx.pr, rhs.idx)
+            let sgn = l_sgn || (r_sgn && !(bop is .Shr))
+            emit_wasm_get_as(mut ctx, lhs.idx, work_ty, l_sgn)
+            emit_wasm_get_as(mut ctx, rhs.idx, work_ty, r_sgn)
+            if work_ty is .F32 {
+                let fop: u8 = match bop {
+                    .Add => 0x92u8 // f32.add
+                    .Sub => 0x93u8 // f32.sub
+                    .Mul => 0x94u8 // f32.mul
+                    .Div => 0x95u8 // f32.div
+                    .Eq => 0x5Bu8  // f32.eq
+                    .Ne => 0x5Cu8  // f32.ne
+                    .Lt => 0x5Du8  // f32.lt
+                    .Gt => 0x5Eu8  // f32.gt
+                    .Le => 0x5Fu8  // f32.le
+                    .Ge => 0x60u8  // f32.ge
+                    _ => {
+                        ctx.error = "unsupported f32 operator '${bop.symbol()}'"
+                        return
+                    }
+                }
+                ctx.body.push(fop)
+                if is_cmp {
+                    emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
+                }
+                ctx.body.push(0x21u8)
+                write_uleb128(mut ctx.body, dslot.idx)
+                return
+            }
+            let is64 = work_ty is .I64
+            let opcode: u8 = match bop {
+                .Add => if is64 { 0x7Cu8 } else { 0x6Au8 }
+                .Sub => if is64 { 0x7Du8 } else { 0x6Bu8 }
+                .Mul => if is64 { 0x7Eu8 } else { 0x6Cu8 }
+                .Div => if is64 { if sgn { 0x7Fu8 } else { 0x80u8 } } else { if sgn { 0x6Du8 } else { 0x6Eu8 } }
+                .Rem => if is64 { if sgn { 0x81u8 } else { 0x82u8 } } else { if sgn { 0x6Fu8 } else { 0x70u8 } }
+                .BitAnd => if is64 { 0x83u8 } else { 0x71u8 }
+                .BitOr => if is64 { 0x84u8 } else { 0x72u8 }
+                .BitXor => if is64 { 0x85u8 } else { 0x73u8 }
+                .Shl => if is64 { 0x86u8 } else { 0x74u8 }
+                .Shr => if is64 { if sgn { 0x87u8 } else { 0x88u8 } } else { if sgn { 0x75u8 } else { 0x76u8 } }
+                .Eq => if is64 { 0x51u8 } else { 0x46u8 }
+                .Ne => if is64 { 0x52u8 } else { 0x47u8 }
+                .Lt => if is64 { if sgn { 0x53u8 } else { 0x54u8 } } else { if sgn { 0x48u8 } else { 0x49u8 } }
+                .Gt => if is64 { if sgn { 0x55u8 } else { 0x56u8 } } else { if sgn { 0x4Au8 } else { 0x4Bu8 } }
+                .Le => if is64 { if sgn { 0x57u8 } else { 0x58u8 } } else { if sgn { 0x4Cu8 } else { 0x4Du8 } }
+                .Ge => if is64 { if sgn { 0x59u8 } else { 0x5Au8 } } else { if sgn { 0x4Eu8 } else { 0x4Fu8 } }
+                .And | .Or => {
+                    ctx.error = "logical operator reached integer ALU"
+                    return
+                }
+            }
+            ctx.body.push(opcode)
+            if is_cmp {
+                emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
+            } else if dslot.ty is .I32 && wasm_needs_narrow_trunc(dty) {
+                emit_wasm_narrow_trunc(mut ctx, dty)
+            }
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .LoadSlice { dst, base, index, elem_size } | .LoadLe { dst, base, index, bytes: elem_size } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let esz = if elem_size == 0 { 1 } else { elem_size }
+            let stride = if op is .LoadLe { .. } { 1 } else { esz }
+            emit_wasm_mem_addr(mut ctx, base.idx, .Some(index.idx), stride, 0)
+            emit_wasm_value_load(mut ctx, esz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .StoreSlice { base, index, val, elem_size } => {
+            let esz = if elem_size == 0 { 1 } else { elem_size }
+            emit_wasm_mem_addr(mut ctx, base.idx, .Some(index.idx), esz, 0)
+            emit_wasm_store(mut ctx, val.idx, esz)
+        }
+        .LoadPoolField { dst, pool, index, layout_name, field, offset } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let .Some(esz) = ctx.index.resolve_pointee_size(layout_name) else {
+                ctx.error = "unknown pool layout '$layout_name'"
+                return
+            }
+            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
+                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[dst.idx.to_u64()].ty).0
+            emit_wasm_mem_addr(mut ctx, pool.idx, .Some(index.idx), esz, offset)
+            if fsz == 0 { ctx.error = "unknown field size"; return }
+            emit_wasm_value_load(mut ctx, fsz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .StorePoolField { pool, index, layout_name, field, offset, val } => {
+            let .Some(esz) = ctx.index.resolve_pointee_size(layout_name) else {
+                ctx.error = "unknown pool layout '$layout_name'"
+                return
+            }
+            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
+                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[val.idx.to_u64()].ty).0
+            emit_wasm_mem_addr(mut ctx, pool.idx, .Some(index.idx), esz, offset)
+            if fsz == 0 { ctx.error = "unknown field size"; return }
+            emit_wasm_store(mut ctx, val.idx, fsz)
+        }
+        .LoadLayoutField { dst, base, layout_name, field, offset } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            if layout_name == "fat_handle" && field == "len" {
+                if ctx.locals[base.idx.to_u64()].aux_idx is .Some(li) {
+                    ctx.body.push(0x20u8)
+                    write_uleb128(mut ctx.body, li)
+                    emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
+                    ctx.body.push(0x21u8)
+                    write_uleb128(mut ctx.body, dslot.idx)
+                }
+                return
+            }
+            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
+                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[dst.idx.to_u64()].ty).0
+            emit_wasm_mem_addr(mut ctx, base.idx, .None, 1, offset)
+            if fsz == 0 { ctx.error = "unknown field size"; return }
+            emit_wasm_value_load(mut ctx, fsz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .StoreLayoutField { base, layout_name, field, offset, val } => {
+            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
+                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[val.idx.to_u64()].ty).0
+            emit_wasm_mem_addr(mut ctx, base.idx, .None, 1, offset)
+            if fsz == 0 { ctx.error = "unknown field size"; return }
+            emit_wasm_store(mut ctx, val.idx, fsz)
+        }
+        .LoadLayoutArr { dst, base, layout_name, field, index, base_offset, elem_size } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let stride = if elem_size == 0 { 1 } else { elem_size }
+            let fsz = wasm_lookup_layout_arr_elem_size(ctx.index, layout_name, field, stride)
+            emit_wasm_mem_addr(mut ctx, base.idx, .Some(index.idx), stride, base_offset)
+            emit_wasm_value_load(mut ctx, if fsz == 0 { stride } else { fsz }, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .StoreLayoutArr { base, layout_name, field, index, base_offset, elem_size, val } => {
+            let stride = if elem_size == 0 { 1 } else { elem_size }
+            let fsz = wasm_lookup_layout_arr_elem_size(ctx.index, layout_name, field, stride)
+            emit_wasm_mem_addr(mut ctx, base.idx, .Some(index.idx), stride, base_offset)
+            emit_wasm_store(mut ctx, val.idx, if fsz == 0 { stride } else { fsz })
+        }
+        .SlotLoad { dst, slot } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let sl = ctx.pr.slots[slot.idx.to_u64()]
+            let off = ctx.slot_offsets[slot.idx.to_u64()]
+            ctx.body.push(0x20u8)
+            write_uleb128(mut ctx.body, ctx.fp_local)
+            if off > 0 {
+                write_i32_const(mut ctx.body, off.to_i32()); ctx.body.push(0x6Au8)
+            }
+            let sz = wasm_slot_scalar_width(sl, dslot.ty)
+            emit_wasm_value_load(mut ctx, sz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
+            ctx.body.push(0x21u8)
+            write_uleb128(mut ctx.body, dslot.idx)
+            if dslot.aux_idx is .Some(da) {
+                ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
+                write_i32_const(mut ctx.body, (off + 4).to_i32()); ctx.body.push(0x6Au8)
+                emit_wasm_load(mut ctx, 4, false, .I32)
+                ctx.body.push(0x21u8); write_uleb128(mut ctx.body, da)
+            }
+        }
+        .SlotStore { slot, val } => {
+            let vslot = ctx.locals[val.idx.to_u64()]
+            let sl = ctx.pr.slots[slot.idx.to_u64()]
+            let off = ctx.slot_offsets[slot.idx.to_u64()]
+            ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
+            if off > 0 {
+                write_i32_const(mut ctx.body, off.to_i32()); ctx.body.push(0x6Au8)
+            }
+            let sz = wasm_slot_scalar_width(sl, vslot.ty)
+            emit_wasm_store(mut ctx, val.idx, sz)
+            if vslot.aux_idx is .Some(va) {
+                ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
+                write_i32_const(mut ctx.body, (off + 4).to_i32()); ctx.body.push(0x6Au8)
+                ctx.body.push(0x20u8); write_uleb128(mut ctx.body, va)
+                ctx.body.push(0x36u8); write_uleb128(mut ctx.body, 2); write_uleb128(mut ctx.body, 0)
+            }
+        }
+        .SlotArrLoad { dst, slot, index } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let sl = ctx.pr.slots[slot.idx.to_u64()]
+            let off = ctx.slot_offsets[slot.idx.to_u64()]
+            let esz: u32 = if sl.ty is .Array { elem_size, .. } { elem_size } else { 4 }
+            ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
+            emit_wasm_get_as(mut ctx, index.idx, .I32, false)
+            if esz > 1 { write_i32_const(mut ctx.body, esz.to_i32()); ctx.body.push(0x6Cu8) }
+            ctx.body.push(0x6Au8)
+            if off > 0 { write_i32_const(mut ctx.body, off.to_i32()); ctx.body.push(0x6Au8) }
+            emit_wasm_value_load(mut ctx, esz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
+            ctx.body.push(0x21u8); write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .SlotArrStore { slot, index, val } => {
+            let sl = ctx.pr.slots[slot.idx.to_u64()]
+            let off = ctx.slot_offsets[slot.idx.to_u64()]
+            let esz: u32 = if sl.ty is .Array { elem_size, .. } { elem_size } else { 4 }
+            ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
+            emit_wasm_get_as(mut ctx, index.idx, .I32, false)
+            if esz > 1 { write_i32_const(mut ctx.body, esz.to_i32()); ctx.body.push(0x6Cu8) }
+            ctx.body.push(0x6Au8)
+            if off > 0 { write_i32_const(mut ctx.body, off.to_i32()); ctx.body.push(0x6Au8) }
+            emit_wasm_store(mut ctx, val.idx, esz)
+        }
+        .GlobalAddr { dst, gid, .. } => {
+            let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            write_i32_const(mut ctx.body, addr.to_i32())
+            emit_wasm_coerce(mut ctx, .I32, dslot.ty, false)
+            ctx.body.push(0x21u8); write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .LoadGlobal { dst, gid, index, elem_size, signed, .. } => {
+            let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let esz = if elem_size == 0 { 1 } else { elem_size }
+            write_i32_const(mut ctx.body, addr.to_i32())
+            emit_wasm_get_as(mut ctx, index.idx, .I32, false)
+            if esz > 1 { write_i32_const(mut ctx.body, esz.to_i32()); ctx.body.push(0x6Cu8) }
+            ctx.body.push(0x6Au8)
+            emit_wasm_value_load(mut ctx, esz, signed, dst.idx)
+            ctx.body.push(0x21u8); write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .StoreGlobal { gid, index, elem_size, val, .. } => {
+            let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            let esz = if elem_size == 0 { 1 } else { elem_size }
+            write_i32_const(mut ctx.body, addr.to_i32())
+            emit_wasm_get_as(mut ctx, index.idx, .I32, false)
+            if esz > 1 { write_i32_const(mut ctx.body, esz.to_i32()); ctx.body.push(0x6Cu8) }
+            ctx.body.push(0x6Au8)
+            emit_wasm_store(mut ctx, val.idx, esz)
+        }
+        .LoadGlobalField { dst, gid, index, stride, field_offset, field_size, signed, .. } => {
+            let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let esz = if stride == 0 { 1 } else { stride }
+            let fsz = if field_size == 0 { 4 } else { field_size }
+            write_i32_const(mut ctx.body, addr.to_i32())
+            emit_wasm_get_as(mut ctx, index.idx, .I32, false)
+            if esz > 1 { write_i32_const(mut ctx.body, esz.to_i32()); ctx.body.push(0x6Cu8) }
+            ctx.body.push(0x6Au8)
+            if field_offset > 0 { write_i32_const(mut ctx.body, field_offset.to_i32()); ctx.body.push(0x6Au8) }
+            emit_wasm_value_load(mut ctx, fsz, signed, dst.idx)
+            ctx.body.push(0x21u8); write_uleb128(mut ctx.body, dslot.idx)
+        }
+        .StoreGlobalField { gid, index, stride, field_offset, field_size, val, .. } => {
+            let addr = ctx.global_addrs.get_cloned(gid) ?? 1024u32
+            let esz = if stride == 0 { 1 } else { stride }
+            let fsz = if field_size == 0 { 4 } else { field_size }
+            write_i32_const(mut ctx.body, addr.to_i32())
+            emit_wasm_get_as(mut ctx, index.idx, .I32, false)
+            if esz > 1 { write_i32_const(mut ctx.body, esz.to_i32()); ctx.body.push(0x6Cu8) }
+            ctx.body.push(0x6Au8)
+            if field_offset > 0 { write_i32_const(mut ctx.body, field_offset.to_i32()); ctx.body.push(0x6Au8) }
+            emit_wasm_store(mut ctx, val.idx, fsz)
+        }
+        .Call { dst, callee, args } => {
+            // Built-in `min` / `max` / `min_u64` / `max_u64` lowered directly via Wasm `select` / `f32.min` / `f32.max`!
+            if is_min_max_intrinsic(ctx.index, callee) && args.len() == 2 {
+                if dst is .Some(dv) {
+                    let dslot = ctx.locals[dv.idx.to_u64()]
+                    let a0 = args[0].idx
+                    let a1 = args[1].idx
+                    let is_min = callee == "min" || callee == "min_u64"
+                    let s0 = wasm_is_signed(ctx.pr, a0)
+                    let s1 = wasm_is_signed(ctx.pr, a1)
+                    if dslot.ty is .F32 {
+                        emit_wasm_get_as(mut ctx, a0, .F32, s0)
+                        emit_wasm_get_as(mut ctx, a1, .F32, s1)
+                        ctx.body.push(if is_min { 0x96u8 } else { 0x97u8 }) // f32.min / f32.max
+                    } else {
+                        let force_u64 = callee == "min_u64" || callee == "max_u64"
+                        let work_ty: mallow.isa.WasmValType = if force_u64 { .I64 } else { dslot.ty }
+                        let is64 = work_ty is .I64
+                        let sgn = !force_u64 && (wasm_is_signed(ctx.pr, dv.idx) || s0 || s1)
+                        emit_wasm_get_as(mut ctx, a0, work_ty, s0)
+                        emit_wasm_get_as(mut ctx, a1, work_ty, s1)
+                        emit_wasm_get_as(mut ctx, a0, work_ty, s0)
+                        emit_wasm_get_as(mut ctx, a1, work_ty, s1)
+                        let cmp_op: u8 = if is_min {
+                            if is64 {
+                                if sgn { 0x53u8 } else { 0x54u8 } // i64.lt_s / i64.lt_u
+                            } else {
+                                if sgn { 0x48u8 } else { 0x49u8 } // i32.lt_s / i32.lt_u
+                            }
+                        } else {
+                            if is64 {
+                                if sgn { 0x55u8 } else { 0x56u8 } // i64.gt_s / i64.gt_u
+                            } else {
+                                if sgn { 0x4Au8 } else { 0x4Bu8 } // i32.gt_s / i32.gt_u
+                            }
+                        }
+                        ctx.body.push(cmp_op)
+                        ctx.body.push(0x1Bu8) // select
+                        emit_wasm_coerce(mut ctx, work_ty, dslot.ty, sgn)
+                        if force_u64 && dslot.ty is .I32 {
+                            emit_wasm_narrow_trunc(mut ctx, ctx.pr.vals[dv.idx.to_u64()].ty)
+                        }
+                    }
+                    ctx.body.push(0x21u8)
+                    write_uleb128(mut ctx.body, dslot.idx)
+                }
+                return
+            }
+            if !ctx.index.proc_by_name.contains(callee) && callee == "sqrt_f32" && args.len() == 1 {
+                if dst is .Some(dv) {
+                    let dslot = ctx.locals[dv.idx.to_u64()]
+                    emit_wasm_get_as(mut ctx, args[0].idx, .F32, wasm_is_signed(ctx.pr, args[0].idx))
+                    ctx.body.push(0x91u8) // f32.sqrt
+                    emit_wasm_coerce(mut ctx, .F32, dslot.ty, false)
+                    ctx.body.push(0x21u8)
+                    write_uleb128(mut ctx.body, dslot.idx)
+                }
+                return
+            }
+            if !ctx.index.proc_by_name.contains(callee) && (callee == "fma" || callee == "fma_f32") && args.len() == 3 {
+                if dst is .Some(dv) {
+                    let dslot = ctx.locals[dv.idx.to_u64()]
+                    emit_wasm_get_as(mut ctx, args[0].idx, .F32, false)
+                    emit_wasm_get_as(mut ctx, args[1].idx, .F32, false)
+                    ctx.body.push(0x94u8) // f32.mul
+                    emit_wasm_get_as(mut ctx, args[2].idx, .F32, false)
+                    ctx.body.push(0x92u8) // f32.add
+                    emit_wasm_coerce(mut ctx, .F32, dslot.ty, false)
+                    ctx.body.push(0x21u8)
+                    write_uleb128(mut ctx.body, dslot.idx)
+                }
+                return
+            }
+
+            if ctx.proc_indices.get_cloned(callee) is .Some(fidx) {
+                let sig_opt: Option<mallow.ir.FrozenProcSig> = if ctx.index.proc_by_name.get_cloned(callee) is .Some(pi) {
+                    .Some(ctx.index.procs[pi].clone())
+                } else {
+                    .None
+                }
+                for k in 0..args.len() {
+                    let a = args[k]
+                    let aslot = ctx.locals[a.idx.to_u64()]
+                    if sig_opt is .Some(sig) && k < sig.params.len() {
+                        let pty = sig.params[k].ty
+                        if pty.is_fat_handle() {
+                            emit_wasm_get_as(mut ctx, a.idx, .I32, false)
+                            if aslot.aux_idx is .Some(ax) {
+                                ctx.body.push(0x20u8)
+                                write_uleb128(mut ctx.body, ax)
+                            } else {
+                                write_i32_const(mut ctx.body, 0)
+                            }
+                        } else {
+                            let want_wt = mallow.isa.wasm_scalar_type(pty) ?? aslot.ty
+                            let coerce_sgn = if aslot.ty is .F32 {
+                                mallow.ir.is_signed_scalar(pty)
+                            } else {
+                                wasm_is_signed(ctx.pr, a.idx)
+                            }
+                            emit_wasm_get_as(mut ctx, a.idx, want_wt, coerce_sgn)
+                            if want_wt is .I32 && wasm_needs_narrow_trunc(pty) {
+                                emit_wasm_narrow_trunc(mut ctx, pty)
+                            }
+                        }
+                    } else {
+                        ctx.body.push(0x20u8); write_uleb128(mut ctx.body, aslot.idx)
+                        if aslot.aux_idx is .Some(ax) {
+                            ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ax)
+                        }
+                    }
+                }
+                ctx.body.push(0x10u8) // call
+                write_uleb128(mut ctx.body, fidx)
+                let callee_ret_wt: Option<mallow.isa.WasmValType> = if sig_opt is .Some(sig) {
+                    mallow.isa.wasm_scalar_type(sig.ret_ty)
+                } else if dst is .Some(dv) {
+                    .Some(ctx.locals[dv.idx.to_u64()].ty)
+                } else {
+                    .None
+                }
+                if callee_ret_wt is .Some(rwt) {
+                    if dst is .Some(dv) {
+                        let dslot = ctx.locals[dv.idx.to_u64()]
+                        let ret_sgn = if sig_opt is .Some(sig) { mallow.ir.is_signed_scalar(sig.ret_ty) } else { false }
+                        emit_wasm_coerce(mut ctx, rwt, dslot.ty, ret_sgn)
+                        ctx.body.push(0x21u8); write_uleb128(mut ctx.body, dslot.idx)
+                    } else {
+                        ctx.body.push(0x1Au8) // drop unused return value
+                    }
+                }
+            } else {
+                ctx.error = "unsupported call '$callee'"
+            }
+        }
+        .CheckAssert { cond, is_static } => {
+            if is_static { return }
+            emit_wasm_truthy_i32(mut ctx, cond.idx)
+            ctx.body.push(0x45u8) // i32.eqz
+            ctx.body.push(0x04u8) // if (void)
+            ctx.body.push(0x40u8)
+            ctx.body.push(0x00u8) // unreachable
+            ctx.body.push(0x0Bu8) // end
+        }
+        .Return { value } => {
+            if ctx.pr.slot_frame_bytes > 0 {
+                ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
+                write_i32_const(mut ctx.body, ctx.pr.slot_frame_bytes.to_i32())
+                ctx.body.push(0x6Au8)
+                ctx.body.push(0x24u8); write_uleb128(mut ctx.body, 0)
+            }
+            if ctx.ret_ty is .Some(rt) {
+                if value is .Some(rv) {
+                    let vslot = ctx.locals[rv.idx.to_u64()]
+                    let coerce_sgn = if vslot.ty is .F32 {
+                        mallow.ir.is_signed_scalar(ctx.pr.ret_ty)
+                    } else {
+                        wasm_is_signed(ctx.pr, rv.idx)
+                    }
+                    emit_wasm_get_as(mut ctx, rv.idx, rt, coerce_sgn)
+                    if rt is .I32 && wasm_needs_narrow_trunc(ctx.pr.ret_ty) {
+                        emit_wasm_narrow_trunc(mut ctx, ctx.pr.ret_ty)
+                    }
+                } else {
+                    match rt {
+                        .I64 => { ctx.body.push(0x42u8); write_sleb128(mut ctx.body, 0) }
+                        .F32 => write_f32_const(mut ctx.body, 0.0f32)
+                        _ => write_i32_const(mut ctx.body, 0)
+                    }
+                }
+            }
+            ctx.body.push(0x0Fu8) // return
+        }
+        .VecLoad4 { .. } | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. }
+        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .ScalarBitOp { .. }
+        | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .IoSubmit { .. }
+        | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait | .InlineAsm { .. } => {
+            ctx.error = "unsupported MwIr operation on wasm32"
+        }
+    }
+}
+
+priv fn write_wasm_section(mut out: Vec<u8>, id: u8, payload: Vec<u8>) {
+    out.push(id)
+    write_uleb128(mut out, payload.len().to_u32())
+    for b in payload {
+        out.push(b)
+    }
+}
+
+/// Exact unsigned LEB128 encoding for WebAssembly binary sections & operands.
+pub fn write_uleb128(mut out: Vec<u8>, val: u32) {
+    let v = val
+    while true {
+        let byte = (v & 0x7Fu32).to_u8()
+        v >>= 7
+        if v != 0 {
+            out.push(byte | 0x80u8)
+        } else {
+            out.push(byte)
+            break
+        }
+    }
+}
+
+/// Exact signed LEB128 encoding for WebAssembly `i32.const` / `i64.const`.
+pub fn write_sleb128(mut out: Vec<u8>, val: i64) {
+    let v = val
+    while true {
+        let byte = (v & 0x7F).to_u8()
+        v >>= 7
+        let sign_bit = (byte & 0x40u8) != 0
+        if (v == 0 && !sign_bit) || (v == -1 && sign_bit) {
+            out.push(byte)
+            break
+        } else {
+            out.push(byte | 0x80u8)
+        }
+    }
+}
+
+priv fn read_uleb128(bytes: Vec<u8>, mut pos: u64) -> Option<u32> {
+    let res: u32 = 0
+    let shift: u32 = 0
+    while pos < bytes.len() && shift < 35 {
+        let b = bytes[pos]
+        pos += 1
+        res |= ((b & 0x7Fu8).to_u32()) << shift
+        if (b & 0x80u8) == 0 {
+            return .Some(res)
+        }
+        shift += 7
+    }
+    .None
+}
+
+/// Decode a binary `.wasm` module header & section directory for self-checking tests.
+pub fn decode_wasm_summary(bytes: Vec<u8>) -> WasmDecodedSummary {
+    let section_ids: Vec<u8> = []
+    let export_names: Vec<str> = []
+    if bytes.len() < 8 {
+        return WasmDecodedSummary {
+            valid_header: false, version: 0, section_ids,
+            type_count: 0, func_count: 0, export_names, data_count: 0
+        }
+    }
+    let valid_magic = bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6D
+    let version = bytes[4].to_u32()
+        | (bytes[5].to_u32() << 8)
+        | (bytes[6].to_u32() << 16)
+        | (bytes[7].to_u32() << 24)
+    let type_count: u32 = 0
+    let func_count: u32 = 0
+    let data_count: u32 = 0
+
+    let pos: u64 = 8
+    while pos < bytes.len() {
+        let sec_id = bytes[pos]
+        pos += 1
+        let .Some(sec_len) = read_uleb128(bytes, mut pos) else { break }
+        let sec_end = pos + sec_len.to_u64()
+        if sec_end > bytes.len() { break }
+        section_ids.push(sec_id)
+
+        let sp = pos
+        if sec_id == 1 {
+            type_count = read_uleb128(bytes, mut sp) ?? 0
+        } else if sec_id == 3 {
+            func_count = read_uleb128(bytes, mut sp) ?? 0
+        } else if sec_id == 7 {
+            let nexp = read_uleb128(bytes, mut sp) ?? 0
+            for _ in 0..nexp {
+                let nlen = read_uleb128(bytes, mut sp) ?? 0
+                let nb: Vec<u8> = []
+                for _ in 0..nlen {
+                    if sp < sec_end { nb.push(bytes[sp]); sp += 1 }
+                }
+                let nm = std.bytes.Bytes.from_vec(move nb).into_str_lossy()
+                export_names.push(move nm)
+                if sp < sec_end { sp += 1 } // kind
+                let _ = read_uleb128(bytes, mut sp) // idx
+            }
+        } else if sec_id == 11 {
+            data_count = read_uleb128(bytes, mut sp) ?? 0
+        }
+        pos = sec_end
+    }
+
+    WasmDecodedSummary {
+        valid_header: valid_magic && version == 1
+        version
+        section_ids
+        type_count
+        func_count
+        export_names
+        data_count
+    }
+}
+
+test "host emitters reject GPU operations instead of dropping them" {
+    let c = mallow.ir.compile_to_ir("export proc f() -> u64 { return 1; }", .Some(.Wasm32))
+    assert c.diags.is_empty()
+    let ir = c.ir
+    ir.procs[0].ops[0] = .Barrier
+    assert emit_wasm_checked(ir) is .Err(reason) && reason.contains("unsupported")
+    ir.target = .Arm64
+    ir.procs[0].target = .Arm64
+    assert emit_arm64_gas(ir).contains(".error")
+}

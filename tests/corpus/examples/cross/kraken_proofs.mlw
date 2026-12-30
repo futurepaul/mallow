@@ -1,0 +1,48 @@
+// examples/cross/kraken_proofs.mlw
+// Mallow v2 Proof-Carrying Verification Showcase:
+// - Bounds elision via Tnum/interval refinement (`word >> 58 < 64`, `idx & 62 < 64`)
+// - In-process proof-checked CDCL SAT + LRAT solver (`fast_double_exact`, `xor_low_byte_exact`)
+// - In-process proof-checked Phase-I Simplex + Farkas solver (`aligned_pair_bound`)
+// - Real Lean 4 `--certify` + ELF `--objcheck` with ZERO `unsafe` and ZERO assumptions!
+
+target x86_64(+bmi2);
+
+// 1. Top 6 bits of any u64 are provably in [0, 63] -> 0 runtime bounds traps!
+export proc top6_table_lookup(table: slice<u8>, word: u64) -> u64 {
+  if table.len < 64 {
+    return 0;
+  }
+  lease idx: u64 = word >> 58;
+  return table[idx];
+}
+
+// 2. Masked even index (`idx & 62`) is provably < 64 and 2-byte aligned -> 0 traps!
+export proc aligned_pair_lookup(buf: slice<u8>, idx: u64) -> u64 {
+  if buf.len < 64 {
+    return 0;
+  }
+  lease masked: u64 = idx & 62;
+  return buf[masked];
+}
+
+// 3. Behavioral `law`s discharged automatically via in-process proof-checked LRAT!
+export proc fast_double(x: u64) -> u64 {
+  return x + x;
+}
+
+law fast_double_exact(x: u64) for fast_double {
+  result == x + x
+}
+
+export proc xor_low_byte(a: u64, b: u64) -> u64 {
+  return (a ^ b) & 255;
+}
+
+law xor_low_byte_exact(a: u64, b: u64) for xor_low_byte {
+  result == ((a ^ b) & 255)
+}
+
+// 4. Pure linear arithmetic `law` discharged via Phase-I Simplex + Farkas certificate!
+law aligned_pair_bound(x: u64) {
+  (x <= 62) => x < 64
+}

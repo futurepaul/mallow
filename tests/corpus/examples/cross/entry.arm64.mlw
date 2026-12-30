@@ -1,0 +1,61 @@
+// examples/cross/entry.arm64.mlw — Apple Silicon / Linux ARM64 process entrypoint (`main`)
+
+target arm64;
+
+import target "../../std/std";
+
+const STDOUT_FD  = 1;
+const OUTBUF_CAP = 16384;
+
+const BENCH_TASKS = [
+  (0, "task_collatz"),
+  (1, "task_maxsum"),
+  (2, "task_luhn"),
+  (3, "task_adler"),
+];
+
+global g_outbuf: [u8; OUTBUF_CAP];
+
+extern unsafe proc write(fd: x0 as i64, buf: x1 as ptr, len: x2 as u64) -> x0 as i64 abi aapcs64;
+
+unsafe proc write_u64_nl(val: x0 as u64, out: x1 as ptr) -> x0 as ptr abi aapcs64 {
+  <FormatU64 val={val} out={out} trailer={'\n'} />
+  add x0, out, x0;
+  add x0, x0, 1;
+  ret;
+}
+
+entry unsafe proc main(argc: x0 as i64, argv: x1 as ptr) -> x0 as i64 abi aapcs64 {
+  <SaveRegs regs={[x19, x20, x21, x22]}>
+    cmp argc, 2;
+    b.lo .bad_args;
+    mov x19, argc;
+    sub x19, x19, 2;          // remaining input count
+    add x20, argv, 16;        // &argv[2]
+    ldr x0, [argv + 8];       // argv[1] = task id string
+    <ParseU64 ptr={x0} dst={x21} tmp={x8} />
+    x22 = &g_outbuf;
+
+    loop {
+      cbz x19, .args_done;
+      ldr x0, [x20], 8;
+      <DispatchCall key={x21} table={BENCH_TASKS} on_default={.bad_args} />
+      mov x1, x22;
+      bl write_u64_nl;
+      mov x22, x0;
+      sub x19, x19, 1;
+    }
+  .args_done:
+
+    mov x0, STDOUT_FD;
+    x1 = &g_outbuf;
+    sub x2, x22, x1;
+    bl write;
+    mov x0, 0;
+    return;
+
+  .bad_args:
+    mov x0, 64;
+  </SaveRegs>
+  ret;
+}

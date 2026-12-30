@@ -1,0 +1,694 @@
+// examples/assemblium/net_dns.mlw
+// 100%-SAFE, Lean-certified x86-64 port of core DNS wire-format routines from
+// abedelez/assemblium (`src/net/dns.asm`).
+//
+// Ported routines (pure, zero syscalls, zero `unsafe proc`, zero `<Unsafe>`):
+//   - `dns_read_be16` / `dns_read_be32`     — bounds-checked big-endian wire readers
+//   - `dns_is_localhost`                    — case-insensitive "localhost" matcher
+//   - `dns_parse_ipv4`                      — strict dotted-quad IPv4 parser
+//   - `dns_skip_name`                       — RFC 1035 wire name skipper with 0xC0 pointer validation
+//   - `dns_build_query`                     — RFC 1035 A-record query builder
+//   - `dns_parse_a_record`                  — DNS response header/question/answer A-record extractor
+//   - `dns_parse_resolv_nameserver`         — pure `/etc/resolv.conf` IPv4 nameserver extractor
+
+target x86_64;
+
+import target "../../std/std";
+
+// ============================================================================
+// RFC 1035 Wire Constants & Cache Geometry
+// ============================================================================
+const DNS_HEADER_SIZE   = 12;
+const DNS_RR_FIXED_SIZE = 10;
+const DNS_MAX_NAME_LEN  = 253;
+const DNS_MAX_WIRE_NAME = 255;
+const DNS_MAX_LABEL_LEN = 63;
+const DNS_MAX_LABELS    = 128;
+const DNS_MAX_PTR_JUMPS = 16;
+
+const DNS_PTR_MASK      = 0xC0;
+const DNS_PTR_OFF_MASK  = 0x3F;
+
+const DNS_FLAG_QR_HI    = 0x80;
+const DNS_FLAG_RD_HI    = 0x01;
+const DNS_RCODE_MASK    = 0x0F;
+
+const DNS_TYPE_A        = 1;
+const DNS_CLASS_IN      = 1;
+const DNS_IPV4_LEN      = 4;
+
+const DNS_CACHE_ENTRIES = 16;
+const DNS_FALLBACK_NS   = 0x01010101; // 1.1.1.1 (big-endian packed u32)
+const DNS_IPV4_VALID    = 0x100000000; // bit 32 set => valid IPv4 in low 32 bits
+
+// ============================================================================
+// Wire-Format & Cache ABI Layouts
+// ============================================================================
+
+// RFC 1035 section 4.1.1: 12-byte big-endian DNS message header.
+packed layout DnsHeader {
+  txid:    u16,
+  flags:   u16,
+  qdcount: u16,
+  ancount: u16,
+  nscount: u16,
+  arcount: u16,
+}
+
+// RFC 1035 section 4.1.3: 10-byte fixed RR header following NAME.
+packed layout DnsRrFixed {
+  rtype:    u16,
+  rclass:   u16,
+  ttl:      u32,
+  rdlength: u16,
+}
+
+// Assemblium 16-entry DNS cache slot (exact parity with dns.asm DNS_CE_*).
+layout DnsCacheEntry {
+  valid:    u32,
+  ip:       u32,
+  host_len: u32,
+  _pad:     u32,
+  host:     [u8; 256],
+}
+
+law dns_header_abi_exact {
+  sizeof(DnsHeader) == DNS_HEADER_SIZE
+    && offsetof(DnsHeader, txid) == 0
+    && offsetof(DnsHeader, flags) == 2
+    && offsetof(DnsHeader, qdcount) == 4
+    && offsetof(DnsHeader, ancount) == 6
+    && offsetof(DnsHeader, nscount) == 8
+    && offsetof(DnsHeader, arcount) == 10
+}
+
+law dns_rr_fixed_abi_exact {
+  sizeof(DnsRrFixed) == DNS_RR_FIXED_SIZE
+    && offsetof(DnsRrFixed, rtype) == 0
+    && offsetof(DnsRrFixed, rclass) == 2
+    && offsetof(DnsRrFixed, ttl) == 4
+    && offsetof(DnsRrFixed, rdlength) == 8
+}
+
+law dns_cache_entry_abi_exact {
+  sizeof(DnsCacheEntry) == 272
+    && offsetof(DnsCacheEntry, valid) == 0
+    && offsetof(DnsCacheEntry, ip) == 4
+    && offsetof(DnsCacheEntry, host_len) == 8
+    && offsetof(DnsCacheEntry, host) == 16
+    && is_pow2(DNS_CACHE_ENTRIES)
+}
+
+rodata dns_str_localhost:  bytes = "localhost";
+rodata dns_str_nameserver: bytes = "nameserver";
+
+// ============================================================================
+// Bounds-Checked Big-Endian Readers
+// ============================================================================
+
+// Read big-endian u16 from `pkt[off..off+2]`. Returns 0..65535, or -1 if OOB.
+export proc dns_read_be16(pkt: slice<u8>, off: index<u64>) -> i64 {
+  lease idx1: index<u64> = off;
+  lease hi: u64 = 0;
+  lease lo: u64 = 0;
+  lease res: i64 = 0;
+
+  if off >= pkt.len { return -1; }
+  idx1 += 1;
+  if idx1 >= pkt.len { return -1; }
+
+  hi = pkt[off];
+  lo = pkt[idx1];
+  hi <<= 8;
+  hi |= lo;
+  res = hi;
+  return res;
+}
+
+// Read big-endian u32 from `pkt[off..off+4]`. Returns (1<<32)|val, or 0 if OOB.
+export proc dns_read_be32(pkt: slice<u8>, off: index<u64>) -> u64 {
+  lease i: index<u64> = off;
+  lease b: u64 = 0;
+  lease acc: u64 = 0;
+  lease rem: count<u64> = pkt.len;
+
+  if i >= pkt.len { return 0; }
+  rem -= i;
+  if rem < 4 { return 0; }
+
+  b = pkt[i];
+  acc = b;
+  i += 1;
+  b = pkt[i];
+  acc <<= 8;
+  acc |= b;
+  i += 1;
+  b = pkt[i];
+  acc <<= 8;
+  acc |= b;
+  i += 1;
+  b = pkt[i];
+  acc <<= 8;
+  acc |= b;
+
+  b = 1;
+  b <<= 32;
+  acc |= b;
+  return acc;
+}
+
+// ============================================================================
+// Case-Insensitive Slice Prefix / "localhost" Matchers
+// ============================================================================
+
+// Helper: compares `conf[off..off+want.len]` case-insensitively against lowercase `want`.
+proc dns_slice_eq_ci_at(conf: slice<u8>, off: index<u64>, want: slice<u8>) -> u64 {
+  lease pos: index<u64> = 0;
+  lease ch: u32 = 0;
+  lease wb: u32 = 0;
+
+  for i in 0..want.len {
+    wb = want[i];
+    pos = off;
+    pos += i;
+    if pos >= conf.len { return 0; }
+    ch = conf[pos];
+    if ch >= 'A' {
+      if ch <= 'Z' {
+        ch += 32;
+      }
+    }
+    if ch != wb { return 0; }
+  }
+
+  return 1;
+}
+
+// Returns 1 if `host` equals "localhost" (ASCII case-insensitive), else 0.
+export proc dns_is_localhost(host: slice<u8>) -> u64 {
+  lease ch: u32 = 0;
+  lease wb: u32 = 0;
+
+  if host.len != 9 { return 0; }
+  for i in 0..9 {
+    wb = dns_str_localhost[i];
+    ch = host[i];
+    if ch >= 'A' {
+      if ch <= 'Z' { ch += 32; }
+    }
+    if ch != wb { return 0; }
+  }
+  return 1;
+}
+
+// ============================================================================
+// Strict Dotted-Quad IPv4 Parser
+// ============================================================================
+
+// Helper: parses strict dotted-quad IPv4 within `src[start..end_pos]`.
+// Returns `(1 << 32) | ((a << 24) | (b << 16) | (c << 8) | d)` on success, or 0 on error.
+proc dns_parse_ipv4_range(src: slice<u8>, start: u64, end_pos: u64) -> u64 {
+  lease saved idx: u64 = start;
+  lease saved octet_idx: count<u64> = 0;
+  lease saved ip: u64 = 0;
+  lease octet: u64 = 0;
+  lease tmp: u64 = 0;
+  lease digits: count<u64> = 0;
+  lease ch: u64 = 0;
+
+  if end_pos > src.len { return 0; }
+  if start >= end_pos { return 0; }
+  tmp = end_pos;
+  tmp -= start;
+  if tmp < 7 { return 0; }
+  if tmp > 15 { return 0; }
+
+  loop {
+    if idx >= end_pos { return 0; }
+    octet = 0;
+    digits = 0;
+
+    loop {
+      if idx >= end_pos { break; }
+      if idx >= src.len { break; }
+      ch = src[idx];
+      if ch < '0' { break; }
+      if ch > '9' { break; }
+      ch -= '0';
+
+      // Reject leading zero on multi-digit octets (e.g. "01", "00")
+      if digits != 0 {
+        if octet == 0 { return 0; }
+      }
+
+      // octet = octet * 10 + ch
+      tmp = octet;
+      octet <<= 3;
+      tmp <<= 1;
+      octet += tmp;
+      octet += ch;
+      if octet > 255 { return 0; }
+
+      digits += 1;
+      if digits > 3 { return 0; }
+      idx += 1;
+    }
+
+    if digits == 0 { return 0; }
+    ip <<= 8;
+    ip |= octet;
+    octet_idx += 1;
+
+    if octet_idx == 4 { break; }
+    if idx >= end_pos { return 0; }
+    if idx >= src.len { return 0; }
+    ch = src[idx];
+    if ch != '.' { return 0; }
+    idx += 1;
+  }
+
+  if idx != end_pos { return 0; }
+  tmp = 1;
+  tmp <<= 32;
+  ip |= tmp;
+  return ip;
+}
+
+// Parses "a.b.c.d" (each octet 0..=255, no empty octets, no trailing dot/chars).
+// Returns `(1 << 32) | ((a << 24) | (b << 16) | (c << 8) | d)` on success, or 0 on error.
+export proc dns_parse_ipv4(src: slice<u8>) -> u64 {
+  return dns_parse_ipv4_range(src: src, start: 0, end_pos: src.len);
+}
+
+// ============================================================================
+// RFC 1035 Wire-Format Domain Name Skipper
+// ============================================================================
+
+// Skips a DNS wire-format domain name starting at `off` in `pkt`.
+// Handles standard labels (0..63), root terminator (0), and 0xC0 compression pointers.
+// Returns the next byte offset after the wire name, or -1 on malformed input.
+export proc dns_skip_name(pkt: slice<u8>, off: index<u64>) -> i64 {
+  lease saved cur: index<u64> = off;
+  lease saved end_off: i64 = -1;
+  lease saved labels: count<u64> = 0;
+  lease saved wire_len: count<u64> = 0;
+  lease saved jumps: count<u64> = 0;
+  lease b: u64 = 0;
+  lease b2: u64 = 0;
+  lease tmp: u64 = 0;
+  lease rem: count<u64> = 0;
+
+  loop {
+    if cur >= pkt.len { break; }
+    b = pkt[cur];
+
+    // Root label terminator (0x00)
+    if b == 0 {
+      if wire_len >= DNS_MAX_WIRE_NAME { return -1; }
+      if end_off >= 0 { return end_off; }
+      cur += 1;
+      end_off = cur;
+      return end_off;
+    }
+
+    tmp = b;
+    tmp &= DNS_PTR_MASK;
+
+    // Compression pointer (top two bits == 11 => 0xC0)
+    if tmp == DNS_PTR_MASK {
+      tmp = cur;
+      tmp += 1;
+      if tmp >= pkt.len { return -1; }
+      b2 = pkt[tmp];
+
+      if end_off < 0 {
+        tmp += 1;
+        end_off = tmp;
+      }
+
+      jumps += 1;
+      if jumps > DNS_MAX_PTR_JUMPS { return -1; }
+
+      b &= DNS_PTR_OFF_MASK;
+      b <<= 8;
+      b |= b2;
+      if b >= pkt.len { return -1; }
+      if b == cur { return -1; }
+      cur = b;
+      continue;
+    }
+
+    // Reserved label types (0x40 / 0x80) are invalid
+    if tmp != 0 { return -1; }
+
+    // Standard label of length 1..=63
+    labels += 1;
+    if labels > DNS_MAX_LABELS { return -1; }
+
+    tmp = b;
+    tmp += 1;
+    wire_len += tmp;
+    if wire_len >= DNS_MAX_WIRE_NAME { return -1; }
+
+    rem = pkt.len;
+    rem -= cur;
+    if rem < tmp { return -1; }
+    cur += tmp;
+  }
+
+  return -1;
+}
+
+// ============================================================================
+// RFC 1035 DNS A-Record Query Builder
+// ============================================================================
+
+// Writes a 12-byte big-endian DNS header + RFC 1035 QNAME labels + QTYPE=A(1) + QCLASS=IN(1)
+// into `out`. Strips at most one trailing FQDN dot, rejects empty labels (including ".."),
+// labels > 63 bytes, hostnames > 253 bytes, or insufficient output capacity.
+// Returns total bytes written (19..=271), or 0 on error.
+export proc dns_build_query(host: slice<u8>, txid: u32, out: mut slice<u8>) -> count<u64> {
+  lease saved eff_len: count<u64> = host.len;
+  lease saved pos: index<u64> = DNS_HEADER_SIZE;
+  lease saved lbl_pos: index<u64> = DNS_HEADER_SIZE;
+  lease saved lbl_len: count<u64> = 0;
+  lease tmp: u64 = 0;
+  lease ch: u32 = 0;
+
+  if eff_len == 0 { return 0; }
+
+  // Strip at most one trailing FQDN dot (e.g. "example.com." -> "example.com")
+  if eff_len > 1 {
+    tmp = eff_len;
+    tmp -= 1;
+    if tmp < host.len {
+      ch = host[tmp];
+      if ch == '.' {
+        eff_len -= 1;
+      }
+    }
+  }
+
+  if eff_len == 0 { return 0; }
+  if eff_len > DNS_MAX_NAME_LEN { return 0; }
+  if eff_len > host.len { return 0; }
+
+  // Total wire length = 12 (header) + (eff_len + 2) (QNAME) + 4 (QTYPE+QCLASS)
+  tmp = eff_len;
+  tmp += 18;
+  if out.len < tmp { return 0; }
+  if out.len < 12 { return 0; }
+
+  // Write 12-byte big-endian DNS header
+  ch = txid;
+  ch >>= 8;
+  ch &= 0xFF;
+  out[0] = ch;
+  ch = txid;
+  ch &= 0xFF;
+  out[1] = ch;
+  out[2] = DNS_FLAG_RD_HI; // Flags = 0x0100 (RD=1)
+  out[3] = 0;
+  out[4] = 0;
+  out[5] = 1;              // QDCOUNT = 1
+  out[6] = 0;
+  out[7] = 0;              // ANCOUNT = 0
+  out[8] = 0;
+  out[9] = 0;              // NSCOUNT = 0
+  out[10] = 0;
+  out[11] = 0;             // ARCOUNT = 0
+
+  // Encode RFC 1035 QNAME labels starting at offset 12
+  lbl_pos = pos;
+  pos += 1;
+
+  for idx in 0..eff_len {
+    if idx >= host.len { break; }
+    ch = host[idx];
+    if ch == '.' {
+      if lbl_len == 0 { return 0; }
+      if lbl_pos >= out.len { return 0; }
+      out[lbl_pos] = lbl_len;
+      lbl_pos = pos;
+      pos += 1;
+      lbl_len = 0;
+    } else {
+      lbl_len += 1;
+      if lbl_len > DNS_MAX_LABEL_LEN { return 0; }
+      if pos >= out.len { return 0; }
+      out[pos] = ch;
+      pos += 1;
+    }
+  }
+
+  // Final label must be non-empty (rejects trailing dot like "example.com..")
+  if lbl_len == 0 { return 0; }
+  if lbl_pos >= out.len { return 0; }
+  out[lbl_pos] = lbl_len;
+
+  // Root label terminator (0) + QTYPE=A (1, BE) + QCLASS=IN (1, BE)
+  if pos >= out.len { return 0; }
+  out[pos] = 0;
+  pos += 1;
+
+  if pos >= out.len { return 0; }
+  out[pos] = 0;
+  pos += 1;
+
+  if pos >= out.len { return 0; }
+  out[pos] = DNS_TYPE_A;
+  pos += 1;
+
+  if pos >= out.len { return 0; }
+  out[pos] = 0;
+  pos += 1;
+
+  if pos >= out.len { return 0; }
+  out[pos] = DNS_CLASS_IN;
+  pos += 1;
+
+  return pos;
+}
+
+// ============================================================================
+// RFC 1035 DNS Response A-Record Parser
+// ============================================================================
+
+// Validates 12-byte DNS response header (TXID, QR=1, RCODE=0, ANCOUNT>=1),
+// skips QDCOUNT questions via `dns_skip_name`, and scans ANCOUNT answer RRs for
+// TYPE=A(1), CLASS=IN(1), RDLENGTH=4.
+// Returns packed big-endian IPv4 (`(a<<24)|(b<<16)|(c<<8)|d`) or 0 on error/not found.
+export proc dns_parse_a_record(pkt: slice<u8>, expected_txid: u32) -> u64 {
+  lease saved off: index<u64> = DNS_HEADER_SIZE;
+  lease saved cnt: count<u64> = 0;
+  lease saved ancount: count<u64> = 0;
+  lease val: i64 = 0;
+  lease b_hi: u64 = 0;
+  lease b_lo: u64 = 0;
+  lease rem: count<u64> = 0;
+  lease fld_off: index<u64> = 0;
+
+  if pkt.len < DNS_HEADER_SIZE { return 0; }
+
+  // Validate TXID (big-endian bytes 0..2)
+  b_hi = pkt[0];
+  b_lo = pkt[1];
+  b_hi <<= 8;
+  b_hi |= b_lo;
+  b_lo = expected_txid;
+  b_lo &= 0xFFFF;
+  if b_hi != b_lo { return 0; }
+
+  // Validate QR=1 (byte 2 bit 7) and RCODE=0 (byte 3 low nibble)
+  b_hi = pkt[2];
+  b_hi &= DNS_FLAG_QR_HI;
+  if b_hi == 0 { return 0; }
+
+  b_lo = pkt[3];
+  b_lo &= DNS_RCODE_MASK;
+  if b_lo != 0 { return 0; }
+
+  // Read QDCOUNT (bytes 4..6) and ANCOUNT (bytes 6..8)
+  b_hi = pkt[4];
+  b_lo = pkt[5];
+  b_hi <<= 8;
+  b_hi |= b_lo;
+  cnt = b_hi;
+
+  b_hi = pkt[6];
+  b_lo = pkt[7];
+  b_hi <<= 8;
+  b_hi |= b_lo;
+  if b_hi == 0 { return 0; }
+  ancount = b_hi;
+
+  // Skip QDCOUNT question entries: QNAME + QTYPE(2) + QCLASS(2)
+  while cnt > 0 {
+    val = dns_skip_name(pkt: pkt, off: off);
+    if val < 0 { return 0; }
+    off = val;
+    if off >= pkt.len { return 0; }
+    rem = pkt.len;
+    rem -= off;
+    if rem < 4 { return 0; }
+    off += 4;
+    cnt -= 1;
+  }
+
+  // Scan ANCOUNT answer RRs: NAME + TYPE(2) + CLASS(2) + TTL(4) + RDLENGTH(2) + RDATA
+  while ancount > 0 {
+    val = dns_skip_name(pkt: pkt, off: off);
+    if val < 0 { return 0; }
+    off = val;
+
+    if off >= pkt.len { return 0; }
+    rem = pkt.len;
+    rem -= off;
+    if rem < DNS_RR_FIXED_SIZE { return 0; }
+
+    // Read RDLENGTH at off + 8..10 first via bounds-checked helper
+    fld_off = off;
+    fld_off += 8;
+    val = dns_read_be16(pkt: pkt, off: fld_off);
+    if val < 0 { return 0; }
+
+    // Save rdlength in `cnt` (no longer needed for qdcount)
+    cnt = val;
+
+    // Check RDATA fits within packet: off + 10 + rdlen <= pkt.len
+    rem = pkt.len;
+    rem -= off;
+    rem -= DNS_RR_FIXED_SIZE;
+    if rem < cnt { return 0; }
+
+    // Check TYPE == A(1) at off + 0..2, CLASS == IN(1) at off + 2..4, RDLENGTH == 4
+    if cnt == DNS_IPV4_LEN {
+      val = dns_read_be16(pkt: pkt, off: off);
+      if val == DNS_TYPE_A {
+        fld_off = off;
+        fld_off += 2;
+        val = dns_read_be16(pkt: pkt, off: fld_off);
+        if val == DNS_CLASS_IN {
+          off += DNS_RR_FIXED_SIZE;
+          b_hi = dns_read_be32(pkt: pkt, off: off);
+          if b_hi == 0 { return 0; }
+          b_hi <<= 32;
+          b_hi >>= 32;
+          return b_hi;
+        }
+      }
+    }
+
+    off += DNS_RR_FIXED_SIZE;
+    off += cnt;
+    ancount -= 1;
+  }
+
+  return 0;
+}
+
+// ============================================================================
+// Pure `/etc/resolv.conf` Nameserver Scanner (Fixes upstream fallback bug!)
+// ============================================================================
+
+// Helper: checks if `conf[off..off+10]` matches "nameserver" case-insensitively
+// followed by ASCII space or tab at `off + 10`. Returns 1 if matched, 0 else.
+proc dns_match_nameserver_kw(conf: slice<u8>, off: index<u64>) -> u64 {
+  lease pos: index<u64> = off;
+  lease ch: u32 = 0;
+  lease wb: u32 = 0;
+
+  if pos >= conf.len { return 0; }
+  for i in 0..10 {
+    wb = dns_str_nameserver[i];
+    pos = off + i;
+    if pos >= conf.len { return 0; }
+    ch = conf[pos];
+    if ch >= 'A' {
+      if ch <= 'Z' { ch += 32; }
+    }
+    if ch != wb { return 0; }
+  }
+
+  pos = off + 10;
+  if pos >= conf.len { return 0; }
+  ch = conf[pos];
+  if ch == ' ' { return 1; }
+  if ch == 9 { return 1; }
+  return 0;
+}
+
+// Scans a `/etc/resolv.conf` buffer for the first valid IPv4 `nameserver` entry.
+// Returns `(1 << 32) | ipv4_be` (falling back to `(1 << 32) | 0x01010101` = 1.1.1.1).
+export proc dns_parse_resolv_nameserver(conf: slice<u8>) -> u64 {
+  lease saved idx: u64 = 0;
+  lease saved tok_start: u64 = 0;
+  lease ch: u32 = 0;
+  lease matched: u64 = 0;
+  lease parsed: u64 = 0;
+  lease fallback: u64 = 0;
+
+  loop {
+    if idx >= conf.len { break; }
+
+    // Skip leading spaces and tabs
+    loop {
+      if idx >= conf.len { break; }
+      ch = conf[idx];
+      if ch != ' ' {
+        if ch != 9 { break; }
+      }
+      idx += 1;
+    }
+
+    if idx >= conf.len { break; }
+    ch = conf[idx];
+    if ch == 10 {
+      idx += 1;
+      continue;
+    }
+    if ch == 13 {
+      idx += 1;
+      continue;
+    }
+    if ch != '#' {
+      matched = dns_match_nameserver_kw(conf: conf, off: idx);
+      if matched == 1 {
+        idx += 11;
+        // Skip whitespace before IP token
+        loop {
+          if idx >= conf.len { break; }
+          ch = conf[idx];
+          if ch != ' ' {
+            if ch != 9 { break; }
+          }
+          idx += 1;
+        }
+        tok_start = idx;
+        loop {
+          if idx >= conf.len { break; }
+          ch = conf[idx];
+          if ch <= ' ' { break; }
+          if ch == '#' { break; }
+          idx += 1;
+        }
+        parsed = dns_parse_ipv4_range(src: conf, start: tok_start, end_pos: idx);
+        if parsed != 0 { return parsed; }
+      }
+    }
+
+    // Skip remainder of line up to and including '\n'
+    loop {
+      if idx >= conf.len { break; }
+      ch = conf[idx];
+      idx += 1;
+      if ch == 10 { break; }
+    }
+  }
+
+  fallback = DNS_FALLBACK_NS;
+  matched = 1;
+  matched <<= 32;
+  fallback |= matched;
+  return fallback;
+}

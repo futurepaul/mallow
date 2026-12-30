@@ -1,0 +1,1343 @@
+namespace mallow.verify
+
+priv fn generated_cert() -> (Vec<u8>, mallow.emit.LeanCertReport) needs { MwCert }
+    fails { mallow.emit.X86LowerError, mallow.emit.CertError } {
+    let comp = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+    assert comp.diags.is_empty()
+    assert verify_module(comp.ir, VerifyConfig.default()).diags.is_empty()
+    let xm = mallow.emit.lower_to_x86(comp.ir, analyze_callgraph(comp.ir, 0))?
+    // Fix the program to a single ret so the entry spDelta is at byte 92.
+    xm.procs[0].body = .Safe([.Ret])
+    (public_policy_wire(comp.ir), mallow.emit.serialize_lean_cert(comp.ir, xm)?)
+}
+
+test "Lean accepts a generated x86 certificate repeatedly in one process" {
+    provide { MwCert } {
+        let (policy, rep) = generated_cert()?
+        for _ in 0..32 {
+            assert check_cert_text_inproc(rep.cert_text) is .Ok
+            assert check_cert_wire_inproc(policy, rep.cert_wire) is .Ok
+        }
+    }
+}
+
+test "Lean rejects a corrupted entry invariant in both checkers" {
+    provide { std.sys.Host, MwCert } {
+        let (policy, rep) = generated_cert()?
+        let text = rep.cert_text.replace("INV 0 0 ", "INV 0 8 ")
+        rep.cert_wire[92] = 8
+        assert check_cert_text_inproc(text) is .Rejected
+        assert check_cert_wire_inproc(policy, rep.cert_wire) is .Rejected
+        let result = mallow.emit.check_lean_cert(policy, rep.cert_wire, text, .Shadow)
+        assert result is .Err(e) && e.message.contains("CERTIFY FAILED")
+    }
+}
+
+test "Lean distinguishes malformed certificate text and embedded NUL from rejection" {
+    provide { std.sys.Host, MwCert } {
+        assert check_cert_text_inproc("") is .ParseError
+        assert check_cert_text_inproc("not a certificate") is .ParseError
+        assert check_cert_text_inproc("STACKBOUND 0\n# comment\0") is .ParseError
+        let result = mallow.emit.check_lean_cert([], [], "broken", .Shadow)
+        assert result is .Err(e) && e.message.contains("CERTIFY PARSE ERROR")
+    }
+}
+
+test "Lean bounds certificate size before parsing" {
+    provide { MwCert } {
+        let oversized = std.text.repeat(" ", 32 * 1024 * 1024 + 1)
+        assert check_cert_text_inproc(oversized) is .LimitExceeded
+        assert check_cert_wire_inproc([], oversized) is .LimitExceeded
+        assert check_cert_wire_inproc(oversized, []) is .LimitExceeded
+        assert check_object_wire_inproc(oversized, [], []) is .LimitExceeded
+        assert check_object_wire_inproc([], oversized, []) is .LimitExceeded
+        assert check_object_wire_inproc([], [], oversized) is .LimitExceeded
+    }
+}
+
+test "Lean shadow mode fails closed in both directions and inproc bypasses the executable" {
+    provide { std.sys.Host, MwCert } {
+        provide { std.sys.Env.Test } {
+            let (policy, rep) = generated_cert()?
+            std.sys.Env.Test.set("MALLOW_CERT_BIN", "/bin/false")
+            let no = mallow.emit.check_lean_cert(policy, rep.cert_wire, rep.cert_text, .Shadow)
+            assert no is .Err(e) && e.message.contains("disagreement")
+            assert mallow.emit.check_lean_cert(policy, rep.cert_wire, "", .Inproc).is_ok()
+            std.sys.Env.Test.set("MALLOW_CERT_BIN", "/bin/true")
+            rep.cert_wire[92] = 8
+            let yes = mallow.emit.check_lean_cert(policy, rep.cert_wire, rep.cert_text, .Shadow)
+            assert yes is .Err(e) && e.message.contains("disagreement")
+        }
+    }
+}
+
+// Require a well-framed, otherwise certified module for each mismatch case, so
+// malformed input or a local proof failure cannot mask a missing ABI check.
+priv fn policy_rejects(policy: [u8], wire: [u8]) needs { MwCert } {
+    assert MwCert.check_wire(wire) == 0
+    assert check_cert_wire_inproc(policy, wire) is .Rejected
+}
+
+test "MWP1 closes exports, entry permissions and imports independently of MWC1" {
+    provide { MwCert } {
+        let (policy, rep) = generated_cert()?
+        let wire = rep.cert_wire
+        assert check_cert_wire_inproc(wire, policy) is .ParseError
+        for n in 0..policy.len() {
+            assert check_cert_wire_inproc(policy.slice(0, n), wire) is .ParseError
+        }
+        // Change the exported name, io, export bit, rdi and a non-argument register.
+        let offsets: Vec<u64> = [30, 51, 52, 175, 170]
+        for off in offsets {
+            let bad = wire.clone()
+            bad[off] ^= 1
+            policy_rejects(policy, bad)
+        }
+        // Insert a second symbol "g" and import it without changing the body.
+        let extra = wire.slice(0, 31)
+        extra[22] = 2
+        extra.append_move([1,0,0,0,103, 0,0,0,0, 1,0,0,0, 1,0,0,0,0])
+        extra.append_move(wire.slice(39, wire.len()))
+        policy_rejects(policy, extra)
+        // Add a writable global solely to the procedure. Supply its matching
+        // entry live ID as well, to keep checkEntry satisfied.
+        let extra_global = wire.slice(0, 78)
+        extra_global[74] = 1
+        extra_global.append_move([0,0,0,0, 8,0,0,0, 1, 8,0,0,0, 0,0,0,0, 0])
+        extra_global.append_move(wire.slice(78, wire.len() - 20))
+        extra_global.append_move([1,0,0,0, 0,0,0,0])
+        extra_global.append_move(wire.slice(wire.len() - 16, wire.len()))
+        policy_rejects(policy, extra_global)
+    }
+}
+
+test "MWP1 rejects a dropped body or promotion of a private procedure" {
+    provide { std.sys.Host, MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {} proc g() {}", .None)
+        assert c.diags.is_empty()
+        let policy = public_policy_wire(c.ir)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        assert mallow.emit.certify_with_lean(c.ir, xm, .Inproc).is_ok()
+        for drop in [true, false] {
+            let bad = xm.clone()
+            if drop {
+                bad.procs = bad.procs.filter { pr => pr.name != "f" }
+            } else {
+                for pr in mut bad.procs { pr.is_export = true }
+            }
+            let rep = mallow.emit.serialize_lean_cert(c.ir, bad, .Inproc)?
+            policy_rejects(policy, rep.cert_wire)
+            assert mallow.emit.certify_with_lean(c.ir, bad, .Inproc).is_err()
+        }
+    }
+}
+
+test "MWP1 rejects inflated private rodata size, writability, visibility and alignment" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; rodata t: [u64; 1] = [42]; export proc f() {}", .None)
+        assert c.diags.is_empty()
+        let policy = public_policy_wire(c.ir)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_wire_inproc(policy, rep.cert_wire) is .Ok
+        // One-byte symbol, global starts at 43. No procedure uses t.
+        let offsets: Vec<u64> = [47, 51, 60, 52]
+        for off in offsets {
+            let bad = rep.cert_wire.clone()
+            if off == 47 || off == 52 { bad[off] *= 2 } else { bad[off] ^= 1 }
+            policy_rejects(policy, bad)
+        }
+    }
+}
+
+test "MWP1 binds exported slice mutability, length pairing and stack argument width" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc f(xs:slice<u8>,b:u64,c:u64,d:u64,e:u64,last:u64) {}
+            """, .None)
+        assert c.diags.is_empty()
+        let policy = public_policy_wire(c.ir)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        xm.procs[0].body = .Safe([.Ret])
+        let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_wire_inproc(policy, rep.cert_wire) is .Ok
+        // Caller slot begins at 82, entry starts at 106, rdi cap at 189.
+        let offsets: Vec<u64> = [95, 194, 202]
+        for off in offsets {
+            let bad = rep.cert_wire.clone()
+            bad[off] ^= 1
+            if off == 194 { bad[off] = 3 }
+            policy_rejects(policy, bad)
+        }
+    }
+}
+
+// Each row includes transitive imports. Skip counts cover unsafe-only
+// modules and declarations without safe procedures.
+priv fn x86_corpus() -> Vec<(str, u64, u64)> {
+    [
+        ("../tests/corpus/switchblade_search.mlw", 1, 0),
+        ("../tests/corpus/switchblade_fast_search.mlw", 1, 0),
+        ("../tests/corpus/mw_trusted_accel.mlw", 1, 0),
+        ("../tests/corpus/dom_codec.mlw", 1, 0),
+        ("../tests/corpus/pool_and_layout_arr.mlw", 1, 0),
+        ("../tests/corpus/examples/cross/base64.mlw", 1, 1),
+        ("../tests/corpus/examples/cross/kraken_proofs.mlw", 1, 0),
+        ("../tests/corpus/examples/cross/tiger_sim.mlw", 1, 2),
+        ("../tests/corpus/examples/goose_pool_tree.mlw", 1, 0),
+        ("../tests/corpus/examples/http/http_proactor.mlw", 1, 1),
+        ("../tests/corpus/examples/http/http_server.mlw", 1, 3),
+        ("../tests/corpus/examples/http/http_sim.mlw", 2, 2),
+        ("../tests/corpus/examples/assemblium", 15, 5),
+        ("../tests/corpus/web_kv_server", 2, 0),
+        ("../tests/corpus/raytracer/raytracer.mlw", 1, 0),
+    ]
+}
+
+@timeout(ms: 60000)
+test "Session 1 x86 shadow baseline freezes certified and skipped module counts" {
+    provide { std.sys.Host, MwCert } {
+        for row in x86_corpus() {
+            let rep = check_workspace_paths([row.0.clone()], WorkspaceOptions {
+                target_override: .Some(.X86_64)
+                certify: .Some(.Shadow)
+            })
+            assert rep.diags.is_empty()
+            assert rep.cert_messages.filter { m => m.starts_with("CERTIFIED OK") }.len() == row.1
+            assert rep.cert_messages.filter { m => m.starts_with("CERTIFY SKIPPED") }.len() == row.2
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "every safe x86 corpus procedure encodes a well-formed live Lean MachInsn stream" {
+    provide { std.sys.Host, MwCert } {
+        let seen: Set<str> = Set.new()
+        let checked: u64 = 0
+        let instructions: u64 = 0
+        for row in x86_corpus() {
+            let rep = check_workspace_paths([row.0.clone()], WorkspaceOptions {
+                target_override: .Some(.X86_64)
+                certify: .None
+            })
+            assert rep.diags.is_empty()
+            for m in rep.modules {
+                if !seen.insert(m.path.clone()) { continue }
+                let xm = mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id))?
+                for pr in m.ir.procs {
+                    if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block { continue }
+                    let index: Option<u64> = for i in 0..xm.procs.len() {
+                        if xm.procs[i].name == pr.name { break .Some(i) }
+                    } else { .None }
+                    let .Some(i) = index else { assert false; return }
+                    let .Safe(insns) = xm.procs[i].body else { assert false; return }
+                    assert !insns.is_empty()
+                    assert check_mach_insns(insns) is .Ok
+                    instructions += insns.len()
+                    checked += 1
+                }
+            }
+        }
+        // Shared imports (e.g. http_proactor) are counted only once.
+        assert checked == 306
+        assert instructions == 40627
+    }
+}
+
+test "x86 safe inline assembly accepts typed fences and rejects unsupported spellings and operands" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() { lfence; sfence; mfence; nop; }", .None)
+        assert c.diags.is_empty()
+        let cg = analyze_callgraph(c.ir, 0)
+        let xm = mallow.emit.lower_to_x86(c.ir, cg)?
+        let .Safe(insns) = xm.procs[0].body else { assert false; return }
+        assert insns.any { i => i is .Fence { op: .Lfence } }
+        assert insns.any { i => i is .Fence { op: .Sfence } }
+        assert insns.any { i => i is .Fence { op: .Mfence } }
+        assert check_mach_insns(insns) is .Ok
+        // Deliberately bypass frontend rejection to exercise lowering itself.
+        for mnemonic in ["syscall", "lfence"] {
+            let operands: Vec<str> = if mnemonic == "lfence" { ["rax"] } else { [] }
+            c.ir.procs[0].ops[0] = .InlineAsm { mnemonic: mnemonic.clone(), operands, in_unsafe: false }
+            let result = try mallow.emit.lower_to_x86(c.ir, cg)
+            assert result is .Err(e) && e.message.contains("unsupported safe x86 inline assembly")
+        }
+    }
+}
+
+test "x86 caller loads retain W32 and W64 through streams and shadow certificates" {
+    provide { std.sys.Host, MwCert } {
+        for ty in ["u32", "u64"] {
+            let src = "target x86_64; export proc last(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:$ty)->$ty { return g; }"
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty()
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let .Safe(insns) = xm.procs[0].body else { assert false; return }
+            let expected: mallow.isa.MachWidth = if ty == "u32" { .W32 } else { .W64 }
+            assert insns.any { i => i is .CallerStackLoad { w, caller_off: 0, .. } && w == expected }
+            let .Ok(report) = mallow.emit.certify_with_lean(c.ir, xm) else { assert false; return }
+            for ins in insns {
+                if ins is .CallerStackLoad { w, dst, caller_off } {
+                    assert report.cert_text.contains("callerStackLoad ${w.cert_name()} ${dst.name64()} $caller_off\n")
+                }
+            }
+        }
+    }
+}
+
+test "certification rejects a malformed safe instruction before text projection" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        xm.procs[0].body = .Safe([.MovReg { w: .W64, dst: .Rsp, src: .Rax }, .Ret])
+        let result = mallow.emit.serialize_lean_cert(c.ir, xm)
+        assert result is .Err(e) && e.message.contains("Lean rejected MachInsn stream")
+    }
+}
+
+test "x86 vector shuffles encode imm8 and PTEST invalidates flags in the text projection" {
+    provide { std.sys.Host, MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64(+avx2);
+            export proc shuffle() {
+                vpxor xmm0, xmm0, xmm0;
+                vpshufd xmm1, xmm0, 0x1b;
+                vmovq xmm2, xmm1;
+                vptest xmm2, xmm0;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let .Safe(insns) = xm.procs[0].body else { assert false; return }
+        assert insns.any { i => i is .VecPure { op: .RRI { op: .Vpshufd, imm: 27, .. } } }
+        let gas = mallow.emit.emit_gas(xm)
+        assert gas.contains("vpshufd xmm1, xmm0, 27")
+        assert gas.contains("vmovq xmm2, xmm1")
+        let .Ok(report) = mallow.emit.certify_with_lean(c.ir, xm) else { assert false; return }
+        assert report.cert_text.contains(" vecPtest\n")
+        assert verify_x86_object(c.ir, xm).is_ok()
+    }
+}
+
+test "x86 lowering rejects invalid SIMD widths, immediates, and extra operands" {
+    for asm in ["vpshufd xmm1, xmm0, 256", "vpxor xmm0, ymm1, xmm2", "vzeroupper xmm0", "vmovd xmm0, xmm1"] {
+        let c = mallow.ir.compile_to_ir("target x86_64(+avx2); proc bad() { $asm; }", .None)
+        assert c.diags.is_empty()
+        let result = try mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))
+        assert result is .Err(e) && e.message.contains("proc 'bad'")
+    }
+}
+
+test "x86 raw assembly is confined to unsafe bodies and unsafe blocks cannot be certified" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            unsafe proc raw() { syscall; }
+            proc mixed() { <Unsafe> nop; </Unsafe> }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let .Unsafe { declared: true, insns } = xm.procs[0].body else { assert false; return }
+        assert insns.any { i => i is .RawAsm(text) && text == "syscall" }
+        assert xm.procs[1].body is .Unsafe { declared: false, .. }
+        let result = mallow.emit.serialize_lean_cert(c.ir, xm)
+        assert result is .Err(e) && e.message.contains("unproved `<Unsafe>` block")
+    }
+}
+
+// Mixed PTX modules remain ineligible for module certification. Their x86
+// dispatchers still have to be representable by the same machine schema.
+test "mixed-target examples emit valid x86 host streams" {
+    provide { std.sys.Host, MwCert } {
+        let checked: u64 = 0
+        let instructions: u64 = 0
+        for path in ["../tests/corpus/gpu_rmsnorm_f32x4.mlw", "../tests/corpus/gpu_swiglu_f32x4.mlw",
+            "../tests/corpus/examples/gpu_inference.mlw", "../tests/corpus/examples/gpu_offload.mlw"] {
+            let c = mallow.ir.compile_to_ir(std.sys.Fs.read_text(path)?, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            assert xm.has_gpu_procs
+            for pr in xm.procs {
+                let .Safe(insns) = pr.body else { assert false; return }
+                assert check_mach_insns(insns) is .Ok
+                instructions += insns.len()
+                checked += 1
+            }
+            assert mallow.emit.serialize_lean_cert(c.ir, xm).is_err()
+        }
+        assert checked == 8
+        assert instructions == 121
+    }
+}
+
+test "MWC1 checks the certificate, byte framing, instruction operands and module symbol IDs" {
+    provide { MwCert } {
+        let (policy, rep) = generated_cert()?
+        let wire = rep.cert_wire
+        // 22-byte prefix, 9-byte table, 16-byte header, 43-byte proc header.
+        let opcode: u64 = 90
+        let inv = opcode + 2
+        assert wire.len() == inv + 142
+        let bad_offsets: Vec<u64> = [6, 14, 47, 51, inv + 12, inv + 13, inv + 78, inv + 118]
+        for off in bad_offsets {
+            let bad = wire.clone()
+            bad[off] ^= 255
+            assert check_cert_wire_inproc(policy, bad) is .ParseError
+        }
+        for n in 0..wire.len() { assert check_cert_wire_inproc(policy, wire.slice(0, n)) is .ParseError }
+        let extra = wire.clone()
+        extra.push(0)
+        assert check_cert_wire_inproc(policy, extra) is .ParseError
+        let malformed: Vec<mallow.isa.MachInsn> = [
+            .CallSafe { callee: 1, io: false, args: [], tail_call: false },
+            .MovReg { w: .W64, dst: .Rsp, src: .Rax },
+        ]
+        for ins in malformed {
+            let bad = wire.slice(0, opcode)
+            mallow.isa.encode_mach_insn(mut bad, ins)
+            bad.append_move(wire.slice(inv, wire.len()))
+            assert check_cert_wire_inproc(policy, bad) is .ParseError
+        }
+    }
+}
+
+test "MWC1 resolves local callee indices through a unique module table and rejects duplicates" {
+    provide { std.sys.Host, MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc a(x:u64)->u64 { return b(x); }
+            proc b(x:u64)->u64 { return c(x); }
+            proc c(x:u64)->u64 { return x; }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let .Ok(rep) = mallow.emit.certify_with_lean(c.ir, xm) else { assert false; return }
+        let wire = rep.cert_wire
+        let policy = public_policy_wire(c.ir)
+        assert check_cert_wire_inproc(policy, wire) is .Ok
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("MALLOW_CERT_BIN", "/bin/false")
+            let .Ok(binary) = mallow.emit.certify_with_lean(c.ir, xm, .Inproc) else { assert false; return }
+            assert binary.cert_text.is_empty() && binary.cert_wire == wire
+        }
+        // The first two length-prefixed names are one byte each.
+        wire[35] = wire[30]
+        assert check_cert_wire_inproc(policy, wire) is .ParseError
+    }
+}
+
+// Exercise MachCheck directly, independently of the source verifier. Every
+// rejected stream must still decode successfully in both certificate formats.
+priv fn check_signed_stream(insns: Vec<mallow.isa.MachInsn>, accept: bool) needs { MwCert }
+    fails { mallow.emit.X86LowerError, mallow.emit.CertError } {
+    let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+    let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+    xm.procs[0].body = .Safe(insns.clone())
+    let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
+    let text = check_cert_text_inproc(rep.cert_text)
+    let wire = check_cert_wire_inproc(public_policy_wire(c.ir), rep.cert_wire)
+    if accept {
+        assert text is .Ok && wire is .Ok
+    } else {
+        assert text is .Rejected && wire is .Rejected
+    }
+}
+
+test "idiv requires a live matching sign extension and excludes exactly the overflow pair" {
+    provide { MwCert } {
+        let widths: Vec<mallow.isa.MachWidth> = [.W32, .W64]
+        for w in widths {
+            let setup: mallow.isa.MachInsn = .Cqo { w }
+            let div: mallow.isa.MachInsn = .DivS { w, divisor: .Rcx }
+            let three: mallow.isa.MachInsn = .MovImm { w, dst: .Rcx, imm: 3 }
+            let minus: mallow.isa.MachInsn = .MovImm { w, dst: .Rcx, imm: -1 }
+            let other: mallow.isa.MachWidth = if w is .W32 { .W64 } else { .W32 }
+            check_signed_stream([setup.clone(), three.clone(), div.clone(), .Ret], true)?
+            check_signed_stream([three.clone(), div.clone(), .Ret], false)?
+            check_signed_stream([three.clone(), .Cqo { w: other }, div.clone(), .Ret], false)?
+            check_signed_stream([three.clone(), setup.clone(), .MovReg { w: .W64, dst: .Rax, src: .Rdi }, div.clone(), .Ret], false)?
+            check_signed_stream([three.clone(), setup.clone(), .MovImm { w, dst: .Rdx, imm: 0 }, div.clone(), .Ret], false)?
+            check_signed_stream([setup.clone(), div.clone(), .Ret], false)?
+            check_signed_stream([minus.clone(), setup.clone(), div.clone(), .Ret], false)?
+            let min: i64 = if w is .W32 { 2_147_483_648 } else { std.i64.MIN }
+            check_signed_stream([.MovImm { w, dst: .Rax, imm: min }, minus.clone(), setup.clone(), div.clone(), .Ret], false)?
+            check_signed_stream([.MovImm { w, dst: .Rax, imm: min + 1 }, minus.clone(), setup.clone(), div.clone(), .Ret], true)?
+            // Known low bit rules out INT_MIN even when the interval includes it.
+            check_signed_stream([.AluImm { op: .Or, w, dst: .Rax, imm: 1 }, minus.clone(), setup.clone(), div.clone(), .Ret], true)?
+            // A known one and a known zero rule out both forbidden divisors.
+            check_signed_stream([.AluImm { op: .And, w, dst: .Rcx, imm: -3 },
+                .AluImm { op: .Or, w, dst: .Rcx, imm: 1 }, setup.clone(), div.clone(), .Ret], true)?
+            // Checking zero alone still admits INT_MIN / -1.
+            check_signed_stream([.MovReg { w, dst: .Rcx, src: .Rdi }, .CmpImm { w, lhs: .Rcx, imm: 0 },
+                .Jcc { cond: .Eq, target_pc: 5 }, setup.clone(), div.clone(), .Ret], false)?
+            // Only one incoming edge retains the sign witness.
+            check_signed_stream([three, setup, .CmpImm { w, lhs: .Rdi, imm: 0 },
+                .Jcc { cond: .Eq, target_pc: 5 }, .MovImm { w, dst: .Rax, imm: 0 }, div, .Ret], false)?
+        }
+        check_signed_stream([.MovImm { w: .W64, dst: .Rcx, imm: 4_294_967_296 },
+            .Cqo { w: .W32 }, .DivS { w: .W32, divisor: .Rcx }, .Ret], false)?
+    }
+}
+
+test "source division guards must exclude both faults on every incoming path" {
+    for ty in ["i32", "i64"] {
+        for guard in ["if d == 0 { return 0; }", "if d == -1 { return 0; }",
+            "if x < 0 { if d == 0 { return 0; } } if d == -1 { return 0; }"] {
+            let src = "target x86_64; export proc f(x:$ty,d:$ty)->$ty { $guard return x / d; }"
+            assert check_has_code(src, .Some(.X86_64), "E0341")
+        }
+    }
+}
+
+test "signed branch refinements justify idiv for both register and immediate compares" {
+    provide { MwCert } {
+        let widths: Vec<mallow.isa.MachWidth> = [.W32, .W64]
+        for w in widths {
+            for use_reg in [true, false] {
+                let guards: Vec<(mallow.isa.MachCond, i64)> = [(.LeS, 0), (.LtS, 1), (.GeS, -1), (.GtS, -2)]
+                for guard in guards {
+                    let cmp: mallow.isa.MachInsn = if use_reg {
+                        .CmpReg { w, lhs: .Rcx, rhs: .Rsi }
+                    } else {
+                        .CmpImm { w, lhs: .Rcx, imm: guard.1 }
+                    }
+                    check_signed_stream([
+                        .MovReg { w, dst: .Rcx, src: .Rdi }, .MovImm { w, dst: .Rsi, imm: guard.1 },
+                        cmp, .Jcc { cond: guard.0, target_pc: 6 }, .Cqo { w },
+                        .DivS { w, divisor: .Rcx }, .Ret
+                    ], true)?
+                }
+            }
+        }
+    }
+}
+
+test "signed slice comparison needs a non-negative index to prove an unsigned bound" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc f(xs:slice<u64>, i:i64)->u64 {
+                if i < 0 { return 0; }
+                if xs.len > 0x7fff_ffff_ffff_ffff { return 0; }
+                if i >= i64(xs.len) { return 0; }
+                return xs[u64(i)];
+            }
+            """, .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let policy = public_policy_wire(c.ir)
+        let good = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_wire_inproc(policy, good.cert_wire) is .Ok
+        // Guard an unrelated register instead of the index.
+        let .Safe(insns) = xm.procs[0].body.clone() else { assert false; return }
+        assert insns[0] is .TestReg { lhs: .Rdx, rhs: .Rdx, .. }
+        insns[0] = .TestReg { w: .W64, lhs: .Rax, rhs: .Rax }
+        xm.procs[0].body = .Safe(insns)
+        let bad = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_wire_inproc(policy, bad.cert_wire) is .Rejected
+        assert check_cert_text_inproc(bad.cert_text) is .Rejected
+    }
+}
+
+test "B4 rejects a missing outgoing store in both certificate formats" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            proc last(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,x:u64)->u64 { return x; }
+            export proc send(x:u64)->u64 { return last(1,2,3,4,5,6,x); }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let policy = public_policy_wire(c.ir)
+        let good = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_text_inproc(good.cert_text) is .Ok
+        assert check_cert_wire_inproc(policy, good.cert_wire) is .Ok
+        for pr in mut xm.procs {
+            if pr.name != "send" { continue }
+            let .Safe(code) = pr.body.clone() else { assert false; return }
+            let bad = code.filter { i => !(i is .StackStore { disp: 0, is_push: false, .. }) }
+            assert bad.len() + 1 == code.len()
+            pr.body = .Safe(move bad)
+        }
+        let bad = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_text_inproc(bad.cert_text) is .Rejected
+        assert check_cert_wire_inproc(policy, bad.cert_wire) is .Rejected
+    }
+}
+
+test "B4 only submitted regions can be reclaimed and in-flight memory stays inaccessible" {
+    provide { MwCert } {
+        let src = """
+            target x86_64;
+            layout Cell { n: u64 }
+            export io proc f(p: mut ptr<Cell>) { io_submit(comp: p); io_reclaim(comp: p); }
+            """
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let policy = public_policy_wire(c.ir)
+        let send: mallow.isa.MachInsn = .IoSubmit { reg: .Rdi }
+        let take: mallow.isa.MachInsn = .IoReclaim { reg: .Rdi }
+        let load: mallow.isa.MachInsn = .LoadMem {
+            w: .W64, dst: .Rax,
+            mem: mallow.isa.MachMem {
+                addr: mallow.isa.MachAddress { base: .Some(.Rdi), index: .None, scale: 1, disp: 0, global_rid: .None }
+                width: .W64
+            }
+        }
+        let streams: Vec<Vec<mallow.isa.MachInsn>> = [
+            [send.clone(), take.clone(), load.clone(), .Ret],
+            [take.clone(), .Ret],
+            [send.clone(), send.clone(), .Ret],
+            [send.clone(), load, .Ret],
+            [send, take.clone(), take, .Ret],
+        ]
+        for i in 0..streams.len() {
+            xm.procs[0].body = .Safe(streams[i].clone())
+            let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            let text = check_cert_text_inproc(rep.cert_text)
+            let wire = check_cert_wire_inproc(policy, rep.cert_wire)
+            if i == 0 {
+                assert text is .Ok && wire is .Ok
+            } else {
+                assert text is .Rejected && wire is .Rejected
+            }
+        }
+    }
+}
+
+test "B4 MWP1 binds transfers and retained globals to source effects" {
+    provide { MwCert } {
+        let prefix = "target x86_64; layout Cell { n: u64 } global g: Cell; export io proc f() {"
+        let keep = mallow.ir.compile_to_ir("$prefix io_submit(comp: &g); }", .None)
+        let release = mallow.ir.compile_to_ir("$prefix io_submit(comp: &g); io_reclaim(comp: &g); }", .None)
+        let idle = mallow.ir.compile_to_ir("$prefix }", .None)
+        assert keep.diags.is_empty() && release.diags.is_empty() && idle.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(keep.ir, analyze_callgraph(keep.ir, 0))?
+        let rep = mallow.emit.serialize_lean_cert(keep.ir, xm)?
+        assert check_cert_wire_inproc(public_policy_wire(keep.ir), rep.cert_wire) is .Ok
+        policy_rejects(public_policy_wire(release.ir), rep.cert_wire)
+        let clean = mallow.emit.lower_to_x86(release.ir, analyze_callgraph(release.ir, 0))?
+        let released = mallow.emit.serialize_lean_cert(release.ir, clean)?
+        policy_rejects(public_policy_wire(idle.ir), released.cert_wire)
+        clean.procs[0].is_io = false
+        let bad = mallow.emit.serialize_lean_cert(release.ir, clean)?
+        assert check_cert_text_inproc(bad.cert_text) is .Rejected
+    }
+}
+
+namespace mallow
+
+test "x86 build gates output on MWC1 acceptance and honors deny-unsafe across imports" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_build_gate_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(tmp.path(), "gate.mlw")
+        let asm = std.path.join(tmp.path(), "gate.s")
+        let obj = std.path.join(tmp.path(), "gate.o")
+        // Frontend checks succeed, but an opaque import has no checked stack ABI.
+        let opaque = """
+            target x86_64;
+            extern proc g(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64)->u64;
+            export proc h(x:u64)->u64 { return g(x,x,x,x,x,x,x); }
+            """
+        // This stream serializes successfully and reaches Lean's reclaim check.
+        let never = """
+            target x86_64;
+            layout Cell { n: u64 }
+            export io proc wrong(p:mut ptr<Cell>) { io_reclaim(comp: p); }
+            """
+        for src in [never, opaque.clone(), "$opaque unsafe proc raw() { nop; }"] {
+            std.sys.write_text(file, src)?
+            assert cmd_check(["check", file.clone()]) == 0
+            assert cmd_build(["build", file.clone(), "-o", asm.clone()]) == 1
+            assert cmd_build(["build", "--emit", "gas", file.clone(), "-o", asm.clone()]) == 1
+            assert cmd_build(["build", file.clone(), "-o", obj.clone()]) == 1
+            assert cmd_build(["build", "--emit", "elf", file.clone()]) == 1
+            assert !std.sys.Fs.exists(asm)? && !std.sys.Fs.exists(obj)?
+        }
+        for boundary in ["unsafe proc raw() { nop; }", "proc raw() { <Unsafe> nop; </Unsafe> }"] {
+            std.sys.write_text(file, "target x86_64; $boundary export proc ok() {}")?
+            assert cmd_build(["build", "--deny-unsafe", file.clone(), "-o", asm.clone()]) == 1
+            assert cmd_check(["check", "--deny-unsafe", file.clone()]) == 1
+            assert !std.sys.Fs.exists(asm)?
+            let root = std.path.join(tmp.path(), "root.mlw")
+            std.sys.write_text(root, "target x86_64; import \"gate.mlw\"; export proc entry() {}")?
+            assert cmd_check(["check", "--deny-unsafe", root.clone()]) == 1
+            assert cmd_build(["build", "--deny-unsafe", root.clone(), "-o", asm.clone()]) == 1
+            assert cmd_build(["build", "--emit", "elf", root, "-o", obj.clone()]) == 1
+            assert cmd_build(["build", "--emit", "elf", file.clone(), "-o", obj.clone()]) == 1
+            assert cmd_build(["build", file.clone(), "-o", obj.clone()]) == 1
+            assert !std.sys.Fs.exists(asm)? && !std.sys.Fs.exists(obj)?
+        }
+        assert cmd_build(["build", file, "-o", asm.clone()]) == 0
+        assert std.sys.Fs.read_text(asm)?.contains("ok:")
+    }
+}
+
+test "plain x86 builds and shadow object checks accept signed division and indexing" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_signed_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(tmp.path(), "signed.mlw")
+        let asm = std.path.join(tmp.path(), "signed.s")
+        for ty in ["i32", "i64"] {
+            let src = """
+                target x86_64;
+                export proc quotient(x:$ty)->$ty { return x / 3; }
+                export proc remainder(x:$ty)->$ty { return x % 3; }
+                export proc positive(x:$ty,d:$ty)->$ty { if d <= 0 { return 0; } return x / d; }
+                export proc negative(x:$ty,d:$ty)->$ty { if d >= -1 { return 0; } return x % d; }
+                export proc guarded(x:$ty,d:$ty)->$ty {
+                    if d == 0 { return 0; }
+                    if x < 0 { return 0; }
+                    return x / d;
+                }
+                export proc guarded_divisor(x:$ty,d:$ty)->$ty {
+                    if d == 0 { return 0; }
+                    if d == -1 { return 0; }
+                    return x / d;
+                }
+                export proc index_u(xs:slice<u64>, i:$ty)->u64 {
+                    if i < 0 { return 0; }
+                    if u64(i) >= xs.len { return 0; }
+                    return xs[u64(i)];
+                }
+                export proc index_s(xs:slice<u64>, i:$ty)->u64 {
+                    if i < 0 { return 0; }
+                    if xs.len > 0x7fff_ffff_ffff_ffff { return 0; }
+                    if i >= i64(xs.len) { return 0; }
+                    return xs[u64(i)];
+                }
+                """
+            std.sys.write_text(file, src)?
+            assert cmd_build(["build", file.clone(), "-o", asm.clone()]) == 0
+            let gas = std.sys.Fs.read_text(asm)?
+            assert gas.contains("idiv ") && gas.contains(if ty == "i32" { "cdq" } else { "cqo" })
+            assert cmd_check(["check", "--certify", file.clone()]) == 0
+        }
+    }
+}
+
+test "B4 mandatory build, shadow, object and native checks for wide internal calls" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_wide_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(tmp.path(), "wide.mlw")
+        let asm = std.path.join(tmp.path(), "wide.s")
+        let harness = std.path.join(tmp.path(), "test.c")
+        let bin = std.path.join(tmp.path(), "test")
+        let src = """
+            target x86_64;
+            layout Cell { n: u64 }
+            proc write_cell(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,p:mut ptr<Cell>,x:u32) {
+              p.n = u64(x);
+            }
+            export proc store(p:mut ptr<Cell>,x:u32) { write_cell(1,2,3,4,5,6,p,x); }
+            proc g(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64)->u64 { return g + a; }
+            proc middle(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,x:u64)->u64 {
+              return g(a,b,c,d,e,f,x) + 1;
+            }
+            export proc wide(x:u64)->u64 { return middle(7,2,3,4,5,6,x); }
+            proc read_byte(a:u64,b:u64,c:u64,d:u64,e:u64,x:slice<u8>)->u64 {
+              if x.len > 0 { return u64(x[0]); }
+              return 0;
+            }
+            proc put_byte(a:u64,b:u64,c:u64,d:u64,e:u64,x:mut slice<u8>) {
+              if x.len > 1 { x[1] = 73; }
+            }
+            export proc split(x:mut slice<u8>)->u64 {
+              put_byte(1,2,3,4,5,x);
+              return read_byte(1,2,3,4,5,x);
+            }
+            """
+        std.sys.write_text(file, src)?
+        assert cmd_build(["build", file.clone(), "-o", asm.clone()]) == 0
+        assert cmd_check(["check", "--certify", "--objcheck", file]) == 0
+        std.sys.write_text(harness, """
+            #include <stdint.h>
+            extern uint64_t wide(uint64_t);
+            extern void store(uint64_t *, uint32_t);
+            extern uint64_t split(uint8_t *, uint64_t);
+            int main(void) {
+              uint64_t n = 0;
+              store(&n, 0xfefefefeu);
+              if (n != 0xfefefefeu) return 3;
+              uint8_t b[] = {31, 9, 8};
+              if (wide(0x100000003ull) != 0x10000000bull) return 1;
+              if (split(b, 3) != 31 || b[1] != 73 || b[2] != 8) return 2;
+              return split(b, 0) != 0;
+            }
+            """)?
+        let cc = std.sys.command("gcc")
+        cc.args = ["-no-pie", harness, asm, "-o", bin.clone()]
+        let _ = std.sys.Process.run(cc)?
+        let _ = std.sys.Process.run(std.sys.command(bin))?
+    }
+}
+
+namespace mallow.verify
+
+test "x86 build returns the exact linked ELF checked for typed imports" {
+    provide { std.sys.Host, MwCert } {
+        let ws = check_workspace_sources([
+            WorkspaceSource { path: "root.mlw", src: """
+                import "leaf.mlw";
+                export proc entry(xs:slice<u8>)->u64 { return size(xs); }
+                """ },
+            WorkspaceSource { path: "leaf.mlw", src: "export proc size(xs:slice<u8>)->u64 { return xs.len; }" },
+        ], .None)
+        assert ws.diags.is_empty()
+        let ir = ws.modules[0].ir
+        let root = mallow.emit.lower_to_x86(ir, analyze_callgraph(ir, 0))?
+        let checked = check_build_x86(ws.modules, root)?
+        let .Some(bytes) = checked.verified_elf else { assert false; return }
+        let (linked, policy) = workspace_cert_code(ws.modules, 0, .None)?
+        assert root.procs.len() == 1 && linked.procs.len() == 2
+        let cert = mallow.emit.serialize_lean_cert(ir, linked, .Inproc)?
+        assert bytes == mallow.emit.emit_x86_elf64(linked)?
+        assert check_object_wire_inproc(policy, cert.cert_wire, bytes) is .Ok
+    }
+}
+
+test "Lean object acceptance requires the proof even when code and policy match" {
+    provide { MwCert } {
+        let (policy, report) = generated_cert()?
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        xm.procs[0].body = .Safe([.Ret])
+        let elf = mallow.emit.emit_x86_elf64(xm)?
+        assert check_object_wire_inproc(policy, report.cert_wire, elf) is .Ok
+        report.cert_wire[92] = 8
+        assert check_object_wire_inproc(policy, report.cert_wire, elf) is .Rejected
+        report.cert_wire[0] = 0
+        assert check_object_wire_inproc(policy, report.cert_wire, elf) is .ParseError
+    }
+}
+
+priv fn record_object_tags(mut tags: Set<u16>, body: [mallow.isa.MachInsn]) {
+    let bytes: Vec<u8> = []
+    for ins in body {
+        bytes.clear()
+        mallow.isa.encode_mach_insn(mut bytes, ins)
+        let _ = tags.insert(bytes[0].to_u16() | (bytes[1].to_u16() << 8))
+    }
+}
+
+priv fn time_object(policy: [u8], wire: [u8], elf: [u8]) needs { MwCert, std.sys.Stdio } {
+    let cert_ns: Vec<u64> = []
+    let object_ns: Vec<u64> = []
+    for _ in 0..21 {
+        let start = std.perf.now_ns()
+        assert check_cert_wire_inproc(policy, wire) is .Ok
+        let mid = std.perf.now_ns()
+        assert check_object_wire_inproc(policy, wire, elf) is .Ok
+        let stop = std.perf.now_ns()
+        cert_ns.push(mid - start)
+        object_ns.push(stop - mid)
+    }
+    cert_ns.sort()
+    object_ns.sort()
+    std.sys.Stdio.eprintln("Warm Switchblade medians (21 samples) MWC1 ${cert_ns[10]} ns, object ${object_ns[10]} ns")
+}
+
+@timeout(ms: 60000)
+test "Lean checks direct ELF bytes for the full safe corpus" {
+    provide { std.sys.Host, MwCert } {
+        let seen: Set<str> = Set.new()
+        let tags: Set<u16> = Set.new()
+        let modules: u64 = 0
+        let procs: u64 = 0
+        let decoded: u64 = 0
+        for row in x86_corpus() {
+            let rep = check_workspace_paths([row.0.clone()], WorkspaceOptions {
+                target_override: .Some(.X86_64)
+                certify: .None
+            })
+            assert rep.diags.is_empty()
+            for i in 0..rep.modules.len() {
+                let m = rep.modules[i]
+                if !seen.insert(m.path.clone()) { continue }
+                let root = mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id))?
+                root.procs = root.procs.filter { pr => pr.body is .Safe(_) }
+                if root.procs.is_empty() { continue }
+                // Count each source procedure once. For typed extern calls,
+                // include the same definitions as the workspace safety proof.
+                let n: u64 = 0
+                for pr in root.procs {
+                    let .Safe(body) = pr.body else { assert false; return }
+                    n += body.len()
+                    for ins in body {
+                        if !(ins is .IoSubmit { .. } | .IoReclaim { .. }) { decoded += 1 }
+                    }
+                }
+                procs += root.procs.len()
+                modules += 1
+                let (xm, policy) = workspace_cert_code(rep.modules, i, .Some(move root))?
+                xm.procs = xm.procs.filter { pr => pr.body is .Safe(_) }
+                let report = mallow.emit.serialize_lean_cert(m.ir, xm, .Inproc)?
+                let bytes = mallow.emit.emit_x86_elf64(xm)?
+                let status = check_object_wire_inproc(policy, report.cert_wire, bytes)
+                if !(status is .Ok) { std.sys.Stdio.eprintln("${m.path} $status") }
+                assert status is .Ok
+                for pr in xm.procs {
+                    if pr.body is .Safe(body) { record_object_tags(mut tags, body) }
+                }
+                if m.path.ends_with("switchblade_fast_search.mlw") {
+                    assert n == 1809
+                    time_object(policy, report.cert_wire, bytes)
+                }
+            }
+        }
+        assert modules == 29 && procs == 306 && decoded == 40593
+        // Complete coverage of the remaining
+        // instruction families in a reachable, straight-line procedure.
+        let c = mallow.ir.compile_to_ir("target x86_64; global data: [u64; 8]; export proc f() {}", .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let addr = mallow.isa.MachAddress {
+            base: .None, index: .None, scale: 1, disp: 8, global_rid: .Some(0)
+        }
+        let mem = mallow.isa.MachMem { addr, width: .W64 }
+        let body: Vec<mallow.isa.MachInsn> = [
+            .Nop, .Fence { op: .Lfence }, .Fence { op: .Sfence }, .Fence { op: .Mfence },
+            .Xchg { w: .W64, lhs: .R8, rhs: .R9 },
+            .StoreImm { w: .W64, mem, imm: -23 },
+            .AluMem { op: .Add, dst: .R8, mem },
+            .IncDec { is_inc: false, w: .W64, dst: .R8 },
+            .Neg { w: .W64, dst: .R8 }, .Bswap { w: .W64, dst: .R8 },
+            .ScalarMem { op: .Popcnt, dst: .R9, mem },
+            .RotateCL { right: true, w: .W64, dst: .R8 },
+            .MovImm { w: .W64, dst: .Rcx, imm: 3 },
+            .Cqo { w: .W64 }, .DivS { w: .W64, divisor: .Rcx }, .Mul { w: .W64, src: .R8 },
+            .CmpMem { lhs: .R9, mem, reverse: true }, .TestReg { w: .W64, lhs: .R9, rhs: .R9 },
+            .VecAluMem { op: .Vpaddb, dst: mallow.isa.MachVecOperand { reg: .V1, w: .W256 },
+                lhs: mallow.isa.MachVecOperand { reg: .V2, w: .W256 }, mem: mallow.isa.MachVecMem { addr, bytes: 32 } },
+            .VecPtestMem { lhs: mallow.isa.MachVecOperand { reg: .V14, w: .W256 },
+                mem: mallow.isa.MachVecMem { addr, bytes: 32 } },
+            .MovImm { w: .W64, dst: .R8, imm: -1 },
+            .MovImm { w: .W64, dst: .R9, imm: 0 },
+            .Bzhi { w: .W64, dst: .R8, src: .R8, count: .R9 },
+            .KmovFromGpr { w: .W64, dst: .K7, src: .R8 },
+            .VecLoadMasked { op: .Vmovdqu8, dst: mallow.isa.MachVecOperand { reg: .V31, w: .W512 },
+                mask: .K7, zeroing: true, mem: mallow.isa.MachVecMem { addr, bytes: 64 } },
+            .VecStoreMasked { op: .Vmovdqu8, src: mallow.isa.MachVecOperand { reg: .V31, w: .W512 },
+                mask: .K7, mem: mallow.isa.MachVecMem { addr, bytes: 64 } },
+            .Ret,
+        ]
+        record_object_tags(mut tags, body)
+        xm.procs[0].body = .Safe(body)
+        xm.procs[0].used_globals = [0]
+        let report = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+        let policy = public_policy_wire(c.ir)
+        assert check_cert_wire_inproc(policy, report.cert_wire) is .Ok
+        let elf = mallow.emit.emit_x86_elf64(xm)?
+        assert check_object_wire_inproc(policy, report.cert_wire, elf) is .Ok
+        assert tags.len() == mallow.isa.MACH_INSN_COUNT
+        std.sys.Stdio.eprintln("$modules modules, $procs procs, $decoded instructions, ${tags.len()} tags including supplement")
+    }
+}
+
+test "MachCheck independently rejects wrapping limits and insufficient displacement slack" {
+    provide { MwCert } {
+        for src in invalid_limits() {
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            // Deliberately bypass source verification. Both certificates must
+            // decode and fail during proof checking.
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            assert check_cert_text_inproc(rep.cert_text) is .Rejected
+            assert check_cert_wire_inproc(public_policy_wire(c.ir), rep.cert_wire) is .Rejected
+        }
+    }
+}
+
+test "MachCheck only uses exact full-width register subtraction with a guarded singleton" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir(limit_probe(), .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let variants: Vec<(i64, mallow.isa.MachWidth)> = [(3,.W64), (4,.W64), (5,.W64), (4,.W32)]
+        for (k, w) in variants {
+            xm.procs[0].body = .Safe([
+                .CmpImm { w: .W64, lhs: .Rsi, imm: 4 }, .Jcc { cond: .LtU, target_pc: 7 },
+                .MovImm { w: .W64, dst: .Rcx, imm: k },
+                .AluReg { op: .Sub, w, dst: .Rsi, src: .Rcx },
+                .CmpReg { w: .W64, lhs: .Rdx, rhs: .Rsi }, .Jcc { cond: .GtU, target_pc: 7 },
+                .LoadMem { w: .W32, dst: .Rax, mem: mallow.isa.MachMem {
+                    addr: mallow.isa.MachAddress { base: .Some(.Rdi), index: .Some(.Rdx), scale: 1, disp: 0, global_rid: .None }
+                    width: .W32
+                } },
+                .Ret
+            ])
+            let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            let status = check_cert_wire_inproc(public_policy_wire(c.ir), rep.cert_wire)
+            if k == 4 && w is .W64 { assert status is .Ok } else { assert status is .Rejected }
+        }
+    }
+}
+
+test "fused AVX2 reads require the entire displaced vector in both verifiers" {
+    provide { MwCert } {
+        let src = """
+            target x86_64(+avx2);
+            export proc read64(src:slice<u8>, i:u64) {
+                if src.len < 64 { return; }
+                lease lim:u64 = src.len - 64;
+                if i <= lim {
+                    lease vd:v256;
+                    vpxor vd, vd, vd;
+                    vpaddb vd, vd, [src.ptr + i + 32];
+                    vzeroupper;
+                }
+            }
+            """
+        for slack in [64u64, 63, 32] {
+            let c = mallow.ir.compile_to_ir(src.replace("len - 64", "len - $slack"), .None)
+            assert c.diags.is_empty()
+            let v = verify_module(c.ir, VerifyConfig.default())
+            if slack == 64 { assert v.diags.is_empty() && v.elided_checks == 1 }
+            else { assert has_diag_code(v.diags, "E0341") }
+            // Lower even the invalid cases so Lean independently sees the read.
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            let policy = public_policy_wire(c.ir)
+            let elf = mallow.emit.emit_x86_elf64(xm)?
+            let text = check_cert_text_inproc(cert.cert_text)
+            let wire = check_cert_wire_inproc(policy, cert.cert_wire)
+            let obj = check_object_wire_inproc(policy, cert.cert_wire, elf)
+            if slack == 64 { assert text is .Ok && wire is .Ok && obj is .Ok }
+            else { assert text is .Rejected && wire is .Rejected && obj is .Rejected }
+        }
+        for operand in ["xmm(vd), [src.ptr + i + 32]", "vd, xmmword ptr [src.ptr + i + 32]"] {
+            let bad = src.replace("vd, [src.ptr + i + 32]", operand)
+            assert has_diag_code(mallow.ir.compile_to_ir(bad, .None).diags, "E0302")
+        }
+    }
+}
+
+test "memory ALU checks AVX2 and keeps the left vector live across calls" {
+    let src = """
+        target x86_64(+avx2);
+        proc helper() {}
+        proc f(xs:slice<u8>) requires xs.len >= 16 {
+            lease v:v128;
+            vmovdqu v, [xs.ptr];
+            vpaddb v, v, [xs.ptr];
+        }
+        """
+    assert compile_and_verify(src, .None).diags.is_empty()
+    for bad in [src.replace("(+avx2)", ""), src.replace("vpaddb", "helper(); vpaddb")] {
+        assert has_diag_code(compile_and_verify(bad, .None).diags, "E0302")
+    }
+}
+
+test "T2.3 source and Lean independently reject f32 overreads, overwrites and unaligned vmovaps" {
+    provide { MwCert } {
+        for row in [
+            ("vmovups ymm1, [xs.ptr];", "E0341"),
+            ("vmovups [xs.ptr], ymm1;", "E0341"),
+            ("vmulps ymm1, ymm1, [xs.ptr];", "E0341"),
+            ("vfmadd231ps ymm1, ymm1, [xs.ptr];", "E0341"),
+            ("xs[7] = x;", "E0341"),
+            ("return xs[7];", "E0341"),
+            ("vmovaps ymm1, [xs.ptr];", "E0344"),
+            ("vmovaps [xs.ptr], ymm1;", "E0344"),
+        ] {
+            let len: u64 = if row.1 == "E0344" { 8 } else { 7 }
+            let src = """
+                target x86_64(+avx2, +fma);
+                export proc f(xs:mut slice<f32>, x:f32) -> f32 {
+                    if xs.len >= $len {
+                        vpxor ymm1, ymm1, ymm1;
+                        ${row.0}
+                    }
+                    return x;
+                }
+                """
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, row.1)
+            // Bypass source verification to exercise the independent machine proof.
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            let policy = public_policy_wire(c.ir)
+            let elf = mallow.emit.emit_x86_elf64(xm)?
+            assert check_cert_wire_inproc(policy, cert.cert_wire) is .Rejected
+            assert check_object_wire_inproc(policy, cert.cert_wire, elf) is .Rejected
+        }
+    }
+}
+
+test "T2.3 FMA needs both features and reads its accumulator across calls" {
+    for rhs in ["vb", "[xs.ptr]"] {
+        let src = """
+            target x86_64(+avx2, +fma);
+            proc helper() {}
+            proc f(xs:slice<f32>) requires xs.len >= 4 {
+                lease va:v128;
+                lease vb:v128;
+                vmovups va, [xs.ptr];
+                vmovups vb, [xs.ptr];
+                vfmadd231ps va, vb, $rhs;
+            }
+            """
+        assert compile_and_verify(src, .None).diags.is_empty()
+        for bad in [src.replace(", +fma", ""), src.replace("+avx2, ", ""),
+            src.replace("vmovups vb", "helper(); vmovups vb")] {
+            assert has_diag_code(compile_and_verify(bad, .None).diags, "E0302")
+        }
+    }
+    for stmt in ["vaddss ymm0, ymm0, ymm0;", "vmovss ymm0, [xs.ptr];",
+        "vbroadcastss ymm0, ymm1;", "vmulps xmm0, ymm0, [xs.ptr];",
+        "lease x:f32 = a / b;", "lease x:bool = a < b;", "lease x:f32 = min(a, 1);"] {
+        let src = "target x86_64(+avx2); proc f(xs:slice<f32>, a:f32, b:f32) requires xs.len >= 8 { $stmt }"
+        assert check_has_code(src, .None, "E0302")
+    }
+}
+
+test "T2.3 scalar floats stay out of integer control flow and ABI conversions" {
+    for decl in [
+        "-> u64 { return x; }",
+        "-> f32 { return 1; }",
+        "-> f32 { if x { return x; } return 0.0; }",
+        "-> f32 requires x > 0 { return x; }",
+        "-> f32 ensures ret >= 0 { return x; }",
+        "-> f32 { return sqrt_f32(x); }",
+        "-> f32 { return f32(u32(x)); }",
+    ] {
+        assert check_has_code("target x86_64(+avx2); export proc f(x:f32) $decl", .None, "E0302")
+    }
+}
+
+test "T2.4A displaced ZMM reads and writes require 128 bytes in source, text, wire and ELF" {
+    provide { MwCert } {
+        for access in ["vmovdqu8 zmm16, [s.ptr + i + 64]", "vpaddb zmm16, zmm31, [s.ptr + i + 64]",
+            "vmovdqu8 [s.ptr + i + 64], zmm16"] {
+            for slack in [128u64, 127, 64] {
+                let c = mallow.ir.compile_to_ir("""
+                    target x86_64(+avx512f, +avx512bw);
+                    export proc probe(s:mut slice<u8>, i:u64) {
+                        if s.len < 128 { return; }
+                        lease lim:u64 = s.len - $slack;
+                        if i <= lim { $access; vzeroupper; }
+                    }
+                    """, .None)
+                assert c.diags.is_empty()
+                let report = verify_module(c.ir, VerifyConfig.default())
+                if slack == 128 { assert report.diags.is_empty() && report.elided_checks == 1 }
+                else { assert has_diag_code(report.diags, "E0341") }
+                // Bypass the source verifier to exercise Lean's own access proof.
+                let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+                let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+                assert cert.cert_text.contains(" w512")
+                let policy = public_policy_wire(c.ir)
+                let text = check_cert_text_inproc(cert.cert_text)
+                let wire = check_cert_wire_inproc(policy, cert.cert_wire)
+                let obj = check_object_wire_inproc(policy, cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?)
+                if slack == 128 { assert text is .Ok && wire is .Ok && obj is .Ok }
+                else { assert text is .Rejected && wire is .Rejected && obj is .Rejected }
+            }
+        }
+    }
+}
+
+test "T2.4A AVX-512F and BW are independent of AVX2 and VL" {
+    for row in [
+        ("+avx2", "lease a:v512;"),
+        ("+avx2, +avx512bw", "vpaddb zmm16, zmm17, zmm18;"),
+        ("+avx2, +avx512vl", "vmovdqu32 zmm1, [s.ptr];"),
+        ("+avx512f", "vmovdqu8 [s.ptr], zmm1;"),
+        ("+avx512f", "lease a:v512; vpaddb a, a, [s.ptr];"),
+        ("+avx512f", "vpbroadcastb zmm17, xmm0;"),
+        ("+avx512f", "vpmaddwd zmm1, zmm2, zmm3;"),
+        ("+avx512f, +avx2", "vpxor zmm1, zmm2, zmm3;"),
+        ("+avx512f, +avx2", "vmovdqu zmm1, [s.ptr];")
+    ] {
+        let c = mallow.ir.compile_to_ir("target x86_64(${row.0}); proc f(s:mut slice<u8>) { if s.len >= 64 { ${row.1} } }", .None)
+        assert c.diags.is_empty()
+        assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0302")
+    }
+}
+
+test "T2.4A Lean rejects VEX upper registers, illegal ZMM widths and extract lanes" {
+    provide { MwCert } {
+        let x = mallow.isa.MachVecOperand { reg: .V16, w: .W128 }
+        let y = mallow.isa.MachVecOperand { reg: .V0, w: .W256 }
+        let z = mallow.isa.MachVecOperand { reg: .V31, w: .W512 }
+        let mem = mallow.isa.MachVecMem { bytes: 64, addr: mallow.isa.MachAddress {
+            base: .Some(.R8), index: .Some(.R15), scale: 4, disp: 64, global_rid: .None
+        } }
+        let bad: Vec<mallow.isa.MachInsn> = [
+            .VecLoad { op: .Vmovdqu, dst: z, aligned: false, mem },
+            .VecStore { op: .Vmovdqa, src: z, aligned: true, mem },
+            .VecLoad { op: .Vmovdqa64, dst: z, aligned: false, mem },
+            .VecAluMem { op: .Vpand, dst: z, lhs: z, mem },
+            .VecPure { op: .RR { op: .Vmovdqu, dst: x, src: x } },
+            .VecPure { op: .RRR { op: .Vpxord, dst: y, lhs: y, rhs: y } },
+            .VecPure { op: .RRR { op: .Vpor, dst: z, lhs: z, rhs: z } },
+            .VecPure { op: .RRI { op: .Vextracti64x4, dst: y, src: z, imm: 2 } },
+            .VecPure { op: .RRI { op: .Vextracti64x4, dst: x, src: z, imm: 1 } },
+            .VecPtestMem { lhs: z, mem },
+            .GprToVec { op: .Vmovd, dst: x, src: .Rax, w: .W32 },
+        ]
+        for ins in bad {
+            assert probe_mach_stream(mallow.isa.encode_mach_stream([ins.clone()])) is .Err(.Rejected)
+        }
+    }
+}
+
+test "T2.4A ZMM alignment, size hints and physical register bounds" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64(+avx512f);
+            layout Block align(32) { lanes:[u64;8], }
+            global data:[Block;1];
+            export proc bad() { lease p = &data; vmovdqa32 zmm31, [p]; }
+            """, .None)
+        assert c.diags.is_empty()
+        assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0344")
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_wire_inproc(public_policy_wire(c.ir), cert.cert_wire) is .Rejected
+        for asm in ["vmovdqu32 zmm0, ymmword ptr [s.ptr]", "vpaddd zmm32, zmm1, zmm2",
+            "vpaddd ymm16, ymm1, ymm2", "vmovdqu xmm1, xmm31"] {
+            let bad = "target x86_64(+avx2, +avx512f, +avx512vl); proc f(s:slice<u8>) { $asm; }"
+            assert has_diag_code(mallow.ir.compile_to_ir(bad, .None).diags, "E0302")
+        }
+    }
+}
+
+priv fn masked_probe() -> str {
+    """
+    target x86_64(+avx512f, +avx512bw, +bmi2);
+    export proc masked(dst:mut slice<u8>, i:u64) {
+        if i > dst.len { return; }
+        lease rem:u64 = dst.len - i;
+        if rem >= 64 { return; }
+        lease km:mask;
+        prefix_mask km, rem;
+        vmovdqu8 zmm31 {km}{z}, [dst.ptr + i];
+        vmovdqu8 [dst.ptr + i] {km}, zmm31;
+        vzeroupper;
+    }
+    """
+}
+
+test "T2.4B source and Lean independently reject excess lanes, stale masks and insufficient KMOV width" {
+    provide { MwCert } {
+        let good = masked_probe()
+        for change in ["prefix_mask km, rem;", "lease bad:u64 = rem + 1; prefix_mask km, bad;",
+            "prefix_mask km, rem; lease extra:u64 = 64; prefix_mask km, extra;",
+            "prefix_mask32 km, rem;", "prefix_mask16 km, rem;"] {
+            let src = good.replace("prefix_mask km, rem;", change)
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            let v = verify_module(c.ir, VerifyConfig.default())
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            let policy = public_policy_wire(c.ir)
+            let text = check_cert_text_inproc(cert.cert_text)
+            let wire = check_cert_wire_inproc(policy, cert.cert_wire)
+            let object = check_object_wire_inproc(policy, cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?)
+            if src == good {
+                assert v.diags.is_empty() && v.elided_checks == 2
+                assert text is .Ok && wire is .Ok && object is .Ok
+            } else {
+                assert has_diag_code(v.diags, "E0341")
+                assert text is .Rejected && wire is .Rejected && object is .Rejected
+            }
+        }
+    }
+}
+
+test "T2.4B k0, zeroing stores, mask pressure and missing features fail closed" {
+    provide { MwCert } {
+        let good = masked_probe()
+        for src in [good.replace("{km}", "{k0}"), good.replace("{km}, zmm31", "{km}{z}, zmm31"),
+            good.replace("lease km:mask;", "lease a:mask; lease b:mask; lease c:mask; lease d:mask; lease e:mask; lease f:mask; lease g:mask; lease km:mask;")] {
+            assert has_diag_code(mallow.ir.compile_to_ir(src, .None).diags, "E0302")
+        }
+        for src in [good.replace(", +bmi2", ", +avx2"), good.replace("+avx512bw, ", ""),
+            good.replace("+avx512f, ", ""), good.replace("+avx512bw, ", "").replace("prefix_mask ", "prefix_mask32 ")] {
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0302")
+        }
+        let z = mallow.isa.MachVecOperand { reg: .V16, w: .W512 }
+        let mem = mallow.isa.MachVecMem { bytes: 64, addr: mallow.isa.MachAddress {
+            base: .Some(.Rdi), index: .None, scale: 1, disp: 0, global_rid: .None
+        } }
+        let bad: Vec<mallow.isa.MachInsn> = [
+            .VecLoadMasked { op: .Vmovdqu8, dst: z, mask: .K0, zeroing: true, mem },
+            .VecStoreMasked { op: .Vmovups, src: z, mask: .K0, mem },
+            .VecLoadMasked { op: .Vmovaps, dst: z, mask: .K1, zeroing: false, mem },
+            .VecStoreMasked { op: .Vmovdqa32, src: z, mask: .K2, mem },
+            .Bzhi { w: .W16, dst: .R8, src: .R9, count: .R10 },
+        ]
+        for ins in bad {
+            assert probe_mach_stream(mallow.isa.encode_mach_stream([ins.clone()])) is .Err(.Rejected)
+        }
+    }
+}
+
+test "T2.4B full prefixes, lane sizes and all seven mask leases certify through both formats" {
+    provide { MwCert } {
+        for row in [("u8", "vmovdqu8", 64u32, 64u32), ("u32", "vmovdqu32", 16, 32),
+            ("u64", "vmovdqu64", 8, 16), ("f32", "vmovups", 16, 16)] {
+            let src = """
+                target x86_64(+avx512f, +avx512bw, +bmi2);
+                export proc test_masks(s:mut slice<${row.0}>) {
+                    if s.len < ${row.2} { return; }
+                    lease count:u64 = ${row.2};
+                    lease z:v512;
+                """
+            for i in 1..=7 { src.push("lease m$i:mask; prefix_mask${row.3} m$i, count;\n") }
+            for i in 1..=7 {
+                src.push("${row.1} z {m$i}{z}, [s.ptr]; ${row.1} [s.ptr] {m$i}, z;\n")
+            }
+            src.push("vzeroupper; }")
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            let v = verify_module(c.ir, VerifyConfig.default())
+            assert v.diags.is_empty() && v.elided_checks == 14
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let .Safe(body) = xm.procs[0].body else { assert false; return }
+            let seen: Set<u8> = Set.new()
+            for ins in body {
+                if ins is .KmovFromGpr { dst, w, .. } {
+                    assert w.bits() == row.3 && dst != .K0 && seen.insert(dst.number())
+                }
+            }
+            assert seen.len() == 7
+            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            assert check_cert_text_inproc(cert.cert_text) is .Ok
+            assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?) is .Ok
+        }
+    }
+}
+
+test "T2.4B calls clobber even a known empty prefix" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64(+avx512f, +avx512bw, +bmi2);
+            proc clobber() {}
+            export proc test_call(dst:mut slice<u8>) {
+                lease n:u64 = 0;
+                lease km:mask;
+                prefix_mask km, n;
+                clobber();
+                vmovdqu8 zmm16 {km}{z}, [dst.ptr];
+                vzeroupper;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0341")
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_text_inproc(cert.cert_text) is .Rejected
+        assert check_cert_wire_inproc(public_policy_wire(c.ir), cert.cert_wire) is .Rejected
+    }
+}

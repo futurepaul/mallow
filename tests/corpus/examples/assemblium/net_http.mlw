@@ -1,0 +1,1669 @@
+// examples/assemblium/net_http.mlw
+// 100%-SAFE, Lean-certified x86-64 (+AVX2) HTTP/1.1 protocol parser, chunked decoder,
+// and request builder ported from abedelez/assemblium/src/net/http.asm.
+//
+// Constitution Phase 1 invariants:
+// - 0 `unsafe proc`, 0 `<Unsafe>`, 0 bare `ptr`, 0 pointers in memory, 0 recursion, 0 `extern`
+// - Pure-data 64-byte `HttpResponse` & `HttpRequestSpec` layouts using `(off, len)` spans
+// - Goose typed `pool<HttpHeader>` + `index<u32 in HttpHeader>` header table (`E0358`/`E0359`-clean)
+// - AVX2 32-byte `vpcmpeqb` header-end scanner (`http_find_header_end`) + scalar tail
+// - Comptime 256-byte ASCII lowercase / hex / OWS LUTs & Kraken functional status laws
+
+target x86_64(+avx2);
+
+import target "../../std/std";
+
+// ============================================================================
+// HTTP/1.1 Protocol Constants
+// ============================================================================
+const HTTP_METHOD_GET     = 0;
+const HTTP_METHOD_POST    = 1;
+
+const HTTP_SCHEME_HTTP    = 1;
+const HTTP_SCHEME_HTTPS   = 2;
+
+const HTTP_REQ_CONN_CLOSE = 1;
+
+const HTTP_STATUS_MIN     = 100;
+const HTTP_STATUS_MAX     = 599;
+
+const HTTP_NONE_HEADER    = 0xFFFFFFFF;
+const HTTP_HEX_INVALID    = 0xFF;
+const HTTP_CRLF2_U32      = 0x0A0D0A0D;
+const HTTP_U64_MAX_DIV10  = 1844674407370955161;
+const HTTP_HEX_SAFE_LIMIT = 0x0FFFFFFFFFFFFFF;
+
+const HTTP_STD_HDRS_KA_LEN    = 178;
+const HTTP_STD_HDRS_CLOSE_LEN = 173;
+const HTTP_POST_HDRS_LEN      = 65;
+const HTTP_HTTP11_HOST_LEN    = 17;
+
+// ============================================================================
+// Pure-Data ABI Layouts (Zero Pointers in Memory)
+// ============================================================================
+
+// Single-cache-line (64B) HTTP/1.1 parsed response metadata.
+// All string fields are `(off, len)` byte spans into the caller's response `slice<u8>`.
+layout HttpResponse align(64) {
+  status_code:        u32,
+  http_minor:         u32,
+  header_end:         u32,
+  body_off:           u32,
+  content_length:     u64,
+  has_content_length: u32,
+  is_chunked:         u32,
+  is_gzip:            u32,
+  is_brotli:          u32,
+  is_deflate:         u32,
+  keep_alive:         u32,
+  location_off:       u32,
+  location_len:       u32,
+  content_type_off:   u32,
+  content_type_len:   u32,
+}
+
+// 16-byte (power-of-2) Goose typed-pool header entry: pure `(off, len)` spans into raw slice.
+layout HttpHeader {
+  name_off: u32,
+  name_len: u32,
+  val_off:  u32,
+  val_len:  u32,
+}
+
+// Single-cache-line (64B) pure-data HTTP/1.1 request descriptor.
+// Every string/body slice is specified as `(off, len)` into the caller's `data: slice<u8>`.
+layout HttpRequestSpec align(64) {
+  method:     u32,
+  scheme:     u32,
+  port:       u32,
+  flags:      u32,
+  host_off:   u32,
+  host_len:   u32,
+  path_off:   u32,
+  path_len:   u32,
+  body_off:   u32,
+  body_len:   u32,
+  cookie_off: u32,
+  cookie_len: u32,
+  etag_off:   u32,
+  etag_len:   u32,
+  _pad0:      u32,
+  _pad1:      u32,
+}
+
+law http_layouts_abi_exact {
+  sizeof(HttpResponse) == 64
+    && cache_lines(HttpResponse) == 1
+    && is_pow2(sizeof(HttpResponse))
+    && offsetof(HttpResponse, status_code) == 0
+    && offsetof(HttpResponse, http_minor) == 4
+    && offsetof(HttpResponse, header_end) == 8
+    && offsetof(HttpResponse, body_off) == 12
+    && offsetof(HttpResponse, content_length) == 16
+    && offsetof(HttpResponse, has_content_length) == 24
+    && offsetof(HttpResponse, is_chunked) == 28
+    && offsetof(HttpResponse, is_gzip) == 32
+    && offsetof(HttpResponse, is_brotli) == 36
+    && offsetof(HttpResponse, is_deflate) == 40
+    && offsetof(HttpResponse, keep_alive) == 44
+    && offsetof(HttpResponse, location_off) == 48
+    && offsetof(HttpResponse, location_len) == 52
+    && offsetof(HttpResponse, content_type_off) == 56
+    && offsetof(HttpResponse, content_type_len) == 60
+    && sizeof(HttpHeader) == 16
+    && is_pow2(sizeof(HttpHeader))
+    && offsetof(HttpHeader, name_off) == 0
+    && offsetof(HttpHeader, name_len) == 4
+    && offsetof(HttpHeader, val_off) == 8
+    && offsetof(HttpHeader, val_len) == 12
+    && sizeof(HttpRequestSpec) == 64
+    && cache_lines(HttpRequestSpec) == 1
+    && is_pow2(sizeof(HttpRequestSpec))
+}
+
+// ============================================================================
+// Comptime 256-Byte Lookup Tables & Protocol Literals
+// ============================================================================
+
+// ASCII uppercase -> lowercase folding table (256B, branchless).
+rodata http_lower_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if c >= 'A' && c <= 'Z' {
+      emit u8(c + 32);
+    } else {
+      emit u8(c);
+    }
+  }
+}
+
+// Hex digit value table: '0'..'9' -> 0..9, 'a'..'f'/'A'..'F' -> 10..15, else 0xFF.
+rodata http_hex_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if c >= '0' && c <= '9' {
+      emit u8(c - '0');
+    } else if c >= 'a' && c <= 'f' {
+      emit u8(c - 'a' + 10);
+    } else if c >= 'A' && c <= 'F' {
+      emit u8(c - 'A' + 10);
+    } else {
+      emit u8(HTTP_HEX_INVALID);
+    }
+  }
+}
+
+// RFC 9110 OWS (optional whitespace): 1 for SP (0x20) or HTAB (0x09), else 0.
+rodata http_ows_lut align(16) {
+  comptime for c in range(0, 256) {
+    comptime if c == ' ' || c == '\t' {
+      emit u8(1);
+    } else {
+      emit u8(0);
+    }
+  }
+}
+
+// Lowercase protocol literals for case-insensitive matching.
+rodata http_lit_http1_pfx:   bytes = "http/1.";
+rodata http_hdr_location:    bytes = "location";
+rodata http_hdr_ctype:       bytes = "content-type";
+rodata http_hdr_clen:        bytes = "content-length";
+rodata http_hdr_te:          bytes = "transfer-encoding";
+rodata http_hdr_ce:          bytes = "content-encoding";
+rodata http_hdr_conn:        bytes = "connection";
+rodata http_tok_chunked:     bytes = "chunked";
+rodata http_tok_gzip:        bytes = "gzip";
+rodata http_tok_xgzip:       bytes = "x-gzip";
+rodata http_tok_deflate:     bytes = "deflate";
+rodata http_tok_br:          bytes = "br";
+rodata http_tok_close:       bytes = "close";
+rodata http_tok_keepalive:   bytes = "keep-alive";
+
+// Request-builder wire literals (matching abedelez/assemblium/src/net/http.asm).
+rodata http_str_get:         bytes = "GET ";
+rodata http_str_post:        bytes = "POST ";
+rodata http_str_slash:       bytes = "/";
+rodata http_str_http11_host: bytes = " HTTP/1.1\r\nHost: ";
+rodata http_str_std_hdrs_ka: bytes = "\r\nUser-Agent: Assemblium/0.1 (Linux x86_64; Pure ASM)\r\nAccept: text/html,image/png,*/*;q=0.8\r\nAccept-Encoding: br, gzip\r\nAccept-Language: en-US,en;q=0.9\r\nConnection: keep-alive\r\n";
+rodata http_str_std_hdrs_cl: bytes = "\r\nUser-Agent: Assemblium/0.1 (Linux x86_64; Pure ASM)\r\nAccept: text/html,image/png,*/*;q=0.8\r\nAccept-Encoding: br, gzip\r\nAccept-Language: en-US,en;q=0.9\r\nConnection: close\r\n";
+rodata http_str_post_hdrs:   bytes = "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ";
+rodata http_str_cookie_hdr:  bytes = "Cookie: ";
+rodata http_str_inm_hdr:     bytes = "If-None-Match: ";
+rodata http_str_crlf:        bytes = "\r\n";
+
+// ============================================================================
+// Redirect & Status Classification Helpers (Kraken-Proved)
+// ============================================================================
+
+// Returns 1 if `status` is an HTTP redirect code (301, 302, 303, 307, 308), else 0.
+export proc http_is_redirect(status: u64) -> u64 {
+  lease res: u64 = 0;
+  if status == 301 { res = 1; }
+  if status == 302 { res = 1; }
+  if status == 303 { res = 1; }
+  if status == 307 { res = 1; }
+  if status == 308 { res = 1; }
+  return res;
+}
+
+law http_is_redirect_exact(status: u64) for http_is_redirect {
+  (result == 1 && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308))
+    || (result == 0 && status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
+}
+
+// Returns 1 if redirect `status` switches POST -> GET (301, 302, 303), else 0 (307, 308 keep method).
+export proc http_redirect_drops_post(status: u64) -> u64 {
+  lease res: u64 = 0;
+  if status == 301 { res = 1; }
+  if status == 302 { res = 1; }
+  if status == 303 { res = 1; }
+  return res;
+}
+
+law http_redirect_drops_post_exact(status: u64) for http_redirect_drops_post {
+  (result == 1 && (status == 301 || status == 302 || status == 303))
+    || (result == 0 && status != 301 && status != 302 && status != 303)
+}
+
+// Returns 1 if RFC 9112 mandates an empty response body for `status` (1xx, 204, 304), else 0.
+export proc http_status_has_no_body(status: u64) -> u64 {
+  lease res: u64 = 0;
+  if status >= 100 {
+    if status <= 199 { res = 1; }
+  }
+  if status == 204 { res = 1; }
+  if status == 304 { res = 1; }
+  return res;
+}
+
+// ============================================================================
+// ASCII Case-Insensitive Comparison, Substring Search & Decimal Formatter
+// ============================================================================
+
+// Returns 1 if `a` and `b` are ASCII case-insensitively equal, else 0.
+export proc http_ascii_eq_ci(a: slice<u8>, b: slice<u8>) -> u64 {
+  lease n: count<u64> = min(a.len, b.len);
+  lease ca: u32 = 0;
+  lease cb: u32 = 0;
+
+  if a.len != b.len { return 0; }
+  for idx in 0..n {
+    ca = a[idx];
+    ca = http_lower_lut[ca];
+    cb = b[idx];
+    cb = http_lower_lut[cb];
+    if ca != cb { return 0; }
+  }
+  return 1;
+}
+
+// Returns 1 if `needle` occurs inside `haystack` (ASCII case-insensitive), else 0.
+export proc http_contains_ci(haystack: slice<u8>, needle: slice<u8>) -> u64 {
+  lease saved limit: count<u64> = 0;
+  lease j: count<u64> = 0;
+  lease h_idx: index<u64> = 0;
+  lease ch: u32 = 0;
+  lease cn: u32 = 0;
+
+  if needle.len == 0 { return 1; }
+  if needle.len > haystack.len { return 0; }
+
+  limit = haystack.len - needle.len;
+  limit += 1;
+
+  for start in 0..limit {
+    j = 0;
+    while j < needle.len {
+      h_idx = start + j;
+      if h_idx >= haystack.len { break; }
+      ch = haystack[h_idx];
+      ch = http_lower_lut[ch];
+      cn = needle[j];
+      cn = http_lower_lut[cn];
+      if ch != cn { break; }
+      j += 1;
+    }
+    if j == needle.len { return 1; }
+  }
+
+  return 0;
+}
+
+// Formats unsigned 64-bit `val` into `dst` as ASCII decimal (0..=18446744073709551615).
+// Uses two 64-bit nibble accumulators (0 stack memory!). Returns digits written, or 0 if `dst` too small.
+export proc http_u64_to_dec(val: u64, dst: mut slice<u8>) -> count<u64> {
+  lease saved lo_nib: u64 = 0;
+  lease saved hi_nib: u64 = 0;
+  lease saved ndigits: count<u64> = 0;
+  lease saved out_pos: count<u64> = 0;
+  lease saved n: u64 = val;
+  lease dig: u64 = 0;
+  lease ch: u32 = 0;
+  lease hi_cnt: count<u64> = 0;
+  lease lo_cnt: count<u64> = 0;
+
+  if dst.len == 0 { return 0; }
+
+  if n == 0 {
+    dst[0] = '0';
+    return 1;
+  }
+
+  while n != 0 {
+    dig = n % 10;
+    n /= 10;
+    if ndigits < 16 {
+      lo_nib <<= 4;
+      lo_nib |= dig;
+    } else {
+      hi_nib <<= 4;
+      hi_nib |= dig;
+    }
+    ndigits += 1;
+  }
+
+  if ndigits > dst.len { return 0; }
+
+  if ndigits > 16 {
+    hi_cnt = ndigits - 16;
+    lo_cnt = 16;
+  } else {
+    hi_cnt = 0;
+    lo_cnt = ndigits;
+  }
+
+  while hi_cnt > 0 {
+    hi_cnt -= 1;
+    if out_pos >= dst.len { return 0; }
+    ch = hi_nib & 15;
+    ch += '0';
+    dst[out_pos] = ch;
+    out_pos += 1;
+    hi_nib >>= 4;
+  }
+
+  while lo_cnt > 0 {
+    lo_cnt -= 1;
+    if out_pos >= dst.len { return 0; }
+    ch = lo_nib & 15;
+    ch += '0';
+    dst[out_pos] = ch;
+    out_pos += 1;
+    lo_nib >>= 4;
+  }
+
+  return out_pos;
+}
+
+// Returns 1 if `req_host` equals `ck_host` (CI) or ends with "." + `ck_host` (CI) (ports `cookie_host_matches`).
+export proc http_cookie_host_matches(req_host: slice<u8>, ck_host: slice<u8>) -> u64 {
+  lease base_off: u64 = 0;
+  lease r_idx: u64 = 0;
+  lease ca: u32 = 0;
+  lease cb: u32 = 0;
+
+  if ck_host.len == 0 { return 0; }
+  if req_host.len < ck_host.len { return 0; }
+
+  base_off = req_host.len - ck_host.len;
+
+  if base_off != 0 {
+    r_idx = base_off - 1;
+    if r_idx >= req_host.len { return 0; }
+    ca = req_host[r_idx];
+    if ca != '.' { return 0; }
+  }
+
+  for idx in 0..ck_host.len {
+    r_idx = base_off + idx;
+    if r_idx >= req_host.len { return 0; }
+    ca = req_host[r_idx];
+    ca = http_lower_lut[ca];
+    cb = ck_host[idx];
+    cb = http_lower_lut[cb];
+    if ca != cb { return 0; }
+  }
+
+  return 1;
+}
+
+// ============================================================================
+// AVX2 SIMD Header-End Finder (`\r\n\r\n`) + `\n\n` Fallback
+// ============================================================================
+
+// Fast AVX2 32-byte `vpcmpeqb` scanner for `\r\n\r\n` (`0x0A0D0A0D`).
+// Returns byte offset of `\r\n\r\n` (>= 0) on match, or -1 if not found.
+export proc http_find_header_end(buf: slice<u8>) -> i64 {
+  lease saved pos: index<u64> = 0;
+  lease saved hit_mask: u32 = 0;
+  lease rem: count<u64> = 0;
+  lease bit: count<u64> = 0;
+  lease cand: index<u64> = 0;
+  lease p: index<u64> = 0;
+  lease rem2: count<u64> = 0;
+  lease w: u32 = 0;
+  lease b: u32 = 0;
+  lease res: i64 = -1;
+  lease v_cr: v256;
+  lease v_chunk: v256;
+
+  if buf.len < 4 { return -1; }
+
+  if buf.len >= 32 {
+    w = 13;
+    vmovd xmm(v_cr), w;
+    vpbroadcastb v_cr, xmm(v_cr);
+
+    loop {
+      if pos >= buf.len { break; }
+      rem = buf.len - pos;
+      if rem < 32 { break; }
+      vmovdqu v_chunk, [buf.ptr + pos];
+      vpcmpeqb v_chunk, v_chunk, v_cr;
+      vpmovmskb hit_mask, v_chunk;
+      loop {
+        if hit_mask == 0 { break; }
+        bsf reg32(bit), hit_mask;
+        cand = pos + bit;
+        if cand < buf.len {
+          rem2 = buf.len - cand;
+          if rem2 >= 4 {
+            p = cand;
+            b = buf[p];
+            if b == 13 {
+              p += 1;
+              b = buf[p];
+              if b == 10 {
+                p += 1;
+                b = buf[p];
+                if b == 13 {
+                  p += 1;
+                  b = buf[p];
+                  if b == 10 {
+                    vzeroupper;
+                    res = cand;
+                    return res;
+                  }
+                }
+              }
+            }
+          }
+        }
+        w = hit_mask - 1;
+        hit_mask &= w;
+      }
+      pos += 32;
+    }
+    vzeroupper;
+  }
+
+  // Verified scalar tail for remaining < 32 bytes
+  while pos < buf.len {
+    rem = buf.len - pos;
+    if rem < 4 { break; }
+    p = pos;
+    b = buf[p];
+    if b == 13 {
+      p += 1;
+      b = buf[p];
+      if b == 10 {
+        p += 1;
+        b = buf[p];
+        if b == 13 {
+          p += 1;
+          b = buf[p];
+          if b == 10 {
+            res = pos;
+            return res;
+          }
+        }
+      }
+    }
+    pos += 1;
+  }
+
+  return -1;
+}
+
+// Helper: scans `buf` for fallback `\n\n` separator (ports `str_lf2` fallback in `http.asm`).
+proc http_find_lf2(buf: slice<u8>) -> i64 {
+  lease nxt: index<u64> = 0;
+  lease ch: u32 = 0;
+  lease res: i64 = -1;
+
+  if buf.len < 2 { return -1; }
+
+  for pos in 0..buf.len {
+    ch = buf[pos];
+    if ch == 10 {
+      nxt = pos + 1;
+      if nxt >= buf.len { break; }
+      ch = buf[nxt];
+      if ch == 10 {
+        res = pos;
+        return res;
+      }
+    }
+  }
+
+  return -1;
+}
+
+// ============================================================================
+// HTTP/1.1 Status Line Parser
+// ============================================================================
+
+// Parses `HTTP/1.0` / `HTTP/1.1` status line (`HTTP/1.x NNN[ reason]`), validating 3-digit
+// status codes in `100..=599`. Populates `status_code`, `http_minor`, and default `keep_alive`.
+// Returns status code (`100..=599`) on success, or -1 on malformed status line.
+export proc http_parse_status_line(line: slice<u8>, out_resp: mut ptr<HttpResponse>) -> i64 {
+  lease ch: u32 = 0;
+  lease wb: u32 = 0;
+  lease minor: u32 = 0;
+  lease code: u32 = 0;
+  lease res: i64 = 0;
+
+  // Minimum valid status line: "HTTP/1.1 200" (12 bytes)
+  if line.len < 12 { return -1; }
+
+  // Match "http/1." case-insensitively across indices 0..7
+  for idx in 0..7 {
+    ch = line[idx];
+    ch = http_lower_lut[ch];
+    wb = http_lit_http1_pfx[idx];
+    if ch != wb { return -1; }
+  }
+
+  // Validate minor version ('0' or '1') at index 7
+  ch = line[7];
+  if ch == '0' {
+    minor = 0;
+  } else if ch == '1' {
+    minor = 1;
+  } else {
+    return -1;
+  }
+
+  // Require SP at index 8
+  ch = line[8];
+  if ch != ' ' { return -1; }
+
+  // Strict 3-digit status code at indices 9, 10, 11
+  ch = line[9];
+  if ch < '0' { return -1; }
+  if ch > '9' { return -1; }
+  ch -= '0';
+  code = ch * 100;
+
+  ch = line[10];
+  if ch < '0' { return -1; }
+  if ch > '9' { return -1; }
+  ch -= '0';
+  ch *= 10;
+  code += ch;
+
+  ch = line[11];
+  if ch < '0' { return -1; }
+  if ch > '9' { return -1; }
+  ch -= '0';
+  code += ch;
+
+  if code < HTTP_STATUS_MIN { return -1; }
+  if code > HTTP_STATUS_MAX { return -1; }
+
+  // If bytes follow the 3-digit code, index 12 must be SP, '\r', or '\n' (rejects "2000" / "200x")
+  if line.len > 12 {
+    ch = line[12];
+    if ch != ' ' {
+      if ch != 13 {
+        if ch != 10 { return -1; }
+      }
+    }
+  }
+
+  out_resp.status_code = code;
+  out_resp.http_minor = minor;
+  out_resp.keep_alive = minor;
+  res = code;
+  return res;
+}
+
+// ============================================================================
+// Header Parsing & Case-Insensitive Lookup (Goose `pool<HttpHeader>`)
+// ============================================================================
+
+// Reusable comptime matcher comparing `raw[off..off+n]` CI against lowercase rodata `lit`.
+component HttpMatchLitCi(raw, off, lit, n) {
+  lease ok: u64 = 1;
+  for i in 0..n {
+    lease pos: u64 = off + i;
+    if pos >= raw.len {
+      ok = 0;
+      break;
+    }
+    lease ch: u32 = raw[pos];
+    ch = http_lower_lut[ch];
+    lease wb: u32 = lit[i];
+    if ch != wb {
+      ok = 0;
+      break;
+    }
+  }
+  return ok;
+}
+
+// Helper: compares `raw[off..]` CI against well-known header name literal ID:
+//   0="location"(8), 1="content-type"(12), 2="content-length"(14),
+//   3="transfer-encoding"(17), 4="content-encoding"(16), 5="connection"(10)
+proc http_match_hdr_name_ci(raw: slice<u8>, off: u64, hdr_id: u32) -> u64 {
+  if hdr_id == 0 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_location} n={8} /> }
+  if hdr_id == 1 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_ctype} n={12} /> }
+  if hdr_id == 2 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_clen} n={14} /> }
+  if hdr_id == 3 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_te} n={17} /> }
+  if hdr_id == 4 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_ce} n={16} /> }
+  <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_conn} n={10} />
+}
+
+// Helper: compares `raw[off..]` CI against well-known token literal ID & length:
+//   0="chunked"(7), 1="gzip"(4), 2="x-gzip"(6), 3="br"(2), 4="deflate"(7), 5="keep-alive"(10), 6="close"(5)
+proc http_match_tok_ci(raw: slice<u8>, off: u64, seg_len: u64, tok_id: u32) -> u64 {
+  if tok_id == 0 {
+    if seg_len != 7 { return 0; }
+    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_chunked} n={7} />
+  }
+  if tok_id == 1 {
+    if seg_len != 4 { return 0; }
+    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_gzip} n={4} />
+  }
+  if tok_id == 2 {
+    if seg_len != 6 { return 0; }
+    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_xgzip} n={6} />
+  }
+  if tok_id == 3 {
+    if seg_len != 2 { return 0; }
+    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_br} n={2} />
+  }
+  if tok_id == 4 {
+    if seg_len != 7 { return 0; }
+    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_deflate} n={7} />
+  }
+  if tok_id == 5 {
+    if seg_len != 10 { return 0; }
+    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_keepalive} n={10} />
+  }
+  if seg_len != 5 { return 0; }
+  <HttpMatchLitCi raw={raw} off={off} lit={http_tok_close} n={5} />
+}
+
+// Helper: returns 1 if comma-separated OWS-trimmed token list in `raw[val_off..+val_len]`
+// contains a token matching `tok_id` case-insensitively (`val_span = (len << 32) | off`).
+proc http_span_has_token_ci(raw: slice<u8>, val_span: u64, tok_id: u32) -> u64 {
+  lease saved pos: u64 = val_span & 0xFFFFFFFF;
+  lease saved end_pos: u64 = val_span >> 32;
+  lease saved seg_start: u64 = 0;
+  lease saved seg_end: u64 = 0;
+  lease p: u64 = 0;
+  lease ch: u32 = 0;
+  lease hit: u64 = 0;
+
+  if pos >= raw.len { return 0; }
+  if end_pos > raw.len { return 0; }
+  p = raw.len - pos;
+  if end_pos > p { return 0; }
+  end_pos += pos;
+
+  while pos < end_pos {
+    seg_start = pos;
+    while pos < end_pos {
+      if pos >= raw.len { break; }
+      ch = raw[pos];
+      if ch == ',' { break; }
+      pos += 1;
+    }
+    seg_end = pos;
+    if pos < end_pos {
+      pos += 1;
+    }
+
+    // Trim leading OWS on segment
+    while seg_start < seg_end {
+      if seg_start >= raw.len { break; }
+      ch = raw[seg_start];
+      ch = http_ows_lut[ch];
+      if ch == 0 { break; }
+      seg_start += 1;
+    }
+
+    // Trim trailing OWS on segment
+    while seg_end > seg_start {
+      p = seg_end - 1;
+      if p >= raw.len { break; }
+      ch = raw[p];
+      ch = http_ows_lut[ch];
+      if ch == 0 { break; }
+      seg_end = p;
+    }
+
+    p = seg_end - seg_start;
+    hit = http_match_tok_ci(raw: raw, off: seg_start, seg_len: p, tok_id: tok_id);
+    if hit != 0 { return 1; }
+  }
+
+  return 0;
+}
+
+// Helper: parses strict non-negative decimal `Content-Length` into `out_resp` with u64 overflow guard.
+proc http_parse_clen_span(raw: slice<u8>, val_span: u64, out_resp: mut ptr<HttpResponse>) {
+  lease saved off: u64 = val_span & 0xFFFFFFFF;
+  lease saved vlen: count<u64> = val_span >> 32;
+  lease saved acc: u64 = 0;
+  lease saved max_div10: u64 = HTTP_U64_MAX_DIV10;
+  lease p: u64 = 0;
+  lease tmp: u64 = 0;
+  lease d: u64 = 0;
+
+  if vlen == 0 { return; }
+  if off >= raw.len { return; }
+  tmp = raw.len - off;
+  if vlen > tmp { return; }
+
+  for idx in 0..vlen {
+    p = off + idx;
+    if p >= raw.len { return; }
+    d = raw[p];
+    if d < '0' { return; }
+    if d > '9' { return; }
+    d -= '0';
+
+    if acc > max_div10 { return; }
+    if acc == max_div10 {
+      if d > 5 { return; }
+    }
+
+    tmp = acc;
+    acc <<= 3;
+    tmp <<= 1;
+    acc += tmp;
+    acc += d;
+  }
+
+  out_resp.content_length = acc;
+  out_resp.has_content_length = 1;
+  return;
+}
+
+// Helper: applies well-known HTTP/1.1 response header semantics into `out_resp`.
+// `name_span = (name_len << 32) | name_off`, `val_span = (val_len << 32) | val_off`.
+proc http_apply_header(
+  raw: slice<u8>,
+  out_resp: mut ptr<HttpResponse>,
+  name_span: u64,
+  val_span: u64
+) {
+  lease saved n_off: u64 = name_span & 0xFFFFFFFF;
+  lease n_len: u64 = name_span >> 32;
+  lease hit: u64 = 0;
+  lease tmp: u32 = 0;
+
+  if n_len == 8 {
+    hit = http_match_hdr_name_ci(raw: raw, off: n_off, hdr_id: 0);
+    if hit != 0 {
+      tmp = val_span & 0xFFFFFFFF;
+      out_resp.location_off = tmp;
+      hit = val_span >> 32;
+      tmp = hit & 0xFFFFFFFF;
+      out_resp.location_len = tmp;
+    }
+    return;
+  }
+
+  if n_len == 12 {
+    hit = http_match_hdr_name_ci(raw: raw, off: n_off, hdr_id: 1);
+    if hit != 0 {
+      tmp = val_span & 0xFFFFFFFF;
+      out_resp.content_type_off = tmp;
+      hit = val_span >> 32;
+      tmp = hit & 0xFFFFFFFF;
+      out_resp.content_type_len = tmp;
+    }
+    return;
+  }
+
+  if n_len == 14 {
+    hit = http_match_hdr_name_ci(raw: raw, off: n_off, hdr_id: 2);
+    if hit != 0 {
+      http_parse_clen_span(raw: raw, val_span: val_span, out_resp: out_resp);
+    }
+    return;
+  }
+
+  if n_len == 17 {
+    hit = http_match_hdr_name_ci(raw: raw, off: n_off, hdr_id: 3);
+    if hit != 0 {
+      hit = http_span_has_token_ci(raw: raw, val_span: val_span, tok_id: 0);
+      if hit != 0 {
+        out_resp.is_chunked = 1;
+      }
+    }
+    return;
+  }
+
+  if n_len == 16 {
+    hit = http_match_hdr_name_ci(raw: raw, off: n_off, hdr_id: 4);
+    if hit != 0 {
+      hit = http_span_has_token_ci(raw: raw, val_span: val_span, tok_id: 1);
+      if hit != 0 { out_resp.is_gzip = 1; }
+      hit = http_span_has_token_ci(raw: raw, val_span: val_span, tok_id: 2);
+      if hit != 0 { out_resp.is_gzip = 1; }
+      hit = http_span_has_token_ci(raw: raw, val_span: val_span, tok_id: 3);
+      if hit != 0 { out_resp.is_brotli = 1; }
+      hit = http_span_has_token_ci(raw: raw, val_span: val_span, tok_id: 4);
+      if hit != 0 { out_resp.is_deflate = 1; }
+    }
+    return;
+  }
+
+  if n_len == 10 {
+    hit = http_match_hdr_name_ci(raw: raw, off: n_off, hdr_id: 5);
+    if hit != 0 {
+      hit = http_span_has_token_ci(raw: raw, val_span: val_span, tok_id: 5);
+      if hit != 0 { out_resp.keep_alive = 1; }
+      hit = http_span_has_token_ci(raw: raw, val_span: val_span, tok_id: 6);
+      if hit != 0 { out_resp.keep_alive = 0; }
+    }
+  }
+  return;
+}
+
+// Helper: scans `buf[start..end_pos)` for first byte equal to `target`; returns index or `end_pos`.
+proc http_find_byte_in(buf: slice<u8>, start: u64, end_pos: u64, target: u32) -> u64 {
+  lease cur: u64 = start;
+  lease ch: u32 = 0;
+
+  while cur < end_pos {
+    if cur >= buf.len { break; }
+    ch = buf[cur];
+    if ch == target { break; }
+    cur += 1;
+  }
+  return cur;
+}
+
+// Helper: trims leading & trailing OWS (' ', '\t') from `buf[start..end_pos)`.
+// Returns packed span `((val_end - val_start) << 32) | val_start`.
+proc http_trim_ows_span(buf: slice<u8>, start: u64, end_pos: u64) -> u64 {
+  lease s: u64 = start;
+  lease e: u64 = end_pos;
+  lease p: u64 = 0;
+  lease ch: u32 = 0;
+
+  while s < e {
+    if s >= buf.len { break; }
+    ch = buf[s];
+    ch = http_ows_lut[ch];
+    if ch == 0 { break; }
+    s += 1;
+  }
+
+  while e > s {
+    p = e - 1;
+    if p >= buf.len { break; }
+    ch = buf[p];
+    ch = http_ows_lut[ch];
+    if ch == 0 { break; }
+    e = p;
+  }
+
+  e -= s;
+  e <<= 32;
+  e |= s;
+  return e;
+}
+
+// Helper: records one parsed header `(name_span, val_span)` into Goose `mut pool<HttpHeader>`
+// at slot `idx` if in-bounds, returning incremented `idx`.
+proc http_store_header(
+  headers: mut pool<HttpHeader>,
+  idx: count<u64>,
+  name_span: u64,
+  val_span: u64
+) -> count<u64> {
+  lease cur: count<u64> = idx;
+  lease lo: u32 = 0;
+  lease hi: u64 = 0;
+  lease hi32: u32 = 0;
+
+  if cur < headers.len {
+    lease h_idx: index<u32 in HttpHeader> = index<HttpHeader>(cur);
+    if h_idx < headers.len {
+      lo = name_span & 0xFFFFFFFF;
+      headers[h_idx].name_off = lo;
+      hi = name_span >> 32;
+      hi32 = hi & 0xFFFFFFFF;
+      headers[h_idx].name_len = hi32;
+      lo = val_span & 0xFFFFFFFF;
+      headers[h_idx].val_off = lo;
+      hi = val_span >> 32;
+      hi32 = hi & 0xFFFFFFFF;
+      headers[h_idx].val_len = hi32;
+      cur += 1;
+    }
+  }
+  return cur;
+}
+
+// Full HTTP/1.1 response header block parser.
+// Locates `\r\n\r\n` (AVX2 fast path, or `\n\n` fallback), parses status line, populates
+// `out_resp` metadata, and records every header `(name_off, name_len, val_off, val_len)` into
+// Goose `mut pool<HttpHeader>`. Returns stored header count (>= 0), or -1 on malformed/incomplete input.
+export proc http_parse_headers(
+  raw: slice<u8>,
+  out_resp: mut ptr<HttpResponse>,
+  headers: mut pool<HttpHeader>
+) -> i64 {
+  lease saved pos: index<u64> = 0;
+  lease v1: u64 = 0;
+  lease v2: u64 = 0;
+  lease bch: u64 = 0;
+  lease tmp32: u32 = 0;
+  lease res: i64 = -1;
+
+  // Zero-initialize all HttpResponse fields before parsing
+  out_resp.status_code = 0;
+  out_resp.http_minor = 0;
+  out_resp.header_end = 0;
+  out_resp.body_off = 0;
+  out_resp.content_length = 0;
+  out_resp.has_content_length = 0;
+  out_resp.is_chunked = 0;
+  out_resp.is_gzip = 0;
+  out_resp.is_brotli = 0;
+  out_resp.is_deflate = 0;
+  out_resp.keep_alive = 0;
+  out_resp.location_off = 0;
+  out_resp.location_len = 0;
+  out_resp.content_type_off = 0;
+  out_resp.content_type_len = 0;
+
+  // Guard 32-bit span offsets
+  v1 = 0xFFFFFFFF;
+  if raw.len > v1 { return -1; }
+
+  // Typed stack locals (automatically 16-byte aligned and torn down on every `return`)
+  slot hdr_end: u64 = 0;
+  slot hdr_cnt: u64 = 0;
+  slot line_start: u64 = 0;
+  slot line_end: u64 = 0;
+  slot name_span: u64 = 0;
+  slot val_span: u64 = 0;
+
+  res = http_find_header_end(buf: raw);
+  if res >= 0 {
+    v1 = res;
+    v2 = v1 + 4;
+  } else {
+    res = http_find_lf2(buf: raw);
+    if res < 0 { return -1; }
+    v1 = res;
+    v2 = v1 + 2;
+  }
+
+  if v1 > raw.len { return -1; }
+  if v2 > raw.len { return -1; }
+  tmp32 = v1 & 0xFFFFFFFF;
+  out_resp.header_end = tmp32;
+  tmp32 = v2 & 0xFFFFFFFF;
+  out_resp.body_off = tmp32;
+
+  hdr_end = v1;
+  hdr_cnt = 0;
+
+  // Parse status line within raw
+  res = http_parse_status_line(line: raw, out_resp: out_resp);
+  if res < 0 { return -1; }
+
+  // Advance `pos` past the status line's '\n'
+  v1 = hdr_end;
+  pos = http_find_byte_in(buf: raw, start: 0, end_pos: v1, target: 10);
+  v1 = hdr_end;
+  if pos < v1 {
+    pos += 1;
+  }
+
+  // Parse each header line in [pos..hdr_end)
+  loop {
+    v1 = hdr_end;
+    if pos >= v1 { break; }
+    line_start = pos;
+
+    v2 = http_find_byte_in(buf: raw, start: pos, end_pos: v1, target: 10);
+    pos = v2;
+    v1 = hdr_end;
+    if pos < v1 {
+      pos += 1;
+    }
+
+    // Strip trailing '\r' from line_end (v2)
+    v1 = line_start;
+    if v2 > v1 {
+      v2 -= 1;
+      if v2 < raw.len {
+        bch = raw[v2];
+        if bch != 13 {
+          v2 += 1;
+        }
+      }
+    }
+
+    if v2 <= v1 { continue; }
+    line_end = v2;
+
+    // Find ':' separator in [line_start..line_end)
+    v1 = http_find_byte_in(buf: raw, start: v1, end_pos: v2, target: ':');
+    v2 = line_end;
+    if v1 >= v2 { continue; }
+    bch = line_start;
+    if v1 <= bch { continue; }
+
+    // Pack name_span = ((colon - line_start) << 32) | line_start
+    name_span = v1;
+    v1 -= bch;
+    v1 <<= 32;
+    v1 |= bch;
+    bch = name_span;
+    name_span = v1;
+
+    // Trim OWS around value [colon + 1 .. line_end) -> packed val_span in v2
+    bch += 1;
+    v2 = line_end;
+    v2 = http_trim_ows_span(buf: raw, start: bch, end_pos: v2);
+    val_span = v2;
+
+    // Store in Goose `mut pool<HttpHeader>`
+    v1 = hdr_cnt;
+    bch = name_span;
+    v1 = http_store_header(headers: headers, idx: v1, name_span: bch, val_span: v2);
+    hdr_cnt = v1;
+
+    // Apply well-known header semantics into `out_resp`
+    v1 = name_span;
+    v2 = val_span;
+    http_apply_header(raw: raw, out_resp: out_resp, name_span: v1, val_span: v2);
+  }
+
+  // RFC 9112: 1xx, 204, 304 responses without Content-Length / Transfer-Encoding have 0-byte body
+  bch = out_resp.is_chunked;
+  if bch == 0 {
+    bch = out_resp.has_content_length;
+    if bch == 0 {
+      v1 = out_resp.status_code;
+      v1 = http_status_has_no_body(status: v1);
+      if v1 != 0 {
+        out_resp.has_content_length = 1;
+        out_resp.content_length = 0;
+      }
+    }
+  }
+
+  res = hdr_cnt;
+  return res;
+}
+
+// Case-insensitive header lookup over a populated Goose `pool<HttpHeader>`.
+// Returns the first matching `index<u32 in HttpHeader>`, or `HTTP_NONE_HEADER` if not found.
+export proc http_find_header(
+  raw: slice<u8>,
+  headers: pool<HttpHeader>,
+  name: slice<u8>
+) -> index<u32 in HttpHeader> {
+  lease saved none_hdr: index<u32 in HttpHeader> = HTTP_NONE_HEADER;
+  lease saved cur: index<u32 in HttpHeader> = 0;
+  lease saved j: count<u64> = 0;
+  lease saved off: u64 = 0;
+  lease tmp: u64 = 0;
+  lease ca: u64 = 0;
+
+  for step in 0..headers.len {
+    if cur >= headers.len { break; }
+    tmp = headers[cur].name_len;
+    if tmp == name.len {
+      off = headers[cur].name_off;
+      j = 0;
+      while j < name.len {
+        tmp = off + j;
+        if tmp >= raw.len { break; }
+        ca = raw[tmp];
+        ca = http_lower_lut[ca];
+        tmp = name[j];
+        tmp = http_lower_lut[tmp];
+        if ca != tmp { break; }
+        j += 1;
+      }
+      if j == name.len {
+        return cur;
+      }
+    }
+    cur += 1;
+  }
+
+  return none_hdr;
+}
+
+// ============================================================================
+// HTTP/1.1 Chunked Transfer-Encoding Framing Checker & Decoder
+// ============================================================================
+
+// Helper: parses hex chunk-size line `src[start..line_end)` (handling optional BWS and `;chunk-ext`).
+// Enforces pre-shift u64 overflow guard and `chunk_sz <= src.len`. Returns chunk size (>= 0), or -1.
+proc http_parse_chunk_line(src: slice<u8>, start: u64, line_end: u64) -> i64 {
+  lease saved hex_lim: u64 = HTTP_HEX_SAFE_LIMIT;
+  lease saved sz: u64 = 0;
+  lease p: u64 = start;
+  lease digits: count<u64> = 0;
+  lease ch: u32 = 0;
+  lease d: u64 = 0;
+  lease res: i64 = -1;
+
+  while p < line_end {
+    if p >= src.len { return -1; }
+    ch = src[p];
+    d = http_hex_lut[ch];
+    if d == HTTP_HEX_INVALID { break; }
+    if sz > hex_lim { return -1; }
+    sz <<= 4;
+    sz |= d;
+    if sz > src.len { return -1; }
+    digits += 1;
+    p += 1;
+  }
+  if digits == 0 { return -1; }
+
+  // Skip optional BWS (' ', '\t'); remainder must be empty or ";chunk-ext"
+  while p < line_end {
+    if p >= src.len { return -1; }
+    ch = src[p];
+    if ch != ' ' {
+      if ch != 9 { break; }
+    }
+    p += 1;
+  }
+  if p < line_end {
+    if p >= src.len { return -1; }
+    ch = src[p];
+    if ch != ';' { return -1; }
+  }
+
+  res = sz;
+  return res;
+}
+
+// Helper: verifies optional trailer header lines + final empty "\r\n" starting at `start`.
+// Returns byte offset immediately after final "\r\n" (>= 0), or -1 on truncated/malformed input.
+proc http_skip_chunk_trailers(src: slice<u8>, start: u64) -> i64 {
+  lease saved pos: u64 = start;
+  lease eol: u64 = 0;
+  lease ch: u32 = 0;
+  lease res: i64 = -1;
+
+  loop {
+    if pos >= src.len { break; }
+    ch = src[pos];
+    if ch == 13 {
+      pos += 1;
+      if pos >= src.len { return -1; }
+      ch = src[pos];
+      if ch != 10 { return -1; }
+      pos += 1;
+      res = pos;
+      return res;
+    }
+
+    eol = http_find_byte_in(buf: src, start: pos, end_pos: src.len, target: 10);
+    if eol >= src.len { return -1; }
+    if eol <= pos { return -1; }
+    eol -= 1;
+    if eol >= src.len { return -1; }
+    ch = src[eol];
+    if ch != 13 { return -1; }
+    pos = eol + 2;
+  }
+
+  return -1;
+}
+
+// Checks whether `src` contains a complete HTTP/1.1 chunked body (through `0[;ext]\r\n` +
+// optional trailer headers + final `\r\n`). Returns total consumed wire bytes (> 0), or 0 if
+// incomplete, malformed, or overflowing.
+export proc http_chunked_complete(src: slice<u8>) -> count<u64> {
+  lease saved pos: u64 = 0;
+  lease saved eol: u64 = 0;
+  lease chunk_sz: u64 = 0;
+  lease rem: count<u64> = 0;
+  lease ch: u32 = 0;
+  lease parsed: i64 = 0;
+
+  while pos < src.len {
+    // Locate '\n' ending chunk-size line and verify '\r\n'
+    eol = http_find_byte_in(buf: src, start: pos, end_pos: src.len, target: 10);
+    if eol >= src.len { return 0; }
+    if eol <= pos { return 0; }
+    eol -= 1;
+    if eol >= src.len { return 0; }
+    ch = src[eol];
+    if ch != 13 { return 0; }
+
+    parsed = http_parse_chunk_line(src: src, start: pos, line_end: eol);
+    if parsed < 0 { return 0; }
+    chunk_sz = parsed;
+
+    // Advance past chunk-size "\r\n" (`eol` points at '\r')
+    pos = eol + 2;
+
+    if chunk_sz == 0 {
+      parsed = http_skip_chunk_trailers(src: src, start: pos);
+      if parsed < 0 { return 0; }
+      pos = parsed;
+      return pos;
+    }
+
+    // Non-zero chunk: verify `chunk_sz + 2` bytes remain and end in "\r\n"
+    if pos >= src.len { return 0; }
+    rem = src.len - pos;
+    if rem < 2 { return 0; }
+    rem -= 2;
+    if chunk_sz > rem { return 0; }
+    pos += chunk_sz;
+
+    if pos >= src.len { return 0; }
+    ch = src[pos];
+    if ch != 13 { return 0; }
+    pos += 1;
+    if pos >= src.len { return 0; }
+    ch = src[pos];
+    if ch != 10 { return 0; }
+    pos += 1;
+  }
+
+  return 0;
+}
+
+// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body from `src` into `dst`.
+// Validates hex chunk sizes (overflow-safe against 64-bit wraparound), optional `;chunk-ext`,
+// `\r\n` framing on every chunk and trailer, `0\r\n...\r\n` termination, and `dst` capacity.
+// Returns decoded byte count (>= 0) on success, or -1 on malformed/truncated/overflow input.
+export proc http_unchunk(src: slice<u8>, dst: mut slice<u8>) -> i64 {
+  lease saved pos: u64 = 0;
+  lease saved out_pos: count<u64> = 0;
+  lease eol: u64 = 0;
+  lease chunk_sz: u64 = 0;
+  lease rem: count<u64> = 0;
+  lease ch: u32 = 0;
+  lease parsed: i64 = -1;
+  slot saved_eol: u64 = 0;
+
+  while pos < src.len {
+    // Locate '\n' ending chunk-size line and verify '\r\n'
+    eol = http_find_byte_in(buf: src, start: pos, end_pos: src.len, target: 10);
+    if eol >= src.len { return -1; }
+    if eol <= pos { return -1; }
+    eol -= 1;
+    if eol >= src.len { return -1; }
+    ch = src[eol];
+    if ch != 13 { return -1; }
+
+    // Parse hex chunk size (and validate optional ";chunk-ext")
+    saved_eol = eol;
+    parsed = http_parse_chunk_line(src: src, start: pos, line_end: eol);
+    eol = saved_eol;
+    if parsed < 0 { return -1; }
+    chunk_sz = parsed;
+
+    // Advance past chunk-size "\r\n" (`eol` points at '\r')
+    pos = eol + 2;
+
+    if chunk_sz == 0 {
+      parsed = http_skip_chunk_trailers(src: src, start: pos);
+      if parsed < 0 { return -1; }
+      parsed = out_pos;
+      return parsed;
+    }
+
+    // Overflow-safe source framing & destination capacity checks
+    if pos >= src.len { return -1; }
+    rem = src.len - pos;
+    if rem < 2 { return -1; }
+    rem -= 2;
+    if chunk_sz > rem { return -1; }
+
+    if out_pos > dst.len { return -1; }
+    rem = dst.len - out_pos;
+    if chunk_sz > rem { return -1; }
+
+    // Copy chunk payload into `dst[out_pos..out_pos+chunk_sz]`
+    for k in 0..chunk_sz {
+      if pos >= src.len { return -1; }
+      if out_pos >= dst.len { return -1; }
+      ch = src[pos];
+      dst[out_pos] = ch;
+      pos += 1;
+      out_pos += 1;
+    }
+
+    // Verify trailing "\r\n" after chunk payload
+    if pos >= src.len { return -1; }
+    ch = src[pos];
+    if ch != 13 { return -1; }
+    pos += 1;
+    if pos >= src.len { return -1; }
+    ch = src[pos];
+    if ch != 10 { return -1; }
+    pos += 1;
+  }
+
+  return -1;
+}
+
+// ============================================================================
+// HTTP/1.1 Request Builder (Zero Buffer Overflows + CRLF Injection Defense)
+// ============================================================================
+
+// Comptime helper: appends a fixed-length rodata literal into `dst[cur..dst.len]`.
+component HttpAppendRodata(dst, cur, lit, n) {
+  if cur > dst.len { return -1; }
+  lease rem: count<u64> = dst.len - cur;
+  if n > rem { return -1; }
+  for idx in 0..n {
+    if cur >= dst.len { return -1; }
+    lease ch: u32 = lit[idx];
+    dst[cur] = ch;
+    cur += 1;
+  }
+  lease res: i64 = cur;
+  return res;
+}
+
+// Helper: appends wire literal by ID into `dst[pos..dst.len]`:
+//   0="GET "(4), 1="POST "(5), 2="/", 3=" HTTP/1.1\r\nHost: "(17),
+//   4=std_hdrs_ka(178), 5=std_hdrs_cl(173), 6=post_hdrs(65),
+//   7="Cookie: "(8), 8="If-None-Match: "(15), 9="\r\n"(2)
+proc http_append_lit(dst: mut slice<u8>, pos: count<u64>, lit_id: u32) -> i64 {
+  lease cur: count<u64> = pos;
+  if lit_id == 0 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_get} n={4} /> }
+  if lit_id == 1 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_post} n={5} /> }
+  if lit_id == 2 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_slash} n={1} /> }
+  if lit_id == 3 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_http11_host} n={HTTP_HTTP11_HOST_LEN} /> }
+  if lit_id == 4 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_std_hdrs_ka} n={HTTP_STD_HDRS_KA_LEN} /> }
+  if lit_id == 5 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_std_hdrs_cl} n={HTTP_STD_HDRS_CLOSE_LEN} /> }
+  if lit_id == 6 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_post_hdrs} n={HTTP_POST_HDRS_LEN} /> }
+  if lit_id == 7 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_cookie_hdr} n={8} /> }
+  if lit_id == 8 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_inm_hdr} n={15} /> }
+  <HttpAppendRodata dst={dst} cur={cur} lit={http_str_crlf} n={2} />
+}
+
+// Helper: appends `data[off..off+len]` (`span = (len << 32) | off`) into `dst[pos..dst.len]`.
+// Returns new `pos`, or -1 if OOB / insufficient capacity.
+proc http_append_span(dst: mut slice<u8>, pos: count<u64>, data: slice<u8>, span: u64) -> i64 {
+  lease saved cur: count<u64> = pos;
+  lease saved off: u64 = span & 0xFFFFFFFF;
+  lease saved slen: count<u64> = span >> 32;
+  lease saved res: i64 = 0;
+  lease rem: count<u64> = 0;
+  lease sp: u64 = 0;
+  lease ch: u32 = 0;
+
+  if off > data.len { return -1; }
+  rem = data.len - off;
+  if slen > rem { return -1; }
+
+  if cur > dst.len { return -1; }
+  rem = dst.len - cur;
+  if slen > rem { return -1; }
+
+  for idx in 0..slen {
+    sp = off + idx;
+    if sp >= data.len { return -1; }
+    if cur >= dst.len { return -1; }
+    ch = data[sp];
+    dst[cur] = ch;
+    cur += 1;
+  }
+
+  res = cur;
+  return res;
+}
+
+// Helper: appends `data[off..off+len]` (`span = (len << 32) | off`) while rejecting CR/LF bytes
+// to prevent HTTP header-injection / request-smuggling attacks.
+proc http_append_hdr_span(dst: mut slice<u8>, pos: count<u64>, data: slice<u8>, span: u64) -> i64 {
+  lease saved cur: count<u64> = pos;
+  lease saved off: u64 = span & 0xFFFFFFFF;
+  lease saved slen: count<u64> = span >> 32;
+  lease saved res: i64 = 0;
+  lease rem: count<u64> = 0;
+  lease sp: u64 = 0;
+  lease ch: u32 = 0;
+
+  if off > data.len { return -1; }
+  rem = data.len - off;
+  if slen > rem { return -1; }
+
+  if cur > dst.len { return -1; }
+  rem = dst.len - cur;
+  if slen > rem { return -1; }
+
+  for idx in 0..slen {
+    sp = off + idx;
+    if sp >= data.len { return -1; }
+    if cur >= dst.len { return -1; }
+    ch = data[sp];
+    if ch == 13 { return -1; }
+    if ch == 10 { return -1; }
+    dst[cur] = ch;
+    cur += 1;
+  }
+
+  res = cur;
+  return res;
+}
+
+// Helper: appends decimal `val` into `dst[pos..dst.len]`. Returns new `pos`, or -1 if insufficient space.
+proc http_append_u64(dst: mut slice<u8>, pos: count<u64>, val: u64) -> i64 {
+  lease saved cur: count<u64> = pos;
+  lease saved lo_nib: u64 = 0;
+  lease saved hi_nib: u64 = 0;
+  lease saved ndigits: count<u64> = 0;
+  lease saved n: u64 = val;
+  lease dig: u64 = 0;
+  lease rem: count<u64> = 0;
+  lease hi_cnt: count<u64> = 0;
+  lease lo_cnt: count<u64> = 0;
+  lease ch: u32 = 0;
+  lease res: i64 = 0;
+
+  if cur > dst.len { return -1; }
+  rem = dst.len - cur;
+
+  if n == 0 {
+    if rem < 1 { return -1; }
+    if cur >= dst.len { return -1; }
+    dst[cur] = '0';
+    cur += 1;
+    res = cur;
+    return res;
+  }
+
+  while n != 0 {
+    dig = n % 10;
+    n /= 10;
+    if ndigits < 16 {
+      lo_nib <<= 4;
+      lo_nib |= dig;
+    } else {
+      hi_nib <<= 4;
+      hi_nib |= dig;
+    }
+    ndigits += 1;
+  }
+
+  rem = dst.len - cur;
+  if ndigits > rem { return -1; }
+
+  if ndigits > 16 {
+    hi_cnt = ndigits - 16;
+    lo_cnt = 16;
+  } else {
+    hi_cnt = 0;
+    lo_cnt = ndigits;
+  }
+
+  while hi_cnt > 0 {
+    hi_cnt -= 1;
+    if cur >= dst.len { return -1; }
+    ch = hi_nib & 15;
+    ch += '0';
+    dst[cur] = ch;
+    cur += 1;
+    hi_nib >>= 4;
+  }
+
+  while lo_cnt > 0 {
+    lo_cnt -= 1;
+    if cur >= dst.len { return -1; }
+    ch = lo_nib & 15;
+    ch += '0';
+    dst[cur] = ch;
+    cur += 1;
+    lo_nib >>= 4;
+  }
+
+  res = cur;
+  return res;
+}
+
+// Builds a complete HTTP/1.1 `GET` or `POST` request into `dst` from `spec` + `data`.
+// Emits request line, `Host` (with non-default `:port`), `User-Agent`, `Accept`,
+// `Accept-Encoding: br, gzip`, `Accept-Language`, `Connection`, optional `Cookie` /
+// `If-None-Match`, and for `POST`: `Content-Type`, `Content-Length` + body bytes.
+// Rejects empty host, invalid method, CR/LF injection in header fields, and insufficient `dst`.
+// Returns exact bytes written (> 0) on success, or 0 on error / buffer-too-small.
+export proc http_build_request(
+  spec: ptr<HttpRequestSpec>,
+  data: slice<u8>,
+  dst: mut slice<u8>
+) -> count<u64> {
+  lease saved pos: count<u64> = 0;
+  lease span: u64 = 0;
+  lease tmp: u64 = 0;
+  lease next_pos: i64 = 0;
+
+  if dst.len == 0 { return 0; }
+
+  // Require non-empty host
+  span = spec.host_len;
+  if span == 0 { return 0; }
+
+  // 1. Method: "GET " or "POST "
+  span = spec.method;
+  if span == HTTP_METHOD_GET {
+    next_pos = http_append_lit(dst: dst, pos: 0, lit_id: 0);
+  } else if span == HTTP_METHOD_POST {
+    next_pos = http_append_lit(dst: dst, pos: 0, lit_id: 1);
+  } else {
+    return 0;
+  }
+  if next_pos < 0 { return 0; }
+  pos = next_pos;
+
+  // 2. Request target path (defaults to "/" if path_len == 0)
+  span = spec.path_len;
+  if span == 0 {
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 2);
+  } else {
+    tmp = spec.path_off;
+    span <<= 32;
+    span |= tmp;
+    next_pos = http_append_hdr_span(dst: dst, pos: pos, data: data, span: span);
+  }
+  if next_pos < 0 { return 0; }
+  pos = next_pos;
+
+  // 3. " HTTP/1.1\r\nHost: "
+  next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 3);
+  if next_pos < 0 { return 0; }
+  pos = next_pos;
+
+  // 4. Host
+  span = spec.host_len;
+  tmp = spec.host_off;
+  span <<= 32;
+  span |= tmp;
+  next_pos = http_append_hdr_span(dst: dst, pos: pos, data: data, span: span);
+  if next_pos < 0 { return 0; }
+  pos = next_pos;
+
+  // 5. Optional ":port" when port != 0 and non-default for scheme
+  span = spec.port;
+  if span != 0 {
+    tmp = spec.scheme;
+    if tmp == HTTP_SCHEME_HTTPS {
+      if span == 443 { span = 0; }
+    } else if tmp == HTTP_SCHEME_HTTP {
+      if span == 80 { span = 0; }
+    }
+    if span != 0 {
+      if pos >= dst.len { return 0; }
+      dst[pos] = ':';
+      pos += 1;
+      next_pos = http_append_u64(dst: dst, pos: pos, val: span);
+      if next_pos < 0 { return 0; }
+      pos = next_pos;
+    }
+  }
+
+  // 6. Standard headers (keep-alive default, or close if HTTP_REQ_CONN_CLOSE)
+  span = spec.flags & HTTP_REQ_CONN_CLOSE;
+  if span != 0 {
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 5);
+  } else {
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 4);
+  }
+  if next_pos < 0 { return 0; }
+  pos = next_pos;
+
+  // 7. Optional Cookie: header
+  span = spec.cookie_len;
+  if span != 0 {
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 7);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+
+    span = spec.cookie_len;
+    tmp = spec.cookie_off;
+    span <<= 32;
+    span |= tmp;
+    next_pos = http_append_hdr_span(dst: dst, pos: pos, data: data, span: span);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 9);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+  }
+
+  // 8. Optional If-None-Match: header
+  span = spec.etag_len;
+  if span != 0 {
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 8);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+
+    span = spec.etag_len;
+    tmp = spec.etag_off;
+    span <<= 32;
+    span |= tmp;
+    next_pos = http_append_hdr_span(dst: dst, pos: pos, data: data, span: span);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 9);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+  }
+
+  // 9. POST Content-Type + Content-Length headers
+  span = spec.method;
+  if span == HTTP_METHOD_POST {
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 6);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+
+    tmp = spec.body_len;
+    next_pos = http_append_u64(dst: dst, pos: pos, val: tmp);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+
+    next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 9);
+    if next_pos < 0 { return 0; }
+    pos = next_pos;
+  }
+
+  // 10. Header terminator "\r\n"
+  next_pos = http_append_lit(dst: dst, pos: pos, lit_id: 9);
+  if next_pos < 0 { return 0; }
+  pos = next_pos;
+
+  // 11. Optional POST body
+  span = spec.method;
+  if span == HTTP_METHOD_POST {
+    span = spec.body_len;
+    if span != 0 {
+      tmp = spec.body_off;
+      span <<= 32;
+      span |= tmp;
+      next_pos = http_append_span(dst: dst, pos: pos, data: data, span: span);
+      if next_pos < 0 { return 0; }
+      pos = next_pos;
+    }
+  }
+
+  return pos;
+}

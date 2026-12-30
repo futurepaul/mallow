@@ -1,0 +1,160 @@
+// examples/goose_pool_tree.mlw
+// Mallow Constitution Phase 1 — Goose-style typed pools & pool-tagged indices.
+//
+// Zero `unsafe`, zero bare `ptr`, zero pointers in memory, zero recursion,
+// 100% static bounds-check elision, Lean-certified, and cross-target (x86_64/arm64/wasm32).
+
+target x86_64, arm64, wasm32;
+strict tiger;
+
+const DOM_CAP = 64;
+const MAX_WALK = 64;
+const NONE_IDX = 0xffffffff;
+
+// 16-byte DOM tree node: pure data (4x u32), zero pointers in memory.
+layout Node {
+  parent: index<u32 in Node>,
+  first_child: index<u32 in Node>,
+  next_sibling: index<u32 in Node>,
+  tag: u32,
+}
+
+// 8-byte dynamic sibling-tree link node (for dynamic `pool<TreeLink>` parameters).
+layout TreeLink {
+  first_child: index<u32 in TreeLink>,
+  next_sibling: index<u32 in TreeLink>,
+}
+
+// 8-byte style table entry in a separate typed pool (`StyleEntry`).
+layout StyleEntry {
+  fg: u32,
+  bg: u32,
+}
+
+// 8-byte styled link carrying BOTH a self-pool index (`StyledLink`) and a
+// cross-pool index (`StyleEntry`) — zero pointers in memory, compile-time E0359 safety.
+layout StyledLink {
+  next_sibling: index<u32 in StyledLink>,
+  style: index<u32 in StyleEntry>,
+}
+
+law goose_pool_layouts {
+  sizeof(Node) == 16
+    && offsetof(Node, first_child) == 4
+    && offsetof(Node, next_sibling) == 8
+    && offsetof(Node, tag) == 12
+    && sizeof(TreeLink) == 8
+    && sizeof(StyleEntry) == 8
+    && sizeof(StyledLink) == 8
+}
+
+global dom_nodes: [Node; 64];
+
+// Initialize a node in the static `dom_nodes` pool (`index<u32 in Node>`).
+export proc dom_init_node(idx: index<u32 in Node>, parent: index<u32 in Node>, tag: u32) {
+  lease nodes = &dom_nodes;
+  lease none_val: index<u32 in Node> = NONE_IDX;
+  if idx < DOM_CAP {
+    nodes[idx].parent = parent;
+    nodes[idx].first_child = none_val;
+    nodes[idx].next_sibling = none_val;
+    nodes[idx].tag = tag;
+  }
+  return;
+}
+
+// Prepend `child` onto `parent`'s intrusive child list inside `dom_nodes`.
+export proc dom_link_child(parent: index<u32 in Node>, child: index<u32 in Node>) {
+  lease nodes = &dom_nodes;
+  if parent < DOM_CAP {
+    if child < DOM_CAP {
+      lease old_first: index<u32 in Node> = 0;
+      old_first = nodes[parent].first_child;
+      nodes[child].parent = parent;
+      nodes[child].next_sibling = old_first;
+      nodes[parent].first_child = child;
+    }
+  }
+  return;
+}
+
+// Traverse `parent`'s children in `dom_nodes` (bounded to MAX_WALK steps) and sum their tags.
+export proc dom_sum_children_tags(parent: index<u32 in Node>) -> u32 {
+  lease nodes = &dom_nodes;
+  lease total: u32 = 0;
+  lease cur: index<u32 in Node> = NONE_IDX;
+  lease tag_val: u32 = 0;
+
+  if parent < DOM_CAP {
+    cur = nodes[parent].first_child;
+    for step in 0..MAX_WALK {
+      if cur < DOM_CAP {
+        tag_val = nodes[cur].tag;
+        total += tag_val;
+        cur = nodes[cur].next_sibling;
+      }
+    }
+  }
+  return total;
+}
+
+// Prepend `child` onto `parent`'s child list inside a dynamic `mut pool<TreeLink>`.
+export proc tree_prepend_child(
+  links: mut pool<TreeLink>,
+  parent: index<u32 in TreeLink>,
+  child: index<u32 in TreeLink>,
+) {
+  if parent < links.len {
+    if child < links.len {
+      lease old_first: index<u32 in TreeLink> = 0;
+      old_first = links[parent].first_child;
+      links[child].next_sibling = old_first;
+      links[parent].first_child = child;
+    }
+  }
+  return;
+}
+
+// Count direct children of `parent` inside a dynamic `pool<TreeLink>`.
+export proc tree_count_children(
+  links: pool<TreeLink>,
+  parent: index<u32 in TreeLink>,
+) -> count<u64> {
+  lease total: count<u64> = 0;
+  lease cur: index<u32 in TreeLink> = NONE_IDX;
+
+  if parent < links.len {
+    cur = links[parent].first_child;
+    for step in 0..MAX_WALK {
+      if cur < links.len {
+        total += 1;
+        cur = links[cur].next_sibling;
+      }
+    }
+  }
+  return total;
+}
+
+// Walk a sibling chain in `pool<StyledLink>` and sum `fg` colors from a separate `pool<StyleEntry>`.
+export proc styled_sum_fg(
+  links: pool<StyledLink>,
+  styles: pool<StyleEntry>,
+  head: index<u32 in StyledLink>,
+) -> u32 {
+  lease saved total: u32 = 0;
+  lease cur: index<u32 in StyledLink> = head;
+  lease st_idx: index<u32 in StyleEntry> = 0;
+  lease fg_val: u32 = 0;
+
+  for step in 0..MAX_WALK {
+    if cur < links.len {
+      st_idx = links[cur].style;
+      if st_idx < styles.len {
+        fg_val = styles[st_idx].fg;
+        total += fg_val;
+      }
+      cur = links[cur].next_sibling;
+    }
+  }
+  return total;
+}

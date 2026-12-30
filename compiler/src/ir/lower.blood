@@ -1,0 +1,3359 @@
+namespace mallow.ir
+
+/// Combined output of parsing, expanding, freezing, and lowering into `MwIr`.
+pub struct CompileResult {
+    pub ir: IrModule
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+// Save the binding visible at declaration time, including prior assignments.
+priv struct Shadow {
+    name: str
+    local: Option<ValId>
+    slot: Option<SlotId>
+    mask: Option<u8>
+}
+
+priv struct LoopTarget {
+    scope: u64 = 0
+    continue_bb: BlockId
+    break_bb: BlockId
+    continue_vars: Vec<str>
+    break_vars: Vec<str>
+}
+
+priv struct InlineTarget {
+    exit_bb: BlockId
+    ret_var: Option<str>
+    ret_phi: Option<ValId>
+}
+
+priv struct ProcLowerer {
+    nominal: DistinctValues = DistinctValues {}
+    unsigned_results: Set<u32> = Set.new()
+    slot_distinct: Map<u32, str> = Map.new()
+    ret_distinct: str
+    index: ModuleIndex
+    module: mallow.syntax.Module
+    env: mallow.syntax.ComptimeEnv
+    proc_kind: mallow.syntax.ProcKind
+    ret_ty: IrType
+    target: mallow.syntax.TargetArch
+    vals: Vec<ValMeta>
+    slots: Vec<IrSlot>
+    slot_by_name: Map<str, SlotId>
+    slot_offset: u32
+    shared_bytes: u32
+    masks: Map<str, u8> = Map.new()
+    next_mask: u8 = 1
+    shadows: Vec<Shadow> = []
+    locals: Map<str, ValId>
+    block_labels: Vec<str>
+    block_params: Vec<Vec<ValId>>
+    block_ops: Vec<Vec<IrOp>>
+    block_spans: Vec<Vec<mallow.diag.Span>>
+    block_terminated: Vec<bool>
+    edges: Vec<IrEdge>
+    cur_bb: BlockId
+    cur_span: mallow.diag.Span
+    loop_stack: Vec<LoopTarget>
+    inline_stack: Vec<InlineTarget>
+    in_unsafe: bool
+    has_unsafe_block: bool
+    val_global: Map<u32, u32>
+    diags: Vec<mallow.diag.Diag>
+}
+
+/// Full M1 frontend pipeline: lex -> parse -> expand -> freeze -> lower to `MwIr`.
+pub fn compile_to_ir(src: str, target_override: Option<mallow.syntax.TargetArch>) -> CompileResult {
+    let parsed = mallow.syntax.parse_source(src)
+    let target: mallow.syntax.TargetArch = if target_override is .Some(t) {
+        t
+    } else if !parsed.module.targets.is_empty() {
+        parsed.module.targets[0].arch
+    } else {
+        .X86_64
+    }
+    let expanded = mallow.syntax.expand_module(move parsed.module, target)
+    let lowered = lower_module(expanded.module, expanded.env, target)
+
+    let all_diags: Vec<mallow.diag.Diag> = []
+    all_diags.append_move(move parsed.diags)
+    all_diags.append_move(move expanded.diags)
+    all_diags.append_move(move lowered.diags)
+    CompileResult { ir: lowered.ir, diags: all_diags }
+}
+
+/// Phase 3 + Phase 4: Freeze signatures/layouts and lower all non-inline procs to `MwIr`.
+pub fn lower_module(
+    m: mallow.syntax.Module,
+    env: mallow.syntax.ComptimeEnv,
+    target: mallow.syntax.TargetArch
+) -> CompileResult {
+    let frozen = freeze_module(m, env, target)
+    let diags = frozen.diags
+    let idx = frozen.index
+
+    // Check direct proc-to-proc recursion and direct calls to `gpu proc` (E0356)
+    check_proc_call_graph(m, idx, mut diags)
+
+    let ir_procs: Vec<IrProc> = []
+    let distinct_values: Map<str, DistinctValues> = Map.new()
+    for pr in m.procs {
+        if pr.kind is .Inline {
+            continue
+        }
+        let proc_target: mallow.syntax.TargetArch = if pr.kind is .Gpu { .Ptx } else { target }
+        let lowered_proc = lower_proc(m, env, idx, pr, proc_target, mut distinct_values, mut diags)
+        ir_procs.push(move lowered_proc)
+    }
+
+    idx.distinct_values = distinct_values
+
+    // Preserve Tier-2 behavioral/quantified laws for the LRAT/Farkas proof-checked solver
+    let ir_laws: Vec<IrLaw> = []
+    for law in m.laws {
+        if law.equiv { continue }
+        if !law.params.is_empty() || law.for_proc.is_some() {
+            let lparams: Vec<FrozenParam> = []
+            for p in law.params {
+                let pty = resolve_ast_type(m, env, idx, p.ty, mut diags)
+                lparams.push(FrozenParam { name: p.name.clone(), ty: pty, span: p.span, distinct_name: distinct_name(m, idx, p.ty) })
+            }
+            ir_laws.push(IrLaw {
+                name: law.name.clone()
+                params: lparams
+                for_proc: law.for_proc.clone()
+                expr: law.expr
+                exprs: m.exprs.clone()
+                span: law.span
+            })
+        }
+    }
+
+    let ir_mod = IrModule { target, index: idx, procs: ir_procs, laws: ir_laws }
+    CompileResult { ir: ir_mod, diags }
+}
+
+// =========================================================================
+// Proc Call-Graph Check: No Recursion & No Direct `gpu proc` Calls (E0356)
+// =========================================================================
+
+priv fn check_proc_call_graph(
+    m: mallow.syntax.Module,
+    idx: ModuleIndex,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    let count = m.procs.len()
+    let name_to_pi: Map<str, u64> = Map.new()
+    for i in 0..count {
+        name_to_pi.insert(m.procs[i].name.clone(), i)
+    }
+
+    let adj: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let edges: Vec<u64> = []
+        if !(m.procs[i].kind is .Inline) {
+            for call in mallow.syntax.proc_calls(m, m.procs[i].body, false) {
+                let callee = call.0
+                if idx.proc_by_name.get_cloned(callee) is .Some(sig_i) && idx.procs[sig_i].kind is .Gpu {
+                    diags.push(mallow.diag.Diag.with_help(
+                        "E0356",
+                        call.1,
+                        "direct call to gpu proc '$callee' is forbidden",
+                        "launch GPU kernels from host code using `<GpuDispatch kernel={$callee} ... />`"
+                    ))
+                }
+                if name_to_pi.get_cloned(callee) is .Some(dst) { edges.push(dst) }
+            }
+        }
+        adj.push(move edges)
+    }
+    if mallow.syntax.first_call_cycle(adj) is .Some(bad) {
+        let pr = m.procs[bad]
+        diags.push(mallow.diag.Diag.with_help(
+            "E0356",
+            pr.span,
+            "recursive procedure call cycle involving '${pr.name}' is forbidden",
+            "Mallow forbids recursion to guarantee static bounded stack depth"
+        ))
+    }
+}
+
+// =========================================================================
+// Single-Procedure Lowering
+// =========================================================================
+
+priv fn lower_proc(
+    m: mallow.syntax.Module,
+    env: mallow.syntax.ComptimeEnv,
+    idx: ModuleIndex,
+    pr: mallow.syntax.ProcDecl,
+    target: mallow.syntax.TargetArch,
+    mut distinct_values: Map<str, DistinctValues>,
+    mut out_diags: Vec<mallow.diag.Diag>
+) -> IrProc {
+    let sig_idx = idx.proc_by_name.get_cloned(pr.name) ?? 0
+    let sig = idx.procs[sig_idx].clone()
+
+    let lo = ProcLowerer {
+        index: idx.clone()
+        module: m.clone()
+        env: env.clone()
+        proc_kind: pr.kind
+        ret_ty: sig.ret_ty.clone()
+        ret_distinct: sig.ret_distinct.clone()
+        target
+        vals: []
+        slots: []
+        slot_by_name: Map.new()
+        slot_offset: 0
+        shared_bytes: 0
+        locals: Map.new()
+        block_labels: ["entry"]
+        block_params: [[]]
+        block_ops: [[]]
+        block_spans: [[]]
+        block_terminated: [false]
+        edges: []
+        cur_bb: BlockId { idx: 0 }
+        cur_span: pr.span
+        loop_stack: []
+        inline_stack: []
+        in_unsafe: pr.kind is .Unsafe
+        has_unsafe_block: false
+        val_global: Map.new()
+        diags: []
+    }
+
+    // Assign calling-convention locations for ABI parameters
+    let abi_params = assign_abi_params(mut lo, move sig.params, target)
+
+    // Narrow enum arguments can arrive with unspecified ABI high bits.
+    for p in abi_params {
+        if p.ty is .Enum { .. } && p.ty.is_narrow_storage() {
+            let dst = alloc_val(mut lo, p.name, p.ty, false)
+            emit_op(mut lo, .Cast { dst, src: p.val, to_ty: p.ty.clone() })
+            lo.locals.insert(p.name.clone(), dst)
+        }
+    }
+
+    // Lower body statements
+    lower_stmts(mut lo, pr.body)
+
+    // Ensure final block has an implicit return if not already terminated
+    if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+        emit_op(mut lo, .Return { value: .None })
+        lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+    }
+
+    // Keep source names available for lexical lookup until lowering is done.
+    // SIMD operands and their ValMeta now share the same unique register key.
+    for vm in mut lo.vals {
+        if vm.ty is .Prim(.V128 | .V256 | .V512) { vm.name = vector_key(vm.name, vm.id) }
+    }
+
+    // Flatten per-block ops and spans into single contiguous arenas
+    let flat_ops: Vec<IrOp> = []
+    let flat_spans: Vec<mallow.diag.Span> = []
+    let blocks: Vec<IrBlock> = []
+    for bi in 0..lo.block_labels.len() {
+        let start = flat_ops.len().to_u32()
+        let bops = lo.block_ops[bi].clone()
+        let bspans = lo.block_spans[bi].clone()
+        let blen = bops.len().to_u32()
+        flat_ops.append_move(move bops)
+        flat_spans.append_move(move bspans)
+        blocks.push(IrBlock {
+            id: BlockId { idx: bi.to_u32() }
+            label: lo.block_labels[bi].clone()
+            params: lo.block_params[bi].clone()
+            op_start: start
+            op_len: blen
+        })
+    }
+
+    out_diags.append_move(move lo.diags)
+    if !lo.nominal.values.is_empty() || !lo.nominal.expressions.is_empty() {
+        distinct_values.insert(pr.name.clone(), move lo.nominal)
+    }
+
+    let aligned_frame = align_up_u32(lo.slot_offset, 16)
+    IrProc {
+        id: sig.id
+        name: sig.name
+        target
+        kind: sig.kind
+        is_export: sig.is_export
+        workgroup_size: sig.workgroup_size
+        ret_ty: sig.ret_ty
+        abi_params
+        slots: lo.slots
+        slot_frame_bytes: aligned_frame
+        shared_bytes: lo.shared_bytes
+        vals: lo.vals
+        blocks
+        ops: flat_ops
+        op_spans: flat_spans
+        edges: lo.edges
+        requires_clauses: sig.requires_clauses
+        ensures_clauses: sig.ensures_clauses
+        requires_preds: sig.requires_preds
+        ensures_preds: sig.ensures_preds
+        has_unsafe_block: lo.has_unsafe_block
+        span: sig.span
+    }
+}
+
+priv fn assign_abi_params(
+    mut lo: ProcLowerer,
+    move params: Vec<FrozenParam>,
+    target: mallow.syntax.TargetArch
+) -> Vec<IrParam> {
+    let out: Vec<IrParam> = []
+    let int_reg: u8 = 0
+    let fp_reg: u8 = 0
+    let stack_off: u32 = 0
+
+    let max_int_regs: u8 = match target {
+        .X86_64 => 6
+        .Arm64 => 8
+        .Wasm32 => 255
+        .Ptx => 0
+    }
+    let max_fp_regs: u8 = match target {
+        .X86_64 => 8
+        .Arm64 => 8
+        .Wasm32 => 255
+        .Ptx => 0
+    }
+
+    for p in move params {
+        let vid = alloc_val(mut lo, p.name, p.ty, false)
+        tag_value(mut lo, vid, p.distinct_name)
+        lo.locals.insert(p.name.clone(), vid)
+
+        if target is .Ptx {
+            let loc: ParamLoc = .StackArg(stack_off)
+            stack_off += 8
+            let aux: Option<ParamLoc> = if p.ty.is_fat_handle() {
+                let a: ParamLoc = .StackArg(stack_off)
+                stack_off += 8
+                .Some(a)
+            } else {
+                .None
+            }
+            out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc, aux_loc: aux })
+        } else if target is .Wasm32 {
+            let loc: ParamLoc = .Reg(int_reg)
+            int_reg += 1
+            let aux: Option<ParamLoc> = if p.ty.is_fat_handle() {
+                let a: ParamLoc = .Reg(int_reg)
+                int_reg += 1
+                .Some(a)
+            } else {
+                .None
+            }
+            out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc, aux_loc: aux })
+        } else if p.ty.is_fat_handle() {
+            // SysV64 / AAPCS64 flattened two-word fat handle `(ptr, len)` matching
+            // Blood v0.0.26 and C `(T* ptr, size_t len)` ABI: allocate `ptr` and `len`
+            // sequentially across integer argument registers and then stack slots
+            // (so a fat handle starting at slot 5 on x86_64 takes `(r9, stack[+0])`
+            // and NEVER skips `r9` or backfills a subsequent parameter into `r9`!).
+            let loc: ParamLoc = if int_reg < max_int_regs {
+                let r0 = int_reg
+                int_reg += 1
+                .Reg(r0)
+            } else {
+                let s0 = stack_off
+                stack_off += 8
+                .StackArg(s0)
+            }
+            let aux: ParamLoc = if int_reg < max_int_regs {
+                let r1 = int_reg
+                int_reg += 1
+                .Reg(r1)
+            } else {
+                let s1 = stack_off
+                stack_off += 8
+                .StackArg(s1)
+            }
+            out.push(IrParam {
+                name: p.name
+                ty: p.ty
+                val: vid
+                loc
+                aux_loc: .Some(aux)
+            })
+        } else if p.ty.is_float() {
+            // SysV SSE slots are independent of all six integer argument slots.
+            if fp_reg < max_fp_regs {
+                let r = fp_reg
+                fp_reg += 1
+                out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc: .Reg(r), aux_loc: .None })
+            } else {
+                let s0 = stack_off
+                stack_off += 8
+                out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc: .StackArg(s0), aux_loc: .None })
+            }
+        } else {
+            if int_reg < max_int_regs {
+                let r = int_reg
+                int_reg += 1
+                out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc: .Reg(r), aux_loc: .None })
+            } else {
+                let s0 = stack_off
+                stack_off += 8
+                out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc: .StackArg(s0), aux_loc: .None })
+            }
+        }
+    }
+    out
+}
+
+priv fn alloc_val(mut lo: ProcLowerer, name: str, ty: IrType, is_saved: bool) -> ValId {
+    let id = ValId { idx: lo.vals.len().to_u32() }
+    lo.vals.push(ValMeta { id, name: name.clone(), ty: ty.clone(), is_saved })
+    id
+}
+
+priv fn new_block(mut lo: ProcLowerer, label: str) -> BlockId {
+    let id = BlockId { idx: lo.block_labels.len().to_u32() }
+    lo.block_labels.push(label.clone())
+    lo.block_params.push([])
+    lo.block_ops.push([])
+    lo.block_spans.push([])
+    lo.block_terminated.push(false)
+    id
+}
+
+priv fn add_block_param(mut lo: ProcLowerer, bb: BlockId, name: str, ty: IrType, is_saved: bool) -> ValId {
+    let vid = alloc_val(mut lo, name, ty, is_saved)
+    if lo.locals.get_cloned(name) is .Some(old) {
+        let tag = value_tag(lo, old)
+        tag_value(mut lo, vid, tag)
+    }
+    lo.block_params[bb.idx.to_u64()].push(vid)
+    vid
+}
+
+priv fn emit_op(mut lo: ProcLowerer, move op: IrOp) {
+    let bi = lo.cur_bb.idx.to_u64()
+    if !lo.block_terminated[bi] {
+        lo.block_ops[bi].push(move op)
+        lo.block_spans[bi].push(lo.cur_span)
+    }
+}
+
+priv fn emit_edge_args(mut lo: ProcLowerer, from: BlockId, to: BlockId, kind: EdgeKind, move args: Vec<ValId>) {
+    // Merges can be wired up after both predecessors have closed. Put the
+    // conversion in the predecessor, never in the destination or current arm.
+    for i in 0..std.num.min(args.len(), lo.block_params[to.idx.to_u64()].len()) {
+        let src = args[i]
+        let ty = val_type(lo, lo.block_params[to.idx.to_u64()][i])
+        if needs_conversion(mut lo, src, ty) {
+            let dst = alloc_val(mut lo, "cast", ty, false)
+            lo.block_ops[from.idx.to_u64()].push(.Cast { dst, src, to_ty: ty })
+            lo.block_spans[from.idx.to_u64()].push(lo.cur_span)
+            args[i] = dst
+        }
+    }
+    lo.edges.push(IrEdge { from, to, kind, args })
+}
+
+priv fn gather_local_args(lo: ProcLowerer, names: Vec<str>) -> Vec<ValId> {
+    let args: Vec<ValId> = []
+    for nm in names {
+        if lo.locals.get_cloned(nm) is .Some(v) {
+            args.push(v)
+        }
+    }
+    args
+}
+
+priv fn val_type(lo: ProcLowerer, vid: ValId) -> IrType {
+    lo.vals[vid.idx.to_u64()].ty.clone()
+}
+
+priv fn tag_value(mut lo: ProcLowerer, v: ValId, name: str) {
+    if !name.is_empty() { lo.nominal.values.insert(v.idx, name.clone()) }
+}
+
+priv fn value_tag(lo: ProcLowerer, v: ValId) -> str {
+    lo.nominal.values.get_cloned(v.idx) ?? ""
+}
+
+priv fn expr_tag(lo: ProcLowerer, id: mallow.syntax.ExprId) -> str {
+    lo.nominal.expressions.get_cloned(id.idx) ?? ""
+}
+
+priv fn check_distinct(expected: str, actual: str, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    if expected == actual { return }
+    let want = if expected.is_empty() { "raw value" } else { expected.clone() }
+    let got = if actual.is_empty() { "raw value" } else { actual.clone() }
+    diags.push(mallow.diag.Diag.with_help(
+        "E0302", span, "type mismatch: expected $want, got $got",
+        "construct a distinct value with Name(base) or unwrap it with .raw()"
+    ))
+}
+
+// =========================================================================
+// Statement Lowering (CFG Construction with Strict Edge Invariants)
+// =========================================================================
+
+priv fn declare_binding(mut lo: ProcLowerer, name: str) {
+    let local = lo.locals.remove(name)
+    let slot = lo.slot_by_name.remove(name)
+    lo.shadows.push(Shadow { name: name.clone(), local, slot, mask: lo.masks.remove(name) })
+}
+
+priv fn leave_scope(mut lo: ProcLowerer, scope: u64) {
+    while lo.shadows.len() > scope {
+        let old = lo.shadows.pop() ?? break
+        let _ = lo.locals.remove(old.name)
+        let _ = lo.slot_by_name.remove(old.name)
+        let _ = lo.masks.remove(old.name)
+        if old.mask is .Some(k) { lo.masks.insert(old.name.clone(), k) }
+        if old.local is .Some(v) { lo.locals.insert(old.name.clone(), v) }
+        if old.slot is .Some(s) { lo.slot_by_name.insert(old.name.clone(), s) }
+    }
+}
+
+priv fn lower_stmts(mut lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>) {
+    let scope = lo.shadows.len()
+    for sid in stmts {
+        if lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+            break
+        }
+        lower_stmt(mut lo, sid)
+    }
+    leave_scope(mut lo, scope)
+}
+
+priv fn is_integer_primitive(ty: IrType) -> bool {
+    ty is .Prim(.U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64)
+}
+
+priv fn integer_scalar(ty: IrType) -> bool {
+    is_integer_primitive(ty) || ty is .Prim(.Bool) | .Index { .. } | .Enum { .. }
+}
+
+// A Copy or a CFG edge must preserve the mathematical value.
+priv fn needs_conversion(mut lo: ProcLowerer, src: ValId, to: IrType) -> bool {
+    let from = val_type(lo, src)
+    if is_signed_scalar(to) && lo.unsigned_results.contains(src.idx) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "min_u64/max_u64 results require an unsigned destination or explicit cast"))
+    }
+    if from == to { return false }
+    if lo.target is .X86_64 && !lo.in_unsafe && !(lo.proc_kind is .Gpu) && (from.is_float() || to.is_float()) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "cannot implicitly convert ${from.display()} to ${to.display()}"))
+        return false
+    }
+    if to is .Enum { .. } {
+        lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "expected ${to.display()} variant, got ${from.display()}"))
+        return false
+    }
+    integer_scalar(from) && integer_scalar(to) && scalar_prim(from) != scalar_prim(to)
+}
+
+priv fn convert(mut lo: ProcLowerer, src: ValId, ty: IrType) -> ValId {
+    if !needs_conversion(mut lo, src, ty) { return src }
+    let dst = alloc_val(mut lo, "cast", ty, false)
+    emit_op(mut lo, .Cast { dst, src, to_ty: ty.clone() })
+    dst
+}
+
+// Every local assignment creates a fresh SSA value and propagates provenance.
+priv fn bind_local(
+    mut lo: ProcLowerer, name: str, src: ValId, ty: IrType, saved: bool, tag: str
+) {
+    let cast = needs_conversion(mut lo, src, ty)
+    let dst = alloc_val(mut lo, name, ty, saved)
+    tag_value(mut lo, dst, tag)
+    if lo.val_global.get_cloned(src.idx) is .Some(gid) { lo.val_global.insert(dst.idx, gid) }
+    if cast {
+        emit_op(mut lo, .Cast { dst, src, to_ty: ty.clone() })
+    } else {
+        emit_op(mut lo, .Copy { dst, src })
+    }
+    lo.locals.insert(name.clone(), dst)
+}
+
+priv fn alloc_slot(
+    mut lo: ProcLowerer, name: str, tid: mallow.syntax.TypeId, move ty: IrType,
+    is_shared: bool, sp: mallow.diag.Span
+) -> SlotId {
+    if !lo.in_unsafe { check_slot_constitution(lo.index, ty, sp, name, mut lo.diags) }
+    let (size, align) = ir_type_size_align(lo.index, ty)
+    if align == 0 { align = if is_shared { 4 } else { 1 } }
+    let offset = align_up_u32(if is_shared { lo.shared_bytes } else { lo.slot_offset }, align)
+    if is_shared {
+        lo.shared_bytes = offset + size
+        if lo.shared_bytes > MAX_GPU_SHARED_BYTES {
+            lo.diags.push(mallow.diag.Diag.with_help(
+                "E0366",
+                sp,
+                "cumulative gpu shared memory (${lo.shared_bytes} bytes) exceeds 49152-byte (48 KiB) limit",
+                "reduce shared tile sizes so total workgroup SMEM stays <= 49152 bytes"
+            ))
+        }
+    } else {
+        lo.slot_offset = offset + size
+    }
+    let id = SlotId { idx: lo.slots.len().to_u32() }
+    lo.slots.push(IrSlot { id, name: name.clone(), ty, offset, size, align, is_shared })
+    let tag = distinct_name(lo.module, lo.index, tid)
+    if !tag.is_empty() { lo.slot_distinct.insert(id.idx, tag) }
+    declare_binding(mut lo, name)
+    lo.slot_by_name.insert(name.clone(), id)
+    id
+}
+
+priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
+    let st = lo.module.stmts[sid.idx.to_u64()].clone()
+    let sp = st.span
+    lo.cur_span = sp
+    match st.kind {
+        .Lease { name, saved, ty, init } => {
+            if ty is .Some(t) && lo.module.types[t.idx.to_u64()].kind is .Named("mask") {
+                if !(lo.target is .X86_64) || saved || init.is_some() || name == "k0" || lo.next_mask > 7 {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected an unsaved x86 mask lease in k1..k7"))
+                    return
+                }
+                declare_binding(mut lo, name)
+                lo.masks.insert(name, lo.next_mask)
+                lo.next_mask += 1
+                return
+            }
+            let decl_ty_opt: Option<IrType> = if ty is .Some(tid) {
+                let resolved = resolve_ast_type(lo.module, lo.env, lo.index, tid, mut lo.diags)
+                if !lo.in_unsafe {
+                    check_safe_type_constitution(lo.index, resolved, sp, "lease '$name'", mut lo.diags)
+                }
+                .Some(resolved)
+            } else {
+                .None
+            }
+            if init is .Some(init_eid) {
+                let init_v = lower_expr(mut lo, init_eid)
+                let tag = expr_tag(lo, init_eid)
+                if ty is .Some(tid) {
+                    check_distinct(distinct_name(lo.module, lo.index, tid), tag, sp, mut lo.diags)
+                }
+                let ity = val_type(lo, init_v)
+                let decl_ty = decl_ty_opt ?? ity.clone()
+                if !lo.in_unsafe {
+                    if decl_ty is .Index { pool_layout: dl, .. } && !dl.is_empty() {
+                        check_pool_tag(ity, dl, sp, mut lo.diags)
+                    }
+                    let d_is_scalar = decl_ty is .Prim(_) | .Enum { .. } | .Index { .. }
+                    let i_is_handle = ity is .Ptr { .. } | .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. }
+                    if d_is_scalar && i_is_handle {
+                        lo.diags.push(mallow.diag.Diag.with_help(
+                            "E0358",
+                            sp,
+                            "cannot initialize scalar '$name: ${decl_ty.display()}' with handle type '${ity.display()}'",
+                            "Mallow forbids converting pointers or fat handles into scalar integers"
+                        ))
+                    }
+                }
+                declare_binding(mut lo, name)
+                bind_local(mut lo, name, init_v, decl_ty, saved, tag)
+            } else {
+                declare_binding(mut lo, name)
+                let decl_ty = decl_ty_opt ?? .Prim(.U64)
+                let dst = alloc_val(mut lo, name, decl_ty, saved)
+                if ty is .Some(tid) {
+                    let tag = distinct_name(lo.module, lo.index, tid)
+                    tag_value(mut lo, dst, tag)
+                }
+                let ftxt = if decl_ty.is_float() { "0.0" } else { "" }
+                emit_op(mut lo, .Const { dst, value: 0, float_text: ftxt, ty: decl_ty })
+                lo.locals.insert(name, dst)
+            }
+        }
+        .Slot { name, ty, init } => {
+            if lo.proc_kind is .Gpu {
+                lo.diags.push(mallow.diag.Diag.with_help(
+                    "E0366",
+                    sp,
+                    "`slot` stack allocation '$name' is not supported in `gpu proc`",
+                    "use `lease` registers or `shared arr: [T; N];` inside `gpu proc`"
+                ))
+                return
+            }
+            let slot_ty = resolve_ast_type(lo.module, lo.env, lo.index, ty, mut lo.diags)
+            let initial: Option<ValId> = if init is .Some(eid) {
+                let v = lower_expr(mut lo, eid)
+                .Some(convert(mut lo, v, slot_ty))
+            } else { .None }
+            let slot_id = alloc_slot(mut lo, name, ty, move slot_ty, false, sp)
+            if init is .Some(init_eid) && initial is .Some(iv) {
+                check_distinct(lo.slot_distinct.get_cloned(slot_id.idx) ?? "", expr_tag(lo, init_eid), sp, mut lo.diags)
+                emit_op(mut lo, .SlotStore { slot: slot_id, val: iv })
+            }
+        }
+        .Shared { name, ty } => {
+            if !(lo.proc_kind is .Gpu) {
+                lo.diags.push(mallow.diag.Diag.at(
+                    "E0366",
+                    sp,
+                    "`shared` declaration '$name' is only allowed inside a `gpu proc`"
+                ))
+                return
+            }
+            if lo.slot_by_name.contains(name) {
+                lo.diags.push(mallow.diag.Diag.at(
+                    "E0366",
+                    sp,
+                    "duplicate shared memory declaration '$name' in gpu proc"
+                ))
+                return
+            }
+            let sh_ty = resolve_ast_type(lo.module, lo.env, lo.index, ty, mut lo.diags)
+            if !(sh_ty is .Array { .. }) {
+                lo.diags.push(mallow.diag.Diag.with_help(
+                    "E0366",
+                    sp,
+                    "`shared` declaration '$name: ${sh_ty.display()}' must be a fixed-size array `[T; N]`",
+                    "declare shared memory as `shared $name: [${sh_ty.display()}; 1];` and index `$name[0]`"
+                ))
+                return
+            }
+            let _ = alloc_slot(mut lo, name, ty, move sh_ty, true, sp)
+        }
+        .Assign { target, op, value } => lower_assign(mut lo, target, op, value, sp)
+        .ExprStmt(eid) => {
+            let _ = lower_expr(mut lo, eid)
+        }
+        .If { cond, then_body, else_body } => lower_if(mut lo, cond, then_body, else_body)
+        .MatchEnum { subject, arms } => lower_match(mut lo, subject, arms, sp)
+        .Loop { body } => lower_loop(mut lo, body, .None)
+        .While { cond, body } => lower_loop(mut lo, body, .Some(cond))
+        .For { var, start, end, inclusive, body } => lower_for(mut lo, var, start, end, inclusive, body)
+        .Break => {
+            if !lo.loop_stack.is_empty() {
+                let top = lo.loop_stack[lo.loop_stack.len() - 1].clone()
+                let bargs = loop_args(lo, top.break_vars, top.scope)
+                jump(mut lo, top.break_bb, move bargs)
+            } else {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "`break` outside of loop"))
+            }
+        }
+        .Continue => {
+            if !lo.loop_stack.is_empty() {
+                let top = lo.loop_stack[lo.loop_stack.len() - 1].clone()
+                let cargs = loop_args(lo, top.continue_vars, top.scope)
+                jump(mut lo, top.continue_bb, move cargs)
+            } else {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "`continue` outside of loop"))
+            }
+        }
+        .Return { value } => {
+            let ret_v: Option<ValId> = if value is .Some(eid) {
+                .Some(lower_expr(mut lo, eid))
+            } else {
+                .None
+            }
+            if value is .Some(eid) {
+                let actual = expr_tag(lo, eid)
+                if lo.inline_stack.is_empty() {
+                    check_distinct(lo.ret_distinct, actual, sp, mut lo.diags)
+                } else if lo.inline_stack[lo.inline_stack.len() - 1].ret_phi is .Some(phi) {
+                    check_distinct(value_tag(lo, phi), actual, sp, mut lo.diags)
+                }
+            }
+            if !lo.inline_stack.is_empty() {
+                let top = lo.inline_stack[lo.inline_stack.len() - 1].clone()
+                let eargs: Vec<ValId> = []
+                if top.ret_phi.is_some() {
+                    if ret_v is .Some(v) {
+                        eargs.push(v)
+                    } else if top.ret_var is .Some(rv) {
+                        if lo.locals.get_cloned(rv) is .Some(cur_v) {
+                            eargs.push(cur_v)
+                        }
+                    }
+                }
+                jump(mut lo, top.exit_bb, move eargs)
+            } else {
+                if !(lo.proc_kind is .Unsafe) {
+                    if ret_v.is_none() && !(lo.ret_ty is .Prim(.Void)) {
+                        lo.diags.push(mallow.diag.Diag.at(
+                            "E0302",
+                            sp,
+                            "non-void procedure must return a value of type '${lo.ret_ty.display()}'"
+                        ))
+                    } else if ret_v.is_some() && (lo.ret_ty is .Prim(.Void)) {
+                        lo.diags.push(mallow.diag.Diag.at(
+                            "E0302",
+                            sp,
+                            "void procedure cannot return a value"
+                        ))
+                    }
+                }
+                if ret_v is .Some(v) {
+                    let ty = lo.ret_ty.clone()
+                    ret_v = .Some(convert(mut lo, v, ty))
+                }
+                emit_op(mut lo, .Return { value: ret_v })
+                lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+            }
+        }
+        .Jsx { tag, attrs, children } => lower_jsx(mut lo, tag, attrs, children, sp)
+        .Asm { mnemonic, operands } => {
+            if lo.target is .X86_64 { check_physical_vectors(mut lo, operands, sp) }
+            if !lo.in_unsafe {
+                if (lo.target is .X86_64) && lower_safe_x86_asm(mut lo, mnemonic, operands, sp) {
+                    return
+                }
+                check_safe_inline_asm(mnemonic, operands, sp, mut lo.diags)
+            }
+            emit_op(mut lo, .InlineAsm { mnemonic, operands, in_unsafe: lo.in_unsafe })
+        }
+        .Label(lname) => {
+            emit_op(mut lo, .InlineAsm { mnemonic: "$lname:", operands: [], in_unsafe: true })
+        }
+        .GlobalStore { name, value } => {
+            let vv = lower_expr(mut lo, value)
+            if lo.proc_kind is .Gpu {
+                lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global '$name' cannot be stored inside `gpu proc`"))
+                return
+            }
+            if lo.index.global_by_name.get_cloned(name) is .Some(gi) {
+                let g = lo.index.globals[gi]
+                let vv = convert(mut lo, vv, g.elem_ty)
+                check_distinct(g.distinct_name, expr_tag(lo, value), sp, mut lo.diags)
+                let z = alloc_val(mut lo, "z", .Prim(.U64), false)
+                emit_op(mut lo, .Const { dst: z, value: 0, float_text: "", ty: .Prim(.U64) })
+                emit_op(mut lo, .StoreGlobal { gid: g.id, name: g.name.clone(), index: z, elem_size: g.elem_size, val: vv })
+            } else if !lo.in_unsafe {
+                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "undefined global '$name'"))
+            }
+        }
+        .Check { cond, is_static, .. } => {
+            let cv = lower_expr(mut lo, cond)
+            lo.cur_span = sp
+            emit_op(mut lo, .CheckAssert { cond: cv, is_static })
+        }
+        .InlineScope { ret_var, body } => {
+            let exit_bb = new_block(mut lo, "inline_exit")
+            let ret_phi: Option<ValId> = if ret_var is .Some(rv) {
+                let rty: IrType = if lo.locals.get_cloned(rv) is .Some(ev) {
+                    val_type(lo, ev)
+                } else {
+                    .Prim(.U64)
+                }
+                .Some(add_block_param(mut lo, exit_bb, rv, rty, false))
+            } else {
+                .None
+            }
+            lo.inline_stack.push(InlineTarget { exit_bb, ret_var: ret_var.clone(), ret_phi })
+            lower_stmts(mut lo, body)
+            if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+                let fargs: Vec<ValId> = []
+                if ret_phi.is_some() {
+                    if ret_var is .Some(rv) {
+                        if lo.locals.get_cloned(rv) is .Some(cur_v) {
+                            fargs.push(cur_v)
+                        }
+                    }
+                }
+                jump(mut lo, exit_bb, move fargs)
+            }
+            if lo.inline_stack.len() > 0 {
+                lo.inline_stack.truncate(lo.inline_stack.len() - 1)
+            }
+            if ret_var is .Some(rv) {
+                if ret_phi is .Some(rphi) {
+                    lo.locals.insert(rv, rphi)
+                }
+            }
+            lo.cur_bb = exit_bb
+        }
+        .ComptimeIf { .. } | .ComptimeFor { .. } | .ComptimeLet { .. } | .Emit { .. }
+        | .CompileError(_) | .MatchTarget { .. } => {}
+    }
+}
+
+/// Collect local variable names assigned anywhere inside `stmts` (for SSA loop/merge block params).
+priv fn collect_assigned_vars(lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>, mut out: Vec<str>) {
+    for sid in stmts {
+        let st = lo.module.stmts[sid.idx.to_u64()]
+        match st.kind {
+            .Assign { target, .. } => {
+                let te = lo.module.exprs[target.idx.to_u64()]
+                if te.kind is .Ident(name) {
+                    if !out.contains(name) {
+                        out.push(name.clone())
+                    }
+                }
+            }
+            .If { then_body, else_body, .. } => {
+                collect_assigned_vars(lo, then_body, mut out)
+                collect_assigned_vars(lo, else_body, mut out)
+            }
+            .MatchEnum { arms, .. } => {
+                for a in arms { collect_assigned_vars(lo, a.body, mut out) }
+            }
+            .Loop { body } | .While { body, .. } | .For { body, .. }
+            | .Jsx { children: body, .. } => collect_assigned_vars(lo, body, mut out)
+            .InlineScope { ret_var, body } => {
+                if ret_var is .Some(rv) {
+                    if !out.contains(rv) {
+                        out.push(rv.clone())
+                    }
+                }
+                collect_assigned_vars(lo, body, mut out)
+            }
+            .Asm { mnemonic, operands } => {
+                if !operands.is_empty() {
+                    let is_scalar_dst = mnemonic == "vpmovmskb"
+                        || mnemonic == "vmovmskpd"
+                        || mnemonic == "vmovmskps"
+                        || mnemonic == "bsf"
+                        || mnemonic == "bsr"
+                        || mnemonic == "tzcnt"
+                        || mnemonic == "lzcnt"
+                        || mnemonic == "popcnt"
+                        || mnemonic == "bswap"
+                        || ((mnemonic == "vmovd" || mnemonic == "vmovq") && vector_bytes(lo, operands[0]).is_none())
+                    if is_scalar_dst {
+                        let vn = unwrap_asm_var(operands[0])
+                        if !vn.is_empty() && !out.contains(vn) {
+                            out.push(vn)
+                        }
+                    }
+                }
+            }
+            .Lease { .. } | .Slot { .. } | .Shared { .. } | .ExprStmt(_) | .Break | .Continue | .Return { .. }
+            | .ComptimeIf { .. } | .ComptimeFor { .. } | .ComptimeLet { .. } | .Emit { .. }
+            | .Check { .. } | .GlobalStore { .. } | .Label(_) | .CompileError(_) | .MatchTarget { .. } => {}
+        }
+    }
+}
+
+priv fn lower_match(
+    mut lo: ProcLowerer,
+    subject: mallow.syntax.ExprId,
+    arms: Vec<mallow.syntax.MatchArm>,
+    sp: mallow.diag.Span
+) {
+    // Evaluate once, including when the scrutinee is a procedure call.
+    let value = lower_expr(mut lo, subject)
+    let .Enum { name, repr } = val_type(lo, value) else {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "match requires an enum value"))
+        return
+    }
+    let .Some(ei) = lo.index.enum_by_name.get_cloned(name) else { return }
+    let prior_errors = lo.diags.len()
+    let covered: Set<str> = Set.new()
+    let wildcard = false
+    let assigned: Vec<str> = []
+    for a in arms {
+        collect_assigned_vars(lo, a.body, mut assigned)
+        if wildcard {
+            lo.diags.push(mallow.diag.Diag.at("E0302", a.span, "unreachable match arm after wildcard"))
+        }
+        if a.patterns.is_empty() { wildcard = true }
+        for pat in a.patterns {
+            if !pat.starts_with("${name}.") || !lo.index.enum_values.contains(pat) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", a.span, "'$pat' is not a variant of '$name'"))
+            } else if !covered.insert(pat.clone()) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", a.span, "duplicate match pattern '$pat'"))
+            }
+        }
+    }
+    if !wildcard {
+        let missing: Vec<str> = []
+        for v in lo.index.enums[ei].variants.keys_view() {
+            let pat = "${name}.${v}"
+            if !covered.contains(pat) { missing.push(pat) }
+        }
+        if !missing.is_empty() || arms.is_empty() {
+            let list = std.text.join(missing, ", ")
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "non-exhaustive match on '$name', missing $list"))
+            return
+        }
+    }
+
+    if lo.diags.len() != prior_errors { return }
+
+    // Each alternative branches to the same arm body. Exhaustiveness
+    // makes the final arm unconditional, even without an explicit wildcard.
+    let before = lo.locals.clone()
+    let carried: Vec<str> = []
+    for var in assigned {
+        if before.contains(var) { carried.push(var.clone()) }
+    }
+    let exits: Vec<BlockId> = []
+    let args: Vec<Vec<ValId>> = []
+    for i in 0..arms.len() {
+        let arm = arms[i]
+        lo.cur_span = arm.span
+        let body_bb = new_block(mut lo, "match_arm")
+        for pat in arm.patterns {
+            if i + 1 == arms.len() { break }
+            let tag = alloc_val(mut lo, pat, .Enum { name: name.clone(), repr }, false)
+            let bits = lo.index.enum_values.get_cloned(pat) ?? 0
+            emit_op(mut lo, .Const { dst: tag, value: bits, ty: .Prim(repr), float_text: "" })
+            let cond = alloc_val(mut lo, "match_eq", .Prim(.Bool), false)
+            emit_op(mut lo, .BinOp { dst: cond, op: .Eq, lhs: value, rhs: tag })
+            let next = new_block(mut lo, "match_next")
+            emit_edge_args(mut lo, lo.cur_bb, body_bb, .CondTrue(cond), [])
+            emit_edge_args(mut lo, lo.cur_bb, next, .CondFalse(cond), [])
+            lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+            lo.cur_bb = next
+        }
+        let pending = lo.cur_bb
+        if i + 1 == arms.len() {
+            emit_edge_args(mut lo, pending, body_bb, .Uncond, [])
+            lo.block_terminated[pending.idx.to_u64()] = true
+        }
+        lo.cur_bb = body_bb
+        lo.locals = before.clone()
+        lower_stmts(mut lo, arm.body)
+        if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+            exits.push(lo.cur_bb)
+            args.push(gather_local_args(lo, carried))
+            lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+        }
+        if i + 1 < arms.len() { lo.cur_bb = pending }
+    }
+    lo.locals = before
+    if exits.is_empty() { return }
+    let merge = new_block(mut lo, "match_merge")
+    for var in carried {
+        if lo.locals.get_cloned(var) is .Some(v) {
+            let phi = add_block_param(mut lo, merge, var, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved)
+            lo.locals.insert(var.clone(), phi)
+        }
+    }
+    for i in 0..exits.len() {
+        emit_edge_args(mut lo, exits[i], merge, .Uncond, args[i].clone())
+    }
+    lo.cur_bb = merge
+}
+
+/// CRITICAL INVARIANT (Round 9 P0-1): Always emit BOTH `CondTrue` and `CondFalse`
+/// as two distinct `IrEdge` entries, even for an empty `if cond {}` body!
+/// Immutable SSA: any outer local updated in either branch merges via explicit `merge_bb.params`.
+priv fn lower_if(
+    mut lo: ProcLowerer,
+    cond: mallow.syntax.ExprId,
+    then_body: Vec<mallow.syntax.StmtId>,
+    else_body: Vec<mallow.syntax.StmtId>
+) {
+    let cond_v = lower_expr(mut lo, cond)
+    let cond_bb = lo.cur_bb
+    let then_bb = new_block(mut lo, "if_then")
+    let has_else = !else_body.is_empty()
+    let else_bb = if has_else { new_block(mut lo, "if_else") } else { cond_bb }
+    emit_edge_args(mut lo, cond_bb, then_bb, .CondTrue(cond_v), [])
+    if has_else { emit_edge_args(mut lo, cond_bb, else_bb, .CondFalse(cond_v), []) }
+    lo.block_terminated[cond_bb.idx.to_u64()] = true
+
+    let before = lo.locals.clone()
+    lo.cur_bb = then_bb
+    lower_stmts(mut lo, then_body)
+    let then_end = lo.cur_bb
+    let then_live = !lo.block_terminated[then_end.idx.to_u64()]
+    let then_locals = std.mem.replace(mut lo.locals, before.clone())
+
+    // Without an else block the false edge jumps directly from the condition
+    // to the merge, carrying the original bindings.
+    lo.cur_bb = else_bb
+    if has_else { lower_stmts(mut lo, else_body) }
+    let else_end = lo.cur_bb
+    let else_live = !has_else || !lo.block_terminated[else_end.idx.to_u64()]
+    let merge = new_block(mut lo, "if_merge")
+    let then_args: Vec<ValId> = []
+    let else_args: Vec<ValId> = []
+    if then_live && else_live {
+        let else_locals = std.mem.replace(mut lo.locals, before.clone())
+        for k in before.keys_view() {
+            let .Some(pv) = before.get_cloned(k) else { continue }
+            let tv = then_locals.get_cloned(k) ?? pv
+            let ev = else_locals.get_cloned(k) ?? pv
+            if tv != ev {
+                let phi = add_block_param(mut lo, merge, k, val_type(lo, pv), lo.vals[pv.idx.to_u64()].is_saved)
+                then_args.push(tv)
+                else_args.push(ev)
+                lo.locals.insert(k.clone(), phi)
+            } else if tv != pv {
+                lo.locals.insert(k.clone(), tv)
+            }
+        }
+    } else if then_live {
+        lo.locals = then_locals
+    } else if !else_live {
+        lo.locals = before
+        lo.block_terminated[merge.idx.to_u64()] = true
+    }
+    if then_live {
+        emit_edge_args(mut lo, then_end, merge, .Uncond, move then_args)
+        lo.block_terminated[then_end.idx.to_u64()] = true
+    }
+    if else_live {
+        let kind: EdgeKind = if has_else { .Uncond } else { .CondFalse(cond_v) }
+        emit_edge_args(mut lo, else_end, merge, kind, move else_args)
+        lo.block_terminated[else_end.idx.to_u64()] = true
+    }
+    lo.cur_bb = merge
+}
+
+priv fn jump(mut lo: ProcLowerer, dest: BlockId, move args: Vec<ValId>) {
+    emit_edge_args(mut lo, lo.cur_bb, dest, .Uncond, move args)
+    lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+}
+
+// Add parameters in lockstep so headers, step blocks and exits agree on the
+// ordering of carried locals. A for-loop index precedes them at head and step.
+priv fn enter_loop(
+    mut lo: ProcLowerer, body: Vec<mallow.syntax.StmtId>, head: BlockId, exit: BlockId,
+    step: Option<BlockId>, index_name: str, move entry: Vec<ValId>
+) -> Vec<str> {
+    let assigned: Vec<str> = []
+    collect_assigned_vars(lo, body, mut assigned)
+    let carried: Vec<str> = []
+    for name in assigned {
+        if step.is_some() && name == index_name { continue }
+        let .Some(v) = lo.locals.get_cloned(name) else { continue }
+        carried.push(name.clone())
+        entry.push(v)
+        let ty = val_type(lo, v)
+        let saved = lo.vals[v.idx.to_u64()].is_saved
+        let _ = add_block_param(mut lo, head, name, ty, saved)
+        if step is .Some(bb) { let _ = add_block_param(mut lo, bb, name, ty, saved) }
+        let _ = add_block_param(mut lo, exit, name, ty, saved)
+    }
+    jump(mut lo, head, move entry)
+    bind_loop_params(mut lo, head)
+    carried
+}
+
+priv fn bind_loop_params(mut lo: ProcLowerer, bb: BlockId) {
+    lo.cur_bb = bb
+    for v in lo.block_params[bb.idx.to_u64()] {
+        lo.locals.insert(lo.vals[v.idx.to_u64()].name.clone(), v)
+    }
+}
+
+// break/continue can leave several blocks before lower_stmts unwinds
+// them. The first shadow since loop entry saved the carried value.
+priv fn loop_args(lo: ProcLowerer, names: Vec<str>, scope: u64) -> Vec<ValId> {
+    let args: Vec<ValId> = []
+    for name in names {
+        let v = lo.locals.get_cloned(name)
+        for i in scope..lo.shadows.len() {
+            if lo.shadows[i].name == name {
+                v = lo.shadows[i].local
+                break
+            }
+        }
+        if v is .Some(id) { args.push(id) }
+    }
+    args
+}
+
+priv fn lower_loop_body(mut lo: ProcLowerer, body: Vec<mallow.syntax.StmtId>, move target: LoopTarget) {
+    target.scope = lo.shadows.len()
+    lo.loop_stack.push(move target)
+    lower_stmts(mut lo, body)
+    if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+        let top = lo.loop_stack[lo.loop_stack.len() - 1]
+        let args = gather_local_args(lo, top.continue_vars)
+        jump(mut lo, top.continue_bb, move args)
+    }
+    lo.loop_stack.truncate(lo.loop_stack.len() - 1)
+}
+
+priv fn lower_loop(mut lo: ProcLowerer, body: Vec<mallow.syntax.StmtId>, cond: Option<mallow.syntax.ExprId>) {
+    let head = new_block(mut lo, if cond.is_some() { "while_head" } else { "loop_head" })
+    let body_bb = if cond.is_some() { new_block(mut lo, "while_body") } else { head }
+    let exit = new_block(mut lo, if cond.is_some() { "while_exit" } else { "loop_exit" })
+    let carried = enter_loop(mut lo, body, head, exit, .None, "", [])
+    if cond is .Some(eid) {
+        let v = lower_expr(mut lo, eid)
+        emit_edge_args(mut lo, lo.cur_bb, body_bb, .CondTrue(v), [])
+        let args = gather_local_args(lo, carried)
+        emit_edge_args(mut lo, lo.cur_bb, exit, .CondFalse(v), move args)
+        lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+        lo.cur_bb = body_bb
+    }
+    lower_loop_body(mut lo, body, LoopTarget {
+        continue_bb: head, break_bb: exit, continue_vars: carried.clone(), break_vars: carried
+    })
+    bind_loop_params(mut lo, exit)
+}
+
+priv fn lower_for(
+    mut lo: ProcLowerer,
+    var: str,
+    start: mallow.syntax.ExprId,
+    end: mallow.syntax.ExprId,
+    inclusive: bool,
+    body: Vec<mallow.syntax.StmtId>
+) {
+    let start_v = lower_expr(mut lo, start)
+    let end_v = lower_expr(mut lo, end)
+    let iv_ty = val_type(lo, end_v)
+    let tag = expr_tag(lo, end)
+    check_distinct(tag, expr_tag(lo, start), lo.cur_span, mut lo.diags)
+    if iv_ty is .Enum { .. } || val_type(lo, start_v) is .Enum { .. } {
+        lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "for bounds must be integers"))
+    }
+    let scope = lo.shadows.len()
+    declare_binding(mut lo, var)
+
+    let head_bb = new_block(mut lo, "for_head")
+    let body_bb = new_block(mut lo, "for_body")
+    let step_bb = new_block(mut lo, "for_step")
+    let exit_bb = new_block(mut lo, "for_exit")
+
+    let head_idx_phi = add_block_param(mut lo, head_bb, var, iv_ty, false)
+    let step_idx_phi = add_block_param(mut lo, step_bb, var, iv_ty, false)
+    tag_value(mut lo, head_idx_phi, tag)
+    tag_value(mut lo, step_idx_phi, tag)
+    let outer_carried = enter_loop(mut lo, body, head_bb, exit_bb, .Some(step_bb), var, [start_v])
+    let cmp_op: mallow.syntax.BinOp = if inclusive { .Le } else { .Lt }
+    let cond_v = alloc_val(mut lo, "for_cond", .Prim(.Bool), false)
+    emit_op(mut lo, .BinOp { dst: cond_v, op: cmp_op, lhs: head_idx_phi, rhs: end_v })
+    emit_edge_args(mut lo, head_bb, body_bb, .CondTrue(cond_v), [])
+    let exit_args = gather_local_args(lo, outer_carried)
+    emit_edge_args(mut lo, head_bb, exit_bb, .CondFalse(cond_v), move exit_args)
+    lo.block_terminated[head_bb.idx.to_u64()] = true
+
+    let cont_vars: Vec<str> = [var.clone()]
+    for nm in outer_carried {
+        cont_vars.push(nm.clone())
+    }
+    lo.cur_bb = body_bb
+    lower_loop_body(mut lo, body, LoopTarget {
+        continue_bb: step_bb, break_bb: exit_bb, continue_vars: cont_vars, break_vars: outer_carried
+    })
+
+    // Compute the increment at ALU width. The backedge converts to the induction type.
+    lo.cur_bb = step_bb
+    let one_v = alloc_val(mut lo, "one", iv_ty, false)
+    emit_op(mut lo, .Const { dst: one_v, value: 1, float_text: "", ty: iv_ty.clone() })
+    let next_v = alloc_val(mut lo, "next", iv_ty.canonical_compute_type(lo.target), false)
+    tag_value(mut lo, next_v, tag)
+    emit_op(mut lo, .BinOp { dst: next_v, op: .Add, lhs: step_idx_phi, rhs: one_v })
+    let back_args = lo.block_params[step_bb.idx.to_u64()].clone()
+    back_args[0] = next_v
+    jump(mut lo, head_bb, move back_args)
+    leave_scope(mut lo, scope)
+    bind_loop_params(mut lo, exit_bb)
+}
+
+// Convert at the call site so verification sees the values the callee receives.
+priv fn convert_args(
+    mut lo: ProcLowerer, pi: u64, args: Vec<mallow.syntax.ExprId>,
+    mut vals: Vec<ValId>, sp: mallow.diag.Span
+) {
+    for i in 0..std.num.min(args.len(), lo.index.procs[pi].params.len()) {
+        let p = lo.index.procs[pi].params[i]
+        check_distinct(p.distinct_name, expr_tag(lo, args[i]), sp, mut lo.diags)
+        let ty = p.ty.clone()
+        vals[i] = convert(mut lo, vals[i], ty)
+    }
+}
+
+priv fn lower_jsx(
+    mut lo: ProcLowerer,
+    tag: str,
+    attrs: Vec<mallow.syntax.JsxAttr>,
+    children: Vec<mallow.syntax.StmtId>,
+    sp: mallow.diag.Span
+) {
+    if tag == "Unsafe" {
+        lo.has_unsafe_block = true
+        let prev = lo.in_unsafe
+        lo.in_unsafe = true
+        lower_stmts(mut lo, children)
+        lo.in_unsafe = prev
+        return
+    }
+    if tag == "GpuWait" {
+        emit_op(mut lo, .GpuWait)
+        return
+    }
+    if tag == "GpuDispatch" {
+        let kernel: str = ""
+        let grid_v: Option<ValId> = .None
+        let arg_ids: Vec<mallow.syntax.ExprId> = []
+        let arg_vals: Vec<ValId> = []
+        for a in attrs {
+            if a.name == "kernel" {
+                let ke = lo.module.exprs[a.value.idx.to_u64()]
+                if ke.kind is .Ident(kn) {
+                    kernel = kn.clone()
+                }
+            } else if a.name == "grid" {
+                grid_v = .Some(lower_expr(mut lo, a.value))
+            } else if a.name == "args" {
+                let ae = lo.module.exprs[a.value.idx.to_u64()].clone()
+                if ae.kind is .Tuple(items) {
+                    for it in items {
+                        arg_ids.push(it)
+                        arg_vals.push(lower_expr(mut lo, it))
+                    }
+                } else {
+                    arg_ids.push(a.value)
+                    arg_vals.push(lower_expr(mut lo, a.value))
+                }
+            }
+        }
+        let gv = if grid_v is .Some(v) {
+            v
+        } else {
+            let z = alloc_val(mut lo, "grid", .Prim(.U64), false)
+            emit_op(mut lo, .Const { dst: z, value: 1, float_text: "", ty: .Prim(.U64) })
+            z
+        }
+        if lo.index.proc_by_name.get_cloned(kernel) is .Some(pi) {
+            convert_args(mut lo, pi, arg_ids, mut arg_vals, sp)
+        }
+        emit_op(mut lo, .GpuSubmit { kernel, grid: gv, args: arg_vals })
+        return
+    }
+    if tag == "IoSubmit" {
+        let arg_vals: Vec<ValId> = []
+        for a in attrs {
+            arg_vals.push(lower_expr(mut lo, a.value))
+        }
+        emit_op(mut lo, .IoSubmit { args: arg_vals })
+        return
+    }
+    if tag == "IoReclaim" || tag == "IoWait" {
+        let arg_vals: Vec<ValId> = []
+        for a in attrs {
+            if tag == "IoReclaim" || a.name == "buf" {
+                arg_vals.push(lower_expr(mut lo, a.value))
+            }
+        }
+        if tag == "IoWait" && arg_vals.is_empty() {
+            lo.diags.push(mallow.diag.Diag.at("E0202", sp, "IoWait requires a buf attribute"))
+            return
+        }
+        emit_op(mut lo, .IoReclaim { args: arg_vals })
+        return
+    }
+    if tag == "GpuBatch" {
+        lower_stmts(mut lo, children)
+        return
+    }
+    let _ = sp
+    for a in attrs {
+        let _ = lower_expr(mut lo, a.value)
+    }
+    lower_stmts(mut lo, children)
+}
+
+// =========================================================================
+// Assignment & Expression Lowering
+// =========================================================================
+
+// Integer literals (including untyped constant names) take their context
+// when representable. Typed operands of the same sign widen before the ALU
+// operation, so a narrow dividend never truncates a wider divisor.
+priv fn fits_context(lo: ProcLowerer, id: mallow.syntax.ExprId, ty: IrType) -> bool {
+    let n = if integer_literal(lo.module, id) is .Some((v, false)) {
+        v
+    } else if lo.module.exprs[id.idx.to_u64()].kind is .Ident(name)
+        && !lo.locals.contains(name) && !lo.slot_by_name.contains(name)
+        && !lo.index.const_types.contains(name) && lo.index.consts.get_cloned(name) is .Some(c) && c >= 0 {
+        c.to_u64()
+    } else { return false }
+    let mask = scalar_mask(ty.storage_bits().to_u64())
+    n <= (if is_signed_scalar(ty) { mask >> 1 } else { mask })
+}
+
+priv fn arithmetic_operands(
+    mut lo: ProcLowerer, lhs: mallow.syntax.ExprId, rhs: mallow.syntax.ExprId,
+    left: ValId, right: ValId, sp: mallow.diag.Span
+) -> (ValId, ValId) {
+    let lt = val_type(lo, left)
+    let rt = val_type(lo, right)
+    if lt is .Enum { .. } || rt is .Enum { .. } {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cast enum values to integers before arithmetic"))
+        return (left, right)
+    }
+    if !integer_scalar(lt) || !integer_scalar(rt) || scalar_prim(lt) == scalar_prim(rt) {
+        return (left, right)
+    }
+    let ty = if fits_context(lo, rhs, lt) {
+        lt.clone()
+    } else if fits_context(lo, lhs, rt) {
+        rt.clone()
+    } else if is_signed_scalar(lt) != is_signed_scalar(rt) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "mixed signed and unsigned operands ${lt.display()} and ${rt.display()} require an explicit cast"))
+        return (left, right)
+    } else if lt.storage_bits() >= rt.storage_bits() { lt.clone() } else { rt.clone() }
+    let common = IrType.Prim(scalar_prim(ty) ?? .U64)
+    let l = convert(mut lo, left, common)
+    let r = convert(mut lo, right, common)
+    (l, r)
+}
+
+// Save the SSA operands of the destination load for the matching store.
+// Nested expressions and subsequent assignments get their own address.
+@derive(Copy)
+priv struct AssignmentAddress {
+    index: Option<ValId> = .None
+    owner: Option<ValId> = .None
+    container: Option<ValId> = .None
+    base: Option<ValId> = .None
+}
+
+priv fn address_operand(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut saved: Option<ValId>) -> ValId {
+    if saved is .Some(v) { return v }
+    let v = lower_expr(mut lo, eid)
+    saved = .Some(v)
+    v
+}
+
+pub fn f32_binary(lt: IrType, rt: IrType, op: mallow.syntax.BinOp) -> bool {
+    lt is .Prim(.F32) && rt is .Prim(.F32) && op is .Add | .Sub | .Mul
+}
+
+priv fn lower_assign(
+    mut lo: ProcLowerer,
+    target: mallow.syntax.ExprId,
+    op: mallow.syntax.AssignOp,
+    value: mallow.syntax.ExprId,
+    sp: mallow.diag.Span
+) {
+    let rhs_v = lower_expr(mut lo, value)
+    let tag = expr_tag(lo, value)
+    let address = AssignmentAddress {}
+    let final_v = if op.to_binop() is .Some(bop) {
+        let cur_v = lower_expr_at(mut lo, target, mut address)
+        if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu) {
+            if (val_type(lo, cur_v).is_float() || val_type(lo, rhs_v).is_float())
+                && !f32_binary(val_type(lo, cur_v), val_type(lo, rhs_v), bop) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point arithmetic is not supported in x86_64 safe proc"))
+            }
+        }
+        // Compound addition/subtraction already has a destination type. At
+        // equal widths use its representation for both operands explicitly.
+        let lhs_ty = val_type(lo, cur_v)
+        let rhs_ty = val_type(lo, rhs_v)
+        let (left, right) = if (bop is .Add | .Sub) && is_integer_primitive(lhs_ty)
+            && is_integer_primitive(rhs_ty) && lhs_ty.storage_bits() == rhs_ty.storage_bits() {
+            (cur_v, convert(mut lo, rhs_v, lhs_ty))
+        } else if bop is .Add | .Sub | .Mul | .Div | .Rem {
+            arithmetic_operands(mut lo, target, value, cur_v, rhs_v, sp)
+        } else { (cur_v, rhs_v) }
+        let res_ty = val_type(lo, left).canonical_compute_type(lo.target)
+        let res = alloc_val(mut lo, "tmp", res_ty, false)
+        tag_value(mut lo, res, tag)
+        emit_op(mut lo, .BinOp { dst: res, op: bop, lhs: left, rhs: right })
+        res
+    } else {
+        rhs_v
+    }
+
+    let te = lo.module.exprs[target.idx.to_u64()].clone()
+    match te.kind {
+        .Ident(name) => {
+            if lo.slot_by_name.get_cloned(name) is .Some(sid) {
+                let sty = lo.slots[sid.idx.to_u64()].ty.clone()
+                check_distinct(lo.slot_distinct.get_cloned(sid.idx) ?? "", tag, sp, mut lo.diags)
+                if !lo.in_unsafe && (sty is .Index { pool_layout: sl, .. }) && !sl.is_empty() {
+                    check_pool_tag(val_type(lo, final_v), sl, sp, mut lo.diags)
+                }
+                let stored = convert(mut lo, final_v, sty)
+                emit_op(mut lo, .SlotStore { slot: sid, val: stored })
+            } else {
+                // Immutable SSA: bind `name` to a fresh immutable ValId (NEVER mutate an old ValId!)
+                // Preserve the declared integer width/signedness of an existing local so assigning
+                // e.g. a `u32` layout field or `i64` return into a `u64` local keeps 64-bit unsigned ops!
+                let preserve_saved = false
+                let fty = val_type(lo, final_v)
+                let dst_ty = fty.clone()
+                if lo.locals.get_cloned(name) is .Some(old_v) {
+                    check_distinct(value_tag(lo, old_v), tag, sp, mut lo.diags)
+                    preserve_saved = lo.vals[old_v.idx.to_u64()].is_saved
+                    let oty = val_type(lo, old_v)
+                    if !lo.in_unsafe && (oty is .Index { pool_layout: ol, .. }) && !ol.is_empty() {
+                        check_pool_tag(fty, ol, sp, mut lo.diags)
+                    }
+                    if integer_scalar(oty) { dst_ty = oty.clone() }
+                } else if !lo.in_unsafe {
+                    lo.diags.push(mallow.diag.Diag.at("E0301", sp, "assignment to undefined variable '$name'"))
+                }
+                bind_local(mut lo, name, final_v, dst_ty, preserve_saved, tag)
+            }
+        }
+        .Index { base, index } => {
+            let idx_v = address_operand(mut lo, index, mut address.index)
+            let be = lo.module.exprs[base.idx.to_u64()].clone()
+            // Case 1: `slot_arr[i] = val;` or `shared_arr[i] = val;` or mutable `global_arr[i] = val;`
+            if be.kind is .Ident(bname) {
+                if lo.slot_by_name.get_cloned(bname) is .Some(sid) {
+                    check_distinct(lo.slot_distinct.get_cloned(sid.idx) ?? "", tag, sp, mut lo.diags)
+                    let ty = elem_type_of_slot(lo.index, lo.slots[sid.idx.to_u64()].ty)
+                    let final_v = convert(mut lo, final_v, ty)
+                    emit_op(mut lo, .SlotArrStore { slot: sid, index: idx_v, val: final_v })
+                    return
+                }
+                if lo.index.global_by_name.get_cloned(bname) is .Some(gi) {
+                    if lo.proc_kind is .Gpu {
+                        lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global/rodata '$bname' is not supported inside `gpu proc`"))
+                        return
+                    }
+                    let g = lo.index.globals[gi]
+                    check_distinct(g.distinct_name, tag, sp, mut lo.diags)
+                    let final_v = convert(mut lo, final_v, g.elem_ty)
+                    emit_op(mut lo, .StoreGlobal { gid: g.id, name: g.name.clone(), index: idx_v, elem_size: g.elem_size, val: final_v })
+                    return
+                }
+                if lo.locals.get_cloned(bname) is .Some(lvid) {
+                    if lo.val_global.get_cloned(lvid.idx) is .Some(gid) {
+                        if lo.proc_kind is .Gpu {
+                            lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global/rodata '$bname' is not supported inside `gpu proc`"))
+                            return
+                        }
+                        let g = lo.index.globals[gid.to_u64()]
+                        check_distinct(g.distinct_name, tag, sp, mut lo.diags)
+                        let final_v = convert(mut lo, final_v, g.elem_ty)
+                        emit_op(mut lo, .StoreGlobal { gid: g.id, name: g.name.clone(), index: idx_v, elem_size: g.elem_size, val: final_v })
+                        return
+                    }
+                }
+            }
+            // Case 2: `p.arr[i] = val;` (embedded array inside layout)
+            if be.kind is .Field { base: owner_eid, field } {
+                let owner_v = address_operand(mut lo, owner_eid, mut address.owner)
+                let owner_ty = val_type(lo, owner_v)
+                if layout_name_of_type(owner_ty) is .Some(lname) {
+                    if lo.proc_kind is .Gpu {
+                        lo.diags.push(mallow.diag.Diag.at("E0366", sp, "layout array store '$lname.$field' is not supported inside `gpu proc`"))
+                        return
+                    }
+                    let info = lookup_layout_field(lo.index, lname, field)
+                    if info is .Some(ff) {
+                        if !(ff.ty is .Array { .. }) && !lo.in_unsafe {
+                            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "field '${lname}.${field}' is not an array"))
+                            return
+                        }
+                        let esz = elem_size_of_array(ff.ty)
+                        check_distinct(ff.distinct_name, tag, sp, mut lo.diags)
+                        let ty = elem_type_of_slot(lo.index, ff.ty)
+                        let final_v = convert(mut lo, final_v, ty)
+                        emit_op(mut lo, .StoreLayoutArr {
+                            base: owner_v
+                            layout_name: lname
+                            field
+                            index: idx_v
+                            base_offset: ff.offset
+                            elem_size: esz
+                            val: final_v
+                        })
+                        return
+                    } else if !lo.in_unsafe {
+                        lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$lname'"))
+                        return
+                    }
+                }
+            }
+            // Case 3: `slice[i] = val;` or `buffer[i] = val;`
+            let base_v = address_operand(mut lo, base, mut address.base)
+            let esz = elem_size_of_indexed(val_type(lo, base_v))
+            check_distinct(expr_tag(lo, base), tag, sp, mut lo.diags)
+            let ty = elem_type_of_indexed(lo.index, val_type(lo, base_v))
+            let final_v = convert(mut lo, final_v, ty)
+            emit_op(mut lo, .StoreSlice { base: base_v, index: idx_v, val: final_v, elem_size: esz })
+        }
+        .Field { base, field } => {
+            let be = lo.module.exprs[base.idx.to_u64()].clone()
+            // Case 1: `pool[idx].field = val;` OR `p.sub[i].field = val;`
+            if be.kind is .Index { base: container_eid, index: idx_eid } {
+                let idx_v = address_operand(mut lo, idx_eid, mut address.index)
+                let ce = lo.module.exprs[container_eid.idx.to_u64()].clone()
+
+                // Subcase 1a: `p.sub[i].field = val;`
+                if ce.kind is .Field { base: owner_eid, field: arr_field } {
+                    let owner_v = address_operand(mut lo, owner_eid, mut address.owner)
+                    if layout_name_of_type(val_type(lo, owner_v)) is .Some(lname) {
+                        if lo.proc_kind is .Gpu {
+                            lo.diags.push(mallow.diag.Diag.at("E0366", sp, "layout array field store is not supported inside `gpu proc`"))
+                            return
+                        }
+                        if lookup_layout_field(lo.index, lname, arr_field) is .Some(aff) {
+                            let sub_name = elem_label_of_array(aff.ty)
+                            let stride = elem_size_of_array(aff.ty)
+                            if lookup_layout_field(lo.index, sub_name, field) is .Some(iff) {
+                                if !lo.in_unsafe && (iff.ty is .Array { .. } | .Layout(_)) {
+                                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot assign aggregate/array field '${sub_name}.${field}' as scalar"))
+                                    return
+                                }
+                                if !lo.in_unsafe && (iff.ty is .Index { pool_layout: fl, .. }) && !fl.is_empty() {
+                                    check_pool_tag(val_type(lo, final_v), fl, sp, mut lo.diags)
+                                }
+                                check_distinct(iff.distinct_name, tag, sp, mut lo.diags)
+                                let final_v = convert(mut lo, final_v, iff.ty)
+                                emit_op(mut lo, .StoreLayoutArr {
+                                    base: owner_v
+                                    layout_name: lname
+                                    field: "${arr_field}.${field}"
+                                    index: idx_v
+                                    base_offset: aff.offset + iff.offset
+                                    elem_size: stride
+                                    val: final_v
+                                })
+                                return
+                            } else if !lo.in_unsafe {
+                                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$sub_name'"))
+                                return
+                            }
+                        } else if !lo.in_unsafe {
+                            lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$arr_field' on layout '$lname'"))
+                            return
+                        }
+                    }
+                }
+
+                // Subcase 1b: Static global `[Layout; N]` pool `dom_nodes[idx].field = val;` or `nodes[idx].field = val;`
+                if ce.kind is .Ident(cname) {
+                    let opt_gid: Option<u32> = if lo.index.global_by_name.get_cloned(cname) is .Some(gi) {
+                        .Some(lo.index.globals[gi].id)
+                    } else if lo.locals.get_cloned(cname) is .Some(lvid) {
+                        lo.val_global.get_cloned(lvid.idx)
+                    } else {
+                        .None
+                    }
+                    if opt_gid is .Some(gid) {
+                        if lo.proc_kind is .Gpu {
+                            lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global pool '$cname' is not supported inside `gpu proc`"))
+                            return
+                        }
+                        let g = lo.index.globals[gid.to_u64()]
+                        if !g.elem_layout.is_empty() {
+                            let ity = val_type(lo, idx_v)
+                            check_pool_tag(ity, g.elem_layout, sp, mut lo.diags)
+                            if lookup_layout_field(lo.index, g.elem_layout, field) is .Some(ff) {
+                                if !lo.in_unsafe && (ff.ty is .Array { .. } | .Layout(_)) {
+                                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot assign aggregate/array field '${g.elem_layout}.${field}' as scalar"))
+                                    return
+                                }
+                                if !lo.in_unsafe && (ff.ty is .Index { pool_layout: fl, .. }) && !fl.is_empty() {
+                                    check_pool_tag(val_type(lo, final_v), fl, sp, mut lo.diags)
+                                }
+                                check_distinct(ff.distinct_name, tag, sp, mut lo.diags)
+                                let final_v = convert(mut lo, final_v, ff.ty)
+                                emit_op(mut lo, .StoreGlobalField {
+                                    gid: g.id
+                                    name: g.name.clone()
+                                    index: idx_v
+                                    layout_name: g.elem_layout.clone()
+                                    field
+                                    stride: g.elem_size
+                                    field_offset: ff.offset
+                                    field_size: ff.size
+                                    val: final_v
+                                })
+                                return
+                            } else if !lo.in_unsafe {
+                                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '${g.elem_layout}'"))
+                                return
+                            }
+                        }
+                    }
+                }
+
+                // Subcase 1c: `pool[idx].field = val;`
+                let container_v = address_operand(mut lo, container_eid, mut address.container)
+                let cty = val_type(lo, container_v)
+                if cty is .Pool { layout_name, .. } {
+                    if lo.proc_kind is .Gpu {
+                        lo.diags.push(mallow.diag.Diag.at("E0366", sp, "`pool<$layout_name>` store is not supported inside `gpu proc`"))
+                        return
+                    }
+                    let ity = val_type(lo, idx_v)
+                    check_pool_tag(ity, layout_name, sp, mut lo.diags)
+                    if lookup_layout_field(lo.index, layout_name, field) is .Some(ff) {
+                        if !lo.in_unsafe && (ff.ty is .Array { .. } | .Layout(_)) {
+                            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot assign aggregate/array field '${layout_name}.${field}' as scalar"))
+                            return
+                        }
+                        if !lo.in_unsafe && (ff.ty is .Index { pool_layout: fl, .. }) && !fl.is_empty() {
+                            check_pool_tag(val_type(lo, final_v), fl, sp, mut lo.diags)
+                        }
+                        check_distinct(ff.distinct_name, tag, sp, mut lo.diags)
+                        let final_v = convert(mut lo, final_v, ff.ty)
+                        emit_op(mut lo, .StorePoolField {
+                            pool: container_v
+                            index: idx_v
+                            layout_name
+                            field
+                            offset: ff.offset
+                            val: final_v
+                        })
+                        return
+                    } else if !lo.in_unsafe {
+                        lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$layout_name'"))
+                        return
+                    }
+                }
+            }
+
+            // Case 2: `p.field = val;`
+            let base_v = address_operand(mut lo, base, mut address.base)
+            let bty = val_type(lo, base_v)
+            if lo.proc_kind is .Gpu {
+                lo.diags.push(mallow.diag.Diag.at("E0366", sp, "layout field store '.$field' is not supported inside `gpu proc`"))
+                return
+            }
+            let lname = layout_name_of_type(bty) ?? ""
+            if lname.is_empty() {
+                if !lo.in_unsafe {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot assign field '.$field' on non-layout type '${bty.display()}'"))
+                }
+                return
+            }
+            if lookup_layout_field(lo.index, lname, field) is .Some(ff) {
+                if !lo.in_unsafe && (ff.ty is .Array { .. } | .Layout(_)) {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot assign aggregate/array field '${lname}.${field}' as scalar; index with `[i]`"))
+                    return
+                }
+                if !lo.in_unsafe && (ff.ty is .Index { pool_layout: fl, .. }) && !fl.is_empty() {
+                    check_pool_tag(val_type(lo, final_v), fl, sp, mut lo.diags)
+                }
+                check_distinct(ff.distinct_name, tag, sp, mut lo.diags)
+                let final_v = convert(mut lo, final_v, ff.ty)
+                emit_op(mut lo, .StoreLayoutField {
+                    base: base_v
+                    layout_name: lname
+                    field
+                    offset: ff.offset
+                    val: final_v
+                })
+            } else if !lo.in_unsafe {
+                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$lname'"))
+            }
+        }
+        .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_)
+        | .GlobalRef(_) | .Binary { .. } | .Unary { .. } | .Call { .. } | .NamedCall { .. }
+        | .PoolTagCast { .. } | .Tuple(_) | .ArrayLit(_) | .Paren(_) => {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid assignment target"))
+        }
+    }
+}
+
+priv fn lower_expr(mut lo: ProcLowerer, eid: mallow.syntax.ExprId) -> ValId {
+    let address = AssignmentAddress {}
+    lower_expr_at(mut lo, eid, mut address)
+}
+
+priv fn lower_expr_at(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut address: AssignmentAddress) -> ValId {
+    let v = lower_expr_value(mut lo, eid, mut address)
+    if !lo.index.distinct_types.is_empty() {
+        let tag = match lo.module.exprs[eid.idx.to_u64()].kind {
+            .Call { callee, .. } if callee == ".raw" => ""
+            .Call { callee, .. } if lo.index.distinct_types.contains(callee) => callee.clone()
+            .Paren(inner) => expr_tag(lo, inner)
+            .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_)
+            | .Ident(_) | .GlobalRef(_) | .Binary { .. } | .Unary { .. } | .Field { .. } | .Index { .. }
+            | .Call { .. } | .NamedCall { .. } | .PoolTagCast { .. } | .Tuple(_) | .ArrayLit(_) => value_tag(lo, v)
+        }
+        if !tag.is_empty() { lo.nominal.expressions.insert(eid.idx, tag) }
+    }
+    v
+}
+
+priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut address: AssignmentAddress) -> ValId {
+    let e = lo.module.exprs[eid.idx.to_u64()].clone()
+    let sp = e.span
+    lo.cur_span = sp
+    match e.kind {
+        .IntLit { value, .. } => {
+            let dst = alloc_val(mut lo, "c", .Prim(.U64), false)
+            emit_op(mut lo, .Const { dst, value: value.to_i64(), float_text: "", ty: .Prim(.U64) })
+            dst
+        }
+        .FloatLit(text) => {
+            let dst = alloc_val(mut lo, "fc", .Prim(.F32), false)
+            emit_op(mut lo, .Const { dst, value: 0, float_text: text, ty: .Prim(.F32) })
+            dst
+        }
+        .BoolLit(b) => {
+            let dst = alloc_val(mut lo, "bc", .Prim(.Bool), false)
+            emit_op(mut lo, .Const { dst, value: if b { 1 } else { 0 }, float_text: "", ty: .Prim(.Bool) })
+            dst
+        }
+        .CharLit(c) => {
+            let dst = alloc_val(mut lo, "cc", .Prim(.U8), false)
+            emit_op(mut lo, .Const { dst, value: c.to_i64(), float_text: "", ty: .Prim(.U8) })
+            dst
+        }
+        .StrLit(s) => {
+            let dst = alloc_val(mut lo, s, .Prim(.U64), false)
+            emit_op(mut lo, .Const { dst, value: 0, float_text: "", ty: .Prim(.U64) })
+            dst
+        }
+        .Ident(name) => {
+            if lo.locals.get_cloned(name) is .Some(vid) {
+                return vid
+            }
+            if lo.slot_by_name.get_cloned(name) is .Some(sid) {
+                let sty = lo.slots[sid.idx.to_u64()].ty.clone()
+                let dst = alloc_val(mut lo, name, sty, false)
+                let tag = lo.slot_distinct.get_cloned(sid.idx) ?? ""
+                tag_value(mut lo, dst, tag)
+                emit_op(mut lo, .SlotLoad { dst, slot: sid })
+                return dst
+            }
+            if lo.index.consts.get_cloned(name) is .Some(cv) {
+                let cty: IrType = if lo.index.const_types.get_cloned(name) is .Some(pt) {
+                    .Prim(pt)
+                } else if cv < 0 && !lo.index.unsigned_consts.contains(name) {
+                    .Prim(.I64)
+                } else { .Prim(.U64) }
+                let dst = alloc_val(mut lo, name, cty, false)
+                if lo.env.distinct_consts.get_cloned(name) is .Some(i) {
+                    let tag = lo.module.distinct_types[i].name.clone()
+                    tag_value(mut lo, dst, tag)
+                }
+                emit_op(mut lo, .Const { dst, value: cv, float_text: "", ty: cty })
+                return dst
+            }
+            if lo.env.float_consts.get_cloned(name) is .Some(ftxt) {
+                let dst = alloc_val(mut lo, name, .Prim(.F32), false)
+                emit_op(mut lo, .Const { dst, value: 0, float_text: ftxt, ty: .Prim(.F32) })
+                return dst
+            }
+            if lo.index.global_by_name.get_cloned(name) is .Some(gi) {
+                if lo.proc_kind is .Gpu {
+                    lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global/rodata '$name' is not supported inside `gpu proc`"))
+                    return alloc_val(mut lo, name, .Prim(.U64), false)
+                }
+                let g = lo.index.globals[gi]
+                let gty: IrType = if g.count == 1 && !g.elem_layout.is_empty() {
+                    .Ptr { target_name: g.elem_layout.clone(), is_mut: g.is_mut, is_bare: false }
+                } else {
+                    .Array {
+                        elem_label: g.elem_ty.display()
+                        elem_size: g.elem_size
+                        elem_align: g.align
+                        elem_is_ptr: false
+                        count: g.count
+                    }
+                }
+                let dst = alloc_val(mut lo, name, gty, false)
+                lo.val_global.insert(dst.idx, g.id)
+                emit_op(mut lo, .GlobalAddr { dst, gid: g.id, name })
+                return dst
+            }
+            if !lo.in_unsafe {
+                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "undefined identifier '$name'"))
+            }
+            let dst = alloc_val(mut lo, name, .Prim(.U64), false)
+            dst
+        }
+        .GlobalRef(gname) => {
+            if lo.proc_kind is .Gpu {
+                lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global/rodata '@$gname' is not supported inside `gpu proc`"))
+                return alloc_val(mut lo, gname, .Prim(.U64), false)
+            }
+            if lo.index.global_by_name.get_cloned(gname) is .Some(gi) {
+                let g = lo.index.globals[gi]
+                let dst = alloc_val(mut lo, gname, g.elem_ty.clone(), false)
+                lo.val_global.insert(dst.idx, g.id)
+                emit_op(mut lo, .GlobalAddr { dst, gid: g.id, name: gname })
+                return dst
+            }
+            if !lo.in_unsafe {
+                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "undefined global '$gname'"))
+            }
+            alloc_val(mut lo, gname, .Prim(.U64), false)
+        }
+        .Paren(inner) => lower_expr(mut lo, inner)
+        .Unary { op, operand } => {
+            if op is .AddrOf {
+                let oe = lo.module.exprs[operand.idx.to_u64()].clone()
+                if oe.kind is .Ident(gname) {
+                    if lo.index.global_by_name.get_cloned(gname) is .Some(gi) {
+                        let g = lo.index.globals[gi]
+                        let gty: IrType = if g.count == 1 && !g.elem_layout.is_empty() {
+                            .Ptr { target_name: g.elem_layout.clone(), is_mut: g.is_mut, is_bare: false }
+                        } else {
+                            .Array {
+                                elem_label: g.elem_ty.display()
+                                elem_size: g.elem_size
+                                elem_align: g.align
+                                elem_is_ptr: false
+                                count: g.count
+                            }
+                        }
+                        let dst = alloc_val(mut lo, gname, gty, false)
+                        lo.val_global.insert(dst.idx, g.id)
+                        emit_op(mut lo, .GlobalAddr { dst, gid: g.id, name: gname })
+                        return dst
+                    }
+                }
+            }
+            let is_int_lit = integer_literal(lo.module, operand).is_some()
+            let ov = lower_expr(mut lo, operand)
+            let oty = val_type(lo, ov)
+            if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu) && oty.is_float() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point unary op is not supported in x86_64 safe proc"))
+            }
+            let dst_ty = if op is .Not {
+                IrType.Prim(.Bool)
+            } else if (op is .Neg) && is_int_lit {
+                IrType.Prim(.I64)
+            } else {
+                oty.canonical_compute_type(lo.target)
+            }
+            let dst = alloc_val(mut lo, "u", dst_ty, false)
+            if !(op is .Not) {
+                let tag = expr_tag(lo, operand)
+                tag_value(mut lo, dst, tag)
+            }
+            emit_op(mut lo, .UnOp { dst, op, operand: ov })
+            dst
+        }
+        .Binary { op, lhs, rhs } => {
+            let is_cmp = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+            let lv: ValId = ValId { idx: 0 }
+            let rv: ValId = ValId { idx: 0 }
+            if is_cmp {
+                // If comparing `(u32_expr + small_const)` directly against a 64-bit unsigned value (e.g. `base + 4 <= buf.len`),
+                // compute the addition at 64-bit `u64` so the bounds check is wrap-free on ALL targets!
+                let le_node = lo.module.exprs[lhs.idx.to_u64()].clone()
+                let re_node = lo.module.exprs[rhs.idx.to_u64()].clone()
+                if (le_node.kind is .Binary { op: .Add, lhs: al, rhs: ar }) && !(re_node.kind is .IntLit { .. }) {
+                    rv = lower_expr(mut lo, rhs)
+                    let rt_cmp = val_type(lo, rv)
+                    if rt_cmp is .Prim(.U64) && is_nonneg_const_expr(lo, ar) && expr_tag(lo, rhs).is_empty() {
+                        let av = lower_expr(mut lo, al)
+                        let aty = val_type(lo, av)
+                        let kv = lower_expr(mut lo, ar)
+                        check_distinct("", expr_tag(lo, al), sp, mut lo.diags)
+                        check_distinct("", expr_tag(lo, ar), sp, mut lo.diags)
+                        let av = if aty is .Prim(.U32) | .Index { repr: .U32, .. } {
+                            convert(mut lo, av, .Prim(.U64))
+                        } else { av }
+                        let (left, right) = arithmetic_operands(mut lo, al, ar, av, kv, sp)
+                        let sum_ty = val_type(lo, left).canonical_compute_type(lo.target)
+                        lv = alloc_val(mut lo, "b", sum_ty, false)
+                        emit_op(mut lo, .BinOp { dst: lv, op: .Add, lhs: left, rhs: right })
+                    } else {
+                        lv = lower_expr(mut lo, lhs)
+                    }
+                } else {
+                    lv = lower_expr(mut lo, lhs)
+                    rv = lower_expr(mut lo, rhs)
+                }
+            } else {
+                lv = lower_expr(mut lo, lhs)
+                rv = lower_expr(mut lo, rhs)
+            }
+            if op is .Add | .Sub | .Mul | .Div | .Rem {
+                let (left, right) = arithmetic_operands(mut lo, lhs, rhs, lv, rv, sp)
+                lv = left
+                rv = right
+            }
+            let lt = val_type(lo, lv)
+            let rt = val_type(lo, rv)
+            if is_cmp && lt != rt && (lt is .Enum { .. } || rt is .Enum { .. }) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "enum comparison requires the same enum type"))
+            }
+            // Full-word comparisons already have defined signed semantics
+            // in the verifier. Narrow mixed operands need an explicit cast.
+            if is_cmp && is_integer_primitive(lt) && is_integer_primitive(rt)
+                && (lt.storage_bits() < 64 || rt.storage_bits() < 64)
+                && is_signed_scalar(lt) != is_signed_scalar(rt)
+                && integer_literal(lo.module, lhs).is_none() && integer_literal(lo.module, rhs).is_none()
+                && !fits_context(lo, lhs, rt) && !fits_context(lo, rhs, lt) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "mixed signed and unsigned comparison of ${lt.display()} and ${rt.display()} requires an explicit cast"))
+            }
+            let tag = expr_tag(lo, lhs)
+            check_distinct(tag, expr_tag(lo, rhs), sp, mut lo.diags)
+            if !lo.in_unsafe {
+                if (lo.target is .X86_64) && !(lo.proc_kind is .Gpu) && (lt.is_float() || rt.is_float())
+                    && !f32_binary(lt, rt, op) {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point arithmetic/comparison is not supported in x86_64 safe proc"))
+                }
+                let l_handle = lt is .Ptr { .. } | .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. }
+                let r_handle = rt is .Ptr { .. } | .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. }
+                if l_handle || r_handle {
+                    lo.diags.push(mallow.diag.Diag.with_help(
+                        "E0358",
+                        sp,
+                        "pointer/handle arithmetic or binary op on '${lt.display()}' and '${rt.display()}' is forbidden in safe proc",
+                        "index slices/pools with integer indices instead of raw pointer arithmetic"
+                    ))
+                }
+            }
+            let res_ty: IrType = match op {
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or => .Prim(.Bool)
+                .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+                    if lt is .Prim(.F32x4) || rt is .Prim(.F32x4) {
+                        .Prim(.F32x4)
+                    } else if lt is .Prim(.U32x4) || rt is .Prim(.U32x4) {
+                        .Prim(.U32x4)
+                    } else if lt is .Prim(.F32) || rt is .Prim(.F32) {
+                        .Prim(.F32)
+                    } else {
+                        lt.canonical_compute_type(lo.target)
+                    }
+                }
+            }
+            let dst = alloc_val(mut lo, "b", res_ty, false)
+            if !is_cmp && !(op is .And | .Or) { tag_value(mut lo, dst, tag) }
+            emit_op(mut lo, .BinOp { dst, op, lhs: lv, rhs: rv })
+            dst
+        }
+        .PoolTagCast { layout_name, arg } => {
+            let av = lower_expr(mut lo, arg)
+            let repr: mallow.syntax.PrimType = match val_type(lo, av) {
+                .Prim(.U64) => .U64
+                .Index { repr, .. } => repr
+                .Prim(_) | .Enum { .. } | .Layout(_) | .Slice { .. } | .Array { .. }
+                | .Pool { .. } | .Ptr { .. } | .Vram { .. } | .Buffer { .. } => .U32
+            }
+            let av = convert(mut lo, av, .Prim(repr))
+            let dst = alloc_val(mut lo, "tag", .Index { repr, pool_layout: layout_name.clone() }, false)
+            emit_op(mut lo, .PoolTagCast { dst, src: av, layout_name })
+            dst
+        }
+        .Index { base, index } => {
+            let idx_v = address_operand(mut lo, index, mut address.index)
+            let be = lo.module.exprs[base.idx.to_u64()].clone()
+            // Case 1: `slot_arr[i]` or `shared_arr[i]` or `rodata_lut[i]`
+            if be.kind is .Ident(bname) {
+                if lo.slot_by_name.get_cloned(bname) is .Some(sid) {
+                    let elem_ty = elem_type_of_slot(lo.index, lo.slots[sid.idx.to_u64()].ty.clone())
+                    let dst = alloc_val(mut lo, "se", elem_ty, false)
+                    let tag = lo.slot_distinct.get_cloned(sid.idx) ?? ""
+                    tag_value(mut lo, dst, tag)
+                    emit_op(mut lo, .SlotArrLoad { dst, slot: sid, index: idx_v })
+                    return dst
+                }
+                if lo.index.global_by_name.get_cloned(bname) is .Some(gi) {
+                    if lo.proc_kind is .Gpu {
+                        lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global/rodata '$bname' is not supported inside `gpu proc`"))
+                        return alloc_val(mut lo, "ge", .Prim(.U64), false)
+                    }
+                    let g = lo.index.globals[gi]
+                    let is_signed = is_signed_scalar(g.elem_ty)
+                    let dst = alloc_val(mut lo, "ge", g.elem_ty, false)
+                    let tag = g.distinct_name
+                    tag_value(mut lo, dst, tag)
+                    emit_op(mut lo, .LoadGlobal {
+                        dst
+                        gid: g.id
+                        name: g.name.clone()
+                        index: idx_v
+                        elem_size: g.elem_size
+                        signed: is_signed
+                    })
+                    return dst
+                }
+                if lo.locals.get_cloned(bname) is .Some(lvid) {
+                    if lo.val_global.get_cloned(lvid.idx) is .Some(gid) {
+                        if lo.proc_kind is .Gpu {
+                            lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global/rodata '$bname' is not supported inside `gpu proc`"))
+                            return alloc_val(mut lo, "ge", .Prim(.U64), false)
+                        }
+                        let g = lo.index.globals[gid.to_u64()]
+                        let is_signed = is_signed_scalar(g.elem_ty)
+                        let dst = alloc_val(mut lo, "ge", g.elem_ty, false)
+                        let tag = g.distinct_name
+                        tag_value(mut lo, dst, tag)
+                        emit_op(mut lo, .LoadGlobal {
+                            dst
+                            gid: g.id
+                            name: g.name.clone()
+                            index: idx_v
+                            elem_size: g.elem_size
+                            signed: is_signed
+                        })
+                        return dst
+                    }
+                }
+            }
+            // Case 2: `p.arr[i]` (embedded layout array read)
+            if be.kind is .Field { base: owner_eid, field } {
+                let owner_v = address_operand(mut lo, owner_eid, mut address.owner)
+                if layout_name_of_type(val_type(lo, owner_v)) is .Some(lname) {
+                    if lo.proc_kind is .Gpu {
+                        lo.diags.push(mallow.diag.Diag.at("E0366", sp, "layout array load '$lname.$field' is not supported inside `gpu proc`"))
+                        return alloc_val(mut lo, "la", .Prim(.U64), false)
+                    }
+                    if lookup_layout_field(lo.index, lname, field) is .Some(ff) {
+                        if !(ff.ty is .Array { .. }) && !lo.in_unsafe {
+                            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "field '${lname}.${field}' is not an array"))
+                            return alloc_val(mut lo, "la", .Prim(.U64), false)
+                        }
+                        let esz = elem_size_of_array(ff.ty)
+                        let ety = elem_type_of_slot(lo.index, ff.ty)
+                        let dst = alloc_val(mut lo, "la", ety, false)
+                        let tag = ff.distinct_name
+                        tag_value(mut lo, dst, tag)
+                        emit_op(mut lo, .LoadLayoutArr {
+                            dst
+                            base: owner_v
+                            layout_name: lname
+                            field
+                            index: idx_v
+                            base_offset: ff.offset
+                            elem_size: esz
+                        })
+                        return dst
+                    } else if !lo.in_unsafe {
+                        lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$lname'"))
+                        return alloc_val(mut lo, "la", .Prim(.U64), false)
+                    }
+                }
+            }
+            // Case 3: `slice[i]` or `buffer[i]`
+            let base_v = address_operand(mut lo, base, mut address.base)
+            let bty = val_type(lo, base_v)
+            let esz = elem_size_of_indexed(bty)
+            let ety = elem_type_of_indexed(lo.index, bty)
+            let dst = alloc_val(mut lo, "el", ety, false)
+            let tag = expr_tag(lo, base)
+            tag_value(mut lo, dst, tag)
+            emit_op(mut lo, .LoadSlice { dst, base: base_v, index: idx_v, elem_size: esz })
+            dst
+        }
+        .Field { base, field } => {
+            let be = lo.module.exprs[base.idx.to_u64()].clone()
+            // Enum constant: `MatchClass.Exact`
+            if be.kind is .Ident(ename) {
+                let key = "${ename}.${field}"
+                if lo.index.enum_values.get_cloned(key) is .Some(ev) {
+                    let repr: mallow.syntax.PrimType = if lo.index.enum_by_name.get_cloned(ename) is .Some(ei) {
+                        lo.index.enums[ei].repr
+                    } else {
+                        .U32
+                    }
+                    let dst = alloc_val(mut lo, key, .Enum { name: ename.clone(), repr }, false)
+                    emit_op(mut lo, .Const { dst, value: ev, float_text: "", ty: .Prim(repr) })
+                    return dst
+                }
+                // GPU builtin coordinate: `global_id.x`, `local_id.x`, `group_id.x`, `workgroup_size.x`
+                // Strictly inside `gpu proc` and NEVER shadowing a local, parameter, slot, or global!
+                if (lo.proc_kind is .Gpu)
+                    && !lo.locals.contains(ename)
+                    && !lo.slot_by_name.contains(ename)
+                    && !lo.index.global_by_name.contains(ename)
+                    && (ename == "global_id" || ename == "local_id" || ename == "group_id" || ename == "workgroup_size") {
+                    if field != "x" && field != "y" && field != "z" {
+                        lo.diags.push(mallow.diag.Diag.at("E0301", sp, "invalid GPU coordinate axis '${ename}.${field}' (expected .x, .y, or .z)"))
+                    }
+                    let base_v = alloc_val(mut lo, "__gpu_coord_${ename}", .Prim(.U32), false)
+                    let dst = alloc_val(mut lo, "${ename}.${field}", .Prim(.U32), false)
+                    emit_op(mut lo, .LoadLayoutField { dst, base: base_v, layout_name: ename.clone(), field, offset: 0 })
+                    return dst
+                }
+            }
+            // Indexed field read: `pool[idx].field` OR `p.sub[i].field`
+            if be.kind is .Index { base: container_eid, index: idx_eid } {
+                let idx_v = address_operand(mut lo, idx_eid, mut address.index)
+                let ce = lo.module.exprs[container_eid.idx.to_u64()].clone()
+
+                if ce.kind is .Field { base: owner_eid, field: arr_field } {
+                    let owner_v = address_operand(mut lo, owner_eid, mut address.owner)
+                    if layout_name_of_type(val_type(lo, owner_v)) is .Some(lname) {
+                        if lo.proc_kind is .Gpu {
+                            lo.diags.push(mallow.diag.Diag.at("E0366", sp, "layout array field load is not supported inside `gpu proc`"))
+                            return alloc_val(mut lo, field, .Prim(.U64), false)
+                        }
+                        if lookup_layout_field(lo.index, lname, arr_field) is .Some(aff) {
+                            let sub_name = elem_label_of_array(aff.ty)
+                            let stride = elem_size_of_array(aff.ty)
+                            if lookup_layout_field(lo.index, sub_name, field) is .Some(iff) {
+                                if !lo.in_unsafe && (iff.ty is .Array { .. } | .Layout(_)) {
+                                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot load aggregate/array field '${sub_name}.${field}' as scalar"))
+                                    return alloc_val(mut lo, field, .Prim(.U64), false)
+                                }
+                                let dst = alloc_val(mut lo, field, iff.ty, false)
+                                let tag = iff.distinct_name
+                                tag_value(mut lo, dst, tag)
+                                emit_op(mut lo, .LoadLayoutArr {
+                                    dst
+                                    base: owner_v
+                                    layout_name: lname
+                                    field: "${arr_field}.${field}"
+                                    index: idx_v
+                                    base_offset: aff.offset + iff.offset
+                                    elem_size: stride
+                                })
+                                return dst
+                            } else if !lo.in_unsafe {
+                                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$sub_name'"))
+                                return alloc_val(mut lo, field, .Prim(.U64), false)
+                            }
+                        } else if !lo.in_unsafe {
+                            lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$arr_field' on layout '$lname'"))
+                            return alloc_val(mut lo, field, .Prim(.U64), false)
+                        }
+                    }
+                }
+
+                // Static global `[Layout; N]` pool read: `dom_nodes[idx].field` or `nodes[idx].field`
+                if ce.kind is .Ident(cname) {
+                    let opt_gid: Option<u32> = if lo.index.global_by_name.get_cloned(cname) is .Some(gi) {
+                        .Some(lo.index.globals[gi].id)
+                    } else if lo.locals.get_cloned(cname) is .Some(lvid) {
+                        lo.val_global.get_cloned(lvid.idx)
+                    } else {
+                        .None
+                    }
+                    if opt_gid is .Some(gid) {
+                        if lo.proc_kind is .Gpu {
+                            lo.diags.push(mallow.diag.Diag.at("E0366", sp, "CPU global pool '$cname' is not supported inside `gpu proc`"))
+                            return alloc_val(mut lo, field, .Prim(.U64), false)
+                        }
+                        let g = lo.index.globals[gid.to_u64()]
+                        if !g.elem_layout.is_empty() {
+                            let ity = val_type(lo, idx_v)
+                            check_pool_tag(ity, g.elem_layout, sp, mut lo.diags)
+                            if lookup_layout_field(lo.index, g.elem_layout, field) is .Some(ff) {
+                                if !lo.in_unsafe && (ff.ty is .Array { .. } | .Layout(_)) {
+                                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot load aggregate/array field '${g.elem_layout}.${field}' as scalar"))
+                                    return alloc_val(mut lo, field, .Prim(.U64), false)
+                                }
+                                let is_signed = is_signed_scalar(ff.ty)
+                                let dst = alloc_val(mut lo, field, ff.ty, false)
+                                let tag = ff.distinct_name
+                                tag_value(mut lo, dst, tag)
+                                emit_op(mut lo, .LoadGlobalField {
+                                    dst
+                                    gid: g.id
+                                    name: g.name.clone()
+                                    index: idx_v
+                                    layout_name: g.elem_layout.clone()
+                                    field
+                                    stride: g.elem_size
+                                    field_offset: ff.offset
+                                    field_size: ff.size
+                                    signed: is_signed
+                                })
+                                return dst
+                            } else if !lo.in_unsafe {
+                                lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '${g.elem_layout}'"))
+                                return alloc_val(mut lo, field, .Prim(.U64), false)
+                            }
+                        }
+                    }
+                }
+
+                let container_v = address_operand(mut lo, container_eid, mut address.container)
+                let cty = val_type(lo, container_v)
+                if cty is .Pool { layout_name, .. } {
+                    if lo.proc_kind is .Gpu {
+                        lo.diags.push(mallow.diag.Diag.at("E0366", sp, "`pool<$layout_name>` load is not supported inside `gpu proc`"))
+                        return alloc_val(mut lo, field, .Prim(.U64), false)
+                    }
+                    let ity = val_type(lo, idx_v)
+                    check_pool_tag(ity, layout_name, sp, mut lo.diags)
+                    if lookup_layout_field(lo.index, layout_name, field) is .Some(ff) {
+                        if !lo.in_unsafe && (ff.ty is .Array { .. } | .Layout(_)) {
+                            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot load aggregate/array field '${layout_name}.${field}' as scalar"))
+                            return alloc_val(mut lo, field, .Prim(.U64), false)
+                        }
+                        let dst = alloc_val(mut lo, field, ff.ty, false)
+                        let tag = ff.distinct_name
+                        tag_value(mut lo, dst, tag)
+                        emit_op(mut lo, .LoadPoolField {
+                            dst
+                            pool: container_v
+                            index: idx_v
+                            layout_name
+                            field
+                            offset: ff.offset
+                        })
+                        return dst
+                    } else if !lo.in_unsafe {
+                        lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$layout_name'"))
+                        return alloc_val(mut lo, field, .Prim(.U64), false)
+                    }
+                }
+            }
+
+            // General field read: `slice.len`, `v4.x/y/z/w`, `p.field`
+            let base_v = address_operand(mut lo, base, mut address.base)
+            let bty = val_type(lo, base_v)
+            if field == "len" && bty.is_fat_handle() {
+                let dst = alloc_val(mut lo, "len", .Prim(.U64), false)
+                emit_op(mut lo, .LoadLayoutField { dst, base: base_v, layout_name: "fat_handle", field: "len", offset: 8 })
+                return dst
+            }
+            if (bty is .Prim(.F32x4) | .Prim(.U32x4)) && (field == "x" || field == "y" || field == "z" || field == "w") {
+                let lane_off: u32 = if field == "x" { 0 } else if field == "y" { 4 } else if field == "z" { 8 } else { 12 }
+                let is_f = bty is .Prim(.F32x4)
+                let lane_ty: IrType = if is_f { .Prim(.F32) } else { .Prim(.U32) }
+                let vname = if is_f { "f32x4" } else { "u32x4" }
+                let dst = alloc_val(mut lo, field, lane_ty, false)
+                emit_op(mut lo, .LoadLayoutField { dst, base: base_v, layout_name: vname, field, offset: lane_off })
+                return dst
+            }
+            if lo.proc_kind is .Gpu {
+                lo.diags.push(mallow.diag.Diag.at("E0366", sp, "layout field load '.$field' is not supported inside `gpu proc`"))
+                return alloc_val(mut lo, field, .Prim(.U64), false)
+            }
+            let lname = layout_name_of_type(bty) ?? ""
+            if lname.is_empty() {
+                if !lo.in_unsafe {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot access field '.$field' on non-layout type '${bty.display()}'"))
+                }
+                return alloc_val(mut lo, field, .Prim(.U64), false)
+            }
+            if lookup_layout_field(lo.index, lname, field) is .Some(ff) {
+                if !lo.in_unsafe && (ff.ty is .Array { .. } | .Layout(_)) {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot load aggregate/array field '${lname}.${field}' as scalar; index with `[i]`"))
+                    return alloc_val(mut lo, field, .Prim(.U64), false)
+                }
+                let dst = alloc_val(mut lo, field, ff.ty, false)
+                let tag = ff.distinct_name
+                tag_value(mut lo, dst, tag)
+                emit_op(mut lo, .LoadLayoutField { dst, base: base_v, layout_name: lname, field, offset: ff.offset })
+                dst
+            } else {
+                if !lo.in_unsafe {
+                    lo.diags.push(mallow.diag.Diag.at("E0301", sp, "unknown field '$field' on layout '$lname'"))
+                }
+                alloc_val(mut lo, field, .Prim(.U64), false)
+            }
+        }
+        .Call { callee, args } => lower_call(mut lo, callee, args, sp)
+        .NamedCall { callee, args } => {
+            let pos: Vec<mallow.syntax.ExprId> = []
+            if lo.index.proc_by_name.get_cloned(callee) is .Some(pi) {
+                let sig = lo.index.procs[pi]
+                if sig.params.len() == args.len() {
+                    let matched_all = true
+                    let reordered: Vec<mallow.syntax.ExprId> = []
+                    for p in sig.params {
+                        let found: Option<mallow.syntax.ExprId> = .None
+                        for a in args {
+                            if a.name == p.name {
+                                found = .Some(a.value)
+                                break
+                            }
+                        }
+                        if found is .Some(arg_eid) {
+                            reordered.push(arg_eid)
+                        } else {
+                            matched_all = false
+                            break
+                        }
+                    }
+                    if matched_all {
+                        return lower_call(mut lo, callee, reordered, sp)
+                    }
+                }
+            }
+            for a in args { pos.push(a.value) }
+            lower_call(mut lo, callee, pos, sp)
+        }
+        .ArrayLit(items) => {
+            let last = alloc_val(mut lo, "arr", .Prim(.U64), false)
+            for it in items { last = lower_expr(mut lo, it) }
+            last
+        }
+        .Tuple(items) => {
+            let last = alloc_val(mut lo, "unit", .Prim(.Void), false)
+            for it in items {
+                last = lower_expr(mut lo, it)
+            }
+            last
+        }
+    }
+}
+
+priv fn integer_literal(m: mallow.syntax.Module, id: mallow.syntax.ExprId) -> Option<(u64, bool)> {
+    match m.exprs[id.idx.to_u64()].kind {
+        .IntLit { value, .. } => .Some((value, false))
+        .Paren(inner) => integer_literal(m, inner)
+        .Unary { op: .Neg, operand } => {
+            let .Some((value, neg)) = integer_literal(m, operand) else { return .None }
+            .Some((value, !neg))
+        }
+        .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_) | .Ident(_) | .GlobalRef(_)
+        | .Binary { .. } | .Unary { op: .Not | .BitNot | .AddrOf, .. } | .Field { .. } | .Index { .. }
+        | .Call { .. } | .NamedCall { .. } | .PoolTagCast { .. } | .Tuple(_) | .ArrayLit(_) => .None
+    }
+}
+
+priv fn construct_distinct(
+    mut lo: ProcLowerer,
+    name: str,
+    base: mallow.syntax.PrimType,
+    arg: mallow.syntax.ExprId,
+    sp: mallow.diag.Span
+) -> ValId {
+    let ty = IrType.Prim(base)
+    if !(base is .Bool | .F16 | .F32) && integer_literal(lo.module, arg) is .Some((n, neg)) {
+        let signed = is_signed_scalar(ty)
+        let limit = scalar_mask(ty.storage_bits().to_u64())
+        let max = if signed { (limit >> 1) + (if neg { 1 } else { 0 }) } else { limit }
+        if n > max || (neg && !signed) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "integer literal is out of range for $name (${base.name()})"))
+        }
+        let bits = if neg && n != 0 { (std.u64.MAX - n + 1).to_i64() } else { n.to_i64() }
+        let dst = alloc_val(mut lo, "c", ty, false)
+        tag_value(mut lo, dst, name)
+        emit_op(mut lo, .Const { dst, value: bits, float_text: "", ty })
+        return dst
+    }
+    let v = lower_expr(mut lo, arg)
+    let tag = expr_tag(lo, arg)
+    let actual = val_type(lo, v)
+    if !tag.is_empty() || actual != ty {
+        let got = if tag.is_empty() { actual.display() } else { tag }
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$name requires ${base.name()}, got $got"))
+    }
+    v
+}
+
+// Module constants can be shadowed by parameters, leases and slots. Type
+// names and field names in layout queries belong to a separate namespace.
+priv fn reads_runtime_value(lo: ProcLowerer, id: mallow.syntax.ExprId) -> bool {
+    match lo.module.exprs[id.idx.to_u64()].kind {
+        .Ident(name) => lo.locals.contains(name) || lo.slot_by_name.contains(name)
+        .Paren(e) | .Unary { operand: e, .. } | .Field { base: e, .. } => reads_runtime_value(lo, e)
+        .Binary { lhs, rhs, .. } | .Index { base: lhs, index: rhs } => {
+            reads_runtime_value(lo, lhs) || reads_runtime_value(lo, rhs)
+        }
+        .Call { callee, args } => {
+            if callee == "sizeof" || callee == "alignof" || callee == "offsetof" || callee == "cache_lines" {
+                return false
+            }
+            for arg in args { if reads_runtime_value(lo, arg) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn lower_call(
+    mut lo: ProcLowerer,
+    callee: str,
+    args: Vec<mallow.syntax.ExprId>,
+    sp: mallow.diag.Span
+) -> ValId {
+    if lo.index.proc_by_name.get_cloned(callee) is .Some(pi) {
+        return lower_proc_call(mut lo, callee, args, sp, .Some(pi))
+    }
+    if callee == "select" {
+        if args.len() != 3 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "select expects a bool and two scalar values"))
+            return alloc_val(mut lo, callee, .Prim(.U64), false)
+        }
+        // All effects and memory obligations precede the choice, in source order.
+        let cond = lower_expr(mut lo, args[0])
+        let a = lower_expr(mut lo, args[1])
+        let b = lower_expr(mut lo, args[2])
+        if !(val_type(lo, cond) is .Prim(.Bool)) || !expr_tag(lo, args[0]).is_empty() {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "select condition must be bool"))
+        }
+        let tag = expr_tag(lo, args[1])
+        check_distinct(tag, expr_tag(lo, args[2]), sp, mut lo.diags)
+        let at = val_type(lo, a)
+        let bt = val_type(lo, b)
+        let (true_val, false_val) = if is_integer_primitive(at) && is_integer_primitive(bt) {
+            arithmetic_operands(mut lo, args[1], args[2], a, b, sp)
+        } else {
+            if at != bt || !(at is .Prim(.Bool) | .Enum { .. }) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "select requires compatible integer, bool or enum values, got ${at.display()} and ${bt.display()}"))
+            }
+            (a, b)
+        }
+        let dst = alloc_val(mut lo, callee, val_type(lo, true_val), false)
+        tag_value(mut lo, dst, tag)
+        emit_op(mut lo, .Select { dst, cond, true_val, false_val })
+        return dst
+    }
+    if callee == ".raw" && args.len() == 1 {
+        let v = lower_expr(mut lo, args[0])
+        if expr_tag(lo, args[0]).is_empty() || !(val_type(lo, v) is .Prim(_)) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, ".raw() requires a distinct scalar value"))
+        }
+        return v
+    }
+    if lo.index.distinct_types.get_cloned(callee) is .Some(d) {
+        if args.len() != 1 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects one base value"))
+            return alloc_val(mut lo, callee, .Prim(d.base), false)
+        }
+        return construct_distinct(mut lo, callee, d.base, args[0], sp)
+    }
+    if callee == "load_u16_le" || callee == "load_u32_le" || callee == "load_u64_le" {
+        let pt: mallow.syntax.PrimType = if callee == "load_u16_le" { .U16 } else if callee == "load_u32_le" { .U32 } else { .U64 }
+        if args.len() != 2 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects a byte slice and an integer offset"))
+            return alloc_val(mut lo, callee, .Prim(pt), false)
+        }
+        let base = lower_expr(mut lo, args[0])
+        let index = lower_expr(mut lo, args[1])
+        if !(val_type(lo, base) is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
+            || !expr_tag(lo, args[0]).is_empty() {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires slice<u8> or mut slice<u8>"))
+        }
+        if !is_integer_primitive(val_type(lo, index))
+            || !expr_tag(lo, args[1]).is_empty() {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires an integer byte offset"))
+        }
+        let dst = alloc_val(mut lo, callee, .Prim(pt), false)
+        lo.cur_span = sp
+        emit_op(mut lo, .LoadLe { dst, base, index, bytes: pt.byte_size() })
+        return dst
+    }
+    // Compile-time intrinsics folded straight to Const
+    if callee == "sizeof" || callee == "alignof" || callee == "offsetof" || callee == "cache_lines"
+        || callee == "is_pow2" || callee == "log2" {
+        let dst = alloc_val(mut lo, callee, .Prim(.U64), false)
+        let runtime = (callee == "is_pow2" || callee == "log2") && args.len() == 1 && reads_runtime_value(lo, args[0])
+        let folded: Option<i64> = if runtime { .None } else { mallow.syntax.eval_builtin(lo.module, lo.env, callee, args) }
+        let .Some(v) = folded else {
+            let expected = if callee == "offsetof" { "a known layout and field" }
+                else if callee == "log2" { "a positive compile-time integer" }
+                else if callee == "is_pow2" { "a compile-time integer" }
+                else { "a known type" }
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects $expected"))
+            return dst
+        }
+        emit_op(mut lo, .Const { dst, value: v, float_text: "", ty: .Prim(.U64) })
+        return dst
+    }
+
+    // GPU barrier()
+    if callee == "barrier" {
+        emit_op(mut lo, .Barrier)
+        return alloc_val(mut lo, "void", .Prim(.Void), false)
+    }
+
+    // GPU f32x4 / u32x4 vector load / store & warp shuffle
+    if (callee == "ld_v4_f32" || callee == "ld_cs_v4_f32" || callee == "ld_v4_cs_f32") && args.len() == 2 {
+        let buf_v = lower_expr(mut lo, args[0])
+        let idx_v = lower_expr(mut lo, args[1])
+        let dst = alloc_val(mut lo, "v4", .Prim(.F32x4), false)
+        emit_op(mut lo, .VecLoad4 { dst, buf: buf_v, index: idx_v })
+        return dst
+    }
+    if (callee == "ld_v4_u32" || callee == "ld_cs_v4_u32" || callee == "ld_v4_cs_u32") && args.len() == 2 {
+        let buf_v = lower_expr(mut lo, args[0])
+        let idx_v = lower_expr(mut lo, args[1])
+        let dst = alloc_val(mut lo, "u4", .Prim(.U32x4), false)
+        emit_op(mut lo, .VecLoad4 { dst, buf: buf_v, index: idx_v })
+        return dst
+    }
+    if (callee == "st_v4_f32" || callee == "st_v4_u32") && args.len() == 3 {
+        let buf_v = lower_expr(mut lo, args[0])
+        let idx_v = lower_expr(mut lo, args[1])
+        let val_v = lower_expr(mut lo, args[2])
+        emit_op(mut lo, .VecStore4 { buf: buf_v, index: idx_v, val: val_v })
+        return alloc_val(mut lo, "void", .Prim(.Void), false)
+    }
+    if (callee == "warp_shfl_down" || callee == "warp_shfl_down_f32") && args.len() == 2 {
+        let val_v = lower_expr(mut lo, args[0])
+        let delta_v = lower_expr(mut lo, args[1])
+        let dst = alloc_val(mut lo, "shfl", val_type(lo, val_v), false)
+        emit_op(mut lo, .WarpShflDown { dst, val: val_v, delta: delta_v })
+        return dst
+    }
+    // GPU FP16x2 unpack into 2 lanes of an f32x4 vector: `unpack_f16x2(fl.x, fl.y, p.x);`
+    if callee == "unpack_f16x2" && args.len() == 3 {
+        let a0 = lo.module.exprs[args[0].idx.to_u64()].clone()
+        let a1 = lo.module.exprs[args[1].idx.to_u64()].clone()
+        let packed_v = lower_expr(mut lo, args[2])
+        if a0.kind is .Field { base: b0, field: f0 } {
+            if a1.kind is .Field { field: f1, .. } {
+                let be0 = lo.module.exprs[b0.idx.to_u64()].clone()
+                if be0.kind is .Ident(vname) {
+                    if lo.locals.get_cloned(vname) is .Some(vec_v) {
+                        let lo_lane: u8 = if f0 == "x" { 0 } else if f0 == "y" { 1 } else if f0 == "z" { 2 } else { 3 }
+                        let hi_lane: u8 = if f1 == "x" { 0 } else if f1 == "y" { 1 } else if f1 == "z" { 2 } else { 3 }
+                        emit_op(mut lo, .UnpackF16x2 { dst_vec: vec_v, lane_lo: lo_lane, lane_hi: hi_lane, packed: packed_v })
+                        return alloc_val(mut lo, "void", .Prim(.Void), false)
+                    }
+                }
+            }
+        }
+        return alloc_val(mut lo, "void", .Prim(.Void), false)
+    }
+    let fixed = callee == "min_u64" || callee == "max_u64"
+    if fixed || callee == "min" || callee == "max" {
+        if args.len() != 2 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects two arguments"))
+            return alloc_val(mut lo, callee, .Prim(.U64), false)
+        }
+        let a = lower_expr(mut lo, args[0])
+        let b = lower_expr(mut lo, args[1])
+        let tag = expr_tag(lo, args[0])
+        check_distinct(tag, expr_tag(lo, args[1]), sp, mut lo.diags)
+        let (lv, rv) = if fixed {
+            if !(val_type(lo, a) is .Prim(.U64)) || !(val_type(lo, b) is .Prim(.U64)) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires u64 operands"))
+            }
+            (a, b)
+        } else {
+            arithmetic_operands(mut lo, args[0], args[1], a, b, sp)
+        }
+        if lo.target is .X86_64 && !(lo.proc_kind is .Gpu)
+            && (val_type(lo, lv).is_float() || val_type(lo, rv).is_float())
+            && !(val_type(lo, lv) is .Prim(.F32) && val_type(lo, rv) is .Prim(.F32)) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires two f32 operands"))
+        }
+        let dst = alloc_val(mut lo, callee, val_type(lo, lv), false)
+        if fixed && val_type(lo, dst) is .Prim(.U64) { let _ = lo.unsigned_results.insert(dst.idx) }
+        tag_value(mut lo, dst, tag)
+        emit_op(mut lo, .Call { dst: .Some(dst), callee: callee.clone(), args: [lv, rv] })
+        return dst
+    }
+
+    // Explicit scalar type cast: `u32(x)`, `u64(x)`, `f32(x)`, etc.
+    if args.len() == 1 {
+        if mallow.syntax.PrimType.parse(callee) is .Some(pt) {
+            let av = lower_expr(mut lo, args[0])
+            let to_ty: IrType = .Prim(pt)
+            check_distinct("", expr_tag(lo, args[0]), sp, mut lo.diags)
+            if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu)
+                && (to_ty.is_float() || val_type(lo, av).is_float()) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point cast '${to_ty.display()}(...)' is not supported in x86_64 safe proc"))
+            }
+            let dst = alloc_val(mut lo, "cast", to_ty, false)
+            emit_op(mut lo, .Cast { dst, src: av, to_ty })
+            return dst
+        }
+    }
+
+    lower_proc_call(mut lo, callee, args, sp, .None)
+}
+
+priv fn lower_proc_call(
+    mut lo: ProcLowerer, callee: str, args: Vec<mallow.syntax.ExprId>,
+    sp: mallow.diag.Span, proc_idx: Option<u64>
+) -> ValId {
+    let arg_vals: Vec<ValId> = []
+    for a in args {
+        arg_vals.push(lower_expr(mut lo, a))
+    }
+    let is_intrinsic = callee == "rcp_f32" || callee == "exp2_f32" || callee == "sqrt_f32"
+        || callee == "rsqrt_f32" || callee == "sin_f32" || callee == "cos_f32"
+        || callee == "fma" || callee == "fma_f32"
+    if is_intrinsic && proc_idx.is_none() && lo.target is .X86_64 && !lo.in_unsafe && !(lo.proc_kind is .Gpu) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "unsupported x86 floating-point intrinsic '$callee'"))
+    }
+    let ret_tag = ""
+    let ret_ty: IrType = if proc_idx is .Some(pi) {
+        convert_args(mut lo, pi, args, mut arg_vals, sp)
+        let sig = lo.index.procs[pi]
+        ret_tag = sig.ret_distinct.clone()
+        if !lo.in_unsafe {
+            if lo.proc_kind is .Gpu {
+                lo.diags.push(mallow.diag.Diag.at("E0366", sp, "calling procedure '$callee' from inside `gpu proc` is not supported on PTX"))
+            }
+            if arg_vals.len() != sig.params.len() {
+                lo.diags.push(mallow.diag.Diag.at(
+                    "E0302",
+                    sp,
+                    "call to '$callee' expects ${sig.params.len()} argument(s), got ${arg_vals.len()}"
+                ))
+            }
+        }
+        sig.ret_ty.clone()
+    } else if !arg_vals.is_empty() && is_intrinsic {
+        val_type(lo, arg_vals[0])
+    } else {
+        if !lo.in_unsafe {
+            lo.diags.push(mallow.diag.Diag.at("E0301", sp, "call to undefined procedure '$callee'"))
+        }
+        .Prim(.U64)
+    }
+
+    if ret_ty is .Prim(.Void) {
+        emit_op(mut lo, .Call { dst: .None, callee: callee.clone(), args: arg_vals })
+        alloc_val(mut lo, "void", .Prim(.Void), false)
+    } else {
+        let dst = alloc_val(mut lo, "res", ret_ty, false)
+        tag_value(mut lo, dst, ret_tag)
+        emit_op(mut lo, .Call { dst: .Some(dst), callee: callee.clone(), args: arg_vals })
+        dst
+    }
+}
+
+// =========================================================================
+// Constitution & Safety Helpers (E0354, E0355, E0357, E0358, E0359)
+// =========================================================================
+
+priv fn check_slot_constitution(
+    idx: ModuleIndex,
+    ty: IrType,
+    span: mallow.diag.Span,
+    name: str,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    match ty {
+        .Ptr { is_bare, .. } => {
+            if is_bare {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0357",
+                    span,
+                    "bare `ptr` slot '$name' is forbidden in safe proc",
+                    "use typed `slice<T>`, `pool<L>`, or pure scalar/array slots"
+                ))
+            } else {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0358",
+                    span,
+                    "storing pointer in stack slot '$name' is forbidden in safe proc",
+                    "Mallow forbids pointers in memory; store `index<u32 in Layout>` or `slice<T>` instead"
+                ))
+            }
+        }
+        .Array { elem_is_ptr, elem_label, .. } => {
+            if elem_is_ptr {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0358",
+                    span,
+                    "pointer array slot '$name: [$elem_label; ...]' is forbidden in safe proc",
+                    "replace pointer arrays with Goose `index<u32 in Layout>` arrays"
+                ))
+            }
+        }
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_)
+        | .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => check_safe_type_constitution(idx, ty, span, "slot '$name'", mut diags)
+    }
+}
+
+priv fn check_pool_tag(
+    ity: IrType,
+    expected_layout: str,
+    span: mallow.diag.Span,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    if ity is .Index { pool_layout, .. } {
+        if !pool_layout.is_empty() && pool_layout != expected_layout {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0359",
+                span,
+                "pool tag mismatch: index tagged for '$pool_layout' is incompatible with '$expected_layout'",
+                "use explicit `index<$expected_layout>(expr)` if cross-pool conversion is intentional"
+            ))
+        }
+    }
+}
+
+priv fn unwrap_asm_var(raw: str) -> str {
+    let s = raw.trim()
+    if (s.starts_with("reg32") || s.starts_with("reg64")) && s.ends_with(")") {
+        let rest_v: view str = s[5..(s.len() - 1)]
+        let rest = rest_v.to_owned().trim()
+        if rest.starts_with("(") && rest.len() > 1 {
+            let inner: view str = rest[1..]
+            return inner.to_owned().trim()
+        }
+    }
+    s
+}
+
+// The emitter keys registers by name. '#' cannot occur in a source identifier,
+// so even a user name resembling a generated suffix cannot alias another ValId.
+priv fn vector_key(name: str, v: ValId) -> str { "$name#${v.idx}" }
+
+/// Strip an optional register view without losing the identity of its backing vector.
+pub fn simd_vector_base(raw: str) -> str {
+    let s = raw.trim()
+    if s.ends_with(")") && (try s.find("(")) is .Ok(i) {
+        let wrapper = s[0..i].trim()
+        if wrapper == "xmm" || wrapper == "ymm" { return s[(i + 1)..(s.len() - 1)].trim() }
+    }
+    s
+}
+
+priv fn vector_operand(lo: ProcLowerer, raw: str) -> str {
+    let name = simd_vector_base(raw)
+    if lo.locals.get_cloned(name) is .Some(v) && val_type(lo, v) is .Prim(.V128 | .V256 | .V512) {
+        let key = vector_key(name, v)
+        if raw.trim() == name { return key }
+        return if raw.trim().starts_with("xmm") { "xmm($key)" } else { "ymm($key)" }
+    }
+    raw.trim()
+}
+
+pub fn physical_vector_bytes(s: str) -> Option<u32> {
+    if (s.starts_with("xmm") || s.starts_with("ymm") || s.starts_with("zmm")) && s.len() >= 4 && s.len() <= 5 {
+        let number: Option<u8> = try std.num.parse_u8(s[3..])
+        if number is .Some(n) && n < 32 {
+            return .Some(if s.starts_with("xmm") { 16 } else if s.starts_with("ymm") { 32 } else { 64 })
+        }
+    }
+    .None
+}
+
+// Check at the use site while lexical scope is still available. Raw ABI
+// moves remain valid outside scopes that lease registers from the same bank.
+priv fn check_physical_vectors(mut lo: ProcLowerer, operands: Vec<str>, sp: mallow.diag.Span) {
+    for raw in operands {
+        let name = simd_vector_base(raw)
+        let lower = std.text.ascii_lower_str(name)
+        if !lo.in_unsafe && lo.locals.get_cloned(name) is .Some(v) && val_type(lo, v) is .Prim(.V128 | .V256 | .V512) { continue }
+        if !mallow.isa.is_xmm_reg(lower) && !mallow.isa.is_ymm_reg(lower) && !mallow.isa.is_zmm_reg(lower) { continue }
+        let number: Option<u8> = try std.num.parse_u8(lower[3..])
+        let .Some(n) = number else { continue }
+        if !lo.in_unsafe && n >= 32 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "vector register '$name' outside register bank 0..31"))
+            continue
+        }
+        // A high XMM broadcast source or YMM extraction destination is
+        // encodable only when the instruction itself has a ZMM operand.
+        if !lo.in_unsafe && n >= 16
+            && !operands.any({ op => physical_vector_bytes(op.trim()) == .Some(64) }) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "register '$name' requires an EVEX instruction"))
+        }
+        for old in lo.shadows {
+            if old.local is .Some(v) && val_type(lo, v) is .Prim(.V128 | .V256 | .V512) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "physical register '$name' may alias shadowed vector local '${old.name}'"))
+                return
+            }
+        }
+        for local in lo.locals.keys_view() {
+            if lo.locals.get_cloned(local) is .Some(v) && val_type(lo, v) is .Prim(.V128 | .V256 | .V512) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "physical register '$name' may alias active vector local '$local'"))
+                return
+            }
+        }
+    }
+}
+
+// The assembler accepts whitespace before the opening parenthesis.
+priv fn vector_bytes(lo: ProcLowerer, raw: str) -> Option<u32> {
+    let s = raw.trim()
+    if lo.locals.get_cloned(s) is .Some(v) {
+        if val_type(lo, v) is .Prim(.V128) { return .Some(16) }
+        if val_type(lo, v) is .Prim(.V256) { return .Some(32) }
+        if val_type(lo, v) is .Prim(.V512) { return .Some(64) }
+        return .None
+    }
+    // Unbound physical registers are legal in explicit ABI moves.
+    if physical_vector_bytes(s) is .Some(bytes) { return .Some(bytes) }
+    if s.ends_with(")") && (try s.find("(")) is .Ok(i) {
+        let wrapper = s[0..i].trim()
+        if wrapper == "xmm" { return .Some(16) }
+        if wrapper == "ymm" { return .Some(32) }
+    }
+    .None
+}
+
+priv fn parse_simd_mem_operand(
+    lo: ProcLowerer,
+    raw: str
+) -> Option<(ValId, Option<ValId>, u64, i64, u32)> {
+    let s = raw.trim()
+    let lower = std.text.ascii_lower_str(s)
+    let hint_bytes = (mallow.isa.mem_width_bits(lower) ?? 0).to_u32() / 8
+    let .Ok(lb) = (try s.find("[")) else { return .None }
+    let .Ok(rb) = (try s.find("]")) else { return .None }
+    if rb <= lb + 1 || rb + 1 != s.len() { return .None }
+    let inner_v: view str = s[(lb + 1)..rb]
+    let inner = inner_v.to_owned()
+    let parts = inner.split("+")
+    let base_v: Option<ValId> = .None
+    let idx_v: Option<ValId> = .None
+    let scale: u64 = 1
+    let disp: i64 = 0
+    for raw_part in parts {
+        let term = raw_part.trim()
+        if term.is_empty() { return .None }
+        if term.contains("*") {
+            let mul_parts = term.split("*")
+            if mul_parts.len() != 2 || idx_v.is_some() { return .None }
+            let lhs_t = mul_parts[0].trim()
+            let rhs_t = mul_parts[1].trim()
+            if simd_address_literal(rhs_t) is .Some(sc) && (sc == 1 || sc == 2 || sc == 4 || sc == 8) {
+                if lo.locals.get_cloned(lhs_t) is .Some(lv) {
+                    idx_v = .Some(lv)
+                    scale = sc.to_u64()
+                    continue
+                }
+            }
+            if simd_address_literal(lhs_t) is .Some(sc) && (sc == 1 || sc == 2 || sc == 4 || sc == 8) {
+                if lo.locals.get_cloned(rhs_t) is .Some(lv) {
+                    idx_v = .Some(lv)
+                    scale = sc.to_u64()
+                    continue
+                }
+            }
+            return .None
+        }
+        if term.ends_with(".ptr") && term.len() > 4 {
+            if base_v.is_some() { return .None }
+            let v_view: view str = term[0..(term.len() - 4)]
+            let vname = v_view.to_owned().trim()
+            if lo.locals.get_cloned(vname) is .Some(bv) {
+                base_v = .Some(bv)
+                continue
+            }
+            return .None
+        }
+        let literal: Option<i64> = if lo.index.consts.get_cloned(term) is .Some(cv) { .Some(cv) } else { simd_address_literal(term) }
+        if literal is .Some(constant) {
+            // Keep invalid terms out of the arithmetic. The verifier reports
+            // E0341 for the out-of-range sentinel, even for a sum of literals.
+            if constant < 0 || constant > 2147483647 - disp {
+                disp = 2147483648
+            } else {
+                disp += constant
+            }
+            continue
+        }
+        if lo.locals.get_cloned(term) is .Some(lv) {
+            let lty = val_type(lo, lv)
+            let is_ptr_like = lty is .Slice { .. } | .Ptr { .. } | .Pool { .. } | .Buffer { .. } | .Vram { .. }
+            if base_v.is_none() && (is_ptr_like || lo.val_global.contains(lv.idx)) {
+                base_v = .Some(lv)
+            } else if idx_v.is_none() {
+                idx_v = .Some(lv)
+            } else {
+                return .None
+            }
+            continue
+        }
+        return .None
+    }
+    if base_v is .Some(bv) {
+        .Some((bv, idx_v, scale, disp, hint_bytes))
+    } else {
+        .None
+    }
+}
+
+priv fn simd_address_literal(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("-") { return .Some(-1) }
+    let parsed: Option<u64> = try std.num.parse_u64(t)
+    if parsed is .Some(u) && u <= 2147483647 { return .Some(u.to_i64()) }
+    if parsed.is_some() { .Some(2147483648) } else { .None }
+}
+
+// Only the opcode and register view determine how many bytes the CPU
+// accesses. A size annotation is an assertion, never an override.
+priv fn simd_access_bytes(mut lo: ProcLowerer, mnemonic: str, reg: str, hint: u32, sp: mallow.diag.Span) -> u32 {
+    let width = vector_bytes(lo, reg) ?? 32
+    let bytes = if mnemonic == "vmovd" || mnemonic == "vmovss" || mnemonic == "vbroadcastss" || mnemonic == "vpbroadcastd" { 4u32 }
+        else if mnemonic == "vpbroadcastb" { 1u32 }
+        else if mnemonic == "vmovq" { 8u32 }
+        else if mnemonic == "vpmovzxbd" { width / 4 }
+        else { width }
+    if hint != 0 && hint != bytes {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic accesses $bytes bytes for '$reg', incompatible with $hint-byte memory size hint"))
+    }
+    bytes
+}
+
+priv fn lower_safe_x86_asm(
+    mut lo: ProcLowerer,
+    mnemonic: str,
+    operands: Vec<str>,
+    sp: mallow.diag.Span
+) -> bool {
+    if mnemonic == "prefix_mask" || mnemonic == "prefix_mask16" || mnemonic == "prefix_mask32" || mnemonic == "prefix_mask64" {
+        if operands.len() == 2 && lo.masks.get_cloned(operands[0]) is .Some(mask)
+            && lo.locals.get_cloned(operands[1]) is .Some(src) && val_type(lo, src) is .Prim(.U64) {
+            let bits: u32 = if mnemonic == "prefix_mask16" || (mnemonic == "prefix_mask" && !lo.index.has_feature("avx512bw")) { 16 }
+                else if mnemonic == "prefix_mask32" { 32 } else { 64 }
+            emit_op(mut lo, .PrefixMask { mask, src, bits })
+        } else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "prefix_mask requires a mask lease and a u64 count"))
+        }
+        return true
+    }
+    if operands.len() == 2 && operands[0].contains("{") {
+        let parts = operands[0].split("{")
+        let first = parts[0].trim()
+        let store = first.contains("[")
+        let vec = if store { operands[1].trim() } else { first.clone() }
+        let addr = if store { first.clone() } else { operands[1].trim() }
+        let zeroing = parts.len() == 3 && parts[2].replace(" ", "") == "z}"
+        let key = parts[1].trim()
+        if mallow.isa.mask_lane(mnemonic) > 0 && (parts.len() == 2 || (!store && zeroing))
+            && key.ends_with("}") && lo.masks.get_cloned(key[0..key.len()-1].trim()) is .Some(mask)
+            && vector_bytes(lo, vec) == .Some(64) && parse_simd_mem_operand(lo, addr) is .Some(mem) {
+            if !store { check_physical_vectors(mut lo, [vec.clone()], sp) }
+            let bytes = simd_access_bytes(mut lo, mnemonic, vec, mem.4, sp)
+            if store {
+                emit_op(mut lo, .SimdStore { mnemonic: mnemonic.clone(), src_vec: vector_operand(lo, vec),
+                    mask: .Some(mask), aligned: false, bytes, base: mem.0, index: mem.1, scale: mem.2, disp: mem.3 })
+            } else {
+                emit_op(mut lo, .SimdLoad { mnemonic: mnemonic.clone(), dst_vec: vector_operand(lo, vec),
+                    mask: .Some(mask), zeroing, lhs_vec: .None, aligned: false, bytes,
+                    base: mem.0, index: mem.1, scale: mem.2, disp: mem.3 })
+            }
+        } else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid masked ZMM move or unknown mask lease"))
+        }
+        return true
+    }
+    if mnemonic == "vzeroupper" && operands.is_empty() {
+        emit_op(mut lo, .SimdPure { mnemonic: "vzeroupper", operands: [] })
+        return true
+    }
+    if operands.len() == 3 && mallow.isa.vec_mem_alu_op(mnemonic).is_some()
+        && parse_simd_mem_operand(lo, operands[2]) is .Some(mem) {
+        let bytes = simd_access_bytes(mut lo, mnemonic, operands[0], mem.4, sp)
+        if vector_bytes(lo, operands[0]).is_none() || vector_bytes(lo, operands[1]) != .Some(bytes) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires two equal-width vector registers"))
+            return true
+        }
+        emit_op(mut lo, .SimdLoad {
+            mask: .None
+            zeroing: false
+            mnemonic: mnemonic.clone()
+            dst_vec: vector_operand(lo, operands[0])
+            lhs_vec: .Some(vector_operand(lo, operands[1]))
+            aligned: false
+            bytes
+            base: mem.0
+            index: mem.1
+            scale: mem.2
+            disp: mem.3
+        })
+        return true
+    }
+    // Keep scalar sources as SSA inputs for liveness, including through loop edges.
+    if mnemonic == "vbroadcastss" && operands.len() == 2 && lo.locals.get_cloned(operands[1].trim()) is .Some(src)
+        && val_type(lo, src) is .Prim(.F32) {
+        if vector_bytes(lo, operands[0]).is_none() {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "vbroadcastss requires a vector destination"))
+            return true
+        }
+        emit_op(mut lo, .SimdFromGpr { mnemonic: mnemonic.clone(), dst_vec: vector_operand(lo, operands[0]), src })
+        return true
+    }
+    if mallow.isa.float_move(mnemonic) || mallow.isa.float_alu(mnemonic) {
+        let scalar = mnemonic.ends_with("ss") && mnemonic != "vbroadcastss"
+        let width: Option<u32> = if operands.is_empty() { .None } else { vector_bytes(lo, operands[0]) }
+        for i in 0..operands.len() {
+            if operands[i].contains("[") { continue }
+            let w = vector_bytes(lo, operands[i])
+            let xmm = scalar || (mnemonic == "vbroadcastss" && i == 1)
+            if w.is_none() || (xmm && w != .Some(16)) || (!xmm && width.is_some() && w != width) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid vector operand width for $mnemonic"))
+            }
+        }
+        if operands.len() == 2 && ((mnemonic == "vmovss" && !operands[0].contains("[") && !operands[1].contains("["))
+            || (mnemonic == "vbroadcastss" && operands[0].contains("["))) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid $mnemonic move form"))
+        }
+    }
+    // Memory vector loads/stores and GPR<->XMM moves: `vmovdqu`, `vmovdqa`, `vpmovzxbd`, `vmovd`, `vmovq`
+    if (mallow.isa.float_move(mnemonic) || mallow.isa.evex_move(mnemonic)
+        || mnemonic == "vpbroadcastd" || mnemonic == "vpbroadcastb" || mnemonic == "vmovdqu" || mnemonic == "vmovdqa"
+        || mnemonic == "vpmovzxbd" || mnemonic == "vmovd" || mnemonic == "vmovq") && operands.len() == 2 {
+        let op0 = operands[0].trim()
+        let op1 = operands[1].trim()
+        if op1.contains("[") {
+            if parse_simd_mem_operand(lo, op1) is .Some(mem) {
+                let bytes = simd_access_bytes(mut lo, mnemonic, op0, mem.4, sp)
+                let aligned = mnemonic.starts_with("vmovdqa") || mnemonic == "vmovaps"
+                emit_op(mut lo, .SimdLoad {
+                    mask: .None
+                    zeroing: false
+                    mnemonic: mnemonic.clone()
+                    dst_vec: vector_operand(lo, op0)
+                    lhs_vec: .None
+                    aligned
+                    bytes
+                    base: mem.0
+                    index: mem.1
+                    scale: mem.2
+                    disp: mem.3
+                })
+                return true
+            }
+        } else if op0.contains("[") && mallow.isa.vec_store_op(mnemonic).is_some() {
+            if parse_simd_mem_operand(lo, op0) is .Some(mem) {
+                let bytes = simd_access_bytes(mut lo, mnemonic, op1, mem.4, sp)
+                let aligned = mnemonic.starts_with("vmovdqa") || mnemonic == "vmovaps"
+                emit_op(mut lo, .SimdStore {
+                    mask: .None
+                    mnemonic: mnemonic.clone()
+                    src_vec: vector_operand(lo, op1)
+                    aligned
+                    bytes
+                    base: mem.0
+                    index: mem.1
+                    scale: mem.2
+                    disp: mem.3
+                })
+                return true
+            }
+        } else if mnemonic == "vmovd" || mnemonic == "vmovq" {
+            if vector_bytes(lo, op0).is_some() {
+                // A vector source must never be read from a scalar ValHome.
+                if vector_bytes(lo, op1).is_some() {
+                    emit_op(mut lo, .SimdPure {
+                        mnemonic: mnemonic.clone()
+                        operands: [vector_operand(lo, op0), vector_operand(lo, op1)]
+                    })
+                    return true
+                }
+                let sname = unwrap_asm_var(op1)
+                if lo.locals.get_cloned(sname) is .Some(sv) {
+                    emit_op(mut lo, .SimdFromGpr { mnemonic: mnemonic.clone(), dst_vec: vector_operand(lo, op0), src: sv })
+                    return true
+                }
+            } else if vector_bytes(lo, op1).is_some() {
+                let dname = unwrap_asm_var(op0)
+                if lo.locals.get_cloned(dname) is .Some(old_v) {
+                    let out_bytes: u32 = if mnemonic == "vmovq" { 8 } else { 4 }
+                    let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+                    emit_op(mut lo, .SimdToGpr { mnemonic: mnemonic.clone(), dst, src_vec: vector_operand(lo, op1), out_bytes })
+                    lo.locals.insert(dname, dst)
+                    return true
+                }
+            }
+        }
+    }
+    if (mnemonic == "vpmovmskb" || mnemonic == "vmovmskpd" || mnemonic == "vmovmskps") && operands.len() == 2 {
+        let dname = unwrap_asm_var(operands[0])
+        let src_vec = operands[1].trim()
+        if lo.locals.get_cloned(dname) is .Some(old_v) {
+            let out_bytes: u32 = if mnemonic == "vmovmskpd" || mnemonic == "vmovmskps" {
+                1
+            } else if vector_bytes(lo, src_vec) == .Some(16) {
+                2
+            } else {
+                4
+            }
+            let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+            emit_op(mut lo, .SimdToGpr { mnemonic: mnemonic.clone(), dst, src_vec: vector_operand(lo, src_vec), out_bytes })
+            lo.locals.insert(dname, dst)
+            return true
+        }
+    }
+    // Pure vector-to-vector instructions (`vp*`, `vmovdqa reg, reg`, `vextracti128`)
+    if (mallow.isa.float_move(mnemonic) || mallow.isa.float_alu(mnemonic)
+        || mallow.isa.evex_move(mnemonic) || mnemonic == "vextracti64x4"
+        || mnemonic.starts_with("vp") || mnemonic == "vmovdqa" || mnemonic == "vmovdqu" || mnemonic == "vextracti128") {
+        let has_mem = for op in operands {
+            if op.contains("[") { break true }
+        } else {
+            false
+        }
+        if !has_mem {
+            let resolved: Vec<str> = []
+            for raw in operands { resolved.push(vector_operand(lo, raw)) }
+            emit_op(mut lo, .SimdPure { mnemonic: mnemonic.clone(), operands: resolved })
+            return true
+        }
+    }
+    // Structured bit-scan / byte-swap scalar instructions (`bsf`, `bsr`, `tzcnt`, `lzcnt`, `popcnt`, `bswap`)
+    if (mnemonic == "bsf" || mnemonic == "bsr" || mnemonic == "tzcnt" || mnemonic == "lzcnt" || mnemonic == "popcnt") && operands.len() == 2 {
+        let op0 = operands[0].trim()
+        let dname = unwrap_asm_var(op0)
+        let sname = unwrap_asm_var(operands[1])
+        if lo.locals.get_cloned(dname) is .Some(old_v) {
+            if lo.locals.get_cloned(sname) is .Some(sv) {
+                let bits: u8 = if op0.starts_with("reg32") || (val_type(lo, sv) is .Prim(.U32) | .Prim(.I32)) { 32 } else { 64 }
+                let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+                emit_op(mut lo, .ScalarBitOp { op: mnemonic.clone(), dst, src: sv, bits })
+                lo.locals.insert(dname, dst)
+                return true
+            }
+        }
+    }
+    if mnemonic == "bswap" && operands.len() == 1 {
+        let op0 = operands[0].trim()
+        let dname = unwrap_asm_var(op0)
+        if lo.locals.get_cloned(dname) is .Some(old_v) {
+            let bits: u8 = if op0.starts_with("reg32") || (val_type(lo, old_v) is .Prim(.U32) | .Prim(.I32)) { 32 } else { 64 }
+            let dst = alloc_val(mut lo, dname, val_type(lo, old_v), lo.vals[old_v.idx.to_u64()].is_saved)
+            emit_op(mut lo, .ScalarBitOp { op: "bswap", dst, src: old_v, bits })
+            lo.locals.insert(dname, dst)
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_safe_inline_asm(
+    mnemonic: str,
+    operands: Vec<str>,
+    span: mallow.diag.Span,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    // E0355: Forbidden raw safe stack operations outside `unsafe proc` / `<Unsafe>`
+    if mnemonic == "push"
+        || mnemonic == "pop"
+        || mnemonic == "pushq"
+        || mnemonic == "popq"
+        || mnemonic == "pushf"
+        || mnemonic == "popf"
+        || mnemonic == "enter"
+        || mnemonic == "leave" {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0355",
+            span,
+            "raw stack instruction '$mnemonic' is forbidden in safe proc",
+            "use typed `slot x: T;` or `slot arr: [T; N];` (or wrap raw stack ops in `<Unsafe>`)"
+        ))
+        return
+    }
+    for op_str in operands {
+        if operand_mentions_raw_stack(op_str) {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0355",
+                span,
+                "raw stack operand '$op_str' in '$mnemonic' is forbidden in safe proc",
+                "use typed `slot` locals instead of raw `[rsp+...]` / `[sp+...]` accesses"
+            ))
+            return
+        }
+    }
+
+    // E0354: Narrow 8/16-bit GPR operands forbidden in safe arithmetic/move ops
+    // (widening moves `movzx`/`movsx`/`movsxd`, byte/word stores, `cl` shifts, and `crc32`
+    // are validated cleanly by the declarative ISA table in `mallow.isa`)
+    if mnemonic != "movzx"
+        && mnemonic != "movsx"
+        && mnemonic != "movsxd"
+        && mnemonic != "shl"
+        && mnemonic != "shr"
+        && mnemonic != "sar"
+        && mnemonic != "rol"
+        && mnemonic != "ror"
+        && mnemonic != "crc32"
+        && mnemonic != "mov" {
+        for op_str in operands {
+            if is_narrow_x86_gpr(op_str) {
+                diags.push(mallow.diag.Diag.with_help(
+                    "E0354",
+                    span,
+                    "narrow 8/16-bit register operand '$op_str' in '$mnemonic' is forbidden in safe proc",
+                    "use 32-bit or 64-bit registers in safe procs to avoid partial-register aliasing"
+                ))
+                return
+            }
+        }
+    }
+}
+
+priv fn operand_mentions_raw_stack(op_str: str) -> bool {
+    let bytes = std.bytes.of_str(op_str)
+    let cur: Vec<u8> = []
+    for b in bytes {
+        let is_id = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+        if is_id {
+            cur.push(b)
+        } else if !cur.is_empty() {
+            let tok = std.text.from_utf8_lossy(cur.view_of())
+            if tok == "rsp" || tok == "sp" || tok == "esp" || tok == "spl" {
+                return true
+            }
+            cur = []
+        }
+    }
+    if !cur.is_empty() {
+        let tok = std.text.from_utf8_lossy(cur.view_of())
+        if tok == "rsp" || tok == "sp" || tok == "esp" || tok == "spl" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_nonneg_const_expr(lo: ProcLowerer, eid: mallow.syntax.ExprId) -> bool {
+    if mallow.syntax.eval_comptime_expr(lo.module, lo.env, eid) is .Some(v) {
+        return v >= 0 && v <= 1_000_000_000
+    }
+    false
+}
+
+priv fn is_narrow_x86_gpr(op_str: str) -> bool {
+    let s = op_str.trim()
+    s == "al" || s == "ah" || s == "bl" || s == "bh" || s == "cl" || s == "ch"
+        || s == "dl" || s == "dh" || s == "sil" || s == "dil" || s == "bpl" || s == "spl"
+        || s == "r8b" || s == "r9b" || s == "r10b" || s == "r11b"
+        || s == "r12b" || s == "r13b" || s == "r14b" || s == "r15b"
+        || s == "ax" || s == "bx" || s == "cx" || s == "dx"
+        || s == "si" || s == "di" || s == "bp"
+        || s == "r8w" || s == "r9w" || s == "r10w" || s == "r11w"
+        || s == "r12w" || s == "r13w" || s == "r14w" || s == "r15w"
+}
+
+// =========================================================================
+// Layout & Element Type Lookup Helpers
+// =========================================================================
+
+priv fn layout_name_of_type(ty: IrType) -> Option<str> {
+    match ty {
+        .Layout(name) => .Some(name.clone())
+        .Ptr { target_name, is_bare, .. } => if is_bare { .None } else { .Some(target_name.clone()) }
+        .Pool { layout_name, .. } => .Some(layout_name.clone())
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Slice { .. } | .Buffer { .. } | .Vram { .. } | .Array { .. } => .None
+    }
+}
+
+priv fn lookup_layout_field(idx: ModuleIndex, lname: str, fname: str) -> Option<FrozenField> {
+    if idx.layout_by_name.get_cloned(lname) is .Some(li) {
+        let fl = idx.layouts[li]
+        for f in fl.fields {
+            if f.name == fname {
+                return .Some(f.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn elem_size_of_array(ty: IrType) -> u32 {
+    if ty is .Array { elem_size, .. } {
+        return elem_size
+    }
+    4
+}
+
+priv fn elem_label_of_array(ty: IrType) -> str {
+    if ty is .Array { elem_label, .. } {
+        return elem_label.clone()
+    }
+    ""
+}
+
+priv fn elem_size_of_indexed(ty: IrType) -> u32 {
+    match ty {
+        .Slice { elem_size, .. } | .Buffer { elem_size, .. }
+        | .Vram { elem_size, .. } | .Array { elem_size, .. } => elem_size
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Pool { .. } | .Ptr { .. } => 4
+    }
+}
+
+priv fn elem_type_of_slot(idx: ModuleIndex, ty: IrType) -> IrType {
+    if ty is .Array { elem_label, .. } {
+        return ir_type_from_label(idx, elem_label)
+    }
+    ty.clone()
+}
+
+priv fn elem_type_of_indexed(idx: ModuleIndex, ty: IrType) -> IrType {
+    match ty {
+        .Slice { elem_label, .. } | .Buffer { elem_label, .. }
+        | .Vram { elem_label, .. } | .Array { elem_label, .. } => ir_type_from_label(idx, elem_label)
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Pool { .. } | .Ptr { .. } => .Prim(.U64)
+    }
+}
+
+priv fn ir_type_from_label(idx: ModuleIndex, label: str) -> IrType {
+    if mallow.syntax.PrimType.parse(label) is .Some(pt) {
+        return .Prim(pt)
+    }
+    if idx.enum_by_name.get_cloned(label) is .Some(ei) {
+        return .Enum { name: label.clone(), repr: idx.enums[ei].repr }
+    }
+    if idx.layout_by_name.contains(label) {
+        return .Layout(label.clone())
+    }
+    .Prim(.U64)
+}

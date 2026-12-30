@@ -1,0 +1,13 @@
+
+.section .rodata
+.p2align 3
+.globl __mw_abi_add_bytes_avx512_masked_25cc11175c705e3b
+.type __mw_abi_add_bytes_avx512_masked_25cc11175c705e3b, @object
+__mw_abi_add_bytes_avx512_masked_25cc11175c705e3b:
+  .quad 0x25cc11175c705e3b
+.size __mw_abi_add_bytes_avx512_masked_25cc11175c705e3b, 8
+.globl __mw_abi_mod_hello_add_bytes_effa73ca000131b3
+.type __mw_abi_mod_hello_add_bytes_effa73ca000131b3, @object
+__mw_abi_mod_hello_add_bytes_effa73ca000131b3:
+  .quad 0xeffa73ca000131b3
+.size __mw_abi_mod_hello_add_bytes_effa73ca000131b3, 8

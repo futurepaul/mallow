@@ -1,0 +1,671 @@
+namespace mallow.verify
+
+/// Step-cap configuration for untrusted fixpoint invariant discovery (`infer.blood`).
+@derive(Copy, Eq, Show)
+pub struct VerifyConfig {
+    pub max_steps: u32
+}
+
+pub fn VerifyConfig.default() -> VerifyConfig {
+    VerifyConfig { max_steps: 4096 }
+}
+
+/// Output of untrusted invariant discovery for a single procedure.
+pub struct InferResult {
+    pub invs: Vec<Option<BlockInv>>
+    pub pdom: Vec<Set<u32>>
+    pub diags: Vec<mallow.diag.Diag>
+}
+
+/// UNTRUSTED INVARIANT DISCOVERY + TRUSTED STRAIGHT-LINE CHECKER DRIVER.
+/// 1. Computes acyclic call graph (`E0356`) & static stack bounds via `analyze_callgraph`.
+/// 2. For each proc in callee-first topological order:
+///    - Runs `infer_proc_invs` (untrusted worklist + loop-header widening) to synthesize candidate `BlockInv`s.
+///    - Hands candidates to `check_proc_with_invs` (the straight-line trusted kernel!).
+pub fn verify_module(ir: mallow.ir.IrModule, cfg: VerifyConfig) -> ModuleVerifyReport {
+    verify_with_effects(ir, cfg, Map.new())
+}
+
+priv fn verify_with_effects(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<str, ExternEffects>) -> ModuleVerifyReport {
+    let report = verify_bodies(ir, cfg, externs)
+    let law_rep = verify_module_laws(ir)
+    report.diags.append_move(move law_rep.diags)
+    report.law_proofs = law_rep.proved
+    report
+}
+
+// Standalone emitters take immutable IR and may be called without a prior
+// report. Only consume proofs from the trusted replay of the same module.
+// Keep op positions distinct: two checks can use the very same SSA value.
+pub fn assertion_elisions(ir: mallow.ir.IrModule) -> Map<str, Set<u64>> {
+    let skip: Map<str, Set<u64>> = Map.new()
+    if has_runtime_checks(ir) {
+        let report = verify_bodies(ir, VerifyConfig.default(), Map.new())
+        if report.diags.is_empty() {
+            for rep in report.procs {
+                if !rep.proved_assertions.is_empty() { skip.insert(rep.name.clone(), rep.proved_assertions.clone()) }
+            }
+        }
+    }
+    for pr in ir.procs {
+        let dead = skip.get_cloned(pr.name) ?? Set.new()
+        for oi in 0..pr.ops.len() {
+            if pr.ops[oi] is .CheckAssert { is_static: true, .. } { let _ = dead.insert(oi) }
+        }
+        if dead.is_empty() { continue }
+        drop_assertion_inputs(pr, mut dead)
+        skip.insert(pr.name.clone(), move dead)
+    }
+    skip
+}
+
+// Walk backwards from elided checks only. Keep shared values, calls,
+// potentially trapping arithmetic and memory reads in their original order.
+priv fn drop_assertion_inputs(pr: mallow.ir.IrProc, mut dead: Set<u64>) {
+    let uses = Vec.filled(pr.vals.len(), 0u32)
+    let defs = build_def_op_map(pr)
+    for op in pr.ops {
+        for v in op.inputs() { uses[v.to_u64()] += 1 }
+    }
+    for e in pr.edges {
+        for arg in e.args { uses[arg.idx.to_u64()] += 1 }
+        if e.kind is .CondTrue(cv) | .CondFalse(cv) { uses[cv.idx.to_u64()] += 1 }
+    }
+    let work: Vec<u64> = []
+    for oi in dead.items_view() { work.push(oi) }
+    while !work.is_empty() {
+        let oi = work.pop() ?? break
+        for v in pr.ops[oi].inputs() {
+            uses[v.to_u64()] -= 1
+            if uses[v.to_u64()] != 0 { continue }
+            let .Some(di) = defs.get_cloned(v) else { continue }
+            let op = pr.ops[di]
+            if op is .Const { .. } | .Copy { .. } | .Select { .. } | .UnOp { .. }
+                || (op is .BinOp { op: bop, .. } && !(bop is .Div | .Rem))
+                || (op is .Cast { src, to_ty, .. } && !to_ty.is_float() && !pr.vals[src.idx.to_u64()].ty.is_float())
+                || (op is .LoadLayoutField { layout_name, field, .. } && layout_name == "fat_handle" && field == "len") {
+                if dead.insert(di) { work.push(di) }
+            }
+        }
+    }
+}
+
+priv fn has_runtime_checks(ir: mallow.ir.IrModule) -> bool {
+    for pr in ir.procs {
+        for op in pr.ops {
+            if op is .CheckAssert { is_static: false, .. } { return true }
+        }
+    }
+    false
+}
+
+priv struct ExternEffects {
+    params: Vec<u32> = []
+    globals: Vec<u32> = []
+    accesses: Set<u32> = Set.new()
+}
+
+// Callee-first order includes indirect accesses through a global address
+// (e.g. a slice load or passing the address to another procedure).
+priv fn collect_global_accesses(pr: mallow.ir.IrProc, accesses: Map<str, Set<u32>>) -> Set<u32> {
+    let result: Set<u32> = Set.new()
+    for op in pr.ops {
+        if op is .LoadGlobal { gid, .. } | .LoadGlobalField { gid, .. }
+            | .StoreGlobal { gid, .. } | .StoreGlobalField { gid, .. } | .GlobalAddr { gid, .. } {
+            let _ = result.insert(gid)
+        } else if op is .Call { callee, .. } && accesses.get_view(callee) is .Some(child) {
+            for gid in child.items_view() { let _ = result.insert(gid) }
+        }
+    }
+    result
+}
+
+priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<str, ExternEffects>) -> ModuleVerifyReport {
+    let cg = analyze_callgraph(ir, 0)
+    let all_diags: Vec<mallow.diag.Diag> = []
+    for d in cg.diags { all_diags.push(d.clone()) }
+
+    let summaries: Map<str, CalleeSummary> = Map.new()
+    let global_accesses: Map<str, Set<u32>> = Map.new()
+    let assumptions: Vec<str> = []
+    // Seed summaries for `extern proc` / imported `export proc` declarations so callers
+    // validate `requires` and inherit `ensures` across module boundaries!
+    for sig in ir.index.procs {
+        check_contract_signs(sig, "requires", sig.requires_preds, mut all_diags)
+        check_contract_signs(sig, "ensures", sig.ensures_preds, mut all_diags)
+        if sig.is_extern {
+            let trust = if sig.ensures_clauses.is_empty() {
+                "unverified external ABI trust boundary"
+            } else {
+                "unverified external ABI; trusts ensures: ${std.text.join(sig.ensures_clauses, " && ")}"
+            }
+            assumptions.push("[ExternProc] extern proc '${sig.name}' ($trust)")
+            let effects = externs.get_cloned(sig.name) ?? ExternEffects {}
+            if !effects.accesses.is_empty() { global_accesses.insert(sig.name.clone(), move effects.accesses) }
+            summaries.insert(sig.name.clone(), CalleeSummary {
+                key: ProcKey { module_id: 0xFFFF_FFFFu32, proc_id: sig.id }
+                name: sig.name.clone()
+                is_io: sig.kind is .Io
+                is_unsafe: sig.kind is .Unsafe
+                return_pool_tag: .Untagged
+                ensures_preds: sig.ensures_preds.clone()
+                requires_preds: sig.requires_preds.clone()
+                io_submitted_params: effects.params
+                io_submitted_globals: effects.globals
+                total_stack_bytes: 0
+            })
+        }
+    }
+    let reports: Vec<ProcVerifyReport> = []
+    let total_checks: u32 = 0
+    let elided_checks: u32 = 0
+
+    for pi in cg.order {
+        let pr = ir.procs[pi]
+        if pr.kind is .Unsafe {
+            assumptions.push("unsafe proc '${pr.name}' (unverified trust boundary)")
+        } else if pr.has_unsafe_block {
+            assumptions.push("proc '${pr.name}' contains `<Unsafe>` block")
+        }
+        if pr.kind is .Gpu {
+            let a16_params = mallow.isa.ptx_requires_align16_params(pr)
+            for bp in a16_params {
+                assumptions.push("gpu proc '${pr.name}' buffer '$bp' requires_align16 (base_ptr % 16 == 0 for v4 vector ops)")
+            }
+        }
+
+        if pr.target is .X86_64 { check_vector_registers(ir.index, pr, mut all_diags) }
+        let accesses = collect_global_accesses(pr, global_accesses)
+        if !accesses.is_empty() { global_accesses.insert(pr.name.clone(), accesses.clone()) }
+        let inferred = infer_proc_invs(ir.index, pr, summaries, cfg)
+        let rep = if !inferred.diags.is_empty() {
+            ProcVerifyReport {
+                name: pr.name.clone()
+                total_checks: 0
+                elided_checks: 0
+                local_stack_bytes: cg.local_stack[pi]
+                total_stack_bytes: cg.total_stack[pi]
+                return_pool_tag: .Untagged
+                io_submitted_params: []
+                io_submitted_globals: []
+                diags: inferred.diags
+            }
+        } else {
+            check_proc_with_invs(
+                ir.index, pr, inferred.invs, inferred.pdom,
+                summaries, cg.local_stack[pi], cg.total_stack[pi], global_accesses
+            )
+        }
+
+        rep.global_accesses = move accesses
+        summaries.insert(pr.name.clone(), CalleeSummary {
+            key: cg.keys[pi]
+            name: pr.name.clone()
+            is_io: pr.kind is .Io
+            is_unsafe: pr.kind is .Unsafe
+            return_pool_tag: rep.return_pool_tag.clone()
+            ensures_preds: pr.ensures_preds.clone()
+            requires_preds: pr.requires_preds.clone()
+            io_submitted_params: rep.io_submitted_params.clone()
+            io_submitted_globals: rep.io_submitted_globals.clone()
+            total_stack_bytes: cg.total_stack[pi]
+        })
+
+        total_checks += rep.total_checks
+        elided_checks += rep.elided_checks
+        for d in rep.diags { all_diags.push(d.clone()) }
+        reports.push(move rep)
+    }
+
+    ModuleVerifyReport {
+        procs: reports
+        total_checks
+        elided_checks
+        max_stack_bytes: cg.max_stack_bytes
+        law_proofs: []
+        assumptions
+        diags: all_diags
+    }
+}
+
+/// UNTRUSTED worklist + loop-header widening pass synthesizing candidate `BlockInv`s & `pdom`.
+/// Any mistake here is guaranteed to be caught by the straight-line trusted kernel `check.blood`!
+pub fn infer_proc_invs(
+    idx: mallow.ir.ModuleIndex,
+    pr: mallow.ir.IrProc,
+    summaries: Map<str, CalleeSummary>,
+    cfg: VerifyConfig
+) -> InferResult {
+    let nb = pr.blocks.len()
+    let diags: Vec<mallow.diag.Diag> = []
+    let pdom = compute_postdom(pr)
+    if nb == 0 || (pr.kind is .Unsafe) {
+        return InferResult { invs: Vec.filled(nb, .None), pdom, diags }
+    }
+
+    let def_op = build_def_op_map(pr)
+    let cfg_info = find_loop_headers_and_rpo(pr)
+    let headers = cfg_info.0
+    let rpo_rank = cfg_info.1
+    let out_edges: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for ei in 0..pr.edges.len() {
+        out_edges[pr.edges[ei].from.idx.to_u64()].push(ei)
+    }
+
+    let invs: Vec<Option<BlockInv>> = Vec.filled(nb, .None)
+    invs[0] = .Some(build_entry_inv(idx, pr))
+
+    let visits: Vec<u32> = Vec.filled(nb, 0u32)
+    let pending: Vec<u64> = [0]
+    let in_q: Vec<bool> = Vec.filled(nb, false)
+    in_q[0] = true
+    let steps: u32 = 0
+    let dummy_tot: u32 = 0
+    let dummy_eli: u32 = 0
+    let dummy_diags: Vec<mallow.diag.Diag> = []
+
+    while !pending.is_empty() {
+        steps += 1
+        if steps > cfg.max_steps {
+            diags.push(mallow.diag.Diag.with_help(
+                "E0341", pr.span,
+                "verifier fixpoint step cap (${cfg.max_steps}) exceeded in '${pr.name}' (fail-closed)",
+                "simplify loop control flow or add explicit loop guards"
+            ))
+            return InferResult { invs, pdom, diags }
+        }
+        // Pop queued block with smallest Reverse Post-Order rank so predecessors settle before merges!
+        let best_pos: u64 = 0
+        let best_rank: u32 = rpo_rank[pending[0]]
+        for k in 1..pending.len() {
+            let rk = rpo_rank[pending[k]]
+            if rk < best_rank {
+                best_rank = rk
+                best_pos = k
+            }
+        }
+        let bi = pending[best_pos]
+        let last_idx = pending.len() - 1
+        pending[best_pos] = pending[last_idx]
+        pending.truncate(last_idx)
+        in_q[bi] = false
+        let .Some(start_inv) = invs[bi] else { continue }
+        let st = start_inv.clone()
+        let blk = pr.blocks[bi]
+        let s = blk.op_start.to_u64()
+        let e = s + blk.op_len.to_u64()
+        for oi in s..e {
+            let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+            let was_bottom = st.dbm.is_bottom
+            step_op(
+                mut st, idx, pr, def_op, pr.ops[oi], sp, summaries, false,
+                mut dummy_tot, mut dummy_eli, mut dummy_diags
+            )
+            if !was_bottom && st.dbm.is_bottom {
+                st.dbm = Dbm.empty()
+            }
+        }
+
+        for ei in out_edges[bi] {
+            let edge = pr.edges[ei]
+            let dst_bi = edge.to.idx.to_u64()
+            let refined = apply_edge_transfer(st, pr, edge, def_op, pdom)
+            if refined.dbm.is_bottom { continue }
+
+            let updated = false
+            if invs[dst_bi] is .Some(prev) {
+                if !BlockInv.subsumed_by(refined, prev) {
+                    visits[dst_bi] += 1
+                    let merged = merge_block_inv(prev, refined, headers[dst_bi] && visits[dst_bi] >= 2)
+                    invs[dst_bi] = .Some(move merged)
+                    updated = true
+                }
+            } else {
+                invs[dst_bi] = .Some(move refined)
+                updated = true
+            }
+            if updated && !in_q[dst_bi] {
+                in_q[dst_bi] = true
+                pending.push(dst_bi)
+            }
+        }
+    }
+
+    InferResult { invs, pdom, diags }
+}
+
+priv fn join_caps(a: Map<u32, RegCap>, b: Map<u32, RegCap>) -> Map<u32, RegCap> {
+    let caps: Map<u32, RegCap> = Map.new()
+    for k in a.keys_view() {
+        let .Some(ca) = a.get_view(k) else { continue }
+        let .Some(cb) = b.get_view(k) else { continue }
+        let j = RegCap.join(ca, cb)
+        if !(j is .RawPtr) { caps.insert(k, move j) }
+    }
+    caps
+}
+
+priv fn join_tags(a: Map<u32, PoolTag>, b: Map<u32, PoolTag>) -> Map<u32, PoolTag> {
+    let tags: Map<u32, PoolTag> = Map.new()
+    for k in a.keys_view() {
+        let .Some(ta) = a.get_view(k) else { continue }
+        let .Some(tb) = b.get_view(k) else { continue }
+        let j = PoolTag.join(ta, tb)
+        if !(j is .Conflict) { tags.insert(k, move j) }
+    }
+    tags
+}
+
+priv fn merge_block_inv(a: BlockInv, b: BlockInv, widen: bool) -> BlockInv {
+    let tnums: Map<u32, Tnum> = Map.new()
+    for k in a.tnums.keys_view() {
+        let .Some(ta) = a.tnums.get_cloned(k) else { continue }
+        let .Some(tb) = b.tnums.get_cloned(k) else { continue }
+        let j = if widen { Tnum.widen(ta, tb) } else { Tnum.join(ta, tb) }
+        if j != Tnum.unknown() { tnums.insert(k, j) }
+    }
+    let nu: Set<u32> = Set.new()
+    for v in a.non_uniform.items_view() { let _ = nu.insert(v) }
+    for v in b.non_uniform.items_view() { let _ = nu.insert(v) }
+    let div: Set<u32> = Set.new()
+    for v in a.div_origins.items_view() { let _ = div.insert(v) }
+    for v in b.div_origins.items_view() { let _ = div.insert(v) }
+
+    let excluded_divisors: Set<(u32, i64)> = Set.new()
+    for fact in a.excluded_divisors.items_view() {
+        if b.excluded_divisors.contains(fact) { let _ = excluded_divisors.insert(fact) }
+    }
+    // Exact sums survive a loop join only when both incoming paths agree.
+    // Constant slack remains in the DBM and follows the usual widening.
+    let mask_prefixes: Map<u8, (u32, u32)> = Map.new()
+    for k in a.mask_prefixes.keys_view() {
+        if a.mask_prefixes.get_cloned(k) is .Some(p) && b.mask_prefixes.get_cloned(k) == .Some(p) {
+            mask_prefixes.insert(k, p)
+        }
+    }
+    let limits = a.limits.filter { sum => b.limits.contains(sum) }
+    BlockInv {
+        excluded_divisors
+        mask_prefixes
+        limits
+        dbm: if widen { Dbm.widen(a.dbm, b.dbm) } else { Dbm.join(a.dbm, b.dbm) }
+        tnums
+        caps: join_caps(a.caps, b.caps)
+        pool_tags: join_tags(a.pool_tags, b.pool_tags)
+        slot_caps: join_caps(a.slot_caps, b.slot_caps)
+        slot_tags: join_tags(a.slot_tags, b.slot_tags)
+        in_flight: InFlightState.join(a.in_flight, b.in_flight)
+        ymm_live: a.ymm_live || b.ymm_live
+        non_uniform: nu
+        div_origins: div
+    }
+}
+
+priv fn find_loop_headers_and_rpo(pr: mallow.ir.IrProc) -> (Vec<bool>, Vec<u32>) {
+    let nb = pr.blocks.len()
+    let headers: Vec<bool> = Vec.filled(nb, false)
+    let adj: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for e in pr.edges { adj[e.from.idx.to_u64()].push(e.to.idx.to_u64()) }
+    let color: Vec<u8> = Vec.filled(nb, 0u8)
+    let postorder: Vec<u64> = []
+    if nb > 0 { dfs_headers_rpo(0, adj, mut color, mut headers, mut postorder) }
+    let rpo_rank: Vec<u32> = Vec.filled(nb, nb.to_u32())
+    let npo = postorder.len()
+    for i in 0..npo {
+        let bi = postorder[npo - 1 - i]
+        rpo_rank[bi] = i.to_u32()
+    }
+    (headers, rpo_rank)
+}
+
+priv fn dfs_headers_rpo(
+    u: u64,
+    adj: Vec<Vec<u64>>,
+    mut color: Vec<u8>,
+    mut headers: Vec<bool>,
+    mut postorder: Vec<u64>
+) {
+    color[u] = 1
+    for v in adj[u] {
+        if color[v] == 1 {
+            headers[v] = true
+        } else if color[v] == 0 {
+            dfs_headers_rpo(v, adj, mut color, mut headers, mut postorder)
+        }
+    }
+    color[u] = 2
+    postorder.push(u)
+}
+
+priv fn compute_postdom(pr: mallow.ir.IrProc) -> Vec<Set<u32>> {
+    let nb = pr.blocks.len()
+    let succs: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for e in pr.edges {
+        let u = e.from.idx.to_u64()
+        let v = e.to.idx.to_u64()
+        if !succs[u].contains(v) { succs[u].push(v) }
+    }
+    let all_nodes: Set<u32> = Set.new()
+    for i in 0..nb { let _ = all_nodes.insert(i.to_u32()) }
+    let pdom: Vec<Set<u32>> = []
+    for i in 0..nb {
+        if succs[i].is_empty() {
+            let s: Set<u32> = Set.new()
+            let _ = s.insert(i.to_u32())
+            pdom.push(move s)
+        } else {
+            pdom.push(all_nodes.clone())
+        }
+    }
+    let changed = true
+    let iter: u32 = 0
+    while changed && iter < 64 {
+        changed = false
+        iter += 1
+        let bi = nb
+        while bi > 0 {
+            bi -= 1
+            if succs[bi].is_empty() { continue }
+            let inter = pdom[succs[bi][0]].clone()
+            for k in 1..succs[bi].len() {
+                let next_s = pdom[succs[bi][k]]
+                let kept: Set<u32> = Set.new()
+                for w in inter.items_view() {
+                    if next_s.contains(w) { let _ = kept.insert(w) }
+                }
+                inter = kept
+            }
+            let _ = inter.insert(bi.to_u32())
+            if inter.len() != pdom[bi].len() {
+                pdom[bi] = move inter
+                changed = true
+            }
+        }
+    }
+    pdom
+}
+
+// =========================================================================
+// Untrusted Join & Widening Operators (kept strictly outside Trusted Kernel!)
+// =========================================================================
+
+/// Fast O(|E1| + |E2|) sorted two-pointer DBM join:
+/// - Matches every edge present in BOTH canonically sorted edge arrays in O(1) (`max(c1, c2)`).
+/// - For edges present in only one side (where `lhs != ZERO_NODE && rhs != ZERO_NODE`), checks the
+///   direct 1-hop `ZERO_NODE` interval bound (`upper(lhs) - lower(rhs)`) in O(log |E|) without ever
+///   scanning `deg(ZERO_NODE)` or shifting `Vec<DbmEdge>`!
+pub fn Dbm.join(a: Dbm, b: Dbm) -> Dbm {
+    if a.is_bottom { return b.clone() }
+    if b.is_bottom { return a.clone() }
+    let edges: Vec<DbmEdge> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let na = a.edges.len()
+    let nb = b.edges.len()
+    while i < na && j < nb {
+        let ea = a.edges[i]
+        let eb = b.edges[j]
+        if ea.lhs == eb.lhs && ea.rhs == eb.rhs {
+            let m = if ea.bound >= eb.bound { ea.bound } else { eb.bound }
+            edges.push(DbmEdge { lhs: ea.lhs, rhs: ea.rhs, bound: m })
+            i += 1
+            j += 1
+        } else if ea.lhs < eb.lhs || (ea.lhs == eb.lhs && ea.rhs < eb.rhs) {
+            join_edge(mut edges, ea, b)
+            i += 1
+        } else {
+            join_edge(mut edges, eb, a)
+            j += 1
+        }
+    }
+    while i < na {
+        let ea = a.edges[i]
+        join_edge(mut edges, ea, b)
+        i += 1
+    }
+    while j < nb {
+        let eb = b.edges[j]
+        join_edge(mut edges, eb, a)
+        j += 1
+    }
+    Dbm { edges, is_bottom: false }
+}
+
+/// Fast O(|E1| + |E2|) sorted two-pointer DBM widening operator.
+pub fn Dbm.widen(prev: Dbm, next: Dbm) -> Dbm {
+    if prev.is_bottom { return next.clone() }
+    if next.is_bottom { return prev.clone() }
+    let edges: Vec<DbmEdge> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let np = prev.edges.len()
+    let nn = next.edges.len()
+    while i < np && j < nn {
+        let ep = prev.edges[i]
+        let en = next.edges[j]
+        if ep.lhs == en.lhs && ep.rhs == en.rhs {
+            if en.bound <= ep.bound {
+                edges.push(ep)
+            } else if ep.rhs == ZERO_NODE && en.bound <= U32_MAX_U64.to_i64() {
+                // Widen a growing upper bound to the 32-bit threshold before
+                // dropping it. Both inputs prove this bound independently of
+                // the declared type, and replay checks every incoming edge.
+                edges.push(DbmEdge { lhs: ep.lhs, rhs: ZERO_NODE, bound: U32_MAX_U64.to_i64() })
+            } else if ep.rhs != ZERO_NODE && ep.bound <= 0 && en.bound <= 0 {
+                edges.push(DbmEdge { lhs: ep.lhs, rhs: ep.rhs, bound: 0 })
+            }
+            i += 1
+            j += 1
+        } else if ep.lhs < en.lhs || (ep.lhs == en.lhs && ep.rhs < en.rhs) {
+            widen_edge(mut edges, ep, next)
+            i += 1
+        } else {
+            widen_new_edge(mut edges, en, prev)
+            j += 1
+        }
+    }
+    while i < np {
+        let ep = prev.edges[i]
+        widen_edge(mut edges, ep, next)
+        i += 1
+    }
+    while j < nn {
+        let en = next.edges[j]
+        widen_new_edge(mut edges, en, prev)
+        j += 1
+    }
+    Dbm { edges, is_bottom: false }
+}
+
+priv fn join_edge(mut edges: Vec<DbmEdge>, edge: DbmEdge, other: Dbm) {
+    if edge.lhs != ZERO_NODE && edge.rhs != ZERO_NODE {
+        if other.direct_zero_dist(edge.lhs, edge.rhs) is .Some(bound) {
+            edges.push(DbmEdge { lhs: edge.lhs, rhs: edge.rhs, bound: std.num.max(edge.bound, bound) })
+        }
+    }
+}
+
+priv fn widen_edge(mut edges: Vec<DbmEdge>, edge: DbmEdge, other: Dbm) {
+    if edge.lhs != ZERO_NODE && edge.rhs != ZERO_NODE {
+        if other.direct_zero_dist(edge.lhs, edge.rhs) is .Some(cn) && cn <= edge.bound {
+            edges.push(edge)
+        }
+    }
+}
+
+priv fn widen_new_edge(mut edges: Vec<DbmEdge>, edge: DbmEdge, other: Dbm) {
+    if edge.lhs != ZERO_NODE && edge.rhs != ZERO_NODE && edge.bound <= 0 {
+        if other.direct_zero_dist(edge.lhs, edge.rhs) is .Some(cp) && cp <= 0 {
+            edges.push(DbmEdge { lhs: edge.lhs, rhs: edge.rhs, bound: 0 })
+        }
+    }
+}
+
+pub fn Tnum.join(a: Tnum, b: Tnum) -> Tnum {
+    let mu = a.mask | b.mask | (a.value ^ b.value)
+    Tnum { value: a.value & (~mu), mask: mu }
+}
+
+pub fn Tnum.widen(prev: Tnum, next: Tnum) -> Tnum {
+    if prev == next { return prev }
+    let j = Tnum.join(prev, next)
+    let low_zero: u64 = 0
+    let bit: u64 = 1
+    while bit != 0 && (j.value & bit) == 0 && (j.mask & bit) == 0 {
+        low_zero = low_zero | bit
+        bit = bit << 1
+    }
+    Tnum { value: 0, mask: ~low_zero }
+}
+
+pub fn RegCap.join(a: RegCap, b: RegCap) -> RegCap {
+    match a {
+        .Int => if b is .Int { .Int } else { .RawPtr }
+        .RawPtr => .RawPtr
+        .SlicePtr { obj: o1, elem_size: e1, is_mut: m1, len_vid: l1, elem_is_ptr: p1, elem_align: a1 } => {
+            if b is .SlicePtr { obj: o2, elem_size: e2, is_mut: m2, len_vid: l2, elem_is_ptr: p2, elem_align: a2 }
+                && o1 == o2 && e1 == e2 && l1 == l2 && p1 == p2 && a1 == a2 {
+                return .SlicePtr { obj: o1, elem_size: e1, is_mut: m1 && m2, len_vid: l1, elem_is_ptr: p1, elem_align: a1 }
+            }
+            .RawPtr
+        }
+        .PoolPtr { obj: o1, layout: ly1, elem_size: e1, is_mut: m1, len_vid: l1 } => {
+            if b is .PoolPtr { obj: o2, layout: ly2, elem_size: e2, is_mut: m2, len_vid: l2 }
+                && o1 == o2 && ly1 == ly2 && e1 == e2 && l1 == l2 {
+                return .PoolPtr { obj: o1, layout: ly1.clone(), elem_size: e1, is_mut: m1 && m2, len_vid: l1 }
+            }
+            .RawPtr
+        }
+        .TypedPtr { obj: o1, layout: ly1, min_bytes: mb1, is_mut: m1 } => {
+            if b is .TypedPtr { obj: o2, layout: ly2, min_bytes: mb2, is_mut: m2 } && o1 == o2 && ly1 == ly2 {
+                let mb = if mb1 <= mb2 { mb1 } else { mb2 }
+                return .TypedPtr { obj: o1, layout: ly1.clone(), min_bytes: mb, is_mut: m1 && m2 }
+            }
+            .RawPtr
+        }
+        .VramPtr { obj: o1, elem_size: e1, is_mut: m1, len_vid: l1 } => {
+            if b is .VramPtr { obj: o2, elem_size: e2, is_mut: m2, len_vid: l2 }
+                && o1 == o2 && e1 == e2 && l1 == l2 {
+                return .VramPtr { obj: o1, elem_size: e1, is_mut: m1 && m2, len_vid: l1 }
+            }
+            .RawPtr
+        }
+        .StackSlot { slot_id: s1 } => if b is .StackSlot { slot_id: s2 } && s1 == s2 { .StackSlot { slot_id: s1 } } else { .RawPtr }
+        .GlobalPtr { gid: g1, size: sz1, is_mut: m1 } => {
+            if b is .GlobalPtr { gid: g2, size: sz2, is_mut: m2 } && g1 == g2 && sz1 == sz2 {
+                return .GlobalPtr { gid: g1, size: sz1, is_mut: m1 && m2 }
+            }
+            .RawPtr
+        }
+    }
+}
+
+pub fn InFlightState.join(a: InFlightState, b: InFlightState) -> InFlightState {
+    let io: Set<u32> = Set.new()
+    for x in a.io.items_view() { let _ = io.insert(x) }
+    for x in b.io.items_view() { let _ = io.insert(x) }
+    let gpu: Set<u32> = Set.new()
+    for x in a.gpu.items_view() { let _ = gpu.insert(x) }
+    for x in b.gpu.items_view() { let _ = gpu.insert(x) }
+    InFlightState { io, gpu }
+}

@@ -1,0 +1,100 @@
+// examples/assemblium/test_native.mlw
+// Zero-libc Linux x86-64 test binary linking directly against Mallow's `mem.o` and `sys.o`!
+// Proves: mmap, arena_init (aligned!), arena_alloc, u64 wraparound rejection,
+// arena_strdup + mem_cmp, Goose <ArenaScope> O(1) teardown, arena_free, sys_write, sys_exit_group.
+
+target x86_64;
+import "abi.mlw";
+
+import extern "sys.mlw";
+import extern "mem.mlw";
+
+global g_test_arena: Arena;
+
+rodata msg_ok: bytes = "MALLOW_NATIVE_OK\n";
+rodata sample_str: bytes = "mallow_browser";
+
+export unsafe proc _start() {
+  // Align stack for SysV64 calls (Linux _start enters with rsp % 16 == 0)
+  // 1. arena_init(&g_test_arena, 8192)
+  lea rdi, [rel g_test_arena];
+  mov rsi, 8192;
+  call arena_init;
+  test rax, rax;
+  jnz .fail_1;
+
+  // 2. Normal arena_alloc(32) -> must return non-null
+  lea rdi, [rel g_test_arena];
+  mov rsi, 32;
+  call arena_alloc;
+  test rax, rax;
+  jz .fail_2;
+
+  // 3. Overflow test: arena_alloc(0xfffffffffffffff0) -> MUST return 0 (no wraparound!)
+  lea rdi, [rel g_test_arena];
+  mov rsi, -16;
+  call arena_alloc;
+  test rax, rax;
+  jnz .fail_3;
+
+  // 4. arena_strdup("mallow_browser", 16) + mem_cmp == 0
+  lea rdi, [rel g_test_arena];
+  lea rsi, [rel sample_str];
+  mov rdx, 16;
+  call arena_strdup;
+  test rax, rax;
+  jz .fail_4;
+  mov rdi, rax;
+  lea rsi, [rel sample_str];
+  mov rdx, 16;
+  call mem_cmp;
+  test rax, rax;
+  jnz .fail_5;
+
+  // 5. Goose <ArenaScope> test: used watermark BEFORE == used watermark AFTER, returns 42!
+  lea r12, [rel g_test_arena];
+  mov r13, [r12 + 8];
+  mov rdi, r12;
+  mov rsi, 42;
+  call arena_scoped_scratch_sum;
+  cmp rax, 42;
+  jne .fail_6;
+  mov r14, [r12 + 8];
+  cmp r13, r14;
+  jne .fail_7;
+
+  // 6. arena_free
+  mov rdi, r12;
+  call arena_free;
+
+  // Print success banner & exit(0)
+  mov rdi, STDOUT_FD;
+  lea rsi, [rel msg_ok];
+  mov rdx, 19;
+  call sys_write;
+
+  xor edi, edi;
+  call sys_exit_group;
+
+.fail_1:
+  mov rdi, 1;
+  call sys_exit_group;
+.fail_2:
+  mov rdi, 2;
+  call sys_exit_group;
+.fail_3:
+  mov rdi, 3;
+  call sys_exit_group;
+.fail_4:
+  mov rdi, 4;
+  call sys_exit_group;
+.fail_5:
+  mov rdi, 5;
+  call sys_exit_group;
+.fail_6:
+  mov rdi, 6;
+  call sys_exit_group;
+.fail_7:
+  mov rdi, 7;
+  call sys_exit_group;
+}

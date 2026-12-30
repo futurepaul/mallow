@@ -1,0 +1,861 @@
+namespace mallow.runtime
+
+/// One frozen input argument for a behavioral freeze vector.
+pub enum FreezeArg {
+    Scalar(u64)
+    Slice { bytes: Vec<u8>, elem_size: u32, is_mut: bool }
+}
+
+/// One deterministic test vector in a behavioral freeze ledger.
+pub struct FreezeCase {
+    pub id: u32
+    pub label: str
+    pub args: Vec<FreezeArg>
+}
+
+/// Recorded bit-exact output for one freeze vector (return value + mutated output slice bytes + SHA-256).
+pub struct FreezeOutcome {
+    pub id: u32
+    pub ret_val: u64
+    pub mut_bytes: Vec<u8>
+    pub sha256: str
+}
+
+/// Complete behavioral freeze ledger for one exported Mallow procedure.
+pub struct FreezeLedger {
+    pub proc_name: str
+    pub signature: str
+    pub cases: Vec<FreezeCase>
+    pub outcomes: Vec<FreezeOutcome>
+    pub ledger_sha256: str
+}
+
+/// Result of verifying a candidate procedure against a frozen ledger or baseline module.
+pub struct FreezeVerifyReport {
+    pub proc_name: str
+    pub total_cases: u32
+    pub passed_cases: u32
+    pub ledger_sha256: str
+    pub mismatch: Option<str>
+}
+
+/// Pure-Blood FIPS 180-4 SHA-256 digest returning lowercase 64-character hex.
+pub fn sha256_hex(input: Vec<u8>) -> str {
+    let k: Vec<u32> = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+    ]
+
+    let msg: Vec<u8> = input.clone()
+    let bit_len: u64 = msg.len() * 8
+    msg.push(0x80u8)
+    while (msg.len() % 64) != 56 {
+        msg.push(0u8)
+    }
+    for s in 0..8 {
+        let shift = (7 - s) * 8
+        msg.push(((bit_len >> shift) & 0xFF).to_u8())
+    }
+
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let w: Vec<u32> = Vec.filled(64, 0u32)
+    let off: u64 = 0
+    while off < msg.len() {
+        for i in 0..16 {
+            let b = off + i * 4
+            w[i] = (msg[b].to_u32() << 24)
+                | (msg[b + 1].to_u32() << 16)
+                | (msg[b + 2].to_u32() << 8)
+                | msg[b + 3].to_u32()
+        }
+        for i in 16..64 {
+            let w15 = w[i - 15]
+            let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+            let w2 = w[i - 2]
+            let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+            w[i] = u32_add(u32_add(w[i - 16], s0), u32_add(w[i - 7], s1))
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        for i in 0..64 {
+            let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+            let temp1 = u32_add(u32_add(u32_add(h, s1), ch), u32_add(k[i], w[i]))
+            let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = u32_add(s0, maj)
+
+            h = g
+            g = f
+            f = e
+            e = u32_add(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = u32_add(temp1, temp2)
+        }
+        h0 = u32_add(h0, a)
+        h1 = u32_add(h1, b)
+        h2 = u32_add(h2, c)
+        h3 = u32_add(h3, d)
+        h4 = u32_add(h4, e)
+        h5 = u32_add(h5, f)
+        h6 = u32_add(h6, g)
+        h7 = u32_add(h7, h)
+        off += 64
+    }
+
+    let out: str = ""
+    append_u32_hex(mut out, h0)
+    append_u32_hex(mut out, h1)
+    append_u32_hex(mut out, h2)
+    append_u32_hex(mut out, h3)
+    append_u32_hex(mut out, h4)
+    append_u32_hex(mut out, h5)
+    append_u32_hex(mut out, h6)
+    append_u32_hex(mut out, h7)
+    out
+}
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+priv fn u32_add(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hex_nibble(n: u32) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+priv fn append_u32_hex(mut out: str, v: u32) {
+    let bs: Vec<u8> = []
+    for i in 0u32..8u32 {
+        let shift = (7u32 - i) * 4u32
+        bs.push(hex_nibble((v >> shift) & 0xFu32))
+    }
+    out.push(std.text.from_utf8_lossy(bs.view_of()))
+}
+
+/// Encode bytes as lowercase hex string.
+pub fn bytes_to_hex(data: Vec<u8>) -> str {
+    if data.is_empty() { return "-" }
+    let bs: Vec<u8> = Vec.with_capacity(data.len() * 2)
+    for b in data {
+        bs.push(hex_nibble((b >> 4).to_u32()))
+        bs.push(hex_nibble((b & 0xFu8).to_u32()))
+    }
+    std.text.from_utf8_lossy(bs.view_of())
+}
+
+/// Decode a lowercase/uppercase hex string (or `"-"` for empty) to bytes.
+pub fn hex_to_bytes(s: str) -> Result<Vec<u8>, str> {
+    let t = s.trim()
+    if t.is_empty() || t == "-" { return .Ok([]) }
+    let bs = std.bytes.of_str(t)
+    if (bs.len() % 2) != 0 {
+        return .Err("odd hex length in freeze ledger")
+    }
+    let out: Vec<u8> = Vec.with_capacity(bs.len() / 2)
+    let i: u64 = 0
+    while i < bs.len() {
+        let .Some(hi) = parse_hex_digit(bs[i]) else { return .Err("invalid hex char in freeze ledger") }
+        let .Some(lo) = parse_hex_digit(bs[i + 1]) else { return .Err("invalid hex char in freeze ledger") }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    .Ok(out)
+}
+
+priv fn parse_hex_digit(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u32()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u32()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u32()) }
+    .None
+}
+
+/// Canonical textual ABI signature of an `IrProc` stored inside `.freeze` files.
+pub fn freeze_proc_signature(pr: mallow.ir.IrProc) -> str {
+    let out: str = "("
+    for i in 0..pr.abi_params.len() {
+        if i > 0 { out.push(",") }
+        out.push(pr.abi_params[i].ty.display())
+    }
+    out.push(")->")
+    out.push(pr.ret_ty.display())
+    out
+}
+
+priv fn find_export_proc(ir: mallow.ir.IrModule, proc_name: str) -> Result<mallow.ir.IrProc, str> {
+    for pr in ir.procs {
+        if pr.name == proc_name {
+            if !pr.is_export {
+                return .Err("proc '$proc_name' is not an `export proc` (only exported procs have a stable native ABI to freeze)")
+            }
+            return .Ok(pr.clone())
+        }
+    }
+    .Err("proc '$proc_name' not found in module")
+}
+
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn bytes_from_ascii(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0..v.len() { out.push(v[i]) }
+    out
+}
+
+priv fn make_slice_bytes(elem_size: u32, raw: Vec<u8>) -> Vec<u8> {
+    if elem_size <= 1 { return raw.clone() }
+    let es = elem_size.to_u64()
+    let rem = raw.len() % es
+    if rem == 0 { return raw.clone() }
+    let out = raw.clone()
+    for _ in 0..(es - rem) { out.push(0u8) }
+    out
+}
+
+/// Generate a rich deterministic corpus of edge cases + domain strings + seeded random fuzz vectors.
+pub fn generate_freeze_corpus(pr: mallow.ir.IrProc) -> Result<Vec<FreezeCase>, str> {
+    // Validate supported ABI types
+    for p in pr.abi_params {
+        match p.ty {
+            .Prim(pt) => {
+                if pt is .F16 | .F32 | .F32x4 | .U32x4 | .Void {
+                    return .Err("freeze does not yet support parameter '${p.name}: ${p.ty.display()}'")
+                }
+            }
+            .Enum { .. } | .Index { .. } => {}
+            .Slice { elem_size, .. } => {
+                if elem_size != 1 && elem_size != 2 && elem_size != 4 && elem_size != 8 {
+                    return .Err("freeze supports slice element sizes 1/2/4/8 (got ${elem_size} for '${p.name}')")
+                }
+            }
+            .Ptr { .. } | .Array { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => {
+                return .Err("freeze does not support parameter '${p.name}: ${p.ty.display()}'")
+            }
+        }
+    }
+
+    let edge_samples: Vec<Vec<u8>> = [
+        [],
+        [0u8],
+        [0xFFu8],
+        bytes_from_ascii("A"),
+        bytes_from_ascii("="),
+        bytes_from_ascii("AA=="),
+        bytes_from_ascii("AAA="),
+        bytes_from_ascii("AAAA"),
+        bytes_from_ascii("TWFu"),
+        bytes_from_ascii("SGVsbG8="),
+        bytes_from_ascii("SGVsbG8h"),
+        bytes_from_ascii("Zm9vYmFy"),
+        bytes_from_ascii("+/98"),
+        bytes_from_ascii("Hello+World%20%2F%7a"),
+        bytes_from_ascii("%ZZ"),
+        bytes_from_ascii("%2"),
+        bytes_from_ascii("AbCdEf0123456789"),
+        [0u8, 1u8, 2u8, 3u8, 4u8, 255u8, 128u8],
+        [65u8, 66u8, 67u8, 61u8, 65u8],
+        [0xFFu8, 0x00u8, 0x7Fu8, 0x80u8, 0x01u8]
+    ]
+    let edge_labels: Vec<str> = [
+        "empty", "len1_zero", "len1_max", "len1_A", "len1_pad",
+        "b64_AA_pad2", "b64_AAA_pad1", "b64_AAAA", "b64_Man",
+        "b64_Hello_pad", "b64_HelloBang", "b64_foobar", "b64_plus_slash",
+        "pct_hello_world", "pct_bad_hex", "pct_truncated", "ascii_mixed",
+        "odd_len7_bytes", "mid_pad_bytes", "high_bit_bytes"
+    ]
+    let scalar_edges: Vec<u64> = [
+        0u64, 1u64, 2u64, 3u64, 7u64, 8u64, 15u64, 16u64,
+        31u64, 63u64, 64u64, 127u64, 128u64, 255u64, 256u64, 1024u64,
+        0x7FFF_FFFFu64, 0x8000_0000u64, 0xFFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64
+    ]
+    let b64_alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+    let cases: Vec<FreezeCase> = []
+    let next_id: u32 = 0
+
+    // 1. Edge-case suite (20 deterministic vectors)
+    for ei in 0..edge_samples.len() {
+        let args: Vec<FreezeArg> = []
+        for pi in 0..pr.abi_params.len() {
+            let p = pr.abi_params[pi]
+            if p.ty is .Slice { elem_size, is_mut, .. } {
+                if is_mut {
+                    // Cover tight capacity (0, 1, 2) on first few edge cases, generous capacity (64) otherwise
+                    let cap: u64 = if ei == 0 { 0 } else if ei == 1 { 1 } else if ei == 2 { 2 } else { 64 }
+                    let byte_cap = cap * elem_size.to_u64()
+                    args.push(.Slice { bytes: Vec.filled(byte_cap, 0xA5u8), elem_size, is_mut: true })
+                } else {
+                    let sample_idx = if pi == 0 {
+                        ei
+                    } else if (ei % 3) == 0 {
+                        ei
+                    } else {
+                        (ei + pi * 5) % edge_samples.len()
+                    }
+                    args.push(.Slice { bytes: make_slice_bytes(elem_size, edge_samples[sample_idx]), elem_size, is_mut: false })
+                }
+            } else {
+                let sv = scalar_edges[(ei + pi * 3) % scalar_edges.len()]
+                args.push(.Scalar(sv))
+            }
+        }
+        cases.push(FreezeCase { id: next_id, label: edge_labels[ei].clone(), args })
+        next_id += 1
+    }
+
+    // 2. Seeded deterministic random fuzz vectors (28 cases: 14 valid-alphabet + 14 arbitrary bytes)
+    let rng: u64 = 0xC001_0001_5EED_BEEFu64
+    for fi in 0..28 {
+        let args: Vec<FreezeArg> = []
+        let valid_b64 = fi < 14
+        for pi in 0..pr.abi_params.len() {
+            let p = pr.abi_params[pi]
+            if p.ty is .Slice { elem_size, is_mut, .. } {
+                if is_mut {
+                    let cap_choice = xorshift64(mut rng) % 4
+                    let cap: u64 = if cap_choice == 0 { 4 } else if cap_choice == 1 { 16 } else { 64 }
+                    args.push(.Slice { bytes: Vec.filled(cap * elem_size.to_u64(), 0xA5u8), elem_size, is_mut: true })
+                } else {
+                    let n_elems: u64 = if valid_b64 {
+                        // Multiples of 4 plus occasional odd lengths
+                        let q = (xorshift64(mut rng) % 10) + 1
+                        if (fi % 5) == 0 { q * 4 + 1 } else { q * 4 }
+                    } else {
+                        xorshift64(mut rng) % 37
+                    }
+                    let n_bytes = n_elems * elem_size.to_u64()
+                    let buf: Vec<u8> = Vec.with_capacity(n_bytes)
+                    for bi in 0..n_bytes {
+                        let r = xorshift64(mut rng)
+                        if valid_b64 {
+                            // Occasional trailing '=' padding on last 1..2 chars
+                            if n_bytes >= 4 && bi >= n_bytes - 2 && (fi % 3) == 0 && (bi == n_bytes - 1 || (fi % 6) == 0) {
+                                buf.push(61u8)
+                            } else {
+                                buf.push(b64_alpha[r % 64])
+                            }
+                        } else {
+                            buf.push((r & 0xFF).to_u8())
+                        }
+                    }
+                    args.push(.Slice { bytes: buf, elem_size, is_mut: false })
+                }
+            } else {
+                let r = xorshift64(mut rng)
+                args.push(.Scalar(r))
+            }
+        }
+        let lbl = if valid_b64 { "fuzz_b64_$fi" } else { "fuzz_raw_$fi" }
+        cases.push(FreezeCase { id: next_id, label: lbl, args })
+        next_id += 1
+    }
+
+    .Ok(cases)
+}
+
+/// Compile `ir` to native x86-64 `.o`, execute `proc_name` across every case in `cases`,
+/// and capture bit-exact return values + mutated slice bytes + per-case SHA-256 digests.
+pub fn run_freeze_cases(
+    ir: mallow.ir.IrModule,
+    proc_name: str,
+    cases: Vec<FreezeCase>
+) -> Result<Vec<FreezeOutcome>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pr = match find_export_proc(ir, proc_name) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if !(ir.target is .X86_64) {
+        return .Err("behavioral freeze native execution currently requires x86_64 target (got ${ir.target.name()})")
+    }
+
+    let cg = mallow.verify.analyze_callgraph(ir, 0)
+    let xm = mallow.emit.lower_to_x86(ir, cg) catch {
+        mallow.emit.X86LowerError { message } => return .Err(message)
+    }
+    let gas = mallow.emit.emit_gas(xm)
+
+    let c_src = generate_freeze_c_driver(pr, cases)
+
+    let tmp_dir = std.r#test.TempDir.with_prefix("mallow_freeze_") catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to create temp freeze directory: $kind")
+        }
+    }
+    let dir_path = tmp_dir.path()
+    let s_path = std.path.join(dir_path, "mod.s")
+    let o_path = std.path.join(dir_path, "mod.o")
+    let c_path = std.path.join(dir_path, "driver.c")
+    let bin_path = std.path.join(dir_path, "driver")
+
+    let w1 = try std.sys.write_text(s_path, gas)
+    let w2 = try std.sys.write_text(c_path, c_src)
+    if w1.is_err() || w2.is_err() {
+        std.r#test.TempDir.close_quiet(move tmp_dir)
+        return .Err("failed to write temporary freeze assembly/driver files")
+    }
+
+    // 1. Assemble x86-64 GAS -> mod.o
+    let as_cmd = std.sys.command("as")
+    as_cmd.args = ["--64", "-o", o_path.clone(), s_path]
+    as_cmd.timeout_ns = 15_000_000_000
+    let _ = std.sys.Process.run(as_cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return .Err("failed to invoke `as`: $kind")
+        }
+        std.sys.Nonzero { output, .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return .Err("`as --64` failed assembling '$proc_name':\n${output.stderr}")
+        }
+    }
+
+    // 2. Compile & link C corpus runner against mod.o
+    let cc_cmd = std.sys.command("cc")
+    cc_cmd.args = ["-O2", "-o", bin_path.clone(), c_path, o_path]
+    cc_cmd.timeout_ns = 20_000_000_000
+    let _ = std.sys.Process.run(cc_cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return .Err("failed to invoke `cc`: $kind")
+        }
+        std.sys.Nonzero { output, .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return .Err("`cc` failed linking freeze runner:\n${output.stderr}")
+        }
+    }
+
+    // 3. Execute runner
+    let run_cmd = std.sys.command(bin_path)
+    run_cmd.timeout_ns = 15_000_000_000
+    let out = std.sys.Process.run(run_cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return .Err("failed to execute freeze runner: $kind")
+        }
+        std.sys.Nonzero { output, .. } => {
+            std.r#test.TempDir.close_quiet(move tmp_dir)
+            return .Err("freeze runner crashed or exited non-zero:\n${output.stderr}")
+        }
+    }
+    std.r#test.TempDir.close_quiet(move tmp_dir)
+
+    parse_runner_outcomes(out.stdout, cases.len())
+}
+
+priv fn generate_freeze_c_driver(pr: mallow.ir.IrProc, cases: Vec<FreezeCase>) -> str {
+    let s: str = "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n"
+    // Prototype
+    let is_void = pr.ret_ty is .Prim(.Void)
+    s.push(if is_void { "extern void " } else { "extern uint64_t " })
+    s.push("${pr.name}(")
+    if pr.abi_params.is_empty() {
+        s.push("void")
+    } else {
+        for i in 0..pr.abi_params.len() {
+            if i > 0 { s.push(", ") }
+            let p = pr.abi_params[i]
+            if p.ty is .Slice { is_mut, .. } {
+                if is_mut {
+                    s.push("uint8_t *p${i}, uint64_t l${i}")
+                } else {
+                    s.push("const uint8_t *p${i}, uint64_t l${i}")
+                }
+            } else {
+                s.push("uint64_t a${i}")
+            }
+        }
+    }
+    s.push(");\n\n")
+    s.push("static void print_hex(const uint8_t *buf, size_t n) {\n")
+    s.push("    static const char hx[] = \"0123456789abcdef\";\n")
+    s.push("    for (size_t i = 0; i < n; i++) {\n")
+    s.push("        putchar(hx[(buf[i] >> 4) & 0xF]);\n")
+    s.push("        putchar(hx[buf[i] & 0xF]);\n")
+    s.push("    }\n")
+    s.push("}\n\n")
+    s.push("int main(void) {\n")
+    s.push("    static uint8_t dummy_zero[8] = {0};\n")
+    for c in cases {
+        s.push("    {\n")
+        for ai in 0..c.args.len() {
+            match c.args[ai] {
+                .Scalar(_) => {}
+                .Slice { bytes, .. } => {
+                    if bytes.is_empty() {
+                        s.push("        uint8_t *b${ai} = dummy_zero;\n")
+                    } else {
+                        s.push("        uint8_t b${ai}[${bytes.len()}] = {")
+                        for bi in 0..bytes.len() {
+                            if bi > 0 { s.push(",") }
+                            s.push("${bytes[bi]}")
+                        }
+                        s.push("};\n")
+                    }
+                }
+            }
+        }
+        if is_void {
+            s.push("        ${pr.name}(")
+        } else {
+            s.push("        uint64_t ret = ${pr.name}(")
+        }
+        for ai in 0..c.args.len() {
+            if ai > 0 { s.push(", ") }
+            match c.args[ai] {
+                .Scalar(v) => s.push("${v}ULL")
+                .Slice { bytes, elem_size, .. } => {
+                    let elem_len = if elem_size == 0 { 0u64 } else { bytes.len() / elem_size.to_u64() }
+                    s.push("b${ai}, ${elem_len}ULL")
+                }
+            }
+        }
+        s.push(");\n")
+        if is_void {
+            s.push("        uint64_t ret = 0;\n")
+        }
+        s.push("        printf(\"OUT ${c.id} %llu \", (unsigned long long)ret);\n")
+        let any_mut = false
+        for ai in 0..c.args.len() {
+            if c.args[ai] is .Slice { bytes, is_mut: true, .. } {
+                if !bytes.is_empty() {
+                    any_mut = true
+                    s.push("        print_hex(b${ai}, ${bytes.len()});\n")
+                }
+            }
+        }
+        if !any_mut {
+            s.push("        putchar('-');\n")
+        }
+        s.push("        putchar('\\n');\n")
+        s.push("    }\n")
+    }
+    s.push("    return 0;\n}\n")
+    s
+}
+
+priv fn parse_runner_outcomes(stdout: str, expected_count: u64) -> Result<Vec<FreezeOutcome>, str> {
+    let outcomes: Vec<FreezeOutcome> = []
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim()
+        if !line.starts_with("OUT ") { continue }
+        let parts = freeze_split_ws(line)
+        if parts.len() < 4 {
+            return .Err("malformed freeze runner output line: '$line'")
+        }
+        let id_opt: Option<u32> = try std.num.parse_u32(parts[1])
+        let ret_opt: Option<u64> = try std.num.parse_u64(parts[2])
+        let .Some(cid) = id_opt else { return .Err("invalid case id in runner output") }
+        let .Some(ret_val) = ret_opt else { return .Err("invalid ret value in runner output") }
+        let mut_bytes = match hex_to_bytes(parts[3]) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        let sha = compute_outcome_sha256(ret_val, mut_bytes)
+        outcomes.push(FreezeOutcome { id: cid, ret_val, mut_bytes, sha256: sha })
+    }
+    if outcomes.len() != expected_count {
+        return .Err("freeze runner produced ${outcomes.len()} outcomes (expected $expected_count)")
+    }
+    .Ok(outcomes)
+}
+
+priv fn compute_outcome_sha256(ret_val: u64, mut_bytes: Vec<u8>) -> str {
+    let payload: Vec<u8> = Vec.with_capacity(8 + mut_bytes.len())
+    for i in 0..8 {
+        payload.push(((ret_val >> (i * 8)) & 0xFF).to_u8())
+    }
+    for b in mut_bytes {
+        payload.push(b)
+    }
+    sha256_hex(payload)
+}
+
+priv fn compute_ledger_sha256(proc_name: str, sig: str, outcomes: Vec<FreezeOutcome>) -> str {
+    let buf: str = "$proc_name|$sig|"
+    for o in outcomes {
+        buf.push("${o.id}:${o.ret_val}:${o.sha256};")
+    }
+    let bv = std.bytes.of_str(buf)
+    let raw: Vec<u8> = Vec.with_capacity(bv.len())
+    for i in 0..bv.len() { raw.push(bv[i]) }
+    sha256_hex(raw)
+}
+
+/// Freeze the exact deterministic behavior of `proc_name` in `ir` into a `FreezeLedger`.
+pub fn freeze_proc(
+    ir: mallow.ir.IrModule,
+    proc_name: str
+) -> Result<FreezeLedger, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pr = match find_export_proc(ir, proc_name) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let sig = freeze_proc_signature(pr)
+    let cases = match generate_freeze_corpus(pr) {
+        .Ok(cs) => cs
+        .Err(e) => return .Err(e)
+    }
+    let outcomes = match run_freeze_cases(ir, proc_name, cases) {
+        .Ok(os) => os
+        .Err(e) => return .Err(e)
+    }
+    let lsha = compute_ledger_sha256(proc_name, sig, outcomes)
+    .Ok(FreezeLedger {
+        proc_name: proc_name.clone(),
+        signature: sig,
+        cases,
+        outcomes,
+        ledger_sha256: lsha
+    })
+}
+
+/// Serialize a `FreezeLedger` into the compact, self-contained `MALLOW_FREEZE_V2` text format.
+pub fn serialize_freeze_ledger(ledger: FreezeLedger) -> str {
+    let out: str = "MALLOW_FREEZE_V2\n"
+    out.push("proc ${ledger.proc_name}\n")
+    out.push("sig ${ledger.signature}\n")
+    out.push("cases ${ledger.cases.len()}\n")
+    out.push("ledger_sha256 ${ledger.ledger_sha256}\n")
+    for i in 0..ledger.cases.len() {
+        let c = ledger.cases[i]
+        let o = ledger.outcomes[i]
+        out.push("CASE ${c.id} ${c.label}\n")
+        for a in c.args {
+            match a {
+                .Scalar(v) => out.push("  ARG S $v\n")
+                .Slice { bytes, elem_size, is_mut } => {
+                    let kind = if is_mut { "M" } else { "R" }
+                    out.push("  ARG $kind $elem_size ${bytes_to_hex(bytes)}\n")
+                }
+            }
+        }
+        out.push("  OUT ${o.ret_val} ${o.sha256} ${bytes_to_hex(o.mut_bytes)}\n")
+    }
+    out.push("END\n")
+    out
+}
+
+/// Parse a `.freeze` ledger file back into a `FreezeLedger`.
+pub fn parse_freeze_ledger(text: str) -> Result<FreezeLedger, str> {
+    let lines = text.lines()
+    if lines.is_empty() || lines[0].trim() != "MALLOW_FREEZE_V2" {
+        return .Err("invalid .freeze header (expected MALLOW_FREEZE_V2)")
+    }
+    let proc_name: str = ""
+    let sig: str = ""
+    let ledger_sha: str = ""
+    let cases: Vec<FreezeCase> = []
+    let outcomes: Vec<FreezeOutcome> = []
+    let cur_id: Option<u32> = .None
+    let cur_label: str = ""
+    let cur_args: Vec<FreezeArg> = []
+
+    for li in 1..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() || line == "END" { continue }
+        let parts = freeze_split_ws(line)
+        if parts.is_empty() { continue }
+        let tag = parts[0]
+        if tag == "proc" && parts.len() >= 2 {
+            proc_name = parts[1].clone()
+        } else if line.starts_with("sig ") {
+            let tail: view str = line[4..]
+            sig = tail.to_owned().trim()
+        } else if tag == "cases" {
+            // informational count
+        } else if tag == "ledger_sha256" && parts.len() >= 2 {
+            ledger_sha = parts[1].clone()
+        } else if tag == "CASE" && parts.len() >= 3 {
+            let id_opt: Option<u32> = try std.num.parse_u32(parts[1])
+            let .Some(cid) = id_opt else { return .Err("bad CASE id on line ${li + 1}") }
+            cur_id = .Some(cid)
+            cur_label = parts[2].clone()
+            cur_args = []
+        } else if tag == "ARG" && parts.len() >= 3 {
+            let kind = parts[1]
+            if kind == "S" {
+                let v_opt: Option<u64> = try std.num.parse_u64(parts[2])
+                let .Some(v) = v_opt else { return .Err("bad scalar ARG on line ${li + 1}") }
+                cur_args.push(.Scalar(v))
+            } else if (kind == "R" || kind == "M") && parts.len() >= 4 {
+                let es_opt: Option<u32> = try std.num.parse_u32(parts[2])
+                let .Some(es) = es_opt else { return .Err("bad elem_size ARG on line ${li + 1}") }
+                let bs = match hex_to_bytes(parts[3]) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err(e)
+                }
+                cur_args.push(.Slice { bytes: bs, elem_size: es, is_mut: kind == "M" })
+            } else {
+                return .Err("malformed ARG on line ${li + 1}")
+            }
+        } else if tag == "OUT" && parts.len() >= 4 {
+            let .Some(cid) = cur_id else { return .Err("OUT before CASE on line ${li + 1}") }
+            let ret_opt: Option<u64> = try std.num.parse_u64(parts[1])
+            let .Some(ret_val) = ret_opt else { return .Err("bad OUT ret on line ${li + 1}") }
+            let sha = parts[2].clone()
+            let mb = match hex_to_bytes(parts[3]) {
+                .Ok(b) => b
+                .Err(e) => return .Err(e)
+            }
+            cases.push(FreezeCase { id: cid, label: cur_label.clone(), args: cur_args.clone() })
+            outcomes.push(FreezeOutcome { id: cid, ret_val, mut_bytes: mb, sha256: sha })
+            cur_id = .None
+        } else {
+            return .Err("unexpected line ${li + 1} in .freeze ledger: '$line'")
+        }
+    }
+    if proc_name.is_empty() || cases.is_empty() || cases.len() != outcomes.len() {
+        return .Err("incomplete .freeze ledger")
+    }
+    .Ok(FreezeLedger { proc_name, signature: sig, cases, outcomes, ledger_sha256: ledger_sha })
+}
+
+/// Verify `cand_ir`'s `proc_name` achieves 100% bit-exact parity across every vector in `ledger`.
+pub fn verify_against_ledger(
+    cand_ir: mallow.ir.IrModule,
+    proc_name: str,
+    ledger: FreezeLedger
+) -> Result<FreezeVerifyReport, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pr = match find_export_proc(cand_ir, proc_name) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let cand_sig = freeze_proc_signature(pr)
+    if !ledger.signature.is_empty() && cand_sig != ledger.signature {
+        return .Err("ABI signature mismatch for '$proc_name': frozen='${ledger.signature}', candidate='$cand_sig'")
+    }
+    let got_outcomes = match run_freeze_cases(cand_ir, proc_name, ledger.cases) {
+        .Ok(os) => os
+        .Err(e) => return .Err(e)
+    }
+    let passed: u32 = 0
+    for i in 0..ledger.outcomes.len() {
+        let want = ledger.outcomes[i]
+        let got = got_outcomes[i]
+        if want.ret_val == got.ret_val && want.sha256 == got.sha256 && want.mut_bytes == got.mut_bytes {
+            passed += 1
+        } else {
+            let c = ledger.cases[i]
+            let detail = format_mismatch(proc_name, c, want, got)
+            return .Ok(FreezeVerifyReport {
+                proc_name: proc_name.clone(),
+                total_cases: ledger.cases.len().to_u32(),
+                passed_cases: passed,
+                ledger_sha256: ledger.ledger_sha256.clone(),
+                mismatch: .Some(detail)
+            })
+        }
+    }
+    .Ok(FreezeVerifyReport {
+        proc_name: proc_name.clone(),
+        total_cases: ledger.cases.len().to_u32(),
+        passed_cases: passed,
+        ledger_sha256: ledger.ledger_sha256.clone(),
+        mismatch: .None
+    })
+}
+
+/// Differential behavioral freeze verification (`--against <other.mlw>`):
+/// freezes `base_ir` in-memory and verifies 100% bit-exact parity of `cand_ir`.
+pub fn verify_against_module(
+    cand_ir: mallow.ir.IrModule,
+    base_ir: mallow.ir.IrModule,
+    proc_name: str
+) -> Result<FreezeVerifyReport, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ledger = match freeze_proc(base_ir, proc_name) {
+        .Ok(l) => l
+        .Err(e) => return .Err(e)
+    }
+    verify_against_ledger(cand_ir, proc_name, ledger)
+}
+
+priv fn format_mismatch(proc_name: str, c: FreezeCase, want: FreezeOutcome, got: FreezeOutcome) -> str {
+    let s: str = "behavioral mismatch in '$proc_name' on case #${c.id} (${c.label}):\n"
+    s.push("  inputs:\n")
+    for ai in 0..c.args.len() {
+        match c.args[ai] {
+            .Scalar(v) => s.push("    arg$ai = $v\n")
+            .Slice { bytes, is_mut, .. } => {
+                if !is_mut {
+                    s.push("    arg$ai (len=${bytes.len()}) = ${bytes_to_hex(bytes)}\n")
+                } else {
+                    s.push("    arg$ai (mut cap=${bytes.len()}B)\n")
+                }
+            }
+        }
+    }
+    s.push("  expected: ret=${want.ret_val}, sha256=${want.sha256}\n")
+    s.push("  actual  : ret=${got.ret_val}, sha256=${got.sha256}\n")
+    if want.mut_bytes != got.mut_bytes {
+        let min_len = if want.mut_bytes.len() < got.mut_bytes.len() { want.mut_bytes.len() } else { got.mut_bytes.len() }
+        for bi in 0..min_len {
+            if want.mut_bytes[bi] != got.mut_bytes[bi] {
+                s.push("  first differing output byte at offset $bi: expected=0x${byte_hex(want.mut_bytes[bi])}, actual=0x${byte_hex(got.mut_bytes[bi])}\n")
+                break
+            }
+        }
+    }
+    s
+}
+
+priv fn byte_hex(b: u8) -> str {
+    let bs: Vec<u8> = [hex_nibble((b >> 4).to_u32()), hex_nibble((b & 0xFu8).to_u32())]
+    std.text.from_utf8_lossy(bs.view_of())
+}
+
+priv fn freeze_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bs.len() {
+        while i < bs.len() && (bs[i] == 32 || bs[i] == 9 || bs[i] == 13 || bs[i] == 10) { i += 1 }
+        let start = i
+        while i < bs.len() && bs[i] != 32 && bs[i] != 9 && bs[i] != 13 && bs[i] != 10 { i += 1 }
+        if i > start {
+            out.push(std.text.from_utf8_lossy(bs[start..i]))
+        }
+    }
+    out
+}

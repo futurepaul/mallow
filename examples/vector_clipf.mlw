@@ -1,0 +1,41 @@
+target x86_64(+avx, +avx512f, +bmi2);
+
+// SysV passes lo and hi in XMM registers. Broadcast each bound once.
+export proc vector_clipf_avx512_masked(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  lo: f32,
+  hi: f32,
+) {
+  if dst.len > src.len {
+    return;
+  }
+  lease i: u64 = 0;
+  lease lower: v512;
+  lease upper: v512;
+  lease a: v512;
+  vbroadcastss lower, lo;
+  vbroadcastss upper, hi;
+  if dst.len >= 16 {
+    lease lim: u64 = dst.len - 16;
+    while i <= lim {
+      vmaxps a, lower, [src.ptr + i * 4];
+      vminps a, a, upper;
+      vmovups [dst.ptr + i * 4], a;
+      i += 16;
+    }
+  }
+  if i <= dst.len {
+    lease rem: u64 = dst.len - i;
+    if rem < 16 {
+      lease km: mask;
+      // One bit per float. Inactive lanes never access memory.
+      prefix_mask km, rem;
+      vmovups a {km} {z}, [src.ptr + i * 4];
+      vmaxps a, lower, a;
+      vminps a, a, upper;
+      vmovups [dst.ptr + i * 4] {km}, a;
+    }
+  }
+  vzeroupper;
+}

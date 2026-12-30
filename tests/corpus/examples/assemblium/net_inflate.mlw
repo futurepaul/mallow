@@ -1,0 +1,824 @@
+// examples/assemblium/net_inflate.mlw
+// 100%-SAFE Mallow port of core RFC 1951 (DEFLATE), RFC 1950 (zlib),
+// RFC 1952 (gzip), IEEE 802.3 CRC-32, and Adler-32 routines from
+// abedelez/assemblium/src/net/inflate.asm.
+
+target x86_64(+avx2);
+
+import target "../../std/std";
+
+// ============================================================================
+// RFC 1951 / RFC 1950 / IEEE 802.3 Constants & Comptime Tables
+// ============================================================================
+
+const ADLER_MOD        = 65521;
+const ADLER_NMAX       = 5552;
+const ADLER_AVX2_BLOCK = 5536;
+const CRC32_POLY       = 0xEDB88320;
+const CRC32_LUT_LEN    = 256;
+const ZLIB_MIN_BYTES   = 6;
+const GZIP_MIN_BYTES   = 18;
+
+// RFC 1951 length base (symbols 257..285, 29 entries)
+const INFLATE_LEN_BASE_VALS = [
+  3, 4, 5, 6, 7, 8, 9, 10,
+  11, 13, 15, 17, 19, 23, 27, 31,
+  35, 43, 51, 59, 67, 83, 99, 115,
+  131, 163, 195, 227, 258,
+];
+
+// RFC 1951 length extra bits (symbols 257..285, 29 entries)
+const INFLATE_LEN_EXTRA_VALS = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  1, 1, 1, 1, 2, 2, 2, 2,
+  3, 3, 3, 3, 4, 4, 4, 4,
+  5, 5, 5, 5, 0,
+];
+
+// RFC 1951 distance base (codes 0..29, 30 entries)
+const INFLATE_DIST_BASE_VALS = [
+  1, 2, 3, 4, 5, 7, 9, 13,
+  17, 25, 33, 49, 65, 97, 129, 193,
+  257, 385, 513, 769, 1025, 1537, 2049, 3073,
+  4097, 6145, 8193, 12289, 16385, 24577,
+];
+
+// RFC 1951 distance extra bits (codes 0..29, 30 entries)
+const INFLATE_DIST_EXTRA_VALS = [
+  0, 0, 0, 0, 1, 1, 2, 2,
+  3, 3, 4, 4, 5, 5, 6, 6,
+  7, 7, 8, 8, 9, 9, 10, 10,
+  11, 11, 12, 12, 13, 13,
+];
+
+// RFC 1951 code-length alphabet order (19 entries)
+const INFLATE_CL_ORDER_VALS = [
+  16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+law rfc1951_table_sizes {
+  len(INFLATE_LEN_BASE_VALS) == 29
+    && len(INFLATE_LEN_EXTRA_VALS) == 29
+    && len(INFLATE_DIST_BASE_VALS) == 30
+    && len(INFLATE_DIST_EXTRA_VALS) == 30
+    && len(INFLATE_CL_ORDER_VALS) == 19
+}
+
+law adler32_nmax_bound {
+  ADLER_MOD == 65521
+    && ADLER_NMAX == 5552
+    && 65520 + 65520 * ADLER_NMAX + 255 * ADLER_NMAX * (ADLER_NMAX + 1) / 2 <= 4294967295
+    && 65520 + 65520 * (ADLER_NMAX + 1) + 255 * (ADLER_NMAX + 1) * (ADLER_NMAX + 2) / 2 > 4294967295
+}
+
+law header_and_lut_constants {
+  CRC32_LUT_LEN == 256
+    && is_pow2(CRC32_LUT_LEN)
+    && ZLIB_MIN_BYTES == 6
+    && GZIP_MIN_BYTES == 18
+}
+
+export rodata inflate_len_base align(16) {
+  comptime for v in INFLATE_LEN_BASE_VALS {
+    emit u16(v);
+  }
+}
+
+export rodata inflate_len_extra align(16) {
+  comptime for v in INFLATE_LEN_EXTRA_VALS {
+    emit u8(v);
+  }
+}
+
+export rodata inflate_dist_base align(16) {
+  comptime for v in INFLATE_DIST_BASE_VALS {
+    emit u16(v);
+  }
+}
+
+export rodata inflate_dist_extra align(16) {
+  comptime for v in INFLATE_DIST_EXTRA_VALS {
+    emit u8(v);
+  }
+}
+
+export rodata inflate_cl_order align(16) {
+  comptime for v in INFLATE_CL_ORDER_VALS {
+    emit u8(v);
+  }
+}
+
+// Comptime-generated 256-entry IEEE 802.3 CRC-32 LUT (reflected polynomial 0xEDB88320).
+// Eliminates Assemblium's thread-unsafe lazy .bss initialization!
+// GF(2)-linear basis vectors for IEEE 802.3 CRC-32 byte LUT:
+// Because one CRC step f(x) = (x >> 1) ^ ((x & 1) * P) is XOR-linear,
+// f^8(2^7) = P, and f^8(2^k) = f(f^8(2^(k+1))), so every LUT entry is
+// the XOR of active basis vectors for byte c's 8 bits!
+const CRC32_B7 = CRC32_POLY;
+const CRC32_B6 = (CRC32_B7 >> 1) ^ ((CRC32_B7 & 1) * CRC32_POLY);
+const CRC32_B5 = (CRC32_B6 >> 1) ^ ((CRC32_B6 & 1) * CRC32_POLY);
+const CRC32_B4 = (CRC32_B5 >> 1) ^ ((CRC32_B5 & 1) * CRC32_POLY);
+const CRC32_B3 = (CRC32_B4 >> 1) ^ ((CRC32_B4 & 1) * CRC32_POLY);
+const CRC32_B2 = (CRC32_B3 >> 1) ^ ((CRC32_B3 & 1) * CRC32_POLY);
+const CRC32_B1 = (CRC32_B2 >> 1) ^ ((CRC32_B2 & 1) * CRC32_POLY);
+const CRC32_B0 = (CRC32_B1 >> 1) ^ ((CRC32_B1 & 1) * CRC32_POLY);
+
+law crc32_lut_basis_ieee8023 {
+  CRC32_B7 == 0xEDB88320
+    && CRC32_B0 == 0x77073096
+    && (CRC32_B0 ^ CRC32_B1 ^ CRC32_B2 ^ CRC32_B3 ^ CRC32_B4 ^ CRC32_B5 ^ CRC32_B6 ^ CRC32_B7) == 0x2D02EF8D
+}
+
+export rodata inflate_crc32_lut align(64) {
+  comptime for c in range(0, 256) {
+    emit u32(
+      ((c & 1) * CRC32_B0)
+      ^ (((c >> 1) & 1) * CRC32_B1)
+      ^ (((c >> 2) & 1) * CRC32_B2)
+      ^ (((c >> 3) & 1) * CRC32_B3)
+      ^ (((c >> 4) & 1) * CRC32_B4)
+      ^ (((c >> 5) & 1) * CRC32_B5)
+      ^ (((c >> 6) & 1) * CRC32_B6)
+      ^ (((c >> 7) & 1) * CRC32_B7)
+    );
+  }
+}
+
+// Comptime-generated Slice-by-8 IEEE 802.3 CRC-32 LUT (8 x 256 u32 = 8 KB, zero runtime init!).
+// Tables T0..T7 satisfy T_{k+1}[c] = (T_k[c] >> 8) ^ T_0[T_k[c] & 0xFF].
+export rodata inflate_crc32_s8_lut align(64) {
+  // T0 (index 0..255)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0)
+    ^ (((c >> 1) & 1) * CRC32_B1)
+    ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3)
+    ^ (((c >> 4) & 1) * CRC32_B4)
+    ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6)
+    ^ (((c >> 7) & 1) * CRC32_B7);
+    emit u32(v0);
+  }
+  // T1 (index 256..511)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0) ^ (((c >> 1) & 1) * CRC32_B1) ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3) ^ (((c >> 4) & 1) * CRC32_B4) ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6) ^ (((c >> 7) & 1) * CRC32_B7);
+    let v1 = (v0 >> 8) ^ ((v0 & 1) * CRC32_B0) ^ (((v0 >> 1) & 1) * CRC32_B1) ^ (((v0 >> 2) & 1) * CRC32_B2)
+    ^ (((v0 >> 3) & 1) * CRC32_B3) ^ (((v0 >> 4) & 1) * CRC32_B4) ^ (((v0 >> 5) & 1) * CRC32_B5)
+    ^ (((v0 >> 6) & 1) * CRC32_B6) ^ (((v0 >> 7) & 1) * CRC32_B7);
+    emit u32(v1);
+  }
+  // T2 (index 512..767)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0) ^ (((c >> 1) & 1) * CRC32_B1) ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3) ^ (((c >> 4) & 1) * CRC32_B4) ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6) ^ (((c >> 7) & 1) * CRC32_B7);
+    let v1 = (v0 >> 8) ^ ((v0 & 1) * CRC32_B0) ^ (((v0 >> 1) & 1) * CRC32_B1) ^ (((v0 >> 2) & 1) * CRC32_B2)
+    ^ (((v0 >> 3) & 1) * CRC32_B3) ^ (((v0 >> 4) & 1) * CRC32_B4) ^ (((v0 >> 5) & 1) * CRC32_B5)
+    ^ (((v0 >> 6) & 1) * CRC32_B6) ^ (((v0 >> 7) & 1) * CRC32_B7);
+    let v2 = (v1 >> 8) ^ ((v1 & 1) * CRC32_B0) ^ (((v1 >> 1) & 1) * CRC32_B1) ^ (((v1 >> 2) & 1) * CRC32_B2)
+    ^ (((v1 >> 3) & 1) * CRC32_B3) ^ (((v1 >> 4) & 1) * CRC32_B4) ^ (((v1 >> 5) & 1) * CRC32_B5)
+    ^ (((v1 >> 6) & 1) * CRC32_B6) ^ (((v1 >> 7) & 1) * CRC32_B7);
+    emit u32(v2);
+  }
+  // T3 (index 768..1023)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0) ^ (((c >> 1) & 1) * CRC32_B1) ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3) ^ (((c >> 4) & 1) * CRC32_B4) ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6) ^ (((c >> 7) & 1) * CRC32_B7);
+    let v1 = (v0 >> 8) ^ ((v0 & 1) * CRC32_B0) ^ (((v0 >> 1) & 1) * CRC32_B1) ^ (((v0 >> 2) & 1) * CRC32_B2)
+    ^ (((v0 >> 3) & 1) * CRC32_B3) ^ (((v0 >> 4) & 1) * CRC32_B4) ^ (((v0 >> 5) & 1) * CRC32_B5)
+    ^ (((v0 >> 6) & 1) * CRC32_B6) ^ (((v0 >> 7) & 1) * CRC32_B7);
+    let v2 = (v1 >> 8) ^ ((v1 & 1) * CRC32_B0) ^ (((v1 >> 1) & 1) * CRC32_B1) ^ (((v1 >> 2) & 1) * CRC32_B2)
+    ^ (((v1 >> 3) & 1) * CRC32_B3) ^ (((v1 >> 4) & 1) * CRC32_B4) ^ (((v1 >> 5) & 1) * CRC32_B5)
+    ^ (((v1 >> 6) & 1) * CRC32_B6) ^ (((v1 >> 7) & 1) * CRC32_B7);
+    let v3 = (v2 >> 8) ^ ((v2 & 1) * CRC32_B0) ^ (((v2 >> 1) & 1) * CRC32_B1) ^ (((v2 >> 2) & 1) * CRC32_B2)
+    ^ (((v2 >> 3) & 1) * CRC32_B3) ^ (((v2 >> 4) & 1) * CRC32_B4) ^ (((v2 >> 5) & 1) * CRC32_B5)
+    ^ (((v2 >> 6) & 1) * CRC32_B6) ^ (((v2 >> 7) & 1) * CRC32_B7);
+    emit u32(v3);
+  }
+  // T4 (index 1024..1279)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0) ^ (((c >> 1) & 1) * CRC32_B1) ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3) ^ (((c >> 4) & 1) * CRC32_B4) ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6) ^ (((c >> 7) & 1) * CRC32_B7);
+    let v1 = (v0 >> 8) ^ ((v0 & 1) * CRC32_B0) ^ (((v0 >> 1) & 1) * CRC32_B1) ^ (((v0 >> 2) & 1) * CRC32_B2)
+    ^ (((v0 >> 3) & 1) * CRC32_B3) ^ (((v0 >> 4) & 1) * CRC32_B4) ^ (((v0 >> 5) & 1) * CRC32_B5)
+    ^ (((v0 >> 6) & 1) * CRC32_B6) ^ (((v0 >> 7) & 1) * CRC32_B7);
+    let v2 = (v1 >> 8) ^ ((v1 & 1) * CRC32_B0) ^ (((v1 >> 1) & 1) * CRC32_B1) ^ (((v1 >> 2) & 1) * CRC32_B2)
+    ^ (((v1 >> 3) & 1) * CRC32_B3) ^ (((v1 >> 4) & 1) * CRC32_B4) ^ (((v1 >> 5) & 1) * CRC32_B5)
+    ^ (((v1 >> 6) & 1) * CRC32_B6) ^ (((v1 >> 7) & 1) * CRC32_B7);
+    let v3 = (v2 >> 8) ^ ((v2 & 1) * CRC32_B0) ^ (((v2 >> 1) & 1) * CRC32_B1) ^ (((v2 >> 2) & 1) * CRC32_B2)
+    ^ (((v2 >> 3) & 1) * CRC32_B3) ^ (((v2 >> 4) & 1) * CRC32_B4) ^ (((v2 >> 5) & 1) * CRC32_B5)
+    ^ (((v2 >> 6) & 1) * CRC32_B6) ^ (((v2 >> 7) & 1) * CRC32_B7);
+    let v4 = (v3 >> 8) ^ ((v3 & 1) * CRC32_B0) ^ (((v3 >> 1) & 1) * CRC32_B1) ^ (((v3 >> 2) & 1) * CRC32_B2)
+    ^ (((v3 >> 3) & 1) * CRC32_B3) ^ (((v3 >> 4) & 1) * CRC32_B4) ^ (((v3 >> 5) & 1) * CRC32_B5)
+    ^ (((v3 >> 6) & 1) * CRC32_B6) ^ (((v3 >> 7) & 1) * CRC32_B7);
+    emit u32(v4);
+  }
+  // T5 (index 1280..1535)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0) ^ (((c >> 1) & 1) * CRC32_B1) ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3) ^ (((c >> 4) & 1) * CRC32_B4) ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6) ^ (((c >> 7) & 1) * CRC32_B7);
+    let v1 = (v0 >> 8) ^ ((v0 & 1) * CRC32_B0) ^ (((v0 >> 1) & 1) * CRC32_B1) ^ (((v0 >> 2) & 1) * CRC32_B2)
+    ^ (((v0 >> 3) & 1) * CRC32_B3) ^ (((v0 >> 4) & 1) * CRC32_B4) ^ (((v0 >> 5) & 1) * CRC32_B5)
+    ^ (((v0 >> 6) & 1) * CRC32_B6) ^ (((v0 >> 7) & 1) * CRC32_B7);
+    let v2 = (v1 >> 8) ^ ((v1 & 1) * CRC32_B0) ^ (((v1 >> 1) & 1) * CRC32_B1) ^ (((v1 >> 2) & 1) * CRC32_B2)
+    ^ (((v1 >> 3) & 1) * CRC32_B3) ^ (((v1 >> 4) & 1) * CRC32_B4) ^ (((v1 >> 5) & 1) * CRC32_B5)
+    ^ (((v1 >> 6) & 1) * CRC32_B6) ^ (((v1 >> 7) & 1) * CRC32_B7);
+    let v3 = (v2 >> 8) ^ ((v2 & 1) * CRC32_B0) ^ (((v2 >> 1) & 1) * CRC32_B1) ^ (((v2 >> 2) & 1) * CRC32_B2)
+    ^ (((v2 >> 3) & 1) * CRC32_B3) ^ (((v2 >> 4) & 1) * CRC32_B4) ^ (((v2 >> 5) & 1) * CRC32_B5)
+    ^ (((v2 >> 6) & 1) * CRC32_B6) ^ (((v2 >> 7) & 1) * CRC32_B7);
+    let v4 = (v3 >> 8) ^ ((v3 & 1) * CRC32_B0) ^ (((v3 >> 1) & 1) * CRC32_B1) ^ (((v3 >> 2) & 1) * CRC32_B2)
+    ^ (((v3 >> 3) & 1) * CRC32_B3) ^ (((v3 >> 4) & 1) * CRC32_B4) ^ (((v3 >> 5) & 1) * CRC32_B5)
+    ^ (((v3 >> 6) & 1) * CRC32_B6) ^ (((v3 >> 7) & 1) * CRC32_B7);
+    let v5 = (v4 >> 8) ^ ((v4 & 1) * CRC32_B0) ^ (((v4 >> 1) & 1) * CRC32_B1) ^ (((v4 >> 2) & 1) * CRC32_B2)
+    ^ (((v4 >> 3) & 1) * CRC32_B3) ^ (((v4 >> 4) & 1) * CRC32_B4) ^ (((v4 >> 5) & 1) * CRC32_B5)
+    ^ (((v4 >> 6) & 1) * CRC32_B6) ^ (((v4 >> 7) & 1) * CRC32_B7);
+    emit u32(v5);
+  }
+  // T6 (index 1536..1791)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0) ^ (((c >> 1) & 1) * CRC32_B1) ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3) ^ (((c >> 4) & 1) * CRC32_B4) ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6) ^ (((c >> 7) & 1) * CRC32_B7);
+    let v1 = (v0 >> 8) ^ ((v0 & 1) * CRC32_B0) ^ (((v0 >> 1) & 1) * CRC32_B1) ^ (((v0 >> 2) & 1) * CRC32_B2)
+    ^ (((v0 >> 3) & 1) * CRC32_B3) ^ (((v0 >> 4) & 1) * CRC32_B4) ^ (((v0 >> 5) & 1) * CRC32_B5)
+    ^ (((v0 >> 6) & 1) * CRC32_B6) ^ (((v0 >> 7) & 1) * CRC32_B7);
+    let v2 = (v1 >> 8) ^ ((v1 & 1) * CRC32_B0) ^ (((v1 >> 1) & 1) * CRC32_B1) ^ (((v1 >> 2) & 1) * CRC32_B2)
+    ^ (((v1 >> 3) & 1) * CRC32_B3) ^ (((v1 >> 4) & 1) * CRC32_B4) ^ (((v1 >> 5) & 1) * CRC32_B5)
+    ^ (((v1 >> 6) & 1) * CRC32_B6) ^ (((v1 >> 7) & 1) * CRC32_B7);
+    let v3 = (v2 >> 8) ^ ((v2 & 1) * CRC32_B0) ^ (((v2 >> 1) & 1) * CRC32_B1) ^ (((v2 >> 2) & 1) * CRC32_B2)
+    ^ (((v2 >> 3) & 1) * CRC32_B3) ^ (((v2 >> 4) & 1) * CRC32_B4) ^ (((v2 >> 5) & 1) * CRC32_B5)
+    ^ (((v2 >> 6) & 1) * CRC32_B6) ^ (((v2 >> 7) & 1) * CRC32_B7);
+    let v4 = (v3 >> 8) ^ ((v3 & 1) * CRC32_B0) ^ (((v3 >> 1) & 1) * CRC32_B1) ^ (((v3 >> 2) & 1) * CRC32_B2)
+    ^ (((v3 >> 3) & 1) * CRC32_B3) ^ (((v3 >> 4) & 1) * CRC32_B4) ^ (((v3 >> 5) & 1) * CRC32_B5)
+    ^ (((v3 >> 6) & 1) * CRC32_B6) ^ (((v3 >> 7) & 1) * CRC32_B7);
+    let v5 = (v4 >> 8) ^ ((v4 & 1) * CRC32_B0) ^ (((v4 >> 1) & 1) * CRC32_B1) ^ (((v4 >> 2) & 1) * CRC32_B2)
+    ^ (((v4 >> 3) & 1) * CRC32_B3) ^ (((v4 >> 4) & 1) * CRC32_B4) ^ (((v4 >> 5) & 1) * CRC32_B5)
+    ^ (((v4 >> 6) & 1) * CRC32_B6) ^ (((v4 >> 7) & 1) * CRC32_B7);
+    let v6 = (v5 >> 8) ^ ((v5 & 1) * CRC32_B0) ^ (((v5 >> 1) & 1) * CRC32_B1) ^ (((v5 >> 2) & 1) * CRC32_B2)
+    ^ (((v5 >> 3) & 1) * CRC32_B3) ^ (((v5 >> 4) & 1) * CRC32_B4) ^ (((v5 >> 5) & 1) * CRC32_B5)
+    ^ (((v5 >> 6) & 1) * CRC32_B6) ^ (((v5 >> 7) & 1) * CRC32_B7);
+    emit u32(v6);
+  }
+  // T7 (index 1792..2047)
+  comptime for c in range(0, 256) {
+    let v0 = ((c & 1) * CRC32_B0) ^ (((c >> 1) & 1) * CRC32_B1) ^ (((c >> 2) & 1) * CRC32_B2)
+    ^ (((c >> 3) & 1) * CRC32_B3) ^ (((c >> 4) & 1) * CRC32_B4) ^ (((c >> 5) & 1) * CRC32_B5)
+    ^ (((c >> 6) & 1) * CRC32_B6) ^ (((c >> 7) & 1) * CRC32_B7);
+    let v1 = (v0 >> 8) ^ ((v0 & 1) * CRC32_B0) ^ (((v0 >> 1) & 1) * CRC32_B1) ^ (((v0 >> 2) & 1) * CRC32_B2)
+    ^ (((v0 >> 3) & 1) * CRC32_B3) ^ (((v0 >> 4) & 1) * CRC32_B4) ^ (((v0 >> 5) & 1) * CRC32_B5)
+    ^ (((v0 >> 6) & 1) * CRC32_B6) ^ (((v0 >> 7) & 1) * CRC32_B7);
+    let v2 = (v1 >> 8) ^ ((v1 & 1) * CRC32_B0) ^ (((v1 >> 1) & 1) * CRC32_B1) ^ (((v1 >> 2) & 1) * CRC32_B2)
+    ^ (((v1 >> 3) & 1) * CRC32_B3) ^ (((v1 >> 4) & 1) * CRC32_B4) ^ (((v1 >> 5) & 1) * CRC32_B5)
+    ^ (((v1 >> 6) & 1) * CRC32_B6) ^ (((v1 >> 7) & 1) * CRC32_B7);
+    let v3 = (v2 >> 8) ^ ((v2 & 1) * CRC32_B0) ^ (((v2 >> 1) & 1) * CRC32_B1) ^ (((v2 >> 2) & 1) * CRC32_B2)
+    ^ (((v2 >> 3) & 1) * CRC32_B3) ^ (((v2 >> 4) & 1) * CRC32_B4) ^ (((v2 >> 5) & 1) * CRC32_B5)
+    ^ (((v2 >> 6) & 1) * CRC32_B6) ^ (((v2 >> 7) & 1) * CRC32_B7);
+    let v4 = (v3 >> 8) ^ ((v3 & 1) * CRC32_B0) ^ (((v3 >> 1) & 1) * CRC32_B1) ^ (((v3 >> 2) & 1) * CRC32_B2)
+    ^ (((v3 >> 3) & 1) * CRC32_B3) ^ (((v3 >> 4) & 1) * CRC32_B4) ^ (((v3 >> 5) & 1) * CRC32_B5)
+    ^ (((v3 >> 6) & 1) * CRC32_B6) ^ (((v3 >> 7) & 1) * CRC32_B7);
+    let v5 = (v4 >> 8) ^ ((v4 & 1) * CRC32_B0) ^ (((v4 >> 1) & 1) * CRC32_B1) ^ (((v4 >> 2) & 1) * CRC32_B2)
+    ^ (((v4 >> 3) & 1) * CRC32_B3) ^ (((v4 >> 4) & 1) * CRC32_B4) ^ (((v4 >> 5) & 1) * CRC32_B5)
+    ^ (((v4 >> 6) & 1) * CRC32_B6) ^ (((v4 >> 7) & 1) * CRC32_B7);
+    let v6 = (v5 >> 8) ^ ((v5 & 1) * CRC32_B0) ^ (((v5 >> 1) & 1) * CRC32_B1) ^ (((v5 >> 2) & 1) * CRC32_B2)
+    ^ (((v5 >> 3) & 1) * CRC32_B3) ^ (((v5 >> 4) & 1) * CRC32_B4) ^ (((v5 >> 5) & 1) * CRC32_B5)
+    ^ (((v5 >> 6) & 1) * CRC32_B6) ^ (((v5 >> 7) & 1) * CRC32_B7);
+    let v7 = (v6 >> 8) ^ ((v6 & 1) * CRC32_B0) ^ (((v6 >> 1) & 1) * CRC32_B1) ^ (((v6 >> 2) & 1) * CRC32_B2)
+    ^ (((v6 >> 3) & 1) * CRC32_B3) ^ (((v6 >> 4) & 1) * CRC32_B4) ^ (((v6 >> 5) & 1) * CRC32_B5)
+    ^ (((v6 >> 6) & 1) * CRC32_B6) ^ (((v6 >> 7) & 1) * CRC32_B7);
+    emit u32(v7);
+  }
+}
+
+// AVX2 Adler-32 lane weights: [32, 31, 30, ..., 1] (32-byte aligned for `vmovdqa`).
+rodata adler_weights_32 align(32) {
+  comptime for i in range(0, 32) {
+    emit u8(32 - i);
+  }
+}
+
+// AVX2 Adler-32 16x i16 ones for `vpmaddwd` pairwise accumulation.
+rodata adler_ones16_32 align(32) {
+  comptime for i in range(0, 16) {
+    emit u16(1);
+  }
+}
+
+// Horizontal sum of 8 u32 lanes in `vsrc` (v256) into 64-bit zero-extended GPR `dst`.
+component HSumU32x8(dst, vsrc, vtmp1, vtmp2) {
+  vextracti128 xmm(vtmp1), vsrc, 1;
+  vpaddd xmm(vtmp1), xmm(vtmp1), xmm(vsrc);
+  vpshufd xmm(vtmp2), xmm(vtmp1), 0xEE;
+  vpaddd xmm(vtmp1), xmm(vtmp1), xmm(vtmp2);
+  vpshufd xmm(vtmp2), xmm(vtmp1), 0x55;
+  vpaddd xmm(vtmp1), xmm(vtmp1), xmm(vtmp2);
+  vmovd reg32(dst), xmm(vtmp1);
+}
+
+// ============================================================================
+// 1. inflate_adler32(src: slice<u8>) -> u64
+// AVX2 32-byte vectorized RFC 1950 Adler-32 (`vpsadbw` + `vpmaddubsw` + `vpmaddwd`)
+// with periodic mod 65521 every 5536 bytes (<= NMAX=5552) and verified scalar tail.
+// ============================================================================
+export proc inflate_adler32(src: slice<u8>) -> u64 {
+  lease saved s1: u64 = 1;
+  lease saved s2: u64 = 0;
+  lease idx: index<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease blk_cnt: count<u64> = 0;
+  lease tmp1: u64 = 0;
+  lease w_ptr = &adler_weights_32;
+  lease v_zero: v256;
+  lease v_weights: v256;
+  lease v_ones16: v256;
+  lease v_s1: v256;
+  lease v_s2: v256;
+  lease v_s1_acc: v256;
+  lease v_bytes: v256;
+  lease v_sad: v256;
+  lease v_w16: v256;
+  lease v_w32: v256;
+
+  vpxor v_zero, v_zero, v_zero;
+  vmovdqa v_weights, [w_ptr];
+  w_ptr = &adler_ones16_32;
+  vmovdqa v_ones16, [w_ptr];
+
+  // Outer loop: blocks of up to 173 x 32 = 5536 bytes (<= NMAX = 5552, zero 32-bit lane overflow!)
+  loop {
+    if idx >= src.len { break; }
+    rem = src.len - idx;
+    if rem < 32 { break; }
+
+    vpxor xmm(v_s2), xmm(v_s2), xmm(v_s2);
+    vpxor xmm(v_s1_acc), xmm(v_s1_acc), xmm(v_s1_acc);
+    vmovd xmm(v_s1), reg32(s1);
+    blk_cnt = 0;
+
+    loop {
+      if idx >= src.len { break; }
+      rem = src.len - idx;
+      if rem < 32 { break; }
+      if blk_cnt >= 173 { break; }
+
+      vpaddd v_s1_acc, v_s1_acc, v_s1;
+      vmovdqu v_bytes, [src.ptr + idx];
+      vpsadbw v_sad, v_bytes, v_zero;
+      vpaddd v_s1, v_s1, v_sad;
+      vpmaddubsw v_w16, v_bytes, v_weights;
+      vpmaddwd v_w32, v_w16, v_ones16;
+      vpaddd v_s2, v_s2, v_w32;
+
+      idx += 32;
+      blk_cnt += 1;
+    }
+
+    // Combine 32 * sum(v_s1_acc) + sum(v_s2) and reduce s1, s2 mod 65521
+    vpslld v_s1_acc, v_s1_acc, 5;
+    vpaddd v_s2, v_s2, v_s1_acc;
+    <HSumU32x8 dst={s1} vsrc={v_s1} vtmp1={v_w16} vtmp2={v_w32} />
+    <HSumU32x8 dst={tmp1} vsrc={v_s2} vtmp1={v_w16} vtmp2={v_w32} />
+    s2 += tmp1;
+    s1 %= ADLER_MOD;
+    s2 %= ADLER_MOD;
+  }
+  vzeroupper;
+
+  // Verified 0-trap scalar tail for remaining < 32 bytes (at most 31 bytes << NMAX)
+  while idx < src.len {
+    tmp1 = src[idx];
+    s1 += tmp1;
+    s2 += s1;
+    idx += 1;
+  }
+
+  s1 %= ADLER_MOD;
+  s2 %= ADLER_MOD;
+
+  s2 <<= 16;
+  s1 |= s2;
+  return s1;
+}
+
+// ============================================================================
+// 2. inflate_crc32(src: slice<u8>) -> u64
+// Slice-by-8 IEEE 802.3 CRC-32 with comptime 8 KB rodata table & 0-trap bounds!
+// ============================================================================
+export proc inflate_crc32(src: slice<u8>) -> u64 {
+  lease crc: u32 = 0xFFFFFFFF;
+  lease idx: index<u64> = 0;
+  lease rem: count<u64> = 0;
+  lease w0: u32 = 0;
+  lease w1: u32 = 0;
+  lease b: u32 = 0;
+  lease t0: u64 = 0;
+  lease t1: u64 = 0;
+  lease acc: u32 = 0;
+
+  loop {
+    if idx >= src.len { break; }
+    rem = src.len - idx;
+    if rem < 8 { break; }
+
+    w0 = src[idx];
+    idx += 1;
+    b = src[idx];
+    b <<= 8;
+    w0 |= b;
+    idx += 1;
+    b = src[idx];
+    b <<= 16;
+    w0 |= b;
+    idx += 1;
+    b = src[idx];
+    b <<= 24;
+    w0 |= b;
+    idx += 1;
+
+    w1 = src[idx];
+    idx += 1;
+    b = src[idx];
+    b <<= 8;
+    w1 |= b;
+    idx += 1;
+    b = src[idx];
+    b <<= 16;
+    w1 |= b;
+    idx += 1;
+    b = src[idx];
+    b <<= 24;
+    w1 |= b;
+    idx += 1;
+
+    crc ^= w0;
+
+    t0 = crc & 255;
+    t0 += 1792;
+    acc = inflate_crc32_s8_lut[t0];
+
+    t1 = crc >> 8;
+    t1 &= 255;
+    t1 += 1536;
+    b = inflate_crc32_s8_lut[t1];
+    acc ^= b;
+
+    t0 = crc >> 16;
+    t0 &= 255;
+    t0 += 1280;
+    b = inflate_crc32_s8_lut[t0];
+    acc ^= b;
+
+    t1 = crc >> 24;
+    t1 &= 255;
+    t1 += 1024;
+    b = inflate_crc32_s8_lut[t1];
+    acc ^= b;
+
+    t0 = w1 & 255;
+    t0 += 768;
+    b = inflate_crc32_s8_lut[t0];
+    acc ^= b;
+
+    t1 = w1 >> 8;
+    t1 &= 255;
+    t1 += 512;
+    b = inflate_crc32_s8_lut[t1];
+    acc ^= b;
+
+    t0 = w1 >> 16;
+    t0 &= 255;
+    t0 += 256;
+    b = inflate_crc32_s8_lut[t0];
+    acc ^= b;
+
+    t1 = w1 >> 24;
+    t1 &= 255;
+    b = inflate_crc32_s8_lut[t1];
+    acc ^= b;
+
+    crc = acc;
+  }
+
+  while idx < src.len {
+    t0 = src[idx];
+    t1 = crc ^ t0;
+    t1 &= 255;
+    crc >>= 8;
+    b = inflate_crc32_s8_lut[t1];
+    crc ^= b;
+    idx += 1;
+  }
+
+  crc ^= 0xFFFFFFFF;
+  t0 = crc;
+  return t0;
+}
+
+// ============================================================================
+// 3. inflate_zlib_header_len(src: slice<u8>) -> i64
+// Validates RFC 1950 CMF/FLG, (CMF*256 + FLG) % 31 == 0, CM == 8, CINFO <= 7,
+// rejects FDICT (preset dictionary). Returns header offset 2 or -1.
+// ============================================================================
+export proc inflate_zlib_header_len(src: slice<u8>) -> i64 {
+  lease cmf: u64 = 0;
+  lease flg: u64 = 0;
+  lease tmp: u64 = 0;
+
+  if src.len < ZLIB_MIN_BYTES { return -1; }
+
+  cmf = src[0];
+  tmp = cmf & 15;
+  if tmp != 8 { return -1; }
+
+  tmp = cmf >> 4;
+  if tmp > 7 { return -1; }
+
+  flg = src[1];
+  tmp = cmf << 8;
+  tmp |= flg;
+  tmp %= 31;
+  if tmp != 0 { return -1; }
+
+  tmp = flg & 32;
+  if tmp != 0 { return -1; }
+
+  return 2;
+}
+
+// ============================================================================
+// 4. inflate_gzip_header_len(src: slice<u8>) -> i64
+// Validates RFC 1952 magic 0x1F 0x8B, method 0x08, reserved FLG bits == 0,
+// safely skips optional FEXTRA / FNAME / FCOMMENT / FHCRC over slice<u8>.
+// Returns payload byte offset or -1.
+// ============================================================================
+export proc inflate_gzip_header_len(src: slice<u8>) -> i64 {
+  lease saved pos: index<u64> = 10;
+  lease saved flg: u64 = 0;
+  lease b: u32 = 0;
+  lease rem: u64 = 0;
+  lease xlen: u64 = 0;
+  lease tmp: u64 = 0;
+
+  if src.len < GZIP_MIN_BYTES { return -1; }
+
+  b = src[0];
+  if b != 0x1F { return -1; }
+  b = src[1];
+  if b != 0x8B { return -1; }
+  b = src[2];
+  if b != 8 { return -1; }
+
+  b = src[3];
+  flg = b;
+
+  // RFC 1952 §2.3.1: reserved FLG bits (5..7) must be zero
+  tmp = flg & 0xE0;
+  if tmp != 0 { return -1; }
+
+  // FEXTRA (bit 2 = 0x04)
+  tmp = flg & 0x04;
+  if tmp != 0 {
+    if pos >= src.len { return -1; }
+    rem = src.len - pos;
+    if rem < 2 { return -1; }
+    b = src[pos];
+    xlen = b;
+    pos += 1;
+    if pos >= src.len { return -1; }
+    b = src[pos];
+    tmp = b;
+    tmp <<= 8;
+    xlen |= tmp;
+    pos += 1;
+    if pos >= src.len { return -1; }
+    rem = src.len - pos;
+    if xlen > rem { return -1; }
+    pos += xlen;
+  }
+
+  // FNAME (bit 3 = 0x08): NUL-terminated string
+  tmp = flg & 0x08;
+  if tmp != 0 {
+    loop {
+      if pos < src.len {
+        b = src[pos];
+        pos += 1;
+        if b == 0 { break; }
+      } else {
+        return -1;
+      }
+    }
+  }
+
+  // FCOMMENT (bit 4 = 0x10): NUL-terminated string
+  tmp = flg & 0x10;
+  if tmp != 0 {
+    loop {
+      if pos < src.len {
+        b = src[pos];
+        pos += 1;
+        if b == 0 { break; }
+      } else {
+        return -1;
+      }
+    }
+  }
+
+  // FHCRC (bit 1 = 0x02): 2-byte header CRC16
+  tmp = flg & 0x02;
+  if tmp != 0 {
+    if pos >= src.len { return -1; }
+    rem = src.len - pos;
+    if rem < 2 { return -1; }
+    pos += 2;
+  }
+
+  // Require at least 8 bytes left for CRC-32 + ISIZE trailer
+  if pos >= src.len { return -1; }
+  rem = src.len - pos;
+  if rem < 8 { return -1; }
+
+  return pos;
+}
+
+// ============================================================================
+// 5. inflate_stored_block(src, off, dst, dst_pos) -> i64
+// Validates LEN and ~LEN == NLEN, safely copies LEN bytes from src to dst.
+// Returns new dst_pos or -1 on error.
+// ============================================================================
+export proc inflate_stored_block(
+  src: slice<u8>,
+  off: index<u64>,
+  dst: mut slice<u8>,
+  dst_pos: count<u64>
+) -> i64 {
+  lease saved p: index<u64> = off;
+  lease saved w: count<u64> = dst_pos;
+  lease saved blen: u64 = 0;
+  lease saved nlen: u64 = 0;
+  lease b: u32 = 0;
+  lease tmp: u64 = 0;
+
+  if p >= src.len { return -1; }
+  tmp = src.len - p;
+  if tmp < 4 { return -1; }
+
+  // Read LEN (little-endian u16)
+  if p >= src.len { return -1; }
+  b = src[p];
+  blen = b;
+  p += 1;
+  if p >= src.len { return -1; }
+  b = src[p];
+  tmp = b;
+  tmp <<= 8;
+  blen |= tmp;
+  p += 1;
+
+  // Read NLEN (little-endian u16)
+  if p >= src.len { return -1; }
+  b = src[p];
+  nlen = b;
+  p += 1;
+  if p >= src.len { return -1; }
+  b = src[p];
+  tmp = b;
+  tmp <<= 8;
+  nlen |= tmp;
+  p += 1;
+
+  // RFC 1951 §3.2.4: NLEN must be one's complement of LEN
+  nlen ^= blen;
+  if nlen != 0xFFFF { return -1; }
+
+  // Overflow-safe bounds checks on both src and dst
+  if blen != 0 {
+    if p >= src.len { return -1; }
+    tmp = src.len - p;
+    if blen > tmp { return -1; }
+  }
+
+  if w > dst.len { return -1; }
+  tmp = dst.len - w;
+  if blen > tmp { return -1; }
+
+  // Copy blen bytes safely
+  while blen > 0 {
+    blen -= 1;
+    if p < src.len {
+      if w < dst.len {
+        b = src[p];
+        dst[w] = b;
+        p += 1;
+        w += 1;
+      } else {
+        return -1;
+      }
+    } else {
+      return -1;
+    }
+  }
+
+  return w;
+}
+
+// ============================================================================
+// 6. inflate_lz77_copy(dst, dst_pos, dist, copy_len) -> i64
+// Safe overlapping byte-by-byte LZ77 back-reference copy checking
+// dist >= 1, dist <= dst_pos, and dst_pos + copy_len <= dst.len.
+// Returns new dst_pos or -1 on error.
+// ============================================================================
+export proc inflate_lz77_copy(
+  dst: mut slice<u8>,
+  dst_pos: count<u64>,
+  dist: u64,
+  copy_len: count<u64>
+) -> i64 {
+  lease saved w: count<u64> = dst_pos;
+  lease saved r: u64 = 0;
+  lease saved n: count<u64> = copy_len;
+  lease b: u32 = 0;
+  lease rem: u64 = 0;
+
+  if dist == 0 { return -1; }
+  if dist > w { return -1; }
+  if w > dst.len { return -1; }
+
+  rem = dst.len - w;
+  if n > rem { return -1; }
+
+  r = w - dist;
+
+  while n > 0 {
+    n -= 1;
+    if r < dst.len {
+      if w < dst.len {
+        b = dst[r];
+        dst[w] = b;
+        r += 1;
+        w += 1;
+      } else {
+        return -1;
+      }
+    } else {
+      return -1;
+    }
+  }
+
+  return w;
+}
+
+// ============================================================================
+// 7. inflate_len_info(sym: u64) -> i64
+// Decodes RFC 1951 length symbol (257..285) using comptime rodata tables.
+// Returns (extra_bits << 16) | base_length, or -1 if symbol is out of range.
+// ============================================================================
+export proc inflate_len_info(sym: u64) -> i64 {
+  lease idx: u64 = sym;
+  lease base_v: u64 = 0;
+  lease extra_v: u64 = 0;
+
+  if idx < 257 { return -1; }
+  idx -= 257;
+  if idx >= 29 { return -1; }
+
+  base_v = inflate_len_base[idx];
+  extra_v = inflate_len_extra[idx];
+  extra_v <<= 16;
+  base_v |= extra_v;
+  return base_v;
+}
+
+// ============================================================================
+// 8. inflate_dist_info(code: u64) -> i64
+// Decodes RFC 1951 distance code (0..29) using comptime rodata tables.
+// Returns (extra_bits << 16) | base_distance, or -1 if code is out of range.
+// ============================================================================
+export proc inflate_dist_info(code: u64) -> i64 {
+  lease base_v: u64 = 0;
+  lease extra_v: u64 = 0;
+
+  if code >= 30 { return -1; }
+
+  base_v = inflate_dist_base[code];
+  extra_v = inflate_dist_extra[code];
+  extra_v <<= 16;
+  base_v |= extra_v;
+  return base_v;
+}
+
+// ============================================================================
+// 9. inflate_cl_order_at(idx: u64) -> i64
+// Looks up RFC 1951 code-length alphabet order (idx 0..18 -> symbol 0..18, else -1).
+// ============================================================================
+export proc inflate_cl_order_at(idx: u64) -> i64 {
+  lease sym: u64 = 0;
+
+  if idx >= 19 { return -1; }
+  sym = inflate_cl_order[idx];
+  return sym;
+}

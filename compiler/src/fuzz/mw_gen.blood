@@ -1,0 +1,655 @@
+namespace mallow.fuzz
+
+/// Flat deterministic decision list inspired by `vx-lang/Vx`'s `vx-gen`.
+/// Choice `0` ALWAYS means simplest / empty block / feature disabled so zeroing spans shrinks cleanly!
+pub struct Choices {
+    pub data: Vec<u8>
+    pub cursor: u64
+    pub spans: Vec<(u64, u64)>
+}
+
+/// Deterministic SplitMix64 step (no external RNG dependencies).
+pub fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31)
+}
+
+/// Build a deterministic `Choices` decision list of `len` bytes from a `u64` seed.
+pub fn Choices.from_seed(seed: u64, len: u64) -> Choices {
+    let data: Vec<u8> = []
+    let st = seed
+    for _ in 0..len {
+        let r = splitmix64(mut st)
+        data.push((r & 0xFFu64).to_u8())
+    }
+    Choices { data, cursor: 0, spans: [] }
+}
+
+/// Build a `Choices` replay buffer from explicit decision bytes (used by the span shrinker).
+pub fn Choices.from_bytes(move data: Vec<u8>) -> Choices {
+    Choices { data, cursor: 0, spans: [] }
+}
+
+/// Read the next choice in `0..max_exclusive` (defaults to `0` past end of tape).
+pub fn Choices.pick(mut c: Choices, max_exclusive: u32) -> u32 {
+    if max_exclusive <= 1 { return 0 }
+    if c.cursor >= c.data.len() { return 0 }
+    let b = c.data[c.cursor].to_u32()
+    c.cursor += 1
+    b % max_exclusive
+}
+
+/// Read a boolean choice (`0` => `false`, non-zero => `true`).
+pub fn Choices.pick_bool(mut c: Choices) -> bool {
+    c.pick(2) != 0
+}
+
+pub fn Choices.begin_span(c: Choices) -> u64 {
+    c.cursor
+}
+
+pub fn Choices.end_span(mut c: Choices, start: u64) {
+    if c.cursor > start {
+        c.spans.push((start, c.cursor))
+    }
+}
+
+/// Swarm-testing feature subset mask randomly enabling combinations of Mallow constructs.
+@derive(Copy, Eq, Show)
+pub struct SwarmMask {
+    pub use_slice: bool
+    pub use_pool: bool
+    pub use_slot: bool
+    pub use_slot_arr: bool
+    pub use_layout_arr: bool
+    pub use_if_else: bool
+    pub use_empty_if: bool
+    pub use_loop_for: bool
+    pub use_gpu_v4: bool
+    pub use_barrier: bool
+}
+
+pub fn SwarmMask.from_choices(mut c: Choices) -> SwarmMask {
+    let gpu = c.pick(4) == 3 // ~25% GPU PTX kernels, ~75% CPU safe kernels
+    if gpu {
+        SwarmMask {
+            use_slice: false
+            use_pool: false
+            use_slot: false
+            use_slot_arr: false
+            use_layout_arr: false
+            use_if_else: c.pick_bool()
+            use_empty_if: c.pick_bool()
+            use_loop_for: false
+            use_gpu_v4: true
+            use_barrier: c.pick_bool()
+        }
+    } else {
+        SwarmMask {
+            use_slice: true
+            use_pool: c.pick_bool()
+            use_slot: c.pick_bool()
+            use_slot_arr: c.pick_bool()
+            use_layout_arr: c.pick_bool()
+            use_if_else: c.pick_bool()
+            use_empty_if: c.pick_bool()
+            use_loop_for: c.pick_bool()
+            use_gpu_v4: false
+            use_barrier: false
+        }
+    }
+}
+
+/// One generated valid-by-construction Mallow program + metadata for metamorphic/mutation oracles.
+pub struct GenProgram {
+    pub target: mallow.syntax.TargetArch
+    pub mask: SwarmMask
+    pub source: str
+    pub is_gpu: bool
+}
+
+/// Single-mistake safety bug kind for Oracle 3 (0 escapes allowed!).
+@derive(Copy, Eq, Show)
+pub enum MistakeKind {
+    DropBoundsGuard
+    OffByOneIndex
+    BreakAlign16V4
+    SwapPoolTag
+    DivergentBarrier
+    StorePtrToMem
+}
+
+pub struct MutatedProgram {
+    pub kind: MistakeKind
+    pub target: mallow.syntax.TargetArch
+    pub source: str
+}
+
+/// Aggregate result of a deterministic `mw-gen` fuzz campaign.
+pub struct FuzzReport {
+    pub seeds_run: u32
+    pub valid_passed: u32
+    pub valid_failed: u32
+    pub metamorphic_matched: u32
+    pub metamorphic_mismatched: u32
+    pub mutations_tested: u32
+    pub mutations_rejected: u32
+    pub mutations_escaped: u32
+    pub first_failure: str
+}
+
+/// Generate one valid-by-construction Mallow program from a flat `Choices` decision list.
+pub fn generate_program(mut c: Choices) -> GenProgram {
+    let mask = SwarmMask.from_choices(mut c)
+    if mask.use_gpu_v4 {
+        generate_gpu_program(mut c, mask)
+    } else {
+        generate_cpu_program(mut c, mask)
+    }
+}
+
+priv fn generate_cpu_program(mut c: Choices, mask: SwarmMask) -> GenProgram {
+    let arch_pick = c.pick(3)
+    let target: mallow.syntax.TargetArch = if arch_pick == 0 {
+        .X86_64
+    } else if arch_pick == 1 {
+        .Arm64
+    } else {
+        .Wasm32
+    }
+
+    let out: str = "target ${target.name()};\n"
+    if mask.use_pool {
+        out.push("layout NodeA { tag: u32, next: index<u32 in NodeA> }\n")
+        out.push("layout NodeB { val: u32 }\n")
+    }
+    if mask.use_layout_arr {
+        out.push("layout Frame { buf: [u32; 8], count: u32 }\n")
+    }
+
+    out.push("export proc fuzz_cpu(\n")
+    out.push("  xs: slice<u64>,\n")
+    out.push("  out: mut slice<u64>,\n")
+    if mask.use_pool {
+        out.push("  pa: mut pool<NodeA>,\n")
+        out.push("  pb: pool<NodeB>,\n")
+        out.push("  ia: index<u32 in NodeA>,\n")
+        out.push("  ib: index<u32 in NodeB>,\n")
+    }
+    if mask.use_layout_arr {
+        out.push("  st: mut ptr<Frame>,\n")
+    }
+    out.push("  idx: u64,\n")
+    out.push("  k: u64,\n")
+    out.push(") -> u64 {\n")
+
+    if mask.use_slot {
+        out.push("  slot s_acc: u64 = 0;\n")
+    }
+    if mask.use_slot_arr {
+        out.push("  slot s_arr: [u32; 8];\n")
+    }
+    out.push("  lease acc: u64 = 0;\n")
+
+    // Emit 1..=3 statement blocks with recorded decision spans for shrinking!
+    let n_stmts = 1 + c.pick(3)
+    for _ in 0..n_stmts {
+        let sp_start = c.begin_span()
+        let kind = c.pick(6)
+        if kind == 0 {
+            // Guarded slice read + write
+            out.push("  if idx < xs.len {\n")
+            out.push("    acc += xs[idx];\n")
+            out.push("  }\n")
+            if c.pick_bool() {
+                out.push("  if idx < out.len {\n")
+                out.push("    out[idx] = acc;\n")
+                out.push("  }\n")
+            }
+        } else if kind == 1 && mask.use_pool {
+            // Guarded Goose pool read + write with tagged index
+            out.push("  if u64(ia) < pa.len {\n")
+            out.push("    lease t: u32 = pa[ia].tag;\n")
+            out.push("    pa[ia].tag = t + 1;\n")
+            out.push("    acc += u64(t);\n")
+            out.push("  }\n")
+        } else if kind == 2 && mask.use_slot_arr {
+            // Guarded stack slot array read + write
+            out.push("  if k < 8 {\n")
+            out.push("    s_arr[k] = u32(acc);\n")
+            out.push("    acc += u64(s_arr[k]);\n")
+            out.push("  }\n")
+        } else if kind == 3 && mask.use_layout_arr {
+            // Guarded embedded layout array read + write
+            out.push("  if k < 8 {\n")
+            out.push("    st.buf[k] = u32(acc);\n")
+            out.push("    acc += u64(st.buf[k]);\n")
+            out.push("  }\n")
+        } else if kind == 4 && mask.use_if_else {
+            out.push("  if idx == 0 {\n")
+            out.push("    acc += 1;\n")
+            out.push("  } else {\n")
+            out.push("    acc += 2;\n")
+            out.push("  }\n")
+        } else if kind == 5 && mask.use_loop_for {
+            if c.pick_bool() {
+                out.push("  for i in 0..xs.len {\n")
+                out.push("    acc += xs[i];\n")
+                out.push("  }\n")
+            } else {
+                out.push("  lease wi: u64 = 0;\n")
+                out.push("  while wi < out.len {\n")
+                out.push("    out[wi] = acc;\n")
+                out.push("    wi += 1;\n")
+                out.push("  }\n")
+            }
+        } else {
+            out.push("  acc += 1;\n")
+        }
+        c.end_span(sp_start)
+    }
+
+    if mask.use_empty_if {
+        let sp_e = c.begin_span()
+        if c.pick_bool() {
+            out.push("  if idx >= out.len {\n  }\n")
+        } else {
+            out.push("  if k == 99 {\n  }\n")
+        }
+        c.end_span(sp_e)
+    }
+
+    if mask.use_slot {
+        out.push("  s_acc = acc;\n")
+        out.push("  acc = s_acc;\n")
+    }
+    out.push("  return acc;\n")
+    out.push("}\n")
+    // Include an independent boundary export in the normal verifier campaign.
+    // Shrinking this span to zero removes it without changing fuzz_cpu.
+    let boundary_start = c.begin_span()
+    if c.pick_bool() {
+        let boundary = generate_boundary_program(c.pick(128).to_u64())
+        out.push(boundary.source)
+    }
+    c.end_span(boundary_start)
+    GenProgram { target, mask, source: out, is_gpu: false }
+}
+
+priv fn generate_gpu_program(mut c: Choices, mask: SwarmMask) -> GenProgram {
+    let wg: u32 = if c.pick_bool() { 128 } else { 64 }
+    let out: str = "target x86_64, ptx;\n"
+    out.push("gpu proc fuzz_gpu(src: buffer<f32>, dst: mut buffer<f32>) workgroup($wg)\n")
+    out.push("  requires dst.len >= src.len\n")
+    out.push("{\n")
+    out.push("  shared tile: [f32; $wg];\n")
+    out.push("  lease tid: index<u32> = local_id.x;\n")
+    out.push("  lease base: u32 = global_id.x << 2;\n")
+    out.push("  tile[tid] = 1.0;\n")
+    if mask.use_barrier {
+        out.push("  barrier();\n")
+    }
+    if mask.use_empty_if {
+        out.push("  if tid < 16 {\n  }\n")
+    }
+    out.push("  if base + 4 <= src.len {\n")
+    out.push("    lease v: f32x4 = ld_v4_f32(src, base);\n")
+    out.push("    st_v4_f32(dst, base, v);\n")
+    out.push("  }\n")
+    if mask.use_if_else {
+        out.push("  lease sh: f32 = warp_shfl_down_f32(tile[tid], 16);\n")
+        out.push("  tile[tid] = sh;\n")
+    }
+    out.push("}\n")
+    GenProgram { target: .Ptx, mask, source: out, is_gpu: true }
+}
+
+/// Oracle 2: Inject meaning-preserving metamorphic transforms (empty `if` blocks, dead comments,
+/// extra `slot`s) that MUST preserve acceptance/rejection verdict identically!
+pub fn apply_metamorphic(prog: GenProgram, variant: u32) -> str {
+    let anchor = if prog.is_gpu {
+        "  tile[tid] = 1.0;\n"
+    } else {
+        "  lease acc: u64 = 0;\n"
+    }
+    let injection: str = if prog.is_gpu {
+        if variant % 2 == 0 {
+            "  // metamorphic empty-if & comment\n  if 0 == 1 {\n  }\n  tile[tid] = 1.0;\n"
+        } else {
+            "  // metamorphic dead lease & empty-if\n  lease _m_zero: f32 = 0.0;\n  if tid == 9999 {\n  }\n  tile[tid] = 1.0;\n"
+        }
+    } else {
+        let m = variant % 3
+        if m == 0 {
+            "  // metamorphic empty-if\n  if 0 == 1 {\n  }\n  lease acc: u64 = 0;\n"
+        } else if m == 1 {
+            "  // metamorphic extra slot & comment\n  slot _m_slot: u64 = 0;\n  lease acc: u64 = 0;\n"
+        } else {
+            "  // metamorphic extra slot array & empty-if\n  slot _m_arr: [u32; 4];\n  if idx >= xs.len {\n  }\n  lease acc: u64 = 0;\n"
+        }
+    }
+    replace_first(prog.source, anchor, injection)
+}
+
+/// Oracle 3: Inject ONE deliberate safety bug into a valid program.
+/// Every returned mutation MUST be rejected by `check.blood` (0 escapes allowed!).
+pub fn mutate_single_mistake(prog: GenProgram, pick_seed: u32) -> MutatedProgram {
+    if prog.is_gpu {
+        let choice = pick_seed % 3
+        if choice == 0 {
+            // Break 16B v4 alignment by +1 (`E0344`)
+            let bad = replace_first(
+                prog.source,
+                "lease base: u32 = global_id.x << 2;",
+                "lease base: u32 = (global_id.x << 2) + 1;"
+            )
+            return MutatedProgram { kind: .BreakAlign16V4, target: .Ptx, source: bad }
+        } else if choice == 1 {
+            // Move `barrier()` inside divergent `if tid < 16` (`E0365`)
+            let bad = replace_first(
+                prog.source,
+                "  tile[tid] = 1.0;\n",
+                "  tile[tid] = 1.0;\n  if tid < 16 {\n    barrier();\n  }\n"
+            )
+            return MutatedProgram { kind: .DivergentBarrier, target: .Ptx, source: bad }
+        } else {
+            // Drop `base + 4 <= src.len` bounds guard (`E0341`)
+            let bad = replace_first(
+                prog.source,
+                "if base + 4 <= src.len {",
+                "if 1 == 1 {"
+            )
+            return MutatedProgram { kind: .DropBoundsGuard, target: .Ptx, source: bad }
+        }
+    }
+
+    // CPU single-mistake mutations tailored to enabled features (incl. empty-if leak, slot/layout OOB, pool swap, ptr store)
+    let c = pick_seed % 6
+    if c == 0 && prog.mask.use_pool && prog.source.contains("pa[ia].tag") {
+        let bad = replace_first(prog.source, "pa[ia].tag", "pa[ib].tag")
+        return MutatedProgram { kind: .SwapPoolTag, target: prog.target, source: bad }
+    }
+    if c == 1 && prog.source.contains("acc += xs[idx];") {
+        let bad = replace_first(prog.source, "acc += xs[idx];", "acc += xs[idx + 1];")
+        return MutatedProgram { kind: .OffByOneIndex, target: prog.target, source: bad }
+    }
+    if c == 2 && prog.source.contains("if k < 8 {") {
+        let bad = replace_first(prog.source, "if k < 8 {", "if k <= 8 {")
+        return MutatedProgram { kind: .OffByOneIndex, target: prog.target, source: bad }
+    }
+    if c == 3 {
+        // Store slice pointer into memory (`E0358`)
+        let bad = replace_first(
+            prog.source,
+            "  return acc;\n",
+            "  if out.len > 0 {\n    out[0] = xs;\n  }\n  return acc;\n"
+        )
+        return MutatedProgram { kind: .StorePtrToMem, target: prog.target, source: bad }
+    }
+    if c == 4 {
+        // Round 9 P0-1 empty-if guard leak mutation (`if idx >= xs.len {}` then `xs[idx]`)
+        let bad = replace_first(
+            prog.source,
+            "  return acc;\n",
+            "  if idx >= xs.len {\n  }\n  acc += xs[idx];\n  return acc;\n"
+        )
+        return MutatedProgram { kind: .DropBoundsGuard, target: prog.target, source: bad }
+    }
+    // Drop bounds guard: unguarded `xs[idx]` (`E0341`)
+    let bad = replace_first(
+        prog.source,
+        "  return acc;\n",
+        "  acc += xs[idx];\n  return acc;\n"
+    )
+    MutatedProgram { kind: .DropBoundsGuard, target: prog.target, source: bad }
+}
+
+/// Check whether a Mallow source string passes both frontend lowering and Split-Kernel verification.
+pub fn passes_verifier(src: str, target: mallow.syntax.TargetArch) -> bool {
+    let compiled = mallow.ir.compile_to_ir(src, .Some(target))
+    if !compiled.diags.is_empty() {
+        return false
+    }
+    let vrep = mallow.verify.verify_module(compiled.ir, mallow.verify.VerifyConfig.default())
+    vrep.diags.is_empty()
+}
+
+/// Decision-list span shrinker: shrinks a failing `Choices` byte list by zeroing recorded choice
+/// spans first, then simplifying individual non-zero bytes, while preserving `still_fails`.
+pub fn shrink_choices(initial: Choices, still_fails: Vec<u8> -> bool) -> Vec<u8> {
+    let best = initial.data.clone()
+    // Pass 1: try zeroing recorded spans (whole statements / feature groups!)
+    for sp in initial.spans {
+        let s = sp.0
+        let e = sp.1
+        if s >= best.len() || e > best.len() || s >= e { continue }
+        let any_nz = for i in s..e {
+            if best[i] != 0 { break true }
+        } else {
+            false
+        }
+        if !any_nz { continue }
+        let cand = best.clone()
+        for i in s..e { cand[i] = 0 }
+        if still_fails(cand) {
+            best = cand
+        }
+    }
+    // Pass 2: try zeroing or halving individual bytes
+    for i in 0..best.len() {
+        if best[i] == 0 { continue }
+        let cand0 = best.clone()
+        cand0[i] = 0
+        if still_fails(cand0) {
+            best = cand0
+            continue
+        }
+        let half = best[i] / 2
+        if half < best[i] {
+            let candh = best.clone()
+            candh[i] = half
+            if still_fails(candh) {
+                best = candh
+            }
+        }
+    }
+    best
+}
+
+/// Run a deterministic `mw-gen` fuzz campaign over `num_seeds` seeds testing ALL 3 automatic oracles:
+/// 1. Valid-by-construction (must pass Split-Kernel verifier)
+/// 2. Metamorphic transforms (must preserve verdict identically)
+/// 3. Single-mistake safety mutations (must be rejected with 0 escapes!)
+pub fn run_fuzz_campaign(num_seeds: u32) -> FuzzReport {
+    let valid_passed: u32 = 0
+    let valid_failed: u32 = 0
+    let metamorphic_matched: u32 = 0
+    let metamorphic_mismatched: u32 = 0
+    let mutations_tested: u32 = 0
+    let mutations_rejected: u32 = 0
+    let mutations_escaped: u32 = 0
+    let first_failure: str = ""
+
+    for s in 0..num_seeds {
+        let seed = (s.to_u64() + 1).wrapping_mul(0x517C_C1B7_2722_0A95u64)
+        let ch = Choices.from_seed(seed, 32)
+        let prog = generate_program(mut ch)
+
+        // Oracle 1: Valid-by-construction must pass
+        let ok1 = passes_verifier(prog.source, prog.target)
+        if ok1 {
+            valid_passed += 1
+        } else {
+            valid_failed += 1
+            if first_failure.is_empty() {
+                let shrunk = shrink_choices(ch, { cand =>
+                    let rc = Choices.from_bytes(cand.clone())
+                    let rp = generate_program(mut rc)
+                    !passes_verifier(rp.source, rp.target)
+                })
+                let sc = Choices.from_bytes(move shrunk)
+                let sp = generate_program(mut sc)
+                first_failure = "seed $s valid-by-construction failed (shrunk):\n${sp.source}"
+            }
+        }
+
+        // Oracle 2: Metamorphic transform must preserve verdict
+        let meta_src = apply_metamorphic(prog, s)
+        let ok_meta = passes_verifier(meta_src, prog.target)
+        if ok_meta == ok1 {
+            metamorphic_matched += 1
+        } else {
+            metamorphic_mismatched += 1
+            if first_failure.is_empty() {
+                first_failure = "seed $s metamorphic mismatch (orig=$ok1, meta=$ok_meta):\n$meta_src"
+            }
+        }
+
+        // Oracle 3: Single-mistake safety mutation must be REJECTED (0 escapes!)
+        let mut_prog = mutate_single_mistake(prog, s)
+        mutations_tested += 1
+        let escaped = passes_verifier(mut_prog.source, mut_prog.target)
+        if !escaped {
+            mutations_rejected += 1
+        } else {
+            mutations_escaped += 1
+            if first_failure.is_empty() {
+                first_failure = "seed $s ESCAPE on ${mut_prog.kind}:\n${mut_prog.source}"
+            }
+        }
+    }
+
+    FuzzReport {
+        seeds_run: num_seeds
+        valid_passed
+        valid_failed
+        metamorphic_matched
+        metamorphic_mismatched
+        mutations_tested
+        mutations_rejected
+        mutations_escaped
+        first_failure
+    }
+}
+
+priv fn replace_first(haystack: str, needle: str, replacement: str) -> str {
+    if (try haystack.find(needle)) is .Ok(pos) {
+        let pre: view str = haystack[0..pos]
+        let out = pre.to_owned()
+        out.push(replacement)
+        let rest: view str = haystack[(pos + needle.len())..]
+        out.push(rest)
+        out
+    } else {
+        haystack.clone()
+    }
+}
+
+/// A replayable translation case. Each scalar is one raw word. Each buffer
+/// starts with its byte count followed by packed little-endian words, as in
+/// ir.compare_with_wasm and ir.compare_with_x86.
+pub struct BoundaryProgram {
+    pub source: str
+    pub vectors: Vec<Vec<u64>>
+}
+
+/// Stratify the first 128 seeds by operation and width so coverage does
+/// not depend on luck. Later seeds vary the constants and random inputs.
+pub fn generate_boundary_program(seed: u64) -> BoundaryProgram {
+    let family = seed % 16
+    let variant = (seed / 16) % 8
+    let state = seed
+    let k = 1 + variant + 8 * (splitmix64(mut state) % 29)
+    let types: Vec<mallow.syntax.PrimType> = [.U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64]
+    let wide = ["u32", "i32", "u64", "i64"]
+    let w32 = mallow.ir.compute_bits(.Prim(.U32))
+    let w64 = mallow.ir.compute_bits(.Prim(.U64))
+    let shifts = [0u64, 1, w32 - 1, w32, w64 - 1, w64, 7, 15]
+    let t = types[variant].name()
+    let prefix: str = ""
+    let params = "x: u64, y: u64"
+    let body: str = ""
+    if family < 3 {
+        let ops = ["+", "-", "*"]
+        // Make truncation explicit at the result of the promoted operation.
+        body = "return u64($t($t(x) ${ops[family]} $t(y)));"
+    } else if family == 3 {
+        let dest = types[(variant + 3) % 8].name()
+        body = "return u64($dest($t(x))) ^ y;"
+    } else if family < 8 {
+        let ty = wide[family - 4]
+        let n = shifts[variant]
+        body = "return u64($ty(x) >> $n) ^ u64($ty(y) << $n);"
+    } else if family == 8 {
+        let ty = wide[variant % 4]
+        let op = if variant < 4 { "min" } else { "max" }
+        body = "return u64($op($ty(x), $ty(y)));"
+    } else if family == 9 {
+        let op = if variant < 4 { "<" } else { ">=" }
+        let ty = wide[variant % 4]
+        body = "if $ty(x) $op $ty(y) { return 1; } return 0;"
+    } else if family == 10 {
+        body = """
+            lease cond: bool = x < y;
+            if x == 0 {}
+            if !cond && (y == 1 || x == 0) {
+              if i64(x) < 0 { return x + $k; } else { return y; }
+            } else { return x ^ y; }
+            """
+    } else if family == 11 {
+        body = "for i in 0..${variant + 1} { x = (x + i) ^ y; } return x;"
+    } else if family == 12 {
+        body = "lease j: u64 = 0; while j < ${variant + 1} { y = y + (x ^ j); j += 1; } return y;"
+    } else if family == 13 {
+        params = "bytes: slice<u8>, words: mut slice<u32>, i: u64"
+        body = """
+            if i < bytes.len && i < words.len {
+              words[i] = words[i] + u32(bytes[i]) * u32($k);
+              return u64(words[i]);
+            }
+            return 0;
+            """
+    } else if family == 14 {
+        prefix.push("layout BoundaryFrame { tag: u32, data: [u32; 3] }\n")
+        params = "frame: mut ptr<BoundaryFrame>, i: u64"
+        body = """
+            if i < 3 {
+              frame.data[i] = frame.data[i] ^ (frame.tag + u32($k));
+              return u64(frame.data[i]);
+            }
+            return 0;
+            """
+    } else {
+        body = "slot tmp: [u32; 8]; tmp[$variant] = u32(x); return u64(tmp[$variant]) + y;"
+    }
+    let source = "${prefix}export proc run($params) -> u64 { $body }\n"
+    let vectors: Vec<Vec<u64>> = []
+    if family == 13 || family == 14 {
+        for i in [0u64, 1, 2, 3, std.u64.MAX] {
+            if family == 13 {
+                vectors.push([3, 0xFF80_01, 12, 0x8000_0000_FFFF_FFFF, 7, i])
+            } else {
+                vectors.push([16, 0xFFFF_FFFF_8000_0000, 0x1234_5678_0000_0001, i])
+            }
+        }
+    } else {
+        // Exercise both sides of the selected width's wrap points, even
+        // for narrow variants where a random word rarely hits an endpoint.
+        let ty = mallow.ir.IrType.Prim(types[variant])
+        let bits = mallow.ir.storage_bytes(ty).to_u64() * 8
+        let umax = mallow.ir.eval_const_binop_u64(.Sub, 0, 1, bits, false) ?? 0
+        let imax = umax >> 1
+        let imin = mallow.ir.eval_const_binop_i64(.Add, imax.to_i64(), 1, bits, false) ?? 0
+        let edge = mallow.ir.eval_const_cast(umax, ty, .Prim(.U64))
+        vectors = [
+            [imax, 1], [imin.to_u64(), 1], [edge, 2],
+            [0, 1], [1, 0], [std.u64.MAX, 1], [0xFFFF_FFFF_8000_0000, std.u64.MAX],
+            [0x7FFF_FFFF, 1], [0xFFFF_FFFF, 1], [0x8000_0000_0000_0000, 1],
+            [0x7FFF_FFFF_FFFF_FFFF, 1], [splitmix64(mut state), splitmix64(mut state)]
+        ]
+    }
+    BoundaryProgram { source, vectors }
+}

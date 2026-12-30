@@ -1,0 +1,529 @@
+namespace mallow.verify
+
+test "mw_trusted_accel.mlw passes fmt, split-kernel verify (0 unsafe, 0 assumptions, 100% bounds elided), Lean 4 certify, and ELF objcheck" {
+    provide { std.sys.Host, MwCert } {
+        let src = std.sys.Fs.read_text("../tests/corpus/mw_trusted_accel.mlw")?
+
+        // 1. Canonical formatting check
+        let fmt_res = mallow.syntax.format_source(src)
+        assert fmt_res.is_ok()
+        let .Ok(formatted) = fmt_res else {
+            assert false
+            return
+        }
+        assert formatted == src
+
+        // 2. Compile to MwIr and verify with 0 diagnostics, 0 unsafe, 0 assumptions, 100% bounds elided
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let vrep = verify_module(comp.ir, VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        assert vrep.assumptions.is_empty()
+        assert vrep.total_checks > 0
+        assert vrep.elided_checks == vrep.total_checks
+        assert vrep.max_stack_bytes == 0
+        assert vrep.procs.len() == 3
+
+        // 3. Lower to x86-64, certify with external Lean 4 `mallow-cert`, and verify ELF via `objcheck`
+        let cg = analyze_callgraph(comp.ir, 0)
+        let xm = mallow.emit.lower_to_x86(comp.ir, cg)?
+
+        let cert_res = mallow.emit.certify_with_lean(comp.ir, xm)
+        assert cert_res.is_ok()
+        let .Ok(crep) = cert_res else {
+            assert false
+            return
+        }
+        assert crep.certified_procs.len() == 3
+        assert crep.skipped_unsafe.is_empty()
+        assert crep.lean_stdout.contains("CERTIFIED OK: mw_lrat_check_step")
+        assert crep.lean_stdout.contains("CERTIFIED OK: mw_farkas_check")
+        assert crep.lean_stdout.contains("CERTIFIED OK: mw_dbm_find_edge")
+
+        let obj_res = verify_x86_object(comp.ir, xm)
+        assert obj_res.is_ok()
+        let .Ok(orep) = obj_res else {
+            assert false
+            return
+        }
+        assert orep.verified_procs == 3
+        assert orep.verified_insns >= 500
+        assert orep.verified_relocs == 0
+        assert orep.elf_bytes > 0
+    }
+}
+
+test "LIVE Blood binary calls bindgen-generated MwTrustedAccel kernels with 100% bit-exact parity" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../tests/corpus/mw_trusted_accel.mlw")?
+        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert comp.diags.is_empty()
+        let vrep = verify_module(comp.ir, VerifyConfig.default())
+        assert vrep.diags.is_empty()
+        assert vrep.assumptions.is_empty()
+
+        let cg = analyze_callgraph(comp.ir, 0)
+        let xm = mallow.emit.lower_to_x86(comp.ir, cg)?
+        let gas = mallow.emit.emit_gas(xm)
+
+        let bind_opts = mallow.emit.BloodBindgenOpts {
+            namespace_name: "accel_live.mw"
+            service_name: "MwTrustedAccel"
+            lib_name: "mw_trusted_accel"
+            lib_dir: "vendor/lib"
+        }
+        let bindings = mallow.emit.emit_blood_bindings(comp.ir, bind_opts)
+        let manifest_snip = mallow.emit.emit_blood_manifest_snippet(comp.ir, bind_opts)
+        assert bindings.contains("pub shareable extern service MwTrustedAccel")
+        assert bindings.contains("= \"mw_lrat_check_step\"")
+        assert bindings.contains("= \"mw_farkas_check\"")
+        assert bindings.contains("= \"mw_dbm_find_edge\"")
+
+        let tmp_dir = std.r#test.TempDir.with_prefix("mallow_lrat_accel_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let root = tmp_dir.path()
+        let src_dir = std.path.join(root, "src")
+        let lib_dir = std.path.join(root, "vendor/lib")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(lib_dir)?
+
+        let s_path = std.path.join(root, "mw_trusted_accel.s")
+        let o_path = std.path.join(root, "mw_trusted_accel.o")
+        let a_path = std.path.join(lib_dir, "libmw_trusted_accel.a")
+        std.sys.write_text(s_path, gas)?
+
+        let as_cmd = std.sys.command("as")
+        as_cmd.args = ["--64", "-o", o_path.clone(), s_path]
+        let _ = std.sys.Process.run(as_cmd)?
+
+        let ar_cmd = std.sys.command("ar")
+        ar_cmd.args = ["rcs", a_path, o_path]
+        let _ = std.sys.Process.run(ar_cmd)?
+
+        let pkg_blood = "Package {\n    name: \"accel_live\"\n    entry: \"accel_live.main\"\n    $manifest_snip}\n"
+        std.sys.write_text(std.path.join(root, "package.blood"), pkg_blood)?
+        std.sys.write_text(std.path.join(src_dir, "mw.blood"), bindings)?
+
+        let main_blood = """
+            namespace accel_live
+
+            priv const I64_MAX_SAFE: i64 = 9_223_372_036_854_775_807i64
+            priv const I64_MIN_SAFE: i64 = -9_223_372_036_854_775_807i64
+            priv const MUL_FAST_LIM: u64 = 2_147_483_647u64
+
+            priv fn ref_lrat_check_step(
+                clause_offs: [u32],
+                clause_lens: [u32],
+                lits: [i32],
+                hints: [u32],
+                mut assign: [i8],
+            ) -> u64 {
+                if hints.len() < 1 { return 0 }
+                for hi in 0..hints.len() {
+                    let hid = hints[hi].to_u64()
+                    if hid >= clause_offs.len() || hid >= clause_lens.len() { return 0 }
+                    let off = clause_offs[hid].to_u64()
+                    let clen = clause_lens[hid].to_u64()
+                    if off > lits.len() { return 0 }
+                    let end_pos = off + clen
+                    if end_pos < off || end_pos > lits.len() { return 0 }
+                    let unassigned_cnt: u64 = 0
+                    let unit_var: u64 = 0
+                    let unit_neg: u64 = 0
+                    let unit_lit: i32 = 0i32
+                    let idx = off
+                    while idx < end_pos {
+                        let raw_lit = lits[idx]
+                        if raw_lit == 0i32 { return 0 }
+                        let is_neg: u64 = if raw_lit < 0i32 { 1 } else { 0 }
+                        let v: u64 = if raw_lit < 0i32 {
+                            let bits = raw_lit.to_u32().to_u64()
+                            4_294_967_296u64 - bits
+                        } else {
+                            raw_lit.to_u64()
+                        }
+                        if v < 1 || v >= assign.len() { return 0 }
+                        let a = assign[v]
+                        if a == 0i8 {
+                            if unassigned_cnt == 0 {
+                                unassigned_cnt = 1
+                                unit_var = v
+                                unit_neg = is_neg
+                                unit_lit = raw_lit
+                            } else if raw_lit != unit_lit {
+                                return 0
+                            }
+                        } else if a == 1i8 {
+                            if is_neg == 0 { return 0 }
+                        } else if a == -1i8 {
+                            if is_neg != 0 { return 0 }
+                        } else {
+                            return 0
+                        }
+                        idx += 1
+                    }
+                    if unassigned_cnt == 0 { return 1 }
+                    if unit_var >= assign.len() { return 0 }
+                    assign[unit_var] = if unit_neg == 0 { 1i8 } else { -1i8 }
+                }
+                0
+            }
+
+            priv fn ref_checked_mul_add(sum: i64, l: i64, x: i64) -> Option<i64> {
+                if l == 0 || x == 0 { return .Some(sum) }
+                if x < I64_MIN_SAFE { return .None }
+                let ul = l.to_u64()
+                let ux = if x > 0 { x.to_u64() } else { (0i64 - x).to_u64() }
+                if (ul | ux) > MUL_FAST_LIM {
+                    if ul < 1 || ux > I64_MAX_SAFE.to_u64() / ul { return .None }
+                }
+                let prod = (ul * ux).to_i64()
+                let term = if x < 0 { 0i64 - prod } else { prod }
+                if term > 0 && sum > I64_MAX_SAFE - term { return .None }
+                if term < 0 && sum < I64_MIN_SAFE - term { return .None }
+                .Some(sum + term)
+            }
+
+            priv fn ref_farkas_check(
+                a_flat: [i64],
+                b_rhs: [i64],
+                lam: [i64],
+                n_rows: u64,
+                n_cols: u64,
+            ) -> u64 {
+                if n_rows < 1 || n_rows > b_rhs.len() || n_rows > lam.len() { return 0 }
+                if n_cols > 0 && n_cols > a_flat.len() / n_rows { return 0 }
+                let any_pos = false
+                for r in 0..n_rows {
+                    if lam[r] < 0 { return 0 }
+                    if lam[r] > 0 { any_pos = true }
+                }
+                if !any_pos { return 0 }
+                for c in 0..n_cols {
+                    let col_sum: i64 = 0
+                    let idx = c
+                    for r in 0..n_rows {
+                        if idx >= a_flat.len() { return 0 }
+                        if lam[r] > 0 {
+                            let .Some(next) = ref_checked_mul_add(col_sum, lam[r], a_flat[idx]) else { return 0 }
+                            col_sum = next
+                        }
+                        idx += n_cols
+                    }
+                    if col_sum != 0 { return 0 }
+                }
+                let rhs_sum: i64 = 0
+                for r in 0..n_rows {
+                    if lam[r] > 0 {
+                        let .Some(next) = ref_checked_mul_add(rhs_sum, lam[r], b_rhs[r]) else { return 0 }
+                        rhs_sum = next
+                    }
+                }
+                if rhs_sum < 0 { 1 } else { 0 }
+            }
+
+            priv fn ref_dbm_find_edge(lhs: [u32], rhs: [u32], target_lhs: u32, target_rhs: u32) -> i64 {
+                let n = lhs.len()
+                if n < 1 || rhs.len() < n { return -1 }
+                let lo: u64 = 0
+                let hi: u64 = n
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1)
+                    let el = lhs[mid]
+                    if el < target_lhs {
+                        lo = mid + 1
+                    } else if el > target_lhs {
+                        hi = mid
+                    } else {
+                        let er = rhs[mid]
+                        if er < target_rhs {
+                            lo = mid + 1
+                        } else if er > target_rhs {
+                            hi = mid
+                        } else {
+                            return mid.to_i64()
+                        }
+                    }
+                }
+                -1
+            }
+
+            priv fn check_lrat_case(
+                offs: [u32],
+                lens: [u32],
+                lits: [i32],
+                hints: [u32],
+                init_assign: [i8],
+                expected: u64,
+            ) -> bool needs { accel_live.mw.MwTrustedAccel } {
+                let a_mw: Vec<i8> = []
+                let a_ref: Vec<i8> = []
+                for i in 0..init_assign.len() {
+                    a_mw.push(init_assign[i])
+                    a_ref.push(init_assign[i])
+                }
+                let r_mw = accel_live.mw.MwTrustedAccel.mw_lrat_check_step(offs, lens, lits, hints, mut a_mw)
+                let r_ref = ref_lrat_check_step(offs, lens, lits, hints, mut a_ref)
+                if r_mw != expected || r_ref != expected { return false }
+                if a_mw.len() != a_ref.len() { return false }
+                for i in 0..a_mw.len() {
+                    if a_mw[i] != a_ref[i] { return false }
+                }
+                true
+            }
+
+            priv fn check_farkas_case(
+                a_flat: [i64],
+                b_rhs: [i64],
+                lam: [i64],
+                n_rows: u64,
+                n_cols: u64,
+                expected: u64,
+            ) -> bool needs { accel_live.mw.MwTrustedAccel } {
+                let r_mw = accel_live.mw.MwTrustedAccel.mw_farkas_check(a_flat, b_rhs, lam, n_rows, n_cols)
+                let r_ref = ref_farkas_check(a_flat, b_rhs, lam, n_rows, n_cols)
+                r_mw == expected && r_ref == expected
+            }
+
+            pub fn main() -> u8 {
+                provide { std.sys.Host, std.tasks.PoolTasks, accel_live.mw.MwTrustedAccel } {
+                    // 1. Empty slice `(NULL, 0)` safety on all 3 kernels
+                    let eu32: Vec<u32> = []
+                    let ei32: Vec<i32> = []
+                    let ei8: Vec<i8> = []
+                    let ei64: Vec<i64> = []
+                    if accel_live.mw.MwTrustedAccel.mw_lrat_check_step(eu32, eu32, ei32, eu32, mut ei8) != 0 { return 10 }
+                    if accel_live.mw.MwTrustedAccel.mw_farkas_check(ei64, ei64, ei64, 0, 0) != 0 { return 11 }
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(eu32, eu32, 0u32, 0u32) != -1 { return 12 }
+
+                    // 2. LRAT RUP checker: valid chains + duplicate literals + empty clause + all forged mutations
+                    // Clauses:
+                    //   c0: [ 1,  2]
+                    //   c1: [-2,  3]
+                    //   c2: [-3,  4,  4]  (duplicate unassigned literal 4)
+                    //   c3: [-4, -1]
+                    //   c4: [-2, -3]
+                    //   c5: []            (empty clause -> immediate conflict)
+                    //   c6: [ 0,  1]      (forged literal 0)
+                    //   c7: [99]          (forged out-of-range var)
+                    //   c8: [-2147483648] (forged i32::MIN)
+                    //   c9: [ 2, -2]      (tautological clause)
+                    let c_offs: [u32; 10] = [0u32, 2u32, 4u32, 7u32, 9u32, 11u32, 11u32, 13u32, 14u32, 15u32]
+                    let c_lens: [u32; 10] = [2u32, 2u32, 3u32, 2u32, 2u32, 0u32, 2u32, 1u32, 1u32, 2u32]
+                    let c_lits: [i32; 17] = [
+                        1i32, 2i32,
+                        -2i32, 3i32,
+                        -3i32, 4i32, 4i32,
+                        -4i32, -1i32,
+                        -2i32, -3i32,
+                        0i32, 1i32,
+                        99i32,
+                        -2_147_483_647i32 - 1i32,
+                        2i32, -2i32,
+                    ]
+                    // Derive clause [1] by assuming ~1 (assign[1] = -1):
+                    //   c0=[1,2] -> unit 2 (+1); c1=[-2,3] -> unit 3 (+1); c4=[-2,-3] -> CONFLICT!
+                    let a_neg1: [i8; 6] = [0i8, -1i8, 0i8, 0i8, 0i8, 0i8]
+                    let h_valid1: [u32; 3] = [0u32, 1u32, 4u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_valid1, a_neg1, 1) { return 20 }
+
+                    // Derive [-1] via duplicate-literal clause c2: assume assign[1] = +1:
+                    //   wait: assume assign[1] = -1, c0->2=+1, c1->3=+1, c2=[-3,4,4]->4=+1, c3=[-4,-1]->CONFLICT!
+                    //   Wait: c3=[-4,-1] is satisfied when assign[1]=-1! Instead test derive [1] with c0,c1,c2, and conflict c4:
+                    let h_dup_lit: [u32; 4] = [0u32, 1u32, 2u32, 4u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_dup_lit, a_neg1, 1) { return 21 }
+
+                    // Valid empty-clause conflict hint [5]
+                    let a_zero: [i8; 6] = [0i8; 6]
+                    let h_empty_cl: [u32; 1] = [5u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_empty_cl, a_zero, 1) { return 22 }
+
+                    // Forged LRAT cases (ALL MUST BE REJECTED = 0):
+                    // (a) incomplete chain (no conflict derived)
+                    let h_incomp: [u32; 2] = [0u32, 1u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_incomp, a_neg1, 0) { return 23 }
+                    // (b) already-satisfied hint clause (c3=[-4,-1] with assign[1]=-1)
+                    let h_sat: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_sat, a_neg1, 0) { return 24 }
+                    // (c) non-unit hint clause (c0=[1,2] with assign all 0 -> 2 unassigned lits)
+                    let h_nonunit: [u32; 1] = [0u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_nonunit, a_zero, 0) { return 25 }
+                    // (d) out-of-range hint clause ID
+                    let h_oob: [u32; 1] = [99u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_oob, a_neg1, 0) { return 26 }
+                    // (e) literal 0 in hinted clause c6
+                    let h_lit0: [u32; 1] = [6u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_lit0, a_neg1, 0) { return 27 }
+                    // (f) out-of-range variable in c7
+                    let h_v_oob: [u32; 1] = [7u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_v_oob, a_neg1, 0) { return 28 }
+                    // (g) i32::MIN literal in c8
+                    let h_imin: [u32; 1] = [8u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_imin, a_neg1, 0) { return 29 }
+                    // (h) tautological clause c9=[2,-2] with assign[2]=0 (2 distinct unassigned lits)
+                    let h_taut: [u32; 1] = [9u32]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_taut, a_zero, 0) { return 30 }
+                    // (i) corrupted assignment value (2i8)
+                    let a_bad: [i8; 6] = [0i8, 2i8, 0i8, 0i8, 0i8, 0i8]
+                    if !check_lrat_case(c_offs, c_lens, c_lits, h_valid1, a_bad, 0) { return 31 }
+                    // (j) out-of-bounds clause span (off + len > lits.len)
+                    let bad_offs: [u32; 1] = [15u32]
+                    let bad_lens: [u32; 1] = [5u32]
+                    if !check_lrat_case(bad_offs, bad_lens, c_lits, h_nonunit, a_zero, 0) { return 32 }
+
+                    // 3. Farkas checker: valid certificates + sparse + near-limit + ALL forged / overflow attacks
+                    // (a) Valid 2x1: x <= 1, -x <= -2, lam=[1, 1] -> 0 <= -1
+                    let f_a1: [i64; 2] = [1, -1]
+                    let f_b1: [i64; 2] = [1, -2]
+                    let f_l1: [i64; 2] = [1, 1]
+                    if !check_farkas_case(f_a1, f_b1, f_l1, 2, 1, 1) { return 40 }
+
+                    // (b) Valid 4x3 with zero-multiplier inactive row & rational-cleared weights:
+                    //   r0:  2x +  3y + 0z <=  5   (lam=3) ->  6x +  9y       <=  15
+                    //   r1: -3x +  0y + 3z <=  4   (lam=2) -> -6x       +  6z <=   8
+                    //   r2: 99x - 99y + 7z <= 99   (lam=0) ->  0 (inactive)
+                    //   r3:  0x -  9y - 6z <= -24  (lam=1) ->      -9y  -  6z <= -24
+                    //   Sum: 0x + 0y + 0z <= -1 < 0!
+                    let f_a2: [i64; 12] = [
+                        2, 3, 0,
+                        -3, 0, 3,
+                        99, -99, 7,
+                        0, -9, -6,
+                    ]
+                    let f_b2: [i64; 4] = [5, 4, 99, -24]
+                    let f_l2: [i64; 4] = [3, 2, 0, 1]
+                    if !check_farkas_case(f_a2, f_b2, f_l2, 4, 3, 1) { return 41 }
+
+                    // (c) Valid 0-column system (0 <= -1)
+                    let f_b0: [i64; 2] = [0, -1]
+                    let f_l0: [i64; 2] = [0, 7]
+                    if !check_farkas_case(ei64, f_b0, f_l0, 2, 0, 1) { return 42 }
+
+                    // (d) Valid slow-path large (no overflow): ul = 3_000_000_000 (> 2^31-1), a = [2, -2], b = [1, -2]
+                    let f_abig: [i64; 2] = [2, -2]
+                    let f_bbig: [i64; 2] = [1, -2]
+                    let f_lbig: [i64; 2] = [3_000_000_000, 3_000_000_000]
+                    if !check_farkas_case(f_abig, f_bbig, f_lbig, 2, 1, 1) { return 43 }
+
+                    // Forged Farkas cases (ALL MUST BE REJECTED = 0):
+                    // (e) negative multiplier
+                    let f_lneg: [i64; 2] = [-1, 1]
+                    if !check_farkas_case(f_a1, f_b1, f_lneg, 2, 1, 0) { return 44 }
+                    // (f) all-zero multipliers
+                    let f_lzero: [i64; 2] = [0, 0]
+                    if !check_farkas_case(f_a1, f_b1, f_lzero, 2, 1, 0) { return 45 }
+                    // (g) non-canceling column
+                    let f_lbadc: [i64; 2] = [2, 1]
+                    if !check_farkas_case(f_a1, f_b1, f_lbadc, 2, 1, 0) { return 46 }
+                    // (h) non-negative RHS (0 <= 0 and 0 <= +1)
+                    let f_b_zero_rhs: [i64; 2] = [2, -2]
+                    if !check_farkas_case(f_a1, f_b_zero_rhs, f_l1, 2, 1, 0) { return 47 }
+                    let f_b_pos_rhs: [i64; 2] = [3, -2]
+                    if !check_farkas_case(f_a1, f_b_pos_rhs, f_l1, 2, 1, 0) { return 48 }
+                    // (i) 64-bit signed MULTIPLICATION overflow forgery (3_037_000_500^2 wraps negative!)
+                    let f_a_ovf: [i64; 2] = [1, -1]
+                    let f_b_ovf: [i64; 2] = [3_037_000_500, 1]
+                    let f_l_ovf: [i64; 2] = [3_037_000_500, 3_037_000_500]
+                    if !check_farkas_case(f_a_ovf, f_b_ovf, f_l_ovf, 2, 1, 0) { return 49 }
+                    // (j) 64-bit signed ADDITION overflow forgery (6e18 + 6e18 wraps negative!)
+                    let f_b_add_ovf: [i64; 2] = [6_000_000_000_000_000_000, 6_000_000_000_000_000_000]
+                    if !check_farkas_case(f_a1, f_b_add_ovf, f_l1, 2, 1, 0) { return 50 }
+                    // (k) i64::MIN coefficient
+                    let f_b_imin: [i64; 2] = [-9_223_372_036_854_775_807i64 - 1i64, 0]
+                    if !check_farkas_case(f_a1, f_b_imin, f_l1, 2, 1, 0) { return 51 }
+                    // (l) truncated A_flat slice
+                    if !check_farkas_case(f_a1, f_b1, f_l1, 2, 2, 0) { return 52 }
+
+                    // 4. DBM binary search: 1-elem, mismatched slices, and 10,000-element sorted sparse DBM
+                    let one_l: [u32; 1] = [42u32]
+                    let one_r: [u32; 1] = [99u32]
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(one_l, one_r, 42u32, 99u32) != 0 { return 60 }
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(one_l, one_r, 42u32, 98u32) != -1 { return 61 }
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(one_l, eu32, 42u32, 99u32) != -1 { return 62 }
+
+                    // Build 10,000 canonically sorted (lhs, rhs) edges: 500 lhs buckets * 20 rhs edges each
+                    let dbm_lhs: Vec<u32> = Vec.with_capacity(10_000)
+                    let dbm_rhs: Vec<u32> = Vec.with_capacity(10_000)
+                    for g in 0u32..500u32 {
+                        let lv = if g == 499u32 { 2_147_483_647u32 } else { g * 3u32 + 1u32 }
+                        for k in 0u32..20u32 {
+                            dbm_lhs.push(lv)
+                            dbm_rhs.push(k * 5u32 + 2u32)
+                        }
+                    }
+                    // Verify ALL 10,000 hits AND 10,000 misses bit-exact against Pure Blood reference!
+                    for i in 0..10_000 {
+                        let ql = dbm_lhs[i]
+                        let qr = dbm_rhs[i]
+                        let got = accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(dbm_lhs, dbm_rhs, ql, qr)
+                        let exp = ref_dbm_find_edge(dbm_lhs, dbm_rhs, ql, qr)
+                        if got != i.to_i64() || got != exp || got < 0 || got >= 10_000 { return 63 }
+
+                        // Missing rhs gap (qr + 1 is never present since rhs = 5k + 2)
+                        let miss_r = accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(dbm_lhs, dbm_rhs, ql, qr + 1u32)
+                        let exp_mr = ref_dbm_find_edge(dbm_lhs, dbm_rhs, ql, qr + 1u32)
+                        if miss_r != -1 || exp_mr != -1 { return 64 }
+                    }
+                    // Boundary misses: before min, between lhs buckets, after ZERO_NODE
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(dbm_lhs, dbm_rhs, 0u32, 0u32) != -1 { return 65 }
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(dbm_lhs, dbm_rhs, 2u32, 2u32) != -1 { return 66 }
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(dbm_lhs, dbm_rhs, 2_147_483_647u32, 999u32) != -1 { return 67 }
+                    if accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(dbm_lhs, dbm_rhs, 3_000_000_000u32, 0u32) != -1 { return 68 }
+
+                    // 5. Structured concurrency (`scope` + `fork`) exercising `shareable extern service`
+                    let ok1 = false
+                    let ok2 = false
+                    let ok3 = false
+                    scope {
+                        let t1 = fork { check_lrat_case(c_offs, c_lens, c_lits, h_valid1, a_neg1, 1) }
+                        let t2 = fork { check_farkas_case(f_a2, f_b2, f_l2, 4, 3, 1) }
+                        let t3 = fork { accel_live.mw.MwTrustedAccel.mw_dbm_find_edge(dbm_lhs, dbm_rhs, 2_147_483_647u32, 97u32) == 9999 }
+                        ok1 = t1.join_ok()
+                        ok2 = t2.join_ok()
+                        ok3 = t3.join_ok()
+                    }
+                    if !ok1 || !ok2 || !ok3 { return 70 }
+
+                    std.sys.Stdio.write_out("MW_TRUSTED_ACCEL_LIVE_OK\n") catch {
+                        std.sys.IoError { .. } => {}
+                    }
+                    0
+                }
+            }
+            """
+        std.sys.write_text(std.path.join(src_dir, "main.blood"), main_blood)?
+
+        let bin_path = std.path.join(root, "accel_live_bin")
+        let bcmd = std.sys.command("blood")
+        bcmd.cwd = root.clone()
+        bcmd.args = ["build", "accel_live.main", "-o", bin_path.clone()]
+        let bout = std.sys.Process.run(bcmd) catch {
+            std.sys.Nonzero { output, .. } => {
+                std.sys.Stdio.eprintln("blood build failed:\n${output.stdout}\n${output.stderr}")
+                assert false
+                return
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("blood build io error: $kind")
+                assert false
+                return
+            }
+        }
+        let _ = bout
+
+        let rcmd = std.sys.command(bin_path)
+        let rout = std.sys.Process.run(rcmd) catch {
+            std.sys.Nonzero { output, .. } => {
+                std.sys.Stdio.eprintln("accel_live_bin failed:\n${output.stdout}\n${output.stderr}")
+                assert false
+                return
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("accel_live_bin io error: $kind")
+                assert false
+                return
+            }
+        }
+        assert rout.stdout.contains("MW_TRUSTED_ACCEL_LIVE_OK")
+    }
+}

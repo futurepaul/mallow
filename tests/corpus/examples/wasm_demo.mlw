@@ -1,0 +1,64 @@
+// examples/wasm_demo.mlw
+// Proves Mallow's "learn once, write anywhere" + Zig-style Wasm bootstrap target!
+// Shares `layout`, `offsetof`, `law`, and `<Component>` templates across x86-64 and Wasm32.
+
+target wasm32;
+import "../std/std.wasm32.mlw";
+
+layout WasmArena {
+  base: u32,
+  used: u32,
+  cap:  u32,
+}
+
+law wasm_arena_layout {
+  sizeof(WasmArena) == 12
+    && offsetof(WasmArena, base) == 0
+    && offsetof(WasmArena, used) == 4
+    && offsetof(WasmArena, cap)  == 8
+}
+
+// Reusable component for power-of-two round-up!
+component WasmAlignUp32(dst, align) {
+  dst += align - 1;
+  dst &= ~(align - 1);
+}
+
+export proc arena_init_wasm(arena_ptr: mut ptr<WasmArena>, base: u32, cap: u32) {
+  arena_ptr.base = base;
+  arena_ptr.used = 0;
+  arena_ptr.cap = cap;
+  return;
+}
+
+// Checked bump allocation inside Wasm linear memory (with overflow + cap guard!)
+export proc arena_alloc_wasm(arena_ptr: mut ptr<WasmArena>, size: u32) -> u32 {
+  lease aligned_used: u32 = arena_ptr.used;
+  <WasmAlignUp32 dst={aligned_used} align={8} />
+  lease next_used: u32 = aligned_used + size;
+
+  // Overflow check: next_used < aligned_used => OOM (0)
+  if next_used < aligned_used {
+    return 0;
+  }
+
+  // Bounds check: next_used > arena.cap => OOM (0)
+  if next_used > arena_ptr.cap {
+    return 0;
+  }
+
+  // Commit arena.used = next_used and return arena.base + aligned_used
+  arena_ptr.used = next_used;
+  return arena_ptr.base + aligned_used;
+}
+
+// Computes sum(1..n) using native Mallow v2 `loop` + `+=` / `-=`
+export proc sum_to(n: u64) -> u64 {
+  lease acc: u64 = 0;
+  loop {
+    if n == 0 { break; }
+    acc += n;
+    n -= 1;
+  }
+  return acc;
+}

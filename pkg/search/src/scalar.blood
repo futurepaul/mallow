@@ -1,9 +1,70 @@
 namespace mallow_search.Search
 
-/// Pure-Blood scalar implementation of `mallow_search.Search`.
-/// Switch between Mallow Lean-verified SIMD and pure Blood in one line:
-///   `provide { mallow_search.Search.Live }   { ... }`
-///   `provide { mallow_search.Search.Scalar } { ... }`
+priv fn scalar_count_matching_lines(hay: [u8], needle: [u8]) -> u64 {
+    if hay.len() == 0 {
+        return 0
+    }
+    if needle.len() == 0 {
+        let lines: u64 = 0
+        let i: u64 = 0
+        while i < hay.len() {
+            if hay[i] == 10 {
+                lines += 1
+            }
+            i += 1
+        }
+        if hay[hay.len() - 1] != 10 {
+            lines += 1
+        }
+        return lines
+    }
+    if needle.len() > hay.len() {
+        return 0
+    }
+    let first = needle[0]
+    let last_off = needle.len() - 1
+    let last = needle[last_off]
+    let limit = hay.len() - last_off
+    let count: u64 = 0
+    let cur: u64 = 0
+    while cur < limit {
+        let hit = hay.len()
+        let i = cur
+        while i < limit {
+            if hay[i] == first && hay[i + last_off] == last {
+                let matched = true
+                let k: u64 = 1
+                while k < last_off {
+                    if hay[i + k] != needle[k] {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched {
+                    hit = i
+                    break
+                }
+            }
+            i += 1
+        }
+        if hit >= hay.len() {
+            break
+        }
+        count += 1
+        let nl = hit
+        while nl < hay.len() && hay[nl] != 10 {
+            nl += 1
+        }
+        if nl >= hay.len() {
+            break
+        }
+        cur = nl + 1
+    }
+    count
+}
+
+/// Pure-Blood scalar implementation of `mallow_search.Search` (zero FFI, runs on ANY OS/arch/Wasm).
 pub layer Scalar: mallow_search.Search {
     fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
         let i: u64 = 0
@@ -61,72 +122,24 @@ pub layer Scalar: mallow_search.Search {
     }
 
     fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
-        if hay.len() == 0 {
-            return 0
+        scalar_count_matching_lines(hay, needle)
+    }
+
+    fn mw_count_matching_lines_batch(hay: [u8], patterns: Vec<str>) -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(patterns.len())
+        for p in patterns {
+            out.push(scalar_count_matching_lines(hay, p))
         }
-        if needle.len() == 0 {
-            let lines: u64 = 0
-            let i: u64 = 0
-            while i < hay.len() {
-                if hay[i] == 10 {
-                    lines += 1
-                }
-                i += 1
-            }
-            if hay[hay.len() - 1] != 10 {
-                lines += 1
-            }
-            return lines
-        }
-        if needle.len() > hay.len() {
-            return 0
-        }
-        let first = needle[0]
-        let last_off = needle.len() - 1
-        let last = needle[last_off]
-        let limit = hay.len() - last_off
-        let count: u64 = 0
-        let cur: u64 = 0
-        while cur < limit {
-            let hit = hay.len()
-            let i = cur
-            while i < limit {
-                if hay[i] == first && hay[i + last_off] == last {
-                    let matched = true
-                    let k: u64 = 1
-                    while k < last_off {
-                        if hay[i + k] != needle[k] {
-                            matched = false
-                            break
-                        }
-                        k += 1
-                    }
-                    if matched {
-                        hit = i
-                        break
-                    }
-                }
-                i += 1
-            }
-            if hit >= hay.len() {
-                break
-            }
-            count += 1
-            let nl = hit
-            while nl < hay.len() && hay[nl] != 10 {
-                nl += 1
-            }
-            if nl >= hay.len() {
-                break
-            }
-            cur = nl + 1
-        }
-        count
+        out
+    }
+
+    fn active_tier() -> u32 {
+        mallow_search.TIER_SCALAR
     }
 }
 
-/// Internal adapter binding `mallow_search.Search` to the Lean-verified Mallow FFI service.
-pub layer Native: mallow_search.Search needs { mallow_search.SearchRaw } {
+/// Auto-dispatched native layer: GPU when available + `len >= min_len`, else best CPU SIMD tier.
+pub layer AutoNative: mallow_search.Search needs { mallow_search.SearchRaw } {
     fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
         mallow_search.SearchRaw.mw_memchr_u8(hay, needle)
     }
@@ -142,7 +155,197 @@ pub layer Native: mallow_search.Search needs { mallow_search.SearchRaw } {
     fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
         mallow_search.SearchRaw.mw_count_matching_lines_u8(hay, needle)
     }
+
+    fn mw_count_matching_lines_batch(hay: [u8], patterns: Vec<str>) -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(patterns.len())
+        for p in patterns {
+            out.push(mallow_search.SearchRaw.mw_count_matching_lines_u8_cpu(hay, p))
+        }
+        out
+    }
+
+    fn active_tier() -> u32 {
+        mallow_search.SearchRaw.mw_search_active_tier()
+    }
 }
 
-/// One-line bundle providing the Mallow Lean-verified AVX2 implementation of `mallow_search.Search`.
-pub bundle Live = { mallow_search.SearchRaw, mallow_search.Search.Native }
+/// Best CPU SIMD tier (AVX-512 -> AVX2 -> Base -> ARM64); never touches GPU / libcuda.
+pub layer CpuNative: mallow_search.Search needs { mallow_search.SearchRaw } {
+    fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_memchr_u8_cpu(hay, needle)
+    }
+
+    fn mw_count_byte_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_count_byte_u8_cpu(hay, needle)
+    }
+
+    fn mw_find_literal_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_find_literal_u8_cpu(hay, needle)
+    }
+
+    fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_count_matching_lines_u8_cpu(hay, needle)
+    }
+
+    fn mw_count_matching_lines_batch(hay: [u8], patterns: Vec<str>) -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(patterns.len())
+        for p in patterns {
+            out.push(mallow_search.SearchRaw.mw_count_matching_lines_u8_cpu(hay, p))
+        }
+        out
+    }
+
+    fn active_tier() -> u32 {
+        mallow_search.SearchRaw.mw_search_cpu_tier()
+    }
+}
+
+/// GPU-preferred layer (Lean-4 PTX-certified kernels via lazy dlopen; silent CPU fallback if unavailable).
+pub layer GpuNative: mallow_search.Search needs { mallow_search.SearchRaw } {
+    fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_memchr_u8_gpu(hay, needle)
+    }
+
+    fn mw_count_byte_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_count_byte_u8_gpu(hay, needle)
+    }
+
+    fn mw_find_literal_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_find_literal_u8_gpu(hay, needle)
+    }
+
+    fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_count_matching_lines_u8_gpu(hay, needle)
+    }
+
+    fn mw_count_matching_lines_batch(hay: [u8], patterns: Vec<str>) -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(patterns.len())
+        let h = mallow_search.SearchRaw.mw_gpu_haystack_open(hay)
+        if h != 0 {
+            defer mallow_search.SearchRaw.mw_gpu_haystack_close(h)
+            for p in patterns {
+                out.push(mallow_search.SearchRaw.mw_gpu_haystack_count_lines_h(h, p))
+            }
+            return out
+        }
+        for p in patterns {
+            out.push(mallow_search.SearchRaw.mw_count_matching_lines_u8_cpu(hay, p))
+        }
+        out
+    }
+
+    fn active_tier() -> u32 {
+        if mallow_search.SearchRaw.mw_search_gpu_available() != 0 {
+            mallow_search.TIER_GPU
+        } else {
+            mallow_search.SearchRaw.mw_search_cpu_tier()
+        }
+    }
+}
+
+/// Checked AVX-512 tier (clamps safely to HW CPUID; never SIGILLs).
+pub layer Avx512Native: mallow_search.Search needs { mallow_search.SearchRaw } {
+    fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_memchr_u8_tier(hay, needle, mallow_search.TIER_AVX512)
+    }
+
+    fn mw_count_byte_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_count_byte_u8_tier(hay, needle, mallow_search.TIER_AVX512)
+    }
+
+    fn mw_find_literal_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_find_literal_u8_tier(hay, needle, mallow_search.TIER_AVX512)
+    }
+
+    fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_count_matching_lines_u8_tier(hay, needle, mallow_search.TIER_AVX512)
+    }
+
+    fn mw_count_matching_lines_batch(hay: [u8], patterns: Vec<str>) -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(patterns.len())
+        for p in patterns {
+            out.push(mallow_search.SearchRaw.mw_count_matching_lines_u8_tier(hay, p, mallow_search.TIER_AVX512))
+        }
+        out
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_search.SearchRaw.mw_search_hw_cpu_tier()
+        if hw < mallow_search.TIER_AVX512 { hw } else { mallow_search.TIER_AVX512 }
+    }
+}
+
+/// Checked AVX2 tier (clamps safely to HW CPUID; never SIGILLs).
+pub layer Avx2Native: mallow_search.Search needs { mallow_search.SearchRaw } {
+    fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_memchr_u8_tier(hay, needle, mallow_search.TIER_AVX2)
+    }
+
+    fn mw_count_byte_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_count_byte_u8_tier(hay, needle, mallow_search.TIER_AVX2)
+    }
+
+    fn mw_find_literal_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_find_literal_u8_tier(hay, needle, mallow_search.TIER_AVX2)
+    }
+
+    fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_count_matching_lines_u8_tier(hay, needle, mallow_search.TIER_AVX2)
+    }
+
+    fn mw_count_matching_lines_batch(hay: [u8], patterns: Vec<str>) -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(patterns.len())
+        for p in patterns {
+            out.push(mallow_search.SearchRaw.mw_count_matching_lines_u8_tier(hay, p, mallow_search.TIER_AVX2))
+        }
+        out
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_search.SearchRaw.mw_search_hw_cpu_tier()
+        if hw < mallow_search.TIER_AVX2 { hw } else { mallow_search.TIER_AVX2 }
+    }
+}
+
+/// Checked baseline x86-64 SWAR tier (zero AVX/BMI2/POPCNT; runs on 100% of x86-64 CPUs).
+pub layer BaseNative: mallow_search.Search needs { mallow_search.SearchRaw } {
+    fn mw_memchr_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_memchr_u8_tier(hay, needle, mallow_search.TIER_BASE)
+    }
+
+    fn mw_count_byte_u8(hay: [u8], needle: u8) -> u64 {
+        mallow_search.SearchRaw.mw_count_byte_u8_tier(hay, needle, mallow_search.TIER_BASE)
+    }
+
+    fn mw_find_literal_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_find_literal_u8_tier(hay, needle, mallow_search.TIER_BASE)
+    }
+
+    fn mw_count_matching_lines_u8(hay: [u8], needle: [u8]) -> u64 {
+        mallow_search.SearchRaw.mw_count_matching_lines_u8_tier(hay, needle, mallow_search.TIER_BASE)
+    }
+
+    fn mw_count_matching_lines_batch(hay: [u8], patterns: Vec<str>) -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(patterns.len())
+        for p in patterns {
+            out.push(mallow_search.SearchRaw.mw_count_matching_lines_u8_tier(hay, p, mallow_search.TIER_BASE))
+        }
+        out
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_search.SearchRaw.mw_search_hw_cpu_tier()
+        if hw < mallow_search.TIER_BASE { hw } else { mallow_search.TIER_BASE }
+    }
+}
+
+/// One-line DI bundles for every hardware tier.
+pub bundle Auto = { mallow_search.SearchRaw, mallow_search.Search.AutoNative }
+pub bundle Cpu = { mallow_search.SearchRaw, mallow_search.Search.CpuNative }
+pub bundle Gpu = { mallow_search.SearchRaw, mallow_search.Search.GpuNative }
+pub bundle Avx512 = { mallow_search.SearchRaw, mallow_search.Search.Avx512Native }
+pub bundle Avx2 = { mallow_search.SearchRaw, mallow_search.Search.Avx2Native }
+pub bundle Base = { mallow_search.SearchRaw, mallow_search.Search.BaseNative }
+
+/// Backwards-compatible alias for `Auto`.
+pub bundle Live = { mallow_search.SearchRaw, mallow_search.Search.AutoNative }

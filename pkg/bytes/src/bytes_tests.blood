@@ -1,0 +1,81 @@
+namespace mallow_bytes
+
+priv fn run_add(mut dst: [u8], src: [u8]) needs { Bytes } {
+    Bytes.add_bytes(mut dst, src)
+}
+
+priv fn make_buf(n: u64, mul: u64, bias: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = ((i * mul + bias) & 255).to_u8()
+        v.push(b)
+        i += 1
+    }
+    v
+}
+
+test "All tiers (Scalar == Base == AVX2 == AVX-512 == Auto) agree bit-for-bit across lengths 0..1037" {
+    let n: u64 = 0
+    while n <= 1037 {
+        let src = make_buf(n, 37, 13)
+        let d_scalar = make_buf(n, 17, 200)
+        let d_base = d_scalar.clone()
+        let d_avx2 = d_scalar.clone()
+        let d_avx512 = d_scalar.clone()
+        let d_auto = d_scalar.clone()
+
+        provide { Bytes.Scalar } { run_add(mut d_scalar, src) }
+        provide { Bytes.Base } { run_add(mut d_base, src) }
+        provide { Bytes.Avx2 } { run_add(mut d_avx2, src) }
+        provide { Bytes.Avx512 } { run_add(mut d_avx512, src) }
+        provide { Bytes.Auto } { run_add(mut d_auto, src) }
+
+        assert d_base == d_scalar
+        assert d_avx2 == d_scalar
+        assert d_avx512 == d_scalar
+        assert d_auto == d_scalar
+
+        // Test every length 0..135 plus stride across 136..1037 (including 255,256,257,511,512,513,1023,1024,1037)
+        if n < 135 {
+            n += 1
+        } else if n == 1037 {
+            break
+        } else if n + 19 > 1037 {
+            n = 1037
+        } else {
+            n += 19
+        }
+    }
+}
+
+test "Shorter src leaves dst unchanged across all tiers" {
+    let src: Vec<u8> = [1, 2, 3]
+    let init: Vec<u8> = [10, 20, 30, 40, 50]
+    let d_scalar = init.clone()
+    let d_base = init.clone()
+    let d_avx2 = init.clone()
+    let d_avx512 = init.clone()
+    let d_auto = init.clone()
+
+    provide { Bytes.Scalar } { run_add(mut d_scalar, src) }
+    provide { Bytes.Base } { run_add(mut d_base, src) }
+    provide { Bytes.Avx2 } { run_add(mut d_avx2, src) }
+    provide { Bytes.Avx512 } { run_add(mut d_avx512, src) }
+    provide { Bytes.Auto } { run_add(mut d_auto, src) }
+
+    assert d_scalar == init
+    assert d_base == init
+    assert d_avx2 == init
+    assert d_avx512 == init
+    assert d_auto == init
+}
+
+test "Tier introspection reports valid tier labels" {
+    let t_scalar = provide { Bytes.Scalar } { Bytes.active_tier() }
+    let t_auto = provide { Bytes.Auto } { Bytes.active_tier() }
+    assert t_scalar == TIER_SCALAR
+    assert tier_name(t_scalar) == "scalar"
+    assert t_auto <= TIER_ARM64
+    assert tier_name(t_auto) != "unknown"
+}

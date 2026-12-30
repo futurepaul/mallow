@@ -1,0 +1,72 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+const NUM_WARPS = 8;
+
+const LO32: u32 = 16843009;
+
+const HI32: u32 = 2155905152;
+
+law ptx_count_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32
+}
+
+// Lean-4 PTX-certified 128-bit streaming byte counter (16 B/thread via ld.global.cs.v4.u32).
+// cfg[tid] = needle_bcast (byte * 0x01010101), replicated across 256 entries.
+// Zero data-dependent branches, 1 CTA barrier, warp-shuffle reduction -> block_counts[group_id.x].
+gpu proc mw_gpu_count_byte_u32x4(
+  hay: buffer<u32>,
+  cfg: buffer<u32>,
+  block_counts: mut buffer<u32>,
+) workgroup(WG_SIZE) {
+  shared warp_sums: [u32; NUM_WARPS];
+  lease tid: index<u32> = local_id.x;
+  lease lane: u32 = tid & 31;
+  lease warp: u32 = tid >> 5;
+  lease needle_bcast: u32 = 0;
+  if u64(tid) < cfg.len {
+    needle_bcast = cfg[tid];
+  }
+  lease acc: u32 = 0;
+
+  lease base: u32 = global_id.x << 2;
+  if base + 4 <= hay.len {
+    lease v0: u32x4 = ld_v4_u32(hay, base);
+    lease x00: u32 = v0.x ^ needle_bcast;
+    lease m00: u32 = ((x00 - LO32) & (~x00) & HI32) >> 7;
+    lease x01: u32 = v0.y ^ needle_bcast;
+    lease m01: u32 = ((x01 - LO32) & (~x01) & HI32) >> 7;
+    lease x02: u32 = v0.z ^ needle_bcast;
+    lease m02: u32 = ((x02 - LO32) & (~x02) & HI32) >> 7;
+    lease x03: u32 = v0.w ^ needle_bcast;
+    lease m03: u32 = ((x03 - LO32) & (~x03) & HI32) >> 7;
+    acc = ((m00 + m01 + m02 + m03) * LO32) >> 24;
+  }
+
+  acc += warp_shfl_down(acc, 16);
+  acc += warp_shfl_down(acc, 8);
+  acc += warp_shfl_down(acc, 4);
+  acc += warp_shfl_down(acc, 2);
+  acc += warp_shfl_down(acc, 1);
+
+  if lane == 0 {
+    warp_sums[warp] = acc;
+  }
+  barrier();
+
+  lease total: u32 = 0;
+  if tid < NUM_WARPS {
+    total = warp_sums[tid];
+  }
+  total += warp_shfl_down(total, 4);
+  total += warp_shfl_down(total, 2);
+  total += warp_shfl_down(total, 1);
+
+  if tid == 0 {
+    lease bid: index<u32> = group_id.x;
+    if u64(bid) < block_counts.len {
+      block_counts[bid] = total;
+    }
+  }
+}

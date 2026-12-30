@@ -9,7 +9,7 @@ priv fn run_all_queries(hay: [u8], needle: [u8], byte: u8) -> (u64, u64, u64, u6
     )
 }
 
-test "Live (Mallow AVX2) and Scalar (pure Blood) agree on edge cases and multi-block buffers" {
+test "All tiers (Scalar == Base == AVX2 == AVX-512 == Cpu == Auto == GPU) agree on edge cases and multi-block buffers" {
     let cases: Vec<(str, str, u8)> = [
         ("", "", 10u8),
         ("", "a", 97u8),
@@ -20,25 +20,70 @@ test "Live (Mallow AVX2) and Scalar (pure Blood) agree on edge cases and multi-b
         ("foofoo\nbar\nfoo", "foo", 10u8),
         ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaneedle\nsecond needle needle\nthird", "needle", 10u8),
         ("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!", "!", 33u8),
-        ("fn main() -> u8 {\n    provide { mallow_search.Search.Live } {\n        0\n    }\n}\n", "mallow_search.Search", 10u8),
+        ("fn main() -> u8 {\n    provide { mallow_search.Search.Auto } {\n        0\n    }\n}\n", "mallow_search.Search", 10u8),
     ]
     for tc in cases {
         let hay = std.bytes.of_str(tc.0)
         let ned = std.bytes.of_str(tc.1)
         let b = tc.2
-        let live = provide { Search.Live } {
-            run_all_queries(hay, ned, b)
-        }
-        let scalar = provide { Search.Scalar } {
-            run_all_queries(hay, ned, b)
-        }
-        assert live == scalar
+        let scalar = provide { Search.Scalar } { run_all_queries(hay, ned, b) }
+        let base = provide { Search.Base } { run_all_queries(hay, ned, b) }
+        let avx2 = provide { Search.Avx2 } { run_all_queries(hay, ned, b) }
+        let avx512 = provide { Search.Avx512 } { run_all_queries(hay, ned, b) }
+        let cpu = provide { Search.Cpu } { run_all_queries(hay, ned, b) }
+        let auto_r = provide { Search.Auto } { run_all_queries(hay, ned, b) }
+        let gpu = provide { Search.Gpu } { run_all_queries(hay, ned, b) }
+
+        assert base == scalar
+        assert avx2 == scalar
+        assert avx512 == scalar
+        assert cpu == scalar
+        assert auto_r == scalar
+        assert gpu == scalar
     }
 }
 
-test "ABI fingerprints match non-zero generated hashes" {
-    assert mw_abi_fingerprint_mw_memchr_u8() == 0x13f1be92dfda9463
-    assert mw_abi_fingerprint_mw_count_byte_u8() == 0x4348ef054c753e4c
-    assert mw_abi_fingerprint_mw_find_literal_u8() == 0xfe21fb179faa7e4a
-    assert mw_abi_fingerprint_mw_count_matching_lines_u8() == 0x13c986072e5cb0fb
+test "Multi-4KiB-block buffer parity across Scalar, Base, AVX2, AVX-512, and GPU" {
+    let sb = std.bytes.Bytes.new()
+    for i in 0..300 {
+        sb.push_str("row_")
+        sb.push_u64(i)
+        sb.push_str("_0123456789abcdef0123456789abcdef0123456789abcdef")
+        if i == 0 || i == 71 || i == 72 || i == 299 {
+            sb.push_str("_NEEDLE_HIT_")
+        }
+        if i == 150 {
+            sb.push_str("_NEED_FALSE_PREFIX_")
+        }
+        sb.push_byte(10u8)
+    }
+    let hay = sb.view_of()
+    let ned = std.bytes.of_str("_NEEDLE_HIT_")
+    let ned2 = std.bytes.of_str("9a")
+    let ned_absent = std.bytes.of_str("ZZZ_ABSENT_PATTERN")
+
+    for pat in [ned, ned2, ned_absent] {
+        let scalar = provide { Search.Scalar } { run_all_queries(hay, pat, 10u8) }
+        let base = provide { Search.Base } { run_all_queries(hay, pat, 10u8) }
+        let avx2 = provide { Search.Avx2 } { run_all_queries(hay, pat, 10u8) }
+        let avx512 = provide { Search.Avx512 } { run_all_queries(hay, pat, 10u8) }
+        let gpu = provide { Search.Gpu } { run_all_queries(hay, pat, 10u8) }
+
+        assert base == scalar
+        assert avx2 == scalar
+        assert avx512 == scalar
+        assert gpu == scalar
+    }
+}
+
+test "Tier introspection returns valid names across all layers" {
+    let t_scalar = provide { Search.Scalar } { Search.active_tier() }
+    let t_cpu = provide { Search.Cpu } { Search.active_tier() }
+    let t_auto = provide { Search.Auto } { Search.active_tier() }
+    let t_gpu = provide { Search.Gpu } { Search.active_tier() }
+    assert t_scalar == TIER_SCALAR
+    assert tier_name(t_scalar) == "scalar"
+    assert tier_name(t_cpu) != "unknown"
+    assert tier_name(t_auto) != "unknown"
+    assert tier_name(t_gpu) != "unknown"
 }

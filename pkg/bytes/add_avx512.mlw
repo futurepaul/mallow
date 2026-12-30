@@ -1,0 +1,32 @@
+target x86_64(+avx512f, +avx512bw, +bmi2);
+
+// Add modulo 256 using EVEX.512 vectors and a k1-masked tail (0 over-reads).
+export proc mw_add_bytes_avx512(dst: mut slice<u8>, src: slice<u8>) {
+  if dst.len > src.len {
+    return;
+  }
+  lease i: u64 = 0;
+  lease a: v512;
+  lease b: v512;
+  if dst.len >= 64 {
+    lease lim: u64 = dst.len - 64;
+    while i <= lim {
+      vmovdqu8 a, [dst.ptr + i];
+      vpaddb a, a, [src.ptr + i];
+      vmovdqu8 [dst.ptr + i], a;
+      i += 64;
+    }
+  }
+  if i <= dst.len {
+    lease rem: u64 = dst.len - i;
+    if rem < 64 {
+      lease km: mask;
+      prefix_mask km, rem;
+      vmovdqu8 a {km} {z}, [dst.ptr + i];
+      vmovdqu8 b {km} {z}, [src.ptr + i];
+      vpaddb a, a, b;
+      vmovdqu8 [dst.ptr + i] {km}, a;
+    }
+  }
+  vzeroupper;
+}

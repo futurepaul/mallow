@@ -1,0 +1,77 @@
+namespace mallow_bytes.Bytes
+
+/// Pure-Blood scalar implementation of `mallow_bytes.Bytes` (runs on ANY OS/arch/Wasm, zero FFI).
+pub layer Scalar: mallow_bytes.Bytes {
+    fn add_bytes(mut dst: [u8], src: [u8]) {
+        if dst.len() > src.len() {
+            return
+        }
+        let i: u64 = 0
+        while i < dst.len() {
+            dst[i] = dst[i].wrapping_add(src[i])
+            i += 1
+        }
+    }
+
+    fn active_tier() -> u32 {
+        mallow_bytes.TIER_SCALAR
+    }
+}
+
+/// Runtime CPUID + XGETBV(0) dispatched native implementation (honors `MALLOW_CPU_TIER`).
+pub layer Native: mallow_bytes.Bytes needs { mallow_bytes.BytesRaw } {
+    fn add_bytes(mut dst: [u8], src: [u8]) {
+        mallow_bytes.BytesRaw.mw_add_bytes(mut dst, src)
+    }
+
+    fn active_tier() -> u32 {
+        mallow_bytes.BytesRaw.mw_bytes_active_tier()
+    }
+}
+
+/// Safe checked baseline x86-64 (or ARM64/scalar) tier.
+pub layer BaseNative: mallow_bytes.Bytes needs { mallow_bytes.BytesRaw } {
+    fn add_bytes(mut dst: [u8], src: [u8]) {
+        mallow_bytes.BytesRaw.mw_add_bytes_tier(mut dst, src, mallow_bytes.TIER_BASE)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_bytes.BytesRaw.mw_bytes_hw_tier()
+        if hw < mallow_bytes.TIER_BASE { hw } else { mallow_bytes.TIER_BASE }
+    }
+}
+
+/// Safe checked AVX2 tier (gracefully degrades to baseline if CPU lacks AVX2).
+pub layer Avx2Native: mallow_bytes.Bytes needs { mallow_bytes.BytesRaw } {
+    fn add_bytes(mut dst: [u8], src: [u8]) {
+        mallow_bytes.BytesRaw.mw_add_bytes_tier(mut dst, src, mallow_bytes.TIER_AVX2)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_bytes.BytesRaw.mw_bytes_hw_tier()
+        if hw < mallow_bytes.TIER_AVX2 { hw } else { mallow_bytes.TIER_AVX2 }
+    }
+}
+
+/// Safe checked AVX-512 tier (gracefully degrades to AVX2/baseline if CPU lacks AVX-512).
+pub layer Avx512Native: mallow_bytes.Bytes needs { mallow_bytes.BytesRaw } {
+    fn add_bytes(mut dst: [u8], src: [u8]) {
+        mallow_bytes.BytesRaw.mw_add_bytes_tier(mut dst, src, mallow_bytes.TIER_AVX512)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_bytes.BytesRaw.mw_bytes_hw_tier()
+        if hw < mallow_bytes.TIER_AVX512 { hw } else { mallow_bytes.TIER_AVX512 }
+    }
+}
+
+/// One-line bundle providing runtime-dispatched Mallow kernels (`CPUID` + `XGETBV(0)`).
+pub bundle Auto = { mallow_bytes.BytesRaw, mallow_bytes.Bytes.Native }
+
+/// Alias for `Auto`.
+pub bundle Live = { mallow_bytes.BytesRaw, mallow_bytes.Bytes.Native }
+
+/// Explicit safe per-tier bundles (never SIGILL; clamp to hardware support).
+pub bundle Base = { mallow_bytes.BytesRaw, mallow_bytes.Bytes.BaseNative }
+pub bundle Avx2 = { mallow_bytes.BytesRaw, mallow_bytes.Bytes.Avx2Native }
+pub bundle Avx512 = { mallow_bytes.BytesRaw, mallow_bytes.Bytes.Avx512Native }

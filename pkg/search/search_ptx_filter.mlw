@@ -1,0 +1,111 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+const NUM_WARPS = 8;
+
+const NOT_FOUND: u32 = 4294967295;
+
+law ptx_filter_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32
+}
+
+// Lean-4 PTX-certified 128-bit streaming 1..4-byte literal prefix filter (16 B/thread).
+// cfg_target[tid] = masked little-endian u32 prefix (needle[0..min(4, len)]).
+// cfg_mask[tid]   = prefix byte mask (0xFF for 1B, 0xFFFF for 2B, 0xFFFFFF for 3B, 0xFFFFFFFF for >=4B).
+// Tests all 16 byte starting positions in [base*4, base*4 + 15] via register funnel shifts
+// using `ld.global.cs.v4.u32` + 1 overlap word, outputting the minimum matching byte offset
+// in each 4 KiB workgroup (or NOT_FOUND = 0xFFFFFFFF if no candidate matches).
+gpu proc mw_gpu_filter_prefix_u32x4(
+  hay: buffer<u32>,
+  cfg_target: buffer<u32>,
+  cfg_mask: buffer<u32>,
+  block_min: mut buffer<u32>,
+) workgroup(WG_SIZE) {
+  shared warp_mins: [u32; NUM_WARPS];
+  lease tid: index<u32> = local_id.x;
+  lease lane: u32 = tid & 31;
+  lease warp: u32 = tid >> 5;
+  lease target: u32 = 0;
+  lease mask: u32 = 0;
+  if u64(tid) < cfg_target.len {
+    target = cfg_target[tid];
+  }
+  if u64(tid) < cfg_mask.len {
+    mask = cfg_mask[tid];
+  }
+  lease best: u32 = NOT_FOUND;
+
+  lease base: u32 = global_id.x << 2;
+  if base + 4 <= hay.len {
+    lease v0: u32x4 = ld_v4_u32(hay, base);
+    lease w0: u32 = v0.x;
+    lease w1: u32 = v0.y;
+    lease w2: u32 = v0.z;
+    lease w3: u32 = v0.w;
+    lease w4: u32 = 0;
+    lease next_w: u32 = base + 4;
+    if u64(next_w) < hay.len {
+      w4 = hay[next_w];
+    }
+    lease byte_base: u32 = base << 2;
+
+    lease p15: u32 = (w3 >> 24) | (w4 << 8);
+    best = select((p15 & mask) == target, byte_base + 15, best);
+    lease p14: u32 = (w3 >> 16) | (w4 << 16);
+    best = select((p14 & mask) == target, byte_base + 14, best);
+    lease p13: u32 = (w3 >> 8) | (w4 << 24);
+    best = select((p13 & mask) == target, byte_base + 13, best);
+    best = select((w3 & mask) == target, byte_base + 12, best);
+
+    lease p11: u32 = (w2 >> 24) | (w3 << 8);
+    best = select((p11 & mask) == target, byte_base + 11, best);
+    lease p10: u32 = (w2 >> 16) | (w3 << 16);
+    best = select((p10 & mask) == target, byte_base + 10, best);
+    lease p9: u32 = (w2 >> 8) | (w3 << 24);
+    best = select((p9 & mask) == target, byte_base + 9, best);
+    best = select((w2 & mask) == target, byte_base + 8, best);
+
+    lease p7: u32 = (w1 >> 24) | (w2 << 8);
+    best = select((p7 & mask) == target, byte_base + 7, best);
+    lease p6: u32 = (w1 >> 16) | (w2 << 16);
+    best = select((p6 & mask) == target, byte_base + 6, best);
+    lease p5: u32 = (w1 >> 8) | (w2 << 24);
+    best = select((p5 & mask) == target, byte_base + 5, best);
+    best = select((w1 & mask) == target, byte_base + 4, best);
+
+    lease p3: u32 = (w0 >> 24) | (w1 << 8);
+    best = select((p3 & mask) == target, byte_base + 3, best);
+    lease p2: u32 = (w0 >> 16) | (w1 << 16);
+    best = select((p2 & mask) == target, byte_base + 2, best);
+    lease p1: u32 = (w0 >> 8) | (w1 << 24);
+    best = select((p1 & mask) == target, byte_base + 1, best);
+    best = select((w0 & mask) == target, byte_base, best);
+  }
+
+  best = min(best, warp_shfl_down(best, 16));
+  best = min(best, warp_shfl_down(best, 8));
+  best = min(best, warp_shfl_down(best, 4));
+  best = min(best, warp_shfl_down(best, 2));
+  best = min(best, warp_shfl_down(best, 1));
+
+  if lane == 0 {
+    warp_mins[warp] = best;
+  }
+  barrier();
+
+  lease bmin: u32 = NOT_FOUND;
+  if tid < NUM_WARPS {
+    bmin = warp_mins[tid];
+  }
+  bmin = min(bmin, warp_shfl_down(bmin, 4));
+  bmin = min(bmin, warp_shfl_down(bmin, 2));
+  bmin = min(bmin, warp_shfl_down(bmin, 1));
+
+  if tid == 0 {
+    lease bid: index<u32> = group_id.x;
+    if u64(bid) < block_min.len {
+      block_min[bid] = bmin;
+    }
+  }
+}

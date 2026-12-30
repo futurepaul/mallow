@@ -1,0 +1,110 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+const NUM_WARPS = 8;
+
+const LO32: u32 = 16843009;
+
+const HI32: u32 = 2155905152;
+
+const NOT_FOUND: u32 = 4294967295;
+
+law ptx_memchr_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32
+}
+
+// Lean-4 PTX-certified 128-bit streaming first-byte finder (16 B/thread via ld.global.cs.v4.u32).
+// cfg[tid] = needle_bcast (byte * 0x01010101), replicated across 256 entries.
+// Completely branchless byte selection + warp-shuffle min reduction -> block_min[group_id.x].
+gpu proc mw_gpu_find_first_byte_u32x4(
+  hay: buffer<u32>,
+  cfg: buffer<u32>,
+  block_min: mut buffer<u32>,
+) workgroup(WG_SIZE) {
+  shared warp_mins: [u32; NUM_WARPS];
+  lease tid: index<u32> = local_id.x;
+  lease lane: u32 = tid & 31;
+  lease warp: u32 = tid >> 5;
+  lease needle_bcast: u32 = 0;
+  if u64(tid) < cfg.len {
+    needle_bcast = cfg[tid];
+  }
+  lease best: u32 = NOT_FOUND;
+
+  lease base: u32 = global_id.x << 2;
+  if base + 4 <= hay.len {
+    lease v0: u32x4 = ld_v4_u32(hay, base);
+    lease byte_base: u32 = base << 2;
+
+    lease x3: u32 = v0.w ^ needle_bcast;
+    lease m3: u32 = (x3 - LO32) & (~x3) & HI32;
+    lease f15: u32 = 0 - ((m3 >> 31) & 1);
+    best = ((byte_base + 15) & f15) | (best & (~f15));
+    lease f14: u32 = 0 - ((m3 >> 23) & 1);
+    best = ((byte_base + 14) & f14) | (best & (~f14));
+    lease f13: u32 = 0 - ((m3 >> 15) & 1);
+    best = ((byte_base + 13) & f13) | (best & (~f13));
+    lease f12: u32 = 0 - ((m3 >> 7) & 1);
+    best = ((byte_base + 12) & f12) | (best & (~f12));
+
+    lease x2: u32 = v0.z ^ needle_bcast;
+    lease m2: u32 = (x2 - LO32) & (~x2) & HI32;
+    lease f11: u32 = 0 - ((m2 >> 31) & 1);
+    best = ((byte_base + 11) & f11) | (best & (~f11));
+    lease f10: u32 = 0 - ((m2 >> 23) & 1);
+    best = ((byte_base + 10) & f10) | (best & (~f10));
+    lease f9: u32 = 0 - ((m2 >> 15) & 1);
+    best = ((byte_base + 9) & f9) | (best & (~f9));
+    lease f8: u32 = 0 - ((m2 >> 7) & 1);
+    best = ((byte_base + 8) & f8) | (best & (~f8));
+
+    lease x1: u32 = v0.y ^ needle_bcast;
+    lease m1: u32 = (x1 - LO32) & (~x1) & HI32;
+    lease f7: u32 = 0 - ((m1 >> 31) & 1);
+    best = ((byte_base + 7) & f7) | (best & (~f7));
+    lease f6: u32 = 0 - ((m1 >> 23) & 1);
+    best = ((byte_base + 6) & f6) | (best & (~f6));
+    lease f5: u32 = 0 - ((m1 >> 15) & 1);
+    best = ((byte_base + 5) & f5) | (best & (~f5));
+    lease f4: u32 = 0 - ((m1 >> 7) & 1);
+    best = ((byte_base + 4) & f4) | (best & (~f4));
+
+    lease x0: u32 = v0.x ^ needle_bcast;
+    lease m0: u32 = (x0 - LO32) & (~x0) & HI32;
+    lease f3: u32 = 0 - ((m0 >> 31) & 1);
+    best = ((byte_base + 3) & f3) | (best & (~f3));
+    lease f2: u32 = 0 - ((m0 >> 23) & 1);
+    best = ((byte_base + 2) & f2) | (best & (~f2));
+    lease f1: u32 = 0 - ((m0 >> 15) & 1);
+    best = ((byte_base + 1) & f1) | (best & (~f1));
+    lease f0: u32 = 0 - ((m0 >> 7) & 1);
+    best = (byte_base & f0) | (best & (~f0));
+  }
+
+  best = min(best, warp_shfl_down(best, 16));
+  best = min(best, warp_shfl_down(best, 8));
+  best = min(best, warp_shfl_down(best, 4));
+  best = min(best, warp_shfl_down(best, 2));
+  best = min(best, warp_shfl_down(best, 1));
+
+  if lane == 0 {
+    warp_mins[warp] = best;
+  }
+  barrier();
+
+  lease bmin: u32 = NOT_FOUND;
+  if tid < NUM_WARPS {
+    bmin = warp_mins[tid];
+  }
+  bmin = min(bmin, warp_shfl_down(bmin, 4));
+  bmin = min(bmin, warp_shfl_down(bmin, 2));
+  bmin = min(bmin, warp_shfl_down(bmin, 1));
+
+  if tid == 0 {
+    lease bid: index<u32> = group_id.x;
+    if u64(bid) < block_min.len {
+      block_min[bid] = bmin;
+    }
+  }
+}

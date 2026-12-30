@@ -1,0 +1,56 @@
+target x86_64(+avx2);
+
+// Add modulo 256 using AVX2 256-bit vectors (4x unrolled 128 B/iter + 32 B + 16 B + scalar tail).
+export proc mw_add_bytes_avx2(dst: mut slice<u8>, src: slice<u8>) {
+  if dst.len > src.len {
+    return;
+  }
+  lease i: u64 = 0;
+  lease a0: v256;
+  lease a1: v256;
+  lease a2: v256;
+  lease a3: v256;
+  if dst.len >= 16 {
+    if dst.len >= 128 {
+      lease lim128: u64 = dst.len - 128;
+      while i <= lim128 {
+        vmovdqu a0, [dst.ptr + i];
+        vmovdqu a1, [dst.ptr + i + 32];
+        vmovdqu a2, [dst.ptr + i + 64];
+        vmovdqu a3, [dst.ptr + i + 96];
+        vpaddb a0, a0, [src.ptr + i];
+        vpaddb a1, a1, [src.ptr + i + 32];
+        vpaddb a2, a2, [src.ptr + i + 64];
+        vpaddb a3, a3, [src.ptr + i + 96];
+        vmovdqu [dst.ptr + i], a0;
+        vmovdqu [dst.ptr + i + 32], a1;
+        vmovdqu [dst.ptr + i + 64], a2;
+        vmovdqu [dst.ptr + i + 96], a3;
+        i += 128;
+      }
+    }
+    if dst.len >= 32 {
+      lease lim32: u64 = dst.len - 32;
+      while i <= lim32 {
+        vmovdqu a0, [dst.ptr + i];
+        vpaddb a0, a0, [src.ptr + i];
+        vmovdqu [dst.ptr + i], a0;
+        i += 32;
+      }
+    }
+    if i < dst.len {
+      lease rem16: u64 = dst.len - i;
+      if rem16 >= 16 {
+        vmovdqu xmm (a0), [dst.ptr + i];
+        vpaddb xmm (a0), xmm (a0), [src.ptr + i];
+        vmovdqu [dst.ptr + i], xmm (a0);
+        i += 16;
+      }
+    }
+    vzeroupper;
+  }
+  while i < dst.len {
+    dst[i] = dst[i] + src[i];
+    i += 1;
+  }
+}

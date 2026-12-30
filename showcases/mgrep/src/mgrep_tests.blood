@@ -1,14 +1,41 @@
 namespace mgrep
 
-test "parse_args handles flags, combined flags, and double-dash" {
+test "parse_args handles --tier, --scalar, --show-tier, -e, combined flags, and double-dash" {
     match parse_args(["-c", "-n", "--scalar", "needle", "a.txt", "b.txt"]) {
         .Ok(o) => {
             assert o.count_only
             assert o.line_numbers
-            assert o.scalar
+            assert o.tier == .Scalar
+            assert !o.show_tier
             assert o.pattern == "needle"
             assert o.targets.len() == 2
         }
+        _ => assert false
+    }
+
+    match parse_args(["--tier", "gpu", "--show-tier", "-c", "-e", "foo", "-e", "bar", "big.txt"]) {
+        .Ok(o) => {
+            assert o.count_only
+            assert o.tier == .Gpu
+            assert o.show_tier
+            assert o.patterns.len() == 2
+            assert o.patterns[0] == "foo"
+            assert o.patterns[1] == "bar"
+            assert o.targets.len() == 1
+        }
+        _ => assert false
+    }
+
+    match parse_args(["--tier=avx512", "pat", "file.txt"]) {
+        .Ok(o) => {
+            assert o.tier == .Avx512
+            assert o.pattern == "pat"
+        }
+        _ => assert false
+    }
+
+    match parse_args(["--tier", "base", "--show-tier"]) {
+        .ShowTierOnly(t) => assert t == .Base
         _ => assert false
     }
 
@@ -16,7 +43,7 @@ test "parse_args handles flags, combined flags, and double-dash" {
         .Ok(o) => {
             assert !o.count_only
             assert !o.line_numbers
-            assert !o.scalar
+            assert o.tier == .Auto
             assert o.pattern == "-flaglike"
             assert o.targets.len() == 1
         }
@@ -25,20 +52,13 @@ test "parse_args handles flags, combined flags, and double-dash" {
 
     assert parse_args(["--help"]) is .Help
     assert parse_args(["only_pattern"]) is .Err(_)
+    assert parse_args(["--tier", "bogus", "a", "b"]) is .Err(_)
 }
 
-test "Live (Mallow AVX2) and Scalar (pure Blood) produce identical line output and counts" {
+test "All tiers (Auto, GPU, AVX-512, AVX2, Base, Scalar) produce identical line output and counts" {
     let sample = "alpha beta gamma\nfoo bar foo\nno match here\nfinal foo without newline"
     let pat = "foo"
-
     let fmt = LineFormat { show_filename: true, show_line_numbers: true }
-    let live_out = std.bytes.Bytes.new()
-    let live_n = provide { mallow_search.Search.Live } {
-        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut live_out).0
-    }
-    let live_cnt = provide { mallow_search.Search.Live } {
-        count_matching_lines(sample, pat)
-    }
 
     let scalar_out = std.bytes.Bytes.new()
     let scalar_n = provide { mallow_search.Search.Scalar } {
@@ -47,16 +67,53 @@ test "Live (Mallow AVX2) and Scalar (pure Blood) produce identical line output a
     let scalar_cnt = provide { mallow_search.Search.Scalar } {
         count_matching_lines(sample, pat)
     }
+    let expected_str = scalar_out.to_str()?
+    assert scalar_n == 2
+    assert scalar_cnt == 2
+    assert expected_str == "sample.txt:2:foo bar foo\nsample.txt:4:final foo without newline\n"
 
-    assert live_n == 2
-    assert live_cnt == 2
-    assert live_n == scalar_n
-    assert live_cnt == scalar_cnt
-    assert live_out.to_str()? == scalar_out.to_str()?
-    assert live_out.to_str()? == "sample.txt:2:foo bar foo\nsample.txt:4:final foo without newline\n"
+    // Auto
+    let auto_out = std.bytes.Bytes.new()
+    assert provide { mallow_search.Search.Auto } {
+        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut auto_out).0
+    } == scalar_n
+    assert provide { mallow_search.Search.Auto } { count_matching_lines(sample, pat) } == scalar_cnt
+    assert auto_out.to_str()? == expected_str
+
+    // GPU
+    let gpu_out = std.bytes.Bytes.new()
+    assert provide { mallow_search.Search.Gpu } {
+        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut gpu_out).0
+    } == scalar_n
+    assert provide { mallow_search.Search.Gpu } { count_matching_lines(sample, pat) } == scalar_cnt
+    assert gpu_out.to_str()? == expected_str
+
+    // AVX-512
+    let a512_out = std.bytes.Bytes.new()
+    assert provide { mallow_search.Search.Avx512 } {
+        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut a512_out).0
+    } == scalar_n
+    assert provide { mallow_search.Search.Avx512 } { count_matching_lines(sample, pat) } == scalar_cnt
+    assert a512_out.to_str()? == expected_str
+
+    // AVX2
+    let a2_out = std.bytes.Bytes.new()
+    assert provide { mallow_search.Search.Avx2 } {
+        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut a2_out).0
+    } == scalar_n
+    assert provide { mallow_search.Search.Avx2 } { count_matching_lines(sample, pat) } == scalar_cnt
+    assert a2_out.to_str()? == expected_str
+
+    // Base
+    let base_out = std.bytes.Bytes.new()
+    assert provide { mallow_search.Search.Base } {
+        search_lines_chunk(sample, pat, "sample.txt", fmt, 1, mut base_out).0
+    } == scalar_n
+    assert provide { mallow_search.Search.Base } { count_matching_lines(sample, pat) } == scalar_cnt
+    assert base_out.to_str()? == expected_str
 }
 
-test "Empty pattern and long multi-block haystack agree across Live and Scalar" {
+test "Empty pattern and long multi-block haystack agree across Auto, GPU, and Scalar" {
     let sb = std.bytes.Bytes.new()
     for i in 0..20 {
         sb.push_str("line_")
@@ -69,24 +126,28 @@ test "Empty pattern and long multi-block haystack agree across Live and Scalar" 
     }
 
     let fmt = LineFormat { show_filename: false, show_line_numbers: true }
-    let live_out = std.bytes.Bytes.new()
-    let live_n = provide { mallow_search.Search.Live } {
-        search_lines_chunk(sb, "_MALLOW_HIT_", "big.txt", fmt, 1, mut live_out).0
+    let auto_out = std.bytes.Bytes.new()
+    let auto_n = provide { mallow_search.Search.Auto } {
+        search_lines_chunk(sb, "_MALLOW_HIT_", "big.txt", fmt, 1, mut auto_out).0
+    }
+    let gpu_out = std.bytes.Bytes.new()
+    let gpu_n = provide { mallow_search.Search.Gpu } {
+        search_lines_chunk(sb, "_MALLOW_HIT_", "big.txt", fmt, 1, mut gpu_out).0
     }
     let scalar_out = std.bytes.Bytes.new()
     let scalar_n = provide { mallow_search.Search.Scalar } {
         search_lines_chunk(sb, "_MALLOW_HIT_", "big.txt", fmt, 1, mut scalar_out).0
     }
-    assert live_n == 2
-    assert live_n == scalar_n
-    assert live_out.to_str()? == scalar_out.to_str()?
+    assert auto_n == 2
+    assert auto_n == scalar_n
+    assert gpu_n == scalar_n
+    assert auto_out.to_str()? == scalar_out.to_str()?
+    assert gpu_out.to_str()? == scalar_out.to_str()?
 
-    let live_empty = provide { mallow_search.Search.Live } {
-        count_matching_lines(sb, "")
-    }
-    let scalar_empty = provide { mallow_search.Search.Scalar } {
-        count_matching_lines(sb, "")
-    }
-    assert live_empty == 20
-    assert live_empty == scalar_empty
+    let auto_empty = provide { mallow_search.Search.Auto } { count_matching_lines(sb, "") }
+    let gpu_empty = provide { mallow_search.Search.Gpu } { count_matching_lines(sb, "") }
+    let scalar_empty = provide { mallow_search.Search.Scalar } { count_matching_lines(sb, "") }
+    assert auto_empty == 20
+    assert auto_empty == scalar_empty
+    assert gpu_empty == scalar_empty
 }

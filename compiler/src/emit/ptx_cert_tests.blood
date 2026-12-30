@@ -1,0 +1,169 @@
+namespace mallow.emit
+
+priv fn copy_source() -> str {
+    """
+    target ptx;
+    gpu proc copy_v4(src: buffer<f32>, aux: buffer<f32>, out: mut buffer<f32>) workgroup(256)
+      requires out.len >= src.len
+    {
+      shared tile: [f32; 256];
+      lease tid: index<u32> = local_id.x;
+      lease base: u32 = global_id.x << 2;
+      lease tail: u32 = (u32(src.len) & 4294967292) + global_id.x;
+      tile[tid] = 0.0;
+      if u64(tail) < src.len {
+        tile[tid] = src[tail];
+      }
+      barrier();
+      if base + 4 <= src.len {
+        lease v: f32x4 = ld_v4_f32(src, base);
+        st_v4_f32(out, base, v);
+      }
+      if u64(tail) < src.len {
+        out[tail] = tile[tid];
+      }
+    }
+    """
+}
+
+priv fn kernel_text(source: str) -> str {
+    let compiled = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    assert compiled.diags.is_empty()
+    let .Ok(text) = emit_ptx_checked(compiled.ir) else { assert false; return "" }
+    text
+}
+
+priv fn gpu_launch(text: str, blocks: u32, n: u64, a: u64, b: u64, dst: u64, x: str, y: str) -> PtxLaunch {
+    PtxLaunch { ptx: text.clone(), blocks, buffers: [
+        PtxLaunchBuffer { name: x.clone(), base: a, count: n, stride: 4, writable: false },
+        PtxLaunchBuffer { name: y.clone(), base: b, count: n, stride: 4, writable: false },
+        PtxLaunchBuffer { name: "out", base: dst, count: n, stride: 4, writable: true },
+    ] }
+}
+
+test "PTX Lean rejects divergent sync, shared/global OOB, aliasing, misalignment, zero divisor and noncanonical bytes" {
+    provide { std.sys.Host } {
+        let src = copy_source()
+        let text = kernel_text(src)
+        let divergent = kernel_text(src.replace("barrier();", "if tid < 64 { barrier(); }"))
+        let shared_bad = text.replace("tile[1024]", "tile[1020]")
+        let global_bad = text.replace("setp.le.u64", "setp.ge.u64")
+        let div_zero = text.replace("    ret;", "    div.u32 %_t0, %_t1, 0;\n    ret;")
+        let launches: Vec<PtxLaunch> = []
+        for variant in [text.clone(), divergent, shared_bad, global_bad, div_zero] {
+            launches.push(gpu_launch(variant, 1, 13, 4096, 8192, 12288, "src", "aux"))
+        }
+        launches.push(gpu_launch(text, 1, 13, 4096, 8192, 4112, "src", "aux"))
+        launches.push(gpu_launch(text, 1, 13, 4100, 8192, 12288, "src", "aux"))
+        // Swapping two pointer/length pairs must not change which launch
+        // descriptor controls a memory instruction.
+        launches.push(gpu_launch(text, 1, 13, 4096, 8192, 12288, "aux", "src"))
+        let readonly = gpu_launch(text, 1, 13, 4096, 8192, 12288, "src", "aux")
+        readonly.buffers[2].writable = false
+        launches.push(move readonly)
+        // The first CTA is safe. Only the second CTA's v4 store is OOB.
+        let short_out = gpu_launch(text, 2, 1028, 16384, 32768, 65536, "src", "aux")
+        short_out.buffers[2].count = 1027
+        launches.push(move short_out)
+        launches.push(gpu_launch(text.replace("bar.sync 0;", "bar.sync 1;"), 1, 13, 4096, 8192, 12288, "src", "aux"))
+        let results = certify_ptx_batch(launches)?
+        assert results[0] is .Accepted
+        for i in 1..10 { assert results[i] is .Rejected }
+        assert results[10] is .Invalid
+    }
+}
+
+priv fn run_certified_gpu(launch: PtxLaunch, name: str, fn_h: u64) needs { mallow.runtime.MwCuda, std.sys.Stdio } {
+    let a = launch.buffers[0].base
+    let b = launch.buffers[1].base
+    let dst = launch.buffers[2].base
+    let n = launch.buffers[0].count
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    // Four extra canary words are outside the certified region.
+    let got: Vec<f32> = Vec.filled(n + 4, -99.0f32)
+    let want: Vec<f32> = Vec.filled(n + 4, -99.0f32)
+    for i in 0..n {
+        let sign = if i % 2 == 0 { 1.0f32 } else { -1.0f32 }
+        let weight = ((i % 17).to_f32() + 1.0f32) * 0.125f32
+        y.push(weight)
+        if name == "copy_v4" {
+            x.push(sign * i.to_f32() * 0.25f32)
+            want[i] = x[i]
+        } else if name == "swiglu_f32x4" {
+            // +/- ln 2 gives exactly +/- 1 in the kernel's exp2 argument.
+            let gate = sign * 0.69314718f32
+            x.push(gate)
+            if i < n / 4 * 4 {
+                let sig = 1.0f32 / (1.0f32 + std.f32.exp(-gate))
+                want[i] = (gate * sig) * weight
+            }
+        } else {
+            // Exact square sum 4*n and zero epsilon make rsqrt(4) exact.
+            x.push(sign * 2.0f32)
+            want[i] = (x[i] / std.f32.sqrt(4.0f32)) * weight
+        }
+    }
+    if n > 0 {
+        assert mallow.runtime.MwCuda.htod_f32(a, x) == 0
+        assert mallow.runtime.MwCuda.htod_f32(b, y) == 0
+    }
+    assert mallow.runtime.MwCuda.htod_f32(dst, got) == 0
+    let ms = 0.0f64
+    let rc = if name == "rmsnorm_f32x4" {
+        mallow.runtime.MwCuda.launch_3buf_f32(fn_h, launch.blocks, 256, a, n, b, n, dst, n, 0.0f32, 1, 1, mut ms)
+    } else {
+        mallow.runtime.MwCuda.launch_3buf(fn_h, launch.blocks, 256, a, n, b, n, dst, n, 1, 1, mut ms)
+    }
+    assert rc == 0
+    assert mallow.runtime.MwCuda.sync() == 0
+    assert mallow.runtime.MwCuda.dtoh_f32(mut got, dst) == 0
+    for i in 0..got.len() {
+        if std.f32.to_bits(got[i]) != std.f32.to_bits(want[i]) {
+            std.sys.Stdio.eprintln("$name n=$n i=$i got=${got[i]} expected=${want[i]}")
+            assert false
+        }
+    }
+}
+
+test "PTX Lean certified live CUDA launches match CPU f32 bits across tails, multiple CTAs and loop iterations" {
+    provide { std.sys.Host, mallow.runtime.MwCuda } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let sizes: Vec<u64> = [0, 1, 4, 13, 256, 1024, 1037]
+        let texts = [
+            kernel_text(copy_source()),
+            kernel_text(std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?),
+            kernel_text(std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?),
+        ]
+        let names = ["copy_v4", "swiglu_f32x4", "rmsnorm_f32x4"]
+        let xs = ["src", "gate", "x"]
+        let ys = ["aux", "up", "weight"]
+        let a = mallow.runtime.MwCuda.alloc(4096 * 2)
+        let b = mallow.runtime.MwCuda.alloc(4096 * 2)
+        let dst = mallow.runtime.MwCuda.alloc(4096 * 2)
+        assert a != 0 && b != 0 && dst != 0
+        let launches: Vec<PtxLaunch> = []
+        for k in 0..texts.len() {
+            for n in sizes {
+                let grid: u32 = if k == 2 || n <= 1024 { 1 } else { 2 }
+                launches.push(gpu_launch(texts[k], grid, n, a, b, dst, xs[k], ys[k]))
+            }
+        }
+        let results = certify_ptx_batch(launches)?
+        for verdict in results { assert verdict is .Accepted }
+        for k in 0..texts.len() {
+            let mod_h = mallow.runtime.MwCuda.module_load_ptx(std.bytes.of_str(texts[k]))
+            assert mod_h != 0
+            let fn_h = mallow.runtime.MwCuda.module_get_fn(mod_h, std.bytes.of_str(names[k]))
+            assert fn_h != 0
+            for i in 0..sizes.len() {
+                run_certified_gpu(launches[k * sizes.len() + i], names[k], fn_h)
+            }
+            assert mallow.runtime.MwCuda.module_unload(mod_h) == 0
+        }
+        assert mallow.runtime.MwCuda.free(a) == 0
+        assert mallow.runtime.MwCuda.free(b) == 0
+        assert mallow.runtime.MwCuda.free(dst) == 0
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} passed ${launches.len()} bit-exact certified launches")
+    }
+}

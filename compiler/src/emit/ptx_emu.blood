@@ -1,0 +1,66 @@
+namespace mallow.emit
+
+/// Actual launch facts for the Lean safety interpreter. Addresses and strides
+/// are bytes, counts are elements, as in the two-word Mallow buffer ABI.
+pub struct PtxLaunchBuffer {
+    pub name: str
+    pub base: u64
+    pub count: u64
+    pub stride: u64
+    pub writable: bool
+}
+
+pub struct PtxLaunch {
+    pub ptx: str
+    pub blocks: u32
+    pub buffers: Vec<PtxLaunchBuffer>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PtxVerdict {
+    Accepted
+    Rejected
+    Invalid
+}
+
+/// Run one process for a batch of launch-specific checks. The interpreter
+/// consumes the exact text later given to CUDA. No host-side safety verdict
+/// or kernel-name shortcut. The runtime data emulator remains independent.
+priv fn certify_ptx_batch(launches: Vec<PtxLaunch>) -> Vec<PtxVerdict>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let tmp = std.r#test.TempDir.with_prefix("mallow_ptx_lean_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let manifest = ""
+    for i in 0..launches.len() {
+        let launch = launches[i]
+        let file = "$root/$i.ptx"
+        std.sys.write_text(file, launch.ptx)?
+        manifest.push("$file ${launch.blocks}")
+        for buf in launch.buffers {
+            let mode = if buf.writable { "w" } else { "r" }
+            manifest.push(" ${buf.name}:${buf.base}:${buf.count}:${buf.stride}:$mode")
+        }
+        manifest.push("\n")
+    }
+    std.sys.write_text("$root/launches", manifest)?
+    let build = std.sys.command("env")
+    build.cwd = "../lean"
+    build.args = ["LEAN_NUM_THREADS=2", "lake", "build", "MallowCert.PtxAudit"]
+    build.timeout_ns = 180_000_000_000
+    let _ = std.sys.Process.run(build)?
+    let cmd = std.sys.command("env")
+    cmd.cwd = "../lean"
+    cmd.args = ["LEAN_NUM_THREADS=2", "lake", "env", "lean", "--run", "MallowCert/PtxAudit.lean", "$root/launches"]
+    cmd.timeout_ns = 120_000_000_000
+    let output = std.sys.Process.run(cmd)?
+    let results: Vec<PtxVerdict> = []
+    for line in output.stdout.split("\n") {
+        if line == "accept" { results.push(.Accepted) }
+        if line == "reject" { results.push(.Rejected) }
+        if line == "invalid" { results.push(.Invalid) }
+    }
+    if results.len() != launches.len() { return Vec.filled(launches.len(), PtxVerdict.Invalid) }
+    results
+}

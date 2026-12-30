@@ -1,0 +1,595 @@
+namespace mallow.emit
+
+@derive(Copy, Eq, Show)
+pub enum DispatchTierKind {
+    GpuPtx
+    X86Avx512
+    X86Avx2
+    X86Base
+    Arm64Neon
+    Wasm32
+    HostScalar
+}
+
+pub struct DispatchTarget {
+    pub tier: DispatchTierKind
+    pub symbol: str
+    pub features: Vec<str> = []
+    pub min_len: u64 = 0
+}
+
+/// One exported implementation. For PTX supply the host runner's ABI, not a
+/// device address space signature. The runner itself is registered at runtime.
+pub struct DispatchEntry {
+    pub name: str
+    pub ir: mallow.ir.IrModule
+    pub target: DispatchTarget
+    /// Zero-based logical parameter (before flattening). A slice/pool means its length.
+    pub len_param: Option<u64> = .None
+}
+
+pub struct DispatchProc {
+    pub name: str
+    pub signature: mallow.ir.IrProc
+    pub tiers: Vec<DispatchTarget>
+    pub len_param: Option<u64>
+    pub fingerprint: str
+}
+
+pub struct DispatchPlan {
+    pub name: str
+    pub procs: Vec<DispatchProc>
+    pub index: mallow.ir.ModuleIndex
+}
+
+priv fn priority(tier: DispatchTierKind) -> u8 {
+    match tier {
+        .GpuPtx => 0
+        .X86Avx512 => 1
+        .X86Avx2 => 2
+        .X86Base => 3
+        .Arm64Neon => 4
+        .Wasm32 => 5
+        .HostScalar => 6
+    }
+}
+
+priv fn dispatch_ident(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = true
+    for b in std.bytes.of_str(name) {
+        if !(b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (!first && b >= 48 && b <= 57)) { return false }
+        first = false
+    }
+    true
+}
+
+priv fn x86_path(tier: DispatchTierKind) -> bool {
+    tier is .X86Base | .X86Avx2 | .X86Avx512 | .HostScalar
+}
+
+// Mallow permits some instruction mnemonics even without a target feature.
+// A baseline must remain safe through calls to local helpers, too.
+priv fn infer_x86_features(ir: mallow.ir.IrModule, root: str, mut features: Vec<str>) {
+    let pending: Vec<str> = [root.clone()]
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < pending.len() {
+        let name = pending[i].clone()
+        i += 1
+        if !seen.insert(name.clone()) { continue }
+        for pr in ir.procs {
+            if pr.name != name { continue }
+            for op in pr.ops {
+                if op is .Call { callee, .. } {
+                    pending.push(callee.clone())
+                } else if op is .ScalarBitOp { op: mnemonic, .. } | .InlineAsm { mnemonic, .. } {
+                    match mnemonic {
+                        "popcnt" => features.push("popcnt")
+                        "crc32" => features.push("sse4.2")
+                        "tzcnt" => features.push("bmi1")
+                        "lzcnt" => features.push("lzcnt")
+                        _ => { if mnemonic.starts_with("v") { features.push("avx") } }
+                    }
+                } else if op is .SimdPure { .. } | .SimdLoad { .. } | .SimdStore { .. }
+                    | .SimdFromGpr { .. } | .SimdToGpr { .. } | .PrefixMask { .. } {
+                    features.push("avx")
+                }
+            }
+        }
+    }
+}
+
+priv fn valid_feature(tier: DispatchTierKind, f: str) -> bool {
+    match tier {
+        .X86Base | .HostScalar => false
+        .X86Avx512 | .X86Avx2 => {
+            f == "avx" || f == "avx2" || f == "bmi2" || f == "fma"
+                || f == "popcnt" || f == "sse4.2" || f == "bmi1" || f == "lzcnt"
+                || (tier is .X86Avx512 && (f == "avx512f" || f == "avx512bw" || f == "avx512vl"))
+        }
+        .Arm64Neon => f == "neon"
+        .Wasm32 => f == "simd128"
+        .GpuPtx => true
+    }
+}
+
+priv fn checked_target(entry: DispatchEntry, mut errors: Vec<str>) -> DispatchTarget {
+    let t = entry.target.clone()
+    let arch_ok = match t.tier {
+        .X86Base | .X86Avx2 | .X86Avx512 => entry.ir.target is .X86_64
+        .Arm64Neon => entry.ir.target is .Arm64
+        .Wasm32 => entry.ir.target is .Wasm32
+        .GpuPtx | .HostScalar => true
+    }
+    if !arch_ok { errors.push("${entry.name}: ${t.tier} has wrong target ${entry.ir.target.name()}") }
+    // Never allow the caller to omit a feature declared by the compiled module.
+    let features = t.features.clone()
+    for f in entry.ir.index.target_features { features.push(f.clone()) }
+    if x86_path(t.tier) && entry.ir.target is .X86_64 {
+        infer_x86_features(entry.ir, t.symbol, mut features)
+    }
+    t.features = []
+    for raw in features {
+        if raw.starts_with("-") { continue }
+        let f = if raw.starts_with("+") { let tail: view str = raw[1..]; tail.to_owned() } else { raw.clone() }
+        if t.features.contains(f) { continue }
+        if !valid_feature(t.tier, f) {
+            errors.push("${entry.name}: unsupported feature '$raw' for ${t.tier} (${t.symbol})")
+        }
+        t.features.push(f.clone())
+    }
+    t.features.sort()
+    if t.min_len > 0 && !(t.tier is .GpuPtx) {
+        errors.push("${entry.name}: min_len is only supported on the GPU tier")
+    }
+    t
+}
+
+priv fn validate_signature(name: str, expected: mallow.ir.IrProc, actual: mallow.ir.IrProc,
+    expected_record: str, record: str, mut errors: Vec<str>) {
+    let context = "$name: signature mismatch for '${actual.name}'"
+    if expected.abi_params.len() != actual.abi_params.len() {
+        errors.push("$context: expected ${expected.abi_params.len()} parameters, got ${actual.abi_params.len()}")
+        return
+    }
+    for i in 0..expected.abi_params.len() {
+        let a = expected.abi_params[i].ty
+        let b = actual.abi_params[i].ty
+        if a != b {
+            errors.push("$context: parameter $i expected ${a.display()}, got ${b.display()}")
+            return
+        }
+    }
+    if expected.ret_ty != actual.ret_ty {
+        errors.push("$context: return type expected ${expected.ret_ty.display()}, got ${actual.ret_ty.display()}")
+    } else if record != expected_record {
+        errors.push("$context: distinct tags, preconditions or transitive ABI definitions differ")
+    }
+}
+
+priv fn validate_length(proc: DispatchProc, mut errors: Vec<str>) {
+    if proc.len_param is .Some(i) {
+        if i >= proc.signature.abi_params.len() {
+            errors.push("${proc.name}: len_param index $i is out of range")
+        } else {
+            let ty = proc.signature.abi_params[i].ty
+            if !ty.is_fat_handle() && !(ty is .Prim(.U8 | .U16 | .U32 | .U64)) {
+                errors.push("${proc.name}: len_param $i must be an unsigned length or a slice/pool")
+            }
+        }
+    } else {
+        for t in proc.tiers {
+            if t.tier is .GpuPtx && t.min_len > 0 {
+                errors.push("${proc.name}: GPU min_len requires a len_param index")
+            }
+        }
+    }
+}
+
+pub fn build_dispatch_plan(name: str, entries: Vec<DispatchEntry>) -> Result<DispatchPlan, Vec<str>> {
+    let errors: Vec<str> = []
+    if !dispatch_ident(name) { errors.push("invalid dispatch module identifier '$name'") }
+    if entries.is_empty() { errors.push("empty dispatch plan") }
+    let index = mallow.ir.ModuleIndex.empty(.X86_64)
+    let procs: Vec<DispatchProc> = []
+    let positions: Map<str, u64> = Map.new()
+    let records: Vec<str> = []
+    let symbols: Map<str, str> = Map.new()
+    // Prefer baseline parameter names and type declarations, regardless of input order.
+    let order: Vec<(str, u8, u64)> = []
+    for i in 0..entries.len() {
+        let kind = entries[i].target.tier
+        let rank: u8 = if kind is .X86Base { 0 } else if kind is .HostScalar { 1 } else { 2 + priority(kind) }
+        order.push((entries[i].name.clone(), rank, i))
+    }
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for item in order {
+        let entry = entries[item.2]
+        let logical = entry.name
+        let t = checked_target(entry, mut errors)
+        if !dispatch_ident(logical) || !dispatch_ident(t.symbol) {
+            errors.push("invalid dispatch identifier '$logical' or '${t.symbol}'")
+            continue
+        }
+        let found: Option<mallow.ir.IrProc> = for pr in entry.ir.procs {
+            if pr.name == t.symbol && pr.is_export { break .Some(pr.clone()) }
+        } else { .None }
+        let .Some(pr) = found else {
+            errors.push("$logical: missing exported tier symbol '${t.symbol}'")
+            continue
+        }
+        if pr.kind is .Unsafe | .Io || pr.has_unsafe_block {
+            errors.push("$logical: '${t.symbol}' cannot implement a shareable service")
+        }
+        let record = proc_abi_record(entry.ir, pr, logical)
+        if symbols.get_view(t.symbol) is .Some(other) && other != logical {
+            errors.push("$logical: symbol '${t.symbol}' already assigned to '$other'")
+        }
+        symbols.insert(t.symbol.clone(), logical.clone())
+        if positions.get_cloned(logical) is .Some(i) {
+            validate_signature(logical, procs[i].signature, pr, records[i], record, mut errors)
+            for old in procs[i].tiers {
+                if old.tier == t.tier { errors.push("$logical: duplicate tier ${t.tier}") }
+                if old.symbol == t.symbol && x86_path(old.tier) && x86_path(t.tier) {
+                    errors.push("$logical: x86 tiers cannot share symbol '${t.symbol}'")
+                }
+            }
+            if entry.len_param is .Some(k) {
+                if procs[i].len_param is .Some(prev) && prev != k {
+                    errors.push("$logical: conflicting len_param indices")
+                }
+                procs[i].len_param = .Some(k)
+            }
+            procs[i].tiers.push(t.clone())
+        } else {
+            positions.insert(logical.clone(), procs.len())
+            merge_dispatch_types(mut index, entry.ir.index, mut errors)
+            let signature = pr.clone()
+            signature.name = logical.clone()
+            procs.push(DispatchProc {
+                name: logical.clone(), signature, tiers: [t.clone()], len_param: entry.len_param,
+                fingerprint: dispatch_abi_fingerprint(record)
+            })
+            records.push(record.clone())
+        }
+    }
+    for i in 0..procs.len() {
+        procs[i].tiers.sort_by { a, b => priority(a.tier).cmp(priority(b.tier)) }
+        let baseline = for t in procs[i].tiers {
+            if t.tier is .X86Base | .HostScalar { break true }
+        } else { false }
+        if !baseline { errors.push("${procs[i].name}: missing safe X86Base or HostScalar baseline") }
+        validate_length(procs[i], mut errors)
+    }
+    if !errors.is_empty() { return .Err(errors) }
+    .Ok(DispatchPlan { name: name.clone(), procs, index })
+}
+
+pub fn dispatch_symbol(plan: DispatchPlan, pr: DispatchProc, mode: str) -> str {
+    "mw_${plan.name}_${mode}_${pr.name}"
+}
+
+priv fn find_tier(pr: DispatchProc, kind: DispatchTierKind) -> Option<DispatchTarget> {
+    for t in pr.tiers {
+        if t.tier == kind { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn gpu_params(sig: CFlatSignature) -> str {
+    if sig.ret == "void" { return sig.params.clone() }
+    let prefix = if sig.params == "void" { "" } else { "${sig.params}, " }
+    "$prefix${sig.ret} *result"
+}
+
+/// The flat ABI matches the verified object and Blood extern service exactly.
+/// The two short introspection names alias the first module included in a TU.
+pub fn emit_c_dispatch_header(plan: DispatchPlan) -> str {
+    let out = """
+        /* Generated Mallow C11 dispatch API. */
+        #pragma once
+        #include <stdbool.h>
+        #include <stddef.h>
+        #include <stdint.h>
+        #ifdef __cplusplus
+        extern "C" {
+        #define MW_ABI_ASSERT static_assert
+        #define MW_ABI_ALIGNOF alignof
+        #else
+        #define MW_ABI_ASSERT _Static_assert
+        #define MW_ABI_ALIGNOF _Alignof
+        #endif
+        #ifndef MW_DISPATCH_TIER_DEFINED
+        #define MW_DISPATCH_TIER_DEFINED
+        typedef enum {
+            MW_TIER_NONE, MW_TIER_GPU, MW_TIER_AVX512, MW_TIER_AVX2,
+            MW_TIER_BASE, MW_TIER_NEON, MW_TIER_WASM32, MW_TIER_SCALAR
+        } mw_dispatch_tier;
+        #endif
+        """
+    out.push("\n")
+    emit_c_abi_types(mut out, plan.index)
+    let prefix = "mw_${plan.name}"
+    out.push("\n/* Last completed call on this thread, initially MW_TIER_NONE. */\n")
+    out.push("mw_dispatch_tier ${prefix}_active_tier(void);\nconst char *${prefix}_tier_name(void);\n")
+    out.push("#ifndef mw_dispatch_active_tier\n#define mw_dispatch_active_tier ${prefix}_active_tier\n")
+    out.push("#define mw_dispatch_tier_name ${prefix}_tier_name\n#endif\n")
+    for pr in plan.procs {
+        let sig = c_flat_signature(pr.signature)
+        out.push("\n#define MW_ABI_${plan.name}_${pr.name} UINT64_C(0x${pr.fingerprint})\n")
+        for mode in ["auto", "cpu"] {
+            out.push("${sig.ret} ${dispatch_symbol(plan, pr, mode)}(${sig.params});\n")
+        }
+        if find_tier(pr, .HostScalar).is_none() {
+            out.push("/* Provide this fallback on architectures without a compiled tier. */\n")
+            out.push("${sig.ret} ${dispatch_symbol(plan, pr, "scalar")}(${sig.params});\n")
+        }
+        if find_tier(pr, .GpuPtx) is .Some(gpu) {
+            let runner = dispatch_symbol(plan, pr, "gpu")
+            out.push("/* ${gpu.symbol}: return false without modifying inputs/outputs to retry on CPU. */\n")
+            out.push("typedef bool (*${runner}_fn)(${gpu_params(sig)});\n")
+            out.push("void ${runner}_register(${runner}_fn runner);\n")
+        }
+    }
+    out.push("#undef MW_ABI_ASSERT\n#undef MW_ABI_ALIGNOF\n#ifdef __cplusplus\n}\n#endif\n")
+    out
+}
+
+priv const X86_GUARD: str = "defined(__x86_64__) || defined(_M_X64)"
+
+// No feature-specific intrinsics in the baseline translation unit. Guard
+// XGETBV itself before executing it, including when running inside a VM.
+priv fn cpu_probe() -> str {
+    """
+    #if defined(__x86_64__) || defined(_M_X64)
+    #include <stdatomic.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #if defined(_MSC_VER)
+    #include <intrin.h>
+    static unsigned mw_cpuid(unsigned leaf, unsigned *b, unsigned *c) {
+        int regs[4];
+        __cpuidex(regs, (int)leaf, 0);
+        *b = (unsigned)regs[1]; *c = (unsigned)regs[2];
+        return (unsigned)regs[0];
+    }
+    static unsigned mw_xcr0(void) { return (unsigned)_xgetbv(0); }
+    #else
+    #include <cpuid.h>
+    static unsigned mw_cpuid(unsigned leaf, unsigned *b, unsigned *c) {
+        unsigned a, d;
+        __cpuid_count(leaf, 0, a, *b, *c, d);
+        return a;
+    }
+    static unsigned mw_xcr0(void) {
+        unsigned lo, hi;
+        __asm__ volatile ("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        return lo;
+    }
+    #endif
+    enum { MW_READY = 1, MW_AVX2 = 2, MW_AVX512 = 4, MW_FMA = 8, MW_VL = 16,
+           MW_POPCNT = 32, MW_CRC32 = 64, MW_BMI1 = 128, MW_LZCNT = 256 };
+    static unsigned mw_detect(void) {
+        unsigned b, c, caps = MW_READY;
+        if (mw_cpuid(0, &b, &c) < 7) return caps;
+        mw_cpuid(1, &b, &c);
+        const unsigned avx_os = (1u << 27) | (1u << 28);
+        if ((c & avx_os) != avx_os) return caps;
+        unsigned state = mw_xcr0();
+        if ((state & 0x06u) != 0x06u) return caps;
+        if (c & (1u << 12)) caps |= MW_FMA;
+        if (c & (1u << 23)) caps |= MW_POPCNT;
+        if (c & (1u << 20)) caps |= MW_CRC32;
+        if (mw_cpuid(0x80000000u, &b, &c) >= 0x80000001u) {
+            mw_cpuid(0x80000001u, &b, &c);
+            if (c & (1u << 5)) caps |= MW_LZCNT;
+        }
+        mw_cpuid(7, &b, &c);
+        if (b & (1u << 3)) caps |= MW_BMI1;
+        if (!(b & (1u << 8))) return caps;
+        if (b & (1u << 5)) caps |= MW_AVX2;
+        const unsigned zmm = (1u << 16) | (1u << 30);
+        if ((state & 0xE6u) == 0xE6u && (b & zmm) == zmm) caps |= MW_AVX512;
+        if (b & (1u << 31)) caps |= MW_VL;
+        return caps;
+    }
+    static unsigned mw_caps(void) {
+        static _Atomic unsigned cached;
+        unsigned caps = atomic_load(&cached);
+        if (!caps) {
+            caps = mw_detect();
+            atomic_store(&cached, caps);
+        }
+        const char *cap = getenv("MALLOW_CPU_TIER");
+        if (cap && !strcmp(cap, "base")) return 0;
+        if (cap && !strcmp(cap, "avx2")) caps &= ~MW_AVX512;
+        /* avx512 and auto retain only the detected capabilities. */
+        return caps;
+    }
+    #endif
+    """
+}
+
+priv fn required_caps(t: DispatchTarget) -> str {
+    let mask = if t.tier is .X86Avx512 { "MW_AVX512" } else { "MW_AVX2" }
+    if t.tier is .X86Avx512 && t.features.contains("avx2") { mask.push(" | MW_AVX2") }
+    if t.features.contains("fma") { mask.push(" | MW_FMA") }
+    if t.features.contains("avx512vl") { mask.push(" | MW_VL") }
+    if t.features.contains("popcnt") { mask.push(" | MW_POPCNT") }
+    if t.features.contains("sse4.2") { mask.push(" | MW_CRC32") }
+    if t.features.contains("bmi1") { mask.push(" | MW_BMI1") }
+    if t.features.contains("lzcnt") { mask.push(" | MW_LZCNT") }
+    mask
+}
+
+priv fn emit_tier_call(mut out: str, sig: CFlatSignature, symbol: str, tier: str) {
+    out.push("    extern ${sig.ret} $symbol(${sig.params});\n")
+    let prefix = if sig.ret == "void" { "" } else { "${sig.ret} result = " }
+    out.push("    $prefix$symbol(${sig.args});\n    mw_last = MW_TIER_$tier;\n")
+    out.push(if sig.ret == "void" { "    return;\n" } else { "    return result;\n" })
+}
+
+priv fn emit_cpu_wrapper(mut out: str, plan: DispatchPlan, pr: DispatchProc, sig: CFlatSignature) {
+    let cpu = dispatch_symbol(plan, pr, "cpu")
+    out.push("\n${sig.ret} $cpu(${sig.params}) {\n#if $X86_GUARD\n")
+    let has_simd = false
+    for t in pr.tiers {
+        if t.tier is .X86Avx2 | .X86Avx512 {
+            if !has_simd { out.push("    unsigned caps = mw_caps();\n"); has_simd = true }
+            let mask = required_caps(t)
+            out.push("    if ((caps & ($mask)) == ($mask)) {\n")
+            emit_tier_call(mut out, sig, t.symbol, if t.tier is .X86Avx2 { "AVX2" } else { "AVX512" })
+            out.push("    }\n")
+        }
+    }
+    let fallback = if find_tier(pr, .HostScalar) is .Some(host) {
+        host.symbol.clone()
+    } else { dispatch_symbol(plan, pr, "scalar") }
+    if find_tier(pr, .X86Base) is .Some(base) {
+        emit_tier_call(mut out, sig, base.symbol, "BASE")
+    } else { emit_tier_call(mut out, sig, fallback, "SCALAR") }
+    if find_tier(pr, .Arm64Neon) is .Some(arm) {
+        out.push("#elif defined(__aarch64__) || defined(_M_ARM64)\n")
+        emit_tier_call(mut out, sig, arm.symbol, "NEON")
+    }
+    if find_tier(pr, .Wasm32) is .Some(wasm) {
+        let guard = if wasm.features.contains("simd128") { " && defined(__wasm_simd128__)" } else { "" }
+        out.push("#elif defined(__wasm32__)$guard\n")
+        emit_tier_call(mut out, sig, wasm.symbol, "WASM32")
+    }
+    out.push("#else\n")
+    emit_tier_call(mut out, sig, fallback, "SCALAR")
+    out.push("#endif\n}\n")
+}
+
+priv fn emit_auto_wrapper(mut out: str, plan: DispatchPlan, pr: DispatchProc, sig: CFlatSignature) {
+    let runner = dispatch_symbol(plan, pr, "gpu")
+    let gpu = find_tier(pr, .GpuPtx)
+    if gpu.is_some() {
+        out.push("\nstatic _Atomic(${runner}_fn) $runner;\n")
+        out.push("void ${runner}_register(${runner}_fn fn) { atomic_store(&$runner, fn); }\n")
+    }
+    out.push("${sig.ret} ${dispatch_symbol(plan, pr, "auto")}(${sig.params}) {\n")
+    let is_void = sig.ret == "void"
+    if gpu is .Some(t) {
+        let gate = ""
+        if t.min_len > 0 && pr.len_param is .Some(i) {
+            let p = pr.signature.abi_params[i]
+            let arg = if p.ty.is_fat_handle() { "len_${p.name}" } else { "arg_${p.name}" }
+            gate.push("(uint64_t)$arg >= UINT64_C(${t.min_len}) && ")
+        }
+        out.push("    ${runner}_fn run = atomic_load(&$runner);\n")
+        out.push("    if (${gate}run && mw_gpu_enabled()) {\n")
+        let args = sig.args.clone()
+        if !is_void {
+            out.push("        ${sig.ret} result;\n")
+            if !args.is_empty() { args.push(", ") }
+            args.push("&result")
+        }
+        let ret = if is_void { "return;" } else { "return result;" }
+        out.push("        if (run($args)) { mw_last = MW_TIER_GPU; $ret }\n    }\n")
+    }
+    let prefix = if is_void { "" } else { "return " }
+    out.push("    $prefix${dispatch_symbol(plan, pr, "cpu")}(${sig.args});\n}\n")
+}
+
+pub fn emit_c_dispatch_source(plan: DispatchPlan) -> str {
+    let prefix = "mw_${plan.name}"
+    let out = "#include \"${plan.name}_dispatch.h\"\n"
+    let simd = false
+    let gpu = false
+    for pr in plan.procs {
+        for t in pr.tiers {
+            if t.tier is .X86Avx2 | .X86Avx512 { simd = true }
+            if t.tier is .GpuPtx { gpu = true }
+        }
+    }
+    if simd { out.push(cpu_probe()); out.push("\n") }
+    if gpu {
+        out.push("""
+            #include <stdatomic.h>
+            #if defined(__wasm32__)
+            static bool mw_gpu_enabled(void) { return false; }
+            #else
+            #include <stdlib.h>
+            #include <string.h>
+            static bool mw_gpu_enabled(void) {
+                const char *value = getenv("MALLOW_GPU");
+                return !value || strcmp(value, "0") != 0;
+            }
+            #endif
+            """)
+        out.push("\n")
+    }
+    out.push("static _Thread_local mw_dispatch_tier mw_last;\n")
+    out.push("mw_dispatch_tier ${prefix}_active_tier(void) { return mw_last; }\n")
+    out.push("const char *${prefix}_tier_name(void) {\n")
+    out.push("""
+            static const char *const names[] = {"none", "gpu", "avx512", "avx2", "base", "neon", "wasm32", "scalar"};
+            return names[mw_last];
+        }
+        """)
+    out.push("\n")
+    for pr in plan.procs {
+        let sig = c_flat_signature(pr.signature)
+        emit_cpu_wrapper(mut out, plan, pr, sig)
+        emit_auto_wrapper(mut out, plan, pr, sig)
+    }
+    out
+}
+
+/// Generate one module. The supplied namespace implements the same methods as
+/// ordinary pure Blood functions. Set native=false for Wasm or archive-free
+/// packages: all layers then use those functions and no extern service exists.
+pub fn emit_blood_dispatch_service(plan: DispatchPlan, opts: BloodBindgenOpts,
+    scalar_namespace: str, native: bool = true) -> str {
+    let out = "// Generated Mallow dispatch bindings.\n"
+    for line in emit_blood_dispatch_manifest(plan, opts, native).lines() {
+        if !line.is_empty() { out.push("// $line\n") }
+    }
+    out.push("namespace ${opts.namespace_name}\n\n")
+    emit_blood_abi_types(mut out, plan.index)
+    for pr in plan.procs {
+        out.push("pub fn mw_abi_fingerprint_${pr.name}() -> u64 { 0x${pr.fingerprint} }\n")
+    }
+    let service = opts.service_name
+    let raw = "${service}Raw"
+    out.push("\npub shareable service $service {\n")
+    for pr in plan.procs { out.push("    fn ${pr.name}${blood_abi_signature(pr.signature)}\n") }
+    out.push("}\n")
+    if native {
+        out.push("\npub shareable extern service $raw {\n")
+        for pr in plan.procs {
+            for mode in ["auto", "cpu"] {
+                let symbol = dispatch_symbol(plan, pr, mode)
+                out.push("    fn $symbol${blood_abi_signature(pr.signature)} = \"$symbol\"\n")
+            }
+        }
+        out.push("}\n")
+    }
+    for layer in ["Auto", "Cpu", "Scalar"] {
+        let use_ffi = native && layer != "Scalar"
+        if use_ffi {
+            out.push("\npub layer ${layer}Native: $service needs { $raw } {\n")
+        } else {
+            out.push("\npub layer $layer: $service {\n")
+        }
+        for pr in plan.procs {
+            let args = blood_abi_arguments(pr.signature)
+            out.push("    fn ${pr.name}${blood_abi_signature(pr.signature)} {\n")
+            if use_ffi {
+                let mode = if layer == "Auto" { "auto" } else { "cpu" }
+                let symbol = dispatch_symbol(plan, pr, mode)
+                out.push("        $raw.$symbol($args)\n")
+            } else {
+                out.push("        $scalar_namespace.${pr.name}($args)\n")
+            }
+            out.push("    }\n")
+        }
+        out.push("}\n")
+        if use_ffi { out.push("pub bundle $layer = { $raw, ${layer}Native }\n") }
+    }
+    out
+}

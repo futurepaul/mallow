@@ -1,0 +1,365 @@
+namespace mallow.emit
+
+priv fn dispatch_entry(name: str, tier: DispatchTierKind, symbol: str, src: str) -> DispatchEntry {
+    let comp = mallow.ir.compile_to_ir(src, .None)
+    assert comp.diags.is_empty()
+    DispatchEntry {
+        name: name.clone(), ir: comp.ir.clone(),
+        target: DispatchTarget { tier, symbol: symbol.clone() }
+    }
+}
+
+priv fn probe_entry(tier: DispatchTierKind, symbol: str) -> DispatchEntry {
+    let arch = if tier is .Arm64Neon { "arm64" } else if tier is .Wasm32 { "wasm32" } else { "x86_64" }
+    dispatch_entry("probe", tier, symbol,
+        "target $arch; export proc $symbol(xs:slice<u8>, n:u64)->u64 { return n; }")
+}
+
+priv fn rejects(entries: Vec<DispatchEntry>, fragment: str) {
+    let .Err(errors) = build_dispatch_plan("demo", entries) else { assert false; return }
+    assert std.text.join(errors, "\n").contains(fragment)
+}
+
+test "dispatch validates types, mutability, arity, return types, definitions and baselines" {
+    let base = probe_entry(.X86Base, "basic")
+    rejects([base.clone(), probe_entry(.X86Base, "again")], "duplicate tier")
+    rejects([probe_entry(.X86Avx2, "fast")], "baseline")
+    rejects([probe_entry(.X86Base, "basic"), probe_entry(.X86Avx512, "basic")], "cannot share")
+    rejects([dispatch_entry("probe", .X86Base, "unmarked",
+        "target x86_64; proc helper() { vzeroupper; } export proc unmarked() { helper(); }")], "unsupported feature")
+    rejects([dispatch_entry("probe", .X86Base, "unmarked",
+        "target x86_64; export proc unmarked(n:u64)->u64 { lease k:u64 = 0; popcnt k, n; return k; }")], "popcnt")
+    for param in ["mut slice<u8>", "slice<i8>", "ptr<u8>"] {
+        let other = dispatch_entry("probe", .X86Avx2, "fast",
+            "target x86_64; export proc fast(xs:$param,n:u64)->u64 { return n; }")
+        rejects([base.clone(), other], "parameter 0")
+    }
+    for param in ["pool<Item>", "ptr<Item>"] {
+        let src = "target x86_64; layout Item { x:u64 } export proc read_item(xs:$param) {}"
+        let ref = dispatch_entry("item", .X86Base, "read_item", src)
+        let other = src.replace("read_item", "other")
+        rejects([ref.clone(), dispatch_entry("item", .X86Avx2, "other", other.replace("xs:", "xs:mut "))], "parameter 0")
+        rejects([ref.clone(), dispatch_entry("item", .X86Avx2, "other", other.replace("x:u64", "x:i64"))], "transitive ABI")
+    }
+    rejects([base.clone(), dispatch_entry("probe", .X86Avx2, "wrong",
+        "target x86_64; export proc wrong(xs:slice<u8>)->u64 { return 0; }")], "parameters")
+    rejects([base.clone(), dispatch_entry("probe", .X86Avx2, "wrong",
+        "target x86_64; export proc wrong(xs:slice<u8>, n:u64)->u32 { return 0; }")], "return type")
+    rejects([dispatch_entry("probe", .X86Base, "unsafe_base",
+        "target x86_64(+avx2); export proc unsafe_base() {}")], "unsupported feature")
+}
+
+test "dispatch GPU length validation, priority and shared ABI manifest" {
+    let gpu = probe_entry(.GpuPtx, "cuda_runner")
+    let base = probe_entry(.X86Base, "basic")
+    gpu.target.min_len = 64
+    rejects([base.clone(), gpu.clone()], "requires a len_param")
+    gpu.len_param = .Some(2)
+    rejects([base.clone(), gpu.clone()], "out of range")
+    gpu.len_param = .Some(1)
+    let wrong = dispatch_entry("probe", .GpuPtx, "cuda_runner",
+        "target x86_64; export proc cuda_runner(n:i64) {}")
+    wrong.len_param = .Some(0)
+    wrong.target.min_len = 42
+    rejects([wrong, dispatch_entry("probe", .HostScalar, "scalar",
+        "target x86_64; export proc scalar(n:i64) {}")], "unsigned length")
+    let avx = dispatch_entry("probe", .X86Avx2, "medium",
+        "target x86_64(+avx2,+bmi2,+fma); export proc medium(data:slice<u8>, k:u64)->u64 { return k; }")
+    let .Ok(plan) = build_dispatch_plan("demo", [
+        probe_entry(.HostScalar, "host"), base.clone(), probe_entry(.Wasm32, "web"),
+        avx, gpu.clone(), probe_entry(.Arm64Neon, "arm"), probe_entry(.X86Avx512, "wide")
+    ]) else { assert false; return }
+    let expected: Vec<DispatchTierKind> = [.GpuPtx, .X86Avx512, .X86Avx2, .X86Base, .Arm64Neon, .Wasm32, .HostScalar]
+    for i in 0..expected.len() { assert plan.procs[0].tiers[i].tier == expected[i] }
+    let canonical = probe_entry(.X86Base, "probe")
+    let hash = compute_proc_abi_hash(canonical.ir, canonical.ir.procs[0])
+    assert plan.procs[0].fingerprint == hash
+    assert emit_c_dispatch_header(plan).contains("0x$hash")
+    let opts = BloodBindgenOpts.default()
+    assert emit_blood_dispatch_service(plan, opts, "fallback").contains("0x$hash")
+    assert emit_blood_dispatch_workspace_manifest(plan, opts).contains(".Some { value: Ffi {")
+    let source = emit_c_dispatch_source(plan)
+    assert source.contains("MW_AVX2 | MW_FMA")
+    assert source.contains("arg_n >= UINT64_C(64)")
+    assert source.contains("defined(__aarch64__)") && source.contains("defined(__wasm32__)")
+}
+
+priv fn dispatch_run(dir: str, tool: str, move args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(tool)
+    cmd.args = move args
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 45_000_000_000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln("$tool failed: ${output.stdout}\n${output.stderr}")
+            fail std.sys.Nonzero { output: output.clone() }
+        }
+        _ => ?
+    }
+    result.stdout
+}
+
+@timeout(ms: 90000)
+test "dispatch Blood service checks and runs with native and pure fallback packages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_blood_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let entry = dispatch_entry("bump", .X86Base, "bump_base",
+            "target x86_64; export proc bump_base(xs:mut slice<u8>, n:u64)->u64 { return n; }")
+        let .Ok(plan) = build_dispatch_plan("demo", [entry]) else { assert false; return }
+        let opts = BloodBindgenOpts.default()
+        opts.namespace_name = "demo"
+        opts.lib_dir = "."
+        std.sys.Fs.make_dir_all("$dir/src")?
+        std.sys.write_text("$dir/demo_dispatch.h", emit_c_dispatch_header(plan))?
+        let source = emit_c_dispatch_source(plan)
+        source.push("\nuint64_t bump_base(uint8_t *xs, size_t len, uint64_t n) { if (len) xs[0] = 5; return n; }\n")
+        std.sys.write_text("$dir/demo_dispatch.c", source)?
+        let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-c", "demo_dispatch.c", "-o", "demo.o"])?
+        let _ = dispatch_run(dir, "ar", ["rcs", "libmallow_kernels.a", "demo.o"])?
+        std.sys.write_text("$dir/src/fallback.blood", """
+            namespace fallback
+            pub fn bump(mut xs: [u8], n: u64) -> u64 {
+                if xs.len() > 0 { xs[0] = 7 }
+                n
+            }
+            """)?
+        for native in [true, false] {
+            let service = emit_blood_dispatch_service(plan, opts, "fallback", native)
+            let manifest = emit_blood_dispatch_manifest(plan, opts, native)
+            assert service.contains("extern service") == native
+            std.sys.write_text("$dir/package.blood", "Package {\n name: \"demo\"\n entry: \"demo.main\"\n $manifest\n}\n")?
+            std.sys.write_text("$dir/src/service.blood", service)?
+            let main = "namespace demo\n\npub fn main() -> u8 {\n    let xs: Vec<u8> = [0]\n"
+            for layer in ["Auto", "Cpu", "Scalar"] {
+                let value: u8 = if native && layer != "Scalar" { 5 } else { 7 }
+                main.push("    provide { demo.$layer } {\n")
+                main.push("        if demo.MallowKernels.bump(mut xs, 42) != 42 || xs[0] != $value { return 1 }\n    }\n")
+            }
+            main.push("    0\n}\n")
+            std.sys.write_text("$dir/src/main.blood", main)?
+            let _ = dispatch_run(dir, "blood", ["check"])?
+            let _ = dispatch_run(dir, "blood", ["build", "demo.main", "-o", "live"])?
+            let _ = dispatch_run(dir, "$dir/live", [])?
+        }
+    }
+}
+
+priv fn dispatch_kernel(tier: DispatchTierKind, symbol: str, features: str, width: u64) -> DispatchEntry {
+    let src = "target x86_64$features; export proc $symbol(dst:mut slice<u8>,src:slice<u8>) {\n"
+    src.push("if dst.len > src.len { return; } lease i:u64 = 0;\n")
+    if width != 0 {
+        let load = if width == 64 { "vmovdqu8" } else { "vmovdqu" }
+        src.push("if dst.len >= $width { lease lim:u64 = dst.len - $width; lease a:v${width * 8};\n")
+        src.push("while i <= lim { $load a, [dst.ptr + i]; vpaddb a, a, [src.ptr + i];\n")
+        src.push("$load [dst.ptr + i], a; i += $width; } vzeroupper; }\n")
+    }
+    src.push("while i < dst.len { dst[i] = u8((u32(dst[i]) + u32(src[i])) & 255); i += 1; } }")
+    dispatch_entry("add", tier, symbol, src)
+}
+
+priv fn native_driver() -> str {
+    """
+    #include "demo_dispatch.h"
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    static unsigned attempts;
+    static bool run_gpu(uint8_t *dst, size_t n, const uint8_t *src, size_t m) {
+        ++attempts;
+        if (n != m || n == 128) return false;
+        for (size_t i = 0; i < n; ++i) dst[i] += src[i];
+        return true;
+    }
+    int main(void) {
+        const char *cap = getenv("MALLOW_CPU_TIER");
+        const char *expected = "base";
+        if ((!cap || strcmp(cap, "base")) && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
+            expected = "avx2";
+            if ((!cap || strcmp(cap, "avx2")) && __builtin_cpu_supports("avx512f") &&
+                __builtin_cpu_supports("avx512bw")) expected = "avx512";
+        }
+        if (mw_dispatch_active_tier() != MW_TIER_NONE) return 1;
+        uint8_t dst[260], src[260];
+        for (size_t n = 0; n <= 259; ++n) {
+            for (size_t i = 0; i < sizeof dst; ++i) {
+                dst[i] = (uint8_t)(37*i + n);
+                src[i] = (uint8_t)(19*i + 255);
+            }
+            mw_demo_auto_add(dst, n, src, n);
+            if (strcmp(mw_dispatch_tier_name(), expected)) return 2;
+            for (size_t i = 0; i < sizeof dst; ++i) {
+                if (dst[i] != (uint8_t)(37*i + n + (i < n ? 19*i + 255 : 0))) return 3;
+            }
+        }
+        puts(mw_dispatch_tier_name());
+        mw_demo_gpu_add_register(run_gpu);
+        mw_demo_auto_add(dst, 63, src, 63);
+        mw_demo_cpu_add(dst, 64, src, 64);
+        if (attempts || strcmp(mw_dispatch_tier_name(), expected)) return 4;
+        int enabled = strcmp(getenv("MALLOW_GPU"), "0") != 0;
+        mw_demo_auto_add(dst, 128, src, 128);
+        if (attempts != (unsigned)enabled || strcmp(mw_dispatch_tier_name(), expected)) return 5;
+        uint8_t before = dst[63];
+        mw_demo_auto_add(dst, 64, src, 64);
+        if (attempts != 2u*(unsigned)enabled || dst[63] != (uint8_t)(before + src[63])) return 6;
+        if (strcmp(mw_dispatch_tier_name(), enabled ? "gpu" : expected)) return 7;
+        mw_demo_gpu_add_register(NULL);
+        mw_demo_auto_add(dst, 64, src, 64);
+        return strcmp(mw_dispatch_tier_name(), expected) != 0;
+    }
+    """
+}
+
+@timeout(ms: 60000)
+test "dispatch Lean-checked ELF base, AVX2 and AVX512 run bit-exactly under every cap and GPU policy" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_live_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let entries: Vec<DispatchEntry> = [
+            dispatch_kernel(.X86Base, "basic", "", 0),
+            dispatch_kernel(.X86Avx2, "medium", "(+avx2,+bmi2)", 32),
+            dispatch_kernel(.X86Avx512, "wide", "(+avx2,+bmi2,+avx512f,+avx512bw)", 64),
+        ]
+        for entry in entries {
+            let ir = entry.ir
+            let report = mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default())
+            assert report.diags.is_empty() && report.total_checks == report.elided_checks
+            let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
+            let cert = serialize_lean_cert(ir, xm, .Inproc)?
+            let elf = emit_x86_elf64(xm)?
+            let policy = mallow.verify.public_policy_wire(ir)
+            assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+            std.sys.Fs.write("$dir/${entry.target.symbol}.o", elf)?
+        }
+        let gpu = dispatch_kernel(.GpuPtx, "gpu_adapter", "", 0)
+        gpu.target.min_len = 64
+        gpu.len_param = .Some(0)
+        entries.push(gpu)
+        let .Ok(plan) = build_dispatch_plan("demo", entries) else { assert false; return }
+        std.sys.write_text("$dir/demo_dispatch.h", emit_c_dispatch_header(plan))?
+        std.sys.write_text("$dir/demo_dispatch.c", emit_c_dispatch_source(plan))?
+        std.sys.write_text("$dir/main.c", native_driver())?
+        let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "main.c", "demo_dispatch.c", "basic.o", "medium.o", "wide.o", "-o", "live"])?
+        for cap in ["base", "avx2", "avx512", "auto"] {
+            for enabled in ["0", "1"] {
+                let args: Vec<str> = ["-u", "MALLOW_CPU_TIER", "MALLOW_GPU=$enabled"]
+                if cap != "auto" { args.push("MALLOW_CPU_TIER=$cap") }
+                args.push("./live")
+                let active = dispatch_run(dir, "env", move args)?
+                std.sys.Stdio.eprintln("dispatch cap=$cap gpu=$enabled active=${active.trim()} lengths=0..259")
+            }
+        }
+        if std.sys.Fs.exists("/usr/bin/qemu-x86_64-static")? {
+            for cpu in ["Nehalem", "Haswell"] {
+                let active = dispatch_run(dir, "env", ["MALLOW_CPU_TIER=avx512", "MALLOW_GPU=0",
+                    "qemu-x86_64-static", "-cpu", cpu.clone(), "./live"])?
+                if cpu == "Nehalem" { assert active.trim() == "base" }
+                std.sys.Stdio.eprintln("dispatch qemu=$cpu cap=avx512 active=${active.trim()}")
+            }
+        }
+    }
+}
+
+test "dispatch cross-compiles freestanding ARM64, Wasm32 and scalar fallback without x86 references" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_cross_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let arm = dispatch_entry("probe", .Arm64Neon, "arm_impl",
+            "target arm64; export proc arm_impl(xs:slice<u8>, n:u64)->u64 { return n; }")
+        let web = dispatch_entry("probe", .Wasm32, "web_impl",
+            "target wasm32(+simd128); export proc web_impl(xs:slice<u8>, n:u64)->u64 { return n; }")
+        let .Ok(plan) = build_dispatch_plan("demo", [
+            probe_entry(.HostScalar, "host_impl"), probe_entry(.X86Avx2, "x86_impl"), arm, web
+        ]) else { assert false; return }
+        std.sys.write_text("$dir/demo_dispatch.h", emit_c_dispatch_header(plan))?
+        std.sys.write_text("$dir/demo_dispatch.c", emit_c_dispatch_source(plan))?
+        for target in ["aarch64-none-elf", "wasm32-unknown-unknown", "riscv64-none-elf"] {
+            let args: Vec<str> = ["--target=$target", "-ffreestanding", "-std=c11", "-O2",
+                "-Wall", "-Wextra", "-Werror", "-S", "-emit-llvm", "demo_dispatch.c", "-o", "-"]
+            let code = dispatch_run(dir, "clang", args.clone())?
+            assert !code.contains("@x86_impl")
+            if target == "aarch64-none-elf" {
+                assert code.contains("@arm_impl") && !code.contains("@host_impl")
+            } else {
+                assert code.contains("@host_impl") && !code.contains("@web_impl")
+            }
+            if target == "wasm32-unknown-unknown" {
+                args.push("-msimd128")
+                let simd = dispatch_run(dir, "clang", move args)?
+                assert simd.contains("@web_impl") && !simd.contains("@host_impl")
+            }
+        }
+    }
+}
+
+test "dispatch host scalar and GPU runner preserve return values and integer threshold" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_scalar_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let gpu = probe_entry(.GpuPtx, "adapter")
+        gpu.target.min_len = 99
+        gpu.len_param = .Some(1)
+        let .Ok(files) = generate_dispatch_bindings("demo", [gpu, probe_entry(.HostScalar, "host")],
+            BloodBindgenOpts.default(), "fallback") else { assert false; return }
+        std.sys.write_text("$dir/demo_dispatch.h", files.header)?
+        std.sys.write_text("$dir/demo_dispatch.c", files.source)?
+        std.sys.write_text("$dir/main.c", """
+            #include "demo_dispatch.h"
+            uint64_t host(const uint8_t *xs, size_t len, uint64_t n) { return n + len + xs[0]; }
+            static bool callback(const uint8_t *xs, size_t len, uint64_t n, uint64_t *result) {
+                *result = host(xs, len, n);
+                return true;
+            }
+            int main(void) {
+                uint8_t a = 5;
+                mw_demo_gpu_probe_register(callback);
+                if (mw_demo_auto_probe(&a, 1, 98) != 104 || mw_dispatch_active_tier() != MW_TIER_SCALAR) return 1;
+                if (mw_demo_auto_probe(&a, 1, 99) != 105 || mw_dispatch_active_tier() != MW_TIER_GPU) return 2;
+                if (mw_demo_cpu_probe(&a, 1, 99) != 105 || mw_dispatch_active_tier() != MW_TIER_SCALAR) return 3;
+                return 0;
+            }
+            """)?
+        let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "main.c", "demo_dispatch.c", "-o", "live"])?
+        let _ = dispatch_run(dir, "env", ["MALLOW_GPU=1", "./live"])?
+    }
+}
+
+@timeout(ms: 60000)
+test "dispatch standalone bindgen pairs multiple logical exports and both manifests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_cli_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("$dir/base.mlw", """
+            target x86_64;
+            layout Item { x:u64 }
+            export proc first_base(items:pool<Item>, dst:mut ptr<Item>) {}
+            export proc count_base(xs:slice<u8>)->u64 { return xs.len; }
+            export proc runner(xs:slice<u8>)->u64 { return xs.len; }
+            """)?
+        let _ = dispatch_run(".", "blood", ["run", "mallow.emit.main", "--", "--dispatch",
+            "$dir/paired", "fallback", "first", "base", "first_base", "$dir/base.mlw",
+            "count", "base", "count_base", "$dir/base.mlw", "count", "gpu:0:32", "runner", "$dir/base.mlw"])?
+        let header = std.sys.Fs.read_text("$dir/paired_dispatch.h")?
+        assert header.contains("const Item *ptr_items, size_t len_items, Item * arg_dst")
+        assert header.contains("mw_paired_gpu_count_register")
+        let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-c", "paired_dispatch.c", "-o", "paired.o"])?
+        let native = std.sys.Fs.read_text("$dir/paired_native.blood")?
+        assert native.contains("fn first(items: [Item], mut dst: Item)") && native.contains("mw_paired_cpu_first")
+        let fallback = std.sys.Fs.read_text("$dir/paired_portable.blood")?
+        assert !fallback.contains("extern service") && fallback.contains("fallback.first(items, mut dst)")
+        let manifest = std.sys.Fs.read_text("$dir/paired_ffi.txt")?
+        assert manifest.contains("mw_paired_auto_count") && manifest.contains("mw_paired_cpu_first")
+        assert !manifest.contains("count_base") && !manifest.contains("runner")
+        assert std.sys.Fs.read_text("$dir/paired_workspace_ffi.txt")?.contains(".Some { value: Ffi {")
+    }
+}

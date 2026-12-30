@@ -28,7 +28,10 @@ pub fn emit_blood_workspace_manifest_snippet(ir: mallow.ir.IrModule, opts: Blood
 }
 
 priv fn blood_manifest(ir: mallow.ir.IrModule, opts: BloodBindgenOpts, opening: str, closing: str) -> str {
-    let syms = collect_exported_cpu_symbols(ir)
+    blood_symbol_manifest(collect_exported_cpu_symbols(ir), opts, opening, closing)
+}
+
+priv fn blood_symbol_manifest(syms: Vec<str>, opts: BloodBindgenOpts, opening: str, closing: str) -> str {
     let out = "ffi: $opening\n"
     out.push("    symbols: [")
     for i in 0..syms.len() {
@@ -168,15 +171,47 @@ pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> st
     }
     out.push("\nnamespace ${opts.namespace_name}\n")
 
+    emit_blood_abi_types(mut out, ir.index)
+
+    // 4. Emit fingerprints for the same CPU exports as the extern service.
+    let all_pure_safe = true
+    // Keep the object symbol optional for archives built without fingerprint assembly.
+    for pr in ir.procs {
+        if !pr.is_export || pr.kind is .Gpu { continue }
+        if pr.kind is .Unsafe | .Io || pr.has_unsafe_block { all_pure_safe = false }
+        let hash = compute_proc_abi_hash(ir, pr)
+        out.push("\n/// Optional GNU ld check: --require-defined=__mw_abi_${pr.name}_$hash\n")
+        out.push("pub fn mw_abi_fingerprint_${pr.name}() -> u64 { 0x$hash }\n")
+    }
+
+    out.push("\n")
+    if all_pure_safe {
+        out.push("/// Verified pure 0-unsafe Mallow kernels (safe for Blood structured concurrency).\n")
+        out.push("pub shareable extern service ${opts.service_name} {\n")
+    } else {
+        out.push("/// Mallow FFI kernels (contains I/O or unsafe procs).\n")
+        out.push("pub extern service ${opts.service_name} {\n")
+    }
+
+    for pr in ir.procs {
+        if !pr.is_export || pr.kind is .Gpu { continue }
+        out.push("    fn ${pr.name}${blood_abi_signature(pr)}")
+        out.push(" = \"${pr.name}\"\n")
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn emit_blood_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
     // 1. Emit Mallow `const` ABI constants sorted deterministically by name
-    let sorted_consts = binding_pairs(ir.index.consts)
+    let sorted_consts = binding_pairs(idx.consts)
     sorted_consts.sort_by { a, b => a.0.cmp(b.0) }
     if !sorted_consts.is_empty() {
         out.push("\n")
         for pair in sorted_consts {
             let cname = escape_blood_ident(pair.0)
             let cval = pair.1
-            let cty: str = if ir.index.const_types.get_cloned(pair.0) is .Some(pt) {
+            let cty: str = if idx.const_types.get_cloned(pair.0) is .Some(pt) {
                 blood_prim_type(pt)
             } else if cval < 0 {
                 "i64"
@@ -189,7 +224,7 @@ pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> st
 
     // 2. Emit `@repr(uN|iN)` enums ONLY when discriminants are exact contiguous `0, 1, 2, ...`;
     //    otherwise emit a 100% ABI-exact `@repr(transparent)` newtype + typed `pub const` constants!
-    for en in ir.index.enums {
+    for en in idx.enums {
         out.push("\n")
         let sorted = sort_enum_variants(en.variants)
         let repr_name = en.repr.name()
@@ -217,7 +252,7 @@ pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> st
     }
 
     // 3. Emit `@repr(C)` structs with default zero initializers on `_pad*` fields and exact layout comments
-    for fl in ir.index.layouts {
+    for fl in idx.layouts {
         out.push("\n")
         out.push("/// Mallow layout `${fl.name}` (sizeof=${fl.size}, alignof=${fl.align})\n")
         out.push("@repr(C)\n")
@@ -235,44 +270,27 @@ pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> st
         }
         out.push("}\n")
     }
+}
 
-    // 4. Emit fingerprints for the same CPU exports as the extern service.
-    let all_pure_safe = true
-    // Keep the object symbol optional for archives built without fingerprint assembly.
-    for pr in ir.procs {
-        if !pr.is_export || pr.kind is .Gpu { continue }
-        if pr.kind is .Unsafe | .Io || pr.has_unsafe_block { all_pure_safe = false }
-        let hash = compute_proc_abi_hash(ir, pr)
-        out.push("\n/// Optional GNU ld check: --require-defined=__mw_abi_${pr.name}_$hash\n")
-        out.push("pub fn mw_abi_fingerprint_${pr.name}() -> u64 { 0x$hash }\n")
+pub fn blood_abi_signature(pr: mallow.ir.IrProc) -> str {
+    let params: Vec<str> = []
+    for p in pr.abi_params {
+        params.push(blood_extern_param(escape_blood_ident(p.name), p.ty))
     }
-
-    out.push("\n")
-    if all_pure_safe {
-        out.push("/// Verified pure 0-unsafe Mallow kernels (safe for Blood structured concurrency).\n")
-        out.push("pub shareable extern service ${opts.service_name} {\n")
-    } else {
-        out.push("/// Mallow FFI kernels (contains I/O or unsafe procs).\n")
-        out.push("pub extern service ${opts.service_name} {\n")
-    }
-
-    for pr in ir.procs {
-        if !pr.is_export || pr.kind is .Gpu { continue }
-        out.push("    fn ${pr.name}(")
-        for i in 0..pr.abi_params.len() {
-            if i > 0 { out.push(", ") }
-            let p = pr.abi_params[i]
-            let pname = escape_blood_ident(p.name)
-            out.push(blood_extern_param(pname, p.ty))
-        }
-        out.push(")")
-        if !(pr.ret_ty is .Prim(.Void)) {
-            out.push(" -> ${blood_scalar_type(pr.ret_ty)}")
-        }
-        out.push(" = \"${pr.name}\"\n")
-    }
-    out.push("}\n")
+    let out = "(${std.text.join(params, ", ")})"
+    if !(pr.ret_ty is .Prim(.Void)) { out.push(" -> ${blood_scalar_type(pr.ret_ty)}") }
     out
+}
+
+pub fn blood_abi_arguments(pr: mallow.ir.IrProc) -> str {
+    let args: Vec<str> = []
+    for p in pr.abi_params {
+        let writable = p.ty is .Pool { is_mut: true, .. } | .Ptr { is_mut: true, is_bare: false, .. }
+            | .Slice { is_mut: true, .. } | .Vram { is_mut: true, .. } | .Buffer { is_mut: true, .. }
+        let prefix = if writable { "mut " } else { "" }
+        args.push("$prefix${escape_blood_ident(p.name)}")
+    }
+    std.text.join(args, ", ")
 }
 
 priv fn collect_exported_cpu_symbols(ir: mallow.ir.IrModule) -> Vec<str> {
@@ -447,4 +465,51 @@ priv fn blood_zero_prim(pt: mallow.syntax.PrimType) -> Option<str> {
         .Bool => .Some("false")
         .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void => .None
     }
+}
+
+/// Native dispatch only links the two checked entry points per public method.
+/// Scalar-only builds need neither an FFI declaration nor a native archive.
+pub fn emit_blood_dispatch_manifest(plan: DispatchPlan, opts: BloodBindgenOpts, native: bool = true) -> str {
+    dispatch_manifest(plan, opts, native, false)
+}
+
+pub fn emit_blood_dispatch_workspace_manifest(plan: DispatchPlan, opts: BloodBindgenOpts, native: bool = true) -> str {
+    dispatch_manifest(plan, opts, native, true)
+}
+
+priv fn dispatch_manifest(plan: DispatchPlan, opts: BloodBindgenOpts, native: bool, workspace: bool) -> str {
+    if !native { return "" }
+    let symbols: Vec<str> = []
+    for pr in plan.procs {
+        for mode in ["auto", "cpu"] { symbols.push(dispatch_symbol(plan, pr, mode)) }
+    }
+    if workspace {
+        blood_symbol_manifest(symbols, opts, ".Some { value: Ffi {", "} }")
+    } else {
+        blood_symbol_manifest(symbols, opts, "Ffi {", "}")
+    }
+}
+
+/// Paired files for one library. Link the baseline-compiled C source alongside
+/// the per-ISA objects. Choose the portable service when no archive is available.
+pub struct DispatchBindings {
+    pub header: str
+    pub source: str
+    pub service: str
+    pub portable_service: str
+    pub manifest: str
+    pub workspace_manifest: str
+}
+
+pub fn generate_dispatch_bindings(name: str, entries: Vec<DispatchEntry>, opts: BloodBindgenOpts,
+    scalar_namespace: str) -> Result<DispatchBindings, Vec<str>> {
+    let plan = build_dispatch_plan(name, entries)?
+    .Ok(DispatchBindings {
+        header: emit_c_dispatch_header(plan)
+        source: emit_c_dispatch_source(plan)
+        service: emit_blood_dispatch_service(plan, opts, scalar_namespace)
+        portable_service: emit_blood_dispatch_service(plan, opts, scalar_namespace, false)
+        manifest: emit_blood_dispatch_manifest(plan, opts)
+        workspace_manifest: emit_blood_dispatch_workspace_manifest(plan, opts)
+    })
 }

@@ -1,0 +1,747 @@
+// Mallow Stdlib (`pkg/blur` — AVX2+FMA3 tier):
+// Lean-4 MachCheck-verified x86-64 AVX2+FMA3 separable Gaussian blur kernels
+// targeting Bloodshot's RGBA f32 pixel blur hot loops (layer_blur.h).
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64.
+
+target x86_64(+avx2, +fma, +bmi2);
+
+// Exact (0-ULP non-FMA) horizontal interior separable pass.
+// Main loop: 16 RGBA pixels (64 floats = 8 ymm) + 2 RGBA pixels (8 floats = 1 ymm)
+// + 1 RGBA pixel (4 floats = 1 xmm) exact tail.
+export proc mw_blur_h_mid_rgba_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  weights: slice<f32>,
+  mid_lo: u64,
+  mid_hi: u64,
+  radius: u64,
+) {
+  if mid_lo >= mid_hi || weights.len < 1 || radius >= weights.len || mid_lo < radius {
+    return;
+  }
+  if mid_hi > 0x10000000 || radius > 0x10000000 {
+    return;
+  }
+
+  lease f_lo: u64 = mid_lo * 4;
+  lease f_hi: u64 = mid_hi * 4;
+  lease r4: u64 = radius * 4;
+
+  if f_lo < r4 || f_hi > dst.len || src.len < r4 {
+    return;
+  }
+  lease src_hi_lim: u64 = src.len - r4;
+  if f_hi > src_hi_lim {
+    return;
+  }
+
+  lease vw0: v256;
+  lease vwj: v256;
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease acc4: v256;
+  lease acc5: v256;
+  lease acc6: v256;
+  lease acc7: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease t3: v256;
+
+  vbroadcastss vw0, [weights.ptr];
+
+  lease i: u64 = f_lo;
+
+  // Main loop: 16 RGBA pixels (64 floats = 8 ymm) per iteration
+  if f_hi >= 64 && src.len >= 64 {
+    lease lim64: u64 = f_hi - 64;
+    lease src_lim64: u64 = src.len - 64;
+    while i <= lim64 {
+      vmulps acc0, vw0, [src.ptr + i * 4];
+      vmulps acc1, vw0, [src.ptr + i * 4 + 32];
+      vmulps acc2, vw0, [src.ptr + i * 4 + 64];
+      vmulps acc3, vw0, [src.ptr + i * 4 + 96];
+      vmulps acc4, vw0, [src.ptr + i * 4 + 128];
+      vmulps acc5, vw0, [src.ptr + i * 4 + 160];
+      vmulps acc6, vw0, [src.ptr + i * 4 + 192];
+      vmulps acc7, vw0, [src.ptr + i * 4 + 224];
+
+      lease j: u64 = 1;
+      lease lo_idx: u64 = i;
+      lease hi_idx: u64 = i;
+      while j <= radius {
+        lo_idx -= 4;
+        if lo_idx > src_lim64 {
+          break;
+        }
+        hi_idx += 4;
+        if hi_idx > src_lim64 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+
+        vmovups t0, [src.ptr + lo_idx * 4];
+        vmovups t1, [src.ptr + lo_idx * 4 + 32];
+        vmovups t2, [src.ptr + lo_idx * 4 + 64];
+        vmovups t3, [src.ptr + lo_idx * 4 + 96];
+        vaddps t0, t0, [src.ptr + hi_idx * 4];
+        vaddps t1, t1, [src.ptr + hi_idx * 4 + 32];
+        vaddps t2, t2, [src.ptr + hi_idx * 4 + 64];
+        vaddps t3, t3, [src.ptr + hi_idx * 4 + 96];
+        vmulps t0, t0, vwj;
+        vmulps t1, t1, vwj;
+        vmulps t2, t2, vwj;
+        vmulps t3, t3, vwj;
+        vaddps acc0, acc0, t0;
+        vaddps acc1, acc1, t1;
+        vaddps acc2, acc2, t2;
+        vaddps acc3, acc3, t3;
+
+        vmovups t0, [src.ptr + lo_idx * 4 + 128];
+        vmovups t1, [src.ptr + lo_idx * 4 + 160];
+        vmovups t2, [src.ptr + lo_idx * 4 + 192];
+        vmovups t3, [src.ptr + lo_idx * 4 + 224];
+        vaddps t0, t0, [src.ptr + hi_idx * 4 + 128];
+        vaddps t1, t1, [src.ptr + hi_idx * 4 + 160];
+        vaddps t2, t2, [src.ptr + hi_idx * 4 + 192];
+        vaddps t3, t3, [src.ptr + hi_idx * 4 + 224];
+        vmulps t0, t0, vwj;
+        vmulps t1, t1, vwj;
+        vmulps t2, t2, vwj;
+        vmulps t3, t3, vwj;
+        vaddps acc4, acc4, t0;
+        vaddps acc5, acc5, t1;
+        vaddps acc6, acc6, t2;
+        vaddps acc7, acc7, t3;
+
+        j += 1;
+      }
+
+      vmovups [dst.ptr + i * 4], acc0;
+      vmovups [dst.ptr + i * 4 + 32], acc1;
+      vmovups [dst.ptr + i * 4 + 64], acc2;
+      vmovups [dst.ptr + i * 4 + 96], acc3;
+      vmovups [dst.ptr + i * 4 + 128], acc4;
+      vmovups [dst.ptr + i * 4 + 160], acc5;
+      vmovups [dst.ptr + i * 4 + 192], acc6;
+      vmovups [dst.ptr + i * 4 + 224], acc7;
+      i += 64;
+    }
+  }
+
+  // Cleanup: 2 RGBA pixels (8 floats = 1 ymm)
+  if f_hi >= 8 && src.len >= 8 {
+    lease lim8: u64 = f_hi - 8;
+    lease src_lim8: u64 = src.len - 8;
+    while i <= lim8 {
+      vmulps acc0, vw0, [src.ptr + i * 4];
+      lease j: u64 = 1;
+      lease lo_idx: u64 = i;
+      lease hi_idx: u64 = i;
+      while j <= radius {
+        lo_idx -= 4;
+        if lo_idx > src_lim8 {
+          break;
+        }
+        hi_idx += 4;
+        if hi_idx > src_lim8 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+        vmovups t0, [src.ptr + lo_idx * 4];
+        vaddps t0, t0, [src.ptr + hi_idx * 4];
+        vmulps t0, t0, vwj;
+        vaddps acc0, acc0, t0;
+        j += 1;
+      }
+      vmovups [dst.ptr + i * 4], acc0;
+      i += 8;
+    }
+  }
+
+  // Tail: 1 RGBA pixel (4 floats = 1 xmm)
+  if f_hi >= 4 && src.len >= 4 {
+    lease lim4: u64 = f_hi - 4;
+    lease src_lim4: u64 = src.len - 4;
+    while i <= lim4 {
+      vmulps xmm (acc0), xmm (vw0), [src.ptr + i * 4];
+      lease j: u64 = 1;
+      lease lo_idx: u64 = i;
+      lease hi_idx: u64 = i;
+      while j <= radius {
+        lo_idx -= 4;
+        if lo_idx > src_lim4 {
+          break;
+        }
+        hi_idx += 4;
+        if hi_idx > src_lim4 {
+          break;
+        }
+        vbroadcastss xmm (vwj), [weights.ptr + j * 4];
+        vmovups xmm (t0), [src.ptr + lo_idx * 4];
+        vaddps xmm (t0), xmm (t0), [src.ptr + hi_idx * 4];
+        vmulps xmm (t0), xmm (t0), xmm (vwj);
+        vaddps xmm (acc0), xmm (acc0), xmm (t0);
+        j += 1;
+      }
+      vmovups [dst.ptr + i * 4], xmm (acc0);
+      i += 4;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// Peak-throughput FMA horizontal interior separable pass (vfmadd231ps).
+export proc mw_blur_h_mid_rgba_f32_fma_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  weights: slice<f32>,
+  mid_lo: u64,
+  mid_hi: u64,
+  radius: u64,
+) {
+  if mid_lo >= mid_hi || weights.len < 1 || radius >= weights.len || mid_lo < radius {
+    return;
+  }
+  if mid_hi > 0x10000000 || radius > 0x10000000 {
+    return;
+  }
+
+  lease f_lo: u64 = mid_lo * 4;
+  lease f_hi: u64 = mid_hi * 4;
+  lease r4: u64 = radius * 4;
+
+  if f_lo < r4 || f_hi > dst.len || src.len < r4 {
+    return;
+  }
+  lease src_hi_lim: u64 = src.len - r4;
+  if f_hi > src_hi_lim {
+    return;
+  }
+
+  lease vw0: v256;
+  lease vwj: v256;
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease acc4: v256;
+  lease acc5: v256;
+  lease acc6: v256;
+  lease acc7: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease t3: v256;
+
+  vbroadcastss vw0, [weights.ptr];
+
+  lease i: u64 = f_lo;
+
+  if f_hi >= 64 && src.len >= 64 {
+    lease lim64: u64 = f_hi - 64;
+    lease src_lim64: u64 = src.len - 64;
+    while i <= lim64 {
+      vmulps acc0, vw0, [src.ptr + i * 4];
+      vmulps acc1, vw0, [src.ptr + i * 4 + 32];
+      vmulps acc2, vw0, [src.ptr + i * 4 + 64];
+      vmulps acc3, vw0, [src.ptr + i * 4 + 96];
+      vmulps acc4, vw0, [src.ptr + i * 4 + 128];
+      vmulps acc5, vw0, [src.ptr + i * 4 + 160];
+      vmulps acc6, vw0, [src.ptr + i * 4 + 192];
+      vmulps acc7, vw0, [src.ptr + i * 4 + 224];
+
+      lease j: u64 = 1;
+      lease lo_idx: u64 = i;
+      lease hi_idx: u64 = i;
+      while j <= radius {
+        lo_idx -= 4;
+        if lo_idx > src_lim64 {
+          break;
+        }
+        hi_idx += 4;
+        if hi_idx > src_lim64 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+
+        vmovups t0, [src.ptr + lo_idx * 4];
+        vmovups t1, [src.ptr + lo_idx * 4 + 32];
+        vmovups t2, [src.ptr + lo_idx * 4 + 64];
+        vmovups t3, [src.ptr + lo_idx * 4 + 96];
+        vaddps t0, t0, [src.ptr + hi_idx * 4];
+        vaddps t1, t1, [src.ptr + hi_idx * 4 + 32];
+        vaddps t2, t2, [src.ptr + hi_idx * 4 + 64];
+        vaddps t3, t3, [src.ptr + hi_idx * 4 + 96];
+        vfmadd231ps acc0, t0, vwj;
+        vfmadd231ps acc1, t1, vwj;
+        vfmadd231ps acc2, t2, vwj;
+        vfmadd231ps acc3, t3, vwj;
+
+        vmovups t0, [src.ptr + lo_idx * 4 + 128];
+        vmovups t1, [src.ptr + lo_idx * 4 + 160];
+        vmovups t2, [src.ptr + lo_idx * 4 + 192];
+        vmovups t3, [src.ptr + lo_idx * 4 + 224];
+        vaddps t0, t0, [src.ptr + hi_idx * 4 + 128];
+        vaddps t1, t1, [src.ptr + hi_idx * 4 + 160];
+        vaddps t2, t2, [src.ptr + hi_idx * 4 + 192];
+        vaddps t3, t3, [src.ptr + hi_idx * 4 + 224];
+        vfmadd231ps acc4, t0, vwj;
+        vfmadd231ps acc5, t1, vwj;
+        vfmadd231ps acc6, t2, vwj;
+        vfmadd231ps acc7, t3, vwj;
+
+        j += 1;
+      }
+
+      vmovups [dst.ptr + i * 4], acc0;
+      vmovups [dst.ptr + i * 4 + 32], acc1;
+      vmovups [dst.ptr + i * 4 + 64], acc2;
+      vmovups [dst.ptr + i * 4 + 96], acc3;
+      vmovups [dst.ptr + i * 4 + 128], acc4;
+      vmovups [dst.ptr + i * 4 + 160], acc5;
+      vmovups [dst.ptr + i * 4 + 192], acc6;
+      vmovups [dst.ptr + i * 4 + 224], acc7;
+      i += 64;
+    }
+  }
+
+  if f_hi >= 8 && src.len >= 8 {
+    lease lim8: u64 = f_hi - 8;
+    lease src_lim8: u64 = src.len - 8;
+    while i <= lim8 {
+      vmulps acc0, vw0, [src.ptr + i * 4];
+      lease j: u64 = 1;
+      lease lo_idx: u64 = i;
+      lease hi_idx: u64 = i;
+      while j <= radius {
+        lo_idx -= 4;
+        if lo_idx > src_lim8 {
+          break;
+        }
+        hi_idx += 4;
+        if hi_idx > src_lim8 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+        vmovups t0, [src.ptr + lo_idx * 4];
+        vaddps t0, t0, [src.ptr + hi_idx * 4];
+        vfmadd231ps acc0, t0, vwj;
+        j += 1;
+      }
+      vmovups [dst.ptr + i * 4], acc0;
+      i += 8;
+    }
+  }
+
+  if f_hi >= 4 && src.len >= 4 {
+    lease lim4: u64 = f_hi - 4;
+    lease src_lim4: u64 = src.len - 4;
+    while i <= lim4 {
+      vmulps xmm (acc0), xmm (vw0), [src.ptr + i * 4];
+      lease j: u64 = 1;
+      lease lo_idx: u64 = i;
+      lease hi_idx: u64 = i;
+      while j <= radius {
+        lo_idx -= 4;
+        if lo_idx > src_lim4 {
+          break;
+        }
+        hi_idx += 4;
+        if hi_idx > src_lim4 {
+          break;
+        }
+        vbroadcastss xmm (vwj), [weights.ptr + j * 4];
+        vmovups xmm (t0), [src.ptr + lo_idx * 4];
+        vaddps xmm (t0), xmm (t0), [src.ptr + hi_idx * 4];
+        vfmadd231ps xmm (acc0), xmm (t0), xmm (vwj);
+        j += 1;
+      }
+      vmovups [dst.ptr + i * 4], xmm (acc0);
+      i += 4;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// Exact (0-ULP non-FMA) vertical interior separable pass.
+export proc mw_blur_v_mid_rgba_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  weights: slice<f32>,
+  row_floats: u64,
+  y: u64,
+  x_lo: u64,
+  x_hi: u64,
+  radius: u64,
+) {
+  if x_lo >= x_hi || weights.len < 1 || radius >= weights.len || y < radius {
+    return;
+  }
+  if row_floats == 0 || row_floats > 0x40000000 || x_hi > 0x10000000 || y > 0x10000000 || radius > 0x10000000 {
+    return;
+  }
+
+  lease fx_lo: u64 = x_lo * 4;
+  lease fx_hi: u64 = x_hi * 4;
+  if fx_hi > row_floats {
+    return;
+  }
+
+  lease y_base: u64 = y * row_floats;
+  lease y_hi_base: u64 = (y + radius) * row_floats;
+  lease mid_start: u64 = y_base + fx_lo;
+  lease mid_end: u64 = y_base + fx_hi;
+
+  if mid_start >= mid_end || mid_end > dst.len || mid_end > src.len || y_hi_base > src.len {
+    return;
+  }
+  if src.len - y_hi_base < fx_hi {
+    return;
+  }
+
+  lease vw0: v256;
+  lease vwj: v256;
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease acc4: v256;
+  lease acc5: v256;
+  lease acc6: v256;
+  lease acc7: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease t3: v256;
+
+  vbroadcastss vw0, [weights.ptr];
+
+  lease mid_idx: u64 = mid_start;
+
+  if mid_end >= 64 && src.len >= 64 {
+    lease lim64: u64 = mid_end - 64;
+    lease src_lim64: u64 = src.len - 64;
+    while mid_idx <= lim64 {
+      vmulps acc0, vw0, [src.ptr + mid_idx * 4];
+      vmulps acc1, vw0, [src.ptr + mid_idx * 4 + 32];
+      vmulps acc2, vw0, [src.ptr + mid_idx * 4 + 64];
+      vmulps acc3, vw0, [src.ptr + mid_idx * 4 + 96];
+      vmulps acc4, vw0, [src.ptr + mid_idx * 4 + 128];
+      vmulps acc5, vw0, [src.ptr + mid_idx * 4 + 160];
+      vmulps acc6, vw0, [src.ptr + mid_idx * 4 + 192];
+      vmulps acc7, vw0, [src.ptr + mid_idx * 4 + 224];
+
+      lease j: u64 = 1;
+      lease ra_idx: u64 = mid_idx;
+      lease rb_idx: u64 = mid_idx;
+      while j <= radius {
+        ra_idx -= row_floats;
+        if ra_idx > src_lim64 {
+          break;
+        }
+        rb_idx += row_floats;
+        if rb_idx > src_lim64 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+
+        vmovups t0, [src.ptr + ra_idx * 4];
+        vmovups t1, [src.ptr + ra_idx * 4 + 32];
+        vmovups t2, [src.ptr + ra_idx * 4 + 64];
+        vmovups t3, [src.ptr + ra_idx * 4 + 96];
+        vaddps t0, t0, [src.ptr + rb_idx * 4];
+        vaddps t1, t1, [src.ptr + rb_idx * 4 + 32];
+        vaddps t2, t2, [src.ptr + rb_idx * 4 + 64];
+        vaddps t3, t3, [src.ptr + rb_idx * 4 + 96];
+        vmulps t0, t0, vwj;
+        vmulps t1, t1, vwj;
+        vmulps t2, t2, vwj;
+        vmulps t3, t3, vwj;
+        vaddps acc0, acc0, t0;
+        vaddps acc1, acc1, t1;
+        vaddps acc2, acc2, t2;
+        vaddps acc3, acc3, t3;
+
+        vmovups t0, [src.ptr + ra_idx * 4 + 128];
+        vmovups t1, [src.ptr + ra_idx * 4 + 160];
+        vmovups t2, [src.ptr + ra_idx * 4 + 192];
+        vmovups t3, [src.ptr + ra_idx * 4 + 224];
+        vaddps t0, t0, [src.ptr + rb_idx * 4 + 128];
+        vaddps t1, t1, [src.ptr + rb_idx * 4 + 160];
+        vaddps t2, t2, [src.ptr + rb_idx * 4 + 192];
+        vaddps t3, t3, [src.ptr + rb_idx * 4 + 224];
+        vmulps t0, t0, vwj;
+        vmulps t1, t1, vwj;
+        vmulps t2, t2, vwj;
+        vmulps t3, t3, vwj;
+        vaddps acc4, acc4, t0;
+        vaddps acc5, acc5, t1;
+        vaddps acc6, acc6, t2;
+        vaddps acc7, acc7, t3;
+
+        j += 1;
+      }
+
+      vmovups [dst.ptr + mid_idx * 4], acc0;
+      vmovups [dst.ptr + mid_idx * 4 + 32], acc1;
+      vmovups [dst.ptr + mid_idx * 4 + 64], acc2;
+      vmovups [dst.ptr + mid_idx * 4 + 96], acc3;
+      vmovups [dst.ptr + mid_idx * 4 + 128], acc4;
+      vmovups [dst.ptr + mid_idx * 4 + 160], acc5;
+      vmovups [dst.ptr + mid_idx * 4 + 192], acc6;
+      vmovups [dst.ptr + mid_idx * 4 + 224], acc7;
+      mid_idx += 64;
+    }
+  }
+
+  if mid_end >= 8 && src.len >= 8 {
+    lease lim8: u64 = mid_end - 8;
+    lease src_lim8: u64 = src.len - 8;
+    while mid_idx <= lim8 {
+      vmulps acc0, vw0, [src.ptr + mid_idx * 4];
+      lease j: u64 = 1;
+      lease ra_idx: u64 = mid_idx;
+      lease rb_idx: u64 = mid_idx;
+      while j <= radius {
+        ra_idx -= row_floats;
+        if ra_idx > src_lim8 {
+          break;
+        }
+        rb_idx += row_floats;
+        if rb_idx > src_lim8 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+        vmovups t0, [src.ptr + ra_idx * 4];
+        vaddps t0, t0, [src.ptr + rb_idx * 4];
+        vmulps t0, t0, vwj;
+        vaddps acc0, acc0, t0;
+        j += 1;
+      }
+      vmovups [dst.ptr + mid_idx * 4], acc0;
+      mid_idx += 8;
+    }
+  }
+
+  if mid_end >= 4 && src.len >= 4 {
+    lease lim4: u64 = mid_end - 4;
+    lease src_lim4: u64 = src.len - 4;
+    while mid_idx <= lim4 {
+      vmulps xmm (acc0), xmm (vw0), [src.ptr + mid_idx * 4];
+      lease j: u64 = 1;
+      lease ra_idx: u64 = mid_idx;
+      lease rb_idx: u64 = mid_idx;
+      while j <= radius {
+        ra_idx -= row_floats;
+        if ra_idx > src_lim4 {
+          break;
+        }
+        rb_idx += row_floats;
+        if rb_idx > src_lim4 {
+          break;
+        }
+        vbroadcastss xmm (vwj), [weights.ptr + j * 4];
+        vmovups xmm (t0), [src.ptr + ra_idx * 4];
+        vaddps xmm (t0), xmm (t0), [src.ptr + rb_idx * 4];
+        vmulps xmm (t0), xmm (t0), xmm (vwj);
+        vaddps xmm (acc0), xmm (acc0), xmm (t0);
+        j += 1;
+      }
+      vmovups [dst.ptr + mid_idx * 4], xmm (acc0);
+      mid_idx += 4;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// Peak-throughput FMA vertical interior separable pass (vfmadd231ps).
+export proc mw_blur_v_mid_rgba_f32_fma_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  weights: slice<f32>,
+  row_floats: u64,
+  y: u64,
+  x_lo: u64,
+  x_hi: u64,
+  radius: u64,
+) {
+  if x_lo >= x_hi || weights.len < 1 || radius >= weights.len || y < radius {
+    return;
+  }
+  if row_floats == 0 || row_floats > 0x40000000 || x_hi > 0x10000000 || y > 0x10000000 || radius > 0x10000000 {
+    return;
+  }
+
+  lease fx_lo: u64 = x_lo * 4;
+  lease fx_hi: u64 = x_hi * 4;
+  if fx_hi > row_floats {
+    return;
+  }
+
+  lease y_base: u64 = y * row_floats;
+  lease y_hi_base: u64 = (y + radius) * row_floats;
+  lease mid_start: u64 = y_base + fx_lo;
+  lease mid_end: u64 = y_base + fx_hi;
+
+  if mid_start >= mid_end || mid_end > dst.len || mid_end > src.len || y_hi_base > src.len {
+    return;
+  }
+  if src.len - y_hi_base < fx_hi {
+    return;
+  }
+
+  lease vw0: v256;
+  lease vwj: v256;
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease acc4: v256;
+  lease acc5: v256;
+  lease acc6: v256;
+  lease acc7: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease t3: v256;
+
+  vbroadcastss vw0, [weights.ptr];
+
+  lease mid_idx: u64 = mid_start;
+
+  if mid_end >= 64 && src.len >= 64 {
+    lease lim64: u64 = mid_end - 64;
+    lease src_lim64: u64 = src.len - 64;
+    while mid_idx <= lim64 {
+      vmulps acc0, vw0, [src.ptr + mid_idx * 4];
+      vmulps acc1, vw0, [src.ptr + mid_idx * 4 + 32];
+      vmulps acc2, vw0, [src.ptr + mid_idx * 4 + 64];
+      vmulps acc3, vw0, [src.ptr + mid_idx * 4 + 96];
+      vmulps acc4, vw0, [src.ptr + mid_idx * 4 + 128];
+      vmulps acc5, vw0, [src.ptr + mid_idx * 4 + 160];
+      vmulps acc6, vw0, [src.ptr + mid_idx * 4 + 192];
+      vmulps acc7, vw0, [src.ptr + mid_idx * 4 + 224];
+
+      lease j: u64 = 1;
+      lease ra_idx: u64 = mid_idx;
+      lease rb_idx: u64 = mid_idx;
+      while j <= radius {
+        ra_idx -= row_floats;
+        if ra_idx > src_lim64 {
+          break;
+        }
+        rb_idx += row_floats;
+        if rb_idx > src_lim64 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+
+        vmovups t0, [src.ptr + ra_idx * 4];
+        vmovups t1, [src.ptr + ra_idx * 4 + 32];
+        vmovups t2, [src.ptr + ra_idx * 4 + 64];
+        vmovups t3, [src.ptr + ra_idx * 4 + 96];
+        vaddps t0, t0, [src.ptr + rb_idx * 4];
+        vaddps t1, t1, [src.ptr + rb_idx * 4 + 32];
+        vaddps t2, t2, [src.ptr + rb_idx * 4 + 64];
+        vaddps t3, t3, [src.ptr + rb_idx * 4 + 96];
+        vfmadd231ps acc0, t0, vwj;
+        vfmadd231ps acc1, t1, vwj;
+        vfmadd231ps acc2, t2, vwj;
+        vfmadd231ps acc3, t3, vwj;
+
+        vmovups t0, [src.ptr + ra_idx * 4 + 128];
+        vmovups t1, [src.ptr + ra_idx * 4 + 160];
+        vmovups t2, [src.ptr + ra_idx * 4 + 192];
+        vmovups t3, [src.ptr + ra_idx * 4 + 224];
+        vaddps t0, t0, [src.ptr + rb_idx * 4 + 128];
+        vaddps t1, t1, [src.ptr + rb_idx * 4 + 160];
+        vaddps t2, t2, [src.ptr + rb_idx * 4 + 192];
+        vaddps t3, t3, [src.ptr + rb_idx * 4 + 224];
+        vfmadd231ps acc4, t0, vwj;
+        vfmadd231ps acc5, t1, vwj;
+        vfmadd231ps acc6, t2, vwj;
+        vfmadd231ps acc7, t3, vwj;
+
+        j += 1;
+      }
+
+      vmovups [dst.ptr + mid_idx * 4], acc0;
+      vmovups [dst.ptr + mid_idx * 4 + 32], acc1;
+      vmovups [dst.ptr + mid_idx * 4 + 64], acc2;
+      vmovups [dst.ptr + mid_idx * 4 + 96], acc3;
+      vmovups [dst.ptr + mid_idx * 4 + 128], acc4;
+      vmovups [dst.ptr + mid_idx * 4 + 160], acc5;
+      vmovups [dst.ptr + mid_idx * 4 + 192], acc6;
+      vmovups [dst.ptr + mid_idx * 4 + 224], acc7;
+      mid_idx += 64;
+    }
+  }
+
+  if mid_end >= 8 && src.len >= 8 {
+    lease lim8: u64 = mid_end - 8;
+    lease src_lim8: u64 = src.len - 8;
+    while mid_idx <= lim8 {
+      vmulps acc0, vw0, [src.ptr + mid_idx * 4];
+      lease j: u64 = 1;
+      lease ra_idx: u64 = mid_idx;
+      lease rb_idx: u64 = mid_idx;
+      while j <= radius {
+        ra_idx -= row_floats;
+        if ra_idx > src_lim8 {
+          break;
+        }
+        rb_idx += row_floats;
+        if rb_idx > src_lim8 {
+          break;
+        }
+        vbroadcastss vwj, [weights.ptr + j * 4];
+        vmovups t0, [src.ptr + ra_idx * 4];
+        vaddps t0, t0, [src.ptr + rb_idx * 4];
+        vfmadd231ps acc0, t0, vwj;
+        j += 1;
+      }
+      vmovups [dst.ptr + mid_idx * 4], acc0;
+      mid_idx += 8;
+    }
+  }
+
+  if mid_end >= 4 && src.len >= 4 {
+    lease lim4: u64 = mid_end - 4;
+    lease src_lim4: u64 = src.len - 4;
+    while mid_idx <= lim4 {
+      vmulps xmm (acc0), xmm (vw0), [src.ptr + mid_idx * 4];
+      lease j: u64 = 1;
+      lease ra_idx: u64 = mid_idx;
+      lease rb_idx: u64 = mid_idx;
+      while j <= radius {
+        ra_idx -= row_floats;
+        if ra_idx > src_lim4 {
+          break;
+        }
+        rb_idx += row_floats;
+        if rb_idx > src_lim4 {
+          break;
+        }
+        vbroadcastss xmm (vwj), [weights.ptr + j * 4];
+        vmovups xmm (t0), [src.ptr + ra_idx * 4];
+        vaddps xmm (t0), xmm (t0), [src.ptr + rb_idx * 4];
+        vfmadd231ps xmm (acc0), xmm (t0), xmm (vwj);
+        j += 1;
+      }
+      vmovups [dst.ptr + mid_idx * 4], xmm (acc0);
+      mid_idx += 4;
+    }
+  }
+
+  vzeroupper;
+  return;
+}

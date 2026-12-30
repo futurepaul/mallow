@@ -1,0 +1,28 @@
+
+.section .rodata
+.p2align 3
+.globl __mw_abi_mw_blur_h_mid_rgba_f32_avx512_e321750c50f2619d
+.type __mw_abi_mw_blur_h_mid_rgba_f32_avx512_e321750c50f2619d, @object
+__mw_abi_mw_blur_h_mid_rgba_f32_avx512_e321750c50f2619d:
+  .quad 0xe321750c50f2619d
+.size __mw_abi_mw_blur_h_mid_rgba_f32_avx512_e321750c50f2619d, 8
+.globl __mw_abi_mw_blur_h_mid_rgba_f32_fma_avx512_08d7608b093fecac
+.type __mw_abi_mw_blur_h_mid_rgba_f32_fma_avx512_08d7608b093fecac, @object
+__mw_abi_mw_blur_h_mid_rgba_f32_fma_avx512_08d7608b093fecac:
+  .quad 0x08d7608b093fecac
+.size __mw_abi_mw_blur_h_mid_rgba_f32_fma_avx512_08d7608b093fecac, 8
+.globl __mw_abi_mw_blur_v_mid_rgba_f32_avx512_b436ba474aa14952
+.type __mw_abi_mw_blur_v_mid_rgba_f32_avx512_b436ba474aa14952, @object
+__mw_abi_mw_blur_v_mid_rgba_f32_avx512_b436ba474aa14952:
+  .quad 0xb436ba474aa14952
+.size __mw_abi_mw_blur_v_mid_rgba_f32_avx512_b436ba474aa14952, 8
+.globl __mw_abi_mw_blur_v_mid_rgba_f32_fma_avx512_786df491c293493f
+.type __mw_abi_mw_blur_v_mid_rgba_f32_fma_avx512_786df491c293493f, @object
+__mw_abi_mw_blur_v_mid_rgba_f32_fma_avx512_786df491c293493f:
+  .quad 0x786df491c293493f
+.size __mw_abi_mw_blur_v_mid_rgba_f32_fma_avx512_786df491c293493f, 8
+.globl __mw_abi_mod_blur_avx512_aa9164872bc8ceaa
+.type __mw_abi_mod_blur_avx512_aa9164872bc8ceaa, @object
+__mw_abi_mod_blur_avx512_aa9164872bc8ceaa:
+  .quad 0xaa9164872bc8ceaa
+.size __mw_abi_mod_blur_avx512_aa9164872bc8ceaa, 8

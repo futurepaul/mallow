@@ -1,0 +1,261 @@
+namespace mallow_bloom.BloomRgba
+
+/// Pure-Blood scalar implementation of `mallow_bloom.BloomRgba` (runs on ANY OS/arch/Wasm, zero FFI).
+pub layer Scalar: mallow_bloom.BloomRgba {
+    fn psf_h_b8_row(mut dst: [f32], src: [f32], px_lo: u64, px_hi: u64) {
+        if px_lo < 4 || px_hi <= px_lo || px_hi > 268435456 {
+            return
+        }
+        let f_lo = px_lo * 4
+        let f_hi = px_hi * 4
+        if f_lo < 16 || f_hi <= f_lo || f_hi > dst.len() || src.len() < 32 || f_hi > src.len() - 16 {
+            return
+        }
+        let i = f_lo
+        while i < f_hi {
+            let b = i - 16
+            let v = src[b] + src[b + 32]
+            v = v + (src[b + 4] + src[b + 28]) * 8.0f32
+            v = v + (src[b + 8] + src[b + 24]) * 28.0f32
+            v = v + (src[b + 12] + src[b + 20]) * 56.0f32
+            v = v + src[b + 16] * 70.0f32
+            dst[i] = v * (1.0f32 / 256.0f32)
+            i += 1
+        }
+    }
+
+    fn psf_v_b8_row(mut dst: [f32], src: [f32], row_floats: u64, y: u64) {
+        if y < 4 || row_floats == 0 || row_floats > dst.len() || y > 65536 || row_floats > 65536 {
+            return
+        }
+        let r0 = (y - 4) * row_floats
+        if r0 + 9 * row_floats > src.len() {
+            return
+        }
+        let i: u64 = 0
+        while i < row_floats {
+            let v = src[r0 + i] + src[r0 + 8 * row_floats + i]
+            v = v + (src[r0 + row_floats + i] + src[r0 + 7 * row_floats + i]) * 8.0f32
+            v = v + (src[r0 + 2 * row_floats + i] + src[r0 + 6 * row_floats + i]) * 28.0f32
+            v = v + (src[r0 + 3 * row_floats + i] + src[r0 + 5 * row_floats + i]) * 56.0f32
+            v = v + src[r0 + 4 * row_floats + i] * 70.0f32
+            dst[i] = v * (1.0f32 / 256.0f32)
+            i += 1
+        }
+    }
+
+    fn psf_reduce_v_b9_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64) {
+        if y_out < 2 || row_floats == 0 || row_floats > dst.len() || y_out > 32768 || row_floats > 65536 {
+            return
+        }
+        let r0 = (y_out * 2 - 4) * row_floats
+        if r0 + 10 * row_floats > src.len() {
+            return
+        }
+        let i: u64 = 0
+        while i < row_floats {
+            let v = src[r0 + i] + src[r0 + 9 * row_floats + i]
+            v = v + (src[r0 + row_floats + i] + src[r0 + 8 * row_floats + i]) * 9.0f32
+            v = v + (src[r0 + 2 * row_floats + i] + src[r0 + 7 * row_floats + i]) * 36.0f32
+            v = v + (src[r0 + 3 * row_floats + i] + src[r0 + 6 * row_floats + i]) * 84.0f32
+            v = v + (src[r0 + 4 * row_floats + i] + src[r0 + 5 * row_floats + i]) * 126.0f32
+            dst[i] = v * (1.0f32 / 512.0f32)
+            i += 1
+        }
+    }
+
+    fn blend_lerp_rgba(mut dst: [f32], src: [f32], k_rgb: f32, k_a: f32) {
+        if dst.len() > src.len() {
+            return
+        }
+        let i: u64 = 0
+        while i < dst.len() {
+            let k = if (i & 3) == 3 { k_a } else { k_rgb }
+            dst[i] = dst[i] + (src[i] - dst[i]) * k
+            i += 1
+        }
+    }
+
+    fn expand_tap13_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64, k_rgb: f32, k_a: f32) {
+        if y_out < 4 || row_floats < 20 || row_floats > 65536 || (row_floats & 3) != 0 || dst.len() < 32 {
+            return
+        }
+        let vy = y_out >> 1
+        if vy < 2 || vy > 32768 {
+            return
+        }
+        let b0 = (vy - 2) * row_floats
+        let b1 = (vy - 1) * row_floats
+        let b2 = vy * row_floats
+        let b3 = (vy + 1) * row_floats
+        if (y_out & 1) != 0 {
+            b0 = (vy + 2) * row_floats
+            b1 = (vy + 1) * row_floats
+            b2 = vy * row_floats
+            b3 = (vy - 1) * row_floats
+        }
+        if b0 > src.len() || b1 > src.len() || b2 > src.len() || b3 > src.len() {
+            return
+        }
+        let inv192 = 1.0f32 / 192.0f32
+        let lim_i = row_floats - 16
+        let d_off: u64 = 16
+        let i: u64 = 0
+        while i < lim_i {
+            if b0 + 17 > src.len() || b1 + 17 > src.len() || b2 + 17 > src.len() || b3 + 17 > src.len() || d_off + 5 > dst.len() {
+                break
+            }
+            let k = if (i & 3) == 3 { k_a } else { k_rgb }
+            let vc = src[b0 + 8] * 3.0f32 + src[b1 + 8] * 34.0f32 + src[b2 + 8] * 38.0f32 + src[b3 + 8] * 17.0f32
+            let r1m1 = src[b1 + 4]
+            let r2m1 = src[b2 + 4]
+            let r3m1 = src[b3 + 4]
+            let r1p1 = src[b1 + 12]
+            let r2p1 = src[b2 + 12]
+            let r3p1 = src[b3 + 12]
+
+            let v0 = (src[b0 + 4] + src[b1] + src[b2] * 3.0f32 + r1m1 * 24.0f32 + r2m1 * 34.0f32
+                + (r3m1 + r1p1) * 9.0f32 + r2p1 * 17.0f32 + r3p1 * 2.0f32 + vc) * inv192
+            let v1 = (src[b0 + 12] + src[b1 + 16] + src[b2 + 16] * 3.0f32 + r1p1 * 24.0f32 + r2p1 * 34.0f32
+                + (r3p1 + r1m1) * 9.0f32 + r2m1 * 17.0f32 + r3m1 * 2.0f32 + vc) * inv192
+
+            dst[d_off] = dst[d_off] + (v0 - dst[d_off]) * k
+            dst[d_off + 4] = dst[d_off + 4] + (v1 - dst[d_off + 4]) * k
+            b0 += 1
+            b1 += 1
+            b2 += 1
+            b3 += 1
+            d_off += 1
+            if (i & 3) == 3 {
+                d_off += 4
+            }
+            i += 1
+        }
+    }
+
+    fn active_tier() -> u32 {
+        mallow_bloom.TIER_SCALAR
+    }
+}
+
+/// Runtime CPUID + XGETBV(0) dispatched native implementation (honors `MALLOW_CPU_TIER`).
+pub layer Native: mallow_bloom.BloomRgba needs { mallow_bloom.BloomRgbaRaw } {
+    fn psf_h_b8_row(mut dst: [f32], src: [f32], px_lo: u64, px_hi: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_h_b8_row_f32(mut dst, src, px_lo, px_hi)
+    }
+
+    fn psf_v_b8_row(mut dst: [f32], src: [f32], row_floats: u64, y: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_v_b8_row_f32(mut dst, src, row_floats, y)
+    }
+
+    fn psf_reduce_v_b9_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_reduce_v_b9_row_f32(mut dst, src, row_floats, y_out)
+    }
+
+    fn blend_lerp_rgba(mut dst: [f32], src: [f32], k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_blend_lerp_rgba_f32(mut dst, src, k_rgb, k_a)
+    }
+
+    fn expand_tap13_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64, k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_expand_tap13_row_f32(mut dst, src, row_floats, y_out, k_rgb, k_a)
+    }
+
+    fn active_tier() -> u32 {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_active_tier()
+    }
+}
+
+/// Safe checked scalar AVX1 base tier.
+pub layer BaseNative: mallow_bloom.BloomRgba needs { mallow_bloom.BloomRgbaRaw } {
+    fn psf_h_b8_row(mut dst: [f32], src: [f32], px_lo: u64, px_hi: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_h_b8_row_f32_tier(mut dst, src, px_lo, px_hi, mallow_bloom.TIER_BASE)
+    }
+
+    fn psf_v_b8_row(mut dst: [f32], src: [f32], row_floats: u64, y: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_v_b8_row_f32_tier(mut dst, src, row_floats, y, mallow_bloom.TIER_BASE)
+    }
+
+    fn psf_reduce_v_b9_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_reduce_v_b9_row_f32_tier(mut dst, src, row_floats, y_out, mallow_bloom.TIER_BASE)
+    }
+
+    fn blend_lerp_rgba(mut dst: [f32], src: [f32], k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_blend_lerp_rgba_f32_tier(mut dst, src, k_rgb, k_a, mallow_bloom.TIER_BASE)
+    }
+
+    fn expand_tap13_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64, k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_expand_tap13_row_f32_tier(mut dst, src, row_floats, y_out, k_rgb, k_a, mallow_bloom.TIER_BASE)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_bloom.BloomRgbaRaw.mw_bloom_hw_tier()
+        if hw < mallow_bloom.TIER_BASE { hw } else { mallow_bloom.TIER_BASE }
+    }
+}
+
+/// Safe checked AVX2+FMA3 tier.
+pub layer Avx2Native: mallow_bloom.BloomRgba needs { mallow_bloom.BloomRgbaRaw } {
+    fn psf_h_b8_row(mut dst: [f32], src: [f32], px_lo: u64, px_hi: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_h_b8_row_f32_tier(mut dst, src, px_lo, px_hi, mallow_bloom.TIER_AVX2)
+    }
+
+    fn psf_v_b8_row(mut dst: [f32], src: [f32], row_floats: u64, y: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_v_b8_row_f32_tier(mut dst, src, row_floats, y, mallow_bloom.TIER_AVX2)
+    }
+
+    fn psf_reduce_v_b9_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_reduce_v_b9_row_f32_tier(mut dst, src, row_floats, y_out, mallow_bloom.TIER_AVX2)
+    }
+
+    fn blend_lerp_rgba(mut dst: [f32], src: [f32], k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_blend_lerp_rgba_f32_tier(mut dst, src, k_rgb, k_a, mallow_bloom.TIER_AVX2)
+    }
+
+    fn expand_tap13_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64, k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_expand_tap13_row_f32_tier(mut dst, src, row_floats, y_out, k_rgb, k_a, mallow_bloom.TIER_AVX2)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_bloom.BloomRgbaRaw.mw_bloom_hw_tier()
+        if hw < mallow_bloom.TIER_AVX2 { hw } else { mallow_bloom.TIER_AVX2 }
+    }
+}
+
+/// Safe checked AVX-512 tier.
+pub layer Avx512Native: mallow_bloom.BloomRgba needs { mallow_bloom.BloomRgbaRaw } {
+    fn psf_h_b8_row(mut dst: [f32], src: [f32], px_lo: u64, px_hi: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_h_b8_row_f32_tier(mut dst, src, px_lo, px_hi, mallow_bloom.TIER_AVX512)
+    }
+
+    fn psf_v_b8_row(mut dst: [f32], src: [f32], row_floats: u64, y: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_v_b8_row_f32_tier(mut dst, src, row_floats, y, mallow_bloom.TIER_AVX512)
+    }
+
+    fn psf_reduce_v_b9_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_psf_reduce_v_b9_row_f32_tier(mut dst, src, row_floats, y_out, mallow_bloom.TIER_AVX512)
+    }
+
+    fn blend_lerp_rgba(mut dst: [f32], src: [f32], k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_blend_lerp_rgba_f32_tier(mut dst, src, k_rgb, k_a, mallow_bloom.TIER_AVX512)
+    }
+
+    fn expand_tap13_row(mut dst: [f32], src: [f32], row_floats: u64, y_out: u64, k_rgb: f32, k_a: f32) {
+        mallow_bloom.BloomRgbaRaw.mw_bloom_expand_tap13_row_f32_tier(mut dst, src, row_floats, y_out, k_rgb, k_a, mallow_bloom.TIER_AVX512)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_bloom.BloomRgbaRaw.mw_bloom_hw_tier()
+        if hw < mallow_bloom.TIER_AVX512 { hw } else { mallow_bloom.TIER_AVX512 }
+    }
+}
+
+/// One-line bundle providing runtime-dispatched Mallow kernels (`CPUID` + `XGETBV(0)`).
+pub bundle Auto = { mallow_bloom.BloomRgbaRaw, mallow_bloom.BloomRgba.Native }
+
+/// Alias for `Auto`.
+pub bundle Live = { mallow_bloom.BloomRgbaRaw, mallow_bloom.BloomRgba.Native }
+
+/// Explicit safe per-tier bundles (never SIGILL; clamp to hardware support).
+pub bundle Base = { mallow_bloom.BloomRgbaRaw, mallow_bloom.BloomRgba.BaseNative }
+pub bundle Avx2 = { mallow_bloom.BloomRgbaRaw, mallow_bloom.BloomRgba.Avx2Native }
+pub bundle Avx512 = { mallow_bloom.BloomRgbaRaw, mallow_bloom.BloomRgba.Avx512Native }

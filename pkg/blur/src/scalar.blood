@@ -1,0 +1,214 @@
+namespace mallow_blur.BlurRgba
+
+priv fn scalar_blur_h_mid(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+    if mid_lo >= mid_hi || weights.len() < 1 || radius >= weights.len() || mid_lo < radius {
+        return
+    }
+    if mid_hi > 0x10000000 || radius > 0x10000000 {
+        return
+    }
+    let f_lo = mid_lo * 4
+    let f_hi = mid_hi * 4
+    let r4 = radius * 4
+    if f_lo < r4 || f_hi > dst.len() || src.len() < r4 || f_hi > src.len() - r4 {
+        return
+    }
+    let w0 = weights[0]
+    let i = f_lo
+    while i + 4 <= f_hi {
+        let c0 = src[i] * w0
+        let c1 = src[i + 1] * w0
+        let c2 = src[i + 2] * w0
+        let c3 = src[i + 3] * w0
+        let j: u64 = 1
+        while j <= radius {
+            let lo = i - j * 4
+            let hi = i + j * 4
+            let wj = weights[j]
+            c0 = c0 + (src[lo] + src[hi]) * wj
+            c1 = c1 + (src[lo + 1] + src[hi + 1]) * wj
+            c2 = c2 + (src[lo + 2] + src[hi + 2]) * wj
+            c3 = c3 + (src[lo + 3] + src[hi + 3]) * wj
+            j += 1
+        }
+        dst[i] = c0
+        dst[i + 1] = c1
+        dst[i + 2] = c2
+        dst[i + 3] = c3
+        i += 4
+    }
+}
+
+priv fn scalar_blur_v_mid(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+    if x_lo >= x_hi || weights.len() < 1 || radius >= weights.len() || y < radius {
+        return
+    }
+    if row_floats == 0 || row_floats > 0x40000000 || x_hi > 0x10000000 || y > 0x10000000 || radius > 0x10000000 {
+        return
+    }
+    let fx_lo = x_lo * 4
+    let fx_hi = x_hi * 4
+    if fx_hi > row_floats {
+        return
+    }
+    let y_base = y * row_floats
+    let y_hi_base = (y + radius) * row_floats
+    let mid_start = y_base + fx_lo
+    let mid_end = y_base + fx_hi
+    if mid_start >= mid_end || mid_end > dst.len() || mid_end > src.len() || y_hi_base > src.len() || src.len() - y_hi_base < fx_hi {
+        return
+    }
+    let w0 = weights[0]
+    let idx = mid_start
+    while idx + 4 <= mid_end {
+        let c0 = src[idx] * w0
+        let c1 = src[idx + 1] * w0
+        let c2 = src[idx + 2] * w0
+        let c3 = src[idx + 3] * w0
+        let j: u64 = 1
+        while j <= radius {
+            let ra = idx - j * row_floats
+            let rb = idx + j * row_floats
+            let wj = weights[j]
+            c0 = c0 + (src[ra] + src[rb]) * wj
+            c1 = c1 + (src[ra + 1] + src[rb + 1]) * wj
+            c2 = c2 + (src[ra + 2] + src[rb + 2]) * wj
+            c3 = c3 + (src[ra + 3] + src[rb + 3]) * wj
+            j += 1
+        }
+        dst[idx] = c0
+        dst[idx + 1] = c1
+        dst[idx + 2] = c2
+        dst[idx + 3] = c3
+        idx += 4
+    }
+}
+
+/// Pure-Blood scalar implementation of `mallow_blur.BlurRgba` (runs on ANY OS/arch/Wasm, zero FFI).
+pub layer Scalar: mallow_blur.BlurRgba {
+    fn blur_h_mid(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        scalar_blur_h_mid(mut dst, src, weights, mid_lo, mid_hi, radius)
+    }
+
+    fn blur_h_mid_fma(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        scalar_blur_h_mid(mut dst, src, weights, mid_lo, mid_hi, radius)
+    }
+
+    fn blur_v_mid(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        scalar_blur_v_mid(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius)
+    }
+
+    fn blur_v_mid_fma(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        scalar_blur_v_mid(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius)
+    }
+
+    fn active_tier() -> u32 {
+        mallow_blur.TIER_SCALAR
+    }
+}
+
+/// Runtime CPUID + XGETBV(0) dispatched native implementation (honors `MALLOW_CPU_TIER`).
+pub layer Native: mallow_blur.BlurRgba needs { mallow_blur.BlurRgbaRaw } {
+    fn blur_h_mid(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32(mut dst, src, weights, mid_lo, mid_hi, radius)
+    }
+
+    fn blur_h_mid_fma(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32_fma(mut dst, src, weights, mid_lo, mid_hi, radius)
+    }
+
+    fn blur_v_mid(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius)
+    }
+
+    fn blur_v_mid_fma(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32_fma(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius)
+    }
+
+    fn active_tier() -> u32 {
+        mallow_blur.BlurRgbaRaw.mw_blur_active_tier()
+    }
+}
+
+/// Safe checked scalar AVX1 base tier.
+pub layer BaseNative: mallow_blur.BlurRgba needs { mallow_blur.BlurRgbaRaw } {
+    fn blur_h_mid(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32_tier(mut dst, src, weights, mid_lo, mid_hi, radius, mallow_blur.TIER_BASE)
+    }
+
+    fn blur_h_mid_fma(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32_fma_tier(mut dst, src, weights, mid_lo, mid_hi, radius, mallow_blur.TIER_BASE)
+    }
+
+    fn blur_v_mid(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32_tier(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius, mallow_blur.TIER_BASE)
+    }
+
+    fn blur_v_mid_fma(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32_fma_tier(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius, mallow_blur.TIER_BASE)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_blur.BlurRgbaRaw.mw_blur_hw_tier()
+        if hw < mallow_blur.TIER_BASE { hw } else { mallow_blur.TIER_BASE }
+    }
+}
+
+/// Safe checked AVX2+FMA3 tier.
+pub layer Avx2Native: mallow_blur.BlurRgba needs { mallow_blur.BlurRgbaRaw } {
+    fn blur_h_mid(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32_tier(mut dst, src, weights, mid_lo, mid_hi, radius, mallow_blur.TIER_AVX2)
+    }
+
+    fn blur_h_mid_fma(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32_fma_tier(mut dst, src, weights, mid_lo, mid_hi, radius, mallow_blur.TIER_AVX2)
+    }
+
+    fn blur_v_mid(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32_tier(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius, mallow_blur.TIER_AVX2)
+    }
+
+    fn blur_v_mid_fma(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32_fma_tier(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius, mallow_blur.TIER_AVX2)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_blur.BlurRgbaRaw.mw_blur_hw_tier()
+        if hw < mallow_blur.TIER_AVX2 { hw } else { mallow_blur.TIER_AVX2 }
+    }
+}
+
+/// Safe checked AVX-512 tier.
+pub layer Avx512Native: mallow_blur.BlurRgba needs { mallow_blur.BlurRgbaRaw } {
+    fn blur_h_mid(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32_tier(mut dst, src, weights, mid_lo, mid_hi, radius, mallow_blur.TIER_AVX512)
+    }
+
+    fn blur_h_mid_fma(mut dst: [f32], src: [f32], weights: [f32], mid_lo: u64, mid_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_h_mid_rgba_f32_fma_tier(mut dst, src, weights, mid_lo, mid_hi, radius, mallow_blur.TIER_AVX512)
+    }
+
+    fn blur_v_mid(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32_tier(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius, mallow_blur.TIER_AVX512)
+    }
+
+    fn blur_v_mid_fma(mut dst: [f32], src: [f32], weights: [f32], row_floats: u64, y: u64, x_lo: u64, x_hi: u64, radius: u64) {
+        mallow_blur.BlurRgbaRaw.mw_blur_v_mid_rgba_f32_fma_tier(mut dst, src, weights, row_floats, y, x_lo, x_hi, radius, mallow_blur.TIER_AVX512)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_blur.BlurRgbaRaw.mw_blur_hw_tier()
+        if hw < mallow_blur.TIER_AVX512 { hw } else { mallow_blur.TIER_AVX512 }
+    }
+}
+
+/// One-line bundle providing runtime-dispatched Mallow kernels (`CPUID` + `XGETBV(0)`).
+pub bundle Auto = { mallow_blur.BlurRgbaRaw, mallow_blur.BlurRgba.Native }
+
+/// Alias for `Auto`.
+pub bundle Live = { mallow_blur.BlurRgbaRaw, mallow_blur.BlurRgba.Native }
+
+/// Explicit safe per-tier bundles (never SIGILL; clamp to hardware support).
+pub bundle Base = { mallow_blur.BlurRgbaRaw, mallow_blur.BlurRgba.BaseNative }
+pub bundle Avx2 = { mallow_blur.BlurRgbaRaw, mallow_blur.BlurRgba.Avx2Native }
+pub bundle Avx512 = { mallow_blur.BlurRgbaRaw, mallow_blur.BlurRgba.Avx512Native }

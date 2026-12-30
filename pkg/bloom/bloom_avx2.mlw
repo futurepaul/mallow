@@ -1,0 +1,959 @@
+// Mallow Stdlib (`pkg/bloom` — AVX2+FMA3 tier):
+// Lean-4-proved AVX2+FMA3 optical bloom, Moffat-PSF binomial pyramid, and Dual-Kawase
+// 13-tap upscale kernels targeting Bloodshot's exact RGBA f32 hot loops (bloom.c).
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx2, +fma, +bmi2);
+
+// 32-byte lane masks to build [k_rgb, k_rgb, k_rgb, k_a] x 2 in a single YMM.
+rodata bloom_avx2_rgb_mask align(32) {
+  comptime for p in range(0, 2) {
+    emit u32(4294967295);
+    emit u32(4294967295);
+    emit u32(4294967295);
+    emit u32(0);
+  }
+}
+
+rodata bloom_avx2_alpha_mask align(32) {
+  comptime for p in range(0, 2) {
+    emit u32(0);
+    emit u32(0);
+    emit u32(0);
+    emit u32(4294967295);
+  }
+}
+
+// Exact IEEE-754 binary32 filter weights (32-byte aligned in .rodata):
+//   +0: 2.0,  +4: 3.0,  +8: 8.0,   +12: 9.0,  +16: 17.0, +20: 24.0, +24: 28.0, +28: 34.0,
+//   +32: 36.0, +36: 38.0, +40: 56.0, +44: 70.0, +48: 84.0, +52: 126.0,
+//   +56: 1/256, +60: 1/512, +64: 1/192.
+rodata bloom_avx2_weights align(32) {
+  emit u32(1073741824);
+  emit u32(1077936128);
+  emit u32(1090519040);
+  emit u32(1091567616);
+  emit u32(1099431936);
+  emit u32(1103101952);
+  emit u32(1105199104);
+  emit u32(1107820544);
+  emit u32(1108344832);
+  emit u32(1108869120);
+  emit u32(1113587712);
+  emit u32(1116471296);
+  emit u32(1118306304);
+  emit u32(1123811328);
+  emit u32(998244352);
+  emit u32(989855744);
+  emit u32(1001040555);
+}
+
+// 1. Horizontal 9-tap symmetric binomial B8 filter over interior RGBA f32 pixels:
+//    weights = [1, 8, 28, 56, 70, 56, 28, 8, 1] * (1 / 256)
+export proc mw_bloom_psf_h_b8_row_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  px_lo: u64,
+  px_hi: u64,
+) {
+  if px_lo < 4 || px_hi <= px_lo || px_hi > 268435456 {
+    return;
+  }
+  lease f_lo: u64 = px_lo * 4;
+  lease f_hi: u64 = px_hi * 4;
+  if f_lo < 16 || f_hi <= f_lo || f_hi > dst.len || src.len < 32 {
+    return;
+  }
+  lease src_lim16: u64 = src.len - 16;
+  if f_hi > src_lim16 {
+    return;
+  }
+
+  lease pw = &bloom_avx2_weights;
+  lease w8: v256;
+  lease w28: v256;
+  lease w56: v256;
+  lease w70: v256;
+  lease winv: v256;
+  vbroadcastss w8, [pw + 8];
+  vbroadcastss w28, [pw + 24];
+  vbroadcastss w56, [pw + 40];
+  vbroadcastss w70, [pw + 44];
+  vbroadcastss winv, [pw + 56];
+
+  lease acc0: v256;
+  lease acc1: v256;
+  lease t0: v256;
+  lease t1: v256;
+
+  lease i: u64 = f_lo;
+  lease b: u64 = f_lo - 16;
+
+  // 2x unrolled YMM loop: 4 RGBA pixels (16 floats) per iteration.
+  if f_hi >= 16 && src.len >= 48 {
+    lease lim_i16: u64 = f_hi - 16;
+    lease lim_b48: u64 = src.len - 48;
+    while i <= lim_i16 && b <= lim_b48 {
+      vmovups acc0, [src.ptr + b * 4];
+      vaddps acc0, acc0, [src.ptr + b * 4 + 128];
+      vmovups t0, [src.ptr + b * 4 + 16];
+      vaddps t0, t0, [src.ptr + b * 4 + 112];
+      vfmadd231ps acc0, t0, w8;
+      vmovups t1, [src.ptr + b * 4 + 32];
+      vaddps t1, t1, [src.ptr + b * 4 + 96];
+      vfmadd231ps acc0, t1, w28;
+      vmovups t0, [src.ptr + b * 4 + 48];
+      vaddps t0, t0, [src.ptr + b * 4 + 80];
+      vfmadd231ps acc0, t0, w56;
+      vfmadd231ps acc0, w70, [src.ptr + b * 4 + 64];
+      vmulps acc0, acc0, winv;
+      vmovups [dst.ptr + i * 4], acc0;
+
+      vmovups acc1, [src.ptr + b * 4 + 32];
+      vaddps acc1, acc1, [src.ptr + b * 4 + 160];
+      vmovups t0, [src.ptr + b * 4 + 48];
+      vaddps t0, t0, [src.ptr + b * 4 + 144];
+      vfmadd231ps acc1, t0, w8;
+      vmovups t1, [src.ptr + b * 4 + 64];
+      vaddps t1, t1, [src.ptr + b * 4 + 128];
+      vfmadd231ps acc1, t1, w28;
+      vmovups t0, [src.ptr + b * 4 + 80];
+      vaddps t0, t0, [src.ptr + b * 4 + 112];
+      vfmadd231ps acc1, t0, w56;
+      vfmadd231ps acc1, w70, [src.ptr + b * 4 + 96];
+      vmulps acc1, acc1, winv;
+      vmovups [dst.ptr + i * 4 + 32], acc1;
+
+      i += 16;
+      b += 16;
+    }
+  }
+
+  // 1x YMM cleanup: 2 RGBA pixels (8 floats).
+  if f_hi >= 8 && src.len >= 40 {
+    lease lim_i8: u64 = f_hi - 8;
+    lease lim_b40: u64 = src.len - 40;
+    while i <= lim_i8 && b <= lim_b40 {
+      vmovups acc0, [src.ptr + b * 4];
+      vaddps acc0, acc0, [src.ptr + b * 4 + 128];
+      vmovups t0, [src.ptr + b * 4 + 16];
+      vaddps t0, t0, [src.ptr + b * 4 + 112];
+      vfmadd231ps acc0, t0, w8;
+      vmovups t1, [src.ptr + b * 4 + 32];
+      vaddps t1, t1, [src.ptr + b * 4 + 96];
+      vfmadd231ps acc0, t1, w28;
+      vmovups t0, [src.ptr + b * 4 + 48];
+      vaddps t0, t0, [src.ptr + b * 4 + 80];
+      vfmadd231ps acc0, t0, w56;
+      vfmadd231ps acc0, w70, [src.ptr + b * 4 + 64];
+      vmulps acc0, acc0, winv;
+      vmovups [dst.ptr + i * 4], acc0;
+      i += 8;
+      b += 8;
+    }
+  }
+
+  // 1x XMM tail: 1 RGBA pixel (4 floats).
+  if f_hi >= 4 && src.len >= 36 {
+    lease lim_i4: u64 = f_hi - 4;
+    lease lim_b36: u64 = src.len - 36;
+    while i <= lim_i4 && b <= lim_b36 {
+      vmovups xmm (acc0), [src.ptr + b * 4];
+      vaddps xmm (acc0), xmm (acc0), [src.ptr + b * 4 + 128];
+      vmovups xmm (t0), [src.ptr + b * 4 + 16];
+      vaddps xmm (t0), xmm (t0), [src.ptr + b * 4 + 112];
+      vfmadd231ps xmm (acc0), xmm (t0), xmm (w8);
+      vmovups xmm (t1), [src.ptr + b * 4 + 32];
+      vaddps xmm (t1), xmm (t1), [src.ptr + b * 4 + 96];
+      vfmadd231ps xmm (acc0), xmm (t1), xmm (w28);
+      vmovups xmm (t0), [src.ptr + b * 4 + 48];
+      vaddps xmm (t0), xmm (t0), [src.ptr + b * 4 + 80];
+      vfmadd231ps xmm (acc0), xmm (t0), xmm (w56);
+      vfmadd231ps xmm (acc0), xmm (w70), [src.ptr + b * 4 + 64];
+      vmulps xmm (acc0), xmm (acc0), xmm (winv);
+      vmovups [dst.ptr + i * 4], xmm (acc0);
+      i += 4;
+      b += 4;
+    }
+  }
+
+  vzeroupper;
+  return;
+}
+
+// 2. Vertical 9-tap symmetric binomial B8 filter over interior row y (rows y-4..y+4).
+export proc mw_bloom_psf_v_b8_row_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  row_floats: u64,
+  y: u64,
+) {
+  lease n: u64 = row_floats;
+  lease slen: u64 = src.len;
+  lease dlen: u64 = dst.len;
+  if y < 4 || n == 0 || n > dlen || y > 65536 || n > 65536 {
+    return;
+  }
+
+  lease r0: u64 = (y - 4) * n;
+  lease r1: u64 = r0 + n;
+  lease r2: u64 = r1 + n;
+  lease r3: u64 = r2 + n;
+  lease r4: u64 = r3 + n;
+  lease r5: u64 = r4 + n;
+  lease r6: u64 = r5 + n;
+  lease r7: u64 = r6 + n;
+  lease r8: u64 = r7 + n;
+  if r0 > slen || r1 > slen || r2 > slen || r3 > slen || r4 > slen || r5 > slen || r6 > slen || r7 > slen || r8 > slen {
+    return;
+  }
+
+  lease pw = &bloom_avx2_weights;
+  lease w8: v256;
+  lease w28: v256;
+  lease w56: v256;
+  lease w70: v256;
+  lease winv: v256;
+  vbroadcastss w8, [pw + 8];
+  vbroadcastss w28, [pw + 24];
+  vbroadcastss w56, [pw + 40];
+  vbroadcastss w70, [pw + 44];
+  vbroadcastss winv, [pw + 56];
+
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease t3: v256;
+
+  lease i: u64 = 0;
+
+  if n >= 32 && slen >= 32 {
+    lease lim_i32: u64 = n - 32;
+    lease lim_s32: u64 = slen - 32;
+    while i <= lim_i32 && r0 <= lim_s32 && r1 <= lim_s32 && r2 <= lim_s32 && r3 <= lim_s32 && r4 <= lim_s32 && r5 <= lim_s32 && r6 <= lim_s32 && r7 <= lim_s32 && r8 <= lim_s32 {
+      vmovups acc0, [src.ptr + r0 * 4];
+      vmovups acc1, [src.ptr + r0 * 4 + 32];
+      vmovups acc2, [src.ptr + r0 * 4 + 64];
+      vmovups acc3, [src.ptr + r0 * 4 + 96];
+      vaddps acc0, acc0, [src.ptr + r8 * 4];
+      vaddps acc1, acc1, [src.ptr + r8 * 4 + 32];
+      vaddps acc2, acc2, [src.ptr + r8 * 4 + 64];
+      vaddps acc3, acc3, [src.ptr + r8 * 4 + 96];
+
+      vmovups t0, [src.ptr + r1 * 4];
+      vmovups t1, [src.ptr + r1 * 4 + 32];
+      vmovups t2, [src.ptr + r1 * 4 + 64];
+      vmovups t3, [src.ptr + r1 * 4 + 96];
+      vaddps t0, t0, [src.ptr + r7 * 4];
+      vaddps t1, t1, [src.ptr + r7 * 4 + 32];
+      vaddps t2, t2, [src.ptr + r7 * 4 + 64];
+      vaddps t3, t3, [src.ptr + r7 * 4 + 96];
+      vfmadd231ps acc0, t0, w8;
+      vfmadd231ps acc1, t1, w8;
+      vfmadd231ps acc2, t2, w8;
+      vfmadd231ps acc3, t3, w8;
+
+      vmovups t0, [src.ptr + r2 * 4];
+      vmovups t1, [src.ptr + r2 * 4 + 32];
+      vmovups t2, [src.ptr + r2 * 4 + 64];
+      vmovups t3, [src.ptr + r2 * 4 + 96];
+      vaddps t0, t0, [src.ptr + r6 * 4];
+      vaddps t1, t1, [src.ptr + r6 * 4 + 32];
+      vaddps t2, t2, [src.ptr + r6 * 4 + 64];
+      vaddps t3, t3, [src.ptr + r6 * 4 + 96];
+      vfmadd231ps acc0, t0, w28;
+      vfmadd231ps acc1, t1, w28;
+      vfmadd231ps acc2, t2, w28;
+      vfmadd231ps acc3, t3, w28;
+
+      vmovups t0, [src.ptr + r3 * 4];
+      vmovups t1, [src.ptr + r3 * 4 + 32];
+      vmovups t2, [src.ptr + r3 * 4 + 64];
+      vmovups t3, [src.ptr + r3 * 4 + 96];
+      vaddps t0, t0, [src.ptr + r5 * 4];
+      vaddps t1, t1, [src.ptr + r5 * 4 + 32];
+      vaddps t2, t2, [src.ptr + r5 * 4 + 64];
+      vaddps t3, t3, [src.ptr + r5 * 4 + 96];
+      vfmadd231ps acc0, t0, w56;
+      vfmadd231ps acc1, t1, w56;
+      vfmadd231ps acc2, t2, w56;
+      vfmadd231ps acc3, t3, w56;
+
+      vfmadd231ps acc0, w70, [src.ptr + r4 * 4];
+      vfmadd231ps acc1, w70, [src.ptr + r4 * 4 + 32];
+      vfmadd231ps acc2, w70, [src.ptr + r4 * 4 + 64];
+      vfmadd231ps acc3, w70, [src.ptr + r4 * 4 + 96];
+
+      vmulps acc0, acc0, winv;
+      vmulps acc1, acc1, winv;
+      vmulps acc2, acc2, winv;
+      vmulps acc3, acc3, winv;
+      vmovups [dst.ptr + i * 4], acc0;
+      vmovups [dst.ptr + i * 4 + 32], acc1;
+      vmovups [dst.ptr + i * 4 + 64], acc2;
+      vmovups [dst.ptr + i * 4 + 96], acc3;
+
+      i += 32;
+      r0 += 32;
+      r1 += 32;
+      r2 += 32;
+      r3 += 32;
+      r4 += 32;
+      r5 += 32;
+      r6 += 32;
+      r7 += 32;
+      r8 += 32;
+    }
+  }
+
+  if n >= 8 && slen >= 8 {
+    lease lim_i8: u64 = n - 8;
+    lease lim_s8: u64 = slen - 8;
+    while i <= lim_i8 && r0 <= lim_s8 && r1 <= lim_s8 && r2 <= lim_s8 && r3 <= lim_s8 && r4 <= lim_s8 && r5 <= lim_s8 && r6 <= lim_s8 && r7 <= lim_s8 && r8 <= lim_s8 {
+      vmovups acc0, [src.ptr + r0 * 4];
+      vaddps acc0, acc0, [src.ptr + r8 * 4];
+      vmovups t0, [src.ptr + r1 * 4];
+      vaddps t0, t0, [src.ptr + r7 * 4];
+      vfmadd231ps acc0, t0, w8;
+      vmovups t1, [src.ptr + r2 * 4];
+      vaddps t1, t1, [src.ptr + r6 * 4];
+      vfmadd231ps acc0, t1, w28;
+      vmovups t0, [src.ptr + r3 * 4];
+      vaddps t0, t0, [src.ptr + r5 * 4];
+      vfmadd231ps acc0, t0, w56;
+      vfmadd231ps acc0, w70, [src.ptr + r4 * 4];
+      vmulps acc0, acc0, winv;
+      vmovups [dst.ptr + i * 4], acc0;
+      i += 8;
+      r0 += 8;
+      r1 += 8;
+      r2 += 8;
+      r3 += 8;
+      r4 += 8;
+      r5 += 8;
+      r6 += 8;
+      r7 += 8;
+      r8 += 8;
+    }
+  }
+
+  if n >= 4 && slen >= 4 {
+    lease lim_i4: u64 = n - 4;
+    lease lim_s4: u64 = slen - 4;
+    while i <= lim_i4 && r0 <= lim_s4 && r1 <= lim_s4 && r2 <= lim_s4 && r3 <= lim_s4 && r4 <= lim_s4 && r5 <= lim_s4 && r6 <= lim_s4 && r7 <= lim_s4 && r8 <= lim_s4 {
+      vmovups xmm (acc0), [src.ptr + r0 * 4];
+      vaddps xmm (acc0), xmm (acc0), [src.ptr + r8 * 4];
+      vmovups xmm (t0), [src.ptr + r1 * 4];
+      vaddps xmm (t0), xmm (t0), [src.ptr + r7 * 4];
+      vfmadd231ps xmm (acc0), xmm (t0), xmm (w8);
+      vmovups xmm (t1), [src.ptr + r2 * 4];
+      vaddps xmm (t1), xmm (t1), [src.ptr + r6 * 4];
+      vfmadd231ps xmm (acc0), xmm (t1), xmm (w28);
+      vmovups xmm (t0), [src.ptr + r3 * 4];
+      vaddps xmm (t0), xmm (t0), [src.ptr + r5 * 4];
+      vfmadd231ps xmm (acc0), xmm (t0), xmm (w56);
+      vfmadd231ps xmm (acc0), xmm (w70), [src.ptr + r4 * 4];
+      vmulps xmm (acc0), xmm (acc0), xmm (winv);
+      vmovups [dst.ptr + i * 4], xmm (acc0);
+      i += 4;
+      r0 += 4;
+      r1 += 4;
+      r2 += 4;
+      r3 += 4;
+      r4 += 4;
+      r5 += 4;
+      r6 += 4;
+      r7 += 4;
+      r8 += 4;
+    }
+  }
+
+  vzeroupper;
+
+  while i < n && r0 < slen && r1 < slen && r2 < slen && r3 < slen && r4 < slen && r5 < slen && r6 < slen && r7 < slen && r8 < slen {
+    lease v: f32 = src[r0] + src[r8];
+    v = v + (src[r1] + src[r7]) * 8.0;
+    v = v + (src[r2] + src[r6]) * 28.0;
+    v = v + (src[r3] + src[r5]) * 56.0;
+    v = v + src[r4] * 70.0;
+    dst[i] = v * 0.00390625;
+    i += 1;
+    r0 += 1;
+    r1 += 1;
+    r2 += 1;
+    r3 += 1;
+    r4 += 1;
+    r5 += 1;
+    r6 += 1;
+    r7 += 1;
+    r8 += 1;
+  }
+  return;
+}
+
+// 3. Vertical 10-tap symmetric binomial B9 downsample filter:
+//    weights = [1, 9, 36, 84, 126, 126, 84, 36, 9, 1] * (1 / 512)
+export proc mw_bloom_psf_reduce_v_b9_row_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  row_floats: u64,
+  y_out: u64,
+) {
+  lease n: u64 = row_floats;
+  lease slen: u64 = src.len;
+  lease dlen: u64 = dst.len;
+  if y_out < 2 || n == 0 || n > dlen || y_out > 32768 || n > 65536 {
+    return;
+  }
+
+  lease r0: u64 = (y_out * 2 - 4) * n;
+  lease r1: u64 = r0 + n;
+  lease r2: u64 = r1 + n;
+  lease r3: u64 = r2 + n;
+  lease r4: u64 = r3 + n;
+  lease r5: u64 = r4 + n;
+  lease r6: u64 = r5 + n;
+  lease r7: u64 = r6 + n;
+  lease r8: u64 = r7 + n;
+  lease r9: u64 = r8 + n;
+  if r0 > slen || r1 > slen || r2 > slen || r3 > slen || r4 > slen || r5 > slen || r6 > slen || r7 > slen || r8 > slen || r9 > slen {
+    return;
+  }
+
+  lease pw = &bloom_avx2_weights;
+  lease w9: v256;
+  lease w36: v256;
+  lease w84: v256;
+  lease w126: v256;
+  lease winv: v256;
+  vbroadcastss w9, [pw + 12];
+  vbroadcastss w36, [pw + 32];
+  vbroadcastss w84, [pw + 48];
+  vbroadcastss w126, [pw + 52];
+  vbroadcastss winv, [pw + 60];
+
+  lease acc0: v256;
+  lease acc1: v256;
+  lease acc2: v256;
+  lease acc3: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease t2: v256;
+  lease t3: v256;
+
+  lease i: u64 = 0;
+
+  if n >= 32 && slen >= 32 {
+    lease lim_i32: u64 = n - 32;
+    lease lim_s32: u64 = slen - 32;
+    while i <= lim_i32 && r0 <= lim_s32 && r1 <= lim_s32 && r2 <= lim_s32 && r3 <= lim_s32 && r4 <= lim_s32 && r5 <= lim_s32 && r6 <= lim_s32 && r7 <= lim_s32 && r8 <= lim_s32 && r9 <= lim_s32 {
+      vmovups acc0, [src.ptr + r0 * 4];
+      vmovups acc1, [src.ptr + r0 * 4 + 32];
+      vmovups acc2, [src.ptr + r0 * 4 + 64];
+      vmovups acc3, [src.ptr + r0 * 4 + 96];
+      vaddps acc0, acc0, [src.ptr + r9 * 4];
+      vaddps acc1, acc1, [src.ptr + r9 * 4 + 32];
+      vaddps acc2, acc2, [src.ptr + r9 * 4 + 64];
+      vaddps acc3, acc3, [src.ptr + r9 * 4 + 96];
+
+      vmovups t0, [src.ptr + r1 * 4];
+      vmovups t1, [src.ptr + r1 * 4 + 32];
+      vmovups t2, [src.ptr + r1 * 4 + 64];
+      vmovups t3, [src.ptr + r1 * 4 + 96];
+      vaddps t0, t0, [src.ptr + r8 * 4];
+      vaddps t1, t1, [src.ptr + r8 * 4 + 32];
+      vaddps t2, t2, [src.ptr + r8 * 4 + 64];
+      vaddps t3, t3, [src.ptr + r8 * 4 + 96];
+      vfmadd231ps acc0, t0, w9;
+      vfmadd231ps acc1, t1, w9;
+      vfmadd231ps acc2, t2, w9;
+      vfmadd231ps acc3, t3, w9;
+
+      vmovups t0, [src.ptr + r2 * 4];
+      vmovups t1, [src.ptr + r2 * 4 + 32];
+      vmovups t2, [src.ptr + r2 * 4 + 64];
+      vmovups t3, [src.ptr + r2 * 4 + 96];
+      vaddps t0, t0, [src.ptr + r7 * 4];
+      vaddps t1, t1, [src.ptr + r7 * 4 + 32];
+      vaddps t2, t2, [src.ptr + r7 * 4 + 64];
+      vaddps t3, t3, [src.ptr + r7 * 4 + 96];
+      vfmadd231ps acc0, t0, w36;
+      vfmadd231ps acc1, t1, w36;
+      vfmadd231ps acc2, t2, w36;
+      vfmadd231ps acc3, t3, w36;
+
+      vmovups t0, [src.ptr + r3 * 4];
+      vmovups t1, [src.ptr + r3 * 4 + 32];
+      vmovups t2, [src.ptr + r3 * 4 + 64];
+      vmovups t3, [src.ptr + r3 * 4 + 96];
+      vaddps t0, t0, [src.ptr + r6 * 4];
+      vaddps t1, t1, [src.ptr + r6 * 4 + 32];
+      vaddps t2, t2, [src.ptr + r6 * 4 + 64];
+      vaddps t3, t3, [src.ptr + r6 * 4 + 96];
+      vfmadd231ps acc0, t0, w84;
+      vfmadd231ps acc1, t1, w84;
+      vfmadd231ps acc2, t2, w84;
+      vfmadd231ps acc3, t3, w84;
+
+      vmovups t0, [src.ptr + r4 * 4];
+      vmovups t1, [src.ptr + r4 * 4 + 32];
+      vmovups t2, [src.ptr + r4 * 4 + 64];
+      vmovups t3, [src.ptr + r4 * 4 + 96];
+      vaddps t0, t0, [src.ptr + r5 * 4];
+      vaddps t1, t1, [src.ptr + r5 * 4 + 32];
+      vaddps t2, t2, [src.ptr + r5 * 4 + 64];
+      vaddps t3, t3, [src.ptr + r5 * 4 + 96];
+      vfmadd231ps acc0, t0, w126;
+      vfmadd231ps acc1, t1, w126;
+      vfmadd231ps acc2, t2, w126;
+      vfmadd231ps acc3, t3, w126;
+
+      vmulps acc0, acc0, winv;
+      vmulps acc1, acc1, winv;
+      vmulps acc2, acc2, winv;
+      vmulps acc3, acc3, winv;
+      vmovups [dst.ptr + i * 4], acc0;
+      vmovups [dst.ptr + i * 4 + 32], acc1;
+      vmovups [dst.ptr + i * 4 + 64], acc2;
+      vmovups [dst.ptr + i * 4 + 96], acc3;
+
+      i += 32;
+      r0 += 32;
+      r1 += 32;
+      r2 += 32;
+      r3 += 32;
+      r4 += 32;
+      r5 += 32;
+      r6 += 32;
+      r7 += 32;
+      r8 += 32;
+      r9 += 32;
+    }
+  }
+
+  if n >= 8 && slen >= 8 {
+    lease lim_i8: u64 = n - 8;
+    lease lim_s8: u64 = slen - 8;
+    while i <= lim_i8 && r0 <= lim_s8 && r1 <= lim_s8 && r2 <= lim_s8 && r3 <= lim_s8 && r4 <= lim_s8 && r5 <= lim_s8 && r6 <= lim_s8 && r7 <= lim_s8 && r8 <= lim_s8 && r9 <= lim_s8 {
+      vmovups acc0, [src.ptr + r0 * 4];
+      vaddps acc0, acc0, [src.ptr + r9 * 4];
+      vmovups t0, [src.ptr + r1 * 4];
+      vaddps t0, t0, [src.ptr + r8 * 4];
+      vfmadd231ps acc0, t0, w9;
+      vmovups t1, [src.ptr + r2 * 4];
+      vaddps t1, t1, [src.ptr + r7 * 4];
+      vfmadd231ps acc0, t1, w36;
+      vmovups t0, [src.ptr + r3 * 4];
+      vaddps t0, t0, [src.ptr + r6 * 4];
+      vfmadd231ps acc0, t0, w84;
+      vmovups t1, [src.ptr + r4 * 4];
+      vaddps t1, t1, [src.ptr + r5 * 4];
+      vfmadd231ps acc0, t1, w126;
+      vmulps acc0, acc0, winv;
+      vmovups [dst.ptr + i * 4], acc0;
+      i += 8;
+      r0 += 8;
+      r1 += 8;
+      r2 += 8;
+      r3 += 8;
+      r4 += 8;
+      r5 += 8;
+      r6 += 8;
+      r7 += 8;
+      r8 += 8;
+      r9 += 8;
+    }
+  }
+
+  if n >= 4 && slen >= 4 {
+    lease lim_i4: u64 = n - 4;
+    lease lim_s4: u64 = slen - 4;
+    while i <= lim_i4 && r0 <= lim_s4 && r1 <= lim_s4 && r2 <= lim_s4 && r3 <= lim_s4 && r4 <= lim_s4 && r5 <= lim_s4 && r6 <= lim_s4 && r7 <= lim_s4 && r8 <= lim_s4 && r9 <= lim_s4 {
+      vmovups xmm (acc0), [src.ptr + r0 * 4];
+      vaddps xmm (acc0), xmm (acc0), [src.ptr + r9 * 4];
+      vmovups xmm (t0), [src.ptr + r1 * 4];
+      vaddps xmm (t0), xmm (t0), [src.ptr + r8 * 4];
+      vfmadd231ps xmm (acc0), xmm (t0), xmm (w9);
+      vmovups xmm (t1), [src.ptr + r2 * 4];
+      vaddps xmm (t1), xmm (t1), [src.ptr + r7 * 4];
+      vfmadd231ps xmm (acc0), xmm (t1), xmm (w36);
+      vmovups xmm (t0), [src.ptr + r3 * 4];
+      vaddps xmm (t0), xmm (t0), [src.ptr + r6 * 4];
+      vfmadd231ps xmm (acc0), xmm (t0), xmm (w84);
+      vmovups xmm (t1), [src.ptr + r4 * 4];
+      vaddps xmm (t1), xmm (t1), [src.ptr + r5 * 4];
+      vfmadd231ps xmm (acc0), xmm (t1), xmm (w126);
+      vmulps xmm (acc0), xmm (acc0), xmm (winv);
+      vmovups [dst.ptr + i * 4], xmm (acc0);
+      i += 4;
+      r0 += 4;
+      r1 += 4;
+      r2 += 4;
+      r3 += 4;
+      r4 += 4;
+      r5 += 4;
+      r6 += 4;
+      r7 += 4;
+      r8 += 4;
+      r9 += 4;
+    }
+  }
+
+  vzeroupper;
+
+  while i < n && r0 < slen && r1 < slen && r2 < slen && r3 < slen && r4 < slen && r5 < slen && r6 < slen && r7 < slen && r8 < slen && r9 < slen {
+    lease v: f32 = src[r0] + src[r9];
+    v = v + (src[r1] + src[r8]) * 9.0;
+    v = v + (src[r2] + src[r7]) * 36.0;
+    v = v + (src[r3] + src[r6]) * 84.0;
+    v = v + (src[r4] + src[r5]) * 126.0;
+    dst[i] = v * 0.001953125;
+    i += 1;
+    r0 += 1;
+    r1 += 1;
+    r2 += 1;
+    r3 += 1;
+    r4 += 1;
+    r5 += 1;
+    r6 += 1;
+    r7 += 1;
+    r8 += 1;
+    r9 += 1;
+  }
+  return;
+}
+
+// 4. Dual-Kawase RGBA lerp blend: dst[i] += (src[i] - dst[i]) * k, k = (k_rgb, k_rgb, k_rgb, k_a).
+export proc mw_bloom_blend_lerp_rgba_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  k_rgb: f32,
+  k_a: f32,
+) {
+  if dst.len > src.len {
+    return;
+  }
+
+  lease vk: v256;
+  lease va: v256;
+  vbroadcastss vk, k_rgb;
+  vbroadcastss va, k_a;
+  lease pm = &bloom_avx2_rgb_mask;
+  vpand vk, vk, [pm];
+  pm = &bloom_avx2_alpha_mask;
+  vpand va, va, [pm];
+  vpor vk, vk, va;
+
+  lease d0: v256;
+  lease d1: v256;
+  lease d2: v256;
+  lease d3: v256;
+  lease s0: v256;
+  lease s1: v256;
+  lease s2: v256;
+  lease s3: v256;
+
+  lease i: u64 = 0;
+
+  if dst.len >= 32 {
+    lease lim32: u64 = dst.len - 32;
+    while i <= lim32 {
+      vmovups d0, [dst.ptr + i * 4];
+      vmovups d1, [dst.ptr + i * 4 + 32];
+      vmovups d2, [dst.ptr + i * 4 + 64];
+      vmovups d3, [dst.ptr + i * 4 + 96];
+      vmovups s0, [src.ptr + i * 4];
+      vmovups s1, [src.ptr + i * 4 + 32];
+      vmovups s2, [src.ptr + i * 4 + 64];
+      vmovups s3, [src.ptr + i * 4 + 96];
+      vsubps s0, s0, d0;
+      vsubps s1, s1, d1;
+      vsubps s2, s2, d2;
+      vsubps s3, s3, d3;
+      vfmadd231ps d0, s0, vk;
+      vfmadd231ps d1, s1, vk;
+      vfmadd231ps d2, s2, vk;
+      vfmadd231ps d3, s3, vk;
+      vmovups [dst.ptr + i * 4], d0;
+      vmovups [dst.ptr + i * 4 + 32], d1;
+      vmovups [dst.ptr + i * 4 + 64], d2;
+      vmovups [dst.ptr + i * 4 + 96], d3;
+      i += 32;
+    }
+  }
+
+  if dst.len >= 8 {
+    lease lim8: u64 = dst.len - 8;
+    while i <= lim8 {
+      vmovups d0, [dst.ptr + i * 4];
+      vmovups s0, [src.ptr + i * 4];
+      vsubps s0, s0, d0;
+      vfmadd231ps d0, s0, vk;
+      vmovups [dst.ptr + i * 4], d0;
+      i += 8;
+    }
+  }
+
+  if dst.len >= 4 {
+    lease lim4: u64 = dst.len - 4;
+    if i <= lim4 {
+      vmovups xmm (d0), [dst.ptr + i * 4];
+      vmovups xmm (s0), [src.ptr + i * 4];
+      vsubps xmm (s0), xmm (s0), xmm (d0);
+      vfmadd231ps xmm (d0), xmm (s0), xmm (vk);
+      vmovups [dst.ptr + i * 4], xmm (d0);
+      i += 4;
+    }
+  }
+
+  vzeroupper;
+
+  while i < dst.len {
+    lease k: f32 = k_rgb;
+    if (i & 3) == 3 {
+      k = k_a;
+    }
+    lease cur: f32 = dst[i];
+    dst[i] = cur + (src[i] - cur) * k;
+    i += 1;
+  }
+  return;
+}
+
+// 5. Dual-Kawase interior 13-tap 2x upscale + RGBA lerp blend (2 coarse px -> 4 output px YMM + XMM tail).
+export proc mw_bloom_expand_tap13_row_f32_avx2(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  row_floats: u64,
+  y_out: u64,
+  k_rgb: f32,
+  k_a: f32,
+) {
+  lease n: u64 = row_floats;
+  lease slen: u64 = src.len;
+  lease dlen: u64 = dst.len;
+  if y_out < 4 || n < 20 || n > 65536 || (n & 3) != 0 || dlen < 32 {
+    return;
+  }
+  lease vy: u64 = y_out >> 1;
+  if vy < 2 || vy > 32768 {
+    return;
+  }
+
+  lease b0: u64 = (vy - 2) * n;
+  lease b1: u64 = (vy - 1) * n;
+  lease b2: u64 = vy * n;
+  lease b3: u64 = (vy + 1) * n;
+  if (y_out & 1) != 0 {
+    b0 = (vy + 2) * n;
+    b1 = (vy + 1) * n;
+    b2 = vy * n;
+    b3 = (vy - 1) * n;
+  }
+  if b0 > slen || b1 > slen || b2 > slen || b3 > slen {
+    return;
+  }
+
+  lease vk: v256;
+  lease vt: v256;
+  vbroadcastss vk, k_rgb;
+  vbroadcastss vt, k_a;
+  lease pm = &bloom_avx2_rgb_mask;
+  vpand vk, vk, [pm];
+  pm = &bloom_avx2_alpha_mask;
+  vpand vt, vt, [pm];
+  vpor vk, vk, vt;
+
+  lease pw = &bloom_avx2_weights;
+
+  lease vc: v256;
+  lease v0: v256;
+  lease v1: v256;
+  lease r1_m1: v256;
+  lease r2_m1: v256;
+  lease r3_m1: v256;
+  lease r1_p1: v256;
+  lease r2_p1: v256;
+  lease r3_p1: v256;
+
+  lease base: u64 = 0;
+  lease d_off: u64 = 16;
+
+  // AVX2 main loop: 2 coarse pixels (8 floats = 1 ymm) -> 4 output RGBA pixels (16 floats).
+  if n >= 24 && slen >= 24 && dlen >= 16 {
+    lease lim_n24: u64 = n - 24;
+    lease lim_s24: u64 = slen - 24;
+    lease lim_d16: u64 = dlen - 16;
+    while base <= lim_n24 && b0 <= lim_s24 && b1 <= lim_s24 && b2 <= lim_s24 && b3 <= lim_s24 && d_off <= lim_d16 {
+      vbroadcastss vt, [pw + 4];
+      vmulps vc, vt, [src.ptr + b0 * 4 + 32];
+      vbroadcastss vt, [pw + 28];
+      vfmadd231ps vc, vt, [src.ptr + b1 * 4 + 32];
+      vbroadcastss vt, [pw + 36];
+      vfmadd231ps vc, vt, [src.ptr + b2 * 4 + 32];
+      vbroadcastss vt, [pw + 16];
+      vfmadd231ps vc, vt, [src.ptr + b3 * 4 + 32];
+
+      vmovups r1_m1, [src.ptr + b1 * 4 + 16];
+      vmovups r2_m1, [src.ptr + b2 * 4 + 16];
+      vmovups r3_m1, [src.ptr + b3 * 4 + 16];
+      vmovups r1_p1, [src.ptr + b1 * 4 + 48];
+      vmovups r2_p1, [src.ptr + b2 * 4 + 48];
+      vmovups r3_p1, [src.ptr + b3 * 4 + 48];
+
+      vmovups v0, [src.ptr + b0 * 4 + 16];
+      vaddps v0, v0, [src.ptr + b1 * 4];
+      vbroadcastss vt, [pw + 4];
+      vfmadd231ps v0, vt, [src.ptr + b2 * 4];
+      vbroadcastss vt, [pw + 20];
+      vfmadd231ps v0, vt, r1_m1;
+      vbroadcastss vt, [pw + 28];
+      vfmadd231ps v0, vt, r2_m1;
+      vaddps v1, r3_m1, r1_p1;
+      vbroadcastss vt, [pw + 12];
+      vfmadd231ps v0, vt, v1;
+      vbroadcastss vt, [pw + 16];
+      vfmadd231ps v0, vt, r2_p1;
+      vbroadcastss vt, [pw];
+      vfmadd231ps v0, vt, r3_p1;
+      vaddps v0, v0, vc;
+      vbroadcastss vt, [pw + 64];
+      vmulps v0, v0, vt;
+
+      vmovups v1, [src.ptr + b0 * 4 + 48];
+      vaddps v1, v1, [src.ptr + b1 * 4 + 64];
+      vbroadcastss vt, [pw + 4];
+      vfmadd231ps v1, vt, [src.ptr + b2 * 4 + 64];
+      vbroadcastss vt, [pw + 20];
+      vfmadd231ps v1, vt, r1_p1;
+      vbroadcastss vt, [pw + 28];
+      vfmadd231ps v1, vt, r2_p1;
+      vaddps vc, vc, v1;
+      vaddps v1, r3_p1, r1_m1;
+      vbroadcastss vt, [pw + 12];
+      vfmadd231ps vc, vt, v1;
+      vbroadcastss vt, [pw + 16];
+      vfmadd231ps vc, vt, r2_m1;
+      vbroadcastss vt, [pw];
+      vfmadd231ps vc, vt, r3_m1;
+      vbroadcastss vt, [pw + 64];
+      vmulps v1, vc, vt;
+
+      vmovups xmm (r2_p1), [dst.ptr + d_off * 4];
+      vsubps xmm (r3_m1), xmm (v0), xmm (r2_p1);
+      vfmadd231ps xmm (r2_p1), xmm (r3_m1), xmm (vk);
+      vmovups [dst.ptr + d_off * 4], xmm (r2_p1);
+
+      vmovups xmm (r2_p1), [dst.ptr + d_off * 4 + 16];
+      vsubps xmm (r1_p1), xmm (v1), xmm (r2_p1);
+      vfmadd231ps xmm (r2_p1), xmm (r1_p1), xmm (vk);
+      vmovups [dst.ptr + d_off * 4 + 16], xmm (r2_p1);
+
+      vextracti128 xmm (r3_m1), v0, 1;
+      vextracti128 xmm (r1_p1), v1, 1;
+
+      vmovups xmm (r2_p1), [dst.ptr + d_off * 4 + 32];
+      vsubps xmm (r3_m1), xmm (r3_m1), xmm (r2_p1);
+      vfmadd231ps xmm (r2_p1), xmm (r3_m1), xmm (vk);
+      vmovups [dst.ptr + d_off * 4 + 32], xmm (r2_p1);
+
+      vmovups xmm (r2_p1), [dst.ptr + d_off * 4 + 48];
+      vsubps xmm (r1_p1), xmm (r1_p1), xmm (r2_p1);
+      vfmadd231ps xmm (r2_p1), xmm (r1_p1), xmm (vk);
+      vmovups [dst.ptr + d_off * 4 + 48], xmm (r2_p1);
+
+      base += 8;
+      b0 += 8;
+      b1 += 8;
+      b2 += 8;
+      b3 += 8;
+      d_off += 16;
+    }
+  }
+
+  // 128-bit XMM tail: 1 coarse RGBA pixel -> 2 output RGBA pixels.
+  if slen >= 20 && dlen >= 8 {
+    lease lim_n20: u64 = n - 20;
+    lease lim_s20: u64 = slen - 20;
+    lease lim_d8: u64 = dlen - 8;
+    while base <= lim_n20 && b0 <= lim_s20 && b1 <= lim_s20 && b2 <= lim_s20 && b3 <= lim_s20 && d_off <= lim_d8 {
+      vbroadcastss xmm (vt), [pw + 4];
+      vmulps xmm (vc), xmm (vt), [src.ptr + b0 * 4 + 32];
+      vbroadcastss xmm (vt), [pw + 28];
+      vfmadd231ps xmm (vc), xmm (vt), [src.ptr + b1 * 4 + 32];
+      vbroadcastss xmm (vt), [pw + 36];
+      vfmadd231ps xmm (vc), xmm (vt), [src.ptr + b2 * 4 + 32];
+      vbroadcastss xmm (vt), [pw + 16];
+      vfmadd231ps xmm (vc), xmm (vt), [src.ptr + b3 * 4 + 32];
+
+      vmovups xmm (r1_m1), [src.ptr + b1 * 4 + 16];
+      vmovups xmm (r2_m1), [src.ptr + b2 * 4 + 16];
+      vmovups xmm (r3_m1), [src.ptr + b3 * 4 + 16];
+      vmovups xmm (r1_p1), [src.ptr + b1 * 4 + 48];
+      vmovups xmm (r2_p1), [src.ptr + b2 * 4 + 48];
+      vmovups xmm (r3_p1), [src.ptr + b3 * 4 + 48];
+
+      vmovups xmm (v0), [src.ptr + b0 * 4 + 16];
+      vaddps xmm (v0), xmm (v0), [src.ptr + b1 * 4];
+      vbroadcastss xmm (vt), [pw + 4];
+      vfmadd231ps xmm (v0), xmm (vt), [src.ptr + b2 * 4];
+      vbroadcastss xmm (vt), [pw + 20];
+      vfmadd231ps xmm (v0), xmm (vt), xmm (r1_m1);
+      vbroadcastss xmm (vt), [pw + 28];
+      vfmadd231ps xmm (v0), xmm (vt), xmm (r2_m1);
+      vaddps xmm (v1), xmm (r3_m1), xmm (r1_p1);
+      vbroadcastss xmm (vt), [pw + 12];
+      vfmadd231ps xmm (v0), xmm (vt), xmm (v1);
+      vbroadcastss xmm (vt), [pw + 16];
+      vfmadd231ps xmm (v0), xmm (vt), xmm (r2_p1);
+      vbroadcastss xmm (vt), [pw];
+      vfmadd231ps xmm (v0), xmm (vt), xmm (r3_p1);
+      vaddps xmm (v0), xmm (v0), xmm (vc);
+      vbroadcastss xmm (vt), [pw + 64];
+      vmulps xmm (v0), xmm (v0), xmm (vt);
+
+      vmovups xmm (v1), [src.ptr + b0 * 4 + 48];
+      vaddps xmm (v1), xmm (v1), [src.ptr + b1 * 4 + 64];
+      vbroadcastss xmm (vt), [pw + 4];
+      vfmadd231ps xmm (v1), xmm (vt), [src.ptr + b2 * 4 + 64];
+      vbroadcastss xmm (vt), [pw + 20];
+      vfmadd231ps xmm (v1), xmm (vt), xmm (r1_p1);
+      vbroadcastss xmm (vt), [pw + 28];
+      vfmadd231ps xmm (v1), xmm (vt), xmm (r2_p1);
+      vaddps xmm (vc), xmm (vc), xmm (v1);
+      vaddps xmm (v1), xmm (r3_p1), xmm (r1_m1);
+      vbroadcastss xmm (vt), [pw + 12];
+      vfmadd231ps xmm (vc), xmm (vt), xmm (v1);
+      vbroadcastss xmm (vt), [pw + 16];
+      vfmadd231ps xmm (vc), xmm (vt), xmm (r2_m1);
+      vbroadcastss xmm (vt), [pw];
+      vfmadd231ps xmm (vc), xmm (vt), xmm (r3_m1);
+      vbroadcastss xmm (vt), [pw + 64];
+      vmulps xmm (v1), xmm (vc), xmm (vt);
+
+      vmovups xmm (r2_p1), [dst.ptr + d_off * 4];
+      vsubps xmm (r3_m1), xmm (v0), xmm (r2_p1);
+      vfmadd231ps xmm (r2_p1), xmm (r3_m1), xmm (vk);
+      vmovups [dst.ptr + d_off * 4], xmm (r2_p1);
+
+      vmovups xmm (r2_p1), [dst.ptr + d_off * 4 + 16];
+      vsubps xmm (r1_p1), xmm (v1), xmm (r2_p1);
+      vfmadd231ps xmm (r2_p1), xmm (r1_p1), xmm (vk);
+      vmovups [dst.ptr + d_off * 4 + 16], xmm (r2_p1);
+
+      base += 4;
+      b0 += 4;
+      b1 += 4;
+      b2 += 4;
+      b3 += 4;
+      d_off += 8;
+    }
+  }
+
+  vzeroupper;
+  return;
+}

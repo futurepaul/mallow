@@ -446,3 +446,118 @@ priv fn arm_elf(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
     img.headers.push_bytes(img.data.view_of())
     std.bytes.Bytes.into_vec(move img.headers)
 }
+
+/// ABI registers containing a slice base and element count. Several
+/// immutable views may alias. Writable views require physical separation.
+@derive(Copy)
+pub struct Arm64Slice {
+    pub base: u8
+    pub count: u8
+    pub stride: u8
+    pub writable: bool
+}
+
+@derive(Copy)
+pub struct Arm64Bound {
+    pub reg: u8
+    pub lo: u64
+    pub hi: u64
+    pub value: u64
+    pub mask: u64
+}
+
+priv fn arm_wire_name(mut out: std.bytes.Bytes, name: str) fails { ElfEmitError } {
+    require_encoding(!name.is_empty() && name.len() <= 65535 && !name.contains("\0"), "invalid A64 wire name")?
+    out.push_u16_le(name.len().to_u16())
+    out.push_str(name)
+}
+
+/// A6P1 is supplied independently by the caller. Never infer permissions
+/// or a larger stack allowance from the object being checked.
+priv fn emit_arm64_policy(format: Arm64Format, name: str, stack_bytes: u32,
+    slices: Vec<Arm64Slice>, bounds: Vec<Arm64Bound>) -> Vec<u8> fails { ElfEmitError } {
+    require_encoding(!(format is .Gas) && slices.len() <= 255 && bounds.len() <= 31, "invalid A64 policy")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("A6P1")
+    out.push_byte(if format is .Elf64 { 0 } else { 1 })
+    arm_wire_name(mut out, name)?
+    out.push_u32_le(stack_bytes)
+    out.push_byte(slices.len().to_u8())
+    for s in slices {
+        require_encoding(s.base < 31 && s.count < 31 && s.stride > 0, "invalid A64 slice")?
+        out.push_byte(s.base)
+        out.push_byte(s.count)
+        out.push_byte(s.stride)
+        out.push_byte(if s.writable { 1 } else { 0 })
+    }
+    out.push_byte(bounds.len().to_u8())
+    let seen: Set<u8> = Set.new()
+    for b in bounds {
+        require_encoding(b.reg < 31 && !seen.contains(b.reg) && b.lo <= b.hi && (b.value & b.mask) == 0,
+            "invalid A64 scalar bound")?
+        let _ = seen.insert(b.reg)
+        out.push_byte(b.reg)
+        out.push_u64_le(b.lo)
+        out.push_u64_le(b.hi)
+        out.push_u64_le(b.value)
+        out.push_u64_le(b.mask)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn arm_text_word(text: [u8], pc: u64) -> u32 {
+    let i = pc * 4
+    text[i].to_u32() | (text[i+1].to_u32() << 8) | (text[i+2].to_u32() << 16) | (text[i+3].to_u32() << 24)
+}
+
+/// A6C1 carries the exact text words, text symbols and loop widening
+/// hints. A back branch to CMP Xindex, Xcount starts a fresh index ID.
+/// The Lean checker rechecks the entry and both sides of every branch.
+priv fn arm_certificate(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
+    let count = obj.text.len() / 4
+    require_encoding(count > 0 && count <= 4096 && obj.text.len() % 4 == 0 && obj.symbols.len() <= 255 &&
+        obj.fixes.is_empty() && obj.ro.len() == 0 && obj.bss == 0, "A6C1 requires a text-only leaf object")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("A6C1")
+    out.push_u32_le(count.to_u32())
+    out.push_bytes(obj.text.view_of())
+    out.push_byte(obj.symbols.len().to_u8())
+    for sym in obj.symbols {
+        require_encoding(sym.section == 1 && sym.value + sym.size <= obj.text.len(), "invalid A64 text symbol")?
+        arm_wire_name(mut out, sym.name)?
+        out.push_byte(if sym.exported { 1 } else { 0 })
+        out.push_u32_le(sym.value.to_u32())
+        out.push_u32_le(sym.size.to_u32())
+    }
+    let cuts = std.bytes.Bytes.new()
+    let heads: Set<u64> = Set.new()
+    let num: u32 = 0
+    for pc in 0..count {
+        let branch = arm_text_word(obj.text.view_of(), pc)
+        if (branch & 0xfe000000) != 0x16000000 { continue }
+        let distance = 0x4000000u64 - (branch & 0x3ffffff).to_u64()
+        require_encoding(distance <= pc, "A64 back edge outside text")?
+        let head = pc - distance
+        if heads.contains(head) { continue }
+        let cmp = arm_text_word(obj.text.view_of(), head)
+        if (cmp & 0xffe0fc1f) != 0xeb00001f { continue }
+        let index = ((cmp >> 5) & 31).to_u8()
+        let limit = ((cmp >> 16) & 31).to_u8()
+        if index == 31 || limit == 31 { continue }
+        let _ = heads.insert(head)
+        num += 1
+        require_encoding(num <= 255, "too many A64 loop heads")?
+        cuts.push_u32_le(head.to_u32())
+        cuts.push_byte(index)
+        cuts.push_byte(if limit < 8 { 8 } else { 9 })
+        for reg in 0..8 { cuts.push_byte(reg.to_u8()) }
+        if limit >= 8 { cuts.push_byte(limit) }
+    }
+    out.push_byte(num.to_u8())
+    out.push_bytes(cuts.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn emit_arm64_certificate(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmitError } {
+    arm_certificate(arm_object(ir)?)?
+}

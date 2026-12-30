@@ -13,7 +13,7 @@ priv fn arm_fixture() -> ArmObject fails { ElfEmitError } {
     obj
 }
 
-test "A64 direct ELF64 and Mach-O symbols and relocation records" {
+test "arm64 direct ELF64 and Mach-O symbols and relocation records" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_reloc_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -31,7 +31,7 @@ test "A64 direct ELF64 and Mach-O symbols and relocation records" {
 }
 
 @timeout(ms: 120000)
-test "A64 direct Lean accepts Blood files and rejects every byte flip and truncation" {
+test "arm64 direct Lean accepts Blood files and rejects every byte flip and truncation" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_lean_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -46,7 +46,7 @@ test "A64 direct Lean accepts Blood files and rejects every byte flip and trunca
         cmd.args = ["-ec", """
             cd ../lean
             export LEAN_NUM_THREADS=2
-            lake build MallowCert.Arm64Object
+            lake build MallowCert.Arm64Audit MallowCert.Arm64Ffi
             lake env lean --run MallowCert/Arm64Audit.lean "$1"
             """, "check-arm64", dir.clone()]
         cmd.timeout_ns = 110_000_000_000
@@ -95,7 +95,7 @@ priv fn arm_kernels() -> str {
     """
 }
 
-test "A64 direct corpus Clang word parity and Mach-O disassembly" {
+test "arm64 direct corpus Clang word parity and Mach-O disassembly" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_compare_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -158,7 +158,7 @@ priv fn arm_matrix(lines: Vec<str>) -> ArmObject fails { ElfEmitError } {
     obj
 }
 
-test "A64 direct shifted ALU, memory, conditions, FP and NEON Clang word parity" {
+test "arm64 direct shifted ALU, memory, conditions, FP and NEON Clang word parity" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_words_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -172,7 +172,7 @@ test "A64 direct shifted ALU, memory, conditions, FP and NEON Clang word parity"
     }
 }
 
-test "A64 direct invalid encodings fail closed" {
+test "arm64 direct invalid encodings fail closed" {
     for line in ["b .Lmissing", "movk w5, #1, lsl #32", "brk #65536", "movz x31, #0",
         "ldp x0, x0, [sp], #16", "ret!", "ldrb w0, [x1, ##1]", "ldr x0, [x1, #32768]", "ldur w1, [x2, #-257]", "add x1, x2, w3",
         "ldr q0, [sp, x2, lsl #3]", "cset x9, bad", "add v32.4s, v0.4s, v1.4s", ".error unsupported"] {
@@ -200,7 +200,7 @@ priv fn arm_neon_kernel() -> ArmObject fails { ElfEmitError } {
 
 // The only Clang input here is the freestanding C harness. No target libc
 // or sysroot is needed. Rust installations also ship a GNU-flavour LLD.
-test "A64 direct QEMU find_byte, Paeth, sum_window, narrow ABI, csel, FP, NEON, calls and constants" {
+test "arm64 direct QEMU find_byte, Paeth, sum_window, narrow ABI, csel, FP, NEON, calls and constants" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_live_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -283,6 +283,195 @@ test "A64 direct QEMU find_byte, Paeth, sum_window, narrow ABI, csel, FP, NEON, 
         let _ = std.sys.Process.run(link)?
         let run = std.sys.command("qemu-aarch64-static")
         run.args = ["$dir/live"]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+    }
+}
+
+// The current loop lowering places i in x12. The inline block needs raw
+// register operands. Lean independently checks the lowered addresses and
+// rejects the same body under a read-only destination policy.
+priv fn arm_loop_source() -> str {
+    """
+    target arm64;
+    export proc neon_loop(dst: u64, src: u64, blocks: u64) {
+        for i in 0..blocks {
+            <Unsafe>
+            add x16, x1, x12, lsl #4;
+            ldr q0, [x16];
+            add v1.16b, v0.16b, v0.16b;
+            add x16, x0, x12, lsl #4;
+            str q1, [x16];
+            </Unsafe>
+        }
+    }
+    """
+}
+
+priv fn arm_write_case(dir: str, label: str, entry: str, obj: ArmObject, slices: Vec<Arm64Slice>, stack: u32)
+    needs { std.sys.Fs } fails { ElfEmitError, std.sys.IoError } {
+    std.sys.Fs.write("$dir/$label.cert", arm_certificate(obj)?)?
+    std.sys.Fs.write("$dir/$label.elf", arm_elf(obj)?)?
+    std.sys.Fs.write("$dir/$label.macho", arm_macho(obj)?)?
+    std.sys.Fs.write("$dir/$label.elf.policy", emit_arm64_policy(.Elf64, entry, stack, slices, [])?)?
+    std.sys.Fs.write("$dir/$label.macho.policy", emit_arm64_policy(.MachO64, entry, stack, slices, [])?)?
+}
+
+@timeout(ms: 120000)
+test "arm64 universal Blood certificates, Lean FFI rejection and QEMU" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_inv_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let sum = """
+            target arm64;
+            export proc sum_window(xs: slice<u64>) -> u64 {
+                lease acc: u64 = 0;
+                for i in 0..xs.len { acc += xs[i]; }
+                return acc;
+            }
+            """
+        let word = """
+            target arm64;
+            export proc read_word(xs: slice<u8>, i: u64) -> u32 {
+                if i <= xs.len && i + 4 <= xs.len { return load_u32_le(xs, i); }
+                return 0;
+            }
+            """
+        let bytes = Arm64Slice { base: 0, count: 1, stride: 1, writable: false }
+        let words = Arm64Slice { base: 0, count: 1, stride: 8, writable: false }
+        let dst = Arm64Slice { base: 0, count: 2, stride: 16, writable: true }
+        let src = Arm64Slice { base: 1, count: 2, stride: 16, writable: false }
+        let cases: Vec<(str, str, Vec<Arm64Slice>, u32)> = [
+            ("find_byte", std.sys.Fs.read_text("../examples/find_byte.mlw")?, [bytes], 16),
+            ("paeth", std.sys.Fs.read_text("../examples/paeth_select.mlw")?, [], 96),
+            ("sum_window", sum, [words], 32), ("read_word", word, [bytes], 0),
+            ("neon_loop", arm_loop_source(), [dst,src], 0)]
+        for item in cases {
+            let c = mallow.ir.compile_to_ir(item.1, .Some(.Arm64))
+            if !c.diags.is_empty() { dbg(c.diags.clone()) }
+            assert c.diags.is_empty()
+            let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            if !v.diags.is_empty() { dbg(v.diags.clone()) }
+            assert v.diags.is_empty()
+            let obj = arm_object(c.ir)?
+            assert emit_arm64_certificate(c.ir)? == arm_certificate(obj)?
+            arm_write_case(dir, item.0, item.0, obj, item.2, item.3)?
+            if item.0 == "neon_loop" {
+                // Identical bytes and certificate. Only the caller's permission changes.
+                let ro = Arm64Slice { base: 0, count: 2, stride: 16, writable: false }
+                arm_write_case(dir, "readonly", item.0, obj, [ro,src], 0)?
+            }
+        }
+        arm_write_case(dir, "unbounded", "probe", arm_matrix(["add x16, x0, x2", "ldrb w0, [x16]", "ret"])?, [bytes], 0)?
+        arm_write_case(dir, "imbalance", "probe", arm_matrix(["sub sp, sp, #16", "ret"])?, [], 16)?
+        // Exercise the native symbol without changing the shared vendor archive.
+        std.sys.write_text("$dir/ffi.c", """
+            #include <lean/lean.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            extern void lean_initialize_runtime_module(void);
+            extern lean_obj_res initialize_mallow_x2dcert_MallowCert_Arm64Ffi(uint8_t);
+            extern uint32_t mw_lean_check_arm64_object(lean_obj_arg, lean_obj_arg, lean_obj_arg);
+            static lean_obj_res bytes(const char *path) {
+                FILE *f = fopen(path, "rb");
+                if (!f || fseek(f, 0, SEEK_END)) exit(10);
+                long n = ftell(f);
+                if (n < 0 || fseek(f, 0, SEEK_SET)) exit(11);
+                lean_object *b = lean_alloc_sarray(1, n, n);
+                if (fread(lean_sarray_cptr(b), 1, n, f) != (size_t)n) exit(12);
+                fclose(f);
+                return b;
+            }
+            int main(int argc, char **argv) {
+                lean_initialize_runtime_module();
+                lean_object *init = initialize_mallow_x2dcert_MallowCert_Arm64Ffi(1);
+                if (!lean_io_result_is_ok(init)) return 13;
+                lean_dec_ref(init);
+                lean_io_mark_end_initialization();
+                if (argc != 5) return 14;
+                return mw_lean_check_arm64_object(bytes(argv[1]),bytes(argv[2]),bytes(argv[3])) !=
+                       (uint32_t)atoi(argv[4]);
+            }
+            """)?
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-ec", """
+            cd ../lean
+            export LEAN_NUM_THREADS=2
+            lake build MallowCert.Arm64Audit MallowCert.Arm64Ffi
+            lake env lean --run MallowCert/Arm64Audit.lean --cert "$1"
+            dir=$1
+            modules="Machine Domain WireReader Arm64Mach Arm64Machine Arm64Certify Arm64Object Arm64Ffi"
+            set --
+            for m in $$modules; do set -- "$@" "MallowCert.$$m:c.o.export"; done
+            lake build "$@"
+            set --
+            for m in $$modules; do set -- "$@" ".lake/build/ir/MallowCert/$$m.c.o.export"; done
+            clang -I"$(lean --print-prefix)/include" -c "$$dir/ffi.c" -o "$$dir/ffi.o"
+            lake env leanc -o "$$dir/ffi" "$$dir/ffi.o" "$@"
+            cd "$$dir"
+            touch empty
+            for fmt in elf macho; do
+                for name in find_byte paeth sum_window read_word neon_loop; do
+                    ./ffi "$$name.$$fmt.policy" "$$name.cert" "$$name.$$fmt" 0
+                done
+                for name in unbounded readonly imbalance; do
+                    ./ffi "$$name.$$fmt.policy" "$$name.cert" "$$name.$$fmt" 1
+                done
+                ./ffi "paeth.$$fmt.policy" "paeth.cert" "find_byte.$$fmt" 1
+                ./ffi "paeth.$$fmt.policy" empty "paeth.$$fmt" 2
+            done
+            """, "arm64-cert", dir.clone()]
+        cmd.timeout_ns = 100_000_000_000
+        let result = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => {
+                std.sys.Stdio.eprintln("ARM64 cert failed\n${output.stdout}\n${output.stderr}")
+                assert false
+                return
+            }
+            _ => ?
+        }
+        std.sys.Stdio.eprintln(result.stdout)
+        std.sys.write_text("$dir/run.c", """
+            typedef unsigned long U;
+            typedef unsigned char B;
+            extern U find_byte(const B *, U, B, B);
+            extern int paeth(int, int, int);
+            extern U sum_window(const U *, U);
+            extern unsigned read_word(const B *, U, U);
+            extern void neon_loop(B *, const B *, U);
+            static int check(void) {
+                static const U words[] = {3,8,11,23,55};
+                B src[64], dst[64];
+                for (int i=0; i<64; ++i) { src[i]=i+128; dst[i]=7; }
+                for (int n=0; n<=4; ++n) {
+                    neon_loop(dst,src,n);
+                    for (int j=0; j<64; ++j)
+                        if (dst[j] != (j<16*n ? (B)(2*src[j]) : 7)) return 1;
+                }
+                if (read_word(src,6,2)!=0x85848382u || read_word(src,6,3)!=0 ||
+                    read_word(src,6,~0UL)!=0 || read_word(src,0,0)!=0) return 2;
+                if (sum_window(words,5)!=100 || sum_window(words,0)!=0) return 3;
+                if (paeth(3,5,2)!=5 || paeth(5,5,5)!=5) return 4;
+                if (find_byte(src,64,191,0)!=63 || find_byte(src,64,255,0)!=64) return 5;
+                return 0;
+            }
+            void _start(void) {
+                register long status asm("x0") = check();
+                register long nr asm("x8") = 93;
+                asm volatile("svc #0" :: "r"(status), "r"(nr) : "memory");
+                __builtin_unreachable();
+            }
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c run.c -o run.o
+            set -- -m aarch64elf -static -o live run.o find_byte.elf paeth.elf sum_window.elf read_word.elf neon_loop.elf
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static live
+            """, "arm64-live", dir.clone()]
         run.timeout_ns = 10_000_000_000
         let _ = std.sys.Process.run(run)?
     }

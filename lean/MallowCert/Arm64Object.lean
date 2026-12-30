@@ -255,4 +255,32 @@ theorem checkArtifact_sound {f o b im fuel s last}
     exact ⟨file, ⟨p, hp, hw⟩, certify_sound ok⟩
   · contradiction
 
+
+/-- The ABI policy names the sole exported entry. Internal text (e.g. a
+    reference implementation) is covered by canonical byte equality too.
+    Any control-flow edge into it must pass the same invariant checks. -/
+def entrySymbol (p : Arm64Policy) (o : ObjectSpec) : Bool :=
+  match o.symbols.filter (·.exported) with
+  | [sym] => sym.shndx == 1 && sym.name == p.name && sym.value == 0 && sym.size > 0
+  | _ => false
+
+def arm64_checkObject (f : Format) (p : Arm64Policy) (cert : Arm64Cert)
+    (o : ObjectSpec) (bytes : ByteArray) : Bool :=
+  entrySymbol p o && verifyObject f o bytes && arm64_certify p cert o.code
+
+/-- Applies to both EM_AARCH64 ELF64 and CPU_TYPE_ARM64 Mach-O. The loader
+    chooses the aligned base and physical regions, never the instruction array. -/
+theorem arm64_checkObject_sound {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) :
+    entrySymbol p o = true ∧ canonical f o = some bytes ∧
+    (∃ parsed, parse f bytes = some parsed ∧ parsed.size = 4 * o.code.size ∧
+      bytes.extract parsed.ro (parsed.ro + o.ro.size) = o.ro ∧ WordMatch bytes parsed o) ∧
+    ∀ im e, im.code = o.code → MemWF im → Layout im → Entry p im e → Safe im e := by
+  simp only [arm64_checkObject,Bool.and_eq_true] at ok
+  obtain ⟨⟨entry,file⟩,safety⟩ := ok
+  obtain ⟨canonicalFile,parsed⟩ := verifyObject_sound file
+  refine ⟨entry,canonicalFile,parsed,?_⟩
+  intro im e code wf layout he
+  exact arm64_certify_sound (code ▸ safety) wf layout he
+
 end MallowCert.Arm64

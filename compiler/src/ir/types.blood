@@ -66,10 +66,22 @@ pub fn IrType.is_fat_handle(ty: IrType) -> bool {
     ty is .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. }
 }
 
+/// Parse in the destination precision for constants and read-only data.
+pub fn float_bits(text: str, ty: IrType) -> Option<u64> {
+    if ty is .Prim(.F64) {
+        let value: Option<f64> = try std.num.parse_f64(text)
+        if value is .Some(x) { return .Some(std.f64.to_bits(x)) }
+    } else {
+        let value: Option<f32> = try std.num.parse_f32(text)
+        if value is .Some(x) { return .Some(std.f32.to_bits(x).to_u64()) }
+    }
+    .None
+}
+
 /// True if this type is floating-point scalar or vector.
 pub fn IrType.is_float(ty: IrType) -> bool {
     if ty is .Prim(pt) {
-        return pt is .F16 | .F32 | .F32x4
+        return pt is .F16 | .F32 | .F64 | .F32x4
     }
     false
 }
@@ -122,7 +134,7 @@ pub fn IrType.is_narrow_storage(ty: IrType) -> bool {
 pub fn IrType.signedness(ty: IrType) -> Signedness {
     match ty {
         .Prim(.I8) | .Prim(.I16) | .Prim(.I32) | .Prim(.I64)
-        | .Prim(.F16) | .Prim(.F32) | .Prim(.F32x4)
+        | .Prim(.F16) | .Prim(.F32 | .F64) | .Prim(.F32x4)
         | .Enum { repr: .I8 | .I16 | .I32 | .I64, .. }
         | .Index { repr: .I8 | .I16 | .I32 | .I64, .. } => .Signed
         .Prim(_) | .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. }
@@ -375,7 +387,7 @@ pub fn ModuleIndex.resolve_pointee_size(idx: ModuleIndex, name: str) -> Option<u
     .None
 }
 
-pub fn ModuleIndex.has_x86_f32(idx: ModuleIndex) -> bool {
+pub fn ModuleIndex.has_avx(idx: ModuleIndex) -> bool {
     idx.has_feature("avx") || idx.has_feature("avx2") || idx.has_feature("avx512f")
 }
 
@@ -603,6 +615,14 @@ pub fn freeze_module(
     target: mallow.syntax.TargetArch
 ) -> FreezeResult {
     let diags: Vec<mallow.diag.Diag> = []
+    if !(target is .X86_64) {
+        for t in m.types {
+            if t.kind is .Prim(.F64) {
+                diags.push(mallow.diag.Diag.at("E0302", t.span, "f64 requires the x86_64 backend"))
+                break
+            }
+        }
+    }
     let target_features: Vec<str> = []
     let has_gpu_target = false
     for ts in m.targets {
@@ -887,8 +907,14 @@ pub fn freeze_module(
         } else {
             count = rd.values.len().to_u32()
             for veid in rd.values {
-                let v = required_constant(m, env, veid, "rodata initializer", mut diags)
-                let uv = v.to_u64()
+                let uv = if elem_ty is .Prim(.F32 | .F64) {
+                    let text = mallow.syntax.eval_float_const(m, env, veid) ?? ""
+                    let parsed = float_bits(text, elem_ty)
+                    if parsed.is_none() {
+                        diags.push(mallow.diag.Diag.at("E0302", rd.span, "expected a floating-point rodata initializer"))
+                    }
+                    parsed ?? 0
+                } else { required_constant(m, env, veid, "rodata initializer", mut diags).to_u64() }
                 for bi in 0..elem_size.to_u64() {
                     let sh = bi * 8
                     let b = ((uv >> sh) & 255).to_u8()
@@ -998,12 +1024,12 @@ pub fn freeze_module(
                         "gpu proc parameters must be `buffer<T>`, `vram<T>`, or scalar types"
                     ))
                 }
-            } else if (target is .X86_64) && (pr.kind is .Safe) && pty.is_float() && !(pty is .Prim(.F32) && idx.has_x86_f32()) {
+            } else if (target is .X86_64) && (pr.kind is .Safe) && pty.is_float() && !(pty is .Prim(.F32 | .F64)) {
                 diags.push(mallow.diag.Diag.with_help(
                     "E0302",
                     param.span,
                     "scalar floating-point parameter '${param.name}: ${pty.display()}' is not supported in x86_64 safe proc '${pr.name}'",
-                    "use scalar `f32` with +avx or +avx2"
+                    "use scalar `f32` or `f64`"
                 ))
             }
             params.push(FrozenParam { name: param.name.clone(), ty: pty, span: param.span, distinct_name: distinct_name(m, idx, param.ty) })
@@ -1024,12 +1050,12 @@ pub fn freeze_module(
                 "gpu proc '${pr.name}' must return `void` (got '${ret_ty.display()}')"
             ))
         }
-        if (target is .X86_64) && is_safe && !(pr.kind is .Gpu) && ret_ty.is_float() && !(ret_ty is .Prim(.F32) && idx.has_x86_f32()) {
+        if (target is .X86_64) && is_safe && !(pr.kind is .Gpu) && ret_ty.is_float() && !(ret_ty is .Prim(.F32 | .F64)) {
             diags.push(mallow.diag.Diag.with_help(
                 "E0302",
                 pr.span,
                 "scalar floating-point return type '${ret_ty.display()}' is not supported in x86_64 safe proc '${pr.name}'",
-                "use scalar `f32` with +avx or +avx2"
+                "use scalar `f32` or `f64`"
             ))
         }
 

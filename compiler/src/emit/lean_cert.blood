@@ -1186,7 +1186,7 @@ priv fn step_cert_abs(
         }
         .VecPure { op } => {
             let st = cur
-            if op is .RR { op: .Vptest, .. } { st.flags = .None }
+            if op is .RR { op: .Vptest, .. } | .Sse { op: .Ucomiss | .Ucomisd, .. } { st.flags = .None }
             (.Some((pc + 1, st)), .None)
         }
         .VecLoadMasked { .. } | .VecStoreMasked { .. } | .VecLoad { .. } | .VecAluMem { .. } | .VecStore { .. } | .GprToVec { .. } => {
@@ -2232,7 +2232,10 @@ priv fn serialize_cert_insn(ins: mallow.isa.MachInsn, symbols: Vec<str>) -> Resu
         .VecPtestMem { mem, .. } => .Ok("vecPtest 0 ${serialize_cert_vec_mem(mem)}")
         .GprToVec { src, .. } => .Ok("gprToVec ${src.name64()}")
         .VecToGpr { dst, w, out_w, .. } => .Ok("vecToGpr ${dst.name64()} ${w.cert_name()} ${out_w.cert_name()}")
-        .VecPure { op } => if op is .RR { op: .Vptest, .. } { .Ok("vecPtest") } else { .Ok("vecPure") }
+        .VecPure { op } => if op is .Sse { op: cmp, dst, src } && cmp is .Ucomiss | .Ucomisd {
+            let dbl: u8 = if cmp is .Ucomisd { 1 } else { 0 }
+            .Ok("ucomis $dbl ${dst.reg.number()} ${src.reg.number()}")
+        } else if op is .RR { op: .Vptest, .. } { .Ok("vecPtest") } else { .Ok("vecPure") }
         .Bzhi { w, dst, src, count } => .Ok("bzhi ${w.cert_name()} ${dst.name64()} ${src.name64()} ${count.name64()}")
         .KmovFromGpr { w, dst, src } => .Ok("kmov ${w.bits()} ${dst.number()} ${src.name64()}")
         .VecLoadMasked { op, dst, mask, zeroing, mem } => {

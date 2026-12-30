@@ -42,7 +42,7 @@ Use `--emit elf` to check the exact bytes you link.
 | **Memory** | Out-of-bounds reads and writes, down to each active SIMD lane. Writes to read-only data. |
 | **Ownership** | Reusing a buffer while I/O is in flight. [`MemWF`](lean/MallowCert/Certify.lean) requires disjoint writable regions but allows read-only aliasing. |
 | **Stack & ABI** | Unbounded stack use, clobbered callee-saved registers, and uninitialized vector lanes. A stale C signature fails at link time. |
-| **Arithmetic & types** | Division by zero, signed `INT_MIN / -1`, mixed `distinct` types, and missing enum cases. |
+| **Arithmetic & types** | Integer division by zero, signed `INT_MIN / -1`, mixed `distinct` types, and missing enum cases. |
 
 **Behavior.** `mallow verify-freeze` replays recorded cases, [LRAT proofs](compiler/src/verify/solver.blood) establish `equiv` laws, and `mallow protocol` checks for deadlocks and liveness violations.
 
@@ -50,17 +50,32 @@ Use `--emit elf` to check the exact bytes you link.
 
 | Check | Result |
 | --- | --- |
-| [Lean audit](lean/MallowCert/Audit.lean) | 3,497 theorems, 92 `bv_decide` checks, 0 `sorry`, 0 forbidden axioms |
+| [Lean audit](lean/MallowCert/Audit.lean) | 3,688 x86-64 theorems, 92 `bv_decide` checks, 0 `sorry`, 0 forbidden axioms |
 | 492,462 random encodings vs GNU `as` | 0 semantic mismatches |
 | 18,700+ fuzz cases on silicon | 0 wrong values |
 | [Zen 5 `PROT_NONE` guard pages](tests/csrc/masked_guard_test.c) | 520/520 passed, 0 faults |
-| Compiler tests | 418/418 passed |
+| Compiler tests | 460/460 passed |
 
 **Trusted computing base (TCB).** The proof relies on the source IR and policy extractor, Lean and its native runtime,
 the [x86-64 model](lean/MallowCert/Machine.lean), instruction encoder, ELF parser, code that writes the checked bytes, linker, loader, OS, and hardware.
 
 **Caller contract.** Supply valid, aligned addresses and lengths in **elements**, keep each writable region disjoint
 from every other region, and run on a CPU with the declared features.
+
+## Scalar floating point on x86-64
+
+Plain `target x86_64;` uses SSE2 for `f32` and `f64`. The SysV ABI passes the first eight
+floating-point arguments in XMM registers, passes additional arguments on the stack, and
+returns a scalar float in `xmm0`. C bindings use `float` and `double`. An `f64` field has
+size and alignment 8, and `slice<f64>` lengths count doubles.
+
+With the default MXCSR, floating-point division by zero yields signed infinity or NaN.
+Unordered comparisons return false except for `!=`. Like SSE, `min` and `max` return
+the second operand on ties or unordered inputs. Both precisions support `select`, `sqrt`,
+`floor`, `ceil`, and `trunc`. Numeric casts to integers truncate toward zero for representable
+results. Use `f64_to_bits` and `f64_from_bits` (or the `f32` equivalents) to preserve
+signed zeros and NaN payloads. See the [scalar procedures](tests/scalar_float/scalar.mlw)
+and [C11 tests](tests/scalar_float/oracle.c).
 
 ## Examples
 

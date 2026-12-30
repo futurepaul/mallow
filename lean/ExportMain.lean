@@ -4,7 +4,7 @@ def main (args : List String) : IO UInt32 := do
   let path := "../compiler/src/isa/x86_mach_gen.blood"
   let generated := MallowCert.exportBlood
   match args with
-  | [] =>
+  | [] | ["--write"] =>
     IO.FS.writeFile path generated
     return 0
   | ["--check"] =>
@@ -12,5 +12,5 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln s!"Stale {path}. Run lake exe mw-gen-blood from lean/."
     return 1
   | _ =>
-    IO.eprintln "usage: mw-gen-blood [--check]"
+    IO.eprintln "usage: mw-gen-blood [--write|--check]"
     return 2

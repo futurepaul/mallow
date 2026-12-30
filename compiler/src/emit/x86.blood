@@ -145,6 +145,7 @@ priv struct X86ProcBuilder {
     index: mallow.ir.ModuleIndex
     pr: mallow.ir.IrProc
     has_bmi2: bool
+    fp_scratch: Vec<mallow.isa.MachVecOperand>
     homes: Vec<HomePair>
     slot_offsets: Vec<i64>
     saved_regs: Vec<mallow.isa.MachReg>
@@ -253,9 +254,9 @@ pub fn lower_to_x86(
     X86Module { globals, procs, has_gpu_procs: has_gpu, max_stack_bytes }
 }
 
-priv fn is_min_max_intrinsic(idx: mallow.ir.ModuleIndex, callee: str) -> bool {
+priv fn is_inline_math(idx: mallow.ir.ModuleIndex, callee: str) -> bool {
     if idx.proc_by_name.contains(callee) { return false }
-    callee == "min" || callee == "min_u64" || callee == "max" || callee == "max_u64"
+    mallow.ir.float_builtin(callee) || callee == "mulhi" || callee == "min" || callee == "min_u64" || callee == "max" || callee == "max_u64"
 }
 
 priv fn bitset_get(bs: Vec<u64>, idx: u32) -> bool {
@@ -611,12 +612,12 @@ priv fn lower_proc_x86(
     let max_out_stack_bytes: u32 = 0
     for op in pr.ops {
         if op is .Call { callee, args, .. } {
-            if !is_min_max_intrinsic(idx, callee) {
+            if !is_inline_math(idx, callee) {
                 has_calls = true
                 let arg_words: u32 = 0
                 let fp_words: u32 = 0
                 for a in args {
-                    if pr.vals[a.idx.to_u64()].ty is .Prim(.F32) {
+                    if pr.vals[a.idx.to_u64()].ty is .Prim(.F32 | .F64) {
                         fp_words += 1
                     } else if pr.vals[a.idx.to_u64()].ty.is_fat_handle() {
                         arg_words += 2
@@ -671,8 +672,10 @@ priv fn lower_proc_x86(
     for p in pr.abi_params {
         let vi = p.val.idx.to_u64()
         is_param_val[vi] = true
-        let h0: ValHome = if p.ty is .Prim(.F32) && p.loc is .Reg(i) {
+        let h0: ValHome = if p.ty is .Prim(.F32 | .F64) && p.loc is .Reg(i) {
             .Xmm(xmm(i)?)
+        } else if p.ty is .Prim(.F32) && p.loc is .StackArg(off) {
+            .CallerStack(off, .ZextU32)
         } else { param_loc_to_home(p.loc, narrow_norm_for_ty(p.ty)) }
         let h1: Option<ValHome> = if p.aux_loc is .Some(aloc) {
             .Some(param_loc_to_home(aloc, .None))
@@ -701,7 +704,7 @@ priv fn lower_proc_x86(
                 off: 8 + off.to_i64()
                 vid
                 cap
-                is_u32: is_u32_param_ty(p.ty)
+                is_u32: is_dword_param_ty(p.ty)
                 is_signed: p.ty is .Prim(.I8 | .I16 | .I32 | .I64)
             })
         }
@@ -774,7 +777,7 @@ priv fn lower_proc_x86(
                     val_block[d.to_u64()] = bi
                 }
             }
-            if op is .BinOp { dst, op: bop, .. } {
+            if op is .BinOp { dst, op: bop, lhs, .. } && !pr.vals[lhs.idx.to_u64()].ty.is_float() {
                 if bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or {
                     if dst.idx.to_u64() < n_vals {
                         lazy_flags[dst.idx.to_u64()] = true
@@ -786,7 +789,7 @@ priv fn lower_proc_x86(
                     lazy_flags[dst.idx.to_u64()] = true
                 }
             }
-            if op is .Const { dst, value, ty, .. } && !(ty is .Prim(.F32)) {
+            if op is .Const { dst, value, ty, .. } && !(ty is .Prim(.F32 | .F64)) {
                 const_vals.insert(dst.idx, value)
             } else if op is .Copy { dst, .. } | .Cast { dst, .. } | .BinOp { dst, .. } {
                 let cast_zero = sub_lhs.contains(dst.idx) && op is .Cast { src, .. } && const_vals.get_cloned(src.idx) == .Some(0)
@@ -1074,7 +1077,7 @@ priv fn lower_proc_x86(
         let e = s + blk.op_len.to_u64()
         for oi in s..e {
             let op = pr.ops[oi]
-            if elided.contains(oi) || (op is .Const { ty, .. } && !(ty is .Prim(.F32))) { continue }
+            if elided.contains(oi) || (op is .Const { ty, .. } && !(ty is .Prim(.F32 | .F64))) { continue }
             if folded_const[oi] { continue }
             if op is .BinOp { dst, .. } && dst.idx.to_u64() < n_vals && slice_idx_fold[dst.idx.to_u64()].is_some() { continue }
             if op is .BinOp { dst, .. } && cmp_vals.contains(dst.idx) { continue }
@@ -1247,7 +1250,7 @@ priv fn lower_proc_x86(
         while oi > s {
             oi -= 1
             let op = pr.ops[oi]
-            if dead_ops[oi] || (op is .Const { ty, .. } && !(ty is .Prim(.F32))) { continue }
+            if dead_ops[oi] || (op is .Const { ty, .. } && !(ty is .Prim(.F32 | .F64))) { continue }
             if op is .BinOp { dst, .. } && dst.idx.to_u64() < n_vals && slice_idx_fold[dst.idx.to_u64()].is_some() {
                 dead_ops[oi] = true
                 continue
@@ -1255,7 +1258,7 @@ priv fn lower_proc_x86(
             if op is .BinOp { dst, .. } && cmp_vals.contains(dst.idx) { continue }
             if op is .UnOp { dst, .. } && cmp_vals.contains(dst.idx) { continue }
 
-            let is_widening_cast = if op is .Cast { dst, to_ty, .. } {
+            let is_widening_cast = if op is .Cast { dst, src, to_ty } && !pr.vals[src.idx.to_u64()].ty.is_float() && !to_ty.is_float() {
                 (narrow_norm_for_ty(to_ty) is .None)
                     || (dst.idx.to_u64() < n_vals && store_only_cast[dst.idx.to_u64()])
             } else {
@@ -1324,7 +1327,7 @@ priv fn lower_proc_x86(
             }
 
             let is_call_op = (op is .GpuSubmit { .. } | .GpuWait)
-                || (op is .Call { callee, .. } && !is_min_max_intrinsic(idx, callee))
+                || (op is .Call { callee, .. } && !is_inline_math(idx, callee))
             if is_call_op {
                 for pi in 0..64 {
                     if (cur_aux_live & (1u64 << pi)) != 0 {
@@ -1341,8 +1344,11 @@ priv fn lower_proc_x86(
                     }
                 }
             }
-            if op is .BinOp { op: .Div | .Rem, rhs, .. } {
-                if rhs.idx.to_u64() < n_vals {
+            // Both DIV and unsigned MUL overwrite RDX, including any live slice length.
+            let div = op is .BinOp { op: .Div | .Rem, rhs, .. } && !pr.vals[rhs.idx.to_u64()].ty.is_float()
+            let high_mul = op is .Call { callee: "mulhi", .. } && !idx.proc_by_name.contains("mulhi")
+            if div || high_mul {
+                if op is .BinOp { rhs, .. } && rhs.idx.to_u64() < n_vals {
                     crosses_div[rhs.idx.to_u64()] = true
                 }
                 for pi in 0..64 {
@@ -1483,13 +1489,20 @@ priv fn lower_proc_x86(
     }
     let floats: Vec<u32> = []
     for vm in pr.vals {
-        if vm.ty is .Prim(.F32) { floats.push(vm.id.idx) }
+        if vm.ty is .Prim(.F32 | .F64) { floats.push(vm.id.idx) }
     }
-    // Two reload temporaries suffice even if both operands and the result
-    // span calls. VEX permits the output to overlap either input.
-    if floats.any({ id => crosses_call[id.to_u64()] }) {
-        if (reserved & 0xc000) != 0 { fail X86LowerError { message: "no XMM registers for f32 reloads" } }
-        reserved |= 0xc000
+    // Allocate temporary registers outside the eight SysV argument slots.
+    // Scalar conversions can need two candidates and one spilled input.
+    let fp_scratch: Vec<mallow.isa.MachVecOperand> = []
+    if !floats.is_empty() {
+        for i in 0..8 {
+            let r = 15 - i
+            if (reserved & (1u64 << r)) != 0 { continue }
+            fp_scratch.push(xmm(r.to_u8())?)
+            reserved |= 1u64 << r
+            if fp_scratch.len() == 3 { break }
+        }
+        if fp_scratch.len() < 3 { fail X86LowerError { message: "no XMM temporaries available for scalar floats" } }
     }
     for id in floats {
         let vi = id.to_u64()
@@ -1499,7 +1512,7 @@ priv fn lower_proc_x86(
             cur_frame += 8
         } else if param_entry_homes[vi].primary is .Xmm(v) {
             if (written & (1u64 << vr(v).to_u64())) != 0 {
-                fail X86LowerError { message: "physical register aliases f32 parameter" }
+                fail X86LowerError { message: "physical register aliases float parameter" }
             }
             homes[vi].primary = .Xmm(v)
         } else {
@@ -1511,8 +1524,10 @@ priv fn lower_proc_x86(
                 }
             }
             let r = ctz_u64(~used)
-            if r >= 16 { fail X86LowerError { message: "f32 register pressure exceeds available XMM registers" } }
-            homes[vi].primary = .Xmm(xmm(r.to_u8())?)
+            if r >= 16 {
+                homes[vi].primary = .FrameSlot(cur_frame.to_i64())
+                cur_frame += 8
+            } else { homes[vi].primary = .Xmm(xmm(r.to_u8())?) }
         }
     }
 
@@ -2032,6 +2047,7 @@ priv fn lower_proc_x86(
         index: idx.clone()
         pr: pr.clone()
         has_bmi2: idx.has_feature("bmi2")
+        fp_scratch
         homes
         slot_offsets
         saved_regs: saved_regs.clone()
@@ -2456,7 +2472,7 @@ priv fn narrow_norm_for_ty(ty: mallow.ir.IrType) -> NarrowNorm {
         .Some(.I8) => .SextI8
         .Some(.I16) => .SextI16
         .Some(.I32) => .SextI32
-        .None | .Some(.U64 | .I64 | .F16 | .F32 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void) => .None
+        .None | .Some(.U64 | .I64 | .F16 | .F32 | .F64 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void) => .None
     }
 }
 
@@ -2498,8 +2514,8 @@ priv fn emit_narrow_post_norm(mut b: X86ProcBuilder, r: mallow.isa.MachReg, ty: 
     }
 }
 
-priv fn is_u32_param_ty(ty: mallow.ir.IrType) -> bool {
-    ty is .Prim(.U32) | .Index { repr: .U32, .. } | .Enum { repr: .U32, .. }
+priv fn is_dword_param_ty(ty: mallow.ir.IrType) -> bool {
+    ty is .Prim(.U32 | .F32) | .Index { repr: .U32, .. } | .Enum { repr: .U32, .. }
 }
 
 priv fn param_loc_to_home(loc: mallow.ir.ParamLoc, norm: NarrowNorm) -> ValHome {
@@ -2570,7 +2586,7 @@ priv fn load_home_to_reg(mut b: X86ProcBuilder, home: ValHome, scratch: mallow.i
 
 priv fn load_home_into(mut b: X86ProcBuilder, home: ValHome, dst: mallow.isa.MachReg) {
     match home {
-        .Xmm(src) => b.insns.push(.VecToGpr { op: .Vmovd, dst, src, w: .W32, out_w: .W32 })
+        .Xmm(src) => fp_bits(mut b, true, dst, src)
         .Reg(r) => {
             if r != dst {
                 b.insns.push(.MovReg { w: .W64, dst, src: r })
@@ -2596,7 +2612,11 @@ priv fn emit_single_home_move(mut b: X86ProcBuilder, src: ValHome, dst: ValHome)
     match dst {
         .Xmm(d) => {
             if src is .Xmm(v) {
-                b.insns.push(.VecPure { op: .RR { op: .Vmovaps, dst: d, src: v } })
+                // Untyped parallel moves preserve the full scalar word,
+                // including both widths in a mixed XMM permutation cycle.
+                if b.index.has_avx() {
+                    b.insns.push(.VecPure { op: .RRR { op: .Vmovsd, dst: d, lhs: d, rhs: v } })
+                } else { sse(mut b, .Movsd, d, v) }
             } else {
                 let r = load_home_to_reg(mut b, src, .Rax)
                 store_reg_to_home(mut b, r, dst)
@@ -2662,7 +2682,7 @@ priv fn emit_parallel_moves(mut b: X86ProcBuilder, move raw_moves: Vec<(ValHome,
 
 priv fn store_reg_to_home(mut b: X86ProcBuilder, src: mallow.isa.MachReg, home: ValHome) {
     match home {
-        .Xmm(dst) => b.insns.push(.GprToVec { op: .Vmovd, dst, src, w: .W32 })
+        .Xmm(dst) => fp_from_bits(mut b, true, dst, src)
         .Reg(r) => {
             if r != src {
                 b.insns.push(.MovReg { w: .W64, dst: r, src })
@@ -3025,31 +3045,211 @@ priv fn xmm(n: u8) -> mallow.isa.MachVecOperand fails { X86LowerError } {
     vec_operand(VecArg { local: .None, reg: n, w: .W128, imm: .None })?
 }
 
-priv fn read_f32(mut b: X86ProcBuilder, id: u32, scratch: u8) -> mallow.isa.MachVecOperand fails { X86LowerError } {
+priv fn read_float(mut b: X86ProcBuilder, id: u32, scratch: u64) -> mallow.isa.MachVecOperand {
     let home = b.homes[id.to_u64()].primary
     if home is .Xmm(v) { return v }
-    let tmp = xmm(scratch)?
+    let tmp = b.fp_scratch[scratch]
     emit_single_home_move(mut b, home, .Xmm(tmp))
     tmp
 }
 
-priv fn emit_f32(mut b: X86ProcBuilder, op: mallow.isa.MachVecRRROp, d: u32, l: u32, r: u32) fails { X86LowerError } {
-    let lhs = read_f32(mut b, l, 14)?
-    let rhs = read_f32(mut b, r, 15)?
+priv fn sse(mut b: X86ProcBuilder, op: mallow.isa.MachSseOp,
+    dst: mallow.isa.MachVecOperand, src: mallow.isa.MachVecOperand) {
+    b.insns.push(.VecPure { op: .Sse { op, dst, src } })
+}
+
+priv fn fp_bits(mut b: X86ProcBuilder, dbl: bool, dst: mallow.isa.MachReg, src: mallow.isa.MachVecOperand) {
+    let w: mallow.isa.MachWidth = if dbl { .W64 } else { .W32 }
+    b.insns.push(.VecToGpr { op: if dbl { .Movq } else { .Movd }, dst, src, w, out_w: w })
+}
+
+priv fn fp_from_bits(mut b: X86ProcBuilder, dbl: bool, dst: mallow.isa.MachVecOperand, src: mallow.isa.MachReg) {
+    b.insns.push(.GprToVec { op: if dbl { .Movq } else { .Movd }, dst, src, w: if dbl { .W64 } else { .W32 } })
+}
+
+priv fn fp_const(mut b: X86ProcBuilder, dbl: bool, dst: mallow.isa.MachVecOperand, bits: u64) {
+    b.insns.push(.MovImm { w: .W64, dst: .R11, imm: bits.to_i64() })
+    fp_from_bits(mut b, dbl, dst, .R11)
+}
+
+priv fn fp_to_int(mut b: X86ProcBuilder, dbl: bool, w: mallow.isa.MachWidth,
+    dst: mallow.isa.MachReg, src: mallow.isa.MachVecOperand) {
+    b.insns.push(.VecToGpr { op: if dbl { .Cvttsd2si } else { .Cvttss2si }, dst, src, w, out_w: w })
+}
+
+priv fn int_to_fp(mut b: X86ProcBuilder, dbl: bool, w: mallow.isa.MachWidth,
+    dst: mallow.isa.MachVecOperand, src: mallow.isa.MachReg) {
+    b.insns.push(.GprToVec { op: if dbl { .Cvtsi2sd } else { .Cvtsi2ss }, dst, src, w })
+}
+
+priv fn float_compare(mut b: X86ProcBuilder, dbl: bool, op: mallow.syntax.BinOp, home: ValHome,
+    left: mallow.isa.MachVecOperand, right: mallow.isa.MachVecOperand) {
+    let swap = op is .Lt | .Le
+    sse(mut b, if dbl { .Ucomisd } else { .Ucomiss }, if swap { right } else { left }, if swap { left } else { right })
+    // UCOMIS sets both CF and ZF on unordered. Above / above-or-equal
+    // exclude unordered. For equality clear the result on carry, which
+    // can only be set together with ZF for an unordered comparison.
+    let cond: mallow.isa.MachCond = if op is .Eq | .Ne { .Eq } else if op is .Lt | .Gt { .GtU } else { .GeU }
+    b.insns.push(.MovImm { w: .W32, dst: .Rax, imm: 0 })
+    b.insns.push(.MovImm { w: .W32, dst: .R10, imm: 1 })
+    b.insns.push(.CmovReg { cond, w: .W32, dst: .Rax, src: .R10 })
+    if op is .Eq | .Ne {
+        b.insns.push(.MovImm { w: .W32, dst: .R10, imm: 0 })
+        b.insns.push(.CmovReg { cond: .LtU, w: .W32, dst: .Rax, src: .R10 })
+        if op is .Ne { b.insns.push(.AluImm { op: .Xor, w: .W32, dst: .Rax, imm: 1 }) }
+    }
+    store_reg_to_home(mut b, .Rax, home)
+}
+
+priv fn float_binary_x86(mut b: X86ProcBuilder, op: mallow.isa.MachSseOp, d: u32, l: u32, r: u32) {
+    let lhs = read_float(mut b, l, 1)
+    let rhs = read_float(mut b, r, 0)
     let home = b.homes[d.to_u64()].primary
-    let dst = if home is .Xmm(v) { v } else { xmm(14)? }
-    b.insns.push(.VecPure { op: .RRR { op, dst, lhs, rhs } })
+    let vex: Option<mallow.isa.MachVecRRROp> = match op {
+        .Addss => .Some(.Vaddss)
+        .Subss => .Some(.Vsubss)
+        .Mulss => .Some(.Vmulss)
+        .Divss => .Some(.Vdivss)
+        .Minss => .Some(.Vminss)
+        .Maxss => .Some(.Vmaxss)
+        _ => .None
+    }
+    let dst = if home is .Xmm(v) { v } else { b.fp_scratch[1] }
+    if b.index.has_avx() && vex is .Some(code) {
+        b.insns.push(.VecPure { op: .RRR { op: code, dst, lhs, rhs } })
+    } else {
+        // Legacy SSE overwrites its left operand. A dying right operand
+        // can share the destination, including for noncommutative ops.
+        if dst == rhs && dst != lhs { dst = b.fp_scratch[1] }
+        if dst != lhs { sse(mut b, if b.pr.vals[d.to_u64()].ty is .Prim(.F64) { .Movsd } else { .Movss }, dst, lhs) }
+        sse(mut b, op, dst, rhs)
+    }
     emit_single_home_move(mut b, .Xmm(dst), home)
+}
+
+priv fn float_cast_x86(mut b: X86ProcBuilder, d: u32, s: u32) {
+    let from = b.pr.vals[s.to_u64()].ty
+    let to = b.pr.vals[d.to_u64()].ty
+    let sh = b.homes[s.to_u64()].primary
+    let dh = b.homes[d.to_u64()].primary
+    if from == to { emit_single_home_move(mut b, sh, dh); return }
+    let dbl = from is .Prim(.F64) || to is .Prim(.F64)
+    let tmp = b.fp_scratch[1]
+    let aux = b.fp_scratch[0]
+    if !from.is_float() {
+        load_home_into(mut b, sh, .Rax)
+        if from is .Prim(.U32) { b.insns.push(.MovReg { w: .W32, dst: .Rax, src: .Rax }) }
+        int_to_fp(mut b, dbl, if from is .Prim(.I32) { .W32 } else { .W64 }, tmp, .Rax)
+        if from is .Prim(.U64) {
+            // For the high half convert (x >> 1) | (x & 1), retaining
+            // the sticky bit for ties-to-even, then scale exactly by two.
+            b.insns.push(.MovReg { w: .W64, dst: .R10, src: .Rax })
+            b.insns.push(.MovReg { w: .W64, dst: .R11, src: .Rax })
+            b.insns.push(.AluImm { op: .Shr, w: .W64, dst: .R10, imm: 1 })
+            b.insns.push(.AluImm { op: .And, w: .W64, dst: .R11, imm: 1 })
+            b.insns.push(.AluReg { op: .Or, w: .W64, dst: .R10, src: .R11 })
+            int_to_fp(mut b, dbl, .W64, aux, .R10)
+            sse(mut b, if dbl { .Addsd } else { .Addss }, aux, aux)
+            fp_bits(mut b, dbl, .R10, tmp)
+            fp_bits(mut b, dbl, .R11, aux)
+            b.insns.push(.TestReg { w: .W64, lhs: .Rax, rhs: .Rax })
+            b.insns.push(.CmovReg { cond: .Sign, w: .W64, dst: .R10, src: .R11 })
+            store_reg_to_home(mut b, .R10, dh)
+            return
+        }
+        emit_single_home_move(mut b, .Xmm(tmp), dh)
+        return
+    }
+    let x = read_float(mut b, s, 2)
+    if to.is_float() {
+        sse(mut b, if to is .Prim(.F64) { .Cvtss2sd } else { .Cvtsd2ss }, tmp, x)
+        emit_single_home_move(mut b, .Xmm(tmp), dh)
+        return
+    }
+    fp_to_int(mut b, dbl, if to is .Prim(.I32) { .W32 } else { .W64 }, .Rax, x)
+    if to is .Prim(.U64) {
+        // Subtracting 2^63 is exact throughout the upper half. Restore
+        // the high bit after truncating the reduced signed value.
+        fp_const(mut b, dbl, aux, if dbl { 0x43e0000000000000 } else { 0x5f000000 })
+        sse(mut b, if dbl { .Movsd } else { .Movss }, tmp, x)
+        sse(mut b, if dbl { .Subsd } else { .Subss }, tmp, aux)
+        fp_to_int(mut b, dbl, .W64, .R10, tmp)
+        b.insns.push(.MovImm { w: .W64, dst: .R11, imm: 0x8000000000000000u64.to_i64() })
+        b.insns.push(.AluReg { op: .Xor, w: .W64, dst: .R10, src: .R11 })
+        sse(mut b, if dbl { .Ucomisd } else { .Ucomiss }, x, aux)
+        b.insns.push(.CmovReg { cond: .GeU, w: .W64, dst: .Rax, src: .R10 })
+    } else {
+        emit_reg_narrow_norm(mut b, .Rax, narrow_norm_for_ty(to))
+    }
+    store_reg_to_home(mut b, .Rax, dh)
+}
+
+// SSE2 fallback. In the fractional range the truncated integer and its
+// correction by one are exactly representable. Select the original bits
+// for magnitudes >= 2^mantissa (including infinities and NaNs).
+priv fn float_round(mut b: X86ProcBuilder, dbl: bool, name: str, x: mallow.isa.MachVecOperand, dh: ValHome) {
+    let t = b.fp_scratch[1]
+    let one = b.fp_scratch[0]
+    let w: mallow.isa.MachWidth = if dbl { .W64 } else { .W32 }
+    fp_to_int(mut b, dbl, .W64, .Rax, x)
+    int_to_fp(mut b, dbl, .W64, t, .Rax)
+    fp_bits(mut b, dbl, .Rax, t)
+    if name != "trunc" {
+        let down = name == "floor"
+        fp_const(mut b, dbl, one, if dbl { 0x3ff0000000000000 } else { 0x3f800000 })
+        sse(mut b, if dbl { .Ucomisd } else { .Ucomiss }, if down { t } else { x }, if down { x } else { t })
+        let adjust: mallow.isa.MachSseOp = if down { if dbl { .Subsd } else { .Subss } }
+            else { if dbl { .Addsd } else { .Addss } }
+        sse(mut b, adjust, t, one)
+        fp_bits(mut b, dbl, .R10, t)
+        b.insns.push(.CmovReg { cond: .GtU, w, dst: .Rax, src: .R10 })
+    }
+    fp_bits(mut b, dbl, .R10, x)
+    b.insns.push(.MovImm { w: .W64, dst: .R11, imm: if dbl { 0x8000000000000000u64.to_i64() } else { 0x80000000 } })
+    b.insns.push(.AluReg { op: .And, w, dst: .R11, src: .R10 })
+    b.insns.push(.AluReg { op: .Or, w, dst: .Rax, src: .R11 })
+    // Unsigned comparison after shifting away the sign bit.
+    b.insns.push(.MovReg { w, dst: .R11, src: .R10 })
+    b.insns.push(.AluImm { op: .Shl, w, dst: .R11, imm: 1 })
+    if dbl {
+        b.insns.push(.AluImm { op: .Shr, w, dst: .R11, imm: 53 })
+    } else {
+        b.insns.push(.AluImm { op: .Shr, w, dst: .R11, imm: 24 })
+    }
+    b.insns.push(.CmpImm { w, lhs: .R11, imm: if dbl { 1075 } else { 150 } })
+    b.insns.push(.CmovReg { cond: .GeU, w, dst: .Rax, src: .R10 })
+    store_reg_to_home(mut b, .Rax, dh)
+}
+
+priv fn float_builtin_x86(mut b: X86ProcBuilder, name: str, d: u32, s: u32) {
+    let dh = b.homes[d.to_u64()].primary
+    let dbl = b.pr.vals[s.to_u64()].ty is .Prim(.F64) || b.pr.vals[d.to_u64()].ty is .Prim(.F64)
+    let tmp = b.fp_scratch[1]
+    if name.ends_with("_from_bits") {
+        let r = load_home_to_reg(mut b, b.homes[s.to_u64()].primary, .Rax)
+        fp_from_bits(mut b, dbl, tmp, r)
+        emit_single_home_move(mut b, .Xmm(tmp), dh)
+        return
+    }
+    let x = read_float(mut b, s, 2)
+    if name.ends_with("_to_bits") {
+        fp_bits(mut b, dbl, .Rax, x)
+        store_reg_to_home(mut b, .Rax, dh)
+    } else if name == "sqrt" {
+        sse(mut b, if dbl { .Sqrtsd } else { .Sqrtss }, tmp, x)
+        emit_single_home_move(mut b, .Xmm(tmp), dh)
+    } else {
+        float_round(mut b, dbl, name, x, dh)
+    }
 }
 
 priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { X86LowerError } {
     match op {
         .Const { dst, value, float_text, ty } => {
             let d = dst.idx
-            if ty is .Prim(.F32) {
-                let parsed: Option<f32> = try std.num.parse_f32(float_text)
-                let .Some(x) = parsed else { fail X86LowerError { message: "invalid f32 literal '$float_text'" } }
-                emit_single_home_move(mut b, .ConstImm(std.f32.to_bits(x).to_i64()), b.homes[d.to_u64()].primary)
+            if ty is .Prim(.F32 | .F64) {
+                let .Some(bits) = mallow.ir.float_bits(float_text, ty) else { fail X86LowerError { message: "invalid float literal '$float_text'" } }
+                emit_single_home_move(mut b, .ConstImm(bits.to_i64()), b.homes[d.to_u64()].primary)
                 return
             }
             if b.pr.vals[d.to_u64()].ty is .Prim(.V128) | .Prim(.V256) | .Prim(.V512) | .Prim(.Void) {
@@ -3116,6 +3316,13 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             }
             let dst_ty = b.pr.vals[d.to_u64()].ty
             load_home_into(mut b, b.homes[operand.idx.to_u64()].primary, target_r)
+            if dst_ty is .Prim(.F32 | .F64) {
+                let mask: u64 = if dst_ty is .Prim(.F64) { 0x8000000000000000 } else { 0x80000000 }
+                b.insns.push(.MovImm { w: .W64, dst: .R10, imm: mask.to_i64() })
+                b.insns.push(.AluReg { op: .Xor, w: .W64, dst: target_r, src: .R10 })
+                store_reg_to_home(mut b, target_r, dh)
+                return
+            }
             match uop {
                 .Neg => {
                     let alu_w = x86_width_for_type(dst_ty)
@@ -3142,14 +3349,22 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
         }
         .BinOp { dst, op: bop, lhs, rhs } => {
             let d = dst.idx
-            if b.pr.vals[d.to_u64()].ty is .Prim(.F32) {
-                let fp: mallow.isa.MachVecRRROp = match bop {
-                    .Add => .Vaddss
-                    .Sub => .Vsubss
-                    .Mul => .Vmulss
-                    _ => fail X86LowerError { message: "unsupported f32 operation" }
+            if b.pr.vals[lhs.idx.to_u64()].ty is .Prim(.F32 | .F64) {
+                let dbl = b.pr.vals[lhs.idx.to_u64()].ty is .Prim(.F64)
+                if bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+                    let a = read_float(mut b, lhs.idx, 1)
+                    let c = read_float(mut b, rhs.idx, 0)
+                    float_compare(mut b, dbl, bop, b.homes[d.to_u64()].primary, a, c)
+                    return
                 }
-                emit_f32(mut b, fp, d, lhs.idx, rhs.idx)?
+                let fp: mallow.isa.MachSseOp = match bop {
+                    .Add => if dbl { .Addsd } else { .Addss }
+                    .Sub => if dbl { .Subsd } else { .Subss }
+                    .Mul => if dbl { .Mulsd } else { .Mulss }
+                    .Div => if dbl { .Divsd } else { .Divss }
+                    _ => fail X86LowerError { message: "unsupported scalar float operation" }
+                }
+                float_binary_x86(mut b, fp, d, lhs.idx, rhs.idx)
                 return
             }
             let _ = b.val_const.remove(d)
@@ -3353,6 +3568,10 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let d = dst.idx
             let _ = b.val_const.remove(d)
             let dh = b.homes[d.to_u64()].primary
+            if to_ty.is_float() || b.pr.vals[src.idx.to_u64()].ty.is_float() {
+                float_cast_x86(mut b, d, src.idx)
+                return
+            }
             let src_h = b.homes[src.idx.to_u64()].primary
             let norm = narrow_norm_for_ty(to_ty)
             if (norm is .None) || (d.to_u64() < b.store_only_cast.len() && b.store_only_cast[d.to_u64()]) {
@@ -3422,10 +3641,13 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let bytes = std.num.max(elem_size, 1)
             let stride = if op is .LoadLe { .. } { 1 } else { bytes }
             let mem = x86_slice_mem(mut b, base.idx, index.idx, stride, width_from_bytes(bytes)?)
-            if b.pr.vals[d.to_u64()].ty is .Prim(.F32) {
-                if bytes != 4 { fail X86LowerError { message: "invalid f32 load width" } }
-                let v = if dh is .Xmm(x) { x } else { xmm(14)? }
-                b.insns.push(.VecLoad { op: .Vmovss, aligned: false, dst: v, mem: mallow.isa.MachVecMem { addr: mem.addr, bytes: 4 } })
+            if b.pr.vals[d.to_u64()].ty is .Prim(.F32 | .F64) {
+                let dbl = b.pr.vals[d.to_u64()].ty is .Prim(.F64)
+                if bytes != (if dbl { 8 } else { 4 }) { fail X86LowerError { message: "invalid scalar float load width" } }
+                let v = if dh is .Xmm(x) { x } else { b.fp_scratch[1] }
+                let load: mallow.isa.MachVecLoadOp = if b.index.has_avx() { if dbl { .Vmovsd } else { .Vmovss } }
+                    else { if dbl { .Movsd } else { .Movss } }
+                b.insns.push(.VecLoad { op: load, aligned: false, dst: v, mem: mallow.isa.MachVecMem { addr: mem.addr, bytes: bytes.to_u8() } })
                 emit_single_home_move(mut b, .Xmm(v), dh)
                 return
             }
@@ -3440,10 +3662,13 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let stride = std.num.max(elem_size, 1)
             let w = width_from_bytes(stride)?
             let mem = x86_slice_mem(mut b, base.idx, index.idx, stride, w)
-            if b.pr.vals[val.idx.to_u64()].ty is .Prim(.F32) {
-                if stride != 4 { fail X86LowerError { message: "invalid f32 store width" } }
-                let src = read_f32(mut b, val.idx, 14)?
-                b.insns.push(.VecStore { op: .Vmovss, aligned: false, src, mem: mallow.isa.MachVecMem { addr: mem.addr, bytes: 4 } })
+            if b.pr.vals[val.idx.to_u64()].ty is .Prim(.F32 | .F64) {
+                let dbl = b.pr.vals[val.idx.to_u64()].ty is .Prim(.F64)
+                if stride != (if dbl { 8 } else { 4 }) { fail X86LowerError { message: "invalid scalar float store width" } }
+                let store: mallow.isa.MachVecStoreOp = if b.index.has_avx() { if dbl { .Vmovsd } else { .Vmovss } }
+                    else { if dbl { .Movsd } else { .Movss } }
+                let src = read_float(mut b, val.idx, 1)
+                b.insns.push(.VecStore { op: store, aligned: false, src, mem: mallow.isa.MachVecMem { addr: mem.addr, bytes: stride.to_u8() } })
                 return
             }
             let vr = load_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .Rax)
@@ -3713,11 +3938,25 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             b.insns.push(.StoreReg { w, mem: smem, src: vr })
         }
         .Call { dst, callee, args } => {
-            if is_min_max_intrinsic(b.index, callee) && args.len() == 2 {
+            if is_inline_math(b.index, callee) && args.len() == 1 && dst is .Some(dv) {
+                float_builtin_x86(mut b, callee, dv.idx, args[0].idx)
+                return
+            }
+            if is_inline_math(b.index, callee) && args.len() == 2 {
                 if dst is .Some(dv) {
+                    if callee == "mulhi" {
+                        load_home_into(mut b, b.homes[args[0].idx.to_u64()].primary, .Rax)
+                        let src = load_home_to_reg(mut b, b.homes[args[1].idx.to_u64()].primary, .R10)
+                        b.insns.push(.Mul { w: .W64, src })
+                        store_reg_to_home(mut b, .Rdx, b.homes[dv.idx.to_u64()].primary)
+                        return
+                    }
                     let is_min = callee == "min" || callee == "min_u64"
-                    if b.pr.vals[dv.idx.to_u64()].ty is .Prim(.F32) {
-                        emit_f32(mut b, if is_min { .Vminss } else { .Vmaxss }, dv.idx, args[0].idx, args[1].idx)?
+                    if b.pr.vals[dv.idx.to_u64()].ty is .Prim(.F32 | .F64) {
+                        let dbl = b.pr.vals[dv.idx.to_u64()].ty is .Prim(.F64)
+                        let fp: mallow.isa.MachSseOp = if is_min { if dbl { .Minsd } else { .Minss } }
+                            else { if dbl { .Maxsd } else { .Maxss } }
+                        float_binary_x86(mut b, fp, dv.idx, args[0].idx, args[1].idx)
                         return
                     }
                     let force_u64 = callee == "min_u64" || callee == "max_u64"
@@ -3769,7 +4008,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 } else {
                     aty
                 }
-                if param_ty is .Prim(.F32) {
+                if param_ty is .Prim(.F32 | .F64) {
                     if fp_slot < 8 {
                         arg_moves.push((ah.primary, .Xmm(xmm(fp_slot)?)))
                         fp_slot += 1
@@ -3820,7 +4059,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             emit_call(mut b, callee, callee_is_io, move call_args, !stack_stores.is_empty())
             if dst is .Some(dv) {
                 let ret_ty = b.pr.vals[dv.idx.to_u64()].ty
-                if ret_ty is .Prim(.F32) {
+                if ret_ty is .Prim(.F32 | .F64) {
                     emit_single_home_move(mut b, .Xmm(xmm(0)?), b.homes[dv.idx.to_u64()].primary)
                     return
                 }
@@ -3915,7 +4154,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
         .SimdFromGpr { mnemonic, src, .. } => {
             let dst = vec_operand(b.vec_args[oi][0])?
             if mnemonic == "vbroadcastss" {
-                let v = read_f32(mut b, src.idx, 14)?
+                let v = read_float(mut b, src.idx, 1)
                 b.insns.push(.VecPure { op: .RR { op: .Vbroadcastss, dst, src: v } })
                 return
             }
@@ -3923,6 +4162,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let sr = load_home_to_reg(mut b, b.homes[src.idx.to_u64()].primary, .Rax)
             let transfer = gpr_to_vec_op(mnemonic)?
             let w: mallow.isa.MachWidth = match transfer {
+                .Cvtsi2ss | .Cvtsi2sd => x86_width_for_type(b.pr.vals[src.idx.to_u64()].ty)
                 .Vmovq | .Movq => .W64
                 .Vmovd | .Movd => .W32
             }
@@ -3938,6 +4178,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let dh = b.homes[dst.idx.to_u64()].primary
             let dst_r = dh.reg_or(.Rax)
             let out_w: mallow.isa.MachWidth = match transfer {
+                .Cvttss2si | .Cvttsd2si => width_from_bytes(out_bytes)?
                 .Vmovq | .Movq => .W64
                 .Vmovd | .Movd => .W32
                 .Vpmovmskb => if src.w is .W256 { .W32 } else { .W16 }
@@ -3952,7 +4193,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let pure = vec_pure_op(mnemonic, b.vec_args[oi])?
             b.insns.push(.VecPure { op: pure })
         }
-        .ScalarBitOp { op: bop, dst, src, bits } => {
+        .ScalarBitOp { op: bop, dst, src, bits, .. } => {
             let _ = b.val_const.remove(dst.idx)
             let dh = b.homes[dst.idx.to_u64()].primary
             let dst_r: mallow.isa.MachReg = dh.reg_or(.Rax)
@@ -3992,7 +4233,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
         }
         .Return { value } => {
             if value is .Some(rv) {
-                let ret: ValHome = if b.pr.vals[rv.idx.to_u64()].ty is .Prim(.F32) { .Xmm(xmm(0)?) } else { .Reg(.Rax) }
+                let ret: ValHome = if b.pr.vals[rv.idx.to_u64()].ty is .Prim(.F32 | .F64) { .Xmm(xmm(0)?) } else { .Reg(.Rax) }
                 emit_single_home_move(mut b, b.homes[rv.idx.to_u64()].primary, ret)
             }
             emit_epilogue_and_ret(mut b)
@@ -4137,8 +4378,8 @@ priv fn vec_load_bytes(op: mallow.isa.MachVecLoadOp, w: mallow.isa.MachVecWidth)
         .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => vector_move_bytes(w, true)?
         .Vmovdqa | .Vmovdqu => vector_move_bytes(w, false)?
         .Vmovaps | .Vmovups => n
-        .Vmovss | .Vmovd | .Movd => xmm_bytes(w, 4)?
-        .Vmovq | .Movq => xmm_bytes(w, 8)?
+        .Movss | .Vmovss | .Vmovd | .Movd => xmm_bytes(w, 4)?
+        .Movsd | .Vmovsd | .Vmovq | .Movq => xmm_bytes(w, 8)?
         .Vpmovzxbd => n / 4
         .Vpmovzxbw => n / 2
         .Vpbroadcastb => 1
@@ -4153,8 +4394,8 @@ priv fn vec_store_bytes(op: mallow.isa.MachVecStoreOp, w: mallow.isa.MachVecWidt
         .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => vector_move_bytes(w, true)?
         .Vmovdqa | .Vmovdqu => vector_move_bytes(w, false)?
         .Vmovaps | .Vmovups => w.bytes()
-        .Vmovss | .Vmovd | .Movd => xmm_bytes(w, 4)?
-        .Vmovq | .Movq => xmm_bytes(w, 8)?
+        .Movss | .Vmovss | .Vmovd | .Movd => xmm_bytes(w, 4)?
+        .Movsd | .Vmovsd | .Vmovq | .Movq => xmm_bytes(w, 8)?
     }
 }
 
@@ -4262,7 +4503,7 @@ priv fn allocate_vec_regs(
     let low: Set<u32> = Set.new()
     let fixed: u64 = 0
     for p in pr.abi_params {
-        if p.ty is .Prim(.F32) && p.loc is .Reg(i) { fixed |= 1u64 << i.to_u64() }
+        if p.ty is .Prim(.F32 | .F64) && p.loc is .Reg(i) { fixed |= 1u64 << i.to_u64() }
     }
     for blk in pr.blocks {
         let start = blk.op_start.to_u64()
@@ -4704,6 +4945,7 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, globals: Vec<X86G
         .VecPtestMem { lhs, mem } => "vptest ${gas_vec(lhs)}, ${gas_vec_mem(mem, globals)}"
         .VecPure { op } => match op {
             .Vzeroupper => "vzeroupper"
+            .Sse { op: m, dst, src } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}"
             .RR { op: m, dst, src } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}"
             .RRR { op: m, dst, lhs, rhs } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(lhs)}, ${gas_vec(rhs)}"
             .RRI { op: m, dst, src, imm } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}, $imm"

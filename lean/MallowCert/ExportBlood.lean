@@ -105,6 +105,7 @@ private def vecAPIs : List String :=
      "    match reg {"] ++ numbers ++ ["    }", "}"]),
    String.intercalate "\n" (["pub fn vec_reg(n: u8) -> Option<MachVecReg> {",
      "    match n {"] ++ lookup ++ ["        _ => .None", "    }", "}"]),
+   vecAPI "sse_op" Mach.sseOpWire.schema,
    vecAPI "vec_rri_op" Mach.vecRRIOpWire.schema,
    vecAPI "vec_load_op" Mach.vecLoadOpWire.schema,
    vecAPI "vec_store_op" Mach.vecStoreOpWire.schema,

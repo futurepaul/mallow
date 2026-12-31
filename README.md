@@ -4,10 +4,10 @@
 
 Keep your app in Blood, C or Rust. Write the one loop your profiler keeps pointing at in Mallow. You pick the instructions, and Lean 4 checks the machine code before it reaches disk.
 
-- **Checked machine code.** The compiler embeds a Lean-verified checker for x86-64, ARM64, Wasm32 and NVIDIA PTX. It checks the emitted artifact, so a bug in the optimizer or register allocator can't sneak in a bad memory access.
+- **Checked machine code.** The compiler embeds a Lean-verified checker for x86-64, ARM64, Wasm32 and NVIDIA PTX. It checks the exact output, so a bug in the optimizer or register allocator can't sneak in a bad memory access.
 - **Zero bounds checks on proven x86-64 and ARM64 accesses.** Wasm32 uses runtime guards that Lean verifies are there.
 - **Safe to hand to an agent.** Your agent proposes the next unroll factor or mask. Lean decides whether the memory accesses are safe. Your tests decide whether the answer is right.
-- **Easy to drop in.** One 12 MB compiler, plain object files, and C and Blood bindings. No runtime.
+- **Easy to drop in.** One 12 MB compiler, plain object files and static libraries, and C, Rust and Blood bindings. No runtime.
 
 ## 63 bytes too far
 
@@ -53,10 +53,15 @@ error[E0341]: cannot prove 64-byte SIMD slice access is within bounds
 [Build `mallow`](#build-from-source), put it on your `PATH`, and run these from the repository root on x86-64 Linux.
 
 ```sh
-mallow check --deny-unsafe examples/find_byte.mlw                         # fast front-end check
-mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o   # Lean checks the object
-mallow bindgen --blood examples/find_byte.mlw -o /tmp/find.blood
+mallow check --deny-unsafe examples/find_byte.mlw                    # fast: front end only
+mallow check --deny-unsafe --certify-inproc examples/find_byte.mlw   # Lean gives the same verdict as build
+mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o   # Lean checks these bytes
+mallow verify /tmp/find.o --against examples/find_byte.mlw           # check a file you already have
+mallow build --deny-unsafe --emit staticlib examples/find_byte.mlw -o /tmp/libfind.a
+
 mallow bindgen --c examples/find_byte.mlw -o /tmp/find.h --c-abi-asm /tmp/abi.s
+mallow bindgen --rust examples/find_byte.mlw -o /tmp/find.rs
+mallow bindgen --blood examples/find_byte.mlw -o /tmp/find.blood
 ```
 
 Then try this prompt with your coding agent.
@@ -70,6 +75,8 @@ Then try this prompt with your coding agent.
 | [`find_byte.mlw`](examples/find_byte.mlw) | A `distinct` type, exhaustive `match` and a bounded return value |
 | [`hello_add_bytes.mlw`](examples/hello_add_bytes.mlw), [`vector_clipf.mlw`](examples/vector_clipf.mlw) | Masked AVX-512 tails for bytes and floats |
 | [`paeth_select.mlw`](examples/paeth_select.mlw) | A branchless PNG predictor proved equal to its reference |
+| [Porting guide](docs/porting.md) | How to add an OS, instruction set or architecture |
+| [Wishlist](WISHLIST.md) | What we want to prove or build next |
 
 ## What Lean proves
 
@@ -82,19 +89,24 @@ Then try this prompt with your coding agent.
 | No writes to read-only memory | P | P | P | P |
 | No division fault | P | P | P / R | P |
 | Terminates | — | — | — | P |
-| No data races | F | F | n/a | **—** |
+| No data races | F | F | n/a | P (some writes only) |
 | Scalar return values match the IR | P (eligible) / T | T | T | T |
 | SIMD and float results match the source | T | T | T | T |
+| A violated export `requires` traps | P (eligible) / T | T | T | **—** |
 
-**The theorems.** x86-64: [`checkObjectWithPolicy_status_sound`, `export_safe`](lean/MallowCert/Object.lean) and [`tvCheckProc_sound`](lean/MallowCert/Tv.lean) for return values. ARM64: [`arm64_checkObject_sound`](lean/MallowCert/Arm64Object.lean). Wasm32: [`checkWasmObject_sound`](lean/MallowCert/WasmObject.lean). PTX: [`ptx_certify_sound`](lean/MallowCert/PtxCertify.lean).
+**The theorems.** x86-64: [`checkObjectWithPolicy_status_sound`, `export_safe`](lean/MallowCert/Object.lean) and [`tvCheckProc_sound`](lean/MallowCert/Tv.lean) for return values. ARM64: [`arm64_checkObject_sound`](lean/MallowCert/Arm64Object.lean). Wasm32: [`checkWasmObject_sound`](lean/MallowCert/WasmObject.lean). PTX: [`ptx_certify_sound`, `certify_races` and `ptx_warp_sound`](lean/MallowCert/PtxCertify.lean).
 
-The source has 501 `theorem` declarations. Six audits cover 8,190 theorems once Lean's generated ones are included. They allow no `sorry`, only Lean's standard axioms and native `bv_decide` checks.
+The source has 846 `theorem` declarations. Eight audits cover 11,124 theorems once Lean's generated ones are included. They allow no `sorry`, only Lean's standard axioms and native `bv_decide` checks. Five Blood modules are generated from Lean: the x86-64 and ARM64 encoders, the scalar and layout rules, the ownership tables, and the C calling conventions.
 
 **What to watch for**
 
 - **Memory safety is not correctness.** Return-value proofs cover loop-free integer procedures that don't touch memory. Test everything else.
-- **GPU kernels can still race.** The PTX proof also relies on the host for buffer sizes and 16-byte alignment, and on NVIDIA's `ptxas` and driver.
-- **`--emit gas` trusts more.** It prints assembly for your assembler, and on ARM64 it skips Lean entirely. The packages in `pkg/` ship this form today.
+- **GPU kernels can still race.** Lean checks that invocations don't write the same bytes of a buffer, for up to three workgroups when the kernel's indices allow it. Otherwise it proves only that some race-free launch exists. It skips stores at indices loaded from memory, and never compares loads with stores.
+- **GPU launches are trusted.** The host must pass true buffer sizes, 16-byte alignment and scalars that satisfy `requires`. INT8 Tensor Cores (`mma.sync`) are certified: Lean proves that whole warps reach them together, not that the product is right.
+- **A bad call traps.** A violated `requires` on a safe export hits `ud2` on x86-64, `brk #1` on ARM64 and `unreachable` on Wasm32. C, Rust and Blood bindings also have checked wrappers.
+- **`--emit gas` trusts your assembler.** Lean checks the code first, on x86-64 and ARM64. `--emit asm` prints a listing that is explicitly uncertified.
+- **`--allow-unsafe` certifies only the safe part.** By default, objects refuse `unsafe` code. With this flag, Lean must still accept every safe procedure, and the build lists the ones it did not check. `mallow verify` refuses the result.
+- **Packages ship machine code, not compiler assembly.** [`mallow pack --vendor`](pkg/README.md) writes out the bytes Lean accepted. Two of the 42 package kernels, `blur_base` and `blur_avx512`, [no longer pass today's checker](docs/verification.md#shipped-packages).
 - **You still have a contract.** Pass valid memory and true lengths in elements, keep writable regions separate from every other region, and use a CPU with the declared features.
 - **Some code is always trusted.** That includes the front end, policy extraction, `unsafe` blocks and `extern proc`s. `mallow check --assumptions` lists the ones in your code.
 
@@ -132,10 +144,6 @@ Bloodshot rendering and encoding a 150-frame 1080p60 film, against its stock mul
 | Stock C | Mallow scalar | Mallow AVX2 | Mallow AVX-512 | Mallow on an RTX 5070 Ti |
 | ---: | ---: | ---: | ---: | ---: |
 | 4,885 ms | 4,727 ms (1.03×) | 3,924 ms (1.24×) | 3,595 ms (1.36×) | 3,159 ms (**1.55×**) |
-
-## Floating point on x86-64
-
-Plain `target x86_64;` uses SSE2 for `f32` and `f64` and follows the SysV ABI. Under the default MXCSR, dividing by zero gives a signed infinity or NaN. Unordered comparisons are false except `!=`. `min` and `max` return the second operand on ties or NaN, and casts to integers truncate toward zero. See the [procedures](tests/scalar_float/scalar.mlw) and [C tests](tests/scalar_float/oracle.c).
 
 ## Build from source
 

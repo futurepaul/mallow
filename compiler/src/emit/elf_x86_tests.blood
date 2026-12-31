@@ -2348,3 +2348,390 @@ test "violated export requires stop with SIGILL and valid calls keep their ensur
             """)?
     }
 }
+
+priv fn raw_scope() -> RawScope { RawScope { prefix: "", consts: Map.new() } }
+
+priv fn raw_module(lines: Vec<str>) -> X86Module fails { X86LowerError } {
+    let xm = elf_fixture()?
+    xm.globals.push(X86Global {
+        rid: 17, name: "data_slot", size: 32, align: 32, is_mut: true, is_export: true, bytes: []
+    })
+    let insns: Vec<X86UnsafeInsn> = []
+    for line in lines { insns.push(.RawAsm(line.clone())) }
+    insns.push(.Mach(.Ret))
+    xm.procs[0].body = .Unsafe { declared: true, insns: move insns }
+    xm
+}
+
+priv fn raw_bytes(line: str) -> Result<Vec<u8>, ElfEmitError> {
+    try raw_text(line)
+}
+
+priv fn raw_text(line: str) -> Vec<u8> fails { ElfEmitError } {
+    let xm = raw_module([line.clone()]) catch {
+        X86LowerError { message } => fail ElfEmitError { message }
+    }
+    emit_x86_mixed_elf64(xm, [raw_scope()])?
+}
+
+priv fn raw_error_text(line: str) -> str {
+    match raw_bytes(line) {
+        .Ok(_) => "accepted"
+        .Err(e) => e.message.clone()
+    }
+}
+
+// Straight-line forms in the syntax GNU as also reads.
+priv fn raw_cases() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["nop", "ret", "syscall", "cpuid", "rdtsc", "rdtscp", "rdpmc", "xgetbv", "ud2", "int3", "hlt", "cld", "std",
+        "clc", "stc", "cmc", "pause", "lfence", "mfence", "sfence", "leave", "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo",
+        "pushfq", "popfq", "endbr64", "vzeroupper", "ret 16", "int 128", "int 3"] { out.push(name.clone()) }
+    for stem in ["movs", "cmps", "stos", "lods", "scas"] {
+        for w in ["b", "w", "d", "q"] {
+            out.push("$stem$w")
+            out.push("rep $stem$w")
+            if stem == "cmps" || stem == "scas" { out.push("repne $stem$w") }
+        }
+    }
+    let banks: Vec<(Vec<str>, str)> = [
+        (["al", "sil", "r9b", "bl"], "byte ptr"), (["ax", "si", "r9w", "bx"], "word ptr"),
+        (["eax", "esi", "r9d", "ebx"], "dword ptr"), (["rax", "rsi", "r9", "rbx"], "qword ptr"),
+    ]
+    let mems: Vec<str> = ["[rdi]", "[rsp + 8]", "[rbp]", "[r13 + r14 * 8 - 4]", "[rax + rsp + 16]", "[r12 + 4096]", "[rcx * 4 + 64]",
+        "[rip + data_slot]", "[rip + data_slot + 8]"]
+    for bank in banks {
+        let (regs, ptr) = bank
+        let byte = ptr == "byte ptr"
+        for op in ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "mov", "test"] {
+            for r in regs {
+                out.push("$op $r, ${regs[1]}")
+                out.push("$op [rdi + 8], $r")
+                for imm in ["1", "-1", "127", "100"] { out.push("$op $r, $imm") }
+                if !byte { for imm in ["128", "0x1234"] { out.push("$op $r, $imm") } }
+            }
+            for m in mems {
+                out.push("$op ${regs[2]}, $m")
+                out.push("$op $ptr $m, ${regs[1]}")
+                out.push("$op $ptr $m, 5")
+                if !byte { out.push("$op $ptr $m, 300") }
+            }
+        }
+        for op in ["inc", "dec", "not", "neg", "mul", "imul", "div", "idiv"] {
+            for r in regs { out.push("$op $r") }
+            out.push("$op $ptr [r8 + 1]")
+        }
+        for op in ["rol", "ror", "rcl", "rcr", "shl", "shr", "sar"] {
+            out.push("$op ${regs[2]}, cl")
+            out.push("$op ${regs[1]}, 1")
+            out.push("$op $ptr [rsi], 7")
+        }
+        for r in regs {
+            out.push("xchg [rdi], $r")
+            out.push("cmpxchg [rdi], $r")
+            out.push("lock cmpxchg [r10 + 8], $r")
+            out.push("lock xadd [rsi], $r")
+            out.push("lock add $ptr [rip + data_slot], $r")
+        }
+        out.push("lock inc $ptr [rip + data_slot]")
+        out.push("lock dec $ptr [rdi + r9]")
+        if byte { continue }
+        for r in regs { out.push("xchg ${regs[0]}, $r") }
+        out.push("xchg ${regs[3]}, ${regs[3]}")
+        out.push("lea ${regs[2]}, [rdi + r9 * 4 + 7]")
+        out.push("imul ${regs[2]}, ${regs[1]}")
+        out.push("imul ${regs[2]}, $ptr [rdi]")
+        out.push("imul ${regs[1]}, 10")
+        out.push("imul ${regs[1]}, ${regs[2]}, 1000")
+        for op in ["bt", "bts", "btr", "btc"] {
+            out.push("$op ${regs[2]}, ${regs[1]}")
+            out.push("$op ${regs[2]}, 9")
+            out.push("lock ${if op == "bt" { "bts" } else { op }} $ptr [rdi], 3")
+        }
+        for cc in ["o", "no", "b", "c", "ae", "nc", "e", "z", "ne", "nz", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"] {
+            out.push("cmov$cc ${regs[2]}, ${regs[1]}")
+            out.push("cmov$cc ${regs[2]}, [rdi]")
+        }
+        out.push("rdrand ${regs[2]}")
+        out.push("rdseed ${regs[1]}")
+        out.push("movzx ${regs[2]}, sil")
+        out.push("movsx ${regs[2]}, byte ptr [rsi + 1]")
+        if ptr == "word ptr" { continue }
+        out.push("movzx ${regs[2]}, si")
+        out.push("movsx ${regs[1]}, word ptr [r11]")
+        out.push("bswap ${regs[2]}")
+        for op in ["bsf", "bsr", "popcnt", "tzcnt", "lzcnt"] {
+            out.push("$op ${regs[2]}, ${regs[1]}")
+            out.push("$op ${regs[2]}, [rdi]")
+        }
+    }
+    for cc in ["o", "b", "ae", "e", "nz", "be", "a", "s", "p", "l", "ge", "g"] {
+        out.push("set$cc r8b")
+        out.push("set$cc dil")
+        out.push("set$cc byte ptr [rdi]")
+    }
+    for r in ["rax", "rbp", "r12"] {
+        out.push("push $r")
+        out.push("pop $r")
+        out.push("call $r")
+        out.push("jmp $r")
+    }
+    for tail in ["mov rax, 0x123456789abcdef0", "mov rax, 0x80000000", "mov rax, -4096", "mov r10, 0xffffffffffffffff", "mov eax, 0xffffffff",
+        "add eax, 0xffffffff", "add ax, 0xffff", "and rsi, -4096", "movsxd rax, esi", "movsxd r9, dword ptr [rdi]", "push 5", "push 1000", "push -1",
+        "push qword ptr [rdi]", "pop qword ptr [r9 + 8]", "call qword ptr [rax + 8]", "jmp qword ptr [r12 + rdi * 8]", "call [rip + data_slot]",
+        "cmpxchg8b [rdi]", "cmpxchg16b [r8]", "lock cmpxchg16b [rdi]", "prefetchnta [rdi]", "prefetcht0 [rdi]", "prefetcht1 [r9]", "prefetcht2 [rdi]",
+        "prefetchw [rdi]", "clflush [r9]", "clflushopt [rdi]", "clwb [rdi]", "xchg r8, rax", "xchg rcx, r12", "lea rax, [rip + data_slot + 4]",
+        "lock and dword ptr [rdi], 1", "lock xchg [rdi], rax", "mov byte ptr [rsp + r12], 0"] { out.push(tail.clone()) }
+    out
+}
+
+priv fn text_section(elf: Vec<u8>) -> Vec<u8> {
+    let headers = read_le(elf, 40, 8)
+    let .Some(range) = elf_section(elf, headers, 1) else { assert false; return [] }
+    elf.slice(range.0, range.1)
+}
+
+priv fn relocation_lines(path: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let table = mallow.verify.elf_tool("objdump", ["-r", path.clone()])?
+    let lines = table.lines().filter { line => line.contains("R_X86_64_") }
+    assert !lines.is_empty()
+    lines
+}
+
+test "allow-unsafe raw assembly agrees byte for byte with GNU as" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_raw_asm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let lines = raw_cases()
+        assert lines.len() > 1000
+        let xm = raw_module(lines)?
+        let direct = emit_x86_mixed_elf64(xm, [raw_scope()])?
+        let _ = mallow.verify.inspect_object("$dir/direct.o", direct)?
+        std.sys.write_text("$dir/ref.s", emit_gas(xm))?
+        let _ = mallow.verify.elf_tool("as", ["--64", "-o", "$dir/ref.o", "$dir/ref.s"])?
+        let gas = std.sys.Fs.read("$dir/ref.o")?
+        if text_section(direct) != text_section(gas) {
+            // Name the lines that differ.
+            for line in lines {
+                let one = raw_module([line.clone()])?
+                std.sys.write_text("$dir/one.s", emit_gas(one))?
+                let _ = mallow.verify.elf_tool("as", ["--64", "-o", "$dir/one.o", "$dir/one.s"])?
+                let ours = text_section(raw_text(line)?)
+                let theirs = text_section(std.sys.Fs.read("$dir/one.o")?)
+                if ours != theirs { std.sys.Stdio.eprintln("$line: $ours, GNU as $theirs") }
+            }
+            assert false
+        }
+        assert relocation_lines("$dir/direct.o")? == relocation_lines("$dir/ref.o")?
+    }
+}
+
+test "allow-unsafe labels, branches and symbols agree with GNU as after decoding" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = [
+            "xor eax, eax", ".Lagain:", "inc rax", "cmp rax, 200", "jb .Lagain", "je .Ldone", "call f", "call outside", "jne outside",
+            "jmp .Lagain", ".Ldone:", "lea rdx, [rip + data_slot]", "loopless:", "jmp loopless", "jmp outside",
+        ]
+        let xm = raw_module(lines)?
+        let tmp = std.r#test.TempDir.with_prefix("mw_raw_branch_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let direct = emit_x86_mixed_elf64(xm, [raw_scope()])?
+        let _ = mallow.verify.inspect_object("${tmp.path()}/direct.o", direct)?
+        compare_gas(tmp.path(), xm, 13)?
+    }
+}
+
+test "allow-unsafe refuses raw assembly it cannot encode exactly" {
+    for (line, reason) in [
+        ("vpaddb ymm0, ymm0, ymm1", "'ymm0' is not a register"), ("mov rax, fd", "cannot name parameters or leases"),
+        ("mov rax, [fd]", "write [rip + fd]"), ("mov rax, [rip + nowhere]", "unknown symbol 'nowhere'"), ("mov rax, [0x1000]", "one or two registers"),
+        ("inc [rdi]", "ambiguous"), ("mov [rdi], 5", "ambiguous"), ("mov eax, rbx", "sizes differ"), ("mov byte ptr [rdi], rax", "sizes differ"),
+        ("mov rax, [edi]", "64 bits wide"), ("mov rax, [rdi * 3]", "scale"), ("mov rax, [rdi * 2 + rsi * 2]", "only one register"),
+        ("mov rax, [rsp * 2 + rdi]", "rsp"), ("mov rax, [rdi - rsi]", "scale"), ("mov ah, 1", "high-byte"), ("mov [rdi], [rsi]", "invalid operands"),
+        ("add eax, 0x100000000", "does not fit"), ("mov al, 256", "does not fit"), ("add rax, 0x80000000", "does not fit"), ("shl rax, dl", "shift count"),
+        ("mov rax, [rdi + 0x80000000]", "disp32"), ("lock mov [rdi], rax", "lock mov"), ("lock add rax, rbx", "memory destination"), ("lock", "lock"),
+        ("rep add rax, 1", "string instruction"), ("repne movsb", "string comparison"), ("jmp .Lmissing", "undefined label"), ("jmp 5", "undefined label"),
+        ("movzx eax, [rdi]", "ambiguous"), ("movzx rax, ebx", "source width"), ("push eax", "64-bit"), ("mov rax", "unsupported"), ("frobnicate", "unsupported"),
+        ("mov rax, 1 2", "malformed"), ("mov rax, [rdi", "malformed"), ("mov rax, (1", "missing"), ("mov rax,", "empty"), ("mov rax, 0x", "invalid integer"),
+        ("mov rax, 18446744073709551616", "invalid integer"), ("mov rax, fs:[0]", "unsupported character"), ("mov cr0, rax", "'cr0' is not a register"), ("xchg rax, 1", "xchg"),
+    ] {
+        let seen = raw_error_text(line)
+        if !seen.contains(reason) || !seen.contains("--emit gas") { assert "$line: $seen" == reason }
+    }
+    // NASM spellings and constant expressions, which GNU as does not read.
+    for (ours, gnu) in [("mov dword [rsp + 4], 7", "mov dword ptr [rsp + 4], 7"), ("inc qword [rel data_slot]", "inc qword ptr [rip + data_slot]"),
+        ("and rsi, -(4096)", "and rsi, -4096"), ("add rdi, 4096 - 1", "add rdi, 4095"), ("mov eax, ~0", "mov eax, -1"), ("mov eax, 2 * (3 + 4)", "mov eax, 14"),
+        ("mov rax, [8 * rdi + rsi]", "mov rax, [rsi + rdi * 8]")] {
+        assert raw_text(ours)? == raw_text(gnu)?
+    }
+    let twice = raw_module([".L1:", "nop", ".L1:"])?
+    assert emit_x86_mixed_elf64(twice, [raw_scope()]) is .Err(e) && e.message.contains("duplicate label")
+    assert emit_x86_mixed_elf64(twice, []).is_err()
+}
+
+test "allow-unsafe rejects any change to the object Lean checked" {
+    let src = """
+        target x86_64;
+        rodata lut: [u8; 4] = [3, 1, 4, 1];
+        export global hits: u64;
+        unsafe proc raw() { lock inc qword ptr [rip + hits]; call outside; ret; }
+        proc pick(i: u64) -> u64 { if i < 4 { return lut[i]; } return 0; }
+        export proc entry(x: u64) -> u64 { return pick(x) + 1; }
+        """
+    let comp = mallow.ir.compile_to_ir(src, .None)
+    assert comp.diags.is_empty()
+    let xm = lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0))?
+    let mixed = emit_x86_mixed_elf64(xm, [raw_scope(), raw_scope(), raw_scope()])?
+    let safe = xm.clone()
+    safe.procs = safe.procs.filter { pr => pr.body is .Safe(_) }
+    let checked = emit_x86_elf64(safe)?
+    assert keeps_checked_object(checked, checked) && keeps_checked_object(checked, mixed)
+    assert !keeps_checked_object(mixed, checked) && !keeps_checked_object(checked, [])
+    let size = text_section(checked).len()
+    let .Some(text) = elf_section(mixed, 64, 1) else { assert false; return }
+    let .Some(data) = elf_section(mixed, 64, 2) else { assert false; return }
+    let .Some(relocs) = elf_section(mixed, 64, 4) else { assert false; return }
+    let old_relocs = elf_section(checked, 64, 4)
+    let .Some(old) = old_relocs else { assert false; return }
+    let kept_relocs = old.1 - old.0
+    assert kept_relocs > 0 && relocs.1 - relocs.0 == kept_relocs + 48
+    for at in 0..mixed.len() {
+        let changed = mixed.clone()
+        changed[at] = changed[at] ^ 0x41
+        let covered = (at >= text.0 && at < text.0 + size) || (at >= data.0 && at < data.1)
+            || (at >= relocs.0 && at < relocs.0 + kept_relocs)
+        if covered { assert !keeps_checked_object(checked, changed) }
+        // Unsafe text is not Lean's, so nothing compares it.
+        if at >= text.0 + size && at < text.1 { assert keeps_checked_object(checked, changed) }
+    }
+    // An unsafe relocation moved onto checked text, then a symbol.
+    let patch = mixed.clone()
+    for i in 0..8u64 { patch[relocs.0 + kept_relocs + i] = 0 }
+    assert !keeps_checked_object(checked, patch)
+    let .Some(symbols) = elf_section(mixed, 64, 5) else { assert false; return }
+    let moved = mixed.clone()
+    for i in 0..(symbols.1 - symbols.0) / 24 {
+        if elf_symbol(mixed, i) is .Some((name, _)) && name == "raw" { for j in 0..8u64 { moved[symbols.0 + i * 24 + 8 + j] = 0 } }
+    }
+    assert moved != mixed && !keeps_checked_object(checked, moved)
+}
+
+test "allow-unsafe links safe and unsafe modules into one native object" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let leaf = """
+            target x86_64;
+            const NR_GETPID = 39;
+            global leaf_hits: u64;
+            rodata magic: [u8; 4] = [3, 1, 4, 1];
+            proc pick(i: u64) -> u64 { if i < 4 { return magic[i]; } return 0; }
+            export proc leaf(x: u64) -> u64 { return pick(x) + 1; }
+            unsafe proc bump() { lock inc qword [rel leaf_hits]; ret; }
+            export unsafe proc raw_getpid() -> rax as i64 { call bump; mov eax, NR_GETPID; syscall; ret; }
+            export unsafe proc raw_hits() -> rax as u64 { mov rax, [rel leaf_hits]; ret; }
+            export unsafe proc raw_magic(i: rdi as u64) -> rax as u64 { lea rdx, [rel magic]; movzx eax, byte [rdx + rdi]; ret; }
+            export unsafe proc raw_sum(n: rdi as u64) -> rax as u64 {
+                push rbx;
+                xor ebx, ebx;
+            .loop:
+                test rdi, rdi;
+                jz .done;
+                add rbx, rdi;
+                dec rdi;
+                jmp .loop;
+            .done:
+                mov rax, rbx;
+                pop rbx;
+                ret;
+            }
+            export unsafe proc raw_vendor(out: rdi as ptr) {
+                push rbx;
+                mov r8, rdi;
+                xor eax, eax;
+                cpuid;
+                mov [r8], ebx;
+                mov [r8 + 4], edx;
+                mov [r8 + 8], ecx;
+                pop rbx;
+                ret;
+            }
+            export unsafe proc raw_tsc() -> rax as u64 { rdtsc; shl rdx, 32; or rax, rdx; ret; }
+            export unsafe proc raw_fill(p: rdi as ptr, n: rsi as u64) { mov rcx, rsi; mov eax, 0x5a; cld; rep stosb; ret; }
+            export unsafe proc typed_store(x: u64) -> u64 { @leaf_hits = x; return x + 5; }
+            """
+        let root = """
+            target x86_64;
+            import "leaf.mlw";
+            rodata magic: [u8; 4] = [9, 9, 9, 9];
+            proc bump(x: u64) -> u64 { if x < 4 { return magic[x]; } return 0; }
+            export proc entry(x: u64) -> u64 { return leaf(x) + bump(0); }
+            export proc block(x: u64) -> u64 { <Unsafe> nop; </Unsafe> return x + 1; }
+            """
+        let tmp = std.r#test.TempDir.with_prefix("mw_mixed_live_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "root.mlw", src: root }, mallow.verify.WorkspaceSource { path: "leaf.mlw", src: leaf.clone() },
+        ], .None)
+        assert ws.diags.is_empty()
+        let linked = match mallow.verify.build_mixed_x86(ws.modules, 0) {
+            .Ok(m) => m
+            .Err(e) => { std.sys.Stdio.eprintln(e.message); assert false; return }
+        }
+        assert linked.certified == ["bump", "entry", "pick", "leaf"]
+        assert linked.assumed.len() == 10 && linked.assumed[0] == "root.mlw: proc 'block' contains `<Unsafe>` block"
+        assert linked.assumed[2] == "leaf.mlw: unsafe proc 'raw_getpid' (unverified trust boundary)"
+        let alone = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource { path: "leaf.mlw", src: leaf }], .None)
+        let single = match mallow.verify.build_mixed_x86(alone.modules, 0) {
+            .Ok(m) => m
+            .Err(e) => { std.sys.Stdio.eprintln(e.message); assert false; return }
+        }
+        assert single.certified == ["pick", "leaf"] && single.assumed.len() == 9
+        let _ = mallow.verify.inspect_object("$dir/root.o", linked.object)?
+        let _ = mallow.verify.inspect_object("$dir/leaf.o", single.object)?
+        std.sys.write_text("$dir/main.c", """
+            #include <stdint.h>
+            #include <string.h>
+            #include <unistd.h>
+            #include <cpuid.h>
+            extern uint64_t entry(uint64_t), block(uint64_t), leaf(uint64_t);
+            extern int64_t raw_getpid(void);
+            extern uint64_t raw_magic(uint64_t), raw_sum(uint64_t), raw_tsc(void), typed_store(uint64_t), raw_hits(void);
+            extern void raw_vendor(void *), raw_fill(void *, uint64_t);
+            int main(void) {
+                if (entry(2) != 14 || entry(9) != 10 || leaf(2) != 5 || block(41) != 42) return 1;
+                if (raw_getpid() != getpid() || raw_getpid() != getpid() || raw_hits() != 2) return 2;
+                if (raw_magic(0) != 3 || raw_magic(2) != 4 || raw_sum(100) != 5050 || raw_sum(0) != 0) return 3;
+                unsigned a, v[3], w[3];
+                __get_cpuid(0, &a, &v[0], &v[2], &v[1]);
+                raw_vendor(w);
+                if (memcmp(v, w, 12)) return 4;
+                uint64_t t = raw_tsc();
+                if (raw_tsc() <= t) return 5;
+                unsigned char buf[34];
+                memset(buf, 1, sizeof buf);
+                raw_fill(buf + 1, 32);
+                for (int i = 0; i < 34; i++) if (buf[i] != (i == 0 || i == 33 ? 1 : 0x5a)) return 6;
+                return typed_store(77) == 82 && raw_hits() == 77 ? 0 : 7;
+            }
+            """)?
+        let cc = std.sys.command("gcc")
+        cc.args = ["-O1", "$dir/main.c", "$dir/root.o", "$dir/leaf.o", "-o", "$dir/live"]
+        let _ = std.sys.Process.run(cc)?
+        let _ = std.sys.Process.run(std.sys.command("$dir/live"))?
+
+        // A safe caller has no contract for unsafe code. Lean also rejects
+        // machine code the front end accepts, whatever is next to it.
+        for (body, reason) in [
+            ("export proc c(x: u64) -> u64 { raw(); return x; }", "calls unsafe procedure 'raw'"),
+            ("layout Cell { n: u64 } export io proc wrong(p: mut ptr<Cell>) { io_reclaim(comp: p); }", "Lean"),
+        ] {
+            let bad = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource {
+                path: "bad.mlw", src: "target x86_64; unsafe proc raw() { syscall; } $body" }], .None)
+            assert bad.diags.is_empty()
+            assert mallow.verify.build_mixed_x86(bad.modules, 0) is .Err(e) && e.message.contains(reason)
+        }
+        // The artifact path behind `mallow verify` stays closed.
+        assert mallow.verify.artifact_inputs(alone.modules, 0, false) is .Err(e) && e.contains("unsafe code cannot be certified")
+    }
+}

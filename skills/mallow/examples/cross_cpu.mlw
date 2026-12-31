@@ -1,0 +1,31 @@
+// One source for three CPU targets. Pick one per build:
+//   mallow build --deny-unsafe --target x86_64 --emit elf   cross_cpu.mlw -o sum.o
+//   mallow build --deny-unsafe --target arm64  --emit macho cross_cpu.mlw -o sum_mac.o
+//   mallow build --deny-unsafe --target wasm32 --emit wasm  cross_cpu.mlw -o sum.wasm
+target x86_64, arm64, wasm32;
+
+// An inline proc is a macro with types: it expands at the call and has no symbol.
+inline proc mix(x: u64) -> u64 {
+  lease out: u64 = 0;
+  match target {
+    x86_64 => { out = mulhi(x, 0x9e3779b97f4a7c15); }
+    arm64 => { out = mulhi(x, 0x9e3779b97f4a7c15); }
+    // wasm32 has no 64x64 high multiply, so build it from 32-bit halves.
+    _ => {
+      lease lo: u64 = x & 0xffffffff;
+      lease hi: u64 = x >> 32;
+      lease mid: u64 = hi * 0x7f4a7c15 + ((lo * 0x7f4a7c15) >> 32);
+      lease low: u64 = lo * 0x9e3779b9 + (mid & 0xffffffff);
+      out = hi * 0x9e3779b9 + (mid >> 32) + (low >> 32);
+    }
+  }
+  return out;
+}
+
+export proc hash_words(words: slice<u32>) -> u64 {
+  lease h: u64 = words.len;
+  for i in 0..words.len {
+    h = mix(h ^ u64(words[i])) + h;
+  }
+  return h;
+}

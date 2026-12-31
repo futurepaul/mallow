@@ -485,17 +485,24 @@ pub fn certify_with_policy(
         .Ok(r) => r
         .Err(e) => { return .Err(e) }
     }
-    // A wholly safe proof module has a canonical direct object. Check the
-    // bytes and the certificate in one pass. Mixed modules still have only
-    // a certificate for the safe subset, and shadow mode compares parsers.
-    if mode is .Inproc && report.skipped_unsafe.is_empty() {
-        let elf = match emit_x86_elf64(xm) {
+    // Check the canonical object and the certificate in one pass. A mixed
+    // module encodes its safe procedures too, so their operands meet the same
+    // encoder, but that partial object is never published. Shadow mode only
+    // compares the two certificate parsers.
+    if mode is .Inproc {
+        let mixed = !report.skipped_unsafe.is_empty()
+        let encoded = if mixed {
+            let safe = xm.clone()
+            safe.procs = safe.procs.filter { pr => pr.body is .Safe(_) }
+            emit_x86_elf64(safe)
+        } else { emit_x86_elf64(xm) }
+        let elf = match move encoded {
             .Ok(bytes) => bytes
             .Err(e) => return .Err(CertError { message: e.message })
         }
         let status = mallow.verify.check_object_wire_inproc(policy, report.cert_wire, elf)
         if !(status is .Ok) { return .Err(CertError { message: mallow.verify.mach_check_error(status) }) }
-        report.verified_elf = .Some(move elf)
+        if !mixed { report.verified_elf = .Some(move elf) }
         return .Ok(move report)
     }
     match check_lean_cert(policy, report.cert_wire, report.cert_text, mode) {
@@ -952,7 +959,7 @@ priv fn step_cert_abs(
     globals: Vec<X86Global>, calls: Vec<CertResult>
 ) -> (Option<(u64, CertAbs)>, Option<(u64, CertAbs)>) {
     match ins {
-        .Nop | .Fence { .. } => (.Some((pc + 1, cur)), .None)
+        .Nop | .Fence { .. } | .Prefetcht0 { .. } => (.Some((pc + 1, cur)), .None)
         .Ret | .Trap => (.None, .None)
         .Jmp { target_pc, .. } => (.None, .Some((target_pc.to_u64(), cur)))
         .Jcc { cond, target_pc, .. } => {
@@ -1607,17 +1614,17 @@ priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bo
             let fits = (w is .W64) || ((w is .W32) && get_cert_iv(st, lhs).hi <= 0xFFFF_FFFFu64 && get_cert_iv(st, rhs).hi <= 0xFFFF_FFFFu64)
             if fits {
                 match eff {
-                    .LtU => add_cert_diff(mut st, lhs, rhs, 1)
-                    .LeU => add_cert_diff(mut st, lhs, rhs, 0)
-                    .GtU => add_cert_diff(mut st, rhs, lhs, 1)
+                    .LtU => add_cert_order(mut st, lhs, rhs, 1)
+                    .LeU => add_cert_order(mut st, lhs, rhs, 0)
+                    .GtU => add_cert_order(mut st, rhs, lhs, 1)
                     .GeU => {
-                        add_cert_diff(mut st, rhs, lhs, 0)
+                        add_cert_order(mut st, rhs, lhs, 0)
                         let iv = get_cert_iv(st, lhs).refine_ge(get_cert_iv(st, rhs).lo)
                         if iv != CertIv.full() { st.ivs.insert(lhs, iv) }
                     }
                     .Eq => {
-                        add_cert_diff(mut st, lhs, rhs, 0)
-                        add_cert_diff(mut st, rhs, lhs, 0)
+                        add_cert_order(mut st, lhs, rhs, 0)
+                        add_cert_order(mut st, rhs, lhs, 0)
                     }
                     .LtS | .LeS | .GtS | .GeS => {
                         let (x, y) = if eff is .LtS | .LeS { (lhs, rhs) } else { (rhs, lhs) }
@@ -1625,7 +1632,7 @@ priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bo
                         let (a, b, same) = signed_pair(w, get_cert_iv(st, x), get_cert_iv(st, y), strict)
                         if b != CertIv.full() { st.ivs.insert(y, b) }
                         if a != CertIv.full() { st.ivs.insert(x, a) }
-                        if same { add_cert_diff(mut st, x, y, if strict { 1 } else { 0 }) }
+                        if same { add_cert_order(mut st, x, y, if strict { 1 } else { 0 }) }
                     }
                     .Ne | .Sign | .NotSign => {}
                 }
@@ -1731,6 +1738,45 @@ priv fn add_cert_diff(mut st: CertAbs, lhs: u32, rhs: u32, off: u64) {
         }
     }
     st.diffs.push(CertDiff { lhs, rhs, offset: off })
+}
+
+// Longest direct or two-edge path, with the same overflow rule as prove_cert_diff.
+priv fn cert_diff_slack(diffs: Vec<CertDiff>, lhs: u32, rhs: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    for d1 in diffs {
+        if d1.lhs != lhs { continue }
+        if d1.rhs == rhs {
+            if d1.offset >= (best ?? 0) { best = .Some(d1.offset) }
+            continue
+        }
+        for d2 in diffs {
+            if d2.lhs != d1.rhs || d2.rhs != rhs || d1.offset > mallow.verify.U64_MAX_U64 - d2.offset { continue }
+            if d1.offset + d2.offset >= (best ?? 0) { best = .Some(d1.offset + d2.offset) }
+        }
+    }
+    best
+}
+
+// Lean's `add dst, k` only extends edges leaving dst itself. A bound through
+// a computed limit (i < lim, lim + 7 <= len) must therefore be stated against
+// the slice length too, or both the no-wrap fact and i + k <= len are lost.
+// Lean derives every added edge again by path relaxation on this branch.
+priv fn add_cert_order(mut st: CertAbs, lhs: u32, rhs: u32, off: u64) {
+    add_cert_diff(mut st, lhs, rhs, off)
+    if lhs == rhs { return }
+    let lengths: Vec<u32> = []
+    for cap in st.reg_caps {
+        if cap is .SliceRegion { len_val, .. } && !lengths.contains(len_val) { lengths.push(len_val) }
+    }
+    for sl in st.slots {
+        if sl.cap is .SliceRegion { len_val, .. } && !lengths.contains(len_val) { lengths.push(len_val) }
+    }
+    for len in lengths {
+        if len == lhs || len == rhs { continue }
+        if cert_diff_slack(st.diffs, rhs, len) is .Some(s) && s <= mallow.verify.U64_MAX_U64 - off {
+            add_cert_diff(mut st, lhs, len, off + s)
+        }
+    }
 }
 
 priv fn fix_next_val(mut st: CertAbs, min_next_val: u32) {
@@ -2313,7 +2359,7 @@ priv fn serialize_cert_call_arg(a: mallow.isa.MachCallArg) -> str {
 
 priv fn serialize_cert_insn(ins: mallow.isa.MachInsn, symbols: Vec<str>) -> Result<str, CertError> {
     match ins {
-        .Nop | .Fence { .. } => .Ok("nop")
+        .Nop | .Fence { .. } | .Prefetcht0 { .. } => .Ok("nop")
         .Xchg { w, lhs, rhs } => .Ok("xchg ${w.cert_name()} ${lhs.name64()} ${rhs.name64()}")
         .Mul { w, src } => .Ok("mul ${w.cert_name()} ${src.name64()}")
         .Neg { w, dst } => .Ok("neg ${w.cert_name()} ${dst.name64()}")

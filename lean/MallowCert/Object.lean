@@ -206,6 +206,8 @@ private def rrr : VecRRROp → UInt16
   | .vpslld => 0x1f2 | .vpsrld => 0x1d2 | .vpsrad => 0x1e2
   | .vpminub => 0x1da | .vpmaxub => 0x1de | .vpminsd => 0x239 | .vpmaxsd => 0x23d
   | .vpminsw => 0x1ea | .vpmaxsw => 0x1ee | .vpcmpgtw => 0x165
+  | .vpsllw => 0x1f1 | .vpsrlw => 0x1d1 | .vpmullw => 0x1d5 | .vpackuswb => 0x167
+  | .vpcmpgtb => 0x164 | .vpcmpgtd => 0x166 | .vaddpd => 0x158
 
 private def rrrPrefix : VecRRROp → UInt8
   | .vmovsd => 3
@@ -284,6 +286,7 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
   | .ret => return literal #[0xc3]
   | .fence op => return literal #[0x0f,0xae, match op with
       | .lfence => 0xe8 | .sfence => 0xf8 | .mfence => 0xf0]
+  | .prefetcht0 a => return legacy .w32 0x0f18 1 (.mem a)
   | .movReg w d s => return pair w 0x88 (gpr s) (rm d)
   | .movImm w d n =>
     if w == .w64 && dispOK n then return imm (pair w 0xc6 0 (rm d) true) w n

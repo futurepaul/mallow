@@ -911,6 +911,7 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
         let body: Vec<mallow.isa.MachInsn> = [
             .AssertOrder { lhs: .Rdi, rhs: .Rdi, strict: false },
             .Nop, .Fence { op: .Lfence }, .Fence { op: .Sfence }, .Fence { op: .Mfence },
+            .Prefetcht0 { addr },
             .Xchg { w: .W64, lhs: .R8, rhs: .R9 },
             .StoreImm { w: .W64, mem, imm: -23 },
             .AluMem { op: .Add, dst: .R8, mem },
@@ -1503,4 +1504,497 @@ test "borrowed io exits and mutable overlap are rejected even bypassing frontend
             assert mallow.emit.certify_with_lean(c.ir, xm, .Inproc).is_ok()
         }
     }
+}
+
+priv fn wide_simd_target() -> str { "target x86_64(+avx2,+avx512f,+avx512bw,+avx512vl,+avx512vnni);\n" }
+
+// Compile, prove and link one source with a C oracle. The accepted object
+// comes from the same call used by `build`.
+priv fn run_certified(src: str, harness: str) needs { MwCert, std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero, mallow.emit.CertError } {
+    let ws = check_workspace_sources([WorkspaceSource { path: "probe.mlw", src: src.clone() }], .None)
+    assert ws.diags.is_empty()
+    let checked = check_module_x86(ws.modules, 0)?
+    let .Some(bytes) = checked.verified_elf else { assert false; return }
+    link_native(bytes, harness)?
+}
+
+priv fn link_native(bytes: Vec<u8>, harness: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let tmp = std.r#test.TempDir.with_prefix("mw_lane_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    std.sys.Fs.write("$dir/direct.o", bytes)?
+    std.sys.write_text("$dir/main.c", "#include <stdint.h>\n#include <string.h>\n$harness")?
+    let _ = elf_tool("clang", ["-O1", "-Wall", "-Werror", "$dir/main.c", "$dir/direct.o", "-o", "$dir/live"])?
+    let _ = std.sys.Process.run(std.sys.command("$dir/live"))?
+}
+
+priv fn limit_store(slack: str, step: str) -> str {
+    """
+    target x86_64(+avx2);
+    export proc f(mem: mut slice<u8>, ea: u64, msize: u64) {
+      if mem.len < 16 { return; }
+      lease lim: u64 = min(msize, mem.len - $slack);
+      lease x: v128;
+      vmovdqu x, [mem.ptr];
+      if ea >= lim { return; }
+      lease eb: u64 = ea + $step;
+      if eb >= lim { return; }
+      vmovdqu [mem.ptr + ea], x;
+    }
+    """
+}
+
+test "a minimum limit bounds a second access in Lean and rejects every off-by-one" {
+    provide { std.sys.Host, MwCert } {
+        run_certified(limit_store("7", "8"), """
+            extern void f(uint8_t *, uint64_t, uint64_t, uint64_t);
+            int main(void) {
+                for (uint64_t len=0; len<48; len++) for (uint64_t ea=0; ea<56; ea++) for (uint64_t ms=0; ms<56; ms++) {
+                    uint8_t got[80], want[80];
+                    for (int i=0; i<80; i++) got[i]=want[i]=i*7+3;
+                    uint64_t lim = len<16 ? 0 : (ms<len-7 ? ms : len-7);
+                    if (ea<lim && ea+8<lim) { uint8_t t[16]; memcpy(t,want,16); memcpy(want+ea,t,16); }
+                    f(got,len,ea,ms);
+                    if (memcmp(got,want,80)) return 1;
+                }
+                uint8_t b[16]={0};
+                f(b,16,UINT64_MAX,UINT64_MAX); f(b,16,UINT64_MAX-7,UINT64_MAX);
+                return 0;
+            }
+            """)?
+        // Lean lets a length reach 2^64 - 1, so a step wider than the known gap
+        // to the end may wrap past the limit check. The source verifier caps
+        // lengths at 2^63 - 1 and accepts those two rows; the build must not.
+        for (slack, step, source, safe) in [("7", "8", true, true), ("8", "8", true, true), ("8", "7", true, true),
+            ("6", "8", false, false), ("7", "7", false, false), ("0", "14", false, false),
+            ("7", "9", true, false), ("0", "15", true, false)] {
+            let c = mallow.ir.compile_to_ir(limit_store(slack, step), .None)
+            assert c.diags.is_empty()
+            assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty() == source
+            // Ask Lean directly, without the source verifier in front of it.
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let result = mallow.emit.certify_with_lean(c.ir, xm, .Inproc)
+            assert result.is_ok() == safe
+            if !safe { assert result is .Err(e) && e.message.contains("unproven index bound for 16B access") }
+        }
+    }
+}
+
+priv fn lane_vec(n: u32, w: mallow.isa.MachVecWidth) -> mallow.isa.MachVecOperand {
+    let .Some(reg) = mallow.isa.vec_reg(n.to_u8()) else { assert false; return mallow.isa.MachVecOperand { reg: .V0, w } }
+    mallow.isa.MachVecOperand { reg, w }
+}
+
+priv fn lane_addresses() -> Vec<mallow.isa.MachAddress> {
+    let rows: Vec<mallow.isa.MachAddress> = []
+    let bases: Vec<mallow.isa.MachReg> = [.Rdi, .Rbp, .R12, .R13]
+    for base in bases {
+        for disp in [0i64, 4, 64, 127, 128, 508, 512, 1024, 2147483647] {
+            rows.push(mallow.isa.MachAddress { base: .Some(base), index: .None, scale: 1, disp, global_rid: .None })
+            rows.push(mallow.isa.MachAddress { base: .Some(base), index: .Some(.R9), scale: 4, disp, global_rid: .None })
+        }
+    }
+    rows
+}
+
+// Registers and hints carry no memory obligation, so Lean can certify them all.
+priv fn lane_pure_cases() -> Vec<mallow.isa.MachInsn> {
+    let body: Vec<mallow.isa.MachInsn> = []
+    let widths: Vec<mallow.isa.MachVecWidth> = [.W128, .W256, .W512]
+    let low: Vec<(u32, u32, u32)> = [(0, 1, 2), (9, 2, 11), (3, 12, 5), (15, 14, 13)]
+    let high: Vec<(u32, u32, u32)> = [(17, 18, 19), (31, 0, 30), (1, 16, 2), (4, 5, 24)]
+    let shifts: Vec<mallow.isa.MachVecRRROp> = [.Vpsrlw, .Vpsllw, .Vpsrld, .Vpslld, .Vpsrad]
+    for w in widths {
+        for (d, l, r) in low {
+            for op in shifts { body.push(.VecPure { op: .RRR { op, dst: lane_vec(d, w), lhs: lane_vec(l, w), rhs: lane_vec(r, .W128) } }) }
+            body.push(.VecPure { op: .RRR { op: .Vpackssdw, dst: lane_vec(d, w), lhs: lane_vec(l, w), rhs: lane_vec(r, w) } })
+            if !(w is .W128) {
+                body.push(.VecPure { op: .RRR { op: .Vpermd, dst: lane_vec(d, w), lhs: lane_vec(l, w), rhs: lane_vec(r, w) } })
+            }
+            if w is .W512 { continue }
+            let vex: Vec<mallow.isa.MachVecRRROp> = [.Vpmullw, .Vpackuswb, .Vpcmpgtb, .Vpcmpgtd, .Vaddpd]
+            for op in vex { body.push(.VecPure { op: .RRR { op, dst: lane_vec(d, w), lhs: lane_vec(l, w), rhs: lane_vec(r, w) } }) }
+        }
+        for (d, l, r) in high {
+            for op in shifts { body.push(.VecPure { op: .RRR { op, dst: lane_vec(d, w), lhs: lane_vec(l, w), rhs: lane_vec(r, .W128) } }) }
+            body.push(.VecPure { op: .RRR { op: .Vpackssdw, dst: lane_vec(d, w), lhs: lane_vec(l, w), rhs: lane_vec(r, w) } })
+            if !(w is .W128) {
+                body.push(.VecPure { op: .RRR { op: .Vpermd, dst: lane_vec(d, w), lhs: lane_vec(l, w), rhs: lane_vec(r, w) } })
+            }
+        }
+    }
+    for addr in lane_addresses() { body.push(.Prefetcht0 { addr }) }
+    body
+}
+
+priv fn lane_memory_cases() -> Vec<mallow.isa.MachInsn> {
+    let body: Vec<mallow.isa.MachInsn> = []
+    let vex: Vec<mallow.isa.MachVecMemAluOp> = [.Vpmullw, .Vpackuswb, .Vpcmpgtb, .Vpcmpgtd, .Vaddpd]
+    for addr in lane_addresses() {
+        for op in vex {
+            body.push(.VecAluMem { op, dst: lane_vec(9, .W128), lhs: lane_vec(2, .W128), mem: mallow.isa.MachVecMem { addr, bytes: 16 } })
+            body.push(.VecAluMem { op, dst: lane_vec(1, .W256), lhs: lane_vec(14, .W256), mem: mallow.isa.MachVecMem { addr, bytes: 32 } })
+        }
+        for (d, l) in [(0u32, 1u32), (31, 17)] {
+            body.push(.VecAluMem { op: .Vpdpbusd, dst: lane_vec(d, .W512), lhs: lane_vec(l, .W512), mem: mallow.isa.MachVecMem { addr, bytes: 4 } })
+        }
+    }
+    body
+}
+
+// GAS chooses two-byte VEX when it can. Pin the prefix, and nothing else, so
+// that the .text sections must agree byte for byte.
+priv fn gas_text_bytes(dir: str, xm: mallow.emit.X86Module) -> Vec<u8> needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let src: str = ""
+    for line in mallow.emit.emit_gas(xm).lines() {
+        let text = line.trim()
+        if text.starts_with("v") {
+            let evex = text.contains("zmm")
+            for i in 16..32 { if text.contains("mm$i") { evex = true } }
+            src.push(if evex { "{evex} " } else { "{vex3} " })
+        }
+        src.push("$text\n")
+    }
+    std.sys.write_text("$dir/ref.s", src)?
+    let _ = elf_tool("as", ["--64", "-o", "$dir/ref.o", "$dir/ref.s"])?
+    let _ = elf_tool("objcopy", ["-O", "binary", "-j", ".text", "$dir/ref.o", "$dir/ref.bin"])?
+    std.sys.Fs.read("$dir/ref.bin")?
+}
+
+test "browser and LLM vector forms equal GNU as byte for byte and Lean's own encoder" {
+    provide { std.sys.Host, MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let tmp = std.r#test.TempDir.with_prefix("mw_parity_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let total: u64 = 0
+        for memory in [false, true] {
+            let body = if memory { lane_memory_cases() } else { lane_pure_cases() }
+            total += body.len()
+            body.push(.Ret)
+            assert check_mach_insns(body) is .Ok
+            xm.procs[0].body = .Safe(body.clone())
+            let layout = mallow.emit.encode_x86_proc_bytes(xm.procs[0])?
+            let gas = gas_text_bytes(dir, xm)?
+            assert layout.bytes == gas[0..layout.bytes.len()]
+            for i in layout.bytes.len()..gas.len() { assert gas[i] == 0 || gas[i] == 0x90 }
+            // The disassembler sees one valid instruction at every offset.
+            let dump = elf_tool("objdump", ["-dw", "-M", "intel", "$dir/ref.o"])?
+            assert !dump.contains("(bad)")
+            if !memory {
+                let cert = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+                let elf = mallow.emit.emit_x86_elf64(xm)?
+                assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, elf) is .Ok
+                elf[640] ^= 1
+                assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, elf) is .Rejected
+            }
+        }
+        assert total == 1136
+    }
+}
+
+test "vector shifts by a register count match C for every count" {
+    provide { std.sys.Host, MwCert } {
+        let src: str = "target x86_64(+avx2);\n"
+        for op in ["vpsrlw", "vpsllw", "vpsrld", "vpslld", "vpsrad"] {
+            for (ty, n) in [("v128", 16u32), ("v256", 32)] {
+                src.push("export proc ${op}_$n(m: mut slice<u8>, k: u32) { if m.len < $n { return; } lease x: $ty; lease y: v128; vmovdqu x, [m.ptr]; vmovd y, k; $op x, x, y; vmovdqu [m.ptr], x; vzeroupper; }\n")
+            }
+        }
+        run_certified(src, """
+            #define DECL(op) extern void op##_16(void*,uint64_t,uint32_t), op##_32(void*,uint64_t,uint32_t);
+            DECL(vpsrlw) DECL(vpsllw) DECL(vpsrld) DECL(vpslld) DECL(vpsrad)
+            #define CHECK(op,T,expr) for (int n=16; n<=32; n*=2) { \\
+                T a[32/sizeof(T)], b[32/sizeof(T)]; memcpy(a,seed,32); memcpy(b,seed,32); \\
+                for (unsigned i=0; i<n/sizeof(T); i++) { T v=b[i]; b[i]=(T)(expr); } \\
+                (n==16 ? op##_16 : op##_32)(a,n,k); if (memcmp(a,b,32)) return __LINE__; }
+            int main(void) {
+                uint8_t seed[32];
+                for (int i=0; i<32; i++) seed[i]=i*89+0x71;
+                uint32_t counts[]={0,1,2,7,8,14,15,16,17,30,31,32,33,63,64,255,256,65536,0x80000000u,0xffffffffu};
+                for (unsigned c=0; c<sizeof counts/sizeof *counts; c++) {
+                    uint32_t k=counts[c];
+                    CHECK(vpsrlw,uint16_t, k>15 ? 0 : v>>k)
+                    CHECK(vpsllw,uint16_t, k>15 ? 0 : v<<k)
+                    CHECK(vpsrld,uint32_t, k>31 ? 0 : v>>k)
+                    CHECK(vpslld,uint32_t, k>31 ? 0 : v<<k)
+                    CHECK(vpsrad,int32_t, v>>(k>31 ? 31 : k))
+                }
+                return 0;
+            }
+            """)?
+        // The count stays an XMM register even for YMM and ZMM data.
+        for (ty, count, ok) in [("v256", "v128", true), ("v256", "v256", false), ("v128", "v256", false),
+            ("v512", "v128", true), ("v512", "v512", false)] {
+            let c = mallow.ir.compile_to_ir("${wide_simd_target()} export proc f() { lease x: $ty; lease y: $count; vpsrlw x, x, y; vzeroupper; }", .None)
+            assert c.diags.is_empty()
+            let lowered = try mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))
+            if ok { assert lowered.is_ok() }
+            else { assert lowered is .Err(e) && e.message.contains("shift count from an xmm register") }
+        }
+    }
+}
+
+test "Wasm-lane integer and double vectors match C in register and memory forms" {
+    provide { std.sys.Host, MwCert } {
+        let src: str = "target x86_64(+avx2);\n"
+        for op in ["vpmullw", "vpackuswb", "vpcmpgtb", "vpcmpgtd", "vaddpd"] {
+            for (ty, n) in [("v128", 16u32), ("v256", 32)] {
+                let head = "(d: mut slice<u8>, a: slice<u8>, b: slice<u8>) { if d.len < $n || a.len < $n || b.len < $n { return; } lease x: $ty; vmovdqu x, [a.ptr];"
+                src.push("export proc ${op}_r$n$head lease y: $ty; vmovdqu y, [b.ptr]; $op x, x, y; vmovdqu [d.ptr], x; vzeroupper; }\n")
+                src.push("export proc ${op}_m$n$head $op x, x, [b.ptr]; vmovdqu [d.ptr], x; vzeroupper; }\n")
+            }
+        }
+        run_certified(src, """
+            typedef void fn(void*,uint64_t,const void*,uint64_t,const void*,uint64_t);
+            #define DECL(op) extern fn op##_r16, op##_r32, op##_m16, op##_m32;
+            DECL(vpmullw) DECL(vpackuswb) DECL(vpcmpgtb) DECL(vpcmpgtd) DECL(vaddpd)
+            static uint8_t sat(int16_t v) { return v<0 ? 0 : v>255 ? 255 : v; }
+            #define CHECK(op) for (int n=16; n<=32; n*=2) for (int m=0; m<2; m++) { \\
+                uint8_t out[32]; memset(out,0xa5,32); \\
+                (m ? (n==16 ? op##_m16 : op##_m32) : (n==16 ? op##_r16 : op##_r32))(out,n,a,n,b,n); \\
+                if (memcmp(out,want,n)) return __LINE__; \\
+                for (int i=n; i<32; i++) if (out[i]!=0xa5) return __LINE__; }
+            int main(void) {
+                uint8_t a[32], b[32], want[32];
+                uint32_t r=1;
+                for (int t=0; t<500; t++) {
+                    for (int i=0; i<32; i++) { r=r*1664525u+1013904223u; a[i]=r>>24; r=r*1664525u+1013904223u; b[i]=t%5 ? r>>24 : a[i]; }
+                    int16_t aw[16], bw[16]; int32_t ad[8], bd[8], md[8]; memcpy(aw,a,32); memcpy(bw,b,32); memcpy(ad,a,32); memcpy(bd,b,32);
+                    uint16_t mw[16];
+                    for (int i=0; i<16; i++) mw[i]=(uint32_t)(uint16_t)aw[i]*(uint16_t)bw[i];
+                    memcpy(want,mw,32); CHECK(vpmullw)
+                    for (int l=0; l<2; l++) for (int i=0; i<8; i++) { want[16*l+i]=sat(aw[8*l+i]); want[16*l+8+i]=sat(bw[8*l+i]); }
+                    CHECK(vpackuswb)
+                    for (int i=0; i<32; i++) want[i]=(int8_t)a[i]>(int8_t)b[i] ? 0xff : 0;
+                    CHECK(vpcmpgtb)
+                    for (int i=0; i<8; i++) md[i]=ad[i]>bd[i] ? -1 : 0;
+                    memcpy(want,md,32); CHECK(vpcmpgtd)
+                    double x[4], y[4], s[4];
+                    for (int i=0; i<4; i++) { x[i]=ad[i]*0.37; y[i]=bd[i]*1e-3; s[i]=x[i]+y[i]; }
+                    memcpy(a,x,32); memcpy(b,y,32); memcpy(want,s,32); CHECK(vaddpd)
+                }
+                return 0;
+            }
+            """)?
+        // One byte short of the operand fails in both verifiers.
+        for op in ["vpmullw", "vpackuswb", "vpcmpgtb", "vpcmpgtd", "vaddpd"] {
+            for (reg, n) in [("xmm", 16u32), ("ymm", 32)] {
+                for need in [n, n - 1] {
+                    lane_bound("target x86_64(+avx2); export proc f(p: slice<u8>) { if p.len < $need { return; } $op ${reg}0, ${reg}1, [p.ptr]; vzeroupper; }", need == n)?
+                }
+            }
+            let c = mallow.ir.compile_to_ir("target x86_64; export proc f() { $op xmm0, xmm1, xmm2; }", .None)
+            assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0302")
+        }
+    }
+}
+
+// The source verifier and Lean must reach the same verdict independently.
+priv fn lane_bound(src: str, safe: bool) needs { MwCert }
+    fails { mallow.emit.X86LowerError, mallow.emit.ElfEmitError, mallow.emit.CertError } {
+    let c = mallow.ir.compile_to_ir(src, .None)
+    assert c.diags.is_empty()
+    let diags = verify_module(c.ir, VerifyConfig.default()).diags
+    if safe { assert diags.is_empty() } else { assert has_diag_code(diags, "E0341") }
+    let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+    let cert = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+    let status = check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?)
+    if safe { assert status is .Ok } else { assert status is .Rejected }
+}
+
+test "ZMM VNNI broadcast, permute and pack match C and bound the four-byte load" {
+    provide { std.sys.Host, MwCert } {
+        let src: str = wide_simd_target()
+        src.push("""
+            export proc bcst(d: mut slice<u8>, a: slice<u8>, b: slice<u8>, i: u64) {
+                if d.len < 64 || a.len < 64 || b.len < 4 { return; }
+                lease lim: u64 = b.len - 4;
+                if i > lim { return; }
+                lease acc: v512; lease x: v512;
+                vmovdqu8 acc, [d.ptr]; vmovdqu8 x, [a.ptr];
+                vpdpbusd acc, x, [b.ptr + i]{1to16};
+                vmovdqu8 [d.ptr], acc; vzeroupper;
+            }
+            export proc perm(d: mut slice<u8>, a: slice<u8>, b: slice<u8>) {
+                if d.len < 64 || a.len < 64 || b.len < 64 { return; }
+                lease x: v512; lease y: v512;
+                vmovdqu8 x, [a.ptr]; vmovdqu8 y, [b.ptr];
+                vpermd x, x, y; vmovdqu8 [d.ptr], x; vzeroupper;
+            }
+            export proc pack(d: mut slice<u8>, a: slice<u8>, b: slice<u8>) {
+                if d.len < 64 || a.len < 64 || b.len < 64 { return; }
+                lease x: v512; lease y: v512;
+                vmovdqu8 x, [a.ptr]; vmovdqu8 y, [b.ptr];
+                vpackssdw x, x, y; vmovdqu8 [d.ptr], x; vzeroupper;
+            }
+            """)
+        run_certified(src, """
+            extern void bcst(void*,uint64_t,const void*,uint64_t,const void*,uint64_t,uint64_t);
+            extern void perm(void*,uint64_t,const void*,uint64_t,const void*,uint64_t);
+            extern void pack(void*,uint64_t,const void*,uint64_t,const void*,uint64_t);
+            static int16_t sat(int32_t v) { return v<-32768 ? -32768 : v>32767 ? 32767 : v; }
+            int main(void) {
+                if (!__builtin_cpu_supports("avx512vnni") || !__builtin_cpu_supports("avx512bw")) return 0;
+                uint8_t a[64], b[64]; int32_t d[16], want[16], ad[16], bd[16]; int16_t half[32];
+                uint32_t r=7;
+                for (int t=0; t<500; t++) {
+                    for (int i=0; i<64; i++) { r=r*1664525u+1013904223u; a[i]=r>>24; r=r*1664525u+1013904223u; b[i]=r>>24; }
+                    if (t&1) for (int i=0; i<64; i+=4) { a[i+2]=a[i+3]=a[i+1]&0x80 ? 255 : 0; }
+                    memcpy(ad,a,64); memcpy(bd,b,64);
+                    for (uint64_t at=0; at<62; at++) {
+                        for (int i=0; i<16; i++) {
+                            d[i]=want[i]=i*1000-t;
+                            if (at<=60) for (int k=0; k<4; k++) want[i]+=a[4*i+k]*(int8_t)b[at+k];
+                        }
+                        bcst(d,64,a,64,b,64,at);
+                        if (memcmp(d,want,64)) return 1;
+                    }
+                    for (int i=0; i<16; i++) want[i]=bd[ad[i]&15];
+                    perm(d,64,a,64,b,64); if (memcmp(d,want,64)) return 2;
+                    for (int l=0; l<4; l++) for (int i=0; i<4; i++) { half[8*l+i]=sat(ad[4*l+i]); half[8*l+4+i]=sat(bd[4*l+i]); }
+                    pack(d,64,a,64,b,64); if (memcmp(d,half,64)) return 3;
+                }
+                return 0;
+            }
+            """)?
+        for slack in [4u32, 3] {
+            lane_bound("${wide_simd_target()} export proc f(p: slice<u8>, i: u64) { if p.len < 4 { return; } lease lim: u64 = p.len - $slack; if i > lim { return; } vpdpbusd zmm17, zmm18, [p.ptr + i]{1to16}; vzeroupper; }", slack == 4)?
+        }
+        for (feature, stmt) in [("+avx512f", "vpackssdw zmm1, zmm2, zmm3"), ("+avx2", "vpermd zmm1, zmm2, zmm3"),
+            ("+avx2", "vpermd xmm1, xmm2, xmm3")] {
+            let c = mallow.ir.compile_to_ir("target x86_64($feature); export proc f() { $stmt; vzeroupper; }", .None)
+            let rejected = has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0302")
+            assert rejected || (try mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))) is .Err(_)
+        }
+    }
+}
+
+test "prefetcht0 needs no bounds proof, never faults and leaves registers alone" {
+    provide { std.sys.Host, MwCert } {
+        // Machine level: arbitrary addresses, including RIP-relative ones and
+        // a base that the entry policy knows nothing about.
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc hint(a: u64, i: u64) -> u64 { return a; }", .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+        let hinted: Vec<mallow.isa.MachInsn> = []
+        for (index, scale, disp) in [(false, 1u8, 0i64), (false, 1, -129), (true, 8, 2147483647), (true, 1, 64)] {
+            hinted.push(.Prefetcht0 { addr: mallow.isa.MachAddress { base: .Some(.Rdi),
+                index: if index { .Some(.Rsi) } else { .None }, scale, disp, global_rid: .None } })
+        }
+        for ins in body { hinted.push(ins.clone()) }
+        xm.procs[0].body = .Safe(hinted)
+        let report = mallow.emit.certify_with_lean(c.ir, xm, .Inproc)?
+        assert mallow.emit.emit_gas(xm).contains("prefetcht0 byte ptr [rdi")
+        let .Some(bytes) = report.verified_elf else { assert false; return }
+        link_native(bytes, """
+            extern uint64_t hint(uint64_t, uint64_t);
+            int main(void) {
+                uint64_t rows[]={0,1,4095,0x7fffffffffff,0x800000000000,0xffff800000000000,UINT64_MAX};
+                for (int i=0; i<7; i++) for (int j=0; j<7; j++) if (hint(rows[i],rows[j])!=rows[i]) return 1;
+                return 0;
+            }
+            """)?
+
+        // IR level: the address operands are ordinary SSA inputs and the op
+        // takes no vector register, even at full register pressure.
+        let source: str = "target x86_64(+avx2);\nexport proc sum(p: slice<u8>, i: u64) -> u64 {\n if p.len < 32 { return 7; }\n"
+        for k in 0..16 { source.push(" lease v$k: v256; vmovdqu v$k, [p.ptr];\n") }
+        source.push(" vmovd xmm(v0), [p.ptr + i*8 + 4096];\n")
+        for k in 1..16 { source.push(" vpaddb v1, v1, v$k;\n") }
+        source.push(" vzeroupper; return i; }")
+        let d = mallow.ir.compile_to_ir(source, .None)
+        assert d.diags.is_empty()
+        let changed: u64 = 0
+        for op in mut d.ir.procs[0].ops {
+            if op is .SimdLoad { base, index, scale, disp, mnemonic: "vmovd", .. } {
+                op = .SimdLoad { mnemonic: "prefetcht0", dst_vec: "", lhs_vec: .None, mask: .None, zeroing: false,
+                    aligned: false, bytes: 0, base, index, scale, disp }
+                changed += 1
+            }
+        }
+        assert changed == 1
+        let low = mallow.emit.lower_to_x86(d.ir, analyze_callgraph(d.ir, 0))?
+        let gas = mallow.emit.emit_gas(low)
+        assert gas.contains("prefetcht0 byte ptr [rdi + rdx*8 + 4096]")
+        let object = mallow.emit.certify_with_lean(d.ir, low, .Inproc)?
+        let .Some(code) = object.verified_elf else { assert false; return }
+        link_native(code, """
+            extern uint64_t sum(const void *, uint64_t, uint64_t);
+            int main(void) {
+                uint8_t p[32]={0};
+                return sum(p,32,UINT64_MAX/9)!=UINT64_MAX/9 || sum(p,32,0)!=0 || sum(p,31,5)!=7;
+            }
+            """)?
+
+        // Neither a register operand nor an RSP base reaches the encoder.
+        for bad in ["prefetcht0 i", "prefetcht0"] {
+            let e = mallow.ir.compile_to_ir("target x86_64; export proc f(i: u64) { $bad; }", .None)
+            assert !e.diags.is_empty() || has_diag_code(verify_module(e.ir, VerifyConfig.default()).diags, "E0302")
+        }
+        assert probe_mach_stream(mallow.isa.encode_mach_stream([.Prefetcht0 { addr: mallow.isa.MachAddress {
+            base: .Some(.Rsp), index: .None, scale: 1, disp: 0, global_rid: .None } }])) is .Err(.Rejected)
+    }
+}
+
+test "check and build share one x86 verdict, including unsafe neighbors" {
+    provide { std.sys.Host, MwCert } {
+        let lane = "export proc lane(m: mut slice<u8>, k: u32) { if m.len < 16 { return; } lease x: v128; lease y: v128; vmovdqu x, [m.ptr]; vmovd y, k; vpsrlw x, x, y; vmovdqu [m.ptr], x; }"
+        for (extra, whole) in [("", true), ("unsafe proc raw() { syscall; }", false),
+            ("proc block() { <Unsafe> nop; </Unsafe> }", false)] {
+            for (body, accept) in [(lane.clone(), true),
+                (lane.replace("y: v128", "y: v256").replace("vmovd y, k;", "vmovdqu y, [m.ptr];").replace("m.len < 16", "m.len < 32"), false)] {
+                let ws = check_workspace_sources([WorkspaceSource { path: "m.mlw", src: "target x86_64(+avx2);\n$extra\n$body" }], .None)
+                assert ws.diags.is_empty()
+                let check = check_module_x86(ws.modules, 0)
+                let ir = ws.modules[0].ir
+                let build: Result<CheckedX86Build, mallow.emit.CertError> = match try mallow.emit.lower_to_x86(ir, analyze_callgraph(ir, 0)) {
+                    .Ok(xm) => check_build_x86(ws.modules, xm)
+                    .Err(e) => .Err(mallow.emit.CertError { message: e.message })
+                }
+                assert check.is_ok() == accept && build.is_ok() == accept
+                if check is .Ok(x) && build is .Ok(y) {
+                    assert x.safe_count == 1 && y.safe_count == 1
+                    // Only a whole safe module has a publishable object.
+                    assert x.verified_elf.is_some() == whole && x.verified_elf == y.verified_elf
+                }
+                if check is .Err(x) && build is .Err(y) { assert x.message == y.message }
+            }
+        }
+        // A mixed module still sends its safe operands through the encoder.
+        let c = mallow.ir.compile_to_ir("target x86_64(+avx2); unsafe proc raw() { syscall; } export proc f() {}", .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let y = lane_vec(1, .W256)
+        for pr in mut xm.procs {
+            if pr.body is .Safe(_) { pr.body = .Safe([.VecPure { op: .RRR { op: .Vpsrlw, dst: y, lhs: y, rhs: y } }, .Ret]) }
+        }
+        let result = mallow.emit.certify_with_lean(c.ir, xm, .Inproc)
+        assert result is .Err(e) && e.message.contains("invalid vector RRR widths")
+    }
+}
+
+@timeout(ms: 90000)
+test "a large interpreter dispatch loop converges beyond the former step cap" {
+    let handlers: u64 = 520
+    let src: str = """
+        target x86_64;
+        export proc run(code: slice<u8>) -> u64 {
+            lease pc: u64 = 0;
+            lease acc: u64 = 0;
+            while pc < code.len {
+                lease op: u8 = code[pc];
+                pc += 1;
+        """
+    for i in 0..handlers { src.push("if op == ${i % 250} { acc ^= 1; }\n") }
+    src.push("} return acc; }")
+    let c = mallow.ir.compile_to_ir(src, .None)
+    assert c.diags.is_empty()
+    assert has_diag_code(verify_module(c.ir, VerifyConfig { max_steps: 4096 }).diags, "E0341")
+    let report = verify_module(c.ir, VerifyConfig.default())
+    assert report.diags.is_empty() && report.total_checks == 1 && report.elided_checks == 1
 }

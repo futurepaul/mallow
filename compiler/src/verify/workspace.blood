@@ -308,6 +308,17 @@ pub fn check_workspace_paths(
             report.cert_messages.push("CERTIFY SKIPPED (no safe x86_64 procs): ${m.path}")
             continue
         }
+        if mode is .Inproc {
+            match check_module_x86(report.modules, m.module_id.to_u64()) {
+                .Ok(done) => report.cert_messages.push("CERTIFIED OK (${done.safe_count} safe proc(s), ${m.ir.procs.len() - done.safe_count} unsafe skipped): ${m.path}")
+                .Err(ce) => {
+                    let msg = "workspace --certify failed on '${m.path}': ${ce.message}"
+                    report.diags.push(mallow.diag.Diag.at("E0512", mallow.diag.Span.zero(), msg))
+                    report.error_details.push("error[certify]: $msg\n")
+                }
+            }
+            continue
+        }
         let (xm, policy) = workspace_cert_code(report.modules, m.module_id.to_u64(), .None) catch {
             mallow.emit.X86LowerError { message } => {
                 let msg = "x86 lowering failed on '${m.path}': $message"
@@ -348,7 +359,26 @@ pub struct CheckedX86Build {
 pub fn check_build_x86(
     modules: Vec<WorkspaceModuleResult>, xm: mallow.emit.X86Module
 ) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let ir = modules[0].ir
+    certify_x86_root(modules, 0, xm)
+}
+
+/// The one acceptance decision shared by `check --certify-inproc` and `build`.
+/// Both lower the root here, encode its ELF64 bytes, and give Lean those
+/// bytes along with the certificate, so neither accepts what the other rejects.
+pub fn check_module_x86(
+    modules: Vec<WorkspaceModuleResult>, root: u64
+) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let m = modules[root]
+    let xm = mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id)) catch {
+        mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
+    }
+    certify_x86_root(modules, root, xm)
+}
+
+priv fn certify_x86_root(
+    modules: Vec<WorkspaceModuleResult>, root: u64, xm: mallow.emit.X86Module
+) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ir = modules[root].ir
     let safe_count: u64 = 0
     for pr in ir.procs {
         if pr.kind is .Gpu | .Unsafe || pr.has_unsafe_block { continue }
@@ -366,7 +396,7 @@ pub fn check_build_x86(
     let result = if modules.len() == 1 && safe_count == xm.procs.len() {
         mallow.emit.certify_with_lean(ir, xm, .Inproc)
     } else {
-        let (linked, policy) = workspace_cert_code(modules, 0, .Some(xm.clone())) catch {
+        let (linked, policy) = workspace_cert_code(modules, root, .Some(xm.clone())) catch {
             mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
         }
         if linked.procs.any({ pr => pr.body is .Unsafe { declared: false, .. } }) {

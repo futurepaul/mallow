@@ -419,6 +419,13 @@ priv fn rrr_opcode(op: mallow.isa.MachVecRRROp) -> u16 {
         .Vpminsw => 0x1ea
         .Vpmaxsw => 0x1ee
         .Vpcmpgtw => 0x165
+        .Vpsllw => 0x1f1
+        .Vpsrlw => 0x1d1
+        .Vpmullw => 0x1d5
+        .Vpackuswb => 0x167
+        .Vpcmpgtb => 0x164
+        .Vpcmpgtd => 0x166
+        .Vaddpd => 0x158
         .Vmovss | .Vmovsd => 0x110
         .Vdivss => 0x15e
         .Vaddss | .Vaddps => 0x158
@@ -494,7 +501,7 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
             c.vector(opcode, pp, op is .Vmovdqa64 | .Vmovdqu64, dst, 0, .Reg(vr(src)), 64)?
         }
         .RRR { op, dst, lhs, rhs } => {
-            let shift = op is .Vpslld | .Vpsrld | .Vpsrad
+            let shift = op.count_shift()
             require_encoding(dst.w == lhs.w && rhs.w == (if shift { .W128 } else { dst.w }), "invalid vector RRR widths")?
             require_encoding(op.width_ok(dst.w), "invalid vector ALU width")?
             c.vector(rrr_opcode(op), rrr_prefix(op), false, dst, vr(lhs), .Reg(vr(rhs)), 64)?
@@ -544,6 +551,7 @@ priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { El
                 .Mfence => 0xf0
             })
         }
+        .Prefetcht0 { addr } => c.legacy(.W32, 0x0f18, 1, .Mem(addr), false, false)?
         .MovReg { w, dst, src } => c.pair(w, 0x88, gpr(src), rm(dst))?
         .MovImm { w, dst, imm } => {
             if w is .W64 && fits_i32(imm) {

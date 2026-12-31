@@ -68,3 +68,85 @@ run_cmd do
           let ins := MachInsn.cmovReg cond w regs[d] regs[s]
           unless (X86.encodeMachInsnBytes 0 ins).map (·.bytes.data) == some want do
             throwError "Invalid cmov encoding for {repr cond} {repr w} destination {d} source {s}"
+
+-- Bytes copied from GNU as (VEX rows with the {vex3} prefix). The emitter is checked against the
+-- same assembler separately, so neither encoder can drift alone.
+open Lean MallowCert in
+run_cmd do
+  let golden : List (MachInsn × Array UInt8) := [
+    (.vecPure (.rrr .vpsrlw ⟨.v1, .w128⟩ ⟨.v2, .w128⟩ ⟨.v11, .w128⟩),
+      #[0xc4, 0xc1, 0x69, 0xd1, 0xcb]),
+    (.vecPure (.rrr .vpsllw ⟨.v9, .w256⟩ ⟨.v2, .w256⟩ ⟨.v11, .w128⟩),
+      #[0xc4, 0x41, 0x6d, 0xf1, 0xcb]),
+    (.vecPure (.rrr .vpsrld ⟨.v9, .w256⟩ ⟨.v10, .w256⟩ ⟨.v3, .w128⟩),
+      #[0xc4, 0x61, 0x2d, 0xd2, 0xcb]),
+    (.vecPure (.rrr .vpslld ⟨.v9, .w128⟩ ⟨.v10, .w128⟩ ⟨.v3, .w128⟩),
+      #[0xc4, 0x61, 0x29, 0xf2, 0xcb]),
+    (.vecPure (.rrr .vpsrad ⟨.v1, .w256⟩ ⟨.v2, .w256⟩ ⟨.v15, .w128⟩),
+      #[0xc4, 0xc1, 0x6d, 0xe2, 0xcf]),
+    (.vecPure (.rrr .vpsrlw ⟨.v17, .w256⟩ ⟨.v18, .w256⟩ ⟨.v19, .w128⟩),
+      #[0x62, 0xa1, 0x6d, 0x20, 0xd1, 0xcb]),
+    (.vecPure (.rrr .vpsllw ⟨.v17, .w128⟩ ⟨.v2, .w128⟩ ⟨.v3, .w128⟩),
+      #[0x62, 0xe1, 0x6d, 0x08, 0xf1, 0xcb]),
+    (.vecPure (.rrr .vpsrld ⟨.v31, .w512⟩ ⟨.v16, .w512⟩ ⟨.v8, .w128⟩),
+      #[0x62, 0x41, 0x7d, 0x40, 0xd2, 0xf8]),
+    (.vecPure (.rrr .vpslld ⟨.v1, .w256⟩ ⟨.v2, .w256⟩ ⟨.v30, .w128⟩),
+      #[0x62, 0x91, 0x6d, 0x28, 0xf2, 0xce]),
+    (.vecPure (.rrr .vpsrad ⟨.v1, .w512⟩ ⟨.v2, .w512⟩ ⟨.v3, .w128⟩),
+      #[0x62, 0xf1, 0x6d, 0x48, 0xe2, 0xcb]),
+    (.vecPure (.rrr .vpermd ⟨.v17, .w512⟩ ⟨.v30, .w512⟩ ⟨.v9, .w512⟩),
+      #[0x62, 0xc2, 0x0d, 0x40, 0x36, 0xc9]),
+    (.vecPure (.rrr .vpackssdw ⟨.v31, .w512⟩ ⟨.v2, .w512⟩ ⟨.v19, .w512⟩),
+      #[0x62, 0x21, 0x6d, 0x48, 0x6b, 0xfb]),
+    (.vecPure (.rrr .vpmullw ⟨.v9, .w256⟩ ⟨.v10, .w256⟩ ⟨.v11, .w256⟩),
+      #[0xc4, 0x41, 0x2d, 0xd5, 0xcb]),
+    (.vecPure (.rrr .vpackuswb ⟨.v9, .w128⟩ ⟨.v10, .w128⟩ ⟨.v11, .w128⟩),
+      #[0xc4, 0x41, 0x29, 0x67, 0xcb]),
+    (.vecPure (.rrr .vpcmpgtb ⟨.v1, .w256⟩ ⟨.v2, .w256⟩ ⟨.v11, .w256⟩),
+      #[0xc4, 0xc1, 0x6d, 0x64, 0xcb]),
+    (.vecPure (.rrr .vpcmpgtd ⟨.v1, .w128⟩ ⟨.v2, .w128⟩ ⟨.v11, .w128⟩),
+      #[0xc4, 0xc1, 0x69, 0x66, 0xcb]),
+    (.vecPure (.rrr .vaddpd ⟨.v1, .w256⟩ ⟨.v2, .w256⟩ ⟨.v11, .w256⟩),
+      #[0xc4, 0xc1, 0x6d, 0x58, 0xcb]),
+    (.vecAluMem .vpmullw ⟨.v1, .w128⟩ ⟨.v2, .w128⟩ ⟨⟨some .r8, some .r15, 4, 64, none⟩, 16⟩,
+      #[0xc4, 0x81, 0x69, 0xd5, 0x4c, 0xb8, 0x40]),
+    (.vecAluMem .vpackuswb ⟨.v1, .w256⟩ ⟨.v2, .w256⟩ ⟨⟨some .r8, some .r15, 4, 64, none⟩, 32⟩,
+      #[0xc4, 0x81, 0x6d, 0x67, 0x4c, 0xb8, 0x40]),
+    (.vecAluMem .vpcmpgtb ⟨.v1, .w128⟩ ⟨.v2, .w128⟩ ⟨⟨some .r8, some .r15, 4, 64, none⟩, 16⟩,
+      #[0xc4, 0x81, 0x69, 0x64, 0x4c, 0xb8, 0x40]),
+    (.vecAluMem .vpcmpgtd ⟨.v1, .w256⟩ ⟨.v2, .w256⟩ ⟨⟨some .r8, some .r15, 4, 64, none⟩, 32⟩,
+      #[0xc4, 0x81, 0x6d, 0x66, 0x4c, 0xb8, 0x40]),
+    (.vecAluMem .vaddpd ⟨.v1, .w256⟩ ⟨.v2, .w256⟩ ⟨⟨some .r8, some .r15, 4, 64, none⟩, 32⟩,
+      #[0xc4, 0x81, 0x6d, 0x58, 0x4c, 0xb8, 0x40]),
+    (.vecAluMem .vpdpbusd ⟨.v17, .w512⟩ ⟨.v30, .w512⟩ ⟨⟨some .r8, some .r15, 4, 64, none⟩, 4⟩,
+      #[0x62, 0x82, 0x0d, 0x50, 0x50, 0x4c, 0xb8, 0x10]),
+    (.prefetcht0 ⟨some .rdi, none, 1, 0, none⟩,
+      #[0x0f, 0x18, 0x0f]),
+    (.prefetcht0 ⟨some .r8, some .r15, 4, 64, none⟩,
+      #[0x43, 0x0f, 0x18, 0x4c, 0xb8, 0x40]),
+    (.prefetcht0 ⟨some .r13, none, 1, 0, none⟩,
+      #[0x41, 0x0f, 0x18, 0x4d, 0x00]),
+    (.prefetcht0 ⟨some .r12, none, 1, (-129), none⟩,
+      #[0x41, 0x0f, 0x18, 0x8c, 0x24, 0x7f, 0xff, 0xff, 0xff])]
+  for (ins, want) in golden do
+    unless ins.wellFormed do throwError "Rejected instruction {repr ins}"
+    unless (X86.encodeMachInsnBytes 0 ins).map (·.bytes.data) == some want do
+      throwError "Encoding differs from GNU as for {repr ins}"
+  let x : Mach.VecOperand := ⟨.v1, .w128⟩
+  let y : Mach.VecOperand := ⟨.v2, .w256⟩
+  let z : Mach.VecOperand := ⟨.v3, .w512⟩
+  let hi : Mach.VecOperand := ⟨.v16, .w128⟩
+  let a : Mach.Address := ⟨some .rdi, none, 1, 0, none⟩
+  let bad : List MachInsn := [
+    -- The count is never as wide as the data.
+    .vecPure (.rrr .vpsrlw y y y), .vecPure (.rrr .vpslld z z z), .vecPure (.rrr .vpsllw y x x),
+    .vecPure (.rrr .vpermd x x x), .vecPure (.rrr .vpackssdw z z y),
+    -- These have no certified EVEX form.
+    .vecPure (.rrr .vpmullw z z z), .vecPure (.rrr .vpcmpgtb hi x x), .vecPure (.rrr .vaddpd x x hi),
+    .vecAluMem .vpackuswb hi hi ⟨a, 16⟩, .vecAluMem .vpcmpgtd z z ⟨a, 64⟩,
+    .vecAluMem .vaddpd y y ⟨a, 16⟩, .vecAluMem .vpdpbusd z z ⟨a, 8⟩, .vecAluMem .vpdpbusd y y ⟨a, 4⟩,
+    .prefetcht0 { a with base := some .rsp }, .prefetcht0 { a with scale := 3 },
+    .prefetcht0 { a with disp := 2147483648 }]
+  for ins in bad do
+    if ins.wellFormed then throwError "Accepted invalid instruction {repr ins}"
+  logInfo m!"Checked {golden.length} encodings against GNU as and {bad.length} invalid forms"

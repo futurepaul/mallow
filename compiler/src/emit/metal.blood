@@ -1,0 +1,40 @@
+namespace mallow.emit
+
+/// One Metal compute entry with independent source policy and typed witness.
+pub struct MetalArtifact {
+    pub entry: str
+    pub policy: Vec<u8>
+    pub cert: Vec<u8>
+    pub msl: Vec<u8>
+}
+
+// The compute targets use the same policy fields and typed SSA operations.
+// Reuse the IR walker directly, before any SPIR-V assembly or checking.
+// Distinct wire tags prevent cross-target certificate or policy substitution.
+priv fn shader_witness(ir: mallow.ir.IrModule, policy_tag: str, cert_tag: str) -> Result<(str, Vec<u8>, Vec<u8>), str> {
+    let entries = ir.procs.filter { pr => pr.kind is .Gpu }
+    if entries.len() != 1 { return .Err("expected exactly one gpu proc") }
+    let pr = entries[0]
+    let policy = spv_policy(ir.index, pr) catch { SpvError { message } => return .Err(message) }
+    let cert = spv_certificate(ir.index, pr) catch { SpvError { message } => return .Err(message) }
+    for i in 0..4 {
+        policy[i] = policy_tag.byte(i)
+        cert[i] = cert_tag.byte(i)
+    }
+    .Ok((pr.name.clone(), policy, cert))
+}
+
+/// Return only the exact Metal source accepted by the in-process verifier.
+pub fn emit_metal_artifact(ir: mallow.ir.IrModule) -> Result<MetalArtifact, str> needs { mallow.verify.MwCert } {
+    let (entry, policy, cert) = match shader_witness(ir, "MTP1", "MTC1") {
+        .Ok(parts) => parts
+        .Err(msg) => return .Err(msg)
+    }
+    let msl = Vec.filled(131072, 0u8)
+    let n = mallow.verify.MwCert.encode_metal(policy, cert, mut msl)
+    if n == 0 { return .Err(mallow.verify.mach_check_error(.ParseError)) }
+    msl.truncate(n.to_u64())
+    let status = mallow.verify.check_metal_object_inproc(policy, cert, msl)
+    if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
+    .Ok(MetalArtifact { entry, policy, cert, msl })
+}

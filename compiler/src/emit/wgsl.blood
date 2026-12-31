@@ -1,0 +1,24 @@
+namespace mallow.emit
+
+/// One WGSL compute entry with independent source policy and typed witness.
+pub struct WgslArtifact {
+    pub entry: str
+    pub policy: Vec<u8>
+    pub cert: Vec<u8>
+    pub wgsl: Vec<u8>
+}
+
+/// Return only the exact WGSL source accepted by the in-process verifier.
+pub fn emit_wgsl_artifact(ir: mallow.ir.IrModule) -> Result<WgslArtifact, str> needs { mallow.verify.MwCert } {
+    let (entry, policy, cert) = match shader_witness(ir, "WGP1", "WGC1") {
+        .Ok(parts) => parts
+        .Err(msg) => return .Err(msg)
+    }
+    let wgsl = Vec.filled(131072, 0u8)
+    let n = mallow.verify.MwCert.encode_wgsl(policy, cert, mut wgsl)
+    if n == 0 { return .Err(mallow.verify.mach_check_error(.ParseError)) }
+    wgsl.truncate(n.to_u64())
+    let status = mallow.verify.check_wgsl_object_inproc(policy, cert, wgsl)
+    if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
+    .Ok(WgslArtifact { entry, policy, cert, wgsl })
+}

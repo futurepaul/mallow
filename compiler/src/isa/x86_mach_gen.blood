@@ -1,4 +1,4 @@
-// GENERATED FROM lean/MallowCert/Mach.lean — DO NOT EDIT BY HAND
+// GENERATED FROM lean/MallowCert/{Mach,Object}.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
 pub const MACH_WIRE_MAGIC: u32 = 827152205
@@ -2281,6 +2281,1130 @@ pub fn MachVecMemAluOp.rrr(op: MachVecMemAluOp) -> MachVecRRROp {
         .Vpcmpgtd => .Vpcmpgtd
         .Vaddpd => .Vaddpd
     }
+}
+
+/// One pending patch per instruction, with offsets into the caller's buffer.
+@derive(Copy, Eq, Show)
+pub enum X86Patch {
+    None
+    Invalid
+    Global { offset: u64, id: u32, addend: i64 }
+    Callee { offset: u64, id: u32, addend: i64 }
+    Branch(u32)
+}
+
+@derive(Copy)
+pub enum X86RM {
+    Reg(u8)
+    Mem(MachAddress)
+}
+
+priv fn x86_le(mut buf: std.bytes.Bytes, n: u32, value: u64) {
+    for i in 0..n { buf.push_byte((value >> (8 * i)).to_u8()) }
+}
+
+priv fn x86_wide(w: MachWidth) -> bool {
+    ((w == MachWidth.W32) || (w == MachWidth.W64))
+}
+
+priv fn x86_scale_ok(s: u8) -> bool {
+    ((((s == 1u8) || (s == 2u8)) || (s == 4u8)) || (s == 8u8))
+}
+
+priv fn x86_disp_ok(d: i64) -> bool {
+    ((d >= -0x80000000i64) && (d <= 0x7fffffffi64))
+}
+
+pub fn x86_imm_ok(w: MachWidth, i: i64) -> bool {
+    match w {
+        .W8 => ((i >= -0x80i64) && (i <= 0xffi64))
+        .W16 => ((i >= -0x8000i64) && (i <= 0xffffi64))
+        .W32 => ((i >= -0x80000000i64) && (i <= 0xffffffffi64))
+        .W64 => x86_disp_ok(i)
+    }
+}
+
+priv fn x86_is_shift(x: MachAluOp) -> bool {
+    match x {
+        .Add | .Sub | .And | .Or | .Xor => false
+        .Shl | .Shr | .Sar => true
+    }
+}
+
+priv fn x86_vec_operand_vex(v: MachVecOperand) -> bool {
+    ((v.reg.number() < 0x10u8) && (v.w != MachVecWidth.W512))
+}
+
+priv fn x86_vec_load_op_mask_lane(x: MachVecLoadOp) -> u32 {
+    match x {
+        .Vmovdqa | .Vmovdqu | .Vmovd | .Vmovq | .Vpmovzxbd | .Vpmovzxbw | .Vpbroadcastb | .Vpbroadcastw
+        | .Vpbroadcastd | .Vpbroadcastq | .Movd | .Movq | .Vmovss | .Vmovaps | .Vbroadcastss | .Vmovdqa32
+        | .Vmovdqa64 | .Movss | .Movsd | .Vmovsd | .Vpmovsxbd | .Vpmovsxbw | .Vcvtph2ps | .Vcvtdq2ps
+        | .Vcvtps2dq | .Vsqrtps | .Vbroadcasti128 => 0u32
+        .Vmovups | .Vmovdqu32 => 4u32
+        .Vmovdqu8 => 1u32
+        .Vmovdqu64 => 8u32
+    }
+}
+
+priv fn x86_vec_store_op_mask_lane(x: MachVecStoreOp) -> u32 {
+    match x {
+        .Vmovdqa | .Vmovdqu | .Vmovd | .Vmovq | .Movd | .Movq | .Vmovss | .Vmovaps | .Vmovdqa32
+        | .Vmovdqa64 | .Movss | .Movsd | .Vmovsd | .Vpmovdb => 0u32
+        .Vmovups | .Vmovdqu32 => 4u32
+        .Vmovdqu8 => 1u32
+        .Vmovdqu64 => 8u32
+    }
+}
+
+priv fn x86_vec_rrrop_count_shift(x: MachVecRRROp) -> bool {
+    match x {
+        .Vpand | .Vpandn | .Vpor | .Vpxor | .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq | .Vpaddb
+        | .Vpaddw | .Vpaddd | .Vpaddq | .Vpsubb | .Vpsubw | .Vpsubd | .Vpsubq | .Vpmulld | .Vpmaddubsw
+        | .Vpmaddwd | .Vpsadbw | .Vpshufb | .Vpunpcklbw | .Vpunpckhbw | .Vpminub | .Vpmaxub | .Vpminsd
+        | .Vpmaxsd | .Vpminsw | .Vpmaxsw | .Vpcmpgtw | .Vaddss | .Vsubss | .Vmulss | .Vminss | .Vmaxss
+        | .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps | .Vfmadd231ps | .Vpandd | .Vpord | .Vpxord
+        | .Vdivss | .Vmovss | .Vmovsd | .Vpdpbusd | .Vpsignb | .Vdivps | .Vpackssdw | .Vpacksswb
+        | .Vpermd | .Vpmullw | .Vpackuswb | .Vpcmpgtb | .Vpcmpgtd | .Vaddpd | .Vpunpcklwd | .Vpunpckhwd
+        | .Vpunpckldq | .Vpunpckhdq | .Vpunpcklqdq | .Vpunpckhqdq | .Vpackusdw | .Vpmulhrsw | .Vpmulhuw
+        | .Vpmulhw | .Vpmuludq | .Vpavgb | .Vpaddsw | .Vpaddusb | .Vpsubsw | .Vpsubusb | .Vpmaxsb
+        | .Vpminsb | .Vpminuw | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd => false
+        .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => true
+    }
+}
+
+priv fn x86_vec_rrrop_evex_ok(x: MachVecRRROp) -> bool {
+    match x {
+        .Vpand | .Vpandn | .Vpor | .Vpxor | .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq | .Vpaddq
+        | .Vpsubw | .Vpsubq | .Vpsadbw | .Vpunpcklbw | .Vpunpckhbw | .Vpminub | .Vpmaxub | .Vpminsw
+        | .Vpmaxsw | .Vpcmpgtw | .Vaddss | .Vsubss | .Vmulss | .Vminss | .Vmaxss | .Vpandd | .Vpord
+        | .Vpxord | .Vdivss | .Vmovss | .Vmovsd | .Vpsignb | .Vpacksswb | .Vpmullw | .Vpackuswb
+        | .Vpcmpgtb | .Vpcmpgtd | .Vaddpd | .Vpunpcklwd | .Vpunpckhwd | .Vpunpckldq | .Vpunpckhdq
+        | .Vpunpcklqdq | .Vpunpckhqdq | .Vpackusdw | .Vpmulhrsw | .Vpmulhuw | .Vpmulhw | .Vpmuludq
+        | .Vpavgb | .Vpaddsw | .Vpaddusb | .Vpsubsw | .Vpsubusb | .Vpmaxsb | .Vpminsb | .Vpminuw
+        | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd => false
+        .Vpaddb | .Vpaddw | .Vpaddd | .Vpsubb | .Vpsubd | .Vpmulld | .Vpmaddubsw | .Vpmaddwd | .Vpshufb
+        | .Vpslld | .Vpsrld | .Vpsrad | .Vpminsd | .Vpmaxsd | .Vaddps | .Vsubps | .Vmulps | .Vminps
+        | .Vmaxps | .Vfmadd231ps | .Vpdpbusd | .Vdivps | .Vpackssdw | .Vpermd | .Vpsllw | .Vpsrlw
+        | .Vpsraw => true
+    }
+}
+
+priv fn x86_vec_rrrop_width_ok(op: MachVecRRROp, w: MachVecWidth) -> bool {
+    match op {
+        .Vpand => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpand))
+        .Vpandn => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpandn))
+        .Vpor => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpor))
+        .Vpxor => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpxor))
+        .Vpcmpeqb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpcmpeqb))
+        .Vpcmpeqw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpcmpeqw))
+        .Vpcmpeqd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpcmpeqd))
+        .Vpcmpeqq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpcmpeqq))
+        .Vpaddb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpaddb))
+        .Vpaddw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpaddw))
+        .Vpaddd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpaddd))
+        .Vpaddq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpaddq))
+        .Vpsubb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsubb))
+        .Vpsubw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsubw))
+        .Vpsubd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsubd))
+        .Vpsubq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsubq))
+        .Vpmulld => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmulld))
+        .Vpmaddubsw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmaddubsw))
+        .Vpmaddwd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmaddwd))
+        .Vpsadbw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsadbw))
+        .Vpshufb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpshufb))
+        .Vpunpcklbw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpcklbw))
+        .Vpunpckhbw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpckhbw))
+        .Vpslld => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpslld))
+        .Vpsrld => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsrld))
+        .Vpsrad => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsrad))
+        .Vpminub => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpminub))
+        .Vpmaxub => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmaxub))
+        .Vpminsd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpminsd))
+        .Vpmaxsd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmaxsd))
+        .Vpminsw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpminsw))
+        .Vpmaxsw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmaxsw))
+        .Vpcmpgtw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpcmpgtw))
+        .Vaddss => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vaddss))
+        .Vsubss => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vsubss))
+        .Vmulss => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vmulss))
+        .Vminss => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vminss))
+        .Vmaxss => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vmaxss))
+        .Vaddps => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vaddps))
+        .Vsubps => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vsubps))
+        .Vmulps => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vmulps))
+        .Vminps => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vminps))
+        .Vmaxps => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vmaxps))
+        .Vfmadd231ps => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vfmadd231ps))
+        .Vpandd | .Vpord | .Vpxord => (w == MachVecWidth.W512)
+        .Vdivss => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vdivss))
+        .Vmovss => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vmovss))
+        .Vmovsd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vmovsd))
+        .Vpdpbusd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpdpbusd))
+        .Vpsignb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsignb))
+        .Vdivps => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vdivps))
+        .Vpackssdw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpackssdw))
+        .Vpacksswb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpacksswb))
+        .Vpermd => (w != MachVecWidth.W128)
+        .Vpsllw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsllw))
+        .Vpsrlw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsrlw))
+        .Vpmullw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmullw))
+        .Vpackuswb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpackuswb))
+        .Vpcmpgtb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpcmpgtb))
+        .Vpcmpgtd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpcmpgtd))
+        .Vaddpd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vaddpd))
+        .Vpunpcklwd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpcklwd))
+        .Vpunpckhwd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpckhwd))
+        .Vpunpckldq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpckldq))
+        .Vpunpckhdq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpckhdq))
+        .Vpunpcklqdq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpcklqdq))
+        .Vpunpckhqdq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpunpckhqdq))
+        .Vpackusdw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpackusdw))
+        .Vpmulhrsw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmulhrsw))
+        .Vpmulhuw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmulhuw))
+        .Vpmulhw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmulhw))
+        .Vpmuludq => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmuludq))
+        .Vpavgb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpavgb))
+        .Vpaddsw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpaddsw))
+        .Vpaddusb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpaddusb))
+        .Vpsubsw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsubsw))
+        .Vpsubusb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsubusb))
+        .Vpmaxsb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpmaxsb))
+        .Vpminsb => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpminsb))
+        .Vpminuw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpminuw))
+        .Vphaddd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vphaddd))
+        .Vpsignw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsignw))
+        .Vpsllvd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsllvd))
+        .Vpsravd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsravd))
+        .Vpsrlvd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsrlvd))
+        .Vpsraw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsraw))
+    }
+}
+
+priv fn x86_vec_load_op_evex_ok(x: MachVecLoadOp) -> bool {
+    match x {
+        .Vmovdqa | .Vmovdqu | .Vmovd | .Vmovq | .Vpbroadcastw | .Vpbroadcastq | .Movd | .Movq | .Vmovss
+        | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 | .Movss | .Movsd | .Vmovsd
+        | .Vbroadcasti128 => false
+        .Vpmovzxbd | .Vpmovzxbw | .Vpbroadcastb | .Vpbroadcastd | .Vmovups | .Vmovaps | .Vbroadcastss
+        | .Vpmovsxbd | .Vpmovsxbw | .Vcvtph2ps | .Vcvtdq2ps | .Vcvtps2dq | .Vsqrtps => true
+    }
+}
+
+priv fn x86_vec_load_op_valid(op: MachVecLoadOp, a: bool, w: MachVecWidth, n: u8) -> bool {
+    ((a == ((((op == MachVecLoadOp.Vmovdqa) || (op == MachVecLoadOp.Vmovaps)) || (op == MachVecLoadOp.Vmovdqa32)) || (op == MachVecLoadOp.Vmovdqa64))) && match op {
+        .Vmovdqa | .Vmovdqu => ((w != MachVecWidth.W512) && (n == w.bytes().to_u8()))
+        .Vmovd | .Movd | .Vmovss | .Movss => ((w == MachVecWidth.W128) && (n == 4u8))
+        .Vmovq | .Movq | .Movsd | .Vmovsd => ((w == MachVecWidth.W128) && (n == 8u8))
+        .Vpmovzxbd | .Vpmovsxbd => (n == (w.bytes().to_u8() / 4u8))
+        .Vpmovzxbw | .Vpmovsxbw | .Vcvtph2ps => (n == (w.bytes().to_u8() / 2u8))
+        .Vpbroadcastb => (n == 1u8)
+        .Vpbroadcastw => ((w != MachVecWidth.W512) && (n == 2u8))
+        .Vpbroadcastd | .Vbroadcastss => (n == 4u8)
+        .Vpbroadcastq => ((w != MachVecWidth.W512) && (n == 8u8))
+        .Vmovups | .Vmovaps | .Vcvtdq2ps | .Vcvtps2dq | .Vsqrtps => (n == w.bytes().to_u8())
+        .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => ((w == MachVecWidth.W512) && (n == 0x40u8))
+        .Vbroadcasti128 => ((w == MachVecWidth.W256) && (n == 0x10u8))
+    })
+}
+
+priv fn x86_vec_store_op_valid(op: MachVecStoreOp, a: bool, w: MachVecWidth, n: u8) -> bool {
+    ((a == ((((op == MachVecStoreOp.Vmovdqa) || (op == MachVecStoreOp.Vmovaps)) || (op == MachVecStoreOp.Vmovdqa32)) || (op == MachVecStoreOp.Vmovdqa64))) && match op {
+        .Vmovdqa | .Vmovdqu => ((w != MachVecWidth.W512) && (n == w.bytes().to_u8()))
+        .Vmovd | .Movd | .Vmovss | .Movss => ((w == MachVecWidth.W128) && (n == 4u8))
+        .Vmovq | .Movq | .Movsd | .Vmovsd => ((w == MachVecWidth.W128) && (n == 8u8))
+        .Vmovups | .Vmovaps => (n == w.bytes().to_u8())
+        .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => ((w == MachVecWidth.W512) && (n == 0x40u8))
+        .Vpmovdb => ((w == MachVecWidth.W512) && (n == 0x10u8))
+    })
+}
+
+priv fn x86_vec_to_gpr_op_valid(op: MachVecToGprOp, v: MachVecWidth, w: MachWidth, out: MachWidth) -> bool {
+    match op {
+        .Vmovd | .Movd => (((v == MachVecWidth.W128) && (w == MachWidth.W32)) && (out == MachWidth.W32))
+        .Vmovq | .Movq => (((v == MachVecWidth.W128) && (w == MachWidth.W64)) && (out == MachWidth.W64))
+        .Vpmovmskb => ((w == MachWidth.W32) && (out == (if (v == MachVecWidth.W128) { MachWidth.W16 } else { MachWidth.W32 })))
+        .Vmovmskpd | .Vmovmskps => ((w == MachWidth.W32) && (out == MachWidth.W8))
+        .Cvttss2si | .Cvttsd2si => (((v == MachVecWidth.W128) && x86_wide(w)) && (w == out))
+    }
+}
+
+priv fn x86_vec_pure_op_valid(x: MachVecPureOp) -> bool {
+    match x {
+        .Sse { dst, src, .. } => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W128)) && (src.w == MachVecWidth.W128))
+        .Vzeroupper => true
+        .RR { op, dst, src } => {
+            match op {
+                .Vmovdqa | .Vmovdqu | .Vptest | .Vpabsw | .Vpabsb => ((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == src.w))
+                .Vmovq => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W128)) && (src.w == MachVecWidth.W128))
+                .Vpbroadcastb | .Vpbroadcastd | .Vpmovzxbd | .Vbroadcastss | .Vpmovsxbd => (src.w == MachVecWidth.W128)
+                .Vpbroadcastw | .Vpbroadcastq | .Vpmovsxwd | .Vpmovzxwd => ((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (src.w == MachVecWidth.W128))
+                .Vpmovzxbw | .Vpmovsxbw | .Vcvtph2ps => (src.w == (if (dst.w == MachVecWidth.W512) { MachVecWidth.W256 } else { MachVecWidth.W128 }))
+                .Vmovups | .Vmovaps | .Vcvtdq2ps | .Vcvtps2dq | .Vsqrtps => (dst.w == src.w)
+                .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => ((dst.w == MachVecWidth.W512) && (src.w == MachVecWidth.W512))
+                .Vpmovdb => ((dst.w == MachVecWidth.W128) && (src.w == MachVecWidth.W512))
+            }
+        }
+        .RRR { op, dst, lhs, rhs } => {
+            let scalar: bool = ((((((((op == MachVecRRROp.Vmovss) || (op == MachVecRRROp.Vmovsd)) || (op == MachVecRRROp.Vdivss)) || (op == MachVecRRROp.Vaddss)) || (op == MachVecRRROp.Vsubss)) || (op == MachVecRRROp.Vmulss)) || (op == MachVecRRROp.Vminss)) || (op == MachVecRRROp.Vmaxss))
+            ((((x86_vec_rrrop_width_ok(op, dst.w) && (((dst.w == MachVecWidth.W512) || x86_vec_rrrop_evex_ok(op)) || ((x86_vec_operand_vex(dst) && x86_vec_operand_vex(lhs)) && x86_vec_operand_vex(rhs)))) && (!scalar || (dst.w == MachVecWidth.W128))) && (dst.w == lhs.w)) && (rhs.w == (if x86_vec_rrrop_count_shift(op) { MachVecWidth.W128 } else { dst.w })))
+        }
+        .RRI { op, dst, src, imm } => {
+            match op {
+                .Vpshufd | .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => (dst.w == src.w)
+                .Vextracti128 => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W128)) && (src.w == MachVecWidth.W256))
+                .Vextracti64x4 => (((dst.w == MachVecWidth.W256) && (src.w == MachVecWidth.W512)) && (imm <= 1u8))
+                .Vpermq => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W256)) && (src.w == MachVecWidth.W256))
+                .Vpshuflw | .Vpslldq | .Vpsrldq | .Vpsrlq => ((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == src.w))
+            }
+        }
+        .RRRI { op, dst, lhs, rhs, .. } => {
+            ((((x86_vec_operand_vex(dst) && x86_vec_operand_vex(lhs)) && x86_vec_operand_vex(rhs)) && (dst.w == lhs.w)) && match op {
+                .Vpalignr | .Vpblendd | .Vpblendw => (dst.w == rhs.w)
+                .Vperm2i128 => ((dst.w == MachVecWidth.W256) && (rhs.w == MachVecWidth.W256))
+                .Vinserti128 => ((dst.w == MachVecWidth.W256) && (rhs.w == MachVecWidth.W128))
+            })
+        }
+        .Vpblendvb { dst, lhs, rhs, mask } => ((((((x86_vec_operand_vex(dst) && x86_vec_operand_vex(lhs)) && x86_vec_operand_vex(rhs)) && x86_vec_operand_vex(mask)) && (dst.w == lhs.w)) && (dst.w == rhs.w)) && (dst.w == mask.w))
+    }
+}
+
+priv fn x86_encodable(x: MachInsn) -> bool {
+    match x {
+        .Nop | .Trap | .Ret | .Fence { .. } | .Prefetcht0 { .. } | .MovReg { .. } | .Xchg { .. }
+        | .IncDec { .. } | .UnaryNot { .. } | .Neg { .. } | .RotateCL { .. } | .KmovFromGpr { .. }
+        | .DivU { .. } | .DivS { .. } | .Mul { .. } | .CmpReg { .. } | .CmpMem { .. } | .TestReg { .. }
+        | .Jmp { .. } | .Jcc { .. } | .StackArrLoad { .. } | .StackArrStore { .. } | .CallSafe { .. }
+        | .AssertOrder { .. } | .IoSubmit { .. } | .IoReclaim { .. } => true
+        .MovImm { w, imm, .. } => ((w == MachWidth.W64) || x86_imm_ok(w, imm))
+        .MovzxReg { dst_w, src_w, .. } => ((dst_w.bytes() > src_w.bytes()) && (src_w != MachWidth.W32))
+        .MovsxReg { dst_w, src_w, .. } => (dst_w.bytes() > src_w.bytes())
+        .CmovReg { w, .. } | .Lea { w, .. } | .ImulReg { w, .. } => (w != MachWidth.W8)
+        .MovzxMem { dst_w, mem, .. } => ((dst_w.bytes() > mem.width.bytes()) && (mem.width != MachWidth.W32))
+        .MovsxMem { dst_w, mem, .. } => (dst_w.bytes() > mem.width.bytes())
+        .LoadMem { w, mem, .. } | .StoreReg { w, mem, .. } => (w == mem.width)
+        .StoreImm { w, mem, imm } => ((w == mem.width) && x86_imm_ok(w, imm))
+        .AluReg { op, src, .. } => (!x86_is_shift(op) || (src == MachReg.Rcx))
+        .AluImm { op, w, imm, .. } => (if x86_is_shift(op) { ((imm >= 0i64) && (imm <= 0xffi64)) } else { x86_imm_ok(w, imm) })
+        .AluMem { op, .. } => !x86_is_shift(op)
+        .Bswap { w, .. } | .Shlx { w, .. } | .Bzhi { w, .. } | .Shrx { w, .. } | .Sarx { w, .. }
+        | .Cqo { w } | .CallerStackLoad { w, .. } => x86_wide(w)
+        .ScalarReg { op, w, .. } => (x86_wide(w) || (op == MachScalarOp.Crc32))
+        .ScalarMem { op, mem, .. } => (x86_wide(mem.width) || (op == MachScalarOp.Crc32))
+        .ImulImm { w, imm, .. } => ((w != MachWidth.W8) && x86_imm_ok(w, imm))
+        .CmpImm { w, imm, .. } => x86_imm_ok(w, imm)
+        .StackStore { disp, is_push, .. } => (!is_push || (disp == 0i64))
+        .StackLoad { disp, is_pop, .. } => (!is_pop || (disp == 0i64))
+        .StackZero { bytes } => (((bytes > 0u32) && (bytes <= 0x1000u32)) && ((bytes % 8u32) == 0u32))
+        .AdjRsp { delta } => (x86_disp_ok(delta) && (delta != -0x80000000i64))
+        .VecLoadMasked { op, dst, mask, mem, .. } => ((((mask != MachMaskReg.K0) && (dst.w == MachVecWidth.W512)) && (mem.bytes == 0x40u8)) && (x86_vec_load_op_mask_lane(op) > 0u32))
+        .VecStoreMasked { op, src, mask, mem } => ((((mask != MachMaskReg.K0) && (src.w == MachVecWidth.W512)) && (mem.bytes == 0x40u8)) && (x86_vec_store_op_mask_lane(op) > 0u32))
+        .VecLoad { op, aligned, dst, mem } => ((((dst.w == MachVecWidth.W512) || x86_vec_operand_vex(dst)) || x86_vec_load_op_evex_ok(op)) && x86_vec_load_op_valid(op, aligned, dst.w, mem.bytes))
+        .VecStore { op, aligned, src, mem } => (((((src.w == MachVecWidth.W512) || x86_vec_operand_vex(src)) || (op == MachVecStoreOp.Vmovups)) || (op == MachVecStoreOp.Vmovaps)) && x86_vec_store_op_valid(op, aligned, src.w, mem.bytes))
+        .GprToVec { op, dst, w, .. } => {
+            ((x86_vec_operand_vex(dst) && (dst.w == MachVecWidth.W128)) && match op {
+                .Vmovd | .Movd => (w == MachWidth.W32)
+                .Vmovq | .Movq => (w == MachWidth.W64)
+                .Cvtsi2ss | .Cvtsi2sd => x86_wide(w)
+            })
+        }
+        .VecToGpr { op, src, w, out_w, .. } => (x86_vec_operand_vex(src) && x86_vec_to_gpr_op_valid(op, src.w, w, out_w))
+        .VecPure { op } => x86_vec_pure_op_valid(op)
+        .VecPtestMem { lhs, mem } => (x86_vec_operand_vex(lhs) && (lhs.w.bytes().to_u8() == mem.bytes))
+        .VecAluMem { op, dst, lhs, mem } => ((((dst.w == lhs.w) && x86_vec_rrrop_width_ok(op.rrr(), dst.w)) && ((mem.bytes == dst.w.bytes().to_u8()) || (((op == MachVecMemAluOp.Vpdpbusd) && (dst.w == MachVecWidth.W512)) && (mem.bytes == 4u8)))) && (((dst.w == MachVecWidth.W512) || x86_vec_rrrop_evex_ok(op.rrr())) || (x86_vec_operand_vex(dst) && x86_vec_operand_vex(lhs))))
+    }
+}
+
+priv fn x86_address_fits(a: MachAddress) -> bool {
+    ((((x86_disp_ok(a.disp) && x86_scale_ok(a.scale)) && (a.index != .Some(MachReg.Rsp))) && (a.index.is_some() || (a.scale == 1u8))) && (a.global_rid.is_none() || (a.index.is_none() && a.base.is_none())))
+}
+
+pub fn x86_gpr(x: MachReg) -> u8 {
+    match x {
+        .Rax => 0u8
+        .Rbx => 3u8
+        .Rcx => 1u8
+        .Rdx => 2u8
+        .Rsi => 6u8
+        .Rdi => 7u8
+        .Rbp => 5u8
+        .Rsp => 4u8
+        .R8 => 8u8
+        .R9 => 9u8
+        .R10 => 0xau8
+        .R11 => 0xbu8
+        .R12 => 0xcu8
+        .R13 => 0xdu8
+        .R14 => 0xeu8
+        .R15 => 0xfu8
+    }
+}
+
+priv fn x86_cc(x: MachCond) -> u8 {
+    match x {
+        .Sign => 8u8
+        .NotSign => 9u8
+        .Eq => 4u8
+        .Ne => 5u8
+        .LtU => 2u8
+        .GeU => 3u8
+        .GtU => 7u8
+        .LeU => 6u8
+        .LtS => 0xcu8
+        .GeS => 0xdu8
+        .GtS => 0xfu8
+        .LeS => 0xeu8
+    }
+}
+
+pub fn x86_rm(r: MachReg) -> X86RM {
+    X86RM.Reg(x86_gpr(r))
+}
+
+priv fn x86_stack(d: i64, i: Option<MachReg>, s: u8) -> X86RM {
+    X86RM.Mem(MachAddress { base: .Some(MachReg.Rsp), index: i, scale: s, disp: d, global_rid: .None })
+}
+
+priv fn x86_rxb(r: u8, m: X86RM) -> u8 {
+    let hi: u8 = ((r >> 3u8) << 2u8)
+    match m {
+        .Reg(code) => (hi | (code >> 3u8))
+        .Mem(a) => ((hi | (((if a.index is .Some(reg) { x86_gpr(reg) } else { 0u8 }) >> 3u8) << 1u8)) | ((if a.base is .Some(reg) { x86_gpr(reg) } else { 0u8 }) >> 3u8))
+    }
+}
+
+priv fn x86_modrm(mut buf: std.bytes.Bytes, mut patch: X86Patch, r: u8, m: X86RM, tuple_bytes: i64) {
+    if m is .Mem(addr) && !x86_address_fits(addr) { patch = .Invalid; return }
+    let field: u8 = ((r & 7u8) << 3u8)
+    match m {
+        .Reg(code) => buf.push_byte(((0xc0u8 | field) | (code & 7u8)))
+        .Mem(a) => {
+            match a.global_rid {
+                .None => {
+                    let ss: u8 = (if (a.scale == 1u8) { 0u8 } else { (if (a.scale == 2u8) { 1u8 } else { (if (a.scale == 4u8) { 2u8 } else { 3u8 }) }) })
+                    let index: u8 = ((if a.index is .Some(reg) { x86_gpr(reg) } else { 4u8 }) & 7u8)
+                    let base: u8 = ((if a.base is .Some(reg) { x86_gpr(reg) } else { 5u8 }) & 7u8)
+                    let sib: bool = (((base == 4u8) || a.index.is_some()) || a.base.is_none())
+                    let scaled: i64 = (a.disp / tuple_bytes)
+                    let mode: u8 = (if (a.base.is_none() || ((a.disp == 0i64) && (base != 5u8))) { 0u8 } else { (if ((((a.disp % tuple_bytes) == 0i64) && (scaled >= -0x80i64)) && (scaled <= 0x7fi64)) { 1u8 } else { 2u8 }) })
+                    buf.push_byte((((mode << 6u8) | field) | (if sib { 4u8 } else { base })))
+                    if sib {
+                        buf.push_byte((((ss << 6u8) | (index << 3u8)) | base))
+                    }
+                    if (mode == 1u8) {
+                        buf.push_byte(scaled.to_u64().to_u8())
+                    }
+                    if ((mode == 2u8) || a.base.is_none()) {
+                        x86_le(mut buf, 4u32, a.disp.to_u64())
+                    }
+                }
+                .Some(val) => {
+                    buf.push_byte((field | 5u8))
+                    patch = .Global { offset: buf.len(), id: val, addend: a.disp }
+                    x86_le(mut buf, 4u32, 0u64)
+                }
+            }
+        }
+    }
+}
+
+pub fn x86_rex(mut buf: std.bytes.Bytes, w: MachWidth, bits: u8, force: bool) {
+    if (w == MachWidth.W16) {
+        buf.push_byte(0x66u8)
+    }
+    if ((force || (bits != 0u8)) || (w == MachWidth.W64)) {
+        buf.push_byte(((if (w == MachWidth.W64) { 0x48u8 } else { 0x40u8 }) | bits))
+    }
+}
+
+priv fn x86_legacy(mut buf: std.bytes.Bytes, mut patch: X86Patch, w: MachWidth, op: u32, r: u8, m: X86RM, byte_rm: bool, byte_reg: bool) {
+    let force: bool = ((byte_reg && (r >= 4u8)) || (byte_rm && match m {
+        .Reg(code) => (code >= 4u8)
+        .Mem(_) => false
+    }))
+    x86_rex(mut buf, w, x86_rxb(r, m), force)
+    if (op > 0xffffu32) {
+        buf.push_byte((op >> 0x10u32).to_u8())
+    }
+    if (op > 0xffu32) {
+        buf.push_byte((op >> 8u32).to_u8())
+    }
+    buf.push_byte(op.to_u8())
+    x86_modrm(mut buf, mut patch, r, m, 1i64)
+}
+
+pub fn x86_raw_legacy(mut buf: std.bytes.Bytes, mut patch: X86Patch, w: MachWidth, op: u32, r: u8, m: X86RM) {
+    x86_legacy(mut buf, mut patch, w, op, r, m, (w == MachWidth.W8), false)
+}
+
+pub fn x86_pair(mut buf: std.bytes.Bytes, mut patch: X86Patch, w: MachWidth, op: u32, r: u8, m: X86RM, group: bool) {
+    let byte: bool = (w == MachWidth.W8)
+    x86_legacy(mut buf, mut patch, w, (if byte { op } else { (op + 1u32) }), r, m, byte, (byte && !group))
+}
+
+pub fn x86_extend(mut buf: std.bytes.Bytes, mut patch: X86Patch, signed: bool, w: MachWidth, src: MachWidth, d: MachReg, m: X86RM) {
+    let op: u32 = (if (src == MachWidth.W32) { 0x63u32 } else { (if signed { 0xfbeu32 } else { 0xfb6u32 }) })
+    x86_legacy(mut buf, mut patch, w, (op + (if (src == MachWidth.W16) { 1u32 } else { 0u32 })), x86_gpr(d), m, (src == MachWidth.W8), false)
+}
+
+pub fn x86_scalar(mut buf: std.bytes.Bytes, mut patch: X86Patch, op: MachScalarOp, w: MachWidth, d: MachReg, m: X86RM) {
+    match op {
+        .Crc32 => {
+            buf.push_byte(0xf2u8)
+            x86_legacy(mut buf, mut patch, w, (if (w == MachWidth.W8) { 0xf38f0u32 } else { 0xf38f1u32 }), x86_gpr(d), m, (w == MachWidth.W8), false)
+        }
+        .Popcnt => {
+            buf.push_byte(0xf3u8)
+            x86_legacy(mut buf, mut patch, w, 0xfb8u32, x86_gpr(d), m, (w == MachWidth.W8), false)
+        }
+        .Tzcnt => {
+            buf.push_byte(0xf3u8)
+            x86_legacy(mut buf, mut patch, w, 0xfbcu32, x86_gpr(d), m, (w == MachWidth.W8), false)
+        }
+        .Lzcnt => {
+            buf.push_byte(0xf3u8)
+            x86_legacy(mut buf, mut patch, w, 0xfbdu32, x86_gpr(d), m, (w == MachWidth.W8), false)
+        }
+        .Bsf => x86_legacy(mut buf, mut patch, w, 0xfbcu32, x86_gpr(d), m, (w == MachWidth.W8), false)
+        .Bsr => x86_legacy(mut buf, mut patch, w, 0xfbdu32, x86_gpr(d), m, (w == MachWidth.W8), false)
+    }
+}
+
+priv fn x86_digit(x: MachAluOp) -> u8 {
+    match x {
+        .Add => 0u8
+        .Sub | .Shr => 5u8
+        .And | .Shl => 4u8
+        .Or => 1u8
+        .Xor => 6u8
+        .Sar => 7u8
+    }
+}
+
+priv fn x86_vex(mut buf: std.bytes.Bytes, mut patch: X86Patch, op: u16, pp: u8, w: bool, long: bool, r: u8, v: u8, m: X86RM, compact: bool) {
+    let map: u8 = (((7u8 ^ x86_rxb(r, m)) << 5u8) | (op >> 8u16).to_u8())
+    let flags: u8 = ((((if w { 0x80u8 } else { 0u8 }) | (if long { 4u8 } else { 0u8 })) | ((0xfu8 ^ v) << 3u8)) | pp)
+    if (((compact && !w) && ((op >> 8u16) == 1u16)) && match m {
+        .Reg(code) => (code < 8u8)
+        .Mem(_) => false
+    }) {
+        buf.push_byte(0xc5u8)
+        buf.push_byte(((map & 0x80u8) | flags))
+        buf.push_byte(op.to_u8())
+        x86_modrm(mut buf, mut patch, r, m, 1i64)
+    } else {
+        buf.push_byte(0xc4u8)
+        buf.push_byte(map)
+        buf.push_byte(flags)
+        buf.push_byte(op.to_u8())
+        x86_modrm(mut buf, mut patch, r, m, 1i64)
+    }
+}
+
+priv fn x86_evex(mut buf: std.bytes.Bytes, mut patch: X86Patch, op: u16, pp: u8, w: bool, r: u8, v: u8, m: X86RM, tuple_bytes: i64, mask: u8, zeroing: bool, ll: u8) {
+    let extensions: u8 = ((x86_rxb((r & 0xfu8), m) << 5u8) | (r & 0x10u8))
+    let p0: u8 = ((extensions ^ 0xf0u8) | (op >> 8u16).to_u8())
+    let p1: u8 = (((if w { 0x84u8 } else { 4u8 }) | (((v ^ 0xfu8) & 0xfu8) << 3u8)) | pp)
+    let p2: u8 = ((((((v ^ 0x10u8) & 0x10u8) >> 1u8) | ll) | mask) | (if zeroing { 0x80u8 } else { 0u8 }))
+    buf.push_byte(0x62u8)
+    buf.push_byte(p0)
+    buf.push_byte(p1)
+    buf.push_byte(p2)
+    buf.push_byte(op.to_u8())
+    x86_modrm(mut buf, mut patch, r, m, tuple_bytes)
+}
+
+priv fn x86_vector(mut buf: std.bytes.Bytes, mut patch: X86Patch, op: u16, pp: u8, d: MachVecOperand, v: u8, m: X86RM, w: bool, tuple_bytes: i64, compact: bool) {
+    let high: bool = match m {
+        .Reg(code) => (code >= 0x10u8)
+        .Mem(_) => false
+    }
+    let ll: u8 = (if (d.w == MachVecWidth.W512) { 0x40u8 } else { (if (d.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) })
+    if (((((d.w == MachVecWidth.W512) || (d.reg.number() >= 0x10u8)) || (v >= 0x10u8)) || high) || (op == 0x250u16)) {
+        x86_evex(mut buf, mut patch, op, pp, w, d.reg.number(), v, m, tuple_bytes, 0u8, false, (ll | (if ((op == 0x250u16) && (tuple_bytes == 4i64)) { 0x10u8 } else { 0u8 })))
+    } else {
+        x86_vex(mut buf, mut patch, op, pp, false, (d.w == MachVecWidth.W256), d.reg.number(), v, m, compact)
+    }
+}
+
+priv fn x86_bmi(mut buf: std.bytes.Bytes, mut patch: X86Patch, w: MachWidth, pp: u8, d: MachReg, s: MachReg, c: MachReg) {
+    x86_vex(mut buf, mut patch, 0x2f7u16, pp, (w == MachWidth.W64), false, x86_gpr(d), x86_gpr(c), x86_rm(s), false)
+}
+
+priv fn x86_transfer(mut buf: std.bytes.Bytes, mut patch: X86Patch, avx: bool, store: bool, q: bool, v: MachVecOperand, m: X86RM) {
+    if avx {
+        x86_vex(mut buf, mut patch, (if store { 0x17eu16 } else { 0x16eu16 }), 1u8, q, false, v.reg.number(), 0u8, m, false)
+    } else {
+        buf.push_byte(0x66u8)
+        x86_legacy(mut buf, mut patch, (if q { MachWidth.W64 } else { MachWidth.W32 }), (if store { 0xf7eu32 } else { 0xf6eu32 }), v.reg.number(), m, false, false)
+    }
+}
+
+priv fn x86_scalar_float(mut buf: std.bytes.Bytes, mut patch: X86Patch, dbl: bool, w: MachWidth, op: u32, r: u8, m: X86RM) {
+    buf.push_byte((if dbl { 0xf2u8 } else { 0xf3u8 }))
+    x86_legacy(mut buf, mut patch, w, op, r, m, false, false)
+}
+
+priv fn x86_sse(mut buf: std.bytes.Bytes, mut patch: X86Patch, op: MachSseOp, d: MachVecOperand, s: MachVecOperand) {
+    let m: X86RM = X86RM.Reg(s.reg.number())
+    let code: u32 = match op {
+        .Movss | .Movsd => 0xf10u32
+        .Addss | .Addsd => 0xf58u32
+        .Subss | .Subsd => 0xf5cu32
+        .Mulss | .Mulsd => 0xf59u32
+        .Divss | .Divsd => 0xf5eu32
+        .Minss | .Minsd => 0xf5du32
+        .Maxss | .Maxsd => 0xf5fu32
+        .Sqrtss | .Sqrtsd => 0xf51u32
+        .Cvtss2sd | .Cvtsd2ss => 0xf5au32
+        .Ucomiss | .Ucomisd => 0xf2eu32
+        .Movaps => 0xf28u32
+    }
+    match op {
+        .Movss | .Addss | .Subss | .Mulss | .Divss | .Minss | .Maxss | .Sqrtss | .Cvtss2sd => x86_scalar_float(mut buf, mut patch, false, MachWidth.W32, code, d.reg.number(), m)
+        .Movsd | .Addsd | .Subsd | .Mulsd | .Divsd | .Minsd | .Maxsd | .Sqrtsd | .Cvtsd2ss => x86_scalar_float(mut buf, mut patch, true, MachWidth.W32, code, d.reg.number(), m)
+        .Ucomiss | .Movaps => x86_legacy(mut buf, mut patch, MachWidth.W32, code, d.reg.number(), m, false, false)
+        .Ucomisd => {
+            buf.push_byte(0x66u8)
+            x86_legacy(mut buf, mut patch, MachWidth.W32, code, d.reg.number(), m, false, false)
+        }
+    }
+}
+
+priv fn x86_vec_load(mut buf: std.bytes.Bytes, mut patch: X86Patch, op: MachVecLoadOp, d: MachVecOperand, m: X86RM) {
+    let tuple_bytes: i64 = match op {
+        .Vmovdqa | .Vmovdqu | .Vmovd | .Vmovq | .Vpbroadcastw | .Vpbroadcastq | .Movd | .Movq | .Vmovss
+        | .Vmovups | .Vmovaps | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 | .Movss
+        | .Movsd | .Vmovsd | .Vcvtdq2ps | .Vcvtps2dq | .Vsqrtps | .Vbroadcasti128 => d.w.bytes().to_u8().to_u64().to_i64()
+        .Vpmovzxbd | .Vpmovsxbd => (d.w.bytes().to_u8() / 4u8).to_u64().to_i64()
+        .Vpmovzxbw | .Vpmovsxbw | .Vcvtph2ps => (d.w.bytes().to_u8() / 2u8).to_u64().to_i64()
+        .Vpbroadcastb => 1i64
+        .Vpbroadcastd | .Vbroadcastss => 4i64
+    }
+    match op {
+        .Vmovdqa => x86_vector(mut buf, mut patch, 0x16fu16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vmovdqa == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovdqa == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovdqu => x86_vector(mut buf, mut patch, 0x16fu16, 2u8, d, 0u8, m, ((MachVecLoadOp.Vmovdqu == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovdqu == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovd => x86_transfer(mut buf, mut patch, ((MachVecLoadOp.Vmovd == MachVecLoadOp.Vmovd) || (MachVecLoadOp.Vmovd == MachVecLoadOp.Vmovq)), false, ((MachVecLoadOp.Vmovd == MachVecLoadOp.Vmovq) || (MachVecLoadOp.Vmovd == MachVecLoadOp.Movq)), d, m)
+        .Vmovq => x86_transfer(mut buf, mut patch, ((MachVecLoadOp.Vmovq == MachVecLoadOp.Vmovd) || (MachVecLoadOp.Vmovq == MachVecLoadOp.Vmovq)), false, ((MachVecLoadOp.Vmovq == MachVecLoadOp.Vmovq) || (MachVecLoadOp.Vmovq == MachVecLoadOp.Movq)), d, m)
+        .Vpmovzxbd => x86_vector(mut buf, mut patch, 0x231u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpmovzxbd == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpmovzxbd == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vpmovzxbw => x86_vector(mut buf, mut patch, 0x230u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpmovzxbw == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpmovzxbw == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vpbroadcastb => x86_vector(mut buf, mut patch, 0x278u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpbroadcastb == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpbroadcastb == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vpbroadcastw => x86_vector(mut buf, mut patch, 0x279u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpbroadcastw == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpbroadcastw == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vpbroadcastd => x86_vector(mut buf, mut patch, 0x258u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpbroadcastd == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpbroadcastd == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vpbroadcastq => x86_vector(mut buf, mut patch, 0x259u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpbroadcastq == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpbroadcastq == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Movd => x86_transfer(mut buf, mut patch, ((MachVecLoadOp.Movd == MachVecLoadOp.Vmovd) || (MachVecLoadOp.Movd == MachVecLoadOp.Vmovq)), false, ((MachVecLoadOp.Movd == MachVecLoadOp.Vmovq) || (MachVecLoadOp.Movd == MachVecLoadOp.Movq)), d, m)
+        .Movq => x86_transfer(mut buf, mut patch, ((MachVecLoadOp.Movq == MachVecLoadOp.Vmovd) || (MachVecLoadOp.Movq == MachVecLoadOp.Vmovq)), false, ((MachVecLoadOp.Movq == MachVecLoadOp.Vmovq) || (MachVecLoadOp.Movq == MachVecLoadOp.Movq)), d, m)
+        .Vmovss => x86_vector(mut buf, mut patch, 0x110u16, 2u8, d, 0u8, m, ((MachVecLoadOp.Vmovss == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovss == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovups => x86_vector(mut buf, mut patch, 0x110u16, 0u8, d, 0u8, m, ((MachVecLoadOp.Vmovups == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovups == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovaps => x86_vector(mut buf, mut patch, 0x128u16, 0u8, d, 0u8, m, ((MachVecLoadOp.Vmovaps == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovaps == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vbroadcastss => x86_vector(mut buf, mut patch, 0x218u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vbroadcastss == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vbroadcastss == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovdqu8 => x86_vector(mut buf, mut patch, 0x16fu16, 3u8, d, 0u8, m, ((MachVecLoadOp.Vmovdqu8 == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovdqu8 == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovdqu32 => x86_vector(mut buf, mut patch, 0x16fu16, 2u8, d, 0u8, m, ((MachVecLoadOp.Vmovdqu32 == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovdqu32 == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovdqu64 => x86_vector(mut buf, mut patch, 0x16fu16, 2u8, d, 0u8, m, ((MachVecLoadOp.Vmovdqu64 == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovdqu64 == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovdqa32 => x86_vector(mut buf, mut patch, 0x16fu16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vmovdqa32 == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovdqa32 == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vmovdqa64 => x86_vector(mut buf, mut patch, 0x16fu16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vmovdqa64 == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovdqa64 == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Movss => x86_scalar_float(mut buf, mut patch, (MachVecLoadOp.Movss == MachVecLoadOp.Movsd), MachWidth.W32, 0xf10u32, d.reg.number(), m)
+        .Movsd => x86_scalar_float(mut buf, mut patch, (MachVecLoadOp.Movsd == MachVecLoadOp.Movsd), MachWidth.W32, 0xf10u32, d.reg.number(), m)
+        .Vmovsd => x86_vector(mut buf, mut patch, 0x110u16, 3u8, d, 0u8, m, ((MachVecLoadOp.Vmovsd == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vmovsd == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vpmovsxbd => x86_vector(mut buf, mut patch, 0x221u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpmovsxbd == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpmovsxbd == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vpmovsxbw => x86_vector(mut buf, mut patch, 0x220u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vpmovsxbw == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vpmovsxbw == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vcvtph2ps => x86_vector(mut buf, mut patch, 0x213u16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vcvtph2ps == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vcvtph2ps == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vcvtdq2ps => x86_vector(mut buf, mut patch, 0x15bu16, 0u8, d, 0u8, m, ((MachVecLoadOp.Vcvtdq2ps == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vcvtdq2ps == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vcvtps2dq => x86_vector(mut buf, mut patch, 0x15bu16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vcvtps2dq == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vcvtps2dq == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vsqrtps => x86_vector(mut buf, mut patch, 0x151u16, 0u8, d, 0u8, m, ((MachVecLoadOp.Vsqrtps == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vsqrtps == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+        .Vbroadcasti128 => x86_vector(mut buf, mut patch, 0x25au16, 1u8, d, 0u8, m, ((MachVecLoadOp.Vbroadcasti128 == MachVecLoadOp.Vmovdqa64) || (MachVecLoadOp.Vbroadcasti128 == MachVecLoadOp.Vmovdqu64)), tuple_bytes, false)
+    }
+}
+
+priv fn x86_rrr(x: MachVecRRROp) -> u16 {
+    match x {
+        .Vpand | .Vpandd => 0x1dbu16
+        .Vpandn => 0x1dfu16
+        .Vpor | .Vpord => 0x1ebu16
+        .Vpxor | .Vpxord => 0x1efu16
+        .Vpcmpeqb => 0x174u16
+        .Vpcmpeqw => 0x175u16
+        .Vpcmpeqd => 0x176u16
+        .Vpcmpeqq => 0x229u16
+        .Vpaddb => 0x1fcu16
+        .Vpaddw => 0x1fdu16
+        .Vpaddd => 0x1feu16
+        .Vpaddq => 0x1d4u16
+        .Vpsubb => 0x1f8u16
+        .Vpsubw => 0x1f9u16
+        .Vpsubd => 0x1fau16
+        .Vpsubq => 0x1fbu16
+        .Vpmulld => 0x240u16
+        .Vpmaddubsw => 0x204u16
+        .Vpmaddwd => 0x1f5u16
+        .Vpsadbw => 0x1f6u16
+        .Vpshufb => 0x200u16
+        .Vpunpcklbw => 0x160u16
+        .Vpunpckhbw => 0x168u16
+        .Vpslld => 0x1f2u16
+        .Vpsrld => 0x1d2u16
+        .Vpsrad => 0x1e2u16
+        .Vpminub => 0x1dau16
+        .Vpmaxub => 0x1deu16
+        .Vpminsd => 0x239u16
+        .Vpmaxsd => 0x23du16
+        .Vpminsw => 0x1eau16
+        .Vpmaxsw => 0x1eeu16
+        .Vpcmpgtw => 0x165u16
+        .Vaddss | .Vaddps | .Vaddpd => 0x158u16
+        .Vsubss | .Vsubps => 0x15cu16
+        .Vmulss | .Vmulps => 0x159u16
+        .Vminss | .Vminps => 0x15du16
+        .Vmaxss | .Vmaxps => 0x15fu16
+        .Vfmadd231ps => 0x2b8u16
+        .Vdivss | .Vdivps => 0x15eu16
+        .Vmovss | .Vmovsd => 0x110u16
+        .Vpdpbusd => 0x250u16
+        .Vpsignb => 0x208u16
+        .Vpackssdw => 0x16bu16
+        .Vpacksswb => 0x163u16
+        .Vpermd => 0x236u16
+        .Vpsllw => 0x1f1u16
+        .Vpsrlw => 0x1d1u16
+        .Vpmullw => 0x1d5u16
+        .Vpackuswb => 0x167u16
+        .Vpcmpgtb => 0x164u16
+        .Vpcmpgtd => 0x166u16
+        .Vpunpcklwd => 0x161u16
+        .Vpunpckhwd => 0x169u16
+        .Vpunpckldq => 0x162u16
+        .Vpunpckhdq => 0x16au16
+        .Vpunpcklqdq => 0x16cu16
+        .Vpunpckhqdq => 0x16du16
+        .Vpackusdw => 0x22bu16
+        .Vpmulhrsw => 0x20bu16
+        .Vpmulhuw => 0x1e4u16
+        .Vpmulhw => 0x1e5u16
+        .Vpmuludq => 0x1f4u16
+        .Vpavgb => 0x1e0u16
+        .Vpaddsw => 0x1edu16
+        .Vpaddusb => 0x1dcu16
+        .Vpsubsw => 0x1e9u16
+        .Vpsubusb => 0x1d8u16
+        .Vpmaxsb => 0x23cu16
+        .Vpminsb => 0x238u16
+        .Vpminuw => 0x23au16
+        .Vphaddd => 0x202u16
+        .Vpsignw => 0x209u16
+        .Vpsllvd => 0x247u16
+        .Vpsravd => 0x246u16
+        .Vpsrlvd => 0x245u16
+        .Vpsraw => 0x1e1u16
+    }
+}
+
+priv fn x86_rrr_prefix(x: MachVecRRROp) -> u8 {
+    match x {
+        .Vpand | .Vpandn | .Vpor | .Vpxor | .Vpcmpeqb | .Vpcmpeqw | .Vpcmpeqd | .Vpcmpeqq | .Vpaddb
+        | .Vpaddw | .Vpaddd | .Vpaddq | .Vpsubb | .Vpsubw | .Vpsubd | .Vpsubq | .Vpmulld | .Vpmaddubsw
+        | .Vpmaddwd | .Vpsadbw | .Vpshufb | .Vpunpcklbw | .Vpunpckhbw | .Vpslld | .Vpsrld | .Vpsrad
+        | .Vpminub | .Vpmaxub | .Vpminsd | .Vpmaxsd | .Vpminsw | .Vpmaxsw | .Vpcmpgtw | .Vfmadd231ps
+        | .Vpandd | .Vpord | .Vpxord | .Vpdpbusd | .Vpsignb | .Vpackssdw | .Vpacksswb | .Vpermd | .Vpsllw
+        | .Vpsrlw | .Vpmullw | .Vpackuswb | .Vpcmpgtb | .Vpcmpgtd | .Vaddpd | .Vpunpcklwd | .Vpunpckhwd
+        | .Vpunpckldq | .Vpunpckhdq | .Vpunpcklqdq | .Vpunpckhqdq | .Vpackusdw | .Vpmulhrsw | .Vpmulhuw
+        | .Vpmulhw | .Vpmuludq | .Vpavgb | .Vpaddsw | .Vpaddusb | .Vpsubsw | .Vpsubusb | .Vpmaxsb
+        | .Vpminsb | .Vpminuw | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd | .Vpsraw => 1u8
+        .Vaddss | .Vsubss | .Vmulss | .Vminss | .Vmaxss | .Vdivss | .Vmovss => 2u8
+        .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps | .Vdivps => 0u8
+        .Vmovsd => 3u8
+    }
+}
+
+priv fn x86_pure_vec(mut buf: std.bytes.Bytes, mut patch: X86Patch, x: MachVecPureOp) {
+    match x {
+        .Sse { op, dst, src } => x86_sse(mut buf, mut patch, op, dst, src)
+        .Vzeroupper => {
+            buf.push_byte(0xc5u8)
+            buf.push_byte(0xf8u8)
+            buf.push_byte(0x77u8)
+        }
+        .RR { op, dst, src } => {
+            let code: u16 = match op {
+                .Vmovdqa | .Vmovdqu | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => 0x16fu16
+                .Vmovq => 0x17eu16
+                .Vpbroadcastb => 0x278u16
+                .Vpbroadcastw => 0x279u16
+                .Vpbroadcastd => 0x258u16
+                .Vpbroadcastq => 0x259u16
+                .Vpmovzxbd | .Vpmovdb => 0x231u16
+                .Vpmovzxbw => 0x230u16
+                .Vptest => 0x217u16
+                .Vpabsw => 0x21du16
+                .Vmovups => 0x110u16
+                .Vmovaps => 0x128u16
+                .Vbroadcastss => 0x218u16
+                .Vpmovsxbd => 0x221u16
+                .Vpmovsxbw => 0x220u16
+                .Vcvtph2ps => 0x213u16
+                .Vcvtdq2ps | .Vcvtps2dq => 0x15bu16
+                .Vsqrtps => 0x151u16
+                .Vpabsb => 0x21cu16
+                .Vpmovsxwd => 0x223u16
+                .Vpmovzxwd => 0x233u16
+            }
+            let pp: u8 = (if ((((op == MachVecRROp.Vmovaps) || (op == MachVecRROp.Vmovups)) || (op == MachVecRROp.Vcvtdq2ps)) || (op == MachVecRROp.Vsqrtps)) { 0u8 } else { (if (op == MachVecRROp.Vmovdqu8) { 3u8 } else { (if ((((op == MachVecRROp.Vmovdqu) || (op == MachVecRROp.Vmovdqu32)) || (op == MachVecRROp.Vmovdqu64)) || (op == MachVecRROp.Vmovq)) { 2u8 } else { 1u8 }) }) })
+            if (op == MachVecRROp.Vpmovdb) {
+                x86_evex(mut buf, mut patch, code, 2u8, false, src.reg.number(), 0u8, X86RM.Reg(dst.reg.number()), 0x40i64, 0u8, false, 0x40u8)
+            } else {
+                x86_vector(mut buf, mut patch, code, pp, dst, 0u8, X86RM.Reg(src.reg.number()), ((op == MachVecRROp.Vmovdqa64) || (op == MachVecRROp.Vmovdqu64)), 0x40i64, false)
+            }
+        }
+        .RRR { op, dst, lhs, rhs } => x86_vector(mut buf, mut patch, x86_rrr(op), x86_rrr_prefix(op), dst, lhs.reg.number(), X86RM.Reg(rhs.reg.number()), false, 0x40i64, op.compact_vex())
+        .RRI { op, dst, src, imm } => {
+            match op {
+                .Vpshufd => x86_vector(mut buf, mut patch, 0x170u16, 1u8, dst, 0u8, X86RM.Reg(src.reg.number()), false, 0x40i64, false)
+                .Vextracti128 => x86_vex(mut buf, mut patch, 0x339u16, 1u8, false, true, src.reg.number(), 0u8, X86RM.Reg(dst.reg.number()), false)
+                .Vpslld => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x172u16, 1u8, false, (src.w == MachVecWidth.W256), 6u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x172u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x172u16, 1u8, false, 6u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vpsrld => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x172u16, 1u8, false, (src.w == MachVecWidth.W256), 2u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x172u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x172u16, 1u8, false, 2u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vpsrad => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x172u16, 1u8, false, (src.w == MachVecWidth.W256), 4u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x172u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x172u16, 1u8, false, 4u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vpsllw => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x171u16, 1u8, false, (src.w == MachVecWidth.W256), 6u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x171u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x171u16, 1u8, false, 6u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vpsrlw => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x171u16, 1u8, false, (src.w == MachVecWidth.W256), 2u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x171u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x171u16, 1u8, false, 2u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vpsraw => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x171u16, 1u8, false, (src.w == MachVecWidth.W256), 4u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x171u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x171u16, 1u8, false, 4u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vextracti64x4 => x86_evex(mut buf, mut patch, 0x33bu16, 1u8, true, src.reg.number(), 0u8, X86RM.Reg(dst.reg.number()), 0x40i64, 0u8, false, 0x40u8)
+                .Vpermq => x86_vex(mut buf, mut patch, 0x300u16, 1u8, true, true, dst.reg.number(), 0u8, X86RM.Reg(src.reg.number()), false)
+                .Vpshuflw => x86_vector(mut buf, mut patch, 0x170u16, 3u8, dst, 0u8, X86RM.Reg(src.reg.number()), false, 0x40i64, true)
+                .Vpslldq => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x173u16, 1u8, false, (src.w == MachVecWidth.W256), 7u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x173u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x173u16, 1u8, false, 7u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vpsrldq => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x173u16, 1u8, false, (src.w == MachVecWidth.W256), 3u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x173u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x173u16, 1u8, false, 3u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+                .Vpsrlq => {
+                    if (x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) {
+                        x86_vex(mut buf, mut patch, 0x173u16, 1u8, false, (src.w == MachVecWidth.W256), 2u8, dst.reg.number(), X86RM.Reg(src.reg.number()), (0x173u16 == 0x173u16))
+                    } else {
+                        x86_evex(mut buf, mut patch, 0x173u16, 1u8, false, 2u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
+                    }
+                }
+            }
+            buf.push_byte(imm)
+        }
+        .RRRI { op, dst, lhs, rhs, imm } => {
+            let code: u16 = match op {
+                .Vpalignr => 0x30fu16
+                .Vpblendd => 0x302u16
+                .Vpblendw => 0x30eu16
+                .Vperm2i128 => 0x346u16
+                .Vinserti128 => 0x338u16
+            }
+            x86_vex(mut buf, mut patch, code, 1u8, false, (dst.w == MachVecWidth.W256), dst.reg.number(), lhs.reg.number(), X86RM.Reg(rhs.reg.number()), false)
+            buf.push_byte(imm)
+        }
+        .Vpblendvb { dst, lhs, rhs, mask } => {
+            x86_vex(mut buf, mut patch, 0x34cu16, 1u8, false, (dst.w == MachVecWidth.W256), dst.reg.number(), lhs.reg.number(), X86RM.Reg(rhs.reg.number()), false)
+            buf.push_byte((mask.reg.number() << 4u8))
+        }
+    }
+}
+
+pub fn encode_x86_insn(mut buf: std.bytes.Bytes, sp: i64, ins: MachInsn) -> X86Patch {
+    let patch: X86Patch = .None
+    if !(x86_encodable(ins)) { return .Invalid }
+    match ins {
+        .Nop => buf.push_byte(0x90u8)
+        .Trap => {
+            buf.push_byte(0xfu8)
+            buf.push_byte(0xbu8)
+        }
+        .Ret => buf.push_byte(0xc3u8)
+        .Fence { op } => {
+            buf.push_byte(0xfu8)
+            buf.push_byte(0xaeu8)
+            buf.push_byte(match op {
+                .Lfence => 0xe8u8
+                .Sfence => 0xf8u8
+                .Mfence => 0xf0u8
+            })
+        }
+        .Prefetcht0 { addr } => x86_legacy(mut buf, mut patch, MachWidth.W32, 0xf18u32, 1u8, X86RM.Mem(addr), false, false)
+        .MovReg { w, dst, src } => x86_pair(mut buf, mut patch, w, 0x88u32, x86_gpr(src), x86_rm(dst), false)
+        .MovImm { w, dst, imm } => {
+            if ((w == MachWidth.W64) && x86_disp_ok(imm)) {
+                x86_pair(mut buf, mut patch, w, 0xc6u32, 0u8, x86_rm(dst), true)
+                x86_le(mut buf, std.num.min(4u32, w.bytes()), imm.to_u64())
+            } else {
+                let r: u8 = x86_gpr(dst)
+                x86_rex(mut buf, w, (r >> 3u8), ((w == MachWidth.W8) && (r >= 4u8)))
+                let op: u8 = (if (w == MachWidth.W8) { 0xb0u8 } else { 0xb8u8 })
+                buf.push_byte((op | (r & 7u8)))
+                x86_le(mut buf, w.bytes(), imm.to_u64())
+            }
+        }
+        .MovzxReg { dst_w, src_w, dst, src } => x86_extend(mut buf, mut patch, false, dst_w, src_w, dst, x86_rm(src))
+        .MovsxReg { dst_w, src_w, dst, src } => x86_extend(mut buf, mut patch, true, dst_w, src_w, dst, x86_rm(src))
+        .CmovReg { cond, w, dst, src } => x86_legacy(mut buf, mut patch, w, (0xf40u32 | x86_cc(cond).to_u32()), x86_gpr(dst), x86_rm(src), false, false)
+        .Xchg { w, lhs, rhs } => x86_pair(mut buf, mut patch, w, 0x86u32, x86_gpr(rhs), x86_rm(lhs), false)
+        .MovzxMem { dst_w, dst, mem } => x86_extend(mut buf, mut patch, false, dst_w, mem.width, dst, X86RM.Mem(mem.addr))
+        .MovsxMem { dst_w, dst, mem } => x86_extend(mut buf, mut patch, true, dst_w, mem.width, dst, X86RM.Mem(mem.addr))
+        .LoadMem { w, dst, mem } => x86_pair(mut buf, mut patch, w, 0x8au32, x86_gpr(dst), X86RM.Mem(mem.addr), false)
+        .StoreReg { w, mem, src } => x86_pair(mut buf, mut patch, w, 0x88u32, x86_gpr(src), X86RM.Mem(mem.addr), false)
+        .StoreImm { w, mem, imm } => {
+            x86_pair(mut buf, mut patch, w, 0xc6u32, 0u8, X86RM.Mem(mem.addr), true)
+            x86_le(mut buf, std.num.min(4u32, w.bytes()), imm.to_u64())
+        }
+        .Lea { w, dst, mem } => x86_legacy(mut buf, mut patch, w, 0x8du32, x86_gpr(dst), X86RM.Mem(mem.addr), false, false)
+        .AluReg { op, w, dst, src } => {
+            if x86_is_shift(op) {
+                x86_pair(mut buf, mut patch, w, 0xd2u32, x86_digit(op), x86_rm(dst), true)
+            } else {
+                x86_pair(mut buf, mut patch, w, (x86_digit(op).to_u32() << 3u32), x86_gpr(src), x86_rm(dst), false)
+            }
+        }
+        .AluImm { op, w, dst, imm } => {
+            if !x86_is_shift(op) {
+                x86_pair(mut buf, mut patch, w, 0x80u32, x86_digit(op), x86_rm(dst), true)
+                x86_le(mut buf, std.num.min(4u32, w.bytes()), imm.to_u64())
+            } else {
+                if (imm == 1i64) {
+                    x86_pair(mut buf, mut patch, w, 0xd0u32, x86_digit(op), x86_rm(dst), true)
+                } else {
+                    x86_pair(mut buf, mut patch, w, 0xc0u32, x86_digit(op), x86_rm(dst), true)
+                    x86_le(mut buf, std.num.min(4u32, MachWidth.W8.bytes()), imm.to_u64())
+                }
+            }
+        }
+        .AluMem { op, dst, mem } => x86_pair(mut buf, mut patch, mem.width, ((x86_digit(op).to_u32() << 3u32) | 2u32), x86_gpr(dst), X86RM.Mem(mem.addr), false)
+        .IncDec { is_inc, w, dst } => x86_pair(mut buf, mut patch, w, 0xfeu32, (if is_inc { 0u8 } else { 1u8 }), x86_rm(dst), true)
+        .UnaryNot { dst } => x86_pair(mut buf, mut patch, MachWidth.W64, 0xf6u32, 2u8, x86_rm(dst), true)
+        .Neg { w, dst } => x86_pair(mut buf, mut patch, w, 0xf6u32, 3u8, x86_rm(dst), true)
+        .Bswap { w, dst } => {
+            x86_rex(mut buf, w, (x86_gpr(dst) >> 3u8), false)
+            buf.push_byte(0xfu8)
+            buf.push_byte((0xc8u8 | (x86_gpr(dst) & 7u8)))
+        }
+        .ScalarReg { op, w, dst, src } => x86_scalar(mut buf, mut patch, op, w, dst, x86_rm(src))
+        .ScalarMem { op, dst, mem } => x86_scalar(mut buf, mut patch, op, mem.width, dst, X86RM.Mem(mem.addr))
+        .RotateCL { right, w, dst } => x86_pair(mut buf, mut patch, w, 0xd2u32, (if right { 1u8 } else { 0u8 }), x86_rm(dst), true)
+        .Shlx { w, dst, src, count } => x86_bmi(mut buf, mut patch, w, 1u8, dst, src, count)
+        .Bzhi { w, dst, src, count } => x86_vex(mut buf, mut patch, 0x2f5u16, 0u8, (w == MachWidth.W64), false, x86_gpr(dst), x86_gpr(count), x86_rm(src), false)
+        .KmovFromGpr { w, dst, src } => {
+            if ((w != MachMaskWidth.W64) && (x86_gpr(src) < 8u8)) {
+                buf.push_byte(0xc5u8)
+                buf.push_byte((if (w == MachMaskWidth.W16) { 0xf8u8 } else { 0xfbu8 }))
+                buf.push_byte(0x92u8)
+                x86_modrm(mut buf, mut patch, dst.number(), x86_rm(src), 1i64)
+            } else {
+                x86_vex(mut buf, mut patch, 0x192u16, (if (w == MachMaskWidth.W16) { 0u8 } else { 3u8 }), (w == MachMaskWidth.W64), false, dst.number(), 0u8, x86_rm(src), false)
+            }
+        }
+        .Shrx { w, dst, src, count } => x86_bmi(mut buf, mut patch, w, 3u8, dst, src, count)
+        .Sarx { w, dst, src, count } => x86_bmi(mut buf, mut patch, w, 2u8, dst, src, count)
+        .ImulReg { w, dst, src } => x86_legacy(mut buf, mut patch, w, 0xfafu32, x86_gpr(dst), x86_rm(src), false, false)
+        .ImulImm { w, dst, src, imm } => {
+            x86_legacy(mut buf, mut patch, w, 0x69u32, x86_gpr(dst), x86_rm(src), false, false)
+            x86_le(mut buf, std.num.min(4u32, w.bytes()), imm.to_u64())
+        }
+        .Cqo { w } => {
+            x86_rex(mut buf, w, 0u8, false)
+            buf.push_byte(0x99u8)
+        }
+        .DivU { w, divisor } => x86_pair(mut buf, mut patch, w, 0xf6u32, 6u8, x86_rm(divisor), true)
+        .DivS { w, divisor } => x86_pair(mut buf, mut patch, w, 0xf6u32, 7u8, x86_rm(divisor), true)
+        .Mul { w, src } => x86_pair(mut buf, mut patch, w, 0xf6u32, 4u8, x86_rm(src), true)
+        .CmpReg { w, lhs, rhs } => x86_pair(mut buf, mut patch, w, 0x38u32, x86_gpr(rhs), x86_rm(lhs), false)
+        .CmpImm { w, lhs, imm } => {
+            x86_pair(mut buf, mut patch, w, 0x80u32, 7u8, x86_rm(lhs), true)
+            x86_le(mut buf, std.num.min(4u32, w.bytes()), imm.to_u64())
+        }
+        .CmpMem { lhs, mem, reverse } => x86_pair(mut buf, mut patch, mem.width, (if reverse { 0x38u32 } else { 0x3au32 }), x86_gpr(lhs), X86RM.Mem(mem.addr), false)
+        .TestReg { w, lhs, rhs } => x86_pair(mut buf, mut patch, w, 0x84u32, x86_gpr(rhs), x86_rm(lhs), false)
+        .Jmp { target_pc } => {
+            patch = .Branch(target_pc)
+            buf.push_byte(0xe9u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+        }
+        .Jcc { cond, target_pc } => {
+            patch = .Branch(target_pc)
+            buf.push_byte(0xfu8)
+            buf.push_byte((0x80u8 | x86_cc(cond)))
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+        }
+        .StackStore { reg, disp, is_push } => {
+            if is_push {
+                x86_rex(mut buf, MachWidth.W32, (x86_gpr(reg) >> 3u8), false)
+                buf.push_byte((0x50u8 | (x86_gpr(reg) & 7u8)))
+            } else {
+                x86_pair(mut buf, mut patch, MachWidth.W64, 0x88u32, x86_gpr(reg), x86_stack(disp, .None, 1u8), false)
+            }
+        }
+        .StackLoad { reg, disp, is_pop } => {
+            if is_pop {
+                x86_rex(mut buf, MachWidth.W32, (x86_gpr(reg) >> 3u8), false)
+                buf.push_byte((0x58u8 | (x86_gpr(reg) & 7u8)))
+            } else {
+                x86_pair(mut buf, mut patch, MachWidth.W64, 0x8au32, x86_gpr(reg), x86_stack(disp, .None, 1u8), false)
+            }
+        }
+        .StackArrLoad { w, dst, base_disp, index, scale } => {
+            if x86_wide(w) {
+                x86_pair(mut buf, mut patch, w, 0x8au32, x86_gpr(dst), x86_stack(base_disp, .Some(index), scale), false)
+            } else {
+                x86_extend(mut buf, mut patch, false, MachWidth.W64, w, dst, x86_stack(base_disp, .Some(index), scale))
+            }
+        }
+        .StackArrStore { w, base_disp, index, scale, src } => x86_pair(mut buf, mut patch, w, 0x88u32, x86_gpr(src), x86_stack(base_disp, .Some(index), scale), false)
+        .CallerStackLoad { w, dst, caller_off } => {
+            let disp: i64 = ((8i64 + caller_off.to_i64()) - sp)
+            if !(((0i64 <= disp) && (disp <= 0x7fffffffi64))) { return .Invalid }
+            x86_pair(mut buf, mut patch, w, 0x8au32, x86_gpr(dst), x86_stack(disp, .None, 1u8), false)
+        }
+        .StackZero { bytes } => {
+            buf.push_byte(0x41u8)
+            buf.push_byte(0xbbu8)
+            x86_le(mut buf, 4u32, (bytes / 8u32).to_u64())
+            buf.push_byte(0x41u8)
+            buf.push_byte(0xffu8)
+            buf.push_byte(0xcbu8)
+            buf.push_byte(0x4au8)
+            buf.push_byte(0xc7u8)
+            buf.push_byte(4u8)
+            buf.push_byte(0xdcu8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0x75u8)
+            buf.push_byte(0xf3u8)
+        }
+        .AdjRsp { delta } => {
+            x86_pair(mut buf, mut patch, MachWidth.W64, 0x80u32, (if (delta < 0i64) { 5u8 } else { 0u8 }), x86_rm(MachReg.Rsp), true)
+            x86_le(mut buf, std.num.min(4u32, MachWidth.W64.bytes()), (if delta < 0 { 0 - delta } else { delta }).to_u64())
+        }
+        .CallSafe { callee, tail_call, .. } => {
+            patch = .Callee { offset: buf.len() + 1u32.to_u64(), id: callee, addend: 0i64 }
+            buf.push_byte((if tail_call { 0xe9u8 } else { 0xe8u8 }))
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+        }
+        .AssertOrder { .. } | .IoSubmit { .. } | .IoReclaim { .. } => {}
+        .VecLoadMasked { op, dst, mask, zeroing, mem } => x86_evex(mut buf, mut patch, (if (op == MachVecLoadOp.Vmovups) { 0x110u16 } else { 0x16fu16 }), (if (op == MachVecLoadOp.Vmovups) { 0u8 } else { (if (op == MachVecLoadOp.Vmovdqu8) { 3u8 } else { 2u8 }) }), (op == MachVecLoadOp.Vmovdqu64), dst.reg.number(), 0u8, X86RM.Mem(mem.addr), 0x40i64, mask.number(), zeroing, 0x40u8)
+        .VecStoreMasked { op, src, mask, mem } => x86_evex(mut buf, mut patch, (if (op == MachVecStoreOp.Vmovups) { 0x111u16 } else { 0x17fu16 }), (if (op == MachVecStoreOp.Vmovups) { 0u8 } else { (if (op == MachVecStoreOp.Vmovdqu8) { 3u8 } else { 2u8 }) }), (op == MachVecStoreOp.Vmovdqu64), src.reg.number(), 0u8, X86RM.Mem(mem.addr), 0x40i64, mask.number(), false, 0x40u8)
+        .VecLoad { op, dst, mem, .. } => x86_vec_load(mut buf, mut patch, op, dst, X86RM.Mem(mem.addr))
+        .VecStore { op, src, mem, .. } => {
+            match op {
+                .Vmovdqa => {
+                    let pp: u8 = (if (MachVecStoreOp.Vmovdqa == MachVecStoreOp.Vmovdqu8) { 3u8 } else { (if (((MachVecStoreOp.Vmovdqa == MachVecStoreOp.Vmovdqu) || (MachVecStoreOp.Vmovdqa == MachVecStoreOp.Vmovdqu32)) || (MachVecStoreOp.Vmovdqa == MachVecStoreOp.Vmovdqu64)) { 2u8 } else { 1u8 }) })
+                    x86_vector(mut buf, mut patch, 0x17fu16, pp, src, 0u8, X86RM.Mem(mem.addr), ((MachVecStoreOp.Vmovdqa == MachVecStoreOp.Vmovdqa64) || (MachVecStoreOp.Vmovdqa == MachVecStoreOp.Vmovdqu64)), 0x40i64, false)
+                }
+                .Vmovdqu => {
+                    let pp: u8 = (if (MachVecStoreOp.Vmovdqu == MachVecStoreOp.Vmovdqu8) { 3u8 } else { (if (((MachVecStoreOp.Vmovdqu == MachVecStoreOp.Vmovdqu) || (MachVecStoreOp.Vmovdqu == MachVecStoreOp.Vmovdqu32)) || (MachVecStoreOp.Vmovdqu == MachVecStoreOp.Vmovdqu64)) { 2u8 } else { 1u8 }) })
+                    x86_vector(mut buf, mut patch, 0x17fu16, pp, src, 0u8, X86RM.Mem(mem.addr), ((MachVecStoreOp.Vmovdqu == MachVecStoreOp.Vmovdqa64) || (MachVecStoreOp.Vmovdqu == MachVecStoreOp.Vmovdqu64)), 0x40i64, false)
+                }
+                .Vmovd => x86_transfer(mut buf, mut patch, ((MachVecStoreOp.Vmovd == MachVecStoreOp.Vmovd) || (MachVecStoreOp.Vmovd == MachVecStoreOp.Vmovq)), true, ((MachVecStoreOp.Vmovd == MachVecStoreOp.Vmovq) || (MachVecStoreOp.Vmovd == MachVecStoreOp.Movq)), src, X86RM.Mem(mem.addr))
+                .Vmovq => x86_transfer(mut buf, mut patch, ((MachVecStoreOp.Vmovq == MachVecStoreOp.Vmovd) || (MachVecStoreOp.Vmovq == MachVecStoreOp.Vmovq)), true, ((MachVecStoreOp.Vmovq == MachVecStoreOp.Vmovq) || (MachVecStoreOp.Vmovq == MachVecStoreOp.Movq)), src, X86RM.Mem(mem.addr))
+                .Movd => x86_transfer(mut buf, mut patch, ((MachVecStoreOp.Movd == MachVecStoreOp.Vmovd) || (MachVecStoreOp.Movd == MachVecStoreOp.Vmovq)), true, ((MachVecStoreOp.Movd == MachVecStoreOp.Vmovq) || (MachVecStoreOp.Movd == MachVecStoreOp.Movq)), src, X86RM.Mem(mem.addr))
+                .Movq => x86_transfer(mut buf, mut patch, ((MachVecStoreOp.Movq == MachVecStoreOp.Vmovd) || (MachVecStoreOp.Movq == MachVecStoreOp.Vmovq)), true, ((MachVecStoreOp.Movq == MachVecStoreOp.Vmovq) || (MachVecStoreOp.Movq == MachVecStoreOp.Movq)), src, X86RM.Mem(mem.addr))
+                .Vmovss => x86_vector(mut buf, mut patch, (if (MachVecStoreOp.Vmovss == MachVecStoreOp.Vmovaps) { 0x129u16 } else { 0x111u16 }), (if (MachVecStoreOp.Vmovss == MachVecStoreOp.Vmovss) { 2u8 } else { 0u8 }), src, 0u8, X86RM.Mem(mem.addr), false, mem.bytes.to_u64().to_i64(), false)
+                .Vmovups => x86_vector(mut buf, mut patch, (if (MachVecStoreOp.Vmovups == MachVecStoreOp.Vmovaps) { 0x129u16 } else { 0x111u16 }), (if (MachVecStoreOp.Vmovups == MachVecStoreOp.Vmovss) { 2u8 } else { 0u8 }), src, 0u8, X86RM.Mem(mem.addr), false, mem.bytes.to_u64().to_i64(), false)
+                .Vmovaps => x86_vector(mut buf, mut patch, (if (MachVecStoreOp.Vmovaps == MachVecStoreOp.Vmovaps) { 0x129u16 } else { 0x111u16 }), (if (MachVecStoreOp.Vmovaps == MachVecStoreOp.Vmovss) { 2u8 } else { 0u8 }), src, 0u8, X86RM.Mem(mem.addr), false, mem.bytes.to_u64().to_i64(), false)
+                .Vmovdqu8 => {
+                    let pp: u8 = (if (MachVecStoreOp.Vmovdqu8 == MachVecStoreOp.Vmovdqu8) { 3u8 } else { (if (((MachVecStoreOp.Vmovdqu8 == MachVecStoreOp.Vmovdqu) || (MachVecStoreOp.Vmovdqu8 == MachVecStoreOp.Vmovdqu32)) || (MachVecStoreOp.Vmovdqu8 == MachVecStoreOp.Vmovdqu64)) { 2u8 } else { 1u8 }) })
+                    x86_vector(mut buf, mut patch, 0x17fu16, pp, src, 0u8, X86RM.Mem(mem.addr), ((MachVecStoreOp.Vmovdqu8 == MachVecStoreOp.Vmovdqa64) || (MachVecStoreOp.Vmovdqu8 == MachVecStoreOp.Vmovdqu64)), 0x40i64, false)
+                }
+                .Vmovdqu32 => {
+                    let pp: u8 = (if (MachVecStoreOp.Vmovdqu32 == MachVecStoreOp.Vmovdqu8) { 3u8 } else { (if (((MachVecStoreOp.Vmovdqu32 == MachVecStoreOp.Vmovdqu) || (MachVecStoreOp.Vmovdqu32 == MachVecStoreOp.Vmovdqu32)) || (MachVecStoreOp.Vmovdqu32 == MachVecStoreOp.Vmovdqu64)) { 2u8 } else { 1u8 }) })
+                    x86_vector(mut buf, mut patch, 0x17fu16, pp, src, 0u8, X86RM.Mem(mem.addr), ((MachVecStoreOp.Vmovdqu32 == MachVecStoreOp.Vmovdqa64) || (MachVecStoreOp.Vmovdqu32 == MachVecStoreOp.Vmovdqu64)), 0x40i64, false)
+                }
+                .Vmovdqu64 => {
+                    let pp: u8 = (if (MachVecStoreOp.Vmovdqu64 == MachVecStoreOp.Vmovdqu8) { 3u8 } else { (if (((MachVecStoreOp.Vmovdqu64 == MachVecStoreOp.Vmovdqu) || (MachVecStoreOp.Vmovdqu64 == MachVecStoreOp.Vmovdqu32)) || (MachVecStoreOp.Vmovdqu64 == MachVecStoreOp.Vmovdqu64)) { 2u8 } else { 1u8 }) })
+                    x86_vector(mut buf, mut patch, 0x17fu16, pp, src, 0u8, X86RM.Mem(mem.addr), ((MachVecStoreOp.Vmovdqu64 == MachVecStoreOp.Vmovdqa64) || (MachVecStoreOp.Vmovdqu64 == MachVecStoreOp.Vmovdqu64)), 0x40i64, false)
+                }
+                .Vmovdqa32 => {
+                    let pp: u8 = (if (MachVecStoreOp.Vmovdqa32 == MachVecStoreOp.Vmovdqu8) { 3u8 } else { (if (((MachVecStoreOp.Vmovdqa32 == MachVecStoreOp.Vmovdqu) || (MachVecStoreOp.Vmovdqa32 == MachVecStoreOp.Vmovdqu32)) || (MachVecStoreOp.Vmovdqa32 == MachVecStoreOp.Vmovdqu64)) { 2u8 } else { 1u8 }) })
+                    x86_vector(mut buf, mut patch, 0x17fu16, pp, src, 0u8, X86RM.Mem(mem.addr), ((MachVecStoreOp.Vmovdqa32 == MachVecStoreOp.Vmovdqa64) || (MachVecStoreOp.Vmovdqa32 == MachVecStoreOp.Vmovdqu64)), 0x40i64, false)
+                }
+                .Vmovdqa64 => {
+                    let pp: u8 = (if (MachVecStoreOp.Vmovdqa64 == MachVecStoreOp.Vmovdqu8) { 3u8 } else { (if (((MachVecStoreOp.Vmovdqa64 == MachVecStoreOp.Vmovdqu) || (MachVecStoreOp.Vmovdqa64 == MachVecStoreOp.Vmovdqu32)) || (MachVecStoreOp.Vmovdqa64 == MachVecStoreOp.Vmovdqu64)) { 2u8 } else { 1u8 }) })
+                    x86_vector(mut buf, mut patch, 0x17fu16, pp, src, 0u8, X86RM.Mem(mem.addr), ((MachVecStoreOp.Vmovdqa64 == MachVecStoreOp.Vmovdqa64) || (MachVecStoreOp.Vmovdqa64 == MachVecStoreOp.Vmovdqu64)), 0x40i64, false)
+                }
+                .Movss => x86_scalar_float(mut buf, mut patch, (MachVecStoreOp.Movss == MachVecStoreOp.Movsd), MachWidth.W32, 0xf11u32, src.reg.number(), X86RM.Mem(mem.addr))
+                .Movsd => x86_scalar_float(mut buf, mut patch, (MachVecStoreOp.Movsd == MachVecStoreOp.Movsd), MachWidth.W32, 0xf11u32, src.reg.number(), X86RM.Mem(mem.addr))
+                .Vmovsd => x86_vector(mut buf, mut patch, 0x111u16, 3u8, src, 0u8, X86RM.Mem(mem.addr), false, 0x40i64, false)
+                .Vpmovdb => x86_evex(mut buf, mut patch, 0x231u16, 2u8, false, src.reg.number(), 0u8, X86RM.Mem(mem.addr), 0x10i64, 0u8, false, 0x40u8)
+            }
+        }
+        .GprToVec { op, dst, src, w } => {
+            if ((op == MachGprToVecOp.Cvtsi2ss) || (op == MachGprToVecOp.Cvtsi2sd)) {
+                x86_scalar_float(mut buf, mut patch, (op == MachGprToVecOp.Cvtsi2sd), w, 0xf2au32, dst.reg.number(), x86_rm(src))
+            } else {
+                x86_transfer(mut buf, mut patch, ((op == MachGprToVecOp.Vmovd) || (op == MachGprToVecOp.Vmovq)), false, (w == MachWidth.W64), dst, x86_rm(src))
+            }
+        }
+        .VecToGpr { op, dst, src, w, .. } => {
+            match op {
+                .Vmovd => x86_transfer(mut buf, mut patch, ((MachVecToGprOp.Vmovd == MachVecToGprOp.Vmovd) || (MachVecToGprOp.Vmovd == MachVecToGprOp.Vmovq)), true, (w == MachWidth.W64), src, x86_rm(dst))
+                .Vmovq => x86_transfer(mut buf, mut patch, ((MachVecToGprOp.Vmovq == MachVecToGprOp.Vmovd) || (MachVecToGprOp.Vmovq == MachVecToGprOp.Vmovq)), true, (w == MachWidth.W64), src, x86_rm(dst))
+                .Movd => x86_transfer(mut buf, mut patch, ((MachVecToGprOp.Movd == MachVecToGprOp.Vmovd) || (MachVecToGprOp.Movd == MachVecToGprOp.Vmovq)), true, (w == MachWidth.W64), src, x86_rm(dst))
+                .Movq => x86_transfer(mut buf, mut patch, ((MachVecToGprOp.Movq == MachVecToGprOp.Vmovd) || (MachVecToGprOp.Movq == MachVecToGprOp.Vmovq)), true, (w == MachWidth.W64), src, x86_rm(dst))
+                .Vpmovmskb => x86_vex(mut buf, mut patch, 0x1d7u16, 1u8, false, (src.w == MachVecWidth.W256), x86_gpr(dst), 0u8, X86RM.Reg(src.reg.number()), false)
+                .Vmovmskpd => x86_vex(mut buf, mut patch, 0x150u16, (if (MachVecToGprOp.Vmovmskpd == MachVecToGprOp.Vmovmskpd) { 1u8 } else { 0u8 }), false, (src.w == MachVecWidth.W256), x86_gpr(dst), 0u8, X86RM.Reg(src.reg.number()), false)
+                .Vmovmskps => x86_vex(mut buf, mut patch, 0x150u16, (if (MachVecToGprOp.Vmovmskps == MachVecToGprOp.Vmovmskpd) { 1u8 } else { 0u8 }), false, (src.w == MachVecWidth.W256), x86_gpr(dst), 0u8, X86RM.Reg(src.reg.number()), false)
+                .Cvttss2si => x86_scalar_float(mut buf, mut patch, (MachVecToGprOp.Cvttss2si == MachVecToGprOp.Cvttsd2si), w, 0xf2cu32, x86_gpr(dst), X86RM.Reg(src.reg.number()))
+                .Cvttsd2si => x86_scalar_float(mut buf, mut patch, (MachVecToGprOp.Cvttsd2si == MachVecToGprOp.Cvttsd2si), w, 0xf2cu32, x86_gpr(dst), X86RM.Reg(src.reg.number()))
+            }
+        }
+        .VecPure { op } => x86_pure_vec(mut buf, mut patch, op)
+        .VecPtestMem { lhs, mem } => x86_vex(mut buf, mut patch, 0x217u16, 1u8, false, (lhs.w == MachVecWidth.W256), lhs.reg.number(), 0u8, X86RM.Mem(mem.addr), false)
+        .VecAluMem { op, dst, lhs, mem } => x86_vector(mut buf, mut patch, x86_rrr(op.rrr()), x86_rrr_prefix(op.rrr()), dst, lhs.reg.number(), X86RM.Mem(mem.addr), false, mem.bytes.to_u64().to_i64(), false)
+    }
+    patch
 }
 
 pub fn encode_mach_stream(insns: [MachInsn]) -> Vec<u8> {

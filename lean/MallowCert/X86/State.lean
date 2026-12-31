@@ -222,16 +222,17 @@ structure AbsState where
   nextVal    : ValId
   pending    : List RegionId := []
 
-def AbsState.getInterval (abs : AbsState) (v : ValId) : Interval :=
-  -- Same lookup as Core.DiffGraph.interval without allocating a graph per operand.
-  match abs.intervals.find? (fun p => p.1 == v) with
+/-- First fact wins, both for individual reads and indexed joins. -/
+@[inline] def factValue (found : Option (ValId × α)) (fallback : α) : α :=
+  match found with
   | some p => p.2
-  | none => ⟨0#64, BitVec.allOnes 64⟩
+  | none => fallback
+
+def AbsState.getInterval (abs : AbsState) (v : ValId) : Interval :=
+  factValue (abs.intervals.find? (fun p => p.1 == v)) ⟨0#64, BitVec.allOnes 64⟩
 
 def AbsState.getTnum (abs : AbsState) (v : ValId) : Tnum :=
-  match abs.tnums.find? (fun p => p.1 == v) with
-  | some (_, tn) => tn
-  | none => Tnum.unknown
+  factValue (abs.tnums.find? (fun p => p.1 == v)) Tnum.unknown
 
 /-- Freshness check: every `ValId` referenced in `abs` is strictly `< abs.nextVal`. -/
 def RegCap.valsLt (cap : RegCap) (n : ValId) : Bool :=
@@ -371,7 +372,9 @@ theorem Satisfies.getInterval_sound {maxRid globals s abs env}
     (abs.getInterval v).contains (env v) := by
   have graph : Core.DiffGraph.Holds { ranges := abs.intervals } env :=
     ⟨by simp, by simp, hs.intervals⟩
-  exact Core.DiffGraph.contains_nat.mpr (graph.bounds v)
+  have h := Core.DiffGraph.contains_nat.mpr (graph.bounds v)
+  simp only [AbsState.getInterval, Core.DiffGraph.interval] at h ⊢
+  cases hf : abs.intervals.find? (fun p => p.1 == v) <;> rw [hf] at h <;> exact h
 
 theorem Satisfies.getTnum_sound {maxRid globals s abs env}
     (hs : Satisfies maxRid globals s abs env) (v : ValId) :

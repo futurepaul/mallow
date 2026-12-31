@@ -144,10 +144,15 @@ priv fn run_direct(src: str, harness: str) needs { std.sys.Fs, std.sys.Env, std.
 
 priv fn link_and_run(xm: X86Module, harness: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero, ElfEmitError } {
+    run_object(deterministic_object(xm)?, harness)?
+}
+
+priv fn run_object(object: Vec<u8>, harness: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
     let tmp = std.r#test.TempDir.with_prefix("mw_elf_live_")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let dir = tmp.path()
-    std.sys.Fs.write("$dir/direct.o", deterministic_object(xm)?)?
+    std.sys.Fs.write("$dir/direct.o", object)?
     std.sys.write_text("$dir/main.c", "#include <stdint.h>\n$harness")?
     let compile = std.sys.command("clang")
     compile.args = ["-fintegrated-as", "-c", "$dir/main.c", "-o", "$dir/main.o"]
@@ -198,6 +203,62 @@ test "ELF64 native Trusted Accelerator DBM, Farkas and LRAT" {
                 if (mw_lrat_check_step(offsets,2,lens,2,lits,2,hints,2,assign,2) != 1) return 5;
                 return assign[1] != 1;
             }
+            """)?
+    }
+}
+
+test "ELF64 same-section calls need no relocations and Lean checks every disp32 byte" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let ws = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource {
+            path: "guest.mlw", src: """
+                target x86_64;
+                export proc guest(x:u64)->u64 { return twice(x) + 1; }
+                proc twice(x:u64)->u64 { return x + x; }
+                export proc again(x:u64)->u64 { return twice(x); }
+                """
+        }], .None)
+        assert ws.diags.is_empty()
+        let .Ok(a) = mallow.verify.artifact_inputs(ws.modules, 0, false) else { assert false; return }
+        assert mallow.verify.check_artifact(a, a.object).is_ok()
+        let .Some(rela) = elf_section(a.object, 64, 4) else { assert false; return }
+        assert rela.0 == rela.1
+        let .Some(text) = elf_section(a.object, 64, 1) else { assert false; return }
+        let .Some(sym) = elf_section(a.object, 64, 5) else { assert false; return }
+        // The sole local symbol follows STN_UNDEF. Both callers must
+        // reach it, one from each side, without any linker fixups.
+        let target = text.0 + elf_word(a.object, sym.0 + 24 + 8, 8)
+        let calls: u64 = 0
+        for i in text.0..text.1 {
+            if a.object[i] != 0xe8 { continue }
+            assert (i < target) == (calls == 0)
+            calls += 1
+            assert elf_word(a.object, i + 1, 4) == (target.to_i64() - (i + 5).to_i64()).to_u32().to_u64()
+            for j in 1..5 { reject_elf_change(a.policy, a.cert, a.object, i + j, 1) }
+        }
+        assert calls == 2
+        run_object(a.object, """
+            extern uint64_t guest(uint64_t), again(uint64_t);
+            int main(void) { return guest(21) != 43 || guest(UINT64_MAX) != UINT64_MAX || again(21) != 42; }
+            """)?
+    }
+}
+
+test "allow-unsafe address assignments preserve physical register destinations" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let ws = mallow.verify.check_workspace_sources([mallow.verify.WorkspaceSource {
+            path: "address.mlw", src: """
+                target x86_64;
+                rodata cell: [u8; 3] = [17, 33, 42];
+                export unsafe proc addr() -> rax as ptr { xor eax, eax; rax = &cell; ret; }
+                export unsafe proc high() -> rax as ptr { xor r11d, r11d; r11 = &cell; mov rax, r11; ret; }
+                export unsafe proc expected() -> rax as ptr { lea rax, [rel cell]; ret; }
+                """
+        }], .None)
+        assert ws.diags.is_empty()
+        let .Ok(m) = mallow.verify.build_mixed_x86(ws.modules, 0) else { assert false; return }
+        run_object(m.object, """
+            extern const uint8_t *addr(void), *high(void), *expected(void);
+            int main(void) { return addr() != expected() || high() != expected() || addr()[2] != 42; }
             """)?
     }
 }
@@ -464,10 +525,10 @@ priv fn decoded(path: str) -> Vec<str> needs { std.sys.Process }
 
 pub fn compare_gas(dir: str, xm: X86Module, count: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.sys.Nonzero } {
-    // Make GAS preserve symbolic references even to private definitions:
-    // otherwise it may fold calls or relocate against a section symbol.
+    // GAS resolves typed same-section calls. Raw assembly keeps its
+    // symbolic references, as do all data symbols.
     let oracle = xm.clone()
-    for pr in mut oracle.procs { pr.is_export = true }
+    for pr in mut oracle.procs { pr.is_export = pr.body is .Unsafe { .. } }
     for g in mut oracle.globals { g.is_export = true }
     // The legacy printer uses a nop for each ownership-only PC.
     let gas = emit_gas(oracle).replace("nop # io_submit", "").replace("nop # io_reclaim", "")

@@ -52,20 +52,21 @@ def slotsSubsumed (ren : List (ValId × ValId)) (src tgt : List Slot) : Bool :=
 
 /-- A bound between two values. Most needed bounds are single edges, so look
     for one, then for a short path, before the full relaxation. -/
-def edgeLe (lhs rhs : ValId) (needed : Nat) (edges : List DiffEdge) : Bool :=
-  edges.any (fun e => e.lhs == lhs && e.rhs == rhs && decide (needed ≤ e.offset)) ||
+private def edgeLeVia (lhs rhs : ValId) (needed : Nat) (edges candidates : List DiffEdge) : Bool :=
+  candidates.any (fun e => e.lhs == lhs && e.rhs == rhs && decide (needed ≤ e.offset)) ||
   (maxDiffSlack lhs rhs edges 2).any (fun s => decide (needed ≤ s)) ||
   proveDiffLe lhs rhs needed edges
 
-theorem edgeLe_sound (env : ValId → BitVec 64) (lhs rhs : ValId) (needed : Nat)
+private theorem edgeLeVia_sound (env : ValId → BitVec 64) (lhs rhs : ValId) (needed : Nat)
     (edges : List DiffEdge) (hedges : ∀ e ∈ edges, e.holds env)
-    (h : edgeLe lhs rhs needed edges = true) :
+    (candidates : List DiffEdge) (hc : candidates ⊆ edges)
+    (h : edgeLeVia lhs rhs needed edges candidates = true) :
     (env lhs).toNat + needed ≤ (env rhs).toNat := by
-  simp only [edgeLe, Bool.or_eq_true] at h
+  simp only [edgeLeVia, Bool.or_eq_true] at h
   rcases h with (one | short) | full
   · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp one
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-    have hd := hedges e he
+    have hd := hedges e (hc he)
     unfold DiffEdge.holds at hd
     rw [ok.1.1, ok.1.2] at hd
     omega
@@ -76,6 +77,15 @@ theorem edgeLe_sound (env : ValId → BitVec 64) (lhs rhs : ValId) (needed : Nat
       have := maxDiffSlack_sound env lhs rhs edges hedges 2 hs
       omega
   · exact proveDiffLe_sound env lhs rhs needed edges hedges full
+
+def edgeLe (lhs rhs : ValId) (needed : Nat) (edges : List DiffEdge) : Bool :=
+  edgeLeVia lhs rhs needed edges edges
+
+theorem edgeLe_sound (env : ValId → BitVec 64) (lhs rhs : ValId) (needed : Nat)
+    (edges : List DiffEdge) (hedges : ∀ e ∈ edges, e.holds env)
+    (h : edgeLe lhs rhs needed edges = true) :
+    (env lhs).toNat + needed ≤ (env rhs).toNat :=
+  edgeLeVia_sound env lhs rhs needed edges hedges edges (fun _ h => h) h
 
 /-- Decidable list equality that stops at a shared tail. A successor state
     extends the fact lists of its predecessor, so only new facts are compared.
@@ -101,7 +111,11 @@ local infix:50 " =ₗ " => fun x y =>
 def AbsState.same (a b : AbsState) : Bool :=
   decide (a.nextVal = b.nextVal ∧ a.spDelta = b.spDelta ∧ a.initBytes = b.initBytes ∧
     a.flags = b.flags ∧ a.rdxSignExt = b.rdxSignExt) &&
-  Reg.all.all (fun r => decide (a.regVals r = b.regVals r) && decide (a.regCaps r = b.regCaps r)) &&
+  -- Comparisons and stores share the register tables with their successor.
+  withPtrEq a.regVals b.regVals (fun _ => Reg.all.all fun r => decide (a.regVals r = b.regVals r))
+    (fun h => by simp [h]) &&
+  withPtrEq a.regCaps b.regCaps (fun _ => Reg.all.all fun r => decide (a.regCaps r = b.regCaps r))
+    (fun h => by simp [h]) &&
   (a.intervals =ₗ b.intervals) && (a.tnums =ₗ b.tnums) && (a.diffs =ₗ b.diffs) &&
   (a.sums =ₗ b.sums) && (a.scaledBy =ₗ b.scaledBy) && (a.maskPrefixes =ₗ b.maskPrefixes) &&
   (a.sext32 =ₗ b.sext32) && (a.liveRegs =ₗ b.liveRegs) && (a.slots =ₗ b.slots) &&
@@ -110,22 +124,92 @@ def AbsState.same (a b : AbsState) : Bool :=
 theorem AbsState.same_iff {a b : AbsState} : a.same b = true ↔ a = b := by
   constructor
   · intro h
-    simp only [AbsState.same, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨nv, sp, ib, fl, rx⟩, regs⟩, iv⟩, tn⟩, df⟩, sm⟩, sc⟩, mp⟩, sx⟩, lr⟩, sl⟩, pd⟩ := h
-    have rv : a.regVals = b.regVals := funext fun r => (regs r (Reg.mem_all r)).1
-    have rc : a.regCaps = b.regCaps := funext fun r => (regs r (Reg.mem_all r)).2
+    simp only [AbsState.same, withPtrEq, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨nv, sp, ib, fl, rx⟩, vals⟩, caps⟩, iv⟩, tn⟩, df⟩, sm⟩, sc⟩, mp⟩, sx⟩, lr⟩, sl⟩, pd⟩ := h
+    have rv : a.regVals = b.regVals := funext fun r => vals r (Reg.mem_all r)
+    have rc : a.regCaps = b.regCaps := funext fun r => caps r (Reg.mem_all r)
     cases a; cases b
     simp_all
   · rintro rfl
-    simp [AbsState.same]
+    simp [AbsState.same, withPtrEq]
+
+/-- Index the source once per join, never once per PC. The bucket count
+    depends on the number of facts, not the largest untrusted value ID.
+    Prepending in reverse preserves the newest fact even with duplicates. -/
+private def buckets (key : α → Nat) (n : Nat) (xs : List α) : Array (List α) :=
+  xs.foldr (fun x a =>
+    let i := key x % n
+    a.setIfInBounds i (x :: a[i]?.getD [])) (Array.replicate n [])
+
+private theorem buckets_size (key : α → Nat) (n : Nat) (xs : List α) :
+    (buckets key n xs).size = n := by
+  induction xs with
+  | nil => simp [buckets]
+  | cons _ _ ih => simpa [buckets] using ih
+
+private theorem bucket_eq (key : α → Nat) (n i : Nat) (hi : i < n) (xs : List α) :
+    (buckets key n xs)[i]? = some (xs.filter (fun x => key x % n == i)) := by
+  induction xs with
+  | nil => simp [buckets, hi]
+  | cons x xs ih =>
+    have bound : i < (buckets key n xs).size := by rwa [buckets_size]
+    simp only [buckets, List.foldr_cons] at *
+    by_cases h : key x % n = i
+    · rw [h, Array.getElem?_setIfInBounds_self_of_lt bound, ih]
+      simp [h]
+    · rw [Array.getElem?_setIfInBounds_ne h, ih]
+      simp [h]
+
+/-- Small joins are cheaper to scan. Larger joins reuse one index for
+    every target fact. Keep the original equality test within each bucket. -/
+private def indexFacts (key : α → Nat) (xs : List α) (queries : Nat) : Array (List α) :=
+  if queries < 16 then #[] else buckets key (xs.length + 1) xs
+
+@[inline] private def lookupFacts (a : Array (List α)) (xs : List α) (k : Nat) : List α :=
+  if a.size == 0 then xs else a[k % a.size]?.getD []
+
+private theorem indexed_find (key : α → Nat) (xs : List α) (q k : Nat) :
+    (lookupFacts (indexFacts key xs q) xs k).find? (fun x => key x == k) = xs.find? (fun x => key x == k) := by
+  unfold indexFacts
+  split
+  · rfl
+  · simp only [lookupFacts, buckets_size, beq_eq_false_iff_ne.mpr (Nat.succ_ne_zero _), Bool.false_eq_true, ↓reduceIte, bucket_eq _ _ _ (Nat.mod_lt k (Nat.succ_pos _)),
+      Option.getD_some, List.find?_filter]
+    congr 1
+    funext x
+    by_cases h : key x = k <;> simp [h]
+
+@[inline] private def rangesCover (src tgt : List (ValId × α)) (ren : List (ValId × ValId))
+    (defaultVal : α) (covers : α → α → Bool) : Bool :=
+  let byId := indexFacts Prod.fst src tgt.length
+  tgt.all fun p =>
+    let k := applyRen ren p.1
+    let found := (lookupFacts byId src k).find? (fun x => x.1 == k)
+    covers (factValue found defaultVal) p.2
+
+private def diffsCover (src tgt : List DiffEdge) (ren : List (ValId × ValId)) : Bool :=
+  let byLhs := indexFacts DiffEdge.lhs src tgt.length
+  tgt.all fun e =>
+    let lhs := applyRen ren e.lhs
+    let rhs := applyRen ren e.rhs
+    edgeLeVia lhs rhs e.offset src (lookupFacts byLhs src lhs)
+
+private theorem indexed_mem {key : α → Nat} {xs : List α} {q k : Nat} {x : α}
+    (h : x ∈ lookupFacts (indexFacts key xs q) xs k) : x ∈ xs := by
+  unfold indexFacts at h
+  split at h
+  · exact h
+  · simp only [lookupFacts, buckets_size, beq_eq_false_iff_ne.mpr (Nat.succ_ne_zero _), Bool.false_eq_true, ↓reduceIte, bucket_eq _ _ _ (Nat.mod_lt k (Nat.succ_pos _)),
+      Option.getD_some] at h
+    exact (List.mem_filter.mp h).1
 
 def subsumesRen (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
   Reg.all.all (fun r =>
     (applyRen ren (tgt.regVals r) == src.regVals r) &&
     capSubsumed (src.regCaps r) (tgt.regCaps r) ren) &&
-  tgt.intervals.all (fun p => (src.getInterval (applyRen ren p.1)).subsumedBy p.2) &&
-  tgt.tnums.all (fun p => (src.getTnum (applyRen ren p.1)).subsumedBy p.2) &&
-  tgt.diffs.all (fun e => edgeLe (applyRen ren e.lhs) (applyRen ren e.rhs) e.offset src.diffs) &&
+  rangesCover src.intervals tgt.intervals ren ⟨0, BitVec.allOnes 64⟩ Interval.subsumedBy &&
+  rangesCover src.tnums tgt.tnums ren Tnum.unknown Tnum.subsumedBy &&
+  diffsCover src.diffs tgt.diffs ren &&
   tgt.sums.all (fun se =>
     src.sums.any (fun s2 =>
       (s2.a == applyRen ren se.a) && (s2.b == applyRen ren se.b) && (s2.sum == applyRen ren se.sum))) &&
@@ -195,8 +279,7 @@ theorem subsumesRen_sound {maxRid globals s src tgt ren env}
     (hsub : subsumesRen src tgt ren = true)
     (hs : Satisfies maxRid globals s src env) :
     Satisfies maxRid globals s tgt (fun v => env (applyRen ren v)) := by
-  unfold subsumesRen at hsub
-  simp only [Bool.and_eq_true] at hsub
+  simp only [subsumesRen, rangesCover, diffsCover, indexed_find, Bool.and_eq_true] at hsub
   rcases hsub with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hregs, hivs⟩, htns⟩, hdiffs⟩, hsums⟩, hscaled⟩, ⟨hsx, hmasks⟩⟩, hlive, hpending⟩, hfl⟩, hrdx⟩, ⟨hsp, hinit⟩⟩, hpush⟩
   rw [List.all_eq_true] at hregs hivs htns hdiffs hsums hscaled hsx hmasks hlive hpending
   refine
@@ -215,7 +298,7 @@ theorem subsumesRen_sound {maxRid globals s src tgt ren env}
         Tnum.subsumedBy_sound (htns p hp) (hs.getTnum_sound (applyRen ren p.1))
       diffs := fun e he => by
         unfold DiffEdge.holds
-        exact edgeLe_sound env _ _ _ src.diffs hs.diffs (hdiffs e he)
+        exact edgeLeVia_sound env _ _ _ src.diffs hs.diffs _ (fun _ hd => indexed_mem hd) (hdiffs e he)
       sums := fun se hse => by
         have hany := hsums se hse
         rw [List.any_eq_true] at hany
@@ -289,10 +372,11 @@ theorem subsumesRen_sound {maxRid globals s src tgt ren env}
 /-- A derived successor invariant is the postcondition itself, so it carries
     no join obligation. Any other successor needs the full subsumption check. -/
 def subsumes (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
-  src.same tgt || subsumesRen src tgt ren
+  withPtrEq src tgt (fun _ => src.same tgt || subsumesRen src tgt ren)
+    (fun h => by simp [AbsState.same_iff, h])
 
 theorem subsumes_refl (a : AbsState) (ren : List (ValId × ValId)) : subsumes a a ren = true := by
-  simp [subsumes, AbsState.same_iff.mpr]
+  simp [subsumes, withPtrEq, AbsState.same_iff.mpr]
 
 theorem subsumes_sound {maxRid globals s src tgt ren env}
     (hsub : subsumes src tgt ren = true) (hs : Satisfies maxRid globals s src env) :

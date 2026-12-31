@@ -311,11 +311,50 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
         | .ret => abs.spDelta == 0 && Reg.saved.all (fun r => abs.regVals r == r.toNat)
         | .unsafeOp => false
 
+/-- A sparse certificate can omit thousands of consecutive states. Keep the
+    current register tables so each single-register write copies two small
+    arrays instead of evaluating all 32 map entries again. -/
+private structure RegTables where
+  vals : Array ValId
+  caps : Array RegCap
+
+private def RegTables.read (a : AbsState) : RegTables :=
+  ⟨Reg.all.toArray.map a.regVals, Reg.all.toArray.map a.regCaps⟩
+
+private def RegTables.install (t : RegTables) (a : AbsState) : AbsState :=
+  { a with regVals := fun r => t.vals.getD r.toNat 0, regCaps := fun r => t.caps.getD r.toNat .scalar }
+
+def AbsState.flatten (a : AbsState) : AbsState := (RegTables.read a).install a
+
+theorem AbsState.flatten_eq (a : AbsState) : a.flatten = a := by
+  cases a
+  simp only [AbsState.flatten, RegTables.read, RegTables.install, AbsState.mk.injEq, and_self, and_true]
+  constructor <;> funext r <;> cases r <;> simp [Reg.toNat, Reg.all]
+
+private structure Expanded where
+  state : AbsState
+  tables : Option RegTables := none
+
+private def refresh (post : AbsState) : Option Expanded :=
+  let t := RegTables.read post
+  some ⟨t.install post, some t⟩
+
+private def Expanded.write (prev : Expanded) (dst : Reg) (post : AbsState) : Option Expanded :=
+  match prev.tables with
+  | none => refresh post
+  | some t =>
+    let t' : RegTables := ⟨t.vals.setIfInBounds dst.toNat (post.regVals dst),
+      t.caps.setIfInBounds dst.toNat (post.regCaps dst)⟩
+    some ⟨t'.install post, some t'⟩
+
 /-- The state after falling through `ins`, or none if it cannot fall through.
     This mirrors the postconditions of checkInsn and is only used to rebuild
     invariants that a certificate leaves out. It is not trusted: checkInsn
     compares every rebuilt invariant with its own postcondition. -/
-def fallPost (globals : List GlobalSpec) (abs : AbsState) (ins : Insn) : Option AbsState :=
+private def fallPost (globals : List GlobalSpec) (prev : Expanded) (ins : Insn) : Option Expanded :=
+  let abs := prev.state
+  let keep (post : AbsState) := some { prev with state := post }
+  let write := prev.write
   let wordIv (w : Width) := if w == .w32 then Interval.u32Any else Interval.full
   let wordTn (w : Width) := if w == .w32 then Tnum.u32Any else Tnum.unknown
   let word (w : Width) (dst : Reg) (cap : RegCap) (keep : Bool) :=
@@ -328,111 +367,99 @@ def fallPost (globals : List GlobalSpec) (abs : AbsState) (ins : Insn) : Option 
     | _ => none
   match ins with
   | .assertFact _ | .nop | .storeReg .. | .storeImm .. | .arrStore .. | .vecPure | .gprToVec _
-  | .vecLoad .. | .maskedMove .. => some abs
+  | .vecLoad .. | .maskedMove .. => some prev
   | .movReg w dst src =>
-      if w == .w64 then some (abs.copyReg dst (abs.regVals src) (abs.regCaps src))
-      else some <| truncPost abs w src <| abs.writeFresh dst
+      if w == .w64 then write dst (abs.copyReg dst (abs.regVals src) (abs.regCaps src))
+      else write dst <| truncPost abs w src <| abs.writeFresh dst
         ((abs.getInterval (abs.regVals src)).truncateBits w)
         ((abs.getTnum (abs.regVals src)).truncateBits w) (abs.regCaps src).derived true
   | .movImm w dst imm =>
       let v := BitVec.ofInt 64 imm
-      some (abs.writeFresh dst ((Interval.singleton v).truncateBits w) ((Tnum.const v).truncateBits w) .scalar true)
+      write dst (abs.writeFresh dst ((Interval.singleton v).truncateBits w) ((Tnum.const v).truncateBits w) .scalar true)
   | .movzxReg dstW srcW dst src =>
-      some (abs.writeFresh dst (movzxRegIv abs dstW srcW src) (movzxRegTnum abs dstW srcW src) (abs.regCaps src).derived true)
-  | .movzxMem dstW dst m => some (abs.writeFresh dst (movzxMemIv dstW m.width) (movzxMemTnum dstW m.width) .scalar true)
-  | .movsxReg dstW srcW dst src => some (movsxPost abs dstW srcW dst src)
-  | .movsxMem w dst _ | .loadMem w dst _ => some (word w dst .scalar true)
+      write dst (abs.writeFresh dst (movzxRegIv abs dstW srcW src) (movzxRegTnum abs dstW srcW src) (abs.regCaps src).derived true)
+  | .movzxMem dstW dst m => write dst (abs.writeFresh dst (movzxMemIv dstW m.width) (movzxMemTnum dstW m.width) .scalar true)
+  | .movsxReg dstW srcW dst src => write dst (movsxPost abs dstW srcW dst src)
+  | .movsxMem w dst _ | .loadMem w dst _ => write dst (word w dst .scalar true)
   | .cmovReg cond w dst src =>
       let f := refineCond abs cond false
       let t := refineCond abs cond true
       let iv := ((f.getInterval (abs.regVals dst)).join (t.getInterval (abs.regVals src))).truncateBits w
       let tn := ((f.getTnum (abs.regVals dst)).join (t.getTnum (abs.regVals src))).truncateBits w
-      some (cmovPost abs w cond dst src
+      write dst (cmovPost abs w cond dst src
         (abs.writeFresh dst iv tn ((abs.regCaps dst).derived (abs.regCaps src)) true))
-  | .lea w dst m => some (word w dst (leaCap globals abs w m) true)
-  | .aluReg op w dst src => some (stepAluRegAbs abs op w dst src)
-  | .aluImm op w dst imm => some (stepAluImmAbs abs op w dst imm)
-  | .imulReg w dst src => some (word w dst ((abs.regCaps dst).derived (abs.regCaps src)) false)
+  | .lea w dst m => write dst (word w dst (leaCap globals abs w m) true)
+  | .aluReg op w dst src => write dst (stepAluRegAbs abs op w dst src)
+  | .aluImm op w dst imm => write dst (stepAluImmAbs abs op w dst imm)
+  | .imulReg w dst src => write dst (word w dst ((abs.regCaps dst).derived (abs.regCaps src)) false)
   | .imulImm w dst src imm =>
       let k := BitVec.ofInt 64 imm
       let base := abs.writeFresh dst ((abs.getInterval (abs.regVals src)).mulConstBits k w) (wordTn w)
         (abs.regCaps src).derived false
-      some (if w == .w64 then recordScale abs base src k.toNat else base)
-  | .incDec isInc w dst => some (stepAluImmAbs abs (if isInc then .add else .sub) w dst 1)
-  | .cmpMem .. | .ucomis .. | .vecPtest .. => some { abs with flags := .none }
-  | .rotateCL _ w dst => some (abs.writeFresh dst (aluRegIv w) (wordTn w)
+      write dst (if w == .w64 then recordScale abs base src k.toNat else base)
+  | .incDec isInc w dst => write dst (stepAluImmAbs abs (if isInc then .add else .sub) w dst 1)
+  | .cmpMem .. | .ucomis .. | .vecPtest .. => keep { abs with flags := .none }
+  | .rotateCL _ w dst => write dst (abs.writeFresh dst (aluRegIv w) (wordTn w)
       ((abs.regCaps dst).derived (abs.regCaps .rcx)) false)
-  | .mul _ src => some (abs.writePair .rax .rdx src)
-  | .xchg _ l r => some (abs.writePair l r r)
+  | .mul _ src => refresh (abs.writePair .rax .rdx src)
+  | .xchg _ l r => refresh (abs.writePair l r r)
   | .neg _ dst | .unary64 dst _ =>
-      some (abs.writeFresh dst Interval.full Tnum.unknown (abs.regCaps dst).derived false)
-  | .cmpReg w lhs rhs => some { abs with flags := .cmpVals w (abs.regVals lhs) (abs.regVals rhs) }
-  | .cmpImm w lhs imm => some { abs with flags := .cmpImm w (abs.regVals lhs) (BitVec.ofInt 64 imm) }
+      write dst (abs.writeFresh dst Interval.full Tnum.unknown (abs.regCaps dst).derived false)
+  | .cmpReg w lhs rhs => keep { abs with flags := .cmpVals w (abs.regVals lhs) (abs.regVals rhs) }
+  | .cmpImm w lhs imm => keep { abs with flags := .cmpImm w (abs.regVals lhs) (BitVec.ofInt 64 imm) }
   | .testReg w lhs rhs =>
-      some { abs with flags := if lhs == rhs then FlagFact.cmpImm w (abs.regVals lhs) 0#64 else .none }
-  | .cqo w => some { word w .rdx .scalar true with rdxSignExt := some w }
+      keep { abs with flags := if lhs == rhs then FlagFact.cmpImm w (abs.regVals lhs) 0#64 else .none }
+  | .cqo w => write .rdx { word w .rdx .scalar true with rdxSignExt := some w }
   | .divU w d | .divS w d =>
       let post := (word w .rax (abs.divCap d) false).writeFresh .rdx (wordIv w) (wordTn w) (abs.divCap d) false
-      some (if let .divU .. := ins then remPost abs post d else post)
-  | .jcc cond _ => some (refineCond abs cond false)
+      refresh (if let .divU .. := ins then remPost abs post d else post)
+  | .jcc cond _ => refresh (refineCond abs cond false)
   | .stackStore r disp push =>
       let sp := if push then abs.spDelta - 8 else abs.spDelta
       let addr := sp + disp
       let slots := ⟨addr, abs.regVals r, abs.regCaps r⟩ :: abs.slots.filter (·.off != addr)
-      some { abs with spDelta := sp, initBytes := if push then 0 else abs.initBytes, slots }
+      keep { abs with spDelta := sp, initBytes := if push then 0 else abs.initBytes, slots }
   | .stackLoad r disp pop => do
       let sp := if pop then abs.spDelta + 8 else abs.spDelta
       let p ← abs.slots.find? (·.off == abs.spDelta + disp)
-      return { abs.copyReg r p.vid p.cap with
+      write r { abs.copyReg r p.vid p.cap with
         spDelta := sp, initBytes := if pop then 0 else abs.initBytes, slots := abs.slots.filter (fun q => sp ≤ q.off) }
   | .callerStackLoad w dst off => do
       let addr : Int := 8 + off.toNat
       let p ← abs.slots.find? (·.off == addr)
-      return if w == .w64 then abs.copyReg dst p.vid p.cap
+      write dst <| if w == .w64 then abs.copyReg dst p.vid p.cap
         else abs.writeFresh dst (aluRegIv w) (wordTn w) p.cap.derived true
-  | .arrLoad w dst m => some (abs.writeFresh dst (movzxMemIv w m.width) (movzxMemTnum w m.width))
-  | .stackZero n => some { abs.writeFresh .r11 Interval.full Tnum.unknown .scalar false with initBytes := n }
+  | .arrLoad w dst m => write dst (abs.writeFresh dst (movzxMemIv w m.width) (movzxMemTnum w m.width))
+  | .stackZero n => write .r11 { abs.writeFresh .r11 Interval.full Tnum.unknown .scalar false with initBytes := n }
   | .adjRsp delta =>
       let sp := abs.spDelta + delta
-      some { abs with spDelta := sp, initBytes := 0, flags := .none, slots := abs.slots.filter (fun q => max sp abs.spDelta ≤ q.off) }
-  | .bswap w dst => some (abs.writeFresh dst (aluRegIv w) (wordTn w) (abs.regCaps dst).derived true)
-  | .count op dst src => some (abs.writeFresh dst (countInterval op src.width) Tnum.u8Any .scalar false)
-  | .crc32 dst _ => some (abs.writeFresh dst Interval.u32Any Tnum.u32Any .scalar true)
-  | .aluMem _ dst m => some (abs.writeFresh dst (aluRegIv m.width) (wordTn m.width) (abs.regCaps dst).derived false)
-  | .vecStore _ m => some (vecStorePost abs m)
-  | .vecToGpr dst w bits => some (abs.writeFresh dst (movzxMemIv w bits) (movzxMemTnum w bits) .scalar true)
-  | .bzhi w d r c => some (bzhiPost abs w d r c)
-  | .kmovFromGpr w k r => some (kmovPost abs w k r)
+      keep { abs with spDelta := sp, initBytes := 0, flags := .none, slots := abs.slots.filter (fun q => max sp abs.spDelta ≤ q.off) }
+  | .bswap w dst => write dst (abs.writeFresh dst (aluRegIv w) (wordTn w) (abs.regCaps dst).derived true)
+  | .count op dst src => write dst (abs.writeFresh dst (countInterval op src.width) Tnum.u8Any .scalar false)
+  | .crc32 dst _ => write dst (abs.writeFresh dst Interval.u32Any Tnum.u32Any .scalar true)
+  | .aluMem _ dst m => write dst (abs.writeFresh dst (aluRegIv m.width) (wordTn m.width) (abs.regCaps dst).derived false)
+  | .vecStore _ m => keep (vecStorePost abs m)
+  | .vecToGpr dst w bits => write dst (abs.writeFresh dst (movzxMemIv w bits) (movzxMemTnum w bits) .scalar true)
+  | .bzhi w d r c => write d (bzhiPost abs w d r c)
+  | .kmovFromGpr w k r => keep (kmovPost abs w k r)
   | .shrx w dst src count =>
       let k := abs.getInterval (abs.regVals count)
-      some (shift w dst src count (if k.lo == k.hi then (abs.getInterval (abs.regVals src)).shrConstBits k.lo w else aluRegIv w))
+      write dst (shift w dst src count (if k.lo == k.hi then (abs.getInterval (abs.regVals src)).shrConstBits k.lo w else aluRegIv w))
   | .shlx w dst src count =>
       let k := abs.getInterval (abs.regVals count)
-      some (shift w dst src count (if k.lo == k.hi then (abs.getInterval (abs.regVals src)).shlConstBits k.lo w else aluRegIv w))
-  | .sarx w dst src count => some (shift w dst src count (aluRegIv w))
+      write dst (shift w dst src count (if k.lo == k.hi then (abs.getInterval (abs.regVals src)).shlConstBits k.lo w else aluRegIv w))
+  | .sarx w dst src count => write dst (shift w dst src count (aluRegIv w))
   | .callSafe _ io args _ bound =>
-      some <| returnPost abs (Reg.all.foldl (fun st r =>
+      refresh <| returnPost abs (Reg.all.foldl (fun st r =>
         if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false else st)
         { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io args, pending := callPending abs io args }) bound
   | .ioSubmit r => do
       let rid ← owned r
-      return { abs with liveRegs := abs.liveRegs.filter (· != rid), pending := rid :: abs.pending }
+      keep { abs with liveRegs := abs.liveRegs.filter (· != rid), pending := rid :: abs.pending }
   | .ioReclaim r => do
       let rid ← owned r
-      return { abs with liveRegs := rid :: abs.liveRegs, pending := abs.pending.filter (· != rid) }
+      keep { abs with liveRegs := rid :: abs.liveRegs, pending := abs.pending.filter (· != rid) }
   | .setcc .. | .jmp _ | .trap | .ret | .unsafeOp => none
-
-/-- Store the register maps in arrays. Each step wraps the previous maps in a
-    closure, so a long run of derived states would otherwise read slowly. -/
-def AbsState.flatten (a : AbsState) : AbsState :=
-  let vals := (Reg.all.map a.regVals).toArray
-  let caps := (Reg.all.map a.regCaps).toArray
-  { a with regVals := fun r => vals.getD r.toNat 0, regCaps := fun r => caps.getD r.toNat .scalar }
-
-theorem AbsState.flatten_eq (a : AbsState) : a.flatten = a := by
-  cases a
-  simp only [AbsState.flatten, AbsState.mk.injEq, and_self, and_true]
-  constructor <;> funext r <;> cases r <;> rfl
 
 def maxFacts : Nat := 4096
 
@@ -447,15 +474,15 @@ def AbsState.bounded (a : AbsState) : Bool :=
 def expandInvs (globals : List GlobalSpec) (prog : Array Insn)
     (sparse : Array (Option AbsState)) : Option (Array AbsState) := do
   let mut invs := Array.emptyWithCapacity sparse.size
-  let mut prev : Option AbsState := none
+  let mut prev : Option Expanded := none
   for a in sparse, pc in [0:sparse.size] do
     let next ← match a with
-      | some a => pure a
+      | some a => pure { state := a }
       | none => do
         let post ← fallPost globals (← prev) (← prog[pc - 1]?)
-        guard post.bounded
-        pure post.flatten
-    invs := invs.push next
+        guard post.state.bounded
+        pure post
+    invs := invs.push next.state
     prev := some next
   return invs
 

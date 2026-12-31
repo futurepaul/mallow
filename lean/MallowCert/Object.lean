@@ -46,7 +46,7 @@ private def imm (e : Encoding) (w : Width) (n : Int64) : Encoding :=
   { e with bytes := le e.bytes (min 4 w.bytes) n.toUInt64 }
 
 private inductive RM where
-  | reg (r : UInt8)
+  | reg (code : UInt8)
   | mem (a : Address)
 
 private def rm (r : Reg) := RM.reg (gpr r)
@@ -74,10 +74,10 @@ private def modrm (b : ByteArray) (r : UInt8) (m : RM) (tupleBytes : Int64 := 1)
     let scaled := a.disp / tupleBytes
     let mode : UInt8 := if a.base.isNone || (a.disp == 0 && base != 5) then 0
       else if a.disp % tupleBytes == 0 && scaled >= -128 && scaled <= 127 then 1 else 2
-    let mut out := b.push ((mode <<< 6) ||| field ||| (if sib then 4 else base))
-    if sib then out := out.push ((ss <<< 6) ||| (index <<< 3) ||| base)
-    if mode == 1 then out := out.push scaled.toUInt64.toUInt8
-    if mode == 2 || a.base.isNone then out := le out 4 a.disp.toUInt64
+    let out := b.push ((mode <<< 6) ||| field ||| (if sib then 4 else base))
+    let out := if sib then out.push ((ss <<< 6) ||| (index <<< 3) ||| base) else out
+    let out := if mode == 1 then out.push scaled.toUInt64.toUInt8 else out
+    let out := if mode == 2 || a.base.isNone then le out 4 a.disp.toUInt64 else out
     return { bytes := out }
 
 private def rex (w : Width) (bits : UInt8) (force := false) (pre : ByteArray := .empty) : ByteArray :=
@@ -94,6 +94,11 @@ private def legacy (w : Width) (op : UInt32) (r : UInt8) (m : RM)
   let b := if op > 0xff then b.push (op >>> 8).toUInt8 else b
   modrm (b.push op.toUInt8) r m
 
+/-- Raw assembler forms using a single byte r/m field (e.g. setcc).
+    Register/register pairs use the ordinary pair encoder. -/
+private def rawLegacy (w : Width) (op : UInt32) (r : UInt8) (m : RM) : Encoding :=
+  legacy w op r m (w == .w8)
+
 private def pair (w : Width) (op : UInt32) (r : UInt8) (m : RM) (group := false) : Encoding :=
   let byte := w == .w8
   legacy w (if byte then op else op+1) r m byte (byte && !group)
@@ -103,12 +108,12 @@ private def extend (signed : Bool) (w src : Width) (d : Reg) (m : RM) : Encoding
   legacy w (op + if src == .w16 then 1 else 0) (gpr d) m (src == .w8)
 
 private def scalar (op : ScalarOp) (w : Width) (d : Reg) (m : RM) : Encoding :=
-  let (pre, code) : Array UInt8 × UInt32 := match op with
-    | .crc32 => (#[0xf2], if w == .w8 then 0x0f38f0 else 0x0f38f1)
-    | .popcnt => (#[0xf3], 0x0fb8)
-    | .tzcnt => (#[0xf3], 0x0fbc) | .bsf => (#[], 0x0fbc)
-    | .lzcnt => (#[0xf3], 0x0fbd) | .bsr => (#[], 0x0fbd)
-  legacy w code (gpr d) m (w == .w8) false ⟨pre⟩
+  let emit := fun code pre => legacy w code (gpr d) m (w == .w8) false pre
+  match op with
+  | .crc32 => emit (if w == .w8 then 0x0f38f0 else 0x0f38f1) ⟨#[0xf2]⟩
+  | .popcnt => emit 0x0fb8 ⟨#[0xf3]⟩
+  | .tzcnt => emit 0x0fbc ⟨#[0xf3]⟩ | .bsf => emit 0x0fbc .empty
+  | .lzcnt => emit 0x0fbd ⟨#[0xf3]⟩ | .bsr => emit 0x0fbd .empty
 
 private def digit : AluOp → UInt8
   | .add => 0 | .or => 1 | .and | .shl => 4 | .sub | .shr => 5 | .xor => 6 | .sar => 7
@@ -303,9 +308,53 @@ theorem stackZero_loop_sound (sp : Int) (n : Nat) (aligned : n % 8 = 0)
   rw [show n/8*8 = n by omega] at h
   exact Prod.ext (funext fun i => (h i).1) (funext fun i => (h i).2)
 
+/-- Encoding constraints shared by the compiler and checker. Unlike the
+    full Mach well-formedness predicate these allow physical RSP operands
+    in typed instructions embedded in unsafe assembly. -/
+private def encodable : MachInsn → Bool
+  | .movImm w _ n => w == .w64 || immOK w n
+  | .movzxReg w v .. => w.bytes > v.bytes && v != .w32
+  | .movsxReg w v .. => w.bytes > v.bytes
+  | .movzxMem w _ m => w.bytes > m.width.bytes && m.width != .w32
+  | .movsxMem w _ m => w.bytes > m.width.bytes
+  | .lea w .. | .cmovReg _ w .. | .imulReg w .. => w != .w8
+  | .loadMem w _ m | .storeReg w m _ => w == m.width
+  | .storeImm w m i => w == m.width && immOK w i
+  | .aluReg op _ _ s => !isShift op || s == .rcx
+  | .aluImm op w _ n => if isShift op then n >= 0 && n <= 255 else immOK w n
+  | .aluMem op .. => !isShift op
+  | .imulImm w _ _ i => w != .w8 && immOK w i
+  | .cmpImm w _ i => immOK w i
+  | .scalarReg op w .. => w.wide || op == .crc32
+  | .scalarMem op _ m => m.width.wide || op == .crc32
+  | .bzhi w .. | .bswap w .. | .cqo w | .callerStackLoad w .. | .shrx w .. | .shlx w .. | .sarx w .. => w.wide
+  | .stackStore _ d push | .stackLoad _ d push => !push || d == 0
+  | .adjRsp i => dispOK i && i != -2147483648
+  | .stackZero n => n > 0 && n <= 4096 && n % 8 == 0
+  | .vecLoad op a d m => (d.w == .w512 || d.vex || op.evexOK) && op.valid a d.w m.bytes
+  | .vecStore op a s m => (s.w == .w512 || s.vex || op == .vmovups || op == .vmovaps) && op.valid a s.w m.bytes
+  | .vecLoadMasked op v k _ m => k != .k0 && v.w == .w512 && m.bytes == 64 && op.maskLane > 0
+  | .vecStoreMasked op v k m => k != .k0 && v.w == .w512 && m.bytes == 64 && op.maskLane > 0
+  | .gprToVec op d _ w => d.vex && d.w == .w128 && match op with
+    | .cvtsi2ss | .cvtsi2sd => w.wide
+    | .movd | .vmovd => w == .w32
+    | .movq | .vmovq => w == .w64
+  | .vecToGpr op _ s w o => s.vex && op.valid s.w w o
+  | .vecPure op => op.valid
+  | .vecAluMem op d l m => d.w == l.w && op.rrr.widthOK d.w &&
+      (m.bytes == d.w.bytes || (op == .vpdpbusd && d.w == .w512 && m.bytes == 4)) &&
+      (d.w == .w512 || op.rrr.evexOK || (d.vex && l.vex))
+  | .vecPtestMem v m => v.vex && v.w.bytes == m.bytes
+  | _ => true
+
+private def addressFits (a : Address) : Bool :=
+  dispOK a.disp && scaleOK a.scale && a.index != some .rsp &&
+    (a.index.isSome || a.scale == 1) && (a.globalRid.isNone || (a.index.isNone && a.base.isNone))
+
 /-- The first pass emits fixed-length local branches. Only their last
     four bytes are patched. The caller supplies the certified SP delta. -/
 def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
+  guard (encodable ins)
   match ins with
   | .nop => return literal #[0x90]
   | .trap => return literal #[0x0f,0x0b]
@@ -556,6 +605,7 @@ private def Table.add (t : Table) (s : Symbol) : Option Table := do
 structure Position where
   text : Nat
   rela : Nat
+  relaSize : Nat
 
 structure Plan where
   globals : Std.HashMap Nat String
@@ -604,17 +654,20 @@ def plan (p : PublicPolicy) (m : WireMachModule) (ps : List Part) : Option Plan 
     let e ← code
     guard (b.exported == p.exports.any (·.name == b.name))
     defs := defs.push ⟨b.name, b.exported, 1, text, e.bytes.size⟩
-    positions := positions.insert b.name ⟨text, rela⟩
+    positions := positions.insert b.name ⟨text, 0, 0⟩
     text := text + e.bytes.size
-    rela := rela + 24 * e.fixups.size
+    guard (text ≤ 2147483647)
   let mut tab : Table := {}
   for s in defs do
     if !s.exported then tab ← tab.add s
   let first := tab.entries.size / 24
   for s in defs do
     if s.exported then tab ← tab.add s
-  for (_, code) in ps do
+  -- All .text positions are known now, even for forward calls.
+  for (b, code) in ps do
     let e ← code
+    let pos ← positions[b.name]?
+    let start := rela
     for f in e.fixups do
       if let .callee id := f.target then
         let name ← m.names[id]?
@@ -626,6 +679,8 @@ def plan (p : PublicPolicy) (m : WireMachModule) (ps : List Part) : Option Plan 
           let imp ← m.imports.find? (·.1 == name)
           guard (ImportPolicy.mk name imp.2 ∈ p.imports)
           tab ← tab.add ⟨name, true, 0, 0, 0⟩
+      rela := rela + 24
+    positions := positions.insert b.name ⟨pos.text, start, rela - start⟩
   return ⟨globals, positions, tab, first, text, rela, ro, ra, bss, ba⟩
 
 def Plan.roOffset (t : Plan) := align (640 + t.textSize) t.roAlign
@@ -645,7 +700,11 @@ def Plan.sections (t : Plan) : Array Section := #[
   ⟨47, 3, 0, t.namesOffset, sectionNames.size, 0, 0, 1, 0⟩,
   ⟨57, 1, 0, t.fileSize, 0, 0, 0, 1, 0⟩]
 
-def relaBytes (m : WireMachModule) (t : Plan) (pos : Position) (e : Layout) : Option ByteArray := do
+/-- Canonical .text and .rela.text slices. Within this section S + A - P
+    is final. A CallSafe fixup has A = -4, also for a tail jump. -/
+def partBytes (m : WireMachModule) (t : Plan) (pos : Position) (e : Layout) :
+    Option (ByteArray × ByteArray) := do
+  let mut bytes := e.bytes
   let mut out := ByteArray.empty
   let mut next := 0
   for f in e.fixups do
@@ -654,11 +713,20 @@ def relaBytes (m : WireMachModule) (t : Plan) (pos : Position) (e : Layout) : Op
     let (name, kind) ← match f.target with
       | .global id => do pure (← t.globals[id]?, 2)
       | .callee id => do pure (← m.names[id]?, 4)
+    if let .callee _ := f.target then
+      if let some dest := t.positions[name]? then
+        let delta := (dest.text : Int) + f.addend - (pos.text + f.offset)
+        guard (-2147483648 ≤ delta && delta ≤ 2147483647)
+        for j in [:4] do
+          if h : f.offset + j < bytes.size then
+            bytes := bytes.set (f.offset + j) (delta.toInt64.toUInt64 >>> (8*j).toUInt64).toUInt8
+          else failure
+        continue
     let idx ← t.table.indices[name]?
     out := le out 8 (pos.text + f.offset).toUInt64
     out := le (le out 4 kind) 4 idx.index.toUInt64
     out := le out 8 f.addend.toInt64.toUInt64
-  return out
+  return (bytes, out)
 
 def functionSymbol (b : WireMachProc) (pos : Position) (e : Layout) : Symbol :=
   ⟨b.name, b.exported, 1, pos.text, e.bytes.size⟩
@@ -671,9 +739,8 @@ def matchesPart (m : WireMachModule) (elf : ByteArray) (t : Plan) (part : Part) 
     part.1.insns.all MachInsn.wellFormed &&
     elf.extract sym (sym + 24) == (functionSymbol part.1 pos e).record loc.nameOffset &&
     elf.extract str (str + part.1.name.utf8ByteSize + 1) == part.1.name.toUTF8.push 0 &&
-    elf.extract (640 + pos.text) (640 + pos.text + e.bytes.size) == e.bytes &&
-    relaBytes m t pos e == some (elf.extract (t.relaOffset + pos.rela)
-      (t.relaOffset + pos.rela + 24 * e.fixups.size))
+    partBytes m t pos e == some (elf.extract (640 + pos.text) (640 + pos.text + e.bytes.size),
+      elf.extract (t.relaOffset + pos.rela) (t.relaOffset + pos.rela + pos.relaSize))
   | none, _, _ | some _, none, _ | some _, some _, none => false
 
 def matchesFile (m : WireMachModule) (elf : ByteArray) (ss : Array Section) (t : Plan)
@@ -716,9 +783,8 @@ def ProcCorrespondence (m : WireMachModule) (elf : ByteArray) (t : Plan) (b : Wi
       (functionSymbol b pos e).record loc.nameOffset ∧
     elf.extract (t.strOffset + loc.nameOffset) (t.strOffset + loc.nameOffset + b.name.utf8ByteSize + 1) =
       b.name.toUTF8.push 0 ∧
-    elf.extract (640 + pos.text) (640 + pos.text + e.bytes.size) = e.bytes ∧
-    relaBytes m t pos e = some (elf.extract (t.relaOffset + pos.rela)
-      (t.relaOffset + pos.rela + 24 * e.fixups.size))
+    partBytes m t pos e = some (elf.extract (640 + pos.text) (640 + pos.text + e.bytes.size),
+      elf.extract (t.relaOffset + pos.rela) (t.relaOffset + pos.rela + pos.relaSize))
 
 /-- The section table is exactly the canonical one. The plan fixes every
     symbol, including local-first order, binding, visibility, size and name.
@@ -754,8 +820,8 @@ theorem checkObjectWithPolicy_sound {p : PublicPolicy} {wm : WireMachModule} {el
         cases hl : t.table.indices[b.name]? <;>
         simp only [matchesPart, he, hp, hl, Bool.and_eq_true, beq_iff_eq, Array.all_eq_true,
           Bool.false_eq_true] at h
-      obtain ⟨⟨⟨⟨wf, sym⟩, name⟩, text⟩, rela⟩ := h
-      refine ⟨?_, _, _, _, he, hp, hl, sym, name, text, rela⟩
+      obtain ⟨⟨⟨wf, sym⟩, name⟩, bytes⟩ := h
+      refine ⟨?_, _, _, _, he, hp, hl, sym, name, bytes⟩
       intro i hi
       obtain ⟨j, hj, rfl⟩ := Array.mem_iff_getElem.mp hi
       exact wf j hj
@@ -873,10 +939,10 @@ def explain (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : String :
   for (b,layout) in ps do
     let some e := layout | return s!"missing encoding for '{b.name}'"
     let some loc := t.positions[b.name]? | return s!"missing position for '{b.name}'"
-    if let some i := mismatch elf (640 + loc.text) e.bytes then
+    let some (bytes, rel) := partBytes m t loc e | return s!"invalid fixup in '{b.name}'"
+    if let some i := mismatch elf (640 + loc.text) bytes then
       let pc := (e.offsets.findIdx (· > i)) - 1
       return s!".text proc '{b.name}', PC {pc}, byte +{i} (file byte {640 + loc.text + i})"
-    let some rel := relaBytes m t loc e | return s!".rela.text invalid target in '{b.name}'"
     if let some i := mismatch elf (t.relaOffset + loc.rela) rel then
       return s!".rela.text proc '{b.name}', byte +{i} (file byte {t.relaOffset + loc.rela + i})"
   if let some i := mismatch elf t.roOffset t.rodata then return s!".rodata byte +{i}"

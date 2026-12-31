@@ -255,19 +255,18 @@ def access (s : WasmMachine) (op : MemOp) (off : Nat) (cap : Option (Region × N
            else ⟨op.ty, x⟩
   return { s with stack := v :: s.stack }
 
-/-- Find the matching else/end without interpreting nested delimiters. -/
-def delimit (xs : List WasmInsn) : Option (List WasmInsn × List WasmInsn) := do
-  let mut depth := 0
-  let mut alt := []
-  let mut tail := xs
-  for i in xs do
-    tail := tail.tail
-    if i == .block || i == .loop || i == .ifThen then depth := depth+1
-    if i == .otherwise && depth == 0 then alt := tail
-    if i == .end then
-      if depth == 0 then return (if alt.isEmpty then .end :: tail else alt, tail)
-      depth := depth-1
-  none
+/-- The depth is relative to the innermost label being opened. Keep the
+    matching end itself as the false continuation of an if without an else. -/
+def scan : List WasmInsn → Nat → Option (List WasmInsn × List WasmInsn)
+  | [], _ => none
+  | i :: xs, depth =>
+    if i = .end then
+      if depth = 0 then some (.end :: xs, xs) else scan xs (depth-1)
+    else if i = .otherwise ∧ depth = 0 then
+      (scan xs depth).map fun (_, rest) => (xs, rest)
+    else scan xs (if i = .block ∨ i = .loop ∨ i = .ifThen then depth+1 else depth)
+
+def delimit (xs : List WasmInsn) := scan xs 0
 
 def fetch {α} (a : Option α) : Exec α := match a with
   | some v => .ok v
@@ -293,10 +292,7 @@ def callState (s : WasmMachine) (f : Func) : WasmMachine :=
 
 /-- Operand stack is top-first. The certified subset uses empty block
     signatures, empty stacks at branches and a single mutable global. -/
-def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
-  if s.done then return s
-  let i ← fetch s.todo.head?
-  let s := { s with todo := s.todo.tail }
+def execute (m : WasmModule) (s : WasmMachine) (i : WasmInsn) : Exec WasmMachine := do
   let push := fun v => { s with stack := v :: s.stack }
   let x := s.stack.head?
   let y := s.stack[1]?
@@ -324,7 +320,7 @@ def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
   | .get k => return push (← fetch s.locals[k]?)
   | .set k | .tee k =>
     return { s with locals := s.locals.set k (← fetch x),
-                    stack := if i == .set k then s.stack.tail else s.stack }
+                    stack := if i = .set k then s.stack.tail else s.stack }
   | .globalGet => return push (word .w32 s.mem.sp)
   | .globalSet => return { s with mem.sp := (← fetch x).bits, stack := s.stack.tail }
   | .iconst w n => return push (word w n)
@@ -356,6 +352,10 @@ def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
     if s.localBits s.f.fp + size > s.mem.size then throw .bounds
     return zeroFrame s size
   | .leave size => return { s with mem.sp := s.localBits s.f.fp + size }
+
+def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
+  if s.done then return s
+  execute m { s with todo := s.todo.tail } (← fetch s.todo.head?)
 
 def initialMemory (m : WasmModule) : Memory :=
   let size := m.pages*65536
@@ -568,7 +568,7 @@ private theorem swapLanes_steps {m : WasmModule} {s : WasmMachine} {w k mask shi
     (live : s.done = false) (code : s.todo = swapLanes w k mask shift ++ rest)
     (src : s.locals[k]? = some v) :
     steps m s 11 = .ok { s with todo := rest, stack := ⟨w.ty, lanes w v.bits mask shift⟩ :: s.stack } := by
-  simp [steps, step, fetch, code, swapLanes, live, src, bind, Except.bind, pure, Except.pure, lanes, alu, word]
+  simp [steps, step, execute, fetch, code, swapLanes, live, src, bind, Except.bind, pure, Except.pure, lanes, alu, word]
 
 
 private theorem small {b i x : Nat} (h : x < 2^b) (hi : b ≤ i) : x.testBit i = false :=
@@ -712,7 +712,7 @@ private theorem rotl_steps {m : WasmModule} {s : WasmMachine} (w : Word) (n : Na
     (v : Value) (live : s.done = false) :
     steps m { s with todo := [.iconst w n, .bin w .rotl] ++ rest, stack := v :: s.stack } 2 =
       .ok { s with todo := rest, stack := alu w .rotl v.bits (word w n).bits :: s.stack } := by
-  simp [steps, step, fetch, live, bind, Except.bind, pure, Except.pure]
+  simp [steps, step, execute, fetch, live, bind, Except.bind, pure, Except.pure]
 
 private theorem alu_eta (w : Word) (op : Bin) (x y : Nat) :
     alu w op x y = ⟨w.ty, (alu w op x y).bits⟩ := rfl
@@ -745,13 +745,7 @@ theorem swap64_steps {m : WasmModule} {s : WasmMachine} {k tmp rest v}
   let t : WasmMachine := { s with todo := swapLanes .w64 tmp 0xffff0000ffff 16 ++ tail,
                                   locals := s.locals.set tmp x }
   have one : steps m { s with todo := [.set tmp] ++ t.todo, stack := x :: s.stack } 1 = .ok t := by
-    have same : (WasmInsn.set tmp == .set tmp) = true := by
-      change instBEqWasmInsn.beq _ _ = true
-      unfold instBEqWasmInsn.beq
-      split
-      · simp
-      · next no _ => exact absurd rfl no
-    simp [steps, step, fetch, live, bind, Except.bind, pure, Except.pure, t, same]
+    simp [steps, step, execute, fetch, live, bind, Except.bind, pure, Except.pure, t]
   refine (congrArg (· >>= _) one).trans ?_
   simp only [bind, Except.bind]
   rw [steps_add]

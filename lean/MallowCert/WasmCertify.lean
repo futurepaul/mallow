@@ -86,7 +86,7 @@ theorem callOK_sound {caller callee origins} (ok : callOK caller callee origins 
 /-- Two distinct caller grants are physically disjoint whenever either
     one is writable. Pairwise in MemWF is independent of argument order. -/
 theorem MemWF.distinct {s p c} (wf : MemWF p c s) {a b : Grant}
-    (ha : a ∈ c.grants) (hb : b ∈ c.grants) (ne : a.region ≠ b.region)
+    (ha : a ∈ c.grants) (hb : b ∈ c.grants) (ne : a ≠ b)
     (writable : a.writable = true ∨ b.writable = true) :
     (a.region.span s).disjoint (b.region.span s) := by
   obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp ha
@@ -109,7 +109,7 @@ structure DelegatedSpan (p : Policy) (caller : Contract) (s : WasmMachine)
   bounds : r.base + r.len ≤ s.mem.size
   belowStack : r.base + r.len ≤ p.floor
   protectedData : writable → ∀ d ∈ p.segments, r.disjoint ⟨d.addr, d.bytes.length⟩
-  source : ∃ a ∈ caller.grants, a.region.span s = r ∧ (writable → a.writable)
+  source : ∃ a ∈ caller.grants, externalGrant a ∧ a.region.span s = r ∧ (writable → a.writable)
 
 /-- Physical interpretation of the substituted ABI. The callee allocates
     its own frame separately. Read-only duplicates need no disjointness. -/
@@ -131,7 +131,7 @@ theorem callOK_physical {p caller callee origins s}
   · intro g hg ext
     obtain ⟨a, ha, e, w⟩ := source g hg ext
     rw [← e]
-    refine ⟨wf.bounds a ha, ?_, fun hw => wf.protectedData a ha (w hw), a, ha, rfl, w⟩
+    refine ⟨wf.bounds a ha, ?_, fun hw => wf.protectedData a ha (w hw), a, ha, by simpa [externalGrant,e] using ext, rfl, w⟩
     have floor := wf.stack a ha
     rw [e] at floor ⊢
     rcases g with ⟨r,wr⟩
@@ -141,7 +141,7 @@ theorem callOK_physical {p caller callee origins s}
     obtain ⟨b, hb, eb, wb⟩ := source h hh eh
     rcases diff with ne | ro
     · rw [← ea, ← eb]
-      exact wf.distinct ha hb (by rwa [ea, eb]) (writable.imp wa wb)
+      exact wf.distinct ha hb (fun h => ne (ea.symm.trans ((congrArg Grant.region h).trans eb))) (writable.imp wa wb)
     · simp [ro.1, ro.2] at writable
 
 /-- If the actual arguments carry the values of the recorded local.get
@@ -217,9 +217,7 @@ theorem validViews_sound {len lo hi lo' hi' : Nat} (base stride : Nat)
 
 /-- Deliberately stricter than the Wasm validation algorithm. Blocks are
     void at stack height zero. Dead tails can only close a control frame. -/
-private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types := do
-  guard (!t.closed && (!t.dead || i == .end || i == .otherwise))
-  guard (!t.leaving || i == .ret)
+private def bodyEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types := do
   let ret := f.sig.result.toList
   let types := f.sig.args ++ f.locals
   let terminal := { t with stack := [], origins := [], dead := true, leaving := false }
@@ -230,16 +228,16 @@ private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
     return { t with stack := [], origins := [], labels := label :: t.labels }
   | .otherwise =>
     guard (t.stack.isEmpty && t.labels.head? == some .thenArm)
-    return { t with dead := false, labels := .elseArm :: t.labels.tail }
+    return { t with dead := false, origins := [], labels := .elseArm :: t.labels.tail }
   | .end =>
     if t.labels.isEmpty then
       guard (t.dead || (c.frame == 0 && t.stack == ret))
       return { t with closed := true }
     guard t.stack.isEmpty
-    return { t with labels := t.labels.tail, dead := false }
+    return { t with labels := t.labels.tail, dead := false, origins := [] }
   | .br n | .brIf n =>
     guard (n < t.labels.length)
-    if i == .br n then
+    if i = .br n then
       guard t.stack.isEmpty
       return terminal
     guard (t.stack == [.i32])
@@ -259,11 +257,13 @@ private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
   | .get k =>
     guard (k ≤ f.fp)
     let ty ← types[k]?
-    return { t with stack := ty :: t.stack, origins := some k :: t.origins }
+    -- Only handle components are immutable across local.set and local.tee.
+    let origin := if c.grants.any (fun g => g.region.protects k) then some k else none
+    return { t with stack := ty :: t.stack, origins := origin :: t.origins }
   | .set k | .tee k =>
     guard (k < f.fp && !c.grants.any fun g => g.region.protects k)
     let ty ← types[k]?
-    t.effect [ty] (if i == .set k then [] else [ty])
+    t.effect [ty] (if i = .set k then [] else [ty])
   | .globalSet => none
   | .globalGet => t.effect [] [.i32]
   | .enter n floor =>
@@ -293,12 +293,16 @@ private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
     guard (op != .storeV || types[scratch f.fp .v128]? == some .v128)
     if op.write then t.effect [op.ty, .i32] [] else t.effect [.i32] [op.ty]
 
+private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types :=
+  if !t.closed && (!t.dead || i == .end || i == .otherwise) && (!t.leaving || i == .ret)
+  then bodyEffect p c f t i else none
+
 /-- No branch may bypass initialization. Allocation and fill are both
     top-level, and only a full-frame fill can advance the initialized prefix. -/
 def frameReady (c : Contract) (t : Types) : WasmInsn → Bool
   | .zeroFrame n => t.entered && n == c.frame && t.initialized == 0 &&
       c.grants.any (fun g => decide (g = Grant.mk (.frame n) true))
-  | .mem .. => t.initialized == c.frame
+  | .mem .. | .call .. => t.initialized == c.frame
   | _ => !t.entered || t.initialized == c.frame
 
 def transfer (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types :=
@@ -355,7 +359,7 @@ theorem Typed.views_safe {p c f t xs n} (s : WasmMachine) {lo hi lo' hi'}
       intro no
       unfold transfer at h
       split at h
-      · unfold typeEffect at h
+      · unfold typeEffect bodyEffect at h
         simp only [no, guard, ite_false] at h
         split at h <;> try split at h
         all_goals contradiction
@@ -382,9 +386,8 @@ theorem Typed.call_safe {p c f t k xs callee s} {fn : Func}
     have ok : callOK c callee t.origins = true := by
       apply Classical.byContradiction
       intro no
-      simp [transfer, typeEffect, target, no, guard] at h
-      split at h <;> try split at h
-      all_goals exact nomatch h.2
+      simp [transfer, typeEffect, bodyEffect, target, no, guard] at h
+      exact nomatch h.2.2
     obtain ⟨gs, sub, auth, sep⟩ := callOK_physical ok wf
     dsimp only
     rw [← abi] at sub
@@ -606,6 +609,10 @@ def checkInsn (c : Contract) : WasmInsn → Bool
 
 structure SafeFunc (p : Policy) (c : Contract) (f : Func) : Prop where
   abi : f.sig = c.sig
+  fp : f.sig.args.length ≤ f.fp ∧ f.fp < f.sig.args.length + f.locals.length
+  fpType : (f.sig.args ++ f.locals)[f.fp]? = some .i32
+  frames : c.grants =
+    (if c.frame = 0 then [] else [⟨.frame c.frame,true⟩]) ++ c.grants.filter externalGrant
   grants : ∀ g ∈ c.grants, grantOK p c g = true
   typed : Typed p c f {} f.code
   loadsStores : ∀ op off cap, .mem op off cap ∈ f.code → AccessSafe p c op off cap
@@ -617,13 +624,17 @@ def checkFunc (p : Policy) (c : Contract) (f : Func) : Bool :=
   let tail := f.locals.drop (f.fp - f.sig.args.length)
   decide (f.sig = c.sig) && f.fp ≥ f.sig.args.length &&
     (tail == slots || tail == slots ++ [.v128]) && c.frame < 2^32 &&
+    decide (f.fp < f.sig.args.length + f.locals.length) &&
+    decide ((f.sig.args ++ f.locals)[f.fp]? = some .i32) &&
+    decide (c.grants =
+      (if c.frame = 0 then [] else [⟨.frame c.frame,true⟩]) ++ c.grants.filter externalGrant) &&
     c.grants.all (grantOK p c) && typeCheck p c f {} f.code && f.code.all (checkInsn c)
 
 theorem checkFunc_sound {p c f} (size : p.pages < 65536) (h : checkFunc p c f = true) :
     SafeFunc p c f := by
   simp only [checkFunc, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨⟨⟨sig, _⟩, _⟩, _⟩, grants⟩, typed⟩, checks⟩ := h
-  exact ⟨sig, grants, typeCheck_sound _ _ _ _ _ typed,
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨sig, lo⟩, _⟩, _⟩, hi⟩, fpType⟩, frames⟩, grants⟩, typed⟩, checks⟩ := h
+  exact ⟨sig, ⟨lo,hi⟩, fpType, frames, grants, typeCheck_sound _ _ _ _ _ typed,
     fun _ _ _ mem => checkAccess_sound size (checks _ mem),
     fun _ _ _ mem _ _ => divide_safe (.inl (checks _ mem)),
     fun _ _ _ mem => checkConst_sound (checks _ mem)⟩
@@ -686,7 +697,7 @@ theorem SafeFunc.step_memory {m : WasmModule} {s : WasmMachine} {p c op off cap}
   split
   · exact fun h => nomatch h
   rw [i]
-  simp only [fetch, bind, Except.bind]
+  simp only [fetch, bind, Except.bind, execute]
   cases ha : (if op.write then s.stack[1]? else s.stack.head?) with
   | none => exact fun h => nomatch h
   | some a =>
@@ -702,7 +713,7 @@ theorem SafeFunc.step_division {m : WasmModule} {s : WasmMachine} {p c w op g}
   split
   · constructor <;> exact fun h => nomatch h
   rw [i]
-  simp only [fetch, bind, Except.bind]
+  simp only [fetch, bind, Except.bind, execute]
   cases s.stack[1]? with
   | none => constructor <;> exact fun h => nomatch h
   | some a =>
@@ -715,5 +726,1222 @@ theorem SafeFunc.step_division {m : WasmModule} {s : WasmMachine} {p c w op g}
       cases v : divide w op g a.bits b.bits with
       | ok result => constructor <;> exact fun h => nomatch h
       | error t => rw [v] at h; simpa using h
+
+/-! ## Structured continuations
+
+Only the depth and the frame allocation/initialization phase have to agree
+at a branch target. The validation pass requires an empty operand stack. -/
+
+variable {p : Policy} {c : Contract} {f : Func} {t u : Types} {i : WasmInsn}
+  {xs : List WasmInsn} {s : WasmMachine} {m : WasmModule}
+
+def Types.phase (t : Types) := (t.entered,t.initialized)
+
+theorem transfer_body (ok : transfer p c f t i = some u) :
+    bodyEffect p c f t i = some u ∧ t.closed = false ∧ (t.leaving = true → i = .ret) := by
+  unfold transfer typeEffect at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i guard
+  simp only [Bool.and_eq_true,Bool.not_eq_true',Bool.or_eq_true] at guard
+  refine ⟨ok,guard.1.1,fun h => ?_⟩
+  have eq := guard.2.resolve_left (by simp [h])
+  cases i <;> first | rfl | contradiction
+
+private theorem nested (ok : bodyEffect p c f t i = some u) (depth : 0 < t.labels.length)
+    (live : t.closed = false) :
+    u.closed = false ∧ u.phase = t.phase ∧
+    u.labels.length = (if i = .end then t.labels.length-1 else
+      if i = .block ∨ i = .loop ∨ i = .ifThen then t.labels.length+1 else t.labels.length) := by
+  have ne : t.labels ≠ [] := by intro h; simp [h] at depth
+  cases i <;> simp [bodyEffect, Types.effect,guard,Option.bind_eq_some_iff,ne] at ok
+  all_goals
+    repeat' first | split at ok | (obtain ⟨_,ok⟩ := ok)
+    all_goals try subst u
+    all_goals simp [Types.phase,live] <;> omega
+
+def Destination (p : Policy) (c : Contract) (f : Func) (phase : Bool × Nat)
+    (n : Nat) (xs : List WasmInsn) : Prop :=
+  xs ⊆ f.code ∧ ∃ t, Typed p c f t xs ∧ t.phase = phase ∧ t.labels.length = n ∧
+    t.stack = [] ∧ t.origins = [] ∧ t.closed = false ∧ t.dead = false ∧ t.leaving = false
+
+/-- Scanning over a nested body preserves the allocation phase. Both
+    continuations actually occur in the checked code, including dead tails. -/
+theorem Typed.scan_safe {n d : Nat} (code : Typed p c f t xs) (sub : xs ⊆ f.code)
+    (depth : t.labels.length = n + d + 1) (live : t.closed = false) :
+    ∃ alt rest, scan xs d = some (alt,rest) ∧
+      Destination p c f t.phase (n+1) alt ∧ Destination p c f t.phase n rest := by
+  induction code generalizing d with
+  | done closed => simp [live] at closed
+  | @cons t u i xs ok tail ih =>
+    have body := (transfer_body ok).1
+    have ⟨cl,ph,ht⟩ := nested body (by omega) live
+    have sub' : xs ⊆ f.code := fun _ mem => sub (List.mem_cons_of_mem _ mem)
+    have ne : t.labels ≠ [] := by intro e; simp [e] at depth
+    rw [scan]
+    split
+    · subst i
+      split
+      · subst d
+        simp [bodyEffect,ne,guard,Option.bind_eq_some_iff] at body
+        obtain ⟨empty,rfl⟩ := body
+        have nl := (transfer_body ok).2.2
+        have leave : t.leaving = false := by cases h : t.leaving <;> first | rfl | exact nomatch nl h
+        have ready := transfer_ready ok
+        refine ⟨_,_,rfl,⟨sub,{t with dead := false, origins := []},.cons ?_ tail,
+          rfl,by omega,empty,rfl,live,rfl,leave⟩,sub',_,tail,ph,by simp; omega,empty,rfl,cl,rfl,leave⟩
+        simp [transfer,frameReady,typeEffect,bodyEffect,guard,ne,empty,live,leave]
+        intro h; simpa [frameReady,h] using ready
+      · simp at ht
+        exact ph ▸ ih sub' (d := d-1) (by omega) cl
+    · rename_i notEnd
+      split
+      · rename_i alt
+        obtain ⟨rfl,rfl⟩ := alt
+        simp at ht
+        obtain ⟨a,b,h,_,after⟩ := ih sub' (d := 0) (by omega) cl
+        have nl := (transfer_body ok).2.2
+        have leave : t.leaving = false := by cases h : t.leaving <;> first | rfl | exact nomatch nl h
+        simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+        obtain ⟨⟨empty,_⟩,rfl⟩ := body
+        exact ⟨xs,b,by simp [h],⟨sub',_,tail,ph,by omega,empty,rfl,cl,rfl,leave⟩,after⟩
+      · rw [ite_eq_right notEnd] at ht
+        rw [← ph]
+        apply ih sub' _ cl
+        split at ht <;> rename_i test <;> simp [test] <;> omega
+
+/-- Each runtime label retains the checked restart (loop) or exit (block/if).
+    Indexing by the remaining depth avoids any assumption about the branch. -/
+def Links (p : Policy) (c : Contract) (f : Func) (phase : Bool × Nat) : List Label → Prop
+  | [] => True
+  | l :: ls =>
+    (match l.restart with
+    | some body => Destination p c f phase (ls.length+1) body
+    | none => Destination p c f phase ls.length l.after) ∧ Links p c f phase ls
+
+theorem Links.jump {ls phase d} (links : Links p c f phase ls) (depth : d < ls.length)
+    (s : WasmMachine) :
+    ∃ ys zs, branch {s with labels := ls} d = .ok {s with todo := ys, labels := zs} ∧
+      Destination p c f phase zs.length ys ∧ Links p c f phase zs := by
+  induction ls generalizing d with
+  | nil => simp at depth
+  | cons l ls ih =>
+    have ⟨target,rest⟩ := (show _ ∧ Links p c f phase ls from links)
+    cases d with
+    | zero =>
+      cases h : l.restart with
+      | none => exact ⟨l.after,ls,by simp [branch,fetch,bind,Except.bind,h,pure,Except.pure],by simpa [h] using target,rest⟩
+      | some body => exact ⟨body,l::ls,by simp [branch,fetch,bind,Except.bind,h,pure,Except.pure],by simpa [h] using target,links⟩
+    | succ d =>
+      obtain ⟨ys,zs,eq,goal,tail⟩ := ih rest (d := d) (by simpa using depth)
+      exact ⟨ys,zs,by simpa [branch] using eq,goal,tail⟩
+
+/-! ## Physical activation records -/
+
+def Contract.external (c : Contract) : Contract := { c with grants := c.grants.filter externalGrant }
+
+def Contract.active (c : Contract) (entered : Bool) : Contract :=
+  if entered || c.frame == 0 then c else c.external
+
+structure MemoryOK (p : Policy) (sp : Nat) (mem : Memory) : Prop where
+  size : mem.size = p.pages * 65536
+  pointer : mem.sp = sp
+  data : ∀ d ∈ p.segments, ∀ i h, mem.read (d.addr+i) = d.bytes[i]'h
+
+def Protected (c : Contract) (k : Nat) := c.grants.any (fun g => g.region.protects k) = true
+
+theorem SafeFunc.protected_arg (safe : SafeFunc p c f) {k} (hk : Protected c k) :
+    k < f.fp := by
+  obtain ⟨⟨r,w⟩,mem,h⟩ := List.any_eq_true.mp hk
+  have good := safe.grants _ mem
+  have param : c.sig.args[k]? = some .i32 := by
+    cases r <;> simp [Region.protects,grantOK] at h good
+    · rcases h with rfl | rfl
+      · exact good.1.1.1.1
+      · exact good.1.1.1.2
+    · subst k; exact good.1.1
+  have := (List.getElem?_eq_some_iff.mp param).choose
+  rw [← safe.abi] at this
+  have := safe.fp
+  omega
+
+theorem same_span {z : WasmMachine} (same : ∀ k, Protected c k → z.localBits k = s.localBits k)
+    (fp : ∀ n w, ⟨.frame n,w⟩ ∈ c.grants → z.localBits z.f.fp = s.localBits s.f.fp) :
+    ∀ g ∈ c.grants, g.region.span z = g.region.span s := by
+  rintro ⟨r,w⟩ hg
+  have eq (k) (h : r.protects k) := same k (List.any_eq_true.mpr ⟨_,hg,h⟩)
+  cases r with
+  | slice b n _ => simp [Region.span,eq b (by simp [Region.protects]),eq n (by simp [Region.protects])]
+  | ptr b _ => simp [Region.span,eq b (by simp [Region.protects])]
+  | frame n => simp [Region.span,fp n w hg]
+  | static _ _ => rfl
+
+theorem MemWF.change {z : WasmMachine} (wf : MemWF p c s) (mem : MemoryOK p s.mem.sp z.mem)
+    (same : ∀ g ∈ c.grants, g.region.span z = g.region.span s) : MemWF p c z := by
+  refine ⟨mem.size, by rw [mem.pointer,mem.size,← wf.size]; exact wf.sp, ?_, ?_,
+    wf.separate.imp_of_mem ?_, mem.data, ?_⟩
+  · intro g hg
+    rw [same g hg,mem.size,← wf.size]
+    exact wf.bounds g hg
+  · intro g hg
+    rw [same g hg,mem.pointer]
+    exact wf.stack g hg
+  · intro g h hg hh sep
+    rwa [same g hg,same h hh]
+  · intro g hg
+    rw [same g hg]
+    exact wf.protectedData g hg
+
+theorem MemWF.external_bounds {g} (wf : MemWF p c.external s) (hg : g ∈ c.external.grants) :
+    (g.region.span s).base + (g.region.span s).len ≤ p.floor := by
+  have ext := (List.mem_filter.mp hg).2
+  have stack := wf.stack _ hg
+  rcases g with ⟨r,w⟩
+  cases r <;> first | exact stack | contradiction
+
+theorem MemWF.allocate {z : WasmMachine} (safe : SafeFunc p c f)
+    (layout : SafeWasmModule p m) (wf : MemWF p c.external s) (pos : c.frame ≠ 0)
+    (space : p.floor ≤ z.mem.sp) (fp : z.localBits z.f.fp = z.mem.sp)
+    (top : z.mem.sp + c.frame = s.mem.sp)
+    (size : z.mem.size = s.mem.size) (readEq : z.mem.read = s.mem.read)
+    (same : ∀ g ∈ c.external.grants, g.region.span z = g.region.span s) :
+    MemWF p c z := by
+  have frames : c.grants = ⟨.frame c.frame,true⟩ :: c.external.grants := by
+    simpa only [ite_eq_right pos,List.singleton_append,Contract.external] using safe.frames
+  have cap := wf.sp
+  refine ⟨size.trans wf.size,⟨space,by omega⟩,?_,?_,?_,by rw [readEq]; exact wf.rodata,?_⟩
+  · rw [frames]
+    intro g hg
+    rcases List.mem_cons.mp hg with rfl | h
+    · simp only [Region.span,fp,top,size]; exact cap.2
+    · rw [same g h,size]; exact wf.bounds g h
+  · rw [frames]
+    intro g hg
+    rcases List.mem_cons.mp hg with rfl | h
+    · exact ⟨fp,rfl⟩
+    · rw [same g h]
+      have ext := (List.mem_filter.mp h).2
+      have old := wf.stack _ h
+      rcases g with ⟨r,w⟩
+      cases r <;> first | exact old | contradiction
+  · rw [frames,List.pairwise_cons]
+    constructor
+    · intro g hg
+      right
+      rw [same g hg]
+      exact .inr (Nat.le_trans (wf.external_bounds hg) (Nat.le_trans space (Nat.le_of_eq fp.symm)))
+    · apply wf.separate.imp_of_mem
+      intro g h hg hh sep
+      rwa [same g hg,same h hh]
+  · rw [frames]
+    intro g hg
+    rcases List.mem_cons.mp hg with rfl | h
+    · intro _ d hd
+      exact .inr (Nat.le_trans (layout.layout.2.2.1 d hd) (Nat.le_trans space (Nat.le_of_eq fp.symm)))
+    · rw [same g h]; exact wf.protectedData g h
+
+theorem SafeFunc.onEntry (safe : SafeFunc p c f) (wf : MemWF p c.external s) :
+    MemWF p (c.active false) s := by
+  by_cases h : c.frame = 0
+  · have eq : c = c.external := by
+      have g := safe.frames
+      simp only [ite_eq_left h,List.nil_append] at g
+      exact congrArg (fun gs => {c with grants := gs}) g
+    simp only [Contract.active,h,beq_self_eq_true,Bool.or_true,ite_true]
+    exact eq.symm ▸ wf
+  · simpa [Contract.active,h] using wf
+
+/-- Reconstruct the actual callee precondition, including physical separation,
+    from the substituted local.get origins. -/
+theorem delegated_entry {a : Contract} {z : WasmMachine} (wf : MemWF p c s) (mem : z.mem = s.mem)
+    (auth : ∀ x ∈ a.grants.filterMap (authority z), DelegatedSpan p c s x.1 x.2)
+    (sep : (a.grants.filterMap (authority z)).Pairwise (fun x y => x.2 ∨ y.2 → x.1.disjoint y.1)) :
+    MemWF p a.external z := by
+  have grants : ∀ g ∈ a.external.grants, DelegatedSpan p c s (g.region.span z) g.writable := by
+    intro g hg
+    obtain ⟨h,e⟩ := List.mem_filter.mp hg
+    exact auth (g.region.span z,g.writable) (List.mem_filterMap.mpr ⟨g,h,by simp [authority,e]⟩)
+  refine ⟨by rw [mem]; exact wf.size,by rw [mem]; exact wf.sp,?_,?_,?_,
+    by rw [mem]; exact wf.rodata,fun g hg => (grants _ hg).protectedData⟩
+  · intro g hg; rw [mem]; exact (grants _ hg).bounds
+  · intro g hg
+    have ext := (List.mem_filter.mp hg).2
+    have below := (grants _ hg).belowStack
+    rcases g with ⟨r,w⟩
+    cases r <;> first | exact below | contradiction
+  · apply List.pairwise_filter.mpr
+    refine (List.pairwise_filterMap.mp sep).imp ?_
+    intro g h dis eg eh
+    have ok := dis (g.region.span z,g.writable) (by simp [authority,eg])
+      (h.region.span z,h.writable) (by simp [authority,eh])
+    by_cases w : g.writable ∨ h.writable
+    · exact .inr (ok w)
+    · left; simpa using w
+
+/-! ## Preservation of the operand stack and local origins -/
+
+structure Operands (c : Contract) (t : Types) (s : WasmMachine) : Prop where
+  types : s.stack.map Value.ty = t.stack
+  height : t.origins.length = s.stack.length
+  origins : ∀ i k : Nat, t.origins[i]?.join = some k →
+    Protected c k ∧ (s.stack[i]?.map Value.bits).getD 0 = s.localBits k
+
+/-- External authority is inherited transitively from the exported entry.
+    A child may drop write permission, but cannot acquire it. -/
+structure Scope (p : Policy) (limits : List (Span × Bool)) (c : Contract) (s : WasmMachine) : Prop where
+  policy : c ∈ p.funcs
+  grants : ∀ g ∈ c.grants, externalGrant g →
+    ∃ w, (g.region.span s,w) ∈ limits ∧ (g.writable → w)
+
+variable {limits : List (Span × Bool)}
+
+theorem Scope.copy {z : WasmMachine} (scope : Scope p limits c s)
+    (same : ∀ k, Protected c k → z.localBits k = s.localBits k) : Scope p limits c z := by
+  refine ⟨scope.policy,?_⟩
+  intro g hg ext
+  have eq : g.region.span z = g.region.span s := by
+    apply same_span (c := c.external) _ _ g (List.mem_filter.mpr ⟨hg,ext⟩)
+    · intro k hk
+      obtain ⟨a,ha,h⟩ := List.any_eq_true.mp hk
+      exact same _ (List.any_eq_true.mpr ⟨a,(List.mem_filter.mp ha).1,h⟩)
+    · intro n w h
+      exact nomatch (List.mem_filter.mp h).2
+  rw [eq]
+  exact scope.grants _ hg ext
+
+theorem Scope.delegate {z : WasmMachine} {callee : Contract} (scope : Scope p limits c s)
+    (member : callee ∈ p.funcs)
+    (auth : ∀ x ∈ callee.grants.filterMap (authority z), DelegatedSpan p c s x.1 x.2) :
+    Scope p limits callee z := by
+  refine ⟨member,?_⟩
+  intro g hg ext
+  have h := auth (g.region.span z,g.writable) (List.mem_filterMap.mpr ⟨g,hg,by simp [authority,ext]⟩)
+  obtain ⟨a,ha,ea,eq,write⟩ := h.source
+  obtain ⟨w,mem,mode⟩ := scope.grants a ha ea
+  dsimp only at eq
+  exact ⟨w,eq ▸ mem,fun perm => mode (write perm)⟩
+
+structure Active (p : Policy) (limits : List (Span × Bool)) (c : Contract) (t : Types) (s : WasmMachine) : Prop where
+  safe : SafeFunc p c s.f
+  scope : Scope p limits c s
+  running : s.done = false
+  closed : t.closed = false
+  live : t.dead = false
+  stay : t.leaving = false
+  wf : MemWF p (c.active t.entered) s
+  size : s.frameSize = if t.entered then c.frame else 0
+  entered : t.entered = true → s.localBits s.f.fp = s.mem.sp
+  fresh : t.entered = false → t.initialized = 0
+  init : s.initialized = t.initialized
+  depth : t.labels.length = s.labels.length
+  links : Links p c s.f t.phase s.labels
+  locals : s.locals.map Value.ty = s.f.sig.args ++ s.f.locals
+  args : Operands c t s
+
+theorem Active.full (a : Active p limits c t s) (h : t.initialized = c.frame) : MemWF p c s := by
+  have yes : (t.entered || c.frame == 0) = true := by
+    cases e : t.entered
+    · simp [← h,a.fresh e]
+    · rfl
+  simpa only [Contract.active,yes,ite_true] using a.wf
+
+theorem Active.memory (a : Active p limits c t s) : MemoryOK p s.mem.sp s.mem :=
+  ⟨a.wf.size,rfl,a.wf.rodata⟩
+
+theorem Active.change (a : Active p limits c t s) (mem : Memory) (ok : MemoryOK p s.mem.sp mem) :
+    Active p limits c t {s with mem} :=
+  { a with scope := a.scope.copy (fun _ _ => rfl)
+           args := ⟨a.args.types,a.args.height,a.args.origins⟩
+           wf := a.wf.change ok (fun g _ => by cases g.region <;> rfl)
+           entered := fun h => (a.entered h).trans ok.pointer.symm }
+
+theorem Active.stack (a : Active p limits c t s) {u : Types} {vs : List Value}
+    (same : u.phase = t.phase) (labels : u.labels = t.labels)
+    (open' : u.closed = false) (live : u.dead = false) (stay : u.leaving = false)
+    (operands : Operands c u {s with stack := vs}) :
+    Active p limits c u {s with stack := vs} := by
+  obtain ⟨en,init⟩ := Prod.mk.inj same
+  refine { a with
+    scope := a.scope.copy (fun _ _ => rfl), closed := open', live, stay, args := operands, wf := ?_, size := by rw [en]; exact a.size,
+    entered := by rw [en]; exact a.entered, fresh := by rw [en,init]; exact a.fresh,
+    init := a.init.trans init.symm, depth := by rw [labels]; exact a.depth, links := by rw [same]; exact a.links }
+  rw [en]
+  exact a.wf.change a.memory (fun g _ => by cases g.region <;> rfl)
+
+theorem Active.effect {pop push : List WasmValType} (a : Active p limits c t s)
+    (ok : t.effect pop push = some u) :
+    (s.stack.take pop.length).map Value.ty = pop ∧ pop.length ≤ s.stack.length ∧
+    ∀ vs : List Value, vs.map Value.ty = push →
+      Active p limits c u {s with stack := vs ++ s.stack.drop pop.length} := by
+  simp [Types.effect,guard,Option.bind_eq_some_iff] at ok
+  obtain ⟨take,rfl⟩ := ok
+  have h := congrArg List.length take
+  simp [← a.args.types] at h
+  refine ⟨by rw [List.map_take,a.args.types,take],by omega,?_⟩
+  rintro vs rfl
+  apply a.stack
+  · rfl
+  · rfl
+  · exact a.closed
+  · exact a.live
+  · exact a.stay
+  refine ⟨by simp [a.args.types],by simp [a.args.height],?_⟩
+  intro i k origin
+  by_cases lt : i < vs.length
+  · rw [List.getElem?_append_left (by simpa),List.getElem?_replicate] at origin
+    simp [lt] at origin
+  · rw [List.getElem?_append_right (by simp; omega),List.getElem?_drop] at origin
+    simp only [List.length_map,List.length_replicate] at origin
+    dsimp only
+    rw [List.getElem?_append_right (by omega),List.getElem?_drop]
+    exact a.args.origins _ _ origin
+
+theorem Active.set (a : Active p limits c t s) {k : Nat} {v : Value}
+    (lt : k < s.f.fp) (free : ¬ Protected c k) (ty : (s.f.sig.args ++ s.f.locals)[k]? = some v.ty) :
+    Active p limits c t {s with locals := s.locals.set k v} := by
+  let z := {s with locals := s.locals.set k v}
+  have same (j) (ne : k ≠ j) : z.localBits j = s.localBits j := by
+    simp only [z,WasmMachine.localBits,List.getElem?_set_ne ne]
+  have copy (j) (h : Protected c j) := same j (by rintro rfl; contradiction)
+  refine { a with
+    scope := a.scope.copy copy, wf := ?_, entered := fun h => (same _ (Nat.ne_of_lt lt)).trans (a.entered h),
+    locals := ?_, args := ⟨a.args.types,a.args.height,?_⟩ }
+  · apply a.wf.change (z := z) a.memory
+    apply same_span _ (fun _ _ _ => same _ (Nat.ne_of_lt lt))
+    intro j hj
+    apply copy
+    obtain ⟨g,hg,eq⟩ := List.any_eq_true.mp hj
+    refine List.any_eq_true.mpr ⟨g,?_,eq⟩
+    unfold Contract.active at hg
+    split at hg
+    · exact hg
+    · exact (List.mem_filter.mp hg).1
+  · obtain ⟨h,eq⟩ := List.getElem?_eq_some_iff.mp ty
+    simp only [List.map_set,a.locals,← eq,List.set_getElem_self h]
+  · intro i j h
+    have ⟨prot,val⟩ := a.args.origins i j h
+    exact ⟨prot,val.trans (copy j prot).symm⟩
+
+theorem Active.get (a : Active p limits c t s) {k : Nat} {v : Value} (h : s.locals[k]? = some v) :
+    Active p limits c {t with
+      stack := v.ty :: t.stack,
+      origins := (if c.grants.any (fun g => g.region.protects k) then some k else none) :: t.origins}
+      {s with stack := v :: s.stack} := by
+  apply a.stack
+  · rfl
+  · rfl
+  · exact a.closed
+  · exact a.live
+  · exact a.stay
+  refine ⟨by simp [a.args.types],by simp [a.args.height],?_⟩
+  intro i j hj
+  cases i with
+  | zero =>
+    simp at hj
+    obtain ⟨prot,rfl⟩ := hj
+    exact ⟨List.any_eq_true.mpr prot,by simp [WasmMachine.localBits,h]⟩
+  | succ i => exact a.args.origins i j hj
+
+theorem Active.goto (a : Active p limits c t s) {ys} {ls : List Label}
+    (dest : Destination p c s.f t.phase ls.length ys)
+    (links : Links p c s.f t.phase ls) :
+    ∃ u, Active p limits c u {s with stack := [], todo := ys, labels := ls} ∧ Typed p c s.f u ys ∧ ys ⊆ s.f.code := by
+  obtain ⟨sub,u,typed,phase,depth,stack,origins,closed,live,stay⟩ := dest
+  obtain ⟨en,init⟩ := Prod.mk.inj phase
+  refine ⟨u,⟨a.safe,a.scope.copy (fun _ _ => rfl),a.running,closed,live,stay,?_,by rw [en]; exact a.size,
+    by rw [en]; exact a.entered,by rw [en,init]; exact a.fresh,a.init.trans init.symm,
+    depth,by rw [phase]; exact links,a.locals,⟨stack.symm,by simp [origins],by simp [origins]⟩⟩,typed,sub⟩
+  rw [en]
+  exact a.wf.change a.memory (fun g _ => by cases g.region <;> rfl)
+
+theorem Active.tail (a : Active p limits c t s) : Active p limits c t {s with todo := s.todo.tail} :=
+  { a with scope := a.scope.copy (fun _ _ => rfl), wf := a.wf.pop 0, args := ⟨a.args.types,a.args.height,a.args.origins⟩ }
+
+def entryState (f : Func) (args : List Value) (mem : Memory) (calls : List Activation) : WasmMachine :=
+  { f, locals := args ++ f.locals.map (fun ty => ⟨ty,0⟩), todo := f.code, mem, calls }
+
+theorem SafeFunc.entry {args mem calls} (safe : SafeFunc p c f) (types : args.map Value.ty = f.sig.args)
+    (wf : MemWF p c.external (entryState f args mem calls))
+    (scope : Scope p limits c (entryState f args mem calls)) :
+    Active p limits c {} (entryState f args mem calls) :=
+  ⟨safe,scope,rfl,rfl,rfl,rfl,safe.onEntry wf,rfl,by simp,by simp,rfl,rfl,trivial,
+    by simp [entryState,types,Function.comp_def],rfl,rfl,by simp⟩
+
+structure AtCode (p : Policy) (limits : List (Span × Bool)) (c : Contract) (t : Types) (s : WasmMachine) : Prop extends Active p limits c t s where
+  code : Typed p c s.f t s.todo
+  sub : s.todo ⊆ s.f.code
+
+def resume (a : Activation) (rest : List Activation) (vs : List Value) (mem : Memory) : WasmMachine :=
+  { toActivation := {a with stack := vs ++ a.stack}, mem, calls := rest }
+
+/-- A suspended caller is valid for *every* correctly typed return value
+    and every memory preserving the size, stack pointer and constant data.
+    This is the induction invariant across arbitrary call depth. -/
+inductive Calls (p : Policy) (limits : List (Span × Bool)) (root : Nat) (result : List WasmValType) :
+    List Activation → Nat → List WasmValType → Prop where
+  | base : Calls p limits root result [] root result
+  | push {a rest sp ty} :
+      (∀ vs mem, vs.map Value.ty = ty → MemoryOK p sp mem →
+        ∃ c t, AtCode p limits c t (resume a rest vs mem)) →
+      Calls p limits root result rest (sp + a.frameSize) a.f.sig.result.toList →
+      Calls p limits root result (a :: rest) sp ty
+
+variable {root : Nat} {result : List WasmValType}
+
+inductive SafeState (p : Policy) (limits : List (Span × Bool)) (root : Nat) (result : List WasmValType) : WasmMachine → Prop where
+  | running {c : Contract} {t : Types} {s : WasmMachine} : AtCode p limits c t s →
+      Calls p limits root result s.calls (s.mem.sp+s.frameSize) s.f.sig.result.toList → SafeState p limits root result s
+  | returning {s : WasmMachine} : s.done = false → s.todo.head? = some .ret →
+      s.stack.map Value.ty = s.f.sig.result.toList → MemoryOK p s.mem.sp s.mem →
+      Calls p limits root result s.calls s.mem.sp s.f.sig.result.toList → SafeState p limits root result s
+  | finished {s : WasmMachine} : s.done = true → s.calls = [] → MemoryOK p root s.mem →
+      s.stack.map Value.ty = result → SafeState p limits root result s
+
+theorem finish_safe (stack : s.stack.map Value.ty = s.f.sig.result.toList)
+    (mem : MemoryOK p s.mem.sp s.mem) (calls : Calls p limits root result s.calls s.mem.sp s.f.sig.result.toList) :
+    ∃ z, finish s = .ok z ∧ SafeState p limits root result z := by
+  have len := congrArg List.length stack
+  rw [List.length_map] at len
+  generalize eq : s.calls = ls at calls
+  unfold finish
+  rw [eq,List.take_of_length_le (Nat.le_of_eq len)]
+  generalize he : s.mem.sp = sp at calls mem
+  generalize ht : s.f.sig.result.toList = ty at stack calls
+  cases calls with
+  | base => exact ⟨_,rfl,.finished rfl rfl mem stack⟩
+  | push cont tail =>
+    obtain ⟨c,t,ok⟩ := cont s.stack s.mem stack mem
+    refine ⟨_,rfl,.running ok ?_⟩
+    rw [← he] at tail
+    exact tail
+
+/-- Byte interval and write permission at the point of the actual access. -/
+def Authorized (p : Policy) (c : Contract) (s : WasmMachine) (addr n : Nat) (write : Bool) : Prop :=
+  MemWF p c s ∧ addr+n ≤ s.mem.size ∧
+  ∃ g ∈ c.grants, (write → g.writable) ∧ (g.region.span s).permits addr n = true
+
+def Effects (p : Policy) (m : WasmModule) (c : Contract) (s : WasmMachine)
+    (i : WasmInsn) (z : WasmMachine) : Prop :=
+  let bits := fun k : Nat => (s.stack[k]?.map Value.bits).getD 0
+  match i with
+  | .mem op off _ => Authorized p c s (bits (if op.write then 1 else 0)+off) op.bytes op.write
+  | .zeroFrame n => Authorized p c s (s.localBits s.f.fp) n true
+  | .quot w op _ => divFault w op (bits 1) (bits 0) = false
+  | .divConst w op k => divFault w op (bits 0) (word w k).bits = false
+  | .call k => ∃ callee fn, p.funcs[k]? = some callee ∧ m.funcs[k]? = some fn ∧
+      SafeFunc p callee fn ∧ z = callState s fn ∧ MemWF p callee.external z ∧
+      (∀ x ∈ callee.grants.filterMap (authority z), DelegatedSpan p c s x.1 x.2)
+  | .ret => finish s = .ok z
+  | .end => s.labels = [] → finish s = .ok z
+  | _ => True
+
+def Progress (p : Policy) (limits : List (Span × Bool)) (m : WasmModule) (root : Nat) (result : List WasmValType)
+    (c : Contract) (s : WasmMachine) (i : WasmInsn) : Prop :=
+  execute m s i = .error .explicit ∨
+    ∃ z, execute m s i = .ok z ∧ Effects p m c s i z ∧ SafeState p limits root result z
+
+structure Next (p : Policy) (limits : List (Span × Bool)) (root : Nat) (result : List WasmValType) (c : Contract)
+    (s : WasmMachine) (u : Types) : Prop where
+  code : Typed p c s.f u s.todo
+  sub : s.todo ⊆ s.f.code
+  calls : Calls p limits root result s.calls (s.mem.sp+s.frameSize) s.f.sig.result.toList
+
+theorem Next.stack (n : Next p limits root result c s u) {vs}
+    (a : Active p limits c u {s with stack := vs}) : SafeState p limits root result {s with stack := vs} :=
+  .running ⟨a,n.code,n.sub⟩ n.calls
+
+theorem Progress.produce {pop push} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : t.effect pop push = some u) (vs : List Value) (ty : vs.map Value.ty = push)
+    (eq : execute m s i = .ok {s with stack := vs ++ s.stack.drop pop.length})
+    (good : Effects p m c s i {s with stack := vs ++ s.stack.drop pop.length}) :
+    Progress p limits m root result c s i :=
+  .inr ⟨_,eq,good,n.stack ((a.effect ok).2.2 vs ty)⟩
+
+theorem Progress.binary {l r ty} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : t.effect [l,r] [ty] = some u) (op : Nat → Nat → Value)
+    (returns : ∀ x y, (op x y).ty = ty)
+    (eq : ∀ x y rest, s.stack = x :: y :: rest →
+      execute m s i = .ok {s with stack := op y.bits x.bits :: rest})
+    (good : ∀ z, Effects p m c s i z) : Progress p limits m root result c s i := by
+  have ht := (a.effect ok).2.1
+  match h : s.stack with
+  | [] | [_] => simp [h] at ht
+  | x :: y :: rest =>
+    apply Progress.produce a n ok [op y.bits x.bits] (by simp [returns]) _ (good _)
+    simpa [h] using eq x y rest h
+
+theorem div_result {w op g x y} (safe : DivSafe w op g x y) :
+    divide w op g x y = .error .explicit ∨
+      ∃ z, divide w op g x y = .ok z ∧ z.ty = w.ty ∧ divFault w op x y = false := by
+  by_cases guard : (g && divFault w op x y) = true
+  · left; simp only [divide,guard,ite_true]; rfl
+  by_cases zero : (y == 0) = true
+  · exact False.elim (safe.1 (by simp only [divide,guard,zero,ite_true]; rfl))
+  by_cases fault : divFault w op x y = true
+  · exact False.elim (safe.2 (by simp only [divide,guard,zero]; simp only [fault,ite_true]; rfl))
+  right
+  simp only [divide,guard,zero]
+  simp only [fault]
+  exact ⟨_,rfl,rfl,by simp⟩
+
+theorem Progress.quot {w op g} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : t.effect [w.ty,w.ty] [w.ty] = some u) (mem : .quot w op g ∈ s.f.code) :
+    Progress p limits m root result c s (.quot w op g) := by
+  have ht := (a.effect ok).2.1
+  match h : s.stack with
+  | [] | [_] => simp [h] at ht
+  | x :: y :: rest =>
+    rcases div_result (a.safe.division _ _ _ mem y.bits x.bits) with trap | ⟨v,eq,ty,good⟩
+    · left; simp [execute,h,fetch,bind,Except.bind,trap]
+    · apply Progress.produce a n ok [v] (by simp [ty])
+      · simp [execute,h,fetch,bind,Except.bind,eq,pure,Except.pure]
+      · simpa [Effects,h] using good
+
+theorem Progress.divConst {w op k} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : t.effect [w.ty] [w.ty] = some u) (mem : .divConst w op k ∈ s.f.code) :
+    Progress p limits m root result c s (.divConst w op k) := by
+  have ht := (a.effect ok).2.1
+  match h : s.stack with
+  | [] => simp [h] at ht
+  | x :: rest =>
+    rcases div_result (a.safe.constantDiv _ _ _ mem x.bits) with trap | ⟨v,eq,ty,good⟩
+    · left; simp [execute,h,fetch,bind,Except.bind,trap]
+    · apply Progress.produce a n ok [v] (by simp [ty])
+      · simp [execute,h,fetch,bind,Except.bind,eq,pure,Except.pure]
+      · simpa [Effects,h] using good
+
+theorem Active.access_safe {op off cap} (a : Active p limits c t s)
+    (ready : t.initialized = c.frame) (safe : AccessSafe p c op off cap) (addr data n : Nat) :
+    let b := {s with stack := s.stack.drop n}
+    access b op off cap addr data = .error .explicit ∨
+      Authorized p c s (addr+off) op.bytes op.write ∧
+      (if op.write then
+        ∃ mem, access b op off cap addr data = .ok {b with mem} ∧ MemoryOK p s.mem.sp mem
+       else ∃ v, access b op off cap addr data = .ok {b with stack := v :: b.stack} ∧ v.ty = op.ty) := by
+  let b := {s with stack := s.stack.drop n}
+  have full := a.full ready
+  have wf : MemWF p c b := full.change a.memory (fun g _ => by cases g.region <;> rfl)
+  obtain ⟨g,hg,slack,rfl,write,bound⟩ := safe
+  by_cases test : (g.region.span b).permits addr slack = true
+  · have ⟨lo,hi⟩ := (bound b wf addr data).2 test
+    have fit := Nat.le_trans hi (wf.bounds _ hg)
+    have perm : (g.region.span b).permits (addr+off) op.bytes = true := by
+      simp only [Span.permits,Bool.and_eq_true,decide_eq_true_eq]; exact ⟨lo,hi⟩
+    have same : g.region.span b = g.region.span s := by cases g.region <;> rfl
+    refine .inr ⟨⟨full,fit,g,hg,write,by rwa [← same]⟩,?_⟩
+    have no : ¬ b.mem.size < addr+off+op.bytes := by omega
+    have init : initializedRead b (some (g.region,slack)) (addr+off) op.bytes = true := by
+      have eq : b.initialized = c.frame := a.init.trans ready
+      have le : b.frameSize ≤ b.initialized := by rw [eq]; change s.frameSize ≤ _; rw [a.size]; split <;> omega
+      have frame := wf.stack _ hg
+      cases h : g.region <;> simp [initializedRead,le]
+      rw [h] at frame perm
+      simpa only [Region.span,eq,frame.2] using perm
+    dsimp only
+    split
+    · rename_i wr
+      let mem := s.mem.store (addr+off) op.bytes data
+      have done : access b op off (some (g.region,slack)) addr data = .ok {b with mem} := by
+        simp only [access,test,no,wr,ite_true,ite_false]
+        rfl
+      exact ⟨mem,done,wf.size,rfl,AccessSafe.preserves_rodata ⟨g,hg,slack,rfl,write,bound⟩ wf done⟩
+    · rename_i rd
+      change ∃ v, access b op off (some (g.region,slack)) addr data = .ok {b with stack := v :: b.stack} ∧ _
+      simp only [access,test,no,rd,init,ite_true,ite_false,pure,Except.pure]
+      refine ⟨_,rfl,?_⟩
+      cases op <;> rfl
+  · left
+    change access b op off (some (g.region,slack)) addr data = _
+    simp [access,test]
+    rfl
+
+theorem Progress.mem {op off cap} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : transfer p c s.f t (.mem op off cap) = some u) (mem : .mem op off cap ∈ s.f.code) :
+    Progress p limits m root result c s (.mem op off cap) := by
+  have ready := transfer_ready ok
+  simp [frameReady] at ready
+  have body := (transfer_body ok).1
+  simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+  have safe := a.safe.loadsStores _ _ _ mem
+  have effect := body.2
+  split at effect
+  · rename_i wr
+    have ht := (a.effect effect).2.1
+    match h : s.stack with
+    | [] | [_] => simp [h] at ht
+    | x :: y :: rest =>
+      have stepEq : execute m s (.mem op off cap) =
+          access {s with stack := s.stack.drop 2} op off cap y.bits x.bits := by
+        simp [execute,wr,h,fetch,bind,Except.bind]
+      rcases a.access_safe ready safe y.bits x.bits 2 with trap | ⟨auth,done⟩
+      · exact .inl (stepEq.trans trap)
+      rw [ite_eq_left wr] at done
+      obtain ⟨mem,eq,post⟩ := done
+      have next := ((a.change mem post).effect effect).2.2 [] rfl
+      refine .inr ⟨_,stepEq.trans eq,by simpa [Effects,h,wr] using auth,.running ⟨next,n.code,n.sub⟩ ?_⟩
+      dsimp only
+      rw [post.pointer]; exact n.calls
+  · rename_i rd
+    have ht := (a.effect effect).2.1
+    match h : s.stack with
+    | [] => simp [h] at ht
+    | x :: rest =>
+      have stepEq : execute m s (.mem op off cap) =
+          access {s with stack := s.stack.drop 1} op off cap x.bits x.bits := by
+        simp [execute,rd,h,fetch,bind,Except.bind]
+      rcases a.access_safe ready safe x.bits x.bits 1 with trap | ⟨auth,done⟩
+      · exact .inl (stepEq.trans trap)
+      rw [ite_eq_right rd] at done
+      obtain ⟨v,eq,ty⟩ := done
+      exact .inr ⟨_,stepEq.trans eq,by simpa [Effects,h,rd] using auth,n.stack ((a.effect effect).2.2 [v] (by simp [ty]))⟩
+
+theorem Progress.call {k} (layout : SafeWasmModule p m) (a : Active p limits c t s)
+    (n : Next p limits root result c s u) (ok : transfer p c s.f t (.call k) = some u) :
+    Progress p limits m root result c s (.call k) := by
+  have init := transfer_ready ok
+  simp [frameReady] at init
+  have body := (transfer_body ok).1
+  simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+  obtain ⟨callee,target,_,effect⟩ := body
+  obtain ⟨hk,eq⟩ := List.getElem?_eq_some_iff.mp target
+  have bound : k < m.funcs.length := by rw [layout.count]; exact hk
+  let fn := m.funcs[k]
+  have found : m.funcs[k]? = some fn := List.getElem?_eq_getElem bound
+  have safe : SafeFunc p callee fn := layout.functions _ _ (List.mem_iff_getElem.mpr
+    ⟨k,by rw [List.length_zip]; omega,by simp [fn,eq]⟩)
+  rw [← safe.abi] at effect
+  have ⟨taken,len,_⟩ := a.effect effect
+  simp only [List.length_reverse] at len taken
+  have ⟨auth,sep⟩ := Typed.call_safe (.cons ok n.code) target (a.full init) safe.abi
+    (by rw [a.args.height]; exact len) a.args.height (fun i j h => (a.args.origins i j h).2)
+  have wf := delegated_entry (z := callState s fn) (a := callee) (a.full init) rfl auth sep
+  have types : (s.stack.take fn.sig.args.length).reverse.map Value.ty = fn.sig.args := by
+    rw [List.map_reverse,taken,List.reverse_reverse]
+  have start : Active p limits callee {} (callState s fn) :=
+    safe.entry types wf (a.scope.delegate (z := callState s fn) (eq ▸ List.getElem_mem hk) auth)
+  refine .inr ⟨callState s fn,by simp [execute,fetch,found,bind,Except.bind,pure,Except.pure],
+    ⟨callee,fn,target,found,safe,rfl,wf,auth⟩,.running ⟨start,safe.typed,fun _ h => h⟩
+    (.push ?_ n.calls)⟩
+  intro vs mem ty post
+  have done := ((a.change mem post).effect effect).2.2 vs ty
+  simp only [List.length_reverse] at done
+  have eq : resume {s.toActivation with stack := s.stack.drop fn.sig.args.length} s.calls vs mem =
+      {s with stack := vs ++ s.stack.drop fn.sig.args.length, mem} := by simp [resume,a.running]
+  rw [← eq] at done
+  exact ⟨c,u,done,n.code,n.sub⟩
+
+theorem Progress.enter {size floor} (layout : SafeWasmModule p m) (a : Active p limits c t s)
+    (n : Next p limits root result c s u) (ok : bodyEffect p c s.f t (.enter size floor) = some u) :
+    Progress p limits m root result c s (.enter size floor) := by
+  simp [bodyEffect,guard,Option.bind_eq_some_iff] at ok
+  obtain ⟨⟨fresh,labels,empty,pos,rfl,rfl⟩,rfl⟩ := ok
+  by_cases trap : s.mem.sp < c.frame+p.floor
+  · left; simp [execute,trap]; rfl
+  have wf : MemWF p c.external s := by simpa [Contract.active,fresh,Nat.ne_of_gt pos] using a.wf
+  let sp := s.mem.sp-c.frame
+  let z : WasmMachine := {s with
+    frameSize := c.frame, initialized := 0, mem.sp := sp,
+    locals := s.locals.set s.f.fp (word .w32 sp)}
+  have lt : s.f.fp < s.locals.length := by
+    have := congrArg List.length a.locals
+    have := a.safe.fp.2
+    simp only [List.length_map,List.length_append] at *
+    omega
+  have fp : z.localBits z.f.fp = sp := by
+    have small : sp < 2^32 := by
+      have := layout.layout.2.1
+      have := wf.size
+      have := wf.sp
+      unfold sp; omega
+    simp only [z,WasmMachine.localBits,List.getElem?_set_self lt,Option.map_some,Option.getD_some]
+    change ((↑sp : Int) % 2^32).toNat = sp
+    rw [Int.emod_eq_of_lt (by omega) (by omega),Int.toNat_natCast]
+  have top : z.mem.sp + c.frame = s.mem.sp := by change sp + _ = _; unfold sp; omega
+  have same (k) (h : Protected c k) : z.localBits k = s.localBits k := by
+    simp only [z,WasmMachine.localBits,List.getElem?_set_ne (Nat.ne_of_lt (a.safe.protected_arg h)).symm]
+  have full : MemWF p c z := by
+    apply wf.allocate a.safe layout (Nat.ne_of_gt pos) (by change _ ≤ sp; unfold sp; omega) fp top rfl rfl
+    apply same_span
+    · intro k hk
+      obtain ⟨g,hg,e⟩ := List.any_eq_true.mp hk
+      exact same _ (List.any_eq_true.mpr ⟨g,(List.mem_filter.mp hg).1,e⟩)
+    · intro k w h
+      exact nomatch (List.mem_filter.mp h).2
+  have noLabels : s.labels = [] := List.length_eq_zero_iff.mp (by rw [← a.depth,labels]; rfl)
+  have active : Active p limits c {t with entered := true} z := by
+    refine ⟨a.safe,a.scope.copy same,a.running,a.closed,a.live,a.stay,full,rfl,fun _ => fp,by simp,
+      (a.fresh fresh).symm,a.depth,?_,?_,a.args.types,a.args.height,?_⟩
+    · change Links _ _ _ _ s.labels; rw [noLabels]; trivial
+    · obtain ⟨h,e⟩ := List.getElem?_eq_some_iff.mp a.safe.fpType
+      simp only [z,List.map_set,a.locals,show (word .w32 sp).ty = WasmValType.i32 from rfl,
+        ← e,List.set_getElem_self h]
+    · intro i j h
+      obtain ⟨pr,v⟩ := a.args.origins i j h
+      exact ⟨pr,v.trans (same j pr).symm⟩
+  refine .inr ⟨z,by simp [execute,trap,pure,Except.pure,z,sp],trivial,.running ⟨active,n.code,n.sub⟩ ?_⟩
+  have before := n.calls
+  rw [a.size,fresh] at before
+  change Calls _ _ _ _ s.calls (z.mem.sp+c.frame) _
+  rw [top]; exact before
+
+theorem Progress.zero {size} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : transfer p c s.f t (.zeroFrame size) = some u) :
+    Progress p limits m root result c s (.zeroFrame size) := by
+  have ready := transfer_ready ok
+  have body := (transfer_body ok).1
+  simp [frameReady] at ready
+  have en := ready.1.1.1
+  have grant := ready.2
+  have full : MemWF p c s := by simpa [Contract.active,en] using a.wf
+  have ⟨fit,data⟩ := Typed.zeroFrame_safe full (.cons ok n.code)
+  simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+  obtain ⟨⟨labels,_⟩,rfl⟩ := body
+  have noLabels : s.labels = [] := List.length_eq_zero_iff.mp (by rw [← a.depth,labels]; rfl)
+  have post : MemoryOK p s.mem.sp (zeroFrame s size).mem := ⟨a.wf.size,rfl,data⟩
+  have active : Active p limits c {t with initialized := size} (zeroFrame s size) := by
+    refine ⟨a.safe,a.scope.copy (fun _ _ => rfl),a.running,a.closed,a.live,a.stay,a.wf.change post (fun g _ => by cases g.region <;> rfl),
+      a.size,a.entered,by simp [en],rfl,a.depth,?_,a.locals,a.args.types,a.args.height,a.args.origins⟩
+    change Links _ _ _ _ s.labels; rw [noLabels]; trivial
+  refine .inr ⟨zeroFrame s size,?_,⟨full,fit,_,grant,fun _ => rfl,?_⟩,.running ⟨active,n.code,n.sub⟩ n.calls⟩
+  · simp [execute,Nat.not_lt.mpr fit]; rfl
+  · simp [Region.span,Span.permits]
+
+theorem Progress.leave {size} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : bodyEffect p c s.f t (.leave size) = some u) :
+    Progress p limits m root result c s (.leave size) := by
+  simp [bodyEffect,guard,Option.bind_eq_some_iff] at ok
+  obtain ⟨⟨en,rfl,ty⟩,rfl⟩ := ok
+  have next : s.todo.head? = some .ret := by
+    have code := n.code
+    generalize s.todo = xs at code ⊢
+    cases code with
+    | done closed => exact absurd closed (by simp [a.closed])
+    | cons step _ => exact congrArg some ((transfer_body step).2.2 rfl)
+  refine .inr ⟨_,rfl,trivial,.returning a.running next (a.args.types.trans ty) ⟨a.wf.size,rfl,a.wf.rodata⟩ ?_⟩
+  have calls := n.calls
+  rw [a.size,en,← a.entered en] at calls
+  exact calls
+
+theorem Next.jump {d : Nat} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (lt : d < t.labels.length) :
+    ∃ z, branch {s with stack := []} d = .ok z ∧ SafeState p limits root result z := by
+  obtain ⟨ys,zs,eq,dest,links⟩ := a.links.jump (d := d) (by rw [← a.depth]; exact lt) {s with stack := []}
+  obtain ⟨v,active,code,sub⟩ := a.goto dest links
+  exact ⟨_,eq,.running ⟨active,code,sub⟩ n.calls⟩
+
+theorem Progress.openLabel (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (kind : i = .block ∨ i = .loop ∨ i = .ifThen) (ok : bodyEffect p c s.f t i = some u) :
+    Progress p limits m root result c s i := by
+  have parts : u.phase = t.phase ∧ u.labels.length = s.labels.length+1 ∧
+      u.stack = [] ∧ u.origins = [] ∧ u.closed = false ∧ u.dead = false ∧ u.leaving = false ∧
+      (if i = .ifThen then ∃ x, s.stack = [x] else s.stack = []) := by
+    rcases kind with rfl | rfl | rfl <;> simp [bodyEffect,guard,Option.bind_eq_some_iff] at ok
+    all_goals
+      obtain ⟨stack,rfl⟩ := ok
+      have h := a.args.types.trans stack
+      simp [Types.phase,a.depth,a.closed,a.live,a.stay]
+      first | exact List.map_eq_nil_iff.mp h | obtain ⟨v,vs,e,_,tail⟩ := List.map_eq_cons_iff.mp h
+    all_goals simp at tail; subst vs; exact ⟨v,e⟩
+  obtain ⟨phase,depth,empty,origins,closed,live,stay,args⟩ := parts
+  obtain ⟨alt,rest,eq,other,exit⟩ := n.code.scan_safe (n := s.labels.length) (d := 0) n.sub depth closed
+  rw [phase] at other exit
+  have body : Destination p c s.f t.phase (s.labels.length+1) s.todo :=
+    ⟨n.sub,u,n.code,phase,depth,empty,origins,closed,live,stay⟩
+  let l : Label := ⟨if i == .loop then some s.todo else none,rest⟩
+  have links : Links p c s.f t.phase (l::s.labels) := by
+    rw [Links]
+    refine ⟨?_,a.links⟩
+    simp only [l]
+    by_cases e : (i == .loop) = true <;> simp [e,body,exit]
+  have target {ys} (dest : Destination p c s.f t.phase (s.labels.length+1) ys) :
+      SafeState p limits root result {s with stack := [],labels := l::s.labels,todo := ys} := by
+    obtain ⟨v,active,code,sub⟩ := a.goto (ls := l::s.labels) dest links
+    exact .running ⟨active,code,sub⟩ n.calls
+  have delim : delimit s.todo = some (alt,rest) := eq
+  right
+  rcases kind with rfl | rfl | rfl
+  · simp at args
+    refine ⟨_,?_,trivial,target body⟩
+    simp [execute,delim,fetch,bind,Except.bind,pure,Except.pure,l,args]
+    <;> rfl
+  · simp at args
+    refine ⟨_,?_,trivial,target body⟩
+    simp [execute,delim,fetch,bind,Except.bind,pure,Except.pure,l,args]
+    <;> rfl
+  · simp at args
+    obtain ⟨x,h⟩ := args
+    by_cases test : x.bits = 0
+    · refine ⟨_,?_,trivial,target other⟩
+      simp [execute,delim,fetch,bind,Except.bind,pure,Except.pure,l,h,test]
+      <;> rfl
+    · refine ⟨_,?_,trivial,target body⟩
+      simp [execute,delim,fetch,bind,Except.bind,pure,Except.pure,l,h,test]
+      <;> rfl
+
+theorem Progress.close (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : bodyEffect p c s.f t .end = some u) :
+    Progress p limits m root result c s .end := by
+  by_cases empty : t.labels = []
+  · have labels : s.labels = [] := List.length_eq_zero_iff.mp (by rw [← a.depth,empty]; rfl)
+    simp [bodyEffect,guard,Option.bind_eq_some_iff,empty,a.live] at ok
+    have calls := n.calls
+    simp [a.size,ok.1.1] at calls
+    obtain ⟨z,done,post⟩ := finish_safe (a.args.types.trans ok.1.2) a.memory calls
+    exact .inr ⟨z,by simp [execute,labels,done],fun _ => done,post⟩
+  · simp [bodyEffect,guard,Option.bind_eq_some_iff,empty] at ok
+    obtain ⟨stack,rfl⟩ := ok
+    have no := List.map_eq_nil_iff.mp (a.args.types.trans stack)
+    have ne : s.labels ≠ [] := by
+      intro h
+      exact empty (List.length_eq_zero_iff.mp (by rw [a.depth,h]; rfl))
+    have links : Links p c s.f t.phase s.labels.tail := by
+      have ls := a.links
+      cases h : s.labels with
+      | nil => contradiction
+      | cons l ls' => rw [h,Links] at ls; exact ls.2
+    have dest : Destination p c s.f t.phase s.labels.tail.length s.todo :=
+      ⟨n.sub,_,n.code,rfl,by simp [a.depth],stack,rfl,a.closed,rfl,a.stay⟩
+    obtain ⟨v,active,code,sub⟩ := a.goto dest links
+    exact .inr ⟨_,by simp [execute,ne,no,pure,Except.pure],fun h => absurd h ne,.running ⟨active,code,sub⟩ n.calls⟩
+
+theorem Progress.branchIf {d} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : bodyEffect p c s.f t (.brIf d) = some u) :
+    Progress p limits m root result c s (.brIf d) := by
+  simp [bodyEffect,guard,Option.bind_eq_some_iff] at ok
+  obtain ⟨depth,stack,rfl⟩ := ok
+  obtain ⟨x,vs,h,_,tail⟩ := List.map_eq_cons_iff.mp (a.args.types.trans stack)
+  simp at tail
+  subst vs
+  by_cases zero : x.bits = 0
+  · have dest : Destination p c s.f t.phase s.labels.length s.todo :=
+      ⟨n.sub,_,n.code,rfl,a.depth,rfl,rfl,a.closed,a.live,a.stay⟩
+    obtain ⟨v,active,code,sub⟩ := a.goto dest a.links
+    exact .inr ⟨_,by simp [execute,h,zero,fetch,bind,Except.bind,pure,Except.pure],trivial,
+      .running ⟨active,code,sub⟩ n.calls⟩
+  · obtain ⟨z,eq,post⟩ := n.jump a depth
+    exact .inr ⟨z,by simpa [execute,h,zero,fetch,bind,Except.bind] using eq,trivial,post⟩
+
+theorem Progress.localSet {k : Nat} (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (kind : i = .set k ∨ i = .tee k) (ok : bodyEffect p c s.f t i = some u) :
+    Progress p limits m root result c s i := by
+  have valid : k < s.f.fp ∧ ¬ Protected c k ∧ ∃ ty, (s.f.sig.args ++ s.f.locals)[k]? = some ty ∧
+      t.effect [ty] (if i = .set k then [] else [ty]) = some u := by
+    rcases kind with rfl | rfl <;> simpa [bodyEffect,guard,Option.bind_eq_some_iff,Protected,and_assoc] using ok
+  obtain ⟨lt,free,ty,slot,effect⟩ := valid
+  have h := (a.effect effect).1
+  match st : s.stack with
+  | [] => simp [st] at h
+  | v :: vs =>
+    simp [st] at h
+    subst ty
+    have next := a.set lt free slot
+    right
+    rcases kind with rfl | rfl
+    · have done := (next.effect effect).2.2 [] (by simp)
+      refine ⟨_,?_,trivial,.running ⟨done,n.code,n.sub⟩ n.calls⟩
+      simp [execute,st,fetch,bind,Except.bind,pure,Except.pure]
+    · have done := (next.effect effect).2.2 [v] (by simp)
+      refine ⟨_,?_,trivial,.running ⟨done,n.code,n.sub⟩ n.calls⟩
+      simp [execute,st,fetch,bind,Except.bind,pure,Except.pure]
+
+theorem unary_type (op : Unary) (x : Nat) : (unary op x).ty = op.types.2 := by
+  cases op <;> try rfl
+  case convert dst src sign => cases dst <;> rfl
+  case fp w op => cases w <;> cases op <;> rfl
+  case sat dst src sign => simp only [unary,Unary.types,saturate]; split <;> split <;> rfl
+  case reinterpret w b => cases b <;> rfl
+
+theorem float_type (op : FBin) (x y : Nat) :
+    (floatBin op (fpValue x) (fpValue y)).ty = op.result .w32 ∧
+    (doubleBin op (doubleValue x) (doubleValue y)).ty = op.result .w64 := by
+  cases op <;> constructor <;> try rfl
+  all_goals simp only [floatBin,doubleBin]
+  all_goals repeat' first | rfl | split
+
+set_option maxHeartbeats 900000 in
+theorem progress (layout : SafeWasmModule p m) (a : Active p limits c t s) (n : Next p limits root result c s u)
+    (ok : transfer p c s.f t i = some u) (mem : i ∈ s.f.code) :
+    Progress p limits m root result c s i := by
+  have body := (transfer_body ok).1
+  cases i with
+  | unreachable => exact .inl rfl
+  | block => exact Progress.openLabel a n (.inl rfl) body
+  | loop => exact Progress.openLabel a n (.inr (.inl rfl)) body
+  | ifThen => exact Progress.openLabel a n (.inr (.inr rfl)) body
+  | «end» => exact Progress.close a n body
+  | otherwise =>
+    simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+    have depth : 0 < t.labels.length := by
+      cases h : t.labels <;> simp [h] at body ⊢
+    have empty := List.map_eq_nil_iff.mp (a.args.types.trans body.1.1)
+    obtain ⟨z,eq,post⟩ := n.jump a depth
+    rw [← empty] at eq
+    exact .inr ⟨z,eq,trivial,post⟩
+  | br d =>
+    simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+    have empty := List.map_eq_nil_iff.mp (a.args.types.trans body.2.1)
+    obtain ⟨z,eq,post⟩ := n.jump a body.1
+    rw [← empty] at eq
+    exact .inr ⟨z,eq,trivial,post⟩
+  | brIf d => exact Progress.branchIf a n body
+  | ret =>
+    simp [bodyEffect,guard,Option.bind_eq_some_iff,a.stay] at body
+    have calls := n.calls
+    simp [a.size,body.1.2] at calls
+    obtain ⟨z,eq,post⟩ := finish_safe (a.args.types.trans body.1.1) a.memory calls
+    exact .inr ⟨z,eq,eq,post⟩
+  | call k => exact Progress.call layout a n ok
+  | set k => exact Progress.localSet a n (.inl rfl) body
+  | tee k => exact Progress.localSet a n (.inr rfl) body
+  | get k =>
+    simp [bodyEffect,guard,Option.bind_eq_some_iff,-List.any_eq_true] at body
+    obtain ⟨_,ty,slot,rfl⟩ := body
+    rw [← a.locals,List.getElem?_map] at slot
+    cases h : s.locals[k]? <;> simp [h] at slot
+    next v =>
+      subst ty
+      exact .inr ⟨_,by simp [execute,h,fetch,bind,Except.bind,pure,Except.pure],trivial,n.stack (a.get h)⟩
+  | drop =>
+    simp [bodyEffect,Option.bind_eq_some_iff] at body
+    obtain ⟨ty,_,eff⟩ := body
+    exact Progress.produce a n eff [] rfl (by simp [execute,pure,Except.pure]) trivial
+  | select =>
+    simp [bodyEffect,Option.bind_eq_some_iff] at body
+    obtain ⟨ty,_,eff⟩ := body
+    have ht := (a.effect eff).1
+    match h : s.stack with
+    | [] | [_] | [_,_] => simp [h] at ht
+    | x :: y :: z :: rest =>
+      simp [h] at ht
+      by_cases zero : x.bits = 0
+      · exact Progress.produce a n eff [y] (by simp [ht]) (by simp [execute,h,zero,fetch,bind,Except.bind,pure,Except.pure]) trivial
+      · exact Progress.produce a n eff [z] (by simp [ht]) (by simp [execute,h,zero,fetch,bind,Except.bind,pure,Except.pure]) trivial
+  | globalSet => contradiction
+  | globalGet => exact Progress.produce a n (pop := []) (push := [.i32]) body [word .w32 s.mem.sp] rfl rfl trivial
+  | iconst w k => exact Progress.produce a n (pop := []) (push := [w.ty]) body [word w k] rfl rfl trivial
+  | fconst v => exact Progress.produce a n (pop := []) (push := [.f32]) body [⟨.f32,v.toNat⟩] rfl rfl trivial
+  | dconst v => exact Progress.produce a n (pop := []) (push := [.f64]) body [⟨.f64,v.toNat⟩] rfl rfl trivial
+  | unary op =>
+    change t.effect [op.types.1] [op.types.2] = _ at body
+    have ht := (a.effect body).2.1
+    match h : s.stack with
+    | [] => simp [h] at ht
+    | x :: rest =>
+      exact Progress.produce a n body [unary op x.bits] (by simp [unary_type])
+        (by simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]) trivial
+  | bin w op =>
+    refine Progress.binary a n (l := w.ty) (r := w.ty) (ty := w.ty) body (alu w op) (fun _ _ => rfl) ?_ (fun _ => trivial)
+    intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
+  | cmp w op =>
+    refine Progress.binary a n (l := w.ty) (r := w.ty) (ty := .i32) body (comparison w op) (fun _ _ => rfl) ?_ (fun _ => trivial)
+    intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
+  | float w op =>
+    cases w
+    · refine Progress.binary a n (l := .f32) (r := .f32) (ty := op.result .w32) body
+        (fun x y => floatBin op (fpValue x) (fpValue y)) (fun x y => (float_type op x y).1) ?_ (fun _ => trivial)
+      intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
+    · refine Progress.binary a n (l := .f64) (r := .f64) (ty := op.result .w64) body
+        (fun x y => doubleBin op (doubleValue x) (doubleValue y)) (fun x y => (float_type op x y).2) ?_ (fun _ => trivial)
+      intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
+  | vector op =>
+    refine Progress.binary a n (l := .v128) (r := .v128) (ty := .v128) body (vector op) (fun _ _ => rfl) ?_ (fun _ => trivial)
+    intro x y rest h; simp [execute,h,fetch,bind,Except.bind,pure,Except.pure]
+  | views k =>
+    simp [bodyEffect,guard,Option.bind_eq_some_iff] at body
+    have ht := (a.effect body.2).2.1
+    match h : s.stack with
+    | [] | [_] | [_,_] | [_,_,_] => simp [h] at ht
+    | x :: y :: b :: d :: rest =>
+      by_cases test : validViews (s.localBits k) d.bits b.bits y.bits x.bits = true
+      · exact Progress.produce a n body.2 [] rfl (by simp [execute,h,test,fetch,bind,Except.bind,pure,Except.pure]) trivial
+      · left; simp [execute,h,test,fetch,bind,Except.bind]; rfl
+  | quot w op g => exact Progress.quot a n body mem
+  | divConst w op k => exact Progress.divConst a n body mem
+  | mem op off cap => exact Progress.mem a n ok mem
+  | enter size floor => exact Progress.enter layout a n body
+  | zeroFrame size => exact Progress.zero a n ok
+  | leave size => exact Progress.leave a n body
+
+/-! ## Whole executions -/
+
+theorem Calls.bound {calls sp ty} (h : Calls p limits root result calls sp ty) : sp ≤ root := by
+  induction h with
+  | base => exact Nat.le_refl _
+  | push _ _ ih => omega
+
+/-- A byte access must be within an original external grant with sufficient
+    permission, or inside the private stack arena below the export's SP. -/
+def InBounds (p : Policy) (limits : List (Span × Bool)) (root addr n : Nat) (write : Bool) : Prop :=
+  addr+n ≤ p.pages*65536 ∧
+    ((p.floor ≤ addr ∧ addr+n ≤ root) ∨
+      ∃ r w, (r,w) ∈ limits ∧ (write → w) ∧ r.permits addr n)
+
+theorem Authorized.in_bounds {addr n wr} (authorized : Authorized p c s addr n wr)
+    (scope : Scope p limits c s) (top : s.mem.sp + c.frame ≤ root) :
+    InBounds p limits root addr n wr := by
+  obtain ⟨wf,allocated,g,hg,write,inside⟩ := authorized
+  refine ⟨by rwa [← wf.size],?_⟩
+  by_cases external : externalGrant g
+  · obtain ⟨w,mem,mode⟩ := scope.grants g hg external
+    exact .inr ⟨_,w,mem,fun h => mode (write h),inside⟩
+  · left
+    have pos := wf.stack _ hg
+    have := wf.sp
+    rcases g with ⟨r,v⟩
+    cases r <;> simp [externalGrant] at external
+    simp [Region.span,Span.permits] at inside pos
+    have lo := of_decide_eq_true inside.1
+    have hi := of_decide_eq_true inside.2
+    omega
+
+def AccessWithin (p : Policy) (limits : List (Span × Bool)) (root : Nat) (s : WasmMachine) :
+    WasmInsn → Prop
+  | .mem op off _ =>
+    InBounds p limits root ((s.stack[if op.write then 1 else 0]?.map Value.bits).getD 0 + off)
+      op.bytes op.write
+  | .zeroFrame size => InBounds p limits root (s.localBits s.f.fp) size true
+  | _ => True
+
+theorem Active.within {z : WasmMachine} (a : Active p limits c t s)
+    (ok : transfer p c s.f t i = some u)
+    (top : s.mem.sp+s.frameSize ≤ root) (effects : Effects p m c s i z) :
+    AccessWithin p limits root s i := by
+  have ready := transfer_ready ok
+  rw [a.size] at top
+  cases i <;> try trivial
+  case mem op off cap =>
+    simp [frameReady] at ready
+    apply Authorized.in_bounds effects a.scope
+    split at top
+    · exact top
+    · rename_i no
+      have := a.fresh (by simpa using no)
+      omega
+  case zeroFrame size =>
+    simp [frameReady] at ready
+    apply Authorized.in_bounds effects a.scope
+    rwa [ite_eq_left ready.1.1.1] at top
+
+/-- Safety is a property of the actual machine trace. In particular, an
+    access needs both a local justification and an export-level bound. -/
+def StepEffects (p : Policy) (m : WasmModule) (limits : List (Span × Bool)) (root : Nat)
+    (s z : WasmMachine) : Prop :=
+  ∃ i, s.todo.head? = some i ∧ AccessWithin p limits root s i ∧
+    let b := {s with todo := s.todo.tail}
+    (i = .ret ∧ finish b = .ok z) ∨
+      ∃ c, SafeFunc p c s.f ∧ Scope p limits c s ∧ Effects p m c b i z
+
+theorem SafeState.step_safe (layout : SafeWasmModule p m)
+    (state : SafeState p limits root result s) (live : s.done = false) :
+    step m s = .error .explicit ∨
+      ∃ z, step m s = .ok z ∧ StepEffects p m limits root s z ∧ SafeState p limits root result z := by
+  cases state with
+  | finished done => simp [live] at done
+  | returning _ head ty data calls =>
+    obtain ⟨z,eq,post⟩ := finish_safe (s := {s with todo := s.todo.tail}) ty data calls
+    exact .inr ⟨z,by simp only [step,live,head,fetch,bind,Except.bind]; exact eq,
+      ⟨.ret,head,trivial,.inl ⟨rfl,eq⟩⟩,post⟩
+  | @running c t _ a calls =>
+    have code := a.code
+    have sub := a.sub
+    generalize h : s.todo = ys at code sub
+    cases code with
+    | done closed => simp [a.closed] at closed
+    | @cons _ u i xs ok tail =>
+      have n : Next p limits root result c {s with todo := s.todo.tail} u :=
+        ⟨by simp only [h,List.tail_cons]; exact tail,
+          by simp only [h,List.tail_cons]; exact fun _ mem => sub (List.mem_cons_of_mem _ mem),calls⟩
+      have head : s.todo.head? = some i := by simp [h]
+      have eq : step m s = execute m {s with todo := s.todo.tail} i := by
+        simp [step,live,head,fetch,bind,Except.bind]
+      rw [eq]
+      rcases progress layout a.toActive.tail n ok (sub List.mem_cons_self) with trap | ⟨z,next,eff,post⟩
+      · exact .inl trap
+      · exact .inr ⟨z,next,⟨i,head,a.toActive.tail.within ok calls.bound eff,.inr ⟨c,a.safe,a.scope,eff⟩⟩,post⟩
+
+/-- Every finite prefix is safe. Exhaustion retains the invariant, so even
+    a diverging loop or recursive function cannot hide a bad step. -/
+inductive WasmSafeExec (p : Policy) (m : WasmModule) (limits : List (Span × Bool))
+    (root : Nat) (result : List WasmValType) : Nat → WasmMachine → Prop where
+  | fuel {s : WasmMachine} : SafeState p limits root result s → WasmSafeExec p m limits root result 0 s
+  | done {s : WasmMachine} {n : Nat} : s.done = true → s.calls = [] → MemoryOK p root s.mem →
+      s.stack.map Value.ty = result → WasmSafeExec p m limits root result (n+1) s
+  | trap {s : WasmMachine} {n : Nat} : s.done = false → step m s = .error .explicit →
+      WasmSafeExec p m limits root result (n+1) s
+  | more {s z : WasmMachine} {n : Nat} : s.done = false → step m s = .ok z →
+      StepEffects p m limits root s z → WasmSafeExec p m limits root result n z →
+      WasmSafeExec p m limits root result (n+1) s
+
+theorem SafeState.completed (state : SafeState p limits root result s) (done : s.done = true) :
+    s.calls = [] ∧ MemoryOK p root s.mem ∧ s.stack.map Value.ty = result := by
+  cases state with
+  | running a => exact absurd done (by simp [a.running])
+  | returning live => simp [done] at live
+  | finished _ calls mem ty => exact ⟨calls,mem,ty⟩
+
+theorem SafeState.execute_safe (layout : SafeWasmModule p m) (state : SafeState p limits root result s)
+    (n : Nat) : WasmSafeExec p m limits root result n s := by
+  induction n generalizing s with
+  | zero => exact .fuel state
+  | succ n ih =>
+    cases h : s.done with
+    | true =>
+      obtain ⟨calls,mem,ty⟩ := state.completed h
+      exact .done h calls mem ty
+    | false =>
+      rcases state.step_safe layout h with trap | ⟨z,eq,eff,post⟩
+      · exact .trap h trap
+      · exact .more h eq eff (ih post)
+
+def SafeResult (p : Policy) (root : Nat) (result : List WasmValType) : Exec (Option WasmMachine) → Prop
+  | .error e => e = .explicit
+  | .ok none => True
+  | .ok (some s) => s.done = true ∧ s.calls = [] ∧ MemoryOK p root s.mem ∧ s.stack.map Value.ty = result
+
+theorem WasmSafeExec.run_safe {n} (safe : WasmSafeExec p m limits root result n s) :
+    SafeResult p root result (run m s n) := by
+  induction safe with
+  | fuel state =>
+    rw [run]
+    split
+    · rename_i done; exact ⟨done,state.completed done⟩
+    · trivial
+  | done h calls mem ty =>
+    simp [run,h,pure,Except.pure,SafeResult,calls,mem,ty]
+  | trap h trap => simp [run,h,trap,bind,Except.bind,SafeResult]
+  | more h eq _ _ ih => simpa [run,h,eq,bind,Except.bind] using ih
+
+/-- The host supplies real handles and a valid stack arena. Scratch storage
+    is not an entry premise: allocation and initialization are machine steps. -/
+structure WasmPolicyEntry (p : Policy) (name : String) (args : List Value) (mem : Memory)
+    (c : Contract) : Prop where
+  exported : ∃ k, p.exports.lookup name = some k ∧ p.funcs[k]? = some c
+  types : args.map Value.ty = c.sig.args
+  layout : ∀ f : Func, f.sig = c.sig → MemWF p c.external (entryState f args mem [])
+
+theorem SafeWasmModule.start_safe {name args mem} (layout : SafeWasmModule p m)
+    (entry : WasmPolicyEntry p name args mem c) :
+    ∃ s, start m mem name args = .ok s ∧ MemWF p c.external s ∧
+      SafeState p (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList s := by
+  obtain ⟨k,exported,target⟩ := entry.exported
+  have member : (name,k) ∈ p.exports := by
+    obtain ⟨l,r,e,_⟩ := List.lookup_eq_some_iff.mp exported
+    simp [e]
+  obtain ⟨a,f,idx,found,safe⟩ := layout.exports _ member
+  change p.funcs[k]? = some a at idx
+  change m.funcs[k]? = some f at found
+  rw [target] at idx
+  cases idx
+  have types := entry.types.trans (congrArg Signature.args safe.abi.symm)
+  let s := entryState f args mem []
+  have scope : Scope p (c.grants.filterMap (authority s)) c s := by
+    obtain ⟨h,eq⟩ := List.getElem?_eq_some_iff.mp target
+    refine ⟨eq ▸ List.getElem_mem h,?_⟩
+    intro g hg ext
+    exact ⟨g.writable,List.mem_filterMap.mpr ⟨g,hg,by simp [authority,ext]⟩,id⟩
+  refine ⟨s,?_,entry.layout f safe.abi,.running ⟨safe.entry types (entry.layout f safe.abi) scope,safe.typed,fun _ h => h⟩ ?_⟩
+  · simp [start,layout.abi,exported,found,fetch,types,pure,Except.pure,bind,Except.bind,s,entryState]
+  · change Calls _ _ _ _ [] mem.sp f.sig.result.toList
+    rw [safe.abi]; exact .base
 
 end MallowCert.Wasm

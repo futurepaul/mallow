@@ -198,7 +198,7 @@ theorem madd_sound {v w u : Value} {x y z : X}
 
 def subVal (a b : Value) : Value :=
   match a,b with
-  | .ref hi,.ref lo => if hi%8 ≠ 5 ∧ lo%8 ≠ 5 ∧ lo < diffBase then .ref (diffId hi lo) else .top
+  | .ref hi,.ref lo => if hi%8 < 5 ∧ lo%8 < 5 ∧ lo < diffBase then .ref (diffId hi lo) else .top
   | .lit x,.lit y => .lit (x-y)
   | .ref i,.lit k => .plus i (-k)
   | .plus i k,.lit l => .plus i (k-l)
@@ -382,7 +382,7 @@ def learn (a : Abs) (d : DiffEdge) : Abs :=
   let hi := d.rhs/8/diffBase
   let lo := d.rhs/8%diffBase
   match cval d.lhs with
-  | some c => if d.rhs%8 = 5 ∧ d.rhs = diffId hi lo ∧ hi%8 ≠ 5 ∧ lo%8 ≠ 5 ∧ lo < diffBase ∧ prove a.edges lo hi 0 = true then
+  | some c => if d.rhs%8 = 5 ∧ d.rhs = diffId hi lo ∧ hi%8 < 5 ∧ lo%8 < 5 ∧ lo < diffBase ∧ prove a.edges lo hi 0 = true then
       {a with edges := ⟨lo,hi,c+d.offset⟩ :: a.edges} else a
   | none => a
 
@@ -408,6 +408,62 @@ theorem learn_sound (h : Holds im e ν a s) {d : DiffEdge} (hd : d.holds (env e 
       omega
     · exact mid
   · exact mid
+
+/-- A register-register W add is addition modulo 2^32 even when the
+    source registers have nonzero high halves. -/
+theorem alu_addW (x y : X) : aluResult .w32 x y .add = clip .w32 (x+y) := by
+  have low (v : X) : (clip .w32 v).toNat = v.toNat % 2^32 := by
+    change (v &&& 0xffffffff#64).toNat = _
+    rw [BitVec.toNat_and]
+    exact Nat.and_two_pow_sub_one_eq_mod _ 32
+  apply BitVec.eq_of_toNat_eq
+  simp only [aluResult,low,BitVec.toNat_add]
+  omega
+
+/-- A successful range check also gives the *untruncated* sum. -/
+theorem sumId_exact (h : Holds im e ν a s) {i j : Nat}
+    (hi : i%8 < 5) (hj : j%8 < 5) (hb : j < diffBase)
+    (small : upper a.edges i + upper a.edges j < 2^32) :
+    (env e ν (sumId i j)).toNat = (env e ν i).toNat + (env e ν j).toNat := by
+  have := upper_sound h.edges i
+  have := upper_sound h.edges j
+  rw [env_sum hi hj hb,clip_small (.inr (by rw [BitVec.toNat_add]; omega)),
+    BitVec.toNat_add,Nat.mod_eq_of_lt (by omega)]
+
+/-- Keep the same symbol across a guard and a recomputed index. Only
+    non-wrapping sums inherit the bound from the two unsigned operands. -/
+def putAddW (a : Abs) (d : R) (x y : Value) : Option Abs :=
+  match x,y with
+  | .ref i,.ref j =>
+    if i%8 < 5 ∧ j%8 < 5 ∧ j < diffBase then
+      let hi := upper a.edges i + upper a.edges j
+      let b := if hi < 2^32 then learn a ⟨sumId i j,constId hi,0⟩ else a
+      put b d (.ref (sumId i j))
+    else put a d (.bits .u32Any .u32Any)
+  | _,_ => put a d (.bits .u32Any .u32Any)
+
+theorem putAddW_sound (h : Holds im e ν a s) {x y : X} {v z : Value} {d b}
+    (hx : v.den im (env e ν) x) (hy : z.den im (env e ν) y) (ok : putAddW a d v z = some b) :
+    Holds im e ν b (s.put d (clip .w32 (x+y))) := by
+  unfold putAddW at ok
+  split at ok
+  · rename_i i j
+    split at ok
+    · rename_i good
+      obtain ⟨hi,hj,hb⟩ := good
+      rw [Value.den] at hx hy
+      rw [hx,hy,← env_sum hi hj hb]
+      dsimp only at ok
+      split at ok
+      · rename_i small
+        refine (learn_sound h ?_).putX (v := .ref (sumId i j)) rfl ok
+        rw [DiffEdge.holds]
+        dsimp only
+        rw [sumId_exact h hi hj hb small,env_const,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega)]
+        simpa using Nat.add_le_add (upper_sound h.edges i) (upper_sound h.edges j)
+      · exact h.putX (v := .ref (sumId i j)) rfl ok
+    · exact h.putX (word_sound _ _) ok
+  · exact h.putX (word_sound _ _) ok
 
 /-- An addition that cannot wrap: from its bound, or below a slice length. -/
 def noWrap (p : Arm64Policy) (es : List DiffEdge) (i : Nat) (k : X) : Bool :=

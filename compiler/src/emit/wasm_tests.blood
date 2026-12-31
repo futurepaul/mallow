@@ -1,0 +1,65 @@
+namespace mallow.emit
+
+test "wasm32 linked frames and guarded division certify across multiple calls" {
+    provide { mallow.verify.MwCert } {
+        let root = mallow.ir.compile_to_ir("""
+            target wasm32;
+            extern proc read_ratio(xs: slice<u32>, i: u32, d: u32) -> u32;
+            export proc combine(xs: slice<u32>, d: u32) -> u32 {
+                slot tmp: [u32; 2];
+                tmp[0] = read_ratio(xs, 0, d);
+                return tmp[0] + read_ratio(xs, 1, d);
+            }
+            """, .Some(.Wasm32))
+        let leaf = mallow.ir.compile_to_ir("""
+            target wasm32;
+            proc ratio(x: u32, d: u32) -> u32 {
+                if d > 0 { return x / d; }
+                return 0;
+            }
+            export proc read_ratio(xs: slice<u32>, i: u32, d: u32) -> u32 {
+                slot local: [u32; 2];
+                if i < xs.len { local[0] = xs[i]; return ratio(local[0], d); }
+                return 0;
+            }
+            """, .Some(.Wasm32))
+        assert root.diags.is_empty() && leaf.diags.is_empty()
+        let .Ok(a) = emit_wasm_linked([root.ir, leaf.ir]) else { assert false; return }
+        assert decode_wasm_summary(a.wasm).func_count == 3
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm[0..a.wasm.len()-1]) is .Rejected
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert[0..a.cert.len()-1], a.wasm) is .ParseError
+    }
+}
+
+// Replace two local.get instructions and i32.add by the same-sized
+// i32.const -1, i32.load align=4 offset=0. Both streams still decode.
+priv fn wasm_repin_oob(mut bytes: Vec<u8>) {
+    for i in 0..bytes.len() - 4 {
+        if bytes[i] == 0x20 && bytes[i+2] == 0x20 && bytes[i+4] == 0x6a {
+            bytes[i] = 0x41
+            bytes[i+1] = 0x7f
+            bytes[i+2] = 0x28
+            bytes[i+3] = 2
+            bytes[i+4] = 0
+            return
+        }
+    }
+    assert false
+}
+
+test "wasm32 rejects an out-of-bounds load even with a matching certificate" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target wasm32; export proc sum(x: u32, y: u32) -> u32 { return x + y; }", .Some(.Wasm32))
+        assert c.diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(c.ir) else { assert false; return }
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        let bytes = a.wasm.clone()
+        let cert = a.cert.clone()
+        wasm_repin_oob(mut bytes)
+        wasm_repin_oob(mut cert)
+        let bad = mallow.verify.check_wasm_object_inproc(a.policy, cert, bytes)
+        assert bad is .Rejected
+        assert mallow.verify.mach_check_error(bad).contains("memory bounds or permission")
+    }
+}

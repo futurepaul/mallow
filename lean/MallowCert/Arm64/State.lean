@@ -160,11 +160,12 @@ theorem mem_regs (r : R) : r ∈ regs := by cases r <;> decide
 /-! Symbols. An atom is an entry register 0..30, zero 32, the entry SP 33, the
     caller stack word at byte offset a-64 for 64 ≤ a < 1024, or a ghost bound
     by the checker. An ID packs an atom and a kind: 0 full, 1 u32, 2 byte,
-    3 u16, 4 the constant a, 5 the difference of two IDs. -/
+    3 u16, 4 the constant a, 5 the difference of two IDs, 6 the zero-extended W sum of two IDs. -/
 def ghost0 : Nat := 1024
 def diffBase : Nat := 2^32
 def constId (n : Nat) : Nat := 8*n+4
 def diffId (hi lo : Nat) : Nat := 8*(hi*diffBase+lo)+5
+def sumId (i j : Nat) : Nat := 8*(i*diffBase+j)+6
 
 /-- Caller stack arguments are read as little endian words. -/
 def word (bytes : Nat → UInt8) (p : Nat) : X := (loadBytes bytes p 8).truncate 64
@@ -181,7 +182,8 @@ def plain (e : State) (ν : Nat → X) (i : Nat) : X :=
   if i%8 = 4 then BitVec.ofNat 64 (i/8) else atom e ν (i/8) &&& kindMask (i%8)
 
 def env (e : State) (ν : Nat → X) (i : Nat) : X :=
-  if i%8 = 5 then plain e ν (i/8/diffBase) - plain e ν (i/8%diffBase) else plain e ν i
+  if i%8 = 5 then plain e ν (i/8/diffBase) - plain e ν (i/8%diffBase) else
+  if i%8 = 6 then clip .w32 (plain e ν (i/8/diffBase) + plain e ν (i/8%diffBase)) else plain e ν i
 
 theorem env_atom (e : State) (ν : Nat → X) (a : Nat) : env e ν (8*a) = atom e ν a := by
   have all (x : X) : x &&& 18446744073709551615#64 = x := BitVec.and_allOnes
@@ -191,7 +193,7 @@ theorem env_kind (e : State) (ν : Nat → X) {i k : Nat} (hi : i%8 = 0) (hk : k
     env e ν (i+k) = env e ν i &&& kindMask k := by
   have all (x : X) : x &&& kindMask 0 = x := BitVec.and_allOnes
   simp [env,plain,show (i+k)%8 = k by omega,show (i+k)/8 = i/8 by omega,hi,all,
-    show k ≠ 4 by omega,show k ≠ 5 by omega]
+    show k ≠ 4 by omega,show k ≠ 5 by omega,show k ≠ 6 by omega]
 
 theorem env_const (e : State) (ν : Nat → X) (n : Nat) :
     env e ν (constId n) = BitVec.ofNat 64 n := by
@@ -203,20 +205,29 @@ theorem env_zero (e : State) (ν : Nat → X) : env e ν 256 = 0#64 := by
 theorem env_sp (e : State) (ν : Nat → X) : env e ν 264 = e.sp := by
   rw [show 264 = 8*33 from rfl,env_atom]; rfl
 
-theorem env_diff {hi lo : Nat} (hh : hi%8 ≠ 5) (hl : lo%8 ≠ 5) (hb : lo < diffBase) (e : State) (ν : Nat → X) :
+theorem env_diff {hi lo : Nat} (hh : hi%8 < 5) (hl : lo%8 < 5) (hb : lo < diffBase) (e : State) (ν : Nat → X) :
     env e ν (diffId hi lo) = env e ν hi - env e ν lo := by
   unfold diffBase at hb
   have a : (8*(hi*2^32+lo)+5)%8 = 5 := by omega
   have b : (8*(hi*2^32+lo)+5)/8/2^32 = hi := by omega
   have c : (8*(hi*2^32+lo)+5)/8%2^32 = lo := by omega
   unfold diffId diffBase env
-  simp only [diffBase,a,b,c,hh,hl,ite_true,ite_false]
+  simp only [diffBase,a,b,c,show hi%8 ≠ 5 by omega,show lo%8 ≠ 5 by omega,
+    show hi%8 ≠ 6 by omega,show lo%8 ≠ 6 by omega,ite_true,ite_false]
+
+theorem env_sum {i j : Nat} (hi : i%8 < 5) (hj : j%8 < 5) (hb : j < diffBase) (e : State) (ν : Nat → X) :
+    env e ν (sumId i j) = clip .w32 (env e ν i + env e ν j) := by
+  unfold diffBase at hb
+  unfold sumId diffBase env
+  simp [diffBase, show (8*(i*2^32+j)+6)%8 = 6 by omega,
+    show (8*(i*2^32+j)+6)/8/2^32 = i by omega, show (8*(i*2^32+j)+6)/8%2^32 = j by omega,
+    show i%8 ≠ 5 by omega,show j%8 ≠ 5 by omega,show i%8 ≠ 6 by omega,show j%8 ≠ 6 by omega]
 
 /-- Rebind one ghost. IDs that do not mention it keep their value. -/
 def upd (ν : Nat → X) (g : Nat) (x : X) : Nat → X := fun a => if a = g then x else ν a
 
 def uses (g i : Nat) : Bool :=
-  if i%8 = 5 then i/8/diffBase/8 == g || i/8%diffBase/8 == g else i%8 != 4 && i/8 == g
+  if i%8 = 5 ∨ i%8 = 6 then i/8/diffBase/8 == g || i/8%diffBase/8 == g else i%8 != 4 && i/8 == g
 
 theorem atom_upd (e : State) (ν : Nat → X) {g a : Nat} (ne : a ≠ g) (x : X) :
     atom e (upd ν g x) a = atom e ν a := by
@@ -229,9 +240,10 @@ theorem env_upd (e : State) (ν : Nat → X) {g i : Nat} (h : uses g i = false) 
   split at h
   · rename_i hk
     simp only [Bool.or_eq_false_iff,beq_eq_false_iff_ne] at h
-    simp only [hk,ite_true,atom_upd e ν h.1,atom_upd e ν h.2]
+    rcases hk with hk | hk <;> simp [hk,atom_upd e ν h.1,atom_upd e ν h.2]
   · rename_i hk
-    simp only [hk,ite_false]
+    simp only [not_or] at hk
+    simp only [hk.1,hk.2,ite_false]
     split
     · rfl
     · rename_i hc
@@ -487,12 +499,12 @@ theorem prove_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
     · contradiction
 
 def kindCap (i : Nat) : Nat :=
-  if i%8 = 1 then 2^32-1 else if i%8 = 2 then 255 else if i%8 = 3 then 65535 else 2^64-1
+  if i%8 = 1 ∨ i%8 = 6 then 2^32-1 else if i%8 = 2 then 255 else if i%8 = 3 then 65535 else 2^64-1
 
 theorem kindCap_sound (e : State) (ν : Nat → X) (i : Nat) : (env e ν i).toNat ≤ kindCap i := by
   unfold kindCap
   split
-  · rename_i h; simp only [env,plain,h,kindMask]; simp; exact Nat.and_le_right
+  · rename_i h; rcases h with h | h <;> simp [env,plain,h,kindMask,clip] <;> exact Nat.and_le_right
   split
   · rename_i h; simp only [env,plain,h,kindMask]; simp; exact Nat.and_le_right
   split

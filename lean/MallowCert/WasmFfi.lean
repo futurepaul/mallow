@@ -76,6 +76,26 @@ theorem checkWasmObjectStatus_sound {policy cert wasm}
       · exact ⟨p, m, hp, hm, checkWasmObject_sound (by assumption)⟩
       · contradiction
 
+/-- The in-process ABI exposes the same whole-execution theorem on the
+    decoded source policy, certificate and independently parsed raw bytes. -/
+theorem wasm_status_sound {policy cert wasm} (ok : checkWasmObjectStatus policy cert wasm = 0) :
+    ∃ p m, decodeWasmPolicy policy = some p ∧ decodeWasmCert p cert = some m ∧
+      wasm = encode m ∧ parse p wasm = some m ∧
+      ∀ name args mem c, WasmPolicyEntry p name args mem c →
+        ∃ s, start m mem name args = .ok s ∧ MemWF p c.external s ∧ ∀ n,
+          WasmSafeExec p m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+          SafeResult p mem.sp c.sig.result.toList (run m s n) := by
+  unfold checkWasmObjectStatus at ok
+  split at ok
+  · contradiction
+  next p hp =>
+    split at ok
+    · contradiction
+    next m hm =>
+      split at ok
+      · exact ⟨p,m,hp,hm,wasm_checkObject_sound (by assumption)⟩
+      · contradiction
+
 theorem reject_changed_object {policy cert wasm other}
     (ok : checkWasmObjectStatus policy cert wasm = 0) (diff : other ≠ wasm) :
     checkWasmObjectStatus policy cert other = 1 := by

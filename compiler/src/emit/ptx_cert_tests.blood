@@ -1595,3 +1595,44 @@ test "PTX live little-endian loads read unaligned words byte by byte within the 
         std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} matched unaligned u16, u32 and u64 loads, and canaries")
     }
 }
+
+test "PTX source-level load_u16_le and load_u32_le on buffer<u8> verify, certify and run live" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let src = """
+            target ptx;
+            export gpu proc read_le(s: buffer<u8>, out: mut buffer<u32>) workgroup(64) {
+                lease g: u32 = global_id.x;
+                lease i: u32 = g * 3 + 1;
+                if u64(g) < out.len && u64(i) + 4 <= s.len {
+                    lease lo: u16 = load_u16_le(s, i);
+                    lease full: u32 = load_u32_le(s, i);
+                    out[g] = full ^ u32(lo);
+                }
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+        assert c.diags.is_empty()
+        let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert v.diags.is_empty() && v.elided_checks == v.total_checks
+        let .Ok(a) = emit_ptx_artifact(c.ir) else { assert false; return }
+        assert mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx) is .Ok
+        let words: Vec<u32> = []
+        for k in 0..80 { words.push(scramble(k + 17)) }
+        let got = live_text("read_le", a.ptx, 1, [words.clone(), Vec.filled(64, 0u32)], [257, 64], [])
+        for g in 0..64 {
+            let at = g * 3 + 1
+            if at + 4 <= 257 {
+                let b0 = narrow_at(words, at, 1)
+                let b1 = narrow_at(words, at + 1, 1)
+                let b2 = narrow_at(words, at + 2, 1)
+                let b3 = narrow_at(words, at + 3, 1)
+                let lo = b0 | (b1 << 8)
+                let full = lo | (b2 << 16) | (b3 << 24)
+                assert got[1][g] == (full ^ lo)
+            } else {
+                assert got[1][g] == 0
+            }
+        }
+    }
+}

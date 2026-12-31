@@ -20,17 +20,32 @@ priv fn show(src: str, found: Vec<mallow.diag.Diag>) {
     for d in found { dbg("${d.code}:${d.line}:${d.col} ${d.message}") }
 }
 
-priv fn own_diags(src: str) -> Vec<mallow.diag.Diag> {
+priv fn own_module(src: str) -> mallow.syntax.Module {
     let parsed = mallow.syntax.parse_source(src)
     if !parsed.diags.is_empty() { show(src, parsed.diags) }
     assert parsed.diags.is_empty()
-    check_ownership(parsed.module)
+    parsed.module
 }
 
-priv fn accepts(body: str) {
+priv fn own_diags(src: str) -> Vec<mallow.diag.Diag> {
+    check_ownership(own_module(src))
+}
+
+priv fn accepts(body: str) needs { MwCert } {
     let found = own_diags(own_source(body))
     if !found.is_empty() { show(body, found) }
     assert found.is_empty()
+    // Whatever this file accepts, Lean accepts as traces.
+    let _ = certified(own_source(body))
+}
+
+priv fn certified(src: str) -> OwnershipCertificate needs { MwCert } {
+    match certify_ownership_with_lean(own_module(src)) {
+        .Ok(cert) => { return cert }
+        .Err(reason) => { dbg("$src\n$reason") }
+    }
+    assert false
+    OwnershipCertificate { wire: [], protocols: 0, traces: 0 }
 }
 
 // `//!` marks the line that must be blamed.
@@ -78,9 +93,9 @@ priv const UI_PRESENT: str = """
     """
 
 test "own: browser FrameHandoff page_commit and ui_present are accepted" {
-    accepts("$PAGE_COMMIT$UI_PRESENT")
+    provide { MwCert } { accepts("$PAGE_COMMIT$UI_PRESENT") }
     // The UI may hand the frame back instead of freeing it.
-    accepts("""
+    provide { MwCert } { accepts("""
         proc ui_recycle(ch: mut channel_rx<own<FrameBuf>>, back: mut channel_tx<own<FrameBuf>>) {
           while chan_try_recv(ch) is .Some(frame) {
             present_pixels(frame.pixels);
@@ -88,7 +103,7 @@ test "own: browser FrameHandoff page_commit and ui_present are accepted" {
             frame_destroy(move frame);
           }
         }
-        """)
+        """) }
 }
 
 test "own: the engine.c crash is rejected on both threads" {
@@ -241,13 +256,13 @@ test "own: negative 6, protocol grants two roles write access in one state" {
     rejects("""
         protocol Torn { roles: Page, Ui; states: Both { Ui: ro, Page: rw }; } //!
         """, "E0375", "grants 'Page: rw' while 'Ui: ro'")
-    accepts("""
+    provide { MwCert } { accepts("""
         protocol Shared { roles: Page, Ui; states: Both { Ui: ro, Page: ro }; }
-        """)
+        """) }
 }
 
 test "own: freeze shares read-only and returning transfers ownership" {
-    accepts("""
+    provide { MwCert } { accepts("""
         proc publish(move frame: own<FrameBuf>, out: mut channel_tx<shared<FrameBuf>>) -> shared<FrameBuf> {
           frame.pixels[0] = 1;
           lease s = freeze(move frame);
@@ -270,11 +285,11 @@ test "own: freeze shares read-only and returning transfers ownership" {
         }
         proc direct() -> own<FrameBuf> { return pass(make(3)); }
         proc use_all() { lease f = direct(); destroy(move f); frame_destroy(frame_new(1, 1)); }
-        """)
+        """) }
 }
 
 test "own: pool slots are taken and put back" {
-    accepts("""
+    provide { MwCert } { accepts("""
         proc swap_in(p: mut pool<Option<own<FrameBuf>>>, i: u32, move next: own<FrameBuf>) {
           if pool_take(p, i) is .Some(old) { frame_destroy(move old); }
           pool_put(p, i, move next);
@@ -291,7 +306,7 @@ test "own: pool slots are taken and put back" {
           frame_destroy(move again);
           return true;
         }
-        """)
+        """) }
     // Nobody knows that the slot is empty, so the refused frame would be lost.
     rejects("""
         proc f(p: mut pool<Option<own<FrameBuf>>>, i: u32, move frame: own<FrameBuf>) {
@@ -331,7 +346,7 @@ test "own: pool slots are taken and put back" {
 }
 
 test "own: loops carry ownership around the back edge" {
-    accepts("""
+    provide { MwCert } { accepts("""
         proc retry(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, n: u32) -> bool {
           for i in 0..n {
             if chan_try_send(ch, move frame) { return true; }
@@ -346,7 +361,7 @@ test "own: loops carry ownership around the back edge" {
           for i in 0..n { frame_destroy(move frame); frame = frame_new(i, i); }
           return frame;
         }
-        """)
+        """) }
     rejects("""
         proc f(move frame: own<FrameBuf>, n: u32) {
           for i in 0..n {
@@ -379,7 +394,7 @@ test "own: loops carry ownership around the back edge" {
 }
 
 test "own: conditions follow short circuits and constant branches" {
-    accepts("""
+    provide { MwCert } { accepts("""
         proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, on: bool) -> bool {
           // False when nothing was sent, so the frame is still ours.
           if on && chan_try_send(ch, move frame) { return true; }
@@ -394,7 +409,7 @@ test "own: conditions follow short circuits and constant branches" {
           if chan_try_send(a, move frame) || chan_try_send(b, move frame) { return; }
           frame_destroy(move frame);
         }
-        """)
+        """) }
     rejects("""
         proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, on: bool) {
           if on || chan_try_send(ch, move frame) { return; } //!
@@ -435,13 +450,13 @@ test "own: views cannot outlive or escape their handle" {
           if !chan_try_send(ch, move frame) { frame_destroy(move frame); }
         }
         """, "E0376", "would hold a pointer it does not own")
-    accepts("""
+    provide { MwCert } { accepts("""
         proc trim(move frame: own<FrameBuf>, n: u64) -> own<FrameBuf> {
           frame.pixels = frame.pixels[0..n];
           frame.width = 4;
           return frame;
         }
-        """)
+        """) }
     rejects("""
         proc take(px: slice<u32>, move frame: own<FrameBuf>) { frame_destroy(move frame); }
         proc f(move frame: own<FrameBuf>) {
@@ -465,7 +480,7 @@ test "own: views cannot outlive or escape their handle" {
           return v;
         }
         """, "E0370", "use of 'px', a view of an earlier 'frame' that is gone")
-    accepts("""
+    provide { MwCert } { accepts("""
         proc f(move frame: own<FrameBuf>) -> u32 {
           lease px = frame.pixels;
           frame_destroy(move frame);
@@ -475,7 +490,7 @@ test "own: views cannot outlive or escape their handle" {
           frame_destroy(move frame);
           return v;
         }
-        """)
+        """) }
 }
 
 test "own: a callee that stores a lent view is found through any number of calls" {
@@ -498,7 +513,7 @@ test "own: a callee that stores a lent view is found through any number of calls
             """, "E0376", "keeps argument 2, a view of 'frame', after it returns")
     }
     // Reading through the view or handing it back is fine.
-    accepts("""
+    provide { MwCert } { accepts("""
         $helpers
         proc f(move frame: own<FrameBuf>, t: mut ptr<Total>) -> u32 {
           lease px = borrow(t, frame.pixels);
@@ -506,7 +521,7 @@ test "own: a callee that stores a lent view is found through any number of calls
           frame_destroy(move frame);
           return n;
         }
-        """)
+        """) }
 }
 
 test "own: handles never copy, drop or change type silently" {
@@ -565,14 +580,14 @@ test "own: declarations keep handles where the checker can follow them" {
         if !good { show(decl, found) }
         assert good
     }
-    accepts("""
+    provide { MwCert } { accepts("""
         layout Tick { frame: u32, at: u64 }
         extern proc chan_try_send(ch: mut channel_tx<own<FrameBuf>>, move f: own<FrameBuf>) -> bool;
         proc f(ch: mut channel_tx<Tick>, n: mut channel_tx<u32>, out: mut channel_tx<own<FrameBuf>>, move x: own<FrameBuf>) {
           chan_try_send(n, 4);
           if !chan_try_send(out, move x) { destroy(move x); }
         }
-        """)
+        """) }
 }
 
 test "own: unstructured code cannot hide a handle" {
@@ -625,17 +640,393 @@ test "own: modules without handles are untouched" {
     assert own_diags(src).is_empty()
 }
 
-test "own: built-in tables are the text Lean renders and audits" {
-    provide { std.sys.Host } {
-        let audit = std.sys.Fs.read_text("../lean/MallowCert/ProtocolAudit.lean")?
-        for text in [OWNERSHIP_PROTOCOL, SLOT_POOL_PROTOCOL] {
-            let .Ok(canonical) = mallow.syntax.format_source(text) else { assert false; return }
-            assert audit.contains("== \"$canonical\"")
+// ---------------------------------------------------------------------------
+// Certificates
+// ---------------------------------------------------------------------------
+
+test "own: the checker runs on the tables generated from Protocol.lean" {
+    let tables = builtin_protocol_tables()
+    let names: Vec<str> = []
+    for t in tables { names.push(t.name.clone()) }
+    assert names == ["IoFlight", "Ownership", "FrameHandoff", "SlotPool"]
+    assert tables[OWNERSHIP_PROTOCOL_ID] == ownership_table() && tables[SLOT_POOL_PROTOCOL_ID] == slot_pool_table()
+    let t = ownership_table()
+    assert t.access_of(OWNED, OWNER) == .ReadWrite && t.access_of(FROZEN, READER) == .Read && t.access_of(FROZEN, OWNER) == .None
+    assert t.access_of(9, 0) == .None && t.access_of(0, 9) == .None
+    assert t.next_state(OWNER, OWNED, "send") == .Some(IN_FLIGHT) && t.next_state(OWNER, IN_FLIGHT, "send").is_none()
+    assert t.next_state(READER, OWNED, "send").is_none()
+}
+
+// What happens to one region, in order.
+priv fn story(t: OwnTrace, rid: u64) -> str {
+    let words: Vec<str> = []
+    for e in t.events {
+        if e.rid != rid { continue }
+        words.push(if e.tag == PROTOCOL_WIRE_STEP { e.name.clone() } else if e.tag == PROTOCOL_WIRE_READ { "read" } else { "write" })
+    }
+    std.text.join(words, " ")
+}
+
+priv fn has_story(traces: Vec<OwnTrace>, label: str, want: str) -> bool {
+    for t in traces {
+        if t.label != label { continue }
+        for r in 0..t.regions.len() { if story(t, r) == want { return true } }
+    }
+    for t in traces { for r in 0..t.regions.len() { dbg("${t.label} $r: ${story(t, r)}") } }
+    false
+}
+
+priv const HAND_OFF: str = """
+    protocol Tabs {
+      roles: Page, Ui;
+      states: Drawing { Page: rw } | Queued | Shown { Ui: rw };
+      terminal: Queued;
+      transition commit: Page(Drawing -> Queued);
+      transition show: Ui(Queued -> Shown);
+      transition hide: Ui(Shown -> Queued);
+    }
+    proc page(ch: mut channel_tx<own<FrameBuf>>, w: u32) -> bool {
+      lease frame = frame_new(w, 4);
+      frame.pixels[0] = 0xFF101820;
+      if !chan_try_send(ch, move frame) { frame_destroy(move frame); return false; }
+      return true;
+    }
+    proc ui(ch: mut channel_rx<own<FrameBuf>>, keep: bool) -> u32 {
+      if chan_try_recv(ch) is .Some(frame) {
+        if !keep { present_pixels(frame.pixels); frame_destroy(move frame); return 0; }
+        lease seen = freeze(move frame);
+        return seen.pixels[0];
+      }
+      return 0;
+    }
+    """
+
+test "own: Lean certifies the browser hand-off from creation to freeze and destroy" {
+    provide { MwCert } {
+        let src = own_source(HAND_OFF)
+        let cert = certified(src)
+        assert cert.protocols == 5 && cert.traces > 0
+        let traces = walk_traces(own_module(src)).traces
+        assert has_story(traces, "page", "write destroy")
+        // One region from the page thread through the channel to the UI thread.
+        assert has_story(traces, "page -> ui", "write send recv freeze read")
+        assert has_story(traces, "page -> ui", "write send recv read destroy")
+    }
+}
+
+test "own: Lean certifies pool slots and submitted buffers" {
+    provide { MwCert } {
+        let pool = own_source("""
+            proc cycle(p: mut pool<Option<own<FrameBuf>>>, i: u32, move frame: own<FrameBuf>) -> bool {
+              if !pool_put(p, i, move frame) { frame_destroy(move frame); return false; }
+              lease again: own<FrameBuf> = pool_take(p, i);
+              again.width = 1;
+              frame_destroy(move again);
+              return true;
+            }
+            """)
+        let _ = certified(pool)
+        let traces = walk_traces(own_module(pool)).traces
+        assert has_story(traces, "cycle", "pool_put pool_take") && has_story(traces, "cycle", "recv write destroy")
+        let io = """
+            target x86_64;
+            layout Cell { n: u64 }
+            io proc f(p: mut ptr<Cell>, buf: mut slice<u8>, n: u32) -> u64 {
+              for i in 0..n {
+                io_submit(comp: p);
+                <IoSubmit buf={buf} fd={3} />
+                if buf.len == 0 { io_reclaim(comp: p); } else { <IoReclaim comp={p} /> }
+                p.n = 1;
+                <IoWait buf={buf} />
+              }
+              return p.n;
+            }
+            """
+        let _ = certified(io)
+        let expanded = mallow.syntax.expand_module(own_module(io), .X86_64)
+        assert expanded.diags.is_empty()
+        for m in [own_module(io), expanded.module] {
+            let found = walk_traces(m).traces
+            assert has_story(found, "f", "io_submit io_reclaim write read") && has_story(found, "f", "io_submit io_reclaim")
         }
     }
-    let t = builtin_protocol(OWNERSHIP_PROTOCOL)
-    assert t.roles[OWNER] == "Owner" && t.roles[READER] == "Shared"
-    assert t.states[OWNED] == "Owned" && t.states[IN_FLIGHT] == "InFlight" && t.states[FROZEN] == "Frozen"
-    let p = builtin_protocol(SLOT_POOL_PROTOCOL)
-    assert p.roles[HOLDER] == "Holder" && p.states[SLOT_EMPTY] == "Empty" && p.states[SLOT_OCCUPIED] == "Occupied"
+}
+
+priv fn lean_refuses(src: str, reason: str) needs { MwCert } {
+    match certify_ownership_with_lean(own_module(src)) {
+        .Ok(_) => { dbg("certified: $src"); assert false }
+        .Err(e) => {
+            if !e.contains(reason) { dbg("$src\n$e") }
+            assert e.contains(reason)
+        }
+    }
+}
+
+test "own: Lean refuses I/O that the ownership walk has no opinion on" {
+    provide { MwCert } {
+        let cases: Vec<(str, str)> = [
+            ("io_submit(p); p.n = 1; io_reclaim(p);", "write by 'Host' on region 0 (IoFlight) in state 'DeviceInFlight'"),
+            ("io_submit(p); peek(p); io_reclaim(p);", "read by 'Host' on region 0 (IoFlight) in state 'DeviceInFlight'"),
+            ("io_submit(p); io_submit(p); io_reclaim(p);", "transition 'io_submit' by 'Host' on region 0 (IoFlight) in state 'DeviceInFlight'"),
+            ("io_reclaim(p);", "transition 'io_reclaim' by 'Host' on region 0 (IoFlight) in state 'HostOwned'"),
+            ("io_submit(p); if n == 0 { return; } io_reclaim(p);", "leaves region 0 (IoFlight) in state 'DeviceInFlight' at scope exit"),
+            ("io_submit(p); if n == 0 { io_reclaim(p); }", "leaves region 0 (IoFlight) in state 'DeviceInFlight' at scope exit"),
+            ("io_submit(pick(p));", "has no name to follow it by")
+        ]
+        for (body, reason) in cases {
+            let src = """
+                target x86_64;
+                layout Cell { n: u64 }
+                extern proc peek(p: ptr<Cell>);
+                extern proc pick(p: ptr<Cell>) -> ptr<Cell>;
+                io proc f(p: mut ptr<Cell>, n: u64) { $body }
+                """
+            assert own_diags(src).is_empty()
+            lean_refuses(src, reason)
+        }
+    }
+}
+
+test "own: Lean refuses what this checker refuses, without its verdict" {
+    let cases: Vec<(str, str)> = [
+        ("frame_destroy(move frame); frame.width = 1;", "write by 'Owner' on region 0 (Ownership) in state 'Freed'"),
+        ("chan_try_send(ch, move frame); frame_destroy(move frame);", "transition 'destroy' by 'Owner' on region 0 (Ownership) in state 'InFlight'"),
+        ("lease s = freeze(move frame); s.width = 1;", "write by 'Shared' on region 0 (Ownership) in state 'Frozen'"),
+        ("lease px: mut slice<u32> = frame.pixels; lease s = freeze(move frame); px[0] = 1;", "write by 'Owner' on region 0 (Ownership) in state 'Frozen'"),
+        ("if on { frame_destroy(move frame); }", "leaves region 0 (Ownership) in state 'Owned' at scope exit"),
+        ("loop { frame_destroy(move frame); if on { return; } }", "transition 'destroy' by 'Owner' on region 0 (Ownership) in state 'Freed'"),
+        ("if on { lease extra = frame_new(1, 1); } destroy(move frame);", "leaves region 1 (Ownership) in state 'Owned' at scope exit"),
+        ("lease other = move frame;", "leaves region 0 (Ownership) in state 'Owned' at scope exit"),
+        ("if !on { return; } frame_destroy(move frame);", "leaves region 0 (Ownership) in state 'Owned' at scope exit")
+    ]
+    for (body, reason) in cases {
+        let m = own_module(own_source("proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, on: bool) { $body }"))
+        assert !check_ownership(m).is_empty() && ownership_certificate(m).is_err()
+        provide { MwCert } {
+            let status = certify_protocol_inproc(encode_protocol_wire(builtin_protocol_tables(), walk_traces(m).traces))
+            let message = mach_check_error(status)
+            if !(status is .Rejected) || !message.contains(reason) { dbg("$body\n$message") }
+            assert status is .Rejected && message.contains(reason)
+        }
+    }
+}
+
+test "own: only a complete trace is certified" {
+    provide { MwCert } {
+        // The frame lives as long as the thread, so no scope exit ever settles it.
+        lean_refuses(own_source("proc f(move frame: own<FrameBuf>) { loop { frame.width = 1; } }"), "at scope exit")
+        // A loop that ends each turn with nothing outstanding is fine, and so is one that returns.
+        for body in [
+            "proc f(ch: mut channel_rx<own<FrameBuf>>) { loop { if chan_try_recv(ch) is .Some(x) { x.width = 1; frame_destroy(move x); } } }",
+            "proc f(move frame: own<FrameBuf>) { loop { frame.width += 1; if frame.width == 9 { frame_destroy(move frame); return; } } }"
+        ] {
+            accepts(body)
+            assert !walk_traces(own_module(own_source(body))).traces.is_empty()
+        }
+        lean_refuses("target x86_64; protocol P { roles: A; states: S | T; transition go: B(S -> T); }", "names an undeclared role")
+        // A run of branches needs one path for each arm, not one for each combination.
+        let arms = "if on { frame.width = 1; } else { frame.height = 1; }\n"
+        let many = ""
+        for _ in 0..40 { many.push(arms) }
+        let long = own_source("proc f(move frame: own<FrameBuf>, on: bool) { $many frame_destroy(move frame); }")
+        let _ = certified(long)
+        assert walk_traces(own_module(long)).traces.len() <= 80
+    }
+}
+
+// Position of `part` in `wire`. It must occur exactly once.
+priv fn only_at(wire: Vec<u8>, part: Vec<u8>) -> u64 {
+    let found: Vec<u64> = []
+    for i in 0..(wire.len() - part.len() + 1) { if wire[i..(i + part.len())] == part.view_of() { found.push(i) } }
+    assert found.len() == 1
+    found[0]
+}
+
+// The same certificate with one run of bytes changed.
+priv fn forged(wire: Vec<u8>, from: Vec<u8>, to: Vec<u8>) -> Vec<u8> {
+    let at = only_at(wire, from)
+    let out = wire.slice(0, at)
+    out.append_copy(to)
+    for i in (at + from.len())..wire.len() { out.push(wire[i]) }
+    out
+}
+
+// Events of region 0.
+priv fn events_of(events: Vec<(u8, u64, str)>) -> Vec<OwnEvent> {
+    events.map({ e => OwnEvent {
+        tag: e.0, role: e.1, rid: 0, name: e.2.clone()
+        key: EventKey { site: 0, line: 0, col: 0, local: 0, tag: e.0, name: "", before: 0 }
+    } })
+}
+
+priv fn wire_events(events: Vec<(u8, u64, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for e in events_of(events) { push_event(mut out, e) }
+    out
+}
+
+priv fn wire_table(t: ProtocolTable) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_table(mut out, t)
+    out
+}
+
+priv fn wire_verdict(wire: Vec<u8>) -> (MachCheckStatus, str) needs { MwCert } {
+    let status = certify_protocol_inproc(wire)
+    (status, mach_check_error(status))
+}
+
+test "own: Lean rejects forged MWPR1 bytes on its own" {
+    provide { MwCert } {
+        let step = PROTOCOL_WIRE_STEP
+        let read = PROTOCOL_WIRE_READ
+        let write = PROTOCOL_WIRE_WRITE
+        // One procedure, one path: write, send, recv through a second name, freeze, read.
+        let wire = certified(own_source("""
+            proc f(move frame: own<FrameBuf>) -> u32 {
+              frame.width = 1;
+              lease next = move frame;
+              lease seen = freeze(move next);
+              return seen.width;
+            }
+            """)).wire
+        let life: Vec<(u8, u64, str)> = [(write, OWNER, ""), (step, OWNER, "send"), (step, OWNER, "recv"), (step, OWNER, "freeze"), (read, READER, "")]
+        let steps = wire_events(life)
+        let forgeries: Vec<(str, Vec<(u8, u64, str)>, str)> = [
+            ("write after move", [(step, OWNER, "send"), (write, OWNER, ""), (step, OWNER, "recv"), (step, OWNER, "freeze"), (read, READER, "")],
+                "step 1: write by 'Owner' on region 0 (Ownership) in state 'InFlight' is not permitted"),
+            ("write after freeze", [(write, OWNER, ""), (step, OWNER, "send"), (step, OWNER, "recv"), (step, OWNER, "freeze"), (write, OWNER, "")],
+                "step 4: write by 'Owner' on region 0 (Ownership) in state 'Frozen' is not permitted"),
+            ("write through shared", [(write, OWNER, ""), (step, OWNER, "send"), (step, OWNER, "recv"), (step, OWNER, "freeze"), (write, READER, "")],
+                "step 4: write by 'Shared' on region 0 (Ownership) in state 'Frozen' is not permitted"),
+            ("double send", [(write, OWNER, ""), (step, OWNER, "send"), (step, OWNER, "send"), (step, OWNER, "freeze"), (read, READER, "")],
+                "step 2: transition 'send' by 'Owner' on region 0 (Ownership) in state 'InFlight' is not permitted")
+        ]
+        assert wire_verdict(wire).0 is .Ok
+        for (what, events, reason) in forgeries {
+            let bad = forged(wire, steps, wire_events(events))
+            assert bad.len() == wire.len()
+            let (status, message) = wire_verdict(bad)
+            if !(status is .Rejected) || !message.contains(reason) { dbg("$what: $message") }
+            assert status is .Rejected && message.contains(reason)
+        }
+        // A trace that stops after `recv` still owns the handle.
+        let whole: Vec<u8> = []
+        whole.push_u32_le(5)
+        whole.append_copy(steps)
+        let short: Vec<u8> = []
+        short.push_u32_le(3)
+        short.append_copy(wire_events([(write, OWNER, ""), (step, OWNER, "send"), (step, OWNER, "recv")]))
+        let (leak, why) = wire_verdict(forged(wire, whole, short))
+        assert leak is .Rejected && why.contains("leaves region 0 (Ownership) in state 'Owned' at scope exit, which is not terminal")
+    }
+}
+
+test "own: Lean rejects forged protocol tables on its own" {
+    provide { MwCert } {
+        let wire = certified(own_source(HAND_OFF)).wire
+        // Page and Ui both write a frame in the declared table, then in the built-in one.
+        let .Ok(tabs) = declared_table(own_module(HAND_OFF).protocols[0]) else { assert false; return }
+        let both = tabs.clone()
+        both.access[2][0] = .ReadWrite
+        let (a, why) = wire_verdict(forged(wire, wire_table(tabs), wire_table(both)))
+        assert a is .Rejected && why.contains("protocol 'Tabs' is not exclusive: state 'Shown' lets 'Page' and 'Ui' conflict")
+        let frames = frame_handoff_table()
+        frames.access[FRAME_HANDOFF_STATE_UI_OWNED][FRAME_HANDOFF_ROLE_PAGE] = .ReadWrite
+        let (b, builtin) = wire_verdict(forged(wire, wire_table(frame_handoff_table()), wire_table(frames)))
+        assert b is .Rejected && builtin.contains("protocol 'FrameHandoff' is not exclusive: state 'UiOwned'")
+        // Exclusive, but not the audited table: leaks would be terminal.
+        let lax = ownership_table()
+        lax.terminal = [0, 1, 2]
+        let (c, drift) = wire_verdict(forged(wire, wire_table(ownership_table()), wire_table(lax)))
+        assert c is .Rejected && drift.contains("differ from lean/MallowCert/Protocol.lean")
+    }
+}
+
+test "own: Lean parses every byte of an MWPR1 certificate" {
+    provide { MwCert } {
+        let wire = certified(own_source(HAND_OFF)).wire
+        assert certify_protocol_inproc([]) is .ParseError
+        for n in 0..wire.len() { assert certify_protocol_inproc(wire[0..n]) is .ParseError }
+        let long = wire.clone()
+        long.push(0)
+        assert certify_protocol_inproc(long) is .ParseError
+        // The magic, the version and the schema fingerprint have one valid value.
+        for i in 0..14 {
+            let bad = wire.clone()
+            bad[i] = bad[i] ^ 0x40
+            let (status, message) = wire_verdict(bad)
+            assert status is .ParseError && message.contains("malformed MWPR1 or protocol schema mismatch")
+        }
+        // A flipped top bit breaks a text, a count, an index or an access.
+        let free: u64 = 0
+        for i in 14..wire.len() {
+            let bad = wire.clone()
+            bad[i] = bad[i] ^ 0x80
+            if certify_protocol_inproc(bad) is .Ok { free += 1 }
+        }
+        assert free == 0
+    }
+}
+
+test "own: a two-thread trace over the FrameHandoff table" {
+    let page = FRAME_HANDOFF_ROLE_PAGE
+    let ui = FRAME_HANDOFF_ROLE_UI
+    let step = PROTOCOL_WIRE_STEP
+    let good: Vec<(u8, u64, str)> = [
+        (PROTOCOL_WIRE_WRITE, page, ""), (step, page, "page_commit"), (step, ui, "ui_recv"), (PROTOCOL_WIRE_READ, ui, ""), (step, ui, "ui_destroy")
+    ]
+    provide { MwCert } {
+        // Drop one event at a time, and none at the end. Only the accesses are optional.
+        for cut in 0..6 {
+            let events: Vec<(u8, u64, str)> = []
+            for i in 0..good.len() { if i != cut { events.push(good[i].clone()) } }
+            let trace = OwnTrace {
+                label: "frame", events: events_of(events)
+                regions: [OwnRegion { protocol: FRAME_HANDOFF_PROTOCOL_ID, first: FRAME_HANDOFF_STATE_PAGE_OWNED, state: 0 }]
+            }
+            let status = certify_protocol_inproc(encode_protocol_wire(builtin_protocol_tables(), [move trace]))
+            if cut == 0 || cut == 3 || cut == 5 { assert status is .Ok } else { assert status is .Rejected }
+        }
+    }
+}
+
+test "own: certifying a workspace sends its protocols to Lean" {
+    provide { MwCert } {
+        let src = """
+            target x86_64;
+            protocol Turn { roles: A, B; states: Left { A: rw } | Right { B: rw }; terminal: Left; transition go: A(Left -> Right); }
+            export proc f(n: u64) -> u64 { return n; }
+            """
+        let ws = check_workspace_sources([WorkspaceSource { path: "turn.mlw", src }], .Some(.X86_64))
+        assert ws.diags.is_empty() && check_workspace_x86_inproc(ws.modules, 0).is_ok()
+        // A table that names an unknown role never becomes a certificate.
+        ws.modules[0].src = ws.modules[0].src.replace("Right { B: rw }", "Right { C: rw }")
+        let refused = check_workspace_x86_inproc(ws.modules, 0)
+        assert refused is .Err(reason) && reason.contains("turn.mlw: protocol 'Turn': 'C' in state 'Right' is undeclared")
+    }
+}
+
+test "own: Lean certifies handles that pass through expanded inline procedures" {
+    let expanded = mallow.syntax.expand_module(own_module(own_source("""
+        inline proc retire(ch: mut channel_tx<own<FrameBuf>>, move f: own<FrameBuf>) -> bool {
+          if chan_try_send(ch, move f) { return true; }
+          frame_destroy(move f);
+          return false;
+        }
+        inline proc fresh(w: u32) -> own<FrameBuf> { return frame_new(w, w); }
+        proc f(ch: mut channel_tx<own<FrameBuf>>, two: bool) -> bool {
+          lease frame = fresh(3);
+          frame.width = 2;
+          if two { frame_destroy(move frame); frame = fresh(5); }
+          return retire(ch, move frame);
+        }
+        """)), .X86_64)
+    assert expanded.diags.is_empty()
+    provide { MwCert } { assert certify_ownership_with_lean(expanded.module).is_ok() }
+    // Out of `fresh`, into `frame`, into `f` of `retire`, and gone.
+    let traces = walk_traces(expanded.module).traces
+    assert has_story(traces, "f", "send recv write destroy")
+    assert has_story(traces, "f", "send recv send recv send")
+    assert has_story(traces, "f", "send recv send recv destroy")
 }

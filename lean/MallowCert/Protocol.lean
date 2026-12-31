@@ -1,10 +1,13 @@
+import MallowCert.WireReader
+
 /-! Protocols: small state machines that say, for each state, which role may
     touch a region. Affine ownership, `io_submit`/`io_reclaim`, thread hand-off
     and pool slots are all tables over this one definition.
 
     Trusted boundary: a trace here is a sequence of transitions and accesses.
-    These theorems cover the tables and every trace over them. The flow analysis
-    in `verify/own.blood`, which maps source programs to traces, is not modelled. -/
+    These theorems cover the tables and every trace over them. `ProtocolFfi.lean`
+    checks the tables and traces of one compilation. The flow analysis in
+    `verify/own.blood`, which maps source programs to traces, is not modelled. -/
 namespace MallowCert.Protocol
 
 /-- What a role may do to a region. -/
@@ -212,6 +215,39 @@ theorem trace_soundness {Γ : Env} (hx : ∀ P ∈ Γ, P.exclusive = true)
   obtain ⟨σ₁, h₁, h₂⟩ := h.1.split
   cases h₂ with
   | cons hs _ => exact ⟨σ₁, h₁, hs.permitted⟩
+
+/-- At any point of a trace over exclusive tables, a writer is alone. -/
+theorem trace_exclusive {Γ : Env} (hx : ∀ P ∈ Γ, P.exclusive = true) {σ σ₁ : Regions}
+    {pre : List TraceStep} (_ : ValidTrace Γ σ pre σ₁) (rid : RegionId) {r₁ r₂ : RoleId}
+    (hne : r₁ ≠ r₂) (hw : accessAt Γ σ₁ rid r₁ = .readWrite) : accessAt Γ σ₁ rid r₂ = .none :=
+  accessAt_exclusive hx σ₁ rid hne hw
+
+/-- Every region names a protocol of `Γ` and one of its declared states. -/
+def Declared (Γ : Env) (σ : Regions) : Prop :=
+  ∀ rs ∈ σ, ∃ P : Protocol, Γ[rs.proto]? = some P ∧ rs.state < P.states.length
+
+theorem wellFormed_target {P : Protocol} (h : P.wellFormed = true) {t : Transition}
+    (ht : t ∈ P.trans) : t.toSt < P.states.length := by
+  simp only [wellFormed, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  exact (h.1.2 t ht).2
+
+/-- Steps over well-formed tables never leave the declared states. -/
+theorem Step.declared {Γ : Env} (hw : ∀ P ∈ Γ, P.wellFormed = true) {σ σ' : Regions} {e : TraceStep}
+    (h : Step Γ σ e σ') (hd : Declared Γ σ) : Declared Γ σ' := by
+  cases h with
+  | read => exact hd
+  | write => exact hd
+  | step hr hp ht hs =>
+    intro rs' hm
+    rcases List.mem_or_eq_of_mem_set hm with hm | rfl
+    · exact hd rs' hm
+    · exact ⟨_, hp, wellFormed_target (hw _ (List.mem_of_getElem? hp)) ht⟩
+
+theorem ValidTrace.declared {Γ : Env} (hw : ∀ P ∈ Γ, P.wellFormed = true) {σ σ' : Regions}
+    {τ : List TraceStep} (h : ValidTrace Γ σ τ σ') (hd : Declared Γ σ) : Declared Γ σ' := by
+  induction h with
+  | nil => exact hd
+  | cons hs _ ih => exact ih (hs.declared hw hd)
 
 /-- Only a transition of the region itself can change what it permits. -/
 theorem ValidTrace.frame {Γ : Env} {σ σ' : Regions} {τ : List TraceStep} {rid : RegionId}
@@ -595,9 +631,10 @@ theorem checkAlwaysCanReach_sound {P : Protocol} {slots : Nat} {goal : Ring → 
 
 /-! ## Rendering
 
-    `verify/own.blood` parses this text, so a test can hold both sides to one table. -/
+    The canonical text of a table. The schema fingerprint covers it, so Blood tables
+    generated from an older version of this file cannot reach the checker. -/
 
-private def nameAt (names : List String) (i : Nat) : String := names[i]?.getD "?"
+def nameAt (names : List String) (i : Nat) : String := names[i]?.getD "?"
 
 private def renderState (P : Protocol) (st : StateId) : String :=
   let perms := (List.range P.roles.length).filterMap fun r =>
@@ -615,5 +652,106 @@ def render (P : Protocol) : String :=
     s!"  transition {t.name}: {nameAt P.roles t.actor}({nameAt P.states t.fromSt} -> {nameAt P.states t.toSt});\n"
   s!"protocol {P.name} \{\n  roles: {", ".intercalate P.roles};\n  slots: 1;\n  states: {states};\n" ++
     s!"  terminal: {", ".intercalate (P.terminal.map (nameAt P.states))};\n{String.join trans}}\n"
+
+/-! ## MWPR1
+
+    One certificate per compilation, little endian. Strings are a u32 byte count and
+    UTF-8. Lists are a u32 count and their items. There is no padding or trailing data. -/
+
+def protocolWireMagic : UInt32 := 0x5250574d
+def protocolWireVersion : UInt16 := 1
+
+def Access.code : Access → UInt8
+  | .none => 0 | .read => 1 | .readWrite => 2
+
+def stepTag : UInt8 := 0
+def readTag : UInt8 := 1
+def writeTag : UInt8 := 2
+
+def protocolWireLayout : String :=
+  "MWPR1: magic:u32 version:u16 fingerprint:u64 protocols:[protocol] traces:[trace]
+protocol: name:str roles:[str] states:[str] access:u8*states*roles transitions:[transition] terminal:[u32]
+transition: name:str actor:u32 from:u32 to:u32
+trace: label:str regions:[protocol:u32 state:u32] steps:[step]
+step: 0 actor:u32 region:u32 name:str | 1 role:u32 region:u32 | 2 role:u32 region:u32
+access: none=0 read=1 readWrite=2
+"
+
+/-- FNV-1a over the layout and every built-in table. -/
+def protocolSchemaFingerprint : UInt64 :=
+  (protocolWireLayout ++ String.join (builtins.map render)).toUTF8.data.foldl
+    (fun h b => (h ^^^ b.toUInt64) * 1099511628211) 14695981039346656037
+
+/-- One path through a procedure. The label only appears in messages. -/
+structure TraceCert where
+  label : String
+  init : Regions
+  steps : List TraceStep
+
+structure ProtocolWire where
+  protocols : Env
+  traces : List TraceCert
+
+open WireReader in
+private def readString : WireDecode String := do
+  let n := (← u32).toNat
+  let r ← get
+  guard (n ≤ 4096 && n ≤ r.remaining)
+  set { r with pos := r.pos + n }
+  let some s := String.fromUTF8? (r.bytes.extract r.pos (r.pos + n)) | failure
+  return s
+
+/-- Every item takes at least one byte, so a count cannot outrun the input. -/
+private def readList (limit : Nat) (item : WireDecode α) : WireDecode (List α) := do
+  let n := (← WireReader.u32).toNat
+  guard (n ≤ limit && n ≤ (← get).remaining)
+  let mut xs := #[]
+  for _ in [:n] do xs := xs.push (← item)
+  return xs.toList
+
+private def readNat : WireDecode Nat := do return (← WireReader.u32).toNat
+
+private def readAccess : WireDecode Access := do
+  match ← WireReader.byte with
+  | 0 => return .none
+  | 1 => return .read
+  | 2 => return .readWrite
+  | _ => failure
+
+private def readProtocol : WireDecode Protocol := do
+  let name ← readString
+  let roles ← readList 256 readString
+  let states ← readList 1024 readString
+  let width := roles.length
+  let mut perms : Array Access := #[]
+  for _ in [:states.length * width] do perms := perms.push (← readAccess)
+  let trans ← readList 4096 do
+    return Transition.mk (← readString) (← readNat) (← readNat) (← readNat)
+  let terminal ← readList 1024 readNat
+  return { name, states, roles, trans, terminal,
+           perms := fun st r => if r < width then perms.getD (st * width + r) .none else .none }
+
+private def readStep : WireDecode TraceStep := do
+  let tag ← WireReader.byte
+  let role ← readNat
+  let region ← readNat
+  if tag == stepTag then return .step role region (← readString)
+  else if tag == readTag then return .read role region
+  else if tag == writeTag then return .write role region
+  else failure
+
+private def readTrace : WireDecode TraceCert := do
+  return ⟨← readString, ← readList 4096 (do return ⟨← readNat, ← readNat⟩), ← readList 65536 readStep⟩
+
+private def readProtocolWire : WireDecode ProtocolWire := do
+  guard ((← WireReader.u32) == protocolWireMagic)
+  guard ((← WireReader.u16) == protocolWireVersion)
+  guard ((← WireReader.u64) == protocolSchemaFingerprint)
+  let w := ProtocolWire.mk (← readList 4096 readProtocol) (← readList 65536 readTrace)
+  guard ((← get).remaining == 0)
+  return w
+
+def decodeProtocolWire (bytes : ByteArray) : Option ProtocolWire :=
+  (readProtocolWire.run { bytes }).map Prod.fst
 
 end MallowCert.Protocol

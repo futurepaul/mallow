@@ -93,15 +93,15 @@ priv fn usage_text() -> str {
         mallow — Mallow compiler and verifier (x86_64, arm64, wasm32, ptx)
 
         Usage:
-          mallow check [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target x86_64|arm64|wasm32|ptx] <file.mlw|dir> [...]
-          mallow verify <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]
+          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target x86_64|arm64|wasm32|ptx] <file.mlw|dir> [...]
+          mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
           mallow lint [--deny-warnings] <file.mlw|dir>
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
+          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -111,6 +111,10 @@ priv fn usage_text() -> str {
           mallow fmt [--check] <file.mlw>
           mallow dump-ir <file.mlw> [--target x86_64|arm64|wasm32|ptx]
           mallow doc-test <file.md>
+
+        --hermetic implies --deny-unsafe and checks x86_64 guests with no writable globals,
+        externs or I/O. Immutable rodata is allowed. Use bounded(fuel) on a leaf proc
+        to charge a u64 argument once per loop iteration and return zero on exhaustion.
 
         Safe x86_64 and arm64 builds default to Lean-verified ELF64 at <input-stem>.o.
         Use --emit staticlib or -o lib.a for an archive with the object and its ABI fingerprints.
@@ -601,6 +605,7 @@ priv fn cmd_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.C
 }
 
 priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs, std.sys.Stdio } {
+    let hermetic = false
     let artifact: str = ""
     let source: str = ""
     let cert_path: str = ""
@@ -612,7 +617,11 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
             std.sys.Stdio.eprintln("error: $a requires a value")
             return 2
         }
-        if a == "--against" && source.is_empty() {
+        if a == "--hermetic" {
+            hermetic = true
+        } else if a == "--deny-unsafe" {
+            // Verification already rejects every unsafe boundary.
+        } else if a == "--against" && source.is_empty() {
             source = args[i + 1].clone()
             i += 1
         } else if a == "--cert" && cert_path.is_empty() {
@@ -638,7 +647,7 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         i += 1
     }
     if artifact.is_empty() || source.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow verify <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]")
+        std.sys.Stdio.eprintln("usage: mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]")
         return 2
     }
     if mallow.verify.is_directory_path(source) {
@@ -654,6 +663,10 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
     let .Some((target, format)) = artifact_format(bytes) else {
         std.sys.Stdio.eprintln("REJECTED: $artifact is not an x86_64 or arm64 ELF64 object, arm64 Mach-O object, Wasm module or Mallow PTX file")
         return 1
+    }
+    if hermetic && !(target is .X86_64) {
+        std.sys.Stdio.eprintln("error: --hermetic requires x86_64 ELF64")
+        return 2
     }
     if wanted is .Some(t) && t != target {
         std.sys.Stdio.eprintln("REJECTED: $artifact is $format, not ${t.name()}")
@@ -678,7 +691,7 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
                 return 1
             }
         }
-        if mallow.verify.check_with_cert(modules, 0, cert, bytes) is .Err(message) {
+        if mallow.verify.check_with_cert(modules, 0, cert, bytes, hermetic) is .Err(message) {
             std.sys.Stdio.eprintln("REJECTED: $artifact does not verify against $source with $cert_path: $message")
             return 1
         }
@@ -692,7 +705,9 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         for err in ws.error_details { std.sys.Stdio.eprintln(err) }
         return 1
     }
-    let verdict: Result<(), str> = match mallow.verify.artifact_inputs(ws.modules, 0, format == "arm64 Mach-O") {
+    let inputs = if hermetic { mallow.verify.hermetic_inputs(ws.modules, 0) }
+        else { mallow.verify.artifact_inputs(ws.modules, 0, format == "arm64 Mach-O") }
+    let verdict: Result<(), str> = match inputs {
         .Ok(inputs) => mallow.verify.check_artifact(inputs, bytes)
         .Err(message) => .Err(message)
     }
@@ -730,6 +745,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let paths: Vec<str> = []
     let certify = false
     let deny_unsafe = false
+    let hermetic = false
     let run_objcheck = false
     let show_assumptions = false
     let allow_sampled = false
@@ -739,6 +755,10 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         let a = args[i]
         if a == "--certify" || a == "--certify-inproc" {
             // Both spellings run the embedded checker on the object `build` emits.
+            certify = true
+        } else if a == "--hermetic" {
+            hermetic = true
+            deny_unsafe = true
             certify = true
         } else if a == "--deny-unsafe" {
             deny_unsafe = true
@@ -782,7 +802,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if paths.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow check [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target ...] <file.mlw|dir> [...]")
+        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target ...] <file.mlw|dir> [...]")
         return 2
     }
 
@@ -818,7 +838,12 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             }
             return 1
         }
+        if hermetic && mallow.verify.check_hermetic(ws.modules) is .Err(message) {
+            std.sys.Stdio.eprintln("error[E0701]: $message")
+            return 1
+        }
         let valid = true
+        let max_stack = if hermetic { 0u32 } else { ws.max_stack_bytes }
         for m in ws.modules {
             let laws = std.time.Timer.start()
             if !check_declarations(m.ir, m.path, m.src, allow_sampled) { valid = false }
@@ -826,7 +851,16 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             if certify {
                 let backend = std.time.Timer.start()
                 if m.ir.target is .X86_64 {
-                    match mallow.verify.check_workspace_x86_inproc(ws.modules, m.module_id.to_u64()) {
+                    let verdict: Result<str, str> = if hermetic && !m.ir.procs.is_empty() {
+                        match mallow.verify.certify_hermetic(ws.modules, m.module_id.to_u64()) {
+                            .Ok(bound) => {
+                                max_stack = std.num.max(max_stack, bound)
+                                .Ok("LEAN CERTIFIED (hermetic x86_64): ${m.path}")
+                            }
+                            .Err(message) => .Err(message)
+                        }
+                    } else { mallow.verify.check_workspace_x86_inproc(ws.modules, m.module_id.to_u64()) }
+                    match verdict {
                         .Ok(message) => write_stdout("$message\n")
                         .Err(message) => {
                             std.sys.Stdio.eprintln("error[E0701]: ${m.path}: $message")
@@ -843,7 +877,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         let laws_proved: u32 = 0
         for m in ws.modules { laws_proved += m.verify_report.law_proofs.len().to_u32() }
         let law_s = if laws_proved > 0 { ", laws proved=$laws_proved (LRAT/Farkas)" } else { "" }
-        write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${ws.max_stack_bytes}B${law_s})\n")
+        write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B${law_s})\n")
         if show_assumptions {
             // Workspace resolution reports only unresolved externs. Discard
             // provisional per-module notes, including imported exports.
@@ -1158,6 +1192,7 @@ priv fn build_with_unsafe(modules: Vec<mallow.verify.WorkspaceModuleResult>, pat
 
 priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verify.MwCert, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let deny_unsafe = false
+    let hermetic = false
     let allow_unsafe = false
     let path: str = ""
     let out_path: str = ""
@@ -1167,7 +1202,10 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--deny-unsafe" {
+        if a == "--hermetic" {
+            hermetic = true
+            deny_unsafe = true
+        } else if a == "--deny-unsafe" {
             deny_unsafe = true
         } else if a == "--allow-unsafe" {
             allow_unsafe = true
@@ -1232,7 +1270,11 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        return 2
+    }
+    if hermetic && allow_unsafe {
+        std.sys.Stdio.eprintln("error: --hermetic conflicts with --allow-unsafe")
         return 2
     }
     if deny_unsafe && allow_unsafe {
@@ -1256,6 +1298,10 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     phases.start_lean()
     if !ws.diags.is_empty() {
         for err in ws.error_details { std.sys.Stdio.eprintln(err) }
+        return 1
+    }
+    if hermetic && mallow.verify.check_hermetic(ws.modules) is .Err(message) {
+        std.sys.Stdio.eprintln("error[E0701]: $message")
         return 1
     }
     let ir = ws.modules[0].ir
@@ -1310,14 +1356,16 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     }
 
     let backend = std.time.Timer.start()
-    if !cert_path.is_empty() {
+    if !cert_path.is_empty() || hermetic {
         let dest = if out_path.is_empty() { object_path(path) } else { out_path }
-        if std.path.normalize(dest) == std.path.normalize(cert_path) {
+        if !cert_path.is_empty() && std.path.normalize(dest) == std.path.normalize(cert_path) {
             std.sys.Stdio.eprintln("error: --emit-cert and -o name the same file")
             return 2
         }
         // Lean checks the exact object and certificate written below.
-        let checked: Result<mallow.verify.ArtifactInputs, str> = match mallow.verify.artifact_inputs(ws.modules, 0, false) {
+        let inputs = if hermetic { mallow.verify.hermetic_inputs(ws.modules, 0) }
+            else { mallow.verify.artifact_inputs(ws.modules, 0, false) }
+        let checked: Result<mallow.verify.ArtifactInputs, str> = match inputs {
             .Ok(inputs) => match mallow.verify.check_artifact(inputs, inputs.object) {
                 .Ok(_) => .Ok(inputs)
                 .Err(message) => .Err(message)
@@ -1338,8 +1386,16 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             return 1
         }
         std.sys.Stdio.eprintln("MachCheck OK: $count safe x86_64 proc(s) in '$path'")
-        if !write_binary(cert_path, made.cert) || !write_binary(dest, made.object) { return 1 }
-        write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${made.object.len()} bytes)\nok: emitted MWC1 certificate -> $cert_path (${made.cert.len()} bytes)\n")
+        if is_text {
+            let .Some(xm) = lower_cli_x86(ir, mallow.verify.analyze_callgraph(ir, 0)) else { return 1 }
+            let listing = mallow.emit.emit_gas(xm)
+            return write_listing(listing, eff_emit, ir.target, out_path)
+        }
+        if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move made.object, "Lean-verified") }
+        if !cert_path.is_empty() && !write_binary(cert_path, made.cert) { return 1 }
+        if !write_binary(dest, made.object) { return 1 }
+        write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${made.object.len()} bytes)\n")
+        if !cert_path.is_empty() { write_stdout("ok: emitted MWC1 certificate -> $cert_path (${made.cert.len()} bytes)\n") }
         return 0
     }
     let text: str = if !(ir.target is .X86_64) && !is_text {
@@ -1408,6 +1464,11 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         }
         mallow.emit.emit_gas(xm)
     }
+    write_listing(text, eff_emit, ir.target, out_path)
+}
+
+priv fn write_listing(move text: str, eff_emit: str, target: mallow.syntax.TargetArch, out_path: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
     // `;` separates statements in both GNU assemblers, so `as` rejects this line
     // and the listing cannot be mistaken for a build input.
     if eff_emit == "asm" { text = "$ASM_LISTING_HEADER\n$text" }
@@ -1422,7 +1483,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 return 1
             }
         }
-        write_stdout("ok: emitted ${ir.target.name()} ($eff_emit) -> $out_path\n")
+        write_stdout("ok: emitted ${target.name()} ($eff_emit) -> $out_path\n")
         0
     }
 }

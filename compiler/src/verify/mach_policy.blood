@@ -344,8 +344,39 @@ pub fn encode_x86_policy(p: SourcePolicy) -> Vec<u8> {
     out
 }
 
-pub fn public_policy_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
-    encode_x86_policy(extract_source_policy(ir))
+// MWP1 extension v1. Preserve the legacy encoding byte-for-byte unless a
+// sandbox guarantee is requested. Names follow workspace_cert_code, including
+// private definitions. Only source IR and SysV placement determine the budget.
+priv fn x86_budgets(mut rows: Vec<(str, u8)>, ir: mallow.ir.IrModule, part: u64, linked: bool) {
+    for pr in ir.procs {
+        let .Some(index) = pr.fuel_reg() else { continue }
+        let .Some(reg) = mallow.isa.sysv_arg_reg(index) else { continue }
+        let name = if linked && !pr.is_export { "m$part.${pr.name}" } else { pr.name.clone() }
+        rows.push((name, reg.to_u8()))
+    }
+}
+
+priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool) -> Vec<u8> {
+    let base = encode_x86_policy(p)
+    if base.is_empty() || (!hermetic && rows.is_empty()) { return base }
+    let out = base.slice(0, 12)
+    out.push_u32_le(std.u32.MAX)
+    out.push(1)
+    wire_flag(mut out, hermetic)
+    wire_flag(mut out, p.procs.any({ pr => pr.kind is .Unsafe || pr.has_unsafe }))
+    out.push_u32_le(rows.len().to_u32())
+    for (name, reg) in rows {
+        wire_name32(mut out, name)
+        out.push(reg)
+    }
+    out.append_move(base.slice(12, base.len()))
+    out
+}
+
+pub fn public_policy_wire(ir: mallow.ir.IrModule, hermetic: bool = false) -> Vec<u8> {
+    let rows: Vec<(str, u8)> = []
+    x86_budgets(mut rows, ir, 0, false)
+    x86_guest_policy(extract_source_policy(ir), rows, hermetic)
 }
 
 // ---- AArch64: A6P1 module form ----
@@ -733,8 +764,23 @@ priv fn policy_modules(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u6
 
 // The wire for `parts[0]` with the other parts linked in, and the ID of the
 // first global.
-priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>) -> (Vec<u8>, u32) {
+priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>, hermetic: bool = false) -> (Vec<u8>, u32) {
     let policy = extract_source_policy(modules[parts[0]].ir)
     for j in 1..parts.len() { policy.link(modules[parts[j]].ir) }
-    (encode_x86_policy(policy), policy.x86_base())
+    if hermetic {
+        // Workspace imports add synthetic extern signatures even when unused.
+        // Explicit externs have already failed check_hermetic. Drop only
+        // signatures resolved by a real definition in this workspace. Lean
+        // independently requires every actual call to have a linked body.
+        let internal: Set<str> = Set.new()
+        for m in modules {
+            for pr in m.ir.procs {
+                if pr.is_export { let _ = internal.insert(pr.name.clone()) }
+            }
+        }
+        policy.imports = policy.imports.filter { imp => !internal.contains(imp.name) }
+    }
+    let rows: Vec<(str, u8)> = []
+    for j in 0..parts.len() { x86_budgets(mut rows, modules[parts[j]].ir, j, parts.len() > 1) }
+    (x86_guest_policy(policy, rows, hermetic), policy.x86_base())
 }

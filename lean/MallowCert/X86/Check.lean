@@ -532,4 +532,93 @@ theorem finishNext {prog : Array Insn} {cert : Certificate} : ∀ {s' : MachineS
       obtain ⟨env'', sat⟩ := subsumes_sound hc.2 hsp
       exact ⟨hc.1, tgt, env'', rfl, sat⟩
 
+/-! Bounded procedures reserve RBP across the whole body. The save and
+    initialization are the first two instructions. Only the final pop before
+    RET may restore RBP. Calls, traps, and multi-instruction stackZero (which
+    contains its own hidden loop) are outside this single-instruction model. -/
+def fuelRegular : Insn → Bool
+  | .movReg _ d _ | .movImm _ d _ | .movzxReg _ _ d _ | .movzxMem _ d _
+  | .movsxReg _ _ d _ | .movsxMem _ d _ | .cmovReg _ _ d _ | .loadMem _ d _
+  | .lea _ d _ | .aluReg _ _ d _ | .aluImm _ _ d _ | .imulReg _ d _
+  | .imulImm _ d _ _ | .neg _ d | .incDec _ _ d | .unary64 d _ | .rotateCL _ _ d
+  | .stackLoad d .. | .callerStackLoad _ d _ | .arrLoad _ d _ | .bswap _ d
+  | .count _ d _ | .crc32 d _ | .aluMem _ d _ | .vecToGpr d _ _
+  | .bzhi _ d .. | .shrx _ d .. | .shlx _ d .. | .sarx _ d .. => decide (.rbp ≠ d)
+  | .xchg _ l r => decide (.rbp ≠ l ∧ .rbp ≠ r)
+  | .nop | .storeReg .. | .storeImm .. | .mul .. | .cmpMem .. | .cmpReg .. | .cmpImm ..
+  | .testReg .. | .cqo .. | .divU .. | .divS .. | .jmp .. | .jcc .. | .stackStore ..
+  | .arrStore .. | .vecLoad .. | .vecStore .. | .vecPure | .ucomis .. | .vecPtest ..
+  | .gprToVec .. | .kmovFromGpr .. | .maskedMove .. | .adjRsp .. | .ret => true
+  | .callSafe .. | .trap | .ioSubmit .. | .ioReclaim .. | .unsafeOp | .assertFact ..
+  | .stackZero .. | .setcc .. => false
+
+def fuelSucc (pc : Nat) : Insn → List Nat
+  | .jmp t => [t]
+  | .jcc _ t => [t, pc+1]
+  | .ret => []
+  | _ => [pc+1]
+
+def fuelSub := Insn.aluImm .sub .w64 .rbp 1
+
+/-- Topologically order the graph cut immediately after each debit. This
+    handles nested loops, continue, hot/cold layout and multiple latches.
+    This algorithm is untrusted: checkFuelAt independently checks each edge. -/
+def fuelRanks (prog : Array Insn) : Array Nat := Id.run do
+  let n := prog.size
+  let mut degree := Array.replicate n 0
+  let mut ready := #[]
+  let mut ranks := Array.replicate n n
+  for ins in prog, pc in [:n] do
+    if ins != fuelSub then
+      for t in fuelSucc pc ins do
+        if h : t < degree.size then degree := degree.set t (degree[t] + 1)
+  for d in degree, pc in [:n] do
+    if d == 0 then ready := ready.push pc
+  for k in [:n] do
+    let some pc := ready[k]? | break
+    ranks := ranks.set! pc k
+    let some ins := prog[pc]? | break
+    if ins != fuelSub then
+      for t in fuelSucc pc ins do
+        if h : t < degree.size then
+          if degree[t] == 1 then ready := ready.push t
+          degree := degree.set t (degree[t] - 1)
+  return ranks
+
+def fuelRestore (prog : Array Insn) (pc : Nat) : Nat → Bool
+  | 0 => false
+  | k+1 => match prog[pc]? with
+    | some .ret => true
+    | some (.adjRsp _) => fuelRestore prog (pc+1) k
+    | some (.stackLoad r 0 true) => r.isCallerSaved == false && fuelRestore prog (pc+1) k
+    | _ => false
+
+def fuelGuard (prog : Array Insn) (pc : Nat) : Bool :=
+  match prog[pc-2]?, prog[pc-1]? with
+  | some (.cmpImm .w64 .rbp 0), some (.jcc .eq exitPc) =>
+    decide (pc < exitPc) && decide (prog[exitPc]? = some (.movImm .w32 .rax 0)) &&
+      fuelRestore prog (exitPc+1) 8
+  | _, _ => false
+
+def checkFuelAt (src : Reg) (prog : Array Insn) (ranks : Array Nat)
+    (pc : Nat) (ins : Insn) (a : AbsState) : Bool :=
+  let rank := fun i => ranks.getD i prog.size
+  decide (rank pc < prog.size) &&
+    (if pc == 0 then decide (ins = .stackStore .rbp 0 true)
+     else if pc == 1 then decide (ins = .movReg .w64 .rbp src)
+     else if ins = fuelSub then
+       decide (0 < (a.getInterval (a.regVals .rbp)).lo.toNat) && fuelGuard prog pc
+     else if ins = .stackLoad .rbp 0 true then decide (prog[pc+1]? = some .ret)
+     else fuelRegular ins) &&
+    (fuelSucc pc ins).all fun t =>
+      decide ((pc < 2 ∨ 2 ≤ t) ∧ (ins = fuelSub ∨ rank pc < rank t))
+
+def checkFuelProgram (src : Reg) (prog : Array Insn) (invs : Array AbsState) : Bool :=
+  let ranks := fuelRanks prog
+  [.rdi, .rsi, .rdx, .rcx, .r8, .r9].contains src &&
+    (List.range prog.size).all fun pc =>
+      match prog[pc]?, invs[pc]? with
+      | some i, some a => checkFuelAt src prog ranks pc i a
+      | _, _ => false
+
 end MallowCert

@@ -274,4 +274,197 @@ theorem initAbs_non_vacuous (maxRid : Nat) (globals : List GlobalSpec) (abs0 : A
 #print axioms certifyProgram_sound
 #print axioms initAbs_non_vacuous
 
+
+private theorem masked_regs {n wr lane reg k z m j s t}
+    (h : maskedLanes n wr lane reg k z m j s = some t) : t.regs = s.regs := by
+  induction j generalizing s with
+  | zero => cases h; rfl
+  | succ j ih =>
+    rw [maskedLanes] at h
+    dsimp only at h
+    split at h
+    · split at h <;> (have e := ih h; exact e)
+    · split at h
+      · contradiction
+      split at h
+      · contradiction
+      split at h <;> (have e := ih h; exact e)
+
+private def regularResult (s : MachineState) (i : Insn) : StepResult → Prop
+  | .fault => True
+  | .trap => False
+  | .halted => i = .ret
+  | .next t => t.pc ∈ fuelSucc s.pc i ∧ t.regs.get .rbp = s.regs.get .rbp
+
+set_option linter.unusedSimpArgs false in
+/- Ordinary instructions cannot change the dedicated register. Handle
+    implicit outputs (including exchange, division and SIMD) explicitly. -/
+set_option maxHeartbeats 2500000 in
+private theorem fuel_regular_step (prog : Array Insn) (s : MachineState) (n : Nat) (i : Insn)
+    (hi : prog[s.pc]? = some i) (ok : fuelRegular i = true) :
+    regularResult s i (stepConcrete prog s n) := by
+
+  by_cases h : i.stackSafe = true
+  · simp only [stepConcrete, hi, h, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    cases i <;> simp only [fuelRegular, decide_eq_true_eq, Bool.false_eq_true] at ok <;> try contradiction
+    all_goals
+      dsimp only
+      repeat' first
+        | exact True.intro
+        | exact rfl
+        | exact ⟨List.mem_singleton_self _, rfl⟩
+        | solve | refine ⟨List.mem_singleton_self _, ?_⟩; simp [RegFile.write, RegFile.set, ok]
+        | solve | refine ⟨List.mem_singleton_self _, ?_⟩; simp [RegFile.write, RegFile.set, ok.1, ok.2]
+        | solve | rename_i hm; have hm' := masked_regs hm; simp [regularResult, fuelSucc, hm']
+        | solve | simp [regularResult, fuelSucc]
+        | split
+  · simp [stepConcrete, hi, h, regularResult]
+
+private def credit (r : Reg) (p : Array Insn) (s : MachineState) : Nat :=
+  if s.pc < 2 then (s.regs.get r).toNat
+  else if p[s.pc]? = some .ret then 0 else (s.regs.get .rbp).toNat
+
+private theorem credit_le {s : MachineState} {r p} (h : 2 ≤ s.pc) :
+    credit r p s ≤ (s.regs.get .rbp).toNat := by
+  simp only [credit, Nat.not_lt.mpr h, ↓reduceIte]
+  split <;> omega
+
+private def fuelResult (r : Reg) (p : Array Insn) (s : MachineState) (i : Insn) : StepResult → Prop
+  | .fault => True
+  | .trap => False
+  | .halted => i = .ret
+  | .next t => t.pc ∈ fuelSucc s.pc i ∧ credit r p t ≤ credit r p s ∧
+      (i = fuelSub → credit r p t < credit r p s)
+
+private theorem fuel_step {r p ranks s i a n g e}
+    (hi : p[s.pc]? = some i) (hs : Satisfies n g s a e)
+    (check : checkFuelAt r p ranks s.pc i a = true) :
+    fuelResult r p s i (stepConcrete p s n) := by
+  simp only [checkFuelAt, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at check
+  obtain ⟨⟨_, op⟩, edges⟩ := check
+  split at op
+  · rename_i hpc
+    have eq := of_decide_eq_true op
+    subst i
+    simp only [stepConcrete, hi, Insn.stackSafe, show (Reg.rbp != Reg.rsp) = true by decide,
+      Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    split
+    · trivial
+    simp [fuelResult, fuelSucc, fuelSub, credit, hpc]
+  split at op
+  · rename_i hpc
+    have eq := of_decide_eq_true op
+    subst i
+    simp only [stepConcrete, hi]
+    by_cases ok : (Insn.movReg .w64 .rbp r).stackSafe = true
+    · simp only [ok, Bool.not_true, Bool.false_eq_true, ↓reduceIte, show (Reg.rbp == Reg.rsp) = false by decide]
+      refine ⟨List.mem_singleton_self _, ?_, by simp [fuelSub]⟩
+      apply Nat.le_trans (credit_le (by dsimp; omega))
+      simp [credit, hpc, RegFile.write, RegFile.set, writeBits]
+    · simp [ok, fuelResult]
+  have hp : 2 ≤ s.pc := by omega
+  split at op
+  · subst i
+    have pos := of_decide_eq_true (Bool.and_eq_true_iff.mp op).1
+    have lo := BitVec.le_def.mp (hs.getInterval_sound (a.regVals .rbp)).1
+    rw [← hs.regVals] at lo
+    have ge : 1#64 ≤ s.regs.get .rbp := BitVec.le_def.mpr (by change 1 ≤ _; omega)
+    have lt : (evalAlu .sub .w64 (s.regs.get .rbp) (BitVec.ofInt 64 1)).toNat <
+        (s.regs.get .rbp).toNat := by
+      change (evalAlu .sub .w64 _ 1#64).toNat < _
+      simp only [evalAlu, readBits_w64, writeBits_w64, BitVec.toNat_sub_of_le ge]
+      change _ - 1 < _
+      omega
+    simp only [stepConcrete, hi, fuelSub, Insn.stackSafe, show (Reg.rbp == Reg.rsp) = false by decide,
+      Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨List.mem_singleton_self _, ?_⟩
+    suffices ∀ t : MachineState, 2 ≤ t.pc → (t.regs.get .rbp).toNat < (s.regs.get .rbp).toNat →
+        credit r p t ≤ credit r p s ∧ (fuelSub = fuelSub → credit r p t < credit r p s) by
+      apply this _ (by dsimp; omega)
+      exact lt
+    intro t ht hlt
+    have left := Nat.lt_of_le_of_lt (credit_le (r := r) (p := p) ht) hlt
+    simp [credit, Nat.not_lt.mpr hp, hi, fuelSub, Nat.not_lt.mpr ht] at left ⊢
+    exact ⟨Nat.le_of_lt left, left⟩
+  split at op
+  · subst i
+    simp only [stepConcrete, hi, Insn.stackSafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    split
+    · trivial
+    split
+    · trivial
+    simp [fuelResult, fuelSucc, fuelSub, credit, Nat.not_lt.mpr (show 2 ≤ s.pc + 1 by omega),
+      of_decide_eq_true op]
+  rename_i ne restore
+  have step := fuel_regular_step p s n i hi op
+  cases h : stepConcrete p s n <;> rw [h] at step
+  case next t =>
+    obtain ⟨edge, eq⟩ := step
+    have ht := (edges t.pc edge).1.resolve_left (Nat.not_lt.mpr hp)
+    have nr : i ≠ .ret := by intro h; simp [h, fuelSucc] at edge
+    refine ⟨edge, Nat.le_trans (credit_le ht) ?_, fun h => (ne h).elim⟩
+    simp [credit, Nat.not_lt.mpr hp, hi, eq, nr]
+  all_goals exact step
+
+/-- Counts the RET itself. Neither a fault nor a trap has a constructor. -/
+inductive ReturnsWithin (code : Array Insn) (maxRid : Nat) : Nat → MachineState → Prop
+  | ret {s k} : code[s.pc]? = some .ret → stepConcrete code s maxRid = .halted →
+      ReturnsWithin code maxRid (k+1) s
+  | next {s t k} : stepConcrete code s maxRid = .next t → ReturnsWithin code maxRid k t →
+      ReturnsWithin code maxRid (k+1) s
+
+/-- The lexicographic rank is (remaining fuel, size - topological PC).
+    Ordinary edges advance the second coordinate. A debit may reset it
+    but is strictly positive by the certified invariant at the subtraction. -/
+theorem bounded_fuel_terminates (code : Array Insn) (cert : Certificate) (fuelReg : Reg)
+    (safe : certifyProgram code cert = true)
+    (bounded : checkFuelProgram fuelReg code cert.invs = true)
+    (s : MachineState) (pc : s.pc = 0)
+    (entry : ∃ a env, cert.invs[0]? = some a ∧ Satisfies cert.maxRid cert.globals s a env) :
+    ReturnsWithin code cert.maxRid (((s.regs.get fuelReg).toNat + 1) * code.size) s := by
+  let rank := fun pc => (fuelRanks code).getD pc code.size
+  have checked := List.all_eq_true.mp (Bool.and_eq_true_iff.mp bounded).2
+  have go : ∀ k t, t.pc < code.size →
+      (∃ a env, cert.invs[t.pc]? = some a ∧ Satisfies cert.maxRid cert.globals t a env) →
+      credit fuelReg code t * code.size + (code.size - rank t.pc) ≤ k →
+      ReturnsWithin code cert.maxRid k t := by
+    intro k
+    induction k with
+    | zero =>
+      intro t hp ⟨a, env, ha, _⟩ budget
+      have chk := checked _ (List.mem_range.mpr hp)
+      rw [Array.getElem?_eq_getElem hp, ha] at chk
+      have bound : rank t.pc < code.size := of_decide_eq_true
+        (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp chk).1).1
+      omega
+    | succ k ih =>
+      intro t hp ⟨a, env, ha, hs⟩ budget
+      have hi := Array.getElem?_eq_getElem hp
+      have chk := checked _ (List.mem_range.mpr hp)
+      rw [hi, ha] at chk
+      have action := fuel_step hi hs chk
+      have step := step_preserves_certified code cert safe t hp env ⟨a, ha, hs⟩
+      cases h : stepConcrete code t cert.maxRid <;> rw [h] at step action
+      case fault => exact False.elim step
+      case trap => exact False.elim action
+      case halted => exact .ret (hi.trans (congrArg some action)) h
+      case next u =>
+        refine .next h (ih u step.1 step.2 ?_)
+        obtain ⟨edge, le, sub⟩ := action
+        have bound : rank t.pc < code.size := of_decide_eq_true
+          (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp chk).1).1
+        have ord : code[t.pc] = fuelSub ∨ rank t.pc < rank u.pc :=
+          (of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp chk).2 u.pc edge)).2
+        rcases ord with debit | lt
+        · have drop := Nat.mul_le_mul_right code.size (sub debit)
+          rw [Nat.succ_mul] at drop
+          omega
+        · have mono := Nat.mul_le_mul_right code.size le
+          omega
+  have pos : 0 < code.size := of_decide_eq_true
+    (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp safe).1).1
+  apply go _ s (by omega) (by rw [pc]; exact entry)
+  simp only [credit, pc, show 0 < 2 by decide, ↓reduceIte, Nat.succ_mul]
+  omega
+
 end MallowCert

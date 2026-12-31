@@ -828,3 +828,111 @@ test "CLI build --allow-unsafe certifies safe procs, lists unsafe ones and runs 
         }
     }
 }
+
+@timeout(ms: 180000)
+test "CLI hermetic ELF bounds an infinite guest, returns normally, and rejects host effects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_guest_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/guest.mlw"
+        let obj = "$dir/guest.o"
+        let cert = "$dir/guest.cert"
+        std.sys.write_text(file, """
+            target x86_64;
+            rodata table: [u64; 1] = [42];
+            export proc lookup() -> u64 { return table[0]; }
+            export bounded(fuel) proc spin(fuel: u64, out: mut slice<u64>) -> u64 {
+                lease i: u64 = 0;
+                while true {
+                    if i < out.len { out[i] = i; }
+                    i += 1;
+                }
+                return i;
+            }
+            export bounded(n) proc count_n(limit: u64, n: u64) -> u64 {
+                lease i: u64 = 0;
+                for j in 0..limit { i += 1; }
+                return i;
+            }
+            export bounded(f) proc nested(f: u64, n: u64) -> u64 {
+                lease i: u64 = 0;
+                for x in 0..n {
+                    for y in 0..n {
+                        if y == 0 { continue; }
+                        i += 1;
+                    }
+                }
+                return i;
+            }
+            export bounded(f) proc nothing(f: u64) -> () { loop {} }
+            """)?
+        let checked = run_cli(bin, ["check", "--hermetic", file.clone()], 0)?
+        assert checked.stdout.contains("LEAN CERTIFIED") && !checked.stdout.contains("max stack=0B")
+        let _ = isolated_build(bin, ["--hermetic", "--emit", "elf", "--emit-cert", cert.clone(), "-o", obj.clone(), file.clone()], 0)?
+        let _ = run_cli(bin, ["verify", "--hermetic", obj.clone(), "--against", file.clone()], 0)?
+        let _ = run_cli(bin, ["verify", obj.clone(), "--against", file.clone(), "--hermetic", "--cert", cert.clone()], 0)?
+        std.sys.write_text("$dir/main.c", """
+            #include <stdint.h>
+            extern uint64_t spin(uint64_t, uint64_t *, uint64_t);
+            extern uint64_t count_n(uint64_t, uint64_t);
+            extern uint64_t lookup(void);
+            extern uint64_t nested(uint64_t, uint64_t);
+            extern void nothing(uint64_t);
+            int main(void) {
+                uint64_t buf[104], cases[] = {0, 5, 100};
+                for (int k = 0; k < 3; ++k) {
+                    for (int i = 0; i < 104; ++i) buf[i] = UINT64_MAX;
+                    if (spin(cases[k], buf + 1, 102) != 0 || buf[0] != UINT64_MAX) return 1;
+                    for (uint64_t i = 0; i < 103; ++i)
+                        if (buf[i + 1] != (i < cases[k] ? i : UINT64_MAX)) return 2;
+                }
+                if (count_n(9, 8) != 0 || count_n(9, 9) != 9 || count_n(9, 10) != 9) return 3;
+                if (nested(11, 3) != 0 || nested(12, 3) != 6) return 4;
+                nothing(0);
+                nothing(5);
+                return lookup() == 42 ? 0 : 5;
+            }
+            """)?
+        let cc = std.sys.command("gcc")
+        cc.args = ["$dir/main.c", obj.clone(), "-o", "$dir/live"]
+        let _ = std.sys.Process.run(cc)?
+        // run_cli distinguishes exit 0 from a signal and an outer test timeout.
+        let _ = run_cli("$dir/live", [], 0)?
+        let _ = isolated_build(bin, ["--hermetic", "--allow-unsafe", file.clone()], 2)?
+        let _ = isolated_build(bin, ["--allow-unsafe", "--hermetic", file.clone()], 2)?
+        let _ = run_cli(bin, ["check", "--hermetic", "--allow-unsafe", file.clone()], 2)?
+        let _ = run_cli(bin, ["verify", "--hermetic", "--allow-unsafe", obj.clone(), "--against", file.clone()], 2)?
+        for bad in [
+            "global state: [u64; 1];",
+            "extern proc host();",
+            "io proc io_helper() {}",
+            "unsafe proc raw() { syscall; }",
+            "proc mixed() { <Unsafe> nop; </Unsafe> }"
+        ] {
+            std.sys.write_text(file, "target x86_64; export proc f() {} $bad")?
+            let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 1)?
+            let _ = isolated_build(bin, ["--hermetic", "--emit", "elf", "-o", "$dir/refused.o", file.clone()], 1)?
+            assert !std.sys.Fs.exists("$dir/refused.o")?
+            let _ = run_cli(bin, ["verify", "--hermetic", obj.clone(), "--against", file.clone(), "--cert", cert.clone()], 1)?
+        }
+
+        // Imported declarations are resolved within the workspace. Both
+        // unused imports and local calls are legal. Their source is checked
+        // even when no call will be linked.
+        let leaf = "$dir/leaf.mlw"
+        std.sys.write_text(leaf, "target x86_64; export bounded(n) proc child(n:u64)->u64 { loop {} }")?
+        for expr in ["n", "child(n)"] {
+            std.sys.write_text(file, "target x86_64; import \"leaf.mlw\"; export proc root(n:u64)->u64 { return $expr; }")?
+            let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 0)?
+            let _ = isolated_build(bin, ["--hermetic", "--emit", "elf", "--emit-cert", cert.clone(), "-o", obj.clone(), file.clone()], 0)?
+            let _ = run_cli(bin, ["verify", "--hermetic", obj.clone(), "--against", file.clone(), "--cert", cert.clone()], 0)?
+        }
+        std.sys.write_text(file, "target x86_64; import \"leaf.mlw\"; export proc root() {}")?
+        std.sys.write_text(leaf, "target x86_64; global state:[u8;1]; export proc child() {}")?
+        let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 1)?
+        let _ = isolated_build(bin, ["--hermetic", "--emit", "elf", "-o", "$dir/refused.o", file.clone()], 1)?
+    }
+}

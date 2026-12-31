@@ -139,6 +139,82 @@ theorem WireMachModule.toProgramModule_eq (m : WireMachModule) : m.toProgramModu
     ⟨m.imports, m.publicGlobals, m.procs.map (WireMachProc.toBundle m), m.stackBound⟩ :=
   m.program.property
 
+/-- MWP1 extension v1. Old policies have a bounded export count directly
+    after the fingerprint. The reserved 0xffffffff count introduces the new
+    fields before that count, so truncation cannot drop a restriction. -/
+structure ProcPolicy where
+  name : String
+  fuelReg : Option Reg
+
+structure ModulePolicy extends PublicPolicy where
+  hermetic : Bool := false
+  hasUnsafe : Bool := false
+  procs : List ProcPolicy := []
+
+def checkFuelBounded (fuelReg : Reg) (code : Array MachInsn) (invs : Array AbsState) : Bool :=
+  checkFuelProgram fuelReg (code.map (·.toInsn)) invs
+
+def writableArg : RegCap → Option RegionId
+  | .ptrRegion i _ true _ | .sliceRegion i _ _ true => some i
+  | _ => none
+
+def writableArgs (b : ProcBundle) (entry : AbsState) : List RegionId :=
+  [Reg.rdi, .rsi, .rdx, .rcx, .r8, .r9].filterMap (writableArg ∘ entry.regCaps) ++
+    b.cert.callerArgs.filterMap (writableArg ∘ Slot.cap ∘ CallerArg.slot)
+
+/-- Never give a callee write authority over a region outside the caller's
+    writable arguments. This checks the same region map as stepModule. -/
+def guestCall (m : ProgramModule) (a : AbsState) (allowed : List RegionId) (name : String) : Bool :=
+  match m.procs.find? (·.name == name) with
+  | none => false
+  | some c => match c.cert.invs[0]? with
+    | none => false
+    | some e => (writableArgs c e).all fun i =>
+      ((regionMap a e c).get i).any (allowed.contains ·)
+
+def guestInsn (m : ProgramModule) (b : ProcBundle) (a : AbsState)
+    (allowed : List RegionId) (i : Insn) : Bool :=
+  let store := fun op n => (accessRegion a op).any (allowed.contains ·) &&
+    checkAccessBytes b.cert.maxRid b.cert.globals a op true n
+  match i with
+  | .callSafe name io .. => !io && guestCall m a allowed name
+  | .ioSubmit .. | .ioReclaim .. | .unsafeOp => false
+  | .storeReg _ op _ | .storeImm _ op _ => store op op.width.bytes
+  | .vecStore _ v => if v.stack then v.inFrame a.spDelta else store v.addr v.size.bytes
+  | .maskedMove true lane _ k _ v =>
+    (accessRegion a v.addr).any (allowed.contains ·) && checkMasked a true lane k v
+  | .stackStore _ d push =>
+    let sp := if push then a.spDelta - 8 else a.spDelta
+    decide (-4096 ≤ sp ∧ 0 ≤ d ∧ sp + d + 8 ≤ 0)
+  | .stackZero n => decide (a.spDelta + n ≤ 0)
+  | .arrStore op .. => checkArray b.cert.arrays a op
+  | _ => true
+
+def hermeticProc (m : ProgramModule) (b : ProcBundle) : Bool :=
+  !b.io && !b.transfers && match b.cert.invs[0]? with
+  | none => false
+  | some e =>
+    let allowed := writableArgs b e
+    m.publicGlobals.all (fun g => !allowed.contains g.rid) &&
+    (List.range b.prog.size).all fun pc =>
+      match b.prog[pc]?, b.cert.invs[pc]? with
+      | some i, some a => guestInsn m b a allowed i
+      | _, _ => false
+
+def checkHermetic (p : ModulePolicy) (m : ProgramModule) : Bool :=
+  !p.hasUnsafe && p.imports.isEmpty && p.publicGlobals.all (!·.writable) &&
+  p.exports.all (!·.io) && m.imports.isEmpty && m.procs.all (hermeticProc m)
+
+def checkProcPolicy (m : WireMachModule) (x : ProcPolicy) : Bool :=
+  match x.fuelReg with
+  | none => true
+  | some r => m.procs.any fun b =>
+    b.name == x.name && checkFuelBounded r b.insns b.cert.invs &&
+    certifyProgram (b.insns.map (·.toInsn)) b.cert
+
+def checkSandbox (p : ModulePolicy) (m : WireMachModule) : Bool :=
+  (!p.hermetic || checkHermetic p m.toProgramModule) && p.procs.all (checkProcPolicy m)
+
 namespace CertWire
 open WireReader
 
@@ -261,9 +337,26 @@ private def args : WireDecode (List CallerArg) :=
 /-- MWP1 uses inline names, never IDs from the untrusted symbol table.
     The MWC1 fingerprint covers the shared cap, slot and global encodings.
     Both readers prepend caller arguments and globals in encounter order. -/
-def readPolicy : WireDecode PublicPolicy := do
+def readPolicy : WireDecode ModulePolicy := do
   guard ((← u32) == policyWireMagic)
   guard ((← u64) == certSchemaFingerprint)
+  let start ← get
+  let (hermetic, hasUnsafe, procs) ← if (← u32) == 0xffffffff then do
+    guard ((← byte) == 1)
+    let hermetic ← bit
+    let hasUnsafe ← bit
+    let procs ← facts 6 (do
+      let name ← symbol
+      let reg ← byte
+      let fuelReg ← if reg == 255 then pure none else do
+        let some r := Reg.ofNat? reg.toNat | failure
+        pure (some r)
+      return ProcPolicy.mk name fuelReg)
+    guard (procs.map ProcPolicy.name).Nodup
+    pure (hermetic, hasUnsafe, procs)
+  else do
+    set start
+    pure (false, false, [])
   let exports ← facts 16 (do
     return ExportPolicy.mk (← symbol) (← bit) (← cap) (← cap) (← cap) (← cap) (← cap) (← cap) (← args) (← bit) (← facts 4 nat))
   let imports ← facts 6 (do return ImportPolicy.mk (← symbol) (← bit))
@@ -276,7 +369,7 @@ def readPolicy : WireDecode PublicPolicy := do
     set { r with pos := r.pos + n }
     return (g, name, r.bytes.extract r.pos (r.pos + n)))
   guard ((← get).remaining == 0)
-  return { exports, imports, publicGlobals := statics.map Prod.fst, objects := statics.map Prod.snd }
+  return { exports, imports, publicGlobals := statics.map Prod.fst, objects := statics.map Prod.snd, hermetic, hasUnsafe, procs }
 
 /-- A body whose certificate still lacks the invariants to be derived. The
     postcondition of a call depends on the summaries of later procedures. -/
@@ -358,13 +451,16 @@ def certifyWire (bytes : ByteArray) : UInt32 :=
   | none => 2
   | some m => if certifyModule m then 0 else 1
 
-def decodePublicPolicy (bytes : ByteArray) : Option PublicPolicy := do
+def decodeModulePolicy (bytes : ByteArray) : Option ModulePolicy := do
   guard (bytes.size ≤ 128 * 1024 * 1024)
   return (← CertWire.readPolicy.run ⟨bytes, 0⟩).1
 
+def decodePublicPolicy (bytes : ByteArray) : Option PublicPolicy :=
+  (decodeModulePolicy bytes).map ModulePolicy.toPublicPolicy
+
 def certifyWireWithPolicy (policy cert : ByteArray) : UInt32 :=
-  match decodePublicPolicy policy, decodeCertModule cert with
-  | some p, some m => if checkModuleWithPolicy p m then 0 else 1
+  match decodeModulePolicy policy, decodeWireMachModule cert with
+  | some p, some m => if checkModuleWithPolicy p.toPublicPolicy m.toProgramModule && checkSandbox p m then 0 else 1
   | _, _ => 2
 
 -- One symbol "f", no imports/public globals, one exported procedure.

@@ -1612,7 +1612,9 @@ priv fn lower_proc_x86(
     }
 
     // Callee-saved pool for relocated fat-handle ABI params that cross calls/divs
-    let callee_pool: Vec<mallow.isa.MachReg> = [.Rbx, .R12, .R13, .R14, .R15, .Rbp]
+    let fuel = pr.fuel_reg()
+    let callee_pool: Vec<mallow.isa.MachReg> = [.Rbx, .R12, .R13, .R14, .R15]
+    if fuel.is_none() { callee_pool.push(.Rbp) }
     let reloc_callee_idx: u64 = 0
 
     for pi in 0..pr.abi_params.len() {
@@ -1932,6 +1934,7 @@ priv fn lower_proc_x86(
         | reg_bit_mask(.R10) | reg_bit_mask(.R11)
     let reserved_mask: u16 = reg_bit_mask(.Rax) | reg_bit_mask(.R10) | reg_bit_mask(.R11) | reg_bit_mask(.Rsp)
 
+    if fuel.is_some() { reserved_mask |= reg_bit_mask(.Rbp) }
     for rep in uncolored_reps {
         let ri = rep.to_u64()
         let forbidden: u16 = reserved_mask
@@ -2097,6 +2100,8 @@ priv fn lower_proc_x86(
 
     // Collect every callee-saved register actually used anywhere in `homes`
     let saved_regs: Vec<mallow.isa.MachReg> = []
+    // Save the counter first so its restore is immediately before RET.
+    if fuel.is_some() { saved_regs.push(.Rbp) }
     let used_callee_mask: u16 = 0
     for hp in homes {
         if hp.primary is .Reg(r0) && r0.is_callee_saved() {
@@ -2155,12 +2160,19 @@ priv fn lower_proc_x86(
     // 8. Emit prologue: push callee-saved regs + `sub rsp, frame_bytes`
     for r in saved_regs {
         b.insns.push(.StackStore { reg: r, disp: 0, is_push: true })
+        if r is .Rbp && fuel is .Some(i) {
+            let .Some(src) = mallow.isa.sysv_arg_reg(i) else { fail X86LowerError { message: "invalid fuel register" } }
+            b.insns.push(.MovReg { w: .W64, dst: .Rbp, src })
+        }
     }
     if frame_bytes > 0 {
         b.insns.push(.AdjRsp { delta: 0 - frame_bytes.to_i64() })
         // Cover the padded slot area before argument relocation. R11 is
         // caller-saved and never carries an incoming SysV argument.
         if pr.slots.any({ sl => sl.ty is .Array { .. } || !(narrow_norm_for_ty(sl.ty) is .None) }) {
+            if fuel.is_some() {
+                fail X86LowerError { message: "bounded cannot use a stack initializer with an implicit machine loop" }
+            }
             b.insns.push(.StackZero { bytes: slots_end_frame })
         }
     }
@@ -2215,7 +2227,7 @@ priv fn lower_proc_x86(
         } else {
             false
         }
-        if !has_live_op && !has_live_arg_in[bi] {
+        if !has_live_op && !has_live_arg_in[bi] && !(fuel.is_some() && fuel_body(blk.label)) {
             let out_cnt: u32 = 0
             let only_dst: Option<u32> = .None
             for edge in pr.edges {
@@ -2305,6 +2317,7 @@ priv fn lower_proc_x86(
     // DFS covers all reachable successors. A loop without a break can
     // leave a synthetic return block with no predecessors or saved frame.
 
+    let exhausted: Vec<u64> = []
     // Lower every non-trampoline basic block & its outgoing CFG edges in hot-first order
     for oi in 0..emit_order.len() {
         let bi = emit_order[oi]
@@ -2312,11 +2325,26 @@ priv fn lower_proc_x86(
         // canonical ABI entry distinct from the loop's inductive invariant.
         if b.insns.is_empty() && loop_depths[bi] > 0 { b.insns.push(.Nop) }
         b.block_start_pc[bi] = b.insns.len().to_u32()
+        // Charge once per entered iteration, after the source condition.
+        // This includes empty bodies and all continue paths.
+        if fuel.is_some() && fuel_body(pr.blocks[bi].label) {
+            b.insns.push(.CmpImm { w: .W64, lhs: .Rbp, imm: 0 })
+            exhausted.push(b.insns.len())
+            b.insns.push(.Jcc { cond: .Eq, target_pc: 0 })
+            b.insns.push(.AluImm { op: .Sub, w: .W64, dst: .Rbp, imm: 1 })
+        }
         let next_live = if oi + 1 < emit_order.len() { emit_order[oi + 1] } else { nb }
         emit_block_x86(mut b, bi, next_live, tramp_final, dead_ops)?
-        if oi > 0 && loop_depths[bi] > 0 && !(pr.kind is .Unsafe) && !pr.has_unsafe_block {
+        if fuel.is_none() && oi > 0 && loop_depths[bi] > 0 && !(pr.kind is .Unsafe) && !pr.has_unsafe_block {
             rotate_counted_loop(mut b, emit_order[oi - 1], bi, next_live)
         }
+    }
+
+    if !exhausted.is_empty() {
+        let exit_pc = b.insns.len().to_u32()
+        patch_jcc_list(mut b, exhausted, exit_pc)
+        b.insns.push(.MovImm { w: .W32, dst: .Rax, imm: 0 })
+        emit_epilogue_and_ret(mut b)
     }
 
     // 4b. Every failed export `requires` guard stops at one cold `ud2`. Returning
@@ -2388,7 +2416,10 @@ priv fn lower_proc_x86(
         }
         .Unsafe { declared, insns: unsafe_insns }
     } else {
-        fold_zero_idioms(mut b.insns)
+        if fuel.is_none() { fold_zero_idioms(mut b.insns) }
+        else if b.insns.any({ i => i is .CallSafe { .. } | .Trap }) {
+            fail X86LowerError { message: "bounded cannot contain calls or trapping checks" }
+        }
         .Safe(b.insns)
     }
     X86Proc {
@@ -2412,6 +2443,10 @@ priv fn lower_proc_x86(
         stack_callees: b.stack_callees
         pc_labels: b.pc_labels
     }
+}
+
+priv fn fuel_body(label: str) -> bool {
+    label == "while_body" || label == "for_body" || label == "loop_head"
 }
 
 // The preceding block must be exactly cmp + jcc exit, falling through

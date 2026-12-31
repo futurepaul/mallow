@@ -410,10 +410,20 @@ def checkAccessBytes (maxRid : Nat) (globals : List GlobalSpec) (abs : AbsState)
                       abs.scaledBy.any (fun p => p.scaled == abs.regVals ix &&
                         p.stride == es && decide (p.extra + dispNat + accBytes ≤ es) && checkSlack abs p.idx lenVal 1))
 
-theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
+def regionOf : RegCap → Option RegionId
+  | .scalar | .rawPtr => none
+  | .optPtr rid .. | .ptrRegion rid .. | .sliceRegion rid .. => some rid
+
+def accessRegion (a : AbsState) (m : MemOp) : Option RegionId :=
+  m.global.orElse fun _ => m.base.bind (regionOf ∘ a.regCaps)
+
+/-- Retain the identity of the authorizing capability as well as the bounds.
+    A valid access in some unrelated region would not establish confinement. -/
+theorem checkAccessBytes_region {maxRid globals s abs env memOp isWrite accBytes}
     (hs : Satisfies maxRid globals s abs env)
     (hchk : checkAccessBytes maxRid globals abs memOp isWrite accBytes = true) :
-    (findValidRegion s.mem (evalMemAddr s.regs s.mem memOp) accBytes isWrite maxRid).isSome = true := by
+    ∃ rid, accessRegion abs memOp = some rid ∧ rid < maxRid ∧
+      s.mem.canAccess rid (evalMemAddr s.regs s.mem memOp) accBytes isWrite = true := by
   unfold checkAccessBytes at hchk
   split at hchk
   · simp at hchk
@@ -443,7 +453,7 @@ theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
                   rcases hwr with h | h
                   · exact Or.inl h
                   · exact Or.inr (hr_wr h)
-                apply findValidRegion_isSome hlt
+                refine ⟨gid, by simp [accessRegion, hglob], hlt, ?_⟩
                 unfold evalMemAddr
                 simp only [hglob, hr_reg, hdisp_eq]
                 rw [← hf] at hidxChk
@@ -470,7 +480,7 @@ theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
                   rcases hwr with h | h
                   · exact Or.inl h
                   · exact Or.inr (hr_wr h)
-                apply findValidRegion_isSome hlt
+                refine ⟨rid, by simp [accessRegion, hglob, hbase, hrc, regionOf], hlt, ?_⟩
                 unfold evalMemAddr
                 simp only [hglob, hbase, hr_base, hdisp_eq]
                 rw [← hf] at hidxChk
@@ -488,7 +498,7 @@ theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
                   rcases hwr with h | h
                   · exact Or.inl h
                   · exact Or.inr (hr_wr h)
-                apply findValidRegion_isSome hlt
+                refine ⟨rid, by simp [accessRegion, hglob, hbase, hrc, regionOf], hlt, ?_⟩
                 unfold evalMemAddr
                 simp only [hglob, hbase, hr_base, hdisp_eq]
                 cases hix : memOp.index with
@@ -516,6 +526,13 @@ theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
                         memOp.disp.toNat accBytes _ 1 (by omega) (by decide)
                         (Or.inr (by simp [hf, rawWriteOK]))
 
+theorem checkAccessBytes_sound {maxRid globals s abs env memOp isWrite accBytes}
+    (hs : Satisfies maxRid globals s abs env)
+    (hchk : checkAccessBytes maxRid globals abs memOp isWrite accBytes = true) :
+    (findValidRegion s.mem (evalMemAddr s.regs s.mem memOp) accBytes isWrite maxRid).isSome = true := by
+  obtain ⟨_, _, lt, ok⟩ := checkAccessBytes_region hs hchk
+  exact findValidRegion_isSome lt ok
+
 def checkMemAccess (maxRid : Nat) (globals : List GlobalSpec) (abs : AbsState)
     (m : MemOp) (wr : Bool) : Bool :=
   checkAccessBytes maxRid globals abs m wr m.width.bytes
@@ -525,10 +542,6 @@ theorem checkMemAccess_sound {maxRid globals s abs env memOp isWrite}
     (hchk : checkMemAccess maxRid globals abs memOp isWrite = true) :
     (findValidRegion s.mem (evalMemAddr s.regs s.mem memOp) memOp.width.bytes isWrite maxRid).isSome = true :=
   checkAccessBytes_sound hs hchk
-
-def regionOf : RegCap → Option RegionId
-  | .scalar | .rawPtr => none
-  | .optPtr rid .. | .ptrRegion rid .. | .sliceRegion rid .. => some rid
 
 /-- Calls return their borrows. The linker checks retained globals separately. -/
 def callLive (a : AbsState) (_io : Bool) (_args : List CallArgCheck) : List RegionId :=

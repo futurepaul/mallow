@@ -2437,3 +2437,89 @@ test "video AVX2 kernels match scalar C across both 128-bit halves" {
             """)?
     }
 }
+
+test "MWP1 hermetic rejects writable globals, externs, IO and unsafe declarations in Lean" {
+    provide { MwCert } {
+        for src in [
+            "global state: [u64; 1]; export proc f() {}",
+            "extern proc hook(); export proc f() {}",
+            "export io proc f() {}",
+            "io proc hidden() {} export proc f() {}",
+            "layout Cell { n:u64 } export io proc f(p:mut ptr<Cell>) { io_submit(comp:p); io_reclaim(comp:p); }"
+        ] {
+            let c = mallow.ir.compile_to_ir("target x86_64; $src", .None)
+            assert c.diags.is_empty()
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            let elf = mallow.emit.emit_x86_elf64(xm)?
+            let ordinary = public_policy_wire(c.ir)
+            assert check_object_wire_inproc(ordinary, cert.cert_wire, elf) is .Ok
+            let strict = public_policy_wire(c.ir, true)
+            assert check_cert_wire_inproc(strict, cert.cert_wire) is .Rejected
+            assert check_object_wire_inproc(strict, cert.cert_wire, elf) is .Rejected
+        }
+        // Unsafe bodies cannot be represented in a safe certificate. Even a
+        // matching, pure object cannot satisfy a policy with unsafe source.
+        let (_, cert, elf) = generated_object()?
+        for body in ["unsafe proc raw() { syscall; }", "proc mixed() { <Unsafe> nop; </Unsafe> }"] {
+            let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {} $body", .None)
+            assert c.diags.is_empty()
+            assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, elf) is .Ok
+            assert check_object_wire_inproc(public_policy_wire(c.ir, true), cert.cert_wire, elf) is .Rejected
+        }
+    }
+}
+
+test "MWP1 fuel rejects a missing or increasing debit even with matching ELF and invariants" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export bounded(f) proc spin(x:u64, f:u64) -> u64 { loop {} }", .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let .Safe(original) = xm.procs[0].body.clone() else { assert false; return }
+        let strict = public_policy_wire(c.ir, true)
+        let plain = encode_x86_policy(extract_source_policy(c.ir))
+        for change in 0..3 {
+            let code = original.clone()
+            let found = false
+            for i in 0..code.len() {
+                if code[i] is .AluImm { op: .Sub, dst: .Rbp, imm: 1, .. } {
+                    found = true
+                    if change == 1 { code[i] = .Nop }
+                    if change == 2 { code[i] = .AluImm { op: .Add, w: .W64, dst: .Rbp, imm: 1 } }
+                }
+            }
+            assert found
+            xm.procs[0].body = .Safe(move code)
+            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+            let elf = mallow.emit.emit_x86_elf64(xm)?
+            assert check_object_wire_inproc(plain, cert.cert_wire, elf) is .Ok
+            for policy in [strict.clone(), public_policy_wire(c.ir)] {
+                let verdict = check_object_wire_inproc(policy, cert.cert_wire, elf)
+                assert verdict == check_cert_wire_inproc(policy, cert.cert_wire)
+                if change == 0 { assert verdict is .Ok } else { assert verdict is .Rejected }
+            }
+        }
+    }
+}
+
+test "bounded validates argument placement, effects and return type, and formats canonically" {
+    let src = "target x86_64; export bounded (fuel) proc spin(out: mut slice<u64>, fuel: u64) -> () { while true {} }"
+    let .Ok(fmt) = mallow.syntax.format_source(src) else { assert false; return }
+    assert fmt.contains("export bounded(fuel) proc spin")
+    assert mallow.syntax.format_source(fmt) is .Ok(again) && again == fmt
+    let c = mallow.ir.compile_to_ir(fmt, .None)
+    assert c.diags.is_empty() && c.ir.procs[0].fuel_reg() == .Some(2)
+    for decl in [
+        "bounded(f) proc bad(n:u64) {}",
+        "bounded(f) proc bad(f:i64) {}",
+        "bounded(f) proc bad(a:slice<u8>, b:slice<u8>, c:slice<u8>, f:u64) {}",
+        "bounded(f) proc bad(f:u64) -> bool { return true; }",
+        "bounded(f) proc bad(f:u64) { while true { f += 1; } }",
+        "bounded(f) proc bad(f:u64) { bad(f); }",
+        "proc wait() { loop {} } bounded(f) proc bad(f:u64) { wait(); }",
+        "extern proc foreign(); bounded(f) proc bad(f:u64) { foreign(); }",
+        "bounded(f) proc bad(f:u64) { <Unsafe> nop; </Unsafe> }"
+    ] {
+        assert !mallow.ir.compile_to_ir("target x86_64; $decl", .None).diags.is_empty()
+    }
+}

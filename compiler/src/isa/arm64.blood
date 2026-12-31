@@ -131,6 +131,10 @@ pub fn lookup_arm64_safe_insn(mnem: str) -> Option<Arm64InsnSpec> {
         || mnem == "bic" || mnem == "lsl" || mnem == "lsr" || mnem == "asr" || mnem == "ror" {
         return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: false })
     }
+    if mnem != "tbl2" && (arm64_neon(mnem).is_some() || arm64_vshift(mnem).is_some() || mnem == "ext") {
+        let count: u8 = if mnem == "ext" { 4 } else if mnem == "uxtl" { 2 } else { 3 }
+        return .Some(Arm64InsnSpec { class: .VecPure, min_ops: count, max_ops: count, needs_crc32: false, clobbers_flags: false })
+    }
     if arm64_crypto2(mnem).is_some() || arm64_crypto3(mnem).is_some() {
         let count: u8 = if arm64_crypto2(mnem).is_some() { 2 } else { 3 }
         return .Some(Arm64InsnSpec { class: .VecPure, min_ops: count, max_ops: count, needs_crc32: false, clobbers_flags: false })
@@ -410,10 +414,27 @@ pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
         .Fcmp { w, n, m } => "fcmp ${w.freg(n)}, ${if m is .Some(v) { w.freg(v) } else { "#0.0" }}"
         .FromF { w, d, n } => "fmov ${w.reg(d)}, ${w.freg(n)}"
         .Fcvtz { w, iw, unsigned, d, n } => "${if unsigned { "fcvtzu" } else { "fcvtzs" }} ${iw.reg(d)}, ${w.freg(n)}"
-        .Neon { op, d, n, m } => {
-            let name = op.name()
-            let lanes = if name.ends_with("16b") { "16b" } else { "4s" }
-            "${name.replace(lanes, "")} v${d.code()}.$lanes, v${n.code()}.$lanes, v${m.code()}.$lanes"
+        .Neon { op, arr, d, n, m } => {
+            let src = arr.suffix()
+            let dst = neon_dst(op, arr).suffix()
+            if op is .Tbl | .Tbl2 {
+                let extra = if op is .Tbl2 { ", v${(n.code() + 1) % 32}.16b" } else { "" }
+                "tbl v${d.code()}.$dst, {v${n.code()}.16b$extra}, v${m.code()}.$src"
+            } else {
+                "${op.name()} v${d.code()}.$dst, v${n.code()}.$src, v${m.code()}.$src"
+            }
+        }
+        .ExtractV { full, d, n, m, k } => {
+            let a = if full { "16b" } else { "8b" }
+            "ext v${d.code()}.$a, v${n.code()}.$a, v${m.code()}.$a, #$k"
+        }
+        .ShiftV { op, d, n, imm } => {
+            let low: Arm64Lanes = if imm < 16 { .B8 } else if imm < 32 { .H4 } else { .S2 }
+            let wide = low.widen().suffix()
+            if op is .Uxtl { "uxtl v${d.code()}.$wide, v${n.code()}.${low.suffix()}" } else {
+                let dst = if op is .Sqrshrun2 { low.upper() } else { low }
+                "${op.name()} v${d.code()}.${dst.suffix()}, v${n.code()}.$wide, #${low.bits() * 2 - imm}"
+            }
         }
         .Bitop { op, w, d, n } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}"
         .Vec8 { op: .Cnt, d, n } => "cnt v${d.code()}.8b, v${n.code()}.8b"
@@ -509,6 +530,112 @@ priv fn asm_vector(s: str, prefix: str, suffix: str) -> Arm64VReg fails { Arm64A
     asm_some(arm64_vreg(asm_some(parsed)?))?
 }
 
+priv fn Arm64Lanes.suffix(a: Arm64Lanes) -> str {
+    match a {
+        .B8 => "8b", .H4 => "4h", .S2 => "2s", .B16 => "16b", .H8 => "8h", .S4 => "4s", .D2 => "2d"
+    }
+}
+
+priv fn Arm64Lanes.upper(a: Arm64Lanes) -> Arm64Lanes {
+    match a { .B8 => .B16, .H4 => .H8, .S2 => .S4, _ => a }
+}
+
+priv fn Arm64Lanes.widen(a: Arm64Lanes) -> Arm64Lanes {
+    match a { .B8 | .B16 => .H8, .H4 | .H8 => .S4, _ => .D2 }
+}
+
+priv fn neon_dst(op: Arm64Neon, a: Arm64Lanes) -> Arm64Lanes {
+    match op {
+        .Umull | .Umull2 | .Umlal | .Umlsl | .Smlal => a.widen()
+        .Udot | .Usdot => if a.full() { .S4 } else { .S2 }
+        _ => a
+    }
+}
+
+pub fn arm64_neon_reads_dst(op: str) -> bool {
+    if arm64_neon(op) is .Some(kind) { kind.readsDst() } else { op == "sqrshrun2" }
+}
+
+pub fn arm64_feature(op: str) -> str {
+    match op {
+        "aese" | "aesmc" => "aes"
+        "pmull" | "pmull2" => "pmull"
+        "sha256h" | "sha256h2" | "sha256su0" | "sha256su1" => "sha2"
+        "udot" => "dotprod"
+        "usdot" => "i8mm"
+        _ => ""
+    }
+}
+
+// Preserve both table inputs independently until register allocation.
+pub fn arm64_neon_parts(op: str, operands: Vec<str>) -> Option<Vec<str>> {
+    let parts: Vec<str> = []
+    if op == "tbl" && operands.len() != 3 { return .None }
+    for i in 0..operands.len() {
+        let p = operands[i].replace("# ", "#").replace(".16 b", ".16b").replace(".8 b", ".8b")
+            .replace(".8 h", ".8h").replace(".4 h", ".4h").replace(".4 s", ".4s").replace(".2 s", ".2s").replace(".2 d", ".2d")
+        if op == "tbl" && i == 1 {
+            if !p.starts_with("{") || !p.ends_with("}") { return .None }
+            let table = p[1..p.len() - 1].clone().split(",")
+            if table.is_empty() || table.len() > 2 { return .None }
+            for t in table { parts.push(t.trim()) }
+        } else { parts.push(p) }
+    }
+    .Some(parts)
+}
+
+priv fn asm_arr(p: str) -> Arm64Lanes fails { Arm64AsmError } {
+    let pair = p.split(".")
+    asm_need(pair.len() == 2 && !pair[0].is_empty())?
+    for a in [Arm64Lanes.B8, .H4, .S2, .B16, .H8, .S4, .D2] {
+        if a.suffix() == pair[1] { return a }
+    }
+    fail Arm64AsmError {}
+}
+
+// Leases and physical operands go through the same shape and immediate checks.
+pub fn arm64_neon_insn(op: str, p: Vec<str>, regs: Vec<Arm64VReg>) -> Option<Arm64Insn> {
+    let result: Option<Arm64Insn> = try asm_neon(op, p, regs)
+    if result is .Some(x) && x.encode().is_some() { result } else { .None }
+}
+
+priv fn asm_neon(op: str, p: Vec<str>, regs: Vec<Arm64VReg>) -> Arm64Insn fails { Arm64AsmError } {
+    asm_need(p.len() >= 2 && regs.len() >= 2)?
+    let dst = asm_arr(p[0])?
+    let src = asm_arr(p[1])?
+    let (d, n) = (regs[0], regs[1])
+    if op == "mov" {
+        asm_need(p.len() == 2 && dst == src)?
+        return .Neon { op: .Orr, arr: src, d, n, m: n }
+    }
+    if arm64_vshift(op) is .Some(kind) {
+        if kind is .Uxtl {
+            asm_need(p.len() == 2 && !src.full() && dst == src.widen())?
+            return .ShiftV { op: kind, d, n, imm: src.bits() }
+        }
+        asm_need(p.len() == 3 && dst.bits() < 64 && dst.full() == (kind is .Sqrshrun2) && src == dst.widen())?
+        let k = asm_int(p[2], 1, dst.bits().to_i64())?.to_u32()
+        return .ShiftV { op: kind, d, n, imm: dst.bits() * 2 - k }
+    }
+    asm_need(p.len() >= 3 && regs.len() >= 3)?
+    let m = regs[2]
+    if op == "ext" {
+        asm_need(p.len() == 4 && dst.bits() == 8 && dst == src && dst == asm_arr(p[2])?)?
+        return .ExtractV { full: dst.full(), d, n, m, k: asm_int(p[3], 0, 15)?.to_u32() }
+    }
+    if op == "tbl" {
+        asm_need((p.len() == 3 || p.len() == 4) && regs.len() == p.len() && src is .B16 && dst == asm_arr(p[p.len() - 1])?)?
+        if p.len() == 4 {
+            asm_need(asm_arr(p[2])? is .B16 && m.code() == (n.code() + 1) % 32)?
+            return .Neon { op: .Tbl2, arr: dst, d, n, m: regs[3] }
+        }
+        return .Neon { op: .Tbl, arr: dst, d, n, m }
+    }
+    let kind = asm_some(arm64_neon(op))?
+    asm_need(!(kind is .Tbl2) && p.len() == 3 && src == asm_arr(p[2])? && dst == neon_dst(kind, src))?
+    .Neon { op: kind, arr: src, d, n, m }
+}
+
 priv fn asm_freg(s: str) -> (Arm64VReg, Arm64Width) fails { Arm64AsmError } {
     if s.starts_with("d") { (asm_vector(s, "d", "")?, .W64) } else { (asm_vector(s, "s", "")?, .W32) }
 }
@@ -576,10 +703,12 @@ priv fn asm_insn(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
     if op == "cnt" && len == 2 { return .Vec8 { op: .Cnt, d: asm_vector(p[0], "v", ".8b")?, n: asm_vector(p[1], "v", ".8b")? } }
     if op == "addv" && len == 2 { return .Vec8 { op: .Addv, d: asm_vector(p[0], "b", "")?, n: asm_vector(p[1], "v", ".8b")? } }
     if p[0].starts_with("v") {
-        asm_need(len == 3)?
-        let lanes = if p[0].ends_with(".16b") { "16b" } else { "4s" }
-        return .Neon { op: asm_some(arm64_neon("$op$lanes"))?, d: asm_vector(p[0], "v", ".$lanes")?,
-            n: asm_vector(p[1], "v", ".$lanes")?, m: asm_vector(p[2], "v", ".$lanes")? }
+        let parts = asm_some(arm64_neon_parts(op, p))?
+        let regs: Vec<Arm64VReg> = []
+        for part in parts {
+            if !part.starts_with("#") { regs.push(asm_vector(part.split(".")[0], "v", "")?) }
+        }
+        return asm_neon(op, parts, regs)?
     }
     if op.starts_with("f") || op == "scvtf" || op == "ucvtf" { return asm_fp(op, p)? }
     asm_integer(op, p)?

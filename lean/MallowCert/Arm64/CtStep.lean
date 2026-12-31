@@ -39,8 +39,10 @@ def update (p : Arm64Policy) (a : Flow) : Arm64Insn → Option Flow
   | .crypto3 op d n m =>
     let src := flowJoin (a.v n) (a.v m)
     some (a.putV d (if op == .pmull || op == .pmull2 then src else flowJoin (a.v d) src))
-  | .neon _ d n m =>
-    some (a.putV d (flowJoin (a.v d) (flowJoin (a.v n) (a.v m))))
+  | .neon op _ d n m =>
+    some (a.putV d (flowJoin (a.v d) (flowJoin (a.v n) (flowJoin (a.v m) (a.v (tableNext op n))))))
+  | .extractV _ d n m _ => some (a.putV d (flowJoin (a.v n) (a.v m)))
+  | .shiftV _ d n _ => some (a.putV d (flowJoin (a.v d) (a.v n)))
   | .fcvtz _ _ _ d _ => a.write d .priv
   | .fromF _ d n => a.write d (a.v n)
   | .fp _ d (.bits n) => some (a.putV d (a.x n))
@@ -259,7 +261,12 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e) (st
     cases ok; apply h'.putV
     intro hl
     simp only [flowJoin_pub] at hl
-    rw [h.v _ hl.1,h.v _ hl.2.1,h.v _ hl.2.2]
+    rw [h.v _ hl.1,h.v _ hl.2.1,h.v _ hl.2.2.1,h.v _ hl.2.2.2]
+  case extractV | shiftV =>
+    cases ok; apply h'.putV
+    intro hl
+    simp only [flowJoin_pub] at hl
+    rw [h.v _ hl.1,h.v _ hl.2]
   case madd =>
     apply h'.write ok
     intro hl

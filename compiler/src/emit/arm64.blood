@@ -231,7 +231,7 @@ priv fn arm64_is_inline_intrinsic(callee: str) -> bool {
 }
 
 priv fn arm64_is_fp_ty(ty: mallow.ir.IrType) -> bool {
-    ty is .Prim(.F32 | .F64)
+    ty is .Prim(.F32 | .F64 | .V128)
 }
 
 priv fn arm64_fp_width(pr: mallow.ir.IrProc, vid: u32) -> mallow.isa.Arm64Width {
@@ -265,7 +265,9 @@ priv fn arm64_abi(darwin: bool) -> mallow.ir.AbiKind {
 priv fn arm64_shape(ty: mallow.ir.IrType) -> mallow.ir.AbiParamShape {
     if ty.is_fat_handle() { return .Slice }
     if ty is .Prim(.F32) { return .Scalar(.F32) }
-    if ty is .Prim(.F64) { return .Scalar(.F64) }
+    // A short vector takes one FP register. Lowering rejects a stack
+    // vector parameter until the wire can describe a 16-byte argument.
+    if ty is .Prim(.F64 | .V128) { return .Scalar(.F64) }
     match arm64_arg_bytes(ty) {
         1 => .Scalar(.U8)
         2 => .Scalar(.U16)
@@ -441,6 +443,9 @@ priv fn arm64_needed_values(b: Arm64Builder, elided: Set<u64>) -> Vec<bool> {
     let n = b.pr.vals.len()
     let sources: Vec<Vec<u32>> = Vec.filled(n, [])
     let work: Vec<u32> = []
+    // In-place SIMD operands use the lexical vector key rather than an SSA
+    // input. RegFlow tracks their individual reads, writes and dead copies.
+    for v in b.pr.vals { if v.ty is .Prim(.V128) { work.push(v.id.idx) } }
     for oi in 0..b.pr.ops.len() {
         let op = b.pr.ops[oi]
         if elided.contains(oi) { continue }
@@ -645,7 +650,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     let ints = arm64_allocate(b.ints, caller, callee, move pinned)
     let fps = arm64_allocate(b.fps, caller_fp, [], move pinned_fp)
 
-    let frame = Arm64SpillFrame { next: spill_base, slots: Map.new() }
+    let frame = Arm64SpillFrame { next: spill_base, slots: Map.new(), vectors: pr.vals.any({ v => v.ty is .Prim(.V128) }) }
     for p in params {
         // An incoming stack word stays where the caller put it.
         let vi = p.val.idx.to_u64()
@@ -807,7 +812,7 @@ priv fn arm64_without(pool: Vec<u8>, named: Set<u8>, abi: bool) -> Vec<u8> {
 }
 
 // Frame words for the spill slots that a value really occupies.
-priv struct Arm64SpillFrame { next: u32, slots: Map<(bool, u32), u32> }
+priv struct Arm64SpillFrame { next: u32, slots: Map<(bool, u32), u32>, vectors: bool }
 
 priv fn arm64_assigned(mut frame: Arm64SpillFrame, h: Arm64Home, bank: RegAllocation, fp: bool, known: Option<i64>) -> Arm64Home {
     let .Virtual(n) = h else { return h }
@@ -817,8 +822,11 @@ priv fn arm64_assigned(mut frame: Arm64SpillFrame, h: Arm64Home, bank: RegAlloca
         .Slot(s) => {
             if known is .Some(k) { return .Imm(k) }
             if frame.slots.get_cloned((fp, s)) is .Some(off) { return .FrameSlot(off) }
-            let off = frame.next
-            frame.next += 8
+            // A reused FP slot must fit the largest occupant even when
+            // the first occupant was a scalar.
+            let size: u32 = if fp && frame.vectors { 16 } else { 8 }
+            let off = mallow.ir.align_up_u32(frame.next, size)
+            frame.next = off + size
             frame.slots.insert((fp, s), off)
             .FrameSlot(off)
         }
@@ -917,7 +925,7 @@ priv fn arm64_enter(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>) {
     for p in params {
         let home = b.homes[p.val.idx.to_u64()]
         let src = arm64_param_home(p.loc, p.ty)
-        let kind: Arm64MoveKind = if arm64_is_fp_ty(p.ty) { .Fp(arm64_fp_width(b.pr, p.val.idx)) }
+        let kind: Arm64MoveKind = if arm64_is_fp_ty(p.ty) { arm64_fp_move(b.pr, p.val.idx) }
             else if src is .CallerStack(_, _) { .Word } else { arm64_move_kind(p.ty) }
         moves.push(Arm64Move { dst: home.primary, src, kind })
         if b.recording && src is .Reg(r) { b.ints.write(r.code()) }
@@ -1126,6 +1134,39 @@ priv fn arm64_store_home(mut b: Arm64Builder, src: mallow.isa.Arm64Reg, h: Arm64
     }
 }
 
+// AAPCS64 preserves only the low half of v8..v15. The allocator has
+// no callee-saved FP homes, so a Q live through a call spills all 16 bytes.
+priv fn arm64_load_q(mut b: Arm64Builder, h: Arm64Home, d: mallow.isa.Arm64VReg) {
+    match h {
+        .FpReg(n) => if n != d { b.code.push(.Neon { op: .Orr, arr: .B16, d, n, m: n }) }
+        .FrameSlot(off) => {
+            let at = arm64_sp_offset(mut b, off, 16)
+            b.code.push(.LdrQ { t: d, n: .Sp, off: at })
+        }
+        .Virtual(n) => b.fps.read(n)
+        _ => arm64_no_home(mut b)
+    }
+}
+
+priv fn arm64_q_reg(mut b: Arm64Builder, h: Arm64Home, scratch: mallow.isa.Arm64VReg) -> mallow.isa.Arm64VReg {
+    if h is .FpReg(s) { return s }
+    arm64_load_q(mut b, h, scratch)
+    scratch
+}
+
+priv fn arm64_store_q(mut b: Arm64Builder, src: mallow.isa.Arm64VReg, h: Arm64Home) {
+    match h {
+        .FpReg(d) => arm64_load_q(mut b, .FpReg(src), d)
+        .FrameSlot(off) => {
+            let at = arm64_sp_offset(mut b, off, 16)
+            b.code.push(.StrQ { t: src, n: .Sp, off: at })
+        }
+        .Virtual(n) => b.fps.write(n)
+        .Unread => {}
+        _ => arm64_no_home(mut b)
+    }
+}
+
 priv fn arm64_load_fp_home(mut b: Arm64Builder, w: mallow.isa.Arm64Width, h: Arm64Home, dst: mallow.isa.Arm64VReg) {
     match h {
         .FpReg(s) => if s != dst { b.code.push(.Fp { w, d: dst, expr: .Unary { op: .Mov, n: s } }) }
@@ -1171,6 +1212,11 @@ priv enum Arm64MoveKind {
     // Extend from the ABI form of a narrow integer.
     Narrow(mallow.syntax.PrimType)
     Fp(mallow.isa.Arm64Width)
+    Q
+}
+
+priv fn arm64_fp_move(pr: mallow.ir.IrProc, v: u32) -> Arm64MoveKind {
+    if pr.vals[v.to_u64()].ty is .Prim(.V128) { .Q } else { .Fp(arm64_fp_width(pr, v)) }
 }
 
 @derive(Copy)
@@ -1213,12 +1259,12 @@ priv fn arm64_moves(mut b: Arm64Builder, moves: Vec<Arm64Move>) {
             if m.dst is .Unread { continue }
             match (arm64_flow_id(m.dst), arm64_flow_id(m.src)) {
                 (.Some(d), .Some(s)) => match m.kind {
-                    .Fp(_) => b.fps.transfer(d, s)
+                    .Fp(_) | .Q => b.fps.transfer(d, s)
                     .Word => b.ints.transfer(d, s)
                     .Narrow(_) => { b.ints.read(s); b.ints.write(d); b.ints.hint(d, s) }
                 }
-                (.Some(d), .None) => if m.kind is .Fp(_) { b.fps.write(d) } else { b.ints.write(d) }
-                (.None, .Some(s)) => if m.kind is .Fp(_) { b.fps.read(s) } else { b.ints.read(s) }
+                (.Some(d), .None) => if m.kind is .Fp(_) | .Q { b.fps.write(d) } else { b.ints.write(d) }
+                (.None, .Some(s)) => if m.kind is .Fp(_) | .Q { b.fps.read(s) } else { b.ints.read(s) }
                 (.None, .None) => {}
             }
         }
@@ -1242,7 +1288,10 @@ priv fn arm64_moves(mut b: Arm64Builder, moves: Vec<Arm64Move>) {
             let held = blocked[0].dst
             for i in 0..blocked.len() {
                 if blocked[i].src != held { continue }
-                if blocked[i].kind is .Fp(w) {
+                if blocked[i].kind is .Q {
+                    arm64_load_q(mut b, held, .V17)
+                    blocked[i].src = .FpReg(.V17)
+                } else if blocked[i].kind is .Fp(w) {
                     arm64_load_fp_home(mut b, w, held, .V17)
                     blocked[i].src = .FpReg(.V17)
                 } else {
@@ -1257,6 +1306,10 @@ priv fn arm64_moves(mut b: Arm64Builder, moves: Vec<Arm64Move>) {
 
 priv fn arm64_move(mut b: Arm64Builder, m: Arm64Move) {
     match m.kind {
+        .Q => if m.dst is .FpReg(d) { arm64_load_q(mut b, m.src, d) } else {
+            let s = arm64_q_reg(mut b, m.src, .V16)
+            arm64_store_q(mut b, s, m.dst)
+        }
         .Fp(w) => if m.dst is .FpReg(d) { arm64_load_fp_home(mut b, w, m.src, d) } else {
             let s = arm64_fp_home_to_reg(mut b, w, m.src, .V16)
             arm64_store_fp_home(mut b, w, s, m.dst)
@@ -1335,7 +1388,7 @@ priv fn arm64_edge_moves(b: Arm64Builder, ei: u64, keep_self: bool = false) -> V
         let a = e.args[k].idx
         let p = params[k].idx
         let dst = b.homes[p.to_u64()]
-        let kind: Arm64MoveKind = if arm64_is_fp_val(b.pr, p) { .Fp(arm64_fp_width(b.pr, p)) } else { .Word }
+        let kind: Arm64MoveKind = if arm64_is_fp_val(b.pr, p) { arm64_fp_move(b.pr, p) } else { .Word }
         let m = Arm64Move { dst: dst.primary, src: arm64_source(b, a), kind }
         if !(m.dst is .Unread) && (keep_self || m.dst != m.src) { out.push(m) }
         if dst.aux is .Some(da) && b.homes[a.to_u64()].aux is .Some(sa) && !(da is .Unread) && (keep_self || da != sa) {
@@ -1349,7 +1402,7 @@ priv fn arm64_record_edge(mut b: Arm64Builder, ei: u64) {
     let ints: Vec<(u32, u32)> = []
     let fps: Vec<(u32, u32)> = []
     for m in arm64_edge_moves(b, ei, true) {
-        if m.dst is .Virtual(d) && m.src is .Virtual(s) { if m.kind is .Fp(_) { fps.push((d, s)) } else { ints.push((d, s)) } }
+        if m.dst is .Virtual(d) && m.src is .Virtual(s) { if m.kind is .Fp(_) | .Q { fps.push((d, s)) } else { ints.push((d, s)) } }
     }
     let e = b.pr.edges[ei]
     b.ints.edge(e.from.idx.to_u64(), e.to.idx.to_u64(), ints)
@@ -1907,8 +1960,9 @@ priv fn arm64_call(mut b: Arm64Builder, callee: str, args: Vec<mallow.ir.ValId>,
             let loc = if part == 0 { arm64_loc(locs[k].primary) } else if locs[k].aux is .Some(l) { arm64_loc(l) } else { continue }
             let src = if part == 0 { arm64_source(b, a) } else if b.homes[a.to_u64()].aux is .Some(h) { h } else { continue }
             match loc {
-                .Reg(r) => moves.push(if fp { Arm64Move { dst: .FpReg(mallow.isa.arm64_vreg(r) ?? .V0), src, kind: .Fp(w) } }
+                .Reg(r) => moves.push(if fp { Arm64Move { dst: .FpReg(mallow.isa.arm64_vreg(r) ?? .V0), src, kind: arm64_fp_move(b.pr, a) } }
                     else { Arm64Move { dst: .Reg(mallow.isa.aapcs64_arg_reg(r) ?? .X0), src, kind: .Word } })
+                .StackArg(_) if b.pr.vals[a.to_u64()].ty is .Prim(.V128) => arm64_no_home(mut b)
                 .StackArg(off) => if fp {
                     let t = arm64_fp_home_to_reg(mut b, w, src, .V16)
                     emit_arm64_sp_fp(mut b, w, true, t, off)
@@ -1932,16 +1986,69 @@ priv fn arm64_call(mut b: Arm64Builder, callee: str, args: Vec<mallow.ir.ValId>,
     let h = arm64_primary(b, dv.idx)
     if arm64_is_fp_val(b.pr, dv.idx) {
         if b.recording { b.fps.write(0) }
-        arm64_moves(mut b, [Arm64Move { dst: h, src: .FpReg(.V0), kind: .Fp(arm64_fp_width(b.pr, dv.idx)) }])
+        arm64_moves(mut b, [Arm64Move { dst: h, src: .FpReg(.V0), kind: arm64_fp_move(b.pr, dv.idx) }])
     } else {
         if b.recording { b.ints.write(0) }
         arm64_moves(mut b, [Arm64Move { dst: h, src: .Reg(.X0), kind: arm64_move_kind(b.pr.vals[dv.idx.to_u64()].ty) }])
     }
 }
 
+priv fn arm64_q_home(b: Arm64Builder, operand: str) -> Arm64Home {
+    let key = operand.split(".")[0]
+    let parts = key.split("#")
+    if parts.len() == 2 {
+        let id: Option<u32> = try std.num.parse_u32(parts[1])
+        if id is .Some(v) && v.to_u64() < b.pr.vals.len() && b.pr.vals[v.to_u64()].name == key
+            && b.pr.vals[v.to_u64()].ty is .Prim(.V128) { return arm64_primary(b, v) }
+    }
+    .Unread
+}
+
+priv fn arm64_neon_op(mut b: Arm64Builder, op: str, args: Vec<str>) {
+    let feature = mallow.isa.arm64_feature(op)
+    if !feature.is_empty() && !b.index.has_feature(feature) {
+        b.code.verbatim(".error \"$op requires target feature +$feature\"")
+        return
+    }
+    let dst = arm64_q_home(b, args[0])
+    if op == "mov" && args[0].ends_with(".16b") {
+        arm64_moves(mut b, [Arm64Move { dst, src: arm64_q_home(b, args[1]), kind: .Q }])
+        return
+    }
+    let d = arm64_fp_target(dst)
+    if mallow.isa.arm64_neon_reads_dst(op) { arm64_load_q(mut b, dst, d) }
+    let regs: Vec<mallow.isa.Arm64VReg> = [d]
+    if op == "tbl" && args.len() == 4 {
+        // TBL encodes only the first table register. Keep an adjacent pair
+        // as-is, otherwise gather both into reserved v16/v17 before writing d.
+        let first = arm64_q_home(b, args[1])
+        let second = arm64_q_home(b, args[2])
+        if first is .FpReg(a) && second is .FpReg(c) && (a.code() + 1) % 32 == c.code() {
+            regs.push(a)
+            regs.push(c)
+        } else {
+            arm64_load_q(mut b, first, .V16)
+            arm64_load_q(mut b, second, .V17)
+            regs.push(.V16)
+            regs.push(.V17)
+        }
+        regs.push(arm64_q_reg(mut b, arm64_q_home(b, args[3]), .V18))
+    } else {
+        for i in 1..args.len() {
+            if args[i].starts_with("#") { continue }
+            regs.push(arm64_q_reg(mut b, arm64_q_home(b, args[i]), if i == 1 { .V17 } else { .V18 }))
+        }
+    }
+    let .Some(insn) = mallow.isa.arm64_neon_insn(op, args, regs) else { arm64_no_home(mut b); return }
+    b.code.push(move insn)
+    arm64_store_q(mut b, d, dst)
+}
+
 priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
     match op {
         .Const { dst, value, float_text, .. } => {
+            // A vector declaration starts an uninitialized lease.
+            if b.pr.vals[dst.idx.to_u64()].ty is .Prim(.V128) { return }
             // Integer literals are known values. Only FP constants arrive here.
             let w = arm64_fp_width(b.pr, dst.idx)
             let bits: i64 = if w is .W64 {
@@ -1961,7 +2068,7 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
             let to = b.homes[d.to_u64()]
             let from = b.homes[src.idx.to_u64()]
             if arm64_is_fp_ty(ty) {
-                arm64_moves(mut b, [Arm64Move { dst: to.primary, src: from.primary, kind: .Fp(arm64_fp_width(b.pr, d)) }])
+                arm64_moves(mut b, [Arm64Move { dst: to.primary, src: from.primary, kind: arm64_fp_move(b.pr, d) }])
                 return
             }
             if op is .Copy { .. } && ty.narrows_copy_from(b.pr.vals[src.idx.to_u64()].ty) {
@@ -2158,12 +2265,7 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
             }
             // Object emission has the complete target feature set, including
             // for raw assembly procedures. A missing feature must fail link.
-            let feature = match mnemonic {
-                "aese" | "aesmc" => "aes"
-                "pmull" | "pmull2" => "pmull"
-                "sha256h" | "sha256h2" | "sha256su0" | "sha256su1" => "sha2"
-                _ => ""
-            }
+            let feature = mallow.isa.arm64_feature(mnemonic)
             if !feature.is_empty() && !b.index.has_feature(feature) {
                 b.code.verbatim(".error \"$mnemonic requires target feature +$feature\"")
                 return
@@ -2221,7 +2323,7 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
         .Return { value } => {
             if value is .Some(rv) {
                 if arm64_is_fp_ty(b.pr.ret_ty) || arm64_is_fp_val(b.pr, rv.idx) {
-                    arm64_moves(mut b, [Arm64Move { dst: .FpReg(.V0), src: arm64_primary(b, rv.idx), kind: .Fp(arm64_fp_width(b.pr, rv.idx)) }])
+                    arm64_moves(mut b, [Arm64Move { dst: .FpReg(.V0), src: arm64_primary(b, rv.idx), kind: arm64_fp_move(b.pr, rv.idx) }])
                     arm64_step(mut b)
                     if b.recording { b.fps.read(0) }
                 } else {
@@ -2233,8 +2335,24 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
             emit_arm64_epilogue_ret(mut b)
         }
         .ViewCall { .. } | .ViewCheck { .. } => {}
+        .SimdLoad { mnemonic: "ldr", dst_vec: key, bytes: 16, base, index, scale, disp, .. }
+        | .SimdStore { mnemonic: "str", src_vec: key, bytes: 16, base, index, scale, disp, .. } => {
+            let h = arm64_q_home(b, key)
+            let ix: Option<u32> = if index is .Some(i) { .Some(i.idx) } else { .None }
+            if op is .SimdStore { .. } {
+                let t = arm64_q_reg(mut b, h, .V16)
+                let at = arm64_address(mut b, .Value(base.idx), ix, scale.to_u32(), disp.to_u32(), 16)
+                b.code.push(.StrQ { t, n: at.base, off: at.off })
+            } else {
+                let t = arm64_fp_target(h)
+                let at = arm64_address(mut b, .Value(base.idx), ix, scale.to_u32(), disp.to_u32(), 16)
+                b.code.push(.LdrQ { t, n: at.base, off: at.off })
+                arm64_store_q(mut b, t, h)
+            }
+        }
+        .SimdPure { mnemonic, operands } => arm64_neon_op(mut b, mnemonic, operands)
         .VecLoad4 { .. } | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. }
-        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. }
+        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. }
         | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .IoSubmit { .. }
         | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait => {
             b.code.verbatim(".error \"unsupported MwIr operation for arm64\"")
@@ -2333,7 +2451,7 @@ priv fn arm_secret_policy(move policy: Vec<u8>, source: mallow.verify.SourcePoli
             if (mask ?? 0) & (1u64 << j) == 0 { continue }
             bits |= 1u64 << match pr.params[j].loc {
                 .StackArg(_) => 31u64
-                .Reg(r) => r.to_u64() + if pr.params[j].ty.is_float() { 32u64 } else { 0 }
+                .Reg(r) => r.to_u64() + if arm64_is_fp_ty(pr.params[j].ty) { 32u64 } else { 0 }
             }
         }
         policy.push_u64_le(bits)

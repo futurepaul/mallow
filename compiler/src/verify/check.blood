@@ -1185,7 +1185,12 @@ pub fn step_op(
             }
         }
         .SimdPure { mnemonic, operands } => {
-            if mnemonic == "vzeroupper" {
+            if pr.target is .Arm64 {
+                let feature = mallow.isa.arm64_feature(mnemonic)
+                if check_mode && !feature.is_empty() && !idx.has_feature(feature) {
+                    diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature +$feature"))
+                }
+            } else if mnemonic == "vzeroupper" {
                 st.ymm_live = false
             } else {
                 if check_mode && (pr.target is .X86_64) {
@@ -3399,6 +3404,25 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mall
         }
         .SimdFromGpr { dst_vec, .. } => effect.writes = vector_lease(mut regs, dst_vec)
         .SimdStore { src_vec, .. } | .SimdToGpr { src_vec, .. } => sources.push(src_vec.clone())
+        .SimdPure { mnemonic, operands } if pr.target is .Arm64 => {
+            for i in 0..operands.len() {
+                if operands[i].starts_with("#") { continue }
+                let key = operands[i].split(".")[0]
+                if i == 0 { effect.writes = vector_lease(mut regs, key) }
+                if i != 0 || mallow.isa.arm64_neon_reads_dst(mnemonic) { sources.push(key.clone()) }
+            }
+        }
+        .Call { dst, args, .. } if pr.target is .Arm64 => {
+            if dst is .Some(d) && pr.vals[d.idx.to_u64()].ty is .Prim(.V128) {
+                effect.writes = vector_lease(mut regs, pr.vals[d.idx.to_u64()].name)
+            }
+            for v in args {
+                if pr.vals[v.idx.to_u64()].ty is .Prim(.V128) { sources.push(pr.vals[v.idx.to_u64()].name.clone()) }
+            }
+        }
+        .Return { value: .Some(v) } if pr.target is .Arm64 && pr.vals[v.idx.to_u64()].ty is .Prim(.V128) => {
+            sources.push(pr.vals[v.idx.to_u64()].name.clone())
+        }
         .SimdPure { mnemonic, operands } => {
             // Identical inputs to these instructions produce a constant.
             let constant = (mnemonic == "vpxor" || mnemonic == "vpxord" || mnemonic.starts_with("vpcmpeq"))
@@ -3518,8 +3542,26 @@ priv fn check_vector_registers(
         if vm.ty is .Prim(.V128 | .V256 | .V512) && vector_lease(mut regs, vm.name) is .Some(id)
             && vm.ty is .Prim(.V256 | .V512) { wide.push(id) }
     }
+    if pr.target is .Arm64 {
+        for edge in pr.edges {
+            if edge.kind is .CondTrue(c) && pr.vals[c.idx.to_u64()].ty is .Prim(.V128) {
+                diags.push(mallow.diag.Diag.at("E0302", pr.span, "a v128 lease cannot be a branch condition"))
+                return
+            }
+        }
+    }
     let effects: Vec<VectorEffect> = Vec.with_capacity(pr.ops.len())
     for op in pr.ops {
+        // Only these operations participate in the vector initialization
+        // analysis. Scalar instructions cannot infer the lane arrangement.
+        if pr.target is .Arm64 && !(op is .Const { .. } | .Return { .. } | .SimdPure { .. }
+            | .SimdLoad { .. } | .SimdStore { .. }) && !(op is .Call { callee, .. } && idx.proc_by_name.contains(callee)) {
+            if (op.dst_val() is .Some(d) && pr.vals[d.to_u64()].ty is .Prim(.V128))
+                || op.inputs().any({ i => pr.vals[i.to_u64()].ty is .Prim(.V128) }) {
+                diags.push(mallow.diag.Diag.at("E0302", pr.span, "use NEON instructions with explicit lanes for v128 leases"))
+                return
+            }
+        }
         effects.push(vector_effect(idx, pr, op, mut regs))
     }
     if regs.is_empty() { return }
@@ -3555,7 +3597,7 @@ priv fn check_vector_registers(
                 diags.push(mallow.diag.Diag.at("E0302", sp, "wide vector lease read after vzeroupper without reinitialization"))
                 return
             }
-            if held > 0 && pr.ops[oi] is .Call { callee, args, .. } && !inline_min_max(idx, callee, args.len())
+            if !(pr.target is .Arm64) && held > 0 && pr.ops[oi] is .Call { callee, args, .. } && !inline_min_max(idx, callee, args.len())
                     && !((mallow.ir.float_builtin(callee) || callee == "mulhi" || callee == "dp4a_i32" || callee == "dp4a_u32") && !idx.proc_by_name.contains(callee)) {
                 diags.push(mallow.diag.Diag.at("E0302", sp, "vector value live across call to '$callee' in a caller-saved vector register"))
                 return
@@ -3567,7 +3609,7 @@ priv fn check_vector_registers(
                 live[id] = false
             }
             for id in effect.reads { if !live[id] { live[id] = true; held += 1 } }
-            if std.num.max(peak, held) > limit {
+            if !(pr.target is .Arm64) && std.num.max(peak, held) > limit {
                 diags.push(mallow.diag.Diag.at("E0302", sp, "procedure '${pr.name}' needs more than $limit vector registers at once"))
                 return
             }
@@ -3585,6 +3627,8 @@ priv fn check_vector_registers(
         if bi == 0 {
             for id in 0..names.len() {
                 if !live[id] || guarded.contains(id) { continue }
+                if pr.target is .Arm64 && pr.abi_params.any({ p => p.ty is .Prim(.V128)
+                    && regs.get_cloned(pr.vals[p.val.idx.to_u64()].name) == .Some(id) }) { continue }
                 if vector_guarded(pr, effects, id) { let _ = guarded.insert(id); continue }
                 diags.push(mallow.diag.Diag.at("E0302", pr.span, "vector lease '${names[id]}' may be read before initialization"))
                 return

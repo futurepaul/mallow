@@ -116,23 +116,80 @@ private def extremum (lo : Bool) (a b : Float32) : Float32 :=
   else if a == b then Float32.ofBits (if lo then a.toBits ||| b.toBits else a.toBits &&& b.toBits)
   else if (a < b) == lo then a else b
 
-private def lane (op : Neon) (d a b : UInt32) : UInt32 :=
-  let x := Float32.ofBits a
-  let y := Float32.ofBits b
-  match op with
-  | .add16b => (a + b) &&& 255
-  | .add4s => a + b
-  | .fadd4s => (x + y).toBits
-  | .fmin4s => (extremum true x y).toBits
-  | .fmax4s => (extremum false x y).toBits
-  | .fmul4s => (x * y).toBits
-  | .fmla4s => (x.fma y (Float32.ofBits d)).toBits
+private def lanes (bits count : Nat) (f : Nat → Int) : Q :=
+  (List.range count).foldl (fun acc i =>
+    acc ||| ((BitVec.ofInt bits (f i)).zeroExtend 128 <<< (bits*i))) 0
 
-def neonResult (op : Neon) (d a b : Q) : Q :=
-  let bits := if op == .add16b then 8 else 32
-  (List.range (128 / bits)).foldl (fun acc i =>
-    let get := fun (x : Q) => (x >>> (i * bits)).toNat.toUInt32
-    acc ||| (BitVec.ofNat 128 (lane op (get d) (get a) (get b)).toNat <<< (i * bits))) 0
+private def lane (a : Q) (bits i : Nat) : Nat :=
+  ((a >>> (bits*i)).truncate bits).toNat
+
+private def signedLane (a : Q) (bits i : Nat) : Int :=
+  ((a >>> (bits*i)).truncate bits).toInt
+
+/-- TBL wraps the implicit second table register modulo 32. -/
+def tableNext (op : Neon) (n : Arm64VReg) : Arm64VReg :=
+  if op == .tbl2 then vecRegs[(n.code.toNat + 1) % 32]?.getD .v0 else n
+
+def neonResult (op : Neon) (arr : Lanes) (d a b : Q) (next : Q := 0) : Q :=
+  let w := arr.bits
+  let count := (if arr.full then 128 else 64) / w
+  let pick := fun i => if i % 2 == 0 then a else b
+  let lo := fun (x : Q) => if arr.full then x else x &&& 0xffffffffffffffff
+  match op with
+  | .tbl | .tbl2 => lanes 8 count fun i =>
+    let j := lane b 8 i
+    if j < 16 then lane a 8 j else if op == .tbl2 && j < 32 then lane next 8 (j-16) else 0
+  | .zip1 | .zip2 => lanes w count fun i =>
+    lane (pick i) w (i/2 + if op == .zip2 then count/2 else 0)
+  | .uzp1 | .uzp2 => lanes w count fun i =>
+    lane (if i < count/2 then a else b) w (2*i % count + if op == .uzp2 then 1 else 0)
+  | .trn1 | .trn2 => lanes w count fun i =>
+    lane (pick i) w (2*(i/2) + if op == .trn2 then 1 else 0)
+  | .umull | .umull2 | .umlal | .umlsl | .smlal => lanes (2*w) (64/w) fun i =>
+    let j := i + if op == .umull2 then 64/w else 0
+    let prod := lane a w j * lane b w j
+    let acc : Int := lane d (2*w) i
+    if op == .smlal then acc + signedLane a w j * signedLane b w j
+    else if op == .umlal then acc + prod else if op == .umlsl then acc - prod else prod
+  | .udot | .usdot => lanes 32 (count/4) fun i =>
+    (List.range 4).foldl (fun acc k =>
+      let j := 4*i + k
+      let y : Int := if op == .usdot then signedLane b 8 j else lane b 8 j
+      acc + (lane a 8 j : Int) * y) (lane d 32 i)
+  | .and => lo (a &&& b) | .orr => lo (a ||| b) | .eor => lo (a ^^^ b)
+  | .bsl => lo ((d &&& a) ||| (~~~d &&& b))
+  | .fadd | .fmin | .fmax | .fmul | .fmla => lanes 32 4 fun i =>
+    let x := Float32.ofBits (lane a 32 i).toUInt32
+    let y := Float32.ofBits (lane b 32 i).toUInt32
+    let z := if op == .fadd then x + y else if op == .fmul then x * y
+      else if op == .fmla then x.fma y (Float32.ofBits (lane d 32 i).toUInt32)
+      else extremum (op == .fmin) x y
+    z.toBits.toNat
+  | .sqrdmulh => lanes w count fun i =>
+    let limit : Int := 2^(w-1)
+    min (limit-1) ((2 * signedLane a w i * signedLane b w i + limit) / (2*limit))
+  | .add => lanes w count fun i => lane a w i + lane b w i
+  | .sub => lanes w count fun i => (lane a w i : Int) - lane b w i
+  | .urhadd => lanes w count fun i => (lane a w i + lane b w i + 1) / 2
+  | .uqadd => lanes w count fun i => min (2^w-1) (lane a w i + lane b w i)
+  | .uqsub => lanes w count fun i => ↑(lane a w i - lane b w i)
+  | .uabd => lanes w count fun i => (Int.ofNat (lane a w i) - lane b w i).natAbs
+  | .umin => lanes w count fun i => min (lane a w i) (lane b w i)
+  | .umax => lanes w count fun i => max (lane a w i) (lane b w i)
+  | .cmhi => lanes w count fun i => if lane a w i > lane b w i then -1 else 0
+
+def extractResult (full : Bool) (a b : Q) (k : Nat) : Q :=
+  let count := if full then 16 else 8
+  lanes 8 count fun i => if i+k < count then lane a 8 (i+k) else lane b 8 (i+k-count)
+
+def shiftVResult (op : VShift) (d a : Q) (imm : Nat) : Q :=
+  let w := if imm < 16 then 8 else if imm < 32 then 16 else 32
+  if op == .uxtl then lanes (2*w) (64/w) fun i => lane a w i
+  else
+    let k := 2*w - imm
+    let narrowed := lanes w (64/w) fun i =>
+      min (2^w-1) (max 0 ((signedLane a (2*w) i + 2^(k-1)) / 2^k))
+    if op == .sqrshrun2 then (d &&& 0xffffffffffffffff) ||| (narrowed <<< 64) else narrowed
 
 def loadBytes (bytes : Nat → UInt8) (p size : Nat) : Q :=
   (List.range size).foldl (fun acc i =>
@@ -352,7 +409,10 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   | .fcmp w n m => return { t with nzcv := fpFlags s w n m }
   | .fromF w d n => return write w d ((s.v n).truncate 64)
   | .fcvtz w iw u d n => return t.put d (fpInteger s w iw u n)
-  | .neon op d n m => return t.putV d (neonResult op (s.v d) (s.v n) (s.v m))
+  | .neon op arr d n m =>
+    return t.putV d (neonResult op arr (s.v d) (s.v n) (s.v m) (s.v (tableNext op n)))
+  | .extractV full d n m k => return t.putV d (extractResult full (s.v n) (s.v m) k.toNat)
+  | .shiftV op d n imm => return t.putV d (shiftVResult op (s.v d) (s.v n) imm.toNat)
   | .bitop op w d n => return t.put d (bitResult op w (r n))
   | .vec8 op d n => return t.putV d (vec8Result op (s.v n))
 

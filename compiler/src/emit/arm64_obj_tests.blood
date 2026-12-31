@@ -230,7 +230,7 @@ priv fn arm_matrix_code() -> Arm64Code {
         .Fp { w: .W32, d: .V10, expr: .Int { unsigned: true, iw: .W64, n: .X0 } },
         .Fcvtz { w: .W32, iw: .W64, unsigned: false, d: .X2, n: .V4 },
         .Fcvtz { w: .W32, iw: .W64, unsigned: true, d: .X3, n: .V9 },
-        .Neon { op: .Add16b, d: .V31, n: .V17, m: .V0 }]
+        .Neon { op: .Add, arr: .B16, d: .V31, n: .V17, m: .V0 }]
     for insn in head { c.push(insn.clone()) }
     c.jump(.Cbz { w: .W64, n: .X0, delta: 0 }, ".Lend")
     c.jump(.Cbnz { w: .W32, n: .X1, delta: 0 }, ".Lbegin")
@@ -248,8 +248,8 @@ priv fn arm_matrix_code() -> Arm64Code {
     }
     let binary = [mallow.isa.Arm64ScalarFP.Fadd, .Fsub, .Fmul, .Fdiv, .Fmin, .Fmax]
     for op in binary { c.push(.Fp { w: .W32, d: .V17, expr: .Binary { op, n: .V0, m: .V31 } }) }
-    for op in [mallow.isa.Arm64Neon.Add4s, .Fadd4s, .Fmin4s, .Fmax4s, .Fmul4s, .Fmla4s] {
-        c.push(.Neon { op, d: .V31, n: .V17, m: .V8 })
+    for op in [mallow.isa.Arm64Neon.Add, .Fadd, .Fmin, .Fmax, .Fmul, .Fmla] {
+        c.push(.Neon { op, arr: .S4, d: .V31, n: .V17, m: .V8 })
     }
     c.label(".Lend")
     for op in binary { c.push(.Fp { w: .W64, d: .V17, expr: .Binary { op, n: .V0, m: .V31 } }) }
@@ -311,8 +311,8 @@ priv fn arm_reparse(line: str) -> Option<mallow.isa.Arm64AsmInsn> {
     let mnemonic = words[0].clone()
     let cur: str = ""
     for word in words[1..] {
-        if word.contains("[") { depth += 1 }
-        if word.contains("]") { depth -= 1 }
+        if word.contains("[") || word.contains("{") { depth += 1 }
+        if word.contains("]") || word.contains("}") { depth -= 1 }
         if !cur.is_empty() { cur.push(" ") }
         cur.push(word)
         if depth == 0 && cur.ends_with(",") { operands.push(cur[..(cur.len() - 1)].clone()); cur = "" }
@@ -343,6 +343,57 @@ test "arm64 direct shifted ALU, memory, conditions, FP and NEON Clang word parit
             assert back.insn == code.insns[pc] && back.label == label
         }
         assert arm_parity(tmp.path(), numeric, arm_elf(obj)?, arm_macho(obj)?)? == count
+    }
+}
+
+// Compare every legal arrangement, immediate and both table lengths with
+// an independent assembler. No Mallow object passes through that assembler.
+test "arm64 NEON video Apple Clang parity for every arrangement and shift" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_neon_words_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = Arm64Code.new()
+        let ops = [mallow.isa.Arm64Neon.Add, .Sub, .Eor, .Orr, .And, .Fadd, .Fmin, .Fmax, .Fmul, .Fmla,
+            .Tbl, .Tbl2, .Zip1, .Zip2, .Uzp1, .Uzp2, .Trn1, .Trn2, .Umull, .Umull2, .Umlal, .Umlsl, .Smlal,
+            .Sqrdmulh, .Urhadd, .Uqadd, .Uqsub, .Uabd, .Umin, .Umax, .Cmhi, .Bsl, .Udot, .Usdot]
+        for op in ops {
+            for arr in [mallow.isa.Arm64Lanes.B8, .H4, .S2, .B16, .H8, .S4, .D2] {
+                if op.valid(arr) { c.push(.Neon { op, arr, d: .V27, n: .V31, m: .V5 }) }
+            }
+        }
+        for k in 0..16u32 {
+            c.push(.ExtractV { full: true, d: .V22, n: .V2, m: .V7, k })
+            if k < 8 { c.push(.ExtractV { full: false, d: .V22, n: .V2, m: .V7, k }) }
+        }
+        for imm in 8..64u32 {
+            for op in [mallow.isa.Arm64VShift.Sqrshrun, .Sqrshrun2] { c.push(.ShiftV { op, d: .V3, n: .V29, imm }) }
+        }
+        for imm in [8u32, 16, 32] { c.push(.ShiftV { op: .Uxtl, d: .V3, n: .V29, imm }) }
+        for off in [mallow.isa.Arm64Offset.Scaled { units: 0 }, .Scaled { units: 1 }, .Scaled { units: 4095 },
+            .Index { reg: .X9, scaled: false }, .Index { reg: .X9, scaled: true }] {
+            c.push(.LdrQ { t: .V31, n: .X3, off })
+            c.push(.StrQ { t: .V0, n: .X4, off })
+        }
+        for insn in c.insns {
+            let line = insn.text(.None)
+            let .Some(a) = arm_reparse(line) else { dbg(line); assert false; return }
+            assert a.insn == insn
+        }
+        let obj = arm_matrix(c)?
+        std.sys.write_text("$dir/video.s", ".text\n${c.text()}")?
+        let _ = mallow.verify.elf_tool("clang", ["-target", "arm64-apple-darwin", "-march=armv8.6-a+dotprod+i8mm",
+            "-c", "$dir/video.s", "-o", "$dir/apple.o"])?
+        std.sys.Fs.write("$dir/mac.o", arm_macho(obj)?)?
+        std.sys.Fs.write("$dir/elf.o", arm_elf(obj)?)?
+        for name in ["apple", "mac", "elf"] {
+            let section = if name == "elf" { ".text" } else { "__TEXT,__text" }
+            let _ = mallow.verify.elf_tool("llvm-objcopy", ["--dump-section", "$section=$dir/$name.bin", "$dir/$name.o", "$dir/copy.o"])?
+        }
+        let oracle = std.sys.Fs.read("$dir/apple.bin")?
+        assert c.insns.len() == 290 && oracle.len() == c.insns.len() * 4
+        assert oracle == std.sys.Fs.read("$dir/mac.bin")? && oracle == std.sys.Fs.read("$dir/elf.bin")?
+        std.sys.Stdio.eprintln("A64 NEON video: ${c.insns.len()} words identical to Apple-target Clang")
     }
 }
 
@@ -623,8 +674,8 @@ priv fn arm_neon_kernel() -> ArmObject fails { ElfEmitError } {
     let code: Vec<mallow.isa.Arm64Insn> = [.LdrQ { t: .V0, n: .X1, off: .Scaled { units: 0 } },
         .LdrQ { t: .V1, n: .X2, off: .Scaled { units: 0 } }]
     let units: u32 = 0
-    for op in [mallow.isa.Arm64Neon.Add16b, .Add4s, .Fadd4s, .Fmin4s, .Fmax4s, .Fmul4s, .Fmla4s] {
-        code.push(.Neon { op, d: .V2, n: .V0, m: .V1 })
+    for op in [mallow.isa.Arm64Neon.Add, .Add, .Fadd, .Fmin, .Fmax, .Fmul, .Fmla] {
+        code.push(.Neon { op, arr: if units == 0 { .B16 } else { .S4 }, d: .V2, n: .V0, m: .V1 })
         code.push(.StrQ { t: .V2, n: .X0, off: .Scaled { units } })
         units += 1
     }
@@ -3398,6 +3449,393 @@ test "arm64 CFG-TV checks store payloads and real BL clobbers against rebuilt fi
                 let wire = arm_certificate(obj)?
                 assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
                 assert mallow.verify.check_arm64_cfg_tv_inproc(witness.wire(), policy, wire, file) is .Rejected
+            }
+        }
+    }
+}
+
+// The same certified kernels and scalar oracle run on QEMU and Darwin.
+// The horizontal half-pel filter uses [1,-5,20,20,-5,1] and a rounded >> 5.
+priv fn arm_video_source() -> str {
+    """
+    target arm64(+dotprod, +i8mm);
+    export proc first16(p: mut slice<u8>) {
+        if p.len >= 16 {
+            lease a: v128;
+            ldr a, [p.ptr];
+            add a.16b, a.16b, a.16b;
+            str a, [p.ptr];
+        }
+        return;
+    }
+    inline proc plus(a: v128, b: v128) -> v128 {
+        add a.16b, a.16b, b.16b;
+        return a;
+    }
+    export proc by_value(x: v128, y: v128) -> v128 {
+        lease z: v128 = plus(x, y);
+        sub z.16b, z.16b, x.16b;
+        return z;
+    }
+    export proc chunks(p: mut slice<u8>) {
+        if p.len >= 16 {
+            lease i: u64 = 0;
+            lease last: u64 = p.len - 16;
+            lease x: v128;
+            while i <= last {
+                ldr x, [p.ptr + i];
+                add x.16b, x.16b, x.16b;
+                str x, [p.ptr + i];
+                i += 16;
+            }
+        }
+        return;
+    }
+    export proc video(p: mut slice<u8>) {
+        if p.len >= 528 {
+            lease a: v128;
+            lease b: v128;
+            lease c: v128;
+            lease r: v128;
+            ldr a, [p.ptr];
+            ldr b, [p.ptr, #16];
+            ldr c, [p.ptr, #32];
+            tbl r.16b, {a.16b}, c.16b;
+            str r, [p.ptr, #48];
+            tbl r.16b, {b.16b, a.16b}, c.16b;
+            str r, [p.ptr, #64];
+            ext r.16b, a.16b, b.16b, #8;
+            str r, [p.ptr, #80];
+            zip1 r.8h, a.8h, b.8h;
+            str r, [p.ptr, #96];
+            zip2 r.8h, a.8h, b.8h;
+            str r, [p.ptr, #112];
+            uzp1 r.8h, a.8h, b.8h;
+            str r, [p.ptr, #128];
+            uzp2 r.8h, a.8h, b.8h;
+            str r, [p.ptr, #144];
+            trn1 r.8h, a.8h, b.8h;
+            str r, [p.ptr, #160];
+            trn2 r.8h, a.8h, b.8h;
+            str r, [p.ptr, #176];
+            umull r.8h, a.8b, b.8b;
+            str r, [p.ptr, #192];
+            umull2 r.8h, a.16b, b.16b;
+            str r, [p.ptr, #208];
+            mov r.16b, c.16b;
+            umlal r.8h, a.8b, b.8b;
+            str r, [p.ptr, #224];
+            mov r.16b, c.16b;
+            umlsl r.8h, a.8b, b.8b;
+            str r, [p.ptr, #240];
+            mov r.16b, c.16b;
+            smlal r.4s, a.4h, b.4h;
+            str r, [p.ptr, #256];
+            sqrshrun r.8b, a.8h, #7;
+            sqrshrun2 r.16b, b.8h, #7;
+            str r, [p.ptr, #272];
+            sqrdmulh r.8h, a.8h, b.8h;
+            str r, [p.ptr, #288];
+            uxtl r.8h, a.8b;
+            str r, [p.ptr, #304];
+            urhadd r.16b, a.16b, b.16b;
+            str r, [p.ptr, #320];
+            uqadd r.16b, a.16b, b.16b;
+            str r, [p.ptr, #336];
+            uqsub r.16b, a.16b, b.16b;
+            str r, [p.ptr, #352];
+            uabd r.16b, a.16b, b.16b;
+            str r, [p.ptr, #368];
+            umin r.16b, a.16b, b.16b;
+            str r, [p.ptr, #384];
+            umax r.16b, a.16b, b.16b;
+            str r, [p.ptr, #400];
+            cmhi r.16b, a.16b, b.16b;
+            str r, [p.ptr, #416];
+            mov r.16b, c.16b;
+            bsl r.16b, a.16b, b.16b;
+            str r, [p.ptr, #432];
+            mov r.16b, c.16b;
+            udot r.4s, a.16b, b.16b;
+            str r, [p.ptr, #448];
+            mov r.16b, c.16b;
+            usdot r.4s, a.16b, b.16b;
+            str r, [p.ptr, #464];
+            add r.4s, a.4s, b.4s;
+            str r, [p.ptr, #480];
+            sub r.2d, a.2d, b.2d;
+            str r, [p.ptr, #496];
+            and r.16b, a.16b, b.16b;
+            orr r.16b, r.16b, c.16b;
+            eor r.16b, r.16b, a.16b;
+            str r, [p.ptr, #512];
+        }
+        return;
+    }
+    export proc swap_rows(p: mut slice<u8>, i: u64) {
+        if i <= 16 {
+            if p.len >= 48 {
+                lease a: v128;
+                lease b: v128;
+                ldr a, [p.ptr + i];
+                ldr b, [p.ptr + i + #16];
+                str a, [p.ptr + i + #16];
+                str b, [p.ptr + i];
+            }
+        }
+        return;
+    }
+    proc diff(a: v128, b: v128) -> v128 {
+        lease r: v128;
+        sub r.16b, a.16b, b.16b;
+        return r;
+    }
+    export proc saved_row(a: v128, b: v128, c: v128) -> v128 {
+        lease keep: v128 = a;
+        lease r: v128 = diff(c, b);
+        add r.16b, keep.16b, r.16b;
+        return r;
+    }
+    export proc six_tap(p: mut slice<u8>) {
+        if p.len >= 96 {
+            lease one: v128;
+            lease five: v128;
+            lease twenty: v128;
+            lease sums: v128;
+            lease x: v128;
+            lease out: v128;
+            ldr one, [p.ptr, #32];
+            ldr five, [p.ptr, #48];
+            ldr twenty, [p.ptr, #64];
+            ldr x, [p.ptr, #0];
+            umull sums.8h, x.8b, one.8b;
+            ldr x, [p.ptr, #1];
+            umlsl sums.8h, x.8b, five.8b;
+            ldr x, [p.ptr, #2];
+            umlal sums.8h, x.8b, twenty.8b;
+            ldr x, [p.ptr, #3];
+            umlal sums.8h, x.8b, twenty.8b;
+            ldr x, [p.ptr, #4];
+            umlsl sums.8h, x.8b, five.8b;
+            ldr x, [p.ptr, #5];
+            umlal sums.8h, x.8b, one.8b;
+            sqrshrun out.8b, sums.8h, #5;
+            ldr x, [p.ptr, #8];
+            umull sums.8h, x.8b, one.8b;
+            ldr x, [p.ptr, #9];
+            umlsl sums.8h, x.8b, five.8b;
+            ldr x, [p.ptr, #10];
+            umlal sums.8h, x.8b, twenty.8b;
+            ldr x, [p.ptr, #11];
+            umlal sums.8h, x.8b, twenty.8b;
+            ldr x, [p.ptr, #12];
+            umlsl sums.8h, x.8b, five.8b;
+            ldr x, [p.ptr, #13];
+            umlal sums.8h, x.8b, one.8b;
+            sqrshrun2 out.16b, sums.8h, #5;
+            str out, [p.ptr, #80];
+        }
+        return;
+    }
+    """
+}
+
+priv fn arm_video_driver() -> str {
+    """
+    typedef unsigned char B;
+    typedef unsigned long U;
+    typedef B V __attribute__((vector_size(16)));
+    typedef union { V v; B b[16]; unsigned short h[8]; short s[8]; unsigned w[4]; U d[2]; } Q;
+    extern void first16(B *, U);
+    extern void chunks(B *, U);
+    extern void video(B *, U);
+    extern void swap_rows(B *, U, U);
+    extern void six_tap(B *, U);
+    extern V saved_row(V, V, V);
+    extern V by_value(V, V);
+    static B clip(int x) { return x < 0 ? 0 : x > 255 ? 255 : x; }
+    static unsigned seed = 1;
+    static B sample(void) { seed = seed * 1664525u + 1013904223u; return seed >> 24; }
+    static int check(void) {
+        Q p[33], ref[30], *out = p+3;
+        for (U n = 0; n <= 17; ++n) {
+            B buf[18];
+            for (int i = 0; i < 18; ++i) buf[i] = i+1;
+            first16(buf+1,n);
+            for (int i = 0; i < 18; ++i)
+                if (buf[i] != (i+1) * (n >= 16 && i >= 1 && i <= 16 ? 2 : 1)) return 34;
+        }
+        for (U n = 0; n <= 65; ++n) {
+            B buf[67];
+            for (int i = 0; i < 67; ++i) buf[i] = i+1;
+            chunks(buf+1,n);
+            for (U i = 0; i < 67; ++i)
+                if (buf[i] != (i+1) * (i && i <= (n & ~15UL) ? 2 : 1)) return 35;
+        }
+        for (int t = 0; t < 256; ++t) {
+            Q a,b,c;
+            for (int i = 0; i < 16; ++i) {
+                a.b[i] = sample(); b.b[i] = sample(); c.b[i] = (t+i) % 40;
+            }
+            if (!t) a.h[0] = b.h[0] = 0x8000;
+            p[0] = a; p[1] = b; p[2] = c;
+            video((B *)p, sizeof p);
+            Q live; live.v = saved_row(a.v,b.v,c.v);
+            Q copy; copy.v = by_value(a.v,b.v);
+            for (int i = 0; i < 16; ++i) {
+                int x = a.b[i], y = b.b[i], j = c.b[i];
+                if (live.b[i] != (B)(x+j-y)) return 31;
+                if (copy.b[i] != y) return 36;
+                ref[0].b[i] = j < 16 ? a.b[j] : 0;
+                ref[1].b[i] = j < 16 ? b.b[j] : j < 32 ? a.b[j-16] : 0;
+                ref[2].b[i] = i < 8 ? a.b[i+8] : b.b[i-8];
+                ref[17].b[i] = (x+y+1)/2;
+                ref[18].b[i] = clip(x+y); ref[19].b[i] = clip(x-y);
+                ref[20].b[i] = x > y ? x-y : y-x;
+                ref[21].b[i] = x < y ? x : y; ref[22].b[i] = x > y ? x : y;
+                ref[23].b[i] = x > y ? 255 : 0;
+                ref[24].b[i] = (x & j) | (y & ~j);
+                ref[29].b[i] = ((x & y) | j) ^ x;
+            }
+            for (int i = 0; i < 8; ++i) {
+                for (int k = 0; k < 2; ++k) {
+                    ref[3+k].h[i] = (i%2 ? b : a).h[i/2+4*k];
+                    ref[5+k].h[i] = (i<4 ? a : b).h[2*(i%4)+k];
+                    ref[7+k].h[i] = (i%2 ? b : a).h[2*(i/2)+k];
+                }
+                int m = a.b[i]*b.b[i];
+                ref[9].h[i] = m; ref[10].h[i] = a.b[i+8]*b.b[i+8];
+                ref[11].h[i] = c.h[i]+m; ref[12].h[i] = c.h[i]-m;
+                ref[14].b[i] = clip((a.s[i]+64)>>7);
+                ref[14].b[i+8] = clip((b.s[i]+64)>>7);
+                int r = (a.s[i]*b.s[i]+16384)>>15;
+                ref[15].s[i] = r > 32767 ? 32767 : r;
+                ref[16].h[i] = a.b[i];
+            }
+            for (int i = 0; i < 4; ++i) {
+                ref[13].w[i] = c.w[i]+a.s[i]*b.s[i];
+                ref[25].w[i] = ref[26].w[i] = c.w[i];
+                for (int j = 4*i; j < 4*i+4; ++j) {
+                    ref[25].w[i] += a.b[j]*b.b[j];
+                    ref[26].w[i] += a.b[j]*(signed char)b.b[j];
+                }
+                ref[27].w[i] = a.w[i]+b.w[i];
+            }
+            for (int i = 0; i < 2; ++i) ref[28].d[i] = a.d[i]-b.d[i];
+            for (int j = 0; j < 30; ++j)
+                for (int i = 0; i < 16; ++i) if (out[j].b[i] != ref[j].b[i]) return j+1;
+            B rows[48], old[48];
+            for (int i = 0; i < 48; ++i) rows[i] = old[i] = sample();
+            U at = t % 19;
+            swap_rows(rows,48,at);
+            for (U i = 0; i < 48; ++i) {
+                U j = at > 16 || i < at || i >= at+32 ? i : at + ((i-at)^16);
+                if (rows[i] != old[j]) return 32;
+            }
+            B row[96];
+            for (int i = 0; i < 32; ++i) row[i] = sample();
+            for (int i = 0; i < 16; ++i) { row[32+i]=1; row[48+i]=5; row[64+i]=20; }
+            six_tap(row,96);
+            for (int i = 0; i < 16; ++i) {
+                int sum = row[i]-5*row[i+1]+20*(row[i+2]+row[i+3])-5*row[i+4]+row[i+5];
+                if (row[80+i] != clip((sum+16)>>5)) return 33;
+            }
+        }
+        return 0;
+    }
+    #ifdef __APPLE__
+    int main(void) { return check(); }
+    #else
+    void _start(void) {
+        register U result __asm__("x0") = check();
+        register U exit_nr __asm__("x8") = 93;
+        __asm__ volatile("svc #0" : : "r"(result), "r"(exit_nr) : "memory");
+        __builtin_unreachable();
+    }
+    #endif
+    """
+}
+
+test "arm64 NEON video QEMU differential, indexed rows, vector calls and six-tap filter" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_video_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = mallow.ir.compile_to_ir(arm_video_source(), .Some(.Arm64))
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        if !report.diags.is_empty() { dbg(report.diags.clone()) }
+        assert report.diags.is_empty()
+        for format in [Arm64Format.Elf64, .MachO64] {
+            let obj = certified_arm64_object(c.ir, format)?
+            if format is .Elf64 { std.sys.Fs.write("$dir/video.o", obj)? }
+        }
+        let (_, _, _, cfg) = arm64_cfg_artifact([c.ir.clone()], .Elf64)?
+        assert cfg.skipped.len() == 8 && cfg.skipped.all({ s => s.1 == "vector instructions" })
+        let asm = emit_arm64_gas(c.ir)
+        assert asm.contains("ldr q") && asm.contains("str q") && asm.contains("bl diff")
+        for r in 8..16u32 { assert !asm.contains(" v$r.") && !asm.contains(" q$r,") }
+        std.sys.write_text("$dir/driver.c", arm_video_driver())?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -fno-vectorize -fno-slp-vectorize -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o video.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static -cpu max live
+            """, "arm64-video", dir.clone()]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+    }
+}
+
+test "arm64 NEON video requires initialized leases, exact arrangements and dot features" {
+    for line in ["if b == c { return; }", "add a.16b, c.8h, b.8h", "add a.1d, b.1d, c.1d", "umull a.8h, b.16b, c.16b",
+        "umull2 a.8h, b.8b, c.8b", "ext a.8b, a.8b, b.8b, #8", "ext a.16b, a.16b, b.16b, #16",
+        "sqrshrun a.8b, b.8h, #0", "sqrshrun2 a.8b, b.8h, #8", "sqrshrun a.8b, b.8h, #9",
+        "uxtl a.8h, b.16b", "tbl a.16b, b.16b, c.16b", "tbl a.16b, {a.16b, b.16b, c.16b}, b.16b",
+        "tbl a.16b, {a.8b}, c.16b", "sqrdmulh a.16b, b.16b, c.16b", "zip2 a.4s, v0.4s, b.4s",
+        "bsl a.16b, b.16b, c.16b", "umlal a.8h, b.8b, c.8b", "sqrshrun2 a.16b, b.8h, #1",
+        "udot b.4s, b.16b, c.16b", "usdot b.4s, b.16b, c.16b"] {
+        let body = if line.starts_with("if ") { line.clone() } else { "$line;" }
+        let src = "target arm64; export proc f(b:v128,c:v128) { lease a:v128; $body return; }"
+        let result = mallow.ir.compile_to_ir(src, .None)
+        if result.diags.is_empty() {
+            let report = mallow.verify.verify_module(result.ir, mallow.verify.VerifyConfig.default())
+            if report.diags.is_empty() { dbg(line.clone()) }
+            assert mallow.diag.has_code(report.diags, "E0302")
+        } else { assert mallow.diag.has_code(result.diags, "E0302") }
+    }
+}
+
+test "arm64 NEON video Lean rejects short Q accesses and immutable stores in both containers" {
+    provide { mallow.verify.MwCert } {
+        for (mutability, line, code) in [("mut ", "ldr a, [p.ptr, #16]", "E0341"),
+            ("mut ", "str a, [p.ptr, #16]", "E0341"), ("", "str a, [p.ptr]", "E0342"),
+            ("mut ", "ldr a, [p.ptr + i]", "E0341"), ("mut ", "str a, [p.ptr + i]", "E0341"),
+            ("", "str a, [p.ptr + i + #16]", "E0342")] {
+            let src = """
+                target arm64;
+                export proc f(p: ${mutability}slice<u8>, i:u64) {
+                    if p.len >= 31 {
+                        lease a:v128;
+                        ldr a, [p.ptr];
+                        if i <= 16 { $line; }
+                    }
+                    return;
+                }
+                """
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            assert mallow.diag.has_code(report.diags, code)
+            // Deliberately bypass the front-end diagnostic. Match the object
+            // and certificate so that only the permission or bound is wrong.
+            for fmt in [Arm64Format.Elf64, .MachO64] {
+                let (policy, cert, obj) = arm64_artifact(c.ir, fmt)?
+                assert mallow.verify.check_arm64_object_inproc(policy, cert, obj) is .Rejected
             }
         }
     }

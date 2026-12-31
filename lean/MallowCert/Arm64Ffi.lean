@@ -38,11 +38,10 @@ private def decodeBase (word : UInt32) : Option Arm64Insn := Id.run do
     .cset w d (cc (bits 12 ^^^ 1)), .alu .add w d n m, .addShift w d n m (BitVec.ofNat 6 (bits 10)),
     .addImm true w (g 0) (g 5) imm, .addImm false w (g 0) (g 5) imm,
     .b (BitVec.ofNat 26 word.toNat), .bCond (cc word.toNat) delta,
-    .cbz w d delta, .cbnz w d delta, .ldrQ (v 0) (g 5) off, .strQ (v 0) (g 5) off]
+    .cbz w d delta, .cbnz w d delta]
   let alu := [Alu.sub,.and,.orr,.eor,.mul,.umulh,.udiv,.sdiv,.lsl,.lsr,.asr]
   let ext := [Ext.uxtb,.uxth,.sxtb,.sxth,.sxtw]
   let mem := [Access.ldr .w64,.ldr .w32,.str .w64,.str .w32,.ldrb,.strb,.ldrh,.strh,.ldrsb,.ldrsh,.ldrsw]
-  let neon := [Neon.add16b,.add4s,.fadd4s,.fmin4s,.fmax4s,.fmul4s,.fmla4s]
   let fp : List Arm64Insn := [Arm64Width.w32,.w64].flatMap fun fw =>
     let unary := [FPUnary.mov,.neg,.sqrt,.floor,.ceil,.trunc,.convert]
     let binary := [ScalarFP.fadd,.fsub,.fmul,.fdiv,.fmin,.fmax]
@@ -59,7 +58,7 @@ private def decodeBase (word : UInt32) : Option Arm64Insn := Id.run do
     [shift .lsr (bits 16),shift .asr (bits 16),shift .lsl (w.bits - 1 - bits 10 % 64)] ++
     ext.map (fun op => .extend op d n) ++ mem.map (fun op => .mem op d (g 5) off) ++
     mem.map (fun op => .mem op d (g 5) index) ++
-    neon.map (fun op => .neon op (v 0) (v 5) (v 16)) ++ fp ++
+    fp ++
     [.madd true w d n m (x 10),.madd false w d n m (x 10)] ++
     [BitOp.rbit,.rev16,.rev,.clz].map (fun op => .bitop op w d n) ++
     [Vec8.cnt,.addv].map (fun op => .vec8 op (v 0) (v 5))
@@ -105,6 +104,30 @@ theorem decode_crypto2 (op d n) :
 theorem decode_crypto3 (op d n m) :
     decodeArm64Word (encodeArm64 (.crypto3 op d n m)) = some (.crypto3 op d n m) := by
   simp [decodeArm64Word,crypto3_roundtrip,preferCompare]
+
+theorem decode_q_index (t n m b) (hn : n ≠ Arm64Reg.xzr) (hm : m ≠ Arm64Reg.sp) :
+    let off := Offset.index m b
+    decodeArm64Word (encodeArm64 (.ldrQ t n off)) = some (.ldrQ t n off) ∧
+    decodeArm64Word (encodeArm64 (.strQ t n off)) = some (.strQ t n off) := by
+  simp [decodeArm64Word,q_index_roundtrip t n m b hn hm,preferCompare]
+
+theorem decode_q_scaled (t n k) (hn : n ≠ Arm64Reg.xzr) :
+    let off := Offset.scaled k
+    decodeArm64Word (encodeArm64 (.ldrQ t n off)) = some (.ldrQ t n off) ∧
+    decodeArm64Word (encodeArm64 (.strQ t n off)) = some (.strQ t n off) := by
+  simp [decodeArm64Word,q_scaled_roundtrip t n k hn,preferCompare]
+
+theorem decode_neon (op : Neon) (a : Lanes) (d n m) (h : op.valid a = true) :
+    decodeArm64Word (encodeArm64 (.neon op a d n m)) = some (.neon op a d n m) := by
+  simp [decodeArm64Word,neon_roundtrip op a d n m h,preferCompare]
+
+theorem decode_extractV (full : Bool) (d n m) (k : BitVec 4) (h : (full || k.toNat < 8) = true) :
+    decodeArm64Word (encodeArm64 (.extractV full d n m k)) = some (.extractV full d n m k) := by
+  simp [decodeArm64Word,extract_roundtrip full d n m k h,preferCompare]
+
+theorem decode_shiftV (op : VShift) (d n) (i : BitVec 6) (h : op.valid i = true) :
+    decodeArm64Word (encodeArm64 (.shiftV op d n i)) = some (.shiftV op d n i) := by
+  simp [decodeArm64Word,shiftV_roundtrip op d n i h,preferCompare]
 
 theorem decode_carry (op d n m) (hd : d ≠ .sp) (hn : n ≠ .sp) (hm : m ≠ .sp) :
     decodeArm64Word (encodeArm64 (.carry op d n m)) = some (preferCompare (.carry op d n m)) := by
@@ -167,7 +190,7 @@ theorem brk_roundtrip (k : UInt16) :
     have : encodeArm64 i ≠ encodeArm64 (.brk k) := fun eq => h (eq ▸ top_brk k)
     simp [this]
   have skipExt : decodeExtension (encodeArm64 (.brk k)) = none := by
-    simp [decodeExtension, show (encodeArm64 (.brk k)).toNat >>> 24 = 0xd4 from top_brk k]
+    exact decodeExtension_brk (top_brk k)
   simp only [decodeArm64Word, skipExt]
   unfold decodeBase
   simp only [Id.run, pure, List.cons_append]

@@ -1791,6 +1791,8 @@ priv fn writes_register(ex: Expander, stmts: Vec<StmtId>, name: str) -> bool {
         let kind = ex.module.stmts[sid.idx.to_u64()].kind
         if kind is .Asm { mnemonic, operands } {
             if operands.is_empty() || mnemonic == "vptest" { continue }
+            // A NEON arrangement is part of the operand, not of the lease.
+            if ex.target is .Arm64 && operands[0].starts_with("${name}.") { return true }
             if mallow.ir.simd_vector_base(operands[0].split("{")[0]) == name { return true }
             continue
         }
@@ -2047,6 +2049,14 @@ priv fn subst_asm_operand(
             while i < n && is_asm_id_char(bs[i]) { i += 1 }
             let tok_v: view str = op_text[start..i]
             let tok = tok_v.to_owned()
+            // The lexer may separate the letter in a NEON arrangement
+            // (a.16 b). A parameter named b must not rename that suffix.
+            if tok == "b" || tok == "h" || tok == "s" || tok == "d" {
+                let end = if start > 0 && bs[start-1] == ' ' { start-1 } else { start }
+                let dot = end
+                while dot > 0 && bs[dot-1] >= '0' && bs[dot-1] <= '9' { dot -= 1 }
+                if dot > 0 && dot < end && bs[dot-1] == '.' { out.push(tok); continue }
+            }
             if expr_subst.get_cloned(tok) is .Some(eid) {
                 let rep = expr_to_asm_text(m, eid)
                 if m.exprs[eid.idx.to_u64()].kind is .Binary { .. } {

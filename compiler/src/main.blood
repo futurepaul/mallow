@@ -102,9 +102,10 @@ priv fn usage_text() -> str {
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
           mallow freeze <file.mlw> --proc <name> [-o <file.freeze>]
           mallow verify-freeze <file.mlw> --proc <name> (--freeze <file.freeze> | --against <other.mlw>)
-          mallow build [--deny-unsafe] [--emit elf|macho|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
+          mallow build [--deny-unsafe] [--emit elf|staticlib|macho|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
-          mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--manifest] [-o out.blood] <file.mlw>
+          mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
+          mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
           mallow sim-gpu <file.mlw>
           mallow fuzz [--seeds N]
           mallow parse <file.mlw>
@@ -113,6 +114,7 @@ priv fn usage_text() -> str {
           mallow doc-test <file.md>
 
         Safe x86_64 and arm64 builds default to Lean-verified ELF64 at <input-stem>.o.
+        Use --emit staticlib or -o lib.a for an archive with the object and its ABI fingerprints.
         Use --emit macho for arm64 Mach-O. Wasm and PTX output also require Lean verification.
         Use --emit gas or -o file.s for assembly. Unsafe modules require GAS.
 
@@ -1112,6 +1114,35 @@ priv fn object_path(path: str) -> str {
     "${stem.to_owned()}.o"
 }
 
+// The stem names the module in `__mw_abi_mod_*`, so every command must agree on it.
+priv fn module_stem(path: str) -> str {
+    let parts = path.split("/")
+    let filename = parts[parts.len() - 1]
+    if !filename.ends_with(".mlw") { return filename.clone() }
+    let stem: view str = filename[0..filename.len() - 4]
+    stem.to_owned()
+}
+
+priv fn write_static_library(ir: mallow.ir.IrModule, path: str, out_path: str, move object: Vec<u8>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let stem = module_stem(path)
+    let dest = out_path.clone()
+    if dest.is_empty() {
+        let parts = path.split("/")
+        parts[parts.len() - 1] = "lib$stem.a"
+        dest = std.text.join(parts, "/")
+    }
+    let bytes = mallow.emit.emit_static_library(ir, stem, move object) catch {
+        mallow.emit.ElfEmitError { message } => {
+            std.sys.Stdio.eprintln("error[E0701]: $path: $message")
+            return 1
+        }
+    }
+    if !write_binary(dest, bytes) { return 1 }
+    write_stdout("ok: emitted Lean-verified ${ir.target.name()} static library -> $dest (${bytes.len()} bytes)\n")
+    0
+}
+
 priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let deny_unsafe = false
     let path: str = ""
@@ -1125,12 +1156,12 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
             deny_unsafe = true
         } else if a == "--emit" {
             if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("error: --emit requires a format (elf|macho|gas|wasm|ptx)")
+                std.sys.Stdio.eprintln("error: --emit requires a format (elf|staticlib|macho|gas|wasm|ptx)")
                 return 2
             }
             emit_kind = args[i + 1].clone()
-            if emit_kind != "elf" && emit_kind != "macho" && emit_kind != "gas" && emit_kind != "wasm" && emit_kind != "ptx" {
-                std.sys.Stdio.eprintln("error: unsupported --emit format '$emit_kind' (expected elf|macho|gas|wasm|ptx)")
+            if emit_kind != "elf" && emit_kind != "staticlib" && emit_kind != "macho" && emit_kind != "gas" && emit_kind != "wasm" && emit_kind != "ptx" {
+                std.sys.Stdio.eprintln("error: unsupported --emit format '$emit_kind' (expected elf|staticlib|macho|gas|wasm|ptx)")
                 return 2
             }
             i += 2
@@ -1174,7 +1205,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--emit elf|macho|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--emit elf|staticlib|macho|gas|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
         return 2
     }
     if target_override.is_none() {
@@ -1197,6 +1228,8 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     let has_unsafe = ws.modules.any { m => m.has_unsafe }
     let eff_emit = if !emit_kind.is_empty() {
         emit_kind
+    } else if out_path.ends_with(".a") {
+        "staticlib"
     } else {
         match ir.target {
             .Wasm32 => "wasm"
@@ -1208,8 +1241,8 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     }
 
     let compatible = match ir.target {
-        .X86_64 => eff_emit == "elf" || eff_emit == "gas"
-        .Arm64 => eff_emit == "elf" || eff_emit == "macho" || eff_emit == "gas"
+        .X86_64 => eff_emit == "elf" || eff_emit == "staticlib" || eff_emit == "gas"
+        .Arm64 => eff_emit == "elf" || eff_emit == "staticlib" || eff_emit == "macho" || eff_emit == "gas"
         .Wasm32 => eff_emit == "wasm"
         .Ptx => eff_emit == "ptx"
     }
@@ -1229,6 +1262,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
                 return 1
             }
             .Ok(.Binary(bytes)) => {
+                if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes) }
                 let dest = if !out_path.is_empty() { out_path }
                     else if ir.target is .Wasm32 { "out.wasm" } else { object_path(path) }
                 let summary: str = if ir.target is .Wasm32 {
@@ -1261,11 +1295,12 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         if checked.safe_count > 0 {
             std.sys.Stdio.eprintln("MachCheck OK: ${checked.safe_count} safe x86_64 proc(s) in '$path'")
         }
-        if eff_emit == "elf" {
+        if eff_emit == "elf" || eff_emit == "staticlib" {
             let .Some(bytes) = move checked.verified_elf else {
                 std.sys.Stdio.eprintln("error[E0701]: no complete Lean-verified ELF64 object for '$path' (safe procedures required)")
                 return 1
             }
+            if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes) }
             let dest = if out_path.is_empty() { object_path(path) } else { out_path }
             if !write_binary(dest, bytes) { return 1 }
             write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${bytes.len()} bytes)\n")
@@ -1289,19 +1324,21 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     }
 }
 
-priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let path: str = ""
+priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let paths: Vec<str> = []
     let out_path: str = ""
     let is_blood = false
     let is_c = false
+    let is_rust = false
     let asm_path: str = ""
     let blood_options = false
+    let lib_option = false
     let manifest_only = false
     let opts = mallow.emit.BloodBindgenOpts.default()
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--service" || a == "--namespace" || a == "--lib" || a == "--manifest" { blood_options = true }
+        if a == "--service" || a == "--namespace" || a == "--lib-dir" || a == "--manifest" { blood_options = true }
         if a == "--c" {
             is_c = true
         } else if a == "--c-abi-asm" && i + 1 < args.len() {
@@ -1310,6 +1347,8 @@ priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             continue
         } else if a == "--blood" {
             is_blood = true
+        } else if a == "--rust" {
+            is_rust = true
         } else if a == "--manifest" {
             manifest_only = true
         } else if a == "--service" && i + 1 < args.len() {
@@ -1322,76 +1361,115 @@ priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             continue
         } else if a == "--lib" && i + 1 < args.len() {
             opts.lib_name = args[i + 1].clone()
+            lib_option = true
+            i += 2
+            continue
+        } else if a == "--lib-dir" && i + 1 < args.len() {
+            opts.lib_dir = args[i + 1].clone()
             i += 2
             continue
         } else if a == "-o" && i + 1 < args.len() {
             out_path = args[i + 1].clone()
             i += 2
             continue
-        } else if path.is_empty() && !a.starts_with("-") {
-            path = a.clone()
+        } else if !a.starts_with("-") {
+            paths.push(a.clone())
         } else {
             std.sys.Stdio.eprintln("error: unexpected argument '$a'")
             return 2
         }
         i += 1
     }
-    if path.is_empty() || is_blood == is_c || (is_c && blood_options)
+    let one_kind = if is_blood { !is_c && !is_rust } else { is_c != is_rust }
+    if paths.is_empty() || !one_kind || (blood_options && !is_blood) || (is_c && (lib_option || paths.len() > 1))
         || (!asm_path.is_empty() && (!is_c || asm_path == out_path)) {
         std.sys.Stdio.eprintln("usage: mallow bindgen --c <file.mlw> [-o out.h] [--c-abi-asm out.s]")
-        std.sys.Stdio.eprintln("usage: mallow bindgen --blood [--service Name] [--namespace Name] [--manifest] [-o out.blood] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]")
+        std.sys.Stdio.eprintln("usage: mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]")
         return 2
     }
-    let .Some(src) = read_file_text(path) else { return 1 }
-    let res = match mallow.verify.load_binding_ir(path) {
-        .Err(errs) => {
-            for err in errs { std.sys.Stdio.eprintln(err) }
-            return 1
-        }
-        .Ok(module) => module
-    }
-    let code: str = ""
-    if is_blood {
-        match mallow.emit.try_emit_blood_bindings(res.ir, opts, res.diags) {
-            .Err(diags) => {
-                std.sys.Stdio.eprintln(mallow.diag.format_diags(diags, path, src))
+    let modules: Vec<mallow.emit.BindingModule> = []
+    let trusted: Map<str, str> = Map.new()
+    for path in paths {
+        let .Some(src) = read_file_text(path) else { return 1 }
+        let res = match mallow.verify.load_binding_ir(path) {
+            .Err(errs) => {
+                for err in errs { std.sys.Stdio.eprintln(err) }
                 return 1
             }
-            .Ok(bindings) => code = bindings
+            .Ok(module) => module
         }
-    } else if !res.diags.is_empty() {
-        std.sys.Stdio.eprintln(mallow.diag.format_diags(res.diags, path, src))
-        return 1
+        // An ABI error says more than the lowering errors it causes.
+        let diags = if is_blood { mallow.emit.validate_blood_bindings(res.ir) }
+            else if is_rust { mallow.emit.validate_rust_bindings(res.ir) } else { [] }
+        if diags.is_empty() { diags = res.diags.clone() }
+        if diags.is_empty() && is_rust {
+            // A safe wrapper rests on every procedure that `build` links for this root.
+            let ws = mallow.verify.check_workspace_paths([path.clone()], mallow.verify.WorkspaceOptions.default())
+            if !ws.diags.is_empty() {
+                for err in ws.error_details { std.sys.Stdio.eprintln(err) }
+                return 1
+            }
+            let linked: Vec<mallow.ir.IrModule> = []
+            for m in ws.modules { linked.push(m.ir.clone()) }
+            let found = mallow.emit.trusted_exports(res.ir, linked)
+            for name in found.keys_view() {
+                if found.get_cloned(name) is .Some(callee) { trusted.insert(name.clone(), callee) }
+            }
+        } else if diags.is_empty() {
+            diags = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default()).diags
+        }
+        if !diags.is_empty() {
+            std.sys.Stdio.eprintln(mallow.diag.format_diags(diags, path, src))
+            return 1
+        }
+        modules.push(mallow.emit.BindingModule { path: path.clone(), ir: res.ir.clone() })
     }
-    let vrep = mallow.verify.verify_module(res.ir, mallow.verify.VerifyConfig.default())
-    if !vrep.diags.is_empty() {
-        std.sys.Stdio.eprintln(mallow.diag.format_diags(vrep.diags, path, src))
-        return 1
-    }
+
+    let code: str = ""
     if is_c {
-        let parts = path.split("/")
-        let filename = parts[parts.len() - 1]
-        let name = if filename.ends_with(".mlw") {
-            let stem: view str = filename[0..filename.len() - 4]
-            stem.to_owned()
-        } else { filename.clone() }
-        code = mallow.emit.generate_c_header(res.ir, name)
+        let ir = modules[0].ir
+        let name = module_stem(paths[0])
+        code = mallow.emit.generate_c_header(ir, name)
         if asm_path.is_empty() {
-            std.sys.Stdio.eprintln("hint: add --c-abi-asm out.s and link it to supply __mw_abi_* symbols")
-        } else if !write_artifact(asm_path, mallow.emit.emit_abi_fingerprint_asm(res.ir, name)) {
+            std.sys.Stdio.eprintln("hint: link the archive from build --emit staticlib, or add --c-abi-asm out.s, to supply __mw_abi_* symbols")
+        } else if !write_artifact(asm_path, mallow.emit.emit_abi_fingerprint_asm(ir, name)) {
             return 1
         }
     } else {
-        for w in mallow.emit.validate_blood_enum_discriminants(res.ir) {
-            std.sys.Stdio.eprintln("warning[bindgen]: $w")
+        let set = match mallow.emit.merge_binding_modules(modules) {
+            .Err(errors) => {
+                for e in errors { std.sys.Stdio.eprintln("error[bindgen]: $e") }
+                return 1
+            }
+            .Ok(merged) => merged
         }
-        if manifest_only { code = mallow.emit.emit_blood_manifest_snippet(res.ir, opts) }
+        for w in set.warnings { std.sys.Stdio.eprintln("warning[bindgen]: $w") }
+        if is_rust {
+            code = mallow.emit.emit_rust_bindings(set, trusted, mallow.emit.RustBindgenOpts {
+                lib_name: if lib_option { opts.lib_name.clone() } else { "" }
+            })
+        } else {
+            for w in mallow.emit.validate_blood_enum_discriminants(set.ir) {
+                std.sys.Stdio.eprintln("warning[bindgen]: $w")
+            }
+            code = if manifest_only { mallow.emit.emit_blood_manifest_snippet(set.ir, opts) }
+                else {
+                    match mallow.emit.try_emit_blood_bindings(set.ir, opts) {
+                        .Err(diags) => {
+                            for d in diags { std.sys.Stdio.eprintln("error[${d.code}]: ${d.message}") }
+                            return 1
+                        }
+                        .Ok(bindings) => bindings
+                    }
+                }
+        }
     }
     if out_path.is_empty() {
         write_stdout(code)
     } else {
         if !write_artifact(out_path, code) { return 1 }
-        let kind = if is_c { "C header" } else { "Blood bindings" }
+        let kind = if is_c { "C header" } else if is_rust { "Rust bindings" } else { "Blood bindings" }
         write_stdout("ok: emitted $kind -> $out_path\n")
     }
     0

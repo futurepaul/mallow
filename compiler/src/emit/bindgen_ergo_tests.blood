@@ -1,0 +1,374 @@
+namespace mallow.emit
+
+priv fn ergo_module(path: str, src: str) -> BindingModule {
+    BindingModule { path: path.clone(), ir: c_test_ir(src) }
+}
+
+priv fn ergo_merge(modules: Vec<BindingModule>) -> BindingSet {
+    match merge_binding_modules(modules) {
+        .Ok(set) => set
+        .Err(_) => {
+            assert false
+            BindingSet { ir: mallow.ir.IrModule.empty(.X86_64), warnings: [], features: Map.new() }
+        }
+    }
+}
+
+priv fn ergo_errors(modules: Vec<BindingModule>) -> str {
+    match merge_binding_modules(modules) {
+        .Ok(_) => ""
+        .Err(errors) => std.text.join(errors, "\n")
+    }
+}
+
+priv fn ergo_rust(src: str) -> str {
+    let m = ergo_module("one.mlw", src)
+    assert validate_rust_bindings(m.ir).is_empty()
+    let trusted = trusted_exports(m.ir, [m.ir.clone()])
+    emit_rust_bindings(ergo_merge([m]), trusted, RustBindgenOpts {})
+}
+
+// The kernels in mallow-browser's `duplicate-structs` report.
+priv const PAIR: str = "layout Pair { a: u32, b: u32 }\n"
+priv const PAIR_MAKE: str = "export proc make(p: mut ptr<Pair>) { p.a = 1; p.b = 2; }"
+priv const PAIR_SUM: str = "export proc sum(p: ptr<Pair>) -> u32 { return p.a ^ p.b; }"
+
+test "several roots share one definition of each type and keep their fingerprints" {
+    let extra = "enum Kind: u8 { Empty, Full }\ntype Id = distinct u32;\nconst LIMIT: u32 = 7;\n"
+    let a = ergo_module("a.mlw", "$PAIR$extra$PAIR_MAKE")
+    let b = ergo_module("b.mlw", "$extra$PAIR$PAIR_SUM export proc pick(i: Id, k: Kind) -> Id { return i; }")
+    let set = ergo_merge([a.clone(), b.clone()])
+    assert set.warnings.is_empty()
+    assert set.ir.index.layouts.len() == 1 && set.ir.index.enums.len() == 1
+    let code = emit_blood_bindings(set.ir, BloodBindgenOpts.default())
+    for item in ["pub struct Pair {", "pub enum Kind {", "pub const LIMIT: u32 = 7\n", "extern service "] {
+        assert code.split(item).len() == 2
+    }
+    assert code.contains("fn make(mut p: Pair)") && code.contains("fn sum(p: Pair) -> u32")
+    assert code.contains("symbols: [\"make\", \"sum\", \"pick\"]")
+    for pr in a.ir.procs { assert code.contains("mw_abi_fingerprint_${pr.name}() -> u64 { 0x${compute_proc_abi_hash(a.ir, pr)} }") }
+    // `pick` has distinct parameters, which only its signature entry records.
+    for pr in b.ir.procs { assert code.contains("mw_abi_fingerprint_${pr.name}() -> u64 { 0x${compute_proc_abi_hash(b.ir, pr)} }") }
+}
+
+test "roots that disagree on a type, a symbol or a target are refused by name" {
+    let a = ergo_module("a.mlw", "$PAIR$PAIR_MAKE")
+    let wide = ergo_errors([a.clone(), ergo_module("b.mlw", "layout Pair { a: u32, b: u64 }\n$PAIR_SUM".replace("p.a ^ p.b", "p.a"))])
+    assert wide.contains("conflicting definitions of 'Pair'")
+    assert wide.contains("a.mlw: layout Pair:8:4") && wide.contains("b.mlw: layout Pair:16:8")
+    // Same bytes, different field names.
+    assert ergo_errors([a.clone(), ergo_module("b.mlw", "layout Pair { a: u32, c: u32 }")]).contains("'Pair'")
+    let kinds = ergo_errors([ergo_module("a.mlw", "enum Kind: u8 { A, B }"), ergo_module("b.mlw", "enum Kind: u8 { A, C }")])
+    assert kinds.contains("'Kind'") && kinds.contains("a.mlw: enum Kind:u8{A=0,B=1}")
+    assert ergo_errors([ergo_module("a.mlw", "enum Pair: u8 { A }"), a.clone()]).contains("'Pair'")
+    assert ergo_errors([a.clone(), ergo_module("b.mlw", "$PAIR$PAIR_MAKE")]).contains("'make' is exported by both a.mlw and b.mlw")
+    let arm = mallow.ir.compile_to_ir("target arm64; export proc h() { }", .None)
+    assert ergo_errors([a.clone(), BindingModule { path: "arm.mlw", ir: arm.ir.clone() }]).contains("x86_64 and arm64")
+    assert !ergo_errors([]).is_empty()
+}
+
+test "constants that differ between roots are left out with a warning" {
+    let set = ergo_merge([
+        ergo_module("a.mlw", "const N = 4; const SAME = 9; const Row = 1;"),
+        ergo_module("b.mlw", "const N = 5; const SAME = 9; layout Row { x: u8 }"),
+        ergo_module("c.mlw", "const N = 4;"),
+    ])
+    let code = emit_blood_bindings(set.ir, BloodBindgenOpts.default())
+    assert code.contains("pub const SAME: u64 = 9\n")
+    assert !code.contains("pub const N:") && !code.contains("pub const Row:")
+    assert set.warnings.len() == 2
+    assert std.text.join(set.warnings, "\n").contains("'N' is ambiguous and was left out: u64 4 in a.mlw, u64 5 in b.mlw")
+}
+
+// `MIX` is mallow-browser's `negative-u64-const` report.
+priv const CONSTANTS: str = """
+    const MIX: u64 = 0x9E3779B97F4A7C15;
+    const UNTYPED = 0xFFFFFFFFFFFFFFFF;
+    const LOWEST: i64 = -9223372036854775808;
+    const NARROW: i32 = -5;
+    const FLAG: bool = true;
+    const WRAPPED: u32 = -1;
+    enum Wide: u64 { Zero = 0, Top = 0xFFFFFFFFFFFFFFFF }
+    enum Err: i32 { Bad = -7 }
+    """
+
+test "constants print in the range of their own type in Blood and Rust" {
+    let blood = emit_blood_bindings(c_test_ir(CONSTANTS), BloodBindgenOpts.default())
+    let rust = ergo_rust(CONSTANTS)
+    for item in ["MIX: u64 = 11400714819323198485", "UNTYPED: u64 = 18446744073709551615",
+        "LOWEST: i64 = -9223372036854775808", "NARROW: i32 = -5", "FLAG: bool = true", "WRAPPED: u32 = 4294967295"] {
+        assert blood.contains("pub const $item\n")
+        assert rust.contains("pub const $item;\n")
+    }
+    assert blood.contains("Wide { raw: 18446744073709551615u64 }") && blood.contains("Err { raw: -7i32 }")
+    assert rust.contains("Top = 18446744073709551615,") && rust.contains("Bad = -7,")
+}
+
+priv const SHAPES: str = """
+    target x86_64;
+    enum Kind: u8 { Empty = 1, Full = 0 }
+    layout Aligned align(32) { x: u32 }
+    layout Row { kind: Kind, ok: bool, big: [u32; 40], nest: [[u8; 4]; 2], refs: [index<u32 in Row2>; 2], inner: Aligned, half: f16, lanes: f32x4 }
+    layout Row2 { type: u32, self: u64 }
+    packed layout Wire { tag: u8, word: u32, more: [Row2; 2] }
+    packed layout Mixed { tag: u8, inner: Aligned }
+    packed layout Placed { a: u32, b: [u16; 2] }
+    layout Holds { tag: u8, placed: Placed, _pad: [u8; 3] }
+    export proc shape(rows: mut pool<Row>, wire: ptr<Wire>, mixed: mut ptr<Mixed>, ids: slice<index<u32 in Row>>,
+        lanes: slice<f32x4>, type: u32, self: u32) -> Kind requires type < rows.len { return Kind.Full; }
+    """
+
+test "bindgen --blood keeps the size, alignment and element types of packed and aligned layouts" {
+    provide { std.sys.Host } {
+        let ir = c_test_ir("$SHAPES$CONSTANTS")
+        let opts = BloodBindgenOpts.default()
+        opts.namespace_name = "shapes.mw"
+        let code = emit_blood_bindings(ir, opts)
+        assert !code.contains("index<")
+        // `Placed` keeps typed fields, but at offset 1 it cannot be a field itself.
+        assert code.contains("pub struct Placed {\n    pub a: u32") && code.contains("pub struct Holds {\n    pub bytes: [u8; 12]")
+        let tmp = std.r#test.TempDir.with_prefix("mw_ergo_shapes_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/package.blood", "Package { name: \"shapes\", entry: \"shapes.main\", ffi: Ffi { symbols: [\"*\"] } }\n")?
+        std.sys.write_text("$root/src/mw.blood", code)?
+        let main = "namespace shapes\n\npub fn main() -> u8 {\n"
+        for fl in ir.index.layouts {
+            // Over-aligned, with every field in place.
+            if fl.name == "Placed" { continue }
+            main.push("    if std.mem.size_of<shapes.mw.${fl.name}>() != ${fl.size} { return 1 }\n")
+            main.push("    if std.mem.align_of<shapes.mw.${fl.name}>() != ${fl.align} { return 2 }\n")
+        }
+        main.push("    if shapes.mw.MIX != 0x9E3779B97F4A7C15 || shapes.mw.Wide_Top.raw != std.u64.MAX { return 3 }\n    0\n}\n")
+        std.sys.write_text("$root/src/main.blood", main)?
+        let _ = ar_tool(root, "env", ["BLOOD_JOBS=2", "blood", "check"])?
+        let _ = ar_tool(root, "env", ["BLOOD_JOBS=2", "blood", "run"])?
+    }
+}
+
+test "a packed layout whose size no aligned type can have is refused" {
+    let ir = c_test_ir("packed layout Odd align(16) { a: u8, b: u32 }")
+    for diags in [validate_blood_bindings(ir), validate_rust_bindings(ir)] {
+        assert diags.len() == 1 && diags[0].message.contains("size 5 of packed layout 'Odd'")
+    }
+}
+
+test "bindgen --c defines only the primitive handles its exports name" {
+    provide { std.sys.Host } {
+        let ir = c_test_ir("$SHAPES export proc bytes(a: slice<u8>, b: mut slice<u8>) { }")
+        let header = generate_c_header(ir, "unit")
+        for elem in ["u8", "u32", "f32x4"] { assert header.contains("mw_slice_${elem}_t;") && header.contains("mw_mut_slice_${elem}_t;") }
+        for elem in ["i8", "u16", "i16", "i32", "u64", "i64", "f32", "f64", "bool"] { assert !header.contains("mw_slice_${elem}_t") }
+        assert !generate_c_header(c_test_ir("export proc f(x: u64) { }"), "unit").contains("mw_slice_")
+
+        // The fingerprint assembly needs no --noexecstack, and nested arrays are valid C.
+        let tmp = std.r#test.TempDir.with_prefix("mw_ergo_c_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/unit.h", header)?
+        std.sys.write_text("$root/unit.s", emit_gas(lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?))?
+        std.sys.write_text("$root/abi.s", emit_abi_fingerprint_asm(ir, "unit"))?
+        std.sys.write_text("$root/main.c", """
+            #include "unit.h"
+            int main(void) {
+                static Row rows[2];
+                static Wire wire;
+                static Mixed mixed;
+                rows[0].nest[1][3] = 9;
+                mw_mut_pool_Row_t p = {rows, 2};
+                return mw_shape(p, &wire, &mixed, (mw_slice_u32_t){0, 0}, (mw_slice_f32x4_t){0, 0}, 1, 0) != Kind_Full;
+            }
+            """)?
+        let _ = ar_tool(root, "cc", ["-c", "abi.s", "-o", "abi.o"])?
+        assert ar_tool(root, "readelf", ["-SW", "abi.o"])?.contains(".note.GNU-stack")
+        // GCC has a warning for the shape of `Mixed` itself.
+        let _ = ar_tool(root, "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-packed-not-aligned", "-Wl,--fatal-warnings",
+            "main.c", "unit.s", "abi.o", "-o", "main"])?
+        let _ = ar_tool(root, "$root/main", [])?
+    }
+}
+
+test "bindgen --rust builds without warnings as a module, an include and a crate" {
+    provide { std.sys.Host } {
+        let code = ergo_rust("$SHAPES$CONSTANTS export proc BYTES(MIX: slice<u8>, crate: mut slice<u64>) -> bool { return true; } export proc bytes() { }")
+        assert code.contains("pub fn shape(ptr_rows: *mut Row, len_rows: u64, arg_wire: *const Wire, ")
+        assert code.contains("pub fn shape(rows: &mut [Row], wire: &Wire, mixed: &mut Mixed, ids: &[u32], lanes: &[MwF32x4], r#type: u32, self_: u32) -> Kind {")
+        assert code.contains("/// - `type < rows.len`")
+        let tmp = std.r#test.TempDir.with_prefix("mw_ergo_rust_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/bindings.rs", code)?
+        let _ = ar_tool(root, "rustc", ["--edition", "2024", "--deny", "warnings", "--crate-type", "lib", "bindings.rs"])?
+        std.sys.write_text("$root/main.rs", """
+            mod bindings;
+            mod again { include!("bindings.rs"); }
+            fn main() {
+                let row = bindings::Row::default();
+                assert_eq!((row.kind, row.big), (bindings::Kind::Full, [0; 40]));
+                assert_eq!(row, row.clone());
+                assert_eq!(bindings::Wire::default(), bindings::Wire::default());
+                assert_eq!(again::MIX, 0x9E37_79B9_7F4A_7C15);
+            }
+            """)?
+        let _ = ar_tool(root, "rustc", ["--edition", "2024", "--deny", "warnings", "main.rs"])?
+        let _ = ar_tool(root, "$root/main", [])?
+    }
+}
+
+test "bindgen --rust offers safe wrappers only for kernels that Lean covers" {
+    let src = """
+        target x86_64;
+        extern proc host(x: u64) -> bool;
+        unsafe proc raw() { nop; }
+        proc middle() { <Unsafe>raw();</Unsafe> }
+        proc clean(x: u64) -> u64 { return x; }
+        export proc deep() { middle(); }
+        export proc calls_host(x: u64) -> bool { return host(x); }
+        export io proc device(p: mut slice<u8>) { }
+        export unsafe proc bare(p: ptr) { nop; }
+        export proc fine(x: u64) -> u64 { return clean(x); }
+        """
+    let code = ergo_rust(src)
+    assert code.split("/// Safe wrapper").len() == 2 && code.contains("    pub fn fine(x: u64) -> u64 {")
+    assert code.contains("`deep`. It has no safe wrapper: it reaches `middle`")
+    assert code.contains("`calls_host`. It has no safe wrapper: it reaches `host`")
+    assert code.contains("`device`. It has no safe wrapper: its own body")
+    assert code.contains("pub fn bare(arg_p: *const ::core::ffi::c_void);")
+
+    let avx = ergo_rust("target x86_64(+avx2); export proc f() { }")
+    for f in ["avx2", "bmi2"] { assert avx.contains("is_x86_feature_detected!(\"$f\")") }
+    for bad in ["layout P { a: u32 } export proc f(p: P) { }", "export proc f(x: f16) { }", "target wasm32; export proc f() { }"] {
+        assert !validate_rust_bindings(mallow.ir.compile_to_ir(bad, .None).ir).is_empty()
+    }
+}
+
+// The whole path from sources to three host programs. `build` runs with an
+// empty PATH, so Lean and the archive writer are the ones inside the binary.
+test "CLI static libraries link into C, Rust and Blood through shared bindings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_ergo_cli_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let bin = "$root/mallow"
+        let _ = ar_tool(".", "env", ["BLOOD_JOBS=2", "blood", "build", "--dev", "-o", bin.clone()])?
+        std.sys.write_text("$root/abi.mlw", PAIR)?
+        std.sys.write_text("$root/a.mlw", "target x86_64;\nimport \"abi.mlw\";\n$PAIR_MAKE\n")?
+        std.sys.write_text("$root/b.mlw", """
+            target x86_64;
+            import "abi.mlw";
+            const MIX: u64 = 0x9E3779B97F4A7C15;
+            $PAIR_SUM
+            export proc mix(a: u64) -> u64 { return a ^ MIX; }
+            export proc fill(dst: mut slice<u8>, src: slice<u8>, at: u64) -> u64 requires at < dst.len {
+                if src.len > 0 { dst[at] = src[0]; }
+                return dst.len;
+            }
+            """)?
+        let pack = "$root/pack"
+        std.sys.Fs.make_dir_all("$pack/src")?
+        std.sys.Fs.make_dir_all("$pack/native")?
+        for args in [["--emit", "staticlib", "a.mlw"], ["-o", "libb.a", "b.mlw"]] {
+            let argv: Vec<str> = ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "build", "--deny-unsafe"]
+            for a in args { argv.push(a.clone()) }
+            assert ar_tool(root, "env", move argv)?.contains("Lean-verified x86_64 static library -> lib")
+        }
+        assert ar_tool(root, "ar", ["t", "libb.a"])? == "b.o\nb.mw_abi.o\n"
+        assert ar_tool(root, "nm", ["-s", "libb.a"])?.contains("mix in b.o")
+        let _ = ar_tool(root, bin, ["build", "--emit", "elf", "-o", "b.o", "b.mlw"])?
+
+        // C pins the fingerprints, so it also proves that both archive members resolve.
+        for name in ["a", "b"] { let _ = ar_tool(root, bin, ["bindgen", "--c", "$name.mlw", "-o", "$name.h"])? }
+        std.sys.write_text("$root/main.c", """
+            #include "a.h"
+            #include "b.h"
+            int main(void) {
+                Pair p = {0, 0};
+                uint8_t dst[3] = {0}, src[1] = {7};
+                mw_make(&p);
+                if (mw_sum(&p) != 3 || mw_mix(0) != UINT64_C(0x9E3779B97F4A7C15)) return 1;
+                return mw_fill((mw_mut_slice_u8_t){dst, 3}, (mw_slice_u8_t){src, 1}, 2) != 3 || dst[2] != 7;
+            }
+            """)?
+        let _ = ar_tool(root, "cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wl,--fatal-warnings", "main.c", "liba.a", "libb.a", "-o", "main_c"])?
+        let _ = ar_tool(root, "$root/main_c", [])?
+
+        let _ = ar_tool(root, bin, ["bindgen", "--rust", "a.mlw", "b.mlw", "-o", "kernels.rs"])?
+        let _ = ar_tool(root, bin, ["bindgen", "--rust", "--lib", "b", "b.mlw", "-o", "linked.rs"])?
+        assert std.sys.Fs.read_text("$root/kernels.rs")?.split("pub struct Pair {").len() == 2
+        std.sys.write_text("$root/main.rs", """
+            mod kernels;
+            mod linked;
+            use kernels::{Pair, fill, make, mix, sum};
+            fn main() {
+                let mut p = Pair::default();
+                make(&mut p);
+                assert_eq!(p, Pair { a: 1, b: 2 });
+                assert_eq!((sum(&p), mix(0)), (3, kernels::MIX));
+                let mut dst = [0u8; 3];
+                assert_eq!((fill(&mut dst, &[7], 2), dst), (3, [0, 0, 7]));
+                assert_eq!(fill(&mut dst, &[], 0), 3);
+                assert_eq!(linked::mix(linked::MIX), 0);
+            }
+            """)?
+        let _ = ar_tool(root, "rustc", ["--edition", "2024", "--deny", "warnings", "-L", "native=.", "-l", "static=a", "main.rs", "-o", "main_rs"])?
+        let _ = ar_tool(root, "$root/main_rs", [])?
+
+        // One Blood namespace, one `Pair`, two archives.
+        let _ = ar_tool(root, bin, ["bindgen", "--blood", "a.mlw", "b.mlw", "--namespace", "demo.mw", "--lib", "b",
+            "--lib-dir", "native", "-o", "$pack/src/mw.blood"])?
+        let manifest = ar_tool(root, bin, ["bindgen", "--blood", "--manifest", "a.mlw", "b.mlw", "--lib", "b", "--lib-dir", "native"])?
+        assert manifest.contains("lib_dirs: [\"native\"]") && manifest.contains("symbols: [\"make\", \"sum\", \"mix\", \"fill\"]")
+        std.sys.write_text("$pack/package.blood", "Package {\nname: \"demo\"\nentry: \"demo.main\"\n${manifest.replace("libs: [\"b\"]", "libs: [\"a\", \"b\"]")}}\n")?
+        for name in ["liba.a", "libb.a"] { std.sys.Fs.write("$pack/native/$name", std.sys.Fs.read("$root/$name")?)? }
+        std.sys.write_text("$pack/src/main.blood", """
+            namespace demo
+
+            pub fn main() -> u8 {
+                provide { mw.MallowKernels } {
+                    let p = mw.Pair { a: 0, b: 0 }
+                    mw.MallowKernels.make(mut p)
+                    if mw.MallowKernels.sum(p) != 3 || mw.MallowKernels.mix(0) != mw.MIX { return 1 }
+                    let dst: [u8; 3] = [0u8; 3]
+                    let src: [u8; 1] = [7u8]
+                    if mw.MallowKernels.fill(mut dst, src, 2) != 3 || dst[2] != 7 { return 2 }
+                    0
+                }
+            }
+            """)?
+        let _ = ar_tool(pack, "env", ["BLOOD_JOBS=2", "blood", "check"])?
+        let _ = ar_tool(pack, "env", ["BLOOD_JOBS=2", "blood", "run"])?
+
+        // The arm64 archive holds the certified object and AArch64 metadata.
+        std.sys.write_text("$root/arm.mlw", "target arm64; export proc twice(x: u64) -> u64 { return x + x; }")?
+        assert ar_tool(root, bin, ["build", "--emit", "staticlib", "arm.mlw"])?.contains("arm64 static library -> libarm.a")
+        let _ = ar_tool(root, bin, ["build", "--emit", "elf", "arm.mlw"])?
+        let _ = ar_tool(root, "ar", ["x", "libarm.a", "arm.o"])?
+        assert ar_tool(root, "nm", ["-s", "libarm.a"])?.contains("twice in arm.o")
+        assert ar_tool(root, "readelf", ["-hW", "libarm.a"])?.split("AArch64").len() == 3
+
+        // The archived object is the one `--emit elf` writes.
+        std.sys.Fs.make_dir_all("$root/x")?
+        let _ = ar_tool("$root/x", "ar", ["x", "../libb.a"])?
+        assert std.sys.Fs.read("$root/x/b.o")? == std.sys.Fs.read("$root/b.o")?
+
+        // Refusals leave no file behind.
+        std.sys.write_text("$root/bad.mlw", "unsafe proc raw() { nop; } export proc f() { }")?
+        std.sys.write_text("$root/clash.mlw", "target x86_64;\nlayout Pair { a: u32, b: u64 }")?
+        for line in ["build --emit staticlib bad.mlw", "build --target wasm32 a.mlw", "bindgen --blood a.mlw clash.mlw",
+            "bindgen --rust a.mlw clash.mlw", "bindgen --c a.mlw b.mlw", "bindgen --rust --lib-dir x a.mlw"] {
+            let cmd = std.sys.command(bin)
+            cmd.cwd = root.clone()
+            cmd.args = "$line -o no.a".split(" ")
+            let failed = false
+            let _ = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output, .. } => {
+                    failed = true
+                    output
+                }
+                e => fail e
+            }
+            assert failed && !std.sys.Fs.exists("$root/no.a")?
+        }
+    }
+}

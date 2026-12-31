@@ -1,0 +1,154 @@
+namespace mallow.emit
+
+/// Deterministic GNU `ar` archive, byte for byte what `ar rcsD` writes:
+/// a big-endian symbol index `/`, a table `//` for names over 15 bytes, then
+/// the members with zero dates and owners and mode 644. Members that are not
+/// ELF64 are stored without index entries. Member offsets are 32 bits wide.
+pub fn emit_static_archive(members: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let long_names: str = ""
+    let fields: Vec<str> = []
+    let symbols: Vec<Vec<str>> = []
+    let count: u64 = 0
+    let string_bytes: u64 = 0
+    for m in members {
+        let parts = m.0.split("/")
+        let name = parts[parts.len() - 1]
+        if name.len() > 15 {
+            fields.push("/${long_names.len()}")
+            long_names.push("$name/\n")
+        } else {
+            fields.push("$name/")
+        }
+        let defined = elf_defined_symbols(m.1)
+        count += defined.len()
+        for sym in defined { string_bytes += sym.len() + 1 }
+        symbols.push(move defined)
+    }
+    // Every member starts on an even offset.
+    if long_names.len() % 2 != 0 { long_names.push("\n") }
+    let index_bytes = 4 + 4 * count + string_bytes
+    index_bytes += index_bytes % 2
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("!<arch>\n")
+    if count > 0 {
+        let offset = 8 + 60 + index_bytes
+        if !long_names.is_empty() { offset += 60 + long_names.len() }
+        ar_header(mut out, "/", "0", index_bytes)
+        out.push_u32_be(count.to_u32())
+        for i in 0..members.len() {
+            for _ in 0..symbols[i].len() { out.push_u32_be(offset.to_u32()) }
+            let size = members[i].1.len()
+            offset += 60 + size + size % 2
+        }
+        for defined in symbols {
+            for sym in defined {
+                out.push_str(sym)
+                out.push_byte(0)
+            }
+        }
+        if out.len() % 2 != 0 { out.push_byte(0) }
+    }
+    if !long_names.is_empty() {
+        ar_field(mut out, "//", 48)
+        ar_field(mut out, "${long_names.len()}", 10)
+        out.push_str("`\n")
+        out.push_str(long_names)
+    }
+    for i in 0..members.len() {
+        ar_header(mut out, fields[i], "644", members[i].1.len())
+        out.push_bytes(members[i].1.view_of())
+        if out.len() % 2 != 0 { out.push_str("\n") }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ar_field(mut out: std.bytes.Bytes, text: str, width: u64) {
+    out.push_str(text)
+    for _ in text.len()..width { out.push_byte(32) }
+}
+
+priv fn ar_header(mut out: std.bytes.Bytes, name: str, mode: str, size: u64) {
+    ar_field(mut out, name, 16)
+    ar_field(mut out, "0", 12)
+    ar_field(mut out, "0", 6)
+    ar_field(mut out, "0", 6)
+    ar_field(mut out, mode, 8)
+    ar_field(mut out, "$size", 10)
+    out.push_str("`\n")
+}
+
+priv fn read_le(bytes: Vec<u8>, at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..width { value |= bytes[at + i].to_u64() << (8 * i) }
+    value
+}
+
+// Bounds of the bytes of ELF section `i`, or none when they leave the file.
+priv fn elf_section(bytes: Vec<u8>, headers: u64, i: u64) -> Option<(u64, u64)> {
+    let at = headers + i * 64
+    let start = read_le(bytes, at + 24, 8)
+    let size = read_le(bytes, at + 32, 8)
+    if start > bytes.len() || size > bytes.len() - start { return .None }
+    .Some((start, start + size))
+}
+
+// Global and weak definitions of an ELF64 little-endian object, in table order.
+priv fn elf_defined_symbols(bytes: Vec<u8>) -> Vec<str> {
+    let result: Vec<str> = []
+    if bytes.len() < 64 || read_le(bytes, 0, 6) != 0x01_02_46_4c_45_7f { return result }
+    let headers = read_le(bytes, 40, 8)
+    let count = read_le(bytes, 60, 2)
+    if headers > bytes.len() || count * 64 > bytes.len() - headers { return result }
+    for i in 0..count {
+        if read_le(bytes, headers + i * 64 + 4, 4) != 2 { continue }
+        let link = read_le(bytes, headers + i * 64 + 40, 4)
+        if link >= count { continue }
+        let .Some(table) = elf_section(bytes, headers, i) else { continue }
+        let .Some(strings) = elf_section(bytes, headers, link) else { continue }
+        let at = table.0
+        while at + 24 <= table.1 {
+            let binding = bytes[at + 4] >> 4
+            if (binding == 1 || binding == 2) && read_le(bytes, at + 6, 2) != 0 {
+                let name: Vec<u8> = []
+                let pos = strings.0 + read_le(bytes, at, 4)
+                while pos < strings.1 && bytes[pos] != 0 {
+                    name.push(bytes[pos])
+                    pos += 1
+                }
+                result.push(std.text.from_utf8_lossy(name.view_of()))
+            }
+            at += 24
+        }
+    }
+    result
+}
+
+/// Data-only ELF64 object with the `__mw_abi_*` symbols that headers from
+/// `mallow bindgen` name. It has no code, so Lean does not check it.
+pub fn emit_abi_fingerprint_elf(ir: mallow.ir.IrModule, mod_name: str) -> Vec<u8> fails { ElfEmitError } {
+    let globals: Vec<X86Global> = []
+    for item in abi_symbols(ir, mod_name) {
+        let digits = std.bytes.of_str(item.1)
+        let value: u64 = 0
+        for d in digits { value = (value << 4) | (if d >= 97 { d - 87 } else { d - 48 }).to_u64() }
+        let bytes: Vec<u8> = []
+        for i in 0..8 { bytes.push((value >> (8 * i)).to_u8()) }
+        globals.push(X86Global {
+            rid: globals.len().to_u32(), name: item.0.clone(), size: 8, align: 8
+            is_mut: false, is_export: true, bytes
+        })
+    }
+    let object = emit_x86_elf64(X86Module { globals, procs: [], has_gpu_procs: false, max_stack_bytes: 0 })?
+    // Without code or relocations the two targets differ only in e_machine.
+    if ir.target is .Arm64 { object[18] = 183 }
+    object
+}
+
+/// Archive for `mallow build --emit staticlib`: the object Lean accepted,
+/// unchanged, and the fingerprints of its module.
+pub fn emit_static_library(ir: mallow.ir.IrModule, mod_name: str, move object: Vec<u8>) -> Vec<u8>
+    fails { ElfEmitError } {
+    let abi = emit_abi_fingerprint_elf(ir, mod_name)?
+    emit_static_archive([("$mod_name.o", move object), ("$mod_name.mw_abi.o", move abi)])
+}

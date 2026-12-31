@@ -1,0 +1,357 @@
+namespace mallow.emit
+
+pub struct RustBindgenOpts {
+    /// Name for `#[link(kind = "static")]`. Empty leaves linking to the build script.
+    pub lib_name: str = ""
+}
+
+// Rust gives scalar FP16 and vector arguments no stable `extern "C"` form,
+// and Mallow does not define by-value aggregates in its external ABI.
+priv fn rust_value_supported(ty: mallow.ir.IrType) -> bool {
+    match ty {
+        .Prim(pt) => !(pt is .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512)
+        .Layout(_) | .Array { .. } => false
+        .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. } | .Pool { .. }
+        | .Vram { .. } | .Buffer { .. } => true
+    }
+}
+
+/// Reasons why a module has no exact Rust binding.
+pub fn validate_rust_bindings(ir: mallow.ir.IrModule) -> Vec<mallow.diag.Diag> {
+    let diags: Vec<mallow.diag.Diag> = []
+    if !(ir.target is .X86_64 | .Arm64) {
+        diags.push(mallow.diag.Diag.at("E0513", mallow.diag.Span.zero(),
+            "bindgen --rust supports x86_64 and arm64, not ${ir.target.name()}"))
+        return diags
+    }
+    for pr in ir.procs {
+        if !abi_export(pr) { continue }
+        for p in pr.abi_params {
+            if !rust_value_supported(p.ty) {
+                diags.push(mallow.diag.Diag.with_help("E0513", pr.span,
+                    "bindgen --rust: exported proc '${pr.name}' takes '${p.name}: ${p.ty.display()}' by value",
+                    "pass it through `slice<T>` or `ptr<Layout>`"))
+            }
+        }
+        if !rust_value_supported(pr.ret_ty) || pr.ret_ty.is_fat_handle() {
+            diags.push(mallow.diag.Diag.with_help("E0513", pr.span,
+                "bindgen --rust: exported proc '${pr.name}' returns '${pr.ret_ty.display()}' by value",
+                "return it through a `mut ptr<Layout>` parameter"))
+        }
+    }
+    diags.append_move(validate_layout_sizes(ir, "--rust"))
+    diags
+}
+
+priv fn rust_ident(name: str) -> str {
+    let raw = " abstract as async await become box break const continue do dyn else enum extern false final fn for gen if impl in let loop macro match mod move mut override priv pub ref return static struct trait true try type typeof unsafe unsized use virtual where while yield "
+    if raw.contains(" $name ") { return "r#$name" }
+    // These are keywords even in raw form.
+    if name == "self" || name == "Self" || name == "super" || name == "crate" || name == "_" { return "${name}_" }
+    name.clone()
+}
+
+// Stable stand-ins for element types that Rust cannot name portably.
+priv struct RustWide {
+    name: str
+    repr: str
+    elem: str
+    count: u64
+}
+
+priv fn rust_wide(pt: mallow.syntax.PrimType) -> Option<RustWide> {
+    match pt {
+        .F16 => .Some(RustWide { name: "MwF16", repr: "C, align(2)", elem: "u8", count: 2 })
+        .F32x4 => .Some(RustWide { name: "MwF32x4", repr: "C, align(16)", elem: "f32", count: 4 })
+        .U32x4 => .Some(RustWide { name: "MwU32x4", repr: "C, align(16)", elem: "u32", count: 4 })
+        .V128 => .Some(RustWide { name: "MwV128", repr: "C, align(16)", elem: "u8", count: 16 })
+        .V256 => .Some(RustWide { name: "MwV256", repr: "C, align(32)", elem: "u8", count: 32 })
+        .V512 => .Some(RustWide { name: "MwV512", repr: "C, align(64)", elem: "u8", count: 64 })
+        .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64 | .F32 | .F64 | .Bool | .Void => .None
+    }
+}
+
+priv fn rust_prim(pt: mallow.syntax.PrimType) -> str {
+    if rust_wide(pt) is .Some(wide) { return wide.name }
+    if pt is .Void { "()" } else { pt.name() }
+}
+
+// Element labels are Mallow type spellings.
+priv fn rust_element(label: str) -> str {
+    if index_element(label) is .Some(index) { return rust_element(index.0) }
+    if array_element(label) is .Some(a) { return "[${rust_element(a.0)}; ${a.1}]" }
+    if mallow.syntax.PrimType.parse(label) is .Some(pt) { return rust_prim(pt) }
+    rust_ident(label)
+}
+
+priv fn rust_field(ty: mallow.ir.IrType) -> str {
+    match ty {
+        // Only unsafe modules store addresses. Keep the words, not the types.
+        .Ptr { .. } => "u64"
+        .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => "[u64; 2]"
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => rust_element(ty.display())
+    }
+}
+
+// `packed` may not contain a type with `align`, even through another type.
+priv fn rust_over_aligned(idx: mallow.ir.ModuleIndex, label: str) -> bool {
+    if index_element(label).is_some() { return false }
+    if array_element(label) is .Some(a) { return rust_over_aligned(idx, a.0) }
+    if mallow.syntax.PrimType.parse(label) is .Some(pt) { return rust_wide(pt).is_some() }
+    let .Some(li) = idx.layout_by_name.get_cloned(label) else { return false }
+    let fl = idx.layouts[li]
+    if fl.align > natural_shape(idx, fl, true).align { return true }
+    for f in fl.fields {
+        if rust_over_aligned(idx, f.ty.display()) { return true }
+    }
+    false
+}
+
+// Derived `Default` stops at arrays of 32.
+priv fn rust_large_array(ty: str) -> bool {
+    let .Some(a) = array_element(ty) else { return false }
+    let count: Option<u64> = try std.num.parse_u64(a.1)
+    (count ?? 33) > 32 || rust_large_array(a.0)
+}
+
+priv fn rust_default(ty: str) -> str {
+    if array_element(ty) is .Some(a) { return "[${rust_default(a.0)}; ${a.1}]" }
+    "<$ty as Default>::default()"
+}
+
+priv fn emit_rust_struct(mut out: str, name: str, repr: str, fields: Vec<(str, str)>) {
+    let derived = !fields.any { f => rust_large_array(f.1) }
+    out.push("#[repr($repr)]\n#[derive(Copy, Clone, Debug, ${if derived { "Default, " } else { "" }}PartialEq)]\n")
+    out.push("pub struct $name {\n")
+    for f in fields { out.push("    pub ${f.0}: ${f.1},\n") }
+    out.push("}\n")
+    if derived { return }
+    out.push("\nimpl Default for $name {\n    fn default() -> Self {\n        Self {\n")
+    for f in fields { out.push("            ${f.0}: ${rust_default(f.1)},\n") }
+    out.push("        }\n    }\n}\n")
+}
+
+priv fn emit_rust_enum(mut out: str, en: mallow.ir.FrozenEnum) {
+    let name = rust_ident(en.name)
+    let repr = rust_prim(en.repr)
+    out.push("\n/// Mallow enum `${en.name}`.\n")
+    let variants = sort_enum_variants(en.variants)
+    if variants.is_empty() {
+        out.push("#[repr(transparent)]\n#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]\npub struct $name(pub $repr);\n")
+        return
+    }
+    let initial: u64 = 0
+    for i in 0..variants.len() { if variants[i].1 == 0 { initial = i } }
+    out.push("#[repr($repr)]\n#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]\npub enum $name {\n")
+    for i in 0..variants.len() {
+        if i == initial { out.push("    #[default]\n") }
+        out.push("    ${rust_ident(variants[i].0)} = ${binding_literal(en.repr, variants[i].1)},\n")
+    }
+    out.push("}\n")
+}
+
+priv fn emit_rust_layout(mut out: str, idx: mallow.ir.ModuleIndex, fl: mallow.ir.FrozenLayout) {
+    let name = rust_ident(fl.name)
+    let shape = natural_shape(idx, fl, true)
+    let packed = !shape.exact && fl.align == 1 && !fl.fields.any { f => rust_over_aligned(idx, f.ty.display()) }
+    let fields: Vec<(str, str)> = []
+    out.push("\n/// Mallow layout `${fl.name}`.\n")
+    if shape.exact || packed {
+        for f in fl.fields { fields.push((rust_ident(f.name), rust_field(f.ty))) }
+    } else {
+        out.push("///\n/// Rust cannot place these packed fields, so read them from `bytes`:\n")
+        for f in fl.fields { out.push("/// - `${f.name}: ${f.ty.display()}` at offset ${f.offset}, ${f.size} bytes\n") }
+        fields.push(("bytes", "[u8; ${fl.size}]"))
+    }
+    let natural = if shape.exact { shape.align } else { 1 }
+    let repr = if packed { "C, packed" } else if fl.align > natural { "C, align(${fl.align})" } else { "C" }
+    emit_rust_struct(mut out, name, repr, fields)
+    out.push("const _: () = {\n    assert!(::core::mem::size_of::<$name>() == ${fl.size});\n")
+    out.push("    assert!(::core::mem::align_of::<$name>() == ${fl.align});\n")
+    if shape.exact || packed {
+        for i in 0..fields.len() {
+            out.push("    assert!(::core::mem::offset_of!($name, ${fields[i].0}) == ${fl.fields[i].offset});\n")
+        }
+    }
+    out.push("};\n")
+}
+
+// Parameter types of the external call. A handle takes two of them.
+priv fn rust_pointer(ty: mallow.ir.IrType) -> str {
+    let (elem, is_mut): (str, bool) = match ty {
+        .Ptr { target_name, is_mut, is_bare } => {
+            (if is_bare { "::core::ffi::c_void" } else { rust_element(target_name) }, is_mut)
+        }
+        .Pool { layout_name, is_mut } => (rust_element(layout_name), is_mut)
+        .Slice { elem_label, is_mut, .. } | .Vram { elem_label, is_mut, .. }
+        | .Buffer { elem_label, is_mut, .. } => (rust_element(elem_label), is_mut)
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => return rust_element(ty.display())
+    }
+    if is_mut { "*mut $elem" } else { "*const $elem" }
+}
+
+priv fn rust_return(pr: mallow.ir.IrProc) -> str {
+    if pr.ret_ty is .Prim(.Void) { "" } else { " -> ${rust_pointer(pr.ret_ty)}" }
+}
+
+priv fn emit_rust_requires(mut out: str, pr: mallow.ir.IrProc, indent: str, note: str) {
+    if pr.requires_preds.is_empty() { return }
+    out.push("$indent///\n$indent/// $note\n")
+    for pred in pr.requires_preds {
+        out.push("$indent/// - `${abi_atom(pr, pred.lhs, false)} ${pred.op.symbol()} ${abi_atom(pr, pred.rhs, false)}`\n")
+    }
+}
+
+priv fn emit_rust_extern(mut out: str, pr: mallow.ir.IrProc, trusted: Option<str>) {
+    out.push("\n        /// Mallow export `${pr.name}`.")
+    if trusted is .Some(name) {
+        out.push(" It has no safe wrapper: ")
+        out.push(if name == pr.name { "its own body is unsafe or `io`.\n" }
+            else { "it reaches `$name`, which is unsafe, `io` or external.\n" })
+    } else {
+        out.push("\n")
+    }
+    emit_rust_requires(mut out, pr, "        ", "The caller must ensure:")
+    let params: Vec<str> = []
+    for p in pr.abi_params {
+        if p.ty.is_fat_handle() {
+            params.push("ptr_${p.name}: ${rust_pointer(p.ty)}")
+            params.push("len_${p.name}: u64")
+        } else {
+            params.push("arg_${p.name}: ${rust_pointer(p.ty)}")
+        }
+    }
+    out.push("        pub fn ${rust_ident(pr.name)}(${std.text.join(params, ", ")})${rust_return(pr)};\n")
+}
+
+// `is_*_feature_detected!` spellings. AVX2 also admits BMI2 in Mallow.
+priv fn rust_features(target: mallow.syntax.TargetArch, declared: Vec<str>) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in declared {
+        if item.starts_with("-") { continue }
+        let feature = item.replace("+", "")
+        let name: str = if feature == "crc32" { if target is .Arm64 { "crc" } else { "sse4.2" } } else { feature }
+        if !result.contains(name) { result.push(name) }
+    }
+    if target is .X86_64 && result.contains("avx2") && !result.contains("bmi2") { result.push("bmi2") }
+    result
+}
+
+// References can stand for every parameter of a kernel that Lean covers.
+priv fn rust_safe_wrapper(pr: mallow.ir.IrProc) -> bool {
+    for p in pr.abi_params {
+        if p.ty is .Ptr { is_bare: true, .. } | .Vram { .. } | .Buffer { .. } { return false }
+    }
+    !(pr.ret_ty is .Ptr { .. })
+}
+
+priv fn emit_rust_wrapper(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, features: Vec<str>) {
+    let params: Vec<str> = []
+    let args: Vec<str> = []
+    for p in pr.abi_params {
+        // A parameter named like a constant would be a pattern that matches its value.
+        let name = if idx.consts.contains(p.name) { "arg_${p.name}" } else { rust_ident(p.name) }
+        match p.ty {
+            .Ptr { target_name, is_mut, .. } => {
+                params.push("$name: ${if is_mut { "&mut " } else { "&" }}${rust_element(target_name)}")
+                args.push(name)
+            }
+            .Pool { layout_name: elem, is_mut } | .Slice { elem_label: elem, is_mut, .. }
+            | .Vram { elem_label: elem, is_mut, .. } | .Buffer { elem_label: elem, is_mut, .. } => {
+                params.push("$name: ${if is_mut { "&mut " } else { "&" }}[${rust_element(elem)}]")
+                args.push("$name.${if is_mut { "as_mut_ptr" } else { "as_ptr" }}()")
+                args.push("$name.len() as u64")
+            }
+            .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Array { .. } => {
+                params.push("$name: ${rust_pointer(p.ty)}")
+                args.push(name)
+            }
+        }
+    }
+    let name = rust_ident(pr.name)
+    out.push("\n/// Safe wrapper for the Mallow kernel `${pr.name}`.\n")
+    emit_rust_requires(mut out, pr, "", "The kernel checks these conditions and stops the process when one is false:")
+    if !features.is_empty() {
+        out.push("///\n/// # Panics\n/// If the CPU lacks one of: ${std.text.join(features, ", ")}.\n")
+    }
+    out.push("pub fn $name(${std.text.join(params, ", ")})${rust_return(pr)} {\n")
+    if !features.is_empty() {
+        let arch = if pr.target is .Arm64 { "aarch64" } else { "x86" }
+        let checks: Vec<str> = []
+        for f in features { checks.push("::std::arch::is_${arch}_feature_detected!(\"$f\")") }
+        out.push("    assert!(\n        ${std.text.join(checks, "\n            && ")},\n        \"Mallow kernel `${pr.name}` needs CPU features: ${std.text.join(features, ", ")}\"\n    );\n")
+    }
+    out.push("    // SAFETY: each pointer and length comes from a live reference, and `&mut` excludes aliases.\n")
+    out.push("    unsafe { ffi::$name(${std.text.join(args, ", ")}) }\n}\n")
+}
+
+/// Rust 2024 bindings for one or more verified modules. The file works as a
+/// module, through `include!`, or as a crate root, and builds without warnings.
+/// Exports in `trusted`, from `trusted_exports`, get no safe wrapper.
+pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBindgenOpts) -> str {
+    let ir = set.ir
+    let arch = if ir.target is .Arm64 { "aarch64" } else { "x86_64" }
+    let out = """
+        // Generated by mallow bindgen --rust. Do not edit.
+        //
+        // Link the archive from `mallow build --emit staticlib`.
+        //
+        // Trust boundary: `mallow build` writes the archive only after Lean accepts its
+        // machine code. That proof covers the memory safety of each safe kernel, given
+        // valid pointers and lengths and no writable aliases. Rust references supply
+        // both, so the wrappers below are safe functions. Not proved: that the archive
+        // matches these bindings (compare `MW_ABI_FINGERPRINT_*` with the archive's
+        // `__mw_abi_*` symbols), what a kernel computes, and that the enum and bool values
+        // it writes are valid, which the Mallow type checker enforces.
+        // `ffi` has the raw functions, including the unsafe and `io` ones.
+
+        #[allow(unused_imports)]
+        pub use mallow_bindings::*;
+
+        """
+    out.push("\n#[cfg(not(target_arch = \"$arch\"))]\ncompile_error!(\"these Mallow bindings are for $arch\");\n\n")
+    out.push("#[allow(dead_code, improper_ctypes, non_camel_case_types, non_snake_case, non_upper_case_globals)]\n")
+    out.push("#[allow(clashing_extern_declarations, unused_imports, clippy::all)]\nmod mallow_bindings {\n")
+
+    let body = ""
+    let idx = ir.index
+    for c in binding_consts(idx) {
+        if rust_wide(c.ty).is_none() {
+            body.push("pub const ${rust_ident(c.name)}: ${rust_prim(c.ty)} = ${binding_literal(c.ty, c.bits)};\n")
+        }
+    }
+    for en in idx.enums { emit_rust_enum(mut body, en) }
+    for fl in idx.layouts { emit_rust_layout(mut body, idx, fl) }
+
+    let upper: Set<str> = Set.new()
+    let calls = ""
+    let wrappers = ""
+    if !ir.procs.is_empty() { body.push("\n") }
+    for pr in ir.procs {
+        let label = pr.name.upper()
+        if !upper.insert(label.clone()) { label = pr.name.clone() }
+        body.push("/// Object symbol: `__mw_abi_${pr.name}_${compute_proc_abi_hash(ir, pr)}`.\n")
+        body.push("pub const MW_ABI_FINGERPRINT_$label: u64 = 0x${compute_proc_abi_hash(ir, pr)};\n")
+        let fault = trusted.get_cloned(pr.name)
+        emit_rust_extern(mut calls, pr, fault)
+        if fault.is_none() && rust_safe_wrapper(pr) {
+            emit_rust_wrapper(mut wrappers, idx, pr, rust_features(ir.target, set.features.get_cloned(pr.name) ?? []))
+        }
+    }
+    if !ir.procs.is_empty() {
+        body.push("\n/// Raw functions. Each slice or pool is a pointer and an element count.\npub mod ffi {\n    use super::*;\n\n")
+        if !opts.lib_name.is_empty() { body.push("    #[link(name = \"${opts.lib_name}\", kind = \"static\")]\n") }
+        body.push("    unsafe extern \"C\" {$calls    }\n}\n$wrappers")
+    }
+    for pt in [mallow.syntax.PrimType.F16, .F32x4, .U32x4, .V128, .V256, .V512] {
+        let .Some(wide) = rust_wide(pt) else { continue }
+        if !body.contains(wide.name) { continue }
+        body.push("\n/// Memory image of a Mallow `${pt.name()}`.\n")
+        emit_rust_struct(mut body, wide.name, wide.repr, [("lanes", "[${wide.elem}; ${wide.count}]")])
+    }
+    for line in body.lines() {
+        if line.is_empty() { out.push("\n") } else { out.push("    $line\n") }
+    }
+    out.push("}\n")
+    out
+}

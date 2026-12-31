@@ -319,104 +319,15 @@ priv fn emit_arm64_certificate(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmi
     arm_certificate(arm_object(ir)?)?
 }
 
-/// One 4 KiB allowance per level of the static call tree. Lean checks
-/// the live frame plus the entire child budget at every branch-and-link.
-priv fn arm_stack_budgets(ir: mallow.ir.IrModule) -> Map<str, u32> {
-    let budgets: Map<str, u32> = Map.new()
-    for _ in 0..ir.procs.len() {
-        let changed = false
-        for pr in ir.procs {
-            if pr.kind is .Gpu || budgets.contains(pr.name) { continue }
-            let depth = 0u32
-            let ready = for op in pr.ops {
-                if op is .Call { callee, .. } && ir.index.proc_by_name.contains(callee) {
-                    if budgets.get_cloned(callee) is .Some(child) { depth = std.num.max(depth, child) }
-                    else { break false }
-                }
-            } else { true }
-            if ready {
-                budgets.insert(pr.name.clone(), depth + 4096)
-                changed = true
-            }
-        }
-        if !changed { break }
-    }
-    budgets
-}
-
-/// The independent module policy contains every local and exported ABI,
-/// typed pointer extents and static data permissions. No text offsets.
+/// The independent module policy. Lowering contributes only the frame offsets
+/// of its slots, never a permission, an extent or a stack allowance.
 pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
     require_encoding(ir.target is .Arm64 && !(format is .Gas), "A6P1 requires target arm64")?
-    let budgets = arm_stack_budgets(ir)
-    let out = std.bytes.Bytes.new()
-    out.push_str("A6P1")
-    out.push_byte(if format is .Elf64 { 2 } else { 3 })
-    let count = 0u32
-    let exported = false
-    for pr in ir.procs {
-        if pr.kind is .Gpu { continue }
-        count += 1
-        if pr.is_export { exported = true }
+    let frames = ir.procs.map { pr => arm64_frame_plan(ir.index, pr).1 }
+    match mallow.verify.encode_arm64_policy(mallow.verify.extract_source_policy(ir), format is .MachO64, frames) {
+        .Ok(wire) => wire
+        .Err(message) => fail ElfEmitError { message }
     }
-    require_encoding(exported && count + ir.index.globals.len().to_u32() <= 255, "invalid A6P1 module")?
-    out.push_byte(count.to_u8())
-    for pr in ir.procs {
-        if pr.kind is .Gpu { continue }
-        arm_wire_name(mut out, pr.name)?
-        out.push_byte(if pr.is_export { 1 } else { 0 })
-        let .Some(stack) = budgets.get_cloned(pr.name) else { fail ElfEmitError { message: "unbounded ARM64 call graph" } }
-        out.push_u32_le(stack)
-        let grants = std.bytes.Bytes.new()
-        let num = 0u8
-        for arg in pr.abi_params {
-            let (stride, writable) = match arg.ty {
-                .Slice { elem_size, is_mut, .. } => (elem_size, is_mut)
-                .Pool { layout_name, is_mut } => (ir.index.resolve_pointee_size(layout_name) ?? 0u32, is_mut)
-                .Ptr { target_name, is_mut, is_bare: false } => (ir.index.resolve_pointee_size(target_name) ?? 0u32, is_mut)
-                _ => continue
-            }
-            let .Reg(base) = arg.loc else { fail ElfEmitError { message: "A6P1 requires register memory arguments" } }
-            let aux = if arg.aux_loc is .Some(.Reg(r)) { r } else { 255u8 }
-            require_encoding(base < 8 && (aux < 8 || arg.ty is .Ptr { .. }) && stride > 0,
-                "A6P1 cannot describe '${pr.name}' argument '${arg.name}'")?
-            grants.push_byte(base)
-            grants.push_byte(aux)
-            grants.push_u32_le(stride)
-            grants.push_byte(if writable { 1 } else { 0 })
-            num += 1
-        }
-        out.push_byte(num)
-        out.push_bytes(grants.view_of())
-        let stack_args = std.bytes.Bytes.new()
-        for arg in pr.abi_params {
-            if arg.loc is .StackArg(off) {
-                stack_args.push_u32_le(off)
-                stack_args.push_byte(if arg.ty is .Prim(.F32) { 4 } else { 8 })
-            }
-        }
-        require_encoding(stack_args.len() / 5 <= 255, "too many A6P1 stack arguments")?
-        out.push_byte((stack_args.len() / 5).to_u8())
-        out.push_bytes(stack_args.view_of())
-        let (_, offsets, _) = arm64_frame_plan(ir.index, pr)
-        let arrays = std.bytes.Bytes.new()
-        for i in 0..pr.slots.len() {
-            let sl = pr.slots[i]
-            if sl.ty is .Array { .. } && sl.size > 0 {
-                arrays.push_u32_le(offsets[i])
-                arrays.push_u32_le(sl.size)
-            }
-        }
-        out.push_u32_le((arrays.len() / 8).to_u32())
-        out.push_bytes(arrays.view_of())
-    }
-    out.push_byte(ir.index.globals.len().to_u8())
-    for g in ir.index.globals {
-        arm_wire_name(mut out, g.name)?
-        out.push_u32_le(g.total_bytes)
-        out.push_byte(if g.is_mut { 1 } else { 0 })
-    }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Generate both witnesses from the same lowering and return only the

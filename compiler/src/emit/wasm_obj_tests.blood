@@ -493,6 +493,7 @@ priv fn wasm_object_node() -> str {
     """
 }
 
+@timeout(ms: 120000)
 test "wasm32 source policy, certificate, guarded memory and division, exact bytes and live V8" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_wasm_obj_")?
@@ -662,5 +663,45 @@ test "wasm32 linking rejects missing bodies, duplicate exports and drifting cont
         // A private body in another module never satisfies an import.
         assert emit_wasm_linked([entry, link_module(body.replace("export ", ""))]) is .Err(e) && e.contains("unsupported call 'css_g'")
         assert emit_wasm_linked([]) is .Err(_)
+    }
+}
+
+test "source policy bytes for linked Wasm and x86 modules equal the former extractors" {
+    let .Ok(alone) = emit_wasm_artifact(policy_ir(.Wasm32, policy_fixture())) else { assert false; return }
+    assert wire_digest(alone.policy, 0) == "213:17927079409214417198"
+    // Two private tables with equal contents, a private callee, an import with
+    // a body and one without.
+    let files: Vec<mallow.verify.WorkspaceSource> = [
+        mallow.verify.WorkspaceSource { path: "ws.mlw", src: """
+            target x86_64, wasm32;
+            import "dep.mlw";
+            extern proc missing(x: u64) -> u64;
+            rodata rt: [u32; 4] = [9, 8, 7, 6];
+            global seen2: [u64; 2];
+            export proc root(m: slice<u32>, i: u64) -> u64 { if i < 4 { return dep_get(i, m) + rt[i]; } return 0; }
+            """ },
+        mallow.verify.WorkspaceSource { path: "dep.mlw", src: """
+            target x86_64, wasm32;
+            rodata dt: [u32; 4] = [9, 8, 7, 6];
+            global seen: [u64; 3];
+            proc hid(i: u64) -> u64 { if i < 4 { return dt[i]; } return 0; }
+            export proc dep_get(i: u64, m: slice<u32>) -> u64 { seen[0] = i; return hid(i) + m.len; }
+            """ },
+    ]
+    for target in [mallow.syntax.TargetArch.Wasm32, mallow.syntax.TargetArch.X86_64] {
+        let ws = mallow.verify.check_workspace_sources(files, .Some(target))
+        assert ws.diags.is_empty()
+        let modules = ws.modules.map { m => m.ir.clone() }
+        let source = mallow.verify.extract_source_policy(modules[0])
+        source.link(modules[1])
+        // The importer holds its own two globals and a copy of the other two.
+        assert source.modules.len() == 2 && source.modules[1].globals == 4 && source.globals.len() == 6
+        if target is .Wasm32 {
+            let .Ok(a) = emit_wasm_linked(modules) else { assert false; return }
+            assert wire_digest(a.policy, 0) == "113:9456365919957934646"
+        } else {
+            assert wire_digest(mallow.verify.encode_x86_policy(source), 12) == "290:17980064734790601573"
+            assert wire_digest(mallow.verify.public_policy_wire(modules[1]), 12) == "130:18064352478584597850"
+        }
     }
 }

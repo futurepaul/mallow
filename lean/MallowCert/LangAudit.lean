@@ -29,6 +29,27 @@ open MallowCert.Lang
 #guard evalCast 0x12348000 .i16 .i64 == 0xffffffffffff8000
 #guard evalCast 256 .u8 .bool == 0
 
+#guard [LayoutPrim.void, .bool, .u8, .i8, .u16, .i16, .f16, .u32, .i32, .f32, .u64, .i64, .f64,
+    .f32x4, .u32x4, .v128, .v256, .v512].map (fun p => (primSize p, primAlign p)) ==
+  [(0,1), (1,1), (1,1), (1,1), (2,2), (2,2), (2,2), (4,4), (4,4), (4,4), (8,8), (8,8), (8,8),
+    (16,16), (16,16), (16,16), (32,32), (64,64)]
+#guard (handleSize .pointer, handleAlign .pointer, handleSize .descriptor, handleAlign .descriptor) ==
+  (8, 8, 16, 8)
+#guard [0,1,63,64,65].map (alignUp · 64) == [0,64,64,64,128]
+#guard [0,1,2].map (fun a => alignUp 7 a) == [7,7,8]
+#guard alignUp 7 12 == 12 && alignUp 25 12 == 36
+#guard arraySize 4 0x1fffffff == 0x7ffffffc && arraySize 4 0x20000000 == 0x7fffffff
+
+private def probe : List LayoutField := [⟨1,1⟩, ⟨4,4⟩, ⟨8,8⟩, ⟨2,2⟩]
+private def offsets (p : Bool) (fs : List LayoutField) := (placeFields p 0 fs).map (·.offset)
+#guard offsets false probe == [0,4,8,16] && layoutSize false 1 probe == 24 && layoutAlign false 1 probe == 8
+#guard offsets true probe == [0,1,5,13] && layoutSize true 1 probe == 15 && layoutAlign true 1 probe == 1
+#guard layoutSize false 64 probe == 64 && layoutAlign false 64 probe == 64
+#guard layoutSize true 16 [⟨1,1⟩, ⟨4,4⟩] == 5 && layoutAlign true 16 [⟨1,1⟩, ⟨4,4⟩] == 16
+-- A layout nested by value contributes its own size and alignment.
+#guard offsets false [⟨1,1⟩, ⟨64,64⟩, ⟨1,1⟩] == [0,64,128] && layoutSize false 1 [⟨1,1⟩, ⟨64,64⟩, ⟨1,1⟩] == 192
+#guard layoutSize false 32 [] == 0 && layoutAlign false 0 [] == 1
+
 open Lean in
 run_cmd do
   let env ← getEnv
@@ -59,10 +80,39 @@ private def types : Array ScalarTy := #[.u8,.i8,.u16,.i16,.u32,.i32,.u64,.i64,.b
 private def ops : Array ConstBinOp := #[.add,.sub,.mul,.div,.rem,.bitAnd,.bitOr,.bitXor,
   .shl,.shr,.sar,.min,.max,.eq,.ne,.lt,.le,.gt,.ge,.and,.or]
 
-/-- Decimal rows: src dst word, or op lhs rhs width signed ptx. Invalid input
-    is distinct from a well-formed operation which has no folded value. -/
+private def prims : Array LayoutPrim := #[.u8,.i8,.u16,.i16,.u32,.i32,.u64,.i64,.f16,.f32,.f64,
+  .f32x4,.u32x4,.v128,.v256,.v512,.bool,.void]
+
+private def pairs : List Nat → Option (List LayoutField)
+  | [] => some []
+  | size :: align :: rest => return ⟨size, align⟩ :: (← pairs rest)
+  | _ => none
+
+/-- `prim i`, `array size count`, or `layout packed explicit (size align)*`. The
+    answer for a layout is its size, its alignment, then offset:align per field.
+    This evaluates the specification that the placement theorems are about. -/
+private def layoutQuery : String → List Nat → Option String
+  | "prim", [i] => do
+    let p ← prims[i]?
+    return s!"{primSize p} {primAlign p}"
+  | "array", [size, count] => return s!"{arraySize size count}"
+  | "layout", isPacked :: explicit :: rest => do
+    guard (isPacked ≤ 1)
+    let p := isPacked == 1
+    let fs ← pairs rest
+    let placed := (placeFields p 0 fs).map fun q => s!" {q.offset}:{q.align}"
+    return s!"{layoutSize p explicit fs} {layoutAlign p explicit fs}" ++ String.join placed
+  | _, _ => none
+
+/-- Decimal rows: src dst word, op lhs rhs width signed ptx, or a named layout
+    query. Invalid input is distinct from a well-formed operation which has no
+    folded value. -/
 private def query (row : String) : Option String := do
-  match ← (row.splitOn " ").mapM String.toNat? with
+  let words := row.splitOn " "
+  if let some kind := words.head? then
+    if ["prim", "array", "layout"].contains kind then
+      return ← layoutQuery kind (← words.tail.mapM String.toNat?)
+  match ← words.mapM String.toNat? with
   | [src,dst,x] => return toString (evalCast x.toUInt64 (← types[src]?) (← types[dst]?))
   | [op,x,y,w,s,p] =>
     guard (s ≤ 1 && p ≤ 1)

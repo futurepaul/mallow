@@ -71,23 +71,19 @@ priv fn write_wasm_signature(mut out: Vec<u8>, pr: mallow.ir.IrProc) {
     }
 }
 
-priv fn write_wasm_grant(mut out: Vec<u8>, tag: u8, writable: bool, base: u32, size: u32) {
-    out.push(tag)
-    out.push(if writable { 1u8 } else { 0u8 })
-    write_uleb128(mut out, base)
-    write_uleb128(mut out, size)
-}
-
 /// One procedure of the linked module, with the source module that owns its
-/// names, layouts and data.
+/// names, layouts and data. `index` is its position in that module.
 priv struct WasmFunc {
     module: u64
+    index: u64
     pr: mallow.ir.IrProc
     visible: bool
 }
 
-/// A static region placed in the shared linear memory.
+/// A static region placed in the shared linear memory. `global` indexes the
+/// source policy.
 priv struct WasmData {
+    global: u64
     addr: u32
     size: u32
     writable: bool
@@ -110,13 +106,14 @@ priv fn wasm_link(modules: Vec<mallow.ir.IrModule>) -> Result<WasmLink, str> {
     let funcs: Vec<WasmFunc> = []
     let calls: Vec<Map<str, u32>> = Vec.filled(modules.len(), Map.new())
     if modules.is_empty() { return .Err("no wasm32 root module") }
-    for pr in modules[0].procs {
+    for pi in 0..modules[0].procs.len() {
+        let pr = modules[0].procs[pi]
         if pr.kind is .Gpu { continue }
         if (pr.is_export && pr.name == "memory") || calls[0].contains(pr.name) {
             return .Err("duplicate wasm32 function or export name '${pr.name}'")
         }
         calls[0].insert(pr.name.clone(), funcs.len().to_u32())
-        funcs.push(WasmFunc { module: 0, pr: pr.clone(), visible: pr.is_export })
+        funcs.push(WasmFunc { module: 0, index: pi, pr: pr.clone(), visible: pr.is_export })
     }
     if modules.len() == 1 { return .Ok(WasmLink { funcs, calls, data: [], data_ids: [] }) }
 
@@ -155,7 +152,7 @@ priv fn wasm_link(modules: Vec<mallow.ir.IrModule>) -> Result<WasmLink, str> {
             let id = placed.get_cloned(key) ?? funcs.len().to_u32()
             if id.to_u64() == funcs.len() {
                 placed.insert(key, id)
-                funcs.push(WasmFunc { module: key.0, pr: modules[key.0].procs[key.1].clone(), visible: false })
+                funcs.push(WasmFunc { module: key.0, index: key.1, pr: modules[key.0].procs[key.1].clone(), visible: false })
             }
             calls[mi].insert(callee.clone(), id)
         }
@@ -164,28 +161,18 @@ priv fn wasm_link(modules: Vec<mallow.ir.IrModule>) -> Result<WasmLink, str> {
     .Ok(WasmLink { funcs, calls, data: [], data_ids: [] })
 }
 
-priv fn wasm_global_id(op: mallow.ir.IrOp) -> Option<u32> {
-    match op {
-        .GlobalAddr { gid, .. } | .LoadGlobal { gid, .. } | .StoreGlobal { gid, .. }
-        | .LoadGlobalField { gid, .. } | .StoreGlobalField { gid, .. } => .Some(gid)
-        _ => .None
-    }
-}
-
 // Every module keeps its own globals, so equal ids or names never merge
 // writable state. Identical constant tables copied by `import` are shared.
-priv fn wasm_place_data(modules: Vec<mallow.ir.IrModule>, mut link: WasmLink) -> Result<u32, str> {
+priv fn wasm_place_data(modules: Vec<mallow.ir.IrModule>, source: mallow.verify.SourcePolicy, mut link: WasmLink) -> Result<u32, str> {
     let used: Vec<Set<u32>> = Vec.filled(modules.len(), Set.new())
     for f in link.funcs {
-        if f.module == 0 { continue }
-        for op in f.pr.ops {
-            if wasm_global_id(op) is .Some(gid) { let _ = used[f.module].insert(gid) }
-        }
+        for gid in source.procs[source.modules[f.module].procs + f.index].globals { let _ = used[f.module].insert(gid) }
     }
     let cursor: u32 = 1024
     for mi in 0..modules.len() {
         let ids: Map<u32, u64> = Map.new()
-        for g in modules[mi].index.globals {
+        for gi in 0..modules[mi].index.globals.len() {
+            let g = modules[mi].index.globals[gi]
             if mi > 0 && !used[mi].contains(g.id) { continue }
             let al = if g.align < 16 { 16u32 } else { g.align }
             if mi > 0 && !g.is_mut && !g.bytes.is_empty() {
@@ -206,108 +193,14 @@ priv fn wasm_place_data(modules: Vec<mallow.ir.IrModule>, mut link: WasmLink) ->
                 return .Err("wasm32 static data exceeds the linear memory layout")
             }
             ids.insert(g.id, link.data.len())
-            link.data.push(WasmData { addr, size: g.total_bytes, writable: g.is_mut, bytes: g.bytes.clone() })
+            link.data.push(WasmData {
+                global: source.modules[mi].globals + gi, addr, size: g.total_bytes, writable: g.is_mut, bytes: g.bytes.clone()
+            })
             cursor = addr + g.total_bytes
         }
         link.data_ids.push(move ids)
     }
     .Ok(cursor)
-}
-
-// Include globals reachable through direct calls so a callee can only use
-// static regions covered by the caller's contract. Traverse cycles once.
-priv fn wasm_reachable_data(link: WasmLink, root: u64) -> Set<u64> {
-    let found: Set<u64> = Set.new()
-    let seen: Set<u64> = Set.new()
-    let pending: Vec<u64> = [root]
-    let i: u64 = 0
-    while i < pending.len() {
-        let k = pending[i]
-        i += 1
-        if seen.contains(k) { continue }
-        let _ = seen.insert(k)
-        let mi = link.funcs[k].module
-        for op in link.funcs[k].pr.ops {
-            if wasm_global_id(op) is .Some(gid) {
-                if link.data_ids[mi].get_cloned(gid) is .Some(d) { let _ = found.insert(d) }
-            } else if op is .Call { callee, .. } {
-                if link.calls[mi].get_cloned(callee) is .Some(idx) { pending.push(idx.to_u64()) }
-            }
-        }
-    }
-    found
-}
-
-// MWP v1 is derived from source ABI types and the linear memory layout.
-// Neither function bodies nor the finished object are consulted here.
-priv fn wasm_source_policy(
-    modules: Vec<mallow.ir.IrModule>, link: WasmLink, pages: u32, floor: u32
-) -> Vec<u8> {
-    let out: Vec<u8> = [0x4Du8, 0x57u8, 0x50u8, 1u8]
-    write_uleb128(mut out, pages)
-    write_uleb128(mut out, floor)
-    write_uleb128(mut out, link.funcs.len().to_u32())
-    let exports: u32 = 0
-    for k in 0..link.funcs.len() {
-        let pr = link.funcs[k].pr
-        let idx = modules[link.funcs[k].module].index
-        if link.funcs[k].visible { exports += 1 }
-        write_wasm_signature(mut out, pr)
-        write_uleb128(mut out, pr.slot_frame_bytes)
-        let grants: Vec<u8> = []
-        let count: u32 = 0
-        let base: u32 = 0
-        for p in pr.abi_params {
-            match p.ty {
-                .Slice { elem_size, is_mut, .. } => {
-                    write_wasm_grant(mut grants, 0, is_mut, base, elem_size)
-                    count += 1
-                }
-                .Pool { layout_name, is_mut } => {
-                    write_wasm_grant(mut grants, 0, is_mut, base, idx.resolve_pointee_size(layout_name) ?? 0u32)
-                    count += 1
-                }
-                .Ptr { target_name, is_mut, is_bare: false } => {
-                    write_wasm_grant(mut grants, 1, is_mut, base, idx.resolve_pointee_size(target_name) ?? 0u32)
-                    count += 1
-                }
-                _ => {}
-            }
-            base += mallow.isa.wasm_param_types(p.ty).len().to_u32()
-        }
-        if !link.data.is_empty() {
-            let used = wasm_reachable_data(link, k)
-            for di in 0..link.data.len() {
-                if used.contains(di) {
-                    let d = link.data[di]
-                    write_wasm_grant(mut grants, 2, d.writable, d.addr, d.size)
-                    count += 1
-                }
-            }
-        }
-        write_uleb128(mut out, count)
-        out.append_move(move grants)
-    }
-    write_uleb128(mut out, exports)
-    for k in 0..link.funcs.len() {
-        if !link.funcs[k].visible { continue }
-        let name = std.bytes.of_str(link.funcs[k].pr.name)
-        write_uleb128(mut out, name.len().to_u32())
-        out.append_move(move name)
-        write_uleb128(mut out, k.to_u32())
-    }
-    let segments: u32 = 0
-    for d in link.data {
-        if !d.bytes.is_empty() { segments += 1 }
-    }
-    write_uleb128(mut out, segments)
-    for d in link.data {
-        if d.bytes.is_empty() { continue }
-        write_uleb128(mut out, d.addr)
-        write_uleb128(mut out, d.bytes.len().to_u32())
-        for b in d.bytes { out.push(b) }
-    }
-    out
 }
 
 pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
@@ -339,7 +232,9 @@ pub fn emit_wasm_linked(modules: Vec<mallow.ir.IrModule>) -> Result<WasmArtifact
 
     // Place `.rodata`/`.bss` tables in linear memory starting at address 1024 (16B aligned).
     // Reserve at least the first 64 KiB page (or past all static data) as shadow-stack floor (`stack_limit`).
-    let data_cursor = match wasm_place_data(modules, mut link) {
+    let source = mallow.verify.extract_source_policy(modules[0])
+    for mi in 1..modules.len() { source.link(modules[mi]) }
+    let data_cursor = match wasm_place_data(modules, source, mut link) {
         .Ok(end) => end
         .Err(reason) => return .Err(reason)
     }
@@ -351,7 +246,16 @@ pub fn emit_wasm_linked(modules: Vec<mallow.ir.IrModule>) -> Result<WasmArtifact
     }
     let stack_top: u32 = min_pages * 65536
 
-    let policy = wasm_source_policy(modules, link, min_pages, stack_limit)
+    let policy = mallow.verify.encode_wasm_policy(source, mallow.verify.WasmPlacement {
+        pages: min_pages
+        floor: stack_limit
+        bodies: link.funcs.map { f => mallow.verify.WasmBody {
+            source: source.modules[f.module].procs + f.index, visible: f.visible
+        } }
+        calls: link.calls.clone()
+        statics: link.data.map { d => mallow.verify.WasmStatic { global: d.global, addr: d.addr } }
+        static_ids: link.data_ids.clone()
+    })
     let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
 
     // Section 1: Type section
@@ -825,52 +729,6 @@ priv fn emit_wasm_coerce(
 priv fn wasm_is_signed(pr: mallow.ir.IrProc, vid: u32) -> bool {
     if vid.to_u64() >= pr.vals.len() { return false }
     mallow.ir.is_signed_scalar(pr.vals[vid.to_u64()].ty)
-}
-
-priv fn wasm_lookup_field_size(idx: mallow.ir.ModuleIndex, layout_name: str, field: str) -> Option<u32> {
-    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-        for ff in idx.layouts[li].fields {
-            if ff.name == field {
-                return .Some(ff.size)
-            }
-        }
-    }
-    .None
-}
-
-priv fn wasm_lookup_layout_arr_elem_size(
-    idx: mallow.ir.ModuleIndex,
-    layout_name: str,
-    field: str,
-    fallback_stride: u32
-) -> u32 {
-    if (try field.find(".")) is .Ok(dot) {
-        let arr_v: view str = field[0..dot]
-        let inner_v: view str = field[(dot + 1)..]
-        let arr_name = arr_v.to_owned()
-        let inner_name = inner_v.to_owned()
-        if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-            for ff in idx.layouts[li].fields {
-                if ff.name == arr_name {
-                    if ff.ty is .Array { elem_label, .. } {
-                        if wasm_lookup_field_size(idx, elem_label, inner_name) is .Some(sz) && sz > 0 {
-                            return sz
-                        }
-                    }
-                }
-            }
-        }
-    } else if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-        for ff in idx.layouts[li].fields {
-            if ff.name == field {
-                if ff.ty is .Array { elem_size, .. } {
-                    return if elem_size == 0 { fallback_stride } else { elem_size }
-                }
-                return if ff.size == 0 { fallback_stride } else { ff.size }
-            }
-        }
-    }
-    fallback_stride
 }
 
 priv fn wasm_slot_scalar_width(sl: mallow.ir.IrSlot, wt: mallow.isa.WasmValType) -> u32 {
@@ -1511,8 +1369,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
                 ctx.error = "unknown pool layout '$layout_name'"
                 return
             }
-            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
-                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[dst.idx.to_u64()].ty).0
+            let fsz = ctx.index.access_size(layout_name, field, ctx.pr.vals[dst.idx.to_u64()].ty)
             emit_wasm_mem_addr(mut ctx, pool.idx, .Some(index.idx), esz, offset)
             if fsz == 0 { ctx.error = "unknown field size"; return }
             emit_wasm_value_load(mut ctx, fsz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
@@ -1524,8 +1381,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
                 ctx.error = "unknown pool layout '$layout_name'"
                 return
             }
-            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
-                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[val.idx.to_u64()].ty).0
+            let fsz = ctx.index.access_size(layout_name, field, ctx.pr.vals[val.idx.to_u64()].ty)
             emit_wasm_mem_addr(mut ctx, pool.idx, .Some(index.idx), esz, offset)
             if fsz == 0 { ctx.error = "unknown field size"; return }
             emit_wasm_store(mut ctx, val.idx, fsz)
@@ -1542,8 +1398,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
                 }
                 return
             }
-            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
-                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[dst.idx.to_u64()].ty).0
+            let fsz = ctx.index.access_size(layout_name, field, ctx.pr.vals[dst.idx.to_u64()].ty)
             emit_wasm_mem_addr(mut ctx, base.idx, .None, 1, offset)
             if fsz == 0 { ctx.error = "unknown field size"; return }
             emit_wasm_value_load(mut ctx, fsz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
@@ -1551,8 +1406,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
             write_uleb128(mut ctx.body, dslot.idx)
         }
         .StoreLayoutField { base, layout_name, field, offset, val } => {
-            let fsz: u32 = wasm_lookup_field_size(ctx.index, layout_name, field)
-                ?? mallow.ir.ir_type_size_align(ctx.index, ctx.pr.vals[val.idx.to_u64()].ty).0
+            let fsz = ctx.index.access_size(layout_name, field, ctx.pr.vals[val.idx.to_u64()].ty)
             emit_wasm_mem_addr(mut ctx, base.idx, .None, 1, offset)
             if fsz == 0 { ctx.error = "unknown field size"; return }
             emit_wasm_store(mut ctx, val.idx, fsz)
@@ -1560,17 +1414,17 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
         .LoadLayoutArr { dst, base, layout_name, field, index, base_offset, elem_size } => {
             let dslot = ctx.locals[dst.idx.to_u64()]
             let stride = if elem_size == 0 { 1 } else { elem_size }
-            let fsz = wasm_lookup_layout_arr_elem_size(ctx.index, layout_name, field, stride)
+            let fsz = ctx.index.element_access_size(layout_name, field, stride)
             emit_wasm_mem_addr(mut ctx, base.idx, .Some(index.idx), stride, base_offset)
-            emit_wasm_value_load(mut ctx, if fsz == 0 { stride } else { fsz }, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
+            emit_wasm_value_load(mut ctx, fsz, wasm_is_signed(ctx.pr, dst.idx), dst.idx)
             ctx.body.push(0x21u8)
             write_uleb128(mut ctx.body, dslot.idx)
         }
         .StoreLayoutArr { base, layout_name, field, index, base_offset, elem_size, val } => {
             let stride = if elem_size == 0 { 1 } else { elem_size }
-            let fsz = wasm_lookup_layout_arr_elem_size(ctx.index, layout_name, field, stride)
+            let fsz = ctx.index.element_access_size(layout_name, field, stride)
             emit_wasm_mem_addr(mut ctx, base.idx, .Some(index.idx), stride, base_offset)
-            emit_wasm_store(mut ctx, val.idx, if fsz == 0 { stride } else { fsz })
+            emit_wasm_store(mut ctx, val.idx, fsz)
         }
         .SlotLoad { dst, slot } => {
             let dslot = ctx.locals[dst.idx.to_u64()]

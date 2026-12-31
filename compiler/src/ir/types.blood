@@ -330,10 +330,29 @@ pub fn ModuleIndex.empty(target: mallow.syntax.TargetArch) -> ModuleIndex {
 /// Byte extent promised by a typed pointer or one pool element.
 pub fn ModuleIndex.resolve_pointee_size(idx: ModuleIndex, name: str) -> Option<u32> {
     if idx.layout_by_name.get_cloned(name) is .Some(i) { return .Some(idx.layouts[i].size) }
-    if idx.enum_by_name.get_cloned(name) is .Some(i) { return .Some(idx.enums[i].repr.byte_size()) }
-    if idx.distinct_types.get_view(name) is .Some(d) { return .Some(d.base.byte_size()) }
-    if mallow.syntax.PrimType.parse(name) is .Some(pt) && !(pt is .Void) { return .Some(pt.byte_size()) }
+    if idx.enum_by_name.get_cloned(name) is .Some(i) { return .Some(prim_size_align(idx.enums[i].repr).0) }
+    if idx.distinct_types.get_view(name) is .Some(d) { return .Some(prim_size_align(d.base).0) }
+    if mallow.syntax.PrimType.parse(name) is .Some(pt) && !(pt is .Void) { return .Some(prim_size_align(pt).0) }
     .None
+}
+
+/// Bytes moved by a scalar access to `layout.field`. A field without storage
+/// falls back to the type of the value. Zero means that neither is known.
+pub fn ModuleIndex.access_size(idx: ModuleIndex, layout: str, field: str, value: IrType) -> u32 {
+    if lookup_layout_field(idx, layout, field) is .Some(f) && f.size > 0 { return f.size }
+    ir_type_size_align(idx, value).0
+}
+
+/// Bytes moved by an access to one element of the array `layout.field`, or to
+/// `inner` of that element when the field reads `array.inner`.
+pub fn ModuleIndex.element_access_size(idx: ModuleIndex, layout: str, field: str, stride: u32) -> u32 {
+    let parts = field.split(".")
+    let .Some(f) = lookup_layout_field(idx, layout, parts[0]) else { return stride }
+    let size = if parts.len() > 1 {
+        let inner: view str = field[(parts[0].len() + 1)..]
+        if f.ty is .Array { elem_label, .. } && lookup_layout_field(idx, elem_label, inner) is .Some(g) { g.size } else { 0 }
+    } else if f.ty is .Array { elem_size, .. } { elem_size } else { f.size }
+    if size == 0 { stride } else { size }
 }
 
 pub fn ModuleIndex.has_avx(idx: ModuleIndex) -> bool {
@@ -359,13 +378,61 @@ pub struct FreezeResult {
 pub const MAX_WORKGROUP_SIZE: i64 = 1024
 pub const MAX_GPU_SHARED_BYTES: u32 = 49152
 
+/// Lean proves the layout rules over the natural numbers and Blood evaluates
+/// them in u64. Sizes are frozen as u32, where a larger one traps.
+priv fn layout_word(n: u64) -> u32 {
+    assert n <= std.u32.MAX.to_u64()
+    n.to_u32()
+}
+
+/// Byte size and natural alignment of a stored primitive, from Lang.lean.
+pub fn prim_size_align(pt: mallow.syntax.PrimType) -> (u32, u32) {
+    let p = lang_layout_prim(pt)
+    (layout_word(lang_prim_size(p)), layout_word(lang_prim_align(p)))
+}
+
+/// Byte size and alignment of a pointer or of a (base, length) descriptor.
+pub fn handle_size_align(shape: LangHandleShape) -> (u32, u32) {
+    (layout_word(lang_handle_size(shape)), layout_word(lang_handle_align(shape)))
+}
+
+/// Places the fields of one layout in order with the steps proved in
+/// Lang.lean. Comptime `sizeof` and the frozen IR must agree on this fold.
+@derive(Copy)
+pub struct LayoutCursor {
+    offset: u32
+    align: u32
+    is_packed: bool
+}
+
+/// `min_align` is the explicit `align(N)`, or one.
+pub fn LayoutCursor.new(min_align: u32, is_packed: bool) -> LayoutCursor {
+    LayoutCursor { offset: 0, align: std.num.max(min_align, 1), is_packed }
+}
+
+/// Offset and effective alignment of the next field.
+pub fn LayoutCursor.place(mut c: LayoutCursor, size: u32, align: u32) -> (u32, u32) {
+    let start = lang_next_field_offset(c.offset.to_u64(), align.to_u64(), c.is_packed)
+    c.offset = layout_word(lang_field_end(start, size.to_u64()))
+    c.align = layout_word(lang_finish_layout_align(c.align.to_u64(), align.to_u64(), c.is_packed))
+    (layout_word(start), layout_word(lang_field_align(align.to_u64(), c.is_packed)))
+}
+
+/// End of the last field, before any tail padding.
+pub fn LayoutCursor.end(c: LayoutCursor) -> u32 { c.offset }
+
+/// Final size and alignment of the whole layout.
+pub fn LayoutCursor.size_align(c: LayoutCursor) -> (u32, u32) {
+    (layout_word(lang_finish_layout_size(c.offset.to_u64(), c.align.to_u64(), c.is_packed)), c.align)
+}
+
 /// Compute byte size and alignment of a resolved `IrType`.
 pub fn ir_type_size_align(idx: ModuleIndex, ty: IrType) -> (u32, u32) {
     match ty {
-        .Prim(pt) => (pt.byte_size(), pt.align())
+        .Prim(pt) => prim_size_align(pt)
         .Enum { name, repr } => {
             let _ = name
-            (repr.byte_size(), repr.align())
+            prim_size_align(repr)
         }
         .Layout(name) => {
             if idx.layout_by_name.get_cloned(name) is .Some(li) {
@@ -374,21 +441,11 @@ pub fn ir_type_size_align(idx: ModuleIndex, ty: IrType) -> (u32, u32) {
             }
             (0, 1)
         }
-        .Slice { .. } => (16, 8)
-        .Pool { .. } => (16, 8)
-        .Vram { .. } => (16, 8)
-        .Buffer { .. } => (16, 8)
-        .Index { repr, pool_layout } => {
-            let _ = pool_layout
-            (repr.byte_size(), repr.align())
-        }
-        .Ptr { .. } => (8, 8)
-        .Array { elem_label, elem_size, elem_align, elem_is_ptr, count } => {
-            let _ = elem_label
-            let _ = elem_is_ptr
-            let total64 = elem_size.to_u64() * count.to_u64()
-            let total = if total64 > 2_147_483_647u64 { 2_147_483_647u32 } else { total64.to_u32() }
-            (total, elem_align)
+        .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => handle_size_align(.Descriptor)
+        .Index { repr, .. } => prim_size_align(repr)
+        .Ptr { .. } => handle_size_align(.Pointer)
+        .Array { elem_size, elem_align, count, .. } => {
+            (layout_word(lang_array_size(elem_size.to_u64(), count.to_u64())), elem_align)
         }
     }
 }
@@ -713,37 +770,30 @@ pub fn freeze_module(
                 } else {
                     1
                 }
-                let offset: u32 = 0
-                let max_align: u32 = min_align
+                let cursor = LayoutCursor.new(min_align, l.is_packed)
                 let contains_ptr = false
                 let fields: Vec<FrozenField> = []
                 for f in l.fields {
                     let elements: Vec<IrType> = []
                     let fty = resolve_with_elements(m, env, idx, f.ty, mut diags, mut elements)
                     let sa = ir_type_size_align(idx, fty)
-                    let fsize = sa.0
-                    let falign = if l.is_packed { 1u32 } else if sa.1 == 0 { 1u32 } else { sa.1 }
+                    let (offset, falign) = cursor.place(sa.0, sa.1)
                     let fptr = ir_type_contains_ptr(idx, fty)
                     if fptr {
                         contains_ptr = true
                     }
-                    offset = align_up_u32(offset, falign)
                     fields.push(FrozenField {
                         elements
                         distinct_name: distinct_name(m, idx, f.ty)
                         name: f.name.clone()
                         ty: fty
                         offset
-                        size: fsize
+                        size: sa.0
                         align: falign
                         contains_ptr: fptr
                     })
-                    offset += fsize
-                    if falign > max_align {
-                        max_align = falign
-                    }
                 }
-                let total_size = if l.is_packed { offset } else { align_up_u32(offset, max_align) }
+                let (total_size, max_align) = cursor.size_align()
                 idx.layout_by_name.insert(l.name.clone(), idx.layouts.len())
                 idx.layouts.push(FrozenLayout {
                     name: l.name.clone()
@@ -1289,11 +1339,7 @@ priv fn type_dep_ready(m: mallow.syntax.Module, idx: ModuleIndex, tid: mallow.sy
 }
 
 pub fn align_up_u32(offset: u32, align: u32) -> u32 {
-    if align <= 1 {
-        return offset
-    }
-    let rem = offset % align
-    if rem == 0 { offset } else { offset + (align - rem) }
+    layout_word(lang_align_up(offset.to_u64(), align.to_u64()))
 }
 
 priv fn check_contract_tags(

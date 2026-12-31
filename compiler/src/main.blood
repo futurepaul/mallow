@@ -95,7 +95,8 @@ priv fn usage_text() -> str {
         Usage:
           mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
           mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
-          mallow export-lean <file.mlw> -o <Impl.lean>
+          mallow export-lean <file.mlw> [--only <name>] -o <Impl.lean>
+          mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
           mallow lint [--deny-warnings] <file.mlw|dir>
@@ -135,12 +136,22 @@ priv fn usage_text() -> str {
         is untrusted: the policy still comes from the source, and Lean checks both files. This
         proves the object, not the source's own laws and range checks; run check for those.
 
+        diff-lean runs a procedure and a Lean definition on the same inputs, and shrinks the first
+        input on which they differ. It takes any safe x86_64 procedure that a Lean type can call:
+        loops, slices, SIMD, calls and structs. Agreement is evidence from samples, not a proof.
+        --lean-file names a Lean file. Otherwise --lean-dir, or the current directory, is a Lake
+        project, and Mod its module. --emit-types writes the structures and the signature to use.
+
+        export-lean writes a Lean module for the proof. It embeds the object and states what each
+        x86_64 export computes, which Lean has checked. Exports that it cannot represent are listed
+        with the line and the construct. --only takes one procedure, exported or not.
+
         --timings adds a phase breakdown to the elapsed time that check and build print on stderr.
         It repeats verification and the Lean calls to measure them, and leaves that out of the total.
 
         check proves equivalence laws and fails when no LRAT proof is available.
         --allow-sampled accepts differential sampling instead, which is not a proof.
-        Use trusted sources for diff-check and check --allow-sampled. Differential tests run compiled code.
+        Use trusted sources for diff-check, diff-lean and check --allow-sampled. Differential tests run compiled code.
 
         """
 }
@@ -1783,6 +1794,50 @@ priv fn cmd_fuzz(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     0
 }
 
+priv fn cmd_export_lean(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs, std.sys.Stdio } {
+    let path = ""
+    let only = ""
+    let out_path = ""
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--only" || a == "-o") && i + 1 < args.len() {
+            if a == "-o" { out_path = args[i + 1].clone() } else { only = args[i + 1].clone() }
+            i += 2
+            continue
+        }
+        if a.starts_with("-") || !path.is_empty() { path = ""; break }
+        path = a.clone()
+        i += 1
+    }
+    if path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: mallow export-lean <file.mlw> [--only <name>] -o <Impl.lean>")
+        return 2
+    }
+    let target = match mallow.verify.load_lean_target(path, only) {
+        .Ok(t) => t
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1 }
+    }
+    let inputs = match mallow.verify.artifact_inputs(target.modules, 0, false) {
+        .Ok(a) => a
+        .Err(e) => { std.sys.Stdio.eprintln("error: $path: could not construct the ELF64 artifact: $e"); return 1 }
+    }
+    let made = match mallow.verify.export_lean_spec(target.modules, 0, inputs, only) {
+        .Ok(m) => m
+        .Err(e) => { std.sys.Stdio.eprintln("error: $path: $e"); return 1 }
+    }
+    if target.promoted {
+        made.text = "-- The source does not export `$only`. This object was compiled with it marked\n-- `export`, so that Lean can name it, and is not the object of the real module.\n${made.text}"
+    }
+    if !write_artifact(out_path, made.text) { return 1 }
+    write_stdout("ok: exported ${std.text.join(made.exported, ", ")} -> $out_path\n")
+    if !made.skipped.is_empty() {
+        std.sys.Stdio.eprintln("skipped ${made.skipped.len()} of ${made.skipped.len() + made.exported.len()} exports in $path:")
+        for s in made.skipped { std.sys.Stdio.eprintln("  ${s.text()}") }
+    }
+    0
+}
+
 /// CLI entrypoint for `mallow`.
 pub fn main() -> u8 {
     provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
@@ -1792,30 +1847,8 @@ pub fn main() -> u8 {
             return 0
         }
         let sub = args[0]
-        if sub == "export-lean" {
-            if args.len() != 4 || args[2] != "-o" {
-                std.sys.Stdio.eprintln("usage: mallow export-lean <file.mlw> -o <Impl.lean>")
-                return 2
-            }
-            let ws = mallow.verify.check_workspace_paths([args[1].clone()], mallow.verify.WorkspaceOptions {
-                target_override: .Some(.X86_64)
-                certify: .None
-                deny_unsafe: true
-            })
-            if !ws.diags.is_empty() || ws.modules.len() != 1 {
-                std.sys.Stdio.eprintln("expected one checked module\n${std.text.join(ws.error_details, "\n")}")
-                return 1
-            }
-            let .Ok(a) = mallow.verify.artifact_inputs(ws.modules, 0, false) else {
-                std.sys.Stdio.eprintln("could not construct the ELF64 artifact")
-                return 1
-            }
-            let .Ok(text) = mallow.verify.export_lean_spec(ws.modules[0].ir, a) else {
-                std.sys.Stdio.eprintln("Lean export requires every public procedure to pass translation validation")
-                return 1
-            }
-            return if write_artifact(args[3], text) { 0 } else { 1 }
-        }
+        if sub == "export-lean" { return cmd_export_lean(args) }
+        if sub == "diff-lean" { return mallow.verify.run_diff_lean(args) }
         if sub == "probe-mach" {
             if args.len() != 1 { return 2 }
             let fingerprint = mallow.verify.MwCert.schema_fingerprint()

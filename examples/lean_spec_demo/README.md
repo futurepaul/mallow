@@ -36,14 +36,17 @@ The default Lake targets include the demo and the audit of all of its theorems.
 
 ## Prove another implementation
 
-1. Export a checked single-module x86-64 program and import its generated
-   module in a separate Lean file. Use `MallowCert.Spec` for words, tables,
-   input fields, outputs and the `Matches` predicate.
-2. State your mathematical function without referring to the generated graph.
+1. Run the procedure against your Lean definition with `mallow diff-lean`.
+   It needs no proof and no translation validation, and prints a small
+   counterexample when the two differ.
+2. Export a checked x86-64 program with `mallow export-lean` and import its
+   generated module in a separate Lean file. Use `MallowCert.Spec` for words,
+   tables, input fields, outputs and the `Matches` predicate.
+3. State your mathematical function without referring to the generated graph.
    Prove equality with `Impl.<name>_spec` on arbitrary inputs. The word
    rewrites in `MallowCert.Spec` reduce arithmetic to ordinary `BitVec` terms.
    Keep algorithm-specific intermediate lemmas private to your proof.
-3. Rewrite `Impl.<name>_matches_machine` with that equality. See
+4. Rewrite `Impl.<name>_matches_machine` with that equality. See
    `BumperCars.html_machine`, `BumperCars.add256_machine` and
    `BumperCars.blend_machine`. The companion `*_supplied` lemmas show exactly
    which entry inputs suffice. An implementation change may require updating
@@ -58,8 +61,9 @@ which denotes a trap with the initial regions intact.
 
 ## Proof boundary
 
-The exporter rejects mismatched input wires, any unrepresented public
-procedure and any failed in-process Lean check. The generated module embeds
+The exporter rejects mismatched input wires and any failed in-process Lean
+check. It leaves out a public procedure that has no exact graph, and names it
+on stderr and in the generated module with its line and the construct. The generated module embeds
 the exact artifact bytes. Its SHA-256 string is informational. Each `#guard`
 reruns `AuthenticatedProc.accepted`, checking the object, the graph including
 its stores, the export name, and the extracted read-only bytes. The machine
@@ -77,29 +81,44 @@ does not constrain their contents. `Loaded` describes that loader contract.
 `finalByte_written` and `finalByte_untouched` cover last-writer precedence,
 padding and the frame outside the writes.
 
-The exporter covers loop-free scalar-returning procedures, including fixed
-scalar fields, constant array subscripts, disjoint reads after stores and
-indexed immutable tables. The policy must prove separation for any field
-read following a store. Overlapping rereads, table reads after stores,
-path-dependent stores, dynamic slices and general calls are outside this
-subset. MWT1 scalar witnesses remain readable.
+The exporter covers procedures that return a scalar or nothing. They may use
+`mulhi`, fixed scalar fields, constant array subscripts, disjoint reads after
+stores, indexed immutable tables and loops with at most 64 constant trips. The
+policy must prove separation for any field read following a store. Overlapping
+rereads, table reads after stores, path-dependent stores, dynamic slices and
+general calls are outside this subset. MWT1 scalar witnesses remain readable.
 
-## CLI integration
+Lean compares a stored value as it is, without the normal form it uses for a
+returned one. The exporter therefore leaves out some void procedures and loops
+by their source alone, such as those that store a `bool` argument, a cast of a
+signed value, or a choice between other choices. The reason says so. A graph
+that Lean rejects always fails the build.
 
-The compiler API works without a CLI change. To expose
-`mallow export-lean demo.mlw -o Impl.lean`, insert this block after
-`let sub = args[0]` in `compiler/src/main.blood`.
+## Commands
 
-```blood
-if sub == "export-lean" {
-    if args.len() != 4 || args[2] != "-o" { std.sys.Stdio.eprintln("usage: mallow export-lean <file.mlw> -o <Impl.lean>"); return 2 }
-    let ws = mallow.verify.check_workspace_paths([args[1].clone()], mallow.verify.WorkspaceOptions { target_override: .Some(.X86_64), certify: .None, deny_unsafe: true })
-    if !ws.diags.is_empty() || ws.modules.len() != 1 { std.sys.Stdio.eprintln("expected one checked module\n${std.text.join(ws.error_details, "\n")}"); return 1 }
-    let .Ok(a) = mallow.verify.artifact_inputs(ws.modules, 0, false) else { std.sys.Stdio.eprintln("could not construct the ELF64 artifact"); return 1 }
-    let .Ok(text) = mallow.verify.export_lean_spec(ws.modules[0].ir, a) else { std.sys.Stdio.eprintln("Lean export requires every public procedure to pass translation validation"); return 1 }
-    return if write_artifact(args[3], text) { 0 } else { 1 }
-}
+```sh
+mallow diff-lean demo.mlw --proc add256 --lean Spec.add256 --lean-file Spec.lean
+mallow diff-lean demo.mlw --proc add256 --lean My.Spec.add256 --lean-dir my-lake-project
+mallow export-lean demo.mlw -o Impl.lean
+mallow export-lean demo.mlw --only add256 -o Impl.lean
 ```
+
+`diff-lean` runs the certified object and the Lean definition on the same
+inputs: edge cases first, then random ones that repeat for one `--seed`. It
+accepts loops, slices, SIMD, calls and private procedures. Agreement is a test
+result, not a proof. `--emit-types Types.lean` writes the structures and the
+signature that the definition has to match. A definition of another type is
+answered with the expected signature.
+
+Integers map to the Lean types of their width, `slice<u8>` to `ByteArray` and
+`ptr<Layout>` to a `structure` with the same field names. A `mut` parameter
+is also a result. `export-lean` writes the same structures, and a function
+`<name>_fn` over them for each procedure.
+
+`export-lean --only` takes one procedure of any module. It exports a private
+one from a copy of the source that marks it `export`, and the generated file
+says so. Without `--only` it exports what it can and lists the rest. It exits
+with 1 when nothing can be exported.
 
 The project pins Lean 4.37.0. The example also checks with a separate
 source build of its dependencies under `v4.36.0-slean.1.7.0`. Build those

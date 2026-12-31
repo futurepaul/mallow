@@ -459,8 +459,9 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
         "A6P1 requires target arm64")?
     let obj = ArmObject.new()
     let defs: Vec<ElfSymbol> = []
+    let (volatile, secret) = (if shared.is_empty() { modules[0].index.volatile_masks() } else { shared.clone() }, modules[0].index.secret_masks())
     if modules.len() == 1 {
-        let policy = emit_arm64_volatile_policy_from_ir(modules[0], format, shared)?
+        let policy = arm_secret_policy(emit_arm64_volatile_policy_from_ir(modules[0], format, volatile)?, mallow.verify.extract_source_policy(modules[0]), secret)?
         arm_parts(mut obj, mut defs, modules[0], format, 0, .None)?
         return ArmLinked { policy, obj, defs }
     }
@@ -504,7 +505,7 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
         .Err(message) => fail ElfEmitError { message }
     }
     let bounded = arm_fuel_policy(move wire, move regs)
-    let protected = if shared.is_empty() { move bounded } else { arm_volatile_policy(move bounded, policy, shared)? }
+    let protected = arm_secret_policy(if volatile.is_empty() { move bounded } else { arm_volatile_policy(move bounded, policy, volatile)? }, policy, secret)?
     ArmLinked { policy: protected, obj, defs }
 }
 

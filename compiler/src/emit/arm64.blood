@@ -2304,3 +2304,26 @@ priv fn arm_volatile_policy(move policy: Vec<u8>, source: mallow.verify.SourcePo
     }
     policy
 }
+
+priv fn arm_secret_policy(move policy: Vec<u8>, source: mallow.verify.SourcePolicy, secret: Map<str, u64>)
+    -> Vec<u8> fails { ElfEmitError } {
+    if secret.is_empty() { return policy }
+    policy[4] |= 128
+    let used = 0u64
+    for pr in source.procs {
+        if pr.kind is .Gpu { continue }
+        let mask: Option<u64> = if pr.exported && pr.is_safe() { secret.get_cloned(pr.name) } else { .None }
+        if mask.is_some() { used += 1 }
+        let bits = 0u64
+        for j in 0..std.num.min(pr.params.len(), 64) {
+            if (mask ?? 0) & (1u64 << j) == 0 { continue }
+            bits |= 1u64 << match pr.params[j].loc {
+                .StackArg(_) => 31u64
+                .Reg(r) => r.to_u64() + if pr.params[j].ty.is_float() { 32u64 } else { 0 }
+            }
+        }
+        policy.push_u64_le(bits)
+    }
+    require_encoding(used == secret.len(), "unknown ARM64 secret export")?
+    policy
+}

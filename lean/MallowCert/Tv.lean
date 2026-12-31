@@ -265,6 +265,69 @@ def mkIte (c t f : SymExpr) : SymExpr :=
   · rename_i cc w a b
     cases cc <;> simp [positive, SymExpr.eval, truth, evalCond] <;> grind
 
+/-- Order predicates in a nested disjunctive decision chain `ite p 1 ...`. -/
+def insertOr (p : SymExpr) : SymExpr → SymExpr
+  | .ite q (.const x) r =>
+    if x = 1 && compare p q == .gt then .ite q (.const 1) (insertOr p r)
+    else .ite p (.const 1) (.ite q (.const x) r)
+  | r => .ite p (.const 1) r
+
+@[simp] theorem eval_insertOr (ρ : Env) (p r : SymExpr) :
+    (insertOr p r).eval ρ = if p.eval ρ != 0 then 1 else r.eval ρ := by
+  induction r with
+  | ite q t f _ _ ihf =>
+    cases t with
+    | const x =>
+      simp only [insertOr]
+      split
+      · rename_i h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+        rw [h.1]
+        simp only [SymExpr.eval, ihf]
+        split <;> split <;> rfl
+      · rfl
+    | _ => rfl
+  | _ => rfl
+
+/-- Order predicates in a nested conjunctive decision chain `ite p ... 0`. -/
+def insertAnd (p : SymExpr) : SymExpr → SymExpr
+  | .ite q t (.const x) =>
+    if x = 0 && compare p q == .gt then .ite q (insertAnd p t) (.const 0)
+    else .ite p (.ite q t (.const x)) (.const 0)
+  | t => .ite p t (.const 0)
+
+@[simp] theorem eval_insertAnd (ρ : Env) (p t : SymExpr) :
+    (insertAnd p t).eval ρ = if p.eval ρ != 0 then t.eval ρ else 0 := by
+  induction t with
+  | ite q a b _ iha _ =>
+    cases b with
+    | const x =>
+      simp only [insertAnd]
+      split
+      · rename_i h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+        rw [h.1]
+        simp only [SymExpr.eval, iha]
+        split <;> split <;> rfl
+      · rfl
+    | _ => rfl
+  | _ => rfl
+
+def orderIte (c t f : SymExpr) : SymExpr :=
+  match mkIte c t f with
+  | .ite p (.const 1) r => insertOr p r
+  | .ite p r (.const 0) => insertAnd p r
+  | e => e
+
+@[simp] theorem eval_orderIte (ρ : Env) (c t f : SymExpr) :
+    (orderIte c t f).eval ρ = if c.eval ρ != 0 then t.eval ρ else f.eval ρ := by
+  unfold orderIte
+  rw [← eval_ite ρ c t f]
+  split
+  · rename_i h; rw [h, eval_insertOr]; rfl
+  · rename_i h; rw [h, eval_insertAnd]; rfl
+  · rfl
+
 def write (w : Width) (old a : SymExpr) : SymExpr :=
   match w with
   | .w64 => a
@@ -373,12 +436,12 @@ def mkCast (ty : ScalarTy) (a : SymExpr) : SymExpr :=
 
 def choose (c t f : SymExpr) : SymExpr :=
   match c with
-  | .ite d x y => mkIte d (choose x t f) (choose y t f)
-  | _ => mkIte c t f
+  | .ite d x y => orderIte d (choose x t f) (choose y t f)
+  | _ => orderIte c t f
 
 @[simp] theorem eval_choose (ρ : Env) (c t f : SymExpr) :
     (choose c t f).eval ρ = if c.eval ρ != 0 then t.eval ρ else f.eval ρ := by
-  induction c <;> simp only [choose, eval_ite, SymExpr.eval, *]
+  induction c <;> simp only [choose, eval_orderIte, SymExpr.eval, *]
   split <;> simp [*]
 
 /-- Compare at the IR compute width. A 64-bit predicate on two explicitly
@@ -397,18 +460,21 @@ theorem cmp_eq32 (op : TvBinOp) (s : Signedness) (ρ : Env) (x y : SymExpr) (h :
 
 /-- Only boolean-valued comparison results can ignore the ALU width. -/
 def materialized : SymExpr → Bool
-  | .ite _ (.const x) (.const y) => decide ((x = 0 ∨ x = 1) ∧ (y = 0 ∨ y = 1))
+  | .const x => decide (x = 0 ∨ x = 1)
+  | .ite _ t f => materialized t && materialized f
   | _ => false
 
 theorem materialized_bit (ρ : Env) (a : SymExpr) (h : materialized a) :
     a.eval ρ = 0 ∨ a.eval ρ = 1 := by
-  unfold materialized at h
-  split at h <;> try contradiction
-  simp only [decide_eq_true_eq] at h
-  rw [SymExpr.eval]
-  split
-  · exact h.1
-  · exact h.2
+  induction a with
+  | const x => simpa [materialized, SymExpr.eval] using h
+  | ite _ _ _ _ iht ihf =>
+    simp only [materialized, Bool.and_eq_true] at h
+    rw [SymExpr.eval]
+    split
+    · exact iht h.1
+    · exact ihf h.2
+  | _ => simp [materialized] at h
 
 /-- Normalize eager bitwise logic to the same decisions as a branch using
     the materialized result. Ordinary words still use width-aware bitwise ops. -/
@@ -781,8 +847,8 @@ def narrowByte (w : Width) (a : SymExpr) :=
 
 def normIte (c t f : SymExpr) : SymExpr :=
   match c with
-  | .cmp .eq w a (.const v) => if v = 0 then onZero (narrowByte w a) t f else mkIte c t f
-  | _ => mkIte c t f
+  | .cmp .eq w a (.const v) => if v = 0 then onZero (narrowByte w a) t f else orderIte c t f
+  | _ => orderIte c t f
 
 @[simp] theorem eval_normIte (ρ : Env) (c t f : SymExpr) :
     (normIte c t f).eval ρ = if c.eval ρ != 0 then t.eval ρ else f.eval ρ := by
@@ -795,8 +861,8 @@ def normIte (c t f : SymExpr) : SymExpr :=
       have h (x : Word) : (truth (evalCond .eq (cmpFlags w x 0)) != 0) = decide (readBits w x = 0) := by
         cases w <;> simp [truth, evalCond, cmpFlags, readBits, Width.mask64] <;> bv_decide
       simp only [h, decide_eq_true_eq]
-    exact eval_ite ..
-  exact eval_ite ..
+    exact eval_orderIte ..
+  exact eval_orderIte ..
 
 def signedNarrow (w : Width) (a : SymExpr) : SymExpr :=
   match a with

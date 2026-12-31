@@ -242,14 +242,58 @@ test "the kernel enforces the filter: only sealed memfd code becomes executable"
 }
 
 @timeout(ms: 60000)
-test "code with a relocation is refused after Lean accepts it and before sealing" {
+test "code with a relocation is refused before sealing" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let guest = compile_guest("uses_rodata", .U64U64)?
+        assert LeanCert.check_object(guest.policy, guest.cert, guest.elf) != 0
+        let free = next_fd()?
+        assert (try find_code(guest.elf, "uses_rodata")) is .Err(e) && e == bad_object("the code has relocations")
+        assert refusal(try load_guest(guest, "uses_rodata", .U64U64)) is .Some(.Rejected { .. })
+        assert next_fd()? == free
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_slot_u64(tab: i64, broker: i64, pool: SlotPool, filter: [u8]) needs { Linux } fails { JitError } {
+    let _ = Linux.close(broker)
+    pool.drop_inherited()?
+    let slots = CodeSlots.recv(tab)?
+    defer slots.unmap()
+    enter_sandbox(filter)?
+    let proc = slots.take(ReadySlot.recv(tab)?)?
+    defer proc.unmap()
+    let args = Message.recv(tab)?
+    let out = Message {}
+    out.words[0] = proc.call_u64_u64(args.words[0], args.words[1])
+    out.send(tab)?
+}
+
+@timeout(ms: 60000)
+test "a multi-procedure guest with internal calls runs in a zero-PROT_EXEC slot" {
     provide { std.sys.Host, LeanCert, Linux } {
         let guest = compile_guest("call_private", .U64U64)?
-        assert LeanCert.check_object(guest.policy, guest.cert, guest.elf) == 0
-        let free = next_fd()?
-        assert (try find_code(guest.elf, "call_private")) is .Err(e) && e == bad_object("the code has relocations")
-        assert refusal(try load_guest(guest, "call_private", .U64U64)) is .Some(.BadObject { .. })
-        assert next_fd()? == free
+        let code = verify_elf_bytes(guest.elf, guest.cert, .U64U64, "call_private")?
+        assert code.entry_offset > 0
+        let pool = SlotPool.create(1, SLOT_BYTES)?
+        defer SlotPool.close(move pool)
+        let (broker, tab) = open_channel()?
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_one_slot_u64(tab, broker, pool, filter)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        pool.send(broker)?
+        pool.publish(0, code)?.send(broker)?
+        let args = Message {}
+        args.words[0] = 21
+        args.words[1] = 7
+        args.send(broker)?
+        let reply = Message.recv(broker)?
+        assert wait_child(pid)? == 0
+        assert reply.words[0] == 49
     }
 }
 
@@ -659,7 +703,9 @@ test "verify_elf_bytes derives the policy from the call and never from its input
         let mix = compile_guest("mix", .U64U64)?
         assert verify_elf_bytes(mix.elf, sum.cert, .U64U64, "mix") is .Err(.Rejected { .. })
         let call = compile_guest("call_private", .U64U64)?
-        assert verify_elf_bytes(call.elf, call.cert, .U64U64, "call_private") is .Err(.BadObject { .. })
+        assert verify_elf_bytes(call.elf, call.cert, .U64U64, "call_private") is .Ok(_)
+        let ro = compile_guest("uses_rodata", .U64U64)?
+        assert verify_elf_bytes(ro.elf, ro.cert, .U64U64, "uses_rodata") is .Err(.Rejected { .. })
     }
 }
 

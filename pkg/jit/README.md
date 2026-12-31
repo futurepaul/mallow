@@ -141,7 +141,7 @@ Outside the proof:
 
 - **A pool cannot grow.** It has at most 256 slots, chosen before lockdown, and each takes code once. When `free_slot` returns `.None`, start another tab. An unused slot costs address space. A published one uses all of `slot_bytes` in memory until the broker closes the pool and every tab has unmapped it.
 - **The broker needs `/proc`**, to open the read-only descriptors of its slots.
-- **One export per object, with no calls, globals or tables.** Those need relocations, which the broker refuses instead of applying. [`call_private.mlw`](guest/call_private.mlw) is an example that Lean accepts and the broker does not.
+- **One export per object, with no globals, constant tables, or external calls.** Those need relocations, which the broker refuses instead of applying ([`uses_rodata.mlw`](guest/uses_rodata.mlw) is an example that Lean accepts and the broker refuses). Calls between procedures inside the same object resolve inside `.text` with zero relocations and run live ([`call_private.mlw`](guest/call_private.mlw)).
 - **Lean runs in the broker**, on the calling thread. The tab never needs it, but both live in one package, so both binaries link the Lean archives.
 - **The raw encoder has no names for parameters.** Edge procedures use registers directly. It also adds a `ret` after the last instruction, so most procedures end in two.
 

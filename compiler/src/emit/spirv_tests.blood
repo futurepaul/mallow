@@ -1,0 +1,463 @@
+namespace mallow.emit
+
+priv fn spv_cases() -> Vec<(str, str)> {
+    [
+        ("vec_add_f32", """
+        target ptx;
+        gpu proc vec_add_f32(a: buffer<f32>, b: buffer<f32>, out: mut buffer<f32>) workgroup(64) {
+          lease gid: u32 = global_id.x;
+          if gid < a.len {
+            if gid < b.len {
+              if gid < out.len { out[gid] = a[gid] + b[gid]; }
+            }
+          }
+        }
+        """),
+        ("layout_transform", """
+        target ptx;
+        layout Particle align(16) { id: u32, x: f32, y: f32, flags: u32, }
+        gpu proc layout_transform(p: mut buffer<Particle>) workgroup(64) {
+          lease gid: u32 = global_id.x;
+          if gid < p.len {
+            p[gid].x = p[gid].x + p[gid].y;
+            p[gid].flags = p[gid].flags ^ p[gid].id;
+          }
+        }
+        """),
+        ("shared_reduce", """
+        target ptx;
+        gpu proc shared_reduce(out: mut buffer<u32>) workgroup(256) {
+          shared sh: [u32; 256];
+          lease tid: u32 = local_id.x;
+          sh[tid] = global_id.x;
+          barrier();
+          if tid == 0 {
+            lease total: u32 = 0;
+            for i in 0..256 { total += sh[i]; }
+            lease group: u32 = group_id.x;
+            if group < out.len { out[group] = total; }
+          }
+        }
+        """),
+        ("atomic_append", """
+        target ptx;
+        gpu proc atomic_append(src: buffer<u32>, dst: mut buffer<u32>, count: mut buffer<u32>) workgroup(64) {
+          lease gid: u32 = global_id.x;
+          if gid < src.len {
+            lease v: u32 = src[gid];
+            if v != 0 {
+              if 0 < count.len {
+                lease at: u32 = atomic_add(count[0], 1);
+                if at < dst.len { dst[at] = v; }
+              }
+            }
+          }
+        }
+        """),
+        ("loop_kernel", """
+        target ptx;
+        gpu proc loop_kernel(out: mut buffer<u32>) workgroup(64) {
+          if global_id.x == 0 {
+            for i in 0..out.len { out[i] = out[i] + 1; }
+          }
+        }
+        """),
+        ("atomic_ops", """
+        target ptx;
+        gpu proc atomic_ops(out: mut buffer<u32>) workgroup(32) {
+          if 0 < out.len {
+            lease x: u32 = atomic_min(out[0], 123);
+            lease y: u32 = atomic_max(out[0], x);
+            lease z: u32 = atomic_or(out[0], y);
+            lease w: u32 = atomic_cas(out[0], z, 456);
+          }
+        }
+        """),
+        ("masked_index", """
+        target ptx;
+        gpu proc masked_index(out: mut buffer<u32>) workgroup(64) {
+          shared sh: [u32; 16];
+          lease tid: u32 = local_id.x;
+          if tid < 16 { sh[tid] = tid; }
+          if group_id.x == 0 { barrier(); } else { barrier(); }
+          lease gid: u32 = global_id.x;
+          if gid < out.len { out[gid] = sh[tid & 15]; }
+        }
+        """),
+        ("uniform_loop", """
+        target ptx;
+        gpu proc uniform_loop(out: mut buffer<u32>) workgroup(64) {
+          for i in 0..4 {
+            barrier();
+            lease gid: u32 = global_id.x;
+            if gid < out.len { out[gid] = gid; }
+          }
+        }
+        """),
+        ("contract_copy", """
+        target ptx;
+        gpu proc contract_copy(src: buffer<u32>, out: mut buffer<u32>) workgroup(64)
+          requires out.len >= src.len
+        {
+          lease gid: u32 = global_id.x;
+          if gid < src.len { out[gid] = src[gid]; }
+        }
+        """),
+    ]
+}
+
+priv fn spv_checked(source: str) -> SpirvArtifact needs { std.sys.Stdio, mallow.verify.MwCert } {
+    let c = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    for d in c.diags { std.sys.Stdio.eprintln(d.message) }
+    assert c.diags.is_empty()
+    let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+    for d in v.diags { std.sys.Stdio.eprintln(d.message) }
+    assert v.diags.is_empty()
+    match emit_spirv_artifact(c.ir) {
+        .Ok(a) => a
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            assert false
+            SpirvArtifact { entry: "", policy: [], cert: [], spv: [] }
+        }
+    }
+}
+
+priv fn spv_validate(dir: str, a: SpirvArtifact)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, mallow.verify.MwCert } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = "$dir/${a.entry}.spv"
+    assert mallow.verify.check_spirv_object_inproc(a.policy, a.cert, a.spv) is .Ok
+    std.sys.Fs.write(path, a.spv)?
+    // Vulkan 1.1 is the minimum core target for SPIR-V 1.3. Also
+    // validate against the driver API used by the live test.
+    for env in ["vulkan1.1", "vulkan1.4"] {
+        let cmd = std.sys.command("/usr/bin/spirv-val")
+        cmd.args = ["--target-env", env.clone(), path.clone()]
+        let result = std.sys.Process.run(cmd)?
+        assert result.stderr.is_empty()
+    }
+    std.sys.Stdio.eprintln("${a.entry}: ${a.spv.len()} bytes, Lean + spirv-val OK")
+}
+
+test "SPIR-V compute source through in-process Lean and Khronos spirv-val" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_spv_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for pair in spv_cases() {
+            let a = spv_checked(pair.1)
+            assert a.entry == pair.0
+            spv_validate(tmp.path(), a)?
+        }
+    }
+}
+
+test "SPIR-V Lean rejects unchecked stores, shared OOB, read-only writes and divergent barriers" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let cases = spv_cases()
+        let atomic = cases[3].1
+        let shared = cases[2].1
+        // Lower even where source verification would already reject the
+        // program. Each failure below must come from the Lean certifier.
+        let negative: Vec<(str, str)> = [
+            (cases[0].1.replace("out[gid] =", "out[gid + 1] ="), "index not proved in bounds"),
+            (cases[0].1.replace("mut buffer<f32>", "buffer<f32>"), "read-only"),
+            (shared.replace("sh[tid] =", "sh[tid + 256] ="), "shared array index"),
+            (shared.replace("barrier();", "if local_id.x < 16 { barrier(); }"), "divergent workgroup barrier"),
+            (atomic.replace("if at < dst.len", "if gid < dst.len"), "index not proved in bounds"),
+            (cases[4].1.replace("out[i] + 1", "out[i + 1] + 1"), "index not proved in bounds"),
+            (cases[7].1.replace("0..4", "0..local_id.x"), "divergent workgroup barrier"),
+            (cases[8].1.replace("requires out.len >= src.len", ""), "index not proved in bounds"),
+        ]
+        // The front end drops an atomic on an immutable binding. Retain
+        // the real atomic IR and independently restrict its ABI grant.
+        let restricted = mallow.ir.compile_to_ir(atomic, .Some(.Ptx))
+        restricted.ir.procs[0].abi_params[2].ty = .Buffer { elem_label: "u32", elem_size: 4, is_mut: false }
+        assert emit_spirv_artifact(restricted.ir) is .Err(reason) && reason.contains("Rejected by Lean: write to read-only")
+        for pair in negative {
+            let c = mallow.ir.compile_to_ir(pair.0, .Some(.Ptx))
+            let .Err(msg) = emit_spirv_artifact(c.ir) else { assert false; return }
+            std.sys.Stdio.eprintln(msg)
+            assert msg.contains("Rejected by Lean") && msg.contains(pair.1)
+        }
+    }
+}
+
+test "SPIR-V Lean pins magic, word boundaries, opcodes, operands and SSA scope" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = spv_checked(spv_cases()[0].1)
+        for i in [0u64, 20u64, a.spv.len() - 4, a.spv.len() - 12] {
+            let changed = a.spv.clone()
+            changed[i] ^= 1
+            let status = mallow.verify.check_spirv_object_inproc(a.policy, a.cert, changed)
+            assert status is .Rejected
+            let msg = mallow.verify.mach_check_error(status)
+            assert msg.contains(if i == 0 { "magic" } else { "opcode or operand" })
+        }
+        let short = a.spv.clone()
+        short.truncate(short.len() - 1)
+        let status = mallow.verify.check_spirv_object_inproc(a.policy, a.cert, short)
+        assert status is .Rejected && mallow.verify.mach_check_error(status).contains("truncated")
+        let incomplete = a.policy.clone()
+        incomplete.truncate(incomplete.len() - 4)
+        let malformed = mallow.verify.check_spirv_object_inproc(incomplete, a.cert, a.spv)
+        assert malformed is .ParseError && mallow.verify.mach_check_error(malformed).contains("SPP1")
+        let broken = a.cert.clone()
+        // Make the first copy refer to a nonexistent value.
+        broken[24] = 255
+        let bad = mallow.verify.check_spirv_object_inproc(a.policy, broken, a.spv)
+        assert bad is .ParseError && mallow.verify.mach_check_error(bad).contains("SSA")
+    }
+}
+
+// The host edge is built in TempDir. Use the loader ABI, with no SDK,
+// shader compiler, precompiled shaders or link-time Vulkan dependency.
+priv fn spv_runner() -> str {
+    """
+    #define VK_NO_PROTOTYPES
+    #include <vulkan/vulkan.h>
+    #include <dlfcn.h>
+    #include <stdint.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+
+    #define MUST(c) do { if (!(c)) { fprintf(stderr, "line %d: %s\\n", __LINE__, #c); exit(1); } } while (0)
+    #define OK(c) MUST((c) == VK_SUCCESS)
+    #define LOAD(f) PFN_vk##f f = (PFN_vk##f)dlsym(loader, "vk" #f); MUST(f)
+    enum { N = 137, WORDS = 1024, GROUPS = 3 };
+    static uint32_t bits(float f) { uint32_t x; memcpy(&x, &f, 4); return x; }
+
+    int main(int argc, char **argv) {
+      MUST(argc == 2);
+      const char *name = argv[1];
+      void *loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+      MUST(loader);
+      LOAD(CreateInstance); LOAD(EnumeratePhysicalDevices); LOAD(GetPhysicalDeviceProperties);
+      LOAD(GetPhysicalDeviceQueueFamilyProperties); LOAD(GetPhysicalDeviceMemoryProperties);
+      LOAD(CreateDevice); LOAD(GetDeviceQueue); LOAD(CreateBuffer); LOAD(GetBufferMemoryRequirements);
+      LOAD(AllocateMemory); LOAD(BindBufferMemory); LOAD(MapMemory); LOAD(CreateDescriptorSetLayout);
+      LOAD(CreateDescriptorPool); LOAD(AllocateDescriptorSets); LOAD(UpdateDescriptorSets);
+      LOAD(CreateShaderModule); LOAD(CreatePipelineLayout); LOAD(CreateComputePipelines);
+      LOAD(CreateCommandPool); LOAD(AllocateCommandBuffers); LOAD(BeginCommandBuffer);
+      LOAD(CmdBindPipeline); LOAD(CmdBindDescriptorSets); LOAD(CmdDispatch); LOAD(CmdPipelineBarrier);
+      LOAD(EndCommandBuffer); LOAD(QueueSubmit); LOAD(QueueWaitIdle); LOAD(DestroyCommandPool);
+      LOAD(DestroyPipeline); LOAD(DestroyPipelineLayout); LOAD(DestroyShaderModule);
+      LOAD(DestroyDescriptorPool); LOAD(DestroyDescriptorSetLayout); LOAD(UnmapMemory);
+      LOAD(DestroyBuffer); LOAD(FreeMemory); LOAD(DestroyDevice); LOAD(DestroyInstance);
+
+      VkInstance inst;
+      VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_4 };
+      VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+      OK(CreateInstance(&ci, NULL, &inst));
+      uint32_t n = 16;
+      VkPhysicalDevice list[16], gpu = VK_NULL_HANDLE;
+      VkPhysicalDeviceProperties props;
+      OK(EnumeratePhysicalDevices(inst, &n, list));
+      for (uint32_t i = 0; i < n; i++) {
+        GetPhysicalDeviceProperties(list[i], &props);
+        if (props.apiVersion >= VK_API_VERSION_1_4 && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+          gpu = list[i];
+          if (strstr(props.deviceName, "RTX 5070 Ti")) break;
+        }
+      }
+      MUST(gpu);
+      GetPhysicalDeviceProperties(gpu, &props);
+      VkQueueFamilyProperties queues[64];
+      n = 64;
+      GetPhysicalDeviceQueueFamilyProperties(gpu, &n, queues);
+      uint32_t family = 0;
+      while (family < n && !(queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) family++;
+      MUST(family < n);
+      float priority = 1;
+      VkDeviceQueueCreateInfo qc = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority };
+      VkDeviceCreateInfo dc = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc };
+      VkDevice dev;
+      OK(CreateDevice(gpu, &dc, NULL, &dev));
+      VkQueue queue;
+      GetDeviceQueue(dev, family, 0, &queue);
+
+      uint32_t *data[3], ref[3][WORDS], count = 1, lengths[3] = {N,N,N};
+      int vec = !strcmp(name,"vec_add_f32"), layout = !strcmp(name,"layout_transform");
+      int append = !strcmp(name,"atomic_append"), reduce = !strcmp(name,"shared_reduce");
+      if (vec || append) count = 3;
+      if (append) lengths[2] = 1;
+      if (layout) lengths[0] = 4*N;
+      if (reduce) lengths[0] = GROUPS;
+      VkPhysicalDeviceMemoryProperties mp;
+      GetPhysicalDeviceMemoryProperties(gpu, &mp);
+      VkBuffer buf[3];
+      VkDeviceMemory mem[3];
+      VkDescriptorSetLayoutBinding bindings[3];
+      VkDescriptorBufferInfo info[3];
+      for (uint32_t k = 0; k < count; k++) {
+        VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+          .size = WORDS*4, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+        OK(CreateBuffer(dev, &bi, NULL, &buf[k]));
+        VkMemoryRequirements req;
+        GetBufferMemoryRequirements(dev, buf[k], &req);
+        uint32_t t = 0, flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        while (t < mp.memoryTypeCount && (!(req.memoryTypeBits & (1u<<t)) ||
+               (mp.memoryTypes[t].propertyFlags & flags) != flags)) t++;
+        MUST(t < mp.memoryTypeCount);
+        VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+          .allocationSize = req.size, .memoryTypeIndex = t };
+        OK(AllocateMemory(dev, &ai, NULL, &mem[k]));
+        OK(BindBufferMemory(dev, buf[k], mem[k], 0));
+        void *ptr;
+        OK(MapMemory(dev, mem[k], 0, VK_WHOLE_SIZE, 0, &ptr));
+        data[k] = ptr;
+        memset(data[k], 0xa5, WORDS*4);
+        bindings[k] = (VkDescriptorSetLayoutBinding){ k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+        info[k] = (VkDescriptorBufferInfo){ buf[k], 0, lengths[k]*4 };
+      }
+
+      // Use exactly representable fractions. Keep all out-of-descriptor
+      // words as canaries. Equal nonzero payloads make the compacted stream
+      // bit-exact for every permitted ordering of the racing atomic adds.
+      for (int i = 0; i < N; i++) {
+        if (vec) {
+          data[0][i] = bits((i-63)*0.25f);
+          data[1][i] = bits((i%11)*0.125f);
+        } else if (layout) {
+          data[0][4*i] = i*3;
+          data[0][4*i+1] = bits((i-17)*0.5f);
+          data[0][4*i+2] = bits((i%7)*0.25f);
+          data[0][4*i+3] = 0xe5030000u + i;
+        } else if (append) {
+          data[0][i] = i%3 ? 0xcafef00d : 0;
+          data[2][0] = 0;
+        } else if (!reduce) data[0][i] = i*1234567u;
+      }
+      for (uint32_t k = 0; k < count; k++) memcpy(ref[k], data[k], WORDS*4);
+      for (int i = 0; i < N; i++) {
+        if (vec) ref[2][i] = bits((i-63)*0.25f + (i%11)*0.125f);
+        else if (layout) {
+          ref[0][4*i+1] = bits((i-17)*0.5f + (i%7)*0.25f);
+          ref[0][4*i+3] ^= ref[0][4*i];
+        } else if (append) {
+          if (ref[0][i]) ref[1][ref[2][0]++] = ref[0][i];
+        } else if (!reduce) ref[0][i]++;
+      }
+      if (reduce) for (int g = 0; g < GROUPS; g++) {
+        ref[0][g] = 0;
+        for (int i = 0; i < 256; i++) ref[0][g] += g*256+i;
+      }
+
+      VkDescriptorSetLayout sl;
+      VkDescriptorSetLayoutCreateInfo sc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = count, .pBindings = bindings };
+      OK(CreateDescriptorSetLayout(dev, &sc, NULL, &sl));
+      VkDescriptorPool pool;
+      VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count };
+      VkDescriptorPoolCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
+      OK(CreateDescriptorPool(dev, &pc, NULL, &pool));
+      VkDescriptorSet set;
+      VkDescriptorSetAllocateInfo sa = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &sl };
+      OK(AllocateDescriptorSets(dev, &sa, &set));
+      for (uint32_t k = 0; k < count; k++) {
+        VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+          .dstBinding = k, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          .pBufferInfo = &info[k] };
+        UpdateDescriptorSets(dev, 1, &write, 0, NULL);
+      }
+      VkPipelineLayout pl;
+      VkPipelineLayoutCreateInfo lc = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &sl };
+      OK(CreatePipelineLayout(dev, &lc, NULL, &pl));
+      char file[256];
+      snprintf(file, sizeof file, "%s.spv", name);
+      uint32_t words[32768];
+      FILE *f = fopen(file,"rb");
+      MUST(f);
+      size_t size = fread(words, 1, sizeof words, f);
+      MUST(size > 20 && size%4 == 0 && fgetc(f) == EOF);
+      fclose(f);
+      VkShaderModule shader;
+      VkShaderModuleCreateInfo mc = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = size, .pCode = words };
+      OK(CreateShaderModule(dev, &mc, NULL, &shader));
+      VkComputePipelineCreateInfo cc = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .layout = pl, .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = name } };
+      VkPipeline pipeline;
+      OK(CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cc, NULL, &pipeline));
+      VkCommandPool cp;
+      VkCommandPoolCreateInfo cpc = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = family };
+      OK(CreateCommandPool(dev, &cpc, NULL, &cp));
+      VkCommandBuffer cmd;
+      VkCommandBufferAllocateInfo ca = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+      OK(AllocateCommandBuffers(dev, &ca, &cmd));
+      VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+      OK(BeginCommandBuffer(cmd, &begin));
+      CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
+      CmdDispatch(cmd, GROUPS, 1, 1);
+      VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+      CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &barrier, 0, NULL, 0, NULL);
+      OK(EndCommandBuffer(cmd));
+      VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &cmd };
+      OK(QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+      OK(QueueWaitIdle(queue));
+      for (uint32_t k = 0; k < count; k++) {
+        for (int i = 0; i < WORDS; i++) if (data[k][i] != ref[k][i]) {
+          fprintf(stderr,"%s binding %u [%d] GPU %08x CPU %08x\\n", name, k, i, data[k][i], ref[k][i]);
+          return 1;
+        }
+      }
+      printf("%s Vulkan %u.%u.%u %s bit-exact including canaries\\n", props.deviceName,
+        VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+        VK_API_VERSION_PATCH(props.apiVersion), name);
+      DestroyCommandPool(dev, cp, NULL); DestroyPipeline(dev, pipeline, NULL);
+      DestroyPipelineLayout(dev, pl, NULL); DestroyShaderModule(dev, shader, NULL);
+      DestroyDescriptorPool(dev, pool, NULL); DestroyDescriptorSetLayout(dev, sl, NULL);
+      for (uint32_t k = 0; k < count; k++) {
+        UnmapMemory(dev, mem[k]); DestroyBuffer(dev, buf[k], NULL); FreeMemory(dev, mem[k], NULL);
+      }
+      DestroyDevice(dev, NULL); DestroyInstance(inst, NULL); dlclose(loader);
+      return 0;
+    }
+    """
+}
+
+@timeout(ms: 120000)
+test "SPIR-V live Vulkan 1.4 compute matches CPU and untouched canaries" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_vulkan_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("$dir/runner.c", spv_runner())?
+        let build = std.sys.command("sh")
+        build.cwd = dir.clone()
+        build.args = ["-ec", """
+            if ! test -f /usr/include/vulkan/vulkan.h; then
+                for archive in /var/cache/pacman/pkg/vulkan-headers-*.pkg.tar.zst; do
+                    if test -f "$$archive"; then bsdtar -xf "$$archive" usr/include; break; fi
+                done
+            fi
+            gcc -std=c11 -Wall -Wextra -Werror -Iusr/include runner.c -ldl -o runner
+            """]
+        let _ = std.sys.Process.run(build)?
+        let cases = spv_cases()
+        for i in 0..5 {
+            let a = spv_checked(cases[i].1)
+            spv_validate(dir, a)?
+            let run = std.sys.command("./runner")
+            run.cwd = dir.clone()
+            run.args = [a.entry.clone()]
+            run.timeout_ns = 20_000_000_000
+            let result = std.sys.Process.run(run)?
+            std.sys.Stdio.eprintln(result.stdout)
+            assert result.stdout.contains("Vulkan 1.4.") && result.stdout.contains("${a.entry} bit-exact")
+        }
+    }
+}

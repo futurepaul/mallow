@@ -277,7 +277,7 @@ mw_audio_rms_sum_sq_f32_avx2:
   je .L_mw_audio_rms_sum_sq_f32_avx2_bb1
   xor r9d, r9d
   xor eax, eax
-  vmovd xmm8, eax
+  movq xmm8, rax
   vpxor ymm0, ymm0, ymm0
   vpxor ymm1, ymm1, ymm1
   vpxor ymm2, ymm2, ymm2
@@ -334,7 +334,7 @@ mw_audio_rms_sum_sq_f32_avx2:
   vpshufd xmm4, xmm0, 85
   vaddss xmm0, xmm0, xmm4
   vmovd eax, xmm0
-  vmovd xmm8, eax
+  movq xmm8, rax
   vzeroupper
   cmp r9, rsi
   jae .L_mw_audio_rms_sum_sq_f32_avx2_bb19
@@ -346,12 +346,12 @@ mw_audio_rms_sum_sq_f32_avx2:
   cmp r9, rsi
   jb .L_mw_audio_rms_sum_sq_f32_avx2_bb18
 .L_mw_audio_rms_sum_sq_f32_avx2_bb19:
-  vmovaps xmm0, xmm8
+  vmovsd xmm0, xmm0, xmm8
   ret
 .L_mw_audio_rms_sum_sq_f32_avx2_bb1:
   xor eax, eax
-  vmovd xmm8, eax
-  vmovaps xmm0, xmm8
+  movq xmm8, rax
+  vmovsd xmm0, xmm0, xmm8
   ret
 .size mw_audio_rms_sum_sq_f32_avx2, .-mw_audio_rms_sum_sq_f32_avx2
 
@@ -521,7 +521,7 @@ mw_audio_fir_convolve_f32_avx2:
   cmp r13, rsi
   jae .L_mw_audio_fir_convolve_f32_avx2_bb46
   xor eax, eax
-  vmovd xmm8, eax
+  movq xmm8, rax
   xor ebx, ebx
   mov r12, r13
 .L_mw_audio_fir_convolve_f32_avx2_bb47:

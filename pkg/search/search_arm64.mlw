@@ -1,64 +1,136 @@
 target arm64;
 
+// The ARM64 certificate tracks one loop counter per proc, plus facts about entry
+// registers, and learns a comparison only on its taken `<` or `<=` branch. So each
+// loop below is a small proc with positive guards, and any position that a second
+// loop needs is passed in as an argument.
 const LO_BYTES: u64 = 72340172838076673;
 const HI_BYTES: u64 = 9259542123273814144;
+const LOW7_BYTES: u64 = 9187201950435737471;
 
-// Baseline ARM64 64-bit SWAR memchr (0 unsafe, 100% bounds elided).
-export proc mw_memchr_u8_arm64(hay: slice<u8>, needle: u8) -> u64
+// First index >= from holding needle, or hay.len. 64-bit SWAR.
+proc scan_byte(hay: slice<u8>, from: u64, needle: u8) -> u64
 ensures ret <= hay.len
 {
-  lease i: u64 = 0;
-  lease bcast: u64 = u64(needle) * LO_BYTES;
-  loop {
-    if i >= hay.len {
-      break;
-    }
-    lease rem8: u64 = hay.len - i;
-    if rem8 < 8 {
-      break;
-    }
-    lease w: u64 = load_u64_le(hay, i) ^ bcast;
-    lease m: u64 = (w - LO_BYTES) & (~w) & HI_BYTES;
-    if m != 0 {
-      lease j: u64 = 0;
-      while j < 8 {
-        lease idx: u64 = i + j;
-        if hay[idx] == needle {
-          return idx;
-        }
-        j += 1;
+  lease n: u64 = hay.len;
+  lease lo: u64 = LO_BYTES;
+  lease hi: u64 = HI_BYTES;
+  lease bcast: u64 = u64(needle) * lo;
+  lease i: u64 = from;
+  while i < n {
+    if i + 8 <= n {
+      lease w: u64 = load_u64_le(hay, i) ^ bcast;
+      if ((w - lo) & (~w) & hi) == 0 {
+        i += 8;
+        continue;
       }
     }
-    i += 8;
-  }
-  while i < hay.len {
     if hay[i] == needle {
       return i;
     }
     i += 1;
   }
+  return n;
+}
+
+// First index >= from that can start a literal beginning b0, b1, or hay.len.
+// One 8-byte load covers 7 candidate pairs. Callers confirm with matches_at.
+proc scan_pair(hay: slice<u8>, from: u64, b0: u8, b1: u8) -> u64
+ensures ret <= hay.len
+{
+  lease n: u64 = hay.len;
+  lease lo: u64 = LO_BYTES;
+  lease hi: u64 = HI_BYTES;
+  lease v0: u64 = u64(b0) * lo;
+  lease v1: u64 = u64(b1) * lo;
+  lease i: u64 = from;
+  while i < n {
+    if i + 8 <= n {
+      lease w: u64 = load_u64_le(hay, i);
+      lease w0: u64 = w ^ v0;
+      lease w1: u64 = w ^ v1;
+      if ((w0 - lo) & (~w0) & (((w1 - lo) & (~w1)) >> 8) & hi) == 0 {
+        i += 7;
+        continue;
+      }
+    }
+    if hay[i] == b0 {
+      return i;
+    }
+    i += 1;
+  }
+  return n;
+}
+
+proc byte_at(s: slice<u8>, at: u64) -> u8 {
+  if at < s.len {
+    return s[at];
+  }
+  return 0;
+}
+
+// 1 if needle occurs in hay at the given index, else 0.
+proc matches_at(hay: slice<u8>, needle: slice<u8>, at: u64) -> u64 {
+  if at <= hay.len {
+    lease room: u64 = hay.len - at;
+    if needle.len <= room {
+      for k in 0..needle.len {
+        if hay[at + k] != needle[k] {
+          return 0;
+        }
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// First index >= from where the nonempty needle (first bytes b0, b1) occurs, or hay.len.
+proc find_from(hay: slice<u8>, needle: slice<u8>, from: u64, b0: u8, b1: u8) -> u64
+ensures ret <= hay.len
+{
+  if needle.len == 1 {
+    return scan_byte(hay, from, b0);
+  }
+  lease at: u64 = from;
+  loop {
+    at = scan_pair(hay, at, b0, b1);
+    if at >= hay.len {
+      break;
+    }
+    if matches_at(hay, needle, at) != 0 {
+      return at;
+    }
+    at += 1;
+  }
   return hay.len;
 }
 
+// Baseline ARM64 64-bit SWAR memchr (0 unsafe, 100% bounds elided).
+export proc mw_memchr_u8_arm64(hay: slice<u8>, needle: u8) -> u64
+ensures ret <= hay.len
+{
+  return scan_byte(hay, 0, needle);
+}
+
 // Baseline ARM64 64-bit SWAR byte counter (0 unsafe, 100% bounds elided).
+// The zero-byte test here is exact: `(w - LO) & ~w & HI` also flags a 0x01 byte
+// above a zero byte, which is harmless when searching but miscounts.
 export proc mw_count_byte_u8_arm64(hay: slice<u8>, needle: u8) -> u64 {
-  lease i: u64 = 0;
+  lease n: u64 = hay.len;
+  lease lo: u64 = LO_BYTES;
+  lease low7: u64 = LOW7_BYTES;
+  lease bcast: u64 = u64(needle) * lo;
   lease total: u64 = 0;
-  lease bcast: u64 = u64(needle) * LO_BYTES;
-  loop {
-    if i >= hay.len {
-      break;
+  lease i: u64 = 0;
+  while i < n {
+    if i + 8 <= n {
+      lease w: u64 = load_u64_le(hay, i) ^ bcast;
+      lease z: u64 = ~(((w & low7) + low7) | w | low7);
+      total += ((z >> 7) * lo) >> 56;
+      i += 8;
+      continue;
     }
-    lease rem8: u64 = hay.len - i;
-    if rem8 < 8 {
-      break;
-    }
-    lease w: u64 = load_u64_le(hay, i) ^ bcast;
-    lease m: u64 = ((w - LO_BYTES) & (~w) & HI_BYTES) >> 7;
-    total += (m * LO_BYTES) >> 56;
-    i += 8;
-  }
-  while i < hay.len {
     if hay[i] == needle {
       total += 1;
     }
@@ -77,124 +149,7 @@ ensures ret <= hay.len
   if needle.len > hay.len {
     return hay.len;
   }
-  lease z0: u64 = 0;
-  lease first_b: u8 = needle[z0];
-  lease last_off: u64 = needle.len - 1;
-  lease i: u64 = 0;
-  lease b_first: u64 = u64(first_b) * LO_BYTES;
-  if last_off == 0 {
-    loop {
-      if i >= hay.len {
-        break;
-      }
-      lease rem8: u64 = hay.len - i;
-      if rem8 < 8 {
-        break;
-      }
-      lease w: u64 = load_u64_le(hay, i) ^ b_first;
-      lease m: u64 = (w - LO_BYTES) & (~w) & HI_BYTES;
-      if m != 0 {
-        lease j: u64 = 0;
-        while j < 8 {
-          lease idx: u64 = i + j;
-          if hay[idx] == first_b {
-            return idx;
-          }
-          j += 1;
-        }
-      }
-      i += 8;
-    }
-    while i < hay.len {
-      if hay[i] == first_b {
-        return i;
-      }
-      i += 1;
-    }
-    return hay.len;
-  }
-  lease last_b: u8 = needle[last_off];
-  lease b_last: u64 = u64(last_b) * LO_BYTES;
-  lease limit: u64 = hay.len - last_off;
-  loop {
-    if i >= limit {
-      break;
-    }
-    lease rem8: u64 = limit - i;
-    if rem8 < 8 {
-      break;
-    }
-    lease e: u64 = i + last_off;
-    if hay.len - i < 8 {
-      break;
-    }
-    if hay.len - e < 8 {
-      break;
-    }
-    lease wf: u64 = load_u64_le(hay, i) ^ b_first;
-    lease wl: u64 = load_u64_le(hay, e) ^ b_last;
-    lease mf: u64 = (wf - LO_BYTES) & (~wf) & HI_BYTES;
-    lease ml: u64 = (wl - LO_BYTES) & (~wl) & HI_BYTES;
-    lease m: u64 = mf & ml;
-    if m != 0 {
-      lease j: u64 = 0;
-      while j < 8 {
-        lease cand: u64 = i + j;
-        if hay[cand] == first_b {
-          lease end_c: u64 = cand + last_off;
-          if end_c < hay.len {
-            if hay[end_c] == last_b {
-              lease ok: u64 = 1;
-              lease k: u64 = 1;
-              while k < last_off {
-                lease idx: u64 = cand + k;
-                if idx >= hay.len {
-                  ok = 0;
-                  break;
-                }
-                if hay[idx] != needle[k] {
-                  ok = 0;
-                  break;
-                }
-                k += 1;
-              }
-              if ok != 0 {
-                return cand;
-              }
-            }
-          }
-        }
-        j += 1;
-      }
-    }
-    i += 8;
-  }
-  while i < limit {
-    if hay[i] == first_b {
-      lease end_i: u64 = i + last_off;
-      if hay[end_i] == last_b {
-        lease ok_s: u64 = 1;
-        lease ks: u64 = 1;
-        while ks < last_off {
-          lease idxs: u64 = i + ks;
-          if idxs >= hay.len {
-            ok_s = 0;
-            break;
-          }
-          if hay[idxs] != needle[ks] {
-            ok_s = 0;
-            break;
-          }
-          ks += 1;
-        }
-        if ok_s != 0 {
-          return i;
-        }
-      }
-    }
-    i += 1;
-  }
-  return hay.len;
+  return find_from(hay, needle, 0, byte_at(needle, 0), byte_at(needle, 1));
 }
 
 // Baseline ARM64 64-bit SWAR matching line counter (0 unsafe, 100% bounds elided).
@@ -203,30 +158,9 @@ export proc mw_count_matching_lines_u8_arm64(hay: slice<u8>, needle: slice<u8>) 
     return 0;
   }
   lease count: u64 = 0;
-  lease b_nl: u64 = 10 * LO_BYTES;
   if needle.len == 0 {
-    lease p: u64 = 0;
-    loop {
-      if p >= hay.len {
-        break;
-      }
-      lease r8: u64 = hay.len - p;
-      if r8 < 8 {
-        break;
-      }
-      lease w: u64 = load_u64_le(hay, p) ^ b_nl;
-      lease m: u64 = ((w - LO_BYTES) & (~w) & HI_BYTES) >> 7;
-      count += (m * LO_BYTES) >> 56;
-      p += 8;
-    }
-    while p < hay.len {
-      if hay[p] == 10 {
-        count += 1;
-      }
-      p += 1;
-    }
-    lease last_i: u64 = hay.len - 1;
-    if hay[last_i] != 10 {
+    count = mw_count_byte_u8_arm64(hay, 10);
+    if byte_at(hay, hay.len - 1) != 10 {
       count += 1;
     }
     return count;
@@ -234,185 +168,20 @@ export proc mw_count_matching_lines_u8_arm64(hay: slice<u8>, needle: slice<u8>) 
   if needle.len > hay.len {
     return 0;
   }
-  lease z0: u64 = 0;
-  lease first_b: u8 = needle[z0];
-  lease last_off: u64 = needle.len - 1;
-  lease last_b: u8 = needle[last_off];
-  lease limit: u64 = hay.len - last_off;
-  lease b_first: u64 = u64(first_b) * LO_BYTES;
-  lease b_last: u64 = u64(last_b) * LO_BYTES;
+  lease b0: u8 = byte_at(needle, 0);
+  lease b1: u8 = byte_at(needle, 1);
   lease cur: u64 = 0;
-  while cur < limit {
-    lease hit: u64 = hay.len;
-    lease i: u64 = cur;
-    if last_off == 0 {
-      loop {
-        if i >= hay.len {
-          break;
-        }
-        lease rem8: u64 = hay.len - i;
-        if rem8 < 8 {
-          break;
-        }
-        lease w: u64 = load_u64_le(hay, i) ^ b_first;
-        lease m: u64 = (w - LO_BYTES) & (~w) & HI_BYTES;
-        if m != 0 {
-          lease j: u64 = 0;
-          while j < 8 {
-            lease idx: u64 = i + j;
-            if hay[idx] == first_b {
-              hit = idx;
-              break;
-            }
-            j += 1;
-          }
-          if hit != hay.len {
-            break;
-          }
-        }
-        i += 8;
-      }
-      if hit == hay.len {
-        while i < hay.len {
-          if hay[i] == first_b {
-            hit = i;
-            break;
-          }
-          i += 1;
-        }
-      }
-    } else {
-      loop {
-        if i >= limit {
-          break;
-        }
-        lease rem8: u64 = limit - i;
-        if rem8 < 8 {
-          break;
-        }
-        lease e: u64 = i + last_off;
-        if hay.len - i < 8 {
-          break;
-        }
-        if hay.len - e < 8 {
-          break;
-        }
-        lease wf: u64 = load_u64_le(hay, i) ^ b_first;
-        lease wl: u64 = load_u64_le(hay, e) ^ b_last;
-        lease mf: u64 = (wf - LO_BYTES) & (~wf) & HI_BYTES;
-        lease ml: u64 = (wl - LO_BYTES) & (~wl) & HI_BYTES;
-        lease m: u64 = mf & ml;
-        if m != 0 {
-          lease j: u64 = 0;
-          while j < 8 {
-            lease cand: u64 = i + j;
-            if hay[cand] == first_b {
-              lease end_c: u64 = cand + last_off;
-              if end_c < hay.len {
-                if hay[end_c] == last_b {
-                  lease ok: u64 = 1;
-                  lease k: u64 = 1;
-                  while k < last_off {
-                    lease idx: u64 = cand + k;
-                    if idx >= hay.len {
-                      ok = 0;
-                      break;
-                    }
-                    if hay[idx] != needle[k] {
-                      ok = 0;
-                      break;
-                    }
-                    k += 1;
-                  }
-                  if ok != 0 {
-                    hit = cand;
-                    break;
-                  }
-                }
-              }
-            }
-            j += 1;
-          }
-          if hit != hay.len {
-            break;
-          }
-        }
-        i += 8;
-      }
-      if hit == hay.len {
-        while i < limit {
-          if hay[i] == first_b {
-            lease end_i: u64 = i + last_off;
-            if hay[end_i] == last_b {
-              lease ok_s: u64 = 1;
-              lease ks: u64 = 1;
-              while ks < last_off {
-                lease idxs: u64 = i + ks;
-                if idxs >= hay.len {
-                  ok_s = 0;
-                  break;
-                }
-                if hay[idxs] != needle[ks] {
-                  ok_s = 0;
-                  break;
-                }
-                ks += 1;
-              }
-              if ok_s != 0 {
-                hit = i;
-                break;
-              }
-            }
-          }
-          i += 1;
-        }
-      }
-    }
+  while cur < hay.len {
+    lease hit: u64 = find_from(hay, needle, cur, b0, b1);
     if hit >= hay.len {
       break;
     }
     count += 1;
-    lease nl_i: u64 = hit;
-    lease nl_found: u64 = hay.len;
-    loop {
-      if nl_i >= hay.len {
-        break;
-      }
-      lease rem_nl: u64 = hay.len - nl_i;
-      if rem_nl < 8 {
-        break;
-      }
-      lease wn: u64 = load_u64_le(hay, nl_i) ^ b_nl;
-      lease mn: u64 = (wn - LO_BYTES) & (~wn) & HI_BYTES;
-      if mn != 0 {
-        lease jn: u64 = 0;
-        while jn < 8 {
-          lease idxn: u64 = nl_i + jn;
-          if hay[idxn] == 10 {
-            nl_found = idxn;
-            break;
-          }
-          jn += 1;
-        }
-        if nl_found != hay.len {
-          break;
-        }
-      }
-      nl_i += 8;
-    }
-    if nl_found == hay.len {
-      while nl_i < hay.len {
-        if hay[nl_i] == 10 {
-          nl_found = nl_i;
-          break;
-        }
-        nl_i += 1;
-      }
-    }
-    if nl_found >= hay.len {
+    lease nl: u64 = scan_byte(hay, hit, 10);
+    if nl >= hay.len {
       break;
     }
-    cur = nl_found + 1;
+    cur = nl + 1;
   }
   return count;
 }

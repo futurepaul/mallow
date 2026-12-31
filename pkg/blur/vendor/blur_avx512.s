@@ -1013,55 +1013,55 @@ mw_blur_v_mid_rgba_f32_avx512:
   push r14
   push r15
   push rbp
-  sub rsp, 56
-  mov r14, qword ptr [rsp + 112]
-  mov rbp, qword ptr [rsp + 144]
-  mov rax, qword ptr [rsp + 128]
-  mov r10, qword ptr [rsp + 136]
+  sub rsp, 72
+  mov r14, qword ptr [rsp + 128]
+  mov rbp, qword ptr [rsp + 160]
+  mov rax, qword ptr [rsp + 144]
+  mov r10, qword ptr [rsp + 152]
   cmp rax, r10
   jae .L_mw_blur_v_mid_rgba_f32_avx512_bb1
   cmp r9, 1
   jb .L_mw_blur_v_mid_rgba_f32_avx512_bb3
   cmp rbp, r9
   jae .L_mw_blur_v_mid_rgba_f32_avx512_bb5
-  mov rax, qword ptr [rsp + 120]
+  mov rax, qword ptr [rsp + 136]
   cmp rax, rbp
   jb .L_mw_blur_v_mid_rgba_f32_avx512_bb7
   test r14, r14
   je .L_mw_blur_v_mid_rgba_f32_avx512_bb9
   cmp r14, 1073741824
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb11
-  mov rax, qword ptr [rsp + 136]
+  mov rax, qword ptr [rsp + 152]
   cmp rax, 268435456
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb13
-  mov rax, qword ptr [rsp + 120]
+  mov rax, qword ptr [rsp + 136]
   cmp rax, 268435456
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb15
   cmp rbp, 268435456
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb17
-  mov rax, qword ptr [rsp + 128]
+  mov rax, qword ptr [rsp + 144]
   imul rbx, rax, 4
   mov r15, rbx
-  mov rax, qword ptr [rsp + 136]
+  mov rax, qword ptr [rsp + 152]
   imul rbx, rax, 4
   cmp rbx, r14
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb19
-  mov r12, qword ptr [rsp + 120]
+  mov r12, qword ptr [rsp + 136]
   imul r12, r14
-  mov r13, qword ptr [rsp + 120]
+  mov r13, qword ptr [rsp + 136]
   add r13, rbp
   imul r13, r14
   add r15, r12
   mov rax, r12
   add rax, rbx
-  mov qword ptr [rsp + 48], rax
-  mov r10, qword ptr [rsp + 48]
+  mov qword ptr [rsp + 56], rax
+  mov r10, qword ptr [rsp + 56]
   cmp r15, r10
   jae .L_mw_blur_v_mid_rgba_f32_avx512_bb21
-  mov rax, qword ptr [rsp + 48]
+  mov rax, qword ptr [rsp + 56]
   cmp rax, rsi
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb23
-  mov rax, qword ptr [rsp + 48]
+  mov rax, qword ptr [rsp + 56]
   cmp rax, rcx
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb25
   cmp r13, rcx
@@ -1071,23 +1071,26 @@ mw_blur_v_mid_rgba_f32_avx512:
   cmp r12, rbx
   jb .L_mw_blur_v_mid_rgba_f32_avx512_bb29
   vbroadcastss zmm0, dword ptr [r8]
-  mov rbx, r15
-  mov rax, qword ptr [rsp + 48]
+  cmp rcx, 16
+  jb .L_mw_blur_v_mid_rgba_f32_avx512_bb58
+  mov rax, rcx
+  sub rax, 16
+  mov qword ptr [rsp + 32], rax
+  mov rax, qword ptr [rsp + 56]
   cmp rax, 128
-  jb .L_mw_blur_v_mid_rgba_f32_avx512_bb44
-  mov rax, qword ptr [rsp + 48]
+  jb .L_mw_blur_v_mid_rgba_f32_avx512_bb45
+  mov rax, qword ptr [rsp + 56]
   sub rax, 128
-  mov qword ptr [rsp + 40], rax
+  mov qword ptr [rsp + 48], rax
   cmp rcx, 128
-  jb .L_mw_blur_v_mid_rgba_f32_avx512_bb44
+  jb .L_mw_blur_v_mid_rgba_f32_avx512_bb45
   mov rax, rcx
   sub rax, 128
-  mov qword ptr [rsp + 32], rax
-  mov r15, rbx
-.L_mw_blur_v_mid_rgba_f32_avx512_bb33:
-  mov r10, qword ptr [rsp + 40]
+  mov qword ptr [rsp + 40], rax
+.L_mw_blur_v_mid_rgba_f32_avx512_bb34:
+  mov r10, qword ptr [rsp + 48]
   cmp r15, r10
-  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb35
+  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb45
   vmulps zmm1, zmm0, zmmword ptr [rdx + r15*4]
   vmulps zmm2, zmm0, zmmword ptr [rdx + r15*4 + 64]
   vmulps zmm3, zmm0, zmmword ptr [rdx + r15*4 + 128]
@@ -1099,17 +1102,17 @@ mw_blur_v_mid_rgba_f32_avx512:
   mov r13d, 1
   mov rbx, r15
   mov r12, r15
-.L_mw_blur_v_mid_rgba_f32_avx512_bb36:
+.L_mw_blur_v_mid_rgba_f32_avx512_bb37:
   cmp r13, rbp
-  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb38
+  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb39
   sub rbx, r14
-  mov r10, qword ptr [rsp + 32]
+  mov r10, qword ptr [rsp + 40]
   cmp rbx, r10
-  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb38
+  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb39
   add r12, r14
-  mov r10, qword ptr [rsp + 32]
+  mov r10, qword ptr [rsp + 40]
   cmp r12, r10
-  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb38
+  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb39
   vbroadcastss zmm9, dword ptr [r8 + r13*4]
   vmovups zmm10, zmmword ptr [rdx + rbx*4]
   vmovups zmm11, zmmword ptr [rdx + rbx*4 + 64]
@@ -1144,8 +1147,8 @@ mw_blur_v_mid_rgba_f32_avx512:
   vaddps zmm7, zmm7, zmm12
   vaddps zmm8, zmm8, zmm13
   add r13, 1
-  jmp .L_mw_blur_v_mid_rgba_f32_avx512_bb36
-.L_mw_blur_v_mid_rgba_f32_avx512_bb38:
+  jmp .L_mw_blur_v_mid_rgba_f32_avx512_bb37
+.L_mw_blur_v_mid_rgba_f32_avx512_bb39:
   vmovups zmmword ptr [rdi + r15*4], zmm1
   vmovups zmmword ptr [rdi + r15*4 + 64], zmm2
   vmovups zmmword ptr [rdi + r15*4 + 128], zmm3
@@ -1155,42 +1158,32 @@ mw_blur_v_mid_rgba_f32_avx512:
   vmovups zmmword ptr [rdi + r15*4 + 384], zmm7
   vmovups zmmword ptr [rdi + r15*4 + 448], zmm8
   add r15, 128
-  jmp .L_mw_blur_v_mid_rgba_f32_avx512_bb33
-.L_mw_blur_v_mid_rgba_f32_avx512_bb35:
-  mov rbx, r15
-.L_mw_blur_v_mid_rgba_f32_avx512_bb44:
-  mov rax, qword ptr [rsp + 48]
+  jmp .L_mw_blur_v_mid_rgba_f32_avx512_bb34
+.L_mw_blur_v_mid_rgba_f32_avx512_bb45:
+  mov rax, qword ptr [rsp + 56]
   cmp rax, 16
   jb .L_mw_blur_v_mid_rgba_f32_avx512_bb58
-  mov rax, qword ptr [rsp + 48]
+  mov rax, qword ptr [rsp + 56]
   sub rax, 16
   mov qword ptr [rsp + 40], rax
-  cmp rcx, 16
-  jb .L_mw_blur_v_mid_rgba_f32_avx512_bb58
-  mov r15, rcx
-  sub r15, 16
-  mov qword ptr [rsp + 32], rbx
 .L_mw_blur_v_mid_rgba_f32_avx512_bb47:
-  mov rax, qword ptr [rsp + 32]
   mov r10, qword ptr [rsp + 40]
-  cmp rax, r10
-  jbe .L_mw_blur_v_mid_rgba_f32_avx512_bb48
-  mov rbx, qword ptr [rsp + 32]
-  jmp .L_mw_blur_v_mid_rgba_f32_avx512_bb58
-.L_mw_blur_v_mid_rgba_f32_avx512_bb48:
-  mov r11, qword ptr [rsp + 32]
-  vmulps zmm1, zmm0, zmmword ptr [rdx + r11*4]
+  cmp r15, r10
+  ja .L_mw_blur_v_mid_rgba_f32_avx512_bb58
+  vmulps zmm1, zmm0, zmmword ptr [rdx + r15*4]
   mov ebx, 1
-  mov r12, qword ptr [rsp + 32]
-  mov r13, qword ptr [rsp + 32]
+  mov r12, r15
+  mov r13, r15
 .L_mw_blur_v_mid_rgba_f32_avx512_bb50:
   cmp rbx, rbp
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb52
   sub r12, r14
-  cmp r12, r15
+  mov r10, qword ptr [rsp + 32]
+  cmp r12, r10
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb52
   add r13, r14
-  cmp r13, r15
+  mov r10, qword ptr [rsp + 32]
+  cmp r13, r10
   ja .L_mw_blur_v_mid_rgba_f32_avx512_bb52
   vbroadcastss zmm9, dword ptr [r8 + rbx*4]
   vmovups zmm10, zmmword ptr [rdx + r12*4]
@@ -1200,25 +1193,22 @@ mw_blur_v_mid_rgba_f32_avx512:
   add rbx, 1
   jmp .L_mw_blur_v_mid_rgba_f32_avx512_bb50
 .L_mw_blur_v_mid_rgba_f32_avx512_bb52:
-  mov r11, qword ptr [rsp + 32]
-  vmovups zmmword ptr [rdi + r11*4], zmm1
-  mov rax, qword ptr [rsp + 32]
-  add rax, 16
-  mov qword ptr [rsp + 32], rax
+  vmovups zmmword ptr [rdi + r15*4], zmm1
+  add r15, 16
   jmp .L_mw_blur_v_mid_rgba_f32_avx512_bb47
 .L_mw_blur_v_mid_rgba_f32_avx512_bb58:
   vzeroupper
-  mov r10, qword ptr [rsp + 48]
-  cmp rbx, r10
+  mov r10, qword ptr [rsp + 56]
+  cmp r15, r10
   jae .L_mw_blur_v_mid_rgba_f32_avx512_bb60
-  mov qword ptr [rsp], rbx
-  mov rax, qword ptr [rsp + 48]
+  mov qword ptr [rsp], r15
+  mov rax, qword ptr [rsp + 56]
   mov qword ptr [rsp + 8], rax
   mov qword ptr [rsp + 16], r14
   mov qword ptr [rsp + 24], rbp
   call blur_v_tail
 .L_mw_blur_v_mid_rgba_f32_avx512_bb60:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1227,7 +1217,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb29:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1236,7 +1226,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb27:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1245,7 +1235,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb25:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1254,7 +1244,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb23:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1263,7 +1253,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb21:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1272,7 +1262,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb19:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1281,7 +1271,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb17:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1290,7 +1280,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb15:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1299,7 +1289,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb13:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1308,7 +1298,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb11:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1317,7 +1307,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb9:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1326,7 +1316,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb7:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1335,7 +1325,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb5:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1344,7 +1334,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb3:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1353,7 +1343,7 @@ mw_blur_v_mid_rgba_f32_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_avx512_bb1:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1372,55 +1362,55 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   push r14
   push r15
   push rbp
-  sub rsp, 56
-  mov r14, qword ptr [rsp + 112]
-  mov rbp, qword ptr [rsp + 144]
-  mov rax, qword ptr [rsp + 128]
-  mov r10, qword ptr [rsp + 136]
+  sub rsp, 72
+  mov r14, qword ptr [rsp + 128]
+  mov rbp, qword ptr [rsp + 160]
+  mov rax, qword ptr [rsp + 144]
+  mov r10, qword ptr [rsp + 152]
   cmp rax, r10
   jae .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb1
   cmp r9, 1
   jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb3
   cmp rbp, r9
   jae .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb5
-  mov rax, qword ptr [rsp + 120]
+  mov rax, qword ptr [rsp + 136]
   cmp rax, rbp
   jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb7
   test r14, r14
   je .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb9
   cmp r14, 1073741824
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb11
-  mov rax, qword ptr [rsp + 136]
+  mov rax, qword ptr [rsp + 152]
   cmp rax, 268435456
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb13
-  mov rax, qword ptr [rsp + 120]
+  mov rax, qword ptr [rsp + 136]
   cmp rax, 268435456
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb15
   cmp rbp, 268435456
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb17
-  mov rax, qword ptr [rsp + 128]
+  mov rax, qword ptr [rsp + 144]
   imul rbx, rax, 4
   mov r15, rbx
-  mov rax, qword ptr [rsp + 136]
+  mov rax, qword ptr [rsp + 152]
   imul rbx, rax, 4
   cmp rbx, r14
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb19
-  mov r12, qword ptr [rsp + 120]
+  mov r12, qword ptr [rsp + 136]
   imul r12, r14
-  mov r13, qword ptr [rsp + 120]
+  mov r13, qword ptr [rsp + 136]
   add r13, rbp
   imul r13, r14
   add r15, r12
   mov rax, r12
   add rax, rbx
-  mov qword ptr [rsp + 48], rax
-  mov r10, qword ptr [rsp + 48]
+  mov qword ptr [rsp + 56], rax
+  mov r10, qword ptr [rsp + 56]
   cmp r15, r10
   jae .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb21
-  mov rax, qword ptr [rsp + 48]
+  mov rax, qword ptr [rsp + 56]
   cmp rax, rsi
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb23
-  mov rax, qword ptr [rsp + 48]
+  mov rax, qword ptr [rsp + 56]
   cmp rax, rcx
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb25
   cmp r13, rcx
@@ -1430,23 +1420,26 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   cmp r12, rbx
   jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb29
   vbroadcastss zmm0, dword ptr [r8]
-  mov rbx, r15
-  mov rax, qword ptr [rsp + 48]
+  cmp rcx, 16
+  jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb58
+  mov rax, rcx
+  sub rax, 16
+  mov qword ptr [rsp + 32], rax
+  mov rax, qword ptr [rsp + 56]
   cmp rax, 128
-  jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb44
-  mov rax, qword ptr [rsp + 48]
+  jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb45
+  mov rax, qword ptr [rsp + 56]
   sub rax, 128
-  mov qword ptr [rsp + 40], rax
+  mov qword ptr [rsp + 48], rax
   cmp rcx, 128
-  jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb44
+  jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb45
   mov rax, rcx
   sub rax, 128
-  mov qword ptr [rsp + 32], rax
-  mov r15, rbx
-.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb33:
-  mov r10, qword ptr [rsp + 40]
+  mov qword ptr [rsp + 40], rax
+.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb34:
+  mov r10, qword ptr [rsp + 48]
   cmp r15, r10
-  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb35
+  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb45
   vmulps zmm1, zmm0, zmmword ptr [rdx + r15*4]
   vmulps zmm2, zmm0, zmmword ptr [rdx + r15*4 + 64]
   vmulps zmm3, zmm0, zmmword ptr [rdx + r15*4 + 128]
@@ -1458,17 +1451,17 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   mov r13d, 1
   mov rbx, r15
   mov r12, r15
-.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb36:
+.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb37:
   cmp r13, rbp
-  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb38
+  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb39
   sub rbx, r14
-  mov r10, qword ptr [rsp + 32]
+  mov r10, qword ptr [rsp + 40]
   cmp rbx, r10
-  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb38
+  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb39
   add r12, r14
-  mov r10, qword ptr [rsp + 32]
+  mov r10, qword ptr [rsp + 40]
   cmp r12, r10
-  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb38
+  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb39
   vbroadcastss zmm9, dword ptr [r8 + r13*4]
   vmovups zmm10, zmmword ptr [rdx + rbx*4]
   vmovups zmm11, zmmword ptr [rdx + rbx*4 + 64]
@@ -1495,8 +1488,8 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   vfmadd231ps zmm7, zmm12, zmm9
   vfmadd231ps zmm8, zmm13, zmm9
   add r13, 1
-  jmp .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb36
-.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb38:
+  jmp .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb37
+.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb39:
   vmovups zmmword ptr [rdi + r15*4], zmm1
   vmovups zmmword ptr [rdi + r15*4 + 64], zmm2
   vmovups zmmword ptr [rdi + r15*4 + 128], zmm3
@@ -1506,42 +1499,32 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   vmovups zmmword ptr [rdi + r15*4 + 384], zmm7
   vmovups zmmword ptr [rdi + r15*4 + 448], zmm8
   add r15, 128
-  jmp .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb33
-.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb35:
-  mov rbx, r15
-.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb44:
-  mov rax, qword ptr [rsp + 48]
+  jmp .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb34
+.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb45:
+  mov rax, qword ptr [rsp + 56]
   cmp rax, 16
   jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb58
-  mov rax, qword ptr [rsp + 48]
+  mov rax, qword ptr [rsp + 56]
   sub rax, 16
   mov qword ptr [rsp + 40], rax
-  cmp rcx, 16
-  jb .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb58
-  mov r15, rcx
-  sub r15, 16
-  mov qword ptr [rsp + 32], rbx
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb47:
-  mov rax, qword ptr [rsp + 32]
   mov r10, qword ptr [rsp + 40]
-  cmp rax, r10
-  jbe .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb48
-  mov rbx, qword ptr [rsp + 32]
-  jmp .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb58
-.L_mw_blur_v_mid_rgba_f32_fma_avx512_bb48:
-  mov r11, qword ptr [rsp + 32]
-  vmulps zmm1, zmm0, zmmword ptr [rdx + r11*4]
+  cmp r15, r10
+  ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb58
+  vmulps zmm1, zmm0, zmmword ptr [rdx + r15*4]
   mov ebx, 1
-  mov r12, qword ptr [rsp + 32]
-  mov r13, qword ptr [rsp + 32]
+  mov r12, r15
+  mov r13, r15
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb50:
   cmp rbx, rbp
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb52
   sub r12, r14
-  cmp r12, r15
+  mov r10, qword ptr [rsp + 32]
+  cmp r12, r10
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb52
   add r13, r14
-  cmp r13, r15
+  mov r10, qword ptr [rsp + 32]
+  cmp r13, r10
   ja .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb52
   vbroadcastss zmm9, dword ptr [r8 + rbx*4]
   vmovups zmm10, zmmword ptr [rdx + r12*4]
@@ -1550,25 +1533,22 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   add rbx, 1
   jmp .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb50
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb52:
-  mov r11, qword ptr [rsp + 32]
-  vmovups zmmword ptr [rdi + r11*4], zmm1
-  mov rax, qword ptr [rsp + 32]
-  add rax, 16
-  mov qword ptr [rsp + 32], rax
+  vmovups zmmword ptr [rdi + r15*4], zmm1
+  add r15, 16
   jmp .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb47
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb58:
   vzeroupper
-  mov r10, qword ptr [rsp + 48]
-  cmp rbx, r10
+  mov r10, qword ptr [rsp + 56]
+  cmp r15, r10
   jae .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb60
-  mov qword ptr [rsp], rbx
-  mov rax, qword ptr [rsp + 48]
+  mov qword ptr [rsp], r15
+  mov rax, qword ptr [rsp + 56]
   mov qword ptr [rsp + 8], rax
   mov qword ptr [rsp + 16], r14
   mov qword ptr [rsp + 24], rbp
   call blur_v_tail_fma
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb60:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1577,7 +1557,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb29:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1586,7 +1566,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb27:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1595,7 +1575,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb25:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1604,7 +1584,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb23:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1613,7 +1593,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb21:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1622,7 +1602,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb19:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1631,7 +1611,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb17:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1640,7 +1620,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb15:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1649,7 +1629,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb13:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1658,7 +1638,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb11:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1667,7 +1647,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb9:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1676,7 +1656,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb7:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1685,7 +1665,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb5:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1694,7 +1674,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb3:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14
@@ -1703,7 +1683,7 @@ mw_blur_v_mid_rgba_f32_fma_avx512:
   pop rbx
   ret
 .L_mw_blur_v_mid_rgba_f32_fma_avx512_bb1:
-  add rsp, 56
+  add rsp, 72
   pop rbp
   pop r15
   pop r14

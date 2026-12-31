@@ -4071,7 +4071,7 @@ static const char MW_PTX_CINEMA_GRADE_BGRA[] =
     "    mov.f32 %v73_3, %v72_3;\n"
     "    mul.wide.u32 %_a1, %r38, 4;\n"
     "    add.u64 %_a0, %p5, %_a1;\n"
-    "    ld.global.cs.v4.u32 {%v74_0, %v74_1, %v74_2, %v74_3}, [%_a0];\n"
+    "    ld.global.v4.u32 {%v74_0, %v74_1, %v74_2, %v74_3}, [%_a0];\n"
     "    mov.u32 %v75_0, %v74_0;\n"
     "    mov.u32 %v75_1, %v74_1;\n"
     "    mov.u32 %v75_2, %v74_2;\n"

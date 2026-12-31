@@ -252,7 +252,7 @@ mw_audio_rms_sum_sq_f32_avx512:
   je .L_mw_audio_rms_sum_sq_f32_avx512_bb1
   xor r9d, r9d
   xor eax, eax
-  vmovd xmm8, eax
+  movq xmm8, rax
   vpxord zmm0, zmm0, zmm0
   vpxord zmm2, zmm2, zmm2
   vpxord zmm3, zmm3, zmm3
@@ -313,14 +313,14 @@ mw_audio_rms_sum_sq_f32_avx512:
   vpshufd xmm1, xmm0, 85
   vaddss xmm0, xmm0, xmm1
   vmovd eax, xmm0
-  vmovd xmm8, eax
+  movq xmm8, rax
   vzeroupper
-  vmovaps xmm0, xmm8
+  vmovsd xmm0, xmm0, xmm8
   ret
 .L_mw_audio_rms_sum_sq_f32_avx512_bb1:
   xor eax, eax
-  vmovd xmm8, eax
-  vmovaps xmm0, xmm8
+  movq xmm8, rax
+  vmovsd xmm0, xmm0, xmm8
   ret
 .size mw_audio_rms_sum_sq_f32_avx512, .-mw_audio_rms_sum_sq_f32_avx512
 

@@ -10,21 +10,17 @@ mw_add_bytes_arm64:
   mov x11, x1
   mov x12, x3
   cmp x11, x12
-  b.hi .L_mw_add_bytes_arm64_bb1
-  b .L_mw_add_bytes_arm64_bb2
+  b.ls .L_mw_add_bytes_arm64_bb1
+  b .L_mw_add_bytes_arm64_bb6
 .L_mw_add_bytes_arm64_bb1:
-  ldp x21, xzr, [sp], #16
-  ldp x19, x20, [sp], #16
-  ret
-.L_mw_add_bytes_arm64_bb2:
   mov x13, #0
   mov x14, x1
   mov x15, x13
-.L_mw_add_bytes_arm64_bb3:
+.L_mw_add_bytes_arm64_bb2:
   cmp x15, x14
-  b.lo .L_mw_add_bytes_arm64_bb4
-  b .L_mw_add_bytes_arm64_bb6
-.L_mw_add_bytes_arm64_bb4:
+  b.lo .L_mw_add_bytes_arm64_bb3
+  b .L_mw_add_bytes_arm64_bb5
+.L_mw_add_bytes_arm64_bb3:
   add x16, x0, x15
   ldrb w9, [x16]
   mov x6, x9
@@ -36,11 +32,12 @@ mw_add_bytes_arm64:
   add x16, x0, x15
   strb w19, [x16]
   mov x7, x15
-.L_mw_add_bytes_arm64_bb5:
+.L_mw_add_bytes_arm64_bb4:
   mov x20, #1
   add x21, x7, x20
   mov x15, x21
-  b .L_mw_add_bytes_arm64_bb3
+  b .L_mw_add_bytes_arm64_bb2
+.L_mw_add_bytes_arm64_bb5:
 .L_mw_add_bytes_arm64_bb6:
   ldp x21, xzr, [sp], #16
   ldp x19, x20, [sp], #16

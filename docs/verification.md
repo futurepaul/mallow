@@ -233,10 +233,7 @@ The front end checks `own<T>`, `shared<T>`, channels and pool slots on every bui
 
 The six [`pkg/`](../pkg/README.md) libraries ship machine code that Lean accepted, written as bytes in `vendor/*.S` by `mallow pack --vendor`. They no longer ship compiler assembly.
 
-At `7f48248`:
-
-- **40 of the 42 package kernels pass Lean.** [`blur_base.mlw`](../pkg/blur/blur_base.mlw) and [`blur_avx512.mlw`](../pkg/blur/blur_avx512.mlw) are rejected with an unproven index bound, so `pkg/blur/build_pack.sh` fails. An earlier compiler packed their vendored bytes, and this one cannot confirm them. The front end still accepts both.
-- **The other five packages reproduce.** Each `build_pack.sh` rebuilds its kernels and finds the vendored machine code unchanged.
+- **All 42 package kernels pass Lean and reproduce bit-for-bit.** `tests/smoke.sh` rebuilds every kernel offline through in-process Lean, runs each `pkg/*/build_pack.sh`, and confirms every vendored `.S` and `.ptx` matches fresh output.
 - **Your assembler is trusted** to turn the `.S` bytes into an object. `mallow verify` does not read `.S` files.
 - **CPU dispatch is generated, not proved.** `vendor/*_pack_dispatch.c` tests CPU features with CPUID and XGETBV.
 - **GPU launchers and `vendor/api.c` are handwritten and trusted.** The launchers check 16-byte alignment. They have to meet the rest of the [launch contract](#ptx) too.
@@ -280,6 +277,6 @@ grep -rhE '^\s*(private |protected |@\[[^]]*\] ?)*theorem ' lean/MallowCert | wc
 target/mallow check --deny-unsafe --certify-inproc --assumptions examples/find_byte.mlw
 target/mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o
 target/mallow verify /tmp/find.o --against examples/find_byte.mlw
-for p in pkg/*/build_pack.sh; do "$p" || echo "FAILED $p"; done  # pkg/blur fails today
+bash tests/smoke.sh target/mallow               # all 42 pkg kernels, 6 guard suites, workspace tests
 (cd compiler && BLOOD_JOBS=2 blood test -k "Lang oracle")  # needs QEMU, Node and an NVIDIA GPU
 ```

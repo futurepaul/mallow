@@ -1618,6 +1618,32 @@ priv fn cmov_candidates(mut st: CertAbs, fresh: u32, arm: CertAbs, v: u32, other
     }
 }
 
+priv fn max_cert_diff_slack(diffs: Vec<CertDiff>, lhs: u32, rhs: u32, max_hops: u64) -> Option<u64> {
+    if lhs == rhs {
+        return .Some(0)
+    }
+    let dist: Map<u32, u64> = Map.new()
+    dist.insert(lhs, 0)
+    for _ in 0..max_hops {
+        let changed = false
+        for d in diffs {
+            if dist.get_cloned(d.lhs) is .Some(s) && s <= mallow.verify.U64_MAX_U64 - d.offset {
+                let cand = s + d.offset
+                let better = match dist.get_cloned(d.rhs) {
+                    .None => true
+                    .Some(cur) => cand > cur
+                }
+                if better {
+                    dist.insert(d.rhs, cand)
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    dist.get_cloned(rhs)
+}
+
 priv fn prove_cert_diff(diffs: Vec<CertDiff>, lhs: u32, rhs: u32, needed: u64) -> bool {
     if lhs == rhs {
         return needed == 0
@@ -1894,6 +1920,34 @@ priv fn join_cert_abs(
         if best is .Some(fact) { diffs.push(fact) }
     }
 
+    // Dead-value pruning on one incoming edge (e.g. an inner loop header) can
+    // collapse a multi-hop chain `a + k <= dead1 <= dead2 <= b` into a single
+    // direct edge `a + k <= b`, while the other incoming edge still holds the
+    // unpruned chain. Rescue edges present directly on one side and implied
+    // transitively (within Lean's 8-hop pruning cap) on the other.
+    for db in post.diffs {
+        if db.lhs == db.rhs || diffs.any({ d => d.lhs == db.lhs && d.rhs == db.rhs && d.offset >= db.offset }) {
+            continue
+        }
+        if max_cert_diff_slack(prev.diffs, db.lhs, db.rhs, 8) is .Some(off_a) {
+            let off = if widen && db.offset < off_a { 0u64 } else if off_a <= db.offset { off_a } else { db.offset }
+            if !diffs.any({ d => d.lhs == db.lhs && d.rhs == db.rhs && d.offset >= off }) {
+                diffs.push(CertDiff { lhs: db.lhs, rhs: db.rhs, offset: off })
+            }
+        }
+    }
+    for da in prev.diffs {
+        if da.lhs == da.rhs || diffs.any({ d => d.lhs == da.lhs && d.rhs == da.rhs && d.offset >= da.offset }) {
+            continue
+        }
+        if max_cert_diff_slack(post.diffs, da.lhs, da.rhs, 8) is .Some(off_b) {
+            let off = if widen && off_b < da.offset { 0u64 } else if da.offset <= off_b { da.offset } else { off_b }
+            if !diffs.any({ d => d.lhs == da.lhs && d.rhs == da.rhs && d.offset >= off }) {
+                diffs.push(CertDiff { lhs: da.lhs, rhs: da.rhs, offset: off })
+            }
+        }
+    }
+
     // An incoming value can split into multiple phi values. The first
     // matching edge alone can lose a second live alias. Project each
     // register against the lengths, including equality on the initial
@@ -2074,7 +2128,13 @@ priv fn cert_subsumed_identity(src: CertAbs, tgt: CertAbs, min_next_val: u32) ->
     for td in tgt.diffs {
         let ml = ren_map.get_cloned(td.lhs) ?? td.lhs
         let mr = ren_map.get_cloned(td.rhs) ?? td.rhs
-        if !prove_cert_diff(src.diffs, ml, mr, td.offset) { return false }
+        if !prove_cert_diff(src.diffs, ml, mr, td.offset) {
+            let ok = match max_cert_diff_slack(src.diffs, ml, mr, 8) {
+                .Some(s) => s >= td.offset
+                .None => false
+            }
+            if !ok { return false }
+        }
     }
     for ts in tgt.sums {
         let ma = ren_map.get_cloned(ts.a) ?? ts.a

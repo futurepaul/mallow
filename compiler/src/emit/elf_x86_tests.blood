@@ -2735,3 +2735,54 @@ test "allow-unsafe links safe and unsafe modules into one native object" {
         assert mallow.verify.artifact_inputs(alone.modules, 0, false) is .Err(e) && e.contains("unsafe code cannot be certified")
     }
 }
+
+test "nested-loop join rescues 3-hop diff chains pruned by inner loop header" {
+    // Reproduces pkg/blur's blur_base/blur_avx512 pattern: `f_hi` and
+    // `src_hi_lim` are live at outer-loop entry, clobbered before the inner
+    // loop header (where dead-value pruning collapses `lim4+4 <= f_hi <=
+    // src_hi_lim <= src.len` into a direct edge), and then joined back at
+    // the outer loop header.
+    let src = """
+        target x86_64;
+        export proc nested_pruned_bound(
+            dst: mut slice<f32>, src: slice<f32>, weights: slice<f32>,
+            mid_lo: u64, mid_hi: u64, radius: u64
+        ) {
+            if mid_lo >= mid_hi || weights.len < 1 || radius >= weights.len || mid_lo < radius { return; }
+            if mid_hi > 0x10000000 || radius > 0x10000000 { return; }
+            lease f_lo: u64 = mid_lo * 4;
+            lease f_hi: u64 = mid_hi * 4;
+            lease r4: u64 = radius * 4;
+            if f_lo < r4 || f_hi > dst.len || src.len < r4 { return; }
+            lease src_hi_lim: u64 = src.len - r4;
+            if f_hi > src_hi_lim { return; }
+            lease w0: f32 = weights[0];
+            lease i: u64 = f_lo;
+            if f_hi >= 4 && src.len >= 4 {
+                lease lim4: u64 = f_hi - 4;
+                lease src_lim4: u64 = src.len - 4;
+                while i <= lim4 {
+                    lease c0: f32 = src[i] * w0;
+                    lease j: u64 = 1;
+                    lease lo_idx: u64 = i;
+                    lease hi_idx: u64 = i;
+                    while j <= radius {
+                        lo_idx -= 4;
+                        if lo_idx > src_lim4 { break; }
+                        hi_idx += 4;
+                        if hi_idx > src_lim4 { break; }
+                        lease wj: f32 = weights[j];
+                        c0 = c0 + (src[lo_idx] + src[hi_idx]) * wj;
+                        j += 1;
+                    }
+                    dst[i] = c0;
+                    i += 4;
+                }
+            }
+            return;
+        }
+        """
+    provide { mallow.verify.MwCert } {
+        let _ = verified_probe(src)?
+    }
+}

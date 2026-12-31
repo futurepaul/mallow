@@ -106,7 +106,7 @@ The source has 846 `theorem` declarations. Eight audits cover 11,124 theorems on
 - **A bad call traps.** A violated `requires` on a safe export hits `ud2` on x86-64, `brk #1` on ARM64 and `unreachable` on Wasm32. C, Rust and Blood bindings also have checked wrappers.
 - **`--emit gas` trusts your assembler.** Lean checks the code first, on x86-64 and ARM64. `--emit asm` prints a listing that is explicitly uncertified.
 - **`--allow-unsafe` certifies only the safe part.** By default, objects refuse `unsafe` code. With this flag, Lean must still accept every safe procedure, and the build lists the ones it did not check. `mallow verify` refuses the result.
-- **Packages ship machine code, not compiler assembly.** [`mallow pack --vendor`](pkg/README.md) writes out the bytes Lean accepted. Two of the 42 package kernels, `blur_base` and `blur_avx512`, [no longer pass today's checker](docs/verification.md#shipped-packages).
+- **Packages ship machine code, not compiler assembly.** [`mallow pack --vendor`](pkg/README.md) writes out the bytes Lean accepted, and `tests/smoke.sh` verifies all 42 kernels match fresh compiler output.
 - **You still have a contract.** Pass valid memory and true lengths in elements, keep writable regions separate from every other region, and use a CPU with the declared features.
 - **Some code is always trusted.** That includes the front end, policy extraction, `unsafe` blocks and `extern proc`s. `mallow check --assumptions` lists the ones in your code.
 

@@ -350,25 +350,36 @@ test "a message without a descriptor, or a closed socket, is not code" {
 
 // Run the filter the way the kernel does, over one `struct seccomp_data`.
 priv fn judge(filter: [u8], arch: u32, nr: u32, prot: u32, flags: u32) -> u32 {
+    judge_args(filter, arch, nr, [0, 0, prot.to_u64(), flags.to_u64(), 0, 0])
+}
+
+priv fn judge_args(filter: [u8], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
     let pc: u64 = 0
     let acc: u32 = 0
     while true {
         let at = 8 * pc
         let value = std.bytes.load_u32_le(filter, at + 4)
         pc += 1
-        let taken = match std.bytes.load_u16_le(filter, at) {
+        let opcode = std.bytes.load_u16_le(filter, at)
+        let taken = match opcode {
             LOAD_WORD => {
                 acc = match value {
                     DATA_NR => nr
                     DATA_ARCH => arch
-                    DATA_ARG2 => prot
-                    _ => flags
+                    _ => {
+                        assert value >= 16 && value < 64 && value % 4 == 0
+                        let v = args[(value.to_u64() - 16) / 8]
+                        if value % 8 == 0 { v.to_u32() } else { (v >> 32).to_u32() }
+                    }
                 }
                 continue
             }
             JUMP_EQ => acc == value
             JUMP_SET => acc & value != 0
-            _ => return value
+            _ => {
+                assert opcode == RETURN
+                return value
+            }
         }
         pc += filter[at + (if taken { 2 } else { 3 })].to_u64()
     }
@@ -416,6 +427,7 @@ test "the zero-exec filter refuses every executable mapping and every other rout
         for nr in CODE_SYSCALLS { assert judge(filter, x86, nr, 0, 0) == RET_EPERM }
     }
     let filter = build_zero_exec_filter(TAB_SYSCALLS)
+    assert filter.len() == 68 * 8
     for nr in 0u32..1024 {
         assert judge(filter, 0x40000003, nr, 0, 0) == RET_EPERM // i386
         assert judge(filter, x86, nr | 0x40000000, 0, 0) == RET_EPERM // x32
@@ -819,5 +831,101 @@ test "a tab takes each published slot once, and a notice must be exactly that" {
         assert (try ReadySlot.recv(tab)) == .Err(.BadMessage)
         offer_slot(.None, 0, 0, broker)? // no call shape
         assert (try ReadySlot.recv(tab)) == .Err(.BadMessage)
+    }
+}
+
+test "the page table checks the full new limit pointer and the low word of the pid" {
+    let x86 = AUDIT_ARCH_X86_64
+    let policy = browser_page_policy()
+    assert policy.rules.len() == 55
+    let filter = compiled_filter(compile_seccomp_policy(policy, 123))
+    assert filter.len() == 198 * 8
+    assert judge(filter, x86, 435, 0, 0) == 0x00050026 // clone3 reports ENOSYS
+    assert judge(filter, x86, 257, 0, 0) == RET_EPERM
+    assert judge(filter, x86, 39, 0, 0) == RET_ALLOW
+    assert judge_args(filter, x86, 302, [0; 6]) == RET_ALLOW
+    assert judge_args(filter, x86, 302, [1, 0, 0, 0, 0, 0]) == RET_EPERM
+    assert judge_args(filter, x86, 302, [0, 0, 1, 0, 0, 0]) == RET_EPERM
+    assert judge_args(filter, x86, 302, [0, 0, 1u64 << 32, 0, 0, 0]) == RET_EPERM
+    assert judge_args(filter, x86, 234, [(1u64 << 32) | 123, 0, 0, 0, 0, 0]) == RET_ALLOW
+    assert judge_args(filter, x86, 234, [124, 0, 0, 0, 0, 0]) == RET_EPERM
+    // fcntl has four rules for the same number. A mismatch reloads nr.
+    for cmd in 0u64..6 {
+        let want = if cmd >= 1 && cmd <= 4 { RET_ALLOW } else { RET_EPERM }
+        assert judge_args(filter, x86, 72, [0, cmd, 0, 0, 0, 0]) == want
+    }
+    assert judge(filter, 0x40000003, 39, 0, 0) == 0x80000000
+    assert judge(filter, x86, 39 | X32_BIT, 0, 0) == 0x80000000
+}
+
+test "seccomp rejects bad argument indices and unrepresentable skips or lengths" {
+    let p = browser_page_policy()
+    p.rules.clear()
+    p.rules.push(SeccompRule { nr: 9, preds: [.EqSelfPid32(6)], action: RET_ALLOW })
+    assert compile_seccomp_policy(p, 1).is_none()
+    p.rules[0].preds = Vec.filled(127, SeccompArgPred.EqSelfPid32(0))
+    let filter = compiled_filter(compile_seccomp_policy(p, 1))
+    assert judge_args(filter, AUDIT_ARCH_X86_64, 9, [1, 0, 0, 0, 0, 0]) == RET_ALLOW
+    assert judge_args(filter, AUDIT_ARCH_X86_64, 10, [1, 0, 0, 0, 0, 0]) == RET_EPERM
+    p.rules[0].preds.push(.EqSelfPid32(0))
+    assert compile_seccomp_policy(p, 1).is_none()
+    p.rules.clear()
+    for _ in 0..1363 { p.rules.push(SeccompRule { nr: 1, preds: [], action: RET_ALLOW }) }
+    assert compiled_filter(compile_seccomp_policy(p, 1)).len() == 4096 * 8
+    p.rules.push(SeccompRule { nr: 2, preds: [], action: RET_ALLOW })
+    assert compile_seccomp_policy(p, 1).is_none()
+}
+
+// Two test-only Linux x86-64 probes missing from the production edge. Each
+// is mov eax, nr; syscall; ret. clone3(NULL, 0) cannot create a process.
+const PAGE_PROBES: [u8; 16] = [
+    0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3,
+    0xb8, 0xb3, 1, 0, 0, 0x0f, 0x05, 0xc3,
+]
+
+// The parent compiles for the child's actual pid and sends one packet. Keep
+// the child allocation-free even before the filter is installed.
+@budget(max_heap_allocs: 0)
+priv fn probe_page(sock: i64, probes: u64) -> u64 needs { Linux } fails { JitError } {
+    let pid = Linux.call_u64_u64(probes, 0, 0)
+    let block: [u8; 1680] = [0; 1680] // msghdr + iovec + control space + 198 steps
+    put_le(mut block, IOV_COUNT, 8, 1)
+    put_le(mut block, IOV_LEN, 8, 198 * 8)
+    let got = Linux.recvmsg(sock, mut block, 0)
+    if got != 198 * 8 || std.bytes.load_u32_le(block, FLAGS) & MSG_TRUNC != 0 { return 71 }
+    let _ = Linux.close(sock)
+    enter_sandbox(block[PAYLOAD..block.len()])?
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS
+    let rx = PROT_READ | PROT_EXEC
+    let page = Linux.mmap(4096, PROT_READ | PROT_WRITE, flags, -1)
+    if page <= 0 { return 72 }
+    if Linux.mmap(4096, rx, flags, -1) != 0 - EPERM { return 73 }
+    if Linux.mprotect(page.to_u64(), 4096, rx) != 0 - EPERM { return 74 }
+    if Linux.openat(c"/dev/null") != 0 - EPERM { return 75 }
+    if Linux.call_u64_u64(probes + 8, 0, 0).to_i64() != -38 { return 76 } // ENOSYS
+    if pid == 0 || pid > 0x7fffffff || Linux.call_u64_u64(probes, 0, 0) != pid { return 77 }
+    0
+}
+
+@timeout(ms: 60000)
+test "Linux enforces the compiled browser page policy in a forked child" {
+    provide { Linux } {
+        let fd = check_sys("memfd_create", Linux.memfd_create(c"page_probes", MFD_CLOEXEC | MFD_ALLOW_SEALING))?.to_i64()
+        defer Linux.close(fd)
+        write_and_seal(fd, PAGE_PROBES)?
+        let probes = check_sys("mmap", Linux.mmap(4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd))?
+        defer Linux.munmap(probes, 4096)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let _ = Linux.close(broker)
+            let status = probe_page(tab, probes) ?? 70
+            let _ = Linux.exit(status)
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        let filter = compiled_filter(compile_seccomp_policy(browser_page_policy(), pid.to_u32()))
+        assert Linux.write(broker, filter) == filter.len().to_i64()
+        assert wait_child(pid)? == 0
     }
 }

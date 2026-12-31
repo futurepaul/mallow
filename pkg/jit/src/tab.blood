@@ -59,6 +59,13 @@ pub fn MappedCode.call_u64_u64(code: MappedCode, a: u64, b: u64) -> u64 needs { 
     Linux.call_u64_u64(code.entry, a, b)
 }
 
+/// Run a `CallShape.ThreeSlices` guest. Traps unless the arguments are exactly
+/// what the shape says, with the same element sizes and the same slices writable,
+/// and nothing overlaps a writable one.
+pub fn MappedCode.call_three_slices(code: MappedCode, a: SliceArg, b: SliceArg, c: SliceArg) -> u64 needs { Linux } {
+    call_three(code.entry, code.shape, a, b, c)
+}
+
 /// Run a `CallShape.SliceU8` guest.
 pub fn MappedCode.call_slice_u8(code: MappedCode, bytes: [u8]) -> u64 needs { Linux } requires code.shape == .SliceU8 {
     Linux.call_slice_u8_u64(code.entry, bytes)
@@ -109,15 +116,27 @@ pub fn ReadySlot.recv(sock: i64) -> ReadySlot needs { Linux } fails { JitError }
 /// a tab that can no longer map anything executable.
 ///
 /// The tab has no descriptor left to check the seals with. It relies on the
-/// broker to send a `ReadySlot` only after `SlotPool.publish` returned it.
+/// broker to send a `ReadySlot` only after `SlotPool` returned it.
 pub fn CodeSlots.take(mut slots: CodeSlots, ready: ReadySlot) -> MappedCode fails { JitError } {
-    let ReadySlot { slot, entry_offset, shape } = ready
+    let entry = slots.entry_of(ready)?
+    let base = slots.bases[ready.slot]
+    slots.bases[ready.slot] = 0
+    MappedCode { base, size: slots.slot_bytes, entry, shape: ready.shape }
+}
+
+priv fn CodeSlots.entry_of(slots: CodeSlots, ready: ReadySlot) -> u64 fails { JitError } {
+    let ReadySlot { slot, entry_offset, .. } = ready
     if slot >= slots.count { fail .NoSuchSlot { slot } }
     if entry_offset >= slots.slot_bytes { fail .BadMessage }
-    let base = slots.bases[slot]
-    if base == 0 { fail .SlotUsed { slot } }
-    slots.bases[slot] = 0
-    MappedCode { base, size: slots.slot_bytes, entry: base + entry_offset, shape }
+    if slots.bases[slot] == 0 { fail .SlotUsed { slot } }
+    slots.bases[slot] + entry_offset
+}
+
+/// Run a `CallShape.ThreeSlices` guest that stays in its slot, for a tab with many
+/// guests that wants to keep a `ReadySlot` for each instead of a `MappedCode`.
+pub fn CodeSlots.call_three_slices(slots: CodeSlots, ready: ReadySlot, a: SliceArg, b: SliceArg, c: SliceArg) -> u64
+    needs { Linux } fails { JitError } {
+    call_three(slots.entry_of(ready)?, ready.shape, a, b, c)
 }
 
 /// Unmap the slots that `take` has not handed out.

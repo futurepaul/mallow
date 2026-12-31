@@ -6,9 +6,9 @@ pub const MAX_SLOTS: u64 = 256
 const PAGE_BYTES: u64 = 4096
 const INT3: u8 = 0xcc
 
-/// The broker's side of a tab's code slots. Each slot is an empty memfd that the
-/// tab maps before it is locked down, and that takes one piece of code later.
-/// Only this process may hold the writable descriptors kept here.
+/// The broker's side of a tab's code slots. Each slot is a memfd full of INT3
+/// that the tab maps before it is locked down, and that takes one piece of code
+/// later. Only this process may hold the writable descriptors kept here.
 pub linear struct SlotPool {
     priv slot_bytes: u64
     priv count: u64
@@ -26,15 +26,20 @@ pub struct ReadySlot {
 
 /// Make `count` empty slots. `slot_bytes` is a multiple of 4096, and code longer
 /// than that does not fit.
+///
+/// Every byte of an empty slot is INT3. The tab can run a slot from the moment it
+/// maps it, so a jump there before the broker publishes code must trap.
 pub fn SlotPool.create(count: u64, slot_bytes: u64) -> SlotPool needs { Linux } fails { JitError }
     requires count > 0 && count <= MAX_SLOTS && slot_bytes > 0 && slot_bytes % PAGE_BYTES == 0 {
     let pool = SlotPool { slot_bytes, count: 0, fds: [-1; 256], used: [false; 256] }
     errdefer SlotPool.close(move pool)
+    let traps: Vec<u8> = Vec.filled(slot_bytes, INT3)
     while pool.count < count {
         let fd = check_sys("memfd_create", Linux.memfd_create(c"mallow_slot", MFD_CLOEXEC | MFD_ALLOW_SEALING))?.to_i64()
         pool.fds[pool.count] = fd
         pool.count += 1
         let _ = check_sys("ftruncate", Linux.ftruncate(fd, slot_bytes))?
+        write_all(fd, traps)?
     }
     pool
 }
@@ -73,21 +78,57 @@ pub fn SlotPool.free_slot(pool: SlotPool) -> Option<u64> {
     .None
 }
 
-/// Write verified code into an empty slot and lock the slot for good. The tab
-/// sees the code through the mapping it already has. INT3 fills the rest, so
-/// every byte of the slot is either verified or a trap.
-///
-/// A slot takes code once. If a system call fails halfway the slot stays used,
-/// and nobody must be told about it.
-pub fn SlotPool.publish(mut pool: SlotPool, slot: u64, code: VerifiedText) -> ReadySlot needs { Linux } fails { JitError } {
+priv fn check_empty(pool: SlotPool, slot: u64) fails { JitError } {
     if slot >= pool.count { fail .NoSuchSlot { slot } }
     if pool.used[slot] { fail .SlotUsed { slot } }
-    let size = code.text.len()
+}
+
+// Write code that Lean accepted into an empty slot and lock the slot for good.
+// INT3 fills the rest, so every byte of the slot is either verified or a trap.
+priv fn fill_and_seal(mut pool: SlotPool, slot: u64, text: [u8]) needs { Linux } fails { JitError } {
+    let size = text.len()
     if size > pool.slot_bytes { fail .TooLarge { size, slot_bytes: pool.slot_bytes } }
-    let bytes = code.text.clone()
+    let bytes = text.to_vec()
     bytes.resize_u8(pool.slot_bytes, INT3)
     pool.used[slot] = true
     write_and_seal(pool.fds[slot], bytes)?
+}
+
+/// Have Lean check an object, then write its code into an empty slot and lock the
+/// slot for good, in one step. The tab sees the code through the mapping it
+/// already has. Prefer this to `verify_elf_bytes` and `publish`: no other code
+/// runs between Lean's verdict and the seal.
+///
+/// `elf` and `cert` are untrusted. The policy is not an input. It is built here
+/// from `shape` and `symbol`, as in `verify_elf_bytes`. `elf` is copied before
+/// Lean sees it and the slot is filled from that copy, so the bytes in the slot
+/// are the bytes Lean checked even if somebody else can write to `elf`.
+///
+/// A slot takes code once. If the object is refused, the slot keeps its traps and
+/// can still take code. If a system call fails halfway, the slot stays used and
+/// nobody is told about it.
+pub fn SlotPool.verify_and_publish(mut pool: SlotPool, slot: u64, elf: [u8], cert: [u8], shape: CallShape, symbol: str) -> ReadySlot
+    needs { LeanCert, Linux } fails { JitError } {
+    check_empty(pool, slot)?
+    let object = elf.to_vec()
+    let code = check_object(object, cert, shape, symbol)?
+    fill_and_seal(mut pool, slot, object[code.start..code.start + code.size])?
+    ReadySlot { slot, entry_offset: code.entry_offset, shape }
+}
+
+/// `verify_and_publish` for a guest, whose own policy must be the same contract.
+pub fn SlotPool.verify_guest_and_publish(mut pool: SlotPool, slot: u64, guest: Guest, entry: str, shape: CallShape) -> ReadySlot
+    needs { LeanCert, Linux } fails { JitError } {
+    check_empty(pool, slot)?
+    if guest.policy != contract_policy(entry, shape, guest.cert) { fail .WrongContract { entry: entry.clone() } }
+    pool.verify_and_publish(slot, guest.elf, guest.cert, shape, entry)?
+}
+
+/// The second half of `verify_and_publish`, for code that `verify_elf_bytes` or
+/// `verify_guest` accepted earlier.
+pub fn SlotPool.publish(mut pool: SlotPool, slot: u64, code: VerifiedText) -> ReadySlot needs { Linux } fails { JitError } {
+    check_empty(pool, slot)?
+    fill_and_seal(mut pool, slot, code.text)?
     ReadySlot { slot, entry_offset: code.entry_offset, shape: code.shape }
 }
 

@@ -1,0 +1,86 @@
+namespace mallow_jit
+
+// Nothing in this file allocates, so it is safe after `fork` in a process that
+// had other threads.
+
+/// One slice for a `CallShape.ThreeSlices` guest: where it starts, how many
+/// elements it has and whether the guest may write it.
+///
+/// A `read_*` or `write_*` argument borrows the buffer, so Blood refuses to free
+/// it, or to use it otherwise, while the argument lives.
+@derive(Copy)
+pub struct SliceArg {
+    priv addr: u64
+    priv len: u64
+    priv param: SliceParam
+    priv lent: Lent
+}
+
+// Never read. It carries the borrow.
+@derive(Copy)
+priv enum Lent { U8([u8]), U16([u16]), U32([u32]), U64([u64]), Raw }
+
+pub fn SliceArg.read_u8(of: [u8]) -> SliceArg needs { Linux } {
+    SliceArg { addr: Linux.address_u8(of), len: of.len(), param: SliceParam { elem_bytes: 1, writable: false }, lent: .U8(of) }
+}
+
+pub fn SliceArg.read_u16(of: [u16]) -> SliceArg needs { Linux } {
+    SliceArg { addr: Linux.address_u16(of), len: of.len(), param: SliceParam { elem_bytes: 2, writable: false }, lent: .U16(of) }
+}
+
+pub fn SliceArg.read_u32(of: [u32]) -> SliceArg needs { Linux } {
+    SliceArg { addr: Linux.address_u32(of), len: of.len(), param: SliceParam { elem_bytes: 4, writable: false }, lent: .U32(of) }
+}
+
+pub fn SliceArg.read_u64(of: [u64]) -> SliceArg needs { Linux } {
+    SliceArg { addr: Linux.address_u64(of), len: of.len(), param: SliceParam { elem_bytes: 8, writable: false }, lent: .U64(of) }
+}
+
+pub fn SliceArg.write_u8(mut of: [u8]) -> SliceArg needs { Linux } {
+    let addr = Linux.address_mut_u8(mut of)
+    SliceArg { addr, len: of.len(), param: SliceParam { elem_bytes: 1, writable: true }, lent: .U8(of) }
+}
+
+pub fn SliceArg.write_u16(mut of: [u16]) -> SliceArg needs { Linux } {
+    let addr = Linux.address_mut_u16(mut of)
+    SliceArg { addr, len: of.len(), param: SliceParam { elem_bytes: 2, writable: true }, lent: .U16(of) }
+}
+
+pub fn SliceArg.write_u32(mut of: [u32]) -> SliceArg needs { Linux } {
+    let addr = Linux.address_mut_u32(mut of)
+    SliceArg { addr, len: of.len(), param: SliceParam { elem_bytes: 4, writable: true }, lent: .U32(of) }
+}
+
+pub fn SliceArg.write_u64(mut of: [u64]) -> SliceArg needs { Linux } {
+    let addr = Linux.address_mut_u64(mut of)
+    SliceArg { addr, len: of.len(), param: SliceParam { elem_bytes: 8, writable: true }, lent: .U64(of) }
+}
+
+/// `len` elements at an address the caller vouches for, such as a part of a larger
+/// arena. The memory must stay mapped until the last call with this argument, and
+/// be writable if `param` says so. Nothing here can check either.
+pub fn SliceArg.from_raw(addr: u64, len: u64, param: SliceParam) -> SliceArg requires param.is_valid() {
+    SliceArg { addr, len, param, lent: .Raw }
+}
+
+// Lean's proof assumes that a writable slice has an address of its own, even if
+// it is empty. The guest never uses an empty slice's address, so each gets one
+// from the first page, where Linux maps nothing.
+priv fn base_of(arg: SliceArg, index: u64) -> u64 { if arg.len == 0 { 64 * (index + 1) } else { arg.addr } }
+
+priv fn end_of(arg: SliceArg) -> u64 { arg.addr + arg.len * arg.param.elem_bytes.to_u64() }
+
+// Lean's proof also assumes that nothing overlaps a writable slice.
+priv fn separate(a: SliceArg, b: SliceArg) -> bool {
+    (!a.param.writable && !b.param.writable) || a.len == 0 || b.len == 0 || end_of(a) <= b.addr || end_of(b) <= a.addr
+}
+
+// Whether a guest of this shape may be called with these arguments.
+priv fn fits(shape: CallShape, a: SliceArg, b: SliceArg, c: SliceArg) -> bool {
+    shape == .ThreeSlices(a.param, b.param, c.param) && separate(a, b) && separate(a, c) && separate(b, c)
+}
+
+priv fn call_three(entry: u64, shape: CallShape, a: SliceArg, b: SliceArg, c: SliceArg) -> u64 needs { Linux }
+    requires fits(shape, a, b, c) {
+    Linux.call_three_slices(entry, base_of(a, 0), a.len, base_of(b, 1), b.len, base_of(c, 2), c.len)
+}

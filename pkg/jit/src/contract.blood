@@ -1,5 +1,16 @@
 namespace mallow_jit
 
+/// What a guest may do with one slice of a `ThreeSlices` call.
+@derive(Copy, Eq, Show)
+pub struct SliceParam {
+    /// 1, 2, 4 or 8. No other size has a contract.
+    pub elem_bytes: u32
+    /// Whether the guest may write the slice, as `mut slice<T>` does.
+    pub writable: bool
+}
+
+pub fn SliceParam.is_valid(p: SliceParam) -> bool { p.elem_bytes is 1 | 2 | 4 | 8 }
+
 /// The calls a tab can make. A guest's contract must be exactly one of these.
 @derive(Copy, Eq, Show)
 pub enum CallShape {
@@ -7,12 +18,37 @@ pub enum CallShape {
     U64U64
     /// `proc(bytes: slice<u8>) -> u64`, which may read the slice.
     SliceU8
+    /// `proc(a: slice<A>, b: slice<B>, c: slice<C>) -> u64`, where each slice
+    /// may be `mut`. The three fill the six argument registers.
+    ThreeSlices(SliceParam, SliceParam, SliceParam)
 }
 
-pub fn CallShape.to_tag(shape: CallShape) -> u64 {
+/// Whether every slice has an element size that `SliceParam` allows.
+pub fn CallShape.is_valid(shape: CallShape) -> bool {
+    match shape {
+        .U64U64 | .SliceU8 => true
+        .ThreeSlices(a, b, c) => a.is_valid() && b.is_valid() && c.is_valid()
+    }
+}
+
+const THREE_SLICES: u64 = 3
+const WRITABLE: u64 = 0x80
+
+priv fn param_byte(p: SliceParam) -> u64 { p.elem_bytes.to_u64() | (if p.writable { WRITABLE } else { 0 }) }
+
+// The slice in byte `at` of a tag.
+priv fn param_at(tag: u64, at: u64) -> SliceParam {
+    let byte = (tag >> (8 * at)) & 0xff
+    SliceParam { elem_bytes: (byte & (WRITABLE - 1)).to_u32(), writable: byte & WRITABLE != 0 }
+}
+
+/// One number for each shape. `ThreeSlices` is a 3 in the lowest byte, then one
+/// byte for each slice: its element size, plus 0x80 if it is writable.
+pub fn CallShape.to_tag(shape: CallShape) -> u64 requires shape.is_valid() {
     match shape {
         .U64U64 => 1
         .SliceU8 => 2
+        .ThreeSlices(a, b, c) => THREE_SLICES | param_byte(a) << 8 | param_byte(b) << 16 | param_byte(c) << 24
     }
 }
 
@@ -20,9 +56,27 @@ pub fn CallShape.from_tag(tag: u64) -> Option<CallShape> {
     match tag {
         1 => .Some(.U64U64)
         2 => .Some(.SliceU8)
-        _ => .None
+        _ => {
+            if tag & 0xff != THREE_SLICES || tag >> 32 != 0 { return .None }
+            let shape = CallShape.ThreeSlices(param_at(tag, 1), param_at(tag, 2), param_at(tag, 3))
+            if shape.is_valid() { .Some(shape) } else { .None }
+        }
     }
 }
+
+priv fn push_slice(mut out: Vec<u8>, id: u32, length: u32, param: SliceParam) {
+    out.push(3)
+    out.push_u32_le(id)
+    out.push_u32_le(length) // Lean's ID for the register with the length
+    out.push_u32_le(param.elem_bytes)
+    out.push(if param.writable { 1 } else { 0 })
+}
+
+// Lean's IDs for what these registers hold at entry (`x86_entry` in
+// `compiler/src/verify/mach_policy.blood`).
+const LEN_RSI: u32 = 4
+const LEN_RCX: u32 = 2
+const LEN_R9: u32 = 9
 
 /// The MWP1 policy of a module whose only export is `entry`, with no globals
 /// and no imports. The compiler writes the same bytes for such a source (see
@@ -35,25 +89,33 @@ pub fn CallShape.from_tag(tag: u64) -> Option<CallShape> {
 ///
 /// The schema tag is copied from the certificate, so a compiler update needs no
 /// change here. Lean compares both copies with its own and rejects any other.
+///
+/// A shape that is not valid has no policy. Lean rejects the empty one.
 pub fn contract_policy(entry: str, shape: CallShape, cert: [u8]) -> Vec<u8> {
+    if !shape.is_valid() { return [] }
     let out: Vec<u8> = std.bytes.of_str("MWP1")
     out.push_u64_le(if cert.len() < 22 { 0 } else { std.bytes.load_u64_le(cert, 14) })
     out.push_u32_le(1) // exports
     out.push_u32_le(entry.len().to_u32())
     out.push_bytes(std.bytes.of_str(entry))
     out.push(0) // not an io proc
-    // What rdi, rsi, rdx, rcx, r8 and r9 grant. 0 is a plain number.
+    // What rdi, rsi, rdx, rcx, r8 and r9 grant. 0 is a plain number. A slice's
+    // pointer grants it, and names the register after it for the length.
     match shape {
-        .U64U64 => out.push(0)
+        .U64U64 => out.push_bytes([0u8, 0, 0, 0, 0, 0])
         .SliceU8 => {
-            out.push(3)
-            out.push_u32_le(0) // region
-            out.push_u32_le(4) // Lean's ID for rsi, which holds the length
-            out.push_u32_le(1) // element size
-            out.push(0) // read-only
+            push_slice(mut out, 0, LEN_RSI, SliceParam { elem_bytes: 1, writable: false })
+            out.push_bytes([0u8, 0, 0, 0, 0])
+        }
+        .ThreeSlices(a, b, c) => {
+            push_slice(mut out, 0, LEN_RSI, a)
+            out.push(0)
+            push_slice(mut out, 1, LEN_RCX, b)
+            out.push(0)
+            push_slice(mut out, 2, LEN_R9, c)
+            out.push(0)
         }
     }
-    out.push_bytes([0u8, 0, 0, 0, 0])
     out.push_u32_le(0) // stack arguments
     out.push(0) // no buffer ownership moves
     out.push_u32_le(0) // buffers the kernel keeps

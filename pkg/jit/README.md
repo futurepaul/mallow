@@ -2,8 +2,8 @@
 
 A browser tab runs in its own process. This package lets such a tab run native Mallow code that arrives after the tab is locked down, although the kernel no longer lets the tab make any memory executable.
 
-1. **The tab**, before it sees untrusted input, maps a few empty code slots as readable and executable. Then it installs a seccomp filter that refuses every `PROT_EXEC` from there on.
-2. **The broker**, a separate process, has Lean check an object file, writes its code into an empty slot and seals the slot so nobody can change it. The tab sees the code through the mapping it already has.
+1. **The tab**, before it sees untrusted input, maps a few empty code slots as readable and executable. Every byte in them is a trap (`int3`). Then it installs a seccomp filter that refuses every `PROT_EXEC` from there on.
+2. **The broker**, a separate process, has Lean check an object file, writes its code into an empty slot and seals the slot so nobody can change it, all in one call. The tab sees the code through the mapping it already has.
 
 x86-64 Linux only. The package is Blood and Mallow. It adds no C.
 
@@ -22,8 +22,7 @@ defer slots.unmap()
 mallow_jit.enter_sandbox(filter)?
 
 // Broker, whenever there is code to run. `elf` and `cert` are untrusted bytes.
-let code = mallow_jit.verify_elf_bytes(elf, cert, .U64U64, "mix")? // Lean
-let ready = pool.publish(0, code)? // write and seal
+let ready = pool.verify_and_publish(0, elf, cert, .U64U64, "mix")? // Lean, write, seal
 ready.send(socket)?
 
 // Tab
@@ -44,7 +43,7 @@ The broker provides `mallow_jit.LeanCert` and `mallow_jit.Linux`. The tab provid
 | Tab may hold writable memfds, such as shared pixels | **Yes** | **No** |
 | Code arrives as | Three numbers | A descriptor over `SCM_RIGHTS` |
 | Room for code | Fixed before lockdown, each slot used once | Any amount |
-| Broker | `SlotPool.publish` | `load_guest`, `SealedCode.send` |
+| Broker | `SlotPool.verify_and_publish` | `load_guest`, `SealedCode.send` |
 | Tab | `CodeSlots.recv`, `CodeSlots.take` | `SealedCode.recv`, `SealedCode.map` |
 
 **Why the second mode is weaker.** Seccomp sees the flags of a call, not what a descriptor refers to. `build_filter` has to allow `mmap(PROT_READ | PROT_EXEC, MAP_PRIVATE)` for the sealed memfd, so it allows that for every file the tab holds. A compromised tab with a writable memfd writes its own code there, maps it and runs it, past the broker, Lean and the seals. The test "forged code in a writable memfd" does exactly this on the running kernel. The code runs under `build_filter` and does not under `build_zero_exec_filter`.
@@ -53,19 +52,53 @@ The broker provides `mallow_jit.LeanCert` and `mallow_jit.Linux`. The tab provid
 
 | Step | Check | On failure |
 | --- | --- | --- |
-| Broker, verify | Lean, in this process, accepts the certificate and the ELF bytes under the contract of the call the tab will make | `Rejected` with Lean's reason |
-| Broker, verify | The object has one code section, the export, and no relocations | `BadObject` |
-| Broker, publish | The slot exists, is unused and is large enough | `NoSuchSlot`, `SlotUsed`, `TooLarge` |
+| Broker, create | Every slot is full of `int3` before the tab can get it | `Syscall`, and no pool |
+| Broker, publish | The slot exists and is unused | `NoSuchSlot`, `SlotUsed` |
+| Broker, publish | Lean, in this process, accepts the certificate and the ELF bytes under the contract of the call the tab will make | `Rejected` with Lean's reason |
+| Broker, publish | The object has one code section, the export, and no relocations | `BadObject` |
+| Broker, publish | The code fits in the slot | `TooLarge` |
 | Broker, publish | All four seals are applied: write, shrink, grow, seal | `Syscall`, and the slot stays used |
 | Tab, `CodeSlots.recv` | Every slot came through a read-only descriptor | `WritableSlot` |
 | Tab, `CodeSlots.take` | The slot exists and was not taken before | `NoSuchSlot`, `SlotUsed` |
-| Tab, call | The guest has the shape of the call | trap |
+| Tab, call | The guest has the shape of the call, and nothing overlaps a writable slice | trap |
 
 With sealed descriptors the tab also checks that `F_GET_SEALS` reports all four seals before it maps the code (`NotSealed`), and `verify_guest` checks a policy that came with the guest (`WrongContract`).
 
-**From bytes to code.** `verify_elf_bytes(elf, cert, shape, symbol)` takes bytes in memory and returns a `VerifiedText` or an error. It needs only `LeanCert`, so it cannot reach a system call. A `VerifiedText` only comes from here or from `verify_guest`, which makes the same check. `publish` accepts nothing else, so a rejected object never touches a slot.
+**Check, copy and seal in one step.** `pool.verify_and_publish(slot, elf, cert, shape, symbol)` makes the publish checks above in that order. It copies `elf` first, has Lean check the copy and fills the slot from the same copy. The slot therefore gets the bytes Lean checked, even if another process rewrites `elf` meanwhile. `verify_guest_and_publish` does the same for a `Guest`, whose own policy must be exactly the broker's (`WrongContract`).
 
-**The policy matters as much as the proof.** Lean proves code safe for callers that meet its policy. `sum_bytes(slice<u8>)` is safe when called with a slice, but called with two plain numbers it would read whatever address the first one holds. `verify_elf_bytes` therefore takes no policy. It builds one from the call's shape. `CallShape` has two: `(u64, u64) -> u64` and `(slice<u8>) -> u64`. A new shape needs a policy in [`contract.blood`](src/contract.blood), a trampoline in the edge module and a method on `MappedCode`.
+| If | the slot | and |
+| --- | --- | --- |
+| Lean, the ELF reader or the size check refuses the object | keeps its traps and stays free | you get the error |
+| `pwrite64` or sealing fails | is never used again | you get `Syscall`, and no `ReadySlot` |
+
+The halves still exist: `verify_elf_bytes` and `verify_guest` return a `VerifiedText` without needing `Linux`, and `publish` accepts nothing else.
+
+**The policy matters as much as the proof.** Lean proves code safe for callers that meet its policy. `sum_bytes(slice<u8>)` is safe when called with a slice, but called with two plain numbers it would read whatever address the first one holds. No function here therefore takes a policy as given. [`contract.blood`](src/contract.blood) builds it from the call's shape, byte for byte as the compiler would, and Lean accepts a guest under its own shape and no other. A new shape needs a policy there, a trampoline in the edge module and a method on `MappedCode`.
+
+## The calls
+
+| `CallShape` | Guest | Call |
+| --- | --- | --- |
+| `.U64U64` | `proc(u64, u64) -> u64` | `code.call_u64_u64(a, b)` |
+| `.SliceU8` | `proc(slice<u8>) -> u64` | `code.call_slice_u8(bytes)` |
+| `.ThreeSlices(a, b, c)` | `proc(slice<A>, slice<B>, slice<C>) -> u64` | `code.call_three_slices(a, b, c)` |
+
+`ThreeSlices` covers all 512 combinations of element size (1, 2, 4 or 8 bytes) and `mut` for the three slices. The three pointers and lengths fill the six argument registers, so nothing goes on the stack. This is [`wasm_three_slices.mlw`](guest/wasm_three_slices.mlw), a guest shaped like a compiled WebAssembly region:
+
+```blood
+// proc wasm_three_slices(words: mut slice<u64>, mem: mut slice<u8>, rec: mut slice<u64>) -> u64
+let u64s = mallow_jit.SliceParam { elem_bytes: 8, writable: true }
+let bytes = mallow_jit.SliceParam { elem_bytes: 1, writable: true }
+let ready = pool.verify_and_publish(1, elf, cert, .ThreeSlices(u64s, bytes, u64s), "wasm_three_slices")?
+
+// Tab
+let left = code.call_three_slices(
+    mallow_jit.SliceArg.write_u64(mut words), mallow_jit.SliceArg.write_u8(mut mem), mallow_jit.SliceArg.write_u64(mut rec))
+```
+
+- `SliceArg.read_u8` to `read_u64` and `write_u8` to `write_u64` borrow a buffer, so Blood keeps it alive and unshared until the call.
+- `SliceArg.from_raw(addr, len, param)` is for parts of a larger arena. Nothing checks that the memory is there.
+- `slots.call_three_slices(ready, a, b, c)` runs a guest that stays in its slot, for a tab with many of them.
 
 ## Why nobody can change a slot
 
@@ -76,7 +109,9 @@ With sealed descriptors the tab also checks that `F_GET_SEALS` reports all four 
 | Tab | Write through a descriptor | It has none. `recv` closed them |
 | Broker | `pwrite`, `ftruncate` or a writable `mmap` after `publish` | `EPERM` from the seals |
 
-The slots are mapped `MAP_SHARED`. With `MAP_PRIVATE` the kernel would let the tab make its own copy writable. `publish` fills the rest of the slot with `int3`, so every byte in it is either verified or a trap.
+The slots are mapped `MAP_SHARED`. With `MAP_PRIVATE` the kernel would let the tab make its own copy writable.
+
+**Every byte a tab can run is verified or a trap.** The tab can jump into a slot from the moment it maps it. A new memfd is full of zeros, which are valid instructions (`add [rax], al`), so `SlotPool.create` fills each slot with `int3` before anybody gets it. A tab that jumps into an unpublished slot dies of `SIGTRAP`. Publishing fills what the code leaves over with `int3` too.
 
 ## The filters
 
@@ -108,11 +143,12 @@ Outside the proof:
 - **The edge module.** [`linux_jit_syscalls.mlw`](edge/linux_jit_syscalls.mlw) is all `unsafe`. Lean checks none of it.
 - **The Blood code here**, the compiler's [C bridge](../../compiler/csrc/mw_cert.c) to Lean, the Blood compiler and the assembler that copies the edge module's bytes.
 - **The kernel**, for seals, seccomp, `SCM_RIGHTS` and the access mode of a descriptor.
-- **The broker**, in slot mode. The tab has no descriptor left to check the seals with, so it relies on the broker to send a `ReadySlot` only after `publish` returned it.
+- **The broker**, in slot mode. The tab has no descriptor left to check the seals with, so it relies on the broker to send a `ReadySlot` only after `verify_and_publish` returned it.
+- **The tab's `SliceArg.from_raw`**, which has to name memory that is mapped.
 
 ### Assumptions
 
-`mallow check --assumptions edge/linux_jit_syscalls.mlw` lists these 20 procedures and nothing else.
+`mallow check --assumptions edge/linux_jit_syscalls.mlw` lists these 22 procedures and nothing else.
 
 | Procedure | Kernel call | What we assume |
 | --- | --- | --- |
@@ -136,10 +172,12 @@ Outside the proof:
 | `mw_jit_seccomp` | `prctl` (157) | The filter has at most 65,535 instructions |
 | `mw_jit_call_u64_u64` | none | The address is the entry of code verified for `(u64, u64) -> u64` |
 | `mw_jit_call_slice_u8_u64` | none | The address is the entry of code verified for `(slice<u8>) -> u64`, and the slice is valid |
+| `mw_jit_call_three_slices` | none | The address is the entry of code verified for these three slices. They are valid, and nothing overlaps a writable one |
+| `mw_jit_address` | none | Returns the address of a buffer that Blood lends |
 
 ## Limits
 
-- **A pool cannot grow.** It has at most 256 slots, chosen before lockdown, and each takes code once. When `free_slot` returns `.None`, start another tab. An unused slot costs address space. A published one uses all of `slot_bytes` in memory until the broker closes the pool and every tab has unmapped it.
+- **A pool cannot grow.** It has at most 256 slots, chosen before lockdown, and each takes code once. When `free_slot` returns `.None`, start another tab. Every slot, used or not, takes `slot_bytes` of memory from `SlotPool.create` until the broker closes the pool and every tab has unmapped it, because the traps are real bytes. Choose few and small slots.
 - **The broker needs `/proc`**, to open the read-only descriptors of its slots.
 - **One export per object, with no globals, constant tables, or external calls.** Those need relocations, which the broker refuses instead of applying ([`uses_rodata.mlw`](guest/uses_rodata.mlw) is an example that Lean accepts and the broker refuses). Calls between procedures inside the same object resolve inside `.text` with zero relocations and run live ([`call_private.mlw`](guest/call_private.mlw)).
 - **Lean runs in the broker**, on the calling thread. The tab never needs it, but both live in one package, so both binaries link the Lean archives.

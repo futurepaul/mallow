@@ -611,9 +611,12 @@ test "a locked-down tab with a writable framebuffer runs two kernels published i
     }
 }
 
+// What a slot must hold before any code is published in it.
+priv fn empty_slot(slot_bytes: u64) -> Vec<u8> { Vec.filled(slot_bytes, 0xccu8) }
+
 // What a slot must hold once `code` is published in it.
 priv fn slot_image(code: VerifiedText, slot_bytes: u64) -> Vec<u8> {
-    let image: Vec<u8> = Vec.filled(slot_bytes, 0xccu8)
+    let image = empty_slot(slot_bytes)
     for i in 0..code.text.len() { image[i] = code.text[i] }
     image
 }
@@ -696,7 +699,7 @@ test "one changed bit is rejected by Lean and leaves the slot empty" {
             assert (try { pool.publish(0, verify_elf_bytes(bad, guest.cert, .U64U64, "mix")?)? }) is .Err(.Rejected { .. })
         }
         assert pool.free_slot() == .Some(0) && Linux.fcntl(pool.fds[0], F_GET_SEALS, 0) == 0
-        assert slot_contents(pool, 0)? == Vec.filled(SLOT_BYTES, 0u8)
+        assert slot_contents(pool, 0)? == empty_slot(SLOT_BYTES)
         assert pool.publish(0, verify_elf_bytes(guest.elf, guest.cert, .U64U64, "mix")?)? == ReadySlot { slot: 0, entry_offset: 0, shape: .U64U64 }
         assert pool.free_slot() == .None
     }
@@ -737,7 +740,7 @@ test "a slot takes code once, and only code that fits" {
         let pool = SlotPool.create(2, 4096)?
         defer SlotPool.close(move pool)
         assert (try pool.publish(0, big)) == .Err(.TooLarge { size, slot_bytes: 4096 })
-        assert pool.free_slot() == .Some(0) && slot_contents(pool, 0)? == Vec.filled(4096, 0u8)
+        assert pool.free_slot() == .Some(0) && slot_contents(pool, 0)? == empty_slot(4096)
         assert (try pool.publish(2, mix)) == .Err(.NoSuchSlot { slot: 2 })
         assert pool.publish(0, mix)?.slot == 0
         assert (try pool.publish(0, mix)) == .Err(.SlotUsed { slot: 0 })
@@ -927,5 +930,572 @@ test "Linux enforces the compiled browser page policy in a forked child" {
         let filter = compiled_filter(compile_seccomp_policy(browser_page_policy(), pid.to_u32()))
         assert Linux.write(broker, filter) == filter.len().to_i64()
         assert wait_child(pid)? == 0
+    }
+}
+
+// ---- Three slices ----
+
+priv fn slice_of(elem_bytes: u32, writable: bool) -> SliceParam { SliceParam { elem_bytes, writable } }
+
+// `wasm_three_slices(mut slice<u64>, mut slice<u8>, mut slice<u64>)`.
+priv fn region_shape() -> CallShape { .ThreeSlices(slice_of(8, true), slice_of(1, true), slice_of(8, true)) }
+
+// All 512 shapes with three slices.
+priv fn every_three_slices() -> Vec<CallShape> {
+    let params: Vec<SliceParam> = []
+    for size in [1u32, 2, 4, 8] { for writable in [false, true] { params.push(slice_of(size, writable)) } }
+    let out: Vec<CallShape> = []
+    for a in params { for b in params { for c in params { out.push(.ThreeSlices(a, b, c)) } } }
+    out
+}
+
+test "every shape survives its tag, and no other number is a shape" {
+    let shapes = every_three_slices()
+    shapes.push(.U64U64)
+    shapes.push(.SliceU8)
+    assert shapes.len() == 514
+    let tags: Set<u64> = Set.new()
+    for shape in shapes {
+        assert shape.is_valid()
+        let tag = shape.to_tag()
+        assert CallShape.from_tag(tag) == .Some(shape) && tags.insert(tag)
+        for bit in 0u64..64 {
+            let other = tag ^ (1u64 << bit)
+            if CallShape.from_tag(other) is .Some(s) { assert s.is_valid() && s != shape && s.to_tag() == other }
+        }
+    }
+    assert CallShape.U64U64.to_tag() == 1 && CallShape.SliceU8.to_tag() == 2 // as before
+    for size in 0u64..128 {
+        for at in 0u64..3 {
+            let tag = (0x01010103u64 & ~(0xff << (8 * at + 8))) | size << (8 * at + 8)
+            assert CallShape.from_tag(tag).is_some() == (size == 1 || size == 2 || size == 4 || size == 8)
+        }
+    }
+    for tag in [0u64, 3, 4, 0x0803, 0x080803, 0x1_08080803, 0x80000000_08080803] { assert CallShape.from_tag(tag) == .None }
+}
+
+test "the three-slice policy is byte for byte the compiler's" {
+    // From `encode_x86_policy` in the compiler, for `proc run` with these types.
+    // The first is `mut slice<u64>, mut slice<u8>, mut slice<u64>` and the second
+    // is `slice<u16>, mut slice<u32>, slice<u8>`.
+    let head = "4d57503149e97e76f0e7dc4b010000000300000072756e00"
+    let tail = "000000000000000000000000000000000000"
+    let first = "${head}0300000000040000000800000001000301000000020000000100000001000302000000090000000800000001$tail"
+    let second = "${head}0300000000040000000200000000000301000000020000000400000001000302000000090000000100000000$tail"
+    let cert: Vec<u8> = Vec.filled(14, 0u8)
+    cert.push_bytes([0x49u8, 0xe9, 0x7e, 0x76, 0xf0, 0xe7, 0xdc, 0x4b])
+    assert hex_of(contract_policy("run", region_shape(), cert)) == first
+    assert hex_of(contract_policy("run", .ThreeSlices(slice_of(2, false), slice_of(4, true), slice_of(1, false)), cert)) == second
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in bytes { out.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    std.text.from_utf8_lossy(out)
+}
+
+@overflow(wrap)
+priv fn absorb(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+
+const REGION_SEED: u64 = 14695981039346656037
+
+// The tab's memory for a region: two pages shared with the broker, then one that
+// nobody can touch. `rec` ends at the last byte before it.
+const ARENA_BYTES: u64 = 8192
+const WORDS_AT: u64 = 256
+const WORDS: u64 = 37
+const MEM_AT: u64 = 1001
+const MEM: u64 = 5003
+const REC: u64 = 3
+const REC_AT: u64 = 8168 // ARENA_BYTES - 8 * REC
+
+// What `wasm_three_slices` returns and does to the arena, written again in Blood.
+priv fn want_region(mut arena: [u8]) -> u64 {
+    let h = REGION_SEED
+    for i in 0..WORDS {
+        h = absorb(h, std.bytes.load_u64_le(arena, WORDS_AT + 8 * i))
+        put_le(mut arena, WORDS_AT + 8 * i, 8, h)
+    }
+    for i in 0..MEM {
+        h = absorb(h, arena[MEM_AT + i].to_u64())
+        arena[MEM_AT + i] = h.to_u8()
+    }
+    put_le(mut arena, REC_AT, 8, WORDS)
+    put_le(mut arena, REC_AT + 8, 8, MEM)
+    put_le(mut arena, REC_AT + 16, 8, h)
+    h
+}
+
+// A tab that runs one region twice, once in its slot and once taken out of it,
+// and then with nothing to work on.
+@budget(max_heap_allocs: 0)
+priv fn run_region(sock: i64, broker: i64, pool: SlotPool, filter: [u8], arena: i64) needs { Linux } fails { JitError } {
+    pool.drop_inherited()?
+    let _ = check_sys("close", Linux.close(broker))?
+    let slots = CodeSlots.recv(sock)?
+    defer slots.unmap()
+    let base = check_sys("mmap", Linux.mmap(ARENA_BYTES + 4096, PROT_READ | PROT_WRITE, MAP_SHARED, arena))?
+    let _ = check_sys("mprotect", Linux.mprotect(base + ARENA_BYTES, 4096, 0))?
+    enter_sandbox(filter)?
+    let reply = Message {}
+    reply.words[0] = Linux.mmap(4096, PROT_READ | PROT_EXEC, MAP_SHARED, arena).to_u64()
+    reply.send(sock)?
+
+    let ready = ReadySlot.recv(sock)?
+    let words = SliceArg.from_raw(base + WORDS_AT, WORDS, slice_of(8, true))
+    let mem = SliceArg.from_raw(base + MEM_AT, MEM, slice_of(1, true))
+    let rec = SliceArg.from_raw(base + REC_AT, REC, slice_of(8, true))
+    reply.words[0] = slots.call_three_slices(ready, words, mem, rec)?
+    let code = slots.take(ready)?
+    defer code.unmap()
+    reply.words[1] = code.call_three_slices(words, mem, rec)
+    let none = SliceArg.from_raw(0, 0, slice_of(8, true))
+    reply.words[2] = code.call_three_slices(none, SliceArg.from_raw(0, 0, slice_of(1, true)), none)
+    reply.send(sock)?
+}
+
+@timeout(ms: 60000)
+test "a locked-down tab runs a verified three-slice region that changes exactly its three slices" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let guest = compile_guest("wasm_three_slices", region_shape())?
+        let found = find_code(guest.elf, "wasm_three_slices")?
+        assert found.entry_offset > 0 // after the private procedure that it calls
+        let arena = check_sys("memfd_create", Linux.memfd_create(c"arena", MFD_CLOEXEC))?.to_i64()
+        defer Linux.close(arena)
+        let _ = check_sys("ftruncate", Linux.ftruncate(arena, ARENA_BYTES + 4096))?
+        let image: Vec<u8> = Vec.filled(ARENA_BYTES + 4096, 0u8)
+        fill(mut image, 77)
+        write_all(arena, image)?
+
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        let pool = SlotPool.create(1, SLOT_BYTES)?
+        defer SlotPool.close(move pool)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_region(tab, broker, pool, filter, arena)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        pool.send(broker)?
+        assert Message.recv(broker)?.words[0].to_i64() == 0 - EPERM
+
+        // The tab is locked down. Only now does Lean see the region.
+        let ready = pool.verify_and_publish(0, guest.elf, guest.cert, region_shape(), "wasm_three_slices")?
+        assert ready == ReadySlot { slot: 0, entry_offset: found.entry_offset, shape: region_shape() }
+        ready.send(broker)?
+        let reply = Message.recv(broker)?
+        assert wait_child(pid)? == 0
+        // Everything around the slices is a canary, down to the next byte.
+        assert reply.words[0] == want_region(mut image)
+        assert reply.words[1] == want_region(mut image)
+        assert reply.words[2] == REGION_SEED
+        assert std.sys.Fs.read("/proc/self/fd/$arena")? == image
+        assert Linux.fcntl(pool.fds[0], F_GET_SEALS, 0).to_u64() & ALL_SEALS == ALL_SEALS
+    }
+}
+
+// The shapes of the next test. Between them every argument has every element size,
+// both read-only and writable.
+priv fn mixed_shape(k: u64) -> CallShape { .ThreeSlices(mixed_param(k, 0), mixed_param(k, 1), mixed_param(k, 2)) }
+
+priv fn mixed_param(k: u64, at: u64) -> SliceParam {
+    let sizes: [u32; 4] = [1, 2, 4, 8]
+    slice_of(sizes[(k + at) % 4], (k / 4 + at) % 2 == 1)
+}
+
+priv fn mixed_source(shape: CallShape) -> str {
+    let .ThreeSlices(a, b, c) = shape else { return "" }
+    let params: Vec<str> = []
+    let body = ""
+    for (name, p) in [("a", a), ("b", b), ("c", c)] {
+        let elem = "u${p.elem_bytes * 8}"
+        params.push("$name: ${if p.writable { "mut " } else { "" }}slice<$elem>")
+        body.push("  i = 0;\n  while i < $name.len {\n    t = (t ^ u64($name[i])) * 1099511628211;\n")
+        if p.writable { body.push("    $name[i] = $elem(t);\n") }
+        body.push("    i += 1;\n  }\n")
+    }
+    "target x86_64;\n\nexport proc mixed(${std.text.join(params, ", ")}) -> u64 {\n  lease t: u64 = 14695981039346656037;\n  lease i: u64 = 0;\n$body  return t;\n}\n"
+}
+
+// One buffer for each element size. The guest gets the middle 16 of 24 elements.
+priv struct Buffers {
+    b: [u8; 24]
+    h: [u16; 24]
+    w: [u32; 24]
+    d: [u64; 24]
+}
+
+priv fn Buffers.new() -> Buffers {
+    let v = Buffers { b: [0; 24], h: [0; 24], w: [0; 24], d: [0; 24] }
+    let x = REGION_SEED
+    for i in 0..24 {
+        x = absorb(x, i)
+        v.b[i] = x.to_u8()
+        v.h[i] = x.to_u16()
+        v.w[i] = x.to_u32()
+        v.d[i] = x
+    }
+    v
+}
+
+priv fn Buffers.digest(v: Buffers) -> u64 {
+    let x = REGION_SEED
+    for i in 0..24 { for y in [v.b[i].to_u64(), v.h[i].to_u64(), v.w[i].to_u64(), v.d[i]] { x = absorb(x, y) } }
+    x
+}
+
+// What `mixed` does with one of its slices, written again in Blood.
+priv fn Buffers.want(mut v: Buffers, t: u64, p: SliceParam) -> u64 {
+    let x = t
+    for i in 4..20 {
+        x = absorb(x, match p.elem_bytes { 1 => v.b[i].to_u64(), 2 => v.h[i].to_u64(), 4 => v.w[i].to_u64(), _ => v.d[i] })
+        if p.writable {
+            match p.elem_bytes {
+                1 => v.b[i] = x.to_u8()
+                2 => v.h[i] = x.to_u16()
+                4 => v.w[i] = x.to_u32()
+                _ => v.d[i] = x
+            }
+        }
+    }
+    x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_mixed(sock: i64, broker: i64, pool: SlotPool, filter: [u8]) needs { Linux } fails { JitError } {
+    pool.drop_inherited()?
+    let _ = check_sys("close", Linux.close(broker))?
+    let slots = CodeSlots.recv(sock)?
+    defer slots.unmap()
+    enter_sandbox(filter)?
+    let v = Buffers.new()
+    for k in 0..8 {
+        let code = slots.take(ReadySlot.recv(sock)?)?
+        defer code.unmap()
+        let reply = Message {}
+        reply.words[0] = match k {
+            0 => code.call_three_slices(SliceArg.read_u8(v.b[4..20]), SliceArg.write_u16(mut v.h[4..20]), SliceArg.read_u32(v.w[4..20]))
+            1 => code.call_three_slices(SliceArg.read_u16(v.h[4..20]), SliceArg.write_u32(mut v.w[4..20]), SliceArg.read_u64(v.d[4..20]))
+            2 => code.call_three_slices(SliceArg.read_u32(v.w[4..20]), SliceArg.write_u64(mut v.d[4..20]), SliceArg.read_u8(v.b[4..20]))
+            3 => code.call_three_slices(SliceArg.read_u64(v.d[4..20]), SliceArg.write_u8(mut v.b[4..20]), SliceArg.read_u16(v.h[4..20]))
+            4 => code.call_three_slices(SliceArg.write_u8(mut v.b[4..20]), SliceArg.read_u16(v.h[4..20]), SliceArg.write_u32(mut v.w[4..20]))
+            5 => code.call_three_slices(SliceArg.write_u16(mut v.h[4..20]), SliceArg.read_u32(v.w[4..20]), SliceArg.write_u64(mut v.d[4..20]))
+            6 => code.call_three_slices(SliceArg.write_u32(mut v.w[4..20]), SliceArg.read_u64(v.d[4..20]), SliceArg.write_u8(mut v.b[4..20]))
+            _ => code.call_three_slices(SliceArg.write_u64(mut v.d[4..20]), SliceArg.read_u8(v.b[4..20]), SliceArg.write_u16(mut v.h[4..20]))
+        }
+        reply.words[1] = v.digest()
+        reply.send(sock)?
+    }
+}
+
+@timeout(ms: 60000)
+test "every element size works in every argument, read-only and writable" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let guests: Vec<Guest> = []
+        let covered: Set<u64> = Set.new()
+        for k in 0..8 {
+            for at in 0..3 { let _ = covered.insert(at << 8 | param_byte(mixed_param(k, at))) }
+            guests.push(compile_source(std.bytes.of_str(mixed_source(mixed_shape(k))), "mixed", mixed_shape(k))?)
+        }
+        assert covered.len() == 24
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        let pool = SlotPool.create(8, 4096)?
+        defer SlotPool.close(move pool)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_mixed(tab, broker, pool, filter)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        pool.send(broker)?
+        let v = Buffers.new()
+        for k in 0..8 {
+            pool.verify_guest_and_publish(k, guests[k], "mixed", mixed_shape(k))?.send(broker)?
+            let t = REGION_SEED
+            for at in 0..3 { t = v.want(t, mixed_param(k, at)) }
+            let reply = Message.recv(broker)?
+            assert reply.words[0] == t && reply.words[1] == v.digest()
+        }
+        assert wait_child(pid)? == 0
+    }
+}
+
+// Bytes `from` to `to` of a page that nobody touches.
+priv fn part(from: u64, to: u64, p: SliceParam) -> SliceArg { SliceArg.from_raw(4096 + from, to - from, p) }
+
+test "a three-slice call needs the guest's own shape and separate writable slices" {
+    provide { Linux } {
+        let bytes: [u8; 64] = [0; 64]
+        let ro = slice_of(1, false)
+        let rw = slice_of(1, true)
+        // Neighbours touch but do not overlap. Read-only slices may.
+        assert fits(.ThreeSlices(rw, rw, rw), part(0, 16, rw), part(16, 32, rw), part(32, 64, rw))
+        assert fits(.ThreeSlices(ro, ro, ro), part(0, 16, ro), part(0, 16, ro), part(8, 64, ro))
+        assert fits(.ThreeSlices(rw, ro, ro), part(0, 16, rw), part(8, 8, ro), part(16, 64, ro))
+        for (a, b, c) in [(rw, ro, ro), (ro, rw, ro), (ro, ro, rw), (rw, rw, rw)] {
+            assert !fits(.ThreeSlices(a, b, c), part(0, 17, a), part(16, 32, b), part(0, 64, c))
+        }
+        assert !fits(.ThreeSlices(rw, ro, ro), part(0, 17, rw), part(16, 32, ro), part(32, 64, ro))
+        assert !fits(.ThreeSlices(ro, ro, rw), part(32, 64, ro), part(16, 32, ro), part(0, 17, rw))
+        assert !fits(.ThreeSlices(ro, rw, ro), part(32, 64, ro), part(0, 64, rw), part(64, 65, ro))
+        // Elements count, not only the number of them.
+        let wide = SliceArg.from_raw(4096, 2, slice_of(8, true))
+        assert fits(.ThreeSlices(slice_of(8, true), ro, ro), wide, part(16, 32, ro), part(16, 32, ro))
+        assert !fits(.ThreeSlices(slice_of(8, true), ro, ro), wide, part(15, 32, ro), part(16, 32, ro))
+        // Any other shape than the arguments' own is refused.
+        let own = CallShape.ThreeSlices(rw, ro, ro)
+        for shape in every_three_slices() { assert fits(shape, part(0, 16, rw), part(16, 32, ro), part(32, 64, ro)) == (shape == own) }
+        for shape in [CallShape.U64U64, CallShape.SliceU8] { assert !fits(shape, part(0, 16, rw), part(16, 32, ro), part(32, 64, ro)) }
+
+        // Empty slices get addresses of their own. Others keep theirs.
+        let empty = part(0, 0, rw)
+        assert base_of(empty, 0) != base_of(empty, 1) && base_of(empty, 1) != base_of(empty, 2) && base_of(empty, 2) < 4096 && base_of(empty, 0) > 0
+        let arg = SliceArg.write_u8(mut bytes[1..9])
+        assert arg.len == 8 && arg.param == rw && base_of(arg, 2) == arg.addr && arg.addr == SliceArg.read_u8(bytes).addr + 1
+    }
+}
+
+// ---- Check, copy and seal in one step ----
+
+// Whether the slot is as `SlotPool.create` left it.
+priv fn is_untouched(pool: SlotPool, slot: u64) -> bool needs { std.sys.Fs, Linux } fails { std.sys.IoError } {
+    !pool.used[slot] && Linux.fcntl(pool.fds[slot], F_GET_SEALS, 0) == 0 && slot_contents(pool, slot)? == empty_slot(pool.slot_bytes)
+}
+
+@timeout(ms: 60000)
+test "a refused object leaves its slot unused and full of traps" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let name = "wasm_three_slices"
+        let guest = compile_guest(name, region_shape())?
+        let pool = SlotPool.create(1, 4096)?
+        defer SlotPool.close(move pool)
+        assert is_untouched(pool, 0)?
+
+        // Of all shapes, only the guest's own is accepted. That covers a slice it
+        // writes but should not, and every wrong element size.
+        for shape in every_three_slices() {
+            if shape == region_shape() { continue }
+            assert (try pool.verify_and_publish(0, guest.elf, guest.cert, shape, name)) is .Err(.Rejected { .. })
+        }
+        let read_only = CallShape.ThreeSlices(slice_of(8, true), slice_of(1, false), slice_of(8, true))
+        assert (try pool.verify_and_publish(0, guest.elf, guest.cert, read_only, name)) is .Err(.Rejected { .. })
+        assert is_untouched(pool, 0)?
+        // The other shapes have fewer arguments, and these have no contract.
+        for shape in [CallShape.U64U64, CallShape.SliceU8] {
+            assert (try pool.verify_and_publish(0, guest.elf, guest.cert, shape, name)) is .Err(.Rejected { .. })
+        }
+        for size in [0u32, 3, 5, 16, 129, 264, 0xffffffff] {
+            let shape = CallShape.ThreeSlices(slice_of(8, true), slice_of(size, true), slice_of(8, true))
+            assert !shape.is_valid() && contract_policy(name, shape, guest.cert).is_empty()
+            assert (try pool.verify_and_publish(0, guest.elf, guest.cert, shape, name)) is .Err(.Rejected { .. })
+        }
+        assert is_untouched(pool, 0)?
+
+        // Guests with another number of slices, or a global.
+        let start = "target x86_64;\n\n"
+        for source in [
+            "${start}export proc g(a: mut slice<u64>, b: mut slice<u8>) -> u64 {\n  return a.len + b.len;\n}\n",
+            "${start}export proc g(a: mut slice<u64>, b: mut slice<u8>, c: mut slice<u64>, d: slice<u8>) -> u64 {\n  return a.len + d.len;\n}\n",
+            "${start}export proc g(a: mut slice<u64>, b: mut slice<u8>, c: mut slice<u64>, d: u64) -> u64 {\n  return a.len + d;\n}\n",
+            "${start}global hits: [u64; 1];\n\nexport proc g(a: mut slice<u64>, b: mut slice<u8>, c: mut slice<u64>) -> u64 {\n  hits[0] += 1;\n  return hits[0];\n}\n",
+            "${start}global unused: [u64; 1];\n\nexport proc g(a: mut slice<u64>, b: mut slice<u8>, c: mut slice<u64>) -> u64 {\n  return a.len;\n}\n",
+            "${start}rodata lut: [u8; 4] = [1, 2, 3, 4];\n\nexport proc g(a: mut slice<u64>, b: mut slice<u8>, c: mut slice<u64>) -> u64 {\n  return u64(lut[a.len & 3]);\n}\n",
+            "${start}export proc g(a: mut slice<u64>, b: mut slice<u8>, c: mut slice<u64>) -> u64 {\n  return a.len;\n}\n\nexport proc h(a: u64) -> u64 {\n  return a;\n}\n",
+        ] {
+            let other = compile_source(std.bytes.of_str(source), "g", region_shape())?
+            assert (try pool.verify_and_publish(0, other.elf, other.cert, region_shape(), "g")) is .Err(.Rejected { .. })
+        }
+        assert is_untouched(pool, 0)?
+
+        // Every single bit of the code, then a proof or a name for something else.
+        let code = find_code(guest.elf, name)?
+        for bit in 0..8 * code.size {
+            let bad = guest.elf.clone()
+            bad[code.start + bit / 8] ^= 1u8 << (bit % 8).to_u8()
+            assert (try pool.verify_and_publish(0, bad, guest.cert, region_shape(), name)) is .Err(.Rejected { .. })
+        }
+        let mix = compile_guest("mix", .U64U64)?
+        assert (try pool.verify_and_publish(0, guest.elf, mix.cert, region_shape(), name)) is .Err(.Rejected { .. })
+        assert (try pool.verify_and_publish(0, mix.elf, guest.cert, region_shape(), name)) is .Err(.Rejected { .. })
+        assert (try pool.verify_and_publish(0, guest.elf, guest.cert, region_shape(), "absorb")) is .Err(.Rejected { .. })
+        for none in [guest.elf.slice(0, 0), guest.elf.slice(0, code.start + code.size)] {
+            assert (try pool.verify_and_publish(0, none, guest.cert, region_shape(), name)) is .Err(.Rejected { .. })
+        }
+        assert (try pool.verify_and_publish(0, guest.elf, [], region_shape(), name)) is .Err(.Rejected { .. })
+        assert is_untouched(pool, 0)?
+
+        // A guest must also bring the very policy the broker would write.
+        let lax = Guest { policy: contract_policy(name, read_only, guest.cert), cert: guest.cert.clone(), elf: guest.elf.clone() }
+        assert (try pool.verify_guest_and_publish(0, lax, name, region_shape())) is .Err(.WrongContract { .. })
+        assert (try pool.verify_guest_and_publish(0, lax, name, read_only)) is .Err(.Rejected { .. })
+        assert (try pool.verify_guest_and_publish(0, guest, name, read_only)) is .Err(.WrongContract { .. })
+        assert is_untouched(pool, 0)? && pool.free_slot() == .Some(0)
+
+        // After all that the slot still takes the real thing.
+        let ready = pool.verify_guest_and_publish(0, guest, name, region_shape())?
+        assert ready.slot == 0 && ready.shape == region_shape()
+        assert slot_contents(pool, 0)? == slot_image(verify_guest(guest, name, region_shape())?, 4096)
+    }
+}
+
+@timeout(ms: 60000)
+test "a slot is published once, and one that fails halfway is never used again" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let mix = compile_guest("mix", .U64U64)?
+        let sum = compile_guest("sum_bytes", .SliceU8)?
+        let image = slot_image(verify_guest(mix, "mix", .U64U64)?, 4096)
+        let pool = SlotPool.create(4, 4096)?
+        defer SlotPool.close(move pool)
+        assert pool.verify_and_publish(0, mix.elf, mix.cert, .U64U64, "mix")? == ReadySlot { slot: 0, entry_offset: 0, shape: .U64U64 }
+        assert (try pool.verify_and_publish(0, sum.elf, sum.cert, .SliceU8, "sum_bytes")) == .Err(.SlotUsed { slot: 0 })
+        assert (try pool.verify_guest_and_publish(0, sum, "sum_bytes", .SliceU8)) == .Err(.SlotUsed { slot: 0 })
+        // The slot is judged before the object, which is garbage here.
+        assert (try pool.verify_and_publish(0, [], [], .U64U64, "")) == .Err(.SlotUsed { slot: 0 })
+        for slot in [4u64, MAX_SLOTS, std.u64.MAX] {
+            assert (try pool.verify_and_publish(slot, [], [], .U64U64, "")) == .Err(.NoSuchSlot { slot })
+            assert (try pool.verify_guest_and_publish(slot, mix, "mix", .U64U64)) == .Err(.NoSuchSlot { slot })
+        }
+        assert slot_contents(pool, 0)? == image && Linux.fcntl(pool.fds[0], F_GET_SEALS, 0).to_u64() & ALL_SEALS == ALL_SEALS
+        for slot in 1..4 { assert is_untouched(pool, slot)? }
+
+        // `pwrite64` fails, because the slot is sealed against writing already.
+        assert Linux.fcntl(pool.fds[1], F_ADD_SEALS, F_SEAL_WRITE) == 0
+        assert (try pool.verify_and_publish(1, mix.elf, mix.cert, .U64U64, "mix")) == .Err(.Syscall { call: "pwrite64", errno: EPERM })
+        assert pool.used[1] && slot_contents(pool, 1)? == empty_slot(4096)
+        // Sealing fails, because the slot is still mapped for writing.
+        let page = check_sys("mmap", Linux.mmap(4096, PROT_READ | PROT_WRITE, MAP_SHARED, pool.fds[2]))?
+        assert (try pool.verify_and_publish(2, mix.elf, mix.cert, .U64U64, "mix")) == .Err(.Syscall { call: "fcntl(F_ADD_SEALS)", errno: 16 }) // EBUSY
+        assert Linux.munmap(page, 4096) == 0 && pool.used[2]
+        for slot in 1u64..3 { assert (try pool.verify_and_publish(slot, mix.elf, mix.cert, .U64U64, "mix")) == .Err(.SlotUsed { slot }) }
+        assert is_untouched(pool, 3)? && pool.free_slot() == .Some(3)
+
+        // Lean accepts this one, but it does not fit.
+        let source = "target x86_64;\n\nexport proc big(a: u64, b: u64) -> u64 {\n  lease x: u64 = a;\n"
+        for _ in 0..300 { source.push("  x = (x ^ b) * 6364136223846793005 + (x >> 17);\n") }
+        source.push("  return x;\n}\n")
+        let big = compile_source(std.bytes.of_str(source), "big", .U64U64)?
+        let size = find_code(big.elf, "big")?.size
+        assert size > 4096
+        assert (try pool.verify_and_publish(3, big.elf, big.cert, .U64U64, "big")) == .Err(.TooLarge { size, slot_bytes: 4096 })
+        assert is_untouched(pool, 3)?
+    }
+}
+
+// Rewrite one byte of a file, back and forth, until the peer closes the socket.
+@budget(max_heap_allocs: 0)
+priv fn keep_rewriting(sock: i64, broker: i64, fd: i64, at: u64, good: u8, bad: u8) needs { Linux } fails { JitError } {
+    let _ = check_sys("close", Linux.close(broker))?
+    let started = Message {}
+    started.send(sock)?
+    let block: [u8; 160] = [0; 160]
+    while true {
+        for _ in 0..64 {
+            let _ = check_sys("pwrite64", Linux.pwrite(fd, [bad], at))?
+            let _ = check_sys("pwrite64", Linux.pwrite(fd, [good], at))?
+        }
+        put_le(mut block, IOV_COUNT, 8, 1)
+        put_le(mut block, IOV_LEN, 8, PAYLOAD_BYTES)
+        if Linux.recvmsg(sock, mut block, 0x40) != -11 { return } // MSG_DONTWAIT, EAGAIN
+    }
+}
+
+@timeout(ms: 60000)
+test "a slot gets the bytes Lean checked while another process rewrites the object" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let guest = compile_guest("wasm_three_slices", region_shape())?
+        let want = slot_image(verify_guest(guest, "wasm_three_slices", region_shape())?, 4096)
+        let code = find_code(guest.elf, "wasm_three_slices")?
+        let fd = check_sys("memfd_create", Linux.memfd_create(c"object", MFD_CLOEXEC))?.to_i64()
+        defer Linux.close(fd)
+        write_all(fd, guest.elf)?
+        // The last byte of the code, `ret`. A NOP there runs on into the traps.
+        let at = code.start + code.size - 1
+        assert guest.elf[at] == 0xc3
+        let pool = SlotPool.create(32, 4096)?
+        defer SlotPool.close(move pool)
+        let (broker, writer) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try keep_rewriting(writer, broker, fd, at, 0xc3, 0x90)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(writer)
+        let _ = Message.recv(broker)?
+        // This process sees each write at once, through a mapping of the file.
+        let object = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("/proc/self/fd/$fd"))?
+        defer std.ReadMap.close(move object) ?? ()
+        for slot in 0..32 {
+            // Lean refuses the copies it gets in between. The slot stays free.
+            while !pool.used[slot] {
+                match try pool.verify_and_publish(slot, object.view_of(), guest.cert, region_shape(), "wasm_three_slices") {
+                    .Ok(ready) => assert ready.slot == slot
+                    .Err(e) => assert e is .Rejected { .. }
+                }
+            }
+            assert slot_contents(pool, slot)? == want
+        }
+        let _ = Linux.close(broker)
+        assert wait_child(pid)? == 0
+    }
+}
+
+// More test-only probes. The first is rt_sigaction(rdi, rsi, NULL, 8) and the
+// second is prctl(rdi, rsi).
+const SIGNAL_PROBES: [u8; 24] = [
+    0xb8, 13, 0, 0, 0, 0x31, 0xd2, 0x41, 0xba, 8, 0, 0, 0, 0x0f, 0x05, 0xc3,
+    0xb8, 157, 0, 0, 0, 0x0f, 0x05, 0xc3,
+]
+
+// Jump into a slot that has no code yet. Only a trap can end this well.
+@budget(max_heap_allocs: 0)
+priv fn run_unpublished(sock: i64, broker: i64, pool: SlotPool, filter: [u8], probes: u64, offset: u64) needs { Linux } fails { JitError } {
+    // Undo the test runner's own SIGTRAP handler, so the kernel ends the process
+    // and reports why. PR_SET_DUMPABLE = 0 keeps crash reporters out of it.
+    let default: [u64; 4] = [0; 4]
+    let _ = check_sys("rt_sigaction", Linux.call_u64_u64(probes, 5, Linux.address_u64(default)).to_i64())?
+    let _ = check_sys("prctl(PR_SET_DUMPABLE)", Linux.call_u64_u64(probes + 16, 4, 0).to_i64())?
+    pool.drop_inherited()?
+    let _ = check_sys("close", Linux.close(broker))?
+    let slots = CodeSlots.recv(sock)?
+    defer slots.unmap()
+    enter_sandbox(filter)?
+    let locked = Message {}
+    locked.send(sock)?
+    let _ = Linux.call_u64_u64(slots.bases[1] + offset, 0, 0)
+}
+
+@timeout(ms: 60000)
+test "a tab that jumps into an unpublished slot dies of SIGTRAP, wherever it lands" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let fd = check_sys("memfd_create", Linux.memfd_create(c"signal_probes", MFD_CLOEXEC | MFD_ALLOW_SEALING))?.to_i64()
+        defer Linux.close(fd)
+        write_and_seal(fd, SIGNAL_PROBES)?
+        let probes = check_sys("mmap", Linux.mmap(4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd))?
+        defer Linux.munmap(probes, 4096)
+        let mix = compile_guest("mix", .U64U64)?
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        for offset in [0u64, 1, 4096, SLOT_BYTES - 1] {
+            let pool = SlotPool.create(2, SLOT_BYTES)?
+            defer SlotPool.close(move pool)
+            for slot in 0..2 { assert is_untouched(pool, slot)? }
+            // Code in the slot before it changes nothing.
+            let _ = pool.verify_and_publish(0, mix.elf, mix.cert, .U64U64, "mix")?
+            let (broker, tab) = open_channel()?
+            let pid = check_sys("fork", Linux.fork())?.to_i64()
+            if pid == 0 {
+                let done = try run_unpublished(tab, broker, pool, filter, probes, offset)
+                let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+            }
+            let _ = Linux.close(tab)
+            defer Linux.close(broker)
+            pool.send(broker)?
+            let _ = Message.recv(broker)? // it is locked down and about to jump
+            assert wait_child(pid)? == 5 // killed by SIGTRAP
+            assert is_untouched(pool, 1)?
+        }
     }
 }

@@ -59,6 +59,15 @@ def dp4a (signed : Bool) (a b acc : Nat) : Nat :=
   let product := fun i => byteLane signed a i * byteLane true b i
   (((acc : Int) + product 0 + product 1 + product 2 + product 3) % (2^32)).toNat
 
+/-- The value an atomic leaves in memory. The instruction returns `old`. -/
+def Atom.eval (op : Atom) (old x y : Nat) : Nat :=
+  match op with
+  | .add => (old + x) % 2^32
+  | .min => Nat.min old (x % 2^32)
+  | .max => Nat.max old (x % 2^32)
+  | .or => (old ||| x) % 2^32
+  | .cas => if old = x % 2^32 then y % 2^32 else old
+
 inductive Tri where
   | sel | dotS | dotU
   deriving DecidableEq, Repr
@@ -137,6 +146,7 @@ inductive Act where
   | branch (p : PtxReg) (yes no : Nat)
   | sync (ds : List PtxReg)
   | mem (write : Bool) (sp : Space) (t : PtxType) (addr : PtxReg) (ds : List PtxReg)
+  | atomic (op : Atom) (d addr : PtxReg) (x y : Term)
   | divide (t : PtxType) (d : PtxReg) (x y : Term) (rem : Bool)
   | ret | fault
   deriving Repr
@@ -201,6 +211,12 @@ def lower (m : PtxModule) (pc : Nat) : PtxInsn → Act
       | some (.positive r) => .branch r to (pc+1)
       | some (.negative r) => .branch r (pc+1) to
   | .mem w s t a ds => .mem w s t a (if w then [] else ds)
+  | .atom op d a args =>
+    match op,args.mapM (arg m) with
+    | .cas,some [x,y] => .atomic .cas d a x y
+    | .cas,_ => .fault
+    | op,some [x] => .atomic op d a x (.num 0)
+    | _,_ => .fault
   | .param .u64 d name =>
     let n := ((name.drop 6).dropEnd 4).toString
     if name == "param_" ++ n ++ "_ptr" then .assign d (.base n)
@@ -243,6 +259,7 @@ def fetch (m : PtxModule) (pc : Nat) : Act :=
 
 inductive Event where
   | access (sp : Space) (addr : Nat) (t : PtxType) (write : Bool)
+  | atomic (op : Atom) (addr x y : Nat)
   | divide (divisor : Nat) (overflow : Bool)
   | sync (pc : Nat)
   | localOp
@@ -272,6 +289,9 @@ def advance (u : Input) (pc : Nat) (r data : Regs) : Act → Option (Event × Na
   | .branch p yes no => some (.localOp,if r p ≠ 0 then yes else no,r)
   | .sync ds => some (.sync pc,pc+1,overwrite r ds data)
   | .mem w sp t a ds => some (.access sp (r a) t w,pc+1,overwrite r ds data)
+  -- The word read is opaque: other lanes and groups may have updated it.
+  | .atomic op d a x y =>
+    some (.atomic op (r a) (x.eval u.real r) (y.eval u.real r),pc+1,overwrite r [d] data)
   | .divide t d x y rem =>
     let result := if t == .u32 then
         put r d ((if rem then Bin.rem32 else Bin.div32).eval (x.eval u.real r) (y.eval u.real r))
@@ -285,6 +305,13 @@ inductive Executes (m : PtxModule) (u : Input) (data : Oracle) :
       (h : advance u pc r (data k) (fetch m pc) = some (e,dest,s))
       (rest : Executes m u data (k+1) dest s es) :
       Executes m u data k pc r (e :: es)
+
+/-- Little-endian 32-bit word of a byte-addressed memory. -/
+def loadWord (mem : Nat → UInt8) (p : Nat) : Nat :=
+  (mem p).toNat + 2^8 * (mem (p+1)).toNat + 2^16 * (mem (p+2)).toNat + 2^24 * (mem (p+3)).toNat
+
+def storeWord (mem : Nat → UInt8) (p v : Nat) : Nat → UInt8 := fun q =>
+  if p ≤ q ∧ q < p + 4 then UInt8.ofNat (v / 2^(8*(q-p))) else mem q
 
 structure PtxMachine (n : Nat) where
   remaining : Fin n → List Event
@@ -300,7 +327,42 @@ def PtxMachine.commit {n} (s : PtxMachine n) (e : Event) (data : Nat → UInt8) 
       if w && start ≤ p && p < start + t.bytes then data (p - start) else old p
     if sp == .shared then {s with sharedMem := update s.sharedMem}
     else {s with globalMem := update s.globalMem}
+  | .atomic op p x y =>
+    {s with globalMem := storeWord s.globalMem p (op.eval (loadWord s.globalMem p) x y)}
   | _ => s
+
+theorem loadWord_lt (mem : Nat → UInt8) (p : Nat) : loadWord mem p < 2^32 := by
+  have := (mem p).toNat_lt
+  have := (mem (p+1)).toNat_lt
+  have := (mem (p+2)).toNat_lt
+  have := (mem (p+3)).toNat_lt
+  unfold loadWord
+  omega
+
+theorem load_store (mem : Nat → UInt8) (p v : Nat) :
+    loadWord (storeWord mem p v) p = v % 2^32 := by
+  simp [loadWord,storeWord,show ∀ k, p + k - p = k by omega]
+  omega
+
+theorem Atom.eval_lt (op : Atom) {old : Nat} (x y : Nat) (h : old < 2^32) :
+    op.eval old x y < 2^32 := by
+  cases op <;> simp only [Atom.eval,Nat.min_def,Nat.max_def] <;> (try split) <;> omega
+
+/-- An atomic replaces exactly its own word, by one indivisible step. -/
+theorem commit_atomic_word {n} (s : PtxMachine n) (op : Atom) (p x y : Nat) (data : Nat → UInt8) :
+    loadWord (s.commit (.atomic op p x y) data).globalMem p =
+      op.eval (loadWord s.globalMem p) x y :=
+  (load_store ..).trans (Nat.mod_eq_of_lt (op.eval_lt x y (loadWord_lt ..)))
+
+theorem commit_atomic_frame {n} (s : PtxMachine n) (op : Atom) (p x y : Nat) (data : Nat → UInt8) :
+    (s.commit (.atomic op p x y) data).sharedMem = s.sharedMem ∧
+      ∀ q, q < p ∨ p + 4 ≤ q →
+        (s.commit (.atomic op p x y) data).globalMem q = s.globalMem q := by
+  refine ⟨rfl,fun q hq => ?_⟩
+  change storeWord _ _ _ q = _
+  rw [storeWord,ite_eq_right_of_eq_false]
+  simp only [eq_iff_iff,iff_false]
+  omega
 
 /-- Arbitrary interleavings between rendezvous. No lane can cross a barrier
     alone, including when another lane has already returned. -/

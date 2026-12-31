@@ -752,6 +752,10 @@ pub fn step_op(
         }
         .BinOp { dst, op: bop, lhs, rhs } => {
             step_binop(mut st, pr, dst.idx, bop, lhs.idx, rhs.idx, features, span, check_mode, mut diags)
+            // `if p + k < buf.len { buf[p + k] }` guards the first sum and indexes the second.
+            if pr.kind is .Gpu && gpu_same_value(st, pr, def_op, dst.idx, bop, lhs.idx, rhs.idx) is .Some(prev) {
+                st.dbm.set_eq(dst.idx, prev)
+            }
         }
         .Cast { dst, src, to_ty } => {
             step_cast(mut st, pr, dst.idx, src.idx, to_ty, span, check_mode, mut diags)
@@ -803,26 +807,32 @@ pub fn step_op(
         }
         .LoadPoolField { dst, pool, index, byte_index, layout_name, field, offset } => {
             if check_mode {
-                if pr.kind is .Gpu {
-                    diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` load is not supported in `gpu proc`"))
-                }
                 total_checks += 1
-                check_pool_access(st, pool.idx, index.idx, byte_index, layout_name, offset,
-                    idx.field_width(layout_name, field) ?? 0, false, span, mut elided_checks, mut diags)
+                if pr.kind is .Gpu {
+                    check_gpu_field(st, idx, pr, pool.idx, index.idx, byte_index, layout_name, field, offset, dst.idx,
+                        false, span, mut elided_checks, mut diags)
+                } else {
+                    check_pool_access(st, pool.idx, index.idx, byte_index, layout_name, offset,
+                        idx.field_width(layout_name, field) ?? 0, false, span, mut elided_checks, mut diags)
+                }
             }
             init_loaded_val(mut st, pr, dst.idx)
-            if st.non_uniform.contains(index.idx) || !st.div_origins.is_empty() {
+            let bcap = st.caps.get_cloned(pool.idx) ?? .RawPtr
+            if st.non_uniform.contains(index.idx) || !st.div_origins.is_empty()
+                || (pr.kind is .Gpu && bcap.is_mutable()) {
                 let _ = st.non_uniform.insert(dst.idx)
             }
         }
         .StorePoolField { pool, index, byte_index, layout_name, field, offset, val } => {
             if check_mode {
-                if pr.kind is .Gpu {
-                    diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` store is not supported in `gpu proc`"))
-                }
                 total_checks += 1
-                check_pool_access(st, pool.idx, index.idx, byte_index, layout_name, offset,
-                    idx.field_width(layout_name, field) ?? 0, true, span, mut elided_checks, mut diags)
+                if pr.kind is .Gpu {
+                    check_gpu_field(st, idx, pr, pool.idx, index.idx, byte_index, layout_name, field, offset, val.idx,
+                        true, span, mut elided_checks, mut diags)
+                } else {
+                    check_pool_access(st, pool.idx, index.idx, byte_index, layout_name, offset,
+                        idx.field_width(layout_name, field) ?? 0, true, span, mut elided_checks, mut diags)
+                }
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "pool field store", mut diags)
                 check_field_store_pool_tag(st, idx, layout_name, field, val.idx, span, mut diags)
             }
@@ -1297,6 +1307,19 @@ pub fn step_op(
             st.in_flight.wait_gpu()
         }
         .Call { dst, callee, args } => {
+            if mallow.ir.atomic_arity(callee) is .Some(arity) && !idx.proc_by_name.contains(callee) {
+                if check_mode {
+                    total_checks += 1
+                    check_gpu_atomic(st, pr, callee, arity, args, span, mut elided_checks, mut diags)
+                }
+                // Another invocation may update the word first, so the previous
+                // value is bounded only by its type and differs between lanes.
+                if dst is .Some(d) {
+                    init_loaded_val(mut st, pr, d.idx)
+                    let _ = st.non_uniform.insert(d.idx)
+                }
+                return
+            }
             if check_mode {
                 if st.ymm_live && !inline_min_max(idx, callee, args.len())
                     && !((mallow.ir.float_builtin(callee) || callee == "mulhi" || callee == "dp4a_i32" || callee == "dp4a_u32") && !idx.proc_by_name.contains(callee)) {
@@ -2368,6 +2391,118 @@ priv fn check_pool_access(
     }
 }
 
+/// Find an earlier integer sum, difference or product that every path to `d`
+/// has just passed, whose operands are unchanged since and equal those of `d`.
+/// Equal inputs of one type give identical registers, wrapped or not.
+priv fn gpu_same_value(
+    st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u32, u64>, d: u32, op: mallow.syntax.BinOp, lhs: u32, rhs: u32
+) -> Option<u32> {
+    let ty = pr.vals[d.to_u64()].ty
+    if !(op is .Add | .Sub | .Mul) || ty.is_float() || mallow.ir.scalar_prim(ty).is_none() { return .None }
+    let .Some(at) = def_op.get_cloned(d) else { return .None }
+    let bb: u64 = for i in 0..pr.blocks.len() {
+        let start = pr.blocks[i].op_start.to_u64()
+        if start <= at && at < start + pr.blocks[i].op_len.to_u64() { break i }
+    } else { return .None }
+    // Values defined between the candidate and `d`.
+    let newer: Set<u32> = Set.new()
+    // Giving up early only loses precision.
+    let budget: u32 = 256
+    for _ in 0..16 {
+        while at > pr.blocks[bb].op_start.to_u64() {
+            at -= 1
+            budget -= 1
+            if budget == 0 { return .None }
+            if pr.ops[at] is .BinOp { dst, op: prev, lhs: a, rhs: b } && prev == op && dst.idx != d
+                && !newer.contains(dst.idx) && pr.vals[dst.idx.to_u64()].ty == ty
+                && same_operand(st, pr, def_op, newer, a.idx, lhs) && same_operand(st, pr, def_op, newer, b.idx, rhs) {
+                return .Some(dst.idx)
+            }
+            if pr.ops[at].dst_val() is .Some(v) { let _ = newer.insert(v) }
+        }
+        for p in pr.blocks[bb].params { let _ = newer.insert(p.idx) }
+        // Only a sole predecessor is certain to have run immediately before.
+        if bb == 0 { return .None }
+        let from: Option<u64> = .None
+        for e in pr.edges {
+            if e.to.idx.to_u64() == bb {
+                if from.is_some() { return .None }
+                from = .Some(e.from.idx.to_u64())
+            }
+        }
+        let .Some(prev) = from else { return .None }
+        at = pr.blocks[prev].op_start.to_u64() + pr.blocks[prev].op_len.to_u64()
+        bb = prev
+    }
+    .None
+}
+
+/// Whether `old`, as an earlier operation read it, equals `now` as read here.
+priv fn same_operand(
+    st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u32, u64>, newer: Set<u32>, old: u32, now: u32
+) -> bool {
+    if pr.vals[old.to_u64()].ty != pr.vals[now.to_u64()].ty { return false }
+    // Evaluating a literal again cannot change it.
+    if literal_operand(pr, def_op, old) is .Some(x) && literal_operand(pr, def_op, now) is .Some(y) { return x == y }
+    !newer.contains(old) && (old == now || (st.dbm.prove_le(old, now, 0) && st.dbm.prove_le(now, old, 0)))
+}
+
+/// The literal behind `v` and the type it was written in. Every occurrence of
+/// a literal is a separate value, usually cast to the type of its context.
+priv fn literal_operand(pr: mallow.ir.IrProc, def_op: Map<u32, u64>, v: u32) -> Option<(i64, mallow.ir.IrType)> {
+    let .Some(at) = def_op.get_cloned(v) else { return .None }
+    let literal = if pr.ops[at] is .Cast { src, .. } { def_op.get_cloned(src.idx) ?? at } else { at }
+    if pr.ops[literal] is .Const { value, float_text: "", ty, .. } { return .Some((value, ty.clone())) }
+    .None
+}
+
+/// One scalar field of a `buffer<L>` element: the field must be exactly the
+/// one in the frozen layout, inside the stride, in bounds and writable if stored.
+priv fn check_gpu_field(
+    st: BlockInv, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, buf: u32, index: u32,
+    byte_index: Option<mallow.ir.ValId>, layout_name: str, field: str, offset: u32, val: u32,
+    is_write: bool, span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    let .Some(.VramPtr { elem_size, .. }) = st.caps.get_cloned(buf) else {
+        let action = if is_write { "store" } else { "load" }
+        diags.push(mallow.diag.Diag.at("E0366", span, "`pool<$layout_name>` $action is not supported in `gpu proc`"))
+        return
+    }
+    let ty = pr.vals[val.to_u64()].ty
+    let width = idx.field_width(layout_name, field) ?? 0
+    let frozen = idx.field_leaf(layout_name, field) is .Some(leaf) && leaf == ty
+        && ty is .Prim(.U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64 | .F32)
+        && pr.vals[buf.to_u64()].ty is .Buffer { elem_label, .. } && elem_label == layout_name
+    if !frozen || byte_index.is_some() || width == 0 || width != mallow.ir.storage_bytes(ty)
+        || offset.to_u64() + width.to_u64() > elem_size.to_u64() || offset % width != 0 || elem_size % width != 0 {
+        diags.push(mallow.diag.Diag.at("E0341", span, "'$field' is not an aligned scalar field inside one buffer<$layout_name> element"))
+    }
+    check_slice_access(st, buf, index, 1, is_write, span, mut elided, mut diags)
+}
+
+/// Atomics update one element of a writable `buffer<u32>`, which is four-byte
+/// aligned by its stride and the descriptor contract.
+priv fn check_gpu_atomic(
+    st: BlockInv, pr: mallow.ir.IrProc, callee: str, arity: u64, args: Vec<mallow.ir.ValId>,
+    span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    if !(pr.kind is .Gpu) || !(pr.target is .Ptx) {
+        diags.push(mallow.diag.Diag.at("E0366", span, "$callee is only available in `gpu proc`"))
+        return
+    }
+    if args.len() != arity + 2 || !(pr.vals[args[0].idx.to_u64()].ty is .Buffer { elem_label: "u32", elem_size: 4, .. }) {
+        diags.push(mallow.diag.Diag.at("E0341", span, "$callee requires an element of `mut buffer<u32>`"))
+        return
+    }
+    for i in 2..args.len() {
+        if !(pr.vals[args[i].idx.to_u64()].ty is .Prim(.U32)) {
+            diags.push(mallow.diag.Diag.at("E0341", span, "$callee requires u32 operands"))
+        }
+        check_scalar_store_cap(st.caps.get_cloned(args[i].idx) ?? .RawPtr, span, "atomic update", mut diags)
+    }
+    check_slice_access(st, args[0].idx, args[1].idx, 1, true, span, mut elided, mut diags)
+}
+
 priv fn check_typed_ptr(
     st: BlockInv, base: u32, layout_name: str, field: str,
     offset: u32, width: u32, is_write: bool, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>
@@ -2680,6 +2815,10 @@ priv fn check_vec4(
                 diags.push(mallow.diag.Diag.at("E0342", span, "cannot vector-store to read-only buffer"))
             }
             let esz: u64 = if elem_size == 0 { 4 } else { elem_size.to_u64() }
+            // Neither a 12-byte nor a 20-byte element can hold aligned 16-byte vectors.
+            if 16 % esz != 0 && esz % 16 != 0 {
+                diags.push(mallow.diag.Diag.at("E0344", span, "16-byte vector access requires an element size that divides or is a multiple of 16"))
+            }
             let idx_align: u64 = if esz >= 16 { 1 } else { 16 / esz }
             let tn = st.tnums.get_cloned(index) ?? Tnum.unknown()
             if !tn.is_aligned(idx_align) {

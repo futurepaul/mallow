@@ -10,6 +10,7 @@ pub extern service MwCert {
     fn check_arm64_object(policy: [u8], cert: [u8], obj: [u8]) -> u32 = "mw_cert_check_arm64_object"
     fn check_wasm_object(policy: [u8], cert: [u8], wasm: [u8]) -> u32 = "mw_cert_check_wasm_object"
     fn check_ptx(policy: [u8], cert: [u8], ptx: [u8]) -> u32 = "mw_cert_check_ptx"
+    fn certify_protocol(wire: [u8]) -> u32 = "mw_cert_certify_protocol"
     fn copy_last_error(mut buf: [u8]) -> u32 = "mw_cert_copy_last_error"
     fn check_wire(data: [u8]) -> u32 = "mw_cert_check_wire"
 }
@@ -46,6 +47,12 @@ pub fn check_wasm_object_inproc(policy: [u8], cert: [u8], wasm: [u8]) -> MachChe
 pub fn check_ptx_inproc(policy: [u8], cert: [u8], ptx: [u8]) -> MachCheckStatus needs { MwCert } {
     if MwCert.abi_version() != 1 { return .InitError }
     mach_status(MwCert.check_ptx(policy, cert, ptx))
+}
+
+/// Check an MWPR1 certificate. `ProtocolFfi.lean` states what `.Ok` guarantees.
+pub fn certify_protocol_inproc(wire: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.certify_protocol(wire))
 }
 
 /// Read on the checking thread, before the next checker invocation.
@@ -99,8 +106,23 @@ pub fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u64
             }
         }
     }
+    if certify_linked_ownership(modules, root) is .Err(reason) { return .Err(reason) }
     match check_module_x86(modules, root) {
         .Ok(done) => .Ok("LEAN ${certified_message(m, done)}")
         .Err(e) => .Err(e.message)
     }
+}
+
+// The declared protocols and ownership traces of everything the root links. A module
+// without handles sends only its protocols: its submitted buffers are covered by the
+// machine certificate, and a procedure may return one to its caller still in flight.
+priv fn certify_linked_ownership(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<(), str> needs { MwCert } {
+    for index in policy_modules(modules, root) {
+        let source = mallow.syntax.parse_source(modules[index].src).module
+        let handles = uses_handles(source)
+        if !handles && source.protocols.is_empty() { continue }
+        if !handles { source.procs.clear() }
+        if certify_ownership_with_lean(source) is .Err(reason) { return .Err("${modules[index].path}: $reason") }
+    }
+    .Ok(())
 }

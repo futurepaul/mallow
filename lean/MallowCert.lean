@@ -9,3 +9,4 @@ import MallowCert.WasmFfi
 import MallowCert.PtxFfi
 import MallowCert.TvFfi
 import MallowCert.Protocol
+import MallowCert.ProtocolFfi

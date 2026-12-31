@@ -3,8 +3,8 @@ namespace mallow.verify
 // Affine ownership for `own<T>`, `shared<T>`, typed channels and pool slots.
 //
 // Every handle is one region of the Ownership protocol. The tables below are the
-// ones proved exclusive in lean/MallowCert/Protocol.lean, and own_tests.blood
-// compares the two texts. This file decides which transition each statement
+// ones proved exclusive in lean/MallowCert/Protocol.lean, which generates
+// protocol_gen.blood. This file decides which transition each statement
 // takes and follows the state of every handle along every path. The tables
 // answer the rest: what a state permits, what may follow it and where a scope
 // may leave it. The flow analysis itself is ordinary tested code, not a proof.
@@ -20,38 +20,19 @@ namespace mallow.verify
 // Extern procedures are trusted to do what their signature says, and to keep no
 // pointer they were lent.
 
-pub const OWNERSHIP_PROTOCOL: str = """
-    protocol Ownership {
-      roles: Owner, Transit, Shared;
-      states: Owned { Owner: rw } | InFlight | Frozen { Shared: ro } | Freed;
-      terminal: InFlight, Frozen, Freed;
-      transition send: Owner(Owned -> InFlight);
-      transition recv: Owner(InFlight -> Owned);
-      transition freeze: Owner(Owned -> Frozen);
-      transition destroy: Owner(Owned -> Freed);
-    }
-    """
+// Every accepted module can also be certified. `certify_ownership_with_lean` walks the
+// program again, writes down what each handle, pool slot and I/O buffer goes through on
+// every path, and lets the linked Lean checker replay it over the same tables.
 
-pub const SLOT_POOL_PROTOCOL: str = """
-    protocol SlotPool {
-      roles: Pool, Holder;
-      states: Empty { Holder: rw } | Occupied { Pool: rw };
-      terminal: Empty, Occupied;
-      transition pool_put: Holder(Empty -> Occupied);
-      transition pool_take: Holder(Occupied -> Empty);
-    }
-    """
-
-// Positions in the tables above.
-priv const OWNER: u64 = 0
-priv const READER: u64 = 2
+priv const OWNER: u64 = OWNERSHIP_ROLE_OWNER
+priv const READER: u64 = OWNERSHIP_ROLE_SHARED
 priv const NO_ROLE: u64 = 99
-priv const OWNED: u64 = 0
-priv const IN_FLIGHT: u64 = 1
-priv const FROZEN: u64 = 2
-priv const HOLDER: u64 = 1
-priv const SLOT_EMPTY: u64 = 0
-priv const SLOT_OCCUPIED: u64 = 1
+priv const OWNED: u64 = OWNERSHIP_STATE_OWNED
+priv const IN_FLIGHT: u64 = OWNERSHIP_STATE_IN_FLIGHT
+priv const FROZEN: u64 = OWNERSHIP_STATE_FROZEN
+priv const HOLDER: u64 = SLOT_POOL_ROLE_HOLDER
+priv const SLOT_EMPTY: u64 = SLOT_POOL_STATE_EMPTY
+priv const SLOT_OCCUPIED: u64 = SLOT_POOL_STATE_OCCUPIED
 
 @derive(Copy, Eq)
 priv enum Hold {
@@ -87,6 +68,8 @@ priv struct Flow {
     live: bool = true
     locals: Vec<Local> = []
     slot: Option<SlotFact> = .None
+    paths: Vec<OwnPath> = []    // empty unless the walk is recording
+    crowded: bool = false       // paths were dropped, so nothing may be certified
 }
 
 priv struct Branches {
@@ -121,8 +104,8 @@ priv struct OwnSignature {
 }
 
 priv struct OwnChecker {
-    table: ProtocolSpec
-    pool: ProtocolSpec
+    table: ProtocolTable
+    pool: ProtocolTable
     signatures: Map<str, OwnSignature>
     flow: Flow = Flow {}
     loops: Vec<LoopExits> = []
@@ -131,6 +114,24 @@ priv struct OwnChecker {
     quiet: u64 = 0  // above zero while a loop is still converging
     kept: Vec<bool> = []    // while inferring: parameters whose pointer escaped
     diags: Vec<mallow.diag.Diag> = []
+    // Used only while recording.
+    recording: bool = false
+    tables: Vec<ProtocolTable> = []
+    site: u64 = 0           // statement being walked
+    proc_name: str = ""
+    covered: Set<EventKey>  // events of the finished traces
+    traces: Vec<OwnTrace> = []
+    fault: str = ""         // why no certificate can be given
+}
+
+// Where a value of handle type comes from.
+@derive(Copy, Eq)
+priv enum Origin {
+    Fresh           // a call or parameter: a region nobody has seen before
+    Channel         // received
+    Slot(bool)      // taken from a pool slot; true when the slot was known to be full
+    Moved(u64)      // the region of another variable
+    Arrived         // already the path's `held` region
 }
 
 priv struct Value {
@@ -138,16 +139,20 @@ priv struct Value {
     loans: Vec<u64> = []
     fresh: bool = false         // a new own<T> or Option<T> that needs a home
     bare: Option<u64> = .None   // an own<T> variable named without `move`
+    origin: Origin = .Fresh
 }
 
-priv fn builtin_protocol(text: str) -> ProtocolSpec {
-    let parsed = mallow.syntax.parse_source(text)
-    assert parsed.diags.is_empty()
-    match protocol_spec(parsed.module.protocols[0]) {
-        .Ok(s) => s
-        // An empty table permits nothing, so a broken table rejects everything.
-        .Err(reason) => ProtocolSpec { name: reason, states: [], slots: 1, transitions: [], final_states: [] }
+/// Undeclared states and roles hold no permission.
+pub fn ProtocolTable.access_of(t: ProtocolTable, state: u64, role: u64) -> RoleAccess {
+    if state < t.access.len() && role < t.access[state].len() { t.access[state][role] } else { .None }
+}
+
+/// The state after `role` performs `action` in `state`, or `.None` if it may not.
+pub fn ProtocolTable.next_state(t: ProtocolTable, role: u64, state: u64, action: str) -> Option<u64> {
+    for s in t.transitions {
+        if s.name == action && s.actor == role && s.from_state == state { return .Some(s.to_state) }
     }
+    .None
 }
 
 // ---------------------------------------------------------------------------
@@ -280,8 +285,9 @@ priv fn missing_move(mut ck: OwnChecker, idx: u64, span: mallow.diag.Span) {
 }
 
 // `via` names the view when the access does not go through the handle itself.
-priv fn require_access(mut ck: OwnChecker, idx: u64, want: ProtocolAccess, span: mallow.diag.Span, via: str) {
+priv fn require_access(mut ck: OwnChecker, idx: u64, want: RoleAccess, span: mallow.diag.Span, via: str) {
     let l = ck.flow.locals[idx].clone()
+    record(mut ck, idx, .Access(want), l.role, span)
     let what = if via.is_empty() { "'${l.name}'" } else { "'$via', a view of '${l.name}'" }
     let comma = if via.is_empty() { "" } else { "," }
     match l.hold {
@@ -341,6 +347,7 @@ priv fn transfer_handle(
         report(mut ck, "E0376", span, "cannot move '$name' of type '${l.ty}'", help)
         return .None
     }
+    record(mut ck, idx, .Step(action.clone()), OWNER, span)
     let next: Option<u64> = .None
     match l.hold {
         .Reported => {}
@@ -376,7 +383,7 @@ priv fn transfer_handle(
 priv fn unsettled(ck: OwnChecker, l: Local) -> bool {
     if l.role != OWNER { return false }
     match l.hold {
-        .At(s) => !ck.table.final_states.contains(s)
+        .At(s) => !ck.table.terminal.contains(s)
         .Split(_) => true
         .Reported => false
     }
@@ -411,29 +418,29 @@ priv fn drop_locals(mut ck: OwnChecker, base: u64) {
     }
     if ck.flow.slot is .Some(f) && (f.pool >= base || (f.index ?? 0) >= base) { ck.flow.slot = .None }
     ck.flow.locals.truncate(base)
+    for i in 0..ck.flow.paths.len() { ck.flow.paths[i].forget(base) }
 }
 
 // ---------------------------------------------------------------------------
 // Joining paths
 // ---------------------------------------------------------------------------
 
-// States that permit the owner the same and may equally be left at scope exit.
-priv fn equivalent(t: ProtocolSpec, a: u64, b: u64) -> bool {
-    a == b || (t.access_of(a, OWNER) == t.access_of(b, OWNER)
-        && t.final_states.contains(a) == t.final_states.contains(b))
+// States that permit `role` the same and may equally be left at scope exit.
+priv fn equivalent(t: ProtocolTable, role: u64, a: u64, b: u64) -> bool {
+    a == b || (t.access_of(a, role) == t.access_of(b, role) && t.terminal.contains(a) == t.terminal.contains(b))
 }
 
-priv fn join_hold(t: ProtocolSpec, a: Hold, b: Hold) -> Hold {
+priv fn join_hold(t: ProtocolTable, a: Hold, b: Hold) -> Hold {
     match (a, b) {
         (.Reported, _) => .Reported
         (_, .Reported) => .Reported
-        (.At(x), .At(y)) => if equivalent(t, x, y) { a } else { .Split(false) }
+        (.At(x), .At(y)) => if equivalent(t, OWNER, x, y) { a } else { .Split(false) }
         (.Split(_), _) => a
         (_, .Split(_)) => b
     }
 }
 
-priv fn join(t: ProtocolSpec, move a: Flow, move b: Flow) -> Flow {
+priv fn join(t: ProtocolTable, move a: Flow, move b: Flow) -> Flow {
     if !a.live { return b }
     if !b.live { return a }
     for i in 0..std.num.min(a.locals.len(), b.locals.len()) {
@@ -449,11 +456,12 @@ priv fn join(t: ProtocolSpec, move a: Flow, move b: Flow) -> Flow {
         if a.locals[i].expired.is_empty() { a.locals[i].expired = b.locals[i].expired.clone() }
     }
     if a.slot != b.slot { a.slot = .None }
+    join_paths(t, mut a, b)
     a
 }
 
 priv fn settled_loop(a: Flow, b: Flow) -> bool {
-    if a.live != b.live || a.slot != b.slot { return false }
+    if a.live != b.live || a.slot != b.slot || a.paths.len() != b.paths.len() { return false }
     for i in 0..std.num.min(a.locals.len(), b.locals.len()) {
         if a.locals[i].hold != b.locals[i].hold || a.locals[i].loans.len() != b.locals[i].loans.len()
             || a.locals[i].expired != b.locals[i].expired { return false }
@@ -474,8 +482,8 @@ priv fn moved_name(m: mallow.syntax.Module, e: mallow.syntax.ExprId) -> Option<(
     .None
 }
 
-priv fn own_value(ty: str) -> Value {
-    Value { ty: ty.clone(), fresh: true }
+priv fn own_value(ty: str, origin: Origin) -> Value {
+    Value { ty: ty.clone(), fresh: true, origin }
 }
 
 // Refuse a handle where an ordinary value belongs.
@@ -496,7 +504,7 @@ priv fn operand(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.Ex
 }
 
 // The base of `.field`, `[i]` or `&`. Reaching through a handle borrows it for `want`.
-priv fn eval_base(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: ProtocolAccess) -> Value {
+priv fn eval_base(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: RoleAccess) -> Value {
     let x = m.exprs[e.idx.to_u64()]
     if x.kind is .Paren(inner) { return eval_base(m, mut ck, inner, want) }
     if x.kind is .Ident(name) && lookup(ck, name) is .Some(i) && ck.flow.locals[i].role != NO_ROLE {
@@ -512,15 +520,18 @@ priv fn eval_base(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.
 }
 
 // A field or element, with every handle it lies in, even when it is a scalar.
-priv fn eval_place(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: ProtocolAccess) -> Value {
+priv fn eval_place(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: RoleAccess) -> Value {
     match m.exprs[e.idx.to_u64()].kind {
         .Field { base, field } => {
             let v = eval_base(m, mut ck, base, want)
+            // A length is part of the slice, not of the memory behind it.
+            if field != "len" || !is_sequence(pointee(v.ty)) { record_io_access(m, mut ck, base, want) }
             Value { ty: field_type(m, v.ty, field), loans: v.loans }
         }
         .Index { base, index } => {
             let v = eval_base(m, mut ck, base, want)
             let _ = operand(m, mut ck, index)
+            record_io_access(m, mut ck, base, want)
             Value { ty: element_text(pointee(v.ty)), loans: v.loans }
         }
         .Paren(inner) => eval_place(m, mut ck, inner, want)
@@ -533,7 +544,7 @@ priv fn scalar(ty: str) -> Value {
 }
 
 priv fn eval(
-    m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: ProtocolAccess = .Read
+    m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: RoleAccess = .Read
 ) -> Value {
     let x = m.exprs[e.idx.to_u64()]
     match x.kind {
@@ -595,7 +606,7 @@ priv fn eval_place_or_base(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallo
     eval_base(m, mut ck, e, .Read)
 }
 
-priv fn eval_name(mut ck: OwnChecker, name: str, span: mallow.diag.Span, want: ProtocolAccess) -> Value {
+priv fn eval_name(mut ck: OwnChecker, name: str, span: mallow.diag.Span, want: RoleAccess) -> Value {
     let found = lookup(ck, name)
     let .Some(i) = found else { return Value {} }
     let l = ck.flow.locals[i].clone()
@@ -603,7 +614,7 @@ priv fn eval_name(mut ck: OwnChecker, name: str, span: mallow.diag.Span, want: P
         // The expander names the result of an inlined call exactly once.
         if name.starts_with("__inl_") {
             let _ = transfer_handle(mut ck, name, span, "send", "moved", "")
-            return own_value(l.ty)
+            return own_value(l.ty, .Moved(i))
         }
         return Value { ty: l.ty, bare: .Some(i) }
     }
@@ -612,7 +623,7 @@ priv fn eval_name(mut ck: OwnChecker, name: str, span: mallow.diag.Span, want: P
         ck.flow.locals[i].expired = ""
     }
     for h in l.loans { require_access(mut ck, h, want, span, name) }
-    Value { ty: l.ty, loans: l.loans }
+    Value { ty: l.ty, loans: l.loans, origin: if l.role == READER { .Moved(i) } else { .Fresh } }
 }
 
 // A condition used as a value: run both outcomes and merge them.
@@ -686,7 +697,10 @@ priv fn eval_some(
         report(mut ck, "E0376", span, "`is .Some` needs the result of chan_try_recv or pool_take", "")
         ck.flow.locals.push(Local { name, ty: "", decl: bind.span, at: bind.span })
     } else {
+        arrive(mut ck, v.origin, ty, bind.span)
         push_value(mut ck, name, ty, bind.span)
+        // Nothing came out, so the slot was empty.
+        if v.origin is .Slot(_) { open_slot(mut no, SLOT_EMPTY) }
     }
     Branches { yes: take_flow(mut ck), no }
 }
@@ -777,11 +791,17 @@ priv fn try_transfer(
         }
         return .Some(same_on_both(mut ck))
     }
-    let certain = known && slot_is(ck, key, SLOT_EMPTY)
+    let empty = slot_is(ck, key, SLOT_EMPTY)
+    let full = slot_is(ck, key, SLOT_OCCUPIED)
+    let certain = known && empty
     let kept = ck.flow.clone()
     let moved = transfer_handle(mut ck, name, move_span, "send", consuming_phrase(callee), elem)
     if moved is .Some(h) && ck.flow.locals[h].hold is .Reported { kept.locals[h].hold = .Reported }
+    if !to_pool && moved is .Some(h) { mark_sent(mut ck, h) }
     if to_pool {
+        if !empty { open_slot(mut ck.flow, SLOT_EMPTY) }
+        if !full { open_slot(mut kept, SLOT_OCCUPIED) }
+        record_slot(mut ck, "pool_put", move_span)
         // Success filled the slot. Refusal means it was full already.
         set_slot(mut ck, key, ck.pool.next_state(HOLDER, SLOT_EMPTY, "pool_put") ?? SLOT_OCCUPIED)
         kept.slot = ck.flow.slot
@@ -810,16 +830,16 @@ priv fn eval_receive(
         set_slot(mut ck, key, ck.pool.next_state(HOLDER, SLOT_OCCUPIED, "pool_take") ?? SLOT_EMPTY)
     }
     if elem.is_empty() { return Value {} }
-    own_value(if certain { elem } else { "Option<$elem>" })
+    own_value(if certain { elem } else { "Option<$elem>" }, if callee == "pool_take" { .Slot(certain) } else { .Channel })
 }
 
 priv fn eval_call(
     m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, name: str,
-    args: Vec<mallow.syntax.ExprId>, span: mallow.diag.Span, want: ProtocolAccess
+    args: Vec<mallow.syntax.ExprId>, span: mallow.diag.Span, want: RoleAccess
 ) -> Value {
     if moved_name(m, e) is .Some((x, at)) {
         let moved = transfer_handle(mut ck, x, at, "send", "moved", "")
-        return if moved is .Some(i) { own_value(ck.flow.locals[i].ty) } else { Value {} }
+        return if moved is .Some(i) { own_value(ck.flow.locals[i].ty, .Moved(i)) } else { Value {} }
     }
     if name == ".some" {
         report(mut ck, "E0376", span, "`is .Some` belongs directly in an if or while condition", "")
@@ -855,6 +875,7 @@ priv fn eval_plain_call(
     let lent: Vec<u64> = []
     let moved: Vec<u64> = []
     let frozen: str = ""
+    let source: Origin = .Arrived
     for i in 0..args.len() {
         let param = OwnParam { name: "", ty: "", is_move: builtin && i == 0 }
         if sig is .Some(s) && i < s.params.len() { param = s.params[i].clone() }
@@ -868,7 +889,10 @@ priv fn eval_plain_call(
                 if param.is_move { param.ty.clone() } else { "" })
             if taken is .Some(h) {
                 if !param.is_move && ck.quiet == 0 { ck.flow.locals[h].hold = .Reported }
-                if builtin { frozen = element_text(ck.flow.locals[h].ty) }
+                if builtin {
+                    frozen = element_text(ck.flow.locals[h].ty)
+                    source = .Moved(h)
+                }
                 moved.push(h)
             }
             continue
@@ -878,13 +902,20 @@ priv fn eval_plain_call(
         let v = eval(m, mut ck, args[i], if writes { .ReadWrite } else { .Read })
         if v.fresh && param.is_move && (v.ty == param.ty || builtin) {
             frozen = element_text(v.ty)
+            arrive(mut ck, v.origin, v.ty, at)
+            record_held(mut ck, consuming_action(callee), at)
             continue
         }
         plain_use(mut ck, v, at)
         if param.is_move && !v.fresh && v.bare.is_none() {
             report(mut ck, "E0376", at, "'$callee' takes ownership of argument ${i + 1}; pass `move handle`", "")
         }
-        if (callee == "io_submit" || callee == "io_reclaim") && !v.loans.is_empty() { refuse_io(mut ck, v, at) }
+        if callee == "io_submit" || callee == "io_reclaim" {
+            if !v.loans.is_empty() { refuse_io(mut ck, v, at) }
+            if !is_scalar_type(m, v.ty) { record_io(m, mut ck, args[i], callee) }
+        } else {
+            record_io_access(m, mut ck, args[i], if writes { .ReadWrite } else { .Read })
+        }
         if param.keeps {
             note_kept(mut ck, v)
             for h in v.loans {
@@ -906,10 +937,10 @@ priv fn eval_plain_call(
         }
     }
     if builtin {
-        return if callee == "freeze" && !frozen.is_empty() { Value { ty: "shared<$frozen>" } } else { scalar("void") }
+        return if callee == "freeze" && !frozen.is_empty() { Value { ty: "shared<$frozen>", origin: source } } else { scalar("void") }
     }
     let .Some(s) = sig else { return Value { loans: lent } }
-    if is_own_type(s.ret) { return own_value(s.ret) }
+    if is_own_type(s.ret) { return own_value(s.ret, .Fresh) }
     if s.ret.is_empty() { return scalar("void") }
     if is_scalar_type(m, s.ret) || is_handle_type(s.ret) { return Value { ty: s.ret.clone() } }
     Value { ty: s.ret.clone(), loans: lent }
@@ -933,7 +964,8 @@ priv fn refuse_io(mut ck: OwnChecker, v: Value, span: mallow.diag.Span) {
 // Statements
 // ---------------------------------------------------------------------------
 
-// Bring a value of a known type into scope, owned if it is a handle.
+// Bring a value of a known type into scope, owned if it is a handle. While
+// recording, the caller first makes a handle `arrive`.
 priv fn push_value(mut ck: OwnChecker, name: str, ty: str, span: mallow.diag.Span) {
     let l = Local { name: name.clone(), ty: ty.clone(), decl: span, at: span, by: "received" }
     if is_own_type(ty) { l.role = OWNER }
@@ -941,14 +973,16 @@ priv fn push_value(mut ck: OwnChecker, name: str, ty: str, span: mallow.diag.Spa
         l.role = READER
         l.hold = .At(FROZEN)
     }
+    let role = l.role
     ck.flow.locals.push(l)
+    if role != NO_ROLE { bind_held(mut ck, ck.flow.locals.len() - 1) }
 }
 
 // An initializer, assigned value or result. `by` describes where `move x` goes.
 priv fn eval_source(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, by: str) -> Value {
     if moved_name(m, e) is .Some((name, span)) {
         let moved = transfer_handle(mut ck, name, span, "send", by, "")
-        return if moved is .Some(i) { own_value(ck.flow.locals[i].ty) } else { Value {} }
+        return if moved is .Some(i) { own_value(ck.flow.locals[i].ty, .Moved(i)) } else { Value {} }
     }
     let v = eval(m, mut ck, e)
     let span = m.exprs[e.idx.to_u64()].span
@@ -966,6 +1000,7 @@ priv fn lease_stmt(
     init: Option<mallow.syntax.ExprId>, span: mallow.diag.Span
 ) {
     let .Some(e) = init else {
+        for p in 0..ck.flow.paths.len() { ck.flow.paths[p].held = .None }
         push_value(mut ck, name, declared, span)
         let i = ck.flow.locals.len() - 1
         if ck.flow.locals[i].role == OWNER {
@@ -981,6 +1016,8 @@ priv fn lease_stmt(
     if mismatch && ck.diags.len() == before {
         report(mut ck, "E0376", span, "'$name' is declared '$ty' but its value is '${v.ty}'", "")
     }
+    let handle = is_own_type(ty) || ty.starts_with("shared<")
+    if handle { arrive(mut ck, v.origin, ty, span) }
     push_value(mut ck, name, ty, span)
     let i = ck.flow.locals.len() - 1
     if ck.flow.locals[i].role == OWNER && (!v.fresh || mismatch) && ck.quiet == 0 { ck.flow.locals[i].hold = .Reported }
@@ -1024,6 +1061,8 @@ priv fn assign_local(m: mallow.syntax.Module, mut ck: OwnChecker, i: u64, v: Val
             if !(l.hold is .Reported) { report(mut ck, "E0376", span, "'${l.name}' is '${l.ty}' but its value is '${v.ty}'", "") }
             return
         }
+        arrive(mut ck, v.origin, l.ty, span)
+        bind_held(mut ck, i)
         if l.role == OWNER {
             expire_views(mut ck, i)
             if !(l.hold is .Reported) { ck.flow.locals[i].hold = .At(OWNED) }
@@ -1031,6 +1070,8 @@ priv fn assign_local(m: mallow.syntax.Module, mut ck: OwnChecker, i: u64, v: Val
         return
     }
     if v.fresh { plain_use(mut ck, v, span) }
+    // The name no longer leads to a buffer submitted through it.
+    for p in 0..ck.flow.paths.len() { ck.flow.paths[p].forget_io(i) }
     ck.flow.locals[i].loans = if is_scalar_type(m, l.ty) { [] } else { v.loans.clone() }
     ck.flow.locals[i].expired = ""
 }
@@ -1089,7 +1130,7 @@ priv fn return_stmt(
         // Returning ends the scope, so naming the handle is as good as moving it.
         if m.exprs[e.idx.to_u64()].kind is .Ident(name) && lookup(ck, name) is .Some(i) && ck.flow.locals[i].role == OWNER {
             let _ = transfer_handle(mut ck, name, m.exprs[e.idx.to_u64()].span, "send", "returned", "")
-            v = own_value(ck.flow.locals[i].ty)
+            v = own_value(ck.flow.locals[i].ty, .Moved(i))
         } else {
             v = eval_source(m, mut ck, e, "returned")
         }
@@ -1103,6 +1144,10 @@ priv fn return_stmt(
         }
     } else {
         escaping_view(mut ck, v, span, "returned")
+        if v.fresh && !(v.origin is .Moved(_)) {
+            arrive(mut ck, v.origin, v.ty, span)
+            record_held(mut ck, "send", span)
+        }
         if (v.fresh || is_handle_type(ck.ret)) && v.ty != ck.ret && !v.ty.is_empty() {
             let want = if ck.ret.is_empty() { "nothing" } else { "'${ck.ret}'" }
             report(mut ck, "E0376", span, "this returns '${v.ty}' but the procedure returns $want", "")
@@ -1110,7 +1155,7 @@ priv fn return_stmt(
     }
     check_settled(mut ck, base, .Some(span))
     drop_locals(mut ck, base)
-    if depth > 0 { ck.inlines[depth - 1].exits.push(ck.flow.clone()) }
+    if depth > 0 { ck.inlines[depth - 1].exits.push(ck.flow.clone()) } else { finish_paths(mut ck, false) }
     ck.flow.live = false
 }
 
@@ -1178,7 +1223,13 @@ priv fn loop_stmt(
         head = next
     }
     ck.quiet -= 1
+    let turning = head.clone()
     let last = loop_pass(m, mut ck, move head, cond, vars, body, span)
+    if !last.done.live {
+        // No path leaves by the end of the loop. Certify the turns that no `return` finished.
+        ck.flow = turning
+        finish_paths(mut ck, true)
+    }
     ck.flow = last.done
 }
 
@@ -1206,6 +1257,13 @@ priv fn alternatives(m: mallow.syntax.Module, mut ck: OwnChecker, bodies: Vec<Ve
 }
 
 priv fn stmt(m: mallow.syntax.Module, mut ck: OwnChecker, sid: mallow.syntax.StmtId) {
+    let outer = ck.site
+    ck.site = sid.idx.to_u64()
+    stmt_kind(m, mut ck, sid)
+    ck.site = outer
+}
+
+priv fn stmt_kind(m: mallow.syntax.Module, mut ck: OwnChecker, sid: mallow.syntax.StmtId) {
     let s = m.stmts[sid.idx.to_u64()]
     match s.kind {
         .Lease { name, ty, init, .. } => {
@@ -1280,10 +1338,13 @@ priv fn stmt(m: mallow.syntax.Module, mut ck: OwnChecker, sid: mallow.syntax.Stm
             let v = operand(m, mut ck, value)
             escaping_view(mut ck, v, s.span, "stored in a global")
         }
-        .Jsx { attrs, children, .. } => {
+        .Jsx { tag, attrs, children, .. } => {
+            let action = if tag == "IoSubmit" { "io_submit" } else if tag == "IoReclaim" || tag == "IoWait" { "io_reclaim" } else { "" }
             for a in attrs {
                 let v = operand(m, mut ck, a.value)
                 refuse_io(mut ck, v, a.span)
+                if action.is_empty() || is_scalar_type(m, v.ty) || (tag == "IoWait" && a.name != "buf") { continue }
+                record_io(m, mut ck, a.value, action)
             }
             ck.flow.slot = .None
             block(m, mut ck, ck.flow.locals.len(), children)
@@ -1404,10 +1465,12 @@ priv fn check_signature(mut ck: OwnChecker, name: str, sig: OwnSignature, params
 priv fn check_proc(m: mallow.syntax.Module, mut ck: OwnChecker, pr: mallow.syntax.ProcDecl) {
     let sig = own_signature(m, pr.params, pr.ret_ty, true)
     check_signature(mut ck, pr.name, sig, pr.params, pr.span)
-    ck.flow = Flow {}
+    ck.flow = Flow { paths: if ck.recording { [OwnPath {}] } else { [] } }
+    ck.proc_name = pr.name.clone()
     ck.ret = sig.ret.clone()
     for i in 0..sig.params.len() {
         let p = sig.params[i]
+        if is_own_type(p.ty) || p.ty.starts_with("shared<") { arrive(mut ck, .Fresh, p.ty, pr.params[i].span) }
         push_value(mut ck, p.name, p.ty, pr.params[i].span)
         // `check_signature` has told the reader about a missing `move`.
         if is_own_type(p.ty) && !p.is_move { ck.flow.locals[i].hold = .Reported }
@@ -1417,6 +1480,7 @@ priv fn check_proc(m: mallow.syntax.Module, mut ck: OwnChecker, pr: mallow.synta
     for e in pr.requires_clauses { let _ = operand(m, mut ck, e) }
     for e in pr.ensures_clauses { let _ = operand(m, mut ck, e) }
     block(m, mut ck, 0, pr.body)
+    if ck.flow.live { finish_paths(mut ck, false) }
 }
 
 // Find the parameters each body may keep, by replaying the bodies silently until
@@ -1447,6 +1511,35 @@ priv fn infer_kept(m: mallow.syntax.Module, mut ck: OwnChecker) {
     ck.quiet -= 1
 }
 
+// Two roles whose permissions conflict in one state.
+priv fn table_conflict(decl: mallow.syntax.ProtocolDecl) -> Option<mallow.diag.Diag> {
+    for i in 0..decl.permissions.len() {
+        let b = decl.permissions[i]
+        for j in 0..i {
+            let a = decl.permissions[j]
+            if a.state != b.state || a.role == b.role || (!a.writable && !b.writable) { continue }
+            let show = if b.writable { "rw" } else { "ro" }
+            let held = if a.writable { "rw" } else { "ro" }
+            return .Some(mallow.diag.Diag.with_help("E0375", b.span,
+                "protocol '${decl.name}' is not exclusive: state '${b.state}' grants '${b.role}: $show' while '${a.role}: $held'",
+                "a writer must be the only role with access; use a separate state for each owner"))
+        }
+    }
+    .None
+}
+
+priv fn own_checker(m: mallow.syntax.Module) -> OwnChecker {
+    let ck = OwnChecker {
+        table: ownership_table()
+        pool: slot_pool_table()
+        signatures: Map.new()
+        covered: Set.new()
+    }
+    for ep in m.extern_procs { ck.signatures.insert(ep.name.clone(), own_signature(m, ep.params, ep.ret_ty, false)) }
+    for pr in m.procs { ck.signatures.insert(pr.name.clone(), own_signature(m, pr.params, pr.ret_ty, true)) }
+    ck
+}
+
 /// Check every protocol declaration and every `own<T>` handle in a parsed or
 /// expanded module.
 ///
@@ -1454,21 +1547,505 @@ priv fn infer_kept(m: mallow.syntax.Module, mut ck: OwnChecker) {
 /// handle, E0374 paths disagree on ownership, E0375 protocol not exclusive,
 /// E0376 handle used in a way the checker cannot track.
 pub fn check_ownership(m: mallow.syntax.Module) -> Vec<mallow.diag.Diag> {
-    let ck = OwnChecker {
-        table: builtin_protocol(OWNERSHIP_PROTOCOL)
-        pool: builtin_protocol(SLOT_POOL_PROTOCOL)
-        signatures: Map.new()
-    }
-    for p in m.protocols { if protocol_conflict(p) is .Some(d) { ck.diags.push(d) } }
+    let ck = own_checker(m)
+    for p in m.protocols { if table_conflict(p) is .Some(d) { ck.diags.push(d) } }
     if !uses_handles(m) { return ck.diags }
     check_type_positions(m, mut ck)
-    for ep in m.extern_procs {
-        let sig = own_signature(m, ep.params, ep.ret_ty, false)
-        check_signature(mut ck, ep.name, sig, ep.params, ep.span)
-        ck.signatures.insert(ep.name.clone(), sig)
-    }
-    for pr in m.procs { ck.signatures.insert(pr.name.clone(), own_signature(m, pr.params, pr.ret_ty, true)) }
+    for ep in m.extern_procs { check_signature(mut ck, ep.name, own_signature(m, ep.params, ep.ret_ty, false), ep.params, ep.span) }
     infer_kept(m, mut ck)
     for pr in m.procs { check_proc(m, mut ck, pr) }
     ck.diags
+}
+
+// ---------------------------------------------------------------------------
+// Certificates
+// ---------------------------------------------------------------------------
+//
+// While recording, a Flow carries the paths that lead to it. A path is a list of
+// events over regions. Two paths meet at a join, and one of them can stand for both
+// from there on when they leave every handle in equivalent states, because the
+// tables decide by state alone. So a join keeps a path only if it is in a new shape
+// or contains an event that no kept path has. Every event is thereby replayed by
+// Lean in every state in which some path reaches it, without listing every path.
+
+@derive(Eq, Hash)
+priv struct EventKey {
+    site: u64       // statement
+    line: u32
+    col: u32
+    local: u64      // variable, or NO_LOCAL
+    tag: u8
+    name: str
+    before: u64     // protocol and state in which it happens
+}
+
+@derive(Eq)
+priv struct OwnEvent {
+    tag: u8
+    role: u64
+    rid: u64
+    name: str = ""
+    key: EventKey
+}
+
+priv struct OwnRegion {
+    protocol: u64
+    first: u64
+    state: u64
+    ty: str = ""
+    sent: bool = false      // left through a channel
+    received: bool = false  // came out of a channel
+}
+
+priv struct OwnPath {
+    regions: Vec<OwnRegion> = []
+    events: Vec<OwnEvent> = []
+    handles: Vec<(u64, u64)> = []   // variable and region
+    buffers: Vec<(u64, str, u64)> = []  // variable, place text and region of submitted I/O
+    held: Option<u64> = .None       // a handle on its way to a variable or call
+    slot: Option<u64> = .None       // region of the slot in `Flow.slot`
+}
+
+priv struct OwnTrace {
+    label: str
+    regions: Vec<OwnRegion>
+    events: Vec<OwnEvent>
+}
+
+priv enum Act {
+    Access(RoleAccess)
+    Step(str)
+}
+
+priv const NO_LOCAL: u64 = 0xFFFF_FFFF
+priv const MAX_PATHS: u64 = 1024
+
+priv fn OwnPath.forget_io(mut p: OwnPath, local: u64) {
+    p.buffers.retain({ b => b.0 != local })
+}
+
+priv fn OwnPath.forget(mut p: OwnPath, base: u64) {
+    p.handles.retain({ h => h.0 < base })
+    p.buffers.retain({ b => b.0 < base || b.0 == NO_LOCAL })
+}
+
+priv fn OwnPath.open(mut p: OwnPath, protocol: u64, first: u64, ty: str) -> u64 {
+    p.regions.push(OwnRegion { protocol, first, state: first, ty: ty.clone() })
+    p.regions.len() - 1
+}
+
+priv fn OwnPath.region_of(p: OwnPath, local: u64) -> Option<u64> {
+    for h in p.handles { if h.0 == local { return .Some(h.1) } }
+    .None
+}
+
+priv fn OwnPath.buffer_at(p: OwnPath, place: (u64, str)) -> Option<u64> {
+    for b in p.buffers { if b.0 == place.0 && b.1 == place.1 { return .Some(b.2) } }
+    .None
+}
+
+// Append one event to path `i` and follow the state of its region. A step the
+// table forbids leaves the state alone. Lean rejects the trace there.
+priv fn add_event(mut ck: OwnChecker, i: u64, rid: u64, local: u64, act: Act, role: u64, span: mallow.diag.Span) {
+    let protocol = ck.flow.paths[i].regions[rid].protocol
+    let before = ck.flow.paths[i].regions[rid].state
+    let tag = PROTOCOL_WIRE_READ
+    let name: str = ""
+    match act {
+        .Access(want) => { if want == .ReadWrite { tag = PROTOCOL_WIRE_WRITE } }
+        .Step(action) => {
+            tag = PROTOCOL_WIRE_STEP
+            name = action.clone()
+            let after = ck.tables[protocol].next_state(role, before, action) ?? before
+            ck.flow.paths[i].regions[rid].state = after
+        }
+    }
+    // Repeating the access just made proves nothing new.
+    let n = ck.flow.paths[i].events.len()
+    if tag != PROTOCOL_WIRE_STEP && n > 0 {
+        let last = ck.flow.paths[i].events[n - 1]
+        if last.tag == tag && last.role == role && last.rid == rid { return }
+    }
+    let key = EventKey {
+        site: ck.site, line: span.line, col: span.col, local, tag, name: name.clone(), before: protocol * 1024 + before
+    }
+    ck.flow.paths[i].events.push(OwnEvent { tag, role, rid, name, key })
+}
+
+// Record what happens through handle variable `local` on every path.
+priv fn record(mut ck: OwnChecker, local: u64, act: Act, role: u64, span: mallow.diag.Span) {
+    for i in 0..ck.flow.paths.len() {
+        if ck.flow.paths[i].region_of(local) is .Some(r) {
+            add_event(mut ck, i, r, local, act, role, span)
+        } else {
+            ck.fault = "'${ck.flow.locals[local].name}' is used at line ${span.line} before it has a value"
+        }
+    }
+}
+
+priv fn record_held(mut ck: OwnChecker, action: str, span: mallow.diag.Span) {
+    for i in 0..ck.flow.paths.len() {
+        if ck.flow.paths[i].held is .Some(r) { add_event(mut ck, i, r, NO_LOCAL, .Step(action.clone()), OWNER, span) }
+    }
+}
+
+priv fn record_slot(mut ck: OwnChecker, action: str, span: mallow.diag.Span) {
+    for i in 0..ck.flow.paths.len() {
+        if ck.flow.paths[i].slot is .Some(r) { add_event(mut ck, i, r, NO_LOCAL, .Step(action.clone()), HOLDER, span) }
+    }
+}
+
+// The outcome of a pool call reveals the state of a slot nothing was known about.
+priv fn open_slot(mut f: Flow, state: u64) {
+    for i in 0..f.paths.len() {
+        let r = f.paths[i].open(SLOT_POOL_PROTOCOL_ID, state, "")
+        f.paths[i].slot = .Some(r)
+    }
+}
+
+// Give every path the region of a handle that is about to get an owner.
+priv fn arrive(mut ck: OwnChecker, origin: Origin, ty: str, span: mallow.diag.Span) {
+    if ck.flow.paths.is_empty() || origin == .Arrived { return }
+    let shared = ty.starts_with("shared<")
+    if origin is .Slot(known) {
+        if !known { open_slot(mut ck.flow, SLOT_OCCUPIED) }
+        record_slot(mut ck, "pool_take", span)
+    }
+    for i in 0..ck.flow.paths.len() {
+        let rid: Option<u64> = match origin {
+            .Moved(local) => ck.flow.paths[i].region_of(local)
+            .Fresh => .Some(ck.flow.paths[i].open(OWNERSHIP_PROTOCOL_ID, if shared { FROZEN } else { OWNED }, ty))
+            _ => .Some(ck.flow.paths[i].open(OWNERSHIP_PROTOCOL_ID, if shared { FROZEN } else { IN_FLIGHT }, ty))
+        }
+        if origin == .Channel && !shared && rid is .Some(r) { ck.flow.paths[i].regions[r].received = true }
+        ck.flow.paths[i].held = rid
+    }
+    if !shared && origin != .Fresh { record_held(mut ck, "recv", span) }
+}
+
+// Variable `local` now names the region that arrived.
+priv fn bind_held(mut ck: OwnChecker, local: u64) {
+    for i in 0..ck.flow.paths.len() {
+        ck.flow.paths[i].handles.retain({ h => h.0 != local })
+        if ck.flow.paths[i].held is .Some(r) { ck.flow.paths[i].handles.push((local, r)) }
+    }
+}
+
+priv fn mark_sent(mut ck: OwnChecker, local: u64) {
+    for i in 0..ck.flow.paths.len() {
+        if ck.flow.paths[i].region_of(local) is .Some(r) { ck.flow.paths[i].regions[r].sent = true }
+    }
+}
+
+// The variable or global a place starts from, and its text. Two texts that differ may
+// still name one buffer. The interval checker rules that out; here it only costs a certificate.
+priv fn place_of(m: mallow.syntax.Module, ck: OwnChecker, e: mallow.syntax.ExprId) -> Option<(u64, str)> {
+    match m.exprs[e.idx.to_u64()].kind {
+        .Paren(inner) | .Unary { op: .AddrOf, operand: inner } => place_of(m, ck, inner)
+        .GlobalRef(name) => .Some((NO_LOCAL, "@$name"))
+        .Ident(name) => {
+            let .Some(i) = lookup(ck, name) else { return .None }
+            .Some((i, name.clone()))
+        }
+        .Field { base, field } => {
+            let .Some((root, text)) = place_of(m, ck, base) else { return .None }
+            .Some((root, "$text.$field"))
+        }
+        .Index { base, index } => {
+            let .IntLit { value, .. } = m.exprs[index.idx.to_u64()].kind else { return .None }
+            let .Some((root, text)) = place_of(m, ck, base) else { return .None }
+            .Some((root, "$text[$value]"))
+        }
+        _ => .None
+    }
+}
+
+// io_submit and io_reclaim. A buffer belongs to the host until the walk sees it submitted.
+priv fn record_io(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, action: str) {
+    if ck.flow.paths.is_empty() { return }
+    let span = m.exprs[e.idx.to_u64()].span
+    let .Some(place) = place_of(m, ck, e) else {
+        ck.fault = "the buffer of '$action' at line ${span.line} has no name to follow it by"
+        return
+    }
+    for i in 0..ck.flow.paths.len() {
+        let known = ck.flow.paths[i].buffer_at(place)
+        let r = known ?? ck.flow.paths[i].open(IO_FLIGHT_PROTOCOL_ID, IO_FLIGHT_STATE_HOST_OWNED, "")
+        if known.is_none() { ck.flow.paths[i].buffers.push((place.0, place.1.clone(), r)) }
+        add_event(mut ck, i, r, place.0, .Step(action.clone()), IO_FLIGHT_ROLE_HOST, span)
+    }
+}
+
+// The host touches memory at or behind `e`. That matters only for a submitted buffer.
+priv fn record_io_access(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: RoleAccess) {
+    for i in 0..ck.flow.paths.len() {
+        if ck.flow.paths[i].buffers.is_empty() { continue }
+        let at: Option<mallow.syntax.ExprId> = .Some(e)
+        while at is .Some(x) {
+            if place_of(m, ck, x) is .Some(place) && ck.flow.paths[i].buffer_at(place) is .Some(r) {
+                add_event(mut ck, i, r, place.0, .Access(want), IO_FLIGHT_ROLE_HOST, m.exprs[e.idx.to_u64()].span)
+                break
+            }
+            at = match m.exprs[x.idx.to_u64()].kind {
+                .Paren(inner) | .Unary { op: .AddrOf, operand: inner } => .Some(inner)
+                .Field { base, .. } | .Index { base, .. } => .Some(base)
+                .Call { callee, args } if callee == ".slice" && !args.is_empty() => .Some(args[0])
+                _ => .None
+            }
+        }
+    }
+}
+
+// What the rest of the walk can tell apart about a path.
+priv fn path_shape(t: ProtocolTable, locals: Vec<Local>, p: OwnPath) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for h in p.handles {
+        let s = p.regions[h.1].state
+        let class: u64 = 0
+        while class < s && !equivalent(t, locals[h.0].role, class, s) { class += 1 }
+        out.push((h.0, class))
+    }
+    for b in p.buffers { out.push((b.0, p.regions[b.2].state)) }
+    // A region that no variable leads to any more stays as it is, so a leak is final.
+    for r in 0..p.regions.len() {
+        let g = p.regions[r]
+        let resting = if g.protocol == OWNERSHIP_PROTOCOL_ID { t.terminal.contains(g.state) }
+            else { g.protocol != IO_FLIGHT_PROTOCOL_ID || g.state == IO_FLIGHT_STATE_HOST_OWNED }
+        if !resting && !p.handles.any({ h => h.1 == r }) && !p.buffers.any({ b => b.2 == r }) {
+            out.push((NO_LOCAL, 1))
+            break
+        }
+    }
+    out
+}
+
+// `a` keeps its paths and gains those of `b` that add an event or a shape.
+priv fn join_paths(t: ProtocolTable, mut a: Flow, b: Flow) {
+    if b.crowded { a.crowded = true }
+    if b.paths.is_empty() { return }
+    let seen: Set<EventKey> = Set.new()
+    let shapes: Vec<Vec<(u64, u64)>> = []
+    for p in a.paths {
+        for e in p.events { let _ = seen.insert(e.key.clone()) }
+        shapes.push(path_shape(t, a.locals, p))
+    }
+    for p in b.paths {
+        let shape = path_shape(t, b.locals, p)
+        let adds = !shapes.contains(shape)
+        for e in p.events { if seen.insert(e.key.clone()) { adds = true } }
+        if !adds { continue }
+        if a.paths.len() >= MAX_PATHS { a.crowded = true; return }
+        shapes.push(shape)
+        a.paths.push(p.clone())
+    }
+}
+
+// The procedure ends here. With `only_new`, keep a path only for events that no
+// finished trace has. Otherwise also keep any path that leaves something behind.
+priv fn finish_paths(mut ck: OwnChecker, only_new: bool) {
+    if ck.quiet != 0 { return }
+    if ck.flow.crowded { ck.fault = "'${ck.proc_name}' has more than $MAX_PATHS ownership paths" }
+    for p in ck.flow.paths.clone() {
+        let keep = false
+        for e in p.events { if ck.covered.insert(e.key.clone()) { keep = true } }
+        if !only_new {
+            for g in p.regions { if !ck.tables[g.protocol].terminal.contains(g.state) { keep = true } }
+        }
+        if keep { ck.traces.push(OwnTrace { label: ck.proc_name.clone(), regions: p.regions.clone(), events: p.events.clone() }) }
+    }
+}
+
+// Follow a handle across threads. A trace that receives a handle starts it in the
+// channel. Put a trace that sends one of the same type in front, so that one region
+// runs from its creation to its end.
+priv fn hand_offs(traces: Vec<OwnTrace>) -> Vec<OwnTrace> {
+    let out: Vec<OwnTrace> = []
+    for t in traces {
+        for r in 0..t.regions.len() {
+            if !t.regions[r].received { continue }
+            let from: Option<(u64, u64)> = .None
+            for i in 0..traces.len() {
+                for j in 0..traces[i].regions.len() {
+                    let g = traces[i].regions[j]
+                    if from.is_none() && g.sent && g.first == OWNED && g.ty == t.regions[r].ty { from = .Some((i, j)) }
+                }
+            }
+            let .Some((i, sent)) = from else { continue }
+            let whole = traces[i].clone()
+            let base = whole.regions.len()
+            whole.label = "${whole.label} -> ${t.label}"
+            whole.regions.append_cloned(t.regions)
+            // The receiver's own region stays in the channel, unused.
+            for e in t.events {
+                let moved = e.clone()
+                moved.rid = if e.rid == r { sent } else { base + e.rid }
+                whole.events.push(moved)
+            }
+            out.push(whole)
+        }
+    }
+    out
+}
+
+priv fn submits_io(m: mallow.syntax.Module) -> bool {
+    for s in m.stmts { if s.kind is .Jsx { tag, .. } && (tag == "IoSubmit" || tag == "IoReclaim" || tag == "IoWait") { return true } }
+    for x in m.exprs {
+        if x.kind is .Call { callee, .. } | .NamedCall { callee, .. } && (callee == "io_submit" || callee == "io_reclaim") { return true }
+    }
+    false
+}
+
+// Walk every procedure once more and keep its traces. Events do not depend on what
+// the checker thinks of them, so a rejected module leaves traces that Lean rejects too.
+priv fn walk_traces(m: mallow.syntax.Module) -> OwnChecker {
+    let ck = own_checker(m)
+    if !uses_handles(m) && !submits_io(m) { return ck }
+    infer_kept(m, mut ck)
+    ck.recording = true
+    ck.tables = builtin_protocol_tables()
+    for pr in m.procs { check_proc(m, mut ck, pr) }
+    let joined = hand_offs(ck.traces)
+    ck.traces.append_move(move joined)
+    ck
+}
+
+/// The table of a declared protocol. A protocol without roles grants nobody access;
+/// it gets one role, because every transition needs an actor.
+priv fn declared_table(decl: mallow.syntax.ProtocolDecl) -> Result<ProtocolTable, str> {
+    let what = "protocol '${decl.name}'"
+    let t = ProtocolTable {
+        name: decl.name.clone(), roles: decl.roles.clone(), states: decl.states.clone()
+        access: [], transitions: [], terminal: []
+    }
+    if t.roles.is_empty() { t.roles.push("Any") }
+    for i in 0..t.states.len() { if position(t.states, t.states[i]) != .Some(i) { return .Err("$what: duplicate state '${t.states[i]}'") } }
+    for i in 0..t.roles.len() { if position(t.roles, t.roles[i]) != .Some(i) { return .Err("$what: duplicate role '${t.roles[i]}'") } }
+    for _ in t.states { t.access.push(Vec.filled(t.roles.len(), RoleAccess.None)) }
+    for p in decl.permissions {
+        let s = position(t.states, p.state)
+        let r = position(t.roles, p.role)
+        if s is .Some(st) && r is .Some(role) && t.access[st][role] == .None {
+            t.access[st][role] = if p.writable { .ReadWrite } else { .Read }
+        } else {
+            return .Err("$what: '${p.role}' in state '${p.state}' is undeclared or repeated")
+        }
+    }
+    for x in decl.transitions {
+        let actor: Option<u64> = if decl.roles.is_empty() && x.actor.is_empty() { .Some(0u64) } else { position(t.roles, x.actor) }
+        let from = position(t.states, x.from_state)
+        let to = position(t.states, x.to_state)
+        if actor is .Some(a) && from is .Some(f) && to is .Some(g) {
+            t.transitions.push(ProtocolStep { name: x.name.clone(), actor: a, from_state: f, to_state: g })
+        } else {
+            return .Err("$what: transition '${x.name}' names an undeclared role or state")
+        }
+    }
+    // A protocol without terminal states returns to its first state.
+    if decl.terminal.is_empty() { t.terminal.push(0) }
+    for name in decl.terminal {
+        let .Some(s) = position(t.states, name) else { return .Err("$what: unknown terminal state '$name'") }
+        t.terminal.push(s)
+    }
+    .Ok(t)
+}
+
+priv fn position(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn push_text(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn push_names(mut out: Vec<u8>, names: Vec<str>) {
+    out.push_u32_le(names.len().to_u32())
+    for n in names { push_text(mut out, n) }
+}
+
+priv fn push_table(mut out: Vec<u8>, t: ProtocolTable) {
+    push_text(mut out, t.name)
+    push_names(mut out, t.roles)
+    push_names(mut out, t.states)
+    for row in t.access { for a in row { out.push(a.code()) } }
+    out.push_u32_le(t.transitions.len().to_u32())
+    for s in t.transitions {
+        push_text(mut out, s.name)
+        for n in [s.actor, s.from_state, s.to_state] { out.push_u32_le(n.to_u32()) }
+    }
+    out.push_u32_le(t.terminal.len().to_u32())
+    for s in t.terminal { out.push_u32_le(s.to_u32()) }
+}
+
+priv fn push_event(mut out: Vec<u8>, e: OwnEvent) {
+    out.push(e.tag)
+    out.push_u32_le(e.role.to_u32())
+    out.push_u32_le(e.rid.to_u32())
+    if e.tag == PROTOCOL_WIRE_STEP { push_text(mut out, e.name) }
+}
+
+// `protocolWireLayout` in lean/MallowCert/Protocol.lean describes the format.
+priv fn encode_protocol_wire(tables: Vec<ProtocolTable>, traces: Vec<OwnTrace>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(PROTOCOL_WIRE_MAGIC)
+    out.push_u16_le(PROTOCOL_WIRE_VERSION)
+    out.push_u64_le(PROTOCOL_SCHEMA_FINGERPRINT)
+    out.push_u32_le(tables.len().to_u32())
+    for t in tables { push_table(mut out, t) }
+    out.push_u32_le(traces.len().to_u32())
+    for t in traces {
+        push_text(mut out, t.label)
+        out.push_u32_le(t.regions.len().to_u32())
+        for g in t.regions {
+            out.push_u32_le(g.protocol.to_u32())
+            out.push_u32_le(g.first.to_u32())
+        }
+        out.push_u32_le(t.events.len().to_u32())
+        for e in t.events { push_event(mut out, e) }
+    }
+    out
+}
+
+pub struct OwnershipCertificate {
+    pub wire: Vec<u8>       // MWPR1
+    pub protocols: u64      // built in and declared
+    pub traces: u64
+}
+
+/// Everything Lean needs to replay the ownership of a parsed or expanded module.
+/// `.Err` means that the module has ownership errors, or uses submitted buffers or
+/// paths in a way this walk cannot write down.
+pub fn ownership_certificate(m: mallow.syntax.Module) -> Result<OwnershipCertificate, str> {
+    let diags = check_ownership(m)
+    if !diags.is_empty() { return .Err("${diags[0].code} at line ${diags[0].line}: ${diags[0].message}") }
+    let tables = builtin_protocol_tables()
+    for decl in m.protocols {
+        match declared_table(decl) {
+            .Ok(t) => tables.push(t)
+            .Err(reason) => return .Err(reason)
+        }
+    }
+    let ck = walk_traces(m)
+    // A module without handles is walked only for its I/O events.
+    if uses_handles(m) && !ck.diags.is_empty() { return .Err("${ck.diags[0].code}: ${ck.diags[0].message}") }
+    if !ck.fault.is_empty() { return .Err(ck.fault) }
+    .Ok(OwnershipCertificate {
+        wire: encode_protocol_wire(tables, ck.traces), protocols: tables.len(), traces: ck.traces.len()
+    })
+}
+
+/// Check a module's ownership here, then have the linked Lean checker replay it.
+/// Success means `Protocol.certifyProtocol_sound` holds for the returned certificate.
+///
+/// A handle still owned inside a loop that never ends, or a buffer still in flight when
+/// its procedure returns, has no complete trace. Both are refused, not skipped.
+pub fn certify_ownership_with_lean(m: mallow.syntax.Module) -> Result<OwnershipCertificate, str> needs { MwCert } {
+    match ownership_certificate(m) {
+        .Ok(cert) => {
+            let status = certify_protocol_inproc(cert.wire)
+            if status is .Ok { .Ok(cert) } else { .Err(mach_check_error(status)) }
+        }
+        .Err(reason) => .Err(reason)
+    }
 }

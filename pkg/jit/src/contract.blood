@@ -1,0 +1,63 @@
+namespace mallow_jit
+
+/// The calls a tab can make. A guest's contract must be exactly one of these.
+@derive(Copy, Eq, Show)
+pub enum CallShape {
+    /// `proc(a: u64, b: u64) -> u64`, with no memory beyond its own stack.
+    U64U64
+    /// `proc(bytes: slice<u8>) -> u64`, which may read the slice.
+    SliceU8
+}
+
+pub fn CallShape.to_tag(shape: CallShape) -> u64 {
+    match shape {
+        .U64U64 => 1
+        .SliceU8 => 2
+    }
+}
+
+pub fn CallShape.from_tag(tag: u64) -> Option<CallShape> {
+    match tag {
+        1 => .Some(.U64U64)
+        2 => .Some(.SliceU8)
+        _ => .None
+    }
+}
+
+/// The MWP1 policy of a module whose only export is `entry`, with no globals
+/// and no imports. The compiler writes the same bytes for such a source (see
+/// `encode_x86_policy` in `compiler/src/verify/mach_policy.blood`).
+///
+/// Lean proves an object safe for callers that meet its policy. The policy is
+/// therefore part of what we trust: a policy granting a pointer would let
+/// verified code read through whatever number the tab passes. The broker builds
+/// the only policy it accepts from the call the tab will make.
+///
+/// The schema tag is copied from the certificate, so a compiler update needs no
+/// change here. Lean compares both copies with its own and rejects any other.
+pub fn contract_policy(entry: str, shape: CallShape, cert: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("MWP1")
+    out.push_u64_le(if cert.len() < 22 { 0 } else { std.bytes.load_u64_le(cert, 14) })
+    out.push_u32_le(1) // exports
+    out.push_u32_le(entry.len().to_u32())
+    out.push_bytes(std.bytes.of_str(entry))
+    out.push(0) // not an io proc
+    // What rdi, rsi, rdx, rcx, r8 and r9 grant. 0 is a plain number.
+    match shape {
+        .U64U64 => out.push(0)
+        .SliceU8 => {
+            out.push(3)
+            out.push_u32_le(0) // region
+            out.push_u32_le(4) // Lean's ID for rsi, which holds the length
+            out.push_u32_le(1) // element size
+            out.push(0) // read-only
+        }
+    }
+    out.push_bytes([0u8, 0, 0, 0, 0])
+    out.push_u32_le(0) // stack arguments
+    out.push(0) // no buffer ownership moves
+    out.push_u32_le(0) // buffers the kernel keeps
+    out.push_u32_le(0) // imports
+    out.push_u32_le(0) // globals
+    out
+}

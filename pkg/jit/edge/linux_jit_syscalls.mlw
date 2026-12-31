@@ -1,0 +1,231 @@
+// Linux x86-64 syscalls and call trampolines for pkg/jit. No libc and no C.
+//
+// Every proc here is `unsafe`: Lean checks none of it, so read all of it.
+// Build it with `mallow build --emit elf --allow-unsafe`.
+//
+// Callers use the SysV C ABI: arguments in rdi, rsi, rdx, rcx, r8, r9 and the
+// result in rax. The kernel wants the number in rax and arguments in rdi, rsi,
+// rdx, r10, r8, r9. It clobbers rcx and r11, which SysV lets us lose. A wrapper
+// therefore loads rax and moves only what is out of place. The result is the
+// kernel's own: a value, or -errno from -4095 to -1. Nothing touches `errno`.
+
+target x86_64;
+
+// ---- Descriptors ----
+
+// SYS_write = 1 (rdi fd, rsi buf, rdx len)
+export unsafe proc mw_jit_write(fd: rdi as i64, buf: rsi as u64, len: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 1;
+  syscall;
+  ret;
+}
+
+// SYS_close = 3 (rdi fd)
+export unsafe proc mw_jit_close(fd: rdi as i64) -> rax as i64
+abi sysv64
+{
+  mov eax, 3;
+  syscall;
+  ret;
+}
+
+// SYS_fcntl = 72 (rdi fd, rsi command, rdx argument)
+export unsafe proc mw_jit_fcntl(fd: rdi as i64, cmd: rsi as u64, arg: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 72;
+  syscall;
+  ret;
+}
+
+// SYS_memfd_create = 319 (rdi NUL-terminated name, rsi flags)
+export unsafe proc mw_jit_memfd_create(name: rdi as u64, flags: rsi as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 319;
+  syscall;
+  ret;
+}
+
+// ---- Memory ----
+
+// SYS_mmap = 9 (rdi addr = NULL, rsi len, rdx prot, r10 flags, r8 fd, r9 offset = 0)
+// The address is always NULL, so no call can replace an existing mapping.
+export unsafe proc mw_jit_mmap(len: rdi as u64, prot: rsi as u64, flags: rdx as u64, fd: rcx as i64) -> rax as i64
+abi sysv64
+{
+  mov r8, rcx;
+  mov r10, rdx;
+  mov rdx, rsi;
+  mov rsi, rdi;
+  xor edi, edi;
+  xor r9d, r9d;
+  mov eax, 9;
+  syscall;
+  ret;
+}
+
+// SYS_mprotect = 10 (rdi addr, rsi len, rdx prot)
+export unsafe proc mw_jit_mprotect(addr: rdi as u64, len: rsi as u64, prot: rdx as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 10;
+  syscall;
+  ret;
+}
+
+// SYS_munmap = 11 (rdi addr, rsi len)
+export unsafe proc mw_jit_munmap(addr: rdi as u64, len: rsi as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 11;
+  syscall;
+  ret;
+}
+
+// ---- Messages between broker and tab ----
+
+// SYS_socketpair = 53 (rdi domain, rsi type, rdx protocol, r10 int fds[2])
+export unsafe proc mw_jit_socketpair(domain: rdi as u64, kind: rsi as u64, protocol: rdx as u64, fds: rcx as u64) -> rax as i64
+abi sysv64
+{
+  mov r10, rcx;
+  mov eax, 53;
+  syscall;
+  ret;
+}
+
+// Both message calls take one block that Blood fills in (see channel.blood):
+//   0 msghdr, 56 iovec, 72 cmsghdr and fd, 96 payload
+// Its three internal pointers are set here, so Blood never handles an address.
+
+// SYS_sendmsg = 46 (rdi socket, rsi msghdr, rdx flags)
+export unsafe proc mw_jit_sendmsg(sock: rdi as i64, block: rsi as u64, len: rdx as u64, flags: rcx as u64) -> rax as i64
+abi sysv64
+{
+  lea rax, [rsi + 56];
+  mov qword [rsi + 16], rax;
+  lea rax, [rsi + 72];
+  mov qword [rsi + 32], rax;
+  lea rax, [rsi + 96];
+  mov qword [rsi + 56], rax;
+  mov rdx, rcx;
+  mov eax, 46;
+  syscall;
+  ret;
+}
+
+// SYS_recvmsg = 47 (rdi socket, rsi msghdr, rdx flags)
+export unsafe proc mw_jit_recvmsg(sock: rdi as i64, block: rsi as u64, len: rdx as u64, flags: rcx as u64) -> rax as i64
+abi sysv64
+{
+  lea rax, [rsi + 56];
+  mov qword [rsi + 16], rax;
+  lea rax, [rsi + 72];
+  mov qword [rsi + 32], rax;
+  lea rax, [rsi + 96];
+  mov qword [rsi + 56], rax;
+  mov rdx, rcx;
+  mov eax, 47;
+  syscall;
+  ret;
+}
+
+// ---- Processes ----
+
+// SYS_fork = 57. Returns twice: the child's pid in the parent, 0 in the child.
+export unsafe proc mw_jit_fork() -> rax as i64
+abi sysv64
+{
+  mov eax, 57;
+  syscall;
+  ret;
+}
+
+// SYS_wait4 = 61 (rdi pid, rsi int *status, rdx options = 0, r10 rusage = NULL)
+export unsafe proc mw_jit_waitpid(pid: rdi as i64, status: rsi as u64) -> rax as i64
+abi sysv64
+{
+  xor edx, edx;
+  xor r10d, r10d;
+  mov eax, 61;
+  syscall;
+  ret;
+}
+
+// SYS_exit_group = 231 (rdi code). Does not return and runs no exit handlers.
+export unsafe proc mw_jit_exit(code: rdi as u64) -> rax as i64
+abi sysv64
+{
+  mov eax, 231;
+  syscall;
+  ud2;
+}
+
+// ---- Sandbox ----
+
+// SYS_prctl = 157 (rdi PR_SET_NO_NEW_PRIVS = 38, rsi 1, rdx 0, r10 0, r8 0)
+export unsafe proc mw_jit_no_new_privs() -> rax as i64
+abi sysv64
+{
+  mov edi, 38;
+  mov esi, 1;
+  xor edx, edx;
+  xor r10d, r10d;
+  xor r8d, r8d;
+  mov eax, 157;
+  syscall;
+  ret;
+}
+
+// SYS_prctl = 157 (rdi PR_SET_SECCOMP = 22, rsi SECCOMP_MODE_FILTER = 2, rdx sock_fprog)
+// The two pushes build `struct sock_fprog` on the stack: a u16 instruction
+// count (8 bytes each) with its padding, then the filter pointer.
+export unsafe proc mw_jit_seccomp(filter: rdi as u64, len: rsi as u64) -> rax as i64
+abi sysv64
+{
+  shr rsi, 3;
+  push rdi;
+  push rsi;
+  mov rdx, rsp;
+  mov edi, 22;
+  mov esi, 2;
+  mov eax, 157;
+  syscall;
+  add rsp, 16;
+  ret;
+}
+
+// ---- Calls into mapped code ----
+//
+// `entry` must be the entry point of code that Lean checked against a contract
+// with exactly these arguments. rsp is 8 below a 16-byte boundary on entry, so
+// one more word gives the callee the alignment SysV promises it.
+
+// fn(u64 rdi, u64 rsi) -> u64 rax
+export unsafe proc mw_jit_call_u64_u64(entry: rdi as u64, a0: rsi as u64, a1: rdx as u64) -> rax as u64
+abi sysv64
+{
+  mov rax, rdi;
+  mov rdi, rsi;
+  mov rsi, rdx;
+  sub rsp, 8;
+  call rax;
+  add rsp, 8;
+  ret;
+}
+
+// fn(slice<u8>: rdi pointer, rsi length) -> u64 rax
+export unsafe proc mw_jit_call_slice_u8_u64(entry: rdi as u64, ptr: rsi as u64, len: rdx as u64) -> rax as u64
+abi sysv64
+{
+  mov rax, rdi;
+  mov rdi, rsi;
+  mov rsi, rdx;
+  sub rsp, 8;
+  call rax;
+  add rsp, 8;
+  ret;
+}

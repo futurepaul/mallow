@@ -1,0 +1,111 @@
+namespace mallow_jit
+
+/// Where one export's code lies in an ELF64 object. The code is the whole of
+/// `.text`, so calls between its procedures stay valid.
+@derive(Copy, Eq, Show)
+pub struct CodeRange {
+    pub start: u64
+    pub size: u64
+    /// From the start of the code.
+    pub entry_offset: u64
+}
+
+const HEADER_BYTES: u64 = 64
+const SECTION_BYTES: u64 = 64
+const SYMBOL_BYTES: u64 = 24
+const SHT_PROGBITS: u32 = 1
+const SHT_SYMTAB: u32 = 2
+const SHT_STRTAB: u32 = 3
+const SHT_RELA: u32 = 4
+const SHT_REL: u32 = 9
+const SHF_EXECINSTR: u64 = 4
+const GLOBAL_FUNC: u8 = 0x12 // STB_GLOBAL << 4 | STT_FUNC
+
+@derive(Copy)
+priv struct Section {
+    kind: u32
+    flags: u64
+    start: u64
+    size: u64
+    link: u32
+}
+
+priv fn bad_object(reason: str) -> JitError { .BadObject { reason: reason.clone() } }
+
+// Offsets are untrusted, so compare by subtraction. Sums could overflow.
+priv fn read_section(elf: [u8], table: u64, index: u64) -> Section fails { JitError } {
+    let at = table + index * SECTION_BYTES
+    let s = Section {
+        kind: std.bytes.load_u32_le(elf, at + 4)
+        flags: std.bytes.load_u64_le(elf, at + 8)
+        start: std.bytes.load_u64_le(elf, at + 24)
+        size: std.bytes.load_u64_le(elf, at + 32)
+        link: std.bytes.load_u32_le(elf, at + 40)
+    }
+    let in_file = s.kind != 8 && s.kind != 0 // SHT_NOBITS and SHT_NULL hold no bytes
+    if in_file && (s.start > elf.len() || s.size > elf.len() - s.start) { fail bad_object("section outside the file") }
+    s
+}
+
+/// Find `entry` in a relocatable x86-64 object. Refuses an object with any
+/// relocation, because nothing here would apply it: the code must be
+/// self-contained and position-independent as it stands.
+///
+/// This checks structure only. `verify_guest` asks Lean about the code first.
+pub fn find_code(elf: [u8], entry: str) -> CodeRange fails { JitError } {
+    let ident: [u8; 7] = [0x7f, 'E', 'L', 'F', 2, 1, 1] // ELF64, little-endian, version 1
+    if elf.len() < HEADER_BYTES || elf[0..7] != ident[0..7] { fail bad_object("not an ELF64 file") }
+    if std.bytes.load_u16_le(elf, 16) != 1 || std.bytes.load_u16_le(elf, 18) != 62 {
+        fail bad_object("not a relocatable x86-64 object")
+    }
+    let table = std.bytes.load_u64_le(elf, 40)
+    let count = std.bytes.load_u16_le(elf, 60).to_u64()
+    if std.bytes.load_u16_le(elf, 58).to_u64() != SECTION_BYTES || table > elf.len()
+        || count > (elf.len() - table) / SECTION_BYTES { fail bad_object("bad section table") }
+
+    let text: Option<u64> = .None
+    let symbols: Option<u64> = .None
+    for i in 0..count {
+        let s = read_section(elf, table, i)?
+        if s.kind == SHT_RELA || s.kind == SHT_REL {
+            if s.size != 0 { fail bad_object("the code has relocations") }
+        } else if s.flags & SHF_EXECINSTR != 0 {
+            if s.kind != SHT_PROGBITS || text.is_some() { fail bad_object("more than one code section") }
+            text = .Some(i)
+        } else if s.kind == SHT_SYMTAB {
+            if symbols.is_some() { fail bad_object("more than one symbol table") }
+            symbols = .Some(i)
+        }
+    }
+    let .Some(text_index) = text else { fail bad_object("no code section") }
+    let .Some(symbol_index) = symbols else { fail bad_object("no symbol table") }
+    let code = read_section(elf, table, text_index)?
+    let symtab = read_section(elf, table, symbol_index)?
+    if symtab.link.to_u64() >= count { fail bad_object("no symbol names") }
+    let names = read_section(elf, table, symtab.link.to_u64())?
+    if names.kind != SHT_STRTAB { fail bad_object("no symbol names") }
+
+    let found: Option<u64> = .None
+    for i in 0..symtab.size / SYMBOL_BYTES {
+        let at = symtab.start + i * SYMBOL_BYTES
+        let name = std.bytes.load_u32_le(elf, at).to_u64()
+        if !name_is(elf[names.start..names.start + names.size], name, entry) { continue }
+        let offset = std.bytes.load_u64_le(elf, at + 8)
+        let size = std.bytes.load_u64_le(elf, at + 16)
+        if found.is_some() { fail bad_object("duplicate symbol") }
+        if elf[at + 4] != GLOBAL_FUNC || std.bytes.load_u16_le(elf, at + 6).to_u64() != text_index
+            || size == 0 || offset > code.size || size > code.size - offset {
+            fail bad_object("the entry is not an exported procedure")
+        }
+        found = .Some(offset)
+    }
+    let .Some(entry_offset) = found else { fail bad_object("no such export") }
+    CodeRange { start: code.start, size: code.size, entry_offset }
+}
+
+// Whether the NUL-terminated name at `at` is exactly `want`.
+priv fn name_is(names: [u8], at: u64, want: str) -> bool {
+    if at >= names.len() || want.len() >= names.len() - at { return false }
+    for i in 0..want.len() { if names[at + i] != want.byte(i) { return false } }
+    names[at + want.len()] == 0
+}

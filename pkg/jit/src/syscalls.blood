@@ -1,0 +1,79 @@
+namespace mallow_jit
+
+/// Raw Linux calls from `edge/linux_jit_syscalls.mlw`, which documents each
+/// one. A result from -4095 to -1 is a negated errno.
+///
+/// Provide this service, but call code through `MappedCode`. The two `call_*`
+/// functions here jump to any address they are given.
+pub shareable extern service Linux {
+    fn write(fd: i64, bytes: [u8]) -> i64 = "mw_jit_write"
+    fn close(fd: i64) -> i64 = "mw_jit_close"
+    fn fcntl(fd: i64, cmd: u64, arg: u64) -> i64 = "mw_jit_fcntl"
+    fn memfd_create(name: std.ffi.CStr, flags: u64) -> i64 = "mw_jit_memfd_create"
+    fn mmap(len: u64, prot: u64, flags: u64, fd: i64) -> i64 = "mw_jit_mmap"
+    fn mprotect(addr: u64, len: u64, prot: u64) -> i64 = "mw_jit_mprotect"
+    fn munmap(addr: u64, len: u64) -> i64 = "mw_jit_munmap"
+    fn socketpair(domain: u64, kind: u64, protocol: u64, @ptr mut fds: [i32]) -> i64 = "mw_jit_socketpair"
+    fn sendmsg(sock: i64, mut block: [u8], flags: u64) -> i64 = "mw_jit_sendmsg"
+    fn recvmsg(sock: i64, mut block: [u8], flags: u64) -> i64 = "mw_jit_recvmsg"
+    fn fork() -> i64 = "mw_jit_fork"
+    fn waitpid(pid: i64, mut status: i32) -> i64 = "mw_jit_waitpid"
+    fn exit(code: u64) -> i64 = "mw_jit_exit"
+    fn no_new_privs() -> i64 = "mw_jit_no_new_privs"
+    fn seccomp(filter: [u8]) -> i64 = "mw_jit_seccomp"
+    fn call_u64_u64(entry: u64, a0: u64, a1: u64) -> u64 = "mw_jit_call_u64_u64"
+    fn call_slice_u8_u64(entry: u64, bytes: [u8]) -> u64 = "mw_jit_call_slice_u8_u64"
+}
+
+pub const SYS_MMAP: u32 = 9
+pub const SYS_MPROTECT: u32 = 10
+
+pub const PROT_READ: u64 = 1
+pub const PROT_WRITE: u64 = 2
+pub const PROT_EXEC: u64 = 4
+pub const MAP_PRIVATE: u64 = 2
+pub const MAP_ANONYMOUS: u64 = 0x20
+
+pub const EPERM: i64 = 1
+pub const EINTR: i64 = 4
+
+const MFD_CLOEXEC: u64 = 1
+const MFD_ALLOW_SEALING: u64 = 2
+const F_ADD_SEALS: u64 = 1033
+const F_GET_SEALS: u64 = 1034
+const F_SEAL_SEAL: u64 = 1
+const F_SEAL_SHRINK: u64 = 2
+const F_SEAL_GROW: u64 = 4
+const F_SEAL_WRITE: u64 = 8
+
+/// No write, no shrink, no grow, and no change to this list.
+pub const ALL_SEALS: u64 = 15 // F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+
+@derive(Eq, Show)
+pub enum JitError {
+    /// The policy is not exactly the contract of the requested call.
+    WrongContract { entry: str }
+    /// Lean did not accept the object.
+    Rejected { reason: str }
+    /// Lean accepted the object, but it cannot run on its own.
+    BadObject { reason: str }
+    /// A descriptor lacks some of the four seals.
+    NotSealed { seals: u64 }
+    /// The peer closed the socket or sent something else.
+    BadMessage
+    Syscall { call: str, errno: i64 }
+}
+
+priv fn check_sys(call: str, result: i64) -> u64 fails { JitError } {
+    if result < 0 { fail .Syscall { call: call.clone(), errno: 0 - result } }
+    result.to_u64()
+}
+
+/// Wait for a child. Returns its raw wait status: 0 is a clean exit.
+pub fn wait_child(pid: i64) -> i32 needs { Linux } fails { JitError } {
+    let status: i32 = -1
+    let got = Linux.waitpid(pid, mut status)
+    while got == 0 - EINTR { got = Linux.waitpid(pid, mut status) }
+    let _ = check_sys("wait4", got)?
+    status
+}

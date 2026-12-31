@@ -1,0 +1,86 @@
+namespace mallow_jit
+
+const AF_UNIX: u64 = 1
+const SOCK_SEQPACKET_CLOEXEC: u64 = 0x80005
+const MSG_NOSIGNAL: u64 = 0x4000
+const MSG_CMSG_CLOEXEC: u64 = 0x40000000
+const MSG_CTRUNC: u32 = 8
+const MSG_TRUNC: u32 = 0x20
+const SOL_SOCKET: u32 = 1
+const SCM_RIGHTS: u32 = 1
+
+/// Eight words and at most one descriptor.
+pub struct Message {
+    pub words: [u64; 8] = [0; 8]
+    pub fd: Option<i64> = .None
+}
+
+// Offsets in the block the edge module expects: msghdr, iovec, cmsghdr with one
+// descriptor, payload. The edge fills in the pointers at 16, 32 and 56.
+const IOV_COUNT: u64 = 24
+const CONTROL_LEN: u64 = 40
+const FLAGS: u64 = 48
+const IOV_LEN: u64 = 64
+const CMSG_LEN: u64 = 72
+const CMSG_LEVEL: u64 = 80
+const CMSG_TYPE: u64 = 84
+const CMSG_FD: u64 = 88
+const PAYLOAD: u64 = 96
+const PAYLOAD_BYTES: u64 = 64
+const BLOCK_BYTES: u64 = 160
+// A header and one descriptor. A second one does not fit, so the kernel drops
+// it and sets MSG_CTRUNC.
+const ONE_FD: u64 = 20
+
+priv fn put_le(mut block: [u8], at: u64, size: u64, value: u64) {
+    for i in 0..size { block[at + i] = (value >> (8 * i)).to_u8() }
+}
+
+/// A connected pair of sockets that keep message boundaries: (broker, tab).
+pub fn open_channel() -> (i64, i64) needs { Linux } fails { JitError } {
+    let fds: [i32; 2] = [-1, -1]
+    let _ = check_sys("socketpair", Linux.socketpair(AF_UNIX, SOCK_SEQPACKET_CLOEXEC, 0, mut fds))?
+    (fds[0].to_i64(), fds[1].to_i64())
+}
+
+/// Send one message. The kernel duplicates `fd` into the receiver. The caller
+/// keeps its own copy.
+pub fn Message.send(message: Message, sock: i64) needs { Linux } fails { JitError } {
+    let block: [u8; 160] = [0; 160]
+    put_le(mut block, IOV_COUNT, 8, 1)
+    put_le(mut block, IOV_LEN, 8, PAYLOAD_BYTES)
+    if message.fd is .Some(fd) {
+        put_le(mut block, CONTROL_LEN, 8, ONE_FD)
+        put_le(mut block, CMSG_LEN, 8, ONE_FD)
+        put_le(mut block, CMSG_LEVEL, 4, SOL_SOCKET.to_u64())
+        put_le(mut block, CMSG_TYPE, 4, SCM_RIGHTS.to_u64())
+        put_le(mut block, CMSG_FD, 4, fd.to_u64())
+    }
+    for i in 0..8 { put_le(mut block, PAYLOAD + 8 * i, 8, message.words[i]) }
+    let sent = check_sys("sendmsg", Linux.sendmsg(sock, mut block, MSG_NOSIGNAL))?
+    if sent != PAYLOAD_BYTES { fail .BadMessage }
+}
+
+/// Wait for one message. The caller owns the descriptor in it.
+pub fn Message.recv(sock: i64) -> Message needs { Linux } fails { JitError } {
+    let block: [u8; 160] = [0; 160]
+    let got: i64 = 0 - EINTR
+    while got == 0 - EINTR {
+        put_le(mut block, IOV_COUNT, 8, 1)
+        put_le(mut block, IOV_LEN, 8, PAYLOAD_BYTES)
+        put_le(mut block, CONTROL_LEN, 8, ONE_FD)
+        got = Linux.recvmsg(sock, mut block, MSG_CMSG_CLOEXEC)
+    }
+    let size = check_sys("recvmsg", got)?
+    let message = Message {}
+    if std.bytes.load_u64_le(block, CONTROL_LEN) >= ONE_FD && std.bytes.load_u64_le(block, CMSG_LEN) == ONE_FD
+        && std.bytes.load_u32_le(block, CMSG_LEVEL) == SOL_SOCKET && std.bytes.load_u32_le(block, CMSG_TYPE) == SCM_RIGHTS {
+        message.fd = .Some(std.bytes.load_i32_le(block, CMSG_FD).to_i64())
+    }
+    if size != PAYLOAD_BYTES || std.bytes.load_u32_le(block, FLAGS) & (MSG_CTRUNC | MSG_TRUNC) != 0 {
+        if message.fd is .Some(fd) { let _ = Linux.close(fd) }
+        fail .BadMessage
+    }
+    for i in 0..8 { message.words[i] = std.bytes.load_u64_le(block, PAYLOAD + 8 * i) }
+    message
+}

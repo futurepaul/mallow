@@ -20,20 +20,27 @@ priv struct ArmObject {
     fixes: Vec<ArmFix>
 }
 
+priv fn ArmObject.new() -> ArmObject {
+    ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
+        ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
+}
+
 /// Encode linked instructions with Lean's generated encoder. The symbol
 /// operands become relocations.
 priv fn arm_append(mut obj: ArmObject, insns: Vec<mallow.isa.Arm64Insn>) fails { ElfEmitError } {
-    for insn in insns {
-        let offset = obj.text.len()
-        match insn {
-            .Bl { symbol } => obj.fixes.push(ArmFix { offset, kind: .Call, name: symbol.clone() })
-            .Adrp { symbol, .. } => obj.fixes.push(ArmFix { offset, kind: .Page, name: symbol.clone() })
-            .AddLo12 { symbol, .. } => obj.fixes.push(ArmFix { offset, kind: .Low, name: symbol.clone() })
-            _ => {}
-        }
-        let .Some(word) = insn.encode() else { fail ElfEmitError { message: "invalid A64 instruction '${insn.text(.None)}'" } }
-        obj.text.push_u32_le(word)
+    for insn in insns { arm_push(mut obj, insn)? }
+}
+
+priv fn arm_push(mut obj: ArmObject, insn: mallow.isa.Arm64Insn) fails { ElfEmitError } {
+    let offset = obj.text.len()
+    match insn {
+        .Bl { symbol } => obj.fixes.push(ArmFix { offset, kind: .Call, name: symbol.clone() })
+        .Adrp { symbol, .. } => obj.fixes.push(ArmFix { offset, kind: .Page, name: symbol.clone() })
+        .AddLo12 { symbol, .. } => obj.fixes.push(ArmFix { offset, kind: .Low, name: symbol.clone() })
+        _ => {}
     }
+    let .Some(word) = insn.encode() else { fail ElfEmitError { message: "invalid A64 instruction '${insn.text(.None)}'" } }
+    obj.text.push_u32_le(word)
 }
 
 priv fn arm_symbol(mut obj: ArmObject, sym: ElfSymbol) fails { ElfEmitError } {
@@ -56,7 +63,8 @@ priv fn arm_name(mi: u64, name: str) -> str {
     if mi == 0 { name.clone() } else { "m$mi.$name" }
 }
 
-priv fn arm_scopes(source: mallow.verify.SourcePolicy) -> Vec<ArmScope> fails { ElfEmitError } {
+// `reached` names the bodies that unsafe code needs besides those of the root.
+priv fn arm_scopes(source: mallow.verify.SourcePolicy, reached: Vec<Set<str>>) -> Vec<ArmScope> fails { ElfEmitError } {
     let scopes: Vec<ArmScope> = Vec.filled(source.modules.len(), ArmScope {})
     let locals: Vec<Map<str, u64>> = Vec.filled(source.modules.len(), Map.new())
     let exports: Map<str, u64> = Map.new()
@@ -69,7 +77,7 @@ priv fn arm_scopes(source: mallow.verify.SourcePolicy) -> Vec<ArmScope> fails { 
             require_encoding(!exports.contains(pr.name), "ambiguous ARM64 export '${pr.name}'")?
             exports.insert(pr.name.clone(), i)
         }
-        if pr.module == 0 { work.push(i) }
+        if pr.module == 0 || (!reached.is_empty() && reached[pr.module].contains(pr.name)) { work.push(i) }
     }
     let at = 0u64
     while at < work.len() {
@@ -90,28 +98,33 @@ priv fn arm_scopes(source: mallow.verify.SourcePolicy) -> Vec<ArmScope> fails { 
     scopes
 }
 
+priv fn arm_global(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.IrModule, gi: u64, mi: u64) fails { ElfEmitError } {
+    let g = ir.index.globals[gi]
+    let a = g.align.to_u64()
+    let size = g.total_bytes.to_u64()
+    require_encoding(a > 0 && a <= 65536 && (a & (a - 1)) == 0, "invalid A64 global alignment")?
+    let value = align_offset(if g.is_mut { obj.bss } else { obj.ro.len() }, a)
+    require_encoding(value + size <= 2147483647, "global too large")?
+    if g.is_mut {
+        require_encoding(g.bytes.is_empty(), "initialized mutable global")?
+        obj.bss = value + size
+        obj.bss_align = std.num.max(a, obj.bss_align)
+    } else {
+        require_encoding(g.bytes.len() == size, "invalid global size")?
+        let pad = value - obj.ro.len()
+        zero_pad(mut obj.ro, pad)
+        obj.ro.push_bytes(g.bytes)
+        obj.ro_align = std.num.max(a, obj.ro_align)
+    }
+    defs.push(ElfSymbol { name: arm_name(mi, g.name), exported: mi == 0 && g.is_export, section: if g.is_mut { 3 } else { 2 }, value, size })
+}
+
 priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.IrModule,
     format: Arm64Format, mi: u64, scope: Option<ArmScope>) fails { ElfEmitError } {
     let start = obj.fixes.len()
-    for g in ir.index.globals {
-        if mi != 0 && scope is .Some(sc) && !sc.globals.contains(g.id) { continue }
-        let a = g.align.to_u64()
-        let size = g.total_bytes.to_u64()
-        require_encoding(a > 0 && a <= 65536 && (a & (a - 1)) == 0, "invalid A64 global alignment")?
-        let value = align_offset(if g.is_mut { obj.bss } else { obj.ro.len() }, a)
-        require_encoding(value + size <= 2147483647, "global too large")?
-        if g.is_mut {
-            require_encoding(g.bytes.is_empty(), "initialized mutable global")?
-            obj.bss = value + size
-            obj.bss_align = std.num.max(a, obj.bss_align)
-        } else {
-            require_encoding(g.bytes.len() == size, "invalid global size")?
-            let pad = value - obj.ro.len()
-            zero_pad(mut obj.ro, pad)
-            obj.ro.push_bytes(g.bytes)
-            obj.ro_align = std.num.max(a, obj.ro_align)
-        }
-        defs.push(ElfSymbol { name: arm_name(mi, g.name), exported: mi == 0 && g.is_export, section: if g.is_mut { 3 } else { 2 }, value, size })
+    for gi in 0..ir.index.globals.len() {
+        if mi != 0 && scope is .Some(sc) && !sc.globals.contains(ir.index.globals[gi].id) { continue }
+        arm_global(mut obj, mut defs, ir, gi, mi)?
     }
     let elisions = mallow.verify.assertion_elisions(ir)
     let orientations = mallow.verify.view_orientations(ir)
@@ -153,8 +166,7 @@ priv fn arm_finish(mut obj: ArmObject, defs: Vec<ElfSymbol>) fails { ElfEmitErro
 // The stack argument layout depends on the object format. Everything else in
 // the text is shared.
 priv fn arm_object(ir: mallow.ir.IrModule, format: Arm64Format = .Elf64) -> ArmObject fails { ElfEmitError } {
-    let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
-        ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
+    let obj = ArmObject.new()
     let defs: Vec<ElfSymbol> = []
     arm_parts(mut obj, mut defs, ir, format, 0, .None)?
     arm_finish(mut obj, defs)?
@@ -405,23 +417,37 @@ pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) ->
 /// The single-module path preserves the existing wire and object layout.
 pub fn arm64_linked_artifact(modules: Vec<mallow.ir.IrModule>, format: Arm64Format)
     -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { ElfEmitError } {
+    let part = arm_link(modules, format, [])?
+    arm_finish(mut part.obj, part.defs)?
+    (part.policy.clone(), arm_certificate(part.obj)?, arm_image(part.obj, format)?)
+}
+
+priv fn arm_image(obj: ArmObject, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
+    if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
+}
+
+// The policy, and the object before its symbols are in their final order.
+priv struct ArmLinked {
+    policy: Vec<u8>
+    obj: ArmObject
+    defs: Vec<ElfSymbol>
+}
+
+priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached: Vec<Set<str>>) -> ArmLinked fails { ElfEmitError } {
     require_encoding(!modules.is_empty() && !(format is .Gas) && modules.all({ ir => ir.target is .Arm64 }),
         "A6P1 requires target arm64")?
+    let obj = ArmObject.new()
+    let defs: Vec<ElfSymbol> = []
     if modules.len() == 1 {
-        let wire = emit_arm64_policy_from_ir(modules[0], format)?
-        let obj = arm_object(modules[0], format)?
-        let cert = arm_certificate(obj)?
-        let bytes = if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
-        return (move wire, move cert, move bytes)
+        let policy = emit_arm64_policy_from_ir(modules[0], format)?
+        arm_parts(mut obj, mut defs, modules[0], format, 0, .None)?
+        return ArmLinked { policy, obj, defs }
     }
     let source = mallow.verify.extract_source_policy(modules[0])
     for mi in 1..modules.len() { source.link(modules[mi]) }
-    let scopes = arm_scopes(source)?
+    let scopes = arm_scopes(source, reached)?
     let policy = mallow.verify.SourcePolicy { target: .Arm64 }
     let frames: Vec<Vec<u32>> = []
-    let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
-        ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
-    let defs: Vec<ElfSymbol> = []
     for mi in 0..modules.len() {
         let sc = scopes[mi]
         policy.modules.push(mallow.verify.SourceModule { procs: policy.procs.len(), globals: policy.globals.len() })
@@ -454,10 +480,7 @@ pub fn arm64_linked_artifact(modules: Vec<mallow.ir.IrModule>, format: Arm64Form
         .Ok(bytes) => bytes
         .Err(message) => fail ElfEmitError { message }
     }
-    arm_finish(mut obj, defs)?
-    let cert = arm_certificate(obj)?
-    let bytes = if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
-    (move wire, move cert, move bytes)
+    ArmLinked { policy: wire, obj, defs }
 }
 
 priv fn emit_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Format) -> Result<Vec<u8>, ElfEmitError> {
@@ -478,4 +501,745 @@ pub fn certify_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Forma
 pub fn certified_arm64_object(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8>
     needs { mallow.verify.MwCert } fails { ElfEmitError } {
     certify_arm64_linked([ir.clone()], format)?
+}
+
+// ---- Objects that also hold unsafe code ----
+
+priv fn arm_is_safe(pr: mallow.ir.IrProc) -> bool { !(pr.kind is .Unsafe | .Gpu) && !pr.has_unsafe_block }
+
+// One unsafe body and what its calls mean in its module.
+priv struct ArmUnsafe { module: u64, proc: u64, code: Arm64Code }
+
+/// Build the root and the modules it links, unsafe procedures included. Lean
+/// checks an object that holds every safe procedure, exactly as
+/// `certify_arm64_linked` does. The unsafe code is appended to that object,
+/// after the text that Lean accepted. `mallow verify` refuses the result.
+pub fn build_mixed_arm64(modules: Vec<mallow.ir.IrModule>, format: Arm64Format) -> Result<mallow.verify.MixedX86Build, CertError>
+    needs { mallow.verify.MwCert } {
+    let built: Result<mallow.verify.MixedX86Build, ElfEmitError> = try mixed_arm64(modules, format)
+    match built {
+        .Ok(m) => .Ok(m)
+        .Err(e) => .Err(CertError { message: e.message.clone() })
+    }
+}
+
+priv fn mixed_arm64(modules: Vec<mallow.ir.IrModule>, format: Arm64Format) -> mallow.verify.MixedX86Build
+    needs { mallow.verify.MwCert } fails { ElfEmitError } {
+    require_encoding(!modules.is_empty() && !(format is .Gas) && modules.all({ ir => ir.target is .Arm64 }),
+        "unsafe ARM64 code needs an ELF64 or Mach-O object")?
+    // Which bodies the object needs, and the symbol behind each call of unsafe
+    // code. Local names shadow exports of other modules, and those shadow
+    // external declarations.
+    let locals: Vec<Map<str, u64>> = Vec.filled(modules.len(), Map.new())
+    let exports: Map<str, (u64, u64)> = Map.new()
+    let work: Vec<(u64, u64)> = []
+    for mi in 0..modules.len() {
+        for pi in 0..modules[mi].procs.len() {
+            let pr = modules[mi].procs[pi]
+            if pr.kind is .Gpu { continue }
+            locals[mi].insert(pr.name.clone(), pi)
+            if pr.is_export {
+                require_encoding(!exports.contains(pr.name), "ambiguous ARM64 export '${pr.name}'")?
+                exports.insert(pr.name.clone(), (mi, pi))
+            }
+            if mi == 0 { work.push((mi, pi)) }
+        }
+    }
+    let reached: Vec<Set<str>> = Vec.filled(modules.len(), Set.new())
+    let links: Vec<Map<str, str>> = Vec.filled(modules.len(), Map.new())
+    let raw: Vec<ArmUnsafe> = []
+    let at = 0u64
+    while at < work.len() {
+        let (mi, pi) = work[at]
+        at += 1
+        let ir = modules[mi]
+        let pr = ir.procs[pi]
+        if reached[mi].contains(pr.name) { continue }
+        let _ = reached[mi].insert(pr.name.clone())
+        let safe = arm_is_safe(pr)
+        let calls: Vec<str> = []
+        if safe {
+            for op in pr.ops { if op is .Call { callee, .. } && ir.index.proc_by_name.contains(callee) { calls.push(callee.clone()) } }
+        } else {
+            let code = arm_unsafe_code(ir, pr, format)?
+            for insn in code.insns { if insn is .Bl { symbol } { calls.push(symbol.clone()) } }
+            raw.push(ArmUnsafe { module: mi, proc: pi, code: move code })
+        }
+        for name in calls {
+            let dest: Option<(u64, u64)> = if locals[mi].get_cloned(name) is .Some(p) { .Some((mi, p)) } else { exports.get_cloned(name) }
+            if dest is .Some((dm, dp)) {
+                require_encoding(!safe || arm_is_safe(modules[dm].procs[dp]), "safe procedure '${pr.name}' calls unsafe procedure '$name'; unsafe code has no contract Lean can use, so call it from the host or from another unsafe procedure")?
+                links[mi].insert(name.clone(), arm_name(dm, name))
+                work.push((dm, dp))
+            } else if !safe {
+                let known = if ir.index.proc_by_name.get_cloned(name) is .Some(i) { ir.index.procs[i].is_extern } else { false }
+                require_encoding(known, "unsafe procedure '${pr.name}' calls '$name', which no module declares")?
+                links[mi].insert(name.clone(), name.clone())
+            }
+        }
+    }
+
+    // Lean checks the safe procedures as an object of their own.
+    let certified: Vec<str> = []
+    let assumed: Vec<str> = []
+    let safe_modules: Vec<mallow.ir.IrModule> = []
+    for mi in 0..modules.len() {
+        let place = if mi == 0 { "" } else { "linked module $mi: " }
+        for pr in modules[mi].procs {
+            if !reached[mi].contains(pr.name) || pr.kind is .Gpu { continue }
+            // The wording `check --assumptions` uses.
+            if arm_is_safe(pr) { certified.push(pr.name.clone()) }
+            else if pr.kind is .Unsafe { assumed.push("${place}unsafe proc '${pr.name}' (unverified trust boundary)") }
+            else { assumed.push("${place}proc '${pr.name}' contains `<Unsafe>` block") }
+        }
+        let ir = modules[mi].clone()
+        ir.procs = ir.procs.filter { pr => arm_is_safe(pr) }
+        safe_modules.push(move ir)
+    }
+    let obj = ArmObject.new()
+    let defs: Vec<ElfSymbol> = []
+    let checked: Option<ArmObject> = .None
+    if !certified.is_empty() {
+        require_encoding(safe_modules[0].procs.any({ pr => pr.is_export }),
+            "Lean checks private safe procedures only together with an exported one; export one of: ${std.text.join(certified, ", ")}")?
+        let part = arm_link(safe_modules, format, reached)?
+        obj = part.obj.clone()
+        defs = part.defs.clone()
+        arm_finish(mut part.obj, part.defs)?
+        let status = mallow.verify.check_arm64_object_inproc(part.policy, arm_certificate(part.obj)?, arm_image(part.obj, format)?)
+        if !(status is .Ok) { fail ElfEmitError { message: mallow.verify.mach_check_error(status) } }
+        checked = .Some(part.obj.clone())
+    }
+
+    // Append the unsafe text, then the data that only it uses.
+    let present: Set<str> = Set.new()
+    for d in defs { let _ = present.insert(d.name.clone()) }
+    let wanted: Vec<Set<str>> = Vec.filled(modules.len(), Set.new())
+    for mi in 0..modules.len() {
+        for pi in 0..modules[mi].procs.len() {
+            for item in raw {
+                if item.module != mi || item.proc != pi { continue }
+                let pr = modules[mi].procs[pi]
+                let value = obj.text.len()
+                let first = obj.fixes.len()
+                arm_unsafe_text(mut obj, item.code, modules[mi].index.consts) catch {
+                    ElfEmitError { message } => fail ElfEmitError { message: "unsafe procedure '${pr.name}': $message" }
+                }
+                require_encoding(obj.text.len() <= 2147483647, "A64 text too large")?
+                for i in first..obj.fixes.len() {
+                    let name = obj.fixes[i].name.clone()
+                    if obj.fixes[i].kind is .Call { obj.fixes[i].name = links[mi].get_cloned(name) ?? name; continue }
+                    require_encoding(modules[mi].index.global_by_name.contains(name), "unsafe procedure '${pr.name}': unknown global '$name'")?
+                    obj.fixes[i].name = arm_name(mi, name)
+                    let _ = wanted[mi].insert(name)
+                }
+                defs.push(ElfSymbol { name: arm_name(mi, pr.name), exported: mi == 0 && pr.is_export, section: 1, value, size: obj.text.len() - value })
+            }
+        }
+    }
+    for mi in 0..modules.len() {
+        for gi in 0..modules[mi].index.globals.len() {
+            let name = modules[mi].index.globals[gi].name
+            if !present.contains(arm_name(mi, name)) && (mi == 0 || wanted[mi].contains(name)) { arm_global(mut obj, mut defs, modules[mi], gi, mi)? }
+        }
+    }
+    arm_finish(mut obj, defs)?
+    if checked is .Some(old) {
+        require_encoding(arm_keeps_checked(old, obj), "the object with unsafe code does not contain the object Lean checked")?
+    }
+    mallow.verify.MixedX86Build { object: arm_image(obj, format)?, certified, assumed }
+}
+
+/// True when `mixed` still contains the whole object Lean accepted: the same
+/// text at the same offsets, data, symbols and relocations. Everything extra
+/// must lie after that text.
+priv fn arm_keeps_checked(checked: ArmObject, mixed: ArmObject) -> bool {
+    let size = checked.text.len()
+    if mixed.text.len() < size || mixed.ro.len() < checked.ro.len() || mixed.bss < checked.bss || mixed.fixes.len() < checked.fixes.len()
+        || mixed.text.view_of()[..size] != checked.text.view_of()
+        || mixed.ro.view_of()[..checked.ro.len()] != checked.ro.view_of() { return false }
+    for sym in checked.symbols {
+        let .Some(i) = mixed.indices.get_cloned(sym.name) else { return false }
+        let now = mixed.symbols[i.to_u64()]
+        if now.section != sym.section || now.value != sym.value || now.size != sym.size || now.exported != sym.exported { return false }
+    }
+    for sym in mixed.symbols {
+        if sym.section == 1 && sym.value < size && !checked.indices.contains(sym.name) { return false }
+    }
+    for i in 0..mixed.fixes.len() {
+        let now = mixed.fixes[i]
+        if i >= checked.fixes.len() {
+            // An unsafe relocation must not patch checked text.
+            if now.offset < size { return false }
+            continue
+        }
+        let old = checked.fixes[i]
+        if now.offset != old.offset || now.kind != old.kind || now.name != old.name { return false }
+    }
+    true
+}
+
+priv fn arm_unsafe_code(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc, format: Arm64Format) -> Arm64Code fails { ElfEmitError } {
+    if format is .MachO64 && arm64_asm_registers(pr) is .Some((ints, _)) {
+        require_encoding(!ints.contains(18), "unsafe procedure '${pr.name}': x18 belongs to macOS, which may change it at any time")?
+    }
+    if !(pr.kind is .Unsafe) {
+        // Values of the compiled code around the block would not survive.
+        for op in pr.ops {
+            if op is .InlineAsm { mnemonic, .. } {
+                require_encoding(mnemonic != "bl" && mnemonic != "blr" && mnemonic != "br" && mnemonic != "ret",
+                    "'$mnemonic' in an `<Unsafe>` block of '${pr.name}'; write an unsafe procedure for it")?
+            }
+        }
+    }
+    let elisions = mallow.verify.assertion_elisions(ir)
+    let orientations = mallow.verify.view_orientations(ir)
+    arm64_code(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new(), format is .MachO64)
+}
+
+// Local labels belong to one body, so no name can leave it.
+priv fn arm_unsafe_text(mut obj: ArmObject, code: Arm64Code, consts: Map<str, i64>) fails { ElfEmitError } {
+    let labels: Map<str, i64> = Map.new()
+    for item in code.labels {
+        require_encoding(!labels.contains(item.1), "duplicate label '${item.1}'")?
+        labels.insert(item.1.clone(), item.0.to_i64())
+    }
+    for pc in 0..code.insns.len() {
+        if code.raw.get_view(pc) is .Some(text) {
+            let (word, label) = arm_raw_word(text, consts) catch {
+                ElfEmitError { message } => fail ElfEmitError { message: "cannot encode `$text`: $message" }
+            }
+            if !label.is_empty() {
+                // Only TBZ and TBNZ of any bit have no typed form.
+                let .Some(target) = labels.get_cloned(label) else { fail ElfEmitError { message: "`$text`: no label '$label' in this procedure" } }
+                word |= arm64_delta(target - pc.to_i64(), 14)? << 5
+            }
+            obj.text.push_u32_le(word)
+            continue
+        }
+        let insn = code.insns[pc].clone()
+        if code.targets.get_view(pc) is .Some(label) {
+            let .Some(target) = labels.get_cloned(label) else { fail ElfEmitError { message: "`${insn.text(.Some(label.to_owned()))}`: no label '$label' in this procedure" } }
+            insn = arm64_branch(insn, target - pc.to_i64())?
+        }
+        arm_push(mut obj, insn)?
+    }
+}
+
+// The assembler for raw text. Lean never sees these words, so every form that
+// is not encoded exactly here is an error. Operands take the source spelling:
+// `[sp + 8]`, hexadecimal numbers, named constants and an optional `#`.
+
+// Code 31 is the zero register, or the stack pointer when `sp` is set.
+@derive(Copy)
+priv struct ArmRawReg { code: u32, wide: bool, sp: bool }
+
+priv fn arm_raw_operands(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth = 0u32
+    let start = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '[' { depth += 1 }
+        if c == ']' && depth > 0 { depth -= 1 }
+        if c == ',' && depth == 0 { out.push(text[start..i].trim()); start = i + 1 }
+    }
+    if start < text.len() { out.push(text[start..].trim()) }
+    out
+}
+
+priv fn arm_raw_any(text: str) -> ArmRawReg fails { ElfEmitError } {
+    let .Some(r) = mallow.isa.parse_arm64_gpr(text) else { fail ElfEmitError { message: "'$text' is not a general register" } }
+    ArmRawReg { code: r.family.code(), wide: r.bits == 64, sp: r.family is .Sp }
+}
+
+// A register of one width in a field that reads 31 as zero.
+priv fn arm_raw_reg(text: str, wide: bool) -> u32 fails { ElfEmitError } {
+    let r = arm_raw_any(text)?
+    require_encoding(!r.sp, "sp is not allowed here")?
+    require_encoding(r.wide == wide, "'$text' has the wrong width")?
+    r.code
+}
+
+// The same in a field that reads 31 as the stack pointer.
+priv fn arm_raw_reg_sp(text: str, wide: bool) -> u32 fails { ElfEmitError } {
+    let r = arm_raw_any(text)?
+    require_encoding(r.sp || r.code != 31, "the zero register is not allowed here")?
+    require_encoding(r.wide == wide, "'$text' has the wrong width")?
+    r.code
+}
+
+// A sum of products of literals and constants. One literal may use all 64
+// bits. Other terms stay so small that no sum or product can wrap.
+priv fn arm_raw_int(text: str, consts: Map<str, i64>) -> i64 fails { ElfEmitError } {
+    let toks = raw_tokens(text.replace("#", " "))?.toks
+    let total = 0i64
+    let i = 0u64
+    let terms = 0u32
+    while i < toks.len() {
+        let minus = false
+        while i < toks.len() && (toks[i] == "+" || toks[i] == "-") {
+            if toks[i] == "-" { minus = !minus }
+            i += 1
+        }
+        let product = 1i64
+        let factors = 0u32
+        while true {
+            require_encoding(i < toks.len(), "'$text' is not a number")?
+            let n = if consts.get_cloned(toks[i]) is .Some(k) { k } else {
+                let c = toks[i].byte(0)
+                require_encoding(c >= '0' && c <= '9', "'${toks[i]}' is not a number or constant")?
+                raw_literal(toks[i])?
+            }
+            i += 1
+            factors += 1
+            require_encoding(factors == 1 || (n >= -4194304 && n <= 4194304 && product >= -4194304 && product <= 4194304), "constant product too large")?
+            product = product * n
+            if i >= toks.len() || toks[i] != "*" { break }
+            i += 1
+        }
+        terms += 1
+        require_encoding((terms == 1 && !minus) || (raw_term_ok(product) && raw_term_ok(total)), "constant sum too large")?
+        total = if minus { total - product } else { total + product }
+        require_encoding(i >= toks.len() || toks[i] == "+" || toks[i] == "-", "'$text' is not a number")?
+    }
+    require_encoding(terms > 0, "missing number")?
+    total
+}
+
+priv fn arm_raw_range(text: str, consts: Map<str, i64>, low: i64, high: i64) -> u32 fails { ElfEmitError } {
+    let n = arm_raw_int(text, consts)?
+    require_encoding(n >= low && n <= high, "$n is outside $low..=$high")?
+    n.to_u32()
+}
+
+priv fn arm_raw_cond(text: str) -> u32 fails { ElfEmitError } {
+    let name: str = if text == "cs" { "hs" } else if text == "cc" { "lo" } else { text }
+    let .Some(c) = mallow.isa.arm64_cond(name) else { fail ElfEmitError { message: "unknown condition '$text'" } }
+    c.code()
+}
+
+// `lsl 3`, `lsl #3` or `sxtw`: the word and its amount.
+priv fn arm_raw_shift(text: str, consts: Map<str, i64>) -> (str, u32) fails { ElfEmitError } {
+    let parts = text.replace("#", " ").split(" ").map({ x => x.trim() }).filter({ x => !x.is_empty() })
+    require_encoding(parts.len() == 1 || parts.len() == 2, "'$text' is not a shift")?
+    (parts[0].clone(), if parts.len() == 2 { arm_raw_range(parts[1], consts, 0, 63)? } else { 0 })
+}
+
+priv fn arm_raw_shift_code(word: str) -> Option<u32> {
+    match word { "lsl" => .Some(0), "lsr" => .Some(1), "asr" => .Some(2), "ror" => .Some(3), _ => .None }
+}
+
+// The option field of an extended register, and whether it is an X register.
+priv fn arm_raw_extend(word: str) -> Option<(u32, bool)> {
+    match word {
+        "uxtb" => .Some((0, false))
+        "uxth" => .Some((1, false))
+        "uxtw" => .Some((2, false))
+        "uxtx" => .Some((3, true))
+        "sxtb" => .Some((4, false))
+        "sxth" => .Some((5, false))
+        "sxtw" => .Some((6, false))
+        "sxtx" => .Some((7, true))
+        _ => .None
+    }
+}
+
+// N, immr and imms of a logical immediate: a rotated run of ones, repeated.
+priv fn arm_raw_bitmask(value: i64, wide: bool) -> Option<u32> {
+    let v = value.to_u64()
+    if !wide {
+        if value < -2147483648 || value > 4294967295 { return .None }
+        v = v & 0xffff_ffff
+        v = v | (v << 32)
+    }
+    if v == 0 || v == std.u64.MAX { return .None }
+    let size = 64u64
+    while size > 2 {
+        let half = size / 2
+        let mask = (1u64 << half) - 1
+        if v & mask != (v >> half) & mask { break }
+        size = half
+    }
+    let all = if size == 64 { std.u64.MAX } else { (1u64 << size) - 1 }
+    let e = v & all
+    for r in 0..size {
+        let turned = if r == 0 { e } else { ((e >> r) | (e << (size - r))) & all }
+        if turned & turned.wrapping_add(1) != 0 { continue }
+        let immr = ((size - r) % size).to_u32()
+        let imms = ((~(size * 2 - 1)) & 0x3f).to_u32() | (turned.popcount().to_u32() - 1)
+        return .Some((if size == 64 { 1u32 << 22 } else { 0 }) | (immr << 16) | (imms << 10))
+    }
+    .None
+}
+
+// MOV of a number is one instruction, or an error.
+priv fn arm_raw_mov(d: u32, wide: bool, value: i64) -> u32 fails { ElfEmitError } {
+    let sf: u32 = if wide { 1 << 31 } else { 0 }
+    require_encoding(wide || (value >= -2147483648 && value <= 4294967295), "$value does not fit 32 bits")?
+    let mask = if wide { std.u64.MAX } else { 0xffff_ffffu64 }
+    let v = value.to_u64() & mask
+    for hw in 0..(if wide { 4u32 } else { 2 }) {
+        let at = (hw * 16).to_u64()
+        if v & ~(0xffffu64 << at) == 0 { return 0x52800000 | sf | (hw << 21) | (((v >> at) & 0xffff).to_u32() << 5) | d }
+    }
+    let flipped = ~v & mask
+    for hw in 0..(if wide { 4u32 } else { 2 }) {
+        let at = (hw * 16).to_u64()
+        if flipped & ~(0xffffu64 << at) == 0 { return 0x12800000 | sf | (hw << 21) | (((flipped >> at) & 0xffff).to_u32() << 5) | d }
+    }
+    let .Some(bits) = arm_raw_bitmask(value, wide) else { fail ElfEmitError { message: "no single instruction loads $value; use movz and movk" } }
+    0x320003e0 | sf | bits | d
+}
+
+// ADD, SUB and their flag-setting forms. `d` is 31 for CMP and CMN.
+priv fn arm_raw_add(sub: bool, flags: bool, dest: Option<str>, rest: Vec<str>, consts: Map<str, i64>) -> u32 fails { ElfEmitError } {
+    require_encoding(rest.len() == 2 || rest.len() == 3, "wrong number of operands")?
+    let n = arm_raw_any(rest[0])?
+    let d = if dest is .Some(text) { arm_raw_any(text)? } else { ArmRawReg { code: 31, wide: n.wide, sp: false } }
+    require_encoding(d.wide == n.wide && !(flags && d.sp), "wrong destination register")?
+    let base = (if n.wide { 1u32 << 31 } else { 0 }) | (if flags { 1u32 << 29 } else { 0 }) | (n.code << 5) | d.code
+    let op: u32 = if sub { 1 << 30 } else { 0 }
+    if mallow.isa.parse_arm64_gpr(rest[1]).is_none() {
+        let k = arm_raw_int(rest[1], consts)?
+        require_encoding(n.sp || n.code != 31, "the zero register is not allowed here")?
+        require_encoding(flags || d.sp || d.code != 31, "the zero register is not allowed here")?
+        require_encoding(k >= -16773120 && k <= 16773120, "$k does not fit an immediate")?
+        if k < 0 { op = op ^ (1 << 30); k = -k }
+        let high: u32 = 0
+        if rest.len() == 3 {
+            let (word, by) = arm_raw_shift(rest[2], consts)?
+            require_encoding(word == "lsl" && (by == 0 || by == 12) && k <= 4095, "only `lsl 12` can shift an immediate")?
+            if by == 12 { high = 1 << 22 }
+        } else if k > 4095 {
+            require_encoding(k % 4096 == 0, "$k does not fit an immediate")?
+            k = k / 4096
+            high = 1 << 22
+        }
+        return 0x11000000 | base | op | high | (k.to_u32() << 10)
+    }
+    let m = arm_raw_any(rest[1])?
+    require_encoding(!m.sp, "sp is not allowed as the last register")?
+    let (word, by) = if rest.len() == 3 { arm_raw_shift(rest[2], consts)? } else { ("lsl", 0u32) }
+    let extend = arm_raw_extend(word)
+    if n.sp || d.sp || extend.is_some() {
+        let (option, wide) = extend ?? (if n.wide { 3u32 } else { 2 }, n.wide)
+        require_encoding(extend.is_some() || word == "lsl", "sp takes no such shift")?
+        require_encoding(m.wide == wide && (n.wide || !wide) && by <= 4, "invalid extended register")?
+        require_encoding((n.sp || n.code != 31) && (flags || d.sp || d.code != 31), "the zero register is not allowed here")?
+        return 0x0b200000 | base | op | (m.code << 16) | (option << 13) | (by << 10)
+    }
+    let .Some(kind) = arm_raw_shift_code(word) else { fail ElfEmitError { message: "unknown shift '$word'" } }
+    require_encoding(kind != 3 && m.wide == n.wide && by < (if n.wide { 64u32 } else { 32 }), "invalid shifted register")?
+    0x0b000000 | base | op | (kind << 22) | (m.code << 16) | (by << 10)
+}
+
+// AND, ORR, EOR, ANDS (`opc` 0..3) and their complemented forms.
+priv fn arm_raw_logic(opc: u32, invert: bool, dest: Option<str>, rest: Vec<str>, consts: Map<str, i64>) -> u32 fails { ElfEmitError } {
+    require_encoding(rest.len() == 2 || rest.len() == 3, "wrong number of operands")?
+    let wide = arm_raw_any(rest[0])?.wide
+    let n = arm_raw_reg(rest[0], wide)?
+    let base = (if wide { 1u32 << 31 } else { 0 }) | (opc << 29) | (n << 5)
+    if mallow.isa.parse_arm64_gpr(rest[1]).is_none() {
+        require_encoding(!invert && rest.len() == 2, "this form needs a register")?
+        let d = if dest is .Some(text) { if opc == 3 { arm_raw_reg(text, wide)? } else { arm_raw_reg_sp(text, wide)? } } else { 31 }
+        let k = arm_raw_int(rest[1], consts)?
+        let .Some(bits) = arm_raw_bitmask(k, wide) else { fail ElfEmitError { message: "$k is not a repeated run of ones" } }
+        return 0x12000000 | base | bits | d
+    }
+    let d = if dest is .Some(text) { arm_raw_reg(text, wide)? } else { 31 }
+    let m = arm_raw_reg(rest[1], wide)?
+    let (word, by) = if rest.len() == 3 { arm_raw_shift(rest[2], consts)? } else { ("lsl", 0u32) }
+    let .Some(kind) = arm_raw_shift_code(word) else { fail ElfEmitError { message: "unknown shift '$word'" } }
+    require_encoding(by < (if wide { 64u32 } else { 32 }), "shift amount too large")?
+    0x0a000000 | base | (if invert { 1u32 << 21 } else { 0 }) | (kind << 22) | (m << 16) | (by << 10) | d
+}
+
+// Size, operation and access bytes of a load or store, vector bit included.
+priv fn arm_raw_access(op: str, t: str) -> (u32, u32, u32) fails { ElfEmitError } {
+    let load: u32 = if op.starts_with("ld") { 1 } else { 0 }
+    if op == "ldr" || op == "str" {
+        if mallow.isa.parse_arm64_gpr(t) is .Some(r) { return if r.bits == 64 { (3, load, 8) } else { (2, load, 4) } }
+        return match t[..1] {
+            "q" => (0, 16 | 2 | load, 16)
+            "d" => (3, 16 | load, 8)
+            "s" => (2, 16 | load, 4)
+            _ => fail ElfEmitError { message: "'$t' is not a register" }
+        }
+    }
+    let wide = arm_raw_any(t)?.wide
+    let signed: u32 = if wide { 2 } else { 3 }
+    match op {
+        "ldrb" | "strb" if !wide => (0, load, 1)
+        "ldrh" | "strh" if !wide => (1, load, 2)
+        "ldrsb" => (0, signed, 1)
+        "ldrsh" => (1, signed, 2)
+        "ldrsw" if wide => (2, 2, 4)
+        _ => fail ElfEmitError { message: "unknown load or store" }
+    }
+}
+
+priv fn arm_raw_data(t: str) -> u32 fails { ElfEmitError } {
+    if mallow.isa.parse_arm64_gpr(t) is .Some(r) {
+        require_encoding(!(r.family is .Sp), "sp cannot be loaded or stored")?
+        return r.family.code()
+    }
+    let n: Option<u8> = try std.num.parse_u8(t[1..])
+    let .Some(code) = n else { fail ElfEmitError { message: "'$t' is not a register" } }
+    require_encoding(code < 32, "'$t' is not a register")?
+    code.to_u32()
+}
+
+// `[base]`, `[base + number]`, `[base - number]`, `[base, number]!`,
+// `[base + index]` and `[base, index, lsl 3]`.
+@derive(Copy)
+priv struct ArmRawAddress {
+    base: u32
+    disp: i64
+    // Index register and option field.
+    index: Option<(u32, u32)>
+    shift: u32
+    pre: bool
+}
+
+priv fn arm_raw_address(text: str, consts: Map<str, i64>) -> ArmRawAddress fails { ElfEmitError } {
+    let pre = text.ends_with("!")
+    let body = (if pre { text[..text.len() - 1].trim() } else { text.clone() })
+    require_encoding(body.starts_with("[") && body.ends_with("]") && body.len() > 2, "'$text' is not an address")?
+    let parts = arm_raw_operands(body[1..body.len() - 1])
+    // The first sign separates the base from the rest.
+    let first = parts[0].clone()
+    let cut = for i in 0..first.len() { if first.byte(i) == '+' || first.byte(i) == '-' { break i } } else { first.len() }
+    let rest = first[cut..].trim()
+    if parts.len() >= 2 && rest.is_empty() { rest = parts[1].clone() } else { require_encoding(parts.len() == 1 || !rest.is_empty(), "'$text' is not an address")? }
+    let extra = if first[cut..].trim().is_empty() { 2u64 } else { 1 }
+    require_encoding(parts.len() <= extra + 1, "'$text' is not an address")?
+    let out = ArmRawAddress { base: arm_raw_reg_sp(first[..cut].trim(), true)?, disp: 0, index: .None, shift: 0, pre }
+    if rest.is_empty() { return out }
+    let name = if rest.starts_with("+") { rest[1..].trim() } else { rest.clone() }
+    if mallow.isa.parse_arm64_gpr(name).is_none() {
+        require_encoding(parts.len() <= extra, "a number takes no shift")?
+        out.disp = arm_raw_int(rest, consts)?
+        return out
+    }
+    let r = arm_raw_any(name)?
+    let (word, by) = if parts.len() > extra { arm_raw_shift(parts[extra], consts)? } else { ("lsl", 0u32) }
+    let (option, wide): (u32, bool) = if word == "lsl" { (3, true) } else { arm_raw_extend(word) ?? (0, false) }
+    require_encoding((option & 2) != 0 && r.wide == wide && !r.sp && !pre, "invalid index register")?
+    out.index = .Some((r.code, option))
+    out.shift = by
+    out
+}
+
+priv fn arm_raw_transfer(op: str, p: Vec<str>, consts: Map<str, i64>) -> u32 fails { ElfEmitError } {
+    require_encoding(p.len() == 2 || p.len() == 3, "wrong number of operands")?
+    let name = op.replace("ldur", "ldr").replace("stur", "str")
+    let unscaled = name != op
+    let (size, access, bytes) = arm_raw_access(name, p[0])?
+    let vector = access >= 16
+    let t = arm_raw_data(p[0])?
+    let a = arm_raw_address(p[1], consts)?
+    let word = 0x38000000 | (size << 30) | (if vector { 1u32 << 26 } else { 0 }) | ((access & 15) << 22) | (a.base << 5) | t
+    if p.len() == 3 || a.pre {
+        // Writeback of the register that is loaded or stored is unpredictable.
+        require_encoding(!unscaled && (vector || t != a.base || t == 31), "the base is also the data register")?
+        require_encoding(a.pre != (p.len() == 3) && a.index.is_none() && (a.pre || a.disp == 0), "invalid writeback address")?
+        let by = if a.pre { a.disp } else { arm_raw_int(p[2], consts)? }
+        require_encoding(by >= -256 && by <= 255, "$by is outside -256..=255")?
+        return word | ((by.to_u32() & 511) << 12) | (if a.pre { 0xc00u32 } else { 0x400 })
+    }
+    if a.index is .Some((m, option)) {
+        require_encoding(!unscaled && (a.shift == 0 || (1u32 << a.shift) == bytes), "the index can only be scaled by $bytes")?
+        return word | 0x200800 | (m << 16) | (option << 13) | (if a.shift > 0 { 1u32 << 12 } else { 0 })
+    }
+    let k = a.disp
+    let step = bytes.to_i64()
+    if !unscaled && k >= 0 && k % step == 0 && k / step <= 4095 { return word | 0x01000000 | ((k / step).to_u32() << 10) }
+    require_encoding(k >= -256 && k <= 255, "displacement $k does not fit")?
+    word | ((k.to_u32() & 511) << 12)
+}
+
+// LDP and STP of X, W, D and Q registers.
+priv fn arm_raw_pair(load: bool, p: Vec<str>, consts: Map<str, i64>) -> u32 fails { ElfEmitError } {
+    require_encoding(p.len() == 3 || p.len() == 4, "wrong number of operands")?
+    let (_, access, bytes) = arm_raw_access("ldr", p[0])?
+    let (_, second, other) = arm_raw_access("ldr", p[1])?
+    require_encoding(access == second && bytes == other, "both registers need the same size")?
+    let vector = access >= 16
+    let opc: u32 = if vector { if bytes == 16 { 2 } else if bytes == 8 { 1 } else { 0 } } else if bytes == 8 { 2 } else { 0 }
+    let (t, u) = (arm_raw_data(p[0])?, arm_raw_data(p[1])?)
+    let a = arm_raw_address(p[2], consts)?
+    require_encoding(a.index.is_none() && (!load || t != u), "invalid register pair")?
+    let write = a.pre || p.len() == 4
+    require_encoding(!write || vector || ((t != a.base || t == 31) && (u != a.base || u == 31)), "the base is also a data register")?
+    require_encoding(!(a.pre && p.len() == 4) && (p.len() == 3 || a.disp == 0), "invalid writeback address")?
+    let by = if p.len() == 4 { arm_raw_int(p[3], consts)? } else { a.disp }
+    let step = bytes.to_i64()
+    require_encoding(by % step == 0 && by / step >= -64 && by / step <= 63, "displacement $by does not fit")?
+    let mode: u32 = if a.pre { 3 } else if p.len() == 4 { 1 } else { 2 }
+    0x28000000 | (opc << 30) | (if vector { 1u32 << 26 } else { 0 }) | (mode << 23) | (if load { 1u32 << 22 } else { 0 })
+        | (((by / step).to_u32() & 127) << 15) | (u << 10) | (a.base << 5) | t
+}
+
+// One instruction word, and the label of a branch without a typed form.
+priv fn arm_raw_word(line: str, consts: Map<str, i64>) -> (u32, str) fails { ElfEmitError } {
+    let cut = for i in 0..line.len() { if line.byte(i) == ' ' { break i } } else { line.len() }
+    let op = line[..cut].clone()
+    if op == ".error" { fail ElfEmitError { message: line[cut..].trim().replace("\"", "") } }
+    let p = arm_raw_operands(line[cut..])
+    if (op == "tbz" || op == "tbnz") && p.len() == 3 {
+        let r = arm_raw_any(p[0])?
+        let bit = arm_raw_range(p[1], consts, 0, if r.wide { 63 } else { 31 })?
+        require_encoding(!r.sp, "sp is not allowed here")?
+        return ((if op == "tbz" { 0x36000000u32 } else { 0x37000000 }) | ((bit >> 5) << 31) | ((bit & 31) << 19) | r.code, p[2].clone())
+    }
+    (arm_raw_insn(op, p, consts)?, "")
+}
+
+priv fn arm_raw_insn(op: str, p: Vec<str>, consts: Map<str, i64>) -> u32 fails { ElfEmitError } {
+    if p.is_empty() {
+        return match op {
+            "nop" => 0xd503201f
+            "isb" => 0xd5033fdf
+            _ => fail ElfEmitError { message: "unknown instruction" }
+        }
+    }
+    if op == "dmb" && p.len() == 1 {
+        return match p[0] {
+            "ish" => 0xd5033bbf
+            "ishld" => 0xd50339bf
+            "ishst" => 0xd5033abf
+            "sy" => 0xd5033fbf
+            _ => fail ElfEmitError { message: "unknown barrier '${p[0]}'" }
+        }
+    }
+    if op == "svc" && p.len() == 1 { return 0xd4000001 | (arm_raw_range(p[0], consts, 0, 65535)? << 5) }
+    if op == "brk" && p.len() == 1 { return 0xd4200000 | (arm_raw_range(p[0], consts, 0, 65535)? << 5) }
+    if op == "blr" && p.len() == 1 { return 0xd63f0000 | (arm_raw_reg(p[0], true)? << 5) }
+    if op == "ldp" || op == "stp" { return arm_raw_pair(op == "ldp", p, consts)? }
+    if op.starts_with("ldr") || op.starts_with("str") || op.starts_with("ldur") || op.starts_with("stur") { return arm_raw_transfer(op, p, consts)? }
+    let tail = p[1..].to_vec()
+    match op {
+        "add" | "adds" | "sub" | "subs" => return arm_raw_add(op.starts_with("sub"), op.ends_with("s"), .Some(p[0].clone()), tail, consts)?
+        "cmp" | "cmn" => return arm_raw_add(op == "cmp", true, .None, p, consts)?
+        "and" => return arm_raw_logic(0, false, .Some(p[0].clone()), tail, consts)?
+        "orr" => return arm_raw_logic(1, false, .Some(p[0].clone()), tail, consts)?
+        "eor" => return arm_raw_logic(2, false, .Some(p[0].clone()), tail, consts)?
+        "ands" => return arm_raw_logic(3, false, .Some(p[0].clone()), tail, consts)?
+        "bic" => return arm_raw_logic(0, true, .Some(p[0].clone()), tail, consts)?
+        "orn" => return arm_raw_logic(1, true, .Some(p[0].clone()), tail, consts)?
+        "eon" => return arm_raw_logic(2, true, .Some(p[0].clone()), tail, consts)?
+        "bics" => return arm_raw_logic(3, true, .Some(p[0].clone()), tail, consts)?
+        "tst" => return arm_raw_logic(3, false, .None, p, consts)?
+        _ => {}
+    }
+    let first = arm_raw_any(p[0])?
+    let wide = first.wide
+    let sf: u32 = if wide { 1 << 31 } else { 0 }
+    let bits: u32 = if wide { 64 } else { 32 }
+    let zero: str = if wide { "xzr" } else { "wzr" }
+    if op == "mov" && p.len() == 2 {
+        if mallow.isa.parse_arm64_gpr(p[1]) is .Some(r) {
+            if first.sp || r.family is .Sp { return arm_raw_add(false, false, .Some(p[0].clone()), [p[1].clone(), "0"], consts)? }
+            return arm_raw_logic(1, false, .Some(p[0].clone()), [zero, p[1].clone()], consts)?
+        }
+        return arm_raw_mov(arm_raw_reg(p[0], wide)?, wide, arm_raw_int(p[1], consts)?)?
+    }
+    let d = arm_raw_reg(p[0], wide)?
+    if (op == "movz" || op == "movk" || op == "movn") && (p.len() == 2 || p.len() == 3) {
+        let k = arm_raw_range(p[1], consts, 0, 65535)?
+        let (word, by) = if p.len() == 3 { arm_raw_shift(p[2], consts)? } else { ("lsl", 0u32) }
+        require_encoding(word == "lsl" && by % 16 == 0 && by < bits, "invalid halfword shift")?
+        let base: u32 = match op { "movn" => 0x12800000, "movz" => 0x52800000, _ => 0x72800000 }
+        return base | sf | ((by / 16) << 21) | (k << 5) | d
+    }
+    if (op == "neg" || op == "negs") && (p.len() == 2 || p.len() == 3) {
+        require_encoding(mallow.isa.parse_arm64_gpr(p[1]).is_some(), "'${p[1]}' is not a register")?
+        let rest = [zero].to_vec()
+        rest.append_cloned(tail)
+        return arm_raw_add(true, op == "negs", .Some(p[0].clone()), rest, consts)?
+    }
+    if op == "mvn" && (p.len() == 2 || p.len() == 3) {
+        let rest = [zero].to_vec()
+        rest.append_cloned(tail)
+        return arm_raw_logic(1, true, .Some(p[0].clone()), rest, consts)?
+    }
+    if (op == "cset" || op == "csetm") && p.len() == 2 {
+        // The hardware increments when the condition is false.
+        let c = arm_raw_cond(p[1])? ^ 1
+        return (if op == "cset" { 0x1a800400u32 } else { 0x5a800000 }) | sf | (31 << 16) | (c << 12) | (31 << 5) | d
+    }
+    require_encoding(p.len() >= 2, "wrong number of operands")?
+    let extend: Option<(u32, u32)> = match op {
+        "uxtb" => .Some((0x53000000, 7))
+        "uxth" => .Some((0x53000000, 15))
+        "sxtb" => .Some((0x13000000, 7))
+        "sxth" => .Some((0x13000000, 15))
+        "sxtw" if wide => .Some((0x13000000, 31))
+        _ => .None
+    }
+    if extend is .Some((base, top)) && p.len() == 2 {
+        require_encoding(base == 0x13000000 || !wide, "an unsigned extension writes a W register")?
+        return base | sf | (if wide { 1u32 << 22 } else { 0 }) | (top << 10) | (arm_raw_reg(p[1], false)? << 5) | d
+    }
+    if (op == "smull" || op == "umull") && p.len() == 3 && wide {
+        return (if op == "smull" { 0x9b207c00u32 } else { 0x9ba07c00 }) | (arm_raw_reg(p[2], false)? << 16) | (arm_raw_reg(p[1], false)? << 5) | d
+    }
+    let n = arm_raw_reg(p[1], wide)?
+    if p.len() == 2 {
+        let base: u32 = match op {
+            "rbit" => 0x5ac00000
+            "rev16" => 0x5ac00400
+            "rev" => if wide { 0x5ac00c00 } else { 0x5ac00800 }
+            "rev32" if wide => 0x5ac00800
+            "clz" => 0x5ac01000
+            "cls" => 0x5ac01400
+            _ => fail ElfEmitError { message: "unknown instruction or operand form" }
+        }
+        return base | sf | (n << 5) | d
+    }
+    if p.len() == 3 && arm_raw_shift_code(op) is .Some(kind) {
+        if mallow.isa.parse_arm64_gpr(p[2]).is_some() {
+            return 0x1ac02000 | sf | (arm_raw_reg(p[2], wide)? << 16) | (kind << 10) | (n << 5) | d
+        }
+        let k = arm_raw_range(p[2], consts, 0, (bits - 1).to_i64())?
+        let full: u32 = if wide { 1 << 22 } else { 0 }
+        if kind == 3 { return 0x13800000 | sf | full | (n << 16) | (k << 10) | (n << 5) | d }
+        let (immr, imms) = if kind == 0 { ((bits - k) % bits, bits - 1 - k) } else { (k, bits - 1) }
+        return (if kind == 2 { 0x13000000u32 } else { 0x53000000 }) | sf | full | (immr << 16) | (imms << 10) | (n << 5) | d
+    }
+    if (op == "ubfx" || op == "sbfx") && p.len() == 4 {
+        let low = arm_raw_range(p[2], consts, 0, (bits - 1).to_i64())?
+        let count = arm_raw_range(p[3], consts, 1, (bits - low).to_i64())?
+        return (if op == "sbfx" { 0x13000000u32 } else { 0x53000000 }) | sf | (if wide { 1u32 << 22 } else { 0 })
+            | (low << 16) | ((low + count - 1) << 10) | (n << 5) | d
+    }
+    if op == "cinc" && p.len() == 3 {
+        return 0x1a800400 | sf | (n << 16) | ((arm_raw_cond(p[2])? ^ 1) << 12) | (n << 5) | d
+    }
+    let m = arm_raw_reg(p[2], wide)?
+    let regs = sf | (m << 16) | (n << 5) | d
+    if p.len() == 3 {
+        return regs | (match op {
+            "mul" => 0x1b007c00
+            "mneg" => 0x1b00fc00
+            "udiv" => 0x1ac00800
+            "sdiv" => 0x1ac00c00
+            "umulh" if wide => 0x1bc07c00
+            "smulh" if wide => 0x1b407c00
+            _ => fail ElfEmitError { message: "unknown instruction or operand form" }
+        })
+    }
+    require_encoding(p.len() == 4, "wrong number of operands")?
+    if op == "madd" || op == "msub" {
+        return regs | (if op == "madd" { 0x1b000000u32 } else { 0x1b008000 }) | (arm_raw_reg(p[3], wide)? << 10)
+    }
+    let select: u32 = match op {
+        "csel" => 0x1a800000
+        "csinc" => 0x1a800400
+        "csinv" => 0x5a800000
+        "csneg" => 0x5a800400
+        _ => fail ElfEmitError { message: "unknown instruction or operand form" }
+    }
+    regs | select | (arm_raw_cond(p[3])? << 12)
 }

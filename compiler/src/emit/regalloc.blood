@@ -1,0 +1,638 @@
+namespace mallow.emit
+
+// Graph colouring register allocation without target knowledge.
+//
+// A target describes a procedure as a RegFlow over dense virtual registers
+// and the machine as a RegAllocSpec over register numbers below 64. Every
+// virtual register receives one home for its whole lifetime: a register or a
+// spill slot. The allocator never moves, splits or reorders an operation. It
+// only decides which copies become no-ops because both sides share a home.
+
+/// One register operand. A copy reads `src`, writes `dst` and leaves the same
+/// value in both, so the two may share a register while both are live.
+@derive(Copy)
+priv enum RegRef {
+    Dropped
+    Use(u32)
+    Def(u32)
+    Copy { dst: u32, src: u32 }
+}
+
+// Operands and operations are pooled. A range ends where the next one starts.
+@derive(Copy)
+priv struct RegOp { start: u64, call: bool }
+
+@derive(Copy)
+priv struct RegBlock { ops: u64, params: u64 }
+
+@derive(Copy)
+priv struct RegEdge { from: u64, to: u64, moves: u64 }
+
+/// Register operands of one procedure in block layout order. All reads of an
+/// operation happen before its writes. Several copies in one operation are
+/// parallel. Block 0 is the entry.
+pub struct RegFlow {
+    vregs: u32
+    refs: Vec<RegRef>
+    ops: Vec<RegOp>
+    blocks: Vec<RegBlock>
+    params: Vec<u32>
+    edges: Vec<RegEdge>
+    moves: Vec<(u32, u32)>
+    hints: Vec<(u64, u32, u32)>
+}
+
+pub fn RegFlow.new(vregs: u32) -> RegFlow {
+    RegFlow { vregs, refs: [], ops: [], blocks: [], params: [], edges: [], moves: [], hints: [] }
+}
+
+/// Start the next block. Its parameters are written on every incoming edge.
+pub fn RegFlow.block(mut f: RegFlow, params: Vec<u32>) {
+    f.blocks.push(RegBlock { ops: f.ops.len(), params: f.params.len() })
+    for p in params { f.params.push(p) }
+}
+
+/// Start the next operation of the current block. A call destroys every
+/// caller-saved register.
+pub fn RegFlow.op(mut f: RegFlow, call: bool = false) {
+    f.ops.push(RegOp { start: f.refs.len(), call })
+}
+
+pub fn RegFlow.read(mut f: RegFlow, v: u32) { f.refs.push(.Use(v)) }
+
+pub fn RegFlow.write(mut f: RegFlow, v: u32) { f.refs.push(.Def(v)) }
+
+pub fn RegFlow.transfer(mut f: RegFlow, dst: u32, src: u32) {
+    f.refs.push(.Copy { dst, src })
+    f.hint(dst, src)
+}
+
+/// Ask for one register without claiming that both hold the same value.
+pub fn RegFlow.hint(mut f: RegFlow, dst: u32, src: u32) {
+    f.hints.push((f.blocks.len() - 1, dst, src))
+}
+
+/// Parallel moves from arguments to block parameters on one CFG edge.
+pub fn RegFlow.edge(mut f: RegFlow, from: u64, to: u64, moves: Vec<(u32, u32)>) {
+    f.edges.push(RegEdge { from, to, moves: f.moves.len() })
+    for m in moves {
+        f.moves.push(m)
+        f.hints.push((from, m.0, m.1))
+    }
+}
+
+pub fn RegFlow.op_refs(f: RegFlow, oi: u64) -> (u64, u64) {
+    (f.ops[oi].start, if oi + 1 < f.ops.len() { f.ops[oi + 1].start } else { f.refs.len() })
+}
+
+pub fn RegFlow.block_ops(f: RegFlow, bi: u64) -> (u64, u64) {
+    (f.blocks[bi].ops, if bi + 1 < f.blocks.len() { f.blocks[bi + 1].ops } else { f.ops.len() })
+}
+
+priv fn RegFlow.block_params(f: RegFlow, bi: u64) -> (u64, u64) {
+    (f.blocks[bi].params, if bi + 1 < f.blocks.len() { f.blocks[bi + 1].params } else { f.params.len() })
+}
+
+pub fn RegFlow.edge_moves(f: RegFlow, ei: u64) -> (u64, u64) {
+    (f.edges[ei].moves, if ei + 1 < f.edges.len() { f.edges[ei + 1].moves } else { f.moves.len() })
+}
+
+/// Remove the writes of `optional` registers that nobody reads. A dropped copy
+/// no longer reads its source, which may leave an earlier one unread.
+pub fn RegFlow.prune(mut f: RegFlow, optional: Vec<bool>) {
+    let reads: Vec<u64> = Vec.filled(f.vregs.to_u64(), 0)
+    for r in f.refs { if r is .Use(u) | .Copy { src: u, .. } { reads[u.to_u64()] += 1 } }
+    for m in f.moves { reads[m.1.to_u64()] += 1 }
+    let i = f.refs.len()
+    while i > 0 {
+        i -= 1
+        let (d, src): (u32, Option<u32>) = match f.refs[i] {
+            .Def(d) => (d, .None)
+            .Copy { dst, src } => (dst, .Some(src))
+            .Use(_) | .Dropped => continue
+        }
+        if reads[d.to_u64()] != 0 || !optional[d.to_u64()] { continue }
+        if src is .Some(s) { reads[s.to_u64()] -= 1 }
+        f.refs[i] = .Dropped
+    }
+}
+
+/// Expected executions of each block: ten per enclosing loop. In layout order
+/// a backward edge spans the blocks of its loop.
+pub fn RegFlow.weights(f: RegFlow) -> Vec<u64> {
+    let last: Vec<u64> = Vec.filled(f.blocks.len(), 0)
+    for e in f.edges {
+        if e.to <= e.from { last[e.to] = std.num.max(last[e.to], e.from + 1) }
+    }
+    let weight: Vec<u64> = Vec.filled(f.blocks.len(), 1)
+    for head in 0..last.len() {
+        for bi in head..last[head] { if weight[bi] < 1_000_000 { weight[bi] *= 10 } }
+    }
+    weight
+}
+
+/// Coalescing pairs of the flow, the most frequently executed move first.
+pub fn RegFlow.move_hints(f: RegFlow) -> Vec<(u32, u32)> {
+    let weight = f.weights()
+    let out: Vec<(u32, u32)> = []
+    let bound = 1_000_000u64
+    while bound > 0 {
+        for h in f.hints { if weight[h.0] == bound { out.push((h.1, h.2)) } }
+        bound /= 10
+    }
+    out
+}
+
+/// Live virtual registers at the block boundaries as flat bit rows.
+pub struct RegLiveness {
+    words: u64
+    live_in: Vec<u64>
+    live_out: Vec<u64>
+    /// Registers with a live range that spans a call.
+    pub across_calls: Set<u32>
+}
+
+priv fn reg_bit(row: u64, v: u32) -> (u64, u64) { (row + (v >> 6).to_u64(), 1u64 << (v & 63).to_u64()) }
+
+// Values live at one program point, with constant time updates.
+priv struct RegLiveSet {
+    items: Vec<u32>
+    // Position in `items` plus one.
+    slot: Vec<u32>
+}
+
+priv fn RegLiveSet.new(vregs: u32) -> RegLiveSet {
+    RegLiveSet { items: [], slot: Vec.filled(vregs.to_u64(), 0) }
+}
+
+priv fn RegLiveSet.add(mut s: RegLiveSet, v: u32) {
+    if s.slot[v.to_u64()] != 0 { return }
+    s.items.push(v)
+    s.slot[v.to_u64()] = s.items.len().to_u32()
+}
+
+priv fn RegLiveSet.drop_reg(mut s: RegLiveSet, v: u32) {
+    let at = s.slot[v.to_u64()].to_u64()
+    if at == 0 { return }
+    s.slot[v.to_u64()] = 0
+    let moved = s.items.pop() ?? return
+    if moved != v {
+        s.items[at - 1] = moved
+        s.slot[moved.to_u64()] = at.to_u32()
+    }
+}
+
+priv fn RegLiveSet.start_at_exit(mut s: RegLiveSet, l: RegLiveness, bi: u64) {
+    while !s.items.is_empty() { s.drop_reg(s.items[s.items.len() - 1]) }
+    for w in 0..l.words {
+        let bits = l.live_out[bi * l.words + w]
+        while bits != 0 {
+            s.add((w * 64).to_u32() + bits.trailing_zeros().to_u32())
+            bits &= bits - 1
+        }
+    }
+}
+
+// Step backwards over one operation.
+priv fn RegLiveSet.before(mut s: RegLiveSet, f: RegFlow, oi: u64) {
+    let (start, end) = f.op_refs(oi)
+    for r in start..end { if f.refs[r] is .Def(d) | .Copy { dst: d, .. } { s.drop_reg(d) } }
+    for r in start..end { if f.refs[r] is .Use(u) | .Copy { src: u, .. } { s.add(u) } }
+}
+
+pub fn reg_liveness(f: RegFlow) -> RegLiveness {
+    let nb = f.blocks.len()
+    let words = (f.vregs.to_u64() + 63) / 64
+    // A block needs `live_in` from its predecessors. Its own writes hide
+    // `hidden` from the values needed further down.
+    let live_in: Vec<u64> = Vec.filled(nb * words, 0)
+    let live_out: Vec<u64> = Vec.filled(nb * words, 0)
+    let hidden: Vec<u64> = Vec.filled(nb * words, 0)
+    let exits: Vec<Vec<u64>> = Vec.filled(nb, [])
+    let has_call = false
+    for bi in 0..nb {
+        let row = bi * words
+        let (p0, p1) = f.block_params(bi)
+        for p in p0..p1 { let (w, m) = reg_bit(row, f.params[p]); hidden[w] |= m }
+        let (o0, o1) = f.block_ops(bi)
+        for oi in o0..o1 {
+            has_call = has_call || f.ops[oi].call
+            let (start, end) = f.op_refs(oi)
+            for r in start..end {
+                if f.refs[r] is .Use(u) | .Copy { src: u, .. } {
+                    let (w, m) = reg_bit(row, u)
+                    if hidden[w] & m == 0 { live_in[w] |= m }
+                }
+            }
+            for r in start..end {
+                if f.refs[r] is .Def(d) | .Copy { dst: d, .. } { let (w, m) = reg_bit(row, d); hidden[w] |= m }
+            }
+        }
+    }
+    for ei in 0..f.edges.len() {
+        exits[f.edges[ei].from].push(f.edges[ei].to)
+        let (m0, m1) = f.edge_moves(ei)
+        for k in m0..m1 { let (w, m) = reg_bit(f.edges[ei].from * words, f.moves[k].1); live_out[w] |= m }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let bi = nb
+        while bi > 0 {
+            bi -= 1
+            for w in 0..words {
+                let need = live_out[bi * words + w]
+                for to in exits[bi] { need |= live_in[to * words + w] }
+                live_out[bi * words + w] = need
+                let at = bi * words + w
+                let entry = live_in[at] | (need & ~hidden[at])
+                if entry != live_in[at] { live_in[at] = entry; changed = true }
+            }
+        }
+    }
+    let l = RegLiveness { words, live_in, live_out, across_calls: Set.new() }
+    if !has_call { return l }
+    let live = RegLiveSet.new(f.vregs)
+    for bi in 0..nb {
+        let (o0, o1) = f.block_ops(bi)
+        live.start_at_exit(l, bi)
+        let oi = o1
+        while oi > o0 {
+            oi -= 1
+            if f.ops[oi].call {
+                let (start, end) = f.op_refs(oi)
+                for r in start..end { if f.refs[r] is .Def(d) { live.drop_reg(d) } }
+                for v in live.items { let _ = l.across_calls.insert(v) }
+            }
+            live.before(f, oi)
+        }
+    }
+    l
+}
+
+/// The machine side of an allocation. Pools list registers by preference.
+pub struct RegAllocSpec {
+    /// Free to use, but destroyed by a call.
+    pub caller_saved: Vec<u8>
+    /// Survive a call. The first use costs a save and a restore.
+    pub callee_saved: Vec<u8>
+    /// Virtual registers that stand for one physical register, such as the
+    /// ABI argument and result registers.
+    pub fixed_regs: Map<u32, u8>
+    /// Virtual registers that must live in a spill slot.
+    pub pinned_spill: Set<u32>
+    /// Pairs that should share a home, most important first.
+    pub move_hints: Vec<(u32, u32)>
+    /// Virtual registers that may not use a caller-saved register.
+    pub call_clobbered_live: Set<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegHome {
+    // The flow never mentions this virtual register.
+    Absent
+    Reg(u8)
+    Slot(u32)
+}
+
+pub struct RegAllocation {
+    pub homes: Vec<RegHome>
+    /// Registers that the prologue has to save, in pool order.
+    pub used_callee_saved: Vec<u8>
+    pub slots: u32
+}
+
+// Coalesced registers form a class with one representative. Neighbour lists
+// may name absorbed members, so every reader resolves and deduplicates.
+priv struct RegGraph {
+    parent: Vec<u32>
+    near: Vec<Vec<u32>>
+    degree: Vec<u32>
+    // Assigned register, or 255.
+    color: Vec<u8>
+    crosses: Vec<bool>
+    in_memory: Vec<bool>
+    mark: Vec<u32>
+    epoch: u32
+    volatile: u64
+    preserved: u64
+}
+
+priv fn RegGraph.root(mut g: RegGraph, v: u32) -> u32 {
+    let r = v
+    while g.parent[r.to_u64()] != r {
+        let up = g.parent[g.parent[r.to_u64()].to_u64()]
+        g.parent[r.to_u64()] = up
+        r = up
+    }
+    r
+}
+
+// Registers a class may use.
+priv fn RegGraph.allowed(g: RegGraph, v: u32) -> u64 {
+    if g.crosses[v.to_u64()] { g.preserved } else { g.volatile | g.preserved }
+}
+
+priv fn RegGraph.fixed(g: RegGraph, v: u32) -> bool { g.color[v.to_u64()] != 255 }
+
+// Whether `other` can take a register away from a class limited to `mask`.
+priv fn RegGraph.competes(g: RegGraph, mask: u64, other: u32) -> bool {
+    if g.in_memory[other.to_u64()] { return false }
+    !g.fixed(other) || (mask >> g.color[other.to_u64()].to_u64()) & 1 != 0
+}
+
+// Distinct neighbouring classes.
+priv fn RegGraph.neighbours(mut g: RegGraph, v: u32) -> Vec<u32> {
+    g.epoch += 1
+    let out: Vec<u32> = Vec.with_capacity(g.near[v.to_u64()].len())
+    for i in 0..g.near[v.to_u64()].len() {
+        let n = g.root(g.near[v.to_u64()][i])
+        if g.mark[n.to_u64()] != g.epoch {
+            g.mark[n.to_u64()] = g.epoch
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn RegGraph.touches(mut g: RegGraph, a: u32, b: u32) -> bool {
+    let (few, other) = if g.near[a.to_u64()].len() <= g.near[b.to_u64()].len() { (a, b) } else { (b, a) }
+    for i in 0..g.near[few.to_u64()].len() {
+        if g.root(g.near[few.to_u64()][i]) == other { return true }
+    }
+    false
+}
+
+/// The first register that held the value of each register. Two registers of
+/// one origin are equal wherever both are live. Only a register with a single
+/// write has an origin other than itself.
+priv fn RegFlow.origins(f: RegFlow) -> Vec<u32> {
+    let writes: Vec<u32> = Vec.filled(f.vregs.to_u64(), 0)
+    for r in f.refs { if r is .Def(d) | .Copy { dst: d, .. } { writes[d.to_u64()] += 1 } }
+    for p in f.params { writes[p.to_u64()] += 1 }
+    let origin: Vec<u32> = []
+    for v in 0..f.vregs { origin.push(v) }
+    for r in f.refs {
+        if r is .Copy { dst, src } && writes[dst.to_u64()] == 1 && writes[src.to_u64()] == 1 {
+            origin[dst.to_u64()] = origin[src.to_u64()]
+        }
+    }
+    origin
+}
+
+priv fn reg_interference(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegGraph {
+    let n = f.vregs.to_u64()
+    let g = RegGraph { parent: [], near: Vec.filled(n, []), degree: Vec.filled(n, 0), color: Vec.filled(n, 255),
+        crosses: Vec.filled(n, false), in_memory: Vec.filled(n, false), mark: Vec.filled(n, 0), epoch: 0,
+        volatile: 0, preserved: 0 }
+    for r in spec.caller_saved { g.volatile |= 1u64 << r.to_u64() }
+    for r in spec.callee_saved { g.preserved |= 1u64 << r.to_u64() }
+    for v in 0..f.vregs {
+        g.parent.push(v)
+        g.crosses[v.to_u64()] = spec.call_clobbered_live.contains(v)
+        if spec.fixed_regs.get_cloned(v) is .Some(r) { g.color[v.to_u64()] = r }
+        else { g.in_memory[v.to_u64()] = spec.pinned_spill.contains(v) || g.allowed(v) == 0 }
+    }
+    let origin = f.origins()
+    let live = RegLiveSet.new(f.vregs)
+    for bi in 0..f.blocks.len() {
+        live.start_at_exit(l, bi)
+        let (o0, o1) = f.block_ops(bi)
+        let oi = o1
+        while oi > o0 {
+            oi -= 1
+            let (start, end) = f.op_refs(oi)
+            for r in start..end {
+                let (d, same) = match f.refs[r] {
+                    .Def(d) => (d, d)
+                    .Copy { dst, src } => (dst, src)
+                    .Use(_) | .Dropped => continue
+                }
+                for v in live.items {
+                    if v != d && v != same && origin[v.to_u64()] != origin[d.to_u64()] { reg_conflict(mut g, d, v) }
+                }
+                for k in r + 1..end {
+                    if f.refs[k] is .Def(e) | .Copy { dst: e, .. } && e != d { reg_conflict(mut g, d, e) }
+                }
+            }
+            live.before(f, oi)
+        }
+        let (p0, p1) = f.block_params(bi)
+        for p in p0..p1 {
+            for v in live.items { if v != f.params[p] { reg_conflict(mut g, f.params[p], v) } }
+            for q in p + 1..p1 { reg_conflict(mut g, f.params[p], f.params[q]) }
+        }
+    }
+    for v in 0..f.vregs {
+        let near = g.neighbours(v)
+        g.degree[v.to_u64()] = g.pressure(near, g.allowed(v))
+        g.near[v.to_u64()] = near
+    }
+    g
+}
+
+priv fn reg_conflict(mut g: RegGraph, a: u32, b: u32) {
+    g.near[a.to_u64()].push(b)
+    g.near[b.to_u64()].push(a)
+}
+
+priv fn RegGraph.pressure(g: RegGraph, near: Vec<u32>, mask: u64) -> u32 {
+    let n = 0u32
+    for v in near { if g.competes(mask, v) { n += 1 } }
+    n
+}
+
+// Whether simplification always removes this class from the graph.
+priv fn RegGraph.easy(g: RegGraph, v: u32, lost: u32 = 0) -> bool {
+    !g.fixed(v) && g.degree[v.to_u64()] < g.allowed(v).popcount().to_u32() + lost
+}
+
+/// Merge two classes when the graph stays as colourable as before (Briggs for
+/// two free classes, George for a free class and a physical register).
+priv fn RegGraph.coalesce(mut g: RegGraph, x: u32, y: u32) -> bool {
+    let a = g.root(x)
+    let b = g.root(y)
+    if a == b || g.in_memory[a.to_u64()] || g.in_memory[b.to_u64()] || (g.fixed(a) && g.fixed(b)) { return false }
+    if g.fixed(b) { let t = a; a = b; b = t }
+    if g.touches(a, b) { return false }
+    let near_a = g.neighbours(a)
+    let near_b = g.neighbours(b)
+    // Marks: this epoch for neighbours of b alone, zero for shared ones.
+    let in_b = g.epoch
+    let shared: Vec<u32> = []
+    for t in near_a {
+        if g.mark[t.to_u64()] == in_b { g.mark[t.to_u64()] = 0; shared.push(t) }
+    }
+    if g.fixed(a) {
+        let bit = 1u64 << g.color[a.to_u64()].to_u64()
+        if g.allowed(b) & bit == 0 { return false }
+        for t in near_b {
+            if g.mark[t.to_u64()] == in_b && g.allowed(t) & bit != 0 && !g.in_memory[t.to_u64()] && !g.fixed(t)
+                && !g.easy(t) { return false }
+        }
+    } else {
+        let mask = g.allowed(a) & g.allowed(b)
+        let hard = 0u32
+        for t in near_a { if g.competes(mask, t) && !g.easy(t, if g.mark[t.to_u64()] == 0 { 1 } else { 0 }) { hard += 1 } }
+        for t in near_b { if g.mark[t.to_u64()] == in_b && g.competes(mask, t) && !g.easy(t) { hard += 1 } }
+        if hard >= mask.popcount().to_u32() { return false }
+    }
+    g.parent[b.to_u64()] = a
+    g.crosses[a.to_u64()] = g.crosses[a.to_u64()] || g.crosses[b.to_u64()]
+    for t in shared { g.degree[t.to_u64()] -= 1 }
+    for t in near_b {
+        if g.mark[t.to_u64()] != in_b { continue }
+        near_a.push(t)
+        if !g.competes(g.allowed(t), a) { g.degree[t.to_u64()] -= 1 }
+    }
+    g.degree[a.to_u64()] = g.pressure(near_a, g.allowed(a))
+    g.near[a.to_u64()] = near_a
+    g.near[b.to_u64()] = []
+    true
+}
+
+/// Give every virtual register of the flow one home.
+///
+/// Copies are coalesced first. Then classes with fewer competing neighbours
+/// than registers leave the graph, the rest follow by rising cost per
+/// neighbour, and colours are assigned in reverse. A class without a free
+/// register moves to a spill slot. Slots are shared by the same graph.
+pub fn allocate_registers(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegAllocation {
+    let g = reg_interference(f, l, spec)
+    let merged = true
+    while merged {
+        merged = false
+        for h in spec.move_hints { if g.coalesce(h.0, h.1) { merged = true } }
+    }
+
+    let n = f.vregs.to_u64()
+    let weight = f.weights()
+    let cost: Vec<u64> = Vec.filled(n, 0)
+    for bi in 0..f.blocks.len() {
+        let (o0, o1) = f.block_ops(bi)
+        for oi in o0..o1 {
+            let (start, end) = f.op_refs(oi)
+            for r in start..end {
+                match f.refs[r] {
+                    .Use(v) | .Def(v) => cost[g.root(v).to_u64()] += weight[bi]
+                    // A move inside a class costs nothing.
+                    .Dropped => {}
+                    .Copy { dst, src } => {
+                        let d = g.root(dst)
+                        let s = g.root(src)
+                        cost[d.to_u64()] += if d == s { 1 } else { weight[bi] }
+                        cost[s.to_u64()] += if d == s { 1 } else { weight[bi] }
+                    }
+                }
+            }
+        }
+    }
+    for ei in 0..f.edges.len() {
+        let (m0, m1) = f.edge_moves(ei)
+        for k in m0..m1 {
+            let d = g.root(f.moves[k].0)
+            let s = g.root(f.moves[k].1)
+            cost[d.to_u64()] += if d == s { 1 } else { weight[f.edges[ei].from] }
+            cost[s.to_u64()] += if d == s { 1 } else { weight[f.edges[ei].from] }
+        }
+    }
+    for p in f.params { cost[g.root(p).to_u64()] += 1 }
+
+    // Hinted pairs that stayed apart still prefer equal homes.
+    let partners: Vec<Vec<u32>> = Vec.filled(n, [])
+    for h in spec.move_hints {
+        let d = g.root(h.0)
+        let s = g.root(h.1)
+        if d != s { partners[d.to_u64()].push(s); partners[s.to_u64()].push(d) }
+    }
+
+    let left: Vec<bool> = Vec.filled(n, false)
+    let waiting: Vec<u32> = []
+    let ready: Vec<u32> = []
+    for v in 0..f.vregs {
+        if g.root(v) != v || cost[v.to_u64()] == 0 || g.fixed(v) || g.in_memory[v.to_u64()] { continue }
+        left[v.to_u64()] = true
+        if g.easy(v) { ready.push(v) } else { waiting.push(v) }
+    }
+    let order: Vec<u32> = []
+    while true {
+        let easy: Option<u32> = try ready.pop()
+        let next = if easy is .Some(v) { v } else {
+            let best: Option<u32> = .None
+            let keep: Vec<u32> = []
+            for v in waiting {
+                if !left[v.to_u64()] { continue }
+                keep.push(v)
+                let cheaper = if best is .Some(b) {
+                    cost[v.to_u64()] * g.degree[b.to_u64()].to_u64() < cost[b.to_u64()] * g.degree[v.to_u64()].to_u64()
+                } else { true }
+                if cheaper { best = .Some(v) }
+            }
+            waiting = keep
+            best ?? break
+        }
+        if !left[next.to_u64()] { continue }
+        left[next.to_u64()] = false
+        order.push(next)
+        for t in g.neighbours(next) {
+            if !left[t.to_u64()] { continue }
+            let before = g.easy(t)
+            g.degree[t.to_u64()] -= 1
+            if !before && g.easy(t) { ready.push(t) }
+        }
+    }
+
+    let spilled: Vec<u32> = []
+    let saved = 0u64
+    while !order.is_empty() {
+        let v = order.pop() ?? break
+        let free = g.allowed(v)
+        for t in g.neighbours(v) { if g.fixed(t) { free &= ~(1u64 << g.color[t.to_u64()].to_u64()) } }
+        let pick: Option<u8> = .None
+        for t in partners[v.to_u64()] {
+            if g.fixed(t) && (free >> g.color[t.to_u64()].to_u64()) & 1 != 0 { pick = .Some(g.color[t.to_u64()]); break }
+        }
+        if pick is .None { pick = reg_first(spec.caller_saved, free) }
+        if pick is .None { pick = reg_first(spec.callee_saved, free & saved) }
+        if pick is .None { pick = reg_first(spec.callee_saved, free) }
+        if pick is .Some(r) {
+            g.color[v.to_u64()] = r
+            if !spec.caller_saved.contains(r) { saved |= 1u64 << r.to_u64() }
+        } else {
+            g.in_memory[v.to_u64()] = true
+        }
+    }
+    for v in 0..f.vregs {
+        if g.root(v) == v && cost[v.to_u64()] != 0 && g.in_memory[v.to_u64()] { spilled.push(v) }
+    }
+
+    let slot: Vec<Option<u32>> = Vec.filled(n, .None)
+    let slots = 0u32
+    for v in spilled {
+        let busy: Set<u32> = Set.new()
+        for t in g.neighbours(v) { if slot[t.to_u64()] is .Some(s) { let _ = busy.insert(s) } }
+        let pick: Option<u32> = .None
+        for t in partners[v.to_u64()] {
+            if slot[t.to_u64()] is .Some(s) && !busy.contains(s) { pick = .Some(s); break }
+        }
+        let s = pick ?? 0
+        while pick is .None && busy.contains(s) { s += 1 }
+        slot[v.to_u64()] = .Some(s)
+        slots = std.num.max(slots, s + 1)
+    }
+
+    let homes: Vec<RegHome> = []
+    for v in 0..f.vregs {
+        let r = g.root(v)
+        homes.push(if slot[r.to_u64()] is .Some(s) { .Slot(s) }
+            else if g.fixed(r) { .Reg(g.color[r.to_u64()]) } else { .Absent })
+    }
+    let used: Vec<u8> = []
+    for r in spec.callee_saved { if (saved >> r.to_u64()) & 1 != 0 { used.push(r) } }
+    RegAllocation { homes, used_callee_saved: used, slots }
+}
+
+priv fn reg_first(pool: Vec<u8>, free: u64) -> Option<u8> {
+    for r in pool { if (free >> r.to_u64()) & 1 != 0 { return .Some(r) } }
+    .None
+}

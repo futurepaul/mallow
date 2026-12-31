@@ -65,17 +65,23 @@ def matrix : ObjectSpec := Id.run do
     .mem (.str .w64) .xzr .sp (.scaled 1)]
   for w in [Arm64Width.w32,.w64] do
     for op in [BitOp.rbit,.rev16,.rev,.clz] do code := code.push (.bitop op w .x30 .x9)
-  code := code ++ #[.vec8 .cnt .v16 .v31,.vec8 .addv .v31 .v16]
+  code := code ++ #[.vec8 .cnt .v16 .v31,.vec8 .addv .v31 .v16,.alu .umulh .w64 .x30 .x0 .x17]
+  for op in [Alu.lsl,.lsr,.asr] do
+    for (w,k) in [(Arm64Width.w32,1),(.w32,31),(.w64,32),(.w64,63)] do
+      code := code.push (.shiftImm op w .x19 .x29 (BitVec.ofNat 6 k))
+  code := code ++ #[.mem (.ldr .w64) .x4 .x0 (.index .x5 true),.mem (.str .w32) .x2 .x0 (.index .x5 true),
+    .memF .w64 false .v2 .x0 (.index .x5 true)]
   code := (code.push (.ldp .x29 .x30)).push .ret
   return { code, symbols := [⟨"probe",true,1,0,4*code.size⟩] }
 
--- The decoder accepts every matrix word except the unscaled and indexed
--- address forms, which it refuses by design.
+-- The decoder accepts every matrix word except the unscaled forms and the
+-- indexed vector forms, which it refuses by design.
 run_cmd do
   for i in matrix.code do
     let word := encodeArm64 i
     let refused := match i with
-      | .mem _ _ _ off | .ldrQ _ _ off | .strQ _ _ off | .memF _ _ _ _ off => !(off matches .scaled _)
+      | .mem _ _ _ off | .memF _ _ _ _ off => (off matches .unscaled _)
+      | .ldrQ _ _ off | .strQ _ _ off => !(off matches .scaled _)
       | _ => false
     unless (decodeArm64Word word).isSome == !refused do throwError "unexpected decoding of {repr i}"
   unless decodeArm64Word 0xd4200020 matches some (.brk 1) do throwError "BRK #1 encoding differs from Clang"
@@ -137,6 +143,64 @@ run_cmd do
       !arm64_certify slice [] (last ++ mask ++ access) &&
       !arm64_certify slice [] (rem .x2 ++ access) do
     throwError "ARM64 min, mask or modulo lost its guard or operand identity"
+  -- A register offset needs the element bound, the scale of the slice and
+  -- the permission, exactly like the address computed by a separate ADD.
+  let wide : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,8,false⟩]}
+  let indexed := fun (q : Arm64Policy) (c : Arm64Cond) (op : Access) (scale : Bool) =>
+    arm64_certify q [] #[.cmp .w64 .x2 .x1,.bCond c 2,.ret,.mem op .x0 .x0 (.index .x2 scale),.ret]
+  unless indexed wide .lo (.ldr .w64) true && indexed slice .lo .ldrb false && indexed slice .lo .ldrb true do
+    throwError "in-bounds register offset rejected"
+  if indexed wide .ls (.ldr .w64) true || indexed wide .lo (.ldr .w64) false || indexed wide .lo (.str .w64) true ||
+      indexed slice .lo (.ldr .w64) false || indexed p .lo .ldrb false then
+    throwError "accepted a register offset without its bound, scale or permission"
+  -- `n = u32(xs.len)` never exceeds xs.len, so `i < n` bounds an index. The low
+  -- half of the index, `i <= n` and the low half of another value do not.
+  let short := fun (n i j : R) (c : Arm64Cond) => arm64_certify wide [] #[.mov .w32 .x3 n,.cmp .w64 i j,
+      .bCond c 2,.ret,.mem (.ldr .w64) .x0 .x0 (.index .x2 true),.ret]
+  unless short .x1 .x2 .x3 .lo do throwError "a truncated length lost its bound"
+  if short .x2 .x3 .x1 .lo then throwError "accepted a bound of the low half as a bound of the index"
+  if short .x1 .x2 .x3 .ls then throwError "accepted an index equal to the truncated length"
+  if short .x4 .x2 .x3 .lo then throwError "accepted the low half of an unrelated value as the length"
+  if short .x1 .x3 .x2 .lo then throwError "accepted an index above the truncated length"
+  -- `xs[i + k]` with a u32 index: i < 28 and xs.len >= 32 leave room for k = 4.
+  let ahead := fun (k : BitVec 12) => arm64_certify wide [] #[.cmpImm .w64 .x1 32,.bCond .hs 2,.ret,.cmpImm .w64 .x2 28,
+      .bCond .lo 2,.ret,.addImm false .w32 .x3 .x2 k,.mem (.ldr .w64) .x0 .x0 (.index .x3 true),.ret]
+  unless ahead 4 do throwError "a bounded W addition lost its value"
+  if ahead 5 then throwError "accepted a W addition beyond the slice"
+  -- The same in a loop, where i starts as a literal and returns as i + 1.
+  let fill := fun (k : BitVec 12) => arm64_certify wide [] #[.cmpImm .w64 .x1 32,.bCond .hs 2,.ret,.movz .w64 .x8 0 0,
+      .cmpImm .w64 .x8 28,.bCond .hs 5,.addImm false .w32 .x3 .x8 k,.mem (.ldr .w64) .x4 .x0 (.index .x3 true),
+      .addImm false .w32 .x8 .x8 1,.b (-5),.ret]
+  unless fill 3 && fill 4 && !fill 5 do throwError "a W addition in a loop has the wrong bound"
+  -- i = 2^32-1 makes u32(i + 1) zero, which says nothing about i.
+  let next := fun (w : Arm64Width) => arm64_certify wide [] #[.mov .w32 .x2 .x2,.addImm false w .x3 .x2 1,.cmp .w64 .x3 .x1,
+      .bCond .lo 2,.ret,.mem (.ldr .w64) .x0 .x0 (.index .x2 true),.ret]
+  unless next .w64 do throwError "an X addition of a u32 value lost its order"
+  if next .w32 then throwError "accepted a wrapping W addition as a bound"
+  -- x2 + 2^61 wraps to x2 after scaling. The machine address does not wrap.
+  if arm64_certify wide [] #[.cmp .w64 .x2 .x1,.bCond .lo 2,.ret,.movz .w64 .x3 0x2000 3,
+      .alu .add .w64 .x3 .x2 .x3,.mem (.ldr .w64) .x0 .x0 (.index .x3 true),.ret] then
+    throwError "accepted a register offset beyond 2^64"
+  -- A constant shift bounds its result, and a W addition clears the top half.
+  let table : Arm64Policy := {p with globals := [⟨"t",256,false⟩]}
+  let looked := fun (i : Arm64Insn) =>
+    arm64_certify table [] #[i,.adrp .x9 "t",.addLo12 .x9 .x9 "t",.mem .ldrb .x0 .x9 (.index .x2 false),.ret]
+  unless looked (.shiftImm .lsr .w64 .x2 .x2 56) && looked (.shiftImm .lsr .w32 .x2 .x2 24) &&
+      !looked (.shiftImm .lsr .w64 .x2 .x2 55) && !looked (.shiftImm .asr .w64 .x2 .x2 56) &&
+      !looked (.shiftImm .lsl .w32 .x2 .x2 24) do
+    throwError "constant shift bounds are wrong"
+  -- The bound 7 as ~~~(~~~7), and an index into the 24 bytes above the slot
+  -- at SP. The array has to be initialized and to lie inside the frame.
+  let local_ := fun (c : Arm64Cond) (stores : List (BitVec 12)) (scale : Bool) =>
+    arm64_certify p [] (#[Arm64Insn.addImm true .w64 .sp .sp 32] ++
+      (stores.map fun k => Arm64Insn.mem (.str .w64) .xzr .sp (.scaled k)).toArray ++
+      #[.movz .w64 .x9 0xfffc 0,.movk .w64 .x9 0xffff 1,.movk .w64 .x9 0xffff 2,.movk .w64 .x9 0xffff 3,
+        .mvn .w64 .x9 .x9,.cmp .w64 .x1 .x9,.bCond c 2,.b 4,.addImm false .w64 .x9 .sp 8,
+        .mem (.str .w64) .x0 .x9 (.index .x1 scale),.mem (.ldr .w64) .x0 .x9 (.index .x1 scale),
+        .addImm false .w64 .sp .sp 32,.ret])
+  unless local_ .lo [1,2,3] true do throwError "indexed stack array rejected"
+  if local_ .ls [1,2,3] true || local_ .lo [0,1,2] true || local_ .lo [1,3] true || local_ .hi [1,2,3] true then
+    throwError "accepted an indexed stack access beyond the array or its initialized bytes"
   if arm64_certify slice [] #[.movz .w64 .x3 4 0,.alu .add .w64 .x4 .x2 .x3,
       .cmp .w64 .x4 .x1,.bCond .ls 2,.ret,.alu .add .w64 .x5 .x0 .x2,
       .mem (.ldr .w32) .x0 .x5 (.scaled 0),.ret] then

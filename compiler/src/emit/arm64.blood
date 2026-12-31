@@ -3,10 +3,16 @@ namespace mallow.emit
 /// Storage location of a lowered `MwIr` value on AArch64 (ARM64).
 @derive(Copy, Eq, Show)
 priv enum Arm64Home {
+    // No instruction reads the value.
+    Unread
     Reg(mallow.isa.Arm64Reg)
     FpReg(mallow.isa.Arm64VReg)
     FrameSlot(u32)
     CallerStack(u32, Option<mallow.syntax.PrimType>)
+    // An integer constant without a register of its own.
+    Imm(i64)
+    // A virtual register, while operands are recorded for the allocator.
+    Virtual(u32)
 }
 
 @derive(Copy, Eq, Show)
@@ -21,14 +27,23 @@ priv struct Arm64Builder {
     homes: Vec<Arm64HomePair>
     slot_offsets: Vec<u32>
     saved_pairs: Vec<(mallow.isa.Arm64Reg, mallow.isa.Arm64Reg)>
+    // Among v8..v15, whose low halves belong to the caller. Unsafe code only.
+    saved_fps: Vec<u8>
     frame_bytes: u32
     caller_stack_base: u32
+    is_leaf: bool
     darwin: bool
-    branch_only_cmp: Set<u32>
-    val_const: Map<u32, i64>
-    val_cmp: Map<u32, (u32, u32, mallow.syntax.BinOp)>
+    // Comparisons that their readers evaluate, and those met so far.
+    lazy: Set<u32>
+    conds: Map<u32, mallow.ir.IrOp>
+    known: Map<u32, i64>
+    needed: Vec<bool>
+    exits: Vec<Vec<u64>>
     reversed_views: Set<u64>
     label_seq: u32
+    recording: bool
+    ints: RegFlow
+    fps: RegFlow
     code: Arm64Code
 }
 
@@ -79,18 +94,23 @@ pub fn Arm64Code.link(c: Arm64Code) -> Vec<mallow.isa.Arm64Insn> fails { ElfEmit
         if c.targets.get_view(pc) is .Some(name) {
             let .Some(target) = labels.get_cloned(name) else { fail ElfEmitError { message: "missing A64 label '$name'" } }
             let d = target - pc.to_i64()
-            insn = match insn {
-                .B { .. } => .B { delta: arm64_delta(d, 26)? }
-                .BCond { c: cc, .. } => .BCond { c: cc, delta: arm64_delta(d, 19)? }
-                .Cbz { w, n, .. } => .Cbz { w, n, delta: arm64_delta(d, 19)? }
-                .Cbnz { w, n, .. } => .Cbnz { w, n, delta: arm64_delta(d, 19)? }
-                .Tbnz63 { n, .. } => .Tbnz63 { n, delta: arm64_delta(d, 14)? }
-                _ => fail ElfEmitError { message: "label on an A64 instruction that is not a branch" }
-            }
+            insn = arm64_branch(insn, d)?
         }
         out.push(move insn)
     }
     out
+}
+
+// The branch `insn` over `d` instructions.
+priv fn arm64_branch(insn: mallow.isa.Arm64Insn, d: i64) -> mallow.isa.Arm64Insn fails { ElfEmitError } {
+    match insn {
+        .B { .. } => .B { delta: arm64_delta(d, 26)? }
+        .BCond { c, .. } => .BCond { c, delta: arm64_delta(d, 19)? }
+        .Cbz { w, n, .. } => .Cbz { w, n, delta: arm64_delta(d, 19)? }
+        .Cbnz { w, n, .. } => .Cbnz { w, n, delta: arm64_delta(d, 19)? }
+        .Tbnz63 { n, .. } => .Tbnz63 { n, delta: arm64_delta(d, 14)? }
+        _ => fail ElfEmitError { message: "label on an A64 instruction that is not a branch" }
+    }
 }
 
 priv fn arm64_delta(d: i64, bits: u32) -> u32 fails { ElfEmitError } {
@@ -199,31 +219,6 @@ priv fn arm64_gas(ir: mallow.ir.IrModule) -> str {
     out
 }
 
-// Base-2^32 long multiplication. Each cross product plus carry fits u64.
-// x8 is reserved (no indirect aggregate returns in the scalar ABI).
-priv fn arm64_mulhi(mut b: Arm64Builder, left: Arm64Home, right: Arm64Home, dst: Arm64Home) {
-    arm64_load_home(mut b, left, .X9)
-    arm64_load_home(mut b, right, .X10)
-    emit_arm64_mov_imm(mut b, .X8, 32)
-    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X16, n: .X9, m: .X8 })
-    b.code.push(.Mov { w: .W32, d: .X9, n: .X9 })
-    b.code.push(.Mov { w: .W32, d: .X10, n: .X10 })
-    b.code.push(.Alu { op: .Mul, w: .W64, d: .X17, n: .X9, m: .X10 })
-    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X17, n: .X17, m: .X8 })
-    b.code.push(.Madd { sub: false, w: .W64, d: .X17, n: .X16, m: .X10, a: .X17 })
-    arm64_load_home(mut b, right, .X10)
-    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X10, n: .X10, m: .X8 })
-    b.code.push(.Alu { op: .Mul, w: .W64, d: .X16, n: .X16, m: .X10 })
-    b.code.push(.Alu { op: .Mul, w: .W64, d: .X9, n: .X9, m: .X10 })
-    b.code.push(.Mov { w: .W32, d: .X10, n: .X17 })
-    b.code.push(.Alu { op: .Add, w: .W64, d: .X9, n: .X9, m: .X10 })
-    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X9, n: .X9, m: .X8 })
-    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X17, n: .X17, m: .X8 })
-    b.code.push(.Alu { op: .Add, w: .W64, d: .X16, n: .X16, m: .X9 })
-    b.code.push(.Alu { op: .Add, w: .W64, d: .X9, n: .X16, m: .X17 })
-    arm64_store_home(mut b, .X9, dst)
-}
-
 priv fn arm64_is_inline_intrinsic(callee: str) -> bool {
     callee == "mulhi" || callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64"
         || mallow.ir.float_builtin(callee) || callee == "sqrt_f32" || callee == "fma" || callee == "fma_f32"
@@ -240,97 +235,6 @@ priv fn arm64_fp_width(pr: mallow.ir.IrProc, vid: u32) -> mallow.isa.Arm64Width 
 priv fn arm64_is_fp_val(pr: mallow.ir.IrProc, vid: u32) -> bool {
     if vid.to_u64() >= pr.vals.len() { return false }
     arm64_is_fp_ty(pr.vals[vid.to_u64()].ty)
-}
-
-priv fn collect_arm64_used_as_value(pr: mallow.ir.IrProc) -> Set<u32> {
-    let used: Set<u32> = Set.new()
-    let comparisons: Set<u32> = Set.new()
-    let def_bb: Vec<u32> = Vec.filled(pr.vals.len(), 0xFFFF_FFFFu32)
-    for bi in 0..pr.blocks.len() {
-        let blk = pr.blocks[bi]
-        for pv in blk.params {
-            if pv.idx.to_u64() < def_bb.len() {
-                def_bb[pv.idx.to_u64()] = bi.to_u32()
-            }
-        }
-        let s = blk.op_start.to_u64()
-        let e = s + blk.op_len.to_u64()
-        for oi in s..e {
-            let op = pr.ops[oi]
-            if op.dst_val() is .Some(d) && d.to_u64() < def_bb.len() {
-                def_bb[d.to_u64()] = bi.to_u32()
-            }
-            if op is .BinOp { dst, op: .Eq | .Ne | .Lt | .Le | .Gt | .Ge, lhs, rhs }
-                && !arm64_is_fp_val(pr, lhs.idx) && !arm64_is_fp_val(pr, rhs.idx) {
-                let _ = comparisons.insert(dst.idx)
-            }
-            match op {
-                .Select { cond, true_val, false_val, .. } => {
-                    if !comparisons.contains(cond.idx) || def_bb[cond.idx.to_u64()] != bi.to_u32() {
-                        let _ = used.insert(cond.idx)
-                    }
-                    let _ = used.insert(true_val.idx)
-                    let _ = used.insert(false_val.idx)
-                }
-                .CheckAssert { cond, is_static } => {
-                    if !is_static && def_bb[cond.idx.to_u64()] != bi.to_u32() {
-                        let _ = used.insert(cond.idx)
-                    }
-                }
-                .Copy { src, .. } | .PoolTagCast { src, .. } | .Cast { src, .. }
-                | .UnOp { operand: src, .. } | .LoadLayoutField { base: src, .. } | .SlotStore { val: src, .. }
-                | .SlotArrLoad { index: src, .. } | .LoadGlobal { index: src, .. } | .LoadGlobalField { index: src, .. }
-                | .PrefixMask { src, .. } | .SimdFromGpr { src, .. } | .ScalarBitOp { src, .. } | .UnpackF16x2 { packed: src, .. } => {
-                    let _ = used.insert(src.idx)
-                }
-                .BinOp { lhs: a, rhs: b, .. } | .LoadSlice { base: a, index: b, .. }
-                | .LoadLe { base: a, index: b, .. }
-                | .LoadPoolField { pool: a, index: b, .. } | .StoreLayoutField { base: a, val: b, .. }
-                | .LoadLayoutArr { base: a, index: b, .. } | .SlotArrStore { index: a, val: b, .. }
-                | .StoreGlobal { index: a, val: b, .. } | .StoreGlobalField { index: a, val: b, .. }
-                | .VecLoad4 { buf: a, index: b, .. } | .WarpShflDown { val: a, delta: b, .. } => {
-                    let _ = used.insert(a.idx)
-                    let _ = used.insert(b.idx)
-                }
-                .StoreSlice { base, index, val, .. } | .StorePoolField { pool: base, index, val, .. }
-                | .StoreLayoutArr { base, index, val, .. } | .VecStore4 { buf: base, index, val } => {
-                    let _ = used.insert(base.idx)
-                    let _ = used.insert(index.idx)
-                    let _ = used.insert(val.idx)
-                }
-                .SimdLoad { base, index, .. } | .SimdStore { base, index, .. } => {
-                    let _ = used.insert(base.idx)
-                    if index is .Some(ix) { let _ = used.insert(ix.idx) }
-                }
-                .Call { args, .. } | .IoSubmit { args } | .IoReclaim { args } => {
-                    for a in args { let _ = used.insert(a.idx) }
-                }
-                .GpuSubmit { grid, args, .. } => {
-                    let _ = used.insert(grid.idx)
-                    for a in args { let _ = used.insert(a.idx) }
-                }
-                .Return { value } => {
-                    if value is .Some(rv) { let _ = used.insert(rv.idx) }
-                }
-                .Const { .. } | .GlobalAddr { .. } | .SlotLoad { .. } | .SimdPure { .. } | .SimdToGpr { .. }
-                | .ViewCheck { .. } | .ViewCall { .. } | .InlineAsm { .. } | .Barrier | .GpuWait => {}
-            }
-        }
-    }
-    for e in pr.edges {
-        for a in e.args {
-            let _ = used.insert(a.idx)
-        }
-        match e.kind {
-            .CondTrue(cv) | .CondFalse(cv) => {
-                if cv.idx.to_u64() < def_bb.len() && def_bb[cv.idx.to_u64()] != e.from.idx {
-                    let _ = used.insert(cv.idx)
-                }
-            }
-            _ => {}
-        }
-    }
-    used
 }
 
 // The packed size follows the callee's declared type, not the value passed.
@@ -388,16 +292,6 @@ priv fn arm64_call_shapes(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, call
     shapes
 }
 
-priv fn arm64_place_int_arg(mut b: Arm64Builder, home: Arm64Home, loc: mallow.ir.ParamLoc, bytes: u32) {
-    match loc {
-        .Reg(r) => arm64_load_home(mut b, home, mallow.isa.aapcs64_arg_reg(r) ?? .X0)
-        .StackArg(off) => {
-            let r = arm64_home_to_reg(mut b, home, .X9)
-            emit_arm64_sp_mem_store(mut b, r, off, if b.darwin { bytes } else { 8 })
-        }
-    }
-}
-
 // Both lowering and the independent policy need the exact slot extents,
 // including alignment above the outgoing call argument area.
 priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwin: bool = false) -> (bool, Vec<u32>, u32) {
@@ -436,278 +330,492 @@ priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwi
     (is_leaf, slot_offsets, frame.end())
 }
 
-// A spilled scalar only needs a word in blocks where it is live. Track
-// whole blocks (including both ends of parallel edge copies), so deferred
-// comparisons can still read their operands at the branch. Arguments,
-// views and explicit user slots keep their original homes.
-priv fn arm64_pack_spills(pr: mallow.ir.IrProc, mut homes: Vec<Arm64HomePair>, base: u32) -> u32 {
-    let nb = pr.blocks.len()
-    let pred: Vec<Vec<u64>> = Vec.filled(nb, [])
-    let defs = Vec.filled(pr.vals.len(), nb)
-    let uses: Vec<(u64, u32)> = []
-    let live: Vec<Set<u64>> = Vec.filled(pr.vals.len(), Set.new())
-    for bi in 0..nb {
-        let blk = pr.blocks[bi]
-        for v in blk.params {
-            defs[v.idx.to_u64()] = bi
-            uses.push((bi, v.idx))
-        }
-        let start = blk.op_start.to_u64()
-        for oi in start..(start + blk.op_len.to_u64()) {
+// Comparisons, connectives and negations that only branches, selects and
+// checks of the same block read. They compute no boolean: the reader compares.
+priv fn arm64_lazy_values(pr: mallow.ir.IrProc) -> Set<u32> {
+    let home: Map<u32, u64> = Map.new()
+    let flags: Set<u32> = Set.new()
+    let inner: Map<u32, Vec<u32>> = Map.new()
+    let read: Vec<u32> = []
+    for bi in 0..pr.blocks.len() {
+        let start = pr.blocks[bi].op_start.to_u64()
+        for oi in start..(start + pr.blocks[bi].op_len.to_u64()) {
             let op = pr.ops[oi]
-            if op.dst_val() is .Some(v) {
-                defs[v.to_u64()] = bi
-                uses.push((bi, v))
+            let here: Vec<u32> = []
+            match op {
+                .BinOp { dst, op: .Eq | .Ne | .Lt | .Le | .Gt | .Ge, lhs, rhs } => {
+                    let _ = flags.insert(dst.idx)
+                    home.insert(dst.idx, bi)
+                    read.push(lhs.idx)
+                    read.push(rhs.idx)
+                }
+                .BinOp { dst, op: .And | .Or, lhs, rhs } => { home.insert(dst.idx, bi); here = [lhs.idx, rhs.idx] }
+                .UnOp { dst, op: .Not, operand } => { home.insert(dst.idx, bi); here = [operand.idx] }
+                .Select { cond, true_val, false_val, .. } => {
+                    if !flags.contains(cond.idx) || home.get_cloned(cond.idx) != .Some(bi) { read.push(cond.idx) }
+                    read.push(true_val.idx)
+                    read.push(false_val.idx)
+                }
+                .CheckAssert { cond, .. } => if home.get_cloned(cond.idx) != .Some(bi) { read.push(cond.idx) }
+                _ => for v in op.inputs() { read.push(v) }
             }
-            for v in op.inputs() { uses.push((bi, v)) }
-        }
-    }
-    for edge in pr.edges {
-        let bi = edge.from.idx.to_u64()
-        let to = edge.to.idx.to_u64()
-        pred[to].push(bi)
-        for v in edge.args { uses.push((bi, v.idx)) }
-        if edge.kind is .CondTrue(v) | .CondFalse(v) { uses.push((bi, v.idx)) }
-    }
-    while !uses.is_empty() {
-        let (bi, v) = uses.pop() ?? break
-        let i = v.to_u64()
-        if defs[i] == nb || !live[i].insert(bi) || defs[i] == bi { continue }
-        for from in pred[bi] { uses.push((from, v)) }
-    }
-    for edge in pr.edges {
-        for v in pr.blocks[edge.to.idx.to_u64()].params {
-            let _ = live[v.idx.to_u64()].insert(edge.from.idx.to_u64())
-        }
-    }
-    let occupied: Vec<Set<u64>> = []
-    let end = base
-    // Leave untracked definitions and pairs in dedicated slots.
-    for i in 0..homes.len() {
-        if homes[i].primary is .FrameSlot(off) && off >= base {
-            if defs[i] == nb || homes[i].aux.is_some() {
-                homes[i].primary = .FrameSlot(end)
-                end += 8
-                if homes[i].aux.is_some() { homes[i].aux = .Some(.FrameSlot(end)); end += 8 }
+            if !here.is_empty() {
+                for v in here { if home.get_cloned(v) != .Some(bi) { read.push(v) } }
+                if op.dst_val() is .Some(d) { inner.insert(d, here) }
             }
         }
     }
-    for i in 0..homes.len() {
-        if defs[i] == nb || homes[i].aux.is_some() { continue }
-        let .FrameSlot(off) = homes[i].primary else { continue }
-        if off < base { continue }
-        let slot = 0u64
-        while slot < occupied.len() {
-            let clash = for bi in live[i].items_view() {
-                if occupied[slot].contains(bi) { break true }
-            } else { false }
-            if !clash { break }
-            slot += 1
-        }
-        if slot == occupied.len() { occupied.push(Set.new()) }
-        for bi in live[i].items_view() { let _ = occupied[slot].insert(bi) }
-        homes[i].primary = .FrameSlot(end + slot.to_u32() * 8)
+    for e in pr.edges {
+        for a in e.args { read.push(a.idx) }
+        if e.kind is .CondTrue(v) | .CondFalse(v) && home.get_cloned(v.idx) != .Some(e.from.idx.to_u64()) { read.push(v.idx) }
     }
-    end + occupied.len().to_u32() * 8
+    // A connective that needs its value also needs those of its operands.
+    while !read.is_empty() {
+        let v = read.pop() ?? break
+        if home.remove(v) is .Some(_) && inner.get_cloned(v) is .Some(parts) { for p in parts { read.push(p) } }
+    }
+    let out: Set<u32> = Set.new()
+    for v in home.keys_view() { let _ = out.insert(v) }
+    out
 }
 
-// Shared lowering boundary. The object writers and the GAS printer read the same stream.
-priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>, darwin: bool = false) -> Arm64Code {
-    let (is_leaf, slot_offsets, cur_frame) = arm64_frame_plan(idx, pr, darwin)
-    let params = arm64_params(pr, darwin)
-    let n_vals = pr.vals.len()
-    let homes: Vec<Arm64HomePair> = Vec.filled(n_vals, Arm64HomePair { primary: .FrameSlot(0), aux: .None })
-    let is_param_val: Vec<bool> = Vec.filled(n_vals, false)
-
-    let callee_pool = mallow.isa.aapcs64_callee_saved_pool()
-    let next_callee: u64 = 0
-    let used_callee: Vec<mallow.isa.Arm64Reg> = []
-    let used_arg_regs: Set<u8> = Set.new()
-    let used_fp_arg_regs: Set<u8> = Set.new()
-
-    // 2. Place ABI parameters (`x0..x7` for int/ptr/fat, `s0..s7` or `d0..d7` for `f32/f64`, + caller stack)
-    for p in params {
-        let vi = p.val.idx.to_u64()
-        is_param_val[vi] = true
-        if arm64_is_fp_ty(p.ty) {
-            let h0: Arm64Home = match p.loc {
-                .Reg(r) => {
-                    let _ = used_fp_arg_regs.insert(r)
-                    .FpReg(mallow.isa.arm64_vreg(r) ?? .V0)
-                }
-                .StackArg(off) => .CallerStack(off, .None)
-            }
-            if is_leaf {
-                homes[vi] = Arm64HomePair { primary: h0, aux: .None }
-            } else {
-                let off = cur_frame
-                cur_frame += 8
-                homes[vi] = Arm64HomePair { primary: .FrameSlot(off), aux: .None }
-            }
-            continue
-        }
-
-        let h0 = arm64_param_home(p.loc, mallow.ir.scalar_prim(p.ty))
-        let h1: Option<Arm64Home> = if p.aux_loc is .Some(aloc) { .Some(arm64_param_home(aloc, .None)) } else { .None }
-        if p.loc is .Reg(r0) { let _ = used_arg_regs.insert(r0) }
-        if p.aux_loc is .Some(.Reg(r1)) { let _ = used_arg_regs.insert(r1) }
-
-        if is_leaf {
-            homes[vi] = Arm64HomePair { primary: h0, aux: h1 }
-        } else {
-            let d0 = alloc_arm64_persistent(callee_pool, mut next_callee, mut used_callee, mut cur_frame)
-            let d1: Option<Arm64Home> = if h1.is_some() {
-                .Some(alloc_arm64_persistent(callee_pool, mut next_callee, mut used_callee, mut cur_frame))
-            } else {
-                .None
-            }
-            homes[vi] = Arm64HomePair { primary: d0, aux: d1 }
-        }
+// The register form of an integer constant of type `ty`.
+priv fn arm64_normal(ty: mallow.ir.IrType, x: u64) -> i64 {
+    match mallow.ir.scalar_prim(ty) {
+        .Some(.U8) => (x & 0xff).to_i64()
+        .Some(.U16) => (x & 0xffff).to_i64()
+        .Some(.U32) => (x & 0xffff_ffff).to_i64()
+        .Some(.I8) => ((x << 56).to_i64()) >> 56
+        .Some(.I16) => ((x << 48).to_i64()) >> 48
+        .Some(.I32) => ((x << 32).to_i64()) >> 32
+        .Some(.Bool) => if x & 0xff != 0 { 1 } else { 0 }
+        _ => x.to_i64()
     }
+}
 
-    // Extra caller-saved regs available in leaf procs (`x11..x15` + unused `x0..x7`; `x9`/`x10`/`x16`/`x17` are scratch)
-    let leaf_pool: Vec<mallow.isa.Arm64Reg> = [.X11, .X12, .X13, .X14, .X15]
-    if is_leaf {
-        let i: u8 = 7
-        while true {
-            if !used_arg_regs.contains(i) {
-                if mallow.isa.arm64_reg(i) is .Some(r) { leaf_pool.push(r) }
-            }
-            if i == 0 { break }
-            i -= 1
-        }
-    }
-    let next_leaf: u64 = 0
-
-    // Extra caller-saved FP regs available in leaf procs (unused `s1..s7`, `s0`, then `s19..s31`; `s16`/`s17`/`s18` are scratch)
-    let leaf_fp_pool: Vec<mallow.isa.Arm64VReg> = []
-    if is_leaf {
-        for fi in 1..8u8 {
-            if !used_fp_arg_regs.contains(fi) && mallow.isa.arm64_vreg(fi) is .Some(v) { leaf_fp_pool.push(v) }
-        }
-        if !used_fp_arg_regs.contains(0u8) { leaf_fp_pool.push(.V0) }
-        for fi in 19..32u8 {
-            if mallow.isa.arm64_vreg(fi) is .Some(v) { leaf_fp_pool.push(v) }
-        }
-    }
-    let next_leaf_fp: u64 = 0
-
-    // Branches and scalar selects can consume comparison flags directly.
-    // `!cond`, returned booleans, copied booleans, and nested comparisons ALWAYS get real homes!
-    let used_as_value = collect_arm64_used_as_value(pr)
-    let branch_only_cmp: Set<u32> = Set.new()
+// Integer literals, also behind a cast, a copy or a sign. The instruction
+// that reads one takes it as an immediate where its encoding has room.
+priv fn arm64_known_values(pr: mallow.ir.IrProc) -> Map<u32, i64> {
+    let known: Map<u32, i64> = Map.new()
     for op in pr.ops {
-        if op is .BinOp { dst, op: bop, .. } {
-            if bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or {
-                if !used_as_value.contains(dst.idx) {
-                    let _ = branch_only_cmp.insert(dst.idx)
+        let .Some(d) = op.dst_val() else { continue }
+        let ty = pr.vals[d.to_u64()].ty
+        if arm64_is_fp_ty(ty) || ty.is_fat_handle() { continue }
+        match op {
+            .Const { value, .. } => { known.insert(d, arm64_normal(ty, value.to_u64())) }
+            .Copy { src, .. } | .PoolTagCast { src, .. } => if known.get_cloned(src.idx) is .Some(k) {
+                known.insert(d, if !ty.narrows_copy_from(pr.vals[src.idx.to_u64()].ty) || op is .PoolTagCast { .. } { k }
+                    else if ty is .Prim(.Bool) { k & 1 } else { arm64_normal(ty, k.to_u64()) })
+            }
+            .Cast { src, to_ty, .. } => if known.get_cloned(src.idx) is .Some(k) {
+                known.insert(d, if to_ty is .Prim(.Bool) { if k != 0 { 1 } else { 0 } } else { arm64_normal(to_ty, k.to_u64()) })
+            }
+            .UnOp { op: .Neg, operand, .. } => if known.get_cloned(operand.idx) is .Some(k) {
+                known.insert(d, arm64_normal(ty, (~k.to_u64()).wrapping_add(1)))
+            }
+            _ => {}
+        }
+    }
+    known
+}
+
+// Operations that only rename a value. Without a reader they emit nothing.
+priv fn arm64_is_rename(op: mallow.ir.IrOp, known: Map<u32, i64>) -> bool {
+    if op.dst_val() is .Some(d) && known.contains(d) { return true }
+    op is .Const { .. } | .Copy { .. } | .PoolTagCast { .. } | .Cast { .. } || arm64_is_len(op)
+}
+
+priv fn arm64_is_len(op: mallow.ir.IrOp) -> bool {
+    op is .LoadLayoutField { layout_name, field, .. } && layout_name == "fat_handle" && field == "len"
+}
+
+// Values that an emitted instruction reads, directly or through renames and
+// block parameters.
+priv fn arm64_needed_values(b: Arm64Builder, elided: Set<u64>) -> Vec<bool> {
+    let n = b.pr.vals.len()
+    let sources: Vec<Vec<u32>> = Vec.filled(n, [])
+    let work: Vec<u32> = []
+    for oi in 0..b.pr.ops.len() {
+        let op = b.pr.ops[oi]
+        if elided.contains(oi) { continue }
+        if arm64_is_rename(op, b.known) && op.dst_val() is .Some(d) {
+            if !b.known.contains(d) { for v in op.inputs() { sources[d.to_u64()].push(v) } }
+        } else {
+            for v in op.inputs() { work.push(v) }
+        }
+    }
+    for e in b.pr.edges {
+        let params = b.pr.blocks[e.to.idx.to_u64()].params
+        if e.args.len() == params.len() {
+            for k in 0..params.len() { sources[params[k].idx.to_u64()].push(e.args[k].idx) }
+        }
+        if e.kind is .CondTrue(v) | .CondFalse(v) { work.push(v.idx) }
+    }
+    if b.pr.is_export {
+        for pred in b.pr.requires_preds {
+            for atom in [pred.lhs.clone(), pred.rhs.clone()] {
+                if atom is .Param(name) | .ParamLen(name) {
+                    for p in b.pr.abi_params { if p.name == name { work.push(p.val.idx) } }
                 }
             }
         }
     }
-
-    let unused: Set<u32> = Set.new()
-    for oi in elided.items_view() {
-        if pr.ops[oi].dst_val() is .Some(d) { let _ = unused.insert(d) }
+    for item in b.pr.views.keys_view() { if b.pr.views.get_cloned(item) is .Some(v) { sources[item.to_u64()].push(v.parent.idx) } }
+    let needed: Vec<bool> = Vec.filled(n, false)
+    while !work.is_empty() {
+        let v = work.pop() ?? break
+        if needed[v.to_u64()] { continue }
+        needed[v.to_u64()] = true
+        for s in sources[v.to_u64()] { work.push(s) }
     }
+    needed
+}
 
-    let spill_base = cur_frame
-    // 3. Assign homes to non-param ValIds
-    for vi in 0..n_vals {
-        if is_param_val[vi] || unused.contains(vi.to_u32()) { continue }
-        let vm = pr.vals[vi]
-        if vm.ty is .Prim(.Void) || branch_only_cmp.contains(vm.id.idx) {
-            homes[vi] = Arm64HomePair { primary: .Reg(.X9), aux: .None }
-            continue
-        }
-        if arm64_is_fp_ty(vm.ty) {
-            if is_leaf && next_leaf_fp < leaf_fp_pool.len() {
-                let fr = leaf_fp_pool[next_leaf_fp]
-                next_leaf_fp += 1
-                homes[vi] = Arm64HomePair { primary: .FpReg(fr), aux: .None }
-            } else {
-                let off = cur_frame
-                cur_frame += 8
-                homes[vi] = Arm64HomePair { primary: .FrameSlot(off), aux: .None }
+// Bools on the caller's stack whose single reader is a select in the entry
+// block. The select normalizes its result once, so they stay where they are.
+priv fn arm64_select_only(pr: mallow.ir.IrProc, params: Vec<mallow.ir.IrParam>) -> Set<u32> {
+    let reads: Vec<u32> = Vec.filled(pr.vals.len(), 0)
+    let selected: Set<u32> = Set.new()
+    for bi in 0..pr.blocks.len() {
+        let block = pr.blocks[bi]
+        for oi in block.op_start..block.op_start + block.op_len {
+            let op = pr.ops[oi.to_u64()]
+            for v in op.inputs() { reads[v.to_u64()] += 1 }
+            if bi == 0 && op is .Select { true_val, false_val, .. } {
+                let _ = selected.insert(true_val.idx)
+                let _ = selected.insert(false_val.idx)
             }
+        }
+    }
+    for e in pr.edges {
+        for v in e.args { reads[v.idx.to_u64()] += 1 }
+        if e.kind is .CondTrue(v) | .CondFalse(v) { reads[v.idx.to_u64()] += 1 }
+    }
+    let out: Set<u32> = Set.new()
+    for p in params {
+        let v = p.val.idx
+        if mallow.ir.scalar_prim(p.ty) is .Some(.Bool) && p.loc is .StackArg(_) && reads[v.to_u64()] == 1 && selected.contains(v)
+            && !pr.requires_preds.any({ q => q.lhs is .Param(name) && name == p.name || q.rhs is .Param(name) && name == p.name }) {
+            let _ = out.insert(v)
+        }
+    }
+    out
+}
+
+// Registers named by inline assembly. They keep that meaning in the whole
+// procedure, so no other value may use them.
+priv fn arm64_asm_registers(pr: mallow.ir.IrProc) -> Option<(Set<u8>, Set<u8>)> {
+    let ints: Set<u8> = Set.new()
+    let fps: Set<u8> = Set.new()
+    let found = false
+    for op in pr.ops {
+        let .InlineAsm { operands, .. } = op else { continue }
+        found = true
+        for text in operands {
+            let word: str = ""
+            for i in 0..text.len() + 1 {
+                let c = if i < text.len() { text.byte(i) } else { 0u8 }
+                if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) { word.push(text[i..i + 1]); continue }
+                if mallow.isa.parse_arm64_gpr(word) is .Some(r) { let _ = ints.insert(r.family.code().to_u8()) }
+                else if mallow.isa.is_arm64_vec_reg(word) {
+                    let n: Option<u8> = try std.num.parse_u8(word[1..])
+                    if n is .Some(k) { let _ = fps.insert(k) }
+                }
+                word = ""
+            }
+        }
+    }
+    if found { .Some((ints, fps)) } else { .None }
+}
+
+priv fn arm64_allocate(f: RegFlow, caller: Vec<u8>, callee: Vec<u8>, move fixed: Map<u32, u8>) -> RegAllocation {
+    for i in 0..8u8 { fixed.insert(i.to_u32(), i) }
+    let live = reg_liveness(f)
+    allocate_registers(f, live, RegAllocSpec { caller_saved: caller.clone(), callee_saved: callee.clone(), fixed_regs: fixed,
+        pinned_spill: Set.new(), move_hints: f.move_hints(), call_clobbered_live: live.across_calls.clone() })
+}
+
+/// Shared lowering boundary. The object writers and the GAS printer read the
+/// same stream. The emitter runs twice over the same operations. The first
+/// run records which virtual registers each operation touches. The second one
+/// uses the registers and slots that the allocator chose for them.
+priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>, darwin: bool = false) -> Arm64Code {
+    if pr.kind is .Unsafe { return arm64_unsafe_code(idx, pr, darwin) }
+    let b = arm64_builder(idx, pr, darwin)
+    let (is_leaf, spill_base) = (b.is_leaf, b.frame_bytes)
+    let n_vals = pr.vals.len()
+    b.lazy = arm64_lazy_values(pr)
+    b.known = arm64_known_values(pr)
+    b.reversed_views = reversed_views.clone()
+    b.recording = true
+    b.needed = arm64_needed_values(b, elided)
+
+    // Virtual registers 0..8 stand for the ABI registers of either bank. A
+    // literal or an incoming word that nobody reads needs no register.
+    let params = arm64_params(pr, darwin)
+    let asm = arm64_asm_registers(pr)
+    let pinned: Map<u32, u8> = Map.new()
+    let pinned_fp: Map<u32, u8> = Map.new()
+    let optional: Vec<bool> = Vec.filled(8, false)
+    let optional_fp: Vec<bool> = Vec.filled(8, false)
+    let renamed: Vec<bool> = Vec.filled(n_vals, false)
+    for op in pr.ops {
+        if (op is .Const { .. } | .Copy { .. } | .PoolTagCast { .. } || arm64_is_len(op)) && op.dst_val() is .Some(d) {
+            renamed[d.to_u64()] = true
+        }
+    }
+    for p in params { renamed[p.val.idx.to_u64()] = asm.is_none() }
+    let on_stack = arm64_select_only(pr, params)
+    for p in params { if on_stack.contains(p.val.idx) { b.homes[p.val.idx.to_u64()].primary = arm64_param_home(p.loc, p.ty) } }
+    for vi in 0..n_vals {
+        let ty = pr.vals[vi].ty
+        let v = vi.to_u32()
+        if !b.needed[vi] || ty is .Prim(.Void) || b.lazy.contains(v) || pr.views.contains(v) || on_stack.contains(v) { continue }
+        if b.known.get_cloned(v) == .Some(0) { b.homes[vi].primary = .Imm(0); continue }
+        if arm64_is_fp_ty(ty) {
+            b.homes[vi].primary = .Virtual(optional_fp.len().to_u32())
+            optional_fp.push(renamed[vi])
             continue
         }
-        // View indexing already uses the translated physical index. Keep the
-        // parent capability in its original home, including for split copies.
-        if pr.views.get_cloned(vi.to_u32()) is .Some(v) {
-            homes[vi] = homes[v.parent.idx.to_u64()]
-            continue
-        }
-        if vm.ty.is_fat_handle() {
-            let o0 = cur_frame
-            cur_frame += 8
-            let o1 = cur_frame
-            cur_frame += 8
-            homes[vi] = Arm64HomePair { primary: .FrameSlot(o0), aux: .Some(.FrameSlot(o1)) }
-            continue
-        }
-        if is_leaf && next_leaf < leaf_pool.len() {
-            let r = leaf_pool[next_leaf]
-            next_leaf += 1
-            homes[vi] = Arm64HomePair { primary: .Reg(r), aux: .None }
-        } else {
-            let h = alloc_arm64_persistent(callee_pool, mut next_callee, mut used_callee, mut cur_frame)
-            homes[vi] = Arm64HomePair { primary: h, aux: .None }
+        b.homes[vi].primary = .Virtual(optional.len().to_u32())
+        optional.push(renamed[vi] || b.known.contains(v))
+        if ty.is_fat_handle() {
+            b.homes[vi].aux = .Some(.Virtual(optional.len().to_u32()))
+            optional.push(renamed[vi])
         }
     }
-
-    // Preserve ordinary frame layouts. Reuse spill words only when the
-    // frame and up to six saved pairs threaten the 4 KiB per-call budget.
-    if cur_frame > 4096 - 6 * 16 && cur_frame > spill_base && pr.views.is_empty() && pr.blocks.len() > 1 {
-        cur_frame = arm64_pack_spills(pr, mut homes, spill_base)
+    if asm.is_some() && is_leaf {
+        // Inline assembly reads the parameters in their ABI registers.
+        for p in params {
+            let vi = p.val.idx.to_u64()
+            let fp = arm64_is_fp_ty(p.ty)
+            if b.homes[vi].primary is .Unread {
+                b.homes[vi].primary = .Virtual((if fp { optional_fp.len() } else { optional.len() }).to_u32())
+                if fp { optional_fp.push(false) } else { optional.push(false) }
+            }
+            if b.homes[vi].primary is .Virtual(n) && p.loc is .Reg(r) {
+                if fp { pinned_fp.insert(n, r) } else { pinned.insert(n, r) }
+            }
+            if b.homes[vi].aux is .Some(.Virtual(n)) && p.aux_loc is .Some(.Reg(r)) { pinned.insert(n, r) }
+        }
     }
+    arm64_share_views(mut b)
+    b.ints.vregs = optional.len().to_u32()
+    b.fps.vregs = optional_fp.len().to_u32()
+    arm64_body(mut b, params, elided)
+    b.ints.prune(optional)
+    b.fps.prune(optional_fp)
 
-    // Pair callee-saved registers into 16-byte `stp`/`ldp` pairs (`x29, x30` first if non-leaf)
-    let saved_pairs: Vec<(mallow.isa.Arm64Reg, mallow.isa.Arm64Reg)> = []
-    if !is_leaf {
-        saved_pairs.push((.X29, .X30))
+    // x9, x10, x16, x17 and v16..v18 hold operands of a single instruction.
+    // x18 belongs to the platform and x29, x30 to the call frame. Lean does
+    // not admit writes of the callee-saved v8..v15.
+    let caller: Vec<u8> = [8, 11, 12, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0]
+    let callee: Vec<u8> = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    let caller_fp: Vec<u8> = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 7, 6, 5, 4, 3, 2, 1, 0]
+    if asm is .Some((ints, fps)) {
+        caller = arm64_without(caller, ints, is_leaf)
+        callee = arm64_without(callee, ints, false)
+        caller_fp = arm64_without(caller_fp, fps, is_leaf)
     }
-    let ci: u64 = 0
-    while ci < used_callee.len() {
-        let r0 = used_callee[ci]
-        let r1: mallow.isa.Arm64Reg = if ci + 1 < used_callee.len() { used_callee[ci + 1] } else { .Xzr }
-        saved_pairs.push((r0, r1))
-        ci += 2
+    let ints = arm64_allocate(b.ints, caller, callee, move pinned)
+    let fps = arm64_allocate(b.fps, caller_fp, [], move pinned_fp)
+
+    let frame = Arm64SpillFrame { next: spill_base, slots: Map.new() }
+    for p in params {
+        // An incoming stack word stays where the caller put it.
+        let vi = p.val.idx.to_u64()
+        let bank = if arm64_is_fp_ty(p.ty) { fps } else { ints }
+        if b.homes[vi].primary is .Virtual(n) && p.loc is .StackArg(_) && bank.homes[n.to_u64()] is .Slot(_) {
+            b.homes[vi].primary = arm64_param_home(p.loc, p.ty)
+        }
+        if b.homes[vi].aux is .Some(.Virtual(n)) && p.aux_loc is .Some(.StackArg(off)) && ints.homes[n.to_u64()] is .Slot(_) {
+            b.homes[vi].aux = .Some(.CallerStack(off, .None))
+        }
     }
+    for vi in 0..n_vals {
+        let fp = arm64_is_fp_ty(pr.vals[vi].ty)
+        let known = b.known.get_cloned(vi.to_u32())
+        b.homes[vi].primary = arm64_assigned(mut frame, b.homes[vi].primary, if fp { fps } else { ints }, fp, known)
+        if b.homes[vi].aux is .Some(h) { b.homes[vi].aux = .Some(arm64_assigned(mut frame, h, ints, false, .None)) }
+    }
+    arm64_share_views(mut b)
 
-    let frame_bytes = mallow.ir.align_up_u32(cur_frame, 16)
-    let saved_bytes = saved_pairs.len().to_u32() * 16
-    let caller_stack_base = frame_bytes + saved_bytes
+    let used = ints.used_callee_saved
+    if asm is .Some((named, named_fp)) {
+        used = arm64_callee_saved(named, used)
+        // Lean refuses these in a safe procedure.
+        if pr.has_unsafe_block { b.saved_fps = arm64_caller_vectors(named_fp) }
+    }
+    arm64_save(mut b, used)
+    b.frame_bytes = mallow.ir.align_up_u32(frame.next, 16)
+    b.caller_stack_base = b.frame_bytes + (b.saved_pairs.len() + b.saved_fps.len()).to_u32() * 16
+    b.recording = false
+    b.label_seq = 0
+    b.conds = Map.new()
+    b.code = Arm64Code.new()
+    arm64_body(mut b, params, elided)
+    b.code
+}
 
+priv fn arm64_builder(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwin: bool) -> Arm64Builder {
+    let (is_leaf, slot_offsets, frame_bytes) = arm64_frame_plan(idx, pr, darwin)
+    let none = Arm64HomePair { primary: .Unread, aux: .None }
     let b = Arm64Builder {
         index: idx.clone()
         pr: pr.clone()
-        homes
+        homes: Vec.filled(pr.vals.len(), none)
         slot_offsets
-        saved_pairs: saved_pairs.clone()
+        saved_pairs: []
+        saved_fps: []
         frame_bytes
-        caller_stack_base
+        caller_stack_base: 0
+        is_leaf
         darwin
-        branch_only_cmp: branch_only_cmp.clone()
-        val_const: Map.new()
-        val_cmp: Map.new()
-        reversed_views: reversed_views.clone()
+        lazy: Set.new()
+        conds: Map.new()
+        known: Map.new()
+        needed: []
+        exits: Vec.filled(pr.blocks.len(), [])
+        reversed_views: Set.new()
         label_seq: 0
+        recording: false
+        ints: RegFlow.new(0)
+        fps: RegFlow.new(0)
         code: Arm64Code.new()
     }
+    for ei in 0..pr.edges.len() { b.exits[pr.edges[ei].from.idx.to_u64()].push(ei) }
+    b
+}
 
-    // 4. Prologue: paired `stp` saves + 16B-aligned frame allocation
-    for pair in saved_pairs {
-        b.code.push(.Stp { a: pair.0, b: pair.1 })
+// Registers x19..x28 that a body names or a value occupies, in order.
+priv fn arm64_callee_saved(named: Set<u8>, used: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in 19u8..29 { if named.contains(r) || used.contains(r) { out.push(r) } }
+    out
+}
+
+priv fn arm64_caller_vectors(named: Set<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in 8u8..16 { if named.contains(r) { out.push(r) } }
+    out
+}
+
+// Save these registers in pairs. The frame record of a non-leaf procedure
+// goes last, directly below x29.
+priv fn arm64_save(mut b: Arm64Builder, used: Vec<u8>) {
+    let i = 0u64
+    while i < used.len() {
+        b.saved_pairs.push((mallow.isa.arm64_reg(used[i]) ?? .Xzr,
+            if i + 1 < used.len() { mallow.isa.arm64_reg(used[i + 1]) ?? .Xzr } else { .Xzr }))
+        i += 2
     }
-    if !is_leaf {
-        b.code.push(.Mov { w: .W64, d: .X29, n: .Sp })
+    if !b.is_leaf { b.saved_pairs.push((.X29, .X30)) }
+}
+
+/// An unsafe procedure is raw assembly in the registers that it names. The
+/// compiler adds the frame: it saves the callee-saved registers that the body
+/// names, and x29 with x30 around a call, puts the zeroed slots at `[sp]` and
+/// undoes both at every `ret` and at the end. Sp stays a multiple of 16.
+/// `x0 = &table` is the only compiled statement. No lease lives next to
+/// assembly that may write any register.
+priv fn arm64_unsafe_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwin: bool) -> Arm64Code {
+    let b = arm64_builder(idx, pr, darwin)
+    let (ints, fps) = arm64_asm_registers(pr) ?? (Set.new(), Set.new())
+    for op in pr.ops {
+        if op is .InlineAsm { mnemonic: "bl" | "blr", .. } { b.is_leaf = false }
+        if op is .Copy { dst, .. } && arm64_named_register(pr, dst.idx) is .Some(r) { let _ = ints.insert(r.code().to_u8()) }
     }
-    if frame_bytes > 0 {
-        emit_arm64_sp_adj(mut b, frame_bytes, true)
+    let calls = !b.is_leaf
+    if ints.contains(29) || ints.contains(30) { b.is_leaf = false }
+    arm64_save(mut b, arm64_callee_saved(ints, []))
+    b.saved_fps = arm64_caller_vectors(fps)
+    b.frame_bytes = mallow.ir.align_up_u32(b.frame_bytes, 16)
+    arm64_prologue(mut b, calls)
+    let addresses: Map<u32, str> = Map.new()
+    let numbers: Map<u32, i64> = Map.new()
+    for bi in 0..pr.blocks.len() {
+        if bi > 0 { b.code.label(".L_${pr.name}_bb${bi}") }
+        // False after an instruction that never falls through.
+        let open = true
+        let start = pr.blocks[bi].op_start.to_u64()
+        for oi in start..(start + pr.blocks[bi].op_len.to_u64()) {
+            match pr.ops[oi] {
+                .InlineAsm { mnemonic, operands, .. } => {
+                    if mnemonic == "ret" && operands.is_empty() { emit_arm64_epilogue_ret(mut b) } else { emit_arm64_op(mut b, pr.ops[oi]) }
+                    open = !(mnemonic == "ret" || mnemonic == "b" || mnemonic == "brk")
+                }
+                .GlobalAddr { dst, name, .. } => { addresses.insert(dst.idx, name.clone()) }
+                .Const { dst, value, float_text, .. } if float_text.is_empty() => { numbers.insert(dst.idx, value) }
+                .Copy { dst, src } => {
+                    let .Some(d) = arm64_named_register(pr, dst.idx) else { arm64_compiled_statement(mut b); continue }
+                    if addresses.get_view(src.idx) is .Some(name) { arm64_global_addr(mut b, name, d) }
+                    else if numbers.get_cloned(src.idx) is .Some(k) { emit_arm64_mov_imm(mut b, d, k) }
+                    else if arm64_named_register(pr, src.idx) is .Some(n) { b.code.push(.Mov { w: .W64, d, n }) }
+                    else { arm64_compiled_statement(mut b) }
+                }
+                .Return { value: .None } => if open { emit_arm64_epilogue_ret(mut b) }
+                _ => arm64_compiled_statement(mut b)
+            }
+        }
+        for ei in b.exits[bi].clone() {
+            if pr.edges[ei].kind is .Uncond | .Fallthrough { arm64_take_edge(mut b, bi, ei) } else { arm64_compiled_statement(mut b) }
+        }
+    }
+    b.code
+}
+
+// The register that an assignment such as `x0 = &table` names.
+priv fn arm64_named_register(pr: mallow.ir.IrProc, vid: u32) -> Option<mallow.isa.Arm64Reg> {
+    if mallow.isa.parse_arm64_gpr(pr.vals[vid.to_u64()].name) is .Some(r) && r.bits == 64 && !(r.family is .Sp | .Xzr) { .Some(r.family) } else { .None }
+}
+
+priv fn arm64_compiled_statement(mut b: Arm64Builder) {
+    b.code.verbatim(".error \"a compiled statement next to raw assembly; write it as assembly\"")
+}
+
+priv fn arm64_without(pool: Vec<u8>, named: Set<u8>, abi: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in pool { if !named.contains(r) && !(abi && r < 8) { out.push(r) } }
+    out
+}
+
+// Frame words for the spill slots that a value really occupies.
+priv struct Arm64SpillFrame { next: u32, slots: Map<(bool, u32), u32> }
+
+priv fn arm64_assigned(mut frame: Arm64SpillFrame, h: Arm64Home, bank: RegAllocation, fp: bool, known: Option<i64>) -> Arm64Home {
+    let .Virtual(n) = h else { return h }
+    match bank.homes[n.to_u64()] {
+        .Reg(r) => if fp { .FpReg(mallow.isa.arm64_vreg(r) ?? .V0) } else { .Reg(mallow.isa.arm64_reg(r) ?? .X0) }
+        .Absent => if known is .Some(k) { .Imm(k) } else { .Unread }
+        .Slot(s) => {
+            if known is .Some(k) { return .Imm(k) }
+            if frame.slots.get_cloned((fp, s)) is .Some(off) { return .FrameSlot(off) }
+            let off = frame.next
+            frame.next += 8
+            frame.slots.insert((fp, s), off)
+            .FrameSlot(off)
+        }
+    }
+}
+
+// View indexing already uses the translated physical index. The parent
+// capability keeps its home.
+priv fn arm64_share_views(mut b: Arm64Builder) {
+    for vi in 0..b.homes.len() {
+        if b.pr.views.get_cloned(vi.to_u32()) is .Some(v) { b.homes[vi] = b.homes[v.parent.idx.to_u64()] }
+    }
+}
+
+// Save registers, open the frame and clear its arrays.
+priv fn arm64_prologue(mut b: Arm64Builder, record: bool) {
+    for r in b.saved_fps { b.code.verbatim("str d$r, [sp, #-16]!") }
+    for pair in b.saved_pairs { b.code.push(.Stp { a: pair.0, b: pair.1 }) }
+    if record { b.code.push(.Mov { w: .W64, d: .X29, n: .Sp }) }
+    if b.frame_bytes > 0 {
+        emit_arm64_sp_adj(mut b, b.frame_bytes, true)
         // Array allocations are rounded up to whole, aligned qwords.
-        for si in 0..pr.slots.len() {
-            let sl = pr.slots[si]
+        for si in 0..b.pr.slots.len() {
+            let sl = b.pr.slots[si]
             if sl.ty is .Array { .. } {
                 let off = 0u32
                 while off < sl.size {
@@ -717,84 +825,101 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
             }
         }
     }
+}
 
-    // Normalize narrow register params (sign/zero-extend to 64-bit) & relocate params for non-leaf procs
-    for p in params {
-        if arm64_is_fp_ty(p.ty) {
-            if !is_leaf {
-                let dh = b.homes[p.val.idx.to_u64()]
-                let w = arm64_fp_width(pr, p.val.idx)
-                match p.loc {
-                    .Reg(ridx) => arm64_store_fp_home(mut b, w, mallow.isa.arm64_vreg(ridx) ?? .V0, dh.primary)
-                    .StackArg(off) => {
-                        emit_arm64_sp_fp_load(mut b, w, .V16, b.caller_stack_base + off)
-                        arm64_store_fp_home(mut b, w, .V16, dh.primary)
-                    }
-                }
-            }
-            continue
-        }
-        if is_leaf {
-            if p.loc is .Reg(ridx) {
-                if mallow.isa.aapcs64_arg_reg(ridx) is .Some(r0) {
-                    arm64_emit_narrow_ext(mut b, r0, p.ty)
-                }
+priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: Set<u64>) {
+    arm64_prologue(mut b, !b.is_leaf)
+    for bi in 0..b.pr.blocks.len() {
+        if b.recording { arm64_record_block(mut b, bi) }
+        if bi == 0 {
+            arm64_enter(mut b, params)
+            if b.pr.is_export && !(b.pr.kind is .Unsafe) {
+                for i in 0..b.pr.requires_preds.len() { arm64_guard(mut b, i) }
             }
         } else {
-            let dh = b.homes[p.val.idx.to_u64()]
-            if p.loc is .Reg(ridx) {
-                if mallow.isa.aapcs64_arg_reg(ridx) is .Some(r0) {
-                    arm64_emit_narrow_ext(mut b, r0, p.ty)
-                    arm64_store_home(mut b, r0, dh.primary)
-                }
-            } else if p.loc is .StackArg(off) {
-                arm64_load_home(mut b, .CallerStack(off, mallow.ir.scalar_prim(p.ty)), .X9)
-                arm64_store_home(mut b, .X9, dh.primary)
-            }
-            if p.aux_loc is .Some(aloc) {
-                if dh.aux is .Some(d1) {
-                    if aloc is .Reg(ridx) {
-                        if mallow.isa.aapcs64_arg_reg(ridx) is .Some(r1) {
-                            arm64_store_home(mut b, r1, d1)
-                        }
-                    } else if aloc is .StackArg(off) {
-                        arm64_load_home(mut b, .CallerStack(off, .None), .X10)
-                        arm64_store_home(mut b, .X10, d1)
-                    }
-                }
-            }
-        }
-    }
-
-    if pr.is_export && !(pr.kind is .Unsafe) {
-        for i in 0..pr.requires_preds.len() {
-            let pred = pr.requires_preds[i]
-            let (ls, rs) = guard_signs(pr, pred)
-            arm64_guard_atom(mut b, pred.lhs, .X9)
-            arm64_guard_atom(mut b, pred.rhs, .X10)
-            let ok = ".L_${pr.name}_req_${i}_ok"
-            let fail_label = ".L_${pr.name}_req_${i}_fail"
-            if ls != rs {
-                let reg: mallow.isa.Arm64Reg = if ls { .X9 } else { .X10 }
-                b.code.jump(.Tbnz63 { n: reg, delta: 0 }, fail_label)
-            }
-            b.code.push(.Cmp { w: .W64, n: .X9, m: .X10 })
-            b.code.jump(.BCond { c: arm64_cond_code(pred.op, ls && rs, true), delta: 0 }, ok)
-            b.code.label(fail_label)
-            b.code.push(.Brk { k: 1 })
-            b.code.label(ok)
-        }
-    }
-
-    // 5. Lower every basic block & outgoing CFG edges
-    for bi in 0..pr.blocks.len() {
-        if bi > 0 {
-            b.code.label(".L_${pr.name}_bb${bi}")
+            b.code.label(".L_${b.pr.name}_bb${bi}")
         }
         emit_arm64_block(mut b, bi, elided)
     }
+}
 
-    b.code
+priv fn arm64_record_block(mut b: Arm64Builder, bi: u64) {
+    let ints: Vec<u32> = []
+    let fps: Vec<u32> = []
+    for p in b.pr.blocks[bi].params {
+        let h = b.homes[p.idx.to_u64()]
+        if h.primary is .Virtual(n) { if arm64_is_fp_val(b.pr, p.idx) { fps.push(n) } else { ints.push(n) } }
+        if h.aux is .Some(.Virtual(n)) { ints.push(n) }
+    }
+    b.ints.block(ints)
+    b.fps.block(fps)
+}
+
+/// Begin the next group of simultaneous reads and writes while recording.
+priv fn arm64_step(mut b: Arm64Builder, call: bool = false) {
+    if b.recording {
+        b.ints.op(call)
+        b.fps.op(call)
+    }
+}
+
+// Move the parameters from their ABI locations to their homes. A narrow
+// integer is extended on the way. A dead one stays behind.
+priv fn arm64_enter(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>) {
+    let moves: Vec<Arm64Move> = []
+    arm64_step(mut b)
+    for p in params {
+        let home = b.homes[p.val.idx.to_u64()]
+        let src = arm64_param_home(p.loc, p.ty)
+        let kind: Arm64MoveKind = if arm64_is_fp_ty(p.ty) { .Fp(arm64_fp_width(b.pr, p.val.idx)) }
+            else if src is .CallerStack(_, _) { .Word } else { arm64_move_kind(p.ty) }
+        moves.push(Arm64Move { dst: home.primary, src, kind })
+        if b.recording && src is .Reg(r) { b.ints.write(r.code()) }
+        if b.recording && src is .FpReg(r) { b.fps.write(r.code()) }
+        if home.aux is .Some(aux) && p.aux_loc is .Some(loc) {
+            let len = arm64_param_home(loc, .Prim(.U64))
+            moves.push(Arm64Move { dst: aux, src: len, kind: .Word })
+            if b.recording && len is .Reg(r) { b.ints.write(r.code()) }
+        }
+    }
+    arm64_moves(mut b, moves)
+}
+
+// Trap when a caller violates requirement `i` of an exported procedure.
+priv fn arm64_guard(mut b: Arm64Builder, i: u64) {
+    let pred = b.pr.requires_preds[i]
+    let (ls, rs) = guard_signs(b.pr, pred)
+    let (.Some(lh), .Some(rh)) = (arm64_guard_atom(b, pred.lhs), arm64_guard_atom(b, pred.rhs)) else {
+        // No home holds this operand. Lean refuses the procedure.
+        b.code.push(.Brk { k: mallow.isa.ARM64_PROOF_TRAP })
+        return
+    }
+    let ok = ".L_${b.pr.name}_req_${i}_ok"
+    let fail_label = ".L_${b.pr.name}_req_${i}_fail"
+    arm64_step(mut b)
+    if ls != rs {
+        let l = arm64_home_to_reg(mut b, lh, .X9)
+        let r = arm64_home_to_reg(mut b, rh, .X10)
+        b.code.jump(.Tbnz63 { n: if ls { l } else { r }, delta: 0 }, fail_label)
+        b.code.push(.Cmp { w: .W64, n: l, m: r })
+        b.code.jump(.BCond { c: arm64_cond_code(pred.op, false, true), delta: 0 }, ok)
+    } else {
+        let op = arm64_compare_homes(mut b, lh, rh, pred.op)
+        b.code.jump(.BCond { c: arm64_cond_code(op, ls, true), delta: 0 }, ok)
+    }
+    b.code.label(fail_label)
+    b.code.push(.Brk { k: 1 })
+    b.code.label(ok)
+}
+
+priv fn arm64_guard_atom(b: Arm64Builder, atom: mallow.ir.PredAtom) -> Option<Arm64Home> {
+    if atom is .Const(k) { return .Some(.Imm(k)) }
+    for p in b.pr.abi_params {
+        let h = b.homes[p.val.idx.to_u64()]
+        if atom is .Param(name) && name == p.name { return .Some(h.primary) }
+        if atom is .ParamLen(name) && name == p.name { return h.aux }
+    }
+    .None
 }
 
 priv fn emit_arm64_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>) -> str {
@@ -810,50 +935,11 @@ priv fn emit_arm64_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided
     out
 }
 
-priv fn arm64_guard_atom(mut b: Arm64Builder, atom: mallow.ir.PredAtom, dst: mallow.isa.Arm64Reg) {
-    if atom is .Const(k) { emit_arm64_mov_imm(mut b, dst, k); return }
-    for p in b.pr.abi_params {
-        let h = b.homes[p.val.idx.to_u64()]
-        if atom is .Param(name) && name == p.name {
-            arm64_load_home(mut b, h.primary, dst)
-            return
-        }
-        if atom is .ParamLen(name) && name == p.name && h.aux is .Some(aux) {
-            arm64_load_home(mut b, aux, dst)
-            return
-        }
-    }
-    // No home holds this operand. Lean refuses the procedure.
-    b.code.push(.Brk { k: mallow.isa.ARM64_PROOF_TRAP })
-}
-
-priv fn alloc_arm64_persistent(
-    pool: Vec<mallow.isa.Arm64Reg>,
-    mut next_callee: u64,
-    mut used_callee: Vec<mallow.isa.Arm64Reg>,
-    mut cur_frame: u32
-) -> Arm64Home {
-    if next_callee < pool.len() {
-        let r = pool[next_callee]
-        next_callee += 1
-        used_callee.push(r)
-        .Reg(r)
-    } else {
-        let off = cur_frame
-        cur_frame += 8
-        .FrameSlot(off)
-    }
-}
-
-priv fn arm64_param_home(loc: mallow.ir.ParamLoc, prim: Option<mallow.syntax.PrimType>) -> Arm64Home {
+priv fn arm64_param_home(loc: mallow.ir.ParamLoc, ty: mallow.ir.IrType) -> Arm64Home {
     match loc {
-        .Reg(ridx) => .Reg(mallow.isa.aapcs64_arg_reg(ridx) ?? .X0)
-        .StackArg(off) => .CallerStack(off, prim)
+        .Reg(r) => if arm64_is_fp_ty(ty) { .FpReg(mallow.isa.arm64_vreg(r) ?? .V0) } else { .Reg(mallow.isa.aapcs64_arg_reg(r) ?? .X0) }
+        .StackArg(off) => .CallerStack(off, if arm64_is_fp_ty(ty) { .None } else { mallow.ir.scalar_prim(ty) })
     }
-}
-
-priv fn arm64_emit_narrow_ext(mut b: Arm64Builder, r: mallow.isa.Arm64Reg, ty: mallow.ir.IrType) {
-    arm64_extend(mut b, r, r, ty)
 }
 
 priv fn arm64_extend(
@@ -876,6 +962,16 @@ priv fn arm64_extend(
     }
 }
 
+// Whether every register value of `from` is also the register value of `to`.
+priv fn arm64_widens(from: mallow.ir.IrType, to: mallow.ir.IrType) -> bool {
+    let bits = mallow.ir.storage_bytes(to) * 8
+    if from is .Prim(.Bool) || bits == 64 { return !(to is .Prim(.Bool)) || from is .Prim(.Bool) }
+    let have = mallow.ir.storage_bytes(from) * 8
+    if to is .Prim(.Bool) { return false }
+    if mallow.ir.is_signed_scalar(from) { return mallow.ir.is_signed_scalar(to) && have <= bits }
+    have < bits || (have == bits && !mallow.ir.is_signed_scalar(to))
+}
+
 priv fn emit_arm64_sp_adj(mut b: Arm64Builder, bytes: u32, sub: bool) {
     if bytes <= 4080 {
         if bytes > 0 { b.code.push(.AddImm { sub, w: .W64, d: .Sp, n: .Sp, k: bytes }) }
@@ -885,7 +981,14 @@ priv fn emit_arm64_sp_adj(mut b: Arm64Builder, bytes: u32, sub: bool) {
     }
 }
 
+// One MOVZ, and one MOVK for each further nonzero halfword. A negative number
+// close to zero is the complement of a small one.
 priv fn emit_arm64_mov_imm(mut b: Arm64Builder, d: mallow.isa.Arm64Reg, imm: i64, w: mallow.isa.Arm64Width = .W64) {
+    if imm < 0 && imm >= -65536 && w is .W64 {
+        b.code.push(.Movz { w, d, k: (~imm).to_u16(), hw: 0 })
+        b.code.push(.Mvn { w, d, n: d })
+        return
+    }
     let first = true
     for hw in 0..4u32 {
         let k = ((imm.to_u64() >> (hw * 16).to_u64()) & 0xFFFF).to_u16()
@@ -894,11 +997,6 @@ priv fn emit_arm64_mov_imm(mut b: Arm64Builder, d: mallow.isa.Arm64Reg, imm: i64
         first = false
     }
     if first { b.code.push(.Movz { w, d, k: 0, hw: 0 }) }
-}
-
-priv fn emit_arm64_f32_const(mut b: Arm64Builder, d: mallow.isa.Arm64VReg, bits: u32) {
-    if bits != 0 { emit_arm64_mov_imm(mut b, .X9, bits.to_i64(), .W32) }
-    b.code.push(.Fp { w: .W32, d, expr: .Bits { n: if bits == 0 { .Xzr } else { .X9 } } })
 }
 
 priv fn arm64_sp_offset(mut b: Arm64Builder, off: u32, bytes: u32) -> mallow.isa.Arm64Offset {
@@ -926,88 +1024,202 @@ priv fn emit_arm64_caller_load(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, off:
     b.code.push(.Mem { op: arm64_load_access(bytes, signed), t, n: .Sp, off: at })
 }
 
-priv fn emit_arm64_sp_fp_load(mut b: Arm64Builder, w: mallow.isa.Arm64Width, t: mallow.isa.Arm64VReg, off: u32) {
+priv fn emit_arm64_sp_fp(mut b: Arm64Builder, w: mallow.isa.Arm64Width, store: bool, t: mallow.isa.Arm64VReg, off: u32) {
     let at = arm64_sp_offset(mut b, off, w.bits() / 8)
-    b.code.push(.MemF { w, store: false, t, n: .Sp, off: at })
+    b.code.push(.MemF { w, store, t, n: .Sp, off: at })
 }
 
-priv fn emit_arm64_sp_fp_store(mut b: Arm64Builder, w: mallow.isa.Arm64Width, t: mallow.isa.Arm64VReg, off: u32) {
-    let at = arm64_sp_offset(mut b, off, w.bits() / 8)
-    b.code.push(.MemF { w, store: true, t, n: .Sp, off: at })
+priv fn arm64_no_home(mut b: Arm64Builder) {
+    b.code.verbatim(".error \"arm64 value without a readable home\"")
 }
 
+/// The register that holds a home, or `scratch` after a load.
 priv fn arm64_home_to_reg(mut b: Arm64Builder, h: Arm64Home, scratch: mallow.isa.Arm64Reg) -> mallow.isa.Arm64Reg {
-    match h {
-        .Reg(r) => r
-        .FpReg(s) => {
-            b.code.push(.FromF { w: .W32, d: scratch, n: s })
-            scratch
-        }
-        .FrameSlot(off) => {
-            emit_arm64_sp_mem_load(mut b, scratch, off)
-            scratch
-        }
-        .CallerStack(_, _) => {
-            arm64_load_home(mut b, h, scratch)
-            scratch
-        }
-    }
+    if h is .Imm(0) { return .Xzr }
+    arm64_base_reg(mut b, h, scratch)
+}
+
+// Immediate forms and addresses read SP where other forms read XZR.
+priv fn arm64_base_reg(mut b: Arm64Builder, h: Arm64Home, scratch: mallow.isa.Arm64Reg) -> mallow.isa.Arm64Reg {
+    if h is .Reg(r) { return r }
+    arm64_load_home(mut b, h, scratch)
+    scratch
 }
 
 priv fn arm64_fp_home_to_reg(mut b: Arm64Builder, w: mallow.isa.Arm64Width, h: Arm64Home, scratch: mallow.isa.Arm64VReg) -> mallow.isa.Arm64VReg {
-    match h {
-        .FpReg(s) => s
-        .Reg(r) => {
-            b.code.push(.Fp { w: .W32, d: scratch, expr: .Bits { n: r } })
-            scratch
-        }
-        .FrameSlot(off) => {
-            emit_arm64_sp_fp_load(mut b, w, scratch, off)
-            scratch
-        }
-        .CallerStack(off, _) => {
-            emit_arm64_sp_fp_load(mut b, w, scratch, b.caller_stack_base + off)
-            scratch
-        }
-    }
+    if h is .FpReg(s) { return s }
+    arm64_load_fp_home(mut b, w, h, scratch)
+    scratch
 }
 
 priv fn arm64_load_home(mut b: Arm64Builder, h: Arm64Home, dst: mallow.isa.Arm64Reg) {
     match h {
         .Reg(r) => if r != dst { b.code.push(.Mov { w: .W64, d: dst, n: r }) }
-        .FpReg(s) => b.code.push(.FromF { w: .W32, d: dst, n: s })
         .FrameSlot(off) => emit_arm64_sp_mem_load(mut b, dst, off)
         .CallerStack(off, prim) => {
             emit_arm64_caller_load(mut b, dst, off, prim)
-            if prim is .Some(.Bool) { arm64_emit_narrow_ext(mut b, dst, .Prim(.Bool)) }
+            if prim is .Some(.Bool) { arm64_extend(mut b, dst, dst, .Prim(.Bool)) }
         }
+        .Imm(k) => emit_arm64_mov_imm(mut b, dst, k)
+        .Virtual(n) => b.ints.read(n)
+        .FpReg(_) | .Unread => arm64_no_home(mut b)
     }
 }
 
 priv fn arm64_store_home(mut b: Arm64Builder, src: mallow.isa.Arm64Reg, h: Arm64Home) {
     match h {
         .Reg(r) => if r != src { b.code.push(.Mov { w: .W64, d: r, n: src }) }
-        .FpReg(s) => b.code.push(.Fp { w: .W32, d: s, expr: .Bits { n: src } })
         .FrameSlot(off) => emit_arm64_sp_mem_store(mut b, src, off)
-        .CallerStack(_, _) => {}
+        .Virtual(n) => b.ints.write(n)
+        .Unread => {}
+        .FpReg(_) | .CallerStack(_, _) | .Imm(_) => arm64_no_home(mut b)
     }
 }
 
-priv fn arm64_load_fp_home(mut b: Arm64Builder, w: mallow.isa.Arm64Width, h: Arm64Home, dst_s: mallow.isa.Arm64VReg) {
+priv fn arm64_load_fp_home(mut b: Arm64Builder, w: mallow.isa.Arm64Width, h: Arm64Home, dst: mallow.isa.Arm64VReg) {
     match h {
-        .FpReg(s) => if s != dst_s { b.code.push(.Fp { w, d: dst_s, expr: .Unary { op: .Mov, n: s } }) }
-        .Reg(r) => b.code.push(.Fp { w: .W32, d: dst_s, expr: .Bits { n: r } })
-        .FrameSlot(off) => emit_arm64_sp_fp_load(mut b, w, dst_s, off)
-        .CallerStack(off, _) => emit_arm64_sp_fp_load(mut b, w, dst_s, b.caller_stack_base + off)
+        .FpReg(s) => if s != dst { b.code.push(.Fp { w, d: dst, expr: .Unary { op: .Mov, n: s } }) }
+        .FrameSlot(off) => emit_arm64_sp_fp(mut b, w, false, dst, off)
+        .CallerStack(off, _) => emit_arm64_sp_fp(mut b, w, false, dst, b.caller_stack_base + off)
+        .Virtual(n) => b.fps.read(n)
+        .Reg(_) | .Imm(_) | .Unread => arm64_no_home(mut b)
     }
 }
 
-priv fn arm64_store_fp_home(mut b: Arm64Builder, w: mallow.isa.Arm64Width, src_s: mallow.isa.Arm64VReg, h: Arm64Home) {
+priv fn arm64_store_fp_home(mut b: Arm64Builder, w: mallow.isa.Arm64Width, src: mallow.isa.Arm64VReg, h: Arm64Home) {
     match h {
-        .FpReg(s) => if s != src_s { b.code.push(.Fp { w, d: s, expr: .Unary { op: .Mov, n: src_s } }) }
-        .Reg(r) => b.code.push(.FromF { w: .W32, d: r, n: src_s })
-        .FrameSlot(off) => emit_arm64_sp_fp_store(mut b, w, src_s, off)
-        .CallerStack(_, _) => {}
+        .FpReg(s) => if s != src { b.code.push(.Fp { w, d: s, expr: .Unary { op: .Mov, n: src } }) }
+        .FrameSlot(off) => emit_arm64_sp_fp(mut b, w, true, src, off)
+        .Virtual(n) => b.fps.write(n)
+        .Unread => {}
+        .Reg(_) | .CallerStack(_, _) | .Imm(_) => arm64_no_home(mut b)
+    }
+}
+
+// Where an instruction computes the value of a home before `store_home`.
+priv fn arm64_target(h: Arm64Home) -> mallow.isa.Arm64Reg {
+    if h is .Reg(r) { r } else { .X9 }
+}
+
+priv fn arm64_fp_target(h: Arm64Home) -> mallow.isa.Arm64VReg {
+    if h is .FpReg(r) { r } else { .V16 }
+}
+
+priv fn arm64_primary(b: Arm64Builder, vid: u32) -> Arm64Home { b.homes[vid.to_u64()].primary }
+
+priv fn arm64_read(mut b: Arm64Builder, vid: u32, scratch: mallow.isa.Arm64Reg) -> mallow.isa.Arm64Reg {
+    arm64_home_to_reg(mut b, arm64_primary(b, vid), scratch)
+}
+
+priv fn arm64_read_fp(mut b: Arm64Builder, w: mallow.isa.Arm64Width, vid: u32, scratch: mallow.isa.Arm64VReg) -> mallow.isa.Arm64VReg {
+    arm64_fp_home_to_reg(mut b, w, arm64_primary(b, vid), scratch)
+}
+
+@derive(Copy)
+priv enum Arm64MoveKind {
+    Word
+    // Extend from the ABI form of a narrow integer.
+    Narrow(mallow.syntax.PrimType)
+    Fp(mallow.isa.Arm64Width)
+}
+
+@derive(Copy)
+priv struct Arm64Move { dst: Arm64Home, src: Arm64Home, kind: Arm64MoveKind }
+
+priv fn arm64_move_kind(ty: mallow.ir.IrType) -> Arm64MoveKind {
+    match mallow.ir.scalar_prim(ty) {
+        .Some(.Bool) => .Narrow(.Bool)
+        .Some(.U8) => .Narrow(.U8)
+        .Some(.I8) => .Narrow(.I8)
+        .Some(.U16) => .Narrow(.U16)
+        .Some(.I16) => .Narrow(.I16)
+        .Some(.U32) => .Narrow(.U32)
+        .Some(.I32) => .Narrow(.I32)
+        _ => .Word
+    }
+}
+
+// A move takes a short literal directly and any other value from its home.
+priv fn arm64_source(b: Arm64Builder, vid: u32) -> Arm64Home {
+    if b.known.get_cloned(vid) is .Some(k) && (k >= 0 && k <= 0xffff) { return .Imm(k) }
+    arm64_primary(b, vid)
+}
+
+priv fn arm64_flow_id(h: Arm64Home) -> Option<u32> {
+    match h {
+        .Virtual(n) => .Some(n)
+        .Reg(r) => .Some(r.code())
+        .FpReg(r) => .Some(r.code())
+        .Unread | .FrameSlot(_) | .CallerStack(_, _) | .Imm(_) => .None
+    }
+}
+
+// Several moves at once. Every source is read before any destination that
+// overlaps it is written.
+priv fn arm64_moves(mut b: Arm64Builder, moves: Vec<Arm64Move>) {
+    if b.recording {
+        arm64_step(mut b)
+        for m in moves {
+            if m.dst is .Unread { continue }
+            match (arm64_flow_id(m.dst), arm64_flow_id(m.src)) {
+                (.Some(d), .Some(s)) => match m.kind {
+                    .Fp(_) => b.fps.transfer(d, s)
+                    .Word => b.ints.transfer(d, s)
+                    .Narrow(_) => { b.ints.read(s); b.ints.write(d); b.ints.hint(d, s) }
+                }
+                (.Some(d), .None) => if m.kind is .Fp(_) { b.fps.write(d) } else { b.ints.write(d) }
+                (.None, _) => {}
+            }
+        }
+        return
+    }
+    let left: Vec<Arm64Move> = []
+    for m in moves {
+        if !(m.dst is .Unread) && (m.dst != m.src || m.kind is .Narrow(_)) { left.push(m) }
+    }
+    while !left.is_empty() {
+        let blocked: Vec<Arm64Move> = []
+        for i in 0..left.len() {
+            let m = left[i]
+            let waits = for j in i + 1..left.len() { if left[j].src == m.dst { break true } } else {
+                for o in blocked { if o.src == m.dst { break true } } else { false }
+            }
+            if waits { blocked.push(m) } else { arm64_move(mut b, m) }
+        }
+        if blocked.len() == left.len() {
+            // Only cycles remain. Free one destination.
+            let held = blocked[0].dst
+            for i in 0..blocked.len() {
+                if blocked[i].src != held { continue }
+                if blocked[i].kind is .Fp(w) {
+                    arm64_load_fp_home(mut b, w, held, .V17)
+                    blocked[i].src = .FpReg(.V17)
+                } else {
+                    arm64_load_home(mut b, held, .X10)
+                    blocked[i].src = .Reg(.X10)
+                }
+            }
+        }
+        left = blocked
+    }
+}
+
+priv fn arm64_move(mut b: Arm64Builder, m: Arm64Move) {
+    match m.kind {
+        .Fp(w) => if m.dst is .FpReg(d) { arm64_load_fp_home(mut b, w, m.src, d) } else {
+            let s = arm64_fp_home_to_reg(mut b, w, m.src, .V16)
+            arm64_store_fp_home(mut b, w, s, m.dst)
+        }
+        .Word => if m.dst is .Reg(d) { arm64_load_home(mut b, m.src, d) } else {
+            let s = arm64_home_to_reg(mut b, m.src, .X9)
+            arm64_store_home(mut b, s, m.dst)
+        }
+        .Narrow(p) => {
+            let s = arm64_home_to_reg(mut b, m.src, .X9)
+            let d = arm64_target(m.dst)
+            arm64_extend(mut b, d, s, .Prim(p))
+            arm64_store_home(mut b, d, m.dst)
+        }
     }
 }
 
@@ -1021,6 +1233,7 @@ priv fn emit_arm64_epilogue_ret(mut b: Arm64Builder) {
         let pair = b.saved_pairs[i]
         b.code.push(.Ldp { a: pair.0, b: pair.1 })
     }
+    for k in 0..b.saved_fps.len() { b.code.verbatim("ldr d${b.saved_fps[b.saved_fps.len() - 1 - k]}, [sp], #16") }
     b.code.push(.Ret)
 }
 
@@ -1031,257 +1244,195 @@ priv fn emit_arm64_block(mut b: Arm64Builder, bi: u64, elided: Set<u64>) {
     for oi in start..end {
         if elided.contains(oi) { continue }
         let op = b.pr.ops[oi].clone()
+        arm64_step(mut b)
+        if op.dst_val() is .Some(d) && arm64_is_rename(op, b.known) {
+            if !b.needed[d.to_u64()] { continue }
+            if b.known.get_cloned(d) is .Some(k) {
+                let h = arm64_primary(b, d)
+                if h is .Reg(r) { emit_arm64_mov_imm(mut b, r, k) } else if h is .Virtual(n) { b.ints.write(n) }
+                continue
+            }
+        }
         if op is .ViewCheck { lhs, rhs, alternative: .Some(alt), .. } {
             // Lean must prove the selected disjointness orientation from facts
             // established before borrowing. It rejects a reachable proof trap.
             let (lo, hi) = if b.reversed_views.contains(oi) { alt } else { (lhs, rhs) }
-            let l = arm64_home_to_reg(mut b, b.homes[lo.idx.to_u64()].primary, .X9)
-            let r = arm64_home_to_reg(mut b, b.homes[hi.idx.to_u64()].primary, .X10)
             let ok = ".L_${b.pr.name}_separate_$oi"
-            b.code.push(.Cmp { w: .W64, n: l, m: r })
-            b.code.jump(.BCond { c: .Ls, delta: 0 }, ok)
+            let cmp = arm64_compare_homes(mut b, arm64_primary(b, lo.idx), arm64_primary(b, hi.idx), .Le)
+            b.code.jump(.BCond { c: arm64_cond_code(cmp, false, true), delta: 0 }, ok)
             b.code.push(.Brk { k: mallow.isa.ARM64_PROOF_TRAP })
             b.code.label(ok)
         } else {
             emit_arm64_op(mut b, op)
         }
     }
-
-    let true_ei: Option<u64> = .None
-    let false_ei: Option<u64> = .None
-    let uncond_ei: Option<u64> = .None
-    for ei in 0..b.pr.edges.len() {
-        let e = b.pr.edges[ei]
-        if e.from.idx.to_u64() == bi {
-            match e.kind {
-                .CondTrue(_) => true_ei = .Some(ei)
-                .CondFalse(_) => false_ei = .Some(ei)
-                .Uncond | .Fallthrough => uncond_ei = .Some(ei)
-            }
-        }
-    }
-
-    if true_ei is .Some(tei) {
-        let te = b.pr.edges[tei]
-        let cv = if te.kind is .CondTrue(v) { v.idx } else { 0u32 }
-        let tbb = te.to.idx
-        let targs = te.args.clone()
-        let fbb: Option<u32> = if false_ei is .Some(fei) { .Some(b.pr.edges[fei].to.idx) } else { .None }
-        let fargs: Vec<mallow.ir.ValId> = if false_ei is .Some(fei) { b.pr.edges[fei].args.clone() } else { [] }
-
-        if targs.is_empty() {
-            emit_arm64_cond_branch(mut b, cv, ".L_${b.pr.name}_bb${tbb}", true)
-            if fbb is .Some(fb) {
-                emit_arm64_edge_moves(mut b, fb, fargs)
-                if fb.to_u64() != bi + 1 {
-                    b.code.jump(.B { delta: 0 }, ".L_${b.pr.name}_bb${fb}")
-                }
-            }
-        } else {
-            b.label_seq += 1
-            let skip = ".L_${b.pr.name}_sk${b.label_seq}"
-            emit_arm64_cond_branch(mut b, cv, skip, false)
-            emit_arm64_edge_moves(mut b, tbb, targs)
-            b.code.jump(.B { delta: 0 }, ".L_${b.pr.name}_bb${tbb}")
-            b.code.label(skip)
-            if fbb is .Some(fb) {
-                emit_arm64_edge_moves(mut b, fb, fargs)
-                if fb.to_u64() != bi + 1 {
-                    b.code.jump(.B { delta: 0 }, ".L_${b.pr.name}_bb${fb}")
-                }
-            }
-        }
-    } else if uncond_ei is .Some(uei) {
-        let ue = b.pr.edges[uei]
-        let ubb = ue.to.idx
-        emit_arm64_edge_moves(mut b, ubb, ue.args.clone())
-        if ubb.to_u64() != bi + 1 {
-            b.code.jump(.B { delta: 0 }, ".L_${b.pr.name}_bb${ubb}")
-        }
-    }
+    emit_arm64_exit(mut b, bi)
 }
 
-priv fn arm64_emit_home_move(mut b: Arm64Builder, dst_h: Arm64Home, src_h: Arm64Home, fp: Option<mallow.isa.Arm64Width>) {
-    if dst_h == src_h { return }
-    if fp is .Some(w) {
-        let sr = arm64_fp_home_to_reg(mut b, w, src_h, .V16)
-        arm64_store_fp_home(mut b, w, sr, dst_h)
-    } else {
-        let sr = arm64_home_to_reg(mut b, src_h, .X9)
-        arm64_store_home(mut b, sr, dst_h)
+// The moves of one CFG edge. A block parameter without a reader gets none.
+priv fn arm64_edge_moves(b: Arm64Builder, ei: u64) -> Vec<Arm64Move> {
+    let e = b.pr.edges[ei]
+    let params = b.pr.blocks[e.to.idx.to_u64()].params
+    let out: Vec<Arm64Move> = []
+    if e.args.len() != params.len() { return out }
+    for k in 0..params.len() {
+        let a = e.args[k].idx
+        let p = params[k].idx
+        let dst = b.homes[p.to_u64()]
+        let kind: Arm64MoveKind = if arm64_is_fp_val(b.pr, p) { .Fp(arm64_fp_width(b.pr, p)) } else { .Word }
+        let m = Arm64Move { dst: dst.primary, src: arm64_source(b, a), kind }
+        if !(m.dst is .Unread) && m.dst != m.src { out.push(m) }
+        if dst.aux is .Some(da) && b.homes[a.to_u64()].aux is .Some(sa) && !(da is .Unread) && da != sa {
+            out.push(Arm64Move { dst: da, src: sa, kind: .Word })
+        }
     }
+    out
 }
 
-priv fn emit_arm64_edge_moves(mut b: Arm64Builder, dst_bb: u32, args: Vec<mallow.ir.ValId>) {
-    let params = b.pr.blocks[dst_bb.to_u64()].params
-    if args.is_empty() || args.len() != params.len() {
+priv fn arm64_record_edge(mut b: Arm64Builder, ei: u64) {
+    let ints: Vec<(u32, u32)> = []
+    let fps: Vec<(u32, u32)> = []
+    for m in arm64_edge_moves(b, ei) {
+        if m.dst is .Virtual(d) && m.src is .Virtual(s) { if m.kind is .Fp(_) { fps.push((d, s)) } else { ints.push((d, s)) } }
+    }
+    let e = b.pr.edges[ei]
+    b.ints.edge(e.from.idx.to_u64(), e.to.idx.to_u64(), ints)
+    b.fps.edge(e.from.idx.to_u64(), e.to.idx.to_u64(), fps)
+}
+
+// Leave a block. The successor that follows in the layout is reached by
+// falling through, and an edge without moves is the direct branch target.
+priv fn emit_arm64_exit(mut b: Arm64Builder, bi: u64) {
+    let yes: Option<(u64, u32)> = .None
+    let no: Option<u64> = .None
+    let always: Option<u64> = .None
+    for ei in b.exits[bi].clone() {
+        match b.pr.edges[ei].kind {
+            .CondTrue(v) => yes = .Some((ei, v.idx))
+            .CondFalse(_) => no = .Some(ei)
+            .Uncond | .Fallthrough => always = .Some(ei)
+        }
+    }
+    let .Some((tei, cv)) = yes else {
+        if always is .Some(ei) { arm64_take_edge(mut b, bi, ei) }
         return
     }
-    let dst_homes: Vec<Arm64Home> = []
-    let src_homes: Vec<Arm64Home> = []
-    let is_fps: Vec<Option<mallow.isa.Arm64Width>> = []
-    for k in 0..params.len() {
-        let a = args[k].idx
-        let p = params[k].idx
-        if a == p { continue }
-        let sh = b.homes[a.to_u64()]
-        let dh = b.homes[p.to_u64()]
-        let fp = arm64_is_fp_val(b.pr, p) || arm64_is_fp_val(b.pr, a)
-        if dh.primary != sh.primary {
-            dst_homes.push(dh.primary)
-            src_homes.push(sh.primary)
-            is_fps.push(if fp { .Some(arm64_fp_width(b.pr, p)) } else { .None })
-        }
-        if sh.aux is .Some(sa) {
-            if dh.aux is .Some(da) && da != sa {
-                dst_homes.push(da)
-                src_homes.push(sa)
-                is_fps.push(.None)
-            }
-        }
+    let there = arm64_block_label(b, tei)
+    let .Some(fei) = no else {
+        // Lowering always emits both edges of a condition.
+        b.code.verbatim(".error \"arm64 condition without a false edge\"")
+        return
     }
-    let n = dst_homes.len()
-    let done: Vec<bool> = Vec.filled(n, false)
-    let rem = n
-    while rem > 0 {
-        let progressed = false
-        for i in 0..n {
-            if done[i] { continue }
-            let dh = dst_homes[i]
-            let clobbers = for j in 0..n {
-                if !done[j] && j != i && src_homes[j] == dh {
-                    break true
-                }
-            } else {
-                false
-            }
-            if !clobbers {
-                arm64_emit_home_move(mut b, dh, src_homes[i], is_fps[i])
-                done[i] = true
-                rem -= 1
-                progressed = true
-            }
-        }
-        if !progressed {
-            let head: u64 = 0
-            for i in 0..n {
-                if !done[i] { head = i; break }
-            }
-            let hd = dst_homes[head]
-            if is_fps[head] is .Some(w) {
-                arm64_load_fp_home(mut b, w, hd, .V17)
-            } else {
-                arm64_load_home(mut b, hd, .X10)
-            }
-            let cur_d = hd
-            while true {
-                let next_idx: Option<u64> = .None
-                for j in 0..n {
-                    if !done[j] && dst_homes[j] == cur_d {
-                        next_idx = .Some(j)
-                        break
-                    }
-                }
-                let .Some(idx) = next_idx else { break }
-                let sh = src_homes[idx]
-                let fp = is_fps[idx]
-                done[idx] = true
-                rem -= 1
-                if sh == hd {
-                    if fp is .Some(w) {
-                        arm64_store_fp_home(mut b, w, .V17, cur_d)
-                    } else {
-                        arm64_store_home(mut b, .X10, cur_d)
-                    }
-                    break
-                } else {
-                    arm64_emit_home_move(mut b, cur_d, sh, fp)
-                    cur_d = sh
-                }
-            }
-        }
+    if b.recording {
+        arm64_step(mut b)
+        emit_arm64_cond_branch(mut b, cv, there, true)
+        arm64_record_edge(mut b, tei)
+        arm64_record_edge(mut b, fei)
+        return
     }
+    let t_next = b.pr.edges[tei].to.idx.to_u64() == bi + 1
+    if arm64_edge_moves(b, tei).is_empty() && !(t_next && arm64_edge_moves(b, fei).is_empty()) {
+        emit_arm64_cond_branch(mut b, cv, there, true)
+        arm64_take_edge(mut b, bi, fei)
+    } else if arm64_edge_moves(b, fei).is_empty() {
+        emit_arm64_cond_branch(mut b, cv, arm64_block_label(b, fei), false)
+        arm64_take_edge(mut b, bi, tei)
+    } else {
+        // Both edges move values. End with the one that can fall through.
+        b.label_seq += 1
+        let skip = ".L_${b.pr.name}_sk${b.label_seq}"
+        emit_arm64_cond_branch(mut b, cv, skip, t_next)
+        arm64_take_edge(mut b, bi, if t_next { fei } else { tei })
+        b.code.label(skip)
+        arm64_take_edge(mut b, bi, if t_next { tei } else { fei })
+    }
+}
+
+priv fn arm64_block_label(b: Arm64Builder, ei: u64) -> str { ".L_${b.pr.name}_bb${b.pr.edges[ei].to.idx}" }
+
+priv fn arm64_take_edge(mut b: Arm64Builder, bi: u64, ei: u64) {
+    if b.recording { arm64_record_edge(mut b, ei); return }
+    arm64_moves(mut b, arm64_edge_moves(b, ei))
+    if b.pr.edges[ei].to.idx.to_u64() != bi + 1 { b.code.jump(.B { delta: 0 }, arm64_block_label(b, ei)) }
 }
 
 priv fn emit_arm64_cond_branch(mut b: Arm64Builder, cv: u32, target_lbl: str, want_true: bool) {
-    if b.val_cmp.get_cloned(cv) is .Some(cmp) {
-        let lhs = cmp.0
-        let rhs = cmp.1
-        let bop = cmp.2
-        if bop is .And {
-            if want_true {
-                b.label_seq += 1
-                let skip = ".L_${b.pr.name}_and${b.label_seq}"
-                emit_arm64_cond_branch(mut b, lhs, skip, false)
-                emit_arm64_cond_branch(mut b, rhs, target_lbl, true)
-                b.code.label(skip)
-            } else {
-                emit_arm64_cond_branch(mut b, lhs, target_lbl, false)
-                emit_arm64_cond_branch(mut b, rhs, target_lbl, false)
-            }
-            return
-        }
-        if bop is .Or {
-            if want_true {
-                emit_arm64_cond_branch(mut b, lhs, target_lbl, true)
-                emit_arm64_cond_branch(mut b, rhs, target_lbl, true)
+    match b.conds.get_cloned(cv) {
+        .Some(.UnOp { operand, .. }) => emit_arm64_cond_branch(mut b, operand.idx, target_lbl, !want_true)
+        .Some(.BinOp { op: .And | .Or, lhs, rhs, .. }) => {
+            // `&&` leaves on the first false operand and `||` on the first true one.
+            let early = b.conds.get_cloned(cv) is .Some(.BinOp { op: .Or, .. })
+            if want_true == early {
+                emit_arm64_cond_branch(mut b, lhs.idx, target_lbl, early)
+                emit_arm64_cond_branch(mut b, rhs.idx, target_lbl, early)
             } else {
                 b.label_seq += 1
-                let skip = ".L_${b.pr.name}_or${b.label_seq}"
-                emit_arm64_cond_branch(mut b, lhs, skip, true)
-                emit_arm64_cond_branch(mut b, rhs, target_lbl, false)
+                let skip = ".L_${b.pr.name}_sc${b.label_seq}"
+                emit_arm64_cond_branch(mut b, lhs.idx, skip, early)
+                emit_arm64_cond_branch(mut b, rhs.idx, target_lbl, want_true)
                 b.code.label(skip)
             }
-            return
         }
-        if arm64_is_fp_val(b.pr, lhs) || arm64_is_fp_val(b.pr, rhs) {
-            let w = arm64_fp_width(b.pr, lhs)
-            let ls = arm64_fp_home_to_reg(mut b, w, b.homes[lhs.to_u64()].primary, .V16)
-            let rs = arm64_fp_home_to_reg(mut b, w, b.homes[rhs.to_u64()].primary, .V17)
-            b.code.push(.Fcmp { w, n: ls, m: .Some(rs) })
-            let cond_s = arm64_fp_cond_code(bop, want_true)
-            b.code.jump(.BCond { c: cond_s, delta: 0 }, target_lbl)
-            return
+        .Some(.BinOp { op: bop, lhs, rhs, .. }) => {
+            if (bop is .Eq | .Ne) && !arm64_is_fp_val(b.pr, lhs.idx)
+                && (b.known.get_cloned(rhs.idx) == .Some(0) || b.known.get_cloned(lhs.idx) == .Some(0)) {
+                let v = if b.known.get_cloned(rhs.idx) == .Some(0) { lhs.idx } else { rhs.idx }
+                let n = arm64_read(mut b, v, .X9)
+                b.code.jump(if (bop is .Eq) == want_true { .Cbz { w: .W64, n, delta: 0 } } else { .Cbnz { w: .W64, n, delta: 0 } }, target_lbl)
+                return
+            }
+            let c = arm64_compare(mut b, lhs.idx, rhs.idx, bop, want_true)
+            b.code.jump(.BCond { c, delta: 0 }, target_lbl)
         }
-        let lr = arm64_home_to_reg(mut b, b.homes[lhs.to_u64()].primary, .X9)
-        let is_zero_rhs = b.val_const.get_cloned(rhs) == .Some(0)
-        if is_zero_rhs && ((bop is .Eq && want_true) || (bop is .Ne && !want_true)) {
-            b.code.jump(.Cbz { w: .W64, n: lr, delta: 0 }, target_lbl)
-            return
+        _ => {
+            let n = arm64_read(mut b, cv, .X9)
+            b.code.jump(if want_true { .Cbnz { w: .W64, n, delta: 0 } } else { .Cbz { w: .W64, n, delta: 0 } }, target_lbl)
         }
-        if is_zero_rhs && ((bop is .Ne && want_true) || (bop is .Eq && !want_true)) {
-            b.code.jump(.Cbnz { w: .W64, n: lr, delta: 0 }, target_lbl)
-            return
-        }
-        if b.val_const.get_cloned(rhs) is .Some(imm) && imm >= 0 && imm <= 4095 {
-            b.code.push(.CmpImm { w: .W64, n: lr, k: imm.to_u32() })
-        } else {
-            let rr = arm64_home_to_reg(mut b, b.homes[rhs.to_u64()].primary, .X10)
-            b.code.push(.Cmp { w: .W64, n: lr, m: rr })
-        }
-        let is_signed = arm64_is_signed(b.pr, lhs) || arm64_is_signed(b.pr, rhs)
-        let cond_s = arm64_cond_code(bop, is_signed, want_true)
-        b.code.jump(.BCond { c: cond_s, delta: 0 }, target_lbl)
-    } else {
-        let cr = arm64_home_to_reg(mut b, b.homes[cv.to_u64()].primary, .X9)
-        b.code.jump(if want_true { .Cbnz { w: .W64, n: cr, delta: 0 } } else { .Cbz { w: .W64, n: cr, delta: 0 } }, target_lbl)
     }
 }
 
+// Loading a spilled bool normalizes it with a comparison. A select reads it
+// after its own comparison, so it defers that step.
 priv fn arm64_select_home(h: Arm64Home) -> Arm64Home {
     if h is .CallerStack(off, .Some(.Bool)) { .CallerStack(off, .Some(.U8)) } else { h }
 }
 
-priv fn arm64_compare(mut b: Arm64Builder, lhs: u32, rhs: u32, bop: mallow.syntax.BinOp) -> mallow.isa.Arm64Cond {
-    let lr = arm64_home_to_reg(mut b, b.homes[lhs.to_u64()].primary, .X9)
-    if b.val_const.get_cloned(rhs) is .Some(imm) && imm >= 0 && imm <= 4095 {
-        b.code.push(.CmpImm { w: .W64, n: lr, k: imm.to_u32() })
-    } else {
-        let rr = arm64_home_to_reg(mut b, b.homes[rhs.to_u64()].primary, .X10)
-        b.code.push(.Cmp { w: .W64, n: lr, m: rr })
+/// Set the flags from two values. The result is the condition under which the
+/// comparison has the wanted outcome.
+priv fn arm64_compare(mut b: Arm64Builder, lhs: u32, rhs: u32, bop: mallow.syntax.BinOp, want_true: bool) -> mallow.isa.Arm64Cond {
+    if arm64_is_fp_val(b.pr, lhs) || arm64_is_fp_val(b.pr, rhs) {
+        let w = arm64_fp_width(b.pr, lhs)
+        let n = arm64_read_fp(mut b, w, lhs, .V16)
+        let m = arm64_read_fp(mut b, w, rhs, .V17)
+        b.code.push(.Fcmp { w, n, m: .Some(m) })
+        return arm64_fp_cond_code(bop, want_true)
     }
-    let is_signed = arm64_is_signed(b.pr, lhs) || arm64_is_signed(b.pr, rhs)
-    arm64_cond_code(bop, is_signed, true)
+    let l: Arm64Home = if b.known.get_cloned(lhs) is .Some(k) && arm64_fits(k) { .Imm(k) } else { arm64_primary(b, lhs) }
+    let r: Arm64Home = if b.known.get_cloned(rhs) is .Some(k) && arm64_fits(k) { .Imm(k) } else { arm64_primary(b, rhs) }
+    let op = arm64_compare_homes(mut b, l, r, bop)
+    arm64_cond_code(op, arm64_is_signed(b.pr, lhs) || arm64_is_signed(b.pr, rhs), want_true)
+}
+
+// Immediate range of ADD, SUB and CMP.
+priv fn arm64_fits(k: i64) -> bool { k >= 0 && k <= 4095 }
+
+// Compare two words. CMP takes its immediate on the right, so a literal on
+// the left swaps the operands and mirrors the operator.
+priv fn arm64_compare_homes(mut b: Arm64Builder, l: Arm64Home, r: Arm64Home, op: mallow.syntax.BinOp) -> mallow.syntax.BinOp {
+    if r is .Imm(k) && arm64_fits(k) {
+        let n = arm64_base_reg(mut b, l, .X9)
+        b.code.push(.CmpImm { w: .W64, n, k: k.to_u32() })
+        return op
+    }
+    if l is .Imm(k) && arm64_fits(k) {
+        let n = arm64_base_reg(mut b, r, .X10)
+        b.code.push(.CmpImm { w: .W64, n, k: k.to_u32() })
+        return match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op }
+    }
+    let n = arm64_home_to_reg(mut b, l, .X9)
+    let m = arm64_home_to_reg(mut b, r, .X10)
+    b.code.push(.Cmp { w: .W64, n, m })
+    op
 }
 
 priv fn arm64_cond_code(op: mallow.syntax.BinOp, signed: bool, want_true: bool) -> mallow.isa.Arm64Cond {
@@ -1362,741 +1513,587 @@ priv fn arm64_store_access(bytes: u32) -> mallow.isa.Arm64Access {
     }
 }
 
-priv fn arm64_emit_typed_load(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg, bytes: u32, signed: bool, vid: u32) {
-    b.code.push(.Mem { op: arm64_load_access(bytes, signed), t, n, off: .Scaled { units: 0 } })
-    if b.pr.vals[vid.to_u64()].ty is .Prim(.Bool) { arm64_emit_narrow_ext(mut b, t, .Prim(.Bool)) }
+// Where one element or field lives, before its registers are chosen.
+priv enum Arm64Base {
+    Value(u32)
+    Global(str)
+    Frame(u32)
 }
 
-priv fn arm64_emit_typed_store(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg, bytes: u32) {
-    b.code.push(.Mem { op: arm64_store_access(bytes), t, n, off: .Scaled { units: 0 } })
-}
+@derive(Copy)
+priv struct Arm64Address { base: mallow.isa.Arm64Reg, off: mallow.isa.Arm64Offset }
 
-priv fn arm64_compute_ea(
-    mut b: Arm64Builder,
-    base: mallow.isa.Arm64Reg,
-    idx_vid: Option<u32>,
-    stride: u32,
-    disp: u32
-) -> mallow.isa.Arm64Reg {
-    let cur = base
-    if idx_vid is .Some(iv) {
-        let ir = arm64_home_to_reg(mut b, b.homes[iv.to_u64()].primary, .X17)
-        if stride <= 1 {
-            b.code.push(.Alu { op: .Add, w: .W64, d: .X16, n: cur, m: ir })
-        } else if stride == 2 {
-            b.code.push(.AddShift { w: .W64, d: .X16, n: cur, m: ir, shift: 1 })
-        } else if stride == 4 {
-            b.code.push(.AddShift { w: .W64, d: .X16, n: cur, m: ir, shift: 2 })
-        } else if stride == 8 {
-            b.code.push(.AddShift { w: .W64, d: .X16, n: cur, m: ir, shift: 3 })
-        } else {
-            emit_arm64_mov_imm(mut b, .X16, stride.to_i64())
-            b.code.push(.Madd { sub: false, w: .W64, d: .X16, n: ir, m: .X16, a: cur })
+/// Address `base + index * stride + disp` of an access of `bytes` bytes. One
+/// register offset or one scaled displacement goes into the access itself.
+/// Anything else needs an explicit addition into x16.
+priv fn arm64_address(mut b: Arm64Builder, base: Arm64Base, index: Option<u32>, stride: u32, disp: u32, bytes: u32) -> Arm64Address {
+    let step = if stride == 0 { 1u32 } else { stride }
+    let at = disp.to_u64()
+    let moving: Option<u32> = .None
+    if index is .Some(iv) {
+        if b.known.get_cloned(iv) is .Some(k) && k >= 0 && k.to_u64() * step.to_u64() < 0x100_0000 {
+            at += k.to_u64() * step.to_u64()
+        } else { moving = .Some(iv) }
+    }
+    let reg: mallow.isa.Arm64Reg = match base {
+        .Value(v) => arm64_base_reg(mut b, arm64_primary(b, v), .X9)
+        .Global(name) => { arm64_global_addr(mut b, name, .X9); .X9 }
+        .Frame(off) => {
+            if moving is .None { return Arm64Address { base: .Sp, off: arm64_sp_offset(mut b, off + at.to_u32(), bytes) } }
+            // The register offset leaves no room for a displacement.
+            let near = if at == 0 && off <= 4095 { off } else { 0u32 }
+            at += (off - near).to_u64()
+            b.code.push(.AddImm { sub: false, w: .W64, d: .X9, n: .Sp, k: near })
+            .X9
         }
-        cur = .X16
     }
-    if disp == 0 {
-        cur
-    } else if disp <= 4095 {
-        b.code.push(.AddImm { sub: false, w: .W64, d: .X16, n: cur, k: disp })
-        .X16
+    if moving is .Some(iv) {
+        let i = arm64_read(mut b, iv, .X17)
+        if at == 0 && (step == bytes || step == 1) {
+            return Arm64Address { base: reg, off: .Index { reg: i, scaled: bytes > 1 && step == bytes } }
+        }
+        if step == 1 {
+            b.code.push(.Alu { op: .Add, w: .W64, d: .X16, n: reg, m: i })
+        } else if step.popcount() == 1 {
+            b.code.push(.AddShift { w: .W64, d: .X16, n: reg, m: i, shift: step.trailing_zeros() })
+        } else {
+            emit_arm64_mov_imm(mut b, .X16, step.to_i64())
+            b.code.push(.Madd { sub: false, w: .W64, d: .X16, n: i, m: .X16, a: reg })
+        }
+        reg = .X16
+    }
+    if at % bytes.to_u64() == 0 && at / bytes.to_u64() <= 4095 {
+        return Arm64Address { base: reg, off: .Scaled { units: (at / bytes.to_u64()).to_u32() } }
+    }
+    if at <= 4095 {
+        b.code.push(.AddImm { sub: false, w: .W64, d: .X16, n: reg, k: at.to_u32() })
     } else {
-        emit_arm64_mov_imm(mut b, .X17, disp.to_i64())
-        b.code.push(.Alu { op: .Add, w: .W64, d: .X16, n: cur, m: .X17 })
-        .X16
+        emit_arm64_mov_imm(mut b, .X17, at.to_i64())
+        b.code.push(.Alu { op: .Add, w: .W64, d: .X16, n: reg, m: .X17 })
+    }
+    Arm64Address { base: .X16, off: .Scaled { units: 0 } }
+}
+
+priv fn arm64_global_addr(mut b: Arm64Builder, name: str, d: mallow.isa.Arm64Reg) {
+    b.code.push(.Adrp { d, symbol: name.clone() })
+    b.code.push(.AddLo12 { d, n: d, symbol: name.clone() })
+}
+
+// Load value `d` directly into its home.
+priv fn arm64_load(mut b: Arm64Builder, d: u32, base: Arm64Base, index: Option<u32>, stride: u32, disp: u32, bytes: u32, signed: bool) {
+    let h = arm64_primary(b, d)
+    let at = arm64_address(mut b, base, index, stride, disp, bytes)
+    if arm64_is_fp_val(b.pr, d) {
+        let w = arm64_fp_width(b.pr, d)
+        let t = arm64_fp_target(h)
+        b.code.push(.MemF { w, store: false, t, n: at.base, off: at.off })
+        arm64_store_fp_home(mut b, w, t, h)
+        return
+    }
+    let t = arm64_target(h)
+    b.code.push(.Mem { op: arm64_load_access(bytes, signed), t, n: at.base, off: at.off })
+    if b.pr.vals[d.to_u64()].ty is .Prim(.Bool) { arm64_extend(mut b, t, t, .Prim(.Bool)) }
+    arm64_store_home(mut b, t, h)
+}
+
+priv fn arm64_store(mut b: Arm64Builder, v: u32, base: Arm64Base, index: Option<u32>, stride: u32, disp: u32, bytes: u32) {
+    if arm64_is_fp_val(b.pr, v) {
+        let w = arm64_fp_width(b.pr, v)
+        let t = arm64_read_fp(mut b, w, v, .V16)
+        let at = arm64_address(mut b, base, index, stride, disp, bytes)
+        b.code.push(.MemF { w, store: true, t, n: at.base, off: at.off })
+    } else {
+        let t = arm64_read(mut b, v, .X10)
+        let at = arm64_address(mut b, base, index, stride, disp, bytes)
+        b.code.push(.Mem { op: arm64_store_access(bytes), t, n: at.base, off: at.off })
     }
 }
 
-priv fn arm64_global_addr(mut b: Arm64Builder, name: str) {
-    b.code.push(.Adrp { d: .X9, symbol: name.clone() })
-    b.code.push(.AddLo12 { d: .X9, n: .X9, symbol: name.clone() })
+// Finish a unary or binary FP operation in its home.
+priv fn arm64_fp_result(mut b: Arm64Builder, d: u32, expr: mallow.isa.Arm64FPExpr) {
+    let w = arm64_fp_width(b.pr, d)
+    let h = arm64_primary(b, d)
+    let t = arm64_fp_target(h)
+    b.code.push(.Fp { w, d: t, expr })
+    arm64_store_fp_home(mut b, w, t, h)
+}
+
+// One instruction for `lhs op rhs`, with a literal operand as an immediate.
+// `.None` asks for the register form. `.Some(true)` means that the result
+// already has the register form of its type.
+priv fn arm64_immediate_op(mut b: Arm64Builder, op: mallow.syntax.BinOp, w: mallow.isa.Arm64Width, signed: bool,
+    d: mallow.isa.Arm64Reg, lhs: u32, rhs: u32) -> Option<bool> {
+    let left = b.known.get_cloned(lhs)
+    let (v, k) = if b.known.get_cloned(rhs) is .Some(k) { (lhs, k) }
+        else if (op is .Add | .BitAnd | .BitXor) && left is .Some(k) { (rhs, k) } else { return .None }
+    let word = if w is .W32 { k.to_u64() & 0xffff_ffff } else { k.to_u64() }
+    let insn: mallow.isa.Arm64Insn = match op {
+        .Add | .Sub => {
+            let s = if w is .W32 { arm64_normal(.Prim(.I32), word) } else { k }
+            let sub = (op is .Sub) != (s < 0)
+            if s < -4095 || s > 4095 { return .None }
+            .AddImm { sub, w, d, n: arm64_base_reg(mut b, arm64_primary(b, v), .X9), k: (if s < 0 { -s } else { s }).to_u32() }
+        }
+        .Shl | .Shr => {
+            let alu: mallow.isa.Arm64Alu = if op is .Shl { .Lsl } else if signed { .Asr } else { .Lsr }
+            .ShiftImm { op: alu, w, d, n: arm64_read(mut b, v, .X9), k: (word & (w.bits() - 1).to_u64()).to_u32() }
+        }
+        .BitAnd => match word {
+            1 => .BitOne { xor: false, d, n: arm64_read(mut b, v, .X9) }
+            0xff => .Extend { e: .Uxtb, d, n: arm64_read(mut b, v, .X9) }
+            0xffff => .Extend { e: .Uxth, d, n: arm64_read(mut b, v, .X9) }
+            0xffff_ffff => .Mov { w: .W32, d, n: arm64_read(mut b, v, .X9) }
+            _ => return .None
+        }
+        .BitXor => {
+            if word != 1 || w is .W64 { return .None }
+            .BitOne { xor: true, d, n: arm64_read(mut b, v, .X9) }
+        }
+        _ => return .None
+    }
+    b.code.push(insn)
+    .Some(op is .BitAnd && word <= 0xffff)
+}
+
+priv fn arm64_bin_op(mut b: Arm64Builder, dst: u32, bop: mallow.syntax.BinOp, lhs: u32, rhs: u32) {
+    let h = arm64_primary(b, dst)
+    let dty = b.pr.vals[dst.to_u64()].ty
+    if bop is .And | .Or {
+        let l = arm64_read(mut b, lhs, .X9)
+        let r = arm64_read(mut b, rhs, .X10)
+        let d = arm64_target(h)
+        b.code.push(.CmpImm { w: .W64, n: arm64_not_zero_reg(mut b, l, .X9), k: 0 })
+        b.code.push(.Cset { w: .W64, d: .X16, c: .Ne })
+        b.code.push(.CmpImm { w: .W64, n: arm64_not_zero_reg(mut b, r, .X10), k: 0 })
+        b.code.push(.Cset { w: .W64, d: .X17, c: .Ne })
+        b.code.push(.Alu { op: if bop is .And { .And } else { .Orr }, w: .W64, d, n: .X16, m: .X17 })
+        arm64_store_home(mut b, d, h)
+        return
+    }
+    if bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+        let c = arm64_compare(mut b, lhs, rhs, bop, true)
+        let d = arm64_target(h)
+        b.code.push(.Cset { w: .W64, d, c })
+        arm64_store_home(mut b, d, h)
+        return
+    }
+    if arm64_is_fp_ty(dty) {
+        let w = arm64_fp_width(b.pr, dst)
+        let op: mallow.isa.Arm64ScalarFP = match bop {
+            .Add => .Fadd
+            .Sub => .Fsub
+            .Mul => .Fmul
+            .Div => .Fdiv
+            _ => {
+                b.code.verbatim(".error \"unsupported arm64 float operator\"")
+                return
+            }
+        }
+        let n = arm64_read_fp(mut b, w, lhs, .V16)
+        let m = arm64_read_fp(mut b, w, rhs, .V17)
+        arm64_fp_result(mut b, dst, .Binary { op, n, m })
+        return
+    }
+    let is_32 = mallow.ir.register_bits(dty, .Arm64) == 32
+    let w: mallow.isa.Arm64Width = if is_32 { .W32 } else { .W64 }
+    let signed = arm64_is_signed(b.pr, dst)
+    let d = arm64_target(h)
+    let op: mallow.isa.Arm64Alu = match bop {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Div | .Rem => if signed { .Sdiv } else { .Udiv }
+        .BitAnd => .And
+        .BitOr => .Orr
+        .BitXor => .Eor
+        .Shl => .Lsl
+        .Shr => if signed { .Asr } else { .Lsr }
+        _ => {
+            b.code.verbatim(".error \"unsupported arm64 integer operator\"")
+            return
+        }
+    }
+    let done = arm64_immediate_op(mut b, bop, w, signed, d, lhs, rhs)
+    if done is .None {
+        let n = arm64_read(mut b, lhs, .X9)
+        let m = arm64_read(mut b, rhs, .X10)
+        if bop is .Rem {
+            b.code.push(.Alu { op, w, d: .X16, n, m })
+            b.code.push(.Madd { sub: true, w, d, n: .X16, m, a: n })
+        } else {
+            b.code.push(.Alu { op, w, d, n, m })
+        }
+    }
+    if (!is_32 || signed) && done != .Some(true) { arm64_extend(mut b, d, d, dty) }
+    arm64_store_home(mut b, d, h)
+}
+
+priv fn arm64_not_zero_reg(mut b: Arm64Builder, r: mallow.isa.Arm64Reg, scratch: mallow.isa.Arm64Reg) -> mallow.isa.Arm64Reg {
+    if !(r is .Xzr) { return r }
+    emit_arm64_mov_imm(mut b, scratch, 0)
+    scratch
+}
+
+priv fn arm64_cast(mut b: Arm64Builder, dst: u32, src: u32, to_ty: mallow.ir.IrType) {
+    let from = b.pr.vals[src.to_u64()].ty
+    let h = arm64_primary(b, dst)
+    let src_w = arm64_fp_width(b.pr, src)
+    if arm64_is_fp_ty(to_ty) {
+        if !arm64_is_fp_ty(from) {
+            let n = arm64_read(mut b, src, .X9)
+            let iw: mallow.isa.Arm64Width = if from is .Prim(.I32 | .U32) { .W32 } else { .W64 }
+            arm64_fp_result(mut b, dst, .Int { unsigned: !arm64_is_signed(b.pr, src), iw, n })
+        } else if src_w == arm64_fp_width(b.pr, dst) {
+            arm64_moves(mut b, [Arm64Move { dst: h, src: arm64_primary(b, src), kind: .Fp(src_w) }])
+        } else {
+            let n = arm64_read_fp(mut b, src_w, src, .V16)
+            arm64_fp_result(mut b, dst, .Unary { op: .Convert, n })
+        }
+        return
+    }
+    if !arm64_is_fp_ty(from) && arm64_widens(from, to_ty) {
+        arm64_moves(mut b, [Arm64Move { dst: h, src: arm64_primary(b, src), kind: .Word }])
+        return
+    }
+    let d = arm64_target(h)
+    if arm64_is_fp_ty(from) {
+        let n = arm64_read_fp(mut b, src_w, src, .V16)
+        if to_ty is .Prim(.Bool) {
+            b.code.push(.Fcmp { w: src_w, n, m: .None })
+            b.code.push(.Cset { w: .W64, d, c: .Ne })
+        } else {
+            let iw: mallow.isa.Arm64Width = if to_ty is .Prim(.I32 | .U32) { .W32 } else { .W64 }
+            b.code.push(.Fcvtz { w: src_w, iw, unsigned: !mallow.ir.is_signed_scalar(to_ty), d, n })
+            arm64_extend(mut b, d, d, to_ty)
+        }
+    } else if to_ty is .Prim(.Bool) {
+        // Test the full source word before narrowing to bool.
+        let n = arm64_base_reg(mut b, arm64_primary(b, src), .X9)
+        b.code.push(.CmpImm { w: .W64, n, k: 0 })
+        b.code.push(.Cset { w: .W64, d, c: .Ne })
+    } else {
+        let n = arm64_read(mut b, src, .X9)
+        arm64_extend(mut b, d, n, to_ty)
+    }
+    arm64_store_home(mut b, d, h)
+}
+
+// Built-in functions with an instruction sequence of their own.
+priv fn arm64_builtin(mut b: Arm64Builder, callee: str, args: Vec<mallow.ir.ValId>, dst: u32) -> bool {
+    let h = arm64_primary(b, dst)
+    let d = arm64_target(h)
+    let fp = arm64_is_fp_val(b.pr, dst)
+    let w = arm64_fp_width(b.pr, dst)
+    if callee == "mulhi" && args.len() == 2 {
+        let n = arm64_read(mut b, args[0].idx, .X9)
+        let m = arm64_read(mut b, args[1].idx, .X10)
+        b.code.push(.Alu { op: .Umulh, w: .W64, d, n, m })
+        arm64_store_home(mut b, d, h)
+        return true
+    }
+    if (callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64") && args.len() == 2 {
+        let is_min = callee == "min" || callee == "min_u64"
+        if fp {
+            let n = arm64_read_fp(mut b, w, args[0].idx, .V16)
+            let m = arm64_read_fp(mut b, w, args[1].idx, .V17)
+            // Ordered strict comparison selects the second operand
+            // for unordered pairs and ties (including signed zero).
+            b.code.push(.Fcmp { w, n, m: .Some(m) })
+            b.code.push(.Fp { w, d: .V16, expr: .Binary { op: if is_min { .Fmin } else { .Fmax }, n, m } })
+            arm64_fp_result(mut b, dst, .Select { n: .V16, m, c: if is_min { .Mi } else { .Gt } })
+            return true
+        }
+        let n = arm64_read(mut b, args[0].idx, .X9)
+        let m = arm64_read(mut b, args[1].idx, .X10)
+        let force_u64 = callee == "min_u64" || callee == "max_u64"
+        let signed = !force_u64 && (arm64_is_signed(b.pr, dst) || arm64_is_signed(b.pr, args[0].idx) || arm64_is_signed(b.pr, args[1].idx))
+        b.code.push(.Cmp { w: .W64, n, m })
+        b.code.push(.Csel { w: .W64, d, n, m, c: arm64_cond_code(if is_min { .Lt } else { .Gt }, signed, true) })
+        if force_u64 { arm64_extend(mut b, d, d, b.pr.vals[dst.to_u64()].ty) }
+        arm64_store_home(mut b, d, h)
+        return true
+    }
+    if (callee == "fma" || callee == "fma_f32") && args.len() == 3 {
+        let n = arm64_read_fp(mut b, w, args[0].idx, .V16)
+        let m = arm64_read_fp(mut b, w, args[1].idx, .V17)
+        let a = arm64_read_fp(mut b, w, args[2].idx, .V18)
+        arm64_fp_result(mut b, dst, .Fma { n, m, a })
+        return true
+    }
+    if !(mallow.ir.float_builtin(callee) || callee == "sqrt_f32") || args.len() != 1 { return false }
+    let src = args[0].idx
+    if callee.ends_with("_from_bits") {
+        let n = arm64_read(mut b, src, .X9)
+        arm64_fp_result(mut b, dst, .Bits { n })
+    } else if callee.ends_with("_to_bits") {
+        let from = arm64_fp_width(b.pr, src)
+        let n = arm64_read_fp(mut b, from, src, .V16)
+        b.code.push(.FromF { w: from, d, n })
+        arm64_store_home(mut b, d, h)
+    } else {
+        let op: mallow.isa.Arm64FPUnary = match callee { "floor" => .Floor, "ceil" => .Ceil, "trunc" => .Trunc, _ => .Sqrt }
+        let n = arm64_read_fp(mut b, w, src, .V16)
+        arm64_fp_result(mut b, dst, .Unary { op, n })
+    }
+    true
+}
+
+priv fn arm64_call(mut b: Arm64Builder, callee: str, args: Vec<mallow.ir.ValId>, dst: Option<mallow.ir.ValId>) {
+    let locs = mallow.ir.abi_place_params(arm64_abi(b.darwin), arm64_call_shapes(b.index, b.pr, callee, args))
+    // Stack arguments first. They only need scratch registers.
+    let moves: Vec<Arm64Move> = []
+    for k in 0..args.len() {
+        let a = args[k].idx
+        let fp = arm64_is_fp_val(b.pr, a)
+        let w = arm64_fp_width(b.pr, a)
+        let bytes = arm64_arg_bytes(arm64_arg_type(b.index, b.pr, callee, k, a))
+        for part in 0..2u64 {
+            let loc = if part == 0 { arm64_loc(locs[k].primary) } else if locs[k].aux is .Some(l) { arm64_loc(l) } else { continue }
+            let src = if part == 0 { arm64_source(b, a) } else if b.homes[a.to_u64()].aux is .Some(h) { h } else { continue }
+            match loc {
+                .Reg(r) => moves.push(if fp { Arm64Move { dst: .FpReg(mallow.isa.arm64_vreg(r) ?? .V0), src, kind: .Fp(w) } }
+                    else { Arm64Move { dst: .Reg(mallow.isa.aapcs64_arg_reg(r) ?? .X0), src, kind: .Word } })
+                .StackArg(off) => if fp {
+                    let t = arm64_fp_home_to_reg(mut b, w, src, .V16)
+                    emit_arm64_sp_fp(mut b, w, true, t, off)
+                } else {
+                    let t = arm64_home_to_reg(mut b, src, .X9)
+                    emit_arm64_sp_mem_store(mut b, t, off, if b.darwin && part == 0 { bytes } else { 8 })
+                }
+            }
+        }
+    }
+    arm64_moves(mut b, moves)
+    arm64_step(mut b, true)
+    if b.recording {
+        for m in moves {
+            if m.dst is .Reg(r) { b.ints.read(r.code()) }
+            if m.dst is .FpReg(r) { b.fps.read(r.code()) }
+        }
+    }
+    b.code.push(.Bl { symbol: callee.clone() })
+    let .Some(dv) = dst else { return }
+    let h = arm64_primary(b, dv.idx)
+    if arm64_is_fp_val(b.pr, dv.idx) {
+        if b.recording { b.fps.write(0) }
+        arm64_moves(mut b, [Arm64Move { dst: h, src: .FpReg(.V0), kind: .Fp(arm64_fp_width(b.pr, dv.idx)) }])
+    } else {
+        if b.recording { b.ints.write(0) }
+        arm64_moves(mut b, [Arm64Move { dst: h, src: .Reg(.X0), kind: arm64_move_kind(b.pr.vals[dv.idx.to_u64()].ty) }])
+    }
 }
 
 priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
     match op {
         .Const { dst, value, float_text, .. } => {
-            let d = dst.idx
-            if arm64_is_fp_val(b.pr, d) {
-                let _ = b.val_const.remove(d)
-                let w = arm64_fp_width(b.pr, d)
-                if w is .W64 {
-                    let bits = if float_text.is_empty() { std.f64.to_bits(value.to_f64()) }
-                        else { mallow.ir.float_bits(float_text, .Prim(.F64)) ?? 0 }
-                    emit_arm64_mov_imm(mut b, .X9, bits.to_i64())
-                    b.code.push(.Fp { w: .W64, d: .V16, expr: .Bits { n: .X9 } })
-                    arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-                    return
-                }
-                let f: f32 = if !float_text.is_empty() {
-                    let parsed: Option<f32> = try std.num.parse_f32(float_text)
-                    parsed ?? 0.0f32
-                } else {
-                    value.to_f32()
-                }
-                let bits = std.f32.to_bits(f)
-                let dh = b.homes[d.to_u64()].primary
-                let ds: mallow.isa.Arm64VReg = if dh is .FpReg(s) { s } else { .V16 }
-                emit_arm64_f32_const(mut b, ds, bits)
-                arm64_store_fp_home(mut b, w, ds, dh)
-                return
+            // Integer literals are known values. Only FP constants arrive here.
+            let w = arm64_fp_width(b.pr, dst.idx)
+            let bits: i64 = if w is .W64 {
+                (if float_text.is_empty() { std.f64.to_bits(value.to_f64()) }
+                    else { mallow.ir.float_bits(float_text, .Prim(.F64)) ?? 0 }).to_i64()
+            } else if float_text.is_empty() { std.f32.to_bits(value.to_f32()).to_i64() } else {
+                let parsed: Option<f32> = try std.num.parse_f32(float_text)
+                std.f32.to_bits(parsed ?? 0.0f32).to_i64()
             }
-            b.val_const.insert(d, value)
-            let dh = b.homes[d.to_u64()].primary
-            let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-            emit_arm64_mov_imm(mut b, dr, value)
-            arm64_emit_narrow_ext(mut b, dr, b.pr.vals[d.to_u64()].ty)
-            arm64_store_home(mut b, dr, dh)
+            if bits != 0 { emit_arm64_mov_imm(mut b, .X9, bits, w) }
+            arm64_fp_result(mut b, dst.idx, .Bits { n: if bits == 0 { .Xzr } else { .X9 } })
         }
         .Copy { dst, src } | .PoolTagCast { dst, src, .. } => {
             let d = dst.idx
-            let _ = b.val_const.remove(d)
             if b.pr.views.contains(d) { return }
-            let sh = b.homes[src.idx.to_u64()]
-            let dh = b.homes[d.to_u64()]
-            if arm64_is_fp_val(b.pr, d) || arm64_is_fp_val(b.pr, src.idx) {
-                let w = arm64_fp_width(b.pr, d)
-                let sr = arm64_fp_home_to_reg(mut b, w, sh.primary, .V16)
-                arm64_store_fp_home(mut b, w, sr, dh.primary)
-                return
-            }
-            let r0 = arm64_home_to_reg(mut b, sh.primary, .X9)
             let ty = b.pr.vals[d.to_u64()].ty
-            if op is .Copy { .. } && ty.narrows_copy_from(b.pr.vals[src.idx.to_u64()].ty) {
-                let dr: mallow.isa.Arm64Reg = if dh.primary is .Reg(r) { r } else { .X9 }
-                if ty is .Prim(.Bool) {
-                    b.code.push(.BitOne { xor: false, d: dr, n: r0 })
-                } else { arm64_extend(mut b, dr, r0, ty) }
-                arm64_store_home(mut b, dr, dh.primary)
+            let to = b.homes[d.to_u64()]
+            let from = b.homes[src.idx.to_u64()]
+            if arm64_is_fp_ty(ty) {
+                arm64_moves(mut b, [Arm64Move { dst: to.primary, src: from.primary, kind: .Fp(arm64_fp_width(b.pr, d)) }])
                 return
             }
-            arm64_store_home(mut b, r0, dh.primary)
-            if sh.aux is .Some(sa) {
-                if dh.aux is .Some(da) {
-                    let r1 = arm64_home_to_reg(mut b, sa, .X10)
-                    arm64_store_home(mut b, r1, da)
-                }
+            if op is .Copy { .. } && ty.narrows_copy_from(b.pr.vals[src.idx.to_u64()].ty) {
+                let n = arm64_read(mut b, src.idx, .X9)
+                let t = arm64_target(to.primary)
+                if ty is .Prim(.Bool) { b.code.push(.BitOne { xor: false, d: t, n }) } else { arm64_extend(mut b, t, n, ty) }
+                arm64_store_home(mut b, t, to.primary)
+                return
             }
+            let moves = [Arm64Move { dst: to.primary, src: from.primary, kind: .Word }].to_vec()
+            if to.aux is .Some(da) && from.aux is .Some(sa) { moves.push(Arm64Move { dst: da, src: sa, kind: .Word }) }
+            arm64_moves(mut b, moves)
         }
         .Select { dst, cond, true_val, false_val } => {
-            let cc: mallow.isa.Arm64Cond = if b.val_cmp.get_cloned(cond.idx) is .Some((l, r, cmp)) {
-                arm64_compare(mut b, l, r, cmp)
+            let c: mallow.isa.Arm64Cond = if b.conds.get_cloned(cond.idx) is .Some(.BinOp { op: bop, lhs, rhs, .. }) {
+                arm64_compare(mut b, lhs.idx, rhs.idx, bop, true)
             } else {
-                let cr = arm64_home_to_reg(mut b, b.homes[cond.idx.to_u64()].primary, .X9)
-                b.code.push(.CmpImm { w: .W64, n: cr, k: 0 })
+                let n = arm64_base_reg(mut b, arm64_primary(b, cond.idx), .X9)
+                b.code.push(.CmpImm { w: .W64, n, k: 0 })
                 .Ne
             }
-            // Caller bool normalization uses cmp. Defer it until after csel.
-            let ah = b.homes[true_val.idx.to_u64()].primary
-            let fh = b.homes[false_val.idx.to_u64()].primary
             if arm64_is_fp_val(b.pr, dst.idx) {
                 let w = arm64_fp_width(b.pr, dst.idx)
-                let a = arm64_fp_home_to_reg(mut b, w, ah, .V16)
-                let f = arm64_fp_home_to_reg(mut b, w, fh, .V17)
-                b.code.push(.Fp { w, d: .V16, expr: .Select { n: a, m: f, c: cc } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[dst.idx.to_u64()].primary)
+                let n = arm64_read_fp(mut b, w, true_val.idx, .V16)
+                let m = arm64_read_fp(mut b, w, false_val.idx, .V17)
+                arm64_fp_result(mut b, dst.idx, .Select { n, m, c })
                 return
             }
-            let a = arm64_home_to_reg(mut b, arm64_select_home(ah), .X9)
-            let f = arm64_home_to_reg(mut b, arm64_select_home(fh), .X10)
-            let dh = b.homes[dst.idx.to_u64()].primary
-            let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-            b.code.push(.Csel { w: .W64, d: dr, n: a, m: f, c: cc })
-            if ah is .CallerStack(_, .Some(.Bool)) || fh is .CallerStack(_, .Some(.Bool)) {
-                arm64_emit_narrow_ext(mut b, dr, .Prim(.Bool))
-            }
-            arm64_store_home(mut b, dr, dh)
+            let yes = arm64_primary(b, true_val.idx)
+            let no = arm64_primary(b, false_val.idx)
+            let n = arm64_home_to_reg(mut b, arm64_select_home(yes), .X9)
+            let m = arm64_home_to_reg(mut b, arm64_select_home(no), .X10)
+            let h = arm64_primary(b, dst.idx)
+            let d = arm64_target(h)
+            b.code.push(.Csel { w: .W64, d, n, m, c })
+            if yes is .CallerStack(_, .Some(.Bool)) || no is .CallerStack(_, .Some(.Bool)) { arm64_extend(mut b, d, d, .Prim(.Bool)) }
+            arm64_store_home(mut b, d, h)
         }
         .UnOp { dst, op: uop, operand } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            let dty = b.pr.vals[d.to_u64()].ty
+            if uop is .Not && b.lazy.contains(dst.idx) { b.conds.insert(dst.idx, op.clone()); return }
+            let dty = b.pr.vals[dst.idx.to_u64()].ty
             if arm64_is_fp_ty(dty) && uop is .Neg {
-                let w = arm64_fp_width(b.pr, d)
-                let sr = arm64_fp_home_to_reg(mut b, w, b.homes[operand.idx.to_u64()].primary, .V16)
-                let dh = b.homes[d.to_u64()].primary
-                let ds: mallow.isa.Arm64VReg = if dh is .FpReg(s) { s } else { .V16 }
-                b.code.push(.Fp { w, d: ds, expr: .Unary { op: .Neg, n: sr } })
-                arm64_store_fp_home(mut b, w, ds, dh)
+                let n = arm64_read_fp(mut b, arm64_fp_width(b.pr, dst.idx), operand.idx, .V16)
+                arm64_fp_result(mut b, dst.idx, .Unary { op: .Neg, n })
                 return
             }
-            let sr = arm64_home_to_reg(mut b, b.homes[operand.idx.to_u64()].primary, .X9)
-            let dh = b.homes[d.to_u64()].primary
-            let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-            match uop {
-                .Neg | .BitNot => {
-                    if uop is .BitNot && (dty is .Prim(.Bool) || b.pr.vals[operand.idx.to_u64()].ty is .Prim(.Bool)) {
-                        b.code.push(.BitOne { xor: true, d: dr, n: sr })
-                        arm64_store_home(mut b, dr, dh)
-                        return
-                    }
-                    let w: mallow.isa.Arm64Width = if mallow.ir.register_bits(dty, .Arm64) == 32 { .W32 } else { .W64 }
-                    b.code.push(if uop is .Neg { .Alu { op: .Sub, w, d: dr, n: .Xzr, m: sr } } else { .Mvn { w, d: dr, n: sr } })
-                    arm64_emit_narrow_ext(mut b, dr, dty)
-                }
-                .Not => {
-                    b.code.push(.CmpImm { w: .W64, n: sr, k: 0 })
-                    b.code.push(.Cset { w: .W64, d: dr, c: .Eq })
-                }
-                .AddrOf => if dr != sr { b.code.push(.Mov { w: .W64, d: dr, n: sr }) }
+            let h = arm64_primary(b, dst.idx)
+            if uop is .AddrOf {
+                arm64_moves(mut b, [Arm64Move { dst: h, src: arm64_primary(b, operand.idx), kind: .Word }])
+                return
             }
-            arm64_store_home(mut b, dr, dh)
+            let d = arm64_target(h)
+            if uop is .Not {
+                let n = arm64_base_reg(mut b, arm64_primary(b, operand.idx), .X9)
+                b.code.push(.CmpImm { w: .W64, n, k: 0 })
+                b.code.push(.Cset { w: .W64, d, c: .Eq })
+            } else {
+                let n = arm64_read(mut b, operand.idx, .X9)
+                if uop is .BitNot && (dty is .Prim(.Bool) || b.pr.vals[operand.idx.to_u64()].ty is .Prim(.Bool)) {
+                    b.code.push(.BitOne { xor: true, d, n })
+                } else {
+                    let w: mallow.isa.Arm64Width = if mallow.ir.register_bits(dty, .Arm64) == 32 { .W32 } else { .W64 }
+                    b.code.push(if uop is .Neg { .Alu { op: .Sub, w, d, n: .Xzr, m: n } } else { .Mvn { w, d, n } })
+                    if w is .W64 || !(dty is .Prim(.U32)) { arm64_extend(mut b, d, d, dty) }
+                }
+            }
+            arm64_store_home(mut b, d, h)
         }
         .BinOp { dst, op: bop, lhs, rhs } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            if bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or {
-                if b.branch_only_cmp.contains(d) {
-                    b.val_cmp.insert(d, (lhs.idx, rhs.idx, bop))
-                    return
-                }
-                let dh = b.homes[d.to_u64()].primary
-                let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-                if bop is .And | .Or {
-                    let lr = arm64_home_to_reg(mut b, b.homes[lhs.idx.to_u64()].primary, .X9)
-                    let rr = arm64_home_to_reg(mut b, b.homes[rhs.idx.to_u64()].primary, .X10)
-                    b.code.push(.CmpImm { w: .W64, n: lr, k: 0 })
-                    b.code.push(.Cset { w: .W64, d: .X16, c: .Ne })
-                    b.code.push(.CmpImm { w: .W64, n: rr, k: 0 })
-                    b.code.push(.Cset { w: .W64, d: .X17, c: .Ne })
-                    b.code.push(.Alu { op: if bop is .And { .And } else { .Orr }, w: .W64, d: dr, n: .X16, m: .X17 })
-                    arm64_store_home(mut b, dr, dh)
-                    return
-                }
-                if arm64_is_fp_val(b.pr, lhs.idx) || arm64_is_fp_val(b.pr, rhs.idx) {
-                    let w = arm64_fp_width(b.pr, lhs.idx)
-                    let ls = arm64_fp_home_to_reg(mut b, w, b.homes[lhs.idx.to_u64()].primary, .V16)
-                    let rs = arm64_fp_home_to_reg(mut b, w, b.homes[rhs.idx.to_u64()].primary, .V17)
-                    b.code.push(.Fcmp { w, n: ls, m: .Some(rs) })
-                    let cc = arm64_fp_cond_code(bop, true)
-                    b.code.push(.Cset { w: .W64, d: dr, c: cc })
-                    arm64_store_home(mut b, dr, dh)
-                    return
-                }
-                let cc = arm64_compare(mut b, lhs.idx, rhs.idx, bop)
-                b.code.push(.Cset { w: .W64, d: dr, c: cc })
-                arm64_store_home(mut b, dr, dh)
-                return
-            }
-
-            let dty = b.pr.vals[d.to_u64()].ty
-            if arm64_is_fp_ty(dty) {
-                let w = arm64_fp_width(b.pr, d)
-                let ls = arm64_fp_home_to_reg(mut b, w, b.homes[lhs.idx.to_u64()].primary, .V16)
-                let rs = arm64_fp_home_to_reg(mut b, w, b.homes[rhs.idx.to_u64()].primary, .V17)
-                let dh = b.homes[d.to_u64()].primary
-                let ds: mallow.isa.Arm64VReg = if dh is .FpReg(s) { s } else { .V16 }
-                let fop: mallow.isa.Arm64ScalarFP = match bop {
-                    .Add => .Fadd
-                    .Sub => .Fsub
-                    .Mul => .Fmul
-                    .Div => .Fdiv
-                    _ => {
-                        b.code.verbatim(".error \"unsupported arm64 float operator\"")
-                        return
-                    }
-                }
-                b.code.push(.Fp { w, d: ds, expr: .Binary { op: fop, n: ls, m: rs } })
-                arm64_store_fp_home(mut b, w, ds, dh)
-                return
-            }
-
-            let lr = arm64_home_to_reg(mut b, b.homes[lhs.idx.to_u64()].primary, .X9)
-            let rr = arm64_home_to_reg(mut b, b.homes[rhs.idx.to_u64()].primary, .X10)
-            let dh = b.homes[d.to_u64()].primary
-            let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-            let is_32 = mallow.ir.register_bits(dty, .Arm64) == 32
-            let w: mallow.isa.Arm64Width = if is_32 { .W32 } else { .W64 }
-            let sgn = arm64_is_signed(b.pr, d)
-            let alu: mallow.isa.Arm64Alu = match bop {
-                .Add => .Add
-                .Sub => .Sub
-                .Mul => .Mul
-                .Div | .Rem => if sgn { .Sdiv } else { .Udiv }
-                .BitAnd => .And
-                .BitOr => .Orr
-                .BitXor => .Eor
-                .Shl => .Lsl
-                .Shr => if sgn { .Asr } else { .Lsr }
-                _ => {
-                    b.code.verbatim(".error \"unsupported arm64 integer operator\"")
-                    return
-                }
-            }
-            if bop is .Rem {
-                b.code.push(.Alu { op: alu, w, d: .X16, n: lr, m: rr })
-                b.code.push(.Madd { sub: true, w, d: dr, n: .X16, m: rr, a: lr })
-            } else {
-                b.code.push(.Alu { op: alu, w, d: dr, n: lr, m: rr })
-            }
-            if !is_32 || sgn {
-                arm64_emit_narrow_ext(mut b, dr, dty)
-            }
-            arm64_store_home(mut b, dr, dh)
+            if b.lazy.contains(dst.idx) { b.conds.insert(dst.idx, op.clone()) } else { arm64_bin_op(mut b, dst.idx, bop, lhs.idx, rhs.idx) }
         }
-        .Cast { dst, src, to_ty } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            let src_fp = arm64_is_fp_val(b.pr, src.idx)
-            let dst_fp = arm64_is_fp_ty(to_ty)
-            let src_w = arm64_fp_width(b.pr, src.idx)
-            let w = if dst_fp { arm64_fp_width(b.pr, d) } else { src_w }
-            if src_fp && dst_fp {
-                let sr = arm64_fp_home_to_reg(mut b, src_w, b.homes[src.idx.to_u64()].primary, .V16)
-                if src_w == w {
-                    arm64_store_fp_home(mut b, w, sr, b.homes[d.to_u64()].primary)
-                } else {
-                    b.code.push(.Fp { w, d: .V16, expr: .Unary { op: .Convert, n: sr } })
-                    arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-                }
-                return
-            }
-            if dst_fp {
-                let sr = arm64_home_to_reg(mut b, b.homes[src.idx.to_u64()].primary, .X9)
-                let iw: mallow.isa.Arm64Width = if b.pr.vals[src.idx.to_u64()].ty is .Prim(.I32 | .U32) { .W32 } else { .W64 }
-                b.code.push(.Fp { w, d: .V16, expr: .Int { unsigned: !arm64_is_signed(b.pr, src.idx), iw, n: sr } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-                return
-            }
-            if src_fp {
-                let sr = arm64_fp_home_to_reg(mut b, w, b.homes[src.idx.to_u64()].primary, .V16)
-                let dh = b.homes[d.to_u64()].primary
-                let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-                if to_ty is .Prim(.Bool) {
-                    b.code.push(.Fcmp { w, n: sr, m: .None })
-                    b.code.push(.Cset { w: .W64, d: dr, c: .Ne })
-                } else {
-                    let iw: mallow.isa.Arm64Width = if to_ty is .Prim(.I32 | .U32) { .W32 } else { .W64 }
-                    b.code.push(.Fcvtz { w, iw, unsigned: !mallow.ir.is_signed_scalar(to_ty), d: dr, n: sr })
-                    arm64_emit_narrow_ext(mut b, dr, to_ty)
-                }
-                arm64_store_home(mut b, dr, dh)
-                return
-            }
-            let sr = arm64_home_to_reg(mut b, b.homes[src.idx.to_u64()].primary, .X9)
-            let dh = b.homes[d.to_u64()].primary
-            let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-            if to_ty is .Prim(.Bool) {
-                // Test the full source word before narrowing to bool.
-                b.code.push(.CmpImm { w: .W64, n: sr, k: 0 })
-                b.code.push(.Cset { w: .W64, d: dr, c: .Ne })
-            } else {
-                arm64_extend(mut b, dr, sr, to_ty)
-            }
-            arm64_store_home(mut b, dr, dh)
-        }
+        .Cast { dst, src, to_ty } => arm64_cast(mut b, dst.idx, src.idx, to_ty)
         .LoadSlice { dst, base, index, elem_size } | .LoadLe { dst, base, index, bytes: elem_size } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-            let esz = if elem_size == 0 { 1 } else { elem_size }
-            let stride = if op is .LoadLe { .. } { 1 } else { esz }
-            let ea = arm64_compute_ea(mut b, br, .Some(index.idx), stride, 0)
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                b.code.push(.MemF { w, store: false, t: .V16, n: ea, off: .Scaled { units: 0 } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-            } else {
-                arm64_emit_typed_load(mut b, .X9, ea, esz, arm64_is_signed(b.pr, d), d)
-                arm64_store_home(mut b, .X9, b.homes[d.to_u64()].primary)
-            }
+            let bytes = if elem_size == 0 { 1 } else { elem_size }
+            arm64_load(mut b, dst.idx, .Value(base.idx), .Some(index.idx), if op is .LoadLe { .. } { 1 } else { bytes }, 0, bytes, arm64_is_signed(b.pr, dst.idx))
         }
         .StoreSlice { base, index, val, elem_size } => {
-            let esz = if elem_size == 0 { 1 } else { elem_size }
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)
-                let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .Some(index.idx), esz, 0)
-                b.code.push(.MemF { w, store: true, t: vs, n: ea, off: .Scaled { units: 0 } })
-            } else {
-                let vr = arm64_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .X10)
-                let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .Some(index.idx), esz, 0)
-                arm64_emit_typed_store(mut b, vr, ea, esz)
-            }
+            let bytes = if elem_size == 0 { 1 } else { elem_size }
+            arm64_store(mut b, val.idx, .Value(base.idx), .Some(index.idx), bytes, 0, bytes)
         }
         .LoadPoolField { dst, pool, index, byte_index: _, layout_name, field, offset } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            let .Some(esz) = b.index.resolve_pointee_size(layout_name) else {
+            let .Some(stride) = b.index.resolve_pointee_size(layout_name) else {
                 b.code.verbatim(".error \"unknown pool layout '$layout_name'\"")
                 return
             }
-            let .Some(fsz) = arm64_field_size(b, layout_name, field, d) else {
+            let .Some(bytes) = arm64_field_size(b, layout_name, field, dst.idx) else {
                 b.code.verbatim(".error \"unknown field size\"")
                 return
             }
-            let br = arm64_home_to_reg(mut b, b.homes[pool.idx.to_u64()].primary, .X9)
-            let ea = arm64_compute_ea(mut b, br, .Some(index.idx), esz, offset)
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                b.code.push(.MemF { w, store: false, t: .V16, n: ea, off: .Scaled { units: 0 } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-            } else {
-                arm64_emit_typed_load(mut b, .X9, ea, fsz, arm64_is_signed(b.pr, d), d)
-                arm64_store_home(mut b, .X9, b.homes[d.to_u64()].primary)
-            }
+            arm64_load(mut b, dst.idx, .Value(pool.idx), .Some(index.idx), stride, offset, bytes, arm64_is_signed(b.pr, dst.idx))
         }
         .StorePoolField { pool, index, byte_index: _, layout_name, field, offset, val } => {
-            let .Some(esz) = b.index.resolve_pointee_size(layout_name) else {
+            let .Some(stride) = b.index.resolve_pointee_size(layout_name) else {
                 b.code.verbatim(".error \"unknown pool layout '$layout_name'\"")
                 return
             }
-            let .Some(fsz) = arm64_field_size(b, layout_name, field, val.idx) else {
+            let .Some(bytes) = arm64_field_size(b, layout_name, field, val.idx) else {
                 b.code.verbatim(".error \"unknown field size\"")
                 return
             }
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)
-                let br = arm64_home_to_reg(mut b, b.homes[pool.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .Some(index.idx), esz, offset)
-                b.code.push(.MemF { w, store: true, t: vs, n: ea, off: .Scaled { units: 0 } })
-            } else {
-                let vr = arm64_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .X10)
-                let br = arm64_home_to_reg(mut b, b.homes[pool.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .Some(index.idx), esz, offset)
-                arm64_emit_typed_store(mut b, vr, ea, fsz)
-            }
+            arm64_store(mut b, val.idx, .Value(pool.idx), .Some(index.idx), stride, offset, bytes)
         }
         .LoadLayoutField { dst, base, layout_name, field, offset } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            if layout_name == "fat_handle" && field == "len" {
-                let bh = b.homes[base.idx.to_u64()]
-                if bh.aux is .Some(lh) {
-                    let lr = arm64_home_to_reg(mut b, lh, .X9)
-                    arm64_store_home(mut b, lr, b.homes[d.to_u64()].primary)
-                }
+            if arm64_is_len(op) {
+                let len = b.homes[base.idx.to_u64()].aux ?? .Unread
+                arm64_moves(mut b, [Arm64Move { dst: arm64_primary(b, dst.idx), src: len, kind: .Word }])
                 return
             }
-            let .Some(fsz) = arm64_field_size(b, layout_name, field, d) else {
+            let .Some(bytes) = arm64_field_size(b, layout_name, field, dst.idx) else {
                 b.code.verbatim(".error \"unknown field size\"")
                 return
             }
-            let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-            let ea = arm64_compute_ea(mut b, br, .None, 1, offset)
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                b.code.push(.MemF { w, store: false, t: .V16, n: ea, off: .Scaled { units: 0 } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-            } else {
-                arm64_emit_typed_load(mut b, .X9, ea, fsz, arm64_is_signed(b.pr, d), d)
-                arm64_store_home(mut b, .X9, b.homes[d.to_u64()].primary)
-            }
+            arm64_load(mut b, dst.idx, .Value(base.idx), .None, 1, offset, bytes, arm64_is_signed(b.pr, dst.idx))
         }
         .StoreLayoutField { base, layout_name, field, offset, val } => {
-            let .Some(fsz) = arm64_field_size(b, layout_name, field, val.idx) else {
+            let .Some(bytes) = arm64_field_size(b, layout_name, field, val.idx) else {
                 b.code.verbatim(".error \"unknown field size\"")
                 return
             }
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)
-                let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .None, 1, offset)
-                b.code.push(.MemF { w, store: true, t: vs, n: ea, off: .Scaled { units: 0 } })
-            } else {
-                let vr = arm64_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .X10)
-                let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .None, 1, offset)
-                arm64_emit_typed_store(mut b, vr, ea, fsz)
-            }
+            arm64_store(mut b, val.idx, .Value(base.idx), .None, 1, offset, bytes)
         }
         .LoadLayoutArr { dst, base, layout_name, field, index, base_offset, elem_size } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
             let stride = if elem_size == 0 { 1 } else { elem_size }
-            let fsz = b.index.element_access_size(layout_name, field, stride)
-            let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-            let ea = arm64_compute_ea(mut b, br, .Some(index.idx), stride, base_offset)
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                b.code.push(.MemF { w, store: false, t: .V16, n: ea, off: .Scaled { units: 0 } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-            } else {
-                arm64_emit_typed_load(mut b, .X9, ea, fsz, arm64_is_signed(b.pr, d), d)
-                arm64_store_home(mut b, .X9, b.homes[d.to_u64()].primary)
-            }
+            let bytes = b.index.element_access_size(layout_name, field, stride)
+            arm64_load(mut b, dst.idx, .Value(base.idx), .Some(index.idx), stride, base_offset, bytes, arm64_is_signed(b.pr, dst.idx))
         }
         .StoreLayoutArr { base, layout_name, field, index, base_offset, elem_size, val } => {
             let stride = if elem_size == 0 { 1 } else { elem_size }
-            let fsz = b.index.element_access_size(layout_name, field, stride)
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)
-                let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .Some(index.idx), stride, base_offset)
-                b.code.push(.MemF { w, store: true, t: vs, n: ea, off: .Scaled { units: 0 } })
-            } else {
-                let vr = arm64_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .X10)
-                let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
-                let ea = arm64_compute_ea(mut b, br, .Some(index.idx), stride, base_offset)
-                arm64_emit_typed_store(mut b, vr, ea, fsz)
-            }
+            let bytes = b.index.element_access_size(layout_name, field, stride)
+            arm64_store(mut b, val.idx, .Value(base.idx), .Some(index.idx), stride, base_offset, bytes)
         }
         .SlotLoad { dst, slot } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
             let sl = b.pr.slots[slot.idx.to_u64()]
             let off = b.slot_offsets[slot.idx.to_u64()]
-            let dh = b.homes[d.to_u64()]
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                emit_arm64_sp_fp_load(mut b, w, .V16, off)
-                arm64_store_fp_home(mut b, w, .V16, dh.primary)
-            } else if !sl.ty.is_fat_handle() && (sl.size == 1 || sl.size == 2 || sl.size == 4) {
-                b.code.push(.Mov { w: .W64, d: .X9, n: .Sp })
-                let ea = arm64_compute_ea(mut b, .X9, .None, 1, off)
-                arm64_emit_typed_load(mut b, .X9, ea, sl.size, arm64_is_signed(b.pr, d), d)
-                arm64_store_home(mut b, .X9, dh.primary)
-            } else {
-                emit_arm64_sp_mem_load(mut b, .X9, off)
-                arm64_store_home(mut b, .X9, dh.primary)
-                if dh.aux is .Some(da) {
-                    emit_arm64_sp_mem_load(mut b, .X10, off + 8)
-                    arm64_store_home(mut b, .X10, da)
-                }
+            let bytes = if !sl.ty.is_fat_handle() && (sl.size == 1 || sl.size == 2 || sl.size == 4) { sl.size } else { 8 }
+            arm64_load(mut b, dst.idx, .Frame(off), .None, 1, 0, bytes, arm64_is_signed(b.pr, dst.idx))
+            if b.homes[dst.idx.to_u64()].aux is .Some(h) {
+                let t = arm64_target(h)
+                emit_arm64_sp_mem_load(mut b, t, off + 8)
+                arm64_store_home(mut b, t, h)
             }
         }
         .SlotStore { slot, val } => {
             let sl = b.pr.slots[slot.idx.to_u64()]
             let off = b.slot_offsets[slot.idx.to_u64()]
-            let vh = b.homes[val.idx.to_u64()]
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, vh.primary, .V16)
-                emit_arm64_sp_fp_store(mut b, w, vs, off)
-            } else if !sl.ty.is_fat_handle() && (sl.size == 1 || sl.size == 2 || sl.size == 4) {
-                let vr = arm64_home_to_reg(mut b, vh.primary, .X10)
-                b.code.push(.Mov { w: .W64, d: .X9, n: .Sp })
-                let ea = arm64_compute_ea(mut b, .X9, .None, 1, off)
-                arm64_emit_typed_store(mut b, vr, ea, sl.size)
-            } else {
-                let r0 = arm64_home_to_reg(mut b, vh.primary, .X9)
-                emit_arm64_sp_mem_store(mut b, r0, off)
-                if vh.aux is .Some(va) {
-                    let r1 = arm64_home_to_reg(mut b, va, .X10)
-                    emit_arm64_sp_mem_store(mut b, r1, off + 8)
-                }
+            let bytes = if !sl.ty.is_fat_handle() && (sl.size == 1 || sl.size == 2 || sl.size == 4) { sl.size } else { 8 }
+            arm64_store(mut b, val.idx, .Frame(off), .None, 1, 0, bytes)
+            if b.homes[val.idx.to_u64()].aux is .Some(h) {
+                let t = arm64_home_to_reg(mut b, h, .X10)
+                emit_arm64_sp_mem_store(mut b, t, off + 8)
             }
         }
         .SlotArrLoad { dst, slot, index } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            let sl = b.pr.slots[slot.idx.to_u64()]
-            let base_off = b.slot_offsets[slot.idx.to_u64()]
-            let esz: u32 = if sl.ty is .Array { elem_size, .. } { elem_size } else { 8 }
-            b.code.push(.Mov { w: .W64, d: .X9, n: .Sp })
-            let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, base_off)
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                b.code.push(.MemF { w, store: false, t: .V16, n: ea, off: .Scaled { units: 0 } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-            } else {
-                arm64_emit_typed_load(mut b, .X9, ea, esz, arm64_is_signed(b.pr, d), d)
-                arm64_store_home(mut b, .X9, b.homes[d.to_u64()].primary)
-            }
+            let bytes: u32 = if b.pr.slots[slot.idx.to_u64()].ty is .Array { elem_size, .. } { elem_size } else { 8 }
+            arm64_load(mut b, dst.idx, .Frame(b.slot_offsets[slot.idx.to_u64()]), .Some(index.idx), bytes, 0, bytes, arm64_is_signed(b.pr, dst.idx))
         }
         .SlotArrStore { slot, index, val } => {
-            let sl = b.pr.slots[slot.idx.to_u64()]
-            let base_off = b.slot_offsets[slot.idx.to_u64()]
-            let esz: u32 = if sl.ty is .Array { elem_size, .. } { elem_size } else { 8 }
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)
-                b.code.push(.Mov { w: .W64, d: .X9, n: .Sp })
-                let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, base_off)
-                b.code.push(.MemF { w, store: true, t: vs, n: ea, off: .Scaled { units: 0 } })
-            } else {
-                let vr = arm64_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .X10)
-                b.code.push(.Mov { w: .W64, d: .X9, n: .Sp })
-                let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, base_off)
-                arm64_emit_typed_store(mut b, vr, ea, esz)
-            }
+            let bytes: u32 = if b.pr.slots[slot.idx.to_u64()].ty is .Array { elem_size, .. } { elem_size } else { 8 }
+            arm64_store(mut b, val.idx, .Frame(b.slot_offsets[slot.idx.to_u64()]), .Some(index.idx), bytes, 0, bytes)
         }
         .GlobalAddr { dst, name, .. } => {
-            arm64_global_addr(mut b, name)
-            arm64_store_home(mut b, .X9, b.homes[dst.idx.to_u64()].primary)
+            let h = arm64_primary(b, dst.idx)
+            let d = arm64_target(h)
+            arm64_global_addr(mut b, name, d)
+            arm64_store_home(mut b, d, h)
         }
         .LoadGlobal { dst, name, index, elem_size, signed, .. } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            arm64_global_addr(mut b, name)
-            let esz = if elem_size == 0 { 1 } else { elem_size }
-            let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, 0)
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                b.code.push(.MemF { w, store: false, t: .V16, n: ea, off: .Scaled { units: 0 } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-            } else {
-                arm64_emit_typed_load(mut b, .X9, ea, esz, signed, d)
-                arm64_store_home(mut b, .X9, b.homes[d.to_u64()].primary)
-            }
+            let bytes = if elem_size == 0 { 1 } else { elem_size }
+            arm64_load(mut b, dst.idx, .Global(name.clone()), .Some(index.idx), bytes, 0, bytes, signed)
         }
         .StoreGlobal { name, index, elem_size, val, .. } => {
-            let esz = if elem_size == 0 { 1 } else { elem_size }
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)
-                arm64_global_addr(mut b, name)
-                let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, 0)
-                b.code.push(.MemF { w, store: true, t: vs, n: ea, off: .Scaled { units: 0 } })
-            } else {
-                let vr = arm64_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .X10)
-                arm64_global_addr(mut b, name)
-                let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, 0)
-                arm64_emit_typed_store(mut b, vr, ea, esz)
-            }
+            let bytes = if elem_size == 0 { 1 } else { elem_size }
+            arm64_store(mut b, val.idx, .Global(name.clone()), .Some(index.idx), bytes, 0, bytes)
         }
         .LoadGlobalField { dst, name, index, stride, field_offset, field_size, signed, .. } => {
-            let d = dst.idx
-            let _ = b.val_const.remove(d)
-            arm64_global_addr(mut b, name)
-            let esz = if stride == 0 { 1 } else { stride }
-            let fsz = if field_size == 0 { 4 } else { field_size }
-            let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, field_offset)
-            if arm64_is_fp_val(b.pr, d) {
-                let w = arm64_fp_width(b.pr, d)
-                b.code.push(.MemF { w, store: false, t: .V16, n: ea, off: .Scaled { units: 0 } })
-                arm64_store_fp_home(mut b, w, .V16, b.homes[d.to_u64()].primary)
-            } else {
-                arm64_emit_typed_load(mut b, .X9, ea, fsz, signed, d)
-                arm64_store_home(mut b, .X9, b.homes[d.to_u64()].primary)
-            }
+            arm64_load(mut b, dst.idx, .Global(name.clone()), .Some(index.idx), stride, field_offset, if field_size == 0 { 4 } else { field_size }, signed)
         }
         .StoreGlobalField { name, index, stride, field_offset, field_size, val, .. } => {
-            let esz = if stride == 0 { 1 } else { stride }
-            let fsz = if field_size == 0 { 4 } else { field_size }
-            if arm64_is_fp_val(b.pr, val.idx) {
-                let w = arm64_fp_width(b.pr, val.idx)
-                let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)
-                arm64_global_addr(mut b, name)
-                let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, field_offset)
-                b.code.push(.MemF { w, store: true, t: vs, n: ea, off: .Scaled { units: 0 } })
-            } else {
-                let vr = arm64_home_to_reg(mut b, b.homes[val.idx.to_u64()].primary, .X10)
-                arm64_global_addr(mut b, name)
-                let ea = arm64_compute_ea(mut b, .X9, .Some(index.idx), esz, field_offset)
-                arm64_emit_typed_store(mut b, vr, ea, fsz)
-            }
+            arm64_store(mut b, val.idx, .Global(name.clone()), .Some(index.idx), stride, field_offset, if field_size == 0 { 4 } else { field_size })
         }
         .Call { dst, callee, args } => {
-            if callee == "mulhi" && !b.index.proc_by_name.contains(callee) && args.len() == 2 && dst is .Some(d) {
-                arm64_mulhi(mut b, b.homes[args[0].idx.to_u64()].primary, b.homes[args[1].idx.to_u64()].primary,
-                    b.homes[d.idx.to_u64()].primary)
-                return
-            }
-            // Inline branchless `min` / `max` (NEVER `bl min` in a leaf proc!)
-            if is_inline_math(b.index, callee) && args.len() == 2 {
-                if dst is .Some(dv) {
-                    let d = dv.idx
-                    let a0 = args[0].idx
-                    let a1 = args[1].idx
-                    let is_min = callee == "min" || callee == "min_u64"
-                    if arm64_is_fp_val(b.pr, d) {
-                        let w = arm64_fp_width(b.pr, d)
-                        let s0 = arm64_fp_home_to_reg(mut b, w, b.homes[a0.to_u64()].primary, .V16)
-                        let s1 = arm64_fp_home_to_reg(mut b, w, b.homes[a1.to_u64()].primary, .V17)
-                        let dh = b.homes[d.to_u64()].primary
-                        let ds: mallow.isa.Arm64VReg = if dh is .FpReg(s) { s } else { .V16 }
-                        // Ordered strict comparison selects the second operand
-                        // for unordered pairs and ties (including signed zero).
-                        let cc: mallow.isa.Arm64Cond = if is_min { .Mi } else { .Gt }
-                        b.code.push(.Fcmp { w, n: s0, m: .Some(s1) })
-                        b.code.push(.Fp { w, d: ds, expr: .Binary { op: if is_min { .Fmin } else { .Fmax }, n: s0, m: s1 } })
-                        b.code.push(.Fp { w, d: ds, expr: .Select { n: ds, m: s1, c: cc } })
-                        arm64_store_fp_home(mut b, w, ds, dh)
-                    } else {
-                        let r0 = arm64_home_to_reg(mut b, b.homes[a0.to_u64()].primary, .X9)
-                        let r1 = arm64_home_to_reg(mut b, b.homes[a1.to_u64()].primary, .X10)
-                        let dh = b.homes[d.to_u64()].primary
-                        let dr: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
-                        let force_u64 = callee == "min_u64" || callee == "max_u64"
-                        let sgn = !force_u64 && (arm64_is_signed(b.pr, d) || arm64_is_signed(b.pr, a0) || arm64_is_signed(b.pr, a1))
-                        let cc: mallow.isa.Arm64Cond = if is_min {
-                            if sgn { .Lt } else { .Lo }
-                        } else {
-                            if sgn { .Gt } else { .Hi }
-                        }
-                        b.code.push(.Cmp { w: .W64, n: r0, m: r1 })
-                        b.code.push(.Csel { w: .W64, d: dr, n: r0, m: r1, c: cc })
-                        if force_u64 { arm64_emit_narrow_ext(mut b, dr, b.pr.vals[d.to_u64()].ty) }
-                        arm64_store_home(mut b, dr, dh)
-                    }
+            if !b.index.proc_by_name.contains(callee) && arm64_is_inline_intrinsic(callee) {
+                if dst is .Some(dv) && !arm64_builtin(mut b, callee, args, dv.idx) {
+                    b.code.verbatim(".error \"unsupported arm64 builtin '$callee'\"")
                 }
                 return
             }
-            if !b.index.proc_by_name.contains(callee) && (mallow.ir.float_builtin(callee) || callee == "sqrt_f32") && args.len() == 1 {
-                if dst is .Some(dv) {
-                    let src = args[0].idx
-                    let sh = b.homes[src.to_u64()].primary
-                    let dh = b.homes[dv.idx.to_u64()].primary
-                    let w = arm64_fp_width(b.pr, if arm64_is_fp_val(b.pr, src) { src } else { dv.idx })
-                    if callee.ends_with("_from_bits") {
-                        let r = arm64_home_to_reg(mut b, sh, .X9)
-                        b.code.push(.Fp { w, d: .V16, expr: .Bits { n: r } })
-                        arm64_store_fp_home(mut b, w, .V16, dh)
-                    } else {
-                        let r = arm64_fp_home_to_reg(mut b, w, sh, .V16)
-                        if callee.ends_with("_to_bits") {
-                            b.code.push(.FromF { w, d: .X9, n: r })
-                            arm64_store_home(mut b, .X9, dh)
-                        } else {
-                            let fop: mallow.isa.Arm64FPUnary = match callee { "floor" => .Floor, "ceil" => .Ceil, "trunc" => .Trunc, _ => .Sqrt }
-                            b.code.push(.Fp { w, d: .V16, expr: .Unary { op: fop, n: r } })
-                            arm64_store_fp_home(mut b, w, .V16, dh)
-                        }
-                    }
-                }
-                return
-            }
-            if !b.index.proc_by_name.contains(callee) && (callee == "fma" || callee == "fma_f32") && args.len() == 3 {
-                if dst is .Some(dv) {
-                    let w = arm64_fp_width(b.pr, dv.idx)
-                    let s0 = arm64_fp_home_to_reg(mut b, w, b.homes[args[0].idx.to_u64()].primary, .V16)
-                    let s1 = arm64_fp_home_to_reg(mut b, w, b.homes[args[1].idx.to_u64()].primary, .V17)
-                    let s2 = arm64_fp_home_to_reg(mut b, w, b.homes[args[2].idx.to_u64()].primary, .V18)
-                    let dh = b.homes[dv.idx.to_u64()].primary
-                    let ds: mallow.isa.Arm64VReg = if dh is .FpReg(s) { s } else { .V16 }
-                    b.code.push(.Fp { w, d: ds, expr: .Fma { n: s0, m: s1, a: s2 } })
-                    arm64_store_fp_home(mut b, w, ds, dh)
-                }
-                return
-            }
-
-            let shapes = arm64_call_shapes(b.index, b.pr, callee, args)
-            let locs = mallow.ir.abi_place_params(arm64_abi(b.darwin), shapes)
-            for k in 0..args.len() {
-                let a = args[k]
-                let bytes = arm64_arg_bytes(arm64_arg_type(b.index, b.pr, callee, k, a.idx))
-                let ah = b.homes[a.idx.to_u64()]
-                if arm64_is_fp_val(b.pr, a.idx) {
-                    let w = arm64_fp_width(b.pr, a.idx)
-                    match arm64_loc(locs[k].primary) {
-                        .Reg(r) => arm64_load_fp_home(mut b, w, ah.primary, mallow.isa.arm64_vreg(r) ?? .V0)
-                        .StackArg(off) => {
-                            let r = arm64_fp_home_to_reg(mut b, w, ah.primary, .V16)
-                            emit_arm64_sp_fp_store(mut b, w, r, off)
-                        }
-                    }
-                } else {
-                    arm64_place_int_arg(mut b, ah.primary, arm64_loc(locs[k].primary), bytes)
-                    if ah.aux is .Some(a1) && locs[k].aux is .Some(aux) {
-                        arm64_place_int_arg(mut b, a1, arm64_loc(aux), 8)
-                    }
-                }
-            }
-            b.code.push(.Bl { symbol: callee.clone() })
-            if dst is .Some(dv) {
-                if arm64_is_fp_val(b.pr, dv.idx) {
-                    let w = arm64_fp_width(b.pr, dv.idx)
-                    arm64_store_fp_home(mut b, w, .V0, b.homes[dv.idx.to_u64()].primary)
-                } else {
-                    arm64_emit_narrow_ext(mut b, .X0, b.pr.vals[dv.idx.to_u64()].ty)
-                    arm64_store_home(mut b, .X0, b.homes[dv.idx.to_u64()].primary)
-                }
-            }
+            arm64_call(mut b, callee, args, dst)
         }
         .InlineAsm { mnemonic, operands, .. } => {
             if mnemonic.ends_with(":") {
@@ -2114,11 +2111,10 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
             }
         }
         .ScalarBitOp { op: bop, dst, src, bits, .. } => {
-            let _ = b.val_const.remove(dst.idx)
             let w: mallow.isa.Arm64Width = if bits == 32 { .W32 } else { .W64 }
-            let n = arm64_home_to_reg(mut b, b.homes[src.idx.to_u64()].primary, .X9)
-            let dh = b.homes[dst.idx.to_u64()].primary
-            let d: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
+            let n = arm64_read(mut b, src.idx, .X9)
+            let h = arm64_primary(b, dst.idx)
+            let d = arm64_target(h)
             match bop {
                 "bswap" | "rev" => b.code.push(.Bitop { op: .Rev, w, d, n })
                 "rev16" => b.code.push(.Bitop { op: .Rev16, w, d, n })
@@ -2142,8 +2138,8 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                 }
             }
             // The result of a 32-bit swap may set the sign of an i32.
-            if bits == 32 { arm64_emit_narrow_ext(mut b, d, b.pr.vals[dst.idx.to_u64()].ty) }
-            arm64_store_home(mut b, d, dh)
+            if bits == 32 && !(b.pr.vals[dst.idx.to_u64()].ty is .Prim(.U32)) { arm64_extend(mut b, d, d, b.pr.vals[dst.idx.to_u64()].ty) }
+            arm64_store_home(mut b, d, h)
         }
         .CheckAssert { cond, is_static } => {
             if is_static { return }
@@ -2156,10 +2152,13 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
         .Return { value } => {
             if value is .Some(rv) {
                 if arm64_is_fp_ty(b.pr.ret_ty) || arm64_is_fp_val(b.pr, rv.idx) {
-                    let w = arm64_fp_width(b.pr, rv.idx)
-                    arm64_load_fp_home(mut b, w, b.homes[rv.idx.to_u64()].primary, .V0)
+                    arm64_moves(mut b, [Arm64Move { dst: .FpReg(.V0), src: arm64_primary(b, rv.idx), kind: .Fp(arm64_fp_width(b.pr, rv.idx)) }])
+                    arm64_step(mut b)
+                    if b.recording { b.fps.read(0) }
                 } else {
-                    arm64_load_home(mut b, b.homes[rv.idx.to_u64()].primary, .X0)
+                    arm64_moves(mut b, [Arm64Move { dst: .Reg(.X0), src: arm64_source(b, rv.idx), kind: .Word }])
+                    arm64_step(mut b)
+                    if b.recording { b.ints.read(0) }
                 }
             }
             emit_arm64_epilogue_ret(mut b)

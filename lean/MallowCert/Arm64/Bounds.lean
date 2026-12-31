@@ -122,7 +122,8 @@ set_option maxHeartbeats 900000 in
 theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     {b low i k d n wr} {x : X} (hx : x = env e ν b + (env e ν low + env e ν i) * BitVec.ofNat 64 k + BitVec.ofNat 64 d)
     {off : Nat} (ok : elemOK p a.edges b low i k (d+off) n wr = true) :
-    Span im a s (x.toNat + off) n wr .region := by
+    Span im a s (x.toNat + off) n wr .region ∧
+      x.toNat = (env e ν b).toNat + (env e ν low + env e ν i).toNat * k + d := by
   simp only [elemOK,Bool.and_eq_true,Bool.or_eq_true,decide_eq_true_eq,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at ok
   obtain ⟨⟨kpos,klim⟩,ok⟩ := ok
   rcases ok with ⟨l,hl,⟨⟨rfl,rfl⟩,write⟩,diff⟩ | ⟨l,hl,⟨rfl,write⟩,fit⟩
@@ -140,7 +141,7 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
         · exact split_sound h.edges diff
         · rw [BitVec.add_comm]; exact split_sound h.edges diff
     rw [env_loc e ν hc] at bound
-    rw [env_loc e ν hb,← rb] at hx
+    rw [env_loc e ν hb,← rb] at hx ⊢
     have fit := Nat.mul_le_mul_right l.stride bound
     rw [Nat.add_mul,← rl] at fit
     have pad := Core.elements_cover (n := d+off+n) kpos
@@ -149,6 +150,7 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
       rw [hx,BitVec.toNat_add,BitVec.toNat_add,BitVec.toNat_mul,BitVec.toNat_ofNat,
         Nat.mod_eq_of_lt klim,BitVec.toNat_ofNat]
       repeat rw [Nat.mod_eq_of_lt (by omega)]
+    refine ⟨?_,loc⟩
     rw [loc]
     refine fixed_span wf h hm live free ?_ (by omega) (by omega)
     intro hw
@@ -162,11 +164,12 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
       rw [BitVec.toNat_add]
       exact Nat.le_trans (Nat.mod_le _ _) (Nat.add_le_add ul ui)
     have mul := Nat.mul_le_mul_right k sum
-    rw [env_loc e ν hb,← rb] at hx
+    rw [env_loc e ν hb,← rb] at hx ⊢
     have loc : x.toNat = r.base.toNat + (env e ν low + env e ν i).toNat * k + d := by
       rw [hx,BitVec.toNat_add,BitVec.toNat_add,BitVec.toNat_mul,BitVec.toNat_ofNat,
         Nat.mod_eq_of_lt klim,BitVec.toNat_ofNat]
       repeat rw [Nat.mod_eq_of_lt (by omega)]
+    refine ⟨?_,loc⟩
     rw [loc]
     refine fixed_span wf h hm live free ?_ (by omega) (by omega)
     intro hw
@@ -183,7 +186,7 @@ theorem head_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     Span im a s (x.toNat + off) n wr .region := by
   simp only [headOK,List.any_eq_true,Bool.and_eq_true] at ok
   obtain ⟨l,_,_,ok⟩ := ok
-  exact elem_sound wf he h (by rw [hx,env_zero,env_const]; simp) ok
+  exact (elem_sound wf he h (by rw [hx,env_zero,env_const]; simp) ok).1
 
 def place (p : Arm64Policy) (a : Abs) (base : R) (off n : Nat) (wr : Bool) : Option Place :=
   match frameAt a base off with
@@ -287,7 +290,7 @@ theorem addr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     rename_i good
     cases ok
     rw [hv,Value.den] at hr
-    exact elem_sound wf he h hr good
+    exact (elem_sound wf he h hr good).1
 
 theorem scaled_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     {base} {off : BitVec 12} {n wr pl} (nb : base ≠ Arm64Reg.xzr)
@@ -298,6 +301,138 @@ theorem scaled_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
   refine ⟨?_,good⟩
   have hi := good.2.1
   simp [address,guard,nb,good.1,hi]
+
+/-- An index register as a sum of two symbols and a constant. -/
+def indexParts : Value → Option (Nat × Nat × Nat)
+  | .ref i => some (256,i,0)
+  | .lit c => some (256,constId c.toNat,0)
+  | .plus i j => some (256,i,j.toNat)
+  | .addr low 256 i 1 0 => some (low,i,0)
+  | _ => none
+
+theorem indexParts_sound {v : Value} {x : X} (hv : v.den im (env e ν) x) {low i j : Nat}
+    (ok : indexParts v = some (low,i,j)) : x = env e ν low + env e ν i + BitVec.ofNat 64 j := by
+  unfold indexParts at ok
+  split at ok <;> simp only [Option.some.injEq,Prod.mk.injEq,reduceCtorEq] at ok
+  all_goals
+    obtain ⟨rfl,rfl,rfl⟩ := ok
+    simp only [Value.den,env_zero,env_const] at hv ⊢
+    simp [hv]
+
+/-- Register offsets. The sum of base and scaled index must stay inside the
+    region as an integer, because the machine address does not wrap. -/
+def placeIndex (p : Arm64Policy) (a : Abs) (base m : R) (k n : Nat) (wr : Bool) : Option Place :=
+  if base = .sp ∨ m = .sp then none else
+  match indexParts (a.reg m) with
+  | none => none
+  | some (low,i,j) =>
+    match a.reg base with
+    | .ref b => if elemOK p a.edges b low i k (j*k) n wr then some .region else none
+    | .dataAddr name 256 0 0 => if low = 256 ∧ (p.globals.any fun l =>
+        name == l.name && (upper a.edges i + j)*k + n ≤ l.size && (!wr || l.write)) = true then some .region else none
+    | .localAddr depth 256 0 d =>
+      let size := (upper a.edges i + j)*k + n
+      if low = 256 ∧ depth = a.depth ∧ d+size ≤ a.locals ∧ (wr = true ∨ hasInit a d size = true) then
+        some (.range d (d+size)) else none
+    | _ => none
+
+theorem index_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
+    {base m : R} {scale : Bool} {n wr pl} (nb : base ≠ Arm64Reg.xzr) (pos : 0 < n)
+    (ok : placeIndex p a base m (if scale then n else 1) n wr = some pl) :
+    let pos := (s.read base).toNat + (s.read m).toNat * (if scale then n else 1)
+    address im s base (.index m scale) n wr = some pos ∧ Span im a s pos n wr pl := by
+  have kpos : 0 < (if scale then n else 1) := by split <;> omega
+  generalize hk : (if scale then n else 1) = k at ok kpos
+  unfold placeIndex at ok
+  split at ok
+  · contradiction
+  rename_i nsp
+  simp only [not_or] at nsp
+  have span : Span im a s ((s.read base).toNat + (s.read m).toNat * k) n wr pl := by
+    split at ok
+    · contradiction
+    rename_i low i j parts
+    have hm := indexParts_sound (h.reg m nsp.2) parts
+    have hb := h.reg base nsp.1
+    split at ok <;> try contradiction
+    · rename_i b eq
+      split at ok <;> try contradiction
+      rename_i good
+      cases ok
+      rw [eq,Value.den] at hb
+      obtain ⟨sp,loc⟩ := elem_sound (off := 0) wf he h
+        (x := env e ν b + (env e ν low + env e ν i) * BitVec.ofNat 64 k + BitVec.ofNat 64 (j*k)) rfl good
+      have lim := sp.2.1
+      rw [Nat.add_zero,loc] at sp lim
+      have total : ((env e ν low + env e ν i).toNat + j) * k < 2^64 := by rw [Nat.add_mul]; omega
+      have le := Nat.le_mul_of_pos_right ((env e ν low + env e ν i).toNat + j) kpos
+      have idx : (s.read m).toNat = (env e ν low + env e ν i).toNat + j := by
+        rw [hm,BitVec.toNat_add,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (show j < 2^64 by omega)]
+        exact Nat.mod_eq_of_lt (by omega)
+      rw [hb,idx,Nat.add_mul,← Nat.add_assoc]
+      exact sp
+    · rename_i name eq
+      split at ok <;> try contradiction
+      rename_i good
+      cases ok
+      obtain ⟨rfl,good⟩ := good
+      rw [eq,Value.den,env_zero] at hb
+      obtain ⟨v,resolve,hb⟩ := hb
+      simp only [BitVec.zero_shiftLeft,BitVec.add_zero] at hb
+      simp [List.any_eq_true] at good
+      obtain ⟨l,hl,⟨rfl,fit⟩,write⟩ := good
+      obtain ⟨r,hr,rb,rl,live,free,perm,rw'⟩ := he.globals l hl
+      rw [rb] at resolve
+      cases resolve
+      have lim := (wf.2.2.2 r hr).1
+      have bound := Nat.mul_le_mul_right k (Nat.add_le_add_right (upper_sound h.edges i) j)
+      have le := Nat.le_mul_of_pos_right ((env e ν i).toNat + j) kpos
+      have idx : (s.read m).toNat = (env e ν i).toNat + j := by
+        rw [hm,env_zero,BitVec.toNat_add,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (show j < 2^64 by omega)]
+        simp only [BitVec.zero_add]
+        exact Nat.mod_eq_of_lt (by omega)
+      rw [hb,idx]
+      refine fixed_span wf h hr live free ?_ (by omega) (by omega)
+      intro hw
+      have yes : l.write = true := by simp [hw] at write; exact write
+      exact ⟨perm.trans yes,rw' yes⟩
+    · rename_i depth d eq
+      dsimp only at ok
+      split at ok <;> try contradiction
+      rename_i good
+      cases ok
+      obtain ⟨rfl,dep,fit,init⟩ := good
+      rw [eq,Value.den,env_sp,env_zero] at hb
+      simp only [BitVec.zero_shiftLeft,BitVec.add_zero] at hb
+      have hd := h.depth
+      have eqd : s.sp.toNat + depth = e.sp.toNat := by rw [dep]; unfold Abs.depth; omega
+      have := he.stack.2.1
+      have := wf.2.1
+      have bound := Nat.mul_le_mul_right k (Nat.add_le_add_right (upper_sound h.edges i) j)
+      have le := Nat.le_mul_of_pos_right ((env e ν i).toNat + j) kpos
+      have idx : (s.read m).toNat = (env e ν i).toNat + j := by
+        rw [hm,env_zero,BitVec.toNat_add,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (show j < 2^64 by omega)]
+        simp only [BitVec.zero_add]
+        exact Nat.mod_eq_of_lt (by omega)
+      have at_ : (s.read base).toNat = s.sp.toNat + d := by
+        rw [hb,BitVec.toNat_add,BitVec.toNat_sub,BitVec.toNat_ofNat,BitVec.toNat_ofNat]
+        rw [Nat.mod_eq_of_lt (show depth < 2^64 by omega)]
+        rw [show 2^64-depth+e.sp.toNat = s.sp.toNat+2^64 by omega,Nat.add_mod_right]
+        repeat rw [Nat.mod_eq_of_lt (by omega)]
+      rw [at_,idx]
+      refine ⟨?_, by omega, fun _ => by omega, by unfold Place.spans; omega⟩
+      rw [Image.access,Bool.or_eq_true]
+      left
+      simp only [Bool.and_eq_true,decide_eq_true_eq,Bool.or_eq_true,List.all_eq_true,List.mem_range]
+      refine ⟨⟨by omega,by omega⟩,init.imp_right ?_⟩
+      intro good r hr'
+      rw [show s.sp.toNat + d + ((env e ν i).toNat + j) * k + r =
+          s.sp.toNat + d + (((env e ν i).toNat + j) * k + r) by omega]
+      exact hasInit_sound h good _ (by omega)
+  dsimp only
+  refine ⟨?_,span⟩
+  have hi := span.2.1
+  simp [address,guard,nb,nsp.2,hk,span.1,hi]
 
 /-- The word at a frame slot, or the projection of a caller argument. -/
 def loadVal (a : Abs) (pl : Place) (n : Nat) (sx : Bool) : Value :=

@@ -51,6 +51,25 @@ theorem narrow_sound (h : Holds im e ν a s) {x : X} {v : Value} (hv : v.den im 
     · exact any x
   · exact any x
 
+/-- The low 32 bits of a value, as a W register move keeps them, never exceed
+    the value. `n = u32(xs.len)` followed by `i < n` therefore bounds `i`. -/
+def project (v : Value) (a : Abs) : Abs :=
+  match v with
+  | .ref i => if i%8 = 0 ∧ (kindMask 1).toNat < upper a.edges i then learn a ⟨i+1,i,0⟩ else a
+  | _ => a
+
+theorem project_sound (h : Holds im e ν a s) (v : Value) : Holds im e ν (project v a) s := by
+  unfold project
+  split
+  · split
+    · rename_i i hi
+      apply learn_sound h
+      change (env e ν (i+1)).toNat + 0 ≤ (env e ν i).toNat
+      rw [env_kind e ν hi.1 (by omega),BitVec.toNat_and]
+      exact Nat.and_le_left
+    · exact h
+  · exact h
+
 def displace (v : Value) (k : X) : Value :=
   match v with
   | .ref i => .plus i k
@@ -67,6 +86,39 @@ theorem displace_sound {x : X} {v : Value} (hv : v.den im (env e ν) x) (k : X) 
     simp [BitVec.ofNat_add]
   unfold displace
   split <;> simp [Value.den,eq,BitVec.add_assoc] at hv ⊢ <;> grind
+
+/-- A W addition that stays below 2^32 is the X addition. -/
+def displaceW (es : List DiffEdge) (v : Value) (k : X) : Value :=
+  match v with
+  | .ref i => if upper es i + k.toNat < 2^32 then .plus i k else .bits .u32Any .u32Any
+  | .plus i j => if upper es i + j.toNat + k.toNat < 2^32 then .plus i (j+k) else .bits .u32Any .u32Any
+  | .lit c => .lit (clip .w32 (c+k))
+  | _ => .bits .u32Any .u32Any
+
+private theorem clip_small {x : X} (h : x.toNat < 2^32) : clip .w32 x = x := by
+  apply BitVec.eq_of_toNat_eq
+  change (x &&& 0xffffffff#64).toNat = _
+  rw [BitVec.toNat_and]
+  exact (Nat.and_two_pow_sub_one_eq_mod _ 32).trans (Nat.mod_eq_of_lt h)
+
+theorem displaceW_sound (h : Holds im e ν a s) {x : X} {v : Value} (hv : v.den im (env e ν) x) (k : X) :
+    (displaceW a.edges v k).den im (env e ν) (clip .w32 (x+k)) := by
+  unfold displaceW
+  split
+  · split
+    · rename_i i small
+      have top := upper_sound h.edges i
+      rw [Value.den] at hv
+      rw [clip_small (by rw [hv,BitVec.toNat_add]; omega),Value.den,hv]
+    · exact word_sound _ _
+  · split
+    · rename_i i j small
+      have top := upper_sound h.edges i
+      rw [Value.den] at hv
+      rw [clip_small (by rw [hv,BitVec.toNat_add,BitVec.toNat_add]; omega),Value.den,hv,BitVec.add_assoc]
+    · exact word_sound _ _
+  · rw [Value.den] at hv ⊢; rw [hv]
+  · exact word_sound _ _
 
 /-! Ghosts. A location with no symbolic value is named before use, and a value
     that differs between two paths is named where they meet. Rebinding first
@@ -315,6 +367,8 @@ def prep (pc : Nat) (i : Arm64Insn) (a : Abs) : Abs :=
   | .alu _ _ _ n m | .addShift _ _ n m _ | .cmp _ n m | .madd _ _ _ n m _ =>
     let cmp := i matches .cmp ..
     nameOperand (g+1) m (nameOperand g n a cmp) cmp
+  | .mem op t _ (.index m _) => nameReg (g+1) m (if op matches .str .w64 then nameReg g t a else a)
+  | .memF _ _ _ _ (.index m _) => nameReg g m a
   | .addImm _ _ _ n _ | .cmpImm _ n _ | .mov _ _ n | .extend _ _ n | .cbz _ n _ | .cbnz _ n _
   | .mem (.str .w64) n _ _ => nameReg g n a
   | .mem (.ldr .w64) _ n (.scaled k) => nameSlot g n (k.toNat*8) a
@@ -332,8 +386,8 @@ theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν',
   unfold prep
   dsimp only
   split
-  case h_13 => exact ⟨_,h⟩
-  case h_12 =>
+  case h_15 => exact ⟨_,h⟩
+  case h_14 =>
     unfold nameSlot
     split
     · split
@@ -344,6 +398,10 @@ theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν',
   case h_2 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
   case h_3 n m => obtain ⟨_,h⟩ := nameOperand_sound h (ghostAt pc 0) n true; exact nameOperand_sound h _ _ true
   case h_4 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
+  case h_5 t _ m _ =>
+    split
+    · obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) t; exact name_sound h _ _
+    · exact name_sound h _ _
   all_goals exact name_sound h _ _
 
 /-- Negation or normalization of a one-bit value. -/
@@ -405,10 +463,22 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
   | .alu op w d n m => do
     guard (n ≠ .sp ∧ m ≠ .sp ∧ divOK p a w n m op = true)
     put a d (aluVal op w (a.reg n) (a.reg m))
+  | .shiftImm op w d n k => do
+    guard (n ≠ .sp)
+    put a d (aluVal op w (a.reg n) (.lit (k.zeroExtend 64)))
   | .addShift .w64 d n m k => do
     guard (n ≠ .sp ∧ m ≠ .sp)
     put a d (sumVal (a.reg n) (a.reg m) k.toNat)
-  | .addShift .w32 d .. | .addImm _ .w32 d .. | .mvn _ d _ | .fromF _ d _ | .fcvtz _ _ _ d _ => do
+  | .addShift .w32 d .. | .addImm true .w32 d .. | .mvn .w32 d _ => do
+    guard (d ≠ .sp)
+    put a d (.bits .u32Any .u32Any)
+  | .addImm false .w32 d n k => do
+    guard (d ≠ .sp ∧ n ≠ .sp)
+    put a d (displaceW a.edges (a.reg n) (k.zeroExtend 64))
+  | .mvn .w64 d n => do
+    guard (n ≠ .sp)
+    put a d (match a.reg n with | .lit k => .lit (~~~k) | _ => .top)
+  | .fromF _ d _ | .fcvtz _ _ _ d _ => do
     guard (d ≠ .sp)
     put a d .top
   | .addImm sub .w64 d n k =>
@@ -427,7 +497,7 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     put a d (a.reg n)
   | .mov .w32 d n => do
     guard (n ≠ .sp)
-    put a d (narrow a.edges 1 (a.reg n))
+    put (project (a.reg n) a) d (narrow a.edges 1 (a.reg n))
   | .extend op d n => do
     guard (n ≠ .sp)
     put a d (match op with
@@ -456,6 +526,10 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     guard (n ≠ .xzr)
     let pl ← place p a n (k.toNat*op.shape.1) op.shape.1 op.shape.2.1
     if op.shape.2.1 then return a.wrote pl op.shape.1 (a.reg t) else put a t (loadVal a pl op.shape.1 op.shape.2.2)
+  | .mem op t n (.index m scale) => do
+    guard (n ≠ .xzr)
+    let pl ← placeIndex p a n m (if scale then op.shape.1 else 1) op.shape.1 op.shape.2.1
+    if op.shape.2.1 then return a.wrote pl op.shape.1 (a.reg t) else put a t (loadVal a pl op.shape.1 op.shape.2.2)
   | .ldrQ t n (.scaled k) => do
     guard (n ≠ .xzr ∧ t ∉ savedV)
     let _ ← place p a n (k.toNat*16) 16 false
@@ -468,6 +542,11 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     let size := w.bits/8
     guard (n ≠ .xzr ∧ (store = true ∨ t ∉ savedV))
     let pl ← place p a n (k.toNat*size) size store
+    return if store then a.wrote pl size .top else a
+  | .memF w store t n (.index m scale) => do
+    let size := w.bits/8
+    guard (n ≠ .xzr ∧ (store = true ∨ t ∉ savedV))
+    let pl ← placeIndex p a n m (if scale then size else 1) size store
     return if store then a.wrote pl size .top else a
   | .madd sub w d n m r => do
     guard (n ≠ .sp ∧ m ≠ .sp ∧ r ≠ .sp)
@@ -507,19 +586,24 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     refine ⟨safe,_,?_,?_, ht.putX (alu_sound (h.reg _ hn) (h.reg _ hm) op w) put'⟩
     · simp only [step,guard,valid,g,ite_true]; rfl
     · simp
+  case shiftImm op w d n k =>
+    simp [guard,Option.bind_eq_some_iff] at ok
+    simp [DivSafe,step,guard,valid]
+    exact ht.putX (alu_sound (h.reg _ ok.1) (z := .lit _) rfl op w) ok.2
   case addShift w d n m k =>
     cases w <;> simp [guard,Option.bind_eq_some_iff] at ok
     · simp [DivSafe,step,guard,valid]
-      exact ht.putX (v := .top) trivial ok.2
+      exact ht.putX (word_sound _ _) ok.2
     obtain ⟨⟨hn,hm⟩,ok⟩ := ok
     refine ⟨trivial,_,?_,?_, ht.putX (sum_sound (h.reg _ hn) (h.reg _ hm) k.toNat) ok⟩
     · simp [step,guard,valid,clip]
     · simp
   case addImm sub w d n k =>
-    cases w <;> simp only at ok
-    · simp [guard,Option.bind_eq_some_iff] at ok
-      simp [DivSafe,step,guard,valid]
-      exact ht.putX (v := .top) trivial ok.2
+    cases w
+    · cases sub <;> simp [guard,Option.bind_eq_some_iff] at ok <;> simp [DivSafe,step,guard,valid]
+      · exact ht.putX (displaceW_sound h (h.reg _ ok.1.2) _) ok.2
+      · exact ht.putX (word_sound _ _) ok.2
+    simp only at ok
     split at ok
     · rename_i pair
       obtain ⟨rfl,rfl⟩ := pair
@@ -584,7 +668,7 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
   case mov w d n =>
     cases w <;> simp [guard,Option.bind_eq_some_iff] at ok
     · simp [DivSafe,step,guard,valid]
-      exact ht.putX (narrow_sound h (h.reg _ ok.1) (.inl rfl)) ok.2
+      exact (project_sound ht _).putX (narrow_sound h (h.reg _ ok.1) (.inl rfl)) ok.2
     · simp [DivSafe,step,guard,valid,clip]
       exact ht.putX (h.reg _ ok.1) ok.2
   case movz =>
@@ -624,7 +708,15 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     simp [guard,Option.bind_eq_some_iff] at ok
     simp [DivSafe,step,guard,valid]
     exact ht.putX (select_sound h ok.1.1 ok.1.2) ok.2
-  case fromF | fcvtz | mvn =>
+  case mvn w d n =>
+    cases w <;> simp [guard,Option.bind_eq_some_iff] at ok <;> simp [DivSafe,step,guard,valid]
+    · exact ht.putX (word_sound _ _) ok.2
+    · apply ht.putX _ ok.2
+      have hv := h.reg n ok.1
+      cases eq : a.reg n <;> try exact True.intro
+      rw [eq,Value.den] at hv
+      rw [hv]; rfl
+  case fromF | fcvtz =>
     simp [guard,Option.bind_eq_some_iff] at ok
     simp [DivSafe,step,guard,valid]
     exact ht.putX (v := .top) trivial ok.2
@@ -665,9 +757,20 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     simp [DivSafe,step,guard,valid]
     exact ⟨rfl,ht.putQ (by assumption)⟩
   case mem op t n off =>
-    cases off <;> simp [guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨nb,pl,good,ok⟩ := ok
-    have ⟨addr,span⟩ := scaled_sound wf he h nb good
+    have size : 0 < op.shape.1 ∧ op.shape.1 ≤ 8 := by
+      clear ok; cases op <;> simp [Access.shape] <;> rename_i w <;> cases w <;> decide
+    have ⟨pos,pl,addr,span,ok⟩ : ∃ pos pl, address im s n off op.shape.1 op.shape.2.1 = some pos ∧
+        Span im a s pos op.shape.1 op.shape.2.1 pl ∧
+        (if op.shape.2.1 then some (a.wrote pl op.shape.1 (a.reg t)) else put a t (loadVal a pl op.shape.1 op.shape.2.2)) = some b := by
+      cases off <;> simp only [guard,pure,Option.bind_eq_bind,Option.bind_eq_some_iff] at ok <;> try contradiction
+      · obtain ⟨_,nb,pl,good,ok⟩ := ok
+        simp at nb
+        have ⟨addr,span⟩ := scaled_sound wf he h nb good
+        exact ⟨_,pl,addr,span,ok⟩
+      · obtain ⟨_,nb,pl,good,ok⟩ := ok
+        simp at nb
+        have ⟨addr,span⟩ := index_sound wf he h nb size.1 good
+        exact ⟨_,pl,addr,span,ok⟩
     have nt : t ≠ .sp := by rintro rfl; simp [Arm64Insn.valid] at valid
     cases isStore : op.shape.2.1 <;> rw [isStore] at addr
     · simp [isStore] at ok
@@ -675,7 +778,7 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
       simp only [step,guard,valid,ite_true,addr,pure,Option.bind_eq_bind,Option.bind_some,isStore, Bool.false_eq_true,ite_false]
       refine ⟨trivial,_,rfl,by simp,ht.putX ?_ ok⟩
       cases sx : op.shape.2.2
-      · exact loadVal_sound h span (by cases op <;> simp [Access.shape] <;> rename_i w <;> cases w <;> decide)
+      · exact loadVal_sound h span size.2
       · simp only [loadVal,ite_true]; trivial
     · simp [isStore] at ok
       subst b
@@ -686,9 +789,16 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
       rw [show ((s.read t).zeroExtend 128).truncate 64 = s.read t by simp [BitVec.truncate,BitVec.zeroExtend]]
       exact h.reg t nt
   case memF w store t n off =>
-    cases off <;> simp [guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨⟨nb,hd⟩,pl,good,rfl⟩ := ok
-    have ⟨addr,span⟩ := scaled_sound wf he h nb good
+    have ⟨hd,pos,pl,addr,span,eq⟩ : (store = false → t ∉ savedV) ∧ ∃ pos pl, address im s n off (w.bits/8) store = some pos ∧
+        Span im a s pos (w.bits/8) store pl ∧ b = if store then a.wrote pl (w.bits/8) .top else a := by
+      cases off <;> simp [guard,Option.bind_eq_some_iff] at ok
+      · obtain ⟨⟨nb,hd⟩,pl,good,rfl⟩ := ok
+        have ⟨addr,span⟩ := scaled_sound wf he h nb good
+        exact ⟨hd,_,pl,addr,span,rfl⟩
+      · obtain ⟨⟨nb,hd⟩,pl,good,rfl⟩ := ok
+        have ⟨addr,span⟩ := index_sound wf he h nb (by cases w <;> decide) good
+        exact ⟨hd,_,pl,addr,span,rfl⟩
+    subst b
     cases store <;> simp [DivSafe,step,guard,valid,addr] at hd ⊢
     · exact ⟨rfl,ht.putQ hd⟩
     · exact ⟨rfl,ht.wrote wf he span fun _ => trivial⟩

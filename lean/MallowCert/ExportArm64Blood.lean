@@ -14,7 +14,7 @@ private def types := [``Arm64Reg, ``Arm64VReg, ``Arm64Cond, ``Arm64Width, ``Alu,
 /-- Definitions in dependency order, with the visibility of their Blood form. -/
 private def functions := [
   (``Arm64Reg.code, true), (``Arm64VReg.code, true), (``Arm64Cond.code, true), (``Arm64Width.sf, false),
-  (``Arm64Width.bits, true), (``Arm64Width.ft, false), (``Alu.opcode, false), (``Ext.opcode, false),
+  (``Arm64Width.bits, true), (``Arm64Width.ft, false), (``Alu.opcode, false), (``Alu.shift, false), (``Ext.opcode, false),
   (``Neon.opcode, false), (``BitOp.opcode, false), (``Vec8.opcode, false), (``Offset.encode, false), (``Access.opcode, false), (``ScalarFP.opcode, false),
   (``FPUnary.opcode, false), (``FPExpr.encode, false), (``Arm64.r3, false), (``Arm64.wide, false),
   (``encodeArm64, false), (``Offset.valid, false), (``Arm64Insn.valid, false)]
@@ -94,7 +94,7 @@ private def matchText (scrutinee pad : String) (arms : List (String × String)) 
 
 private def infixOps : List (Name × String) := [
   (``BEq.beq, "=="), (``bne, "!="), (``LT.lt, "<"), (``Bool.and, "&&"), (``Bool.or, "||"),
-  (``HOr.hOr, "|"), (``HXor.hXor, "^"), (``HShiftLeft.hShiftLeft, "<<"), (``HMul.hMul, "*")]
+  (``HOr.hOr, "|"), (``HAnd.hAnd, "&"), (``HSub.hSub, "-"), (``HXor.hXor, "^"), (``HShiftLeft.hShiftLeft, "<<"), (``HMul.hMul, "*")]
 
 private def flat := [``Bool.and, ``Bool.or, ``HOr.hOr]
 

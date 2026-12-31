@@ -66,6 +66,7 @@ def aluResult (w : Arm64Width) (l r : X) (op : Alu) : X :=
   let k := b.toNat % w.bits
   clip w (match op with
     | .add => a + b | .sub => a - b | .mul => a * b
+    | .umulh => BitVec.ofNat 64 (a.toNat * b.toNat / 2^64)
     | .and => a &&& b | .orr => a ||| b | .eor => a ^^^ b
     | .lsl => a <<< k | .lsr => a >>> k | .asr => (signed w a).sshiftRight k
     | .udiv => a / b | .sdiv => (signed w a).sdiv (signed w b))
@@ -254,6 +255,7 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   | .alu op w d n m =>
     guard (!(op == .udiv || op == .sdiv) || clip w (r m) != 0)
     return t.put d (aluResult w (r n) (r m) op)
+  | .shiftImm op w d n k => return t.put d (aluResult w (r n) (k.zeroExtend 64) op)
   | .addShift w d n m k =>
     return write w d (r n + (r m <<< k.toNat))
   | .adjustSP sub m => return { t with sp := if sub then s.sp - r m else s.sp + r m }

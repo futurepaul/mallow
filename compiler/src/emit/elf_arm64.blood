@@ -18,6 +18,7 @@ priv struct ArmObject {
     symbols: Vec<ElfSymbol>
     indices: Map<str, u32>
     fixes: Vec<ArmFix>
+    cfg: Arm64CfgReport = Arm64CfgReport {}
 }
 
 priv fn ArmObject.new() -> ArmObject {
@@ -136,6 +137,7 @@ priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.Ir
             require_encoding(!code.insns.any({ i => i is .Bl { .. } | .Brk { .. } }),
                 "bounded ARM64 procedure '${pr.name}' cannot contain calls or trapping checks")?
         }
+        cfg_proc(mut obj.cfg, ir.index, pr, arm_name(mi, pr.name), code, scope, mi)?
         arm_append(mut obj, code.link()?)?
         require_encoding(obj.text.len() <= 2147483647, "A64 text too large")?
         defs.push(ElfSymbol { name: arm_name(mi, pr.name), exported: mi == 0 && pr.is_export, section: 1, value, size: obj.text.len() - value })
@@ -435,11 +437,10 @@ pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) ->
 
 /// Produce an independently scoped source policy and the matching object.
 /// The single-module path preserves the existing wire and object layout.
-pub fn arm64_linked_artifact(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, shared: Map<str, u64> = Map.new())
+priv fn arm64_linked_artifact(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, shared: Map<str, u64> = Map.new())
     -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { ElfEmitError } {
-    let part = arm_link(modules, format, [], shared)?
-    arm_finish(mut part.obj, part.defs)?
-    (part.policy.clone(), arm_certificate(part.obj)?, arm_image(part.obj, format)?)
+    let (policy, cert, bytes, _) = arm64_cfg_artifact(modules, format, shared)?
+    (move policy, move cert, move bytes)
 }
 
 priv fn arm_image(obj: ArmObject, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
@@ -518,9 +519,8 @@ priv fn emit_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Format)
 
 pub fn certify_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, shared: Map<str, u64> = Map.new()) -> Vec<u8>
     needs { mallow.verify.MwCert } fails { ElfEmitError } {
-    let (policy, cert, bytes) = arm64_linked_artifact(modules, format, shared)?
-    let status = mallow.verify.check_arm64_object_inproc(policy, cert, bytes)
-    if !(status is .Ok) { fail ElfEmitError { message: mallow.verify.mach_check_error(status) } }
+    let (policy, cert, bytes, cfg) = arm64_cfg_artifact(modules, format, shared)?
+    check_arm64_artifact(policy, cert, bytes, cfg)?
     bytes
 }
 
@@ -633,8 +633,7 @@ priv fn mixed_arm64(modules: Vec<mallow.ir.IrModule>, format: Arm64Format) -> ma
         obj = part.obj.clone()
         defs = part.defs.clone()
         arm_finish(mut part.obj, part.defs)?
-        let status = mallow.verify.check_arm64_object_inproc(part.policy, arm_certificate(part.obj)?, arm_image(part.obj, format)?)
-        if !(status is .Ok) { fail ElfEmitError { message: mallow.verify.mach_check_error(status) } }
+        check_arm64_artifact(part.policy, arm_certificate(part.obj)?, arm_image(part.obj, format)?, part.obj.cfg)?
         checked = .Some(part.obj.clone())
     }
 

@@ -55,6 +55,11 @@ pub struct Arm64Code {
     targets: Map<u64, str>
     // Assembler text without a typed form. Only the GAS printer accepts it.
     raw: Map<u64, str>
+    // Physical pass only. No liveness facts cross the wire.
+    homes: Vec<Arm64HomePair> = []
+    block_pc: Vec<u32> = []
+    op_pc: Vec<u32> = []
+    exit_pc: Vec<u32> = []
 }
 
 pub fn Arm64Code.new() -> Arm64Code {
@@ -673,7 +678,9 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     b.label_seq = 0
     b.conds = Map.new()
     b.code = Arm64Code.new()
+    b.code.op_pc = Vec.filled(pr.ops.len(), 0u32)
     arm64_body(mut b, params, elided)
+    b.code.homes = b.homes.clone()
     b.code
 }
 
@@ -857,6 +864,7 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
     arm64_prologue(mut b, !b.is_leaf)
     for bi in 0..b.pr.blocks.len() {
         if b.recording { arm64_record_block(mut b, bi) }
+        else { b.code.block_pc.push(if bi == 0 { 0 } else { b.code.insns.len().to_u32() }) }
         if bi == 0 {
             arm64_enter(mut b, params)
             if b.pr.is_export && !(b.pr.kind is .Unsafe) {
@@ -1285,6 +1293,7 @@ priv fn emit_arm64_block(mut b: Arm64Builder, bi: u64, elided: Set<u64>) {
     let start = blk.op_start.to_u64()
     let end = start + blk.op_len.to_u64()
     for oi in start..end {
+        if !b.recording { b.code.op_pc[oi] = b.code.insns.len().to_u32() }
         if elided.contains(oi) { continue }
         let op = b.pr.ops[oi].clone()
         arm64_step(mut b)
@@ -1309,6 +1318,7 @@ priv fn emit_arm64_block(mut b: Arm64Builder, bi: u64, elided: Set<u64>) {
             emit_arm64_op(mut b, op)
         }
     }
+    if !b.recording { b.code.exit_pc.push(b.code.insns.len().to_u32()) }
     emit_arm64_exit(mut b, bi)
 }
 

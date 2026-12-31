@@ -1,0 +1,855 @@
+import MallowCert.Core.CfgTv
+import MallowCert.Arm64Object
+
+namespace MallowCert.Arm64
+open Core.CfgTv
+namespace Cfg
+
+deriving instance DecidableEq for Ext
+
+/-- Scalar algebra for ARM64 register words. Immediate arithmetic has its
+    own node because the ISA clips after the operation. -/
+inductive Op where
+  | alu (op : Alu) (w : Arm64Width)
+  | bitop (op : BitOp) (w : Arm64Width)
+  | lanes (op : Vec8)
+  | addShift (k : Nat)
+  | imm (sub : Bool) (w : Arm64Width)
+  | ext (op : Ext)
+  | narrow
+  | bit (xor : Bool)
+  | inv (w : Arm64Width)
+  | cmp (c : Arm64Cond)
+  | tst (c : Arm64Cond)
+  | choose
+  | combine (sub : Bool) (w : Arm64Width)
+  | andThen | orElse | neg
+  deriving DecidableEq, Repr
+
+abbrev E := Term Op
+abbrev H := Home R
+abbrev Cert := BlockHomeCert R
+abbrev Proc := CfgIrProc Op
+
+def eval : Op → X → X → X → X
+  | .alu op w, x,y,_ => aluResult w x y op
+  | .bitop op w, x,_,_ => bitResult op w x
+  | .lanes op, x,_,_ => (vec8Result op (x.zeroExtend 128)).truncate 64
+  | .addShift k, x,y,_ => x + (y <<< k)
+  | .imm sub w, x,y,_ => clip w (if sub then x-y else x+y)
+  | .ext e, x,_,_ => extend x e
+  | .narrow, x,_,_ => clip .w32 x
+  | .bit xor, x,_,_ => clip .w32 (if xor then x ^^^ 1 else x &&& 1)
+  | .inv w, x,_,_ => clip w (~~~x)
+  | .cmp c, x,y,_ => if (flags .w64 false x y).holds c then 1 else 0
+  | .tst c, x,_,_ => if (flags .w32 true x 255).holds c then 1 else 0
+  | .choose, x,y,z => if x != 0 then y else z
+  | .combine sub w, x,y,z => clip w (if sub then z-x*y else z+x*y)
+  | .andThen, x,y,_ => if x != 0 && y != 0 then 1 else 0
+  | .orElse, x,y,_ => if x != 0 || y != 0 then 1 else 0
+  | .neg, x,_,_ => if x == 0 then 1 else 0
+
+def zero : E := .lit 0
+
+def mk (o : Op) (x y z : E) : E :=
+  match x,y,z with
+  | .lit a,.lit b,.lit c => .lit (eval o a b c)
+  | _,_,_ => .app o x y z
+
+@[simp] theorem mk_eval (v r : Values) (o x y z) :
+    (mk o x y z).eval eval v r = eval o (x.eval eval v r) (y.eval eval v r) (z.eval eval v r) := by
+  unfold mk; split <;> rfl
+
+def un (o : Op) (x : E) := mk o x zero zero
+def bin (o : Op) (x y : E) := mk o x y zero
+
+/-- Complementary condition codes share one test node with swapped exits. -/
+def positive : Arm64Cond → Arm64Cond × Bool
+  | .ne => (.eq,false) | .hs => (.lo,false) | .ls => (.hi,false)
+  | .ge => (.lt,false) | .le => (.gt,false) | .pl => (.mi,false)
+  | .vc => (.vs,false) | c => (c,true)
+
+theorem positive_ok (c : Arm64Cond) (f : NZCV) :
+    f.holds c = (f.holds (positive c).1 == (positive c).2) := by
+  cases c <;> simp [positive,NZCV.holds] <;> cases f <;> simp_all <;> grind
+
+def branchPlan (x : E) (y n : Plan Op) : Plan Op :=
+  match x with
+  | .app .andThen a b _ => branchPlan a (branchPlan b y n) n
+  | .app .orElse a b _ => branchPlan a y (branchPlan b y n)
+  | .app .neg a _ _ => branchPlan a n y
+  | .app (.cmp c) a b _ =>
+    let p := positive c
+    let t := bin (.cmp p.1) a b
+    if p.2 then .test t y n else .test t n y
+  | _ => .test (bin (.cmp .eq) x zero) n y
+
+def mirror : Arm64Cond → Arm64Cond
+  | .lt => .gt | .gt => .lt | .ge => .le | .le => .ge
+  | .lo => .hi | .hi => .lo | .hs => .ls | .ls => .hs
+  | c => c
+
+/-- IR word operations expressed in the target algebra, independently of
+    which instruction or register the compiler chose. -/
+def materialize : E → E
+  | .app .andThen a b _ => bin (.alu .and .w64)
+      (bin (.cmp .ne) (materialize a) zero) (bin (.cmp .ne) (materialize b) zero)
+  | .app .orElse a b _ => bin (.alu .orr .w64)
+      (bin (.cmp .ne) (materialize a) zero) (bin (.cmp .ne) (materialize b) zero)
+  | .app .neg a _ _ => bin (.cmp .eq) (materialize a) zero
+  | x => x
+
+def source (o : Op) (x y z : E) : E := Id.run do
+  match o with
+  | .alu op w =>
+    let (a,b) := if (op == .add || op == .and || op == .eor) && (x matches .lit _) &&
+        !(y matches .lit _) then (y,x) else (x,y)
+    if let .lit k := b then
+      let word := clip w k
+      let delta := (signed w word).toInt
+      if (op == .add || op == .sub) && delta.natAbs ≤ 4095 then
+        return bin (.imm ((op == .sub) != (delta < 0)) w) a (.lit (BitVec.ofNat 64 delta.natAbs))
+      if op == .and then
+        if word == 1 then return un (.bit false) a
+        if word == 255 then return un (.ext .uxtb) a
+        if word == 65535 then return un (.ext .uxth) a
+        if word == 0xffffffff then return un .narrow a
+      if op == .eor && word == 1 && w == .w32 then return un (.bit true) a
+      if op == .lsl || op == .lsr || op == .asr then
+        return bin o a (.lit (BitVec.ofNat 64 (word.toNat % w.bits)))
+    return bin o x y
+  | .cmp c =>
+    if let .lit k := x then
+      if k.toNat ≤ 4095 && !(y matches .lit _) then return bin (.cmp (mirror c)) y x
+    return bin o x y
+  | .choose =>
+    if let .app (.cmp _) .. := x then return mk .choose x y z
+    return mk .choose (bin (.cmp .ne) (materialize x) zero) y z
+  | _ => return mk o x y z
+
+structure Sym where
+  reg : R → Option E := fun _ => none
+  slot : Nat → Option E := fun _ => none
+  cc : Option (Arm64Cond → E) := none
+  -- Low word of the caller-clobbered scratch vector used for scalar popcnt.
+  vec : Option E := none
+
+def Sym.get (a : Sym) (n : R) : Option E :=
+  if n == .xzr then some zero else if n == .sp then none else a.reg n
+
+def Sym.read (a : Sym) : H → Option E
+  | .reg n => a.get n
+  | .frameSlot i => a.slot i
+  | .imm x => some (.lit x)
+
+def Sym.put (a : Sym) (d : R) (x : Option E) : Sym :=
+  {a with reg := fun n => if n == d then x else a.reg n}
+
+def Sym.reset (a : Sym) : Sym := {a with slot := fun _ => none, vec := none}
+
+def seed (hs : Bindings R) : Sym :=
+  let lookup := fun (loc : H) => (hs.find? (·.2 == loc)).map (fun p => Term.input p.1)
+  {reg := fun n => lookup (.reg n), slot := fun i => lookup (.frameSlot i)}
+
+def value (s : State) : H → X
+  | .reg n => s.read n
+  | .frameSlot i => word s.bytes (s.sp.toNat + 8*i)
+  | .imm x => x
+
+structure Agrees (v r : Values) (a : Sym) (s : State) : Prop where
+  get : ∀ {n x}, a.get n = some x → s.read n = x.eval eval v r
+  slot : ∀ {i x}, a.slot i = some x → word s.bytes (s.sp.toNat + 8*i) = x.eval eval v r
+  flags : ∀ {f}, a.cc = some f → ∀ c, (f c).eval eval v r = if s.nzcv.holds c then 1 else 0
+  vec : ∀ {x}, a.vec = some x → (s.v .v16).truncate 64 = x.eval eval v r
+
+def jump (pc : Nat) (k : Int) : Option Nat :=
+  if 0 ≤ (pc : Int)+k then some ((pc : Int)+k).toNat else none
+
+abbrev Out := Transfer Op Sym
+
+def write (a : Sym) (pc : Nat) (d : R) (x : E) : Option Out :=
+  if d == .sp then none else some (.next (pc+1) (a.put d (some x)))
+
+def withFlags (a : Sym) (pc : Nat) (f : Arm64Cond → E) : Out :=
+  .next (pc+1) {a with cc := some f}
+
+def fork (a : Sym) (pc : Nat) (c : Arm64Cond) (k : Int) (f : Arm64Cond → E) : Option Out := do
+  let j ← jump pc k
+  let p := positive c
+  return .test (f p.1) (if p.2 then j else pc+1) (if p.2 then pc+1 else j) a
+
+def passed (n : Nat) := regs.take n
+
+/-- Only words used as spill homes need to be private across calls. -/
+def spill (cert : Cert) (j : Nat) : Bool :=
+  cert.homes.contains (some (.frameSlot j))
+
+def afterCall (cert : Cert) (a : Sym) (k : Nat) : Sym :=
+  {reg := fun d => if d == .x0 then some (.reply k) else if d ∈ savedX then a.reg d else none,
+   slot := fun j => if spill cert j then a.slot j else none}
+
+def memArgs (a : Sym) (off : Offset) (bytes : Nat) : Option (E × Nat × Nat) := do
+  match off with
+  | .scaled k => return (zero,1,k.toNat*bytes)
+  | .index n scale => return (← a.get n,if scale then bytes else 1,0)
+  | _ => failure
+
+def memStep (a : Sym) (pc k : Nat) (op : Access) (d n : R) (off : Offset) : Option Out := do
+  guard (d ≠ .sp)
+  if n == .sp then
+    let .scaled i := off | failure
+    match op with
+    | .ldr .w64 => return .next (pc+1) (a.put d (a.slot i.toNat))
+    | .str .w64 =>
+      return .next (pc+1) {a with slot := fun j => if j == i.toNat then a.get d else a.slot j}
+    | _ => failure
+  else
+    let base ← a.get n
+    let (idx,scale,disp) ← memArgs a off op.shape.1
+    if op.shape.2.1 then
+      return .effect (.store op.shape.1 scale disp) [base,idx,← a.get d] (pc+1) a.reset
+    else
+      return .effect (.load op.shape.1 op.shape.2.2 scale disp) [base,idx] (pc+1)
+        (a.put d (some (.reply k)))
+
+def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) : Option Out := do
+  match i with
+  | .alu op w d n m => write a pc d (bin (.alu op w) (← a.get n) (← a.get m))
+  | .bitop op w d n => write a pc d (un (.bitop op w) (← a.get n))
+  | .fp w d (.bits n) =>
+    guard (d = .v16)
+    let x ← a.get n
+    return .next (pc+1) {a with vec := some (if w == .w32 then un .narrow x else x)}
+  | .vec8 op d n =>
+    guard (d = .v16 ∧ n = .v16)
+    return .next (pc+1) {a with vec := some (un (.lanes op) (← a.vec))}
+  | .fromF w d n =>
+    guard (n = .v16 ∧ w = .w32)
+    write a pc d (un .narrow (← a.vec))
+  | .addShift .w64 d n m k => write a pc d (bin (.addShift k.toNat) (← a.get n) (← a.get m))
+  | .adrp d name =>
+    guard (d ≠ .sp)
+    return .effect (.reloc name false) [] (pc+1) (a.put d (some (.reply req.1)))
+  | .addLo12 d n name =>
+    guard (d ≠ .sp)
+    let x ← a.get n
+    return .effect (.reloc name true) [] (pc+1)
+      (a.put d (some (bin (.alu .add .w64) x (.reply req.1))))
+  | .shiftImm op w d n k => write a pc d (bin (.alu op w) (← a.get n) (.lit (k.zeroExtend 64)))
+  | .mvn w d n => write a pc d (un (.inv w) (← a.get n))
+  | .bitOne xor d n => write a pc d (un (.bit xor) (← a.get n))
+  | .extend e d n => write a pc d (un (.ext e) (← a.get n))
+  | .madd sub w d n m b => write a pc d (mk (.combine sub w) (← a.get n) (← a.get m) (← a.get b))
+  | .addImm sub w d n k =>
+    if d == .sp && n == .sp then return .next (pc+1) a.reset
+    -- MOV X29,SP is the ADD-immediate alias in the byte decoder.
+    if n == .sp && d == .x29 then return .next (pc+1) (a.put d none)
+    write a pc d (bin (.imm sub w) (← a.get n) (.lit (k.zeroExtend 64)))
+  | .mov w d n =>
+    if n == .sp && d == .x29 then return .next (pc+1) (a.put d none)
+    let x ← a.get n
+    write a pc d (if w == .w32 then un .narrow x else x)
+  | .movz w d k hw => write a pc d (.lit (clip w (BitVec.ofNat 64 k.toNat <<< (hw.toNat*16))))
+  | .movk w d k hw =>
+    let .lit x ← a.get d | failure
+    let j := hw.toNat*16
+    write a pc d (.lit (clip w ((x &&& ~~~(65535#64 <<< j)) ||| (BitVec.ofNat 64 k.toNat <<< j))))
+  | .cmp .w64 n m =>
+    let x ← a.get n
+    let y ← a.get m
+    return withFlags a pc (fun c => bin (.cmp c) x y)
+  | .cmpImm .w64 n k =>
+    let x ← a.get n
+    return withFlags a pc (fun c => bin (.cmp c) x (.lit (k.zeroExtend 64)))
+  | .tstByte n =>
+    let x ← a.get n
+    return withFlags a pc (fun c => un (.tst c) x)
+  | .cset _ d c =>
+    let f ← a.cc
+    write a pc d (f c)
+  | .csel .w64 d n m c =>
+    let f ← a.cc
+    write a pc d (mk .choose (f c) (← a.get n) (← a.get m))
+  | .bCond c k => fork a pc c k.toInt (← a.cc)
+  | .cbz .w64 n k | .cbnz .w64 n k =>
+    let x ← a.get n
+    let j ← jump pc k.toInt
+    let z := if let .cbz .. := i then true else false
+    return .test (bin (.cmp .eq) x zero) (if z then j else pc+1) (if z then pc+1 else j) a
+  | .b k => return .next (← jump pc k.toInt) a
+  | .bl name =>
+    guard (req.2 ≤ 8)
+    return .effect (.call name) (← (passed req.2).mapM a.get) (pc+1) (afterCall cert a req.1)
+  | .mem op d n off => memStep a pc req.1 op d n off
+  | .stp .. => return .next (pc+1) a.reset
+  | .ldp d n =>
+    guard (d ≠ .sp ∧ n ≠ .sp)
+    return .next (pc+1) ((a.reset.put d none).put n none)
+  | .ret => return .ret
+  | _ => failure
+
+/-- Call summaries quantify over arbitrary clobbers. Only AAPCS64 nonvolatiles
+    and the caller's private frame survive. BL itself must actually step. -/
+def transitions (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (t : State) : Prop :=
+  match i with
+  | .bl _ => (∃ u, step im s i = some u) ∧ t.pc = s.pc+4 ∧ t.sp = s.sp ∧
+      (∀ d ∈ savedX, t.read d = s.read d) ∧
+      ∀ j, spill cert j = true → word t.bytes (s.sp.toNat + 8*j) = word s.bytes (s.sp.toNat + 8*j)
+  | _ => step im s i = some t
+
+def silent : Arm64Insn → Prop
+  | .bl _ | .ret | .adrp .. | .addLo12 .. => False
+  | .mem _ _ n _ => n = .sp
+  | _ => True
+
+def observe (im : Image) (s : State) (i : Arm64Insn) (event : Event) (args : List X) : Prop :=
+  match i,event,args with
+  | .adrp _ sym, .reloc f false, [] | .addLo12 _ _ sym, .reloc f true, [] => sym = f
+  | .bl name, .call f, xs => name = f ∧ xs.length ≤ 8 ∧ xs = (passed xs.length).map s.read
+  | .mem op _ n off, .load size sx scale disp, [base,idx] =>
+    op.shape = (size,false,sx) ∧ n ≠ .sp ∧
+      address im s n off size false = some (base.toNat + idx.toNat*scale + disp)
+  | .mem op d n off, .store size scale disp, [base,idx,x] =>
+    op.shape.1 = size ∧ op.shape.2.1 = true ∧ n ≠ .sp ∧ s.read d = x ∧
+      address im s n off size true = some (base.toNat + idx.toNat*scale + disp)
+  | _,_,_ => False
+
+def response (im : Image) (s : State) (i : Arm64Insn) (t : State) : X :=
+  match i with
+  | .adrp _ sym => (im.resolve sym).getD 0 &&& 0xfffffffffffff000
+  | .addLo12 _ _ sym => (im.resolve sym).getD 0 &&& 4095
+  | .mem op _ n off =>
+    let size := op.shape.1
+    let val := s.load ((address im s n off size false).getD 0) size
+    if op.shape.2.2 then (val.truncate (size*8)).signExtend 64 else val.truncate 64
+  | _ => t.read .x0
+
+def model (im : Image) (cert : Cert) : MachineModel Op R State Sym Arm64Insn where
+  lang := ⟨eval,source,branchPlan⟩
+  abi := fun ids => if ids.length ≤ 8 then some (ids.zip ((passed ids.length).map Home.reg)) else none
+  result := .reg .x0
+  seed := seed
+  read := Sym.read
+  lift := lift cert
+  atPC := fun s pc => s.pc = im.base + 4 * pc
+  step := transitions im cert
+  value := value
+  holds := Agrees
+  silent := silent
+  returning := fun i => i matches .ret
+  observe := observe im
+  response := response im
+
+variable {v r : Values} {a : Sym} {s t : State} {im : Image} {pc : Nat} {cert : Cert}
+
+theorem seed_ok {hs} (h : Placed (model im cert) v hs s) : Agrees v r (seed hs) s := by
+  have found (loc : H) {x : E}
+      (hx : (hs.find? (·.2 == loc)).map (fun p => Term.input p.1) = some x) :
+      value s loc = x.eval eval v r := by
+    obtain ⟨p,hp,rfl⟩ := Option.map_eq_some_iff.mp hx
+    have eq := List.find?_some hp
+    change (p.2 == loc) = true at eq
+    rw [← beq_iff_eq.mp eq]
+    exact h p (List.mem_of_find?_eq_some hp)
+  constructor
+  · intro n x hx
+    by_cases z : n = .xzr
+    · simp [Sym.get,z] at hx; subst x; subst n; rfl
+    by_cases sp : n = .sp
+    · simp [Sym.get,sp] at hx
+    apply found (.reg n)
+    simpa [Sym.get,z,sp,seed] using hx
+  · exact fun {j x} hx => found (.frameSlot j) hx
+  · simp [seed]
+  · simp [seed]
+
+theorem Agrees.advance (h : Agrees v r a s) (p : Nat) : Agrees v r a {s with pc := p} :=
+  ⟨h.get,h.slot,h.flags,h.vec⟩
+
+theorem Agrees.stack (h : Agrees v r a s) {t : State}
+    (regs : t.x = s.x) (cc : t.nzcv = s.nzcv) : Agrees v r a.reset t := by
+  constructor
+  · intro n x hx
+    by_cases sp : n = .sp
+    · simp [Sym.get,sp] at hx
+    rw [show t.read n = s.read n by simp [State.read,sp,regs]]
+    exact h.get hx
+  · simp [Sym.reset]
+  · rw [cc]; exact h.flags
+  · simp [Sym.reset]
+
+theorem Agrees.put (h : Agrees v r a s) {d : R} (hd : d ≠ .sp) {x : Option E} {val : X}
+    (eq : ∀ e, x = some e → val = e.eval eval v r) : Agrees v r (a.put d x) (s.put d val) := by
+  constructor
+  · intro n e he
+    by_cases z : n = .xzr
+    · simp [Sym.get,z] at he; subst e; simp [State.read,z,zero,Term.eval]
+    by_cases sp : n = .sp
+    · simp [Sym.get,sp] at he
+    by_cases same : n = d
+    · subst n
+      simp [Sym.get,Sym.put,z,sp] at he
+      simpa [State.read,State.put,hd,z] using eq e he
+    have old := h.get (n := n) (x := e) (by simpa [Sym.put,Sym.get,z,sp,same] using he)
+    simp [State.read,State.put,hd,z,sp] at old ⊢
+    split <;> simp [same,old]
+  · simp [State.put,hd]; split <;> exact h.slot
+  · simp [State.put,hd]; split <;> exact h.flags
+  · simp [State.put,hd]; split <;> exact h.vec
+
+theorem Agrees.write (h : Agrees v r a s) {d : R} (hd : d ≠ .sp) {x : E} {val : X}
+    (eq : val = x.eval eval v r) : Agrees v r (a.put d (some x)) (s.put d val) :=
+  h.put hd (by intro _ hh; cases hh; exact eq)
+
+theorem Agrees.setFlags (h : Agrees v r a s) {f : Arm64Cond → E} {cc : NZCV}
+    (eq : ∀ c, (f c).eval eval v r = if cc.holds c then 1 else 0) :
+    Agrees v r {a with cc := some f} {s with nzcv := cc} :=
+  ⟨h.get,h.slot,(by intro _ hh; cases hh; exact eq),h.vec⟩
+
+theorem Agrees.setVec (h : Agrees v r a s) {x : E} {q : Q}
+    (eq : q.truncate 64 = x.eval eval v r) :
+    Agrees v r {a with vec := some x} (s.putV .v16 q) := by
+  refine ⟨h.get,h.slot,h.flags,?_⟩
+  intro y hy
+  cases hy
+  simpa [State.putV] using eq
+
+theorem lanes_low (op : Vec8) (q : Q) :
+    vec8Result op ((q.truncate 64).zeroExtend 128) = vec8Result op q := by
+  unfold vec8Result
+  simp
+
+theorem Agrees.args (h : Agrees v r a s) {ns xs} (ok : List.mapM a.get ns = some xs) :
+    xs.map (Term.eval eval v r) = ns.map s.read := by
+  induction ns generalizing xs with
+  | nil => simp at ok; simp [ok]
+  | cons n ns ih =>
+    simp [List.mapM_cons,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,ys,hy,rfl⟩ := ok
+    simp [ih hy,h.get hx]
+
+theorem Agrees.after (h : Agrees v r a s) {name k}
+    (run : transitions im cert s (.bl name) t) (reply : t.read .x0 = r k) :
+    Agrees v r (afterCall cert a k) t := by
+  obtain ⟨_,_,sp,keep,frame⟩ := run
+  constructor
+  · intro n x hx
+    by_cases z : n = .xzr
+    · simp [Sym.get,z] at hx; subst x; subst n; rfl
+    by_cases d : n = .x0
+    · simp [Sym.get,d,afterCall] at hx; subst x; exact d ▸ reply
+    by_cases ns : n ∈ savedX
+    · rw [keep n ns]
+      apply h.get
+      simpa [Sym.get,afterCall,z,d,ns] using hx
+    simp [Sym.get,afterCall,d,z,ns] at hx
+  · intro i x hx
+    simp only [afterCall] at hx
+    split at hx
+    · rename_i privateSlot
+      rw [sp,frame i privateSlot]
+      exact h.slot hx
+    · contradiction
+  · simp [afterCall]
+  · simp [afterCall]
+
+theorem jump_ok {k j} (base : s.pc = im.base + 4*pc) (ok : jump pc k = some j)
+    {take} (go : branch s take k = some t) :
+    t.pc = im.base + 4*(if take then j else pc+1) ∧ ∀ {a v r}, Agrees v r a s → Agrees v r a t := by
+  simp [jump] at ok
+  simp [branch,guard,Option.bind_eq_some_iff] at go
+  obtain ⟨_,rfl⟩ := go
+  refine ⟨?_,fun h => h.advance _⟩
+  cases take <;> simp <;> omega
+
+theorem agree_store (h : Agrees v r a s) (d : R) (i : Nat) :
+    Agrees v r {a with slot := fun j => if j == i then a.get d else a.slot j}
+      (s.store (s.sp.toNat+8*i) 8 ((s.read d).zeroExtend 128)) := by
+  refine ⟨h.get,?_,h.flags,h.vec⟩
+  intro j x hx
+  change word _ (s.sp.toNat + 8*j) = _
+  by_cases e : j = i
+  · subst j
+    rw [word_store,show ((s.read d).zeroExtend 128).truncate 64 = s.read d by simp]
+    exact h.get (by simpa using hx)
+  rw [word_same (f := s.bytes) (by
+    intro k hk
+    simp only [State.store]
+    split <;> first | omega | rfl)]
+  exact h.slot (by simpa [e] using hx)
+
+theorem addr_ok {n x off sz wr p idx scale disp} (h : Agrees v r a s)
+    (hx : a.get n = some x) (args : memArgs a off sz = some (idx,scale,disp))
+    (ok : address im s n off sz wr = some p) :
+    p = (x.eval eval v r).toNat + (idx.eval eval v r).toNat * scale + disp := by
+  cases off <;> simp [memArgs,Option.bind_eq_some_iff] at args
+  · obtain ⟨rfl,rfl,rfl⟩ := args
+    simp [address,guard,Option.bind_eq_some_iff,h.get hx] at ok
+    simp [zero,Term.eval,← ok.2.2]
+  · obtain ⟨j,hj,rfl,rfl,rfl⟩ := args
+    simp [address,guard,Option.bind_eq_some_iff,h.get hx,h.get hj] at ok
+    simpa using ok.2.2.2.symm
+
+set_option maxHeartbeats 1000000 in
+theorem mem_ok {op d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+    (ok : memStep a pc k op d n off = some tr)
+    (run : step im s (.mem op d n off) = some t) :
+    Accurate (model im cert) v r s (.mem op d n off) t k tr := by
+  simp [step,guard,Option.bind_eq_some_iff] at run
+  obtain ⟨_,p,hp,result⟩ := run
+  have inc : s.pc + 4 = im.base + 4*(pc+1) := by omega
+  by_cases sp : n = .sp
+  · subst n
+    cases off <;> simp [memStep,guard,Option.bind_eq_some_iff] at ok
+    rename_i i
+    cases op <;> try contradiction
+    all_goals rename_i w; cases w <;> simp at ok
+    all_goals
+      obtain ⟨hd,rfl⟩ := ok
+      simp [address,guard,Option.bind_eq_some_iff,State.read,Access.shape,Arm64Width.bits] at hp
+      obtain ⟨_,rfl⟩ := hp
+      simp [Access.shape] at result
+      subst t
+    · refine ⟨rfl,?_,(h.advance _).put hd ?_⟩
+      · simp [model,State.put,hd]; split <;> exact inc
+      · intro x hx; rw [Nat.mul_comm]; exact h.slot hx
+    · refine ⟨rfl,inc,?_⟩
+      rw [Nat.mul_comm]
+      rename_i units _
+      simpa [model,State.read,Arm64Width.bits] using agree_store (h.advance (s.pc+4)) d units.toNat
+  simp [memStep,guard,sp,Option.bind_eq_some_iff] at ok
+  obtain ⟨hd,x,hx,idx,scale,disp,args,ok⟩ := ok
+  have pos := addr_ok h hx args hp
+  cases store : op.shape.2.1 <;> simp [store,Option.bind_eq_some_iff] at ok result hp
+  · subst tr; subst t
+    refine ⟨?_,?_,?_⟩
+    · simp [model,observe,sp,hp,pos]
+      rw [← store]
+    · simp [model,State.put,hd]; split <;> exact inc
+    · intro reply
+      apply (h.advance _).write hd
+      simpa [model,response,hp,Term.eval] using reply
+  · obtain ⟨val,hv,rfl⟩ := ok
+    subst t
+    exact ⟨by simp [model,observe,sp,store,hp,pos,h.get hv],inc,fun _ => h.stack rfl rfl⟩
+
+theorem write_ok {d x tr val i k}
+    (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+    (quiet : silent i) (ok : write a pc d x = some tr)
+    (eq : val = x.eval eval v r) :
+    Accurate (model im cert) v r s i (({s with pc := s.pc+4} : State).put d val) k tr := by
+  simp [write] at ok
+  obtain ⟨hd,rfl⟩ := ok
+  refine ⟨quiet,?_,(h.advance _).write hd eq⟩
+  simp [model,State.put,hd]; split <;> simp <;> omega
+
+theorem clip_bool (w : Arm64Width) (p : Bool) :
+    clip w (if p then 1 else 0) = (if p then 1 else 0) := by
+  cases w <;> cases p <;> rfl
+
+theorem cmp_zero (x : X) : ((eval (.cmp .eq) x 0 0) != 0) = (x == 0) := by
+  simp [eval,flags,clip,NZCV.holds]; split <;> simp_all
+
+theorem branch_ok : (Language.mk eval source branchPlan).BranchCorrect := by
+  intro v r c y n
+  change (branchPlan c y n).follow eval v r =
+    if c.eval eval v r != 0 then y.follow eval v r else n.follow eval v r
+  have fallback (x : E) (yes no : Plan Op) :
+      (Plan.test (bin (.cmp .eq) x zero) no yes).follow eval v r =
+        if x.eval eval v r != 0 then yes.follow eval v r else no.follow eval v r := by
+    simp only [Plan.follow,bin,mk_eval,zero,Term.eval,cmp_zero]
+    by_cases h : x.eval eval v r = 0 <;> simp [h]
+  induction c generalizing y n with
+  | app o a b z ha hb hz =>
+    cases o <;> try exact fallback _ _ _
+    case andThen =>
+      rw [branchPlan,ha,hb]
+      cases x : (a.eval eval v r != 0) <;> cases t : (b.eval eval v r != 0) <;>
+        simp only [Term.eval,eval,x,t] <;> rfl
+    case orElse =>
+      rw [branchPlan,ha,hb]
+      cases x : (a.eval eval v r != 0) <;> cases t : (b.eval eval v r != 0) <;>
+        simp only [Term.eval,eval,x,t] <;> rfl
+    case neg =>
+      rw [branchPlan,ha]
+      by_cases x : a.eval eval v r = 0 <;> simp [Term.eval,eval,x]
+    case cmp code =>
+      rw [branchPlan]
+      dsimp only
+      have eq := positive_ok code (flags .w64 false (a.eval eval v r) (b.eval eval v r))
+      cases pol : (positive code).2 <;>
+        simp only [Bool.false_eq_true,↓reduceIte,Plan.follow,bin,mk_eval,Term.eval,eval,eq,pol] <;>
+        cases (flags .w64 false (a.eval eval v r) (b.eval eval v r)).holds (positive code).1 <;> rfl
+  | _ => exact fallback _ _ _
+
+set_option maxHeartbeats 4000000 in
+theorem lift_ok {i req tr}
+    (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
+    (ok : lift cert a pc i req = some tr) (run : transitions im cert s i t) :
+    Accurate (model im cert) v r s i t req.1 tr := by
+  have inc : s.pc + 4 = im.base + 4*(pc+1) := by omega
+  cases i <;> try exact mem_ok h base ok run
+  all_goals try solve | simp [lift] at ok
+  case bl name =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨hn,args,ha,rfl⟩ := ok
+    have len : (passed req.2).length = req.2 := by
+      rw [passed,List.length_take,show regs.length = 33 by rfl]; omega
+    exact ⟨by simp [model,observe,h.args ha,len,hn],run.2.1.trans inc,fun hx => h.after run hx⟩
+  case ret => simp [lift] at ok; subst tr; rfl
+  all_goals simp [transitions,step,guard,Option.bind_eq_some_iff] at run
+  case bitop =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,hw⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    simp only [un,mk_eval,h.get hx]
+    rfl
+  case fp w d expr =>
+    cases expr <;> simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨rfl,x,hx,rfl⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine ⟨trivial,inc,(h.advance _).setVec ?_⟩
+    cases w <;> simp [evalFP,un,eval,clip,h.get hx]
+  case vec8 =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨⟨rfl,rfl⟩,x,hx,rfl⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine ⟨trivial,inc,(h.advance _).setVec ?_⟩
+    simp only [un,mk_eval,eval,← h.vec hx,lanes_low]
+  case fromF =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨⟨rfl,rfl⟩,x,hx,hw⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    simp only [un,mk_eval,h.vec hx]
+    rfl
+  case adrp d sym =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨hd,rfl⟩ := ok
+    obtain ⟨_,p,hp,rfl⟩ := run
+    refine ⟨rfl,?_,?_⟩
+    · simp [model,State.put,hd]; split <;> exact inc
+    · intro reply
+      apply (h.advance _).write hd
+      simpa [model,response,hp,Term.eval] using reply
+  case addLo12 d n sym =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨hd,x,hx,rfl⟩ := ok
+    obtain ⟨_,p,hp,rfl⟩ := run
+    refine ⟨rfl,?_,?_⟩
+    · simp [model,State.put,hd]; split <;> exact inc
+    · intro reply
+      apply (h.advance _).write hd
+      simp [model,response,hp] at reply
+      simp only [bin,mk_eval,Term.eval,h.get hx,← reply]
+      rfl
+  case addShift w d n m k =>
+    cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,hw⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    simp only [bin,mk_eval,h.get hx,h.get hy]
+    rfl
+  case alu =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,hw⟩ := ok
+    obtain ⟨_,_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    simp only [bin,mk_eval,h.get hx,h.get hy]; rfl
+  case shiftImm | mvn | bitOne | extend =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,hw⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    simp only [bin,un,mk_eval,h.get hx]; rfl
+  case madd =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,z,hz,hw⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    simp only [mk_eval,h.get hx,h.get hy,h.get hz]; rfl
+  case addImm sub w d n k =>
+    obtain ⟨_,rfl⟩ := run
+    by_cases sp : d = .sp ∧ n = .sp
+    · obtain ⟨rfl,rfl⟩ := sp
+      simp [lift] at ok; subst tr
+      exact ⟨trivial,by simp [model,State.put,inc],h.stack (by simp [State.put]) (by simp [State.put])⟩
+    by_cases fp : n = .sp ∧ d = .x29
+    · obtain ⟨rfl,rfl⟩ := fp
+      simp [lift] at ok; subst tr
+      exact ⟨trivial,inc,(h.advance _).put (by decide) (by simp)⟩
+    simp [lift,sp,fp,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,hw⟩ := ok
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    simp only [bin,mk_eval,h.get hx]; rfl
+  case mov w d n =>
+    obtain ⟨_,rfl⟩ := run
+    by_cases fp : n = .sp ∧ d = .x29
+    · obtain ⟨rfl,rfl⟩ := fp
+      simp [lift] at ok; subst tr
+      exact ⟨trivial,inc,(h.advance _).put (by decide) (by simp)⟩
+    simp [lift,fp,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,hw⟩ := ok
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    cases w <;> simp [un,h.get hx,eval,clip]
+  case movz =>
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ ok ?_
+    · trivial
+    simp [Term.eval]
+  case movk d =>
+    obtain ⟨_,rfl⟩ := run
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,hw⟩ := ok
+    cases x <;> try contradiction
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    rw [h.get hx]; rfl
+  case cmp w _ _ =>
+    cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,rfl⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine ⟨trivial,inc,(h.advance (s.pc+4)).setFlags ?_⟩
+    intro c; simp only [bin,mk_eval,h.get hx,h.get hy]; rfl
+  case cmpImm w _ _ =>
+    cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,rfl⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine ⟨trivial,inc,(h.advance (s.pc+4)).setFlags ?_⟩
+    intro c; simp only [bin,mk_eval,h.get hx]; rfl
+  case tstByte =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,rfl⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine ⟨trivial,inc,(h.advance (s.pc+4)).setFlags ?_⟩
+    intro c; simp only [un,mk_eval,h.get hx]; rfl
+  case cset =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨f,hf,hw⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    rw [h.flags hf]; exact clip_bool _ _
+  case csel w d n m c =>
+    cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨f,hf,x,hx,y,hy,hw⟩ := ok
+    obtain ⟨_,rfl⟩ := run
+    refine write_ok h base ?_ hw ?_
+    · trivial
+    rw [mk_eval,h.flags hf]; cases s.nzcv.holds c <;> simp [clip,eval,h.get hx,h.get hy]
+  case stp =>
+    simp [lift] at ok; subst tr
+    obtain ⟨_,_,rfl⟩ := run
+    exact ⟨trivial,inc,h.stack rfl rfl⟩
+  case ldp d n =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨⟨hd,hn⟩,rfl⟩ := ok
+    obtain ⟨_,_,rfl⟩ := run
+    refine ⟨trivial,?_,?_⟩
+    · simp [model,State.put,hd,hn,inc]
+    · let q := s.load s.sp.toNat 16
+      have h1 := (h.advance (s.pc+4)).put hd (x := none) (val := q.truncate 64) (by simp)
+      have h2 := h1.put hn (x := none) (val := (q >>> 64).truncate 64) (by simp)
+      exact h2.stack rfl rfl
+  case b =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨j,hj,rfl⟩ := ok
+    obtain ⟨addr,keep⟩ := jump_ok base hj run.2
+    exact ⟨trivial,addr,keep h⟩
+  case bCond c k =>
+    simp [lift,fork,Option.bind_eq_some_iff] at ok
+    obtain ⟨f,hf,j,hj,rfl⟩ := ok
+    obtain ⟨addr,keep⟩ := jump_ok base hj run.2
+    refine ⟨trivial,?_,keep h⟩
+    simp only [model,h.flags hf]
+    rw [addr,positive_ok c]
+    cases (positive c).2 <;> cases s.nzcv.holds (positive c).1 <;> rfl
+  case cbz w n k | cbnz w n k =>
+    cases w <;> simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,j,hj,rfl⟩ := ok
+    obtain ⟨addr,keep⟩ := jump_ok base hj run.2
+    refine ⟨trivial,?_,keep h⟩
+    simp only [model,bin,mk_eval,zero,Term.eval,cmp_zero,← h.get hx]
+    rw [addr]
+    simp [clip]
+    try split <;> simp_all
+
+theorem sound (im : Image) (cert : Cert) : Sound (model im cert) where
+  branch := branch_ok
+  seed := seed_ok
+  read := by
+    intro v r a s h x ha ok
+    change Agrees v r a s at ha
+    cases h
+    · exact ha.get ok
+    · exact ha.slot ok
+    · cases ok; rfl
+  step := lift_ok
+
+def emptyImage : Image := {code := #[], stackLo := 0, stackHi := 0}
+
+theorem walk_image (im : Image) (code : Array Arm64Insn) (h : Cert) (fuel lower pc : Nat) (a : Sym) (p : Plan Op) :
+    walk (model im h) code h fuel lower pc a p = walk (model emptyImage h) code h fuel lower pc a p := by
+  induction fuel generalizing lower pc a p with
+  | zero => rfl
+  | succ n ih =>
+    rw [walk.eq_def,walk.eq_def]
+    simp only [ih]
+    rfl
+
+theorem check_image (im : Image) (ir : Proc) (code : Array Arm64Insn) (h : Cert) :
+    checkCfgTv (model im h) ir code h = checkCfgTv (model emptyImage h) ir code h := by
+  have eq : checkBlock (model im h) ir code h = checkBlock (model emptyImage h) ir code h := by
+    funext b
+    simp only [checkBlock,walk_image im]
+    rfl
+  rw [checkCfgTv,checkCfgTv,eq]
+  rfl
+
+end Cfg
+
+def checkArm64CfgTv (ir : Cfg.Proc) (code : Array Arm64Insn) (h : Cfg.Cert) : Bool :=
+  checkCfgTv (Cfg.model Cfg.emptyImage h) ir code h
+
+/-- The same certificate array is checked against the final object by
+    WordMatch. The simulation covers any number of block visits, starting
+    from the actual argument registers. Call effects include the relocated
+    symbol, argument words and an arbitrary ABI-conforming reply. -/
+theorem arm64_checkObject_cfg_tv_sound {f p cert o bytes ir h}
+    (file : arm64_checkObject f p cert o bytes = true)
+    (tv : checkArm64CfgTv ir o.code h = true) :
+    canonical f o = some bytes ∧
+    (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
+    ∀ (im : Image), im.code = o.code → ∀ n v s,
+      s.pc = im.base + 4*h.start →
+      (∀ arg ∈ ir.params.zip (Cfg.passed ir.params.length), s.read arg.2 = v arg.1) →
+      Simulates (Cfg.model im h) ir im.code h n 0 v s := by
+  obtain ⟨_,canon,⟨parsed,parseOK,_,_,words⟩,_⟩ := arm64_checkObject_sound file
+  refine ⟨canon,⟨parsed,parseOK,words⟩,?_⟩
+  intro im code n v s pc inputs
+  rw [code]
+  apply cfgTv_simulation _ (Cfg.sound im h) ((Cfg.check_image im ir o.code h).trans tv)
+  unfold checkArm64CfgTv checkCfgTv at tv
+  have entry := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
+    (Bool.and_eq_true_iff.mp tv).1).1).1
+  split at entry
+  · contradiction
+  rename_i cut hc
+  simp [Cfg.model] at entry
+  obtain ⟨start,_,live⟩ := entry
+  refine ⟨cut,hc,by rw [start]; exact pc,?_⟩
+  intro arg ha
+  rw [← live,List.zip_map_right] at ha
+  obtain ⟨⟨id,d⟩,hd,rfl⟩ := List.mem_map.mp ha
+  exact inputs (id,d) hd
+
+end MallowCert.Arm64

@@ -217,6 +217,52 @@ priv fn tv_block(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lang
     .Some(tv_choose(mut g, regs[cond.idx.to_u64()], x, y))
 }
 
+priv fn tv_pred_ty(pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>, atom: mallow.ir.PredAtom) -> Option<mallow.ir.LangScalarTy> {
+    let .Param(name) = atom else { return .None }
+    for p in pr.abi_params {
+        if p.name == name { return .Some(types[p.val.idx.to_u64()]) }
+    }
+    .None
+}
+
+priv fn tv_pred_atom(mut g: TvGraph, pr: mallow.ir.IrProc, regs: Vec<u32>, atom: mallow.ir.PredAtom) -> Option<u32> {
+    match atom {
+        .Const(k) => .Some(tv_const(mut g, k.to_u64()))
+        .Param(name) => {
+            for p in pr.abi_params {
+                if p.name == name { return .Some(regs[p.val.idx.to_u64()]) }
+            }
+            .None
+        }
+        .ParamLen(_) | .Ret => .None
+    }
+}
+
+// An x86 export returns 0 when a `requires` clause fails. The guard compares
+// canonical 64-bit parameters, so u32 and i32 clauses are not narrowed. A
+// constant takes the signedness of the other operand and goes on the right.
+priv fn tv_guard(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
+    regs: Vec<u32>, pred: mallow.ir.IrPred) -> Option<u32> {
+    let lt = tv_pred_ty(pr, types, pred.lhs)
+    let rt = tv_pred_ty(pr, types, pred.rhs)
+    let signed = mallow.ir.lang_is_signed_int(lt ?? rt ?? .U64)
+    if signed != mallow.ir.lang_is_signed_int(rt ?? lt ?? .U64) { return .None }
+    let .Some(a) = tv_pred_atom(mut g, pr, regs, pred.lhs) else { return .None }
+    let .Some(b) = tv_pred_atom(mut g, pr, regs, pred.rhs) else { return .None }
+    let ty: mallow.ir.LangScalarTy = if signed { .I64 } else { .U64 }
+    if pred.lhs is .Const(_) && !(pred.rhs is .Const(_)) {
+        let op: mallow.syntax.BinOp = match pred.op {
+            .Lt => .Gt
+            .Le => .Ge
+            .Gt => .Lt
+            .Ge => .Le
+            _ => pred.op
+        }
+        return .Some(tv_binary(mut g, op, b, a, ty, ty, .Bool))
+    }
+    .Some(tv_binary(mut g, pred.op, a, b, ty, ty, .Bool))
+}
+
 priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
     if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block ||
         pr.abi_params.len() > 256 || pr.ops.len() > 1024 || pr.blocks.is_empty() { return false }
@@ -240,7 +286,21 @@ priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
         let raw = if types[d] is .Bool { tv_cast(mut g, id, .U8) } else { id }
         regs[d] = tv_cast(mut g, raw, types[d])
     }
-    let .Some(root) = tv_block(mut g, pr, types, move regs, 0, 0, 0) else { return false }
+    let guards: Vec<u32> = []
+    if pr.is_export {
+        for pred in pr.requires_preds {
+            let .Some(c) = tv_guard(mut g, pr, types, regs, pred) else { return false }
+            guards.push(c)
+        }
+    }
+    let .Some(body) = tv_block(mut g, pr, types, move regs, 0, 0, 0) else { return false }
+    let root = body
+    if !guards.is_empty() {
+        let zero = tv_const(mut g, 0)
+        for i in 0..guards.len() {
+            root = tv_choose(mut g, guards[guards.len() - 1 - i], root, zero)
+        }
+    }
     if !g.valid || root == std.u32.MAX { return false }
     out.push_u32_le(name.len().to_u32())
     for i in 0..name.len() { out.push(name.byte(i)) }

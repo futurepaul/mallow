@@ -115,6 +115,124 @@ test "PTX Lean retains the false guards of x2, y1 and nested disjunctions" {
     }
 }
 
+// Keep the load loop before the store loop. Its snapshots and the guarded
+// divisions produce the four paths to the same store in attn_fin.
+priv fn attention_finish() -> str {
+    """
+    target ptx;
+    gpu proc mlm_gpu_attn_fin(
+      pt: buffer<f32>,
+      out: mut buffer<f32>,
+      dh: u32,
+      nb: u32,
+      pieces: u32,
+      heads: u32,
+      h0: u32,
+      hq: u32,
+      few: u32,
+    ) workgroup(128) {
+      lease tid: u32 = local_id.x;
+      lease piece: u32 = (group_id.x << 3) + (tid >> 4);
+      lease j: u32 = tid & 15;
+      lease pair: u32 = 0;
+      if dh > 0 {
+        pair = piece / dh;
+      }
+      lease tok: u32 = 0;
+      if hq > 0 {
+        tok = pair / hq;
+      }
+      lease head: u32 = pair - tok * hq - h0;
+      if piece < pieces && head < heads {
+        lease half: u32 = piece - pair * dh;
+        lease at: u32 = ((tok >> 4) * heads + head) * dh + half;
+        lease base: u32 = ((at * (nb << 4) + (tok & 15)) << 4) + j;
+        lease acc: f32x4 = 0.0;
+        lease z0: f32x4 = 0.0;
+        lease z1: f32x4 = 0.0;
+        lease z2: f32x4 = 0.0;
+        lease z3: f32x4 = 0.0;
+        lease z4: f32x4 = 0.0;
+        lease z5: f32x4 = 0.0;
+        lease z6: f32x4 = 0.0;
+        lease z7: f32x4 = 0.0;
+        lease nr: u32 = (nb >> 3) + 1;
+        lease k: u32 = 0;
+        while k < nr {
+          acc = acc + z0;
+          acc = acc + z1;
+          acc = acc + z2;
+          acc = acc + z3;
+          acc = acc + z4;
+          acc = acc + z5;
+          acc = acc + z6;
+          acc = acc + z7;
+          lease f: u32 = (base + (k << 11)) << 2;
+          if f < 4294950000 && u64(f) + 7172 <= pt.len {
+            z0 = ld_v4_f32(pt, f);
+            z1 = ld_v4_f32(pt, f + 1024);
+            z2 = ld_v4_f32(pt, f + 2048);
+            z3 = ld_v4_f32(pt, f + 3072);
+            z4 = ld_v4_f32(pt, f + 4096);
+            z5 = ld_v4_f32(pt, f + 5120);
+            z6 = ld_v4_f32(pt, f + 6144);
+            z7 = ld_v4_f32(pt, f + 7168);
+          }
+          k += 1;
+        }
+        lease c: u32 = 0;
+        while c < 4 {
+          lease o: u32 = select(few > 0, (piece << 6) + (j << 2) + c, (piece << 6) + (c << 4) + j);
+          if u64(o) < out.len {
+            out[o] = select(c < 2, select(c == 0, acc.x, acc.y), select(c == 2, acc.z, acc.w));
+          }
+          c += 1;
+        }
+      }
+    }
+    """
+}
+
+test "PTX Lean accepts attn_fin with an offset and both split-lane layouts" {
+    provide { mallow.verify.MwCert } {
+        let r0 = attention_finish()
+        let r1 = r0.replace(" - h0;", ";")
+        let r2 = r0.replace("select(few > 0, (piece << 6) + (j << 2) + c, (piece << 6) + (c << 4) + j)", "(piece << 6) + (j << 2) + c")
+        let _ = check_race_kernel(r0, true)
+        let _ = check_race_kernel(r1, true)
+        let _ = check_race_kernel(r2, true)
+        // Lanes 0 and 8 collide in either layout when bit 3 is missing.
+        assert check_race_kernel(r0.replace("tid & 15", "tid & 7"), false).contains("write race")
+    }
+}
+
+test "PTX Lean rejects missing split bits, overflowing digits and cross-site collisions" {
+    provide { mallow.verify.MwCert } {
+        let source = """
+        target ptx;
+        gpu proc split(out: mut buffer<u32>) workgroup(128) {
+          lease tid: u32 = local_id.x;
+          lease piece: u32 = (group_id.x << 3) + (tid >> 4);
+          lease j: u32 = tid & 15;
+          lease c: u32 = 0;
+          while c < 4 {
+            lease o: u32 = (piece << 6) + (j << 2) + c;
+            if u64(o) < out.len { out[o] = tid; }
+            c += 1;
+          }
+        }
+        """
+        let _ = check_race_kernel(source, true)
+        let missing = source.replace(" + (j << 2)", "")
+        let mask = source.replace("tid & 15", "tid & 7")
+        let overlap = source.replace("c < 4", "c < 8")
+        let two = source.replace("c += 1;", "lease next: u32 = o + 4; if u64(next) < out.len { out[next] = tid; } c += 1;")
+        for bad in [missing, mask, overlap, two] {
+            assert check_race_kernel(bad, false).contains("write race")
+        }
+    }
+}
+
 test "PTX Lean still rejects colliding stores and distinct racy modes" {
     provide { mallow.verify.MwCert } {
         let source = """

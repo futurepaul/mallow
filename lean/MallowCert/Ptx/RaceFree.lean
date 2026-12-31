@@ -425,14 +425,31 @@ def raceStatic (m : PtxModule) (p : PtxPolicy) (grid : Nat) : Bool := staticOn m
    candidates below are ordinary launches. Choosing them is a heuristic, but
    each one is checked with the same predicates as any other launch. -/
 
-def scalesOf : Term → List String
-  | .bin .mul32 x y => named x ++ named y ++ scalesOf x ++ scalesOf y
-  | .low x => scalesOf x
-  | .bin _ x y => scalesOf x ++ scalesOf y
-  | .tri _ x y z => scalesOf x ++ scalesOf y ++ scalesOf z
+private def namedScalar : Term → List String
+  | .low x => namedScalar x
+  | .scalar n => [n]
   | _ => []
-where named
-  | .low (.scalar n) | .scalar n => [n]
+
+private def scalarHints (pick : Term → List String) (t : Term) : List String :=
+  pick t ++ match t with
+    | .low x => scalarHints pick x
+    | .bin _ x y => scalarHints pick x ++ scalarHints pick y
+    | .tri _ x y z => scalarHints pick x ++ scalarHints pick y ++ scalarHints pick z
+    | _ => []
+
+def scalesOf := scalarHints fun
+  | .bin .mul32 x y => namedScalar x ++ namedScalar y
+  | _ => []
+
+/-- In a range test like `i - start < length`, making every argument
+    equal can force the difference to wrap on every trial. -/
+private def offsetsOf := scalarHints fun
+  | .bin .sub32 _ y | .bin .sub64 _ y => namedScalar y
+  | _ => []
+
+/-- Also try the other layout of a store selected by a scalar flag. -/
+private def selectorsOf := scalarHints fun
+  | .tri .sel _ _ (.bin .lt (.num 0) y) => namedScalar y
   | _ => []
 
 def place (count : Nat) : Nat → List BufferSpec → List Buffer
@@ -458,7 +475,14 @@ def Site.pinSets (s : Site) : List (List (String × Nat)) :=
   let choices := s.path.flatMap fun
     | .bin .bor x y => x.alternatives ++ y.alternatives
     | _ => []
-  pins :: choices.map (fun pin => pin :: pins)
+  let offsets := (s.path.flatMap offsetsOf).eraseDups.map (·,0)
+  let flags := (selectorsOf s.offset).eraseDups.map (·,0)
+  let sets := pins :: choices.map (fun pin => pin :: pins)
+  if offsets.isEmpty && flags.isEmpty then sets else
+    -- Explicit path equalities take precedence. Try all offsets together
+    -- and at most one additional flag tuple, retaining the original trials.
+    let hints := [offsets,offsets ++ flags,[]].eraseDups
+    sets.flatMap fun ps => hints.map (ps ++ ·)
 
 def candidate (p : PtxPolicy) (scales : List String) (pins : List (String × Nat))
     (blocks count small large : Nat) : Launch :=

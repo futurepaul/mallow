@@ -1,0 +1,132 @@
+namespace mallow.emit
+
+priv fn check_race_kernel(source: str, accept: bool) -> str needs { mallow.verify.MwCert } {
+    let compiled = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    assert compiled.diags.is_empty()
+    let .Ok(a) = emit_ptx_artifact(compiled.ir) else { assert false; return "" }
+    let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+    assert if accept { status is .Ok } else { status is .Rejected }
+    if accept { "" } else { mallow.verify.mach_check_error(status) }
+}
+
+// The z8, z16 and z64 reductions of the attention kernel. The second batch
+// has its own bounds guard and its own base, which can wrap independently.
+priv fn repeated_stores(count: u64) -> str {
+    let source = """
+    target ptx;
+    gpu proc repeated(pt: mut buffer<f32>, d: u32, heads: u32, ntb: u32, nb: u32) workgroup(128) {
+      lease tid: u32 = local_id.x;
+      lease x: u32 = 0;
+      lease tb: u32 = 0;
+      lease bg: u32 = 0;
+      lease head: u32 = 0;
+      if ntb > 0 {
+        x = group_id.x / ntb;
+        tb = group_id.x - x * ntb;
+      }
+      if heads > 0 {
+        bg = x / heads;
+        head = x - bg * heads;
+      }
+      lease ob: u32 = 4294967295;
+      lease oh: u32 = 0;
+      if d == 64 {
+        ob = (bg << 3) + (tid >> 4);
+        oh = tb * heads + head;
+      } else {
+        if d == 128 {
+          ob = (bg << 2) + (tid >> 5);
+          oh = ((tb * heads + head) << 1) + ((tid >> 4) & 1);
+        }
+      }
+      lease o: u32 = select(ob < nb, ((oh * nb + ob) << 10) + (tid & 15), 4294967295);
+    """
+    for batch in 0..((count + 31) / 32) {
+        let base = "o$batch"
+        source.push("lease $base: u32 = o + ${batch * 512};\n")
+        source.push("if $base < 4294950000 && u64($base) + 497 <= pt.len {\n")
+        for i in 0..32 {
+            if batch * 32 + i < count { source.push("pt[$base + ${i * 16}] = 1.0;\n") }
+        }
+        source.push("}\n")
+    }
+    source.push("}\n")
+    source
+}
+
+test "PTX Lean shares launch witnesses across z8, z16 and z64 stores" {
+    provide { mallow.verify.MwCert } {
+        for count in [8u64, 16, 64] { let _ = check_race_kernel(repeated_stores(count), true) }
+    }
+}
+
+test "PTX Lean retains the false guards of x2, y1 and nested disjunctions" {
+    provide { mallow.verify.MwCert } {
+        let y1 = """
+        target ptx;
+        gpu proc ke(pt: mut buffer<f32>, d: u32, heads: u32, n_tok: u32, ntb: u32, nb: u32) workgroup(128) {
+          lease tid: u32 = local_id.x;
+          lease x: u32 = 0;
+          lease tb: u32 = 0;
+          lease bg: u32 = 0;
+          lease head: u32 = 0;
+          if ntb > 0 && heads > 0 {
+            x = group_id.x / ntb;
+            tb = group_id.x - x * ntb;
+            bg = x / heads;
+            head = x - bg * heads;
+          }
+          lease ok: u32 = 0;
+          lease bl: u32 = 0;
+          lease hs: u32 = 0;
+          if d == 64 {
+            ok = 1;
+            bl = (bg << 1) + (tid >> 6);
+            hs = tb * heads + head;
+          } else {
+            if d == 128 {
+              ok = 1;
+              bl = bg;
+              hs = ((tb * heads + head) << 1) + (tid >> 6);
+            }
+          }
+          lease op: u32 = ((hs * nb + bl) << 10) + (tid & 63);
+          if ok == 1 && bl < nb && u64(op) < pt.len { pt[op] = 1.0; }
+        }
+        """
+        let x2 = y1.replace(" && heads > 0", "").replace("bg = x / heads;", "} if heads > 0 { bg = x / heads;")
+        let _ = check_race_kernel(x2, true)
+        let _ = check_race_kernel(y1, true)
+        let _ = check_race_kernel(y1.replace("if ntb", "if (d == 64 || d == 128) && ntb"), true)
+        // With d used as the stride, the generic large values satisfy
+        // neither alternative. Only 128 can separate two full workgroups.
+        let guarded = """
+        target ptx;
+        gpu proc or_stride(out: mut buffer<u32>, d: u32, ntb: u32) workgroup(128) {
+          if (d == 64 || d == 128) && ntb > 0 {
+            lease i: u32 = group_id.x * d + local_id.x;
+            if u64(i) < out.len { out[i] = global_id.x; }
+          }
+        }
+        """
+        let _ = check_race_kernel(guarded, true)
+        assert check_race_kernel(guarded.replace("d == 128", "d == 96"), false).contains("write race")
+        assert check_race_kernel(y1.replace("ntb > 0 && ", ""), false).contains("division guard")
+    }
+}
+
+test "PTX Lean still rejects colliding stores and distinct racy modes" {
+    provide { mallow.verify.MwCert } {
+        let source = """
+        target ptx;
+        gpu proc collide(out: mut buffer<u32>, d: u32) workgroup(64) {
+          lease gid: u32 = global_id.x;
+          lease zero: u32 = 0;
+          if u64(zero) < out.len { out[zero] = gid; }
+        }
+        """
+        assert check_race_kernel(source, false).contains("write race")
+        let two = source.replace("if u64(zero)", "if d == 64 && u64(gid) < out.len { out[gid] = gid; } if d == 128 && u64(zero)")
+        assert check_race_kernel(two, false).contains("write race")
+    }
+}

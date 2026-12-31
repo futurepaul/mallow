@@ -448,6 +448,21 @@ def Report.log (r : Report) (new : List Site) : Report := {r with sites := new +
 
 abbrev Checker := Nat → Symbols → Path → List Loop → Option Report
 
+/-- A false conjunction does not imply either particular conjunct is false.
+    Test the whole word against zero so `assume false` records that equality
+    even when it cannot split the predicate into individual facts. -/
+def branchTest (x : Term) : Term :=
+  match x with
+  | .bin .band .. => .bin .ne x (.num 0)
+  | _ => x
+
+@[simp] theorem branchTest_zero (x : Term) (u : Input) :
+    (branchTest x).val u = 0 ↔ x.val u = 0 := by
+  unfold branchTest
+  split
+  · simp [Term.val,Term.eval,Bin.eval]; grind
+  · rfl
+
 def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Checker)
     (pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Option Report
   | .fault => none
@@ -458,7 +473,7 @@ def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Check
   | .branch d yes no => do
     guard (s d).known
     let a ← go (budget-1) yes s (assume true (s d) path) lp
-    let b ← go (budget-1-a.cost) no s (assume false (s d) path) lp
+    let b ← go (budget-1-a.cost) no s (assume false (branchTest (s d)) path) lp
     merge (s d) a b
   | .sync ds => do
     pushSync pc (← go budget (pc+1) (fresh n s ds) path lp)

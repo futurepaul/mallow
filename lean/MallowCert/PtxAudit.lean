@@ -21,6 +21,9 @@ run_cmd do
   let load := fun off => [PtxInsn.alu .mov .u64 (.tmp .a0) [.symbol "tile"],
     .alu .addOp .u64 (.tmp .a0) [.reg (.tmp .a0),.imm off],
     .mem false .shared .u32 (.tmp .a0) [.r 1],.ret]
+  let scaled := fun i k => [PtxInsn.alu .mul_lo .u64 (.tmp .a0) [.imm i,.imm k],
+    .alu .addOp .u64 (.tmp .a0) [.symbol "tile",.reg (.tmp .a0)],
+    .mem false .shared .u32 (.tmp .a0) [.r 1],.ret]
   let depth := [tid,cmp] ++ List.replicate 64 branch ++ [.label "$L_end",.barrier,.ret]
   let cases := [
     (depth,true),
@@ -30,6 +33,7 @@ run_cmd do
     ([tid,cmp,.warp .ballot (.r 1) [.reg (.r 2)],.ret],true),
     ([tid,cmp,branch,.warp .down (.r 1) [.reg (.r 0),.imm 1,.imm 31],.label "$L_end",.ret],false),
     (divergent,false),(sameCount,false),(load 508,true),(load 512,false),(load 1,false),
+    (scaled 127 4,true),(scaled 128 4,false),(scaled 1 3,false),(scaled (2^62) 4,false),
     ([tid,.alu .divOp .u32 (.r 1) [.imm 10,.reg (.r 0)],.ret],false),
     ([tid,.alu .rem .u32 (.r 1) [.reg (.r 0),.imm 3],.ret],true),
     ([.alu .divOp .s32 (.r 1) [.imm 2147483648,.imm 4294967295],.ret],false),
@@ -38,10 +42,34 @@ run_cmd do
     let m := witness code
     unless decodePtx (renderPtx m) == some m && certify m probePolicy == want do
       throwError "PTX audit failed for {repr code}"
+  -- Only the late body can reach the latch from the header. An exit-only
+  -- write and a dead predecessor of the latch must leave r1 preserved.
+  let write := PtxInsn.alu .mov .u32 (.r 1) [.imm 1]
+  let loop := witness [
+    .label "$L_head",cmp,branch,.bra none "$L_body",
+    .label "$L_step",cmp,.alu .addOp .u32 (.r 0) [.reg (.r 0),.imm 1],.bra none "$L_head",
+    .label "$L_end",write,.ret,
+    .label "$L_dead",write,.bra none "$L_step",
+    .label "$L_body",.alu .mov .u64 (.tmp .a0) [.imm 0],.bra none "$L_step"]
+  let some l := suggest loop 0 1 (fun _ => .num 0) | throwError "missed loop"
+  unless l.keep == [.r 1] do throwError "incorrect preserved registers {repr l.keep}"
+  unless (suggest loop 4 1 (fun _ => .num 0)).isNone do throwError "mistook step for header"
   logInfo m!"Passed {cases.length} PTX execution checks"
 
 open Lean in
 run_cmd do
+  -- Both cache modes decode to a single 16-byte read of all four lanes.
+  for sp in [Space.global,.global_cs] do
+    let ds := [PtxReg.r 0,.r 1,.r 2,.r 3]
+    let ins := PtxInsn.mem false sp .v4_u32 (.tmp .a0) ds
+    let some decoded := decodeInsn ins.render | throwError "vector load decode failed"
+    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩
+    let data := fun r => ds.idxOf r + 10
+    let some (.access space 4096 ty false,1,after) :=
+        advance u 0 (fun _ => 4096) data (fetch (witness [decoded]) 0)
+      | throwError "vector load execution failed"
+    unless decoded == ins && space == sp && ty.bytes == 16 && ds.all (fun d => after d == data d) do
+      throwError "incorrect vector load semantics"
   -- Exercise byte order, sign extension, the accumulator and low-word wrap.
   unless dp4a true 0x7F80FF01 0xFE0304FB 0 == 2^32 - 647 &&
          dp4a false 0x7F80FF01 0xFE0304FB 0xffffffff == 1144 do

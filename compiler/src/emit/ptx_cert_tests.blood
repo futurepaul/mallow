@@ -415,6 +415,55 @@ test "PTX LLM opaque bounds, stale guards, scalar uniformity, nested loops and w
     }
 }
 
+test "PTX L4 for loop tracks nested writes after the latch and checks returning paths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+        target ptx;
+        gpu proc f(x: buffer<f32>, y: buffer<f32>, out: mut buffer<f32>, n: u32) workgroup(256) {
+          lease tid: u32 = local_id.x;
+          lease acc: f32 = 0.0;
+          for i in 0..n {
+            lease e: u32 = i + tid;
+            if u64(e) < x.len {
+              if u64(i) < y.len {
+                acc = acc + x[e] * y[i];
+              }
+            }
+          }
+          if u64(tid) < out.len { out[tid] = acc; }
+        }
+        """
+        let _ = llm_checked(src, true)
+        let _ = llm_checked(src.replace("if u64(i) < y.len", "if u64(i) <= y.len"), false)
+        // A nested update alone cannot establish progress on every backedge.
+        let stalled = src.replace("for i in 0..n", "lease i: u32 = 0; while i < n")
+            .replace("y[i];", "y[i]; i += 1;")
+        let _ = llm_checked(stalled, false)
+    }
+}
+
+test "PTX L4 literal indices respect shared and global bounds" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+        target ptx;
+        gpu proc f(out: mut buffer<f32>) workgroup(256) {
+          shared s: [f32; 256];
+          lease tid: u32 = local_id.x;
+          s[tid] = 1.0;
+          barrier();
+          if u64(tid) < out.len { out[tid] = s[0] + s[1]; }
+        }
+        """
+        let text = llm_checked(src, true)
+        assert text.contains("mul.lo.u64")
+        let _ = llm_checked(src.replace("s[1]", "s[7] + s[255] + s[u32(1)]"), true)
+        let _ = llm_checked(src.replace("s[1]", "s[256]"), false)
+        let global = src.replace("u64(tid) < out.len", "8 <= out.len").replace("out[tid]", "out[7]")
+        let _ = llm_checked(global, true)
+        let _ = llm_checked(global.replace("out[7]", "out[8]"), false)
+    }
+}
+
 test "PTX LLM vector and shared windows, masks, and deep guard chains" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let window = """
@@ -501,6 +550,51 @@ priv fn live_words(name: str, text: str, x: Vec<f32>, y: Vec<f32>, want: Vec<u32
     assert mallow.runtime.MwCuda.free(dst) == 0
     assert mallow.runtime.MwCuda.module_unload(module_h) == 0
     std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} $name matched ${want.len()} words and canary")
+}
+
+test "PTX L4 cached and streaming u32x4 loads require alignment and match every CUDA lane" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let src = """
+        target ptx;
+        gpu proc copy_words(src: buffer<u32>, aux: buffer<u32>, out: mut buffer<u32>) workgroup(256) {
+          lease b: u32 = global_id.x << 2;
+          lease i: u32 = b;
+          if u64(i) + 4 <= src.len {
+            if u64(b) + 4 <= out.len {
+              lease v: u32x4 = ld_v4_u32(src, i);
+              st_v4_u32(out, b, v);
+            }
+          }
+        }
+        """
+        let words: Vec<u32> = []
+        let input: Vec<f32> = []
+        for i in 0..1028 {
+            let word = 0x80304050u32 ^ (i.to_u32() * 13579)
+            words.push(word)
+            input.push(std.f32.from_bits(word))
+        }
+        let launches: Vec<PtxLaunch> = []
+        for op in ["ld_v4_u32", "ld_v4_u32_cs"] {
+            let variant = src.replace("ld_v4_u32", op)
+            let text = llm_checked(variant, true)
+            assert text.contains("// requires_align16: src out\n")
+            assert text.contains("ld.global.v4.u32 ") == (op == "ld_v4_u32")
+            assert text.contains("ld.global.cs.v4.u32 ") == (op == "ld_v4_u32_cs")
+            let _ = llm_checked(variant.replace("i: u32 = b;", "i: u32 = b + 1;"), false)
+            for base in [16384u64, 16388u64] {
+                launches.push(gpu_launch(text, 2, words.len(), base, 32768, 65536, "copy_words", "src", "aux"))
+            }
+            std.sys.Stdio.eprintln("Testing $op")
+            live_words("copy_words", text, input, input, words, 2)
+        }
+        let results = certify_ptx_batch(launches)?
+        for i in 0..2 {
+            assert results[2*i] is .Accepted
+            assert results[2*i+1] is .Rejected
+        }
+    }
 }
 
 priv fn signed_byte(x: u32) -> i32 {

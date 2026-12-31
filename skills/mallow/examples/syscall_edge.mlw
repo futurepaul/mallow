@@ -1,0 +1,22 @@
+// The OS edge: one tiny unsafe proc per syscall, and safe code for the rest.
+//   mallow check --assumptions syscall_edge.mlw
+//   mallow build --allow-unsafe --emit elf syscall_edge.mlw -o edge.o
+// Lean certifies `written` only. The build lists `sys_write` as an assumption,
+// and `mallow verify` refuses the object.
+target x86_64;
+
+// SYS_write = 1. SysV already puts fd, buf and len in rdi, rsi and rdx.
+export unsafe proc sys_write(fd: i64, buf: u64, len: u64) -> i64 {
+  mov eax, 1;
+  syscall;
+  ret;
+}
+
+// Turn the kernel's answer into a byte count that is safe to add to a pointer.
+// In `ensures`, `ret` names the result.
+export proc written(rc: i64, len: u64) -> u64 ensures ret <= len {
+  if rc < 0 {
+    return 0;
+  }
+  return min(u64(rc), len);
+}

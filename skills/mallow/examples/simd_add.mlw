@@ -1,0 +1,25 @@
+// dst[i] += src[i], 32 bytes at a time, with a scalar tail.
+//   mallow build --deny-unsafe --emit elf simd_add.mlw -o simd_add.o
+target x86_64(+avx2);
+
+export proc simd_add(dst: mut slice<u8>, src: slice<u8>)
+requires src.len >= dst.len
+{
+  lease i: u64 = 0;
+  lease a: v256;
+  if dst.len >= 32 {
+    // `len - 32` cannot wrap here, so `i <= last` proves all 32 bytes.
+    lease last: u64 = dst.len - 32;
+    while i <= last {
+      vmovdqu a, [dst.ptr + i];
+      vpaddb a, a, [src.ptr + i];
+      vmovdqu [dst.ptr + i], a;
+      i += 32;
+    }
+  }
+  while i < dst.len {
+    dst[i] = dst[i] + src[i];
+    i += 1;
+  }
+  vzeroupper;
+}

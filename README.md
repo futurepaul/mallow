@@ -4,10 +4,10 @@
 
 Keep your app in Blood, C or Rust. Write the one loop your profiler keeps pointing at in Mallow. You pick the instructions, and Lean 4 checks the machine code before it reaches disk.
 
-- **Checked machine code.** The compiler embeds a Lean-verified checker for x86-64, ARM64, Wasm32 and NVIDIA PTX. It checks the exact output, so a bug in the optimizer or register allocator can't sneak in a bad memory access.
+- **Checked output, not checked source.** A Lean-verified checker inside the compiler reads the exact bytes it is about to write, for CPUs, WebAssembly and GPUs. A bug in the optimizer or register allocator can't sneak in a bad memory access.
 - **Zero bounds checks on proven x86-64 and ARM64 accesses.** Wasm32 uses runtime guards that Lean verifies are there.
-- **Safe to hand to an agent.** Your agent proposes the next unroll factor or mask. Lean decides whether the memory accesses are safe. Your tests decide whether the answer is right.
-- **Easy to drop in.** One 12 MB compiler, plain object files and static libraries, and C, Rust and Blood bindings. No runtime.
+- **Safe to hand to an agent.** Your agent proposes the next unroll factor or mask. Lean decides whether the memory accesses are safe. Your tests decide whether the answer is right. There is [a skill](skills/mallow/SKILL.md) that teaches agents the language.
+- **Easy to drop in.** One 14 MB compiler, plain object files and static libraries, and C, Rust and Blood bindings. No runtime.
 
 ## 63 bytes too far
 
@@ -58,6 +58,7 @@ mallow check --deny-unsafe --certify-inproc examples/find_byte.mlw   # Lean give
 mallow build --deny-unsafe --emit elf examples/find_byte.mlw -o /tmp/find.o   # Lean checks these bytes
 mallow verify /tmp/find.o --against examples/find_byte.mlw           # check a file you already have
 mallow build --deny-unsafe --emit staticlib examples/find_byte.mlw -o /tmp/libfind.a
+mallow build --deny-unsafe --emit spv skills/mallow/examples/gpu_add.mlw -o /tmp/add.spv   # or ptx, metal, wgsl
 
 mallow bindgen --c examples/find_byte.mlw -o /tmp/find.h --c-abi-asm /tmp/abi.s
 mallow bindgen --rust examples/find_byte.mlw -o /tmp/find.rs
@@ -70,54 +71,73 @@ Then try this prompt with your coding agent.
 
 | Start here | What you'll find |
 | --- | --- |
-| [`examples/interop/`](examples/interop/README.md) | One checked kernel called from [C11](examples/interop/c/), [Rust](examples/interop/rust/) and [Blood](examples/interop/blood/) |
-| [`pkg/`](pkg/README.md) | Blood and C packages for bytes, search, audio, blur, bloom and film grading, with CPU and GPU dispatch |
-| [`find_byte.mlw`](examples/find_byte.mlw) | A `distinct` type, exhaustive `match` and a bounded return value |
-| [`hello_add_bytes.mlw`](examples/hello_add_bytes.mlw), [`vector_clipf.mlw`](examples/vector_clipf.mlw) | Masked AVX-512 tails for bytes and floats |
-| [`paeth_select.mlw`](examples/paeth_select.mlw) | A branchless PNG predictor proved equal to its reference |
-| [Design principles](docs/principles.md) | Bottom-up safety, Lean cascades, 1-to-1 structured assembly |
-| [Porting guide](docs/porting.md) | How to add an OS, instruction set or architecture |
-| [Wishlist](WISHLIST.md) | What we want to prove or build next |
+| [Agent skill](skills/mallow/SKILL.md) | The language on one page, with six small kernels, each error and its fix |
+| [`examples/`](examples/find_byte.mlw), [`examples/interop/`](examples/interop/README.md) | Kernels to read, and one called from C11, Rust and Blood |
+| [`pkg/`](pkg/README.md) | Six packages for bytes, search, audio, blur, bloom and film grading. They ship the exact bytes Lean accepted, and pick a CPU or GPU tier at run time. |
+| [Trust ledger](docs/verification.md) | Every claim on this page, with its theorem and its limits |
+| [Principles](docs/principles.md), [porting](docs/porting.md), [status](docs/status.md), [wishlist](WISHLIST.md) | How we build it, how to add a target, what is done and what is next |
+| [Colab benchmarks](benchmarks/colab/README.md) | Scripts that run the GPU kernels on a rented L4, A100 or H100 |
+
+## Targets
+
+| Output | `--emit` | Tried on |
+| --- | --- | --- |
+| x86-64 ELF64 object | `elf` | Ryzen 9 9950X3D |
+| Static library, x86-64 or ARM64 | `staticlib` | Linux |
+| ARM64 ELF64 object | `elf` | QEMU |
+| ARM64 Mach-O object | `macho` | Apple M4 Pro |
+| WebAssembly | `wasm` | Node |
+| NVIDIA PTX, with INT8 Tensor Cores | `ptx` | RTX 5070 Ti |
+| SPIR-V binary for Vulkan 1.4 | `spv` | RTX 5070 Ti |
+| Metal and WebGPU shaders | `metal`, `wgsl` | Apple M4 Pro GPU. WGSL is only validated, by Naga. |
+
+SPIR-V, Metal and WGSL accept [a smaller language](skills/mallow/references/targets.md#portable-gpu-subset) than PTX. The CPU back ends share one register allocator, which cut the ARM64 code for 61 test programs from 6,659 instructions to 2,249. The PTX race check on our slowest kernel went from over 550 s to 54 ms. [More numbers](docs/status.md)
 
 ## What Lean proves
 
 **P** proved about the emitted artifact · **R** runtime guard verified by Lean · **F** front end only · **T** tested · **—** not provided
 
-| Property | x86-64 ELF | ARM64 ELF / Mach-O | Wasm32 | PTX |
-| --- | :---: | :---: | :---: | :---: |
-| Output matches the checked code | P | P | P | P (text) |
-| Loads and stores in bounds | P | P | R | P |
-| No writes to read-only memory | P | P | P | P |
-| No division fault | P | P | P / R | P |
-| Terminates | — | — | — | P |
-| No data races | F | F | n/a | P (some writes only) |
-| Scalar return values match the IR | P (eligible) / T | T | T | T |
-| SIMD and float results match the source | T | T | T | T |
-| A violated export `requires` traps | P (eligible) / T | T | T | **—** |
+| Property | x86-64 | ARM64 | Wasm32 | PTX | SPIR-V, Metal, WGSL |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Output matches the checked code | P | P | P | P | P |
+| Loads and stores in bounds | P | P | R | P | P |
+| No writes to read-only memory | P | P | P | P | P |
+| Terminates | P with `bounded(fuel)` | — | — | P | P |
+| No data races | F | n/a | n/a | P (some writes only) | **—** |
+| Integer return values match the IR | P (eligible) / T | T | T | T | T |
+| SIMD and float results match the source | T | T | T | T | T, WGSL — |
+| A violated `requires` traps | P (eligible) / T | T | T | **—** | **—** |
 
-**The theorems.** x86-64: [`checkObjectWithPolicy_status_sound`, `export_safe`](lean/MallowCert/Object.lean) and [`tvCheckProc_sound`](lean/MallowCert/Tv.lean) for return values. ARM64: [`arm64_checkObject_sound`](lean/MallowCert/Arm64Object.lean). Wasm32: [`checkWasmObject_sound`](lean/MallowCert/WasmObject.lean). PTX: [`ptx_certify_sound`, `certify_races` and `ptx_warp_sound`](lean/MallowCert/PtxCertify.lean).
+**11 audits cover 15,006 theorems**, with no `sorry` and no axioms beyond Lean's standard ones and native `bv_decide` checks. That count includes the ones Lean generates. The source has 1,005 `theorem` declarations.
 
-The source has 846 `theorem` declarations. Eight audits cover 11,124 theorems once Lean's generated ones are included. They allow no `sorry`, only Lean's standard axioms and native `bv_decide` checks. Five Blood modules are generated from Lean: the x86-64 and ARM64 encoders, the scalar and layout rules, the ownership tables, and the C calling conventions.
+| Audit | Theorems | Audit | Theorems | Audit | Theorems |
+| --- | ---: | --- | ---: | --- | ---: |
+| [x86-64](lean/MallowCert/Audit.lean) | 6,960 | [Return values](lean/MallowCert/TvAudit.lean) | 823 | [Ownership](lean/MallowCert/ProtocolAudit.lean) | 218 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 2,247 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 695 | [Metal](lean/MallowCert/Metal/Audit.lean) | 93 |
+| [PTX](lean/MallowCert/PtxAudit.lean) | 2,054 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 576 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 28 |
+| [Wasm32](lean/MallowCert/WasmAudit.lean) | 916 | [Language](lean/MallowCert/LangAudit.lean) | 396 | | |
+
+Five compiler modules are generated from Lean: the x86-64 and ARM64 encoders, the scalar and layout rules, the ownership tables and the C calling conventions. [Each theorem by name →](docs/verification.md#the-theorems)
 
 **What to watch for**
 
-- **Memory safety is not correctness.** Return-value proofs cover loop-free integer procedures that don't touch memory. Test everything else.
-- **GPU kernels can still race.** Lean checks that invocations don't write the same bytes of a buffer, for up to three workgroups when the kernel's indices allow it. Otherwise it proves only that some race-free launch exists. It skips stores at indices loaded from memory, and never compares loads with stores.
-- **GPU launches are trusted.** The host must pass true buffer sizes, 16-byte alignment and scalars that satisfy `requires`. INT8 Tensor Cores (`mma.sync`) are certified: Lean proves that whole warps reach them together, not that the product is right.
+- **Memory safety is not correctness.** Return-value proofs cover x86-64 integer procedures without loops or buffers. Test everything else.
+- **GPU kernels can still race.** For PTX, Lean looks for invocations that write the same bytes, for up to three workgroups. `mallow verify --launch grid.ptl1` proves one launch of any size free of write races. No target compares loads with stores, and SPIR-V, Metal and WGSL get no race check.
+- **GPU launches are trusted.** The host must pass true buffer sizes, separate writable buffers, 16-byte alignment and scalars that satisfy `requires`.
 - **A bad call traps.** A violated `requires` on a safe export hits `ud2` on x86-64, `brk #1` on ARM64 and `unreachable` on Wasm32. C, Rust and Blood bindings also have checked wrappers.
-- **`--emit gas` trusts your assembler.** Lean checks the code first, on x86-64 and ARM64. `--emit asm` prints a listing that is explicitly uncertified.
-- **`--allow-unsafe` certifies only the safe part.** By default, objects refuse `unsafe` code. With this flag, Lean must still accept every safe procedure, and the build lists the ones it did not check. `mallow verify` refuses the result.
-- **Packages ship machine code, not compiler assembly.** [`mallow pack --vendor`](pkg/README.md) writes out the bytes Lean accepted, and `tests/smoke.sh` verifies all 42 kernels match fresh compiler output.
+- **`--allow-unsafe` certifies only the safe part.** It works on x86-64 and ARM64, Mach-O included. Lean must still accept every safe procedure, the build lists the ones it did not check, and `mallow verify` refuses the result.
 - **You still have a contract.** Pass valid memory and true lengths in elements, keep writable regions separate from every other region, and use a CPU with the declared features.
-- **Some code is always trusted.** That includes the front end, policy extraction, `unsafe` blocks and `extern proc`s. `mallow check --assumptions` lists the ones in your code.
+- **Some code is always trusted.** That includes the front end, `unsafe` code and `extern proc`s. `mallow check --assumptions` lists the ones in your file.
 
-**[Read the full trust ledger →](docs/verification.md)**
+## Run code you don't trust
+
+On x86-64, `--hermetic` refuses writable globals, externs, I/O and `unsafe`. Lean proves that such a guest writes only to its own arguments and stack (`hermetic_policy_sound`). An `export bounded(fuel) proc` also has to halt: Lean proves it returns within `(fuel + 1) × instructions` steps (`bounded_export_terminates`).
+
+[`pkg/jit`](pkg/jit/README.md) loads these guests into a seccomp sandbox on Linux, in Blood and Mallow with no C. **Its limit:** a sandboxed process that holds any writable file descriptor can map its own code and escape the check. Close them all first.
 
 ## Benchmarks
 
-Measured on a Ryzen 9 9950X3D (Zen 5). Eight kernels ran through FFmpeg's own `checkasm`, and **22/22** checks passed on each of three seeds. The tables show median cycles. [Method and full results](benchmarks/ffmpeg_checkasm/README.md)
-
-### Same vector width as FFmpeg
+Measured on a Ryzen 9 9950X3D (Zen 5). Eight kernels ran through FFmpeg's own `checkasm`, and **22/22** checks passed on each of three seeds. The table shows median cycles. The last five rows use wider vectors than FFmpeg does, and their speedups include that gain. [Method and full results](benchmarks/ffmpeg_checkasm/README.md)
 
 | Kernel | SIMD (FFmpeg → Mallow) | FFmpeg NASM | Mallow | Speedup |
 | --- | --- | ---: | ---: | ---: |
@@ -125,13 +145,6 @@ Measured on a Ryzen 9 9950X3D (Zen 5). Eight kernels ran through FFmpeg's own `c
 | `audiodsp.scalarproduct_int16` (4096) | AVX2 | 324.9 | 194.2 | **1.67×** |
 | `llviddsp.add_bytes` | AVX2 | 38.6 | 31.7 | **1.22×** |
 | `llviddsp.add_left_pred` (zero) | AVX2 | 129.2 | 109.6 | **1.18×** |
-
-### Wider vectors than FFmpeg
-
-These speedups include the gain from wider SIMD.
-
-| Kernel | SIMD (FFmpeg → Mallow) | FFmpeg NASM | Mallow | Speedup |
-| --- | --- | ---: | ---: | ---: |
 | `audiodsp.vector_clipf` (4096) | SSE → AVX-512 | 781.6 | 223.8 | **3.49×** |
 | `audiodsp.scalarproduct_int16` (4096) | AVX2 → AVX-512 | 306.8 | 100.8 | **3.04×** |
 | `audiodsp.vector_clip_int32` (4096) | SSE4 → AVX-512 | 642.2 | 214.9 | **2.99×** |
@@ -148,7 +161,7 @@ Bloodshot rendering and encoding a 150-frame 1080p60 film, against its stock mul
 
 ## Build from source
 
-Install Blood 0.0.26, Lean 4.37.0 via elan and a Linux C toolchain. The build writes `target/mallow`. The full suite also needs Clang, GNU binutils, Node, QEMU and an NVIDIA GPU. If Clang 23.1.5 warns about loop vectorization, select Clang 22.1.4 with `BLOOD_CC`.
+Install Blood 0.0.26, Lean 4.37.0 via elan and a Linux C toolchain. Read [`AGENTS.md`](AGENTS.md) before changing the compiler. The build writes `target/mallow`. The full suite also needs Clang, GNU binutils, Node, QEMU and an NVIDIA GPU. If Clang 23.1.5 warns about loop vectorization, select Clang 22.1.4 with `BLOOD_CC`.
 
 ```sh
 ./scripts/build.sh

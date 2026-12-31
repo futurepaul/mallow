@@ -243,8 +243,9 @@ test "unsigned truncation u32(i) <= i certifies directly in Lean 4 and Round 9 P
             assert false
             return
         }
-        assert crep.lean_stdout.contains("CERTIFIED OK: sum_u32_idx")
-        assert crep.cert_text.contains("movReg w32 ")
+        assert crep.certified_procs.contains("sum_u32_idx")
+        assert crep.verified_elf.is_some()
+        assert mallow.emit.wire_body(xm, crep.cert_wire, "sum_u32_idx").any { i => i is .MovReg { w: .W32, .. } }
 
         let sym = mallow.isa.mangle_gpu_dispatch_symbol(
             "swiglu_f32x4",
@@ -274,10 +275,10 @@ test "Round 9 P1-1: mixed x86_64+ptx modules fail closed under --certify" {
 }
 
 // =========================================================================
-// 3. POSITIVE VERIFICATION + REAL LEAN 4 `mallow-cert` + NATIVE X86-64 SILICON
+// 3. POSITIVE VERIFICATION + EMBEDDED LEAN 4 OBJECT CHECK + NATIVE X86-64 SILICON
 // =========================================================================
 
-test "pool_and_layout_arr.mlw passes Split-Kernel check, real Lean 4 mallow-cert, and native x86-64 silicon" {
+test "pool_and_layout_arr.mlw passes Split-Kernel check, the Lean 4 object check, and native x86-64 silicon" {
     provide { std.sys.Host, MwCert } {
         let src = std.sys.Fs.read_text("../tests/corpus/pool_and_layout_arr.mlw")?
         let compiled = mallow.ir.compile_to_ir(src, .Some(.X86_64))
@@ -296,7 +297,7 @@ test "pool_and_layout_arr.mlw passes Split-Kernel check, real Lean 4 mallow-cert
             return
         }
         assert crep.certified_procs.len() == 1
-        assert crep.lean_stdout.contains("CERTIFIED OK: walk_pool_and_state")
+        assert crep.certified_procs.contains("walk_pool_and_state") && crep.verified_elf.is_some()
 
         let gas = mallow.emit.emit_gas(xm)
         let c_harness = "#include <stdint.h>\n#include <string.h>\n#include <assert.h>\ntypedef struct { uint32_t parent, first_child, next_sibling, tag; } Node;\ntypedef struct { uint32_t id; int32_t dc_pred; uint32_t h_samp, v_samp; } CompState;\ntypedef struct { uint16_t dqt[64]; CompState comp[4]; uint32_t num_comp, _pad; } DecoderState;\nextern uint64_t walk_pool_and_state(Node*, uint64_t, DecoderState*, const uint64_t*, uint64_t, uint32_t);\nint main(void) {\n  Node nodes[3] = { {0,0,0,10}, {0,0,0,20}, {0,0,0,30} };\n  DecoderState st; memset(&st, 0, sizeof(st));\n  st.dqt[0] = 0x1234; st.comp[2].dc_pred = 41;\n  uint64_t raw[7] = {0};\n  uint64_t r = walk_pool_and_state(nodes, 3, &st, raw, 7, 2);\n  assert(nodes[0].tag == 11 && nodes[1].tag == 21 && nodes[2].tag == 31);\n  assert(st.dqt[1] == 0x1234 && st.comp[2].dc_pred == 42);\n  uint64_t m1 = ((60ULL + 7ULL) ^ (1ULL + 2ULL)) + (3ULL ^ 4ULL) + (5ULL + 6ULL);\n  uint64_t m2 = ((m1 + 60ULL) ^ (7ULL + 8ULL)) + (9ULL ^ 10ULL) + (11ULL + 12ULL);\n  assert(r == m2);\n  return 0;\n}\n"
@@ -304,7 +305,7 @@ test "pool_and_layout_arr.mlw passes Split-Kernel check, real Lean 4 mallow-cert
     }
 }
 
-test "dom_codec.mlw passes Split-Kernel check, real Lean 4 mallow-cert (all 3 procs), and native x86-64 silicon" {
+test "dom_codec.mlw passes Split-Kernel check, the Lean 4 object check (all 3 procs), and native x86-64 silicon" {
     provide { std.sys.Host, MwCert } {
         let src = std.sys.Fs.read_text("../tests/corpus/dom_codec.mlw")?
         let compiled = mallow.ir.compile_to_ir(src, .Some(.X86_64))
@@ -323,9 +324,9 @@ test "dom_codec.mlw passes Split-Kernel check, real Lean 4 mallow-cert (all 3 pr
             return
         }
         assert crep.certified_procs.len() == 3
-        assert crep.lean_stdout.contains("CERTIFIED OK: base64_decode")
-        assert crep.lean_stdout.contains("CERTIFIED OK: codec_pct_decode")
-        assert crep.lean_stdout.contains("CERTIFIED OK: codec_slice_eq_ci")
+        assert crep.certified_procs.contains("base64_decode")
+        assert crep.certified_procs.contains("codec_pct_decode")
+        assert crep.certified_procs.contains("codec_slice_eq_ci") && crep.verified_elf.is_some()
 
         let gas = mallow.emit.emit_gas(xm)
         assert gas.contains("shrx ")
@@ -334,7 +335,7 @@ test "dom_codec.mlw passes Split-Kernel check, real Lean 4 mallow-cert (all 3 pr
     }
 }
 
-test "switchblade_search.mlw passes Split-Kernel check, REAL Lean 4 mallow-cert (CALLER_ARG + STACK_ARR), and >6-arg silicon execution" {
+test "switchblade_search.mlw passes Split-Kernel check, the Lean 4 object check (caller slots + stack arrays), and >6-arg silicon execution" {
     provide { std.sys.Host, MwCert } {
         let src = std.sys.Fs.read_text("../tests/corpus/switchblade_search.mlw")?
         let compiled = mallow.ir.compile_to_ir(src, .Some(.X86_64))
@@ -353,9 +354,10 @@ test "switchblade_search.mlw passes Split-Kernel check, REAL Lean 4 mallow-cert 
             return
         }
         assert crep.certified_procs.len() == 1
-        assert crep.lean_stdout.contains("CERTIFIED OK: prefilter_soa")
-        assert crep.cert_text.contains("CALLER_ARG ")
-        assert crep.cert_text.contains("STACK_ARR ")
+        assert crep.certified_procs.contains("prefilter_soa")
+        assert crep.verified_elf.is_some()
+        let _ = mallow.emit.wire_body(xm, crep.cert_wire, "prefilter_soa")
+        assert !xm.procs[0].caller_args.is_empty() && !xm.procs[0].stack_arrays.is_empty()
 
         let gas = mallow.emit.emit_gas(xm)
         let c_harness = "#include <stdint.h>\n#include <stddef.h>\n#include <assert.h>\nextern uint64_t prefilter_soa(const uint64_t*, uint64_t, const uint64_t*, uint64_t, const uint64_t*, uint64_t, const uint64_t*, uint64_t, uint32_t*, uint64_t, uint64_t, uint64_t);\nint main(void) {\n  uint64_t nm[5] = { 0xFF, 0x0F, 0xF3, 0xFF, 0xF0 };\n  uint64_t nb[5] = { 0xAA, 0xAA, 0xAB, 0x00, 0xAA };\n  uint64_t z[5] = { 0, 0, 0, 0, 0 };\n  uint32_t out[4] = { 99, 99, 99, 99 };\n  uint64_t n = prefilter_soa(nm, 5, nb, 5, z, 5, z, 5, out, 4, 0xF0, 0xAA);\n  assert(n == 3 && out[0] == 0 && out[1] == 2 && out[2] == 4);\n  assert(prefilter_soa(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0xF0, 0xAA) == 0);\n  return 0;\n}\n"

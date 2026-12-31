@@ -1,18 +1,16 @@
 namespace mallow.emit
 
+/// Lean always checks the MWC1 wire and the encoded object in this process.
 @derive(Copy, Eq, Show)
 pub enum CertMode {
-    Shadow
     Inproc
 }
 
-/// Certificate and optional CLI diagnostics.
+/// Certificate and, once Lean accepts it, the object it describes.
 pub struct LeanCertReport {
     pub certified_procs: Vec<str>
     pub skipped_unsafe: Vec<str>
     pub cert_wire: Vec<u8>
-    pub cert_text: str
-    pub lean_stdout: str
     // Present only after Lean accepts this entire object against cert_wire.
     pub verified_elf: Option<Vec<u8>> = .None
 }
@@ -253,7 +251,7 @@ priv fn private_requirements(mut entry: CertAbs, pr: mallow.ir.IrProc) {
     }
 }
 
-/// Shared result of abstract interpretation. Both encoders consume exactly
+/// Result of abstract interpretation. The wire encoder consumes exactly
 /// these states and edge hints. Caller slots and intervals are implicit.
 priv struct ProcCert {
     result: CertResult
@@ -267,9 +265,9 @@ priv struct ProcCert {
     branch: Vec<Vec<(u32, u32)>>
 }
 
-/// Inproc builds only MWC1. Shadow also renders the legacy CLI certificate.
+/// Infer the invariants and encode them as MWC1. This does not call Lean.
 pub fn serialize_lean_cert(
-    ir: mallow.ir.IrModule, xm: X86Module, mode: CertMode = .Shadow
+    ir: mallow.ir.IrModule, xm: X86Module, mode: CertMode = .Inproc
 ) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert } {
     if !(ir.target is .X86_64) {
         return .Err(CertError { message: "Lean 4 certification requires target `x86_64`" })
@@ -289,15 +287,7 @@ pub fn serialize_lean_cert(
                 message: "proc '${pr.name}' contains an unproved `<Unsafe>` block (rejected under `--certify`)"
             })
         }
-        if pr.body is .Safe(insns) {
-            // Only text projection needs a separate structural probe.
-            // The MWC1 decoder checks every instruction before certification.
-            if mode is .Shadow {
-                let status = mallow.verify.check_mach_insns(insns)
-                if !(status is .Ok) {
-                    return .Err(CertError { message: "proc '${pr.name}': Lean rejected MachInsn stream ($status)" })
-                }
-            }
+        if pr.body is .Safe(_) {
             let _ = local_safe.insert(pr.name.clone())
         }
     }
@@ -415,165 +405,37 @@ pub fn serialize_lean_cert(
     let wire = encode_cert_module_wire(xm, max_stack_bound, extern_imports, bundles) catch {
         e => return .Err(e)
     }
-    let out: str = ""
-    if mode is .Shadow {
-        out.push("STACKBOUND $max_stack_bound\n")
-        for imp in extern_imports {
-            let io_b = if imp.1 { "1" } else { "0" }
-            out.push("EXTERN ${imp.0} $io_b\n")
-        }
-        for g in xm.globals {
-            if g.is_export {
-                let wr = if g.is_mut { "1" } else { "0" }
-                out.push("PUBLIC ${g.rid} ${g.size} $wr ${g.align} -\n")
-            }
-        }
-        for b in bundles {
-            let pr = xm.procs[b.proc_index]
-            let .Safe(insns) = pr.body else { return .Err(CertError { message: "unsafe certificate bundle" }) }
-            match render_proc_cert(pr, insns, b) {
-                .Ok(text) => out.push(text)
-                .Err(e) => return .Err(e)
-            }
-        }
-    }
-
-    if out.len() > 128 * 1024 * 1024 {
-        return .Err(CertError { message: "certificate text exceeds 128 MiB" })
-    }
     .Ok(LeanCertReport {
         certified_procs
         skipped_unsafe
         cert_wire: wire
-        cert_text: out
-        lean_stdout: ""
     })
 }
 
-/// Locate the compiled Lean 4 `mallow-cert` binary.
-pub fn find_mallow_cert_bin(root: str = ".") -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("MALLOW_CERT_BIN") is .Some(p) {
-        if !p.is_empty() && (std.sys.Fs.exists(p) ?? false) {
-            return .Some(p)
-        }
-    }
-    let candidates: Vec<str> = [
-        "$root/lean/.lake/build/bin/mallow-cert",
-        "$root/../lean/.lake/build/bin/mallow-cert",
-    ]
-    for c in candidates {
-        if std.sys.Fs.exists(c) ?? false {
-            return .Some(c.clone())
-        }
-    }
-    .None
-}
-
-/// Compare MWC1 against the independent subprocess text parser in shadow mode.
-pub fn certify_with_lean(
-    ir: mallow.ir.IrModule,
-    xm: X86Module,
-    mode: CertMode = .Shadow
-) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    certify_with_policy(ir, xm, mallow.verify.public_policy_wire(ir), mode)
-}
-
+/// Check the canonical object and the certificate in one pass. A mixed
+/// module encodes its safe procedures too, so their operands meet the same
+/// encoder, but that partial object is never published.
 pub fn certify_with_policy(
-    ir: mallow.ir.IrModule, xm: X86Module, policy: [u8], mode: CertMode
-) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    ir: mallow.ir.IrModule, xm: X86Module, policy: [u8], mode: CertMode = .Inproc
+) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert } {
     let report = match serialize_lean_cert(ir, xm, mode) {
         .Ok(r) => r
         .Err(e) => { return .Err(e) }
     }
-    // Check the canonical object and the certificate in one pass. A mixed
-    // module encodes its safe procedures too, so their operands meet the same
-    // encoder, but that partial object is never published. Shadow mode only
-    // compares the two certificate parsers.
-    if mode is .Inproc {
-        let mixed = !report.skipped_unsafe.is_empty()
-        let encoded = if mixed {
-            let safe = xm.clone()
-            safe.procs = safe.procs.filter { pr => pr.body is .Safe(_) }
-            emit_x86_elf64(safe)
-        } else { emit_x86_elf64(xm) }
-        let elf = match move encoded {
-            .Ok(bytes) => bytes
-            .Err(e) => return .Err(CertError { message: e.message })
-        }
-        let status = mallow.verify.check_object_wire_inproc(policy, report.cert_wire, elf)
-        if !(status is .Ok) { return .Err(CertError { message: mallow.verify.mach_check_error(status) }) }
-        if !mixed { report.verified_elf = .Some(move elf) }
-        return .Ok(move report)
+    let mixed = !report.skipped_unsafe.is_empty()
+    let encoded = if mixed {
+        let safe = xm.clone()
+        safe.procs = safe.procs.filter { pr => pr.body is .Safe(_) }
+        emit_x86_elf64(safe)
+    } else { emit_x86_elf64(xm) }
+    let elf = match move encoded {
+        .Ok(bytes) => bytes
+        .Err(e) => return .Err(CertError { message: e.message })
     }
-    match check_lean_cert(policy, report.cert_wire, report.cert_text, mode) {
-        .Ok(stdout) => report.lean_stdout = stdout
-        .Err(e) => return .Err(e)
-    }
-    .Ok(report)
-}
-
-/// In shadow mode a normal rejection must agree too, including its exit code.
-pub fn check_lean_cert(
-    policy: [u8], wire: [u8], text: str, mode: CertMode
-) -> Result<str, CertError> needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let status = mallow.verify.check_cert_wire_inproc(policy, wire)
-    if status is .InitError | .LimitExceeded {
-        return .Err(CertError { message: mallow.verify.mach_check_error(status) })
-    }
-    if mode is .Inproc {
-        if status is .Ok { return .Ok("") }
-        return .Err(CertError { message: mallow.verify.mach_check_error(status) })
-    }
-
-    let .Some(bin) = find_mallow_cert_bin() else {
-        return .Err(CertError {
-            message: "Lean 4 certifier binary `mallow-cert` not found (set MALLOW_CERT_BIN or build `lean/`)"
-        })
-    }
-
-    let tmp_dir = std.r#test.TempDir.with_prefix("mallow_cert_") catch {
-        std.sys.IoError { kind, .. } => {
-            return .Err(CertError { message: "failed to create temp cert dir: $kind" })
-        }
-    }
-    defer std.r#test.TempDir.close_quiet(move tmp_dir)
-    let cert_path = std.path.join(tmp_dir.path(), "module.cert")
-    std.sys.write_text(cert_path, text) catch {
-        std.sys.IoError { kind, .. } => {
-            return .Err(CertError { message: "failed to write cert file: $kind" })
-        }
-    }
-
-    let cmd = std.sys.command(bin)
-    cmd.args = ["certify", cert_path]
-    cmd.env = .Some(["LEAN_NUM_THREADS=1", "LEAN_STACK_SIZE_KB=65536"])
-    cmd.timeout_ns = 30_000_000_000
-
-    let run_res = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { kind, .. } => {
-            return .Err(CertError { message: "failed to run mallow-cert: $kind" })
-        }
-        std.sys.Nonzero { output, .. } => output
-    }
-    let msg = if !run_res.stderr.is_empty() { run_res.stderr } else { run_res.stdout }
-    let external: mallow.verify.MachCheckStatus = match run_res.status {
-        .Code { code: 0 } => .Ok
-        .Code { code: 1 } => .Rejected
-        .Code { code: 2 } => .ParseError
-        failure => return .Err(CertError { message: "mallow-cert failed ($failure):\n$msg" })
-    }
-    if status != external {
-        // Diagnose binary/text drift separately from a stale CLI. This
-        // extra verdict is diagnostic only and can never enable acceptance.
-        let local_text = mallow.verify.check_cert_text_inproc(text)
-        return .Err(CertError {
-            message: "Lean checker disagreement: MWP1+MWC1=$status, mallow-cert=$external, embedded text=$local_text\n$msg"
-        })
-    }
-    if !(status is .Ok) {
-        return .Err(CertError { message: "mallow-cert rejected certificate:\n$msg" })
-    }
-    .Ok(run_res.stdout)
+    let status = mallow.verify.check_object_wire_inproc(policy, report.cert_wire, elf)
+    if !(status is .Ok) { return .Err(CertError { message: mallow.verify.mach_check_error(status) }) }
+    if !mixed { report.verified_elf = .Some(move elf) }
+    .Ok(move report)
 }
 
 // =========================================================================
@@ -833,123 +695,6 @@ priv fn build_proc_cert(
         result: results.get_cloned(pr.name) ?? .None, proc_index, transfers, total_stack: eff_total_stack, globals: proc_globals,
         retained, invs: final_invs, fall, branch
     })
-}
-
-priv fn render_proc_cert(
-    pr: X86Proc, insns: [mallow.isa.MachInsn], cert: ProcCert
-) -> Result<str, CertError> {
-    let n = insns.len()
-    let transfers = cert.transfers
-    let eff_total_stack = cert.total_stack
-    let io_bit = if pr.is_io { "1" } else { "0" }
-    let exp_bit = if pr.is_export { "1" } else { "0" }
-    let tr_bit = if transfers { "1" } else { "0" }
-    let out: str = "PROC ${pr.name} $io_bit $exp_bit $tr_bit\n"
-    // Every internal call costs at least the return address. The linked
-    // stack bound is therefore a decreasing rank even across module IDs.
-    out.push("STACK ${pr.local_stack_bytes} $eff_total_stack $eff_total_stack\n")
-    out.push("MAXRID ${pr.max_rid}\n")
-    match cert.result {
-        .None => {}
-        .AtMost(k) => out.push("RESULT max $k\n")
-        .Below(r) => out.push("RESULT below $r\n")
-    }
-    for g in cert.globals {
-        let wr = if g.is_mut { "1" } else { "0" }
-        out.push("GLOBAL ${g.rid} ${g.size} $wr ${g.align} -\n")
-    }
-    for rid in cert.retained { out.push("RETAIN $rid\n") }
-    for ca in pr.caller_args {
-        let ty_tok = match ca.cap {
-            .Scalar => if ca.is_u32 { "u32" } else if ca.is_signed { "i64" } else { "u64" }
-            .Ptr { rid, min_bytes, writable } => {
-                let wr = if writable { "1" } else { "0" }
-                "ptr:$rid:$min_bytes:$wr:-"
-            }
-            .Slice { rid, len_val, elem_size, writable } => {
-                let wr = if writable { "1" } else { "0" }
-                "slice:$rid:$len_val:$elem_size:$wr"
-            }
-        }
-        out.push("CALLER_ARG ${ca.off} ${ca.vid} $ty_tok\n")
-    }
-    for ar in pr.stack_arrays {
-        out.push("STACK_ARR ${ar.base_off} ${ar.byte_len} ${ar.elem_bytes}\n")
-    }
-    out.push("PROG $n\n")
-    for pc in 0..n {
-        match serialize_cert_insn(insns[pc], pr.callee_symbols) {
-            .Ok(s) => out.push("INSN $pc $s\n")
-            .Err(e) => { return .Err(e) }
-        }
-    }
-
-    for pc in 0..n {
-        let inv = cert.invs[pc]
-        let sign = if inv.rdx_sign_ext is .Some(w) { w.cert_name() } else { "none" }
-        out.push("INV $pc ${inv.sp_delta} ${inv.next_val} $sign ${serialize_flag_fact(inv.flags)}\n")
-        if inv.init_bytes > 0 { out.push("INIT ${inv.init_bytes}\n") }
-        out.push("  REGS")
-        for r in 0..16 {
-            out.push(" ${inv.reg_vals[r]}")
-        }
-        out.push("\n  CAPS")
-        for r in 0..16 {
-            out.push(" ${serialize_cert_cap(inv.reg_caps[r])}")
-        }
-        out.push("\n")
-        for k in inv.ivs.keys_view() {
-            if inv.ivs.get_cloned(k) is .Some(iv) {
-                out.push("  IV $k ${iv.lo} ${iv.hi}\n")
-            }
-        }
-        for k in inv.tnums.keys_view() {
-            if inv.tnums.get_cloned(k) is .Some(tn) {
-                out.push("  TN $k ${tn.value} ${tn.mask}\n")
-            }
-        }
-        for d in inv.diffs {
-            out.push("  DIFF ${d.lhs} ${d.rhs} ${d.offset}\n")
-        }
-        for sm in inv.sums {
-            out.push("  SUM ${sm.a} ${sm.b} ${sm.sum}\n")
-        }
-        for fact in inv.mask_prefixes {
-            let k = if fact.k is .Some(reg) { "${reg.number()}" } else { "-" }
-            out.push("  PREFIX $k ${fact.vid} ${fact.count} ${fact.bits}\n")
-        }
-        for v in inv.sext32 { out.push("  SEXT32 $v\n") }
-        for sc in inv.scaled {
-            out.push("  SCALED ${sc.scaled} ${sc.idx} ${sc.stride} ${sc.extra}\n")
-        }
-        if !inv.live_rids.is_empty() {
-            out.push("  LIVE")
-            for rid in inv.live_rids {
-                out.push(" $rid")
-            }
-            out.push("\n")
-        }
-        if !inv.pending.is_empty() {
-            out.push("  PENDING")
-            for rid in inv.pending { out.push(" $rid") }
-            out.push("\n")
-        }
-        for sl in inv.slots {
-            out.push("  SLOT ${sl.off} ${sl.vid} ${serialize_cert_cap(sl.cap)}\n")
-        }
-        render_ren(mut out, "FREN", cert.fall[pc])
-        render_ren(mut out, "BREN", cert.branch[pc])
-        out.push("ENDINV\n")
-    }
-    out.push("ENDPROC\n")
-    .Ok(out)
-}
-
-priv fn render_ren(mut out: str, tag: str, ren: Vec<(u32, u32)>) {
-    if ren.is_empty() { return }
-    out.push("  $tag")
-    for pair in ren { out.push(" ${pair.0}=${pair.1}") }
-    out.push("\n")
 }
 
 priv fn step_cert_abs(
@@ -2298,183 +2043,4 @@ priv fn compute_ren(src: CertAbs, tgt: CertAbs, min_next_val: u32) -> Vec<(u32, 
         }
     }
     out
-}
-
-// =========================================================================
-// Wire Serialization Helpers Matching `lean/Main.lean`
-// =========================================================================
-
-priv fn serialize_cert_cap(c: CertRegCap) -> str {
-    match c {
-        .Scalar => "scalar"
-        .RawPtr => "rawPtr"
-        .PtrRegion { rid, min_bytes, writable } => {
-            let wr = if writable { "1" } else { "0" }
-            "ptr:$rid:$min_bytes:$wr:-"
-        }
-        .SliceRegion { rid, len_val, elem_size, writable } => {
-            let wr = if writable { "1" } else { "0" }
-            "slice:$rid:$len_val:$elem_size:$wr"
-        }
-    }
-}
-
-priv fn serialize_flag_fact(f: CertFlagFact) -> str {
-    match f {
-        .None => "none"
-        .CmpVals { w, lhs, rhs } => "cmpVals ${w.cert_name()} $lhs $rhs"
-        .CmpImm { w, lhs, imm } => "cmpImm ${w.cert_name()} $lhs $imm"
-    }
-}
-
-priv fn serialize_cert_address(m: mallow.isa.MachAddress) -> str {
-    let b = if m.base is .Some(r) { r.name64() } else { "-" }
-    let ix = if m.index is .Some(r) { r.name64() } else { "-" }
-    let g = if m.global_rid is .Some(gid) { "$gid" } else { "-" }
-    "$b $ix ${m.scale} ${m.disp} $g"
-}
-
-priv fn serialize_cert_mem(m: mallow.isa.MachMem) -> str {
-    "${serialize_cert_address(m.addr)} ${m.width.cert_name()}"
-}
-
-// Project memory bytes, including 64-byte ZMM operands and scalar broadcasts.
-priv fn serialize_cert_vec_mem(m: mallow.isa.MachVecMem) -> str {
-    "${serialize_cert_address(m.addr)} w${m.bytes.to_u32() * 8}"
-}
-
-priv fn serialize_cert_call_arg(a: mallow.isa.MachCallArg) -> str {
-    match a {
-        .Scalar => "scalar"
-        .Ptr { reg, min_bytes, writable } => {
-            let wr = if writable { "1" } else { "0" }
-            "ptr:${reg.name64()}:$min_bytes:$wr:-"
-        }
-        .Slice { ptr_reg, len_reg, elem_size, writable } => {
-            let wr = if writable { "1" } else { "0" }
-            "slice:${ptr_reg.name64()}:${len_reg.name64()}:$elem_size:$wr"
-        }
-    }
-}
-
-priv fn serialize_cert_insn(ins: mallow.isa.MachInsn, symbols: Vec<str>) -> Result<str, CertError> {
-    match ins {
-        .Nop | .Fence { .. } | .Prefetcht0 { .. } => .Ok("nop")
-        .Xchg { w, lhs, rhs } => .Ok("xchg ${w.cert_name()} ${lhs.name64()} ${rhs.name64()}")
-        .Mul { w, src } => .Ok("mul ${w.cert_name()} ${src.name64()}")
-        .Neg { w, dst } => .Ok("neg ${w.cert_name()} ${dst.name64()}")
-        .StoreImm { w, mem, imm } => .Ok("storeImm ${w.cert_name()} $imm ${serialize_cert_mem(mem)}")
-        .AluMem { op, dst, mem } => .Ok("aluMem ${op.mnem()} ${dst.name64()} ${serialize_cert_mem(mem)}")
-        .ScalarMem { op, dst, mem } => .Ok("scalarMem ${op.mnem()} ${dst.name64()} ${serialize_cert_mem(mem)}")
-        .IncDec { is_inc, w, dst } => .Ok("incDec $is_inc ${w.cert_name()} ${dst.name64()}")
-        .CmpMem { lhs, mem, reverse } => .Ok("cmpMem ${lhs.name64()} $reverse ${serialize_cert_mem(mem)}")
-        .TestReg { w, lhs, rhs } => .Ok("testReg ${w.cert_name()} ${lhs.name64()} ${rhs.name64()}")
-        .RotateCL { right, w, dst } => {
-            let m = if right { "rorCL" } else { "rolCL" }
-            .Ok("$m ${w.cert_name()} ${dst.name64()}")
-        }
-        .MovReg { w, dst, src } => .Ok("movReg ${w.cert_name()} ${dst.name64()} ${src.name64()}")
-        .MovImm { w, dst, imm } => .Ok("movImm ${w.cert_name()} ${dst.name64()} $imm")
-        .MovzxReg { dst_w, src_w, dst, src } => .Ok("movzxReg ${dst_w.cert_name()} ${src_w.cert_name()} ${dst.name64()} ${src.name64()}")
-        .MovzxMem { dst_w, dst, mem } => .Ok("movzxMem ${dst_w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
-        .MovsxReg { dst_w, src_w, dst, src } => .Ok("movsxReg ${dst_w.cert_name()} ${src_w.cert_name()} ${dst.name64()} ${src.name64()}")
-        .MovsxMem { dst_w, dst, mem } => .Ok("movsxMem ${dst_w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
-        .LoadMem { w, dst, mem } => .Ok("loadMem ${w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
-        .StoreReg { w, mem, src } => .Ok("storeReg ${w.cert_name()} ${src.name64()} ${serialize_cert_mem(mem)}")
-        .Lea { w, dst, mem } => .Ok("lea ${w.cert_name()} ${dst.name64()} ${serialize_cert_mem(mem)}")
-        .AluReg { op, w, dst, src } => {
-            // GAS encodes CL implicitly. Lean reads the explicit source,
-            // including the preceding movReg w32 into rcx.
-            if (op is .Shl | .Shr | .Sar) && src != .Rcx {
-                return .Err(CertError { message: "x86 variable shift requires rcx" })
-            }
-            .Ok("aluReg ${op.mnem()} ${w.cert_name()} ${dst.name64()} ${src.name64()}")
-        }
-        .AluImm { op, w, dst, imm } => .Ok("aluImm ${op.mnem()} ${w.cert_name()} ${dst.name64()} $imm")
-        .ImulReg { w, dst, src } => .Ok("imulReg ${w.cert_name()} ${dst.name64()} ${src.name64()}")
-        .ImulImm { w, dst, src, imm } => .Ok("imulImm ${w.cert_name()} ${dst.name64()} ${src.name64()} $imm")
-        .Cqo { w } => .Ok("cqo ${w.cert_name()}")
-        .DivU { w, divisor } => .Ok("divU ${w.cert_name()} ${divisor.name64()}")
-        .DivS { w, divisor } => .Ok("divS ${w.cert_name()} ${divisor.name64()}")
-        .CmovReg { cond, w, dst, src } => .Ok("cmovReg ${cond.cert_name()} ${w.cert_name()} ${dst.name64()} ${src.name64()}")
-        .Bswap { w, dst } => .Ok("bswap ${w.cert_name()} ${dst.name64()}")
-        .ScalarReg { op, w, dst, src } => .Ok("scalarReg ${op.mnem()} ${w.cert_name()} ${dst.name64()} ${src.name64()}")
-        .VecLoad { aligned, mem, .. } | .VecStore { aligned, mem, .. } => {
-            let kind = if ins is .VecLoad { .. } { "vecLoad" } else { "vecStore" }
-            let a = if aligned { "1" } else { "0" }
-            .Ok("$kind $a ${serialize_cert_vec_mem(mem)}")
-        }
-        .VecAluMem { mem, .. } => .Ok("vecLoad 0 ${serialize_cert_vec_mem(mem)}")
-        .VecPtestMem { mem, .. } => .Ok("vecPtest 0 ${serialize_cert_vec_mem(mem)}")
-        .GprToVec { src, .. } => .Ok("gprToVec ${src.name64()}")
-        .VecToGpr { dst, w, out_w, .. } => .Ok("vecToGpr ${dst.name64()} ${w.cert_name()} ${out_w.cert_name()}")
-        .VecPure { op } => if op is .Sse { op: cmp, dst, src } && cmp is .Ucomiss | .Ucomisd {
-            let dbl: u8 = if cmp is .Ucomisd { 1 } else { 0 }
-            .Ok("ucomis $dbl ${dst.reg.number()} ${src.reg.number()}")
-        } else if op is .RR { op: .Vptest, .. } { .Ok("vecPtest") } else { .Ok("vecPure") }
-        .Bzhi { w, dst, src, count } => .Ok("bzhi ${w.cert_name()} ${dst.name64()} ${src.name64()} ${count.name64()}")
-        .KmovFromGpr { w, dst, src } => .Ok("kmov ${w.bits()} ${dst.number()} ${src.name64()}")
-        .VecLoadMasked { op, dst, mask, zeroing, mem } => {
-            let z: u8 = if zeroing { 1 } else { 0 }
-            .Ok("maskedMove 0 ${mallow.isa.mask_lane(op.mnem())} ${dst.reg.number()} ${mask.number()} $z ${serialize_cert_vec_mem(mem)}")
-        }
-        .VecStoreMasked { op, src, mask, mem } =>
-            .Ok("maskedMove 1 ${mallow.isa.mask_lane(op.mnem())} ${src.reg.number()} ${mask.number()} 0 ${serialize_cert_vec_mem(mem)}")
-        .Shrx { w, dst, src, count } => {
-            let kind = if w is .W32 { "shrx32" } else { "shrx" }
-            .Ok("$kind ${dst.name64()} ${src.name64()} ${count.name64()}")
-        }
-        .Shlx { w, dst, src, count } => {
-            let kind = if w is .W32 { "shlx32" } else { "shlx" }
-            .Ok("$kind ${dst.name64()} ${src.name64()} ${count.name64()}")
-        }
-        .Sarx { w, dst, src, count } => {
-            let kind = if w is .W32 { "sarx32" } else { "sarx" }
-            .Ok("$kind ${dst.name64()} ${src.name64()} ${count.name64()}")
-        }
-        .UnaryNot { dst } => .Ok("not64 ${dst.name64()}")
-        .CmpReg { w, lhs, rhs } => .Ok("cmpReg ${w.cert_name()} ${lhs.name64()} ${rhs.name64()}")
-        .CmpImm { w, lhs, imm } => .Ok("cmpImm ${w.cert_name()} ${lhs.name64()} $imm")
-        .Jmp { target_pc, .. } => .Ok("jmp $target_pc")
-        .Jcc { cond, target_pc, .. } => .Ok("jcc ${cond.cert_name()} $target_pc")
-        .StackStore { reg, disp, is_push } => {
-            let b = if is_push { "1" } else { "0" }
-            .Ok("stackStore ${reg.name64()} $disp $b")
-        }
-        .StackLoad { reg, disp, is_pop } => {
-            let b = if is_pop { "1" } else { "0" }
-            .Ok("stackLoad ${reg.name64()} $disp $b")
-        }
-        .CallerStackLoad { w, dst, caller_off } => .Ok("callerStackLoad ${w.cert_name()} ${dst.name64()} $caller_off")
-        .StackArrLoad { w, dst, base_disp, index, scale } => {
-            if w is .W8 | .W16 {
-                .Ok("movzxMem w64 ${dst.name64()} rsp ${index.name64()} $scale $base_disp - ${w.cert_name()}")
-            } else {
-                .Ok("loadMem ${w.cert_name()} ${dst.name64()} rsp ${index.name64()} $scale $base_disp - ${w.cert_name()}")
-            }
-        }
-        .StackArrStore { w, base_disp, index, scale, src } => {
-            .Ok("storeReg ${w.cert_name()} ${src.name64()} rsp ${index.name64()} $scale $base_disp - ${w.cert_name()}")
-        }
-        .StackZero { bytes } => .Ok("stackZero $bytes")
-        .AdjRsp { delta } => .Ok("adjRsp $delta")
-        .CallSafe { callee, io, args, tail_call } => {
-            let kind = if tail_call { "tailSafe" } else { "callSafe" }
-            let io_b = if io { "1" } else { "0" }
-            let s: str = "$kind ${symbols[callee.to_u64()]} $io_b"
-            for a in args {
-                s.push(" ")
-                s.push(serialize_cert_call_arg(a))
-            }
-            .Ok(s)
-        }
-        .AssertOrder { lhs, rhs, strict } => {
-            let op = if strict { "ltUnsigned" } else { "leUnsigned" }
-            .Ok("assertFact $op w64 ${lhs.name64()} w64 ${rhs.name64()}")
-        }
-        .IoSubmit { reg } => .Ok("ioSubmit ${reg.name64()}")
-        .IoReclaim { reg } => .Ok("ioReclaim ${reg.name64()}")
-        .Trap => .Ok("trap")
-        .Ret => .Ok("ret")
-    }
 }

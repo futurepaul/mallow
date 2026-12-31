@@ -12,7 +12,6 @@ pub extern service MwCert {
     fn check_ptx(policy: [u8], cert: [u8], ptx: [u8]) -> u32 = "mw_cert_check_ptx"
     fn copy_last_error(mut buf: [u8]) -> u32 = "mw_cert_copy_last_error"
     fn check_wire(data: [u8]) -> u32 = "mw_cert_check_wire"
-    fn check_text(data: [u8]) -> u32 = "mw_cert_check_text"
 }
 
 @derive(Copy, Eq, Show)
@@ -24,11 +23,6 @@ pub enum MachCheckStatus {
     LimitExceeded
 }
 
-pub fn check_cert_wire_inproc(policy: [u8], bytes: [u8]) -> MachCheckStatus needs { MwCert } {
-    if MwCert.abi_version() != 1 { return .InitError }
-    mach_status(MwCert.check_wire_with_policy(policy, bytes))
-}
-
 pub fn check_object_wire_inproc(policy: [u8], cert_wire: [u8], elf_bytes: [u8]) -> MachCheckStatus needs { MwCert } {
     if MwCert.abi_version() != 1 { return .InitError }
     mach_status(MwCert.check_object_with_policy(policy, cert_wire, elf_bytes))
@@ -37,39 +31,6 @@ pub fn check_object_wire_inproc(policy: [u8], cert_wire: [u8], elf_bytes: [u8]) 
 pub fn check_x86_tv_inproc(tv: [u8], policy: [u8], cert: [u8], elf: [u8]) -> MachCheckStatus needs { MwCert } {
     if MwCert.abi_version() != 1 { return .InitError }
     mach_status(MwCert.check_x86_tv(tv, policy, cert, elf))
-}
-
-// A safe ELF build needs both the certificate and the object until TV
-// completes. Keep the established build path for GAS and non-scalar modules.
-pub fn check_build_with_tv(modules: Vec<WorkspaceModuleResult>, xm: mallow.emit.X86Module, elf: bool)
-    -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !elf || modules.any({ m => m.has_unsafe }) { return check_build_x86(modules, xm) }
-    let tv = tv_workspace(modules, 0)
-    if tv.len() == 16 { return check_build_x86(modules, xm) }
-    let ir = modules[0].ir
-    for pr in ir.procs {
-        if !xm.procs.any({ p => p.name == pr.name && p.body is .Safe(_) }) {
-            return .Err(mallow.emit.CertError { message: "missing safe x86 body for '${pr.name}'" })
-        }
-    }
-    let (linked, policy) = workspace_cert_code(modules, 0, .Some(xm.clone())) catch {
-        mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
-    }
-    match mallow.emit.certify_with_policy(ir, linked, policy, .Inproc) {
-        .Err(e) => .Err(e)
-        .Ok(rep) => {
-            let status = validate_report_tv(tv, policy, rep)
-            if !(status is .Ok) { return .Err(mallow.emit.CertError { message: mach_check_error(status) }) }
-            .Ok(CheckedX86Build { safe_count: ir.procs.len(), verified_elf: move rep.verified_elf })
-        }
-    }
-}
-
-pub fn validate_report_tv(tv: [u8], policy: [u8], rep: mallow.emit.LeanCertReport) -> MachCheckStatus needs { MwCert } {
-    if tv.len() > 16 && rep.verified_elf is .Some(elf) {
-        return check_x86_tv_inproc(tv, policy, rep.cert_wire, elf)
-    }
-    .Ok
 }
 
 pub fn check_arm64_object_inproc(policy: [u8], cert: [u8], obj: [u8]) -> MachCheckStatus needs { MwCert } {
@@ -99,21 +60,6 @@ pub fn mach_check_error(status: MachCheckStatus) -> str needs { MwCert } {
     if status is .ParseError { "Lean parse error: $detail" } else { "Rejected by Lean: $detail" }
 }
 
-pub fn check_cert_text_inproc(cert_text: str) -> MachCheckStatus needs { MwCert } {
-    if MwCert.abi_version() != 1 { return .InitError }
-    mach_status(MwCert.check_text(cert_text))
-}
-
-/// Validate the generated wire framing, fingerprint and every instruction
-/// with the linked Lean decoder before projecting a text certificate.
-pub fn check_mach_insns(insns: [mallow.isa.MachInsn]) -> MachCheckStatus needs { MwCert } {
-    if insns.len() > std.u32.MAX.to_u64() { return .LimitExceeded }
-    match probe_mach_stream(mallow.isa.encode_mach_stream(insns)) {
-        .Ok(count) => if count.to_u64() == insns.len() { .Ok } else { .Rejected }
-        .Err(status) => status
-    }
-}
-
 /// Structural wire probe only. Success returns the number of well-formed instructions.
 pub fn probe_mach_stream(data: [u8]) -> Result<u32, MachCheckStatus> needs { MwCert } {
     if MwCert.abi_version() != 1 { return .Err(.InitError) }
@@ -133,10 +79,10 @@ priv fn mach_status(code: u32) -> MachCheckStatus {
     }
 }
 
-/// Reuse the linked workspace proof for the selected x86 root. Dispatch
-/// uses the active IR target, even for files declaring several targets.
+/// Certify the selected x86 root exactly as `build` does. Dispatch uses the
+/// active IR target, even for files declaring several targets.
 pub fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u64)
-    -> Result<str, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    -> Result<str, str> needs { MwCert } {
     let m = modules[root]
     if m.has_gpu_target {
         return .Err("mixed x86_64 + ptx module requires separate GPU certification with --target ptx")
@@ -144,15 +90,17 @@ pub fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u64
     if !m.ir.procs.any({ pr => !(pr.kind is .Unsafe | .Gpu) }) {
         return .Ok("CERTIFY SKIPPED (no safe x86_64 procs): ${m.path}")
     }
-    let (xm, policy) = workspace_cert_code(modules, root, .None) catch {
-        mallow.emit.X86LowerError { message } => return .Err(message)
-    }
-    match mallow.emit.certify_with_policy(m.ir, xm, policy, .Inproc) {
-        .Ok(rep) => {
-            let status = validate_report_tv(tv_workspace(modules, root), policy, rep)
-            if !(status is .Ok) { return .Err(mach_check_error(status)) }
-            .Ok("CERTIFIED OK (${rep.certified_procs.len()} safe proc(s), ${rep.skipped_unsafe.len()} unsafe skipped): ${m.path}")
+    // `build --emit gas` may skip an undeclared unsafe body after a warning. A
+    // certification verdict may not, here or in anything the root links.
+    for index in policy_modules(modules, root) {
+        for pr in modules[index].ir.procs {
+            if pr.has_unsafe_block && !(pr.kind is .Unsafe | .Gpu) {
+                return .Err("proc '${pr.name}' contains an unproved `<Unsafe>` block")
+            }
         }
+    }
+    match check_module_x86(modules, root) {
+        .Ok(done) => .Ok("LEAN ${certified_message(m, done)}")
         .Err(e) => .Err(e.message)
     }
 }

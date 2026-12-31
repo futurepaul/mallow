@@ -13,7 +13,6 @@ extern uint32_t mw_lean_certify_wire(lean_obj_arg bytes);
 extern uint32_t mw_lean_certify_wire_with_policy(lean_obj_arg policy, lean_obj_arg cert);
 extern uint32_t mw_lean_certify_object_with_policy(lean_obj_arg policy, lean_obj_arg wire,
                                                    lean_obj_arg elf);
-extern uint32_t mw_lean_certify_text(lean_obj_arg text);
 extern uint64_t mw_lean_schema_fingerprint(uint8_t unused);
 extern uint64_t mw_lean_decode_mach_stream(lean_obj_arg bytes);
 
@@ -55,8 +54,8 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static _Atomic uint32_t init_status = INIT_ERROR;
 
 static void init_checker(void) {
-    // Lean starts a libuv thread during runtime initialization. Match the
-    // 64 MiB stack used by the shadow CLI instead of reserving 1 GiB.
+    // Lean starts a libuv thread during runtime initialization. A 64 MiB
+    // stack is enough for the checker, instead of reserving 1 GiB.
     // An explicit LEAN_STACK_SIZE_KB still takes precedence at startup.
     lean_dec(lean_internal_set_thread_stack_size(64u * 1024u * 1024u));
     lean_initialize_runtime_module();
@@ -75,16 +74,6 @@ static int checker_ready(void) {
 
 uint32_t mw_cert_abi_version(void) {
     return 1;
-}
-
-uint32_t mw_cert_check_text(const uint8_t *data, size_t len) {
-    error_len = 0;
-    if (!data || len > 128u * 1024u * 1024u) return LIMIT_EXCEEDED;
-    if (memchr(data, 0, len)) return PARSE_ERROR;
-    if (!checker_ready()) return INIT_ERROR;
-
-    // The exported Lean function takes ownership of this fresh reference.
-    return mw_lean_certify_text(lean_mk_string_from_bytes((const char *)data, len));
 }
 
 uint64_t mw_cert_schema_fingerprint(void) {

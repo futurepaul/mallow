@@ -79,3 +79,13 @@ When connecting a Lean 4 specification to Mallow assembly ("bumper cars"), the L
 Treat every caveat, footnote, `F`, or `—` in [README.md](../README.md) and [docs/verification.md](verification.md) as a first-class engineering priority. The goal is safety equal to or stronger than Rust across **every** target we support.
 
 - **Close inconsistencies by lifting into `Core/`, not duplicating per target:** whenever one target proves a safety property that another target does not (write-write + read-write GPU race freedom, constant-time noninterference, bounded fuel termination, `volatile` concurrent shared memory, C ABI placement, difference-graph bounds), lift the shared theory into `lean/MallowCert/Core/` so every architecture inherits it automatically — unless a genuine hardware difference changes what can be proved.
+
+## 11. The three highest-leverage levers — and the assembly filter
+
+We are not C and we are not LLVM; we are Mallow. Every feature request is evaluated from the ground up against three levers:
+
+1. **Provable memory & semantic safety** across all targets (`Lean` proofs on final bytes, closing TCB/encoder gaps and cascading `Core/CfgTv`).
+2. **Fast compiles and low RAM** — ruthlessly hunt down combinatorial/exponential blowups in lowering, verification, and Lean checking so iteration stays instant and JIT remains plausible.
+3. **Safe low-level per-target primitives** — unlock real hardware capabilities (NEON, AVX-512, crypto ISA, GPU tensor/shared ops, verified indirect jumps) with the exact same memory-safety guarantees.
+
+Before adding any C-like language feature or LLVM-like compiler pass, ask first: **"Why couldn't the author express this directly in safe assembly?"** Fix the missing low-level primitive or checker bottleneck instead of adding a high-level abstraction.

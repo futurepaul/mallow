@@ -20,6 +20,10 @@ inductive Op where
   | bit (xor : Bool)
   | inv (w : Arm64Width)
   | cmp (c : Arm64Cond)
+  | flagsOf (c : Arm64Cond)
+  | minmax (c : Arm64Cond)
+  | toBool
+  | minus (w : Arm64Width)
   | tst (c : Arm64Cond)
   | choose
   | combine (sub : Bool) (w : Arm64Width)
@@ -41,7 +45,10 @@ def eval : Op → X → X → X → X
   | .narrow, x,_,_ => clip .w32 x
   | .bit xor, x,_,_ => clip .w32 (if xor then x ^^^ 1 else x &&& 1)
   | .inv w, x,_,_ => clip w (~~~x)
-  | .cmp c, x,y,_ => if (flags .w64 false x y).holds c then 1 else 0
+  | .toBool, x,_,_ => if x != 0 then 1 else 0
+  | .minus w, x,_,_ => aluResult w 0 x .sub
+  | .flagsOf c, x,y,_ | .cmp c, x,y,_ => if (flags .w64 false x y).holds c then 1 else 0
+  | .minmax c, x,y,_ => if (flags .w64 false x y).holds c then x else y
   | .tst c, x,_,_ => if (flags .w32 true x 255).holds c then 1 else 0
   | .choose, x,y,z => if x != 0 then y else z
   | .combine sub w, x,y,z => clip w (if sub then z-x*y else z+x*y)
@@ -51,14 +58,22 @@ def eval : Op → X → X → X → X
 
 def zero : E := .lit 0
 
+/-- Retain computed register expressions even when all operands happen to be
+    literals. Only literal conversions can be rematerialized at a later use.
+    In particular a shifted constant is still compared in register order. -/
+def foldable : Op → Bool
+  | .ext _ | .narrow | .bit false | .inv _ | .tst _ | .toBool | .minus _ => true
+  | _ => false
+
 def mk (o : Op) (x y z : E) : E :=
   match x,y,z with
-  | .lit a,.lit b,.lit c => .lit (eval o a b c)
+  | .lit a,.lit b,.lit c => if foldable o then .lit (eval o a b c) else .app o x y z
   | _,_,_ => .app o x y z
 
 @[simp] theorem mk_eval (v r : Values) (o x y z) :
     (mk o x y z).eval eval v r = eval o (x.eval eval v r) (y.eval eval v r) (z.eval eval v r) := by
-  unfold mk; split <;> rfl
+  unfold mk; split <;> try split
+  all_goals rfl
 
 def un (o : Op) (x : E) := mk o x zero zero
 def bin (o : Op) (x y : E) := mk o x y zero
@@ -78,7 +93,7 @@ def branchPlan (x : E) (y n : Plan Op) : Plan Op :=
   | .app .andThen a b _ => branchPlan a (branchPlan b y n) n
   | .app .orElse a b _ => branchPlan a y (branchPlan b y n)
   | .app .neg a _ _ => branchPlan a n y
-  | .app (.cmp c) a b _ =>
+  | .app (.flagsOf c) a b _ =>
     let p := positive c
     let t := bin (.cmp p.1) a b
     if p.2 then .test t y n else .test t n y
@@ -102,6 +117,8 @@ def materialize : E → E
 def source (o : Op) (x y z : E) : E := Id.run do
   match o with
   | .alu op w =>
+    -- ORR with the zero register as first operand decodes as MOV.
+    if op == .orr && x == zero then return if w == .w32 then un .narrow y else y
     let (a,b) := if (op == .add || op == .and || op == .eor) && (x matches .lit _) &&
         !(y matches .lit _) then (y,x) else (x,y)
     if let .lit k := b then
@@ -116,16 +133,96 @@ def source (o : Op) (x y z : E) : E := Id.run do
         if word == 0xffffffff then return un .narrow a
       if op == .eor && word == 1 && w == .w32 then return un (.bit true) a
       if op == .lsl || op == .lsr || op == .asr then
-        return bin o a (.lit (BitVec.ofNat 64 (word.toNat % w.bits)))
+        let shift := word.toNat % w.bits
+        -- LSL #0 and LSR #0 have the very same UBFM encoding.
+        let f := if op == .lsl && shift == 0 then Op.alu .lsr w else o
+        return bin f a (.lit (BitVec.ofNat 64 shift))
     return bin o x y
-  | .cmp c =>
-    if let .lit k := x then
-      if k.toNat ≤ 4095 && !(y matches .lit _) then return bin (.cmp (mirror c)) y x
+  | .minmax c => return mk .choose (bin (.cmp c) x y) x y
+  | .flagsOf c | .cmp c =>
+    -- CMP takes a twelve-bit immediate on the right. A literal may also
+    -- have a register home, e.g. if it was used as a store operand.
+    let small := fun (t : E) => match t with
+      | .lit k => decide (k.toNat ≤ 4095)
+      | _ => false
+    if small x && !small y then
+      let cmp := if o matches .flagsOf _ then Op.flagsOf else Op.cmp
+      return bin (cmp (mirror c)) y x
     return bin o x y
+  | .minus w =>
+    if x matches .lit _ then return un o x
+    return bin (.alu .sub w) zero x
+  | .toBool =>
+    if x matches .lit _ then return un o x
+    return bin (.cmp .ne) x zero
   | .choose =>
-    if let .app (.cmp _) .. := x then return mk .choose x y z
+    if let .app (.flagsOf c) a b _ := x then return mk .choose (bin (.cmp c) a b) y z
     return mk .choose (bin (.cmp .ne) (materialize x) zero) y z
   | _ => return mk o x y z
+
+/-- Compute the source address before checking the actual memory operation.
+    Small literal indices combine with the field displacement. A residual
+    unaligned or out-of-range displacement needs an explicit addition. -/
+def sourceAddress (base idx : E) (size stride off : Nat) : E × E × Nat × Nat :=
+  match idx with
+  | .lit k =>
+    if k.toNat * stride < 0x1000000 then displaced base size (k.toNat * stride + off)
+    else moving base idx size stride off
+  | _ => moving base idx size stride off
+where
+  displaced (a : E) (size disp : Nat) : E × E × Nat × Nat :=
+    if disp % size == 0 && disp / size ≤ 4095 then (a,zero,1,disp)
+    else
+      let op := if disp ≤ 4095 then Op.imm false .w64 else Op.alu .add .w64
+      (bin op a (.lit (BitVec.ofNat 64 disp)),zero,1,0)
+  indexedBase (a i : E) (step : Nat) : E :=
+    if step == 1 then bin (.alu .add .w64) a i
+    else if step == 2^step.log2 then bin (.addShift step.log2) a i
+    else mk (.combine false .w64) i (.lit (BitVec.ofNat 64 step)) a
+  moving (a i : E) (size stride off : Nat) : E × E × Nat × Nat :=
+    if off == 0 && (stride == 1 || stride == size) then (a,i,stride,0)
+    else displaced (indexedBase a i stride) size off
+
+/-- These address decompositions preserve the effective 64-bit address
+    for all valuations, independently of the allocation and machine code. -/
+theorem sourceAddress_ok (v r : Values) (a i : E) (size stride off : Nat) :
+    let (b,j,m,k) := sourceAddress a i size stride off
+    b.eval eval v r + j.eval eval v r * BitVec.ofNat 64 m + BitVec.ofNat 64 k =
+      a.eval eval v r + i.eval eval v r * BitVec.ofNat 64 stride + BitVec.ofNat 64 off := by
+  let addr := fun (p : E × E × Nat × Nat) =>
+    p.1.eval eval v r + p.2.1.eval eval v r * BitVec.ofNat 64 p.2.2.1 + BitVec.ofNat 64 p.2.2.2
+  have disp (b : E) (k : Nat) : addr (sourceAddress.displaced b size k) =
+      b.eval eval v r + BitVec.ofNat 64 k := by
+    unfold sourceAddress.displaced
+    split
+    · simp [addr,zero,Term.eval]
+    split <;> simp [addr,bin,mk_eval,zero,Term.eval,eval,aluResult,clip]
+  have mov : addr (sourceAddress.moving a i size stride off) =
+      a.eval eval v r + i.eval eval v r * BitVec.ofNat 64 stride + BitVec.ofNat 64 off := by
+    unfold sourceAddress.moving
+    split
+    · rename_i h
+      rw [beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).1]
+    rw [disp]
+    unfold sourceAddress.indexedBase
+    split
+    · rename_i h
+      simp [bin,eval,aluResult,clip,beq_iff_eq.mp h]
+    split
+    · rename_i h
+      have pow : BitVec.twoPow 64 stride.log2 = BitVec.ofNat 64 stride := by
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_twoPow,BitVec.toNat_ofNat,← beq_iff_eq.mp h]
+      simp [bin,eval,BitVec.shiftLeft_eq_mul_twoPow,pow]
+    · simp [mk_eval,Term.eval,eval,clip]
+  change addr (sourceAddress a i size stride off) = _
+  unfold sourceAddress
+  split
+  · split
+    · rw [disp,BitVec.ofNat_add,BitVec.ofNat_mul,BitVec.add_assoc]
+      simp [Term.eval]
+    · exact mov
+  · exact mov
 
 structure Sym where
   reg : R → Option E := fun _ => none
@@ -147,8 +244,15 @@ def Sym.put (a : Sym) (d : R) (x : Option E) : Sym :=
 
 def Sym.reset (a : Sym) : Sym := {a with slot := fun _ => none, vec := none}
 
+/-- A cut may establish both a location and a literal for the same ID.
+    Placed requires both, so a later use can read either representation. -/
+def imported (hs : Bindings R) (id : Nat) : E :=
+  match hs.lookup id with
+  | some (.imm k) => .lit k
+  | _ => .input id
+
 def seed (hs : Bindings R) : Sym :=
-  let lookup := fun (loc : H) => (hs.find? (·.2 == loc)).map (fun p => Term.input p.1)
+  let lookup := fun (loc : H) => (hs.find? (·.2 == loc)).map (fun p => imported hs p.1)
   {reg := fun n => lookup (.reg n), slot := fun i => lookup (.frameSlot i)}
 
 def value (s : State) : H → X
@@ -194,7 +298,12 @@ def memArgs (a : Sym) (off : Offset) (bytes : Nat) : Option (E × Nat × Nat) :=
   | .index n scale => return (← a.get n,if scale then bytes else 1,0)
   | _ => failure
 
-def memStep (a : Sym) (pc k : Nat) (op : Access) (d n : R) (off : Offset) : Option Out := do
+/-- Only private spills survive an ordinary external store. An actual
+    SP-relative write still replaces the slot, including a corrupt write. -/
+def afterStore (cert : Cert) (a : Sym) : Sym :=
+  {a with slot := fun j => if spill cert j then a.slot j else none}
+
+def memStep (cert : Cert) (a : Sym) (pc k : Nat) (op : Access) (d n : R) (off : Offset) : Option Out := do
   guard (d ≠ .sp)
   if n == .sp then
     let .scaled i := off | failure
@@ -207,7 +316,7 @@ def memStep (a : Sym) (pc k : Nat) (op : Access) (d n : R) (off : Offset) : Opti
     let base ← a.get n
     let (idx,scale,disp) ← memArgs a off op.shape.1
     if op.shape.2.1 then
-      return .effect (.store op.shape.1 scale disp) [base,idx,← a.get d] (pc+1) a.reset
+      return .effect (.store op.shape.1 scale disp) [base,idx,← a.get d] (pc+1) (afterStore cert a)
     else
       return .effect (.load op.shape.1 op.shape.2.2 scale disp) [base,idx] (pc+1)
         (a.put d (some (.reply k)))
@@ -280,7 +389,7 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
   | .bl name =>
     guard (req.2 ≤ 8)
     return .effect (.call name) (← (passed req.2).mapM a.get) (pc+1) (afterCall cert a req.1)
-  | .mem op d n off => memStep a pc req.1 op d n off
+  | .mem op d n off => memStep cert a pc req.1 op d n off
   | .stp .. => return .next (pc+1) a.reset
   | .ldp d n =>
     guard (d ≠ .sp ∧ n ≠ .sp)
@@ -288,10 +397,49 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
   | .ret => return .ret
   | _ => failure
 
+/-- The ABI reserves the spill words for this activation. Express the
+    store condition in bytes, not as an assumption about the resulting
+    values. Even a one-byte overlap violates it. -/
+def Apart (cert : Cert) (s : State) (p size : Nat) : Prop :=
+  ∀ j, spill cert j = true →
+    p + size ≤ s.sp.toNat + 8*j ∨ s.sp.toNat + 8*j + 8 ≤ p
+
+/-- The safety checker's region span suffices when the reserved words
+    fit in the current frame. No assumption about the payload is needed. -/
+theorem apart_of_span {cert : Cert} {im : Image} {entry s : State} {ν a p size}
+    (h : Holds im entry ν a s) (top : stackOK im entry)
+    (slots : ∀ j, spill cert j = true → 8*j + 8 ≤ a.locals)
+    (span : Span im a s p size true .region) : Apart cert s p size := by
+  intro j hj
+  have := slots j hj
+  have := h.depth
+  have := top.2.1
+  have region := span.2.2.2
+  unfold Place.spans at region
+  omega
+
+/-- Discharge the separation condition directly for a certified writable
+    region in a well-formed image. -/
+theorem apart_of_region {cert : Cert} {im : Image} {entry s : State} {ν a p size}
+    {r : Region} (wf : MemWF im) (h : Holds im entry ν a s) (top : stackOK im entry)
+    (slots : ∀ j, spill cert j = true → 8*j + 8 ≤ a.locals)
+    (hr : r ∈ im.regions) (live : r.alive = true) (free : r.inFlight = false)
+    (writable : r.writable = true ∧ r.fields = [])
+    (lo : r.base.toNat ≤ p) (hi : p + size ≤ r.base.toNat + r.len) :
+    Apart cert s p size :=
+  apart_of_span h top slots (fixed_span wf h hr live free (fun _ => writable) lo hi)
+
+/-- The same private-frame convention as BL, specialized to the address
+    computed by the actual non-SP store. -/
+def privateAccess (im : Image) (cert : Cert) (s : State) (op : Access) (n : R) (off : Offset) : Prop :=
+  n ≠ .sp → op.shape.2.1 = true → ∀ p,
+    address im s n off op.shape.1 true = some p → Apart cert s p op.shape.1
+
 /-- Call summaries quantify over arbitrary clobbers. Only AAPCS64 nonvolatiles
     and the caller's private frame survive. BL itself must actually step. -/
 def transitions (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (t : State) : Prop :=
   match i with
+  | .mem op _ n off => step im s i = some t ∧ privateAccess im cert s op n off
   | .bl _ => (∃ u, step im s i = some u) ∧ t.pc = s.pc+4 ∧ t.sp = s.sp ∧
       (∀ d ∈ savedX, t.read d = s.read d) ∧
       ∀ j, spill cert j = true → word t.bytes (s.sp.toNat + 8*j) = word s.bytes (s.sp.toNat + 8*j)
@@ -325,7 +473,7 @@ def response (im : Image) (s : State) (i : Arm64Insn) (t : State) : X :=
   | _ => t.read .x0
 
 def model (im : Image) (cert : Cert) : MachineModel Op R State Sym Arm64Insn where
-  lang := ⟨eval,source,branchPlan⟩
+  lang := ⟨eval,source,branchPlan,sourceAddress⟩
   abi := fun ids => if ids.length ≤ 8 then some (ids.zip ((passed ids.length).map Home.reg)) else none
   result := .reg .x0
   seed := seed
@@ -344,13 +492,21 @@ variable {v r : Values} {a : Sym} {s t : State} {im : Image} {pc : Nat} {cert : 
 
 theorem seed_ok {hs} (h : Placed (model im cert) v hs s) : Agrees v r (seed hs) s := by
   have found (loc : H) {x : E}
-      (hx : (hs.find? (·.2 == loc)).map (fun p => Term.input p.1) = some x) :
+      (hx : (hs.find? (·.2 == loc)).map (fun p => imported hs p.1) = some x) :
       value s loc = x.eval eval v r := by
     obtain ⟨p,hp,rfl⟩ := Option.map_eq_some_iff.mp hx
     have eq := List.find?_some hp
     change (p.2 == loc) = true at eq
     rw [← beq_iff_eq.mp eq]
-    exact h p (List.mem_of_find?_eq_some hp)
+    refine (h p (List.mem_of_find?_eq_some hp)).trans ?_
+    unfold imported
+    split
+    · rename_i k hk
+      apply Eq.symm
+      apply h (p.1,.imm k)
+      obtain ⟨pre,rest,eq,_⟩ := List.lookup_eq_some_iff.mp hk
+      rw [eq]; simp
+    · rfl
   constructor
   · intro n x hx
     by_cases z : n = .xzr
@@ -478,6 +634,22 @@ theorem agree_store (h : Agrees v r a s) (d : R) (i : Nat) :
     split <;> first | omega | rfl)]
   exact h.slot (by simpa [e] using hx)
 
+theorem agree_external (h : Agrees v r a s) {p size x} (apart : Apart cert s p size) :
+    Agrees v r (afterStore cert a) (s.store p size x) := by
+  refine ⟨h.get,?_,h.flags,h.vec⟩
+  intro j y hy
+  simp only [afterStore] at hy
+  split at hy
+  · rename_i hj
+    have sep := apart j hj
+    change word _ (s.sp.toNat + 8*j) = _
+    rw [word_same (f := s.bytes) (by
+      intro k hk
+      simp only [State.store]
+      split <;> first | omega | rfl)]
+    exact h.slot hy
+  · contradiction
+
 theorem addr_ok {n x off sz wr p idx scale disp} (h : Agrees v r a s)
     (hx : a.get n = some x) (args : memArgs a off sz = some (idx,scale,disp))
     (ok : address im s n off sz wr = some p) :
@@ -492,9 +664,10 @@ theorem addr_ok {n x off sz wr p idx scale disp} (h : Agrees v r a s)
 
 set_option maxHeartbeats 1000000 in
 theorem mem_ok {op d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
-    (ok : memStep a pc k op d n off = some tr)
-    (run : step im s (.mem op d n off) = some t) :
+    (ok : memStep cert a pc k op d n off = some tr)
+    (run : transitions im cert s (.mem op d n off) t) :
     Accurate (model im cert) v r s (.mem op d n off) t k tr := by
+  obtain ⟨run,access⟩ := run
   simp [step,guard,Option.bind_eq_some_iff] at run
   obtain ⟨_,p,hp,result⟩ := run
   have inc : s.pc + 4 = im.base + 4*(pc+1) := by omega
@@ -531,7 +704,7 @@ theorem mem_ok {op d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4
       simpa [model,response,hp,Term.eval] using reply
   · obtain ⟨val,hv,rfl⟩ := ok
     subst t
-    exact ⟨by simp [model,observe,sp,store,hp,pos,h.get hv],inc,fun _ => h.stack rfl rfl⟩
+    exact ⟨by simp [model,observe,sp,store,hp,pos,h.get hv],inc,fun _ => agree_external (h.advance _) (access sp store p hp)⟩
 
 theorem write_ok {d x tr val i k}
     (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
@@ -550,7 +723,7 @@ theorem clip_bool (w : Arm64Width) (p : Bool) :
 theorem cmp_zero (x : X) : ((eval (.cmp .eq) x 0 0) != 0) = (x == 0) := by
   simp [eval,flags,clip,NZCV.holds]; split <;> simp_all
 
-theorem branch_ok : (Language.mk eval source branchPlan).BranchCorrect := by
+theorem branch_ok : (Language.mk eval source branchPlan sourceAddress).BranchCorrect := by
   intro v r c y n
   change (branchPlan c y n).follow eval v r =
     if c.eval eval v r != 0 then y.follow eval v r else n.follow eval v r
@@ -573,7 +746,7 @@ theorem branch_ok : (Language.mk eval source branchPlan).BranchCorrect := by
     case neg =>
       rw [branchPlan,ha]
       by_cases x : a.eval eval v r = 0 <;> simp [Term.eval,eval,x]
-    case cmp code =>
+    case flagsOf code =>
       rw [branchPlan]
       dsimp only
       have eq := positive_ok code (flags .w64 false (a.eval eval v r) (b.eval eval v r))

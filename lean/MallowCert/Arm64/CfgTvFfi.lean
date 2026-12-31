@@ -73,7 +73,7 @@ private def normalize (t d a : Nat) : U :=
 private def finish (t d : Nat) (op : U) : List U :=
   if t == 0 || t == 5 || t == 8 then [op] else [op, normalize t d d]
 
-private def binary (ts : Array Nat) (tag d a b : Nat) : Option (List U) := do
+private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat) : Option (List U) := do
   let ty := ts[d]!
   let w := width ty
   let sx := isSigned ts[a]! || isSigned ts[b]!
@@ -81,7 +81,12 @@ private def binary (ts : Array Nat) (tag d a b : Nat) : Option (List U) := do
     let ops : Array Op := #[.cmp .eq,.cmp .ne,.cmp (if sx then .lt else .lo),
       .cmp (if sx then .le else .ls),.cmp (if sx then .gt else .hi),.cmp (if sx then .ge else .hs),
       .andThen,.orElse]
-    return [.binop d (← ops[tag-10]?) a b]
+    let op ← ops[tag-10]?
+    let .cmp c := op | return [.binop d op a b]
+    -- A deferred comparison is evaluated by the branch/select itself.
+    -- A CSET result instead denotes a word which can be tested again.
+    let cmp := if homes[d]?.join.isSome then Op.cmp else Op.flagsOf
+    return [.binop d (cmp c) a b]
   let div := if isSigned ty then Alu.sdiv else .udiv
   let ops := #[Alu.add,.sub,.mul,div,div,.and,.orr,.eor,.lsl,if isSigned ty then .asr else .lsr]
   let op ← ops[tag]?
@@ -90,7 +95,7 @@ private def binary (ts : Array Nat) (tag d a b : Nat) : Option (List U) := do
     return .binop tmp (.alu op w) a b :: finish ty d (.select d (.combine true w) tmp b a)
   return finish ty d (.binop d (.alu op w) a b)
 
-private def operation (ts : Array Nat) (tag : Nat) : WireDecode (List U) := do
+private def operation (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
   match tag with
@@ -103,7 +108,7 @@ private def operation (ts : Array Nat) (tag : Nat) : WireDecode (List U) := do
     let d ← val
     let a ← val
     let b ← val
-    let some ops := binary ts kind d a b | failure
+    let some ops := binary ts homes kind d a b | failure
     return ops
   | 6 => return [.select (← val) .choose (← val) (← val) (← val)]
   | 9 =>
@@ -133,27 +138,17 @@ private def memory (ts : Array Nat) (tag : Nat) : WireDecode (List U) := do
     guard (flag ≤ 1)
     sx := flag == 1
   else a ← idField n
-  let mut j := (← u32).toNat
+  let j := (← u32).toNat
   guard (j ≤ n)
   let size := (← byte).toNat
-  let mut stride := (← u32).toNat
+  let stride := (← u32).toNat
   let off := (← u32).toNat
   guard ([1,2,4,8].contains size && stride > 0)
-  -- A pool access needs a separate address expression when its stride or
-  -- displacement cannot be represented in one register-offset instruction.
-  if j != n && (off != 0 || (stride != 1 && stride != size)) then
-    let dest := n+3
-    if stride == 1 then setup := setup ++ [.binop dest (.alu .add .w64) a j]
-    else if stride == 2^stride.log2 then setup := setup ++ [.binop dest (.addShift stride.log2) a j]
-    else setup := setup ++ [.const (n+4) (BitVec.ofNat 64 stride),.select dest (.combine false .w64) j (n+4) a]
-    a := dest
-    j := n
-    stride := 1
   if store then return setup ++ [.store size a j stride off d]
   let load : U := .load d size (size < 8 && sx) a j stride off
   return setup ++ (if ts[d]! == 7 then [load,normalize 7 d d] else [load])
 
-private def readOp (ts : Array Nat) : WireDecode (List U) := do
+private def readOp (ts : Array Nat) (homes : Array (Option H)) : WireDecode (List U) := do
   let tag := (← byte).toNat
   let n := ts.size
   let val := idField n
@@ -166,7 +161,7 @@ private def readOp (ts : Array Nat) : WireDecode (List U) := do
       if t == 7 && u != 7 then return [.cast d (.bit false) a]
       if bits t < bits u then return [normalize t d a]
       return [.copy d a]
-    if t == 7 && u != 7 then return [.binop d (.cmp .ne) a n]
+    if t == 7 && u != 7 then return [.cast d .toBool a]
     if bits t == 64 || u == 7 ||
         (if isSigned u then isSigned t && bits t ≥ bits u
          else bits t > bits u || (bits t == bits u && !isSigned t)) then return [.copy d a]
@@ -177,7 +172,7 @@ private def readOp (ts : Array Nat) : WireDecode (List U) := do
     let a ← val
     let t := ts[d]!
     match kind with
-    | 0 => return finish t d (.binop d (.alu .sub (width t)) n a)
+    | 0 => return finish t d (.unop d (.minus (width t)) a)
     | 1 => return [.unop d .neg a]
     | 2 =>
       if t == 7 || ts[a]! == 7 then return [.unop d (.bit true) a]
@@ -214,8 +209,8 @@ private def readOp (ts : Array Nat) : WireDecode (List U) := do
     let b ← val
     let sx := isSigned ts[d]! || isSigned ts[a]! || isSigned ts[b]!
     let cc : Arm64Cond := if tag == 11 then (if sx then .lt else .lo) else (if sx then .gt else .hi)
-    return [.binop (n+1) (.cmp cc) a b,.select d .choose (n+1) a b]
-  operation ts tag
+    return [.binop d (.minmax cc) a b]
+  operation ts homes tag
 
 private def dependencies : U → Option Nat × List Nat
   | .record d _ => (none,[d])
@@ -232,10 +227,98 @@ private def edges : Exit → List Edge
   | .condBr _ t f => [t,f]
   | _ => []
 
+private def mapEdges (f : Edge → Option Edge) : Exit → Option Exit
+  | .br e => do pure (.br (← f e))
+  | .condBr c t n => do pure (.condBr c (← f t) (← f n))
+  | other => some other
+
+/-- Inlined returns can leave an empty unreachable join. Project the CFG
+    from the entry, following *both* successors independent of the machine
+    code. An `.unreachable` terminator on a live path still fails. -/
+private def reachable (ir : Proc) (pcs : Array Nat) : Option (Proc × Array Nat) := do
+  -- Validate arity and order even for arguments that will be discarded.
+  for b in ir.blocks do
+    for e in edges b.exit do
+      let target ← ir.blocks[e.target]?
+      guard (e.moves.map Prod.fst == target.params)
+  let mut seen : Std.HashSet Nat := {}
+  let mut todo := #[0]
+  -- Each visited block adds at most two successors.
+  for _ in [:2 * ir.blocks.size + 1] do
+    let some i := todo.back? | break
+    todo := todo.pop
+    if seen.contains i then continue
+    seen := seen.insert i
+    let b ← ir.blocks[i]?
+    for e in edges b.exit do todo := todo.push e.target
+  guard todo.isEmpty
+  if seen.size == ir.blocks.size then return (ir,pcs)
+  let mut ren : Std.HashMap Nat Nat := {}
+  let mut starts := #[]
+  for i in [:ir.blocks.size] do
+    if seen.contains i then
+      ren := ren.insert i starts.size
+      starts := starts.push (← pcs[i]?)
+  let edge := fun (e : Edge) => do pure {e with target := ← ren[e.target]?}
+  let mut blocks := #[]
+  for i in [:ir.blocks.size] do
+    if !seen.contains i then continue
+    let b ← ir.blocks[i]?
+    let tail ← mapEdges edge b.exit
+    blocks := blocks.push {b with exit := tail}
+  return ({ir with blocks},starts)
+
+/-- Demand each half of a fat copy independently. A rename consumed only
+    by dead edge arguments cannot require a physical move. Propagate demand
+    through cycles before looking at any allocation hints. -/
+private def pruneRenames (ir : Proc) : Option Proc := do
+  let mut deps : Std.HashMap Nat (List Nat) := {}
+  let mut todo := #[]
+  let mut used : Std.HashSet Nat := {}
+  for b in ir.blocks do
+    for op in b.ops do
+      match op with
+      | .copy d a | .cast d _ a =>
+        if d != a then deps := deps.insert d (a :: deps.getD d [])
+      | .record .. => pure ()
+      | _ => for id in (dependencies op).2 do todo := todo.push id
+    match b.exit with
+    | .condBr id .. | .ret (some id) => todo := todo.push id
+    | _ => pure ()
+    for e in edges b.exit do
+      for (d,a) in e.moves do deps := deps.insert d (a :: deps.getD d [])
+  for _ in [:4194304] do
+    let some id := todo.back? | break
+    todo := todo.pop
+    if used.contains id then continue
+    used := used.insert id
+    for u in deps.getD id [] do todo := todo.push u
+  guard todo.isEmpty
+  let keep := fun (op : U) => match op with
+    | .copy d a | .cast d _ a => d == a || used.contains d
+    | .record d _ => !deps.contains d || used.contains d
+    | _ => true
+  return {ir with blocks := ir.blocks.map fun b => {b with ops := b.ops.filter keep}}
+
+/-- Propose literal bindings across cuts, including casts with no physical
+    home. Every incoming edge still has to establish each literal. -/
+private def literals (ir : Proc) : Std.HashMap Nat X := Id.run do
+  let mut known : Std.HashMap Nat X := {}
+  for b in ir.blocks do
+    for op in b.ops do
+      let some d := (dependencies op).1 | continue
+      let k := match op with
+        | .const _ k => some k
+        | .copy _ a => known[a]?
+        | .cast _ f a | .unop _ f a => if foldable f then (known[a]?).map (fun x => eval f x 0 0) else none
+        | _ => none
+      known := if let some k := k then known.insert d k else known.erase d
+  return known
+
 /-- Infer imports independently of the allocator. Each (block,value) is
     propagated once. A missing hint supplies no fact: a demanded operand
     then makes the symbolic summary or an incoming edge fail. -/
-private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
+private def imports (ir : Proc) (physical := false) : Option (Array (Std.HashSet Nat)) := do
   let n := ir.blocks.size
   let mut defs : Array (Std.HashSet Nat) := #[]
   let mut pred : Array (List (Nat × Edge)) := Array.replicate n []
@@ -246,12 +329,14 @@ private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
     let mut localDefs : Std.HashSet Nat := {}
     for op in b.ops do
       let (d,uses) := dependencies op
-      for u in uses do
-        if !localDefs.contains u then todo := todo.push (bi,u)
+      if !(physical && (op matches .call ..)) then
+        for u in uses do
+          if !localDefs.contains u then todo := todo.push (bi,u)
       if let some id := d then localDefs := localDefs.insert id
     defs := defs.push localDefs
     match b.exit with
-    | .ret (some x) | .condBr x .. => todo := todo.push (bi,x)
+    | .ret (some x) => if !physical then todo := todo.push (bi,x)
+    | .condBr x .. => todo := todo.push (bi,x)
     | _ => pure ()
     for e in edges b.exit do pred := pred.modify e.target ((bi,e) :: ·)
   -- Bound total work even for adversarial graphs. Exhaustion rejects the
@@ -262,26 +347,21 @@ private def imports (ir : Proc) : Option (Array (Std.HashSet Nat)) := do
     if bi == 0 || seen[bi]!.contains u || defs[bi]!.contains u then continue
     seen := seen.modify bi (·.insert u)
     for (fromBlock,e) in pred[bi]! do
-      todo := todo.push (fromBlock,(e.moves.lookup u).getD u)
+      let arg := e.moves.lookup u
+      if !physical || arg.isNone then todo := todo.push (fromBlock,arg.getD u)
   guard todo.isEmpty
   return seen
 
 /-- Mallow may pass unused values around a cycle even though they have no
     allocation. Project out only parameters with no IR use on any downstream
-    path. Perform this before consulting the homes, and validate the original
-    arity and order even for the discarded arguments. -/
+    path. Perform this before assigning live imports to their homes. -/
 private def project (ir : Proc) (live : Array (Std.HashSet Nat)) : Option Proc := do
-  let edge := fun (e : Edge) => do
-    let target ← ir.blocks[e.target]?
-    guard (e.moves.map Prod.fst == target.params)
-    return {e with moves := e.moves.filter (fun p => live[e.target]!.contains p.1)}
+  let edge := fun (e : Edge) =>
+    some {e with moves := e.moves.filter (fun p => live[e.target]!.contains p.1)}
   let mut blocks := #[]
   for bi in [:ir.blocks.size] do
     let b ← ir.blocks[bi]?
-    let tail ← match b.exit with
-      | .br e => do pure (Exit.br (← edge e))
-      | .condBr c t f => do pure (Exit.condBr c (← edge t) (← edge f))
-      | other => pure other
+    let tail ← mapEdges edge b.exit
     let params := b.params.filter (live[bi]!.contains ·)
     blocks := blocks.push {b with params, exit := tail}
   return {ir with blocks}
@@ -325,7 +405,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
       prev := atPC
-      let seq ← readOp ts
+      let seq ← readOp ts homes
       for op in seq do
         let (d,uses) := dependencies op
         let cost := uses.foldl (fun k id => k + sizes.getD id 1) 1
@@ -350,17 +430,29 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
             if let .unop _ .neg a := op then ops := .binop d (.cmp .eq) a n :: ops
             ops := .record d atPC :: ops
     blocks := blocks.push (Block.mk ps ops.reverse (← exitField n nb))
-  let ir : Proc := ⟨args,blocks⟩
+  let some (ir,starts) := reachable ⟨args,blocks⟩ pcs | failure
+  let some ir := pruneRenames ir | failure
+  let known := literals ir
   let some live := imports ir | failure
   let some ir := project ir live | failure
+  -- The move scheduler can recreate small constants for argument moves,
+  -- returns and edge substitutions. Require the register as well wherever
+  -- an instruction reads it directly. Both forms are proved on entry.
+  let some physical := imports ir true | failure
   let mut cuts := #[]
-  for bi in [:nb] do
+  for bi in [:ir.blocks.size] do
     let mut hs := []
     if bi == 0 then hs := args.zip ((passed args.length).map Home.reg)
     else
       for id in live[bi]!.toList do
-        if let some h := homes[id]?.join then hs := (id,h) :: hs
-    cuts := cuts.push (Core.CfgTv.Cut.mk pcs[bi]! hs)
+        let loc := homes[id]?.join
+        let literal := known[id]?
+        if let some h := loc then
+          if physical[bi]!.contains id || !(literal.any fun k => k.toNat ≤ 65535) ||
+              (h matches .imm _) then hs := (id,h) :: hs
+        if let some k := literal then
+          if !(loc matches some (.imm _)) then hs := (id,.imm k) :: hs
+    cuts := cuts.push (Core.CfgTv.Cut.mk starts[bi]! hs)
   return ⟨nm,ir,⟨lo,hi,cuts,homes⟩⟩
 
 private def readModule (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Witness) := do

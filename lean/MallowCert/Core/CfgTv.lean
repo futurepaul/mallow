@@ -112,6 +112,9 @@ structure Language (O : Type) where
   eval : Algebra O
   apply : O → Term O → Term O → Term O → Term O
   branch : Term O → Plan O → Plan O → Plan O
+  -- Decompose a source address into an explicit word expression and the
+  -- remaining base/index/scale/displacement observed at the memory event.
+  address : Term O → Term O → Nat → Nat → Nat → Term O × Term O × Nat × Nat
 
 /-- Interpret a possibly short-circuiting branch until its selected edge. -/
 def Plan.follow (f : Algebra O) (v r : Values) : Plan O → Plan O
@@ -125,11 +128,6 @@ def Language.BranchCorrect (l : Language O) : Prop :=
 
 def Edge.subst (e : Edge) (v : Terms O) : Terms O := fun d =>
   v ((e.moves.lookup d).getD d)
-
-def indexed (idx : Term O) (scale off : Nat) : Term O × Nat × Nat :=
-  match idx with
-  | .lit k => (.lit 0, 1, off+k.toNat*scale)
-  | _ => (idx, scale, off)
 
 def summary (lang : Language O) (ir : CfgIrProc O) (b : Block O)
     (imports : Terms O) : Option (Plan O) := do
@@ -151,12 +149,12 @@ def summary (lang : Language O) (ir : CfgIrProc O) (b : Block O)
     | .select d f c a b =>
       dst := some d; val := (do return lang.apply f (← env c) (← env a) (← env b))
     | .load d n sx a j scale off =>
-      let (idx,m,k) := indexed (← env j) scale off
-      effects := Plan.effect (.load n sx m k) [← env a, idx] i :: effects
+      let (base,idx,m,k) := lang.address (← env a) (← env j) n scale off
+      effects := Plan.effect (.load n sx m k) [base, idx] i :: effects
       dst := some d; val := some (.reply i); i := i+1
     | .store n a j scale off x =>
-      let (idx,m,k) := indexed (← env j) scale off
-      effects := Plan.effect (.store n m k) [← env a, idx, ← env x] i :: effects
+      let (base,idx,m,k) := lang.address (← env a) (← env j) n scale off
+      effects := Plan.effect (.store n m k) [base, idx, ← env x] i :: effects
       i := i+1
     | .reloc d symbol low =>
       effects := Plan.effect (.reloc symbol low) [] i :: effects

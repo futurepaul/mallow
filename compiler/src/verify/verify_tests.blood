@@ -1857,3 +1857,19 @@ test "Dbm.add finds a contradiction that only shows through ZERO_NODE" {
     g.add(9, 1, 0)
     assert g.is_bottom
 }
+
+test "a bound proved for one volatile load says nothing about the next" {
+    let head = "target x86_64; layout H { len: u32, seq: u32 } export proc f(m: volatile slice<u8>, h: volatile ptr<H>) -> u64 { if m.len < 1 { return 0; }"
+    for (body, ok) in [
+        ("lease n: u64 = u64(m[0]); if n < m.len { return u64(m[n]); } return 0; }", true),
+        ("if u64(m[0]) < m.len { return u64(m[u64(m[0])]); } return 0; }", false),
+        ("lease n: u64 = u64(h.len); if n < m.len { return u64(m[n]); } return 0; }", true),
+        ("if u64(h.len) < m.len { return u64(m[u64(h.len)]); } return 0; }", false),
+        ("lease n: u64 = u64(h.len); if n != 0 { return 9 / n; } return 0; }", true),
+        ("if h.len != 0 { return 9 / u64(h.len); } return 0; }", false),
+    ] {
+        let c = mallow.ir.compile_to_ir("$head $body", .None)
+        assert c.diags.is_empty()
+        assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty() == ok
+    }
+}

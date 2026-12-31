@@ -49,6 +49,13 @@ priv struct Expander {
     mutated: Vec<str> = []
     // Whether `return` leaves a procedure whose result is `bool`.
     returns_bool: bool = false
+    // Leases of type `bool` that hold the result of an inline call or of a
+    // short circuit, and those of short circuits alone.
+    flags: Set<str> = Set.new()
+    guards: Set<str> = Set.new()
+    // Some procedure has a `volatile` parameter, which it can pass to any other
+    // one, so reads keep their order throughout the module.
+    ordered: bool = false
 }
 
 // A CPU build still type checks its kernels, for the first GPU target declared.
@@ -100,6 +107,7 @@ pub fn expand_module(move m: Module, target: TargetArch) -> ExpandResult {
 
     // 4. Expand bodies of all non-inline procedures (if no inline cycles were found)
     if !mallow.diag.has_code(ex.diags, "E0356") {
+        ex.ordered = ex.module.procs.any({ pr => pr.params.any({ p => p.is_volatile }) })
         let proc_count = ex.module.procs.len()
         for i in 0..proc_count {
             if !(ex.module.procs[i].kind is .Inline) {
@@ -1000,6 +1008,7 @@ priv fn inline_result(
         out.push(ex.module.add_stmt(Stmt { kind: .InlineScope { ret_var: .Some(tmp.clone()), body }, span: sp }))
     }
     if ty is .Some(t) && is_vector(ex.module, t) { let _ = ex.owned.insert(tmp.clone()) }
+    if is_bool(ex.module, ty) { let _ = ex.flags.insert(tmp.clone()) }
     ex.module.add_expr(Expr { kind: .Ident(tmp), span: sp })
 }
 
@@ -1225,7 +1234,7 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
         .Return { value } => {
             let direct = ex.returns_bool && value is .Some(call) && calls_bool_inline(ex, call)
             let value = expand_optional(mut ex, value, depth, mut out)
-            if direct && value is .Some(result) && !is_comparison(ex.module, result) {
+            if value is .Some(result) && (direct && !is_comparison(ex.module, result) || ex.returns_bool && names_one(ex.module, ex.guards, result)) {
                 // Branch to the two returns. As a value, the result would be
                 // built from its comparisons and then tested again.
                 let no = ex.module.add_expr(Expr { kind: .Unary { op: .Not, operand: result }, span: sp })
@@ -1309,33 +1318,42 @@ priv fn names_constant(ex: Expander, name: str) -> bool {
 priv fn expand_values(
     mut ex: Expander, move values: Vec<ExprId>, places: Set<u64>, depth: u32, mut out: Vec<StmtId>
 ) -> Vec<ExprId> {
-    let pending: u64 = 0
     for i in 0..values.len() {
         let prefix: Vec<StmtId> = []
         let before = ex.mutated.len()
         values[i] = expand_expr(mut ex, values[i], depth, mut prefix)
         if prefix.is_empty() { continue }
-        let only_reads = reads_only(ex.module, prefix)
-        for j in pending..i {
-            if places.contains(j) { continue }
-            let prev = ex.module.exprs[values[j].idx.to_u64()]
-            // Reads commute, which keeps an earlier guard a comparison.
-            if only_reads && !has_call(ex.module, values[j]) { continue }
-            let changed = if plain_name(ex.module, values[j]) is .Some(x) {
-                for at in before..ex.mutated.len() { if ex.mutated[at] == x { break true } } else { false }
-            } else { false }
-            if !changed && prev.kind is .Ident(_) | .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .CharLit(_) | .StrLit(_) { continue }
-            let sp = prev.span
-            let name = "__inl_${ex.next_hygiene}_arg"
-            ex.next_hygiene += 1
-            let kind: StmtKind = .Lease { name: name.clone(), saved: false, ty: .None, init: .Some(values[j]) }
-            out.push(ex.module.add_stmt(Stmt { kind, span: sp }))
-            values[j] = ex.module.add_expr(Expr { kind: .Ident(name), span: sp })
-        }
-        pending = i
+        hold_values(mut ex, mut values, places, i, prefix, before, mut out)
         out.append_move(move prefix)
     }
     values
+}
+
+// Keep the first `count` values as they are before `prefix` runs. One that an
+// earlier prefix could pass may still have to be held for this one. `before` is
+// the length of `ex.mutated` when the expansion of `prefix` started.
+priv fn hold_values(
+    mut ex: Expander, mut values: Vec<ExprId>, places: Set<u64>, count: u64,
+    prefix: Vec<StmtId>, before: u64, mut out: Vec<StmtId>
+) {
+    let only_reads = reads_only(ex.module, prefix)
+    for j in 0..count {
+        if places.contains(j) { continue }
+        let prev = ex.module.exprs[values[j].idx.to_u64()]
+        // Reads commute, which keeps an earlier guard a comparison. A
+        // concurrent writer would tell them apart.
+        if only_reads && !has_call(ex.module, values[j]) && !(ex.ordered && has_read(ex.module, values[j])) { continue }
+        let changed = if plain_name(ex.module, values[j]) is .Some(x) {
+            for at in before..ex.mutated.len() { if ex.mutated[at] == x { break true } } else { false }
+        } else { false }
+        if !changed && prev.kind is .Ident(_) | .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .CharLit(_) | .StrLit(_) { continue }
+        let sp = prev.span
+        let name = "__inl_${ex.next_hygiene}_arg"
+        ex.next_hygiene += 1
+        let kind: StmtKind = .Lease { name: name.clone(), saved: false, ty: .None, init: .Some(values[j]) }
+        out.push(ex.module.add_stmt(Stmt { kind, span: sp }))
+        values[j] = ex.module.add_expr(Expr { kind: .Ident(name), span: sp })
+    }
 }
 
 priv fn has_call(m: Module, eid: ExprId) -> bool {
@@ -1344,6 +1362,11 @@ priv fn has_call(m: Module, eid: ExprId) -> bool {
     if kind is .Call { callee, .. } && callee != ".alias" && PrimType.parse(callee).is_none() { return true }
     for e in expr_children(m, eid) { if has_call(m, e) { return true } }
     false
+}
+
+// Whether `eid` may load from memory. `x.len` counts, since `x` may be a pointer.
+priv fn has_read(m: Module, eid: ExprId) -> bool {
+    m.exprs[eid.idx.to_u64()].kind is .Index { .. } | .Field { .. } || expr_children(m, eid).any({ e => has_read(m, e) })
 }
 
 priv fn reads_only(m: Module, stmts: Vec<StmtId>) -> bool {
@@ -1390,7 +1413,7 @@ priv fn expand_expr_inner(
             .Call { callee, args }
         }
         .Binary { op, lhs, rhs } => {
-            if (op is .And | .Or) && calls_mut(ex, rhs) { return expand_short_circuit(mut ex, op, lhs, rhs, sp, depth, mut out) }
+            if op is .And | .Or { return expand_logical(mut ex, op, lhs, rhs, eid, depth, mut out) }
             let pair = expand_values(mut ex, [lhs, rhs], Set.new(), depth, mut out)
             .Binary { op, lhs: pair[0], rhs: pair[1] }
         }
@@ -1414,30 +1437,87 @@ priv fn expand_expr_inner(
     ex.module.add_expr(Expr { kind, span: sp })
 }
 
-// Whether evaluating `eid` can write a lease of the caller.
-priv fn calls_mut(ex: Expander, eid: ExprId) -> bool {
-    if ex.module.exprs[eid.idx.to_u64()].kind is .Call { callee, .. } | .NamedCall { callee, .. }
-        && find_inline_proc(ex.module, callee) is .Some(pi) && ex.modes[pi].any({ m => m is .Mut }) { return true }
-    expr_children(ex.module, eid).any({ e => calls_mut(ex, e) })
+// Statements that can run although the source does not reach them: names for
+// values that neither trap, call nor load. `x.len` can be a field of a pointer,
+// which is a safe load but not one to add to an `ordered` module.
+priv fn is_total(m: Module, stmts: Vec<StmtId>, ordered: bool) -> bool {
+    stmts.all { sid => match m.stmts[sid.idx.to_u64()].kind {
+        .Lease { init: .Some(e), .. } => is_total_expr(m, e, ordered)
+        .Lease { .. } => true
+        _ => false
+    } }
 }
 
-// A body that writes a lease of the caller runs only if the left operand
-// does not settle the result, so it cannot be hoisted ahead of the operator.
-priv fn expand_short_circuit(
-    mut ex: Expander, op: BinOp, lhs: ExprId, rhs: ExprId, sp: mallow.diag.Span, depth: u32, mut out: Vec<StmtId>
+priv fn is_total_expr(m: Module, eid: ExprId, ordered: bool) -> bool {
+    let known = match m.exprs[eid.idx.to_u64()].kind {
+        .Call { callee, .. } => callee == ".alias" || PrimType.parse(callee).is_some()
+        .Binary { op, .. } => !(op is .Div | .Rem)
+        .Field { field, .. } => field == "len" && !ordered
+        .NamedCall { .. } | .Index { .. } => false
+        _ => true
+    }
+    known && expr_children(m, eid).all({ e => is_total_expr(m, e, ordered) })
+}
+
+// The name an expression such as `!(ok)` tests, if it is one of `names`.
+priv fn names_one(m: Module, names: Set<str>, eid: ExprId) -> bool {
+    match m.exprs[eid.idx.to_u64()].kind {
+        .Ident(name) => names.contains(name)
+        .Paren(inner) | .Unary { op: .Not, operand: inner } => names_one(m, names, inner)
+        _ => false
+    }
+}
+
+// `&&` and `||`. An inline body on the right runs only if the left operand does
+// not settle the result, so in general it cannot be hoisted ahead of the operator:
+//
+//     lease c: bool;  { if !left { return false; }  body;  return right; }
+//
+// is `left && right`, with `return` leaving the block with a value for `c`.
+// Lowering branches on `c` along those returns (`lower_guard_call`), so what a
+// comparison proves still holds where the source says it does.
+priv fn expand_logical(
+    mut ex: Expander, op: BinOp, lhs: ExprId, rhs: ExprId, whole: ExprId, depth: u32, mut out: Vec<StmtId>
 ) -> ExprId {
-    let left = expand_expr(mut ex, lhs, depth, mut out)
+    let sp = ex.module.exprs[whole.idx.to_u64()].span
+    let first: Vec<StmtId> = []
+    let body: Vec<StmtId> = []
+    let left = expand_expr(mut ex, lhs, depth, mut first)
+    let before = ex.mutated.len()
+    let right = expand_expr(mut ex, rhs, depth, mut body)
+    if is_total(ex.module, body, ex.ordered) && !names_one(ex.module, ex.guards, left) {
+        out.append_move(move first)
+        let sides: Vec<ExprId> = [left, right]
+        if !body.is_empty() { hold_values(mut ex, mut sides, Set.new(), 1, body, before, mut out) }
+        out.append_move(move body)
+        if sides[0].idx == lhs.idx && right.idx == rhs.idx { return whole }
+        return ex.module.add_expr(Expr { kind: .Binary { op, lhs: sides[0], rhs: right }, span: sp })
+    }
     let name = "__inl_${ex.next_hygiene}_cond"
     ex.next_hygiene += 1
     let ty = ex.module.add_type(TypeNode { kind: .Prim(.Bool), span: sp })
-    out.push(ex.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, ty: .Some(ty), init: .Some(left) }, span: sp }))
-    let result = ex.module.add_expr(Expr { kind: .Ident(name), span: sp })
-    let body: Vec<StmtId> = []
-    let value = expand_expr(mut ex, rhs, depth, mut body)
-    body.push(ex.module.add_stmt(Stmt { kind: .Assign { target: result, op: .Assign, value }, span: sp }))
-    let (then_body, else_body): (Vec<StmtId>, Vec<StmtId>) = if op is .And { (body, []) } else { ([], body) }
-    out.push(ex.module.add_stmt(Stmt { kind: .If { cond: result, then_body, else_body }, span: sp }))
-    result
+    out.push(ex.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, ty: .Some(ty), init: .None }, span: sp }))
+    let settled = operand_test(mut ex, left)
+    if op is .And { settled = ex.module.add_expr(Expr { kind: .Unary { op: .Not, operand: settled }, span: sp }) }
+    let leave = return_bool(mut ex.module, op is .Or, sp)
+    first.push(ex.module.add_stmt(Stmt { kind: .If { cond: settled, then_body: [leave], else_body: [] }, span: sp }))
+    first.append_move(move body)
+    let value = if is_predicate(ex.module, right) { right } else { operand_test(mut ex, right) }
+    first.push(ex.module.add_stmt(Stmt { kind: .Return { value: .Some(value) }, span: sp }))
+    out.push(ex.module.add_stmt(Stmt { kind: .InlineScope { ret_var: .Some(name.clone()), body: first }, span: sp }))
+    let _ = ex.flags.insert(name.clone())
+    let _ = ex.guards.insert(name.clone())
+    ex.module.add_expr(Expr { kind: .Ident(name), span: sp })
+}
+
+// An operand of `&&` or `||` standing alone. `x && true` keeps the checks on a
+// logical operand and lowers to a test of `x`.
+priv fn operand_test(mut ex: Expander, eid: ExprId) -> ExprId {
+    if names_one(ex.module, ex.flags, eid) { return eid }
+    let sp = ex.module.exprs[eid.idx.to_u64()].span
+    let yes = ex.module.add_expr(Expr { kind: .BoolLit(true), span: sp })
+    let both = ex.module.add_expr(Expr { kind: .Binary { op: .And, lhs: eid, rhs: yes }, span: sp })
+    ex.module.add_expr(Expr { kind: .Paren(both), span: sp })
 }
 
 priv fn expand_inline_proc_call(

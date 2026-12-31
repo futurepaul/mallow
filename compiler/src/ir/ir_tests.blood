@@ -1631,3 +1631,87 @@ test "a const argument folds only the arithmetic it takes part in" {
         }
     }
 }
+
+test "secret and volatile masks follow source order and reach only exports" {
+    let c = compile_to_ir("""
+        target x86_64;
+        layout H { seq: u32, len: u32 }
+        export proc f(a: u64, secret b: f64, m: volatile slice<u8>, secret h: volatile mut ptr<H>) -> u64 { return a + m.len; }
+        export proc g(secret p: pool<H>, q: volatile pool<H>) {}
+        export proc plain(a: u64) -> u64 { return a; }
+        """, .None)
+    assert c.diags.is_empty()
+    let secret = c.ir.index.secret_masks()
+    let shared = c.ir.index.volatile_masks()
+    assert secret.len() == 2 && secret.get_cloned("f") == .Some(10) && secret.get_cloned("g") == .Some(1)
+    assert shared.len() == 2 && shared.get_cloned("f") == .Some(12) && shared.get_cloned("g") == .Some(2)
+}
+
+test "secret and volatile are refused where Lean would not check them" {
+    for (target, proc_, text) in [
+        ("x86_64", "f(m: volatile u64) {}", "'m' must be a slice, pool or `ptr<T>`, not 'u64'"),
+        ("x86_64", "f(secret b: buffer<u32>) {}", "'b' must be a scalar, slice, pool or `ptr<T>`"),
+        ("x86_64", "f(secret a: u64) { unsafe { nop; } }", "cannot contain an `unsafe` block"),
+        ("x86_64", "f(m: volatile slice<u8>) { unsafe { nop; } }", "cannot contain an `unsafe` block"),
+        ("arm64", "f(secret a: u64) {}", "`secret` parameter 'a' of 'f' is not checked on target arm64"),
+        ("arm64", "f(m: volatile slice<u8>) {}", "`volatile` parameter 'm' of 'f' is not checked on target arm64"),
+        ("wasm32", "f(secret a: u64) {}", "is not checked on target wasm32"),
+        ("wasm32", "f(m: volatile slice<u8>) {}", "is not checked on target wasm32"),
+    ] {
+        let c = compile_to_ir("target $target; export proc $proc_", .None)
+        assert c.diags.any({ d => d.code == "E0302" && d.message.contains(text) })
+    }
+    let list = ""
+    for i in 0..64 { list.push("a$i: u64, ") }
+    assert compile_to_ir("target x86_64; export proc f(${list}secret z: u64) {}", .None).diags
+        .any({ d => d.message.contains("at most 64 parameters") })
+    // A kernel build of the same file emits no CPU procedure.
+    let mixed = "target x86_64, ptx; export proc f(secret a: u64) -> u64 { return a; } gpu proc k(d: mut buffer<u32>) workgroup(64) { if d.len > 0 { d[0] = 1; } }"
+    assert compile_to_ir(mixed, .Some(.Ptx)).diags.is_empty()
+}
+
+// The constant indices and field offsets that `f` loads, in program order.
+priv fn load_order(head: str, body: str) -> str {
+    let c = compile_to_ir("""
+        target x86_64;
+        layout H { seq: u32, len: u32 }
+        inline proc is3(x: u8) -> bool { return x == 3; }
+        inline proc low(x: u32) -> bool { return x < 3; }
+        proc both(a: u8, b: bool) -> u64 { if b { return u64(a); } return 0; }
+        $head -> u64 { if m.len < 8 { return 0; } $body }
+        """, .None)
+    for d in c.diags { dbg(d.message.clone()) }
+    assert c.diags.is_empty()
+    let known: Map<u32, i64> = Map.new()
+    let order: Vec<str> = []
+    for pr in c.ir.procs {
+        if pr.name != "f" { continue }
+        for op in pr.ops {
+            match op {
+                .Const { dst, value, .. } => { known.insert(dst.idx, value) }
+                .LoadSlice { index, .. } => order.push("${known.get_cloned(index.idx) ?? -1}")
+                .LoadLayoutField { layout_name: "H", offset, .. } => order.push("+$offset")
+                _ => {}
+            }
+        }
+    }
+    std.text.join(order, " ")
+}
+
+test "volatile memory is loaded once per source read and in source order" {
+    for (body, order) in [
+        ("return u64(m[0]) + u64(m[0]);", "0 0"),
+        ("lease x: u64 = u64(m[1]); return x + x * u64(m[1]);", "1 1"),
+        ("return both(m[0], is3(m[1]));", "0 1"),
+        ("return both(m[2], is3(m[1]) && is3(m[0]));", "2 1 0"),
+        ("if m[0] == 1 && is3(m[1]) { return u64(m[0]); } return 0;", "0 1 0"),
+    ] {
+        assert load_order("export proc f(m: volatile slice<u8>)", body) == order
+        // A helper may be handed the shared memory.
+        assert load_order("export proc root(m: volatile slice<u8>) -> u64 { return f(m); } proc f(m: slice<u8>)", body) == order
+    }
+    let header = "if h.seq == 1 || low(h.len) { return 1; } return 0;"
+    assert load_order("export proc f(m: slice<u8>, h: volatile ptr<H>)", header) == "+0 +4"
+    // Reads of private memory commute, and a bool body keeps its comparison.
+    assert load_order("export proc f(m: slice<u8>)", "return both(m[0], is3(m[1]));") == "1 0"
+}

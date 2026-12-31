@@ -376,23 +376,48 @@ priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool) 
 priv fn x86_base_policy(ir: mallow.ir.IrModule, hermetic: bool) -> Vec<u8> {
     let rows: Vec<(str, u8)> = []
     x86_budgets(mut rows, ir, 0, false)
-    x86_guest_policy(extract_source_policy(ir), rows, hermetic)
+    x86_declared_policy(extract_source_policy(ir), ir.index, rows, hermetic)
+}
+
+// Everything the source of the root module declares. A `secret` or `volatile`
+// parameter that has no encoding leaves no policy for Lean to accept.
+priv fn x86_declared_policy(p: SourcePolicy, root: mallow.ir.ModuleIndex, rows: Vec<(str, u8)>, hermetic: bool) -> Vec<u8> {
+    let base = x86_guest_policy(p, rows, hermetic)
+    let wire: Option<Vec<u8>> = try x86_protected_policy(p, move base, root.secret_masks(), root.volatile_masks())
+    wire ?? []
+}
+
+// `extra` can only add to what the source declares.
+priv fn join_masks(move declared: Map<str, u64>, extra: Map<str, u64>) -> Map<str, u64> {
+    for name in extra.keys_view() {
+        let bits = extra.get_cloned(name) ?? 0
+        declared.insert(name.clone(), (declared.get_cloned(name) ?? 0) | bits)
+    }
+    declared
+}
+
+/// Protection that a caller adds to the `secret` and `volatile` parameters of the source.
+pub fn emit_x86_protected_policy_from_ir(ir: mallow.ir.IrModule, masks: Map<str, u64>,
+    shared: Map<str, u64>, hermetic: bool = false) -> Vec<u8> fails { mallow.emit.ElfEmitError } {
+    let rows: Vec<(str, u8)> = []
+    x86_budgets(mut rows, ir, 0, false)
+    let p = extract_source_policy(ir)
+    let base = x86_guest_policy(p, rows, hermetic)
+    x86_protected_policy(p, move base, join_masks(ir.index.secret_masks(), masks), join_masks(ir.index.volatile_masks(), shared))?
 }
 
 // MWP1 v2. The marker precedes the payload so a truncated opt-in cannot
 // silently become a valid legacy policy. Masks are in source parameter order.
 // All pointer contents share a flow level, including through read-only aliases.
 // Argument addresses and slice lengths remain public.
-pub fn emit_x86_protected_policy_from_ir(ir: mallow.ir.IrModule, masks: Map<str, u64>,
-    shared: Map<str, u64>, hermetic: bool = false) -> Vec<u8> fails { mallow.emit.ElfEmitError } {
-    let base = x86_base_policy(ir, hermetic)
+priv fn x86_protected_policy(p: SourcePolicy, move base: Vec<u8>, masks: Map<str, u64>, shared: Map<str, u64>)
+    -> Vec<u8> fails { mallow.emit.ElfEmitError } {
     if base.is_empty() || (masks.is_empty() && shared.is_empty()) { return base }
-    let p = extract_source_policy(ir)
     let rows: Vec<u8> = []
     let count = 0u32
     let used = 0u64
     for pr in p.procs {
-        if !pr.exported || !pr.is_safe() { continue }
+        if pr.module != 0 || !pr.exported || !pr.is_safe() { continue }
         let ct = masks.get_cloned(pr.name)
         let concurrent = shared.get_cloned(pr.name)
         if ct is .None && concurrent is .None { continue }
@@ -877,5 +902,5 @@ priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>, h
     }
     let rows: Vec<(str, u8)> = []
     for j in 0..parts.len() { x86_budgets(mut rows, modules[parts[j]].ir, j, parts.len() > 1) }
-    (x86_guest_policy(policy, rows, hermetic), policy.x86_base())
+    (x86_declared_policy(policy, modules[parts[0]].ir.index, rows, hermetic), policy.x86_base())
 }

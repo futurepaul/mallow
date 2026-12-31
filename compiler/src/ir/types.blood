@@ -189,6 +189,8 @@ pub struct FrozenEnum {
 /// Frozen procedure parameter.
 pub struct FrozenParam {
     pub distinct_name: str = ""
+    pub is_secret: bool = false
+    pub is_volatile: bool = false
     pub name: str
     pub ty: IrType
     pub span: mallow.diag.Span
@@ -249,6 +251,56 @@ pub struct FrozenProcSig {
     pub ensures_preds: Vec<IrPred>
     pub clobbers: Vec<str>
     pub span: mallow.diag.Span
+}
+
+// The parameters of each export that `pick` selects, by export name. Bit i is
+// parameter i in source order, and an export with none has no entry.
+priv fn export_masks(idx: ModuleIndex, pick: fn(FrozenParam) -> bool) -> Map<str, u64> {
+    let masks: Map<str, u64> = Map.new()
+    for sig in idx.procs {
+        if !sig.is_export || sig.is_extern { continue }
+        let mask: u64 = 0
+        for i in 0..std.num.min(sig.params.len(), 64) { if pick(sig.params[i]) { mask |= 1u64 << i } }
+        if mask != 0 { masks.insert(sig.name.clone(), mask) }
+    }
+    masks
+}
+
+/// `secret` parameters, for the constant-time rows of a target's policy.
+pub fn ModuleIndex.secret_masks(idx: ModuleIndex) -> Map<str, u64> { export_masks(idx, { p => p.is_secret }) }
+
+/// `volatile` parameters, for the shared-memory rows of a target's policy.
+pub fn ModuleIndex.volatile_masks(idx: ModuleIndex) -> Map<str, u64> { export_masks(idx, { p => p.is_volatile }) }
+
+// Targets whose policy carries these rows to Lean. Elsewhere the modifier would
+// be a promise that nothing checks, so the other CPU targets refuse it. GPU
+// output holds no CPU procedure.
+priv fn secret_targets() -> Vec<mallow.syntax.TargetArch> { [.X86_64] }
+priv fn volatile_targets() -> Vec<mallow.syntax.TargetArch> { [.X86_64] }
+
+priv fn check_modifiers(
+    pr: mallow.syntax.ProcDecl, param: mallow.syntax.Param, ty: IrType, target: mallow.syntax.TargetArch,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    let memory = ty is .Slice { .. } | .Pool { .. } | .Ptr { is_bare: false, .. }
+    let scalar = ty is .Prim(_) | .Enum { .. } | .Index { .. }
+    for (word, set, fits, want, targets) in [
+        ("secret", param.is_secret, memory || scalar, "a scalar, slice, pool or `ptr<T>`", secret_targets()),
+        ("volatile", param.is_volatile, memory, "a slice, pool or `ptr<T>`", volatile_targets()),
+    ] {
+        if !set { continue }
+        if !fits {
+            diags.push(mallow.diag.Diag.at("E0302", param.span,
+                "`$word` parameter '${param.name}' must be $want, not '${ty.display()}'"))
+        } else if !target.is_gpu() && !targets.contains(target) {
+            diags.push(mallow.diag.Diag.with_help("E0302", param.span,
+                "`$word` parameter '${param.name}' of '${pr.name}' is not checked on target ${target.name()}",
+                "Lean proves `$word` on ${std.text.join(targets.map { t => t.name() }, " and ")}"))
+        } else if pr.params.len() > 64 {
+            diags.push(mallow.diag.Diag.at("E0302", param.span,
+                "`$word` requires at most 64 parameters, and '${pr.name}' has ${pr.params.len()}"))
+        }
+    }
 }
 
 pub struct EquivLaw {
@@ -1031,7 +1083,11 @@ pub fn freeze_module(
                     "use scalar `f32` or `f64`"
                 ))
             }
-            params.push(FrozenParam { name: param.name.clone(), ty: pty, span: param.span, distinct_name: distinct_name(m, idx, param.ty) })
+            if param.is_secret || param.is_volatile { check_modifiers(pr, param, pty, target, mut diags) }
+            params.push(FrozenParam {
+                name: param.name.clone(), ty: pty, span: param.span, distinct_name: distinct_name(m, idx, param.ty)
+                is_secret: param.is_secret, is_volatile: param.is_volatile
+            })
         }
         let ret_ty: IrType = if pr.ret_ty is .Some(rtid) {
             let rt = resolve_ast_type(m, env, idx, rtid, mut diags)

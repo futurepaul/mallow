@@ -302,7 +302,7 @@ private def typeEffect (p : Policy) (c : Contract) (f : Func) (t : Types) (i : W
 def frameReady (c : Contract) (t : Types) : WasmInsn → Bool
   | .zeroFrame n => t.entered && n == c.frame && t.initialized == 0 &&
       c.grants.any (fun g => decide (g = Grant.mk (.frame n) true))
-  | .mem .. | .call .. => t.initialized == c.frame
+  | .mem .. | .call .. | .views .. | .quot .. => t.initialized == c.frame
   | _ => !t.entered || t.initialized == c.frame
 
 def transfer (p : Policy) (c : Contract) (f : Func) (t : Types) (i : WasmInsn) : Option Types :=
@@ -607,6 +607,67 @@ def checkInsn (c : Contract) : WasmInsn → Bool
   | .iconst _ _ | .fconst _ | .dconst _ | .unary _ | .bin _ _ | .cmp _ _ | .float _ _ | .vector _
   | .views _ | .zeroFrame _ | .enter _ _ | .leave _ => true
 
+/-! ## Metering the decoded instruction stream -/
+
+def ordinary (r : Nat) (labels : List Bool) : WasmInsn → Bool
+  | .loop | .call _ | .unreachable | .otherwise | .block | .brIf _ => false
+  | .br d => decide (labels[d]? = some true)
+  | .set k | .tee k => decide (k ≠ r)
+  | _ => true
+
+def meterLabels (labels : List Bool) (i : WasmInsn) :=
+  if i = .ifThen then false :: labels else if i = .end then labels.tail else labels
+
+/-- Only the complete header can write the counter after initialization.
+    The control stack tags loops true and ifs false. A br must restart a
+    loop, all forward control flow uses if/end. -/
+inductive Metered (r : Nat) (sig : Signature) (frame : Nat) : List Bool → List WasmInsn → Prop where
+  | nil {ls} : Metered r sig frame ls []
+  | cons {ls i xs} : ordinary r ls i → Metered r sig frame (meterLabels ls i) xs →
+      Metered r sig frame ls (i :: xs)
+  | loop {ls xs} : Metered r sig frame (true :: ls) xs →
+      Metered r sig frame ls (.loop :: (fuelHeader r sig frame ++ xs))
+
+def meterCode (r : Nat) (sig : Signature) (frame : Nat) : Nat → List Bool → List WasmInsn → Bool
+  | _, _, [] => true
+  | 0, _, _ :: _ => false
+  | n+1, ls, i :: xs =>
+    if i = .loop then
+      let h := fuelHeader r sig frame
+      decide (xs.take h.length = h) && meterCode r sig frame n (true :: ls) (xs.drop h.length)
+    else ordinary r ls i && meterCode r sig frame n (meterLabels ls i) xs
+
+theorem meterCode_sound {r sig frame n ls xs} (h : meterCode r sig frame n ls xs = true) :
+    Metered r sig frame ls xs := by
+  induction n generalizing ls xs with
+  | zero => cases xs <;> first | exact .nil | contradiction
+  | succ n ih =>
+    cases xs with
+    | nil => constructor
+    | cons i xs =>
+      rw [meterCode] at h
+      split at h
+      · subst i
+        simp only [Bool.and_eq_true,decide_eq_true_eq] at h
+        have eq := List.take_append_drop (fuelHeader r sig frame).length xs
+        rw [h.1] at eq
+        rw [← eq]
+        exact .loop (ih h.2)
+      · have ⟨ok,tail⟩ := Bool.and_eq_true_iff.mp h
+        exact .cons ok (ih tail)
+
+def checkMeter (c : Contract) (f : Func) (fuel : Option Nat) : Bool :=
+  decide (f.fuel? = fuel) && match fuel with
+  | none => true
+  | some k =>
+    let xs := f.code.drop 2
+    decide (f.sig.args[k]? = some .i64) &&
+      decide (f.sig.result ∈ [none,some .i32,some .i64]) &&
+      decide (f.code = .get k :: .set f.counter :: xs) &&
+      decide (f.counter ≠ f.fp) && decide (f.frameBytes = c.frame) &&
+      xs.all (fun i => decide (i ≠ .set k ∧ i ≠ .tee k)) &&
+      meterCode f.counter f.sig c.frame xs.length [] xs
+
 structure SafeFunc (p : Policy) (c : Contract) (f : Func) : Prop where
   abi : f.sig = c.sig
   fp : f.sig.args.length ≤ f.fp ∧ f.fp < f.sig.args.length + f.locals.length
@@ -687,13 +748,13 @@ theorem MemWF.pop {s : WasmMachine} {p c} (wf : MemWF p c s) (n : Nat) :
   · exact wf.rodata
   · simp only [same]; exact wf.protectedData
 
-theorem SafeFunc.step_memory {m : WasmModule} {s : WasmMachine} {p c op off cap}
+private theorem SafeFunc.raw_memory {m : WasmModule} {s : WasmMachine} {p c op off cap}
     (safe : SafeFunc p c s.f) (wf : MemWF p c s)
     (mem : WasmInsn.mem op off cap ∈ s.f.code)
     (i : s.todo.head? = some (.mem op off cap)) :
-    step m s ≠ .error .bounds := by
+    rawStep m s ≠ .error .bounds := by
   obtain ⟨_, _, _, _, _, bound⟩ := safe.loadsStores op off cap mem
-  unfold step
+  unfold rawStep
   split
   · exact fun h => nomatch h
   rw [i]
@@ -705,11 +766,11 @@ theorem SafeFunc.step_memory {m : WasmModule} {s : WasmMachine} {p c op off cap}
     | none => exact fun h => nomatch h
     | some v => exact (bound _ (wf.pop _) a.bits v.bits).1
 
-theorem SafeFunc.step_division {m : WasmModule} {s : WasmMachine} {p c w op g}
+private theorem SafeFunc.raw_division {m : WasmModule} {s : WasmMachine} {p c w op g}
     (safe : SafeFunc p c s.f) (mem : WasmInsn.quot w op g ∈ s.f.code)
     (i : s.todo.head? = some (.quot w op g)) :
-    step m s ≠ .error .zero ∧ step m s ≠ .error .overflow := by
-  unfold step
+    rawStep m s ≠ .error .zero ∧ rawStep m s ≠ .error .overflow := by
+  unfold rawStep
   split
   · constructor <;> exact fun h => nomatch h
   rw [i]
@@ -726,6 +787,33 @@ theorem SafeFunc.step_division {m : WasmModule} {s : WasmMachine} {p c w op g}
       cases v : divide w op g a.bits b.bits with
       | ok result => constructor <;> exact fun h => nomatch h
       | error t => rw [v] at h; simpa using h
+
+private theorem guardReturn_ok (s : WasmMachine) : ∃ z, guardReturn s = .ok z ∧ z.mem.read = s.mem.read := by
+  unfold guardReturn finish
+  dsimp only
+  split <;> exact ⟨_,rfl,rfl⟩
+
+private theorem step_fault {m s e} (bad : step m s = .error e) : rawStep m s = .error e := by
+  obtain ⟨z,h,_⟩ := guardReturn_ok s
+  unfold step resolveGuard at bad
+  split at bad
+  · split at bad
+    · rw [h] at bad; contradiction
+    · cases bad; assumption
+  · assumption
+
+theorem SafeFunc.step_memory {m : WasmModule} {s : WasmMachine} {p c op off cap}
+    (safe : SafeFunc p c s.f) (wf : MemWF p c s)
+    (mem : WasmInsn.mem op off cap ∈ s.f.code)
+    (i : s.todo.head? = some (.mem op off cap)) :
+    step m s ≠ .error .bounds := fun h => safe.raw_memory wf mem i (step_fault h)
+
+theorem SafeFunc.step_division {m : WasmModule} {s : WasmMachine} {p c w op g}
+    (safe : SafeFunc p c s.f) (mem : WasmInsn.quot w op g ∈ s.f.code)
+    (i : s.todo.head? = some (.quot w op g)) :
+    step m s ≠ .error .zero ∧ step m s ≠ .error .overflow :=
+  ⟨fun h => (safe.raw_division mem i).1 (step_fault h),
+   fun h => (safe.raw_division mem i).2 (step_fault h)⟩
 
 /-! ## Structured continuations
 
@@ -1824,22 +1912,22 @@ theorem Active.within {z : WasmMachine} (a : Active p limits c t s)
 
 /-- Safety is a property of the actual machine trace. In particular, an
     access needs both a local justification and an export-level bound. -/
-def StepEffects (p : Policy) (m : WasmModule) (limits : List (Span × Bool)) (root : Nat)
+def InstructionEffects (p : Policy) (m : WasmModule) (limits : List (Span × Bool)) (root : Nat)
     (s z : WasmMachine) : Prop :=
   ∃ i, s.todo.head? = some i ∧ AccessWithin p limits root s i ∧
     let b := {s with todo := s.todo.tail}
     (i = .ret ∧ finish b = .ok z) ∨
       ∃ c, SafeFunc p c s.f ∧ Scope p limits c s ∧ Effects p m c b i z
 
-theorem SafeState.step_safe (layout : SafeWasmModule p m)
+theorem SafeState.raw_safe (layout : SafeWasmModule p m)
     (state : SafeState p limits root result s) (live : s.done = false) :
-    step m s = .error .explicit ∨
-      ∃ z, step m s = .ok z ∧ StepEffects p m limits root s z ∧ SafeState p limits root result z := by
+    rawStep m s = .error .explicit ∨
+      ∃ z, rawStep m s = .ok z ∧ InstructionEffects p m limits root s z ∧ SafeState p limits root result z := by
   cases state with
   | finished done => simp [live] at done
   | returning _ head ty data calls =>
     obtain ⟨z,eq,post⟩ := finish_safe (s := {s with todo := s.todo.tail}) ty data calls
-    exact .inr ⟨z,by simp only [step,live,head,fetch,bind,Except.bind]; exact eq,
+    exact .inr ⟨z,by simp only [rawStep,live,head,fetch,bind,Except.bind]; exact eq,
       ⟨.ret,head,trivial,.inl ⟨rfl,eq⟩⟩,post⟩
   | @running c t _ a calls =>
     have code := a.code
@@ -1852,12 +1940,56 @@ theorem SafeState.step_safe (layout : SafeWasmModule p m)
         ⟨by simp only [h,List.tail_cons]; exact tail,
           by simp only [h,List.tail_cons]; exact fun _ mem => sub (List.mem_cons_of_mem _ mem),calls⟩
       have head : s.todo.head? = some i := by simp [h]
-      have eq : step m s = execute m {s with todo := s.todo.tail} i := by
-        simp [step,live,head,fetch,bind,Except.bind]
+      have eq : rawStep m s = execute m {s with todo := s.todo.tail} i := by
+        simp [rawStep,live,head,fetch,bind,Except.bind]
       rw [eq]
       rcases progress layout a.toActive.tail n ok (sub List.mem_cons_self) with trap | ⟨z,next,eff,post⟩
       · exact .inl trap
       · exact .inr ⟨z,next,⟨i,head,a.toActive.tail.within ok calls.bound eff,.inr ⟨c,a.safe,a.scope,eff⟩⟩,post⟩
+
+/-- An unsuccessful metered guard returns without touching the guarded
+    address. Only an executed access needs an interval justification. -/
+def StepEffects (p : Policy) (m : WasmModule) (limits : List (Span × Bool)) (root : Nat)
+    (s z : WasmMachine) : Prop :=
+  (rawStep m s = .ok z ∧ InstructionEffects p m limits root s z) ∨
+  (rawStep m s = .error .explicit ∧ returningGuard s ∧ guardReturn s = .ok z ∧
+    z.mem.read = s.mem.read)
+
+theorem SafeState.step_safe (layout : SafeWasmModule p m)
+    (state : SafeState p limits root result s) (live : s.done = false) :
+    step m s = .error .explicit ∨
+      ∃ z, step m s = .ok z ∧ StepEffects p m limits root s z ∧ SafeState p limits root result z := by
+  rcases state.raw_safe layout live with trap | ⟨z,next,eff,post⟩
+  · cases meter : returningGuard s with
+    | false => left; simp [step,trap,resolveGuard,meter]
+    | true =>
+      cases state with
+      | finished done => simp [live] at done
+      | returning _ head ty data calls =>
+        obtain ⟨z,h,_⟩ := finish_safe (s := {s with todo := s.todo.tail}) ty data calls
+        simp only [rawStep,live,head,fetch,bind,Except.bind,Bool.false_eq_true,↓reduceIte] at trap
+        change finish _ = _ at trap
+        simp only [live] at h
+        rw [h] at trap
+        contradiction
+      | @running c t _ a calls =>
+        have restored : guardSP s = s.mem.sp + s.frameSize := by
+          unfold guardSP
+          split
+          · next eq => simp [eq]
+          · rename_i nz
+            cases en : t.entered with
+            | true => rw [a.entered en]
+            | false => simp [a.size,en] at nz
+        obtain ⟨z,h,post⟩ := finish_safe (s := {s with mem.sp := s.mem.sp + s.frameSize, stack := s.f.sig.result.toList.map (fun ty => ⟨ty,0⟩)})
+          (by simp [Function.comp_def]) ⟨a.wf.size,rfl,a.wf.rodata⟩ calls
+        rw [← restored] at h
+        change guardReturn s = .ok z at h
+        obtain ⟨_,eq,read⟩ := guardReturn_ok s
+        rw [h] at eq
+        cases eq
+        exact .inr ⟨z,by simp [step,trap,resolveGuard,meter,h],.inr ⟨trap,meter,h,read⟩,post⟩
+  · exact .inr ⟨z,by simp [step,next,resolveGuard],.inl ⟨next,eff⟩,post⟩
 
 /-- Every finite prefix is safe. Exhaustion retains the invariant, so even
     a diverging loop or recursive function cannot hide a bad step. -/
@@ -1943,5 +2075,346 @@ theorem SafeWasmModule.start_safe {name args mem} (layout : SafeWasmModule p m)
   · simp [start,layout.abi,exported,found,fetch,types,pure,Except.pure,bind,Except.bind,s,entryState]
   · change Calls _ _ _ _ [] mem.sp f.sig.result.toList
     rw [safe.abi]; exact .base
+
+
+/-! ## Deterministic termination of a metered leaf -/
+
+namespace Fuel
+
+variable {r frame size : Nat} {sig : Signature} {ls : List Bool} {xs ys : List WasmInsn}
+
+private theorem scan_header (r sig frame xs d) :
+    scan (fuelHeader r sig frame ++ xs) (d+1) = scan xs (d+1) := by
+  cases h : sig.result with
+  | none => by_cases z : frame = 0 <;> simp [fuelHeader,zeroReturn,zeroCode,h,z,scan]
+  | some ty => cases ty <;> by_cases z : frame = 0 <;> simp [fuelHeader,zeroReturn,zeroCode,h,z,scan]
+
+/-- The false continuation of an if is its matching end. Skipping a
+    nested loop scans past its whole header, including the private if. -/
+theorem scan_metered {alt after d} (code : Metered r sig frame ls xs)
+    (ok : scan xs d = some (alt,after)) :
+    Metered r sig frame (ls.drop d) alt ∧ alt.length ≤ xs.length := by
+  induction code generalizing d with
+  | nil => simp [scan] at ok
+  | @loop ls xs _ ih =>
+    simp only [scan, reduceCtorEq, ↓reduceIte, false_and, true_or, or_true, scan_header] at ok
+    have ⟨rest,le⟩ := ih ok
+    exact ⟨rest,by simp; omega⟩
+  | @cons ls i xs op tail ih =>
+    have ne : i ≠ .otherwise ∧ i ≠ .block ∧ i ≠ .loop := by
+      cases i <;> simp [ordinary] at op ⊢
+    rw [scan] at ok
+    split at ok
+    · subst i
+      split at ok
+      · subst d; cases ok; exact ⟨.cons op tail, Nat.le_refl _⟩
+      · cases d with
+        | zero => contradiction
+        | succ d =>
+          have ⟨rest,le⟩ := ih ok
+          refine ⟨?_,by simp; omega⟩
+          cases ls <;> simpa [meterLabels] using rest
+    · rename_i nend
+      simp only [ne.1,ne.2.1,ne.2.2,false_and,false_or,↓reduceIte] at ok
+      by_cases hi : i = .ifThen
+      · subst i
+        simp only [↓reduceIte] at ok
+        have ⟨rest,le⟩ := ih ok
+        exact ⟨rest,by simp; omega⟩
+      · rw [ite_eq_right hi] at ok
+        have ⟨rest,le⟩ := ih ok
+        exact ⟨by simpa [meterLabels,hi,nend] using rest,by simp; omega⟩
+
+def tags (labels : List Label) := labels.map (·.restart.isSome)
+
+def Links (r : Nat) (sig : Signature) (frame size : Nat) : List Label → Prop
+  | [] => True
+  | l :: rest =>
+    (∀ body, l.restart = some body → ∃ tail, body = fuelHeader r sig frame ++ tail ∧
+      Metered r sig frame (true :: tags rest) tail ∧ tail.length ≤ size) ∧
+    Links r sig frame size rest
+
+theorem restart {labels : List Label} {d : Nat}
+    (links : Links r sig frame size labels) (loop : (tags labels)[d]? = some true) :
+    ∃ l tail, labels[d]? = some l ∧ l.restart = some (fuelHeader r sig frame ++ tail) ∧
+      Metered r sig frame (tags (labels.drop d)) tail ∧ tail.length ≤ size ∧
+      Links r sig frame size (labels.drop d) := by
+  induction labels generalizing d with
+  | nil => simp [tags] at loop
+  | cons l ls ih =>
+    have ⟨front,rest⟩ := (show _ ∧ Links r sig frame size ls from links)
+    cases d with
+    | zero =>
+      cases h : l.restart with
+      | none => simp [tags,h] at loop
+      | some body =>
+        obtain ⟨tail,rfl,metered,le⟩ := front body h
+        exact ⟨l,tail,rfl,h,by simpa [tags,h] using metered,le,links⟩
+    | succ d => exact ih rest loop
+
+end Fuel
+
+
+namespace Fuel
+
+variable {m : WasmModule} {s z : WasmMachine} {r frame size : Nat}
+  {v : Value} {sig : Signature} {xs : List WasmInsn}
+
+private theorem zero_delimit (sig frame tail) :
+    delimit (zeroReturn sig frame ++ (.end :: tail)) = some (.end :: tail,tail) := by
+  cases h : sig.result with
+  | none => by_cases z : frame = 0 <;> simp [zeroReturn,zeroCode,h,z,delimit,scan]
+  | some ty => cases ty <;> by_cases z : frame = 0 <;> simp [zeroReturn,zeroCode,h,z,delimit,scan]
+
+@[local simp] private theorem if_test : (WasmInsn.ifThen != WasmInsn.ifThen) = false := rfl
+@[local simp] private theorem if_tag : (WasmInsn.ifThen == WasmInsn.loop) = false := rfl
+
+theorem debit (live : s.done = false) (src : s.locals[r]? = some v)
+    (nz : v.bits ≠ 0) (code : s.todo = fuelHeader r sig frame ++ xs) :
+    steps m s 8 = .ok { s with todo := xs, locals := s.locals.set r (alu .w64 .sub v.bits 1) } := by
+  simp [steps,step,resolveGuard,rawStep,execute,live,code,fuelHeader,List.append_assoc,src,
+    fetch,bind,Except.bind,pure,Except.pure,unary,truth,nz,zero_delimit]
+  rfl
+
+theorem debit_bits (nz : v.bits ≠ 0) (within : v.bits < 2^64) :
+    (alu .w64 .sub v.bits 1).bits + 1 = v.bits := by
+  change (((v.bits : Int) - 1) % (2^64 : Int)).toNat + 1 = v.bits
+  rw [Int.emod_eq_of_lt (by omega) (by omega)]
+  omega
+
+set_option maxHeartbeats 1500000 in
+theorem exhaust (m : WasmModule) (live : s.done = false) (calls : s.calls = [])
+    (src : s.locals[r]? = some v) (zero : v.bits = 0)
+    (code : s.todo = fuelHeader r sig frame ++ xs) :
+    ∃ z, steps m s 8 = .ok z ∧ z.done := by
+  cases h : sig.result with
+  | none =>
+    by_cases b : frame = 0 <;>
+      simp [steps,step,resolveGuard,rawStep,execute,live,code,fuelHeader,src,zeroReturn,zeroCode,
+        h,b,fetch,bind,Except.bind,pure,Except.pure,unary,truth,zero,delimit,scan,finish,calls]
+  | some ty =>
+    cases ty <;> by_cases b : frame = 0 <;>
+      simp [steps,step,resolveGuard,rawStep,execute,live,code,fuelHeader,src,zeroReturn,zeroCode,
+        h,b,fetch,bind,Except.bind,pure,Except.pure,unary,truth,zero,delimit,scan,finish,calls]
+
+end Fuel
+
+
+namespace Fuel
+
+variable {m : WasmModule} {s z : WasmMachine} {r frame size : Nat}
+  {v : Value} {sig : Signature} {xs : List WasmInsn} {i : WasmInsn}
+
+private theorem bind_ok {α β : Type} {v : Exec α} {k : α → Exec β} {z : β} :
+    (v >>= k) = .ok z ↔ ∃ a, v = .ok a ∧ k a = .ok z := by
+  cases v <;> simp [bind,Except.bind]
+
+private theorem pure_ok {α : Type} {a b : α} : (pure a : Exec α) = .ok b ↔ a = b :=
+  by simp [pure,Except.pure]
+
+private def straight : WasmInsn → Bool
+  | .ifThen | .end | .br _ | .ret => false
+  | _ => true
+
+set_option maxHeartbeats 1500000 in
+private theorem advance (ok : execute m s i = .ok z) (good : ordinary r (tags s.labels) i)
+    (reg : straight i) (ne : r ≠ s.f.fp) :
+    z.f = s.f ∧ z.calls = s.calls ∧ z.locals[r]? = s.locals[r]? ∧
+      z.labels = s.labels ∧ z.todo = s.todo := by
+  cases i <;> simp only [straight,ordinary,decide_eq_true_eq] at reg good <;> try contradiction
+  all_goals
+    simp only [execute,bind_ok,pure_ok] at ok
+    repeat' first
+      | obtain ⟨_,_,ok⟩ := ok
+      | subst z
+      | exact ⟨rfl,rfl,rfl,rfl,rfl⟩
+      | exact ⟨rfl,rfl,by simp [Ne.symm ne,good],rfl,rfl⟩
+      | contradiction
+      | simp only [bind_ok,pure_ok,access] at ok
+      | split at ok
+
+/-- At ordinary PCs the remaining list shrinks. A restart instead lands
+    at a complete header with a statically bounded continuation. -/
+def Position (f : Func) (frame : Nat) (v : Value) (s : WasmMachine) : Prop :=
+  s.f = f ∧ s.calls = [] ∧ s.locals[f.counter]? = some v ∧
+  Links f.counter f.sig frame f.code.length s.labels ∧
+  Metered f.counter f.sig frame (tags s.labels) s.todo
+
+def Move (f : Func) (frame : Nat) (v : Value) (s z : WasmMachine) : Prop :=
+  z.done = true ∨ (Position f frame v z ∧ z.todo.length < s.todo.length) ∨
+  ∃ xs, z.todo = fuelHeader f.counter f.sig frame ++ xs ∧
+    Position f frame v {z with todo := xs} ∧ xs.length ≤ f.code.length
+
+theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code.length)
+    (ne : f.counter ≠ f.fp) (live : s.done = false) (ok : rawStep m s = .ok z) :
+    Move f frame v s z := by
+  obtain ⟨eq,calls,src,links,code⟩ := pos
+  subst f
+  generalize h : s.todo = todo at code
+  cases code with
+  | nil => simp [rawStep,live,h,fetch,bind,Except.bind] at ok
+  | @loop _ xs body =>
+    have ex : execute m {s with todo := fuelHeader s.f.counter s.f.sig frame ++ xs} .loop = .ok z := by
+      simpa [rawStep,h,live,fetch,bind,Except.bind] using ok
+    simp only [execute,bind_ok] at ex
+    obtain ⟨⟨alt,after⟩,_,ex⟩ := ex
+    have le : xs.length ≤ s.f.code.length := by rw [h] at length; simp at length; omega
+    cases ex
+    refine .inr (.inr ⟨xs,rfl,⟨rfl,calls,src,?_,body⟩,le⟩)
+    exact ⟨fun _ he => ⟨xs,(Option.some.inj he).symm,body,le⟩,links⟩
+  | @cons _ i xs good tail =>
+    have short : xs.length < s.todo.length := by simp [h]
+    have ex : execute m {s with todo := xs} i = .ok z := by
+      simpa [rawStep,h,live,fetch,bind,Except.bind] using ok
+    cases reg : straight i with
+    | true =>
+      have ⟨he,hc,hv,hl,ht⟩ := advance ex good reg ne
+      have same : meterLabels (tags s.labels) i = tags s.labels := by
+        cases i <;> first | rfl | contradiction
+      rw [same] at tail
+      exact .inr (.inl ⟨⟨he,hc.trans calls,hv.trans src,hl.symm ▸ links,
+        by rw [hl,ht]; exact tail⟩,by rw [ht]; exact short⟩)
+    | false =>
+      cases i <;> simp only [straight] at reg <;> try contradiction
+      case ret =>
+        simp [execute,finish,calls,pure,Except.pure] at ex
+        subst z; exact .inl rfl
+      case «end» =>
+        cases ls : s.labels with
+        | nil =>
+          simp [execute,ls,finish,calls,pure,Except.pure] at ex
+          subst z; exact .inl rfl
+        | cons l rest =>
+          simp [execute,ls,pure,Except.pure] at ex
+          subst z
+          rw [ls] at links tail
+          exact .inr (.inl ⟨⟨rfl,calls,src,links.2,tail⟩,short⟩)
+      case br d =>
+        obtain ⟨l,rest,found,target,body,le,kept⟩ := restart links (of_decide_eq_true good)
+        simp [execute,branch,fetch,found,target,bind,Except.bind,pure,Except.pure] at ex
+        subst z
+        exact .inr (.inr ⟨rest,rfl,⟨rfl,calls,src,kept,body⟩,le⟩)
+      case ifThen =>
+        cases delim : delimit xs with
+        | none => simp [execute,delim,fetch,bind,Except.bind] at ex
+        | some pair =>
+          obtain ⟨alt,after⟩ := pair
+          have ⟨altCode,le⟩ := scan_metered tail (d := 0) delim
+          cases top : s.stack.head? with
+          | none => simp [execute,delim,top,fetch,bind,Except.bind,if_test] at ex
+          | some x =>
+            simp only [execute,delim,fetch,top,bind,Except.bind,pure,Except.pure,
+              show (WasmInsn.ifThen != WasmInsn.ifThen) = false by rfl,
+              show (WasmInsn.ifThen == WasmInsn.loop) = false by rfl,
+              Bool.false_eq_true,↓reduceIte,Except.ok.injEq] at ex
+            subst z
+            refine .inr (.inl ⟨⟨rfl,calls,src,⟨fun _ e => (nomatch e),links⟩,?_⟩,?_⟩)
+            · dsimp only; split <;> assumption
+            · dsimp only; split <;> omega
+
+end Fuel
+
+
+namespace Fuel
+
+variable {m : WasmModule} {s z : WasmMachine} {frame : Nat} {v : Value} {f : Func}
+  {p : Policy} {limits : List (Span × Bool)} {root : Nat} {result : List WasmValType}
+
+theorem stable (m : WasmModule) (done : s.done = true) (n : Nat) :
+    steps m s n = .ok s := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [steps,step,rawStep,resolveGuard,done,pure,Except.pure,bind,Except.bind,ih]
+
+theorem after_steps (layout : SafeWasmModule p m) {n : Nat}
+    (safe : SafeState p limits root result s) (eq : steps m s n = .ok z) :
+    SafeState p limits root result z := by
+  induction n generalizing s with
+  | zero => cases eq; exact safe
+  | succ n ih =>
+    cases live : s.done with
+    | true => rw [stable m live] at eq; cases eq; exact safe
+    | false =>
+      rcases safe.step_safe layout live with bad | ⟨t,next,_,state⟩
+      · simp [steps,bad,bind,Except.bind] at eq
+      · exact ih state (by simpa [steps,next,bind,Except.bind] using eq)
+
+theorem run_done {n : Nat} (eq : steps m s n = .ok z) (done : z.done = true) :
+    run m s n = .ok (some z) := by
+  induction n generalizing s with
+  | zero => cases eq; simp [run,done]
+  | succ n ih =>
+    cases live : s.done with
+    | true => rw [stable m live] at eq; cases eq; simp [run,live,pure,Except.pure]
+    | false =>
+      cases next : step m s with
+      | error e => simp [steps,next,bind,Except.bind] at eq
+      | ok t =>
+        simp only [steps,next,bind,Except.bind] at eq
+        simpa [run,live,next,bind,Except.bind] using ih eq
+
+/-- A restart spends at most nine decoded steps including the branch.
+    Every other step advances the instruction suffix or finishes. -/
+theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
+    (ne : f.counter ≠ f.fp) (n : Nat) (safe : SafeState p limits root result s)
+    (pos : Position f frame v s) (within : v.bits < 2^64)
+    (length : s.todo.length ≤ f.code.length)
+    (budget : (f.code.length+10)*v.bits + s.todo.length + 8 ≤ n) :
+    ∃ z, steps m s n = .ok z ∧ z.done = true := by
+  induction n using Nat.strongRecOn generalizing s v with
+  | ind n ih =>
+    cases n with
+    | zero => omega
+    | succ n =>
+      cases live : s.done with
+      | true => exact ⟨s,stable m live _,live⟩
+      | false =>
+        have met : returningGuard s = true := by
+          simp only [returningGuard,pos.1,meter,Bool.true_and,decide_eq_true_eq]
+          have code := pos.2.2.2.2
+          generalize s.todo = todo at code ⊢
+          cases code with
+          | nil => simp
+          | loop => simp
+          | cons op _ => intro eq; cases eq; contradiction
+        rcases safe.step_safe layout live with trap | ⟨t,next,effect,state⟩
+        · rw [step,step_fault trap] at trap
+          simp [resolveGuard,met,guardReturn,finish,pos.2.1,pure,Except.pure] at trap
+        simp only [steps,next,bind,Except.bind]
+        rcases effect with ⟨ok,_⟩ | ⟨_,_,eq,_⟩
+        · rcases move pos length ne live ok with done | ⟨go,lt⟩ | ⟨xs,code,point,le⟩
+          · exact ⟨t,stable m done _,done⟩
+          · exact ih n (by omega) state go within (by omega) (by omega)
+          · cases h : t.done with
+            | true => exact ⟨t,stable m h _,h⟩
+            | false =>
+              obtain ⟨same,calls,src,links,body⟩ := point
+              have enough : 8 ≤ n := by
+                have : s.todo.length > 0 := by
+                  apply Classical.byContradiction; intro no
+                  have nil : s.todo = [] := List.length_eq_zero_iff.mp (by omega)
+                  simp [rawStep,live,nil,fetch,bind,Except.bind] at ok
+                omega
+              rw [← Nat.add_sub_of_le enough,steps_add]
+              by_cases zero : v.bits = 0
+              · obtain ⟨z,eq,done⟩ := exhaust m h calls src zero code
+                rw [eq]
+                exact ⟨z,stable m done _,done⟩
+              · let w := alu .w64 .sub v.bits 1
+                let u := {t with todo := xs,locals := t.locals.set f.counter w}
+                have eq : steps m t 8 = .ok u := debit h src zero code
+                rw [eq]
+                have idx : f.counter < t.locals.length := (List.getElem?_eq_some_iff.mp src).choose
+                have atU : Position f frame w u :=
+                  ⟨same,calls,by simp [u,idx],links,body⟩
+                have sub : w.bits + 1 = v.bits := debit_bits zero within
+                rw [← sub,Nat.mul_succ] at budget
+                exact ih (n-8) (by omega) (after_steps layout state eq) atU
+                  (by omega) le (by change _ + xs.length + 8 ≤ n-8; omega)
+        · simp [guardReturn,finish,pos.2.1,pure,Except.pure] at eq
+          subst t
+          exact ⟨_,stable m rfl _,rfl⟩
+
+end Fuel
 
 end MallowCert.Wasm

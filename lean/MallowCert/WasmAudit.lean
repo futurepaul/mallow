@@ -6,7 +6,7 @@ namespace MallowCert.Wasm
 private def scalar (args : List WasmValType) (ret : WasmValType) : Contract :=
   { sig := ⟨args, some ret⟩ }
 
-private def simple (name : String) (c : Contract) : Policy :=
+private def simple (name : String) (c : Contract) : WasmPolicy :=
   { funcs := [c], exports := [(name,0)] }
 
 private def readBytes : Grant := ⟨.slice 0 1 1, false⟩
@@ -14,11 +14,11 @@ private def readBytes : Grant := ⟨.slice 0 1 1, false⟩
 private def findPolicy := simple "find_byte"
   { scalar [.i32,.i32,.i32,.i32] .i64 with grants := [readBytes] }
 
-private def paethPolicy : Policy :=
+private def paethPolicy : WasmPolicy :=
   let sig := scalar [.i32,.i32,.i32] .i32
   { funcs := [sig,sig], exports := [("paeth",0)] }
 
-private def testPolicy : Policy :=
+private def testPolicy : WasmPolicy :=
   { funcs := [
       { scalar [.i32,.i32] .i64 with grants := [readBytes] },
       { scalar [.i32,.i32,.i64] .i32 with grants := [readBytes] },
@@ -130,6 +130,70 @@ private def sampleStatus (code : List WasmInsn) :=
 #guard sampleStatus [.iconst .w32 1, .iconst .w32 0, .quot .w32 .divU false] == 1
 #guard (decodeWasmPolicy ⟨#[0x4d,0x57,0x50,1,0x90,0,0,0,0,0]⟩).isNone
 
+/- Repin both the module and the certificate on every mutation. In
+   particular a missing debit remains a valid ordinary Wasm loop. -/
+private def scratchTypes : List WasmValType := [.i32,.i32,.i32,.i64,.f32,.i64,.f64,.i64,.i64]
+
+private def protectedWire (contract row : Bytes) : ByteArray :=
+  ⟨([0x4d,0x57,0x50,2,16] ++ uleb 65536 ++ [1,0x60] ++ contract ++
+      [1,1,120,0,0] ++ row).toArray⟩
+
+private def fuelWire := protectedWire [1,0x7e,1,0x7e,0,0] [1,0]
+private def fuelSig : Signature := ⟨[.i64],some .i64⟩
+private def debit := fuelHeader 1 fuelSig 0
+private def meteredSample (header : List WasmInsn) : WasmModule :=
+  let code := [.get 0,.set 1,.loop] ++ header ++ [.br 0,.end,.iconst .w64 9,.end]
+  ⟨16,[⟨fuelSig,.i64 :: scratchTypes,code⟩],[("x",0)],[]⟩
+
+private def meterStatus (header : List WasmInsn) :=
+  let m := meteredSample header
+  checkWasmObjectStatus fuelWire (certWire m) (encode m)
+
+#guard meterStatus debit == 0
+#guard meterStatus [] == 1
+#guard meterStatus (debit.take 6) == 1
+#guard meterStatus (debit.map (fun i => if i == .bin .w64 .sub then .bin .w64 .add else i)) == 1
+#guard meterStatus (debit ++ [.get 0,.set 1]) == 1
+#guard meterStatus (debit ++ [.get 0,.set 0]) == 1
+#guard meterStatus (debit ++ [.get 0,.tee 1,.drop]) == 1
+#guard meterStatus (debit ++ [.get 0,.call 0,.drop]) == 1
+#guard meterStatus (debit ++ [.loop,.end]) == 1
+#guard (decodeWasmPolicy (protectedWire [1,0x7e,1,0x7e,0,0] [2,0])).isNone
+
+private def fuelRun (fuel : Nat) : Exec (Option WasmMachine) := do
+  let m := meteredSample debit
+  let s ← start m (initialMemory m) "x" [word .w64 fuel]
+  run m s ((s.f.code.length+10)*(fuel+1))
+
+#guard (fuelRun 0 matches .ok (some { stack := [⟨.i64,0⟩], done := true, .. }))
+#guard (fuelRun 5 matches .ok (some { stack := [⟨.i64,0⟩], done := true, .. }))
+
+private def sharedWire (row : Bytes) :=
+  protectedWire [2,0x7f,0x7f,1,0x7f,0,1,0,0,0,1] row
+
+private def sharedSample : WasmModule :=
+  let load := WasmInsn.mem .load8U 0 (some (.slice 0 1 1,1))
+  ⟨16,[⟨readHandle.sig,scratchTypes,[.get 0,load,.get 0,load,.bin .w32 .add,.end]⟩],[("x",0)],[]⟩
+
+#guard checkWasmObjectStatus (sharedWire [0,1,0]) (certWire sharedSample) (encode sharedSample true) == 0
+#guard checkWasmObjectStatus (sharedWire [0,1,0]) (certWire sharedSample) (encode sharedSample) == 1
+#guard (decodeWasmPolicy (sharedWire [0,1])).isNone
+#guard (decodeWasmPolicy (sharedWire [0,1,1])).isNone
+#guard (decodeWasmPolicy (sharedWire [0,2,0,0])).isNone
+#guard (decodeWasmPolicy (sharedWire [0,1,0x80,0])).isNone
+#guard (decodeWasmPolicy (sharedWire [1,0])).isNone
+#guard (decodeWasmPolicy (sharedWire [0,0])).isNone
+
+private def sharedRun : Exec WasmMachine := do
+  let some p := decodeWasmPolicy (sharedWire [0,1,0]) | throw .malformed
+  let s ← start sharedSample (initialMemory sharedSample) "x" [word .w32 4096,word .w32 1]
+  let a ← steps sharedSample (refresh (p.mode 0) readHandle s s (fun _ => 13)) 2
+  let b := refresh (p.mode 0) readHandle s a (fun _ => 29)
+  unless b.mem.read 4095 == 0 && b.mem.read 4097 == 0 do throw .bounds
+  steps sharedSample b 4
+
+#guard (sharedRun matches .ok { stack := [⟨.i32,42⟩], done := true, .. })
+
 private def checkExecution (m : WasmModule) (name : String) (args : List Value)
     (expected : List Nat) (stored : Option Nat := none) : IO Unit := do
   let mem := (initialMemory m).store 4096 6 0x060504030201
@@ -169,7 +233,7 @@ private def exerciseMachine (m : WasmModule) : IO Unit := do
 
 /-- Repin the modified AST to rule out acceptance of a newly supplied,
     self-consistent certificate that omits a guard. -/
-private def rejectUnsafe (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
+private def rejectUnsafe (policy : ByteArray) (p : WasmPolicy) (m : WasmModule) : IO Unit := do
   let strip : WasmInsn → WasmInsn := fun i =>
     if let .mem op off _ := i then .mem op off none
     else if let .quot w op _ := i then .quot w op false
@@ -185,7 +249,7 @@ private def rejectUnsafe (policy : ByteArray) (p : Policy) (m : WasmModule) : IO
 
 /-- Require a safety rejection after independently re-encoding both the
     certificate and the module. Syntax failures are not negative controls. -/
-private def rejectBody (policy : ByteArray) (p : Policy) (m : WasmModule)
+private def rejectBody (policy : ByteArray) (p : WasmPolicy) (m : WasmModule)
     (k : Nat) (code : List WasmInsn) (reason : String) : IO Unit := do
   let some f := m.funcs[k]? | throw (IO.userError "missing fixture function")
   let changed := { m with funcs := m.funcs.set k { f with code } }
@@ -196,7 +260,7 @@ private def rejectBody (policy : ByteArray) (p : Policy) (m : WasmModule)
       (explainWasmObject policy cert bytes).contains reason do
     throw (IO.userError s!"expected {reason}, got {explainWasmObject policy cert bytes}")
 
-private def lockstepChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
+private def lockstepChecks (policy : ByteArray) (p : WasmPolicy) (m : WasmModule) : IO Unit := do
   if let some k := m.exports.lookup "transfer" then
     let some f := m.funcs[k]? | throw (IO.userError "missing transfer")
     let some (.call idx) := f.code.find? (fun i => i matches .call _) |
@@ -240,7 +304,7 @@ private def requireSwap (m : WasmModule) (name : String) (seqs : Nat → List (L
     (List.range f.code.length).any fun i => seq.isPrefixOf (f.code.drop i)
   unless found do throw (IO.userError s!"{name}: compiled code is not the proved byte swap")
 
-private def bitChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
+private def bitChecks (policy : ByteArray) (p : WasmPolicy) (m : WasmModule) : IO Unit := do
   let some k := m.exports.lookup "raw32" | return
   requireSwap m "bswap16" fun k => [swap16 k]
   for name in ["bswap32","be32"] do requireSwap m name fun k => [swap32 k]
@@ -270,11 +334,11 @@ private def bitChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Un
   let load := fun cap => [.get 0,.get 2,.unary .wrap,.bin .w32 .add,.mem .load32 0 cap,.ret,.end]
   rejectBody policy p m k (load none) "memory bounds"
   let narrow := { m with funcs := m.funcs.modify k fun f => { f with code := load (some (.slice 0 1 1,3)) } }
-  if certify p narrow then throw (IO.userError "accepted a load wider than its guard")
+  if certify p.toPolicy narrow then throw (IO.userError "accepted a load wider than its guard")
 
 /-- Calls into other source modules end up as ordinary, fully checked
     functions. Hiding or widening their contracts must not certify. -/
-private def linkChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
+private def linkChecks (policy : ByteArray) (p : WasmPolicy) (m : WasmModule) : IO Unit := do
   let some k := m.exports.lookup "css_keyframes_next" | return
   let some f := m.funcs[k]? | throw (IO.userError "missing css_keyframes_next")
   let some (.call idx) := f.code.find? (· matches .call _) | throw (IO.userError "missing linked call")
@@ -293,7 +357,7 @@ private def linkChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO U
 
 /-- Read all three artifacts independently. For the small fixtures also
     compare the compiler's source contracts against handwritten oracles. -/
-def exercise (dir : System.FilePath) (name : String) (oracle : Option Policy := none) : IO Unit := do
+def exercise (dir : System.FilePath) (name : String) (oracle : Option WasmPolicy := none) : IO Unit := do
   let path := dir / (name ++ ".wasm")
   let bytes ← IO.FS.readBinFile path
   let policy ← IO.FS.readBinFile (dir / (name ++ ".policy"))
@@ -306,10 +370,10 @@ def exercise (dir : System.FilePath) (name : String) (oracle : Option Policy := 
   let check := checkWasmObject p m
   unless checkWasmObjectStatus policy cert bytes == 0 do
     for (c,f) in p.funcs.zip m.funcs do
-      unless checkFunc p c f do
+      unless checkFunc p.toPolicy c f do
         let mut t : Types := {}
         for i in f.code do
-          let some next := transfer p c f t i |
+          let some next := transfer p.toPolicy c f t i |
             throw (IO.userError s!"{path}: invalid {repr i}, stack {repr t.stack}")
           t := next
         throw (IO.userError s!"{path}: rejected function {repr f.sig} vs {repr c}")

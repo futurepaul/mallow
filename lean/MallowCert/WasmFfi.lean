@@ -26,8 +26,24 @@ private def readContract : Reader Contract := do
   let grants ← readVec readGrant
   return { sig, frame, grants := if frame == 0 then grants else ⟨.frame frame,true⟩ :: grants }
 
-private def readPolicy : Reader Policy := do
-  expect [0x4d,0x57,0x50,1]
+/-- MWP v2 keeps the v1 payload and follows it with exactly one extension
+    per body. Zero means unbounded, otherwise the tag is 1 + parameter.
+    Volatile bases are sorted, unique ABI indices of exported handles. -/
+private def readProtection (c : Contract) (visible : Bool) : Reader Protection := do
+  let tag ← readU
+  let fuel := if tag == 0 then none else some (tag-1)
+  if let some k := fuel then guard (c.sig.args[k]? == some .i64)
+  let shared ← readVec readU
+  guard (shared.isEmpty || visible)
+  guard (decide (shared.Pairwise (· < ·)))
+  for b in shared do
+    guard (c.grants.any fun g => g.region.param == some b)
+  return { fuel, shared }
+
+private def readPolicy : Reader WasmPolicy := do
+  expect [0x4d,0x57,0x50]
+  let version ← byte
+  guard (version == 1 || version == 2)
   let pages ← readU
   let floor ← readU
   let funcs ← readVec readContract
@@ -35,20 +51,24 @@ private def readPolicy : Reader Policy := do
     let some name := String.fromUTF8? ⟨(← readChunk).toArray⟩ | failure
     return (name, ← readU)
   let segments ← readVec do return Segment.mk (← readU) (← readChunk)
-  return { pages, floor, funcs, exports, segments }
+  let protection ← if version == 1 then pure [] else do
+    let rows ← funcs.zipIdx.mapM fun (c,k) => readProtection c (exports.any (·.2 == k))
+    guard (rows.any fun a => a.fuel.isSome || !a.shared.isEmpty)
+    pure rows
+  return { pages, floor, funcs, exports, segments, protection }
 
-def decodeWasmPolicy (wire : ByteArray) : Option Policy := full readPolicy wire.toList
+def decodeWasmPolicy (wire : ByteArray) : Option WasmPolicy := full readPolicy wire.toList
 
 /-- MWC v1 pins one sized locals/instruction body per source contract.
     Decode the witness independently of the object. Its ABI, memory
     layout, exports and data are determined entirely by the policy. -/
-private def readCert (p : Policy) : Reader WasmModule := do
+private def readCert (p : WasmPolicy) : Reader WasmModule := do
   expect [0x4d,0x57,0x43,1]
   guard ((← readU) == p.funcs.length)
-  let funcs ← p.funcs.mapM fun c => sub (readBody p c c.sig)
+  let funcs ← p.funcs.zipIdx.mapM fun (c,k) => sub (readBody p.toPolicy c c.sig (p.mode k).fuel.isSome)
   return ⟨p.pages, funcs, p.exports, p.segments⟩
 
-def decodeWasmCert (p : Policy) (wire : ByteArray) : Option WasmModule :=
+def decodeWasmCert (p : WasmPolicy) (wire : ByteArray) : Option WasmModule :=
   full (readCert p) wire.toList
 
 /-- ABI status: 0 certified, 1 rejected, 2 malformed policy or certificate. -/
@@ -61,10 +81,11 @@ def checkWasmObjectStatus (policy cert wasm : ByteArray) : UInt32 :=
     | none => 2
     | some m => if checkWasmObject p m wasm then 0 else 1
 
-theorem checkWasmObjectStatus_sound {policy cert wasm}
-    (ok : checkWasmObjectStatus policy cert wasm = 0) :
+/-- Recover the exact premise of the termination and concurrent execution
+    theorems from success at the exported native ABI. -/
+theorem wasm_status_checked {policy cert wasm} (ok : checkWasmObjectStatus policy cert wasm = 0) :
     ∃ p m, decodeWasmPolicy policy = some p ∧ decodeWasmCert p cert = some m ∧
-      wasm = encode m ∧ parse p wasm = some m ∧ SafeWasmModule p m := by
+      checkWasmObject p m wasm = true := by
   unfold checkWasmObjectStatus at ok
   split at ok
   · contradiction
@@ -73,66 +94,66 @@ theorem checkWasmObjectStatus_sound {policy cert wasm}
     · contradiction
     next m hm =>
       split at ok
-      · exact ⟨p, m, hp, hm, checkWasmObject_sound (by assumption)⟩
+      · exact ⟨p, m, hp, hm, by assumption⟩
       · contradiction
+
+theorem checkWasmObjectStatus_sound {policy cert wasm}
+    (ok : checkWasmObjectStatus policy cert wasm = 0) :
+    ∃ p m, decodeWasmPolicy policy = some p ∧ decodeWasmCert p cert = some m ∧
+      wasm = encode m p.shared ∧ parse p wasm = some m ∧ SafeWasmModule p.toPolicy m := by
+  obtain ⟨p,m,hp,hm,checked⟩ := wasm_status_checked ok
+  exact ⟨p,m,hp,hm,checkWasmObject_sound checked⟩
 
 /-- The in-process ABI exposes the same whole-execution theorem on the
     decoded source policy, certificate and independently parsed raw bytes. -/
 theorem wasm_status_sound {policy cert wasm} (ok : checkWasmObjectStatus policy cert wasm = 0) :
     ∃ p m, decodeWasmPolicy policy = some p ∧ decodeWasmCert p cert = some m ∧
-      wasm = encode m ∧ parse p wasm = some m ∧
-      ∀ name args mem c, WasmPolicyEntry p name args mem c →
-        ∃ s, start m mem name args = .ok s ∧ MemWF p c.external s ∧ ∀ n,
-          WasmSafeExec p m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
-          SafeResult p mem.sp c.sig.result.toList (run m s n) := by
-  unfold checkWasmObjectStatus at ok
-  split at ok
-  · contradiction
-  next p hp =>
-    split at ok
-    · contradiction
-    next m hm =>
-      split at ok
-      · exact ⟨p,m,hp,hm,wasm_checkObject_sound (by assumption)⟩
-      · contradiction
+      wasm = encode m p.shared ∧ parse p wasm = some m ∧
+      ∀ name args mem c, WasmPolicyEntry p.toPolicy name args mem c →
+        ∃ s, start m mem name args = .ok s ∧ MemWF p.toPolicy c.external s ∧ ∀ n,
+          WasmSafeExec p.toPolicy m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+          SafeResult p.toPolicy mem.sp c.sig.result.toList (run m s n) := by
+  obtain ⟨p,m,hp,hm,checked⟩ := wasm_status_checked ok
+  exact ⟨p,m,hp,hm,wasm_checkObject_sound checked⟩
 
 theorem reject_changed_object {policy cert wasm other}
     (ok : checkWasmObjectStatus policy cert wasm = 0) (diff : other ≠ wasm) :
     checkWasmObjectStatus policy cert other = 1 := by
   obtain ⟨p,m,hp,hm,eq,_,_⟩ := checkWasmObjectStatus_sound ok
-  simp [checkWasmObjectStatus, hp, hm, checkWasmObject, show other ≠ encode m by rwa [← eq]]
+  simp [checkWasmObjectStatus, hp, hm, checkWasmObject, show other ≠ encode m p.shared by rwa [← eq]]
 
-private def funcName (p : Policy) (k : Nat) : String :=
+private def funcName (p : WasmPolicy) (k : Nat) : String :=
   ((p.exports.find? (·.2 == k)).map Prod.fst).getD s!"#{k}"
 
-private def explainCert (p : Policy) (cert : ByteArray) : String := Id.run do
+private def explainCert (p : WasmPolicy) (cert : ByteArray) : String := Id.run do
   let header : Reader Nat := do expect [0x4d,0x57,0x43,1]; readU
   let some (n,rest) := header.run cert.toList | return "malformed MWC v1 header"
   if n != p.funcs.length then return s!"expected {p.funcs.length} bodies, got {n}"
   let mut remaining := rest
   for c in p.funcs, k in [:n] do
-    let some (_,tail) := (sub (readBody p c c.sig)).run remaining
+    let some (_,tail) := (sub (readBody p.toPolicy c c.sig (p.mode k).fuel.isSome)).run remaining
       | return s!"proc '{funcName p k}': invalid body or unsupported instruction"
     remaining := tail
   return "trailing bytes after MWC v1 bodies"
 
 @[export mw_lean_explain_wasm_object]
 def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
-  let some p := decodeWasmPolicy policy | return "wasm32 policy decode: malformed MWP v1"
+  let some p := decodeWasmPolicy policy | return "wasm32 policy decode: malformed MWP v1/v2"
   let some m := decodeWasmCert p cert | return "wasm32 wire decode: " ++ explainCert p cert
-  let bytes := encode m
+  let bytes := encode m p.shared
   for i in [:max bytes.size wasm.size] do
     if bytes[i]? != wasm[i]? then return s!"wasm32 object differs from canonical module at byte {i}"
   if parse p wasm != some m then return "wasm32 object parse failed"
   for c in p.funcs, f in m.funcs, k in [:m.funcs.length] do
-    if checkFunc p c f then continue
     let name := funcName p k
-    if !c.grants.all (grantOK p c) then return s!"wasm32 proc '{name}': invalid memory grant"
+    if !checkMeter c f (p.mode k).fuel then return s!"wasm32 proc '{name}': invalid fuel prologue or loop debit"
+    if checkFunc p.toPolicy c f then continue
+    if !c.grants.all (grantOK p.toPolicy c) then return s!"wasm32 proc '{name}': invalid memory grant"
     let mut t : Types := {}
     for i in f.code, pc in [:f.code.length] do
       let op := (((reprStr i).replace "MallowCert.Wasm.WasmInsn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
       let loc := s!"wasm32 proc '{name}', PC {pc} ({op})"
-      let some u := transfer p c f t i | do
+      let some u := transfer p.toPolicy c f t i | do
         if !frameReady c t i then return loc ++ ": missing or incomplete frame initialization"
         if let .call idx := i then return loc ++ s!": call contract mismatch for '{funcName p idx}'"
         return loc ++ ": operand type or control stack mismatch"

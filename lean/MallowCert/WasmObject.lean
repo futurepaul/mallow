@@ -75,12 +75,22 @@ private def readLocal (i : Nat) : Bytes := 0x20 :: uleb i
 private def writeLocal (i : Nat) : Bytes := 0x21 :: uleb i
 private def iconst (w : Word) (n : Int) : Bytes := (if w == .w32 then 0x41 else 0x42) :: sleb n
 private def addrConst (n : Nat) : Bytes := iconst .w32 (signed 32 n)
-private def trapIf : Bytes := [4,0x40,0,11]
+private def release (fp n : Nat) := [1] ++ readLocal fp ++ addrConst n ++ [0x6a,0x24,0]
+
+private def guardBytes (fp : Nat) (mode : Option (Signature × Nat)) (entering := false) : Bytes :=
+  match mode with
+  | none => [4,0x40,0,11]
+  | some (sig,n) =>
+    let zero := match sig.result with
+      | none => []
+      | some .i64 => iconst .w64 0
+      | _ => iconst .w32 0
+    [4,0x40] ++ zero ++ (if entering || n == 0 then [] else release fp n) ++ [15,11]
 
 /-- Check the final effective address after any i32 arithmetic. Both end
     points are widened before addition. A u32 count times a u32 stride
     plus a u32 base always fits in 64 bits. -/
-private def memGuard (fp : Nat) (op : MemOp) (r : Region) (width : Nat) : Bytes :=
+private def memGuard (trapIf : Bytes) (fp : Nat) (op : MemOp) (r : Region) (width : Nat) : Bytes :=
   let (base, len) := match r with
     | .slice b n scale => (readLocal b, readLocal n ++ [0xad] ++ iconst .w64 scale ++ [0x7e])
     | .ptr b size => (readLocal b, iconst .w64 size)
@@ -92,7 +102,7 @@ private def memGuard (fp : Nat) (op : MemOp) (r : Region) (width : Nat) : Bytes 
     base ++ [0xad] ++ len ++ [0x7c,0x56,0x72] ++ trapIf ++ readLocal (fp+1) ++
     (if op.write then readLocal tmp else [])
 
-private def divGuard (fp : Nat) (w : Word) (op : DivOp) : Bytes :=
+private def divGuard (trapIf : Bytes) (fp : Nat) (w : Word) (op : DivOp) : Bytes :=
   let a := lhsScratch fp w
   let b := scratch fp w.ty
   let eq : UInt8 := if w == .w32 then 0x46 else 0x51
@@ -104,7 +114,7 @@ private def divGuard (fp : Nat) (w : Word) (op : DivOp) : Bytes :=
 private def fconst (x : UInt32) : Bytes :=
   0x43 :: (List.range 4).map fun i => (x.toNat >>> (8*i)).toUInt8
 
-private def viewGuard (fp len : Nat) : Bytes :=
+private def viewGuard (trapIf : Bytes) (fp len : Nat) : Bytes :=
   let a := fp+3
   let b := fp+5
   let c := fp+7
@@ -114,7 +124,7 @@ private def viewGuard (fp len : Nat) : Bytes :=
   [1,1,1] ++ writeLocal d ++ writeLocal c ++ writeLocal b ++ writeLocal a ++
     bad a b ++ bad c d ++ [0x72] ++ gt b c ++ gt d a ++ [0x71,0x72] ++ trapIf
 
-def encodeInsn (fp : Nat) : WasmInsn → Bytes
+private def encodeOp (mode : Option (Signature × Nat)) (fp : Nat) : WasmInsn → Bytes
   | .unreachable => [0] | .block => [2,0x40] | .loop => [3,0x40] | .ifThen => [4,0x40]
   | .otherwise => [5] | .end => [11] | .br d => 12 :: uleb d | .brIf d => 13 :: uleb d
   | .ret => [15] | .call i => 16 :: uleb i | .drop => [26] | .select => [27]
@@ -129,18 +139,20 @@ def encodeInsn (fp : Nat) : WasmInsn → Bytes
   | .float .w32 op => [fop op]
   | .float .w64 op => [fop op + (if fop op < 0x80 then 6 else 14)]
   | .vector op => 0xfd :: uleb (vop op)
-  | .quot w op g => (if g then divGuard fp w op else []) ++ [iop w (divCode op)]
+  | .quot w op g => (if g then divGuard (guardBytes fp mode) fp w op else []) ++ [iop w (divCode op)]
   | .divConst w op k => [1] ++ iconst w k ++ [iop w (divCode op)]
-  | .views len => viewGuard fp len
+  | .views len => viewGuard (guardBytes fp mode) fp len
   | .mem op off bound =>
     (match bound with
       | none => []
-      | some (r, width) => memGuard fp op r width) ++ memCode op ++ uleb op.align ++ uleb off
+      | some (r, width) => memGuard (guardBytes fp mode) fp op r width) ++ memCode op ++ uleb op.align ++ uleb off
   | .enter n floor =>
     [1,0x23,0] ++ addrConst n ++ [0x49,0x23,0] ++ addrConst n ++ [0x6b,0x22] ++
-    uleb fp ++ addrConst floor ++ [0x49,0x72] ++ trapIf ++ readLocal fp ++ [0x24,0]
+    uleb fp ++ addrConst floor ++ [0x49,0x72] ++ guardBytes fp mode true ++ readLocal fp ++ [0x24,0]
   | .zeroFrame n => [1,1] ++ readLocal fp ++ addrConst 0 ++ addrConst n ++ [0xfc,11,0]
-  | .leave n => [1] ++ readLocal fp ++ addrConst n ++ [0x6a,0x24,0]
+  | .leave n => release fp n
+
+def encodeInsn := encodeOp none
 
 private def sized (bs : Bytes) := uleb bs.length ++ bs
 private def vec {α} (xs : List α) (enc : α → Bytes) := uleb xs.length ++ xs.flatMap enc
@@ -151,9 +163,10 @@ private def memoryExport := sized "memory".toUTF8.toList ++ [2,0]
 
 def encodeBodies (fs : List Func) : Bytes :=
   vec fs fun f =>
-    sized (vec f.locals (fun t => [1,val t]) ++ f.code.flatMap (encodeInsn f.fp))
+    let mode := f.fuel?.map fun _ => (f.sig,f.frameBytes)
+    sized (vec f.locals (fun t => [1,val t]) ++ f.code.flatMap (encodeOp mode f.fp))
 
-def encode (m : WasmModule) : ByteArray :=
+def encode (m : WasmModule) (shared := false) : ByteArray :=
   let fs := m.funcs
   let ts := vec fs fun f =>
     [0x60] ++ vec f.sig.args (fun t => [val t]) ++ vec f.sig.result.toList (fun t => [val t])
@@ -161,8 +174,9 @@ def encode (m : WasmModule) : ByteArray :=
     sized name.toUTF8.toList ++ [0] ++ uleb i
   let code := encodeBodies fs
   let ds := vec m.segments fun d => [0] ++ initExpr d.addr ++ sized d.bytes
+  let memory := if shared then [1,3] ++ uleb m.pages ++ uleb m.pages else [1,0] ++ uleb m.pages
   let bs := magic ++ encodeSection 1 ts ++ encodeSection 3 (vec (List.range fs.length) uleb) ++
-    encodeSection 5 ([1,0] ++ uleb m.pages) ++ encodeSection 6 ([1,0x7f,1] ++ initExpr (m.pages*65536)) ++
+    encodeSection 5 memory ++ encodeSection 6 ([1,0x7f,1] ++ initExpr (m.pages*65536)) ++
     encodeSection 7 ex ++ encodeSection 10 code ++ (if m.segments.isEmpty then [] else encodeSection 11 ds)
   ⟨bs.toArray⟩
 
@@ -263,13 +277,14 @@ private def fixed : List WasmInsn :=
 
 private def fixedTable := fixed.map fun i => (encodeInsn 0 i, i)
 
-private def macros (p : Policy) (c : Contract) (fp : Nat) : List (Bytes × WasmInsn) :=
+private def macros (meter : Bool) (p : Policy) (c : Contract) (fp : Nat) : List (Bytes × WasmInsn) :=
   let xs : List WasmInsn := [.enter c.frame p.floor, .leave c.frame] ++
     (words.flatMap fun w => divs.map fun d => WasmInsn.quot w d true) ++
     c.grants.flatMap fun g =>
       (match g.region with | .slice _ n _ => [.views n] | _ => []) ++
       memOps.map fun op => WasmInsn.mem op 0 (some (g.region, op.bytes))
-  xs.map fun i => (encodeInsn fp i, i)
+  let mode := if meter then some (c.sig,c.frame) else none
+  xs.map fun i => (encodeOp mode fp i, i)
 
 private def lookupInsn (table : List (Bytes × WasmInsn)) : Reader WasmInsn := do
   let xs ← get
@@ -319,10 +334,10 @@ private def readInsn (fp : Nat) (ms : List (Bytes × WasmInsn)) : Reader WasmIns
       return .mem op (← readU) none
     lookupInsn fixedTable
 
-def readBody (p : Policy) (c : Contract) (sig : Signature) : Reader Func := do
+def readBody (p : Policy) (c : Contract) (sig : Signature) (meter := false) : Reader Func := do
   let locals ← readVec (do expect [1]; readVal)
   let f : Func := ⟨sig, locals, []⟩
-  let ms := macros p c f.fp
+  let ms := macros meter p c f.fp
   let mut code := []
   for _i in [:(← get).length] do
     if (← get).isEmpty then break
@@ -338,37 +353,47 @@ private def readExports : Reader (List (String × Nat)) := do
     expect [0]
     return (name, ← readU)
 
-private def readModule (p : Policy) : Reader WasmModule := do
+private def readModule (p : WasmPolicy) : Reader WasmModule := do
   expect magic
   let ts ← sec 1 (readVec readSig)
   guard (ts.length == p.funcs.length)
   guard ((← sec 3 (readVec readU)) == List.range ts.length)
-  let pages ← sec 5 (do expect [1,0]; readU)
+  let pages ← sec 5 do
+    if p.shared then
+      expect [1,3]
+      let n ← readU
+      guard ((← readU) == n)
+      return n
+    expect [1,0]
+    readU
   guard ((← sec 6 (do expect [1,0x7f,1]; readInit)) == pages*65536)
   let exports ← sec 7 readExports
   let funcs ← sec 10 do
     guard ((← readU) == ts.length)
-    (p.funcs.zip ts).mapM fun (c,sig) => sub (readBody p c sig)
+    (p.funcs.zip ts).zipIdx.mapM fun ((c,sig),k) => sub (readBody p.toPolicy c sig (p.mode k).fuel.isSome)
   let segments ← if (← get).isEmpty then pure [] else sec 11 do
     let ds ← readVec (do expect [0]; return Segment.mk (← readInit) (← readChunk))
     guard (!ds.isEmpty)
     return ds
   return { pages, funcs, exports, segments }
 
-def parse (p : Policy) (bytes : ByteArray) : Option WasmModule :=
+def parse (p : WasmPolicy) (bytes : ByteArray) : Option WasmModule :=
   full (readModule p) bytes.toList
+
+def metersMatch (p : WasmPolicy) (m : WasmModule) : Bool :=
+  (p.funcs.zip m.funcs).zipIdx.all fun ((c,f),k) => checkMeter c f (p.mode k).fuel
 
 /-- Neither a syntactically valid replacement nor an alternative encoding
     of the same instructions is accepted. The caller supplies both the
     source policy and the independently pinned module. -/
-def checkWasmObject (p : Policy) (m : WasmModule) : ByteArray → Bool :=
-  let canonical := encode m
-  fun bytes => decide (bytes = canonical) && decide (parse p bytes = some m) && certify p m
+def checkWasmObject (p : WasmPolicy) (m : WasmModule) : ByteArray → Bool :=
+  let canonical := encode m p.shared
+  fun bytes => decide (bytes = canonical) && decide (parse p bytes = some m) && certify p.toPolicy m && metersMatch p m
 
 theorem checkWasmObject_sound {p m bytes} (h : checkWasmObject p m bytes = true) :
-    bytes = encode m ∧ parse p bytes = some m ∧ SafeWasmModule p m := by
+    bytes = encode m p.shared ∧ parse p bytes = some m ∧ SafeWasmModule p.toPolicy m := by
   simp only [checkWasmObject, Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨h.1.1, h.1.2, certify_sound h.2⟩
+  exact ⟨h.1.1.1, h.1.1.2, certify_sound h.1.2⟩
 
 /-! ## Byte-level consequences of the execution invariant -/
 
@@ -442,14 +467,7 @@ theorem WasmSafeExec.changed_byte {n j : Nat}
     cases exec
     contradiction
   | @done s n done _ _ _ =>
-    have stable : ∀ k, steps m s k = .ok s := by
-      intro k
-      induction k with
-      | zero => rfl
-      | succ k ih =>
-        have h : step m s = .ok s := by simp [step,done,pure,Except.pure]
-        simp [steps,h,bind,Except.bind,ih]
-    rw [stable] at exec
+    rw [Fuel.stable m done] at exec
     cases exec
     contradiction
   | trap _ trap => simp [steps,trap,bind,Except.bind] at exec
@@ -457,22 +475,19 @@ theorem WasmSafeExec.changed_byte {n j : Nat}
     simp only [steps,next,bind,Except.bind] at exec
     by_cases h : t.mem.read j = s.mem.read j
     · exact ih exec (by rwa [h])
-    · obtain ⟨i,head,inside,_⟩ := effects
-      have ok : execute m {s with todo := s.todo.tail} i = .ok t := by
-        simpa [step,live,head,fetch,bind,Except.bind] using next
-      apply execute_changes ok _ h
-      cases i <;> exact inside
+    · rcases effects with ⟨raw,i,head,inside,_⟩ | ⟨_,_,_,read⟩
+      · have ok : execute m {s with todo := s.todo.tail} i = .ok t := by
+          simpa [rawStep,live,head,fetch,bind,Except.bind] using raw
+        apply execute_changes ok _ h
+        cases i <;> exact inside
+      · exact False.elim (h (congrFun read j))
 
-/-- Read-only slices, pointers and static grants retain every byte across
-    the whole trace. This includes prefixes ending inside a nested call. -/
-theorem WasmSafeExec.readonly {n j : Nat} {c : Contract} {g : Grant}
-    (safe : WasmSafeExec p m (c.grants.filterMap (authority s)) root result n s)
-    (wf : MemWF p c.external s) (exec : steps m s n = .ok z)
-    (grant : g ∈ c.external.grants) (ro : g.writable = false) (idx : j < (g.region.span s).len) :
-    z.mem.read ((g.region.span s).base+j) = s.mem.read ((g.region.span s).base+j) := by
-  apply Classical.byContradiction
-  intro diff
-  obtain ⟨addr,size,⟨_,allowed⟩,lo,hi⟩ := safe.changed_byte exec diff
+private theorem write_disjoint {j : Nat} {c : Contract} {g : Grant}
+    (wf : MemWF p c.external s) (grant : g ∈ c.external.grants)
+    (ro : g.writable = false) (idx : j < (g.region.span s).len)
+    (changed : ∃ addr size, InBounds p (c.grants.filterMap (authority s)) root addr size true ∧
+      addr ≤ (g.region.span s).base+j ∧ (g.region.span s).base+j < addr+size) : False := by
+  obtain ⟨addr,size,⟨_,allowed⟩,lo,hi⟩ := changed
   rcases allowed with stack | ⟨r,w,mem,write,perm⟩
   · have := wf.external_bounds grant
     omega
@@ -486,16 +501,27 @@ theorem WasmSafeExec.readonly {n j : Nat} {c : Contract} {g : Grant}
     unfold Span.disjoint at sep
     omega
 
+/-- Read-only slices, pointers and static grants retain every byte across
+    the whole trace. This includes prefixes ending inside a nested call. -/
+theorem WasmSafeExec.readonly {n j : Nat} {c : Contract} {g : Grant}
+    (safe : WasmSafeExec p m (c.grants.filterMap (authority s)) root result n s)
+    (wf : MemWF p c.external s) (exec : steps m s n = .ok z)
+    (grant : g ∈ c.external.grants) (ro : g.writable = false) (idx : j < (g.region.span s).len) :
+    z.mem.read ((g.region.span s).base+j) = s.mem.read ((g.region.span s).base+j) := by
+  apply Classical.byContradiction
+  intro diff
+  exact write_disjoint wf grant ro idx (safe.changed_byte exec diff)
+
 end
 
 /-- Every policy-conforming invocation starts, and every finite execution
     prefix respects the original grants. The concrete interpreter may
     exhaust fuel, return with a balanced stack, or explicitly trap. -/
 theorem wasm_export_safe {p m bytes name args mem c}
-    (ok : checkWasmObject p m bytes = true) (entry : WasmPolicyEntry p name args mem c) :
-    ∃ s, start m mem name args = .ok s ∧ MemWF p c.external s ∧ ∀ n,
-      WasmSafeExec p m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
-      SafeResult p mem.sp c.sig.result.toList (run m s n) := by
+    (ok : checkWasmObject p m bytes = true) (entry : WasmPolicyEntry p.toPolicy name args mem c) :
+    ∃ s, start m mem name args = .ok s ∧ MemWF p.toPolicy c.external s ∧ ∀ n,
+      WasmSafeExec p.toPolicy m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+      SafeResult p.toPolicy mem.sp c.sig.result.toList (run m s n) := by
   have layout := (checkWasmObject_sound ok).2.2
   obtain ⟨s,started,wf,state⟩ := layout.start_safe entry
   refine ⟨s,started,wf,fun n => ?_⟩
@@ -503,11 +529,11 @@ theorem wasm_export_safe {p m bytes name args mem c}
   exact ⟨safe,safe.run_safe⟩
 
 theorem wasm_checkObject_sound {p m bytes} (ok : checkWasmObject p m bytes = true) :
-    bytes = encode m ∧ parse p bytes = some m ∧
-      ∀ name args mem c, WasmPolicyEntry p name args mem c →
-        ∃ s, start m mem name args = .ok s ∧ MemWF p c.external s ∧ ∀ n,
-          WasmSafeExec p m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
-          SafeResult p mem.sp c.sig.result.toList (run m s n) := by
+    bytes = encode m p.shared ∧ parse p bytes = some m ∧
+      ∀ name args mem c, WasmPolicyEntry p.toPolicy name args mem c →
+        ∃ s, start m mem name args = .ok s ∧ MemWF p.toPolicy c.external s ∧ ∀ n,
+          WasmSafeExec p.toPolicy m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+          SafeResult p.toPolicy mem.sp c.sig.result.toList (run m s n) := by
   obtain ⟨canonical,parsed,_⟩ := checkWasmObject_sound ok
   exact ⟨canonical,parsed,fun _ _ _ _ => wasm_export_safe ok⟩
 
@@ -515,6 +541,225 @@ theorem reject_changed_bytes {p m bytes other}
     (ok : checkWasmObject p m bytes = true) (diff : other ≠ bytes) :
     checkWasmObject p m other = false := by
   have eq := (checkWasmObject_sound ok).1
-  simp [checkWasmObject, show other ≠ encode m by rwa [← eq]]
+  simp [checkWasmObject, show other ≠ encode m p.shared by rwa [← eq]]
+
+
+private theorem export_start {p : WasmPolicy} {m name args mem c k s}
+    (layout : SafeWasmModule p.toPolicy m) (entry : WasmPolicyEntry p.toPolicy name args mem c)
+    (exported : p.exports.lookup name = some k) (started : start m mem name args = .ok s) :
+    ∃ f, p.funcs[k]? = some c ∧ m.funcs[k]? = some f ∧ SafeFunc p.toPolicy c f ∧
+      args.map Value.ty = f.sig.args ∧ s = entryState f args mem [] := by
+  have member : (name,k) ∈ p.exports := by
+    obtain ⟨l,r,e,_⟩ := List.lookup_eq_some_iff.mp exported
+    simp [e]
+  obtain ⟨a,f,idx,found,safe⟩ := layout.exports _ member
+  change p.funcs[k]? = some a at idx
+  change m.funcs[k]? = some f at found
+  obtain ⟨j,lookup,target⟩ := entry.exported
+  rw [exported] at lookup
+  cases lookup
+  rw [target] at idx
+  cases idx
+  have types := entry.types.trans (congrArg Signature.args safe.abi.symm)
+  have pin : s = entryState f args mem [] := by
+    simpa [start,layout.abi,exported,found,fetch,types,pure,Except.pure,bind,Except.bind,
+      entryState,eq_comm] using started
+  exact ⟨f,target,found,safe,types,pin⟩
+
+private theorem metered_start {p m bytes name args mem c k r s} {F : UInt64}
+    (ok : checkWasmObject p m bytes = true) (entry : WasmPolicyEntry p.toPolicy name args mem c)
+    (exported : p.exports.lookup name = some k) (tag : (p.mode k).fuel = some r)
+    (fuel : args[r]? = some ⟨.i64,F.toNat⟩) (started : start m mem name args = .ok s) :
+    s.f.fuel?.isSome ∧ s.f.counter ≠ s.f.fp ∧
+    ∃ t, steps m s 2 = .ok t ∧ Fuel.Position s.f c.frame ⟨.i64,F.toNat⟩ t ∧
+      t.todo.length ≤ s.f.code.length := by
+  have layout := (checkWasmObject_sound ok).2.2
+  obtain ⟨f,target,found,safe,types,pin⟩ := export_start layout entry exported started
+  subst s
+  have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
+  have pair : (p.funcs.zip m.funcs)[k]? = some (c,f) := by
+    have ⟨pc,hc⟩ := List.getElem?_eq_some_iff.mp target
+    have ⟨pf,hf⟩ := List.getElem?_eq_some_iff.mp found
+    exact List.getElem?_eq_some_iff.mpr ⟨by rw [List.length_zip]; omega,by simp [hc,hf]⟩
+  have check : checkMeter c f (p.mode k).fuel = true :=
+    all ((c,f),k) (List.mk_mem_zipIdx_iff_getElem?.mpr pair)
+  simp only [checkMeter,tag,Bool.and_eq_true,decide_eq_true_eq] at check
+  obtain ⟨meter,⟨⟨⟨⟨⟨⟨_,_⟩,code⟩,ne⟩,_⟩,_⟩,body⟩⟩ := check
+  let u := entryState f args mem []
+  let v : Value := ⟨.i64,F.toNat⟩
+  let t := { u with locals := u.locals.set f.counter v,todo := f.code.drop 2 }
+  have index : r < args.length := (List.getElem?_eq_some_iff.mp fuel).choose
+  have slot : f.counter < u.locals.length := by
+    have fp := safe.fp.2
+    have len := congrArg List.length types
+    rw [List.length_map] at len
+    simp only [u,entryState,List.length_append,List.length_map,Func.counter]; omega
+  have get : u.locals[r]? = some v := by
+    simpa [u,entryState,List.getElem?_append_left index,v] using fuel
+  have init : u.todo = .get r :: .set f.counter :: f.code.drop 2 := code
+  refine ⟨show f.fuel?.isSome = true by simp [meter],ne,t,?_,?_,?_⟩
+  · change steps m u 2 = .ok t
+    have live : u.done = false := rfl
+    simp [steps,step,resolveGuard,rawStep,live,init,execute,fetch,bind,Except.bind,pure,Except.pure,get,t]
+  · exact ⟨rfl,rfl,by change (u.locals.set f.counter v)[f.counter]? = some v; simp [slot],trivial,meterCode_sound body⟩
+  · change (f.code.drop 2).length ≤ f.code.length
+    simp
+
+/-- Termination is on the same decoded machine as the safety theorem.
+    Instructions after a clean halt stutter. Thus the final state is the
+    result both of the bounded interpreter and of the complete step trace. -/
+theorem wasm_bounded_export_terminates {p m bytes name args mem c k r} {F : UInt64}
+    (ok : checkWasmObject p m bytes = true) (entry : WasmPolicyEntry p.toPolicy name args mem c)
+    (exported : p.exports.lookup name = some k) (tag : (p.mode k).fuel = some r)
+    (fuel : args[r]? = some ⟨.i64,F.toNat⟩) :
+    ∃ s z, start m mem name args = .ok s ∧ MemWF p.toPolicy c.external s ∧
+      (∀ n, WasmSafeExec p.toPolicy m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+        SafeResult p.toPolicy mem.sp c.sig.result.toList (run m s n)) ∧
+      (let bound := (s.f.code.length + 10) * (F.toNat + 1)
+       run m s bound = .ok (some z) ∧ z.done ∧ z.calls = [] ∧ MemoryOK p.toPolicy mem.sp z.mem ∧
+       z.stack.map Value.ty = c.sig.result.toList ∧
+       ∀ g ∈ c.external.grants, g.writable = false → ∀ j < (g.region.span s).len,
+         z.mem.read ((g.region.span s).base+j) = s.mem.read ((g.region.span s).base+j)) := by
+  have layout := (checkWasmObject_sound ok).2.2
+  obtain ⟨s,started,wf,state⟩ := layout.start_safe entry
+  obtain ⟨meter,ne,t,init,point,le⟩ := metered_start ok entry exported tag fuel started
+  let n := (s.f.code.length + 10) * (F.toNat + 1)
+  have bound : (s.f.code.length+10)*F.toNat + t.todo.length + 8 ≤ n - 2 := by
+    unfold n; rw [Nat.mul_succ]; omega
+  obtain ⟨z,halt,done⟩ := Fuel.finish_by layout meter ne (n-2) (Fuel.after_steps layout state init)
+    point F.toNat_lt le bound
+  have eq : steps m s n = .ok z := by
+    rw [← Nat.add_sub_of_le (show 2 ≤ n by unfold n; rw [Nat.mul_succ]; omega), steps_add,init]
+    exact halt
+  have safe := state.execute_safe layout
+  have ⟨calls,clean,result⟩ := (Fuel.after_steps layout state eq).completed done
+  exact ⟨s,z,started,wf,fun i => ⟨safe i,(safe i).run_safe⟩,Fuel.run_done eq done,done,
+    calls,clean,result,fun _ hg ro _ hj => (safe n).readonly wf eq hg ro hj⟩
+
+
+/-! ## Shared linear memory -/
+
+/-- Shared addresses are fixed at the export boundary. In particular a
+    callee changing its local numbers cannot change the worker's authority. -/
+def sharedAt (a : Protection) (c : Contract) (initial : WasmMachine) (j : Nat) : Bool :=
+  c.external.grants.any fun g =>
+    (a.grant g).volatile && (g.region.span initial).permits j 1
+
+def refresh (a : Protection) (c : Contract) (initial s : WasmMachine) (data : Nat → UInt8) :
+    WasmMachine :=
+  { s with mem.read := fun j => if sharedAt a c initial j then data j else s.mem.read j }
+
+/-- Ordinary read-only handles may alias. A host granting external write
+    access must additionally separate those bytes from protected readers
+    and data segments. Other writable regions are already disjoint by MemWF. -/
+structure SharedLayout (p : Policy) (a : Protection) (c : Contract) (initial : WasmMachine) : Prop where
+  data : ∀ d ∈ p.segments, ∀ j < d.bytes.length, sharedAt a c initial (d.addr+j) = false
+  privateReads : ∀ g ∈ c.external.grants, g.writable = false → (a.grant g).volatile = false →
+    ∀ j < (g.region.span initial).len, sharedAt a c initial ((g.region.span initial).base+j) = false
+
+def PrivateBytes (a : Protection) (c : Contract) (initial s : WasmMachine) : Prop :=
+  ∀ g ∈ c.external.grants, g.writable = false → (a.grant g).volatile = false →
+    ∀ j < (g.region.span initial).len,
+      s.mem.read ((g.region.span initial).base+j) = initial.mem.read ((g.region.span initial).base+j)
+
+/-- Quantify afresh before each instruction, including calls and returns.
+    A failed guard performs no access. On normal completion the shadow stack
+    has its original height and the result has the declared signature. -/
+def WasmConcurrentSafe (p : Policy) (m : WasmModule) (a : Protection) (c : Contract)
+    (initial : WasmMachine) : Nat → WasmMachine → Prop
+  | 0, s => PrivateBytes a c initial s ∧
+      SafeState p (c.grants.filterMap (authority initial)) initial.mem.sp c.sig.result.toList s
+  | n+1, s => PrivateBytes a c initial s ∧
+    if s.done then s.calls = [] ∧ MemoryOK p initial.mem.sp s.mem ∧
+      s.stack.map Value.ty = c.sig.result.toList
+    else ∀ data : Nat → UInt8,
+      let t := refresh a c initial s data
+      PrivateBytes a c initial t ∧ (∀ j ≥ p.floor, t.mem.read j = s.mem.read j) ∧
+      (step m t = .error .explicit ∨ ∃ z, step m t = .ok z ∧
+        StepEffects p m (c.grants.filterMap (authority initial)) initial.mem.sp t z ∧
+        WasmConcurrentSafe p m a c initial n z)
+
+section
+variable {p : Policy} {m : WasmModule} {a : Protection} {c : Contract}
+    {initial s : WasmMachine} {data : Nat → UInt8}
+
+theorem refresh_volatile {g j} (hg : g ∈ c.external.grants)
+    (shared : (a.grant g).volatile = true) (hj : j < (g.region.span initial).len) :
+    let addr := (g.region.span initial).base+j
+    (refresh a c initial s data).mem.read addr = data addr := by
+  have yes : sharedAt a c initial ((g.region.span initial).base+j) := by
+    refine List.any_eq_true.mpr ⟨g,hg,?_⟩
+    simp [shared,Span.permits]
+    omega
+  simp [refresh,yes]
+
+theorem refresh_stack {j} (wf : MemWF p c.external initial) (above : p.floor ≤ j) :
+    (refresh a c initial s data).mem.read j = s.mem.read j := by
+  have no : sharedAt a c initial j = false := by
+    apply Bool.eq_false_iff.mpr
+    intro yes
+    obtain ⟨g,mem,ok⟩ := List.any_eq_true.mp yes
+    have := wf.external_bounds mem
+    simp only [Span.permits,Bool.and_eq_true,decide_eq_true_eq] at ok
+    omega
+  simp [refresh,no]
+
+private theorem refresh_state {limits root result}
+    (sep : SharedLayout p a c initial) (safe : SafeState p limits root result s) :
+    SafeState p limits root result (refresh a c initial s data) := by
+  have change {sp} (ok : MemoryOK p sp s.mem) :
+      MemoryOK p sp (refresh a c initial s data).mem := by
+    refine ⟨ok.size,ok.pointer,fun d hd j hj => ?_⟩
+    simp [refresh,sep.data d hd j hj,ok.data d hd j hj]
+  cases safe with
+  | running atCode calls =>
+    exact .running ⟨atCode.toActive.change _ (change atCode.memory),atCode.code,atCode.sub⟩ calls
+  | returning live head ty ok calls => exact .returning live head ty (change ok) calls
+  | finished done calls ok ty => exact .finished done calls (change ok) ty
+
+private theorem concurrent (layout : SafeWasmModule p m)
+    (wf : MemWF p c.external initial) (sep : SharedLayout p a c initial)
+    (safe : SafeState p (c.grants.filterMap (authority initial)) initial.mem.sp c.sig.result.toList s)
+    (keep : PrivateBytes a c initial s) (n : Nat) : WasmConcurrentSafe p m a c initial n s := by
+  induction n generalizing s with
+  | zero => exact ⟨keep,safe⟩
+  | succ n ih =>
+    rw [WasmConcurrentSafe]
+    refine ⟨keep,?_⟩
+    split
+    · exact safe.completed (by assumption)
+    · rename_i live
+      intro data
+      let t := refresh a c initial s data
+      have state : SafeState p _ _ _ t := refresh_state sep safe
+      have same : PrivateBytes a c initial t := by
+        intro g hg ro fixed j hj
+        simp [t,refresh,sep.privateReads g hg ro fixed j hj,keep g hg ro fixed j hj]
+      refine ⟨same,fun _ hj => refresh_stack wf hj,?_⟩
+      have running : t.done = false := Bool.eq_false_iff.mpr live
+      rcases state.step_safe layout running with trap | ⟨z,next,eff,post⟩
+      · exact .inl trap
+      refine .inr ⟨z,next,eff,ih post ?_⟩
+      intro g hg ro fixed j hj
+      refine Eq.trans ?_ (same g hg ro fixed j hj)
+      apply Classical.byContradiction
+      intro diff
+      have eq : steps m t 1 = .ok z := by simp [steps,next,bind,Except.bind]
+      exact write_disjoint wf hg ro hj ((state.execute_safe layout 1).changed_byte eq diff)
+
+end
+
+theorem wasm_export_safe_concurrent {p m bytes name args mem c k}
+    (ok : checkWasmObject p m bytes = true) (entry : WasmPolicyEntry p.toPolicy name args mem c)
+    (exported : p.exports.lookup name = some k)
+    (sep : ∀ f : Func, f.sig = c.sig →
+      SharedLayout p.toPolicy (p.mode k) c (entryState f args mem [])) :
+    ∃ s, start m mem name args = .ok s ∧ MemWF p.toPolicy c.external s ∧
+      ∀ n, WasmConcurrentSafe p.toPolicy m (p.mode k) c s n s := by
+  have layout := (checkWasmObject_sound ok).2.2
+  obtain ⟨s,started,wf,state⟩ := layout.start_safe entry
+  obtain ⟨f,_,_,safe,_,pin⟩ := export_start layout entry exported started
+  subst s
+  exact ⟨_,started,wf,concurrent layout wf (sep f safe.abi) state (fun _ _ _ _ _ _ => rfl)⟩
 
 end MallowCert.Wasm

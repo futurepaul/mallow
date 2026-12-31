@@ -2,6 +2,61 @@ import MallowCert.WasmMach
 
 namespace MallowCert.Wasm
 
+/-- The original MWP contract remains the authority for ordinary safety.
+    V2 decorates it per function, using flattened parameter indices. -/
+structure WasmGrant extends Grant where
+  volatile : Bool := false
+  deriving Repr, DecidableEq, BEq
+
+structure Protection where
+  fuel : Option Nat := none
+  shared : List Nat := []
+  deriving Repr, DecidableEq, BEq
+
+structure WasmPolicy extends Policy where
+  protection : List Protection := []
+  deriving Repr, DecidableEq, BEq
+
+def WasmPolicy.mode (p : WasmPolicy) (k : Nat) := p.protection[k]?.getD {}
+
+def WasmPolicy.shared (p : WasmPolicy) : Bool :=
+  p.protection.any fun a => !a.shared.isEmpty
+
+def Region.param : Region → Option Nat
+  | .slice b .. | .ptr b .. => some b
+  | _ => none
+
+def Protection.grant (a : Protection) (g : Grant) : WasmGrant :=
+  { toGrant := g, volatile := g.region.param.any (a.shared.contains ·) }
+
+/-- A reserved i64 immediately below fp distinguishes the metered prologue
+    from legacy dispatchers, whose last local before fp is an i32 PC. -/
+def Func.counter (f : Func) := f.fp - 1
+
+def Func.fuel? (f : Func) : Option Nat := do
+  let .get k :: .set r :: _ := f.code | none
+  guard (r == f.counter && f.sig.args.length ≤ r && r < f.fp &&
+    (f.sig.args ++ f.locals)[r]? == some .i64)
+  return k
+
+def Func.frameBytes (f : Func) : Nat :=
+  (f.code.findSome? fun i => match i with
+    | .enter n _ => some n
+    | _ => none).getD 0
+
+def zeroCode (sig : Signature) : List WasmInsn :=
+  match sig.result with
+  | none => []
+  | some .i64 => [.iconst .w64 0]
+  | _ => [.iconst .w32 0]
+
+def zeroReturn (sig : Signature) (frame : Nat) : List WasmInsn :=
+  zeroCode sig ++ (if frame = 0 then [] else [.leave frame]) ++ [.ret]
+
+def fuelHeader (r : Nat) (sig : Signature) (frame : Nat) : List WasmInsn :=
+  [.get r,.unary (.eqz .w64),.ifThen] ++ zeroReturn sig frame ++
+    [.end,.get r,.iconst .w64 1,.bin .w64 .sub,.set r]
+
 structure Value where
   ty : WasmValType
   bits : Nat
@@ -353,9 +408,33 @@ def execute (m : WasmModule) (s : WasmMachine) (i : WasmInsn) : Exec WasmMachine
     return zeroFrame s size
   | .leave size => return { s with mem.sp := s.localBits s.f.fp + size }
 
-def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
+def rawStep (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
   if s.done then return s
   execute m { s with todo := s.todo.tail } (← fetch s.todo.head?)
+
+/-- The canonical guard expansion in a metered function exits instead of
+    executing unreachable. Before allocation frameSize is zero. After the
+    prologue fp = sp and frameSize is the exact immediate of the release.
+    The instruction which failed its guard performs no memory access. -/
+def guardSP (s : WasmMachine) : Nat :=
+  if s.frameSize = 0 then s.mem.sp else s.localBits s.f.fp + s.frameSize
+
+def guardReturn (s : WasmMachine) : Exec WasmMachine :=
+  finish { s with mem.sp := guardSP s,
+                  stack := s.f.sig.result.toList.map (fun ty => ⟨ty,0⟩) }
+
+/-- A literal unreachable is always a trap, even in a malformed module.
+    Only the checked macro expansions have a return-on-failure form. -/
+def returningGuard (s : WasmMachine) :=
+  s.f.fuel?.isSome && decide (s.todo.head? ≠ some .unreachable)
+
+def resolveGuard (s : WasmMachine) (e : Exec WasmMachine) : Exec WasmMachine :=
+  match e with
+  | .error .explicit => if returningGuard s then guardReturn s else .error .explicit
+  | other => other
+
+def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine :=
+  resolveGuard s (rawStep m s)
 
 def initialMemory (m : WasmModule) : Memory :=
   let size := m.pages*65536
@@ -550,7 +629,7 @@ def steps (m : WasmModule) (s : WasmMachine) : Nat → Exec WasmMachine
   | 0 => .ok s
   | n+1 => do steps m (← step m s) n
 
-private theorem steps_add (m : WasmModule) (s : WasmMachine) (a b : Nat) :
+theorem steps_add (m : WasmModule) (s : WasmMachine) (a b : Nat) :
     steps m s (a+b) = (steps m s a >>= fun t => steps m t b) := by
   induction a generalizing s with
   | zero => simp [steps, bind, Except.bind]
@@ -568,7 +647,7 @@ private theorem swapLanes_steps {m : WasmModule} {s : WasmMachine} {w k mask shi
     (live : s.done = false) (code : s.todo = swapLanes w k mask shift ++ rest)
     (src : s.locals[k]? = some v) :
     steps m s 11 = .ok { s with todo := rest, stack := ⟨w.ty, lanes w v.bits mask shift⟩ :: s.stack } := by
-  simp [steps, step, execute, fetch, code, swapLanes, live, src, bind, Except.bind, pure, Except.pure, lanes, alu, word]
+  simp [steps, step, resolveGuard, rawStep, execute, fetch, code, swapLanes, live, src, bind, Except.bind, pure, Except.pure, lanes, alu, word]
 
 
 private theorem small {b i x : Nat} (h : x < 2^b) (hi : b ≤ i) : x.testBit i = false :=
@@ -712,7 +791,7 @@ private theorem rotl_steps {m : WasmModule} {s : WasmMachine} (w : Word) (n : Na
     (v : Value) (live : s.done = false) :
     steps m { s with todo := [.iconst w n, .bin w .rotl] ++ rest, stack := v :: s.stack } 2 =
       .ok { s with todo := rest, stack := alu w .rotl v.bits (word w n).bits :: s.stack } := by
-  simp [steps, step, execute, fetch, live, bind, Except.bind, pure, Except.pure]
+  simp [steps, step, resolveGuard, rawStep, execute, fetch, live, bind, Except.bind, pure, Except.pure]
 
 private theorem alu_eta (w : Word) (op : Bin) (x y : Nat) :
     alu w op x y = ⟨w.ty, (alu w op x y).bits⟩ := rfl
@@ -745,7 +824,7 @@ theorem swap64_steps {m : WasmModule} {s : WasmMachine} {k tmp rest v}
   let t : WasmMachine := { s with todo := swapLanes .w64 tmp 0xffff0000ffff 16 ++ tail,
                                   locals := s.locals.set tmp x }
   have one : steps m { s with todo := [.set tmp] ++ t.todo, stack := x :: s.stack } 1 = .ok t := by
-    simp [steps, step, execute, fetch, live, bind, Except.bind, pure, Except.pure, t]
+    simp [steps, step, resolveGuard, rawStep, execute, fetch, live, bind, Except.bind, pure, Except.pure, t]
   refine (congrArg (· >>= _) one).trans ?_
   simp only [bind, Except.bind]
   rw [steps_add]

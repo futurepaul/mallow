@@ -1,16 +1,19 @@
 import MallowCert.ExportBlood
+import MallowCert.ExportLangBlood
 
 def main (args : List String) : IO UInt32 := do
-  let path := "../compiler/src/isa/x86_mach_gen.blood"
-  let generated := MallowCert.exportBlood
-  match args with
-  | [] | ["--write"] =>
-    IO.FS.writeFile path generated
-    return 0
-  | ["--check"] =>
-    if (← System.FilePath.pathExists path) && (← IO.FS.readFile path) == generated then return 0
-    IO.eprintln s!"Stale {path}. Run lake exe mw-gen-blood from lean/."
-    return 1
-  | _ =>
+  unless args == [] || args == ["--write"] || args == ["--check"] do
     IO.eprintln "usage: mw-gen-blood [--write|--check]"
     return 2
+  let mut status := 0
+  for (path, generated) in [
+      ("../compiler/src/isa/x86_mach_gen.blood", MallowCert.exportBlood),
+      ("../compiler/src/ir/lang_gen.blood", MallowCert.exportLangBlood)] do
+    if ← System.FilePath.pathExists path then
+      if (← IO.FS.readBinFile path) == generated.toUTF8 then
+        continue
+    if args == ["--check"] then
+      IO.eprintln s!"Stale {path}. Run lake exe mw-gen-blood --write from lean/."
+      status := 1
+    else IO.FS.writeFile path generated
+  return status

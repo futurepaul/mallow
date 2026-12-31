@@ -1,0 +1,37 @@
+target ptx;
+
+import "../kernels/paint_math.mlw";
+
+// Shared by every shader. The SPIR-V, Metal and WGSL lowerings take void inline
+// procs only, so these repeat paint_mix and paint_over with a store at the end.
+//
+// A shader draws one row of the clip rectangle per workgroup. The host
+// dispatches clip_y1 - clip_y0 groups, and every lane walks the columns that
+// are its own modulo 256.
+
+// dst[i] = s over dst[i], the arithmetic of paint_over.
+inline proc paint_put(dst: mut buffer<u32>, i: u32, s: u32) {
+  if i < dst.len {
+    lease d: u32 = dst[i];
+    lease k: u32 = 255 - (s >> 24);
+    lease rb0: u32 = (d & 0x00FF00FF) * k + 0x00800080;
+    lease ga0: u32 = ((d >> 8) & 0x00FF00FF) * k + 0x00800080;
+    lease rb1: u32 = (((rb0 + ((rb0 >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF) + (s & 0x00FF00FF);
+    lease ga1: u32 = (((ga0 + ((ga0 >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF) + ((s >> 8) & 0x00FF00FF);
+    lease rb2: u32 = (rb1 | (((rb1 >> 8) & 0x00010001) * 255)) & 0x00FF00FF;
+    lease ga2: u32 = (ga1 | (((ga1 >> 8) & 0x00010001) * 255)) & 0x00FF00FF;
+    dst[i] = rb2 | (ga2 << 8);
+  }
+}
+
+// dst[i] = (ink * cov / 255) over dst[i].
+inline proc paint_put_cov(dst: mut buffer<u32>, i: u32, ink: u32, cov: u32) {
+  lease rb: u32 = (ink & 0x00FF00FF) * cov + 0x00800080;
+  lease ga: u32 = ((ink >> 8) & 0x00FF00FF) * cov + 0x00800080;
+  lease s: u32 = 0;
+  lease one: u32 = 1;
+  for once in 0..one {
+    s = (((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF) | ((ga + ((ga >> 8) & 0x00FF00FF)) & 0xFF00FF00);
+  }
+  paint_put(dst, i, s);
+}

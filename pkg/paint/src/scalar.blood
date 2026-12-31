@@ -1,0 +1,220 @@
+namespace mallow_paint.Paint
+
+// The reference. It visits every pixel of the clip, asks whether the shape
+// covers it, and blends one channel at a time. Nothing here is packed,
+// strength-reduced or shared with the kernels it is compared against.
+
+priv fn channel(v: u32, c: u32) -> u32 {
+    (v >> (8 * c)) & 255
+}
+
+/// `s` over `d`: `min(255, s + round(d * (255 - sa) / 255))` in each channel.
+pub fn over(d: u32, s: u32) -> u32 {
+    let inv_a = 255 - channel(s, 3)
+    let out: u32 = 0
+    for c in 0u32..4 {
+        let t = channel(d, c) * inv_a + 128
+        let v = std.num.min(channel(s, c) + ((t + (t >> 8)) >> 8), 255)
+        out |= v << (8 * c)
+    }
+    out
+}
+
+/// `ink` scaled by an 8-bit coverage.
+pub fn tint(ink: u32, coverage: u32) -> u32 {
+    let out: u32 = 0
+    for c in 0u32..4 {
+        out |= mallow_paint.div255(channel(ink, c) * coverage) << (8 * c)
+    }
+    out
+}
+
+/// The gradient colour at `t / 65536` between `a` and `b`, rounded to nearest.
+pub fn lerp(a: u32, b: u32, t: u32) -> u32 {
+    let out: u32 = 0
+    for c in 0u32..4 {
+        out |= ((channel(a, c) * (65536 - t) + channel(b, c) * t + 32768) >> 16) << (8 * c)
+    }
+    out
+}
+
+// Distance past the start of the nearer corner arc, in half pixels. 0 between the arcs.
+priv fn corner(at: i64, size: i64, r: i64) -> i64 {
+    if at < r {
+        2 * r - 2 * at - 1
+    } else if at >= size - r {
+        2 * at + 1 - 2 * (size - r)
+    } else {
+        0
+    }
+}
+
+priv fn signed(v: u32) -> i64 {
+    if v >= 0x80000000 { v.to_i64() - 0x100000000 } else { v.to_i64() }
+}
+
+priv fn ready(cmd: mallow_paint.PaintCmd, dst_len: u64) -> bool {
+    let sizes = [
+        cmd.width, cmd.height, cmd.clip_x0, cmd.clip_y0, cmd.clip_x1, cmd.clip_y1,
+        cmd.w, cmd.h, cmd.radius, cmd.src_pitch,
+    ]
+    for size in sizes {
+        if size > mallow_paint.MAX_DIM { return false }
+    }
+    cmd.src_off < 1 << 30 && cmd.clip_x1 <= cmd.width && cmd.clip_y1 <= cmd.height
+        && cmd.width.to_u64() * cmd.height.to_u64() <= dst_len
+}
+
+priv fn source_ready(cmd: mallow_paint.PaintCmd, src_len: u64) -> bool {
+    if cmd.h == 0 || cmd.w > cmd.src_pitch { return false }
+    cmd.src_off.to_u64() + (cmd.h.to_u64() - 1) * cmd.src_pitch.to_u64() + cmd.w.to_u64() <= src_len
+}
+
+// Blend `shade(lx, ly)` over every pixel the clip and the shape's box share.
+// lx and ly count from the shape's top left corner. `.None` leaves a pixel alone.
+priv fn paint(mut dst: [u32], cmd: mallow_paint.PaintCmd, shade: (i64, i64) -> Option<u32>) {
+    for y in cmd.clip_y0..cmd.clip_y1 {
+        for x in cmd.clip_x0..cmd.clip_x1 {
+            let lx = x.to_i64() - signed(cmd.x)
+            let ly = y.to_i64() - signed(cmd.y)
+            if lx < 0 || ly < 0 || lx >= cmd.w.to_i64() || ly >= cmd.h.to_i64() { continue }
+            if shade(lx, ly) is .Some(s) {
+                let i = y.to_u64() * cmd.width.to_u64() + x.to_u64()
+                dst[i] = over(dst[i], s)
+            }
+        }
+    }
+}
+
+priv fn source_at(cmd: mallow_paint.PaintCmd, lx: i64, ly: i64) -> u64 {
+    cmd.src_off.to_u64() + ly.to_u64() * cmd.src_pitch.to_u64() + lx.to_u64()
+}
+
+/// Pure Blood reference. It runs on any target and uses no FFI.
+pub layer Scalar: mallow_paint.Paint {
+    fn fill_rect(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        if ready(cmd, dst.len()) {
+            paint(mut dst, cmd, { (_lx: i64, _ly: i64) -> Option<u32> => .Some(cmd.color) })
+        }
+    }
+
+    fn blend_over(mut dst: [u32], src: [u32], cmd: mallow_paint.PaintCmd) {
+        if ready(cmd, dst.len()) && source_ready(cmd, src.len()) {
+            paint(mut dst, cmd, { (lx: i64, ly: i64) -> Option<u32> => .Some(src[source_at(cmd, lx, ly)]) })
+        }
+    }
+
+    fn linear_grad(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        if ready(cmd, dst.len()) {
+            paint(mut dst, cmd, { (lx: i64, _ly: i64) -> Option<u32> =>
+                let t = (lx * 65536 / cmd.w.to_i64()).to_u32()
+                .Some(lerp(cmd.color, cmd.color2, t))
+            })
+        }
+    }
+
+    fn rounded_rect(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        if ready(cmd, dst.len()) {
+            let w = cmd.w.to_i64()
+            let h = cmd.h.to_i64()
+            let r = std.num.min(cmd.radius.to_i64(), std.num.min(w / 2, h / 2))
+            paint(mut dst, cmd, { (lx: i64, ly: i64) -> Option<u32> =>
+                let dx = corner(lx, w, r)
+                let dy = corner(ly, h, r)
+                if dx * dx + dy * dy <= 4 * r * r { .Some(cmd.color) } else { .None }
+            })
+        }
+    }
+
+    fn glyph_blit(mut dst: [u32], mask: [u8], cmd: mallow_paint.PaintCmd) {
+        if ready(cmd, dst.len()) && source_ready(cmd, mask.len()) {
+            paint(mut dst, cmd, { (lx: i64, ly: i64) -> Option<u32> =>
+                .Some(tint(cmd.color, mask[source_at(cmd, lx, ly)].to_u32()))
+            })
+        }
+    }
+
+    fn active_tier() -> u32 {
+        mallow_paint.TIER_SCALAR
+    }
+}
+
+// mw_dispatch_tier in vendor/paint_pack.h.
+priv const CAP_NONE: u32 = 0
+priv const CAP_AVX2: u32 = 3
+priv const CAP_BASE: u32 = 4
+priv const CAP_NEON: u32 = 5
+
+priv fn public_tier(tier: u32) -> u32 {
+    if tier == CAP_AVX2 {
+        mallow_paint.TIER_AVX2
+    } else if tier == CAP_BASE {
+        mallow_paint.TIER_BASE
+    } else if tier == CAP_NEON {
+        mallow_paint.TIER_ARM64
+    } else {
+        mallow_paint.TIER_SCALAR
+    }
+}
+
+/// Lean-checked machine code: AVX2 or baseline x86-64, or ARM64. It checks CPUID
+/// and XGETBV first and honours `MALLOW_CPU_TIER`.
+pub layer Native: mallow_paint.Paint needs { mallow_paint.PaintRaw } {
+    fn fill_rect(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_cpu_fill_rect_rgba8(mut dst, cmd)
+    }
+
+    fn blend_over(mut dst: [u32], src: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_cpu_blend_over_rgba8(mut dst, src, cmd)
+    }
+
+    fn linear_grad(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_cpu_linear_grad_rgba8(mut dst, cmd)
+    }
+
+    fn rounded_rect(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_cpu_rounded_rect_rgba8(mut dst, cmd)
+    }
+
+    fn glyph_blit(mut dst: [u32], mask: [u8], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_cpu_glyph_blit_rgba8(mut dst, mask, cmd)
+    }
+
+    fn active_tier() -> u32 {
+        let cap = mallow_paint.PaintRaw.mw_paint_pack_tier_cap()
+        public_tier(mallow_paint.PaintRaw.mw_paint_pack_select_blend_over_rgba8(cap))
+    }
+}
+
+/// The portable kernels: baseline x86-64, or ARM64.
+pub layer BaseNative: mallow_paint.Paint needs { mallow_paint.PaintRaw } {
+    fn fill_rect(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_capped_fill_rect_rgba8(mut dst, cmd, CAP_BASE)
+    }
+
+    fn blend_over(mut dst: [u32], src: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_capped_blend_over_rgba8(mut dst, src, cmd, CAP_BASE)
+    }
+
+    fn linear_grad(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_capped_linear_grad_rgba8(mut dst, cmd, CAP_BASE)
+    }
+
+    fn rounded_rect(mut dst: [u32], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_capped_rounded_rect_rgba8(mut dst, cmd, CAP_BASE)
+    }
+
+    fn glyph_blit(mut dst: [u32], mask: [u8], cmd: mallow_paint.PaintCmd) {
+        mallow_paint.PaintRaw.mw_paint_pack_capped_glyph_blit_rgba8(mut dst, mask, cmd, CAP_BASE)
+    }
+
+    fn active_tier() -> u32 {
+        public_tier(mallow_paint.PaintRaw.mw_paint_pack_select_blend_over_rgba8(CAP_BASE))
+    }
+}
+
+/// The best tier for this CPU.
+pub bundle Auto = { mallow_paint.PaintRaw, mallow_paint.Paint.Native }
+
+/// The portable tier, whatever the CPU offers.
+pub bundle Base = { mallow_paint.PaintRaw, mallow_paint.Paint.BaseNative }

@@ -1,0 +1,60 @@
+target ptx;
+
+import "paint_gpu.mlw";
+
+// Lean's checker expands each shader value into a tree of at most 1024 terms.
+// A loop carries its result as a fresh value, so `for once in 0..one` keeps the
+// tree small. Every driver unrolls it.
+gpu proc paint_linear_grad_rgba8_gpu(
+  dst: mut buffer<u32>,
+  cmd: buffer<PaintCmd>,
+) workgroup(256) {
+  if 0 < cmd.len {
+    lease width: u32 = cmd[0].width;
+    lease x0: u32 = cmd[0].clip_x0;
+    lease x1: u32 = cmd[0].clip_x1;
+    lease y: u32 = cmd[0].clip_y0 + group_id.x;
+    lease sizes: u32 = cmd[0].w | cmd[0].h | cmd[0].radius | cmd[0].src_pitch | (cmd[0].src_off >> 15);
+    if (width | cmd[0].height | x0 | cmd[0].clip_y0 | x1 | cmd[0].clip_y1 | sizes) <= PAINT_MAX_DIM {
+      // Below 2^15, a difference has its top bit set exactly when it is negative.
+      if ((width - x1) | (cmd[0].height - cmd[0].clip_y1) | (x1 - x0)) >> 31 == 0 {
+        if width * cmd[0].height <= dst.len {
+          if y < cmd[0].clip_y1 {
+            if y - cmd[0].y < cmd[0].h {
+              lease a: u32 = cmd[0].color;
+              lease b: u32 = cmd[0].color2;
+              lease w: u32 = cmd[0].w;
+              for k in 0..((x1 - x0 + 255) >> 8) {
+                lease x: u32 = x0 + k * 256 + local_id.x;
+                if x < x1 {
+                  if x - cmd[0].x < cmd[0].w {
+                    // t = ((x - cmd.x) << 16) / w by 16 steps of long division. q holds the
+                    // remainder in its high half and the quotient in its low half.
+                    lease q: u32 = (x - cmd[0].x) << 16;
+                    lease steps: u32 = 16;
+                    for bit in 0..steps {
+                      lease two: u32 = q * 2;
+                      lease take: u32 = 1 - (((two >> 16) - w) >> 31);
+                      q = two - take * (w << 16) + take;
+                    }
+                    lease t: u32 = q & 65535;
+                    lease u: u32 = 65536 - t;
+                    lease s: u32 = 0;
+                    lease one: u32 = 1;
+                    for once in 0..one {
+                      s = ((a & 255) * u + (b & 255) * t + 32768) >> 16;
+                      s = s | ((((a >> 8) & 255) * u + ((b >> 8) & 255) * t + 32768) >> 16 << 8);
+                      s = s | ((((a >> 16) & 255) * u + ((b >> 16) & 255) * t + 32768) >> 16 << 16);
+                      s = s | (((a >> 24) * u + (b >> 24) * t + 32768) >> 16 << 24);
+                    }
+                    paint_put(dst, y * width + x, s);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

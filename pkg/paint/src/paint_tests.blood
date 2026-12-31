@@ -1,0 +1,257 @@
+namespace mallow_paint
+
+// Paint.Auto (AVX2 on this kind of CPU), Paint.Base and Paint.Scalar must leave
+// the same bits. Scalar itself is pinned by the hand-computed pixels below.
+
+priv fn agree(s: Scene) -> bool needs { PaintRaw } {
+    let want = provide { Paint.Scalar } { s.render() }
+    let base = provide { Paint.BaseNative } { s.render() }
+    let auto = provide { Paint.Native } { s.render() }
+    want == base && want == auto
+}
+
+// Draw one command on `pixels` with every tier. Fails unless they agree.
+priv fn draw_one(width: u32, pixels: Vec<u32>, cmd: PaintCmd, images: Vec<u32>, masks: Vec<u8>) -> Vec<u32>
+    needs { PaintRaw } {
+    let height = if width == 0 { 0u32 } else { pixels.len().to_u32() / width }
+    let s = Scene { width, height, pixels: pixels.clone(), images: images.clone(), masks: masks.clone(), cmds: [cmd] }
+    assert agree(s)
+    provide { Paint.Scalar } { s.render() }
+}
+
+priv fn shape(width: u32, pixels: Vec<u32>, cmd: PaintCmd) -> Vec<u32> needs { PaintRaw } {
+    draw_one(width, pixels, cmd, [], [])
+}
+
+test "the UI scene is the same on every tier" {
+    provide { PaintRaw } {
+        let s = ui_scene()
+        assert agree(s)
+        let pixels = provide { Paint.Scalar } { s.render() }
+        assert pixels.len() == 65536
+        // An app window over an opaque backdrop: opaque everywhere, card in place.
+        for p in pixels { assert p >> 24 == 255 }
+        assert pixels[180 * 256 + 60] == rgba(246, 247, 250, 255)
+    }
+}
+
+test "random display lists are the same on every tier" (seed: u64) {
+    provide { PaintRaw } {
+        let base = seed.to_u32()
+        assert agree(fuzz_scene(7 + base, 61, 47, 300))
+        assert agree(fuzz_scene(77 + base, 523, 9, 100))
+        assert agree(fuzz_scene(777 + base, 7, 90, 100))
+        assert agree(fuzz_scene(7777 + base, 1, 1, 100))
+    }
+}
+
+test "src-over matches the formula for every byte pair" {
+    provide { PaintRaw } {
+        // 256 destination values under 256 alphas, with the source at the clamp's edge.
+        let v = View.new(256, 1)
+        let dst: Vec<u32> = []
+        for d in 0u32..256 { dst.push(d * 0x01010101) }
+        for a in 0u32..256 {
+            let got = shape(256, dst, v.fill_rect(Rect { x: 0, y: 0, w: 256, h: 1 }, a << 24 | a << 8 | 255))
+            for d in 0u32..256 {
+                let t = d * (255 - a) + 128
+                let kept = (t + (t >> 8)) >> 8
+                let want = std.num.min(255 + kept, 255) | std.num.min(a + kept, 255) << 8 | kept << 16
+                    | std.num.min(a + kept, 255) << 24
+                assert got[d.to_u64()] == want
+            }
+        }
+    }
+}
+
+test "div255 rounds to nearest for every product of two bytes" {
+    for p in 0u32..65026 { assert div255(p) == (2 * p + 255) / 510 }
+    assert rgba(255, 128, 0, 128) == 0x80004080
+}
+
+test "opaque fills replace and transparent fills keep the destination" {
+    provide { PaintRaw } {
+        let v = View.new(4, 2)
+        let dst: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let r = Rect { x: 1, y: 0, w: 2, h: 2 }
+        let red = rgba(255, 0, 0, 255)
+        assert shape(4, dst, v.fill_rect(r, red)) == [1, red, red, 4, 5, red, red, 8]
+        assert shape(4, dst, v.fill_rect(r, 0)) == dst
+        // Off every side at once, and entirely off one side.
+        let all: Vec<u32> = Vec.filled(8, red)
+        assert shape(4, dst, v.fill_rect(Rect { x: -9, y: -9, w: 99, h: 99 }, red)) == all
+        assert shape(4, dst, v.fill_rect(Rect { x: -9, y: 0, w: 9, h: 2 }, red)) == dst
+        assert shape(4, dst, v.fill_rect(Rect { x: 4, y: 0, w: 9, h: 2 }, red)) == dst
+    }
+}
+
+test "empty shapes, clips and framebuffers draw nothing" {
+    provide { PaintRaw } {
+        let v = View.new(4, 2)
+        let dst: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let r = Rect { x: 0, y: 0, w: 4, h: 2 }
+        let ink = rgba(9, 9, 9, 255)
+        let src = Source { off: 0, pitch: 4 }
+        let full: Vec<u8> = Vec.filled(8, 255)
+        let clips = [
+            Rect { x: 2, y: 0, w: 0, h: 2 }, Rect { x: 0, y: 1, w: 4, h: 0 },
+            Rect { x: 4, y: 2, w: 5, h: 5 }, Rect { x: -5, y: -5, w: 5, h: 5 },
+        ]
+        for clip in clips {
+            let c = v.clip_to(clip)
+            assert shape(4, dst, c.fill_rect(r, ink)) == dst
+            assert shape(4, dst, c.linear_grad(r, ink, ink)) == dst
+            assert shape(4, dst, c.rounded_rect(r, 1, ink)) == dst
+            assert draw_one(4, dst, c.blend_over(r, src), dst, []) == dst
+            assert draw_one(4, dst, c.glyph_blit(r, src, ink), [], full) == dst
+        }
+        for empty in [Rect { x: 0, y: 0, w: 0, h: 2 }, Rect { x: 0, y: 0, w: 4, h: 0 }] {
+            assert shape(4, dst, v.fill_rect(empty, ink)) == dst
+            assert shape(4, dst, v.linear_grad(empty, ink, ink)) == dst
+            assert shape(4, dst, v.rounded_rect(empty, 1, ink)) == dst
+            assert draw_one(4, dst, v.blend_over(empty, src), dst, []) == dst
+            assert draw_one(4, dst, v.glyph_blit(empty, src, ink), [], full) == dst
+        }
+        assert shape(0, [], View.new(0, 0).fill_rect(r, ink)) == []
+    }
+}
+
+test "a command that breaks the contract draws nothing" {
+    provide { PaintRaw } {
+        let v = View.new(4, 2)
+        let dst: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let good = v.fill_rect(Rect { x: 0, y: 0, w: 4, h: 2 }, rgba(9, 9, 9, 255))
+        assert shape(4, dst, good) != dst
+        for bad in [
+            PaintCmd { height: 3, clip_y1: 3, ..good }
+            PaintCmd { clip_x1: 5, ..good }
+            PaintCmd { clip_y1: 3, ..good }
+            PaintCmd { clip_x0: 0xFFFFFFFF, ..good }
+            PaintCmd { width: MAX_DIM + 1, ..good }
+            PaintCmd { w: MAX_DIM + 1, ..good }
+            PaintCmd { radius: MAX_DIM + 1, ..good }
+            PaintCmd { src_off: 1 << 30, ..good }
+        ] {
+            assert shape(4, dst, bad) == dst
+        }
+        // Sources that run past the end of their buffer, by one element.
+        let r = Rect { x: 0, y: 0, w: 3, h: 2 }
+        let image: Vec<u32> = Vec.filled(7, rgba(9, 9, 9, 255))
+        let mask: Vec<u8> = Vec.filled(7, 255)
+        let fits = Source { off: 0, pitch: 4 }
+        assert draw_one(4, dst, v.blend_over(r, fits), image, []) != dst
+        assert draw_one(4, dst, v.glyph_blit(r, fits, rgba(9, 9, 9, 255)), [], mask) != dst
+        for src in [Source { off: 1, pitch: 4 }, Source { off: 0, pitch: 5 }, Source { off: 0, pitch: 2 }] {
+            assert draw_one(4, dst, v.blend_over(r, src), image, []) == dst
+            assert draw_one(4, dst, v.glyph_blit(r, src, rgba(9, 9, 9, 255)), [], mask) == dst
+        }
+    }
+}
+
+test "translucent layers stack in display-list order" {
+    provide { PaintRaw } {
+        let v = View.new(1, 1)
+        let r = Rect { x: 0, y: 0, w: 1, h: 1 }
+        let half_red = rgba(255, 0, 0, 128)
+        let half_blue = rgba(0, 0, 255, 128)
+        let start: Vec<u32> = [rgba(255, 255, 255, 255)]
+        let red_first = shape(1, shape(1, start, v.fill_rect(r, half_red)), v.fill_rect(r, half_blue))
+        let blue_first = shape(1, shape(1, start, v.fill_rect(r, half_blue)), v.fill_rect(r, half_red))
+        // White under half red is (255, 127, 127). Half blue over that keeps 127/255 of it.
+        assert red_first == [0xFFBF3F7F]
+        assert blue_first == [0xFF7F3FBF]
+    }
+}
+
+test "gradients start at the first colour and step by floor(65536 x / w)" {
+    provide { PaintRaw } {
+        let v = View.new(8, 1)
+        let dst: Vec<u32> = Vec.filled(8, 0)
+        let r = Rect { x: 0, y: 0, w: 8, h: 1 }
+        let left = rgba(0, 0, 0, 255)
+        let right = rgba(255, 80, 0, 255)
+        let got = shape(8, dst, v.linear_grad(r, left, right))
+        // x = 4 is t = 1/2: red 127.5 rounds to 128, green is 40.
+        assert got[0] == left
+        assert got[4] == rgba(128, 40, 0, 255)
+        assert got[7] == rgba(223, 70, 0, 255)
+        // Clipping does not move the ramp.
+        let cut = v.clip_to(Rect { x: 4, y: 0, w: 1, h: 1 })
+        let one = shape(8, dst, cut.linear_grad(r, left, right))
+        assert one == [0, 0, 0, 0, got[4], 0, 0, 0]
+        // The widest gradient, seen through a window near its right end.
+        let wide = Rect { x: -32759, y: 0, w: 32767, h: 1 }
+        assert shape(8, dst, v.linear_grad(wide, 0xFF000000, 0xFFFFFFFF))[7] == 0xFFFFFFFF
+    }
+}
+
+test "rounded corners are symmetric and follow the circle" {
+    provide { PaintRaw } {
+        let v = View.new(9, 9)
+        let dst: Vec<u32> = Vec.filled(81, 0)
+        let ink = rgba(255, 255, 255, 255)
+        let disc = shape(9, dst, v.rounded_rect(Rect { x: 0, y: 0, w: 8, h: 8 }, 4, ink))
+        let widths: Vec<u32> = []
+        for y in 0u64..9 {
+            let n: u32 = 0
+            for x in 0u64..9 {
+                if disc[y * 9 + x] == ink { n += 1 }
+                if x < 8 && y < 8 {
+                    assert disc[y * 9 + x] == disc[y * 9 + 7 - x]
+                    assert disc[y * 9 + x] == disc[(7 - y) * 9 + x]
+                    assert disc[y * 9 + x] == disc[x * 9 + y]
+                }
+            }
+            widths.push(n)
+        }
+        assert widths == [4, 6, 8, 8, 8, 8, 6, 4, 0]
+        // A radius past half the shorter side is cut to it. Radius 0 is a plain rectangle.
+        let r = Rect { x: 1, y: 2, w: 7, h: 5 }
+        assert shape(9, dst, v.rounded_rect(r, 99, ink)) == shape(9, dst, v.rounded_rect(r, 2, ink))
+        assert shape(9, dst, v.rounded_rect(r, 0, ink)) == shape(9, dst, v.fill_rect(r, ink))
+    }
+}
+
+test "glyph coverage scales the ink, and full coverage equals a fill" {
+    provide { PaintRaw } {
+        let v = View.new(16, 1)
+        let r = Rect { x: 0, y: 0, w: 16, h: 1 }
+        let ink = rgba(200, 100, 50, 180)
+        let dst: Vec<u32> = Vec.filled(16, rgba(10, 200, 30, 255))
+        let src = Source { off: 0, pitch: 16 }
+        assert draw_one(16, dst, v.glyph_blit(r, src, ink), [], Vec.filled(16, 0)) == dst
+        let solid = draw_one(16, dst, v.glyph_blit(r, src, ink), [], Vec.filled(16, 255))
+        assert solid == shape(16, dst, v.fill_rect(r, ink))
+        let blank: Vec<u32> = Vec.filled(16, 0)
+        let ramp: Vec<u8> = []
+        for i in 0u32..16 { ramp.push((i * 17).to_u8()) }
+        let got = draw_one(16, blank, v.glyph_blit(r, src, 0xFFFFFFFF), [], ramp)
+        for i in 0u32..16 { assert got[i.to_u64()] == i * 0x11111111 }
+    }
+}
+
+test "an image blend equals one fill per pixel" {
+    provide { PaintRaw } {
+        let v = View.new(37, 3)
+        let rng = Rng.new(99)
+        let dst: Vec<u32> = []
+        let image: Vec<u32> = []
+        for i in 0..111 { dst.push(rng.color()); image.push(rng.color()) }
+        let all = Rect { x: 0, y: 0, w: 37, h: 3 }
+        let got = draw_one(37, dst, v.blend_over(all, Source { off: 0, pitch: 37 }), image, [])
+        for i in 0u32..111 {
+            let at = Rect { x: (i % 37).to_i32(), y: (i / 37).to_i32(), w: 1, h: 1 }
+            let one = shape(37, dst, v.fill_rect(at, image[i.to_u64()]))
+            assert one[i.to_u64()] == got[i.to_u64()]
+        }
+    }
+}
+
+test "tiers report themselves" {
+    assert provide { Paint.Scalar } { Paint.active_tier() } == TIER_SCALAR
+    let base = provide { Paint.Base } { Paint.active_tier() }
+    let auto = provide { Paint.Auto } { Paint.active_tier() }
+    assert base == TIER_BASE || base == TIER_ARM64
+    assert auto == base || auto == TIER_AVX2
+    assert tier_name(auto) != "unknown"
+}

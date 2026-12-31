@@ -1,0 +1,62 @@
+target ptx;
+
+import "paint_gpu.mlw";
+
+// The corner test works in half pixels, measured from the centre of the shape. It
+// covers the same pixels as paint_corner, which walks in from the edge instead.
+gpu proc paint_rounded_rect_rgba8_gpu(
+  dst: mut buffer<u32>,
+  cmd: buffer<PaintCmd>,
+) workgroup(256) {
+  if 0 < cmd.len {
+    lease width: u32 = cmd[0].width;
+    lease x0: u32 = cmd[0].clip_x0;
+    lease x1: u32 = cmd[0].clip_x1;
+    lease y: u32 = cmd[0].clip_y0 + group_id.x;
+    lease sizes: u32 = cmd[0].w | cmd[0].h | cmd[0].radius | cmd[0].src_pitch | (cmd[0].src_off >> 15);
+    if (width | cmd[0].height | x0 | cmd[0].clip_y0 | x1 | cmd[0].clip_y1 | sizes) <= PAINT_MAX_DIM {
+      // Below 2^15, a difference has its top bit set exactly when it is negative.
+      if ((width - x1) | (cmd[0].height - cmd[0].clip_y1) | (x1 - x0)) >> 31 == 0 {
+        if width * cmd[0].height <= dst.len {
+          if y < cmd[0].clip_y1 {
+            if y - cmd[0].y < cmd[0].h {
+              lease w: u32 = cmd[0].w;
+              lease h: u32 = cmd[0].h;
+              // r = min(radius, w / 2, h / 2). All three are below 2^15.
+              lease r: u32 = cmd[0].radius;
+              lease one: u32 = 1;
+              for once in 0..one {
+                lease over: u32 = r - (w >> 1);
+                r = (w >> 1) + (over & (0 - (over >> 31)));
+              }
+              for once in 0..one {
+                lease over: u32 = r - (h >> 1);
+                r = (h >> 1) + (over & (0 - (over >> 31)));
+              }
+              lease vy: u32 = 2 * (y - cmd[0].y) + 1 - h;
+              lease ny: u32 = 0 - (vy >> 31);
+              lease ey: u32 = (vy ^ ny) - ny - (h - 2 * r);
+              lease dy: u32 = ey & ((ey >> 31) - 1);
+              lease dy2: u32 = dy * dy;
+              for k in 0..((x1 - x0 + 255) >> 8) {
+                lease x: u32 = x0 + k * 256 + local_id.x;
+                if x < x1 {
+                  if x - cmd[0].x < cmd[0].w {
+                    // dx = max(0, |2 lx + 1 - w| - (w - 2 r)), without branches.
+                    lease vx: u32 = 2 * (x - cmd[0].x) + 1 - w;
+                    lease nx: u32 = 0 - (vx >> 31);
+                    lease ex: u32 = (vx ^ nx) - nx - (w - 2 * r);
+                    lease dx: u32 = ex & ((ex >> 31) - 1);
+                    if dx * dx + dy2 <= 4 * r * r {
+                      paint_put(dst, y * width + x, cmd[0].color);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

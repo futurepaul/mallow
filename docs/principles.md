@@ -64,3 +64,10 @@ Keep the stack cleanly split across two languages with zero ad-hoc C glue:
 
 - **Keep Lean certifiers modular** (`X86/*`, `Arm64/*`, `Ptx/*`, `Spirv/*` — ~300–700-line submodules with ~2 s incremental rebuilds), never 5,000-line monoliths.
 - **Never trust a model unchecked.** Cross-check every decoder, encoder, ABI table, and GPU emitter against independent oracles (`GNU as`, `clang`, `spirv-val`, `checkasm`), `PROT_NONE` guard-page harnesses, and real silicon (x86-64 Zen 5, NVIDIA RTX 5070 Ti CUDA & Vulkan, and Apple Silicon M4 Pro).
+
+## 9. Specify the mathematical relation, never the micro-architecture
+
+When connecting a Lean 4 specification to Mallow assembly ("bumper cars"), the Lean spec defines **what** must be computed (pure extensional input → output math, protocol invariants, constant-time boundaries), never **how** the CPU or GPU computes it.
+
+- **Specs stay algorithm-agnostic:** write `(a + b) % 2^256`, exact `round(dst * (255 - sa) / 255)`, or a pure boolean predicate in Lean — never force a scalar loop or specific register layout.
+- **Implementations stay fearless:** tune with LUTs, SWAR bit-hacks, branchless `cmov`, division-free shift tricks, Montgomery limbs, or AVX-512/NEON/Tensor Cores, and let `Tv.lean` + `bv_decide`/`omega` prove your machine code equals the math spec bit-for-bit.

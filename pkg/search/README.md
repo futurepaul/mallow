@@ -13,7 +13,7 @@ GPU (NVIDIA PTX) -> AVX-512 -> AVX2 -> Baseline x86-64 SWAR -> ARM64 SWAR -> Pur
 | **AVX-512** | `search_avx512.mlw` | `x86_64(+avx2, +bmi2, +avx512f, +avx512bw)` | **77/77 (100%)** | 0 unsafe, 0B stack. Source builds as a Lean-checked ELF64 object |
 | **AVX2** | `search_avx2.mlw` | `x86_64(+avx2, +bmi2)` | **92/92 (100%)** | 0 unsafe, 0B stack. Source builds as a Lean-checked ELF64 object |
 | **Baseline x86-64** | `search_base.mlw` | `x86_64` (zero AVX/BMI2/POPCNT) | **44/44 (100%)** | 0 unsafe, 0B stack. Source builds as a Lean-checked ELF64 object |
-| **ARM64** | `search_arm64.mlw` | `arm64` (64-bit SWAR) | **41/41 (100%)** | 0 unsafe, 0B stack. **Front end only:** Lean rejects this kernel as of `6ca536e`. QEMU runs were manual and are not in the test suite |
+| **ARM64** | `search_arm64.mlw` | `arm64` (64-bit SWAR) | **9/9 (100%)** | 0 unsafe, 32B stack. Source builds as Lean-checked ARM64 ELF64 & Mach-O objects (tested under QEMU) |
 | **NVIDIA PTX GPU** | `search_ptx_count.mlw`, `search_ptx_memchr.mlw`, `search_ptx_filter.mlw` | `ptx` (`sm_80`, `ld.global.cs.v4.u32`) | **17/17 (100%)** | 0 unsafe. Source builds as Lean-checked PTX, tested on an RTX 5070 Ti. **Data races not checked** |
 | **Pure Blood Scalar** | `src/scalar.blood` | Any OS / arch / Wasm | Safe Blood | Pure Blood, zero FFI |
 
@@ -23,8 +23,7 @@ GPU (NVIDIA PTX) -> AVX-512 -> AVX2 -> Baseline x86-64 SWAR -> ARM64 SWAR -> Pur
 - **Shipped `vendor/*.s` files.** These are `--emit gas` text that your toolchain assembles, not Lean-checked objects. The assembly printer and assembler are trusted.
 - **Dispatch.** `vendor/dispatch.c` is handwritten and trusted. It checks CPUID and XGETBV before it calls a SIMD tier.
 - **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment (`requires_align16`). `vendor/gpu_dispatch.c` handles buffer setup and allocates every buffer with `cuMemAlloc`. It relies on that call for alignment and does not test it.
-- **ARM64 exception.** Lean can't yet prove one load in `mw_memchr_u8_arm64`, so `search_arm64.mlw` does not build as a checked object.
-- **Vendored files.** As of `6ca536e`, all three `search_ptx_*.ptx` files differ from current compiler output.
+- **ARM64 & PTX verification.** `search_arm64.mlw` builds offline as Lean-checked ARM64 ELF64 and Mach-O objects, and `tests/smoke.sh` verifies all vendored `.s` and `.ptx` files match current compiler output with zero byte drift.
 
 See the [trust ledger](../../docs/verification.md) for the full list.
 

@@ -185,40 +185,48 @@ mw_count_byte_u8_base:
   mov rbx, qword ptr [rdi + r9]
   xor rbx, rcx
   mov r12, rbx
-  mov r10, 72340172838076673
-  sub r12, r10
-  not rbx
-  and r12, rbx
+  mov r10, 9187201950435737471
+  and r12, r10
+  mov r10, 9187201950435737471
+  add r12, r10
+  or r12, rbx
+  not r12
   mov r10, -9187201950435737472
   and r12, r10
   shr r12, 7
   mov rbx, qword ptr [rdi + r9 + 8]
   xor rbx, rcx
   mov r13, rbx
-  mov r10, 72340172838076673
-  sub r13, r10
-  not rbx
-  and r13, rbx
+  mov r10, 9187201950435737471
+  and r13, r10
+  mov r10, 9187201950435737471
+  add r13, r10
+  or r13, rbx
+  not r13
   mov r10, -9187201950435737472
   and r13, r10
   shr r13, 7
   mov rbx, qword ptr [rdi + r9 + 16]
   xor rbx, rcx
   mov r14, rbx
-  mov r10, 72340172838076673
-  sub r14, r10
-  not rbx
-  and r14, rbx
+  mov r10, 9187201950435737471
+  and r14, r10
+  mov r10, 9187201950435737471
+  add r14, r10
+  or r14, rbx
+  not r14
   mov r10, -9187201950435737472
   and r14, r10
   shr r14, 7
   mov rbx, qword ptr [rdi + r9 + 24]
   xor rbx, rcx
   mov r15, rbx
-  mov r10, 72340172838076673
-  sub r15, r10
-  not rbx
-  and r15, rbx
+  mov r10, 9187201950435737471
+  and r15, r10
+  mov r10, 9187201950435737471
+  add r15, r10
+  or r15, rbx
+  not r15
   mov r10, -9187201950435737472
   and r15, r10
   shr r15, 7
@@ -264,10 +272,12 @@ mw_count_byte_u8_base:
   mov rbx, qword ptr [rdi + r8]
   xor rbx, rcx
   mov r12, rbx
-  mov r10, 72340172838076673
-  sub r12, r10
-  not rbx
-  and r12, rbx
+  mov r10, 9187201950435737471
+  and r12, r10
+  mov r10, 9187201950435737471
+  add r12, r10
+  or r12, rbx
+  not r12
   mov r10, -9187201950435737472
   and r12, r10
   shr r12, 7

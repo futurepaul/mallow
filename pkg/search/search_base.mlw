@@ -2,6 +2,7 @@ target x86_64;
 
 const LO_BYTES: u64 = 72340172838076673;
 const HI_BYTES: u64 = 9259542123273814144;
+const MASK_7F: u64 = 9187201950435737471;
 
 // Baseline x86-64 (zero AVX/BMI2/POPCNT) 64-bit SWAR memchr.
 export proc mw_memchr_u8_base(hay: slice<u8>, needle: u8) -> u64
@@ -102,13 +103,13 @@ export proc mw_count_byte_u8_base(hay: slice<u8>, needle: u8) -> u64 {
       break;
     }
     lease w0: u64 = load_u64_le(hay, i) ^ bcast;
-    lease m0: u64 = ((w0 - LO_BYTES) & (~w0) & HI_BYTES) >> 7;
+    lease m0: u64 = ((~(((w0 & MASK_7F) + MASK_7F) | w0)) & HI_BYTES) >> 7;
     lease w1: u64 = load_u64_le(hay, i + 8) ^ bcast;
-    lease m1: u64 = ((w1 - LO_BYTES) & (~w1) & HI_BYTES) >> 7;
+    lease m1: u64 = ((~(((w1 & MASK_7F) + MASK_7F) | w1)) & HI_BYTES) >> 7;
     lease w2: u64 = load_u64_le(hay, i + 16) ^ bcast;
-    lease m2: u64 = ((w2 - LO_BYTES) & (~w2) & HI_BYTES) >> 7;
+    lease m2: u64 = ((~(((w2 & MASK_7F) + MASK_7F) | w2)) & HI_BYTES) >> 7;
     lease w3: u64 = load_u64_le(hay, i + 24) ^ bcast;
-    lease m3: u64 = ((w3 - LO_BYTES) & (~w3) & HI_BYTES) >> 7;
+    lease m3: u64 = ((~(((w3 & MASK_7F) + MASK_7F) | w3)) & HI_BYTES) >> 7;
     lease lanes: u64 = m0 + m1 + m2 + m3;
     total += (lanes * LO_BYTES) >> 56;
     i += 32;
@@ -122,7 +123,7 @@ export proc mw_count_byte_u8_base(hay: slice<u8>, needle: u8) -> u64 {
       break;
     }
     lease w: u64 = load_u64_le(hay, i) ^ bcast;
-    lease m: u64 = ((w - LO_BYTES) & (~w) & HI_BYTES) >> 7;
+    lease m: u64 = ((~(((w & MASK_7F) + MASK_7F) | w)) & HI_BYTES) >> 7;
     total += (m * LO_BYTES) >> 56;
     i += 8;
   }

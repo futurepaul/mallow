@@ -1,3 +1,4 @@
+import MallowCert.Arm64.CtCheck
 import MallowCert.Arm64.Step
 
 namespace MallowCert.Arm64
@@ -305,7 +306,7 @@ def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (Li
       [taken,(pc+1,assume p a a.cmp (inverse c))]
   | .cbz w n k => return [← jump k.toInt (assumeZ p a w n true),(pc+1,assumeZ p a w n false)]
   | .cbnz w n k => return [← jump k.toInt (assumeZ p a w n false),(pc+1,assumeZ p a w n true)]
-  | .tbnz63 _ k => return [← jump k.toInt a,(pc+1,a)]
+  | .tb _ _ _ k | .tbnz63 _ k => return [← jump k.toInt a,(pc+1,a)]
   | _ => return [(pc+1,← advance p a i)]
 
 def inspect (p : Arm64Policy) (code : Array Arm64Insn) (n : Node) : Option (List Node) := do
@@ -421,7 +422,7 @@ private def exits (code : Array Arm64Insn) (pc : Nat) : List Nat :=
   match code[pc]? with
   | some (.b k) => [to k.toInt]
   | some (.bCond _ k) | some (.cbz _ _ k) | some (.cbnz _ _ k) => [to k.toInt,pc+1]
-  | some (.tbnz63 _ k) => [to k.toInt,pc+1]
+  | some (.tb _ _ _ k) | some (.tbnz63 _ k) => [to k.toInt,pc+1]
   | some .ret | some (.brk _) | none => []
   | _ => [pc+1]
 
@@ -512,7 +513,8 @@ def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run d
   return true
 
 def checkProc (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
-  zeroedPrologue p code && closed p code (inferGraph p cert code)
+  zeroedPrologue p code && (!p.requiresCT || checkArm64ConstTime p code) &&
+    closed p code (inferGraph p cert code)
 
 def arm64_certify (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
   checkProc p cert code && p.targets.all fun q => checkProc (p.forProc q) cert code

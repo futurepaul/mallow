@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 10288236305595473607
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 10764929475010588559
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -140,6 +140,30 @@ pub enum Arm64Neon {
 }
 
 @derive(Copy, Eq, Show)
+pub enum Arm64Crypto2 {
+    Aese
+    Aesmc
+    Sha256su0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arm64Crypto3 {
+    Pmull
+    Pmull2
+    Sha256h
+    Sha256h2
+    Sha256su1
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arm64Carry {
+    Adds
+    Adcs
+    Subs
+    Sbcs
+}
+
+@derive(Copy, Eq, Show)
 pub enum Arm64BitOp {
     Rbit
     Rev16
@@ -206,6 +230,10 @@ pub enum Arm64FPExpr {
 
 @derive(Eq, Show)
 pub enum Arm64Insn {
+    Crypto2 { op: Arm64Crypto2, d: Arm64VReg, n: Arm64VReg }
+    Crypto3 { op: Arm64Crypto3, d: Arm64VReg, n: Arm64VReg, m: Arm64VReg }
+    Carry { op: Arm64Carry, d: Arm64Reg, n: Arm64Reg, m: Arm64Reg }
+    Tb { nonzero: bool, n: Arm64Reg, bit: u32, delta: u32 }
     Alu { op: Arm64Alu, w: Arm64Width, d: Arm64Reg, n: Arm64Reg, m: Arm64Reg }
     ShiftImm { op: Arm64Alu, w: Arm64Width, d: Arm64Reg, n: Arm64Reg, k: u32 }
     AddShift { w: Arm64Width, d: Arm64Reg, n: Arm64Reg, m: Arm64Reg, shift: u32 }
@@ -395,6 +423,33 @@ priv fn Arm64Ext.opcode(x: Arm64Ext) -> u32 {
     }
 }
 
+priv fn Arm64Crypto2.opcode(x: Arm64Crypto2) -> u32 {
+    match x {
+        .Aese => 0x4e284800u32
+        .Aesmc => 0x4e286800u32
+        .Sha256su0 => 0x5e282800u32
+    }
+}
+
+priv fn Arm64Crypto3.opcode(x: Arm64Crypto3) -> u32 {
+    match x {
+        .Pmull => 0xee0e000u32
+        .Pmull2 => 0x4ee0e000u32
+        .Sha256h => 0x5e004000u32
+        .Sha256h2 => 0x5e005000u32
+        .Sha256su1 => 0x5e006000u32
+    }
+}
+
+priv fn Arm64Carry.opcode(x: Arm64Carry) -> u32 {
+    match x {
+        .Adds => 0xab000000u32
+        .Adcs => 0xba000000u32
+        .Subs => 0xeb000000u32
+        .Sbcs => 0xfa000000u32
+    }
+}
+
 priv fn Arm64Neon.opcode(x: Arm64Neon) -> u32 {
     match x {
         .Add16b => 0x4e208400u32
@@ -503,6 +558,10 @@ priv fn arm64_wide(w: Arm64Width, d: Arm64Reg, k: u16, hw: u32) -> u32 {
 
 priv fn arm64_word(x: Arm64Insn) -> u32 {
     match x {
+        .Crypto2 { op, d, n } => (Arm64Crypto2.opcode(op) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32))
+        .Crypto3 { op, d, n, m } => (Arm64Crypto3.opcode(op) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32) | (Arm64VReg.code(m) << 16u32))
+        .Carry { op, d, n, m } => (Arm64Carry.opcode(op) | arm64_r3(d, n, m))
+        .Tb { nonzero, n, bit, delta } => ((if nonzero { 0x37000000u32 } else { 0x36000000u32 }) | Arm64Reg.code(n) | (delta << 5u32) | ((bit & 31u32) << 19u32) | ((bit & 32u32) << 26u32))
         .Alu { op, w, d, n, m } => (Arm64Width.sf(w) | Arm64Alu.opcode(op) | arm64_r3(d, n, m))
         .ShiftImm { op, w, d, n, k } => (Arm64Width.sf(w) | Arm64Width.ft(w) | Arm64Alu.shift(op, Arm64Width.bits(w), k) | Arm64Reg.code(d) | (Arm64Reg.code(n) << 5u32))
         .AddShift { w, d, n, m, shift } => (Arm64Width.sf(w) | 0xb000000u32 | arm64_r3(d, n, m) | (shift << 10u32))
@@ -559,6 +618,10 @@ priv fn Arm64Offset.valid(x: Arm64Offset) -> bool {
 
 priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
     match x {
+        .Crypto2 { .. } | .Crypto3 { .. } | .B { .. } | .BCond { .. } | .Bl { .. } | .Ret | .Brk { .. }
+        | .Fcmp { .. } | .Neon { .. } | .Vec8 { .. } => true
+        .Carry { d, n, m, .. } | .Csel { d, n, m, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp)
+        .Tb { n, .. } | .TstByte { n } | .Cbz { n, .. } | .Cbnz { n, .. } | .Tbnz63 { n, .. } => (n != Arm64Reg.Sp)
         .Alu { op, w, d, n, m } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && ((op != Arm64Alu.Umulh) || (w == Arm64Width.W64)))
         .ShiftImm { op, w, d, n, k } => ((Arm64Alu.Lsl == op || Arm64Alu.Lsr == op || Arm64Alu.Asr == op) && (d != Arm64Reg.Sp) && (n != Arm64Reg.Sp) && (k < Arm64Width.bits(w)))
         .AddShift { w, d, n, m, shift } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && (shift < Arm64Width.bits(w)))
@@ -570,15 +633,11 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
         .Movz { w, d, hw, .. } | .Movk { w, d, hw, .. } => ((d != Arm64Reg.Sp) && ((hw * 16u32) < Arm64Width.bits(w)))
         .Cmp { n, m, .. } | .Tst { n, m, .. } => ((n != Arm64Reg.Sp) && (m != Arm64Reg.Sp))
         .CmpImm { n, .. } => (n != Arm64Reg.Xzr)
-        .TstByte { n } | .Cbz { n, .. } | .Cbnz { n, .. } | .Tbnz63 { n, .. } => (n != Arm64Reg.Sp)
         .Cset { d, .. } | .Adrp { d, .. } | .FromF { d, .. } | .Fcvtz { d, .. } => (d != Arm64Reg.Sp)
-        .Csel { d, n, m, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp)
         .Mem { t, n, off, .. } => ((t != Arm64Reg.Sp) && (n != Arm64Reg.Xzr) && Arm64Offset.valid(off))
         .LdrQ { n, off, .. } | .StrQ { n, off, .. } | .MemF { n, off, .. } => ((n != Arm64Reg.Xzr) && Arm64Offset.valid(off))
         .Stp { a, b } => ((a != Arm64Reg.Sp) && (b != Arm64Reg.Sp))
         .Ldp { a, b } => ((a != Arm64Reg.Sp) && (b != Arm64Reg.Sp) && (a != b))
-        .B { .. } | .BCond { .. } | .Bl { .. } | .Ret | .Brk { .. } | .Fcmp { .. } | .Neon { .. }
-        | .Vec8 { .. } => true
         .Fp { expr, .. } => match expr {
             .Unary { .. } | .Binary { .. } | .Fma { .. } | .Select { .. } => true
             .Bits { n } | .Int { n, .. } => (n != Arm64Reg.Sp)
@@ -596,11 +655,12 @@ priv fn Arm64Offset.fits(x: Arm64Offset) -> bool {
 
 priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
     match x {
-        .Alu { .. } | .AdjustSP { .. } | .Mvn { .. } | .BitOne { .. } | .Madd { .. } | .Mov { .. }
-        | .Cmp { .. } | .Tst { .. } | .TstByte { .. } | .Cset { .. } | .Csel { .. } | .Extend { .. }
-        | .Stp { .. } | .Ldp { .. } | .Bl { .. } | .Ret | .Adrp { .. } | .AddLo12 { .. } | .Brk { .. }
-        | .Fp { .. } | .Fcmp { .. } | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. }
-        | .Vec8 { .. } => true
+        .Crypto2 { .. } | .Crypto3 { .. } | .Carry { .. } | .Alu { .. } | .AdjustSP { .. }
+        | .Mvn { .. } | .BitOne { .. } | .Madd { .. } | .Mov { .. } | .Cmp { .. } | .Tst { .. }
+        | .TstByte { .. } | .Cset { .. } | .Csel { .. } | .Extend { .. } | .Stp { .. } | .Ldp { .. }
+        | .Bl { .. } | .Ret | .Adrp { .. } | .AddLo12 { .. } | .Brk { .. } | .Fp { .. } | .Fcmp { .. }
+        | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. } | .Vec8 { .. } => true
+        .Tb { bit, delta, .. } => bit < 64 && delta < 16384
         .ShiftImm { k, .. } => k < 64
         .AddShift { shift, .. } => shift < 64
         .AddImm { k, .. } | .CmpImm { k, .. } => k < 4096
@@ -726,6 +786,63 @@ pub fn Arm64Vec8.name(x: Arm64Vec8) -> str {
     match x {
         .Cnt => "cnt"
         .Addv => "addv"
+    }
+}
+
+pub fn Arm64Crypto2.name(x: Arm64Crypto2) -> str {
+    match x {
+        .Aese => "aese"
+        .Aesmc => "aesmc"
+        .Sha256su0 => "sha256su0"
+    }
+}
+
+pub fn Arm64Crypto3.name(x: Arm64Crypto3) -> str {
+    match x {
+        .Pmull => "pmull"
+        .Pmull2 => "pmull2"
+        .Sha256h => "sha256h"
+        .Sha256h2 => "sha256h2"
+        .Sha256su1 => "sha256su1"
+    }
+}
+
+pub fn Arm64Carry.name(x: Arm64Carry) -> str {
+    match x {
+        .Adds => "adds"
+        .Adcs => "adcs"
+        .Subs => "subs"
+        .Sbcs => "sbcs"
+    }
+}
+
+pub fn arm64_crypto2(name: str) -> Option<Arm64Crypto2> {
+    match name {
+        "aese" => .Some(.Aese)
+        "aesmc" => .Some(.Aesmc)
+        "sha256su0" => .Some(.Sha256su0)
+        _ => .None
+    }
+}
+
+pub fn arm64_crypto3(name: str) -> Option<Arm64Crypto3> {
+    match name {
+        "pmull" => .Some(.Pmull)
+        "pmull2" => .Some(.Pmull2)
+        "sha256h" => .Some(.Sha256h)
+        "sha256h2" => .Some(.Sha256h2)
+        "sha256su1" => .Some(.Sha256su1)
+        _ => .None
+    }
+}
+
+pub fn arm64_carry(name: str) -> Option<Arm64Carry> {
+    match name {
+        "adds" => .Some(.Adds)
+        "adcs" => .Some(.Adcs)
+        "subs" => .Some(.Subs)
+        "sbcs" => .Some(.Sbcs)
+        _ => .None
     }
 }
 

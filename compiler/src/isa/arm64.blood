@@ -131,6 +131,13 @@ pub fn lookup_arm64_safe_insn(mnem: str) -> Option<Arm64InsnSpec> {
         || mnem == "bic" || mnem == "lsl" || mnem == "lsr" || mnem == "asr" || mnem == "ror" {
         return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: false })
     }
+    if arm64_crypto2(mnem).is_some() || arm64_crypto3(mnem).is_some() {
+        let count: u8 = if arm64_crypto2(mnem).is_some() { 2 } else { 3 }
+        return .Some(Arm64InsnSpec { class: .VecPure, min_ops: count, max_ops: count, needs_crc32: false, clobbers_flags: false })
+    }
+    if mnem == "adcs" || mnem == "sbcs" {
+        return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 3, needs_crc32: false, clobbers_flags: true })
+    }
     if mnem == "adds" || mnem == "subs" || mnem == "ands" {
         return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: true })
     }
@@ -333,6 +340,23 @@ priv fn arm64_transfer(op: str, reg: str, n: Arm64Reg, off: Arm64Offset, bytes: 
 /// GNU assembler syntax. Without a label, a branch prints its displacement.
 pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
     match x {
+        .Crypto2 { op, d, n } => {
+            let lanes = if op is .Sha256su0 { "4s" } else { "16b" }
+            "${op.name()} v${d.code()}.$lanes, v${n.code()}.$lanes"
+        }
+        .Crypto3 { op, d, n, m } => match op {
+            .Pmull | .Pmull2 => {
+                let lanes = if op is .Pmull { "1d" } else { "2d" }
+                "${op.name()} v${d.code()}.1q, v${n.code()}.$lanes, v${m.code()}.$lanes"
+            }
+            .Sha256h | .Sha256h2 => "${op.name()} q${d.code()}, q${n.code()}, v${m.code()}.4s"
+            .Sha256su1 => "sha256su1 v${d.code()}.4s, v${n.code()}.4s, v${m.code()}.4s"
+        }
+        .Carry { op, d, n, m } => "${op.name()} ${d.name64()}, ${n.name64()}, ${m.name64()}"
+        .Tb { nonzero, n, bit, delta } => {
+            let reg = if bit < 32 { n.name32() } else { n.name64() }
+            "${if nonzero { "tbnz" } else { "tbz" }} $reg, #$bit, ${arm64_target(label, delta, 14)}"
+        }
         .Alu { op: .Sub, w, d, n: .Xzr, m } => "neg ${w.reg(d)}, ${w.reg(m)}"
         .Alu { op, w, d, n, m } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}"
         .ShiftImm { op, w, d, n, k } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}, #$k"
@@ -531,6 +555,23 @@ priv fn asm_insn(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
     if op.starts_with("ld") || op.starts_with("st") {
         asm_need(len == 2)?
         return asm_transfer(op, p[0], p[1])?
+    }
+    if arm64_crypto2(op) is .Some(kind) && len == 2 {
+        let lanes = if kind is .Sha256su0 { ".4s" } else { ".16b" }
+        return .Crypto2 { op: kind, d: asm_vector(p[0], "v", lanes)?, n: asm_vector(p[1], "v", lanes)? }
+    }
+    if arm64_crypto3(op) is .Some(kind) && len == 3 {
+        let (dst, src, last) = match kind {
+            .Pmull => (".1q", ".1d", ".1d")
+            .Pmull2 => (".1q", ".2d", ".2d")
+            .Sha256h | .Sha256h2 => ("", "", ".4s")
+            .Sha256su1 => (".4s", ".4s", ".4s")
+        }
+        let reg = if dst.is_empty() { "q" } else { "v" }
+        return .Crypto3 { op: kind, d: asm_vector(p[0], reg, dst)?, n: asm_vector(p[1], reg, src)?, m: asm_vector(p[2], "v", last)? }
+    }
+    if arm64_carry(op) is .Some(kind) && len == 3 {
+        return .Carry { op: kind, d: asm_reg_of(p[0], .W64)?, n: asm_reg_of(p[1], .W64)?, m: asm_reg_of(p[2], .W64)? }
     }
     if op == "cnt" && len == 2 { return .Vec8 { op: .Cnt, d: asm_vector(p[0], "v", ".8b")?, n: asm_vector(p[1], "v", ".8b")? } }
     if op == "addv" && len == 2 { return .Vec8 { op: .Addv, d: asm_vector(p[0], "b", "")?, n: asm_vector(p[1], "v", ".8b")? } }

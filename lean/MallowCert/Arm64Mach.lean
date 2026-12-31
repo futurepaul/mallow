@@ -176,7 +176,33 @@ def FPExpr.encode (w : Arm64Width) : FPExpr → UInt32
   | .bits n => (0x1e270000 : UInt32) ||| w.ft ||| w.sf ||| (n.code <<< 5)
   | .int u iw n => (if u then (0x1e230000 : UInt32) else 0x1e220000) ||| w.ft ||| iw.sf ||| (n.code <<< 5)
 
+inductive Crypto2 where
+  | aese | aesmc | sha256su0
+  deriving DecidableEq, Repr
+
+def Crypto2.opcode : Crypto2 → UInt32
+  | .aese => 0x4e284800 | .aesmc => 0x4e286800 | .sha256su0 => 0x5e282800
+
+inductive Crypto3 where
+  | pmull | pmull2 | sha256h | sha256h2 | sha256su1
+  deriving DecidableEq, Repr
+
+def Crypto3.opcode : Crypto3 → UInt32
+  | .pmull => 0x0ee0e000 | .pmull2 => 0x4ee0e000
+  | .sha256h => 0x5e004000 | .sha256h2 => 0x5e005000 | .sha256su1 => 0x5e006000
+
+inductive Carry where
+  | adds | adcs | subs | sbcs
+  deriving DecidableEq, Repr
+
+def Carry.opcode : Carry → UInt32
+  | .adds => 0xab000000 | .adcs => 0xba000000 | .subs => 0xeb000000 | .sbcs => 0xfa000000
+
 inductive Arm64Insn where
+  | crypto2 (op : Crypto2) (d n : Arm64VReg)
+  | crypto3 (op : Crypto3) (d n m : Arm64VReg)
+  | carry (op : Carry) (d n m : Arm64Reg)
+  | tb (nonzero : Bool) (n : Arm64Reg) (bit : BitVec 6) (delta : BitVec 14)
   | alu (op : Alu) (w : Arm64Width) (d n m : Arm64Reg)
   | shiftImm (op : Alu) (w : Arm64Width) (d n : Arm64Reg) (k : BitVec 6)
   | addShift (w : Arm64Width) (d n m : Arm64Reg) (shift : BitVec 6)
@@ -230,6 +256,12 @@ def wide (w : Arm64Width) (d : Arm64Reg) (k : UInt16) (hw : BitVec 2) : UInt32 :
   w.sf ||| d.code ||| (k.toUInt32 <<< 5) ||| (hw.toNat.toUInt32 <<< 21)
 
 def encodeArm64 : Arm64Insn → UInt32
+  | .crypto2 op d n => op.opcode ||| d.code ||| (n.code <<< 5)
+  | .crypto3 op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+  | .carry op d n m => op.opcode ||| r3 d n m
+  | .tb nz n bit k => (if nz then (0x37000000 : UInt32) else 0x36000000) ||| n.code |||
+      (k.toNat.toUInt32 <<< 5) ||| ((bit.toNat.toUInt32 &&& 31) <<< 19) |||
+      ((bit.toNat.toUInt32 &&& 32) <<< 26)
   | .alu op w d n m => w.sf ||| op.opcode ||| r3 d n m
   | .shiftImm op w d n k => w.sf ||| w.ft ||| Alu.shift op w.bits.toUInt32 k.toNat.toUInt32 |||
       d.code ||| (n.code <<< 5)
@@ -288,7 +320,9 @@ def Offset.valid : Offset → Bool
 def Arm64Insn.valid : Arm64Insn → Bool
   | .alu op w d n m => ![d,n,m].contains .sp && (op != .umulh || w == .w64)
   | .shiftImm op w d n k => [Alu.lsl,.lsr,.asr].contains op && d != .sp && n != .sp && k.toNat < w.bits
-  | .csel _ d n m _ => ![d,n,m].contains .sp
+  | .crypto2 .. | .crypto3 .. => true
+  | .tb _ n _ _ => n != .sp
+  | .carry _ d n m | .csel _ d n m _ => ![d,n,m].contains .sp
   | .addShift w d n m k => ![d,n,m].contains .sp && k.toNat < w.bits
   | .adjustSP _ m | .tstByte m | .cset _ m _ | .cbz _ m _ | .cbnz _ m _
   | .tbnz63 m _ | .adrp m _ | .fromF _ m _ | .fcvtz _ _ _ m _
@@ -308,6 +342,118 @@ def Arm64Insn.valid : Arm64Insn → Bool
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 10288236305595473607
+def arm64SchemaFingerprint : UInt64 := 10764929475010588559
+
+
+def vecRegs : List Arm64VReg :=
+  [.v0,.v1,.v2,.v3,.v4,.v5,.v6,.v7,.v8,.v9,.v10,.v11,.v12,.v13,.v14,.v15,
+   .v16,.v17,.v18,.v19,.v20,.v21,.v22,.v23,.v24,.v25,.v26,.v27,.v28,.v29,.v30,.v31]
+
+
+private def xr : List Arm64Reg :=
+  [.x0,.x1,.x2,.x3,.x4,.x5,.x6,.x7,.x8,.x9,.x10,.x11,.x12,.x13,.x14,.x15,
+   .x16,.x17,.x18,.x19,.x20,.x21,.x22,.x23,.x24,.x25,.x26,.x27,.x28,.x29,.x30,.xzr]
+
+private def tag (x : UInt32) := x.toNat &&& 0xffe0fc00
+private def field (k : Nat) (x : UInt32) := (x.toNat >>> k) &&& 31
+private def vrAt (k : Nat) := vecRegs[k]?.getD .v0
+private def xrAt (k : Nat) := xr[k]?.getD .xzr
+
+private def extCandidate (w : UInt32) : Option Arm64Insn := do
+  let d := field 0 w
+  let n := field 5 w
+  let m := field 16 w
+  let key := tag w
+  if let some op := [Crypto2.aese,.aesmc,.sha256su0].find? (tag ·.opcode == key) then
+    return .crypto2 op (vrAt d) (vrAt n)
+  if let some op := [Crypto3.pmull,.pmull2,.sha256h,.sha256h2,.sha256su1].find? (tag ·.opcode == key) then
+    return .crypto3 op (vrAt d) (vrAt n) (vrAt m)
+  let op ← [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == key)
+  return .carry op (xrAt d) (xrAt n) (xrAt m)
+
+/-- Two-source instructions have fixed bits at Rm. Always check the full
+    word, including that field. BRK belongs to the base decoder. -/
+def decodeExtension (w : UInt32) : Option Arm64Insn :=
+  (if w.toNat >>> 24 = 0xd4 then none else extCandidate w).filter
+    fun i => encodeArm64 i == w && i.valid
+
+private theorem tag_or (x y : UInt32) : tag (x ||| y) = tag x ||| tag y := by
+  simp [tag, Nat.and_or_distrib_right]
+private theorem field_or (k : Nat) (x y : UInt32) :
+    field k (x ||| y) = field k x ||| field k y := by
+  simp [field, Nat.shiftRight_or_distrib, Nat.and_or_distrib_right]
+
+private theorem vFields (r : Arm64VReg) :
+    tag r.code = 0 ∧
+    (r.code.toNat >>> 24) = 0 ∧
+    vrAt (field 0 r.code) = r ∧
+    field 5 r.code = 0 ∧
+    field 16 r.code = 0 ∧
+    tag (r.code <<< 5) = 0 ∧
+    ((r.code <<< 5).toNat >>> 24) = 0 ∧
+    field 0 (r.code <<< 5) = 0 ∧
+    vrAt (field 5 (r.code <<< 5)) = r ∧
+    field 16 (r.code <<< 5) = 0 ∧
+    tag (r.code <<< 16) = 0 ∧
+    ((r.code <<< 16).toNat >>> 24) = 0 ∧
+    field 0 (r.code <<< 16) = 0 ∧
+    field 5 (r.code <<< 16) = 0 ∧
+    vrAt (field 16 (r.code <<< 16)) = r := by
+  cases r <;> decide
+
+private theorem xFields (r : Arm64Reg) (h : r ≠ .sp) :
+    tag r.code = 0 ∧
+    (r.code.toNat >>> 24) = 0 ∧
+    xrAt (field 0 r.code) = r ∧
+    field 5 r.code = 0 ∧
+    field 16 r.code = 0 ∧
+    tag (r.code <<< 5) = 0 ∧
+    ((r.code <<< 5).toNat >>> 24) = 0 ∧
+    field 0 (r.code <<< 5) = 0 ∧
+    xrAt (field 5 (r.code <<< 5)) = r ∧
+    field 16 (r.code <<< 5) = 0 ∧
+    tag (r.code <<< 16) = 0 ∧
+    ((r.code <<< 16).toNat >>> 24) = 0 ∧
+    field 0 (r.code <<< 16) = 0 ∧
+    field 5 (r.code <<< 16) = 0 ∧
+    xrAt (field 16 (r.code <<< 16)) = r := by
+  cases r <;> first | contradiction | decide
+
+private theorem crypto2Fields (op : Crypto2) :
+    op.opcode.toNat >>> 24 ≠ 0xd4 ∧ field 0 op.opcode = 0 ∧ field 5 op.opcode = 0 := by
+  cases op <;> decide
+
+theorem crypto2_roundtrip (op : Crypto2) (d n : Arm64VReg) :
+    decodeExtension (encodeArm64 (.crypto2 op d n)) = some (.crypto2 op d n) := by
+  apply Option.filter_eq_some_iff.mpr
+  refine ⟨?_, by simp [Arm64Insn.valid]⟩
+  simp only [extCandidate, encodeArm64, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+    tag_or, field_or, crypto2Fields, vFields, Nat.zero_or, Nat.or_zero, ite_false]
+  cases op <;> rfl
+
+private theorem crypto3Fields (op : Crypto3) :
+    op.opcode.toNat >>> 24 ≠ 0xd4 ∧ field 0 op.opcode = 0 ∧ field 5 op.opcode = 0 ∧ field 16 op.opcode = 0 := by
+  cases op <;> decide
+
+theorem crypto3_roundtrip (op : Crypto3) (d n m : Arm64VReg) :
+    decodeExtension (encodeArm64 (.crypto3 op d n m)) = some (.crypto3 op d n m) := by
+  apply Option.filter_eq_some_iff.mpr
+  refine ⟨?_, by simp [Arm64Insn.valid]⟩
+  simp only [extCandidate, encodeArm64, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+    tag_or, field_or, crypto3Fields, vFields, Nat.zero_or, Nat.or_zero, ite_false]
+  cases op <;> rfl
+
+private theorem carryFields (op : Carry) :
+    op.opcode.toNat >>> 24 ≠ 0xd4 ∧ field 0 op.opcode = 0 ∧ field 5 op.opcode = 0 ∧ field 16 op.opcode = 0 := by
+  cases op <;> decide
+
+theorem carry_roundtrip (op : Carry) (d n m : Arm64Reg)
+    (hd : d ≠ .sp) (hn : n ≠ .sp) (hm : m ≠ .sp) :
+    decodeExtension (encodeArm64 (.carry op d n m)) = some (.carry op d n m) := by
+  apply Option.filter_eq_some_iff.mpr
+  refine ⟨?_, by simp [Arm64Insn.valid,Ne.symm hd,Ne.symm hn,Ne.symm hm]⟩
+  simp only [extCandidate, encodeArm64, r3, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+    tag_or, field_or, carryFields, xFields d hd, xFields n hn, xFields m hm, Nat.zero_or, Nat.or_zero, ite_false]
+  cases op <;> rfl
 
 end MallowCert.Arm64

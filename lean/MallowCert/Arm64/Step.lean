@@ -569,7 +569,8 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     guard (n ≠ .sp ∧ m ≠ .sp ∧ r ≠ .sp)
     put a d (maddVal sub w (a.reg n) (a.reg m) (a.reg r))
   | .fcmp .. | .tst .. | .tstByte .. | .cmp .w32 .. | .cmpImm .w32 .. => some {a with cmp := none}
-  | .fp _ d _ | .neon _ d .. | .vec8 _ d _ => if d ∈ savedV then none else some a
+  | .carry _ d .. => put {a with cmp := none} d .top
+  | .crypto2 _ d .. | .crypto3 _ d .. | .fp _ d _ | .neon _ d .. | .vec8 _ d _ => if d ∈ savedV then none else some a
   | .stp u v => pushPair p a u v
   | .ldp u v => popPair a u v
   | _ => none
@@ -778,7 +779,10 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     obtain ⟨hi,post⟩ := pop_sound he ht ok
     refine ⟨trivial,_,?_,by simp,post⟩
     simp [step,guard,valid,show s.sp.toNat + 16 ≤ im.stackHi from hi,State.load]
-  case neon | fp | vec8 =>
+  case carry =>
+    simp [DivSafe,step,guard,valid]
+    exact (ht.setCmp (c := none) trivial).putX (v := .top) trivial ok
+  case crypto2 | crypto3 | neon | fp | vec8 =>
     split at ok
     · contradiction
     simp at ok

@@ -1,5 +1,6 @@
 import MallowCert.Arm64Machine
 import MallowCert.Core.Caps
+import MallowCert.Core.ConstTime
 
 namespace MallowCert.Arm64
 
@@ -318,6 +319,8 @@ structure ProcGrant where
   name : String
   exported : Bool
   stackBytes : Nat
+  privMask : Nat := 0
+  constTime : Bool := false
   slices : List Slice
   ptrs : List PtrGrant
   args : List (Nat × Nat) := []
@@ -332,6 +335,8 @@ structure Arm64Policy where
   stop : Nat := 0
   name : String := ""
   stackBytes : Nat
+  privMask : Nat := 0
+  constTime : Bool := false
   slices : List Slice := []
   ptrs : List PtrGrant := []
   args : List (Nat × Nat) := []
@@ -341,6 +346,7 @@ structure Arm64Policy where
 
 def Arm64Policy.forProc (p : Arm64Policy) (q : ProcGrant) : Arm64Policy :=
   {name := q.name, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
+   privMask := q.privMask, constTime := q.constTime,
    slices := q.slices, ptrs := q.ptrs, args := q.args, arrays := q.arrays, globals := p.globals, targets := p.targets}
 
 def handles (ss : List Slice) (ps : List PtrGrant) : List (Loc × Bool) :=

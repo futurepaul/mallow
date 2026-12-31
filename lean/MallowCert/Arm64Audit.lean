@@ -307,6 +307,147 @@ run_cmd do
     unless arm64_certify packed [] #[i,.ret] == good do throwError "packed caller argument: {repr i}"
   logInfo "Caller stack slices, spill slots and packed arguments passed"
 
+example := @arm64_const_time_sound
+example := @arm64_checkObject_const_time_sound
+example := @checkArm64ObjectStatus_const_time
+example := @decode_crypto2
+example := @decode_crypto3
+example := @decode_carry
+
+private def secret : Arm64Policy := {stackBytes := 32, privMask := 1}
+private def selectSecret : Array Arm64Insn :=
+  #[.cmpImm .w64 .x0 0,.csel .w64 .x2 .x0 .x1 .eq,.ret]
+private def spillSecret (wipe : Array Arm64Insn) : Array Arm64Insn :=
+  #[.addImm true .w64 .sp .sp 16,.mem (.str .w64) .x0 .sp (.scaled 0)] ++ wipe ++
+    #[.addImm false .w64 .sp .sp 16,.ret]
+
+#guard arm64_certify secret [] selectSecret
+#guard arm64_certify secret [] (spillSecret #[.mem (.str .w64) .xzr .sp (.scaled 0)])
+#guard arm64_certify secret [] (spillSecret #[.movz .w64 .x2 0 0,.mem (.str .w64) .x2 .sp (.scaled 0)])
+#guard !checkArm64ConstTime secret (spillSecret #[.movz .w64 .x2 0 0,.mov .w64 .x2 .x1,
+  .mem (.str .w64) .x2 .sp (.scaled 0)])
+#guard !checkArm64ConstTime secret (spillSecret #[])
+#guard !checkArm64ConstTime secret (spillSecret #[.mem (.str .w32) .xzr .sp (.scaled 0)])
+#guard !checkArm64ConstTime secret (spillSecret #[.mem (.str .w64) .x2 .sp (.scaled 0)])
+#guard !checkArm64ConstTime secret (spillSecret #[.mem (.ldr .w64) .x2 .sp (.scaled 0),
+  .mem (.str .w64) .xzr .sp (.scaled 0),.cbnz .w64 .x2 1])
+#guard !checkArm64ConstTime secret (spillSecret #[.cbz .w64 .x1 2,.mem (.str .w64) .xzr .sp (.scaled 0)])
+#guard !checkArm64ConstTime secret #[.stp .x0 .x1,.ldp .x2 .x3,.ret]
+#guard !checkArm64ConstTime secret #[.cmp .w64 .x0 .x1,.bCond .eq 1,.ret]
+#guard !checkArm64ConstTime secret #[.cbz .w64 .x0 1,.ret]
+#guard !checkArm64ConstTime secret #[.cbnz .w32 .x0 1,.ret]
+#guard !checkArm64ConstTime secret #[.mem .ldrb .x2 .x1 (.index .x0 false),.ret]
+#guard !checkArm64ConstTime secret #[.mem .strb .x1 .x0 (.scaled 0),.ret]
+#guard !checkArm64ConstTime secret #[.alu .udiv .w64 .x2 .x0 .x1,.ret]
+#guard !checkArm64ConstTime secret #[.alu .sdiv .w32 .x2 .x1 .x0,.ret]
+#guard !checkArm64ConstTime secret #[.carry .adds .x3 .x0 .x1,.carry .adcs .x4 .x1 .x2,.bCond .hs 1,.ret]
+#guard !checkArm64ConstTime secret #[.cmpImm .w64 .x0 0,.csel .w64 .x3 .x1 .x2 .eq,.cbz .w64 .x3 1,.ret]
+#guard !checkArm64ConstTime secret #[.mov .w64 .x30 .x0,.ret]
+#guard !checkArm64ConstTime {secret with privMask := 2^32}
+  #[.crypto2 .aese .v0 .v1,.fromF .w64 .x2 .v0,.cbz .w64 .x2 1,.ret]
+#guard checkArm64ConstTime {secret with privMask := 2^32}
+  #[.crypto3 .pmull .v0 .v1 .v2,.fromF .w64 .x2 .v0,.cbz .w64 .x2 1,.ret]
+#guard !checkArm64ConstTime {secret with privMask := 2^33}
+  #[.crypto3 .pmull2 .v0 .v1 .v2,.fromF .w64 .x2 .v0,.cbz .w64 .x2 1,.ret]
+#guard !checkArm64ConstTime {secret with ptrs := [⟨.reg .x0,16,false⟩]}
+  #[.ldrQ .v1 .x0 (.scaled 0),.fromF .w64 .x2 .v1,.cbz .w64 .x2 1,.ret]
+#guard checkArm64ConstTime secret #[.alu .udiv .w64 .x0 .x1 .x2,.cbz .w64 .x0 1,.ret]
+#guard checkArm64ConstTime secret #[.cbnz .w64 .x1 0,.ret]
+#guard !checkArm64ConstTime secret #[.cbz .w64 .x1 2,.mov .w64 .x1 .x0,.b (-2)]
+#guard checkArm64ConstTime secret (spillSecret #[.cbnz .w64 .x1 (-1),.mem (.str .w64) .xzr .sp (.scaled 0)])
+#guard !checkArm64ConstTime secret #[.bl "unsummarized",.ret]
+
+private def ctWire (tag : UInt8) (mask : List UInt8) : ByteArray :=
+  "A6P1".toUTF8 ++ ⟨(tag :: [1,0,102,0,0,0,0,0,0] ++ mask).toArray⟩
+
+open Lean in
+run_cmd do
+  unless decodeArm64Word (encodeArm64 (.cmp .w64 .x0 .x1)) matches some (.cmp .w64 .x0 .x1) do
+    throwError "SUBS XZR must keep the CMP bounds refinement"
+  for nz in [false,true] do
+    for bit in [:64] do
+      let i := Arm64Insn.tb nz .x0 (BitVec.ofNat 6 bit) 1
+      let some j := decodeArm64Word (encodeArm64 i) | throwError "missing test-bit branch"
+      if checkArm64ConstTime secret #[j,.ret] || !checkArm64ConstTime {secret with privMask := 2} #[j,.ret] then
+        throwError "test-bit branch flow mismatch"
+  for tag in [(0 : UInt8),1] do
+    let some (f,legacy) := decodeArm64Policy (ctWire tag []) | throwError "legacy wire"
+    let some (_,ct) := decodeArm64Policy (ctWire (tag+128) [1,0,0,0,0,0,0,0]) | throwError "CT wire"
+    if legacy.requiresCT || ct.privMask != 1 || !ct.requiresCT then throwError "policy opt-in"
+    if (decodeArm64Policy (ctWire (tag+128) [])).isSome then throwError "missing bitmap accepted"
+    for (code,expect) in [(selectSecret,true),(#[.cbz .w64 .x0 1,.ret],false)] do
+      let o : ObjectSpec := {code,symbols := [⟨"f",true,1,0,4*code.size⟩]}
+      let some bytes := canonical f o | throwError "invalid CT object"
+      unless arm64_checkObject f legacy [] o bytes && arm64_checkObject f ct [] o bytes == expect do
+        throwError "CT policy did not reach {repr f}"
+  logInfo "Constant-time branches, addresses, divisions, spills and object policy checks passed"
+
+/-! NIST AES Core128 block 1 through MixColumns, SHA256 abc through t=3.
+    Little-endian memory is the low lane first. -/
+private def aesFirst := crypto2Result .aese 0x2a179373117e3de9969f402ee2bec16b 0x3c4fcf098815f7aba6d2ae2816157e2b
+#guard aesFirst == 0xeee308da04624a2cbf6a746f477f2809
+#guard crypto2Result .aesmc 0 aesFirst == 0x59261aba54ae1ae0ca158697c2169f52
+#guard crypto3Result .pmull 0 0x8000000000000001 3 == 0x18000000000000003
+#guard crypto3Result .pmull2 0 (7 <<< 64) (3 <<< 64) == 9
+private def abcd : Q := 0xa54ff53a3c6ef372bb67ae856a09e667
+private def efgh : Q := 0x5be0cd191f83d9ab9b05688c510e527f
+private def wk : Q := 0xe9b5dba5b5c0fbcf71374491a3ec9318
+#guard crypto3Result .sha256h abcd efgh wk == 0x5d6aebcd5a6ad9adc8c347a7d550f666
+#guard crypto3Result .sha256h2 efgh abcd wk == 0xfa2a462278ce7989f92939eb24e00850
+#guard crypto3Result .sha256su1 (crypto2Result .sha256su0 0x61626380 0) 0 (24 <<< 96) ==
+  0x600003c67da86405000f000061626380
+#guard (carryResult .adds (-1) 1 false).2.c && (carryResult .adcs (-1) 0 true).1 == 0
+#guard !(carryResult .subs 0 1 true).2.c && (carryResult .sbcs 0 0 false).1 == -1
+
+/-- The M4 differential harness consumes exactly these checked objects.
+    x0 is a bounded output pointer. x1 points to secret input bytes. -/
+private def limbCode (sub : Bool) : Array Arm64Insn := Id.run do
+  let mut code := #[]
+  for j in [:4] do
+    let op := if sub then (if j == 0 then Carry.subs else .sbcs) else (if j == 0 then .adds else .adcs)
+    code := code ++ #[Arm64Insn.mem (.ldr .w64) .x2 .x1 (.scaled (BitVec.ofNat 12 j)),
+      .mem (.ldr .w64) .x3 .x1 (.scaled (BitVec.ofNat 12 (j+4))),.carry op .x4 .x2 .x3,
+      .mem (.str .w64) .x4 .x0 (.scaled (BitVec.ofNat 12 j))]
+  return code.push .ret
+
+private def kernels : List (String × Nat × Nat × Array Arm64Insn) :=
+  [("mw_aes",32,16,#[.ldrQ .v0 .x1 (.scaled 0),.ldrQ .v1 .x1 (.scaled 1),
+     .crypto2 .aese .v0 .v1,.crypto2 .aesmc .v0 .v0,.strQ .v0 .x0 (.scaled 0),.ret]),
+   ("mw_mul",48,64,#[.ldrQ .v0 .x1 (.scaled 0),.ldrQ .v1 .x1 (.scaled 1),.ldrQ .v2 .x1 (.scaled 2),
+     .crypto3 .pmull .v3 .v0 .v1,.crypto3 .pmull2 .v4 .v0 .v1,
+     .crypto3 .pmull .v5 .v0 .v2,.crypto3 .pmull2 .v6 .v0 .v2,
+     .strQ .v3 .x0 (.scaled 0),.strQ .v4 .x0 (.scaled 1),.strQ .v5 .x0 (.scaled 2),
+     .strQ .v6 .x0 (.scaled 3),.ret]),
+   ("mw_schedule",64,16,#[.ldrQ .v0 .x1 (.scaled 0),.ldrQ .v1 .x1 (.scaled 1),.ldrQ .v2 .x1 (.scaled 2),
+     .ldrQ .v3 .x1 (.scaled 3),.crypto2 .sha256su0 .v0 .v1,.crypto3 .sha256su1 .v0 .v2 .v3,
+     .strQ .v0 .x0 (.scaled 0),.ret]),
+   ("mw_rounds",48,32,#[.ldrQ .v0 .x1 (.scaled 0),.ldrQ .v1 .x1 (.scaled 1),.ldrQ .v2 .x1 (.scaled 2),
+     .ldrQ .v3 .x1 (.scaled 0),.crypto3 .sha256h .v0 .v1 .v2,.crypto3 .sha256h2 .v1 .v3 .v2,
+     .strQ .v0 .x0 (.scaled 0),.strQ .v1 .x0 (.scaled 1),.ret]),
+   ("mw_add",64,32,limbCode false), ("mw_sub",64,32,limbCode true)]
+
+private def checkedKernel (fmt : Format) (name : String) (src dst : Nat) (code : Array Arm64Insn) :
+    Option ByteArray := do
+  let p : Arm64Policy := {
+    name, stackBytes := 0, privMask := 2
+    ptrs := [⟨.reg .x0,dst,true⟩,⟨.reg .x1,src,false⟩]}
+  let decoded ← code.mapM fun i => decodeArm64Word (encodeArm64 i)
+  let o : ObjectSpec := {code := decoded,symbols := [⟨name,true,1,0,4*code.size⟩]}
+  let bytes ← canonical fmt o
+  guard (arm64_checkObject fmt p [] o bytes)
+  return bytes
+
+run_cmd do
+  for (name,src,dst,code) in kernels do
+    for fmt in [Format.elf,.macho] do
+      unless (checkedKernel fmt name src dst code).isSome do
+        throwError "failed to certify {name} on {repr fmt}"
+
+private def writeKernels (dir : String) : IO Unit := do
+  for (name,src,dst,code) in kernels do
+    let some bytes := checkedKernel .macho name src dst code | throw (IO.userError s!"rejected {name}")
+    IO.FS.writeBinFile s!"{dir}/{name}.o" bytes
+
 private def checkWires (dir : String) : IO Unit := do
   for name in ["find_byte","paeth","sum_window","read_word","neon_loop","unbounded","readonly","imbalance"] do
     let cert ← IO.FS.readBinFile s!"{dir}/{name}.cert"
@@ -340,6 +481,7 @@ end MallowCert.Arm64
 -- Test entry point. Pass the actual Blood objects to the Lean verifier.
 open MallowCert.Arm64 in
 def main (args : List String) : IO Unit := do
+  if let ["--hardware",dir] := args then return ← writeKernels dir
   if let ["--cert",dir] := args then return ← checkWires dir
   let [dir] := args | throw (IO.userError "expected object test directory")
   for (f, name, words) in [(Format.elf, "arm.o", "words.o"), (.macho, "mac.o", "words-mac.o")] do
@@ -355,9 +497,11 @@ run_cmd do
   for (name, ci) in env.constants do
     unless (`MallowCert.Arm64).isPrefixOf (privateToUserName name) do continue
     if let .axiomInfo _ := ci then throwError "unexpected ARM64 axiom {name}"
+    if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
+      throwError "incomplete ARM64 declaration {name}"
     if ci.isTheorem then
       count := count + 1
       for ax in ← collectAxioms name do
         unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
           throwError "{name} depends on forbidden axiom {ax}"
-  logInfo m!"Audited {count} ARM64 theorems, 0 forbidden axioms"
+  logInfo m!"Audited {count} ARM64 theorems, 0 forbidden axioms, 0 sorry"

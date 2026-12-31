@@ -1,5 +1,6 @@
 import Lean
 import MallowCert.Core.Caps
+import MallowCert.Core.ConstTime
 
 open MallowCert MallowCert.Core
 
@@ -7,7 +8,7 @@ open MallowCert MallowCert.Core
 open Lean in
 run_cmd do
   let env ← getEnv
-  let modules := [`MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps]
+  let modules := [`MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps, `MallowCert.Core.ConstTime]
   let mut total : Nat := 0
   let mut stated : Nat := 0
   let mut seen : List Name := []
@@ -39,6 +40,11 @@ example := @DiffGraph.pruneDead_complete
 example := @accessInBounds_sound
 example := @reload_sound
 example := @CallerCapSpec.slots_sound
+example := @flowJoin_assoc
+example := @flowJoin_comm
+example := @flowJoin_le
+example := @ct_trace_eq_of_low_equiv
+example := @ct_declassify_sound
 
 /-! ABI samples beyond the closed theorems. `ir/abi_gen_tests.blood` compares the generated
     tables with clang on all four targets. -/

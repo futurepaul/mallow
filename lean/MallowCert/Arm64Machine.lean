@@ -1,4 +1,4 @@
-import MallowCert.Arm64Mach
+import MallowCert.Arm64.Crypto
 
 namespace MallowCert.Arm64
 
@@ -10,6 +10,15 @@ structure NZCV where
   z : Bool := false
   c : Bool := false
   v : Bool := false
+
+/-- AddWithCarry. For subtraction C means no borrow. -/
+def carryResult (op : Carry) (a b : X) (c : Bool) : X × NZCV :=
+  let sub := op == .subs || op == .sbcs
+  let cin := if op == .adcs || op == .sbcs then c else sub
+  let rhs := if sub then ~~~b else b
+  let sum := a.zeroExtend 65 + rhs.zeroExtend 65 + (if cin then 1 else 0)
+  let x := sum.truncate 64
+  (x, ⟨x.msb, x == 0, sum.msb, a.msb == rhs.msb && a.msb != x.msb⟩)
 
 def NZCV.holds (f : NZCV) : Arm64Cond → Bool
   | .eq => f.z | .ne => !f.z | .hs => f.c | .lo => !f.c
@@ -252,6 +261,12 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   let r := s.read
   let write := fun (w : Arm64Width) (d : Arm64Reg) (v : X) => t.put d (clip w v)
   match i with
+  | .crypto2 op d n => return t.putV d (crypto2Result op (s.v d) (s.v n))
+  | .crypto3 op d n m => return t.putV d (crypto3Result op (s.v d) (s.v n) (s.v m))
+  | .carry op d n m =>
+    let z := carryResult op (r n) (r m) s.nzcv.c
+    return ({t with nzcv := z.2} : State).put d z.1
+  | .tb nz n bit k => branch s ((r n).getLsbD bit.toNat == nz) k.toInt
   | .alu op w d n m =>
     guard (!(op == .udiv || op == .sdiv) || clip w (r m) != 0)
     return t.put d (aluResult w (r n) (r m) op)

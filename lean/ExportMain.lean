@@ -2,6 +2,7 @@ import MallowCert.ExportBlood
 import MallowCert.ExportLangBlood
 import MallowCert.ExportArm64Blood
 import MallowCert.ExportProtocolBlood
+import MallowCert.ExportAbiBlood
 
 def main (args : List String) : IO UInt32 := do
   unless args == [] || args == ["--write"] || args == ["--check"] do
@@ -12,7 +13,8 @@ def main (args : List String) : IO UInt32 := do
       ("../compiler/src/isa/x86_mach_gen.blood", MallowCert.exportBlood),
       ("../compiler/src/ir/lang_gen.blood", MallowCert.exportLangBlood),
       ("../compiler/src/isa/arm64_mach_gen.blood", MallowCert.exportArm64Blood),
-      ("../compiler/src/verify/protocol_gen.blood", MallowCert.exportProtocolBlood)] do
+      ("../compiler/src/verify/protocol_gen.blood", MallowCert.exportProtocolBlood),
+      ("../compiler/src/ir/abi_gen.blood", MallowCert.exportAbiBlood)] do
     if ← System.FilePath.pathExists path then
       if (← IO.FS.readBinFile path) == generated.toUTF8 then
         continue

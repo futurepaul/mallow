@@ -1,0 +1,258 @@
+namespace mallow.ir
+
+priv fn abi_kinds() -> Vec<AbiKind> { [.SysvX64, .LinuxArm64, .DarwinArm64, .Win64X64] }
+
+priv fn abi_triple(abi: AbiKind) -> str {
+    match abi {
+        .SysvX64 => "x86_64-linux-gnu"
+        .LinuxArm64 => "aarch64-linux-gnu"
+        .DarwinArm64 => "arm64-apple-darwin"
+        .Win64X64 => "x86_64-pc-windows-msvc"
+    }
+}
+
+priv fn abi_is_x64(abi: AbiKind) -> bool { abi is .SysvX64 | .Win64X64 }
+
+priv fn abi_c_type(k: AbiScalarKind) -> str {
+    match k {
+        .Bool => "_Bool"
+        .U8 => "unsigned char"
+        .I8 => "signed char"
+        .U16 => "unsigned short"
+        .I16 => "short"
+        .U32 => "unsigned"
+        .I32 => "int"
+        .U64 => "unsigned long long"
+        .I64 => "long long"
+        .F32 => "float"
+        .F64 => "double"
+        .Ptr => "void *"
+    }
+}
+
+priv fn abi_repeat(shape: AbiParamShape, n: u64) -> Vec<AbiParamShape> { Vec.filled(n, shape) }
+
+priv fn abi_join(a: Vec<AbiParamShape>, b: Vec<AbiParamShape>) -> Vec<AbiParamShape> {
+    let out = a.clone()
+    for p in b { out.push(p) }
+    out
+}
+
+// C words of a signature. bindgen declares a slice or pool as a pointer and a count.
+priv fn abi_words(params: Vec<AbiParamShape>) -> Vec<AbiScalarKind> {
+    let out: Vec<AbiScalarKind> = []
+    for p in params {
+        match p {
+            .Scalar(k) => out.push(k)
+            .Ptr => out.push(.Ptr)
+            .Slice | .Pool => { out.push(.Ptr); out.push(.U64) }
+        }
+    }
+    out
+}
+
+priv fn abi_locs(abi: AbiKind, params: Vec<AbiParamShape>) -> Vec<AbiArgLoc> {
+    let out: Vec<AbiArgLoc> = []
+    for p in abi_place_params(abi, params) {
+        out.push(p.primary)
+        if p.aux is .Some(len) { out.push(len) }
+    }
+    out
+}
+
+// The reproducers first, then a fixed pseudorandom mix of every shape.
+priv fn abi_signatures() -> Vec<Vec<AbiParamShape>> {
+    let u32s = abi_repeat(.Scalar(.U32), 10)
+    let words = abi_repeat(.Scalar(.U64), 8)
+    let out: Vec<Vec<AbiParamShape>> = [
+        u32s.clone(),
+        abi_join(words, [.Scalar(.U32), .Scalar(.U8), .Scalar(.Bool)]),
+        abi_join(abi_repeat(.Scalar(.U64), 7), [.Slice]),
+        abi_join(abi_repeat(.Slice, 5), [.Scalar(.U64)]),
+        abi_join(abi_repeat(.Scalar(.U64), 5), [.Pool, .Scalar(.U16)]),
+        abi_join(u32s, [.Scalar(.U8), .Scalar(.U64), .Scalar(.Bool)]),
+        abi_join(words, [.Scalar(.U8), .Scalar(.U16), .Scalar(.Bool), .Scalar(.U32), .Scalar(.U8), .Scalar(.U64),
+            .Scalar(.I8), .Scalar(.I16), .Ptr, .Scalar(.Bool)]),
+        abi_join(abi_repeat(.Scalar(.F32), 9), [.Scalar(.F64), .Scalar(.F32), .Scalar(.U8)]),
+        [.Scalar(.F32)],
+        [.Scalar(.Bool), .Scalar(.F64), .Ptr, .Scalar(.F32), .Scalar(.U8)],
+    ]
+    let shapes: Vec<AbiParamShape> = [.Scalar(.Bool), .Scalar(.U8), .Scalar(.I8), .Scalar(.U16), .Scalar(.I16),
+        .Scalar(.U32), .Scalar(.I32), .Scalar(.U64), .Scalar(.I64), .Scalar(.F32), .Scalar(.F64), .Scalar(.Ptr),
+        .Ptr, .Slice, .Pool]
+    let seed = 0x9e3779b97f4a7c15u64
+    for n in 1..41u64 {
+        let sig: Vec<AbiParamShape> = []
+        for _ in 0..(n % 20 + 1) {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            sig.push(shapes[seed % shapes.len()])
+        }
+        out.push(move sig)
+    }
+    out
+}
+
+// `get_S_W` returns word W of signature S, so its code names the location of that word.
+// `call_S` makes a call that is not a tail call, so its code shows the reserved bytes.
+priv fn abi_probe_source(sigs: Vec<Vec<AbiParamShape>>) -> str {
+    let src = ""
+    for s in 0..sigs.len() {
+        let words = abi_words(sigs[s])
+        let named: Vec<str> = []
+        let zeros: Vec<str> = []
+        for w in 0..words.len() {
+            named.push("${abi_c_type(words[w])} a$w")
+            zeros.push("0")
+        }
+        let params = std.text.join(named, ", ")
+        for w in 0..words.len() { src.push("${abi_c_type(words[w])} get_${s}_$w($params) { return a$w; }\n") }
+        src.push("int sink_$s($params);\nint call_$s(void) { return sink_$s(${std.text.join(zeros, ", ")}) + 1; }\n")
+    }
+    src
+}
+
+priv fn abi_compile(abi: AbiKind, dir: str, src: str) -> Map<str, Vec<str>>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    std.sys.write_text("$dir/probe.c", src)?
+    let cmd = std.sys.command("clang")
+    cmd.cwd = dir.clone()
+    cmd.args = ["-target", abi_triple(abi), "-std=c11", "-O2", "-S", "-ffreestanding", "-fomit-frame-pointer",
+        "-fno-asynchronous-unwind-tables", "-fno-verbose-asm", "probe.c", "-o", "probe.s"]
+    // Otherwise x86 callers push their arguments and never state the total.
+    if abi_is_x64(abi) { cmd.args.push("-mllvm"); cmd.args.push("-no-x86-call-frame-opt") }
+    let _ = std.sys.Process.run(cmd)?
+    let bodies = Map.new<str, Vec<str>>()
+    let name = ""
+    let body: Vec<str> = []
+    for raw in std.sys.Fs.read_text("$dir/probe.s")?.lines() {
+        let line = raw.trim().replace("\t", " ")
+        let label = if line.starts_with("_") { "${line[1..line.len()]}" } else { line.clone() }
+        if label.starts_with("get_") || label.starts_with("call_") {
+            name = label.split(":")[0].clone()
+            body = []
+        } else if line.starts_with("ret") {
+            bodies.insert(name.clone(), body.clone())
+        } else if !line.is_empty() && !line.starts_with(".") {
+            body.push(line)
+        }
+    }
+    bodies
+}
+
+priv fn abi_digits(s: str) -> u64 {
+    let out = 0u64
+    for c in s.chars() { if c >= 48 && c <= 57 { out = out * 10 + (c - 48).to_u64() } }
+    out
+}
+
+// Where compiled code finds one word. Stack offsets are relative to SP at the call.
+priv fn abi_observed(abi: AbiKind, k: AbiScalarKind, body: Vec<str>) -> AbiArgLoc {
+    // Alignment is not visible in the code. Take it from the configuration under test.
+    let align = if abi_config(abi).pack_narrow_stack { abi_scalar_bytes(k) } else { 8 }
+    let fp = abi_scalar_is_float(k)
+    if body.is_empty() { return if fp { .FpReg(0) } else { .GpReg(0) } }
+    let parts = body[0].split(" ")
+    let op = parts[0].clone()
+    let from = parts[1].clone()
+    if abi_is_x64(abi) {
+        let src = from.replace(",", "")
+        if src.contains("(%rsp)") {
+            let size = if op.ends_with("bl") { 1u64 } else if op.ends_with("wl") { 2 }
+                else if op == "movl" || op == "movss" { 4 } else if op == "movq" || op == "movsd" { 8 } else { 0 }
+            return .Stack { byte_off: abi_digits(src) - 8, size, align }
+        }
+        if src.starts_with("%xmm") { return .FpReg(abi_digits(src)) }
+        let regs: Vec<str> = if abi is .SysvX64 { ["di", "si", "dx", "cx", "r8", "r9"] } else { ["cx", "dx", "r8", "r9"] }
+        for i in 0..regs.len() { if src.contains(regs[i]) { return .GpReg(i) } }
+    } else {
+        if body[0].contains("[sp") {
+            let at = body[0].split("[sp")
+            let size = if op == "ldrb" || op == "ldrsb" { 1u64 } else if op == "ldrh" || op == "ldrsh" { 2 }
+                else if from.starts_with("w") || from.starts_with("s") { 4 } else { 8 }
+            return .Stack { byte_off: abi_digits(at[1]), size, align }
+        }
+        // `mov.16b v0, v3` on Darwin and `fmov s0, s3` or `mov w0, w3` elsewhere.
+        let reg = parts[2].replace(",", "").split(".")[0].clone()
+        return if fp { .FpReg(abi_digits(reg)) } else { .GpReg(abi_digits(reg)) }
+    }
+    .GpReg(99)
+}
+
+// SP adjustment made by the first instruction of a caller, which covers the outgoing
+// arguments and any saved link register. A push or a pre-indexed store saves only that.
+priv fn abi_reserved(abi: AbiKind, body: Vec<str>) -> u64 {
+    let parts = body[0].split(" ")
+    if abi_is_x64(abi) { if parts[0] == "subq" { abi_digits(parts[1]) } else { 8 } }
+    else { if parts[0] == "sub" { abi_digits(parts[3]) } else { 16 } }
+}
+
+@timeout(ms: 120000)
+test "Generated ABI placement matches clang on Apple, Linux and Windows targets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_abi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sigs = abi_signatures()
+        let src = abi_probe_source(sigs)
+        for abi in abi_kinds() {
+            let bodies = abi_compile(abi, tmp.path(), src)?
+            let words = 0u64
+            let stacked = 0u64
+            for s in 0..sigs.len() {
+                let kinds = abi_words(sigs[s])
+                let locs = abi_locs(abi, sigs[s])
+                assert locs.len() == kinds.len()
+                let end = abi_config(abi).shadow_space_bytes
+                for w in 0..locs.len() {
+                    let body = bodies.get("get_${s}_$w")?
+                    let seen = abi_observed(abi, kinds[w], body)
+                    if seen != locs[w] {
+                        std.sys.Stdio.eprintln("${abi} signature $s word $w ${kinds[w]}: clang $seen, Lean ${locs[w]}\n${std.text.join(body, "\n")}")
+                        assert false
+                    }
+                    words += 1
+                    if seen is .Stack { byte_off, align, .. } {
+                        stacked += 1
+                        end = std.num.max(end, byte_off + align)
+                    }
+                }
+                // On x86-64 the pushed return address supplies 8 of the bytes that align SP.
+                let frame = abi_frame_bytes(abi, sigs[s])
+                assert frame == lang_align_up(end, 16)
+                let want = if abi_is_x64(abi) { lang_align_up(end + 8, 16) - 8 } else { frame + 16 }
+                let reserved = abi_reserved(abi, bodies.get("call_$s")?)
+                if reserved != want {
+                    std.sys.Stdio.eprintln("${abi} signature $s: clang reserves $reserved, Lean $want")
+                    assert false
+                }
+            }
+            assert stacked >= 100
+            std.sys.Stdio.eprintln("${abi_triple(abi)}: $words words ($stacked on the stack) and ${sigs.len()} frames match clang")
+        }
+    }
+}
+
+priv fn abi_tail(abi: AbiKind, params: Vec<AbiParamShape>, skip: u64) -> Vec<AbiArgLoc> {
+    let all = abi_locs(abi, params)
+    all.slice(skip, all.len())
+}
+
+test "Generated ABI placement keeps the Apple M4 and Linux reproducers" {
+    let u32s = abi_repeat(.Scalar(.U32), 10)
+    assert abi_tail(.DarwinArm64, u32s, 8) == [.Stack { byte_off: 0, size: 4, align: 4 }, .Stack { byte_off: 4, size: 4, align: 4 }]
+    assert abi_tail(.LinuxArm64, u32s, 8) == [.Stack { byte_off: 0, size: 4, align: 8 }, .Stack { byte_off: 8, size: 4, align: 8 }]
+    let narrow = abi_join(abi_repeat(.Scalar(.U64), 8), [.Scalar(.U32), .Scalar(.U8), .Scalar(.Bool)])
+    assert abi_tail(.DarwinArm64, narrow, 8) == [.Stack { byte_off: 0, size: 4, align: 4 },
+        .Stack { byte_off: 4, size: 1, align: 1 }, .Stack { byte_off: 5, size: 1, align: 1 }]
+    assert abi_tail(.LinuxArm64, narrow, 8) == [.Stack { byte_off: 0, size: 4, align: 8 },
+        .Stack { byte_off: 8, size: 1, align: 8 }, .Stack { byte_off: 16, size: 1, align: 8 }]
+    for abi in [AbiKind.LinuxArm64, AbiKind.DarwinArm64] {
+        let split = abi_place_params(abi, abi_join(abi_repeat(.Scalar(.U64), 7), [.Slice]))[7]
+        assert split == AbiParamLoc { primary: .GpReg(7), aux: .Some(.Stack { byte_off: 0, size: 8, align: 8 }) }
+        let slices = abi_join(abi_repeat(.Slice, 5), [.Scalar(.U64)])
+        assert abi_tail(abi, slices, 8) == [.Stack { byte_off: 0, size: 8, align: 8 }, .Stack { byte_off: 8, size: 8, align: 8 },
+            .Stack { byte_off: 16, size: 8, align: 8 }]
+        assert abi_frame_bytes(abi, slices) == 32
+    }
+}

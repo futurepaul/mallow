@@ -70,9 +70,9 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
             if row.0.ends_with("raytracer.mlw") { assert count == 24 }
             procs += count
         }
-        assert ghosts == 34
-        assert procs == 306
-        assert insns == 40625
+        assert ghosts == 2
+        assert procs == 307
+        assert insns == 40563
     }
 }
 
@@ -1914,6 +1914,10 @@ test "scalar float IEEE C11 oracle on Lean-checked SSE2 and AVX2 objects" {
                 assert dump.contains("vmovsd") && dump.contains("vdivss")
             } else {
                 assert !dump.contains("\tv")
+                assert dump.contains("movaps")
+                for line in dump.lines() {
+                    if line.contains("movss") || line.contains("movsd") { assert line.contains("(") || line.contains("[") }
+                }
                 for pr in xm.procs {
                     let layout = encode_x86_proc_bytes(pr)?
                     for pc in layout.offsets {
@@ -1941,7 +1945,7 @@ test "scalar float encodings match GNU as byte for byte in high XMM and GPR bank
         let ir = c_test_ir("target x86_64(+avx2); export proc probe(a:u64,b:u64,c:u64,d:u64,p:mut ptr<u64>) {}")
         let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
         let body: Vec<mallow.isa.MachInsn> = []
-        let ops: Vec<mallow.isa.MachSseOp> = [.Movss,.Movsd,.Addss,.Addsd,.Subss,.Subsd,.Mulss,.Mulsd,
+        let ops: Vec<mallow.isa.MachSseOp> = [.Movaps,.Movss,.Movsd,.Addss,.Addsd,.Subss,.Subsd,.Mulss,.Mulsd,
             .Divss,.Divsd,.Minss,.Minsd,.Maxss,.Maxsd,.Sqrtss,.Sqrtsd,.Cvtss2sd,.Cvtsd2ss,.Ucomiss,.Ucomisd]
         let regs: Vec<mallow.isa.MachReg> = [.R8,.R9,.R10,.R11,.R12,.R13,.R14,.R15]
         for i in 0..regs.len() {
@@ -2186,5 +2190,73 @@ test "division by max and guarded unsigned low word certify in Lean" {
             let _ = verified_probe("target x86_64; export proc f(x:$ty,d:$ty)->$ty { return x / max(d, 1); }")?
         }
         let _ = verified_probe("target x86_64; export proc f(x:u32,d:u32)->u32 { if d != 0 { return x / d; } return 0; }")?
+    }
+}
+
+test "native disjoint views and typed fork-join match the C oracle on one and eight threads" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_parallel_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for name in ["d_split", "split_views", "par_bands"] {
+            let src = std.sys.Fs.read_text("../tests/corpus/$name.mlw")?
+            let xm = verified_probe(src)?
+            std.sys.Fs.write("$dir/$name.o", deterministic_object(xm)?)?
+            if name == "par_bands" {
+                let ir = c_test_ir(src)
+                std.sys.write_text("$dir/kernel.h", generate_c_header(ir, name))?
+                std.sys.write_text("$dir/abi.s", emit_abi_fingerprint_asm(ir, name))?
+            }
+        }
+        std.sys.write_text("$dir/main.c", std.sys.Fs.read_text("../tests/csrc/parallel.c")?)?
+        c_test_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Werror", "-pthread", "main.c", "d_split.o",
+            "split_views.o", "par_bands.o", "abi.s", "-o", "live"])?
+        c_test_run(dir, "$dir/live", [])?
+    }
+}
+
+test "mixed-width binary and compound operators match a C11 matrix in both operand orders" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = std.sys.Fs.read_text("../tests/corpus/mixed_width.mlw")?
+        src.push("""
+            export proc mask32(a:i32) -> i32 { return a & 0xFF; }
+            export proc shift32(a:u32, rcx:u64) -> u64 { return a << rcx; }
+            export proc shift_right(a:u32, rcx:u64) -> u64 { return a >> rcx; }
+            """)
+        for sign in ["u", "i"] {
+            for l in [8u32, 16, 32, 64] {
+                for r in [8u32, 16, 32, 64] {
+                    if l == r { continue }
+                    let a = "$sign$l"
+                    let b = "$sign$r"
+                    let w = if l > r { a.clone() } else { b.clone() }
+                    let prefix = "export proc ${a}_${b}_"
+                    let args = "(a:$a, b:$b)"
+                    for (name, op) in [("add", "+"), ("sub", "-"), ("mul", "*"), ("and", "&"), ("or", "|"), ("xor", "^")] {
+                        src.push("$prefix$name$args -> $w { return a $op b; }\n")
+                        if op != "*" {
+                            src.push("$prefix${name}_eq$args -> $a { lease x:$a = a; x $op= b; return x; }\n")
+                        }
+                    }
+                    for (name, op) in [("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">="), ("eq", "=="), ("ne", "!=")] {
+                        src.push("$prefix$name$args -> bool { return a $op b; }\n")
+                    }
+                    for name in ["min", "max"] {
+                        src.push("$prefix$name$args -> $w { return $name(a, b); }\n")
+                    }
+                }
+            }
+        }
+        let xm = verified_probe(src)?
+        let ir = c_test_ir(src)
+        let tmp = std.r#test.TempDir.with_prefix("mw_mixed_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/direct.o", deterministic_object(xm)?)?
+        std.sys.write_text("$dir/kernel.h", generate_c_header(ir, "mixed"))?
+        std.sys.write_text("$dir/abi.s", emit_abi_fingerprint_asm(ir, "mixed"))?
+        std.sys.write_text("$dir/main.c", std.sys.Fs.read_text("../tests/csrc/mixed_width.c")?)?
+        c_test_run(dir, "cc", ["-std=c11", "-O1", "-Wall", "-Werror", "main.c", "direct.o", "abi.s", "-o", "live"])?
+        c_test_run(dir, "$dir/live", [])?
     }
 }

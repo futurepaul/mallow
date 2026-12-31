@@ -182,6 +182,7 @@ test "MWP1 binds exported slice mutability, length pairing and stack argument wi
 // modules and declarations without safe procedures.
 priv fn x86_corpus() -> Vec<(str, u64, u64)> {
     [
+        ("../tests/corpus/c_ok.mlw", 1, 0),
         ("../tests/corpus/switchblade_search.mlw", 1, 0),
         ("../tests/corpus/switchblade_fast_search.mlw", 1, 0),
         ("../tests/corpus/mw_trusted_accel.mlw", 1, 0),
@@ -245,10 +246,9 @@ test "every safe x86 corpus procedure encodes a well-formed live Lean MachInsn s
             }
         }
         // Shared imports (e.g. http_proactor) are counted only once.
-        assert checked == 306
-        // Folding arithmetic limits removes eight instructions. One loop
-        // needs a separate ABI entry. Five prologues clear stack slots.
-        assert instructions == 40625
+        assert checked == 307
+        // Two ownership annotations in c_ok are zero-byte ghost instructions.
+        assert instructions == 40563
     }
 }
 
@@ -898,7 +898,7 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
                 }
             }
         }
-        assert modules == 29 && procs == 306 && decoded == 40591
+        assert modules == 30 && procs == 307 && decoded == 40561
         // Complete coverage of the remaining
         // instruction families in a reachable, straight-line procedure.
         let c = mallow.ir.compile_to_ir("target x86_64; global data: [u64; 8]; export proc f() {}", .None)
@@ -909,6 +909,7 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
         }
         let mem = mallow.isa.MachMem { addr, width: .W64 }
         let body: Vec<mallow.isa.MachInsn> = [
+            .AssertOrder { lhs: .Rdi, rhs: .Rdi, strict: false },
             .Nop, .Fence { op: .Lfence }, .Fence { op: .Sfence }, .Fence { op: .Mfence },
             .Xchg { w: .W64, lhs: .R8, rhs: .R9 },
             .StoreImm { w: .W64, mem, imm: -23 },
@@ -1465,4 +1466,41 @@ test "32 unrolled four-word loads retain a single checked base bound" {
     assert report.diags.is_empty() && report.elided_checks == 33
     let bad = mallow.ir.compile_to_ir(src.replace("+ 128", "+ 127"), .Some(.Ptx))
     assert mallow.diag.has_code(verify_module(bad.ir, VerifyConfig.default()).diags, "E0341")
+}
+
+test "borrowed io exits and mutable overlap are rejected even bypassing frontend replay" {
+    provide { std.sys.Host, MwCert } {
+        let overlap = """
+            proc two(x:mut slice<u8>,y:mut slice<u8>) {}
+            export proc run(m:u64,b:mut slice<u8>) {
+              if m <= b.len { two(b[..m], b[..]); }
+            }
+            """
+        for (src, code) in [
+            (std.sys.Fs.read_text("../tests/corpus/a_return_inflight.mlw")?, "E0346"),
+            (std.sys.Fs.read_text("../tests/corpus/b_touch.mlw")?, "E0346"),
+            (overlap.clone(), "E0348"),
+            (overlap.replace("m <= b.len", "8 <= b.len").replace("b[..m], b[..]", "b[0..5], b[4..8]"), "E0348"),
+            (overlap.replace("m <= b.len", "m > b.len").replace("b[..m], b[..]", "b[..m], b[m..]"), "E0341")
+        ] {
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, code)
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            let rep = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert check_cert_wire_inproc(public_policy_wire(c.ir), rep.cert_wire) is .Rejected
+        }
+        for src in [overlap.replace("b[..m], b[..]", "b[..m], b[m..]"),
+                    overlap.replace("mut slice", "slice"),
+                    overlap.replace("m <= b.len", "8 <= b.len").replace("b[..m], b[..]", "b[5..8], b[1..3]"),
+                    std.sys.Fs.read_text("../tests/corpus/c_ok.mlw")?,
+                    std.sys.Fs.read_text("../tests/corpus/d_split.mlw")?,
+                    std.sys.Fs.read_text("../tests/corpus/split_views.mlw")?] {
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty()
+            assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty()
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            assert mallow.emit.certify_with_lean(c.ir, xm, .Inproc).is_ok()
+        }
+    }
 }

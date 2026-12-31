@@ -116,7 +116,7 @@ structure VecMem where
 and leaves the upper lanes untouched. -/
 inductive SseOp where
   | movss | movsd | addss | addsd | subss | subsd | mulss | mulsd | divss | divsd
-  | minss | minsd | maxss | maxsd | sqrtss | sqrtsd | cvtss2sd | cvtsd2ss | ucomiss | ucomisd
+  | minss | minsd | maxss | maxsd | sqrtss | sqrtsd | cvtss2sd | cvtsd2ss | ucomiss | ucomisd | movaps
   deriving BEq, Repr
 
 inductive VecPureOp where
@@ -189,6 +189,7 @@ inductive MachInsn where
   | stackZero (bytes : UInt32)
   | adjRsp (delta : Int64)
   | callSafe (callee : UInt32) (io : Bool) (args : Array CallArg) (tailCall : Bool)
+  | assertOrder (lhs rhs : Reg) (strict : Bool)
   | ioSubmit (reg : Reg)
   | ioReclaim (reg : Reg)
   | vecLoadMasked (op : VecLoadOp) (dst : VecOperand) (mask : MaskReg) (zeroing : Bool) (mem : Mach.VecMem)
@@ -337,7 +338,7 @@ def sseOpWire := wireType% SseOp byte [
   4:subss(), 5:subsd(), 6:mulss(), 7:mulsd(),
   8:divss(), 9:divsd(), 10:minss(), 11:minsd(),
   12:maxss(), 13:maxsd(), 14:sqrtss(), 15:sqrtsd(),
-  16:cvtss2sd(), 17:cvtsd2ss(), 18:ucomiss(), 19:ucomisd()]
+  16:cvtss2sd(), 17:cvtsd2ss(), 18:ucomiss(), 19:ucomisd(), 20:movaps()]
 instance : WireField SseOp := sseOpWire.asField
 
 def vecPureOpWire := wireType% VecPureOp byte [
@@ -406,6 +407,7 @@ def machInsnWire := wireType% MachInsn word [
   0x0080:callSafe(callee, io, args, tailCall),
   0x0081:ioSubmit(reg),
   0x0082:ioReclaim(reg),
+  0x0083:assertOrder(lhs, rhs, strict),
   0x0090:vecLoad(op, aligned, dst, mem),
   0x0091:vecStore(op, aligned, src, mem),
   0x0092:gprToVec(op, dst, src, w),
@@ -556,6 +558,10 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   | .stackZero n => .stackZero n.toNat
   | .adjRsp d => .adjRsp d.toInt
   | .callSafe _ io args tail => .callSafe calleeName io (args.toList.map CallArg.toCheck) tail
+  | .assertOrder x y strict =>
+    let l := FactReg.mk .w64 x
+    let r := FactReg.mk .w64 y
+    .assertFact (if strict then .ltUnsigned l r else .leUnsigned l r)
   | .ioSubmit r => .ioSubmit r
   | .ioReclaim r => .ioReclaim r
   | .vecLoad _ a _ m => .vecLoad a m.toMem
@@ -705,6 +711,7 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   | .vecLoadMasked _ v k _ m | .vecStoreMasked _ v k m =>
     k != .k0 && v.w == .w512 && m.bytes == 64 && m.addr.valid
   | .kmovFromGpr .. => true
+  | .assertOrder x y _ => x != .rsp && y != .rsp
   | .movReg _ d _ | .movsxReg _ _ d _ | .cmovReg _ _ d _ | .aluReg _ _ d _
   | .incDec _ _ d | .unaryNot d | .neg _ d | .bswap _ d | .scalarReg _ _ d _
   | .bzhi _ d .. | .rotateCL _ _ d | .shlx _ d .. | .shrx _ d .. | .sarx _ d .. | .imulReg _ d _
@@ -795,6 +802,9 @@ private def sseResult (bank : VecBank) (op : SseOp) (d l r : VecOperand) (avx : 
   let sd := fun (v : Float) => scalarLane bank d upper true v.toBits
   let ss := fun (v : Float32) => scalarLane bank d upper false v.toBits.toUInt64
   match op with
+  | .movaps =>
+    let lane := (lhs &&& ~~~(0xffffffffffffffffffffffffffffffff#512)) ||| (rhs.truncate 128).zeroExtend 512
+    { bank := fun i => if i == d.index then lane else bank i }
   | .movss | .movsd => scalarLane bank d upper (op == .movsd) rhs.toNat.toUInt64
   | .addsd => sd (a + b) | .subsd => sd (a - b)
   | .mulsd => sd (a * b) | .divsd => sd (a / b)

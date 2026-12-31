@@ -588,6 +588,27 @@ priv fn fmt_block(m: Module, body: Vec<StmtId>, depth: u32, mut out: str) {
 
 priv fn fmt_stmt(m: Module, sid: StmtId, depth: u32, mut out: str) {
     let st = m.stmts[sid.idx.to_u64()]
+    if m.source_forms.get_view(sid.idx) is .Some(form) {
+        match form {
+            .Continuation => return
+            .Split { left, right, parent, midpoint } => {
+                push_indent(depth, mut out)
+                out.push("lease ($left, $right) = split($parent, ")
+                fmt_expr(m, midpoint, mut out)
+                out.push(");\n")
+            }
+            .Parallel { band, buffer, width, slot, scratch, body } => {
+                push_indent(depth, mut out)
+                out.push("par for $band in chunks($buffer, ")
+                fmt_expr(m, width, mut out)
+                out.push(")")
+                if !slot.is_empty() { out.push(" with $slot in $scratch") }
+                fmt_block(m, body, depth, mut out)
+                out.push("\n")
+            }
+        }
+        return
+    }
     if !(st.kind is .Label(_) | .InlineScope { .. }) { push_indent(depth, mut out) }
     match st.kind {
         .Lease { name, saved, ty, init } => {
@@ -897,6 +918,15 @@ priv fn fmt_expr(m: Module, eid: ExprId, mut out: str) {
             out.push("]")
         }
         .Call { callee, args } => {
+            if callee == ".slice" {
+                fmt_expr(m, args[0], mut out)
+                out.push("[")
+                fmt_expr(m, args[1], mut out)
+                out.push("..")
+                if args.len() == 3 { fmt_expr(m, args[2], mut out) }
+                out.push("]")
+                return
+            }
             if callee == ".raw" && args.len() == 1 {
                 fmt_expr(m, args[0], mut out)
                 out.push(".raw()")

@@ -48,6 +48,8 @@ proc sim_stage_request(kind: u64, dst: mut slice<u8>) -> count<u64> {
   return SIM_REQ_MISSING_LEN;
 }
 
+// Each call returns an action. The simulator supplies its result synchronously
+// on the next call, so no submitted borrow crosses a procedure boundary.
 io proc sim_finish_send(h: mut ptr<ConnHeader>, rx: mut slice<u8>, tx: mut slice<u8>) -> count<u64> {
   lease saved sh: mut ptr<ConnHeader> = h;
   lease saved tx_n: count<u64> = 0;
@@ -55,15 +57,11 @@ io proc sim_finish_send(h: mut ptr<ConnHeader>, rx: mut slice<u8>, tx: mut slice
   lease rem: i64 = 0;
 
   act = http_conn_step(hdr: sh, rx: rx, tx: tx, cqe_res: 16);
-  io_reclaim(comp: sh, buf: rx);
-  io_reclaim(buf: tx);
   check act == ACT_SEND;
   tx_n = sh.tx_len;
   rem = tx_n;
   rem -= 16;
   act = http_conn_step(hdr: sh, rx: rx, tx: tx, cqe_res: rem);
-  io_reclaim(comp: sh, buf: rx);
-  io_reclaim(buf: tx);
   check act == ACT_RECV;
   return tx_n;
 }
@@ -86,34 +84,24 @@ export io proc sim_http_step(step: u64, seed: u64, rx: mut slice<u8>, tx: mut sl
   h.keep_alive = 1;
 
   act = http_conn_step(hdr: h, rx: rx, tx: tx, cqe_res: 0);
-  io_reclaim(comp: h, buf: rx);
-  io_reclaim(buf: tx);
   check act == ACT_RECV;
 
   act = http_conn_step(hdr: h, rx: rx, tx: tx, cqe_res: 10);
-  io_reclaim(comp: h, buf: rx);
-  io_reclaim(buf: tx);
   check act == ACT_RECV;
 
   rem = req_n;
   rem -= 10;
   act = http_conn_step(hdr: h, rx: rx, tx: tx, cqe_res: rem);
-  io_reclaim(comp: h, buf: rx);
-  io_reclaim(buf: tx);
   acc ^= act;
 
   if act == ACT_TIMEOUT {
     r = sim_clock_ns();
     acc ^= r;
     act = http_conn_step(hdr: h, rx: rx, tx: tx, cqe_res: 0);
-    io_reclaim(comp: h, buf: rx);
-    io_reclaim(buf: tx);
   }
   check act == ACT_SEND;
 
   r = sim_finish_send(h: h, rx: rx, tx: tx);
-  io_reclaim(comp: h, buf: rx);
-  io_reclaim(buf: tx);
   acc ^= r;
   return acc;
 }

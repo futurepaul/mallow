@@ -142,6 +142,7 @@ priv struct PendingFixup {
 }
 
 priv struct X86ProcBuilder {
+    reversed_views: Set<u64>
     index: mallow.ir.ModuleIndex
     pr: mallow.ir.IrProc
     has_bmi2: bool
@@ -188,6 +189,7 @@ pub fn lower_to_x86(
     }
 
     let elisions = mallow.verify.assertion_elisions(ir)
+    let orientations = mallow.verify.view_orientations(ir)
     let procs: Vec<X86Proc> = []
     let has_gpu = false
     for i in 0..ir.procs.len() {
@@ -202,7 +204,8 @@ pub fn lower_to_x86(
             cg.local_stack[i],
             cg.total_stack[i],
             cg.ranks[i],
-            elisions.get_cloned(pr.name) ?? Set.new()
+            elisions.get_cloned(pr.name) ?? Set.new(),
+            orientations.get_cloned(pr.name) ?? Set.new()
         ) catch {
             X86LowerError { message } => fail X86LowerError { message: "proc '${pr.name}': $message" }
         }
@@ -478,7 +481,7 @@ priv fn x86_op_aux_uses_mask(op: mallow.ir.IrOp, params: Vec<Option<u32>>) -> u6
         | .VecLoad4 { .. } | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. }
         | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .ScalarBitOp { .. }
         | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .GpuWait | .InlineAsm { .. }
-        | .CheckAssert { .. } | .Return { value: .None } => 0
+        | .CheckAssert { .. } | .ViewCall { .. } | .ViewCheck { .. } | .Return { value: .None } => 0
     }
 }
 
@@ -594,7 +597,7 @@ priv fn x86_fold_integer(
 
 // Use the same allocator as emission, without recursively verifying assertions.
 pub fn x86_frame_depth(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>) -> Option<u32> {
-    let lowered: Option<X86Proc> = try lower_proc_x86(idx, pr, 0, 0, 0, elided)
+    let lowered: Option<X86Proc> = try lower_proc_x86(idx, pr, 0, 0, 0, elided, Set.new())
     if lowered is .Some(x) { .Some(x.real_sp_depth) } else { .None }
 }
 
@@ -604,7 +607,8 @@ priv fn lower_proc_x86(
     local_stack: u32,
     total_stack: u32,
     call_rank: u32,
-    elided: Set<u64>
+    elided: Set<u64>,
+    reversed_views: Set<u64>
 ) -> X86Proc fails { X86LowerError } {
     let has_calls = false
     let has_le_load = false
@@ -2057,6 +2061,7 @@ priv fn lower_proc_x86(
     }
 
     let b = X86ProcBuilder {
+        reversed_views: reversed_views.clone()
         index: idx.clone()
         pr: pr.clone()
         has_bmi2: idx.has_feature("bmi2")
@@ -2634,7 +2639,7 @@ priv fn emit_single_home_move(mut b: X86ProcBuilder, src: ValHome, dst: ValHome)
                 // including both widths in a mixed XMM permutation cycle.
                 if b.index.has_avx() {
                     b.insns.push(.VecPure { op: .RRR { op: .Vmovsd, dst: d, lhs: d, rhs: v } })
-                } else { sse(mut b, .Movsd, d, v) }
+                } else { sse(mut b, .Movaps, d, v) }
             } else {
                 let r = load_home_to_reg(mut b, src, .Rax)
                 store_reg_to_home(mut b, r, dst)
@@ -3139,7 +3144,7 @@ priv fn float_binary_x86(mut b: X86ProcBuilder, op: mallow.isa.MachSseOp, d: u32
         // Legacy SSE overwrites its left operand. A dying right operand
         // can share the destination, including for noncommutative ops.
         if dst == rhs && dst != lhs { dst = b.fp_scratch[1] }
-        if dst != lhs { sse(mut b, if b.pr.vals[d.to_u64()].ty is .Prim(.F64) { .Movsd } else { .Movss }, dst, lhs) }
+        if dst != lhs { sse(mut b, .Movaps, dst, lhs) }
         sse(mut b, op, dst, rhs)
     }
     emit_single_home_move(mut b, .Xmm(dst), home)
@@ -3189,7 +3194,7 @@ priv fn float_cast_x86(mut b: X86ProcBuilder, d: u32, s: u32) {
         // Subtracting 2^63 is exact throughout the upper half. Restore
         // the high bit after truncating the reduced signed value.
         fp_const(mut b, dbl, aux, if dbl { 0x43e0000000000000 } else { 0x5f000000 })
-        sse(mut b, if dbl { .Movsd } else { .Movss }, tmp, x)
+        sse(mut b, .Movaps, tmp, x)
         sse(mut b, if dbl { .Subsd } else { .Subss }, tmp, aux)
         fp_to_int(mut b, dbl, .W64, .R10, tmp)
         b.insns.push(.MovImm { w: .W64, dst: .R11, imm: 0x8000000000000000u64.to_i64() })
@@ -3542,7 +3547,9 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 .Mul | .Div | .Rem | .Shl | .Shr | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or => .Add
             }
             let need_alu_post = (aop is .Add | .Sub) || (narrow_norm_for_ty(dst_ty) is .SextI32)
-            if b.val_const.get_cloned(rhs.idx) is .Some(imm) {
+            // Register ADD carries the exact difference relation for view indexing.
+            let view_index = !b.pr.views.is_empty() && b.pr.vals[dst.idx.to_u64()].name == "physical_index"
+            if !view_index && b.val_const.get_cloned(rhs.idx) is .Some(imm) {
                 if imm >= -2_147_483_648 && imm <= 2_147_483_647 {
                     load_home_into(mut b, lhs_home, dst_reg)
                     b.insns.push(.AluImm { op: aop, w: alu_w, dst: dst_reg, imm })
@@ -3551,7 +3558,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                     return
                 }
             }
-            if aop is .Add | .And | .Or | .Xor {
+            if !view_index && (aop is .Add | .And | .Or | .Xor) {
                 if b.val_const.get_cloned(lhs.idx) is .Some(imm) {
                     if imm >= -2_147_483_648 && imm <= 2_147_483_647 {
                         load_home_into(mut b, rhs_home, dst_reg)
@@ -4099,6 +4106,13 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
         }
         .GpuWait => {
             emit_call(mut b, "mw_gpu_wait", true, [], false)
+        }
+        .ViewCall { .. } => {}
+        .ViewCheck { lhs, rhs, strict, alternative } => {
+            let pair = if b.reversed_views.contains(oi) { alternative ?? (lhs, rhs) } else { (lhs, rhs) }
+            let l = load_home_to_reg(mut b, b.homes[pair.0.idx.to_u64()].primary, .Rax)
+            let r = load_home_to_reg(mut b, b.homes[pair.1.idx.to_u64()].primary, .R10)
+            b.insns.push(.AssertOrder { lhs: l, rhs: r, strict })
         }
         .IoSubmit { args } => {
             for a in args {
@@ -5072,6 +5086,7 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, globals: Vec<X86G
             let m = if tail_call { "jmp" } else { "call" }
             "$m ${pr.callee_symbols[callee.to_u64()]}"
         }
+        .AssertOrder { .. } => "# view proof"
         .IoSubmit { .. } => "nop # io_submit"
         .IoReclaim { .. } => "nop # io_reclaim"
         .Trap => "ud2"

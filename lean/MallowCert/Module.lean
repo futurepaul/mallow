@@ -240,15 +240,13 @@ def separated (a e : AbsState) (c : ProcBundle) : Bool :=
     | none => false
     | some j => a.liveRegs.contains j && (!c.io || ρ.inverse j == some i)
 
-/-- An I/O procedure may retain any parameter. Only non-retained globals
-    have a guaranteed ownership postcondition on such a return. -/
+/-- Caller borrows are synchronous even for I/O. Only explicitly retained
+    globals may be absent on return. -/
 def ioPost (b c : ProcBundle) (pc : Nat) (ρ : RegionMap) : Bool :=
-  !c.io || match b.cert.invs[pc+1]? with
+  match b.cert.invs[pc+1]? with
   | none => false
   | some post => post.liveRegs.all fun j =>
-    match ρ.inverse j with
-    | none => true
-    | some i => c.cert.globals.any fun g => g.rid == i
+    (ρ.inverse j).all fun i => !c.retained.contains i
 
 def globalsAvailable (b : ProcBundle) (globals : List GlobalSpec) (a : AbsState) : Bool :=
   globals.all fun g => b.cert.globals.any (· == g) && a.liveRegs.contains g.rid
@@ -297,11 +295,22 @@ def externalPost (m : ProgramModule) (b : ProcBundle) (pc : Nat) (io : Bool) : B
     | none => false
     | some post => m.linkGlobals.all fun g => !post.liveRegs.contains g.rid)
 
+/-- A typed executor has the same SysV argument layout as its certified
+    worker. Word zero is a positive chunk width at dispatch and an index
+    at worker entry. The host must narrow mutable regions and join before
+    returning. No other opaque import acquires a pointer ABI. -/
+def executorReady (m : ProgramModule) (b : ProcBundle) (a : AbsState)
+    (pc : Nat) (name : String) (io : Bool) (args : List CallArgCheck) : Bool :=
+  !io && decide (0 < (a.getInterval (a.regVals .rdi)).lo.toNat) &&
+    m.procs.any fun w => w.exported && !w.io && w.cert.globals.isEmpty &&
+      name == "mw_par_for_" ++ w.name && checkTarget b pc a false args w
+
 def linked (m : ProgramModule) (b : ProcBundle) (a : AbsState)
     (pc : Nat) (name : String) (io : Bool) (args : List CallArgCheck) (tailCall : Bool) : Bool :=
   validCallFrame b pc a.spDelta tailCall && (!io || b.io) &&
   match m.procs.find? (·.name == name) with
-  | none => m.imports.contains (name, io) && args.all (fun arg => decide (arg = .scalar)) &&
+  | none => m.imports.contains (name, io) &&
+      ((!name.startsWith "mw_par_for_" && args.all (fun arg => decide (arg = .scalar))) || executorReady m b a pc name io args) &&
       globalsAvailable b m.linkGlobals a && externalPost m b pc io
   | some c => checkTarget b pc a io args c
 
@@ -328,7 +337,7 @@ def checkLink (m : ProgramModule) (b : ProcBundle) (pc : Nat) : Bool :=
     match ins with
     | .callSafe name io args tailCall result => linked m b a pc name io args tailCall &&
         decide (result = m.resultOf name)
-    | .ret => (b.io || e.liveRegs.all (fun id => a.liveRegs.contains id)) &&
+    | .ret => (e.liveRegs.all (fun id => b.retained.contains id || a.liveRegs.contains id)) &&
         b.cert.globals.all (fun g => b.retained.contains g.rid || a.liveRegs.contains g.rid) &&
         checkReturn a b.result
     | .nop | .assertFact .. | .movReg .. | .movImm .. | .movzxReg .. | .movzxMem ..
@@ -749,11 +758,11 @@ theorem formalValid {b : ProcBundle} {s a env arg}
     (hc : checkCallArg b.cert.maxRid a arg = true) : argValid b s arg = true := by
   exact checkCallArg_sound hs hc
 
-/-- A normal return restores the entry registers and frame. Non-I/O
-    procedures also return every initially live region to the caller. -/
+/-- A normal return restores the entry registers and frame. Every procedure
+    returns all borrows except policy-listed retained globals. -/
 def returnsCleanly (b : ProcBundle) (s : MachineState) : Prop :=
   s.mem.spDelta = 0 ∧ (∀ r ∈ Reg.saved, s.regs.get r = s.entry.get r) ∧
-  (b.io = false → ∀ e, b.cert.invs[0]? = some e → ∀ id ∈ e.liveRegs,
+  (∀ e, b.cert.invs[0]? = some e → ∀ id ∈ e.liveRegs, id ∉ b.retained →
     ∃ reg, s.mem.regions id = some reg ∧ reg.alive = true ∧ reg.inFlight = false) ∧
   (∀ g ∈ b.cert.globals, g.rid ∉ b.retained →
     ∃ reg, s.mem.regions g.rid = some reg ∧ reg.alive = true ∧ reg.inFlight = false) ∧
@@ -777,10 +786,10 @@ theorem return_sound {m : ProgramModule} {b : ProcBundle} {s : MachineState} {a 
   refine ⟨hs.spDelta.trans ret.1, ?_, ?_, ?_, ?_⟩
   · intro r h
     rw [hs.regVals, ret.2 r h, hs.saved r (Reg.mem_all r)]
-  · intro pureProc e he id hid
-    simp only [checkLink, hr, ha, he, pureProc, Bool.false_or, Bool.and_eq_true, List.all_eq_true,
+  · intro e he id hid hfree
+    simp only [checkLink, hr, ha, he, Bool.or_eq_true, Bool.and_eq_true, List.all_eq_true,
       List.contains_iff_mem] at hl
-    obtain ⟨_, reg, hr, alive, nf, _⟩ := hs.liveRegs id (hl.1.1 id hid)
+    obtain ⟨_, reg, hr, alive, nf, _⟩ := hs.liveRegs id ((hl.1.1 id hid).resolve_left hfree)
     exact ⟨reg, hr, alive, nf⟩
   · intro g hg hfree
     cases he : b.cert.invs[0]? with
@@ -806,7 +815,8 @@ def moduleSafe (m : ProgramModule) : Nat → ProcBundle → MachineState → Pro
     (b.prog[s.pc]? = some .ret → returnsCleanly b s) ∧
     (∀ name io args tailCall result, b.prog[s.pc]? = some (.callSafe name io args tailCall result) →
       validCallFrame b s.pc s.mem.spDelta tailCall = true ∧ (io = true → b.io = true) ∧
-      (((name, io) ∈ m.imports ∧ (∀ arg ∈ args, arg = .scalar) ∧
+      (((name, io) ∈ m.imports ∧ ((∀ arg ∈ args, arg = .scalar) ∨
+        ∃ a, b.cert.invs[s.pc]? = some a ∧ executorReady m b a s.pc name io args = true) ∧
         globalsLive m.linkGlobals s.mem ∧ externalPost m b s.pc io = true) ∨
       ∃ c ∈ m.procs, c.name = name ∧ c.io = io ∧
         ∃ e, c.cert.invs[0]? = some e ∧ requiresHold e s c ∧
@@ -867,7 +877,8 @@ theorem certifyModule_sound {m : ProgramModule} (h : certifyModule m = true) :
           left
           simp [hf, List.all_eq_true] at link
           obtain ⟨⟨⟨imported, scalar⟩, available⟩, post⟩ := link
-          exact ⟨imported, scalar, globalsAvailable_sound (b := b) hs available, post⟩
+          refine ⟨imported, ?_, globalsAvailable_sound (b := b) hs available, post⟩
+          exact scalar.imp (fun h => h.2) (fun ready => ⟨a, ha, ready⟩)
         | some c =>
           right
           have hc := List.mem_of_find?_eq_some hf
@@ -1180,21 +1191,10 @@ private theorem mapped_return_live {b c : ProcBundle} {a e pc io args post t j i
     (live : j ∈ post.liveRegs) (inv : (regionMap a e c).inverse j = some i) :
     ∃ r, t.mem.regions i = some r ∧ r.alive = true ∧ r.inFlight = false := by
   simp only [checkTarget, he, Bool.and_eq_true] at ht
-  obtain ⟨⟨⟨⟨_, sep⟩, _⟩, prop, out⟩, _⟩ := ht
-  have get := RegionMap.of_inverse inv
-  cases hio : c.io with
-  | false => exact clean.2.2.1 hio e he i (separated_get sep get).1
-  | true =>
-    simp only [ioPost, hio, Bool.not_true, Bool.false_or, hp, List.all_eq_true] at out
-    have g := out j live
-    simp only [inv, List.any_eq_true, beq_iff_eq] at g
-    obtain ⟨g, hg, rfl⟩ := g
-    rw [separated_global sep hg] at get
-    cases get
-    apply clean.2.2.2.1 g hg
-    simp only [propagates, hp, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at prop
-    intro retained
-    exact Bool.false_ne_true ((prop.2 _ retained).symm.trans (List.contains_iff_mem.mpr live))
+  obtain ⟨⟨⟨⟨_, sep⟩, _⟩, _, out⟩, _⟩ := ht
+  apply clean.2.2.1 e he i (separated_get sep (RegionMap.of_inverse inv)).1
+  simp only [ioPost, hp, List.all_eq_true] at out
+  simpa [inv] using out j live
 
 /-- RSP is frame-relative in MachineState. Restore the caller's base;
     every other general register comes from the actual return. -/
@@ -1587,7 +1587,7 @@ theorem certifyModule_callStack_sound {m : ProgramModule} {b : ProcBundle} {s : 
 /-! ## Regression checks
 
 One ordinary call and two tail jumps rename the same parameter three times.
-The leaf changes a global, submits the parameter, and returns a value
+The leaf changes a global, submits and reclaims the parameter, and returns a value
 different from both the initial RAX and the external call oracle. -/
 namespace CallStackTest
 
@@ -1599,7 +1599,7 @@ private def testEntry (i : Nat) : AbsState :=
 
 private def testPost (a : AbsState) : AbsState :=
   Reg.all.foldl (fun st r => if r.isCallerSaved then
-    st.writeFresh r Interval.full Tnum.unknown .scalar false else st) { a with liveRegs := [0] }
+    st.writeFresh r Interval.full Tnum.unknown .scalar false else st) a
 
 private def mkProc (name : String) (rank : Nat) (code : Array Insn) (invs : Array AbsState) : ProcBundle :=
   ⟨name, true, false, true, [], code, {
@@ -1622,11 +1622,11 @@ private def jumpP (name target : String) (rid rank : Nat) : ProcBundle :=
 
 private def leafP : ProcBundle :=
   let a := testEntry 4
-  let sent := { a with liveRegs := [0] }
-  let result := sent.writeFresh .rax Interval.full Tnum.unknown
+  let sent := { a with liveRegs := [0], pending := [4] }
+  let result := a.writeFresh .rax Interval.full Tnum.unknown
   mkProc "leaf" 0 #[.storeImm .w64 { base := some .rdi } 77,
-    .storeImm .w64 { global := some 0 } 42, .ioSubmit .rdi, .movImm .w64 .rax 123, .ret]
-    #[a, a, a, sent, result]
+    .storeImm .w64 { global := some 0 } 42, .ioSubmit .rdi, .ioReclaim .rdi, .movImm .w64 .rax 123, .ret]
+    #[a, a, a, sent, a, result]
 
 private def program : ProgramModule :=
   ⟨[], [global0], [rootP, jumpP "one" "two" 2 2, jumpP "two" "leaf" 3 1, leafP], 16⟩
@@ -1654,11 +1654,11 @@ private def runTest : Nat → ModuleState → Bool
     | .halted t =>
       t.pc == 3 && t.regs.get .rax == 123 && t.stackBytes 0 == 53 && t.slots 8 == some 65 &&
       (t.mem.regions 0).any (fun g => g.bytes 0 == 42 && !g.inFlight) &&
-      (t.mem.regions 1).any (fun r => r.bytes 0 == 77 && r.inFlight) &&
+      (t.mem.regions 1).any (fun r => r.bytes 0 == 77 && !r.inFlight) &&
       (t.mem.regions 5).any (fun r => r.bytes 0 == 17 && !r.inFlight)
     | _ => false
 
-#guard runTest 11 { cur := rootP, active := start }
+#guard runTest 12 { cur := rootP, active := start }
 
 private def roArgs (i j : Nat) : AbsState :=
   { testEntry i with liveRegs := [0, i, j], regCaps := fun r => match r with
@@ -1703,6 +1703,8 @@ private def ioCheck (next : Insn) : Bool :=
   let b := mkProc "io" 0 #[.ioSubmit .rdi, next, .ret] #[a, sent, a]
   certifyModule ⟨[], [global0], [b], 0⟩
 
+#guard !certifyModule ⟨[], [global0], [mkProc "escape" 0 #[.ioSubmit .rdi, .ret]
+  #[testEntry 1, { testEntry 1 with liveRegs := [0] }]], 0⟩
 #guard ioCheck (.ioReclaim .rdi)
 #guard !ioCheck (.ioSubmit .rdi)
 #guard !ioCheck (.storeImm .w64 { base := some .rdi } 9)

@@ -53,7 +53,9 @@ def matchesExport (p : PublicPolicy) (x : ExportPolicy) (b : ProcBundle) : Bool 
   | some e =>
     Reg.all.all (fun r => decide (e.regCaps r = x.cap r)) &&
     (entryRegions p x).all (fun id => decide (id < b.cert.maxRid)) &&
-    e.liveRegs.all (fun id => decide (id ∈ entryRegions p x))
+    e.liveRegs.all (fun id => decide (id ∈ entryRegions p x)) &&
+    (Reg.all.filterMap (regionOf ∘ x.cap) ++ x.callerArgs.filterMap (regionOf ∘ Slot.cap ∘ CallerArg.slot)).all
+      (fun id => e.liveRegs.contains id && !x.retained.contains id)
 
 /-- Exports are closed in both directions. Imports are an allowlist since
     not every declared extern need be used. The global table includes all
@@ -113,7 +115,7 @@ theorem checkModuleWithPolicy_sound {p : PublicPolicy} {m : ProgramModule}
   | none => simp [matchesExport, he] at matchB
   | some e =>
     simp only [matchesExport, he, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at matchB
-    obtain ⟨⟨⟨⟨⟨⟨⟨ex, name⟩, io⟩, args⟩, tr⟩, retained⟩, _⟩, ⟨caps, lt⟩, live⟩ := matchB
+    obtain ⟨⟨⟨⟨⟨⟨⟨ex, name⟩, io⟩, args⟩, tr⟩, retained⟩, _⟩, ⟨⟨caps, lt⟩, live⟩, _⟩ := matchB
     refine ⟨b, hb, ex, name, io, tr, retained, ?_⟩
     intro s words entry
     have checks := cert

@@ -1,0 +1,60 @@
+namespace mallow.syntax
+
+// Keep the worker call explicit. Only the first argument changes meaning at
+// dispatch. Each mutable formal must be supplied by one partition binder.
+priv fn parse_parallel(mut p: Parser) -> StmtId {
+    let span = advance(mut p).span
+    let _ = expect(mut p, .KwFor, "'for'")
+    let band = expect_ident_like(mut p, "chunk name")
+    let _ = expect(mut p, .KwIn, "'in'")
+    let chunks = expect_ident(mut p, "chunks")
+    let _ = expect(mut p, .LParen, "'('")
+    let buffer = expect_ident_like(mut p, "chunked buffer")
+    let _ = expect(mut p, .Comma, "','")
+    let width = parse_expr(mut p)
+    let _ = expect(mut p, .RParen, "')'")
+    let scratch = ""
+    let slot = ""
+    if peek_text(p) == "with" {
+        p.pos += 1
+        slot = expect_ident_like(mut p, "scratch binding")
+        let _ = expect(mut p, .KwIn, "'in'")
+        scratch = expect_ident_like(mut p, "scratch buffer")
+    }
+    let body = parse_block(mut p)
+    let valid = chunks == "chunks" && band != slot && body.len() == 1
+    let worker = ""
+    let args: Vec<ExprId> = [width]
+    let chunk_seen = false
+    let scratch_seen = false
+    if valid && p.module.stmts[body[0].idx.to_u64()].kind is .ExprStmt(e)
+        && p.module.exprs[e.idx.to_u64()].kind is .Call { callee, args: actuals } {
+        worker = callee.clone()
+        let values = actuals.clone()
+        for i in 0..values.len() {
+            let arg = p.module.exprs[values[i].idx.to_u64()].kind.clone()
+            if arg is .Field { base, field } && p.module.exprs[base.idx.to_u64()].kind is .Ident(n) && n == band {
+                if i == 0 && field == "index" { continue }
+                if i == 0 || field != "slice" || chunk_seen || scratch_seen { valid = false }
+                chunk_seen = true
+                let v = p.module.add_expr(Expr { kind: .Ident(buffer.clone()), span })
+                args.push(p.module.add_expr(Expr { kind: .Call { callee: ".chunk", args: [v] }, span }))
+            } else if i != 0 && arg is .Ident(name) && name == slot {
+                if scratch_seen { valid = false }
+                scratch_seen = true
+                let v = p.module.add_expr(Expr { kind: .Ident(scratch.clone()), span })
+                args.push(p.module.add_expr(Expr { kind: .Call { callee: ".scratch", args: [v] }, span }))
+            } else if i != 0 && arg is .Ident(_) | .IntLit { .. } | .BoolLit(_) | .FloatLit(_) {
+                args.push(values[i])
+            } else { valid = false }
+        }
+    } else { valid = false }
+    if !valid || !chunk_seen || scratch_seen != !slot.is_empty() {
+        p.diags.push(mallow.diag.Diag.at("E0348", span,
+            "par for requires one worker(band.index, ..., band.slice, ...) call with optional scratch after the chunk and no escaping control flow"))
+    }
+    let call = p.module.add_expr(Expr { kind: .Call { callee: ".par.$worker", args }, span })
+    let sid = p.module.add_stmt(Stmt { kind: .ExprStmt(call), span })
+    p.module.source_forms.insert(sid.idx, .Parallel { band, buffer, width, slot, scratch, body })
+    sid
+}

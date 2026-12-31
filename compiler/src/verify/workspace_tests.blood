@@ -306,7 +306,7 @@ test "workspace checks distinct parameter, result and nested field names across 
     }
 }
 
-test "Round 12 extern io submissions follow parameter positions and allow reclaim" {
+test "Borrowed submissions cannot escape even when an importer reclaims them" {
     let exporter = """
         export io proc send(first: mut slice<u8>, second: mut slice<u8>) {
           <IoSubmit buf={second} />
@@ -324,8 +324,8 @@ test "Round 12 extern io submissions follow parameter positions and allow reclai
     for (src, code) in [
         (importer.clone(), "E0346"),
         (importer.replace("extern io proc", "extern proc"), "E0511"),
-        (safe, ""),
-        (other, "")
+        (safe, "E0346"),
+        (other, "E0346")
     ] {
         let ws = check_workspace_sources([
             WorkspaceSource { path: "a.mlw", src: src.clone() },
@@ -365,8 +365,8 @@ test "Round 12 imported io ownership propagates through local and cross-module w
             WorkspaceSource { path: "io/relay.mlw", src: middle },
             WorkspaceSource { path: "io/leaf.mlw", src: leaf.clone() }
         ], .Some(.X86_64))
+        assert ws_has_code(ws.modules[2].verify_report.diags, "E0346")
         if reclaim {
-            assert ws.diags.is_empty()
             assert ws.modules[0].verify_report.procs[0].io_submitted_params.is_empty()
         } else {
             assert ws_has_code(ws.modules[0].verify_report.diags, "E0346")
@@ -475,4 +475,13 @@ test "typed dependency exports stay local in certified importer ELF and link alo
         let _ = elf_tool("cc", ["$dir/test.c", "$dir/0.o", "$dir/1.o", "-o", "$dir/test"])?
         let _ = elf_tool("$dir/test", [])?
     }
+}
+
+test "an imported inline body keeps its own diagnostic path and source" {
+    let ws = check_workspace_sources([
+        WorkspaceSource { path: "imp.mlw", src: "import \"_imp.mlw\"; export proc run(a:slice<u8>)->u8 { return read(a); }" },
+        WorkspaceSource { path: "_imp.mlw", src: "inline proc read(a:slice<u8>)->u8 {\n  return a[3];\n}" }
+    ], .Some(.X86_64))
+    assert ws_has_code(ws.diags, "E0341")
+    assert ws.error_details.any({ msg => msg.contains("_imp.mlw:2:") && msg.contains("return a[3];") })
 }

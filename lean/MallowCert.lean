@@ -1,4 +1,5 @@
 import MallowCert.Module
+import MallowCert.Spatial
 import MallowCert.Policy
 import MallowCert.Parser
 import MallowCert.Ffi

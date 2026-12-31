@@ -3,6 +3,7 @@
    uses a native evaluation of the closed LRAT verifier for each proof. -/
 import Lean
 import MallowCert.Module
+import MallowCert.Spatial
 import MallowCert.Policy
 import MallowCert.Wire
 import MallowCert.Object

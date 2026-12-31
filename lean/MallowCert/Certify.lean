@@ -721,13 +721,15 @@ def checkSlack (a : AbsState) (idx len needed : Nat) : Bool :=
   proveDiffLe idx len needed a.diffs ||
     decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval len).lo.toNat) ||
     a.diffs.any (fun e => e.lhs == idx && decide (needed ≤ e.offset) &&
-      decide ((a.getInterval e.rhs).hi ≤ (a.getInterval len).lo))
+      decide ((a.getInterval e.rhs).hi ≤ (a.getInterval len).lo)) ||
+    a.diffs.any (fun e => e.rhs == len &&
+      decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval e.lhs).lo.toNat + e.offset))
 
 theorem checkSlack_sound {maxRid globals s a env idx len needed}
     (hs : Satisfies maxRid globals s a env) (h : checkSlack a idx len needed = true) :
     (env idx).toNat + needed ≤ (env len).toNat := by
   simp only [checkSlack, Bool.or_eq_true, decide_eq_true_eq] at h
-  rcases h with (hd | hi) | edge
+  rcases h with ((hd | hi) | edge) | lower
   · exact proveDiffLe_sound env _ _ _ _ hs.diffs hd
   · have := BitVec.le_def.mp (hs.getInterval_sound idx).2
     have := BitVec.le_def.mp (hs.getInterval_sound len).1
@@ -740,6 +742,15 @@ theorem checkSlack_sound {maxRid globals s a env idx len needed}
     rw [ok.1.1] at hd
     have := BitVec.le_def.mp (BitVec.le_trans (hs.getInterval_sound e.rhs).2
       (BitVec.le_trans ok.2 (hs.getInterval_sound len).1))
+    omega
+
+  · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp lower
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+    have hd := hs.diffs e he
+    unfold DiffEdge.holds at hd
+    rw [ok.1] at hd
+    have := BitVec.le_def.mp (hs.getInterval_sound e.lhs).1
+    have := BitVec.le_def.mp (hs.getInterval_sound idx).2
     omega
 
 /-- Check if a `MemOp` access (`isWrite = false` load, `true` store) is provably safe. -/
@@ -900,16 +911,12 @@ def regionOf : RegCap → Option RegionId
   | .scalar | .rawPtr => none
   | .optPtr rid .. | .ptrRegion rid .. | .sliceRegion rid .. => some rid
 
-/-- I/O calls can retain the actual arguments. Global effects are checked
-    at the link boundary against the callee and the successor invariant. -/
-def callLive (a : AbsState) (io : Bool) (args : List CallArgCheck) : List RegionId :=
-  a.liveRegs.filter fun id => !(io && args.any fun arg =>
-    match arg with
-    | .scalar => false
-    | .ptrRegion r .. | .sliceRegion r .. => regionOf (a.regCaps r) == some id)
+/-- Calls return their borrows. The linker checks retained globals separately. -/
+def callLive (a : AbsState) (_io : Bool) (_args : List CallArgCheck) : List RegionId :=
+  a.liveRegs
 
-def callPending (a : AbsState) (io : Bool) (args : List CallArgCheck) : List RegionId :=
-  a.pending ++ if io then args.filterMap (fun arg => arg.ptr.bind fun r => regionOf (a.regCaps r)) else []
+def callPending (a : AbsState) (_io : Bool) (_args : List CallArgCheck) : List RegionId :=
+  a.pending
 
 /-- Mutable pointers must retain the same field protections at a call.
     A mutable byte slice cannot reinterpret a protected record. -/
@@ -3611,41 +3618,12 @@ theorem stepAluImmAbs_sound {maxRid globals s abs env op w dst imm}
       · exact hbase
 
 theorem callPending_sound {maxRid globals s abs env io args}
-    (hs : Satisfies maxRid globals s abs env) (ok : args.all (checkCallArg maxRid abs) = true) :
+    (hs : Satisfies maxRid globals s abs env) (_ok : args.all (checkCallArg maxRid abs) = true) :
     ∀ id ∈ callPending abs io args, id < maxRid ∧ ∃ r, s.mem.regions id = some r ∧
       (r.inFlight = true ∨ s.afterCall io args r.base = true) := by
   intro id hid
-  rcases List.mem_append.mp hid with old | new
-  · obtain ⟨lt, r, eq, flight⟩ := hs.pending id old
-    exact ⟨lt, r, eq, flight.imp_right fun h => by simp [MachineState.afterCall, h]⟩
-  cases io with
-  | false => simp at new
-  | true =>
-    simp only [↓reduceIte, List.mem_filterMap] at new
-    obtain ⟨arg, ha, h⟩ := new
-    have chk := List.all_eq_true.mp ok arg ha
-    cases hp : arg.ptr with
-    | none => simp [hp] at h
-    | some p =>
-      simp only [hp, Option.bind_some] at h
-      have addr : id < maxRid ∧ ∃ r, s.mem.regions id = some r ∧ s.regs.get p = r.base := by
-        have cap := hs.regCaps p
-        cases hc : abs.regCaps p <;> simp only [hc, regionOf, Option.some.injEq] at h cap
-        all_goals try contradiction
-        all_goals subst id
-        case optPtr =>
-          cases arg <;> simp [CallArgCheck.ptr] at hp
-          all_goals subst p; simp [checkCallArg, hc] at chk
-        case ptrRegion =>
-          obtain ⟨lt, r, eq, _, base, _⟩ := cap
-          exact ⟨lt, r, eq, base⟩
-        case sliceRegion =>
-          obtain ⟨lt, _, _, r, eq, _, base, _⟩ := cap
-          exact ⟨lt, r, eq, base⟩
-      obtain ⟨lt, r, eq, base⟩ := addr
-      refine ⟨lt, r, eq, Or.inr ?_⟩
-      simp only [MachineState.afterCall, Bool.true_and, Bool.or_eq_true, List.any_eq_true]
-      exact Or.inr ⟨arg, ha, by simp [hp, base]⟩
+  obtain ⟨lt, r, eq, flight⟩ := hs.pending id hid
+  exact ⟨lt, r, eq, flight.imp_right fun h => by simp [MachineState.afterCall, h]⟩
 
 /-- Helper for `callSafe` fold clobbering caller-saved registers. -/
 theorem callSafe_fold_sound {maxRid globals} {clobber : Reg → BitVec 64} :
@@ -4809,7 +4787,7 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
                 flags := trivial, rdxSignExt := trivial
                 maskPrefixes := by simp
                 pending := callPending_sound hs hargs
-                liveRegs := fun id h => hs.liveRegs id (List.mem_filter.mp h).1 }
+                liveRegs := hs.liveRegs }
             rcases callSafe_fold_sound (clobber := s.callOracle s.callCount) Reg.all _ _ env hwf0 hs0 with ⟨env', old, hs'⟩
             have hregs_eq :
                 (⟨fun r => if r ∈ Reg.all ∧ r.isCallerSaved then s.callOracle s.callCount r else s.regs.get r⟩ : RegFile)

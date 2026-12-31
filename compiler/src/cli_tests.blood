@@ -439,6 +439,13 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         let file = "$dir/probe.mlw"
         let find = std.sys.Fs.read_text("../examples/find_byte.mlw")?
         let swi = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
+        let wait = run_cli(bin, ["check", "--assumptions", "../tests/corpus/c_ok.mlw"], 0)?
+        assert wait.stdout.contains("<IoWait> assumes external completion") && !wait.stdout.contains("assumptions: none")
+        let launch = run_cli(bin, ["check", "--assumptions", "--target", "ptx", "../tests/corpus/gpu_swiglu_f32x4.mlw"], 0)?
+        assert launch.stdout.contains("assumptions: none (0 trust boundaries)\nlaunch preconditions (3):")
+        assert launch.stdout.contains("requires_align16")
+        let par = run_cli(bin, ["check", "--assumptions", "--certify-inproc", "../tests/corpus/par_bands.mlw"], 0)?
+        assert par.stdout.contains("[ParExecutor]") && par.stdout.contains("mw_par_for_raster_band")
         let cases: Vec<(str,str)> = [("x86_64","elf"), ("arm64","elf"), ("arm64","macho"), ("wasm32","wasm"), ("ptx","ptx")]
         for (target, format) in cases {
             let src = if target == "ptx" { swi } else { find }

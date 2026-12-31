@@ -1414,7 +1414,9 @@ test "vector definitions must reach every read across joins, loops and vzerouppe
 test "read-only views can alias but I/O ownership transfer requires a unique buffer" {
     let src = "io proc f(s:slice<u8>) { <IoSubmit buf={s} /> }"
     assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0346")
-    assert compile_and_verify(src.replace("s:slice", "s:mut slice"), .Some(.X86_64)).diags.is_empty()
+    let borrowed = src.replace("s:slice", "s:mut slice")
+    assert has_diag_code(compile_and_verify(borrowed, .Some(.X86_64)).diags, "E0346")
+    assert compile_and_verify(borrowed.replace("/> }", "/> <IoWait buf={s} /> }"), .Some(.X86_64)).diags.is_empty()
 }
 
 test "nested fields require each array bound, pool bound, tag and write permission" {
@@ -1492,4 +1494,78 @@ test "unsupported safe x86 rotate and crc32 instructions fail during check" {
         let r = compile_and_verify("target x86_64; proc f(x:u64,y:u64) { $op x,y; }", .None)
         assert r.diags.any { d => d.code == "E0302" && d.message.contains(op) && d.message.contains("allowlist") }
     }
+}
+
+test "parallel scopes reject unchecked widths, shared mutation and escaping control" {
+    let src = """
+        proc worker(i:u64, src:slice<u8>, dst:mut slice<u8>) { }
+        export proc launch(width:u64, data:mut slice<u8>, items:slice<u8>) {
+          if width > 0 {
+            par for b in chunks(data, width) { worker(b.index, items, b.slice); }
+          }
+        }
+        """
+    for bad in [src.replace("width > 0", "width >= 0"),
+                src.replace("items:slice", "items:mut slice"),
+                src.replace("worker(b.index", "return; worker(b.index"),
+                src.replace("worker(b.index", "break; worker(b.index"),
+                src.replace("worker(b.index", "continue; worker(b.index"),
+                src.replace("proc worker", "global g:[u8;1]; proc worker").replace("{ }", "{ g[0] = 42; }")] {
+        let c = mallow.ir.compile_to_ir(bad, .None)
+        assert !c.diags.is_empty() || !verify_module(c.ir, VerifyConfig.default()).diags.is_empty()
+    }
+}
+
+test "all integer backends widen bitwise inputs before the operation and preserve shift width" {
+    for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32, .Ptx] {
+        for ty in ["u8", "u16", "u32", "i8", "i16", "i32"] {
+            let wide = if ty.starts_with("i") { "i64" } else { "u64" }
+            let body = """
+                lease x:$ty = $ty(a);
+                lease y:$wide = $wide(b);
+                x &= y;
+                x |= y;
+                x ^= y;
+                lease v:$wide = (x | y) ^ (x & y);
+                lease t:u32 = a << rcx;
+                """
+            let src = if target is .Ptx {
+                "target ptx; gpu proc test(a:u32,b:u64,rcx:u64) workgroup(1) { $body }"
+            } else {
+                "export proc test(a:u32,b:u64,rcx:u64) -> $wide { $body return v; }"
+            }
+            let c = mallow.ir.compile_to_ir(src, .Some(target))
+            assert c.diags.is_empty()
+            let pr = c.ir.procs[0]
+            let checks = 0u32
+            for op in pr.ops {
+                if op is .BinOp { dst, op: .BitAnd | .BitOr | .BitXor, lhs, rhs } {
+                    for val in [dst, lhs, rhs] { assert pr.vals[val.idx.to_u64()].ty.display() == wide }
+                    checks += 1
+                }
+                if op is .BinOp { dst, op: .Shl, .. } {
+                    assert pr.vals[dst.idx.to_u64()].ty is .Prim(.U32)
+                    checks += 1
+                }
+            }
+            assert checks == 7
+        }
+    }
+}
+
+test "scratch capacity must match this exact partition and scratch cannot alias the output" {
+    let src = """
+        proc worker(i:u64, data:mut slice<u8>, s:mut slice<u8>) {}
+        export proc draw(fb:mut slice<u8>, scratch:mut slice<u8>) {
+          if chunk_count(fb, 4) <= scratch.len {
+            par for b in chunks(fb, 4) with s in scratch { worker(b.index, b.slice, s); }
+          }
+        }
+        """
+    assert compile_and_verify(src, .None).diags.is_empty()
+    for bad in [src.replace("chunk_count(fb, 4)", "chunk_count(fb, 8)"),
+                src.replace("chunk_count(fb, 4)", "1")] {
+        assert has_diag_code(compile_and_verify(bad, .None).diags, "E0341")
+    }
+    assert has_diag_code(compile_and_verify(src.replace("with s in scratch", "with s in fb"), .None).diags, "E0348")
 }

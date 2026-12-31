@@ -29,6 +29,10 @@ priv struct InlineTarget {
 }
 
 priv struct ProcLowerer {
+    views: Map<u32, SliceView> = Map.new()
+    parents: Map<u32, ValId> = Map.new()
+    view_stack: Vec<str> = []
+    completions: Vec<(str, str)> = []
     float_exprs: Map<u32, (u64, u64)> = Map.new()
     nominal: DistinctValues = DistinctValues {}
     unsigned_results: Set<u32> = Set.new()
@@ -95,6 +99,7 @@ pub fn lower_module(
     let diags = frozen.diags
     let idx = frozen.index
 
+    prepare_parallel(m, mut idx, mut diags)
     // Check direct proc-to-proc recursion and direct calls to `gpu proc` (E0356)
     check_proc_call_graph(m, idx, mut diags)
 
@@ -296,6 +301,8 @@ priv fn lower_proc(
         blocks
         ops: flat_ops
         op_spans: flat_spans
+        views: lo.views
+        completions: lo.completions
         edges: lo.edges
         requires_clauses: sig.requires_clauses
         ensures_clauses: sig.ensures_clauses
@@ -445,12 +452,23 @@ priv fn add_block_param(mut lo: ProcLowerer, bb: BlockId, name: str, ty: IrType,
 priv fn emit_op(mut lo: ProcLowerer, move op: IrOp) {
     let bi = lo.cur_bb.idx.to_u64()
     if !lo.block_terminated[bi] {
+        if !lo.views.is_empty() && !(op is .ViewCall { .. } | .Copy { .. } | .LoadSlice { .. }
+            | .StoreSlice { .. } | .LoadPoolField { .. } | .StorePoolField { .. }) {
+            for v in op.inputs() {
+                if lo.views.contains(v) {
+                    lo.diags.push(mallow.diag.Diag.at("E0348", lo.cur_span, "a borrowed view cannot escape or be used as a raw handle"))
+                }
+            }
+        }
         lo.block_ops[bi].push(move op)
         lo.block_spans[bi].push(lo.cur_span)
     }
 }
 
 priv fn emit_edge_args(mut lo: ProcLowerer, from: BlockId, to: BlockId, kind: EdgeKind, move args: Vec<ValId>) {
+    if !lo.views.is_empty() && args.any({ v => lo.views.contains(v.idx) }) {
+        lo.diags.push(mallow.diag.Diag.at("E0348", lo.cur_span, "cannot merge or reassign a borrowed view"))
+    }
     // Merges can be wired up after both predecessors have closed. Put the
     // conversion in the predecessor, never in the destination or current arm.
     for i in 0..std.num.min(args.len(), lo.block_params[to.idx.to_u64()].len()) {
@@ -611,6 +629,11 @@ priv fn bind_local(
     let dst = alloc_val(mut lo, name, ty, saved)
     tag_value(mut lo, dst, tag)
     if lo.val_global.get_cloned(src.idx) is .Some(gid) { lo.val_global.insert(dst.idx, gid) }
+    if ty.is_fat_handle() {
+        let parent = lo.parents.get_cloned(src.idx) ?? src
+        lo.parents.insert(dst.idx, parent)
+        if lo.views.get_cloned(src.idx) is .Some(view) { lo.views.insert(dst.idx, view) }
+    }
     if cast {
         emit_op(mut lo, .Cast { dst, src, to_ty: ty.clone() })
     } else {
@@ -1444,6 +1467,7 @@ priv fn lower_jsx(
             lo.diags.push(mallow.diag.Diag.at("E0202", sp, "IoWait requires a buf attribute"))
             return
         }
+        for v in arg_vals { lo.completions.push((tag.clone(), lo.vals[v.idx.to_u64()].name.clone())) }
         emit_op(mut lo, .IoReclaim { args: arg_vals })
         return
     }
@@ -1475,6 +1499,31 @@ priv fn fits_context(lo: ProcLowerer, id: mallow.syntax.ExprId, ty: IrType) -> b
     } else { return false }
     let mask = scalar_mask(ty.storage_bits().to_u64())
     n <= (if is_signed_scalar(ty) { mask >> 1 } else { mask })
+}
+
+// Preserve immediate masks. Casting a constant into a register would hide
+// the known bits from the machine verifier. Typed values always unify.
+priv fn binary_operands(mut lo: ProcLowerer, op: mallow.syntax.BinOp,
+    lhs: mallow.syntax.ExprId, rhs: mallow.syntax.ExprId, left: ValId, right: ValId,
+    sp: mallow.diag.Span) -> (ValId, ValId) {
+    if op is .BitAnd | .BitOr | .BitXor {
+        let ty = val_type(lo, left)
+        if is_integer_primitive(ty) && (fits_context(lo, rhs, ty)
+            || (integer_literal(lo.module, rhs) is .Some((n, false)) && n <= scalar_mask(ty.storage_bits().to_u64()))) {
+            return (left, right)
+        }
+        let rt = val_type(lo, right)
+        // A leading unsigned literal is still the left operand. In
+        // particular, 0 | i32(-1) must retain all 64 sign-extended bits.
+        if is_integer_primitive(ty) && is_integer_primitive(rt) && is_signed_scalar(ty) != is_signed_scalar(rt) {
+            // Bit patterns of equal width keep the destination representation.
+            // Widen the narrower value using its own sign before combining bits.
+            if ty.storage_bits() == rt.storage_bits() { return (left, right) }
+            if ty.storage_bits() > rt.storage_bits() { return (left, convert(mut lo, right, ty)) }
+            return (convert(mut lo, left, rt), right)
+        }
+    }
+    arithmetic_operands(mut lo, lhs, rhs, left, right, sp)
 }
 
 priv fn arithmetic_operands(
@@ -1600,7 +1649,7 @@ priv fn nested_address(mut lo: ProcLowerer, eid: mallow.syntax.ExprId) -> Option
         path.truncate(path.len() - 1)
         let v = lower_expr(mut lo, index)
         check_pool_tag(val_type(lo, v), layout_name, lo.cur_span, mut lo.diags)
-        pool_index = .Some(v)
+        pool_index = .Some(physical_index(mut lo, base, v))
         layout_name.clone()
     } else if root_ty is .Ptr { target_name, is_bare: false, .. } {
         // Keep ordinary pointer-array accesses in their compact indexed form.
@@ -1813,8 +1862,8 @@ priv fn lower_assign(
         let (left, right) = if (bop is .Add | .Sub) && is_integer_primitive(lhs_ty)
             && is_integer_primitive(rhs_ty) && lhs_ty.storage_bits() == rhs_ty.storage_bits() {
             (cur_v, convert(mut lo, rhs_v, lhs_ty))
-        } else if bop is .Add | .Sub | .Mul | .Div | .Rem {
-            arithmetic_operands(mut lo, target, value, cur_v, rhs_v, sp)
+        } else if bop is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor {
+            binary_operands(mut lo, bop, target, value, cur_v, rhs_v, sp)
         } else { (cur_v, rhs_v) }
         let res_ty = val_type(lo, left).canonical_compute_type(lo.target)
         let res = alloc_val(mut lo, "tmp", res_ty, false)
@@ -1953,6 +2002,7 @@ priv fn lower_assign(
             check_distinct(expr_tag(lo, base), tag, sp, mut lo.diags)
             let ty = elem_type_of_indexed(lo.index, val_type(lo, base_v))
             let final_v = convert(mut lo, final_v, ty)
+            let idx_v = physical_index(mut lo, base_v, idx_v)
             emit_op(mut lo, .StoreSlice { base: base_v, index: idx_v, val: final_v, elem_size: esz })
         }
         .Field { base, field } => {
@@ -2072,6 +2122,7 @@ priv fn lower_assign(
                         }
                         check_distinct(ff.distinct_name, tag, sp, mut lo.diags)
                         let final_v = convert(mut lo, final_v, ff.ty)
+                        let idx_v = physical_index(mut lo, container_v, idx_v)
                         emit_op(mut lo, .StorePoolField {
                             pool: container_v
                             index: idx_v
@@ -2359,8 +2410,10 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                 rv = lower_expr(mut lo, rhs)
             }
             float_pair(mut lo, lv, rv)
-            if op is .Add | .Sub | .Mul | .Div | .Rem {
-                let (left, right) = arithmetic_operands(mut lo, lhs, rhs, lv, rv, sp)
+            // Bitwise operations use the same common type as arithmetic.
+            // Shift counts never widen the value being shifted.
+            if op is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor {
+                let (left, right) = binary_operands(mut lo, op, lhs, rhs, lv, rv, sp)
                 lv = left
                 rv = right
             }
@@ -2526,6 +2579,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
             let dst = alloc_val(mut lo, "el", ety, false)
             let tag = expr_tag(lo, base)
             tag_value(mut lo, dst, tag)
+            let idx_v = physical_index(mut lo, base_v, idx_v)
             emit_op(mut lo, .LoadSlice { dst, base: base_v, index: idx_v, elem_size: esz })
             dst
         }
@@ -2669,6 +2723,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                         let dst = alloc_val(mut lo, field, ff.ty, false)
                         let tag = ff.distinct_name
                         tag_value(mut lo, dst, tag)
+                        let idx_v = physical_index(mut lo, container_v, idx_v)
                         emit_op(mut lo, .LoadPoolField {
                             dst
                             pool: container_v
@@ -2690,6 +2745,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
             let base_v = address_operand(mut lo, base, mut address.base)
             let bty = val_type(lo, base_v)
             if field == "len" && bty.is_fat_handle() {
+                if lo.views.get_cloned(base_v.idx) is .Some(view) { return view.len }
                 let dst = alloc_val(mut lo, "len", .Prim(.U64), false)
                 emit_op(mut lo, .LoadLayoutField { dst, base: base_v, layout_name: "fat_handle", field: "len", offset: 8 })
                 return dst
@@ -2848,7 +2904,15 @@ priv fn lower_call(
     args: Vec<mallow.syntax.ExprId>,
     sp: mallow.diag.Span
 ) -> ValId {
+    if callee == ".slice" { return lower_view(mut lo, args, sp) }
+    if callee == "chunk_count" && !lo.index.proc_by_name.contains(callee) {
+        return lower_chunk_count(mut lo, args, sp)
+    }
     if lo.index.proc_by_name.get_cloned(callee) is .Some(pi) {
+        if !lo.index.procs[pi].executor_for.is_empty() {
+            if callee.starts_with(".par.") { return lower_parallel(mut lo, pi, args, sp) }
+            lo.diags.push(mallow.diag.Diag.at("E0348", sp, "executor entries can only be invoked by par for"))
+        }
         return lower_proc_call(mut lo, callee, args, sp, .Some(pi))
     }
     if callee == "tzcnt" || callee == "lzcnt" || callee == "popcnt" {
@@ -3143,6 +3207,9 @@ priv fn lower_proc_call(
         .Prim(.U64)
     }
 
+    if proc_idx is .Some(pi) && arg_vals.any({ v => lo.views.contains(v.idx) }) {
+        return view_call(mut lo, pi, arg_vals, sp)
+    }
     if ret_ty is .Prim(.Void) {
         emit_op(mut lo, .Call { dst: .None, callee: callee.clone(), args: arg_vals })
         alloc_val(mut lo, "void", .Prim(.Void), false)

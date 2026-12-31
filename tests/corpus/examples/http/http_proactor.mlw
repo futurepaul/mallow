@@ -21,6 +21,8 @@ const ST_DB_WAIT = 2;
 const ST_SEND    = 3;
 const ST_CLOSED  = 4;
 
+// The host submits the requested operation after this synchronous step returns.
+// It must wait for completion before passing the connection and buffers back.
 // Proactor action codes returned to Linux io_uring / macOS kqueue / SimLoop
 const ACT_RECV    = 1;
 const ACT_TIMEOUT = 2;
@@ -221,7 +223,6 @@ io proc http_dispatch_route(
       tmp = delay_v;
       arm_delay_timespec(hdr: h, delay_ms: tmp);
       h.state = ST_DB_WAIT;
-      io_submit(comp: h);
       return ACT_TIMEOUT;
     }
   }
@@ -230,7 +231,6 @@ io proc http_dispatch_route(
   h.tx_len = out_len;
   h.tx_sent = 0;
   h.state = ST_SEND;
-  io_submit(comp: h, buf: tx);
   return ACT_SEND;
 }
 
@@ -264,7 +264,6 @@ io proc http_on_recv(
       h.state = ST_CLOSED;
       return ACT_CLOSE;
     }
-    io_submit(comp: h, buf: rx);
     return ACT_RECV;
   }
 
@@ -291,7 +290,6 @@ io proc http_on_send(
   sent += cqe_res;
   hdr.tx_sent = sent;
   if sent < total {
-    io_submit(comp: hdr, buf: tx);
     return ACT_SEND;
   }
   ka = hdr.keep_alive;
@@ -303,7 +301,6 @@ io proc http_on_send(
   hdr.tx_len = 0;
   hdr.tx_sent = 0;
   hdr.state = ST_RECV;
-  io_submit(comp: hdr, buf: rx);
   return ACT_RECV;
 }
 
@@ -326,7 +323,6 @@ export io proc http_conn_step(
     h.tx_len = 0;
     h.tx_sent = 0;
     h.state = ST_RECV;
-    io_submit(comp: h, buf: rx);
     return ACT_RECV;
   } else if st == ST_RECV {
     return http_on_recv(hdr: h, rx: rx, tx: tx, cqe_res: cqe_res);
@@ -335,7 +331,6 @@ export io proc http_conn_step(
     h.tx_len = out_len;
     h.tx_sent = 0;
     h.state = ST_SEND;
-    io_submit(comp: h, buf: tx);
     return ACT_SEND;
   } else if st == ST_SEND {
     return http_on_send(hdr: h, rx: rx, tx: tx, cqe_res: cqe_res);

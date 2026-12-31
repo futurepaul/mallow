@@ -74,6 +74,7 @@ pub struct ProcVerifyReport {
     pub total_checks: u32
     pub elided_checks: u32
     pub proved_assertions: Set<u64> = Set.new()
+    pub reversed_views: Set<u64> = Set.new()
     pub local_stack_bytes: u32
     pub total_stack_bytes: u32
     pub return_pool_tag: PoolTag
@@ -90,6 +91,7 @@ pub struct ModuleVerifyReport {
     pub max_stack_bytes: u32
     pub law_proofs: Vec<LawProofSummary>
     pub assumptions: Vec<str>
+    pub launch_preconditions: Vec<str>
     pub diags: Vec<mallow.diag.Diag>
 }
 
@@ -314,6 +316,7 @@ pub fn check_proc_with_invs(
     let total_checks: u32 = 0
     let elided_checks: u32 = 0
     let proved_assertions: Set<u64> = Set.new()
+    let reversed_views: Set<u64> = Set.new()
     let ret_tag: PoolTag = .Const
     let saw_ret = false
     let io_submitted_params: Vec<u32> = []
@@ -368,6 +371,21 @@ pub fn check_proc_with_invs(
                     }
                 }
                 let was_bottom = st.dbm.is_bottom
+                if op is .ViewCheck { lhs, rhs, strict, alternative } {
+                    total_checks += 1
+                    if st.dbm.prove_le(lhs.idx, rhs.idx, if strict { -1 } else { 0 }) {
+                        elided_checks += 1
+                    } else if alternative is .Some(pair) {
+                        if st.dbm.prove_le(pair.0.idx, pair.1.idx, 0) {
+                            let _ = reversed_views.insert(oi)
+                            elided_checks += 1
+                        } else {
+                            diags.push(mallow.diag.Diag.at("E0348", sp, "cannot prove mutable sub-slices disjoint"))
+                        }
+                    } else {
+                        diags.push(mallow.diag.Diag.at("E0341", sp, "cannot prove slice or chunk bounds"))
+                    }
+                }
                 if op is .CheckAssert { cond, is_static } {
                     total_checks += 1
                     if implied_condition(pr, st, def_op, cond.idx) == .Some(true) {
@@ -426,7 +444,7 @@ pub fn check_proc_with_invs(
 
     let final_ret_tag: PoolTag = if saw_ret { ret_tag } else { .Untagged }
     ProcVerifyReport {
-        name: pr.name.clone(), total_checks, elided_checks, proved_assertions
+        name: pr.name.clone(), total_checks, elided_checks, proved_assertions, reversed_views
         local_stack_bytes: local_stack, total_stack_bytes: total_stack
         return_pool_tag: final_ret_tag
         io_submitted_params, io_submitted_globals
@@ -621,6 +639,29 @@ pub fn step_op(
         }
     }
     match op {
+        .ViewCall { callee, args } => {
+            if check_mode && idx.proc_by_name.get_cloned(callee) is .Some(pi) {
+                let sig = idx.procs[pi]
+                check_call_args(st, pr, sig, args, false, span, mut diags)
+                for i in 0..args.len() {
+                    let ci = st.caps.get_cloned(args[i].idx) ?? .Int
+                    let .Some(id) = ci.obj_id() else { continue }
+                    if st.in_flight.is_in_flight(id) {
+                        diags.push(mallow.diag.Diag.at("E0346", span, "cannot borrow in-flight buffer"))
+                    }
+                    for j in (i + 1)..args.len() {
+                        let cj = st.caps.get_cloned(args[j].idx) ?? .Int
+                        if cj.obj_id() != .Some(id) { continue }
+                        if pr.views.get_cloned(args[i].idx) is .Some(a) && pr.views.get_cloned(args[j].idx) is .Some(b)
+                            && a.parent == b.parent { continue }
+                        if ci.is_mutable() || cj.is_mutable() {
+                            diags.push(mallow.diag.Diag.at("E0348", span, "overlapping mutable borrow"))
+                        }
+                    }
+                }
+            }
+        }
+        .ViewCheck { .. } => {}
         .CheckAssert { cond, is_static } => {
             if check_mode && pr.target is .X86_64 && pr.vals[cond.idx.to_u64()].ty.is_float() {
                 diags.push(mallow.diag.Diag.at("E0302", span, "floating-point assertion condition is unsupported"))
@@ -1378,7 +1419,7 @@ pub fn step_op(
         }
         .Return { value } => {
             if check_mode {
-                if !st.in_flight.gpu.is_empty() || (!st.in_flight.io.is_empty() && !(pr.kind is .Io)) {
+                if !st.in_flight.gpu.is_empty() || st.in_flight.io.items_view().any({ id => id < GLOBAL_OBJ_BASE || !(pr.kind is .Io) }) {
                     diags.push(mallow.diag.Diag.at("E0346", span, "procedure '${pr.name}' returns with un-reclaimed in-flight buffer(s)"))
                 }
                 if value.is_none() && !(pr.ret_ty is .Prim(.Void)) {
@@ -2394,6 +2435,10 @@ priv fn check_call_args(
         let arg_cap = st.caps.get_cloned(av) ?? .RawPtr
         let arg_tag = st.pool_tags.get_cloned(av) ?? .Untagged
         let arg_num = k + 1
+        if !sig.executor_for.is_empty() && arg_cap.is_mutable()
+            && !(param.ty is .Slice { is_mut: true, .. } | .Pool { is_mut: true, .. }) {
+            diags.push(mallow.diag.Diag.at("E0348", span, "parallel captures cannot alias mutable capabilities"))
+        }
         match param.ty {
             .Slice { elem_label: pe, is_mut: pm, .. } => {
                 if arg_cap is .SlicePtr { is_mut: am, .. } {

@@ -54,6 +54,22 @@ pub fn assertion_elisions(ir: mallow.ir.IrModule) -> Map<str, Set<u64>> {
     skip
 }
 
+// Choose the proved orientation for each disjointness certificate. Lean
+// independently replays the selected comparison against machine state.
+pub fn view_orientations(ir: mallow.ir.IrModule) -> Map<str, Set<u64>> {
+    let reverse: Map<str, Set<u64>> = Map.new()
+    for pr in ir.procs {
+        if pr.ops.any({ op => op is .ViewCheck { alternative: .Some(_), .. } }) {
+            let report = verify_bodies(ir, VerifyConfig.default(), Map.new())
+            for rep in report.procs {
+                if !rep.reversed_views.is_empty() { reverse.insert(rep.name.clone(), rep.reversed_views.clone()) }
+            }
+            break
+        }
+    }
+    reverse
+}
+
 priv fn assertion_inputs(pr: mallow.ir.IrProc, move dead: Set<u64>) -> Set<u64> {
     for oi in 0..pr.ops.len() {
         if pr.ops[oi] is .CheckAssert { is_static: true, .. } { let _ = dead.insert(oi) }
@@ -132,6 +148,7 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
     let summaries: Map<str, CalleeSummary> = Map.new()
     let global_accesses: Map<str, Set<u32>> = Map.new()
     let assumptions: Vec<str> = []
+    let launch_preconditions: Vec<str> = []
     // Seed summaries for `extern proc` / imported `export proc` declarations so callers
     // validate `requires` and inherit `ensures` across module boundaries!
     for sig in ir.index.procs {
@@ -143,7 +160,12 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
             } else {
                 "unverified external ABI; trusts ensures: ${std.text.join(sig.ensures_clauses, " && ")}"
             }
-            assumptions.push("[ExternProc] extern proc '${sig.name}' ($trust)")
+            if !sig.executor_for.is_empty() {
+                assumptions.push("[ParExecutor] par for calls host executor '${sig.name}' (invoke '${sig.executor_for}' exactly once per chunk, pass disjoint mutable chunks and one scratch element per index when present, preserve read-only inputs and join before return)")
+                check_worker(ir, sig.executor_for, mut all_diags)
+            } else {
+                assumptions.push("[ExternProc] extern proc '${sig.name}' ($trust)")
+            }
             let effects = externs.get_cloned(sig.name) ?? ExternEffects {}
             if !effects.accesses.is_empty() { global_accesses.insert(sig.name.clone(), move effects.accesses) }
             summaries.insert(sig.name.clone(), CalleeSummary {
@@ -171,10 +193,13 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
         } else if pr.has_unsafe_block {
             assumptions.push("proc '${pr.name}' contains `<Unsafe>` block")
         }
+        for (tag, buf) in pr.completions {
+            assumptions.push("io proc '${pr.name}': <$tag> assumes external completion of in-flight buffer '$buf'")
+        }
         if pr.kind is .Gpu {
             let a16_params = mallow.isa.ptx_requires_align16_params(pr)
             for bp in a16_params {
-                assumptions.push("gpu proc '${pr.name}' buffer '$bp' requires_align16 (base_ptr % 16 == 0 for v4 vector ops)")
+                launch_preconditions.push("gpu proc '${pr.name}' buffer '$bp' requires_align16 (base_ptr % 16 == 0 for v4 vector ops)")
             }
         }
 
@@ -231,6 +256,7 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
         max_stack_bytes: cg.max_stack_bytes
         law_proofs: []
         assumptions
+        launch_preconditions
         diags: all_diags
     }
 }
@@ -723,4 +749,29 @@ pub fn InFlightState.join(a: InFlightState, b: InFlightState) -> InFlightState {
     for x in a.gpu.items_view() { let _ = gpu.insert(x) }
     for x in b.gpu.items_view() { let _ = gpu.insert(x) }
     InFlightState { io, gpu }
+}
+
+// A transitive worker call may neither observe global state nor invoke an
+// opaque procedure. The only writable inputs are partitioned at dispatch.
+priv fn check_worker(ir: mallow.ir.IrModule, name: str, mut diags: Vec<mallow.diag.Diag>) {
+    let work: Vec<str> = [name.clone()]
+    let visited: Set<str> = Set.new()
+    while !work.is_empty() {
+        let next = work.pop() ?? break
+        if !visited.insert(next.clone()) { continue }
+        for pr in ir.procs {
+            if pr.name != next { continue }
+            let bad = !(pr.kind is .Safe) || pr.has_unsafe_block
+            for op in pr.ops {
+                if op is .Call { callee, .. } && ir.index.proc_by_name.get_cloned(callee) is .Some(pi) {
+                    if ir.index.procs[pi].is_extern { bad = true }
+                    else { work.push(callee.clone()) }
+                }
+                if op is .LoadGlobal { .. } | .LoadGlobalField { .. } | .StoreGlobal { .. }
+                    | .StoreGlobalField { .. } | .GlobalAddr { .. } | .IoSubmit { .. }
+                    | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait | .InlineAsm { .. } { bad = true }
+            }
+            if bad { diags.push(mallow.diag.Diag.at("E0348", pr.span, "parallel worker '$name' must be safe and independent of globals, I/O and external calls")) }
+        }
+    }
 }

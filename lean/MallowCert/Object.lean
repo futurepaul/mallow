@@ -149,6 +149,7 @@ private def scalarFloat (dbl : Bool) (w : Width) (op : UInt32) (r : UInt8) (m : 
 private def sse (op : SseOp) (d s : VecOperand) : Encoding :=
   let m := RM.reg (vr s)
   let code : UInt32 := match op with
+    | .movaps => 0x0f28
     | .movss | .movsd => 0x0f10
     | .addss | .addsd => 0x0f58
     | .subss | .subsd => 0x0f5c
@@ -160,7 +161,7 @@ private def sse (op : SseOp) (d s : VecOperand) : Encoding :=
     | .cvtss2sd | .cvtsd2ss => 0x0f5a
     | .ucomiss | .ucomisd => 0x0f2e
   match op with
-  | .ucomiss => legacy .w32 code (vr d) m
+  | .movaps | .ucomiss => legacy .w32 code (vr d) m
   | .ucomisd => legacy .w32 code (vr d) m false false ⟨#[0x66]⟩
   | .movsd | .addsd | .subsd | .mulsd | .divsd | .minsd | .maxsd | .sqrtsd | .cvtsd2ss =>
     scalarFloat true .w32 code (vr d) m
@@ -364,7 +365,7 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
   | .adjRsp n => return imm (pair .w64 0x80 (if n < 0 then 5 else 0) (rm .rsp) true) .w64 n.abs
   | .callSafe id _ _ tail =>
     return ⟨⟨#[if tail then 0xe9 else 0xe8,0,0,0,0]⟩, some ⟨1, .callee id.toNat, 0⟩, none⟩
-  | .ioSubmit _reg | .ioReclaim _reg => return literal #[]
+  | .assertOrder .. | .ioSubmit .. | .ioReclaim .. => return literal #[]
   | .vecAluMem op d l m =>
     return vector (rrr op.rrr) (rrrPrefix op.rrr) d (vr l) (.mem m.addr) false m.bytes.toUInt64.toInt64
   | .vecLoad op _ d m => return vecLoad op d (.mem m.addr)

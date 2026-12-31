@@ -193,6 +193,8 @@ pub enum IrOp {
     Barrier
     CheckAssert { cond: ValId, is_static: bool }
     Call { dst: Option<ValId>, callee: str, args: Vec<ValId> }
+    ViewCall { callee: str, args: Vec<ValId> }
+    ViewCheck { lhs: ValId, rhs: ValId, strict: bool, alternative: Option<(ValId, ValId)> }
     IoSubmit { args: Vec<ValId> }
     IoReclaim { args: Vec<ValId> }
     GpuSubmit { kernel: str, grid: ValId, args: Vec<ValId> }
@@ -201,8 +203,18 @@ pub enum IrOp {
     Return { value: Option<ValId> }
 }
 
+/// Non-escaping element window on a single parent region.
+@derive(Copy)
+pub struct SliceView {
+    pub parent: ValId
+    pub lo: ValId
+    pub hi: ValId
+    pub len: ValId
+}
+
 /// One lowered procedure in flat arena-indexed `MwIr` form.
 pub struct IrProc {
+    pub views: Map<u32, SliceView> = Map.new()
     pub id: u32
     pub name: str
     pub target: mallow.syntax.TargetArch
@@ -218,6 +230,7 @@ pub struct IrProc {
     pub blocks: Vec<IrBlock>
     pub ops: Vec<IrOp>
     pub op_spans: Vec<mallow.diag.Span>
+    pub completions: Vec<(str, str)> = []
     pub edges: Vec<IrEdge>
     pub requires_clauses: Vec<str>
     pub ensures_clauses: Vec<str>
@@ -475,6 +488,8 @@ priv fn format_ir_op(op: IrOp) -> str {
                 "call $callee($a)"
             }
         }
+        .ViewCall { callee, args } => "borrow $callee(${format_val_list(args)})"
+        .ViewCheck { lhs, rhs, strict, alternative } => "view_check v${lhs.idx}, v${rhs.idx} strict=$strict alias=${alternative.is_some()}"
         .IoSubmit { args } => "io_submit(${format_val_list(args)})"
         .IoReclaim { args } => "io_reclaim(${format_val_list(args)})"
         .GpuSubmit { kernel, grid, args } => "gpu_submit $kernel grid=v${grid.idx} args=(${format_val_list(args)})"

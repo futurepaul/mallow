@@ -321,7 +321,8 @@ pub fn serialize_lean_cert(
                 }
                 if is_io { tr = true }
                 if local_safe.contains(name) { continue }
-                if pr.stack_callees.contains(callee) {
+                let executor = ir.index.proc_by_name.get_cloned(name) is .Some(pi) && !ir.index.procs[pi].executor_for.is_empty()
+                if pr.stack_callees.contains(callee) && !executor {
                     return .Err(CertError { message: "opaque import '$name' has no checked stack argument contract" })
                 }
                 calls_import = true
@@ -1475,35 +1476,11 @@ priv fn step_cert_abs(
             st.slots = kept
             (.Some((pc + 1, st)), .None)
         }
-        .CallSafe { callee, io: is_io, args, .. } => {
+        .CallSafe { callee, .. } => {
             let st = cur
             let result = calls[callee.to_u64()]
             let limit = if result is .Below(r) { st.reg_vals[r.to_u64()] } else { 0u32 }
             st.mask_prefixes.clear()
-            if is_io {
-                // Mirror Lean 4 `callLive`: I/O call consumes passed pointer/slice regions until reclaimed!
-                let dropped: Vec<u32> = []
-                for a in args {
-                    let reg_opt: Option<mallow.isa.MachReg> = match a {
-                        .Scalar => .None
-                        .Ptr { reg, .. } => .Some(reg)
-                        .Slice { ptr_reg, .. } => .Some(ptr_reg)
-                    }
-                    if reg_opt is .Some(rg) {
-                        if st.reg_caps[rg.to_u8().to_u64()].region() is .Some(rid) { dropped.push(rid) }
-                    }
-                }
-                if !dropped.is_empty() {
-                    let kept: Vec<u32> = []
-                    for id in st.live_rids {
-                        if !dropped.contains(id) {
-                            kept.push(id)
-                        }
-                    }
-                    st.live_rids = kept
-                    for id in dropped { if !st.pending.contains(id) { st.pending.push(id) } }
-                }
-            }
             st.flags = .None
             let caller_regs: Vec<u64> = [0, 2, 3, 4, 5, 8, 9, 10, 11]
             for r in caller_regs {
@@ -1516,6 +1493,7 @@ priv fn step_cert_abs(
             }
             (.Some((pc + 1, st)), .None)
         }
+        .AssertOrder { .. } => (.Some((pc + 1, cur)), .None)
         .IoSubmit { reg } | .IoReclaim { reg } => {
             let st = cur
             if st.reg_caps[reg.to_u8().to_u64()].region() is .Some(rid) {
@@ -2443,6 +2421,10 @@ priv fn serialize_cert_insn(ins: mallow.isa.MachInsn, symbols: Vec<str>) -> Resu
                 s.push(serialize_cert_call_arg(a))
             }
             .Ok(s)
+        }
+        .AssertOrder { lhs, rhs, strict } => {
+            let op = if strict { "ltUnsigned" } else { "leUnsigned" }
+            .Ok("assertFact $op w64 ${lhs.name64()} w64 ${rhs.name64()}")
         }
         .IoSubmit { reg } => .Ok("ioSubmit ${reg.name64()}")
         .IoReclaim { reg } => .Ok("ioReclaim ${reg.name64()}")

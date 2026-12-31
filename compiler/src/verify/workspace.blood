@@ -94,7 +94,7 @@ pub fn check_workspace_sources(
         let has_unsafe = explicit_unsafe || ir.procs.any { p => p.has_unsafe_block }
         let vrep = verify_module(ir, VerifyConfig.default())
         if !m_diags.is_empty() {
-            error_details.push(mallow.diag.format_diags(m_diags, entry.path, entry.src))
+            error_details.push(workspace_diags(m_diags, entry.path, entry.src, by_path))
             all_diags.append_move(move m_diags)
         }
 
@@ -119,7 +119,7 @@ pub fn check_workspace_sources(
         if warnings.warnings > 0 { messages.push(format_lint_report(m.path, warnings).trim().clone()) }
         let vrep = m.verify_report
         if !vrep.diags.is_empty() {
-            error_details.push(mallow.diag.format_diags(vrep.diags, m.path, m.src))
+            error_details.push(workspace_diags(vrep.diags, m.path, m.src, by_path))
             for d in vrep.diags { all_diags.push(d.clone()) }
         }
         total_procs += vrep.procs.len().to_u32()
@@ -464,8 +464,37 @@ pub fn load_file_ir(
     let parsed = mallow.syntax.parse_source(src)
     diags = parsed.diags
     let ir = compile_with_imports(np, target, by_path, move parsed.module, mut diags)
-    if !diags.is_empty() { errs.push(mallow.diag.format_diags(diags, path, src)) }
+    if !diags.is_empty() { errs.push(workspace_diags(diags, path, src, by_path)) }
     (ir, errs)
+}
+
+// The file map is frozen before import resolution. Zero denotes the current file.
+priv fn source_id(files: Map<str, str>, path: str) -> u32 {
+    let id = 0u32
+    for name in files.keys_view() {
+        id += 1
+        if name == path { return id }
+    }
+    0
+}
+
+priv fn workspace_diags(ds: Vec<mallow.diag.Diag>, path: str, src: str, files: Map<str, str>) -> str {
+    let out = ""
+    for d in ds {
+        let id = 0u32
+        if d.source_id != 0 {
+            for name in files.keys_view() {
+                id += 1
+                if id == d.source_id {
+                    out.push(mallow.diag.format_diag(d, name, files.get_cloned(name) ?? ""))
+                    break
+                }
+            }
+        } else {
+            out.push(mallow.diag.format_diag(d, path, src))
+        }
+    }
+    out
 }
 
 priv fn compile_with_imports(
@@ -680,7 +709,7 @@ priv fn validate_workspace_contracts(
             }
         }
         for sig in m.ir.index.procs {
-            if !sig.is_extern {
+            if !sig.is_extern || !sig.executor_for.is_empty() {
                 continue
             }
             if exports.get_view(sig.name) is .Some(def) {
@@ -1325,7 +1354,7 @@ priv fn resolve_imports_in_memory(
         if !visited.insert(resolved.clone()) {
             continue
         }
-        let sub_parsed = mallow.syntax.parse_source(src_text)
+        let sub_parsed = mallow.syntax.parse_source_id(src_text, source_id(by_path, resolved))
         diags.append_move(move sub_parsed.diags)
         let sub_mod = sub_parsed.module
         let imported = resolve_imports_in_memory(resolved, target, by_path, mut visited, mut sub_mod, mut diags)

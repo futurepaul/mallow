@@ -15,7 +15,15 @@ priv struct Parser {
 
 /// Lex and parse a Mallow source string into a flat arena-indexed `Module`.
 pub fn parse_source(src: str) -> ParseResult {
+    parse_source_id(src, 0)
+}
+
+pub fn parse_source_id(src: str, source_id: u32) -> ParseResult {
     let lexed = lex(src)
+    if source_id != 0 {
+        for tok in mut lexed.tokens { tok.span.source_id = source_id }
+        for d in mut lexed.diags { d.source_id = source_id }
+    }
     let p = Parser {
         tokens: lexed.tokens
         pos: 0
@@ -983,7 +991,9 @@ priv fn parse_block(mut p: Parser) -> Vec<StmtId> {
             p.pos += 1
             continue
         }
-        if parse_stmt(mut p) is .Some(sid) {
+        if peek_kind(p) is .KwLease && peek_kind_at(p, 1) is .LParen {
+            parse_split(mut p, mut stmts)
+        } else if parse_stmt(mut p) is .Some(sid) {
             stmts.push(sid)
         }
         if p.pos == before {
@@ -994,10 +1004,46 @@ priv fn parse_block(mut p: Parser) -> Vec<StmtId> {
     stmts
 }
 
+// Evaluate the midpoint once and bind both half-open views in the enclosing scope.
+priv fn parse_split(mut p: Parser, mut out: Vec<StmtId>) {
+    let span = advance(mut p).span
+    let _ = advance(mut p)
+    let left = expect_ident_like(mut p, "left view")
+    let _ = expect(mut p, .Comma, "','")
+    let right = expect_ident_like(mut p, "right view")
+    let _ = expect(mut p, .RParen, "')'")
+    let _ = expect(mut p, .Eq, "'='")
+    let op = expect_ident(mut p, "split")
+    let _ = expect(mut p, .LParen, "'('")
+    let parent = expect_ident_like(mut p, "split buffer")
+    let _ = expect(mut p, .Comma, "','")
+    let at = parse_expr(mut p)
+    let _ = expect(mut p, .RParen, "')'")
+    let _ = expect(mut p, .Semi, "';'")
+    if op != "split" || left == right || left == parent {
+        p.diags.push(mallow.diag.Diag.at("E0102", span, "expected distinct view names in lease (left, right) = split(buffer, midpoint)"))
+        return
+    }
+    let first = p.module.stmts.len().to_u32()
+    p.module.source_forms.insert(first, .Split { left: left.clone(), right: right.clone(), parent: parent.clone(), midpoint: at })
+    p.module.source_forms.insert(first + 1, .Continuation)
+    p.module.source_forms.insert(first + 2, .Continuation)
+    let tmp = ".split${p.pos}"
+    let base = p.module.add_expr(Expr { kind: .Ident(parent), span })
+    let mid = p.module.add_expr(Expr { kind: .Ident(tmp.clone()), span })
+    let zero = p.module.add_expr(Expr { kind: .IntLit { value: 0, raw: "0" }, span })
+    let a = p.module.add_expr(Expr { kind: .Call { callee: ".slice", args: [base, zero, mid] }, span })
+    let b = p.module.add_expr(Expr { kind: .Call { callee: ".slice", args: [base, mid] }, span })
+    for (name, expr) in [(tmp, at), (left, a), (right, b)] {
+        out.push(p.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, ty: .None, init: .Some(expr) }, span }))
+    }
+}
+
 priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
     let k = peek_kind(p)
     let sp = peek_span(p)
 
+    if peek_text(p) == "par" && peek_kind_at(p, 1) is .KwFor { return .Some(parse_parallel(mut p)) }
     if k is .KwLease {
         return .Some(parse_lease_stmt(mut p))
     }
@@ -1692,10 +1738,18 @@ priv fn parse_postfix(mut p: Parser) -> ExprId {
                 base = p.module.add_expr(Expr { kind: .Field { base, field }, span: fsp })
             }
         } else if eat(mut p, .LBracket) {
-            let idx = parse_expr(mut p)
-            let isp = peek_span(p)
+            let span = peek_span(p)
+            let idx = if peek_kind(p) is .DotDot {
+                p.module.add_expr(Expr { kind: .IntLit { value: 0, raw: "0" }, span })
+            } else { parse_expr(mut p) }
+            if eat(mut p, .DotDot) {
+                let args: Vec<ExprId> = [base, idx]
+                if !(peek_kind(p) is .RBracket) { args.push(parse_expr(mut p)) }
+                base = p.module.add_expr(Expr { kind: .Call { callee: ".slice", args }, span })
+            } else {
+                base = p.module.add_expr(Expr { kind: .Index { base, index: idx }, span: peek_span(p) })
+            }
             let _ = expect(mut p, .RBracket, "']'")
-            base = p.module.add_expr(Expr { kind: .Index { base, index: idx }, span: isp })
         } else {
             break
         }

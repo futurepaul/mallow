@@ -441,6 +441,7 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
         .Sse { op, dst, src } => {
             require_encoding(dst.w is .W128 && src.w is .W128 && vr(dst) < 16 && vr(src) < 16, "invalid scalar XMM operands")?
             let code: u32 = match op {
+                .Movaps => 0x0f28
                 .Movss | .Movsd => 0x0f10
                 .Addss | .Addsd => 0x0f58
                 .Subss | .Subsd => 0x0f5c
@@ -452,7 +453,7 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
                 .Cvtss2sd | .Cvtsd2ss => 0x0f5a
                 .Ucomiss | .Ucomisd => 0x0f2e
             }
-            if op is .Ucomiss | .Ucomisd {
+            if op is .Movaps | .Ucomiss | .Ucomisd {
                 if op is .Ucomisd { c.buf.push_byte(0x66) }
                 c.legacy(.W32, code, vr(dst), .Reg(vr(src)), false, false)?
             } else {
@@ -711,7 +712,7 @@ priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { El
             c.relocs.push(ElfFixup { offset: c.buf.len(), target: .Callee(callee), addend: 0 })
             c.buf.push_u32_le(0)
         }
-        .IoSubmit { .. } | .IoReclaim { .. } => {}
+        .AssertOrder { .. } | .IoSubmit { .. } | .IoReclaim { .. } => {}
         .VecLoadMasked { op, dst, mask, zeroing, mem } => {
             require_encoding(mask != .K0 && dst.w is .W512 && mem.bytes == 64
                 && mallow.isa.mask_lane(op.mnem()) > 0, "invalid masked load")?

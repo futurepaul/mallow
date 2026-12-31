@@ -123,6 +123,19 @@ priv fn usage_text() -> str {
         """
 }
 
+priv fn print_assumptions(trust: Vec<str>, launch: Vec<str>) needs { std.sys.Stdio } {
+    if trust.is_empty() {
+        write_stdout("assumptions: none (0 trust boundaries)\n")
+    } else {
+        write_stdout("assumptions (${trust.len()}):\n")
+        for a in trust { write_stdout("  - $a\n") }
+    }
+    if !launch.is_empty() {
+        write_stdout("launch preconditions (${launch.len()}):\n")
+        for a in launch { write_stdout("  - $a\n") }
+    }
+}
+
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(s) catch {
         std.sys.IoError { kind, .. } => {
@@ -711,12 +724,11 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
             for a in ws.assumptions {
                 if !a.contains(": [ExternProc] extern proc ") { resolved.push(a.clone()) }
             }
-            if resolved.is_empty() {
-                write_stdout("assumptions: none (0 trust boundaries)\n")
-            } else {
-                write_stdout("assumptions (${resolved.len()}):\n")
-                for asmp in resolved { write_stdout("  - $asmp\n") }
+            let launch: Vec<str> = []
+            for m in ws.modules {
+                for req in m.verify_report.launch_preconditions { launch.push("${m.path}: $req") }
             }
+            print_assumptions(resolved, launch)
         }
         for cm in ws.cert_messages {
             write_stdout("$cm\n")
@@ -786,14 +798,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     write_stdout(summary)
 
     if show_assumptions {
-        if vrep.assumptions.is_empty() {
-            write_stdout("assumptions: none (0 trust boundaries)\n")
-        } else {
-            write_stdout("assumptions (${vrep.assumptions.len()}):\n")
-            for asmp in vrep.assumptions {
-                write_stdout("  - $asmp\n")
-            }
-        }
+        print_assumptions(vrep.assumptions, vrep.launch_preconditions)
     }
 
     if certify is .Some(.Inproc) && !(res.ir.target is .X86_64) {

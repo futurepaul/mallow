@@ -1,0 +1,109 @@
+namespace mallow.ir
+
+// A view is a compile-time borrow. Keep the original region as the only
+// address capability. Index translation uses the checked no-wrap sum
+// (high - low) + low = high, including for non-power-of-two pool strides.
+priv fn view_bound(mut lo: ProcLowerer, lhs: ValId, rhs: ValId, strict: bool) {
+    emit_op(mut lo, .ViewCheck { lhs, rhs, strict, alternative: .None })
+}
+
+priv fn lower_view(mut lo: ProcLowerer, args: Vec<mallow.syntax.ExprId>, sp: mallow.diag.Span) -> ValId {
+    let parent = lower_expr(mut lo, args[0])
+    let ty = val_type(lo, parent)
+    if !(ty is .Slice { .. } | .Pool { .. }) || lo.views.contains(parent.idx)
+        || !(lo.target is .X86_64) || lo.in_unsafe {
+        lo.diags.push(mallow.diag.Diag.at("E0341", sp, "expected a safe x86 slice or pool parameter for sub-slicing"))
+        return parent
+    }
+    let low = lower_expr(mut lo, args[1])
+    let length = alloc_val(mut lo, "parent_len", .Prim(.U64), false)
+    emit_op(mut lo, .LoadLayoutField { dst: length, base: parent, layout_name: "fat_handle", field: "len", offset: 8 })
+    let high = if args.len() == 3 { lower_expr(mut lo, args[2]) } else { length }
+    lo.cur_span = sp
+    for v in [low, high] {
+        if !(val_type(lo, v) is .Prim(.U64 | .U32 | .U16 | .U8)) {
+            lo.diags.push(mallow.diag.Diag.at("E0341", sp, "sub-slice bounds must be unsigned integers"))
+        }
+    }
+    if ty is .Pool { layout_name, .. } {
+        let offset = alloc_val(mut lo, "pool_offset", .Prim(.U64), false)
+        emit_op(mut lo, .PoolTagCast { dst: offset, src: low, layout_name: layout_name.clone() })
+        low = offset
+    }
+    let zero = lo.module.exprs[args[1].idx.to_u64()].kind is .IntLit { value: 0, .. }
+    if !zero { view_bound(mut lo, low, high, false) }
+    if high != length { view_bound(mut lo, high, length, false) }
+    let len = high
+    if !zero {
+        len = alloc_val(mut lo, "view_len", .Prim(.U64), false)
+        emit_op(mut lo, .BinOp { dst: len, op: .Sub, lhs: high, rhs: low })
+    }
+    let dst = alloc_val(mut lo, "view", ty, false)
+    emit_op(mut lo, .Copy { dst, src: parent })
+    let root = lo.parents.get_cloned(parent.idx) ?? parent
+    lo.views.insert(dst.idx, SliceView { parent: root, lo: low, hi: high, len })
+    dst
+}
+
+priv fn physical_index(mut lo: ProcLowerer, base: ValId, index: ValId) -> ValId {
+    let .Some(view) = lo.views.get_cloned(base.idx) else { return index }
+    view_bound(mut lo, index, view.len, true)
+    if view.len == view.hi { return index }
+    let dst = alloc_val(mut lo, "physical_index", .Prim(.U64), false)
+    emit_op(mut lo, .BinOp { dst, op: .Add, lhs: view.lo, rhs: index })
+    dst
+}
+
+priv fn mutable_handle(ty: IrType) -> bool {
+    ty is .Slice { is_mut: true, .. } | .Pool { is_mut: true, .. } | .Ptr { is_mut: true, .. }
+}
+
+// Inline from the expanded local definition in an isolated lexical environment.
+// No view can escape through the ordinary two-word ABI or an opaque import.
+priv fn view_call(mut lo: ProcLowerer, pi: u64, args: Vec<ValId>, sp: mallow.diag.Span) -> ValId {
+    let sig = lo.index.procs[pi].clone()
+    let result = alloc_val(mut lo, "view_result", sig.ret_ty, false)
+    if !(sig.kind is .Safe) || sig.is_extern || !sig.requires_preds.is_empty()
+        || args.len() != sig.params.len() || lo.view_stack.contains(sig.name) {
+        lo.diags.push(mallow.diag.Diag.at("E0341", sp, "a sub-slice requires a non-recursive local safe procedure without requires clauses"))
+        return result
+    }
+    lo.cur_span = sp
+    emit_op(mut lo, .ViewCall { callee: sig.name.clone(), args: args.clone() })
+    for i in 0..args.len() {
+        let .Some(a) = lo.views.get_cloned(args[i].idx) else { continue }
+        for j in (i + 1)..args.len() {
+            let .Some(b) = lo.views.get_cloned(args[j].idx) else { continue }
+            if a.parent != b.parent || !(mutable_handle(sig.params[i].ty) || mutable_handle(sig.params[j].ty)) { continue }
+            emit_op(mut lo, .ViewCheck { lhs: a.hi, rhs: b.lo, strict: false, alternative: .Some((b.hi, a.lo)) })
+        }
+    }
+    let body: Vec<mallow.syntax.StmtId> = []
+    for pr in lo.module.procs {
+        if pr.name == sig.name { body = pr.body.clone(); break }
+    }
+    let saved = std.mem.replace(mut lo.locals, Map.new())
+    let slots = std.mem.replace(mut lo.slot_by_name, Map.new())
+    let loops = std.mem.replace(mut lo.loop_stack, [])
+    for i in 0..args.len() { lo.locals.insert(sig.params[i].name.clone(), args[i]) }
+    let exit_bb = new_block(mut lo, "view_exit")
+    let phi: Option<ValId> = if sig.ret_ty is .Prim(.Void) { .None } else {
+        .Some(add_block_param(mut lo, exit_bb, "view_result", sig.ret_ty, false))
+    }
+    lo.view_stack.push(sig.name)
+    lo.inline_stack.push(InlineTarget { exit_bb, ret_var: .None, ret_phi: phi })
+    lower_stmts(mut lo, body)
+    if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+        if phi.is_some() {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "missing sub-slice procedure result"))
+        } else { jump(mut lo, exit_bb, []) }
+    }
+    lo.inline_stack.truncate(lo.inline_stack.len() - 1)
+    lo.view_stack.truncate(lo.view_stack.len() - 1)
+    lo.locals = saved
+    lo.slot_by_name = slots
+    lo.loop_stack = loops
+    lo.cur_span = sp
+    lo.cur_bb = exit_bb
+    phi ?? result
+}

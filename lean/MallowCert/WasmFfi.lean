@@ -113,6 +113,7 @@ def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
       let op := (((reprStr i).replace "MallowCert.Wasm.WasmInsn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
       let loc := s!"wasm32 proc '{name}', PC {pc} ({op})"
       let some u := transfer p c f t i | do
+        if !frameReady c t i then return loc ++ ": missing or incomplete frame initialization"
         if let .call idx := i then return loc ++ s!": call contract mismatch for '{funcName p idx}'"
         return loc ++ ": operand type or control stack mismatch"
       if !checkInsn c i then

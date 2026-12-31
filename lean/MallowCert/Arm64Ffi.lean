@@ -58,7 +58,9 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
   let candidates := basic ++ alu.map (fun op => .alu op w d n m) ++
     ext.map (fun op => .extend op d n) ++ mem.map (fun op => .mem op d (g 5) off) ++
     neon.map (fun op => .neon op (v 0) (v 5) (v 16)) ++ fp ++
-    [.madd true w d n m (x 10),.madd false w d n m (x 10)]
+    [.madd true w d n m (x 10),.madd false w d n m (x 10)] ++
+    [BitOp.rbit,.rev16,.rev,.clz].map (fun op => .bitop op w d n) ++
+    [Vec8.cnt,.addv].map (fun op => .vec8 op (v 0) (v 5))
   return candidates.find? fun i => encodeArm64 i == word && i.valid
 
 /-- A decoded instruction re-encodes to exactly the checked word. -/
@@ -137,6 +139,10 @@ theorem brk_roundtrip (k : UInt16) :
    Format 2/3 selects a module policy: procedures with linkage, stack and
    grants (base, count or 255 for ptr, stride:u32, write), stack arguments
    (offset:u32, width), and arrays (u32 count, offset:u32, size:u32).
+   A grant byte below 8 is an argument register, and 128+k is the caller
+   stack word at byte offset 8k, which the stack arguments must declare.
+   Stack arguments ascend without overlap at their natural alignment. ELF
+   gives each an eight-byte slot, and Darwin packs them.
    Module data grants (name, size:u32, write) follow the procedures.
    The high bit of the A6C1 count adds the instruction schema fingerprint
    before the words and a section byte to symbols, followed by alignments,
@@ -160,6 +166,9 @@ private def regField : WireDecode R := do
   let some r := regs[id]? | failure
   return r
 
+private def argLoc (b : Nat) : Option Loc :=
+  if b < 8 then (regs[b]?).map .reg else if 128 ≤ b ∧ b < 248 then some (.stack (8*(b-128))) else none
+
 private def moduleFields (f : Format) : WireDecode (Format × Arm64Policy) := do
   let mut targets : List ProcGrant := []
   let mut names : List String := []
@@ -171,10 +180,10 @@ private def moduleFields (f : Format) : WireDecode (Format × Arm64Policy) := do
     let stackBytes := (← u32).toNat
     let mut slices : List Slice := []
     let mut ptrs : List PtrGrant := []
-    let mut used : List R := []
+    let mut used : List Loc := []
     for _ in [:(← byte).toNat] do
-      let base ← regField
-      guard (base.code < 8 && !used.contains base)
+      let some base := argLoc (← byte).toNat | failure
+      guard (!used.contains base)
       used := base :: used
       let aux := (← byte).toNat
       let size := (← u32).toNat
@@ -182,16 +191,20 @@ private def moduleFields (f : Format) : WireDecode (Format × Arm64Policy) := do
       let write : Bool ← WireField.read
       if aux == 255 then ptrs := ⟨base,size,write⟩ :: ptrs
       else
-        let some count := regs[aux]? | failure
-        guard (aux < 8 && !used.contains count)
+        let some count := argLoc aux | failure
+        guard (!used.contains count)
         used := count :: used
         slices := ⟨base,count,size,write⟩ :: slices
-    let mut args := []
+    let mut args : List (Nat × Nat) := []
+    let mut stop := 0
     for _ in [:(← byte).toNat] do
       let off := (← u32).toNat
       let width := (← byte).toNat
-      guard (off % 8 == 0 && (width == 4 || width == 8))
+      guard ([1,2,4,8].contains width && off % (if f == .elf then 8 else width) == 0 && stop ≤ off)
+      guard (f != .elf || width ≥ 4)
+      stop := off + (if f == .elf then 8 else width)
       args := (off,width) :: args
+    guard (used.all fun l => match l with | .stack off => args.contains (off,8) | _ => true)
     let mut arrays := []
     let count := (← u32).toNat
     guard (count ≤ 512)
@@ -229,10 +242,10 @@ private def policyFields : WireDecode (Format × Arm64Policy) := do
     let stride := (← byte).toNat
     guard (stride > 0)
     let write : Bool ← WireField.read
-    slices := (⟨base,count,stride,write⟩ : Slice) :: slices
+    slices := (⟨.reg base,.reg count,stride,write⟩ : Slice) :: slices
   let mut limits : List (Nat × Interval × Tnum) := []
   for _ in [:(← byte).toNat] do
-    let id := (← regField).entryId
+    let id := (← regField).code.toNat
     let iv : Interval := ⟨(← u64).toBitVec,(← u64).toBitVec⟩
     let tn : Tnum := ⟨(← u64).toBitVec,(← u64).toBitVec⟩
     guard (iv.lo ≤ iv.hi && tn.val &&& tn.mask == 0 && !(limits.any (·.1 == id)))
@@ -363,12 +376,12 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
   for p in policies p o do
     if !zeroedPrologue p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
     if checkProc p c o.code then continue
-    let g := inferGraph p c o.code (8 * o.code.size + 1) [] [node c p.start {}]
-    for n in g.reverse do
+    let g := inferGraph p c o.code
+    for n in (List.range g.size).flatMap (fun pc => (states g pc).map fun f => (pc,f.1)) do
       let loc := s!"arm64 proc '{p.name}', PC {n.1}"
       let some i := o.code[n.1]? | return loc ++ ": control flow outside code"
       if ¬ Backed n.2 then return loc ++ ": callee-saved register not backed up"
-      let some next := inspect p c o.code n | do
+      let some next := inspect p o.code n | do
         let op := (((reprStr i).replace "MallowCert.Arm64.Arm64Insn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
         let reason := match i with
           | .ret => "unbalanced stack or callee-saved registers"
@@ -379,7 +392,7 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
           | .stp .. | .ldp .. | .addImm .. => "stack budget, alignment or register preservation failed"
           | _ => "invalid control flow or register transfer"
         return s!"{loc} ({op}): {reason}"
-      if !next.all (fun k => decide (k ∈ g)) then return loc ++ ": successor missing from inferred graph"
+      if !next.all (covers g) then return loc ++ ": successor missing from inferred graph"
   return s!"arm64 proc '{p.name}': entry invariant missing"
 
 end MallowCert.Arm64

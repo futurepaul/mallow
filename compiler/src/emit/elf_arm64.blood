@@ -44,7 +44,9 @@ priv fn arm_symbol(mut obj: ArmObject, sym: ElfSymbol) fails { ElfEmitError } {
     obj.symbols.push(sym.clone())
 }
 
-priv fn arm_object(ir: mallow.ir.IrModule) -> ArmObject fails { ElfEmitError } {
+// The stack argument layout depends on the object format. Everything else in
+// the text is shared.
+priv fn arm_object(ir: mallow.ir.IrModule, format: Arm64Format = .Elf64) -> ArmObject fails { ElfEmitError } {
     let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
         ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
     let defs: Vec<ElfSymbol> = []
@@ -72,7 +74,7 @@ priv fn arm_object(ir: mallow.ir.IrModule) -> ArmObject fails { ElfEmitError } {
     for pr in ir.procs {
         if pr.kind is .Gpu { continue }
         let value = obj.text.len()
-        let code = arm64_code(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new())
+        let code = arm64_code(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new(), format is .MachO64)
         arm_append(mut obj, code.link()?)?
         require_encoding(obj.text.len() <= 2147483647, "A64 text too large")?
         defs.push(ElfSymbol { name: pr.name.clone(), exported: pr.is_export, section: 1, value, size: obj.text.len() - value })
@@ -323,7 +325,7 @@ priv fn emit_arm64_certificate(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmi
 /// of its slots, never a permission, an extent or a stack allowance.
 pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
     require_encoding(ir.target is .Arm64 && !(format is .Gas), "A6P1 requires target arm64")?
-    let frames = ir.procs.map { pr => arm64_frame_plan(ir.index, pr).1 }
+    let frames = ir.procs.map { pr => arm64_frame_plan(ir.index, pr, format is .MachO64).1 }
     match mallow.verify.encode_arm64_policy(mallow.verify.extract_source_policy(ir), format is .MachO64, frames) {
         .Ok(wire) => wire
         .Err(message) => fail ElfEmitError { message }
@@ -335,7 +337,7 @@ pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) ->
 pub fn certified_arm64_object(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8>
     needs { mallow.verify.MwCert } fails { ElfEmitError } {
     let policy = emit_arm64_policy_from_ir(ir, format)?
-    let obj = arm_object(ir)?
+    let obj = arm_object(ir, format)?
     let cert = arm_certificate(obj)?
     let bytes = if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
     let status = mallow.verify.check_arm64_object_inproc(policy, cert, bytes)

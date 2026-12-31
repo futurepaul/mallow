@@ -1033,6 +1033,9 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                 if (lo.target is .X86_64) && lower_safe_x86_asm(mut lo, mnemonic, operands, sp) {
                     return
                 }
+                if (lo.target is .Arm64) && lower_safe_arm64_asm(mut lo, mnemonic, operands, sp) {
+                    return
+                }
                 check_safe_inline_asm(mnemonic, operands, sp, mut lo.diags)
             }
             emit_op(mut lo, .InlineAsm { mnemonic, operands, in_unsafe: lo.in_unsafe })
@@ -1144,6 +1147,7 @@ priv fn collect_assigned_vars(lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>,
                         || mnemonic == "lzcnt"
                         || mnemonic == "popcnt"
                         || mnemonic == "bswap"
+                        || (lo.target is .Arm64 && arm64_bit_asm(mnemonic))
                         || ((mnemonic == "vmovd" || mnemonic == "vmovq") && vector_bytes(lo, operands[0]).is_none())
                     if is_scalar_dst {
                         let vn = unwrap_asm_var(operands[0])
@@ -3153,8 +3157,8 @@ priv fn lower_call(
         return lower_proc_call(mut lo, callee, args, sp, .Some(pi))
     }
     if callee == "tzcnt" || callee == "lzcnt" || callee == "popcnt" || callee == "bswap" {
-        if !(lo.target is .X86_64 | .Wasm32) || args.len() != 1 {
-            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects one argument on x86_64 or wasm32"))
+        if !(lo.target is .X86_64 | .Wasm32 | .Arm64) || args.len() != 1 {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects one argument on x86_64, arm64 or wasm32"))
             return alloc_val(mut lo, callee, .Prim(.U64), false)
         }
         // TZCNT agrees with BSF on the proven nonzero domain.
@@ -4266,6 +4270,36 @@ priv fn lower_safe_x86_asm(
         }
     }
     false
+}
+
+priv fn arm64_bit_asm(mnemonic: str) -> bool {
+    mnemonic == "rev" || mnemonic == "rev16" || mnemonic == "clz" || mnemonic == "rbit"
+}
+
+// `rev v, x;` on leases reads x and binds a new value to v, like an
+// assignment. Physical registers keep the raw asm path and its checks.
+priv fn lower_safe_arm64_asm(
+    mut lo: ProcLowerer,
+    mnemonic: str,
+    operands: Vec<str>,
+    sp: mallow.diag.Span
+) -> bool {
+    if !arm64_bit_asm(mnemonic) || operands.len() != 2 { return false }
+    let name = operands[0].trim()
+    let .Some(old) = lo.locals.get_cloned(name) else { return false }
+    let .Some(src) = lo.locals.get_cloned(operands[1].trim()) else { return false }
+    let ty = val_type(lo, old)
+    let from = val_type(lo, src)
+    if !(ty is .Prim(.U32 | .I32 | .U64 | .I64)) || !(from is .Prim(.U32 | .I32 | .U64 | .I64))
+        || ty.storage_bits() != from.storage_bits() {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp,
+            "$mnemonic requires two 32-bit or two 64-bit integer leases, got ${ty.display()} and ${from.display()}"))
+        return true
+    }
+    let dst = alloc_val(mut lo, name, ty, lo.vals[old.idx.to_u64()].is_saved)
+    emit_op(mut lo, .ScalarBitOp { op: mnemonic.clone(), dst, src, bits: ty.storage_bits(), expression: false })
+    lo.locals.insert(name, dst)
+    true
 }
 
 priv fn check_safe_inline_asm(

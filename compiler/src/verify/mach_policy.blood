@@ -381,6 +381,25 @@ priv fn SourcePolicy.stack_budgets(p: SourcePolicy) -> Map<str, u32> {
     budgets
 }
 
+// Where one half of an argument lives. Registers 0..7 name themselves and
+// 128 + k names the caller word at byte 8k. 255 is reserved for a missing count.
+priv fn arm64_grant_loc(loc: mallow.ir.ParamLoc) -> Option<u8> {
+    match loc {
+        .Reg(r) => if r < 8 { .Some(r) } else { .None }
+        .StackArg(off) => if off % 8 == 0 && off < 960 { .Some((128 + off / 8).to_u8()) } else { .None }
+    }
+}
+
+// Source types alone decide the caller stack layout: whole words for AAPCS64,
+// natural size and alignment for Apple. Lowering has no say in it.
+priv fn arm64_caller_word(loc: mallow.ir.ParamLoc, bytes: u32, macho: bool, mut end: u32) -> mallow.ir.ParamLoc {
+    if !(loc is .StackArg(_)) { return loc }
+    let size = if macho { bytes } else { 8u32 }
+    let off = (end + size - 1) / size * size
+    end = off + size
+    .StackArg(off)
+}
+
 /// A6P1 for a whole module, containing every local and exported ABI, typed
 /// pointer extents and static data permissions, but no text offsets.
 /// `frames[i][k]` is the offset which lowering chose for slot `k` of `procs[i]`.
@@ -405,29 +424,41 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
         out.push_u32_le(stack)
         let grants: Vec<u8> = []
         let num = 0u8
+        let stack_args: Vec<u8> = []
+        let end = 0u32
         for arg in pr.params {
+            let width: u32 = match mallow.ir.scalar_prim(arg.ty) {
+                .Some(.U8 | .I8 | .Bool) => 1
+                .Some(.U16 | .I16 | .F16) => 2
+                .Some(.U32 | .I32 | .F32) => 4
+                _ => 8
+            }
+            let loc = arm64_caller_word(arg.loc, width, macho, mut end)
+            if loc is .StackArg(off) {
+                stack_args.push_u32_le(off)
+                stack_args.push(if macho || arg.ty is .Prim(.F32) { width.to_u8() } else { 8 })
+            }
+            let aux: Option<mallow.ir.ParamLoc> = if arg.aux_loc is .Some(a) { .Some(arm64_caller_word(a, 8, macho, mut end)) } else { .None }
+            if aux is .Some(.StackArg(off)) {
+                stack_args.push_u32_le(off)
+                stack_args.push(8)
+            }
             let .Some(r) = arg.cpu_memory() else { continue }
             let stride = r.extent ?? 0u32
-            let .Reg(base) = arg.loc else { return .Err("A6P1 requires register memory arguments") }
-            let aux = if arg.aux_loc is .Some(.Reg(a)) { a } else { 255u8 }
-            if base >= 8 || (aux >= 8 && r.shape != .Object) || stride == 0 {
+            let base = arm64_grant_loc(loc)
+            let count: Option<u8> = if r.shape == .Object { .Some(255) } else if aux is .Some(a) { arm64_grant_loc(a) } else { .None }
+            if base is .Some(at) && count is .Some(n) && stride != 0 {
+                grants.push(at)
+                grants.push(n)
+                grants.push_u32_le(stride)
+                wire_flag(mut grants, r.writable)
+                num += 1
+            } else {
                 return .Err("A6P1 cannot describe '${pr.name}' argument '${arg.name}'")
             }
-            grants.push(base)
-            grants.push(aux)
-            grants.push_u32_le(stride)
-            wire_flag(mut grants, r.writable)
-            num += 1
         }
         out.push(num)
         out.append_move(move grants)
-        let stack_args: Vec<u8> = []
-        for arg in pr.params {
-            if arg.loc is .StackArg(off) {
-                stack_args.push_u32_le(off)
-                stack_args.push(if arg.ty is .Prim(.F32) { 4 } else { 8 })
-            }
-        }
         if stack_args.len() / 5 > 255 { return .Err("too many A6P1 stack arguments") }
         out.push((stack_args.len() / 5).to_u8())
         out.append_move(move stack_args)

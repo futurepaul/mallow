@@ -1,4 +1,4 @@
-import MallowCert.Arm64.Check
+import MallowCert.Arm64.Concurrent
 
 namespace MallowCert.Arm64
 
@@ -57,7 +57,7 @@ theorem jump_sound {pc g} (ok : closed p im.code g = true)
 
 def Progress (p : Arm64Policy) (im : Image) (e : State) (g : Graph) (s : State) (i : Arm64Insn) : Prop :=
   (∃ name t q, i = .bl name ∧ step im s i = some t ∧ q ∈ p.targets ∧
-    Entry (p.forProc q) im t ∧ ∀ u, Returned im t u → AtNode im e g (resume u)) ∨
+    Entry (p.forProc q) im t ∧ ∀ u, Returned im t u im.shared → AtNode im e g (resume u)) ∨
   (∀ name, i ≠ .bl name) ∧ DivSafe s i ∧ ((i = .ret ∧ Preserved e s) ∨ (∃ k, i = .brk k) ∨
     i ≠ .ret ∧ ∃ t, step im s i = some t ∧ AtNode im e g t)
 
@@ -175,7 +175,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
 
 theorem node_progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     {g} (ok : closed p im.code g = true) (hs : AtNode im e g s) :
-    stackOK im s ∧ ReadOnly im e s.bytes ∧ s.x .x18 = e.x .x18 ∧
+    stackOK im s ∧ ReadOnly im e s.bytes im.shared ∧ s.x .x18 = e.x .x18 ∧
     ∃ i, fetch im s = some i ∧ Progress p im e g s i := by
   obtain ⟨pc,f,ν,hn,hp,h⟩ := hs
   obtain ⟨_,i,next,hi,valid,trans,sub⟩ := inspect_closed ok hn
@@ -187,20 +187,28 @@ theorem node_progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
 /-- The shadow stack tracks each entry, including nested calls. A top-level
     RET ends reachability, while a nested RET continues at the saved LR.
     BRK ends it at any depth. -/
-inductive Reachable (im : Image) (root : State) : List State → State → Prop where
-  | start : Reachable im root [root] root
-  | next {fs s t i} : Reachable im root fs s → fetch im s = some i →
-      i ≠ .ret → (∀ name, i ≠ .bl name) → step im s i = some t → Reachable im root fs t
-  | call {fs s t name} : Reachable im root fs s → fetch im s = some (.bl name) →
-      step im s (.bl name) = some t → Reachable im root (t::fs) t
-  | pop {fs s t e} : Reachable im root (e::fs) s → fs ≠ [] → fetch im s = some .ret →
-      step im s .ret = some t → Reachable im root fs t
+inductive ConcurrentReachable (im : Image) (root : State) (shared : Nat → Bool) : List State → State → Prop where
+  | start : ConcurrentReachable im root shared [root] root
+  | next {fs s t i} : ConcurrentReachable im root shared fs s → fetch im s = some i →
+      i ≠ .ret → (∀ name, i ≠ .bl name) → step im s i = some t → ConcurrentReachable im root shared fs t
+  | call {fs s t name} : ConcurrentReachable im root shared fs s → fetch im s = some (.bl name) →
+      step im s (.bl name) = some t → ConcurrentReachable im root shared (t::fs) t
+  | pop {fs s t e} : ConcurrentReachable im root shared (e::fs) s → fs ≠ [] → fetch im s = some .ret →
+      step im s .ret = some t → ConcurrentReachable im root shared fs t
+  | refresh {fs s} : ConcurrentReachable im root shared fs s → ∀ data,
+      ConcurrentReachable im root shared fs (s.refresh shared data)
 
-def Safe (im : Image) (root : State) : Prop :=
-  ∀ e fs s, Reachable im root (e::fs) s →
-    stackOK im s ∧ FrameSafe e s ∧ ReadOnly im root s.bytes ∧ s.x .x18 = root.x .x18 ∧
-    ∃ i, fetch im s = some i ∧ DivSafe s i ∧ (i = .ret → Returned im e s) ∧
+/-- Includes the state after every possible interference event, even
+    immediately before a call, nested return, or potentially trapping check. -/
+def Arm64ConcurrentSafe (im : Image) (root : State) (shared : Nat → Bool) : Prop :=
+  ∀ e fs s, ConcurrentReachable im root shared (e::fs) s →
+    stackOK im s ∧ FrameSafe e s ∧ ReadOnly im root s.bytes shared ∧ s.x .x18 = root.x .x18 ∧
+    ∃ i, fetch im s = some i ∧ DivSafe s i ∧ (i = .ret → Returned im e s shared) ∧
       ((∃ t, step im s i = some t) ∨ ∃ k, i = .brk k)
+
+/-- With an empty mask the environment step is the identity. -/
+abbrev Reachable (im : Image) (root : State) := ConcurrentReachable im root (fun _ => false)
+def Safe (im : Image) (root : State) : Prop := Arm64ConcurrentSafe im root (fun _ => false)
 
 /-- No reachable instruction faults. -/
 theorem Safe.no_fault {im : Image} {root e s : State} {fs : List State}
@@ -223,29 +231,35 @@ theorem Safe.trap {im : Image} {root e s : State} {fs : List State} {k : UInt16}
 -- callee's postcondition. No execution fuel or termination assumption.
 inductive Active (im : Image) (root : State) (cert : Arm64Cert) : List State → State → Prop where
   | frame {e s fs g p} :
-      Entry p im e → ReadOnly im root e.bytes → e.x .x18 = root.x .x18 →
+      Entry p im e → ReadOnly im root e.bytes im.shared → e.x .x18 = root.x .x18 →
       closed p im.code g = true →
       (∀ q ∈ p.targets, checkProc (p.forProc q) cert im.code = true) →
       AtNode im e g s →
-      (fs ≠ [] → ∀ u, Returned im e u → Active im root cert fs (resume u)) →
+      (fs ≠ [] → ∀ u, Returned im e u im.shared → Active im root cert fs (resume u)) →
       Active im root cert (e::fs) s
 
-theorem activate {root fs cert} (he : Entry p im e) (ro : ReadOnly im root e.bytes)
+theorem activate {root fs cert} (he : Entry p im e) (ro : ReadOnly im root e.bytes im.shared)
     (platform : e.x .x18 = root.x .x18) (ok : checkProc p cert im.code = true)
     (targets : ∀ q ∈ p.targets, checkProc (p.forProc q) cert im.code = true)
-    (k : fs ≠ [] → ∀ u, Returned im e u → Active im root cert fs (resume u)) :
+    (k : fs ≠ [] → ∀ u, Returned im e u im.shared → Active im root cert fs (resume u)) :
     Active im root cert (e::fs) e := by
   have ok := (Bool.and_eq_true_iff.mp ok).2
   refine .frame he ro platform ok targets ?_ k
   simp only [closed,Bool.and_eq_true] at ok
   exact at_node ok.1 he.pc (initial (ν := fun _ => 0) he)
 
-theorem arm64_certify_sound {cert} (ok : arm64_certify p cert im.code = true)
-    (wf : MemWF im) (layout : Layout im) (he : Entry p im e) : Safe im e := by
+private theorem certify_shared {cert} (ok : arm64_certify p cert im.code = true)
+    (wf : MemWF im) (layout : Layout im) (he : Entry p im e)
+    (sep : PrivateStack im im.shared) : Arm64ConcurrentSafe im e im.shared := by
   simp only [arm64_certify,Bool.and_eq_true,List.all_eq_true] at ok
-  have inv {fs s} (reach : Reachable im e fs s) : Active im e cert fs s := by
+  have inv {fs s} (reach : ConcurrentReachable im e im.shared fs s) : Active im e cert fs s := by
     induction reach with
-    | start => exact activate he (fun _ _ _ _ _ _ => rfl) rfl ok.1 ok.2 (by simp)
+    | start => exact activate he (fun _ _ _ _ _ _ _ => rfl) rfl ok.1 ok.2 (by simp)
+    | refresh _ data ih =>
+      cases ih with
+      | frame entry ro hx cl targets node k =>
+        obtain ⟨pc,f,ν,hf,hp,h⟩ := node
+        exact .frame entry ro hx cl targets ⟨pc,f,ν,hf,hp,h.refresh entry.stack sep data⟩ k
     | next _ hf nr nc st ih =>
       cases ih with
       | frame entry ro hx cl targets node k =>
@@ -301,6 +315,40 @@ theorem arm64_certify_sound {cert} (ok : arm64_certify p cert im.code = true)
     · exact ⟨trivial,by simp,.inr ⟨k,rfl⟩⟩
     · exact ⟨div,fun eq => False.elim (ne eq),.inl ⟨t,st⟩⟩
 
+/-- Uniform in the physical addresses of shared bytes. The proof parameter
+    has no effect on instruction semantics or access permissions. -/
+theorem arm64_certify_concurrent {cert} (ok : arm64_certify p cert im.code = true)
+    (wf : MemWF im) (layout : Layout im) (he : Entry p im e)
+    {shared} (sep : PrivateStack im shared) : Arm64ConcurrentSafe im e shared := by
+  have safe := certify_shared (im := {im with shared}) ok wf layout (he.withShared shared) sep
+  intro a fs s reach
+  apply safe a fs s
+  generalize a::fs = frames at *
+  induction reach with
+  | start => exact .start
+  | next _ hf nr nc st ih => exact .next ih hf nr nc st
+  | call _ hf st ih => exact .call ih hf st
+  | pop _ ne hf st ih => exact .pop ih ne hf st
+  | refresh _ data ih => exact .refresh ih data
+
+theorem arm64_certify_sound {cert} (ok : arm64_certify p cert im.code = true)
+    (wf : MemWF im) (layout : Layout im) (he : Entry p im e) : Safe im e :=
+  arm64_certify_concurrent ok wf layout he (shared := fun _ => false) (fun _ _ _ => rfl)
+
+/-- One instruction following arbitrary environment writes. -/
+def ConcurrentStep (im : Image) (shared : Nat → Bool) (s : State) (data : Nat → UInt8) : Outcome :=
+  let t := s.refresh shared data
+  match fetch im t with
+  | some i => exec im t i
+  | none => .fault
+
+theorem Arm64ConcurrentSafe.no_fault {root fs shared} (safe : Arm64ConcurrentSafe im root shared)
+    (reach : ConcurrentReachable im root shared (e::fs) s) (data) :
+    ConcurrentStep im shared s data ≠ .fault := by
+  obtain ⟨_,_,_,_,i,hi,_,_,⟨t,st⟩ | ⟨k,rfl⟩⟩ := safe _ _ _ (.refresh reach data)
+  · simp only [ConcurrentStep,hi,exec_step st,ne_eq,reduceCtorEq,not_false_eq_true]
+  · simp [ConcurrentStep,hi,exec]
+
 /-- A slice lent from a read-only region keeps its bytes. The image is the
     host's own account of memory, so it may lend any region that way unless a
     writable parameter or global names it too. -/
@@ -310,7 +358,7 @@ theorem Safe.immutable_slice (he : Entry p im e) (safe : Safe im e)
     s.bytes ((l.base.read e).toNat+i) = e.bytes ((l.base.read e).toNat+i) := by
   obtain ⟨_,_,_,r,hr,base,len,_⟩ := he.slices l hl
   exact (safe entry fs s reach).2.2.1 r hr (lent r hr base) _ (by rw [base]; omega)
-    (by rw [base,len]; omega)
+    (by rw [base,len]; omega) rfl
 
 
 open Core

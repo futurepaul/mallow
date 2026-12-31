@@ -128,7 +128,7 @@ run_cmd do
   -- a register before entering it must still be rejected.
   unless check #[.b 0] && !check #[.movz .w64 .x19 0 0,.b 0] do
     throwError "loop closure or intermediate register check failed"
-  let slice : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false⟩]}
+  let slice : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false,false⟩]}
   -- The nonzero edge must dominate subtraction. CSEL and MSUB must
   -- reference the exact operands of the earlier comparison and division.
   let access : Array Arm64Insn := #[.alu .add .w64 .x5 .x0 .x4,.mem .ldrb .x0 .x5 (.scaled 0),.ret]
@@ -145,7 +145,7 @@ run_cmd do
     throwError "ARM64 min, mask or modulo lost its guard or operand identity"
   -- A register offset needs the element bound, the scale of the slice and
   -- the permission, exactly like the address computed by a separate ADD.
-  let wide : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,8,false⟩]}
+  let wide : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,8,false,false⟩]}
   let indexed := fun (q : Arm64Policy) (c : Arm64Cond) (op : Access) (scale : Bool) =>
     arm64_certify q [] #[.cmp .w64 .x2 .x1,.bCond c 2,.ret,.mem op .x0 .x0 (.index .x2 scale),.ret]
   unless indexed wide .lo (.ldr .w64) true && indexed slice .lo .ldrb false && indexed slice .lo .ldrb true do
@@ -231,7 +231,7 @@ run_cmd do
     if check bad then throwError "universal checker accepted unsafe trap path {repr bad}"
   -- A slice-length precondition carries bounds from one slice to the other,
   -- but only below the branch that establishes it.
-  let two : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false⟩,⟨.reg .x2,.reg .x3,1,false⟩]}
+  let two : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false,false⟩,⟨.reg .x2,.reg .x3,1,false,false⟩]}
   let paired := fun (c : Arm64Cond) => arm64_certify two [] #[.cmp .w64 .x1 .x3,.bCond c 2,.brk 1,
     .cmp .w64 .x4 .x1,.bCond .lo 2,.ret,.alu .add .w64 .x5 .x2 .x4,.mem .ldrb .x0 .x5 (.scaled 0),.ret]
   unless paired .eq && paired .ls && !paired .hs && !paired .ne do
@@ -269,8 +269,8 @@ run_cmd do
 -- A slice whose base and count arrive on the caller stack, in x9 and x10.
 open Lean in
 run_cmd do
-  let p : Arm64Policy := {stackBytes := 32, args := [(0,8),(8,8)], slices := [⟨.stack 0,.stack 8,4,false⟩]}
-  let rw : Arm64Policy := {p with slices := [⟨.stack 0,.stack 8,4,true⟩]}
+  let p : Arm64Policy := {stackBytes := 32, args := [(0,8),(8,8)], slices := [⟨.stack 0,.stack 8,4,false,false⟩]}
+  let rw : Arm64Policy := {p with slices := [⟨.stack 0,.stack 8,4,true,false⟩]}
   let load := fun (r : Arm64Reg) (k : BitVec 12) => Arm64Insn.mem (.ldr .w64) r .sp (.scaled k)
   let use := fun (c : Arm64Cond) (op : Access) => #[Arm64Insn.cmp .w64 .x2 .x10,.bCond c 2,.b 3,
     .addShift .w64 .x16 .x9 .x2 2,.mem op .x0 .x16 (.scaled 0)]
@@ -320,19 +320,19 @@ run_cmd do
       name := "g", exported := false, stackBytes := 0, slices := asks.1, ptrs := asks.2,
       start := caller.size, stop := caller.size+body.size}
     arm64_certify {name := "f", stackBytes := 16, slices := own.1, ptrs := own.2, stop := caller.size, targets := [g]} [] (caller ++ body)
-  let slice := fun (w : Bool) => ([Slice.mk (.reg .x0) (.reg .x1) 4 w],([] : List PtrGrant))
-  let ptr := fun (w : Bool) => (([] : List Slice),[PtrGrant.mk (.reg .x0) 4 w])
+  let slice := fun (w : Bool) => ([Slice.mk (.reg .x0) (.reg .x1) 4 w false],([] : List PtrGrant))
+  let ptr := fun (w : Bool) => (([] : List Slice),[PtrGrant.mk (.reg .x0) 4 w false])
   for (kind,grant) in [("slice",slice),("ptr",ptr)] do
     for (own,asks,op,good) in [(false,false,read,true),(true,false,read,true),(true,true,read,true),(true,true,write,true),
         (false,true,read,false),(false,true,write,false),(true,false,write,false),(false,false,write,false)] do
       unless certify (grant own) (grant asks) [] op == good do
         throwError "{kind}: caller mut {own}, callee mut {asks}, {repr op}: expected {good}"
   -- Stride and extent stay exact, and only equal words forward a grant.
-  if certify (slice true) ([⟨.reg .x0,.reg .x1,8,false⟩],[]) [] read || certify (ptr true) ([],[⟨.reg .x0,8,false⟩]) [] read ||
+  if certify (slice true) ([⟨.reg .x0,.reg .x1,8,false,false⟩],[]) [] read || certify (ptr true) ([],[⟨.reg .x0,8,false,false⟩]) [] read ||
       certify (slice true) (slice false) [.addImm false .w64 .x1 .x1 1] read then
     throwError "a downgraded grant changed its extent"
   -- One writable slice may serve two readers, but not a reader and a writer.
-  let twice := fun (v w : Bool) => certify (slice true) ([⟨.reg .x0,.reg .x1,4,v⟩,⟨.reg .x2,.reg .x3,4,w⟩],[])
+  let twice := fun (v w : Bool) => certify (slice true) ([⟨.reg .x0,.reg .x1,4,v,false⟩,⟨.reg .x2,.reg .x3,4,w,false⟩],[])
     [.mov .w64 .x2 .x0,.mov .w64 .x3 .x1] read
   unless twice false false && !twice true false && !twice false true && !twice true true do
     throwError "aliased arguments of a call"
@@ -342,8 +342,8 @@ run_cmd do
 -- body stands next to the smallest change that makes it unsafe.
 open Lean in
 run_cmd do
-  let bytes : List Slice := [⟨.reg .x0,.reg .x1,1,false⟩]
-  let four : List PtrGrant := [⟨.reg .x0,4,false⟩]
+  let bytes : List Slice := [⟨.reg .x0,.reg .x1,1,false,false⟩]
+  let four : List PtrGrant := [⟨.reg .x0,4,false,false⟩]
   let load := fun (m : R) => Arm64Insn.mem .ldrb .x9 .x0 (.index m false)
   -- The body goes on only when the condition holds. Otherwise it returns.
   let needs := fun (c : Arm64Cond) => [Arm64Insn.bCond c 2,.ret]
@@ -435,7 +435,7 @@ private def spillSecret (wipe : Array Arm64Insn) : Array Arm64Insn :=
   #[.crypto3 .pmull .v0 .v1 .v2,.fromF .w64 .x2 .v0,.cbz .w64 .x2 1,.ret]
 #guard !checkArm64ConstTime {secret with privMask := 2^33}
   #[.crypto3 .pmull2 .v0 .v1 .v2,.fromF .w64 .x2 .v0,.cbz .w64 .x2 1,.ret]
-#guard !checkArm64ConstTime {secret with ptrs := [⟨.reg .x0,16,false⟩]}
+#guard !checkArm64ConstTime {secret with ptrs := [⟨.reg .x0,16,false,false⟩]}
   #[.ldrQ .v1 .x0 (.scaled 0),.fromF .w64 .x2 .v1,.cbz .w64 .x2 1,.ret]
 #guard checkArm64ConstTime secret #[.alu .udiv .w64 .x0 .x1 .x2,.cbz .w64 .x0 1,.ret]
 #guard checkArm64ConstTime secret #[.cbnz .w64 .x1 0,.ret]
@@ -467,6 +467,74 @@ run_cmd do
       unless arm64_checkObject f legacy [] o bytes && arm64_checkObject f ct [] o bytes == expect do
         throwError "CT policy did not reach {repr f}"
   logInfo "Constant-time branches, addresses, divisions, spills and object policy checks passed"
+
+#print axioms arm64_bounded_fuel_terminates
+#print axioms arm64_bounded_export_terminates
+#print axioms arm64_export_safe_concurrent
+#print axioms checkArm64ObjectStatus_guarantees
+#print axioms Arm64ConcurrentSafe.no_fault
+
+private def fuelLoop : Array Arm64Insn :=
+  #[.mov .w64 .x15 .x2,.cbz .w64 .x15 4,.addImm true .w64 .x15 .x15 1,
+    .mov .w64 .x3 .x2,.b (-3),.movz .w64 .x0 0 0,.ret]
+
+private def sharedWire (flags : UInt8) (extra : List UInt8) :=
+  "A6P1".toUTF8 ++ ⟨(flags :: [1,0,102,0,0,0,0,1,0,1,8,0,0] ++ extra).toArray⟩
+
+open Lean in
+run_cmd do
+  for tag in [(0 : UInt8),1] do
+    let some (f,p) := decodeArm64Policy (ctWire (tag+64) [2]) | throwError "fuel register"
+    let some (_,legacy) := decodeArm64Policy (ctWire tag []) | throwError "legacy policy"
+    for extra in [[],[8],[255],[2,0]] do
+      if (decodeArm64Policy (ctWire (tag+64) extra)).isSome then throwError "invalid fuel tag"
+    let check := fun (code : Array Arm64Insn) => Id.run do
+      let some decoded := code.mapM (fun i => decodeArm64Word (encodeArm64 i)) | return false
+      let o : ObjectSpec := {code := decoded,symbols := [⟨"f",true,1,0,4*code.size⟩]}
+      let some bytes := canonical f o | return false
+      return arm64_checkObject f p [] o bytes
+    unless check fuelLoop && arm64_certify legacy [] #[.b 0] do throwError "bounded opt-in"
+    for (pc,bad) in ([(0,.mov .w64 .x15 .x3),(1,.cbz .w32 .x15 4),
+        (1,.cbz .w64 .x15 1),(2,.mov .w64 .x3 .x3),(2,.addImm false .w64 .x15 .x15 1),
+        (3,.mov .w32 .x15 .x2),(3,.brk 1),(4,.b (-2)),(4,.b (-4)),(4,.b 0),
+        (5,.movz .w64 .x0 1 0)] : List (Nat × Arm64Insn)) do
+      if check (fuelLoop.set! pc bad) then throwError "accepted fuel mutation at {pc}: {repr bad}"
+    if checkArm64Fuel p (fuelLoop.set! 3 (.bl "f")) ||
+       checkArm64Fuel p (fuelLoop.set! 3 (.ldp .x4 .x15)) ||
+       checkArm64Fuel p (fuelLoop.set! 3 (.mem (.ldr .w32) .x15 .x4 (.scaled 0))) then
+      throwError "accepted call or implicit fuel clobber"
+    let some (_,v) := decodeArm64Policy (sharedWire (tag+32) [1]) | throwError "volatile grant"
+    for extra in [[],[0],[2],[1,0]] do
+      if (decodeArm64Policy (sharedWire (tag+32) extra)).isSome then throwError "invalid volatile flag"
+    let some (_,both) := decodeArm64Policy (sharedWire (tag+224) [2,1,4,0,0,0,0,0,0,0])
+      | throwError "combined policy"
+    unless both.requiresCT && both.privMask == 4 && both.fuelReg == some .x2 &&
+        both.slices == v.slices do throwError "policy extensions interfered"
+    if (decodeArm64Policy (sharedWire (tag+96) [1,1])).isSome then throwError "slice length as fuel"
+    let e : State := {sp := 4096, x := fun r => if r == .x0 then 8192 else 1}
+    let changed := (e.refresh (v.shared e) (fun _ => 7)).refresh (v.shared e) (fun _ => 9)
+    unless changed.bytes 8192 == 9 && changed.bytes 8199 == 9 && changed.bytes 8200 == 0 &&
+        changed.bytes 4095 == 0 && changed.x .x0 == 8192 do throwError "volatile byte extent"
+    let loads : Array Arm64Insn := #[.cbz .w64 .x1 3,.mem (.ldr .w64) .x3 .x0 (.scaled 0),
+      .mem (.ldr .w64) .x4 .x0 (.scaled 0),.ret]
+    unless arm64_certify v [] loads && !arm64_certify v [] (loads.set! 2 (.mem .strb .x4 .x0 (.scaled 0))) do
+      throwError "volatile read-only permission"
+    -- Two consecutive loads can observe different bytes. A bound checked
+    -- on the first value cannot justify indexing with the reloaded value.
+    let r : Region := ⟨8192,8,false,false,true,fun _ => 0,[]⟩
+    let im : Image := {code := loads,stackLo := 2048,stackHi := 4096,regions := [r]}
+    let .next a := ConcurrentStep im (v.shared e) {e with pc := 4} (fun _ => 7)
+      | throwError "first shared load"
+    let .next b := ConcurrentStep im (v.shared e) a (fun _ => 9)
+      | throwError "second shared load"
+    unless b.x .x3 == 0x0707070707070707 && b.x .x4 == 0x0909090909090909 do
+      throwError "consecutive loads did not observe independent bytes"
+    let stale : Array Arm64Insn := #[.cbz .w64 .x1 6,.mem (.ldr .w64) .x3 .x0 (.scaled 0),
+      .cmp .w64 .x3 .x1,.bCond .hs 3,.mem (.ldr .w64) .x3 .x0 (.scaled 0),
+      .mem (.ldr .w64) .x4 .x0 (.index .x3 true),.ret]
+    unless !arm64_certify v [] stale && arm64_certify v [] (stale.set! 4 (.mov .w64 .x3 .x3)) do
+      throwError "reused a stale volatile bound"
+  logInfo "ARM64 bounded loops, volatile bytes, permissions and malformed A6P1 policies passed"
 
 /-! NIST AES Core128 block 1 through MixColumns, SHA256 abc through t=3.
     Little-endian memory is the low lane first. -/
@@ -516,7 +584,7 @@ private def checkedKernel (fmt : Format) (name : String) (src dst : Nat) (code :
     Option ByteArray := do
   let p : Arm64Policy := {
     name, stackBytes := 0, privMask := 2
-    ptrs := [⟨.reg .x0,dst,true⟩,⟨.reg .x1,src,false⟩]}
+    ptrs := [⟨.reg .x0,dst,true,false⟩,⟨.reg .x1,src,false,false⟩]}
   let decoded ← code.mapM fun i => decodeArm64Word (encodeArm64 i)
   let o : ObjectSpec := {code := decoded,symbols := [⟨name,true,1,0,4*code.size⟩]}
   let bytes ← canonical fmt o

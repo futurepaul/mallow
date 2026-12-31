@@ -536,11 +536,27 @@ priv fn arm64_allocate(f: RegFlow, caller: Vec<u8>, callee: Vec<u8>, move fixed:
         pinned_spill: Set.new(), move_hints: f.move_hints(), call_clobbered_live: live.across_calls.clone() })
 }
 
+// This restriction applies before selecting either a safe or an unsafe
+// emission path. In particular --allow-unsafe cannot waive a fuel contract.
+priv fn arm64_invalid_bounded(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> bool {
+    if pr.blocks.is_empty() || !pr.blocks[0].label.starts_with("bounded(") { return false }
+    let .Some(r) = pr.fuel_reg() else { return true }
+    r >= 8 || pr.kind is .Unsafe | .Io || pr.has_unsafe_block || !pr.requires_clauses.is_empty()
+        || !pr.ensures_clauses.is_empty() || pr.ops.any({ op =>
+            op is .Call { callee, .. } && (idx.proc_by_name.contains(callee) || !arm64_is_inline_intrinsic(callee))
+        })
+}
+
 /// Shared lowering boundary. The object writers and the GAS printer read the
 /// same stream. The emitter runs twice over the same operations. The first
 /// run records which virtual registers each operation touches. The second one
 /// uses the registers and slots that the allocator chose for them.
 priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>, darwin: bool = false) -> Arm64Code {
+    if arm64_invalid_bounded(idx, pr) {
+        let invalid = Arm64Code.new()
+        invalid.verbatim(".error \"bounded requires a safe ARM64 leaf without contracts and a fuel register\"")
+        return invalid
+    }
     if pr.kind is .Unsafe { return arm64_unsafe_code(idx, pr, darwin) }
     let b = arm64_builder(idx, pr, darwin)
     let (is_leaf, spill_base) = (b.is_leaf, b.frame_bytes)
@@ -611,6 +627,9 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     // x18 belongs to the platform and x29, x30 to the call frame. Lean does
     // not admit writes of the callee-saved v8..v15.
     let caller: Vec<u8> = [8, 11, 12, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0]
+    // X15 holds the remaining budget for the entire activation, even if
+    // the original argument is dead or moved to another home.
+    if pr.fuel_reg().is_some() { caller = caller.filter { r => r != 15 } }
     let callee: Vec<u8> = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
     let caller_fp: Vec<u8> = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 7, 6, 5, 4, 3, 2, 1, 0]
     if asm is .Some((ints, fps)) {
@@ -829,6 +848,12 @@ priv fn arm64_prologue(mut b: Arm64Builder, record: bool) {
 }
 
 priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: Set<u64>) {
+    let fuel = b.pr.fuel_reg()
+    let exhaust = ".L_${b.pr.name}_exhaust"
+    let charged = false
+    if fuel is .Some(r) {
+        b.code.push(.Mov { w: .W64, d: .X15, n: mallow.isa.aapcs64_arg_reg(r) ?? .Xzr })
+    }
     arm64_prologue(mut b, !b.is_leaf)
     for bi in 0..b.pr.blocks.len() {
         if b.recording { arm64_record_block(mut b, bi) }
@@ -840,7 +865,19 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
         } else {
             b.code.label(".L_${b.pr.name}_bb${bi}")
         }
+        // Charge each entered iteration, after its source condition.
+        // Includes empty bodies and all continue paths, as on x86-64.
+        if fuel.is_some() && fuel_body(b.pr.blocks[bi].label) {
+            b.code.jump(.Cbz { w: .W64, n: .X15, delta: 0 }, exhaust)
+            b.code.push(.AddImm { sub: true, w: .W64, d: .X15, n: .X15, k: 1 })
+            charged = true
+        }
         emit_arm64_block(mut b, bi, elided)
+    }
+    if charged {
+        b.code.label(exhaust)
+        emit_arm64_mov_imm(mut b, .X0, 0)
+        emit_arm64_epilogue_ret(mut b)
     }
 }
 
@@ -2221,5 +2258,49 @@ priv fn emit_arm64_ct_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format
         count += 1
     }
     require_encoding(count == masks.len(), "constant-time mask for unknown ARM64 procedure")?
+    policy
+}
+
+/// A bitmap per export, in source parameter order. The wire groups slice
+/// (including pool) grants before fixed pointers, preserving order in each
+/// group. Read-only grants are eligible too. No mask preserves legacy A6P1.
+pub fn emit_arm64_volatile_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format,
+    shared: Map<str, u64>) -> Vec<u8> fails { ElfEmitError } {
+    let policy = emit_arm64_policy_from_ir(ir, format)?
+    if shared.is_empty() { return policy }
+    arm_volatile_policy(move policy, mallow.verify.extract_source_policy(ir), shared)?
+}
+
+priv fn arm_volatile_policy(move policy: Vec<u8>, source: mallow.verify.SourcePolicy, shared: Map<str, u64>)
+    -> Vec<u8> fails { ElfEmitError } {
+    let flags: Vec<u8> = []
+    let used = 0u64
+    for pr in source.procs {
+        if pr.kind is .Gpu { continue }
+        let mask = shared.get_cloned(pr.name)
+        if mask.is_some() {
+            require_encoding(pr.exported && pr.is_safe() && pr.params.len() <= 64,
+                "invalid ARM64 volatile export '${pr.name}'")?
+            used += 1
+        }
+        let bits = mask ?? 0
+        require_encoding(pr.params.len() >= 64 || bits >> pr.params.len() == 0,
+            "invalid ARM64 volatile parameter mask for '${pr.name}'")?
+        let ptrs: Vec<u8> = []
+        for j in 0..pr.params.len() {
+            let flag = if j < 64 && bits & (1u64 << j) != 0 { 1u8 } else { 0u8 }
+            if pr.params[j].memory is .Some(r) && r.shape != .Buffer {
+                if r.shape == .Object { ptrs.push(flag) } else { flags.push(flag) }
+            } else {
+                require_encoding(flag == 0, "volatile requires an ARM64 pointer or slice")?
+            }
+        }
+        flags.append_move(move ptrs)
+    }
+    require_encoding(used == shared.len(), "unknown ARM64 volatile export")?
+    if flags.contains(1) {
+        policy[4] = policy[4] | 32
+        policy.append_move(move flags)
+    }
     policy
 }

@@ -298,6 +298,7 @@ structure Slice where
   count : Loc
   stride : Nat
   write : Bool
+  volatile : Bool := false
   deriving DecidableEq
 
 structure DataGrant where
@@ -310,6 +311,7 @@ structure PtrGrant where
   base : Loc
   size : Nat
   write : Bool
+  volatile : Bool := false
   deriving DecidableEq
 
 /-- `args` lists the initialized caller stack arguments as byte offsets from
@@ -321,6 +323,7 @@ structure ProcGrant where
   stackBytes : Nat
   privMask : Nat := 0
   constTime : Bool := false
+  fuelReg : Option R := none
   slices : List Slice
   ptrs : List PtrGrant
   args : List (Nat × Nat) := []
@@ -337,6 +340,7 @@ structure Arm64Policy where
   stackBytes : Nat
   privMask : Nat := 0
   constTime : Bool := false
+  fuelReg : Option R := none
   slices : List Slice := []
   ptrs : List PtrGrant := []
   args : List (Nat × Nat) := []
@@ -346,7 +350,7 @@ structure Arm64Policy where
 
 def Arm64Policy.forProc (p : Arm64Policy) (q : ProcGrant) : Arm64Policy :=
   {name := q.name, start := q.start, stop := q.stop, stackBytes := q.stackBytes,
-   privMask := q.privMask, constTime := q.constTime,
+   privMask := q.privMask, constTime := q.constTime, fuelReg := q.fuelReg,
    slices := q.slices, ptrs := q.ptrs, args := q.args, arrays := q.arrays, globals := p.globals, targets := p.targets}
 
 def handles (ss : List Slice) (ps : List PtrGrant) : List (Loc × Bool) :=
@@ -632,9 +636,12 @@ def Saved (e : State) (bytes : Nat → UInt8) (pos : Nat) : List (R × R) → Pr
   | [] => True
   | (a,b) :: tail => loadBytes bytes pos 16 = e.read b ++ e.read a ∧ Saved e bytes (pos+16) tail
 
-def ReadOnly (im : Image) (e : State) (bytes : Nat → UInt8) : Prop :=
+/-- With no interference every read-only byte is preserved. Shared bytes
+    are identified by physical address, including through immutable aliases. -/
+def ReadOnly (im : Image) (e : State) (bytes : Nat → UInt8)
+    (shared : Nat → Bool := fun _ => false) : Prop :=
   ∀ r ∈ im.regions, r.writable = false → ∀ i, r.base.toNat ≤ i → i < r.base.toNat + r.len →
-    bytes i = e.bytes i
+    shared i = false → bytes i = e.bytes i
 
 def Caller (im : Image) (e s : State) : Prop :=
   ∀ i, e.sp.toNat ≤ i → i < im.stackHi →
@@ -647,7 +654,7 @@ structure Holds (im : Image) (e : State) (ν : Nat → X) (a : Abs) (s : State) 
   stack : stackOK im s
   depth : s.sp.toNat + a.locals + a.pairs.length * 16 = e.sp.toNat
   saved : Saved e s.bytes (s.sp.toNat + a.locals) a.pairs
-  ro : ReadOnly im e s.bytes
+  ro : ReadOnly im e s.bytes im.shared
   platform : s.x .x18 = e.x .x18
   init : ∀ i, a.init.testBit i = true → s.initialized (s.sp.toNat+i) = true
   caller : Caller im e s
@@ -663,7 +670,7 @@ theorem initial (he : Entry p im e) : Holds im e ν {} e where
   stack := he.stack
   depth := by simp
   saved := trivial
-  ro _ _ _ _ _ _ := rfl
+  ro _ _ _ _ _ _ _ := rfl
   platform := rfl
   init := by simp
   caller _ _ _ := ⟨rfl,id⟩

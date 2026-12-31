@@ -1,4 +1,5 @@
 import MallowCert.Arm64Certify
+import MallowCert.Arm64.Bounded
 
 /- Canonical relocatable objects, before linking. Symbol addresses and
    execution of linked code remain the responsibility of the linker/loader. -/
@@ -319,6 +320,33 @@ theorem arm64_checkObject_sound {f p cert o bytes}
   refine ⟨entry,canonicalFile,parsed,?_⟩
   intro q hq im e code wf layout he
   exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he
+
+/-- The exact words of either object format execute at most the stated
+    number of instructions, counting the clean return. Applies to all
+    checked symbols, including bounded exports at nonzero text offsets. -/
+theorem arm64_bounded_export_terminates {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) {q} (hq : q ∈ policies p o)
+    {r : R} (fuel : q.fuelReg = some r) {im : Image} {e : State}
+    (code : im.code = o.code) (wf : MemWF im) (layout : Layout im) (he : Entry q im e) :
+    canonical f o = some bytes ∧ (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
+    ReturnsWithin im e (((e.read r).toNat + 1) * o.code.size) e := by
+  obtain ⟨_,file,⟨parsed,hp,_,_,hw⟩,_⟩ := arm64_checkObject_sound ok
+  have certified : arm64_certify q cert im.code = true := code ▸ module_checked (Bool.and_eq_true_iff.mp ok).2 hq
+  refine ⟨file,⟨parsed,hp,hw⟩,?_⟩
+  rw [← code]
+  exact arm64_bounded_fuel_terminates certified fuel wf layout he
+
+/-- Arbitrary byte replacement before every instruction of the exported
+    procedure and its callees, with sharing fixed by the root ABI. -/
+theorem arm64_export_safe_concurrent {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) {q} (hq : q ∈ policies p o)
+    {im : Image} {e : State} (code : im.code = o.code)
+    (wf : MemWF im) (layout : Layout im) (he : Entry q im e) :
+    canonical f o = some bytes ∧ (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
+    Arm64ConcurrentSafe im e (q.shared e) := by
+  obtain ⟨_,file,⟨parsed,hp,_,_,hw⟩,_⟩ := arm64_checkObject_sound ok
+  have certified : arm64_certify q cert im.code = true := code ▸ module_checked (Bool.and_eq_true_iff.mp ok).2 hq
+  exact ⟨file,⟨parsed,hp,hw⟩,arm64_certify_concurrent certified wf layout he (he.private_stack wf)⟩
 
 /-- Opt-in proof for the exact text and symbol extents in either container.
     The same decoded array supplies the safety and timing invariants. -/

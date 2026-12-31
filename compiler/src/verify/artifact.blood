@@ -8,6 +8,7 @@ pub struct ArtifactInputs {
     pub cert: Vec<u8>
     pub tv: Vec<u8> = []
     pub object: Vec<u8>
+    pub x86_stack_bound: u32 = 0
 }
 
 /// Root module first, followed by same-target workspace modules.
@@ -25,7 +26,7 @@ pub fn artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bo
     -> Result<ArtifactInputs, str> needs { MwCert } {
     let ir = modules[root].ir
     match ir.target {
-        .X86_64 => x86_artifact_inputs(modules, root)
+        .X86_64 => x86_artifact_inputs(modules, root, false)
         .Arm64 => {
             let (policy, cert, object) = mallow.emit.arm64_linked_artifact(link_order(modules, root), if macho { .MachO64 } else { .Elf64 }) catch {
                 mallow.emit.ElfEmitError { message } => return .Err(message)
@@ -43,10 +44,17 @@ pub fn artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bo
     }
 }
 
+/// Only the x86 ELF checker implements the hermetic policy.
+pub fn hermetic_inputs(modules: Vec<WorkspaceModuleResult>, root: u64)
+    -> Result<ArtifactInputs, str> needs { MwCert } {
+    if check_hermetic(modules) is .Err(message) { return .Err(message) }
+    x86_artifact_inputs(modules, root, true)
+}
+
 // The same lowering, policy, certificate and translation witness as
 // `certify_x86_root`. A partial object is never an artifact, so unsafe code
 // anywhere in the workspace is an error.
-priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<ArtifactInputs, str> needs { MwCert } {
+priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, hermetic: bool) -> Result<ArtifactInputs, str> needs { MwCert } {
     let m = modules[root]
     if modules.any({ dep => dep.has_unsafe }) || m.ir.procs.any({ pr => pr.kind is .Unsafe }) {
         return .Err("unsafe code cannot be certified")
@@ -55,11 +63,12 @@ priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64) -> R
         mallow.emit.X86LowerError { message } => return .Err(message)
     }
     let alone = modules.len() == 1
-    let (linked, policy) = if alone { (move xm, public_policy_wire(m.ir)) } else {
+    let (linked, policy) = if alone { (move xm, public_policy_wire(m.ir, hermetic)) } else {
         workspace_cert_code(modules, root, .Some(move xm)) catch {
             mallow.emit.X86LowerError { message } => return .Err(message)
         }
     }
+    if hermetic && !alone { policy = workspace_policy(modules, policy_modules(modules, root), true).0 }
     for pr in m.ir.procs {
         if !(pr.kind is .Gpu) && !linked.procs.any({ p => (p.name == pr.name || p.name == "m0.${pr.name}") && p.body is .Safe(_) }) {
             return .Err("missing safe x86 body for '${pr.name}'")
@@ -74,7 +83,7 @@ priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64) -> R
         .Err(e) => return .Err(e.message)
     }
     let tv = if alone { tv_wire(m.ir) } else { tv_workspace(modules, root) }
-    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), tv, object })
+    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, tv, object })
 }
 
 /// Have Lean check `bytes`, not the rebuilt object, against the source inputs.
@@ -138,12 +147,13 @@ pub fn load_policy_modules(path: str) -> Result<Vec<WorkspaceModuleResult>, str>
 /// Have Lean check an x86_64 object against a certificate that both came from
 /// disk. Only the policy and the translation witness come from the source, and
 /// neither depends on lowering or on the certificate.
-pub fn check_with_cert(modules: Vec<WorkspaceModuleResult>, root: u64, cert: [u8], bytes: [u8])
+pub fn check_with_cert(modules: Vec<WorkspaceModuleResult>, root: u64, cert: [u8], bytes: [u8], hermetic: bool = false)
     -> Result<(), str> needs { MwCert } {
+    if hermetic && check_hermetic(modules) is .Err(message) { return .Err(message) }
     if modules.any({ m => m.has_unsafe }) { return .Err("unsafe code cannot be certified") }
     let ir = modules[root].ir
-    let (policy, tv) = if modules.len() == 1 { (public_policy_wire(ir), tv_wire(ir)) } else {
-        (workspace_policy(modules, policy_modules(modules, root)).0, tv_workspace(modules, root))
+    let (policy, tv) = if modules.len() == 1 { (public_policy_wire(ir, hermetic), tv_wire(ir)) } else {
+        (workspace_policy(modules, policy_modules(modules, root), hermetic).0, tv_workspace(modules, root))
     }
     // The translation check repeats the whole object check
     // (`checkX86Tv_sound`), so one call covers both. A header alone means no
@@ -151,4 +161,14 @@ pub fn check_with_cert(modules: Vec<WorkspaceModuleResult>, root: u64, cert: [u8
     let status = if tv.len() > 16 { check_x86_tv_inproc(tv, policy, cert, bytes) }
         else { check_object_wire_inproc(policy, cert, bytes) }
     if status is .Ok { .Ok(()) } else { .Err(mach_check_error(status)) }
+}
+
+pub fn certify_hermetic(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<u32, str> needs { MwCert } {
+    if certify_linked_ownership(modules, root) is .Err(reason) { return .Err(reason) }
+    let a = match hermetic_inputs(modules, root) {
+        .Ok(inputs) => inputs
+        .Err(message) => return .Err(message)
+    }
+    if check_artifact(a, a.object) is .Err(message) { return .Err(message) }
+    .Ok(a.x86_stack_bound)
 }

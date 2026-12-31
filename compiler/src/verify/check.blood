@@ -3585,3 +3585,23 @@ priv fn check_vector_registers(
         }
     }
 }
+
+/// Check the original declarations too. An unused import, component, or
+/// branch erased during expansion must not bypass the source boundary.
+pub fn check_hermetic(modules: Vec<WorkspaceModuleResult>) -> Result<(), str> {
+    for m in modules {
+        let ast = mallow.syntax.parse_source(m.src).module
+        let reason = if !(m.ir.target is .X86_64) || m.has_gpu_target { "requires x86_64 guest code" }
+            else if m.has_unsafe || declares_unsafe(ast) { "forbids unsafe procedures and blocks" }
+            else if !ast.globals.is_empty() || m.ir.index.globals.any({ g => g.is_mut }) { "forbids writable globals" }
+            else if !ast.extern_procs.is_empty() || ast.imports.any({ i => i.is_extern }) { "forbids extern declarations" }
+            else if ast.procs.any({ p => p.kind is .Io })
+                || ast.stmts.any({ s => s.kind is .Asm { mnemonic: "syscall", .. } | .Jsx { tag: "IoSubmit" | "IoReclaim" | "IoWait", .. } })
+                || ast.exprs.any({ e => e.kind is .Call { callee: "io_submit" | "io_reclaim" | "syscall", .. } })
+                || m.ir.procs.any({ p => p.kind is .Io || p.ops.any({ op => op is .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } }) }) {
+                "forbids I/O procedures, syscalls and ownership transfers"
+            } else { continue }
+        return .Err("${m.path}: --hermetic $reason")
+    }
+    .Ok(())
+}

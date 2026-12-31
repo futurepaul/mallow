@@ -699,11 +699,11 @@ def validateElfAgainstModule (p : PublicPolicy) (m : WireMachModule) (elf : Byte
   (inspectObject p m elf).getD false
 
 def checkObjectWithPolicy (policyBytes wireBytes elfBytes : ByteArray) : UInt32 :=
-  match decodePublicPolicy policyBytes, decodeWireMachModule wireBytes with
+  match decodeModulePolicy policyBytes, decodeWireMachModule wireBytes with
   | some p, some m =>
-    match inspectObject p m elfBytes with
+    match inspectObject p.toPublicPolicy m elfBytes with
     | none => 2
-    | some valid => if valid && checkModuleWithPolicy p m.toProgramModule then 0 else 1
+    | some valid => if valid && checkModuleWithPolicy p.toPublicPolicy m.toProgramModule && checkSandbox p m then 0 else 1
   | none, _ | some _, none => 2
 
 /-- Each certified body has an exact byte slice and an exact contiguous
@@ -760,26 +760,58 @@ theorem checkObjectWithPolicy_sound {p : PublicPolicy} {wm : WireMachModule} {el
       obtain ⟨j, hj, rfl⟩ := Array.mem_iff_getElem.mp hi
       exact wf j hj
 
-/-- A successful FFI result carries both decoding witnesses. -/
-theorem checkObjectWithPolicy_status_sound {pb wb elf : ByteArray}
+/-- Keep the decoded extension and the same module witness used for ELF
+    correspondence. Both the ordinary and sandbox checks must succeed. -/
+theorem checkObject_sandbox {pb wb elf : ByteArray}
     (ok : checkObjectWithPolicy pb wb elf = 0) :
-    ∃ p wm, decodePublicPolicy pb = some p ∧ decodeWireMachModule wb = some wm ∧
-      ObjectCorrespondence p wm elf := by
+    ∃ p wm, decodeModulePolicy pb = some p ∧ decodeWireMachModule wb = some wm ∧
+      ObjectCorrespondence p.toPublicPolicy wm elf ∧ checkSandbox p wm = true ∧
+      checkModuleWithPolicy p.toPublicPolicy wm.toProgramModule = true := by
   unfold checkObjectWithPolicy at ok
   split at ok
   · rename_i p wm hp hm
-    cases hv : inspectObject p wm elf with
+    cases hv : inspectObject p.toPublicPolicy wm elf with
     | none => simp [hv] at ok
     | some valid =>
       simp only [hv] at ok
       split at ok
       · rename_i both
-        obtain ⟨hv', safe⟩ := Bool.and_eq_true_iff.mp both
+        obtain ⟨base, sandbox⟩ := Bool.and_eq_true_iff.mp both
+        obtain ⟨hv', safe⟩ := Bool.and_eq_true_iff.mp base
         exact ⟨p, wm, hp, hm, checkObjectWithPolicy_sound
-          (by simp [validateElfAgainstModule, hv, hv']) safe⟩
+          (by simp [validateElfAgainstModule, hv, hv']) safe, sandbox, safe⟩
       · contradiction
   · contradiction
   · contradiction
+
+/-- A successful FFI result carries both decoding witnesses. -/
+theorem checkObjectWithPolicy_status_sound {pb wb elf : ByteArray}
+    (ok : checkObjectWithPolicy pb wb elf = 0) :
+    ∃ p wm, decodePublicPolicy pb = some p ∧ decodeWireMachModule wb = some wm ∧
+      ObjectCorrespondence p wm elf := by
+  obtain ⟨p, wm, hp, hm, corr, _⟩ := checkObject_sandbox ok
+  exact ⟨p.toPublicPolicy, wm, by simp [decodePublicPolicy, hp], hm, corr⟩
+
+/-- The bound uses the actual source-named ABI word and counts decoded
+    machine instructions, including the final return. -/
+theorem bounded_object_terminates {pb wb elf : ByteArray} {p : ModulePolicy}
+    (policy : decodeModulePolicy pb = some p) (ok : checkObjectWithPolicy pb wb elf = 0)
+    {x : ProcPolicy} (member : x ∈ p.procs) {r : Reg} (fuel : x.fuelReg = some r) :
+    ∃ m b, decodeWireMachModule wb = some m ∧ ObjectCorrespondence p.toPublicPolicy m elf ∧
+      b ∈ m.procs ∧ b.name = x.name ∧
+      ∀ s : MachineState, s.pc = 0 →
+        (∃ a env, b.cert.invs[0]? = some a ∧ Satisfies b.cert.maxRid b.cert.globals s a env) →
+        ReturnsWithin (b.insns.map (·.toInsn)) b.cert.maxRid
+          (((s.regs.get r).toNat + 1) * b.insns.size) s := by
+  obtain ⟨p', m, hp, hm, corr, sandbox, _⟩ := checkObject_sandbox ok
+  rw [policy] at hp
+  cases hp
+  have h := List.all_eq_true.mp (Bool.and_eq_true_iff.mp sandbox).2 x member
+  simp only [checkProcPolicy, fuel, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨b, hb, ⟨name, check⟩, safe⟩ := h
+  refine ⟨m, b, hm, corr, hb, name, ?_⟩
+  intro s pc entry
+  simpa only [Array.size_map] using bounded_fuel_terminates _ b.cert r safe check s pc entry
 
 /-- The body to which the entry theorem applies is the projection of the
     same concrete array whose text and relocations were checked. -/
@@ -859,4 +891,350 @@ def explain (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : String :
   return s!"file size {elf.size}, expected {t.fileSize} bytes"
 
 end Elf
+
+/-- The entire concrete write is authorized by a writable incoming argument.
+    Even if the host maps a constant writable, its ID cannot be selected. -/
+def GuestWrite (m : ProgramModule) (b : ProcBundle) (entry : AbsState)
+    (s : MachineState) (addr : BitVec 64) (n : Nat) : Prop :=
+  ∃ rid r, findValidRegion s.mem addr n true b.cert.maxRid = some (rid, r) ∧
+    rid ∈ writableArgs b entry ∧ (∀ g ∈ m.publicGlobals, g.rid ≠ rid) ∧
+    s.mem.canAccess rid addr n true = true
+
+private theorem guestWrite_of_access {m : ProgramModule} {b : ProcBundle} {entry s a env rid addr n}
+    (sat : Satisfies b.cert.maxRid b.cert.globals s a env)
+    (noGlobal : ∀ g ∈ m.publicGlobals, g.rid ∉ writableArgs b entry)
+    (allowed : rid ∈ writableArgs b entry)
+    (pos : 0 < n) (lt : rid < b.cert.maxRid) (ok : s.mem.canAccess rid addr n true = true) :
+    GuestWrite m b entry s addr n := by
+  obtain ⟨⟨i, r⟩, found⟩ := Option.isSome_iff_exists.mp (findValidRegion_isSome lt ok)
+  have eq : i = rid := by
+    by_cases eq : i = rid
+    · exact eq
+    have ne : i ≠ rid := eq
+    have isolated := (rawStore_isolated (0#64) sat.memWf found).2.2
+    cases hr : s.mem.regions rid with
+    | none => simp [Mem.canAccess, hr] at ok
+    | some other =>
+      simp only [Mem.canAccess, hr, Bool.and_eq_true, decide_eq_true_eq] at ok
+      have := isolated rid other lt ne.symm hr (addr.toNat - other.base.toNat) (by omega)
+      omega
+  subst i
+  exact ⟨rid, r, found, allowed, fun g hg eq => noGlobal g hg (eq.symm ▸ allowed), ok⟩
+
+private theorem guest_store {m : ProgramModule} {b : ProcBundle} {entry s a env op n}
+    (sat : Satisfies b.cert.maxRid b.cert.globals s a env)
+    (noGlobal : ∀ g ∈ m.publicGlobals, g.rid ∉ writableArgs b entry)
+    (pos : 0 < n)
+    (check : ((accessRegion a op).any ((writableArgs b entry).contains ·) &&
+      checkAccessBytes b.cert.maxRid b.cert.globals a op true n) = true) :
+    GuestWrite m b entry s (evalMemAddr s.regs s.mem op) n := by
+  obtain ⟨perm, access⟩ := Bool.and_eq_true_iff.mp check
+  obtain ⟨rid, hr, lt, ok⟩ := checkAccessBytes_region sat access
+  exact guestWrite_of_access sat noGlobal (by simpa [hr] using perm) pos lt ok
+
+/-- The same capability identity proof for each active masked lane.
+    Masked-off lanes do not touch memory, including on the last iteration. -/
+private theorem guest_lane {mod : ProgramModule} {b : ProcBundle} {entry s a env lane k} {m : VecMem} {j}
+    (hs : Satisfies b.cert.maxRid b.cert.globals s a env)
+    (noGlobal : ∀ g ∈ mod.publicGlobals, g.rid ∉ writableArgs b entry)
+    (arg : (accessRegion a m.addr).any ((writableArgs b entry).contains ·) = true)
+    (h : checkMasked a true lane k m = true)
+    (hj : j < m.size.bytes / lane) (onBit : (s.kregs k.index).getLsbD j = true) :
+    let start := (evalMemAddr s.regs s.mem m.addr).toNat + j*lane
+    GuestWrite mod b entry s (BitVec.ofNat 64 start) lane := by
+  intro start
+  obtain ⟨p,hp,h⟩ := List.any_eq_true.mp h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, beq_iff_eq,
+    Option.isNone_iff_eq_none] at h
+  obtain ⟨⟨hk,bits⟩,h⟩ := h
+  have mask := hs.maskPrefixes p hp
+  simp only [MaskPrefixFact.holds, hk, Option.map, Option.getD] at mask
+  have hc := (mask j (Nat.lt_of_lt_of_le hj bits)).mp onBit
+  rcases h with hz | ⟨⟨hg,hd⟩,h⟩
+  · have hi := (hs.getInterval_sound p.count).2
+    rw [hz] at hi
+    have := BitVec.le_def.mp hi
+    change (env p.count).toNat ≤ 0 at this
+    omega
+  cases hb : m.addr.base with
+  | none => simp [hb] at h
+  | some b =>
+    rw [hb] at h
+    have cap := hs.regCaps b
+    cases he : a.regCaps b <;> simp only [he, Bool.false_eq_true] at h
+    case sliceRegion rid len es writable =>
+      rw [he] at cap
+      obtain ⟨lt,_,eslt,r,hr,alive,base,hlen,nw,perm,fields⟩ := cap
+      simp only [Bool.and_eq_true, List.contains_iff_mem, Bool.or_eq_true, Bool.not_eq_true',
+        beq_iff_eq, Option.isNone_iff_eq_none] at h
+      obtain ⟨⟨⟨⟨live,hw⟩,rfl⟩,scale⟩,fit⟩ := h
+      obtain ⟨_,r',hr',_,nf,_⟩ := hs.liveRegs rid live
+      rw [hr] at hr'; cases hr'
+      let idx := (m.addr.index.map s.regs.get).getD 0
+      have bound : idx.toNat + (j+1) ≤ (env len).toNat := prefixFits_sound hs hj hc fit
+      have mul := Nat.mul_le_mul_right lane bound
+      rw [Nat.add_mul, Nat.add_mul, Nat.one_mul, ← hlen] at mul
+      have ea : evalMemAddr s.regs s.mem m.addr = r.base + idx * BitVec.ofNat 64 lane := by
+        unfold evalMemAddr
+        rcases scale with hn | hscl
+        · simp [idx, hg, hb, base, hd, hn]
+        · cases hx : m.addr.index <;> simp [idx, hg, hb, base, hd, hx, hscl]
+      have addr : start = r.base.toNat + idx.toNat * lane + j*lane := by
+        unfold start
+        rw [ea, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_ofNat, Nat.mod_eq_of_lt eslt,
+            Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+      have ha : accessRegion a m.addr = some rid := by simp [accessRegion, hg, hb, he, regionOf]
+      apply guestWrite_of_access hs noGlobal (rid := rid) (by simpa [ha] using arg) (by omega) lt
+      have hw' : (!true || r.writable) = true := by
+        simp at hw; simp [perm hw]
+      simp only [Mem.canAccess, hr, alive, nf, hw', Bool.not_false, Bool.true_and,
+        BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show start < 2^64 by omega), fields, rawWriteOK,
+        List.all_nil, Bool.or_true, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
+      omega
+
+
+/-- Concrete write footprints, including scalar spills, push, local arrays,
+    SIMD, and each active masked lane. Calls must resolve inside the module. -/
+def GuestEffect (m : ProgramModule) (b : ProcBundle) (entry : AbsState) (s : MachineState) :
+    Insn → Prop
+  | .ioSubmit .. | .ioReclaim .. | .unsafeOp => False
+  | .callSafe name io .. => io = false ∧ ∃ c ∈ m.procs, c.name = name
+  | .storeReg _ op _ | .storeImm _ op _ =>
+    GuestWrite m b entry s (evalMemAddr s.regs s.mem op) op.width.bytes
+  | .stackStore _ d push =>
+    let sp := if push then s.mem.spDelta - 8 else s.mem.spDelta
+    (-4096 ≤ sp ∧ 0 ≤ d ∧ sp + d + 8 ≤ 0)
+  | .stackZero n => s.mem.spDelta + n ≤ 0
+  | .arrStore op .. => op.inFrame s = true
+  | .vecStore _ v => if v.stack then v.inFrame s.mem.spDelta = true
+    else GuestWrite m b entry s (evalMemAddr s.regs s.mem v.addr) v.size.bytes
+  | .maskedMove true lane _ k _ v =>
+    ∀ j, j < v.size.bytes / lane → (s.kregs k.index).getLsbD j = true →
+      GuestWrite m b entry s
+        (BitVec.ofNat 64 ((evalMemAddr s.regs s.mem v.addr).toNat + j * lane)) lane
+  | _ => True
+
+private theorem guest_effect {m : ProgramModule} {b : ProcBundle} {entry s a env i}
+    (sat : Satisfies b.cert.maxRid b.cert.globals s a env)
+    (noGlobal : ∀ g ∈ m.publicGlobals, g.rid ∉ writableArgs b entry)
+    (check : guestInsn m b a (writableArgs b entry) i = true) :
+    GuestEffect m b entry s i := by
+  have width : ∀ w : Width, 0 < w.bytes := by intro w; cases w <;> decide
+  have vec : ∀ w : VecWidth, 0 < w.bytes := by
+    intro w; cases w <;> first | exact width _ | decide
+  cases i <;> try exact True.intro
+  case ioSubmit | ioReclaim | unsafeOp => cases check
+  case callSafe name io =>
+    have ⟨pureCall, internal⟩ := Bool.and_eq_true_iff.mp check
+    refine ⟨by simpa using pureCall, ?_⟩
+    unfold guestCall at internal
+    split at internal
+    · contradiction
+    · rename_i c hc
+      exact ⟨c, List.mem_of_find?_eq_some hc, by simpa using List.find?_some hc⟩
+  case storeReg | storeImm => exact guest_store sat noGlobal (width _) check
+  case stackStore | stackZero =>
+    simp only [guestInsn, decide_eq_true_eq] at check
+    simp only [GuestEffect, sat.spDelta]
+    exact check
+  case arrStore => exact (checkArray_sound sat check).1
+  case vecStore _ v =>
+    simp only [guestInsn] at check
+    simp only [GuestEffect, sat.spDelta]
+    split <;> rename_i h
+    · rwa [ite_eq_left h] at check
+    rw [ite_eq_right h] at check
+    exact guest_store sat noGlobal (vec _) check
+  case maskedMove wr _ _ _ _ _ =>
+    cases wr
+    · trivial
+    obtain ⟨arg, mask⟩ := Bool.and_eq_true_iff.mp check
+    exact fun _ lt onBit => guest_lane sat noGlobal arg mask lt onBit
+
+/-- All finite prefixes, including nested invocations with arbitrary fresh
+    frame bytes and continuations after actual clean callee returns. For each
+    call the callee's writable arguments map back to writable caller arguments. -/
+def GuestRuns (m : ProgramModule) : Nat → ProcBundle → MachineState → Prop
+  | 0, _, _ => True
+  | n+1, b, s =>
+    (-4096 ≤ s.mem.spDelta ∧ s.mem.spDelta ≤ 0) ∧
+    ∃ e i, b.cert.invs[0]? = some e ∧ b.prog[s.pc]? = some i ∧ GuestEffect m b e s i ∧
+    (∀ t, stepConcrete b.prog s b.cert.maxRid = .next t → GuestRuns m n b t) ∧
+    ∀ name io args tailCall result, i = .callSafe name io args tailCall result →
+      ∃ c a ce, m.procs.find? (·.name == name) = some c ∧
+        b.cert.invs[s.pc]? = some a ∧ c.cert.invs[0]? = some ce ∧
+        let ρ := regionMap a ce c
+        (∀ id ∈ writableArgs c ce, ∃ j ∈ writableArgs b e, ρ.get id = some j) ∧
+        (∀ bytes, GuestRuns m n c (invoke s (buildCalleeMem ρ s.mem) bytes)) ∧
+        (∀ t, t.entry = s.regs → MemEffect (buildCalleeMem ρ s.mem) t.mem →
+          returnsCleanly c t → GuestRuns m n b (resume b s ρ t))
+
+private theorem guest_runs {m : ProgramModule} (safe : certifyModule m = true)
+    (checked : ∀ b ∈ m.procs, hermeticProc m b = true) (n : Nat) :
+    ∀ b ∈ m.procs, ∀ s, AtInvariant b s → GuestRuns m n b s := by
+  simp only [certifyModule, Bool.and_eq_true, List.all_eq_true] at safe
+  induction n with
+  | zero => intros; trivial
+  | succ n ih =>
+    intro b hb s inv
+    obtain ⟨hp, a, env, ha, sat⟩ := inv
+    have ⟨⟨cert, _⟩, links⟩ := safe.2 b hb
+    have pureProc := checked b hb
+    cases he : b.cert.invs[0]? with
+    | none => simp [hermeticProc, he] at pureProc
+    | some e =>
+      simp only [hermeticProc, he, Bool.and_eq_true, List.all_eq_true] at pureProc
+      have guardAt := pureProc.2.2 _ (List.mem_range.mpr hp)
+      have hi := Array.getElem?_eq_getElem hp
+      rw [hi, ha] at guardAt
+      have hc := List.all_eq_true.mp (Bool.and_eq_true_iff.mp cert).2 _ (List.mem_range.mpr hp)
+      rw [hi, ha] at hc
+      refine ⟨by rw [sat.spDelta]; exact of_decide_eq_true (Bool.and_eq_true_iff.mp hc).1,
+        e, _, he, hi, guest_effect sat (by simpa using pureProc.2.1) guardAt, ?_, ?_⟩
+      · intro t hn
+        have step := step_preserves_certified _ _ cert s hp env ⟨a, ha, sat⟩
+        rw [hn] at step
+        exact ih b hb t step
+      intro name io args tailCall result call
+      have ins := hi.trans (congrArg some call)
+      rw [call] at guardAt
+      have internal := (Bool.and_eq_true_iff.mp guardAt).2
+      unfold guestCall at internal
+      cases find : m.procs.find? (·.name == name) with
+      | none => simp [find] at internal
+      | some c =>
+        have member := List.mem_of_find?_eq_some find
+        obtain ⟨⟨pos, shape⟩, _⟩ := safe.2 c member
+        cases hce : c.cert.invs[0]? with
+        | none => simp [checkEntry, hce] at shape
+        | some ce =>
+          simp only [find, hce, List.all_eq_true] at internal
+          simp only [checkEntry, hce, Bool.and_eq_true] at shape
+          simp only [certifyProgram, Bool.and_eq_true, decide_eq_true_eq] at pos
+          have link := links _ (List.mem_range.mpr hp)
+          simp only [checkLink, ins, ha, he, linked, find, Bool.and_eq_true] at link
+          have target := link.1.2
+          have agrees := of_decide_eq_true link.2
+          simp only [ProgramModule.resultOf, find] at agrees
+          refine ⟨c, a, ce, rfl, ha, hce, ?_, ?_, ?_⟩
+          · intro id hid
+            have perm := internal id hid
+            cases hr : (regionMap a ce c).get id with
+            | none => simp [hr] at perm
+            | some j => exact ⟨j, by simpa [hr] using perm, rfl⟩
+          · intro bytes
+            have view := buildCalleeMem_frameView sat hce target
+            simp only [checkTarget, hce, Bool.and_eq_true] at target
+            obtain ⟨⟨⟨⟨⟨⟨_, _⟩, req⟩, sep⟩, avail⟩, _⟩, _⟩ := target
+            exact ih c member _ ⟨pos.1.1, ce, _, hce, transferEntry (s := s) shape.1
+              (checkRequires_sound sat sep req) (globalsAvailable_sound (b := b) sat avail) view⟩
+          · intro t entry eff clean
+            exact ih b hb _ (writeBack_preserves cert hp ha sat ins hce target agrees entry clean eff)
+
+/-- Discharge the abstract entry precondition using just the public ABI. -/
+private theorem policyEntry_invariant {p : PublicPolicy} {m : ProgramModule}
+    (ok : checkModuleWithPolicy p m = true) {x : ExportPolicy} (hx : x ∈ p.exports) :
+    ∃ b ∈ m.procs, b.name = x.name ∧ b.exported = true ∧
+      ∀ s words, PolicyEntry p x b.cert.maxRid s words → AtInvariant b s := by
+  obtain ⟨pol, safe⟩ := Bool.and_eq_true_iff.mp ok
+  simp only [policyMatches, Bool.and_eq_true, List.all_eq_true, List.any_eq_true, decide_eq_true_eq] at pol
+  obtain ⟨b, hb, hit⟩ := pol.2 x hx
+  have subset := (pol.1.2 b hb).1
+  simp only [certifyModule, Bool.and_eq_true, List.all_eq_true] at safe
+  obtain ⟨⟨pos, shape⟩, _⟩ := safe.2 b hb
+  cases he : b.cert.invs[0]? with
+  | none => simp [matchesExport, he] at hit
+  | some e =>
+    simp only [matchesExport, he, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hit
+    obtain ⟨⟨⟨⟨⟨⟨⟨ex, name⟩, _⟩, args⟩, _⟩, _⟩, _⟩, ⟨⟨caps, lt⟩, live⟩, _⟩ := hit
+    refine ⟨b, hb, name, ex, ?_⟩
+    intro s words entry
+    have sat := exportedEntry (s := s) (words := words) shape ex he
+      (entry.mem.restrict subset) entry.sp entry.saved
+      (fun r => by rw [caps r (Reg.mem_all r)]; exact entry.caps r)
+      (fun id hid => ⟨lt id (live id hid), entry.live id (live id hid)⟩)
+      (by rw [args]; exact entry.args)
+    have hp : s.pc < b.prog.size := by
+      rw [entry.pc]
+      exact of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp pos).1).1
+    exact ⟨hp, e, _, by rw [entry.pc, he], sat⟩
+
+private theorem uniqueProcName {xs : List ProcBundle} {a b : ProcBundle}
+    (distinct : (xs.map ProcBundle.name).Nodup) (ha : a ∈ xs) (hb : b ∈ xs)
+    (same : a.name = b.name) : a = b := by
+  induction xs with
+  | nil => contradiction
+  | cons x xs ih =>
+    simp only [List.map_cons, List.nodup_cons] at distinct
+    rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+    · rfl
+    · exact False.elim (distinct.1 (List.mem_map.mpr ⟨b, hb', same.symm⟩))
+    · exact False.elim (distinct.1 (List.mem_map.mpr ⟨a, ha', same⟩))
+    · exact ih distinct.2 ha' hb'
+
+/-- A caller of a bounded export need only satisfy the source ABI. This
+    identifies the bounded body with the actual exported ELF symbol. -/
+theorem bounded_export_terminates {pb wb elf : ByteArray} {p : ModulePolicy}
+    (policy : decodeModulePolicy pb = some p) (ok : checkObjectWithPolicy pb wb elf = 0)
+    {x : ExportPolicy} (hx : x ∈ p.exports) {r : Reg}
+    (fuel : ProcPolicy.mk x.name (some r) ∈ p.procs) :
+    ∃ m t b, decodeWireMachModule wb = some m ∧
+      plan p.toPublicPolicy m (parts m) = some t ∧ b ∈ m.procs ∧ b.name = x.name ∧
+      b.exported = true ∧ ProcCorrespondence m elf t b ∧
+      ∀ s words, PolicyEntry p.toPublicPolicy x b.cert.maxRid s words →
+        ReturnsWithin (b.insns.map (·.toInsn)) b.cert.maxRid
+          (((s.regs.get r).toNat + 1) * b.insns.size) s := by
+  obtain ⟨m, b, hm, corr, hb, name, run⟩ := bounded_object_terminates policy ok fuel rfl
+  obtain ⟨p', m', hp, hm', _, _, base⟩ := checkObject_sandbox ok
+  rw [policy] at hp
+  rw [hm] at hm'
+  cases hp
+  cases hm'
+  obtain ⟨t, planOk, _, _, _, _, _, _, code, _⟩ := corr
+  obtain ⟨entry, he, ename, ex, valid⟩ := policyEntry_invariant base hx
+  have mem : b.toBundle m ∈ m.toProgramModule.procs := by
+    rw [m.toProgramModule_eq]
+    exact List.mem_map_of_mem hb
+  have distinct := (Bool.and_eq_true_iff.mp base).2
+  simp only [certifyModule, Bool.and_eq_true, decide_eq_true_eq] at distinct
+  have eq := uniqueProcName distinct.1.1.1 mem he (name.trans ename.symm)
+  subst entry
+  refine ⟨m, t, b, hm, planOk, hb, name, ex, code b hb, ?_⟩
+  intro s words abi
+  have inv := (valid s words abi).2
+  rw [abi.pc] at inv
+  exact run s abi.pc inv
+
+/-- A hermetic ELF has only read-only statics, no imports and no I/O bodies.
+    From every valid source ABI entry, every finite execution prefix is
+    confined to writable argument regions and local stack frames. This also
+    applies to private bodies and to the return continuations of nested calls. -/
+theorem hermetic_policy_sound {pb wb elf : ByteArray} {p : ModulePolicy}
+    (policy : decodeModulePolicy pb = some p) (hermetic : p.hermetic = true)
+    (ok : checkObjectWithPolicy pb wb elf = 0) :
+    ∃ wm, decodeWireMachModule wb = some wm ∧ ObjectCorrespondence p.toPublicPolicy wm elf ∧
+      p.hasUnsafe = false ∧ p.imports = [] ∧ (∀ g ∈ p.publicGlobals, g.writable = false) ∧
+      (∀ x ∈ p.exports, x.io = false) ∧
+      let m := wm.toProgramModule
+      m.imports = [] ∧ (∀ b ∈ m.procs, b.io = false ∧
+        ∀ s, AtInvariant b s → ∀ n, GuestRuns m n b s) ∧
+      ∀ x ∈ p.exports, ∃ b ∈ m.procs, b.name = x.name ∧ b.exported = true ∧
+        ∀ s words, PolicyEntry p.toPublicPolicy x b.cert.maxRid s words →
+          ∀ n, GuestRuns m n b s := by
+  obtain ⟨p', wm, hp, hm, corr, sandbox, base⟩ := checkObject_sandbox ok
+  rw [policy] at hp
+  cases hp
+  have safe := (Bool.and_eq_true_iff.mp base).2
+  have h := (Bool.and_eq_true_iff.mp sandbox).1
+  simp only [hermetic, Bool.not_true, Bool.false_or, checkHermetic, Bool.and_eq_true,
+    Bool.not_eq_true', List.all_eq_true, List.isEmpty_iff] at h
+  obtain ⟨⟨⟨⟨⟨unsafeFree, imports⟩, globals⟩, exports⟩, closed⟩, checked⟩ := h
+  refine ⟨wm, hm, corr, unsafeFree, imports, globals, exports, closed, ?_, ?_⟩
+  · intro b hb
+    exact ⟨by simpa using (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (checked b hb)).1).1,
+      fun s inv n => guest_runs safe checked n b hb s inv⟩
+  intro x hx
+  obtain ⟨b, hb, name, ex, valid⟩ := policyEntry_invariant base hx
+  exact ⟨b, hb, name, ex, fun s words entry n => guest_runs safe checked n b hb s (valid s words entry)⟩
+
 end MallowCert

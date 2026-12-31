@@ -204,6 +204,16 @@ priv fn check_proc_call_graph(
 // Single-Procedure Lowering
 // =========================================================================
 
+/// The entry block carries the bounded ABI annotation. Use the flattened
+/// SysV location (including preceding slice words), never the source ordinal.
+pub fn IrProc.fuel_reg(pr: IrProc) -> Option<u8> {
+    if pr.blocks.is_empty() || pr.blocks[0].label == "entry" { return .None }
+    for p in pr.abi_params {
+        if p.loc is .Reg(r) && pr.blocks[0].label == "bounded(${p.name})" { return .Some(r) }
+    }
+    .None
+}
+
 priv fn lower_proc(
     m: mallow.syntax.Module,
     env: mallow.syntax.ComptimeEnv,
@@ -249,6 +259,27 @@ priv fn lower_proc(
     // Assign calling-convention locations for ABI parameters
     let abi_params = assign_abi_params(mut lo, move sig.params, target)
 
+    if pr.fuel is .Some(fuel) {
+        let assigned: Vec<str> = []
+        collect_assigned_vars(lo, pr.body, mut assigned)
+        if !(target is .X86_64) {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded requires target x86_64"))
+        }
+        if !abi_params.any({ p => p.name == fuel && p.ty is .Prim(.U64) && p.loc is .Reg(r) && r < 6 }) {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded($fuel) requires a u64 parameter in a SysV argument register"))
+        }
+        if !(sig.ret_ty is .Prim(.Void | .U64 | .I64 | .U32 | .I32 | .U16 | .I16 | .U8 | .I8)) {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded requires a void or integer return type"))
+        }
+        if assigned.contains(fuel) {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded fuel parameter '$fuel' is read-only"))
+        }
+        if !pr.ensures_clauses.is_empty() || (pr.is_export && !pr.requires_clauses.is_empty()) {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded cannot promise ensures on exhaustion or trap on an export precondition"))
+        }
+        lo.block_labels[0] = "bounded($fuel)"
+    }
+
     // Narrow enum arguments can arrive with unspecified ABI high bits.
     for p in abi_params {
         if p.ty is .Enum { .. } && p.ty.is_narrow_storage() {
@@ -293,6 +324,16 @@ priv fn lower_proc(
         })
     }
 
+    if pr.fuel.is_some() {
+        if lo.has_unsafe_block || flat_ops.any({ op => op is .IoSubmit { .. } | .IoReclaim { .. } }) {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded cannot contain unsafe code or I/O"))
+        }
+        for op in flat_ops {
+            if op is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
+                lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded cannot call '$callee' unless inlined"))
+            }
+        }
+    }
     out_diags.append_move(move lo.diags)
     if !lo.nominal.values.is_empty() || !lo.nominal.expressions.is_empty() {
         distinct_values.insert(pr.name.clone(), move lo.nominal)

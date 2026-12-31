@@ -226,6 +226,7 @@ private def rrr : VecRRROp → UInt16
   | .vpmaxsb => 0x23c | .vpminsb => 0x238 | .vpminuw => 0x23a | .vphaddd => 0x202
   | .vpsignw => 0x209 | .vpsllvd => 0x247 | .vpsravd => 0x246 | .vpsrlvd => 0x245
   | .vpsraw => 0x1e1
+  | .vaesenc => 0x2dc | .vaesenclast => 0x2dd
 
 private def rrrPrefix : VecRRROp → UInt8
   | .vmovsd => 3
@@ -234,6 +235,10 @@ private def rrrPrefix : VecRRROp → UInt8
   | _ => 1 -- 66, including FMA3
 
 private def pureVec : VecPureOp → Encoding
+  | .sha op d s =>
+    let code := match op with
+      | .sha256rnds2 => 0x0f38cb | .sha256msg1 => 0x0f38cc | .sha256msg2 => 0x0f38cd
+    legacy .w32 code (vr d) (.reg (vr s))
   | .sse op d s => sse op d s
   | .vzeroupper => literal #[0xc5,0xf8,0x77]
   | .rr op d s =>
@@ -254,7 +259,7 @@ private def pureVec : VecPureOp → Encoding
   | .rrri op d l r n =>
     let code := match op with
       | .vpalignr => 0x30f | .vpblendd => 0x302 | .vpblendw => 0x30e
-      | .vperm2i128 => 0x346 | .vinserti128 => 0x338
+      | .vperm2i128 => 0x346 | .vinserti128 => 0x338 | .vpclmulqdq => 0x344
     let e := vex code 1 false (d.w == .w256) (vr d) (vr l) (.reg (vr r))
     { e with bytes := e.bytes.push n }
   | .vpblendvb d l r mask =>
@@ -266,6 +271,7 @@ private def pureVec : VecPureOp → Encoding
       else evex code 1 false digit (vr d) (.reg (vr s)) 64 0 false
         (if d.w == .w512 then 0x40 else if d.w == .w256 then 0x20 else 0)
     let e := match op with
+      | .vaeskeygenassist => vex 0x3df 1 false false (vr d) 0 (.reg (vr s))
       | .vextracti64x4 => evex 0x33b 1 true (vr s) 0 (.reg (vr d))
       | .vextracti128 => vex 0x339 1 false true (vr s) 0 (.reg (vr d))
       | .vpermq => vex 0x300 1 true true (vr d) 0 (.reg (vr s))
@@ -474,6 +480,118 @@ def encodeMachInsnBytes (sp : Int) (ins : MachInsn) : Option Encoding := do
       return vex 0x150 (if op == .vmovmskpd then 1 else 0) false (s.w == .w256) (gpr d) 0 (.reg (vr s))
   | .vecPure op => return pureVec op
   | .vecPtestMem l m => return vex 0x217 1 false (l.w == .w256) (vr l) 0 (.mem m.addr)
+
+/-! A left inverse for the seven register-only crypto encodings. Recover
+the operands from ModRM, REX.R/B and inverted VEX.R/B/vvvv. Re-encoding the
+candidate rejects noncanonical prefixes, memory forms and trailing bytes. -/
+private def readXmm (n : UInt8) : Option VecOperand := do
+  let (r, _) ← vecRegWire.asField.read.run ⟨⟨#[n]⟩, 0⟩
+  return ⟨r, .w128⟩
+
+private def readPair (ext m : UInt8) : Option (VecOperand × VecOperand) := do
+  let d ← readXmm (((ext &&& 4) <<< 1) ||| ((m >>> 3) &&& 7))
+  let r ← readXmm (((ext &&& 1) <<< 3) ||| (m &&& 7))
+  return (d, r)
+
+private def readVexCrypto (map flags code m : UInt8) (imm8 : Option UInt8) : Option VecPureOp := do
+  let (d, r) ← readPair ((map >>> 5) ^^^ 7) m
+  let l ← readXmm (((flags >>> 3) &&& 15) ^^^ 15)
+  match code, imm8 with
+  | 0xdc, none => return .rrr .vaesenc d l r
+  | 0xdd, none => return .rrr .vaesenclast d l r
+  | 0xdf, some n => return .rri .vaeskeygenassist d r n
+  | 0x44, some n => return .rrri .vpclmulqdq d l r n
+  | _, _ => none
+
+private def readSha (ext code m : UInt8) : Option VecPureOp := do
+  let (d, r) ← readPair ext m
+  match code with
+  | 0xcb => return .sha .sha256rnds2 d r
+  | 0xcc => return .sha .sha256msg1 d r
+  | 0xcd => return .sha .sha256msg2 d r
+  | _ => none
+
+private def readCrypto : List UInt8 → Option VecPureOp
+  | [_, _, code, m] => readSha 0 code m
+  | [ext, map, flags, code, m] =>
+    if code == 0xdc || code == 0xdd then readVexCrypto map flags code m none
+    else readSha ext code m
+  | [_, map, flags, code, m, n] => readVexCrypto map flags code m (some n)
+  | _ => none
+
+def decodeCrypto (b : ByteArray) : Option MachInsn := do
+  let op ← readCrypto b.data.toList
+  guard ((pureVec op).bytes == b)
+  return .vecPure op
+
+private theorem xmm_inverse (d : VecOperand) (hw : d.w = .w128) : readXmm (vr d) = some d := by
+  obtain ⟨r, w⟩ := d
+  cases hw
+  cases r <;> rfl
+
+private theorem pair_inverse (d r : VecOperand) (hd : vr d < 16) (hr : vr r < 16)
+    (dw : d.w = .w128) (rw : r.w = .w128) (ext : UInt8)
+    (he : ext &&& 5 = rxb (vr d) (.reg (vr r))) :
+    readPair ext ((0xc0 : UInt8) ||| ((vr d &&& 7) <<< 3) ||| (vr r &&& 7)) = some (d, r) := by
+  unfold rxb at he
+  unfold readPair
+  let m := (0xc0 : UInt8) ||| ((vr d &&& 7) <<< 3) ||| (vr r &&& 7)
+  have a : ((ext &&& 4) <<< 1) ||| ((m >>> 3) &&& 7) = vr d := by unfold m; bv_decide
+  have b : ((ext &&& 1) <<< 3) ||| (m &&& 7) = vr r := by unfold m; bv_decide
+  unfold m at a b
+  rw [a, b, xmm_inverse d dw, xmm_inverse r rw]
+  rfl
+
+private theorem vex_pair_inverse (d r : VecOperand) (hd : vr d < 16) (hr : vr r < 16)
+    (dw : d.w = .w128) (rw : r.w = .w128) (map : UInt8) (hm : map < 32) :
+    readPair ((((((7 : UInt8) ^^^ rxb (vr d) (.reg (vr r))) <<< 5) ||| map) >>> 5) ^^^ 7)
+      ((0xc0 : UInt8) ||| ((vr d &&& 7) <<< 3) ||| (vr r &&& 7)) = some (d, r) := by
+  apply pair_inverse d r hd hr dw rw
+  unfold rxb
+  bv_decide
+
+private theorem vex_lhs_inverse (l : VecOperand) (hl : vr l < 16) (lw : l.w = .w128) :
+    readXmm (((((((15 : UInt8) ^^^ vr l) <<< 3) ||| 1) >>> 3) &&& 15) ^^^ 15) = some l := by
+  rw [← xmm_inverse l lw]
+  congr 1
+  bv_decide
+
+private theorem readCrypto_inverse {op : VecPureOp} (hc : Crypto op) (h : op.valid = true) :
+    readCrypto (pureVec op).bytes.data.toList = some op := by
+  cases hc with
+  | enc d l r | last d l r | clmul d l r _ =>
+    obtain ⟨hd,hl,hr,dw,lw,rw⟩ : vr d < 16 ∧ vr l < 16 ∧ vr r < 16 ∧
+        d.w = .w128 ∧ l.w = .w128 ∧ r.w = .w128 := by
+      simp [VecPureOp.valid, VecRRROp.widthOK, VecRRROp.evexOK, VecRRROp.countShift, VecOperand.vex] at h
+      unfold vr; grind
+    simp [pureVec, vector, rrr, rrrPrefix, VecRRROp.compactVex, dw, hd, hl, hr,
+      UInt8.not_le.mpr, vex, modrm, readCrypto, readVexCrypto, vex_lhs_inverse l hl lw,
+      vex_pair_inverse d r hd hr dw rw 2 (by decide), vex_pair_inverse d r hd hr dw rw 3 (by decide)] <;> rfl
+  | assist d r n =>
+    simp [VecPureOp.valid, VecOperand.vex] at h
+    obtain ⟨⟨⟨⟨hd,_⟩,hr,_⟩,dw⟩,rw⟩ := h
+    simp [pureVec, vex, modrm, readCrypto, readVexCrypto, vex_pair_inverse d r hd hr dw rw 3 (by decide)]
+    rfl
+  | sha op d r =>
+    simp [VecPureOp.valid, VecOperand.vex] at h
+    obtain ⟨⟨⟨⟨hd,_⟩,hr,_⟩,dw⟩,rw⟩ := h
+    have pair := pair_inverse d r hd hr dw rw
+    by_cases he : rxb (vr d) (.reg (vr r)) = 0
+    · have inv := pair 0 (by rw [he]; rfl)
+      cases op <;> simp [pureVec, legacy, rex, he, modrm, readCrypto, readSha, inv] <;> rfl
+    · have inv := pair (0x40 ||| rxb (vr d) (.reg (vr r))) (by
+        change vr d < 16 at hd
+        change vr r < 16 at hr
+        unfold rxb; bv_decide)
+      cases op <;> simp [pureVec, legacy, rex, he, modrm, readCrypto, readSha, inv] <;> rfl
+
+theorem crypto_roundtrip {op : VecPureOp} (hc : Crypto op) (h : op.valid = true) (sp : Int) :
+    (encodeMachInsnBytes sp (.vecPure op)).bind (fun e => decodeCrypto e.bytes) =
+      some (.vecPure op) := by
+  have enc : encodeMachInsnBytes sp (.vecPure op) = some (pureVec op) := by
+    simp [encodeMachInsnBytes, encodable, h, guard]
+  simp [enc, decodeCrypto, readCrypto_inverse hc h, guard]
+
 
 structure Layout where
   bytes : ByteArray

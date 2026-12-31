@@ -75,7 +75,7 @@ inductive VecRRROp where
   | vpackusdw | vpmulhrsw | vpmulhuw | vpmulhw | vpmuludq | vpavgb
   | vpaddsw | vpaddusb | vpsubsw | vpsubusb | vpmaxsb | vpminsb
   | vpminuw | vphaddd | vpsignw | vpsllvd | vpsravd | vpsrlvd
-  | vpsraw
+  | vpsraw | vaesenc | vaesenclast
   deriving BEq, Repr
 
 /-- Unaligned reads with a register left operand, including VNNI m32bcst. -/
@@ -92,11 +92,11 @@ inductive VecMemAluOp where
 inductive VecRRIOp where
   | vpshufd | vextracti128 | vpslld | vpsrld | vpsrad | vpsllw | vpsrlw | vpsraw
   | vextracti64x4
-  | vpermq | vpshuflw | vpslldq | vpsrldq | vpsrlq
+  | vpermq | vpshuflw | vpslldq | vpsrldq | vpsrlq | vaeskeygenassist
   deriving BEq, Repr
 
 inductive VecRRRIOp where
-  | vpalignr | vpblendd | vpblendw | vperm2i128 | vinserti128
+  | vpalignr | vpblendd | vpblendw | vperm2i128 | vinserti128 | vpclmulqdq
   deriving BEq, Repr
 
 inductive FenceOp where
@@ -133,7 +133,15 @@ inductive SseOp where
   | minss | minsd | maxss | maxsd | sqrtss | sqrtsd | cvtss2sd | cvtsd2ss | ucomiss | ucomisd | movaps
   deriving BEq, Repr
 
+/-- Legacy SHA-NI reads the old destination and preserves its upper lanes.
+    SHA256RNDS2 also reads XMM0. Neither the implicit register nor an
+    alternate width can be selected by a wire operand. -/
+inductive ShaOp where
+  | sha256rnds2 | sha256msg1 | sha256msg2
+  deriving BEq, Repr
+
 inductive VecPureOp where
+  | sha (op : ShaOp) (dst src : VecOperand)
   | sse (op : SseOp) (dst src : VecOperand)
   | vzeroupper
   | rr (op : VecRROp) (dst src : VecOperand)
@@ -321,16 +329,18 @@ def vecRRROpWire := wireType% VecRRROp byte [
   68:vpunpckhqdq(), 69:vpackusdw(), 70:vpmulhrsw(), 71:vpmulhuw(), 72:vpmulhw(),
   73:vpmuludq(), 74:vpavgb(), 75:vpaddsw(), 76:vpaddusb(), 77:vpsubsw(),
   78:vpsubusb(), 79:vpmaxsb(), 80:vpminsb(), 81:vpminuw(), 82:vphaddd(),
-  83:vpsignw(), 84:vpsllvd(), 85:vpsravd(), 86:vpsrlvd(), 87:vpsraw()]
+  83:vpsignw(), 84:vpsllvd(), 85:vpsravd(), 86:vpsrlvd(), 87:vpsraw(),
+  88:vaesenc(), 89:vaesenclast()]
 instance : WireField VecRRROp := vecRRROpWire.asField
 
 def vecRRIOpWire := wireType% VecRRIOp byte [
   0:vpshufd(), 1:vextracti128(), 2:vpslld(), 3:vpsrld(), 4:vpsrad(), 5:vpsllw(), 6:vpsrlw(), 7:vpsraw(),
-  8:vextracti64x4(), 9:vpermq(), 10:vpshuflw(), 11:vpslldq(), 12:vpsrldq(), 13:vpsrlq()]
+  8:vextracti64x4(), 9:vpermq(), 10:vpshuflw(), 11:vpslldq(), 12:vpsrldq(), 13:vpsrlq(),
+  14:vaeskeygenassist()]
 instance : WireField VecRRIOp := vecRRIOpWire.asField
 
 def vecRRRIOpWire := wireType% VecRRRIOp byte [
-  0:vpalignr(), 1:vpblendd(), 2:vpblendw(), 3:vperm2i128(), 4:vinserti128()]
+  0:vpalignr(), 1:vpblendd(), 2:vpblendw(), 3:vperm2i128(), 4:vinserti128(), 5:vpclmulqdq()]
 instance : WireField VecRRRIOp := vecRRRIOpWire.asField
 
 def vecMemAluOpWire := wireType% VecMemAluOp byte [
@@ -372,12 +382,17 @@ def sseOpWire := wireType% SseOp byte [
   16:cvtss2sd(), 17:cvtsd2ss(), 18:ucomiss(), 19:ucomisd(), 20:movaps()]
 instance : WireField SseOp := sseOpWire.asField
 
+def shaOpWire := wireType% ShaOp byte [
+  0:sha256rnds2(), 1:sha256msg1(), 2:sha256msg2()]
+instance : WireField ShaOp := shaOpWire.asField
+
 def vecPureOpWire := wireType% VecPureOp byte [
   0:vzeroupper(),
   1:rr(op, dst, src),
   2:rrr(op, dst, lhs, rhs),
   3:rri(op, dst, src, imm), 4:sse(op, dst, src),
-  5:rrri(op, dst, lhs, rhs, imm), 6:vpblendvb(dst, lhs, rhs, mask)]
+  5:rrri(op, dst, lhs, rhs, imm), 6:vpblendvb(dst, lhs, rhs, mask),
+  7:sha(op, dst, src)]
 instance : WireField VecPureOp := vecPureOpWire.asField
 
 /-- Single-byte opcode tags emitted by the schema must decode back to the
@@ -385,6 +400,9 @@ instance : WireField VecPureOp := vecPureOpWire.asField
 def tagRoundtrip {α : Type} (t : WireType α) (op : α) : Prop :=
   let b := ByteArray.mk #[(t.tagOf op).toUInt8]
   t.asField.read.run ⟨b, 0⟩ = some (op, ⟨b, 1⟩)
+
+theorem ShaOp.tag_roundtrip (op : ShaOp) : tagRoundtrip shaOpWire op := by
+  cases op <;> rfl
 
 theorem VecRRRIOp.tag_roundtrip (op : VecRRRIOp) : tagRoundtrip vecRRRIOpWire op := by
   cases op <;> rfl
@@ -405,10 +423,11 @@ theorem VecRRROp.tag_roundtrip (op : VecRRROp) : tagRoundtrip vecRRROpWire op :=
 /-- Exercise both four-operand wire layouts, including the XMM view
     and every possible immediate or mask register. -/
 theorem VecPureOp.rrri_roundtrip (op : VecRRRIOp) (imm : UInt8) :
-    let rhs : VecOperand := ⟨.v11, if op == .vinserti128 then .w128 else .w256⟩
-    let ins := VecPureOp.rrri op ⟨.v9, .w256⟩ ⟨.v10, .w256⟩ rhs imm
+    let w := if op == .vpclmulqdq then VecWidth.w128 else .w256
+    let rhs : VecOperand := ⟨.v11, if op == .vinserti128 then .w128 else w⟩
+    let ins := VecPureOp.rrri op ⟨.v9, w⟩ ⟨.v10, w⟩ rhs imm
     let b := ByteArray.mk #[(vecPureOpWire.tagOf ins).toUInt8, (vecRRRIOpWire.tagOf op).toUInt8,
-      9, 1, 10, 1, 11, (vecWidthWire.tagOf rhs.w).toUInt8, imm]
+      9, (vecWidthWire.tagOf w).toUInt8, 10, (vecWidthWire.tagOf w).toUInt8, 11, (vecWidthWire.tagOf rhs.w).toUInt8, imm]
     vecPureOpWire.asField.read.run ⟨b, 0⟩ = some (ins, ⟨b, 9⟩) := by
   cases op <;> rfl
 
@@ -499,7 +518,7 @@ def machSchema : List WireSchema := [
   vecWidthWire.schema, scalarOpWire.schema, vecLoadOpWire.schema, vecStoreOpWire.schema,
   gprToVecOpWire.schema, vecToGprOpWire.schema, vecRROpWire.schema, vecRRROpWire.schema,
   vecRRIOpWire.schema, vecRRRIOpWire.schema, vecMemAluOpWire.schema, fenceOpWire.schema, vecOperandWire.schema, addressWire.schema,
-  memWire.schema, vecMemWire.schema, sseOpWire.schema, vecPureOpWire.schema, callArgWire.schema, machInsnWire.schema]
+  memWire.schema, vecMemWire.schema, sseOpWire.schema, shaOpWire.schema, vecPureOpWire.schema, callArgWire.schema, machInsnWire.schema]
 
 def machWireMagic : UInt32 := 0x314d574d -- "MWM1", little endian
 def machWireVersion : UInt16 := 1
@@ -644,7 +663,7 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   | .vecPure (.sse op d s) =>
     if op == .ucomiss || op == .ucomisd then .ucomis (op == .ucomisd) d.index s.index else .vecPure
   | .vecPure (.rr op _ _) => if op == .vptest then .vecPtest false none else .vecPure
-  | .vecPure .vzeroupper | .vecPure (.rrr ..) | .vecPure (.rri ..)
+  | .vecPure (.sha ..) | .vecPure .vzeroupper | .vecPure (.rrr ..) | .vecPure (.rri ..)
   | .vecPure (.rrri ..) | .vecPure (.vpblendvb ..) => .vecPure
   | .vecPtestMem _ m => .vecPtest false (some m.toMem)
 
@@ -703,6 +722,7 @@ def VecRRROp.evexOK : VecRRROp → Bool
 def VecRRROp.widthOK (op : VecRRROp) (w : VecWidth) : Bool :=
   match op with
   | .vpandd | .vpord | .vpxord => w == .w512
+  | .vaesenc | .vaesenclast => w == .w128
   | .vpermd => w != .w128
   | _ => w != .w512 || op.evexOK
 
@@ -745,7 +765,7 @@ def VecToGprOp.valid (op : VecToGprOp) (v : VecWidth) (w out : Width) : Bool :=
   | .vmovmskpd | .vmovmskps => w == .w32 && out == .w8
 
 def VecPureOp.valid : VecPureOp → Bool
-  | .sse _ d s => d.vex && s.vex && d.w == .w128 && s.w == .w128
+  | .sha _ d s | .sse _ d s => d.vex && s.vex && d.w == .w128 && s.w == .w128
   | .vzeroupper => true
   | .rr op d s =>
     match op with
@@ -767,6 +787,7 @@ def VecPureOp.valid : VecPureOp → Bool
     (!scalar || d.w == .w128) && d.w == l.w && r.w == (if op.countShift then .w128 else d.w)
   | .rri op d s n =>
     match op with
+    | .vaeskeygenassist => d.vex && s.vex && d.w == .w128 && s.w == .w128
     | .vextracti64x4 => d.w == .w256 && s.w == .w512 && n <= 1
     | .vextracti128 => d.vex && s.vex && d.w == .w128 && s.w == .w256
     | .vpermq => d.vex && s.vex && d.w == .w256 && s.w == .w256
@@ -774,6 +795,7 @@ def VecPureOp.valid : VecPureOp → Bool
     | .vpshufd | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw | .vpsraw => d.w == s.w
   | .rrri op d l r _ =>
     d.vex && l.vex && r.vex && d.w == l.w && match op with
+    | .vpclmulqdq => d.w == .w128 && r.w == .w128
     | .vinserti128 => d.w == .w256 && r.w == .w128
     | .vperm2i128 => d.w == .w256 && r.w == .w256
     | .vpalignr | .vpblendd | .vpblendw => d.w == r.w
@@ -849,6 +871,23 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
       (m.bytes == d.w.bytes || (op == .vpdpbusd && d.w == .w512 && m.bytes == 4)) &&
       op.rrr.widthOK d.w && (d.w == .w512 || op.rrr.evexOK || (d.vex && l.vex))
   | .vecPtestMem v m => v.vex && m.addr.valid && v.w.bytes == m.bytes
+
+/-- The hardware crypto subset has no memory forms, flag writes or GPR
+    operands. The scalar safety proof quantifies over all vector results. -/
+inductive Mach.Crypto : VecPureOp → Prop where
+  | enc (d l r) : Crypto (.rrr .vaesenc d l r)
+  | last (d l r) : Crypto (.rrr .vaesenclast d l r)
+  | assist (d s n) : Crypto (.rri .vaeskeygenassist d s n)
+  | clmul (d l r n) : Crypto (.rrri .vpclmulqdq d l r n)
+  | sha (op d s) : Crypto (.sha op d s)
+
+theorem Mach.Crypto.step {op : VecPureOp} (hc : Mach.Crypto op)
+    {maxRid globals s a env} {prog : Array MachInsn}
+    (hs : Satisfies maxRid globals s a env) (h : prog[s.pc]? = some (.vecPure op)) :
+    stepConcrete (prog.map (·.toInsn)) s maxRid = .next s.vecStep ∧
+    Satisfies maxRid globals s.vecStep a env := by
+  apply vecPure_sound hs
+  cases hc <;> simp [h, MachInsn.toInsn]
 
 /-- A valid broadcast always projects to a 16-byte read, regardless of any
     size or alignment claimed by the wire producer. -/

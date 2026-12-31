@@ -3,7 +3,7 @@ namespace mallow.isa
 
 pub const MACH_WIRE_MAGIC: u32 = 827152205
 pub const MACH_WIRE_VERSION: u16 = 1
-pub const MACH_SCHEMA_FINGERPRINT: u64 = 13993591958791490806
+pub const MACH_SCHEMA_FINGERPRINT: u64 = 17703912289896020241
 pub const CERT_WIRE_MAGIC: u32 = 826496845
 pub const POLICY_WIRE_MAGIC: u32 = 827348813
 pub const CERT_WIRE_VERSION: u16 = 2
@@ -406,6 +406,8 @@ pub enum MachVecRRROp {
     Vpsravd
     Vpsrlvd
     Vpsraw
+    Vaesenc
+    Vaesenclast
 }
 
 @derive(Copy, Eq, Show)
@@ -424,6 +426,7 @@ pub enum MachVecRRIOp {
     Vpslldq
     Vpsrldq
     Vpsrlq
+    Vaeskeygenassist
 }
 
 @derive(Copy, Eq, Show)
@@ -433,6 +436,7 @@ pub enum MachVecRRRIOp {
     Vpblendw
     Vperm2i128
     Vinserti128
+    Vpclmulqdq
 }
 
 @derive(Copy, Eq, Show)
@@ -533,6 +537,13 @@ pub enum MachSseOp {
 }
 
 @derive(Copy, Eq, Show)
+pub enum MachShaOp {
+    Sha256rnds2
+    Sha256msg1
+    Sha256msg2
+}
+
+@derive(Copy, Eq, Show)
 pub enum MachVecPureOp {
     Vzeroupper
     RR { op: MachVecRROp, dst: MachVecOperand, src: MachVecOperand }
@@ -541,6 +552,7 @@ pub enum MachVecPureOp {
     Sse { op: MachSseOp, dst: MachVecOperand, src: MachVecOperand }
     RRRI { op: MachVecRRRIOp, dst: MachVecOperand, lhs: MachVecOperand, rhs: MachVecOperand, imm: u8 }
     Vpblendvb { dst: MachVecOperand, lhs: MachVecOperand, rhs: MachVecOperand, mask: MachVecOperand }
+    Sha { op: MachShaOp, dst: MachVecOperand, src: MachVecOperand }
 }
 
 @derive(Copy, Eq, Show)
@@ -963,6 +975,8 @@ priv fn write_mach_vec_rrrop(mut out: Vec<u8>, x: MachVecRRROp) {
         .Vpsravd => out.push(85)
         .Vpsrlvd => out.push(86)
         .Vpsraw => out.push(87)
+        .Vaesenc => out.push(88)
+        .Vaesenclast => out.push(89)
     }
 }
 
@@ -982,6 +996,7 @@ priv fn write_mach_vec_rriop(mut out: Vec<u8>, x: MachVecRRIOp) {
         .Vpslldq => out.push(11)
         .Vpsrldq => out.push(12)
         .Vpsrlq => out.push(13)
+        .Vaeskeygenassist => out.push(14)
     }
 }
 
@@ -992,6 +1007,7 @@ priv fn write_mach_vec_rrriop(mut out: Vec<u8>, x: MachVecRRRIOp) {
         .Vpblendw => out.push(2)
         .Vperm2i128 => out.push(3)
         .Vinserti128 => out.push(4)
+        .Vpclmulqdq => out.push(5)
     }
 }
 
@@ -1106,6 +1122,14 @@ priv fn write_mach_sse_op(mut out: Vec<u8>, x: MachSseOp) {
     }
 }
 
+priv fn write_mach_sha_op(mut out: Vec<u8>, x: MachShaOp) {
+    match x {
+        .Sha256rnds2 => out.push(0)
+        .Sha256msg1 => out.push(1)
+        .Sha256msg2 => out.push(2)
+    }
+}
+
 priv fn write_mach_vec_pure_op(mut out: Vec<u8>, x: MachVecPureOp) {
     match x {
         .Vzeroupper => out.push(0)
@@ -1149,6 +1173,12 @@ priv fn write_mach_vec_pure_op(mut out: Vec<u8>, x: MachVecPureOp) {
             write_mach_vec_operand(mut out, lhs)
             write_mach_vec_operand(mut out, rhs)
             write_mach_vec_operand(mut out, mask)
+        }
+        .Sha { op, dst, src } => {
+            out.push(7)
+            write_mach_sha_op(mut out, op)
+            write_mach_vec_operand(mut out, dst)
+            write_mach_vec_operand(mut out, src)
         }
     }
 }
@@ -1649,6 +1679,23 @@ pub fn vec_reg(n: u8) -> Option<MachVecReg> {
     }
 }
 
+pub fn sha_op(mnemonic: str) -> Option<MachShaOp> {
+    match mnemonic {
+        "sha256rnds2" => .Some(.Sha256rnds2)
+        "sha256msg1" => .Some(.Sha256msg1)
+        "sha256msg2" => .Some(.Sha256msg2)
+        _ => .None
+    }
+}
+
+pub fn MachShaOp.mnem(op: MachShaOp) -> str {
+    match op {
+        .Sha256rnds2 => "sha256rnds2"
+        .Sha256msg1 => "sha256msg1"
+        .Sha256msg2 => "sha256msg2"
+    }
+}
+
 pub fn sse_op(mnemonic: str) -> Option<MachSseOp> {
     match mnemonic {
         "movss" => .Some(.Movss)
@@ -1718,6 +1765,7 @@ pub fn vec_rri_op(mnemonic: str) -> Option<MachVecRRIOp> {
         "vpslldq" => .Some(.Vpslldq)
         "vpsrldq" => .Some(.Vpsrldq)
         "vpsrlq" => .Some(.Vpsrlq)
+        "vaeskeygenassist" => .Some(.Vaeskeygenassist)
         _ => .None
     }
 }
@@ -1738,6 +1786,7 @@ pub fn MachVecRRIOp.mnem(op: MachVecRRIOp) -> str {
         .Vpslldq => "vpslldq"
         .Vpsrldq => "vpsrldq"
         .Vpsrlq => "vpsrlq"
+        .Vaeskeygenassist => "vaeskeygenassist"
     }
 }
 
@@ -1748,6 +1797,7 @@ pub fn vec_rrri_op(mnemonic: str) -> Option<MachVecRRRIOp> {
         "vpblendw" => .Some(.Vpblendw)
         "vperm2i128" => .Some(.Vperm2i128)
         "vinserti128" => .Some(.Vinserti128)
+        "vpclmulqdq" => .Some(.Vpclmulqdq)
         _ => .None
     }
 }
@@ -1759,6 +1809,7 @@ pub fn MachVecRRRIOp.mnem(op: MachVecRRRIOp) -> str {
         .Vpblendw => "vpblendw"
         .Vperm2i128 => "vperm2i128"
         .Vinserti128 => "vinserti128"
+        .Vpclmulqdq => "vpclmulqdq"
     }
 }
 
@@ -2041,6 +2092,8 @@ pub fn vec_rrr_op(mnemonic: str) -> Option<MachVecRRROp> {
         "vpsravd" => .Some(.Vpsravd)
         "vpsrlvd" => .Some(.Vpsrlvd)
         "vpsraw" => .Some(.Vpsraw)
+        "vaesenc" => .Some(.Vaesenc)
+        "vaesenclast" => .Some(.Vaesenclast)
         _ => .None
     }
 }
@@ -2135,6 +2188,8 @@ pub fn MachVecRRROp.mnem(op: MachVecRRROp) -> str {
         .Vpsravd => "vpsravd"
         .Vpsrlvd => "vpsrlvd"
         .Vpsraw => "vpsraw"
+        .Vaesenc => "vaesenc"
+        .Vaesenclast => "vaesenclast"
     }
 }
 
@@ -2368,7 +2423,8 @@ priv fn x86_vec_rrrop_count_shift(x: MachVecRRROp) -> bool {
         | .Vpermd | .Vpmullw | .Vpackuswb | .Vpcmpgtb | .Vpcmpgtd | .Vaddpd | .Vpunpcklwd | .Vpunpckhwd
         | .Vpunpckldq | .Vpunpckhdq | .Vpunpcklqdq | .Vpunpckhqdq | .Vpackusdw | .Vpmulhrsw | .Vpmulhuw
         | .Vpmulhw | .Vpmuludq | .Vpavgb | .Vpaddsw | .Vpaddusb | .Vpsubsw | .Vpsubusb | .Vpmaxsb
-        | .Vpminsb | .Vpminuw | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd => false
+        | .Vpminsb | .Vpminuw | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd | .Vaesenc
+        | .Vaesenclast => false
         .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => true
     }
 }
@@ -2382,7 +2438,7 @@ priv fn x86_vec_rrrop_evex_ok(x: MachVecRRROp) -> bool {
         | .Vpcmpgtb | .Vpcmpgtd | .Vaddpd | .Vpunpcklwd | .Vpunpckhwd | .Vpunpckldq | .Vpunpckhdq
         | .Vpunpcklqdq | .Vpunpckhqdq | .Vpackusdw | .Vpmulhrsw | .Vpmulhuw | .Vpmulhw | .Vpmuludq
         | .Vpavgb | .Vpaddsw | .Vpaddusb | .Vpsubsw | .Vpsubusb | .Vpmaxsb | .Vpminsb | .Vpminuw
-        | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd => false
+        | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd | .Vaesenc | .Vaesenclast => false
         .Vpaddb | .Vpaddw | .Vpaddd | .Vpsubb | .Vpsubd | .Vpmulld | .Vpmaddubsw | .Vpmaddwd | .Vpshufb
         | .Vpslld | .Vpsrld | .Vpsrad | .Vpminsd | .Vpmaxsd | .Vaddps | .Vsubps | .Vmulps | .Vminps
         | .Vmaxps | .Vfmadd231ps | .Vpdpbusd | .Vdivps | .Vpackssdw | .Vpermd | .Vpsllw | .Vpsrlw
@@ -2478,6 +2534,7 @@ priv fn x86_vec_rrrop_width_ok(op: MachVecRRROp, w: MachVecWidth) -> bool {
         .Vpsravd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsravd))
         .Vpsrlvd => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsrlvd))
         .Vpsraw => ((w != MachVecWidth.W512) || x86_vec_rrrop_evex_ok(MachVecRRROp.Vpsraw))
+        .Vaesenc | .Vaesenclast => (w == MachVecWidth.W128)
     }
 }
 
@@ -2531,7 +2588,7 @@ priv fn x86_vec_to_gpr_op_valid(op: MachVecToGprOp, v: MachVecWidth, w: MachWidt
 
 priv fn x86_vec_pure_op_valid(x: MachVecPureOp) -> bool {
     match x {
-        .Sse { dst, src, .. } => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W128)) && (src.w == MachVecWidth.W128))
+        .Sha { dst, src, .. } | .Sse { dst, src, .. } => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W128)) && (src.w == MachVecWidth.W128))
         .Vzeroupper => true
         .RR { op, dst, src } => {
             match op {
@@ -2556,6 +2613,7 @@ priv fn x86_vec_pure_op_valid(x: MachVecPureOp) -> bool {
                 .Vextracti64x4 => (((dst.w == MachVecWidth.W256) && (src.w == MachVecWidth.W512)) && (imm <= 1u8))
                 .Vpermq => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W256)) && (src.w == MachVecWidth.W256))
                 .Vpshuflw | .Vpslldq | .Vpsrldq | .Vpsrlq => ((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == src.w))
+                .Vaeskeygenassist => (((x86_vec_operand_vex(dst) && x86_vec_operand_vex(src)) && (dst.w == MachVecWidth.W128)) && (src.w == MachVecWidth.W128))
             }
         }
         .RRRI { op, dst, lhs, rhs, .. } => {
@@ -2563,6 +2621,7 @@ priv fn x86_vec_pure_op_valid(x: MachVecPureOp) -> bool {
                 .Vpalignr | .Vpblendd | .Vpblendw => (dst.w == rhs.w)
                 .Vperm2i128 => ((dst.w == MachVecWidth.W256) && (rhs.w == MachVecWidth.W256))
                 .Vinserti128 => ((dst.w == MachVecWidth.W256) && (rhs.w == MachVecWidth.W128))
+                .Vpclmulqdq => ((dst.w == MachVecWidth.W128) && (rhs.w == MachVecWidth.W128))
             })
         }
         .Vpblendvb { dst, lhs, rhs, mask } => ((((((x86_vec_operand_vex(dst) && x86_vec_operand_vex(lhs)) && x86_vec_operand_vex(rhs)) && x86_vec_operand_vex(mask)) && (dst.w == lhs.w)) && (dst.w == rhs.w)) && (dst.w == mask.w))
@@ -2995,6 +3054,8 @@ priv fn x86_rrr(x: MachVecRRROp) -> u16 {
         .Vpsravd => 0x246u16
         .Vpsrlvd => 0x245u16
         .Vpsraw => 0x1e1u16
+        .Vaesenc => 0x2dcu16
+        .Vaesenclast => 0x2ddu16
     }
 }
 
@@ -3008,7 +3069,8 @@ priv fn x86_rrr_prefix(x: MachVecRRROp) -> u8 {
         | .Vpsrlw | .Vpmullw | .Vpackuswb | .Vpcmpgtb | .Vpcmpgtd | .Vaddpd | .Vpunpcklwd | .Vpunpckhwd
         | .Vpunpckldq | .Vpunpckhdq | .Vpunpcklqdq | .Vpunpckhqdq | .Vpackusdw | .Vpmulhrsw | .Vpmulhuw
         | .Vpmulhw | .Vpmuludq | .Vpavgb | .Vpaddsw | .Vpaddusb | .Vpsubsw | .Vpsubusb | .Vpmaxsb
-        | .Vpminsb | .Vpminuw | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd | .Vpsraw => 1u8
+        | .Vpminsb | .Vpminuw | .Vphaddd | .Vpsignw | .Vpsllvd | .Vpsravd | .Vpsrlvd | .Vpsraw | .Vaesenc
+        | .Vaesenclast => 1u8
         .Vaddss | .Vsubss | .Vmulss | .Vminss | .Vmaxss | .Vdivss | .Vmovss => 2u8
         .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps | .Vdivps => 0u8
         .Vmovsd => 3u8
@@ -3017,6 +3079,14 @@ priv fn x86_rrr_prefix(x: MachVecRRROp) -> u8 {
 
 priv fn x86_pure_vec(mut buf: std.bytes.Bytes, mut patch: X86Patch, x: MachVecPureOp) {
     match x {
+        .Sha { op, dst, src } => {
+            let code: u32 = match op {
+                .Sha256rnds2 => 0xf38cbu32
+                .Sha256msg1 => 0xf38ccu32
+                .Sha256msg2 => 0xf38cdu32
+            }
+            x86_legacy(mut buf, mut patch, MachWidth.W32, code, dst.reg.number(), X86RM.Reg(src.reg.number()), false, false)
+        }
         .Sse { op, dst, src } => x86_sse(mut buf, mut patch, op, dst, src)
         .Vzeroupper => {
             buf.push_byte(0xc5u8)
@@ -3125,6 +3195,7 @@ priv fn x86_pure_vec(mut buf: std.bytes.Bytes, mut patch: X86Patch, x: MachVecPu
                         x86_evex(mut buf, mut patch, 0x173u16, 1u8, false, 2u8, dst.reg.number(), X86RM.Reg(src.reg.number()), 0x40i64, 0u8, false, (if (dst.w == MachVecWidth.W512) { 0x40u8 } else { (if (dst.w == MachVecWidth.W256) { 0x20u8 } else { 0u8 }) }))
                     }
                 }
+                .Vaeskeygenassist => x86_vex(mut buf, mut patch, 0x3dfu16, 1u8, false, false, dst.reg.number(), 0u8, X86RM.Reg(src.reg.number()), false)
             }
             buf.push_byte(imm)
         }
@@ -3135,6 +3206,7 @@ priv fn x86_pure_vec(mut buf: std.bytes.Bytes, mut patch: X86Patch, x: MachVecPu
                 .Vpblendw => 0x30eu16
                 .Vperm2i128 => 0x346u16
                 .Vinserti128 => 0x338u16
+                .Vpclmulqdq => 0x344u16
             }
             x86_vex(mut buf, mut patch, code, 1u8, false, (dst.w == MachVecWidth.W256), dst.reg.number(), lhs.reg.number(), X86RM.Reg(rhs.reg.number()), false)
             buf.push_byte(imm)

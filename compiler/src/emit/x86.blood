@@ -4434,6 +4434,13 @@ priv fn vec_pure_op(mnemonic: str, args: Vec<VecArg>) -> mallow.isa.MachVecPureO
     if args.len() < 2 || args.len() > 4 { fail invalid }
     let dst = vec_operand(args[0])?
     let src = vec_operand(args[1])?
+    if mallow.isa.sha_op(mnemonic) is .Some(op) {
+        if dst.w != .W128 || src.w != .W128 { fail invalid }
+        if op is .Sha256rnds2 {
+            if args.len() != 3 || args[2].imm.is_some() || args[2].reg != 0 || args[2].w != .W128 { fail invalid }
+        } else if args.len() != 2 { fail invalid }
+        return .Sha { op, dst, src }
+    }
     if args.len() == 2 {
         let .Some(op) = mallow.isa.vec_rr_op(mnemonic) else { fail invalid }
         if !op.widths_ok(dst.w, src.w) { fail invalid }
@@ -4453,7 +4460,9 @@ priv fn vec_pure_op(mnemonic: str, args: Vec<VecArg>) -> mallow.isa.MachVecPureO
     }
     if args[2].imm is .Some(imm) {
         let .Some(op) = mallow.isa.vec_rri_op(mnemonic) else { fail invalid }
-        if op is .Vextracti64x4 {
+        if op is .Vaeskeygenassist {
+            if dst.w != .W128 || src.w != .W128 { fail invalid }
+        } else if op is .Vextracti64x4 {
             if dst.w != .W256 || src.w != .W512 || imm > 1 { fail invalid }
         } else if op is .Vextracti128 {
             if dst.w != .W128 || src.w != .W256 { fail invalid }
@@ -4648,6 +4657,7 @@ priv fn allocate_vec_regs(
     let args: Vec<Vec<VecArg>> = Vec.filled(pr.ops.len(), [])
     let order: Vec<u32> = []
     let low: Set<u32> = Set.new()
+    let pinned_xmm0: Set<u32> = Set.new()
     let fixed: u64 = 0
     for p in pr.abi_params {
         if p.ty is .Prim(.F32 | .F64) && p.loc is .Reg(i) { fixed |= 1u64 << i.to_u64() }
@@ -4668,6 +4678,10 @@ priv fn allocate_vec_regs(
                 let .Some(arg) = resolve_vec_reg(idx, pr, operand, oi, dom[blk.id.idx.to_u64()], val_block, def_op)
                     else { return .Err("unresolved x86 vector operand '$operand'") }
                 if arg.local is .Some(id) {
+                    if op is .SimdPure { mnemonic: "sha256rnds2", .. } && args[oi].len() == 2 {
+                        let _ = pinned_xmm0.insert(id)
+                        fixed |= 1
+                    }
                     let vl = if op is .SimdPure { mnemonic, .. } | .SimdLoad { mnemonic, .. } | .SimdStore { mnemonic, .. } {
                         idx.has_feature("avx512f") && idx.has_feature("avx512vl") && mallow.isa.evex_vl_op(mnemonic)
                             && (!mallow.isa.evex_bw_op(mnemonic) || idx.has_feature("avx512bw"))
@@ -4694,7 +4708,7 @@ priv fn allocate_vec_regs(
     let conflicts: Vec<Vec<u32>> = Vec.filled(pr.vals.len(), [])
     // Preserve distinct registers and the existing instruction layout
     // when the entire procedure fits without sharing.
-    let share = low.len() + std.u64.popcount(fixed & 0xffff) > 16
+    let share = !pinned_xmm0.is_empty() || low.len() + std.u64.popcount(fixed & 0xffff) > 16
         || order.len() + std.u64.popcount(fixed) > 32
     let changed = share
     while changed {
@@ -4724,10 +4738,10 @@ priv fn allocate_vec_regs(
                 if pr.ops[oi] is .SimdPure { mnemonic, operands } && (mnemonic == "vpxor" || mnemonic == "vpxord")
                     && operands.len() == 3 && operands[1] == operands[2] { continue }
                 for i in 0..args[oi].len() {
-                    // FMA3 reads the old destination as the addend.
+                    // Destructive instructions also read the old destination.
                     if writes && i == 0 && !(pr.ops[oi] is .SimdLoad { mask: .Some(_), zeroing: false, .. })
                         && !(pr.ops[oi] is .SimdPure { mnemonic, .. } | .SimdLoad { mnemonic, .. }
-                        && (mnemonic == "vfmadd231ps" || mnemonic == "vpdpbusd")) { continue }
+                        && mallow.isa.reads_vec_dst(mnemonic)) { continue }
                     if args[oi][i].local is .Some(v) && !live.contains(v) {
                         // Include simultaneous inputs even for live-in values
                         // without a preceding SIMD write in this procedure.
@@ -4746,6 +4760,13 @@ priv fn allocate_vec_regs(
         let used = fixed
         for v in conflicts[id.to_u64()] {
             if colors[v.to_u64()] is .Some(r) { used |= 1u64 << r.to_u64() }
+        }
+        if pinned_xmm0.contains(id) {
+            if conflicts[id.to_u64()].any({ v => pinned_xmm0.contains(v) }) {
+                return .Err("overlapping sha256rnds2 inputs require xmm0")
+            }
+            colors[id.to_u64()] = .Some(0)
+            continue
         }
         let r = ctz_u64(~used)
         let capacity: u64 = if low.contains(id) { 16 } else { 32 }
@@ -5116,6 +5137,7 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, globals: Vec<X86G
         .VecPtestMem { lhs, mem } => "vptest ${gas_vec(lhs)}, ${gas_vec_mem(mem, globals)}"
         .VecPure { op } => match op {
             .Vzeroupper => "vzeroupper"
+            .Sha { op: m, dst, src } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}"
             .Sse { op: m, dst, src } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}"
             .RR { op: m, dst, src } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}"
             .RRR { op: m, dst, lhs, rhs } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(lhs)}, ${gas_vec(rhs)}"

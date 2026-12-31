@@ -3873,7 +3873,11 @@ pub fn physical_vector_bytes(s: str) -> Option<u32> {
 // Check at the use site while lexical scope is still available. Raw ABI
 // moves remain valid outside scopes that lease registers from the same bank.
 priv fn check_physical_vectors(mut lo: ProcLowerer, mnemonic: str, operands: Vec<str>, sp: mallow.diag.Span) {
-    for raw in operands {
+    for i in 0..operands.len() {
+        let raw = operands[i]
+        // The third operand merely spells out the fixed XMM0 read. It is
+        // reserved by the allocator even when omitted at the source.
+        if mnemonic == "sha256rnds2" && i == 2 && raw.trim() == "xmm0" && !lo.in_unsafe { continue }
         let name = simd_vector_base(raw)
         let lower = std.text.ascii_lower_str(name)
         if !lo.in_unsafe && lo.locals.get_cloned(name) is .Some(v) && val_type(lo, v) is .Prim(.V128 | .V256 | .V512) { continue }
@@ -4247,6 +4251,37 @@ priv fn lower_safe_x86_asm(
             lo.locals.insert(dname, dst)
             return true
         }
+    }
+    if mallow.isa.vex_crypto(mnemonic) || mallow.isa.sha_op(mnemonic).is_some() {
+        let .Some(spec) = mallow.isa.lookup_x86_safe_insn(mnemonic) else { return false }
+        if operands.len() < spec.min_ops.to_u64() || operands.len() > spec.max_ops.to_u64() {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid operand count for $mnemonic"))
+            return true
+        }
+        let resolved: Vec<str> = []
+        let immediate = mnemonic == "vaeskeygenassist" || mnemonic == "vpclmulqdq"
+        // Normalize both SHA256RNDS2 spellings. A lease named xmm0 is a
+        // real input at control-flow joins, otherwise reserve the ABI register.
+        for i in 0..spec.max_ops.to_u64() {
+            let raw = if i < operands.len() { operands[i].trim() } else { "xmm0" }
+            if immediate && i + 1 == operands.len() {
+                let value: Option<u64> = if lo.index.consts.get_cloned(raw) is .Some(n) { .Some(n.to_u64()) }
+                    else { mallow.syntax.parse_int_lit(raw) }
+                if (value ?? 256) > 255 {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires an unsigned byte immediate"))
+                    return true
+                }
+            } else if mnemonic == "sha256rnds2" && i == 2 && raw != "xmm0" {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "sha256rnds2 reads xmm0 as its third operand"))
+                return true
+            } else if vector_bytes(lo, raw) != .Some(16) {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires 128-bit XMM operands"))
+                return true
+            }
+            resolved.push(vector_operand(lo, raw))
+        }
+        emit_op(mut lo, .SimdPure { mnemonic: mnemonic.clone(), operands: resolved })
+        return true
     }
     // Pure vector-to-vector instructions (`vp*`, `vmovdqa reg, reg`, `vextracti128`)
     if (mallow.isa.float_move(mnemonic) || mallow.isa.float_alu(mnemonic)

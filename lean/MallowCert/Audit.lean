@@ -227,3 +227,27 @@ private def second : CallArgCheck := .ptrRegion .rsi 8 false []
 #guard !accepts state false [.ptrRegion .rdi 9 false []]
 
 end MallowCert.ExternAudit
+
+-- Force indexed joins with sparse, colliding IDs and duplicate facts.
+-- A stale fact must not mask the first (current) binding. A transitive
+-- bound needs the full graph even though direct edges use an index.
+namespace MallowCert.JoinAudit
+
+private def key (i : Nat) := 2^31 + i * 18
+
+private def facts : AbsState :=
+  let ids := List.range 16
+  { regVals := Reg.toNat, regCaps := fun _ => .scalar, nextVal := key 17
+    intervals := ids.map fun i => (key i, Interval.singleton (BitVec.ofNat 64 i))
+    tnums := ids.map fun i => (key i, Tnum.const (BitVec.ofNat 64 i))
+    diffs := ids.map fun i => ⟨key i, key (i+1), 1⟩
+    sums := [], scaledBy := [], liveRegs := [], flags := .none, rdxSignExt := none
+    spDelta := 0, slots := [] }
+
+#guard subsumesRen { facts with intervals := facts.intervals ++ [(key 0, Interval.full)] } facts []
+#guard !subsumesRen { facts with intervals := (key 0, Interval.full) :: facts.intervals } facts []
+#guard !subsumesRen { facts with tnums := (key 0, Tnum.unknown) :: facts.tnums } facts []
+#guard subsumesRen facts { facts with diffs := ⟨key 0, key 3, 3⟩ :: facts.diffs } []
+#guard !subsumesRen facts { facts with diffs := ⟨key 0, key 3, 4⟩ :: facts.diffs } []
+
+end MallowCert.JoinAudit

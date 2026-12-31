@@ -223,3 +223,22 @@ test "MWM1 admits narrow local slots only for the corresponding scalar array acc
         for i in bad { assert mallow.verify.check_mach_insns([i.clone()]) is .Rejected }
     }
 }
+
+test "generated x86 encoder covers every wire variant and reports buffer-relative patches" {
+    for ins in wire_examples() {
+        let buf = std.bytes.Bytes.new()
+        let patch = encode_x86_insn(mut buf, -24, ins)
+        assert !(patch is .Invalid)
+        assert (buf.len() == 0) == (ins is .IoSubmit { .. } | .IoReclaim { .. } | .AssertOrder { .. })
+    }
+    let buf = std.bytes.Bytes.new()
+    let mem = MachMem { width: .W64, addr: MachAddress {
+        base: .None, index: .None, scale: 1, disp: -8, global_rid: .Some(23)
+    } }
+    assert encode_x86_insn(mut buf, 0, .Nop) is .None
+    assert encode_x86_insn(mut buf, 0, .StoreImm { w: .W64, mem, imm: -2 }) is .Global { offset: 4, id: 23, addend: -8 }
+    assert encode_x86_insn(mut buf, 0, .CallSafe { callee: 7, io: false, args: [], tail_call: true }) is .Callee { offset: 13, id: 7, addend: 0 }
+    assert encode_x86_insn(mut buf, 0, .Jcc { cond: .Ne, target_pc: 5 }) is .Branch(5)
+    assert buf.view_of() == [0x90, 0x48, 0xc7, 5, 0, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff,
+        0xe9, 0, 0, 0, 0, 0x0f, 0x85, 0, 0, 0, 0]
+}

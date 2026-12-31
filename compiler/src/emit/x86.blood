@@ -1591,7 +1591,7 @@ priv fn lower_proc_x86(
             homes[vi].primary = .FrameSlot(cur_frame.to_i64())
             cur_frame += 8
         } else if param_entry_homes[vi].primary is .Xmm(v) {
-            if (written & (1u64 << vr(v).to_u64())) != 0 {
+            if (written & (1u64 << v.reg.number().to_u64())) != 0 {
                 fail X86LowerError { message: "physical register aliases float parameter" }
             }
             homes[vi].primary = .Xmm(v)
@@ -1600,7 +1600,7 @@ priv fn lower_proc_x86(
             for other in floats {
                 if other >= id { break }
                 if interf.contains(id, other) && homes[other.to_u64()].primary is .Xmm(v) {
-                    used |= 1u64 << vr(v).to_u64()
+                    used |= 1u64 << v.reg.number().to_u64()
                 }
             }
             let r = ctz_u64(~used)
@@ -2127,6 +2127,22 @@ priv fn lower_proc_x86(
         mallow.ir.align_up_u32(cur_frame, 16)
     } else {
         0
+    }
+
+    // In an unsafe proc, `rax = &symbol` lowers to GlobalAddr followed by
+    // a named Copy. Raw assembly reads the physical register invisibly to
+    // SSA. Give both values that home so coalescing cannot discard the move
+    // or clobber another register just to compute the address.
+    if pr.kind is .Unsafe {
+        for i in 1..pr.ops.len() {
+            if pr.ops[i - 1] is .GlobalAddr { dst: addr, .. }
+                && pr.ops[i] is .Copy { dst, src } && src.idx == addr.idx
+                && mallow.isa.parse_gpr(pr.vals[dst.idx.to_u64()].name) is .Some(reg) {
+                if reg.bits != 64 { fail X86LowerError { message: "global address needs a 64-bit register" } }
+                homes[addr.idx.to_u64()].primary = .Reg(reg.family)
+                homes[dst.idx.to_u64()].primary = .Reg(reg.family)
+            }
+        }
     }
 
     let b = X86ProcBuilder {

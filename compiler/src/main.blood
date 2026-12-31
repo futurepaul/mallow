@@ -90,11 +90,12 @@ pub fn format_parse_summary(filename: str, ir: mallow.ir.IrModule) -> str {
 
 priv fn usage_text() -> str {
     """
-        mallow — Mallow compiler and verifier (x86_64, arm64, wasm32, ptx)
+        mallow — Mallow compiler and verifier (${mallow.syntax.TARGET_NAMES})
 
         Usage:
           mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
-          mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--target ${mallow.syntax.TARGET_NAMES}]
+          mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
+          mallow export-lean <file.mlw> -o <Impl.lean>
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
           mallow lint [--deny-warnings] <file.mlw|dir>
@@ -1782,6 +1783,30 @@ pub fn main() -> u8 {
             return 0
         }
         let sub = args[0]
+        if sub == "export-lean" {
+            if args.len() != 4 || args[2] != "-o" {
+                std.sys.Stdio.eprintln("usage: mallow export-lean <file.mlw> -o <Impl.lean>")
+                return 2
+            }
+            let ws = mallow.verify.check_workspace_paths([args[1].clone()], mallow.verify.WorkspaceOptions {
+                target_override: .Some(.X86_64)
+                certify: .None
+                deny_unsafe: true
+            })
+            if !ws.diags.is_empty() || ws.modules.len() != 1 {
+                std.sys.Stdio.eprintln("expected one checked module\n${std.text.join(ws.error_details, "\n")}")
+                return 1
+            }
+            let .Ok(a) = mallow.verify.artifact_inputs(ws.modules, 0, false) else {
+                std.sys.Stdio.eprintln("could not construct the ELF64 artifact")
+                return 1
+            }
+            let .Ok(text) = mallow.verify.export_lean_spec(ws.modules[0].ir, a) else {
+                std.sys.Stdio.eprintln("Lean export requires every public procedure to pass translation validation")
+                return 1
+            }
+            return if write_artifact(args[3], text) { 0 } else { 1 }
+        }
         if sub == "probe-mach" {
             if args.len() != 1 { return 2 }
             let fingerprint = mallow.verify.MwCert.schema_fingerprint()

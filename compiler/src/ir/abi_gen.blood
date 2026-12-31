@@ -1,0 +1,226 @@
+// GENERATED FROM lean/MallowCert/Core/Abi.lean — DO NOT EDIT BY HAND
+namespace mallow.ir
+
+pub const ABI_SCHEMA_FINGERPRINT: u64 = 1441131147017335879
+
+@derive(Copy, Eq, Show)
+pub enum AbiKind {
+    SysvX64
+    LinuxArm64
+    DarwinArm64
+    Win64X64
+}
+
+@derive(Copy, Eq, Show)
+pub enum AbiScalarKind {
+    Bool
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    F32
+    F64
+    Ptr
+}
+
+@derive(Copy, Eq, Show)
+pub enum AbiParamShape {
+    Scalar(AbiScalarKind)
+    Ptr
+    Slice
+    Pool
+}
+
+@derive(Copy, Eq, Show)
+pub enum AbiArgLoc {
+    GpReg(u64)
+    FpReg(u64)
+    Stack { byte_off: u64, size: u64, align: u64 }
+}
+
+@derive(Eq, Show)
+pub struct AbiParamLoc {
+    pub primary: AbiArgLoc
+    pub aux: Option<AbiArgLoc>
+}
+
+@derive(Copy, Eq, Show)
+pub struct AbiConfig {
+    pub gp_arg_count: u64
+    pub fp_arg_count: u64
+    pub stack_slot_min_bytes: u64
+    pub pack_narrow_stack: bool
+    pub shadow_space_bytes: u64
+    pub stack_align: u64
+    pub shared_reg_counter: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct AbiCursor {
+    gp: u64
+    fp: u64
+    stack: u64
+}
+
+pub fn abi_config(abi: AbiKind) -> AbiConfig {
+    match abi {
+        .SysvX64 => AbiConfig {
+            gp_arg_count: 6
+            fp_arg_count: 8
+            stack_slot_min_bytes: 8
+            pack_narrow_stack: false
+            shadow_space_bytes: 0
+            stack_align: 16
+            shared_reg_counter: false
+        }
+        .LinuxArm64 => AbiConfig {
+            gp_arg_count: 8
+            fp_arg_count: 8
+            stack_slot_min_bytes: 8
+            pack_narrow_stack: false
+            shadow_space_bytes: 0
+            stack_align: 16
+            shared_reg_counter: false
+        }
+        .DarwinArm64 => AbiConfig {
+            gp_arg_count: 8
+            fp_arg_count: 8
+            stack_slot_min_bytes: 1
+            pack_narrow_stack: true
+            shadow_space_bytes: 0
+            stack_align: 16
+            shared_reg_counter: false
+        }
+        .Win64X64 => AbiConfig {
+            gp_arg_count: 4
+            fp_arg_count: 4
+            stack_slot_min_bytes: 8
+            pack_narrow_stack: false
+            shadow_space_bytes: 32
+            stack_align: 16
+            shared_reg_counter: true
+        }
+    }
+}
+
+pub fn abi_scalar_bytes(k: AbiScalarKind) -> u64 {
+    match k {
+        .Bool | .U8 | .I8 => 1
+        .U16 | .I16 => 2
+        .U32 | .I32 => 4
+        .U64 | .I64 => 8
+        .F32 => 4
+        .F64 | .Ptr => 8
+    }
+}
+
+pub fn abi_scalar_is_float(k: AbiScalarKind) -> bool {
+    match k {
+        .Bool | .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64 => false
+        .F32 | .F64 => true
+        .Ptr => false
+    }
+}
+
+priv fn abi_slot_align(cfg: AbiConfig, k: AbiScalarKind) -> u64 {
+    if cfg.pack_narrow_stack {
+        abi_scalar_bytes(k)
+    } else {
+        std.num.max(abi_scalar_bytes(k), cfg.stack_slot_min_bytes)
+    }
+}
+
+priv fn abi_in_register(cfg: AbiConfig, c: AbiCursor, k: AbiScalarKind) -> bool {
+    if abi_scalar_is_float(k) { (c.fp < cfg.fp_arg_count) } else { (c.gp < cfg.gp_arg_count) }
+}
+
+priv fn abi_stack_offset(cfg: AbiConfig, c: AbiCursor, k: AbiScalarKind) -> u64 {
+    lang_align_up(c.stack, abi_slot_align(cfg, k))
+}
+
+priv fn abi_place_word(cfg: AbiConfig, c: AbiCursor, k: AbiScalarKind) -> AbiArgLoc {
+    if abi_in_register(cfg, c, k) {
+        if abi_scalar_is_float(k) { .FpReg(c.fp) } else { .GpReg(c.gp) }
+    } else {
+        .Stack { byte_off: abi_stack_offset(cfg, c, k), size: abi_scalar_bytes(k), align: abi_slot_align(cfg, k) }
+    }
+}
+
+priv fn abi_advance_word(cfg: AbiConfig, c: AbiCursor, k: AbiScalarKind) -> AbiCursor {
+    if abi_in_register(cfg, c, k) {
+        AbiCursor {
+            gp: if (abi_scalar_is_float(k) && !cfg.shared_reg_counter) { c.gp } else { (c.gp + 1) }
+            fp: if (abi_scalar_is_float(k) || cfg.shared_reg_counter) { (c.fp + 1) } else { c.fp }
+            stack: c.stack
+        }
+    } else {
+        AbiCursor {
+            gp: c.gp
+            fp: c.fp
+            stack: (abi_stack_offset(cfg, c, k) + std.num.max(abi_scalar_bytes(k), abi_slot_align(cfg, k)))
+        }
+    }
+}
+
+priv fn abi_place_param(cfg: AbiConfig, c: AbiCursor, p: AbiParamShape) -> AbiParamLoc {
+    match p {
+        .Scalar(k) => AbiParamLoc {
+            primary: abi_place_word(cfg, c, k)
+            aux: .None
+        }
+        .Ptr => AbiParamLoc {
+            primary: abi_place_word(cfg, c, .Ptr)
+            aux: .None
+        }
+        .Slice | .Pool => AbiParamLoc {
+            primary: abi_place_word(cfg, c, .Ptr)
+            aux: .Some(abi_place_word(cfg, abi_advance_word(cfg, c, .Ptr), .U64))
+        }
+    }
+}
+
+priv fn abi_advance_param(cfg: AbiConfig, c: AbiCursor, p: AbiParamShape) -> AbiCursor {
+    match p {
+        .Scalar(k) => abi_advance_word(cfg, c, k)
+        .Ptr => abi_advance_word(cfg, c, .Ptr)
+        .Slice | .Pool => abi_advance_word(cfg, abi_advance_word(cfg, c, .Ptr), .U64)
+    }
+}
+
+priv fn abi_start_cursor(cfg: AbiConfig) -> AbiCursor {
+    AbiCursor {
+        gp: 0
+        fp: 0
+        stack: cfg.shadow_space_bytes
+    }
+}
+
+priv fn abi_place_from(cfg: AbiConfig, c: AbiCursor, params: Vec<AbiParamShape>) -> Vec<AbiParamLoc> {
+    let out: Vec<AbiParamLoc> = []
+    let at = c
+    for p in params {
+        out.push(abi_place_param(cfg, at, p))
+        at = abi_advance_param(cfg, at, p)
+    }
+    out
+}
+
+priv fn abi_end_from(cfg: AbiConfig, c: AbiCursor, params: Vec<AbiParamShape>) -> AbiCursor {
+    let at = c
+    for p in params {
+        at = abi_advance_param(cfg, at, p)
+    }
+    at
+}
+
+pub fn abi_place_params(abi: AbiKind, params: Vec<AbiParamShape>) -> Vec<AbiParamLoc> {
+    abi_place_from(abi_config(abi), abi_start_cursor(abi_config(abi)), params)
+}
+
+pub fn abi_frame_bytes(abi: AbiKind, params: Vec<AbiParamShape>) -> u64 {
+    lang_align_up(abi_end_from(abi_config(abi), abi_start_cursor(abi_config(abi)), params).stack, abi_config(abi).stack_align)
+}

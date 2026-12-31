@@ -38,5 +38,9 @@ lean_lib TvAudit where
 lean_lib ProtocolAudit where
   roots := #[`MallowCert.ProtocolAudit]
 
+@[default_target]
+lean_lib CoreAudit where
+  roots := #[`MallowCert.Core.CoreAudit]
+
 lean_exe «mw-gen-blood» where
   root := `ExportMain

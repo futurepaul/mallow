@@ -10,3 +10,6 @@ import MallowCert.PtxFfi
 import MallowCert.TvFfi
 import MallowCert.Protocol
 import MallowCert.ProtocolFfi
+import MallowCert.Core.Abi
+import MallowCert.Core.DiffGraph
+import MallowCert.Core.Caps

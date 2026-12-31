@@ -19,11 +19,20 @@ GPU (NVIDIA PTX) -> AVX-512 -> AVX2 -> Baseline x86-64 SWAR -> ARM64 SWAR -> Pur
 
 ### What Lean checks
 
-- **Kernel source.** `mallow build --deny-unsafe --emit elf` checks the exact object bytes for memory safety, stack use and ABI rules. Lean does not prove that SIMD or float results are right. The tests cover that.
-- **Shipped `vendor/*.s` files.** These are `--emit gas` text that your toolchain assembles, not Lean-checked objects. The assembly printer and assembler are trusted.
-- **Dispatch.** `vendor/dispatch.c` is handwritten and trusted. It checks CPUID and XGETBV before it calls a SIMD tier.
-- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment (`requires_align16`). `vendor/gpu_dispatch.c` handles buffer setup and allocates every buffer with `cuMemAlloc`. It relies on that call for alignment and does not test it.
-- **ARM64 & PTX verification.** `search_arm64.mlw` builds offline as Lean-checked ARM64 ELF64 and Mach-O objects, and `tests/smoke.sh` verifies all vendored `.s` and `.ptx` files match current compiler output with zero byte drift.
+- **Kernel code.** `mallow pack` certifies every tier in process and refuses to write anything if one fails. Lean checks the exact machine code for memory safety, stack use and ABI rules. It does not prove that SIMD results are right. The tests cover that.
+- **Shipped `vendor/search_*.S` files.** Each one spells out the bytes of a Lean-checked object as `.byte` data, so no instruction is re-encoded. The assembler still builds the object file around them. `build_pack.sh` compares the assembled `.text` with the archive.
+- **CPU dispatch.** `vendor/search_pack_dispatch.c` is generated. It checks CPUID and XGETBV before it calls a SIMD tier. It also references an ABI fingerprint from each tier for the CPU it is built for, so a kernel rebuilt with another signature fails to link. The generator is tested, not proved.
+- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment.
+- **GPU launcher.** `vendor/gpu_dispatch.c` is handwritten and trusted. It uploads buffers and launches the kernels.
+
+### 16-byte alignment on the GPU
+
+The PTX kernels read the haystack 16 bytes at a time, and such a read needs a 16-byte aligned address. `mallow pack` infers this from the kernel and calls it `requires_align16`. There are two checks:
+
+- The generated dispatcher tests the host pointer before it calls the GPU runner. A misaligned haystack runs on the CPU, even under `Search.Gpu`.
+- `vendor/gpu_dispatch.c` tests the device pointer before every launch, including launches on a resident `mw_gpu_haystack_*` buffer. If the test fails, the call runs on the CPU.
+
+Results are the same either way. Align large haystacks to 16 bytes if you want the GPU.
 
 See the [trust ledger](../../docs/verification.md) for the full list.
 
@@ -47,36 +56,41 @@ Environment controls:
 - `MALLOW_GPU=0|1`
 - `MALLOW_GPU_MIN_BYTES=<bytes>` (default `16777216` = 16 MiB)
 
-## Verification & Reproducibility
+## Building and checking
+
+`blood build` and `blood test` need no extra step. They compile the sources in `vendor/`.
+
+Run `build_pack.sh` after you change a `.mlw` kernel, `pack.tiers` or the compiler:
 
 ```sh
-# 1. Verify all x86-64 kernels with in-process Lean certification + direct ELF64
-for f in search_avx512.mlw search_avx2.mlw search_base.mlw; do
-  mallow fmt --check "$f"
-  mallow check --deny-unsafe --certify-inproc --assumptions "$f"
-  PATH="" MALLOW_CERT_BIN=/bin/false mallow build --deny-unsafe --emit elf -o "/tmp/${f%.mlw}.o" "$f"
-done
-
-# 2. Check ARM64 (front end only) and build Lean-checked PTX
-mallow check --deny-unsafe --target arm64 --assumptions search_arm64.mlw
-for f in search_ptx_count.mlw search_ptx_memchr.mlw search_ptx_filter.mlw; do
-  mallow check --deny-unsafe --target ptx --assumptions "$f"
-  mallow build --deny-unsafe --target ptx --emit ptx -o "/tmp/${f%.mlw}.ptx" "$f"
-done
-
-# 3. PROT_NONE guard-page stress test (113,592 calls across scalar/base/avx2/avx512) + live RTX GPU parity
-cc -std=c11 -O2 -march=x86-64 -Wall -Wextra -Werror guard_test.c \
-  vendor/dispatch.c vendor/gpu_dispatch.c \
-  vendor/search_avx512.S vendor/search_avx2.S vendor/search_base.S vendor/search_arm64.S vendor/abi.S \
-  -ldl -lpthread -o /tmp/search_guard
-/tmp/search_guard
-MALLOW_GPU=0 /tmp/search_guard
-CUDA_VISIBLE_DEVICES="" /tmp/search_guard
+scripts/build.sh                      # from the repository root: builds target/mallow
+pkg/search/build_pack.sh              # check only: fails if vendor/ is stale
+pkg/search/build_pack.sh --update     # replace the generated files in vendor/
+pkg/search/build_pack.sh --update /tmp/search_pack  # also keep the Lean-checked archives
 ```
+
+Set `MALLOW` to use another compiler binary. The script:
+
+1. certifies every kernel and builds `libsearch_pack.a` (x86-64) and `libsearch_pack_arm64.a`
+2. compares the generated files with `vendor/`
+3. assembles `vendor/*.S` and compares the machine code with the archives
+4. runs `guard_test.c` at every CPU tier, linked with the archive and then with `vendor/`: 113,592 guard-page calls per run, plus GPU parity if there is a GPU
+
+The ARM64 comparison needs `clang`, `llvm-ar` and `llvm-objcopy`, and is skipped without them. Archives are never committed.
+
+| File | Written by |
+| --- | --- |
+| `vendor/search_{base,avx2,avx512,arm64}.S`, `vendor/search_ptx_*.ptx` | `mallow pack` |
+| `vendor/search_pack.h`, `vendor/search_pack_dispatch.c` | `mallow pack` |
+| `vendor/search_ptx_embed.h` | `build_pack.sh`, from the `.ptx` files |
+| `pack.tiers` | hand: one `--tier` argument per line |
+| `vendor/api.c` | hand: public C functions, scalar C fallback, GPU size threshold |
+| `vendor/gpu_dispatch.c` | hand: CUDA loading, buffers and launches |
+| `src/*.blood`, `include/mallow_search.h` | hand |
 
 ## Multi-Tier Kernel Microbenchmarks (67.64 MiB Source Corpus)
 
-Measured via `bench_kernels.c` on **AMD Ryzen 9 9950X3D + NVIDIA GeForce RTX 5070 Ti** (70,922,190 B concatenated repository source corpus, median of 21 CPU/resident-GPU runs and 15 end-to-end GPU runs):
+Measured via `bench_kernels.c` on **AMD Ryzen 9 9950X3D + NVIDIA GeForce RTX 5070 Ti** (70,922,190 B concatenated repository source corpus, median of 21 CPU/resident-GPU runs and 15 end-to-end GPU runs). These runs predate `mallow pack`: they used compiler assembly text and the handwritten dispatcher, and have not been repeated:
 
 | Kernel / Workload | Base x86-64 (SWAR) | AVX2 + BMI2 | AVX-512 (ZMM) | GPU E2E (incl. PCIe H2D) | GPU Resident VRAM (`mw_gpu_haystack_*`) | glibc Reference |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

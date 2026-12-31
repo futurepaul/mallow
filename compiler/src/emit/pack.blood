@@ -1,0 +1,452 @@
+namespace mallow.emit
+
+priv const PACK_USAGE: str = """
+    usage: mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--lib-name <name>] [--vendor] --tier <spec> [--tier <spec> ...]
+      <spec>  <logical>:<base|avx2|avx512|neon|wasm32>:<symbol>:<file.mlw>
+              <logical>:scalar:<symbol>:<file.mlw>   x86_64 fallback, or `-` for a C function you supply
+              <logical>:gpu:<length parameter index>:<min_len>:<kernel>:<file.mlw>
+      --vendor  also write each CPU object as <file>.S, its certified bytes in data directives
+    """
+
+priv struct PackTier {
+    logical: str
+    kind: DispatchTierKind
+    symbol: str
+    path: str
+    len_param: Option<u64> = .None
+    min_len: u64 = 0
+}
+
+priv struct PackOpts {
+    name: str = ""
+    out_dir: str = ""
+    scalar_ns: str = ""
+    lib_name: str = ""
+    vendor: bool = false
+    tiers: Vec<PackTier> = []
+}
+
+/// One source file for one target, with the bytes that Lean accepted.
+priv struct PackModule {
+    path: str
+    stem: str
+    ir: mallow.ir.IrModule
+    bytes: Vec<u8>
+}
+
+priv fn pack_say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("error: stdout write failed: $kind")
+    }
+}
+
+priv fn parse_pack_tier(spec: str) -> Result<PackTier, str> {
+    let parts = spec.split(":")
+    let gpu = parts.len() > 1 && parts[1] == "gpu"
+    let at: u64 = if gpu { 4 } else { 2 }
+    if parts.len() < at + 2 { return .Err("incomplete --tier '$spec'") }
+    let kind: DispatchTierKind = match parts[1] {
+        "base" => .X86Base
+        "avx2" => .X86Avx2
+        "avx512" => .X86Avx512
+        "neon" => .Arm64Neon
+        "wasm32" => .Wasm32
+        "scalar" => .HostScalar
+        "gpu" => .GpuPtx
+        _ => return .Err("unknown tier '${parts[1]}' in '$spec'")
+    }
+    // The path is last and may contain colons itself.
+    let tier = PackTier {
+        logical: parts[0].clone(), kind, symbol: parts[at].clone()
+        path: std.text.join(parts.slice(at + 1, parts.len()), ":")
+    }
+    if tier.path.is_empty() || (tier.path == "-" && !(kind is .HostScalar)) {
+        return .Err("--tier '$spec' needs a .mlw file")
+    }
+    if gpu {
+        let index: Option<u64> = try std.num.parse_u64(parts[2])
+        let min_len: Option<u64> = try std.num.parse_u64(parts[3])
+        let .Some(n) = min_len else { return .Err("invalid GPU min_len in '$spec'") }
+        if index.is_none() { return .Err("invalid GPU length parameter in '$spec'") }
+        tier.len_param = index
+        tier.min_len = n
+    }
+    .Ok(tier)
+}
+
+// `args[0]` is the subcommand name.
+priv fn parse_pack_args(args: Vec<str>) -> Result<PackOpts, str> {
+    let opts = PackOpts {}
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--vendor" { opts.vendor = true; continue }
+        if i >= args.len() { return .Err("'$flag' is unknown or needs a value") }
+        let value = args[i]
+        i += 1
+        match flag {
+            "--name" => opts.name = value.clone()
+            "--out-dir" => opts.out_dir = value.clone()
+            "--scalar-ns" => opts.scalar_ns = value.clone()
+            "--lib-name" => opts.lib_name = value.clone()
+            "--tier" => opts.tiers.push(parse_pack_tier(value)?)
+            _ => return .Err("unknown option '$flag'")
+        }
+    }
+    if opts.out_dir.is_empty() || opts.scalar_ns.is_empty() || opts.tiers.is_empty() {
+        return .Err("--name, --out-dir, --scalar-ns and at least one --tier are required")
+    }
+    // The name becomes a C identifier and part of every output path.
+    if !dispatch_ident(opts.name) { return .Err("--name '${opts.name}' is not a C identifier") }
+    if opts.lib_name.is_empty() { opts.lib_name = opts.name.clone() }
+    if opts.lib_name.contains("/") { return .Err("--lib-name must not contain '/'") }
+    .Ok(opts)
+}
+
+priv fn pack_stem(path: str) -> str {
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1]
+    if !file.ends_with(".mlw") { return file.clone() }
+    let stem: view str = file[0..file.len() - 4]
+    stem.to_owned()
+}
+
+/// Verify one file and return only bytes that Lean accepted. Unsafe code and
+/// every other trust assumption are errors, as in `--deny-unsafe`.
+priv fn certify_pack_module(path: str, target: mallow.syntax.TargetArch) -> Result<PackModule, str>
+    needs { std.sys.Fs, mallow.verify.MwCert } {
+    let ws = mallow.verify.check_workspace_paths([path.clone()], mallow.verify.WorkspaceOptions {
+        target_override: .Some(target), certify: .None, deny_unsafe: true
+    })
+    if !ws.diags.is_empty() { return .Err(std.text.join(ws.error_details, "\n")) }
+    // Provisional notes about imports are repeated below when nothing resolves them.
+    let trusted = ws.assumptions.filter { a => !a.contains(": [ExternProc] extern proc ") }
+    if !trusted.is_empty() {
+        return .Err("$path rests on ${trusted.len()} trust assumption(s):\n  ${std.text.join(trusted, "\n  ")}")
+    }
+    let ir = ws.modules[0].ir.clone()
+    let bytes: Vec<u8> = match target {
+        .X86_64 => {
+            let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0)) catch {
+                X86LowerError { message } => return .Err("$path: $message")
+            }
+            let done = match mallow.verify.check_build_x86(ws.modules, xm) {
+                .Ok(checked) => checked
+                .Err(e) => return .Err("$path: ${e.message}")
+            }
+            let .Some(elf) = move done.verified_elf else {
+                return .Err("$path: no complete Lean-verified object")
+            }
+            elf
+        }
+        .Arm64 => {
+            certified_arm64_object(ir, .Elf64) catch {
+                ElfEmitError { message } => return .Err("$path: $message")
+            }
+        }
+        .Wasm32 => {
+            let irs: Vec<mallow.ir.IrModule> = []
+            for m in ws.modules { irs.push(m.ir.clone()) }
+            let a = match emit_wasm_linked(irs) {
+                .Ok(artifact) => artifact
+                .Err(message) => return .Err("$path: $message")
+            }
+            let status = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+            if !(status is .Ok) { return .Err("$path: ${mallow.verify.mach_check_error(status)}") }
+            move a.wasm
+        }
+        .Ptx => {
+            let a = match emit_ptx_artifact(ir) {
+                .Ok(artifact) => artifact
+                .Err(message) => return .Err("$path: $message")
+            }
+            let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+            if !(status is .Ok) { return .Err("$path: ${mallow.verify.mach_check_error(status)}") }
+            std.bytes.of_str(a.ptx)
+        }
+    }
+    if target is .X86_64 | .Arm64 {
+        for sym in read_object_symbols(bytes) {
+            if sym.section == 0 { return .Err("$path: unresolved call to '${sym.name}'") }
+        }
+    }
+    .Ok(PackModule { path: path.clone(), stem: pack_stem(path), ir, bytes })
+}
+
+priv struct ObjectSymbol {
+    name: str
+    section: u64
+    value: u64
+    size: u64
+    exported: bool
+}
+
+priv fn c_string(bytes: Vec<u8>, at: u64) -> str {
+    let name: Vec<u8> = []
+    let pos = at
+    while pos < bytes.len() && bytes[pos] != 0 {
+        name.push(bytes[pos])
+        pos += 1
+    }
+    std.text.from_utf8_lossy(name.view_of())
+}
+
+// Only reads objects from our own writers: sections 5 and 6 are .symtab and .strtab.
+priv fn read_object_symbols(object: Vec<u8>) -> Vec<ObjectSymbol> {
+    let headers = read_le(object, 40, 8)
+    let table = headers + 5 * 64
+    let start = read_le(object, table + 24, 8)
+    let strings = read_le(object, headers + 6 * 64 + 24, 8)
+    let result: Vec<ObjectSymbol> = []
+    for i in 1..read_le(object, table + 32, 8) / 24 {
+        let at = start + i * 24
+        result.push(ObjectSymbol {
+            name: c_string(object, strings + read_le(object, at, 4))
+            section: read_le(object, at + 6, 2), value: read_le(object, at + 8, 8)
+            size: read_le(object, at + 16, 8), exported: object[at + 4] >> 4 != 0
+        })
+    }
+    result
+}
+
+/// Write an object as assembler data: the assembler copies the certified bytes
+/// and picks no encodings. Builds that compile sources but cannot link an
+/// archive get the machine code Lean checked, which `--emit gas` text does not give.
+priv fn transcribe_object(object: Vec<u8>) -> str fails { ElfEmitError } {
+    let headers = read_le(object, 40, 8)
+    let symbols = read_object_symbols(object)
+    let out: str = ""
+    for s in 1u64..4 {
+        let header = headers + s * 64
+        let start = read_le(object, header + 24, 8)
+        let size = read_le(object, header + 32, 8)
+        if size == 0 { continue }
+        let section = if s == 1 { ".text" } else if s == 2 { ".section .rodata" } else { ".bss" }
+        out.push("$section\n.balign ${read_le(object, header + 48, 8)}\n")
+        let local = symbols.filter { sym => sym.section == s }
+        local.sort_by { a, b => a.value.cmp(b.value) }
+        let pos: u64 = 0
+        for sym in local {
+            pos = push_object_bytes(mut out, object, start, pos, sym.value, s == 3)
+            if sym.exported { out.push(".globl ${sym.name}\n") }
+            out.push(".type ${sym.name}, ${if s == 1 { "@function" } else { "@object" }}\n")
+            out.push(".size ${sym.name}, ${sym.size}\n${sym.name}:\n")
+        }
+        let _ = push_object_bytes(mut out, object, start, pos, size, s == 3)
+        if s != 1 { continue }
+        let rela = headers + 4 * 64
+        let first = read_le(object, rela + 24, 8)
+        for i in 0..read_le(object, rela + 32, 8) / 24 {
+            let at = first + i * 24
+            let kind = read_le(object, at + 8, 4)
+            let name = match kind {
+                2 => "R_X86_64_PC32"
+                4 => "R_X86_64_PLT32"
+                275 => "R_AARCH64_ADR_PREL_PG_HI21"
+                277 => "R_AARCH64_ADD_ABS_LO12_NC"
+                283 => "R_AARCH64_CALL26"
+                _ => fail ElfEmitError { message: "unknown relocation type $kind" }
+            }
+            let target = symbols[read_le(object, at + 12, 4) - 1].name
+            let addend = read_le(object, at + 16, 8).to_i64()
+            let sign = if addend < 0 { "" } else { "+" }
+            out.push(".reloc ${read_le(object, at, 8)}, $name, $target$sign$addend\n")
+        }
+    }
+    out
+}
+
+priv fn push_object_bytes(mut out: str, object: Vec<u8>, base: u64, from: u64, to: u64, zero: bool) -> u64 {
+    let digits = "0123456789abcdef"
+    if zero && to > from { out.push(".zero ${to - from}\n") }
+    let pos = if zero { to } else { from }
+    while pos < to {
+        let end = std.num.min(pos + 16, to)
+        out.push(".byte ")
+        for i in pos..end {
+            let b = object[base + i].to_u64()
+            if i > pos { out.push(",") }
+            out.push("0x")
+            out.push(digits[b >> 4..(b >> 4) + 1])
+            out.push(digits[b & 15..(b & 15) + 1])
+        }
+        out.push("\n")
+        pos = end
+    }
+    to
+}
+
+/// Source form of a certified object and its ABI fingerprints.
+priv fn vendor_source(m: PackModule) -> str fails { ElfEmitError } {
+    let guard = if m.ir.target is .Arm64 { "defined(__aarch64__)" } else { "defined(__x86_64__)" }
+    let out = "/* Generated by mallow pack from ${m.stem}.mlw. Do not edit.\n"
+    out.push("   These are the ${m.ir.target.name()} bytes that Lean checked, not a listing to assemble. */\n#if $guard\n")
+    out.push(transcribe_object(m.bytes)?)
+    out.push(transcribe_object(emit_abi_fingerprint_elf(m.ir, m.stem)?)?)
+    out.push("#endif\n.section .note.GNU-stack,\"\",@progbits\n")
+    out
+}
+
+// Each object is followed by the fingerprints of its own module.
+priv fn pack_archive(modules: Vec<PackModule>, target: mallow.syntax.TargetArch) -> Vec<u8> fails { ElfEmitError } {
+    let members: Vec<(str, Vec<u8>)> = []
+    let owners: Map<str, str> = Map.new()
+    for m in modules {
+        if m.ir.target != target { continue }
+        for sym in elf_defined_symbols(m.bytes) {
+            if owners.get_view(sym) is .Some(other) {
+                fail ElfEmitError { message: "'$sym' is exported by both $other and ${m.path}" }
+            }
+            owners.insert(sym.clone(), m.path.clone())
+        }
+        members.push(("${m.stem}.o", m.bytes.clone()))
+        members.push(("${m.stem}.mw_abi.o", emit_abi_fingerprint_elf(m.ir, m.stem)?))
+    }
+    if members.is_empty() { return [] }
+    emit_static_archive(members)
+}
+
+// The generated manifest links the archive. The dispatcher is a C source beside it.
+priv fn pack_manifest(text: str, source: str, margin: str = "") -> str {
+    let link = "$margin    common: Link {\n"
+    text.replace(link, "$link$margin        c_sources: [\"$source\"]\n")
+}
+
+priv fn pack_modules(tiers: Vec<PackTier>, mut entries: Vec<DispatchEntry>) -> Result<Vec<PackModule>, str>
+    needs { std.sys.Fs, std.sys.Stdio, mallow.verify.MwCert } {
+    let modules: Vec<PackModule> = []
+    let done: Map<str, u64> = Map.new()
+    let stems: Map<str, str> = Map.new()
+    for tier in tiers {
+        let target: mallow.syntax.TargetArch = match tier.kind {
+            .X86Base | .X86Avx2 | .X86Avx512 | .HostScalar => .X86_64
+            .Arm64Neon => .Arm64
+            .Wasm32 => .Wasm32
+            .GpuPtx => .Ptx
+        }
+        let adopt_abi = tier.path == "-"
+        let ir = mallow.ir.IrModule.empty(target)
+        if !adopt_abi {
+            let key = "${target.name()}:${tier.path}"
+            let index = if done.get_cloned(key) is .Some(i) { i } else {
+                let m = certify_pack_module(tier.path, target)?
+                if stems.get_view(m.stem) is .Some(other) {
+                    return .Err("$other and $key would both write '${m.stem}' files")
+                }
+                stems.insert(m.stem.clone(), key.clone())
+                done.insert(key.clone(), modules.len())
+                pack_say("LEAN CERTIFIED (${target.name()}): ${tier.path}")
+                modules.push(move m)
+                modules.len() - 1
+            }
+            ir = modules[index].ir.clone()
+        }
+        entries.push(DispatchEntry {
+            name: tier.logical.clone(), ir, len_param: tier.len_param, adopt_abi
+            target: DispatchTarget { tier: tier.kind, symbol: tier.symbol.clone(), min_len: tier.min_len }
+        })
+    }
+    .Ok(modules)
+}
+
+/// Every output file, in write order. Nothing is written unless all of it exists.
+priv fn build_pack(opts: PackOpts) -> Result<Vec<(str, Vec<u8>)>, str>
+    needs { std.sys.Fs, std.sys.Stdio, mallow.verify.MwCert } {
+    let entries: Vec<DispatchEntry> = []
+    let modules = pack_modules(opts.tiers, mut entries)?
+    let plan = match build_dispatch_plan(opts.name, entries) {
+        .Ok(p) => p
+        .Err(errors) => return .Err(std.text.join(errors, "\n"))
+    }
+    for pr in plan.procs {
+        for t in pr.tiers {
+            for i in t.align16_params {
+                pack_say("requires_align16: ${pr.name} checks '${pr.signature.abi_params[i].name}' before ${t.symbol}")
+            }
+            for buffer in t.runner_align16 {
+                pack_say("requires_align16: the ${pr.name} runner must align '$buffer' for ${t.symbol}")
+            }
+        }
+    }
+    let blood = BloodBindgenOpts.default()
+    blood.namespace_name = opts.name.clone()
+    blood.lib_name = opts.lib_name.clone()
+    // Blood manifests only accept paths inside the package.
+    let outside = opts.out_dir.starts_with("/") || opts.out_dir.starts_with("..")
+    blood.lib_dir = if outside { "." } else { opts.out_dir.clone() }
+    if outside { pack_say("note: '${opts.out_dir}' is not a package path, so the manifests name files in '.'") }
+    let files = match generate_dispatch_bindings(opts.name, entries, blood, opts.scalar_ns) {
+        .Ok(bindings) => bindings
+        .Err(errors) => return .Err(std.text.join(errors, "\n"))
+    }
+
+    let out: Vec<(str, Vec<u8>)> = []
+    let has_x86 = modules.any { m => m.ir.target is .X86_64 }
+    let targets: Vec<mallow.syntax.TargetArch> = [.X86_64, .Arm64]
+    for target in targets {
+        let archive = pack_archive(modules, target) catch { ElfEmitError { message } => return .Err(message) }
+        if archive.is_empty() { continue }
+        let suffix = if target is .Arm64 && has_x86 { "_arm64" } else { "" }
+        out.push(("lib${opts.lib_name}$suffix.a", archive))
+    }
+    for m in modules {
+        match m.ir.target {
+            .Ptx => out.push(("${m.stem}.ptx", m.bytes.clone()))
+            .Wasm32 => out.push(("${m.stem}.wasm", m.bytes.clone()))
+            .X86_64 | .Arm64 => {
+                if !opts.vendor { continue }
+                let text = vendor_source(m) catch { ElfEmitError { message } => return .Err("${m.path}: $message") }
+                out.push(("${m.stem}.S", std.bytes.of_str(text)))
+            }
+        }
+    }
+    let source = "${opts.name}_dispatch.c"
+    let source_path = if outside { source.clone() } else { std.path.join(opts.out_dir, source) }
+    let texts: Vec<(str, str)> = [
+        ("${opts.name}.h", files.header.clone()),
+        (source.clone(), files.source.replace("#include \"${opts.name}_dispatch.h\"", "#include \"${opts.name}.h\"")),
+        ("${opts.name}.blood", pack_manifest(files.service, source_path, "// ")),
+        ("${opts.name}_portable.blood", files.portable_service.clone()),
+        ("${opts.name}_ffi.txt", pack_manifest(files.manifest, source_path)),
+        ("${opts.name}_workspace_ffi.txt", pack_manifest(files.workspace_manifest, source_path)),
+    ]
+    for item in texts { out.push((item.0.clone(), std.bytes.of_str(item.1))) }
+    .Ok(out)
+}
+
+/// `mallow pack`: certify every tier in process, then write the archives, PTX,
+/// dispatcher and bindings of one library. `args[0]` is the subcommand name.
+pub fn run_pack_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, mallow.verify.MwCert } {
+    let opts = match parse_pack_args(args) {
+        .Ok(parsed) => parsed
+        .Err(message) => {
+            std.sys.Stdio.eprintln("error: $message\n$PACK_USAGE")
+            return 2
+        }
+    }
+    let files = match build_pack(opts) {
+        .Ok(outputs) => outputs
+        .Err(message) => {
+            std.sys.Stdio.eprintln("error[pack]: $message")
+            return 1
+        }
+    }
+    std.sys.Fs.make_dir_all(opts.out_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: cannot create '${opts.out_dir}': $kind")
+            return 1
+        }
+    }
+    for file in files {
+        let path = std.path.join(opts.out_dir, file.0)
+        std.sys.Fs.write(path, file.1) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: failed to write '$path': $kind")
+                return 1
+            }
+        }
+        pack_say("wrote $path (${file.1.len()} bytes)")
+    }
+    0
+}

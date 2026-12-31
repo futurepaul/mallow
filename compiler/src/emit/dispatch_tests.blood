@@ -100,25 +100,26 @@ priv fn dispatch_run(dir: str, tool: str, move args: Vec<str>) -> str
     result.stdout
 }
 
+priv fn packed(dir: str, name: str, tiers: Vec<str>, vendor: bool = false) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, mallow.verify.MwCert } {
+    let args: Vec<str> = ["pack", "--name", name.clone(), "--out-dir", dir.clone(), "--scalar-ns", "fallback"]
+    if vendor { args.push("--vendor") }
+    for tier in tiers { args.push("--tier"); args.push(tier.clone()) }
+    run_pack_cli(args)
+}
+
 @timeout(ms: 90000)
-test "dispatch Blood service checks and runs with native and pure fallback packages" {
-    provide { std.sys.Host } {
+test "packed Blood service checks and runs with its native archive and pure fallback" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_blood_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
-        let entry = dispatch_entry("bump", .X86Base, "bump_base",
-            "target x86_64; export proc bump_base(xs:mut slice<u8>, n:u64)->u64 { return n; }")
-        let .Ok(plan) = build_dispatch_plan("demo", [entry]) else { assert false; return }
-        let opts = BloodBindgenOpts.default()
-        opts.namespace_name = "demo"
-        opts.lib_dir = "."
         std.sys.Fs.make_dir_all("$dir/src")?
-        std.sys.write_text("$dir/demo_dispatch.h", emit_c_dispatch_header(plan))?
-        let source = emit_c_dispatch_source(plan)
-        source.push("\nuint64_t bump_base(uint8_t *xs, size_t len, uint64_t n) { if (len) xs[0] = 5; return n; }\n")
-        std.sys.write_text("$dir/demo_dispatch.c", source)?
-        let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-c", "demo_dispatch.c", "-o", "demo.o"])?
-        let _ = dispatch_run(dir, "ar", ["rcs", "libmallow_kernels.a", "demo.o"])?
+        std.sys.write_text("$dir/bump.mlw", """
+            target x86_64;
+            export proc bump_base(xs:mut slice<u8>, n:u64)->u64 { if xs.len > 0 { xs[0] = 5; } return n; }
+            """)?
+        assert packed(dir, "demo", ["bump:base:bump_base:$dir/bump.mlw"]) == 0
         std.sys.write_text("$dir/src/fallback.blood", """
             namespace fallback
             pub fn bump(mut xs: [u8], n: u64) -> u64 {
@@ -126,10 +127,17 @@ test "dispatch Blood service checks and runs with native and pure fallback packa
                 n
             }
             """)?
+        // Both files declare `demo`, so the package holds one of them at a time.
+        let services: Vec<str> = []
+        for file in ["$dir/demo.blood", "$dir/demo_portable.blood"] {
+            services.push(std.sys.Fs.read_text(file)?)
+            std.sys.Fs.remove(file)?
+        }
         for native in [true, false] {
-            let service = emit_blood_dispatch_service(plan, opts, "fallback", native)
-            let manifest = emit_blood_dispatch_manifest(plan, opts, native)
+            let service = services[if native { 0 } else { 1 }].clone()
+            let manifest = if native { std.sys.Fs.read_text("$dir/demo_ffi.txt")? } else { "" }
             assert service.contains("extern service") == native
+            assert service.contains("c_sources") == native
             std.sys.write_text("$dir/package.blood", "Package {\n name: \"demo\"\n entry: \"demo.main\"\n $manifest\n}\n")?
             std.sys.write_text("$dir/src/service.blood", service)?
             let main = "namespace demo\n\npub fn main() -> u8 {\n    let xs: Vec<u8> = [0]\n"
@@ -147,7 +155,7 @@ test "dispatch Blood service checks and runs with native and pure fallback packa
     }
 }
 
-priv fn dispatch_kernel(tier: DispatchTierKind, symbol: str, features: str, width: u64) -> DispatchEntry {
+priv fn add_source(symbol: str, features: str, width: u64) -> str {
     let src = "target x86_64$features; export proc $symbol(dst:mut slice<u8>,src:slice<u8>) {\n"
     src.push("if dst.len > src.len { return; } lease i:u64 = 0;\n")
     if width != 0 {
@@ -157,32 +165,56 @@ priv fn dispatch_kernel(tier: DispatchTierKind, symbol: str, features: str, widt
         src.push("$load [dst.ptr + i], a; i += $width; } vzeroupper; }\n")
     }
     src.push("while i < dst.len { dst[i] = u8((u32(dst[i]) + u32(src[i])) & 255); i += 1; } }")
-    dispatch_entry("add", tier, symbol, src)
+    src
+}
+
+/// Bytewise addition over 32-bit words. Both buffers are read four words at a time.
+priv fn add_kernel() -> str {
+    """
+    target ptx;
+    gpu proc add_gpu(dst: mut buffer<u32>, src: buffer<u32>) workgroup(256) {
+      lease base: u32 = global_id.x << 2;
+      if base + 4 <= dst.len {
+        if base + 4 <= src.len {
+          lease a: u32x4 = ld_v4_u32(dst, base);
+          lease b: u32x4 = ld_v4_u32(src, base);
+          dst[base] = ((a.x & 2139062143) + (b.x & 2139062143)) ^ ((a.x ^ b.x) & 2155905152);
+          dst[base + 1] = ((a.y & 2139062143) + (b.y & 2139062143)) ^ ((a.y ^ b.y) & 2155905152);
+          dst[base + 2] = ((a.z & 2139062143) + (b.z & 2139062143)) ^ ((a.z ^ b.z) & 2155905152);
+          dst[base + 3] = ((a.w & 2139062143) + (b.w & 2139062143)) ^ ((a.w ^ b.w) & 2155905152);
+        }
+      }
+    }
+    """
 }
 
 priv fn native_driver() -> str {
     """
-    #include "demo_dispatch.h"
+    #include "demo.h"
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
     static unsigned attempts;
+    void add_scalar(uint8_t *dst, size_t n, const uint8_t *src, size_t m) {
+        if (n <= m) for (size_t i = 0; i < n; ++i) dst[i] += src[i];
+    }
     static bool run_gpu(uint8_t *dst, size_t n, const uint8_t *src, size_t m) {
         ++attempts;
+        if (((uintptr_t)dst | (uintptr_t)src) & 15u) abort();
         if (n != m || n == 128) return false;
         for (size_t i = 0; i < n; ++i) dst[i] += src[i];
         return true;
     }
     int main(void) {
         const char *cap = getenv("MALLOW_CPU_TIER");
-        const char *expected = "base";
-        if ((!cap || strcmp(cap, "base")) && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
+        const char *expected = cap && !strcmp(cap, "scalar") ? "scalar" : "base";
+        if (strcmp(expected, "scalar") && (!cap || strcmp(cap, "base")) && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
             expected = "avx2";
             if ((!cap || strcmp(cap, "avx2")) && __builtin_cpu_supports("avx512f") &&
                 __builtin_cpu_supports("avx512bw")) expected = "avx512";
         }
         if (mw_dispatch_active_tier() != MW_TIER_NONE) return 1;
-        uint8_t dst[260], src[260];
+        _Alignas(16) uint8_t dst[260], src[260];
         for (size_t n = 0; n <= 259; ++n) {
             for (size_t i = 0; i < sizeof dst; ++i) {
                 dst[i] = (uint8_t)(37*i + n);
@@ -206,6 +238,26 @@ priv fn native_driver() -> str {
         mw_demo_auto_add(dst, 64, src, 64);
         if (attempts != 2u*(unsigned)enabled || dst[63] != (uint8_t)(before + src[63])) return 6;
         if (strcmp(mw_dispatch_tier_name(), enabled ? "gpu" : expected)) return 7;
+        /* Either misaligned base sends the call to the CPU, which finishes it. */
+        for (size_t a = 0; a <= 16; ++a) for (size_t b = 0; b <= 16; ++b) {
+            unsigned seen = attempts;
+            int gpu = enabled && a % 16 == 0 && b % 16 == 0;
+            before = dst[a + 99];
+            mw_demo_auto_add(dst + a, 100, src + b, 100);
+            if (dst[a + 99] != (uint8_t)(before + src[b + 99])) return 8;
+            if (attempts != seen + (unsigned)gpu) return 9;
+            if (strcmp(mw_dispatch_tier_name(), gpu ? "gpu" : expected)) return 10;
+        }
+        /* Explicit tiers ignore the environment but never exceed the CPU. */
+        mw_dispatch_tier best = mw_demo_select_add(MW_TIER_NONE);
+        for (int t = MW_TIER_AVX512; t <= MW_TIER_BASE; ++t) {
+            mw_dispatch_tier want = t < (int)best ? best : (mw_dispatch_tier)t;
+            if (mw_demo_select_add((mw_dispatch_tier)t) != want) return 11;
+            mw_demo_capped_add(dst, 64, src, 64, (mw_dispatch_tier)t);
+            if (mw_dispatch_active_tier() != want) return 12;
+        }
+        mw_demo_capped_add(dst, 64, src, 64, MW_TIER_SCALAR);
+        if (mw_dispatch_active_tier() != MW_TIER_SCALAR) return 13;
         mw_demo_gpu_add_register(NULL);
         mw_demo_auto_add(dst, 64, src, 64);
         return strcmp(mw_dispatch_tier_name(), expected) != 0;
@@ -213,39 +265,46 @@ priv fn native_driver() -> str {
     """
 }
 
-@timeout(ms: 60000)
-test "dispatch Lean-checked ELF base, AVX2 and AVX512 run bit-exactly under every cap and GPU policy" {
+priv fn write_add_tiers(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/basic.mlw", add_source("basic", "", 0))?
+    std.sys.write_text("$dir/medium.mlw", add_source("medium", "(+avx2,+bmi2)", 32))?
+    std.sys.write_text("$dir/wide.mlw", add_source("wide", "(+avx2,+bmi2,+avx512f,+avx512bw)", 64))?
+    std.sys.write_text("$dir/kernel.mlw", add_kernel())?
+    ["add:base:basic:$dir/basic.mlw", "add:avx2:medium:$dir/medium.mlw", "add:avx512:wide:$dir/wide.mlw",
+        "add:gpu:0:64:add_gpu:$dir/kernel.mlw", "add:scalar:add_scalar:-"]
+}
+
+@timeout(ms: 120000)
+test "packed base, AVX2, AVX512 and GPU tiers run bit-exactly and misaligned buffers stay on the CPU" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_live_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
-        let entries: Vec<DispatchEntry> = [
-            dispatch_kernel(.X86Base, "basic", "", 0),
-            dispatch_kernel(.X86Avx2, "medium", "(+avx2,+bmi2)", 32),
-            dispatch_kernel(.X86Avx512, "wide", "(+avx2,+bmi2,+avx512f,+avx512bw)", 64),
-        ]
-        for entry in entries {
-            let ir = entry.ir
-            let report = mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default())
-            assert report.diags.is_empty() && report.total_checks == report.elided_checks
-            let xm = lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
-            let cert = serialize_lean_cert(ir, xm, .Inproc)?
-            let elf = emit_x86_elf64(xm)?
-            let policy = mallow.verify.public_policy_wire(ir)
-            assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
-            std.sys.Fs.write("$dir/${entry.target.symbol}.o", elf)?
-        }
-        let gpu = dispatch_kernel(.GpuPtx, "gpu_adapter", "", 0)
-        gpu.target.min_len = 64
-        gpu.len_param = .Some(0)
-        entries.push(gpu)
-        let .Ok(plan) = build_dispatch_plan("demo", entries) else { assert false; return }
-        std.sys.write_text("$dir/demo_dispatch.h", emit_c_dispatch_header(plan))?
-        std.sys.write_text("$dir/demo_dispatch.c", emit_c_dispatch_source(plan))?
+        let tiers = write_add_tiers(dir)?
+        assert packed(dir, "demo", tiers, true) == 0
+        let header = std.sys.Fs.read_text("$dir/demo.h")?
+        assert header.contains("only called when ptr_dst is 16-byte aligned")
+        assert header.contains("only called when ptr_src is 16-byte aligned")
+        assert std.sys.Fs.read_text("$dir/kernel.ptx")?.contains("// requires_align16: dst src\n")
+
+        // The archive is what GNU ar writes from the same members, and packing again changes nothing.
+        let archive = std.sys.Fs.read("$dir/libdemo.a")?
+        std.sys.Fs.make_dir_all("$dir/members")?
+        let members = "$dir/members"
+        let _ = dispatch_run(members, "ar", ["x", "$dir/libdemo.a"])?
+        let _ = dispatch_run(members, "ar", ["rcsD", "ref.a", "basic.o", "basic.mw_abi.o", "medium.o",
+            "medium.mw_abi.o", "wide.o", "wide.mw_abi.o"])?
+        assert std.sys.Fs.read("$members/ref.a")? == archive
+        assert packed(dir, "demo", tiers, true) == 0
+        assert std.sys.Fs.read("$dir/libdemo.a")? == archive
+
         std.sys.write_text("$dir/main.c", native_driver())?
         let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-            "main.c", "demo_dispatch.c", "basic.o", "medium.o", "wide.o", "-o", "live"])?
-        for cap in ["base", "avx2", "avx512", "auto"] {
+            "main.c", "demo_dispatch.c", "basic.S", "medium.S", "wide.S", "-o", "vendored"])?
+        let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "main.c", "demo_dispatch.c", "libdemo.a", "-o", "live"])?
+        let _ = dispatch_run(dir, "env", ["-u", "MALLOW_CPU_TIER", "MALLOW_GPU=1", "./vendored"])?
+        for cap in ["scalar", "base", "avx2", "avx512", "auto"] {
             for enabled in ["0", "1"] {
                 let args: Vec<str> = ["-u", "MALLOW_CPU_TIER", "MALLOW_GPU=$enabled"]
                 if cap != "auto" { args.push("MALLOW_CPU_TIER=$cap") }
@@ -285,7 +344,8 @@ test "dispatch cross-compiles freestanding ARM64, Wasm32 and scalar fallback wit
             let code = dispatch_run(dir, "clang", args.clone())?
             assert !code.contains("@x86_impl")
             if target == "aarch64-none-elf" {
-                assert code.contains("@arm_impl") && !code.contains("@host_impl")
+                // The host scalar is reachable only through an explicit scalar cap.
+                assert code.contains("@arm_impl") && code.contains("@host_impl")
             } else {
                 assert code.contains("@host_impl") && !code.contains("@web_impl")
             }
@@ -333,8 +393,8 @@ test "dispatch host scalar and GPU runner preserve return values and integer thr
 }
 
 @timeout(ms: 60000)
-test "dispatch standalone bindgen pairs multiple logical exports and both manifests" {
-    provide { std.sys.Host } {
+test "pack pairs multiple logical exports, layouts and both manifests" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_cli_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
@@ -343,17 +403,27 @@ test "dispatch standalone bindgen pairs multiple logical exports and both manife
             layout Item { x:u64 }
             export proc first_base(items:pool<Item>, dst:mut ptr<Item>) {}
             export proc count_base(xs:slice<u8>)->u64 { return xs.len; }
-            export proc runner(xs:slice<u8>)->u64 { return xs.len; }
             """)?
-        let _ = dispatch_run(".", "blood", ["run", "mallow.emit.main", "--", "--dispatch",
-            "$dir/paired", "fallback", "first", "base", "first_base", "$dir/base.mlw",
-            "count", "base", "count_base", "$dir/base.mlw", "count", "gpu:0:32", "runner", "$dir/base.mlw"])?
-        let header = std.sys.Fs.read_text("$dir/paired_dispatch.h")?
+        std.sys.write_text("$dir/runner.mlw", """
+            target ptx;
+            gpu proc runner(data: buffer<u32>, out: mut buffer<u32>) workgroup(64) {
+              lease base: u32 = global_id.x << 2;
+              if base + 4 <= data.len {
+                lease v: u32x4 = ld_v4_u32(data, base);
+                if u64(base) < out.len { out[base] = v.x; }
+              }
+            }
+            """)?
+        assert packed(dir, "paired", ["first:base:first_base:$dir/base.mlw",
+            "count:base:count_base:$dir/base.mlw", "count:gpu:0:32:runner:$dir/runner.mlw"]) == 0
+        let header = std.sys.Fs.read_text("$dir/paired.h")?
         assert header.contains("const Item *ptr_items, size_t len_items, Item * arg_dst")
         assert header.contains("mw_paired_gpu_count_register")
+        // `data` has no host parameter, so only the runner can align it.
+        assert header.contains("the runner must align the device buffer 'data'") && !header.contains("only called when")
         let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             "-c", "paired_dispatch.c", "-o", "paired.o"])?
-        let native = std.sys.Fs.read_text("$dir/paired_native.blood")?
+        let native = std.sys.Fs.read_text("$dir/paired.blood")?
         assert native.contains("fn first(items: [Item], mut dst: Item)") && native.contains("mw_paired_cpu_first")
         let fallback = std.sys.Fs.read_text("$dir/paired_portable.blood")?
         assert !fallback.contains("extern service") && fallback.contains("fallback.first(items, mut dst)")
@@ -375,4 +445,190 @@ test "dispatch scalar double signature and fingerprint agree on SSE2 and AVX2" {
     let blood = emit_blood_dispatch_service(plan, BloodBindgenOpts.default(), "scalar")
     assert header.contains("double") && header.contains("0x$hash")
     assert blood.contains("x: f64") && blood.contains("xs: [f64]") && blood.contains("0x$hash")
+}
+
+priv fn kernel_entry(src: str) -> DispatchEntry {
+    let comp = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+    assert comp.diags.is_empty()
+    DispatchEntry {
+        name: "add", ir: comp.ir.clone(), len_param: .Some(0)
+        target: DispatchTarget { tier: .GpuPtx, symbol: "add_gpu" }
+    }
+}
+
+test "GPU alignment is inferred from vector accesses and checked before the callback" {
+    let base = dispatch_entry("add", .X86Base, "basic", add_source("basic", "", 0))
+    let .Ok(plan) = build_dispatch_plan("demo", [kernel_entry(add_kernel()), base.clone()]) else { assert false; return }
+    let gpu = plan.procs[0].tiers[0]
+    assert gpu.tier is .GpuPtx && gpu.align16_params == [0, 1] && gpu.runner_align16.is_empty()
+    let source = emit_c_dispatch_source(plan)
+    assert source.contains("if (((uintptr_t)ptr_dst & 15u) == 0 && ((uintptr_t)ptr_src & 15u) == 0 && run")
+
+    // A scalar kernel has no such requirement.
+    let scalar = "target ptx; gpu proc add_gpu(dst: mut buffer<u32>, src: buffer<u32>) workgroup(64) { lease i: u32 = global_id.x; if u64(i) < dst.len { dst[i] = 1; } }"
+    let .Ok(plain) = build_dispatch_plan("demo", [kernel_entry(scalar), base.clone()]) else { assert false; return }
+    assert !emit_c_dispatch_source(plain).contains("& 15u")
+
+    // A host-ABI entry can state the requirement, on GPU pointers only.
+    let host = dispatch_entry("add", .GpuPtx, "runner", add_source("runner", "", 0))
+    host.target.align16_params = [1]
+    let .Ok(stated) = build_dispatch_plan("demo", [host.clone(), base.clone()]) else { assert false; return }
+    assert emit_c_dispatch_source(stated).contains("if (((uintptr_t)ptr_src & 15u) == 0 && run")
+    host.target.align16_params = [2]
+    rejects([host, base.clone()], "out of range")
+    let probe = probe_entry(.GpuPtx, "runner")
+    probe.target.align16_params = [1]
+    rejects([probe, probe_entry(.X86Base, "basic")], "must be a pointer")
+    base.target.align16_params = [0]
+    rejects([base.clone()], "only supported on the GPU tier")
+    rejects([kernel_entry(add_kernel())], "needs a base tier")
+    let renamed = kernel_entry(add_kernel())
+    renamed.target.symbol = "other"
+    rejects([renamed, dispatch_entry("add", .X86Base, "basic", add_source("basic", "", 0))], "missing GPU kernel")
+}
+
+@timeout(ms: 60000)
+test "a kernel rebuilt with another signature does not link against the old dispatcher" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_dispatch_drift_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let src = "target x86_64; export proc k(xs:slice<u8>)->u64 { return xs.len; }"
+        std.sys.write_text("$dir/k.mlw", src)?
+        assert packed(dir, "demo", ["k:base:k:$dir/k.mlw"]) == 0
+        // Same symbol and argument registers, different element type.
+        std.sys.write_text("$dir/k.mlw", src.replace("slice<u8>", "slice<i8>"))?
+        assert packed("$dir/new", "demo", ["k:base:k:$dir/k.mlw"]) == 0
+        std.sys.write_text("$dir/main.c", "#include \"demo.h\"\nint main(void) { return (int)mw_demo_auto_k(0, 0); }\n")?
+        let modes: Vec<Vec<str>> = [["-O2"], ["-O2", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]]
+        for flags in modes {
+            let link = flags.clone()
+            for arg in ["main.c", "demo_dispatch.c", "-o", "live", "libdemo.a"] { link.push(arg.clone()) }
+            let _ = dispatch_run(dir, "cc", link.clone())?
+            let _ = link.pop()?
+            link.push("new/libdemo.a")
+            let message = dispatch_run(dir, "cc", link) catch {
+                std.sys.Nonzero { output } => output.stderr.clone()
+                e => fail e
+            }
+            assert message.contains("undefined reference to `__mw_abi_k_")
+        }
+    }
+}
+
+test "pack refuses unsafe code, trust assumptions, bad kernels and malformed options without writing" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_pack_reject_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let out = "$dir/out"
+        std.sys.write_text("$dir/good.mlw", "target x86_64; export proc k(x:u64)->u64 { return x; }")?
+        let bad: Vec<(str, str)> = [
+            ("unsafe", "target x86_64; export proc k(x:u64)->u64 { <Unsafe> { mov x, x; } return x; }"),
+            ("extern", "target x86_64; extern proc outside(x:u64)->u64; export proc k(x:u64)->u64 { return outside(x); }"),
+            ("bounds", "target x86_64; export proc k(xs:slice<u8>)->u64 { return u64(xs[0]); }"),
+            ("missing", "target x86_64; export proc other(x:u64)->u64 { return x; }"),
+        ]
+        for item in bad {
+            std.sys.write_text("$dir/${item.0}.mlw", item.1)?
+            assert packed(out, "demo", ["k:base:k:$dir/${item.0}.mlw"]) == 1
+        }
+        std.sys.write_text("$dir/gpu.mlw", "target ptx; gpu proc g(xs: mut buffer<u32>) workgroup(64) { xs[global_id.x] = 1; }")?
+        assert packed(out, "demo", ["k:base:k:$dir/good.mlw", "k:gpu:0:0:g:$dir/gpu.mlw"]) == 1
+        assert packed(out, "demo", ["k:base:k:$dir/absent.mlw"]) == 1
+        // Two sources may not claim one output name, and an archive may not define a symbol twice.
+        std.sys.Fs.make_dir_all("$dir/sub")?
+        std.sys.write_text("$dir/sub/good.mlw", "target x86_64; export proc k2(x:u64)->u64 { return x; }")?
+        assert packed(out, "demo", ["k:base:k:$dir/good.mlw", "j:base:k2:$dir/sub/good.mlw"]) == 1
+        std.sys.write_text("$dir/twin.mlw", "target x86_64; export proc k(x:u64)->u64 { return x; } export proc j(x:u64)->u64 { return x; }")?
+        assert packed(out, "demo", ["k:base:k:$dir/good.mlw", "j:base:j:$dir/twin.mlw"]) == 1
+
+        let good = "k:base:k:$dir/good.mlw"
+        for spec in ["", "k", "k:base:k", "k:base:k:", "k:sse9:k:$dir/good.mlw", "k:base:k:-", "k:gpu:0:k:$dir/gpu.mlw",
+            "k:gpu:x:0:g:$dir/gpu.mlw", "k:gpu:0:x:g:$dir/gpu.mlw"] {
+            assert packed(out, "demo", [good.clone(), spec.clone()]) == 2
+        }
+        assert packed(out, "../demo", [good.clone()]) == 2
+        assert packed(out, "demo", []) == 2
+        assert run_pack_cli(["pack", "--name"]) == 2
+        assert run_pack_cli(["pack", "--wat", "x"]) == 2
+        assert !std.sys.Fs.exists(out)?
+        assert packed(out, "demo", [good]) == 0
+        assert std.sys.Fs.exists("$out/libdemo.a")?
+    }
+}
+
+@timeout(ms: 60000)
+test "vendored sources reproduce certified text, constants, relocations and symbols" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_pack_vendor_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let src = """
+            rodata table: [u8; 5] = [1, 2, 3, 4, 5];
+            proc helper(x:u64)->u64 { return x + 1; }
+            export proc k(x:u64)->u64 { if x < 5 { return helper(u64(table[x])); } return 0; }
+            """
+        std.sys.write_text("$dir/unit.mlw", "target x86_64;\n$src")?
+        std.sys.write_text("$dir/arm.mlw", "target arm64;\n${src.replace("proc k(", "proc k_arm(")}")?
+        assert packed(dir, "demo", ["k:base:k:$dir/unit.mlw", "k:neon:k_arm:$dir/arm.mlw"], true) == 0
+        let _ = dispatch_run(dir, "ar", ["x", "libdemo.a"])?
+        let _ = dispatch_run(dir, "llvm-ar", ["x", "libdemo_arm64.a"])?
+        for unit in ["unit", "arm"] {
+            let target = if unit == "arm" { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
+            let _ = dispatch_run(dir, "clang", ["--target=$target", "-c", "$unit.S", "-o", "$unit.vendor.o"])?
+            for section in [".text", ".rodata"] {
+                for kind in ["o", "vendor.o"] {
+                    let _ = dispatch_run(dir, "llvm-objcopy", ["-O", "binary", "-j", section.clone(), "$unit.$kind", "$unit.$kind.bin"])?
+                }
+                let certified = std.sys.Fs.read("$dir/$unit.o.bin")?
+                let vendored = std.sys.Fs.read("$dir/$unit.vendor.o.bin")?
+                // The fingerprints follow the module's own constants.
+                assert !certified.is_empty() && vendored.slice(0, certified.len()) == certified
+                assert section == ".rodata" || vendored.len() == certified.len()
+            }
+            let relocations: Vec<Vec<str>> = []
+            for kind in ["o", "vendor.o"] {
+                let rows: Vec<str> = []
+                for line in dispatch_run(dir, "llvm-readelf", ["-rW", "$unit.$kind"])?.lines() {
+                    if line.contains(" R_") {
+                        let fields = line.split(" ").filter { f => !f.is_empty() }
+                        rows.push("${fields[0]} ${fields[2]} ${fields[4]} ${std.text.join(fields.slice(5, fields.len()), " ")}")
+                    }
+                }
+                relocations.push(rows)
+            }
+            assert relocations[0].len() >= 2 && relocations[0] == relocations[1]
+        }
+    }
+}
+
+/// `pack.tiers` holds the arguments that `build_pack.sh` passes.
+@timeout(ms: 120000)
+test "generated files in pkg/bytes and pkg/search match this compiler" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for name in ["bytes", "search"] {
+            let tmp = std.r#test.TempDir.with_prefix("mw_pack_pkg_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let pkg = "../pkg/$name"
+            let tiers: Vec<str> = []
+            for line in std.sys.Fs.read_text("$pkg/pack.tiers")?.lines() {
+                let parts = line.split(":")
+                let file = parts[parts.len() - 1].clone()
+                if file != "-" { parts[parts.len() - 1] = "$pkg/$file" }
+                tiers.push(std.text.join(parts, ":"))
+            }
+            assert packed(dir, "${name}_pack", tiers, true) == 0
+            let compared: u64 = 0
+            for entry in std.sys.Fs.list(dir)? {
+                let file = entry.name
+                // Archives are never committed. The packages declare their own services.
+                if file.ends_with(".a") || file.ends_with(".blood") || file.ends_with(".txt") { continue }
+                assert std.sys.Fs.read("$dir/$file")? == std.sys.Fs.read("$pkg/vendor/$file")?
+                compared += 1
+            }
+            assert compared == (if name == "bytes" { 6u64 } else { 9u64 })
+        }
+    }
 }

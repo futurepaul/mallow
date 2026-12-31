@@ -106,3 +106,19 @@ test "SWAR borrow-free count_byte parity on alternating needle and needle^1 byte
     assert avx512 == 100
     assert gpu == 100
 }
+
+test "GPU layer matches Scalar for haystacks at every 16-byte offset" {
+    let sb = std.bytes.Bytes.new()
+    for i in 0..200 {
+        sb.push_str("0123456789abcdef_row_")
+        sb.push_u64(i)
+        if i % 40 == 7 { sb.push_str("NEEDLE") }
+        sb.push_byte(10u8)
+    }
+    let ned = std.bytes.of_str("NEEDLE")
+    for off in 0u64..17 {
+        let hay = sb.view_of()[off..sb.len()]
+        let scalar = provide { Search.Scalar } { run_all_queries(hay, ned, 10u8) }
+        assert provide { Search.Gpu } { run_all_queries(hay, ned, 10u8) } == scalar
+    }
+}

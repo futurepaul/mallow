@@ -224,8 +224,18 @@ static int upload_cfg_u32_locked(CUdeviceptr d_cfg, uint32_t val) {
     return g_gpu.cuMemcpyHtoD(d_cfg, buf, sizeof(buf)) == CUDA_SUCCESS;
 }
 
+/*
+ * The kernels read the haystack with ld.global.v4.u32, which the compiler lists
+ * as requires_align16. A misaligned base traps on the device, so refuse to launch
+ * and let the caller use the CPU.
+ */
+static int hay_aligned16(CUdeviceptr d_hay) {
+    return (d_hay & 15u) == 0;
+}
+
 static int launch_count_resident_locked(CUdeviceptr d_hay, size_t hay_len, const uint8_t *host_tail,
                                         uint8_t needle, uint64_t *out_count) {
+    if (!hay_aligned16(d_hay)) return 0;
     size_t full16 = hay_len & ~(size_t)15;
     uint64_t total = 0;
     if (full16 > 0) {
@@ -265,6 +275,7 @@ static int launch_count_resident_locked(CUdeviceptr d_hay, size_t hay_len, const
 
 static int launch_memchr_resident_locked(CUdeviceptr d_hay, size_t hay_len, const uint8_t *host_tail,
                                          uint8_t needle, uint64_t *out_pos) {
+    if (!hay_aligned16(d_hay)) return 0;
     size_t full16 = hay_len & ~(size_t)15;
     if (full16 > 0) {
         size_t words = full16 >> 2;
@@ -318,6 +329,7 @@ static void build_prefix_target_mask(const uint8_t *needle, size_t nlen, uint32_
 
 static int launch_filter_resident_locked(CUdeviceptr d_hay, size_t padded_words, size_t blocks,
                                          const uint8_t *needle, size_t nlen) {
+    if (!hay_aligned16(d_hay)) return 0;
     if (!ensure_scratch_locked(0, blocks)) return 0;
     uint32_t target = 0, mask = 0;
     build_prefix_target_mask(needle, nlen, &target, &mask);
@@ -451,7 +463,7 @@ const char *mw_search_gpu_device_name(void) {
     return name;
 }
 
-int mw_gpu_try_count_byte(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
+bool mw_gpu_try_count_byte(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
     if (hay_len == 0) { *out = 0; return 1; }
     if (hay_len > MW_GPU_MAX_BYTES) return 0;
     pthread_mutex_lock(&g_gpu_mu);
@@ -468,7 +480,7 @@ int mw_gpu_try_count_byte(const uint8_t *hay, size_t hay_len, uint8_t needle, ui
     return ok;
 }
 
-int mw_gpu_try_memchr(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
+bool mw_gpu_try_memchr(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
     if (hay_len == 0) { *out = 0; return 1; }
     if (hay_len > MW_GPU_MAX_BYTES) return 0;
     pthread_mutex_lock(&g_gpu_mu);
@@ -485,7 +497,7 @@ int mw_gpu_try_memchr(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64
     return ok;
 }
 
-int mw_gpu_try_find_literal(const uint8_t *hay, size_t hay_len,
+bool mw_gpu_try_find_literal(const uint8_t *hay, size_t hay_len,
                             const uint8_t *needle, size_t nlen, uint64_t *out) {
     if (nlen == 0) { *out = 0; return 1; }
     if (nlen > hay_len) { *out = (uint64_t)hay_len; return 1; }
@@ -507,7 +519,7 @@ int mw_gpu_try_find_literal(const uint8_t *hay, size_t hay_len,
     return ok;
 }
 
-int mw_gpu_try_count_matching_lines(const uint8_t *hay, size_t hay_len,
+bool mw_gpu_try_count_matching_lines(const uint8_t *hay, size_t hay_len,
                                     const uint8_t *needle, size_t nlen, uint64_t *out) {
     if (hay_len == 0) { *out = 0; return 1; }
     if (nlen > hay_len) { *out = 0; return 1; }
@@ -648,16 +660,16 @@ uint64_t mw_gpu_haystack_count_matching_lines(mw_gpu_haystack_t *h, const uint8_
 
 int mw_search_gpu_available(void) { return 0; }
 const char *mw_search_gpu_device_name(void) { return ""; }
-int mw_gpu_try_count_byte(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
+bool mw_gpu_try_count_byte(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
     (void)hay; (void)hay_len; (void)needle; (void)out; return 0;
 }
-int mw_gpu_try_memchr(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
+bool mw_gpu_try_memchr(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out) {
     (void)hay; (void)hay_len; (void)needle; (void)out; return 0;
 }
-int mw_gpu_try_find_literal(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out) {
+bool mw_gpu_try_find_literal(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out) {
     (void)hay; (void)hay_len; (void)needle; (void)nlen; (void)out; return 0;
 }
-int mw_gpu_try_count_matching_lines(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out) {
+bool mw_gpu_try_count_matching_lines(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out) {
     (void)hay; (void)hay_len; (void)needle; (void)nlen; (void)out; return 0;
 }
 mw_gpu_haystack_t *mw_gpu_haystack_create(const uint8_t *hay, size_t hay_len) {

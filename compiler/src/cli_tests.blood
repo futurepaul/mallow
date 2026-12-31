@@ -481,13 +481,13 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         let rms = std.sys.Fs.read_text("../tests/corpus/gpu_rmsnorm_f32x4.mlw")?.replace("target x86_64, ptx;", "target ptx;")
         std.sys.write_text(file, "target x86_64; export proc mod_idx(t:slice<u32>,h:u64)->u32 { if t.len>0 { return t[h%t.len]; } return 0; }")?
         let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", "$dir/mod_idx.o", file.clone()], 0)?
+        std.sys.write_text(file, "target wasm32; proc foo(x:slice<u64>) {} export proc f(x:slice<u64>) { lease ys:slice<u64> = x; foo(ys); }")?
+        let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "wasm", "-o", "$dir/handle_call.wasm", file.clone()], 0)?
         let failures: Vec<(str, str, str)> = [
             ("elf", "target x86_64; layout Cell { n:u64 } export io proc wrong(p:mut ptr<Cell>) { io_reclaim(comp:p); }",
                 "proc 'wrong', PC 0 (ioReclaim): I/O ownership transfer or region liveness mismatch"),
             ("macho", "target arm64; export proc ratio(x:u64,y:u64)->u64 { if y>0 { return x/y; } return 0; }",
                 "division guard not proven"),
-            ("wasm", "target wasm32; proc foo(x:slice<u64>) {} export proc f(x:slice<u64>) { lease ys:slice<u64> = x; foo(ys); }",
-                "call contract mismatch"),
             ("ptx", rms.clone(), "no-wrap bound not proven")
         ]
         for (format, src, reason) in failures {

@@ -13,6 +13,9 @@ def signed (bits x : Nat) : Int := if x < 2^(bits-1) then x else (x : Int) - 2^b
 def fpValue (x : Nat) := Float32.ofBits x.toUInt32
 def fpBits (x : Float32) : Value := ⟨.f32, x.toBits.toNat⟩
 
+def doubleValue (x : Nat) := Float.ofBits x.toUInt64
+def doubleBits (x : Float) : Value := ⟨.f64, x.toBits.toNat⟩
+
 structure Span where
   base : Nat
   len : Nat
@@ -42,6 +45,9 @@ structure Activation where
   locals : List Value
   stack : List Value := []
   labels : List Label := []
+  -- Length of the definitely initialized prefix of this activation's frame.
+  frameSize : Nat := 0
+  initialized : Nat := 0
   todo : List WasmInsn
 
 structure WasmMachine extends Activation where
@@ -76,7 +82,7 @@ structure MemWF (p : Policy) (c : Contract) (s : WasmMachine) : Prop where
     (g.region.span s).disjoint ⟨d.addr, d.bytes.length⟩
 
 inductive Trap where
-  | explicit | bounds | zero | overflow | badConversion | malformed
+  | explicit | bounds | zero | overflow | uninitialized | malformed
   deriving Repr, DecidableEq
 
 abbrev Exec := Except Trap
@@ -142,20 +148,58 @@ def floatBin (op : FBin) (a b : Float32) : Value :=
       ⟨.f32, (if op == .min then a.toBits ||| b.toBits else a.toBits &&& b.toBits).toNat⟩
     else fpBits (if (a < b) == (op == .min) then a else b)
 
-def unary (op : Unary) (x : Nat) : Exec Value := do
-  let f := fpValue x
+def doubleBin (op : FBin) (a b : Float) : Value :=
   match op with
-  | .eqz _ => return truth (x == 0)
-  | .wrap => return word .w32 x
-  | .extend sign => return word .w64 (if sign then signed 32 x else x)
-  | .neg => return ⟨.f32, x ^^^ 0x80000000⟩
-  | .sqrt => return fpBits f.sqrt
-  | .convert w sign =>
-    return fpBits (if sign then (signed w.bits x).toInt64.toFloat32 else x.toUInt64.toFloat32)
-  | .trunc w sign =>
-    let limit : Float32 := (2 : Float32) ^ ((w.bits - (if sign then 1 else 0)).toUInt64.toFloat32)
-    if f.isNaN || f ≥ limit || (if sign then f < -limit else f ≤ -1) then throw .badConversion
-    return word w (if sign then f.toInt64.toInt else f.toUInt64.toNat)
+  | .add => doubleBits (a+b)
+  | .sub => doubleBits (a-b)
+  | .mul => doubleBits (a*b)
+  | .div => doubleBits (a/b)
+  | .eq => truth (a == b)
+  | .ne => truth (a != b)
+  | .lt => truth (a < b)
+  | .le => truth (a ≤ b)
+  | .gt => truth (a > b)
+  | .ge => truth (a ≥ b)
+  | .min | .max =>
+    if a.isNaN || b.isNaN then doubleBits (a+b)
+    else if a == b then
+      ⟨.f64, (if op == .min then a.toBits ||| b.toBits else a.toBits &&& b.toBits).toNat⟩
+    else doubleBits (if (a < b) == (op == .min) then a else b)
+
+/-- Wasm trunc_sat. Widening binary32 is exact. The Lean fixed-width
+    conversions clamp infinities and out-of-range values and truncate toward zero. -/
+def saturate (d : Word) (sign : Bool) (x : Float) : Value :=
+  if x.isNaN then word d 0 else
+  word d <| match d, sign with
+    | .w32, true => x.toInt32.toInt
+    | .w32, false => x.toUInt32.toNat
+    | .w64, true => x.toInt64.toInt
+    | .w64, false => x.toUInt64.toNat
+
+def unary (op : Unary) (x : Nat) : Value :=
+  let f := fpValue x
+  let d := doubleValue x
+  match op with
+  | .eqz _ => truth (x == 0)
+  | .wrap => word .w32 x
+  | .extend sign => word .w64 (if sign then signed 32 x else x)
+  | .fp w .neg => ⟨w.fty, x ^^^ (1 <<< (w.bits-1))⟩
+  | .fp .w32 .sqrt => fpBits f.sqrt
+  | .fp .w32 .ceil => fpBits f.ceil
+  | .fp .w32 .floor => fpBits f.floor
+  | .fp .w32 .trunc => fpBits (if f < 0 then f.ceil else f.floor)
+  | .fp .w64 .sqrt => doubleBits d.sqrt
+  | .fp .w64 .ceil => doubleBits d.ceil
+  | .fp .w64 .floor => doubleBits d.floor
+  | .fp .w64 .trunc => doubleBits (if d < 0 then d.ceil else d.floor)
+  | .promote => doubleBits f.toFloat
+  | .demote => fpBits d.toFloat32
+  | .reinterpret w toFloat => ⟨if toFloat then w.fty else w.ty, x⟩
+  | .convert .w32 w sign =>
+    fpBits (if sign then (signed w.bits x).toInt64.toFloat32 else x.toUInt64.toFloat32)
+  | .convert .w64 w sign =>
+    doubleBits (if sign then (signed w.bits x).toInt64.toFloat else x.toUInt64.toFloat)
+  | .sat w src sign => saturate w sign (if src == .w32 then f.toFloat else d)
 
 def vector (op : VecBin) (x y : Nat) : Value :=
   let lane := fun (a b : Nat) =>
@@ -177,12 +221,29 @@ def vector (op : VecBin) (x y : Nat) : Value :=
 def Span.permits (r : Span) (addr n : Nat) : Bool :=
   r.base ≤ addr && addr + n ≤ r.base + r.len
 
+/-- Bounds use full-width unsigned indices before any i32 address calculation. -/
+def validViews (len lo hi lo' hi' : Nat) : Bool :=
+  lo ≤ hi && hi ≤ len && lo' ≤ hi' && hi' ≤ len && (hi ≤ lo' || hi' ≤ lo)
+
+def initializedRead (s : WasmMachine) (cap : Option (Region × Nat)) (addr n : Nat) : Bool :=
+  match cap with
+  | some (.frame _, _) => (Span.mk (s.localBits s.f.fp) s.initialized).permits addr n
+  | _ =>
+    -- Even uncertified raw loads cannot bypass the uninitialized suffix
+    -- by omitting the frame annotation.
+    let fp := s.localBits s.f.fp
+    s.frameSize ≤ s.initialized || addr + n ≤ fp + s.initialized || fp + s.frameSize ≤ addr
+
+def zeroFrame (s : WasmMachine) (n : Nat) : WasmMachine :=
+  { s with initialized := n, mem := s.mem.store (s.localBits s.f.fp) n 0 }
+
 def access (s : WasmMachine) (op : MemOp) (off : Nat) (cap : Option (Region × Nat))
     (addr data : Nat) : Exec WasmMachine := do
   if let some (r, slack) := cap then
     unless (r.span s).permits addr slack do throw .explicit
   if addr + off + op.bytes > s.mem.size then throw .bounds
   if op.write then return { s with mem := s.mem.store (addr+off) op.bytes data }
+  unless initializedRead s cap (addr+off) op.bytes do throw .uninitialized
   let x := s.mem.load (addr+off) op.bytes
   let v := if op == .load8S || op == .load16S then word .w32 (signed (8*op.bytes) x)
            else ⟨op.ty, x⟩
@@ -218,6 +279,12 @@ def finish (s : WasmMachine) : Exec WasmMachine := do
   | [] => return { s with done := true, stack := values }
   | a :: rest => return { toActivation := { a with stack := values ++ a.stack }, mem := s.mem, calls := rest }
 
+def callState (s : WasmMachine) (f : Func) : WasmMachine :=
+  let n := f.sig.args.length
+  let a := { s.toActivation with stack := s.stack.drop n }
+  let locals := (s.stack.take n).reverse ++ f.locals.map (fun t => Value.mk t 0)
+  { f, locals, todo := f.code, mem := s.mem, calls := a :: s.calls }
+
 /-- Operand stack is top-first. The certified subset uses empty block
     signatures, empty stacks at branches and a single mutable global. -/
 def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
@@ -243,12 +310,7 @@ def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
     let s := { s with stack := s.stack.tail }
     if (← fetch x).bits == 0 then return s else branch s d
   | .ret => finish s
-  | .call idx =>
-    let f ← fetch m.funcs[idx]?
-    let n := f.sig.args.length
-    let a := { s.toActivation with stack := s.stack.drop n }
-    let locals := (s.stack.take n).reverse ++ f.locals.map (fun t => Value.mk t 0)
-    return { f, locals, todo := f.code, mem := s.mem, calls := a :: s.calls }
+  | .call idx => return callState s (← fetch m.funcs[idx]?)
   | .drop => return { s with stack := s.stack.tail }
   | .select =>
     let v ← fetch (if (← fetch x).bits == 0 then y else s.stack[2]?)
@@ -261,20 +323,21 @@ def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
   | .globalSet => return { s with mem.sp := (← fetch x).bits, stack := s.stack.tail }
   | .iconst w n => return push (word w n)
   | .fconst bits => return push ⟨.f32, bits.toNat⟩
-  | .unary op => return { s with stack := (← unary op (← fetch x).bits) :: s.stack.tail }
+  | .dconst bits => return push ⟨.f64, bits.toNat⟩
+  | .unary op => return { s with stack := (unary op (← fetch x).bits) :: s.stack.tail }
   | .bin w op => return bin (alu w op (← fetch y).bits (← fetch x).bits)
   | .cmp w op => return bin (comparison w op (← fetch y).bits (← fetch x).bits)
   | .quot w op g => return bin (← divide w op g (← fetch y).bits (← fetch x).bits)
-  | .checkedTrunc w sign =>
-    let x ← fetch x
-    match unary (.trunc w sign) x.bits with
-    | .error _ => throw .explicit
-    | .ok v => return { s with stack := v :: s.stack.tail }
   | .divConst w op k =>
     let v ← divide w op false (← fetch x).bits (word w k).bits
     return { s with stack := v :: s.stack.tail }
-  | .float op => return bin (floatBin op (fpValue (← fetch y).bits) (fpValue (← fetch x).bits))
+  | .float .w64 op => return bin (doubleBin op (doubleValue (← fetch y).bits) (doubleValue (← fetch x).bits))
+  | .float .w32 op => return bin (floatBin op (fpValue (← fetch y).bits) (fpValue (← fetch x).bits))
   | .vector op => return bin (vector op (← fetch y).bits (← fetch x).bits)
+  | .views len =>
+    unless validViews (s.localBits len) (← fetch s.stack[3]?).bits
+        (← fetch s.stack[2]?).bits (← fetch y).bits (← fetch x).bits do throw .explicit
+    return { s with stack := s.stack.drop 4 }
   | .mem op off cap =>
     let addr ← fetch (if op.write then y else x)
     let rest := s.stack.drop (if op.write then 2 else 1)
@@ -282,7 +345,10 @@ def step (m : WasmModule) (s : WasmMachine) : Exec WasmMachine := do
   | .enter size floor =>
     if s.mem.sp < size + floor then throw .explicit
     let sp := s.mem.sp-size
-    return { s with mem.sp := sp, locals := s.locals.set s.f.fp (word .w32 sp) }
+    return { s with frameSize := size, initialized := 0, mem.sp := sp, locals := s.locals.set s.f.fp (word .w32 sp) }
+  | .zeroFrame size =>
+    if s.localBits s.f.fp + size > s.mem.size then throw .bounds
+    return zeroFrame s size
   | .leave size => return { s with mem.sp := s.localBits s.f.fp + size }
 
 def initialMemory (m : WasmModule) : Memory :=

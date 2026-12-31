@@ -37,7 +37,7 @@ private def simdPolicy := simple "twice"
   { sig := ⟨[.i32,.i32], none⟩, grants := [⟨.slice 0 1 16,true⟩] }
 
 private def sample (code : List WasmInsn) : WasmModule :=
-  ⟨16, [⟨⟨[],some .i32⟩, [.i32,.i32,.i32,.i64,.f32,.i64], code ++ [.end]⟩], [("sample",0)], []⟩
+  ⟨16, [⟨⟨[],some .i32⟩, [.i32,.i32,.i32,.i64,.f32,.i64,.f64,.i64,.i64], code ++ [.end]⟩], [("sample",0)], []⟩
 
 private def sampleOK (code : List WasmInsn) :=
   let p := simple "sample" (scalar [] .i32)
@@ -72,6 +72,15 @@ private def writeHandle := { readHandle with grants := [⟨readBytes.region,true
 #guard !callOK writeHandle
   { scalar [.i32,.i32,.i32,.i32] .i32 with grants := [⟨.slice 0 1 1,true⟩,⟨.slice 2 3 1,true⟩] }
   [some 1,some 0,some 1,some 0]
+
+#guard callOK readHandle
+  { scalar [.i32,.i32,.i32,.i32] .i32 with grants := [readBytes,⟨.slice 2 3 1,false⟩] }
+  [some 1,some 0,some 1,some 0]
+#guard !validViews 10 0 6 5 10
+#guard !validViews 10 0 4 5 11
+#guard validViews 10 4 10 0 4
+#guard !checkAccess { readHandle with grants := [⟨.slice 0 1 8,false⟩] }
+  .loadD 0 (some (.slice 0 1 8,4))
 
 private def certWire (m : WasmModule) : ByteArray :=
   ⟨([0x4d,0x57,0x43,1] ++ encodeBodies m.funcs).toArray⟩
@@ -145,6 +154,55 @@ private def rejectUnsafe (policy : ByteArray) (p : Policy) (m : WasmModule) : IO
       unless checkWasmObjectStatus policy (certWire changed) bytes == 1 do
         throw (IO.userError s!"expected safety rejection for unguarded function {k}")
 
+/-- Require a safety rejection after independently re-encoding both the
+    certificate and the module. Syntax failures are not negative controls. -/
+private def rejectBody (policy : ByteArray) (p : Policy) (m : WasmModule)
+    (k : Nat) (code : List WasmInsn) (reason : String) : IO Unit := do
+  let some f := m.funcs[k]? | throw (IO.userError "missing fixture function")
+  let changed := { m with funcs := m.funcs.set k { f with code } }
+  let bytes := encode changed
+  let cert := certWire changed
+  unless parse p bytes == some changed && decodeWasmCert p cert == some changed &&
+      checkWasmObjectStatus policy cert bytes == 1 &&
+      (explainWasmObject policy cert bytes).contains reason do
+    throw (IO.userError s!"expected {reason}, got {explainWasmObject policy cert bytes}")
+
+private def lockstepChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
+  if let some k := m.exports.lookup "transfer" then
+    let some f := m.funcs[k]? | throw (IO.userError "missing transfer")
+    let some (.call idx) := f.code.find? (fun i => i matches .call _) |
+      throw (IO.userError "missing call")
+    -- Swap disjoint grants so the read-only one occupies the writable slot.
+    rejectBody policy p m k [.get 2,.get 3,.get 0,.get 1,.call idx,.ret,.end] "call contract"
+    -- Duplicate the writable grant, with one copy downgraded to read-only.
+    rejectBody policy p m k [.get 2,.get 3,.get 2,.get 3,.call idx,.ret,.end] "call contract"
+    checkExecution m "nested" [i32 4096, i32 1] [81]
+    checkExecution m "share" [word .w64 1, i32 4096, i32 6] [4]
+  if let some k := m.exports.lookup "doubles" then
+    -- One past the last element, without the required eight-byte guard.
+    rejectBody policy p m k [.get 0,.get 1,.iconst .w32 8,.bin .w32 .mul,
+      .bin .w32 .add,.mem .loadD 0 none,.ret,.end] "memory bounds"
+    checkExecution m "literal" [] [0x3ff0000000000001]
+    checkExecution m "round64" [word .w64 0x7ff0000000000001] [0x7ff0000000000001]
+    checkExecution m "f64_i32" [⟨.f64,0x7ff8000000000001⟩] [0]
+    checkExecution m "f64_u64" [⟨.f64,0x7ff0000000000000⟩] [2^64-1]
+    checkExecution m "f64_ne" [⟨.f64,0x7ff8000000000001⟩,doubleBits 0] [1]
+  if let some k := m.exports.lookup "leak1" then
+    let some f := m.funcs[k]? | throw (IO.userError "missing leak1")
+    let code := f.code.filter (fun i => !(i matches .zeroFrame _))
+    rejectBody policy p m k code "frame initialization"
+    let short := f.code.map fun i => match i with
+      | .zeroFrame n => WasmInsn.zeroFrame (n-1)
+      | _ => i
+    rejectBody policy p m k short "frame initialization"
+    let changed := { m with funcs := m.funcs.set k { f with code := short } }
+    let result : Exec (Option WasmMachine) := do
+      let s ← start changed (initialMemory changed) "leak1" [i32 63]
+      run changed s 1000
+    unless result matches .error .uninitialized do
+      throw (IO.userError "one missing initialized byte did not trap in the machine")
+    checkExecution m "leak1" [i32 63] [0]
+
 /-- Read all three artifacts independently. For the small fixtures also
     compare the compiler's source contracts against handwritten oracles. -/
 def exercise (dir : System.FilePath) (name : String) (oracle : Option Policy := none) : IO Unit := do
@@ -170,6 +228,7 @@ def exercise (dir : System.FilePath) (name : String) (oracle : Option Policy := 
     throw (IO.userError s!"{path}: module mismatch {repr m.exports}, {repr m.segments}")
   unless checkWasmObjectStatus policy cert (bytes.set! 0 1) == 1 do
     throw (IO.userError s!"{path}: accepted object mutation")
+  lockstepChecks policy p m
   if oracle.isNone then
     IO.println s!"{path}: {m.funcs.length} functions certified"
     return
@@ -193,7 +252,8 @@ def runFixtures (dir : System.FilePath) : IO Unit := do
   for (name,p) in [("find_byte",findPolicy), ("paeth_select",paethPolicy), ("suite",testPolicy),
                     ("simd",simdPolicy)] do
     exercise dir name (some p)
-  for name in ["select","search","tree","pool","codec","raytracer"] do exercise dir name
+  for name in ["select","search","tree","pool","codec","raytracer",
+      "calls","floats","slot_uninit","d_split","split_views"] do exercise dir name
   IO.println "WASM_OBJECT_OK"
 
 end MallowCert.Wasm

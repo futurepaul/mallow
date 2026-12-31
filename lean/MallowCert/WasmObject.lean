@@ -20,6 +20,7 @@ private def val : WasmValType → UInt8
   | .i32 => 0x7f
   | .i64 => 0x7e
   | .f32 => 0x7d
+  | .f64 => 0x7c
   | .v128 => 0x7b
 
 private def iop (w : Word) (b : UInt8) : UInt8 := if w == .w32 then b else b+0x12
@@ -34,14 +35,21 @@ private def cmpCode : Cmp → UInt8
   | .gtS => 0x4a | .gtU => 0x4b | .leS => 0x4c | .leU => 0x4d
   | .geS => 0x4e | .geU => 0x4f
 
-private def unaryCode : Unary → UInt8
-  | .eqz .w32 => 0x45 | .eqz .w64 => 0x50
-  | .neg => 0x8c | .sqrt => 0x91 | .wrap => 0xa7
-  | .extend s => if s then 0xac else 0xad
-  | .trunc .w32 s => if s then 0xa8 else 0xa9
-  | .trunc .w64 s => if s then 0xae else 0xaf
-  | .convert .w32 s => if s then 0xb2 else 0xb3
-  | .convert .w64 s => if s then 0xb4 else 0xb5
+private def unaryCode : Unary → Bytes
+  | .eqz .w32 => [0x45] | .eqz .w64 => [0x50]
+  | .wrap => [0xa7]
+  | .extend s => [if s then 0xac else 0xad]
+  | .fp w op =>
+    let code : UInt8 := match op with
+      | .neg => 0x8c | .sqrt => 0x91 | .ceil => 0x8d | .floor => 0x8e | .trunc => 0x8f
+    [if w == .w32 then code else code+14]
+  | .convert d w sign =>
+    [(if d == .w32 then 0xb2 else 0xb7) + (if w == .w32 then 0 else 2) + (if sign then 0 else 1)]
+  | .sat d w sign =>
+    [0xfc, (if d == .w32 then 0 else 4) + (if w == .w32 then 0 else 2) + (if sign then 0 else 1)]
+  | .promote => [0xbb]
+  | .demote => [0xb6]
+  | .reinterpret w toFloat => [(if toFloat then 0xbe else 0xbc) + (if w == .w32 then 0 else 1)]
 
 private def fop : FBin → UInt8
   | .add => 0x92 | .sub => 0x93 | .mul => 0x94 | .div => 0x95
@@ -56,6 +64,7 @@ private def memCode : MemOp → Bytes
   | .load8S => [0x2c] | .load8U => [0x2d] | .load16S => [0x2e] | .load16U => [0x2f]
   | .load32 => [0x28] | .load64 => [0x29] | .loadF => [0x2a] | .loadV => [0xfd,0]
   | .store8 => [0x3a] | .store16 => [0x3b] | .store32 => [0x36] | .store64 => [0x37]
+  | .loadD => [0x2b] | .storeD => [0x39]
   | .storeF => [0x38] | .storeV => [0xfd,11]
 
 private def divCode : DivOp → UInt8
@@ -94,12 +103,15 @@ private def divGuard (fp : Nat) (w : Word) (op : DivOp) : Bytes :=
 private def fconst (x : UInt32) : Bytes :=
   0x43 :: (List.range 4).map fun i => (x.toNat >>> (8*i)).toUInt8
 
-private def truncGuard (fp : Nat) (w : Word) (sign : Bool) : Bytes :=
-  let tmp := scratch fp .f32
-  let limit := ((127 + w.bits - (if sign then 1 else 0)) <<< 23).toUInt32
-  [1,0x22] ++ uleb tmp ++ fconst (if sign then limit ||| 0x80000000 else 0xbf800000) ++
-    [if sign then 0x60 else 0x5e] ++ readLocal tmp ++ fconst limit ++ [0x5d,0x71,0x45] ++
-    trapIf ++ readLocal tmp ++ [unaryCode (.trunc w sign)]
+private def viewGuard (fp len : Nat) : Bytes :=
+  let a := fp+3
+  let b := fp+5
+  let c := fp+7
+  let d := fp+8
+  let gt := fun i j => readLocal i ++ readLocal j ++ [0x56]
+  let bad := fun i j => gt i j ++ readLocal j ++ readLocal len ++ [0xad,0x56,0x72]
+  [1,1,1] ++ writeLocal d ++ writeLocal c ++ writeLocal b ++ writeLocal a ++
+    bad a b ++ bad c d ++ [0x72] ++ gt b c ++ gt d a ++ [0x71,0x72] ++ trapIf
 
 def encodeInsn (fp : Nat) : WasmInsn → Bytes
   | .unreachable => [0] | .block => [2,0x40] | .loop => [3,0x40] | .ifThen => [4,0x40]
@@ -109,14 +121,16 @@ def encodeInsn (fp : Nat) : WasmInsn → Bytes
   | .globalGet => [0x23,0] | .globalSet => [0x24,0]
   | .iconst w x => iconst w x
   | .fconst x => fconst x
-  | .checkedTrunc w sign => truncGuard fp w sign
+  | .dconst x => 0x44 :: (List.range 8).map fun i => (x.toNat >>> (8*i)).toUInt8
   | .bin w op => [iop w (binCode op)]
   | .cmp w op => [cmpCode op + (if w == .w32 then 0 else 11)]
-  | .unary op => [unaryCode op]
-  | .float op => [fop op]
+  | .unary op => unaryCode op
+  | .float .w32 op => [fop op]
+  | .float .w64 op => [fop op + (if fop op < 0x80 then 6 else 14)]
   | .vector op => 0xfd :: uleb (vop op)
   | .quot w op g => (if g then divGuard fp w op else []) ++ [iop w (divCode op)]
   | .divConst w op k => [1] ++ iconst w k ++ [iop w (divCode op)]
+  | .views len => viewGuard fp len
   | .mem op off bound =>
     (match bound with
       | none => []
@@ -124,6 +138,7 @@ def encodeInsn (fp : Nat) : WasmInsn → Bytes
   | .enter n floor =>
     [1,0x23,0] ++ addrConst n ++ [0x49,0x23,0] ++ addrConst n ++ [0x6b,0x22] ++
     uleb fp ++ addrConst floor ++ [0x49,0x72] ++ trapIf ++ readLocal fp ++ [0x24,0]
+  | .zeroFrame n => [1,1] ++ readLocal fp ++ addrConst 0 ++ addrConst n ++ [0xfc,11,0]
   | .leave n => [1] ++ readLocal fp ++ addrConst n ++ [0x6a,0x24,0]
 
 private def sized (bs : Bytes) := uleb bs.length ++ bs
@@ -209,7 +224,7 @@ def readVec {α} (r : Reader α) : Reader (List α) := do many (← readU) r
 
 private def readVal : Reader WasmValType := do
   let b ← byte
-  let some t := [WasmValType.i32, .i64, .f32, .v128].find? (fun t => val t == b) | failure
+  let some t := [WasmValType.i32, .i64, .f32, .f64, .v128].find? (fun t => val t == b) | failure
   return t
 
 def readSig : Reader Signature := do
@@ -228,16 +243,18 @@ private def readInit : Reader Nat := do
 private def words := [Word.w32, .w64]
 private def divs := [DivOp.divS, .divU, .remS, .remU]
 private def memOps := [MemOp.load8S, .load8U, .load16S, .load16U, .load32, .load64, .loadF,
-  .loadV, .store8, .store16, .store32, .store64, .storeF, .storeV]
+  .loadD, .storeD, .loadV, .store8, .store16, .store32, .store64, .storeF, .storeV]
 
 private def fixed : List WasmInsn :=
   [.unreachable, .block, .loop, .ifThen, .otherwise, .end, .ret, .drop, .select, .globalGet, .globalSet,
-   .unary .neg, .unary .sqrt, .unary .wrap, .unary (.extend true), .unary (.extend false)] ++
-  [.add, .sub, .mul, .div, .min, .max, .eq, .ne, .lt, .gt, .le, .ge].map WasmInsn.float ++
+   .unary .promote, .unary .demote, .unary .wrap, .unary (.extend true), .unary (.extend false)] ++
   [.and, .or, .xor, .add32, .sub32, .mul32, .addF, .subF, .mulF, .divF].map WasmInsn.vector ++
   words.flatMap fun w =>
-    [.unary (.eqz w), .unary (.convert w true), .unary (.convert w false),
-     .unary (.trunc w true), .unary (.trunc w false)] ++
+    [.unary (.eqz w), .unary (.reinterpret w true), .unary (.reinterpret w false)] ++
+    (words.flatMap fun src => [.unary (.convert w src true), .unary (.convert w src false),
+      .unary (.sat w src true), .unary (.sat w src false)]) ++
+    [.neg, .sqrt, .ceil, .floor, .trunc].map (fun op => WasmInsn.unary (.fp w op)) ++
+    [.add, .sub, .mul, .div, .min, .max, .eq, .ne, .lt, .gt, .le, .ge].map (WasmInsn.float w) ++
     [.add, .sub, .mul, .and, .or, .xor, .shl, .shrS, .shrU].map (WasmInsn.bin w) ++
     [.eq, .ne, .ltS, .ltU, .gtS, .gtU, .leS, .leU, .geS, .geU].map (WasmInsn.cmp w) ++
     divs.map fun d => .quot w d false
@@ -246,9 +263,10 @@ private def fixedTable := fixed.map fun i => (encodeInsn 0 i, i)
 
 private def macros (p : Policy) (c : Contract) (fp : Nat) : List (Bytes × WasmInsn) :=
   let xs : List WasmInsn := [.enter c.frame p.floor, .leave c.frame] ++
-    (words.flatMap fun w => [WasmInsn.checkedTrunc w true, .checkedTrunc w false] ++
-      divs.map fun d => WasmInsn.quot w d true) ++
-    c.grants.flatMap fun g => memOps.map fun op => WasmInsn.mem op 0 (some (g.region, op.bytes))
+    (words.flatMap fun w => divs.map fun d => WasmInsn.quot w d true) ++
+    c.grants.flatMap fun g =>
+      (match g.region with | .slice _ n _ => [.views n] | _ => []) ++
+      memOps.map fun op => WasmInsn.mem op 0 (some (g.region, op.bytes))
   xs.map fun i => (encodeInsn fp i, i)
 
 private def lookupInsn (table : List (Bytes × WasmInsn)) : Reader WasmInsn := do
@@ -257,7 +275,7 @@ private def lookupInsn (table : List (Bytes × WasmInsn)) : Reader WasmInsn := d
   set (xs.drop bs.length)
   return i
 
-private def readInsn (ms : List (Bytes × WasmInsn)) : Reader WasmInsn := do
+private def readInsn (fp : Nat) (ms : List (Bytes × WasmInsn)) : Reader WasmInsn := do
   let xs ← get
   let b ← byte
   if b == 12 then return .br (← readU)
@@ -271,7 +289,17 @@ private def readInsn (ms : List (Bytes × WasmInsn)) : Reader WasmInsn := do
   if b == 67 then
     let bs ← many 4 byte
     return .fconst (bs.foldr (fun x n => x.toUInt32 + (n <<< 8)) 0)
+  if b == 68 then
+    let bs ← many 8 byte
+    return .dconst (bs.foldr (fun x n => x.toUInt64 + (n <<< 8)) 0)
   if b == 1 then
+    -- Decode the actual fill count independently. A short fill is a
+    -- well-formed instruction that must fail definite initialization.
+    if xs[1]? == some 1 && xs[2]? == some 0x20 then
+      expect ([1] ++ readLocal fp ++ addrConst 0 ++ [0x41])
+      let n := (word .w32 (← readS .w32)).bits
+      expect [0xfc,11,0]
+      return .zeroFrame n
     let next := xs[1]?
     if next == some 65 || next == some 66 then
       let w := if (← byte) == 65 then Word.w32 else .w64
@@ -296,7 +324,7 @@ def readBody (p : Policy) (c : Contract) (sig : Signature) : Reader Func := do
   let mut code := []
   for _i in [:(← get).length] do
     if (← get).isEmpty then break
-    code := (← readInsn ms) :: code
+    code := (← readInsn f.fp ms) :: code
   return { f with code := code.reverse }
 
 private def readExports : Reader (List (String × Nat)) := do

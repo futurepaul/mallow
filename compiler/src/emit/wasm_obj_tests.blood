@@ -50,6 +50,87 @@ priv fn wasm_object_suite() -> str {
     """
 }
 
+priv fn wasm_call_suite() -> str {
+    """
+    target wasm32;
+    layout Box { value: f64, }
+    proc sum_pair(n: u64, a: slice<u8>, b: slice<u8>) -> u32 {
+        if n < a.len && n < b.len { return u32(a[n]) + u32(b[n]); }
+        return 0;
+    }
+    proc transfer_byte(a: slice<u8>, b: mut slice<u8>) {
+        if a.len > 0 && b.len > 0 { b[0] = a[0]; }
+    }
+    export proc share(n: u64, s: slice<u8>) -> u32 {
+        lease alias: slice<u8> = s;
+        return sum_pair(n, s, alias);
+    }
+    export proc transfer(a: slice<u8>, b: mut slice<u8>) {
+        transfer_byte(a, b);
+    }
+    proc inner(s: mut slice<u8>) -> u32 {
+        slot child: [u32; 4];
+        if s.len > 0 { s[0] = 7; }
+        return child[3];
+    }
+    export proc nested(s: mut slice<u8>) -> u32 {
+        slot outer: [u32; 4];
+        outer[3] = 81;
+        lease zero: u32 = inner(s);
+        return outer[3] + zero;
+    }
+    proc transfer_box(a: ptr<Box>, b: mut ptr<Box>) {
+        b.value = a.value + 1.25;
+    }
+    export proc fields(a: ptr<Box>, b: mut ptr<Box>) -> f64 {
+        transfer_box(a, b);
+        return b.value;
+    }
+    proc transfer_pool(a: pool<Box>, b: mut pool<Box>) {
+        for i in 0..b.len {
+            if i < a.len { b[index<Box>(i)].value = a[index<Box>(i)].value; }
+        }
+    }
+    export proc pools(a: pool<Box>, b: mut pool<Box>) { transfer_pool(a, b); }
+    """
+}
+
+priv fn wasm_float_suite() -> str {
+    let src = """
+    target wasm32;
+    export proc doubles(s: mut slice<f64>, x: f64) -> f64 {
+        if s.len > 1 { s[1] = s[0] + x; return s[1]; }
+        return 0.0;
+    }
+    export proc literal() -> f64 { return 1.0000000000000002; }
+    export proc promote(x: f32) -> f64 { return f64(x); }
+    export proc demote(x: f64) -> f32 { return f32(x); }
+    export proc round64(x: u64) -> u64 { return f64_to_bits(f64_from_bits(x)); }
+    export proc round32(x: u32) -> u32 { return f32_to_bits(f32_from_bits(x)); }
+    """
+    for t in ["f32", "f64"] {
+        for (name, op) in [("eq", "=="), ("ne", "!="), ("lt", "<"), ("gt", ">"), ("le", "<="), ("ge", ">=")] {
+            src.push(" export proc ${t}_$name(x: $t, y: $t) -> bool { return x $op y; }")
+        }
+        for (name, op) in [("add", "+"), ("sub", "-"), ("mul", "*"), ("div", "/")] {
+            src.push(" export proc ${t}_$name(x: $t, y: $t) -> $t { return x $op y; }")
+        }
+        for name in ["min", "max"] {
+            src.push(" export proc ${t}_$name(x: $t, y: $t) -> $t { return $name(x, y); }")
+        }
+        for name in ["sqrt", "floor", "ceil", "trunc"] {
+            src.push(" export proc ${t}_$name(x: $t) -> $t { return $name(x); }")
+        }
+        for int_ty in ["i32", "u32", "i64", "u64"] {
+            src.push(" export proc ${t}_$int_ty(x: $t) -> $int_ty { return $int_ty(x); }")
+            src.push(" export proc ${int_ty}_$t(x: $int_ty) -> $t { return $t(x); }")
+        }
+        src.push(" export proc ${t}_neg(x: $t) -> $t { return -x; }")
+        src.push(" export proc ${t}_choose(x: $t, y: $t, c: bool) -> $t { return select(c, x, y); }")
+    }
+    src
+}
+
 priv fn wasm_object_node() -> str {
     """
     const fs = require('node:fs');
@@ -86,9 +167,9 @@ priv fn wasm_object_node() -> str {
     assert.equal(e.truncate32(-12.75),-12);
     assert.equal(e.truncate64(-0.75),0n);
     assert.equal(e.truncate64(4294967296),4294967296n);
-    assert.throws(() => e.truncate32(NaN), /unreachable/);
-    assert.throws(() => e.truncate32(2147483648), /unreachable/);
-    assert.throws(() => e.truncate64(-1), /unreachable/);
+    assert.equal(e.truncate32(NaN),0);
+    assert.equal(e.truncate32(2147483648),2147483647);
+    assert.equal(e.truncate64(-1),0n);
     assert.equal(e.call_scalar(7),14);
     assert.equal(e.quotient(-13,4),-3);
     assert.equal(e.remainder(123n,10n),3n);
@@ -133,7 +214,89 @@ priv fn wasm_object_node() -> str {
     assert.equal(rt.rt_render_frame(4096,4,8192,16,4,4,0,0),16n);
     const pixels = new Uint32Array(rt.memory.buffer,8192,16);
     assert.ok(pixels.every(x => (x >>> 24) === 255) && new Set(pixels).size > 1);
-    console.log('WASM_V8_OK');
+    const c = load('calls');
+    const cv = new DataView(c.memory.buffer);
+    cv.setUint8(4096,147);
+    assert.equal(c.share(0n,4096,1),294);
+    c.transfer(4096,1,8192,1);
+    assert.equal(cv.getUint8(8192),147);
+    new Uint8Array(c.memory.buffer).fill(255,c.memory.buffer.byteLength-64);
+    assert.equal(c.nested(4096,1),81);
+    assert.equal(cv.getUint8(4096),7);
+    cv.setFloat64(4096,Math.PI,true);
+    assert.equal(c.fields(4096,8192),Math.PI+1.25);
+    assert.equal(cv.getFloat64(8192,true),Math.PI+1.25);
+    c.pools(4096,1,8192,1);
+    assert.equal(cv.getFloat64(8192,true),Math.PI);
+
+    const single = load('d_split'), split = load('split_views');
+    for (let m=0;m<=17;m++) {
+        for (const [module,fn,a,b] of [[single,single.f,1,2],[split,split.split_bytes,7,11]]) {
+            const buf = new Uint8Array(module.memory.buffer,4095,19);
+            buf.fill(99);
+            fn(BigInt(m),4096,17);
+            assert.deepEqual([...buf],[99,...Array(m).fill(a),...Array(17-m).fill(b),99]);
+        }
+    }
+    const cells = new Uint32Array(split.memory.buffer,4096,8);
+    cells.set([3,5,7,11,13,17,19,23]);
+    split.split_cells(3n,4096,8,8192,8);
+    assert.deepEqual([...new Uint32Array(split.memory.buffer,8192,4)],[11,13,17,0]);
+
+    const slot = load('slot_uninit');
+    const dirty = new Uint8Array(slot.memory.buffer);
+    for (const [fn,n] of [[slot.leak1,64],[slot.leak_small,4],[slot.leak_bytes,512]]) {
+        for (let i=0;i<n;i++) {
+            dirty.fill(255,dirty.length-1024);
+            assert.equal(fn(i),0);
+        }
+    }
+    dirty.fill(255,dirty.length-1024);
+    assert.equal(slot.leak(4),0);
+
+    const fp = load('floats');
+    const doubles = new Float64Array(fp.memory.buffer,4096,2);
+    doubles[0] = Math.PI;
+    assert.equal(fp.doubles(4096,2,0.125),Math.PI+0.125);
+    assert.equal(doubles[1],Math.PI+0.125);
+    assert.equal(fp.doubles(4096,1,1),0);
+    assert.equal(doubles[1],Math.PI+0.125);
+    assert.equal(fp.literal(),1+Number.EPSILON);
+    assert.equal(fp.promote(Math.PI),Math.fround(Math.PI));
+    assert.equal(fp.demote(Math.PI),Math.fround(Math.PI));
+    for (const bits of [0x7ff8123456789abcn,0x7ff0000000000001n,0x8000000000000000n,0xfff9000000000001n]) {
+        assert.equal(BigInt.asUintN(64,fp.round64(bits)),bits);
+    }
+    for (const bits of [0x7fc12345,0x7f800001,0x80000000,0xffc12345]) assert.equal(fp.round32(bits)>>>0,bits);
+    for (const t of ['f32','f64']) {
+        const round = t==='f32' ? Math.fround : x=>x;
+        const op = name=>fp[t+'_'+name];
+        for (const x of [NaN,-0,0,-2.75,-0.25,3.5,Infinity,-Infinity]) {
+            for (const name of ['sqrt','ceil','floor','trunc']) assert.equal(op(name)(x),round(Math[name](x)));
+            assert.equal(op('neg')(x),-x);
+            for (const y of [NaN,-0,0,2,-4]) {
+                for (const [name,r] of Object.entries({eq:x===y,ne:x!==y,lt:x<y,le:x<=y,gt:x>y,ge:x>=y})) {
+                    assert.equal(op(name)(x,y),Number(r));
+                }
+                for (const [name,r] of Object.entries({add:x+y,sub:x-y,mul:x*y,div:x/y,min:Math.min(x,y),max:Math.max(x,y)})) {
+                    assert.equal(op(name)(x,y),round(r));
+                }
+                assert.equal(op('choose')(x,y,1),x);
+                assert.equal(op('choose')(x,y,0),y);
+            }
+        }
+        for (const it of ['i32','u32','i64','u64']) {
+            const signed = it[0]==='i', bits = Number(it.slice(1));
+            const max = (1n<<BigInt(bits-Number(signed)))-1n, min = signed ? -max-1n : 0n;
+            const abi = n=>bits===32 ? Number(BigInt.asIntN(32,n)) : BigInt.asIntN(64,n);
+            for (const n of [min,max,0n,123n]) assert.equal(fp[it+'_'+t](abi(n)),round(Number(n)));
+            for (const x of [NaN,-Infinity,Infinity,-2.75,3.75,1e30,-1e30,2**32,2**63]) {
+                const v = !Number.isFinite(x) ? (x>0 ? max : x<0 ? min : 0n) : BigInt(Math.trunc(round(x)));
+                assert.equal(op(it)(x),abi(v>max ? max : v<min ? min : v));
+            }
+        }
+    }
+    console.log('WASM_V8_OK',process.version,'580 dirty frame reads passed');
     """
 }
 
@@ -156,6 +319,11 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
             ("find_byte", std.sys.Fs.read_text("../examples/find_byte.mlw")?),
             ("paeth_select", std.sys.Fs.read_text("../examples/paeth_select.mlw")?),
             ("suite", wasm_object_suite()),
+            ("calls", wasm_call_suite()),
+            ("floats", wasm_float_suite()),
+            ("d_split", std.sys.Fs.read_text("../tests/corpus/d_split.mlw")?),
+            ("split_views", std.sys.Fs.read_text("../tests/corpus/split_views.mlw")?),
+            ("slot_uninit", std.sys.Fs.read_text("../tests/corpus/slot_uninit.mlw")?),
             ("simd", simd),
             ("select", std.sys.Fs.read_text("../tests/corpus/scalar_select.mlw")?),
             ("search", std.sys.Fs.read_text("../tests/corpus/switchblade_search.mlw")?),
@@ -171,9 +339,14 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
             let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
             for d in v.diags { std.sys.Stdio.eprintln("${pair.0} line ${d.line}: ${d.message}") }
             assert v.diags.is_empty()
-            let .Ok(artifact) = emit_wasm_artifact(c.ir) else { assert false; return }
+            let artifact = match emit_wasm_artifact(c.ir) {
+                .Ok(a) => a
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); assert false; return }
+            }
             let bytes = artifact.wasm
-            assert mallow.verify.check_wasm_object_inproc(artifact.policy, artifact.cert, bytes) is .Ok
+            let verified = mallow.verify.check_wasm_object_inproc(artifact.policy, artifact.cert, bytes)
+            if !(verified is .Ok) { std.sys.Stdio.eprintln("${pair.0}: ${mallow.verify.mach_check_error(verified)}") }
+            assert verified is .Ok
             if pair.0 == "find_byte" {
                 let changed = bytes.clone()
                 changed[0] ^= 1
@@ -197,6 +370,7 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
         node.timeout_ns = 30_000_000_000
         let live = std.sys.Process.run(node)?
         if !live.stderr.is_empty() { std.sys.Stdio.eprintln(live.stderr) }
+        std.sys.Stdio.eprintln(live.stdout)
         assert live.stdout.contains("WASM_V8_OK")
 
         // Exercise the exported Lean function on the same files V8 instantiated.
@@ -214,5 +388,27 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
         if !out.stderr.is_empty() { std.sys.Stdio.eprintln(out.stderr) }
         std.sys.Stdio.eprintln(out.stdout)
         assert out.stdout.contains("WASM_OBJECT_OK")
+    }
+}
+
+test "wasm32 Lean independently rejects writable aliases and read-only upgrades" {
+    provide { mallow.verify.MwCert } {
+        // Deliberately bypass the source verifier to exercise the object checker.
+        for ty in ["slice<u32>", "pool<Cell>", "ptr<Cell>"] {
+            for args in ["dst, dst", "dst, src"] {
+                let src = """
+                    target wasm32;
+                    layout Cell { x: u32, }
+                    proc borrow(a: $ty, b: mut $ty) {}
+                    export proc bad(src: $ty, dst: mut $ty) { borrow($args); }
+                    """
+                let c = mallow.ir.compile_to_ir(src, .Some(.Wasm32))
+                assert c.diags.is_empty()
+                let .Ok(a) = emit_wasm_artifact(c.ir) else { assert false; return }
+                let status = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+                assert status is .Rejected
+                assert mallow.verify.mach_check_error(status).contains("call contract mismatch")
+            }
+        }
     }
 }

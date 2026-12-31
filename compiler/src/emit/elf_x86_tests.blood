@@ -3595,3 +3595,170 @@ test "operands before an inline call that writes memory keep the values they had
             """)?
     }
 }
+
+@timeout(ms: 60000)
+test "bounded x86 calls execute a hermetic two-helper VM with no ELF relocations" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            proc alu_mix(acc:u64, op:u64) -> u64 { return acc + op + 1; }
+            proc exec_op(acc:u64, op:u64) -> u64 { return alu_mix(acc, op) + 1; }
+            export bounded(fuel) proc run_vm(ops:slice<u8>, state:mut slice<u64>, fuel:u64) -> u64 {
+                if state.len == 0 { return 0; }
+                lease pc:u64 = 0;
+                while pc < ops.len {
+                    lease op:u64 = u64(ops[pc]);
+                    if op == 255 { return state[0]; }
+                    state[0] = exec_op(state[0], op);
+                    if op == 0 { pc = 0; } else { pc += 1; }
+                }
+                return state[0];
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        assert xm.procs.len() == 3
+        let calls: u64 = 0
+        for pr in xm.procs {
+            let .Safe(body) = pr.body else { assert false; return }
+            for ins in body {
+                if ins is .CallSafe { callee, io: false, tail_call: false, .. } {
+                    assert pr.callee_symbols[callee.to_u64()] == (if pr.name == "run_vm" { "exec_op" } else { "alu_mix" })
+                    calls += 1
+                }
+            }
+        }
+        assert calls == 2
+        let elf = deterministic_object(xm)?
+        let .Some(rela) = elf_section(elf, 64, 4) else { assert false; return }
+        assert rela.0 == rela.1
+        let cert = serialize_lean_cert(c.ir, xm)?
+        for hermetic in [false, true] {
+            let policy = mallow.verify.public_policy_wire(c.ir, hermetic)
+            assert mallow.verify.check_cert_wire_inproc(policy, cert.cert_wire) is .Ok
+            assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+        }
+        run_object(elf, """
+            #include <unistd.h>
+            extern uint64_t run_vm(const uint8_t *, uint64_t, uint64_t *, uint64_t, uint64_t);
+            int main(void) {
+                alarm(5);
+                const uint8_t spin[] = {0}, halt[] = {3, 4, 255, 0};
+                const uint64_t fuel[] = {0, 5, 100};
+                uint64_t s[] = {0xdeadbeef, 7, 0xcafebabe};
+                for (unsigned i = 0; i < 3; ++i) {
+                    s[1] = 7;
+                    if (run_vm(spin, 1, s+1, 1, fuel[i]) != 0 || s[1] != 7 + 2*fuel[i]) return 1;
+                    if (s[0] != 0xdeadbeef || s[2] != 0xcafebabe) return 2;
+                }
+                s[1] = 7;
+                if (run_vm(halt, 4, s+1, 1, 3) != 18 || s[1] != 18) return 3;
+                if (s[0] != 0xdeadbeef || s[2] != 0xcafebabe) return 4;
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "bounded x86 calls reject looping, trapping and opaque helpers in Lean" {
+    provide { mallow.verify.MwCert } {
+        for helper in [
+            "proc bad(x:u64)->u64 { while true { x += 1; } return x; }",
+            "export proc bad(x:u64)->u64 requires x > 0 { return x; }",
+            "extern proc host(x:u64)->u64; proc bad(x:u64)->u64 { return host(x); }"
+        ] {
+            let c = mallow.ir.compile_to_ir("""
+                target x86_64;
+                $helper
+                proc middle(x:u64)->u64 { return bad(x); }
+                export bounded(f) proc run(f:u64)->u64 { return middle(1); }
+                """, .None)
+            assert c.diags.is_empty()
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let cert = serialize_lean_cert(c.ir, xm)?
+            let elf = deterministic_object(xm)?
+            let plain = mallow.verify.encode_x86_policy(mallow.verify.extract_source_policy(c.ir))
+            assert mallow.verify.check_object_wire_inproc(plain, cert.cert_wire, elf) is .Ok
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            assert mallow.verify.check_cert_wire_inproc(policy, cert.cert_wire) is .Rejected
+            assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf) is .Rejected
+        }
+    }
+    for decl in ["extern proc bad();", "io proc bad() {}", "unsafe proc bad() { nop; }", "proc bad() { unsafe { nop; } }"] {
+        let c = mallow.ir.compile_to_ir("target x86_64; $decl export bounded(f) proc run(f:u64) { bad(); }", .None)
+        assert c.diags.any({ d => d.code == "E0370" })
+    }
+}
+
+test "bounded x86 calls reject missing and increasing debits with matching ELF certificates" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export bounded(f) proc run(f:u64) { loop { tick(); } }
+            proc tick() {}
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let .Safe(original) = xm.procs[0].body.clone() else { assert false; return }
+        assert original.any({ i => i is .CallSafe { .. } })
+        let plain = mallow.verify.encode_x86_policy(mallow.verify.extract_source_policy(c.ir))
+        let strict = mallow.verify.public_policy_wire(c.ir)
+        for change in 0..3 {
+            let code = original.clone()
+            let found = false
+            for i in 0..code.len() {
+                if code[i] is .AluImm { op: .Sub, dst: .Rbp, imm: 1, .. } {
+                    found = true
+                    if change == 1 { code[i] = .Nop }
+                    if change == 2 { code[i] = .AluImm { op: .Add, w: .W64, dst: .Rbp, imm: 1 } }
+                }
+            }
+            assert found
+            xm.procs[0].body = .Safe(move code)
+            let cert = serialize_lean_cert(c.ir, xm)?
+            let elf = deterministic_object(xm)?
+            assert mallow.verify.check_object_wire_inproc(plain, cert.cert_wire, elf) is .Ok
+            let verdict = mallow.verify.check_object_wire_inproc(strict, cert.cert_wire, elf)
+            assert verdict == mallow.verify.check_cert_wire_inproc(strict, cert.cert_wire)
+            if change == 0 { assert verdict is .Ok } else { assert verdict is .Rejected }
+        }
+    }
+}
+
+test "bounded x86 calls keep fuel through a tail jump and a helper that borrows RBP" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            proc advance(x:u64)->u64 { return x + 1; }
+            proc step(x:u64)->u64 { return advance(x); }
+            export bounded(f) proc count(f:u64)->u64 {
+                lease x:u64 = 0;
+                while x < 3 { x = step(x); }
+                return x;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        // Force a genuine callee-saved clobber and a tail transfer,
+        // independently of whether the allocator or emitter chooses them.
+        xm.procs[0].local_stack_bytes = 8
+        xm.procs[0].body = .Safe([
+            .StackStore { reg: .Rbp, disp: 0, is_push: true },
+            .MovReg { w: .W64, dst: .Rbp, src: .Rdi },
+            .AluImm { op: .Add, w: .W64, dst: .Rbp, imm: 1 },
+            .MovReg { w: .W64, dst: .Rax, src: .Rbp },
+            .StackLoad { reg: .Rbp, disp: 0, is_pop: true }, .Ret
+        ])
+        assert xm.procs[1].callee_symbols == ["advance"]
+        xm.procs[1].body = .Safe([.CallSafe { callee: 0, io: false, args: [.Scalar], tail_call: true }, .Ret])
+        let cert = serialize_lean_cert(c.ir, xm)?
+        let elf = deterministic_object(xm)?
+        let policy = mallow.verify.public_policy_wire(c.ir, true)
+        assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+        run_object(elf, """
+            extern uint64_t count(uint64_t);
+            int main(void) { return count(2) != 0 || count(3) != 3 || count(4) != 3; }
+            """)?
+    }
+}

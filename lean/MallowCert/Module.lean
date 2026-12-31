@@ -1552,14 +1552,23 @@ private theorem depth_bound {m root initial q} (cert : certifyModule m = true)
   · exact .call (by assumption)
   · exact .here
 
-private theorem enter_preserves {m root initial q c a env name io args tailCall result}
-    (cert : certifyModule m = true) (h : StackInvariant m root initial q)
+/-- Keep the actual saved counter in the non-tail continuation. The
+    callee must return it intact even when it uses RBP internally. -/
+private def afterInternal (m : ProgramModule) (q : ModuleState) (k : MachineState → Prop)
+    (ρ : RegionMap) (tailCall : Bool) : MachineState → Prop :=
+  if tailCall then k else fun t =>
+    let u := resume q.cur q.active ρ t
+    Ready m { q with active := u } k ∧ u.regs.get .rbp = q.active.regs.get .rbp
+
+private theorem enter_ready {m q k c a env name io args tailCall result}
+    (cert : certifyModule m = true) (h : Ready m q k)
     (ha : q.cur.cert.invs[q.active.pc]? = some a)
     (hs : Satisfies q.cur.cert.maxRid q.cur.cert.globals q.active a env)
     (ins : q.cur.prog[q.active.pc]? = some (.callSafe name io args tailCall result))
     (find : m.procs.find? (·.name == name) = some c) (bytes) :
     ∃ e, c.cert.invs[0]? = some e ∧
-      StackInvariant m root initial (enterModule q c (regionMap a e c) tailCall bytes) := by
+      Ready m (enterModule q c (regionMap a e c) tailCall bytes)
+        (afterInternal m q k (regionMap a e c) tailCall) := by
   have hp := h.inv.1
   have checks := checkedProc cert h.member
   have link := checks.2 _ hp
@@ -1599,13 +1608,16 @@ private theorem enter_preserves {m root initial q c a env name io args tailCall 
       | false =>
         refine ⟨hc, init, bound, ?_⟩
         intro t entry eff clean
-        exact resumeOK t entry eff clean
+        refine ⟨resumeOK t entry eff clean, ?_⟩
+        change (t.regs.set .rsp (q.active.regs.get .rsp)).get .rbp = _
+        rw [resume_regs clean entry]
+        rfl
       | true =>
         simp only [validCallFrame, ↓reduceIte, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at link
         have ret := link.1.1.2
         refine ⟨hc, init, Nat.le_trans (Nat.add_le_add_right (Nat.le_add_right _ _) _) bound, ?_⟩
         intro t entry eff clean
-        change Pending m root initial q.frames (finishTail (extendTail q.path q.cur q.active ρ) t)
+        change k (finishTail (extendTail q.path q.cur q.active ρ) t)
         rw [finishTail_extend]
         exact ready_return cert (resumeOK t entry eff clean) ret
 
@@ -1619,9 +1631,13 @@ private theorem stepModule_preserves {m root initial q} (cert : certifyModule m 
     · exact local_preserves cert h
     · rename_i c find
       obtain ⟨_, a, _, ha, hs⟩ := h.inv
-      obtain ⟨e, he, ready⟩ := enter_preserves cert h ha hs ins find bytes
+      obtain ⟨e, he, ready⟩ := enter_ready cert h ha hs ins find bytes
       rw [ha, he]
-      exact ready
+      cases tailCall with
+      | true => exact ready
+      | false =>
+        exact ⟨ready.member, ready.inv, ready.budget, fun t eq eff clean =>
+          (ready.cont t eq eff clean).1⟩
   · exact local_preserves cert h
 
 /-- Every finite prefix, for arbitrary fresh stack bytes at every call.
@@ -1663,6 +1679,230 @@ theorem certifyModule_callStack_sound {m : ProgramModule} {b : ProcBundle} {s : 
   exact ⟨hb, inv,
     by simpa [frameDepth] using (stackChecks cert hb).1.2,
     fun _ eq eff clean => ⟨eq, eff, clean⟩⟩
+
+/-! ## Whole-module fuel
+
+The table is an untrusted bottom-up computation. Its keys propose a
+closed set of acyclic procedures. Recheck every body and every call edge,
+including the cost inequality, independently of sorting and lookup. -/
+
+private def stepScale (costs : Std.HashMap String Nat) (b : ProcBundle) : Nat :=
+  b.prog.foldl (fun k i => match i with
+    | .callSafe name .. => max k (costs.getD name 0)
+    | _ => k) 0 + 1
+
+private def procSteps (costs : Std.HashMap String Nat) (b : ProcBundle) : Nat :=
+  max 1 b.prog.size * stepScale costs b
+
+private def helperCosts (m : ProgramModule) : Std.HashMap String Nat :=
+  (m.procs.mergeSort (fun a b => a.rank ≤ b.rank)).foldl (fun costs b =>
+    if b.prog.all (fun i => match i with
+      | .callSafe name .. => costs.contains name
+      | _ => true) && checkAcyclicProgram b.prog then
+      costs.insert b.name (procSteps costs b)
+    else costs) {}
+
+/-- One pass of the bounded body. Each local step pays for one instruction
+    plus the largest helper it could invoke. Leaves retain their exact size. -/
+def moduleStepBound (m : ProgramModule) (b : ProcBundle) : Nat :=
+  procSteps (helperCosts m) b
+
+theorem moduleStepBound_pos (m b) : 0 < moduleStepBound m b :=
+  Nat.mul_pos (Nat.lt_of_lt_of_le (by decide : 0 < 1) (Nat.le_max_left ..)) (Nat.succ_pos _)
+
+private def checkFuelProc (m : ProgramModule) (costs : Std.HashMap String Nat)
+    (mode : Option Reg) (b : ProcBundle) : Bool :=
+  let scale := stepScale costs b
+  checkFuelBody mode b.prog b.cert.invs && b.prog.all fun i =>
+    match i with
+    | .callSafe name io _ _ _ =>
+      match m.procs.find? (·.name == name) with
+      | none => false
+      | some c => !io && costs.contains c.name && decide (c.rank < b.rank ∧ costs.getD c.name 0 < scale)
+    | _ => true
+
+def checkFuelModule (m : ProgramModule) (b : ProcBundle) (r : Reg) : Bool :=
+  let costs := helperCosts m
+  checkFuelProc m costs (some r) b &&
+    m.procs.all fun c => !costs.contains c.name ||
+      (checkFuelProc m costs none c && decide (procSteps costs c ≤ costs.getD c.name 0))
+
+-- Validate each cached cost once so repeated calls do not rescan the body.
+private def CheckedHelpers (m : ProgramModule) (costs : Std.HashMap String Nat) : Prop :=
+  ∀ c ∈ m.procs, costs.contains c.name = true →
+    checkFuelProc m costs none c = true ∧ procSteps costs c ≤ costs.getD c.name 0
+
+private theorem fuelChecks {m b r} (ok : checkFuelModule m b r = true) :
+    checkFuelProc m (helperCosts m) (some r) b = true ∧ CheckedHelpers m (helperCosts m) := by
+  obtain ⟨root, all⟩ := Bool.and_eq_true_iff.mp ok
+  exact ⟨root, fun c hc mem => by simpa [mem] using List.all_eq_true.mp all c hc⟩
+
+/-- Count the final RET too. Neither a trap nor a fault has a constructor.
+    An internal RET produces a next state, never an early halt. -/
+inductive ModuleReturnsWithin (m : ProgramModule) (bytes : Int → UInt8) : Nat → ModuleState → Prop
+  | halt {q t n} : stepModule m q bytes = .halted t → ModuleReturnsWithin m bytes (n+1) q
+  | next {q u n} : stepModule m q bytes = .next u → ModuleReturnsWithin m bytes n u →
+      ModuleReturnsWithin m bytes (n+1) q
+
+private theorem ModuleReturnsWithin.mono {m bytes q n k} (h : ModuleReturnsWithin m bytes n q)
+    (le : n ≤ k) : ModuleReturnsWithin m bytes k q := by
+  induction h generalizing k with
+  | halt hx => cases k with
+    | zero => omega
+    | succ => exact .halt hx
+  | next hx _ ih => cases k with
+    | zero => omega
+    | succ => exact .next hx (ih (by omega))
+
+private def returnsTo (m : ProgramModule) (bytes : Int → UInt8) (frames : List CallFrame)
+    (reserve : Nat) (t : MachineState) : Prop :=
+  match returnModule frames t with
+  | .halted _ => True
+  | .next q => ModuleReturnsWithin m bytes reserve q
+  | _ => False
+
+private theorem checked_helper {m : ProgramModule} {costs : Std.HashMap String Nat}
+    {mode} {b : ProcBundle} {pc : Nat} {name io args tailCall result}
+    (closed : CheckedHelpers m costs)
+    (ok : checkFuelProc m costs mode b = true)
+    (hi : b.prog[pc]? = some (.callSafe name io args tailCall result)) :
+    ∃ c, m.procs.find? (·.name == name) = some c ∧ checkFuelProc m costs none c = true ∧
+      procSteps costs c < stepScale costs b := by
+  have checked := Array.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
+  obtain ⟨hp, eq⟩ := Array.getElem?_eq_some_iff.mp hi
+  have h := checked pc hp
+  rw [eq] at h
+  cases find : m.procs.find? (·.name == name) with
+  | none => simp [find] at h
+  | some c =>
+    simp only [find, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨valid, size⟩ := closed c (List.mem_of_find?_eq_some find) h.1.2
+    exact ⟨c, rfl, valid, Nat.lt_of_le_of_lt size h.2.2⟩
+
+/-- A checked graph is closed under every call, even one in an
+    unreachable block. Expose this without depending on the cost table. -/
+theorem checkFuelModule_closed {m b r} (ok : checkFuelModule m b r = true) :
+    ∃ valid : Option Reg → ProcBundle → Prop, valid (some r) b ∧
+      ∀ mode p, valid mode p → checkFuelBody mode p.prog p.cert.invs = true ∧
+        ∀ (pc : Nat) name io args tailCall result,
+          p.prog[pc]? = some (.callSafe name io args tailCall result) →
+          ∃ c, m.procs.find? (·.name == name) = some c ∧ valid none c := by
+  obtain ⟨root, closed⟩ := fuelChecks ok
+  refine ⟨fun mode p => checkFuelProc m (helperCosts m) mode p = true, root, ?_⟩
+  intro mode p valid
+  refine ⟨(Bool.and_eq_true_iff.mp valid).1, ?_⟩
+  intro pc name io args tailCall result hi
+  obtain ⟨c, find, callee, _⟩ := checked_helper closed valid hi
+  exact ⟨c, find, callee⟩
+
+private theorem spend_local {x y scale reserve n : Nat}
+    (budget : x * scale + reserve ≤ n + 1) (pos : 0 < scale) (drop : y < x) :
+    y * scale + reserve ≤ n := by
+  have le := Nat.mul_le_mul_right scale drop
+  rw [Nat.succ_mul] at le
+  omega
+
+/-- The reserve belongs to the suspended continuation. On a call, give
+    one scale unit (less the CALL itself) to the callee and keep the rest
+    for the caller. Tail jumps can give the callee all the remaining time. -/
+private theorem fuel_runs {m : ProgramModule} {costs : Std.HashMap String Nat}
+    (cert : certifyModule m = true)
+    (closed : CheckedHelpers m costs)
+    (bytes : Int → UInt8) (n : Nat) (q : ModuleState) (mode : Option Reg) (reserve : Nat)
+    (ready : Ready m q (returnsTo m bytes q.frames reserve))
+    (ok : checkFuelProc m costs mode q.cur = true)
+    (budget : localFuelSteps mode q.cur.prog q.active * stepScale costs q.cur + reserve ≤ n) :
+    ModuleReturnsWithin m bytes n q := by
+  induction n using Nat.strongRecOn generalizing q mode reserve with
+  | ind n ih =>
+    obtain ⟨hp, a, env, ha, hs⟩ := ready.inv
+    have hi := Array.getElem?_eq_getElem hp
+    have body := (Bool.and_eq_true_iff.mp ok).1
+    have pos := localFuelSteps_pos (s := q.active) body hi ha
+    have scale : 0 < stepScale costs q.cur := Nat.succ_pos _
+    have room := Nat.mul_le_mul_right (stepScale costs q.cur) pos
+    rw [Nat.one_mul] at room
+    cases n with
+    | zero => omega
+    | succ n =>
+      by_cases call : ∃ name io args tailCall result,
+          q.cur.prog[q.active.pc]? = some (.callSafe name io args tailCall result)
+      · obtain ⟨name, io, args, tailCall, result, ins⟩ := call
+        obtain ⟨c, find, helper, small⟩ := checked_helper closed ok ins
+        obtain ⟨e, he, child⟩ := enter_ready cert ready ha hs ins find bytes
+        let ρ := regionMap a e c
+        have start : localFuelSteps none c.prog (invoke q.active (buildCalleeMem ρ q.active.mem) bytes)
+            * stepScale costs c ≤ procSteps costs c := by
+          apply Nat.mul_le_mul_right
+          apply Nat.le_trans _ (Nat.le_max_right 1 c.prog.size)
+          simpa using localFuelSteps_entry (mode := none) (p := c.prog)
+            (s := invoke q.active (buildCalleeMem ρ q.active.mem) bytes) rfl
+        refine .next (u := enterModule q c ρ tailCall bytes)
+          (by simp only [stepModule, ins, find, ha, he, ρ]) ?_
+        cases tailCall with
+        | true =>
+          apply ih n (by omega) _ none reserve child helper
+          exact Nat.le_trans (Nat.add_le_add_right start reserve) (by omega)
+        | false =>
+          let rest := n - procSteps costs c
+          refine ih n (by omega) _ none rest ⟨child.member, child.inv, child.budget, ?_⟩ helper
+            (Nat.le_trans (Nat.add_le_add_right start rest) (by unfold rest; omega))
+          intro t entry eff clean
+          obtain ⟨back, saved⟩ := child.cont t entry eff clean
+          let u := resume q.cur q.active ρ t
+          change ModuleReturnsWithin m bytes rest { q with active := u }
+          refine ih rest (by unfold rest; omega) _ mode reserve back ok ?_
+          have drop := localFuelSteps_resume (s := q.active) (t := u) body ins ha rfl saved
+          have le := Nat.mul_le_mul_right (stepScale costs q.cur) drop
+          rw [Nat.succ_mul] at le
+          change localFuelSteps mode q.cur.prog u * stepScale costs q.cur + reserve ≤ rest
+          unfold rest
+          omega
+      · have localOp : ∀ name io args tailCall result,
+            q.cur.prog[q.active.pc] ≠ .callSafe name io args tailCall result := by
+          intro name io args tailCall result eq
+          exact call ⟨_, _, _, _, _, hi.trans (congrArg some eq)⟩
+        have localEq : stepModule m q bytes = localStep q := by
+          unfold stepModule
+          split
+          · exact (call ⟨_, _, _, _, _, by assumption⟩).elim
+          · rfl
+        have progress := localFuelSteps_step body hi ha hs localOp
+        have safe := step_preserves_certified _ _ (checkedProc cert ready.member).1.1
+          q.active hp env ⟨a, ha, hs⟩
+        have eff := concrete_effect q.cur.prog q.active q.cur.cert.maxRid
+        unfold localStep at localEq
+        cases hx : stepConcrete q.cur.prog q.active q.cur.cert.maxRid <;>
+          rw [hx] at progress safe eff localEq
+        case fault => exact False.elim safe
+        case trap => exact False.elim progress
+        case next t =>
+          exact .next localEq (ih n (by omega) _ mode reserve (ready.advance safe eff.1 eff.2)
+            ok (spend_local budget scale progress))
+        case halted =>
+          have done := ready_return cert ready eff
+          unfold returnsTo at done
+          cases hr : returnModule q.frames (finishTail q.path q.active) <;> rw [hr] at done localEq
+          case next => exact .next localEq (ModuleReturnsWithin.mono done (by omega))
+          case halted => exact .halt localEq
+          all_goals contradiction
+
+theorem bounded_module_terminates {m : ProgramModule} {b : ProcBundle} {r : Reg}
+    (cert : certifyModule m = true) (hb : b ∈ m.procs) (bounded : checkFuelModule m b r = true)
+    (bytes : Int → UInt8) (s : MachineState) (pc : s.pc = 0)
+    (entry : ∃ a env, b.cert.invs[0]? = some a ∧ Satisfies b.cert.maxRid b.cert.globals s a env) :
+    ModuleReturnsWithin m bytes (((s.regs.get r).toNat + 1) * moduleStepBound m b)
+      ⟨b, s, [], none⟩ := by
+  have pos := (checkedProc cert hb).1.1
+  simp only [certifyProgram, Bool.and_eq_true, decide_eq_true_eq] at pos
+  have inv : AtInvariant b s := ⟨by rw [pc]; exact pos.1.1, by rw [pc]; exact entry⟩
+  obtain ⟨checked, closed⟩ := fuelChecks bounded
+  apply fuel_runs cert closed bytes _ _ (some r) 0 _ checked
+  · simp only [moduleStepBound, procSteps, Nat.add_zero, ← Nat.mul_assoc]
+    exact Nat.mul_le_mul_right _ (Nat.le_trans (localFuelSteps_entry pc)
+      (Nat.mul_le_mul_left _ (Nat.le_max_right ..)))
+  · exact ⟨hb, inv, by simpa [frameDepth] using (stackChecks cert hb).1.2,
+      fun _ _ _ _ => True.intro⟩
 
 /-! ## Regression checks
 

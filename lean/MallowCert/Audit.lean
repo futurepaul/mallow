@@ -9,6 +9,96 @@ import MallowCert.Wire
 import MallowCert.Object
 import MallowCert.Ffi
 
+namespace MallowCert.FuelAudit
+
+/-- In a helper no edge may be cut, even after a subtraction from RBP. -/
+def uncharged (mode : Option Reg) (p : Array Insn) (pc next : Nat) : Prop :=
+  ∃ i, p[pc]? = some i ∧ next ∈ fuelSucc pc i ∧ (mode.isSome = true → i ≠ fuelSub)
+
+/-- Negative cases apply to the actual resolved code, at any depth and
+    independently of the submitted invariants and the ELF contents. -/
+inductive Violation (m : ProgramModule) : Option Reg → ProcBundle → Prop where
+  | imported {mode} {b : ProcBundle} {pc : Nat} {name io args tailCall result} :
+      b.prog[pc]? = some (.callSafe name io args tailCall result) →
+      m.procs.find? (·.name == name) = none → Violation m mode b
+  | callee {mode} {b c : ProcBundle} {pc : Nat} {name io args tailCall result} :
+      b.prog[pc]? = some (.callSafe name io args tailCall result) →
+      m.procs.find? (·.name == name) = some c → Violation m none c → Violation m mode b
+  | trap {b : ProcBundle} {pc : Nat} : b.prog[pc]? = some .trap → Violation m none b
+  | cycle {mode} {b : ProcBundle} {pc} : Relation.TransGen (uncharged mode b.prog) pc pc → Violation m mode b
+  | increment {r} {b : ProcBundle} {pc : Nat} :
+      b.prog[pc]? = some (.aluImm .add .w64 .rbp 1) → Violation m (some r) b
+
+private theorem atBounded {r p invs} {pc : Nat} {i} (ok : checkFuelProgram r p invs true = true)
+    (hi : p[pc]? = some i) : ∃ a, checkFuelAt r p (fuelRanks p) pc i a true = true := by
+  have chk := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 _
+    (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp hi).choose)
+  cases ha : invs[pc]? with
+  | none => simp [hi, ha] at chk
+  | some a => exact ⟨a, by simpa [hi, ha] using chk⟩
+
+private theorem noCycle {mode p invs pc} (ok : checkFuelBody mode p invs = true)
+    (loop : Relation.TransGen (uncharged mode p) pc pc) : False := by
+  let rank := fun j => (fuelRanks p mode.isSome).getD j p.size
+  have edge : ∀ {i j}, uncharged mode p i j → rank i < rank j := by
+    rintro i j ⟨op, hi, next, regular⟩
+    cases mode with
+    | some r =>
+      obtain ⟨a, chk⟩ := atBounded ok hi
+      have ord := of_decide_eq_true (List.all_eq_true.mp (Bool.and_eq_true_iff.mp chk).2 j next)
+      exact ord.2.resolve_left (regular rfl)
+    | none =>
+      have chk := List.all_eq_true.mp ok _ (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp hi).choose)
+      simp only [hi, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at chk
+      exact chk.2 j next
+  have path : ∀ {i j}, Relation.TransGen (uncharged mode p) i j → rank i < rank j := by
+    intro i j h
+    induction h with
+    | single e => exact edge e
+    | tail _ e ih => exact Nat.lt_trans ih (edge e)
+  exact Nat.lt_irrefl _ (path loop)
+
+/-- Covers opaque calls, circular helpers, trapping helpers, and missing
+    or increasing loop debits even when a call lies on that loop. -/
+theorem reject {pb wb elf : ByteArray} {p : ModulePolicy} {wm : WireMachModule}
+    (policy : (decodeX86Policy pb).map X86Policy.base = some p)
+    (wire : decodeWireMachModule wb = some wm)
+    {name r} (fuel : ProcPolicy.mk name (some r) ∈ p.procs)
+    (bad : ∀ b ∈ wm.procs, b.name = name →
+      Violation wm.toProgramModule (some r) (b.toBundle wm)) :
+    checkObjectWithPolicy pb wb elf ≠ 0 := by
+  apply checkObjectWithPolicy_rejects_bad_fuel policy wire fuel
+  intro b hb eq
+  apply Bool.eq_false_iff.mpr
+  intro accepted
+  obtain ⟨valid, root, rules⟩ := checkFuelModule_closed accepted
+  suffices ∀ {mode c}, Violation wm.toProgramModule mode c → valid mode c → False from
+    this (bad b hb eq) root
+  intro mode c violation
+  induction violation with
+  | imported hi absent =>
+    intro h
+    obtain ⟨_, find, _⟩ := (rules _ _ h).2 _ _ _ _ _ _ hi
+    simp [absent] at find
+  | callee hi target _ ih =>
+    intro h
+    obtain ⟨_, find, checked⟩ := (rules _ _ h).2 _ _ _ _ _ _ hi
+    rw [target] at find
+    cases find
+    exact ih checked
+  | trap hi =>
+    intro h
+    have chk := List.all_eq_true.mp (rules _ _ h).1 _
+      (List.mem_range.mpr (Array.getElem?_eq_some_iff.mp hi).choose)
+    simp [hi, acyclicInsn] at chk
+  | cycle loop => exact fun h => noCycle (rules _ _ h).1 loop
+  | increment hi =>
+    intro h
+    obtain ⟨a, chk⟩ := atBounded (rules _ _ h).1 hi
+    simp [checkFuelAt, fuelSub, fuelRegular, fuelCall] at chk
+
+end MallowCert.FuelAudit
+
 open Lean in
 run_cmd do
   let env ← getEnv

@@ -2433,8 +2433,17 @@ priv fn lower_proc_x86(
         .Unsafe { declared, insns: unsafe_insns }
     } else {
         if fuel.is_none() { fold_zero_idioms(mut b.insns) }
-        else if b.insns.any({ i => i is .CallSafe { .. } | .Trap }) {
-            fail X86LowerError { message: "bounded cannot contain calls or trapping checks" }
+        else {
+            // RBP is excluded from both allocation pools and saved first.
+            // The module checker verifies its restoration at every return.
+            if b.insns.any({ i => i is .Trap | .CallSafe { io: true, .. } | .CallSafe { tail_call: true, .. } }) {
+                fail X86LowerError { message: "bounded cannot contain I/O, tail calls or trapping checks" }
+            }
+            for name in b.callee_symbols {
+                if !(idx.proc_by_name.get_cloned(name) is .Some(pi) && idx.procs[pi].kind is .Safe && !idx.procs[pi].is_extern) {
+                    fail X86LowerError { message: "bounded requires a safe internal definition for '$name'" }
+                }
+            }
         }
         .Safe(b.insns)
     }

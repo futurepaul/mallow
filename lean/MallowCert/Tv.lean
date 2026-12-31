@@ -265,68 +265,73 @@ def mkIte (c t f : SymExpr) : SymExpr :=
   · rename_i cc w a b
     cases cc <;> simp [positive, SymExpr.eval, truth, evalCond] <;> grind
 
-/-- Order predicates in a nested disjunctive decision chain `ite p 1 ...`. -/
-def insertOr (p : SymExpr) : SymExpr → SymExpr
-  | .ite q (.const x) r =>
-    if x = 1 && compare p q == .gt then .ite q (.const 1) (insertOr p r)
-    else .ite p (.const 1) (.ite q (.const x) r)
-  | r => .ite p (.const 1) r
+/-- Order predicates in any chain `ite p k (ite q k r)` with a shared true branch `k`. -/
+def insertSameTrue (p k : SymExpr) : SymExpr → SymExpr
+  | .ite q k' r =>
+    if k = k' && compare p q == .gt then .ite q k (insertSameTrue p k r)
+    else .ite p k (.ite q k' r)
+  | r => .ite p k r
 
-@[simp] theorem eval_insertOr (ρ : Env) (p r : SymExpr) :
-    (insertOr p r).eval ρ = if p.eval ρ != 0 then 1 else r.eval ρ := by
+@[simp] theorem eval_insertSameTrue (ρ : Env) (p k r : SymExpr) :
+    (insertSameTrue p k r).eval ρ = if p.eval ρ != 0 then k.eval ρ else r.eval ρ := by
   induction r with
-  | ite q t f _ _ ihf =>
-    cases t with
-    | const x =>
-      simp only [insertOr]
-      split
-      · rename_i h
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-        rw [h.1]
-        simp only [SymExpr.eval, ihf]
-        split <;> split <;> rfl
-      · rfl
-    | _ => rfl
+  | ite q k' f _ _ ihf =>
+    simp only [insertSameTrue]
+    split
+    · rename_i h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      rw [← h.1]
+      simp only [SymExpr.eval, ihf]
+      split <;> split <;> rfl
+    · rfl
   | _ => rfl
 
-/-- Order predicates in a nested conjunctive decision chain `ite p ... 0`. -/
-def insertAnd (p : SymExpr) : SymExpr → SymExpr
-  | .ite q t (.const x) =>
-    if x = 0 && compare p q == .gt then .ite q (insertAnd p t) (.const 0)
-    else .ite p (.ite q t (.const x)) (.const 0)
-  | t => .ite p t (.const 0)
+/-- Order predicates in any chain `ite p (ite q r k) k` with a shared false branch `k`. -/
+def insertSameFalse (p k : SymExpr) : SymExpr → SymExpr
+  | .ite q r k' =>
+    if k = k' && compare p q == .gt then .ite q (insertSameFalse p k r) k
+    else .ite p (.ite q r k') k
+  | r => .ite p r k
 
-@[simp] theorem eval_insertAnd (ρ : Env) (p t : SymExpr) :
-    (insertAnd p t).eval ρ = if p.eval ρ != 0 then t.eval ρ else 0 := by
+@[simp] theorem eval_insertSameFalse (ρ : Env) (p k t : SymExpr) :
+    (insertSameFalse p k t).eval ρ = if p.eval ρ != 0 then t.eval ρ else k.eval ρ := by
   induction t with
-  | ite q a b _ iha _ =>
-    cases b with
-    | const x =>
-      simp only [insertAnd]
-      split
-      · rename_i h
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-        rw [h.1]
-        simp only [SymExpr.eval, iha]
-        split <;> split <;> rfl
-      · rfl
-    | _ => rfl
+  | ite q a k' _ iha _ =>
+    simp only [insertSameFalse]
+    split
+    · rename_i h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      rw [← h.1]
+      simp only [SymExpr.eval, iha]
+      split <;> split <;> rfl
+    · rfl
   | _ => rfl
 
 def orderIte (c t f : SymExpr) : SymExpr :=
   match mkIte c t f with
-  | .ite p (.const 1) r => insertOr p r
-  | .ite p r (.const 0) => insertAnd p r
+  | .ite p a b =>
+    match insertSameTrue p a b with
+    | .ite p' a' b' => insertSameFalse p' b' a'
+    | e => e
   | e => e
 
 @[simp] theorem eval_orderIte (ρ : Env) (c t f : SymExpr) :
     (orderIte c t f).eval ρ = if c.eval ρ != 0 then t.eval ρ else f.eval ρ := by
   unfold orderIte
   rw [← eval_ite ρ c t f]
-  split
-  · rename_i h; rw [h, eval_insertOr]; rfl
-  · rename_i h; rw [h, eval_insertAnd]; rfl
-  · rfl
+  cases h : mkIte c t f with
+  | ite p a b =>
+    dsimp only
+    have hi := eval_insertSameTrue ρ p a b
+    cases he : insertSameTrue p a b with
+    | ite p' a' b' =>
+      rw [he] at hi
+      rw [eval_insertSameFalse]
+      exact hi
+    | _ =>
+      rw [he] at hi
+      exact hi
+  | _ => rfl
 
 def write (w : Width) (old a : SymExpr) : SymExpr :=
   match w with
@@ -500,10 +505,12 @@ def logicCore (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymE
         rw [e,f] <;> cases w <;> simp [wordOp, evalConstBinOp, Width.bits, validWidth, scalarMask]
   exact eval_bin ..
 
-/-- The allocator may exchange operands of a commutative ALU operation.
-    Pick one predicate order before expanding either boolean into decisions. -/
+/-- The allocator may exchange operands of a commutative XOR on simple
+    materialized booleans. Disjunction and conjunction chains are ordered
+    instead by `orderIte` after flattening so nested `(a && b) || (c && d)`
+    trees stay aligned with `sourceOp`. -/
 def logic (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr :=
-  if materialized a && materialized b && commutes op && compare a b == .gt then
+  if op = .bitXor && materialized a && materialized b && compare a b == .gt then
     logicCore op w s b a
   else logicCore op w s a b
 
@@ -513,8 +520,9 @@ def logic (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr 
   split
   · rename_i h
     rw [eval_logicCore]
-    simp only [Bool.and_eq_true] at h
-    exact comm_eq _ _ _ _ _ h.1.2
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rw [h.1.1.1]
+    exact comm_eq .bitXor _ _ _ _ rfl
   exact eval_logicCore ..
 
 def sourceOp (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr :=

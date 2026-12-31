@@ -95,11 +95,11 @@ theorem ptr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
 
 /-- `x + y + n ≤ c`, shown through a bound on the difference `c - x`. -/
 def splitOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
-  x % 8 != 5 && x < diffBase && c % 8 != 5 && prove es x c 0 && prove es y (diffId c x) n
+  x % 8 < 5 && x < diffBase && c % 8 < 5 && prove es x c 0 && prove es y (diffId c x) n
 
 theorem split_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y n : Nat}
     (ok : splitOK es c x y n = true) : (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat := by
-  simp only [splitOK,Bool.and_eq_true,decide_eq_true_eq,bne_iff_ne] at ok
+  simp only [splitOK,Bool.and_eq_true,decide_eq_true_eq] at ok
   obtain ⟨⟨⟨⟨klow,hlow⟩,hcount⟩,order⟩,diff⟩ := ok
   have le := prove_sound h order
   have lt := prove_sound h diff

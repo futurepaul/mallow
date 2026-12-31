@@ -373,7 +373,7 @@ private def compact (a : Abs) : Abs := Id.run do
   if a.edges.isEmpty then return {a with reg}
   let ids := tab.toList.flatMap Value.mentions ++ a.mem.flatMap (·.2.mentions) ++
     (match a.cmp with | some (i,_,l) => [i,l] | none => [])
-  let ids := ids ++ ids.flatMap fun i => if i%8 == 5 then [i/8/diffBase,i/8%diffBase] else []
+  let ids := ids ++ ids.flatMap fun i => if i%8 == 5 || i%8 == 6 then [i/8/diffBase,i/8%diffBase] else []
   let mut es := a.edges.eraseDups
   let dead := ((es.flatMap fun d => [d.lhs,d.rhs]).eraseDups).filter fun i => isGhost i && !ids.contains i
   for g in dead do

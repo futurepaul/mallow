@@ -4,7 +4,7 @@ namespace MallowCert.Wasm
 
 inductive WasmValType where
   | i32 | i64 | f32 | f64 | v128
-  deriving Repr, DecidableEq, BEq
+  deriving Repr, DecidableEq, BEq, ReflBEq, LawfulBEq
 
 inductive Word where
   | w32 | w64

@@ -370,6 +370,147 @@ theorem checkWasmObject_sound {p m bytes} (h : checkWasmObject p m bytes = true)
   simp only [checkWasmObject, Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨h.1.1, h.1.2, certify_sound h.2⟩
 
+/-! ## Byte-level consequences of the execution invariant -/
+
+section
+variable {p : Policy} {m : WasmModule} {s z : WasmMachine} {i : WasmInsn}
+  {limits : List (Span × Bool)} {root : Nat} {result : List WasmValType}
+
+private theorem bind_ok {α β : Type} {v : Exec α} {k : α → Exec β} {z : β} :
+    (v >>= k) = .ok z ↔ ∃ a, v = .ok a ∧ k a = .ok z := by
+  cases v <;> simp [bind,Except.bind]
+
+private theorem pure_ok {α : Type} {a b : α} : (pure a : Exec α) = .ok b ↔ a = b :=
+  by simp [pure,Except.pure]
+
+def writes : WasmInsn → Bool
+  | .mem op _ _ => op.write
+  | .zeroFrame _ => true
+  | _ => false
+
+set_option maxHeartbeats 1500000 in
+theorem execute_read (ok : execute m s i = .ok z) (ro : writes i = false) :
+    z.mem.read = s.mem.read := by
+  cases i <;> simp only [writes] at ro <;> try contradiction
+  all_goals
+    simp only [execute,branch,finish,bind_ok,pure_ok] at ok
+    repeat' first
+      | rfl
+      | simp only [bind_ok,pure_ok,access,ro] at ok
+      | obtain ⟨_,_,ok⟩ := ok
+      | subst z; rfl
+      | contradiction
+      | split at ok
+
+theorem execute_changes {j : Nat} (ok : execute m s i = .ok z)
+    (safe : AccessWithin p limits root s i) (changed : z.mem.read j ≠ s.mem.read j) :
+    ∃ addr n, InBounds p limits root addr n true ∧ addr ≤ j ∧ j < addr+n := by
+  have wr : writes i = true := by
+    cases h : writes i
+    · exact False.elim (changed (congrFun (execute_read ok h) j))
+    · rfl
+  have store {m : Memory} {addr n data : Nat}
+      (diff : (m.store addr n data).read j ≠ m.read j) : addr ≤ j ∧ j < addr+n := by
+    by_cases h : addr ≤ j ∧ j < addr+n
+    · exact h
+    · simp [Memory.store,h] at diff
+  cases i <;> simp only [writes] at wr <;> try contradiction
+  case zeroFrame n =>
+    simp only [execute] at ok
+    split at ok
+    · contradiction
+    · cases ok
+      exact ⟨_,_,safe,store changed⟩
+  case mem op off cap =>
+    simp only [execute,bind_ok,wr,ite_true] at ok
+    obtain ⟨addr,h,data,_,ok⟩ := ok
+    cases e : s.stack[1]? <;> simp [fetch,e] at h
+    subst addr
+    simp only [AccessWithin,wr,ite_true,e,Option.map_some,Option.getD_some] at safe
+    refine ⟨_,_,safe,?_⟩
+    simp only [access,wr,ite_true] at ok
+    repeat' first | contradiction | (cases ok; exact store changed) | split at ok
+
+/-- Even when fuel expires inside a callee, every changed byte belongs to
+    a writable export grant or the private stack arena. -/
+theorem WasmSafeExec.changed_byte {n j : Nat}
+    (safe : WasmSafeExec p m limits root result n s) (exec : steps m s n = .ok z)
+    (diff : z.mem.read j ≠ s.mem.read j) :
+    ∃ addr size, InBounds p limits root addr size true ∧ addr ≤ j ∧ j < addr+size := by
+  induction safe with
+  | fuel =>
+    cases exec
+    contradiction
+  | @done s n done _ _ _ =>
+    have stable : ∀ k, steps m s k = .ok s := by
+      intro k
+      induction k with
+      | zero => rfl
+      | succ k ih =>
+        have h : step m s = .ok s := by simp [step,done,pure,Except.pure]
+        simp [steps,h,bind,Except.bind,ih]
+    rw [stable] at exec
+    cases exec
+    contradiction
+  | trap _ trap => simp [steps,trap,bind,Except.bind] at exec
+  | @more s t n live next effects _ ih =>
+    simp only [steps,next,bind,Except.bind] at exec
+    by_cases h : t.mem.read j = s.mem.read j
+    · exact ih exec (by rwa [h])
+    · obtain ⟨i,head,inside,_⟩ := effects
+      have ok : execute m {s with todo := s.todo.tail} i = .ok t := by
+        simpa [step,live,head,fetch,bind,Except.bind] using next
+      apply execute_changes ok _ h
+      cases i <;> exact inside
+
+/-- Read-only slices, pointers and static grants retain every byte across
+    the whole trace. This includes prefixes ending inside a nested call. -/
+theorem WasmSafeExec.readonly {n j : Nat} {c : Contract} {g : Grant}
+    (safe : WasmSafeExec p m (c.grants.filterMap (authority s)) root result n s)
+    (wf : MemWF p c.external s) (exec : steps m s n = .ok z)
+    (grant : g ∈ c.external.grants) (ro : g.writable = false) (idx : j < (g.region.span s).len) :
+    z.mem.read ((g.region.span s).base+j) = s.mem.read ((g.region.span s).base+j) := by
+  apply Classical.byContradiction
+  intro diff
+  obtain ⟨addr,size,⟨_,allowed⟩,lo,hi⟩ := safe.changed_byte exec diff
+  rcases allowed with stack | ⟨r,w,mem,write,perm⟩
+  · have := wf.external_bounds grant
+    omega
+  · obtain ⟨a,ha,eq⟩ := List.mem_filterMap.mp mem
+    simp [authority] at eq
+    obtain ⟨ext,rfl,rfl⟩ := eq
+    have writable := write rfl
+    have sep := wf.distinct (List.mem_filter.mpr ⟨ha,ext⟩) grant
+      (by rintro rfl; simp [ro] at writable) (.inl writable)
+    simp only [Span.permits,Bool.and_eq_true,decide_eq_true_eq] at perm
+    unfold Span.disjoint at sep
+    omega
+
+end
+
+/-- Every policy-conforming invocation starts, and every finite execution
+    prefix respects the original grants. The concrete interpreter may
+    exhaust fuel, return with a balanced stack, or explicitly trap. -/
+theorem wasm_export_safe {p m bytes name args mem c}
+    (ok : checkWasmObject p m bytes = true) (entry : WasmPolicyEntry p name args mem c) :
+    ∃ s, start m mem name args = .ok s ∧ MemWF p c.external s ∧ ∀ n,
+      WasmSafeExec p m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+      SafeResult p mem.sp c.sig.result.toList (run m s n) := by
+  have layout := (checkWasmObject_sound ok).2.2
+  obtain ⟨s,started,wf,state⟩ := layout.start_safe entry
+  refine ⟨s,started,wf,fun n => ?_⟩
+  have safe := state.execute_safe layout n
+  exact ⟨safe,safe.run_safe⟩
+
+theorem wasm_checkObject_sound {p m bytes} (ok : checkWasmObject p m bytes = true) :
+    bytes = encode m ∧ parse p bytes = some m ∧
+      ∀ name args mem c, WasmPolicyEntry p name args mem c →
+        ∃ s, start m mem name args = .ok s ∧ MemWF p c.external s ∧ ∀ n,
+          WasmSafeExec p m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
+          SafeResult p mem.sp c.sig.result.toList (run m s n) := by
+  obtain ⟨canonical,parsed,_⟩ := checkWasmObject_sound ok
+  exact ⟨canonical,parsed,fun _ _ _ _ => wasm_export_safe ok⟩
+
 theorem reject_changed_bytes {p m bytes other}
     (ok : checkWasmObject p m bytes = true) (diff : other ≠ bytes) :
     checkWasmObject p m other = false := by

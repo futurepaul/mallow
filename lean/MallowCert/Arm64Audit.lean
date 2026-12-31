@@ -167,6 +167,15 @@ run_cmd do
       .bCond .lo 2,.ret,.addImm false .w32 .x3 .x2 k,.mem (.ldr .w64) .x0 .x0 (.index .x3 true),.ret]
   unless ahead 4 do throwError "a bounded W addition lost its value"
   if ahead 5 then throwError "accepted a W addition beyond the slice"
+  -- A repeated W sum can use either a W or a widened X guard. Reversing
+  -- that implication is unsound, as is changing either of the operands.
+  let pair := fun (guard index : Arm64Width) (rhs : R) => arm64_certify wide [] #[
+    .mov .w32 .x2 .x2,.mov .w32 .x3 .x3,.alu .add guard .x4 .x2 .x3,
+    .cmp .w64 .x4 .x1,.bCond .lo 2,.ret,.alu .add index .x4 .x2 rhs,
+    .mem (.ldr .w64) .x0 .x0 (.index .x4 true),.ret]
+  unless pair .w32 .w32 .x3 && pair .w64 .w32 .x3 &&
+      !pair .w32 .w64 .x3 && !pair .w32 .w32 .x5 do
+    throwError "ARM64 W sum lost its guard, width or operand identity"
   -- The same in a loop, where i starts as a literal and returns as i + 1.
   let fill := fun (k : BitVec 12) => arm64_certify wide [] #[.cmpImm .w64 .x1 32,.bCond .hs 2,.ret,.movz .w64 .x8 0 0,
       .cmpImm .w64 .x8 28,.bCond .hs 5,.addImm false .w32 .x3 .x8 k,.mem (.ldr .w64) .x4 .x0 (.index .x3 true),

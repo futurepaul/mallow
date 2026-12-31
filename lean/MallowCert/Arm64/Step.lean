@@ -173,6 +173,10 @@ theorem Derived.graph_sound {op : Derived} {ρ : Core.Env} {d i j lo : Nat}
 /-- Bounds a new name inherits from the value it stands for. -/
 def facts (g : Nat) (v : Value) (es : List DiffEdge) : List DiffEdge :=
   match v with
+  | .addr i 256 j 1 0 =>
+    -- Comparing X(i+j) also bounds its zero-extended W projection.
+    if i%8 < 5 ∧ j%8 < 5 ∧ j < diffBase ∧ uses g (sumId i j) = false then
+      [⟨sumId i j,8*g,0⟩] else []
   | .derived op i j =>
     if uses g i || uses g j then [] else (op.graph (8*g) i j (lower es j)).diffs
   | .lit k => [⟨8*g,constId k.toNat,0⟩,⟨constId k.toNat,8*g,0⟩]
@@ -197,6 +201,15 @@ theorem facts_sound {es : List DiffEdge} (hes : ∀ d ∈ es, d.holds (env e ν)
   have self := env_ghost e ν hg x
   unfold facts
   split
+  · rename_i i j
+    split
+    · rename_i ok
+      obtain ⟨hi,hj,hb,free⟩ := ok
+      simp only [List.mem_singleton,forall_eq,DiffEdge.holds,self,env_upd e ν free,env_sum hi hj hb]
+      simp [Value.den,env_zero] at hv
+      simp only [hv,clip,beq_self_eq_true,ite_true,BitVec.toNat_and]
+      exact Nat.and_le_left
+    · simp
   · rename_i op i j
     split
     · simp
@@ -462,14 +475,18 @@ theorem select_sound (h : Holds im e ν a s) {w : Arm64Width} {n m : R} {c : Arm
 def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
   | .alu op w d n m => do
     guard (n ≠ .sp ∧ m ≠ .sp ∧ divOK p a w n m op = true)
-    put a d (aluVal op w (a.reg n) (a.reg m))
+    if op = .add ∧ w = .w32 then putAddW a d (a.reg n) (a.reg m)
+    else put a d (aluVal op w (a.reg n) (a.reg m))
   | .shiftImm op w d n k => do
     guard (n ≠ .sp)
     put a d (aluVal op w (a.reg n) (.lit (k.zeroExtend 64)))
   | .addShift .w64 d n m k => do
     guard (n ≠ .sp ∧ m ≠ .sp)
     put a d (sumVal (a.reg n) (a.reg m) k.toNat)
-  | .addShift .w32 d .. | .addImm true .w32 d .. | .mvn .w32 d _ => do
+  | .addShift .w32 d n m k => do
+    guard (n ≠ .sp ∧ m ≠ .sp)
+    if k.toNat = 0 then putAddW a d (a.reg n) (a.reg m) else put a d (.bits .u32Any .u32Any)
+  | .addImm true .w32 d .. | .mvn .w32 d _ => do
     guard (d ≠ .sp)
     put a d (.bits .u32Any .u32Any)
   | .addImm false .w32 d n k => do
@@ -583,7 +600,14 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     simp [guard,Option.bind_eq_some_iff] at ok
     obtain ⟨⟨hn,hm,div⟩,put'⟩ := ok
     obtain ⟨safe,g⟩ := div_sound he h d hn hm div
-    refine ⟨safe,_,?_,?_, ht.putX (alu_sound (h.reg _ hn) (h.reg _ hm) op w) put'⟩
+    have post : Holds im e ν b (({s with pc := s.pc+4} : State).put d (aluResult w (s.read n) (s.read m) op)) := by
+      split at put'
+      · rename_i eq
+        obtain ⟨rfl,rfl⟩ := eq
+        rw [alu_addW]
+        exact putAddW_sound ht (h.reg _ hn) (h.reg _ hm) put'
+      · exact ht.putX (alu_sound (h.reg _ hn) (h.reg _ hm) op w) put'
+    refine ⟨safe,_,?_,?_,post⟩
     · simp only [step,guard,valid,g,ite_true]; rfl
     · simp
   case shiftImm op w d n k =>
@@ -593,7 +617,12 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
   case addShift w d n m k =>
     cases w <;> simp [guard,Option.bind_eq_some_iff] at ok
     · simp [DivSafe,step,guard,valid]
-      exact ht.putX (word_sound _ _) ok.2
+      obtain ⟨⟨hn,hm⟩,ok⟩ := ok
+      split at ok
+      · rename_i zero
+        simp [zero]
+        exact putAddW_sound ht (h.reg _ hn) (h.reg _ hm) ok
+      · exact ht.putX (word_sound _ _) ok
     obtain ⟨⟨hn,hm⟩,ok⟩ := ok
     refine ⟨trivial,_,?_,?_, ht.putX (sum_sound (h.reg _ hn) (h.reg _ hm) k.toNat) ok⟩
     · simp [step,guard,valid,clip]

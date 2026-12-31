@@ -44,6 +44,22 @@ private def sampleOK (code : List WasmInsn) :=
   let m := sample code
   checkWasmObject p m (encode m)
 
+/-- Exercise the same executable steps used by the whole-execution theorem. -/
+private def sampleRun (code : List WasmInsn) : Exec (Option WasmMachine) := do
+  let m := sample code
+  unless sampleOK code do throw .malformed
+  run m (← start m (initialMemory m) "sample" []) 100
+
+#guard (sampleRun [.block, .loop, .iconst .w32 0, .brIf 0, .br 1, .end, .end,
+    .iconst .w32 0, .ifThen, .unreachable, .otherwise, .iconst .w32 42, .ret,
+    .end, .unreachable] matches .ok (some { stack := [⟨.i32,42⟩], calls := [], done := true, .. }))
+#guard (sampleRun [.loop, .br 0, .end, .iconst .w32 0] matches .ok none)
+#guard (sampleRun [.iconst .w32 0, .ifThen, .unreachable, .end, .iconst .w32 1]
+    matches .ok (some { stack := [⟨.i32,1⟩], .. }))
+#guard (sampleRun [.iconst .w32 1, .iconst .w32 0, .quot .w32 .remU true] matches .error .explicit)
+#guard (sampleRun [.iconst .w32 (-2147483648), .iconst .w32 (-1), .quot .w32 .divS true]
+    matches .error .explicit)
+
 #guard sampleOK [.iconst .w32 10, .divConst .w32 .divU 2]
 #guard !sampleOK [.iconst .w32 10, .divConst .w32 .divU 0]
 #guard !sampleOK [.iconst .w32 (-2147483648), .divConst .w32 .divS (-1)]

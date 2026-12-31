@@ -269,11 +269,17 @@ priv fn lower_proc(
     if pr.fuel is .Some(fuel) {
         let assigned: Vec<str> = []
         collect_assigned_vars(lo, pr.body, mut assigned)
-        if !(target is .X86_64) {
-            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded requires target x86_64"))
+        let max_fuel_reg: u8 = match target {
+            .X86_64 => 6
+            .Arm64 => 8
+            .Wasm32 => 255
+            .Ptx | .Spirv | .Metal | .Wgsl => 0
         }
-        if !abi_params.any({ p => p.name == fuel && p.ty is .Prim(.U64) && p.loc is .Reg(r) && r < 6 }) {
-            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded($fuel) requires a u64 parameter in a SysV argument register"))
+        if max_fuel_reg == 0 {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded requires target x86_64, arm64, or wasm32"))
+        }
+        if !abi_params.any({ p => p.name == fuel && p.ty is .Prim(.U64) && p.loc is .Reg(r) && r < max_fuel_reg }) {
+            lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded($fuel) requires a u64 parameter in an argument register"))
         }
         if !(sig.ret_ty is .Prim(.Void | .U64 | .I64 | .U32 | .I32 | .U16 | .I16 | .U8 | .I8)) {
             lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded requires a void or integer return type"))

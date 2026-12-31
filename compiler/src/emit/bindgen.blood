@@ -8,6 +8,267 @@ pub struct BloodBindgenOpts {
     pub lib_dir: str
 }
 
+/// One input file of a multi-root `mallow bindgen`.
+pub struct BindingModule {
+    pub path: str
+    pub ir: mallow.ir.IrModule
+}
+
+/// Every export of the input modules with one definition of each shared type.
+pub struct BindingSet {
+    pub ir: mallow.ir.IrModule
+    pub warnings: Vec<str>
+    /// CPU features declared by the module of each export.
+    pub features: Map<str, Vec<str>>
+}
+
+priv struct BindingOrigin {
+    record: str
+    path: str
+}
+
+// Types share one namespace in every output language. Identical definitions
+// merge, whether they arrived through an import or were written twice.
+priv fn claim_type(mut seen: Map<str, BindingOrigin>, mut errors: Vec<str>,
+    name: str, record: str, path: str) -> bool {
+    if seen.get_view(name) is .Some(old) {
+        if old.record != record {
+            errors.push("conflicting definitions of '$name':\n  ${old.path}: ${old.record}\n  $path: $record")
+        }
+        return false
+    }
+    seen.insert(name.clone(), BindingOrigin { record: record.clone(), path: path.clone() })
+    true
+}
+
+/// Combine root modules for one binding file. Conflicting types, two exports
+/// with one symbol and mixed targets are errors. Constants are often private
+/// words that modules happen to share, so an ambiguous one is left out.
+pub fn merge_binding_modules(modules: Vec<BindingModule>) -> Result<BindingSet, Vec<str>> {
+    let errors: Vec<str> = []
+    if modules.is_empty() { return .Err(["bindgen needs at least one input module"]) }
+    let target = modules[0].ir.target
+    let index = mallow.ir.ModuleIndex.empty(target)
+    let procs: Vec<mallow.ir.IrProc> = []
+    let types: Map<str, BindingOrigin> = Map.new()
+    let exports: Map<str, u64> = Map.new()
+    let features: Map<str, Vec<str>> = Map.new()
+    for mi in 0..modules.len() {
+        let m = modules[mi]
+        let idx = m.ir.index
+        if m.ir.target != target {
+            errors.push("cannot bind ${target.name()} and ${m.ir.target.name()} modules together: ${modules[0].path}, ${m.path}")
+        }
+        for name in idx.distinct_types.keys_view() {
+            let .Some(d) = idx.distinct_types.get_cloned(name) else { continue }
+            if claim_type(mut types, mut errors, name, "distinct ${d.base.name()}", m.path) {
+                index.distinct_types.insert(name.clone(), d)
+            }
+        }
+        for en in idx.enums {
+            if claim_type(mut types, mut errors, en.name, abi_enum(en), m.path) {
+                index.enum_by_name.insert(en.name.clone(), index.enums.len())
+                index.enums.push(en.clone())
+            }
+        }
+        for fl in idx.layouts {
+            if claim_type(mut types, mut errors, fl.name, abi_layout(fl), m.path) {
+                index.layout_by_name.insert(fl.name.clone(), index.layouts.len())
+                index.layouts.push(fl.clone())
+            }
+        }
+        for pr in m.ir.procs {
+            if !abi_export(pr) { continue }
+            if exports.get_cloned(pr.name) is .Some(old) {
+                errors.push("'${pr.name}' is exported by both ${modules[old].path} and ${m.path}")
+                continue
+            }
+            exports.insert(pr.name.clone(), mi)
+            if idx.proc_by_name.get_cloned(pr.name) is .Some(pi) {
+                index.proc_by_name.insert(pr.name.clone(), index.procs.len())
+                index.procs.push(idx.procs[pi].clone())
+            }
+            features.insert(pr.name.clone(), idx.target_features.clone())
+            procs.push(pr.clone())
+        }
+    }
+    if !errors.is_empty() { return .Err(errors) }
+
+    let warnings: Vec<str> = []
+    let first: Map<str, BindingOrigin> = Map.new()
+    let dropped: Set<str> = Set.new()
+    for m in modules {
+        for c in binding_consts(m.ir.index) {
+            let record = "${c.ty.name()} ${binding_literal(c.ty, c.bits)}"
+            let other: str = if first.get_view(c.name) is .Some(old) {
+                if old.record == record { continue }
+                "${old.record} in ${old.path}"
+            } else if types.get_view(c.name) is .Some(old) {
+                "a type in ${old.path}"
+            } else if exports.get_cloned(c.name) is .Some(at) {
+                "a procedure in ${modules[at].path}"
+            } else {
+                first.insert(c.name.clone(), BindingOrigin { record, path: m.path.clone() })
+                index.consts.insert(c.name.clone(), c.bits)
+                index.const_types.insert(c.name.clone(), c.ty)
+                continue
+            }
+            if dropped.insert(c.name.clone()) {
+                warnings.push("constant '${c.name}' is ambiguous and was left out: $other, $record in ${m.path}")
+            }
+        }
+    }
+    for name in dropped.items_view() { let _ = index.consts.remove(name) }
+    .Ok(BindingSet { ir: mallow.ir.IrModule { target, index, procs, laws: [] }, warnings, features })
+}
+
+/// Exports of `root` that run unsafe, `io` or external code, each with the
+/// procedure at fault. An import is only a signature in its importer, so
+/// `modules` holds what `build` links for this root, itself included. A callee
+/// that none of them defines counts as external.
+pub fn trusted_exports(root: mallow.ir.IrModule, modules: Vec<mallow.ir.IrModule>) -> Map<str, str> {
+    let homes: Map<str, u64> = Map.new()
+    for mi in 0..modules.len() {
+        for sig in modules[mi].index.procs {
+            if sig.is_export && !sig.is_extern { homes.insert(sig.name.clone(), mi) }
+        }
+    }
+    let result: Map<str, str> = Map.new()
+    for pr in root.procs {
+        if !abi_export(pr) { continue }
+        if trusted_callee(modules, homes, pr.name) is .Some(callee) { result.insert(pr.name.clone(), callee) }
+    }
+    result
+}
+
+priv fn trusted_callee(modules: Vec<mallow.ir.IrModule>, homes: Map<str, u64>, root: str) -> Option<str> {
+    let pending: Vec<(u64, str)> = [(homes.get_cloned(root) ?? 0, root.clone())]
+    let seen: Set<(u64, str)> = Set.new()
+    let next: u64 = 0
+    while next < pending.len() {
+        let item = pending[next].clone()
+        next += 1
+        if !seen.insert(item.clone()) { continue }
+        let (mi, name) = item
+        let ir = modules[mi]
+        if ir.index.proc_by_name.get_cloned(name) is .Some(pi) {
+            let sig = ir.index.procs[pi]
+            if sig.kind is .Unsafe | .Io | .Gpu { return .Some(name) }
+            if sig.is_extern {
+                let .Some(home) = homes.get_cloned(name) else { return .Some(name) }
+                pending.push((home, name))
+                continue
+            }
+        }
+        for pr in ir.procs {
+            if pr.name != name { continue }
+            if pr.has_unsafe_block { return .Some(name) }
+            for op in pr.ops {
+                if op is .Call { callee, .. } { pending.push((mi, callee.clone())) }
+            }
+        }
+    }
+    .None
+}
+
+priv struct BindingConst {
+    name: str
+    ty: mallow.syntax.PrimType
+    bits: i64
+}
+
+// Constants keep raw words in i64. An untyped one is u64 unless its
+// expression was signed. Values wrap to a declared narrow type.
+priv fn binding_consts(idx: mallow.ir.ModuleIndex) -> Vec<BindingConst> {
+    let result: Vec<BindingConst> = []
+    for pair in binding_pairs(idx.consts) {
+        let ty: mallow.syntax.PrimType = if idx.const_types.get_cloned(pair.0) is .Some(pt) {
+            pt
+        } else if pair.1 < 0 && !idx.unsigned_consts.contains(pair.0) {
+            .I64
+        } else {
+            .U64
+        }
+        let bits = if ty is .Bool | .F16 | .F32 | .F64 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void {
+            pair.1
+        } else {
+            mallow.ir.eval_const_cast(pair.1.to_u64(), .Prim(.U64), .Prim(ty)).to_i64()
+        }
+        result.push(BindingConst { name: pair.0.clone(), ty, bits })
+    }
+    result.sort_by { a, b => a.name.cmp(b.name) }
+    result
+}
+
+/// The digits of a raw constant word in its own type, for Blood and Rust.
+priv fn binding_literal(ty: mallow.syntax.PrimType, bits: i64) -> str {
+    match ty {
+        .Bool => if bits != 0 { "true" } else { "false" }
+        .F16 | .F32 | .F64 => "$bits.0"
+        .U8 | .U16 | .U32 | .U64 => "${bits.to_u64()}"
+        .I8 | .I16 | .I32 | .I64 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void => "$bits"
+    }
+}
+
+// Nested array labels keep their Mallow spelling, "[[u8; 4]; 2]".
+priv fn array_element(label: str) -> Option<(str, str)> {
+    if !label.starts_with("[") || !label.ends_with("]") { return .None }
+    let inner: view str = label[1..(label.len() - 1)]
+    let parts = inner.to_owned().split("; ")
+    if parts.len() < 2 { return .None }
+    let count = parts[parts.len() - 1].clone()
+    parts.truncate(parts.len() - 1)
+    .Some((std.text.join(parts, "; "), count))
+}
+
+@derive(Copy)
+priv struct NaturalShape {
+    exact: bool
+    align: u32
+}
+
+// Blood's `f16` has neither `Eq` nor `Show`, so no struct around it can derive them.
+priv fn contains_f16(idx: mallow.ir.ModuleIndex, fl: mallow.ir.FrozenLayout) -> bool {
+    fl.fields.any { f =>
+        let label = f.ty.display()
+        while array_element(label) is .Some(a) { label = a.0 }
+        if idx.layout_by_name.get_cloned(label) is .Some(li) {
+            natural_shape(idx, idx.layouts[li], false).exact && contains_f16(idx, idx.layouts[li])
+        } else {
+            label == "f16"
+        }
+    }
+}
+
+// Where a C-like compiler places the fields when nothing is packed. A strict
+// shape also needs the exact alignment. Otherwise a packed layout may gain
+// alignment, which kernels accept, as long as no field or size moves.
+priv fn natural_shape(idx: mallow.ir.ModuleIndex, fl: mallow.ir.FrozenLayout, strict: bool) -> NaturalShape {
+    let offset: u32 = 0
+    let align: u32 = 1
+    let exact = true
+    for f in fl.fields {
+        let a = if strict { mallow.ir.ir_type_size_align(idx, f.ty).1 } else { blood_align(idx, f.ty) }
+        a = std.num.max(a, 1)
+        offset = (offset + a - 1) / a * a
+        if offset != f.offset { exact = false }
+        offset = f.offset + f.size
+        align = std.num.max(align, a)
+    }
+    let whole = std.num.max(align, fl.align)
+    if (strict && align > fl.align) || (offset + whole - 1) / whole * whole != fl.size { exact = false }
+    NaturalShape { exact, align }
+}
+
+// Alignment of a type as the Blood bindings declare it.
+priv fn blood_align(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> u32 {
+    let label = ty.display()
+    while array_element(label) is .Some(a) { label = a.0 }
+    let .Some(li) = idx.layout_by_name.get_cloned(label) else { return mallow.ir.ir_type_size_align(idx, ty).1 }
+    let shape = natural_shape(idx, idx.layouts[li], false)
+    std.num.max(if shape.exact { shape.align } else { 1 }, idx.layouts[li].align)
+}
+
 pub fn BloodBindgenOpts.default() -> BloodBindgenOpts {
     BloodBindgenOpts {
         namespace_name: "mw_ffi"
@@ -63,7 +324,7 @@ pub fn validate_blood_enum_discriminants(ir: mallow.ir.IrModule) -> Vec<str> {
         for pair in sorted {
             let vname = pair.0
             let disc = pair.1
-            if disc < 0 {
+            if disc < 0 && mallow.ir.is_signed_scalar(.Prim(en.repr)) {
                 warnings.push("enum '${en.name}' variant '$vname' has negative discriminant $disc (emitting ABI-exact @repr(transparent) wrapper + pub const constants)")
                 break
             }
@@ -72,7 +333,7 @@ pub fn validate_blood_enum_discriminants(ir: mallow.ir.IrModule) -> Vec<str> {
                 break
             }
             if disc != expected {
-                warnings.push("enum '${en.name}' has non-contiguous discriminant at variant '$vname' (expected $expected, got $disc; emitting ABI-exact @repr(transparent) wrapper + pub const constants)")
+                warnings.push("enum '${en.name}' has non-contiguous discriminant at variant '$vname' (expected $expected, got ${binding_literal(en.repr, disc)}; emitting ABI-exact @repr(transparent) wrapper + pub const constants)")
                 break
             }
             prev_opt = .Some(disc)
@@ -82,9 +343,22 @@ pub fn validate_blood_enum_discriminants(ir: mallow.ir.IrModule) -> Vec<str> {
     warnings
 }
 
+// `packed` with a large `align` can leave a size that no other language can
+// give an aligned type.
+priv fn validate_layout_sizes(ir: mallow.ir.IrModule, flag: str) -> Vec<mallow.diag.Diag> {
+    let diags: Vec<mallow.diag.Diag> = []
+    for fl in ir.index.layouts {
+        if fl.size % fl.align != 0 {
+            diags.push(mallow.diag.Diag.at("E0513", fl.span,
+                "bindgen $flag: size ${fl.size} of packed layout '${fl.name}' is not a multiple of its alignment ${fl.align}"))
+        }
+    }
+    diags
+}
+
 /// SysV scalar f32 and f64 use the baseline SSE register bank.
 pub fn validate_blood_bindings(ir: mallow.ir.IrModule) -> Vec<mallow.diag.Diag> {
-    let diags: Vec<mallow.diag.Diag> = []
+    let diags = validate_layout_sizes(ir, "--blood")
     if !(ir.target is .X86_64) {
         return diags
     }
@@ -204,21 +478,11 @@ pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> st
 
 pub fn emit_blood_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
     // 1. Emit Mallow `const` ABI constants sorted deterministically by name
-    let sorted_consts = binding_pairs(idx.consts)
-    sorted_consts.sort_by { a, b => a.0.cmp(b.0) }
-    if !sorted_consts.is_empty() {
+    let consts = binding_consts(idx)
+    if !consts.is_empty() {
         out.push("\n")
-        for pair in sorted_consts {
-            let cname = escape_blood_ident(pair.0)
-            let cval = pair.1
-            let cty: str = if idx.const_types.get_cloned(pair.0) is .Some(pt) {
-                blood_prim_type(pt)
-            } else if cval < 0 {
-                "i64"
-            } else {
-                "u64"
-            }
-            out.push("pub const $cname: $cty = $cval\n")
+        for c in consts {
+            out.push("pub const ${escape_blood_ident(c.name)}: ${blood_prim_type(c.ty)} = ${binding_literal(c.ty, c.bits)}\n")
         }
     }
 
@@ -246,18 +510,32 @@ pub fn emit_blood_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
             out.push("    pub raw: $bprim\n")
             out.push("}\n")
             for pair in sorted {
-                out.push("pub const ${en.name}_${pair.0}: ${en.name} = ${en.name} { raw: ${pair.1}$bprim }\n")
+                out.push("pub const ${en.name}_${pair.0}: ${en.name} = ${en.name} { raw: ${binding_literal(en.repr, pair.1)}$bprim }\n")
             }
         }
     }
 
     // 3. Emit `@repr(C)` structs with default zero initializers on `_pad*` fields and exact layout comments
     for fl in idx.layouts {
+        let shape = natural_shape(idx, fl, false)
         out.push("\n")
         out.push("/// Mallow layout `${fl.name}` (sizeof=${fl.size}, alignof=${fl.align})\n")
+        if !shape.exact {
+            // Blood has no packed representation. Bytes keep the size and
+            // alignment, where typed fields would silently move.
+            out.push("/// Packed: Blood cannot place these fields, so read them from `bytes`:\n")
+            for f in fl.fields {
+                out.push("/// - `${f.name}: ${f.ty.display()}` offsetof=${f.offset}, sizeof=${f.size}\n")
+            }
+        }
         out.push("@repr(C)\n")
-        out.push("@derive(Copy, Eq, Show)\n")
+        if (if shape.exact { shape.align } else { 1 }) < fl.align { out.push("@align(${fl.align})\n") }
+        out.push(if shape.exact && contains_f16(idx, fl) { "@derive(Copy)\n" } else { "@derive(Copy, Eq, Show)\n" })
         out.push("pub struct ${fl.name} {\n")
+        if !shape.exact {
+            out.push("    pub bytes: [u8; ${fl.size}]\n}\n")
+            continue
+        }
         for f in fl.fields {
             let bty = blood_field_type(f.ty)
             let fname = escape_blood_ident(f.name)
@@ -365,8 +643,9 @@ priv fn blood_extern_param(pname: str, ty: mallow.ir.IrType) -> str {
 priv fn blood_field_type(ty: mallow.ir.IrType) -> str {
     match ty {
         .Array { elem_label, count, .. } => "[${blood_elem_label(elem_label)}; $count]"
-        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Slice { .. }
-        | .Pool { .. } | .Ptr { .. } | .Vram { .. } | .Buffer { .. } => blood_scalar_type(ty)
+        // A handle in memory is an address and a length.
+        .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => "[u64; 2]"
+        .Prim(_) | .Enum { .. } | .Index { .. } | .Layout(_) | .Ptr { .. } => blood_scalar_type(ty)
     }
 }
 
@@ -404,6 +683,8 @@ priv fn blood_prim_type(pt: mallow.syntax.PrimType) -> str {
 }
 
 priv fn blood_elem_label(label: str) -> str {
+    if index_element(label) is .Some(index) { return blood_elem_label(index.0) }
+    if array_element(label) is .Some(a) { return "[${blood_elem_label(a.0)}; ${a.1}]" }
     if mallow.syntax.PrimType.parse(label) is .Some(pt) {
         return blood_prim_type(pt)
     }
@@ -411,13 +692,9 @@ priv fn blood_elem_label(label: str) -> str {
 }
 
 priv fn escape_blood_ident(name: str) -> str {
-    if name == "type" || name == "in" || name == "match" || name == "loop"
-        || name == "fn" || name == "let" || name == "mut" || name == "move"
-        || name == "region" || name == "recur" || name == "test" || name == "service" {
-        "r#$name"
-    } else {
-        name.clone()
-    }
+    // Checked against `blood check` 0.0.26, plus the contextual words escaped so far.
+    let words = " type in service match loop fn let mut move region recur test self Self if else while for return break continue true false struct enum priv namespace const requires ensures "
+    if words.contains(" $name ") { "r#$name" } else { name.clone() }
 }
 
 priv fn is_contiguous_zero_based_enum(sorted: Vec<(str, i64)>) -> bool {

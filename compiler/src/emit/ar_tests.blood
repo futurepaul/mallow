@@ -1,0 +1,110 @@
+namespace mallow.emit
+
+priv fn ar_tool(root: str, tool: str, move args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(tool)
+    cmd.args = move args
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 120_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => {
+            std.sys.Stdio.eprintln("$tool: ${output.status}\n${output.stdout}\n${output.stderr}")
+            assert false
+            output
+        }
+        e => fail e
+    }
+    out.stdout
+}
+
+priv fn ar_object(src: str) -> Vec<u8> fails { X86LowerError, ElfEmitError } {
+    let ir = c_test_ir(src)
+    emit_x86_elf64(lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?)?
+}
+
+test "static archives are byte-identical to GNU ar rcsD" {
+    provide { std.sys.Host } {
+        let one = ar_object("export proc one(x: u64) -> u64 { return x + 1; } proc hidden(x: u64) -> u64 { return x; } export proc uses(x: u64) -> u64 { return hidden(x); }")?
+        let two = ar_object("extern proc outside(x: u64) -> u64; export proc two(x: u64) -> u64 { return outside(x); }")?
+        let cases: Vec<Vec<(str, Vec<u8>)>> = [
+            [("one.o", one.clone())],
+            // Both sides of the 15-byte limit, an odd table, an odd size and a member without symbols.
+            [("one.o", one.clone()), ("exactly15bytes.o", two.clone()), ("fourteen_byt.o", two.clone()),
+                ("a_name_longer_than_fifteen.o", one.clone()), ("odd.txt", [1u8, 2, 3]), ("another_rather_long_name.o", two.clone())],
+            [("only.txt", [7u8])],
+            [("a_text_name_longer_than_fifteen.txt", [7u8, 8])],
+            [],
+        ]
+        for members in cases {
+            let tmp = std.r#test.TempDir.with_prefix("mw_ar_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let args: Vec<str> = ["rcsD", "ref.a"]
+            for m in members {
+                std.sys.Fs.write("$root/${m.0}", m.1)?
+                args.push(m.0.clone())
+            }
+            let _ = ar_tool(root, "ar", move args)?
+            assert emit_static_archive(members) == std.sys.Fs.read("$root/ref.a")?
+        }
+    }
+}
+
+test "archive index names only global definitions and stores path basenames" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_ar_index_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let object = ar_object("extern proc outside(x: u64) -> u64; proc hidden(x: u64) -> u64 { return outside(x); } export proc shown(x: u64) -> u64 { return hidden(x); }")?
+        assert elf_defined_symbols(object) == ["shown"]
+        std.sys.Fs.write("$root/lib.a", emit_static_archive([("some/dir/unit.o", object.clone())]))?
+        assert ar_tool(root, "ar", ["t", "lib.a"])? == "unit.o\n"
+        assert ar_tool(root, "nm", ["-s", "lib.a"])?.contains("shown in unit.o")
+        let _ = ar_tool(root, "ar", ["x", "lib.a"])?
+        assert std.sys.Fs.read("$root/unit.o")? == object
+    }
+}
+
+test "archive writer stores damaged ELF members without reading past them" {
+    let object = ar_object("export proc f(x: u64) -> u64 { return x; }")?
+    for n in 0..object.len() {
+        let cut = object.slice(0, n)
+        let _ = emit_static_archive([("cut.o", cut)])
+    }
+    // Every byte of the file header and section table, set to its largest value.
+    for i in 0..640 {
+        let bad = object.clone()
+        bad[i] = 255
+        let _ = elf_defined_symbols(bad)
+    }
+    for i in 40..48 {
+        let bad = object.clone()
+        for j in i..48 { bad[j] = 255 }
+        assert elf_defined_symbols(bad).is_empty()
+    }
+}
+
+test "fingerprint object carries the symbols and words of the fingerprint assembly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_ar_abi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let src = "export proc f(x: u64) -> u64 { return x; } export proc g(x: u32) { }"
+        let ir = c_test_ir(src)
+        std.sys.write_text("$root/abi.s", emit_abi_fingerprint_asm(ir, "unit"))?
+        std.sys.Fs.write("$root/direct.o", emit_abi_fingerprint_elf(ir, "unit")?)?
+        let _ = ar_tool(root, "as", ["--64", "abi.s", "-o", "ref.o"])?
+        for name in ["ref", "direct"] {
+            let _ = ar_tool(root, "objcopy", ["-O", "binary", "-j", ".rodata", "$name.o", "$name.bin"])?
+        }
+        assert std.sys.Fs.read("$root/ref.bin")?.len() == 24
+        assert std.sys.Fs.read("$root/ref.bin")? == std.sys.Fs.read("$root/direct.bin")?
+        assert ar_tool(root, "nm", ["-S", "ref.o"])? == ar_tool(root, "nm", ["-S", "direct.o"])?
+
+        let arm = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert arm.diags.is_empty()
+        std.sys.Fs.write("$root/arm.o", emit_abi_fingerprint_elf(arm.ir, "unit")?)?
+        assert ar_tool(root, "readelf", ["-hW", "arm.o"])?.contains("AArch64")
+        assert ar_tool(root, "llvm-nm", ["-S", "arm.o"])?.contains(" R __mw_abi_f_${compute_proc_abi_hash(arm.ir, arm.ir.procs[0])}")
+    }
+}

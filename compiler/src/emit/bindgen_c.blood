@@ -187,6 +187,8 @@ pub fn emit_abi_fingerprint_asm(ir: mallow.ir.IrModule, mod_name: str) -> str {
         let sym = item.0
         out.push(".globl $sym\n.type $sym, @object\n$sym:\n  .quad 0x${item.1}\n.size $sym, 8\n")
     }
+    // Without this note GNU ld assumes the object needs an executable stack.
+    if ir.target is .X86_64 | .Arm64 { out.push(".section .note.GNU-stack,\"\",@progbits\n") }
     out
 }
 
@@ -215,6 +217,7 @@ priv fn c_primitive(pt: mallow.syntax.PrimType) -> str {
 
 priv fn c_element(label: str) -> str {
     if index_element(label) is .Some(index) { return c_element(index.0) }
+    if array_element(label) is .Some(a) { return c_element(a.0) }
     if mallow.syntax.PrimType.parse(label) is .Some(pt) {
         return c_primitive(pt)
     }
@@ -302,7 +305,12 @@ priv fn emit_c_layout(mut out: str, idx: mallow.ir.ModuleIndex, fl: mallow.ir.Fr
     out.push("\n#ifndef $guard\n#define $guard\n")
     out.push("struct __attribute__((${attr}aligned(${fl.align}))) $name {\n")
     for f in fl.fields {
-        let suffix = if f.ty is .Array { count, .. } { "[$count]" } else { "" }
+        let suffix = ""
+        let label = f.ty.display()
+        while array_element(label) is .Some(a) {
+            suffix.push("[${a.1}]")
+            label = a.0
+        }
         out.push("    ${c_type(f.ty)} ${c_field_name(f.name)}$suffix;\n")
     }
     out.push("};\n")
@@ -369,7 +377,24 @@ priv fn emit_c_proc(mut out: str, pr: mallow.ir.IrProc) {
     out.push("    ${prefix}${pr.name}(${std.text.join(args, ", ")});\n}\n")
 }
 
-pub fn emit_c_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
+// Primitive handles named by an exported signature or a layout field.
+priv fn c_primitive_handles(ir: mallow.ir.IrModule) -> Vec<str> {
+    let types: Vec<mallow.ir.IrType> = []
+    for pr in ir.procs {
+        if abi_export(pr) { for p in pr.abi_params { types.push(p.ty.clone()) } }
+    }
+    for fl in ir.index.layouts { for f in fl.fields { types.push(f.ty.clone()) } }
+    let result: Vec<str> = []
+    for ty in types {
+        let (.Slice { elem_label, .. } | .Vram { elem_label, .. } | .Buffer { elem_label, .. }) = ty else { continue }
+        let label = if index_element(elem_label) is .Some(index) { index.0 } else { elem_label.clone() }
+        if mallow.syntax.PrimType.parse(label).is_some() && !result.contains(label) { result.push(label) }
+    }
+    result
+}
+
+pub fn emit_c_abi_types(mut out: str, idx: mallow.ir.ModuleIndex,
+    primitives: Vec<str> = ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "bool"]) {
     for name in idx.distinct_types.keys_view() {
         if idx.distinct_types.get_view(name) is .Some(d) {
             out.push("typedef ${c_primitive(d.base)} $name;\n")
@@ -380,9 +405,7 @@ pub fn emit_c_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
         out.push("#ifndef MW_FWD_${fl.name}\n#define MW_FWD_${fl.name}\n")
         out.push("typedef struct ${fl.name} ${fl.name};\n#endif\n")
     }
-    for elem in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "bool"] {
-        emit_c_handles(mut out, "slice", elem)
-    }
+    for elem in primitives { emit_c_handles(mut out, "slice", elem) }
     for en in idx.enums { emit_c_handles(mut out, "slice", en.name) }
     for fl in idx.layouts {
         emit_c_handles(mut out, "pool", fl.name)
@@ -415,7 +438,7 @@ pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
         MW_ABI_ASSERT(sizeof(void *) == 8, "Mallow requires 64-bit pointers");
         """
     out.push("\n")
-    emit_c_abi_types(mut out, ir.index)
+    emit_c_abi_types(mut out, ir.index, c_primitive_handles(ir))
 
     // A discarded expression like (void)sym leaves no relocation at -O2.
     // Pin one table per translation unit, outside the wrappers' hot paths.

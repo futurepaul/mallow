@@ -47,6 +47,8 @@ priv struct Expander {
     owned: Set<str> = Set.new()
     // Leases bound to a `mut` parameter so far, in expansion order.
     mutated: Vec<str> = []
+    // Whether `return` leaves a procedure whose result is `bool`.
+    returns_bool: bool = false
 }
 
 // A CPU build still type checks its kernels, for the first GPU target declared.
@@ -107,6 +109,7 @@ pub fn expand_module(move m: Module, target: TargetArch) -> ExpandResult {
                 shadow_consts(mut ex, body)
                 let host = ex.target
                 if ex.module.procs[i].kind is .Gpu { ex.target = kernel_target(ex.module, host) }
+                ex.returns_bool = is_bool(ex.module, ex.module.procs[i].ret_ty)
                 let expanded = expand_stmts(mut ex, body, 0)
                 ex.target = host
                 ex.module.procs[i].body = expanded
@@ -142,14 +145,24 @@ priv fn read_param_modes(mut ex: Expander) {
             let mode: ParamMode = .Value
             if ex.module.types[p.ty.idx.to_u64()].kind is .Named(text) && ParamMode.split(text) is .Some((qualifier, name)) {
                 mode = qualifier
-                let kind: TypeKind = if PrimType.parse(name) is .Some(pt) { .Prim(pt) } else { .Named(name) }
-                ex.module.procs[i].params[j].ty = ex.module.add_type(TypeNode { kind, span: p.span })
+                ex.module.procs[i].params[j].ty = ex.module.add_type(TypeNode { kind: plain_type(name), span: p.span })
             }
             modes.push(mode)
         }
         ex.modes.push(modes)
     }
 }
+
+// The type that `ParamMode.split` left as text.
+priv fn plain_type(text: str) -> TypeKind {
+    if PrimType.parse(text) is .Some(pt) { return .Prim(pt) }
+    let is_mut = text.starts_with("mut ")
+    let name = if is_mut { text[4..] } else { text[0..] }
+    if !name.starts_with("ptr<") { return .Named(text.clone()) }
+    .Ptr { target_name: name[4..(name.len() - 1)].clone(), is_mut, is_bare: false }
+}
+
+priv fn is_bool(m: Module, ty: Option<TypeId>) -> bool { ty is .Some(t) && m.types[t.idx.to_u64()].kind is .Prim(.Bool) }
 
 priv fn is_mask(m: Module, ty: TypeId) -> bool { m.types[ty.idx.to_u64()].kind is .Named("mask") }
 
@@ -200,7 +213,8 @@ priv fn stmt_parts(kind: StmtKind) -> (Vec<ExprId>, Vec<Vec<StmtId>>) {
     (exprs, bodies)
 }
 
-priv fn expr_children(m: Module, eid: ExprId) -> Vec<ExprId> {
+/// The direct operands of an expression.
+pub fn expr_children(m: Module, eid: ExprId) -> Vec<ExprId> {
     match m.exprs[eid.idx.to_u64()].kind {
         .Binary { lhs, rhs, .. } | .Index { base: lhs, index: rhs } => [lhs, rhs]
         .Unary { operand: e, .. } | .Field { base: e, .. } | .PoolTagCast { arg: e, .. } | .Paren(e) => [e]
@@ -1032,6 +1046,30 @@ priv fn is_predicate(m: Module, eid: ExprId) -> bool {
     }
 }
 
+// One comparison or literal, which is a value without any branch.
+priv fn is_comparison(m: Module, eid: ExprId) -> bool {
+    match m.exprs[eid.idx.to_u64()].kind {
+        .Binary { op, .. } => op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+        .BoolLit(_) => true
+        .Paren(inner) | .Unary { op: .Not, operand: inner } => is_comparison(m, inner)
+        _ => false
+    }
+}
+
+priv fn calls_bool_inline(ex: Expander, eid: ExprId) -> bool {
+    match ex.module.exprs[eid.idx.to_u64()].kind {
+        .Paren(inner) => calls_bool_inline(ex, inner)
+        .Call { callee, .. } | .NamedCall { callee, .. } =>
+            find_inline_proc(ex.module, callee) is .Some(pi) && is_bool(ex.module, ex.module.procs[pi].ret_ty)
+        _ => false
+    }
+}
+
+priv fn return_bool(mut m: Module, value: bool, sp: mallow.diag.Span) -> StmtId {
+    let e = m.add_expr(Expr { kind: .BoolLit(value), span: sp })
+    m.add_stmt(Stmt { kind: .Return { value: .Some(e) }, span: sp })
+}
+
 priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<StmtId>) {
     let st = ex.module.stmts[sid.idx.to_u64()].clone()
     let sp = st.span
@@ -1185,7 +1223,17 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
             out.push(ex.module.add_stmt(Stmt { kind: .InlineScope { ret_var, body: nb }, span: sp }))
         }
         .Return { value } => {
+            let direct = ex.returns_bool && value is .Some(call) && calls_bool_inline(ex, call)
             let value = expand_optional(mut ex, value, depth, mut out)
+            if direct && value is .Some(result) && !is_comparison(ex.module, result) {
+                // Branch to the two returns. As a value, the result would be
+                // built from its comparisons and then tested again.
+                let no = ex.module.add_expr(Expr { kind: .Unary { op: .Not, operand: result }, span: sp })
+                let failed = return_bool(mut ex.module, false, sp)
+                out.push(ex.module.add_stmt(Stmt { kind: .If { cond: no, then_body: [failed], else_body: [] }, span: sp }))
+                out.push(return_bool(mut ex.module, true, sp))
+                return
+            }
             out.push(ex.module.add_stmt(Stmt { kind: .Return { value }, span: sp }))
         }
         .Check { cond, is_static, pair_tag } => {
@@ -1243,7 +1291,7 @@ priv fn expand_args(
         for i in 0..std.num.min(args.len(), ex.modes[pi].len()) {
             if !(ex.modes[pi][i] is .Mut) { continue }
             let _ = places.insert(i)
-            if plain_name(ex.module, args[i]).is_some() { continue }
+            if plain_name(ex.module, args[i]) is .Some(name) && !names_constant(ex, name) { continue }
             ex.diags.push(mallow.diag.Diag.with_help(
                 "E0203", sp, "argument for `mut` parameter '${ex.module.procs[pi].params[i].name}' of inline proc '$callee' must name a lease",
                 "store the value in a `lease` first and pass its name"
@@ -1251,6 +1299,10 @@ priv fn expand_args(
         }
     }
     expand_values(mut ex, move args, places, depth, mut out)
+}
+
+priv fn names_constant(ex: Expander, name: str) -> bool {
+    (ex.env.consts.contains(name) || ex.env.float_consts.contains(name)) && !ex.shadowed.contains(name)
 }
 
 // Expand values from left to right. Positions in `places` are names, not reads.
@@ -1338,6 +1390,7 @@ priv fn expand_expr_inner(
             .Call { callee, args }
         }
         .Binary { op, lhs, rhs } => {
+            if (op is .And | .Or) && calls_mut(ex, rhs) { return expand_short_circuit(mut ex, op, lhs, rhs, sp, depth, mut out) }
             let pair = expand_values(mut ex, [lhs, rhs], Set.new(), depth, mut out)
             .Binary { op, lhs: pair[0], rhs: pair[1] }
         }
@@ -1359,6 +1412,32 @@ priv fn expand_expr_inner(
     }
     if ex.module.exprs.len() == before { return eid }
     ex.module.add_expr(Expr { kind, span: sp })
+}
+
+// Whether evaluating `eid` can write a lease of the caller.
+priv fn calls_mut(ex: Expander, eid: ExprId) -> bool {
+    if ex.module.exprs[eid.idx.to_u64()].kind is .Call { callee, .. } | .NamedCall { callee, .. }
+        && find_inline_proc(ex.module, callee) is .Some(pi) && ex.modes[pi].any({ m => m is .Mut }) { return true }
+    expr_children(ex.module, eid).any({ e => calls_mut(ex, e) })
+}
+
+// A body that writes a lease of the caller runs only if the left operand
+// does not settle the result, so it cannot be hoisted ahead of the operator.
+priv fn expand_short_circuit(
+    mut ex: Expander, op: BinOp, lhs: ExprId, rhs: ExprId, sp: mallow.diag.Span, depth: u32, mut out: Vec<StmtId>
+) -> ExprId {
+    let left = expand_expr(mut ex, lhs, depth, mut out)
+    let name = "__inl_${ex.next_hygiene}_cond"
+    ex.next_hygiene += 1
+    let ty = ex.module.add_type(TypeNode { kind: .Prim(.Bool), span: sp })
+    out.push(ex.module.add_stmt(Stmt { kind: .Lease { name: name.clone(), saved: false, ty: .Some(ty), init: .Some(left) }, span: sp }))
+    let result = ex.module.add_expr(Expr { kind: .Ident(name), span: sp })
+    let body: Vec<StmtId> = []
+    let value = expand_expr(mut ex, rhs, depth, mut body)
+    body.push(ex.module.add_stmt(Stmt { kind: .Assign { target: result, op: .Assign, value }, span: sp }))
+    let (then_body, else_body): (Vec<StmtId>, Vec<StmtId>) = if op is .And { (body, []) } else { ([], body) }
+    out.push(ex.module.add_stmt(Stmt { kind: .If { cond: result, then_body, else_body }, span: sp }))
+    result
 }
 
 priv fn expand_inline_proc_call(
@@ -1416,25 +1495,25 @@ priv fn inline_body(
             rename.insert(param.name, name)
             continue
         }
+        // A `mut` parameter is another name for the argument. Registers are not
+        // SSA values, so a vector or mask passed by value is one too, unless a
+        // write to either would show through the other.
         let mask = is_mask(ex.module, param.ty)
-        if mask || is_vector(ex.module, param.ty) {
-            // Registers are not SSA values. The parameter is another name for
-            // the argument, unless a write to either would show through the other.
-            let arg = plain_name(ex.module, args[i])
-            let distinct = arg is .Some(name) && !written.contains(name) && !writes_register(ex, pr.body, param.name)
-            if arg is .Some(name) && (modes[i] is .Mut || distinct) {
-                scope.push(alias_lease(mut ex.module, fresh, .Some(param.ty), args[i], sp))
-                if modes[i] is .Mut { ex.mutated.push(name.clone()) }
-                rename.insert(param.name, name)
-                continue
-            }
-            if mask {
-                ex.diags.push(mallow.diag.Diag.with_help(
-                    "E0203", sp, "inline proc '${pr.name}' cannot copy an argument into mask parameter '${param.name}'",
-                    "pass a mask lease, and declare the parameter `mut ${param.name}: mask` if the body writes it"
-                ))
-                return false
-            }
+        let arg = plain_name(ex.module, args[i])
+        let distinct = (mask || is_vector(ex.module, param.ty)) && arg is .Some(name)
+            && !written.contains(name) && !writes_register(ex, pr.body, param.name)
+        if arg is .Some(name) && (modes[i] is .Mut || distinct) {
+            scope.push(alias_lease(mut ex.module, fresh, .Some(param.ty), args[i], sp))
+            if modes[i] is .Mut { ex.mutated.push(name.clone()) }
+            rename.insert(param.name, name)
+            continue
+        }
+        if mask {
+            ex.diags.push(mallow.diag.Diag.with_help(
+                "E0203", sp, "inline proc '${pr.name}' cannot copy an argument into mask parameter '${param.name}'",
+                "pass a mask lease, and declare the parameter `mut ${param.name}: mask` if the body writes it"
+            ))
+            return false
         }
         rename.insert(param.name, fresh.clone())
         scope.push(ex.module.add_stmt(Stmt {
@@ -1444,7 +1523,9 @@ priv fn inline_body(
     }
 
     let cloned_body = clone_stmts_hygienic(mut ex.module, pr.body, prefix, mut rename, empty_subst)
+    let outer = std.mem.replace(mut ex.returns_bool, false)
     scope.append_move(expand_stmts(mut ex, cloned_body, depth))
+    ex.returns_bool = outer
     true
 }
 
@@ -1617,8 +1698,19 @@ priv fn clone_stmts_hygienic(
                 let ns = clone_optional_expr(mut m, start, rename, expr_subst)
                 let ne = clone_optional_expr(mut m, end, rename, expr_subst)
                 let ni = clone_optional_expr(mut m, iter_expr, rename, expr_subst)
-                let nb = clone_stmts_hygienic(mut m, body, prefix, mut rename, expr_subst)
-                .ComptimeFor { var, var2, start: ns, end: ne, inclusive, iter_expr: ni, body: nb }
+                // The loop variable must not capture a lease of the caller that
+                // a `mut` parameter stands for.
+                let names = rename.clone()
+                let values = expr_subst.clone()
+                let fresh: Vec<str> = []
+                for v in [var, var2] {
+                    let _ = values.remove(v)
+                    let name = if v.is_empty() { v.clone() } else { "${prefix}${v}" }
+                    if !v.is_empty() { names.insert(v.clone(), name.clone()) }
+                    fresh.push(name)
+                }
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, values)
+                .ComptimeFor { var: fresh[0].clone(), var2: fresh[1].clone(), start: ns, end: ne, inclusive, iter_expr: ni, body: nb }
             }
             .ComptimeLet { name, value } => {
                 let nv = clone_expr_hygienic(mut m, value, rename, expr_subst)
@@ -1727,7 +1819,9 @@ priv fn subst_asm_operand(
             let tok = tok_v.to_owned()
             if expr_subst.get_cloned(tok) is .Some(eid) {
                 let rep = expr_to_asm_text(m, eid)
-                if !rep.is_empty() {
+                if m.exprs[eid.idx.to_u64()].kind is .Binary { .. } {
+                    out.push("($rep)")
+                } else if !rep.is_empty() {
                     out.push(rep)
                 } else {
                     out.push(tok)

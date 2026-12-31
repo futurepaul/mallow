@@ -1225,7 +1225,12 @@ test "Round 13 vector register budget and raw physical aliases" {
     let prefix = "target x86_64(+avx2); proc f() { "
     for i in 0..16 { prefix.push("lease a$i:v128; vpxor a$i, a$i, a$i; ") }
     assert compile_and_verify("$prefix }", .None).diags.is_empty()
-    assert has_diag_code(compile_and_verify("$prefix lease last:v256; vpxor last, last, last; }", .None).diags, "E0302")
+    // The first 16 are dead when `last` is written, so it can take one of their registers.
+    let last = "$prefix lease last:v256; vpxor last, last, last; "
+    assert compile_and_verify("$last }", .None).diags.is_empty()
+    // Reading all 16 afterwards keeps 17 live at once.
+    for i in 0..16 { last.push("vpxor xmm(last), xmm(last), a$i; ") }
+    assert has_diag_code(compile_and_verify("$last }", .None).diags, "E0302")
     for reg in ["xmm0", "ymm15"] {
         let c = mallow.ir.compile_to_ir("$prefix vpand a0, a1, $reg; }", .None)
         assert has_diag_code(c.diags, "E0302")

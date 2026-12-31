@@ -3366,42 +3366,39 @@ priv fn zmm_operand(pr: mallow.ir.IrProc, raw: str) -> bool {
     pr.vals.any({ v => v.ty is .Prim(.V512) && v.name == raw })
 }
 
-// XMM, YMM and ZMM views of a local share one liveness bit across blocks.
-priv fn vector_bit(mut regs: Map<str, u64>, raw: str) -> u64 {
+// XMM, YMM and ZMM views of a local are one lease. Number leases densely.
+priv fn vector_lease(mut regs: Map<str, u64>, raw: str) -> Option<u64> {
     let name = mallow.ir.simd_vector_base(raw)
-    if mallow.ir.physical_vector_bytes(name).is_some() { return 0 }
-    if regs.get_cloned(name) is .Some(bit) { return bit }
-    if regs.len() > 32 { return 0 }
-    let bit = 1u64 << regs.len()
-    regs.insert(name, bit)
-    bit
+    if mallow.ir.physical_vector_bytes(name).is_some() { return .None }
+    if regs.get_cloned(name) is .Some(id) { return .Some(id) }
+    let id = regs.len()
+    regs.insert(name, id)
+    .Some(id)
 }
 
-@derive(Copy)
+// The leases an instruction reads, and the one it writes or declares.
 priv struct VectorEffect {
-    reads: u64 = 0
-    writes: u64 = 0
+    reads: Vec<u64> = []
+    writes: Option<u64> = .None
+    declares: Option<u64> = .None
 }
 
-priv fn vector_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp, mut regs: Map<str, u64>) -> VectorEffect {
+priv fn vector_effect(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp, mut regs: Map<str, u64>) -> VectorEffect {
     let effect = VectorEffect {}
+    let sources: Vec<str> = []
     match op {
+        .Const { dst, ty: .Prim(.V128 | .V256 | .V512), .. } => {
+            effect.declares = vector_lease(mut regs, pr.vals[dst.idx.to_u64()].name)
+        }
         .SimdLoad { mnemonic: "prefetcht0", .. } => {}
-        .SimdLoad { mnemonic, dst_vec, lhs_vec: .Some(lhs), .. } => {
-            effect.reads = vector_bit(mut regs, lhs)
-            effect.writes = vector_bit(mut regs, dst_vec)
-            if mallow.isa.reads_vec_dst(mnemonic) { effect.reads |= effect.writes }
+        .SimdLoad { mnemonic, dst_vec, lhs_vec, mask, zeroing, .. } => {
+            effect.writes = vector_lease(mut regs, dst_vec)
+            if lhs_vec is .Some(lhs) { sources.push(lhs.clone()) }
+            if (lhs_vec.is_some() && mallow.isa.reads_vec_dst(mnemonic))
+                || (lhs_vec.is_none() && mask.is_some() && !zeroing) { sources.push(dst_vec.clone()) }
         }
-        .SimdLoad { dst_vec, mask: .Some(_), zeroing: false, .. } => {
-            effect.writes = vector_bit(mut regs, dst_vec)
-            effect.reads = effect.writes
-        }
-        .SimdLoad { dst_vec, lhs_vec: .None, .. } | .SimdFromGpr { dst_vec, .. } => {
-            effect.writes = vector_bit(mut regs, dst_vec)
-        }
-        .SimdStore { src_vec, .. } | .SimdToGpr { src_vec, .. } => {
-            effect.reads = vector_bit(mut regs, src_vec)
-        }
+        .SimdFromGpr { dst_vec, .. } => effect.writes = vector_lease(mut regs, dst_vec)
+        .SimdStore { src_vec, .. } | .SimdToGpr { src_vec, .. } => sources.push(src_vec.clone())
         .SimdPure { mnemonic, operands } => {
             // Identical inputs to these instructions produce a constant.
             let constant = (mnemonic == "vpxor" || mnemonic == "vpxord" || mnemonic.starts_with("vpcmpeq"))
@@ -3410,15 +3407,15 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp, mut regs: 
                 let raw = operands[i].trim()
                 if raw.is_empty() || raw.starts_with("-") || (raw.byte(0) >= '0' && raw.byte(0) <= '9')
                     || idx.consts.contains(raw) { continue }
-                let bit = vector_bit(mut regs, raw)
-                if i == 0 && mnemonic != "vptest" {
-                    effect.writes = bit
-                    if mallow.isa.reads_vec_dst(mnemonic) { effect.reads |= bit }
-                }
-                else if !constant { effect.reads |= bit }
+                let written = i == 0 && mnemonic != "vptest"
+                if written { effect.writes = vector_lease(mut regs, raw) }
+                if if written { mallow.isa.reads_vec_dst(mnemonic) } else { !constant } { sources.push(raw) }
             }
         }
         _ => {}
+    }
+    for raw in sources {
+        if vector_lease(mut regs, raw) is .Some(id) && !effect.reads.contains(id) { effect.reads.push(id) }
     }
     effect
 }
@@ -3452,7 +3449,7 @@ priv fn vector_guard(pr: mallow.ir.IrProc, defs: Map<u32, u64>, edge: mallow.ir.
 
 // Follow only paths along which the lease is still uninitialized. Each
 // block can acquire at most two bits, even with nested loops.
-priv fn vector_guarded(pr: mallow.ir.IrProc, effects: Vec<VectorEffect>, bit: u64) -> bool {
+priv fn vector_guarded(pr: mallow.ir.IrProc, effects: Vec<VectorEffect>, lease_id: u64) -> bool {
     let defs = build_def_op_map(pr)
     let succ: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
     let guard: Option<VectorGuard> = .None
@@ -3462,7 +3459,7 @@ priv fn vector_guarded(pr: mallow.ir.IrProc, effects: Vec<VectorEffect>, bit: u6
         if guard.is_some() { continue }
         let block = pr.blocks[edge.to.idx.to_u64()]
         for oi in block.op_start.to_u64()..(block.op_start.to_u64() + block.op_len.to_u64()) {
-            if (effects[oi].writes & bit) != 0 {
+            if effects[oi].writes == .Some(lease_id) {
                 guard = vector_guard(pr, defs, edge)
                 break
             }
@@ -3479,8 +3476,8 @@ priv fn vector_guarded(pr: mallow.ir.IrProc, effects: Vec<VectorEffect>, bit: u6
         // A new dynamic definition (including a loop phi) forgets the test.
         if block.params.any({ v => v.idx == g.lhs }) { paths = 3 }
         for oi in block.op_start.to_u64()..(block.op_start.to_u64() + block.op_len.to_u64()) {
-            if (effects[oi].reads & bit) != 0 { return false }
-            if (effects[oi].writes & bit) != 0 { paths = 0; break }
+            if effects[oi].reads.contains(lease_id) { return false }
+            if effects[oi].writes == .Some(lease_id) { paths = 0; break }
             if pr.ops[oi].dst_val() == .Some(g.lhs) { paths = 3 }
         }
         if paths == 0 { continue }
@@ -3512,80 +3509,93 @@ priv fn check_vector_registers(
             }
         }
     }
-    let wide = 0u64
+    let wide: Vec<u64> = []
     for vm in pr.vals {
         if vm.ty is .Prim(.V512) && !idx.has_feature("avx512f") {
             diags.push(mallow.diag.Diag.at("E0302", pr.span, "v512 requires target feature `+avx512f`"))
             return
         }
-        if vm.ty is .Prim(.V128 | .V256 | .V512) {
-            let bit = vector_bit(mut regs, vm.name)
-            if vm.ty is .Prim(.V256 | .V512) { wide |= bit }
-        }
-    }
-    if regs.is_empty() {
-        let has_simd = for op in pr.ops {
-            if op is .SimdLoad { .. } | .SimdStore { .. } | .SimdFromGpr { .. }
-                | .SimdToGpr { .. } | .SimdPure { .. } { break true }
-        } else { false }
-        if !has_simd { return }
+        if vm.ty is .Prim(.V128 | .V256 | .V512) && vector_lease(mut regs, vm.name) is .Some(id)
+            && vm.ty is .Prim(.V256 | .V512) { wide.push(id) }
     }
     let effects: Vec<VectorEffect> = Vec.with_capacity(pr.ops.len())
     for op in pr.ops {
-        effects.push(vector_effect(idx, op, mut regs))
-    }
-    let limit: u64 = if idx.has_feature("avx512f") { 32 } else { 16 }
-    if regs.len() > limit {
-        diags.push(mallow.diag.Diag.at("E0302", pr.span, "procedure '${pr.name}' needs more than $limit distinct vector registers"))
-        return
+        effects.push(vector_effect(idx, pr, op, mut regs))
     }
     if regs.is_empty() { return }
+    let names: Vec<str> = Vec.filled(regs.len(), "")
+    for name in regs.keys_view() {
+        if regs.get_cloned(name) is .Some(id) { names[id] = name.split("#")[0].clone() }
+    }
+    // Leases can outnumber registers. What has to fit is the set that still
+    // holds a value at one instruction, which the register allocator shares out.
+    let limit: u64 = if idx.has_feature("avx512f") { 32 } else { 16 }
 
-    // A bit means some successor path reads a lease before writing it.
-    // Union of these obligations is dual to intersecting defined leases
-    // at joins. None may reach entry or cross a clobber, even via a loop.
+    // An entry is true while some successor path reads the lease before
+    // writing it. Union of these obligations is dual to intersecting defined
+    // leases at joins. None may reach the declaration that starts a lease, or
+    // cross a clobber, even via a loop.
     let preds: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
     for edge in pr.edges { preds[edge.to.idx.to_u64()].push(edge.from.idx.to_u64()) }
-    let guarded = 0u64
-    let live_out = Vec.filled(pr.blocks.len(), 0u64)
+    let guarded: Set<u64> = Set.new()
+    let live_out: Vec<Vec<bool>> = Vec.filled(pr.blocks.len(), Vec.filled(regs.len(), false))
     let pending: Vec<u64> = []
     for bi in 0..pr.blocks.len() { pending.push(bi) }
     while !pending.is_empty() {
         let bi = pending.pop() ?? break
         let block = pr.blocks[bi]
-        let live = live_out[bi]
+        let live = live_out[bi].clone()
+        let held = live.count { l => l }
         let oi = block.op_start.to_u64() + block.op_len.to_u64()
         while oi > block.op_start.to_u64() {
             oi -= 1
-            if (live & wide) != 0 && pr.ops[oi] is .SimdPure { mnemonic: "vzeroupper", .. } {
-                let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+            let effect = effects[oi]
+            let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
+            if held > 0 && pr.ops[oi] is .SimdPure { mnemonic: "vzeroupper", .. } && wide.any({ id => live[id] }) {
                 diags.push(mallow.diag.Diag.at("E0302", sp, "wide vector lease read after vzeroupper without reinitialization"))
                 return
             }
-            if live != 0 && pr.ops[oi] is .Call { callee, args, .. } && !inline_min_max(idx, callee, args.len())
+            if held > 0 && pr.ops[oi] is .Call { callee, args, .. } && !inline_min_max(idx, callee, args.len())
                     && !((mallow.ir.float_builtin(callee) || callee == "mulhi" || callee == "dp4a_i32" || callee == "dp4a_u32") && !idx.proc_by_name.contains(callee)) {
-                let sp = if oi < pr.op_spans.len() { pr.op_spans[oi] } else { pr.span }
                 diags.push(mallow.diag.Diag.at("E0302", sp, "vector value live across call to '$callee' in a caller-saved vector register"))
                 return
             }
-            live = (live & ~effects[oi].writes) | effects[oi].reads
-        }
-        if bi == 0 && (live & ~guarded) != 0 {
-            for vm in pr.vals {
-                let bit = regs.get_cloned(vm.name) ?? 0
-                if (live & ~guarded & bit) != 0 {
-                    if vector_guarded(pr, effects, bit) { guarded |= bit; continue }
-                    let name = vm.name.split("#")[0]
-                    diags.push(mallow.diag.Diag.at("E0302", pr.span, "vector lease '$name' may be read before initialization"))
+            let peak = held
+            if effect.writes is .Some(id) {
+                // A result that nobody reads still needs a register.
+                if live[id] { held -= 1 } else { peak += 1 }
+                live[id] = false
+            }
+            for id in effect.reads { if !live[id] { live[id] = true; held += 1 } }
+            if std.num.max(peak, held) > limit {
+                diags.push(mallow.diag.Diag.at("E0302", sp, "procedure '${pr.name}' needs more than $limit vector registers at once"))
+                return
+            }
+            if effect.declares is .Some(id) && live[id] {
+                if !guarded.contains(id) && !vector_guarded(pr, effects, id) {
+                    diags.push(mallow.diag.Diag.at("E0302", pr.span, "vector lease '${names[id]}' may be read before initialization"))
                     return
                 }
+                // No earlier value reaches a new lease, not even around a loop.
+                let _ = guarded.insert(id)
+                live[id] = false
+                held -= 1
+            }
+        }
+        if bi == 0 {
+            for id in 0..names.len() {
+                if !live[id] || guarded.contains(id) { continue }
+                if vector_guarded(pr, effects, id) { let _ = guarded.insert(id); continue }
+                diags.push(mallow.diag.Diag.at("E0302", pr.span, "vector lease '${names[id]}' may be read before initialization"))
+                return
             }
         }
         for pred in preds[bi] {
-            if (live & ~live_out[pred]) != 0 {
-                live_out[pred] |= live
-                pending.push(pred)
+            let grew = false
+            for id in 0..names.len() {
+                if live[id] && !live_out[pred][id] { live_out[pred][id] = true; grew = true }
             }
+            if grew { pending.push(pred) }
         }
     }
 }

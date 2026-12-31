@@ -2,9 +2,8 @@ namespace mallow_jit
 
 /// What a tab needs to receive code, run it and answer.
 ///
-/// Never add a call that makes memory executable some other way or opens files:
-/// pkey_mprotect (329), shmat (30), remap_file_pages (216), personality (135),
-/// memfd_create (319), open*, execve*, ptrace, process_vm_writev, io_uring_*.
+/// Never add one of `CODE_SYSCALLS`. With `build_filter`, never add
+/// memfd_create (319) either.
 pub const TAB_SYSCALLS: [u32; 17] = [
     0, // read
     1, // write
@@ -51,7 +50,60 @@ priv fn step(mut out: Vec<u8>, code: u16, value: u32, skip_true: u64, skip_false
     out.push_u32_le(value)
 }
 
-/// Build the tab's filter as an array of `struct sock_filter`.
+/// Calls that can make or change executable memory without `mmap` or `mprotect`.
+/// `build_zero_exec_filter` refuses a list that names one.
+///
+/// Opening files is one of them: `/proc/self/mem` writes to a process's own code
+/// whatever its protection, and `/proc/self/fd` turns a read-only descriptor
+/// into a writable one. So is reaching into the broker, which holds the
+/// writable descriptors of the slots.
+pub const CODE_SYSCALLS: [u32; 19] = [
+    2, // open
+    30, // shmat
+    59, // execve
+    85, // creat
+    101, // ptrace: another process
+    134, // uselib
+    135, // personality: READ_IMPLIES_EXEC
+    216, // remap_file_pages
+    257, // openat
+    304, // open_by_handle_at
+    311, // process_vm_writev: another process
+    322, // execveat: also runs a memfd
+    323, // userfaultfd: fills pages of a mapped file
+    329, // pkey_mprotect
+    425, // io_uring_setup: its requests skip seccomp
+    426, // io_uring_enter
+    427, // io_uring_register
+    437, // openat2
+    438, // pidfd_getfd: another process
+]
+
+const X32_BIT: u32 = 0x40000000
+
+priv fn makes_no_code(allowed: [u32]) -> bool {
+    for nr in allowed {
+        if nr & X32_BIT != 0 { return false }
+        for bad in CODE_SYSCALLS { if nr == bad { return false } }
+    }
+    true
+}
+
+/// The recommended filter, for a tab that mapped its `CodeSlots` first. From
+/// here on the kernel refuses to make any memory executable, with no exception.
+///
+/// Everything outside `allowed` fails with EPERM, as does any 32-bit or x32
+/// call and any `mmap` or `mprotect` that asks for PROT_EXEC. The tab may
+/// therefore hold writable descriptors, such as a memfd of shared pixels.
+///
+/// Traps if `allowed` names one of `CODE_SYSCALLS`, which would undo that.
+pub fn build_zero_exec_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() <= 200 && makes_no_code(allowed) {
+    assemble(allowed, false)
+}
+
+/// The filter for a tab that receives `SealedCode` after it is locked down.
+/// Prefer `build_zero_exec_filter`: this one is safe only if the tab holds no
+/// writable descriptor at all, because it lets the tab map any file it holds.
 ///
 /// Everything outside `allowed` fails with EPERM, as does any 32-bit or x32
 /// call. Two calls depend on their arguments:
@@ -60,11 +112,15 @@ priv fn step(mut out: Vec<u8>, code: u16, value: u32, skip_true: u64, skip_false
 /// - `mmap` may ask for PROT_EXEC only as PROT_READ | PROT_EXEC with flags
 ///   MAP_PRIVATE and nothing else. That rules out writable code, anonymous code
 ///   and MAP_FIXED, and leaves the sealed memfd.
-pub fn build_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() <= 200 {
+pub fn build_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() <= 200 { assemble(allowed, true) }
+
+// Both filters as an array of `struct sock_filter`. They differ only in whether
+// `mmap` has its own rule or shares the one of `mprotect`.
+priv fn assemble(allowed: [u32], private_code: bool) -> Vec<u8> {
     // Positions of the blocks after the allow list.
     let refuse = 5 + allowed.len()
     let map = refuse + 1
-    let protect = map + 5
+    let protect = if private_code { map + 5 } else { map }
     let allow = protect + 2
     let refuse_last = allow + 1
     let out: Vec<u8> = []
@@ -75,14 +131,15 @@ pub fn build_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() <= 200 {
     step(mut out, JUMP_EQ, SYS_MPROTECT, protect - 5, 0)
     for i in 0..allowed.len() { step(mut out, JUMP_EQ, allowed[i], allow - (6 + i), 0) }
     step(mut out, RETURN, RET_EPERM, 0, 0)
-    // mmap
     let exec = PROT_EXEC.to_u32()
-    step(mut out, LOAD_WORD, DATA_ARG2, 0, 0)
-    step(mut out, JUMP_SET, exec, 0, allow - (map + 2))
-    step(mut out, JUMP_EQ, (PROT_READ | PROT_EXEC).to_u32(), 0, refuse_last - (map + 3))
-    step(mut out, LOAD_WORD, DATA_ARG3, 0, 0)
-    step(mut out, JUMP_EQ, MAP_PRIVATE.to_u32(), allow - (map + 5), refuse_last - (map + 5))
-    // mprotect
+    if private_code {
+        step(mut out, LOAD_WORD, DATA_ARG2, 0, 0)
+        step(mut out, JUMP_SET, exec, 0, allow - (map + 2))
+        step(mut out, JUMP_EQ, (PROT_READ | PROT_EXEC).to_u32(), 0, refuse_last - (map + 3))
+        step(mut out, LOAD_WORD, DATA_ARG3, 0, 0)
+        step(mut out, JUMP_EQ, MAP_PRIVATE.to_u32(), allow - (map + 5), refuse_last - (map + 5))
+    }
+    // No PROT_EXEC: `mprotect` in both filters, and `mmap` without its own rule.
     step(mut out, LOAD_WORD, DATA_ARG2, 0, 0)
     step(mut out, JUMP_SET, exec, refuse_last - (protect + 2), 0)
     step(mut out, RETURN, RET_ALLOW, 0, 0)

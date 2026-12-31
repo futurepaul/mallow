@@ -1,0 +1,107 @@
+namespace mallow_jit
+
+/// The most slots a pool can have.
+pub const MAX_SLOTS: u64 = 256
+
+const PAGE_BYTES: u64 = 4096
+const INT3: u8 = 0xcc
+
+/// The broker's side of a tab's code slots. Each slot is an empty memfd that the
+/// tab maps before it is locked down, and that takes one piece of code later.
+/// Only this process may hold the writable descriptors kept here.
+pub linear struct SlotPool {
+    priv slot_bytes: u64
+    priv count: u64
+    priv fds: [i64; 256] // MAX_SLOTS
+    priv used: [bool; 256]
+}
+
+/// Tells the tab which slot has code, where it starts and how to call it.
+@derive(Copy, Eq, Show)
+pub struct ReadySlot {
+    pub slot: u64
+    pub entry_offset: u64
+    pub shape: CallShape
+}
+
+/// Make `count` empty slots. `slot_bytes` is a multiple of 4096, and code longer
+/// than that does not fit.
+pub fn SlotPool.create(count: u64, slot_bytes: u64) -> SlotPool needs { Linux } fails { JitError }
+    requires count > 0 && count <= MAX_SLOTS && slot_bytes > 0 && slot_bytes % PAGE_BYTES == 0 {
+    let pool = SlotPool { slot_bytes, count: 0, fds: [-1; 256], used: [false; 256] }
+    errdefer SlotPool.close(move pool)
+    while pool.count < count {
+        let fd = check_sys("memfd_create", Linux.memfd_create(c"mallow_slot", MFD_CLOEXEC | MFD_ALLOW_SEALING))?.to_i64()
+        pool.fds[pool.count] = fd
+        pool.count += 1
+        let _ = check_sys("ftruncate", Linux.ftruncate(fd, slot_bytes))?
+    }
+    pool
+}
+
+// A second descriptor for the same memfd. Unlike a duplicate it has its own
+// access mode, and the kernel never lets a shared mapping of it become writable.
+priv fn open_read_only(fd: i64) -> i64 needs { Linux } fails { JitError } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str("/proc/self/fd/$fd") ?? c""
+        check_sys("openat", Linux.openat(path))?.to_i64()
+    }
+}
+
+/// Offer every slot to the tab, which must be in `CodeSlots.recv`. It gets
+/// read-only descriptors. The writable ones stay here.
+pub fn SlotPool.send(pool: SlotPool, sock: i64) needs { Linux } fails { JitError } {
+    for slot in 0..pool.count {
+        let fd = open_read_only(pool.fds[slot])?
+        defer Linux.close(fd)
+        let message = Message { fd: .Some(fd) }
+        message.words[0] = pool.slot_bytes
+        message.words[1] = pool.count
+        message.send(sock)?
+    }
+}
+
+/// In a tab made by `fork`, before anything else: close the writable descriptors
+/// it copied from the broker. Does not allocate.
+pub fn SlotPool.drop_inherited(pool: SlotPool) needs { Linux } fails { JitError } {
+    for slot in 0..pool.count { let _ = check_sys("close", Linux.close(pool.fds[slot]))? }
+}
+
+/// The first slot that can still take code.
+pub fn SlotPool.free_slot(pool: SlotPool) -> Option<u64> {
+    for slot in 0..pool.count { if !pool.used[slot] { return .Some(slot) } }
+    .None
+}
+
+/// Write verified code into an empty slot and lock the slot for good. The tab
+/// sees the code through the mapping it already has. INT3 fills the rest, so
+/// every byte of the slot is either verified or a trap.
+///
+/// A slot takes code once. If a system call fails halfway the slot stays used,
+/// and nobody must be told about it.
+pub fn SlotPool.publish(mut pool: SlotPool, slot: u64, code: VerifiedText) -> ReadySlot needs { Linux } fails { JitError } {
+    if slot >= pool.count { fail .NoSuchSlot { slot } }
+    if pool.used[slot] { fail .SlotUsed { slot } }
+    let size = code.text.len()
+    if size > pool.slot_bytes { fail .TooLarge { size, slot_bytes: pool.slot_bytes } }
+    let bytes = code.text.clone()
+    bytes.resize_u8(pool.slot_bytes, INT3)
+    pool.used[slot] = true
+    write_and_seal(pool.fds[slot], bytes)?
+    ReadySlot { slot, entry_offset: code.entry_offset, shape: code.shape }
+}
+
+/// Close the writable descriptors. Tabs keep the slots they have mapped.
+pub fn SlotPool.close(move pool: SlotPool) needs { Linux } {
+    let SlotPool { count, fds, .. } = move pool
+    for slot in 0..count { let _ = Linux.close(fds[slot]) }
+}
+
+/// Send the notice to the tab. It carries three numbers and no descriptor.
+pub fn ReadySlot.send(ready: ReadySlot, sock: i64) needs { Linux } fails { JitError } {
+    let message = Message {}
+    message.words[0] = ready.slot
+    message.words[1] = ready.entry_offset
+    message.words[2] = ready.shape.to_tag()
+    message.send(sock)?
+}

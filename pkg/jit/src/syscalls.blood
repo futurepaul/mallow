@@ -7,9 +7,12 @@ namespace mallow_jit
 /// functions here jump to any address they are given.
 pub shareable extern service Linux {
     fn write(fd: i64, bytes: [u8]) -> i64 = "mw_jit_write"
+    fn pwrite(fd: i64, bytes: [u8], offset: u64) -> i64 = "mw_jit_pwrite"
+    fn openat(path: std.ffi.CStr) -> i64 = "mw_jit_openat"
     fn close(fd: i64) -> i64 = "mw_jit_close"
     fn fcntl(fd: i64, cmd: u64, arg: u64) -> i64 = "mw_jit_fcntl"
     fn memfd_create(name: std.ffi.CStr, flags: u64) -> i64 = "mw_jit_memfd_create"
+    fn ftruncate(fd: i64, size: u64) -> i64 = "mw_jit_ftruncate"
     fn mmap(len: u64, prot: u64, flags: u64, fd: i64) -> i64 = "mw_jit_mmap"
     fn mprotect(addr: u64, len: u64, prot: u64) -> i64 = "mw_jit_mprotect"
     fn munmap(addr: u64, len: u64) -> i64 = "mw_jit_munmap"
@@ -31,14 +34,18 @@ pub const SYS_MPROTECT: u32 = 10
 pub const PROT_READ: u64 = 1
 pub const PROT_WRITE: u64 = 2
 pub const PROT_EXEC: u64 = 4
+pub const MAP_SHARED: u64 = 1
 pub const MAP_PRIVATE: u64 = 2
 pub const MAP_ANONYMOUS: u64 = 0x20
 
 pub const EPERM: i64 = 1
 pub const EINTR: i64 = 4
+pub const EACCES: i64 = 13
 
 const MFD_CLOEXEC: u64 = 1
 const MFD_ALLOW_SEALING: u64 = 2
+const F_GETFL: u64 = 3
+const O_ACCMODE: u64 = 3 // 0 is read-only
 const F_ADD_SEALS: u64 = 1033
 const F_GET_SEALS: u64 = 1034
 const F_SEAL_SEAL: u64 = 1
@@ -59,6 +66,14 @@ pub enum JitError {
     BadObject { reason: str }
     /// A descriptor lacks some of the four seals.
     NotSealed { seals: u64 }
+    /// The code does not fit in one slot.
+    TooLarge { size: u64, slot_bytes: u64 }
+    /// The slot does not exist.
+    NoSuchSlot { slot: u64 }
+    /// The slot already took its one piece of code.
+    SlotUsed { slot: u64 }
+    /// A slot arrived through a descriptor that can write to it.
+    WritableSlot
     /// The peer closed the socket or sent something else.
     BadMessage
     Syscall { call: str, errno: i64 }

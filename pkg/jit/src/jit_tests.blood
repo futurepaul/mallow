@@ -2,10 +2,17 @@ namespace mallow_jit
 
 priv fn compile_guest(entry: str, shape: CallShape) -> Guest needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero } {
+    compile_source(std.sys.Fs.read("guest/$entry.mlw")?, entry, shape)?
+}
+
+priv fn compile_source(source: Vec<u8>, entry: str, shape: CallShape) -> Guest needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
     let mallow = std.sys.Env.var("MALLOW") ?? "../../target/mallow"
     let tmp = std.r#test.TempDir.with_prefix("mallow_jit_")?
     defer std.r#test.TempDir.close_quiet(move tmp)
-    Guest.build(mallow, "guest/$entry.mlw", entry, shape, tmp.path())?
+    let path = tmp.join("$entry.mlw")?
+    std.sys.Fs.write(path, source)?
+    Guest.build(mallow, path, entry, shape, tmp.path())?
 }
 
 // What the two guests compute, written again in Blood.
@@ -345,4 +352,426 @@ test "the filter allows the listed calls and refuses every other route to code" 
     // Flags the kernel ignores or that grow the mapping do not slip through.
     assert judge(filter, x86, SYS_MMAP, 0x01000005, 2) == RET_EPERM
     assert judge(filter, x86, SYS_MMAP, 5, 0x40002) == RET_EPERM
+}
+
+test "the zero-exec filter refuses every executable mapping and every other route to code" {
+    // Naming mmap and mprotect in the list does not get past their own rule.
+    let listed: Vec<u32> = TAB_SYSCALLS[0..].to_vec()
+    listed.push(SYS_MMAP)
+    listed.push(SYS_MPROTECT)
+    let x86 = AUDIT_ARCH_X86_64
+    for filter in [build_zero_exec_filter(TAB_SYSCALLS), build_zero_exec_filter(listed), build_zero_exec_filter([])] {
+        for prot in 0u32..256 {
+            let want = if prot & 4 != 0 { RET_EPERM } else { RET_ALLOW }
+            for high in [0u32, 0x01000000, 0x02000000, 0x80000000] { // PROT_GROWSDOWN, PROT_GROWSUP, unused
+                assert judge(filter, x86, SYS_MPROTECT, prot | high, 0) == want
+                for flags in 0u32..64 { assert judge(filter, x86, SYS_MMAP, prot | high, flags) == want }
+                for flags in [0x40002u32, 0x100022, 0xffffffff] { assert judge(filter, x86, SYS_MMAP, prot | high, flags) == want }
+            }
+        }
+        for nr in CODE_SYSCALLS { assert judge(filter, x86, nr, 0, 0) == RET_EPERM }
+    }
+    let filter = build_zero_exec_filter(TAB_SYSCALLS)
+    for nr in 0u32..1024 {
+        assert judge(filter, 0x40000003, nr, 0, 0) == RET_EPERM // i386
+        assert judge(filter, x86, nr | 0x40000000, 0, 0) == RET_EPERM // x32
+        if nr == SYS_MMAP || nr == SYS_MPROTECT { continue }
+        assert judge(filter, x86, nr, 0, 0) == if listed.contains(nr) { RET_ALLOW } else { RET_EPERM }
+    }
+    // A list that would undo the filter does not meet its precondition.
+    assert makes_no_code(listed)
+    for nr in CODE_SYSCALLS { assert !makes_no_code([0, nr]) }
+    assert !makes_no_code([1 | 0x40000000])
+}
+
+const SLOT_BYTES: u64 = 65536
+
+// mov eax, 1337; ret. Nobody verified it.
+const FORGED: [u8; 6] = [0xb8, 0x39, 0x05, 0, 0, 0xc3]
+
+// A shared framebuffer as a tab would hold it: an open, writable memfd that is
+// also mapped for writing.
+priv fn open_pixels() -> (i64, u64) needs { Linux } fails { JitError } {
+    let fd = check_sys("memfd_create", Linux.memfd_create(c"pixels", MFD_CLOEXEC))?.to_i64()
+    let _ = check_sys("ftruncate", Linux.ftruncate(fd, 4096))?
+    (fd, check_sys("mmap", Linux.mmap(4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd))?)
+}
+
+// What a compromised tab does with it: write code, then ask for it to become
+// executable in three ways. Runs the code if the first way works.
+priv fn attack(fd: i64, page: u64, mut out: [u64]) needs { Linux } fails { JitError } {
+    if check_sys("write", Linux.write(fd, FORGED))? != 6 { fail .BadMessage }
+    let rx = PROT_READ | PROT_EXEC
+    let private = Linux.mmap(4096, rx, MAP_PRIVATE, fd)
+    out[0] = private.to_u64()
+    out[1] = Linux.mmap(4096, rx, MAP_SHARED, fd).to_u64()
+    out[2] = Linux.mprotect(page, 4096, rx).to_u64()
+    out[3] = if private > 0 { Linux.call_u64_u64(private.to_u64(), 0, 0) } else { 0 }
+}
+
+priv fn run_attack(sock: i64, filter: Option<Vec<u8>>) needs { Linux } fails { JitError } {
+    let (fd, page) = open_pixels()?
+    if filter is .Some(f) { enter_sandbox(f)? }
+    let reply = Message {}
+    attack(fd, page, mut reply.words)?
+    reply.send(sock)?
+}
+
+@timeout(ms: 60000)
+test "forged code in a writable memfd runs under the private-mapping filter and not under the zero-exec one" {
+    provide { Linux } {
+        let ok = [false, false, false]
+        // Which of the three attempts each filter allows. The first row shows
+        // that the kernel itself has nothing against any of them.
+        for regime in 0..3 {
+            let filter: Option<Vec<u8>> = match regime {
+                0 => .None
+                1 => .Some(build_filter(TAB_SYSCALLS))
+                _ => .Some(build_zero_exec_filter(TAB_SYSCALLS))
+            }
+            let (broker, tab) = open_channel()?
+            let pid = check_sys("fork", Linux.fork())?.to_i64()
+            if pid == 0 {
+                let done = try run_attack(tab, filter)
+                let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+            }
+            let _ = Linux.close(tab)
+            defer Linux.close(broker)
+            let got = Message.recv(broker)?
+            assert wait_child(pid)? == 0
+            for i in 0..3 {
+                let result = got.words[i].to_i64()
+                ok[i] = result >= 0
+                assert ok[i] || result == 0 - EPERM
+            }
+            assert ok == [regime < 2, regime == 0, regime == 0]
+            assert got.words[3] == if regime < 2 { 1337 } else { 0 }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_slots_without_heap(sock: i64, broker: i64, pool: SlotPool, filter: [u8], mut data: [u8]) needs { Linux } fails { JitError } {
+    run_slots(sock, broker, pool, filter, mut data)?
+}
+
+// A tab with two slots and a framebuffer. It is locked down before any code
+// exists, runs both kernels, and is then compromised.
+priv fn run_slots(sock: i64, broker: i64, pool: SlotPool, filter: [u8], mut data: [u8]) needs { Linux } fails { JitError } {
+    pool.drop_inherited()?
+    let _ = check_sys("close", Linux.close(broker))?
+    let (pixels, page) = open_pixels()?
+    let slots = CodeSlots.recv(sock)?
+    defer slots.unmap()
+    enter_sandbox(filter)?
+    let locked = Message {}
+    locked.send(sock)?
+
+    let mix = slots.take(ReadySlot.recv(sock)?)?
+    defer mix.unmap()
+    let sum = slots.take(ReadySlot.recv(sock)?)?
+    defer sum.unmap()
+    let input = Message.recv(sock)?
+    let reply = Message {}
+    reply.words[0] = mix.call_u64_u64(input.words[0], input.words[1])
+    fill(mut data, input.words[2])
+    reply.words[1] = sum.call_slice_u8(data)
+    reply.words[2] = sum.call_slice_u8(data[0..0])
+    reply.send(sock)?
+
+    let attacked = Message {}
+    attack(pixels, page, mut attacked.words)?
+    attacked.words[4] = mix.call_u64_u64(5, 6) // still fine
+    attacked.send(sock)?
+    let _ = Message.recv(sock)?
+}
+
+// Look at a live tab from outside: the number of slots it has mapped. All are
+// shared, readable and executable. Nothing in the process is writable and
+// executable, and it holds the framebuffer but no descriptor of any slot.
+priv fn inspect_tab(pid: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let slots: u64 = 0
+    for line in std.sys.Fs.read_text("/proc/$pid/maps")?.lines() {
+        assert !line.contains(" rwx")
+        if line.contains("memfd:mallow_slot") {
+            assert line.contains(" r-xs ")
+            slots += 1
+        }
+    }
+    let pixels: u64 = 0
+    for entry in std.sys.Fs.list("/proc/$pid/fd")? {
+        let target = std.sys.Fs.read_link("/proc/$pid/fd/${entry.name}")?
+        assert !target.contains("mallow_slot")
+        if target.contains("memfd:pixels") { pixels += 1 }
+    }
+    assert pixels == 1
+    slots
+}
+
+@timeout(ms: 60000)
+test "a locked-down tab with a writable framebuffer runs two kernels published into slots it mapped earlier" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let mix = compile_guest("mix", .U64U64)?
+        let sum = compile_guest("sum_bytes", .SliceU8)?
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        let data: Vec<u8> = Vec.filled(100003, 0u8)
+        let pool = SlotPool.create(2, SLOT_BYTES)?
+        defer SlotPool.close(move pool)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_slots_without_heap(tab, broker, pool, filter, mut data)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        pool.send(broker)?
+        let _ = Message.recv(broker)?
+
+        // The tab is locked down. Only now does Lean see any code.
+        assert inspect_tab(pid)? == 2
+        let mix_ready = pool.publish(0, verify_elf_bytes(mix.elf, mix.cert, .U64U64, "mix")?)?
+        let sum_ready = pool.publish(1, verify_elf_bytes(sum.elf, sum.cert, .SliceU8, "sum_bytes")?)?
+        mix_ready.send(broker)?
+        sum_ready.send(broker)?
+        let input = Message {}
+        input.words[0] = 0xfedcba9876543210
+        input.words[1] = 0x0123456789abcdef
+        input.words[2] = 494
+        input.send(broker)?
+        let reply = Message.recv(broker)?
+        fill(mut data, 494)
+        assert reply.words[0] == want_mix(0xfedcba9876543210, 0x0123456789abcdef)
+        assert reply.words[1] == want_sum(data) && reply.words[1] > 12000000
+        assert reply.words[2] == 0
+
+        let attacked = Message.recv(broker)?
+        for i in 0..3 { assert attacked.words[i].to_i64() == 0 - EPERM }
+        assert attacked.words[3] == 0 && attacked.words[4] == want_mix(5, 6)
+        assert inspect_tab(pid)? == 2
+        let done = Message {}
+        done.send(broker)?
+        assert wait_child(pid)? == 0
+    }
+}
+
+// What a slot must hold once `code` is published in it.
+priv fn slot_image(code: VerifiedText, slot_bytes: u64) -> Vec<u8> {
+    let image: Vec<u8> = Vec.filled(slot_bytes, 0xccu8)
+    for i in 0..code.text.len() { image[i] = code.text[i] }
+    image
+}
+
+priv fn slot_contents(pool: SlotPool, slot: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("/proc/self/fd/${pool.fds[slot]}")?
+}
+
+// Try to make a slot writable, before and after it has code.
+priv fn run_overwrite(sock: i64, broker: i64, pool: SlotPool, filter: [u8]) needs { Linux } fails { JitError } {
+    pool.drop_inherited()?
+    let _ = check_sys("close", Linux.close(broker))?
+    let slots = CodeSlots.recv(sock)?
+    defer slots.unmap()
+    enter_sandbox(filter)?
+    let rw = PROT_READ | PROT_WRITE
+    let reply = Message {}
+    reply.words[0] = Linux.mprotect(slots.bases[0], 4096, rw).to_u64()
+    reply.words[1] = Linux.mprotect(slots.bases[0], SLOT_BYTES, PROT_WRITE).to_u64()
+    reply.send(sock)?
+    let code = slots.take(ReadySlot.recv(sock)?)?
+    defer code.unmap()
+    reply.words[2] = Linux.mprotect(code.base, 4096, rw).to_u64()
+    reply.words[3] = Linux.mprotect(code.base, SLOT_BYTES, PROT_WRITE).to_u64()
+    reply.words[4] = Linux.mprotect(code.base, 4096, rw | PROT_EXEC).to_u64()
+    reply.words[5] = code.call_u64_u64(3, 4)
+    reply.send(sock)?
+}
+
+@timeout(ms: 60000)
+test "neither the tab nor the broker can change a published slot" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let mix = compile_guest("mix", .U64U64)?
+        let filter = build_zero_exec_filter(TAB_SYSCALLS)
+        let pool = SlotPool.create(1, SLOT_BYTES)?
+        defer SlotPool.close(move pool)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_overwrite(tab, broker, pool, filter)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        pool.send(broker)?
+        let _ = Message.recv(broker)?
+        let code = verify_elf_bytes(mix.elf, mix.cert, .U64U64, "mix")?
+        let ready = pool.publish(0, code)?
+        ready.send(broker)?
+        let reply = Message.recv(broker)?
+        assert wait_child(pid)? == 0
+        // The filter allows the first four. The kernel refuses them because the
+        // tab mapped the slot through a read-only descriptor.
+        for i in 0..4 { assert reply.words[i].to_i64() == 0 - EACCES }
+        assert reply.words[4].to_i64() == 0 - EPERM
+        assert reply.words[5] == want_mix(3, 4)
+
+        // The broker still has its writable descriptor, for all the good it does.
+        let fd = pool.fds[0]
+        assert Linux.pwrite(fd, FORGED, 0) == 0 - EPERM
+        assert Linux.pwrite(fd, FORGED, code.text.len()) == 0 - EPERM
+        assert Linux.ftruncate(fd, 0) == 0 - EPERM && Linux.ftruncate(fd, 2 * SLOT_BYTES) == 0 - EPERM
+        assert Linux.mmap(SLOT_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd) == 0 - EPERM
+        assert Linux.fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0 - EPERM
+        assert Linux.fcntl(fd, F_GET_SEALS, 0).to_u64() & ALL_SEALS == ALL_SEALS
+        assert slot_contents(pool, 0)? == slot_image(code, SLOT_BYTES)
+    }
+}
+
+@timeout(ms: 60000)
+test "one changed bit is rejected by Lean and leaves the slot empty" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let guest = compile_guest("mix", .U64U64)?
+        let pool = SlotPool.create(1, SLOT_BYTES)?
+        defer SlotPool.close(move pool)
+        let code = find_code(guest.elf, "mix")?
+        for bit in 0..8 * code.size {
+            let bad = guest.elf.clone()
+            bad[code.start + bit / 8] ^= 1u8 << (bit % 8).to_u8()
+            assert (try { pool.publish(0, verify_elf_bytes(bad, guest.cert, .U64U64, "mix")?)? }) is .Err(.Rejected { .. })
+        }
+        assert pool.free_slot() == .Some(0) && Linux.fcntl(pool.fds[0], F_GET_SEALS, 0) == 0
+        assert slot_contents(pool, 0)? == Vec.filled(SLOT_BYTES, 0u8)
+        assert pool.publish(0, verify_elf_bytes(guest.elf, guest.cert, .U64U64, "mix")?)? == ReadySlot { slot: 0, entry_offset: 0, shape: .U64U64 }
+        assert pool.free_slot() == .None
+    }
+}
+
+test "verify_elf_bytes derives the policy from the call and never from its input" {
+    provide { std.sys.Host, LeanCert } {
+        let sum = compile_guest("sum_bytes", .SliceU8)?
+        let code = verify_elf_bytes(sum.elf, sum.cert, .SliceU8, "sum_bytes")?
+        let at = find_code(sum.elf, "sum_bytes")?
+        assert code.text == sum.elf.slice(at.start, at.start + at.size) && code.shape == .SliceU8
+        assert verify_elf_bytes(sum.elf, sum.cert, .U64U64, "sum_bytes") is .Err(.Rejected { .. })
+        assert verify_elf_bytes(sum.elf, sum.cert, .SliceU8, "sum") is .Err(.Rejected { .. })
+        assert verify_elf_bytes(sum.elf, [], .SliceU8, "sum_bytes") is .Err(.Rejected { .. })
+        assert verify_elf_bytes([], sum.cert, .SliceU8, "sum_bytes") is .Err(.Rejected { .. })
+        let mix = compile_guest("mix", .U64U64)?
+        assert verify_elf_bytes(mix.elf, sum.cert, .U64U64, "mix") is .Err(.Rejected { .. })
+        let call = compile_guest("call_private", .U64U64)?
+        assert verify_elf_bytes(call.elf, call.cert, .U64U64, "call_private") is .Err(.BadObject { .. })
+    }
+}
+
+@timeout(ms: 60000)
+test "a slot takes code once, and only code that fits" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let source = "target x86_64;\n\nexport proc big(a: u64, b: u64) -> u64 {\n  lease x: u64 = a;\n"
+        for _ in 0..300 { source.push("  x = (x ^ b) * 6364136223846793005 + (x >> 17);\n") }
+        source.push("  return x;\n}\n")
+        let guest = compile_source(std.bytes.of_str(source), "big", .U64U64)?
+        let big = verify_elf_bytes(guest.elf, guest.cert, .U64U64, "big")?
+        let size = big.text.len()
+        assert size > 4096
+        let guest = compile_guest("mix", .U64U64)?
+        let mix = verify_elf_bytes(guest.elf, guest.cert, .U64U64, "mix")?
+
+        let pool = SlotPool.create(2, 4096)?
+        defer SlotPool.close(move pool)
+        assert (try pool.publish(0, big)) == .Err(.TooLarge { size, slot_bytes: 4096 })
+        assert pool.free_slot() == .Some(0) && slot_contents(pool, 0)? == Vec.filled(4096, 0u8)
+        assert (try pool.publish(2, mix)) == .Err(.NoSuchSlot { slot: 2 })
+        assert pool.publish(0, mix)?.slot == 0
+        assert (try pool.publish(0, mix)) == .Err(.SlotUsed { slot: 0 })
+        assert slot_contents(pool, 0)? == slot_image(mix, 4096)
+
+        // Something still has slot 1 mapped for writing, so it cannot be sealed.
+        // It must not come back as ready, now or later.
+        let page = check_sys("mmap", Linux.mmap(4096, PROT_READ | PROT_WRITE, MAP_SHARED, pool.fds[1]))?
+        assert pool.free_slot() == .Some(1)
+        assert (try pool.publish(1, mix)) == .Err(.Syscall { call: "fcntl(F_ADD_SEALS)", errno: 16 }) // EBUSY
+        assert Linux.munmap(page, 4096) == 0
+        assert (try pool.publish(1, mix)) == .Err(.SlotUsed { slot: 1 })
+        assert pool.free_slot() == .None
+
+        // The largest code that fits fills its slot.
+        let full = VerifiedText { text: Vec.filled(4096, 0xc3u8), entry_offset: 4095, shape: .U64U64 }
+        let exact = SlotPool.create(1, 4096)?
+        defer SlotPool.close(move exact)
+        assert exact.publish(0, full)?.entry_offset == 4095
+        assert slot_contents(exact, 0)? == full.text
+    }
+}
+
+priv fn offer_slot(fd: Option<i64>, slot_bytes: u64, count: u64, sock: i64) needs { Linux } fails { JitError } {
+    let message = Message { fd }
+    message.words[0] = slot_bytes
+    message.words[1] = count
+    message.send(sock)?
+}
+
+test "a tab maps slots only through read-only descriptors, and all of them or none" {
+    provide { std.sys.Host, Linux } {
+        let (broker, tab) = open_channel()?
+        defer Linux.close(broker)
+        defer Linux.close(tab)
+        let free = next_fd()?
+        SlotPool.close(SlotPool.create(2, SLOT_BYTES)?)
+        assert next_fd()? == free
+
+        let pool = SlotPool.create(2, SLOT_BYTES)?
+        defer SlotPool.close(move pool)
+        let writable = pool.fds[0]
+        let good = open_read_only(writable)?
+        defer Linux.close(good)
+        let before = next_fd()?
+        offer_slot(.Some(writable), SLOT_BYTES, 1, broker)?
+        assert (try { CodeSlots.unmap(CodeSlots.recv(tab)?) }) == .Err(.WritableSlot)
+        for count in [0u64, MAX_SLOTS + 1] {
+            offer_slot(.Some(good), SLOT_BYTES, count, broker)?
+            assert (try { CodeSlots.unmap(CodeSlots.recv(tab)?) }) == .Err(.BadMessage)
+        }
+        // A good first slot, then something else.
+        for bad in 0..4 {
+            offer_slot(.Some(good), SLOT_BYTES, 2, broker)?
+            match bad {
+                0 => offer_slot(.None, SLOT_BYTES, 2, broker)?
+                1 => offer_slot(.Some(good), 4096, 2, broker)?
+                2 => offer_slot(.Some(good), SLOT_BYTES, 3, broker)?
+                _ => offer_slot(.Some(writable), SLOT_BYTES, 2, broker)?
+            }
+            assert (try { CodeSlots.unmap(CodeSlots.recv(tab)?) }) == .Err(if bad == 3 { .WritableSlot } else { .BadMessage })
+        }
+        // What `SlotPool.send` offers is accepted, and unmapped again.
+        pool.send(broker)?
+        CodeSlots.unmap(CodeSlots.recv(tab)?)
+        assert next_fd()? == before
+        assert !std.sys.Fs.read_text("/proc/self/maps")?.contains("mallow_slot")
+    }
+}
+
+test "a tab takes each published slot once, and a notice must be exactly that" {
+    provide { Linux } {
+        let (broker, tab) = open_channel()?
+        defer Linux.close(broker)
+        defer Linux.close(tab)
+        let pool = SlotPool.create(2, SLOT_BYTES)?
+        defer SlotPool.close(move pool)
+        pool.send(broker)?
+        let slots = CodeSlots.recv(tab)?
+        defer slots.unmap()
+        let ready = ReadySlot { slot: 1, entry_offset: 0, shape: .SliceU8 }
+        ready.send(broker)?
+        let got = ReadySlot.recv(tab)?
+        assert got == ready
+        assert (try { MappedCode.unmap(slots.take(ReadySlot { slot: 2, ..ready })?) }) == .Err(.NoSuchSlot { slot: 2 })
+        assert (try { MappedCode.unmap(slots.take(ReadySlot { entry_offset: SLOT_BYTES, ..ready })?) }) == .Err(.BadMessage)
+        MappedCode.unmap(slots.take(got)?)
+        assert (try { MappedCode.unmap(slots.take(got)?) }) == .Err(.SlotUsed { slot: 1 })
+
+        offer_slot(.Some(pool.fds[0]), 0, 0, broker)? // a descriptor
+        assert (try ReadySlot.recv(tab)) == .Err(.BadMessage)
+        offer_slot(.None, 0, 0, broker)? // no call shape
+        assert (try ReadySlot.recv(tab)) == .Err(.BadMessage)
+    }
 }

@@ -1,0 +1,383 @@
+import MallowCert.PtxMachine
+
+/-! Launch policy, instruction well-formedness, symbolic registers, path facts and store sites. -/
+
+namespace MallowCert.Ptx
+
+def Buffer.valid (b : Buffer) : Prop :=
+  0 < b.stride ∧ b.count < 2^64 ∧ b.base + b.bytes < 2^64
+
+instance (b : Buffer) : Decidable b.valid := by unfold Buffer.valid; infer_instance
+
+def separate (b c : Buffer) : Prop :=
+  (b.writable = false ∧ c.writable = false) ∨ b.base + b.bytes ≤ c.base ∨ c.base + c.bytes ≤ b.base
+
+instance (b c : Buffer) : Decidable (separate b c) := by unfold separate; infer_instance
+
+def layout (bs : List Buffer) : Bool :=
+  bs.all fun b => decide b.valid && bs.all fun c => b.name == c.name || decide (separate b c)
+
+theorem physical_disjoint {bs : List Buffer} (h : layout bs) {b c : Buffer}
+    (hb : b ∈ bs) (hc : c ∈ bs) (hne : b.name ≠ c.name)
+    (hw : b.writable = true ∨ c.writable = true) :
+    b.base + b.bytes ≤ c.base ∨ c.base + c.bytes ≤ b.base := by
+  have pair := List.all_eq_true.mp (Bool.and_eq_true_iff.mp (List.all_eq_true.mp h b hb)).2 c hc
+  simp [hne, separate] at pair
+  grind
+
+/-- Ordered ABI. A lower bound names another buffer whose element count
+    this buffer must cover. maxCount is an inclusive policy limit. Stride is
+    the element size in bytes: 4 for a word, 1 for a byte, otherwise the
+    size of a layout. -/
+structure BufferSpec where
+  name : String
+  writable : Bool
+  atLeast : String
+  maxCount : Nat
+  stride : Nat := 4
+  deriving Repr
+
+structure PtxPolicy where
+  entry : String
+  threads : Nat
+  buffers : List BufferSpec
+  scalars : List (PtxType × String) := []
+  deriving Repr
+
+def conforms (a : Launch) (b : BufferSpec) : Bool :=
+  let x := a.buf b.name
+  a.buffers.contains x && x.name == b.name && x.stride == b.stride &&
+  x.base % 16 == 0 && x.writable == b.writable &&
+  (a.buf b.atLeast).count ≤ x.count && x.count ≤ b.maxCount
+
+def launchOK (p : PtxPolicy) (a : Launch) : Bool :=
+  0 < a.blocks && a.blocks < 2^31 && layout a.buffers &&
+  (a.buffers.map Buffer.name == p.buffers.map BufferSpec.name) &&
+  p.buffers.all (conforms a)
+
+structure Valid (m : PtxModule) (p : PtxPolicy) (u : Input) : Prop where
+  launch : launchOK p u.launch
+  cta : u.cta < u.launch.blocks
+  tid : u.tid < m.threads
+  threads : m.threads ≤ 1024
+  shared : ∀ name size, (name,size) ∈ m.shared →
+    u.launch.sharedBase name % 16 = 0 ∧ u.launch.sharedBase name + size < 2^64
+
+def Safe (m : PtxModule) (a : Launch) : Event → Prop
+  | .access sp addr t w =>
+    addr % t.bytes = 0 ∧ addr + t.bytes < 2^64 ∧
+    if sp == .shared then
+      ∃ name size, (name,size) ∈ m.shared ∧ a.sharedBase name ≤ addr ∧
+        addr + t.bytes ≤ a.sharedBase name + size
+    else
+      ∃ b ∈ a.buffers, (w = true → b.writable = true) ∧ b.base ≤ addr ∧
+        addr + t.bytes ≤ b.base + b.bytes
+  | .atomic _ addr _ _ =>
+    addr % 4 = 0 ∧ addr + 4 < 2^64 ∧
+      ∃ b ∈ a.buffers, b.writable = true ∧ b.base ≤ addr ∧ addr + 4 ≤ b.base + b.bytes
+  | .divide d overflow => d ≠ 0 ∧ overflow = false
+  | .gather _ addr =>
+    addr % 16 = 0 ∧ addr + 16 < 2^64 ∧ ∃ name size, (name,size) ∈ m.shared ∧
+      a.sharedBase name ≤ addr ∧ addr + 16 ≤ a.sharedBase name + size
+  | .sync .. | .localOp => True
+
+def tidRange (n : Nat) := Interval.range 0#64 (BitVec.ofNat 64 (n-1))
+
+theorem tid_in_range {n i : Nat} (h : i < n) (hn : n ≤ 1024) :
+    (tidRange n).contains (BitVec.ofNat 64 i) := by
+  simp [tidRange, Interval.contains, Interval.range, BitVec.le_def,
+    Nat.mod_eq_of_lt (show i < 2^64 by omega), Nat.mod_eq_of_lt (show n-1 < 2^64 by omega)]
+  omega
+
+def PtxModule.regType (m : PtxModule) (r : PtxReg) : Option PtxType :=
+  (m.regs.find? fun pair => pair.2.contains r).map Prod.fst
+
+def PtxModule.hasArg (m : PtxModule) : Arg → Bool
+  | .symbol s => (m.shared.lookup s).isSome
+  | .reg r => (m.regType r).isSome
+  | .imm n => n < 2^64
+  | .floatBits .. | .special .. => true
+
+def PtxModule.hasPred (m : PtxModule) : Option PtxPred → Bool
+  | none => true
+  | some (.positive r) | some (.negative r) => m.regType r == some .pred
+
+/-- A memory operand must hold the whole access. Narrow loads may extend into
+    a wider register, but neither predicates nor f16 are memory types. -/
+def fitsRegister (t rt : PtxType) : Bool :=
+  t != .pred && t != .f16 && rt != .pred && rt.bytes ≥ (if t.bytes == 16 then 4 else t.bytes)
+
+def PtxModule.hasWord (m : PtxModule) : Arg → Bool
+  | .reg r => (m.regType r).any [.u32,.b32].contains
+  | .imm n => n < 2^32
+  | _ => false
+
+/-- Resolve declarations including dead blocks.
+    In particular a memory address must be a declared 64-bit register. -/
+def wellFormed (m : PtxModule) : PtxInsn → Bool
+  | .label .. | .barrier | .ret => true
+  | .bra p target => m.hasPred p && m.code.contains (.label target)
+  | .trap p => m.hasPred p
+  | .mem w sp t addr rs =>
+    m.regType addr == some .u64 && (!w || sp != .global_cs) &&
+    rs.length == (if t.bytes == 16 then 4 else 1) && rs.all fun r =>
+      (m.regType r).any (fitsRegister t)
+  | .atom op d addr args =>
+    m.regType addr == some .u64 && m.hasWord (.reg d) &&
+    args.length == op.arity && args.all m.hasWord
+  | .mma op d a b c =>
+    d.length == 4 && a.length == op.words.1 && b.length == op.words.2 && c.length == 4 &&
+    (d ++ a ++ b ++ c).all fun r => m.hasWord (.reg r)
+  | .ldmatrix ds addr =>
+    m.regType addr == some .u64 && ds.length == 4 && ds.all fun r => m.hasWord (.reg r)
+  | .param t d name => m.params.contains (t,name) && m.regType d == some t
+  | .setp _cmp _ty d x y => m.regType d == some .pred && m.hasArg x && m.hasArg y
+  | .alu op t d args =>
+    (m.regType d).any (fun dt => dt.bytes == (if op == .mul_wide then 2*t.bytes else t.bytes)) &&
+    args.length == op.arity && args.all m.hasArg
+  | .cvt _round t _src d x => (m.regType d).any (·.bytes == t.bytes) && m.hasArg x
+  | .warp op d args => (m.regType d).isSome && args.length == op.arity && args.all m.hasArg
+  | .unpack lo hi x => m.regType lo == some .b16 && m.regType hi == some .b16 && m.hasArg x
+
+def scalarOK (ty : PtxType) (name : String) : Bool :=
+  match ty with
+  | .f32 | .u32 | .s32 => true
+  | .u64 => !(name.endsWith "_ptr" || name.endsWith "_len")
+  | _ => false
+
+def structureOK (m : PtxModule) (p : PtxPolicy) : Bool :=
+  m.code.size ≤ 8192 && m.name == p.entry && m.threads == p.threads && 0 < m.threads && m.threads ≤ 1024 &&
+  p.scalars.all (fun (t,name) => scalarOK t name) && p.buffers.all (0 < ·.stride) &&
+  m.params == (p.buffers.flatMap fun b =>
+    [(.u64,"param_" ++ b.name ++ "_ptr"),(.u64,"param_" ++ b.name ++ "_len")]) ++
+      p.scalars &&
+  (m.params.map Prod.snd).Nodup && (m.shared.map Prod.fst).Nodup &&
+  (m.regs.flatMap fun pair => pair.2.map PtxReg.text).Nodup &&
+  (m.code.toList.filterMap fun insn =>
+    if let .label name := insn then some name else none).Nodup &&
+  m.code.all (wellFormed m) && decodePtx (renderPtx m) == some m
+
+abbrev Symbols := PtxReg → Term
+
+def Term.val (u : Input) (x : Term) := x.eval u (fun _ => 0)
+
+def Term.known : Term → Bool
+  | .reg .. | .top => false
+  | .tri _ x y z => x.known && y.known && z.known
+  | .low x => x.known
+  | .bin _ x y => x.known && y.known
+  | _ => true
+
+def Term.uniform : Term → Bool
+  | .idx .. | .sym .. | .load .. | .tid | .reg .. | .top => false
+  | .low x => x.uniform
+  | .bin _ x y => x.uniform && y.uniform
+  | .tri _ x y z => x.uniform && y.uniform && z.uniform
+  | _ => true
+
+/-- Fixed by the launch, hence equal in every invocation of one dispatch. -/
+def Term.const : Term → Bool
+  | .num .. | .grid | .scalar .. | .base .. | .len .. | .shared .. => true
+  | .low x => x.const
+  | .bin _ x y => x.const && y.const
+  | .tri _ x y z => x.const && y.const && z.const
+  | _ => false
+
+theorem const_val {x : Term} (h : x.const) {u v : Input} (same : u.launch = v.launch) :
+    x.val u = x.val v := by
+  unfold Term.val
+  induction x <;> simp_all [Term.const,Term.eval]
+
+/-- What all lanes of a group share, including the counters of shared loops. -/
+def common (u : Input) : Input := {u with tid := 0, ghosts := fun _ _ => 0}
+
+theorem uniform_val {x : Term} (h : x.uniform) (u : Input) :
+    x.val (common u) = x.val u := by
+  unfold Term.val
+  induction x <;> simp_all [Term.uniform,Term.eval,common]
+
+def narrow : Term → Term
+  | .num n => .num (n % 2^32)
+  | .low x => .low x
+  | x => .low x
+
+theorem narrow_val (x : Term) (u : Input) :
+    (narrow x).val u = x.val u % 2^32 := by
+  cases x <;> simp [narrow,Term.val,Term.eval]
+
+theorem narrow_known (x : Term) : (narrow x).known = x.known := by
+  cases x <;> rfl
+
+def substTerm (s : Symbols) : Term → Term
+  | .reg r => s r
+  | .idx .. | .sym .. | .load .. | .round .. => .num 0
+  | .tri op x y z => .tri op (substTerm s x) (substTerm s y) (substTerm s z)
+  | .low x => narrow (substTerm s x)
+  | .bin op x y => .bin op (substTerm s x) (substTerm s y)
+  | x => x
+
+def Models (u : Input) (s : Symbols) (r : Regs) :=
+  ∀ d, (s d).known → r d = (s d).val u
+
+theorem subst_sound {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
+    (x : Term) (k : (substTerm s x).known) :
+    x.eval u.real r = (substTerm s x).val u := by
+  induction x with
+  | idx => simp [Term.eval,Input.real,Term.val,substTerm]
+  | reg d => exact h d k
+  | low x ih =>
+    rw [substTerm,narrow_val,Term.eval,ih (by simpa [substTerm,narrow_known] using k)]
+  | tri op x y z ih jh kh =>
+    simp only [substTerm,Term.known,Bool.and_eq_true] at k
+    rw [Term.eval,ih k.1.1,jh k.1.2,kh k.2]
+    rfl
+  | bin op x y ih jh =>
+    simp only [substTerm,Term.known,Bool.and_eq_true] at k
+    rw [Term.eval,ih k.1,jh k.2]
+    rfl
+  | _ => rfl
+
+theorem model_put {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
+    (d : PtxReg) (x : Term) :
+    Models u (put s d (substTerm s x)) (put r d (x.eval u.real r)) := by
+  intro i
+  unfold put
+  split
+  · exact subst_sound h x
+  · exact h i
+
+abbrev Path := List Term
+def Holds (u : Input) (path : Path) := ∀ x ∈ path, x.val u ≠ 0
+
+/-- A comparison, or a conjunction or disjunction of comparisons. -/
+def Term.bit : Term → Bool
+  | .bin .lt .. | .bin .le .. | .bin .eq .. | .bin .ne .. => true
+  | .bin .band x y | .bin .bor x y => x.bit && y.bit
+  | _ => false
+
+theorem bit_sound {x : Term} (u : Input) (h : x.bit) : x.val u ≤ 1 := by
+  induction x using Term.bit.induct <;> simp only [Term.bit,Bool.and_eq_true] at h <;>
+    simp only [Term.val,Term.eval,Bin.eval] at *
+  case case5 ih jh => exact Nat.le_trans (Nat.mod_le ..) (Nat.le_trans Nat.and_le_left (ih h.1))
+  case case6 x y ih jh =>
+    have a := ih h.1
+    have b := jh h.2
+    generalize x.eval u _ = p at *
+    generalize y.eval u _ = q at *
+    match p,q with
+    | 0,0 | 0,1 | 1,0 | 1,1 => decide
+    | _+2,_ | _,_+2 => omega
+  all_goals first | contradiction | (split <;> omega)
+
+/-- Facts of a branch on `x`, taken (`true`) or not. A conjunction holds only
+    if both tests do. A disjunction fails only if both do, and flags compared
+    with zero stand for the test that set them. -/
+def assume : Bool → Term → Path → Path
+  | true, .bin .band a b, path => assume true a (assume true b path)
+  | false, .bin .bor a b, path =>
+    if a.bit && b.bit then assume false a (assume false b path) else path
+  | w, .bin .eq x y, path =>
+    (if w then .bin .eq x y else .bin .ne x y) :: if y == .num 0 && x.bit then assume (!w) x path else path
+  | w, .bin .ne x y, path =>
+    (if w then .bin .ne x y else .bin .eq x y) :: if y == .num 0 && x.bit then assume w x path else path
+  | false, .bin .lt a b, path => .bin .le b a :: path
+  | false, .bin .le a b, path => .bin .lt b a :: path
+  | true, x, path => x :: path
+  | false, _, path => path
+
+theorem Holds.cons {u path x} (h : Holds u path) (hx : Term.val u x ≠ 0) : Holds u (x :: path) :=
+  fun _ hy => (List.mem_cons.mp hy).elim (· ▸ hx) (h _)
+
+theorem assume_sound {u} (w : Bool) (x : Term) (path : Path) (hp : Holds u path)
+    (hx : if w then x.val u ≠ 0 else x.val u = 0) : Holds u (assume w x path) := by
+  induction w, x, path using assume.induct
+  case case1 a b path ih jh =>
+    have hx : (a.val u &&& b.val u) % 2^32 ≠ 0 := hx
+    rw [assume]
+    exact jh (ih hp (by simp; intro he; simp [he] at hx)) (by simp; intro he; simp [he] at hx)
+  case case2 a b path bits ih jh =>
+    obtain ⟨ha,hb⟩ := Bool.and_eq_true_iff.mp bits
+    have hx : (a.val u ||| b.val u) % 2^32 = 0 := hx
+    have := bit_sound u ha
+    have := bit_sound u hb
+    rw [assume,ite_eq_left bits]
+    have : a.val u = 0 ∧ b.val u = 0 := by
+      generalize a.val u = p at *
+      generalize b.val u = q at *
+      match p,q with
+      | 0,0 => simp
+      | 0,1 | 1,0 | 1,1 => simp at hx
+      | _+2,_ | _,_+2 => omega
+    exact jh (ih hp this.2) this.1
+  case case3 a b path no => rwa [assume,ite_eq_right no]
+  case case4 w x y path ih =>
+    rw [assume]
+    refine Holds.cons ?_ ?_
+    · split
+      · rename_i h
+        obtain ⟨hy,_⟩ := Bool.and_eq_true_iff.mp h
+        cases beq_iff_eq.mp hy
+        exact ih hp (by cases w <;> simp_all [Term.val,Term.eval,Bin.eval] <;> grind)
+      · exact hp
+    · cases w <;> simp_all [Term.val,Term.eval,Bin.eval]
+  case case5 w x y path ih =>
+    rw [assume]
+    refine Holds.cons ?_ ?_
+    · split
+      · rename_i h
+        obtain ⟨hy,_⟩ := Bool.and_eq_true_iff.mp h
+        cases beq_iff_eq.mp hy
+        exact ih hp (by cases w <;> simp_all [Term.val,Term.eval,Bin.eval] <;> grind)
+      · exact hp
+    · cases w <;> simp_all [Term.val,Term.eval,Bin.eval]
+  case case8 => rw [assume] <;> first | assumption | exact hp.cons (by simpa using hx)
+  case case9 => rw [assume] <;> assumption
+  all_goals
+    rw [assume]
+    exact hp.cons (by simp_all [Term.val,Term.eval,Bin.eval])
+
+def threadsIV (m : PtxModule) := tidRange m.threads
+def blocksIV := Interval.range 0#64 2147483646#64
+
+theorem input_ranges {m p u} (h : Valid m p u) :
+    (threadsIV m).contains (BitVec.ofNat 64 u.tid) ∧
+    blocksIV.contains (BitVec.ofNat 64 u.cta) ∧ u.cta < 2^31 := by
+  have ha := h.launch
+  simp only [launchOK,Bool.and_eq_true,decide_eq_true_eq] at ha
+  have hc := h.cta
+  have : u.cta < 2^31 := by omega
+  refine ⟨tid_in_range h.tid h.threads,?_,this⟩
+  simp [blocksIV, Interval.range, Interval.contains, BitVec.le_def]
+  omega
+
+theorem test_true {P : Prop} [Decidable P] (h : (if P then 1 else 0 : Nat) ≠ 0) : P := by
+  split at h <;> simp_all
+
+def word : Term → Bool
+  | .num n => n < 2^32
+  | .low .. | .bin .add32 .. | .bin .mul32 .. => true
+  | _ => false
+
+theorem word_sound {x : Term} (u : Input) (h : word x) : x.val u < 2^32 := by
+  unfold word at h
+  split at h <;> simp [Term.val,Term.eval,Bin.eval] at * <;> omega
+
+/-- One non-atomic global store as the traversal saw it: `width` bytes at
+    `offset` in the buffer `name`, under the branch facts of `path`. -/
+structure Site where
+  pc : Nat
+  name : String
+  offset : Term
+  width : Nat
+  path : Path
+  deriving DecidableEq, Repr
+
+/-- The site describes this store: its address is the symbolic one for some
+    ghost snapshot satisfying the facts of the path, inside the named buffer. -/
+def Site.hits (s : Site) (u : Input) (addr width : Nat) : Prop :=
+  let b := u.launch.buf s.name
+  s.width = width ∧ b ∈ u.launch.buffers ∧ b.writable = true ∧ b.base + b.bytes < 2^64 ∧
+    ∃ (g : Oracle) (ρ : Nat → Nat), let v := {u with ghosts := g, rounds := ρ}
+      Holds v s.path ∧ addr = b.base + s.offset.val v ∧ s.offset.val v + width ≤ b.bytes
+
+end MallowCert.Ptx

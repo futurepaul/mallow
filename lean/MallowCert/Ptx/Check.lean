@@ -1,0 +1,521 @@
+import MallowCert.Ptx.Memory
+
+/-! Synchronization schedules, loop invariants and path-sensitive symbolic execution. -/
+
+namespace MallowCert.Ptx
+
+/-- Only a uniform branch can choose between different barrier schedules. The
+    backedge of a loop whose lanes count apart has no schedule of its own, so no
+    sync may occur on the way to it, even on one path through an iteration. A
+    loop whose lanes count together may synchronize: `loop` binds its counter,
+    and `back` returns to the header with the next value of the counter. -/
+inductive Schedule where
+  | done
+  | sync (pc : Nat) (tail : Schedule)
+  | choice (guard : Term) (yes no : Schedule)
+  | back (pc : Nat) (next : Term)
+  | loop (pc : Nat) (start : Term) (body : Schedule)
+  deriving DecidableEq, Repr
+
+/-- The rounds of a loop from counter `i` on. A round may continue only with a
+    larger 32-bit counter, hence the recursion ends without any fuel. -/
+def turns (f : (Nat → List Nat) → Nat → List Nat) (i : Nat) : List Nat :=
+  f (fun j => if i < j ∧ j < 2^32 then turns f j else []) i
+termination_by 2^32 - i
+
+def Input.turn (u : Input) (pc i : Nat) : Input :=
+  {u with rounds := fun q => if q = pc then i else u.rounds q}
+
+/-- `again pc i` is the schedule from the header `pc` of an enclosing loop on. -/
+def Schedule.eval (u : Input) (again : Nat → Nat → List Nat) : Schedule → List Nat
+  | .done => []
+  | .sync pc tail => pc :: tail.eval u again
+  | .choice x a b => if x.val (common u) ≠ 0 then a.eval u again else b.eval u again
+  | .back pc next => again pc (next.val (common u))
+  | .loop pc start body => turns (fun next i => body.eval (u.turn pc i)
+      fun q j => if q = pc then next j else again q j) (start.val (common u))
+
+/-- A schedule depends on the lane in no way. -/
+theorem Schedule.eval_common {u v : Input} (same : common u = common v) (again) (s : Schedule) :
+    s.eval u again = s.eval v again := by
+  induction s generalizing u v again with
+  | done => rfl
+  | sync pc tail ih => simp only [eval,ih same]
+  | choice x a b ih jh => simp only [eval,same,ih same,jh same]
+  | back pc next => simp only [eval,same]
+  | loop pc start body ih =>
+    simp only [eval,same]
+    congr 1
+    funext next i
+    exact ih (u := u.turn pc i) (v := v.turn pc i) (show (common u).turn pc i = (common v).turn pc i by rw [same]) _
+
+structure Report where
+  back : List Nat
+  out : Option Schedule
+  cost : Nat := 0
+  sites : List Site := []
+  deriving Repr
+
+/-- The rest of the schedule after a return to an enclosing loop. It is one
+    list where lanes count apart, and depends on the counter otherwise. -/
+structure Cont where
+  again : Nat → List Nat
+  turn : Nat → Nat → List Nat
+
+def Report.fits (S : List Site) (u : Input) (again : Cont) (goal : List Nat) (r : Report) :=
+  (∀ id ∈ r.back, goal = again.again id) ∧ (∀ s, r.out = some s → goal = s.eval u again.turn) ∧
+    ∀ s ∈ r.sites, s ∈ S
+
+def merge (x : Term) (a b : Report) : Option Report :=
+  match a.out,b.out with
+  | some l,some r =>
+    if l = r then some ⟨a.back ++ b.back,some l,a.cost + b.cost + 1,a.sites ++ b.sites⟩
+    else if x.uniform && a.back.isEmpty && b.back.isEmpty then
+      some ⟨[],some (.choice x l r),a.cost + b.cost + 1,a.sites ++ b.sites⟩
+    else none
+  | _,_ => some ⟨a.back ++ b.back,a.out.or b.out,a.cost + b.cost + 1,a.sites ++ b.sites⟩
+
+theorem merge_sound {S u again goal x a b c} (hm : merge x a b = some c)
+    (hf : Report.fits S u again goal c) :
+    (x.val u ≠ 0 → a.fits S u again goal) ∧ (x.val u = 0 → b.fits S u again goal) := by
+  unfold merge at hm
+  split at hm
+  · split at hm
+    · simp [Report.fits] at *
+      grind
+    · split at hm
+      · rename_i hu
+        simp at hu
+        have := uniform_val hu.1.1 u
+        cases Option.some.inj hm
+        simp [Report.fits,Schedule.eval] at *
+        grind
+      · contradiction
+  · cases ha : a.out <;> cases hb : b.out <;>
+      simp [Report.fits,ha,hb,Option.or] at * <;> grind
+
+def pushSync (pc : Nat) (r : Report) : Option Report := do
+  guard r.back.isEmpty
+  return ⟨[],some (.sync pc (← r.out)),r.cost,r.sites⟩
+
+theorem sync_sound {S u again goal pc a b} (hp : pushSync pc a = some b)
+    (hf : Report.fits S u again goal b) :
+    ∃ tail, goal = pc :: tail ∧ a.fits S u again tail := by
+  simp [pushSync,guard,Option.bind_eq_some_iff] at hp
+  obtain ⟨ha,s,hs,rfl⟩ := hp
+  exact ⟨s.eval u again.turn,hf.2.1 _ rfl,by simpa [Report.fits,ha,hs] using hf.2.2⟩
+
+/-- Each proof-search step owns one ghost snapshot. A loop rebinds its
+    snapshot on every iteration, leaving all enclosing snapshots intact. -/
+structure Loop where
+  pc : Nat
+  id : Nat
+  counter : PtxReg
+  vector : Bool
+  keep : List PtxReg
+  saved : Symbols
+  /-- A step fixed by the launch. The counter then keeps its entry value
+      modulo this step, which tells the counters of two lanes apart. -/
+  modulus : Option Term := none
+  /-- All lanes have the same counter in every round, so the body may
+      synchronize. -/
+  turn : Bool := false
+
+def PtxInsn.syncs : PtxInsn → Bool
+  | .barrier | .warp .. | .mma .. | .ldmatrix .. => true
+  | _ => false
+
+def writes : PtxInsn → List PtxReg
+  | .param _ d _ | .alu _ _ d _ | .cvt _ _ _ d _ | .setp _ _ d _ _ | .warp _ d _ | .atom _ d _ _ => [d]
+  | .unpack x y _ => [x,y]
+  | .mem false _ _ _ ds | .ldmatrix ds _ | .mma _ ds _ _ _ => ds
+  | _ => []
+
+/-- Mark on enqueue so even a cyclic graph takes at most one visit per PC. -/
+private def reachable (edges : Array (List Nat)) (start : Nat) : Array Bool := Id.run do
+  let mut seen := (Array.replicate edges.size false).set! start true
+  let mut todo := [start]
+  for _ in [:edges.size] do
+    let pc :: rest := todo | break
+    todo := rest
+    for dest in edges[pc]! do
+      unless seen[dest]! do
+        seen := seen.set! dest true
+        todo := dest :: todo
+  return seen
+
+/-- Cut edges into the header before walking from entry. A predecessor
+    still reachable without the header is not a backedge source. In
+    particular, a late nested block can jump backwards to a for-loop's
+    step block without making the step block a loop header. The flag tells
+    whether an iteration can synchronize. -/
+private def loopWrites (m : PtxModule) (header : Nat) : Option (List PtxReg × Bool) := do
+  let mut succ := Array.replicate m.code.size []
+  let mut pred := Array.replicate m.code.size []
+  for pc in [:m.code.size] do
+    let next := match fetch m pc with
+      | .jump dest => [dest]
+      | .branch _ yes no => [yes,no]
+      | .ret | .fault => []
+      | _ => [pc+1]
+    for dest in next do
+      if dest ≥ m.code.size then continue
+      if dest != header then succ := succ.modify pc (dest :: ·)
+      pred := pred.modify dest (pc :: ·)
+  if header != 0 then
+    let bypass := reachable succ 0
+    pred := pred.modify header (·.filter fun src => !bypass[src]!)
+  -- Intersect paths from the header with paths returning through a latch.
+  let forward := reachable succ header
+  guard (pred[header]!.any fun src => forward[src]!)
+  let backward := reachable pred header
+  let mut dirty := []
+  let mut syncs := false
+  for pc in [:m.code.size] do
+    if forward[pc]! && backward[pc]! then
+      dirty := writes m.code[pc]! ++ dirty
+      syncs := syncs || m.code[pc]!.syncs
+  return (dirty,syncs)
+
+/-- The step of a loop whose every latch adds the same launch constant. -/
+private def fixedStep (m : PtxModule) (body : Array PtxInsn) (i : PtxReg) (keep : List PtxReg)
+    (s : Symbols) : Option Term := do
+  let only := fun r => match m.code.filter (fun op => writes op == [r]) with
+    | #[op] => some op
+    | _ => none
+  let rec origin (fuel : Nat) (r : PtxReg) : PtxReg := match fuel,only r with
+    | n+1,some (.alu .mov .u32 _ [.reg from_]) => origin n from_
+    | _,_ => r
+  let steps := body.filterMap fun op => do
+    let .alu .mov _ d [.reg next] := op | none
+    guard (d == i)
+    let .alu .addOp .u32 _ [.reg j,step] ← only (origin 4 next) | none
+    guard (j == i)
+    return step
+  let step ← steps[0]?
+  guard (steps.all (· == step))
+  let M ← match step with
+    | .imm n => some (.num n)
+    | .reg r =>
+      if keep.contains r then some (s r) else match only r with
+      | some (.alu .mov .u32 _ [.imm n]) => some (.num n)
+      | some (.cvt .plain .u32 .u64 _ (.reg w)) => match only w with
+        | some (.alu .mov .u64 _ [.imm n]) => some (.num (n % 2^32))
+        | _ => none
+      | _ => none
+    | _ => none
+  guard M.const
+  return M
+
+/-- Discovery is only a heuristic. Both the incoming and returning edges
+    are checked, even when the apparent write set is incomplete. -/
+def suggest (m : PtxModule) (pc id : Nat) (s : Symbols) : Option Loop := do
+  let .label label ← m.code[pc]? | none
+  let body := m.code.extract pc m.code.size
+  guard (body.contains (.bra none label))
+  -- Only the header's own guard can identify the induction variable.
+  let test ← body.findIdx? (· matches .setp .. | .bra .. | .trap .. | .ret)
+  let .setp cmp _ _ (.reg lhs) _ ← body[test]? | none
+  let ops := body.extract 0 test
+  let vector := cmp == .le
+  let i ← if vector then do
+      let .alu .addOp .u32 _ [.reg i,_] ← ops.find? (fun op => writes op == [lhs]) | none
+      pure i
+    else match ops.find? (fun op => writes op == [lhs]) with
+      | some (.cvt .plain .u64 .u32 _ (.reg i)) => some i
+      | _ => some lhs
+  let (dirty,syncs) ← loopWrites m pc
+  let keep := (m.regs.flatMap Prod.snd).filter fun r =>
+    !dirty.contains r && (s r).known
+  return ⟨pc,id,i,vector,keep,s,fixedStep m body i keep s,syncs && !vector && (s i).uniform⟩
+
+def Loop.index (l : Loop) : Term :=
+  .low (if l.turn then .round l.pc else if l.vector then .idx l.id l.counter else .sym l.id l.counter)
+
+def Loop.header (l : Loop) : Symbols := fun d =>
+  if d = l.counter then l.index
+  else if l.keep.contains d then l.saved d else .sym l.id d
+
+def Loop.kept (l : Loop) (s : Symbols) :=
+  l.keep.all fun d => (s d).known && s d == l.saved d
+
+def Loop.preserves (l : Loop) (u : Input) (r : Regs) :=
+  ∀ d ∈ l.keep, r d = (l.saved d).val u
+
+theorem kept_sound {l : Loop} {u s r} (h : Models u s r) (k : l.kept s) :
+    l.preserves u r := by
+  intro d hd
+  have hk := List.all_eq_true.mp k d hd
+  simp only [Bool.and_eq_true,beq_iff_eq] at hk
+  rw [h d hk.1,hk.2]
+
+def Loop.inv (l : Loop) (i : Nat) := i < 2^32 ∧ (l.vector → IndexOK i)
+
+def Loop.entryOK (l : Loop) (s : Symbols) :=
+  l.kept s && (s l.counter).known && word (s l.counter) &&
+    (!l.vector || s l.counter == .low (.bin .shl tidTerm (.num 2))) &&
+    s l.counter == l.saved l.counter && l.modulus.all Term.const &&
+    (!l.turn || !l.vector && (s l.counter).uniform)
+
+/-- Counter values `i` and `j` agree modulo the step, if it is fixed. -/
+def Loop.cong (l : Loop) (u : Input) (i j : Nat) :=
+  ∀ M, l.modulus = some M → i % (M.val u % 2^32) = j % (M.val u % 2^32)
+
+def Loop.facts (l : Loop) : Path :=
+  match l.modulus with
+  | none => []
+  | some M => [.bin .eq (.bin .rem32 l.index M) (.bin .rem32 (l.saved l.counter) M)]
+
+theorem entry_sound {l : Loop} {m p u s r} (v : Valid m p u) (hm : Models u s r)
+    (ok : l.entryOK s) : l.preserves u r ∧ l.inv (r l.counter) ∧
+      r l.counter = (l.saved l.counter).val u ∧ (∀ M, l.modulus = some M → M.const) ∧
+      (l.turn → (l.saved l.counter).uniform) := by
+  simp only [Loop.entryOK,Bool.and_eq_true,Bool.or_eq_true,Bool.not_eq_true',beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨hk,hc⟩,hw⟩,hv⟩,he⟩,hM⟩,ht⟩ := ok
+  rw [hm _ hc]
+  refine ⟨kept_sound hm hk,⟨word_sound u hw,fun h => ?_⟩,by rw [he],fun M h => by simpa [h] using hM,
+    fun h => he ▸ (ht.resolve_left (by simp [h])).2⟩
+  rw [hv.resolve_left (by simp [h])]
+  have := v.tid
+  have := v.threads
+  simp [IndexOK,tidTerm,Term.val,Term.eval,Bin.eval,Nat.shiftLeft_eq]
+  omega
+
+def loopGuard (i : Term) (name : String) : Term :=
+  .bin .le (.low (.bin .add32 i (.num 4)))
+    (.low (.bin .band (.low (.len name)) (.num 4294967292)))
+
+def Term.ceiling : Term → Nat
+  | .num n => n
+  | .low .. => 2^32-1
+  | _ => 2^64
+
+def stepOK (path : Path) (step : Term) (limit : Nat) : Bool :=
+  match step with
+  | .num n => 0 < n && n ≤ limit
+  | _ => positive path step && path.any fun t => match t with
+      | .bin .le x (.num n) => x == step && n ≤ limit
+      | _ => false
+
+theorem step_sound {u path step limit} (h : Holds u path) (ok : stepOK path step limit) :
+    0 < step.val u ∧ step.val u ≤ limit := by
+  unfold stepOK at ok
+  split at ok
+  · simpa [Term.val,Term.eval] using ok
+  · simp only [Bool.and_eq_true,List.any_eq_true] at ok
+    obtain ⟨pos,t,ht,hb⟩ := ok
+    split at hb <;> try contradiction
+    simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at hb
+    obtain ⟨rfl,hn⟩ := hb
+    exact ⟨positive_sound h pos, Nat.le_trans (test_true (h _ ht)) hn⟩
+
+/-- A grid-stride product can itself wrap to zero. Require strict
+    positivity independently of the runtime headroom comparison. -/
+def runtimeStep (path : Path) (bound step : Term) :=
+  positive path step && word step &&
+    path.contains (.bin .le bound (.bin .sub64 (.num (2^32)) step))
+
+theorem runtimeStep_sound {u path bound step} (h : Holds u path) (ok : runtimeStep path bound step) :
+    0 < step.val u ∧ bound.val u + step.val u ≤ 2^32 := by
+  simp only [runtimeStep,Bool.and_eq_true,List.contains_iff_mem] at ok
+  obtain ⟨⟨hp,hw⟩,hh⟩ := ok
+  refine ⟨positive_sound h hp,?_⟩
+  have := word_sound u hw
+  have hb := h _ hh
+  simp only [Term.val,Term.eval,Bin.eval] at this hb ⊢
+  have := test_true hb
+  omega
+
+def strideOK (p : PtxPolicy) (path : Path) (i step : Term) :=
+  (p.buffers.any fun b =>
+    (path.contains (.bin .lt i (.len b.name)) || path.contains (.bin .lt i (.low (.len b.name)))) &&
+    stepOK path step (2^32 - b.maxCount)) ||
+  path.any fun t => match t with
+    | .bin .lt j bound => i == j && (stepOK path step (2^32 - bound.ceiling) || runtimeStep path bound step)
+    | _ => false
+
+theorem stride_sound {m p u path i step} (v : Valid m p u) (h : Holds u path)
+    (ok : strideOK p path i step) :
+    0 < step.val u ∧ i.val u + step.val u < 2^32 := by
+  simp only [strideOK,Bool.or_eq_true,List.any_eq_true,Bool.and_eq_true,List.contains_iff_mem] at ok
+  rcases ok with ⟨b,hb,hg,hs⟩ | ⟨t,ht,hg⟩
+  · obtain ⟨pos,le⟩ := step_sound h hs
+    obtain ⟨_,_,_,_,_,_,hl⟩ := buffer_facts v hb
+    rcases hg with hg|hg <;> have hh := h _ hg <;>
+      simp only [Term.val,Term.eval,Bin.eval] at hh ⊢ le pos <;> have := test_true hh <;> omega
+  · split at hg <;> try contradiction
+    rename_i j bound
+    simp only [Bool.and_eq_true,beq_iff_eq] at hg
+    obtain ⟨rfl,hs⟩ := hg
+    have lt : i.val u < bound.val u := test_true (h _ ht)
+    rcases Bool.or_eq_true_iff.mp hs with hs|hs
+    case inr =>
+      have := runtimeStep_sound h hs
+      omega
+    obtain ⟨pos,le⟩ := step_sound h hs
+    unfold Term.ceiling at le
+    split at le <;> simp [Term.val,Term.eval] at lt <;> unfold Term.val at * <;> omega
+
+def Loop.backOK (l : Loop) (p : PtxPolicy) (path : Path) (s : Symbols) :=
+  l.kept s && (s l.counter).known && word (s l.counter) && (!l.turn || (s l.counter).uniform && !l.vector) &&
+    match narrow (s l.counter) with
+    | .low (.bin .add32 i step) => i == l.index && l.modulus.all (· == step) &&
+      if l.vector then
+        match step with
+        | .num n => 0 < n && n % 4 == 0 &&
+          p.buffers.any fun b => b.maxCount + n < 2^32 && path.contains (loopGuard i b.name)
+        | _ => false
+      else strideOK p path i step
+    | _ => false
+
+theorem back_sound {l : Loop} {m p u path s r} (v : Valid m p u) (hm : Models u s r)
+    (h : Holds u path) (ok : l.backOK p path s) :
+    l.preserves u r ∧ l.index.val u < r l.counter ∧ l.inv (r l.counter) ∧
+      l.cong u (r l.counter) (l.index.val u) ∧
+      (l.turn → (s l.counter).val (common u) = r l.counter) := by
+  simp only [Loop.backOK,Bool.and_eq_true] at ok
+  obtain ⟨⟨⟨⟨hk,hc⟩,hw⟩,ht⟩,ok⟩ := ok
+  have shared (h : l.turn) : (s l.counter).val (common u) = r l.counter := by
+    rw [hm _ hc]
+    exact uniform_val (by simpa [h] using ht : _ ∧ _).1 u
+  have flat (h : l.vector) : l.turn = false := by cases e : l.turn <;> simp_all
+  refine ⟨kept_sound hm hk,?_⟩
+  suffices l.index.val u < r l.counter ∧ l.inv (r l.counter) ∧
+      l.cong u (r l.counter) (l.index.val u) from ⟨this.1,this.2.1,this.2.2,shared⟩
+  rw [hm _ hc,← Nat.mod_eq_of_lt (word_sound u hw),← narrow_val]
+  split at ok <;> try contradiction
+  rename_i i step he
+  rw [he]
+  obtain ⟨eq,ok⟩ := Bool.and_eq_true_iff.mp ok
+  obtain ⟨eq,mod⟩ := Bool.and_eq_true_iff.mp eq
+  have eq' := beq_iff_eq.mp eq
+  subst i
+  have same (small : l.index.val u + step.val u < 2^32) :
+      l.cong u ((Term.low (.bin .add32 l.index step)).val u) (l.index.val u) := by
+    intro M hM
+    have : M = step := by simpa [hM] using mod
+    subst M
+    have e : (Term.low (.bin .add32 l.index step)).val u = l.index.val u + step.val u := by
+      simp only [Term.val,Term.eval,Bin.eval] at small ⊢
+      omega
+    rw [e,Nat.mod_eq_of_lt (show step.val u < 2^32 by omega),Nat.add_mod_right]
+  split at ok
+  · rename_i vec
+    split at ok <;> try contradiction
+    simp only [Bool.and_eq_true,beq_iff_eq,List.any_eq_true,
+      decide_eq_true_eq,List.contains_iff_mem] at ok
+    obtain ⟨⟨pos,align⟩,b,hb,hmax,hg⟩ := ok
+    obtain ⟨_,_,_,_,_,_,hl⟩ := buffer_facts v hb
+    have hh := h _ hg
+    simp [loopGuard,Loop.index,vec,flat vec,Term.val,Term.eval,Bin.eval] at hh
+    have mask := @Nat.and_le_left ((u.launch.buf b.name).count % 4294967296) 4294967292
+    refine and_assoc.mp ⟨?_,same (by simp [Loop.index,vec,flat vec,Term.val,Term.eval]; omega)⟩
+    simp [Loop.inv,IndexOK,Loop.index,vec,flat vec,Term.val,Term.eval,Bin.eval]
+    omega
+  · rename_i vec
+    have hs := stride_sound v h ok
+    refine and_assoc.mp ⟨?_,same hs.2⟩
+    simp [Loop.inv,vec,Term.val,Term.eval,Bin.eval] at hs ⊢
+    omega
+
+/-- Limit expression expansion. Long dependency chains can always be
+    summarized by an opaque result. This loses information, never safety. -/
+def Term.spend : Term → Nat → Option Nat
+  | _, 0 => none
+  | .tri _ a b c, n+1 => ((a.spend n).bind b.spend).bind c.spend
+  | .bin _ a b, n+1 => (a.spend n).bind b.spend
+  | .low a, n+1 => a.spend n
+  | _, n+1 => some n
+
+def record (n : Nat) (s : Symbols) (d : PtxReg) (x : Term) : Term :=
+  let t := substTerm s x
+  if (t.spend 256).isSome && t.known then t
+  else .sym n d
+
+def fresh (n : Nat) (s : Symbols) (ds : List PtxReg) : Symbols :=
+  overwrite s ds (.sym n)
+
+/-- Words read from memory stay recognizable: an index built from them
+    depends on data that no launch condition describes. -/
+def loaded (n : Nat) (s : Symbols) (ds : List PtxReg) : Symbols :=
+  overwrite s ds (.load n)
+
+def storeSites (pc : Nat) (path : Path) (sp : Space) (t : PtxType) (w : Bool) : Term → List Site
+  | .bin .add64 (.base name) x => if w && sp != .shared then [⟨pc,name,x,t.bytes,path⟩] else []
+  | _ => []
+
+def Report.log (r : Report) (new : List Site) : Report := {r with sites := new ++ r.sites}
+
+abbrev Checker := Nat → Symbols → Path → List Loop → Option Report
+
+def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Checker)
+    (pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Option Report
+  | .fault => none
+  | .ret => some ⟨[],some .done,0,[]⟩
+  | .assign d x => go budget (pc+1) (put s d (record n s d x)) path lp
+  | .forget ds => go budget (pc+1) (fresh n s ds) path lp
+  | .jump dest => go budget dest s path lp
+  | .branch d yes no => do
+    guard (s d).known
+    let a ← go (budget-1) yes s (assume true (s d) path) lp
+    let b ← go (budget-1-a.cost) no s (assume false (s d) path) lp
+    merge (s d) a b
+  | .sync ds => do
+    pushSync pc (← go budget (pc+1) (fresh n s ds) path lp)
+  | .gather a ds => do
+    guard (memoryOK m p path .shared .v4_u32 false (s a))
+    pushSync pc (← go budget (pc+1) (loaded n s ds) path lp)
+  | .mem w sp t a ds =>
+    if memoryOK m p path sp t w (s a) then
+      (go budget (pc+1) (loaded n s ds) path lp).map (·.log (storeSites pc path sp t w (s a)))
+    else none
+  | .atomic _ d a _ _ =>
+    if memoryOK m p path .global .u32 true (s a) then
+      go budget (pc+1) (loaded n s [d]) path lp
+    else none
+  | .divide t d x y rem =>
+    if divOK path t (substTerm s y) then
+      let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
+        else fresh n s [d]
+      go budget (pc+1) next path lp
+    else none
+
+/-- What a backedge contributes to the schedule. -/
+def Loop.returned (l : Loop) (s : Symbols) : Report :=
+  if l.turn then ⟨[],some (.back l.pc (s l.counter)),0,[]⟩ else ⟨[l.id],none,0,[]⟩
+
+def closeLoop (l : Loop) (r : Report) : Option Report :=
+  if l.turn then do
+    guard r.back.isEmpty
+    return {r with out := some (.loop l.pc (l.saved l.counter) (← r.out))}
+  else some {r with back := r.back.filter (· != l.id)}
+
+def check (m : PtxModule) (p : PtxPolicy) : Nat → Nat → Checker
+  | 0, _ => fun _ _ _ _ => none
+  | n+1, budget => fun pc s path lp =>
+    let go := check m p n
+    if budget == 0 then none else
+    if let some l := lp.find? (·.pc == pc) then
+      if l.backOK p path s then some (l.returned s) else none
+    else if let some l := suggest m pc n s then
+      match fetch m pc with
+      | .jump dest =>
+        if l.pc == pc && l.id == n && l.entryOK s then
+          (go budget dest l.header (l.facts ++ path) (l :: lp)).bind (closeLoop l)
+        else none
+      | _ => none
+    else inspect m p n budget go pc s path lp (fetch m pc)
+
+/-- Total branch visits, debited across both successors. Deeply nested
+    guards cost linearly and sequential diamonds cannot exhaust the host. -/
+def branchBudget := 4096
+
+def explore (m : PtxModule) (p : PtxPolicy) : Option Report := do
+  guard (structureOK m p)
+  let report ← check m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
+  guard report.back.isEmpty
+  return report
+
+def analyze (m : PtxModule) (p : PtxPolicy) : Option Schedule := (explore m p).bind (·.out)
+
+end MallowCert.Ptx

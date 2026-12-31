@@ -1,0 +1,54 @@
+namespace interop_blood
+
+/// Open byte-kernel service backed either by the Lean-4-certified Mallow ELF64 object
+/// (`provide { interop_blood.ByteKernels.Native }`) or by pure Blood (`provide { interop_blood.ByteKernels.Scalar }`).
+pub shareable service ByteKernels {
+    fn add_bytes(mut dst: [u8], a: [u8], b: [u8])
+    fn find_byte(data: [u8], needle: u8) -> Option<u64>
+}
+
+namespace interop_blood.ByteKernels
+
+/// Pure-Blood scalar fallback (runs anywhere with zero FFI).
+pub layer Scalar: interop_blood.ByteKernels {
+    fn add_bytes(mut dst: [u8], a: [u8], b: [u8]) {
+        if dst.len() != a.len() || dst.len() != b.len() {
+            return
+        }
+        let i: u64 = 0
+        while i < dst.len() {
+            dst[i] = a[i].wrapping_add(b[i])
+            i += 1
+        }
+    }
+
+    fn find_byte(data: [u8], needle: u8) -> Option<u64> {
+        let i: u64 = 0
+        while i < data.len() {
+            if data[i] == needle {
+                return .Some(i)
+            }
+            i += 1
+        }
+        .None
+    }
+}
+
+/// Native implementation delegating to the generated `shareable extern service`.
+pub layer NativeImpl: interop_blood.ByteKernels needs { interop_blood.kernels.AddBytesKernels } {
+    fn add_bytes(mut dst: [u8], a: [u8], b: [u8]) {
+        interop_blood.kernels.AddBytesKernels.add_bytes(mut dst, a, b)
+    }
+
+    fn find_byte(data: [u8], needle: u8) -> Option<u64> {
+        let idx = interop_blood.kernels.AddBytesKernels.find_byte(data, needle)
+        if idx < data.len() {
+            .Some(idx)
+        } else {
+            .None
+        }
+    }
+}
+
+/// One-line bundle wiring the Lean-certified Mallow extern service to `ByteKernels`.
+pub bundle Native = { interop_blood.kernels.AddBytesKernels, interop_blood.ByteKernels.NativeImpl }

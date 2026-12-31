@@ -1,0 +1,90 @@
+namespace interop_blood
+
+priv fn make_buf(n: u64, mul: u64, bias: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        v.push(((i * mul + bias) & 255).to_u8())
+        i += 1
+    }
+    v
+}
+
+test "Native Lean-certified Mallow kernel matches pure-Blood scalar across lengths" {
+    let lengths: [u64; 11] = [0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 257]
+    for n in lengths {
+        let a = make_buf(n, 17, 200)
+        let b = make_buf(n, 37, 13)
+        let dst_native: Vec<u8> = Vec.filled(n, 0xCCu8)
+        let dst_scalar: Vec<u8> = Vec.filled(n, 0xCCu8)
+
+        provide { ByteKernels.Native } {
+            ByteKernels.add_bytes(mut dst_native, a, b)
+        }
+        provide { ByteKernels.Scalar } {
+            ByteKernels.add_bytes(mut dst_scalar, a, b)
+        }
+        assert dst_native == dst_scalar
+
+        // Verify find_byte on empty, miss, tail, mid, and head positions.
+        let probe: Vec<u8> = Vec.filled(n, 0x11u8)
+        let n_miss = provide { ByteKernels.Native } { ByteKernels.find_byte(probe, 0x99u8) }
+        let s_miss = provide { ByteKernels.Scalar } { ByteKernels.find_byte(probe, 0x99u8) }
+        assert n_miss == .None
+        assert n_miss == s_miss
+
+        if n > 0 {
+            probe[n - 1] = 0x99u8
+            assert provide { ByteKernels.Native } { ByteKernels.find_byte(probe, 0x99u8) } == .Some(n - 1)
+            probe[n / 2] = 0x99u8
+            assert provide { ByteKernels.Native } { ByteKernels.find_byte(probe, 0x99u8) } == .Some(n / 2)
+            probe[0] = 0x99u8
+            assert provide { ByteKernels.Native } { ByteKernels.find_byte(probe, 0x99u8) } == .Some(0u64)
+        }
+    }
+}
+
+test "Mismatched slice lengths leave dst untouched in both Native and Scalar layers" {
+    let init: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let short_a: Vec<u8> = [9u8, 9u8, 9u8]
+    let full_b: Vec<u8> = [7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8]
+
+    let d_native = init.clone()
+    let d_scalar = init.clone()
+    provide { ByteKernels.Native } { ByteKernels.add_bytes(mut d_native, short_a, full_b) }
+    provide { ByteKernels.Scalar } { ByteKernels.add_bytes(mut d_scalar, short_a, full_b) }
+
+    assert d_native == init
+    assert d_scalar == init
+}
+
+test "Shareable extern service runs concurrently in Blood structured concurrency" {
+    provide { std.tasks.PoolTasks, ByteKernels.Native } {
+        let ok1 = false
+        let ok2 = false
+        scope {
+            let t1 = fork {
+                let a = make_buf(257, 17, 200)
+                let b = make_buf(257, 37, 13)
+                let dst: Vec<u8> = Vec.filled(257, 0u8)
+                ByteKernels.add_bytes(mut dst, a, b)
+                let last_exp: u64 = (256u64 * 17u64 + 200u64 + 256u64 * 37u64 + 13u64) & 255u64
+                dst[0] == 213u8 && dst[256] == last_exp.to_u8()
+            }
+            let t2 = fork {
+                let hay: Vec<u8> = Vec.filled(129, 0x2Au8)
+                hay[128] = 0xFEu8
+                ByteKernels.find_byte(hay, 0xFEu8) == .Some(128u64)
+            }
+            ok1 = t1.join_ok()
+            ok2 = t2.join_ok()
+        }
+        assert ok1
+        assert ok2
+    }
+}
+
+test "Generated ABI fingerprints are stable non-zero 64-bit hashes" {
+    assert interop_blood.kernels.mw_abi_fingerprint_add_bytes() != 0u64
+    assert interop_blood.kernels.mw_abi_fingerprint_find_byte() != 0u64
+}

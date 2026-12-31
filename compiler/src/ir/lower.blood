@@ -76,6 +76,8 @@ priv struct ProcLowerer {
     // Integer constants, and those computed from a `const` argument.
     known: Map<u32, i64> = Map.new()
     const_args: Set<u32> = Set.new()
+    // Names of arrays that an inlined body received without `mut`.
+    read_only: Set<str> = Set.new()
     diags: Vec<mallow.diag.Diag>
 }
 
@@ -825,6 +827,49 @@ priv fn lower_alias(mut lo: ProcLowerer, name: str, ty: Option<mallow.syntax.Typ
     lo.locals.insert(name.clone(), v)
 }
 
+// Bind an array parameter to the array that the caller names. Both names
+// index the same memory, so bounds and races are checked on that array.
+priv fn lower_array_alias(
+    mut lo: ProcLowerer, name: str, tid: mallow.syntax.TypeId, source: str, slot: SlotId, writes: bool, sp: mallow.diag.Span
+) {
+    let want = resolve_ast_type(lo.module, lo.env, lo.index, tid, mut lo.diags)
+    let got = lo.slots[slot.idx.to_u64()].ty.clone()
+    if want != got {
+        lo.diags.push(mallow.diag.Diag.at(
+            "E0302", sp, "expected an array ${want.display()}, but '${source_name(source)}' has type ${got.display()}"))
+    }
+    check_distinct(distinct_name(lo.module, lo.index, tid), lo.slot_distinct.get_cloned(slot.idx) ?? "", sp, mut lo.diags)
+    if writes && lo.read_only.contains(source) {
+        lo.diags.push(mallow.diag.Diag.with_help(
+            "E0302", sp, "cannot pass the read-only array '${source_name(source)}' to a `mut` parameter",
+            "declare it `mut ${source_name(source)}: ${got.display()}`"))
+    }
+    declare_binding(mut lo, name)
+    lo.slot_by_name.insert(name.clone(), slot)
+    if writes { let _ = lo.read_only.remove(name) } else { let _ = lo.read_only.insert(name.clone()) }
+}
+
+// The spelling in the source of a name that expansion made unique.
+priv fn source_name(name: str) -> str {
+    let rest = name.clone()
+    while rest.starts_with("__inl_") {
+        let tail = rest[6..]
+        let at: Option<u64> = try tail.find("_")
+        let .Some(i) = at else { break }
+        rest = tail[(i + 1)..].clone()
+    }
+    rest
+}
+
+// The variable that an assignment such as `tab[i] = x` writes to.
+priv fn target_name(m: mallow.syntax.Module, id: mallow.syntax.ExprId) -> Option<str> {
+    match m.exprs[id.idx.to_u64()].kind {
+        .Ident(name) => .Some(name.clone())
+        .Index { base, .. } | .Field { base, .. } | .Paren(base) => target_name(m, base)
+        _ => .None
+    }
+}
+
 // `lease t = &table;` is a pointer to the first element, as if it were declared
 // `ptr<T>`. Keeping the array type would copy it into every `ptr<T>` parameter.
 priv fn inferred_type(lo: ProcLowerer, v: ValId) -> IrType {
@@ -888,6 +933,33 @@ priv fn float_pair(mut lo: ProcLowerer, a: ValId, b: ValId) {
     float_context(mut lo, b, at)
 }
 
+priv fn wide_vector(ty: IrType) -> bool { ty is .Prim(.F32x4 | .U32x4 | .V128 | .V256 | .V512) }
+
+priv fn lane_type(ty: IrType) -> Option<IrType> {
+    match ty {
+        .Prim(.F32x4) => .Some(.Prim(.F32))
+        .Prim(.U32x4) => .Some(.Prim(.U32))
+        _ => .None
+    }
+}
+
+priv fn reject_vector(mut lo: ProcLowerer, from: IrType, to: IrType) {
+    let message = "type mismatch: expected ${to.display()}, got ${from.display()}"
+    let help = match (from, to) {
+        (.Prim(.U32x4), .Prim(.F32x4)) => "reinterpret each lane, as in `f32x4(f32_from_bits(v.x), f32_from_bits(v.y), f32_from_bits(v.z), f32_from_bits(v.w))`"
+        (.Prim(.F32x4), .Prim(.U32x4)) => "reinterpret each lane, as in `u32x4(f32_to_bits(v.x), f32_to_bits(v.y), f32_to_bits(v.z), f32_to_bits(v.w))`"
+        _ => "a vector never converts implicitly"
+    }
+    lo.diags.push(mallow.diag.Diag.with_help("E0302", lo.cur_span, message, help))
+}
+
+// `lease z: u32x4 = 0;` fills the lanes with a word, so the literal becomes one.
+priv fn lane_word(mut lo: ProcLowerer, src: ValId, to: IrType) -> ValId {
+    let fits = to is .Prim(.U32x4) && integer_scalar(val_type(lo, src)) && val_type(lo, src) != .Prim(.U32)
+        && lo.known.get_cloned(src.idx) is .Some(n) && n >= 0 && n <= 4294967295
+    if fits { cast_value(mut lo, "cast", src, .Prim(.U32)) } else { src }
+}
+
 // A Copy or a CFG edge must preserve the mathematical value.
 priv fn needs_conversion(mut lo: ProcLowerer, src: ValId, to: IrType) -> bool {
     float_context(mut lo, src, to)
@@ -896,6 +968,13 @@ priv fn needs_conversion(mut lo: ProcLowerer, src: ValId, to: IrType) -> bool {
         lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "unsigned intrinsic results require an unsigned destination or explicit cast"))
     }
     if from == to { return false }
+    let lanes = lane_type(from).is_some() || lane_type(to).is_some()
+    if lanes || !lo.in_unsafe && (wide_vector(from) || wide_vector(to)) {
+        // One lane value may fill all four lanes. Nothing else changes shape or
+        // reinterprets lanes without saying so.
+        if !(lane_type(to) is .Some(lane) && lane == from) { reject_vector(mut lo, from, to) }
+        return false
+    }
     if lo.target is .X86_64 && !lo.in_unsafe && !(lo.proc_kind is .Gpu) && (from.is_float() || to.is_float()) {
         lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "cannot implicitly convert ${from.display()} to ${to.display()}"))
         return false
@@ -908,8 +987,9 @@ priv fn needs_conversion(mut lo: ProcLowerer, src: ValId, to: IrType) -> bool {
 }
 
 priv fn convert(mut lo: ProcLowerer, src: ValId, ty: IrType) -> ValId {
-    if !needs_conversion(mut lo, src, ty) { return src }
-    cast_value(mut lo, "cast", src, ty)
+    let word = lane_word(mut lo, src, ty)
+    if !needs_conversion(mut lo, word, ty) { return word }
+    cast_value(mut lo, "cast", word, ty)
 }
 
 // Constants fold only where a `const` argument takes part. Other arithmetic is
@@ -967,7 +1047,8 @@ priv fn is_const_zero(lo: ProcLowerer, v: ValId) -> bool {
 priv fn bind_local(
     mut lo: ProcLowerer, name: str, src: ValId, ty: IrType, saved: bool, tag: str
 ) {
-    let cast = needs_conversion(mut lo, src, ty)
+    let word = lane_word(mut lo, src, ty)
+    let cast = needs_conversion(mut lo, word, ty)
     let dst = alloc_val(mut lo, name, ty, saved)
     tag_value(mut lo, dst, tag)
     if lo.val_global.get_cloned(src.idx) is .Some(gid) { lo.val_global.insert(dst.idx, gid) }
@@ -977,9 +1058,9 @@ priv fn bind_local(
         if lo.views.get_cloned(src.idx) is .Some(view) { lo.views.insert(dst.idx, view) }
     }
     if cast {
-        emit_op(mut lo, .Cast { dst, src, to_ty: ty.clone() })
+        emit_op(mut lo, .Cast { dst, src: word, to_ty: ty.clone() })
     } else {
-        emit_op(mut lo, .Copy { dst, src })
+        emit_op(mut lo, .Copy { dst, src: word })
     }
     lo.locals.insert(name.clone(), dst)
 }
@@ -1024,6 +1105,22 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                 lower_alias(mut lo, name, ty, args[0], sp)
                 return
             }
+            let init = if init is .Some(eid) && ty is .Some(tid) && lo.module.exprs[eid.idx.to_u64()].kind is .Call { callee, args }
+                && (callee == ".alias_array" || callee == ".alias_mut_array") {
+                let writes = callee == ".alias_mut_array"
+                if target_name(lo.module, args[0]) is .Some(source) {
+                    if lo.slot_by_name.get_cloned(source) is .Some(slot) {
+                        lower_array_alias(mut lo, name, tid, source, slot, writes, sp)
+                        return
+                    }
+                    if (writes || lo.proc_kind is .Gpu) && lo.locals.get_cloned(source) is .Some(v) {
+                        let want = resolve_ast_type(lo.module, lo.env, lo.index, tid, mut lo.diags)
+                        lo.diags.push(mallow.diag.Diag.at(
+                            "E0302", sp, "expected an array ${want.display()}, but '${source_name(source)}' has type ${val_type(lo, v).display()}"))
+                    }
+                }
+                Option.Some(args[0])
+            } else { init }
             if ty is .Some(t) && lo.module.types[t.idx.to_u64()].kind is .Named("mask") {
                 if !(lo.target is .X86_64) || saved || init.is_some() || name == "k0" || lo.next_mask > 7 {
                     lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected an unsaved x86 mask lease in k1..k7"))
@@ -1337,7 +1434,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             lo.cur_bb = exit_bb
         }
         .ComptimeIf { .. } | .ComptimeFor { .. } | .ComptimeLet { .. } | .Emit { .. }
-        | .CompileError(_) | .MatchTarget { .. } => {}
+        | .CompileError(_) | .MatchTarget { .. } | .BlockCall { .. } => {}
     }
 }
 
@@ -1394,7 +1491,7 @@ priv fn collect_assigned_vars(lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>,
             }
             .Lease { .. } | .Slot { .. } | .Shared { .. } | .ExprStmt(_) | .Break | .Continue | .Return { .. }
             | .ComptimeIf { .. } | .ComptimeFor { .. } | .ComptimeLet { .. } | .Emit { .. }
-            | .Check { .. } | .GlobalStore { .. } | .Label(_) | .CompileError(_) | .MatchTarget { .. } => {}
+            | .Check { .. } | .GlobalStore { .. } | .Label(_) | .CompileError(_) | .MatchTarget { .. } | .BlockCall { .. } => {}
         }
     }
 }
@@ -2236,6 +2333,12 @@ priv fn lower_assign(
     value: mallow.syntax.ExprId,
     sp: mallow.diag.Span
 ) {
+    if target_name(lo.module, target) is .Some(name) && lo.read_only.contains(name) && lo.slot_by_name.contains(name) {
+        let shown = source_name(name)
+        lo.diags.push(mallow.diag.Diag.with_help(
+            "E0302", sp, "cannot write to the read-only array parameter '$shown'", "declare the parameter `mut $shown`"))
+        return
+    }
     let rhs_v = lower_expr(mut lo, value)
     let tag = expr_tag(lo, value)
     let address = AssignmentAddress {}
@@ -2315,7 +2418,7 @@ priv fn lower_assign(
                     if !lo.in_unsafe && (oty is .Index { pool_layout: ol, .. }) && !ol.is_empty() {
                         check_pool_tag(fty, ol, sp, mut lo.diags)
                     }
-                    if integer_scalar(oty) || oty.is_float() { dst_ty = oty.clone() }
+                    if integer_scalar(oty) || oty.is_float() || wide_vector(oty) { dst_ty = oty.clone() }
                 } else if !lo.in_unsafe {
                     lo.diags.push(mallow.diag.Diag.at("E0301", sp, "assignment to undefined variable '$name'"))
                 }
@@ -3557,7 +3660,7 @@ priv fn lower_call(
         return alloc_val(mut lo, "void", .Prim(.Void), false)
     }
     if atomic_arity(callee) is .Some(arity) { return lower_atomic(mut lo, callee, arity, args, sp) }
-    if callee == "u32x4" && args.len() == 4 || mma_fragment(callee).is_some() && !lo.index.proc_by_name.contains(callee) {
+    if (callee == "u32x4" || callee == "f32x4") && args.len() == 4 && !lo.index.proc_by_name.contains(callee) || mma_fragment(callee).is_some() && !lo.index.proc_by_name.contains(callee) {
         return lower_word_vector(mut lo, callee, args, sp)
     }
     if is_shared_row(callee) && !lo.index.proc_by_name.contains(callee) {
@@ -3619,6 +3722,14 @@ priv fn lower_call(
             let to_ty: IrType = .Prim(pt)
             float_context(mut lo, av, to_ty)
             check_distinct("", expr_tag(lo, args[0]), sp, mut lo.diags)
+            let from = val_type(lo, av)
+            if from != to_ty && (lane_type(from).is_some() || lane_type(to_ty).is_some()
+                || !lo.in_unsafe && (wide_vector(from) || wide_vector(to_ty))) {
+                if lane_type(to_ty) is .Some(lane) && fits_context(lo, args[0], lane) { av = convert(mut lo, av, lane) }
+                lo.cur_span = sp
+                // Reports every pair other than a lane that fills the vector.
+                let _ = needs_conversion(mut lo, av, to_ty)
+            }
             if !lo.in_unsafe && (lo.target is .X86_64) && !(lo.proc_kind is .Gpu)
                 && (to_ty.is_float() || val_type(lo, av).is_float()) && !float_cast(val_type(lo, av), to_ty) {
                 lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point cast '${to_ty.display()}(...)' is not supported in x86_64 safe proc"))
@@ -3693,12 +3804,14 @@ pub fn mma_fragment(name: str) -> Option<u64> {
     }
 }
 
-/// Builtins that build a `u32x4` from registers: `u32x4(x, y, z, w)` and the
-/// tensor core products. Vector operands are exact, words convert.
+/// Builtins that build a vector from registers: `u32x4(x, y, z, w)`,
+/// `f32x4(x, y, z, w)` and the tensor core products. Vector and `f32` operands
+/// are exact, words convert.
 priv fn lower_word_vector(
     mut lo: ProcLowerer, callee: str, args: Vec<mallow.syntax.ExprId>, sp: mallow.diag.Span
 ) -> ValId {
-    let dst = alloc_val(mut lo, "u4", .Prim(.U32x4), false)
+    let float = callee == "f32x4"
+    let dst = alloc_val(mut lo, if float { "v4" } else { "u4" }, .Prim(if float { .F32x4 } else { .U32x4 }), false)
     if !(lo.proc_kind is .Gpu) {
         lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee is only available inside `gpu proc`"))
         return dst
@@ -3706,7 +3819,7 @@ priv fn lower_word_vector(
     let (usage, vectors): (str, u64) = match mma_fragment(callee) {
         .Some(4) => ("$callee(c: u32x4, a: u32x4, b0: u32, b1: u32)", 2)
         .Some(_) => ("$callee(c: u32x4, a0: u32, a1: u32, b0: u32)", 1)
-        .None => ("$callee(x: u32, y: u32, z: u32, w: u32)", 0)
+        .None => if float { ("f32x4(x: f32, y: f32, z: f32, w: f32)", 0) } else { ("$callee(x: u32, y: u32, z: u32, w: u32)", 0) }
     }
     if args.len() != 4 {
         lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects `$usage`"))
@@ -3716,9 +3829,9 @@ priv fn lower_word_vector(
     for i in 0..4 {
         let v = lower_expr(mut lo, args[i])
         check_distinct("", expr_tag(lo, args[i]), sp, mut lo.diags)
-        let want: IrType = if i < vectors { .Prim(.U32x4) } else { .Prim(.U32) }
+        let want: IrType = if i < vectors { .Prim(.U32x4) } else if float { .Prim(.F32) } else { .Prim(.U32) }
         let got = val_type(lo, v)
-        let fits = i >= vectors && (got is .Prim(.I32) || fits_context(lo, args[i], want))
+        let fits = i >= vectors && !float && (got is .Prim(.I32) || fits_context(lo, args[i], want))
         if got != want && !fits {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects `$usage`, got '${got.display()}' for operand ${i + 1}"))
             return dst

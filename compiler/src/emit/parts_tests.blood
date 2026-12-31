@@ -1,0 +1,436 @@
+namespace mallow.emit
+
+// Parts for GPU and CPU kernels: blocks passed to an `inline proc`, array and
+// vector parameters, and index arithmetic on a `comptime for` variable.
+
+priv fn part_errors(source: str) -> Vec<mallow.diag.Diag> {
+    let c = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    if !c.diags.is_empty() { return c.diags.clone() }
+    mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.clone()
+}
+
+// The certified PTX of `source`, which NVIDIA's assembler accepts if it is on PATH.
+priv fn part_ptx(name: str, source: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, mallow.verify.MwCert } fails { std.sys.IoError, std.sys.Nonzero } {
+    let errors = part_errors(source)
+    for d in errors { std.sys.Stdio.eprintln("$name: ${d.message}") }
+    assert errors.is_empty()
+    let text = match emit_ptx_checked(mallow.ir.compile_to_ir(source, .Some(.Ptx)).ir) {
+        .Ok(text) => text
+        .Err(e) => { dbg(e); assert false; "" }
+    }
+    let tmp = std.r#test.TempDir.with_prefix("mw_parts_ptx_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    std.sys.write_text("${tmp.path()}/part.ptx", text)?
+    let run = dispatch_run(tmp.path(), "sh", ["-ec", """
+        if command -v ptxas >/dev/null; then
+            ptxas -m64 --gpu-name sm_86 part.ptx -o part.cubin
+            echo "ptxas OK"
+        else echo "Lean OK, ptxas not installed"; fi
+        """])?
+    std.sys.Stdio.eprintln("$name: ${run.trim()}")
+    text
+}
+
+priv fn part_rejects(name: str, source: str, code: str, text: str) needs { std.sys.Stdio } {
+    let errors = part_errors(source)
+    let found = errors.any({ d => d.code == code && d.message.contains(text) })
+    if !found {
+        std.sys.Stdio.eprintln("$name: expected $code '$text'")
+        for d in errors { std.sys.Stdio.eprintln("  ${d.code}: ${d.message}") }
+    }
+    assert found
+}
+
+priv fn combinators() -> str {
+    """
+    inline proc each_tile(cols: u32, body: block(tile: u32)) {
+      lease t: u32 = 0;
+      while t < cols {
+        body(t);
+        t += 1;
+      }
+    }
+    inline proc each_step(const n: u32, body: block(const i: u32)) {
+      comptime for i in 0..n {
+        body(i);
+      }
+    }
+    inline proc grid(cols: u32, body: block(x: u32, y: u32)) {
+      each_tile(cols) |t| {
+        each_step(3) |s| {
+          body(t, s);
+        }
+      }
+    }
+    inline proc twice(body: block()) {
+      body();
+      body();
+    }
+    """
+}
+
+// Every name here is also one of a combinator above: `t`, `tile`, `i`, `x`.
+priv fn grid_source(target: str) -> str {
+    """
+    target $target;
+    ${combinators()}
+    export proc calc(n: u32) -> u32 {
+      lease sum: u32 = 0;
+      lease t: u32 = 100;
+      each_tile(n) |tile| {
+        sum += tile;
+        t += 1;
+      }
+      comptime for k in 1..3 {
+        each_step(4) |i| {
+          sum += (i << 1) * k;
+        }
+      }
+      grid(4) |x, y| {
+        lease t: u32 = x * y;
+        each_tile(x) |x| {
+          sum += x;
+        }
+        sum += t;
+      }
+      twice() {
+        sum = sum * 2 + 1;
+        loop {
+          if sum > 3 { break; }
+          sum += 1;
+        }
+      }
+      return sum + t;
+    }
+    """
+}
+
+priv fn grid_oracle() -> str {
+    """
+    typedef unsigned u32;
+    u32 calc(u32);
+    static u32 want(u32 n) {
+        u32 sum = 0, t = 100;
+        for (u32 i = 0; i < n; i++) { sum += i; t++; }
+        for (u32 k = 1; k < 3; k++) for (u32 i = 0; i < 4; i++) sum += i * 2 * k;
+        for (u32 x = 0; x < 4; x++) for (u32 y = 0; y < 3; y++) {
+            for (u32 j = 0; j < x; j++) sum += j;
+            sum += x * y;
+        }
+        for (u32 j = 0; j < 2; j++) { sum = sum * 2 + 1; while (sum <= 3) sum++; }
+        return sum + t;
+    }
+    int check(void) {
+        for (u32 n = 0; n < 40; n++) if (calc(n) != want(n)) return 1 + (int)n;
+        return 0;
+    }
+    """
+}
+
+@timeout(ms: 180000)
+test "blocks passed to inline procs certify and run on x86-64 and arm64" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_parts_cpu_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = mallow.ir.compile_to_ir(grid_source("x86_64"), .None)
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let bytes = emit_x86_elf64(xm)?
+        let cert = serialize_lean_cert(c.ir, xm, .Inproc)?
+        assert mallow.verify.check_object_wire_inproc(mallow.verify.public_policy_wire(c.ir), cert.cert_wire, bytes) is .Ok
+        std.sys.Fs.write("$dir/calc.o", bytes)?
+        std.sys.write_text("$dir/main.c", "${grid_oracle()}\nint main(void) { return check(); }\n")?
+        let _ = dispatch_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "main.c", "calc.o", "-o", "live"])?
+        let _ = dispatch_run(dir, "./live", [])?
+        let _ = arm_run_both(dir, grid_source("arm64"), grid_oracle())?
+    }
+}
+
+priv fn block_kernel() -> str {
+    """
+    target ptx;
+    ${combinators()}
+    gpu proc blocks(w: buffer<f32>, out: mut buffer<f32>) workgroup(64) {
+      shared part: [f32; 64];
+      lease id: u32 = local_id.x;
+      part[id] = 1.0;
+      barrier();
+      lease acc: f32 = 0.0;
+      lease t: u32 = 7;
+      each_tile(16) |tile| {
+        lease a: u32 = tile + id;
+        if u64(a) < w.len {
+          acc += w[a];
+        }
+        each_step(4) |i| {
+          acc += part[(i << 3) + (tile & 7)] * f32(i);
+        }
+      }
+      twice() {
+        acc = acc + f32(t);
+      }
+      lease o: u32 = global_id.x;
+      if o < out.len {
+        out[o] = acc;
+      }
+    }
+    """
+}
+
+// The portable targets take `for` loops and shared `u32` arrays.
+priv fn portable_kernel() -> str {
+    """
+    target ptx;
+    inline proc each_item(const n: u32, body: block(i: u64)) {
+      for i in 0..n {
+        body(i);
+      }
+    }
+    inline proc each_step(const n: u32, body: block(const i: u32)) {
+      comptime for i in 0..n {
+        body(i);
+      }
+    }
+    inline proc pick(mut acc: u32, tab: [u32; 256], const row: u32) {
+      acc += tab[row << 3];
+    }
+    gpu proc portable(out: mut buffer<u32>) workgroup(256) {
+      shared sh: [u32; 256];
+      lease tid: u32 = local_id.x;
+      sh[tid] = global_id.x;
+      barrier();
+      if tid == 0 {
+        lease total: u32 = 0;
+        each_item(32) |i| {
+          total += sh[i];
+        }
+        each_step(4) |i| {
+          pick(total, sh, i);
+        }
+        lease group: u32 = group_id.x;
+        if group < out.len {
+          out[group] = total;
+        }
+      }
+    }
+    """
+}
+
+@timeout(ms: 120000)
+test "blocks passed to inline procs certify on every GPU target" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let text = part_ptx("blocks", block_kernel())?
+        // `each_step` unrolls, and each constant block parameter is an operand.
+        assert text.contains("ld.shared.f32") && !text.contains("shl.")
+        let _ = spv_checked(portable_kernel())
+        let _ = wgsl_checked(portable_kernel())
+        assert emit_metal_artifact(shader_ir(portable_kernel())) is .Ok(_)
+    }
+}
+
+test "blocks format canonically and a second pass changes nothing" {
+    let messy = """
+        target x86_64;
+        inline   proc each( n:u32,mut tab:[u32;4],body:block( i:u32,const  k:u32 ) ) { body( n,3 ); }
+        inline proc two(body:block()){ body(); }
+        export proc f(a: u32) -> u32 {
+          slot q: [u32; 4];
+          lease s: u32 = 0;
+          each(a,q)|i,k|{ s += i*k; two(){ s+=1; } }
+          return s;
+        }
+        """
+    let .Ok(once) = mallow.syntax.format_source(messy) else { assert false; return }
+    assert once.contains("inline proc each(n: u32, mut tab: [u32; 4], body: block(i: u32, const k: u32)) {\n")
+    assert once.contains("inline proc two(body: block()) {\n")
+    assert once.contains("  each(a, q) |i, k| {\n    s += i * k;\n    two() {\n      s += 1;\n    }\n  }\n")
+    assert mallow.syntax.format_source(once) == .Ok(once.clone())
+    let a = mallow.ir.compile_to_ir(messy, .None)
+    let b = mallow.ir.compile_to_ir(once, .None)
+    assert a.diags.is_empty() && b.diags.is_empty()
+}
+
+// `body` runs in a procedure after the combinators and the extra declarations.
+priv fn cpu_part(decls: str, body: str) -> str {
+    "target x86_64;\n${combinators()}\n$decls\nexport proc f(a: u32) -> u32 {\nlease s: u32 = 0;\n$body\nreturn s;\n}\n"
+}
+
+test "blocks that do not fit their inline proc are rejected" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str, str, str, str)> = [
+            ("return", "", "each_tile(3) |i| { if i == 1 { return 4; } }", "E0102", "`return` cannot leave a block"),
+            ("break", "", "loop { each_tile(3) |i| { break; } }", "E0102", "`break` cannot leave a block"),
+            ("continue", "", "each_tile(3) |i| { continue; }", "E0102", "`continue` cannot leave a block"),
+            ("missing", "", "each_tile(3);", "E0203", "needs a block for 'body'"),
+            ("value", "", "s = each_tile(3);", "E0203", "needs a block for 'body'"),
+            ("names", "", "each_tile(3) |i, j| { s += i; }", "E0203", "receives 1 value(s), but names 2"),
+            ("no names", "", "each_tile(3) { s += 1; }", "E0203", "receives 1 value(s), but names 0"),
+            ("twice", "", "grid(3) |x, x| { s += x; }", "E0102", "duplicate block parameter 'x'"),
+            ("no block", "inline proc g(n: u32) { lease q: u32 = n; }", "g(3) { s += 1; }", "E0203", "does not take a block"),
+            ("called proc", "proc g(n: u32) { lease q: u32 = n; }", "g(3) { s += 1; }", "E0203", "cannot take a block"),
+            ("proc", "proc g(n: u32, body: block()) { }", "", "E0102", "only allowed in an `inline proc`"),
+            ("order", "inline proc g(body: block(), n: u32) { body(); }", "", "E0102", "must be the last one"),
+            ("result", "inline proc g(body: block()) -> u32 { body(); return 1; }", "", "E0102", "cannot return a value"),
+            ("mut", "inline proc g(body: block(mut i: u32)) { }", "", "E0102", "cannot be `mut`"),
+            ("handle", "inline proc g(body: block(p: slice<u32>)) { }", "", "E0302", "cannot have type 'slice<u32>'"),
+            ("count", "inline proc g(body: block(i: u32)) { body(); }", "g() |i| { s += i; }", "E0203", "expects 1 argument(s), got 0"),
+            ("use", "inline proc g(body: block()) { lease q: u32 = body(); }", "g() { s += 1; }", "E0203", "a block has no value"),
+            ("const", "inline proc g(n: u32, body: block(const i: u32)) { body(n); }", "g(a) |i| { s += i; }", "E0201", "of the block is not a compile-time constant"),
+            ("cycle", "inline proc g(body: block()) { g() { body(); } }", "g() { s += 1; }", "E0356", "recursive"),
+        ]
+        for c in cases { part_rejects(c.0, cpu_part(c.1, c.2), c.3, c.4) }
+    }
+}
+
+priv fn vector_call(argument: str) -> str {
+    """
+    target ptx;
+    inline proc f(x: f32x4) -> f32 {
+      return x.x + x.w;
+    }
+    gpu proc kern(w: buffer<u32>, out: mut buffer<f32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      lease a: u32 = i << 2;
+      if i < 1000000 && u64(a) + 4 <= w.len && i < out.len {
+        lease v: u32x4 = ld_v4_u32(w, a);
+        out[i] = f($argument);
+      }
+    }
+    """
+}
+
+priv fn vector_part(decls: str, body: str) -> str {
+    """
+    target ptx;
+    $decls
+    gpu proc kern(out: mut buffer<u32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      lease u: u32x4 = u32x4(1, 2, 3, i);
+      lease f: f32x4 = f32x4(1.0, 2.0, 3.0, f32(i));
+      $body
+      if i < out.len {
+        out[i] = u.x + u32(f.x);
+      }
+    }
+    """
+}
+
+@timeout(ms: 120000)
+test "vector arguments keep their lane type and mut vectors name the caller's lease" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        part_rejects("call", vector_call("v"), "E0302", "type mismatch: expected f32x4, got u32x4")
+        part_rejects("cast", vector_call("f32x4(v)"), "E0302", "type mismatch: expected f32x4, got u32x4")
+        let bits = "f32x4(f32_from_bits(v.x), f32_from_bits(v.y), f32_from_bits(v.z), f32_from_bits(v.w))"
+        let _ = part_ptx("bitcast", vector_call(bits))?
+        let _ = part_ptx("f32x4", vector_call("ld_v4_u32(w, a)").replace("lease v: u32x4 = ld_v4_u32(w, a);", "")
+            .replace("w: buffer<u32>", "w: buffer<f32>").replace("ld_v4_u32", "ld_v4_f32"))?
+
+        let writers = """
+            inline proc clear(mut a: u32x4) { a = u32x4(0, 0, 0, 0); }
+            inline proc turn(mut a: f32x4) { a = f32x4(a.y, a.z, a.w, a.x); }
+            """
+        let _ = part_ptx("mut", vector_part(writers, "clear(u); turn(f);"))?
+        let _ = part_ptx("fill", vector_part("", "u = 7; f = 0.5; lease z: u32x4 = 0; u = u32x4(z.x, u.y, i, 1);"))?
+        part_rejects("mut u32x4", vector_part(writers, "clear(f);"), "E0302", "expected a u32x4 lease, but 'f' has type f32x4")
+        part_rejects("mut f32x4", vector_part(writers, "turn(u);"), "E0302", "expected a f32x4 lease, but 'u' has type u32x4")
+        part_rejects("lease", vector_part("", "lease g: f32x4 = u;"), "E0302", "expected f32x4, got u32x4")
+        part_rejects("assign", vector_part("", "u = f;"), "E0302", "expected u32x4, got f32x4")
+        part_rejects("return", vector_part("inline proc g(a: u32x4) -> f32x4 { return a; }", "f = g(u);"), "E0302", "expected f32x4, got u32x4")
+        part_rejects("lane", vector_part("", "f = f32x4(i, 1.0, 1.0, 1.0);"), "E0302", "got 'u32' for operand 1")
+    }
+}
+
+priv fn table_kernel(decls: str, body: str) -> str {
+    """
+    target ptx;
+    inline proc look(tab: [u32; 256], b: u32) -> u32 {
+      return tab[b & 255];
+    }
+    inline proc add(mut acc: i32, tab: [u32; 256], b: u32, x: u32) {
+      acc = dp4a_i32(look(tab, b), x, acc);
+    }
+    inline proc put(mut tab: [u32; 256], i: index<u32>, v: u32) {
+      tab[i] = v;
+    }
+    inline proc fill(mut tab: [u32; 256], i: index<u32>) {
+      put(tab, i, u32(i) * 3);
+    }
+    $decls
+    gpu proc kern(w: buffer<u32>, out: mut buffer<i32>) workgroup(256) {
+      shared t: [u32; 256];
+      lease tid: index<u32> = local_id.x;
+      fill(t, tid);
+      barrier();
+      lease acc: i32 = 0;
+      lease i: u32 = global_id.x;
+      if i < w.len {
+        lease v: u32 = w[i];
+        comptime for k in 0..4 {
+          add(acc, t, v >> (k * 8), v);
+        }
+      }
+      $body
+      if i < out.len {
+        out[i] = acc;
+      }
+    }
+    """
+}
+
+@timeout(ms: 120000)
+test "array parameters name the caller's shared array through nested inline calls" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let text = part_ptx("table", table_kernel("", ""))?
+        assert text.contains(".shared .align 16 .b8 t[1024];") && text.contains("st.shared.u32") && text.contains("ld.shared.u32")
+        let cases: Vec<(str, str, str, str, str)> = [
+            ("write", "inline proc g(tab: [u32; 256]) { tab[0] = 1; }", "g(t);", "E0302", "read-only array parameter 'tab'"),
+            ("forward", "inline proc g(tab: [u32; 256]) { put(tab, 0, 1); }", "g(t);", "E0302", "cannot pass the read-only array 'tab'"),
+            ("length", "inline proc g(tab: [u32; 128]) { lease q: u32 = tab[0]; }", "g(t);", "E0302", "expected an array [u32; 128], but 't' has type [u32; 256]"),
+            ("element", "inline proc g(tab: [f32; 256]) { lease q: f32 = tab[0]; }", "g(t);", "E0302", "expected an array [f32; 256]"),
+            ("buffer", "", "acc = i32(look(w, 0));", "E0302", "but 'w' has type buffer<u32>"),
+            ("bounds", "inline proc g(tab: [u32; 256], i: u32) { lease q: u32 = tab[i]; }", "g(t, i);", "E0341", "within [0, 256)"),
+            ("aliased", "inline proc g(mut a: [u32; 256], b: [u32; 256]) { a[0] = b[0]; }", "g(t, t);", "E0203", "a second time, as 'b'"),
+        ]
+        for c in cases { part_rejects(c.0, table_kernel(c.1, c.2), c.3, c.4) }
+    }
+}
+
+priv fn step_kernel(index: str) -> str {
+    """
+    target ptx;
+    gpu proc kern(out: mut buffer<f32>) workgroup(256) {
+      shared part: [f32; 64];
+      lease tid: u32 = local_id.x;
+      if (tid & 3) == 0 {
+        part[tid >> 2] = 1.0;
+      }
+      barrier();
+      if tid < 8 {
+        lease y: f32 = 0.0;
+        comptime for i in 0..8 {
+          y = y + part[$index];
+        }
+        lease o: u32 = global_id.x;
+        if o < out.len {
+          out[o] = y;
+        }
+      }
+    }
+    """
+}
+
+@timeout(ms: 120000)
+test "comptime for folds index arithmetic on its variable" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let unrolled = part_ptx("shift", step_kernel("(i << 3) + tid"))?
+        assert !unrolled.contains("shl.")
+        for index in ["i * 8 + tid", "((i + 1) * 8 - 8) + tid", "(i << 3 | 0) + tid"] {
+            assert part_ptx(index, step_kernel(index))? == unrolled
+        }
+        part_rejects("bound", step_kernel("(i << 4) + tid"), "E0341", "within [0, 64)")
+    }
+}

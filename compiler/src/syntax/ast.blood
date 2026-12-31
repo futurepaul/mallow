@@ -439,6 +439,9 @@ pub enum StmtKind {
     /// Hygienic scope emitted by Phase 2 `inline proc` expansion.
     /// `Return` inside this scope assigns `ret_var` (if `.Some`) and jumps to scope exit.
     InlineScope { ret_var: Option<str>, body: Vec<StmtId> }
+    /// `each_tile(cols) |tile| { ... }`: a call that ends in a block. The callee
+    /// expands the block wherever it calls its `block(...)` parameter.
+    BlockCall { call: ExprId, params: Vec<str>, body: Vec<StmtId> }
 }
 
 pub struct Stmt {
@@ -537,12 +540,40 @@ pub fn ParamMode.split(text: str) -> Option<(ParamMode, str)> {
     if mode is .Mut && (ty.starts_with("ptr<") || ty.starts_with("mut ptr<")) { return .Some((mode, ty)) }
     let .Some(pt) = PrimType.parse(ty) else { return .None }
     let word = pt is .Bool | .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64
-    let register = word || pt is .F16 | .F32 | .F64 | .V128 | .V256 | .V512
+    let register = word || pt is .F16 | .F32 | .F64 | .F32x4 | .U32x4 | .V128 | .V256 | .V512
     if if mode is .Mut { register } else { word } { .Some((mode, ty)) } else { .None }
+}
+
+/// One name that a block binds. `ty` is the name of a primitive type.
+pub struct BlockParam {
+    pub mode: ParamMode
+    pub name: str
+    pub ty: str
+}
+
+/// Decode `block(tile: u32, const i: u32)`, the type of the last parameter of an
+/// `inline proc` that takes a block.
+///
+/// Like a qualified parameter it is a `TypeKind.Named` holding its canonical
+/// text. The parentheses keep it apart from every type a source can name.
+pub fn block_type(text: str) -> Option<Vec<BlockParam>> {
+    if !text.starts_with("block(") || !text.ends_with(")") { return .None }
+    let params: Vec<BlockParam> = []
+    let list: view str = text[6..(text.len() - 1)]
+    if list.is_empty() { return .Some(params) }
+    for item in list.to_owned().split(", ") {
+        let parts = item.split(": ")
+        if parts.len() != 2 { return .None }
+        let (mode, name): (ParamMode, str) = if parts[0].starts_with("const ") { (.Const, parts[0].replace("const ", "")) } else { (.Value, parts[0].clone()) }
+        params.push(BlockParam { mode, name, ty: parts[1].clone() })
+    }
+    .Some(params)
 }
 
 /// Procedure parameter.
 pub struct Param {
+    /// `mut tab: [u32; 256]`: the body of an `inline proc` may write the array.
+    pub is_mut: bool = false
     /// `move x: own<T>`: the callee takes ownership.
     pub is_move: bool = false
     /// `secret key: slice<u8>`: Lean proves that timing does not depend on it.

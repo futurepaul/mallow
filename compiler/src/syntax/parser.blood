@@ -325,6 +325,8 @@ priv fn parse_param_type_maybe_reg(mut p: Parser, is_unsafe: bool) -> TypeId {
 // expansion can give them a meaning.
 priv fn qualify_param(mut p: Parser, qualifier: str, name: str, ty: TypeId, is_inline: bool, sp: mallow.diag.Span) -> TypeId {
     let base = type_text(p.module, ty)
+    // An array keeps its type. `Param.is_mut` holds the qualifier.
+    if is_inline && qualifier == "mut" && p.module.types[ty.idx.to_u64()].kind is .Array { .. } { return ty }
     if !is_inline {
         push_diag(mut p, mallow.diag.Diag.with_help(
             "E0102", sp, "`$qualifier` parameter '$name' is only allowed in an `inline proc`",
@@ -336,7 +338,7 @@ priv fn qualify_param(mut p: Parser, qualifier: str, name: str, ty: TypeId, is_i
     if ParamMode.split("$qualifier $base").is_none() {
         push_diag(mut p, mallow.diag.Diag.with_help(
             "E0302", sp, "`$qualifier` parameter '$name' cannot have type '$base'",
-            if qualifier == "mut" { "`mut` parameters are scalar, `ptr<T>`, `v128`, `v256`, `v512` or `mask` leases; a writable handle is spelled in its type, as in `$name: mut slice<u8>`" }
+            if qualifier == "mut" { "`mut` parameters are scalar, `f32x4`, `u32x4`, `ptr<T>`, `v128`, `v256`, `v512` or `mask` leases, or arrays `[T; N]`; a writable handle is spelled in its type, as in `$name: mut slice<u8>`" }
             else { "`const` parameters are integers or `bool`" }
         ))
         return ty
@@ -367,6 +369,42 @@ priv fn eat_modifier(mut p: Parser, word: str, in_type: bool, mut set: bool, all
     }
 }
 
+priv fn at_block_type(p: Parser) -> bool {
+    peek_kind(p) is .Ident && peek_text(p) == "block" && peek_kind_at(p, 1) is .LParen
+}
+
+// `block(tile: u32, const i: u32)`, the type of a trailing block.
+priv fn parse_block_type(mut p: Parser) -> TypeId {
+    let sp = advance(mut p).span
+    let _ = expect(mut p, .LParen, "'('")
+    let items: Vec<str> = []
+    let names: Vec<str> = []
+    while !at_eof(p) && !(peek_kind(p) is .RParen) {
+        let psp = peek_span(p)
+        let is_const = eat(mut p, .KwConst)
+        if eat(mut p, .KwMut) {
+            push_diag(mut p, mallow.diag.Diag.with_help(
+                "E0102", psp, "a block parameter cannot be `mut`", "the block can assign any variable of its caller directly"))
+        }
+        let name = expect_ident_like(mut p, "block parameter name")
+        let _ = expect(mut p, .Colon, "':'")
+        let ty = type_text(p.module, parse_type(mut p))
+        let known = PrimType.parse(ty) is .Some(pt) && !(pt is .Void)
+        if !known || is_const && ParamMode.split("const $ty").is_none() {
+            push_diag(mut p, mallow.diag.Diag.with_help(
+                "E0302", psp, "block parameter '$name' cannot have type '$ty'",
+                "a block receives scalars and vectors, and `const` integers or `bool`; it can use any other variable of its caller directly"
+            ))
+        }
+        if names.contains(name) { push_diag(mut p, mallow.diag.Diag.at("E0102", psp, "duplicate block parameter '$name'")) }
+        items.push(if is_const { "const $name: $ty" } else { "$name: $ty" })
+        names.push(name)
+        if !eat(mut p, .Comma) { break }
+    }
+    let _ = expect(mut p, .RParen, "')'")
+    p.module.add_type(TypeNode { kind: .Named("block(${std.text.join(items, ", ")})"), span: sp })
+}
+
 priv struct ProcSignature {
     params: Vec<Param>
     ret_ty: Option<TypeId>
@@ -381,7 +419,12 @@ priv struct ProcSignature {
 priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is_inline: bool = false, is_entry: bool = false) -> ProcSignature {
     let _ = expect(mut p, .LParen, "'('")
     let params: Vec<Param> = []
+    let block: Option<mallow.diag.Span> = .None
     while !at_eof(p) && !(peek_kind(p) is .RParen) {
+        if block is .Some(at) {
+            push_diag(mut p, mallow.diag.Diag.at("E0102", at, "a `block(...)` parameter must be the last one"))
+            block = .None
+        }
         let is_secret = false
         let is_volatile = false
         eat_modifier(mut p, "secret", false, mut is_secret, is_entry)
@@ -400,9 +443,15 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
         let _ = expect(mut p, .Colon, "':'")
         eat_modifier(mut p, "secret", true, mut is_secret, is_entry)
         eat_modifier(mut p, "volatile", true, mut is_volatile, is_entry)
-        let pty = parse_param_type_maybe_reg(mut p, is_unsafe)
+        let takes_block = at_block_type(p)
+        let pty = if takes_block { parse_block_type(mut p) } else { parse_param_type_maybe_reg(mut p, is_unsafe) }
+        if takes_block { block = .Some(psp) }
+        if takes_block && !is_inline {
+            push_diag(mut p, mallow.diag.Diag.at("E0102", psp, "`block(...)` parameter '$pname' is only allowed in an `inline proc`"))
+        }
         if !qualifier.is_empty() { pty = qualify_param(mut p, qualifier, pname, pty, is_inline, psp) }
-        params.push(Param { name: pname, ty: pty, is_move, is_secret, is_volatile, span: psp })
+        let is_mut = is_inline && qualifier == "mut" && p.module.types[pty.idx.to_u64()].kind is .Array { .. }
+        params.push(Param { name: pname, ty: pty, is_mut, is_move, is_secret, is_volatile, span: psp })
         if !eat(mut p, .Comma) {
             break
         }
@@ -416,6 +465,13 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
         } else { .Some(parse_param_type_maybe_reg(mut p, is_unsafe)) }
     } else {
         .None
+    }
+
+    if block is .Some(at) && ret_ty.is_some() {
+        push_diag(mut p, mallow.diag.Diag.with_help(
+            "E0102", at, "an `inline proc` that takes a block cannot return a value",
+            "assign the result in the block, or through a `mut` parameter"
+        ))
     }
 
     let requires_clauses: Vec<ExprId> = []
@@ -1301,6 +1357,7 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
         if is_assign_stmt(p) {
             return .Some(parse_assign_stmt(mut p))
         }
+        if at_block_call(p) { return .Some(parse_block_call(mut p)) }
         if peek_kind_at(p, 1) is .LParen {
             let expr = parse_expr(mut p)
             let _ = expect(mut p, .Semi, "';'")
@@ -1316,6 +1373,82 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
     p.diags.push(mallow.diag.Diag.at("E0102", sp, "unexpected token '$got' at start of statement"))
     p.pos += 1
     sync_stmt(mut p)
+    .None
+}
+
+// `name(...) {` or `name(...) |a, b| {`. No expression continues with `{`, so
+// `f(x) | y | z` stays an ordinary expression.
+priv fn at_block_call(p: Parser) -> bool {
+    if !(peek_kind_at(p, 1) is .LParen) { return false }
+    let i: u64 = 2
+    let depth: u32 = 1
+    while depth > 0 {
+        let k = peek_kind_at(p, i)
+        if k is .LParen { depth += 1 } else if k is .RParen { depth -= 1 }
+        else if k is .Semi | .LBrace | .RBrace | .Eof { return false }
+        i += 1
+    }
+    if peek_kind_at(p, i) is .Pipe {
+        i += 1
+        while is_name_like(peek_kind_at(p, i)) {
+            i += 1
+            if !(peek_kind_at(p, i) is .Comma) { break }
+            i += 1
+        }
+        if !(peek_kind_at(p, i) is .Pipe) { return false }
+        i += 1
+    }
+    peek_kind_at(p, i) is .LBrace
+}
+
+priv fn parse_block_call(mut p: Parser) -> StmtId {
+    let span = peek_span(p)
+    let call = parse_primary(mut p)
+    let params: Vec<str> = []
+    if eat(mut p, .Pipe) {
+        while !at_eof(p) && !(peek_kind(p) is .Pipe) {
+            let sp = peek_span(p)
+            let name = expect_ident_like(mut p, "block parameter name")
+            if params.contains(name) { push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "duplicate block parameter '$name'")) }
+            params.push(name)
+            if !eat(mut p, .Comma) { break }
+        }
+        let _ = expect(mut p, .Pipe, "'|'")
+    }
+    let body = parse_block(mut p)
+    if block_exit(p.module, body, false) is .Some((word, at)) {
+        push_diag(mut p, mallow.diag.Diag.with_help(
+            "E0102", at, "`$word` cannot leave a block",
+            "the block runs inside the loops of the procedure it is passed to; use `if` to skip the rest of it"
+        ))
+    }
+    p.module.add_stmt(Stmt { kind: .BlockCall { call, params, body }, span })
+}
+
+// The first statement that would jump out of a block. After expansion it would
+// act on a loop or a scope of the procedure that runs the block.
+priv fn block_exit(m: Module, stmts: Vec<StmtId>, in_loop: bool) -> Option<(str, mallow.diag.Span)> {
+    for sid in stmts {
+        let st = m.stmts[sid.idx.to_u64()]
+        let found: Option<(str, mallow.diag.Span)> = match st.kind {
+            .Return { .. } => .Some(("return", st.span))
+            .Break => if in_loop { .None } else { .Some(("break", st.span)) }
+            .Continue => if in_loop { .None } else { .Some(("continue", st.span)) }
+            .If { then_body, else_body, .. } | .ComptimeIf { then_body, else_body, .. } =>
+                if block_exit(m, then_body, in_loop) is .Some(e) { .Some(e) } else { block_exit(m, else_body, in_loop) }
+            .Loop { body } | .While { body, .. } | .For { body, .. } => block_exit(m, body, true)
+            .ComptimeFor { body, .. } | .Unsafe { body } => block_exit(m, body, in_loop)
+            .MatchEnum { arms, .. } => for a in arms {
+                if block_exit(m, a.body, in_loop) is .Some(e) { break .Some(e) }
+            } else { .None }
+            .MatchTarget { arms } => for a in arms {
+                if block_exit(m, a.body, in_loop) is .Some(e) { break .Some(e) }
+            } else { .None }
+            // A nested block has been checked on its own.
+            _ => .None
+        }
+        if found.is_some() { return found }
+    }
     .None
 }
 

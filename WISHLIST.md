@@ -2,7 +2,21 @@
 
 Ideas we want to prove or build once we know how to make them 100% honest, sound, and simple. Anything that only *looks* safe stays out of the compiler until we can do it for real.
 
+## Sandboxing & Untrusted Guest Execution
+
+- **Verified fuel / deterministic preemption on back-edges (CPU DoS containment).**
+  A `bounded(fuel)` / preemption mode where Lean verifies every backward jump decrements a fuel register and exits cleanly at `0` — letting a host run untrusted Wasm/JS guest code with guaranteed deterministic preemption and zero OS signals.
+- **Hermetic guest policy (`no-globals`, `no-externs`, `no-io`).**
+  A strict policy mode certifying a compiled guest `.o` has zero static state, zero external calls, and zero syscalls — pure computation over its explicit slice arguments.
+- **Spectre-v1 mask/fence hardening mode (low priority, high demo value).**
+  A guest SFI policy where Lean requires every untrusted-offset load to be either power-of-two bit-masked (`idx & mask`, which speculative execution cannot bypass) or guarded by `lfence`.
+- **Standalone object-certificate caching (`--emit-cert` + `verify --cert`).**
+  Emit a detached certificate beside `.o` during `mallow build` and re-verify cached objects on disk against a source policy without rebuilding (enabling zero-trust cached Wasm AOT compilation).
+
 ## Formal Verification & Equivalence
+
+- **Sparse block-header-only MWC1 certificates (linear compile time on big procs).**
+  Store `AbsState` invariants only at entry and CFG join points (pruning dead `ValId`s) and let Lean step straight-line blocks forward in $O(1)$ per instruction, eliminating the quadratic >128 MiB MWC1 blowup on 800-op procs.
 
 - **Real strangler-fig equivalence for looped / SIMD / buffer rewrites.**
   When rewriting a Blood function into Mallow or rewriting an FFmpeg/NASM assembly kernel into Mallow, we want a dead-simple workflow to prove (or exhaustively check over structured domains) that the fast SIMD version matches the reference—without relying on naïve random byte slices that miss domain invariants (the reason legacy `mallow freeze` was deleted).
@@ -20,6 +34,10 @@ Ideas we want to prove or build once we know how to make them 100% honest, sound
 
 ## GPU, VRAM & Cross-Target Compute
 
+- **Lean-certified Tensor Cores (`mma.sync`) + 16-byte shared fragment loads (`ldmatrix` / `ld.shared.v4.u32`).**
+  Unlock 206 T MAC/s INT8 prefill on RTX 5070 Ti with Lean-proved warp-uniform control flow (`mma_m16n8k32_s8`, `mma_m16n8k16_s8`) and zero launch preconditions for 16-byte aligned shared arrays. *(Queued for Wave 3!)*
+- **Async pipelined shared memory (`cp.async` + `commit_group`/`wait_group` via `Protocol.lean`).**
+  Double-buffered VRAM→SRAM pipelines proved race-free by `Protocol.lean`.
 - **SPIR-V / Vulkan compute target.**
   Non-NVIDIA GPU compute target that can render directly into Vulkan swapchains (needed for portable browser style/layout/paint in VRAM and portable compute shaders).
 - **Indirect GPU dispatch & multi-dispatch command graphs.**
@@ -35,6 +53,8 @@ Ideas we want to prove or build once we know how to make them 100% honest, sound
   Write portable modules with target-specific SIMD fast paths in one file instead of splitting per-tier files by hand.
 - **Wasm32 SIMD (`v128`).**
   Lean-certified 128-bit WebAssembly SIMD for browser-in-the-browser rasterization, tokenization, and style matching.
+- **Large-proc & AOT ergonomics (`v128` spilling, labelled `break`, dense `match` jump tables, bounded recursion).**
+  Support >16 live `v128` registers via spilling, multi-level loop exits without boolean flags, jump-table lowering for dense `u32` `match`, and `depth × frame` bounded recursion certificates (from `mallow-browser`'s Wasm AOT tier).
 - **`--emit asm` as an explicit uncertified listing.**
   Once `mallow pack` ships Lean-checked `.o`/`.a` archives everywhere, remove `--emit gas` from production builds and keep `--emit asm` purely for human/agent inspection (clearly labelled uncertified).
 - **Source-mapped Lean rejection diagnostics.**

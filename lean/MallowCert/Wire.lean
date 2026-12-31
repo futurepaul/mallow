@@ -67,20 +67,24 @@ private def zmmSample : ByteArray := ByteArray.mk #[
 
 /- MWC1. All integers are little endian. Counts, lengths, IDs and sizes
    are u32 unless marked otherwise. Variable lists use u32 element counts.
-   One count covers instructions and all three per-PC certificate arrays.
+   One count covers instructions and the per-PC certificate records. Each
+   record starts with a tag: bit 0 marks an explicit invariant, bits 1 and 2
+   the fall-through and branch renamings. Without bit 0 the invariant is the
+   postcondition of the previous PC, which the decoder recomputes. Entry,
+   branch targets and PCs after a jump therefore need explicit states.
    Like the text format, facts are prepended in encounter order, and caller
    slots and u32 intervals are shared implicit tails of every invariant. -/
 def certWireMagic : UInt32 := 0x3143574d
 def policyWireMagic : UInt32 := 0x3150574d
-def certWireVersion : UInt16 := 1
+def certWireVersion : UInt16 := 2
 
 def certSchemaFingerprint : UInt64 :=
   let schema := String.intercalate "\n" [
-    "MWC1/v1/mach:u64/schema:u64/symbols:[utf8]/stack/imports:[sym,bool]/public:[global]/procs:[proc]",
+    "MWC1/v2/mach:u64/schema:u64/symbols:[utf8]/stack/imports:[sym,bool]/public:[global]/procs:[proc]",
     "MWP1/export:name,io:bool,caps*6,args:[slot,bool],transfers:bool,retained:[rid]",
     "MWP1/static:global,name,initializer:writable?empty:size-bytes",
     "global:rid,size,writable:bool,align,fields:[lo,stop],linkVisible:bool",
-    "proc:sym,io:bool,export:bool,transfers:bool,retained:[rid],local,total,rank,maxRid,globals:[global],args:[slot,bool],arrays:[i64,len,elem],n,insn*n,(inv,[fallPair],[branchPair])*n,result:u8{none,atMost:u64,below:reg}",
+    "proc:sym,io:bool,export:bool,transfers:bool,retained:[rid],local,total,rank,maxRid,globals:[global],args:[slot,bool],arrays:[i64,len,elem],n,insn*n,(tag:u8{1:inv,2:[fallPair],4:[branchPair]})*n,result:u8{none,atMost:u64,below:reg}",
     "inv:sp:i64,next,rdx:?Width,flags,vals*16,caps*16,iv:[id,u64,u64],tn:[id,u64,u64],diff:[id,id,u64],sum:[id,id,id],scale:[id,id,u64,u64],sext32:[id],prefix:[?MaskReg,id,id,u32],initBytes:u32,live:[rid],pending:[rid],slots:[slot]",
     "slot:off:i64,id,cap/flags:u8{none,cmpVals:Width,id,id;cmpImm:Width,id,u64;testSelf:Width,id}",
     "cap:u8{scalar,raw,ptr:rid,min,bool,[lo,stop];slice:rid,len,elem,bool;opt:rid,min,bool,[lo,stop]}"]
@@ -101,24 +105,39 @@ structure WireMachProc where
   rank : Nat
   result : RetBound
 
+/-- The safety projection of a body, with the summaries of its private callees. -/
+def bundleOf (names : Array String) (procs : List WireMachProc) (b : WireMachProc) : ProcBundle :=
+  let prog := b.insns.map fun ins =>
+    if let .callSafe id .. := ins then ins.toInsn (names.getD id.toNat "") else ins.toInsn
+  let lookup := fun name => match procs.find? (·.name == name) with
+    | some c => if c.exported then RetBound.none else c.result
+    | none => .none
+  ⟨b.name, b.io, b.exported, b.transfers, b.retained, annotateCalls lookup prog, b.cert,
+    b.localStackBound, b.totalStackBound, b.rank, b.result⟩
+
+def programOf (names : Array String) (imports : List (String × Bool)) (publicGlobals : List GlobalSpec)
+    (procs : List WireMachProc) (stackBound : Nat) : ProgramModule :=
+  ⟨imports, publicGlobals, procs.map (bundleOf names procs), stackBound⟩
+
+/-- `program` stores the projection, so checkers that look up one procedure at
+    a time do not project the whole module again. Its type fixes its value. -/
 structure WireMachModule where
   names : Array String
   imports : List (String × Bool)
   publicGlobals : List GlobalSpec
   procs : List WireMachProc
   stackBound : Nat
+  program : { p : ProgramModule // p = programOf names imports publicGlobals procs stackBound } :=
+    ⟨programOf names imports publicGlobals procs stackBound, rfl⟩
 
 def WireMachProc.toBundle (m : WireMachModule) (b : WireMachProc) : ProcBundle :=
-  let prog := b.insns.map fun ins =>
-    if let .callSafe id .. := ins then ins.toInsn (m.names.getD id.toNat "") else ins.toInsn
-  let lookup := fun name => match m.procs.find? (·.name == name) with
-    | some c => if c.exported then RetBound.none else c.result
-    | none => .none
-  ⟨b.name, b.io, b.exported, b.transfers, b.retained, annotateCalls lookup prog, b.cert,
-    b.localStackBound, b.totalStackBound, b.rank, b.result⟩
+  bundleOf m.names m.procs b
 
-def WireMachModule.toProgramModule (m : WireMachModule) : ProgramModule :=
-  ⟨m.imports, m.publicGlobals, m.procs.map (WireMachProc.toBundle m), m.stackBound⟩
+def WireMachModule.toProgramModule (m : WireMachModule) : ProgramModule := m.program.val
+
+theorem WireMachModule.toProgramModule_eq (m : WireMachModule) : m.toProgramModule =
+    ⟨m.imports, m.publicGlobals, m.procs.map (WireMachProc.toBundle m), m.stackBound⟩ :=
+  m.program.property
 
 namespace CertWire
 open WireReader
@@ -259,7 +278,18 @@ def readPolicy : WireDecode PublicPolicy := do
   guard ((← get).remaining == 0)
   return { exports, imports, publicGlobals := statics.map Prod.fst, objects := statics.map Prod.snd }
 
-private def bundle (names : Array String) : WireDecode WireMachProc := do
+/-- A body whose certificate still lacks the invariants to be derived. The
+    postcondition of a call depends on the summaries of later procedures. -/
+private structure SparseProc where
+  proc : WireMachProc
+  invs : Array (Option AbsState)
+
+private def SparseProc.expand (names : Array String) (procs : List WireMachProc) (s : SparseProc) :
+    Option WireMachProc := do
+  let invs ← expandInvs s.proc.cert.globals (bundleOf names procs s.proc).prog s.invs
+  return { s.proc with cert := { s.proc.cert with invs } }
+
+private def bundle (names : Array String) : WireDecode SparseProc := do
   let name ← resolve names (← nat)
   let io ← bit
   let exported ← bit
@@ -273,8 +303,8 @@ private def bundle (names : Array String) : WireDecode WireMachProc := do
   let globals ← facts 18 global
   let callerArgs ← args
   let arrays ← facts 16 (do return StackArray.mk (← signed) (← nat) (← nat))
-  -- Minimum 2 opcode bytes + 14 header + 80 registers + 10 counts per PC.
-  let n ← count machMaxInsns 136
+  -- Minimum 2 opcode bytes and a tag per PC.
+  let n ← count machMaxInsns 3
   guard (n > 0)
   let insns ← fixed n (instruction names)
   let inputs := callerArgs.map CallerArg.slot
@@ -282,10 +312,14 @@ private def bundle (names : Array String) : WireDecode WireMachProc := do
   let mut fallRens := Array.emptyWithCapacity n
   let mut branchRens := Array.emptyWithCapacity n
   for _ in [:n] do
-    invs := invs.push (← invariant inputs)
-    fallRens := fallRens.push (← facts 8 pair).reverse
-    branchRens := branchRens.push (← facts 8 pair).reverse
-  let cert := { maxRid, globals, invs, fallRens, branchRens, callerArgs, arrays : Certificate }
+    let tag ← byte
+    guard (tag < 8)
+    let ren (bit : UInt8) : WireDecode (List (ValId × ValId)) :=
+      if tag &&& bit == 0 then pure [] else return (← facts 8 pair).reverse
+    invs := invs.push (← if tag &&& 1 == 0 then pure none else some <$> invariant inputs)
+    fallRens := fallRens.push (← ren 2)
+    branchRens := branchRens.push (← ren 4)
+  let cert := { maxRid, globals, invs := #[], fallRens, branchRens, callerArgs, arrays : Certificate }
   let result ← match ← byte with
     | 0 => pure RetBound.none
     | 1 => pure (RetBound.atMost (← word))
@@ -293,7 +327,7 @@ private def bundle (names : Array String) : WireDecode WireMachProc := do
       let some r := Reg.ofNat? (← byte).toNat | failure
       pure (.below r)
     | _ => failure
-  return { name, io, exported, transfers, retained, insns, cert, localStackBound, totalStackBound, rank, result }
+  return ⟨{ name, io, exported, transfers, retained, insns, cert, localStackBound, totalStackBound, rank, result }, invs⟩
 
 def read : WireDecode WireMachModule := do
   guard ((← u32) == certWireMagic)
@@ -305,9 +339,10 @@ def read : WireDecode WireMachModule := do
   let imports ← facts 5 (do return (← resolve names (← nat), ← bit))
   let publicGlobals ← facts 18 global
   guard (publicGlobals.map GlobalSpec.rid).Nodup
-  let procs ← fixed (← count 4096 175) (bundle names)
+  let sparse := (← fixed (← count 4096 185) (bundle names)).toList
   guard ((← get).remaining == 0)
-  return { names, imports, publicGlobals, procs := procs.toList, stackBound }
+  let some procs := sparse.mapM (SparseProc.expand names (sparse.map SparseProc.proc)) | failure
+  return { names, imports, publicGlobals, procs, stackBound }
 
 end CertWire
 
@@ -332,35 +367,65 @@ def certifyWireWithPolicy (policy cert : ByteArray) : UInt32 :=
   | some p, some m => if checkModuleWithPolicy p m then 0 else 1
   | _, _ => 2
 
-private def certSample : ByteArray := Id.run do
-  let mut b := ByteArray.mk #[77,87,67,49,1,0]
+-- One symbol "f", no imports/public globals, one exported procedure.
+private def certBody (n : UInt8) (insns records : List UInt8) : ByteArray := Id.run do
+  let mut b := ByteArray.mk #[77,87,67,49,2,0]
   for fp in [machSchemaFingerprint, certSchemaFingerprint] do
     for i in [:8] do b := b.push (fp >>> (8 * i).toUInt64).toUInt8
-  -- One symbol "f", no imports/public globals, one exported procedure.
   b := b ++ ByteArray.mk #[1,0,0,0, 1,0,0,0, 102, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0,
                           0,0,0,0, 0,1,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-                          16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 3,0,
-                          0,0,0,0,0,0,0,0, 16,0,0,0, 0,0]
-  for i in [:16] do b := b ++ ByteArray.mk #[i.toUInt8,0,0,0]
-  return b ++ ByteArray.mk (Array.replicate 69 0)
+                          16,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, n,0,0,0]
+  return b ++ ByteArray.mk (insns ++ records ++ [0]).toArray
+
+/-- All registers hold scalars and nothing else is known. -/
+private def plainState (rax next : UInt8) : List UInt8 :=
+  [0,0,0,0,0,0,0,0, next,0,0,0, 0,0, rax,0,0,0] ++
+    (List.range 15).flatMap (fun i => [i.toUInt8 + 1,0,0,0]) ++ List.replicate 60 0
+
+private def certSample : ByteArray := certBody 1 [3,0] (1 :: plainState 0 16)
 
 #guard certifyWire certSample == 0
-#guard certifyWire (certSample.set! 92 8) == 1
+#guard certifyWire (certSample.set! 93 8) == 1
 #guard certifyWire (certSample.set! 0 0) == 2
-#guard certifyWire (certSample.set! 4 2) == 2
+#guard certifyWire (certSample.set! 4 1) == 2
 #guard certifyWire (certSample.set! 6 (certSample[6]! ^^^ 1)) == 2
 #guard certifyWire (certSample.set! 14 (certSample[14]! ^^^ 1)) == 2
 #guard certifyWire (certSample.set! 25 255) == 2
 #guard certifyWire (certSample.set! 30 255) == 2
 #guard certifyWire (certSample.set! 47 1) == 2
 #guard certifyWire (certSample.set! 51 2) == 2
-#guard certifyWire (certSample.set! 105 255) == 2
+#guard certifyWire (certSample.set! 106 255) == 2
 #guard certifyWire (certSample.extract 0 (certSample.size - 1)) == 2
 #guard certifyWire (certSample.push 0) == 2
 
 -- Replace ret with a syntactically valid call carrying an out-of-range ID.
 #guard certifyWire (certSample.extract 0 90 ++ ByteArray.mk #[128,0, 1,0,0,0, 0, 0,0,0,0, 0] ++
   certSample.extract 92 certSample.size) == 2
+
+-- Derived invariants. inc rax is 51,0,1,3,0, jmp is 100,0,target and a record is
+-- its tag, an optional state and optional renamings.
+private def inc : List UInt8 := [51,0,1,3,0]
+private def jmp (pc : UInt8) : List UInt8 := [100,0,pc,0,0,0]
+private def entry : List UInt8 := plainState 0 16
+private def ren (tgt src : UInt8) : List UInt8 := [1,0,0,0, tgt,0,0,0, src,0,0,0]
+
+#guard certifyWire (certBody 3 (inc ++ inc ++ [3,0]) (1 :: entry ++ [0, 0])) == 0
+-- The entry state, a branch target and code after a return cannot be derived.
+#guard certifyWire (certBody 1 [3,0] [0]) == 2
+#guard certifyWire (certBody 2 (jmp 1 ++ [3,0]) (1 :: entry ++ [0])) == 2
+#guard certifyWire (certBody 2 (jmp 1 ++ [3,0]) (1 :: entry ++ 1 :: entry)) == 0
+#guard certifyWire (certBody 2 [3,0,3,0] (1 :: entry ++ [0])) == 2
+#guard certifyWire (certBody 2 (inc ++ [3,0]) (1 :: entry ++ [8])) == 2
+-- A stale explicit state is still checked, as is a branch out of the body.
+#guard certifyWire (certBody 2 (inc ++ [3,0]) (1 :: entry ++ 1 :: entry)) == 1
+#guard certifyWire (certBody 2 (inc ++ jmp 2) (1 :: entry ++ [0])) == 1
+-- A loop needs a header state that both incoming edges imply.
+#guard certifyWire (certBody 2 (inc ++ jmp 0) (1 :: entry ++ [0])) == 1
+#guard certifyWire (certBody 3 (inc ++ inc ++ jmp 1) (1 :: entry ++ [0, 0])) == 1
+#guard certifyWire (certBody 3 ([1,0] ++ inc ++ jmp 1)
+  (3 :: entry ++ ren 16 0 ++ 1 :: plainState 16 17 ++ 4 :: ren 16 17)) == 0
+#guard certifyWire (certBody 3 ([1,0] ++ inc ++ jmp 1)
+  (3 :: entry ++ ren 16 0 ++ 1 :: plainState 16 17 ++ [0])) == 1
 
 private def policySample : ByteArray :=
   ByteArray.mk #[77,87,80,49] ++ certSample.extract 14 22 ++
@@ -374,8 +439,8 @@ private def policySample : ByteArray :=
 -- Valid MWC1 in isolation, but no longer the exported scalar f.
 #guard certifyWireWithPolicy policySample (certSample.set! 52 0) == 1
 #guard certifyWireWithPolicy policySample (certSample.set! 51 1) == 1
-#guard certifyWireWithPolicy policySample (certSample.set! 175 1) == 1
-#guard certifyWireWithPolicy policySample (certSample.set! 170 1) == 1
+#guard certifyWireWithPolicy policySample (certSample.set! 176 1) == 1
+#guard certifyWireWithPolicy policySample (certSample.set! 171 1) == 1
 #guard certifyWireWithPolicy policySample (certSample.extract 0 35 ++
   ByteArray.mk #[1,0,0,0, 0,0,0,0, 0] ++ certSample.extract 39 certSample.size) == 1
 #guard certifyWireWithPolicy policySample (certSample.extract 0 39 ++
@@ -388,7 +453,7 @@ private def callerSample : ByteArray :=
 private def stackPolicySample : ByteArray :=
   policySample.extract 0 28 ++ callerSample ++ policySample.extract 32 policySample.size
 private def stackCertSample : ByteArray :=
-  certSample.extract 0 78 ++ callerSample ++ (certSample.set! 100 17).extract 82 certSample.size
+  certSample.extract 0 78 ++ callerSample ++ (certSample.set! 101 17).extract 82 certSample.size
 
 #guard certifyWireWithPolicy stackPolicySample stackCertSample == 0
 #guard certifyWire (stackCertSample.set! 95 1) == 0

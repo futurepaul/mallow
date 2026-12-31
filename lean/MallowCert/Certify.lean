@@ -515,19 +515,88 @@ def slotsSubsumed (ren : List (ValId × ValId)) (src tgt : List Slot) : Bool :=
   tgt.all fun t => src.any fun a =>
     a.off == t.off && applyRen ren t.vid == a.vid && capSubsumed a.cap t.cap ren
 
-def subsumes (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
+/-- A bound between two values. Most needed bounds are single edges, so look
+    for one, then for a short path, before the full relaxation. -/
+def edgeLe (lhs rhs : ValId) (needed : Nat) (edges : List DiffEdge) : Bool :=
+  edges.any (fun e => e.lhs == lhs && e.rhs == rhs && decide (needed ≤ e.offset)) ||
+  (maxDiffSlack lhs rhs edges 2).any (fun s => decide (needed ≤ s)) ||
+  proveDiffLe lhs rhs needed edges
+
+theorem edgeLe_sound (env : ValId → BitVec 64) (lhs rhs : ValId) (needed : Nat)
+    (edges : List DiffEdge) (hedges : ∀ e ∈ edges, e.holds env)
+    (h : edgeLe lhs rhs needed edges = true) :
+    (env lhs).toNat + needed ≤ (env rhs).toNat := by
+  simp only [edgeLe, Bool.or_eq_true] at h
+  rcases h with (one | short) | full
+  · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp one
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+    have hd := hedges e he
+    unfold DiffEdge.holds at hd
+    rw [ok.1.1, ok.1.2] at hd
+    omega
+  · cases hs : maxDiffSlack lhs rhs edges 2 with
+    | none => simp [hs] at short
+    | some k =>
+      simp only [hs, Option.any_some, decide_eq_true_eq] at short
+      have := maxDiffSlack_sound env lhs rhs edges hedges 2 hs
+      omega
+  · exact proveDiffLe_sound env lhs rhs needed edges hedges full
+
+/-- Decidable list equality that stops at a shared tail. A successor state
+    extends the fact lists of its predecessor, so only new facts are compared.
+    `ptr` is `withPtrEq`, which the compiler only accepts at concrete types. -/
+@[specialize] def sameList [DecidableEq α]
+    (ptr : (a b : List α) → (k : Unit → Bool) → (a = b → k () = true) → Bool)
+    (hw : ∀ a b k h, ptr a b k h = k ()) : (as bs : List α) → Decidable (as = bs)
+  | [], [] => isTrue rfl
+  | [], _ :: _ | _ :: _, [] => isFalse (by simp)
+  | a :: as, b :: bs =>
+    if head : a = b then
+      match withPtrEqDecEq ptr hw as bs (fun _ => sameList ptr hw as bs) with
+      | isTrue tail => isTrue (by rw [head, tail])
+      | isFalse ne => isFalse (by simp [ne])
+    else isFalse (by simp [head])
+
+local infix:50 " =ₗ " => fun x y =>
+  @decide (x = y) (withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) x y
+    fun _ => sameList withPtrEq (fun _ _ _ _ => rfl) x y)
+
+/-- Two descriptions of the same abstract state. The register maps have a
+    finite domain, so this decides equality, including of the functions. -/
+def AbsState.same (a b : AbsState) : Bool :=
+  decide (a.nextVal = b.nextVal ∧ a.spDelta = b.spDelta ∧ a.initBytes = b.initBytes ∧
+    a.flags = b.flags ∧ a.rdxSignExt = b.rdxSignExt) &&
+  Reg.all.all (fun r => decide (a.regVals r = b.regVals r) && decide (a.regCaps r = b.regCaps r)) &&
+  (a.intervals =ₗ b.intervals) && (a.tnums =ₗ b.tnums) && (a.diffs =ₗ b.diffs) &&
+  (a.sums =ₗ b.sums) && (a.scaledBy =ₗ b.scaledBy) && (a.maskPrefixes =ₗ b.maskPrefixes) &&
+  (a.sext32 =ₗ b.sext32) && (a.liveRegs =ₗ b.liveRegs) && (a.slots =ₗ b.slots) &&
+  (a.pending =ₗ b.pending)
+
+theorem AbsState.same_iff {a b : AbsState} : a.same b = true ↔ a = b := by
+  constructor
+  · intro h
+    simp only [AbsState.same, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨nv, sp, ib, fl, rx⟩, regs⟩, iv⟩, tn⟩, df⟩, sm⟩, sc⟩, mp⟩, sx⟩, lr⟩, sl⟩, pd⟩ := h
+    have rv : a.regVals = b.regVals := funext fun r => (regs r (Reg.mem_all r)).1
+    have rc : a.regCaps = b.regCaps := funext fun r => (regs r (Reg.mem_all r)).2
+    cases a; cases b
+    simp_all
+  · rintro rfl
+    simp [AbsState.same]
+
+def subsumesRen (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
   Reg.all.all (fun r =>
     (applyRen ren (tgt.regVals r) == src.regVals r) &&
     capSubsumed (src.regCaps r) (tgt.regCaps r) ren) &&
   tgt.intervals.all (fun p => (src.getInterval (applyRen ren p.1)).subsumedBy p.2) &&
   tgt.tnums.all (fun p => (src.getTnum (applyRen ren p.1)).subsumedBy p.2) &&
-  tgt.diffs.all (fun e => proveDiffLe (applyRen ren e.lhs) (applyRen ren e.rhs) e.offset src.diffs) &&
+  tgt.diffs.all (fun e => edgeLe (applyRen ren e.lhs) (applyRen ren e.rhs) e.offset src.diffs) &&
   tgt.sums.all (fun se =>
     src.sums.any (fun s2 =>
       (s2.a == applyRen ren se.a) && (s2.b == applyRen ren se.b) && (s2.sum == applyRen ren se.sum))) &&
   tgt.scaledBy.all (fun p =>
     src.scaledBy.any (fun q => q.scaled == applyRen ren p.scaled &&
-      q.idx == applyRen ren p.idx && q.stride == p.stride && q.extra == p.extra)) &&
+      q.idx == applyRen ren p.idx && q.stride == p.stride && decide (q.extra ≤ p.extra))) &&
   (tgt.sext32.all (fun v => src.sext32.contains (applyRen ren v)) &&
    tgt.maskPrefixes.all (fun p => decide (MaskPrefixFact.mk p.k (applyRen ren p.vid) (applyRen ren p.count) p.bits ∈ src.maskPrefixes))) &&
   (tgt.liveRegs.all (fun rid => src.liveRegs.contains rid) &&
@@ -587,11 +656,11 @@ theorem slotsSubsumed_sound {maxRid m env ren stk ps pt}
   rw [← h.1.1, h.1.2]
   exact ⟨(hs q hq).1, capSubsumed_sound h.2 (hs q hq).2⟩
 
-theorem subsumes_sound {maxRid globals s src tgt ren env}
-    (hsub : subsumes src tgt ren = true)
+theorem subsumesRen_sound {maxRid globals s src tgt ren env}
+    (hsub : subsumesRen src tgt ren = true)
     (hs : Satisfies maxRid globals s src env) :
     Satisfies maxRid globals s tgt (fun v => env (applyRen ren v)) := by
-  unfold subsumes at hsub
+  unfold subsumesRen at hsub
   simp only [Bool.and_eq_true] at hsub
   rcases hsub with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hregs, hivs⟩, htns⟩, hdiffs⟩, hsums⟩, hscaled⟩, ⟨hsx, hmasks⟩⟩, hlive, hpending⟩, hfl⟩, hrdx⟩, ⟨hsp, hinit⟩⟩, hpush⟩
   rw [List.all_eq_true] at hregs hivs htns hdiffs hsums hscaled hsx hmasks hlive hpending
@@ -611,7 +680,7 @@ theorem subsumes_sound {maxRid globals s src tgt ren env}
         Tnum.subsumedBy_sound (htns p hp) (hs.getTnum_sound (applyRen ren p.1))
       diffs := fun e he => by
         unfold DiffEdge.holds
-        exact proveDiffLe_sound env _ _ _ src.diffs hs.diffs (hdiffs e he)
+        exact edgeLe_sound env _ _ _ src.diffs hs.diffs (hdiffs e he)
       sums := fun se hse => by
         have hany := hsums se hse
         rw [List.any_eq_true] at hany
@@ -622,10 +691,10 @@ theorem subsumes_sound {maxRid globals s src tgt ren env}
         rwa [ha, hb, hsm] at h
       scaledBy := fun p hp => by
         obtain ⟨q, hq, eq⟩ := List.any_eq_true.mp (hscaled p hp)
-        simp only [Bool.and_eq_true, beq_iff_eq] at eq
-        have h := hs.scaledBy q hq
-        unfold ScaledBy.holds at h ⊢
-        rwa [eq.1.1.1, eq.1.1.2, eq.1.2, eq.2] at h
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at eq
+        obtain ⟨k, hk, val⟩ := hs.scaledBy q hq
+        rw [eq.1.1.1, eq.1.1.2, eq.1.2] at val
+        exact ⟨k, Nat.le_trans hk eq.2, val⟩
       maskPrefixes := fun p hp => hs.maskPrefixes _ (of_decide_eq_true (hmasks p hp))
       sext32 := fun v hv => hs.sext32 _ (List.contains_iff_mem.mp (hsx v hv))
       pending := fun id h => hs.pending id (List.contains_iff_mem.mp (hpending id h))
@@ -682,6 +751,21 @@ theorem subsumes_sound {maxRid globals s src tgt ren env}
         rw [eq_of_beq (List.all_eq_true.mp hpush.2 r hr)]
         exact hs.saved r hr }
 
+/-- A derived successor invariant is the postcondition itself, so it carries
+    no join obligation. Any other successor needs the full subsumption check. -/
+def subsumes (src tgt : AbsState) (ren : List (ValId × ValId)) : Bool :=
+  src.same tgt || subsumesRen src tgt ren
+
+theorem subsumes_refl (a : AbsState) (ren : List (ValId × ValId)) : subsumes a a ren = true := by
+  simp [subsumes, AbsState.same_iff.mpr]
+
+theorem subsumes_sound {maxRid globals s src tgt ren env}
+    (hsub : subsumes src tgt ren = true) (hs : Satisfies maxRid globals s src env) :
+    ∃ env', Satisfies maxRid globals s tgt env' := by
+  rcases Bool.or_eq_true_iff.mp hsub with same | join
+  · exact ⟨env, AbsState.same_iff.mp same ▸ hs⟩
+  · exact ⟨_, subsumesRen_sound join hs⟩
+
 /-! ## 5. Memory Access, Division, Call, and Transfer Checking -/
 
 /-- A fixed-size layout or global can be indexed. Check the entire range
@@ -718,8 +802,8 @@ theorem checkFixedAccess_sound {maxRid globals s a env index scale disp n size w
     exact h.2.imp_right fun ok => rawWriteOK_mono ok (by omega) (by omega)
 
 def checkSlack (a : AbsState) (idx len needed : Nat) : Bool :=
-  proveDiffLe idx len needed a.diffs ||
-    decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval len).lo.toNat) ||
+  decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval len).lo.toNat) ||
+    edgeLe idx len needed a.diffs ||
     a.diffs.any (fun e => e.lhs == idx && decide (needed ≤ e.offset) &&
       decide ((a.getInterval e.rhs).hi ≤ (a.getInterval len).lo)) ||
     a.diffs.any (fun e => e.rhs == len &&
@@ -729,11 +813,11 @@ theorem checkSlack_sound {maxRid globals s a env idx len needed}
     (hs : Satisfies maxRid globals s a env) (h : checkSlack a idx len needed = true) :
     (env idx).toNat + needed ≤ (env len).toNat := by
   simp only [checkSlack, Bool.or_eq_true, decide_eq_true_eq] at h
-  rcases h with ((hd | hi) | edge) | lower
-  · exact proveDiffLe_sound env _ _ _ _ hs.diffs hd
+  rcases h with ((hi | hd) | edge) | lower
   · have := BitVec.le_def.mp (hs.getInterval_sound idx).2
     have := BitVec.le_def.mp (hs.getInterval_sound len).1
     omega
+  · exact edgeLe_sound env _ _ _ _ hs.diffs hd
 
   · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp edge
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
@@ -3013,6 +3097,154 @@ def checkInsn (prog : Array Insn) (cert : Certificate) (pc : Nat) (ins : Insn) :
         | .ret => abs.spDelta == 0 && Reg.saved.all (fun r => abs.regVals r == r.toNat)
         | .unsafeOp => false
 
+/-- The state after falling through `ins`, or none if it cannot fall through.
+    This mirrors the postconditions of checkInsn and is only used to rebuild
+    invariants that a certificate leaves out. It is not trusted: checkInsn
+    compares every rebuilt invariant with its own postcondition. -/
+def fallPost (globals : List GlobalSpec) (abs : AbsState) (ins : Insn) : Option AbsState :=
+  let wordIv (w : Width) := if w == .w32 then Interval.u32Any else Interval.full
+  let wordTn (w : Width) := if w == .w32 then Tnum.u32Any else Tnum.unknown
+  let word (w : Width) (dst : Reg) (cap : RegCap) (keep : Bool) :=
+    abs.writeFresh dst (wordIv w) (wordTn w) cap keep
+  let shift (w : Width) (dst src count : Reg) (iv : Interval) :=
+    abs.writeFresh dst iv (wordTn w) ((abs.regCaps src).derived (abs.regCaps count)) true
+  let owned (r : Reg) : Option RegionId :=
+    match abs.regCaps r with
+    | .ptrRegion rid _ true _ | .sliceRegion rid _ _ true => some rid
+    | _ => none
+  match ins with
+  | .assertFact _ | .nop | .storeReg .. | .storeImm .. | .arrStore .. | .vecPure | .gprToVec _
+  | .vecLoad .. | .maskedMove .. => some abs
+  | .movReg w dst src =>
+      if w == .w64 then some (abs.copyReg dst (abs.regVals src) (abs.regCaps src))
+      else some <| truncPost abs w src <| abs.writeFresh dst
+        ((abs.getInterval (abs.regVals src)).truncateBits w)
+        ((abs.getTnum (abs.regVals src)).truncateBits w) (abs.regCaps src).derived true
+  | .movImm w dst imm =>
+      let v := BitVec.ofInt 64 imm
+      some (abs.writeFresh dst ((Interval.singleton v).truncateBits w) ((Tnum.const v).truncateBits w) .scalar true)
+  | .movzxReg dstW srcW dst src =>
+      some (abs.writeFresh dst (movzxRegIv abs dstW srcW src) (movzxRegTnum abs dstW srcW src) (abs.regCaps src).derived true)
+  | .movzxMem dstW dst m => some (abs.writeFresh dst (movzxMemIv dstW m.width) (movzxMemTnum dstW m.width) .scalar true)
+  | .movsxReg dstW srcW dst src => some (movsxPost abs dstW srcW dst src)
+  | .movsxMem w dst _ | .loadMem w dst _ => some (word w dst .scalar true)
+  | .cmovReg cond w dst src =>
+      let f := refineCond abs cond false
+      let t := refineCond abs cond true
+      let iv := ((f.getInterval (abs.regVals dst)).join (t.getInterval (abs.regVals src))).truncateBits w
+      let tn := ((f.getTnum (abs.regVals dst)).join (t.getTnum (abs.regVals src))).truncateBits w
+      some (cmovPost abs w cond dst src
+        (abs.writeFresh dst iv tn ((abs.regCaps dst).derived (abs.regCaps src)) true))
+  | .lea w dst m => some (word w dst (leaCap globals abs w m) true)
+  | .aluReg op w dst src => some (stepAluRegAbs abs op w dst src)
+  | .aluImm op w dst imm => some (stepAluImmAbs abs op w dst imm)
+  | .imulReg w dst src => some (word w dst ((abs.regCaps dst).derived (abs.regCaps src)) false)
+  | .imulImm w dst src imm =>
+      let k := BitVec.ofInt 64 imm
+      let base := abs.writeFresh dst ((abs.getInterval (abs.regVals src)).mulConstBits k w) (wordTn w)
+        (abs.regCaps src).derived false
+      some (if w == .w64 then recordScale abs base src k.toNat else base)
+  | .incDec isInc w dst => some (stepAluImmAbs abs (if isInc then .add else .sub) w dst 1)
+  | .cmpMem .. | .ucomis .. | .vecPtest .. => some { abs with flags := .none }
+  | .rotateCL _ w dst => some (abs.writeFresh dst (aluRegIv w) (wordTn w)
+      ((abs.regCaps dst).derived (abs.regCaps .rcx)) false)
+  | .mul _ src => some (abs.writePair .rax .rdx src)
+  | .xchg _ l r => some (abs.writePair l r r)
+  | .neg _ dst | .unary64 dst _ =>
+      some (abs.writeFresh dst Interval.full Tnum.unknown (abs.regCaps dst).derived false)
+  | .cmpReg w lhs rhs => some { abs with flags := .cmpVals w (abs.regVals lhs) (abs.regVals rhs) }
+  | .cmpImm w lhs imm => some { abs with flags := .cmpImm w (abs.regVals lhs) (BitVec.ofInt 64 imm) }
+  | .testReg w lhs rhs =>
+      some { abs with flags := if lhs == rhs then FlagFact.cmpImm w (abs.regVals lhs) 0#64 else .none }
+  | .cqo w => some { word w .rdx .scalar true with rdxSignExt := some w }
+  | .divU w d | .divS w d =>
+      let post := (word w .rax (abs.divCap d) false).writeFresh .rdx (wordIv w) (wordTn w) (abs.divCap d) false
+      some (if let .divU .. := ins then remPost abs post d else post)
+  | .jcc cond _ => some (refineCond abs cond false)
+  | .stackStore r disp push =>
+      let sp := if push then abs.spDelta - 8 else abs.spDelta
+      let addr := sp + disp
+      let slots := ⟨addr, abs.regVals r, abs.regCaps r⟩ :: abs.slots.filter (·.off != addr)
+      some { abs with spDelta := sp, initBytes := if push then 0 else abs.initBytes, slots }
+  | .stackLoad r disp pop => do
+      let sp := if pop then abs.spDelta + 8 else abs.spDelta
+      let p ← abs.slots.find? (·.off == abs.spDelta + disp)
+      return { abs.copyReg r p.vid p.cap with
+        spDelta := sp, initBytes := if pop then 0 else abs.initBytes, slots := abs.slots.filter (fun q => sp ≤ q.off) }
+  | .callerStackLoad w dst off => do
+      let addr : Int := 8 + off.toNat
+      let p ← abs.slots.find? (·.off == addr)
+      return if w == .w64 then abs.copyReg dst p.vid p.cap
+        else abs.writeFresh dst (aluRegIv w) (wordTn w) p.cap.derived true
+  | .arrLoad w dst m => some (abs.writeFresh dst (movzxMemIv w m.width) (movzxMemTnum w m.width))
+  | .stackZero n => some { abs.writeFresh .r11 Interval.full Tnum.unknown .scalar false with initBytes := n }
+  | .adjRsp delta =>
+      let sp := abs.spDelta + delta
+      some { abs with spDelta := sp, initBytes := 0, flags := .none, slots := abs.slots.filter (fun q => max sp abs.spDelta ≤ q.off) }
+  | .bswap w dst => some (abs.writeFresh dst (aluRegIv w) (wordTn w) (abs.regCaps dst).derived true)
+  | .count op dst src => some (abs.writeFresh dst (countInterval op src.width) Tnum.u8Any .scalar false)
+  | .crc32 dst _ => some (abs.writeFresh dst Interval.u32Any Tnum.u32Any .scalar true)
+  | .aluMem _ dst m => some (abs.writeFresh dst (aluRegIv m.width) (wordTn m.width) (abs.regCaps dst).derived false)
+  | .vecStore _ m => some (vecStorePost abs m)
+  | .vecToGpr dst w bits => some (abs.writeFresh dst (movzxMemIv w bits) (movzxMemTnum w bits) .scalar true)
+  | .bzhi w d r c => some (bzhiPost abs w d r c)
+  | .kmovFromGpr w k r => some (kmovPost abs w k r)
+  | .shrx w dst src count =>
+      let k := abs.getInterval (abs.regVals count)
+      some (shift w dst src count (if k.lo == k.hi then (abs.getInterval (abs.regVals src)).shrConstBits k.lo w else aluRegIv w))
+  | .shlx w dst src count =>
+      let k := abs.getInterval (abs.regVals count)
+      some (shift w dst src count (if k.lo == k.hi then (abs.getInterval (abs.regVals src)).shlConstBits k.lo w else aluRegIv w))
+  | .sarx w dst src count => some (shift w dst src count (aluRegIv w))
+  | .callSafe _ io args _ bound =>
+      some <| returnPost abs (Reg.all.foldl (fun st r =>
+        if r.isCallerSaved then st.writeFresh r Interval.full Tnum.unknown .scalar false else st)
+        { abs with maskPrefixes := [], flags := .none, rdxSignExt := none, liveRegs := callLive abs io args, pending := callPending abs io args }) bound
+  | .ioSubmit r => do
+      let rid ← owned r
+      return { abs with liveRegs := abs.liveRegs.filter (· != rid), pending := rid :: abs.pending }
+  | .ioReclaim r => do
+      let rid ← owned r
+      return { abs with liveRegs := rid :: abs.liveRegs, pending := abs.pending.filter (· != rid) }
+  | .setcc .. | .jmp _ | .trap | .ret | .unsafeOp => none
+
+/-- Store the register maps in arrays. Each step wraps the previous maps in a
+    closure, so a long run of derived states would otherwise read slowly. -/
+def AbsState.flatten (a : AbsState) : AbsState :=
+  let vals := (Reg.all.map a.regVals).toArray
+  let caps := (Reg.all.map a.regCaps).toArray
+  { a with regVals := fun r => vals.getD r.toNat 0, regCaps := fun r => caps.getD r.toNat .scalar }
+
+theorem AbsState.flatten_eq (a : AbsState) : a.flatten = a := by
+  cases a
+  simp only [AbsState.flatten, AbsState.mk.injEq, and_self, and_true]
+  constructor <;> funext r <;> cases r <;> rfl
+
+def maxFacts : Nat := 4096
+
+def AbsState.bounded (a : AbsState) : Bool :=
+  a.intervals.length ≤ maxFacts && a.tnums.length ≤ maxFacts && a.diffs.length ≤ maxFacts &&
+  a.sums.length ≤ maxFacts && a.scaledBy.length ≤ maxFacts && a.maskPrefixes.length ≤ maxFacts &&
+  a.sext32.length ≤ maxFacts && a.slots.length ≤ maxFacts
+
+/-- Rebuild the dense invariant array from a sparse one. A missing entry is
+    the fall-through postcondition of the previous PC. This fails if there is
+    none, or if the facts outgrow the limit on explicit states. -/
+def expandInvs (globals : List GlobalSpec) (prog : Array Insn)
+    (sparse : Array (Option AbsState)) : Option (Array AbsState) := do
+  let mut invs := Array.emptyWithCapacity sparse.size
+  let mut prev : Option AbsState := none
+  for a in sparse, pc in [0:sparse.size] do
+    let next ← match a with
+      | some a => pure a
+      | none => do
+        let post ← fallPost globals (← prev) (← prog[pc - 1]?)
+        guard post.bounded
+        pure post.flatten
+    invs := invs.push next
+    prev := some next
+  return invs
+
 /-- Check a single procedure. Module.lean separately verifies its incoming and outgoing contracts.
     Also enforces the 4096-byte (1 OS guard page) stack frame budget at every PC (`-4096 ≤ spDelta ≤ 0`). -/
 def certifyProgram (prog : Array Insn) (cert : Certificate) : Bool :=
@@ -3743,7 +3975,8 @@ theorem step_preserves_certified (prog : Array Insn) (cert : Certificate)
       | none => simp [ht] at hc
       | some tgt =>
           simp only [ht, Bool.and_eq_true, decide_eq_true_eq] at hc
-          exact ⟨hc.1, tgt, fun v => env' (applyRen ren v), rfl, subsumes_sound hc.2 hsp⟩
+          obtain ⟨env'', sat⟩ := subsumes_sound hc.2 hsp
+          exact ⟨hc.1, tgt, env'', rfl, sat⟩
     cases h_ins : prog[s.pc] with
     | assertFact f =>
         rw [h_ins] at hchk

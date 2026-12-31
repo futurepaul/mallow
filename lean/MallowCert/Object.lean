@@ -769,6 +769,9 @@ theorem ObjectCorrespondence.export_safe {p : PublicPolicy} {m : WireMachModule}
           depth ≤ b.totalStackBound ∧ b.totalStackBound ≤ m.stackBound) := by
   obtain ⟨t, ht, _, _, _, _, _, _, code, safe⟩ := ok
   obtain ⟨entry, mem, ex, name, _, _, _, run⟩ := safe.2.2.2.2 x hx
+  have bound : m.toProgramModule.stackBound = m.stackBound := by rw [m.toProgramModule_eq]
+  rw [bound] at run
+  rw [m.toProgramModule_eq] at mem
   obtain ⟨b, hb, rfl⟩ := List.mem_map.mp mem
   exact ⟨t, b, ht, hb, name, ex, code b hb, run⟩
 

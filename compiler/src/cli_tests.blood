@@ -608,6 +608,103 @@ test "CLI verify checks artifacts on disk against source and rejects any changed
     }
 }
 
+// Milliseconds from the `time: <command> N.N ms` line.
+priv fn elapsed_ms(stderr: str, command: str) -> u64 {
+    let after = stderr.split("time: $command ")
+    if after.len() < 2 { return 0 }
+    std.num.parse_u64(after[1].split(".")[0]) ?? 0
+}
+
+@timeout(ms: 180000)
+test "CLI build --emit-cert saves a certificate that verify --cert checks without compiling" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_cert_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        // A linked module, a global, a branch and a translated procedure.
+        std.sys.write_text("$dir/leaf.mlw", """
+            target x86_64;
+            rodata lut:[u8;4] = [3,1,4,1];
+            proc pick(i:u64)->u64 { if i < 4 { return lut[i]; } return 0; }
+            export proc leaf(x:u64)->u64 { return pick(x) + 1; }
+            """)?
+        let linked = "$dir/root.mlw"
+        std.sys.write_text(linked, """
+            target x86_64;
+            import "leaf.mlw";
+            proc twice(x:u64)->u64 { return x + x; }
+            export proc entry(x:u64)->u64 { return leaf(twice(x)); }
+            """)?
+        let cases: Vec<(str, str)> = [("find", "../examples/find_byte.mlw"), ("linked", linked.clone())]
+        for (name, src) in cases {
+            let object = "$dir/$name.o"
+            let cert = "$dir/$name.cert"
+            let made = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "--emit-cert", cert.clone(), "-o", object.clone(), src.clone()], 0)?
+            assert made.stdout.contains("ok: emitted MWC1 certificate -> $cert") && made.stderr.contains("MachCheck OK")
+            let wire = std.sys.Fs.read(cert)?
+            assert wire.slice(0, 4) == std.bytes.of_str("MWC1")
+            // The option changes nothing about the object.
+            let _ = isolated_build(bin, ["-o", "$dir/plain.o", src.clone()], 0)?
+            assert std.sys.Fs.read("$dir/plain.o")? == std.sys.Fs.read(object)?
+
+            let good = run_cli("env", ["PATH=", bin.clone(), "verify", "--cert", cert.clone(), "--against", src.clone(), object.clone()], 0)?
+            assert good.stdout.contains("LEAN VERIFIED: $object") && good.stdout.contains(cert)
+            // One changed byte in the object, then in the certificate.
+            let size = std.sys.Fs.read(object)?.len()
+            for at in [5u64, size / 4, size / 2, size - 1] {
+                let bad = run_cli(bin, ["verify", "--cert", cert.clone(), "--against", src.clone(), flip_byte(object, at)?], 1)?
+                assert bad.stderr.contains("REJECTED") && !bad.stdout.contains("VERIFIED")
+            }
+            // A changed byte can still leave a valid proof, for example with a
+            // looser bound nobody uses. The magic, version, schema and
+            // result contract cannot change.
+            for at in [0u64, 4, 14, wire.len() - 1] {
+                let bad = run_cli(bin, ["verify", "--cert", flip_byte(cert, at)?, "--against", src.clone(), object.clone()], 1)?
+                assert bad.stderr.contains("REJECTED") && bad.stderr.contains("Lean") && !bad.stdout.contains("VERIFIED")
+            }
+        }
+        // The same object and certificate against a source with another policy
+        // or another meaning, and a certificate for another object.
+        let object = "$dir/linked.o"
+        let cert = "$dir/linked.cert"
+        let text = std.sys.Fs.read_text(linked)?
+        for (old, changed) in [("entry(x:u64)", "other(x:u64)"), ("entry(x:u64)", "entry(x:u64, y:u64)"), ("return x + x", "return x * 3")] {
+            std.sys.write_text("$dir/other.mlw", text.replace(old, changed))?
+            let bad = run_cli(bin, ["verify", "--cert", cert.clone(), "--against", "$dir/other.mlw", object.clone()], 1)?
+            assert bad.stderr.contains("REJECTED") && bad.stderr.contains("Lean")
+        }
+        assert run_cli(bin, ["verify", "--cert", "$dir/find.cert", "--against", linked.clone(), object.clone()], 1)?.stderr.contains("REJECTED")
+        // Problems outside Lean.
+        std.sys.write_text("$dir/broken.mlw", "target x86_64; export proc entry( {}")?
+        assert run_cli(bin, ["verify", "--cert", cert.clone(), "--against", "$dir/broken.mlw", object.clone()], 1)?.stderr.contains("error[")
+        std.sys.write_text("$dir/unsafe.mlw", "target x86_64; unsafe proc raw() { nop; } export proc ok() {}")?
+        assert run_cli(bin, ["verify", "--cert", cert.clone(), "--against", "$dir/unsafe.mlw", object.clone()], 1)?.stderr.contains("unsafe")
+        assert run_cli(bin, ["verify", "--cert", "$dir/missing", "--against", linked.clone(), object.clone()], 1)?.stderr.contains("failed to read")
+        let find = "../examples/find_byte.mlw"
+        assert isolated_build(bin, ["--emit", "gas", "--emit-cert", "$dir/no.cert", find.clone()], 2)?.stderr.contains("--emit-cert requires")
+        assert isolated_build(bin, ["--target", "arm64", "--emit-cert", "$dir/no.cert", find.clone()], 2)?.stderr.contains("--emit-cert requires")
+        assert isolated_build(bin, ["--emit-cert", "$dir/a.o", "-o", "$dir/a.o", find.clone()], 2)?.stderr.contains("same file")
+        assert !(std.sys.Fs.exists("$dir/no.cert") ?? false) && !(std.sys.Fs.exists("$dir/a.o") ?? false)
+        let _ = isolated_build(bin, ["--target", "arm64", "-o", "$dir/arm.o", find.clone()], 0)?
+        assert run_cli(bin, ["verify", "--cert", cert.clone(), "--against", find.clone(), "$dir/arm.o"], 2)?.stderr.contains("x86_64 ELF64 objects only")
+
+        // Rebuilding allocates registers and infers the certificate again.
+        let body = ""
+        for i in 0..160 { body.push("if (a >> ${i % 64}) & 1 != 0 { v${i % 12} = v${(i + 5) % 12} + $i; } else { v${(i + 7) % 12} ^= v${i % 12}; }\n") }
+        let vars = ""
+        let total = "0"
+        for i in 0..12 { vars.push("lease v$i: u64 = a + $i;\n"); total.push(" + v$i") }
+        let big = "$dir/big.mlw"
+        std.sys.write_text(big, "target x86_64;\nexport proc big(a: u64) -> u64 {\n$vars${body}return $total;\n}\n")?
+        let _ = isolated_build(bin, ["--emit-cert", "$dir/big.cert", "-o", "$dir/big.o", big.clone()], 0)?
+        let rebuilt = elapsed_ms(run_cli(bin, ["verify", "--against", big.clone(), "$dir/big.o"], 0)?.stderr, "verify")
+        let reused = elapsed_ms(run_cli(bin, ["verify", "--cert", "$dir/big.cert", "--against", big, "$dir/big.o"], 0)?.stderr, "verify")
+        assert reused * 2 < rebuilt
+    }
+}
+
 @timeout(ms: 60000)
 test "CLI labels assembly listings as uncertified and reports phase timings" {
     provide { std.sys.Host } {

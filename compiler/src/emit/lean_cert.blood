@@ -251,8 +251,13 @@ priv fn private_requirements(mut entry: CertAbs, pr: mallow.ir.IrProc) {
     }
 }
 
+// Longest run of derived invariants. Lean's derived states keep every fact, so
+// a pruned explicit state has to cut long straight-line code.
+const CERT_MAX_DERIVED_RUN: u64 = 32
+
 /// Result of abstract interpretation. The wire encoder consumes exactly
 /// these states and edge hints. Caller slots and intervals are implicit.
+/// Lean derives each invariant that is not explicit from the previous PC.
 priv struct ProcCert {
     result: CertResult
     proc_index: u64
@@ -261,6 +266,7 @@ priv struct ProcCert {
     globals: Vec<X86Global>
     retained: Vec<u32>
     invs: Vec<CertAbs>
+    explicit: Vec<bool>
     fall: Vec<Vec<(u32, u32)>>
     branch: Vec<Vec<(u32, u32)>>
 }
@@ -569,6 +575,18 @@ priv fn build_proc_cert(
         }
     }
 
+    // Explicit states: entry, branch targets, code after a jump, and long runs.
+    let anchor: Vec<bool> = Vec.filled(n, false)
+    for ins in insns {
+        if ins is .Jmp { target_pc, .. } | .Jcc { target_pc, .. } && target_pc.to_u64() < n { anchor[target_pc.to_u64()] = true }
+    }
+    let run: u64 = 0
+    for pc in 0..n {
+        if pc == 0 || insns[pc - 1] is .Jmp { .. } | .Ret | .Trap || run >= CERT_MAX_DERIVED_RUN { anchor[pc] = true }
+        run = if anchor[pc] { 0 } else { run + 1 }
+    }
+    let result = results.get_cloned(pr.name) ?? .None
+
     // Forward fixpoint over PCs 0..n-1 (deduplicated FIFO queue for rapid nested-loop convergence)
     let invs: Vec<Option<CertAbs>> = Vec.filled(n, .None)
     let visits: Vec<u32> = Vec.filled(n, 0u32)
@@ -579,7 +597,18 @@ priv fn build_proc_cert(
     let wl_head: u64 = 0
     let budget: u32 = n.to_u32() * 128 + 4096
 
-    while wl_head < worklist.len() {
+    // A join can stop renaming a value after an earlier edge relied on that
+    // renaming, so every edge into a changed join is checked again at the end.
+    let recheck = false
+    while true {
+        if wl_head == worklist.len() {
+            if !recheck { break }
+            recheck = false
+            for pc in 0..n {
+                if invs[pc].is_some() && succ_list[pc].any({ t => pred_count[t] > 1 }) { in_wl[pc] = true; worklist.push(pc) }
+            }
+            continue
+        }
         if budget == 0 {
             return .Err(CertError { message: "certificate fixpoint did not converge for '${pr.name}'" })
         }
@@ -589,7 +618,7 @@ priv fn build_proc_cert(
         in_wl[pc] = false
 
         let .Some(cur) = invs[pc].clone() else { continue }
-        let stepped = step_cert_abs(pc, move cur, insns[pc], proc_globals, calls)
+        let stepped = step_cert_abs(pc, cur.clone(), insns[pc], proc_globals, calls)
         let succs: Vec<(u64, CertAbs)> = []
         if stepped.0 is .Some(f) {
             succs.push(f)
@@ -603,8 +632,13 @@ priv fn build_proc_cert(
             if tgt >= n {
                 continue
             }
-            let post = sc.1
-            fix_next_val(mut post, min_next_val)
+            // Lean does not propagate order through a slice length, so such a
+            // state cannot be derived.
+            if tgt == pc + 1 && !anchor[tgt] && insns[pc] is .Jcc { cond, .. } {
+                let plain = refine_cert_cond(cur.clone(), cond, false, false)
+                if plain.diffs != sc.1.diffs { anchor[tgt] = true }
+            }
+            let post = if anchor[tgt] { prune_cert_abs(move sc.1, result) } else { move sc.1 }
             let changed = false
             match invs[tgt].clone() {
                 .None => {
@@ -613,14 +647,18 @@ priv fn build_proc_cert(
                     changed = true
                 }
                 .Some(prev) => {
-                    if !cert_subsumed_identity(post, prev, min_next_val) {
+                    // A state with one incoming edge keeps the value IDs of its
+                    // predecessor, or Lean could not derive it.
+                    let settled = if pred_count[tgt] <= 1 { cert_covers(post, prev) } else { cert_subsumed_identity(post, prev, min_next_val) }
+                    if !settled {
                         let next_inv = if pred_count[tgt] <= 1 {
                             post
                         } else {
                             let widen = (is_loop_header[tgt] && visits[tgt] >= 2) || visits[tgt] >= 8
                             let latch: Option<mallow.isa.MachCond> = if pc > tgt && insns[pc] is .Jcc { cond, .. } { .Some(cond) } else { .None }
-                            let merged = join_cert_abs(prev, post, widen, latch)
+                            let merged = prune_cert_abs(join_cert_abs(prev, post, widen, latch), result)
                             fix_next_val(mut merged, min_next_val)
+                            recheck = true
                             merged
                         }
                         invs[tgt] = .Some(next_inv)
@@ -675,8 +713,10 @@ priv fn build_proc_cert(
     // Resolve both successor renamings before removing the implicit facts.
     let fall: Vec<Vec<(u32, u32)>> = []
     let branch: Vec<Vec<(u32, u32)>> = []
+    let explicit: Vec<bool> = Vec.filled(n, true)
     for pc in 0..n {
         let stepped = step_cert_abs(pc, final_invs[pc].clone(), insns[pc], proc_globals, calls)
+        if stepped.0 is .Some(f) && f.0 < n && !anchor[f.0] && cert_covers(f.1, final_invs[f.0]) { explicit[f.0] = false }
         fall.push(if stepped.0 is .Some(f) && f.0 < n {
             compute_ren(f.1, final_invs[f.0], min_next_val)
         } else { [] })
@@ -692,9 +732,141 @@ priv fn build_proc_cert(
         }
     }
     .Ok(ProcCert {
-        result: results.get_cloned(pr.name) ?? .None, proc_index, transfers, total_stack: eff_total_stack, globals: proc_globals,
-        retained, invs: final_invs, fall, branch
+        result, proc_index, transfers, total_stack: eff_total_stack, globals: proc_globals,
+        retained, invs: final_invs, explicit, fall, branch
     })
+}
+
+// Dead values that can still matter: an operand of a live difference or
+// product, and the best interval-bounded neighbour of each live value.
+priv fn support_values(st: CertAbs, result: CertResult) -> Set<u32> {
+    let live: Set<u32> = Set.new()
+    for v in st.reg_vals { let _ = live.insert(v) }
+    for cap in st.reg_caps { if cap is .SliceRegion { len_val, .. } { let _ = live.insert(len_val) } }
+    for sl in st.slots {
+        let _ = live.insert(sl.vid)
+        if sl.cap is .SliceRegion { len_val, .. } { let _ = live.insert(len_val) }
+    }
+    match st.flags {
+        .CmpVals { lhs, rhs, .. } => { let _ = live.insert(lhs); let _ = live.insert(rhs) }
+        .CmpImm { lhs, .. } => { let _ = live.insert(lhs) }
+        .None => {}
+    }
+    for p in st.mask_prefixes { if p.k.is_some() || live.contains(p.vid) { let _ = live.insert(p.count) } }
+    // The result contract compares RAX with an incoming register.
+    if result is .Below(r) { let _ = live.insert(r) }
+    live
+}
+
+/// Drop every fact that no register, slot, flag or contract can use again.
+/// Eliminating a dead value keeps the bounds between live values that pass
+/// through it. Lean re-proves each such edge by path search, so longer paths
+/// than it searches are not kept.
+priv fn prune_cert_abs(move cur: CertAbs, result: CertResult) -> CertAbs {
+    let st = cur
+    let live = support_values(st, result)
+    st.scaled = st.scaled.filter { sc => live.contains(sc.scaled) }
+    st.sext32 = st.sext32.filter { v => live.contains(v) }
+    st.mask_prefixes = st.mask_prefixes.filter { p => p.k.is_some() || live.contains(p.vid) }
+    // The lower bound on a difference outlives the register holding it.
+    let near: Set<u32> = Set.new()
+    for d in st.diffs { if live.contains(d.rhs) { let _ = near.insert(d.lhs) } }
+    st.sums = st.sums.filter { sm => live.contains(sm.a) || (live.contains(sm.b) && (live.contains(sm.sum) || near.contains(sm.sum))) }
+    for sm in st.sums { let _ = live.insert(sm.a); let _ = live.insert(sm.b); let _ = live.insert(sm.sum) }
+    for sc in st.scaled { let _ = live.insert(sc.idx) }
+
+    // Per live value, one dead neighbour whose interval bounds it best.
+    let upper: Map<u32, (u64, CertDiff)> = Map.new()
+    let lower: Map<u32, (u64, CertDiff)> = Map.new()
+    let edges: Vec<(CertDiff, u32)> = []
+    let dead: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for d in st.diffs {
+        let l = live.contains(d.lhs)
+        let r = live.contains(d.rhs)
+        if l && !r {
+            let hi = get_cert_iv(st, d.rhs).hi
+            if hi != mallow.verify.U64_MAX_U64 && hi >= d.offset {
+                let bound = hi - d.offset
+                let old = if upper.get_cloned(d.lhs) is .Some(best) { best.0 } else { get_cert_iv(st, d.lhs).hi }
+                if bound < old { upper.insert(d.lhs, (bound, d)) }
+            }
+        }
+        if r && !l {
+            let lo = get_cert_iv(st, d.lhs).lo
+            if lo <= mallow.verify.U64_MAX_U64 - d.offset {
+                let bound = lo + d.offset
+                let old = if lower.get_cloned(d.rhs) is .Some(best) { best.0 } else { get_cert_iv(st, d.rhs).lo }
+                if bound > old { lower.insert(d.rhs, (bound, d)) }
+            }
+        }
+        if !l && seen.insert(d.lhs) { dead.push(d.lhs) }
+        if !r && seen.insert(d.rhs) { dead.push(d.rhs) }
+        edges.push((d, 1))
+    }
+    for v in dead {
+        let into: Vec<(CertDiff, u32)> = []
+        let from: Vec<(CertDiff, u32)> = []
+        let rest: Vec<(CertDiff, u32)> = []
+        for e in edges {
+            if e.0.rhs == v { into.push(e) } else if e.0.lhs == v { from.push(e) } else { rest.push(e) }
+        }
+        for a in into {
+            for b in from {
+                let hops = a.1 + b.1
+                if a.0.lhs == b.0.rhs || hops > 8 || a.0.offset > mallow.verify.U64_MAX_U64 - b.0.offset { continue }
+                add_cert_path(mut rest, CertDiff { lhs: a.0.lhs, rhs: b.0.rhs, offset: a.0.offset + b.0.offset }, hops)
+            }
+        }
+        edges = move rest
+    }
+    let diffs = edges.map { e => e.0 }
+    for k in upper.keys_view() { if upper.get_cloned(k) is .Some(best) { diffs.push(best.1); let _ = live.insert(best.1.rhs) } }
+    for k in lower.keys_view() { if lower.get_cloned(k) is .Some(best) { diffs.push(best.1); let _ = live.insert(best.1.lhs) } }
+    st.diffs = move diffs
+
+    let ivs: Map<u32, CertIv> = Map.new()
+    for k in st.ivs.keys_view() { if live.contains(k) && st.ivs.get_cloned(k) is .Some(iv) { ivs.insert(k, iv) } }
+    let tnums: Map<u32, mallow.verify.Tnum> = Map.new()
+    for k in st.tnums.keys_view() { if live.contains(k) && st.tnums.get_cloned(k) is .Some(tn) { tnums.insert(k, tn) } }
+    st.ivs = move ivs
+    st.tnums = move tnums
+    st
+}
+
+priv fn add_cert_path(mut edges: Vec<(CertDiff, u32)>, edge: CertDiff, hops: u32) {
+    for i in 0..edges.len() {
+        if edges[i].0.lhs == edge.lhs && edges[i].0.rhs == edge.rhs {
+            if edge.offset > edges[i].0.offset { edges[i] = (edge, hops) }
+            return
+        }
+    }
+    edges.push((edge, hops))
+}
+
+/// Every fact of `tgt` holds in `src` as is, under the same value IDs. Lean
+/// can then derive `tgt`, or a stronger state, instead of reading it.
+priv fn cert_covers(src: CertAbs, tgt: CertAbs) -> bool {
+    if src.next_val != tgt.next_val || src.sp_delta != tgt.sp_delta || src.init_bytes < tgt.init_bytes
+        || src.reg_vals != tgt.reg_vals || src.reg_caps != tgt.reg_caps
+        || (tgt.flags != .None && src.flags != tgt.flags)
+        || (tgt.rdx_sign_ext.is_some() && src.rdx_sign_ext != tgt.rdx_sign_ext) { return false }
+    for k in tgt.ivs.keys_view() {
+        if tgt.ivs.get_cloned(k) is .Some(iv) && !get_cert_iv(src, k).subsumed_by(iv) { return false }
+    }
+    for k in tgt.tnums.keys_view() {
+        if tgt.tnums.get_cloned(k) is .Some(tn) && !get_cert_tn(src, k).subsumed_by(tn) { return false }
+    }
+    // The IDs match, so both lists usually have the same order.
+    for i in 0..tgt.diffs.len() {
+        let d = tgt.diffs[i]
+        if i < src.diffs.len() && src.diffs[i] == d { continue }
+        if !src.diffs.any({ e => e.lhs == d.lhs && e.rhs == d.rhs && e.offset >= d.offset }) { return false }
+    }
+    !tgt.sums.any({ x => !src.sums.contains(x) }) && !tgt.scaled.any({ x => !src.scaled.contains(x) })
+        && !tgt.sext32.any({ x => !src.sext32.contains(x) }) && !tgt.mask_prefixes.any({ x => !src.mask_prefixes.contains(x) })
+        && !tgt.live_rids.any({ x => !src.live_rids.contains(x) }) && !tgt.pending.any({ x => !src.pending.contains(x) })
+        && !tgt.slots.any({ x => !src.slots.contains(x) })
 }
 
 priv fn step_cert_abs(
@@ -1923,7 +2095,7 @@ priv fn cert_subsumed_identity(src: CertAbs, tgt: CertAbs, min_next_val: u32) ->
         let ms = ren_map.get_cloned(tsc.scaled) ?? tsc.scaled
         let mi = ren_map.get_cloned(tsc.idx) ?? tsc.idx
         let found = for ssc in src.scaled {
-            if ssc.scaled == ms && ssc.idx == mi && ssc.stride == tsc.stride && ssc.extra == tsc.extra {
+            if ssc.scaled == ms && ssc.idx == mi && ssc.stride == tsc.stride && ssc.extra <= tsc.extra {
                 break true
             }
         } else {

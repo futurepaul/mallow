@@ -94,14 +94,14 @@ priv fn usage_text() -> str {
 
         Usage:
           mallow check [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target x86_64|arm64|wasm32|ptx] <file.mlw|dir> [...]
-          mallow verify <artifact> --against <src.mlw> [--target x86_64|arm64|wasm32|ptx]
+          mallow verify <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
           mallow lint [--deny-warnings] <file.mlw|dir>
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--deny-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
+          mallow build [--deny-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -121,6 +121,11 @@ priv fn usage_text() -> str {
         verify rebuilds the policy and certificate from the source, then has Lean check the
         artifact's own bytes (ELF64 or Mach-O .o, .wasm, .ptx). Any changed byte is rejected.
         The artifact's format selects the target. --target rejects any other.
+
+        build --emit-cert saves the Lean certificate of an x86_64 ELF64 object. verify --cert
+        checks the object with that certificate instead of compiling the source again. The file
+        is untrusted: the policy still comes from the source, and Lean checks both files. This
+        proves the object, not the source's own laws and range checks; run check for those.
 
         --timings adds a phase breakdown to the elapsed time that check and build print on stderr.
         It repeats verification and the Lean calls to measure them, and leaves that out of the total.
@@ -595,16 +600,20 @@ priv fn cmd_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.C
 priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs, std.sys.Stdio } {
     let artifact: str = ""
     let source: str = ""
+    let cert_path: str = ""
     let wanted: Option<mallow.syntax.TargetArch> = .None
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if (a == "--against" || a == "--target") && i + 1 >= args.len() {
+        if (a == "--against" || a == "--cert" || a == "--target") && i + 1 >= args.len() {
             std.sys.Stdio.eprintln("error: $a requires a value")
             return 2
         }
         if a == "--against" && source.is_empty() {
             source = args[i + 1].clone()
+            i += 1
+        } else if a == "--cert" && cert_path.is_empty() {
+            cert_path = args[i + 1].clone()
             i += 1
         } else if a == "--target" || a.starts_with("--target=") {
             let name = a.replace("--target=", "")
@@ -626,7 +635,7 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         i += 1
     }
     if artifact.is_empty() || source.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow verify <artifact> --against <src.mlw> [--target x86_64|arm64|wasm32|ptx]")
+        std.sys.Stdio.eprintln("usage: mallow verify <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]")
         return 2
     }
     if mallow.verify.is_directory_path(source) {
@@ -646,6 +655,32 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
     if wanted is .Some(t) && t != target {
         std.sys.Stdio.eprintln("REJECTED: $artifact is $format, not ${t.name()}")
         return 1
+    }
+    if !cert_path.is_empty() {
+        // An arm64 policy needs the frame layout from lowering.
+        if !(target is .X86_64) {
+            std.sys.Stdio.eprintln("error: --cert supports x86_64 ELF64 objects only; $artifact is $format")
+            return 2
+        }
+        let cert = std.sys.Fs.read(cert_path) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: failed to read '$cert_path': $kind")
+                return 1
+            }
+        }
+        let modules = match mallow.verify.load_policy_modules(source) {
+            .Ok(found) => found
+            .Err(message) => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+        if mallow.verify.check_with_cert(modules, 0, cert, bytes) is .Err(message) {
+            std.sys.Stdio.eprintln("REJECTED: $artifact does not verify against $source with $cert_path: $message")
+            return 1
+        }
+        write_stdout("LEAN VERIFIED: $artifact ($format, ${bytes.len()} bytes) against $source with $cert_path (${cert.len()} bytes)\n")
+        return 0
     }
     let ws = mallow.verify.check_workspace_paths([source.clone()], mallow.verify.WorkspaceOptions {
         target_override: .Some(target), certify: .None, deny_unsafe: true
@@ -1088,6 +1123,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let path: str = ""
     let out_path: str = ""
     let emit_kind: str = ""
+    let cert_path: str = ""
     let target_override: Option<mallow.syntax.TargetArch> = .None
     let i: u64 = 1
     while i < args.len() {
@@ -1106,6 +1142,14 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 std.sys.Stdio.eprintln("error: unsupported --emit format '$emit_kind' (expected elf|staticlib|macho|gas|asm|wasm|ptx)")
                 return 2
             }
+            i += 2
+            continue
+        } else if a == "--emit-cert" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --emit-cert requires an output path")
+                return 2
+            }
+            cert_path = args[i + 1].clone()
             i += 2
             continue
         } else if a == "-o" {
@@ -1147,7 +1191,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
         return 2
     }
     if target_override.is_none() {
@@ -1196,6 +1240,10 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error: --emit $eff_emit is incompatible with --target ${ir.target.name()}")
         return 2
     }
+    if !cert_path.is_empty() && !(ir.target is .X86_64 && eff_emit == "elf") {
+        std.sys.Stdio.eprintln("error: --emit-cert requires an x86_64 ELF64 object (--emit elf)")
+        return 2
+    }
     if ir.target is .Arm64 && has_unsafe {
         std.sys.Stdio.eprintln("error[E0701]: arm64 output requires safe procedures; '$path' or its imports contain unsafe code that Lean cannot certify")
         return 1
@@ -1206,6 +1254,38 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     }
 
     let backend = std.time.Timer.start()
+    if !cert_path.is_empty() {
+        let dest = if out_path.is_empty() { object_path(path) } else { out_path }
+        if std.path.normalize(dest) == std.path.normalize(cert_path) {
+            std.sys.Stdio.eprintln("error: --emit-cert and -o name the same file")
+            return 2
+        }
+        // Lean checks the exact object and certificate written below.
+        let checked: Result<mallow.verify.ArtifactInputs, str> = match mallow.verify.artifact_inputs(ws.modules, 0, false) {
+            .Ok(inputs) => match mallow.verify.check_artifact(inputs, inputs.object) {
+                .Ok(_) => .Ok(inputs)
+                .Err(message) => .Err(message)
+            }
+            .Err(message) => .Err(message)
+        }
+        phases.split_backend(backend.elapsed_ns(), ws.modules, 0, false)
+        let made = match checked {
+            .Ok(inputs) => inputs
+            .Err(message) => {
+                std.sys.Stdio.eprintln("error[E0701]: MachCheck failed for '$path': $message")
+                return 1
+            }
+        }
+        let count = ir.procs.filter({ pr => !(pr.kind is .Gpu) }).len()
+        if count == 0 {
+            std.sys.Stdio.eprintln("error[E0701]: no complete Lean-verified ELF64 object for '$path' (safe procedures required)")
+            return 1
+        }
+        std.sys.Stdio.eprintln("MachCheck OK: $count safe x86_64 proc(s) in '$path'")
+        if !write_binary(cert_path, made.cert) || !write_binary(dest, made.object) { return 1 }
+        write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${made.object.len()} bytes)\nok: emitted MWC1 certificate -> $cert_path (${made.cert.len()} bytes)\n")
+        return 0
+    }
     let text: str = if !(ir.target is .X86_64) && !is_text {
         let artifact = verify_target_artifact(mallow.verify.link_order(ws.modules, 0), eff_emit == "macho")
         phases.split_backend(backend.elapsed_ns(), ws.modules, 0, eff_emit == "macho")

@@ -57,7 +57,7 @@ test "Lean accepts a generated x86 certificate and object repeatedly in one proc
 test "Lean rejects a corrupted entry invariant in the certificate and object checks" {
     provide { MwCert } {
         let (policy, rep, elf) = generated_object()?
-        rep.cert_wire[92] = 8
+        rep.cert_wire[93] = 8
         let wire = check_cert_wire_inproc(policy, rep.cert_wire)
         assert wire is .Rejected && mach_check_error(wire).contains("Rejected by Lean")
         let object = check_object_wire_inproc(policy, rep.cert_wire, elf)
@@ -113,7 +113,7 @@ test "certificate and object fail closed in both directions and no external cert
             assert mallow.emit.certify_with_lean(c.ir, xm).is_err()
             assert check_object_wire_inproc(policy, rep.cert_wire, elf) is .Ok
             assert check_object_wire_inproc(policy, rep.cert_wire, mallow.emit.emit_x86_elf64(xm)?) is .Rejected
-            rep.cert_wire[92] = 8
+            rep.cert_wire[93] = 8
             assert check_object_wire_inproc(policy, rep.cert_wire, elf) is .Rejected
         }
     }
@@ -135,7 +135,7 @@ test "MWP1 closes exports, entry permissions and imports independently of MWC1" 
             assert check_cert_wire_inproc(policy.slice(0, n), wire) is .ParseError
         }
         // Change the exported name, io, export bit, rdi and a non-argument register.
-        let offsets: Vec<u64> = [30, 51, 52, 175, 170]
+        let offsets: Vec<u64> = [30, 51, 52, 176, 171]
         for off in offsets {
             let bad = wire.clone()
             bad[off] ^= 1
@@ -152,9 +152,9 @@ test "MWP1 closes exports, entry permissions and imports independently of MWC1" 
         let extra_global = wire.slice(0, 78)
         extra_global[74] = 1
         extra_global.append_move([0,0,0,0, 8,0,0,0, 1, 8,0,0,0, 0,0,0,0, 0])
-        extra_global.append_move(wire.slice(78, wire.len() - 21))
+        extra_global.append_move(wire.slice(78, wire.len() - 13))
         extra_global.append_move([1,0,0,0, 0,0,0,0])
-        extra_global.append_move(wire.slice(wire.len() - 17, wire.len()))
+        extra_global.append_move(wire.slice(wire.len() - 9, wire.len()))
         policy_rejects(policy, extra_global)
     }
 }
@@ -210,12 +210,12 @@ test "MWP1 binds exported slice mutability, length pairing and stack argument wi
         xm.procs[0].body = .Safe([.Ret])
         let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
         assert check_cert_wire_inproc(policy, rep.cert_wire) is .Ok
-        // Caller slot begins at 82, entry starts at 106, rdi cap at 189.
-        let offsets: Vec<u64> = [95, 194, 202]
+        // Caller slot begins at 82, entry starts at 107, rdi cap at 190.
+        let offsets: Vec<u64> = [95, 195, 203]
         for off in offsets {
             let bad = rep.cert_wire.clone()
             bad[off] ^= 1
-            if off == 194 { bad[off] = 3 }
+            if off == 195 { bad[off] = 3 }
             policy_rejects(policy, bad)
         }
     }
@@ -451,9 +451,10 @@ test "MWC1 checks the certificate, byte framing, instruction operands and module
         let (policy, rep) = generated_cert()?
         let wire = rep.cert_wire
         // 22-byte prefix, 9-byte table, 16-byte header, 43-byte proc header.
+        // The tag byte before the state says that it is explicit.
         let opcode: u64 = 90
-        let inv = opcode + 2
-        assert wire.len() == inv + 146 + 1
+        let inv = opcode + 3
+        assert wire.len() == inv + 138 + 1
         let bad_offsets: Vec<u64> = [6, 14, 47, 51, inv + 12, inv + 13, inv + 78, inv + 118]
         for off in bad_offsets {
             let bad = wire.clone()
@@ -471,9 +472,84 @@ test "MWC1 checks the certificate, byte framing, instruction operands and module
         for ins in malformed {
             let bad = wire.slice(0, opcode)
             mallow.isa.encode_mach_insn(mut bad, ins)
-            bad.append_move(wire.slice(inv, wire.len()))
+            bad.append_move(wire.slice(inv - 1, wire.len()))
             assert check_cert_wire_inproc(policy, bad) is .ParseError
         }
+    }
+}
+
+test "MWC1 stores states only at anchors, so straight-line code costs a tag byte per PC" {
+    provide { MwCert } {
+        let sums = ""
+        for i in 0..200 { sums.push("x = (x ^ (y + $i)) * 3; y = y + x;") }
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f(a:u64, b:u64)->u64 { lease x:u64 = a; lease y:u64 = b; $sums return x + y; }", .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let .Ok(rep) = mallow.emit.certify_with_lean(c.ir, xm) else { assert false; return }
+        assert xm.procs[0].body is .Safe(insns) && insns.len() > 800
+        let body = 0u64
+        if xm.procs[0].body is .Safe(insns) {
+            for ins in insns {
+                let one: Vec<u8> = []
+                mallow.isa.encode_mach_insn(mut one, ins)
+                body += one.len() + 1
+            }
+            // One pruned state per 33 instructions, against one per instruction.
+            assert rep.cert_wire.len() - body < insns.len() * 12
+        }
+        assert check_cert_wire_inproc(public_policy_wire(c.ir), rep.cert_wire) is .Ok
+    }
+}
+
+test "certificate joins drop a dead value that only some incoming edges can rename" {
+    provide { MwCert } {
+        // The first exit reaches the shared return with a live remainder, the
+        // others only after calls clobber it. The first edge settles early.
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            layout Store { mem_len: u64, freed: u64, }
+            inline proc gr(gs: slice<u64>, i: u64) -> u64 { if i < gs.len { return gs[i]; } return 0; }
+            inline proc gw(gs: mut slice<u64>, i: u64, v: u64) { if i < gs.len { gs[i] = v; } }
+            proc charge(n: u64, s: mut ptr<Store>, mem: mut slice<u8>, gs: mut slice<u64>) { gw(gs, 7, n); }
+            proc gs_alloc(n: u64, s: mut ptr<Store>, mem: mut slice<u8>, gs: mut slice<u64>) -> u32 { return u32(gr(gs, n) & 0xffff); }
+            export proc more_room(r: u64, now: u64, cap: u64, s: mut ptr<Store>, mem: mut slice<u8>, gs: mut slice<u64>) -> bool {
+              lease last: u64 = gr(gs, r) + gr(gs, r + 3);
+              lease b: u64 = gr(gs, r);
+              lease stay: bool = last == s.mem_len;
+              if !stay { b = (s.mem_len + 31) & 0xFFFFFFFFFFFFFFF0; }
+              if b > mem.len { return false; }
+              lease room: u64 = min(min(cap, now * 2), mem.len - b);
+              if !stay {
+                charge(gr(gs, r + 1), s, mem, gs);
+                lease left: u32 = gs_alloc(3, s, mem, gs);
+              }
+              s.mem_len = b + room;
+              return true;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        assert mallow.emit.certify_with_lean(c.ir, xm) is .Ok(_)
+    }
+}
+
+test "a derived state may bound a scaled index more tightly than the stored one" {
+    provide { MwCert } {
+        // Lean multiplies the constant interval. The certificate does not.
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            layout Ctx { base: u32, }
+            inline proc n() -> u64 { return 257; }
+            inline proc put(a: mut slice<u64>, i: u64, v: u64) { if i < a.len { a[i] = v; } }
+            export proc mset(k: u64, v: u64, cx: ptr<Ctx>, a: mut slice<u64>) {
+              lease p: u64 = k * 5 + (u64(cx.base) + n() * 10);
+              put(a, p, v);
+              put(a, p + 1, v);
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        assert mallow.emit.certify_with_lean(c.ir, xm) is .Ok(_)
     }
 }
 
@@ -863,7 +939,7 @@ test "Lean object acceptance requires the proof even when code and policy match"
         xm.procs[0].body = .Safe([.Ret])
         let elf = mallow.emit.emit_x86_elf64(xm)?
         assert check_object_wire_inproc(policy, report.cert_wire, elf) is .Ok
-        report.cert_wire[92] = 8
+        report.cert_wire[93] = 8
         assert check_object_wire_inproc(policy, report.cert_wire, elf) is .Rejected
         report.cert_wire[0] = 0
         assert check_object_wire_inproc(policy, report.cert_wire, elf) is .ParseError

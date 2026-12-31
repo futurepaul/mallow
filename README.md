@@ -75,6 +75,7 @@ Then try this prompt with your coding agent.
 | [`find_byte.mlw`](examples/find_byte.mlw) | A `distinct` type, exhaustive `match` and a bounded return value |
 | [`hello_add_bytes.mlw`](examples/hello_add_bytes.mlw), [`vector_clipf.mlw`](examples/vector_clipf.mlw) | Masked AVX-512 tails for bytes and floats |
 | [`paeth_select.mlw`](examples/paeth_select.mlw) | A branchless PNG predictor proved equal to its reference |
+| [Design principles](docs/principles.md) | Bottom-up safety, Lean cascades, 1-to-1 structured assembly |
 | [Porting guide](docs/porting.md) | How to add an OS, instruction set or architecture |
 | [Wishlist](WISHLIST.md) | What we want to prove or build next |
 

@@ -82,7 +82,7 @@ def matrix : ObjectSpec := Id.run do
     .fp .w32 .v1 (.fma .v2 .v3 .v4), .fp .w32 .v19 (.unary .neg .v18),
     .fp .w32 .v0 (.unary .sqrt .v1), .fp .w32 .v9 (.int false .w64 .x10),
     .fp .w32 .v10 (.int true .w64 .x0), .fcvtz .w32 .w64 false .x2 .v4, .fcvtz .w32 .w64 true .x3 .v9,
-    .neon .add16b .v31 .v17 .v0, .cbz .w64 .x0 81, .cbnz .w32 .x1 (-50),
+    .neon .add .b16 .v31 .v17 .v0, .cbz .w64 .x0 81, .cbnz .w32 .x1 (-50),
     .tbnz63 .x9 79, .b (-52), .brk 1]
   for op in [Alu.add,.sub,.and,.orr,.eor,.mul,.sdiv,.udiv,.lsl,.lsr,.asr] do
     code := (code.push (.alu op .w64 .x30 .x0 .x17)).push (.alu op .w32 .x19 .x29 .x4)
@@ -91,8 +91,8 @@ def matrix : ObjectSpec := Id.run do
     code := (code.push (.cset .w32 .x3 c)).push (.csel .w64 .x8 .x19 .x20 c)
   for op in [ScalarFP.fadd,.fsub,.fmul,.fdiv,.fmin,.fmax] do
     code := code.push (.fp .w32 .v17 (.binary op .v0 .v31))
-  for op in [Neon.add4s,.fadd4s,.fmin4s,.fmax4s,.fmul4s,.fmla4s] do
-    code := code.push (.neon op .v31 .v17 .v8)
+  for op in [Neon.add,.fadd,.fmin,.fmax,.fmul,.fmla] do
+    code := code.push (.neon op .s4 .v31 .v17 .v8)
   for op in [ScalarFP.fadd,.fsub,.fmul,.fdiv,.fmin,.fmax] do
     code := code.push (.fp .w64 .v17 (.binary op .v0 .v31))
   for w in [Arm64Width.w32,.w64] do
@@ -119,14 +119,13 @@ def matrix : ObjectSpec := Id.run do
   code := (code.push (.ldp .x29 .x30)).push .ret
   return { code, symbols := [⟨"probe",true,1,0,4*code.size⟩] }
 
--- The decoder accepts every matrix word except the unscaled forms and the
--- indexed vector forms, which it refuses by design.
+-- Only the unscaled forms are outside the certified subset.
 run_cmd do
   for i in matrix.code do
     let word := encodeArm64 i
     let refused := match i with
       | .mem _ _ _ off | .memF _ _ _ _ off => (off matches .unscaled _)
-      | .ldrQ _ _ off | .strQ _ _ off => !(off matches .scaled _)
+      | .ldrQ _ _ off | .strQ _ _ off => (off matches .unscaled _)
       | _ => false
     unless (decodeArm64Word word).isSome == !refused do throwError "unexpected decoding of {repr i}"
   unless decodeArm64Word 0xd4200020 matches some (.brk 1) do throwError "BRK #1 encoding differs from Clang"
@@ -161,8 +160,8 @@ run_cmd do
       .movz .w64 .x19 1 0, .movz .w64 .x18 1 0, .addImm true .w64 .sp .sp 8,
       .stp .x19 .x20, .ldp .x19 .x20, .brk 1, .b 0] do
     if accepts #[bad, .ret] then throwError "unsafe execution accepted: {repr bad}"
-  unless neonResult .add16b 0 0xff 1 == 0 && neonResult .add4s 0 0xffffffff 1 == 0 &&
-    neonResult .fmla4s 0x3f800000 0x40000000 0x40400000 == 0x40e00000 do
+  unless neonResult .add .b16 0 0xff 1 == 0 && neonResult .add .s4 0 0xffffffff 1 == 0 &&
+    neonResult .fmla .s4 0x3f800000 0x40000000 0x40400000 == 0x40e00000 do
     throwError "bad NEON lanes"
 
 open Lean in
@@ -262,7 +261,7 @@ run_cmd do
   unless check #[.stp .x19 .x20, .movz .w64 .x19 42 0, .ldp .x19 .x20, .ret] do
     throwError "universal frame rejected"
   for bad in [Arm64Insn.movz .w64 .x19 5 0, .movz .w64 .x18 0 0, .movz .w64 .x30 0 0,
-      .neon .add4s .v8 .v1 .v0, .stp .x19 .x20, .b (-1), .b 2,
+      .neon .add .s4 .v8 .v1 .v0, .stp .x19 .x20, .b (-1), .b 2,
       .alu .udiv .w64 .x0 .x0 .x1, .alu .sdiv .w32 .x0 .x0 .x1] do
     if check #[bad,.ret] then throwError "universal checker accepted {repr bad}"
   -- BRK ends a path without a RET, an epilogue or a successor. The state
@@ -444,6 +443,34 @@ example := @checkArm64ObjectStatus_const_time
 example := @decode_crypto2
 example := @decode_crypto3
 example := @decode_carry
+example := @decode_q_scaled
+example := @decode_q_index
+example := @decode_neon
+example := @decode_extractV
+example := @decode_shiftV
+
+-- A one-byte change in the extent or a permission downgrade must be
+-- visible to the machine checker, independently of source diagnostics.
+private def qAccess (write mutable : Bool) (size : Nat) (index : Bool) :=
+  let policy : Arm64Policy := {stackBytes := 0, ptrs := [⟨.reg .x0,size,mutable,false⟩]}
+  let off := if index then Offset.index .x1 false else Offset.scaled 1
+  arm64_certify policy [] #[.movz .w64 .x1 16 0,
+    if write then .strQ .v0 .x0 off else .ldrQ .v0 .x0 off, .ret]
+
+theorem q_bounds_and_permission :
+    ∀ idx, qAccess false false 32 idx = true ∧ qAccess true true 32 idx = true ∧
+      qAccess false false 31 idx = false ∧ qAccess true true 31 idx = false ∧
+      qAccess true false 32 idx = false := by decide +kernel
+
+#guard neonResult .tbl2 .b16 0 0x42 0x20100f00 0x53 == 0x42424242424242424242424200530042
+#guard neonResult .sqrdmulh .h8 0 0x8000 0x8000 == 0x7fff
+#guard neonResult .usdot .b16 1 0xff 0xff == 0xffffff02
+#guard neonResult .umlsl .b8 0 0x01 0x02 == 0xfffe
+#guard neonResult .smlal .h4 0 0xffff 0x02 == 0xfffffffe
+#guard shiftVResult .sqrshrun 0 0x7fff0040ffff 9 == 0xff0100
+#guard shiftVResult .sqrshrun2 0xabcd 0x0040 9 == (1 <<< 64) + 0xabcd
+#guard shiftVResult .uxtl 0 0xff80 8 == 0xff0080
+#guard extractResult true (1 <<< 120) 2 15 == 0x201
 
 private def secret : Arm64Policy := {stackBytes := 32, privMask := 1}
 private def selectSecret : Array Arm64Insn :=

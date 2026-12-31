@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 10764929475010588559
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 12981595484569831786
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -129,14 +129,59 @@ pub enum Arm64Ext {
 }
 
 @derive(Copy, Eq, Show)
+pub enum Arm64Lanes {
+    B8
+    H4
+    S2
+    B16
+    H8
+    S4
+    D2
+}
+
+@derive(Copy, Eq, Show)
 pub enum Arm64Neon {
-    Add16b
-    Add4s
-    Fadd4s
-    Fmin4s
-    Fmax4s
-    Fmul4s
-    Fmla4s
+    Add
+    Sub
+    Eor
+    Orr
+    And
+    Fadd
+    Fmin
+    Fmax
+    Fmul
+    Fmla
+    Tbl
+    Tbl2
+    Zip1
+    Zip2
+    Uzp1
+    Uzp2
+    Trn1
+    Trn2
+    Umull
+    Umull2
+    Umlal
+    Umlsl
+    Smlal
+    Sqrdmulh
+    Urhadd
+    Uqadd
+    Uqsub
+    Uabd
+    Umin
+    Umax
+    Cmhi
+    Bsl
+    Udot
+    Usdot
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arm64VShift {
+    Sqrshrun
+    Sqrshrun2
+    Uxtl
 }
 
 @derive(Copy, Eq, Show)
@@ -272,7 +317,9 @@ pub enum Arm64Insn {
     Fcmp { w: Arm64Width, n: Arm64VReg, m: Option<Arm64VReg> }
     FromF { w: Arm64Width, d: Arm64Reg, n: Arm64VReg }
     Fcvtz { w: Arm64Width, iw: Arm64Width, unsigned: bool, d: Arm64Reg, n: Arm64VReg }
-    Neon { op: Arm64Neon, d: Arm64VReg, n: Arm64VReg, m: Arm64VReg }
+    Neon { op: Arm64Neon, arr: Arm64Lanes, d: Arm64VReg, n: Arm64VReg, m: Arm64VReg }
+    ExtractV { full: bool, d: Arm64VReg, n: Arm64VReg, m: Arm64VReg, k: u32 }
+    ShiftV { op: Arm64VShift, d: Arm64VReg, n: Arm64VReg, imm: u32 }
     Bitop { op: Arm64BitOp, w: Arm64Width, d: Arm64Reg, n: Arm64Reg }
     Vec8 { op: Arm64Vec8, d: Arm64VReg, n: Arm64VReg }
 }
@@ -450,16 +497,107 @@ priv fn Arm64Carry.opcode(x: Arm64Carry) -> u32 {
     }
 }
 
+pub fn Arm64Lanes.bits(x: Arm64Lanes) -> u32 {
+    match x {
+        .B8 | .B16 => 8u32
+        .H4 | .H8 => 16u32
+        .S2 | .S4 => 32u32
+        .D2 => 64u32
+    }
+}
+
+pub fn Arm64Lanes.full(x: Arm64Lanes) -> bool {
+    match x {
+        .B8 | .H4 | .S2 => false
+        .B16 | .H8 | .S4 | .D2 => true
+    }
+}
+
+priv fn Arm64Lanes.encode(x: Arm64Lanes) -> u32 {
+    match x {
+        .B8 => 0u32
+        .H4 => 0x400000u32
+        .S2 => 0x800000u32
+        .B16 => 0x40000000u32
+        .H8 => 0x40400000u32
+        .S4 => 0x40800000u32
+        .D2 => 0x40c00000u32
+    }
+}
+
 priv fn Arm64Neon.opcode(x: Arm64Neon) -> u32 {
     match x {
-        .Add16b => 0x4e208400u32
-        .Add4s => 0x4ea08400u32
-        .Fadd4s => 0x4e20d400u32
-        .Fmin4s => 0x4ea0f400u32
-        .Fmax4s => 0x4e20f400u32
-        .Fmul4s => 0x6e20dc00u32
-        .Fmla4s => 0x4e20cc00u32
+        .Add => 0xe208400u32
+        .Sub => 0x2e208400u32
+        .Eor => 0x2e201c00u32
+        .Orr => 0xea01c00u32
+        .And => 0xe201c00u32
+        .Fadd => 0xe20d400u32
+        .Fmin => 0xea0f400u32
+        .Fmax => 0xe20f400u32
+        .Fmul => 0x2e20dc00u32
+        .Fmla => 0xe20cc00u32
+        .Tbl => 0xe000000u32
+        .Tbl2 => 0xe002000u32
+        .Zip1 => 0xe003800u32
+        .Zip2 => 0xe007800u32
+        .Uzp1 => 0xe001800u32
+        .Uzp2 => 0xe005800u32
+        .Trn1 => 0xe002800u32
+        .Trn2 => 0xe006800u32
+        .Umull | .Umull2 => 0x2e20c000u32
+        .Umlal => 0x2e208000u32
+        .Umlsl => 0x2e20a000u32
+        .Smlal => 0xe208000u32
+        .Sqrdmulh => 0x2e20b400u32
+        .Urhadd => 0x2e201400u32
+        .Uqadd => 0x2e200c00u32
+        .Uqsub => 0x2e202c00u32
+        .Uabd => 0x2e207400u32
+        .Umin => 0x2e206c00u32
+        .Umax => 0x2e206400u32
+        .Cmhi => 0x2e203400u32
+        .Bsl => 0x2e601c00u32
+        .Udot => 0x2e809400u32
+        .Usdot => 0xe809c00u32
     }
+}
+
+priv fn Arm64Neon.tagBits(op: Arm64Neon, a: Arm64Lanes) -> u32 {
+    Arm64Neon.opcode(op) | (if (Arm64Neon.Fadd == op || Arm64Neon.Fmin == op || Arm64Neon.Fmax == op || Arm64Neon.Fmul == op || Arm64Neon.Fmla == op) { 0x40000000u32 } else { Arm64Lanes.encode(a) })
+}
+
+pub fn Arm64Neon.valid(op: Arm64Neon, a: Arm64Lanes) -> bool {
+    match op {
+        .Add | .Sub | .Zip1 | .Zip2 | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Uqadd | .Uqsub | .Cmhi => true
+        .Eor | .Orr | .And | .Tbl | .Tbl2 | .Bsl | .Udot | .Usdot => (Arm64Lanes.bits(a) == 8u32)
+        .Fadd | .Fmin | .Fmax | .Fmul | .Fmla => (a == Arm64Lanes.S4)
+        .Umull | .Umlal | .Umlsl | .Smlal => !Arm64Lanes.full(a)
+        .Umull2 => (Arm64Lanes.full(a) && (a != Arm64Lanes.D2))
+        .Sqrdmulh => ((Arm64Lanes.bits(a) == 16u32) || (Arm64Lanes.bits(a) == 32u32))
+        .Urhadd | .Uabd | .Umin | .Umax => (a != Arm64Lanes.D2)
+    }
+}
+
+pub fn Arm64Neon.readsDst(x: Arm64Neon) -> bool {
+    match x {
+        .Add | .Sub | .Eor | .Orr | .And | .Fadd | .Fmin | .Fmax | .Fmul | .Tbl | .Tbl2 | .Zip1 | .Zip2
+        | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Umull | .Umull2 | .Sqrdmulh | .Urhadd | .Uqadd | .Uqsub
+        | .Uabd | .Umin | .Umax | .Cmhi => false
+        .Fmla | .Umlal | .Umlsl | .Smlal | .Bsl | .Udot | .Usdot => true
+    }
+}
+
+priv fn Arm64VShift.opcode(x: Arm64VShift) -> u32 {
+    match x {
+        .Sqrshrun => 0x2f008c00u32
+        .Sqrshrun2 => 0x6f008c00u32
+        .Uxtl => 0x2f00a400u32
+    }
+}
+
+priv fn Arm64VShift.valid(op: Arm64VShift, imm: u32) -> bool {
+    (if (op == Arm64VShift.Uxtl) { ((imm == 8u32) || (imm == 16u32) || (imm == 32u32)) } else { (7u32 < imm) })
 }
 
 priv fn Arm64BitOp.opcode(w: Arm64Width, x: Arm64BitOp) -> u32 {
@@ -603,7 +741,9 @@ priv fn arm64_word(x: Arm64Insn) -> u32 {
         })
         .FromF { w, d, n } => (0x1e260000u32 | Arm64Width.ft(w) | Arm64Width.sf(w) | Arm64Reg.code(d) | (Arm64VReg.code(n) << 5u32))
         .Fcvtz { w, iw, unsigned, d, n } => ((if unsigned { 0x1e390000u32 } else { 0x1e380000u32 }) | Arm64Width.ft(w) | Arm64Width.sf(iw) | Arm64Reg.code(d) | (Arm64VReg.code(n) << 5u32))
-        .Neon { op, d, n, m } => (Arm64Neon.opcode(op) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32) | (Arm64VReg.code(m) << 16u32))
+        .Neon { op, arr, d, n, m } => (Arm64Neon.tagBits(op, arr) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32) | (Arm64VReg.code(m) << 16u32))
+        .ExtractV { full, d, n, m, k } => ((if full { 0x6e000000u32 } else { 0x2e000000u32 }) | (k << 11u32) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32) | (Arm64VReg.code(m) << 16u32))
+        .ShiftV { op, d, n, imm } => (Arm64VShift.opcode(op) | (imm << 16u32) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32))
         .Bitop { op, w, d, n } => (Arm64Width.sf(w) | Arm64BitOp.opcode(w, op) | Arm64Reg.code(d) | (Arm64Reg.code(n) << 5u32))
         .Vec8 { op, d, n } => (Arm64Vec8.opcode(op) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32))
     }
@@ -619,7 +759,7 @@ priv fn Arm64Offset.valid(x: Arm64Offset) -> bool {
 priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
     match x {
         .Crypto2 { .. } | .Crypto3 { .. } | .B { .. } | .BCond { .. } | .Bl { .. } | .Ret | .Brk { .. }
-        | .Fcmp { .. } | .Neon { .. } | .Vec8 { .. } => true
+        | .Fcmp { .. } | .Vec8 { .. } => true
         .Carry { d, n, m, .. } | .Csel { d, n, m, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp)
         .Tb { n, .. } | .TstByte { n } | .Cbz { n, .. } | .Cbnz { n, .. } | .Tbnz63 { n, .. } => (n != Arm64Reg.Sp)
         .Alu { op, w, d, n, m } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && ((op != Arm64Alu.Umulh) || (w == Arm64Width.W64)))
@@ -642,6 +782,9 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
             .Unary { .. } | .Binary { .. } | .Fma { .. } | .Select { .. } => true
             .Bits { n } | .Int { n, .. } => (n != Arm64Reg.Sp)
         }
+        .Neon { op, arr, .. } => Arm64Neon.valid(op, arr)
+        .ExtractV { full, k, .. } => (full || (k < 8u32))
+        .ShiftV { op, imm, .. } => Arm64VShift.valid(op, imm)
     }
 }
 
@@ -669,6 +812,8 @@ priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
         .B { delta } => delta < 67108864
         .BCond { delta, .. } | .Cbz { delta, .. } | .Cbnz { delta, .. } => delta < 524288
         .Tbnz63 { delta, .. } => delta < 16384
+        .ExtractV { k, .. } => k < 16
+        .ShiftV { imm, .. } => imm < 64
     }
 }
 
@@ -763,13 +908,48 @@ pub fn Arm64Ext.name(x: Arm64Ext) -> str {
 
 pub fn Arm64Neon.name(x: Arm64Neon) -> str {
     match x {
-        .Add16b => "add16b"
-        .Add4s => "add4s"
-        .Fadd4s => "fadd4s"
-        .Fmin4s => "fmin4s"
-        .Fmax4s => "fmax4s"
-        .Fmul4s => "fmul4s"
-        .Fmla4s => "fmla4s"
+        .Add => "add"
+        .Sub => "sub"
+        .Eor => "eor"
+        .Orr => "orr"
+        .And => "and"
+        .Fadd => "fadd"
+        .Fmin => "fmin"
+        .Fmax => "fmax"
+        .Fmul => "fmul"
+        .Fmla => "fmla"
+        .Tbl => "tbl"
+        .Tbl2 => "tbl2"
+        .Zip1 => "zip1"
+        .Zip2 => "zip2"
+        .Uzp1 => "uzp1"
+        .Uzp2 => "uzp2"
+        .Trn1 => "trn1"
+        .Trn2 => "trn2"
+        .Umull => "umull"
+        .Umull2 => "umull2"
+        .Umlal => "umlal"
+        .Umlsl => "umlsl"
+        .Smlal => "smlal"
+        .Sqrdmulh => "sqrdmulh"
+        .Urhadd => "urhadd"
+        .Uqadd => "uqadd"
+        .Uqsub => "uqsub"
+        .Uabd => "uabd"
+        .Umin => "umin"
+        .Umax => "umax"
+        .Cmhi => "cmhi"
+        .Bsl => "bsl"
+        .Udot => "udot"
+        .Usdot => "usdot"
+    }
+}
+
+pub fn Arm64VShift.name(x: Arm64VShift) -> str {
+    match x {
+        .Sqrshrun => "sqrshrun"
+        .Sqrshrun2 => "sqrshrun2"
+        .Uxtl => "uxtl"
     }
 }
 
@@ -997,13 +1177,49 @@ pub fn arm64_ext(name: str) -> Option<Arm64Ext> {
 
 pub fn arm64_neon(name: str) -> Option<Arm64Neon> {
     match name {
-        "add16b" => .Some(.Add16b)
-        "add4s" => .Some(.Add4s)
-        "fadd4s" => .Some(.Fadd4s)
-        "fmin4s" => .Some(.Fmin4s)
-        "fmax4s" => .Some(.Fmax4s)
-        "fmul4s" => .Some(.Fmul4s)
-        "fmla4s" => .Some(.Fmla4s)
+        "add" => .Some(.Add)
+        "sub" => .Some(.Sub)
+        "eor" => .Some(.Eor)
+        "orr" => .Some(.Orr)
+        "and" => .Some(.And)
+        "fadd" => .Some(.Fadd)
+        "fmin" => .Some(.Fmin)
+        "fmax" => .Some(.Fmax)
+        "fmul" => .Some(.Fmul)
+        "fmla" => .Some(.Fmla)
+        "tbl" => .Some(.Tbl)
+        "tbl2" => .Some(.Tbl2)
+        "zip1" => .Some(.Zip1)
+        "zip2" => .Some(.Zip2)
+        "uzp1" => .Some(.Uzp1)
+        "uzp2" => .Some(.Uzp2)
+        "trn1" => .Some(.Trn1)
+        "trn2" => .Some(.Trn2)
+        "umull" => .Some(.Umull)
+        "umull2" => .Some(.Umull2)
+        "umlal" => .Some(.Umlal)
+        "umlsl" => .Some(.Umlsl)
+        "smlal" => .Some(.Smlal)
+        "sqrdmulh" => .Some(.Sqrdmulh)
+        "urhadd" => .Some(.Urhadd)
+        "uqadd" => .Some(.Uqadd)
+        "uqsub" => .Some(.Uqsub)
+        "uabd" => .Some(.Uabd)
+        "umin" => .Some(.Umin)
+        "umax" => .Some(.Umax)
+        "cmhi" => .Some(.Cmhi)
+        "bsl" => .Some(.Bsl)
+        "udot" => .Some(.Udot)
+        "usdot" => .Some(.Usdot)
+        _ => .None
+    }
+}
+
+pub fn arm64_vshift(name: str) -> Option<Arm64VShift> {
+    match name {
+        "sqrshrun" => .Some(.Sqrshrun)
+        "sqrshrun2" => .Some(.Sqrshrun2)
+        "uxtl" => .Some(.Uxtl)
         _ => .None
     }
 }

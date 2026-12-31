@@ -648,6 +648,14 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     guard (n ≠ .xzr)
     let pl ← place p a n (k.toNat*16) 16 true
     return a.wrote pl 16 .top
+  | .ldrQ t n (.index m scale) => do
+    guard (n ≠ .xzr ∧ t ∉ savedV)
+    let _ ← placeIndex p a n m (if scale then 16 else 1) 16 false
+    return a
+  | .strQ _ n (.index m scale) => do
+    guard (n ≠ .xzr)
+    let pl ← placeIndex p a n m (if scale then 16 else 1) 16 true
+    return a.wrote pl 16 .top
   | .memF w store t n (.scaled k) => do
     let size := w.bits/8
     guard (n ≠ .xzr ∧ (store = true ∨ t ∉ savedV))
@@ -663,7 +671,8 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     put a d (if w = .w32 then .bits .u32Any .u32Any else maddVal sub w (a.reg n) (a.reg m) (a.reg r))
   | .fcmp .. | .tst .. | .tstByte .. | .cmp .w32 .. | .cmpImm .w32 .. => some {a with cmp := none}
   | .carry _ d .. => put {a with cmp := none} d .top
-  | .crypto2 _ d .. | .crypto3 _ d .. | .fp _ d _ | .neon _ d .. | .vec8 _ d _ => if d ∈ savedV then none else some a
+  | .crypto2 _ d .. | .crypto3 _ d .. | .fp _ d _ | .vec8 _ d _
+  | .neon _ _ d .. | .extractV _ d .. | .shiftV _ d .. => if d ∈ savedV then none else some a
   | .stp u v => pushPair p a u v
   | .ldp u v => popPair a u v
   | _ => none
@@ -879,7 +888,7 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
   case carry =>
     simp [DivSafe,step,guard,valid]
     exact (ht.setCmp (c := none) trivial).putX (v := .top) trivial ok
-  case crypto2 | crypto3 | neon | fp | vec8 =>
+  case crypto2 | crypto3 | neon | extractV | shiftV | fp | vec8 =>
     split at ok
     · contradiction
     simp at ok
@@ -934,15 +943,21 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     · exact ⟨rfl,ht.wrote wf he span fun _ => trivial⟩
   case ldrQ t n off =>
     cases off <;> simp [guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨⟨nb,hd⟩,⟨pl,good⟩,rfl⟩ := ok
-    have ⟨addr,_⟩ := scaled_sound wf he h nb good
-    simp [DivSafe,step,guard,valid,addr]
-    exact ⟨rfl,ht.putQ hd⟩
+    all_goals obtain ⟨⟨nb,hd⟩,⟨pl,good⟩,rfl⟩ := ok
+    · have ⟨addr,_⟩ := scaled_sound wf he h nb good
+      simp [DivSafe,step,guard,valid,addr]
+      exact ⟨rfl,ht.putQ hd⟩
+    · have ⟨addr,_⟩ := index_sound wf he h nb (by decide) good
+      simp [DivSafe,step,guard,valid,addr]
+      exact ⟨rfl,ht.putQ hd⟩
   case strQ t n off =>
     cases off <;> simp [guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨nb,pl,good,rfl⟩ := ok
-    have ⟨addr,span⟩ := scaled_sound wf he h nb good
-    simp [DivSafe,step,guard,valid,addr]
-    exact ⟨rfl,ht.wrote wf he span fun _ => trivial⟩
+    all_goals obtain ⟨nb,pl,good,rfl⟩ := ok
+    · have ⟨addr,span⟩ := scaled_sound wf he h nb good
+      simp [DivSafe,step,guard,valid,addr]
+      exact ⟨rfl,ht.wrote wf he span fun _ => trivial⟩
+    · have ⟨addr,span⟩ := index_sound wf he h nb (by decide) good
+      simp [DivSafe,step,guard,valid,addr]
+      exact ⟨rfl,ht.wrote wf he span fun _ => trivial⟩
 
 end MallowCert.Arm64

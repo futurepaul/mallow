@@ -490,13 +490,16 @@ priv fn assign_abi_params(
                 loc
                 aux_loc: .Some(aux)
             })
-        } else if p.ty.is_float() {
+        } else if p.ty.is_float() || (target is .Arm64 && p.ty is .Prim(.V128)) {
             // SysV SSE slots are independent of all six integer argument slots.
             if fp_reg < max_fp_regs {
                 let r = fp_reg
                 fp_reg += 1
                 out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc: .Reg(r), aux_loc: .None })
             } else {
+                if target is .Arm64 && p.ty is .Prim(.V128) {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", lo.cur_span, "v128 requires an available AAPCS64 vector argument register"))
+                }
                 let s0 = stack_off
                 stack_off += 8
                 out.push(IrParam { name: p.name, ty: p.ty, val: vid, loc: .StackArg(s0), aux_loc: .None })
@@ -774,10 +777,11 @@ priv fn join_guard(mut lo: ProcLowerer, move exits: Vec<Exit>, carried: Vec<str>
     Outcome { exits, locals }
 }
 
-// Safe x86 instructions write vector leases in place. A lease keeps one value
+// Safe SIMD instructions write vector leases in place. A lease keeps one value
 // id for life, so branches and loops need no join for it.
 priv fn in_place(lo: ProcLowerer, ty: IrType) -> bool {
-    lo.target is .X86_64 && !(lo.proc_kind is .Unsafe) && ty is .Prim(.V128 | .V256 | .V512)
+    !(lo.proc_kind is .Unsafe) && ((lo.target is .X86_64 && ty is .Prim(.V128 | .V256 | .V512))
+        || (lo.target is .Arm64 && ty is .Prim(.V128)))
 }
 
 priv fn copy_register(mut lo: ProcLowerer, dst: ValId, src: ValId, sp: mallow.diag.Span) {
@@ -790,7 +794,11 @@ priv fn copy_register(mut lo: ProcLowerer, dst: ValId, src: ValId, sp: mallow.di
     if dst == src { return }
     let to = vector_key(lo.vals[dst.idx.to_u64()].name, dst)
     let from = vector_key(lo.vals[src.idx.to_u64()].name, src)
-    emit_op(mut lo, .SimdPure { mnemonic: "vmovaps", operands: [to, from] })
+    if lo.target is .Arm64 {
+        emit_op(mut lo, .SimdPure { mnemonic: "mov", operands: ["${to}.16b", "${from}.16b"] })
+    } else {
+        emit_op(mut lo, .SimdPure { mnemonic: "vmovaps", operands: [to, from] })
+    }
 }
 
 // `lease name: T = .alias(x);` names the lease `x` again after checking its type.
@@ -4645,6 +4653,40 @@ priv fn lower_safe_x86_asm(
     false
 }
 
+// Resolve the lexical identity of each vector before the scope disappears.
+// SIMD addresses use the same byte displacement and index proof as vmovdqu.
+priv fn lower_neon(mut lo: ProcLowerer, mnemonic: str, operands: Vec<str>) -> bool {
+    if mnemonic == "ldr" || mnemonic == "str" {
+        if operands.len() != 2 || !lo.locals.contains(operands[0]) || !operands[1].starts_with("[") { return false }
+        let raw = operands[1].replace(", #", " + ").replace("+ #", "+ ")
+        let .Some((base, index, scale, disp, _)) = parse_simd_mem_operand(lo, raw) else { return false }
+        if !(val_type(lo, base) is .Slice { .. } | .Ptr { .. }) || lo.views.contains(base.idx) { return false }
+        if index is .Some(i) && !(val_type(lo, i) is .Prim(.U64 | .U32)) { return false }
+        let vec = vector_operand(lo, operands[0])
+        if mnemonic == "ldr" {
+            emit_op(mut lo, .SimdLoad { mnemonic: "ldr", dst_vec: vec, lhs_vec: .None, mask: .None, zeroing: false,
+                aligned: false, bytes: 16, base, index, scale, disp })
+        } else {
+            emit_op(mut lo, .SimdStore { mnemonic: "str", src_vec: vec, mask: .None, aligned: false, bytes: 16, base, index, scale, disp })
+        }
+        return true
+    }
+    let .Some(parts) = mallow.isa.arm64_neon_parts(mnemonic, operands) else { return false }
+    let resolved: Vec<str> = []
+    let regs: Vec<mallow.isa.Arm64VReg> = []
+    for part in parts {
+        if part.starts_with("#") { resolved.push(part.clone()); continue }
+        let pair = part.split(".")
+        if pair.len() != 2 || !(lo.locals.get_cloned(pair[0]) is .Some(v) && val_type(lo, v) is .Prim(.V128)) { return false }
+        resolved.push("${vector_operand(lo, pair[0])}.${pair[1]}")
+        // Consecutive placeholders for checking the shape before allocation.
+        regs.push(mallow.isa.arm64_vreg(regs.len().to_u8()) ?? .V0)
+    }
+    if mallow.isa.arm64_neon_insn(mnemonic, resolved, regs).is_none() { return false }
+    emit_op(mut lo, .SimdPure { mnemonic: mnemonic.clone(), operands: resolved })
+    true
+}
+
 priv fn arm64_bit_asm(mnemonic: str) -> bool {
     mnemonic == "rev" || mnemonic == "rev16" || mnemonic == "clz" || mnemonic == "rbit"
 }
@@ -4657,6 +4699,12 @@ priv fn lower_safe_arm64_asm(
     operands: Vec<str>,
     sp: mallow.diag.Span
 ) -> bool {
+    if !operands.is_empty() && lo.locals.get_cloned(operands[0].split(".")[0]) is .Some(v) && val_type(lo, v) is .Prim(.V128) {
+        if !lower_neon(mut lo, mnemonic, operands) {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid NEON operands or lane arrangement for '$mnemonic'"))
+        }
+        return true
+    }
     if !arm64_bit_asm(mnemonic) || operands.len() != 2 { return false }
     let name = operands[0].trim()
     let .Some(old) = lo.locals.get_cloned(name) else { return false }

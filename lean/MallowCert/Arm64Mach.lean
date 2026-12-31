@@ -87,14 +87,73 @@ def Ext.opcode : Ext → UInt32
   | .uxtb => 0x53001c00 | .uxth => 0x53003c00
   | .sxtb => 0x93401c00 | .sxth => 0x93403c00 | .sxtw => 0x93407c00
 
+/-- Arrangement of the last source. Widening instructions use Q to select
+    the source half. The other operations use Q for the vector length. -/
+inductive Lanes where
+  | b8 | h4 | s2 | b16 | h8 | s4 | d2
+  deriving DecidableEq, Repr
+
+def Lanes.bits : Lanes → Nat
+  | .b8 | .b16 => 8 | .h4 | .h8 => 16 | .s2 | .s4 => 32 | .d2 => 64
+
+def Lanes.full : Lanes → Bool
+  | .b8 | .h4 | .s2 => false | _ => true
+
+def Lanes.encode : Lanes → UInt32
+  | .b8 => 0 | .h4 => 0x400000 | .s2 => 0x800000
+  | .b16 => 0x40000000 | .h8 => 0x40400000 | .s4 => 0x40800000 | .d2 => 0x40c00000
+
 inductive Neon where
-  | add16b | add4s | fadd4s | fmin4s | fmax4s | fmul4s | fmla4s
-  deriving BEq, Repr
+  | add | sub | eor | orr | and | fadd | fmin | fmax | fmul | fmla
+  | tbl | tbl2 | zip1 | zip2 | uzp1 | uzp2 | trn1 | trn2
+  | umull | umull2 | umlal | umlsl | smlal | sqrdmulh
+  | urhadd | uqadd | uqsub | uabd | umin | umax | cmhi | bsl | udot | usdot
+  deriving DecidableEq, Repr
 
 def Neon.opcode : Neon → UInt32
-  | .add16b => 0x4e208400 | .add4s => 0x4ea08400
-  | .fadd4s => 0x4e20d400 | .fmin4s => 0x4ea0f400
-  | .fmax4s => 0x4e20f400 | .fmul4s => 0x6e20dc00 | .fmla4s => 0x4e20cc00
+  | .add => 0x0e208400 | .sub => 0x2e208400
+  | .eor => 0x2e201c00 | .orr => 0x0ea01c00 | .and => 0x0e201c00
+  | .fadd => 0x0e20d400 | .fmin => 0x0ea0f400 | .fmax => 0x0e20f400
+  | .fmul => 0x2e20dc00 | .fmla => 0x0e20cc00
+  | .tbl => 0x0e000000 | .tbl2 => 0x0e002000
+  | .zip1 => 0x0e003800 | .zip2 => 0x0e007800
+  | .uzp1 => 0x0e001800 | .uzp2 => 0x0e005800
+  | .trn1 => 0x0e002800 | .trn2 => 0x0e006800
+  | .umull | .umull2 => 0x2e20c000
+  | .umlal => 0x2e208000 | .umlsl => 0x2e20a000 | .smlal => 0x0e208000
+  | .sqrdmulh => 0x2e20b400 | .urhadd => 0x2e201400
+  | .uqadd => 0x2e200c00 | .uqsub => 0x2e202c00 | .uabd => 0x2e207400
+  | .umin => 0x2e206c00 | .umax => 0x2e206400 | .cmhi => 0x2e203400
+  | .bsl => 0x2e601c00 | .udot => 0x2e809400 | .usdot => 0x0e809c00
+
+def Neon.valid (op : Neon) (a : Lanes) : Bool :=
+  match op with
+  | .eor | .orr | .and | .tbl | .tbl2 | .bsl | .udot | .usdot => a.bits == 8
+  | .fadd | .fmin | .fmax | .fmul | .fmla => a == .s4
+  | .umull | .umlal | .umlsl | .smlal => !a.full
+  | .umull2 => a.full && a != .d2
+  | .sqrdmulh => a.bits == 16 || a.bits == 32
+  | .urhadd | .uabd | .umin | .umax => a != .d2
+  | _ => true
+
+def Neon.tagBits (op : Neon) (a : Lanes) : UInt32 :=
+  op.opcode ||| (if [Neon.fadd,.fmin,.fmax,.fmul,.fmla].contains op then (0x40000000 : UInt32) else a.encode)
+
+def Neon.readsDst : Neon → Bool
+  | .fmla | .umlal | .umlsl | .smlal | .bsl | .udot | .usdot => true
+  | _ => false
+
+/-- immh:immb encodes twice the destination width minus the right shift.
+    UXTL is USHLL with a zero left shift. -/
+inductive VShift where
+  | sqrshrun | sqrshrun2 | uxtl
+  deriving DecidableEq, Repr
+
+def VShift.opcode : VShift → UInt32
+  | .sqrshrun => 0x2f008c00 | .sqrshrun2 => 0x6f008c00 | .uxtl => 0x2f00a400
+
+def VShift.valid (op : VShift) (imm : BitVec 6) : Bool :=
+  if op == .uxtl then imm.toNat == 8 || imm.toNat == 16 || imm.toNat == 32 else 7 < imm.toNat
 
 /-- One-source bit operations on a general register. REV16 swaps the bytes
     of each halfword. TZCNT is RBIT followed by CLZ. -/
@@ -241,7 +300,9 @@ inductive Arm64Insn where
   | fcmp (w : Arm64Width) (n : Arm64VReg) (m : Option Arm64VReg)
   | fromF (w : Arm64Width) (d : Arm64Reg) (n : Arm64VReg)
   | fcvtz (w iw : Arm64Width) (unsigned : Bool) (d : Arm64Reg) (n : Arm64VReg)
-  | neon (op : Neon) (d n m : Arm64VReg)
+  | neon (op : Neon) (arr : Lanes) (d n m : Arm64VReg)
+  | extractV (full : Bool) (d n m : Arm64VReg) (k : BitVec 4)
+  | shiftV (op : VShift) (d n : Arm64VReg) (imm : BitVec 6)
   | bitop (op : BitOp) (w : Arm64Width) (d n : Arm64Reg)
   | vec8 (op : Vec8) (d n : Arm64VReg)
   deriving Repr
@@ -307,7 +368,10 @@ def encodeArm64 : Arm64Insn → UInt32
   | .fromF w d n => (0x1e260000 : UInt32) ||| w.ft ||| w.sf ||| d.code ||| (n.code <<< 5)
   | .fcvtz w iw u d n => (if u then (0x1e390000 : UInt32) else 0x1e380000) |||
       w.ft ||| iw.sf ||| d.code ||| (n.code <<< 5)
-  | .neon op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+  | .neon op arr d n m => op.tagBits arr ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+  | .extractV full d n m k => (if full then (0x6e000000 : UInt32) else 0x2e000000) |||
+      (k.toNat.toUInt32 <<< 11) ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+  | .shiftV op d n imm => op.opcode ||| (imm.toNat.toUInt32 <<< 16) ||| d.code ||| (n.code <<< 5)
   | .bitop op w d n => w.sf ||| BitOp.opcode w op ||| d.code ||| (n.code <<< 5)
   | .vec8 op d n => op.opcode ||| d.code ||| (n.code <<< 5)
 
@@ -337,12 +401,15 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .cmpImm _ n _ => n != .xzr
   | .mem _ t n off => t != .sp && n != .xzr && off.valid
   | .ldrQ _ n off | .strQ _ n off | .memF _ _ _ n off => n != .xzr && off.valid
-  | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .fp .. | .fcmp .. | .neon .. | .vec8 .. => true
+  | .neon op arr .. => op.valid arr
+  | .extractV full _ _ _ k => full || k.toNat < 8
+  | .shiftV op _ _ imm => op.valid imm
+  | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .fp .. | .fcmp .. | .vec8 .. => true
 
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 10764929475010588559
+def arm64SchemaFingerprint : UInt64 := 12981595484569831786
 
 
 def vecRegs : List Arm64VReg :=
@@ -359,6 +426,29 @@ private def field (k : Nat) (x : UInt32) := (x.toNat >>> k) &&& 31
 private def vrAt (k : Nat) := vecRegs[k]?.getD .v0
 private def xrAt (k : Nat) := xr[k]?.getD .xzr
 
+private inductive VideoTag where
+  | lanes (op : Neon) (arr : Lanes)
+  | extract (full : Bool) (k : BitVec 4)
+  | shift (op : VShift)
+  deriving DecidableEq
+
+private def videoTag (key : Nat) : Option VideoTag := do
+  if key &&& 0xbfff87ff == 0x2e000000 then
+    return .extract (key >>> 30 == 1) (BitVec.ofNat 4 (key >>> 11))
+  if let some op := [VShift.uxtl,.sqrshrun,.sqrshrun2].find? (·.opcode.toNat == key &&& 0xffdfffff) then
+    return .shift op
+  let ops := [Neon.add,.sub,.eor,.orr,.and,.fadd,.fmin,.fmax,.fmul,.fmla,
+    .tbl,.tbl2,.zip1,.zip2,.uzp1,.uzp2,.trn1,.trn2,.umull,.umull2,.umlal,.umlsl,.smlal,
+    .sqrdmulh,.urhadd,.uqadd,.uqsub,.uabd,.umin,.umax,.cmhi,.bsl,.udot,.usdot]
+  -- Filter by the fixed bits first, then compare the complete encoding.
+  ops.findSome? fun op => do
+    guard (op.opcode.toNat &&& 0xbf3fffff == key &&& 0xbf3fffff)
+    let a ← [Lanes.b8,.h4,.s2,.b16,.h8,.s4,.d2].find? fun a =>
+      op.valid a && (op.tagBits a).toNat == key
+    return .lanes op a
+
+private def imm6 (x : UInt32) := BitVec.ofNat 6 (x.toNat >>> 16)
+
 private def extCandidate (w : UInt32) : Option Arm64Insn := do
   let d := field 0 w
   let n := field 5 w
@@ -368,13 +458,31 @@ private def extCandidate (w : UInt32) : Option Arm64Insn := do
     return .crypto2 op (vrAt d) (vrAt n)
   if let some op := [Crypto3.pmull,.pmull2,.sha256h,.sha256h2,.sha256su1].find? (tag ·.opcode == key) then
     return .crypto3 op (vrAt d) (vrAt n) (vrAt m)
-  let op ← [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == key)
-  return .carry op (xrAt d) (xrAt n) (xrAt m)
+  if let some op := [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == key) then
+    return .carry op (xrAt d) (xrAt n) (xrAt m)
+  match ← videoTag key with
+  | .lanes op arr => return .neon op arr (vrAt d) (vrAt n) (vrAt m)
+  | .extract full k => return .extractV full (vrAt d) (vrAt n) (vrAt m) k
+  | .shift op => return .shiftV op (vrAt d) (vrAt n) (imm6 w)
+
+private def baseAt (n : Nat) := if n = 31 then Arm64Reg.sp else xrAt n
+
+private def qCandidate (w : UInt32) : Arm64Insn :=
+  let t := vrAt (field 0 w)
+  let n := baseAt (field 5 w)
+  let off := if w.toNat >>> 24 = 0x3d then Offset.scaled (BitVec.ofNat 12 (w.toNat >>> 10))
+    else .index (xrAt (field 16 w)) (w.toNat &&& 0x1000 != 0)
+  if (w.toNat >>> 22) % 2 == 1 then .ldrQ t n off else .strQ t n off
+
+private def candidate (w : UInt32) : Option Arm64Insn :=
+  if w.toNat >>> 24 = 0xd4 then none
+  else if w.toNat >>> 24 = 0x3c ∨ w.toNat >>> 24 = 0x3d then some (qCandidate w)
+  else extCandidate w
 
 /-- Two-source instructions have fixed bits at Rm. Always check the full
     word, including that field. BRK belongs to the base decoder. -/
 def decodeExtension (w : UInt32) : Option Arm64Insn :=
-  (if w.toNat >>> 24 = 0xd4 then none else extCandidate w).filter
+  (candidate w).filter
     fun i => encodeArm64 i == w && i.valid
 
 private theorem tag_or (x y : UInt32) : tag (x ||| y) = tag x ||| tag y := by
@@ -427,7 +535,7 @@ theorem crypto2_roundtrip (op : Crypto2) (d n : Arm64VReg) :
     decodeExtension (encodeArm64 (.crypto2 op d n)) = some (.crypto2 op d n) := by
   apply Option.filter_eq_some_iff.mpr
   refine ⟨?_, by simp [Arm64Insn.valid]⟩
-  simp only [extCandidate, encodeArm64, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+  simp only [candidate,extCandidate, encodeArm64, UInt32.toNat_or, Nat.shiftRight_or_distrib,
     tag_or, field_or, crypto2Fields, vFields, Nat.zero_or, Nat.or_zero, ite_false]
   cases op <;> rfl
 
@@ -439,7 +547,7 @@ theorem crypto3_roundtrip (op : Crypto3) (d n m : Arm64VReg) :
     decodeExtension (encodeArm64 (.crypto3 op d n m)) = some (.crypto3 op d n m) := by
   apply Option.filter_eq_some_iff.mpr
   refine ⟨?_, by simp [Arm64Insn.valid]⟩
-  simp only [extCandidate, encodeArm64, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+  simp only [candidate,extCandidate, encodeArm64, UInt32.toNat_or, Nat.shiftRight_or_distrib,
     tag_or, field_or, crypto3Fields, vFields, Nat.zero_or, Nat.or_zero, ite_false]
   cases op <;> rfl
 
@@ -452,8 +560,152 @@ theorem carry_roundtrip (op : Carry) (d n m : Arm64Reg)
     decodeExtension (encodeArm64 (.carry op d n m)) = some (.carry op d n m) := by
   apply Option.filter_eq_some_iff.mpr
   refine ⟨?_, by simp [Arm64Insn.valid,Ne.symm hd,Ne.symm hn,Ne.symm hm]⟩
-  simp only [extCandidate, encodeArm64, r3, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+  simp only [candidate,extCandidate, encodeArm64, r3, UInt32.toNat_or, Nat.shiftRight_or_distrib,
     tag_or, field_or, carryFields, xFields d hd, xFields n hn, xFields m hm, Nat.zero_or, Nat.or_zero, ite_false]
   cases op <;> rfl
+
+/-- Prove uniqueness only on the fixed tag bits. The register fields
+    below are independent, including destructive and overlapping operands. -/
+private def videoFields (x : UInt32) (v : VideoTag) : Prop :=
+  x.toNat >>> 24 ≠ 0xd4 ∧ ¬ (x.toNat >>> 24 = 0x3c ∨ x.toNat >>> 24 = 0x3d) ∧ field 0 x = 0 ∧ field 5 x = 0 ∧
+  [Crypto2.aese,.aesmc,.sha256su0].find? (tag ·.opcode == tag x) = none ∧
+  [Crypto3.pmull,.pmull2,.sha256h,.sha256h2,.sha256su1].find? (tag ·.opcode == tag x) = none ∧
+  [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == tag x) = none ∧
+  videoTag (tag x) = some v
+
+private instance (x v) : Decidable (videoFields x v) := by unfold videoFields; infer_instance
+
+set_option maxHeartbeats 4000000 in
+private theorem neonFields (op : Neon) (a : Lanes) (h : op.valid a = true) :
+    videoFields (op.tagBits a) (.lanes op a) ∧ field 16 (op.tagBits a) = 0 := by
+  revert h
+  cases op <;> cases a <;> decide +kernel
+
+theorem neon_roundtrip (op : Neon) (a : Lanes) (d n m : Arm64VReg) (h : op.valid a = true) :
+    decodeExtension (encodeArm64 (.neon op a d n m)) = some (.neon op a d n m) := by
+  apply Option.filter_eq_some_iff.mpr
+  refine ⟨?_, by simp [Arm64Insn.valid,h]⟩
+  obtain ⟨⟨ht,hq,h0,h5,h2,h3,hc,hv⟩,h16⟩ := neonFields op a h
+  simp only [candidate,extCandidate, encodeArm64, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+    tag_or, field_or, vFields, Nat.zero_or, Nat.or_zero, ht,hq,h0,h5,h16,h2,h3,hc,hv,ite_false]
+  rfl
+
+private theorem extractFields (full : Bool) (k : BitVec 4) :
+    let x := (if full then (0x6e000000 : UInt32) else 0x2e000000) ||| (k.toNat.toUInt32 <<< 11)
+    videoFields x (.extract full k) ∧ field 16 x = 0 := by
+  revert k; cases full <;> decide +kernel
+
+set_option maxHeartbeats 1500000 in
+theorem extract_roundtrip (full : Bool) (d n m : Arm64VReg) (k : BitVec 4)
+    (h : (full || k.toNat < 8) = true) :
+    decodeExtension (encodeArm64 (.extractV full d n m k)) = some (.extractV full d n m k) := by
+  apply Option.filter_eq_some_iff.mpr
+  refine ⟨?_, by simp only [Arm64Insn.valid,h,beq_self_eq_true,Bool.and_self]⟩
+  suffices ∀ x, videoFields x (.extract full k) ∧ field 16 x = 0 →
+      candidate (x ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)) = some (.extractV full d n m k) from
+    this _ (extractFields full k)
+  rintro x ⟨⟨ht,hq,h0,h5,h2,h3,hc,hv⟩,h16⟩
+  simp only [candidate,extCandidate, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+    tag_or, field_or, vFields, Nat.zero_or, Nat.or_zero, ht,hq,h0,h5,h16,h2,h3,hc,hv,ite_false]
+  rfl
+
+private theorem shiftFields (op : VShift) (i : BitVec 6) :
+    let x := op.opcode ||| (i.toNat.toUInt32 <<< 16)
+    videoFields x (.shift op) ∧ imm6 x = i := by
+  revert i; cases op <;> decide +kernel
+
+private theorem imm6_regs (x : UInt32) (d n : Arm64VReg) :
+    imm6 (x ||| d.code ||| (n.code <<< 5)) = imm6 x := by
+  have lo (r : Arm64VReg) : r.code.toNat >>> 16 = 0 ∧ (r.code <<< 5).toNat >>> 16 = 0 := by
+    cases r <;> decide
+  simp only [imm6,UInt32.toNat_or,Nat.shiftRight_or_distrib,lo,Nat.or_zero]
+
+set_option maxHeartbeats 1500000 in
+theorem shiftV_roundtrip (op : VShift) (d n : Arm64VReg) (i : BitVec 6)
+    (h : op.valid i = true) :
+    decodeExtension (encodeArm64 (.shiftV op d n i)) = some (.shiftV op d n i) := by
+  apply Option.filter_eq_some_iff.mpr
+  refine ⟨?_, by simp [Arm64Insn.valid,h]⟩
+  suffices ∀ x, videoFields x (.shift op) ∧ imm6 x = i →
+      candidate (x ||| d.code ||| (n.code <<< 5)) = some (.shiftV op d n i) from
+    this _ (shiftFields op i)
+  rintro x ⟨⟨ht,hq,h0,h5,h2,h3,hc,hv⟩,hi⟩
+  simp only [candidate,extCandidate, UInt32.toNat_or, Nat.shiftRight_or_distrib,
+    tag_or, field_or, vFields, Nat.zero_or, Nat.or_zero, ht,hq,h0,h5,h2,h3,hc,hv,imm6_regs,hi,ite_false]
+  rfl
+
+theorem decodeExtension_brk {w : UInt32} (h : w.toNat >>> 24 = 0xd4) :
+    decodeExtension w = none := by simp [decodeExtension,candidate,h]
+
+private theorem qBase (n : Arm64Reg) (h : n ≠ .xzr) :
+    let x := n.code <<< 5
+    field 0 x = 0 ∧ baseAt (field 5 x) = n ∧ field 16 x = 0 ∧
+    x.toNat >>> 24 = 0 ∧ x.toNat >>> 22 = 0 ∧ x.toNat >>> 10 = 0 ∧ x.toNat &&& 4096 = 0 := by
+  cases n <;> first | contradiction | decide
+
+private theorem qReg (t : Arm64VReg) :
+    t.code.toNat >>> 22 = 0 ∧ t.code.toNat >>> 10 = 0 ∧ t.code.toNat &&& 4096 = 0 := by
+  cases t <;> decide
+
+private theorem qIndex (m : Arm64Reg) (h : m ≠ .sp) (b : Bool) :
+    let x := (Offset.index m b).encode
+    field 0 x = 0 ∧ field 5 x = 0 ∧ xrAt (field 16 x) = m ∧
+    x.toNat >>> 24 = 0 ∧ x.toNat >>> 22 = 0 ∧
+    x.toNat &&& 4096 = (if b then 4096 else 0) := by
+  cases m <;> cases b <;> first | contradiction | decide
+
+private theorem qScaled (k : BitVec 12) :
+    let x := (Offset.scaled k).encode
+    field 0 x = 0 ∧ field 5 x = 0 ∧ x.toNat >>> 24 = 1 ∧ x.toNat >>> 22 = 4 ∧
+    x.toNat >>> 10 = 16384 + k.toNat := by
+  have lim := k.isLt
+  have h : (k.toNat.toUInt32 <<< 10).toNat = k.toNat * 1024 := by
+    simp [Nat.shiftLeft_eq]; omega
+  have f (j : Nat) : field j (k.toNat.toUInt32 <<< 10) = (k.toNat * 1024 / 2^j) % 32 := by
+    rw [field,h,Nat.shiftRight_eq_div_pow]; exact Nat.and_two_pow_sub_one_eq_mod _ 5
+  simp only [Offset.encode,field_or,f,UInt32.toNat_or,Nat.shiftRight_or_distrib,h,
+    show field 0 0x01000000 = 0 by decide,show field 5 0x01000000 = 0 by decide,Nat.zero_or]
+  have hj : (k.toNat * 1024) >>> 10 = k.toNat := by rw [Nat.shiftRight_eq_div_pow]; omega
+  rw [show (k.toNat * 1024) >>> 24 = 0 by rw [Nat.shiftRight_eq_div_pow]; omega,
+      show (k.toNat * 1024) >>> 22 = 0 by rw [Nat.shiftRight_eq_div_pow]; omega,hj]
+  refine ⟨by omega,by omega,by decide,by decide,?_⟩
+  change 16384 ||| k.toNat = _
+  exact (Nat.two_pow_add_eq_or_of_lt (show k.toNat < 2^14 by omega) 1).symm
+
+private theorem qCode (x : UInt32) (h : x = 0x3cc00000 ∨ x = 0x3c800000) :
+    field 0 x = 0 ∧ field 5 x = 0 ∧ field 16 x = 0 ∧ x.toNat >>> 24 = 60 ∧
+    x.toNat >>> 10 % 4096 = 0 ∧ x.toNat &&& 4096 = 0 := by
+  rcases h with rfl|rfl <;> decide
+
+theorem q_index_roundtrip (t : Arm64VReg) (n m : Arm64Reg) (b : Bool) (hn : n ≠ .xzr) (hm : m ≠ .sp) :
+    let off := Offset.index m b
+    decodeExtension (encodeArm64 (.ldrQ t n off)) = some (.ldrQ t n off) ∧
+    decodeExtension (encodeArm64 (.strQ t n off)) = some (.strQ t n off) := by
+  constructor <;> apply Option.filter_eq_some_iff.mpr <;>
+    refine ⟨?_, by simp [Arm64Insn.valid,Offset.valid,hn,hm]⟩
+  all_goals
+    simp only [candidate,qCandidate,encodeArm64,field_or,UInt32.toNat_or,Nat.shiftRight_or_distrib,
+      Nat.and_or_distrib_right,vFields,qReg,qBase n hn,qIndex m hm b,
+      qCode _ (.inl (rfl : (0x3cc00000 : UInt32) = _)),qCode _ (.inr (rfl : (0x3c800000 : UInt32) = _)),
+      Nat.or_zero,Nat.zero_or]
+    cases b <;> rfl
+
+theorem q_scaled_roundtrip (t : Arm64VReg) (n : Arm64Reg) (k : BitVec 12) (hn : n ≠ .xzr) :
+    let off := Offset.scaled k
+    decodeExtension (encodeArm64 (.ldrQ t n off)) = some (.ldrQ t n off) ∧
+    decodeExtension (encodeArm64 (.strQ t n off)) = some (.strQ t n off) := by
+  have low (x : Nat) (h : x % 4096 = 0) : BitVec.ofNat 12 (x ||| (16384 + k.toNat)) = k := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat,Nat.or_mod_two_pow,h,Nat.zero_or]
+    have := k.isLt
+    omega
+  constructor <;> apply Option.filter_eq_some_iff.mpr <;>
+    refine ⟨?_, by simp [Arm64Insn.valid,Offset.valid,hn]⟩
+  all_goals
+    simp only [candidate,qCandidate,encodeArm64,field_or,UInt32.toNat_or,Nat.shiftRight_or_distrib,
+      vFields,qReg,qBase n hn,qScaled k,Nat.or_zero,Nat.zero_or,
+      qCode _ (.inl (rfl : (0x3cc00000 : UInt32) = _)),qCode _ (.inr (rfl : (0x3c800000 : UInt32) = _)),
+      low ((0x3cc00000 : UInt32).toNat >>> 10) (by decide),low ((0x3c800000 : UInt32).toNat >>> 10) (by decide)]
+    rfl
 
 end MallowCert.Arm64

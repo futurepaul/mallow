@@ -7,8 +7,8 @@ Snapshot of what is shipped on `main`, what is actively wrapping up in Wave 5, a
 ## 1. What We Have Built (Merged & Verified on `main`)
 
 ### Formal Verification & Lean 4 Proof Stack
-- **14,780 audited Lean 4 theorems across 9 audits** (`0` `sorry`, `0` forbidden axioms):
-  - `Audit` (x86-64): **6,960** · `Arm64Audit`: **2,142** · `PtxAudit`: **2,054** · `WasmAudit`: **916** · `TvAudit`: **823** · `CoreAudit`: **695** · `SpirvAudit`: **576** · `LangAudit`: **396** · `ProtocolAudit`: **218**
+- **15,006 audited Lean 4 theorems across 11 audits** (`0` `sorry`, `0` forbidden axioms):
+  - `Audit` (x86-64): **6,960** · `Arm64Audit`: **2,247** · `PtxAudit`: **2,054** · `WasmAudit`: **916** · `TvAudit`: **823** · `CoreAudit`: **695** · `SpirvAudit`: **576** · `LangAudit`: **396** · `ProtocolAudit`: **218** · `Metal.Audit`: **93** · `Wgsl.Audit`: **28**
 - **Zero monoliths:** Modularized `X86/*` (12 modules), `Arm64/*` (7 modules), `Ptx/*` (9 modules), and `Spirv/*` (6 modules) — incremental Lean rebuilds dropped to ~2 s.
 - **Shared ISA-neutral `Core/` + 5 Lean → Blood codegen cascades** (enforced by `mw-gen-blood --check`):
   1. `x86_mach_gen.blood` (x86-64 machine schema)
@@ -30,42 +30,43 @@ Snapshot of what is shipped on `main`, what is actively wrapping up in Wave 5, a
     - `bounded(fuel)` proc modifier with Lean 4 **`bounded_fuel_terminates`** & **`bounded_export_terminates`** theorems on decoded ELF64 machine code — certified `while true` guest runs natively and halts cleanly in `≤ (F + 1) * code.size` steps with zero OS signals (`fuel = 0, 5, 100`).
   - Violated export `requires` traps with `ud2` (`SIGILL`).
 - **Apple Silicon & Linux ARM64 (ELF64 & Mach-O):**
-  - Stack-passed & spilled slices/pools/pointers beyond `x7`, Apple Darwin packed narrow stack args (verified live over SSH on Apple M4 Pro!), cross-module linked certification (`certify_arm64_linked`), 256k-insn/`u32` module caps, `topnames.mlw` `>9 min → 0.58 s`, `bswap`/`lzcnt`/`tzcnt`/`popcnt`/`mulhi` + lease inline asm (`rev`/`rev16`/`clz`/`rbit`/`cnt`/`addv`), `u8` 256-entry `rodata`, guarded division, trapping `brk #1` on violated `requires`.
-  - **55/55** `mallow-browser` ARM64 battery cases pass offline Mach-O & ELF Lean certification.
+  - **Shared ISA-neutral `compiler/src/emit/regalloc.blood`** (flat-bitset liveness, cached-degree graph coloring, copy coalescing, spill packing, exact used-callee-saved tracking) + 1-to-1 ARM64 rewrite (`lsr`/`lsl`/`asr #k` cascaded from `Arm64Mach.lean`, 1-to-1 instruction-shape test):
+    - Battery (61 programs): `6,659 → 2,249` insns (**3.0× smaller**), `3,431 → 363` `ldr`/`str` (**9.5× fewer spills**); Case 08: `420 → 98` insns, `260 → 10` loads/stores (`0` on stack); `pkg/search/vendor/search_arm64.S` cut in half (`21,260 → 10,689 B`).
+    - **Live Apple M4 Pro speedups:** `chain_find` `2.05 → 1.12 ns/step` (`1.8×`, beating `clang -O1` 1.80 ns), `chain_find_late` `5.8 → 1.12 ns/step` (**5.2×**), `memchr` **4.5×**, byte count **8.2×**, literal search **4.9×**, byte add **2.7×**; 1.9M results bit-exact.
+  - **`mallow build --target arm64 --emit macho|elf|staticlib --allow-unsafe`:** `mac/02-unsafe-procs/small.mlw` + `t.c` prints `ok` on M4 Pro; `channel`/`memory`/`confine` pass **58/58 live checks** on M4 Pro; `channel_wrap`/`channel_unwrap` Lean-certified.
+  - Stack-passed & spilled slices/pools/pointers beyond `x7`, Apple Darwin packed narrow stack args (verified live on M4 Pro), cross-module linked certification (`certify_arm64_linked`), 256k-insn/`u32` module caps, `topnames.mlw` `>9 min → 0.58 s`, `bswap`/`lzcnt`/`tzcnt`/`popcnt`/`mulhi` + lease inline asm (`rev`/`rev16`/`clz`/`rbit`/`cnt`/`addv`), `u8` 256-entry `rodata`, guarded division, trapping `brk #1` on violated `requires`.
+  - **122/122** `mallow-browser` ARM64 battery + linked + `topnames` + case 08 objects pass offline Mach-O & ELF Lean certification (**2,247** ARM64 theorems).
 - **Wasm32:** Cross-module linked certification (`emit_wasm_linked` — `css.mlw` 130 fns & `engine.mlw` 288 fns pass Lean + V8), portable `bswap`/`lzcnt`/`tzcnt`/`popcnt`/`load_*_le`.
 - **NVIDIA PTX GPU (RTX 5070 Ti):**
   - `buffer<Layout>`, helper `gpu proc` calls, all 5 `buffer<u32>` atomics (live RTX 5070 Ti + `ptx_emu`), byte/`u16`/`LoadLe`/`mul.lo.64`.
   - **Lean-certified INT8 Tensor Cores** (`mma_m16n8k32_{s8,u8}`, `mma_m16n8k16_{s8,u8}`, `ldmatrix_m8n8_x4_b16`, `ld_shared_v4_u32`) with warp-uniformity proofs, live bit-exact on RTX 5070 Ti.
-  - **Lean-proved write-disjointness (`Ptx/RaceFree.lean`):** Caught a real missing guard in `mallow-llm`'s attention kernels, then sped up **>6,900×** (`z64.mlw`: `>550 s → 79.6 ms`; `y1.mlw` `&&`-guard fixed) + `checkPtxLaunch_sound` concrete-launch proof.
-- **Khronos Binary SPIR-V (Vulkan 1.4 on RTX 5070 Ti):**
-  - **9th Lean Audit (`SpirvAudit`, 576 theorems)** decoding real binary `.spv` (`0x07230203`), **9/9** Khronos `spirv-val` (Vulkan 1.1 & 1.4), **5/5** live Vulkan 1.4 kernels bit-exact with canaries on RTX 5070 Ti.
+  - **Lean-proved write-disjointness (`Ptx/RaceFree.lean`):** Caught a real missing guard in `mallow-llm`'s attention kernels, then sped up **>10,000×** (`z64.mlw`: `>550 s → 54.0 ms` quiet / `79.6 ms` busy; `y1.mlw` `&&`-guard fixed in `3.6 ms`) + `checkPtxLaunch_sound` concrete-launch proof wired to `mallow verify --launch <ptl1>`.
+- **Khronos Binary SPIR-V (`--emit spv`, Vulkan 1.4 on RTX 5070 Ti):**
+  - **9th Lean Audit (`SpirvAudit`, 576 theorems)** decoding real binary `.spv` (`0x07230203`), **9/9** Khronos `spirv-val` (Vulkan 1.1 & 1.4), **5/5** live Vulkan 1.4 kernels bit-exact with canaries on RTX 5070 Ti (`2.2 ms` build).
+- **Native Apple Metal (`--emit metal`, live Apple M4 Pro GPU) & WebGPU WGSL (`--emit wgsl`):**
+  - **10th Lean Audit (`Metal.Audit`, 93 theorems):** compiled via `xcrun metal` + `metallib`, **5/5** kernels executed **live on Apple M4 Pro GPU** bit-exact with all canaries intact (`2.2 ms` build).
+  - **11th Lean Audit (`Wgsl.Audit`, 28 theorems):** **9/9** WGSL shaders validated by Naga 31.0.1 (`2.3 ms` build).
 
 ### Packaging, Tooling, Interop & Zero-C Stack
 - **`mallow pack --vendor`:** All **6 stdlib packages** (`bytes`, `search`, `audio`, `blur`, `bloom`, `cinema` — 42 kernels, 44 Lean-checked artifacts) ship exact Lean-checked machine bytes with generated CPU/GPU dispatchers (`-7,450+` net LOC; `tests/smoke.sh` 100% green).
 - **`pkg/jit` (Zero-C 2-Step Broker+Tab Proof-Carrying Loader):** Pure Blood + audited Mallow syscall edge (`0` lines of C, `10/10` live tests in debug/`--release`/`--asan`) — Broker runs in-process Lean + seals `memfd` (`F_SEAL_WRITE|SHRINK|GROW|SEAL`), sends via `SCM_RIGHTS` to a `seccomp-bpf` Tab process. Security limit for writable fds documented honestly in [`pkg/jit/README.md`](../pkg/jit/README.md).
 - **Standalone verification & bindings:** `mallow verify <artifact> --against <src.mlw>` (and `--cert <x.cert>`), `--emit-cert`, `--emit asm` (explicitly uncertified), `--timings`, Rust/C/Blood bindgen with `@align(N)` + `checked_*` wrappers + staticlib `.a`.
 - **Radical honesty & deletions:** Deleted legacy text certificates (`-1,100` LOC), legacy `freeze` (`-1,070` LOC), untrusted `protocol.blood` (`-1,614` LOC), and hard-errored 5 lying no-op JSX tags. Added [`docs/principles.md`](principles.md), [`docs/porting.md`](porting.md), [`docs/verification.md`](verification.md), and [`WISHLIST.md`](../WISHLIST.md).
-- **Real-world external validation & installed binary:** **117/117** `mallow-browser` x86-64 `@root`s and **59/59** `mallow-llm` `@root`s build and certify cleanly. Current `~/.cache/mallow/mallow` is commit `6a8014b` (`sha256: 99243c5847f413354467b5665ea77c889b2bb08804f64d698c9e824cbb86e0af`, including the `>6,900×` PTX `RaceFree` speedup; `z64.mlw` < 280 ms under load).
+- **Real-world external validation & installed binary:** **651/651** uncached compiler tests, **0** lint findings, **42/42** `tests/smoke.sh` package kernels, **10/10** `pkg/jit` tests, **117/117** `mallow-browser` x86-64 `@root`s, and **59/59** `mallow-llm` `@root`s.
+  - Installed `~/.cache/mallow/mallow`: commit **`7516dd8`**, `sha256: 673015ef7d14862d042700811e36cb95f958b6cfdb97df46f965cb09415437cd` (ready for `mallow-browser` and `mallow-llm` to pick up in the morning — neither was woken tonight).
 
 ---
 
-## 2. What We Have Started Building (2 Disjoint Wave 5 Lanes Wrapping Up)
+## 2. What We Have Started Building (Active In-Flight Work)
 
-These two lanes are already in flight and winding down to clean commits (no new lanes are being launched tonight):
+**All Wave 5 lanes are finished, merged, gated, and cleaned up (`0` active subagents, `0` leftover worktrees).**
 
-1. **Opus W5-5 (`w5-opus-arm64-regalloc-and-mac-unsafe`) — Shared `regalloc.blood`, 1-to-1 ARM64 Codegen & Mac `--allow-unsafe` Mach-O:**
-   - New ISA-neutral graph-coloring + copy-coalescing `compiler/src/emit/regalloc.blood` (cascading across all CPU targets).
-   - Wires `arm64.blood` onto `regalloc.blood` + 1-to-1 immediate ALU/shift forms (`lsr`/`lsl`/`asr #k` cascaded from `Arm64Mach.lean`) + leaf-proc zero-save prologues, targeting a ~5–8× speedup on M4 Pro JS (`117 s → ~15–20 s`).
-   - Implements `build_mixed_arm64` for `--target arm64 --emit macho --allow-unsafe` (`mac/02-unsafe-procs` & `03-edge-modules`), verified live over SSH on the Apple M4 Pro.
-2. **Astra W5-6 (`w5-astra-metal-and-wgsl-gpu`) — 10th & 11th Lean Audits: Native Apple Metal (MSL) & WebGPU WGSL:**
-   - `lean/MallowCert/Metal/*` (`Metal.Audit`) + `emit/metal.blood`, compiled via `xcrun metal`/`metallib` and executed **live on the Apple M4 Pro GPU** (`5/5` kernels bit-exact with intact canaries — full Blood suite finishing now!).
-   - `lean/MallowCert/Wgsl/*` (`Wgsl.Audit`) + `emit/wgsl.blood` validated `9/9` with Naga for browser-in-the-browser WebGPU demos.
-
-### Small Merge Hooks Queued Right After W5-4/W5-5/W5-6 Land
-- Wire `emit_spirv_artifact`, `emit_metal_artifact`, `emit_wgsl_artifact` (`--emit spv|metal|wgsl`) in `main.blood` & `syntax/`.
-- Wire `mw_cert_check_ptx_launch` (`mallow verify --launch`) from W5-3 into `mw_cert.c`, `mach_check.blood`, and `main.blood`.
-- Wire `build_mixed_arm64` (`--target arm64 --emit macho --allow-unsafe`) from W5-5 into `main.blood`.
-- Refresh final theorem counts (11 audits, ~15,500+ theorems!) in `README.md` and `docs/verification.md`, run full release gate, and drop the unified Wave 5 `~/.cache/mallow/mallow` binary.
+Small known items surfaced during Wave 5 that are ready for quick follow-up fixes:
+- **Docs refresh:** Refresh `README.md` and `docs/verification.md` with the final Wave 5 numbers (**11 audits, 15,006 theorems**, `--hermetic`, `bounded(fuel)`, `--emit spv|metal|wgsl`, ARM64 `--allow-unsafe`, `verify --launch`).
+- **3 edge bugs noted by Opus W5-5:**
+  1. In an `unsafe` x86 proc, `rax = &global` puts the address in the wrong register without error (`elf_x86.blood`).
+  2. On ARM64, `xs[i + j]` with two `u32` values passes `mallow check` but Lean rejects it (`Arm64/*`).
+  3. `tests/corpus/examples/cross/entry.arm64.mlw` macros aren't substituted before the mixed ARM64 emitter sees them.
 
 ---
 

@@ -294,7 +294,13 @@ priv fn spv_path(mut b: SpvBuilder, start: u64, stop: u64, depth: u64) -> Vec<ma
             if b.pr.blocks[target].label == "for_head" {
                 bi = spv_loop(mut b, edges[0], depth)?
             } else {
-                spv_require(edges[0].args.is_empty(), "unsupported block arguments")?
+                // A single incoming edge (including an inline return) just
+                // renames SSA values. The witness checks definition scope.
+                let params = b.pr.blocks[target].params
+                spv_require(edges[0].args.len() == params.len(), "block argument count mismatch")?
+                for i in 0..params.len() {
+                    spv_words(mut b.wire, [9, params[i].idx, edges[0].args[i].idx])
+                }
                 bi = target
             }
         } else if edges.len() == 2 && edges[0].kind is .CondTrue(cond) && edges[1].kind == .CondFalse(cond) {
@@ -304,13 +310,28 @@ priv fn spv_path(mut b: SpvBuilder, start: u64, stop: u64, depth: u64) -> Vec<ma
             let merge = for k in spv_chain(b.pr, yes) {
                 if other.contains(k) { break k }
             } else { fail SpvError { message: "missing selection merge" } }
-            spv_require(b.pr.blocks[merge].label == "if_merge" && b.pr.blocks[merge].params.is_empty()
-                && edges[0].args.is_empty() && edges[1].args.is_empty(), "unsupported selection phi")?
-            spv_words(mut b.wire, [7, cond.idx])
-            for arm in [yes, no] {
-                let args = spv_path(mut b, arm, merge, depth + 1)?
-                spv_require(args.is_empty(), "unexpected merge parameters")?
+            let join = b.pr.blocks[merge].clone()
+            spv_require(join.label == "if_merge" || join.label == "inline_exit", "expected selection merge")?
+            spv_words(mut b.wire, [if join.params.is_empty() { 7 } else { 10 }, cond.idx])
+            let incoming: Vec<Vec<mallow.ir.ValId>> = []
+            for edge in edges {
+                let arm = edge.to.idx.to_u64()
+                // The false edge of a one-armed if goes straight to the join.
+                let args = if arm == merge {
+                    edge.args.clone()
+                } else {
+                    spv_require(edge.args.is_empty(), "unexpected selection entry arguments")?
+                    spv_path(mut b, arm, merge, depth + 1)?
+                }
+                spv_require(args.len() == join.params.len(), "selection argument count mismatch")?
+                incoming.push(move args)
                 b.wire.push_u32_le(0)
+            }
+            if !join.params.is_empty() {
+                b.wire.push_u32_le(join.params.len().to_u32())
+                for i in 0..join.params.len() {
+                    spv_words(mut b.wire, [join.params[i].idx, incoming[0][i].idx, incoming[1][i].idx])
+                }
             }
             bi = merge
         } else {
@@ -331,7 +352,17 @@ priv fn spv_certificate(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Vec
     }
     b.wire.push_str("SPC1")
     let _ = spv_path(mut b, 0, pr.blocks.len(), 0)?
-    spv_require(!b.seen.contains(false), "unreachable GPU blocks")?
+    // If both arms return to inline_exit the IR still allocates an
+    // isolated if_merge. It has no instructions or incident edges.
+    for i in 0..b.seen.len() {
+        if b.seen[i] { continue }
+        let block = pr.blocks[i]
+        spv_require(block.label == "if_merge" && block.op_len == 0 && block.params.is_empty(),
+            "unreachable GPU blocks")?
+        for edge in pr.edges {
+            spv_require(edge.from.idx.to_u64() != i && edge.to.idx.to_u64() != i, "unreachable GPU edge")?
+        }
+    }
     b.wire.push_u32_le(0)
     std.bytes.Bytes.into_vec(move b.wire)
 }

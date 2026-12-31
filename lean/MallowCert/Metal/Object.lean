@@ -37,6 +37,23 @@ theorem metal_checkObject_races {policy cert msl}
   obtain ⟨rfl,exactBytes⟩ := render_parse parsed
   exact ⟨p,_,hp,hm,exactBytes,parsed,certify_sound ok,certify_races ok⟩
 
+theorem metal_checkObject_defined {policy cert msl}
+    (ok : checkMetalObject policy cert msl = .ok ()) :
+    ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
+      ∀ a (u : Spirv.Input), Spirv.Conforms p a → u.lane < p.threads → Spirv.Defined p a u m.code := by
+  unfold checkMetalObject at ok
+  split at ok <;> try contradiction
+  rename_i p hp
+  split at ok <;> try contradiction
+  rename_i m hm
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i decoded parsed
+  obtain ⟨rfl,_⟩ := render_parse parsed
+  unfold certify at ok
+  repeat' first | contradiction | split at ok
+  exact ⟨p,_,hp,hm,fun _ _ v lane => checkKernel_defined (zero := "zero workgroup size") ok v lane⟩
+
 theorem metal_checkObject_sound {policy cert msl}
     (ok : checkMetalObject policy cert msl = .ok ()) :
     ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧

@@ -275,6 +275,82 @@ priv fn scatter_source() -> str {
     """
 }
 
+// The value may select any word within a lane's own four-word region.
+priv fn partitioned_source() -> str {
+    scatter_source().replace("local_id.x", "global_id.x")
+        .replace("if u64(tid)", "if tid < 65536 && u64(tid)")
+        .replace("= idx[tid];", "= (tid << 2) + (idx[tid] & 3);")
+}
+
+test "PTX data-dependent destinations require a non-wrapping disjoint partition" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let _ = llm_checked(scatter_source(), false)
+        let _ = llm_checked(scatter_source().replace("local_id.x", "global_id.x").replace("idx[tid];", "idx[tid] & 63;"), false)
+        let _ = llm_checked(partitioned_source(), true)
+        let _ = llm_checked(partitioned_source().replace("& 3", "& 7"), false)
+        let _ = llm_checked(partitioned_source().replace("tid < 65536 && ", ""), false)
+    }
+}
+
+test "PTX row strips require immutable uniform inputs and a checked pitch" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+        target ptx;
+        gpu proc strip(cmd: buffer<u32>, dst: mut buffer<u32>) workgroup(256) {
+          if 4 < cmd.len {
+            lease pitch: u32 = cmd[0];
+            lease x0: u32 = cmd[1];
+            lease right: u32 = cmd[2];
+            lease y: u32 = cmd[3] + group_id.x;
+            if (pitch | right | cmd[4]) <= 32767 {
+              if ((pitch - right) | (right - x0)) >> 31 == 0 {
+                if y < cmd[4] {
+                  for k in 0..((right - x0 + 255) >> 8) {
+                    lease x: u32 = x0 + k * 256 + local_id.x;
+                    if x < right {
+                      lease i: u32 = y * pitch + x;
+                      if i < dst.len { dst[i] = dst[i] + 1; }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        let _ = llm_checked(src, true)
+        let _ = llm_checked(src.replace("cmd: buffer", "cmd: mut buffer"), false)
+        let _ = llm_checked(src.replace("(pitch - right)", "0"), false)
+        let _ = llm_checked(src.replace("32767", "65537"), false)
+        let varying = src.replace("if 4 < cmd.len", "lease idx: u32 = local_id.x; if 4 < cmd.len && idx < cmd.len")
+        let _ = llm_checked(varying.replace("= cmd[0];", "= cmd[idx];"), false)
+    }
+}
+
+test "PTX repeated guarded inline loads have one checked continuation" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let body = ""
+        for i in 0..24 { body.push("s += get(b, i + $i);") }
+        let src = """
+        target ptx;
+        inline proc get(b: buffer<u32>, i: u32) -> u32 {
+          lease r: u32 = 0;
+          if u64(i) < b.len { r = b[i]; }
+          return r;
+        }
+        gpu proc k(b: buffer<u32>, out: mut buffer<u32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          lease s: u32 = 0;
+          $body
+          if i < out.len { out[i] = s; }
+        }
+        """
+        let _ = llm_checked(src, true)
+        let _ = llm_checked(src.replace("r = b[i];", "r = b[i + 1];"), false)
+        let _ = llm_checked(src.replace("out[i] =", "out[i + 1] ="), false)
+    }
+}
+
 priv fn gemv_source() -> str {
     """
     target ptx;
@@ -347,7 +423,7 @@ priv fn rounded_source() -> str {
 
 test "PTX LLM opaque bounds, stale guards, scalar uniformity, nested loops and wide rectangular proofs" {
     provide { std.sys.Host, mallow.verify.MwCert } {
-        let scatter = scatter_source()
+        let scatter = partitioned_source()
         let _ = llm_checked(scatter, true)
         let _ = llm_checked(scatter.replace("if u64(k) < out.len { out[k] = 1.0; }", "out[k] = 1.0;"), false)
         let _ = llm_checked(scatter.replace("out[k] =", "k += 1; out[k] ="), false)
@@ -356,7 +432,7 @@ test "PTX LLM opaque bounds, stale guards, scalar uniformity, nested loops and w
         let _ = llm_checked(scatter.replace("u64(k) < out.len", "k < 256"), false)
         let _ = llm_checked(scatter.replace("out[k] =", "k = idx[tid]; out[k] ="), false)
         let divide = scatter.replace("if u64(k) < out.len { out[k] = 1.0; }",
-            "if k > 0 { lease j: u32 = tid / k; if u64(j) < out.len { out[j] = 1.0; } }")
+            "if k > 0 { lease j: u32 = tid / k; if u64(j) < x.len && u64(tid) < out.len { out[tid] = x[j]; } }")
         let _ = llm_checked(divide, true)
         let _ = llm_checked(divide.replace("if k > 0", "if tid > 0"), false)
         let gemv = llm_checked(gemv_source(), true)
@@ -618,9 +694,11 @@ priv fn signed_byte(x: u32) -> i32 {
 test "PTX LLM live certified CUDA indirect stores and full signed and mixed byte GEMV" {
     provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
         assert mallow.runtime.MwCuda.open() == 0
-        let scatter = llm_checked(scatter_source(), true)
+        let scatter = llm_checked(partitioned_source(), true)
         let idx: Vec<f32> = [std.f32.from_bits(2), std.f32.from_bits(3), std.f32.from_bits(0), std.f32.from_bits(0xFFFFFFFF)]
-        live_words("scatter", scatter, idx, [0.0f32], [0x3F800000, std.f32.to_bits(-99.0f32), 0x3F800000], 1)
+        let expected = Vec.filled(15, std.f32.to_bits(-99.0f32))
+        for i in [2u32, 7, 8] { expected[i] = 0x3F800000 }
+        live_words("scatter", scatter, idx, [0.0f32], expected, 1)
         let gemv = llm_checked(gemv_source(), true)
         let weights: Vec<f32> = []
         let inputs: Vec<f32> = []
@@ -693,7 +771,8 @@ test "PTX LLM exact instruction cap, uniform dot products, mixed scalar ABI and 
         let _ = llm_checked(scalar.replace("acc, a, b", "acc, a, lane").replace("lease acc:", "lease lane: u32 = local_id.x; lease acc:"), false)
         for expr in ["k - 1", "k << 3", "k >> 5", "k | 5", "k & 7", "k % 3", "k / 3", "min(k, tid)", "max(k, tid)", "select(k > tid, k, tid)"] {
             let src = scatter_source().replace("if u64(k)", "k = $expr; if u64(k)")
-            let _ = llm_checked(src, true)
+            let _ = llm_checked(src, false)
+            let _ = llm_checked(src.replace("out[k] = 1.0;", "lease value: f32 = out[k];"), true)
         }
         let src = "target ptx; gpu proc cap() workgroup(256) {}"
         let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
@@ -742,7 +821,7 @@ priv fn compact_source() -> str {
           if 0 < count.len {
             lease at: u32 = atomic_add(count[0], 1);
             if at < dst.len {
-              dst[at] = v;
+              atomic_or(dst[at], v);
             }
           }
         }
@@ -911,12 +990,14 @@ test "PTX layout buffers reject missing guards, read-only stores and offsets out
 test "PTX atomics require a guarded index of a writable u32 buffer and return an opaque word" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let src = compact_source()
+        // An opaque old value is a checked index, but need not be unique.
+        let _ = llm_checked(src.replace("atomic_or(dst[at], v);", "dst[at] = v;"), false)
         let artifact = gpu_artifact(src)
         assert artifact.ptx.contains("atom.global.add.u32 %r")
         for (from, to) in [("if 0 < count.len {", "if 0 < dst.len {"), ("if at < dst.len {", "if at < src.len {"),
             ("if at < dst.len {", "if at <= dst.len {"), ("count[0], 1);", "count[1], 1);"),
             // The guard covers the first ticket, not the one drawn after it.
-            ("dst[at] = v;", "at = atomic_add(count[0], 1); dst[at] = v;")] {
+            ("atomic_or(dst[at], v);", "at = atomic_add(count[0], 1); atomic_or(dst[at], v);")] {
             let bad = src.replace(from, to)
             assert bad != src && frontend_codes(bad) == ["E0341"]
             let _ = llm_checked(bad, false)

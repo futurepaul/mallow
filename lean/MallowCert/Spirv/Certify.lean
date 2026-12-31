@@ -8,6 +8,8 @@ def Holds (p : Policy) (a : Launch) (u : Input) (path : Path) : Prop :=
   ∀ e ∈ path, e.1.eval p a u < e.2.eval p a u
 
 def assume (path : Path) (yes : Bool) : Term → Path
+  | .bin .ne x (.num 0) | .bin .ne (.num 0) x => if yes then (.num 0,x)::path else path
+  | .bin .eq x (.num 0) | .bin .eq (.num 0) x => if yes then path else (.num 0,x)::path
   | .bin .lt x y => if yes then (x,y)::path else path
   | .bin .gt x y => if yes then (y,x)::path else path
   | .bin .ge x y => if yes then path else (x,y)::path
@@ -22,7 +24,7 @@ theorem assume_sound {p a u path t} (h : Holds p a u path) :
     split <;> try exact h
     intro e he
     rcases List.mem_cons.mp he with rfl | mem
-    · simp [Term.eval,Bin.eval] at *; assumption
+    · simp [Term.eval,Bin.eval] at * <;> first | assumption | grind
     · exact h e mem
 
 def Term.before (d : Nat) : Term → Bool
@@ -189,13 +191,74 @@ theorem access_sound {p a u path m} (v : Conforms p a) (lane : u.lane < p.thread
     exact ⟨⟨b,rfl,hi,mode⟩,by omega,element_grant g hi (by omega) mode⟩
 
 
+/-- Undefined integer operations are checked even when their result is dead.
+    A read or a phi contributes a fresh word, never a guessed constant. -/
+def positiveLiteral : Term → Bool | .num n => n != 0 | _ => false
+
+def arithmeticIssue (p : Policy) (path : Path) : Calc → Option String
+  | .bin .udiv _ y =>
+    if positiveLiteral y.term || below p path (.num 0) y.term
+    then none else some "integer divisor may be zero"
+  | .bin .shl _ y | .bin .shr _ y =>
+    if upper p path y.term < 32 then none else some "shift requires a bounded count"
+  | _ => none
+
+def Defined (p : Policy) (a : Launch) (u : Input) : Code → Prop
+  | .calc _ (.bin .udiv _ y) => y.term.eval p a u ≠ 0
+  | .calc _ (.bin .shl _ y) | .calc _ (.bin .shr _ y) => y.term.eval p a u < 32
+  | .seq x y => Defined p a u x ∧ Defined p a u y
+  | .branch _ c x y _ =>
+    if c.term.eval p a u ≠ 0 then Defined p a u x else Defined p a u y
+  | .loop d lo hi _ body =>
+    ∀ i, lo.term.eval p a u % 2^32 ≤ i → i < hi.term.eval p a u % 2^32 →
+      Defined p a (u.turn d i) body
+  | _ => True
+
 def issue (p : Policy) (path : Path) : Code → Option String
+  | .calc _ rhs => arithmeticIssue p path rhs
   | .access _ m => checkAccess p path m
   | .seq x y => issue p path x <|> issue p path y
-  | .branch _ c x y => issue p (assume path true c.term) x <|> issue p (assume path false c.term) y
+  | .branch _ c x y _ => issue p (assume path true c.term) x <|> issue p (assume path false c.term) y
   | .loop d _ hi _ body =>
     if hi.term.before d then issue p (loopPath path d hi.term) body else some "variant loop bound"
   | _ => none
+
+theorem issue_defined {p a u path} (v : Conforms p a) (lane : u.lane < p.threads)
+    (h : Holds p a u path) (code : Code) (ok : issue p path code = none) :
+    Defined p a u code := by
+  induction code generalizing u path with
+  | done | sync | access => trivial
+  | «calc» d rhs =>
+    cases rhs <;> try trivial
+    case bin op x y =>
+      cases op <;> try trivial
+      case udiv =>
+        simp only [issue,arithmeticIssue] at ok
+        split at ok <;> try contradiction
+        rename_i good
+        rcases Bool.or_eq_true_iff.mp good with pos|pos
+        · simp only [Defined]; unfold positiveLiteral at pos; split at pos <;> try contradiction
+          rename_i n e; rw [e]; exact bne_iff_ne.mp pos
+        · exact Nat.ne_of_gt (show 0 < _ from below_sound (x := .num 0) v lane h pos)
+      all_goals
+        simp only [issue,arithmeticIssue] at ok
+        split at ok <;> try contradiction
+        exact Nat.lt_of_le_of_lt (upper_sound v lane h _) (by assumption)
+  | seq x y ih jh =>
+    simp [issue] at ok
+    exact ⟨ih lane h ok.1,jh lane h ok.2⟩
+  | branch d c x y phis ih jh =>
+    simp [issue] at ok
+    have fresh := assume_sound (t := c.term) h
+    rw [Defined]
+    split
+    · rename_i ne; simp [ne] at fresh; exact ih lane fresh ok.1
+    · rename_i eq; simp [eq] at fresh; exact jh lane fresh ok.2
+  | loop d lo hi acc body ih =>
+    rw [issue] at ok
+    split at ok <;> try contradiction
+    rename_i before
+    exact fun i _ lt => ih (u := u.turn d i) lane (loopPath_sound h before lt) ok
 
 theorem issue_sound {p a u path} (v : Conforms p a) (lane : u.lane < p.threads)
     (h : Holds p a u path) (code : Code) (ok : issue p path code = none) :
@@ -207,7 +270,7 @@ theorem issue_sound {p a u path} (v : Conforms p a) (lane : u.lane < p.threads)
   | seq x y ih jh =>
     simp [issue] at ok
     exact fun e he => (List.mem_append.mp he).elim (ih lane h ok.1 e) (jh lane h ok.2 e)
-  | branch d c x y ih jh =>
+  | branch d c x y phis ih jh =>
     simp [issue] at ok
     have fresh := assume_sound (t := c.term) h
     rw [trace]
@@ -230,7 +293,7 @@ theorem issue_sound {p a u path} (v : Conforms p a) (lane : u.lane < p.threads)
 def syncOK (active : Bool) : Code → Bool
   | .sync _ => active
   | .seq x y => syncOK active x && syncOK active y
-  | .branch _ c x y => syncOK (active && c.term.uniform) x && syncOK (active && c.term.uniform) y
+  | .branch _ c x y _ => syncOK (active && c.term.uniform) x && syncOK (active && c.term.uniform) y
   | .loop _ lo hi _ body => syncOK (active && lo.term.uniform && hi.term.uniform) body
   | _ => true
 
@@ -244,7 +307,7 @@ theorem no_sync {code} (ok : syncOK false code) (p a u) : sites (trace p a u cod
   | seq x y ih jh =>
     simp [syncOK] at ok
     simp [trace,sites_append,ih ok.1,jh ok.2]
-  | branch d c x y ih jh =>
+  | branch d c x y phis ih jh =>
     simp [syncOK] at ok
     rw [trace]; split
     · exact ih ok.1 u
@@ -267,7 +330,7 @@ theorem sync_sound {code} (ok : syncOK true code) (p a u v) :
   | seq x y ih jh =>
     simp [syncOK] at ok
     simp only [trace,sites_append,ih ok.1 u v,jh ok.2 u v]
-  | branch d c x y ih jh =>
+  | branch d c x y phis ih jh =>
     simp [syncOK] at ok
     rw [trace,trace]
     cases hu : c.term.uniform
@@ -357,7 +420,7 @@ def Sources.ticket (src : Sources) (d : Nat) :=
   src.tickets.any fun (id,k) => id == d && src.writes.count k == 1
 
 def Code.sources (p : Policy) : Code → Sources
-  | .seq x y | .branch _ _ x y =>
+  | .seq x y | .branch _ _ x y _ =>
     let a := x.sources p
     let b := y.sources p
     ⟨a.constants ++ b.constants,a.tickets ++ b.tickets,a.writes ++ b.writes⟩
@@ -439,7 +502,51 @@ def Scope.tile (s : Scope) (src : Sources) (y w x k : Nat) : Option Tile := do
   guard ([y,w,x,bottom,right].all src.constants.contains)
   return ⟨y,w,x,bottom,right⟩
 
-def Scope.owner (s : Scope) (src : Sources) (idx : Term) : Owner :=
+open Core.RaceFree (Bits coords)
+
+/-- Lower decoded expressions to the common bit analysis. The right-shift
+    rule needs a word bound since the mathematical evaluator uses Nat. -/
+def Term.bits (p : Policy) (path : Path) : Term → Bits
+  | .gid => Bits.source .gid (upper p path .gid + 1)
+  | .tid => Bits.source .lane (upper p path .tid + 1)
+  | .group => Bits.source .group (upper p path .group + 1)
+  | .num n => Bits.mask Bits.unknown n
+  | .bin .band x (.num m) => Bits.mask (x.bits p path) m
+  | .bin .shl x (.num k) => Bits.left (x.bits p path) (k%32)
+  | .bin .shr x (.num k) =>
+    if upper p path x < 2^32 then Bits.right (x.bits p path) (k%32) else Bits.unknown
+  | .bin .mul x (.num n) => Bits.scale (x.bits p path) n
+  | .bin .bor x y => Bits.union (x.bits p path) (y.bits p path)
+  | .bin .add x y => Bits.plus (x.bits p path) (y.bits p path)
+  | x => Bits.bounded (upper p path x + 1)
+
+theorem bits_sound {p a u path} (v : Conforms p a) (lane : u.lane < p.threads)
+    (h : Holds p a u path) (x : Term) :
+    Bits.Valid (coords a.group u.lane p.threads) (x.eval p a u) (x.bits p path) := by
+  induction x using Term.bits.induct p path <;> rw [Term.bits] <;> try assumption
+  · exact Bits.source_valid (axis := .gid) (Nat.lt_succ_of_le (upper_sound v lane h .gid))
+  · exact Bits.source_valid (axis := .lane) (Nat.lt_succ_of_le (upper_sound v lane h .tid))
+  · exact Bits.source_valid (axis := .group) (Nat.lt_succ_of_le (upper_sound v lane h .group))
+  · rename_i n
+    simpa only [Nat.and_self,Term.eval] using
+      (Bits.opaque_valid (v := coords a.group u.lane p.threads) (x := n)).mask n
+  · rename_i x m ih; exact ih.mask m
+  · rename_i x k ih; exact (ih.left (k%32)).low
+  · rename_i x k small ih
+    rw [ite_eq_left small]
+    have eq := Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (upper_sound v lane h x) small)
+    simpa only [eq,Term.eval,Bin.eval] using (ih.right (k%32)).low
+  · rename_i small; rw [ite_eq_right small]; exact Bits.opaque_valid
+  · rename_i x n ih; exact (ih.scale n).low
+  · rename_i x y ih jh; exact (ih.union jh).low
+  · rename_i x y ih jh; exact ih.plus jh
+  · exact Bits.bounded_valid (Nat.lt_succ_of_le (Nat.le_trans (Nat.mod_le ..) (upper_sound v lane h _)))
+
+def Scope.partition (s : Scope) (p : Policy) (idx : Term) : Owner :=
+  .partition (Bits.layout (idx.bits p s.path) (upper p s.path .group + 1)
+    (upper p s.path .tid + 1) (upper p s.path .gid + 1))
+
+def Scope.owner (s : Scope) (p : Policy) (src : Sources) (idx : Term) : Owner :=
   if s.single then .single else match idx with
   | .gid => .globalId
   | .tid => .localId
@@ -450,10 +557,10 @@ def Scope.owner (s : Scope) (src : Sources) (idx : Term) : Owner :=
     match s.tile src y w x k with
     | some t => .tile t
     | none => .unknown
-  | _ => .unknown
+  | _ => s.partition p idx
 
 theorem owner_sound {p a root u s} (h : Scope.Valid p a root u s) (src idx) :
-    (s.owner src idx).Owns p a root (idx.eval p a u) := by
+    (s.owner p src idx).Owns p a root (idx.eval p a u) := by
   unfold Scope.owner
   split
   · exact h.single (by assumption)
@@ -483,7 +590,12 @@ theorem owner_sound {p a root u s} (h : Scope.Valid p a root u s) (src idx) :
     refine ⟨ry,_,rx,?_,?_⟩
     · dsimp only; omega
     · simp only [Tile.row,Nat.mod_add_mod]
-  · trivial
+  · intro v lane
+    rw [← h.lane] at lane ⊢
+    exact Bits.owns (bits_sound v lane h.facts idx)
+      (Nat.lt_succ_of_le (upper_sound v lane h.facts .group))
+      (Nat.lt_succ_of_le (upper_sound v lane h.facts .tid))
+      (Nat.lt_succ_of_le (upper_sound v lane h.facts .gid))
 
 def space (sh : Bool) (k epoch : Nat) : AccessSpace :=
   if sh then .shared (toString k) epoch else .global (toString k)
@@ -508,10 +620,10 @@ def collect (p : Policy) (src : Sources) (s : Scope) (ins : List Nat) : Code →
   | .access _ m =>
     if enabled p m.shared m.binding then
       ins.map fun k => ⟨space m.shared m.binding k,.ofWrite m.effect.writes,
-        m.effect.atomicOp,s.owner src m.index.term⟩
+        m.effect.atomicOp,s.owner p src m.index.term⟩
     else []
   | .seq x y => collect p src s ins x ++ collect p src s (x.ends.fromLabels ins) y
-  | .branch _ c x y =>
+  | .branch _ c x y _ =>
     collect p src (s.branch true c.term) ins x ++ collect p src (s.branch false c.term) ins y
   | .loop d _ _ _ body => collect p src (s.turn d) (ins ++ body.ends.labels).eraseDups body
   | _ => []
@@ -559,7 +671,7 @@ theorem collect_sound {p a root u src s ins start log} (h : Scope.Valid p a root
     rw [trace]
     exact Covered.append (ih h mem (fun _ hx => sub (List.mem_append_left _ hx)))
       (jh h (phase_mem mem) (fun _ hy => sub (List.mem_append_right _ hy)))
-  | branch d c x y ih jh =>
+  | branch d c x y phis ih jh =>
     rw [collect] at sub
     rw [trace]
     have test := h.branch c.term
@@ -653,7 +765,7 @@ theorem separate_index {p code a b u v sh k i j x y w z pre pre' post post'}
   simp only [independent,Bool.or_eq_true,Bool.and_eq_true,beq_iff_eq] at pair
   rcases pair with atomic | ⟨rfl,ok⟩
   · exact conflict.2 atomic
-  · refine Owner.unique hu hv ca.group cb.group ne ok ?_ hl hr
+  · refine Owner.unique hu hv ca cb ne ok ?_ hl hr
     cases sh with
     | false => exact inputs rfl _ ml
     | true => cases l <;> first | trivial | contradiction
@@ -703,5 +815,11 @@ theorem checkKernel_sound {p m zero} (ok : checkKernel p m zero = .ok ()) :
   rename_i pos sync _ bounds race
   have uniform : syncOK true m.code := by simpa using sync
   exact ⟨certify_sound (by omega) bounds uniform,race_sound bounds uniform race,uniform⟩
+
+theorem checkKernel_defined {p m zero} (ok : checkKernel p m zero = .ok ())
+    {a u} (v : Conforms p a) (lane : u.lane < p.threads) : Defined p a u m.code := by
+  unfold checkKernel at ok
+  repeat' first | contradiction | split at ok
+  exact issue_defined (path := []) v lane (by simp [Holds]) _ (by assumption)
 
 end MallowCert.Spirv

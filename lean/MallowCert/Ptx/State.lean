@@ -93,52 +93,114 @@ theorem tid_in_range {n i : Nat} (h : i < n) (hn : n ≤ 1024) :
 def PtxModule.regType (m : PtxModule) (r : PtxReg) : Option PtxType :=
   (m.regs.find? fun pair => pair.2.contains r).map Prod.fst
 
-def PtxModule.hasArg (m : PtxModule) : Arg → Bool
+private def argOK (m : PtxModule) (ty : PtxReg → Option PtxType) : Arg → Bool
   | .symbol s => (m.shared.lookup s).isSome
-  | .reg r => (m.regType r).isSome
+  | .reg r => (ty r).isSome
   | .imm n => n < 2^64
   | .floatBits .. | .special .. => true
 
-def PtxModule.hasPred (m : PtxModule) : Option PtxPred → Bool
+private def predOK (ty : PtxReg → Option PtxType) : Option PtxPred → Bool
   | none => true
-  | some (.positive r) | some (.negative r) => m.regType r == some .pred
+  | some (.positive r) | some (.negative r) => ty r == some .pred
 
 /-- A memory operand must hold the whole access. Narrow loads may extend into
     a wider register, but neither predicates nor f16 are memory types. -/
 def fitsRegister (t rt : PtxType) : Bool :=
   t != .pred && t != .f16 && rt != .pred && rt.bytes ≥ (if t.bytes == 16 then 4 else t.bytes)
 
-def PtxModule.hasWord (m : PtxModule) : Arg → Bool
-  | .reg r => (m.regType r).any [.u32,.b32].contains
+private def wordOK (ty : PtxReg → Option PtxType) : Arg → Bool
+  | .reg r => (ty r).any [.u32,.b32].contains
   | .imm n => n < 2^32
   | _ => false
 
 /-- Resolve declarations including dead blocks.
     In particular a memory address must be a declared 64-bit register. -/
-def wellFormed (m : PtxModule) : PtxInsn → Bool
+private def operands (m : PtxModule) (ty : PtxReg → Option PtxType) : PtxInsn → Bool
   | .label .. | .barrier | .ret => true
-  | .bra p target => m.hasPred p && m.code.contains (.label target)
-  | .trap p => m.hasPred p
+  | .bra p target => predOK ty p && m.code.contains (.label target)
+  | .trap p => predOK ty p
   | .mem w sp t addr rs =>
-    m.regType addr == some .u64 && (!w || sp != .global_cs) &&
+    ty addr == some .u64 && (!w || sp != .global_cs) &&
     rs.length == (if t.bytes == 16 then 4 else 1) && rs.all fun r =>
-      (m.regType r).any (fitsRegister t)
+      (ty r).any (fitsRegister t)
   | .atom op d addr args =>
-    m.regType addr == some .u64 && m.hasWord (.reg d) &&
-    args.length == op.arity && args.all m.hasWord
+    ty addr == some .u64 && wordOK ty (.reg d) &&
+    args.length == op.arity && args.all (wordOK ty)
   | .mma op d a b c =>
     d.length == 4 && a.length == op.words.1 && b.length == op.words.2 && c.length == 4 &&
-    (d ++ a ++ b ++ c).all fun r => m.hasWord (.reg r)
+    (d ++ a ++ b ++ c).all fun r => wordOK ty (.reg r)
   | .ldmatrix ds addr =>
-    m.regType addr == some .u64 && ds.length == 4 && ds.all fun r => m.hasWord (.reg r)
-  | .param t d name => m.params.contains (t,name) && m.regType d == some t
-  | .setp _cmp _ty d x y => m.regType d == some .pred && m.hasArg x && m.hasArg y
+    ty addr == some .u64 && ds.length == 4 && ds.all fun r => wordOK ty (.reg r)
+  | .param t d name => m.params.contains (t,name) && ty d == some t
+  | .setp _cmp _ty d x y => ty d == some .pred && argOK m ty x && argOK m ty y
   | .alu op t d args =>
-    (m.regType d).any (fun dt => dt.bytes == (if op == .mul_wide then 2*t.bytes else t.bytes)) &&
-    args.length == op.arity && args.all m.hasArg
-  | .cvt _round t _src d x => (m.regType d).any (·.bytes == t.bytes) && m.hasArg x
-  | .warp op d args => (m.regType d).isSome && args.length == op.arity && args.all m.hasArg
-  | .unpack lo hi x => m.regType lo == some .b16 && m.regType hi == some .b16 && m.hasArg x
+    (ty d).any (fun dt => dt.bytes == (if op == .mul_wide then 2*t.bytes else t.bytes)) &&
+    args.length == op.arity && args.all (argOK m ty)
+  | .cvt _round t _src d x => (ty d).any (·.bytes == t.bytes) && argOK m ty x
+  | .warp op d args => (ty d).isSome && args.length == op.arity && args.all (argOK m ty)
+  | .unpack lo hi x => ty lo == some .b16 && ty hi == some .b16 && argOK m ty x
+
+def wellFormed (m : PtxModule) := operands m m.regType
+
+-- Register declarations are often one per line. Build the index once
+-- per module instead of scanning every declaration for every operand.
+local instance : Hashable PtxReg where
+  hash
+    | .r i => hash i
+    | .ptr i => hash (i,1)
+    | .len i => hash (i,2)
+    | .v i j => hash (i,j,3)
+    | .tmp t => hash t.text
+
+private abbrev RegMap := Std.HashMap PtxReg PtxType
+
+private def addRegs (t : PtxType) (rs : List PtxReg) (db : RegMap) :=
+  rs.foldl (fun table r => table.insert r t) db
+
+private theorem addRegs_get (r t rs db) :
+    (addRegs t rs db)[r]? = if rs.contains r then some t else db[r]? := by
+  unfold addRegs
+  induction rs generalizing db with
+  | nil => simp
+  | cons d rest ih =>
+    rw [List.foldl_cons,ih,Std.HashMap.getElem?_insert]
+    simp; grind
+
+private def regMap (groups : List (PtxType × List PtxReg)) : RegMap :=
+  groups.foldr (fun group => addRegs group.1 group.2) {}
+
+private theorem regMap_get (m : PtxModule) :
+    (fun r => (regMap m.regs)[r]?) = m.regType := by
+  funext r
+  unfold regMap PtxModule.regType
+  induction m.regs with
+  | nil => simp
+  | cons g rest ih =>
+    rw [List.foldr_cons,addRegs_get,ih,List.find?_cons]
+    cases g.2.contains r <;> rfl
+
+private def checkOperands (m : PtxModule) : Bool :=
+  let db := regMap m.regs
+  m.code.all (operands m (fun r => db[r]?))
+
+theorem checkOperands_eq (m : PtxModule) : checkOperands m = m.code.all (wellFormed m) := by
+  simp only [checkOperands,regMap_get,wellFormed]
+
+private def distinctNames (seen : Std.HashSet String) : List String → Bool
+  | [] => true
+  | x :: xs => !seen.contains x && distinctNames (seen.insert x) xs
+
+private theorem distinctNames_iff (xs seen) :
+    distinctNames seen xs ↔ xs.Nodup ∧ ∀ x ∈ xs, x ∉ seen := by
+  induction xs generalizing seen with
+  | nil => simp [distinctNames]
+  | cons x xs ih =>
+    simp only [distinctNames,Bool.and_eq_true,Bool.not_eq_true',ih,
+      List.nodup_cons,List.mem_cons,Std.HashSet.mem_insert,beq_iff_eq]
+    grind
+
+theorem distinct_registers (xs : List String) : distinctNames {} xs ↔ xs.Nodup := by
+  simp [distinctNames_iff]
 
 def scalarOK (ty : PtxType) (name : String) : Bool :=
   match ty with
@@ -153,10 +215,10 @@ def structureOK (m : PtxModule) (p : PtxPolicy) : Bool :=
     [(.u64,"param_" ++ b.name ++ "_ptr"),(.u64,"param_" ++ b.name ++ "_len")]) ++
       p.scalars &&
   (m.params.map Prod.snd).Nodup && (m.shared.map Prod.fst).Nodup &&
-  (m.regs.flatMap fun pair => pair.2.map PtxReg.text).Nodup &&
+  distinctNames {} (m.regs.flatMap fun pair => pair.2.map PtxReg.text) &&
   (m.code.toList.filterMap fun insn =>
     if let .label name := insn then some name else none).Nodup &&
-  m.code.all (wellFormed m) && decodePtx (renderPtx m) == some m
+  checkOperands m && decodePtx (renderPtx m) == some m
 
 abbrev Symbols := PtxReg → Term
 

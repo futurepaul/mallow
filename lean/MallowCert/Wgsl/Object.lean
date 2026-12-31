@@ -37,6 +37,23 @@ theorem wgsl_checkObject_races {policy cert wgsl}
   obtain ⟨rfl,exactBytes⟩ := render_parse parsed
   exact ⟨p,_,hp,hm,exactBytes,parsed,certify_sound ok,certify_races ok⟩
 
+theorem wgsl_checkObject_defined {policy cert wgsl}
+    (ok : checkWgslObject policy cert wgsl = .ok ()) :
+    ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
+      ∀ a (u : Spirv.Input), Spirv.Conforms p a → u.lane < p.threads → Spirv.Defined p a u m.code := by
+  unfold checkWgslObject at ok
+  split at ok <;> try contradiction
+  rename_i p hp
+  split at ok <;> try contradiction
+  rename_i m hm
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i decoded parsed
+  obtain ⟨rfl,_⟩ := render_parse parsed
+  unfold certify at ok
+  repeat' first | contradiction | split at ok
+  exact ⟨p,_,hp,hm,fun _ _ v lane => checkKernel_defined (zero := "zero workgroup size") ok v lane⟩
+
 theorem wgsl_checkObject_sound {policy cert wgsl}
     (ok : checkWgslObject policy cert wgsl = .ok ()) :
     ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧

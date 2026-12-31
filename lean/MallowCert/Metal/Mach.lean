@@ -100,7 +100,7 @@ def symbol : Bin → String
   | .add | .fadd => "+"
   | .sub | .fsub => "-"
   | .mul | .fmul => "*"
-  | .fdiv => "/"
+  | .fdiv | .udiv => "/"
   | .band => "&"
   | .bor => "|"
   | .xor => "^"
@@ -119,7 +119,7 @@ abbrev AtomicFields := List (Nat × Nat)
 
 def atomicFields : Code → AtomicFields
   | .access _ ⟨false,k,f,_,_,.atomic ..⟩ => [(k,f)]
-  | .seq a b | .branch _ _ a b => atomicFields a ++ atomicFields b
+  | .seq a b | .branch _ _ a b _ => atomicFields a ++ atomicFields b
   | .loop _ _ _ _ b => atomicFields b
   | _ => []
 
@@ -164,9 +164,14 @@ def statement (s : SyntaxProfile) (c : Context) : Code → Doc
   | .calc d (.bin op x y) => .line (s.letVal d op.result s!"v{x.id} {symbol op} v{y.id}")
   | .access d a => s.access c d a
   | .sync _ => .line s.barrier
-  | .branch _ cond yes no =>
-    .scope (s!"if (v{cond.id}) " ++ "{")
-      (.seq (statement s c yes) (.seq (.line "} else {") (statement s c no))) "}"
+  | .branch _ cond yes no phis =>
+    let decls := lines (phis.map fun f => s.varVal f.id f.yes.ty
+      (if f.yes.ty == .f then "0.0f" else "0u"))
+    let arm := fun (body : Doc) (pick : Phi → Value) =>
+      Doc.seq body (lines (phis.map fun f => s!"v{f.id} = v{(pick f).id};"))
+    .seq decls (.scope (s!"if (v{cond.id}) " ++ "{")
+      (.seq (arm (statement s c yes) Phi.yes)
+        (.seq (.line "} else {") (arm (statement s c no) Phi.no))) "}")
   | .loop d lo hi carry body =>
     let pre := s.varVal d .u s!"v{lo.id}"
     let (init,step) := match carry with

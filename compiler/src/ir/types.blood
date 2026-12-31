@@ -78,96 +78,44 @@ pub fn float_bits(text: str, ty: IrType) -> Option<u64> {
     .None
 }
 
-/// True if this type is floating-point scalar or vector.
-pub fn IrType.is_float(ty: IrType) -> bool {
-    if ty is .Prim(pt) {
-        return pt is .F16 | .F32 | .F64 | .F32x4
-    }
-    false
+/// Only scalar IR values enter the formal language. Nominal types use
+/// their underlying representation. Vectors and handles stay in the IR.
+pub fn IrType.lang_ty(ty: IrType) -> Option<LangScalarTy> {
+    let .Some(p) = scalar_prim(ty) else { return .None }
+    lang_scalar_ty(p)
 }
 
-/// Canonical hardware compute register width (`32` or `64` bits — NEVER 8 or 16!).
-/// Compact widths (`u8`, `i8`, `u16`, `i16`, `f16`) exist strictly as storage widths in memory.
-@derive(Copy, Eq, Show)
-pub enum ComputeWidth {
-    W32
-    W64
+pub fn IrType.is_float(ty: IrType) -> bool {
+    if ty is .Prim(.F32x4) { return true }
+    ty is .Prim(_) && ty.lang_ty() is .Some(t) && lang_is_float(t)
 }
 
 pub fn ComputeWidth.bits(w: ComputeWidth) -> u8 {
-    match w {
-        .W32 => 32
-        .W64 => 64
-    }
+    lang_bits(w).to_u8()
 }
 
-/// Explicit signedness for canonical compute operations.
-@derive(Copy, Eq, Show)
-pub enum Signedness {
-    Unsigned
-    Signed
-}
-
-/// Exact storage bit width of a type in memory (`8`, `16`, `32`, or `64`).
 pub fn IrType.storage_bits(ty: IrType) -> u8 {
-    match ty {
-        .Prim(.U8) | .Prim(.I8) | .Prim(.Bool)
-        | .Enum { repr: .U8, .. } | .Enum { repr: .I8, .. }
-        | .Index { repr: .U8, .. } | .Index { repr: .I8, .. } => 8
-        .Prim(.U16) | .Prim(.I16) | .Prim(.F16)
-        | .Enum { repr: .U16, .. } | .Enum { repr: .I16, .. }
-        | .Index { repr: .U16, .. } | .Index { repr: .I16, .. } => 16
-        .Prim(.U32) | .Prim(.I32) | .Prim(.F32)
-        | .Enum { repr: .U32, .. } | .Enum { repr: .I32, .. }
-        | .Index { repr: .U32, .. } | .Index { repr: .I32, .. } => 32
-        .Prim(_) | .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. }
-        | .Array { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => 64
-    }
+    if ty.lang_ty() is .Some(t) { lang_storage_bits(t).to_u8() } else { 64 }
 }
 
-/// True if this type is a narrow sub-32-bit storage type (`u8`, `i8`, `u16`, `i16`, `bool`, `f16`).
 pub fn IrType.is_narrow_storage(ty: IrType) -> bool {
-    ty.storage_bits() < 32
+    ty.lang_ty() is .Some(t) && lang_is_narrow_storage(t)
 }
 
-/// Canonical signedness shared between IR, checker, and all backends.
 pub fn IrType.signedness(ty: IrType) -> Signedness {
-    match ty {
-        .Prim(.I8) | .Prim(.I16) | .Prim(.I32) | .Prim(.I64)
-        | .Prim(.F16) | .Prim(.F32 | .F64) | .Prim(.F32x4)
-        | .Enum { repr: .I8 | .I16 | .I32 | .I64, .. }
-        | .Index { repr: .I8 | .I16 | .I32 | .I64, .. } => .Signed
-        .Prim(_) | .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. }
-        | .Array { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => .Unsigned
-    }
+    if ty is .Prim(.F32x4) { return .Signed }
+    if ty.lang_ty() is .Some(t) { lang_signedness(t) } else { .Unsigned }
 }
 
-/// Canonical hardware register compute width (`32` or `64`) for a type on `target`.
 pub fn IrType.compute_width(ty: IrType, target: mallow.syntax.TargetArch) -> ComputeWidth {
-    match ty {
-        .Prim(.U32) | .Prim(.I32) | .Prim(.F32)
-        | .Index { repr: .U32 | .I32, .. }
-        | .Enum { repr: .U32 | .I32, .. } => .W32
-        .Prim(.U8 | .I8 | .U16 | .I16 | .Bool | .F16)
-        | .Index { repr: .U8 | .I8 | .U16 | .I16, .. }
-        | .Enum { repr: .U8 | .I8 | .U16 | .I16, .. } => {
-            if target is .Wasm32 | .Ptx { .W32 } else { .W64 }
-        }
-        .Prim(_) | .Enum { .. } | .Index { .. } | .Ptr { .. } | .Slice { .. }
-        | .Array { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => .W64
-    }
+    if ty.lang_ty() is .Some(t) { lang_compute_width(t, lang_target(target)) } else { .W64 }
 }
 
-/// Canonical register compute type for ALU operations (never 8-bit or 16-bit!).
 pub fn IrType.canonical_compute_type(ty: IrType, target: mallow.syntax.TargetArch) -> IrType {
-    match ty {
-        .Prim(.U8) | .Prim(.U16) => if target is .Wasm32 | .Ptx { .Prim(.U32) } else { .Prim(.U64) }
-        .Prim(.I8) | .Prim(.I16) => if target is .Wasm32 | .Ptx { .Prim(.I32) } else { .Prim(.I64) }
-        .Enum { repr, .. } => IrType.canonical_compute_type(.Prim(repr), target)
-        .Index { repr, .. } => IrType.canonical_compute_type(.Prim(repr), target)
-        .Prim(_) | .Ptr { .. } | .Slice { .. } | .Array { .. }
-        | .Pool { .. } | .Vram { .. } | .Buffer { .. } | .Layout(_) => ty.clone()
+    if ty.lang_ty() is .Some(t) {
+        return .Prim(lang_prim(lang_canonical_compute_ty(t, lang_target(target))))
     }
+    ty.clone()
 }
 
 /// True if `name` collides with a reserved x86-64/ARM64 register or GAS operand keyword.

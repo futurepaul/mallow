@@ -61,7 +61,7 @@ priv fn scalar_repr(ty: IrType) -> mallow.syntax.PrimType fails { InterpTrap } {
 }
 
 priv fn boolean_val(b: bool) -> InterpVal {
-    .Int(if b { 1 } else { 0 })
+    .Int(lang_truth_word(b))
 }
 
 priv fn InterpVal.integer(v: InterpVal) -> u64 fails { InterpTrap } {
@@ -97,8 +97,7 @@ priv fn as_float(v: InterpVal, ty: IrType) -> f32 fails { InterpTrap } {
 /// one value bit even though its addressable storage occupies a byte.
 pub fn IrType.narrows_copy_from(dst: IrType, src: IrType) -> bool {
     if dst.is_float() || src.is_float() { return false }
-    if dst is .Prim(.Bool) { return !(src is .Prim(.Bool)) }
-    dst.storage_bits() < src.storage_bits()
+    lang_narrows_copy(dst.lang_ty() ?? .U64, src.lang_ty() ?? .U64)
 }
 
 priv fn convert_val(v: InterpVal, src: IrType, dst: IrType) -> InterpVal fails { InterpTrap } {
@@ -125,7 +124,7 @@ priv fn convert_val(v: InterpVal, src: IrType, dst: IrType) -> InterpVal fails {
         _ => {}
     }
     let p = scalar_repr(dst)?
-    if p is .Bool { return boolean_val(v.truth()?) }
+    if p is .Bool && v is .Float32(_) { return boolean_val(v.truth()?) }
     if p is .F32 {
         if v is .Float32(_) { return v }
         return .Float32(std.f32.to_bits(as_float(v, src)?))
@@ -172,8 +171,13 @@ priv fn binary_val(
     op: mallow.syntax.BinOp, a: InterpVal, b: InterpVal, lt: IrType, rt: IrType, dst: IrType,
     target: mallow.syntax.TargetArch
 ) -> InterpVal fails { InterpTrap } {
-    if op is .And { return boolean_val(a.truth()? && b.truth()?) }
-    if op is .Or { return boolean_val(a.truth()? || b.truth()?) }
+    if op is .And | .Or {
+        let lhs = lang_truth_word(a.truth()?)
+        let rhs = lang_truth_word(b.truth()?)
+        let .Some(r) = eval_const_binop_u64(const_op(op, false), lhs, rhs, 64, false)
+            else { fail .UnsupportedOp }
+        return .Int(r)
+    }
     let lp = scalar_repr(lt)?
     let rp = scalar_repr(rt)?
     if lp is .F32 || rp is .F32 { return float_bin(op, as_float(a, lt)?, as_float(b, rt)?)? }
@@ -566,7 +570,8 @@ priv fn intrinsic_val(
         if name == "min_u64" || name == "max_u64" {
             let x = args[0].integer()?
             let y = args[1].integer()?
-            let raw = if minimum { std.num.min(x, y) } else { std.num.max(x, y) }
+            let .Some(raw) = eval_const_binop_u64(if minimum { .Min } else { .Max }, x, y, 64, false)
+                else { fail .UnsupportedOp }
             return convert_val(.Int(raw), .Prim(.U64), dst)?
         }
         let a = convert_val(args[0], lt, dst)?

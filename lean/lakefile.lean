@@ -26,6 +26,10 @@ lean_lib WasmAudit where
 lean_lib PtxAudit where
   roots := #[`MallowCert.PtxAudit]
 
+@[default_target]
+lean_lib LangAudit where
+  roots := #[`MallowCert.LangAudit]
+
 lean_exe «mallow-cert» where
   root := `Main
 

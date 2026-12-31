@@ -1,3 +1,4 @@
+import MallowCert.Lang
 import MallowCert.Module
 import MallowCert.Spatial
 import MallowCert.Policy

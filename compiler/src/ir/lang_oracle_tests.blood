@@ -1,0 +1,457 @@
+namespace mallow.ir
+
+// Stable batch order shared with the independent evaluator in LangAudit.
+priv fn oracle_types() -> Vec<LangScalarTy> {
+    [.U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64, .Bool]
+}
+
+priv fn oracle_ops() -> Vec<LangConstBinOp> {
+    [.Add, .Sub, .Mul, .Div, .Rem, .BitAnd, .BitOr, .BitXor, .Shl, .Shr, .Sar,
+     .Min, .Max, .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .And, .Or]
+}
+
+priv fn oracle_values() -> Vec<u64> {
+    [0, 1, std.u64.MAX, 5, 0x7f, 0x80, 0x7fff, 0x8000, 0x7fffffff, 0x80000000,
+     0x700000005, 0xffffffff, 0x8000000000000000, 0x7fffffffffffffff, 0xfffffffe, 3]
+}
+
+priv struct LangBatch {
+    rows: str = ""
+    expected: Vec<str> = []
+}
+
+priv fn LangBatch.check(batch: LangBatch, dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let path = "$dir/queries"
+    std.sys.write_text(path, batch.rows)?
+    let cmd = std.sys.command("lake")
+    cmd.cwd = "../lean"
+    cmd.args = ["env", "lean", "--run", "MallowCert/LangAudit.lean", "--eval-batch", path.clone()]
+    cmd.timeout_ns = 90_000_000_000
+    let run = std.sys.Process.run(cmd)?
+    assert run.stdout.contains("Lang scalar schema $LANG_SCHEMA_FINGERPRINT")
+    let results = std.sys.Fs.read_text("$path.out")?.trim().lines()
+    assert results.len() == batch.expected.len()
+    for i in 0..results.len() {
+        if results[i] != batch.expected[i] {
+            let lines = batch.rows.lines()
+            std.sys.Stdio.eprintln("Lang mismatch on ${lines[i]}: Lean ${results[i]}, Blood ${batch.expected[i]}")
+            assert false
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "Lang oracle Lean versus generated Blood integer matrix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_lang_batch_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let batch = LangBatch {}
+        let types = oracle_types()
+        let ops = oracle_ops()
+        let words = oracle_values()
+        for i in 0..types.len() {
+            for j in 0..types.len() {
+                for x in words {
+                    batch.rows.push("$i $j $x\n")
+                    batch.expected.push("${lang_eval_const_cast(x, types[i], types[j])}")
+                }
+            }
+        }
+        let rhs = words.clone()
+        for n in [7u64, 31, 32, 33, 63, 64] { rhs.push(n) }
+        for i in 0..ops.len() {
+            for bits in [8u64, 16, 32, 64] {
+                for s in 0..2 {
+                    let sign: Signedness = if s == 0 { .Unsigned } else { .Signed }
+                    for p in 0..2 {
+                        for a in words {
+                            for b in rhs {
+                                let r = lang_fold_integer(ops[i], a, b, bits, sign, p == 1)
+                                batch.rows.push("$i $a $b $bits $s $p\n")
+                                batch.expected.push(if r is .Some(x) { "$x" } else { "none" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        batch.check(tmp.path())?
+        std.sys.Stdio.eprintln("Lang schema $LANG_SCHEMA_FINGERPRINT matched ${batch.expected.len()} Lean queries")
+    }
+}
+
+// A single set of typed expressions is shared by all four machine drivers.
+// All entries receive raw u64 inputs at runtime. A constant nonzero divisor
+// allows the verifiers to establish safety for every possible dividend.
+@derive(Copy, Show)
+priv struct LangProbe {
+    op: mallow.syntax.BinOp
+    left: LangScalarTy
+    right: LangScalarTy
+    compound: bool = false
+    cast: bool = false
+}
+
+priv fn oracle_probes() -> Vec<LangProbe> {
+    let probes: Vec<LangProbe> = []
+    let ops: Vec<mallow.syntax.BinOp> = [.Add, .Sub, .Mul, .Div, .Rem, .BitAnd, .BitOr, .BitXor,
+        .Shl, .Shr, .Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+    let wide: Vec<LangScalarTy> = [.U64, .I64, .U32, .I32]
+    for t in wide {
+        for op in ops {
+            probes.push(LangProbe { op, left: t, right: if op is .Shl | .Shr { .U32 } else { t } })
+        }
+    }
+    let bitwise: Vec<mallow.syntax.BinOp> = [.BitAnd, .BitOr, .BitXor]
+    for op in bitwise { probes.push(LangProbe { op, left: .U32, right: .U64 }) }
+    probes.push(LangProbe { op: .Add, left: .I32, right: .I64 })
+    probes.push(LangProbe { op: .Add, left: .U8, right: .U64 })
+    probes.push(LangProbe { op: .BitOr, left: .U16, right: .U32 })
+    probes.push(LangProbe { op: .Shl, left: .U32, right: .U8 })
+    probes.push(LangProbe { op: .Shl, left: .U64, right: .U64 })
+    probes.push(LangProbe { op: .Shr, left: .I64, right: .U64 })
+    probes.push(LangProbe { op: .Shl, left: .U32, right: .U64 })
+    probes.push(LangProbe { op: .Shr, left: .U32, right: .U64 })
+    probes.push(LangProbe { op: .BitOr, left: .U64, right: .I32 })
+    probes.push(LangProbe { op: .BitXor, left: .I32, right: .U64 })
+    probes.push(LangProbe { op: .And, left: .U64, right: .U64 })
+    probes.push(LangProbe { op: .Or, left: .U64, right: .U64 })
+    let assignments: Vec<mallow.syntax.BinOp> = [.Add, .Sub, .BitAnd, .BitOr, .BitXor]
+    for op in assignments {
+        probes.push(LangProbe { op, left: .U64, right: .U64, compound: true })
+    }
+    for t in oracle_types() {
+        probes.push(LangProbe { op: .Add, left: .U64, right: t, cast: true })
+    }
+    probes
+}
+
+priv fn LangProbe.body(q: LangProbe, target: mallow.syntax.TargetArch) -> str {
+    let l = lang_prim(q.left).name()
+    let r = lang_prim(q.right).name()
+    if q.cast { return "lease z:u64 = u64(${r}(a));" }
+    if q.op is .Div | .Rem {
+        // A6P1 loses the nonzero constant at mov wN,wN and sxtw.
+        // Widen after truncation. Division by positive 3 always fits the
+        // original width, even at INT_MIN.
+        if target is .Arm64 && q.left is .U32 {
+            return "lease z:u64 = u64(u32(a)) ${q.op.symbol()} divisor_u64;"
+        }
+        if target is .Arm64 && q.left is .I32 {
+            return "lease z:u64 = u64(i64(i32(a)) ${q.op.symbol()} divisor_i64);"
+        }
+        // PTX tracks mov.u64 and mov.b64, but forgets mov.s64.
+        let divisor = if target is .Ptx && q.right is .I64 { "i64(divisor_u64)" } else { "divisor_$r" }
+        return "lease z:u64 = u64(${l}(a) ${q.op.symbol()} $divisor);"
+    }
+    let code = "lease x:$l = ${l}(a); lease y:$r = ${r}(b); "
+    let op = q.op.symbol()
+    if q.op is .And | .Or { return "${code}lease z:u64 = select((x != 0) $op (y != 0), u64(1), u64(0));" }
+    if q.compound { return "${code}x ${op}= y; lease z:u64 = x;" }
+    if q.op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+        return "${code}lease z:u64 = select(x $op y, u64(1), u64(0));"
+    }
+    "${code}lease z:u64 = u64(x $op y);"
+}
+
+priv fn oracle_divisors() -> str {
+    "const divisor_u32:u32 = 3; const divisor_u64:u64 = 3; const divisor_i32:i32 = 3; const divisor_i64:i64 = 3;\n"
+}
+
+priv fn oracle_pairs() -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    for a in oracle_values() {
+        for b in [0u64, 1, 7, 31, 32, 33, 63, 64, 5, 0x700000005, std.u64.MAX, 0x80000000,
+            0x8000000000000000, 0xffffffff, 0x7fffffffffffffff, 3] {
+            pairs.push((a, b))
+        }
+    }
+    pairs
+}
+
+// Record each individual live result as a Lean batch query too. Check the
+// raw ALU bits before applying the return type's extension to the ABI word.
+priv fn oracle_expected(probes: Vec<LangProbe>, pairs: Vec<(u64, u64)>, ptx: bool, dir: str) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let batch = LangBatch {}
+    let want: Vec<u64> = []
+    let ops = oracle_ops()
+    let types = oracle_types()
+    for q in probes {
+        let op = lang_resolve_op(lang_bin_op(q.op), lang_is_signed_int(q.left))
+        let idx = 0u64
+        if q.cast {
+            while types[idx] != q.right { idx += 1 }
+        } else {
+            while ops[idx] != op { idx += 1 }
+        }
+        let ty = if q.op is .Shl | .Shr || lang_storage_bits(q.left) >= lang_storage_bits(q.right) {
+            q.left
+        } else { q.right }
+        let w = lang_storage_bits(ty)
+        let s: u64 = if lang_is_signed_int(ty) { 1 } else { 0 }
+        let p: u64 = if ptx { 1 } else { 0 }
+        for pair in pairs {
+            let a = lang_eval_const_cast(pair.0, .U64, q.left)
+            let b = if q.op is .Div | .Rem { 3u64 } else { lang_eval_const_cast(pair.1, .U64, q.right) }
+            if q.cast {
+                let r = lang_eval_const_cast(a, .U64, q.right)
+                batch.rows.push("6 $idx $a\n")
+                batch.expected.push("$r")
+                want.push(r)
+            } else {
+                let .Some(r) = lang_fold_integer(op, a, b, w, lang_signedness(ty), ptx) else { assert false; return [] }
+                batch.rows.push("$idx $a $b $w $s $p\n")
+                batch.expected.push("$r")
+                want.push(lang_eval_const_cast(r, ty, .U64))
+            }
+        }
+    }
+    batch.check(dir)?
+    want
+}
+
+priv fn oracle_result(q: LangProbe, pair: (u64, u64), got: u64, want: u64, target: mallow.syntax.TargetArch) needs { std.sys.Stdio } {
+    if got != want {
+        std.sys.Stdio.eprintln("${target.name()} ${q.body(target)} a=${pair.0} b=${pair.1}: got $got expected $want")
+        assert false
+    }
+}
+
+priv fn oracle_ir(src: str, target: mallow.syntax.TargetArch) -> IrModule needs { std.sys.Stdio } {
+    let c = compile_to_ir(src, .Some(target))
+    if !c.diags.is_empty() {
+        std.sys.Stdio.eprintln(mallow.diag.format_diag(c.diags[0], "lang.mlw", src))
+        assert false
+    }
+    c.ir
+}
+
+priv fn oracle_driver(pairs: Vec<(u64, u64)>, count: u64, target: mallow.syntax.TargetArch) -> str {
+    let n = pairs.len()
+    if target is .Wasm32 {
+        let js = """
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("lang.wasm"));
+            const e = new WebAssembly.Instance(mod).exports;
+            const words = Buffer.alloc(8 * $count * $n);
+            let pos = 0;
+            const pairs = [
+            """
+        for pair in pairs { js.push("[${pair.0}n,${pair.1}n],\n") }
+        js.push("""
+            ];
+            for (let i = 0; i < $count; i++) {
+              for (const [a,b] of pairs) {
+                words.writeBigUInt64LE(BigInt.asUintN(64, e["probe" + i](a,b)), pos);
+                pos += 8;
+              }
+            }
+            fs.writeFileSync("words", words);
+            """)
+        return js
+    }
+    let c = "typedef unsigned long U;\n"
+    for i in 0..count { c.push("extern U probe${i}(U,U);\n") }
+    c.push("static U (*const f[])(U,U) = {")
+    for i in 0..count { c.push("probe$i,") }
+    c.push("};\nstatic const U pairs[][2] = {")
+    for pair in pairs { c.push("{${pair.0}UL,${pair.1}UL},") }
+    c.push("""
+        };
+        static U words[$count][$n];
+        static void run(void) {
+          for (int i=0; i<$count; ++i)
+            for (int j=0; j<$n; ++j)
+              words[i][j] = f[i](pairs[j][0],pairs[j][1]);
+        }
+        """)
+    if target is .Arm64 {
+        c.push("""
+            void _start(void) {
+              run();
+              register long fd asm("x0") = 1;
+              register void *data asm("x1") = words;
+              register long len asm("x2") = sizeof words;
+              register long nr asm("x8") = 64;
+              asm volatile("svc #0" : "+r"(fd) : "r"(data), "r"(len), "r"(nr) : "memory");
+              fd = fd != sizeof words;
+              nr = 93;
+              asm volatile("svc #0" :: "r"(fd), "r"(nr) : "memory");
+              __builtin_unreachable();
+            }
+            """)
+    } else {
+        c.push("\n#include <stdio.h>\nint main(void) { run(); return fwrite(words, sizeof words, 1, stdout) != 1; }\n")
+    }
+    c
+}
+
+priv fn oracle_cpu(target: mallow.syntax.TargetArch)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, mallow.verify.MwCert }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, mallow.emit.X86LowerError, mallow.emit.ElfEmitError } {
+    let tmp = std.r#test.TempDir.with_prefix("mw_lang_cpu_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let probes = oracle_probes()
+    let pairs = oracle_pairs()
+    let src = "target ${target.name()};\n${oracle_divisors()}"
+    for i in 0..probes.len() {
+        let body = probes[i].body(target)
+        src.push("export proc probe${i}(a:u64,b:u64)->u64 { $body return z; }\n")
+    }
+    let ir = oracle_ir(src, target)
+    let driver = oracle_driver(pairs, probes.len(), target)
+    let cmd = std.sys.command("sh")
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 30_000_000_000
+    if target is .Wasm32 {
+        let .Ok(m) = mallow.emit.emit_wasm_artifact(ir) else { assert false; return }
+        let status = mallow.verify.check_wasm_object_inproc(m.policy, m.cert, m.wasm)
+        if !(status is .Ok) { std.sys.Stdio.eprintln(mallow.verify.mach_check_error(status)); assert false }
+        std.sys.Fs.write("$dir/lang.wasm", m.wasm)?
+        std.sys.write_text("$dir/run.cjs", driver)?
+        cmd.args = ["-ec", "node run.cjs"]
+    } else {
+        std.sys.write_text("$dir/run.c", driver)?
+        if target is .X86_64 {
+            let xm = mallow.emit.lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?
+            let report = match mallow.emit.certify_with_lean(ir, xm, .Inproc) {
+                .Ok(v) => v
+                .Err(e) => { std.sys.Stdio.eprintln(e.message); assert false; return }
+            }
+            let .Some(elf) = report.verified_elf else { assert false; return }
+            std.sys.Fs.write("$dir/lang.o", elf)?
+            cmd.args = ["-ec", "cc -O2 -no-pie run.c lang.o -o live; ./live >words"]
+        } else {
+            let elf = mallow.emit.certified_arm64_object(ir, .Elf64)?
+            std.sys.Fs.write("$dir/lang.o", elf)?
+            cmd.args = ["-ec", """
+                clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c run.c -o run.o
+                set -- -m aarch64elf -static -o live run.o lang.o
+                if command -v ld.lld >/dev/null; then ld.lld "$$@"
+                else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$$@"; fi
+                qemu-aarch64-static live >words
+                """]
+        }
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => { std.sys.Stdio.eprintln(output.stderr); assert false; return }
+        _ => ?
+    }
+    let bytes = std.sys.Fs.read("$dir/words")?
+    let want = oracle_expected(probes, pairs, false, dir)?
+    assert bytes.len() == want.len() * 8
+    for i in 0..want.len() {
+        let word = 0u64
+        for j in 0..8 { word |= bytes[i * 8 + j].to_u64() << (j * 8) }
+        oracle_result(probes[i / pairs.len()], pairs[i % pairs.len()], word, want[i], target)
+    }
+    std.sys.Stdio.eprintln("${target.name()} matched ${want.len()} certified Lang results")
+}
+
+@timeout(ms: 120000)
+test "Lang oracle certified x86-64 ELF" {
+    provide { std.sys.Host, mallow.verify.MwCert } { oracle_cpu(.X86_64)? }
+}
+
+@timeout(ms: 120000)
+test "Lang oracle certified ARM64 ELF under QEMU" {
+    provide { std.sys.Host, mallow.verify.MwCert } { oracle_cpu(.Arm64)? }
+}
+
+@timeout(ms: 120000)
+test "Lang oracle certified Wasm32 under Node" {
+    provide { std.sys.Host, mallow.verify.MwCert } { oracle_cpu(.Wasm32)? }
+}
+
+// PTP1 buffers have four-byte elements. Each lane reads and writes two
+// disjoint planes so the comparison includes all 64 bits, even for casts.
+priv fn oracle_kernel(q: LangProbe) -> str needs { std.sys.Stdio, mallow.verify.MwCert } {
+    let src = """
+        target ptx;
+        ${oracle_divisors()}
+        gpu proc probe(xs:buffer<u32>, ys:buffer<u32>, out:mut buffer<u32>) workgroup(256)
+          requires ys.len >= xs.len
+          requires out.len >= xs.len
+        {
+          lease i:u32 = global_id.x;
+          lease j:u32 = i + 256;
+          if u64(i) < xs.len {
+            if u64(j) < xs.len {
+              lease a:u64 = u64(xs[i]) | (u64(xs[j]) << 32);
+              lease b:u64 = u64(ys[i]) | (u64(ys[j]) << 32);
+              ${q.body(.Ptx)}
+              out[i] = u32(z);
+              out[j] = u32(z >> 32);
+            }
+          }
+        }
+        """
+    let ir = oracle_ir(src, .Ptx)
+    let m = match mallow.emit.emit_ptx_artifact(ir) {
+        .Ok(v) => v
+        .Err(e) => { std.sys.Stdio.eprintln("${q.body(.Ptx)} $e"); assert false; return "" }
+    }
+    let status = mallow.verify.check_ptx_inproc(m.policy, m.cert, m.ptx)
+    if !(status is .Ok) {
+        std.sys.Stdio.eprintln("${q.body(.Ptx)} ${mallow.verify.mach_check_error(status)}\n${m.ptx}")
+        assert false
+    }
+    m.ptx
+}
+
+@timeout(ms: 120000)
+test "Lang oracle certified PTX on CUDA with saturating shifts" {
+    provide { std.sys.Host, mallow.verify.MwCert, mallow.runtime.MwCuda } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_lang_ptx_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let probes = oracle_probes()
+        let pairs = oracle_pairs()
+        let n = pairs.len()
+        assert n == 256
+        let want = oracle_expected(probes, pairs, true, tmp.path())?
+        assert mallow.runtime.MwCuda.open() == 0
+        let xs: Vec<f32> = Vec.filled(2*n, 0.0f32)
+        let ys: Vec<f32> = Vec.filled(2*n, 0.0f32)
+        for i in 0..n {
+            xs[i] = std.f32.from_bits(pairs[i].0.to_u32())
+            xs[i+n] = std.f32.from_bits((pairs[i].0 >> 32).to_u32())
+            ys[i] = std.f32.from_bits(pairs[i].1.to_u32())
+            ys[i+n] = std.f32.from_bits((pairs[i].1 >> 32).to_u32())
+        }
+        let a = mallow.runtime.MwCuda.alloc(8*n)
+        let b = mallow.runtime.MwCuda.alloc(8*n)
+        let dst = mallow.runtime.MwCuda.alloc(8*n + 16)
+        assert a != 0 && b != 0 && dst != 0
+        assert mallow.runtime.MwCuda.htod_f32(a, xs) == 0
+        assert mallow.runtime.MwCuda.htod_f32(b, ys) == 0
+        for k in 0..probes.len() {
+            let text = oracle_kernel(probes[k])
+            let module_h = mallow.runtime.MwCuda.module_load_ptx(std.bytes.of_str(text))
+            if module_h == 0 {
+                std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_last_error()}\n$text")
+                assert false
+            }
+            let fn_h = mallow.runtime.MwCuda.module_get_fn(module_h, std.bytes.of_str("probe"))
+            assert fn_h != 0
+            let got: Vec<f32> = Vec.filled(2*n + 4, -99.0f32)
+            assert mallow.runtime.MwCuda.htod_f32(dst, got) == 0
+            let ms = 0.0f64
+            assert mallow.runtime.MwCuda.launch_3buf(fn_h, 1, 256, a, 2*n, b, 2*n, dst, 2*n, 1, 1, mut ms) == 0
+            assert mallow.runtime.MwCuda.sync() == 0
+            assert mallow.runtime.MwCuda.dtoh_f32(mut got, dst) == 0
+            assert mallow.runtime.MwCuda.module_unload(module_h) == 0
+            for i in 0..n {
+                let word = std.f32.to_bits(got[i]).to_u64() | (std.f32.to_bits(got[i+n]).to_u64() << 32)
+                oracle_result(probes[k], pairs[i], word, want[k*n+i], .Ptx)
+            }
+            for i in 2*n..got.len() { assert got[i] == -99.0f32 }
+        }
+        assert mallow.runtime.MwCuda.free(a) == 0
+        assert mallow.runtime.MwCuda.free(b) == 0
+        assert mallow.runtime.MwCuda.free(dst) == 0
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} matched ${want.len()} certified Lang results")
+    }
+}

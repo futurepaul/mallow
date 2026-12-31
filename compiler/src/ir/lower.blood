@@ -554,7 +554,7 @@ priv fn lower_stmts(mut lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>) {
 }
 
 priv fn is_integer_primitive(ty: IrType) -> bool {
-    ty is .Prim(.U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64)
+    ty is .Prim(_) && ty.lang_ty() is .Some(t) && lang_is_int(t)
 }
 
 priv fn integer_scalar(ty: IrType) -> bool {
@@ -1497,8 +1497,7 @@ priv fn fits_context(lo: ProcLowerer, id: mallow.syntax.ExprId, ty: IrType) -> b
         && !lo.index.const_types.contains(name) && lo.index.consts.get_cloned(name) is .Some(c) && c >= 0 {
         c.to_u64()
     } else { return false }
-    let mask = scalar_mask(ty.storage_bits().to_u64())
-    n <= (if is_signed_scalar(ty) { mask >> 1 } else { mask })
+    lang_literal_fits(n, ty.lang_ty() ?? .U64, false)
 }
 
 // Preserve immediate masks. Casting a constant into a register would hide
@@ -1506,51 +1505,64 @@ priv fn fits_context(lo: ProcLowerer, id: mallow.syntax.ExprId, ty: IrType) -> b
 priv fn binary_operands(mut lo: ProcLowerer, op: mallow.syntax.BinOp,
     lhs: mallow.syntax.ExprId, rhs: mallow.syntax.ExprId, left: ValId, right: ValId,
     sp: mallow.diag.Span) -> (ValId, ValId) {
-    if op is .BitAnd | .BitOr | .BitXor {
-        let ty = val_type(lo, left)
-        if is_integer_primitive(ty) && (fits_context(lo, rhs, ty)
-            || (integer_literal(lo.module, rhs) is .Some((n, false)) && n <= scalar_mask(ty.storage_bits().to_u64()))) {
+    let lt = val_type(lo, left)
+    let rt = val_type(lo, right)
+    let kind = lang_bin_op(op)
+    // PTX converts the count to u32, even for 64-bit shifts. Clamp before
+    // conversion so e.g. 0x700000005 cannot become a shift by five.
+    if rt.lang_ty() is .Some(count_ty) && lang_needs_shift_clamp(lang_target(lo.target), kind, count_ty) {
+        if integer_literal(lo.module, rhs) is .Some((n, false)) && n <= std.u32.MAX.to_u64() {
             return (left, right)
         }
-        let rt = val_type(lo, right)
-        // A leading unsigned literal is still the left operand. In
-        // particular, 0 | i32(-1) must retain all 64 sign-extended bits.
-        if is_integer_primitive(ty) && is_integer_primitive(rt) && is_signed_scalar(ty) != is_signed_scalar(rt) {
-            // Bit patterns of equal width keep the destination representation.
-            // Widen the narrower value using its own sign before combining bits.
-            if ty.storage_bits() == rt.storage_bits() { return (left, right) }
-            if ty.storage_bits() > rt.storage_bits() { return (left, convert(mut lo, right, ty)) }
-            return (convert(mut lo, left, rt), right)
+        let bits = lt.compute_width(lo.target).bits()
+        let count = convert(mut lo, right, .Prim(.U64))
+        let limit = index_constant(mut lo, bits.to_u32())
+        let clamped = alloc_val(mut lo, "shift_count", .Prim(.U64), false)
+        emit_op(mut lo, .Call { dst: .Some(clamped), callee: "min_u64", args: [count, limit] })
+        return (left, clamped)
+    }
+    if !lang_arithmetic(kind) && !lang_bitwise(kind) { return (left, right) }
+    if lt is .Enum { .. } || rt is .Enum { .. } {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cast enum values to integers before arithmetic"))
+        return (left, right)
+    }
+    if !integer_scalar(lt) || !integer_scalar(rt) { return (left, right) }
+    let .Some(l) = lt.lang_ty() else { return (left, right) }
+    let .Some(r) = rt.lang_ty() else { return (left, right) }
+    let fits_l = fits_context(lo, rhs, lt)
+    let fits_r = fits_context(lo, lhs, rt)
+    let mask = lang_bitwise(kind) && integer_literal(lo.module, rhs) is .Some((n, false))
+        && n <= lang_scalar_mask(lang_storage_bits(l))
+    // Index and boolean representations only participate in ordinary
+    // arithmetic coercion. The bit-pattern exception is for integer primitives.
+    let fits = LangLiteralFits { rhs_fits_l: fits_l, lhs_fits_r: fits_r, rhs_fits_mask: mask }
+    let decision = if is_integer_primitive(lt) && is_integer_primitive(rt) {
+        lang_promote_binary(kind, l, r, fits)
+    } else {
+        lang_promote_arith(l, r, fits)
+    }
+    match decision {
+        .KeepBoth => (left, right)
+        .ConvertRight(t) => (left, convert(mut lo, right, .Prim(lang_prim(t))))
+        .ConvertLeft(t) => (convert(mut lo, left, .Prim(lang_prim(t))), right)
+        .ConvertBoth(t) => {
+            let common = IrType.Prim(lang_prim(t))
+            let a = convert(mut lo, left, common)
+            let b = convert(mut lo, right, common)
+            (a, b)
+        }
+        .ErrMixedSign => {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "mixed signed and unsigned operands ${lt.display()} and ${rt.display()} require an explicit cast"))
+            (left, right)
         }
     }
-    arithmetic_operands(mut lo, lhs, rhs, left, right, sp)
 }
 
 priv fn arithmetic_operands(
     mut lo: ProcLowerer, lhs: mallow.syntax.ExprId, rhs: mallow.syntax.ExprId,
     left: ValId, right: ValId, sp: mallow.diag.Span
 ) -> (ValId, ValId) {
-    let lt = val_type(lo, left)
-    let rt = val_type(lo, right)
-    if lt is .Enum { .. } || rt is .Enum { .. } {
-        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cast enum values to integers before arithmetic"))
-        return (left, right)
-    }
-    if !integer_scalar(lt) || !integer_scalar(rt) || scalar_prim(lt) == scalar_prim(rt) {
-        return (left, right)
-    }
-    let ty = if fits_context(lo, rhs, lt) {
-        lt.clone()
-    } else if fits_context(lo, lhs, rt) {
-        rt.clone()
-    } else if is_signed_scalar(lt) != is_signed_scalar(rt) {
-        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "mixed signed and unsigned operands ${lt.display()} and ${rt.display()} require an explicit cast"))
-        return (left, right)
-    } else if lt.storage_bits() >= rt.storage_bits() { lt.clone() } else { rt.clone() }
-    let common = IrType.Prim(scalar_prim(ty) ?? .U64)
-    let l = convert(mut lo, left, common)
-    let r = convert(mut lo, right, common)
-    (l, r)
+    binary_operands(mut lo, .Add, lhs, rhs, left, right, sp)
 }
 
 // Save the SSA operands of the destination load for the matching store.
@@ -1571,11 +1583,13 @@ priv fn address_operand(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut save
 }
 
 pub fn float_binary(lt: IrType, rt: IrType, op: mallow.syntax.BinOp) -> bool {
-    lt == rt && lt is .Prim(.F32 | .F64) && op is .Add | .Sub | .Mul | .Div | .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+    lt is .Prim(_) && rt is .Prim(_) && lt.lang_ty() is .Some(l) && rt.lang_ty() is .Some(r)
+        && lang_float_binary(l, r, lang_bin_op(op))
 }
 
 pub fn float_cast(from: IrType, to: IrType) -> bool {
-    from is .Prim(.F32 | .F64 | .I32 | .U32 | .I64 | .U64) && to is .Prim(.F32 | .F64 | .I32 | .U32 | .I64 | .U64)
+    from is .Prim(_) && to is .Prim(_) && from.lang_ty() is .Some(a) && to.lang_ty() is .Some(b)
+        && lang_float_cast(a, b)
 }
 
 pub fn float_builtin(name: str) -> bool {
@@ -1859,12 +1873,13 @@ priv fn lower_assign(
         // equal widths use its representation for both operands explicitly.
         let lhs_ty = val_type(lo, cur_v)
         let rhs_ty = val_type(lo, rhs_v)
-        let (left, right) = if (bop is .Add | .Sub) && is_integer_primitive(lhs_ty)
-            && is_integer_primitive(rhs_ty) && lhs_ty.storage_bits() == rhs_ty.storage_bits() {
+        let (left, right) = if lhs_ty is .Prim(_) && rhs_ty is .Prim(_)
+            && lhs_ty.lang_ty() is .Some(l) && rhs_ty.lang_ty() is .Some(r)
+            && lang_compound_uses_dest(lang_bin_op(bop), l, r) {
             (cur_v, convert(mut lo, rhs_v, lhs_ty))
-        } else if bop is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor {
+        } else {
             binary_operands(mut lo, bop, target, value, cur_v, rhs_v, sp)
-        } else { (cur_v, rhs_v) }
+        }
         let res_ty = val_type(lo, left).canonical_compute_type(lo.target)
         let res = alloc_val(mut lo, "tmp", res_ty, false)
         tag_value(mut lo, res, tag)
@@ -2412,11 +2427,9 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
             float_pair(mut lo, lv, rv)
             // Bitwise operations use the same common type as arithmetic.
             // Shift counts never widen the value being shifted.
-            if op is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor {
-                let (left, right) = binary_operands(mut lo, op, lhs, rhs, lv, rv, sp)
-                lv = left
-                rv = right
-            }
+            let (left, right) = binary_operands(mut lo, op, lhs, rhs, lv, rv, sp)
+            lv = left
+            rv = right
             let lt = val_type(lo, lv)
             let rt = val_type(lo, rv)
             if is_cmp && lt != rt && (lt is .Enum { .. } || rt is .Enum { .. }) {
@@ -2424,9 +2437,9 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
             }
             // Full-word comparisons already have defined signed semantics
             // in the verifier. Narrow mixed operands need an explicit cast.
-            if is_cmp && is_integer_primitive(lt) && is_integer_primitive(rt)
-                && (lt.storage_bits() < 64 || rt.storage_bits() < 64)
-                && is_signed_scalar(lt) != is_signed_scalar(rt)
+            if is_cmp && lt is .Prim(_) && rt is .Prim(_)
+                && lt.lang_ty() is .Some(l) && rt.lang_ty() is .Some(r)
+                && lang_comparison_needs_cast(l, r)
                 && integer_literal(lo.module, lhs).is_none() && integer_literal(lo.module, rhs).is_none()
                 && !fits_context(lo, lhs, rt) && !fits_context(lo, rhs, lt) {
                 lo.diags.push(mallow.diag.Diag.at("E0302", sp, "mixed signed and unsigned comparison of ${lt.display()} and ${rt.display()} requires an explicit cast"))
@@ -2856,10 +2869,7 @@ priv fn construct_distinct(
 ) -> ValId {
     let ty = IrType.Prim(base)
     if !(base is .Bool | .F16 | .F32 | .F64) && integer_literal(lo.module, arg) is .Some((n, neg)) {
-        let signed = is_signed_scalar(ty)
-        let limit = scalar_mask(ty.storage_bits().to_u64())
-        let max = if signed { (limit >> 1) + (if neg { 1 } else { 0 }) } else { limit }
-        if n > max || (neg && !signed) {
+        if !lang_literal_fits(n, ty.lang_ty() ?? .U64, neg) {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "integer literal is out of range for $name (${base.name()})"))
         }
         let bits = if neg && n != 0 { (std.u64.MAX - n + 1).to_i64() } else { n.to_i64() }

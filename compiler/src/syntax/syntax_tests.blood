@@ -465,3 +465,45 @@ test "Round 12 a declared procedure cannot be folded as a builtin inside a law" 
     let ex = expand_module(move parsed.module, .X86_64)
     assert mallow.diag.has_code(ex.diags, "E0205")
 }
+
+test "inline proc const and mut parameters round-trip through the formatter" {
+    let src = """
+        target x86_64(+avx512f);
+        inline proc tile(mut acc:v512,mut k:mask,x:v512,const off:u64,const on:bool,p:mut slice<u8>) { }
+        """
+    let .Ok(once) = format_source(src) else { assert false; return }
+    for param in ["mut acc: v512,", "mut k: mask,", "x: v512,", "const off: u64,", "const on: bool,", "p: mut slice<u8>,"] {
+        assert once.contains("  $param\n")
+    }
+    let .Ok(twice) = format_source(once) else { assert false; return }
+    assert once == twice
+}
+
+test "const and mut parameters are rejected outside inline procs and on unsupported types" {
+    for row in [
+        ("export proc f(const n: u64) {}", "E0102"),
+        ("proc f(mut acc: v512) {}", "E0102"),
+        ("unsafe proc f(const n: u64) {}", "E0102"),
+        ("inline proc f(mut n: u64) {}", "E0302"),
+        ("inline proc f(const x: v512) {}", "E0302"),
+        ("inline proc f(const x: f32) {}", "E0302"),
+        ("inline proc f(const s: slice<u8>) {}", "E0302"),
+    ] {
+        let parsed = parse_source("target x86_64(+avx512f);\n${row.0}\n")
+        assert mallow.diag.has_code(parsed.diags, row.1)
+        for d in parsed.diags { if d.code == row.1 { assert !d.help.is_empty() } }
+    }
+}
+
+test "JSX tags that never did anything are compile errors" {
+    for tag in ["SaveRegs", "EventLoop", "LoopScope", "GpuUpload", "GpuDownload"] {
+        for body in ["<$tag />", "<$tag></$tag>", "if n > 0 { <$tag></$tag> }"] {
+            let parsed = parse_source("target x86_64;\nproc f(n: u64) { $body }\n")
+            assert parsed.diags.is_empty()
+            let expanded = expand_module(move parsed.module, .X86_64)
+            assert expanded.diags.len() == 1
+            assert expanded.diags[0].code == "E0209" && expanded.diags[0].message.contains("<$tag>")
+            assert !expanded.diags[0].help.is_empty()
+        }
+    }
+}

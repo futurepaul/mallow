@@ -26,6 +26,9 @@ priv struct InlineTarget {
     exit_bb: BlockId
     ret_var: Option<str>
     ret_phi: Option<ValId>
+    // Set when a condition tests the result directly. Each `return` then
+    // branches to the arms of that condition, and nothing joins at the exit.
+    guard: Option<Condition> = .None
 }
 
 priv struct ProcLowerer {
@@ -137,6 +140,15 @@ pub fn lower_module(
                 span: law.span
             })
         }
+    }
+
+    // Folded `const` arguments are now operands. They are not declarations, so
+    // keep them out of bindings and lints.
+    for c in m.consts {
+        if !c.name.starts_with(mallow.syntax.FOLDED_CONST) { continue }
+        let _ = idx.consts.remove(c.name)
+        let _ = idx.const_types.remove(c.name)
+        let _ = idx.unsigned_consts.remove(c.name)
     }
 
     let ir_mod = IrModule { target, index: idx, procs: ir_procs, laws: ir_laws }
@@ -546,13 +558,137 @@ priv fn leave_scope(mut lo: ProcLowerer, scope: u64) {
 
 priv fn lower_stmts(mut lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>) {
     let scope = lo.shadows.len()
-    for sid in stmts {
-        if lo.block_terminated[lo.cur_bb.idx.to_u64()] {
-            break
+    let i: u64 = 0
+    while i < stmts.len() && !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+        if i + 1 < stmts.len() && lower_guard_call(mut lo, stmts[i], stmts[i + 1]) {
+            i += 2
+            continue
         }
-        lower_stmt(mut lo, sid)
+        lower_stmt(mut lo, stmts[i])
+        i += 1
     }
     leave_scope(mut lo, scope)
+}
+
+// The result name in a condition such as `!(ok)`, and whether it is negated.
+priv fn tested_name(m: mallow.syntax.Module, id: mallow.syntax.ExprId) -> Option<(str, bool)> {
+    match m.exprs[id.idx.to_u64()].kind {
+        .Ident(name) => .Some((name.clone(), false))
+        .Paren(inner) => tested_name(m, inner)
+        .Unary { op: .Not, operand } => {
+            let .Some((name, negated)) = tested_name(m, operand) else { return .None }
+            .Some((name, !negated))
+        }
+        _ => .None
+    }
+}
+
+// Lower an inlined `bool` body followed by an `if` on its result. Joining the
+// outcomes into one value would forget which comparison produced each of them.
+priv fn lower_guard_call(mut lo: ProcLowerer, scope: mallow.syntax.StmtId, branch: mallow.syntax.StmtId) -> bool {
+    let .InlineScope { ret_var: .Some(rv), body } = lo.module.stmts[scope.idx.to_u64()].kind.clone() else { return false }
+    let .If { cond, then_body, else_body } = lo.module.stmts[branch.idx.to_u64()].kind.clone() else { return false }
+    let .Some((name, negated)) = tested_name(lo.module, cond) else { return false }
+    let .Some(result) = lo.locals.get_cloned(rv) else { return false }
+    if name != rv || !(val_type(lo, result) is .Prim(.Bool)) || !value_tag(lo, result).is_empty() { return false }
+    lo.cur_span = lo.module.stmts[scope.idx.to_u64()].span
+    let exit_bb = lo.cur_bb
+    lo.inline_stack.push(InlineTarget { exit_bb, ret_var: .None, ret_phi: .None, guard: .Some(Condition { yes: [], no: [] }) })
+    lower_stmts(mut lo, body)
+    let top = lo.inline_stack.pop() ?? return true
+    let branches = top.guard ?? Condition { yes: [], no: [] }
+    if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
+        // A body that ends without `return` leaves the initial value, false.
+        branches.no.push((lo.cur_bb, .Uncond))
+        lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+    }
+    if negated { branches = Condition { yes: branches.no, no: branches.yes } }
+    lo.cur_span = lo.module.stmts[branch.idx.to_u64()].span
+    lower_branches(mut lo, move branches, then_body, else_body)
+    true
+}
+
+// Record the edges on which a guard returns true and false.
+priv fn return_guard(mut lo: ProcLowerer, move so_far: Condition, value: Option<mallow.syntax.ExprId>) {
+    let known: Option<bool> = if value is .Some(eid) {
+        if lo.module.exprs[eid.idx.to_u64()].kind is .BoolLit(b) { .Some(b) } else { .None }
+    } else { .Some(false) }
+    if known is .Some(b) {
+        let edge: (BlockId, EdgeKind) = (lo.cur_bb, .Uncond)
+        if b { so_far.yes.push(edge) } else { so_far.no.push(edge) }
+    } else if value is .Some(eid) {
+        let part = if logical_condition(lo, eid) { lower_condition(mut lo, eid) } else {
+            let v = lower_expr(mut lo, eid)
+            check_distinct("", expr_tag(lo, eid), lo.cur_span, mut lo.diags)
+            let cv = convert(mut lo, v, .Prim(.Bool))
+            Condition { yes: [(lo.cur_bb, .CondTrue(cv))], no: [(lo.cur_bb, .CondFalse(cv))] }
+        }
+        so_far.yes.append_move(move part.yes)
+        so_far.no.append_move(move part.no)
+    }
+    lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
+    lo.inline_stack[lo.inline_stack.len() - 1].guard = .Some(so_far)
+}
+
+// Safe x86 instructions write vector leases in place. A lease keeps one value
+// id for life, so branches and loops need no join for it.
+priv fn in_place(lo: ProcLowerer, ty: IrType) -> bool {
+    lo.target is .X86_64 && !(lo.proc_kind is .Unsafe) && ty is .Prim(.V128 | .V256 | .V512)
+}
+
+priv fn copy_register(mut lo: ProcLowerer, dst: ValId, src: ValId, sp: mallow.diag.Span) {
+    let want = val_type(lo, dst)
+    let got = val_type(lo, src)
+    if want != got {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected a ${want.display()} lease, got ${got.display()}"))
+        return
+    }
+    if dst == src { return }
+    let to = vector_key(lo.vals[dst.idx.to_u64()].name, dst)
+    let from = vector_key(lo.vals[src.idx.to_u64()].name, src)
+    emit_op(mut lo, .SimdPure { mnemonic: "vmovaps", operands: [to, from] })
+}
+
+// `lease name: T = .alias(x);` names the lease `x` again after checking its type.
+priv fn lower_alias(mut lo: ProcLowerer, name: str, ty: Option<mallow.syntax.TypeId>, arg: mallow.syntax.ExprId, sp: mallow.diag.Span) {
+    let node = arg
+    while lo.module.exprs[node.idx.to_u64()].kind is .Paren(inner) { node = inner }
+    let .Ident(source) = lo.module.exprs[node.idx.to_u64()].kind.clone() else { return }
+    if ty is .Some(t) && lo.module.types[t.idx.to_u64()].kind is .Named("mask") {
+        if lo.masks.get_cloned(source) is .Some(k) {
+            declare_binding(mut lo, name)
+            lo.masks.insert(name.clone(), k)
+        } else {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected a mask lease, got '$source'"))
+        }
+        return
+    }
+    let want: Option<IrType> = if ty is .Some(t) { .Some(resolve_ast_type(lo.module, lo.env, lo.index, t, mut lo.diags)) } else { .None }
+    let .Some(v) = lo.locals.get_cloned(source) else {
+        // Unsafe code can pass a physical register by name.
+        let physical = lo.in_unsafe && want is .Some(w) && physical_vector_bytes(source) == .Some(storage_bytes(w))
+        if !physical {
+            let got = if lo.masks.contains(source) { "a mask" } else { "no vector lease" }
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected a ${if want is .Some(w) { w.display() } else { "vector" }} lease, but '$source' names $got"))
+        }
+        return
+    }
+    let got = val_type(lo, v)
+    if want is .Some(w) && w != got {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected a ${w.display()} lease, but '$source' has type ${got.display()}"))
+    }
+    declare_binding(mut lo, name)
+    lo.locals.insert(name.clone(), v)
+}
+
+// An inlined parameter that receives a local of its own type starts as the same
+// SSA value. Assignments give either name a new value, so no copy is needed.
+priv fn is_inline_param(lo: ProcLowerer, name: str, init: mallow.syntax.ExprId, v: ValId, ty: IrType, tag: str) -> bool {
+    if lo.in_unsafe || !name.starts_with("__inl_") || lo.vals[v.idx.to_u64()].is_saved { return false }
+    let node = init
+    while lo.module.exprs[node.idx.to_u64()].kind is .Paren(inner) { node = inner }
+    let .Ident(source) = lo.module.exprs[node.idx.to_u64()].kind else { return false }
+    lo.locals.get_cloned(source) == .Some(v) && val_type(lo, v) == ty && value_tag(lo, v) == tag
 }
 
 priv fn is_integer_primitive(ty: IrType) -> bool {
@@ -680,6 +816,10 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
     lo.cur_span = sp
     match st.kind {
         .Lease { name, saved, ty, init } => {
+            if init is .Some(eid) && lo.module.exprs[eid.idx.to_u64()].kind is .Call { callee: ".alias", args } {
+                lower_alias(mut lo, name, ty, args[0], sp)
+                return
+            }
             if ty is .Some(t) && lo.module.types[t.idx.to_u64()].kind is .Named("mask") {
                 if !(lo.target is .X86_64) || saved || init.is_some() || name == "k0" || lo.next_mask > 7 {
                     lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected an unsaved x86 mask lease in k1..k7"))
@@ -723,6 +863,17 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                     }
                 }
                 declare_binding(mut lo, name)
+                if in_place(lo, decl_ty) {
+                    let dst = alloc_val(mut lo, name, decl_ty, saved)
+                    emit_op(mut lo, .Const { dst, value: 0, float_text: "", ty: decl_ty })
+                    copy_register(mut lo, dst, init_v, sp)
+                    lo.locals.insert(name, dst)
+                    return
+                }
+                if !saved && is_inline_param(lo, name, init_eid, init_v, decl_ty, tag) {
+                    lo.locals.insert(name, init_v)
+                    return
+                }
                 bind_local(mut lo, name, init_v, decl_ty, saved, tag)
             } else {
                 declare_binding(mut lo, name)
@@ -815,6 +966,10 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             }
         }
         .Return { value } => {
+            if !lo.inline_stack.is_empty() && lo.inline_stack[lo.inline_stack.len() - 1].guard is .Some(g) {
+                return_guard(mut lo, g.clone(), value)
+                return
+            }
             let ret_v: Option<ValId> = if value is .Some(eid) {
                 .Some(lower_expr(mut lo, eid))
             } else {
@@ -839,6 +994,8 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                             eargs.push(cur_v)
                         }
                     }
+                } else if ret_v is .Some(v) && top.ret_var is .Some(rv) && lo.locals.get_cloned(rv) is .Some(dst) {
+                    copy_register(mut lo, dst, v, sp)
                 }
                 jump(mut lo, top.exit_bb, move eargs)
             } else {
@@ -907,7 +1064,8 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
         }
         .InlineScope { ret_var, body } => {
             let exit_bb = new_block(mut lo, "inline_exit")
-            let ret_phi: Option<ValId> = if ret_var is .Some(rv) {
+            let register = ret_var is .Some(rv) && lo.locals.get_cloned(rv) is .Some(v) && in_place(lo, val_type(lo, v))
+            let ret_phi: Option<ValId> = if ret_var is .Some(rv) && !register {
                 let rty: IrType = if lo.locals.get_cloned(rv) is .Some(ev) {
                     val_type(lo, ev)
                 } else {
@@ -1053,7 +1211,7 @@ priv fn lower_match(
     let before = lo.locals.clone()
     let carried: Vec<str> = []
     for var in assigned {
-        if before.contains(var) { carried.push(var.clone()) }
+        if before.get_cloned(var) is .Some(v) && !in_place(lo, val_type(lo, v)) { carried.push(var.clone()) }
     }
     let exits: Vec<BlockId> = []
     let args: Vec<Vec<ValId>> = []
@@ -1183,6 +1341,13 @@ priv fn lower_if(
     else_body: Vec<mallow.syntax.StmtId>
 ) {
     let branches = lower_condition(mut lo, cond)
+    lower_branches(mut lo, move branches, then_body, else_body)
+}
+
+priv fn lower_branches(
+    mut lo: ProcLowerer, move branches: Condition,
+    then_body: Vec<mallow.syntax.StmtId>, else_body: Vec<mallow.syntax.StmtId>
+) {
     let then_bb = new_block(mut lo, "if_then")
     let has_else = !else_body.is_empty()
     let else_bb = if has_else { new_block(mut lo, "if_else") } else { lo.cur_bb }
@@ -1256,6 +1421,7 @@ priv fn enter_loop(
     for name in assigned {
         if step.is_some() && name == index_name { continue }
         let .Some(v) = lo.locals.get_cloned(name) else { continue }
+        if in_place(lo, val_type(lo, v)) { continue }
         carried.push(name.clone())
         entry.push(v)
         let ty = val_type(lo, v)
@@ -1485,11 +1651,8 @@ priv fn lower_jsx(
         lower_stmts(mut lo, children)
         return
     }
-    let _ = sp
-    for a in attrs {
-        let _ = lower_expr(mut lo, a.value)
-    }
-    lower_stmts(mut lo, children)
+    // Expansion admits only the tags above.
+    lo.diags.push(mallow.diag.Diag.at("E0202", sp, "JSX tag '<$tag>' has no lowering"))
 }
 
 // =========================================================================
@@ -1939,6 +2102,10 @@ priv fn lower_assign(
                     check_distinct(value_tag(lo, old_v), tag, sp, mut lo.diags)
                     preserve_saved = lo.vals[old_v.idx.to_u64()].is_saved
                     let oty = val_type(lo, old_v)
+                    if in_place(lo, oty) {
+                        copy_register(mut lo, old_v, final_v, sp)
+                        return
+                    }
                     if !lo.in_unsafe && (oty is .Index { pool_layout: ol, .. }) && !ol.is_empty() {
                         check_pool_tag(fty, ol, sp, mut lo.diags)
                     }
@@ -3092,7 +3259,8 @@ priv fn lower_call(
         }
         let base = lower_expr(mut lo, args[0])
         let index = lower_expr(mut lo, args[1])
-        if !(val_type(lo, base) is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
+        let device = lo.target is .Ptx && !(pt is .U64) && val_type(lo, base) is .Buffer { elem_label: "u8", elem_size: 1, .. }
+        if !(device || val_type(lo, base) is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
             || !expr_tag(lo, args[0]).is_empty() {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires slice<u8> or mut slice<u8>"))
         }
@@ -3573,7 +3741,8 @@ pub fn simd_vector_base(raw: str) -> str {
 priv fn vector_operand(lo: ProcLowerer, raw: str) -> str {
     let name = simd_vector_base(raw)
     if lo.locals.get_cloned(name) is .Some(v) && val_type(lo, v) is .Prim(.V128 | .V256 | .V512) {
-        let key = vector_key(name, v)
+        // An alias keeps the name of the lease it refers to.
+        let key = vector_key(lo.vals[v.idx.to_u64()].name, v)
         if raw.trim() == name { return key }
         return if raw.trim().starts_with("xmm") { "xmm($key)" } else { "ymm($key)" }
     }

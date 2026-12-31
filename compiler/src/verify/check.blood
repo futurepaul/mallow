@@ -775,12 +775,16 @@ pub fn step_op(
             if check_mode {
                 total_checks += 1
                 let count = if op is .LoadLe { bytes, .. } {
-                    if pr.kind is .Gpu || pr.target is .Ptx {
+                    let bty = pr.vals[base.idx.to_u64()].ty
+                    // A kernel can only name bytes of a device buffer.
+                    let device = pr.kind is .Gpu && pr.target is .Ptx && bytes <= 4
+                        && bty is .Buffer { elem_label: "u8", elem_size: 1, .. }
+                    if (pr.kind is .Gpu || pr.target is .Ptx) && !device {
                         diags.push(mallow.diag.Diag.at("E0366", span, "unaligned little-endian slice loads are unsupported on PTX"))
                     }
                     let ty = pr.vals[dst.idx.to_u64()].ty
-                    if !(pr.vals[base.idx.to_u64()].ty is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
-                        || !(st.caps.get_cloned(base.idx) is .Some(.SlicePtr { elem_size: 1, .. }))
+                    if !(device || bty is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
+                        || !(st.caps.get_cloned(base.idx) is .Some(.SlicePtr { elem_size: 1, .. } | .VramPtr { elem_size: 1, .. }))
                         || !(ty is .Prim(.U16 | .U32 | .U64)) || mallow.ir.storage_bytes(ty) != bytes {
                         diags.push(mallow.diag.Diag.at("E0341", span, "invalid little-endian byte slice load"))
                         return

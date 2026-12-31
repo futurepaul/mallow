@@ -360,3 +360,103 @@ test "a same-tag transition can advance the ring cursor" {
     let trace = failure_of(s, "NoDeadlock", 0)
     assert trace.initial == "0=Free, cursor=0"
 }
+
+priv fn parsed_protocol(src: str) -> mallow.syntax.ProtocolDecl {
+    let parsed = mallow.syntax.parse_source(src)
+    for d in parsed.diags { dbg("${d.code}:${d.line} ${d.message}") }
+    assert parsed.diags.is_empty()
+    parsed.module.protocols[0].clone()
+}
+
+priv fn protocol_error(body: str) -> str {
+    match protocol_spec(parsed_protocol("protocol P { $body }")) {
+        .Ok(_) => "accepted"
+        .Err(reason) => reason
+    }
+}
+
+priv const HANDOFF: str = """
+    protocol FrameHandoff {
+      roles: Page, Ui;
+      states: PageOwned { Page: rw } | InChannel | UiOwned { Ui: rw } | Freed;
+      terminal: InChannel, Freed;
+      transition page_commit: Page(PageOwned -> InChannel);
+      transition ui_recv: Ui(InChannel -> UiOwned);
+      transition ui_destroy: Ui(UiOwned -> Freed);
+    }
+    """
+
+test "protocol roles bind permissions and transitions to one actor" {
+    let .Ok(s) = protocol_spec(parsed_protocol(HANDOFF)) else { assert false; return }
+    let page: u64 = 0
+    let ui: u64 = 1
+    assert s.roles == ["Page", "Ui"] && s.slots == 1
+    assert s.access_of(0, page) == .ReadWrite && s.access_of(0, ui) == .None
+    assert s.access_of(1, page) == .None && s.access_of(1, ui) == .None
+    assert s.access_of(2, ui) == .ReadWrite && s.access_of(2, page) == .None
+    assert s.access_of(99, page) == .None && s.access_of(0, 99) == .None
+    assert s.exclusive_violation().is_none()
+    assert s.next_state(page, 0, "page_commit") == .Some(1)
+    assert s.next_state(ui, 0, "page_commit").is_none()
+    assert s.next_state(page, 1, "page_commit").is_none()
+    assert s.next_state(ui, 1, "ui_recv") == .Some(2)
+    s.access[1][page] = .Read
+    s.access[1][ui] = .ReadWrite
+    assert s.exclusive_violation() == .Some((1, ui, page))
+    // A specification built without the parser is checked too.
+    assert validate_protocol(s) == .Some("State InChannel grants Ui write access while Page has access")
+    assert !check_protocol(s, 64).ok
+}
+
+test "protocol role errors name the offending declaration" {
+    assert protocol_error("roles: A, B; states: S { A: ro, B: rw };").contains("state 'S' grants 'B: rw' while 'A: ro'")
+    assert protocol_error("roles: A, B; states: S { A: ro, B: ro };") == "accepted"
+    assert protocol_error("roles: A, A; states: S;") == "duplicate role 'A'"
+    assert protocol_error("roles: A; states: S { B: rw };") == "unknown role 'B'"
+    assert protocol_error("roles: A; states: S { A: ro, A: rw };") == "duplicate permission for 'A' in state 'S'"
+    assert protocol_error("roles: A; states: S; terminal: T;") == "unknown terminal state 'T'"
+    assert protocol_error("roles: A; states: S | T; transition go: S -> T;") == "transition 'go' needs a declared role, got ''"
+    assert protocol_error("roles: A; states: S | T; transition go: B(S -> T);") == "transition 'go' needs a declared role, got 'B'"
+    assert protocol_error("slots: 1; states: S | T; transition go: B(S -> T);") == "unknown role 'B'"
+}
+
+test "a protocol that rests in terminal states has finished, not deadlocked" {
+    let .Ok(s) = protocol_spec(parsed_protocol(HANDOFF)) else { assert false; return }
+    let report = check_protocol(s, 64)
+    assert report.ok && report.states_explored == 4
+    let cfg = DstConfig { seeds: [0, 17], steps: 100, profile: .OutOfOrderCompletions, max_wait_steps: 32 }
+    assert run_protocol_dst(s, cfg).ok
+    let tla = export_tla(s)
+    assert tla.error.is_none()
+    assert tla.tla.contains("slotState[i] \\in {\"InChannel\", \"Freed\"}")
+    assert tla.cfg.contains("CHECK_DEADLOCK FALSE") && tla.cfg.contains("INVARIANT NoDeadlock")
+    // The same ring without the declaration still deadlocks in every consumer.
+    let .Ok(stuck) = protocol_spec(parsed_protocol(HANDOFF.replace("terminal: InChannel, Freed;", ""))) else {
+        assert false
+        return
+    }
+    assert !stuck.may_finish
+    assert !check_protocol(stuck, 64).ok
+    assert !run_protocol_dst(stuck, cfg).ok
+    assert !export_tla(stuck).tla.contains("\\A i \\in Slots : slotState[i] \\in {")
+    // Resting anywhere else is still a deadlock.
+    let .Ok(lost) = protocol_spec(parsed_protocol(HANDOFF.replace("terminal: InChannel, Freed;", "terminal: UiOwned;"))) else {
+        assert false
+        return
+    }
+    assert !check_protocol(lost, 64).ok
+}
+
+test "a protocol without roles builds the same specification as before" {
+    let .Ok(s) = protocol_spec(parsed_protocol("""
+        protocol Ring {
+          slots: 2; states: Free | Busy;
+          transition take: Free -> Busy; transition put: Busy -> Free;
+          liveness: no_deadlock, always_can_reach(Free);
+        }
+        """)) else { assert false; return }
+    assert s.roles.is_empty() && s.access.is_empty() && !s.may_finish
+    assert s.exclusive_violation().is_none()
+    let report = check_protocol(s, 64)
+    assert report.ok && report.states_explored == 4
+}

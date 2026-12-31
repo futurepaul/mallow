@@ -13,6 +13,10 @@ pub enum ProtocolTarget {
 @derive(Copy, Eq)
 pub enum ProtocolRole { Host, Device, Kernel, Fault }
 
+/// What a role may do to a region. Mirrors `Access` in lean/MallowCert/Protocol.lean.
+@derive(Copy, Eq, Show)
+pub enum ProtocolAccess { None, Read, ReadWrite }
+
 pub struct ProtocolCounter {
     pub name: str
     pub initial: u32 = 0
@@ -41,6 +45,8 @@ pub enum ProtocolPredicate {
 }
 
 pub struct ProtocolTransition {
+    // Index into `ProtocolSpec.roles`. Unused when the protocol declares none.
+    pub actor: u64 = 0
     pub name: str
     pub role: ProtocolRole
     pub target: ProtocolTarget = .SingleSlot
@@ -62,6 +68,11 @@ pub enum LivenessProp {
 }
 
 pub struct ProtocolSpec {
+    pub roles: Vec<str> = []
+    // Indexed by state, then role. Empty when the protocol declares no roles.
+    pub access: Vec<Vec<ProtocolAccess>> = []
+    // A ring whose slots all rest in `final_states` has finished, not deadlocked.
+    pub may_finish: bool = false
     pub name: str
     pub states: Vec<str>
     pub slots: u32
@@ -95,6 +106,34 @@ pub struct ProtocolCheckReport {
     pub transitions_explored: u64 = 0
     pub sccs_checked: u64 = 0
     pub counterexample: Option<CounterexampleTrace> = .None
+}
+
+/// Undeclared states and roles hold no permission.
+pub fn ProtocolSpec.access_of(s: ProtocolSpec, state: u64, role: u64) -> ProtocolAccess {
+    if state < s.access.len() && role < s.access[state].len() { s.access[state][role] } else { .None }
+}
+
+/// The state after `role` performs `action` in `state`, or `.None` if it may not.
+pub fn ProtocolSpec.next_state(s: ProtocolSpec, role: u64, state: u64, action: str) -> Option<u64> {
+    for t in s.transitions {
+        if t.name == action && t.actor == role && t.from_state == state { return .Some(t.to_state) }
+    }
+    .None
+}
+
+/// Single writer or many readers. `Protocol.exclusive_sound` proves that this
+/// check over the declared states rules out every conflicting pair of accesses.
+/// Returns the first offending (state, writer, other role).
+pub fn ProtocolSpec.exclusive_violation(s: ProtocolSpec) -> Option<(u64, u64, u64)> {
+    for st in 0..s.states.len() {
+        for a in 0..s.roles.len() {
+            if s.access_of(st, a) != .ReadWrite { continue }
+            for b in 0..s.roles.len() {
+                if a != b && s.access_of(st, b) != .None { return .Some((st, a, b)) }
+            }
+        }
+    }
+    .None
 }
 
 priv fn valid_predicate(p: ProtocolPredicate, s: ProtocolSpec) -> bool {
@@ -140,6 +179,9 @@ priv fn validate_protocol(s: ProtocolSpec) -> Option<str> {
     }
     for i in s.final_states {
         if i >= s.states.len() { return .Some("Invalid final state $i") }
+    }
+    if s.exclusive_violation() is .Some((st, a, b)) {
+        return .Some("State ${s.states[st]} grants ${s.roles[a]} write access while ${s.roles[b]} has access")
     }
     let counters: Set<str> = Set.new()
     for c in s.counters {
@@ -263,6 +305,12 @@ priv fn changes_state(t: ProtocolTransition, slots: u32) -> bool {
     if t.target == .NextInRing && slots > 1 { return true }
     for d in t.deltas { if d.amount != 0 { return true } }
     false
+}
+
+priv fn finished(s: ProtocolSpec, st: RingState) -> bool {
+    if !s.may_finish { return false }
+    for tag in st.tags { if !s.final_states.contains(tag.to_u64()) { return false } }
+    true
 }
 
 priv fn choices(s: ProtocolSpec, st: RingState, mut out: Vec<RingAction>) -> bool {
@@ -555,7 +603,7 @@ pub fn check_protocol(s: ProtocolSpec, max_states: u64) -> ProtocolCheckReport {
             report.counterexample = .Some(prefix(s, g, v, reason))
             return report
         }
-        if !choices(s, g.states[v], mut actions) && deadlock && stalled.is_none() {
+        if !choices(s, g.states[v], mut actions) && deadlock && stalled.is_none() && !finished(s, g.states[v]) {
             // Keep enabled self-loops in the graph so an explicit recovery
             // goal can still report its earlier, irrevocable failure.
             for a in actions {
@@ -722,7 +770,14 @@ pub fn export_tla(s: ProtocolSpec) -> TlaBundle {
     out.push("Next ==\n  \\/ ${tla_disjunction(actions)}\n\nSpec == Init /\\ [][Next]_vars\n")
     let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\n"
     if requires_progress(s) {
-        out.push("\nOrdinary ==\n  \\/ ${tla_disjunction(normal)}\nNoDeadlock == ENABLED Ordinary\n")
+        out.push("\nOrdinary ==\n  \\/ ${tla_disjunction(normal)}\nNoDeadlock == ENABLED Ordinary")
+        if s.may_finish {
+            let ends: Vec<str> = []
+            for i in s.final_states { ends.push("\"${s.states[i]}\"") }
+            out.push(" \\/ \\A i \\in Slots : slotState[i] \\in {${std.text.join(ends, ", ")}}")
+            cfg.push("CHECK_DEADLOCK FALSE\n")
+        }
+        out.push("\n")
         cfg.push("INVARIANT NoDeadlock\n")
     } else {
         cfg.push("CHECK_DEADLOCK FALSE\n")
@@ -850,7 +905,7 @@ priv fn monitor(s: ProtocolSpec, mut sim: Simulation, limit: u64, mut actions: V
         }
     }
     let normal = choices(s, sim.state, mut actions)
-    if !normal && (actions.is_empty() || requires_progress(s)) { return .Some("NoDeadlock") }
+    if !normal && (actions.is_empty() || requires_progress(s)) && !finished(s, sim.state) { return .Some("NoDeadlock") }
     .None
 }
 
@@ -952,7 +1007,7 @@ pub fn run_protocol_dst(s: ProtocolSpec, config: DstConfig) -> DstReport {
                 report.counterexample = .Some(reduced_trace(s, log, config.max_wait_steps, reason))
                 return report
             }
-            if log.len() == config.steps { break }
+            if log.len() == config.steps || actions.is_empty() { break }
             let tick = schedule(s, config.profile, log.len(), actions, mut sched)
             if tick is .Some(a) {
                 fire(s, mut sim.state, a)
@@ -1002,6 +1057,51 @@ priv fn check_ir_protocol_sequence(s: ProtocolSpec, calls: Vec<ProtocolCall>) ->
     .Ok(())
 }
 
+/// Diagnose two roles whose permissions conflict in one state (E0375).
+pub fn protocol_conflict(decl: mallow.syntax.ProtocolDecl) -> Option<mallow.diag.Diag> {
+    for i in 0..decl.permissions.len() {
+        let b = decl.permissions[i]
+        for j in 0..i {
+            let a = decl.permissions[j]
+            if a.state != b.state || a.role == b.role || (!a.writable && !b.writable) { continue }
+            let show = if b.writable { "rw" } else { "ro" }
+            let held = if a.writable { "rw" } else { "ro" }
+            return .Some(mallow.diag.Diag.with_help("E0375", b.span,
+                "protocol '${decl.name}' is not exclusive: state '${b.state}' grants '${b.role}: $show' while '${a.role}: $held'",
+                "a writer must be the only role with access; use a separate state for each owner"))
+        }
+    }
+    .None
+}
+
+// Fill roles, permissions and terminal states. Names resolve against `ids`.
+priv fn protocol_roles(decl: mallow.syntax.ProtocolDecl, ids: Map<str, u64>, mut s: ProtocolSpec) -> Result<(), str> {
+    for name in decl.roles {
+        if s.roles.contains(name) { return .Err("duplicate role '$name'") }
+        s.roles.push(name.clone())
+    }
+    if !s.roles.is_empty() {
+        for _ in decl.states { s.access.push(Vec.filled(s.roles.len(), ProtocolAccess.None)) }
+    }
+    for g in decl.permissions {
+        let .Some(st) = ids.get_cloned(g.state) else { return .Err("unknown state '${g.state}'") }
+        let found: Option<u64> = try s.roles.index_of(g.role)
+        let .Some(role) = found else { return .Err("unknown role '${g.role}'") }
+        if s.access[st][role] != .None { return .Err("duplicate permission for '${g.role}' in state '${g.state}'") }
+        s.access[st][role] = if g.writable { .ReadWrite } else { .Read }
+    }
+    if protocol_conflict(decl) is .Some(d) { return .Err(d.message.clone()) }
+    if !decl.terminal.is_empty() {
+        s.may_finish = true
+        s.final_states.clear()
+        for name in decl.terminal {
+            let .Some(st) = ids.get_cloned(name) else { return .Err("unknown terminal state '$name'") }
+            s.final_states.push(st)
+        }
+    }
+    .Ok(())
+}
+
 /// Surface transitions act on any one slot. The first state initializes every
 /// slot, and a recovery goal means the entire ring can return to that state.
 pub fn protocol_spec(decl: mallow.syntax.ProtocolDecl) -> Result<ProtocolSpec, str> {
@@ -1016,10 +1116,21 @@ pub fn protocol_spec(decl: mallow.syntax.ProtocolDecl) -> Result<ProtocolSpec, s
         name: decl.name.clone(), states: decl.states.clone(), slots: decl.slots,
         transitions: [], liveness: [.NoDeadlock]
     }
+    if protocol_roles(decl, ids, mut s) is .Err(reason) { return .Err(reason) }
     for t in decl.transitions {
+        let actor: u64 = 0
+        if !s.roles.is_empty() {
+            let found: Option<u64> = try s.roles.index_of(t.actor)
+            let .Some(role) = found else {
+                return .Err("transition '${t.name}' needs a declared role, got '${t.actor}'")
+            }
+            actor = role
+        } else if !t.actor.is_empty() {
+            return .Err("unknown role '${t.actor}'")
+        }
         let .Some(from_state) = ids.get_cloned(t.from_state) else { return .Err("unknown state '${t.from_state}'") }
         let .Some(to_state) = ids.get_cloned(t.to_state) else { return .Err("unknown state '${t.to_state}'") }
-        s.transitions.push(ProtocolTransition { name: t.name.clone(), role: .Host, from_state, to_state })
+        s.transitions.push(ProtocolTransition { name: t.name.clone(), role: .Host, actor, from_state, to_state })
     }
     for inv in decl.invariants {
         let .Some(id) = ids.get_cloned(inv.state) else { return .Err("unknown state '${inv.state}'") }

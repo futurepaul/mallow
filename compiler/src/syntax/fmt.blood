@@ -312,11 +312,11 @@ pub fn format_module(m: Module) -> str {
 
     for p in m.protocols {
         if !out.is_empty() { out.push("\n") }
-        out.push("protocol ${p.name} {\n  slots: ${p.slots};\n  states: ")
-        out.push(std.text.join(p.states, " | "))
-        out.push(";\n")
+        fmt_protocol_head(p, mut out)
         for t in p.transitions {
-            out.push("  transition ${t.name}: ${t.from_state} -> ${t.to_state};\n")
+            let step = "${t.from_state} -> ${t.to_state}"
+            let body = if t.actor.is_empty() { step } else { "${t.actor}($step)" }
+            out.push("  transition ${t.name}: $body;\n")
         }
         for i in p.invariants {
             out.push("  invariant ${i.name}: count(${i.state}) ${i.op.symbol()} ${i.bound};\n")
@@ -439,10 +439,35 @@ pub fn format_module(m: Module) -> str {
     out
 }
 
+priv fn fmt_protocol_head(p: ProtocolDecl, mut out: str) {
+    out.push("protocol ${p.name} {\n")
+    if !p.roles.is_empty() { out.push("  roles: ${std.text.join(p.roles, ", ")};\n") }
+    out.push("  slots: ${p.slots};\n  states: ")
+    for i in 0..p.states.len() {
+        if i > 0 { out.push(" | ") }
+        out.push(p.states[i])
+        let grants: Vec<str> = []
+        for g in p.permissions {
+            if g.state == p.states[i] { grants.push("${g.role}: ${if g.writable { "rw" } else { "ro" }}") }
+        }
+        if !grants.is_empty() { out.push(" { ${std.text.join(grants, ", ")} }") }
+    }
+    out.push(";\n")
+    if !p.terminal.is_empty() { out.push("  terminal: ${std.text.join(p.terminal, ", ")};\n") }
+}
+
+/// Canonical source text of a type.
+pub fn type_text(m: Module, tid: TypeId) -> str {
+    let out: str = ""
+    fmt_type(m, tid, mut out)
+    out
+}
+
 priv fn fmt_params(m: Module, params: Vec<Param>, multiline: bool, mut out: str) {
     out.push(if multiline { "(\n" } else { "(" })
     for i in 0..params.len() {
         if multiline { out.push("  ") } else if i > 0 { out.push(", ") }
+        if params[i].is_move { out.push("move ") }
         out.push(params[i].name)
         out.push(": ")
         fmt_type(m, params[i].ty, mut out)
@@ -925,6 +950,18 @@ priv fn fmt_expr(m: Module, eid: ExprId, mut out: str) {
                 out.push("..")
                 if args.len() == 3 { fmt_expr(m, args[2], mut out) }
                 out.push("]")
+                return
+            }
+            if callee == ".move" && args.len() == 1 {
+                out.push("move ")
+                fmt_expr(m, args[0], mut out)
+                return
+            }
+            if callee == ".some" && args.len() == 2 {
+                fmt_expr(m, args[0], mut out)
+                out.push(" is .Some(")
+                fmt_expr(m, args[1], mut out)
+                out.push(")")
                 return
             }
             if callee == ".raw" && args.len() == 1 {

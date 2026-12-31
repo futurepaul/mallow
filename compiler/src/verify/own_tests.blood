@@ -1,0 +1,641 @@
+namespace mallow.verify
+
+// Shared by every case. Channel, pool, freeze and destroy are built in; frame_*
+// are ordinary extern contracts, as a host would supply them.
+priv const FRAME_API: str = """
+    target x86_64;
+    layout FrameBuf { width: u32, height: u32, pixels: mut slice<u32> }
+    extern proc frame_new(w: u32, h: u32) -> own<FrameBuf>;
+    extern proc frame_destroy(move frame: own<FrameBuf>);
+    extern proc present_pixels(px: slice<u32>);
+    extern proc fill_pixels(px: mut slice<u32>, color: u32);
+    extern proc window(px: slice<u32>, n: u64) -> slice<u32>;
+    extern proc sum(px: slice<u32>) -> u32;
+    """
+
+priv fn own_source(body: str) -> str { "$FRAME_API\n$body\n" }
+
+priv fn show(src: str, found: Vec<mallow.diag.Diag>) {
+    dbg("$src")
+    for d in found { dbg("${d.code}:${d.line}:${d.col} ${d.message}") }
+}
+
+priv fn own_diags(src: str) -> Vec<mallow.diag.Diag> {
+    let parsed = mallow.syntax.parse_source(src)
+    if !parsed.diags.is_empty() { show(src, parsed.diags) }
+    assert parsed.diags.is_empty()
+    check_ownership(parsed.module)
+}
+
+priv fn accepts(body: str) {
+    let found = own_diags(own_source(body))
+    if !found.is_empty() { show(body, found) }
+    assert found.is_empty()
+}
+
+// `//!` marks the line that must be blamed.
+priv fn marked_line(src: str) -> u32 {
+    let n: u32 = 0
+    for l in src.lines() {
+        n += 1
+        if l.contains("//!") { return n }
+    }
+    0
+}
+
+// Exactly one diagnostic is allowed.
+priv fn rejects(body: str, code: str, message: str) {
+    let src = own_source(body)
+    let line = marked_line(src)
+    let found = own_diags(src)
+    let good = found.len() == 1 && found[0].code == code && found[0].line == line && found[0].message.contains(message)
+    if !good { show(body, found) }
+    assert good
+}
+
+// The browser's frame hand-off. engine.c freed a frame on the UI thread while
+// the page thread was still copying it.
+priv const PAGE_COMMIT: str = """
+    export proc page_commit(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) -> bool {
+      if frame.pixels.len > 0 { frame.pixels[0] = 0xFF101820; }
+      if !chan_try_send(ch, move frame) {
+        frame_destroy(move frame);
+        return false;
+      }
+      return true;
+    }
+    """
+
+priv const UI_PRESENT: str = """
+    export proc ui_present(ch: mut channel_rx<own<FrameBuf>>) -> bool {
+      if chan_try_recv(ch) is .Some(frame) {
+        present_pixels(frame.pixels);
+        frame_destroy(move frame);
+        return true;
+      }
+      return false;
+    }
+    """
+
+test "own: browser FrameHandoff page_commit and ui_present are accepted" {
+    accepts("$PAGE_COMMIT$UI_PRESENT")
+    // The UI may hand the frame back instead of freeing it.
+    accepts("""
+        proc ui_recycle(ch: mut channel_rx<own<FrameBuf>>, back: mut channel_tx<own<FrameBuf>>) {
+          while chan_try_recv(ch) is .Some(frame) {
+            present_pixels(frame.pixels);
+            if chan_try_send(back, move frame) { continue; }
+            frame_destroy(move frame);
+          }
+        }
+        """)
+}
+
+test "own: the engine.c crash is rejected on both threads" {
+    // Page keeps copying pixels it already sent, directly and through a view.
+    rejects("""
+        proc page(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) -> bool {
+          if !chan_try_send(ch, move frame) { frame_destroy(move frame); return false; }
+          frame.pixels[0] = 0; //!
+          return true;
+        }
+        """, "E0370", "use of 'frame' after move: it was sent by 'chan_try_send' at line 10 (state 'InFlight')")
+    rejects("""
+        proc page(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) -> u32 {
+          lease px = frame.pixels;
+          if !chan_try_send(ch, move frame) { frame_destroy(move frame); return 0; }
+          return px[0]; //!
+        }
+        """, "E0370", "use of 'px', a view of 'frame', after move")
+    // UI frees the frame, then presents it.
+    rejects("""
+        proc ui(ch: mut channel_rx<own<FrameBuf>>) {
+          if chan_try_recv(ch) is .Some(frame) {
+            lease px = window(frame.pixels, 4);
+            frame_destroy(move frame);
+            present_pixels(px); //!
+          }
+        }
+        """, "E0370", "it was destroyed by 'frame_destroy' at line 12 (state 'Freed')")
+}
+
+test "own: negative 1, use after move" {
+    rejects("""
+        proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) {
+          chan_try_send(ch, move frame);
+          frame.pixels[0] = 0; //!
+        }
+        """, "E0370", "use of 'frame' after it may have moved: it was sent by 'chan_try_send' at line 10")
+    rejects("""
+        proc f(move frame: own<FrameBuf>) -> u32 {
+          frame_destroy(move frame);
+          return frame.width; //!
+        }
+        """, "E0370", "use of 'frame' after move: it was destroyed by 'frame_destroy' at line 10 (state 'Freed')")
+}
+
+test "own: negative 2, double move" {
+    rejects("""
+        proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) {
+          chan_try_send(ch, move frame);
+          frame_destroy(move frame); //!
+        }
+        """, "E0371", "second move of 'frame', which may have moved already: it was sent by 'chan_try_send' at line 10")
+    rejects("""
+        proc f(move frame: own<FrameBuf>) {
+          frame_destroy(move frame);
+          frame_destroy(move frame); //!
+        }
+        """, "E0371", "second move of 'frame': it was destroyed by 'frame_destroy' at line 10 (state 'Freed')")
+    rejects("""
+        proc g(move a: own<FrameBuf>, move b: own<FrameBuf>) { frame_destroy(move a); frame_destroy(move b); }
+        proc f(move frame: own<FrameBuf>) {
+          g(move frame, move frame); //!
+        }
+        """, "E0371", "second move of 'frame': it was moved into 'g' at line 11")
+}
+
+test "own: negative 3, write after freeze" {
+    rejects("""
+        proc f(move frame: own<FrameBuf>) {
+          lease s = freeze(move frame);
+          s.pixels[0] = 0; //!
+        }
+        """, "E0372", "write to 's' after freeze: shared<T> is read-only (state 'Frozen')")
+    // Through the old name, a view taken before the freeze, one taken after, and a callee.
+    rejects("""
+        proc f(move frame: own<FrameBuf>) {
+          lease s = freeze(move frame);
+          fill_pixels(s.pixels, 7); //!
+        }
+        """, "E0372", "write to 's' after freeze")
+    rejects("""
+        proc f(move frame: own<FrameBuf>) {
+          lease px: mut slice<u32> = frame.pixels;
+          lease s = freeze(move frame);
+          px[0] = 0; //!
+        }
+        """, "E0372", "write to 'px', a view of 'frame', after freeze: it was frozen by 'freeze' at line 11")
+    rejects("""
+        proc f(s: shared<FrameBuf>) {
+          lease px = s.pixels[1..3];
+          px[0] = 0; //!
+        }
+        """, "E0372", "write to 'px', a view of 's', after freeze")
+}
+
+test "own: negative 4, handle leaked on one branch" {
+    rejects("""
+        proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) -> bool {
+          if !chan_try_send(ch, move frame) {
+            return false; //!
+          }
+          return true;
+        }
+        """, "E0373", "own handle 'frame' leaks: it is still owned at this exit")
+    rejects("""
+        proc f(move frame: own<FrameBuf>, keep: bool) -> bool {
+          if !keep { frame_destroy(move frame); }
+          return keep; //!
+        }
+        """, "E0373", "own handle 'frame' leaks: it is still owned at this exit on some paths")
+    rejects("""
+        proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) {
+          chan_try_send(ch, move frame);
+          return; //!
+        }
+        """, "E0373", "unless the untested transfer succeeded (sent by 'chan_try_send')")
+}
+
+test "own: negative 5, branches disagree and the handle is used afterwards" {
+    rejects("""
+        proc f(move frame: own<FrameBuf>, drop: bool) -> u32 {
+          if drop { frame_destroy(move frame); } else { frame.pixels[0] = 1; }
+          return frame.width; //!
+        }
+        """, "E0374", "use of 'frame', which only some paths still own: it was destroyed by 'frame_destroy' at line 10")
+    rejects("""
+        proc f(move frame: own<FrameBuf>, drop: bool) {
+          if drop { frame_destroy(move frame); }
+          frame_destroy(move frame); //!
+        }
+        """, "E0374", "move of 'frame', which only some paths still own")
+}
+
+test "own: negative 6, protocol grants two roles write access in one state" {
+    let two_writers = """
+        protocol Broken {
+          roles: Page, Ui;
+          states:
+            Idle,
+            Both { Page: rw,
+                   Ui: rw }; //!
+          transition go: Page(Idle -> Both);
+          transition back: Ui(Both -> Idle);
+        }
+        """
+    rejects(two_writers, "E0375", "protocol 'Broken' is not exclusive: state 'Both' grants 'Ui: rw' while 'Page: rw'")
+    // Without handles in the module, protocols are still checked.
+    let alone = own_diags(two_writers)
+    assert alone.len() == 1 && alone[0].code == "E0375" && alone[0].line == marked_line(two_writers)
+    rejects("""
+        protocol Torn { roles: Page, Ui; states: Both { Ui: ro, Page: rw }; } //!
+        """, "E0375", "grants 'Page: rw' while 'Ui: ro'")
+    accepts("""
+        protocol Shared { roles: Page, Ui; states: Both { Ui: ro, Page: ro }; }
+        """)
+}
+
+test "own: freeze shares read-only and returning transfers ownership" {
+    accepts("""
+        proc publish(move frame: own<FrameBuf>, out: mut channel_tx<shared<FrameBuf>>) -> shared<FrameBuf> {
+          frame.pixels[0] = 1;
+          lease s = freeze(move frame);
+          lease again = s;
+          present_pixels(s.pixels);
+          chan_try_send(out, again);
+          if s.pixels.len > 0 && again.pixels[0] == 1 { return again; }
+          return s;
+        }
+        proc make(w: u32) -> own<FrameBuf> {
+          lease frame = frame_new(w, 4);
+          fill_pixels(frame.pixels, w);
+          if w == 1 { return move frame; }
+          return frame;
+        }
+        proc pass(move frame: own<FrameBuf>) -> own<FrameBuf> {
+          lease renamed: own<FrameBuf> = move frame;
+          renamed.width = 9;
+          return renamed;
+        }
+        proc direct() -> own<FrameBuf> { return pass(make(3)); }
+        proc use_all() { lease f = direct(); destroy(move f); frame_destroy(frame_new(1, 1)); }
+        """)
+}
+
+test "own: pool slots are taken and put back" {
+    accepts("""
+        proc swap_in(p: mut pool<Option<own<FrameBuf>>>, i: u32, move next: own<FrameBuf>) {
+          if pool_take(p, i) is .Some(old) { frame_destroy(move old); }
+          pool_put(p, i, move next);
+        }
+        proc refresh(p: mut pool<Option<own<FrameBuf>>>, i: u32) {
+          if pool_take(p, i) is .Some(frame) {
+            frame.pixels[0] = 2;
+            pool_put(p, i, move frame);
+          }
+        }
+        proc store(p: mut pool<Option<own<FrameBuf>>>, i: u32, move frame: own<FrameBuf>) -> bool {
+          if !pool_put(p, i, move frame) { frame_destroy(move frame); return false; }
+          lease again: own<FrameBuf> = pool_take(p, i);
+          frame_destroy(move again);
+          return true;
+        }
+        """)
+    // Nobody knows that the slot is empty, so the refused frame would be lost.
+    rejects("""
+        proc f(p: mut pool<Option<own<FrameBuf>>>, i: u32, move frame: own<FrameBuf>) {
+          pool_put(p, i, move frame);
+          return; //!
+        }
+        """, "E0373", "own handle 'frame' leaks")
+    // A changed index, another slot or a callee with the pool all void the knowledge.
+    for between in ["i += 1;", "i = 0;", "if pool_take(p, 0) is .Some(x) { frame_destroy(move x); }", "touch(p);"] {
+        rejects("""
+            proc touch(p: mut pool<Option<own<FrameBuf>>>) { }
+            proc f(p: mut pool<Option<own<FrameBuf>>>, i: u32, move frame: own<FrameBuf>) {
+              if pool_take(p, i) is .Some(old) { frame_destroy(move old); }
+              $between
+              pool_put(p, i, move frame);
+              return; //!
+            }
+            """, "E0373", "own handle 'frame' leaks")
+    }
+    rejects("""
+        proc f(p: mut pool<Option<own<FrameBuf>>>, i: u32) {
+          lease frame = pool_take(p, i); //!
+        }
+        """, "E0376", "this result may be empty")
+    rejects("""
+        proc f(p: mut pool<Option<own<FrameBuf>>>, i: u32) -> u32 {
+          return p[i].width; //!
+        }
+        """, "E0376", "cannot be indexed or viewed")
+    rejects("""
+        proc f(p: mut pool<Option<own<FrameBuf>>>, i: u32) {
+          if pool_take(p, i) is .Some(frame) { //!
+            present_pixels(frame.pixels);
+          }
+        }
+        """, "E0373", "own handle 'frame' leaks: it is still owned at the end of its scope")
+}
+
+test "own: loops carry ownership around the back edge" {
+    accepts("""
+        proc retry(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, n: u32) -> bool {
+          for i in 0..n {
+            if chan_try_send(ch, move frame) { return true; }
+          }
+          frame_destroy(move frame);
+          return false;
+        }
+        proc spin(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) {
+          loop { if chan_try_send(ch, move frame) { break; } }
+        }
+        proc replace(move frame: own<FrameBuf>, n: u32) -> own<FrameBuf> {
+          for i in 0..n { frame_destroy(move frame); frame = frame_new(i, i); }
+          return frame;
+        }
+        """)
+    rejects("""
+        proc f(move frame: own<FrameBuf>, n: u32) {
+          for i in 0..n {
+            frame_destroy(move frame); //!
+          }
+        }
+        """, "E0374", "move of 'frame', which only some paths still own: it was destroyed by 'frame_destroy' at line 11")
+    // The view is fine on the first pass and dead on the second.
+    rejects("""
+        proc f(move frame: own<FrameBuf>, n: u32) -> own<FrameBuf> {
+          lease px: slice<u32> = frame.pixels;
+          for i in 0..n {
+            present_pixels(px); //!
+            if i == 7 { return frame; }
+            frame_destroy(move frame);
+          }
+          return frame_new(n, n);
+        }
+        """, "E0374", "use of 'px', a view of 'frame', which only some paths still own")
+    rejects("""
+        proc f(ch: mut channel_rx<own<FrameBuf>>) {
+          loop {
+            if chan_try_recv(ch) is .Some(frame) {
+              if frame.width == 0 { break; } //!
+              frame_destroy(move frame);
+            }
+          }
+        }
+        """, "E0373", "own handle 'frame' leaks: it is still owned at this exit")
+}
+
+test "own: conditions follow short circuits and constant branches" {
+    accepts("""
+        proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, on: bool) -> bool {
+          // False when nothing was sent, so the frame is still ours.
+          if on && chan_try_send(ch, move frame) { return true; }
+          frame_destroy(move frame);
+          return false;
+        }
+        proc g(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, off: bool) -> bool {
+          if off || !(chan_try_send(ch, move frame)) { frame_destroy(move frame); return false; }
+          return true;
+        }
+        proc h(a: mut channel_tx<own<FrameBuf>>, b: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) {
+          if chan_try_send(a, move frame) || chan_try_send(b, move frame) { return; }
+          frame_destroy(move frame);
+        }
+        """)
+    rejects("""
+        proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, on: bool) {
+          if on || chan_try_send(ch, move frame) { return; } //!
+          frame_destroy(move frame);
+        }
+        """, "E0373", "own handle 'frame' leaks")
+}
+
+test "own: views cannot outlive or escape their handle" {
+    rejects("""
+        proc f(move frame: own<FrameBuf>) -> slice<u32> {
+          lease px = frame.pixels;
+          frame_destroy(move frame);
+          return px; //!
+        }
+        """, "E0370", "use of 'px', a view of 'frame', after move")
+    rejects("""
+        proc f(s: shared<FrameBuf>) -> slice<u32> {
+          return s.pixels; //!
+        }
+        """, "E0376", "a view of 's' cannot be returned")
+    rejects("""
+        proc f(move frame: own<FrameBuf>, out: mut ptr<FrameBuf>) {
+          out.pixels = frame.pixels; //!
+          frame_destroy(move frame);
+        }
+        """, "E0376", "a view of 'frame' cannot be stored in memory")
+    rejects("""
+        proc f(move frame: own<FrameBuf>) {
+          @last = frame.pixels; //!
+          frame_destroy(move frame);
+        }
+        """, "E0376", "a view of 'frame' cannot be stored in a global")
+    // An alias kept outside would survive the send.
+    rejects("""
+        proc f(ch: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>, mine: mut slice<u32>) {
+          frame.pixels = mine; //!
+          if !chan_try_send(ch, move frame) { frame_destroy(move frame); }
+        }
+        """, "E0376", "would hold a pointer it does not own")
+    accepts("""
+        proc trim(move frame: own<FrameBuf>, n: u64) -> own<FrameBuf> {
+          frame.pixels = frame.pixels[0..n];
+          frame.width = 4;
+          return frame;
+        }
+        """)
+    rejects("""
+        proc take(px: slice<u32>, move frame: own<FrameBuf>) { frame_destroy(move frame); }
+        proc f(move frame: own<FrameBuf>) {
+          take(frame.pixels, move frame); //!
+        }
+        """, "E0376", "receives 'frame' and a view of it in the same call")
+    rejects("""
+        proc f(ch: mut channel_rx<own<FrameBuf>>, px: slice<u32>) {
+          if chan_try_recv(ch) is .Some(frame) { px = frame.pixels; frame_destroy(move frame); }
+          present_pixels(px); //!
+        }
+        """, "E0370", "use of 'px', a view of an earlier 'frame' that is gone")
+    // A reassigned handle names a new frame. The view still points into the freed one.
+    rejects("""
+        proc f(move frame: own<FrameBuf>) -> u32 {
+          lease px = frame.pixels;
+          frame_destroy(move frame);
+          frame = frame_new(1, 1);
+          lease v = px[0]; //!
+          frame_destroy(move frame);
+          return v;
+        }
+        """, "E0370", "use of 'px', a view of an earlier 'frame' that is gone")
+    accepts("""
+        proc f(move frame: own<FrameBuf>) -> u32 {
+          lease px = frame.pixels;
+          frame_destroy(move frame);
+          frame = frame_new(1, 1);
+          px = frame.pixels;
+          lease v = px[0];
+          frame_destroy(move frame);
+          return v;
+        }
+        """)
+}
+
+test "own: a callee that stores a lent view is found through any number of calls" {
+    let helpers = """
+        layout Keep { px: slice<u32> }
+        layout Total { n: u32 }
+        global last: slice<u32>;
+        proc outer(k: mut ptr<Keep>, px: slice<u32>) { stash(k, window(px, 2)); }
+        proc stash(k: mut ptr<Keep>, px: slice<u32>) { lease alias = px; k.px = alias; }
+        proc borrow(t: mut ptr<Total>, px: slice<u32>) -> slice<u32> { t.n = px[0]; return px; }
+        """
+    for call in ["stash(k, frame.pixels);", "outer(k, frame.pixels);"] {
+        rejects("""
+            $helpers
+            proc f(move frame: own<FrameBuf>, k: mut ptr<Keep>) -> u32 {
+              $call //!
+              frame_destroy(move frame);
+              return k.px[0];
+            }
+            """, "E0376", "keeps argument 2, a view of 'frame', after it returns")
+    }
+    // Reading through the view or handing it back is fine.
+    accepts("""
+        $helpers
+        proc f(move frame: own<FrameBuf>, t: mut ptr<Total>) -> u32 {
+          lease px = borrow(t, frame.pixels);
+          lease n = px[0] + t.n;
+          frame_destroy(move frame);
+          return n;
+        }
+        """)
+}
+
+test "own: handles never copy, drop or change type silently" {
+    let cases: Vec<(str, str, str)> = [
+        ("lease copy = frame; //!", "E0376", "own handle 'frame' cannot be copied"),
+        ("frame_destroy(frame); //!", "E0376", "own handle 'frame' cannot be copied"),
+        ("present_pixels(move frame); //!", "E0376", "'present_pixels' does not take ownership of argument 1"),
+        ("mystery(move frame); //!", "E0376", "'mystery' does not take ownership of argument 1"),
+        ("frame = frame_new(1, 1); //!", "E0373", "overwritten while still owned"),
+        ("lease other: own<u32> = move frame; //!", "E0376", "declared 'own<u32>' but its value is 'own<FrameBuf>'"),
+        ("return frame; //!", "E0376", "returns 'own<FrameBuf>' but the procedure returns nothing"),
+        ("io_submit(frame.pixels, 1); //!", "E0376", "cannot be submitted for I/O"),
+        ("<IoSubmit buf={frame.pixels} /> //!", "E0376", "cannot be submitted for I/O")
+    ]
+    for (stmt, code, message) in cases {
+        rejects("proc f(move frame: own<FrameBuf>) {\n  $stmt\n}", code, message)
+    }
+    rejects("""
+        proc f() {
+          frame_new(1, 1); //!
+        }
+        """, "E0373", "this 'own<FrameBuf>' leaks: nothing takes ownership of it")
+    rejects("""
+        proc f(ch: mut channel_rx<own<FrameBuf>>) {
+          chan_try_recv(ch); //!
+        }
+        """, "E0376", "this result may be empty")
+    rejects("""
+        proc f(ch: mut channel_tx<own<u32>>, move frame: own<FrameBuf>) {
+          if !chan_try_send(ch, move frame) { frame_destroy(move frame); } //!
+        }
+        """, "E0376", "cannot move 'frame' of type 'own<FrameBuf>' where 'own<u32>' is expected")
+    rejects("""
+        proc f(ch: channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>) {
+          if !chan_try_send(ch, move frame) { frame_destroy(move frame); } //!
+        }
+        """, "E0376", "'chan_try_send' needs a mut channel_tx<T>, got 'channel_tx<own<FrameBuf>>'")
+}
+
+test "own: declarations keep handles where the checker can follow them" {
+    let cases: Vec<(str, str)> = [
+        ("layout Tab { frame: own<FrameBuf> }", "cannot be stored in a layout field"),
+        ("global last: own<FrameBuf>;", "cannot be stored in a global"),
+        ("proc f(xs: slice<own<FrameBuf>>) { }", "cannot be stored in an array, slice or optional"),
+        ("proc f(ch: mut channel_tx<slice<u32>>) { }", "holds a pointer and cannot cross a channel"),
+        ("proc f(ch: mut channel_tx<FrameBuf>) { }", "holds a pointer and cannot cross a channel"),
+        ("proc f(frame: own<FrameBuf>) { destroy(move frame); }", "must be declared `move frame`"),
+        ("proc f(move n: u32) { }", "`move` needs an own<T> parameter"),
+        ("proc f() { slot s: own<FrameBuf>; }", "cannot be stored in a slot"),
+        ("proc freeze(move f: own<FrameBuf>) -> shared<FrameBuf> { return freeze(move f); }", "cannot be redefined"),
+        ("extern proc chan_try_send(ch: mut channel_tx<own<FrameBuf>>, move f: own<FrameBuf>);", "must return bool")
+    ]
+    for (decl, message) in cases {
+        let found = own_diags(own_source(decl))
+        let good = !found.is_empty() && found[0].code == "E0376" && found[0].message.contains(message)
+        if !good { show(decl, found) }
+        assert good
+    }
+    accepts("""
+        layout Tick { frame: u32, at: u64 }
+        extern proc chan_try_send(ch: mut channel_tx<own<FrameBuf>>, move f: own<FrameBuf>) -> bool;
+        proc f(ch: mut channel_tx<Tick>, n: mut channel_tx<u32>, out: mut channel_tx<own<FrameBuf>>, move x: own<FrameBuf>) {
+          chan_try_send(n, 4);
+          if !chan_try_send(out, move x) { destroy(move x); }
+        }
+        """)
+}
+
+test "own: unstructured code cannot hide a handle" {
+    let found = own_diags(own_source("unsafe proc f(move frame: own<FrameBuf>) {\n  nop;\n  frame_destroy(move frame);\n}"))
+    assert found.len() == 1 && found[0].code == "E0376" && found[0].message.contains("assembly cannot run")
+    // A label revives code after a return.
+    let revived = own_diags(own_source("unsafe proc f() {\n  return;\n  again:\n  lease x = frame_new(1, 1);\n}"))
+    assert revived.len() == 1 && revived[0].code == "E0373"
+}
+
+test "own: expanded inline procedures and components are followed" {
+    let src = own_source("""
+        component Clear(f) { f.pixels[0] = 0; }
+        inline proc retire(ch: mut channel_tx<own<FrameBuf>>, move f: own<FrameBuf>) -> bool {
+          if chan_try_send(ch, move f) { return true; }
+          frame_destroy(move f);
+          return false;
+        }
+        inline proc fresh(w: u32) -> own<FrameBuf> { return frame_new(w, w); }
+        proc ok(ch: mut channel_tx<own<FrameBuf>>) -> bool {
+          lease frame = fresh(3);
+          <Clear f={frame} />
+          return retire(ch, move frame);
+        }
+        proc bad(ch: mut channel_tx<own<FrameBuf>>) -> u32 {
+          lease frame = fresh(3);
+          retire(ch, move frame);
+          return frame.width; //!
+        }
+        """)
+    let parsed = mallow.syntax.parse_source(src)
+    assert parsed.diags.is_empty()
+    let expanded = mallow.syntax.expand_module(move parsed.module, .X86_64)
+    assert expanded.diags.is_empty()
+    let found = check_ownership(expanded.module)
+    if found.len() != 1 { show(src, found) }
+    assert found.len() == 1 && found[0].code == "E0370" && found[0].line == marked_line(src)
+}
+
+test "own: the back end refuses handles until lowering supports them" {
+    let parsed = mallow.ir.compile_to_ir(own_source("$PAGE_COMMIT$UI_PRESENT"), .None)
+    assert mallow.diag.has_code(parsed.diags, "E0301")
+    let hit = false
+    for d in parsed.diags { if d.message.contains("unknown type 'own<FrameBuf>'") { hit = true } }
+    assert hit
+}
+
+test "own: modules without handles are untouched" {
+    let src = "proc move(own: u32, shared: u32) -> u32 { lease move: u32 = own; lease freeze: u32 = move + shared; return freeze; }"
+    assert own_diags(src).is_empty()
+}
+
+test "own: built-in tables are the text Lean renders and audits" {
+    provide { std.sys.Host } {
+        let audit = std.sys.Fs.read_text("../lean/MallowCert/ProtocolAudit.lean")?
+        for text in [OWNERSHIP_PROTOCOL, SLOT_POOL_PROTOCOL] {
+            let .Ok(canonical) = mallow.syntax.format_source(text) else { assert false; return }
+            assert audit.contains("== \"$canonical\"")
+        }
+    }
+    let t = builtin_protocol(OWNERSHIP_PROTOCOL)
+    assert t.roles[OWNER] == "Owner" && t.roles[READER] == "Shared"
+    assert t.states[OWNED] == "Owned" && t.states[IN_FLIGHT] == "InFlight" && t.states[FROZEN] == "Frozen"
+    let p = builtin_protocol(SLOT_POOL_PROTOCOL)
+    assert p.roles[HOLDER] == "Holder" && p.states[SLOT_EMPTY] == "Empty" && p.states[SLOT_OCCUPIED] == "Occupied"
+}

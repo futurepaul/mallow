@@ -1,0 +1,1474 @@
+namespace mallow.verify
+
+// Affine ownership for `own<T>`, `shared<T>`, typed channels and pool slots.
+//
+// Every handle is one region of the Ownership protocol. The tables below are the
+// ones proved exclusive in lean/MallowCert/Protocol.lean, and own_tests.blood
+// compares the two texts. This file decides which transition each statement
+// takes and follows the state of every handle along every path. The tables
+// answer the rest: what a state permits, what may follow it and where a scope
+// may leave it. The flow analysis itself is ordinary tested code, not a proof.
+//
+// Rules a reader should know:
+//   * a path that disagrees with another leaves a handle `Split`, usable by neither;
+//   * a slice or pointer read out of a handle is a view and dies with the handle;
+//   * a view may be lent to a call, unless the callee's body stores it;
+//   * a `try` operation moves its handle only when it returns true, so its result
+//     must be tested in the condition that uses it;
+//   * anything not understood is rejected.
+//
+// Extern procedures are trusted to do what their signature says, and to keep no
+// pointer they were lent.
+
+pub const OWNERSHIP_PROTOCOL: str = """
+    protocol Ownership {
+      roles: Owner, Transit, Shared;
+      states: Owned { Owner: rw } | InFlight | Frozen { Shared: ro } | Freed;
+      terminal: InFlight, Frozen, Freed;
+      transition send: Owner(Owned -> InFlight);
+      transition recv: Owner(InFlight -> Owned);
+      transition freeze: Owner(Owned -> Frozen);
+      transition destroy: Owner(Owned -> Freed);
+    }
+    """
+
+pub const SLOT_POOL_PROTOCOL: str = """
+    protocol SlotPool {
+      roles: Pool, Holder;
+      states: Empty { Holder: rw } | Occupied { Pool: rw };
+      terminal: Empty, Occupied;
+      transition pool_put: Holder(Empty -> Occupied);
+      transition pool_take: Holder(Occupied -> Empty);
+    }
+    """
+
+// Positions in the tables above.
+priv const OWNER: u64 = 0
+priv const READER: u64 = 2
+priv const NO_ROLE: u64 = 99
+priv const OWNED: u64 = 0
+priv const IN_FLIGHT: u64 = 1
+priv const FROZEN: u64 = 2
+priv const HOLDER: u64 = 1
+priv const SLOT_EMPTY: u64 = 0
+priv const SLOT_OCCUPIED: u64 = 1
+
+@derive(Copy, Eq)
+priv enum Hold {
+    At(u64)      // the same protocol state on every path
+    Split(bool)  // differs between paths; true when a `try` result was never tested
+    Reported     // already diagnosed, so stay quiet
+}
+
+@derive(Eq)
+priv struct Local {
+    name: str
+    ty: str                 // canonical type text, empty when unknown
+    role: u64 = NO_ROLE     // OWNER for own<T>, READER for shared<T>
+    hold: Hold = .At(0)
+    decl: mallow.diag.Span
+    at: mallow.diag.Span    // last transition
+    by: str = ""            // what the last transition did, as a verb phrase
+    loans: Vec<u64> = []    // handles this variable may point into
+    expired: str = ""       // a handle it pointed into that left scope or was reassigned
+}
+
+// What is known about the pool slot touched last. One fact at a time, so two
+// names for one pool or one index can never contradict each other.
+@derive(Copy, Eq)
+priv struct SlotFact {
+    pool: u64
+    index: Option<u64>
+    literal: u64
+    state: u64
+}
+
+priv struct Flow {
+    live: bool = true
+    locals: Vec<Local> = []
+    slot: Option<SlotFact> = .None
+}
+
+priv struct Branches {
+    yes: Flow
+    no: Flow
+    moved: Option<u64> = .None
+}
+
+priv struct LoopExits {
+    base: u64
+    breaks: Vec<Flow> = []
+    nexts: Vec<Flow> = []
+}
+
+priv struct InlineExits {
+    base: u64
+    ret_var: Option<str>
+    exits: Vec<Flow> = []
+}
+
+priv struct OwnParam {
+    name: str
+    ty: str
+    is_move: bool
+    keeps: bool = false     // the body may store this pointer where it outlives the call
+}
+
+priv struct OwnSignature {
+    params: Vec<OwnParam>
+    ret: str
+    has_body: bool
+}
+
+priv struct OwnChecker {
+    table: ProtocolSpec
+    pool: ProtocolSpec
+    signatures: Map<str, OwnSignature>
+    flow: Flow = Flow {}
+    loops: Vec<LoopExits> = []
+    inlines: Vec<InlineExits> = []
+    ret: str = ""
+    quiet: u64 = 0  // above zero while a loop is still converging
+    kept: Vec<bool> = []    // while inferring: parameters whose pointer escaped
+    diags: Vec<mallow.diag.Diag> = []
+}
+
+priv struct Value {
+    ty: str = ""
+    loans: Vec<u64> = []
+    fresh: bool = false         // a new own<T> or Option<T> that needs a home
+    bare: Option<u64> = .None   // an own<T> variable named without `move`
+}
+
+priv fn builtin_protocol(text: str) -> ProtocolSpec {
+    let parsed = mallow.syntax.parse_source(text)
+    assert parsed.diags.is_empty()
+    match protocol_spec(parsed.module.protocols[0]) {
+        .Ok(s) => s
+        // An empty table permits nothing, so a broken table rejects everything.
+        .Err(reason) => ProtocolSpec { name: reason, states: [], slots: 1, transitions: [], final_states: [] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+priv fn is_own_type(ty: str) -> bool {
+    ty.starts_with("own<")
+}
+
+priv fn is_handle_type(ty: str) -> bool {
+    mallow.syntax.HandleType.parse(ty).is_some()
+}
+
+priv fn mentions_handle(ty: str) -> bool {
+    ty.contains("own<") || ty.contains("shared<") || ty.contains("channel_tx<") || ty.contains("channel_rx<")
+}
+
+priv fn without_mut(ty: str) -> str {
+    if !ty.starts_with("mut ") { return ty.clone() }
+    let rest: view str = ty[4..]
+    rest.to_owned()
+}
+
+// `T` in `ctor<T>` and in `[T; N]`.
+priv fn element_text(ty: str) -> str {
+    let t = without_mut(ty)
+    if t.starts_with("[") {
+        let end: Option<u64> = try t.rfind("; ")
+        let .Some(e) = end else { return "" }
+        let elem: view str = t[1..e]
+        return elem.to_owned()
+    }
+    let open: Option<u64> = try t.find("<")
+    let .Some(lt) = open else { return "" }
+    if !t.ends_with(">") { return "" }
+    let elem: view str = t[(lt + 1)..(t.len() - 1)]
+    elem.to_owned()
+}
+
+priv fn is_scalar_type(m: mallow.syntax.Module, ty: str) -> bool {
+    if mallow.syntax.PrimType.parse(ty).is_some() || ty.starts_with("index<") || ty.starts_with("count<") { return true }
+    for e in m.enums { if e.name == ty { return true } }
+    for d in m.distinct_types { if d.name == ty { return true } }
+    false
+}
+
+// No pointer anywhere inside, so a copy of the value shares nothing.
+priv fn is_plain_type(m: mallow.syntax.Module, ty: str, depth: u32) -> bool {
+    if is_scalar_type(m, ty) { return true }
+    if depth == 0 { return false }
+    if ty.starts_with("[") { return is_plain_type(m, element_text(ty), depth - 1) }
+    for l in m.layouts {
+        if l.name != ty { continue }
+        for f in l.fields {
+            if !is_plain_type(m, mallow.syntax.type_text(m, f.ty), depth - 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+// See through handles and pointers to the value they lead to.
+priv fn pointee(ty: str) -> str {
+    let t = without_mut(ty)
+    while t.starts_with("own<") || t.starts_with("shared<") || t.starts_with("ptr<") {
+        t = without_mut(element_text(t))
+    }
+    t
+}
+
+priv fn is_sequence(ty: str) -> bool {
+    ty.starts_with("[") || ty.starts_with("slice<") || ty.starts_with("buffer<")
+        || ty.starts_with("vram<") || ty.starts_with("pool<")
+}
+
+priv fn field_type(m: mallow.syntax.Module, ty: str, field: str) -> str {
+    let t = pointee(ty)
+    if field == "len" && is_sequence(t) { return "u64" }
+    for l in m.layouts {
+        if l.name != t { continue }
+        for f in l.fields { if f.name == field { return mallow.syntax.type_text(m, f.ty) } }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics and transitions
+// ---------------------------------------------------------------------------
+
+priv fn report(mut ck: OwnChecker, code: str, span: mallow.diag.Span, message: str, help: str) {
+    if ck.quiet == 0 { ck.diags.push(mallow.diag.Diag.with_help(code, span, message, help)) }
+}
+
+// Report once per handle. While a loop converges, states must keep moving instead.
+priv fn report_handle(mut ck: OwnChecker, idx: u64, code: str, span: mallow.diag.Span, message: str, help: str) {
+    if ck.quiet != 0 { return }
+    report(mut ck, code, span, message, help)
+    ck.flow.locals[idx].hold = .Reported
+}
+
+// Move the current state out. The caller installs the next one.
+priv fn take_flow(mut ck: OwnChecker) -> Flow {
+    std.mem.replace(mut ck.flow, move Flow {})
+}
+
+priv fn same_on_both(mut ck: OwnChecker) -> Branches {
+    let now = take_flow(mut ck)
+    Branches { yes: now.clone(), no: now }
+}
+
+priv fn lookup(ck: OwnChecker, name: str) -> Option<u64> {
+    let i = ck.flow.locals.len()
+    while i > 0 {
+        i -= 1
+        if ck.flow.locals[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn history(ck: OwnChecker, l: Local) -> str {
+    let state = if l.hold is .At(s) && s < ck.table.states.len() { " (state '${ck.table.states[s]}')" } else { "" }
+    "it was ${l.by} at line ${l.at.line}$state"
+}
+
+priv fn missing_move(mut ck: OwnChecker, idx: u64, span: mallow.diag.Span) {
+    let name = ck.flow.locals[idx].name.clone()
+    report_handle(mut ck, idx, "E0376", span, "own handle '$name' cannot be copied",
+        "write `move $name` to give it away, or lend a view such as `$name.field`")
+}
+
+// `via` names the view when the access does not go through the handle itself.
+priv fn require_access(mut ck: OwnChecker, idx: u64, want: ProtocolAccess, span: mallow.diag.Span, via: str) {
+    let l = ck.flow.locals[idx].clone()
+    let what = if via.is_empty() { "'${l.name}'" } else { "'$via', a view of '${l.name}'" }
+    let comma = if via.is_empty() { "" } else { "," }
+    match l.hold {
+        .Reported => {}
+        .Split(untested) => {
+            if untested {
+                report_handle(mut ck, idx, "E0370", span, "use of $what$comma after it may have moved: ${history(ck, l)}",
+                    "test the result, for example `if !chan_try_send(ch, move ${l.name}) { ... }`")
+            } else {
+                report_handle(mut ck, idx, "E0374", span, "use of $what, which only some paths still own: ${history(ck, l)}",
+                    "make every branch agree: move, destroy or keep '${l.name}' on all of them")
+            }
+        }
+        .At(s) => {
+            let have = ck.table.access_of(s, l.role)
+            if have == .ReadWrite || have == want { return }
+            if want == .ReadWrite && s == FROZEN {
+                let why = if l.role == READER { "shared<T> is read-only (state 'Frozen')" } else { history(ck, l) }
+                report_handle(mut ck, idx, "E0372", span, "write to $what$comma after freeze: $why",
+                    "finish writing before `freeze`, or keep the own<T> handle")
+            } else {
+                report_handle(mut ck, idx, "E0370", span, "use of $what$comma after move: ${history(ck, l)}",
+                    "use '${l.name}' before giving it away, or receive it back first")
+            }
+        }
+    }
+}
+
+// The transition a consuming call performs. Names only pick the wording:
+// InFlight and Freed give the caller the same rights, namely none.
+priv fn consuming_action(callee: str) -> str {
+    if callee == "freeze" { return "freeze" }
+    if callee == "destroy" || callee.ends_with("_destroy") { return "destroy" }
+    "send"
+}
+
+priv fn consuming_phrase(callee: str) -> str {
+    if callee == "freeze" { return "frozen by 'freeze'" }
+    if callee == "chan_try_send" { return "sent by 'chan_try_send'" }
+    if callee == "pool_put" { return "stored by 'pool_put'" }
+    if consuming_action(callee) == "destroy" { return "destroyed by '$callee'" }
+    "moved into '$callee'"
+}
+
+// Take one ownership transition. `want` is the expected type, or empty.
+priv fn transfer_handle(
+    mut ck: OwnChecker, name: str, span: mallow.diag.Span, action: str, by: str, want: str
+) -> Option<u64> {
+    let found = lookup(ck, name)
+    let .Some(idx) = found else {
+        report(mut ck, "E0376", span, "cannot move '$name': no own<T> handle of that name is in scope", "")
+        return .None
+    }
+    let l = ck.flow.locals[idx].clone()
+    if l.role != OWNER {
+        let help = if l.role == READER { "shared<T> may be copied; drop the `move`" } else { "only own<T> handles move" }
+        report(mut ck, "E0376", span, "cannot move '$name' of type '${l.ty}'", help)
+        return .None
+    }
+    let next: Option<u64> = .None
+    match l.hold {
+        .Reported => {}
+        .Split(untested) => {
+            if untested {
+                report_handle(mut ck, idx, "E0371", span, "second move of '$name', which may have moved already: ${history(ck, l)}",
+                    "test the result, for example `if !chan_try_send(ch, move $name) { ... }`")
+            } else {
+                report_handle(mut ck, idx, "E0374", span, "move of '$name', which only some paths still own: ${history(ck, l)}",
+                    "make every branch agree: move, destroy or keep '$name' on all of them")
+            }
+        }
+        .At(s) => {
+            next = ck.table.next_state(OWNER, s, action)
+            if next.is_none() {
+                report_handle(mut ck, idx, "E0371", span, "second move of '$name': ${history(ck, l)}",
+                    "a handle can be given away once; remove one of the moves")
+            }
+        }
+    }
+    if next.is_some() && !want.is_empty() && want != l.ty {
+        report_handle(mut ck, idx, "E0376", span, "cannot move '$name' of type '${l.ty}' where '$want' is expected", "")
+    }
+    if !(ck.flow.locals[idx].hold is .Reported) {
+        let target = next ?? ck.table.next_state(OWNER, OWNED, action) ?? IN_FLIGHT
+        ck.flow.locals[idx].hold = .At(target)
+        ck.flow.locals[idx].at = span
+        ck.flow.locals[idx].by = by.clone()
+    }
+    .Some(idx)
+}
+
+priv fn unsettled(ck: OwnChecker, l: Local) -> bool {
+    if l.role != OWNER { return false }
+    match l.hold {
+        .At(s) => !ck.table.final_states.contains(s)
+        .Split(_) => true
+        .Reported => false
+    }
+}
+
+// Every handle from `base` up must be in a terminal state. `span` is the exit
+// that abandons it, or `.None` at the end of a block, which has no span of its own.
+priv fn check_settled(mut ck: OwnChecker, base: u64, span: Option<mallow.diag.Span>) {
+    for i in base..ck.flow.locals.len() {
+        let l = ck.flow.locals[i].clone()
+        if !unsettled(ck, l) { continue }
+        let place = if span.is_some() { "at this exit" } else { "at the end of its scope" }
+        let detail = match l.hold {
+            .Split(true) => ", unless the untested transfer succeeded (${l.by})"
+            .Split(false) => " on some paths"
+            _ => ""
+        }
+        report_handle(mut ck, i, "E0373", span ?? l.decl, "own handle '${l.name}' leaks: it is still owned $place$detail",
+            "return, send, store, freeze or destroy '${l.name}' on every path")
+    }
+}
+
+// Forget the variables from `base` up. A view of a forgotten handle is dead.
+priv fn drop_locals(mut ck: OwnChecker, base: u64) {
+    if ck.flow.locals.len() <= base { return }
+    for i in 0..base {
+        let keep: Vec<u64> = []
+        for h in ck.flow.locals[i].loans {
+            if h < base { keep.push(h) } else { ck.flow.locals[i].expired = ck.flow.locals[h].name.clone() }
+        }
+        ck.flow.locals[i].loans = keep
+    }
+    if ck.flow.slot is .Some(f) && (f.pool >= base || (f.index ?? 0) >= base) { ck.flow.slot = .None }
+    ck.flow.locals.truncate(base)
+}
+
+// ---------------------------------------------------------------------------
+// Joining paths
+// ---------------------------------------------------------------------------
+
+// States that permit the owner the same and may equally be left at scope exit.
+priv fn equivalent(t: ProtocolSpec, a: u64, b: u64) -> bool {
+    a == b || (t.access_of(a, OWNER) == t.access_of(b, OWNER)
+        && t.final_states.contains(a) == t.final_states.contains(b))
+}
+
+priv fn join_hold(t: ProtocolSpec, a: Hold, b: Hold) -> Hold {
+    match (a, b) {
+        (.Reported, _) => .Reported
+        (_, .Reported) => .Reported
+        (.At(x), .At(y)) => if equivalent(t, x, y) { a } else { .Split(false) }
+        (.Split(_), _) => a
+        (_, .Split(_)) => b
+    }
+}
+
+priv fn join(t: ProtocolSpec, move a: Flow, move b: Flow) -> Flow {
+    if !a.live { return b }
+    if !b.live { return a }
+    for i in 0..std.num.min(a.locals.len(), b.locals.len()) {
+        // Remember the transition, not the path that skipped it.
+        if a.locals[i].hold == .At(OWNED) && b.locals[i].hold != .At(OWNED) {
+            a.locals[i].at = b.locals[i].at
+            a.locals[i].by = b.locals[i].by.clone()
+        }
+        a.locals[i].hold = join_hold(t, a.locals[i].hold, b.locals[i].hold)
+        for h in b.locals[i].loans {
+            if !a.locals[i].loans.contains(h) { a.locals[i].loans.push(h) }
+        }
+        if a.locals[i].expired.is_empty() { a.locals[i].expired = b.locals[i].expired.clone() }
+    }
+    if a.slot != b.slot { a.slot = .None }
+    a
+}
+
+priv fn settled_loop(a: Flow, b: Flow) -> bool {
+    if a.live != b.live || a.slot != b.slot { return false }
+    for i in 0..std.num.min(a.locals.len(), b.locals.len()) {
+        if a.locals[i].hold != b.locals[i].hold || a.locals[i].loans.len() != b.locals[i].loans.len()
+            || a.locals[i].expired != b.locals[i].expired { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+// `move x` as an argument, initializer or result.
+priv fn moved_name(m: mallow.syntax.Module, e: mallow.syntax.ExprId) -> Option<(str, mallow.diag.Span)> {
+    let x = m.exprs[e.idx.to_u64()]
+    if x.kind is .Call { callee, args } && callee == ".move" && args.len() == 1 {
+        if m.exprs[args[0].idx.to_u64()].kind is .Ident(name) { return .Some((name.clone(), x.span)) }
+    }
+    .None
+}
+
+priv fn own_value(ty: str) -> Value {
+    Value { ty: ty.clone(), fresh: true }
+}
+
+// Refuse a handle where an ordinary value belongs.
+priv fn plain_use(mut ck: OwnChecker, v: Value, span: mallow.diag.Span) {
+    if v.bare is .Some(h) { missing_move(mut ck, h, span) }
+    if !v.fresh { return }
+    if v.ty.starts_with("Option<") {
+        report(mut ck, "E0376", span, "this result may be empty", "test it with `if ... is .Some(x) { ... }`")
+    } else {
+        report(mut ck, "E0373", span, "this '${v.ty}' leaks: nothing takes ownership of it", "bind it with `lease` or pass it on")
+    }
+}
+
+priv fn operand(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId) -> Value {
+    let v = eval(m, mut ck, e)
+    plain_use(mut ck, v, m.exprs[e.idx.to_u64()].span)
+    v
+}
+
+// The base of `.field`, `[i]` or `&`. Reaching through a handle borrows it for `want`.
+priv fn eval_base(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: ProtocolAccess) -> Value {
+    let x = m.exprs[e.idx.to_u64()]
+    if x.kind is .Paren(inner) { return eval_base(m, mut ck, inner, want) }
+    if x.kind is .Ident(name) && lookup(ck, name) is .Some(i) && ck.flow.locals[i].role != NO_ROLE {
+        require_access(mut ck, i, want, x.span, "")
+        return Value { ty: ck.flow.locals[i].ty.clone(), loans: [i] }
+    }
+    let v = eval(m, mut ck, e, want)
+    if v.fresh { plain_use(mut ck, v, x.span) }
+    if v.ty.contains("pool<Option<") {
+        report(mut ck, "E0376", x.span, "a pool of own<T> slots cannot be indexed or viewed", "use pool_take and pool_put")
+    }
+    v
+}
+
+// A field or element, with every handle it lies in, even when it is a scalar.
+priv fn eval_place(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: ProtocolAccess) -> Value {
+    match m.exprs[e.idx.to_u64()].kind {
+        .Field { base, field } => {
+            let v = eval_base(m, mut ck, base, want)
+            Value { ty: field_type(m, v.ty, field), loans: v.loans }
+        }
+        .Index { base, index } => {
+            let v = eval_base(m, mut ck, base, want)
+            let _ = operand(m, mut ck, index)
+            Value { ty: element_text(pointee(v.ty)), loans: v.loans }
+        }
+        .Paren(inner) => eval_place(m, mut ck, inner, want)
+        _ => eval(m, mut ck, e, want)
+    }
+}
+
+priv fn scalar(ty: str) -> Value {
+    Value { ty: ty.clone() }
+}
+
+priv fn eval(
+    m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, want: ProtocolAccess = .Read
+) -> Value {
+    let x = m.exprs[e.idx.to_u64()]
+    match x.kind {
+        .IntLit { .. } | .CharLit(_) => scalar("u64")
+        .FloatLit(_) => scalar("f64")
+        .BoolLit(_) => scalar("bool")
+        .StrLit(_) | .GlobalRef(_) => Value {}
+        .Paren(inner) => eval(m, mut ck, inner, want)
+        .Ident(name) => eval_name(mut ck, name, x.span, want)
+        .Field { .. } | .Index { .. } => {
+            let v = eval_place(m, mut ck, e, want)
+            if is_scalar_type(m, v.ty) { v.loans.clear() }
+            v
+        }
+        .Unary { op, operand: inner } => {
+            if op is .Not { return joined(m, mut ck, e) }
+            if op is .AddrOf {
+                let v = eval_place_or_base(m, mut ck, inner)
+                return Value { ty: "ptr", loans: v.loans }
+            }
+            scalar(operand(m, mut ck, inner).ty)
+        }
+        .Binary { op, lhs, rhs } => {
+            if op is .And | .Or { return joined(m, mut ck, e) }
+            let l = operand(m, mut ck, lhs)
+            let _ = operand(m, mut ck, rhs)
+            if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge { scalar("bool") } else { scalar(l.ty) }
+        }
+        .PoolTagCast { arg, .. } => {
+            let _ = operand(m, mut ck, arg)
+            scalar("u64")
+        }
+        .Tuple(items) | .ArrayLit(items) => {
+            let out = Value {}
+            for i in items {
+                let v = operand(m, mut ck, i)
+                out.loans.append_copy(v.loans)
+            }
+            out
+        }
+        .Call { callee, args } => eval_call(m, mut ck, e, callee, args, x.span, want)
+        .NamedCall { callee, args } => {
+            // Put arguments in parameter order. An unknown name fails lowering.
+            let ordered: Vec<mallow.syntax.ExprId> = []
+            if ck.signatures.get_view(callee) is .Some(sig) {
+                for p in sig.params { for a in args { if a.name == p.name { ordered.push(a.value) } } }
+            }
+            if ordered.len() != args.len() {
+                ordered.clear()
+                for a in args { ordered.push(a.value) }
+            }
+            eval_call(m, mut ck, e, callee, ordered, x.span, want)
+        }
+    }
+}
+
+priv fn eval_place_or_base(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId) -> Value {
+    if m.exprs[e.idx.to_u64()].kind is .Field { .. } | .Index { .. } { return eval_place(m, mut ck, e, .Read) }
+    eval_base(m, mut ck, e, .Read)
+}
+
+priv fn eval_name(mut ck: OwnChecker, name: str, span: mallow.diag.Span, want: ProtocolAccess) -> Value {
+    let found = lookup(ck, name)
+    let .Some(i) = found else { return Value {} }
+    let l = ck.flow.locals[i].clone()
+    if l.role == OWNER {
+        // The expander names the result of an inlined call exactly once.
+        if name.starts_with("__inl_") {
+            let _ = transfer_handle(mut ck, name, span, "send", "moved", "")
+            return own_value(l.ty)
+        }
+        return Value { ty: l.ty, bare: .Some(i) }
+    }
+    if !l.expired.is_empty() {
+        report(mut ck, "E0370", span, "use of '$name', a view of an earlier '${l.expired}' that is gone", "")
+        ck.flow.locals[i].expired = ""
+    }
+    for h in l.loans { require_access(mut ck, h, want, span, name) }
+    Value { ty: l.ty, loans: l.loans }
+}
+
+// A condition used as a value: run both outcomes and merge them.
+priv fn joined(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId) -> Value {
+    let b = eval_cond(m, mut ck, e)
+    merge_untested(mut ck, move b)
+    scalar("bool")
+}
+
+// Nothing tested the result, so nobody knows who owns the handle now.
+priv fn merge_untested(mut ck: OwnChecker, move b: Branches) {
+    let moved = b.moved
+    ck.flow = join(ck.table, move b.yes, move b.no)
+    if moved is .Some(h) && ck.flow.locals[h].hold is .Split(_) { ck.flow.locals[h].hold = .Split(true) }
+}
+
+/// Evaluate a condition and return the state on each outcome. `ck.flow` is spent.
+priv fn eval_cond(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId) -> Branches {
+    let x = m.exprs[e.idx.to_u64()]
+    match x.kind {
+        .Paren(inner) => { return eval_cond(m, mut ck, inner) }
+        .BoolLit(b) => {
+            let dead = Flow { live: false }
+            let now = take_flow(mut ck)
+            return if b { Branches { yes: now, no: dead } } else { Branches { yes: dead, no: now } }
+        }
+        .Unary { op: .Not, operand: inner } => {
+            let b = eval_cond(m, mut ck, inner)
+            return Branches { yes: b.no, no: b.yes, moved: b.moved }
+        }
+        .Binary { op, lhs, rhs } if op is .And | .Or => {
+            let l = eval_cond(m, mut ck, lhs)
+            let both = op is .And
+            let l_moved = l.moved
+            let (goes_on, stops) = if both { (l.yes, l.no) } else { (l.no, l.yes) }
+            ck.flow = goes_on
+            if !ck.flow.live {
+                let dead = Flow { live: false }
+                return if both { Branches { yes: dead, no: stops } } else { Branches { yes: stops, no: dead } }
+            }
+            let r = eval_cond(m, mut ck, rhs)
+            // Two transfers in one condition cannot both be named; joining is still exact.
+            let moved: Option<u64> = if l_moved.is_none() { r.moved } else { l_moved }
+            return if both {
+                Branches { yes: r.yes, no: join(ck.table, move stops, move r.no), moved }
+            } else {
+                Branches { yes: join(ck.table, move stops, move r.yes), no: r.no, moved }
+            }
+        }
+        .Call { callee, args } => {
+            if callee == ".some" && args.len() == 2 { return eval_some(m, mut ck, args[0], args[1]) }
+            if try_transfer(m, mut ck, callee, args, x.span, false) is .Some(b) { return b }
+        }
+        _ => {}
+    }
+    let _ = operand(m, mut ck, e)
+    same_on_both(mut ck)
+}
+
+// `subject is .Some(name)`. Only a receive or a take produces an optional handle.
+priv fn eval_some(
+    m: mallow.syntax.Module, mut ck: OwnChecker, subject: mallow.syntax.ExprId, binding: mallow.syntax.ExprId
+) -> Branches {
+    let span = m.exprs[subject.idx.to_u64()].span
+    let bind = m.exprs[binding.idx.to_u64()]
+    let name: str = if bind.kind is .Ident(n) { n.clone() } else { "" }
+    let v = eval(m, mut ck, subject)
+    let ty = if v.ty.starts_with("Option<") { element_text(v.ty) } else { v.ty.clone() }
+    let no = ck.flow.clone()
+    if !v.fresh {
+        report(mut ck, "E0376", span, "`is .Some` needs the result of chan_try_recv or pool_take", "")
+        ck.flow.locals.push(Local { name, ty: "", decl: bind.span, at: bind.span })
+    } else {
+        push_value(mut ck, name, ty, bind.span)
+    }
+    Branches { yes: take_flow(mut ck), no }
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+priv fn has_body(ck: OwnChecker, callee: str) -> bool {
+    if ck.signatures.get_view(callee) is .Some(sig) { sig.has_body } else { false }
+}
+
+// The element type of a channel or pool argument, or `.None` after a diagnostic.
+priv fn container_arg(
+    m: mallow.syntax.Module, mut ck: OwnChecker, callee: str, e: mallow.syntax.ExprId
+) -> Option<str> {
+    let v = operand(m, mut ck, e)
+    let want = if callee == "chan_try_send" { "mut channel_tx<T>" }
+        else if callee == "chan_try_recv" { "mut channel_rx<T>" } else { "mut pool<Option<own<T>>>" }
+    let prefix: str = if callee == "chan_try_send" { "mut channel_tx<" }
+        else if callee == "chan_try_recv" { "mut channel_rx<" } else { "mut pool<Option<" }
+    if v.ty.starts_with(prefix) {
+        let elem = element_text(v.ty)
+        return .Some(if elem.starts_with("Option<") { element_text(elem) } else { elem })
+    }
+    let got = if v.ty.is_empty() { "an unknown type" } else { "'${v.ty}'" }
+    report(mut ck, "E0376", m.exprs[e.idx.to_u64()].span, "'$callee' needs a $want, got $got", "")
+    .None
+}
+
+priv fn slot_key(m: mallow.syntax.Module, ck: OwnChecker, pool: mallow.syntax.ExprId, index: mallow.syntax.ExprId) -> Option<SlotFact> {
+    let .Ident(pool_name) = m.exprs[pool.idx.to_u64()].kind else { return .None }
+    let .Some(p) = lookup(ck, pool_name) else { return .None }
+    match m.exprs[index.idx.to_u64()].kind {
+        .IntLit { value, .. } => .Some(SlotFact { pool: p, index: .None, literal: value, state: SLOT_EMPTY })
+        .Ident(name) => {
+            let .Some(i) = lookup(ck, name) else { return .None }
+            .Some(SlotFact { pool: p, index: .Some(i), literal: 0, state: SLOT_EMPTY })
+        }
+        _ => .None
+    }
+}
+
+priv fn slot_is(ck: OwnChecker, key: Option<SlotFact>, state: u64) -> bool {
+    let .Some(k) = key else { return false }
+    ck.flow.slot == .Some(SlotFact { state, ..k })
+}
+
+priv fn set_slot(mut ck: OwnChecker, key: Option<SlotFact>, state: u64) {
+    ck.flow.slot = if key is .Some(k) { .Some(SlotFact { state, ..k }) } else { .None }
+}
+
+// chan_try_send and pool_put: ownership moves only when the call returns true.
+// `known` lets a pool_put into a slot just emptied count as certain.
+priv fn try_transfer(
+    m: mallow.syntax.Module, mut ck: OwnChecker, callee: str, args: Vec<mallow.syntax.ExprId>,
+    span: mallow.diag.Span, known: bool
+) -> Option<Branches> {
+    let to_pool = callee == "pool_put"
+    if (!to_pool && callee != "chan_try_send") || has_body(ck, callee) { return .None }
+    let count: u64 = if to_pool { 3 } else { 2 }
+    if args.len() != count {
+        report(mut ck, "E0376", span, "'$callee' takes $count arguments", "")
+        for a in args { let _ = eval(m, mut ck, a) }
+        return .Some(same_on_both(mut ck))
+    }
+    let elem = container_arg(m, mut ck, callee, args[0]) ?? ""
+    let key: Option<SlotFact> = .None
+    if to_pool {
+        let _ = operand(m, mut ck, args[1])
+        key = slot_key(m, ck, args[0], args[1])
+    }
+    let payload = args[count - 1]
+    let at = m.exprs[payload.idx.to_u64()].span
+    let handle = moved_name(m, payload)
+    let .Some((name, move_span)) = handle else {
+        let v = eval(m, mut ck, payload)
+        if v.fresh {
+            report(mut ck, "E0376", at, "'$callee' can refuse this value, and nothing would own it then", "bind it with `lease` first")
+        } else {
+            plain_use(mut ck, v, at)
+            if is_own_type(elem) && v.bare.is_none() {
+                report(mut ck, "E0376", at, "'$callee' takes `move handle` of type '$elem'", "")
+            }
+            if !v.loans.is_empty() {
+                report(mut ck, "E0376", at, "a view cannot be sent: it would outlive its handle here", "send the own<T> handle")
+            }
+        }
+        return .Some(same_on_both(mut ck))
+    }
+    let certain = known && slot_is(ck, key, SLOT_EMPTY)
+    let kept = ck.flow.clone()
+    let moved = transfer_handle(mut ck, name, move_span, "send", consuming_phrase(callee), elem)
+    if moved is .Some(h) && ck.flow.locals[h].hold is .Reported { kept.locals[h].hold = .Reported }
+    if to_pool {
+        // Success filled the slot. Refusal means it was full already.
+        set_slot(mut ck, key, ck.pool.next_state(HOLDER, SLOT_EMPTY, "pool_put") ?? SLOT_OCCUPIED)
+        kept.slot = ck.flow.slot
+    }
+    if certain { kept.live = false }
+    .Some(Branches { yes: take_flow(mut ck), no: kept, moved })
+}
+
+priv fn eval_receive(
+    m: mallow.syntax.Module, mut ck: OwnChecker, callee: str, args: Vec<mallow.syntax.ExprId>, span: mallow.diag.Span
+) -> Value {
+    let count: u64 = if callee == "pool_take" { 2 } else { 1 }
+    if args.len() != count {
+        let noun = if count == 1 { "argument" } else { "arguments" }
+        report(mut ck, "E0376", span, "'$callee' takes $count $noun", "")
+        for a in args { let _ = eval(m, mut ck, a) }
+        return Value {}
+    }
+    let elem = container_arg(m, mut ck, callee, args[0]) ?? ""
+    let certain = false
+    if callee == "pool_take" {
+        let _ = operand(m, mut ck, args[1])
+        let key = slot_key(m, ck, args[0], args[1])
+        certain = slot_is(ck, key, SLOT_OCCUPIED)
+        // Taken or found empty, the slot is empty now.
+        set_slot(mut ck, key, ck.pool.next_state(HOLDER, SLOT_OCCUPIED, "pool_take") ?? SLOT_EMPTY)
+    }
+    if elem.is_empty() { return Value {} }
+    own_value(if certain { elem } else { "Option<$elem>" })
+}
+
+priv fn eval_call(
+    m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, name: str,
+    args: Vec<mallow.syntax.ExprId>, span: mallow.diag.Span, want: ProtocolAccess
+) -> Value {
+    if moved_name(m, e) is .Some((x, at)) {
+        let moved = transfer_handle(mut ck, x, at, "send", "moved", "")
+        return if moved is .Some(i) { own_value(ck.flow.locals[i].ty) } else { Value {} }
+    }
+    if name == ".some" {
+        report(mut ck, "E0376", span, "`is .Some` belongs directly in an if or while condition", "")
+        return scalar("bool")
+    }
+    if (name == ".slice" || name == ".chunk" || name == ".scratch") && !args.is_empty() {
+        let v = eval_base(m, mut ck, args[0], want)
+        for i in 1..args.len() { let _ = operand(m, mut ck, args[i]) }
+        let t = pointee(v.ty)
+        if t.starts_with("[") { t = "slice<${element_text(t)}>" }
+        return Value { ty: t, loans: v.loans }
+    }
+    if mallow.syntax.PrimType.parse(name).is_some() || is_scalar_type(m, name) || name == ".raw" {
+        for a in args { let _ = operand(m, mut ck, a) }
+        return scalar(if name == ".raw" { "u64" } else { name })
+    }
+    if try_transfer(m, mut ck, name, args, span, true) is .Some(b) {
+        merge_untested(mut ck, move b)
+        return scalar("bool")
+    }
+    if (name == "chan_try_recv" || name == "pool_take") && !has_body(ck, name) {
+        return eval_receive(m, mut ck, name, args, span)
+    }
+    let callee = if name.starts_with(".par.") { let c: view str = name[5..]; c.to_owned() } else { name.clone() }
+    eval_plain_call(m, mut ck, callee, args, span)
+}
+
+priv fn eval_plain_call(
+    m: mallow.syntax.Module, mut ck: OwnChecker, callee: str, args: Vec<mallow.syntax.ExprId>, span: mallow.diag.Span
+) -> Value {
+    let sig = ck.signatures.get_cloned(callee)
+    let builtin = sig.is_none() && (callee == "freeze" || callee == "destroy")
+    let lent: Vec<u64> = []
+    let moved: Vec<u64> = []
+    let frozen: str = ""
+    for i in 0..args.len() {
+        let param = OwnParam { name: "", ty: "", is_move: builtin && i == 0 }
+        if sig is .Some(s) && i < s.params.len() { param = s.params[i].clone() }
+        let at = m.exprs[args[i].idx.to_u64()].span
+        if moved_name(m, args[i]) is .Some((x, move_span)) {
+            if !param.is_move {
+                let help = if sig.is_none() { "declare it with a `move` parameter" } else { "its parameter is not declared `move`" }
+                report(mut ck, "E0376", move_span, "'$callee' does not take ownership of argument ${i + 1}", help)
+            }
+            let taken = transfer_handle(mut ck, x, move_span, consuming_action(callee), consuming_phrase(callee),
+                if param.is_move { param.ty.clone() } else { "" })
+            if taken is .Some(h) {
+                if !param.is_move && ck.quiet == 0 { ck.flow.locals[h].hold = .Reported }
+                if builtin { frozen = element_text(ck.flow.locals[h].ty) }
+                moved.push(h)
+            }
+            continue
+        }
+        // A `mut` parameter writes. So do the vector store builtins, which have no signature.
+        let writes = param.ty.contains("mut ") || (sig.is_none() && callee.starts_with("st_"))
+        let v = eval(m, mut ck, args[i], if writes { .ReadWrite } else { .Read })
+        if v.fresh && param.is_move && (v.ty == param.ty || builtin) {
+            frozen = element_text(v.ty)
+            continue
+        }
+        plain_use(mut ck, v, at)
+        if param.is_move && !v.fresh && v.bare.is_none() {
+            report(mut ck, "E0376", at, "'$callee' takes ownership of argument ${i + 1}; pass `move handle`", "")
+        }
+        if (callee == "io_submit" || callee == "io_reclaim") && !v.loans.is_empty() { refuse_io(mut ck, v, at) }
+        if param.keeps {
+            note_kept(mut ck, v)
+            for h in v.loans {
+                let x = ck.flow.locals[h].name.clone()
+                report_handle(mut ck, h, "E0376", at, "'$callee' keeps argument ${i + 1}, a view of '$x', after it returns",
+                    "copy the data, or move the handle itself")
+            }
+        }
+        if writes {
+            for h in v.loans { require_access(mut ck, h, .ReadWrite, at, "") }
+        }
+        if v.loans.is_empty() && !is_scalar_type(m, v.ty) && !is_handle_type(v.ty) { ck.flow.slot = .None }
+        lent.append_copy(v.loans)
+    }
+    for h in moved {
+        if lent.contains(h) {
+            let x = ck.flow.locals[h].name.clone()
+            report_handle(mut ck, h, "E0376", span, "'$callee' receives '$x' and a view of it in the same call", "pass only the handle")
+        }
+    }
+    if builtin {
+        return if callee == "freeze" && !frozen.is_empty() { Value { ty: "shared<$frozen>" } } else { scalar("void") }
+    }
+    let .Some(s) = sig else { return Value { loans: lent } }
+    if is_own_type(s.ret) { return own_value(s.ret) }
+    if s.ret.is_empty() { return scalar("void") }
+    if is_scalar_type(m, s.ret) || is_handle_type(s.ret) { return Value { ty: s.ret.clone() } }
+    Value { ty: s.ret.clone(), loans: lent }
+}
+
+priv fn note_kept(mut ck: OwnChecker, v: Value) {
+    for h in v.loans { if h < ck.kept.len() { ck.kept[h] = true } }
+}
+
+// The kernel would keep writing after the handle moved or was freed.
+priv fn refuse_io(mut ck: OwnChecker, v: Value, span: mallow.diag.Span) {
+    note_kept(mut ck, v)
+    for h in v.loans {
+        let name = ck.flow.locals[h].name.clone()
+        report_handle(mut ck, h, "E0376", span, "a view of own handle '$name' cannot be submitted for I/O or passed to an element",
+            "in-flight I/O on own<T> is not supported yet")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+// Bring a value of a known type into scope, owned if it is a handle.
+priv fn push_value(mut ck: OwnChecker, name: str, ty: str, span: mallow.diag.Span) {
+    let l = Local { name: name.clone(), ty: ty.clone(), decl: span, at: span, by: "received" }
+    if is_own_type(ty) { l.role = OWNER }
+    if ty.starts_with("shared<") {
+        l.role = READER
+        l.hold = .At(FROZEN)
+    }
+    ck.flow.locals.push(l)
+}
+
+// An initializer, assigned value or result. `by` describes where `move x` goes.
+priv fn eval_source(m: mallow.syntax.Module, mut ck: OwnChecker, e: mallow.syntax.ExprId, by: str) -> Value {
+    if moved_name(m, e) is .Some((name, span)) {
+        let moved = transfer_handle(mut ck, name, span, "send", by, "")
+        return if moved is .Some(i) { own_value(ck.flow.locals[i].ty) } else { Value {} }
+    }
+    let v = eval(m, mut ck, e)
+    let span = m.exprs[e.idx.to_u64()].span
+    if v.bare.is_some() || v.ty.starts_with("Option<") {
+        plain_use(mut ck, v, span)
+        v.bare = .None
+        v.fresh = false
+        v.loans.clear()
+    }
+    v
+}
+
+priv fn lease_stmt(
+    m: mallow.syntax.Module, mut ck: OwnChecker, name: str, declared: str,
+    init: Option<mallow.syntax.ExprId>, span: mallow.diag.Span
+) {
+    let .Some(e) = init else {
+        push_value(mut ck, name, declared, span)
+        let i = ck.flow.locals.len() - 1
+        if ck.flow.locals[i].role == OWNER {
+            ck.flow.locals[i].hold = .At(IN_FLIGHT)
+            ck.flow.locals[i].by = "declared without a value"
+        }
+        return
+    }
+    let before = ck.diags.len()
+    let v = eval_source(m, mut ck, e, "moved to '$name'")
+    let ty = if declared.is_empty() { v.ty.clone() } else { declared.clone() }
+    let mismatch = (is_handle_type(ty) || is_handle_type(v.ty)) && ty != v.ty
+    if mismatch && ck.diags.len() == before {
+        report(mut ck, "E0376", span, "'$name' is declared '$ty' but its value is '${v.ty}'", "")
+    }
+    push_value(mut ck, name, ty, span)
+    let i = ck.flow.locals.len() - 1
+    if ck.flow.locals[i].role == OWNER && (!v.fresh || mismatch) && ck.quiet == 0 { ck.flow.locals[i].hold = .Reported }
+    if ck.flow.locals[i].role == NO_ROLE && !is_scalar_type(m, ty) { ck.flow.locals[i].loans = v.loans }
+}
+
+priv fn escaping_view(mut ck: OwnChecker, v: Value, span: mallow.diag.Span, place: str) {
+    // The caller already treats a returned pointer as a view of what it lent.
+    if place != "returned" { note_kept(mut ck, v) }
+    for h in v.loans {
+        let l = ck.flow.locals[h].clone()
+        // A handle already in error has been told.
+        if l.hold is .Reported { continue }
+        report(mut ck, "E0376", span, "a view of '${l.name}' cannot be $place: it would outlive the handle", "move the handle itself")
+        return
+    }
+}
+
+// Handle `i` is about to name a new region. Its old views still point into the old one.
+priv fn expire_views(mut ck: OwnChecker, i: u64) {
+    let name = ck.flow.locals[i].name.clone()
+    for l in mut ck.flow.locals {
+        if !l.loans.contains(i) { continue }
+        let keep: Vec<u64> = []
+        for h in l.loans { if h != i { keep.push(h) } }
+        l.loans = keep
+        l.expired = name.clone()
+    }
+}
+
+priv fn assign_local(m: mallow.syntax.Module, mut ck: OwnChecker, i: u64, v: Value, span: mallow.diag.Span) {
+    let l = ck.flow.locals[i].clone()
+    if ck.flow.slot is .Some(f) && (f.pool == i || f.index == .Some(i)) { ck.flow.slot = .None }
+    if l.role != NO_ROLE {
+        if unsettled(ck, l) {
+            report_handle(mut ck, i, "E0373", span, "own handle '${l.name}' leaks: it is overwritten while still owned",
+                "move or destroy '${l.name}' before assigning it")
+            return
+        }
+        if v.ty != l.ty {
+            if !(l.hold is .Reported) { report(mut ck, "E0376", span, "'${l.name}' is '${l.ty}' but its value is '${v.ty}'", "") }
+            return
+        }
+        if l.role == OWNER {
+            expire_views(mut ck, i)
+            if !(l.hold is .Reported) { ck.flow.locals[i].hold = .At(OWNED) }
+        }
+        return
+    }
+    if v.fresh { plain_use(mut ck, v, span) }
+    ck.flow.locals[i].loans = if is_scalar_type(m, l.ty) { [] } else { v.loans.clone() }
+    ck.flow.locals[i].expired = ""
+}
+
+priv fn assign_stmt(
+    m: mallow.syntax.Module, mut ck: OwnChecker, target: mallow.syntax.ExprId, op: mallow.syntax.AssignOp,
+    value: mallow.syntax.ExprId, span: mallow.diag.Span
+) {
+    let t = m.exprs[target.idx.to_u64()]
+    if t.kind is .Ident(name) {
+        let v = eval_source(m, mut ck, value, "moved to '$name'")
+        let found = lookup(ck, name)
+        let .Some(i) = found else { escaping_view(mut ck, v, span, "stored outside its scope"); return }
+        if op is .Assign {
+            assign_local(m, mut ck, i, v, span)
+        } else {
+            if ck.flow.locals[i].role != NO_ROLE { plain_use(mut ck, eval_name(mut ck, name, t.span, .Read), t.span) }
+            if ck.flow.slot is .Some(f) && f.index == .Some(i) { ck.flow.slot = .None }
+        }
+        return
+    }
+    let v = operand(m, mut ck, value)
+    let place = eval_place(m, mut ck, target, .ReadWrite)
+    for h in place.loans { require_access(mut ck, h, .ReadWrite, span, view_name(m, ck, target)) }
+    // Memory inside a handle may only point at memory of the same handle, or
+    // sending the handle would leave the old alias behind on this side.
+    if place.loans.is_empty() { escaping_view(mut ck, v, span, "stored in memory"); return }
+    if is_plain_type(m, place.ty, 8) { return }
+    let inside = !v.loans.is_empty()
+    for h in v.loans { if !place.loans.contains(h) { inside = false } }
+    if !inside {
+        note_kept(mut ck, v)
+        let name = ck.flow.locals[place.loans[0]].name.clone()
+        report(mut ck, "E0376", span, "own handle '$name' would hold a pointer it does not own", "copy the data into '$name' instead")
+    }
+}
+
+// The variable a place starts from, when it is a view rather than the handle.
+priv fn view_name(m: mallow.syntax.Module, ck: OwnChecker, e: mallow.syntax.ExprId) -> str {
+    match m.exprs[e.idx.to_u64()].kind {
+        .Field { base, .. } | .Index { base, .. } => view_name(m, ck, base)
+        .Paren(inner) => view_name(m, ck, inner)
+        .Ident(name) => {
+            if lookup(ck, name) is .Some(i) && ck.flow.locals[i].role == NO_ROLE { return name.clone() }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn return_stmt(
+    m: mallow.syntax.Module, mut ck: OwnChecker, value: Option<mallow.syntax.ExprId>, span: mallow.diag.Span
+) {
+    let v = Value {}
+    if value is .Some(e) {
+        // Returning ends the scope, so naming the handle is as good as moving it.
+        if m.exprs[e.idx.to_u64()].kind is .Ident(name) && lookup(ck, name) is .Some(i) && ck.flow.locals[i].role == OWNER {
+            let _ = transfer_handle(mut ck, name, m.exprs[e.idx.to_u64()].span, "send", "returned", "")
+            v = own_value(ck.flow.locals[i].ty)
+        } else {
+            v = eval_source(m, mut ck, e, "returned")
+        }
+    }
+    let base: u64 = 0
+    let depth = ck.inlines.len()
+    if depth > 0 {
+        base = ck.inlines[depth - 1].base
+        if ck.inlines[depth - 1].ret_var is .Some(name) && lookup(ck, name) is .Some(i) {
+            assign_local(m, mut ck, i, v, span)
+        }
+    } else {
+        escaping_view(mut ck, v, span, "returned")
+        if (v.fresh || is_handle_type(ck.ret)) && v.ty != ck.ret && !v.ty.is_empty() {
+            let want = if ck.ret.is_empty() { "nothing" } else { "'${ck.ret}'" }
+            report(mut ck, "E0376", span, "this returns '${v.ty}' but the procedure returns $want", "")
+        }
+    }
+    check_settled(mut ck, base, .Some(span))
+    drop_locals(mut ck, base)
+    if depth > 0 { ck.inlines[depth - 1].exits.push(ck.flow.clone()) }
+    ck.flow.live = false
+}
+
+priv fn stmts(m: mallow.syntax.Module, mut ck: OwnChecker, body: Vec<mallow.syntax.StmtId>) {
+    for sid in body {
+        // A label can be reached by a jump from anywhere in the procedure.
+        if !ck.flow.live && m.stmts[sid.idx.to_u64()].kind is .Label(_) { ck.flow.live = true }
+        if ck.flow.live { stmt(m, mut ck, sid) }
+    }
+}
+
+// Run a block whose variables start at `base`, then end its scope.
+priv fn block(m: mallow.syntax.Module, mut ck: OwnChecker, base: u64, body: Vec<mallow.syntax.StmtId>) {
+    stmts(m, mut ck, body)
+    if !ck.flow.live { return }
+    check_settled(mut ck, base, .None)
+    drop_locals(mut ck, base)
+}
+
+priv struct LoopPass {
+    again: Flow
+    done: Flow
+}
+
+priv fn loop_pass(
+    m: mallow.syntax.Module, mut ck: OwnChecker, move head: Flow, cond: Option<mallow.syntax.ExprId>,
+    vars: Vec<str>, body: Vec<mallow.syntax.StmtId>, span: mallow.diag.Span
+) -> LoopPass {
+    let base = head.locals.len()
+    ck.flow = head
+    ck.loops.push(LoopExits { base })
+    let done = Flow { live: false }
+    if cond is .Some(e) {
+        let b = eval_cond(m, mut ck, e)
+        ck.flow = b.yes
+        done = b.no
+    } else if !vars.is_empty() {
+        done = ck.flow.clone()
+        for v in vars { ck.flow.locals.push(Local { name: v.clone(), ty: "u64", decl: span, at: span }) }
+    }
+    if ck.flow.live { block(m, mut ck, base, body) }
+    let again = take_flow(mut ck)
+    let exits = ck.loops.pop() ?? LoopExits { base }
+    for f in exits.nexts { again = join(ck.table, move again, f.clone()) }
+    for f in exits.breaks { done = join(ck.table, move done, f.clone()) }
+    // An error in the body has been told. Do not repeat it after the loop.
+    for i in 0..std.num.min(again.locals.len(), done.locals.len()) {
+        if again.locals[i].hold is .Reported { done.locals[i].hold = .Reported }
+    }
+    LoopPass { again, done }
+}
+
+// Iterate silently until the state at the loop head stops changing, then once
+// more with diagnostics on. Holds and loans only grow, so this terminates.
+priv fn loop_stmt(
+    m: mallow.syntax.Module, mut ck: OwnChecker, cond: Option<mallow.syntax.ExprId>,
+    vars: Vec<str>, body: Vec<mallow.syntax.StmtId>, span: mallow.diag.Span
+) {
+    let head = take_flow(mut ck)
+    ck.quiet += 1
+    while true {
+        let pass = loop_pass(m, mut ck, head.clone(), cond, vars, body, span)
+        let next = join(ck.table, head.clone(), move pass.again)
+        if settled_loop(next, head) { break }
+        head = next
+    }
+    ck.quiet -= 1
+    let last = loop_pass(m, mut ck, move head, cond, vars, body, span)
+    ck.flow = last.done
+}
+
+priv fn leave_loop(mut ck: OwnChecker, span: mallow.diag.Span, again: bool) {
+    let depth = ck.loops.len()
+    if depth == 0 { return }
+    let base = ck.loops[depth - 1].base
+    check_settled(mut ck, base, .Some(span))
+    drop_locals(mut ck, base)
+    let now = ck.flow.clone()
+    if again { ck.loops[depth - 1].nexts.push(now) } else { ck.loops[depth - 1].breaks.push(now) }
+    ck.flow.live = false
+}
+
+// Run alternatives from one state and merge what survives.
+priv fn alternatives(m: mallow.syntax.Module, mut ck: OwnChecker, bodies: Vec<Vec<mallow.syntax.StmtId>>) {
+    let start = take_flow(mut ck)
+    let out = Flow { live: false }
+    for body in bodies {
+        ck.flow = start.clone()
+        block(m, mut ck, start.locals.len(), body)
+        out = join(ck.table, move out, take_flow(mut ck))
+    }
+    ck.flow = out
+}
+
+priv fn stmt(m: mallow.syntax.Module, mut ck: OwnChecker, sid: mallow.syntax.StmtId) {
+    let s = m.stmts[sid.idx.to_u64()]
+    match s.kind {
+        .Lease { name, ty, init, .. } => {
+            let declared = if ty is .Some(t) { mallow.syntax.type_text(m, t) } else { "" }
+            lease_stmt(m, mut ck, name, declared, init, s.span)
+        }
+        .Slot { name, ty, init } => {
+            if init is .Some(e) {
+                let v = operand(m, mut ck, e)
+                escaping_view(mut ck, v, s.span, "stored in a slot")
+            }
+            ck.flow.locals.push(Local { name: name.clone(), ty: mallow.syntax.type_text(m, ty), decl: s.span, at: s.span })
+        }
+        .Shared { name, ty } => {
+            ck.flow.locals.push(Local { name: name.clone(), ty: mallow.syntax.type_text(m, ty), decl: s.span, at: s.span })
+        }
+        .Assign { target, op, value } => assign_stmt(m, mut ck, target, op, value, s.span)
+        .ExprStmt(e) => { let _ = operand(m, mut ck, e) }
+        .If { cond, then_body, else_body } => {
+            let base = ck.flow.locals.len()
+            let b = eval_cond(m, mut ck, cond)
+            ck.flow = b.yes
+            if ck.flow.live { block(m, mut ck, base, then_body) }
+            let after = take_flow(mut ck)
+            ck.flow = b.no
+            if ck.flow.live { block(m, mut ck, base, else_body) }
+            ck.flow = join(ck.table, move after, take_flow(mut ck))
+        }
+        .Loop { body } => loop_stmt(m, mut ck, .None, [], body, s.span)
+        .While { cond, body } => loop_stmt(m, mut ck, .Some(cond), [], body, s.span)
+        .For { var, start, end, body, .. } => {
+            let _ = operand(m, mut ck, start)
+            let _ = operand(m, mut ck, end)
+            loop_stmt(m, mut ck, .None, [var.clone()], body, s.span)
+        }
+        .ComptimeFor { var, var2, start, end, iter_expr, body, .. } => {
+            for e in [start, end, iter_expr] { if e is .Some(x) { let _ = operand(m, mut ck, x) } }
+            loop_stmt(m, mut ck, .None, [var.clone(), var2.clone()], body, s.span)
+        }
+        .Break => leave_loop(mut ck, s.span, false)
+        .Continue => leave_loop(mut ck, s.span, true)
+        .Return { value } => return_stmt(m, mut ck, value, s.span)
+        .ComptimeIf { cond, then_body, else_body } => {
+            let _ = operand(m, mut ck, cond)
+            alternatives(m, mut ck, [then_body.clone(), else_body.clone()])
+        }
+        .MatchEnum { subject, arms } => {
+            // Lowering rejects a match that misses a variant, so one arm always runs.
+            let _ = operand(m, mut ck, subject)
+            let bodies: Vec<Vec<mallow.syntax.StmtId>> = []
+            for a in arms { bodies.push(a.body.clone()) }
+            alternatives(m, mut ck, bodies)
+        }
+        .MatchTarget { arms } => {
+            let bodies: Vec<Vec<mallow.syntax.StmtId>> = []
+            let total = false
+            for a in arms {
+                bodies.push(a.body.clone())
+                if a.arch.is_none() { total = true }
+            }
+            if !total { bodies.push([]) }
+            alternatives(m, mut ck, bodies)
+        }
+        .ComptimeLet { name, value } => {
+            let v = operand(m, mut ck, value)
+            ck.flow.locals.push(Local { name: name.clone(), ty: v.ty, decl: s.span, at: s.span })
+        }
+        .Emit { value, .. } | .Check { cond: value, .. } | .CompileError(value) => {
+            let _ = operand(m, mut ck, value)
+        }
+        .GlobalStore { value, .. } => {
+            let v = operand(m, mut ck, value)
+            escaping_view(mut ck, v, s.span, "stored in a global")
+        }
+        .Jsx { attrs, children, .. } => {
+            for a in attrs {
+                let v = operand(m, mut ck, a.value)
+                refuse_io(mut ck, v, a.span)
+            }
+            ck.flow.slot = .None
+            block(m, mut ck, ck.flow.locals.len(), children)
+        }
+        .InlineScope { ret_var, body } => {
+            let base = ck.flow.locals.len()
+            ck.inlines.push(InlineExits { base, ret_var: ret_var.clone() })
+            block(m, mut ck, base, body)
+            let done = ck.inlines.pop() ?? InlineExits { base, ret_var: .None }
+            for f in done.exits { ck.flow = join(ck.table, take_flow(mut ck), f.clone()) }
+        }
+        .Label(_) | .Asm { .. } => {
+            for i in 0..ck.flow.locals.len() {
+                if ck.flow.locals[i].role != OWNER || ck.flow.locals[i].hold is .Reported { continue }
+                let name = ck.flow.locals[i].name.clone()
+                report_handle(mut ck, i, "E0376", s.span, "assembly cannot run while own handle '$name' is in scope",
+                    "its jumps and memory accesses are invisible to the ownership checker")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+priv fn uses_handles(m: mallow.syntax.Module) -> bool {
+    for t in m.types {
+        if t.kind is .Named(name) && is_handle_type(name) { return true }
+        if t.kind is .Pool { layout_name, .. } && layout_name.starts_with("Option<") { return true }
+    }
+    for x in m.exprs {
+        if x.kind is .Call { callee, .. } && (callee == ".move" || callee == ".some") { return true }
+    }
+    for pr in m.procs { for p in pr.params { if p.is_move { return true } } }
+    for ep in m.extern_procs { for p in ep.params { if p.is_move { return true } } }
+    false
+}
+
+priv fn misplaced(mut ck: OwnChecker, span: mallow.diag.Span, ty: str, place: str) {
+    report(mut ck, "E0376", span, "'$ty' cannot be $place",
+        "handles live in parameters, results, leases, channels and pool<Option<own<T>>> slots")
+}
+
+// Positions where nothing would track a handle.
+priv fn check_type_positions(m: mallow.syntax.Module, mut ck: OwnChecker) {
+    for t in m.types {
+        match t.kind {
+            .Slice { elem, .. } | .Array { elem, .. } | .Vram { elem, .. } | .Buffer { elem, .. } | .Opt(elem) => {
+                let ty = mallow.syntax.type_text(m, elem)
+                if is_handle_type(ty) { misplaced(mut ck, t.span, ty, "stored in an array, slice or optional") }
+            }
+            .Named(name) => {
+                if mallow.syntax.HandleType.parse(name) is .Some(h) {
+                    let channel = h.kind is .ChannelTx | .ChannelRx
+                    if is_handle_type(h.elem) {
+                        if !channel || h.elem.contains("channel_") { misplaced(mut ck, t.span, h.elem, "nested in '${h.kind.name()}<T>'") }
+                    } else if channel && !is_plain_type(m, h.elem, 8) {
+                        report(mut ck, "E0376", t.span, "'${h.elem}' holds a pointer and cannot cross a channel", "send own<T> or shared<T>")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for l in m.layouts {
+        for f in l.fields {
+            let ty = mallow.syntax.type_text(m, f.ty)
+            if is_handle_type(ty) || ty.contains("pool<Option<") { misplaced(mut ck, f.span, ty, "stored in a layout field") }
+        }
+    }
+    for g in m.globals {
+        let ty = mallow.syntax.type_text(m, g.ty)
+        if mentions_handle(ty) { misplaced(mut ck, g.span, ty, "stored in a global") }
+    }
+    for s in m.stmts {
+        if s.kind is .Slot { ty, .. } | .Shared { ty, .. } {
+            let text = mallow.syntax.type_text(m, ty)
+            if is_handle_type(text) || text.contains("pool<Option<") { misplaced(mut ck, s.span, text, "stored in a slot") }
+        }
+    }
+}
+
+priv fn own_signature(m: mallow.syntax.Module, params: Vec<mallow.syntax.Param>, ret: Option<mallow.syntax.TypeId>, has_body: bool) -> OwnSignature {
+    let out: Vec<OwnParam> = []
+    for p in params {
+        out.push(OwnParam { name: p.name.clone(), ty: mallow.syntax.type_text(m, p.ty), is_move: p.is_move })
+    }
+    OwnSignature { params: out, ret: if ret is .Some(t) { mallow.syntax.type_text(m, t) } else { "" }, has_body }
+}
+
+// `move` and own<T> come together, and nobody may redefine what the checker assumes.
+priv fn check_signature(mut ck: OwnChecker, name: str, sig: OwnSignature, params: Vec<mallow.syntax.Param>, span: mallow.diag.Span) {
+    let handles = mentions_handle(sig.ret)
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        if mentions_handle(p.ty) { handles = true }
+        if is_own_type(p.ty) && !p.is_move {
+            report(mut ck, "E0376", params[i].span, "parameter '${p.name}' of type '${p.ty}' must be declared `move ${p.name}`",
+                "to lend the contents instead, take a slice or pointer")
+        }
+        if p.is_move && !is_own_type(p.ty) {
+            report(mut ck, "E0376", params[i].span, "`move` needs an own<T> parameter, but '${p.name}' is '${p.ty}'", "")
+        }
+    }
+    if !handles { return }
+    let receive = name == "chan_try_recv" || name == "pool_take"
+    let transfer = name == "chan_try_send" || name == "pool_put"
+    if !receive && !transfer && name != "freeze" { return }
+    if sig.has_body || receive {
+        report(mut ck, "E0376", span, "'$name' is a built-in ownership operation and cannot be redefined", "choose another name")
+    } else if (transfer && sig.ret != "bool") || (name == "freeze" && !sig.ret.starts_with("shared<")) {
+        let want = if transfer { "bool: true when it took the handle" } else { "shared<T>" }
+        report(mut ck, "E0376", span, "extern '$name' must return $want", "")
+    }
+}
+
+priv fn check_proc(m: mallow.syntax.Module, mut ck: OwnChecker, pr: mallow.syntax.ProcDecl) {
+    let sig = own_signature(m, pr.params, pr.ret_ty, true)
+    check_signature(mut ck, pr.name, sig, pr.params, pr.span)
+    ck.flow = Flow {}
+    ck.ret = sig.ret.clone()
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        push_value(mut ck, p.name, p.ty, pr.params[i].span)
+        // `check_signature` has told the reader about a missing `move`.
+        if is_own_type(p.ty) && !p.is_move { ck.flow.locals[i].hold = .Reported }
+        // While inferring, a pointer parameter is a loan from the caller.
+        if i < ck.kept.len() && ck.flow.locals[i].role == NO_ROLE && !is_scalar_type(m, p.ty) { ck.flow.locals[i].loans = [i] }
+    }
+    for e in pr.requires_clauses { let _ = operand(m, mut ck, e) }
+    for e in pr.ensures_clauses { let _ = operand(m, mut ck, e) }
+    block(m, mut ck, 0, pr.body)
+}
+
+// Find the parameters each body may keep, by replaying the bodies silently until
+// no more are found. Marks only grow, so this terminates.
+priv fn infer_kept(m: mallow.syntax.Module, mut ck: OwnChecker) {
+    ck.quiet += 1
+    loop {
+        let changed = false
+        for pr in m.procs {
+            ck.kept = Vec.filled(pr.params.len(), false)
+            check_proc(m, mut ck, pr)
+            let .Some(sig) = ck.signatures.get_cloned(pr.name) else { continue }
+            let grew = false
+            for i in 0..std.num.min(sig.params.len(), ck.kept.len()) {
+                if ck.kept[i] && !sig.params[i].keeps {
+                    sig.params[i].keeps = true
+                    grew = true
+                }
+            }
+            if grew {
+                ck.signatures.insert(pr.name.clone(), sig)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    ck.kept = []
+    ck.quiet -= 1
+}
+
+/// Check every protocol declaration and every `own<T>` handle in a parsed or
+/// expanded module.
+///
+/// E0370 use after move, E0371 second move, E0372 write after freeze, E0373 leaked
+/// handle, E0374 paths disagree on ownership, E0375 protocol not exclusive,
+/// E0376 handle used in a way the checker cannot track.
+pub fn check_ownership(m: mallow.syntax.Module) -> Vec<mallow.diag.Diag> {
+    let ck = OwnChecker {
+        table: builtin_protocol(OWNERSHIP_PROTOCOL)
+        pool: builtin_protocol(SLOT_POOL_PROTOCOL)
+        signatures: Map.new()
+    }
+    for p in m.protocols { if protocol_conflict(p) is .Some(d) { ck.diags.push(d) } }
+    if !uses_handles(m) { return ck.diags }
+    check_type_positions(m, mut ck)
+    for ep in m.extern_procs {
+        let sig = own_signature(m, ep.params, ep.ret_ty, false)
+        check_signature(mut ck, ep.name, sig, ep.params, ep.span)
+        ck.signatures.insert(ep.name.clone(), sig)
+    }
+    for pr in m.procs { ck.signatures.insert(pr.name.clone(), own_signature(m, pr.params, pr.ret_ty, true)) }
+    infer_kept(m, mut ck)
+    for pr in m.procs { check_proc(m, mut ck, pr) }
+    ck.diags
+}

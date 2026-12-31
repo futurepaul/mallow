@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Lang.lean — DO NOT EDIT BY HAND
 namespace mallow.ir
 
-pub const LANG_SCHEMA_FINGERPRINT: u64 = 17756786778758632576
+pub const LANG_SCHEMA_FINGERPRINT: u64 = 16129141984938486104
 
 @derive(Copy, Eq, Show)
 pub enum LangScalarTy {
@@ -93,6 +93,34 @@ pub enum ComputeWidth {
 pub enum Signedness {
     Unsigned
     Signed
+}
+
+@derive(Copy, Eq, Show)
+pub enum LangLayoutPrim {
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    F16
+    F32
+    F64
+    F32x4
+    U32x4
+    V128
+    V256
+    V512
+    Bool
+    Void
+}
+
+@derive(Copy, Eq, Show)
+pub enum LangHandleShape {
+    Pointer
+    Descriptor
 }
 
 @derive(Copy)
@@ -243,6 +271,29 @@ pub fn lang_ir_op(x: LangConstBinOp) -> ConstBinOp {
         .Ge => .Ge
         .And => .And
         .Or => .Or
+    }
+}
+
+pub fn lang_layout_prim(x: mallow.syntax.PrimType) -> LangLayoutPrim {
+    match x {
+        .U8 => .U8
+        .I8 => .I8
+        .U16 => .U16
+        .I16 => .I16
+        .U32 => .U32
+        .I32 => .I32
+        .U64 => .U64
+        .I64 => .I64
+        .F16 => .F16
+        .F32 => .F32
+        .F64 => .F64
+        .F32x4 => .F32x4
+        .U32x4 => .U32x4
+        .V128 => .V128
+        .V256 => .V256
+        .V512 => .V512
+        .Bool => .Bool
+        .Void => .Void
     }
 }
 
@@ -545,4 +596,79 @@ pub fn lang_compound_uses_dest(op: LangBinOp, lt: LangScalarTy, rt: LangScalarTy
 
 pub fn lang_comparison_needs_cast(lt: LangScalarTy, rt: LangScalarTy) -> bool {
     (lang_is_int(lt) && lang_is_int(rt) && ((lang_storage_bits(lt) < 64u64) || (lang_storage_bits(rt) < 64u64)) && (lang_is_signed_int(lt) != lang_is_signed_int(rt)))
+}
+
+pub fn lang_prim_size(ty: LangLayoutPrim) -> u64 {
+    match ty {
+        .U8 => 1u64
+        .I8 => 1u64
+        .U16 => 2u64
+        .I16 => 2u64
+        .U32 => 4u64
+        .I32 => 4u64
+        .U64 => 8u64
+        .I64 => 8u64
+        .F16 => 2u64
+        .F32 => 4u64
+        .F64 => 8u64
+        .F32x4 => 16u64
+        .U32x4 => 16u64
+        .V128 => 16u64
+        .V256 => 32u64
+        .V512 => 64u64
+        .Bool => 1u64
+        .Void => 0u64
+    }
+}
+
+pub fn lang_prim_align(ty: LangLayoutPrim) -> u64 {
+    if (lang_prim_size(ty) == 0u64) { 1u64 } else { lang_prim_size(ty) }
+}
+
+pub fn lang_handle_size(shape: LangHandleShape) -> u64 {
+    match shape {
+        .Pointer => 8u64
+        .Descriptor => 16u64
+    }
+}
+
+pub fn lang_handle_align(shape: LangHandleShape) -> u64 {
+    std.num.min(lang_handle_size(shape), 8u64)
+}
+
+pub fn lang_align_up(offset: u64, align: u64) -> u64 {
+    if (align <= 1u64) {
+        offset
+    } else {
+        let rem: u64 = (offset % align)
+        if (rem == 0u64) {
+            offset
+        } else {
+            (offset + (std.num.max(align, rem) - rem))
+        }
+    }
+}
+
+pub fn lang_array_size(elem_size: u64, count: u64) -> u64 {
+    std.num.min((elem_size * count), 2147483647u64)
+}
+
+pub fn lang_field_align(align: u64, is_packed: bool) -> u64 {
+    if (is_packed || (align == 0u64)) { 1u64 } else { align }
+}
+
+pub fn lang_next_field_offset(offset: u64, align: u64, is_packed: bool) -> u64 {
+    lang_align_up(offset, lang_field_align(align, is_packed))
+}
+
+pub fn lang_field_end(offset: u64, size: u64) -> u64 {
+    (offset + size)
+}
+
+pub fn lang_finish_layout_align(layout_align: u64, align: u64, is_packed: bool) -> u64 {
+    std.num.max(std.num.max(layout_align, 1u64), lang_field_align(align, is_packed))
+}
+
+pub fn lang_finish_layout_size(offset: u64, layout_align: u64, is_packed: bool) -> u64 {
+    if is_packed { offset } else { lang_align_up(offset, layout_align) }
 }

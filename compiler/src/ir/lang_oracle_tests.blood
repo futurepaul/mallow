@@ -81,6 +81,145 @@ test "Lang oracle Lean versus generated Blood integer matrix" {
     }
 }
 
+// Stable order shared with LangAudit's layout queries.
+priv fn oracle_prims() -> Vec<mallow.syntax.PrimType> {
+    [.U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64, .F16, .F32, .F64,
+     .F32x4, .U32x4, .V128, .V256, .V512, .Bool, .Void]
+}
+
+// Queue one layout for Lean's fold and record where Blood put its fields.
+priv fn LangBatch.layout(mut batch: LangBatch, explicit: u32, is_packed: bool, fields: Vec<(u32, u32)>, got: str) {
+    let row = "layout ${if is_packed { "1" } else { "0" }} $explicit"
+    for f in fields { row.push(" ${f.0} ${f.1}") }
+    batch.rows.push("$row\n")
+    batch.expected.push(got.clone())
+}
+
+test "Lang layout primitive table matches Lean, the syntax tree and every IR wrapper" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_lang_prim_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let batch = LangBatch {}
+        let idx = ModuleIndex.empty(.X86_64)
+        let prims = oracle_prims()
+        for i in 0..prims.len() {
+            let pt = prims[i]
+            let sa = prim_size_align(pt)
+            batch.rows.push("prim $i\n")
+            batch.expected.push("${sa.0} ${sa.1}")
+            assert sa.0 == pt.byte_size() && sa.1 == pt.align()
+            assert ir_type_size_align(idx, .Prim(pt)) == sa
+            assert ir_type_size_align(idx, .Enum { name: "E", repr: pt }) == sa
+            assert ir_type_size_align(idx, .Index { repr: pt, pool_layout: "" }) == sa
+            if !(pt is .Void) { assert storage_bytes(.Prim(pt)) == sa.0 }
+            if lang_scalar_ty(pt) is .Some(t) { assert lang_storage_bits(t) == sa.0.to_u64() * 8 }
+            for count in [0u32, 1, 3, 4096, 33554431, 33554432, 2147483647, 4294967295] {
+                let arr = IrType.Array { elem_label: pt.name(), elem_size: sa.0, elem_align: sa.1, elem_is_ptr: false, count }
+                let total = ir_type_size_align(idx, arr)
+                batch.rows.push("array ${sa.0} $count\n")
+                batch.expected.push("${total.0}")
+                assert total.1 == sa.1
+            }
+        }
+        for ty in [IrType.Slice { elem_label: "u8", elem_size: 1, elem_align: 1, elem_is_ptr: false, is_mut: true },
+            IrType.Pool { layout_name: "P", is_mut: false },
+            IrType.Vram { elem_label: "f32", elem_size: 4, is_mut: false },
+            IrType.Buffer { elem_label: "f32", elem_size: 4, is_mut: true }] {
+            assert ir_type_size_align(idx, ty) == (16u32, 8u32)
+        }
+        assert ir_type_size_align(idx, .Ptr { target_name: "P", is_mut: false, is_bare: true }) == (8u32, 8u32)
+        assert ir_type_size_align(idx, .Layout("Missing")) == (0u32, 1u32)
+        batch.check(tmp.path())?
+    }
+}
+
+test "Lang layout packed, over-aligned, nested and array fields match Lean and comptime sizeof" {
+    // Name, explicit alignment, packed, declaration and expected size.
+    let cases: Vec<(str, u32, bool, str, u32)> = [
+        ("Scalars", 1, false, "a: u8, b: u16, c: i8, d: u32, e: i16, f: u64, g: bool, h: i32, i: f16, j: i64, k: f32, l: f64,", 64),
+        ("Vectors", 1, false, "a: u8, b: f32x4, c: bool, d: u32x4, e: u8, f: v128, g: u8, h: v256, i: u8, j: v512,", 256),
+        ("Tight", 1, true, "a: u8, b: u16, c: u32, d: u64, e: f32x4, f: v512,", 95),
+        ("Cell", 64, false, "tag: u8, big: u64, kind: Kind,", 64),
+        ("Page", 4096, false, "a: u8,", 4096),
+        ("Odd", 16, true, "a: u8, b: u32,", 5),
+        ("Lower", 2, false, "a: u8, b: u64,", 16),
+        ("Handles", 1, false, "a: u8, i: index<u32 in Cell>, j: index<u64 in Cell>, w: Word,", 24),
+        ("Nested", 1, false, "a: u8, cell: Cell, b: u8, odd: Odd, c: u8,", 192),
+        ("PackedNest", 1, true, "a: u8, cell: Cell, odd: Odd,", 70),
+        ("Arrays", 1, false, "a: u8, cells: [Cell; 3], odds: [Odd; 5], grid: [[u16; 3]; 7], none: [u64; 0], z: u8,", 384),
+        ("PackedArrays", 32, true, "a: u8, cells: [Cell; 2], xs: [u32; 3],", 141),
+        ("Deep", 128, false, "n: Nested, a: [Arrays; 2], t: Tight,", 1152),
+        ("Empty", 1, false, "", 0),
+        ("EmptyAligned", 64, false, "", 0),
+    ]
+    let src = "target x86_64; enum Kind : u16 { A = 0 } type Word = distinct u64;\n"
+    for (name, explicit, is_packed, body, _) in cases {
+        src.push("${if is_packed { "packed " } else { "" }}layout $name ${if explicit == 1 { "" } else { "align($explicit) " }}{ $body }\n")
+        src.push("const SIZE_$name: u64 = sizeof($name); const ALIGN_$name: u64 = alignof($name);\n")
+    }
+    src.push("const OFF_ODDS: u64 = offsetof(Arrays, odds); const OFF_GRID: u64 = offsetof(Arrays, grid);")
+    let c = compile_to_ir(src, .None)
+    assert c.diags.is_empty()
+    let idx = c.ir.index
+    let batch = LangBatch {}
+    for (name, explicit, is_packed, _, size) in cases {
+        let .Some(li) = idx.layout_by_name.get_cloned(name) else { assert false; return }
+        let l = idx.layouts[li]
+        assert l.size == size
+        // The comptime evaluator has its own fold until it adopts the cursor.
+        assert idx.consts.get_cloned("SIZE_$name") == .Some(size.to_i64())
+        assert idx.consts.get_cloned("ALIGN_$name") == .Some(l.align.to_i64())
+        let fields: Vec<(u32, u32)> = []
+        let got = "${l.size} ${l.align}"
+        let end: u32 = 0
+        for f in l.fields {
+            let sa = ir_type_size_align(idx, f.ty)
+            assert f.size == sa.0
+            // What Lean proves about the fold, checked on the frozen table.
+            assert f.offset % f.align == 0 && f.offset >= end && f.offset + f.size <= l.size
+            end = f.offset + f.size
+            fields.push(sa)
+            got.push(" ${f.offset}:${f.align}")
+        }
+        if !is_packed { assert l.size % l.align == 0 }
+        batch.layout(explicit, is_packed, fields, got)
+    }
+    let .Some(ai) = idx.layout_by_name.get_cloned("Arrays") else { assert false; return }
+    assert idx.consts.get_cloned("OFF_ODDS") == .Some(idx.layouts[ai].fields[2].offset.to_i64())
+    assert idx.consts.get_cloned("OFF_GRID") == .Some(idx.layouts[ai].fields[3].offset.to_i64())
+    // Offsets address the element of an array, not the array.
+    assert idx.access_size("Arrays", "z", .Prim(.U64)) == 1
+    assert idx.access_size("Arrays", "none", .Prim(.U64)) == 8
+    assert idx.element_access_size("Arrays", "odds.b", 5) == 4
+    assert idx.element_access_size("Arrays", "cells", 1) == 64
+    assert idx.element_access_size("Arrays", "missing.b", 5) == 5
+
+    // Random folds, including alignments which no source type has.
+    let state = 0x6d616c6c6f77u64
+    for _ in 0..400 {
+        let explicit = 1u32 << (mallow.fuzz.splitmix64(mut state) % 13).to_u32()
+        let is_packed = mallow.fuzz.splitmix64(mut state) % 3 == 0
+        let cursor = LayoutCursor.new(explicit, is_packed)
+        let fields: Vec<(u32, u32)> = []
+        let places = ""
+        for _ in 0..(mallow.fuzz.splitmix64(mut state) % 9) {
+            let size = (mallow.fuzz.splitmix64(mut state) % 300).to_u32()
+            let align = (mallow.fuzz.splitmix64(mut state) % 130).to_u32()
+            let at = cursor.place(size, align)
+            fields.push((size, align))
+            places.push(" ${at.0}:${at.1}")
+        }
+        let total = cursor.size_align()
+        batch.layout(explicit, is_packed, fields, "${total.0} ${total.1}$places")
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_lang_layout_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        batch.check(tmp.path())?
+        std.sys.Stdio.eprintln("${batch.expected.len()} layouts match Lean's fold")
+    }
+}
+
 // A single set of typed expressions is shared by all four machine drivers.
 // All entries receive raw u64 inputs at runtime. A constant nonzero divisor
 // allows the verifiers to establish safety for every possible dividend.

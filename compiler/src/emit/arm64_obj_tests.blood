@@ -1020,3 +1020,192 @@ test "arm64 requires and check traps certify as ELF64 and Mach-O and stop with S
         std.sys.Stdio.eprintln("A64 traps: conditions held, 11 violations stopped with SIGTRAP")
     }
 }
+
+/// One module with every shape that a source policy describes: each kind of
+/// handle, narrow, nominal and stack arguments, packed and over-aligned
+/// layouts, and private and exported rodata and mutable data.
+priv fn policy_fixture() -> str {
+    """
+    enum Kind : u32 { A = 0, B = 1 }
+    enum Tiny : u8 { P = 0, Q = 1 }
+    type Word = distinct u64;
+    layout Cell align(64) { tag: u8, v: u32, big: u64, kinds: [Kind; 3], }
+    packed layout Wire { tag: u8, word: u32, cell: Cell, refs: [index<u32 in Cell>; 2], }
+    packed layout Odd align(16) { a: u8, b: u32, }
+    layout Nest { a: u8, cells: [Cell; 2], o: [Odd; 3], f: f32, d: f64, h: f16, }
+    layout Wide { a: u8, x: f32x4, y: u32x4, b: bool, z: v128, w: v256, q: v512, }
+    layout None0 { }
+    rodata tab: [u16; 5] = [1, 2, 3, 4, 5];
+    export rodata pub_tab align(64) { emit_u8(7); emit_u8(9); }
+    rodata msg = "hello";
+    global state: Cell;
+    export global shared: [u64; 7];
+    global rows: [Nest; 2];
+    proc helper(x: u64) -> u64 { return x + tab[2]; }
+    export proc caps(xs: slice<u8>, ys: mut slice<u32>, p: mut ptr<Cell>) -> u64 { return helper(xs.len); }
+    export proc pools(a: pool<Nest>, b: mut pool<Wire>, q: ptr<Word>) -> u64 { return a.len + shared[1]; }
+    export proc regs(a: u8, b: i16, c: bool, d: f32, e: f64, f: Kind, g: index<u32 in Cell>, h: Word) -> u64 { return u64(a); }
+    export proc many(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u32, h: Kind, i: index<u32 in Cell>, j: u8, k: f32, l: u64) -> u64 { return a + l; }
+    export proc nine(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32, j: f64) -> f32 { return a; }
+    export proc bytes(p: ptr<u8>, q: mut ptr<v128>, z: ptr<Tiny>) -> u32 { return u32(state.v); }
+    """
+}
+
+priv fn policy_ir(target: mallow.syntax.TargetArch, src: str) -> mallow.ir.IrModule {
+    let c = mallow.ir.compile_to_ir("target ${target.name()}; $src", .Some(target))
+    assert c.diags.is_empty()
+    c.ir
+}
+
+/// Length and FNV-1a of a wire, without a leading schema fingerprint. The
+/// expected values below were recorded from the four extractors that
+/// `SourcePolicy` replaced, at 7883bbe.
+priv fn wire_digest(wire: Vec<u8>, skip: u64) -> str {
+    let h = 14695981039346656037u64
+    for i in skip..wire.len() { h = (h ^ wire[i].to_u64()).wrapping_mul(1099511628211u64) }
+    "${wire.len()}:$h"
+}
+
+test "source policy A6P1 bytes equal the former ARM64 extractor and lowering cannot widen them" {
+    let ir = policy_ir(.Arm64, policy_fixture())
+    assert wire_digest(emit_arm64_policy_from_ir(ir, .Elf64)?, 0) == "288:11215341144358963294"
+    assert wire_digest(emit_arm64_policy_from_ir(ir, .MachO64)?, 0) == "288:11906186547484050819"
+    let slots = policy_ir(.Arm64, """
+        rodata lut: [u32; 3] = [1, 2, 3];
+        proc sum(n: u64) -> u64 {
+          slot pad: u8 = 0;
+          slot a: [u32; 5] = 0;
+          slot b: [u8; 17] = 0;
+          b[3] = 1;
+          a[1] = 7;
+          return n + a[1] + b[3] + pad;
+        }
+        export proc go(n: u64, s: f32, xs: mut slice<u8>) -> u64 { return sum(n); }
+        """)
+    let wire = emit_arm64_policy_from_ir(slots, .Elf64)?
+    let expected: Vec<u8> = [65, 54, 80, 49, 2, 2,
+        3, 0, 115, 117, 109, 0, 0, 16, 0, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0, 20, 0, 0, 0, 32, 0, 0, 0, 17, 0, 0, 0,
+        2, 0, 103, 111, 1, 0, 32, 0, 0, 1, 1, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+        1, 3, 0, 108, 117, 116, 12, 0, 0, 0, 0]
+    assert wire == expected
+    let policy = mallow.verify.extract_source_policy(slots)
+    let frames = slots.procs.map { pr => arm64_frame_plan(slots.index, pr).1 }
+    assert mallow.verify.encode_arm64_policy(policy, false, frames) is .Ok(same) && same == wire
+    let short = frames.clone()
+    short[0].truncate(1)
+    assert mallow.verify.encode_arm64_policy(policy, false, short) is .Err("invalid A6P1 frame")
+    frames.truncate(1)
+    assert mallow.verify.encode_arm64_policy(policy, false, frames) is .Err("invalid A6P1 module")
+    // Refusals keep their messages.
+    for (src, message) in [
+        ("proc f() {}", "invalid A6P1 module"),
+        ("extern proc g(x: u64) -> u64; export proc f(x: u64) -> u64 { return g(x); }", "unbounded ARM64 call graph"),
+        ("layout E { } export proc f(p: ptr<E>) {}", "A6P1 cannot describe 'f' argument 'p'"),
+        ("export proc f(a: slice<u8>, b: slice<u8>, c: slice<u8>, d: slice<u8>, e: slice<u8>) {}", "A6P1 requires register memory arguments"),
+    ] {
+        let bad = policy_ir(.Arm64, src)
+        let r: Result<Vec<u8>, ElfEmitError> = try emit_arm64_policy_from_ir(bad, .Elf64)
+        assert r is .Err(e) && e.message == message
+    }
+    let gas: Result<Vec<u8>, ElfEmitError> = try emit_arm64_policy_from_ir(ir, .Gas)
+    assert gas is .Err(e) && e.message == "A6P1 requires target arm64"
+    let host = policy_ir(.X86_64, "export proc f() {}")
+    let other: Result<Vec<u8>, ElfEmitError> = try emit_arm64_policy_from_ir(host, .Elf64)
+    assert other is .Err(e) && e.message == "A6P1 requires target arm64"
+}
+
+test "source policy MWP1 bytes equal the former x86 extractor for arguments, io effects and imports" {
+    let io = """
+        layout Cell { n: u64 }
+        global g: Cell;
+        global h: Cell;
+        rodata k: [u32; 2] = [1, 2];
+        extern io proc later(x: u64);
+        extern proc pure(x: u64) -> u64;
+        unsafe proc raw(p: ptr) { ret; }
+        io proc inner() { io_submit(comp: &h); }
+        export io proc keep() { io_submit(comp: &g); inner(); }
+        export io proc idle(x: u64) -> u64 { return pure(x); }
+        export io proc both(p: mut ptr<Cell>) { io_submit(comp: p); io_reclaim(comp: p); }
+        export io proc via(x: u64) { later(x); }
+        """
+    let spill = """
+        layout Cell { x: u32, y: u64, }
+        export proc spill(a: slice<u8>, b: mut slice<u32>, c: u64, d: mut slice<Cell>, e: pool<Cell>, f: mut ptr<Cell>, g: i32) -> u64 { return a.len + c; }
+        export proc split(a: u64, b: u64, c: u64, d: u64, e: u64, f: slice<u64>, g: mut ptr<Cell>) -> u64 { return f.len; }
+        """
+    let empty = """
+        layout E { }
+        proc hidden(x: u64) -> u64 { return x; }
+        export proc f(p: ptr<E>, q: pool<E>, s: slice<E>) {}
+        """
+    for (src, digest) in [
+        (policy_fixture(), "560:10588120445019933610"),
+        (io.clone(), "236:7620479741207737064"),
+        (spill, "263:4507402600596724626"),
+        (empty, "84:1448708046923604650"),
+    ] {
+        let wire = mallow.verify.public_policy_wire(policy_ir(.X86_64, src))
+        assert wire_digest(wire, 12) == digest
+    }
+    let policy = mallow.verify.extract_source_policy(policy_ir(.X86_64, io))
+    let .Some(keep) = policy.procs.find({ p => p.name == "keep" }) else { assert false; return }
+    // Submitted by the body itself and through a private callee. ID 0 is rodata.
+    assert keep.is_io() && keep.transfers && keep.retained == [1u32, 2u32]
+    assert policy.imports.map({ i => (i.name.clone(), i.io) }) == [("later", true), ("pure", false)]
+}
+
+test "source policy PTP1 bytes equal the live PTX emitter and its refusals" {
+    provide { mallow.verify.MwCert } {
+        let rich = """
+            layout Rec { a: u32, b: f32, c: u64, }
+            gpu proc k(xs: buffer<f32>, ys: buffer<Rec>, zs: mut buffer<u8>, out: mut buffer<u32>, s: f32, t: u32, n: i32, w: u64) workgroup(64)
+              requires xs.len <= 4096
+              requires ys.len >= xs.len
+              requires xs.len < 1000
+              requires 77 >= zs.len
+              requires 50 > out.len
+              requires xs.len <= out.len
+            { barrier(); }
+            """
+        let exact = """
+            gpu proc k(xs: buffer<f32>, ys: mut buffer<f32>) workgroup(16)
+              requires xs.len == 32
+              requires 9 == ys.len
+              requires xs.len == ys.len
+            { barrier(); }
+            """
+        for (src, digest) in [(rich, "167:7774323310529895637"), (exact, "63:8882858929843326076")] {
+            let ir = policy_ir(.Ptx, src)
+            let .Ok(wire) = mallow.verify.serialize_ptx_policy(ir) else { assert false; return }
+            let .Ok(live) = emit_ptx_artifact(ir) else { assert false; return }
+            assert wire == live.policy
+            assert wire_digest(wire, 0) == digest
+            assert mallow.verify.check_ptx_inproc(wire, live.cert, live.ptx) is .Ok
+        }
+        let one = "gpu proc k(xs: buffer<f32>) workgroup(8) { barrier(); }"
+        for (src, message) in [
+            ("gpu proc k(xs: buffer<f32>, a_len: u64) workgroup(8) { barrier(); }", "PTP1 reserves u64 names ending in _ptr or _len for buffer descriptors"),
+            ("gpu proc k(s: f32, xs: buffer<f32>) workgroup(8) { barrier(); }", "PTP1 kernel 'k' requires sized element buffers before scalar arguments"),
+            ("gpu proc k(xs: buffer<f32>, b: u8) workgroup(8) { barrier(); }", "PTP1 kernel 'k' requires buffer, f32, u32, i32 or u64 arguments"),
+            ("$one ${one.replace(" k(", " j(")}", "PTP1 supports one GPU entry per artifact"),
+            ("proc f() {}", "PTP1 requires a GPU entry"),
+        ] {
+            let ir = policy_ir(.Ptx, src)
+            assert mallow.verify.serialize_ptx_policy(ir) is .Err(e) && e == message
+            assert emit_ptx_artifact(ir) is .Err(e) && e == message
+        }
+        assert mallow.verify.serialize_ptx_policy(policy_ir(.Arm64, "proc f() {}")) is .Err("PTP1 requires target ptx")
+        // The shipped kernels, through both paths.
+        provide { std.sys.Host } {
+            for name in ["gpu_swiglu_f32x4", "gpu_rmsnorm_f32x4"] {
+                let c = mallow.ir.compile_to_ir(std.sys.Fs.read_text("../tests/corpus/$name.mlw")?, .Some(.Ptx))
+                assert c.diags.is_empty()
+                match mallow.verify.serialize_ptx_policy(c.ir) {
+                    .Ok(wire) => assert emit_ptx_artifact(c.ir) is .Ok(a) && a.policy == wire
+                    .Err(message) => assert emit_ptx_artifact(c.ir) is .Err(e) && e == message
+                }
+            }
+        }
+    }
+}

@@ -360,17 +360,17 @@ priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> (b
     }
 
     // Keep locals and spills above the largest outgoing argument area.
+    // Each slot is a field of the frame, rounded up to whole words.
+    let word = mallow.ir.handle_size_align(.Pointer).0
     let slot_offsets: Vec<u32> = []
-    let cur_frame = mallow.ir.align_up_u32(outgoing, 16)
+    let frame = mallow.ir.LayoutCursor.new(word, false)
+    let _ = frame.place(mallow.ir.align_up_u32(outgoing, 16), 16)
     for sl in pr.slots {
-        let al = if sl.align < 8 { 8u32 } else { sl.align }
-        cur_frame = mallow.ir.align_up_u32(cur_frame, al)
-        slot_offsets.push(cur_frame)
-        let sz = mallow.ir.align_up_u32(if sl.size == 0 { 8 } else { sl.size }, 8)
-        cur_frame += sz
+        let size = mallow.ir.align_up_u32(std.num.max(sl.size, 1), word)
+        slot_offsets.push(frame.place(size, std.num.max(sl.align, word)).0)
     }
 
-    (is_leaf, slot_offsets, cur_frame)
+    (is_leaf, slot_offsets, frame.end())
 }
 
 // Shared lowering boundary. The object writers and the GAS printer read the same stream.
@@ -1183,61 +1183,9 @@ priv fn arm64_is_signed(pr: mallow.ir.IrProc, vid: u32) -> bool {
     mallow.ir.is_signed_scalar(pr.vals[vid.to_u64()].ty)
 }
 
-priv fn arm64_lookup_field_info(
-    idx: mallow.ir.ModuleIndex,
-    layout_name: str,
-    field: str
-) -> Option<(u32, bool)> {
-    if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-        for ff in idx.layouts[li].fields {
-            if ff.name == field {
-                return .Some((ff.size, arm64_is_fp_ty(ff.ty)))
-            }
-        }
-    }
-    .None
-}
-
 priv fn arm64_field_size(b: Arm64Builder, layout: str, field: str, vid: u32) -> Option<u32> {
-    if arm64_lookup_field_info(b.index, layout, field) is .Some((size, _)) && size > 0 { return .Some(size) }
-    let size = mallow.ir.ir_type_size_align(b.index, b.pr.vals[vid.to_u64()].ty).0
+    let size = b.index.access_size(layout, field, b.pr.vals[vid.to_u64()].ty)
     if size > 0 { .Some(size) } else { .None }
-}
-
-priv fn arm64_lookup_layout_arr_elem_info(
-    idx: mallow.ir.ModuleIndex,
-    layout_name: str,
-    field: str,
-    fallback_stride: u32
-) -> (u32, bool) {
-    if (try field.find(".")) is .Ok(dot) {
-        let arr_v: view str = field[0..dot]
-        let inner_v: view str = field[(dot + 1)..]
-        let arr_name = arr_v.to_owned()
-        let inner_name = inner_v.to_owned()
-        if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-            for ff in idx.layouts[li].fields {
-                if ff.name == arr_name {
-                    if ff.ty is .Array { elem_label, .. } {
-                        if arm64_lookup_field_info(idx, elem_label, inner_name) is .Some(info) {
-                            return info
-                        }
-                    }
-                }
-            }
-        }
-    } else if idx.layout_by_name.get_cloned(layout_name) is .Some(li) {
-        for ff in idx.layouts[li].fields {
-            if ff.name == field {
-                if ff.ty is .Array { elem_label, elem_size, .. } {
-                    let esz = if elem_size == 0 { fallback_stride } else { elem_size }
-                    return (esz, elem_label == "f32")
-                }
-                return (if ff.size == 0 { fallback_stride } else { ff.size }, arm64_is_fp_ty(ff.ty))
-            }
-        }
-    }
-    (fallback_stride, false)
 }
 
 priv fn arm64_emit_typed_load(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg, bytes: u32, signed: bool, vid: u32) {
@@ -1697,8 +1645,7 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
             let d = dst.idx
             let _ = b.val_const.remove(d)
             let stride = if elem_size == 0 { 1 } else { elem_size }
-            let einfo = arm64_lookup_layout_arr_elem_info(b.index, layout_name, field, stride)
-            let fsz = if einfo.0 == 0 { stride } else { einfo.0 }
+            let fsz = b.index.element_access_size(layout_name, field, stride)
             let br = arm64_home_to_reg(mut b, b.homes[base.idx.to_u64()].primary, .X9)
             let ea = arm64_compute_ea(mut b, br, .Some(index.idx), stride, base_offset)
             if arm64_is_fp_val(b.pr, d) {
@@ -1712,8 +1659,7 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
         }
         .StoreLayoutArr { base, layout_name, field, index, base_offset, elem_size, val } => {
             let stride = if elem_size == 0 { 1 } else { elem_size }
-            let einfo = arm64_lookup_layout_arr_elem_info(b.index, layout_name, field, stride)
-            let fsz = if einfo.0 == 0 { stride } else { einfo.0 }
+            let fsz = b.index.element_access_size(layout_name, field, stride)
             if arm64_is_fp_val(b.pr, val.idx) {
                 let w = arm64_fp_width(b.pr, val.idx)
                 let vs = arm64_fp_home_to_reg(mut b, w, b.homes[val.idx.to_u64()].primary, .V16)

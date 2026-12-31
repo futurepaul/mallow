@@ -20,7 +20,9 @@ private def functions := [
   ``floatCastAllowed, ``scalarMask, ``literalFits, ``signExtendWord, ``truthWord, ``canonicalWord,
   ``evalCast, ``maskShiftCount, ``needsShiftClamp, ``validWidth, ``resolveOp, ``quotientOrRem, ``shiftWord,
   ``lessWord, ``evalConstBinOp, ``promoteArith, ``promoteBitwise, ``bitwise, ``arithmetic,
-  ``promoteBinary, ``compoundUsesDest, ``comparisonNeedsCast]
+  ``promoteBinary, ``compoundUsesDest, ``comparisonNeedsCast,
+  ``primSize, ``primAlign, ``handleSize, ``handleAlign, ``alignUp, ``arraySize, ``fieldAlign,
+  ``nextFieldOffset, ``fieldEnd, ``finishLayoutAlign, ``finishLayoutSize]
 
 private def promotion (n : Name) : Bool :=
   [``promoteArith, ``promoteBitwise, ``promoteBinary].contains n
@@ -31,7 +33,7 @@ private def fnName (n : Name) : String :=
   else "lang_" ++ (snake n.getString!).replace "_allowed" ""
 
 private def enums := [``ScalarTy, ``TargetKind, ``ScalarBinOp, ``ConstBinOp, ``PromoteDecision,
-  ``ComputeWidth, ``Signedness]
+  ``ComputeWidth, ``Signedness, ``LayoutPrim, ``HandleShape]
 
 private def typeName (ty : Expr) : MetaM String := do
   if ty == mkConst ``UInt64 || ty == mkConst ``Nat then return "u64"
@@ -45,6 +47,8 @@ private def typeName (ty : Expr) : MetaM String := do
   if ty == mkConst ``PromoteDecision then return "LangPromote"
   if ty == mkConst ``ComputeWidth then return "ComputeWidth"
   if ty == mkConst ``Signedness then return "Signedness"
+  if ty == mkConst ``LayoutPrim then return "LangLayoutPrim"
+  if ty == mkConst ``HandleShape then return "LangHandleShape"
   throwError "Unsupported scalar type {ty}"
 
 private def constructors (n : Name) : MetaM (List Name) := do
@@ -135,12 +139,17 @@ private partial def render (term : Expr) (pad : String) : MetaM String := do
     let flat := (n == ``Bool.and || n == ``Bool.or) && args[last - 1]!.isAppOf n
     let lhs := if flat then ((left.drop 1).dropEnd 1).toString else left
     return "(" ++ lhs ++ " " ++ op ++ " " ++ (← arg last) ++ ")"
-  if n == ``Min.min then return "std.num.min(" ++ (← arg (last - 1)) ++ ", " ++ (← arg last) ++ ")"
+  if n == ``Min.min || n == ``Max.max then
+    return "std.num." ++ (if n == ``Min.min then "min(" else "max(") ++
+      (← arg (last - 1)) ++ ", " ++ (← arg last) ++ ")"
   if [``HAdd.hAdd, ``HSub.hSub, ``HMul.hMul].contains n then
     let x ← arg (last - 1)
     let y ← arg last
     if n == ``HSub.hSub && (← inferType e) == mkConst ``Nat then
       return "(std.num.max(" ++ x ++ ", " ++ y ++ ") - " ++ y ++ ")"
+    -- Nat has no overflow. Blood's checked operators trap instead of wrapping.
+    if (← inferType e) == mkConst ``Nat then
+      return "(" ++ x ++ (if n == ``HAdd.hAdd then " + " else " * ") ++ y ++ ")"
     unless (← inferType e) == mkConst ``UInt64 do throwError "Unsupported arithmetic {e}"
     let op := if n == ``HAdd.hAdd then "add" else if n == ``HSub.hSub then "sub" else "mul"
     return x ++ ".wrapping_" ++ op ++ "(" ++ y ++ ")"
@@ -181,7 +190,8 @@ private def generate : MetaM String := do
     ← bridge ``TargetKind "lang_target" "mallow.syntax.TargetArch" "LangTarget",
     ← bridge ``ScalarBinOp "lang_bin_op" "mallow.syntax.BinOp" "LangBinOp",
     ← bridge ``ConstBinOp "lang_const_op" "ConstBinOp" "LangConstBinOp",
-    ← bridge ``ConstBinOp "lang_ir_op" "LangConstBinOp" "ConstBinOp"]
+    ← bridge ``ConstBinOp "lang_ir_op" "LangConstBinOp" "ConstBinOp",
+    ← bridge ``LayoutPrim "lang_layout_prim" "mallow.syntax.PrimType" "LangLayoutPrim"]
   return String.intercalate "\n\n" (sections ++ (← functions.mapM functionDecl)) ++ "\n"
 
 elab "langBlood%" : term => return mkStrLit (← generate)

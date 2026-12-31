@@ -1,7 +1,9 @@
 import Std.Tactic.BVDecide
 
-/-! Scalar language semantics. ExportLangBlood lowers these definitions directly.
-    A word carries the raw two's-complement bits, including on signed operations. -/
+/-! Scalar language semantics and data layout. ExportLangBlood lowers these
+    definitions directly. A word carries the raw two's-complement bits, including
+    on signed operations. Sizes and offsets are natural numbers here and checked
+    u64 arithmetic in Blood, so a layout that does not fit traps. -/
 namespace MallowCert.Lang
 
 inductive ScalarTy where
@@ -232,6 +234,66 @@ def comparisonNeedsCast (lt rt : ScalarTy) : Bool :=
   isInt lt && isInt rt && (storageBits lt < 64 || storageBits rt < 64) &&
     isSignedInt lt != isSignedInt rt
 
+/-- Every primitive which can be stored, including the SIMD vectors. -/
+inductive LayoutPrim where
+  | u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 | f16 | f32 | f64
+  | f32x4 | u32x4 | v128 | v256 | v512 | bool | void
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A thin pointer, or the two words (base, length) of a slice, pool or buffer. -/
+inductive HandleShape where
+  | pointer | descriptor
+  deriving DecidableEq, Repr
+
+def primSize (ty : LayoutPrim) : Nat :=
+  match ty with
+  | .void => 0
+  | .u8 | .i8 | .bool => 1
+  | .u16 | .i16 | .f16 => 2
+  | .u32 | .i32 | .f32 => 4
+  | .u64 | .i64 | .f64 => 8
+  | .f32x4 | .u32x4 | .v128 => 16
+  | .v256 => 32
+  | .v512 => 64
+
+/-- Primitives are naturally aligned. A void occupies nothing, at any address. -/
+def primAlign (ty : LayoutPrim) : Nat := if primSize ty == 0 then 1 else primSize ty
+
+def handleSize (shape : HandleShape) : Nat :=
+  match shape with
+  | .pointer => 8
+  | .descriptor => 16
+
+def handleAlign (shape : HandleShape) : Nat := min (handleSize shape) 8
+
+/-- The least multiple of align at or above offset. An alignment of zero is
+    treated like one. -/
+def alignUp (offset align : Nat) : Nat :=
+  if align <= 1 then offset else
+    let rem := offset % align
+    if rem == 0 then offset else offset + (align - rem)
+
+/-- No object may exceed 2 GiB. Freezing reports a larger array separately. -/
+def arraySize (elemSize count : Nat) : Nat := min (elemSize * count) 2147483647
+
+/-- A packed layout ignores the alignment of its fields. -/
+def fieldAlign (align : Nat) (isPacked : Bool) : Nat :=
+  if isPacked || align == 0 then 1 else align
+
+def nextFieldOffset (offset align : Nat) (isPacked : Bool) : Nat :=
+  alignUp offset (fieldAlign align isPacked)
+
+def fieldEnd (offset size : Nat) : Nat := offset + size
+
+/-- Folded over the fields, starting from the explicit align(N) or one. This
+    is also the final alignment. Packing does not remove an explicit align(N). -/
+def finishLayoutAlign (layoutAlign align : Nat) (isPacked : Bool) : Nat :=
+  max (max layoutAlign 1) (fieldAlign align isPacked)
+
+/-- Only a layout that is not packed gets tail padding. -/
+def finishLayoutSize (offset layoutAlign : Nat) (isPacked : Bool) : Nat :=
+  if isPacked then offset else alignUp offset layoutAlign
+
 /-- FNV-1a over the executable schema above, independent of proofs and paths. -/
 def langSchemaFingerprint : UInt64 :=
   let source := include_str "Lang.lean"
@@ -423,5 +485,368 @@ private theorem extrema_comm (a b : UInt64) (w : Nat) (s : Signedness) (p : Bool
 
 theorem min_comm : CommutativeOp .min := fun a b w s p => (extrema_comm a b w s p).1
 theorem max_comm : CommutativeOp .max := fun a b w s p => (extrema_comm a b w s p).2
+
+/-! ## Data layout -/
+
+/-- The scalar table and the storage table agree wherever both are defined. -/
+def LayoutPrim.ofScalar : ScalarTy → LayoutPrim
+  | .u8 => .u8 | .i8 => .i8 | .u16 => .u16 | .i16 => .i16 | .u32 => .u32 | .i32 => .i32
+  | .u64 => .u64 | .i64 => .i64 | .bool => .bool | .f16 => .f16 | .f32 => .f32 | .f64 => .f64
+
+theorem primSize_ofScalar (ty : ScalarTy) : primSize (.ofScalar ty) * 8 = storageBits ty := by
+  cases ty <;> rfl
+
+theorem primSize_pos (ty : LayoutPrim) (h : ty ≠ .void) : 0 < primSize ty := by
+  cases ty <;> first | contradiction | decide
+
+theorem primAlign_pow2 (ty : LayoutPrim) : ∃ k, primAlign ty = 2 ^ k := by
+  cases ty <;> first
+    | exact ⟨0, rfl⟩ | exact ⟨1, rfl⟩ | exact ⟨2, rfl⟩ | exact ⟨3, rfl⟩
+    | exact ⟨4, rfl⟩ | exact ⟨5, rfl⟩ | exact ⟨6, rfl⟩
+
+theorem primAlign_dvd_size (ty : LayoutPrim) : primAlign ty ∣ primSize ty := by
+  cases ty <;> decide
+
+theorem handleAlign_pow2 (shape : HandleShape) : ∃ k, handleAlign shape = 2 ^ k := by
+  cases shape <;> exact ⟨3, rfl⟩
+
+theorem handleAlign_dvd_size (shape : HandleShape) : handleAlign shape ∣ handleSize shape := by
+  cases shape <;> decide
+
+theorem alignUp_ge (offset align : Nat) : offset ≤ alignUp offset align := by
+  unfold alignUp
+  split
+  · exact Nat.le_refl _
+  · dsimp only
+    split
+    · exact Nat.le_refl _
+    · exact Nat.le_add_right _ _
+
+theorem alignUp_dvd (offset align : Nat) (h : align ≠ 0) : align ∣ alignUp offset align := by
+  unfold alignUp
+  split
+  · have : align = 1 := by omega
+    exact this ▸ Nat.one_dvd _
+  · dsimp only
+    split
+    · next hr => exact Nat.dvd_of_mod_eq_zero (by simpa using hr)
+    · refine ⟨offset / align + 1, ?_⟩
+      have hd := Nat.div_add_mod offset align
+      have hl := Nat.mod_lt offset (Nat.pos_of_ne_zero h)
+      rw [Nat.mul_add, Nat.mul_one]
+      omega
+
+/-- Padding is always shorter than the alignment. -/
+theorem alignUp_lt (offset align : Nat) (h : align ≠ 0) : alignUp offset align < offset + align := by
+  unfold alignUp
+  split
+  · omega
+  · dsimp only
+    split
+    · omega
+    · next hr =>
+      have : offset % align ≠ 0 := by simpa using hr
+      omega
+
+/-- An aligned bound above offset is also above the result, so no smaller
+    placement exists. -/
+theorem alignUp_least (offset align bound : Nat) (hb : offset ≤ bound) (hd : align ∣ bound) :
+    alignUp offset align ≤ bound := by
+  by_cases h : align = 0
+  · subst h
+    simpa [alignUp] using hb
+  · obtain ⟨a, ha⟩ := alignUp_dvd offset align h
+    obtain ⟨b, hb'⟩ := hd
+    have hlt := alignUp_lt offset align h
+    rw [ha] at hlt ⊢
+    rw [hb'] at hb ⊢
+    apply Nat.mul_le_mul_left
+    have : align * a < align * (b + 1) := by rw [Nat.mul_add, Nat.mul_one]; omega
+    have := Nat.lt_of_mul_lt_mul_left this
+    omega
+
+theorem alignUp_packed (offset : Nat) : alignUp offset 1 = offset := by
+  simp [alignUp]
+
+theorem alignUp_of_dvd (offset align : Nat) (h : align ∣ offset) : alignUp offset align = offset :=
+  Nat.le_antisymm (alignUp_least _ _ _ (Nat.le_refl _) h) (alignUp_ge _ _)
+
+theorem alignUp_idempotent (offset align : Nat) :
+    alignUp (alignUp offset align) align = alignUp offset align := by
+  by_cases h : align = 0
+  · simp [h, alignUp]
+  · exact alignUp_of_dvd _ _ (alignUp_dvd _ _ h)
+
+theorem alignUp_mono (a b align : Nat) (h : a ≤ b) : alignUp a align ≤ alignUp b align := by
+  by_cases hz : align = 0
+  · simpa [hz, alignUp] using h
+  · exact alignUp_least _ _ _ (Nat.le_trans h (alignUp_ge _ _)) (alignUp_dvd _ _ hz)
+
+/-- The usual closed form, for any positive alignment and so for each 2^k. -/
+theorem alignUp_eq_div (offset align : Nat) (h : align ≠ 0) :
+    alignUp offset align = align * ((offset + align - 1) / align) := by
+  apply Nat.le_antisymm
+  · apply alignUp_least _ _ _ _ (Nat.dvd_mul_right _ _)
+    have hd := Nat.div_add_mod (offset + align - 1) align
+    have hl := Nat.mod_lt (offset + align - 1) (Nat.pos_of_ne_zero h)
+    omega
+  · obtain ⟨a, ha⟩ := alignUp_dvd offset align h
+    have hg := alignUp_ge offset align
+    rw [ha] at hg ⊢
+    apply Nat.mul_le_mul_left
+    have : (offset + align - 1) / align < a + 1 := by
+      rw [Nat.div_lt_iff_lt_mul (Nat.pos_of_ne_zero h), Nat.add_mul, Nat.one_mul, Nat.mul_comm a]
+      omega
+    omega
+
+theorem alignUp_pow2 (offset k : Nat) :
+    alignUp offset (2 ^ k) = (offset + 2 ^ k - 1) / 2 ^ k * 2 ^ k := by
+  rw [alignUp_eq_div _ _ (Nat.ne_of_gt (Nat.two_pow_pos k)), Nat.mul_comm]
+
+/-- Blood stores sizes as u32 and computes them as u64. Neither the sum nor
+    the product can wrap on any such inputs. -/
+theorem alignUp_fits (offset align : Nat) (ho : offset < 2 ^ 32) (ha : align < 2 ^ 32) :
+    alignUp offset align < 2 ^ 64 := by
+  by_cases h : align = 0
+  · rw [h]; simp [alignUp]; omega
+  · have := alignUp_lt offset align h
+    omega
+
+theorem arraySize_fits (elemSize count : Nat) (he : elemSize < 2 ^ 32) (hc : count < 2 ^ 32) :
+    elemSize * count < 2 ^ 64 ∧ arraySize elemSize count < 2 ^ 31 := by
+  have := Nat.mul_lt_mul'' he hc
+  unfold arraySize
+  omega
+
+theorem arraySize_exact (elemSize count : Nat) (h : elemSize * count < 2 ^ 31) :
+    arraySize elemSize count = elemSize * count := by
+  unfold arraySize; omega
+
+theorem fieldAlign_ne_zero (align : Nat) (p : Bool) : fieldAlign align p ≠ 0 := by
+  unfold fieldAlign
+  split <;> simp_all
+
+theorem fieldAlign_unpacked (align : Nat) (h : align ≠ 0) : fieldAlign align false = align := by
+  simp [fieldAlign, h]
+
+theorem nextFieldOffset_ge (offset align : Nat) (p : Bool) :
+    offset ≤ nextFieldOffset offset align p := alignUp_ge _ _
+
+theorem nextFieldOffset_dvd (offset align : Nat) (p : Bool) :
+    fieldAlign align p ∣ nextFieldOffset offset align p :=
+  alignUp_dvd _ _ (fieldAlign_ne_zero _ _)
+
+theorem nextFieldOffset_packed (offset align : Nat) :
+    nextFieldOffset offset align true = offset := by
+  simp [nextFieldOffset, fieldAlign, alignUp]
+
+theorem finishLayoutSize_ge (offset layoutAlign : Nat) (p : Bool) :
+    offset ≤ finishLayoutSize offset layoutAlign p := by
+  unfold finishLayoutSize
+  split
+  · exact Nat.le_refl _
+  · exact alignUp_ge _ _
+
+theorem finishLayoutSize_dvd (offset layoutAlign : Nat) (h : layoutAlign ≠ 0) :
+    layoutAlign ∣ finishLayoutSize offset layoutAlign false := by
+  simpa [finishLayoutSize] using alignUp_dvd offset layoutAlign h
+
+theorem finishLayoutSize_packed (offset layoutAlign : Nat) :
+    finishLayoutSize offset layoutAlign true = offset := rfl
+
+/-- A whole layout, by folding exactly the functions that Blood calls. -/
+structure LayoutField where
+  size : Nat
+  align : Nat
+
+structure PlacedField where
+  offset : Nat
+  size : Nat
+  align : Nat
+
+def placeFields (p : Bool) : Nat → List LayoutField → List PlacedField
+  | _, [] => []
+  | offset, f :: fs =>
+    let start := nextFieldOffset offset f.align p
+    ⟨start, f.size, fieldAlign f.align p⟩ :: placeFields p (fieldEnd start f.size) fs
+
+def fieldsEnd (p : Bool) : Nat → List LayoutField → Nat
+  | offset, [] => offset
+  | offset, f :: fs => fieldsEnd p (fieldEnd (nextFieldOffset offset f.align p) f.size) fs
+
+def layoutAlign (p : Bool) (explicit : Nat) (fs : List LayoutField) : Nat :=
+  fs.foldl (fun a f => finishLayoutAlign a f.align p) (max explicit 1)
+
+def layoutSize (p : Bool) (explicit : Nat) (fs : List LayoutField) : Nat :=
+  finishLayoutSize (fieldsEnd p 0 fs) (layoutAlign p explicit fs) p
+
+theorem placeFields_length (p : Bool) (offset : Nat) (fs : List LayoutField) :
+    (placeFields p offset fs).length = fs.length := by
+  induction fs generalizing offset with
+  | nil => rfl
+  | cons f fs ih => simp [placeFields, ih]
+
+theorem fieldsEnd_ge (p : Bool) (offset : Nat) (fs : List LayoutField) :
+    offset ≤ fieldsEnd p offset fs := by
+  induction fs generalizing offset with
+  | nil => exact Nat.le_refl _
+  | cons f fs ih =>
+    exact Nat.le_trans (Nat.le_trans (nextFieldOffset_ge _ _ _) (Nat.le_add_right _ _)) (ih _)
+
+theorem placeFields_ge (p : Bool) (offset : Nat) (fs : List LayoutField) :
+    ∀ q ∈ placeFields p offset fs, offset ≤ q.offset := by
+  induction fs generalizing offset with
+  | nil => simp [placeFields]
+  | cons f fs ih =>
+    intro q hq
+    have hge := nextFieldOffset_ge offset f.align p
+    simp only [placeFields, List.mem_cons] at hq
+    rcases hq with rfl | hq
+    · exact hge
+    · exact Nat.le_trans (Nat.le_trans hge (Nat.le_add_right _ _)) (ih _ q hq)
+
+/-- Every offset is aligned. A packed field has alignment one. -/
+theorem placeFields_aligned (p : Bool) (offset : Nat) (fs : List LayoutField) :
+    ∀ q ∈ placeFields p offset fs, q.align ∣ q.offset := by
+  induction fs generalizing offset with
+  | nil => simp [placeFields]
+  | cons f fs ih =>
+    intro q hq
+    simp only [placeFields, List.mem_cons] at hq
+    rcases hq with rfl | hq
+    · exact nextFieldOffset_dvd _ _ _
+    · exact ih _ q hq
+
+/-- Without packing the placed alignment is the declared one. -/
+theorem placeFields_unpacked_align (offset : Nat) (fs : List LayoutField)
+    (h : ∀ f ∈ fs, f.align ≠ 0) :
+    (placeFields false offset fs).map (·.align) = fs.map (·.align) := by
+  induction fs generalizing offset with
+  | nil => rfl
+  | cons f fs ih =>
+    simp only [placeFields, List.map_cons, fieldAlign_unpacked _ (h f List.mem_cons_self)]
+    rw [ih _ fun g hg => h g (List.mem_cons_of_mem _ hg)]
+
+/-- Each field ends at or before every later one, so none overlap. -/
+theorem placeFields_disjoint (p : Bool) (offset : Nat) (fs : List LayoutField) :
+    (placeFields p offset fs).Pairwise (fun a b => a.offset + a.size ≤ b.offset) := by
+  induction fs generalizing offset with
+  | nil => exact .nil
+  | cons f fs ih => exact .cons (placeFields_ge p _ fs) (ih _)
+
+theorem placeFields_end (p : Bool) (offset : Nat) (fs : List LayoutField) :
+    ∀ q ∈ placeFields p offset fs, q.offset + q.size ≤ fieldsEnd p offset fs := by
+  induction fs generalizing offset with
+  | nil => simp [placeFields]
+  | cons f fs ih =>
+    intro q hq
+    simp only [placeFields, List.mem_cons] at hq
+    rcases hq with rfl | hq
+    · exact fieldsEnd_ge p _ fs
+    · exact ih _ q hq
+
+/-- The final size covers every field, packed or not. -/
+theorem layoutSize_covers (p : Bool) (explicit : Nat) (fs : List LayoutField) :
+    ∀ q ∈ placeFields p 0 fs, q.offset + q.size ≤ layoutSize p explicit fs :=
+  fun q hq => Nat.le_trans (placeFields_end p 0 fs q hq) (finishLayoutSize_ge _ _ _)
+
+private theorem foldAlign_ge (p : Bool) (fs : List LayoutField) (a : Nat) :
+    a ≤ fs.foldl (fun a f => finishLayoutAlign a f.align p) a ∧
+    ∀ f ∈ fs, fieldAlign f.align p ≤ fs.foldl (fun a f => finishLayoutAlign a f.align p) a := by
+  induction fs generalizing a with
+  | nil => simp
+  | cons f fs ih =>
+    have h := ih (finishLayoutAlign a f.align p)
+    have hs : a ≤ finishLayoutAlign a f.align p ∧ fieldAlign f.align p ≤ finishLayoutAlign a f.align p := by
+      unfold finishLayoutAlign; omega
+    refine ⟨Nat.le_trans hs.1 h.1, fun g hg => ?_⟩
+    rcases List.mem_cons.mp hg with rfl | hg
+    · exact Nat.le_trans hs.2 h.1
+    · exact h.2 g hg
+
+theorem layoutAlign_ge_explicit (p : Bool) (explicit : Nat) (fs : List LayoutField) :
+    explicit ≤ layoutAlign p explicit fs :=
+  Nat.le_trans (Nat.le_max_left _ _) (foldAlign_ge p fs _).1
+
+theorem layoutAlign_ne_zero (p : Bool) (explicit : Nat) (fs : List LayoutField) :
+    layoutAlign p explicit fs ≠ 0 := by
+  have : max explicit 1 ≤ layoutAlign p explicit fs := (foldAlign_ge p fs _).1
+  omega
+
+theorem layoutAlign_ge_field (p : Bool) (explicit : Nat) (fs : List LayoutField) :
+    ∀ f ∈ fs, fieldAlign f.align p ≤ layoutAlign p explicit fs := (foldAlign_ge p fs _).2
+
+/-- Array elements of an unpacked layout therefore all start aligned. -/
+theorem layoutSize_dvd (explicit : Nat) (fs : List LayoutField) :
+    layoutAlign false explicit fs ∣ layoutSize false explicit fs :=
+  finishLayoutSize_dvd _ _ (layoutAlign_ne_zero _ _ _)
+
+private theorem pow2_max (a b : Nat) (ha : ∃ k, a = 2 ^ k) (hb : ∃ k, b = 2 ^ k) :
+    ∃ k, max a b = 2 ^ k := by
+  rcases Nat.le_total a b with h | h
+  · rwa [Nat.max_eq_right h]
+  · rwa [Nat.max_eq_left h]
+
+private theorem pow2_dvd (a b : Nat) (ha : ∃ k, a = 2 ^ k) (hb : ∃ k, b = 2 ^ k) (h : a ≤ b) :
+    a ∣ b := by
+  obtain ⟨i, rfl⟩ := ha
+  obtain ⟨j, rfl⟩ := hb
+  exact Nat.pow_dvd_pow 2 ((Nat.pow_le_pow_iff_right (by decide)).mp h)
+
+private theorem fieldAlign_pow2 (align : Nat) (p : Bool) (h : ∃ k, align = 2 ^ k) :
+    ∃ k, fieldAlign align p = 2 ^ k := by
+  unfold fieldAlign
+  split
+  · exact ⟨0, rfl⟩
+  · exact h
+
+theorem layoutAlign_pow2 (p : Bool) (explicit : Nat) (fs : List LayoutField)
+    (he : ∃ k, explicit = 2 ^ k) (hf : ∀ f ∈ fs, ∃ k, f.align = 2 ^ k) :
+    ∃ k, layoutAlign p explicit fs = 2 ^ k := by
+  unfold layoutAlign
+  have h0 := pow2_max explicit 1 he ⟨0, rfl⟩
+  revert h0
+  generalize max explicit 1 = a
+  intro h0
+  induction fs generalizing a with
+  | nil => exact h0
+  | cons f fs ih =>
+    exact ih (fun g hg => hf g (List.mem_cons_of_mem _ hg)) _
+      (pow2_max _ _ (pow2_max _ _ h0 ⟨0, rfl⟩) (fieldAlign_pow2 _ _ (hf f List.mem_cons_self)))
+
+/-- With power-of-two alignments, a base aligned for the layout aligns every
+    field, so all field addresses are aligned and not only their offsets. -/
+theorem layout_field_address_aligned (p : Bool) (explicit base : Nat) (fs : List LayoutField)
+    (he : ∃ k, explicit = 2 ^ k) (hf : ∀ f ∈ fs, ∃ k, f.align = 2 ^ k)
+    (hb : layoutAlign p explicit fs ∣ base) :
+    ∀ q ∈ placeFields p 0 fs, q.align ∣ base + q.offset := by
+  intro q hq
+  refine Nat.dvd_add (Nat.dvd_trans ?_ hb) (placeFields_aligned p 0 fs q hq)
+  have hmem : ∀ (o : Nat) (gs : List LayoutField), q ∈ placeFields p o gs →
+      ∃ f ∈ gs, q.align = fieldAlign f.align p := by
+    intro o gs
+    induction gs generalizing o with
+    | nil => simp [placeFields]
+    | cons g gs ih =>
+      intro h
+      simp only [placeFields, List.mem_cons] at h
+      rcases h with rfl | h
+      · exact ⟨g, List.mem_cons_self, rfl⟩
+      · obtain ⟨f, hm, ha⟩ := ih _ h
+        exact ⟨f, List.mem_cons_of_mem _ hm, ha⟩
+  obtain ⟨f, hm, ha⟩ := hmem _ _ hq
+  rw [ha]
+  exact pow2_dvd _ _ (fieldAlign_pow2 _ _ (hf f hm)) (layoutAlign_pow2 p explicit fs he hf)
+    (layoutAlign_ge_field p explicit fs f hm)
+
+/-- A packed layout is exactly the sum of its fields, even with align(N). -/
+theorem layoutSize_packed (explicit : Nat) (fs : List LayoutField) :
+    layoutSize true explicit fs = (fs.map (·.size)).sum := by
+  have h : ∀ (o : Nat) (gs : List LayoutField), fieldsEnd true o gs = o + (gs.map (·.size)).sum := by
+    intro o gs
+    induction gs generalizing o with
+    | nil => simp [fieldsEnd]
+    | cons g gs ih => simp [fieldsEnd, fieldEnd, nextFieldOffset_packed, ih, Nat.add_assoc]
+  simp [layoutSize, finishLayoutSize_packed, h]
 
 end MallowCert.Lang

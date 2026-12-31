@@ -137,6 +137,43 @@ test "TV rejects memory-safe wrong arithmetic and authenticates ELF bytes" {
     }
 }
 
+test "TV models the export requires guard that returns zero" {
+    provide { std.sys.Host, MwCert } {
+        tv_positive("target x86_64; export proc nz(x: u64) -> u64 requires x >= 1 ensures ret >= 1 { return x; }", 1)?
+        tv_positive("""
+            target x86_64;
+            export proc two(x:u64,y:u64)->u64 requires x >= 1 requires y < x { return x - y; }
+            export proc both(x:u64,y:u64)->u64 requires x != 0 && y <= x { return x - y; }
+            export proc flipped(x:u64)->u64 requires 1 <= x requires 9 > x { return x; }
+            export proc signed(x:i64,y:i64)->i64 requires x >= -5 requires x < y { return x; }
+            export proc narrow(x:u32,y:u8)->u32 requires x < 5000000000 requires y == 7 { return x; }
+            export proc narrow_signed(x:i32,y:i16)->i32 requires x > -9 requires y <= x { return x; }
+            export proc wide(x:u64)->u64 requires x <= 5000000000 { return x; }
+            export proc constant(x:u64)->u64 requires 4 >= 1 { return x; }
+            export proc stacked(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,x:u64,y:i32)->u64
+                requires x >= 1 requires y >= -1 { return a + x; }
+            export proc branches(x:u64,y:u64)->u64 requires y >= 1 {
+                if x > y { return x / y; }
+                return y;
+            }
+            proc internal(x:u64)->u64 requires x >= 1 { return x; }
+            """, 11)?
+    }
+}
+
+test "TV rejects a missing or wrong export requires guard" {
+    provide { std.sys.Host, MwCert } {
+        let mov: mallow.isa.MachInsn = .MovReg { w: .W64, dst: .Rax, src: .Rdi }
+        let fail_zero: mallow.isa.MachInsn = .MovImm { w: .W32, dst: .Rax, imm: 0 }
+        let src = "(x:u64)->u64 requires x >= 2 { return x; }"
+        tv_reject(src, "f_noguard", [mov.clone(), .Ret])?
+        tv_reject(src, "f_bound", [.CmpImm { w: .W64, lhs: .Rdi, imm: 1 },
+            .Jcc { cond: .LtU, target_pc: 4 }, mov.clone(), .Ret, fail_zero, .Ret])?
+        tv_reject(src, "f_result", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
+            .Jcc { cond: .LtU, target_pc: 4 }, mov, .Ret, .MovImm { w: .W32, dst: .Rax, imm: 1 }, .Ret])?
+    }
+}
+
 test "TV covers every eligible procedure in the top-level x86 corpus" {
     provide { std.sys.Host, MwCert } {
         let count: u32 = 0

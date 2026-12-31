@@ -123,7 +123,7 @@ The compiler lists vector-accessed buffers as `requires_align16` in the PTX head
 
 A violated `requires` on an export does not mean the same thing on every target.
 
-- **x86-64** returns 0 without running the body, even if 0 breaks the procedure's own `ensures`. For procedures eligible for return-value validation, `--emit elf` rejects the build instead, because that 0 does not match the source.
+- **x86-64** returns 0 without running the body, even if 0 breaks the procedure's own `ensures`. For procedures eligible for return-value validation, the value graph includes this check, so `--emit elf` proves both the 0 and the normal result.
 - **ARM64** emits `brk`, which Lean does not accept yet. These exports build only with `--emit gas`.
 - **Wasm32** traps.
 - **PTX** has no runtime check. Buffer-length clauses become part of the launch contract, and scalar clauses are not checked.

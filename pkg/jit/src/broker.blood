@@ -58,11 +58,19 @@ pub fn verify_elf_bytes(elf: [u8], cert: [u8], shape: CallShape, symbol: str) ->
 }
 
 priv fn check_elf(elf: [u8], cert: [u8], shape: CallShape, symbol: str) -> VerifiedText needs { LeanCert } fails { JitError } {
+    let object = elf.to_vec()
+    let code = check_object(object, cert, shape, symbol)?
+    VerifiedText { text: object.slice(code.start, code.start + code.size), entry_offset: code.entry_offset, shape }
+}
+
+// Ask Lean, under the policy that `shape` and `symbol` alone decide, then find
+// the code. The range is only good for the bytes in `object`, so the caller
+// must own them: whoever could still change them could swap the code.
+priv fn check_object(object: Vec<u8>, cert: [u8], shape: CallShape, symbol: str) -> CodeRange needs { LeanCert } fails { JitError } {
     if LeanCert.abi_version() != 1 { fail .Rejected { reason: "unknown Lean bridge version" } }
-    let status = LeanCert.check_object(contract_policy(symbol, shape, cert), cert, elf)
+    let status = LeanCert.check_object(contract_policy(symbol, shape, cert), cert, object)
     if status != 0 { fail .Rejected { reason: lean_error(status) } }
-    let code = find_code(elf, symbol)?
-    VerifiedText { text: elf[code.start..code.start + code.size].to_vec(), entry_offset: code.entry_offset, shape }
+    find_code(object, symbol)?
 }
 
 /// `verify_elf_bytes` for a guest, whose own policy must be the same contract.
@@ -80,15 +88,20 @@ priv fn lean_error(status: u32) -> str needs { LeanCert } {
     std.text.from_utf8_lossy(text.view_of()[0..size])
 }
 
-// Fill a memfd from its start, then lock it. From then on no process can change
-// the bytes, including this one.
-priv fn write_and_seal(fd: i64, bytes: [u8]) needs { Linux } fails { JitError } {
+// Fill a memfd from its start.
+priv fn write_all(fd: i64, bytes: [u8]) needs { Linux } fails { JitError } {
     let done: u64 = 0
     while done < bytes.len() {
         let wrote = check_sys("pwrite64", Linux.pwrite(fd, bytes[done..bytes.len()], done))?
         if wrote == 0 { fail .Syscall { call: "pwrite64", errno: 0 } }
         done += wrote
     }
+}
+
+// Fill a memfd, then lock it. From then on no process can change the bytes,
+// including this one.
+priv fn write_and_seal(fd: i64, bytes: [u8]) needs { Linux } fails { JitError } {
+    write_all(fd, bytes)?
     let _ = check_sys("fcntl(F_ADD_SEALS)", Linux.fcntl(fd, F_ADD_SEALS, ALL_SEALS))?
 }
 

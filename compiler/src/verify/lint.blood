@@ -77,6 +77,9 @@ priv fn lint_errors(diags: Vec<mallow.diag.Diag>) -> LintReport {
 /// compile-time laws too, since only behavioral laws survive lowering.
 pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintReport {
     let target = if m.targets.is_empty() { mallow.syntax.TargetArch.X86_64 } else { m.targets[0].arch }
+    // Expansion renames the locals of inline procedures, so look at them first.
+    let shadows = LintReport {}
+    for proc in m.procs { lint_shadowing(m, proc, proc.body, mut shadows) }
     let ex = mallow.syntax.expand_module(move m, target)
     if !ex.diags.is_empty() { return lint_errors(ex.diags) }
     let lowered = mallow.ir.lower_module(ex.module, ex.env, target)
@@ -85,6 +88,7 @@ pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintRe
     if strict && !lowered.diags.is_empty() { return lint_errors(lowered.diags) }
     let ir = lowered.ir
     let r = lint_ir(ir)
+    for f in shadows.findings { r.add(f.code, f.proc_name, f.span_line, f.message, f.suggestion) }
     let pi: u64 = 0
     for proc in ex.module.procs {
         if proc.kind is .Inline { continue }
@@ -101,6 +105,27 @@ pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintRe
         }
     }
     r
+}
+
+// W0609. After `lease nb: u32 = ...`, later uses of parameter `nb` read the
+// lease, also in a bound that was meant for the parameter.
+priv fn lint_shadowing(m: mallow.syntax.Module, proc: mallow.syntax.ProcDecl, stmts: Vec<mallow.syntax.StmtId>, mut r: LintReport) {
+    for sid in stmts {
+        let st = m.stmts[sid.idx.to_u64()]
+        // An imported inline procedure is linted in its own file.
+        if st.span.source_id != 0 { continue }
+        let names: Vec<str> = match st.kind {
+            .Lease { name, .. } | .Slot { name, .. } | .Shared { name, .. } | .For { var: name, .. } => [name.clone()]
+            .BlockCall { params, .. } => params.clone()
+            _ => []
+        }
+        for name in names {
+            if !proc.params.any({ p => p.name == name }) { continue }
+            r.add("W0609", proc.name, st.span.line, "local '$name' shadows a parameter of '${proc.name}'",
+                "Rename the local, so that every use of '$name' means the parameter.")
+        }
+        for body in mallow.syntax.stmt_parts(st.kind).1 { lint_shadowing(m, proc, body, mut r) }
+    }
 }
 
 priv fn lint_imported_globals(ir: mallow.ir.IrModule, mut r: LintReport) {

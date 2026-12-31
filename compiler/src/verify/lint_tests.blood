@@ -359,3 +359,28 @@ test "lint W0608 reports actual imported global copies and resolves imported lay
         assert ws.diags.is_empty() && ws.cert_messages.any { m => m.contains("warning[W0608] state") }
     }
 }
+
+test "lint W0609 reports a local that takes the name of a parameter" {
+    let r = lint_source("""
+        target ptx;
+        inline proc twice(x: u32) -> u32 { lease x: u32 = 2; return x; }
+        gpu proc k(out: mut buffer<f32>, nb: u32) workgroup(256) {
+            lease i: u32 = global_id.x;
+            if nb > 4 {
+                lease nb: u32 = 7;
+                if u64(i) < out.len { out[i] = f32(nb); }
+            }
+        }
+        """)
+    assert r.errors == 0 && r.warnings == 2 && r.failed(true)
+    assert has_lint(r, "W0609", "k", "local 'nb' shadows a parameter of 'k'", "Rename the local")
+    assert has_lint(r, "W0609", "twice", "local 'x'", "Rename the local")
+    // Inlining renames the locals of the callee, and a second name is fine.
+    let clean = lint_source("""
+        target x86_64;
+        inline proc add(n: u32) -> u32 { lease m: u32 = n + 1; return m; }
+        proc f(m: u32) -> u32 { lease n: u32 = add(m); for i in 0..4 { n += i; } return n; }
+        proc g(n: u32) -> u32 { return add(n); }
+        """)
+    assert !clean.findings.any({ f => f.code == "W0609" })
+}

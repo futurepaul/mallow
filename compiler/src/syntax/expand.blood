@@ -30,6 +30,8 @@ pub struct ExpandResult {
 }
 
 priv const MAX_EXPANDED_STMTS: u32 = 100000
+// Blocks, `comptime` iterations and inline calls inside one another.
+priv const MAX_NESTING: u32 = 128
 priv const MAX_COMPTIME_ITERS: u32 = 65536
 
 // A block that a call passed to its callee. The names in `body` belong to the
@@ -198,7 +200,7 @@ priv fn takes_block(m: Module, pr: ProcDecl) -> Option<Vec<BlockParam>> {
 }
 
 priv fn shadow_const(mut ex: Expander, name: str) {
-    if ex.env.consts.contains(name) { let _ = ex.shadowed.insert(name.clone()) }
+    if ex.env.consts.contains(name) || ex.env.float_consts.contains(name) { let _ = ex.shadowed.insert(name.clone()) }
 }
 
 priv fn shadow_consts(mut ex: Expander, stmts: Vec<StmtId>) {
@@ -212,8 +214,8 @@ priv fn shadow_consts(mut ex: Expander, stmts: Vec<StmtId>) {
     }
 }
 
-// The expressions a statement reads or assigns, and the blocks it contains.
-priv fn stmt_parts(kind: StmtKind) -> (Vec<ExprId>, Vec<Vec<StmtId>>) {
+/// The expressions a statement reads or assigns, and the blocks it contains.
+pub fn stmt_parts(kind: StmtKind) -> (Vec<ExprId>, Vec<Vec<StmtId>>) {
     let exprs: Vec<ExprId> = []
     let bodies: Vec<Vec<StmtId>> = []
     match kind {
@@ -978,10 +980,11 @@ priv fn find_inline_proc(m: Module, name: str) -> Option<u64> {
 
 priv fn expand_stmts(mut ex: Expander, stmts: Vec<StmtId>, depth: u32) -> Vec<StmtId> {
     let out: Vec<StmtId> = []
-    if depth > 32 || ex.expanded_stmts >= MAX_EXPANDED_STMTS {
+    if depth > MAX_NESTING || ex.expanded_stmts >= MAX_EXPANDED_STMTS {
         if !stmts.is_empty() && ex.diags.len() < 64 {
             let sp = ex.module.stmts[stmts[0].idx.to_u64()].span
-            ex.diags.push(mallow.diag.Diag.at("E0204", sp, "expansion depth/size limit exceeded"))
+            let what = if depth > MAX_NESTING { "blocks and inline calls nest more than $MAX_NESTING deep" } else { "expansion size limit exceeded" }
+            ex.diags.push(mallow.diag.Diag.at("E0204", sp, what))
         }
         return out
     }
@@ -1632,6 +1635,8 @@ priv fn inline_body(
     ex.next_hygiene += 1
     let prefix = "__inl_${hid}_"
     let rename: Map<str, str> = Map.new()
+    // The body means the module constants, whatever the caller calls its locals.
+    for name in ex.shadowed.clone().items_view() { rename.insert(name.clone(), unshadowed_const(mut ex, name)) }
     let empty_subst: Map<str, ExprId> = Map.new()
     let modes = ex.modes[proc_idx].clone()
 
@@ -1747,6 +1752,91 @@ priv fn expand_block(
 /// Starts the name of each folded `const` argument. The rest encodes its type
 /// and value, so equal arguments share one constant.
 pub const FOLDED_CONST: str = "__const_"
+
+/// Starts the name of a declaration that the rest of the module must not see
+/// under its own name. The rest is the source file and the declared name.
+pub const PRIVATE_NAME: str = "__private_"
+
+// Another name for a module constant that a local of the caller shadows.
+priv fn unshadowed_const(mut ex: Expander, name: str) -> str {
+    let alias = "${PRIVATE_NAME}0_$name"
+    if ex.env.consts.contains(alias) || ex.env.float_consts.contains(alias) { return alias }
+    for c in ex.module.consts {
+        if c.name != name { continue }
+        ex.module.consts.push(ConstDecl { name: alias.clone(), ty: c.ty, value: c.value, span: c.span })
+        break
+    }
+    if ex.env.consts.get_cloned(name) is .Some(v) { ex.env.consts.insert(alias.clone(), v) }
+    if ex.env.float_consts.get_cloned(name) is .Some(v) { ex.env.float_consts.insert(alias.clone(), v) }
+    if ex.env.distinct_consts.get_cloned(name) is .Some(v) { ex.env.distinct_consts.insert(alias.clone(), v) }
+    if ex.env.unsigned_consts.contains(name) { let _ = ex.env.unsigned_consts.insert(alias.clone()) }
+    alias
+}
+
+/// Rename the constants and inline procedures of an import whose names `into`
+/// already uses, so that its inline procedures keep their own meaning there.
+/// `id` is the source file of the import. Contracts of ordinary procedures keep
+/// their names, because the workspace compares them with the definition (E0511).
+pub fn isolate_import(mut m: Module, into: Module, id: u32) {
+    let rename: Map<str, str> = Map.new()
+    let taken: Set<str> = Set.new()
+    for c in into.consts { let _ = taken.insert(c.name.clone()) }
+    for c in mut m.consts {
+        if !taken.contains(c.name) { continue }
+        let name = "$PRIVATE_NAME${id}_${c.name}"
+        rename.insert(c.name.clone(), name.clone())
+        c.name = name
+    }
+    taken.clear()
+    for pr in into.procs { let _ = taken.insert(pr.name.clone()) }
+    for pr in mut m.procs {
+        // An exported procedure has one definition for the whole workspace.
+        if !taken.contains(pr.name) || (pr.is_export && !(pr.kind is .Inline)) { continue }
+        let name = "$PRIVATE_NAME${id}_${pr.name}"
+        rename.insert(".call ${pr.name}", name.clone())
+        pr.name = name
+    }
+    if rename.is_empty() { return }
+
+    let none: Map<str, ExprId> = Map.new()
+    for i in 0..m.consts.len() { m.consts[i].value = clone_expr_hygienic(mut m, m.consts[i].value, rename, none) }
+    for i in 0..m.types.len() {
+        if m.types[i].kind is .Array { elem, len_expr } {
+            m.types[i].kind = .Array { elem, len_expr: clone_expr_hygienic(mut m, len_expr, rename, none) }
+        }
+    }
+    for i in 0..m.globals.len() { m.globals[i].init = clone_optional_expr(mut m, m.globals[i].init, rename, none) }
+    for i in 0..m.layouts.len() { m.layouts[i].align_expr = clone_optional_expr(mut m, m.layouts[i].align_expr, rename, none) }
+    for i in 0..m.enums.len() {
+        for j in 0..m.enums[i].variants.len() {
+            m.enums[i].variants[j].value = clone_optional_expr(mut m, m.enums[i].variants[j].value, rename, none)
+        }
+    }
+    for i in 0..m.rodatas.len() {
+        m.rodatas[i].align_expr = clone_optional_expr(mut m, m.rodatas[i].align_expr, rename, none)
+        for j in 0..m.rodatas[i].values.len() {
+            m.rodatas[i].values[j] = clone_expr_hygienic(mut m, m.rodatas[i].values[j], rename, none)
+        }
+        let names = rename.clone()
+        m.rodatas[i].gen_body = clone_stmts_hygienic(mut m, m.rodatas[i].gen_body.clone(), "", mut names, none)
+    }
+    for i in 0..m.procs.len() {
+        if !(m.procs[i].kind is .Inline) { continue }
+        // With an empty prefix, a local keeps its name and hides the constant.
+        let names = rename.clone()
+        for p in m.procs[i].params {
+            let _ = names.remove(p.name)
+            let _ = names.remove(".call ${p.name}")
+        }
+        for j in 0..m.procs[i].requires_clauses.len() {
+            m.procs[i].requires_clauses[j] = clone_expr_hygienic(mut m, m.procs[i].requires_clauses[j], names, none)
+        }
+        for j in 0..m.procs[i].ensures_clauses.len() {
+            m.procs[i].ensures_clauses[j] = clone_expr_hygienic(mut m, m.procs[i].ensures_clauses[j], names, none)
+        }
+        m.procs[i].body = clone_stmts_hygienic(mut m, m.procs[i].body.clone(), "", mut names, none)
+    }
+}
 
 // Fold a `const` argument and return the name of a typed constant holding it.
 @overflow(wrap)
@@ -1930,6 +2020,7 @@ priv fn clone_stmts_hygienic(
             }
             .ComptimeLet { name, value } => {
                 let nv = clone_expr_hygienic(mut m, value, rename, expr_subst)
+                let _ = rename.remove(name)
                 .ComptimeLet { name, value: nv }
             }
             .Emit { ty, value } => {
@@ -2166,7 +2257,8 @@ priv fn clone_expr_hygienic(
                 let nv = clone_expr_hygienic(mut m, a.value, rename, expr_subst)
                 new_args.push(NamedArg { name: a.name.clone(), value: nv, span: a.span })
             }
-            m.add_expr(Expr { kind: .NamedCall { callee, args: new_args }, span: sp })
+            let target = rename.get_cloned(".call $callee") ?? callee
+            m.add_expr(Expr { kind: .NamedCall { callee: target, args: new_args }, span: sp })
         }
         .ArrayLit(items) => {
             let new_items: Vec<ExprId> = []

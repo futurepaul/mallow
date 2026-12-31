@@ -1873,3 +1873,134 @@ test "a bound proved for one volatile load says nothing about the next" {
         assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty() == ok
     }
 }
+
+// `depth` procedures that each call the next one twice, so that the innermost
+// body stands for 2^depth calls.
+pub fn diamond_probe(depth: u32, targets: str, body: str, top: str) -> str {
+    let src = "target $targets; proc p0(md: mut slice<u32>, i: u32) -> u32 { $body }"
+    for k in 1..(depth + 1) {
+        src.push("proc p$k(md: mut slice<u32>, i: u32) -> u32 { lease a: u32 = p${k - 1}(md, i); lease b: u32 = p${k - 1}(md, a); return a + b; }")
+    }
+    src.push("export proc top(md: mut slice<u32>, n: u64, i: u32) -> u32 { if md.len < 8192 || n > md.len { return 0; } return p$depth($top, i); }")
+    src
+}
+
+test "a sub-slice passed down a diamond of calls lowers each body once" {
+    let small = mallow.ir.compile_to_ir(diamond_probe(10, "x86_64", "if u64(i) < md.len { md[i] = i + 1; } return i;", "md[0..8192]"), .None)
+    assert small.diags.is_empty()
+    let ops: u64 = 0
+    for pr in small.ir.procs { ops += pr.ops.len() }
+    // Checked first: a copy per path would not fit in memory at the next depth.
+    assert ops < 1000
+    for t in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32] {
+        for (body, top, ok) in [
+            ("if u64(i) < md.len { md[i] = i + 1; } return i;", "md[0..8192]", true),
+            ("if u64(i) < md.len { md[i] = i + 1; } return i;", "md[0..n]", true),
+            ("if u64(i) < md.len { md[i] = i + 1; } return i;", "md[n..]", true),
+            // Out of bounds at the bottom, in the access and in the length test.
+            ("md[i] = 1; return i;", "md[0..8192]", false),
+            ("if u64(i) <= md.len { md[i] = 1; } return i;", "md[0..8192]", false),
+            ("if md.len > 0 { md[8192] = 1; } return i;", "md[0..8192]", false),
+            // Out of bounds at the top.
+            ("if u64(i) < md.len { md[i] = 1; } return i;", "md[0..8193]", false),
+            ("if u64(i) < md.len { md[i] = 1; } return i;", "md[0..u64(i)]", false),
+        ] {
+            let src = diamond_probe(24, "x86_64, arm64, wasm32", body, top)
+            if ok { assert compile_and_verify(src, .Some(t)).diags.is_empty() }
+            else { assert check_has_code(src, .Some(t), "E0341") }
+        }
+    }
+}
+
+test "sub-slices of one mutable parent stop at the nesting limit" {
+    let src = "target x86_64; proc g0(a: mut slice<u32>, b: mut slice<u32>, i: u32) -> u32 { return i; }"
+    for k in 1..25u32 {
+        src.push("proc g$k(a: mut slice<u32>, b: mut slice<u32>, i: u32) -> u32 { return g${k - 1}(a, b, g${k - 1}(a, b, i)); }")
+    }
+    src.push("export proc top(a: mut slice<u32>, m: u64, i: u32) -> u32 { if m > a.len { return 0; } return g24(a[0..m], a[m..], i); }")
+    let c = mallow.ir.compile_to_ir(src, .None)
+    assert c.diags.len() == 1 && c.diags[0].code == "E0341" && c.diags[0].message.contains("nested calls into one procedure")
+}
+
+test "E0324 follows the width of a vector, also across blocks" {
+    let call = "proc g(mem: mut slice<u8>, x: u64) -> u64 { if mem.len > 0 { mem[0] = u8(x); } return x + 1; }"
+    let open = "export proc f(mem: mut slice<u8>, x: u64) -> u64 { if mem.len < 64 { return 0; }"
+    let branch = "lease y: u64 = 0; if x > 3 { y = 1; }"
+    for (body, wide) in [
+        ("lease v: v128; vpxor v, v, v; $branch lease r: u64 = g(mem, y); vmovq v, r; vmovdqu [mem.ptr + 0], v; return r;", false),
+        ("lease v: v128; vmovdqu v, [mem.ptr + 0]; $branch return g(mem, y);", false),
+        ("lease v: v256; vpxor v, v, v; return g(mem, x);", true),
+        ("lease v: v256; vpxor v, v, v; $branch return g(mem, y);", true),
+        ("lease v: v256; vmovdqu v, [mem.ptr + 0]; $branch return g(mem, y);", true),
+        ("lease v: v256; vpbroadcastb v, [mem.ptr + 0]; return g(mem, x);", true),
+        ("vpxor ymm1, ymm1, ymm1; return g(mem, x);", true),
+        ("lease v: v256; vpxor v, v, v; $branch vzeroupper; return g(mem, y);", false),
+    ] {
+        let src = "target x86_64(+avx2); $call $open $body }"
+        if wide { assert check_has_code(src, .None, "E0324") } else { assert compile_and_verify(src, .None).diags.is_empty() }
+    }
+    let zmm = "target x86_64(+avx512f, +avx512bw, +avx512vl, +avx2); $call $open lease z: v512; vmovdqu64 z, [mem.ptr + 0];"
+    assert check_has_code("$zmm $branch return g(mem, y); }", .None, "E0324")
+    assert compile_and_verify("$zmm $branch vzeroupper; return g(mem, y); }", .None).diags.is_empty()
+}
+
+/// `n` tested accesses behind one length test, which the last of them needs.
+pub fn many_accesses_probe(n: u32, len: u32) -> str {
+    let src = "target x86_64; export proc f(a: slice<u64>, mem: mut slice<u8>) { if a.len < $len || mem.len < 16 { return; } lease m2: u64 = mem.len - 1;"
+    for k in 0..n {
+        src.push("lease e$k: u64 = u64(u32(a[$k])); if e$k >= m2 { return; } mem[e$k] = 1; mem[e$k + 1] = 2;")
+    }
+    "$src }"
+}
+
+test "a length test holds through many later tests" {
+    assert compile_and_verify(many_accesses_probe(360, 360), .None).diags.is_empty()
+    assert check_has_code(many_accesses_probe(360, 359), .None, "E0341")
+}
+
+test "blocks nest 128 deep" {
+    for (n, ok) in [(33u64, true), (128u64, true), (129u64, false)] {
+        let src = "target x86_64; export proc f(x: u64) -> u64 { lease r: u64 = 0; "
+        for i in 0..n { src.push("if x > $i { ") }
+        src.push("r = 1; ${"} ".repeat(n)} return r; }")
+        if ok { assert compile_and_verify(src, .None).diags.is_empty() } else { assert check_has_code(src, .None, "E0204") }
+    }
+}
+
+test "an import keeps the constants and helpers that the importer also names" {
+    let lib = """
+        target x86_64;
+        const FACTOR: u32 = 2;
+        const TWICE: u32 = FACTOR * 2;
+        const LENS: u32 = 3;
+        inline proc helper(x: u32) -> u32 { return x + FACTOR; }
+        export inline proc scale(x: u32) -> u32 { return x * FACTOR; }
+        export inline proc quad(x: u32) -> u32 { return x * TWICE; }
+        export inline proc nested(x: u32) -> u32 { return helper(x: x) + helper(x); }
+        export inline proc own(FACTOR: u32) -> u32 { lease LENS: u32 = 7; return FACTOR + LENS; }
+        """
+    let main = """
+        target x86_64;
+        import "lib.mlw";
+        const FACTOR: u32 = 50;
+        const LENS: u32 = 60;
+        inline proc helper(x: u32) -> u32 { return x + 1000; }
+        export proc run(x: u32) -> u32 { return scale(x) + quad(x) + nested(x) + own(x) + helper(x) + FACTOR + LENS; }
+        """
+    let ws = check_workspace_sources([
+        WorkspaceSource { path: "main.mlw", src: main }, WorkspaceSource { path: "lib.mlw", src: lib }
+    ], .None)
+    assert ws.diags.is_empty()
+    let ir = ws.modules[0].ir
+    let used: Set<i64> = Set.new()
+    for op in ir.procs[0].ops { if op is .Const { value, .. } { let _ = used.insert(value) } }
+    for v in [2i64, 4, 7, 50, 60, 1000] { assert used.contains(v) }
+    for name in ir.index.consts.keys_view() { assert !name.starts_with(mallow.syntax.PRIVATE_NAME) }
+
+    // The callee is private to the import, so its name must not find ours.
+    let hidden = check_workspace_sources([
+        WorkspaceSource { path: "main.mlw", src: "target x86_64; import \"lib.mlw\"; proc aux(x: u32) -> u32 { return 9; } export proc run(x: u32) -> u32 { return ask(x) + aux(x); }" }
+        WorkspaceSource { path: "lib.mlw", src: "target x86_64; proc aux(x: u32) -> u32 { return x; } export inline proc ask(x: u32) -> u32 { return aux(x); }" }
+    ], .None)
+    assert !hidden.diags.is_empty()
+}

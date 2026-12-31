@@ -1147,7 +1147,7 @@ pub fn step_op(
             }
             st.ymm_live = true
         }
-        .SimdLoad { mnemonic, lhs_vec, aligned, bytes, base, index, scale, disp, .. } => {
+        .SimdLoad { mnemonic, dst_vec, lhs_vec, aligned, bytes, base, index, scale, disp, .. } => {
             if check_mode {
                 if (lhs_vec.is_some() || mnemonic.starts_with("vpmov") || mnemonic == "vcvtdq2ps" || mnemonic == "vcvtps2dq" || mnemonic == "vsqrtps") && mnemonic != "vpdpbusd" && !zmm && !features.avx2 {
                     diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature `+avx2`"))
@@ -1155,7 +1155,7 @@ pub fn step_op(
                 total_checks += 1
                 check_simd_mem(st, idx, base.idx, index, scale, disp, bytes, aligned, false, span, mut elided_checks, mut diags)
             }
-            if zmm || bytes >= 32 { st.ymm_live = true }
+            if zmm || bytes >= 32 || wide_operand(pr, dst_vec) { st.ymm_live = true }
         }
         .SimdStore { aligned, bytes, base, index, scale, disp, .. } => {
             if check_mode {
@@ -1164,8 +1164,8 @@ pub fn step_op(
             }
             if zmm || bytes >= 32 { st.ymm_live = true }
         }
-        .SimdFromGpr { src, .. } => {
-            if zmm { st.ymm_live = true }
+        .SimdFromGpr { dst_vec, src, .. } => {
+            if zmm || wide_operand(pr, dst_vec) { st.ymm_live = true }
             if check_mode {
                 check_scalar_store_cap(st.caps.get_cloned(src.idx) ?? .RawPtr, span, "GPR-to-vector move", mut diags)
             }
@@ -1191,10 +1191,10 @@ pub fn step_op(
                 if check_mode && (pr.target is .X86_64) {
                     let out = mallow.isa.check_x86_asm_width(mnemonic, operands, features, span, zmm)
                     for dg in move out.diags { diags.push(move dg) }
-                    if out.touches_ymm { st.ymm_live = true }
-                } else {
-                    st.ymm_live = true
                 }
+                // Discovery and replay must agree. A 128-bit VEX write zeroes the
+                // upper half, so only a wide destination makes the state wide.
+                if zmm || (!operands.is_empty() && wide_operand(pr, operands[0])) { st.ymm_live = true }
             }
         }
         .ScalarBitOp { op: bop, dst, src, bits, expression } => {
@@ -3364,6 +3364,15 @@ test "only explicit unsigned casts prove the full destination range" {
 priv fn zmm_operand(pr: mallow.ir.IrProc, raw: str) -> bool {
     if mallow.ir.physical_vector_bytes(raw) == .Some(64) { return true }
     pr.vals.any({ v => v.ty is .Prim(.V512) && v.name == raw })
+}
+
+// Does this operand name more than the low 128 bits of its register?
+priv fn wide_operand(pr: mallow.ir.IrProc, raw: str) -> bool {
+    let s = raw.trim()
+    let name = mallow.ir.simd_vector_base(s)
+    if name != s { return s.starts_with("ymm") }
+    if mallow.ir.physical_vector_bytes(name) is .Some(bytes) { return bytes > 16 }
+    pr.vals.any({ v => v.ty is .Prim(.V256 | .V512) && v.name == name })
 }
 
 // XMM, YMM and ZMM views of a local are one lease. Number leases densely.

@@ -2413,6 +2413,280 @@ test "arm64 two u32 indices certify only with a sufficient guard" {
     }
 }
 
+// The length of `f` arrives on the caller's stack and is only passed on, so it
+// has no register. The verbatim report comes first, then ten to fifteen words.
+priv fn arm_forward_source() -> str {
+    let src: str = """
+        target arm64;
+        proc at(n: u32, k: u16, a: slice<u32>, b: slice<u32>) -> u64 { return 0; }
+        proc yes(s: u32, w: u64, c: u32, m: bool, a: slice<u32>, b: slice<u32>, t: slice<u8>, f: slice<u32>) -> bool { return true; }
+        export proc case2(s: u32, h: u32, m: bool, a: slice<u32>, b: slice<u32>, t: slice<u8>, f: slice<u32>) -> u32 {
+          lease w: u64 = at(s, 5, a, b);
+          lease c: u32 = 0xFFFFFFFF;
+          lease steps: u32 = 1;
+          for k in 0..a.len {
+            if yes(s, w, c, m, a, b, t, f) {
+            }
+          }
+          return steps;
+        }
+        proc last(s: u32, w: u64, c: u32, m: bool, a: slice<u32>, b: slice<u32>, t: slice<u8>, f: slice<u32>) -> bool {
+          if w < f.len && m { return f[w] == s && c == 7; }
+          return false;
+        }
+        export proc count(s: u32, h: u32, m: bool, a: slice<u32>, b: slice<u32>, t: slice<u8>, f: slice<u32>) -> u32 {
+          lease n: u32 = 0;
+          for k in 0..a.len { if last(s, k, h, m, a, b, t, f) { n += 1; } }
+          return n;
+        }
+
+        """
+    for n in 10..16 {
+        let params: str = "a0: u64"
+        let args: str = "a0"
+        for i in 1..n { params.push(", a$i: u64"); args.push(", a$i") }
+        src.push("proc g$n($params) -> u64 { return a${n - 1}; }\n")
+        src.push("export proc e$n($params) -> u32 { lease n: u32 = 1; for k in 0..a0 { if g$n($args) == 3 { n = n + 1; } } return n; }\n")
+    }
+    src
+}
+
+@timeout(ms: 180000)
+test "arm64 forwards stack argument words in loops in both ABIs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_forward_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let calls: str = ""
+        let externs: str = ""
+        for n in 10..16 {
+            let types: str = "U"
+            let fill: str = ""
+            for i in 1..n { types.push(",U"); if i + 1 < n { fill.push(",3") } }
+            externs.push("extern u e$n($types);\n")
+            calls.push("if (e$n(4$fill,3)!=5 || e$n(4$fill,2)!=1 || e$n(0$fill,3)!=1) return $n;\n")
+        }
+        let _ = arm_run_both(tmp.path(), arm_forward_source(), """
+            typedef unsigned long U; typedef unsigned u; typedef unsigned char B;
+            extern u case2(u,u,_Bool,const u*,U,const u*,U,const B*,U,const u*,U), count(u,u,_Bool,const u*,U,const u*,U,const B*,U,const u*,U);
+            $externs
+            static int check(void) {
+                u a[5]; for (volatile int i=0;i<5;i++) a[i]=i%2;
+                if (case2(1,2,1,a,5,a,1,0,0,a,3)!=1) return 1;
+                if (count(1,7,1,a,5,0,0,0,0,a,5)!=2 || count(0,7,1,a,5,0,0,0,0,a,5)!=3) return 2;
+                if (count(0,7,1,a,5,0,0,0,0,a,2)!=1 || count(0,7,1,a,5,0,0,0,0,0,0)) return 3;
+                if (count(0,8,1,a,5,0,0,0,0,a,5) || count(0,7,0,a,5,0,0,0,0,a,5)) return 4;
+                $calls
+                return 0;
+            }
+            """)?
+    }
+}
+
+@timeout(ms: 180000)
+test "arm64 a writable argument satisfies a read-only parameter and never the other way round" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_grant_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = arm_run_both(tmp.path(), """
+            target arm64;
+            layout Node { next: u32, val: u32, big: u64 }
+            proc g(a: u64, f: slice<u32>) -> bool { return true; }
+            export proc case2(a: u64, f: mut slice<u32>) -> u32 { if g(a, f) { return 2; } return 1; }
+            proc sum(xs: slice<u32>) -> u64 {
+              lease acc: u64 = 0;
+              for i in 0..xs.len { acc += u64(xs[i]); }
+              return acc;
+            }
+            export proc twice(f: mut slice<u32>) -> u64 {
+              lease before: u64 = sum(f);
+              if f.len > 1 { f[1] = 100; }
+              return before * 1000 + sum(f);
+            }
+            proc stacked(a: u64, b: u64, c: u64, d: u64, e: u64, h: u64, i: u64, f: slice<u32>) -> u64 { return f.len + i; }
+            export proc split(a: u64, f: mut slice<u32>) -> u64 { return stacked(a, a, a, a, a, a, a, f); }
+            proc value(n: ptr<Node>) -> u64 { return n.big + u64(n.val); }
+            export proc bump(n: mut ptr<Node>) -> u64 { n.val += 1; return value(n); }
+            proc pick(p: pool<Node>, i: u32) -> u64 { if u64(i) < p.len { return p[index<Node>(i)].big; } return 0; }
+            export proc store(p: mut pool<Node>, i: u32) -> u64 { if u64(i) < p.len { p[index<Node>(i)].big = 9; } return pick(p, i); }
+            """, """
+            typedef unsigned long U; typedef unsigned u; typedef struct { u next, val; U big; } Node;
+            extern u case2(U,u*,U); extern U twice(u*,U), split(U,u*,U), bump(Node*), store(Node*,U,u);
+            static int check(void) {
+                u xs[3]={1,2,3}; Node n[2]; n[0].next=1; n[0].val=4; n[0].big=1UL<<40; n[1]=n[0];
+                if (case2(1,xs,3)!=2 || twice(xs,3)!=6104 || xs[1]!=100 || twice(0,0)) return 1;
+                if (split(5,xs,3)!=8) return 2;
+                if (bump(n)!=(1UL<<40)+5 || n[0].val!=5) return 3;
+                if (store(n,2,1)!=9 || n[1].big!=9 || n[0].big!=1UL<<40 || store(n,2,2)) return 4;
+                return 0;
+            }
+            """)?
+        // The same calls without front-end checks. Lean alone must refuse them.
+        let layout = "layout Node { next: u32, val: u32, big: u64 }"
+        for (callee, caller, message) in [
+            ("proc g(f: mut slice<u32>) { if f.len > 0 { f[0] = 1; } }", "f: slice<u32>", "memory grants"),
+            ("proc g(f: mut slice<u32>) -> u64 { return f.len; }", "f: slice<u32>", "memory grants"),
+            ("proc g(f: mut ptr<Node>) { f.val = 1; }", "f: ptr<Node>", "memory grants"),
+            ("proc g(f: mut pool<Node>) { if f.len > 0 { f[index<Node>(0)].val = 1; } }", "f: pool<Node>", "memory grants"),
+            ("proc g(f: slice<u32>) { if f.len > 0 { f[0] = 1; } }", "f: mut slice<u32>", "permission"),
+            ("proc g(f: ptr<Node>) { f.val = 1; }", "f: mut ptr<Node>", "permission"),
+            ("proc g(f: slice<u64>) -> u64 { return f.len; }", "f: mut slice<u32>", "memory grants"),
+        ] {
+            let c = mallow.ir.compile_to_ir("target arm64; $layout\n$callee\nexport proc e($caller) { g(f); }", .None)
+            if !c.diags.is_empty() { dbg(callee.clone()); dbg(c.diags.clone()) }
+            assert c.diags.is_empty()
+            for format in [Arm64Format.Elf64, .MachO64] {
+                let obj = arm_object(c.ir, format)?
+                let file = if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
+                let status = mallow.verify.check_arm64_object_inproc(emit_arm64_policy_from_ir(c.ir, format)?, arm_certificate(obj)?, file)
+                if !(status is .Rejected) { dbg(callee.clone()) }
+                assert status is .Rejected && mallow.verify.mach_check_error(status).contains(message)
+            }
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "arm64 guards, selects and names that change in loops keep their bounds" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_bounds_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = arm_run_both(tmp.path(), """
+            target arm64;
+            layout Box { n: u32, pad: u32, cells: [u32; 4] }
+            export proc escape(out: mut slice<u8>, at: u64, v: u8) -> u64 {
+              if at < out.len { out[at] = 37; }
+              lease next: u64 = at + 1;
+              if next < out.len { out[next] = v; }
+              return next;
+            }
+            export proc ratio(x: i64, y: i64) -> i64 { if y > 0 { return x / y; } return 0; }
+            export proc scale(x: u64, y: u64) -> u64 { return x / max(y, 1); }
+            export proc level(x: i64, y: i64) -> i64 { return x / max(y, 1); }
+            export proc adapt(d: u32) -> u32 { if d <= 455 { return 36 * d / (d + 38); } return 0; }
+            export proc gcd(a: u32, b: u32) -> u32 {
+              lease x: u32 = a;
+              lease y: u32 = b;
+              lease steps: u32 = 0;
+              while y != 0 && steps < 64 {
+                lease rest: u32 = x % y;
+                x = y;
+                y = rest;
+                steps += 1;
+              }
+              return x;
+            }
+            export proc find(b: ptr<Box>, key: u32) -> u32 {
+              lease k: u32 = 0;
+              while k < b.n && k < 4 {
+                if b.cells[k] == key { return k; }
+                k += 1;
+              }
+              return 4;
+            }
+            export proc walk(next: slice<u32>, first: u32) -> u32 {
+              lease at: u32 = first;
+              lease n: u32 = 0;
+              lease odd: u32 = 0;
+              while u64(at) < next.len && n < 50 {
+                n += 1;
+                if next[at] == 0 { return n * 100 + odd; }
+                if next[at] & 1 == 1 { odd += 1; }
+                at = next[at];
+              }
+              return n * 100 + odd;
+            }
+            """, """
+            typedef unsigned long U; typedef unsigned u; typedef long L; typedef struct { u n, pad, cells[4]; } Box;
+            extern U escape(unsigned char*,U,U,unsigned char), scale(U,U); extern L ratio(L,L), level(L,L);
+            extern u adapt(u), gcd(u,u), find(const Box*,u), walk(const u*,U,u);
+            static int check(void) {
+                unsigned char out[4]={1,1,1,1};
+                if (escape(out,3,1,9)!=2 || out[0]!=1 || out[1]!=37 || out[2]!=9 || out[3]!=1) return 1;
+                if (escape(out,3,2,8)!=3 || out[2]!=37 || out[3]!=1) return 2;
+                // The index wraps to zero, which is below the length.
+                if (escape(out,3,~0UL,5)!=0 || out[0]!=5) return 3;
+                L low=(L)(1UL<<63);
+                if (ratio(-7,2)!=-3 || ratio(7,0) || ratio(low,-1) || ratio(low,1)!=low) return 4;
+                if (scale(9,0)!=9 || scale(9,4)!=2 || scale(~0UL,~0UL)!=1) return 5;
+                if (level(-9,0)!=-9 || level(low,-1)!=low || level(-9,4)!=-2) return 6;
+                if (adapt(455)!=33 || adapt(0) || adapt(456)) return 7;
+                if (gcd(4294967295u,65535)!=65535 || gcd(0,5)!=5 || gcd(48,36)!=12) return 8;
+                Box b={9,0,{4,5,6,7}};
+                if (find(&b,7)!=3 || find(&b,8)!=4) return 9;
+                b.n=2;
+                if (find(&b,5)!=1 || find(&b,6)!=4) return 10;
+                u next[4]={3,0,9,1};
+                if (walk(next,4,0)!=302 || walk(next,4,2)!=101 || walk(next,4,4) || walk(next,0,0)) return 11;
+                next[1]=1;
+                return walk(next,4,1)!=5050;
+            }
+            """)?
+        // One step weaker each. Only Lean is asked.
+        let layout = "layout Box { n: u32, pad: u32, cells: [u32; 4] }"
+        for (body, message) in [
+            ("export proc f(xs: slice<u8>, at: u64) -> u8 { lease next: u64 = at + 1; if next < xs.len { return xs[at]; } return 0; }", "memory bounds"),
+            ("export proc f(x: i64, y: i64) -> i64 { if y >= 0 { return x / y; } return 0; }", "division guard"),
+            ("export proc f(x: i64, y: i64) -> i64 { if y < 0 { return x / y; } return 0; }", "division guard"),
+            ("export proc f(x: u64, y: u64) -> u64 { return x / min(y, 1); }", "division guard"),
+            ("export proc f(x: i64, y: i64) -> i64 { return x / max(y, 0); }", "division guard"),
+            ("export proc f(x: u32, y: u32) -> u32 { return x / (y + 38); }", "division guard"),
+            ("export proc f(b: ptr<Box>) -> u32 { lease k: u32 = 0; lease n: u32 = 0; while k < b.n { n += b.cells[k]; k += 1; } return n; }", "memory bounds"),
+            ("export proc f(b: ptr<Box>) -> u32 { lease k: u32 = 0; lease n: u32 = 0; while k < 5 { n += b.cells[k]; k += 1; } return n; }", "memory bounds"),
+        ] {
+            let c = mallow.ir.compile_to_ir("target arm64; $layout\n$body", .None)
+            if !c.diags.is_empty() { dbg(body.clone()); dbg(c.diags.clone()) }
+            assert c.diags.is_empty()
+            for format in [Arm64Format.Elf64, .MachO64] {
+                let obj = arm_object(c.ir, format)?
+                let file = if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
+                let status = mallow.verify.check_arm64_object_inproc(emit_arm64_policy_from_ir(c.ir, format)?, arm_certificate(obj)?, file)
+                if !(status is .Rejected) { dbg(body.clone()) }
+                assert status is .Rejected && mallow.verify.mach_check_error(status).contains(message)
+            }
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "arm64 asm listing shows a module Lean refuses and never calls it verified" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_listing_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let made = std.sys.command("env")
+        made.args = ["BLOOD_JOBS=2", "blood", "build", "--dev", "-o", "$dir/mallow"]
+        let _ = std.sys.Process.run(made)?
+        // The front end proves the divisor, the ARM64 checker has no rule for it.
+        std.sys.write_text("$dir/refused.mlw", "target arm64;\nexport proc ratio(x: u64, y: u64) -> u64 { return x / (y | 1); }\n")?
+        std.sys.write_text("$dir/raw.mlw", "target arm64;\nexport unsafe proc bare() { nop; }\n")?
+        std.sys.write_text("$dir/good.mlw", "target arm64;\nexport proc id(x: u64) -> u64 { return x; }\n")?
+        for (name, emit, status, note) in [
+            ("refused", "asm", 0u8, "WARNING: no certified object matches this listing, and --emit elf would fail"),
+            ("raw", "asm", 0u8, "WARNING: Lean checked nothing in this listing"),
+            ("good", "asm", 0u8, "MachCheck OK: arm64 ELF64 object"),
+            ("refused", "gas", 1u8, "error[E0701]"),
+            ("refused", "elf", 1u8, "error[E0701]"),
+            ("refused", "macho", 1u8, "error[E0701]"),
+            ("raw", "gas", 1u8, "error[E0701]"),
+        ] {
+            let cmd = std.sys.command("$dir/mallow")
+            cmd.args = ["build", "--target", "arm64", "--emit", emit.clone(), "$dir/$name.mlw"]
+            if emit == "elf" || emit == "macho" { cmd.args.push("-o"); cmd.args.push("$dir/$name.o") }
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output, .. } => output
+                e => fail e
+            }
+            if out.status != (.Code { code: status }) || !out.stderr.contains(note) { dbg(out.stderr.clone()) }
+            assert out.status == (.Code { code: status }) && out.stderr.contains(note)
+            assert out.stderr.contains("MachCheck OK") == (name == "good")
+            // Text appears only with a listing, under the header that no assembler accepts.
+            assert out.stdout.starts_with("; UNCERTIFIED ASSEMBLY LISTING") == (status == 0)
+            assert out.stdout.contains("udiv") == (name == "refused" && emit == "asm")
+            assert out.stdout.is_empty() == (status != 0) && !(std.sys.Fs.exists("$dir/$name.o") ?? false)
+        }
+    }
+}
+
 test "arm64 crypto and carry Apple clang words and typed operand shapes" {
     let words: Vec<(str, u32)> = [
         ("aese v0.16b, v1.16b", 0x4e284820), ("aesmc v0.16b, v1.16b", 0x4e286820),

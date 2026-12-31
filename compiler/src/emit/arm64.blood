@@ -629,8 +629,8 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
         if b.homes[vi].primary is .Virtual(n) && p.loc is .StackArg(_) && bank.homes[n.to_u64()] is .Slot(_) {
             b.homes[vi].primary = arm64_param_home(p.loc, p.ty)
         }
-        if b.homes[vi].aux is .Some(.Virtual(n)) && p.aux_loc is .Some(.StackArg(off)) && ints.homes[n.to_u64()] is .Slot(_) {
-            b.homes[vi].aux = .Some(.CallerStack(off, .None))
+        if b.homes[vi].aux is .Some(.Virtual(n)) && p.aux_loc is .Some(loc) && loc is .StackArg(_) && ints.homes[n.to_u64()] is .Slot(_) {
+            b.homes[vi].aux = .Some(arm64_len_home(loc))
         }
     }
     for vi in 0..n_vals {
@@ -878,7 +878,7 @@ priv fn arm64_enter(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>) {
         if b.recording && src is .Reg(r) { b.ints.write(r.code()) }
         if b.recording && src is .FpReg(r) { b.fps.write(r.code()) }
         if home.aux is .Some(aux) && p.aux_loc is .Some(loc) {
-            let len = arm64_param_home(loc, .Prim(.U64))
+            let len = arm64_len_home(loc)
             moves.push(Arm64Move { dst: aux, src: len, kind: .Word })
             if b.recording && len is .Reg(r) { b.ints.write(r.code()) }
         }
@@ -942,6 +942,10 @@ priv fn arm64_param_home(loc: mallow.ir.ParamLoc, ty: mallow.ir.IrType) -> Arm64
         .StackArg(off) => .CallerStack(off, if arm64_is_fp_ty(ty) { .None } else { mallow.ir.scalar_prim(ty) })
     }
 }
+
+// Where the length of an incoming slice lies. One spelling, because a word that
+// stays on the caller's stack is recognized by comparing homes.
+priv fn arm64_len_home(loc: mallow.ir.ParamLoc) -> Arm64Home { arm64_param_home(loc, .Prim(.U64)) }
 
 priv fn arm64_extend(
     mut b: Arm64Builder, dr: mallow.isa.Arm64Reg, sr: mallow.isa.Arm64Reg, ty: mallow.ir.IrType

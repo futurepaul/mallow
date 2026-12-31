@@ -85,13 +85,12 @@ theorem ptr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     Span im a s ((env e ν b).toNat + off) n wr .region ∧ (env e ν b).toNat + off < 2^64 := by
   simp [ptrOK] at ok
   obtain ⟨l,hl,⟨rfl,fit⟩,write⟩ := ok
-  obtain ⟨hb,r,hm,rb,rl,live,free,perm,rw'⟩ := he.ptrs l hl
+  obtain ⟨hb,r,hm,rb,rl,live,free,perm⟩ := he.ptrs l hl
   rw [env_loc e ν hb,← rb]
   have := (wf.2.2.2 r hm).1
   refine ⟨fixed_span wf h hm live free ?_ (by omega) (by omega),by omega⟩
   intro hw
-  have yes : l.write = true := by simp [hw] at write; exact write
-  exact ⟨perm.trans yes,rw' yes⟩
+  exact perm (by simpa [hw] using write)
 
 /-- `x + y + n ≤ c`, shown through a bound on the difference `c - x`. -/
 def splitOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
@@ -108,13 +107,41 @@ theorem split_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
   have := Nat.mod_le ((env e ν x).toNat + (env e ν y).toNat) (2^64)
   omega
 
+/-- `x + y + n ≤ c` through a difference, constant bounds, or a checked W sum:
+    below 2^32 that is the X sum, and it carries the bound of an earlier guard. -/
+def sumOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
+  let hi := upper es x + upper es y
+  splitOK es c x y n || splitOK es c y x n || hi + n ≤ lower es c ||
+    (hi < 2^32 && x % 8 < 5 && y % 8 < 5 && y < diffBase && prove es (sumId x y) c n)
+
+theorem sum_within {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y n : Nat}
+    (ok : sumOK es c x y n = true) : (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat := by
+  have ux := upper_sound h x
+  have uy := upper_sound h y
+  have lc := lower_sound h c
+  have wrap : (env e ν x + env e ν y).toNat ≤ (env e ν x).toNat + (env e ν y).toNat := by
+    rw [BitVec.toNat_add]; exact Nat.mod_le _ _
+  simp only [sumOK,Bool.or_eq_true,Bool.and_eq_true,decide_eq_true_eq] at ok
+  rcases ok with ((ok | ok) | ok) | ⟨⟨⟨⟨small,kx⟩,ky⟩,ly⟩,ok⟩
+  · exact split_sound h ok
+  · rw [BitVec.add_comm]; exact split_sound h ok
+  · omega
+  · have le := prove_sound h ok
+    rw [env_sum kx ky ly] at le
+    have : clip .w32 (env e ν x + env e ν y) = env e ν x + env e ν y := by
+      apply BitVec.eq_of_toNat_eq
+      change (_ &&& 0xffffffff#64).toNat = _
+      rw [BitVec.toNat_and]
+      exact (Nat.and_two_pow_sub_one_eq_mod _ 32).trans (Nat.mod_eq_of_lt (by omega))
+    rwa [this] at le
+
 /-- Index within a slice, or below the constant extent of a pointee. -/
 def elemOK (p : Arm64Policy) (es : List DiffEdge) (b low i k d n : Nat) (wr : Bool) : Bool :=
   decide (0 < k ∧ k < 2^64) && ((p.slices.any fun l =>
     b == l.base.id && k == l.stride && (!wr || l.write) &&
     let units := Core.elements (d+n) l.stride
     (if low == 256 then prove es i l.count.id units || splitOK es l.count.id i (constId 0) units
-     else splitOK es l.count.id low i units || splitOK es l.count.id i low units)) ||
+     else sumOK es l.count.id low i units)) ||
    (p.ptrs.any fun l => b == l.base.id && (!wr || l.write) &&
      (upper es low + upper es i)*k + d + n ≤ l.size))
 
@@ -127,7 +154,7 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
   simp only [elemOK,Bool.and_eq_true,Bool.or_eq_true,decide_eq_true_eq,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at ok
   obtain ⟨⟨kpos,klim⟩,ok⟩ := ok
   rcases ok with ⟨l,hl,⟨⟨rfl,rfl⟩,write⟩,diff⟩ | ⟨l,hl,⟨rfl,write⟩,fit⟩
-  · obtain ⟨hb,hc,_,r,hm,rb,rl,live,free,perm,rw'⟩ := he.slices l hl
+  · obtain ⟨hb,hc,_,r,hm,rb,rl,live,free,perm⟩ := he.slices l hl
     have nowrap := (wf.2.2.2 r hm).1
     have bound : (env e ν low + env e ν i).toNat + ((d+off+n+l.stride-1) / l.stride) ≤
         (env e ν l.count.id).toNat := by
@@ -137,9 +164,7 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
         rcases Bool.or_eq_true_iff.mp diff with diff | diff
         · exact prove_sound h.edges diff
         · simpa [env_const, Core.elements] using split_sound h.edges diff
-      · rcases Bool.or_eq_true_iff.mp diff with diff | diff
-        · exact split_sound h.edges diff
-        · rw [BitVec.add_comm]; exact split_sound h.edges diff
+      · exact sum_within h.edges diff
     rw [env_loc e ν hc] at bound
     rw [env_loc e ν hb,← rb] at hx ⊢
     have fit := Nat.mul_le_mul_right l.stride bound
@@ -154,9 +179,8 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     rw [loc]
     refine fixed_span wf h hm live free ?_ (by omega) (by omega)
     intro hw
-    have yes : l.write = true := by simpa [hw] using write
-    exact ⟨perm.trans yes,rw' yes⟩
-  · obtain ⟨hb,r,hm,rb,rl,live,free,perm,rw'⟩ := he.ptrs l hl
+    exact perm (by simpa [hw] using write)
+  · obtain ⟨hb,r,hm,rb,rl,live,free,perm⟩ := he.ptrs l hl
     have nowrap := (wf.2.2.2 r hm).1
     have ul := upper_sound h.edges low
     have ui := upper_sound h.edges i
@@ -173,8 +197,7 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     rw [loc]
     refine fixed_span wf h hm live free ?_ (by omega) (by omega)
     intro hw
-    have yes : l.write = true := by simpa [hw] using write
-    exact ⟨perm.trans yes,rw' yes⟩
+    exact perm (by simpa [hw] using write)
 
 /-- A constant offset from the start of a slice, below a proven length. -/
 def headOK (p : Arm64Policy) (es : List DiffEdge) (b d n : Nat) (wr : Bool) : Bool :=

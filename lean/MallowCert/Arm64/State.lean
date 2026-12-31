@@ -354,7 +354,8 @@ def handles (ss : List Slice) (ps : List PtrGrant) : List (Loc × Bool) :=
 
 /-- The ABI contract is independent of the untrusted certificate. Slice
     lengths count elements. The signed object-size bound permits proving
-    small positive index increments cannot wrap after a bounds check. -/
+    small positive index increments cannot wrap after a bounds check. A
+    read-only parameter asks nothing about who else may write its region. -/
 structure Entry (p : Arm64Policy) (im : Image) (e : State) : Prop where
   pc : e.pc = im.base + 4*p.start
   linked : ∀ q ∈ p.targets, ∃ x, im.resolve q.name = some x ∧ x.toNat = im.base + 4*q.start
@@ -370,14 +371,13 @@ structure Entry (p : Arm64Policy) (im : Image) (e : State) : Prop where
     (l.count.read e).toNat < 2^63 ∧
     ∃ r ∈ im.regions, r.base = l.base.read e ∧ r.len = (l.count.read e).toNat * l.stride ∧
       r.alive = true ∧ r.inFlight = false ∧
-      r.writable = l.write ∧ (l.write = true → r.fields = [])
-
+      (l.write = true → r.writable = true ∧ r.fields = [])
   args : ∀ arg ∈ p.args, e.sp.toNat + arg.1 + arg.2 ≤ im.stackHi ∧
     ∀ i < arg.2, e.initialized (e.sp.toNat + arg.1 + i) = true
   ptrs : ∀ l ∈ p.ptrs, l.base.ok ∧
     ∃ r ∈ im.regions, r.base = l.base.read e ∧ r.len = l.size ∧
       r.alive = true ∧ r.inFlight = false ∧
-      r.writable = l.write ∧ (l.write = true → r.fields = [])
+      (l.write = true → r.writable = true ∧ r.fields = [])
   globals : ∀ l ∈ p.globals, ∃ r ∈ im.regions, im.resolve l.name = some r.base ∧
     r.len = l.size ∧ r.alive = true ∧ r.inFlight = false ∧
     r.writable = l.write ∧ (l.write = true → r.fields = [])

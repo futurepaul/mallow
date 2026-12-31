@@ -36,13 +36,15 @@ def argVal (a : Abs) : Loc → Value
   | .stack off => if off < 960 then (a.mem.lookup off).getD .top else .top
 
 -- Exact forwarding preserves the caller's physical region and its element
--- count. Writable aliases are ruled out on the symbolic origins as well.
+-- count. The callee may ask for less than the caller holds, so a writable
+-- argument can go to a read-only parameter and never the other way round.
+-- Writable aliases are ruled out on the symbolic origins as well.
 def Borrow (p : Arm64Policy) (a : Abs) (q : ProcGrant) : Prop :=
   a.depth + q.stackBytes ≤ p.stackBytes ∧
   (∀ arg ∈ q.args, arg.1+arg.2 ≤ a.locals ∧ hasInit a arg.1 arg.2 = true) ∧
   (∀ l ∈ q.slices, ∃ r ∈ p.slices, argVal a l.base = .ref r.base.id ∧ argVal a l.count = .ref r.count.id ∧
-      r.stride = l.stride ∧ r.write = l.write) ∧
-  (∀ l ∈ q.ptrs, ∃ r ∈ p.ptrs, argVal a l.base = .ref r.base.id ∧ r.size = l.size ∧ r.write = l.write) ∧
+      r.stride = l.stride ∧ (l.write = true → r.write = true)) ∧
+  (∀ l ∈ q.ptrs, ∃ r ∈ p.ptrs, argVal a l.base = .ref r.base.id ∧ r.size = l.size ∧ (l.write = true → r.write = true)) ∧
   ∀ l ∈ handles q.slices q.ptrs, ∀ r ∈ handles q.slices q.ptrs,
     l.1 ≠ r.1 → (l.2 = true ∨ r.2 = true) →
     ∃ x ∈ handles p.slices p.ptrs, ∃ y ∈ handles p.slices p.ptrs,
@@ -105,10 +107,10 @@ theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
     exact he.distinct x hx y hy neq w
   · intro l hl
     obtain ⟨r,hr,rb,rc,stride,wr⟩ := ss l hl
-    obtain ⟨nb,nc,hc',mem⟩ := he.slices r hr
+    obtain ⟨nb,nc,hc',g,hg,base,len,live,free,perm⟩ := he.slices r hr
     refine ⟨(fwd nb rb).1,(fwd nc rc).1,?_⟩
-    rw [(fwd nb rb).2,(fwd nc rc).2,← stride,← wr]
-    exact ⟨hc',mem⟩
+    rw [(fwd nb rb).2,(fwd nc rc).2,← stride]
+    exact ⟨hc',g,hg,base,len,live,free,perm ∘ wr⟩
   · intro arg ha
     obtain ⟨fit,init⟩ := args arg ha
     have := he.stack.2.1
@@ -116,10 +118,10 @@ theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
     exact ⟨by omega,hasInit_sound h init⟩
   · intro l hl
     obtain ⟨r,hr,rb,size,wr⟩ := ps l hl
-    obtain ⟨nb,mem⟩ := he.ptrs r hr
+    obtain ⟨nb,g,hg,base,len,live,free,perm⟩ := he.ptrs r hr
     refine ⟨(fwd nb rb).1,?_⟩
-    rw [(fwd nb rb).2,← size,← wr]
-    exact mem
+    rw [(fwd nb rb).2,← size]
+    exact ⟨g,hg,base,len,live,free,perm ∘ wr⟩
 
 /-- The callee may overwrite caller-saved registers, but no byte at or above
     the SP at the call. Initialized bytes, spilled slots and bounds remain. -/
@@ -188,15 +190,35 @@ theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
     · exact val
     · intro i hi; exact (same _ (by omega) (by omega)).1
 
+/-- A floor above a ceiling. No execution reaches such a state. -/
+def infeasible (es : List DiffEdge) : Bool := es.any fun d => match cval d.lhs with
+  | some k => upper es d.rhs < k + d.offset
+  | none => false
+
+theorem infeasible_sound {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (no : infeasible es = true) : False := by
+  obtain ⟨d,hd,no⟩ := List.any_eq_true.mp no
+  have le := h d hd
+  have top := upper_sound h d.rhs
+  unfold DiffEdge.holds at le
+  split at no
+  · rename_i k hk
+    rw [cval_sound e ν hk] at le
+    simp only [decide_eq_true_eq] at no
+    omega
+  · contradiction
+
 /-- `implies a b`: every state described by `a` is described by `b`. -/
 def implies (a b : Abs) : Bool :=
-  a.locals == b.locals && a.pairs == b.pairs && regs.all (fun r => b.reg r == .top || a.reg r == b.reg r) &&
+  (a.locals == b.locals && a.pairs == b.pairs && regs.all (fun r => b.reg r == .top || a.reg r == b.reg r) &&
   (b.cmp == none || a.cmp == b.cmp) && a.init &&& b.init == b.init &&
   (a.mem == b.mem || b.mem.all (fun m => a.mem.contains m)) &&
-  b.edges.all (fun d => (a.edges.any fun c => decide (c = d)) || prove a.edges d.lhs d.rhs d.offset)
+  b.edges.all (fun d => (a.edges.any fun c => decide (c = d)) || prove a.edges d.lhs d.rhs d.offset)) ||
+    infeasible a.edges
 
 theorem implies_sound (h : Holds im e ν a s) {b : Abs} (ok : implies a b = true) : Holds im e ν b s := by
-  simp only [implies,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,List.all_eq_true,List.contains_iff_mem] at ok
+  rcases Bool.or_eq_true_iff.mp ok with ok | no
+  case inr => exact (infeasible_sound h.edges no).elim
+  simp only [Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,List.all_eq_true,List.contains_iff_mem] at ok
   obtain ⟨⟨⟨⟨⟨⟨locals,pairs⟩,reg⟩,cmp⟩,init⟩,mem⟩,edges⟩ := ok
   refine ⟨?_,?_,?_,h.stack,?_,?_,h.ro,h.platform,?_,h.caller,h.vec,?_⟩
   · intro r hr
@@ -289,7 +311,7 @@ theorem known_sound (h : Holds im e ν a s) {c} (ok : known a c = true) : s.nzcv
   · rfl
 
 def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) := do
-  let a := prep pc i a₀
+  let a := prep p pc i a₀
   let jump := fun (d : Int) (b : Abs) => do
     guard (0 ≤ (pc : Int) + d)
     return (((pc : Int)+d).toNat, b)
@@ -385,36 +407,59 @@ private def compact (a : Abs) : Abs := Id.run do
     else es := es.filter fun d => d.lhs != g && d.rhs != g
   return {a with reg, edges := es}
 
-private def join (pc : Nat) (widen : Bool) (f : Fix) (a : Abs) : Fix := Id.run do
+/-- `prove` looks up the constant floor of a word directly, so state the floors
+    that follow through other words. -/
+private def settle (a : Abs) : Abs := Id.run do
+  let mut es := a.edges
+  if infeasible es then return a
+  for d in a.edges do
+    if let some k := cval d.lhs then
+      for (r,m) in reach a.edges d.lhs do
+        if (cval r).isNone && lower es r < k+m && prove a.edges (constId (k+m)) r 0 then es := ⟨constId (k+m),r,0⟩ :: es
+  return {a with edges := es}
+
+private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Abs) : Fix := Id.run do
   let (b,phi) := f
   let a := bindAll phi a
   let locs := (regs.filter fun r => ![Arm64Reg.sp,.xzr,.x18].contains r).map Loc.reg ++ b.mem.map (Loc.stack ·.1)
-  let diff := if widen then [] else locs.filter fun l =>
+  let diff := locs.filter fun l =>
     let x := locVal a l
     let y := locVal b l
     x != y && scalar x && scalar y
   let new := (diff.take (60-phi.length)).zipIdx.map fun (l,i) => (ghostAt pc (2+phi.length+i),l)
   let a := bindAll new a
   let b := bindAll new b
-  let mut cands := b.edges
-  if !widen then
-    cands := cands ++ a.edges
+  -- Widening keeps old bounds only.
+  let mut cands := if widen then b.edges else b.edges ++ a.edges
+  if !new.isEmpty then
     let anchors := ((a.edges ++ b.edges).flatMap fun d => [d.lhs,d.rhs]).eraseDups.filter fun i => i%8 != 4
     for (g,_) in new do
       let hi := max (upper a.edges (8*g)) (upper b.edges (8*g))
       let lo := min (lower a.edges (8*g)) (lower b.edges (8*g))
       cands := (if hi < 2^64-1 then [⟨8*g,constId hi,0⟩] else []) ++ (if lo > 0 then [⟨constId lo,8*g,0⟩] else []) ++
-        cands ++ anchors.flatMap fun r => [⟨8*g,r,0⟩,⟨r,8*g,0⟩]
+        cands ++ anchors.flatMap fun r => [⟨8*g,r,1⟩,⟨r,8*g,1⟩,⟨8*g,r,0⟩,⟨r,8*g,0⟩]
+  let both := fun (d : DiffEdge) => prove a.edges d.lhs d.rhs d.offset && prove b.edges d.lhs d.rhs d.offset
+  -- A bound implied through an edge that fails here must be stated directly,
+  -- and a constant ceiling that grew falls back to a constant of the program.
+  let failed := b.edges.filter (!both ·)
+  let through := b.edges.filterMap fun d =>
+    if failed.any fun f => f.lhs == d.lhs || f.lhs == d.rhs then some d.lhs else none
+  cands := cands ++ (through.eraseDups.flatMap fun l => (reach b.edges l).map fun m => ⟨l,m.1,m.2⟩) ++
+    failed.filterMap fun d => if (cval d.rhs).isNone then none else
+      let hi := max (upper a.edges d.lhs) (upper b.edges d.lhs)
+      (limits.find? (hi ≤ ·)).map fun k => ⟨d.lhs,constId k,0⟩
   let mut es : List DiffEdge := []
   for d in cands do
-    if prove a.edges d.lhs d.rhs d.offset && prove b.edges d.lhs d.rhs d.offset then es := insertEdge es d
+    if both d then es := insertEdge es d
   let c : Abs := {b with
     reg := fun r => if a.reg r == b.reg r then b.reg r else .top
     cmp := if a.cmp == b.cmp then b.cmp else none
     init := a.init &&& b.init
     mem := b.mem.filter fun m => a.mem.contains m
     edges := es}
-  return (compact c, phi ++ new)
+  -- An edge composed through a dead ghost can be out of reach of `prove`.
+  let c := compact (settle c)
+  return ({c with edges := c.edges.filter both}, phi ++ new)
 
 /-- Where an instruction can continue, ignoring its operands. -/
 private def exits (code : Array Arm64Insn) (pc : Nat) : List Nat :=
@@ -446,52 +491,73 @@ def inferGraph (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : G
   let mut tab : Array (List Fix) := Array.replicate n []
   let mut todo : Array (List Abs) := Array.replicate n []
   let mut joins : Array Nat := Array.replicate n 0
+  let mut limits : List Nat := []
+  for i in [start:stop] do
+    if let (some (.cmpImm _ _ k),some (.bCond c _)) := (code[i]?,code[i+1]?) then
+      let k := k.toNat
+      if limits.length < 32 && [Arm64Cond.lo,.hs,.ls,.hi].contains c then limits := (k-1) :: k :: limits
+  limits := limits.eraseDups.mergeSort ++ [2^32-1]
   todo := todo.setIfInBounds 0 [{}]
-  let mut pc := 0
-  for _ in [:128*n+128] do
-    if pc ≥ n then break
-    let arrivals := todo[pc]!
-    todo := todo.set! pc []
-    let mut fresh : List Fix := []
-    if meets pc then
-      let mut here := tab[pc]!
-      for a in arrivals.reverse do
-        if here.any fun f => implies (bindAll f.2 a) f.1 then continue
-        let limit := if heads[pc]! then 1 else 4
-        let f : Fix := match here with
-          | old :: _ => if here.length ≥ limit && old.1.locals == a.locals && old.1.pairs == a.pairs then
-              join (start+pc) (joins[pc]! ≥ 4) old a else (compact a,[])
-          | [] => (compact a,[])
-        joins := joins.modify pc (· + if here.length ≥ limit then 1 else 0)
-        let stale := fun (g : Fix) => implies (bindAll f.2 g.1) f.1
-        here := f :: here.filter (!stale ·)
-        fresh := f :: fresh.filter (!stale ·)
-      tab := tab.set! pc here
-    else fresh := arrivals.map fun a => (compact a,[])
-    let mut next := pc+1
-    for f in fresh do
-      for (t,b) in (inspect p code (start+pc,f.1)).getD [] do
-        if start ≤ t && t < stop then
-          todo := todo.modify (t-start) (b :: ·)
-          next := min next (t-start)
-    pc := next
-    for _ in [pc:n] do
-      if pc < n && todo[pc]!.isEmpty then pc := pc+1 else break
-  -- Spread the fixed point over the straight-line code between meeting points.
-  let mut work := (List.range n).filter fun k => !tab[k]!.isEmpty
-  for _ in [:2*n] do
-    match work with
-    | [] => break
-    | k :: rest =>
-      let mut reached : List Nat := []
-      for f in tab[k]! do
-        for (t,b) in (inspect p code (start+k,f.1)).getD [] do
-          if start ≤ t && t < stop && !meets (t-start) then
-            let t := t-start
-            tab := tab.modify t ((compact b,[]) :: ·)
-            if !reached.contains t then reached := t :: reached
-      work := reached ++ rest
-  return ⟨start,tab⟩
+  -- A wider state replaces those it covers. Coverage is not transitive, so an
+  -- arrival that only a replaced state covered is queued again.
+  let mut replaced : Array Bool := Array.replicate n false
+  let mut full := tab
+  for _ in [:8] do
+    let mut pc := 0
+    for _ in [:128*n+128] do
+      if pc ≥ n then break
+      let arrivals := todo[pc]!
+      todo := todo.set! pc []
+      let mut fresh : List Fix := []
+      if meets pc then
+        let mut here := tab[pc]!
+        for a in arrivals.reverse do
+          let live := here.filter fun f => !infeasible f.1.edges
+          if here.any fun f => implies (bindAll f.2 a) f.1 then continue
+          let limit := if heads[pc]! then 1 else 4
+          let f : Fix := match live with
+            | old :: _ => if here.length ≥ limit && old.1.locals == a.locals && old.1.pairs == a.pairs then
+                join limits (start+pc) (heads[pc]! && joins[pc]! ≥ 4) old a else (compact (settle a),[])
+            | [] => (compact (settle a),[])
+          joins := joins.modify pc (· + if here.length ≥ limit then 1 else 0)
+          let stale := fun (g : Fix) => implies (bindAll f.2 g.1) f.1
+          if here.any stale then replaced := replaced.set! pc true
+          here := f :: here.filter (!stale ·)
+          fresh := f :: fresh.filter (!stale ·)
+        tab := tab.set! pc here
+      else fresh := arrivals.map fun a => (compact a,[])
+      let mut next := pc+1
+      for f in fresh do
+        for (t,b) in (inspect p code (start+pc,f.1)).getD [] do
+          if start ≤ t && t < stop then
+            todo := todo.modify (t-start) (b :: ·)
+            next := min next (t-start)
+      pc := next
+      for _ in [pc:n] do
+        if pc < n && todo[pc]!.isEmpty then pc := pc+1 else break
+    -- Spread the fixed point over the straight-line code between meeting points.
+    full := tab
+    let mut missed := false
+    let mut work := (List.range n).filter fun k => !tab[k]!.isEmpty
+    for _ in [:2*n] do
+      match work with
+      | [] => break
+      | k :: rest =>
+        let mut reached : List Nat := []
+        for f in full[k]! do
+          for (t,b) in (inspect p code (start+k,f.1)).getD [] do
+            if start ≤ t && t < stop then
+              let t := t-start
+              if meets t then
+                if replaced[t]! && !(tab[t]!.any fun f => implies (bindAll f.2 b) f.1) then
+                  todo := todo.modify t (b :: ·)
+                  missed := true
+              else
+                full := full.modify t ((compact b,[]) :: ·)
+                if !reached.contains t then reached := t :: reached
+        work := reached ++ rest
+    if !missed then break
+  return ⟨start,full⟩
 
 /-- Check the complete zero-fill contract, including unused array elements.
     The per-access initialized-byte invariant is checked independently. -/

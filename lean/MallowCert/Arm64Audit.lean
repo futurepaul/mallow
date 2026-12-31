@@ -307,6 +307,92 @@ run_cmd do
     unless arm64_certify packed [] #[i,.ret] == good do throwError "packed caller argument: {repr i}"
   logInfo "Caller stack slices, spill slots and packed arguments passed"
 
+-- A call grants the callee at most what the caller holds. The callee is then
+-- checked against its own parameters, so a write still needs its own `mut`.
+open Lean in
+run_cmd do
+  let read : Arm64Insn := .mem (.ldr .w32) .x4 .x0 (.scaled 0)
+  let write : Arm64Insn := .mem (.str .w32) .xzr .x0 (.scaled 0)
+  let certify := fun (own : List Slice × List PtrGrant) (asks : List Slice × List PtrGrant) (args : List Arm64Insn) (op : Arm64Insn) =>
+    let caller := #[Arm64Insn.stp .x29 .x30] ++ args.toArray ++ #[.bl "g",.ldp .x29 .x30,.ret]
+    let body := #[Arm64Insn.cmpImm .w64 .x1 0,.bCond .hi 2,.ret,op,.ret]
+    let g : ProcGrant := {
+      name := "g", exported := false, stackBytes := 0, slices := asks.1, ptrs := asks.2,
+      start := caller.size, stop := caller.size+body.size}
+    arm64_certify {name := "f", stackBytes := 16, slices := own.1, ptrs := own.2, stop := caller.size, targets := [g]} [] (caller ++ body)
+  let slice := fun (w : Bool) => ([Slice.mk (.reg .x0) (.reg .x1) 4 w],([] : List PtrGrant))
+  let ptr := fun (w : Bool) => (([] : List Slice),[PtrGrant.mk (.reg .x0) 4 w])
+  for (kind,grant) in [("slice",slice),("ptr",ptr)] do
+    for (own,asks,op,good) in [(false,false,read,true),(true,false,read,true),(true,true,read,true),(true,true,write,true),
+        (false,true,read,false),(false,true,write,false),(true,false,write,false),(false,false,write,false)] do
+      unless certify (grant own) (grant asks) [] op == good do
+        throwError "{kind}: caller mut {own}, callee mut {asks}, {repr op}: expected {good}"
+  -- Stride and extent stay exact, and only equal words forward a grant.
+  if certify (slice true) ([⟨.reg .x0,.reg .x1,8,false⟩],[]) [] read || certify (ptr true) ([],[⟨.reg .x0,8,false⟩]) [] read ||
+      certify (slice true) (slice false) [.addImm false .w64 .x1 .x1 1] read then
+    throwError "a downgraded grant changed its extent"
+  -- One writable slice may serve two readers, but not a reader and a writer.
+  let twice := fun (v w : Bool) => certify (slice true) ([⟨.reg .x0,.reg .x1,4,v⟩,⟨.reg .x2,.reg .x3,4,w⟩],[])
+    [.mov .w64 .x2 .x0,.mov .w64 .x3 .x1] read
+  unless twice false false && !twice true false && !twice false true && !twice true true do
+    throwError "aliased arguments of a call"
+  logInfo "Call grants: a read-only parameter takes a writable argument, never the other way round"
+
+-- What a guard, a select or a second name teaches about a word. Every accepted
+-- body stands next to the smallest change that makes it unsafe.
+open Lean in
+run_cmd do
+  let bytes : List Slice := [⟨.reg .x0,.reg .x1,1,false⟩]
+  let four : List PtrGrant := [⟨.reg .x0,4,false⟩]
+  let load := fun (m : R) => Arm64Insn.mem .ldrb .x9 .x0 (.index m false)
+  -- The body goes on only when the condition holds. Otherwise it returns.
+  let needs := fun (c : Arm64Cond) => [Arm64Insn.bCond c 2,.ret]
+  let small := fun (m : R) => [Arm64Insn.cmpImm .w64 m 4] ++ needs .lo
+  let certify := fun (slices : List Slice) (ptrs : List PtrGrant) (body : List Arm64Insn) =>
+    arm64_certify {name := "f", stackBytes := 0, slices, ptrs} [] (body ++ [Arm64Insn.ret]).toArray
+  let sum : Arm64Insn := .addShift .w64 .x8 .x2 .x3 0
+  let next : Arm64Insn := .addImm false .w64 .x8 .x2 1
+  let one : Arm64Insn := .movz .w64 .x3 1 0
+  let pick := fun (c : Arm64Cond) (n m : R) (op : Alu) =>
+    [one,.cmp .w64 .x1 .x3,.csel .w64 .x4 n m c,.alu op .w64 .x0 .x0 .x4]
+  let checks : List (String × Bool × Bool) := [
+    ("sum below a constant",certify [] four ([sum,.cmpImm .w64 .x8 4] ++ needs .lo ++ [load .x8]),true),
+    ("sum up to a constant",certify [] four ([sum,.cmpImm .w64 .x8 4] ++ needs .ls ++ [load .x8]),false),
+    ("possibly wrapped index",certify bytes [] ([next,.cmp .w64 .x8 .x1] ++ needs .lo ++ [load .x8]),true),
+    ("operand of a wrapped index",certify bytes [] ([next,.cmp .w64 .x8 .x1] ++ needs .lo ++ [load .x2]),false),
+    ("divide by a positive word",certify [] [] ([.cmpImm .w64 .x1 0] ++ needs .gt ++ [.alu .sdiv .w64 .x0 .x0 .x1]),true),
+    ("divide by a positive W word",certify [] [] ([.mov .w32 .x1 .x1,.cmpImm .w64 .x1 0] ++ needs .gt ++
+      [.alu .sdiv .w64 .x0 .x0 .x1]),true),
+    ("divide by zero or more",certify [] [] ([.cmpImm .w64 .x1 0] ++ needs .ge ++ [.alu .sdiv .w64 .x0 .x0 .x1]),false),
+    ("divide by a negative word",certify [] [] ([.cmpImm .w64 .x1 0] ++ needs .lt ++ [.alu .sdiv .w64 .x0 .x0 .x1]),false),
+    ("divide by an unsigned maximum",certify [] [] (pick .hi .x1 .x3 .udiv),true),
+    ("unsigned maximum of the other order",certify [] [] (pick .hi .x3 .x1 .udiv),false),
+    ("divide by an unsigned minimum",certify [] [] (pick .lo .x1 .x3 .udiv),false),
+    ("minus one is an unsigned maximum",certify [] [] (pick .hi .x1 .x3 .sdiv),false),
+    ("signed divide by a signed maximum",certify [] [] (pick .gt .x1 .x3 .sdiv),true),
+    ("signed divide by a signed minimum",certify [] [] (pick .lt .x1 .x3 .sdiv),false),
+    ("divide by a bounded sum",certify [] [] ([.cmpImm .w64 .x1 455] ++ needs .ls ++
+      [.addImm false .w64 .x2 .x1 38,.alu .udiv .w64 .x0 .x0 .x2]),true),
+    ("divide by a sum that may wrap",certify [] [] [.addImm false .w64 .x2 .x1 38,.alu .udiv .w64 .x0 .x0 .x2],false),
+    ("W divide by a nonzero W word",certify [] [] [.madd true .w32 .x2 .x1 .x1 .x0,.cbnz .w64 .x2 2,.ret,
+      .alu .udiv .w32 .x0 .x0 .x2],true),
+    ("W divide by a nonzero X word",certify [] [] [.madd true .w64 .x2 .x1 .x1 .x0,.cbnz .w64 .x2 2,.ret,
+      .alu .udiv .w32 .x0 .x0 .x2],false),
+    ("two bounded parts of an index",certify bytes [] (small .x2 ++ small .x3 ++ [.cmpImm .w64 .x1 7] ++ needs .hs ++
+      [sum,load .x8]),true),
+    ("two bounded parts past the end",certify bytes [] (small .x2 ++ small .x3 ++ [.cmpImm .w64 .x1 6] ++ needs .hs ++
+      [sum,load .x8]),false),
+    ("sum computed again after its guard",certify bytes [] (small .x2 ++ small .x3 ++ [sum,.cmp .w64 .x8 .x1] ++ needs .lo ++
+      [.addShift .w64 .x7 .x2 .x3 0,load .x7]),true),
+    ("another sum after that guard",certify bytes [] (small .x2 ++ small .x3 ++ [sum,.cmp .w64 .x8 .x1] ++ needs .lo ++
+      [.addShift .w64 .x7 .x2 .x2 0,load .x7]),false)]
+  for (name,got,good) in checks do
+    unless got == good do throwError m!"{name}: expected {good}"
+  -- Only a floor strictly above a ceiling rules a state out.
+  let between := fun (lo hi : Nat) => infeasible [⟨constId lo,8*ghost0,0⟩,⟨8*ghost0,constId hi,0⟩]
+  unless between 2 1 && !between 1 1 && !between 0 1 && !infeasible [] do throwError "infeasible states"
+  logInfo m!"Bounds of guards, selects and sums: {checks.length} bodies decided as expected"
+
 example := @arm64_const_time_sound
 example := @arm64_checkObject_const_time_sound
 example := @checkArm64ObjectStatus_const_time

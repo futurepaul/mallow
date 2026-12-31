@@ -167,6 +167,58 @@ pub struct TypeNode {
     pub span: mallow.diag.Span
 }
 
+/// Ownership-carrying type constructors.
+@derive(Copy, Eq, Show)
+pub enum HandleKind {
+    Own
+    Shared
+    ChannelTx
+    ChannelRx
+}
+
+pub fn HandleKind.name(k: HandleKind) -> str {
+    match k {
+        .Own => "own"
+        .Shared => "shared"
+        .ChannelTx => "channel_tx"
+        .ChannelRx => "channel_rx"
+    }
+}
+
+pub fn HandleKind.parse(name: str) -> Option<HandleKind> {
+    if name == "own" { return .Some(.Own) }
+    if name == "shared" { return .Some(.Shared) }
+    if name == "channel_tx" { return .Some(.ChannelTx) }
+    if name == "channel_rx" { return .Some(.ChannelRx) }
+    .None
+}
+
+/// A decoded handle type. `elem` is canonical type text.
+@derive(Eq, Show)
+pub struct HandleType {
+    pub kind: HandleKind
+    pub is_mut: bool
+    pub elem: str
+}
+
+/// Decode canonical type text such as `mut channel_tx<own<FrameBuf>>`.
+///
+/// The parser stores a handle type as `TypeKind.Named` holding this text. Only
+/// the ownership checker understands it. Every other stage sees an unknown type
+/// name and rejects the module (E0301), so an unchecked handle never compiles.
+/// The text holds no arena index, so it survives module merging unchanged.
+pub fn HandleType.parse(text: str) -> Option<HandleType> {
+    let is_mut = text.starts_with("mut ")
+    let start: u64 = if is_mut { 4 } else { 0 }
+    let open: Option<u64> = try text.find("<")
+    let .Some(lt) = open else { return .None }
+    if lt < start || !text.ends_with(">") { return .None }
+    let head: view str = text[start..lt]
+    let .Some(kind) = HandleKind.parse(head.to_owned()) else { return .None }
+    let elem: view str = text[(lt + 1)..(text.len() - 1)]
+    .Some(HandleType { kind, is_mut, elem: elem.to_owned() })
+}
+
 /// Binary operators.
 @derive(Copy, Eq, Show)
 pub enum BinOp {
@@ -287,6 +339,9 @@ pub struct NamedArg {
 }
 
 /// Expression node stored in `Module.exprs`.
+/// Surface forms without a node of their own are calls to a dotted name, which
+/// no source identifier can spell: `.slice`, `.raw`, `.move` for `move x`, and
+/// `.some` for the condition `expr is .Some(x)`.
 pub enum ExprKind {
     IntLit { value: u64, raw: str }
     FloatLit(str)
@@ -447,6 +502,8 @@ pub struct EnumDecl {
 
 /// Procedure parameter.
 pub struct Param {
+    /// `move x: own<T>`: the callee takes ownership.
+    pub is_move: bool = false
     pub name: str
     pub ty: TypeId
     pub span: mallow.diag.Span
@@ -511,6 +568,8 @@ pub struct DistinctTypeDef {
 }
 
 pub struct ProtocolTransition {
+    /// Role that performs the transition. Empty when the protocol declares no roles.
+    pub actor: str = ""
     pub name: str
     pub from_state: str
     pub to_state: str
@@ -526,12 +585,24 @@ pub struct ProtocolInvariant {
     pub span: mallow.diag.Span
 }
 
+/// `State { Role: rw }`. A role without an entry has no access in that state.
+pub struct ProtocolPermission {
+    pub state: str
+    pub role: str
+    pub writable: bool
+    pub span: mallow.diag.Span
+}
+
 pub enum ProtocolLiveness {
     NoDeadlock
     AlwaysCanReach(str)
 }
 
 pub struct ProtocolDecl {
+    pub roles: Vec<str> = []
+    pub permissions: Vec<ProtocolPermission> = []
+    /// States a slot may rest in for good. Empty means the protocol must cycle.
+    pub terminal: Vec<str> = []
     pub name: str
     pub slots: u32
     pub states: Vec<str>

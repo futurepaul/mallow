@@ -15,8 +15,10 @@ pub struct Guest {
     pub elf: Vec<u8>
 }
 
-/// Code that Lean accepted for calls of one shape. Only `verify_guest` makes one.
-pub struct VerifiedCode {
+/// Code that Lean accepted for calls of one shape. Only `verify_elf_bytes` and
+/// `verify_guest` make one, so whatever takes a `VerifiedText` cannot be given
+/// code that Lean has not seen.
+pub struct VerifiedText {
     priv text: Vec<u8>
     priv entry_offset: u64
     priv shape: CallShape
@@ -43,18 +45,31 @@ pub fn Guest.build(mallow: str, source: str, entry: str, shape: CallShape, out_d
     Guest { policy: contract_policy(entry, shape, cert), cert, elf: std.sys.Fs.read(object)? }
 }
 
-/// Have Lean check a guest in this process, then find its code. This has no
-/// access to `Linux`, so a refused guest cannot reach a memfd.
+/// Have Lean check an ELF64 object and its certificate in this process, then
+/// take out its code. Trusts neither, and needs no file and no system call.
+///
+/// The policy is not an input. It is built here from `shape`, the call the tab
+/// will make, and from `symbol`, the one export the object must have.
 ///
 /// Lean proves memory safety, bounded stack use and that saved registers
 /// survive. It proves neither the result nor that the code terminates.
-pub fn verify_guest(guest: Guest, entry: str, shape: CallShape) -> VerifiedCode needs { LeanCert } fails { JitError } {
+pub fn verify_elf_bytes(elf: [u8], cert: [u8], shape: CallShape, symbol: str) -> Result<VerifiedText, JitError> needs { LeanCert } {
+    try check_elf(elf, cert, shape, symbol)
+}
+
+priv fn check_elf(elf: [u8], cert: [u8], shape: CallShape, symbol: str) -> VerifiedText needs { LeanCert } fails { JitError } {
     if LeanCert.abi_version() != 1 { fail .Rejected { reason: "unknown Lean bridge version" } }
-    if guest.policy != contract_policy(entry, shape, guest.cert) { fail .WrongContract { entry: entry.clone() } }
-    let status = LeanCert.check_object(guest.policy, guest.cert, guest.elf)
+    let status = LeanCert.check_object(contract_policy(symbol, shape, cert), cert, elf)
     if status != 0 { fail .Rejected { reason: lean_error(status) } }
-    let code = find_code(guest.elf, entry)?
-    VerifiedCode { text: guest.elf.slice(code.start, code.start + code.size), entry_offset: code.entry_offset, shape }
+    let code = find_code(elf, symbol)?
+    VerifiedText { text: elf[code.start..code.start + code.size].to_vec(), entry_offset: code.entry_offset, shape }
+}
+
+/// `verify_elf_bytes` for a guest, whose own policy must be the same contract.
+/// This has no access to `Linux`, so a refused guest cannot reach a memfd.
+pub fn verify_guest(guest: Guest, entry: str, shape: CallShape) -> VerifiedText needs { LeanCert } fails { JitError } {
+    if guest.policy != contract_policy(entry, shape, guest.cert) { fail .WrongContract { entry: entry.clone() } }
+    check_elf(guest.elf, guest.cert, shape, entry)?
 }
 
 // Read on the checking thread, before the next check.
@@ -65,22 +80,27 @@ priv fn lean_error(status: u32) -> str needs { LeanCert } {
     std.text.from_utf8_lossy(text.view_of()[0..size])
 }
 
-/// Copy verified code into a new memfd and lock it. From then on no process
-/// can change the bytes, including this one.
-pub fn seal_code(code: VerifiedCode) -> SealedCode needs { Linux } fails { JitError } {
+// Fill a memfd from its start, then lock it. From then on no process can change
+// the bytes, including this one.
+priv fn write_and_seal(fd: i64, bytes: [u8]) needs { Linux } fails { JitError } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let wrote = check_sys("pwrite64", Linux.pwrite(fd, bytes[done..bytes.len()], done))?
+        if wrote == 0 { fail .Syscall { call: "pwrite64", errno: 0 } }
+        done += wrote
+    }
+    let _ = check_sys("fcntl(F_ADD_SEALS)", Linux.fcntl(fd, F_ADD_SEALS, ALL_SEALS))?
+}
+
+/// Copy verified code into a new memfd and lock it.
+pub fn seal_code(code: VerifiedText) -> SealedCode needs { Linux } fails { JitError } {
     let made = Linux.memfd_create(c"mallow_jit", MFD_CLOEXEC | MFD_ALLOW_SEALING)
     let sealed = SealedCode {
         fd: check_sys("memfd_create", made)?.to_i64(), size: code.text.len()
         entry_offset: code.entry_offset, shape: code.shape
     }
     errdefer SealedCode.close(move sealed)
-    let done: u64 = 0
-    while done < code.text.len() {
-        let wrote = check_sys("write", Linux.write(sealed.fd, code.text.view_of()[done..code.text.len()]))?
-        if wrote == 0 { fail .Syscall { call: "write", errno: 0 } }
-        done += wrote
-    }
-    let _ = check_sys("fcntl(F_ADD_SEALS)", Linux.fcntl(sealed.fd, F_ADD_SEALS, ALL_SEALS))?
+    write_and_seal(sealed.fd, code.text)?
     sealed
 }
 

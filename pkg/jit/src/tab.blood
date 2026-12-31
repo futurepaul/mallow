@@ -11,12 +11,21 @@ pub linear struct MappedCode {
     priv shape: CallShape
 }
 
-/// Lock this process down for good. `filter` comes from `build_filter`.
+/// The tab's side of its code slots: readable, executable and never writable
+/// here. A slot is empty until the broker publishes code in it.
+pub linear struct CodeSlots {
+    priv slot_bytes: u64
+    priv count: u64
+    priv bases: [u64; 256] // MAX_SLOTS. 0 once `take` has handed the slot out.
+}
+
+/// Lock this process down for good. `filter` comes from `build_zero_exec_filter`
+/// or `build_filter`.
 ///
 /// Call it before starting any thread. The filter covers the calling thread and
-/// what it starts later, not threads that already run. First close every
-/// descriptor the tab should not have: the filter blocks opening files, but not
-/// mapping one that is already open.
+/// what it starts later, not threads that already run. First map the
+/// `CodeSlots`, and close every descriptor the tab should not have: the filter
+/// blocks opening files, but not using one that is already open.
 pub fn enter_sandbox(filter: [u8]) needs { Linux } fails { JitError } {
     let _ = check_sys("prctl(PR_SET_NO_NEW_PRIVS)", Linux.no_new_privs())?
     let _ = check_sys("prctl(PR_SET_SECCOMP)", Linux.seccomp(filter))?
@@ -58,4 +67,61 @@ pub fn MappedCode.call_slice_u8(code: MappedCode, bytes: [u8]) -> u64 needs { Li
 pub fn MappedCode.unmap(move code: MappedCode) needs { Linux } {
     let MappedCode { base, size, .. } = move code
     let _ = Linux.munmap(base, size)
+}
+
+/// Before `enter_sandbox`: map every slot that `SlotPool.send` offers, and close
+/// the descriptors. Refuses one that can write to its slot.
+///
+/// The mappings are shared, not private. The kernel therefore shows the code the
+/// broker writes later, and refuses to make them writable.
+pub fn CodeSlots.recv(sock: i64) -> CodeSlots needs { Linux } fails { JitError } {
+    let slots = CodeSlots { slot_bytes: 0, count: 0, bases: [0; 256] }
+    errdefer CodeSlots.unmap(move slots)
+    let count: u64 = 1
+    while slots.count < count {
+        let message = Message.recv(sock)?
+        let .Some(fd) = message.fd else { fail .BadMessage }
+        defer Linux.close(fd)
+        if slots.count == 0 {
+            slots.slot_bytes = message.words[0]
+            count = message.words[1]
+        }
+        if message.words[0] != slots.slot_bytes || message.words[1] != count || count == 0 || count > MAX_SLOTS { fail .BadMessage }
+        if check_sys("fcntl(F_GETFL)", Linux.fcntl(fd, F_GETFL, 0))? & O_ACCMODE != 0 { fail .WritableSlot }
+        slots.bases[slots.count] = check_sys("mmap", Linux.mmap(slots.slot_bytes, PROT_READ | PROT_EXEC, MAP_SHARED, fd))?
+        slots.count += 1
+    }
+    slots
+}
+
+/// Wait for the broker to say that a slot has code.
+pub fn ReadySlot.recv(sock: i64) -> ReadySlot needs { Linux } fails { JitError } {
+    let message = Message.recv(sock)?
+    if message.fd is .Some(fd) {
+        let _ = Linux.close(fd)
+        fail .BadMessage
+    }
+    let .Some(shape) = CallShape.from_tag(message.words[2]) else { fail .BadMessage }
+    ReadySlot { slot: message.words[0], entry_offset: message.words[1], shape }
+}
+
+/// Turn a published slot into code to call. Makes no system call, so it works in
+/// a tab that can no longer map anything executable.
+///
+/// The tab has no descriptor left to check the seals with. It relies on the
+/// broker to send a `ReadySlot` only after `SlotPool.publish` returned it.
+pub fn CodeSlots.take(mut slots: CodeSlots, ready: ReadySlot) -> MappedCode fails { JitError } {
+    let ReadySlot { slot, entry_offset, shape } = ready
+    if slot >= slots.count { fail .NoSuchSlot { slot } }
+    if entry_offset >= slots.slot_bytes { fail .BadMessage }
+    let base = slots.bases[slot]
+    if base == 0 { fail .SlotUsed { slot } }
+    slots.bases[slot] = 0
+    MappedCode { base, size: slots.slot_bytes, entry: base + entry_offset, shape }
+}
+
+/// Unmap the slots that `take` has not handed out.
+pub fn CodeSlots.unmap(move slots: CodeSlots) needs { Linux } {
+    let CodeSlots { slot_bytes, count, bases } = move slots
+    for slot in 0..count { if bases[slot] != 0 { let _ = Linux.munmap(bases[slot], slot_bytes) } }
 }

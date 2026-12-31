@@ -110,13 +110,18 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
       if !l.backOK p path s then
         if !l.kept s then return ← failAt "loop modifies a preserved register"
         return ← failAt "loop stride, guard or no-wrap bound not proven"
-      return ⟨[l.id],none,0,[]⟩
+      return l.returned s
     if let some l := suggest m pc n s then
       let .jump dest := act | return ← failAt "unsupported loop header"
       if !(l.pc == pc && l.id == n && l.entryOK s) then return ← failAt "loop entry invariant failed"
-      return closeLoop n (← go dest l.header (l.facts ++ path) (l :: lp))
+      let some r := closeLoop l (← go dest l.header (l.facts ++ path) (l :: lp))
+        | return ← failAt "synchronization inside loop, nested in a loop whose iterations differ between lanes"
+      return r
     match act with
-    | .fault => failAt "unsupported or invalid instruction"
+    | .fault =>
+      if (m.code[pc]?).any PtxInsn.collective && m.threads % 32 != 0 then
+        failAt s!"warp instruction needs a workgroup of full warps, not {m.threads} threads"
+      else failAt "unsupported or invalid instruction"
     | .ret => return ⟨[],some .done,0,[]⟩
     | .assign d x => go (pc+1) (put s d (record n s d x)) path lp
     | .forget ds => go (pc+1) (fresh n s ds) path lp
@@ -129,7 +134,13 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
       return r
     | .sync ds =>
       let some r := pushSync pc (← go (pc+1) (fresh n s ds) path lp)
-        | return ← failAt "synchronization inside loop"
+        | return ← failAt "synchronization inside loop whose iterations differ between lanes"
+      return r
+    | .gather a ds =>
+      if !memoryOK m p path .shared .v4_u32 false (s a) then
+        return ← failAt "shared row bounds or 16-byte alignment not proven"
+      let some r := pushSync pc (← go (pc+1) (loaded n s ds) path lp)
+        | return ← failAt "synchronization inside loop whose iterations differ between lanes"
       return r
     | .mem w sp t a ds =>
       if !memoryOK m p path sp t w (s a) then return ← failAt "memory bounds, alignment or permissions not proven"

@@ -3348,6 +3348,12 @@ priv fn lower_call(
         return alloc_val(mut lo, "void", .Prim(.Void), false)
     }
     if atomic_arity(callee) is .Some(arity) { return lower_atomic(mut lo, callee, arity, args, sp) }
+    if callee == "u32x4" && args.len() == 4 || mma_fragment(callee).is_some() && !lo.index.proc_by_name.contains(callee) {
+        return lower_word_vector(mut lo, callee, args, sp)
+    }
+    if is_shared_row(callee) && !lo.index.proc_by_name.contains(callee) {
+        return lower_shared_row(mut lo, callee, args, sp)
+    }
     if (callee == "dp4a_i32" || callee == "dp4a_u32") && !lo.index.proc_by_name.contains(callee) {
         if !(lo.target is .Ptx) || args.len() != 3 {
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects (u32, u32, i32) on ptx"))
@@ -3468,6 +3474,97 @@ priv fn lower_atomic(
     }
     lo.cur_span = sp
     emit_op(mut lo, .Call { dst: .Some(dst), callee: callee.clone(), args: operands })
+    dst
+}
+
+/// Words in the A fragment of an INT8 tensor core product. B has half as many.
+pub fn mma_fragment(name: str) -> Option<u64> {
+    match name {
+        "mma_m16n8k16_s8" | "mma_m16n8k16_u8" => .Some(2)
+        "mma_m16n8k32_s8" | "mma_m16n8k32_u8" => .Some(4)
+        _ => .None
+    }
+}
+
+/// Builtins that build a `u32x4` from registers: `u32x4(x, y, z, w)` and the
+/// tensor core products. Vector operands are exact, words convert.
+priv fn lower_word_vector(
+    mut lo: ProcLowerer, callee: str, args: Vec<mallow.syntax.ExprId>, sp: mallow.diag.Span
+) -> ValId {
+    let dst = alloc_val(mut lo, "u4", .Prim(.U32x4), false)
+    if !(lo.proc_kind is .Gpu) {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee is only available inside `gpu proc`"))
+        return dst
+    }
+    let (usage, vectors): (str, u64) = match mma_fragment(callee) {
+        .Some(4) => ("$callee(c: u32x4, a: u32x4, b0: u32, b1: u32)", 2)
+        .Some(_) => ("$callee(c: u32x4, a0: u32, a1: u32, b0: u32)", 1)
+        .None => ("$callee(x: u32, y: u32, z: u32, w: u32)", 0)
+    }
+    if args.len() != 4 {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects `$usage`"))
+        return dst
+    }
+    let operands: Vec<ValId> = []
+    for i in 0..4 {
+        let v = lower_expr(mut lo, args[i])
+        check_distinct("", expr_tag(lo, args[i]), sp, mut lo.diags)
+        let want: IrType = if i < vectors { .Prim(.U32x4) } else { .Prim(.U32) }
+        let got = val_type(lo, v)
+        let fits = i >= vectors && (got is .Prim(.I32) || fits_context(lo, args[i], want))
+        if got != want && !fits {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects `$usage`, got '${got.display()}' for operand ${i + 1}"))
+            return dst
+        }
+        operands.push(convert(mut lo, v, want))
+    }
+    lo.cur_span = sp
+    emit_op(mut lo, .Call { dst: .Some(dst), callee: callee.clone(), args: operands })
+    dst
+}
+
+priv fn is_shared_row(name: str) -> bool {
+    name == "ld_shared_v4_u32" || name == "ldmatrix_m8n8_x4_b16"
+}
+
+/// Builtin and slot of a 16-byte shared load. Its IR callee names the slot,
+/// because a shared array has no register that could be an operand.
+pub fn shared_row_slot(callee: str) -> Option<(str, u32)> {
+    let parts = callee.split("@")
+    if parts.len() != 2 || !is_shared_row(parts[0]) { return .None }
+    let slot: Option<u32> = try std.num.parse_u32(parts[1])
+    let .Some(id) = slot else { return .None }
+    .Some((parts[0].clone(), id))
+}
+
+/// `ld_shared_v4_u32(tile, i)` and `ldmatrix_m8n8_x4_b16(tile, i)` load the 16
+/// bytes at element `i`. In the second, every lane names a row of the warp's
+/// four 8x8 matrices and receives its transposed fragment of each.
+priv fn lower_shared_row(
+    mut lo: ProcLowerer, callee: str, args: Vec<mallow.syntax.ExprId>, sp: mallow.diag.Span
+) -> ValId {
+    let dst = alloc_val(mut lo, "u4", .Prim(.U32x4), false)
+    let usage = "$callee(tile, i)` with `shared tile: [u32; N]"
+    if args.len() != 2 {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects `$usage`"))
+        return dst
+    }
+    let slot: Option<SlotId> = if lo.module.exprs[args[0].idx.to_u64()].kind is .Ident(name) {
+        lo.slot_by_name.get_cloned(name)
+    } else { .None }
+    let .Some(id) = slot else {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects a shared array: `$usage`"))
+        return dst
+    }
+    let tile = lo.slots[id.idx.to_u64()].clone()
+    let tag = lo.slot_distinct.get_cloned(id.idx) ?? ""
+    if !tile.is_shared || !(tile.ty is .Array { elem_label: "u32", elem_size: 4, .. }) || !tag.is_empty() {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects `$usage`, got '${tile.ty.display()}'"))
+        return dst
+    }
+    let index = lower_expr(mut lo, args[1])
+    lo.cur_span = sp
+    emit_op(mut lo, .Call { dst: .Some(dst), callee: "$callee@${id.idx}", args: [index] })
     dst
 }
 

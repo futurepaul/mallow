@@ -1326,6 +1326,24 @@ pub fn step_op(
                 }
                 return
             }
+            let gather = mallow.ir.shared_row_slot(callee)
+            if gather.is_some() || mallow.ir.mma_fragment(callee).is_some() && !idx.proc_by_name.contains(callee) {
+                if check_mode {
+                    if gather is .Some((load, slot)) {
+                        total_checks += 1
+                        check_shared_row(st, pr, slot, args[0].idx, span, mut elided_checks, mut diags)
+                        if load != "ld_shared_v4_u32" { check_warp_sync(st, pr, load, span, mut diags) }
+                    } else {
+                        check_warp_sync(st, pr, callee, span, mut diags)
+                    }
+                }
+                if dst is .Some(d) {
+                    st.caps.insert(d.idx, .Int)
+                    st.pool_tags.insert(d.idx, .Untagged)
+                    let _ = st.non_uniform.insert(d.idx)
+                }
+                return
+            }
             if check_mode {
                 if st.ymm_live && !inline_min_max(idx, callee, args.len())
                     && !((mallow.ir.float_builtin(callee) || callee == "mulhi" || callee == "dp4a_i32" || callee == "dp4a_u32") && !idx.proc_by_name.contains(callee)) {
@@ -2805,6 +2823,42 @@ priv fn check_slot_arr(
         elided += 1
     } else {
         diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove slot array index is within [0, $cnt)"))
+    }
+}
+
+/// A 16-byte load from `shared [u32; N]`. The array itself starts aligned.
+priv fn check_shared_row(
+    st: BlockInv, pr: mallow.ir.IrProc, slot_id: u32, index: u32,
+    span: mallow.diag.Span, mut elided: u32, mut diags: Vec<mallow.diag.Diag>
+) {
+    let cnt: i64 = if pr.slots[slot_id.to_u64()].ty is .Array { count, .. } { count.to_i64() } else { 0 }
+    let tn = st.tnums.get_cloned(index) ?? Tnum.unknown()
+    if !tn.is_aligned(4) {
+        diags.push(mallow.diag.Diag.at("E0344", span, "16-byte shared load requires an index aligned to 4 elements"))
+    }
+    // The known bits bound a scaled index such as `(tid & 15) * 4` directly.
+    let in_range = st.dbm.prove_le(ZERO_NODE, index, 0) && st.dbm.prove_le(index, ZERO_NODE, cnt - 4)
+    if cnt >= 4 && (in_range || (tn.value | tn.mask) <= (cnt - 4).to_u64()) {
+        elided += 1
+    } else {
+        diags.push(mallow.diag.Diag.at("E0341", span, "cannot prove 16-byte shared load `idx + 4 <= $cnt`"))
+    }
+}
+
+/// Every lane of a full warp must execute a warp-synchronous builtin together.
+priv fn check_warp_sync(
+    st: BlockInv, pr: mallow.ir.IrProc, name: str, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>
+) {
+    if pr.workgroup_size < 32 || (pr.workgroup_size % 32) != 0 {
+        diags.push(mallow.diag.Diag.with_help(
+            "E0366",
+            span,
+            "`$name` requires `workgroup(N)` with `N >= 32 && N % 32 == 0` (got workgroup(${pr.workgroup_size}))",
+            "use a multiple of 32 threads per workgroup (e.g. workgroup(32), workgroup(64), or workgroup(256))"
+        ))
+    }
+    if !st.div_origins.is_empty() {
+        diags.push(mallow.diag.Diag.at("E0365", span, "`$name` executed under thread-divergent branch"))
     }
 }
 

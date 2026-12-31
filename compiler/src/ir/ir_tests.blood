@@ -655,6 +655,45 @@ test "surface syntax PTX match branches on enum tag" {
     assert ptx.contains("setp.eq")
 }
 
+test "PTX tensor core and shared row builtins check their shapes and emit the exact instructions" {
+    let src = """
+        target ptx;
+        gpu proc f(out: mut buffer<i32>) workgroup(32) {
+          shared pad: [u32; 4];
+          shared tile: [u32; 64];
+          lease t: u32 = local_id.x;
+          lease z: u32x4 = 0;
+          lease s: u32x4 = u32x4(t, i32(t), 7, 0);
+          lease a: u32x4 = ld_shared_v4_u32(tile, (t & 15) * 4);
+          lease m: u32x4 = ldmatrix_m8n8_x4_b16(tile, (t & 15) * 4);
+          z = mma_m16n8k32_u8(z, a, m.x, m.y);
+          s = mma_m16n8k16_u8(s, m.x, m.y, 3);
+          if t < out.len { out[t] = i32(z.w) + i32(s.x); }
+        }
+        """
+    let c = compile_to_ir(src, .Some(.Ptx))
+    assert c.diags.is_empty()
+    // The callee names the slot by number.
+    let dump = dump_ir_module(c.ir)
+    assert dump.contains("call ld_shared_v4_u32@1(") && dump.contains("call ldmatrix_m8n8_x4_b16@1(")
+    assert shared_row_slot("ld_shared_v4_u32@1") == .Some(("ld_shared_v4_u32", 1u32))
+    for name in ["ld_shared_v4_u32", "ld_shared_v4_u32@", "ld_shared_v4_u32@x", "other@1"] { assert shared_row_slot(name).is_none() }
+    let .Ok(ptx) = mallow.emit.emit_ptx_checked(c.ir) else { assert false; return }
+    for text in ["ld.shared.v4.u32 {%v", "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%v", "mov.u64 %_a0, tile;",
+        "mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 {%v", "mma.sync.aligned.m16n8k16.row.col.s32.u8.u8.s32 {%v"] {
+        assert ptx.contains(text)
+    }
+    for (from, to) in [("u32x4(t, i32(t), 7, 0)", "u32x4(t, 1.5, 7, 0)"), ("(z, a, m.x, m.y)", "(z, m.x, a, m.y)"),
+        ("(z, a, m.x, m.y)", "(z, a, m.x)"), ("(s, m.x, m.y, 3)", "(s, m, m.y, 3)"), ("(s, m.x, m.y, 3)", "(t, m.x, m.y, 3)"),
+        ("ld_shared_v4_u32(tile, (t & 15) * 4)", "ld_shared_v4_u32(tile)"), ("ld_shared_v4_u32(tile", "ld_shared_v4_u32(out"),
+        ("ldmatrix_m8n8_x4_b16(tile", "ldmatrix_m8n8_x4_b16(t"), ("tile: [u32; 64]", "tile: [f32; 64]")] {
+        assert src.replace(from, to) != src
+        assert mallow.diag.has_code(compile_to_ir(src.replace(from, to), .Some(.Ptx)).diags, "E0302")
+    }
+    let cpu = "target x86_64; export proc f(a: u32) -> u32 { u32x4(a, a, a, a); return a; }"
+    assert mallow.diag.has_code(compile_to_ir(cpu, .Some(.X86_64)).diags, "E0302")
+}
+
 test "distinct erasure produces identical x86 arm64 and Wasm output" {
     let wrapped = """
         type Off = distinct u32;

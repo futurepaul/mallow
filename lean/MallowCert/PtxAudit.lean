@@ -63,7 +63,7 @@ run_cmd do
     let ds := [PtxReg.r 0,.r 1,.r 2,.r 3]
     let ins := PtxInsn.mem false sp .v4_u32 (.tmp .a0) ds
     let some decoded := decodeInsn ins.render | throwError "vector load decode failed"
-    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩
+    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
     let data := fun r => ds.idxOf r + 10
     let some (.access space 4096 ty false,1,after) :=
         advance u 0 (fun _ => 4096) data (fetch (witness [decoded]) 0)
@@ -78,7 +78,7 @@ run_cmd do
     let ins := PtxInsn.alu op .s32 (.r 1) [.reg (.r 0),.imm 0xFE0304FB,.reg (.r 1)]
     let m := witness [ins,.ret]
     let regs : Regs := fun r => if r == .r 0 then 0x7F80FF01 else 1
-    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩
+    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
     let some (_,_,after) := advance u 0 regs (fun _ => 42) (fetch m 0)
       | throwError "dp4a did not execute"
     unless after (.r 1) == (if op == .dp4a_s then 2^32 - 646 else 1146) &&
@@ -113,6 +113,149 @@ run_cmd do
     unless (decodePtxPolicy (p.extract 0 i)).isNone do throwError "accepted policy prefix"
   for i in [:c.size] do
     unless (decodePtxCert (c.extract 0 i)).isNone do throwError "accepted certificate prefix"
+
+/-- A group of `threads` lanes that runs `code`, with the tile `sh`, a scalar
+    `n` that all lanes share, and enough registers for one tensor core product. -/
+private def warpWitness (threads tile : Nat) (code : List PtxInsn) : PtxModule :=
+  { name := "probe", align16 := [], threads, shared := [("sh",tile)]
+    params := [(.u32,"param_n")]
+    regs := [(.u32,(List.range 10).map .r ++ (List.range 4).map (.v 9 ·) ++ (List.range 4).map (.v 8 ·)),
+      (.pred,[.r 20,.r 21]),(.u64,[.tmp .a0,.tmp .a1])]
+    code := (PtxInsn.param .u32 (.r 7) "param_n" :: .alu .mov .u32 (.r 0) [.special .tid_x] :: code).toArray }
+
+private def warpPolicy (threads : Nat) : PtxPolicy := ⟨"probe",threads,[],[(.u32,"param_n")]⟩
+
+open Lean in
+run_cmd do
+  let vs := (List.range 4).map (PtxReg.v 9 ·)
+  let row := (List.range 4).map (PtxReg.v 8 ·)
+  let mma32 := PtxInsn.mma .k32_s8 vs row [.r 1,.r 2] vs
+  let all := [mma32,.mma .k32_u8 vs row [.r 1,.r 2] vs,.mma .k16_s8 vs [.r 1,.r 2] [.r 3] vs,
+    .mma .k16_u8 vs [.r 1,.r 2] [.r 3] vs]
+  -- Spelling, as in the PTX ISA. Only registers are operands.
+  unless mma32.render == "    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 " ++
+      "{%v9_0, %v9_1, %v9_2, %v9_3}, {%v8_0, %v8_1, %v8_2, %v8_3}, {%r1, %r2}, {%v9_0, %v9_1, %v9_2, %v9_3};" &&
+      (PtxInsn.ldmatrix row (.tmp .a0)).render ==
+        "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%v8_0, %v8_1, %v8_2, %v8_3}, [%_a0];" do
+    throwError "wrong spelling of a warp instruction"
+  for ins in PtxInsn.ldmatrix row (.tmp .a0) :: all do
+    unless decodeInsn ins.render == some ins do throwError "{ins.render} does not round-trip"
+    -- Every lane gets arbitrary words, and only in the destination.
+    let m := warpWitness 32 512 []
+    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
+    let ds := writes ins
+    let some (e,1,after) := advance u 0 (fun _ => 4096) (fun _ => 42) (lower m 0 ins) | throwError "not executed"
+    unless e.syncPC == some 0 && ds.length == 4 && ds.all (after · == 42) && after (.r 1) == 4096 do
+      throwError "wrong semantics of {ins.render}"
+    unless (lower {m with threads := 48} 0 ins) matches .fault do throwError "accepted a partial warp"
+  let index := fun (code : List PtxInsn) => code ++ [PtxInsn.alu .mul_wide .u32 (.tmp .a1) [.reg (.r 6),.imm 4],
+    .alu .mov .u64 (.tmp .a0) [.symbol "sh"],.alu .addOp .u64 (.tmp .a0) [.reg (.tmp .a0),.reg (.tmp .a1)]]
+  let op2 := fun o (d a : Nat) (b : Arg) => PtxInsn.alu o (if o == .shl || o == .shr || o == .andOp then .b32 else .u32)
+    (.r d) [.reg (.r a),b]
+  let const := fun d n => PtxInsn.alu .mov .u32 (.r d) [.imm n]
+  let single := PtxInsn.mem false .shared .v4_u32 (.tmp .a0) row
+  let matrix := PtxInsn.ldmatrix row (.tmp .a0)
+  let word := PtxInsn.mem false .shared .u32 (.tmp .a0) [.r 1]
+  -- (index in words from tid, size of the tile in bytes, accepted)
+  let rows : List (List PtxInsn × Nat × Bool) := [
+    ([const 6 0],256,true),([const 6 60],256,true),([const 6 64],256,false),([const 6 1],256,false),
+    ([const 6 61],256,false),([const 6 62],1024,false),
+    ([op2 .shl 6 0 (.imm 2)],512,true),([op2 .shl 6 0 (.imm 2)],511,false),([op2 .shl 6 0 (.imm 2)],508,false),
+    ([op2 .mul_lo 6 0 (.imm 4)],512,true),([op2 .mul_lo 6 0 (.imm 2)],1024,false),([op2 .mul_lo 6 0 (.imm 6)],1024,false),
+    ([op2 .mul_lo 6 0 (.imm 4),op2 .addOp 6 6 (.imm 128)],1024,true),
+    ([op2 .mul_lo 6 0 (.imm 4),op2 .addOp 6 6 (.imm 128)],1023,false),
+    ([op2 .mul_lo 6 0 (.imm 4),op2 .addOp 6 6 (.imm 2)],1024,false),
+    ([op2 .mul_lo 6 0 (.imm 2),op2 .addOp 6 6 (.imm 1)],1024,false),
+    ([op2 .andOp 6 0 (.imm 3),op2 .shl 6 6 (.imm 2)],64,true),([op2 .andOp 6 0 (.imm 3),op2 .shl 6 6 (.imm 2)],60,false),
+    ([op2 .shr 5 0 (.imm 2),op2 .andOp 4 0 (.imm 3),op2 .mul_lo 5 5 (.imm 16),op2 .shl 4 4 (.imm 2),
+      op2 .addOp 6 5 (.reg (.r 4))],512,true),
+    ([op2 .rem 5 0 (.imm 8),op2 .shl 6 5 (.imm 2)],128,true),
+    ([op2 .andOp 6 0 (.imm 124)],512,true),([op2 .andOp 6 0 (.imm 125)],512,false),
+    ([op2 .shl 6 7 (.imm 2)],2^20,false)]
+  for (code,size,want) in rows do
+    for ins in [single,matrix] do
+      let m := warpWitness 32 size (index code ++ [ins,.ret])
+      unless (certifyText (renderPtx m) (warpPolicy 32)).isSome == want do
+        throwError "PTX warp audit: row of {repr code} in {size} bytes should be {want}"
+  -- A word needs the same bound, yet no alignment beyond its own.
+  for (code,size,want) in [([op2 .mul_lo 6 0 (.imm 2),op2 .addOp 6 6 (.imm 1)],256,true),
+      ([op2 .mul_lo 6 0 (.imm 2),op2 .addOp 6 6 (.imm 1)],252,false)] do
+    unless (certifyText (renderPtx (warpWitness 32 size (index code ++ [word,.ret]))) (warpPolicy 32)).isSome == want do
+      throwError "PTX warp audit: word of {repr code} in {size} bytes should be {want}"
+  -- Counts up in %r5 from `first`, below `limit`, by `step`.
+  let loop := fun (k : Nat) (first : PtxInsn) (limit : Arg) (step : Nat) (body : List PtxInsn) =>
+    let l := fun (s : String) => s!"$L_{s}{k}"
+    let i := if k == 0 then 5 else 4
+    [first,PtxInsn.label (l "head"),.setp .lt .u32 (.r 20) (.reg (.r i)) limit,
+      .bra (some (.negative (.r 20))) (l "exit")] ++ body ++
+    [op2 .addOp (8+k) i (.imm step),.alu .mov .u32 (.r i) [.reg (.r (8+k))],.bra none (l "head"),.label (l "exit")]
+  let when_ := fun (test : PtxInsn) (body : List PtxInsn) (l : String) =>
+    [test,PtxInsn.bra (some (.negative (.r 21))) l] ++ body ++ [.label l]
+  let below := fun (r n : Nat) => PtxInsn.setp .lt .u32 (.r 21) (.reg (.r r)) (.imm n)
+  let n := Arg.reg (.r 7)
+  let fill := const 1 7
+  let inner := loop 1 (const 4 0) (.imm 3) 1
+  let flows : List (String × Nat × List PtxInsn × Bool) := [
+    ("straight line",32,[mma32],true),("two warps",64,[mma32,matrix].take 1,true),
+    ("partial warp",16,[mma32],false),("one and a half warps",48,[mma32],false),
+    ("half a warp",32,when_ (below 0 16) [mma32] "$L_a",false),
+    ("one of two warps",64,when_ (below 0 32) [mma32] "$L_a",false),
+    ("uniform branch",32,when_ (below 7 16) [mma32] "$L_a",true),
+    ("return of one lane",32,when_ (below 0 1) [.ret] "$L_a" ++ [mma32],false),
+    ("return of all lanes",32,when_ (below 7 1) [.ret] "$L_a" ++ [mma32],true),
+    ("return of one lane afterwards",32,mma32 :: when_ (below 0 1) [.ret] "$L_a",true),
+    ("operands from a divergent branch",32,when_ (below 0 16) [fill] "$L_a" ++ [mma32],true),
+    ("fixed loop",32,loop 0 (const 5 0) (.imm 8) 1 [mma32],true),
+    ("scalar loop",32,loop 0 (const 5 0) n 1 [mma32],true),
+    ("scalar loop that may wrap",32,loop 0 (const 5 0) n 8 [mma32],false),
+    ("bounded scalar loop",32,when_ (below 7 4096) (loop 0 (const 5 0) n 1 [mma32]) "$L_a",true),
+    ("barrier in a loop",32,loop 0 (const 5 0) (.imm 8) 1 [.barrier,mma32],true),
+    ("loop from tid",32,loop 0 (op2 .addOp 5 0 (.imm 0)) (.imm 64) 1 [mma32],false),
+    ("loop to tid",32,loop 0 (const 5 0) (.reg (.r 0)) 1 [mma32],false),
+    ("loop without progress",32,loop 0 (const 5 0) (.imm 8) 0 [mma32],false),
+    ("operands from a divergent branch in a loop",32,
+      loop 0 (const 5 0) (.imm 8) 1 (when_ (below 0 16) [fill] "$L_a" ++ [mma32]),true),
+    ("divergent branch in a loop",32,loop 0 (const 5 0) (.imm 8) 1 (when_ (below 0 16) [mma32] "$L_a"),false),
+    ("return of one lane in a loop",32,loop 0 (const 5 0) (.imm 8) 1 (when_ (below 0 1) [.ret] "$L_a" ++ [mma32]),false),
+    ("exit of one lane from a loop",32,
+      loop 0 (const 5 0) (.imm 8) 1 (when_ (below 0 1) [.bra none "$L_exit0"] "$L_a" ++ [mma32]),false),
+    ("exit of all lanes from a loop",32,
+      loop 0 (const 5 0) (.imm 8) 1 (when_ (below 7 1) [.bra none "$L_exit0"] "$L_a" ++ [mma32]),true),
+    ("first round only",32,loop 0 (const 5 0) (.imm 8) 1 (when_ (below 5 1) [mma32] "$L_a"),true),
+    ("nested loops",32,loop 0 (const 5 0) (.imm 8) 1 (inner [mma32] ++ [.barrier]),true),
+    ("triangular loops",32,loop 0 (const 5 0) (.imm 8) 1 (loop 1 (op2 .addOp 4 5 (.imm 0)) (.imm 8) 1 [mma32]),true),
+    ("nested in a divergent loop",32,loop 0 (op2 .addOp 5 0 (.imm 0)) (.imm 64) 1 (inner [mma32]),false),
+    ("divergent inner loop",32,loop 0 (const 5 0) (.imm 8) 1 (loop 1 (op2 .addOp 4 0 (.imm 0)) (.imm 64) 1 [fill] ++ [mma32]),true),
+    ("loop after a divergent branch",32,when_ (below 0 16) [fill,fill] "$L_a" ++ loop 0 (const 5 0) (.imm 8) 1 [mma32],true),
+    ("lanes in different loops",32,when_ (below 0 16) (loop 0 (const 5 0) (.imm 8) 1 [mma32]) "$L_a" ++
+      loop 1 (const 4 0) (.imm 8) 1 [mma32],false),
+    ("aligned rows by round",32,loop 0 (const 5 0) (.imm 8) 1 (index [op2 .shl 6 5 (.imm 7),
+      op2 .shl 4 0 (.imm 2),op2 .addOp 6 6 (.reg (.r 4))] ++ [matrix,mma32]),true),
+    ("rows by round past the tile",32,loop 0 (const 5 0) (.imm 9) 1 (index [op2 .shl 6 5 (.imm 7),
+      op2 .shl 4 0 (.imm 2),op2 .addOp 6 6 (.reg (.r 4))] ++ [matrix,mma32]),false),
+    ("step of four words",32,loop 0 (const 5 0) (.imm 1024) 4 (index [op2 .addOp 6 5 (.imm 0)] ++ [matrix]),true),
+    ("step of two words",32,loop 0 (const 5 0) (.imm 1021) 2 (index [op2 .addOp 6 5 (.imm 0)] ++ [matrix]),false),
+    ("rows behind a divergent guard",32,index [const 6 0] ++ when_ (below 0 16) [matrix] "$L_a",false),
+    ("single rows behind a divergent guard",32,index [const 6 0] ++ when_ (below 0 16) [single] "$L_a",true)]
+  for (what,threads,code,want) in flows do
+    let m := warpWitness threads 4096 (code ++ [.ret])
+    unless decodePtx (renderPtx m) == some m do throwError "PTX warp audit: {what} does not decode"
+    unless (certifyText (renderPtx m) (warpPolicy threads)).isSome == want do
+      throwError "PTX warp audit: {what} should be {if want then "accepted" else "rejected"}"
+  -- Operand counts, register classes, qualifiers and address types.
+  let base := warpWitness 32 512
+  for ins in [PtxInsn.mma .k32_s8 vs row [.r 1] vs,.mma .k16_s8 vs row [.r 1] vs,.mma .k32_s8 (vs.take 3) row [.r 1,.r 2] vs,
+      .mma .k32_s8 vs row [.r 1,.tmp .a0] vs,.mma .k32_s8 vs row [.r 1,.r 20] vs,.mma .k32_s8 vs row [.r 1,.r 19] vs,
+      .ldmatrix (row.take 2) (.tmp .a0),.ldmatrix row (.r 1)] do
+    if certify (base (index [const 6 0] ++ [ins,.ret])) (warpPolicy 32) then throwError "accepted {ins.render}"
+  for line in ["    mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 {%r1}, {%r1}, {%r1}, {%r1};",
+      "    mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%r1}, {%r1}, {%r1}, {%r1};",
+      "    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%r1}, {%r1}, {%r1};",
+      "    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%r1}, {%r1}, {1}, {%r1};",
+      "    ldmatrix.sync.aligned.m8n8.x4.b16 {%r1, %r1, %r1, %r1}, [%_a0];",
+      "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r1, %r1, %r1, %r1}, [%_a0];"] do
+    unless (decodeInsn line).isNone do throwError "accepted invalid PTX {line}"
+  logInfo m!"Passed {2 * rows.length} shared row and {flows.length} warp control flow checks"
 
 /-- One guarded access to a read-only `src` and a writable `dst`, addressed
     exactly as emitted. The element strides come from the policy. -/
@@ -219,7 +362,7 @@ run_cmd do
   for (op,x,y,want) in runs do
     let args := [Arg.reg (.r 0),.reg (.r 4)].take op.arity
     let some insn := decodeInsn (PtxInsn.atom op w32 (.tmp .a0) args).render | throwError "decode"
-    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩
+    let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
     let regs : Regs := fun r => if r == .r 0 then x else if r == .r 4 then y else 4096
     let some (e,1,after) := advance u 0 regs (fun _ => word) (lower (witness []) 0 insn)
       | throwError "{op.text} did not execute"
@@ -330,7 +473,7 @@ run_cmd do
 open Lean in
 run_cmd do
   -- The other integer types the emitter prints, on words that wrap.
-  let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩
+  let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
   let runs : List (Op × PtxType × List Nat × Nat) := [
     (.mov,.s64,[2^64-1],2^64-1),(.addOp,.s64,[2^64-1,2],1),(.subOp,.s64,[1,3],2^64-2),
     (.mul_lo,.s64,[2^64-3,5],2^64-15),(.mul_lo,.u64,[2^63+3,6],18),

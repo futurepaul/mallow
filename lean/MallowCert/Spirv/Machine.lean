@@ -45,6 +45,7 @@ def Bin.eval (op : Bin) (x y : Nat) : Nat :=
   | .add => (x+y) % 2^32
   | .sub => (x + 2^32 - y) % 2^32
   | .mul => (x*y) % 2^32
+  | .udiv => (x/y) % 2^32
   | .band => x &&& y
   | .bor => (x ||| y) % 2^32
   | .xor => (x ^^^ y) % 2^32
@@ -127,7 +128,7 @@ def trace (p : Policy) (a : Launch) (u : Input) : Code → List Event
   | .access _ m => [.access m.shared m.binding (m.index.term.eval p a u) (m.offset p)
                             (m.effect.eval p a u)]
   | .sync pc => [.sync pc]
-  | .branch _ c x y =>
+  | .branch _ c x y _ =>
     if c.term.eval p a u ≠ 0 then trace p a u x else trace p a u y
   | .loop d lo hi _ body =>
     let start := lo.term.eval p a u % 2^32
@@ -301,7 +302,7 @@ def Code.ends : Code → Ends
   | .done | .calc .. | .access .. => ⟨true,[]⟩
   | .sync pc => ⟨false,[pc+1]⟩
   | .seq x y => Ends.seq x.ends y.ends
-  | .branch _ _ x y => Ends.branch x.ends y.ends
+  | .branch _ _ x y _ => Ends.branch x.ends y.ends
   | .loop _ _ _ _ body => ⟨true,body.ends.labels⟩
 
 theorem Ends.mem {n e ins} : n ∈ Ends.fromLabels e ins ↔
@@ -319,7 +320,7 @@ theorem phase_sound (p a u k) (code : Code) :
     have hy := jh u (phase k (trace p a u x))
     have hx := ih u k
     grind
-  | branch d c x y ih jh =>
+  | branch d c x y phis ih jh =>
     simp only [trace,Code.ends,Ends.branch,Bool.or_eq_true,List.mem_append]
     split <;> have := ih u k <;> have := jh u k <;> grind
   | loop d lo hi acc body ih =>
@@ -365,14 +366,7 @@ def Tile.Agree (t : Tile) (u v : Input) :=
   u.word t.y0 = v.word t.y0 ∧ u.word t.x0 = v.word t.x0 ∧
   u.word t.pitch = v.word t.pitch ∧ t.Fits u ∧ t.Fits v
 
-theorem split_row {i j x y pitch : Nat} (hx : x < pitch) (hy : y < pitch)
-    (eq : i*pitch + x = j*pitch + y) : i = j ∧ x = y := by
-  have inj {i j : Nat} (lt : i < j) : i*pitch + pitch ≤ j*pitch := by
-    simpa only [Nat.succ_mul] using Nat.mul_le_mul_right pitch lt
-  rcases Nat.lt_trichotomy i j with h | rfl | h
-  · have := inj h; omega
-  · omega
-  · have := inj h; omega
+open Core.RaceFree (split_row)
 
 theorem Tile.unique {t : Tile} {a b u v i} (x : t.Owns a u i) (y : t.Owns b v i)
     (ga : a.group < 2^32) (gb : b.group < 2^32) (hu : u.lane < 256) (hv : v.lane < 256)
@@ -401,6 +395,7 @@ theorem Tile.unique {t : Tile} {a b u v i} (x : t.Owns a u i) (y : t.Owns b v i)
     conflicting pair, even when both sites use identical SSA expressions. -/
 inductive Owner where
   | globalId | localId | groupLeader | single
+  | partition (l : Core.RaceFree.Layout)
   | ticket (d : Nat)
   | tile (t : Tile)
   | unknown
@@ -411,6 +406,7 @@ def Owner.Owns (p : Policy) (a : Launch) (u : Input) (i : Nat) : Owner → Prop
   | .localId => i = u.lane
   | .groupLeader => u.lane = 0 ∧ i = a.group
   | .single => (a.group*p.threads+u.lane) % 2^32 = 0
+  | .partition l => Conforms p a → u.lane < p.threads → l.Owns a.group u.lane p.threads i
   | .ticket d => i = u.word d
   | .tile t => t.Owns a u i
   | .unknown => True
@@ -428,6 +424,7 @@ def Owner.Agree (u v : Input) : Owner → Prop
   | _ => True
 
 def Owner.supported (p : Policy) (sp : Core.AccessSpace) : Owner → Bool
+  | .partition l => l.check true
   | .unknown => false
   | .localId => sp.localOnly
   | .tile _ => !sp.localOnly && p.threads == 256
@@ -438,7 +435,7 @@ def FitsGrid (p : Policy) (a : Launch) (u : Input) :=
   u.lane < p.threads ∧ a.group * p.threads + u.lane < 2^32
 
 theorem Owner.unique {o : Owner} {p a b u v i sp}
-    (su : FitsGrid p a u) (sv : FitsGrid p b v) (ga : a.group < 2^32) (gb : b.group < 2^32)
+    (su : FitsGrid p a u) (sv : FitsGrid p b v) (ca : Conforms p a) (cb : Conforms p b)
     (ne : Core.AccessSpace.distinct sp (a.group,u.lane) (b.group,v.lane))
     (ok : o.supported p sp) (agree : o.Agree u v) (x : o.Owns p a u i) (y : o.Owns p b v i) :
     False := by
@@ -448,6 +445,7 @@ theorem Owner.unique {o : Owner} {p a b u v i sp}
     obtain ⟨group,lane⟩ := split_row su.1 sv.1 e
     exact diff (Prod.ext group lane)
   cases o with
+  | partition l => exact diff (l.unique (x ca su.1) (y cb sv.1) (nw := true) (localOnly := false) ok (by simp) su.1 sv.1 (fun _ => ⟨su.2,sv.2⟩))
   | globalId => exact gid (Eq.trans (Eq.symm x) y)
   | single => exact gid (Eq.trans x (Eq.symm y))
   | groupLeader => exact diff (Prod.ext (x.2.symm.trans y.2) (x.1.trans y.1.symm))
@@ -461,7 +459,7 @@ theorem Owner.unique {o : Owner} {p a b u v i sp}
     omega
   | tile t =>
     have size := beq_iff_eq.mp (Bool.and_eq_true_iff.mp ok).2
-    exact diff (Tile.unique x y ga gb (size ▸ su.1) (size ▸ sv.1) agree)
+    exact diff (Tile.unique x y ca.group cb.group (size ▸ su.1) (size ▸ sv.1) agree)
   | unknown => contradiction
 
 end MallowCert.Spirv

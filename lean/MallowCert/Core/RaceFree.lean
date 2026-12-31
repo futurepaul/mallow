@@ -47,6 +47,241 @@ theorem xorLimit_sound {x y a b : Nat} (hx : x ≤ a) (hy : y ≤ b) :
   Nat.xor_lt_two_pow (Nat.lt_of_le_of_lt (Nat.le_trans hx (Nat.le_max_left a b)) Nat.lt_log2_self)
     (Nat.lt_of_le_of_lt (Nat.le_trans hy (Nat.le_max_right a b)) Nat.lt_log2_self)
 
+/-- Recover both digits of a non-wrapping linearization. -/
+theorem split_row {i j x y pitch : Nat} (hx : x < pitch) (hy : y < pitch)
+    (eq : i*pitch + x = j*pitch + y) : i = j ∧ x = y := by
+  have inj {i j : Nat} (lt : i < j) : i*pitch + pitch ≤ j*pitch := by
+    simpa only [Nat.succ_mul] using Nat.mul_le_mul_right pitch lt
+  rcases Nat.lt_trichotomy i j with h | rfl | h
+  · have := inj h; omega
+  · omega
+  · have := inj h; omega
+
+theorem partition_ne {i j x y k : Nat} (different : i ≠ j)
+    (hx : x < 2^k) (hy : y < 2^k) (hi : (i <<< k) + x < 2^32)
+    (hj : (j <<< k) + y < 2^32) :
+    ((i <<< k) + x) % 2^32 ≠ ((j <<< k) + y) % 2^32 := by
+  rw [Nat.mod_eq_of_lt hi,Nat.mod_eq_of_lt hj,Nat.shiftLeft_eq,Nat.shiftLeft_eq]
+  exact fun eq => different (split_row hx hy eq).1
+
+/-- Distinct tiles own disjoint pixels for any pitch, including padding. -/
+theorem square_ne {tx ty ux uy dx dy ex ey side pitch : Nat}
+    (different : (tx,ty) ≠ (ux,uy)) (hx : dx < side) (hy : dy < side)
+    (kx : ex < side) (ky : ey < side) (right : tx*side + side ≤ pitch)
+    (right' : ux*side + side ≤ pitch) :
+    (ty*side + dy)*pitch + (tx*side + dx) ≠
+    (uy*side + ey)*pitch + (ux*side + ex) := by
+  intro eq
+  obtain ⟨rows,cols⟩ := split_row (by omega) (by omega) eq
+  exact different (Prod.ext (split_row hx kx cols).1 (split_row hy ky rows).1)
+
+/- A bit can carry an invocation coordinate, be known zero or be arbitrary.
+   The latter includes all data fetched from memory. Track only the low 32
+   bits at every operation, so discarding an identifying bit fails closed. -/
+inductive Axis where
+  | group | lane | gid
+  deriving DecidableEq, Repr
+
+def coords (g l w : Nat) : Axis → Nat
+  | .group => g
+  | .lane => l
+  | .gid => (g*w+l) % 2^32
+
+inductive Bit where
+  | zero | source (a : Axis) (i : Nat) | any
+  deriving DecidableEq, Repr
+
+def Bit.Holds (v : Axis → Nat) (b : Bool) : Bit → Prop
+  | .zero => b = false
+  | .source a i => b = (v a).testBit i
+  | .any => True
+
+abbrev Bits := Nat → Bit
+
+namespace Bits
+
+def Valid (v : Axis → Nat) (x : Nat) (b : Bits) :=
+  ∀ i < 32, (b i).Holds v (x.testBit i)
+
+def unknown : Bits := fun _ => .any
+
+/-- A checked upper bound can reserve the high bits just like a mask. -/
+def bounded (limit : Nat) : Bits := fun i => if limit ≤ 2^i then .zero else .any
+def source (a : Axis) (limit : Nat) : Bits :=
+  fun i => if limit ≤ 2^i then .zero else .source a i
+def mask (x : Bits) (m : Nat) : Bits := fun i => if m.testBit i then x i else .zero
+def left (x : Bits) (k : Nat) : Bits := fun i => if i < k then .zero else x (i-k)
+def right (x : Bits) (k : Nat) : Bits := fun i => if k+i < 32 then x (k+i) else .zero
+def scale (x : Bits) (n : Nat) : Bits :=
+  if n = 2^n.log2 then left x n.log2 else unknown
+def union (x y : Bits) : Bits := fun i =>
+  if x i = .zero then y i else if y i = .zero then x i else .any
+def plus (x y : Bits) : Bits :=
+  if (List.range 32).all (fun i => x i == .zero || y i == .zero)
+  then union x y else unknown
+
+variable {v : Axis → Nat} {x y : Nat} {a b : Bits}
+
+theorem opaque_valid : Valid v x unknown := fun _ _ => trivial
+
+theorem bounded_valid {n} (h : x % 2^32 < n) : Valid v x (bounded n) := by
+  intro i hi
+  unfold bounded
+  split
+  · have eq := Nat.testBit_lt_two_pow (show x % 2^32 < 2^i by omega)
+    rw [Nat.testBit_mod_two_pow] at eq
+    simpa [hi,Bit.Holds] using eq
+  · trivial
+
+theorem source_valid {axis n} (h : v axis < n) : Valid v (v axis) (source axis n) := by
+  intro i _
+  unfold source
+  split
+  · exact Nat.testBit_lt_two_pow (by omega)
+  · rfl
+
+theorem Valid.low (h : Valid v x a) : Valid v (x % 2^32) a := by
+  intro i hi
+  rw [Nat.testBit_mod_two_pow]; simpa [hi] using h i hi
+
+theorem Valid.mask (h : Valid v x a) (m) : Valid v (x &&& m) (mask a m) := by
+  intro i hi
+  cases e : m.testBit i <;> simp [Bits.mask,e]
+  · rfl
+  · exact h i hi
+
+theorem Valid.left (h : Valid v x a) (k) : Valid v (x <<< k) (left a k) := by
+  intro i hi
+  by_cases lt : i < k
+  · simp [Bits.left,lt,Nat.not_le_of_lt lt,Bit.Holds]
+  · simp [Bits.left,lt,Nat.le_of_not_lt lt,h _ (show i-k < 32 by omega)]
+
+theorem Valid.right (h : Valid v x a) (k) : Valid v ((x % 2^32) >>> k) (right a k) := by
+  intro i _
+  rw [Nat.testBit_shiftRight,Nat.testBit_mod_two_pow]
+  by_cases lt : k+i < 32 <;> simp [Bits.right,lt]
+  · exact h _ lt
+  · rfl
+
+theorem Valid.scale (h : Valid v x a) (n) : Valid v (x*n) (scale a n) := by
+  unfold Bits.scale
+  split
+  · rename_i hn
+    simpa only [Nat.shiftLeft_eq,← hn] using h.left n.log2
+  · exact opaque_valid
+
+theorem Valid.union (hx : Valid v x a) (hy : Valid v y b) :
+    Valid v (x ||| y) (union a b) := by
+  intro i hi
+  have ha := hx i hi
+  have hb := hy i hi
+  rw [Nat.testBit_or]
+  unfold Bits.union
+  split
+  · rename_i e; rw [e] at ha; rwa [show x.testBit i = false from ha,Bool.false_or]
+  split
+  · rename_i e; rw [e] at hb; rwa [show y.testBit i = false from hb,Bool.or_false]
+  · trivial
+
+private theorem no_carry {x y : Nat} (h : x &&& y = 0) : x+y = x ||| y := by
+  induction y using Nat.div2Induction generalizing x with
+  | ind y ih =>
+    obtain rfl | pos := Nat.eq_zero_or_pos y
+    · simp
+    have low := congrArg (· % 2) h
+    have high := congrArg (· / 2) h
+    rw [show 2 = 2^1 from rfl,Nat.and_mod_two_pow] at low
+    rw [Nat.and_div_two] at high
+    have eq := ih pos high
+    rw [← Nat.mod_add_div (x ||| y) 2,Nat.or_mod_two,Nat.or_div_two,← eq]
+    rcases Nat.mod_two_eq_zero_or_one x with hx|hx <;>
+      rcases Nat.mod_two_eq_zero_or_one y with hy|hy <;> simp [hx,hy] at low ⊢ <;> omega
+
+theorem Valid.plus (hx : Valid v x a) (hy : Valid v y b) :
+    Valid v ((x+y) % 2^32) (plus a b) := by
+  unfold Bits.plus
+  split
+  · rename_i ok
+    have disjoint : (x % 2^32) &&& (y % 2^32) = 0 := by
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [Nat.testBit_and,Nat.testBit_mod_two_pow,Nat.testBit_mod_two_pow]
+      by_cases hi : i < 32
+      · have test := List.all_eq_true.mp ok i (List.mem_range.mpr hi)
+        simp only [Bool.or_eq_true,beq_iff_eq] at test
+        rcases test with e|e
+        · have hl := hx i hi; rw [e] at hl; simp [show x.testBit i = false from hl]
+        · have hr := hy i hi; rw [e] at hr; simp [show y.testBit i = false from hr]
+      · simp [hi]
+    rw [Nat.add_mod,no_carry disjoint]
+    exact (hx.low.union hy.low).low
+  · exact opaque_valid
+
+end Bits
+
+/-- The address is sufficient if every possibly nonzero bit of the global
+    ID, or of both group and lane, can be read back at a fixed position.
+    Two sites must agree on this mapping, including the coordinate bounds. -/
+structure Layout where
+  fields : List (Nat × Bit)
+  groups : Nat
+  lanes : Nat
+  gids : Nat
+  deriving DecidableEq, Repr
+
+def Bits.layout (b : Bits) (groups lanes gids : Nat) : Layout :=
+  ⟨(List.range 32).map fun i => (i,b i),groups,lanes,gids⟩
+
+def Layout.recovers (l : Layout) (axis : Axis) (n : Nat) :=
+  n ≤ 2^32 && (List.range 32).all fun i =>
+    n ≤ 2^i || l.fields.any fun f => f.2 == .source axis i
+
+def Layout.check (l : Layout) (noWrap : Bool) (localOnly : Bool := false) :=
+  (noWrap && l.recovers .gid l.gids) ||
+  ((localOnly || l.recovers .group l.groups) && l.recovers .lane l.lanes)
+
+structure Layout.Owns (l : Layout) (g t w x : Nat) : Prop where
+  group : g < l.groups
+  lane : t < l.lanes
+  gid : (g*w+t) % 2^32 < l.gids
+  holds : ∀ f ∈ l.fields, f.2.Holds (coords g t w) (x.testBit f.1)
+
+theorem Bits.owns {b g t w x groups lanes gids} (h : Valid (coords g t w) x b)
+    (hg : g < groups) (ht : t < lanes) (hi : (g*w+t) % 2^32 < gids) :
+    (layout b groups lanes gids).Owns g t w x := by
+  refine ⟨hg,ht,hi,?_⟩
+  intro f hf
+  obtain ⟨i,mem,rfl⟩ := List.mem_map.mp hf
+  exact h i (List.mem_range.mp mem)
+
+theorem Layout.unique {l : Layout} {g t h u w x nw localOnly}
+    (a : l.Owns g t w x) (b : l.Owns h u w x) (ok : l.check nw localOnly) (cta : localOnly → g = h)
+    (ht : t < w) (hu : u < w)
+    (fits : nw → g*w+t < 2^32 ∧ h*w+u < 2^32) : (g,t) = (h,u) := by
+  have recover {axis n} (check : l.recovers axis n)
+      (ha : coords g t w axis < n) (hb : coords h u w axis < n) :
+      coords g t w axis = coords h u w axis := by
+    simp only [recovers,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true,
+      Bool.or_eq_true,List.mem_range,List.any_eq_true,beq_iff_eq] at check
+    apply Nat.eq_of_testBit_eq
+    intro i
+    by_cases small : n ≤ 2^i
+    · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha small),
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb small)]
+    have hi : i < 32 := Nat.lt_of_not_ge fun ge =>
+      small (Nat.le_trans check.1 (Nat.pow_le_pow_right (by decide) ge))
+    obtain ⟨f,hf,eq⟩ := (check.2 i hi).resolve_left small
+    have va := a.holds f hf
+    have vb := b.holds f hf
+    rw [eq] at va vb
+    exact Eq.trans (Eq.symm va) vb
+  simp only [check,Bool.or_eq_true,Bool.and_eq_true] at ok
+  rcases ok with ⟨nw,ok⟩ | ⟨gc,lc⟩
+  · have eq := recover ok a.gid b.gid
+    simp only [coords,Nat.mod_eq_of_lt (fits nw).1,Nat.mod_eq_of_lt (fits nw).2] at eq
+    exact Prod.ext (split_row ht hu eq).1 (split_row ht hu eq).2
+  · exact Prod.ext (gc.elim cta (fun test => recover test a.group b.group)) (recover lc a.lane b.lane)
+
 def Apart (x w y z : Nat) := x + w ≤ y ∨ y + z ≤ x
 
 theorem fields_apart {i j stride a b : Nat} (ne : i ≠ j) (ha : a+4 ≤ stride) (hb : b+4 ≤ stride) :

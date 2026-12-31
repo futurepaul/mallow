@@ -1,9 +1,66 @@
 import Lean
 import MallowCert.X86.Guard
+import MallowCert.Core.GpuLaunchGuard
+import MallowCert.Spirv.Ffi
 
 open MallowCert.Core.Guard MallowCert.Core.SeccompBpf MallowCert.X86.Guard
 
--- Scan both proof modules, including generated and private declarations.
+namespace MallowCert.Core.Guard.Gpu.Example
+
+open MallowCert.Spirv
+
+private def wire (ws : List Nat) : ByteArray := ⟨(ws.flatMap pack).toArray⟩
+
+-- One writable output at least as long as the read-only input. The
+-- workgroup writes its global index behind an array-length check.
+def kernel : KernelPolicy :=
+  let p := wire [0x31505053,1,107,64,2,1,1,4,0,1,0,0,0,1,4,0,1,0,0,0]
+  let c := wire [0x31435053,2,0,0,3,1,0,4,2,10,0,1,7,2,5,1,0,0,0,0,0,0,0]
+  ⟨p,c,assemble p c,[0,1],16,4096⟩
+
+def spec : GpuLaunchGuard :=
+  ⟨4096,8192,[⟨4096,2048⟩,⟨6144,2048⟩],[kernel,{kernel with slots := [1,0]}]⟩
+
+def opened : State := run spec [.done,.openPage 7 0,.openPage 7 1,.upload 7 1 128]
+
+#guard checkGuard spec
+#guard !checkGuard {spec with passes := [{kernel with object := .empty}]}
+#guard !checkGuard {spec with passes := [{kernel with slots := [0,0]}]}
+#guard !checkGuard {spec with pool := [⟨4096,1024⟩,⟨6144,2048⟩]}
+#guard !checkGuard {spec with pool := [⟨4100,1024⟩,⟨6144,1024⟩]}
+#guard !checkGuard {spec with pool := [⟨4096,2048⟩,⟨5120,2048⟩]}
+
+-- Both passes use exactly the same certified object with different
+-- bindings. Install neither pass if the loader rejects those bytes.
+def installed : GpuLaunchGuard :=
+  if checkGuard spec then spec else {spec with passes := []}
+
+#guard installed.passes.length == 2
+
+theorem gpu_spec_checked : checkGuard installed = true := by
+  unfold installed
+  split
+  · assumption
+  · decide +kernel
+
+theorem reject_wrong_page : (issue spec opened (.launch 0 8 0 1 1)).isNone := by decide +kernel
+theorem reject_excess_work : (issue spec opened (.launch 0 7 0 2 33)).isNone := by decide +kernel
+theorem reject_wrapped_id : (issue spec opened (.launch 0 7 (2^26) 1 1)).isNone := by decide +kernel
+theorem reject_dirty_reuse :
+    (issue spec (run spec [.done,.openPage 7 0,.closePage 7,.openPage 8 0])
+      (.launch 0 8 0 1 1)).isNone := by decide +kernel
+
+#guard (issue spec opened (.launch 0 7 1 2 32)).any (!·.barrier)
+#guard (issue spec (step spec opened (.launch 0 7 1 2 32)) (.launch 1 7 0 1 1)).any (·.barrier)
+#guard (issue spec (run spec [.done,.openPage 7 0]) (.launch 0 7 0 1 1)).isSome
+#guard (issue spec (run spec [.openPage 7 0]) (.launch 0 7 0 1 1)).isNone
+
+end MallowCert.Core.Guard.Gpu.Example
+
+example := @Gpu.gpu_launch_guard_trace_safe
+example := Gpu.gpu_launch_guard_trace_safe _ Gpu.Example.gpu_spec_checked
+
+-- Scan the proof modules, including generated and private declarations.
 -- Native decision procedures would add axioms outside this list.
 open Lean in
 run_cmd do
@@ -11,12 +68,12 @@ run_cmd do
   let mut total := 0
   let mut stated := 0
   let mut used : List Name := []
-  let modules := [`MallowCert.Core.Guard, `MallowCert.X86.Guard]
+  let modules := [`MallowCert.Core.Guard, `MallowCert.Core.GpuLaunchGuard, `MallowCert.X86.Guard]
   let mut seen : List Name := []
   for (name, ci) in env.constants do
-    let some idx := env.getModuleIdxFor? name | continue
-    let mod := env.header.moduleNames[idx.toNat]!
-    unless modules.contains mod do continue
+    let mod := if let some idx := env.getModuleIdxFor? name then
+        env.header.moduleNames[idx.toNat]! else env.header.mainModule
+    unless modules.contains mod || (`MallowCert.Core.Guard.Gpu.Example).isPrefixOf name do continue
     if ci matches .axiomInfo _ then throwError "Unexpected Guard axiom {name}"
     if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
       throwError "Incomplete Guard declaration {name}"

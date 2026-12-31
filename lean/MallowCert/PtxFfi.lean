@@ -148,7 +148,7 @@ def explainPtxLaunch (policy ptx descriptor : ByteArray) : String := Id.run do
   let some a := decodePtxLaunch p descriptor | return "Malformed PTL1 or argument types/counts disagree with PTP1"
   if !launchOK p a then return "Invalid grid, buffer length, alignment or aliasing"
   if m.code.any (· matches .atom ..) then return "Concrete write disjointness does not cover atomic writes"
-  if !(scattered m p).isEmpty then return "Concrete write disjointness does not cover scattered writes"
+  if (scatterIssue m p (tracked m p)).isSome then return "Unproved data-dependent store"
   return s!"PTX kernel '{p.entry}' failed certification or write disjointness for this launch"
 
 /-- Replay the bounded traversal with the same transfer predicates, retaining
@@ -183,6 +183,10 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
     | .jump dest => go dest s path lp
     | .branch d yes no =>
       if !(s d).known then return ← failAt "unknown branch predicate"
+      if let some (stop,a,b) := diamond m p (epochTable m) s path (s d) yes no then
+        let joined := joinRegs n s a b
+        let tail ← diagnose m p n (splits-1) stop joined path lp
+        return {(tail.log (a.sites ++ b.sites)) with cost := tail.cost + 1}
       let a ← diagnose m p n (splits-1) yes s (assume true (s d) path) lp
       let b ← diagnose m p n (splits-1-a.cost) no s (assume false (branchTest (s d)) path) lp
       let some r := merge (s d) a b | return ← failAt "divergent barrier or warp synchronization"
@@ -226,7 +230,8 @@ def explainPtx (policy cert ptx : ByteArray) : String := Id.run do
   | .error reason => return s!"{loc}, {reason}"
   | .ok rep =>
     if rep.out.isNone then return loc ++ ": incomplete synchronization schedule"
-    let some s := racy m p (inside rep.sites) | return loc ++ ": accepted"
+    let some s := raceIssue m p (tracked m p) | return loc ++ ": accepted"
+    if stripProof m p then return loc ++ ": accepted"
     let ins := ((m.code[s.pc]?).map PtxInsn.render).getD "" |>.trimAscii
     return s!"{loc}, PC {s.pc} ({ins}): distinct invocations may store to the same bytes of buffer '{s.name}' (write race)"
 

@@ -102,7 +102,7 @@ private def typed (env : Locals) (ty : Ty) : Read Value := do
 private def readBin (ty : Ty) (tag : Nat) : Read Bin := do
   let ops : List (Option Bin) := match ty with
     | .u => [.some .add,.some .sub,.some .mul,.some .band,.some .bor,.some .xor,.some .shl,
-             .some .shr,.some .eq,.some .ne,.some .lt,.some .le,.some .gt,.some .ge]
+             .some .shr,.some .eq,.some .ne,.some .lt,.some .le,.some .gt,.some .ge,.some .udiv]
     | .f => [.some .fadd,.some .fsub,.some .fmul,none,none,none,none,none,.some .feq,
              .some .fne,.some .flt,.some .fle,.some .fgt,.some .fge,.some .fdiv]
     | .pred => []
@@ -162,9 +162,6 @@ private def simple (p : Policy) (env : Locals) (tag d : Nat) : Read (Code × Loc
     let x ← operand env
     let y ← typed env x.ty
     let op ← readBin x.ty kind
-    if op == .shl || op == .shr then
-      let .num n := y.term | throw "shift requires a bounded count"
-      require (n < 32) "shift count exceeds width"
     let t := if x.ty == .f then Term.unknown d else .bin op x.term y.term
     return (.calc d (.bin op x y), ← define env key ⟨d,op.result,t,x.cost + y.cost + 1⟩)
   | 5 => readAccess p env d
@@ -185,11 +182,27 @@ private def block (p : Policy) (env : Locals) : Nat → Read (Code × Locals)
     let d := (← get).next
     require (d < 16384) "instruction budget exhausted"
     modify fun s => { s with next := d+8 }
-    let (head,after_) ← if tag == 7 then do
+    let (head,after_) ← if tag == 7 || tag == 10 then do
         let c ← typed env .pred
-        let (x,_) ← block p env fuel
-        let (y,_) ← block p env fuel
-        pure (Code.branch d c x y,env)
+        let (x,left) ← block p env fuel
+        let (y,right) ← block p env fuel
+        -- Each incoming value must dominate its own predecessor. The join
+        -- exposes only fresh results, opaque to the safety projection.
+        let n ← if tag == 10 then word else pure 0
+        require (n ≤ 1024) "too many selection results"
+        let mut phis := []
+        let mut joined := env
+        for _ in [:n] do
+          let key ← word
+          let a ← operand left
+          let b ← typed right a.ty
+          require (a.ty != .pred) "expected scalar selection result"
+          let id := (← get).next
+          require (id < 16384) "instruction budget exhausted"
+          modify fun s => {s with next := id+1}
+          joined ← define joined key {id, ty := a.ty, term := .unknown id}
+          phis := Phi.mk id a b :: phis
+        pure (Code.branch d c x y phis.reverse,joined)
       else if tag == 8 then do
         let key ← word
         let lo ← typed env .u
@@ -245,6 +258,18 @@ theorem spirv_checkObject_races {policy cert spv}
   rename_i raw parsed
   have checked := checkKernel_sound ok
   exact ⟨p,m,hp,hm,Classical.byContradiction raw,Classical.byContradiction parsed,checked.1,checked.2.1⟩
+
+theorem spirv_checkObject_defined {policy cert spv}
+    (ok : checkSpirvObject policy cert spv = .ok ()) :
+    ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
+      ∀ a (u : Spirv.Input), Spirv.Conforms p a → u.lane < p.threads → Spirv.Defined p a u m.code := by
+  unfold checkSpirvObject at ok
+  split at ok <;> try contradiction
+  rename_i p hp
+  split at ok <;> try contradiction
+  rename_i m hm
+  iterate 5 split at ok <;> try contradiction
+  exact ⟨p,m,hp,hm,fun _ _ v lane => checkKernel_defined ok v lane⟩
 
 theorem spirv_checkObject_sound {policy cert spv}
     (ok : checkSpirvObject policy cert spv = .ok ()) :

@@ -130,10 +130,10 @@ theorem explore_threads {m p rep} (ok : explore m p = some rep) :
 
 theorem lane_sound {m p rep plan} (ok : explore m p = some rep) (hout : rep.out = some plan)
     {u} (v : Valid m p u) (data : Oracle) (r : Regs) :
-    Good rep.sites m u data 0 0 r (plan.eval u fun _ _ => []) := by
+    Good ⟨rep.sites,false⟩ m u data 0 0 r (plan.eval u fun _ _ => []) := by
   simp [explore,guard,Option.bind_eq_some_iff] at ok
   obtain ⟨_,hgo,hb⟩ := ok
-  exact check_sound rep.sites m p _ _ hgo v (again := ⟨fun _ => [],fun _ _ => []⟩)
+  exact check_sound ⟨rep.sites,false⟩ m p _ _ hgo v (again := ⟨fun _ => [],fun _ _ => []⟩)
     (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,hb,hout])
 
 theorem executes_unique {m u data k pc r xs ys}
@@ -271,7 +271,7 @@ theorem group_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK 
 theorem hits_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK p a)
     (race : RaceProof m p a) {sp : AccessSpace} {c d} {u v : Fin m.threads}
     (cu : c < a.blocks) (cv : d < a.blocks)
-    (ne : sp.distinct (c,u.val) (d,v.val)) (keep : sp.localOnly ∨ sp.name ∉ scattered m p)
+    (ne : sp.distinct (c,u.val) (d,v.val))
     {x y i j w z} (conflict : w = true ∨ z = true) (pos : 0 < i) (pos' : 0 < j)
     (s : ∃ s ∈ stores m p, s.hits (laneInput a c u) sp (.ofWrite w) x i)
     (t : ∃ t ∈ stores m p, t.hits (laneInput a d v) sp (.ofWrite z) y j) :
@@ -280,12 +280,10 @@ theorem hits_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK p
   obtain ⟨t,mt,ht⟩ := t
   obtain ⟨s,ms,ss,ks,ws,g,ρ,ps,es⟩ := summarize_hits ms hs
   obtain ⟨t,mt,st,kt,wt,g',ρ',pt,et⟩ := summarize_hits mt ht
-  have mem {r : Site} (mr : r ∈ summarize (stores m p)) (hr : r.space = sp) : r ∈ tracked m p :=
-    List.mem_filter.mpr ⟨mr,by simpa [Site.name,hr,scattered] using keep⟩
   rw [es,et,← ws,← wt]
   apply group_disjoint cert launch race (u := {laneInput a c u with ghosts := g, rounds := ρ})
     (v := {laneInput a d v with ghosts := g', rounds := ρ'}) rfl rfl cu cv u.isLt v.isLt
-    (mem ms ss) (mem mt st) (ss.trans st.symm) _ _ ps pt (by omega) (by omega)
+    ms mt (ss.trans st.symm) _ _ ps pt (by omega) (by omega)
   · rw [ss]; exact ne
   · rw [ks,kt,AccessKind.conflicts_iff]
     simpa [AccessKind.ofWrite] using conflict
@@ -307,7 +305,7 @@ theorem execution_logged {m p rep plan u data r es} (ok : explore m p = some rep
     (hout : rep.out = some plan) (v : Valid m p u) (run : Executes m u.real data 0 0 r es) :
     ∀ pre e post, es = pre ++ e :: post →
       Logged (stores m p) m u (plan.label m u (barriers m pre).length) e := by
-  obtain ⟨es',run',_,log,schedule⟩ := lane_sound ok hout v data r
+  obtain ⟨es',run',_,log,schedule⟩ := lane_sound ok hout v data r (by simp)
   rw [executes_unique run run']
   intro pre e post eq
   have pref : ((plan.eval u fun _ _ => []).filter (barrier m)).take (barriers m pre).length =
@@ -333,7 +331,7 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
     (race : RaceProof m p a)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) :
-    WriteRaceFree m a (scattered m p) := by
+    WriteRaceFree m a [] := by
   obtain ⟨rep,hx,hout⟩ := (Option.any_eq_true ..).mp (analyzed cert)
   obtain ⟨plan,hout⟩ := Option.isSome_iff_exists.mp hout
   have logs (c) (t : Fin m.threads) (hc : c < a.blocks) (d r es)
@@ -357,10 +355,9 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
     by_cases same : n = k
     · subst k
       have hw := wr.elim id id
-      have keep : n ∉ scattered m p := fun h => out n h ⟨bx,fx⟩
       have pos (t : PtxType) : 0 < t.bytes := by cases t <;> decide
       have dis := hits_disjoint cert launch race (sp := .global n) (u := u) (v := v) cu cv
-        (fun eq => ne (by simpa [Fin.ext_iff] using eq)) (.inr keep) conflict (pos i) (pos j) (lx hw) (ly hw)
+        (fun eq => ne (by simpa [Fin.ext_iff] using eq)) conflict (pos i) (pos j) (lx hw) (ly hw)
       unfold Apart at *
       omega
     · have lay : layout a.buffers := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp launch).1).1 |>
@@ -378,7 +375,7 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
     by_cases eq : n = k
     · subst k
       have dis := hits_disjoint cert launch race (sp := .shared n (plan.label m (laneInput a c u) (barriers m pre).length))
-        (u := u) (v := v) hc hc ⟨rfl,fun h => ne (Fin.ext h)⟩ (.inl rfl) conflict pos pos' lx ly
+        (u := u) (v := v) hc hc ⟨rfl,fun h => ne (Fin.ext h)⟩ conflict pos pos' lx ly
       left
       unfold Apart at *
       omega
@@ -387,14 +384,14 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
 theorem race_sound {m p a} (cert : (analyze m p).isSome) (launch : launchOK p a) (race : raceOK m p a)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) :
-    WriteRaceFree m a (scattered m p) :=
+    WriteRaceFree m a [] :=
   access_disjoint cert launch (.inl race) shared
 
 theorem race_static_sound {m p a grid} (cert : (analyze m p).isSome) (launch : launchOK p a)
     (race : raceStatic m p grid) (fits : a.blocks ≤ grid)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) :
-    WriteRaceFree m a (scattered m p) :=
+    WriteRaceFree m a [] :=
   access_disjoint cert launch (.inr ⟨grid,fits,race⟩) shared
 
 /-- The launch itself was checked. There are no omitted output buffers and
@@ -405,20 +402,18 @@ theorem certifyLaunch_sound {m p a} (ok : certifyLaunch m p a) :
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) ∧
     (∀ op d addr args, PtxInsn.atom op d addr args ∉ m.code) ∧ WriteRaceFree m a [] := by
   simp only [certifyLaunch,Bool.and_eq_true,Option.any_eq_true] at ok
-  obtain ⟨⟨⟨launch,sh⟩,ordinary⟩,rep,hx,⟨⟨out,all⟩,free⟩,race⟩ := ok
+  obtain ⟨⟨⟨launch,sh⟩,ordinary⟩,rep,hx,⟨out,free⟩,race⟩ := ok
   have shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64 := by
     intro name size mem
     simpa using List.all_eq_true.mp sh _ mem
-  have cert : certify m p := (Option.any_eq_true ..).mpr ⟨rep,hx,Bool.and_eq_true_iff.mpr ⟨out,free⟩⟩
+  have cert : certify m p := (Option.any_eq_true ..).mpr ⟨rep,hx,Bool.and_eq_true_iff.mpr ⟨out,Bool.or_eq_true_iff.mpr (.inl free)⟩⟩
   have checked : raceOK m p a := by simpa [raceOK,tracked,stores,hx] using race
   refine ⟨cert,launch,checked,shared,?_,?_⟩
   · intro op d addr args mem
     have := List.all_eq_true.mp ordinary (.atom op d addr args) (by simpa using mem)
     contradiction
-  · have none_ : scattered m p = [] := by simp [scattered,stores,hx,List.isEmpty_iff.mp all]
-    rw [← none_]
-    exact race_sound (certify_analyze cert) launch checked shared
+  · exact race_sound (certify_analyze cert) launch checked shared
 
 theorem uncovered_sound {m p sites todo launches}
     (sub : ∀ s ∈ todo, s ∈ sites) (ok : uncovered m p sites launches todo = none) :
@@ -444,24 +439,126 @@ theorem uncovered_sound {m p sites todo launches}
       · exact ih (fun t ht => sub _ (List.mem_filter.mp ht).1) ok s (by simp [hs,hit])
     · exact ih sub ok
 
-/-- What a certificate says about races without knowing the launch. Either
-    every launch of up to three groups is free of them, or each live global PC
-    and each shared array/epoch/kind has a legal race-free witness. For a
-    particular launch, use `race_sound` or `race_static_sound`. -/
+/-- A store indexed by loaded data needs no candidate launch. For every
+    non-wrapping grid, its bytes are apart from every other invocation's
+    logged accesses to the same allocation, for arbitrary load snapshots. -/
+theorem certify_scatter_disjoint {m p} (ok : certify m p) (ordinary : stripProof m p = false)
+    {a} (launch : launchOK p a) (fits : a.blocks*m.threads ≤ 2^32)
+    {s t : Site} (ms : s ∈ tracked m p) (mt : t ∈ tracked m p)
+    (data : s.scattered) (write : s.kind = .write) (same : s.space = t.space)
+    {u v : Input} (lu : u.launch = a) (lv : v.launch = a) (cu : u.cta < a.blocks)
+    (cv : v.cta < a.blocks) (tu : u.tid < m.threads) (tv : v.tid < m.threads)
+    (ne : s.space.distinct (u.cta,u.tid) (v.cta,v.tid))
+    (pu : Holds u s.path) (pv : Holds v t.path) (sw : 0 < s.width) (tw : 0 < t.width) :
+    Apart (s.offset.val u) s.width (t.offset.val v) t.width := by
+  have lanes := lanes_small (certify_analyze ok)
+  obtain ⟨rep,hx,ok⟩ := (Option.any_eq_true ..).mp ok
+  have free := Option.isNone_iff_eq_none.mp ((Bool.or_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2).resolve_right (by simp [ordinary]))
+  have eq : summarize rep.sites = tracked m p := by simp [tracked,stores,hx]
+  rw [eq,raceIssue] at free
+  split at free <;> try contradiction
+  rename_i clean
+  have test := List.find?_eq_none.mp clean s ms
+  simp only [write,data,beq_self_eq_true,Bool.true_and,Bool.not_eq_true] at test
+  have grid := Nat.le_min.mpr ⟨grid_small launch,
+    ((Nat.le_div_iff_mul_le (show 0 < m.threads by omega)).mpr fits)⟩
+  exact linear_sound (by simpa using test :
+      linear ⟨atCompile,min (2^31) (2^32/m.threads),m.threads⟩ p
+        ((tracked m p).filter (·.space == s.space)) s.space.localOnly)
+    (by simp [ms]) (by simp [mt,same])
+    ⟨atCompile_sound _,Nat.lt_of_lt_of_le cu grid,tu,Nat.min_le_left ..,lanes⟩
+    ⟨atCompile_sound _,Nat.lt_of_lt_of_le cv grid,tv,Nat.min_le_left ..,lanes⟩
+    (lu.trans lv.symm) pu pv (Core.AccessSpace.ne ne)
+    (fun h => by simp [Core.AccessSpace.distinct,h] at ne; exact ne.1)
+    (by simp [Core.AccessKind.conflicts_iff,write]) sw tw
+
+/-- Race freedom for row strips uses a single immutable image for both
+    invocations. Mutable loads still range over arbitrary oracle results.
+    This profile has neither workgroup storage nor atomic operations. -/
+def StripFree (m : PtxModule) (p : PtxPolicy) : Prop :=
+  m.shared = [] ∧ (∀ op d addr args, PtxInsn.atom op d addr args ∉ m.code) ∧
+  ∀ (a : Launch), launchOK p a →
+  ∀ (c₁ c₂ : Nat) (t₁ t₂ : Fin m.threads), c₁ < a.blocks → c₂ < a.blocks → (c₁,t₁) ≠ (c₂,t₂) →
+  ∀ (d₁ d₂ : Oracle) (r₁ r₂ : Regs) (es₁ es₂ : List Event),
+    ConsistentReads m (laneInput a c₁ t₁) d₁ 0 0 r₁ → ConsistentReads m (laneInput a c₂ t₂) d₂ 0 0 r₂ →
+    Executes m (laneInput a c₁ t₁) d₁ 0 0 r₁ es₁ → Executes m (laneInput a c₂ t₂) d₂ 0 0 r₂ es₂ →
+  ∀ sp₁ sp₂ x₁ x₂ ty₁ ty₂ w₁ w₂,
+    .access sp₁ x₁ ty₁ w₁ ∈ es₁ → .access sp₂ x₂ ty₂ w₂ ∈ es₂ →
+    sp₁ ≠ .shared → sp₂ ≠ .shared → (w₁ = true ∨ w₂ = true) → Apart x₁ ty₁.bytes x₂ ty₂.bytes
+
+theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
+  simp only [stripProof,Bool.and_eq_true,beq_iff_eq,Option.any_eq_true,List.isEmpty_iff,
+    Option.isSome_iff_exists,List.all_eq_true] at ok
+  obtain ⟨⟨⟨size,empty⟩,ordinary⟩,rep,hgo,⟨back,plan,hout⟩,⟨strip,k⟩,_,all⟩ := ok
+  refine ⟨empty,fun op d addr args mem => ?_,?_⟩
+  · have := ordinary (.atom op d addr args) (by simpa using mem)
+    contradiction
+  intro a launch c d u v cu cv ne d₁ d₂ r₁ r₂ xs ys coherent₁ coherent₂ rx ry sp sq x y i j w z ex ey gx gy conflict
+  have logs (g) (t : Fin m.threads) (hc : g < a.blocks) (data r es)
+      (consistent : ConsistentReads m (laneInput a g t) data 0 0 r)
+      (run : Executes m (laneInput a g t) data 0 0 r es) {e} (mem : e ∈ es) :
+      ∃ phase, Logged rep.sites m (laneInput a g t) phase e := by
+    have valid : Valid m p (laneInput a g t) :=
+      ⟨launch,hc,t.isLt,by omega,by simp [empty]⟩
+    obtain ⟨events,ran,_,logged,_⟩ := check_sound ⟨rep.sites,true⟩ m p _ _ hgo valid
+      (data := data) (r := r) (k := 0) (again := ⟨fun _ => [],fun _ _ => []⟩)
+      (goal := plan.eval (laneInput a g t) fun _ _ => [])
+      (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,back,hout])
+      (fun _ => consistent)
+    obtain ⟨pre,post,eq⟩ := List.append_of_mem mem
+    exact ⟨_,logged pre e post ((executes_unique ran run).trans eq)⟩
+  obtain ⟨_,lx⟩ := logs c u cu _ _ _ coherent₁ rx ex
+  obtain ⟨_,ly⟩ := logs d v cv _ _ _ coherent₂ ry ey
+  have ng {s : Space} (h : s ≠ .shared) : (s == .shared) = false := by
+    cases s <;> first | rfl | contradiction
+  simp only [Logged,LoggedAccess,ng gx,ng gy,Bool.false_eq_true,↓reduceIte,laneInput] at lx ly
+  obtain ⟨n,hn,wn,bx,fx,lx⟩ := lx
+  obtain ⟨k,hk,wk,by_,fy,ly⟩ := ly
+  have wr := conflict.imp wn wk
+  by_cases same : n = k
+  · subst k
+    have hw := wr.elim id id
+    obtain ⟨s,ms,_,_,ws,g,ρ,ps,es⟩ := lx hw
+    obtain ⟨t,mt,_,_,wt,g',ρ',pt,et⟩ := ly hw
+    have gc : c < 2^32 := by have := grid_small launch; omega
+    have gd : d < 2^32 := by have := grid_small launch; omega
+    obtain ⟨is,_,os⟩ := Strip.check_sound (all s ms) ps gc
+    obtain ⟨it,_,ot⟩ := Strip.check_sound (all t mt) pt gd
+    have dis := Strip.unique os ot rfl gc gd (size ▸ u.isLt) (size ▸ v.isLt)
+      (fun eq => ne (by simpa [Fin.ext_iff] using eq))
+    rw [← es,← et] at dis
+    unfold Apart at *
+    omega
+  · have lay : layout a.buffers := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp launch).1).1 |>
+      fun h => (Bool.and_eq_true_iff.mp h).2
+    have := physical_disjoint lay hn hk (by rwa [buf_name,buf_name]) wr
+    unfold Apart
+    omega
+
+/-- Immutable row strips are checked for all launches with coherent reads.
+    Otherwise every launch of up to three groups is race-free or each live
+    global PC and shared array/epoch/kind has a legal race-free witness.
+    In both ordinary cases `certify_scatter_disjoint` additionally requires
+    a static proof for destinations indexed by loaded data. -/
 theorem certify_races {m p} (ok : certify m p) :
+    StripFree m p ∨
     (∀ a, launchOK p a → a.blocks ≤ 3 → (∀ name size, (name,size) ∈ m.shared →
         a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
-      WriteRaceFree m a (scattered m p)) ∨
+      WriteRaceFree m a []) ∨
     ∀ s ∈ tracked m p, s.dead = false → ∃ t ∈ tracked m p, t.goal = s.goal ∧ ∃ a, launchOK p a ∧
       t.feasible m a ∧ ((∀ name size, (name,size) ∈ m.shared →
         a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
-      WriteRaceFree m a (scattered m p)) := by
+      WriteRaceFree m a []) := by
   have cert := certify_analyze ok
   obtain ⟨rep,hx,ok⟩ := (Option.any_eq_true ..).mp ok
-  have none_ := Option.isNone_iff_eq_none.mp (Bool.and_eq_true_iff.mp ok).2
-  have eq : inside rep.sites = tracked m p := by simp [tracked,stores,hx]
+  rcases Bool.or_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2 with free | strip
+  case inr => exact .inl (stripProof_sound strip)
+  right
+  have none_ := Option.isNone_iff_eq_none.mp free
+  have eq : summarize rep.sites = tracked m p := by simp [tracked,stores,hx]
   rw [eq] at none_
   unfold raceIssue at none_
+  split at none_ <;> try contradiction
   split at none_
   · rename_i static
     exact .inl fun a launch fits shared => race_static_sound cert launch static fits shared
@@ -560,7 +657,7 @@ theorem ptx_certify_sound {m p} (ok : certify m p)
   obtain ⟨rep,hx,hout⟩ := Option.bind_eq_some_iff.mp ha
   have hn := explore_threads hx
   have lanes (i : Fin m.threads) := lane_sound hx hout (u := laneInput a cta i)
-    ⟨launch,hc,i.isLt,hn.2,shared⟩ (data i) (regs i)
+    ⟨launch,hc,i.isLt,hn.2,shared⟩ (data i) (regs i) (by simp)
   refine ⟨by simp only [launchOK,Bool.and_eq_true] at launch; exact launch.1.1.2,
     fun i => ?_,?_⟩
   · obtain ⟨es,run,_⟩ := lanes i

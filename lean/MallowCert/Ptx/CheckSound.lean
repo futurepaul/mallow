@@ -108,16 +108,39 @@ theorem phase_step {m u pc r data e dest t}
     simp [epochEdges,hf]
     <;> grind
 
-def Good (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r : Regs)
-    (goal : List Nat) :=
-  ∃ es, Executes m u.real data k pc r es ∧ (∀ e ∈ es, Safe m u.launch e) ∧
-    (∀ pre e post, es = pre ++ e :: post → Logged S m u (phaseAfter m pc pre) e) ∧ syncs es = goal
+/-- The second traversal is conditional on consistency at *actual* read
+    events. This prefix relation follows the very same machine steps and
+    oracle times as Executes, including repeated visits in loops. -/
+inductive Future (m : PtxModule) (u : Input) (data : Oracle) :
+    Nat → Nat → Regs → Nat → Nat → Regs → Prop
+  | here {k pc r} : Future m u data k pc r k pc r
+  | next {k pc r e dest t j q regs}
+      (step : advance u pc r (data k) (fetch m pc) = some (e,dest,t))
+      (tail : Future m u data (k+1) dest t j q regs) : Future m u data k pc r j q regs
 
-theorem Good.next {S m u data k pc r e dest t rest goal}
+def ConsistentReads (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r : Regs) :=
+  ∀ {j q regs}, Future m u.real data k pc r j q regs →
+    ∀ a d, fetch m q = .mem false .global .u32 a [d] →
+    ∀ name off, (u.launch.buf name) ∈ u.launch.buffers → (u.launch.buf name).writable = false →
+      regs a = (u.launch.buf name).base + off → off + 4 ≤ (u.launch.buf name).bytes →
+      data j d = u.launch.roMem name off
+
+structure Evidence where
+  sites : List Site
+  immutable : Bool
+
+def Good (S : Evidence) (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r : Regs)
+    (goal : List Nat) :=
+  (S.immutable → ConsistentReads m u data k pc r) →
+  ∃ es, Executes m u.real data k pc r es ∧ (∀ e ∈ es, Safe m u.launch e) ∧
+    (∀ pre e post, es = pre ++ e :: post → Logged S.sites m u (phaseAfter m pc pre) e) ∧ syncs es = goal
+
+theorem Good.next {S : Evidence} {m u data k pc r e dest t rest goal}
     (exec : advance u.real pc r (data k) (fetch m pc) = some (e,dest,t))
-    (safe : Safe m u.launch e ∧ Logged S m u (epoch m pc) e) (tail : Good S m u data (k+1) dest t rest)
+    (safe : Safe m u.launch e ∧ Logged S.sites m u (epoch m pc) e) (tail : Good S m u data (k+1) dest t rest)
     (eq : (e.syncPC.toList ++ rest) = goal) : Good S m u data k pc r goal := by
-  obtain ⟨es,run,h,logs,hs⟩ := tail
+  intro consistent
+  obtain ⟨es,run,h,logs,hs⟩ := tail fun mode _ _ _ steps => consistent mode (.next exec steps)
   refine ⟨_,.next exec run,by simpa [safe.1] using h,?_,?_⟩
   · intro pre ev post at_
     cases pre with
@@ -133,7 +156,7 @@ theorem Good.next {S m u data k pc r e dest t rest goal}
 def Loop.goal (l : Loop) (again : Cont) (r : Regs) : List Nat :=
   if l.turn then again.turn l.pc (r l.counter) else again.again l.id
 
-def Resume (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
+def Resume (S : Evidence) (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
     (again : Cont) (n : Nat) :=
   ∀ l ∈ lp, n ≤ l.id ∧ ∀ k r, l.index.val u < r l.counter → l.inv (r l.counter) →
     l.preserves u r → l.cong u (r l.counter) (l.index.val u) →
@@ -142,7 +165,7 @@ def Resume (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (lp : Lis
 /-- Universally quantify all unused snapshots, and the counters of all loops
     that are not open. Consequently a new load cannot accidentally inherit a
     bound on a previous register value. -/
-def State (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
+def State (S : Evidence) (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
     (again : Cont) (n : Nat) (s : Symbols) (path : Path) (r : Regs) :=
   ∀ (g : Oracle) (ρ : Nat → Nat), (∀ j, n ≤ j → g j = u.ghosts j) →
     (∀ l ∈ lp, ρ l.pc = u.rounds l.pc) →
@@ -202,10 +225,10 @@ theorem fits_log {S u again goal} {a : Report} {new} (fit : Report.fits S u agai
   ⟨⟨fit.1,fit.2.1,fun s h => fit.2.2 s (List.mem_append_right _ h)⟩,
     fun s h => fit.2.2 s (List.mem_append_left _ h)⟩
 
-def Sound (S : List Site) (m : PtxModule) (p : PtxPolicy) (n : Nat) (go : Checker) :=
+def Sound (S : Evidence) (m : PtxModule) (p : PtxPolicy) (n : Nat) (go : Checker) :=
   ∀ {pc s path lp report}, go pc s path lp = some report →
   ∀ {u data k r again goal}, Valid m p u → State S m u data lp again n s path r →
-    report.fits S u again goal → Good S m u data k pc r goal
+    report.fits S.sites u again goal → Good S m u data k pc r goal
 
 theorem Valid.rebind {m p u} (v : Valid m p u) (n r) : Valid m p (bindGhost u n r) :=
   ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩
@@ -214,18 +237,155 @@ theorem Sound.next {S m p n go} (ih : Sound S m p n go) {pc s path lp report}
     (ok : go pc s path lp = some report)
     {u data k r again goal} (v : Valid m p u)
     (st : State S m (bindGhost u n r) data lp again n s path r)
-    (fit : report.fits S u again goal) : Good S m u data k pc r goal :=
+    (fit : report.fits S.sites u again goal) : Good S m u data k pc r goal :=
   ih ok (u := bindGhost u n r) (v.rebind _ _) st (Report.rebind fit _ _)
 
+theorem State.map {S m u data lp again n s path r t r'}
+    (st : State S m u data lp again n s path r)
+    (transfer : ∀ w : Input, w.real = u.real → Models w s r → Models w t r') :
+    State S m u data lp again n t path r' := by
+  intro g ρ hg hρ
+  obtain ⟨hm,hp,hr⟩ := st g ρ hg hρ
+  exact ⟨transfer _ rfl hm,hp,hr⟩
+
+theorem model_forget {w s r ds result} (hm : Models w s r) :
+    Models w (overwrite s ds fun _ => .top) (overwrite r ds result) := by
+  intro i
+  unfold overwrite
+  split
+  · intro h; contradiction
+  · exact hm i
+
+/-- Every instruction on the chosen arm is executed, and contributes to
+    the same safety and dynamic access log as a normal checker step. -/
+theorem arm_sound {S m p u data lp again n path stop fuel pc s result k r goal changed nested} {initial : Symbols}
+    (ok : arm m p (epochTable m) stop fuel path nested pc s changed = some result)
+    (same : ∀ d, d ∉ changed → s d = initial d)
+    (v : Valid m p u) (st : State S m u data lp again n s path r)
+    (sub : result.sites ⊆ S.sites)
+    (next : ∀ k' r' regs path', (∀ d, d ∉ result.changed → regs d = initial d) →
+      State S m u data lp again n regs path' r' →
+      Good S m u data k' stop r' goal) : Good S m u data k pc r goal := by
+  induction fuel generalizing pc s k r result changed path nested with
+  | zero =>
+    rw [arm] at ok
+    split at ok <;> try contradiction
+    rename_i eq; subst pc; cases Option.some.inj ok; exact next k r s path same st
+  | succ fuel ih =>
+    rw [arm] at ok
+    split at ok
+    · rename_i eq; subst pc; cases Option.some.inj ok; exact next k r s path same st
+    cases hf : fetch m pc <;> rw [hf] at ok <;> try contradiction
+    case jump dst =>
+      exact Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩) (ih ok same st sub next) rfl
+    case branch d yes no =>
+      simp only [bind,guard,Option.bind_eq_some_iff] at ok
+      obtain ⟨_,test,a,ha,b,hb,ok⟩ := ok
+      split at test <;> try contradiction
+      rename_i valid
+      have known := (Bool.and_eq_true_iff.mp valid).2
+      cases Option.some.inj ok
+      refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩) ?_ rfl
+      split
+      · rename_i ht
+        refine ih ha same ?_ (fun _ h => sub (List.mem_append_left _ h))
+          (fun k' r' regs path' keep => next k' r' regs path' (fun i h => keep i (fun e => h (List.mem_append_left _ e))))
+        intro g ρ hg hρ
+        obtain ⟨hm,hp,hr⟩ := st g ρ hg hρ
+        exact ⟨hm,assume_sound _ _ _ hp (by simpa [← hm _ known] using ht),hr⟩
+      · rename_i ht
+        refine ih hb same ?_ (fun _ h => sub (List.mem_append_right _ h))
+          (fun k' r' regs path' keep => next k' r' regs path' (fun i h => keep i (fun e => h (List.mem_append_right _ e))))
+        intro g ρ hg hρ
+        obtain ⟨hm,hp,hr⟩ := st g ρ hg hρ
+        exact ⟨hm,assume_sound _ _ _ hp (by simpa [← hm _ known] using ht),hr⟩
+    case assign d x =>
+      dsimp only at ok
+      split at ok <;> try contradiction
+      refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
+        (ih ok ?_ (st.map ?_) sub next) rfl
+      · intro i hi; simp only [List.mem_cons,not_or] at hi; simpa [put,hi.1] using same i hi.2
+      intro w he hm; rw [← he]; exact model_put hm d x
+    case forget ds =>
+      refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
+        (ih ok ?_ (st.map fun _ _ hm => model_forget hm) sub next) rfl
+      intro i hi; simp only [List.mem_append,not_or] at hi
+      simpa [overwrite,hi.1] using same i hi.2
+    case mem w sp t a ds =>
+      simp only [bind,guard,Option.bind_eq_some_iff] at ok
+      obtain ⟨_,safe,tail,got,ok⟩ := ok
+      split at safe <;> try contradiction
+      rename_i test
+      cases Option.some.inj ok
+      obtain ⟨hm,h,_⟩ := st u.ghosts u.rounds (by simp) (by simp)
+      have facts := accessPath_sound v h (s a)
+      refine Good.next (rest := goal) (by rw [hf,advance])
+        ⟨memory_sound v facts hm test,
+          access_logged v facts hm test (fun _ mem => sub (List.mem_append_left _ mem))⟩
+        (ih got ?_ (st.map fun _ _ hd => model_forget hd)
+          (fun _ mem => sub (List.mem_append_right _ mem)) next) rfl
+
+      intro i hi; simp only [List.mem_append,not_or] at hi
+      simpa [overwrite,hi.1] using same i hi.2
+
+theorem joinRegs_sound {n u r} {s regs : Symbols} {a b : Arm} (hg : Input.ghosts u n = r)
+    (same : ∀ d, d ∉ a.changed ++ b.changed → regs d = s d)
+    (h : Models u regs r) : Models u (joinRegs n s a b) r := by
+  intro d
+  unfold joinRegs loaded overwrite
+  split
+  · simp [Term.val,Term.eval,hg]
+  · rename_i hd
+    rw [← same d (by simpa using hd)]
+    exact h d
+
+theorem diamond_sound {S m p n go} (ih : Sound S m p n go)
+    {pc} {s : Symbols} {path lp report u data k r again goal d yes no stop a b}
+    (hf : fetch m pc = .branch d yes no) (known : (s d).known)
+    (arms : diamond m p (epochTable m) s path (s d) yes no = some (stop,a,b))
+    (ok : go stop (joinRegs n s a b) path lp = some report)
+    (v : Valid m p u) (st : State S m u data lp again (n+1) s path r)
+    (fit : (report.log (a.sites ++ b.sites)).fits S.sites u again goal) :
+    Good S m u data k pc r goal := by
+  simp only [diamond,bind,Option.bind_eq_some_iff] at arms
+  obtain ⟨_,_,_,ha,_,hb,_,_,arms⟩ := arms
+  cases Option.some.inj arms
+  obtain ⟨tail,logs⟩ := fits_log fit
+  have join {path' k' r'} {regs : Symbols} (same : ∀ d, d ∉ a.changed ++ b.changed → regs d = s d)
+      (hs : State S m u data lp again (n+1) regs path' r') :
+      Good S m u data k' stop r' goal := by
+    apply Sound.next ih ok v _ tail
+    have joined := hs.next (t := joinRegs n s a b)
+      (r' := r') (fun _ _ hg hm => joinRegs_sound hg same hm)
+    intro g ρ hg hρ
+    obtain ⟨hm,_,res⟩ := joined g ρ hg hρ
+    have hp := (st g ρ (fun j hj => by rw [hg j (by omega)]; simp [bindGhost,show j ≠ n by omega]) hρ).2.1
+    exact ⟨hm,hp,res⟩
+  refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩) ?_ rfl
+  split
+  · rename_i ht
+    refine arm_sound (initial := s) ha (fun _ _ => rfl) v ?_ (fun _ h => logs _ (List.mem_append_left _ h))
+      (fun _ _ _ _ same => join (fun d hd => same d (fun h => hd (List.mem_append_left _ h))))
+    intro g ρ hg hρ
+    obtain ⟨hm,hp,hr⟩ := st g ρ hg hρ
+    exact ⟨hm,assume_sound _ _ _ hp (by simpa [← hm _ known] using ht),hr⟩
+  · rename_i ht
+    refine arm_sound (initial := s) hb (fun _ _ => rfl) v ?_ (fun _ h => logs _ (List.mem_append_right _ h))
+      (fun _ _ _ _ same => join (fun d hd => same d (fun h => hd (List.mem_append_right _ h))))
+    intro g ρ hg hρ
+    obtain ⟨hm,hp,hr⟩ := st g ρ hg hρ
+    exact ⟨hm,assume_sound _ _ _ hp (by simpa [← hm _ known] using ht),hr⟩
+
 theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc s path lp report}
-    (ok : inspect m p (epochTable m) n budget go pc s path lp (fetch m pc) = some report)
+    (ok : inspect m p (epochTable m) S.immutable n budget go pc s path lp (fetch m pc) = some report)
     {u data k r again goal} (v : Valid m p u) (st : State S m u data lp again (n+1) s path r)
-    (fit : report.fits S u again goal) : Good S m u data k pc r goal := by
+    (fit : report.fits S.sites u again goal) : Good S m u data k pc r goal := by
   obtain ⟨hr,h,_⟩ := st u.ghosts u.rounds (by simp) (by simp)
   cases hf : fetch m pc <;> rw [hf,inspect] at ok
   case fault => contradiction
   case ret =>
     cases Option.some.inj ok
+    intro _
     exact ⟨[],.ret hf,by simp,by simp,(fit.2.1 _ rfl).symm⟩
   case assign d x =>
     refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
@@ -256,9 +416,38 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
     obtain ⟨rep,got,rfl⟩ := Option.map_eq_some_iff.mp ok
     obtain ⟨fit,sub⟩ := fits_log fit
     have h := accessPath_sound v h (s a)
-    exact Good.next (rest := goal) (by rw [hf,advance])
+    intro consistent
+    refine Good.next (rest := goal) (by rw [hf,advance])
       ⟨memory_sound v h hr hm,access_logged v h hr hm sub⟩
-      (Sound.next (ih _) got v (st.next fun _ _ hg he => model_loaded hg he) fit) rfl
+      (Sound.next (ih _) got v (st.next ?_) fit) rfl consistent
+    intro z he hg model
+    unfold afterMemory
+    split
+    · rename_i mode
+      split
+      · rename_i d name off addr
+        split
+        · rename_i test
+          simp only [Bool.and_eq_true,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at test
+          obtain ⟨lit,b,hb,eq,readonly⟩ := test
+          subst name
+          have known := (Bool.and_eq_true_iff.mp hm).1
+          rw [addr] at hm h
+          have valid := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hm).2).2
+          obtain ⟨mem,_,bound,within,_⟩ := global_bounds v h valid
+          have value := consistent mode .here a d hf b.name off.literalValue mem
+            ((buffer_facts v hb).2.2.2.2.1.trans readonly)
+            (by rw [hr a known,addr,bound]; exact congrArg _ (literal_val lit _ _))
+            (by unfold Term.literalValue; rw [literal_val lit _ u]; exact within)
+          have launch : z.launch = u.launch := (congrArg Input.launch he : z.real.launch = u.real.launch)
+          intro i
+          by_cases e : i = d
+          · subst i
+            simpa [put,overwrite,Term.val,Term.eval,Term.known,launch,Launch.roMem] using value
+          · simpa [put,overwrite,e,Ne.symm e] using model i
+        · exact model_loaded hg model
+      · exact model_loaded hg model
+    · exact model_loaded hg model
   case atomic op d a x y =>
     split at ok <;> try contradiction
     rename_i hm
@@ -281,8 +470,15 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
     exact Good.next (e := .sync pc) (rest := tail) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
       (Sound.next (ih _) ha v (st.next fun _ _ hg hm => model_fresh hg hm) ft) eq.symm
   case branch d yes no =>
-    simp [guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨known,a,ha,b,hb,hm⟩ := ok
+    split at ok <;> try contradiction
+    rename_i test
+    have known : (s d).known := by simpa using test
+    split at ok
+    · rename_i stop a b arms
+      obtain ⟨tail,ht,rfl⟩ := Option.map_eq_some_iff.mp ok
+      exact diamond_sound (ih _) hf known arms ht v st fit
+    simp [Option.bind_eq_some_iff] at ok
+    obtain ⟨a,ha,b,hb,hm⟩ := ok
     obtain ⟨fa,fb⟩ := merge_sound hm fit
     have st' := st.next (t := s) (r' := r) fun _ _ _ hm => hm
     refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩) ?_ rfl
@@ -385,7 +581,7 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
     (hc : closeLoop l report = some closed) (new : lp.find? (·.pc == l.pc) = none)
     {u data k r again goal s} (v : Valid m p u)
     (st : State S m u data lp again (l.id+1) s path r) (entry : l.entryOK s)
-    (fit : closed.fits S u again goal) : Good S m u data k l.pc r goal := by
+    (fit : closed.fits S.sites u again goal) : Good S m u data k l.pc r goal := by
   obtain ⟨_,start,first,_,uni⟩ := entry_sound v (st u.ghosts u.rounds (by simp) (by simp)).1 entry
   have apart : ∀ o ∈ lp, o.pc ≠ l.pc := by simpa using new
   unfold closeLoop at hc
@@ -430,7 +626,7 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
     rename_i ht
     cases Option.some.inj hc
     let next : Cont := ⟨fun id => if id = l.id then goal else again.again id,again.turn⟩
-    have fits : report.fits S u next goal := by
+    have fits : report.fits S.sites u next goal := by
       refine ⟨fun id hid => ?_,fit.2⟩
       simp only [next]
       split
@@ -452,7 +648,7 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
         simp only [Loop.goal,ht,next,↓reduceIte,Bool.false_eq_true]
         exact recur regs' (by change 2^32 - _ < 2^32 - _; omega) hi' hc' hk k'
 
-theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable m) n budget) := by
+theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable m) S.immutable n budget) := by
   induction n generalizing budget with
   | zero => intro pc s path lp report h; contradiction
   | succ n ih =>

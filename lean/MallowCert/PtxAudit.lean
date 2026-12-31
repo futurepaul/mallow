@@ -306,6 +306,38 @@ private def addressed (buf : Nat) (idx : PtxReg) (scale offset : Nat) : List Ptx
   (if offset == 0 then [] else [.alu .addOp .u64 (.tmp .a1) [.reg (.tmp .a1),.imm offset]]) ++
   [.alu .addOp .u64 (.tmp .a0) [.reg (.ptr buf),.reg (.tmp .a1)]]
 
+private def race00Policy : PtxPolicy :=
+  ⟨"race",64,[⟨"bins",true,"bins",2^31,4⟩,⟨"x",false,"x",2^31,4⟩],[]⟩
+
+/-- Both bounds checks from 00_race succeed when x contains all zeros,
+    yet every active lane would store to bins[0]. -/
+private def race00 : PtxModule :=
+  let init : List PtxInsn := [
+    .param .u64 (.ptr 0) "param_bins_ptr", .param .u64 (.len 0) "param_bins_len",
+    .param .u64 (.ptr 1) "param_x_ptr", .param .u64 (.len 1) "param_x_len",
+    .alu .mul_lo .u32 (.r 0) [.special .ctaid_x,.imm 64],
+    .alu .addOp .u32 (.r 0) [.reg (.r 0),.special .tid_x]]
+  let test := fun i d => [PtxInsn.cvt .plain .u64 .u32 (.tmp .t64) (.reg d),
+    .setp .lt .u64 (.r 2) (.reg (.tmp .t64)) (.reg (.len i)),
+    .bra (some (.negative (.r 2))) "$L_end"]
+  { name := "race", align16 := [], threads := 64, shared := []
+    params := [(.u64,"param_bins_ptr"),(.u64,"param_bins_len"),(.u64,"param_x_ptr"),(.u64,"param_x_len")]
+    regs := [(.u32,[.r 0,.r 1]),(.pred,[.r 2]),
+      (.u64,[.ptr 0,.len 0,.ptr 1,.len 1,.tmp .a0,.tmp .a1,.tmp .t64])]
+    code := (init ++ test 1 (.r 0) ++ addressed 1 (.r 0) 4 0 ++
+      [PtxInsn.mem false .global .u32 (.tmp .a0) [.r 1],.alu .andOp .b32 (.r 1) [.reg (.r 1),.imm 63]] ++
+      test 0 (.r 1) ++ addressed 0 (.r 1) 4 0 ++
+      [PtxInsn.mem true .global .u32 (.tmp .a0) [.r 0],.label "$L_end",.ret]).toArray }
+
+#guard (analyze race00 race00Policy).isSome && (scatterIssue race00 race00Policy (tracked race00 race00Policy)).isSome
+
+set_option maxRecDepth 8000 in
+set_option maxHeartbeats 4000000 in
+theorem reject_00_race : certify race00 race00Policy = false := by
+  unfold certify explore
+  cases structureOK race00 race00Policy <;> simp only [guard, Bool.false_eq_true,
+    ↓reduceIte, bind, Option.bind, Option.any, pure, failure] <;> decide +kernel
+
 open Lean in
 run_cmd do
   let expect := fun (what : String) (m : PtxModule) (p : PtxPolicy) (want : Bool) =>
@@ -360,11 +392,11 @@ run_cmd do
     for (d,a) in [(PtxReg.r 2,PtxReg.tmp .a0),(.tmp .ft0,.tmp .a0),(w64,.tmp .a0),(w32,.r 0),(w32,.ptr 1)] do
       expect s!"{op.text} registers" (memoryWitness true (addressed 1 (.r 0) 4 0 ++ [atom op d a]))
         (strided 4) false
-    -- The previous value is arbitrary, so it is an index only once guarded.
+    -- A bound on the old word cannot separate ordinary stores by different lanes.
     let store := addressed 1 w32 4 0 ++ [.mem true .global .u32 (.tmp .a0) [.r 0]]
     let guard_ := [PtxInsn.cvt .plain .u64 .u32 (.tmp .t64) (.reg w32),
       .setp .lt .u64 (.r 2) (.reg (.tmp .t64)) (.reg (.len 1)),.bra (some (.negative (.r 2))) "$L_end"]
-    expect s!"{op.text} result as index" (memoryWitness true (at_ 1 4 0 ++ guard_ ++ store)) (strided 4) true
+    expect s!"{op.text} result as index" (memoryWitness true (at_ 1 4 0 ++ guard_ ++ store)) (strided 4) false
     expect s!"{op.text} raw result as index" (memoryWitness true (at_ 1 4 0 ++ store)) (strided 4) false
     -- A guard on the old value says nothing about the value read later.
     expect s!"{op.text} stale guard" (memoryWitness true (at_ 1 4 0 ++ guard_ ++ at_ 1 4 0 ++ store))
@@ -535,7 +567,6 @@ run_cmd do
     unless (analyze m p).isSome do throwError "PTX race audit: {what} is not even memory safe"
     unless certifyText (renderPtx m) p == (if want then some m else none) do
       throwError "PTX race audit: {what} should be {if want then "accepted" else "rejected"}"
-    unless scattered m p == [] do throwError "PTX race audit: {what} was not checked"
     unless raceStatic m p grid || grid == 0 do throwError "PTX race audit: {what} is disjoint up to {grid} groups"
     if grid == 0 && raceStatic m p 3 then throwError "PTX race audit: {what} is not disjoint for all scalars"
     let policy := racePolicy threads stride
@@ -581,7 +612,7 @@ run_cmd do
     .bra (some (.negative (.r 2))) "$L_next0"] ++ w4
   for body in [bump,indirect] do
     let other := raceWitness 64 [(set gid,always,body)]
-    unless certify other p && checkPtxLaunch policy (renderPtx other).toUTF8 good == 1 do
+    unless certify other p == (body == bump) && checkPtxLaunch policy (renderPtx other).toUTF8 good == 1 do
       throwError "PTL1 must not silently omit atomic or scattered writes"
   logInfo "Passed PTL1 concrete-launch and framing checks"
   logInfo m!"Passed {cases.length + 6} PTX write race checks"

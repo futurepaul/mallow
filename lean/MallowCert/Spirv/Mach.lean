@@ -87,7 +87,7 @@ def Inst.inProfile (i : Inst) : Bool :=
   | 224, [_,_,_] | 230, [_,_,_,_,_,_,_,_] | 245, [_,_,_,_,_,_]
   | 246, [_,_,0] | 247, [_,0] | 248, [_] | 249, [_] | 250, [_,_,_] | 253, [] => true
   | op, [_,_,_,_,_,_] => [234,237,239,241].contains op
-  | op, [_,_,_,_] => [128,129,130,131,132,133,136,170,171,172,174,176,178,
+  | op, [_,_,_,_] => [128,129,130,131,132,133,134,136,170,171,172,174,176,178,
       180,183,184,186,188,190,194,196,197,198,199].contains op
   | _, _ => false
 
@@ -144,12 +144,12 @@ structure Policy where
   shared : List Nat
 
 inductive Bin where
-  | add | sub | mul | band | bor | xor | shl | shr | eq | ne | lt | le | gt | ge
+  | add | sub | mul | udiv | band | bor | xor | shl | shr | eq | ne | lt | le | gt | ge
   | fadd | fsub | fmul | fdiv | feq | fne | flt | fle | fgt | fge
   deriving DecidableEq, BEq, Repr
 
 def Bin.opcode : Bin → Nat
-  | .add => 128 | .sub => 130 | .mul => 132 | .band => 199 | .bor => 197 | .xor => 198
+  | .add => 128 | .sub => 130 | .mul => 132 | .udiv => 134 | .band => 199 | .bor => 197 | .xor => 198
   | .shl => 196 | .shr => 194 | .eq => 170 | .ne => 171 | .lt => 176 | .le => 178
   | .gt => 172 | .ge => 174 | .fadd => 129 | .fsub => 131 | .fmul => 133 | .fdiv => 136
   | .feq => 180 | .fne => 183 | .flt => 184 | .fle => 188 | .fgt => 186 | .fge => 190
@@ -204,6 +204,11 @@ inductive Calc where
   | length (binding : Nat)
   | bin (op : Bin) (x y : Value)
 
+structure Phi where
+  id : Nat
+  yes : Value
+  no : Value
+
 structure Carry where
   initial : Value
   next : Value
@@ -216,7 +221,7 @@ inductive Code where
   | calc (d : Nat) (rhs : Calc)
   | access (d : Nat) (a : Access)
   | sync (d : Nat)
-  | branch (d : Nat) (cond : Value) (yes no : Code)
+  | branch (d : Nat) (cond : Value) (yes no : Code) (phis : List Phi)
   | loop (d : Nat) (start bound : Value) (acc : Option Carry) (body : Code)
 
 def bufId (k : Nat) := 64 + k*8
@@ -264,7 +269,7 @@ def Access.rows (p : Policy) (d : Nat) (a : Access) : List Inst :=
   [⟨65,indices⟩,op]
 
 def Code.constants : Code → List Inst
-  | .seq a b | .branch _ _ a b => a.constants ++ b.constants
+  | .seq a b | .branch _ _ a b _ => a.constants ++ b.constants
   | .loop _ _ _ _ body => body.constants
   | .calc d (.literal t n) => [⟨43,[t.id,d,n]⟩]
   | _ => []
@@ -281,10 +286,12 @@ def Code.rows (p : Policy) (prev : Nat) : Code → List Inst × Nat
     let (xs,mid) := a.rows p prev
     let (ys,last) := b.rows p mid
     (xs ++ ys,last)
-  | .branch d c a b =>
-    ([⟨247,[d+2,0]⟩,⟨250,[c.id,d,d+1]⟩,⟨248,[d]⟩] ++ (a.rows p d).1 ++
-     [⟨249,[d+2]⟩,⟨248,[d+1]⟩] ++ (b.rows p (d+1)).1 ++
-     [⟨249,[d+2]⟩,⟨248,[d+2]⟩],d+2)
+  | .branch d c a b phis =>
+    let (xs,l) := a.rows p d
+    let (ys,r) := b.rows p (d+1)
+    ([⟨247,[d+2,0]⟩,⟨250,[c.id,d,d+1]⟩,⟨248,[d]⟩] ++ xs ++
+     [⟨249,[d+2]⟩,⟨248,[d+1]⟩] ++ ys ++ [⟨249,[d+2]⟩,⟨248,[d+2]⟩] ++
+     phis.map (fun f => ⟨245,[f.yes.ty.id,f.id,f.yes.id,l,f.no.id,r]⟩),d+2)
   | .loop d start bound acc body =>
     let phi := match acc with
       | none => []

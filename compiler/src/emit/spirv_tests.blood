@@ -103,6 +103,48 @@ priv fn spv_cases() -> Vec<(str, str)> {
           if gid < src.len { out[gid] = src[gid]; }
         }
         """),
+        ("portable_ops", """
+        target ptx;
+        inline proc divide(v: u32, n: u32) -> u32 {
+          if n > 0 { return v / n; } else { return v; }
+        }
+        inline proc blend(v: u32, n: u32) -> u32 {
+          lease q: u32 = divide(v, n) / 7;
+          if n != 0 { q = v / n; } else { q = v << (n & 31); }
+          return q;
+        }
+        gpu proc portable_ops(x: buffer<u32>, dst: mut buffer<u32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < x.len {
+            lease v: u32 = 0;
+            if i < 20 { v = blend(i << (i & 63), x[i]); }
+            if i < dst.len { dst[i] = v >> (i & 31); }
+          }
+        }
+        """),
+        ("own_slot", """
+        target ptx;
+        gpu proc own_slot(x: buffer<u32>, dst: mut buffer<u32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < x.len {
+            if i < 65536 {
+              lease at: u32 = (i << 6) + (x[i] & 63);
+              if at < dst.len { dst[at] = i; }
+            }
+          }
+        }
+        """),
+        ("own_square", """
+        target ptx;
+        gpu proc own_square(dst: mut buffer<u32>) workgroup(64) {
+          lease g: u32 = group_id.x;
+          lease l: u32 = local_id.x;
+          if g < 262144 {
+            lease at: u32 = (l & 7) | ((g & 511) << 3) | ((l >> 3) << 12) | ((g >> 9) << 15);
+            if at < dst.len { dst[at] = g; }
+          }
+        }
+        """),
     ]
 }
 
@@ -147,6 +189,26 @@ test "SPIR-V compute source through in-process Lean and Khronos spirv-val" {
             let a = spv_checked(pair.1)
             assert a.entry == pair.0
             spv_validate(tmp.path(), a)?
+        }
+    }
+}
+
+test "Portable GPU profiles reject colliding stores and undefined arithmetic" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let cases = spv_cases()
+        for (src, reason) in [
+            (cases[9].1.replace("n != 0", "n == 0"), "divisor may be zero"),
+            (cases[9].1.replace("i & 31", "i & 63"), "bounded count"),
+            (cases[10].1.replace("(i << 6) + ", ""), "data race"),
+            (cases[10].1.replace("x[i] & 63", "x[i] & 127"), "data race"),
+            (cases[10].1.replace("65536", "1073741824"), "data race"),
+            (cases[11].1.replace("g & 511", "g & 255"), "data race"),
+        ] {
+            let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+            assert c.diags.is_empty()
+            assert emit_spirv_artifact(c.ir) is .Err(msg) && msg.contains(reason)
+            assert emit_metal_artifact(c.ir) is .Err(msg) && msg.contains(reason)
+            assert emit_wgsl_artifact(c.ir) is .Err(msg) && msg.contains(reason)
         }
     }
 }

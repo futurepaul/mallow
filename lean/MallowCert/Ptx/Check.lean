@@ -553,18 +553,119 @@ theorem accessPath_sound {m p u path} (v : Valid m p u) (h : Holds u path) (addr
   simp only [Term.val,Term.eval,Bin.eval] at lt ⊢
   simp; omega
 
-def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (n budget : Nat) (go : Nat → Checker)
+/-- Propose a common successor for two short straight-line arms. No trust
+    in reachability or label order: arm checks actual instructions all the
+    way to that PC. Follow the short-circuit edge to find a candidate. -/
+def straight (m : PtxModule) : Nat → Nat → List Nat
+  | 0, pc => [pc]
+  | n+1, pc => pc :: match fetch m pc with
+    | .branch _ _ skip => straight m n skip
+    | .jump dst => straight m n dst
+    | .assign .. | .forget .. | .mem .. => straight m n (pc+1)
+    | _ => []
+
+structure Arm where
+  changed : List PtxReg
+  sites : List Site := []
+  memory : Bool := false
+
+/-- An arm has no intermediate ghost allocations. Unknown values (including
+    loads) are forgotten until the fresh snapshot at the join. -/
+def arm (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (stop : Nat) :
+    Nat → Path → Bool → Nat → Symbols → List PtxReg → Option Arm
+  | 0, _, _, pc, _, changed => if pc = stop then some {changed} else none
+  | n+1, path, nested, pc, s, changed =>
+    if pc = stop then some {changed} else
+    match fetch m pc with
+    | .jump dst => arm m p labels stop n path nested dst s changed
+    | .branch d yes no => do
+      -- A short-circuit bounds check adds one more fork. Limit the
+      -- lookahead to this fork so speculative checking stays bounded.
+      guard (nested && (s d).known)
+      let a ← arm m p labels stop n (assume true (s d) path) false yes s changed
+      let b ← arm m p labels stop n (assume false (branchTest (s d)) path) false no s changed
+      return ⟨a.changed ++ b.changed, a.sites ++ b.sites, a.memory || b.memory⟩
+    | .assign d x =>
+      let t := substTerm s x
+      if (t.spend 256).isSome then arm m p labels stop n path nested (pc+1) (put s d t) (d :: changed) else none
+    | .forget ds => arm m p labels stop n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
+    | .mem w sp t a ds => do
+      let facts := accessPath m path (s a)
+      guard (memoryOK m p facts sp t w (s a))
+      let result ← arm m p labels stop n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
+      let log := storeSites pc facts sp t w (s a) (some p) (labelAt labels pc)
+      return {result with memory := true, sites := log ++ result.sites}
+    | _ => none
+
+def diamond (m : PtxModule) (p : PtxPolicy) (labels : Array Nat)
+    (s : Symbols) (path : Path) (test : Term) (yes no : Nat) : Option (Nat × Arm × Arm) := do
+  let right := straight m 32 no
+  let stop ← (straight m 32 yes).find? right.contains
+  -- Long unrolled store sequences are common behind a single bounds
+  -- check. Search only 32 PCs for the join, then allow 256 in each arm.
+  let a ← arm m p labels stop 256 (assume true test path) true yes s []
+  let b ← arm m p labels stop 256 (assume false (branchTest test) path) true no s []
+  -- Keep scalar-only diamonds path sensitive (e.g. a scalar selects a
+  -- completely different store layout). Merge guarded memory operations.
+  guard (a.memory || b.memory)
+  return (stop,a,b)
+
+/-- Only destinations of the two arms lose their prior expression.
+    One fresh snapshot covers both the value and its load provenance. -/
+def joinRegs (n : Nat) (s : Symbols) (a b : Arm) : Symbols :=
+  loaded n s (a.changed ++ b.changed)
+
+def Term.literal : Term → Bool
+  | .num .. => true
+  | .low x => x.literal
+  | .bin _ x y => x.literal && y.literal
+  | .tri _ x y z => x.literal && y.literal && z.literal
+  | _ => false
+
+theorem literal_val {t : Term} (h : t.literal) (u v : Input) : t.val u = t.val v := by
+  unfold Term.val
+  induction t <;> simp_all [Term.literal,Term.eval]
+
+def Term.literalValue (t : Term) :=
+  t.val ⟨⟨0,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
+
+/-- The launch scalar map is total. Its reserved, non-identifier keys
+    represent the host's immutable input image, indexed by byte offset.
+    No bits of this image come from a trial launch. -/
+def roKey (name : String) (off : Nat) := s!"ro:{name}:{off}"
+def Launch.roMem (a : Launch) (name : String) (off : Nat) := a.scalar (roKey name off)
+
+/-- The optional second traversal uses a shared symbol only for a single
+    u32 fetched at a literal offset of an immutable allocation. -/
+def afterMemory (ro : Bool) (p : PtxPolicy) (n : Nat) (s : Symbols) (w : Bool)
+    (sp : Space) (t : PtxType) (a : PtxReg) (ds : List PtxReg) : Symbols :=
+  if ro then
+    match w,sp,t,ds,s a with
+    | false,.global,.u32,[d],.bin .add64 (.base name) off =>
+      if off.literal && p.buffers.any (fun b => b.name == name && !b.writable)
+      then put s d (.scalar (roKey name off.literalValue))
+      else loaded n s ds
+    | _,_,_,_,_ => loaded n s ds
+  else loaded n s ds
+
+def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro : Bool) (n budget : Nat) (go : Nat → Checker)
     (pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Option Report
   | .fault => none
   | .ret => some ⟨[],some .done,0,[]⟩
   | .assign d x => go budget (pc+1) (put s d (record n s d x)) path lp
   | .forget ds => go budget (pc+1) (fresh n s ds) path lp
   | .jump dest => go budget dest s path lp
-  | .branch d yes no => do
-    guard (s d).known
-    let a ← go (budget-1) yes s (assume true (s d) path) lp
-    let b ← go (budget-1-a.cost) no s (assume false (branchTest (s d)) path) lp
-    merge (s d) a b
+  | .branch d yes no =>
+    if !(s d).known then none else
+    match diamond m p labels s path (s d) yes no with
+    | some (stop,a,b) =>
+      let joined := joinRegs n s a b
+      (go (budget-1) stop joined path lp).map fun tail =>
+        {(tail.log (a.sites ++ b.sites)) with cost := tail.cost + 1}
+    | none => do
+      let a ← go (budget-1) yes s (assume true (s d) path) lp
+      let b ← go (budget-1-a.cost) no s (assume false (branchTest (s d)) path) lp
+      merge (s d) a b
   | .sync ds => do
     pushSync pc (← go budget (pc+1) (fresh n s ds) path lp)
   | .gather a ds => do
@@ -573,7 +674,7 @@ def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (n budget : Nat
     return tail.log (storeSites pc path .shared .v4_u32 false (s a) (some p) (labelAt labels pc))
   | .mem w sp t a ds =>
     if memoryOK m p (accessPath m path (s a)) sp t w (s a) then
-      (go budget (pc+1) (loaded n s ds) path lp).map (·.log (storeSites pc (accessPath m path (s a)) sp t w (s a) (some p) (labelAt labels pc)))
+      (go budget (pc+1) (afterMemory ro p n s w sp t a ds) path lp).map (·.log (storeSites pc (accessPath m path (s a)) sp t w (s a) (some p) (labelAt labels pc)))
     else none
   | .atomic _ d a _ _ =>
     if memoryOK m p path .global .u32 true (s a) then
@@ -596,10 +697,10 @@ def closeLoop (l : Loop) (r : Report) : Option Report :=
     return {r with out := some (.loop l.pc (l.saved l.counter) (← r.out))}
   else some {r with back := r.back.filter (· != l.id)}
 
-def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) : Nat → Nat → Checker
+def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro : Bool) : Nat → Nat → Checker
   | 0, _ => fun _ _ _ _ => none
   | n+1, budget => fun pc s path lp =>
-    let go := checkWith m p labels n
+    let go := checkWith m p labels ro n
     if budget == 0 then none else
     if let some l := lp.find? (·.pc == pc) then
       if l.backOK p path s then some (l.returned s) else none
@@ -610,7 +711,7 @@ def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) : Nat → Nat
           (go budget dest l.header (l.facts ++ path) (l :: lp)).bind (closeLoop l)
         else none
       | _ => none
-    else inspect m p labels n budget go pc s path lp (fetch m pc)
+    else inspect m p labels ro n budget go pc s path lp (fetch m pc)
 
 /-- Total branch visits, debited across both successors. Deeply nested
     guards cost linearly and sequential diamonds cannot exhaust the host. -/
@@ -618,7 +719,7 @@ def branchBudget := 4096
 
 def explore (m : PtxModule) (p : PtxPolicy) : Option Report := do
   guard (structureOK m p)
-  let report ← checkWith m p (epochTable m) (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
+  let report ← checkWith m p (epochTable m) false (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
   guard report.back.isEmpty
   return report
 

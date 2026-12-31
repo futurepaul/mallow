@@ -611,16 +611,28 @@ theorem guard_step_safe {spec : GuardSpec} (ok : checkGuardSpec spec)
     · exact ⟨_, by rw [ht]; exact (checked_op ok hm).2, hw⟩
   · exact ⟨hi, .refl _⟩
 
+/-- One trace induction for guards with private state. The caller supplies
+    preservation and a transitive observation of the effects of each call. -/
+theorem Trace.guard_trace_safe {S C : Type} (step : S → C → S) (inv : S → Prop)
+    (progress : S → S → Prop) (refl : ∀ s, progress s s)
+    (trans : ∀ {a b c}, progress a b → progress b c → progress a c)
+    (preserves : ∀ s, inv s → ∀ c, inv (step s c) ∧ progress s (step s c))
+    (s : S) (hi : inv s) (trace : List C) :
+    inv (trace.foldl step s) ∧ progress s (trace.foldl step s) := by
+  induction trace generalizing s with
+  | nil => exact ⟨hi, refl s⟩
+  | cons c cs ih =>
+    have h := preserves s hi c
+    have k := ih _ h.1
+    exact ⟨k.1, trans h.2 k.2⟩
+
 theorem guard_steps_safe {spec : GuardSpec} (ok : checkGuardSpec spec)
     (sw : Private × World) (hi : spec.inv sw.1 sw.2) (trace : List Call) :
     let v := trace.foldl (guardStep spec) sw
     spec.inv v.1 v.2 ∧ Progress sw.2 v.2 := by
-  induction trace generalizing sw with
-  | nil => exact ⟨hi, .refl _⟩
-  | cons c cs ih =>
-    have h := guard_step_safe ok sw hi c
-    have k := ih _ h.1
-    exact ⟨k.1, h.2.trans k.2⟩
+  exact Trace.guard_trace_safe (guardStep spec) (fun v => spec.inv v.1 v.2)
+    (fun a b => Progress a.2 b.2) (fun _ => .refl _) (fun a b => a.trans b)
+    (guard_step_safe ok) sw hi trace
 
 /-- Take any prefix as trace. Monotonicity relates its endpoint to *every*
     continuation, including prefixes ending in failed or out-of-order calls. -/

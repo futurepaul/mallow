@@ -73,7 +73,7 @@ def fetch (im : Image) (s : State) : Option Arm64Insn := do
   im.code[(s.pc - im.base) / 4]?
 
 /-- Replay a concrete path with a shadow stack. Each call has its own
-    restoration obligation. No fall-through or exhausted fuel counts as return. -/
+    restoration obligation. No fall-through, trap or exhausted fuel counts as return. -/
 inductive SafeTrace (im : Image) : List State → State → State → Prop where
   | done {entry s} :
       stackOK im s → fetch im s = some .ret → Preserved entry s →
@@ -1004,6 +1004,7 @@ def compare (x y : Value) : Option (Nat × X × Nat) :=
   | .ref i,.lit k => some (i,0,1120+k.toNat)
   | .ref i,.ref l => some (i,0,l)
   | .plus i k,.ref l => some (i,k,l)
+  | .lit k,.ref l => some (1120+k.toNat,0,l)
   | _,_ => none
 
 theorem cmp_sound {v z : Value} {x y : X}
@@ -1020,6 +1021,12 @@ def refineTaken (p : Arm64Policy) (a : Abs) (cmp : Option (Nat × X × Nat)) (c 
         (k.toNat < 2^63 ∧ (∃ sl ∈ p.slices, sl.count.entryId = l) ∧
           proveDiffLe i l 0 a.edges = true)) then
       {a with edges := ⟨i,l,k.toNat + if c = .lo then 1 else 0⟩ :: a.edges}
+    else if k = 0 ∧ i ≠ 31 ∧ l ≠ 31 ∧ (∃ sl ∈ p.slices, sl.count.entryId = i ∨ sl.count.entryId = l) then
+      -- An exported `requires` relates slice lengths on entry. Loop exits
+      -- (ID 31) and unrelated comparisons add no fact, so paths still merge.
+      if c = .eq then {a with edges := ⟨i,l,0⟩ :: ⟨l,i,0⟩ :: a.edges}
+      else if c = .hs ∨ c = .hi then {a with edges := ⟨l,i,if c = .hi then 1 else 0⟩ :: a.edges}
+      else a
     else a
 
 theorem unsigned_cmp {x y : X} {c : Arm64Cond} (hc : c = .lo ∨ c = .ls)
@@ -1031,6 +1038,25 @@ theorem unsigned_cmp {x y : X} {c : Arm64Cond} (hc : c = .lo ∨ c = .ls)
     · exact Nat.le_of_lt lt
     · have : x = y := by simpa using BitVec.sub_eq_iff_eq_add.mp eq
       simp [this]
+
+theorem unsigned_ge {x y : X} {c : Arm64Cond} (hc : c = .hs ∨ c = .hi)
+    (t : (flags .w64 false x y).holds c = true) :
+    y.toNat + (if c = .hi then 1 else 0) ≤ x.toNat := by
+  rcases hc with rfl | rfl <;> simp [flags,clip,NZCV.holds] at t ⊢
+  · exact t
+  · obtain ⟨le,ne⟩ := t
+    have : x.toNat ≠ y.toNat := fun eq => ne (by simp [BitVec.eq_of_toNat_eq eq])
+    have : y.toNat ≤ x.toNat := le
+    omega
+
+theorem equal_cmp {x y : X} (t : (flags .w64 false x y).holds .eq = true) : x = y := by
+  simp [flags,clip,NZCV.holds] at t
+  simpa using BitVec.sub_eq_iff_eq_add.mp t
+
+theorem Holds.addEdge (h : Holds im e j a s) {d : DiffEdge} (hd : d.holds (env e j)) :
+    Holds im e j {a with edges := d :: a.edges} s :=
+  ⟨h.reg,h.cmp,fun _ hm => (List.mem_cons.mp hm).elim (· ▸ hd) (h.edges _),
+   h.stack,h.depth,h.saved,h.ro,h.platform,h.init,h.caller,h.vec⟩
 
 theorem refine_sound (he : Entry p im e) (h : Holds im e j a s)
     {c cmp f} (hc : CmpDen (env e j) f cmp) (t : f.holds c = true) :
@@ -1052,11 +1078,19 @@ theorem refine_sound (he : Entry p im e) (h : Holds im e j a s)
         rw [env_entry e j _ hs] at b
         omega
     rw [BitVec.toNat_add,Nat.mod_eq_of_lt noWrap] at cmp
-    refine ⟨h.reg,h.cmp,?_,h.stack,h.depth,h.saved,h.ro,h.platform,h.init,h.caller,h.vec⟩
-    intro d hd
-    rcases List.mem_cons.mp hd with rfl | hd
-    · simpa [DiffEdge.holds,Nat.add_assoc] using cmp
-    · exact h.edges _ hd
+    exact h.addEdge (by simpa [DiffEdge.holds,Nat.add_assoc] using cmp)
+  split
+  · rename_i guard
+    rw [CmpDen] at hc
+    rw [hc,guard.1,show env e j i + 0 = env e j i by simp] at t
+    split
+    · subst c
+      have eq := equal_cmp t
+      exact (h.addEdge (d := ⟨l,i,0⟩) (by simp [DiffEdge.holds,eq])).addEdge (by simp [DiffEdge.holds,eq])
+    split
+    · rename_i hi
+      exact h.addEdge (unsigned_ge hi t)
+    · exact h
   · exact h
 
 -- CSET captures a comparison even when a later CMP overwrites NZCV.
@@ -1572,6 +1606,7 @@ def edges (p : Arm64Policy) (cert : Arm64Cert) (pc : Nat) (a : Abs) (i : Arm64In
     return node cert ((pc : Int)+d).toNat b
   match i with
   | .ret => guard (balanced a); return []
+  | .brk k => guard (k ≠ proofTrap); return [] -- terminal: no fall-through edge
   | .bl name =>
     guard ((∀ i ∈ a.init, i < a.locals) ∧ ∃ q ∈ p.targets, q.name = name ∧ Borrow p a q)
     return [node cert (pc+1) (afterCall a)]
@@ -1697,7 +1732,7 @@ theorem jump_sound {cert pc g} (ok : closed p cert im.code g = true)
 def Progress (p : Arm64Policy) (im : Image) (e : State) (g : Graph) (s : State) (i : Arm64Insn) : Prop :=
   (∃ name t q, i = .bl name ∧ step im s i = some t ∧ q ∈ p.targets ∧
     Entry (p.forProc q) im t ∧ ∀ u, Returned im t u → AtNode im e g (resume u)) ∨
-  (∀ name, i ≠ .bl name) ∧ DivSafe s i ∧ ((i = .ret ∧ Preserved e s) ∨
+  (∀ name, i ≠ .bl name) ∧ DivSafe s i ∧ ((i = .ret ∧ Preserved e s) ∨ (∃ k, i = .brk k) ∨
     i ≠ .ret ∧ ∃ t, step im s i = some t ∧ AtNode im e g t)
 
 theorem branch_pair {cert pc g} (ok : closed p cert im.code g = true)
@@ -1723,6 +1758,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff] at trans
     exact ⟨trivial,.inl ⟨rfl,restored h trans.1⟩⟩
+  · exact .inr ⟨by simp,trivial,.inr (.inl ⟨_,rfl⟩)⟩
   · left
     simp [guard,Option.bind_eq_some_iff] at trans
     obtain ⟨⟨bound,q,hq,rfl,borrow⟩,rfl⟩ := trans
@@ -1739,14 +1775,14 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
-    refine ⟨trivial,.inr ⟨by simp,?_⟩⟩
+    refine ⟨trivial,.inr (.inr ⟨by simp,?_⟩)⟩
     simp [step,guard,valid]
     exact jump_sound ok layout hp h lo (sub _ (by simp))
   · right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
-    refine ⟨trivial,.inr ⟨by simp,?_⟩⟩
+    refine ⟨trivial,.inr (.inr ⟨by simp,?_⟩)⟩
     simp [step,guard,valid]
     rename_i c k
     cases known : knownOrder a c
@@ -1759,7 +1795,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
-    refine ⟨trivial,.inr ⟨by simp,?_⟩⟩
+    refine ⟨trivial,.inr (.inr ⟨by simp,?_⟩)⟩
     simp [step,guard,valid]
     simp [Arm64Insn.valid] at valid
     rename_i w n k
@@ -1771,7 +1807,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
     obtain ⟨_,⟨lo,rfl⟩,rfl⟩ := trans
-    refine ⟨trivial,.inr ⟨by simp,?_⟩⟩
+    refine ⟨trivial,.inr (.inr ⟨by simp,?_⟩)⟩
     simp [step,guard,valid]
     simp [Arm64Insn.valid] at valid
     rename_i w n k
@@ -1788,7 +1824,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     obtain ⟨b,adv,rfl⟩ := trans
     obtain ⟨div,t,st,pos,ht⟩ := advance_sound wf he h valid adv
     have nr : i ≠ .ret := by rintro rfl; simp [advance] at adv
-    exact ⟨div,.inr ⟨nr,t,st,at_node (cert := cert) (pc := pc+1) (sub _ (by simp)) (by omega) ht⟩⟩
+    exact ⟨div,.inr (.inr ⟨nr,t,st,at_node (cert := cert) (pc := pc+1) (sub _ (by simp)) (by omega) ht⟩)⟩
 
 theorem node_progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     {cert g} (ok : closed p cert im.code g = true) (hs : AtNode im e g s) :
@@ -1802,7 +1838,8 @@ theorem node_progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     show (s.pc-im.base)/4 = pc by omega,hi]
 
 /-- The shadow stack tracks each entry, including nested calls. A top-level
-    RET ends reachability, while a nested RET continues at the saved LR. -/
+    RET ends reachability, while a nested RET continues at the saved LR.
+    BRK ends it at any depth. -/
 inductive Reachable (im : Image) (root : State) : List State → State → Prop where
   | start : Reachable im root [root] root
   | next {fs s t i} : Reachable im root fs s → fetch im s = some i →
@@ -1816,7 +1853,24 @@ def Safe (im : Image) (root : State) : Prop :=
   ∀ e fs s, Reachable im root (e::fs) s →
     stackOK im s ∧ FrameSafe e s ∧ ReadOnly im root s.bytes ∧ s.x .x18 = root.x .x18 ∧
     ∃ i, fetch im s = some i ∧ DivSafe s i ∧ (i = .ret → Returned im e s) ∧
-      ∃ t, step im s i = some t
+      ((∃ t, step im s i = some t) ∨ ∃ k, i = .brk k)
+
+/-- No reachable instruction faults. -/
+theorem Safe.no_fault {im : Image} {root e s : State} {fs : List State}
+    (safe : Safe im root) (reach : Reachable im root (e::fs) s) :
+    ∃ i, fetch im s = some i ∧ exec im s i ≠ .fault := by
+  obtain ⟨_,_,_,_,i,hi,_,_,⟨t,st⟩ | ⟨k,rfl⟩⟩ := safe e fs s reach
+  · exact ⟨i,hi,by simp [exec_step st]⟩
+  · exact ⟨_,hi,by simp [exec]⟩
+
+/-- A trap leaves the stack in bounds, every callee-saved register intact or
+    saved in the active frame, and all read-only memory unchanged. -/
+theorem Safe.trap {im : Image} {root e s : State} {fs : List State} {k : UInt16}
+    (safe : Safe im root) (reach : Reachable im root (e::fs) s) (_ : fetch im s = some (.brk k)) :
+    exec im s (.brk k) = .trap s k ∧ (∀ t, step im s (.brk k) ≠ some t) ∧
+    stackOK im s ∧ FrameSafe e s ∧ ReadOnly im root s.bytes ∧ s.x .x18 = root.x .x18 := by
+  obtain ⟨hs,frame,ro,platform,_⟩ := safe e fs s reach
+  exact ⟨(brk_terminal im s k).1,(brk_terminal im s k).2,hs,frame,ro,platform⟩
 
 -- The return continuation is universal over all states satisfying the
 -- callee's postcondition. No execution fuel or termination assumption.
@@ -1851,9 +1905,10 @@ theorem arm64_certify_sound {cert} (ok : arm64_certify p cert im.code = true)
         obtain ⟨_,_,_,_,fi,post⟩ := node_progress wf entry layout cl node
         rw [hf] at fi
         cases fi
-        rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,_,⟨eq,_⟩ | ⟨_,_,ht,hn⟩⟩
+        rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,_,⟨eq,_⟩ | ⟨_,rfl⟩ | ⟨_,_,ht,hn⟩⟩
         · exact False.elim (nc name eq)
         · contradiction
+        · exact absurd st ((brk_terminal ..).2 _)
         · rw [st] at ht; cases ht; exact .frame entry ro hx cl targets hn k
     | @call _ source target _ _ hf st ih =>
       cases ih with
@@ -1880,11 +1935,12 @@ theorem arm64_certify_sound {cert} (ok : arm64_certify p cert im.code = true)
         obtain ⟨_,hr,hx',_,fi,post⟩ := node_progress wf ent layout cl node
         rw [hf] at fi
         cases fi
-        rcases post with ⟨_,_,_,eq,_⟩ | ⟨_,_,⟨_,pres⟩ | ⟨nr,_⟩⟩
+        rcases post with ⟨_,_,_,eq,_⟩ | ⟨_,_,⟨_,pres⟩ | ⟨_,eq⟩ | ⟨nr,_⟩⟩
         · contradiction
         · obtain ⟨_,_,_,_,_,h⟩ := node
           cases st
           exact k ne _ ⟨pres,hr,h.caller,hx'⟩
+        · contradiction
         · contradiction
   intro entry fs s reach
   cases inv reach with
@@ -1893,10 +1949,11 @@ theorem arm64_certify_sound {cert} (ok : arm64_certify p cert im.code = true)
     obtain ⟨_,_,_,hg,_,h⟩ := node
     simp only [closed,Bool.and_eq_true,decide_eq_true_eq] at cl
     refine ⟨hs,h.frameSafe (cl.2.1 _ hg),ro.trans (s := entry) hr,hx'.trans hx,i,hi,?_⟩
-    rcases post with ⟨_,t,_,rfl,st,_⟩ | ⟨_,div,⟨rfl,pres⟩ | ⟨ne,t,st,_⟩⟩
-    · exact ⟨trivial,by simp,t,st⟩
-    · exact ⟨div,fun _ => ⟨pres,hr,h.caller,hx'⟩,_,rfl⟩
-    · exact ⟨div,fun eq => False.elim (ne eq),t,st⟩
+    rcases post with ⟨_,t,_,rfl,st,_⟩ | ⟨_,div,⟨rfl,pres⟩ | ⟨k,rfl⟩ | ⟨ne,t,st,_⟩⟩
+    · exact ⟨trivial,by simp,.inl ⟨t,st⟩⟩
+    · exact ⟨div,fun _ => ⟨pres,hr,h.caller,hx'⟩,.inl ⟨_,rfl⟩⟩
+    · exact ⟨trivial,by simp,.inr ⟨k,rfl⟩⟩
+    · exact ⟨div,fun eq => False.elim (ne eq),.inl ⟨t,st⟩⟩
 
 theorem Safe.immutable_slice (he : Entry p im e) (safe : Safe im e)
     {l} (hl : l ∈ p.slices) (ro : l.write = false) {entry fs} (reach : Reachable im e (entry::fs) s)

@@ -75,6 +75,10 @@ inductive Ext where
   | uxtb | uxth | sxtb | sxth | sxtw
   deriving BEq, Repr
 
+def Ext.opcode : Ext → UInt32
+  | .uxtb => 0x53001c00 | .uxth => 0x53003c00
+  | .sxtb => 0x93401c00 | .sxth => 0x93403c00 | .sxtw => 0x93407c00
+
 inductive Neon where
   | add16b | add4s | fadd4s | fmin4s | fmax4s | fmul4s | fmla4s
   deriving BEq, Repr
@@ -177,7 +181,7 @@ inductive Arm64Insn where
   | ret
   | adrp (d : Arm64Reg) (symbol : String)
   | addLo12 (d n : Arm64Reg) (symbol : String)
-  | brk (k : UInt16)
+  | brk (k : UInt16) -- terminal debug trap
   | memF (w : Arm64Width) (store : Bool) (t : Arm64VReg) (n : Arm64Reg) (off : Offset)
   | fp (w : Arm64Width) (d : Arm64VReg) (expr : FPExpr)
   | fcmp (w : Arm64Width) (n : Arm64VReg) (m : Option Arm64VReg)
@@ -186,8 +190,13 @@ inductive Arm64Insn where
   | neon (op : Neon) (d n m : Arm64VReg)
   deriving Repr
 
-private def r3 (d n m : Arm64Reg) : UInt32 := d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
-private def wide (w : Arm64Width) (d : Arm64Reg) (k : UInt16) (hw : BitVec 2) : UInt32 :=
+/-- BRK immediate that marks a proof obligation. The compiler places it below
+    a view separation check that Lean must discharge statically. The certifier
+    rejects a path that reaches it. Any other BRK is a permitted runtime trap. -/
+def proofTrap : UInt16 := 2
+
+def r3 (d n m : Arm64Reg) : UInt32 := d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+def wide (w : Arm64Width) (d : Arm64Reg) (k : UInt16) (hw : BitVec 2) : UInt32 :=
   w.sf ||| d.code ||| (k.toUInt32 <<< 5) ||| (hw.toNat.toUInt32 <<< 21)
 
 def encodeArm64 : Arm64Insn → UInt32
@@ -210,11 +219,7 @@ def encodeArm64 : Arm64Insn → UInt32
   | .tstByte n => (0x72001c1f : UInt32) ||| (n.code <<< 5)
   | .cset w d c => w.sf ||| (0x1a9f07e0 : UInt32) ||| d.code ||| ((c.code ^^^ 1) <<< 12)
   | .csel w d n m c => w.sf ||| (0x1a800000 : UInt32) ||| r3 d n m ||| (c.code <<< 12)
-  | .extend e d n =>
-    let op : UInt32 := match e with
-      | .uxtb => (0x53001c00 : UInt32) | .uxth => (0x53003c00 : UInt32)
-      | .sxtb => (0x93401c00 : UInt32) | .sxth => (0x93403c00 : UInt32) | .sxtw => (0x93407c00 : UInt32)
-    op ||| d.code ||| (n.code <<< 5)
+  | .extend e d n => e.opcode ||| d.code ||| (n.code <<< 5)
   | .mem op t n off => op.opcode ||| t.code ||| (n.code <<< 5) ||| off.encode
   | .ldrQ t n off => (0x3cc00000 : UInt32) ||| t.code ||| (n.code <<< 5) ||| off.encode
   | .strQ t n off => (0x3c800000 : UInt32) ||| t.code ||| (n.code <<< 5) ||| off.encode
@@ -240,7 +245,7 @@ def encodeArm64 : Arm64Insn → UInt32
       w.ft ||| iw.sf ||| d.code ||| (n.code <<< 5)
   | .neon op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
 
-private def Offset.valid : Offset → Bool
+def Offset.valid : Offset → Bool
   | .index m _ => m != .sp
   | .scaled _ | .unscaled _ => true
 
@@ -263,5 +268,10 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .mem _ t n off => t != .sp && n != .xzr && off.valid
   | .ldrQ _ n off | .strQ _ n off | .memF _ _ _ n off => n != .xzr && off.valid
   | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .fp .. | .fcmp .. | .neon .. => true
+
+/-- FNV-1a of the Blood types, encoder and validity checks derived from the
+    definitions above. ExportArm64Blood.lean recomputes it and refuses to
+    build when they change without this value. -/
+def arm64SchemaFingerprint : UInt64 := 16670744221908443272
 
 end MallowCert.Arm64

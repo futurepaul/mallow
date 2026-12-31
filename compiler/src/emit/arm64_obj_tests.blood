@@ -1,11 +1,22 @@
 namespace mallow.emit
 
+priv fn arm_ldr(t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg) -> mallow.isa.Arm64Insn {
+    .Mem { op: .Ldr { w: .W64 }, t, n, off: .Scaled { units: 0 } }
+}
+
+priv fn arm_code(insns: Vec<mallow.isa.Arm64Insn>) -> Arm64Code {
+    let c = Arm64Code.new()
+    for insn in insns { c.push(insn.clone()) }
+    c
+}
+
 priv fn arm_fixture() -> ArmObject fails { ElfEmitError } {
     let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 16,
         ro_align: 8, bss_align: 16, symbols: [], indices: Map.new(), fixes: [] }
     obj.ro.push_u64_le(42)
-    arm_append(mut obj, ["stp x29, x30, [sp, #-16]!", "mov x29, sp", "adrp x9, bias",
-        "add x9, x9, :lo12:bias", "ldr x0, [x9]", "bl inc", "ldp x29, x30, [sp], #16", "ret"])?
+    arm_append(mut obj, [.Stp { a: .X29, b: .X30 }, .Mov { w: .W64, d: .X29, n: .Sp }, .Adrp { d: .X9, symbol: "bias" },
+        .AddLo12 { d: .X9, n: .X9, symbol: "bias" }, arm_ldr(.X0, .X9), .Bl { symbol: "inc" },
+        .Ldp { a: .X29, b: .X30 }, .Ret])?
     arm_symbol(mut obj, ElfSymbol { name: "bias", exported: false, section: 2, value: 0, size: 8 })?
     arm_symbol(mut obj, ElfSymbol { name: "scratch", exported: false, section: 3, value: 0, size: 16 })?
     arm_symbol(mut obj, ElfSymbol { name: "answer", exported: true, section: 1, value: 0, size: 32 })?
@@ -39,7 +50,7 @@ test "arm64 direct Lean accepts Blood files and rejects every byte flip and trun
         let obj = arm_fixture()?
         std.sys.Fs.write("$dir/arm.o", arm_elf(obj)?)?
         std.sys.Fs.write("$dir/mac.o", arm_macho(obj)?)?
-        let matrix = arm_matrix(arm_matrix_lines())?
+        let matrix = arm_matrix(arm_matrix_code())?
         std.sys.Fs.write("$dir/words.o", arm_elf(matrix)?)?
         std.sys.Fs.write("$dir/words-mac.o", arm_macho(matrix)?)?
         let cmd = std.sys.command("sh")
@@ -119,103 +130,215 @@ test "arm64 direct corpus Clang word parity and Mach-O disassembly" {
     }
 }
 
-priv fn arm_matrix_lines() -> Vec<str> {
-    let lines: Vec<str> = [".Lbegin:", "stp x29, x30, [sp, #-16]!", "mov x29, sp", "sub sp, sp, #4080",
-        "add sp, sp, x16", "add x16, x2, x5, lsl #3", "movz x0, #65535, lsl #48", "movk w12, #9, lsl #16",
-        "cmp x2, #4095", "tst x6, x7", "tst w17, #0xff", "and w5, w6, #1", "eor w5, w6, #1",
-        "madd x9, x1, x2, x3", "msub w9, w1, w2, w3", "neg w1, w2", "mvn x1, x2",
-        "sxtb x4, w3", "sxth x0, w8", "sxtw x5, w11", "uxtb w4, w9", "uxth w10, w3",
-        "ldr x1, [sp, #32760]", "str w2, [x3, #4]", "ldur x4, [x3, #-256]", "stur w3, [x1, #255]",
-        "ldrb w8, [x5, x9]", "strb w0, [x2, #4095]", "ldrh w9, [x0, x3, lsl #1]", "strh w6, [x7, #8]",
-        "ldrsb x9, [x0]", "ldrsh x8, [x7]", "ldrsw x9, [x17]", "ldr q31, [x19, #16]",
-        "str q17, [x20, x2, lsl #4]", "ldr s0, [sp, x16]", "str s31, [sp, #12]",
-        "fmov s16, wzr", "fmov w2, s9", "fmov s3, s2", "fcmp s5, #0.0", "fcmp s1, s3",
-        "fmadd s1, s2, s3, s4", "fneg s19, s18", "fsqrt s0, s1", "scvtf s9, x10", "ucvtf s10, x0",
-        "fcvtzs x2, s4", "fcvtzu x3, s9", "add v31.16b, v17.16b, v0.16b",
-        "cbz x0, .Lend", "cbnz w1, .Lbegin", "tbnz x9, #63, .Lend", "b .Lbegin", "brk #1"]
-    for op in ["add", "sub", "and", "orr", "eor", "mul", "sdiv", "udiv", "lsl", "lsr", "asr"] {
-        lines.push("$op x30, x0, x17")
-        lines.push("$op w19, w29, w4")
+priv fn arm_matrix_code() -> Arm64Code {
+    let c = Arm64Code.new()
+    c.label(".Lbegin")
+    let head: Vec<mallow.isa.Arm64Insn> = [.Stp { a: .X29, b: .X30 }, .Mov { w: .W64, d: .X29, n: .Sp },
+        .AddImm { sub: true, w: .W64, d: .Sp, n: .Sp, k: 4080 }, .AdjustSP { sub: false, m: .X16 },
+        .AddShift { w: .W64, d: .X16, n: .X2, m: .X5, shift: 3 },
+        .Movz { w: .W64, d: .X0, k: 65535, hw: 3 }, .Movk { w: .W32, d: .X12, k: 9, hw: 1 },
+        .CmpImm { w: .W64, n: .X2, k: 4095 }, .Tst { w: .W64, n: .X6, m: .X7 }, .TstByte { n: .X17 },
+        .BitOne { xor: false, d: .X5, n: .X6 }, .BitOne { xor: true, d: .X5, n: .X6 },
+        .Madd { sub: false, w: .W64, d: .X9, n: .X1, m: .X2, a: .X3 },
+        .Madd { sub: true, w: .W32, d: .X9, n: .X1, m: .X2, a: .X3 },
+        .Alu { op: .Sub, w: .W32, d: .X1, n: .Xzr, m: .X2 }, .Mvn { w: .W64, d: .X1, n: .X2 },
+        .Extend { e: .Sxtb, d: .X4, n: .X3 }, .Extend { e: .Sxth, d: .X0, n: .X8 }, .Extend { e: .Sxtw, d: .X5, n: .X11 },
+        .Extend { e: .Uxtb, d: .X4, n: .X9 }, .Extend { e: .Uxth, d: .X10, n: .X3 },
+        .Mem { op: .Ldr { w: .W64 }, t: .X1, n: .Sp, off: .Scaled { units: 4095 } },
+        .Mem { op: .Str { w: .W32 }, t: .X2, n: .X3, off: .Scaled { units: 1 } },
+        .Mem { op: .Ldr { w: .W64 }, t: .X4, n: .X3, off: .Unscaled { bytes: 256 } },
+        .Mem { op: .Str { w: .W32 }, t: .X3, n: .X1, off: .Unscaled { bytes: 255 } },
+        .Mem { op: .Ldrb, t: .X8, n: .X5, off: .Index { reg: .X9, scaled: false } },
+        .Mem { op: .Strb, t: .X0, n: .X2, off: .Scaled { units: 4095 } },
+        .Mem { op: .Ldrh, t: .X9, n: .X0, off: .Index { reg: .X3, scaled: true } },
+        .Mem { op: .Strh, t: .X6, n: .X7, off: .Scaled { units: 4 } },
+        .Mem { op: .Ldrsb, t: .X9, n: .X0, off: .Scaled { units: 0 } },
+        .Mem { op: .Ldrsh, t: .X8, n: .X7, off: .Scaled { units: 0 } },
+        .Mem { op: .Ldrsw, t: .X9, n: .X17, off: .Scaled { units: 0 } },
+        .LdrQ { t: .V31, n: .X19, off: .Scaled { units: 1 } },
+        .StrQ { t: .V17, n: .X20, off: .Index { reg: .X2, scaled: true } },
+        .MemF { w: .W32, store: false, t: .V0, n: .Sp, off: .Index { reg: .X16, scaled: false } },
+        .MemF { w: .W32, store: true, t: .V31, n: .Sp, off: .Scaled { units: 3 } },
+        .Fp { w: .W32, d: .V16, expr: .Bits { n: .Xzr } }, .FromF { w: .W32, d: .X2, n: .V9 },
+        .Fp { w: .W32, d: .V3, expr: .Unary { op: .Mov, n: .V2 } },
+        .Fcmp { w: .W32, n: .V5, m: .None }, .Fcmp { w: .W32, n: .V1, m: .Some(.V3) },
+        .Fp { w: .W32, d: .V1, expr: .Fma { n: .V2, m: .V3, a: .V4 } },
+        .Fp { w: .W32, d: .V19, expr: .Unary { op: .Neg, n: .V18 } },
+        .Fp { w: .W32, d: .V0, expr: .Unary { op: .Sqrt, n: .V1 } },
+        .Fp { w: .W32, d: .V9, expr: .Int { unsigned: false, iw: .W64, n: .X10 } },
+        .Fp { w: .W32, d: .V10, expr: .Int { unsigned: true, iw: .W64, n: .X0 } },
+        .Fcvtz { w: .W32, iw: .W64, unsigned: false, d: .X2, n: .V4 },
+        .Fcvtz { w: .W32, iw: .W64, unsigned: true, d: .X3, n: .V9 },
+        .Neon { op: .Add16b, d: .V31, n: .V17, m: .V0 }]
+    for insn in head { c.push(insn.clone()) }
+    c.jump(.Cbz { w: .W64, n: .X0, delta: 0 }, ".Lend")
+    c.jump(.Cbnz { w: .W32, n: .X1, delta: 0 }, ".Lbegin")
+    c.jump(.Tbnz63 { n: .X9, delta: 0 }, ".Lend")
+    c.jump(.B { delta: 0 }, ".Lbegin")
+    c.push(.Brk { k: 1 })
+    for op in [mallow.isa.Arm64Alu.Add, .Sub, .And, .Orr, .Eor, .Mul, .Sdiv, .Udiv, .Lsl, .Lsr, .Asr] {
+        c.push(.Alu { op, w: .W64, d: .X30, n: .X0, m: .X17 })
+        c.push(.Alu { op, w: .W32, d: .X19, n: .X29, m: .X4 })
     }
-    for cc in ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"] {
-        lines.push("b.$cc .Lbegin")
-        lines.push("cset w3, $cc")
-        lines.push("csel x8, x19, x20, $cc")
+    for cc in [mallow.isa.Arm64Cond.Eq, .Ne, .Hs, .Lo, .Mi, .Pl, .Vs, .Vc, .Hi, .Ls, .Ge, .Lt, .Gt, .Le] {
+        c.jump(.BCond { c: cc, delta: 0 }, ".Lbegin")
+        c.push(.Cset { w: .W32, d: .X3, c: cc })
+        c.push(.Csel { w: .W64, d: .X8, n: .X19, m: .X20, c: cc })
     }
-    for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax"] { lines.push("$op s17, s0, s31") }
-    for op in ["add", "fadd", "fmin", "fmax", "fmul", "fmla"] { lines.push("$op v31.4s, v17.4s, v8.4s") }
-    lines.push(".Lend:")
-    for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax"] { lines.push("$op d17, d0, d31") }
-    for kind in ["s", "d"] {
-        for op in ["frintm", "frintp", "frintz", "fmov", "fsqrt", "fneg"] { lines.push("$op ${kind}31, ${kind}16") }
-        let g = if kind == "d" { "x" } else { "w" }
-        lines.push("fcsel ${kind}6, ${kind}18, ${kind}0, mi")
-        lines.push("fmadd ${kind}6, ${kind}18, ${kind}0, ${kind}31")
-        lines.push("fmov ${kind}16, ${g}9")
-        lines.push("fmov ${g}17, ${kind}31")
-        lines.push("ldr ${kind}16, [sp]")
-        lines.push("str ${kind}31, [x0]")
-        lines.push("fcmp ${kind}17, #0.0")
-        lines.push("fcmp ${kind}17, ${kind}31")
-        for iw in ["w", "x"] {
-            for sign in ["s", "u"] {
-                lines.push("${sign}cvtf ${kind}2, ${iw}3")
-                lines.push("fcvtz$sign ${iw}3, ${kind}2")
+    let binary = [mallow.isa.Arm64ScalarFP.Fadd, .Fsub, .Fmul, .Fdiv, .Fmin, .Fmax]
+    for op in binary { c.push(.Fp { w: .W32, d: .V17, expr: .Binary { op, n: .V0, m: .V31 } }) }
+    for op in [mallow.isa.Arm64Neon.Add4s, .Fadd4s, .Fmin4s, .Fmax4s, .Fmul4s, .Fmla4s] {
+        c.push(.Neon { op, d: .V31, n: .V17, m: .V8 })
+    }
+    c.label(".Lend")
+    for op in binary { c.push(.Fp { w: .W64, d: .V17, expr: .Binary { op, n: .V0, m: .V31 } }) }
+    for w in [mallow.isa.Arm64Width.W32, .W64] {
+        for op in [mallow.isa.Arm64FPUnary.Floor, .Ceil, .Trunc, .Mov, .Sqrt, .Neg] {
+            c.push(.Fp { w, d: .V31, expr: .Unary { op, n: .V16 } })
+        }
+        c.push(.Fp { w, d: .V6, expr: .Select { n: .V18, m: .V0, c: .Mi } })
+        c.push(.Fp { w, d: .V6, expr: .Fma { n: .V18, m: .V0, a: .V31 } })
+        c.push(.Fp { w, d: .V16, expr: .Bits { n: .X9 } })
+        c.push(.FromF { w, d: .X17, n: .V31 })
+        c.push(.MemF { w, store: false, t: .V16, n: .Sp, off: .Scaled { units: 0 } })
+        c.push(.MemF { w, store: true, t: .V31, n: .X0, off: .Scaled { units: 0 } })
+        c.push(.Fcmp { w, n: .V17, m: .None })
+        c.push(.Fcmp { w, n: .V17, m: .Some(.V31) })
+        for iw in [mallow.isa.Arm64Width.W32, .W64] {
+            for unsigned in [false, true] {
+                c.push(.Fp { w, d: .V2, expr: .Int { unsigned, iw, n: .X3 } })
+                c.push(.Fcvtz { w, iw, unsigned, d: .X3, n: .V2 })
             }
         }
     }
-    lines.push("fcvt d5, s3")
-    lines.push("fcvt s4, d6")
-    lines.push("str xzr, [sp, #8]")
-    lines.push("ldp x29, x30, [sp], #16")
-    lines.push("ret")
-    lines
+    c.push(.Fp { w: .W64, d: .V5, expr: .Unary { op: .Convert, n: .V3 } })
+    c.push(.Fp { w: .W32, d: .V4, expr: .Unary { op: .Convert, n: .V6 } })
+    c.push(.Mem { op: .Str { w: .W64 }, t: .Xzr, n: .Sp, off: .Scaled { units: 1 } })
+    c.push(.Ldp { a: .X29, b: .X30 })
+    c.push(.Ret)
+    c
 }
 
-priv fn arm_matrix(lines: Vec<str>) -> ArmObject fails { ElfEmitError } {
+priv fn arm_matrix(code: Arm64Code) -> ArmObject fails { ElfEmitError } {
     let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
         ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
-    arm_append(mut obj, lines)?
+    arm_append(mut obj, code.link()?)?
     arm_symbol(mut obj, ElfSymbol { name: "probe", exported: true, section: 1, value: 0, size: obj.text.len() })?
     obj
+}
+
+// The Mallow parser splits operands at the commas outside brackets.
+priv fn arm_reparse(line: str) -> Option<mallow.isa.Arm64AsmInsn> {
+    let operands: Vec<str> = []
+    let depth = 0u32
+    let words = line.split(" ")
+    let mnemonic = words[0].clone()
+    let cur: str = ""
+    for word in words[1..] {
+        if word.contains("[") { depth += 1 }
+        if word.contains("]") { depth -= 1 }
+        if !cur.is_empty() { cur.push(" ") }
+        cur.push(word)
+        if depth == 0 && cur.ends_with(",") { operands.push(cur[..(cur.len() - 1)].clone()); cur = "" }
+    }
+    if !cur.is_empty() { operands.push(cur) }
+    mallow.isa.parse_arm64_asm(mnemonic, operands)
 }
 
 test "arm64 direct shifted ALU, memory, conditions, FP and NEON Clang word parity" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_words_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let lines = arm_matrix_lines()
-        let obj = arm_matrix(lines)?
+        let code = arm_matrix_code()
+        let obj = arm_matrix(code)?
         let gas = ".text\n.globl probe\nprobe:\n"
-        for line in lines { gas.push("$line\n") }
+        gas.push(code.text())
         let count = arm_parity(tmp.path(), gas, arm_elf(obj)?, arm_macho(obj)?)?
         std.sys.Stdio.eprintln("A64 instruction matrix $count identical words")
-        assert count == 185 && count == lines.len() - 2
+        assert count == 185 && count == code.insns.len()
+        // Printed displacements are the encoded ones, and the source parser
+        // recovers every instruction from its printed form.
+        let linked = code.link()?
+        let numeric = ".text\n.globl probe\nprobe:\n"
+        for pc in 0..linked.len() {
+            numeric.push("  ${linked[pc].text(.None)}\n")
+            let label = code.targets.get_cloned(pc)
+            let .Some(back) = arm_reparse(code.insns[pc].text(label)) else { dbg(code.insns[pc].clone()); assert false; return }
+            assert back.insn == code.insns[pc] && back.label == label
+        }
+        assert arm_parity(tmp.path(), numeric, arm_elf(obj)?, arm_macho(obj)?)? == count
     }
 }
 
 test "arm64 direct invalid encodings fail closed" {
-    for line in ["b .Lmissing", "movk w5, #1, lsl #32", "brk #65536", "movz x31, #0",
-        "ldp x0, x0, [sp], #16", "ret!", "ldrb w0, [x1, ##1]", "ldr x0, [x1, #32768]", "ldur w1, [x2, #-257]", "add x1, x2, w3",
-        "ldr q0, [sp, x2, lsl #3]", "cset x9, bad", "add v32.4s, v0.4s, v1.4s", ".error unsupported"] {
-        let fixes: Vec<ArmFix> = []
-        let result: Option<u32> = try arm_word(line, Map.new(), 0, mut fixes)
+    let zero: mallow.isa.Arm64Offset = .Scaled { units: 0 }
+    let bad: Vec<mallow.isa.Arm64Insn> = [
+        // Fields wider than the instruction.
+        .AddImm { sub: false, w: .W64, d: .X0, n: .X0, k: 4096 }, .CmpImm { w: .W64, n: .X0, k: 4096 },
+        .AddShift { w: .W32, d: .X0, n: .X0, m: .X0, shift: 32 }, .AddShift { w: .W64, d: .X0, n: .X0, m: .X0, shift: 64 },
+        .Movz { w: .W64, d: .X0, k: 1, hw: 4 }, .Movk { w: .W32, d: .X5, k: 1, hw: 2 },
+        .Mem { op: .Ldrb, t: .X0, n: .X1, off: .Scaled { units: 4096 } },
+        .Mem { op: .Ldrb, t: .X0, n: .X1, off: .Unscaled { bytes: 512 } },
+        .B { delta: 0x4000000 }, .BCond { c: .Eq, delta: 0x80000 }, .Cbz { w: .W64, n: .X0, delta: 0x80000 },
+        .Tbnz63 { n: .X0, delta: 0x4000 },
+        // Register 31 has another meaning in these positions.
+        .Alu { op: .Add, w: .W64, d: .X0, n: .Sp, m: .X1 }, .Movz { w: .W64, d: .Sp, k: 0, hw: 0 },
+        .Mov { w: .W64, d: .Sp, n: .Xzr }, .CmpImm { w: .W64, n: .Xzr, k: 0 },
+        .AddImm { sub: true, w: .W64, d: .Xzr, n: .X0, k: 1 }, .AddLo12 { d: .X0, n: .Xzr, symbol: "x" },
+        .Mem { op: .Ldrb, t: .Sp, n: .X1, off: zero }, .Mem { op: .Ldrb, t: .X0, n: .Xzr, off: zero },
+        .Mem { op: .Ldrb, t: .X0, n: .X1, off: .Index { reg: .Sp, scaled: false } },
+        .Fp { w: .W64, d: .V0, expr: .Bits { n: .Sp } }, .Stp { a: .Sp, b: .X0 },
+        // Architecturally unpredictable.
+        .Ldp { a: .X0, b: .X0 }]
+    for insn in bad {
+        assert insn.encode() is .None
+        let result: Option<ArmObject> = try arm_matrix(arm_code([insn.clone()]))
         assert result.is_none()
+    }
+    for line in ["movk w5, #1, lsl #32", "brk #65536", "movz x31, #0", "ldp x0, x0, [sp], #16", "ret!",
+        "ldrb w0, [x1, ##1]", "ldr x0, [x1, #32768]", "ldur w1, [x2, #-257]", "add x1, x2, w3",
+        "ldr q0, [sp, x2, lsl #3]", "cset x9, bad", "add v32.4s, v0.4s, v1.4s", "add v0.4s, v0.16b, v1.4s",
+        "stp x0, x1, [x2, #-16]!", "ldr x0", "ldr x0, [x 1]", "mov x0, 5", "mov x0, w1", "tst x0, #0xff",
+        "uxtb x0, w1", "fmov d0, w1", "fadd s0, s1, d2", "adrp w0, sym", "madd x0, x1, x2", ".error unsupported"] {
+        assert arm_reparse(line) is .None
+    }
+    let nop: mallow.isa.Arm64Insn = .Mov { w: .W64, d: .X0, n: .X0 }
+    let missing = Arm64Code.new()
+    missing.jump(.B { delta: 0 }, ".Lmissing")
+    let twice = arm_code([.Ret])
+    twice.label(".Lx")
+    twice.label(".Lx")
+    let foreign = arm_code([.Ret])
+    foreign.label("global")
+    let straight = Arm64Code.new()
+    straight.label(".Lx")
+    straight.jump(.Ret, ".Lx")
+    let text = Arm64Code.new()
+    text.verbatim("dmb ish")
+    let far = Arm64Code.new()
+    far.jump(.Tbnz63 { n: .X0, delta: 0 }, ".Lfar")
+    for _ in 0..8191 { far.push(nop.clone()) }
+    far.label(".Lfar")
+    for item in [(missing,"missing A64 label"), (twice,"duplicate"), (foreign,"invalid local label"),
+        (straight,"not a branch"), (text,"unsupported A64 instruction 'dmb ish'"), (far,"out of range")] {
+        let result = try item.0.link()
+        assert result is .Err(e) && e.message.contains(item.1)
     }
 }
 
 priv fn arm_neon_kernel() -> ArmObject fails { ElfEmitError } {
     let obj = ArmObject { text: std.bytes.Bytes.new(), ro: std.bytes.Bytes.new(), bss: 0,
         ro_align: 1, bss_align: 1, symbols: [], indices: Map.new(), fixes: [] }
-    let lines: Vec<str> = ["ldr q0, [x1]", "ldr q1, [x2]", "add v2.16b, v0.16b, v1.16b", "str q2, [x0]"]
-    let off: u32 = 16
-    for op in ["add", "fadd", "fmin", "fmax", "fmul", "fmla"] {
-        lines.push("$op v2.4s, v0.4s, v1.4s")
-        lines.push("str q2, [x0, #$off]")
-        off += 16
+    let code: Vec<mallow.isa.Arm64Insn> = [.LdrQ { t: .V0, n: .X1, off: .Scaled { units: 0 } },
+        .LdrQ { t: .V1, n: .X2, off: .Scaled { units: 0 } }]
+    let units: u32 = 0
+    for op in [mallow.isa.Arm64Neon.Add16b, .Add4s, .Fadd4s, .Fmin4s, .Fmax4s, .Fmul4s, .Fmla4s] {
+        code.push(.Neon { op, d: .V2, n: .V0, m: .V1 })
+        code.push(.StrQ { t: .V2, n: .X0, off: .Scaled { units } })
+        units += 1
     }
-    lines.push("ret")
-    arm_append(mut obj, lines)?
+    code.push(.Ret)
+    arm_append(mut obj, code)?
     arm_symbol(mut obj, ElfSymbol { name: "neon_probe", exported: true, section: 1, value: 0, size: obj.text.len() })?
     obj
 }
@@ -394,8 +517,10 @@ test "arm64 universal Blood certificates, Lean FFI rejection and QEMU" {
                 arm_write_case(dir, "readonly", item.0, obj, [ro,src], 0)?
             }
         }
-        arm_write_case(dir, "unbounded", "probe", arm_matrix(["add x16, x0, x2", "ldrb w0, [x16]", "ret"])?, [bytes], 0)?
-        arm_write_case(dir, "imbalance", "probe", arm_matrix(["sub sp, sp, #16", "ret"])?, [], 16)?
+        arm_write_case(dir, "unbounded", "probe", arm_matrix(arm_code([
+            .Alu { op: .Add, w: .W64, d: .X16, n: .X0, m: .X2 },
+            .Mem { op: .Ldrb, t: .X0, n: .X16, off: .Scaled { units: 0 } }, .Ret]))?, [bytes], 0)?
+        arm_write_case(dir, "imbalance", "probe", arm_matrix(arm_code([.AddImm { sub: true, w: .W64, d: .Sp, n: .Sp, k: 16 }, .Ret]))?, [], 16)?
         // Exercise the native symbol without changing the shared vendor archive.
         std.sys.write_text("$dir/ffi.c", """
             #include <lean/lean.h>
@@ -708,13 +833,13 @@ test "arm64 lockstep Lean rejects missing initializers, aliasing, OOB f64 and fr
             """
         let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
         assert c.diags.is_empty()
-        let lines = arm64_lines(c.ir.index,c.ir.procs[0],Set.new(),Set.new())
+        let code = arm64_code(c.ir.index,c.ir.procs[0],Set.new(),Set.new())
         let removed = 0u32
-        for i in 0..lines.len() {
-            if !lines[i].contains("str xzr, [sp,") { continue }
-            for replacement in ["  mov x9, x9", lines[i].replace("xzr", "x0")] {
-                let bad = lines.clone()
-                bad[i] = replacement.clone()
+        for i in 0..code.insns.len() {
+            let .Mem { op, t: .Xzr, n: .Sp, off } = code.insns[i] else { continue }
+            for replacement in [mallow.isa.Arm64Insn.Mov { w: .W64, d: .X9, n: .X9 }, .Mem { op, t: .X0, n: .Sp, off }] {
+                let bad = code.clone()
+                bad.insns[i] = replacement.clone()
                 let obj = arm_matrix(bad)?
                 for fmt in [Arm64Format.Elf64,Arm64Format.MachO64] {
                     let policy = emit_arm64_policy_from_ir(c.ir,fmt)?
@@ -737,23 +862,161 @@ test "arm64 lockstep Lean rejects missing initializers, aliasing, OOB f64 and fr
             }
             """
         let alias_call = overlap.replace("two(b[0..m], b[0..m])", "two(b,b)")
-        for program in [overlap,alias_call] {
-            let bad = mallow.ir.compile_to_ir(program,.Some(.Arm64))
+        for item in [(overlap,"view separation"),(alias_call,"overlapping memory grants")] {
+            let bad = mallow.ir.compile_to_ir(item.0,.Some(.Arm64))
             assert bad.diags.is_empty()
             let obj = arm_object(bad.ir)?
             let policy = emit_arm64_policy_from_ir(bad.ir,.Elf64)?
-            assert mallow.verify.check_arm64_object_inproc(policy,arm_certificate(obj)?,arm_elf(obj)?) is .Rejected
+            let status = mallow.verify.check_arm64_object_inproc(policy,arm_certificate(obj)?,arm_elf(obj)?)
+            assert status is .Rejected && mallow.verify.mach_check_error(status).contains(item.1)
         }
         let ro = Arm64Slice { base: 0, count: 1, stride: 8, writable: false }
-        let invalid: Vec<Vec<str>> = [
-            ["cmp x2, x1","b.ls .Lbad","ret",".Lbad:","add x9, x0, x2, lsl #3","ldr d0, [x9]","ret"],
-            ["cmp x2, x1","b.lo .Lbad","ret",".Lbad:","add x9, x0, x2, lsl #3","str d0, [x9]","ret"],
-            ["sub sp, sp, #16","ret"],
-            ["sub sp, sp, #16","str w0, [sp]","ldr d0, [sp]","add sp, sp, #16","ret"]]
+        let frame: mallow.isa.Arm64Insn = .AddImm { sub: true, w: .W64, d: .Sp, n: .Sp, k: 16 }
+        let zero: mallow.isa.Arm64Offset = .Scaled { units: 0 }
+        let invalid: Vec<Arm64Code> = [arm_code([frame.clone(), .Ret]),
+            arm_code([frame, .Mem { op: .Str { w: .W32 }, t: .X0, n: .Sp, off: zero },
+                .MemF { w: .W64, store: false, t: .V0, n: .Sp, off: zero },
+                .AddImm { sub: false, w: .W64, d: .Sp, n: .Sp, k: 16 }, .Ret])]
+        // An off-by-one bound for the load, and a store through a read-only slice.
+        for store in [false,true] {
+            let code = arm_code([.Cmp { w: .W64, n: .X2, m: .X1 }])
+            code.jump(.BCond { c: if store { .Lo } else { .Ls }, delta: 0 }, ".Lbad")
+            code.push(.Ret)
+            code.label(".Lbad")
+            code.push(.AddShift { w: .W64, d: .X9, n: .X0, m: .X2, shift: 3 })
+            code.push(.MemF { w: .W64, store, t: .V0, n: .X9, off: zero })
+            code.push(.Ret)
+            invalid.push(code)
+        }
         for bad in invalid {
             let obj = arm_matrix(bad)?
             let policy = emit_arm64_policy(.Elf64,"probe",16,[ro],[])?
             assert mallow.verify.check_arm64_object_inproc(policy,arm_certificate(obj)?,arm_elf(obj)?) is .Rejected
         }
+    }
+}
+
+priv fn arm_requires_source() -> str {
+    """
+    target arm64;
+    proc bump(x:u64) -> u64 { return x + 1; }
+    export proc nz(x:u64) -> u64 requires x > 0 ensures ret >= 1 { return x; }
+    export proc same(a:slice<u8>, b:slice<u8>) -> u64 requires a.len == b.len {
+        lease n:u64 = 0;
+        for i in 0..a.len { if a[i] == b[i] { n += 1; } }
+        return n;
+    }
+    export proc pick(xs:slice<u64>, i:u64) -> u64 requires xs.len > i { return xs[i]; }
+    export proc copy(dst:mut slice<u8>, src:slice<u8>) requires dst.len >= src.len {
+        for i in 0..src.len { dst[i] = src[i]; }
+    }
+    export proc window(lo:i32, hi:i32) -> i64 requires lo >= -5 requires hi < 9 { return i64(hi) - i64(lo); }
+    export proc framed(x:u64, y:u64) -> u64 requires x != y { return bump(x) + y; }
+    export proc ninth(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:u64) -> u64 requires i > 7 { return i; }
+    export proc checked(x:u64) -> u64 { check x < 10; return x; }
+    """
+}
+
+@timeout(ms: 120000)
+test "arm64 requires and check traps certify as ELF64 and Mach-O and stop with SIGTRAP" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_trap_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = mallow.ir.compile_to_ir(arm_requires_source(), .None)
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let obj = arm_object(c.ir)?
+        let elf = certified_arm64_object(c.ir, .Elf64)?
+        let mac = certified_arm64_object(c.ir, .MachO64)?
+        let words = arm_parity(dir, emit_arm64_gas(c.ir).replace("bump:", ".globl bump\nbump:"), elf, mac)?
+        let traps: Vec<u64> = []
+        for pc in 0..words { if arm_text_word(obj.text.view_of(), pc) == 0xd4200020 { traps.push(pc) } }
+        std.sys.Stdio.eprintln("A64 traps: ${traps.len()} BRK in $words identical words")
+        assert traps.len() == 9
+        // Turn each trap into a no-op in both the certificate and the object.
+        // The three slice kernels then lose the fact that bounds their loads.
+        let policy = emit_arm64_policy_from_ir(c.ir, .Elf64)?
+        let unbounded = 0u64
+        for trap in traps {
+            let open = obj.clone()
+            open.text = std.bytes.Bytes.new()
+            for pc in 0..words {
+                open.text.push_u32_le(if pc == trap { 0xaa0903e9 } else { arm_text_word(obj.text.view_of(), pc) })
+            }
+            let status = mallow.verify.check_arm64_object_inproc(policy, arm_certificate(open)?, arm_elf(open)?)
+            if status is .Ok { continue }
+            assert mallow.verify.mach_check_error(status).contains("memory bounds")
+            unbounded += 1
+        }
+        assert unbounded == 3
+        std.sys.Fs.write("$dir/kernels.o", elf)?
+        std.sys.write_text("$dir/driver.c", """
+            typedef unsigned long U;
+            typedef unsigned char B;
+            extern U nz(U), same(const B*,U,const B*,U), pick(const U*,U,U), framed(U,U), checked(U);
+            extern U ninth(U,U,U,U,U,U,U,U,U);
+            extern void copy(B*,U,const B*,U);
+            extern long window(int,int);
+            static const B a[] = {1,2,3,4}, b[] = {1,9,3,4};
+            static const U xs[] = {5,6,7};
+            static B out[4];
+            static int good(void) {
+                if (nz(1)!=1 || nz(~0UL)!=~0UL) return 1;
+                if (same(a,4,b,4)!=3 || same(a,0,b,0)!=0) return 2;
+                if (pick(xs,3,0)!=5 || pick(xs,3,2)!=7) return 3;
+                copy(out,4,b,3);
+                if (out[0]!=1 || out[1]!=9 || out[2]!=3 || out[3]!=0) return 4;
+                if (window(-5,8)!=13 || window(7,-9)!=-16) return 5;
+                if (framed(3,4)!=8 || framed(0,~0UL)!=0) return 6;
+                if (ninth(0,0,0,0,0,0,0,0,8)!=8) return 7;
+                return checked(9)!=9;
+            }
+            // Arguments select one violated condition. Returning at all is a failure.
+            __attribute__((used)) int run(U argc) {
+                switch (argc-1) {
+                    case 0: return good();
+                    case 1: nz(0); break;
+                    case 2: same(a,4,b,3); break;
+                    case 3: same(a,0,b,1); break;
+                    case 4: pick(xs,3,3); break;
+                    case 5: pick(xs,0,0); break;
+                    case 6: copy(out,2,a,3); break;
+                    case 7: window(-6,0); break;
+                    case 8: window(0,9); break;
+                    case 9: framed(4,4); break;
+                    case 10: ninth(9,9,9,9,9,9,9,9,7); break;
+                    case 11: checked(10); break;
+                }
+                return 100;
+            }
+            __asm__(".globl _start; _start: ldr x0,[sp]; mov x29,#0; bl run; mov x8,#93; svc #0");
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            ulimit -c 0
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O1 -c driver.c -o driver.o
+            set -- -m aarch64elf -static -o live driver.o kernels.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            qemu-aarch64-static live
+            set --
+            for n in 1 2 3 4 5 6 7 8 9 10 11; do
+                set -- "$@" x
+                status=0
+                qemu-aarch64-static live "$@" 2>/dev/null || status=$$?
+                echo "violation $$n: exit $$status"
+                test "$$status" = 133 # 128 + SIGTRAP
+            done
+            """, "arm64-traps", dir.clone()]
+        run.timeout_ns = 30_000_000_000
+        let result = std.sys.Process.run(run) catch {
+            std.sys.Nonzero { output, .. } => { dbg(output); assert false; return }
+            _ => ?
+        }
+        assert result.stdout.split("exit 133").len() == 12
+        std.sys.Stdio.eprintln("A64 traps: conditions held, 11 violations stopped with SIGTRAP")
     }
 }

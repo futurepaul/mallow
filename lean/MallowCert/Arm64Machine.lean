@@ -220,9 +220,10 @@ def fpInteger (s : State) (w iw : Arm64Width) (u : Bool) (n : Arm64VReg) : X :=
     let lim := (2 : Int)^(iw.bits-1)
     clip iw (BitVec.ofInt 64 (max (-lim) (min (lim-1) a.toInt64.toInt)))
 
-/-- Checked small step. Undefined encodings, unresolved references, traps,
+/-- Checked small step. Undefined encodings, unresolved references,
     wrapped addresses and Mallow division by zero have no successful step.
-    A64 itself returns zero for a zero divisor. -/
+    A64 itself returns zero for a zero divisor. BRK has no successor either:
+    `exec` below distinguishes that deliberate stop from a fault. -/
 def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   guard i.valid
   let t := { s with pc := s.pc + 4 }
@@ -311,5 +312,30 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   | .fromF w d n => return write w d ((s.v n).truncate 64)
   | .fcvtz w iw u d n => return t.put d (fpInteger s w iw u n)
   | .neon op d n m => return t.putV d (neonResult op (s.v d) (s.v n) (s.v m))
+
+/-- `trap` is the synchronous debug exception of a violated `requires` or
+    `check`. It carries the unchanged state: BRK writes no register, no flag
+    and no memory. `fault` is what the certifier must exclude. -/
+inductive Outcome where
+  | next (s : State)
+  | trap (s : State) (code : UInt16)
+  | fault
+
+def exec (im : Image) (s : State) (i : Arm64Insn) : Outcome :=
+  match i with
+  | .brk k => .trap s k
+  | i => match step im s i with
+    | some t => .next t
+    | none => .fault
+
+theorem exec_step {im : Image} {s t : State} {i : Arm64Insn} (h : step im s i = some t) :
+    exec im s i = .next t := by
+  cases i <;> simp only [exec, h]
+  simp [step] at h
+
+/-- Execution ends at BRK. No later state is reachable through it. -/
+theorem brk_terminal (im : Image) (s : State) (k : UInt16) :
+    exec im s (.brk k) = .trap s k ∧ ∀ t, step im s (.brk k) ≠ some t := by
+  simp [exec, step]
 
 end MallowCert.Arm64

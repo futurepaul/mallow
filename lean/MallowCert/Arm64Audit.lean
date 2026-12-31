@@ -66,6 +66,17 @@ def matrix : ObjectSpec := Id.run do
   code := (code.push (.ldp .x29 .x30)).push .ret
   return { code, symbols := [⟨"probe",true,1,0,4*code.size⟩] }
 
+-- The decoder accepts every matrix word except the unscaled and indexed
+-- address forms, which it refuses by design.
+run_cmd do
+  for i in matrix.code do
+    let word := encodeArm64 i
+    let refused := match i with
+      | .mem _ _ _ off | .ldrQ _ _ off | .strQ _ _ off | .memF _ _ _ _ off => !(off matches .scaled _)
+      | _ => false
+    unless (decodeArm64Word word).isSome == !refused do throwError "unexpected decoding of {repr i}"
+  unless decodeArm64Word 0xd4200020 matches some (.brk 1) do throwError "BRK #1 encoding differs from Clang"
+
 def mutationsRejected (f : Format) (b : ByteArray) : Bool := Id.run do
   unless verifyObject f fixture b do return false
   for h : j in [:b.size] do
@@ -116,9 +127,25 @@ run_cmd do
   unless check #[.stp .x19 .x20, .movz .w64 .x19 42 0, .ldp .x19 .x20, .ret] do
     throwError "universal frame rejected"
   for bad in [Arm64Insn.movz .w64 .x19 5 0, .movz .w64 .x18 0 0, .movz .w64 .x30 0 0,
-      .neon .add4s .v8 .v1 .v0, .stp .x19 .x20, .brk 0, .b (-1), .b 2,
+      .neon .add4s .v8 .v1 .v0, .stp .x19 .x20, .b (-1), .b 2,
       .alu .udiv .w64 .x0 .x0 .x1, .alu .sdiv .w32 .x0 .x0 .x1] do
     if check #[bad,.ret] then throwError "universal checker accepted {repr bad}"
+  -- BRK ends a path without a RET, an epilogue or a successor. The state
+  -- it exposes must still satisfy the frame rules.
+  for good in [#[Arm64Insn.brk 1], #[.brk 0,.ret], #[.stp .x19 .x20,.movz .w64 .x19 7 0,.brk 65535],
+      #[.cmpImm .w64 .x0 0,.bCond .hi 2,.brk 1,.ret]] do
+    unless check good do throwError "universal checker rejected trap {repr good}"
+  for bad in [#[Arm64Insn.movz .w64 .x19 5 0,.brk 1], #[.movz .w64 .x18 0 0,.brk 1],
+      #[.mem .ldrb .x0 .x1 (.scaled 0),.brk 1], #[.addImm true .w64 .sp .sp 48,.brk 1],
+      #[.cmpImm .w64 .x0 0,.bCond .hi 2,.brk 1], #[.brk proofTrap], #[.cmp .w64 .x0 .x1,.bCond .ls 2,.brk proofTrap,.ret]] do
+    if check bad then throwError "universal checker accepted unsafe trap path {repr bad}"
+  -- A slice-length precondition carries bounds from one slice to the other,
+  -- but only below the branch that establishes it.
+  let two : Arm64Policy := {p with slices := [⟨.x0,.x1,1,false⟩,⟨.x2,.x3,1,false⟩]}
+  let paired := fun (c : Arm64Cond) => arm64_certify two [] #[.cmp .w64 .x1 .x3,.bCond c 2,.brk 1,
+    .cmp .w64 .x4 .x1,.bCond .lo 2,.ret,.alu .add .w64 .x5 .x2 .x4,.mem .ldrb .x0 .x5 (.scaled 0),.ret]
+  unless paired .eq && paired .ls && !paired .hs && !paired .ne do
+    throwError "slice-length precondition refinement is wrong"
   if check #[.stp .x19 .x20, .mem (.str .w64) .x1 .sp (.scaled 0), .ldp .x19 .x20, .ret] then
     throwError "accepted saved-register corruption"
   if check #[.cmp .w64 .x0 .x1, .bCond .eq 2, .ret, .mem .ldrb .x0 .x1 (.scaled 0), .ret] then
@@ -160,6 +187,7 @@ private def checkWires (dir : String) : IO Unit := do
         unless checkArm64ObjectStatus (policy.push 0) cert file == 2 &&
             checkArm64ObjectStatus policy (cert.push 0) file == 2 &&
             checkArm64ObjectStatus policy (cert.extract 0 (cert.size-1)) file == 2 &&
+            checkArm64ObjectStatus policy (cert.set! 8 (cert[8]! ^^^ 1)) file == 2 &&
             checkArm64ObjectStatus (policy.extract 0 (policy.size-1)) cert file == 2 do
           throw (IO.userError "accepted malformed wire")
     IO.println s!"{name}: ELF64 + Mach-O checks passed"

@@ -61,6 +61,72 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
     [.madd true w d n m (x 10),.madd false w d n m (x 10)]
   return candidates.find? fun i => encodeArm64 i == word && i.valid
 
+/-- A decoded instruction re-encodes to exactly the checked word. -/
+theorem decode_sound {word : UInt32} {i : Arm64Insn} (h : decodeArm64Word word = some i) :
+    encodeArm64 i = word ∧ i.valid = true := by
+  simpa using List.find?_some h
+
+/-- Top opcode byte. It separates BRK from every candidate tried before it. -/
+private def top (x : UInt32) : Nat := x.toNat >>> 24
+
+private theorem top_or (x y : UInt32) : top (x ||| y) = top x ||| top y := by
+  simp [top, Nat.shiftRight_or_distrib]
+
+private theorem top_reg (r : R) : top r.code = 0 ∧ top (r.code <<< 5) = 0 ∧
+    top (r.code <<< 10) = 0 ∧ top (r.code <<< 16) = 0 := by
+  cases r <;> decide
+
+private theorem top_hw (k : BitVec 2) : top (k.toNat.toUInt32 <<< 21) = 0 := by
+  revert k; decide
+
+private theorem imm_nat (k : UInt16) : (k.toUInt32 <<< 5).toNat = k.toNat * 32 := by
+  have := k.toNat_lt
+  simp [Nat.shiftLeft_eq]; omega
+
+private theorem top_imm (k : UInt16) : top (k.toUInt32 <<< 5) = 0 := by
+  have := k.toNat_lt
+  rw [top, imm_nat, Nat.shiftRight_eq_div_pow]; omega
+
+private theorem brk_imm (k : UInt16) : ((encodeArm64 (.brk k)).toNat >>> 5).toUInt16 = k := by
+  apply UInt16.toNat_inj.mp
+  have := k.toNat_lt
+  rw [encodeArm64, UInt32.toNat_or, imm_nat, Nat.shiftRight_or_distrib]
+  rw [Nat.shiftRight_eq_div_pow (k.toNat * 32), show k.toNat * 32 / 2^5 = k.toNat by omega]
+  change ((0x6a10000 ||| k.toNat) % 2^16) = k.toNat
+  rw [Nat.or_mod_two_pow]
+  simp
+
+private theorem top_brk (k : UInt16) : top (encodeArm64 (.brk k)) = 0xd4 := by
+  rw [encodeArm64, top_or, top_imm]; decide
+
+/-- The candidates tried before BRK, for arbitrary operands. -/
+private theorem top_earlier : top (encodeArm64 .ret) ≠ 0xd4 ∧
+    (∀ a b, top (encodeArm64 (.stp a b)) ≠ 0xd4 ∧ top (encodeArm64 (.ldp a b)) ≠ 0xd4) ∧
+    (∀ w a b, top (encodeArm64 (.mov w a b)) ≠ 0xd4 ∧ top (encodeArm64 (.mvn w a b)) ≠ 0xd4 ∧
+      top (encodeArm64 (.tst w a b)) ≠ 0xd4) ∧
+    (∀ w a k hw, top (encodeArm64 (.movk w a k hw)) ≠ 0xd4) ∧
+    (∀ x a b, top (encodeArm64 (.bitOne x a b)) ≠ 0xd4) ∧ ∀ a, top (encodeArm64 (.tstByte a)) ≠ 0xd4 := by
+  simp only [encodeArm64, r3, wide, top_or, top_reg, top_hw, top_imm]
+  refine ⟨by decide,fun _ _ => by decide,?_,fun w _ _ _ => by cases w <;> decide,
+    fun x _ _ => by cases x <;> decide,fun _ => by decide⟩
+  intro w a b
+  refine ⟨?_,by cases w <;> decide⟩
+  split <;> simp only [top_or, top_reg] <;> cases w <;> decide
+
+/-- Every immediate survives the wire: the decoder returns exactly the BRK
+    whose word the encoder produced, never an earlier alias. -/
+theorem brk_roundtrip (k : UInt16) :
+    decodeArm64Word (encodeArm64 (.brk k)) = some (.brk k) := by
+  have skip {i : Arm64Insn} {rest} (h : top (encodeArm64 i) ≠ 0xd4) :
+      (i :: rest).find? (fun i => encodeArm64 i == encodeArm64 (.brk k) && i.valid) =
+        rest.find? (fun i => encodeArm64 i == encodeArm64 (.brk k) && i.valid) := by
+    have : encodeArm64 i ≠ encodeArm64 (.brk k) := fun eq => h (eq ▸ top_brk k)
+    simp [this]
+  unfold decodeArm64Word
+  simp only [Id.run, pure, List.cons_append]
+  iterate 10 refine (skip (by simp [top_earlier])).trans ?_
+  rw [brk_imm, List.find?_cons_of_pos (by simp [Arm64Insn.valid])]
+
 /- Version 1 uses little endian scalars, u16-sized UTF-8 names, and u8
    counts except where indicated. The policy and certificate are separate.
    A6P1: format:u8, entry, stack:u32, slices:[base,count,stride,write],
@@ -72,9 +138,10 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
    grants (base, count or 255 for ptr, stride:u32, write), stack arguments
    (offset:u32, width), and arrays (u32 count, offset:u32, size:u32).
    Module data grants (name, size:u32, write) follow the procedures.
-   The high bit of the A6C1 count adds a section byte to symbols, followed
-   by alignments, bss and ro sizes, ro bytes and sorted (pc,kind,symbol)
-   relocation sites before the cuts. Legacy leaf wires remain readable. -/
+   The high bit of the A6C1 count adds the instruction schema fingerprint
+   before the words and a section byte to symbols, followed by alignments,
+   bss and ro sizes, ro bytes and sorted (pc,kind,symbol) relocation sites
+   before the cuts. Legacy leaf wires remain readable. -/
 
 open WireReader
 
@@ -187,6 +254,7 @@ private def certFields : WireDecode (ObjectSpec × Arm64Cert) := do
   guard ((← u32) == 0x31433641)
   let raw ← u32
   let extended := raw ≥ 0x80000000
+  if extended then guard ((← u64) == arm64SchemaFingerprint)
   let n := (raw &&& 0x7fffffff).toNat
   guard (0 < n && n ≤ 16384 && 4*n ≤ (← get).remaining)
   let mut words := #[]
@@ -276,6 +344,10 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
     if cert.extract 0 4 != "A6C1".toUTF8 then return "arm64 wire decode: malformed A6C1 header"
     if let some (n,r) := WireReader.u32.run ⟨cert,4⟩ then
       let mut reader := r
+      if n ≥ 0x80000000 then
+        let some (schema,next) := WireReader.u64.run r | return "arm64 wire decode: truncated A6C1 header"
+        if schema != arm64SchemaFingerprint then return "arm64 wire decode: A6C1 instruction schema mismatch"
+        reader := next
       for pc in [:min (n &&& 0x7fffffff).toNat 16384] do
         let some (w,next) := WireReader.u32.run reader | break
         if (decodeArm64Word w).isNone && w != 0x94000000 && w &&& 0xffffffe0 != 0x90000000 then
@@ -301,6 +373,7 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
         let reason := match i with
           | .ret => "unbalanced stack or callee-saved registers"
           | .mem .. | .memF .. | .ldrQ .. | .strQ .. => "memory bounds, initialization or permission not proven"
+          | .brk _ => "view separation or guard operand not proven"
           | .bl .. => "invalid call target, stack budget or overlapping memory grants"
           | .alu .udiv .. | .alu .sdiv .. => "division guard not proven"
           | .stp .. | .ldp .. | .addImm .. => "stack budget, alignment or register preservation failed"

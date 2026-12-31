@@ -1,63 +1,36 @@
 namespace mallow.isa
 
-/// Canonical AArch64 (ARM64) GPR register families (`x0..x30`, `sp`, `xzr`).
-@derive(Copy, Eq, Show)
-pub enum Arm64Reg {
-    X(u8)
-    Sp
-    Xzr
-}
-
-pub fn Arm64Reg.name64(r: Arm64Reg) -> str {
-    match r {
-        .X(n) => "x$n"
-        .Sp => "sp"
-        .Xzr => "xzr"
-    }
-}
+pub fn Arm64Reg.name64(r: Arm64Reg) -> str { r.name() }
 
 pub fn Arm64Reg.name32(r: Arm64Reg) -> str {
     match r {
-        .X(n) => "w$n"
         .Sp => "wsp"
         .Xzr => "wzr"
+        _ => "w${r.code()}"
     }
 }
 
 pub fn Arm64Reg.is_callee_saved(r: Arm64Reg) -> bool {
-    if r is .X(n) {
-        return n >= 19 && n <= 30
-    }
-    false
+    r.code() >= 19 && r.code() <= 30
 }
 
 pub fn Arm64Reg.is_platform_reserved(r: Arm64Reg) -> bool {
-    if r is .X(n) {
-        return n == 18
-    }
-    false
+    r is .X18
 }
 
 /// AAPCS64 integer argument register order: `x0..x7` (excess args spill to caller stack).
 pub fn aapcs64_arg_reg(idx: u8) -> Option<Arm64Reg> {
-    if idx < 8 {
-        .Some(.X(idx))
-    } else {
-        .None
-    }
+    if idx < 8 { arm64_reg(idx) } else { .None }
 }
 
 /// AAPCS64 callee-saved GPR pool (`x19..x28`; `x29`/`x30` are FP/LR).
 pub fn aapcs64_callee_saved_pool() -> Vec<Arm64Reg> {
-    [
-        .X(19), .X(20), .X(21), .X(22), .X(23),
-        .X(24), .X(25), .X(26), .X(27), .X(28)
-    ]
+    [.X19, .X20, .X21, .X22, .X23, .X24, .X25, .X26, .X27, .X28]
 }
 
 /// AAPCS64 scratch/caller-saved leaf pool (`x9..x15`; excludes `x16`/`x17` IP0/IP1 and `x18` platform reg).
 pub fn aapcs64_caller_temp_pool() -> Vec<Arm64Reg> {
-    [.X(9), .X(10), .X(11), .X(12), .X(13), .X(14), .X(15)]
+    [.X9, .X10, .X11, .X12, .X13, .X14, .X15]
 }
 
 /// Parsed ARM64 GPR spelling with bit width (`32` for `wN`, `64` for `xN`/`sp`/`xzr`).
@@ -73,20 +46,20 @@ pub fn parse_arm64_gpr(raw: str) -> Option<Arm64RegInfo> {
     if s == "wsp" { return .Some(Arm64RegInfo { family: .Sp, bits: 32 }) }
     if s == "xzr" { return .Some(Arm64RegInfo { family: .Xzr, bits: 64 }) }
     if s == "wzr" { return .Some(Arm64RegInfo { family: .Xzr, bits: 32 }) }
-    if s == "fp" { return .Some(Arm64RegInfo { family: .X(29), bits: 64 }) }
-    if s == "lr" { return .Some(Arm64RegInfo { family: .X(30), bits: 64 }) }
+    if s == "fp" { return .Some(Arm64RegInfo { family: .X29, bits: 64 }) }
+    if s == "lr" { return .Some(Arm64RegInfo { family: .X30, bits: 64 }) }
     if s.starts_with("x") && s.len() >= 2 && s.len() <= 3 {
         let tail: view str = s[1..]
         let parsed: Option<u8> = try std.num.parse_u8(tail.to_owned())
-        if parsed is .Some(n) && n <= 30 {
-            return .Some(Arm64RegInfo { family: .X(n), bits: 64 })
+        if parsed is .Some(n) && arm64_reg(n) is .Some(family) {
+            return .Some(Arm64RegInfo { family, bits: 64 })
         }
     }
     if s.starts_with("w") && s.len() >= 2 && s.len() <= 3 {
         let tail: view str = s[1..]
         let parsed: Option<u8> = try std.num.parse_u8(tail.to_owned())
-        if parsed is .Some(n) && n <= 30 {
-            return .Some(Arm64RegInfo { family: .X(n), bits: 32 })
+        if parsed is .Some(n) && arm64_reg(n) is .Some(family) {
+            return .Some(Arm64RegInfo { family, bits: 32 })
         }
     }
     .None
@@ -325,4 +298,392 @@ pub fn check_arm64_safe_asm(
     }
 
     Arm64AsmCheckOutcome { store_src_regs, gpr_to_vec_src, diags }
+}
+
+priv fn Arm64Width.reg(w: Arm64Width, r: Arm64Reg) -> str {
+    if w is .W32 { r.name32() } else { r.name64() }
+}
+
+priv fn Arm64Width.freg(w: Arm64Width, r: Arm64VReg) -> str {
+    if w is .W32 { "s${r.code()}" } else { "d${r.code()}" }
+}
+
+priv fn arm64_signed(field: u32, bits: u32) -> i64 {
+    if field >= (1u32 << (bits - 1)) { field.to_i64() - (1i64 << bits.to_i64()) } else { field.to_i64() }
+}
+
+priv fn arm64_address(n: Arm64Reg, off: Arm64Offset, bytes: u32) -> str {
+    let base = n.name64()
+    match off {
+        // The stack form spells its zero displacement.
+        .Scaled { units } => if units == 0 && !(n is .Sp) { "[$base]" } else { "[$base, #${units * bytes}]" }
+        .Unscaled { bytes: field } => "[$base, #${arm64_signed(field, 9)}]"
+        .Index { reg, scaled } => {
+            if !scaled { return "[$base, ${reg.name64()}]" }
+            "[$base, ${reg.name64()}, lsl #${bytes.trailing_zeros()}]"
+        }
+    }
+}
+
+priv fn arm64_transfer(op: str, reg: str, n: Arm64Reg, off: Arm64Offset, bytes: u32) -> str {
+    let name = if off is .Unscaled { .. } { op.replace("ldr", "ldur").replace("str", "stur") } else { op.clone() }
+    "$name $reg, ${arm64_address(n, off, bytes)}"
+}
+
+/// GNU assembler syntax. Without a label, a branch prints its displacement.
+pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
+    match x {
+        .Alu { op: .Sub, w, d, n: .Xzr, m } => "neg ${w.reg(d)}, ${w.reg(m)}"
+        .Alu { op, w, d, n, m } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}"
+        .AddShift { w, d, n, m, shift } => "add ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}, lsl #$shift"
+        .AdjustSP { sub, m } => "${if sub { "sub" } else { "add" }} sp, sp, ${m.name64()}"
+        .Mvn { w, d, n } => "mvn ${w.reg(d)}, ${w.reg(n)}"
+        .BitOne { xor, d, n } => "${if xor { "eor" } else { "and" }} ${d.name32()}, ${n.name32()}, #1"
+        .AddImm { sub, w, d, n, k } => "${if sub { "sub" } else { "add" }} ${w.reg(d)}, ${w.reg(n)}, #$k"
+        .Madd { sub, w, d, n, m, a } => "${if sub { "msub" } else { "madd" }} ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}, ${w.reg(a)}"
+        .Mov { w, d, n } => "mov ${w.reg(d)}, ${w.reg(n)}"
+        .Movz { w, d, k, hw } => if hw == 0 { "mov ${w.reg(d)}, #$k" } else { "movz ${w.reg(d)}, #$k, lsl #${hw * 16}" }
+        .Movk { w, d, k, hw } => "movk ${w.reg(d)}, #$k, lsl #${hw * 16}"
+        .Cmp { w, n, m } => "cmp ${w.reg(n)}, ${w.reg(m)}"
+        .CmpImm { w, n, k } => "cmp ${w.reg(n)}, #$k"
+        .Tst { w, n, m } => "tst ${w.reg(n)}, ${w.reg(m)}"
+        .TstByte { n } => "tst ${n.name32()}, #0xff"
+        .Cset { w, d, c } => "cset ${w.reg(d)}, ${c.name()}"
+        .Csel { w, d, n, m, c } => "csel ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}, ${c.name()}"
+        .Extend { e, d, n } => {
+            let w: Arm64Width = if e is .Uxtb | .Uxth { .W32 } else { .W64 }
+            "${e.name()} ${w.reg(d)}, ${n.name32()}"
+        }
+        .Mem { op, t, n, off } => {
+            let (w, bytes): (Arm64Width, u32) = match op {
+                .Ldr { w: .W64 } | .Str { w: .W64 } => (.W64, 8)
+                .Ldr { w: .W32 } | .Str { w: .W32 } => (.W32, 4)
+                .Ldrb | .Strb => (.W32, 1)
+                .Ldrh | .Strh => (.W32, 2)
+                .Ldrsb => (.W64, 1)
+                .Ldrsh => (.W64, 2)
+                .Ldrsw => (.W64, 4)
+            }
+            arm64_transfer(op.name(), w.reg(t), n, off, bytes)
+        }
+        .LdrQ { t, n, off } => arm64_transfer("ldr", "q${t.code()}", n, off, 16)
+        .StrQ { t, n, off } => arm64_transfer("str", "q${t.code()}", n, off, 16)
+        .MemF { w, store, t, n, off } => arm64_transfer(if store { "str" } else { "ldr" }, w.freg(t), n, off, w.bits() / 8)
+        .Stp { a, b } => "stp ${a.name64()}, ${b.name64()}, [sp, #-16]!"
+        .Ldp { a, b } => "ldp ${a.name64()}, ${b.name64()}, [sp], #16"
+        .B { delta } => "b ${arm64_target(label, delta, 26)}"
+        .BCond { c, delta } => "b.${c.name()} ${arm64_target(label, delta, 19)}"
+        .Cbz { w, n, delta } => "cbz ${w.reg(n)}, ${arm64_target(label, delta, 19)}"
+        .Cbnz { w, n, delta } => "cbnz ${w.reg(n)}, ${arm64_target(label, delta, 19)}"
+        .Tbnz63 { n, delta } => "tbnz ${n.name64()}, #63, ${arm64_target(label, delta, 14)}"
+        .Bl { symbol } => "bl $symbol"
+        .Ret => "ret"
+        .Adrp { d, symbol } => "adrp ${d.name64()}, $symbol"
+        .AddLo12 { d, n, symbol } => "add ${d.name64()}, ${n.name64()}, :lo12:$symbol"
+        .Brk { k } => "brk #$k"
+        .Fp { w, d, expr } => arm64_fp_text(w, w.freg(d), expr)
+        .Fcmp { w, n, m } => "fcmp ${w.freg(n)}, ${if m is .Some(v) { w.freg(v) } else { "#0.0" }}"
+        .FromF { w, d, n } => "fmov ${w.reg(d)}, ${w.freg(n)}"
+        .Fcvtz { w, iw, unsigned, d, n } => "${if unsigned { "fcvtzu" } else { "fcvtzs" }} ${iw.reg(d)}, ${w.freg(n)}"
+        .Neon { op, d, n, m } => {
+            let name = op.name()
+            let lanes = if name.ends_with("16b") { "16b" } else { "4s" }
+            "${name.replace(lanes, "")} v${d.code()}.$lanes, v${n.code()}.$lanes, v${m.code()}.$lanes"
+        }
+    }
+}
+
+priv fn arm64_target(label: Option<str>, delta: u32, bits: u32) -> str {
+    if label is .Some(name) { return name.clone() }
+    let bytes = arm64_signed(delta, bits) * 4
+    if bytes < 0 { ".$bytes" } else { ".+$bytes" }
+}
+
+priv fn arm64_fp_text(w: Arm64Width, d: str, expr: Arm64FPExpr) -> str {
+    match expr {
+        .Unary { op: .Convert, n } => {
+            let from: Arm64Width = if w is .W64 { .W32 } else { .W64 }
+            "fcvt $d, ${from.freg(n)}"
+        }
+        .Unary { op, n } => {
+            let name = match op {
+                .Mov | .Convert => "fmov"
+                .Neg => "fneg"
+                .Sqrt => "fsqrt"
+                .Floor => "frintm"
+                .Ceil => "frintp"
+                .Trunc => "frintz"
+            }
+            "$name $d, ${w.freg(n)}"
+        }
+        .Binary { op, n, m } => "${op.name()} $d, ${w.freg(n)}, ${w.freg(m)}"
+        .Fma { n, m, a } => "fmadd $d, ${w.freg(n)}, ${w.freg(m)}, ${w.freg(a)}"
+        .Select { n, m, c } => "fcsel $d, ${w.freg(n)}, ${w.freg(m)}, ${c.name()}"
+        .Bits { n } => "fmov $d, ${w.reg(n)}"
+        .Int { unsigned, iw, n } => "${if unsigned { "ucvtf" } else { "scvtf" }} $d, ${iw.reg(n)}"
+    }
+}
+
+/// An inline-assembly statement with a certified encoding. A branch keeps
+/// the name of its target.
+pub struct Arm64AsmInsn {
+    pub insn: Arm64Insn
+    pub label: Option<str>
+}
+
+@derive(Copy)
+priv struct Arm64AsmError {}
+
+/// Read one source-level `asm` statement. The Mallow parser has already
+/// separated its operands. `.None` means that the instruction, its operands
+/// or its field values have no typed form.
+pub fn parse_arm64_asm(mnemonic: str, operands: Vec<str>) -> Option<Arm64AsmInsn> {
+    let parsed: Option<Arm64AsmInsn> = try asm_statement(mnemonic, operands)
+    if parsed is .Some(a) && a.insn.encode().is_some() { parsed } else { .None }
+}
+
+priv fn asm_need(ok: bool) fails { Arm64AsmError } {
+    if !ok { fail Arm64AsmError {} }
+}
+
+priv fn asm_some<T>(move x: Option<T>) -> T fails { Arm64AsmError } {
+    let .Some(v) = x else { fail Arm64AsmError {} }
+    v
+}
+
+priv fn asm_int(s: str, low: i64, high: i64) -> i64 fails { Arm64AsmError } {
+    asm_need(s.starts_with("#"))?
+    let parsed: Option<i64> = try std.num.parse_i64(s[1..])
+    let n = asm_some(parsed)?
+    asm_need(n >= low && n <= high)?
+    n
+}
+
+priv fn asm_shift(s: str) -> u32 fails { Arm64AsmError } {
+    asm_need(s.starts_with("lsl "))?
+    asm_int(s[4..], 0, 63)?.to_u32()
+}
+
+priv fn asm_reg(s: str) -> (Arm64Reg, Arm64Width) fails { Arm64AsmError } {
+    let r = asm_some(parse_arm64_gpr(s))?
+    (r.family, if r.bits == 64 { .W64 } else { .W32 })
+}
+
+priv fn asm_reg_of(s: str, w: Arm64Width) -> Arm64Reg fails { Arm64AsmError } {
+    let (r, actual) = asm_reg(s)?
+    asm_need(actual == w)?
+    r
+}
+
+priv fn asm_vector(s: str, prefix: str, suffix: str) -> Arm64VReg fails { Arm64AsmError } {
+    asm_need(s.starts_with(prefix) && s.ends_with(suffix) && s.len() > prefix.len() + suffix.len())?
+    let parsed: Option<u8> = try std.num.parse_u8(s[prefix.len()..(s.len() - suffix.len())])
+    asm_some(arm64_vreg(asm_some(parsed)?))?
+}
+
+priv fn asm_freg(s: str) -> (Arm64VReg, Arm64Width) fails { Arm64AsmError } {
+    if s.starts_with("d") { (asm_vector(s, "d", "")?, .W64) } else { (asm_vector(s, "s", "")?, .W32) }
+}
+
+priv fn asm_freg_of(s: str, w: Arm64Width) -> Arm64VReg fails { Arm64AsmError } {
+    asm_vector(s, if w is .W64 { "d" } else { "s" }, "")?
+}
+
+priv fn asm_cond(s: str) -> Arm64Cond fails { Arm64AsmError } {
+    if s == "cs" { return .Hs }
+    if s == "cc" { return .Lo }
+    asm_some(arm64_cond(s))?
+}
+
+priv fn asm_statement(op: str, p: Vec<str>) -> Arm64AsmInsn fails { Arm64AsmError } {
+    if op == "b" && p.len() == 1 { return Arm64AsmInsn { insn: .B { delta: 0 }, label: .Some(p[0].clone()) } }
+    if op.starts_with("b.") && p.len() == 1 {
+        return Arm64AsmInsn { insn: .BCond { c: asm_cond(op[2..])?, delta: 0 }, label: .Some(p[0].clone()) }
+    }
+    if (op == "cbz" || op == "cbnz") && p.len() == 2 {
+        let (n, w) = asm_reg(p[0])?
+        let insn: Arm64Insn = if op == "cbz" { .Cbz { w, n, delta: 0 } } else { .Cbnz { w, n, delta: 0 } }
+        return Arm64AsmInsn { insn, label: .Some(p[1].clone()) }
+    }
+    if op == "tbnz" && p.len() == 3 && p[1] == "#63" {
+        return Arm64AsmInsn { insn: .Tbnz63 { n: asm_reg_of(p[0], .W64)?, delta: 0 }, label: .Some(p[2].clone()) }
+    }
+    Arm64AsmInsn { insn: asm_insn(op, p)?, label: .None }
+}
+
+priv fn asm_insn(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
+    let len = p.len()
+    if op == "ret" && len == 0 { return .Ret }
+    asm_need(len >= 1)?
+    if op == "brk" && len == 1 { return .Brk { k: asm_int(p[0], 0, 65535)?.to_u16() } }
+    if op == "bl" && len == 1 { return .Bl { symbol: p[0].clone() } }
+    if op == "stp" && len == 3 && p[2] == "[sp, #-16]!" {
+        return .Stp { a: asm_reg_of(p[0], .W64)?, b: asm_reg_of(p[1], .W64)? }
+    }
+    if op == "ldp" && len == 4 && p[2] == "[sp]" && p[3] == "#16" {
+        return .Ldp { a: asm_reg_of(p[0], .W64)?, b: asm_reg_of(p[1], .W64)? }
+    }
+    asm_need(len >= 2)?
+    if op.starts_with("ld") || op.starts_with("st") {
+        asm_need(len == 2)?
+        return asm_transfer(op, p[0], p[1])?
+    }
+    if p[0].starts_with("v") {
+        asm_need(len == 3)?
+        let lanes = if p[0].ends_with(".16b") { "16b" } else { "4s" }
+        return .Neon { op: asm_some(arm64_neon("$op$lanes"))?, d: asm_vector(p[0], "v", ".$lanes")?,
+            n: asm_vector(p[1], "v", ".$lanes")?, m: asm_vector(p[2], "v", ".$lanes")? }
+    }
+    if op.starts_with("f") || op == "scvtf" || op == "ucvtf" { return asm_fp(op, p)? }
+    asm_integer(op, p)?
+}
+
+priv fn asm_transfer(op: str, t: str, addr: str) -> Arm64Insn fails { Arm64AsmError } {
+    let name = op.replace("ldur", "ldr").replace("stur", "str")
+    let unscaled = name != op
+    let store = name.starts_with("st")
+    if name == "ldr" || name == "str" {
+        if t.starts_with("q") {
+            let (n, off) = asm_address(addr, 16, unscaled)?
+            let v = asm_vector(t, "q", "")?
+            return if store { .StrQ { t: v, n, off } } else { .LdrQ { t: v, n, off } }
+        }
+        if t.starts_with("d") || (t.starts_with("s") && t != "sp") {
+            let (v, w) = asm_freg(t)?
+            let (n, off) = asm_address(addr, w.bits() / 8, unscaled)?
+            return .MemF { w, store, t: v, n, off }
+        }
+        let (r, w) = asm_reg(t)?
+        let (n, off) = asm_address(addr, w.bits() / 8, unscaled)?
+        return .Mem { op: if store { .Str { w } } else { .Ldr { w } }, t: r, n, off }
+    }
+    let (access, w, bytes): (Arm64Access, Arm64Width, u32) = match name {
+        "ldrb" => (.Ldrb, .W32, 1)
+        "strb" => (.Strb, .W32, 1)
+        "ldrh" => (.Ldrh, .W32, 2)
+        "strh" => (.Strh, .W32, 2)
+        "ldrsb" => (.Ldrsb, .W64, 1)
+        "ldrsh" => (.Ldrsh, .W64, 2)
+        "ldrsw" => (.Ldrsw, .W64, 4)
+        _ => fail Arm64AsmError {}
+    }
+    let (n, off) = asm_address(addr, bytes, unscaled)?
+    .Mem { op: access, t: asm_reg_of(t, w)?, n, off }
+}
+
+priv fn asm_address(s: str, bytes: u32, unscaled: bool) -> (Arm64Reg, Arm64Offset) fails { Arm64AsmError } {
+    asm_need(s.starts_with("[") && s.ends_with("]") && s.len() > 2)?
+    let inner = s[1..(s.len() - 1)].clone()
+    let parts = inner.split(",").map { x => x.trim() }
+    let n = asm_reg_of(parts[0], .W64)?
+    if parts.len() == 1 { return (n, if unscaled { .Unscaled { bytes: 0 } } else { .Scaled { units: 0 } }) }
+    if parts[1].starts_with("#") {
+        asm_need(parts.len() == 2)?
+        let k = asm_int(parts[1], -256, 65520)?
+        let size = bytes.to_i64()
+        if !unscaled && k >= 0 && k % size == 0 && k / size <= 4095 { return (n, .Scaled { units: (k / size).to_u32() }) }
+        asm_need(k <= 255)?
+        return (n, .Unscaled { bytes: k.to_u32() & 511 })
+    }
+    asm_need(!unscaled && parts.len() <= 3)?
+    let reg = asm_reg_of(parts[1], .W64)?
+    if parts.len() == 3 { asm_need((1u64 << asm_shift(parts[2])?.to_u64()) == bytes.to_u64())? }
+    (n, .Index { reg, scaled: parts.len() == 3 })
+}
+
+priv fn asm_fp(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
+    let len = p.len()
+    if parse_arm64_gpr(p[0]) is .Some(r) {
+        asm_need(len == 2)?
+        let iw: Arm64Width = if r.bits == 64 { .W64 } else { .W32 }
+        let (n, w) = asm_freg(p[1])?
+        if op == "fmov" { asm_need(w == iw)?; return .FromF { w, d: r.family, n } }
+        asm_need(op == "fcvtzs" || op == "fcvtzu")?
+        return .Fcvtz { w, iw, unsigned: op == "fcvtzu", d: r.family, n }
+    }
+    let (d, w) = asm_freg(p[0])?
+    if op == "fcmp" && len == 2 {
+        return .Fcmp { w, n: d, m: if p[1] == "#0.0" { .None } else { .Some(asm_freg_of(p[1], w)?) } }
+    }
+    if len == 2 && parse_arm64_gpr(p[1]) is .Some(r) {
+        let iw: Arm64Width = if r.bits == 64 { .W64 } else { .W32 }
+        if op == "fmov" { asm_need(w == iw)?; return .Fp { w, d, expr: .Bits { n: r.family } } }
+        asm_need(op == "scvtf" || op == "ucvtf")?
+        return .Fp { w, d, expr: .Int { unsigned: op == "ucvtf", iw, n: r.family } }
+    }
+    if len == 2 {
+        let unary: Arm64FPUnary = match op {
+            "fmov" => .Mov
+            "fneg" => .Neg
+            "fsqrt" => .Sqrt
+            "frintm" => .Floor
+            "frintp" => .Ceil
+            "frintz" => .Trunc
+            "fcvt" => .Convert
+            _ => fail Arm64AsmError {}
+        }
+        let from: Arm64Width = if unary is .Convert { if w is .W64 { .W32 } else { .W64 } } else { w }
+        return .Fp { w, d, expr: .Unary { op: unary, n: asm_freg_of(p[1], from)? } }
+    }
+    let n = asm_freg_of(p[1], w)?
+    let m = asm_freg_of(p[2], w)?
+    if op == "fcsel" && len == 4 { return .Fp { w, d, expr: .Select { n, m, c: asm_cond(p[3])? } } }
+    if op == "fmadd" && len == 4 { return .Fp { w, d, expr: .Fma { n, m, a: asm_freg_of(p[3], w)? } } }
+    asm_need(len == 3)?
+    .Fp { w, d, expr: .Binary { op: asm_some(arm64_scalar_fp(op))?, n, m } }
+}
+
+priv fn asm_integer(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
+    let len = p.len()
+    let (d, w) = asm_reg(p[0])?
+    if op == "adrp" && len == 2 { asm_need(w is .W64)?; return .Adrp { d, symbol: p[1].clone() } }
+    if op == "cset" && len == 2 { return .Cset { w, d, c: asm_cond(p[1])? } }
+    if op == "movz" || op == "movk" || (op == "mov" && len == 2 && p[1].starts_with("#")) {
+        asm_need(len == 2 || len == 3)?
+        let k = asm_int(p[1], 0, 65535)?.to_u16()
+        let shift = if len == 3 { asm_shift(p[2])? } else { 0u32 }
+        asm_need(shift % 16 == 0)?
+        return if op == "movk" { .Movk { w, d, k, hw: shift / 16 } } else { .Movz { w, d, k, hw: shift / 16 } }
+    }
+    if op == "cmp" && len == 2 && p[1].starts_with("#") {
+        return .CmpImm { w, n: d, k: asm_int(p[1], 0, 4095)?.to_u32() }
+    }
+    if op == "tst" && len == 2 && p[1] == "#0xff" { asm_need(w is .W32)?; return .TstByte { n: d } }
+    if len == 2 && arm64_ext(op) is .Some(e) {
+        asm_need(w == (if e is .Uxtb | .Uxth { Arm64Width.W32 } else { .W64 }))?
+        return .Extend { e, d, n: asm_reg_of(p[1], .W32)? }
+    }
+    let n = asm_reg_of(p[1], w)?
+    if len == 2 {
+        return match op {
+            "cmp" => .Cmp { w, n: d, m: n }
+            "tst" => .Tst { w, n: d, m: n }
+            "mov" => .Mov { w, d, n }
+            "neg" => .Alu { op: .Sub, w, d, n: .Xzr, m: n }
+            "mvn" => .Mvn { w, d, n }
+            _ => fail Arm64AsmError {}
+        }
+    }
+    if len == 3 && (op == "add" || op == "sub") {
+        let sub = op == "sub"
+        if p[2].starts_with("#") { return .AddImm { sub, w, d, n, k: asm_int(p[2], 0, 4095)?.to_u32() } }
+        if p[2].starts_with(":lo12:") {
+            asm_need(!sub && w is .W64)?
+            return .AddLo12 { d, n, symbol: p[2][6..].clone() }
+        }
+        if d is .Sp && n is .Sp { return .AdjustSP { sub, m: asm_reg_of(p[2], .W64)? } }
+    }
+    if len == 3 && p[2] == "#1" && (op == "and" || op == "eor") {
+        asm_need(w is .W32)?
+        return .BitOne { xor: op == "eor", d, n }
+    }
+    let m = asm_reg_of(p[2], w)?
+    if len == 3 { return .Alu { op: asm_some(arm64_alu(op))?, w, d, n, m } }
+    asm_need(len == 4)?
+    match op {
+        "csel" => .Csel { w, d, n, m, c: asm_cond(p[3])? }
+        "madd" | "msub" => .Madd { sub: op == "msub", w, d, n, m, a: asm_reg_of(p[3], w)? }
+        "add" => .AddShift { w, d, n, m, shift: asm_shift(p[3])? }
+        _ => fail Arm64AsmError {}
+    }
 }

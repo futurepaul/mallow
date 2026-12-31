@@ -1,8 +1,5 @@
 namespace mallow.emit
 
-// The lowering produces one A64 instruction per non-label line. This is a
-// deliberately restricted decoder for that vocabulary, not a GAS frontend.
-// Reject unsupported shapes before appending a word or truncating a field.
 @derive(Copy, Eq, Show)
 priv enum ArmFixKind { Call, Page, Low }
 
@@ -23,297 +20,18 @@ priv struct ArmObject {
     fixes: Vec<ArmFix>
 }
 
-priv fn arm_num(s: str, low: i64, high: i64) -> i64 fails { ElfEmitError } {
-    let parsed: Option<i64> = try std.num.parse_i64(s)
-    if parsed is .Some(n) && n >= low && n <= high { return n }
-    fail ElfEmitError { message: "invalid A64 number '$s'" }
-}
-
-priv fn arm_imm(s: str, max: i64) -> u32 fails { ElfEmitError } {
-    require_encoding(s.starts_with("#"), "missing A64 immediate")?
-    let tail: view str = s[1..]
-    arm_num(tail.to_owned(), 0, max)?.to_u32()
-}
-
-priv fn arm_reg(s: str, bits: u8, allow_sp: bool) -> u32 fails { ElfEmitError } {
-    let .Some(r) = mallow.isa.parse_arm64_gpr(s) else { fail ElfEmitError { message: "bad A64 register '$s'" } }
-    require_encoding(r.bits == bits, "A64 width mismatch '$s'")?
-    match r.family {
-        .X(n) => n.to_u32()
-        .Xzr => { require_encoding(!allow_sp, "unexpected zero register")?; 31 }
-        .Sp => { require_encoding(allow_sp, "unexpected stack pointer")?; 31 }
-    }
-}
-
-priv fn arm_vec(s: str, kind: str, suffix: str) -> u32 fails { ElfEmitError } {
-    require_encoding(s.starts_with(kind) && s.ends_with(suffix) && s.len() > 1 + suffix.len(), "bad vector '$s'")?
-    let tail: view str = s[1..(s.len() - suffix.len())]
-    arm_num(tail.to_owned(), 0, 31)?.to_u32()
-}
-
-priv fn arm_cc(s: str) -> u32 fails { ElfEmitError } {
-    let names = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"]
-    for i in 0..names.len() { if s == names[i] { return i.to_u32() } }
-    if s == "cs" { return 2 }
-    if s == "cc" { return 3 }
-    fail ElfEmitError { message: "bad A64 condition '$s'" }
-}
-
-priv fn arm_delta(labels: Map<str, i64>, name: str, pc: i64, bits: u32) -> u32 fails { ElfEmitError } {
-    let .Some(target) = labels.get_cloned(name) else { fail ElfEmitError { message: "missing A64 label '$name'" } }
-    let d = target - pc
-    let bound = 1i64 << (bits - 1).to_i64()
-    require_encoding(d >= -bound && d < bound, "A64 branch out of range")?
-    d.to_u32() & ((1u32 << bits) - 1)
-}
-
-priv fn arm_mem(op: str, parts: Vec<str>) -> u32 fails { ElfEmitError } {
-    let reg = parts[1]
-    let load = op.starts_with("ld")
-    let name = op.replace("ldur", "ldr").replace("stur", "str")
-    let signed = name == "ldrsb" || name == "ldrsh" || name == "ldrsw"
-    let q = reg.starts_with("q")
-    let dbl = reg.starts_with("d")
-    let fp = reg.starts_with("s") || dbl
-    let word = name == "ldr" || name == "str"
-    let bytes: u32 = if name.ends_with("b") { 1 } else if name.ends_with("h") { 2 }
-        else if q { 16 } else if word && (reg.starts_with("x") || dbl) { 8 } else { 4 }
-    require_encoding(word || signed || name == "ldrb" || name == "strb" || name == "ldrh" || name == "strh",
-        "unsupported A64 memory opcode '$op'")?
-    require_encoding(word || (!q && !fp), "bad vector load/store size")?
-    let t = if q { arm_vec(reg, "q", "")? } else if fp { arm_vec(reg, if dbl { "d" } else { "s" }, "")? }
-        else { arm_reg(reg, if signed || bytes == 8 { 64 } else { 32 }, false)? }
-    let base: u32 = if q { 0x3c800000 } else if dbl { 0xfc000000 } else if fp { 0xbc000000 }
-        else if bytes == 8 { 0xf8000000 } else if bytes == 4 { 0xb8000000 }
-        else if bytes == 2 { 0x78000000 } else { 0x38000000 }
-    if signed { base |= 0x00800000 } else if load { base |= 0x00400000 }
-    let n = arm_reg(parts[2], 64, true)?
-    let out = base | t | (n << 5)
-    if parts.len() >= 4 && !parts[3].starts_with("#") {
-        require_encoding(name == op, "unscaled register offset")?
-        let m = arm_reg(parts[3], 64, false)?
-        let shift: u32 = 0
-        if parts.len() != 4 {
-            require_encoding(parts.len() == 6 && parts[4] == "lsl" && (1u32 << arm_imm(parts[5], 4)?) == bytes,
-                "bad A64 address scale")?
-            shift = 0x1000
+/// Encode linked instructions with Lean's generated encoder. The symbol
+/// operands become relocations.
+priv fn arm_append(mut obj: ArmObject, insns: Vec<mallow.isa.Arm64Insn>) fails { ElfEmitError } {
+    for insn in insns {
+        let offset = obj.text.len()
+        match insn {
+            .Bl { symbol } => obj.fixes.push(ArmFix { offset, kind: .Call, name: symbol.clone() })
+            .Adrp { symbol, .. } => obj.fixes.push(ArmFix { offset, kind: .Page, name: symbol.clone() })
+            .AddLo12 { symbol, .. } => obj.fixes.push(ArmFix { offset, kind: .Low, name: symbol.clone() })
+            _ => {}
         }
-        return out | 0x00206800 | (m << 16) | shift
-    }
-    require_encoding(parts.len() <= 4, "bad A64 memory operands")?
-    let off = if parts.len() == 3 { 0i64 } else {
-        let value: view str = parts[3][1..]
-        arm_num(value.to_owned(), -256, 65520)?
-    }
-    if name == op && off >= 0 && off.to_u32() % bytes == 0 && off.to_u32() / bytes <= 4095 {
-        return out | 0x01000000 | ((off.to_u32() / bytes) << 10)
-    }
-    require_encoding(off <= 255, "A64 memory offset out of range")?
-    out | ((off.to_u32() & 511) << 12)
-}
-
-priv fn arm_neon(op: str, p: Vec<str>) -> u32 fails { ElfEmitError } {
-    let suffix = if p[1].ends_with(".16b") { ".16b" } else { ".4s" }
-    let base: u32 = if op == "add" && suffix == ".16b" { 0x4e208400 }
-        else if suffix == ".16b" { fail ElfEmitError { message: "bad 16b operation" } }
-        else if op == "add" { 0x4ea08400 } else if op == "fadd" { 0x4e20d400 }
-        else if op == "fmin" { 0x4ea0f400 } else if op == "fmax" { 0x4e20f400 }
-        else if op == "fmul" { 0x6e20dc00 } else if op == "fmla" { 0x4e20cc00 }
-        else { fail ElfEmitError { message: "unsupported NEON opcode '$op'" } }
-    base | arm_vec(p[1], "v", suffix)? | (arm_vec(p[2], "v", suffix)? << 5) | (arm_vec(p[3], "v", suffix)? << 16)
-}
-
-priv fn arm_fp(op: str, p: Vec<str>) -> u32 fails { ElfEmitError } {
-    let out_int = op == "fcvtzs" || op == "fcvtzu" || (op == "fmov" && (p[1].starts_with("w") || p[1].starts_with("x")))
-    let dbl = p[if out_int { 2 } else { 1 }].starts_with("d")
-    let kind = if dbl { "d" } else { "s" }
-    let ft: u32 = if dbl { 0x400000 } else { 0 }
-    if op == "fmov" && p.len() == 3 {
-        let bits: u8 = if dbl { 64 } else { 32 }
-        let mode: u32 = if dbl { 0x80400000 } else { 0 }
-        if out_int { return mode | 0x1e260000 | arm_reg(p[1], bits, false)? | (arm_vec(p[2], kind, "")? << 5) }
-        let d = arm_vec(p[1], kind, "")?
-        if p[2].starts_with("w") || p[2].starts_with("x") {
-            return mode | 0x1e270000 | d | (arm_reg(p[2], bits, false)? << 5)
-        }
-        return ft | 0x1e204000 | d | (arm_vec(p[2], kind, "")? << 5)
-    }
-    if (op == "scvtf" || op == "ucvtf" || out_int) && p.len() == 3 {
-        let r = p[if out_int { 1 } else { 2 }]
-        let bits: u8 = if r.starts_with("x") { 64 } else { 32 }
-        let mode = if bits == 64 { ft | 0x80000000 } else { ft }
-        let g = arm_reg(r, bits, false)?
-        if out_int {
-            let base: u32 = if op == "fcvtzs" { 0x1e380000 } else { 0x1e390000 }
-            return mode | base | g | (arm_vec(p[2], kind, "")? << 5)
-        }
-        let base: u32 = if op == "scvtf" { 0x1e220000 } else { 0x1e230000 }
-        return mode | base | arm_vec(p[1], kind, "")? | (g << 5)
-    }
-    let d = arm_vec(p[1], kind, "")?
-    if op == "fcvt" && p.len() == 3 {
-        let base: u32 = if dbl { 0x1e22c000 } else { 0x1e624000 }
-        return base | d | (arm_vec(p[2], if dbl { "s" } else { "d" }, "")? << 5)
-    }
-    if op == "fcmp" && p.len() == 3 {
-        if p[2] == "#0.0" { return ft | 0x1e202008 | (d << 5) }
-        return ft | 0x1e202000 | (d << 5) | (arm_vec(p[2], kind, "")? << 16)
-    }
-    let dn = ft | d | (arm_vec(p[2], kind, "")? << 5)
-    if op == "frintm" && p.len() == 3 { return dn | 0x1e254000 }
-    if op == "frintp" && p.len() == 3 { return dn | 0x1e24c000 }
-    if op == "frintz" && p.len() == 3 { return dn | 0x1e25c000 }
-    if op == "fcsel" && p.len() == 5 {
-        return dn | 0x1e200c00 | (arm_vec(p[3], kind, "")? << 16) | (arm_cc(p[4])? << 12)
-    }
-    if op == "fsqrt" && p.len() == 3 { return dn | 0x1e21c000 }
-    if op == "fneg" && p.len() == 3 { return dn | 0x1e214000 }
-    if op == "fmadd" && p.len() == 5 {
-        return dn | 0x1f000000 | (arm_vec(p[3], kind, "")? << 16) | (arm_vec(p[4], kind, "")? << 10)
-    }
-    require_encoding(p.len() == 4, "bad A64 scalar FP operands")?
-    let base: u32 = if op == "fadd" { 0x1e202800 } else if op == "fsub" { 0x1e203800 }
-        else if op == "fmul" { 0x1e200800 } else if op == "fdiv" { 0x1e201800 }
-        else if op == "fmin" { 0x1e205800 } else if op == "fmax" { 0x1e204800 }
-        else { fail ElfEmitError { message: "unsupported FP opcode '$op'" } }
-    base | dn | (arm_vec(p[3], kind, "")? << 16)
-}
-
-priv fn arm_word(line: str, labels: Map<str, i64>, pc: i64, mut fixes: Vec<ArmFix>) -> u32 fails { ElfEmitError } {
-    let p = line.replace(",", " ").replace("[", " ").replace("]", " ").replace("!", " ").split(" ").filter { w => !w.is_empty() }
-    let len = p.len()
-    require_encoding(len > 0, "empty A64 instruction")?
-    let op = p[0]
-    if !op.starts_with("ld") && !op.starts_with("st") {
-        require_encoding(!line.contains("[") && !line.contains("]") && !line.contains("!"), "bad A64 punctuation")?
-    }
-    if op == "ret" && len == 1 { return 0xd65f03c0 }
-    require_encoding(len >= 2 && len <= 6, "unsupported A64 instruction '$line'")?
-    if op == "brk" && len == 2 { return 0xd4200000u32 | (arm_imm(p[1], 65535)? << 5) }
-    if op == "b" && len == 2 { return 0x14000000u32 | arm_delta(labels, p[1], pc, 26)? }
-    if op.starts_with("b.") && len == 2 {
-        let cc: view str = op[2..]
-        return 0x54000000u32 | (arm_delta(labels, p[1], pc, 19)? << 5) | arm_cc(cc.to_owned())?
-    }
-    if op == "bl" && len == 2 {
-        fixes.push(ArmFix { offset: pc.to_u64() * 4, kind: .Call, name: p[1].clone() })
-        return 0x94000000
-    }
-    require_encoding(len >= 3, "bad A64 instruction '$line'")?
-    if op == "ldp" || op == "stp" {
-        let load = op == "ldp"
-        require_encoding(len == 5 && (if load { line.ends_with("[sp], #16") } else { line.ends_with("[sp, #-16]!") }),
-            "bad A64 frame pair")?
-        let base: u32 = if load { 0xa8c103e0 } else { 0xa9bf03e0 }
-        let a = arm_reg(p[1], 64, false)?
-        let b = arm_reg(p[2], 64, false)?
-        require_encoding(!load || a != b, "duplicate A64 load pair destination")?
-        return base | a | (b << 10)
-    }
-    if op.starts_with("ld") || op.starts_with("st") {
-        require_encoding(line.split("[").len() == 2 && line.split("]").len() == 2 &&
-            line.ends_with("]") && !line.contains("!"), "bad A64 address")?
-        return arm_mem(op, p)?
-    }
-    if len == 4 && p[1].starts_with("v") { return arm_neon(op, p)? }
-    if op.starts_with("f") || op == "scvtf" || op == "ucvtf" { return arm_fp(op, p)? }
-    let bits: u8 = if p[1].starts_with("w") { 32 } else { 64 }
-    let sf: u32 = if bits == 64 { 0x80000000 } else { 0 }
-    if op == "adrp" && len == 3 {
-        fixes.push(ArmFix { offset: pc.to_u64() * 4, kind: .Page, name: p[2].clone() })
-        return 0x90000000u32 | arm_reg(p[1], 64, false)?
-    }
-    if op == "add" && len == 4 && p[3].starts_with(":lo12:") {
-        let name: view str = p[3][6..]
-        fixes.push(ArmFix { offset: pc.to_u64() * 4, kind: .Low, name: name.to_owned() })
-        return 0x91000000u32 | arm_reg(p[1], 64, true)? | (arm_reg(p[2], 64, true)? << 5)
-    }
-    if (op == "add" || op == "sub") && len == 4 && (p[3].starts_with("#") || p[1] == "sp" || p[2] == "sp") {
-        let base: u32 = if op == "add" { 0x11000000 } else { 0x51000000 }
-        let dn = sf | base | arm_reg(p[1], bits, true)? | (arm_reg(p[2], bits, true)? << 5)
-        if p[3].starts_with("#") { return dn | (arm_imm(p[3], 4095)? << 10) }
-        require_encoding(p[1] == "sp" && p[2] == "sp", "unsupported A64 SP form")?
-        let adjust: u32 = if op == "add" { 0x8b2063ff } else { 0xcb2063ff }
-        return adjust | (arm_reg(p[3], 64, false)? << 16)
-    }
-    if op == "mov" && len == 3 && (p[1] == "sp" || p[2] == "sp") {
-        return 0x91000000u32 | arm_reg(p[1], 64, true)? | (arm_reg(p[2], 64, true)? << 5)
-    }
-    let d = arm_reg(p[1], bits, false)?
-    if (op == "cbz" || op == "cbnz") && len == 3 {
-        let base: u32 = if op == "cbz" { 0x34000000 } else { 0x35000000 }
-        return sf | base | (arm_delta(labels, p[2], pc, 19)? << 5) | d
-    }
-    if op == "tbnz" && bits == 64 && len == 4 && p[2] == "#63" {
-        return 0xb7f80000u32 | (arm_delta(labels, p[3], pc, 14)? << 5) | d
-    }
-    if (op == "mov" && p[2].starts_with("#")) || op == "movz" || op == "movk" {
-        require_encoding(len == 3 || (len == 5 && p[3] == "lsl" && op != "mov"), "bad move operands")?
-        let shift = if len == 5 { arm_imm(p[4], 48)? } else { 0u32 }
-        require_encoding(shift % 16 == 0 && shift < bits.to_u32(), "bad A64 move shift")?
-        let base: u32 = if op == "movk" { 0x72800000 } else { 0x52800000 }
-        return sf | base | d | (arm_imm(p[2], 65535)? << 5) | ((shift / 16) << 21)
-    }
-    if op == "cset" && len == 3 { return sf | 0x1a9f07e0 | d | ((arm_cc(p[2])? ^ 1) << 12) }
-    if op == "cmp" && len == 3 && p[2].starts_with("#") {
-        require_encoding(d != 31, "cmp immediate requires nonzero register")?
-        return sf | 0x7100001f | (d << 5) | (arm_imm(p[2], 4095)? << 10)
-    }
-    if op == "tst" && len == 3 && bits == 32 && p[2] == "#0xff" { return 0x72001c1fu32 | (d << 5) }
-    if len == 3 && (op == "sxtw" || op == "sxth" || op == "sxtb" || op == "uxth" || op == "uxtb") {
-        require_encoding((bits == 64) == op.starts_with("s"), "bad A64 extension width")?
-        let base: u32 = if op == "sxtw" { 0x93407c00 } else if op == "sxth" { 0x93403c00 }
-            else if op == "sxtb" { 0x93401c00 } else if op == "uxth" { 0x53003c00 } else { 0x53001c00 }
-        return base | d | (arm_reg(p[2], 32, false)? << 5)
-    }
-    let n = arm_reg(p[2], bits, false)?
-    if len == 3 {
-        if op == "cmp" { return sf | 0x6b00001f | (d << 5) | (n << 16) }
-        if op == "tst" { return sf | 0x6a00001f | (d << 5) | (n << 16) }
-        if op == "mov" { return sf | 0x2a0003e0 | d | (n << 16) }
-        if op == "neg" { return sf | 0x4b0003e0 | d | (n << 16) }
-        if op == "mvn" { return sf | 0x2a2003e0 | d | (n << 16) }
-        fail ElfEmitError { message: "unsupported A64 operation '$line'" }
-    }
-    let dn = sf | d | (n << 5)
-    if len == 4 && bits == 32 && p[3] == "#1" {
-        if op == "and" { return dn | 0x12000000 }
-        if op == "eor" { return dn | 0x52000000 }
-    }
-    let fields = dn | (arm_reg(p[3], bits, false)? << 16)
-    if op == "csel" && len == 5 { return fields | 0x1a800000 | (arm_cc(p[4])? << 12) }
-    if (op == "madd" || op == "msub") && len == 5 {
-        let base: u32 = if op == "madd" { 0x1b000000 } else { 0x1b008000 }
-        return fields | base | (arm_reg(p[4], bits, false)? << 10)
-    }
-    if op == "add" && len == 6 && p[4] == "lsl" {
-        return fields | 0x0b000000 | (arm_imm(p[5], bits.to_i64() - 1)? << 10)
-    }
-    require_encoding(len == 4, "bad A64 ALU instruction '$line'")?
-    let base: u32 = if op == "add" { 0x0b000000 } else if op == "sub" { 0x4b000000 }
-        else if op == "and" { 0x0a000000 } else if op == "orr" { 0x2a000000 }
-        else if op == "eor" { 0x4a000000 } else if op == "mul" { 0x1b007c00 }
-        else if op == "sdiv" { 0x1ac00c00 } else if op == "udiv" { 0x1ac00800 }
-        else if op == "lsl" { 0x1ac02000 } else if op == "lsr" { 0x1ac02400 }
-        else if op == "asr" { 0x1ac02800 }
-        else { fail ElfEmitError { message: "unsupported A64 operation '$line'" } }
-    fields | base
-}
-
-priv fn arm_append(mut obj: ArmObject, lines: Vec<str>) fails { ElfEmitError } {
-    let labels: Map<str, i64> = Map.new()
-    let pc = obj.text.len().to_i64() / 4
-    for line in lines {
-        if line.ends_with(":") {
-            require_encoding(line.starts_with(".L") && !line.contains(" "), "invalid local label")?
-            let key = line.replace(":", "")
-            require_encoding(!labels.contains(key), "duplicate A64 label '$line'")?
-            labels.insert(key, pc)
-        } else { pc += 1 }
-    }
-    for line in lines {
-        if line.ends_with(":") { continue }
-        let word = arm_word(line, labels, obj.text.len().to_i64() / 4, mut obj.fixes)?
+        let .Some(word) = insn.encode() else { fail ElfEmitError { message: "invalid A64 instruction '${insn.text(.None)}'" } }
         obj.text.push_u32_le(word)
     }
 }
@@ -354,7 +72,8 @@ priv fn arm_object(ir: mallow.ir.IrModule) -> ArmObject fails { ElfEmitError } {
     for pr in ir.procs {
         if pr.kind is .Gpu { continue }
         let value = obj.text.len()
-        arm_append(mut obj, arm64_lines(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new()))?
+        let code = arm64_code(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new())
+        arm_append(mut obj, code.link()?)?
         require_encoding(obj.text.len() <= 2147483647, "A64 text too large")?
         defs.push(ElfSymbol { name: pr.name.clone(), exported: pr.is_export, section: 1, value, size: obj.text.len() - value })
     }
@@ -534,7 +253,8 @@ priv fn arm_text_word(text: [u8], pc: u64) -> u32 {
     text[i].to_u32() | (text[i+1].to_u32() << 8) | (text[i+2].to_u32() << 16) | (text[i+3].to_u32() << 24)
 }
 
-/// The high bit of the count distinguishes the module extension. Sites
+/// The high bit of the count distinguishes the module extension. The schema
+/// fingerprint ties this encoder to the Lean instruction set. Sites
 /// are sorted word indices. Neither ABI permissions nor stack grants are
 /// taken from this untrusted witness.
 priv fn arm_certificate(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
@@ -544,6 +264,7 @@ priv fn arm_certificate(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
     let out = std.bytes.Bytes.new()
     out.push_str("A6C1")
     out.push_u32_le(count.to_u32() | 0x80000000)
+    out.push_u64_le(mallow.isa.ARM64_SCHEMA_FINGERPRINT)
     out.push_bytes(obj.text.view_of())
     out.push_byte(obj.symbols.len().to_u8())
     for sym in obj.symbols {

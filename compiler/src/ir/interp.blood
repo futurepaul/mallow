@@ -830,7 +830,7 @@ priv fn append_vector(
             .Buffer { bytes, is_mut } => {
                 let n = bytes.len()
                 if wasm {
-                    driver.push("const b$i = alloc(e, '${mallow.runtime.bytes_to_hex(bytes)}');\n")
+                    driver.push("const b$i = alloc(e, '${std.text.to_hex(bytes)}');\n")
                     report.push(" + ':' + Buffer.from(e.memory.buffer,b$i,$n).toString('hex')")
                 } else {
                     driver.push("static _Alignas(16) uint8_t b$i[${n + 1}] = {")
@@ -867,7 +867,7 @@ priv fn append_vector(
     let expected = "$raw"
     for bytes in out.buffers {
         expected.push(":")
-        if !bytes.is_empty() { expected.push(mallow.runtime.bytes_to_hex(bytes)) }
+        if !bytes.is_empty() { expected.push(std.text.to_hex(bytes)) }
     }
     expected
 }
@@ -970,36 +970,4 @@ pub fn compare_with_wasm(src: str, proc_name: str, test_vectors: Vec<Vec<u64>>) 
 /// separate native process. Uses the same input format as compare_with_wasm.
 pub fn compare_with_x86(src: str, proc_name: str, test_vectors: Vec<Vec<u64>>) -> Result<u32, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     validate_vectors(src, proc_name, test_vectors, .X86_64)
-}
-
-/// Standalone validation entry for replaying a failing corpus without
-/// changing the compiler CLI. Only run trusted Mallow sources.
-/// blood run mallow.ir.main -- wasm32 file.mlw entry '[[1,2],[3,4]]'
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() != 4 || (args[0] != "wasm32" && args[0] != "x86_64") {
-            std.sys.Stdio.eprintln("usage: (wasm32|x86_64) SOURCE PROC JSON_VECTORS")
-            return 2
-        }
-        let src: Option<str> = try std.sys.Fs.read_text(args[1])
-        let .Some(text) = src else {
-            std.sys.Stdio.eprintln("cannot read ${args[1]}")
-            return 2
-        }
-        let vectors: Option<Vec<Vec<u64>>> = try std.json.decode<Vec<Vec<u64>>>(args[3])
-        let .Some(cases) = vectors else {
-            std.sys.Stdio.eprintln("expected a JSON array of u64 arrays")
-            return 2
-        }
-        let r = if args[0] == "wasm32" {
-            compare_with_wasm(text, args[2], cases)
-        } else {
-            compare_with_x86(text, args[2], cases)
-        }
-        match r {
-            .Ok(n) => { std.sys.Stdio.eprintln("$n vectors matched"); 0 }
-            .Err(e) => { std.sys.Stdio.eprintln(e); 1 }
-        }
-    }
 }

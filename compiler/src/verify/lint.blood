@@ -112,10 +112,6 @@ pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintRe
     r
 }
 
-pub fn lint_ir(ir: mallow.ir.IrModule) -> LintReport {
-    lint_ir_with_protocol(ir, .None, 0)
-}
-
 priv fn lint_imported_globals(ir: mallow.ir.IrModule, mut r: LintReport) {
     for g in ir.index.globals {
         if g.is_mut && g.import_line is .Some(line) {
@@ -126,11 +122,10 @@ priv fn lint_imported_globals(ir: mallow.ir.IrModule, mut r: LintReport) {
     }
 }
 
-priv fn lint_with_coverage(ir: mallow.ir.IrModule, covered: Set<str>) -> LintReport {
+pub fn lint_ir(ir: mallow.ir.IrModule) -> LintReport {
     let r = LintReport {}
     lint_imported_globals(ir, mut r)
     lint_laws(ir, mut r)
-    lint_protocol(ir, covered, mut r)
     for pr in ir.procs {
         let defs = build_def_op_map(pr)
         lint_contracts(ir.index, pr, mut r)
@@ -690,65 +685,5 @@ priv fn lint_laws(ir: mallow.ir.IrModule, mut r: LintReport) {
             r.add("W0602", pr.name, pr.span.line, "kernel lacks a scalar equivalence law",
                 "Add a law comparing ${pr.name} with a pure scalar reference on the same inputs.")
         }
-    }
-}
-
-// Associate each verified witness by layout or async procedure name.
-pub fn lint_ir_with_protocol(ir: mallow.ir.IrModule, spec: Option<ProtocolSpec>, max_states: u64) -> LintReport {
-    let covered: Set<str> = Set.new()
-    if spec is .Some(s) && !s.transitions.is_empty() && (!s.invariants.is_empty() || !s.liveness.is_empty())
-        && check_protocol(s, max_states).ok {
-        let _ = covered.insert(s.name.clone())
-    }
-    for decl in ir.index.protocols {
-        if protocol_spec(decl) is .Ok(s) && check_protocol(s, 100_000).ok {
-            let _ = covered.insert(s.name.clone())
-        }
-    }
-    lint_with_coverage(ir, covered)
-}
-
-priv fn lint_protocol(ir: mallow.ir.IrModule, covered: Set<str>, mut r: LintReport) {
-    for layout in ir.index.layouts {
-        if layout.is_imported || covered.contains(layout.name) { continue }
-        let head = false
-        let tail = false
-        let state = false
-        for f in layout.fields {
-            if f.name == "head" { head = true }
-            if f.name == "tail" { tail = true }
-            if f.name == "occupied" || f.name == "in_flight" || f.name == "fence" { state = true }
-        }
-        if state || (head && tail) {
-            r.add("W0605", layout.name, layout.span.line, "lifecycle state has no protocol witness",
-                "Check a protocol for ${layout.name} with lint_ir_with_protocol, including slot reuse and progress.")
-            return
-        }
-    }
-    for pr in ir.procs {
-        if covered.contains(pr.name) { continue }
-        for oi in 0..pr.ops.len() {
-            if pr.ops[oi] is .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait {
-                r.add("W0605", pr.name, lint_line(pr, oi), "async operations have no protocol witness",
-                    "Verify the submit/wait protocol for ${pr.name} with lint_ir_with_protocol.")
-                return
-            }
-        }
-    }
-}
-
-/// Standalone driver: blood run mallow.verify.main -- [--deny-warnings] file.mlw
-pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        let deny = !args.is_empty() && args[0] == "--deny-warnings"
-        if args.len() != (if deny { 2u64 } else { 1u64 }) {
-            std.sys.Stdio.eprintln("usage: lint [--deny-warnings] file.mlw")
-            return 2
-        }
-        let filename = args[args.len() - 1]
-        let r = lint_file(filename)
-        std.sys.Stdio.write_out(format_lint_report(filename, r))?
-        if r.failed(deny) { 1 } else { 0 }
     }
 }

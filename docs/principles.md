@@ -71,3 +71,9 @@ When connecting a Lean 4 specification to Mallow assembly ("bumper cars"), the L
 
 - **Specs stay algorithm-agnostic:** write `(a + b) % 2^256`, exact `round(dst * (255 - sa) / 255)`, or a pure boolean predicate in Lean — never force a scalar loop or specific register layout.
 - **Implementations stay fearless:** tune with LUTs, SWAR bit-hacks, branchless `cmov`, division-free shift tricks, Montgomery limbs, or AVX-512/NEON/Tensor Cores, and let `Tv.lean` + `bv_decide`/`omega` prove your machine code equals the math spec bit-for-bit.
+
+## 10. Every cross-target gap in the trust table is a missing `Core/` cascade
+
+Treat every caveat, footnote, `F`, or `—` in [README.md](../README.md) and [docs/verification.md](verification.md) as a first-class engineering priority. The goal is safety equal to or stronger than Rust across **every** target we support.
+
+- **Close inconsistencies by lifting into `Core/`, not duplicating per target:** whenever one target proves a safety property that another target does not (write-write + read-write GPU race freedom, constant-time noninterference, bounded fuel termination, `volatile` concurrent shared memory, C ABI placement, difference-graph bounds), lift the shared theory into `lean/MallowCert/Core/` so every architecture inherits it automatically — unless a genuine hardware difference changes what can be proved.

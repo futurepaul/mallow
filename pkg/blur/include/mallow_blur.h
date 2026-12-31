@@ -72,6 +72,12 @@ extern int mw_blur_h_rgba_f32_gpu(float *dst, const float *src, const float *wei
 extern int mw_blur_v_rgba_f32_gpu(float *dst, const float *src, const float *weights,
                                   uint32_t width, uint32_t height, uint32_t radius, uint32_t clamp);
 
+/* Length-checked forms of the GPU entry points above, for slices. Return 0 without touching the output
+ * if a slice is too short. */
+extern int mw_blur_rgba_f32_gpu_checked(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                        const float *weights, size_t weights_len, uint32_t width, uint32_t height,
+                                        uint32_t radius, uint32_t clamp);
+
 /* Direct Lean-verified tier kernels (call only after checking CPUID/arch). */
 #if defined(__x86_64__) || defined(_M_X64)
 extern void mw_blur_h_mid_rgba_f32_avx512(float *dst, size_t dst_len, const float *src, size_t src_len,
@@ -107,10 +113,16 @@ extern void mw_blur_v_mid_rgba_f32_fma_avx2(float *dst, size_t dst_len, const fl
 extern void mw_blur_h_mid_rgba_f32_base(float *dst, size_t dst_len, const float *src, size_t src_len,
                                         const float *weights, size_t weights_len,
                                         uint64_t mid_lo, uint64_t mid_hi, uint64_t radius);
+extern void mw_blur_h_mid_rgba_f32_fma_base(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                            const float *weights, size_t weights_len, uint64_t mid_lo,
+                                            uint64_t mid_hi, uint64_t radius);
 extern void mw_blur_v_mid_rgba_f32_base(float *dst, size_t dst_len, const float *src, size_t src_len,
                                         const float *weights, size_t weights_len,
                                         uint64_t row_floats, uint64_t y, uint64_t x_lo, uint64_t x_hi,
                                         uint64_t radius);
+extern void mw_blur_v_mid_rgba_f32_fma_base(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                            const float *weights, size_t weights_len, uint64_t row_floats,
+                                            uint64_t y, uint64_t x_lo, uint64_t x_hi, uint64_t radius);
 #endif
 
 #undef MW_ABI_ASSERT

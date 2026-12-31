@@ -1,9 +1,9 @@
-// Mallow Stdlib (`pkg/audio` — Scalar AVX1 base tier):
-// Lean-4 MachCheck-verified x86-64 (+AVX scalar only; zero AVX2, zero FMA, zero BMI2, zero AVX-512).
-// Pre-AVX x86-64 CPUs gracefully degrade in vendor/dispatch.c to baseline -march=x86-64 SSE2 C11.
+// Mallow Stdlib (`pkg/audio` — scalar SSE2 base tier):
+// Lean-4 MachCheck-verified x86-64 with no target feature, so every scalar float
+// instruction is legacy SSE and the tier runs on every x86-64 CPU.
 // 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
 
-target x86_64(+avx);
+target x86_64;
 
 // 1. Scaled additive bus mix: dst[i] += src[i] * gain.
 export proc mw_audio_mix_scaled_f32_base(
@@ -73,81 +73,29 @@ export proc mw_audio_mix_ducked_f32_base(
   return;
 }
 
-// 3. Single-precision vector clamp via exact IEEE-754 binary32 bit ordering (0 AVX instructions!).
-// Matches x86 `vmaxps(src, lo)` then `vminps(y, hi)` bit-for-bit, including NaN, -0.0/+0.0, +/-inf.
-export proc mw_audio_clip_u32_base(
-  dst: mut slice<u32>,
-  src: slice<u32>,
-  lo_bits: u32,
-  hi_bits: u32,
+// 3. Sample clamp. Matches x86 `vmaxps(src, lo)` then `vminps(y, hi)` bit for bit,
+// including NaN, -0.0/+0.0 and +/-inf: a comparison with NaN is false.
+export proc mw_audio_clip_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  lo: f32,
+  hi: f32,
 ) {
   lease n: u64 = dst.len;
   if src.len < n {
     n = src.len;
   }
-  if n == 0 || n > dst.len || n > src.len {
-    return;
-  }
-
-  lease lo_abs: u32 = lo_bits & 0x7FFFFFFF;
-  lease lo_nan: u32 = 0;
-  if lo_abs > 0x7F800000 {
-    lo_nan = 1;
-  }
-  lease lo_key: u32 = lo_bits ^ 0x80000000;
-  if (lo_bits & 0x80000000) != 0 {
-    lo_key = 0xFFFFFFFF - lo_bits;
-  }
-  if lo_bits == 0x80000000 {
-    lo_key = 0x80000000;
-  }
-
-  lease hi_abs: u32 = hi_bits & 0x7FFFFFFF;
-  lease hi_nan: u32 = 0;
-  if hi_abs > 0x7F800000 {
-    hi_nan = 1;
-  }
-  lease hi_key: u32 = hi_bits ^ 0x80000000;
-  if (hi_bits & 0x80000000) != 0 {
-    hi_key = 0xFFFFFFFF - hi_bits;
-  }
-  if hi_bits == 0x80000000 {
-    hi_key = 0x80000000;
-  }
-
   lease i: u64 = 0;
   while i < n {
-    lease xb: u32 = src[i];
-    lease x_abs: u32 = xb & 0x7FFFFFFF;
-    lease y: u32 = lo_bits;
-    if x_abs <= 0x7F800000 && lo_nan == 0 {
-      lease x_key: u32 = xb ^ 0x80000000;
-      if (xb & 0x80000000) != 0 {
-        x_key = 0xFFFFFFFF - xb;
-      }
-      if xb == 0x80000000 {
-        x_key = 0x80000000;
-      }
-      if x_key > lo_key {
-        y = xb;
-      }
+    lease x: f32 = src[i];
+    lease y: f32 = lo;
+    if x > lo {
+      y = x;
     }
-
-    lease y_abs: u32 = y & 0x7FFFFFFF;
-    lease out: u32 = hi_bits;
-    if y_abs <= 0x7F800000 && hi_nan == 0 {
-      lease y_key: u32 = y ^ 0x80000000;
-      if (y & 0x80000000) != 0 {
-        y_key = 0xFFFFFFFF - y;
-      }
-      if y == 0x80000000 {
-        y_key = 0x80000000;
-      }
-      if y_key < hi_key {
-        out = y;
-      }
+    lease out: f32 = hi;
+    if y < hi {
+      out = y;
     }
-
     dst[i] = out;
     i += 1;
   }

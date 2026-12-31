@@ -169,3 +169,47 @@ test "AudioDsp tier introspection reports valid tier labels" {
     assert t_auto <= TIER_AVX512
     assert tier_name(t_auto) != "unknown"
 }
+
+test "Gpu agrees with Scalar at any length and 16-byte offset (NVIDIA PTX if present, else CPU)" {
+    let ir = make_wave(33, 0.1f32, 0.05f32)
+    for n in [1u64, 3, 4, 255, 256, 257, 1025, 4099] {
+        let init_buf = make_wave(n + 4, 0.1f32, 0.75f32)
+        let src_buf = make_wave(n + 36, -0.2f32, 0.9f32)
+        let env_buf = make_wave(n + 4, 0.5f32, 0.5f32)
+        for off in 0u64..4 {
+            let src = src_buf[off..off + n]
+            let long_src = src_buf[off..off + n + 32]
+            let env = env_buf[off..off + n]
+
+            let m_sc = init_buf.clone()
+            let m_gp = init_buf.clone()
+            provide { AudioDsp.Scalar } { run_mix_scaled(mut m_sc[off..off + n], src, 0.625f32) }
+            provide { AudioDsp.Gpu } { run_mix_scaled(mut m_gp[off..off + n], src, 0.625f32) }
+            assert_close_vec(m_gp, m_sc, 1e-6f32)
+
+            let k_sc = init_buf.clone()
+            let k_gp = init_buf.clone()
+            provide { AudioDsp.Scalar } { run_mix_ducked(mut k_sc[off..off + n], src, env, 0.45f32) }
+            provide { AudioDsp.Gpu } { run_mix_ducked(mut k_gp[off..off + n], src, env, 0.45f32) }
+            assert_close_vec(k_gp, k_sc, 1e-6f32)
+
+            let c_sc = init_buf.clone()
+            let c_gp = init_buf.clone()
+            provide { AudioDsp.Scalar } { run_clip(mut c_sc[off..off + n], src, -0.5f32, 0.5f32) }
+            provide { AudioDsp.Gpu } { run_clip(mut c_gp[off..off + n], src, -0.5f32, 0.5f32) }
+            assert_exact_vec(c_gp, c_sc)
+
+            let f_sc = init_buf.clone()
+            let f_gp = init_buf.clone()
+            provide { AudioDsp.Scalar } { run_fir(mut f_sc[off..off + n], long_src, ir) }
+            provide { AudioDsp.Gpu } { run_fir(mut f_gp[off..off + n], long_src, ir) }
+            assert_close_vec(f_gp, f_sc, 1e-5f32)
+
+            let r_sc = provide { AudioDsp.Scalar } { run_rms_sum_sq(src) }
+            let r_gp = provide { AudioDsp.Gpu } { run_rms_sum_sq(src) }
+            assert abs_f32(r_gp - r_sc) <= 1e-4f32 + r_sc * 1e-5f32
+        }
+    }
+    let tier = provide { AudioDsp.Gpu } { AudioDsp.active_tier() }
+    assert tier_name(tier) != "unknown"
+}

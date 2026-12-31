@@ -12,20 +12,27 @@ Self-contained Mallow standard library package providing **0-`unsafe`** single-p
 
 | Tier | Source | Target | Bounds Proved (Front End) | Stack | Verification |
 | --- | --- | --- | ---: | ---: | --- |
-| **AVX-512** | `audio_avx512.mlw` | `x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw)` | **95/95 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
-| **AVX2+FMA3** | `audio_avx2.mlw` | `x86_64(+avx2, +fma, +bmi2)` | **108/108 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
-| **Base (AVX1 Scalar)** | `audio_base.mlw` | `x86_64(+avx)` (zero AVX2/FMA/BMI2/AVX-512) | **53/53 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
-| **C11 Baseline / Blood Scalar** | `vendor/dispatch.c` / `src/scalar.blood` | `-march=x86-64` / Any OS / arch / Wasm | Safe | — | Zero AVX/FMA/AVX-512; pre-AVX x86-64 & portable fallback |
-
-> Note: Mallow's x86-64 MachCheck IR encodes scalar `f32` with VEX scalar instructions (`vmovss`/`vaddss`/`vmulss`, requiring `+avx`). `vendor/dispatch.c` (compiled at `-march=x86-64`, verified 0 AVX/FMA/AVX-512 instructions) checks `CPUID` + `XGETBV(0)` and falls back to its `-march=x86-64` SSE2 C11 scalar implementation on pre-AVX CPUs, so x86-64 CPUs without AVX never reach a VEX instruction.
+| **AVX-512** | `audio_avx512.mlw` | `x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw)` | **95/95 (100%)** | 0 B | 0 unsafe, 0 assumptions. Ships as Lean-checked bytes |
+| **AVX2+FMA3** | `audio_avx2.mlw` | `x86_64(+avx2, +fma, +bmi2)` | **108/108 (100%)** | 0 B | 0 unsafe, 0 assumptions. Ships as Lean-checked bytes |
+| **Base (SSE2 Scalar)** | `audio_base.mlw` | `x86_64` (zero AVX/FMA/BMI2) | **53/53 (100%)** | 0 B | 0 unsafe, 0 assumptions. Ships as Lean-checked bytes |
+| **C11 Baseline / Blood Scalar** | `vendor/api.c` / `src/scalar.blood` | Any OS / arch / Wasm | Not proved | — | Portable fallback, and the reference in tests |
 
 ### What Lean checks
 
-- **Kernel source.** `mallow build --deny-unsafe --emit elf` checks the exact object bytes for memory safety, stack use and ABI rules. Lean does not prove that SIMD or float results are right. The tests cover that.
-- **Shipped `vendor/*.s` files.** These are `--emit gas` text that your toolchain assembles, not Lean-checked objects. The assembly printer and assembler are trusted.
-- **Dispatch.** `vendor/dispatch.c` is handwritten and trusted. It checks CPUID and XGETBV before it calls a SIMD tier.
-- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment (`requires_align16`). `vendor/gpu_dispatch.c` handles buffer setup and checks that alignment before launch.
-- **Vendored files.** As of `6ca536e`, `audio_{base,avx2,avx512}.s` and `audio_ptx_rms.ptx` differ from current compiler output.
+- **Kernel code.** `mallow pack` certifies every CPU tier and every GPU kernel in process and refuses to write anything if one fails. Lean checks the exact machine code for memory safety, stack use and ABI rules. It does not prove that SIMD or float results are right. The tests cover that.
+- **Shipped `vendor/audio_*.S` files.** Each one spells out the bytes of a Lean-checked object as `.byte` data, so no instruction is re-encoded. The assembler still builds the object file around them. `build_pack.sh` compares the assembled `.text` with the archive.
+- **CPU dispatch.** `vendor/audio_pack_dispatch.c` is generated. It checks CPUID and XGETBV before it calls a SIMD tier. It also references an ABI fingerprint from each tier, so a kernel rebuilt with another signature fails to link. The generator is tested, not proved.
+- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment.
+- **GPU launcher.** `vendor/gpu_dispatch.c` is handwritten and trusted. It uploads buffers and launches the kernels.
+
+### 16-byte alignment on the GPU
+
+The mix, duck and RMS kernels read their buffers 16 bytes at a time, and such a read needs a 16-byte aligned address. `mallow pack` infers this from the kernel and calls it `requires_align16`. There are two checks:
+
+- For the `mw_audio_*_auto` functions (`AudioDsp.Gpu` in Blood), the generated dispatcher tests the host pointers before it calls the GPU runner. If one is misaligned, the call runs on the CPU.
+- `vendor/gpu_dispatch.c` tests the device pointers before every launch. If the test fails, `_auto` uses the CPU and `_gpu` returns 0.
+
+Clip and FIR read one sample at a time, so any address will do.
 
 See the [trust ledger](../../docs/verification.md) for the full list.
 
@@ -39,7 +46,7 @@ fn mix(mut dst: [f32], src: [f32], gain: f32) needs { mallow_audio.AudioDsp } {
 }
 
 pub fn main() -> u8 {
-    // Swap `AudioDsp.Auto` <-> `AudioDsp.Scalar` (or `Base` / `Avx2` / `Avx512`) in one line:
+    // Swap `AudioDsp.Auto` <-> `AudioDsp.Scalar` (or `Gpu` / `Base` / `Avx2` / `Avx512`) in one line:
     provide { mallow_audio.AudioDsp.Auto } {
         let dst: Vec<f32> = [0.25f32, 0.5f32]
         let src: Vec<f32> = [1.0f32, -1.0f32]
@@ -51,9 +58,9 @@ pub fn main() -> u8 {
 
 ## Multi-Tier Timings (AMD Ryzen 9 9950X3D)
 
-Median of 21 runs (`N = 1,048,576` floats = 4.00 MiB for streaming kernels; `4096` output samples × `256` taps for FIR):
+Median of 21 runs (`N = 1,048,576` floats = 4.00 MiB for streaming kernels; `4096` output samples × `256` taps for FIR). These runs predate `mallow pack`: they used compiler assembly text, the handwritten dispatcher and an AVX1 base tier. They have not been repeated:
 
-| Kernel | Base (AVX1 Scalar) | AVX2 + FMA3 | AVX-512 (ZMM) | AVX-512 vs Base |
+| Kernel | Base (AVX1 Scalar, replaced) | AVX2 + FMA3 | AVX-512 (ZMM) | AVX-512 vs Base |
 | --- | ---: | ---: | ---: | ---: |
 | `mw_audio_mix_scaled_f32` (4 MiB) | 238.1 µs | **67.8 µs** | 72.9 µs | 3.3× (3.5× AVX2) |
 | `mw_audio_mix_ducked_f32` (4 MiB) | 347.9 µs | 98.8 µs | **95.2 µs** | **3.7×** |
@@ -61,14 +68,34 @@ Median of 21 runs (`N = 1,048,576` floats = 4.00 MiB for streaming kernels; `409
 | `mw_audio_rms_sum_sq_f32` (4 MiB) | 104.3 µs | **31.5 µs** | 32.2 µs | 3.2× (3.3× AVX2) |
 | `mw_audio_fir_convolve_f32` (4096×256) | 211.2 µs | 25.2 µs | **14.2 µs** | **14.9×** |
 
-## Verification & Guard-Page Testing
+## Building and checking
+
+`blood build` and `blood test` need no extra step. They compile the sources in `vendor/`.
+
+Run `build_pack.sh` after you change a `.mlw` kernel, `pack.tiers` or the compiler:
 
 ```sh
-cc -std=c11 -O2 -march=x86-64 -Wall -Wextra -Werror guard_test.c \
-  vendor/dispatch.c vendor/audio_avx512.S vendor/audio_avx2.S vendor/audio_base.S vendor/abi.S \
-  -lm -o /tmp/audio_guard
-MALLOW_CPU_TIER=base   /tmp/audio_guard
-MALLOW_CPU_TIER=avx2   /tmp/audio_guard
-MALLOW_CPU_TIER=avx512 /tmp/audio_guard
-MALLOW_CPU_TIER=auto   /tmp/audio_guard
+scripts/build.sh                      # from the repository root: builds target/mallow
+pkg/audio/build_pack.sh              # check only: fails if vendor/ is stale
+pkg/audio/build_pack.sh --update     # replace the generated files in vendor/
+pkg/audio/build_pack.sh --update /tmp/audio_pack  # also keep the Lean-checked archive
 ```
+
+Set `MALLOW` to use another compiler binary. The script:
+
+1. certifies every kernel and builds `libaudio_pack.a`
+2. compares the generated files with `vendor/`
+3. assembles `vendor/*.S` and compares the machine code with the archive
+4. runs `guard_test.c` at every CPU tier, linked with the archive and then with `vendor/`: 3,000 guard-page calls per run, plus the `_auto` functions at 64 combinations of buffer offsets, on the GPU if there is one
+
+Archives are never committed.
+
+| File | Written by |
+| --- | --- |
+| `vendor/audio_{base,avx2,avx512}.S`, `vendor/audio_ptx_*.ptx` | `mallow pack` |
+| `vendor/audio_pack.h`, `vendor/audio_pack_dispatch.c` | `mallow pack` |
+| `vendor/audio_ptx_embed.h` | `build_pack.sh`, from the `.ptx` files |
+| `pack.tiers` | hand: one `--tier` argument per line |
+| `vendor/api.c` | hand: public C functions, scalar C fallback, GPU runners for the dispatcher |
+| `vendor/gpu_dispatch.c` | hand: CUDA loading, buffers and launches |
+| `src/*.blood`, `include/mallow_audio.h` | hand |

@@ -1,5 +1,6 @@
 // Guard-page verification test for Mallow pkg/audio across ALL CPU tiers (scalar, base, avx2, avx512, auto).
-// Exercises all 5 audio f32 kernels flush against both leading and trailing PROT_NONE guard pages.
+// Exercises all 5 audio f32 kernels flush against both leading and trailing PROT_NONE guard pages,
+// then the `_auto` entry points: live GPU parity if there is one, and its 16-byte alignment checks.
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <unistd.h>
 
 #include "include/mallow_audio.h"
+#include "vendor/audio_pack.h"
 
 enum { PAGE = 4096 };
 
@@ -162,6 +164,108 @@ static int run_tier_guard(uint32_t tier, int use_auto, int leading, uint64_t *ca
     return 0;
 }
 
+/* `n` floats starting `off` floats past a 16-byte boundary. free() the base in `*base`. */
+static float *alloc_at(size_t n, size_t off, void **base) {
+    size_t bytes = ((n + off) * sizeof(float) + 16) & ~(size_t)15;
+    float *p = aligned_alloc(16, bytes);
+    if (!p) abort();
+    *base = p;
+    return p + off;
+}
+
+#define CHECK_TIER(name, want_gpu) do { \
+        if ((mw_audio_pack_active_tier() == MW_TIER_GPU) != (want_gpu)) { \
+            fprintf(stderr, "FAIL %s n=%zu offsets=%zu,%zu,%zu ran on %s\n", \
+                    name, n, od, os, oe, mw_audio_pack_tier_name()); \
+            return 20; \
+        } \
+    } while (0)
+
+static int check_close(const char *name, const float *got, const float *want, size_t n, float tol) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!(fabsf(got[i] - want[i]) <= tol)) {
+            fprintf(stderr, "FAIL GPU %s n=%zu i=%zu got=%g exp=%g\n", name, n, i, got[i], want[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The `_auto` entry points at one length, with each buffer some floats past a 16-byte boundary. */
+static int run_auto_case(int has_gpu, size_t n, size_t od, size_t os, size_t oe) {
+    enum { IR_LEN = 33 };
+    size_t slen = n + IR_LEN - 1;
+    void *db, *sb, *eb, *rb;
+    float *dst = alloc_at(n, od, &db), *src = alloc_at(slen, os, &sb);
+    float *env = alloc_at(n, oe, &eb), *ref = alloc_at(n, 0, &rb);
+    float ir[IR_LEN];
+    fill_wave(ir, IR_LEN, 0.1f, 0.05f);
+    fill_wave(env, n, 0.5f, 0.5f);
+    fill_wave(src, slen, -0.2f, 0.9f);
+
+    /* These read their buffers 16 bytes at a time, so every buffer must be aligned. */
+    fill_wave(dst, n, 0.1f, 0.75f);
+    memcpy(ref, dst, n * sizeof(float));
+    mw_audio_mix_scaled_f32_auto(dst, n, src, n, 0.625f);
+    CHECK_TIER("mix_scaled", has_gpu && od % 4 == 0 && os % 4 == 0);
+    mw_audio_mix_scaled_f32_tier(ref, n, src, n, 0.625f, MW_AUDIO_TIER_SCALAR);
+    if (check_close("mix_scaled", dst, ref, n, 1e-6f)) return 21;
+
+    fill_wave(dst, n, 0.1f, 0.75f);
+    memcpy(ref, dst, n * sizeof(float));
+    mw_audio_mix_ducked_f32_auto(dst, n, src, n, env, n, 0.45f);
+    CHECK_TIER("mix_ducked", has_gpu && od % 4 == 0 && os % 4 == 0 && oe % 4 == 0);
+    mw_audio_mix_ducked_f32_tier(ref, n, src, n, env, n, 0.45f, MW_AUDIO_TIER_SCALAR);
+    if (check_close("mix_ducked", dst, ref, n, 1e-6f)) return 22;
+
+    double want = 0.0;
+    for (size_t i = 0; i < n; ++i) want += (double)src[i] * (double)src[i];
+    float got = mw_audio_rms_sum_sq_f32_auto(src, n);
+    CHECK_TIER("rms_sum_sq", has_gpu && os % 4 == 0);
+    if (!(fabs((double)got - want) <= 1e-3 + 1e-5 * want)) {
+        fprintf(stderr, "FAIL GPU rms_sum_sq n=%zu got=%g exp=%g\n", n, (double)got, want);
+        return 23;
+    }
+
+    /* These read one float at a time, so any address will do. */
+    mw_audio_fir_convolve_f32_auto(dst, n, src, slen, ir, IR_LEN);
+    CHECK_TIER("fir_convolve", has_gpu);
+    mw_audio_fir_convolve_f32_tier(ref, n, src, slen, ir, IR_LEN, MW_AUDIO_TIER_SCALAR);
+    if (check_close("fir_convolve", dst, ref, n, 1e-5f)) return 24;
+
+    fill_wave(src, n, 0.0f, 2.5f);
+    src[n / 2] = NAN;
+    mw_audio_clip_f32_auto(dst, n, src, n, -0.8f, 0.8f);
+    CHECK_TIER("clip", has_gpu);
+    mw_audio_clip_f32_tier(ref, n, src, n, -0.8f, 0.8f, MW_AUDIO_TIER_SCALAR);
+    if (memcmp(dst, ref, n * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL GPU clip n=%zu is not bit-exact\n", n);
+        return 25;
+    }
+
+    free(db);
+    free(sb);
+    free(eb);
+    free(rb);
+    return 0;
+}
+
+static int run_auto_suite(void) {
+    int has_gpu = mw_audio_gpu_available();
+    printf("GPU probe: available=%d device=\"%s\"\n", has_gpu, mw_audio_gpu_device_name());
+    const size_t lengths[] = { 1, 3, 4, 5, 255, 256, 257, 1023, 1024, 1025, 4099, 65537 };
+    for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); ++li) {
+        int rc = run_auto_case(has_gpu, lengths[li], 0, 0, 0);
+        if (rc != 0) return rc;
+    }
+    for (size_t off = 0; off < 64; ++off) {
+        int rc = run_auto_case(has_gpu, 1021, off % 4, off / 4 % 4, off / 16);
+        if (rc != 0) return rc;
+    }
+    printf("PASS _auto parity with the scalar tier; requires_align16 buffers reach the GPU only when aligned\n");
+    return 0;
+}
+
 int main(void) {
     if (sysconf(_SC_PAGESIZE) != PAGE) {
         puts("SKIP guard_test (requires 4096-byte pages)");
@@ -187,5 +291,5 @@ int main(void) {
     }
     printf("PASS %llu guard-page calls across scalar/base/avx2/avx512/auto (leading & trailing PROT_NONE)\n",
            (unsigned long long)total_calls);
-    return 0;
+    return run_auto_suite();
 }

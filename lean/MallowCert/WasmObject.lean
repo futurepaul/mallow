@@ -28,7 +28,7 @@ private def iop (w : Word) (b : UInt8) : UInt8 := if w == .w32 then b else b+0x1
 private def binCode : Bin → UInt8
   | .add => 0x6a | .sub => 0x6b | .mul => 0x6c
   | .and => 0x71 | .or => 0x72 | .xor => 0x73
-  | .shl => 0x74 | .shrS => 0x75 | .shrU => 0x76
+  | .shl => 0x74 | .shrS => 0x75 | .shrU => 0x76 | .rotl => 0x77
 
 private def cmpCode : Cmp → UInt8
   | .eq => 0x46 | .ne => 0x47 | .ltS => 0x48 | .ltU => 0x49
@@ -47,6 +47,7 @@ private def unaryCode : Unary → Bytes
     [(if d == .w32 then 0xb2 else 0xb7) + (if w == .w32 then 0 else 2) + (if sign then 0 else 1)]
   | .sat d w sign =>
     [0xfc, (if d == .w32 then 0 else 4) + (if w == .w32 then 0 else 2) + (if sign then 0 else 1)]
+  | .count w op => [iop w (match op with | .clz => 0x67 | .ctz => 0x68 | .popcnt => 0x69)]
   | .promote => [0xbb]
   | .demote => [0xb6]
   | .reinterpret w toFloat => [(if toFloat then 0xbe else 0xbc) + (if w == .w32 then 0 else 1)]
@@ -255,7 +256,8 @@ private def fixed : List WasmInsn :=
       .unary (.sat w src true), .unary (.sat w src false)]) ++
     [.neg, .sqrt, .ceil, .floor, .trunc].map (fun op => WasmInsn.unary (.fp w op)) ++
     [.add, .sub, .mul, .div, .min, .max, .eq, .ne, .lt, .gt, .le, .ge].map (WasmInsn.float w) ++
-    [.add, .sub, .mul, .and, .or, .xor, .shl, .shrS, .shrU].map (WasmInsn.bin w) ++
+    [.add, .sub, .mul, .and, .or, .xor, .shl, .shrS, .shrU, .rotl].map (WasmInsn.bin w) ++
+    [.clz, .ctz, .popcnt].map (fun op => WasmInsn.unary (.count w op)) ++
     [.eq, .ne, .ltS, .ltU, .gtS, .gtU, .leS, .leU, .geS, .geU].map (WasmInsn.cmp w) ++
     divs.map fun d => .quot w d false
 

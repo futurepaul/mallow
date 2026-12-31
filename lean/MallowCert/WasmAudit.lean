@@ -52,6 +52,19 @@ private def sampleOK (code : List WasmInsn) :=
 #guard !sampleOK [.iconst .w32 0, .mem .load32 4294967295 none]
 #guard !sampleOK [.iconst .w64 0]
 #guard !sampleOK [.bin .w32 .add]
+#guard sampleOK [.iconst .w32 40, .unary (.count .w32 .clz), .unary (.count .w32 .ctz), .unary (.count .w32 .popcnt)]
+#guard sampleOK [.iconst .w64 40, .unary (.count .w64 .popcnt), .unary .wrap]
+#guard !sampleOK [.iconst .w64 40, .unary (.count .w32 .popcnt)]
+#guard !sampleOK [.iconst .w32 40, .unary (.count .w64 .clz), .unary .wrap]
+#guard !sampleOK [.unary (.count .w32 .ctz)]
+#guard sampleOK [.iconst .w32 1, .iconst .w32 31, .bin .w32 .rotl]
+#guard !sampleOK [.iconst .w32 1, .iconst .w64 31, .bin .w32 .rotl]
+#guard [Word.w32, .w64].flatMap (fun w => [BitCount.clz, .ctz, .popcnt].map fun op =>
+    encodeInsn 0 (.unary (.count w op))) == [[0x67],[0x68],[0x69],[0x79],[0x7a],[0x7b]]
+#guard [Word.w32, .w64].map (fun w => encodeInsn 0 (.bin w .rotl)) == [[0x77],[0x89]]
+#guard (alu .w32 .rotl 0x80000001 0).bits == 0x80000001
+#guard (alu .w64 .rotl 0x8000000000000001 65).bits == 3
+#guard reverseBytes 0x0102030405060708 8 == 0x0807060504030201
 #guard !sampleOK [.loop, .br 1, .end, .iconst .w32 0]
 #guard !checkAccess { scalar [.i32,.i32] .i32 with grants := [readBytes] } .store8 0 (some (readBytes.region,1))
 #guard !checkAccess { scalar [.i32,.i32] .i32 with grants := [readBytes] } .load32 0 (some (readBytes.region,1))
@@ -203,6 +216,65 @@ private def lockstepChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : 
       throw (IO.userError "one missing initialized byte did not trap in the machine")
     checkExecution m "leak1" [i32 63] [0]
 
+/-- The compiled body must contain the literal sequence whose execution is
+    proved to reverse the bytes, reading some local of that function. -/
+private def requireSwap (m : WasmModule) (name : String) (seqs : Nat → List (List WasmInsn)) : IO Unit := do
+  let some f := (m.exports.lookup name).bind (m.funcs[·]?) | throw (IO.userError s!"missing {name}")
+  let found := (List.range (f.fp+1)).any fun k => (seqs k).any fun seq => 
+    (List.range f.code.length).any fun i => seq.isPrefixOf (f.code.drop i)
+  unless found do throw (IO.userError s!"{name}: compiled code is not the proved byte swap")
+
+private def bitChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
+  let some k := m.exports.lookup "raw32" | return
+  requireSwap m "bswap16" fun k => [swap16 k]
+  for name in ["bswap32","be32"] do requireSwap m name fun k => [swap32 k]
+  for name in ["bswap64","be64"] do
+    requireSwap m name fun k => (List.range 64).map (swap64 k)
+  for (w,suffix) in [(Word.w32,"32"),(.w64,"64")] do
+    for n in [0,1,2,0x80000000,0x01020304,0xffffffff,0x0102030405060708,2^63,2^64-1] do
+      let v := word w n
+      let bits := fun op => [(count w op v.bits).bits]
+      checkExecution m ("lzcnt" ++ suffix) [v] (bits .clz)
+      checkExecution m ("tzcnt" ++ suffix) [v] (bits .ctz)
+      checkExecution m ("popcnt" ++ suffix) [v] (bits .popcnt)
+      checkExecution m ("bswap" ++ suffix) [v] [reverseBytes v.bits (w.bits/8)]
+  checkExecution m "bswap16" [i32 0x1234] [0x3412]
+  -- Six bytes 1..6 at 4096, read at odd addresses.
+  checkExecution m "le16" [i32 4096, i32 6, word .w64 1] [0x0302]
+  checkExecution m "be16" [i32 4096, i32 6, word .w64 3] [0x0405]
+  checkExecution m "le32" [i32 4096, i32 6, word .w64 1] [0x05040302]
+  checkExecution m "be32" [i32 4096, i32 6, word .w64 1] [0x02030405]
+  checkExecution m "le64" [i32 4095, i32 8, word .w64 0] [0x0006050403020100]
+  checkExecution m "be64" [i32 4095, i32 8, word .w64 0] [0x0001020304050600]
+  let result := do
+    let s ← start m (initialMemory m) "raw32" [i32 4096, i32 6, word .w64 3]
+    run m s 1000
+  unless result matches .error .explicit do throw (IO.userError "out-of-bounds load did not trap at its guard")
+  -- The same load without a guard, and with one byte too little checked.
+  let load := fun cap => [.get 0,.get 2,.unary .wrap,.bin .w32 .add,.mem .load32 0 cap,.ret,.end]
+  rejectBody policy p m k (load none) "memory bounds"
+  let narrow := { m with funcs := m.funcs.modify k fun f => { f with code := load (some (.slice 0 1 1,3)) } }
+  if certify p narrow then throw (IO.userError "accepted a load wider than its guard")
+
+/-- Calls into other source modules end up as ordinary, fully checked
+    functions. Hiding or widening their contracts must not certify. -/
+private def linkChecks (policy : ByteArray) (p : Policy) (m : WasmModule) : IO Unit := do
+  let some k := m.exports.lookup "css_keyframes_next" | return
+  let some f := m.funcs[k]? | throw (IO.userError "missing css_keyframes_next")
+  let some (.call idx) := f.code.find? (· matches .call _) | throw (IO.userError "missing linked call")
+  unless idx < m.funcs.length && !m.exports.any (·.2 == idx) do
+    throw (IO.userError "expected an internal callee")
+  checkExecution m "css_keyframes_next" [i32 1, i32 4096, i32 4096, i32 1] [0]
+  checkExecution m "css_keyframes_next" [i32 0, i32 4096, i32 8192, i32 1] [0x0605]
+  -- Swap base and length, then pass a computed base instead of the parameter.
+  rejectBody policy p m k [.get 0,.get 3,.get 2,.call idx,.ret,.end] "call contract"
+  rejectBody policy p m k [.get 0,.get 2,.iconst .w32 4,.bin .w32 .add,.get 3,.call idx,.ret,.end] "call contract"
+  let some put := m.exports.lookup "put" | throw (IO.userError "missing put")
+  let some (.call store) := (m.funcs[put]?.map Func.code).getD [] |>.find? (· matches .call _) |
+    throw (IO.userError "missing linked store")
+  -- A read-only slice cannot reach the writable callee of another module.
+  rejectBody policy p m k [.get 0,.get 0,.get 2,.get 3,.call store,.iconst .w32 0,.ret,.end] "call contract"
+
 /-- Read all three artifacts independently. For the small fixtures also
     compare the compiler's source contracts against handwritten oracles. -/
 def exercise (dir : System.FilePath) (name : String) (oracle : Option Policy := none) : IO Unit := do
@@ -229,6 +301,8 @@ def exercise (dir : System.FilePath) (name : String) (oracle : Option Policy := 
   unless checkWasmObjectStatus policy cert (bytes.set! 0 1) == 1 do
     throw (IO.userError s!"{path}: accepted object mutation")
   lockstepChecks policy p m
+  bitChecks policy p m
+  linkChecks policy p m
   if oracle.isNone then
     IO.println s!"{path}: {m.funcs.length} functions certified"
     return
@@ -253,7 +327,7 @@ def runFixtures (dir : System.FilePath) : IO Unit := do
                     ("simd",simdPolicy)] do
     exercise dir name (some p)
   for name in ["select","search","tree","pool","codec","raytracer",
-      "calls","floats","slot_uninit","d_split","split_views"] do exercise dir name
+      "calls","floats","slot_uninit","d_split","split_views","linked","bits"] do exercise dir name
   IO.println "WASM_OBJECT_OK"
 
 end MallowCert.Wasm

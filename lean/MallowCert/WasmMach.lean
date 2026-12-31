@@ -19,7 +19,7 @@ def Word.bits : Word → Nat
   | .w64 => 64
 
 inductive Bin where
-  | add | sub | mul | and | or | xor | shl | shrS | shrU
+  | add | sub | mul | and | or | xor | shl | shrS | shrU | rotl
   deriving Repr, DecidableEq, BEq
 
 inductive DivOp where
@@ -46,6 +46,11 @@ inductive FUnary where
   | neg | sqrt | ceil | floor | trunc
   deriving Repr, DecidableEq, BEq
 
+/-- Total on zero: `clz` and `ctz` then return the width. -/
+inductive BitCount where
+  | clz | ctz | popcnt
+  deriving Repr, DecidableEq, BEq
+
 inductive Unary where
   | eqz (w : Word) | wrap | extend (signed : Bool)
   | convert (dst src : Word) (signed : Bool)
@@ -53,6 +58,7 @@ inductive Unary where
   | reinterpret (w : Word) (toFloat : Bool)
   | promote | demote
   | fp (w : Word) (op : FUnary)
+  | count (w : Word) (op : BitCount)
   deriving Repr, DecidableEq, BEq
 
 def Unary.types : Unary → WasmValType × WasmValType
@@ -66,6 +72,7 @@ def Unary.types : Unary → WasmValType × WasmValType
   | .promote => (.f32, .f64)
   | .demote => (.f64, .f32)
   | .fp w _ => (w.fty, w.fty)
+  | .count w _ => (w.ty, w.ty)
 
 inductive VecBin where
   | and | or | xor | add32 | sub32 | mul32 | addF | subF | mulF | divF

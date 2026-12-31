@@ -78,10 +78,146 @@ priv fn write_wasm_grant(mut out: Vec<u8>, tag: u8, writable: bool, base: u32, s
     write_uleb128(mut out, size)
 }
 
+/// One procedure of the linked module, with the source module that owns its
+/// names, layouts and data.
+priv struct WasmFunc {
+    module: u64
+    pr: mallow.ir.IrProc
+    visible: bool
+}
+
+/// A static region placed in the shared linear memory.
+priv struct WasmData {
+    addr: u32
+    size: u32
+    writable: bool
+    bytes: Vec<u8>
+}
+
+/// Whole-program view of the root module and the callees it reaches.
+/// `calls[m]` resolves a callee name used inside module `m`; `data_ids[m]`
+/// maps that module's global ids to `data`.
+priv struct WasmLink {
+    funcs: Vec<WasmFunc>
+    calls: Vec<Map<str, u32>>
+    data: Vec<WasmData>
+    data_ids: Vec<Map<u32, u64>>
+}
+
+// Private names resolve inside their own module. An `extern` signature
+// created by an import resolves to the exported body in a sibling module.
+priv fn wasm_link(modules: Vec<mallow.ir.IrModule>) -> Result<WasmLink, str> {
+    let funcs: Vec<WasmFunc> = []
+    let calls: Vec<Map<str, u32>> = Vec.filled(modules.len(), Map.new())
+    if modules.is_empty() { return .Err("no wasm32 root module") }
+    for pr in modules[0].procs {
+        if pr.kind is .Gpu { continue }
+        if (pr.is_export && pr.name == "memory") || calls[0].contains(pr.name) {
+            return .Err("duplicate wasm32 function or export name '${pr.name}'")
+        }
+        calls[0].insert(pr.name.clone(), funcs.len().to_u32())
+        funcs.push(WasmFunc { module: 0, pr: pr.clone(), visible: pr.is_export })
+    }
+    if modules.len() == 1 { return .Ok(WasmLink { funcs, calls, data: [], data_ids: [] }) }
+
+    let locals: Vec<Map<str, u64>> = []
+    let exports: Map<str, (u64, u64)> = Map.new()
+    for mi in 0..modules.len() {
+        let names: Map<str, u64> = Map.new()
+        for pi in 0..modules[mi].procs.len() {
+            let pr = modules[mi].procs[pi]
+            if pr.kind is .Gpu { continue }
+            names.insert(pr.name.clone(), pi)
+            if !pr.is_export { continue }
+            if exports.contains(pr.name) {
+                return .Err("procedure '${pr.name}' is exported by more than one linked module")
+            }
+            exports.insert(pr.name.clone(), (mi, pi))
+        }
+        locals.push(move names)
+    }
+    let placed: Map<(u64, u64), u32> = Map.new()
+    for k in 0..funcs.len() {
+        let pi = locals[0].get_cloned(funcs[k].pr.name) ?? 0u64
+        placed.insert((0u64, pi), k.to_u32())
+    }
+    let i: u64 = 0
+    while i < funcs.len() {
+        let mi = funcs[i].module
+        for op in funcs[i].pr.ops.clone() {
+            let .Call { callee, .. } = op else { continue }
+            if calls[mi].contains(callee) { continue }
+            let key = if locals[mi].get_cloned(callee) is .Some(pi) {
+                (mi, pi)
+            } else if modules[mi].index.proc_by_name.contains(callee) && exports.get_cloned(callee) is .Some(found) {
+                found
+            } else { continue }
+            let id = placed.get_cloned(key) ?? funcs.len().to_u32()
+            if id.to_u64() == funcs.len() {
+                placed.insert(key, id)
+                funcs.push(WasmFunc { module: key.0, pr: modules[key.0].procs[key.1].clone(), visible: false })
+            }
+            calls[mi].insert(callee.clone(), id)
+        }
+        i += 1
+    }
+    .Ok(WasmLink { funcs, calls, data: [], data_ids: [] })
+}
+
+priv fn wasm_global_id(op: mallow.ir.IrOp) -> Option<u32> {
+    match op {
+        .GlobalAddr { gid, .. } | .LoadGlobal { gid, .. } | .StoreGlobal { gid, .. }
+        | .LoadGlobalField { gid, .. } | .StoreGlobalField { gid, .. } => .Some(gid)
+        _ => .None
+    }
+}
+
+// Every module keeps its own globals, so equal ids or names never merge
+// writable state. Identical constant tables copied by `import` are shared.
+priv fn wasm_place_data(modules: Vec<mallow.ir.IrModule>, mut link: WasmLink) -> Result<u32, str> {
+    let used: Vec<Set<u32>> = Vec.filled(modules.len(), Set.new())
+    for f in link.funcs {
+        if f.module == 0 { continue }
+        for op in f.pr.ops {
+            if wasm_global_id(op) is .Some(gid) { let _ = used[f.module].insert(gid) }
+        }
+    }
+    let cursor: u32 = 1024
+    for mi in 0..modules.len() {
+        let ids: Map<u32, u64> = Map.new()
+        for g in modules[mi].index.globals {
+            if mi > 0 && !used[mi].contains(g.id) { continue }
+            let al = if g.align < 16 { 16u32 } else { g.align }
+            if mi > 0 && !g.is_mut && !g.bytes.is_empty() {
+                let shared: Option<u64> = .None
+                for k in 0..link.data.len() {
+                    let d = link.data[k]
+                    if !d.writable && d.size == g.total_bytes && d.addr % al == 0 && d.bytes == g.bytes {
+                        shared = .Some(k)
+                        break
+                    }
+                }
+                if shared is .Some(k) { ids.insert(g.id, k); continue }
+            }
+            // Leave a page for the shadow stack and keep its top representable in i32.
+            let addr = mallow.ir.align_up_u32(cursor, al)
+            if addr < cursor || addr.to_u64() + g.total_bytes.to_u64() > 0xFFFE0000u64
+                || g.bytes.len() > g.total_bytes.to_u64() {
+                return .Err("wasm32 static data exceeds the linear memory layout")
+            }
+            ids.insert(g.id, link.data.len())
+            link.data.push(WasmData { addr, size: g.total_bytes, writable: g.is_mut, bytes: g.bytes.clone() })
+            cursor = addr + g.total_bytes
+        }
+        link.data_ids.push(move ids)
+    }
+    .Ok(cursor)
+}
+
 // Include globals reachable through direct calls so a callee can only use
 // static regions covered by the caller's contract. Traverse cycles once.
-priv fn wasm_reachable_globals(procs: Vec<mallow.ir.IrProc>, indices: Map<str, u32>, root: u64) -> Set<u32> {
-    let globals: Set<u32> = Set.new()
+priv fn wasm_reachable_data(link: WasmLink, root: u64) -> Set<u64> {
+    let found: Set<u64> = Set.new()
     let seen: Set<u64> = Set.new()
     let pending: Vec<u64> = [root]
     let i: u64 = 0
@@ -90,36 +226,32 @@ priv fn wasm_reachable_globals(procs: Vec<mallow.ir.IrProc>, indices: Map<str, u
         i += 1
         if seen.contains(k) { continue }
         let _ = seen.insert(k)
-        for op in procs[k].ops {
-            match op {
-                .GlobalAddr { gid, .. } | .LoadGlobal { gid, .. } | .StoreGlobal { gid, .. }
-                | .LoadGlobalField { gid, .. } | .StoreGlobalField { gid, .. } => {
-                    let _ = globals.insert(gid)
-                }
-                .Call { callee, .. } => {
-                    if indices.get_cloned(callee) is .Some(idx) { pending.push(idx.to_u64()) }
-                }
-                _ => {}
+        let mi = link.funcs[k].module
+        for op in link.funcs[k].pr.ops {
+            if wasm_global_id(op) is .Some(gid) {
+                if link.data_ids[mi].get_cloned(gid) is .Some(d) { let _ = found.insert(d) }
+            } else if op is .Call { callee, .. } {
+                if link.calls[mi].get_cloned(callee) is .Some(idx) { pending.push(idx.to_u64()) }
             }
         }
     }
-    globals
+    found
 }
 
 // MWP v1 is derived from source ABI types and the linear memory layout.
 // Neither function bodies nor the finished object are consulted here.
 priv fn wasm_source_policy(
-    idx: mallow.ir.ModuleIndex, procs: Vec<mallow.ir.IrProc>, indices: Map<str, u32>,
-    addrs: Map<u32, u32>, pages: u32, floor: u32
+    modules: Vec<mallow.ir.IrModule>, link: WasmLink, pages: u32, floor: u32
 ) -> Vec<u8> {
     let out: Vec<u8> = [0x4Du8, 0x57u8, 0x50u8, 1u8]
     write_uleb128(mut out, pages)
     write_uleb128(mut out, floor)
-    write_uleb128(mut out, procs.len().to_u32())
+    write_uleb128(mut out, link.funcs.len().to_u32())
     let exports: u32 = 0
-    for k in 0..procs.len() {
-        let pr = procs[k]
-        if pr.is_export { exports += 1 }
+    for k in 0..link.funcs.len() {
+        let pr = link.funcs[k].pr
+        let idx = modules[link.funcs[k].module].index
+        if link.funcs[k].visible { exports += 1 }
         write_wasm_signature(mut out, pr)
         write_uleb128(mut out, pr.slot_frame_bytes)
         let grants: Vec<u8> = []
@@ -143,11 +275,12 @@ priv fn wasm_source_policy(
             }
             base += mallow.isa.wasm_param_types(p.ty).len().to_u32()
         }
-        if !idx.globals.is_empty() {
-            let used = wasm_reachable_globals(procs, indices, k)
-            for g in idx.globals {
-                if used.contains(g.id) {
-                    write_wasm_grant(mut grants, 2, g.is_mut, addrs.get_cloned(g.id) ?? 0u32, g.total_bytes)
+        if !link.data.is_empty() {
+            let used = wasm_reachable_data(link, k)
+            for di in 0..link.data.len() {
+                if used.contains(di) {
+                    let d = link.data[di]
+                    write_wasm_grant(mut grants, 2, d.writable, d.addr, d.size)
                     count += 1
                 }
             }
@@ -156,23 +289,23 @@ priv fn wasm_source_policy(
         out.append_move(move grants)
     }
     write_uleb128(mut out, exports)
-    for k in 0..procs.len() {
-        if !procs[k].is_export { continue }
-        let name = std.bytes.of_str(procs[k].name)
+    for k in 0..link.funcs.len() {
+        if !link.funcs[k].visible { continue }
+        let name = std.bytes.of_str(link.funcs[k].pr.name)
         write_uleb128(mut out, name.len().to_u32())
         out.append_move(move name)
         write_uleb128(mut out, k.to_u32())
     }
     let segments: u32 = 0
-    for g in idx.globals {
-        if !g.bytes.is_empty() { segments += 1 }
+    for d in link.data {
+        if !d.bytes.is_empty() { segments += 1 }
     }
     write_uleb128(mut out, segments)
-    for g in idx.globals {
-        if g.bytes.is_empty() { continue }
-        write_uleb128(mut out, addrs.get_cloned(g.id) ?? 0u32)
-        write_uleb128(mut out, g.bytes.len().to_u32())
-        for b in g.bytes { out.push(b) }
+    for d in link.data {
+        if d.bytes.is_empty() { continue }
+        write_uleb128(mut out, d.addr)
+        write_uleb128(mut out, d.bytes.len().to_u32())
+        for b in d.bytes { out.push(b) }
     }
     out
 }
@@ -191,32 +324,24 @@ pub fn emit_wasm_checked(ir: mallow.ir.IrModule) -> Result<Vec<u8>, str> {
 /// inline `min`/`max` (`select`), exact storage-width loads/stores, typed call argument coercion,
 /// and spec-valid structured loop/if CFG dispatch.
 pub fn emit_wasm_artifact(ir: mallow.ir.IrModule) -> Result<WasmArtifact, str> {
-    let procs: Vec<mallow.ir.IrProc> = []
-    let proc_indices: Map<str, u32> = Map.new()
-    for pr in ir.procs {
-        if pr.kind is .Gpu { continue }
-        if (pr.is_export && pr.name == "memory") || proc_indices.contains(pr.name) {
-            return .Err("duplicate wasm32 function or export name '${pr.name}'")
-        }
-        proc_indices.insert(pr.name.clone(), procs.len().to_u32())
-        procs.push(pr.clone())
+    emit_wasm_linked([ir.clone()])
+}
+
+/// Emit the first module together with every imported procedure it reaches.
+/// Bodies are linked, never imported, so Lean certifies each callee and each
+/// cross-module handle delegation. Only the root's exports stay visible.
+/// Unreached procedures of the other modules are dropped.
+pub fn emit_wasm_linked(modules: Vec<mallow.ir.IrModule>) -> Result<WasmArtifact, str> {
+    let link = match wasm_link(modules) {
+        .Ok(l) => l
+        .Err(reason) => return .Err(reason)
     }
 
     // Place `.rodata`/`.bss` tables in linear memory starting at address 1024 (16B aligned).
     // Reserve at least the first 64 KiB page (or past all static data) as shadow-stack floor (`stack_limit`).
-    let global_addrs: Map<u32, u32> = Map.new()
-    let data_cursor: u32 = 1024
-    for g in ir.index.globals {
-        let al = if g.align < 16 { 16u32 } else { g.align }
-        // Leave a page for the shadow stack and keep its top representable in i32.
-        let aligned = mallow.ir.align_up_u32(data_cursor, al)
-        if aligned < data_cursor || aligned.to_u64() + g.total_bytes.to_u64() > 0xFFFE0000u64
-            || g.bytes.len() > g.total_bytes.to_u64() {
-            return .Err("wasm32 static data exceeds the linear memory layout")
-        }
-        data_cursor = aligned
-        global_addrs.insert(g.id, data_cursor)
-        data_cursor += g.total_bytes
+    let data_cursor = match wasm_place_data(modules, mut link) {
+        .Ok(end) => end
+        .Err(reason) => return .Err(reason)
     }
     let stack_limit = mallow.ir.align_up_u32(if data_cursor > 65536 { data_cursor } else { 65536 }, 16)
     let min_pages: u32 = if stack_limit + 65536 > 1_048_576 {
@@ -226,21 +351,21 @@ pub fn emit_wasm_artifact(ir: mallow.ir.IrModule) -> Result<WasmArtifact, str> {
     }
     let stack_top: u32 = min_pages * 65536
 
-    let policy = wasm_source_policy(ir.index, procs, proc_indices, global_addrs, min_pages, stack_limit)
+    let policy = wasm_source_policy(modules, link, min_pages, stack_limit)
     let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
 
     // Section 1: Type section
     let type_sec: Vec<u8> = []
-    write_uleb128(mut type_sec, procs.len().to_u32())
-    for pr in procs {
-        write_wasm_signature(mut type_sec, pr)
+    write_uleb128(mut type_sec, link.funcs.len().to_u32())
+    for f in link.funcs {
+        write_wasm_signature(mut type_sec, f.pr)
     }
     write_wasm_section(mut out, 1, type_sec)
 
     // Section 3: Function section
     let func_sec: Vec<u8> = []
-    write_uleb128(mut func_sec, procs.len().to_u32())
-    for i in 0..procs.len() {
+    write_uleb128(mut func_sec, link.funcs.len().to_u32())
+    for i in 0..link.funcs.len() {
         write_uleb128(mut func_sec, i.to_u32())
     }
     write_wasm_section(mut out, 3, func_sec)
@@ -265,9 +390,9 @@ pub fn emit_wasm_artifact(ir: mallow.ir.IrModule) -> Result<WasmArtifact, str> {
     let exp_names: Vec<str> = ["memory"]
     let exp_kinds: Vec<u8> = [0x02u8]
     let exp_idxs: Vec<u32> = [0u32]
-    for i in 0..procs.len() {
-        if procs[i].is_export {
-            exp_names.push(procs[i].name.clone())
+    for i in 0..link.funcs.len() {
+        if link.funcs[i].visible {
+            exp_names.push(link.funcs[i].pr.name.clone())
             exp_kinds.push(0x00u8)
             exp_idxs.push(i.to_u32())
         }
@@ -284,12 +409,24 @@ pub fn emit_wasm_artifact(ir: mallow.ir.IrModule) -> Result<WasmArtifact, str> {
     write_wasm_section(mut out, 7, exp_sec)
 
     // Section 10: Code section
-    let elisions = mallow.verify.assertion_elisions(ir)
+    let elisions: Vec<Map<str, Set<u64>>> = []
+    let global_addrs: Vec<Map<u32, u32>> = []
+    for mi in 0..modules.len() {
+        let linked = link.funcs.any { f => f.module == mi }
+        elisions.push(if linked { mallow.verify.assertion_elisions(modules[mi]) } else { Map.new() })
+        let addrs: Map<u32, u32> = Map.new()
+        for g in modules[mi].index.globals {
+            if link.data_ids[mi].get_cloned(g.id) is .Some(d) { addrs.insert(g.id, link.data[d].addr) }
+        }
+        global_addrs.push(move addrs)
+    }
     let code_sec: Vec<u8> = []
-    write_uleb128(mut code_sec, procs.len().to_u32())
-    for pr in procs {
-        let elided = elisions.get_cloned(pr.name) ?? Set.new()
-        let body = match emit_wasm_proc_body(ir.index, pr, proc_indices, global_addrs, stack_limit, elided) {
+    write_uleb128(mut code_sec, link.funcs.len().to_u32())
+    for f in link.funcs {
+        let pr = f.pr
+        let mi = f.module
+        let elided = elisions[mi].get_cloned(pr.name) ?? Set.new()
+        let body = match emit_wasm_proc_body(modules[mi].index, pr, link.calls[mi], global_addrs[mi], stack_limit, elided) {
             .Ok(bytes) => bytes
             .Err(reason) => return .Err("wasm32 emit (${pr.name}): $reason")
         }
@@ -303,25 +440,16 @@ pub fn emit_wasm_artifact(ir: mallow.ir.IrModule) -> Result<WasmArtifact, str> {
     write_wasm_section(mut out, 10, code_sec)
 
     // Section 11: Data section (rodata tables in linear memory)
-    let non_empty_globals: Vec<u64> = []
-    for gi in 0..ir.index.globals.len() {
-        if !ir.index.globals[gi].bytes.is_empty() {
-            non_empty_globals.push(gi)
-        }
-    }
-    if !non_empty_globals.is_empty() {
+    let segments = link.data.filter { d => !d.bytes.is_empty() }
+    if !segments.is_empty() {
         let data_sec: Vec<u8> = []
-        write_uleb128(mut data_sec, non_empty_globals.len().to_u32())
-        for gi in non_empty_globals {
-            let g = ir.index.globals[gi]
-            let addr = global_addrs.get_cloned(g.id) ?? 1024u32
+        write_uleb128(mut data_sec, segments.len().to_u32())
+        for d in segments {
             data_sec.push(0x00u8)
-            write_i32_const(mut data_sec, addr.to_i32())
+            write_i32_const(mut data_sec, d.addr.to_i32())
             data_sec.push(0x0Bu8)
-            write_uleb128(mut data_sec, g.bytes.len().to_u32())
-            for byte in g.bytes {
-                data_sec.push(byte)
-            }
+            write_uleb128(mut data_sec, d.bytes.len().to_u32())
+            for byte in d.bytes { data_sec.push(byte) }
         }
         write_wasm_section(mut out, 11, data_sec)
     }
@@ -1064,6 +1192,56 @@ priv fn wasm_view_guard(mut ctx: WasmProcCtx, a: mallow.ir.SliceView, other: Opt
     wasm_trap_if(mut ctx)
 }
 
+priv fn wasm_word_const(mut ctx: WasmProcCtx, wide: bool, value: u64) {
+    if wide {
+        ctx.body.push(0x42u8)
+        write_sleb128(mut ctx.body, value.to_i64())
+    } else { write_i32_const(mut ctx.body, value.to_u32().to_i32()) }
+}
+
+// (x & mask) << shift | (x >> shift) & mask. The two reads of x are local.gets.
+priv fn wasm_swap_lanes(mut ctx: WasmProcCtx, local: u32, narrow: bool, wide: bool, mask: u64, shift: u64) {
+    let add: u8 = if wide { 0x12 } else { 0 }
+    for left in [true, false] {
+        wasm_local(mut ctx, 0x20, local)
+        if narrow { ctx.body.push(0xA7u8) }
+        if left {
+            wasm_word_const(mut ctx, wide, mask)
+            ctx.body.push(0x71u8 + add) // and
+            wasm_word_const(mut ctx, wide, shift)
+            ctx.body.push(0x74u8 + add) // shl
+        } else {
+            wasm_word_const(mut ctx, wide, shift)
+            ctx.body.push(0x76u8 + add) // shr_u
+            wasm_word_const(mut ctx, wide, mask)
+            ctx.body.push(0x71u8 + add) // and
+        }
+    }
+    ctx.body.push(0x72u8 + add) // or
+}
+
+/// Leave the byte-reversed source on the stack. Wasm has no byte swap, so
+/// exchange ever wider lanes. The instruction sequences are exactly the
+/// ones proved in WasmMachine.lean (`swap16_steps` .. `swap64_steps`).
+priv fn emit_wasm_bswap(mut ctx: WasmProcCtx, src: u32, dst: WasmLocalSlot, bits: u8) {
+    let wide = bits == 64
+    let from = ctx.locals[src.to_u64()]
+    if !(from.ty is .I32 | .I64) || (wide && (from.ty != .I64 || dst.ty != .I64)) {
+        ctx.error = "invalid ${bits}-bit bswap operand"
+        return
+    }
+    let narrow = !wide && from.ty is .I64
+    let bytes: u64 = if bits == 16 { 0xFF } else if wide { 0x00FF00FF00FF00FF } else { 0x00FF00FF }
+    wasm_swap_lanes(mut ctx, from.idx, narrow, wide, bytes, 8)
+    if bits == 16 { return }
+    if wide {
+        wasm_local(mut ctx, 0x21, dst.idx)
+        wasm_swap_lanes(mut ctx, dst.idx, false, true, 0x0000FFFF0000FFFF, 16)
+    }
+    wasm_word_const(mut ctx, wide, if wide { 32 } else { 16 })
+    ctx.body.push(if wide { 0x89u8 } else { 0x77u8 }) // rotl by half the width
+}
+
 priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
     match op {
         .Const { dst, value, float_text, .. } => {
@@ -1742,8 +1920,26 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
             ctx.body.push(0x45u8)
             wasm_trap_if(mut ctx)
         }
+        .ScalarBitOp { op: bop, dst, src, bits, .. } => {
+            let dslot = ctx.locals[dst.idx.to_u64()]
+            let wide = bits == 64
+            let work_ty: mallow.isa.WasmValType = if wide { .I64 } else { .I32 }
+            if bop == "bswap" && (bits == 16 || bits == 32 || wide) {
+                emit_wasm_bswap(mut ctx, src.idx, dslot, bits)
+                emit_wasm_coerce(mut ctx, work_ty, dslot.ty, false)
+            } else if mallow.isa.wasm_bit_opcode(bop, wide) is .Some(opcode) && (bits == 32 || wide) {
+                emit_wasm_get_as(mut ctx, src.idx, work_ty, wasm_is_signed(ctx.pr, src.idx))
+                ctx.body.push(opcode)
+                emit_wasm_coerce(mut ctx, work_ty, dslot.ty, false)
+            } else {
+                ctx.error = "unsupported ${bits}-bit operation '$bop' on wasm32"
+                return
+            }
+            if dslot.ty is .I32 { emit_wasm_narrow_trunc(mut ctx, ctx.pr.vals[dst.idx.to_u64()].ty) }
+            wasm_local(mut ctx, 0x21, dslot.idx)
+        }
         .VecLoad4 { .. } | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. }
-        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .ScalarBitOp { .. }
+        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. }
         | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .IoSubmit { .. }
         | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait | .InlineAsm { .. } => {
             ctx.error = "unsupported MwIr operation on wasm32"

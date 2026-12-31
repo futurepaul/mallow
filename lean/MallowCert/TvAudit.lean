@@ -1,9 +1,10 @@
 import Lean
-import MallowCert.TvFfi
+import MallowCert.Spec
+import BumperCars
 
 open MallowCert MallowCert.Tv
 
-private def accepts (body : TvIrProc) := tvCheckProc {body}
+private def accepts (body : TvIrProc) (prog : Array Insn) := tvCheckProc {body} prog
 
 private def mix (op : TvBinOp) : TvIrProc :=
   .bin op .w64 .unsigned (.cast .u32 (.param 0)) (.param 1)
@@ -61,6 +62,21 @@ private def guarded (imm : Int) (cc : Cond) (cold : Insn) : Array Insn :=
 #guard !accepts (.param 0) (guarded 2 .ltU .trap)
 #guard !accepts (.param 0) #[.trap]
 #guard (decodeTvModule .empty).isNone
+-- Distinct argument numbers do not suffice to prove separation.
+private def afterStore : TvSpec :=
+  {body := .memRead 1 0 .w64, writes := [(0,0,.w64,.param 2)]}
+private def interleaved : Array Insn :=
+  #[.storeReg .w64 {base := some .rdi} .rdx, .loadMem .w64 .rax {base := some .rsi}, .ret]
+#guard !tvCheckProc afterStore interleaved
+#guard !tvCheckProc afterStore interleaved (fun _ => .ptrRegion 0 32 true [])
+#guard tvCheckProc afterStore interleaved (fun i => .ptrRegion i.val 32 true [])
+
+-- Altering the generated graph or extracted table alone also fails, even
+-- when the original artifact and witness still pass their own checks.
+#guard !({Impl.html_classify_proc with tables := []} : Spec.AuthenticatedProc).accepted
+#guard !({Impl.add256_proc with graph := {Impl.add256_graph with writes := []}} :
+  Spec.AuthenticatedProc).accepted
+
 open Lean in
 run_cmd do
   let env ← getEnv
@@ -68,10 +84,12 @@ run_cmd do
   let mut thms := #[]
   let mut core := 0
   let mut checks := 0
+  let mut demoCount := 0
   for (name, ci) in env.constants do
     let some idx := env.getModuleIdxFor? name | continue
-    let own := [`MallowCert.Tv, `MallowCert.TvFfi].contains env.header.moduleNames[idx.toNat]!
-    unless own || (`MallowCert).isPrefixOf (privateToUserName name) do continue
+    let own := [`MallowCert.Tv, `MallowCert.TvFfi, `MallowCert.Spec].contains env.header.moduleNames[idx.toNat]!
+    let demo := [`Impl, `BumperCars].contains env.header.moduleNames[idx.toNat]!
+    unless own || demo || (`MallowCert).isPrefixOf (privateToUserName name) do continue
     if let .axiomInfo ai := ci then
       let id := privateToUserName name
       unless !ai.isUnsafe && id.getPrefix.getString! == "bv_decide" &&
@@ -82,9 +100,10 @@ run_cmd do
         throwError "Unexpected Tv axiom {name}"
       native := native.insert name
       if own then checks := checks + 1
-    unless own do continue
+    unless own || demo do continue
     if ci.isTheorem then
       thms := thms.push name
+      if demo then demoCount := demoCount + 1
       if env.header.moduleNames[idx.toNat]! == `MallowCert.Tv then core := core + 1
     if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
       throwError "Incomplete Tv declaration {name}"
@@ -92,4 +111,4 @@ run_cmd do
     for ax in ← collectAxioms name do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax || native.contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-  logInfo m!"Audited {thms.size} Tv theorems ({core} in Tv.lean), {checks} native bv_decide checks, 0 unexpected axioms, 0 forbidden axioms, 0 sorry"
+  logInfo m!"Audited {thms.size - demoCount} Tv theorems ({core} in Tv.lean), {demoCount} demo theorems, {checks} native bv_decide checks, 0 unexpected axioms, 0 forbidden axioms, 0 sorry"

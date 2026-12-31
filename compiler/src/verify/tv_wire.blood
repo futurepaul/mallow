@@ -1,14 +1,20 @@
 namespace mallow.verify
 
-// MWT1 is a value graph, independent of physical locations and instruction
+// MWT2 is a value graph, independent of physical locations and instruction
 // selection. Each edge snapshots the old value map before binding phis.
 // Two indices follow the graph: the precondition under which an export
-// returns instead of trapping, then the value it returns.
+// returns instead of trapping, then the value it returns. A list
+// of (ABI argument, byte offset, width, node) stores follows in program order.
 priv struct TvGraph {
     bytes: Vec<u8> = []
     costs: Vec<u32> = []
     visits: u32 = 0
+    global_base: u32 = 0
+    stores: Vec<(u8, u32, u8, u32)> = []
+    store_cost: u32 = 0
     valid: bool = true
+    render: bool = false
+    lean: str = ""
 }
 
 priv fn tv_cost(g: TvGraph, id: u32) -> u32 {
@@ -25,6 +31,7 @@ priv fn tv_row(mut g: TvGraph, tag: u8, cost: u32) -> u32 {
 
 priv fn tv_const(mut g: TvGraph, x: u64) -> u32 {
     let id = tv_row(mut g, 0, 1)
+    if g.render { g.lean.push("  let _v$id : TvIrProc := .const $x\n") }
     g.bytes.push_u64_le(x)
     id
 }
@@ -43,6 +50,10 @@ priv fn tv_cast(mut g: TvGraph, x: u32, ty: mallow.ir.LangScalarTy) -> u32 {
         .Bool => 8
         _ => 255
     }
+    if g.render {
+        let names = ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "bool"]
+        g.lean.push("  let _v$id : TvIrProc := .cast .${names[tag.to_u64()]} _v$x\n")
+    }
     g.bytes.push(tag)
     g.bytes.push_u32_le(x)
     id
@@ -51,6 +62,12 @@ priv fn tv_cast(mut g: TvGraph, x: u32, ty: mallow.ir.LangScalarTy) -> u32 {
 priv fn tv_bin(mut g: TvGraph, op: u8, bits: u8, signed: bool, a: u32, b: u32) -> u32 {
     let cost = tv_cost(g, a) + tv_cost(g, b) + 1
     let id = tv_row(mut g, 4, cost)
+    if g.render && op < 19 {
+        let names = ["add", "sub", "mul", "div", "rem", "bitAnd", "bitOr", "bitXor", "shl", "shr", "sar",
+            "eq", "ne", "lt", "le", "gt", "ge", "and", "or"]
+        let sign = if signed { "signed" } else { "unsigned" }
+        g.lean.push("  let _v$id : TvIrProc := .bin .${names[op.to_u64()]} .w$bits .$sign _v$a _v$b\n")
+    }
     g.bytes.push(op)
     g.bytes.push(bits)
     g.bytes.push(if signed { 1 } else { 0 })
@@ -62,6 +79,7 @@ priv fn tv_bin(mut g: TvGraph, op: u8, bits: u8, signed: bool, a: u32, b: u32) -
 priv fn tv_choose(mut g: TvGraph, c: u32, a: u32, b: u32) -> u32 {
     let cost = tv_cost(g, c) + tv_cost(g, a) + tv_cost(g, b) + 1
     let id = tv_row(mut g, 5, cost)
+    if g.render { g.lean.push("  let _v$id : TvIrProc := .branch _v$c _v$a _v$b\n") }
     g.bytes.push_u32_le(c)
     g.bytes.push_u32_le(a)
     g.bytes.push_u32_le(b)
@@ -103,7 +121,33 @@ priv fn tv_binary(mut g: TvGraph, op: mallow.syntax.BinOp, a: u32, b: u32,
     if width == 32 && mallow.ir.lang_is_signed_int(dst) { tv_cast(mut g, z, .I32) } else { z }
 }
 
-priv fn tv_follow(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
+// Only a literal array subscript yields a fixed byte offset. Dynamic
+// subscripts remain supported for read-only global tables.
+priv fn tv_offset(pr: mallow.ir.IrProc, val: mallow.ir.ValId, base: u32, stride: u32) -> Option<u32> {
+    for op in pr.ops {
+        if op is .Const { dst, value, .. } && dst.idx == val.idx {
+            if value < 0 || stride == 0 || value.to_u64() > ((std.u32.MAX - base) / stride).to_u64() { return .None }
+            return .Some(base + value.to_u32() * stride)
+        }
+    }
+    .None
+}
+
+priv fn tv_param(pr: mallow.ir.IrProc, base: mallow.ir.ValId) -> Option<u8> {
+    for i in 0..pr.abi_params.len() {
+        let p = pr.abi_params[i]
+        if p.val.idx == base.idx && p.ty is .Ptr { is_bare: false, .. } { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+// The byte and halfword loads are already zero extended by the memory model.
+priv fn tv_loaded(mut g: TvGraph, id: u32, ty: mallow.ir.LangScalarTy) -> u32 {
+    if ty is .U8 | .U16 { return id }
+    tv_cast(mut g, id, ty)
+}
+
+priv fn tv_follow(mut g: TvGraph, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
     regs: Vec<u32>, edge: mallow.ir.IrEdge, depth: u32, forks: u32) -> Option<u32> {
     let next = edge.to.idx.to_u64()
     let bb = pr.blocks[next]
@@ -115,10 +159,10 @@ priv fn tv_follow(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lan
         let value = regs[src]
         incoming[d] = if types[src] == types[d] { value } else { tv_cast(mut g, value, types[d]) }
     }
-    tv_block(mut g, pr, types, move incoming, next, depth + 1, forks)
+    tv_block(mut g, idx, pr, types, move incoming, next, depth + 1, forks)
 }
 
-priv fn tv_block(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
+priv fn tv_block(mut g: TvGraph, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
     move regs: Vec<u32>, block: u64, depth: u32, forks: u32) -> Option<u32> {
     if depth.to_u64() >= pr.blocks.len() || depth >= 256 || forks > 10 || g.visits >= 4096 { return .None }
     g.visits += 1
@@ -163,6 +207,7 @@ priv fn tv_block(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lang
                     .BitNot => {
                         let cost = tv_cost(g, x) + 1
                         let id = tv_row(mut g, 3, cost)
+                        if g.render { g.lean.push("  let _v$id : TvIrProc := .bitNot _v$x\n") }
                         g.bytes.push_u32_le(x)
                         id
                     }
@@ -173,6 +218,54 @@ priv fn tv_block(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lang
                     .AddrOf => return .None
                 }
                 regs[d] = if un is .Not || ty is .Bool && un is .BitNot { z } else { tv_cast(mut g, z, ty) }
+            }
+            .LoadGlobal { dst, gid, index, elem_size, .. } => {
+                if !g.stores.is_empty() || idx.globals[gid.to_u64()].is_mut { return .None }
+                let scale = tv_const(mut g, elem_size.to_u64())
+                let off = tv_bin(mut g, 2, 64, false, regs[index.idx.to_u64()], scale)
+                let cost = tv_cost(g, off) + 1
+                let id = tv_row(mut g, 7, cost)
+                if g.render { g.lean.push("  let _v$id : TvIrProc := .lutRead ${gid + g.global_base} .w${elem_size * 8} _v$off\n") }
+                g.bytes.push_u32_le(gid + g.global_base)
+                g.bytes.push(elem_size.to_u8())
+                g.bytes.push_u32_le(off)
+                regs[dst.idx.to_u64()] = tv_loaded(mut g, id, types[dst.idx.to_u64()])
+            }
+            .LoadLayoutField { base, dst: reg, layout_name, field, offset: start }
+            | .StoreLayoutField { base, val: reg, layout_name, field, offset: start }
+            | .LoadLayoutArr { base, dst: reg, layout_name, field, base_offset: start, .. }
+            | .StoreLayoutArr { base, val: reg, layout_name, field, base_offset: start, .. } => {
+                let .Some(param) = tv_param(pr, base) else { return .None }
+                let d = reg.idx.to_u64()
+                let (off, size) = match op {
+                    .LoadLayoutArr { index, elem_size, .. } | .StoreLayoutArr { index, elem_size, .. } => {
+                        let .Some(offset) = tv_offset(pr, index, start, elem_size) else { return .None }
+                        (offset, idx.element_access_size(layout_name, field, elem_size))
+                    }
+                    _ => (start, idx.access_size(layout_name, field, pr.vals[d].ty))
+                }
+                if !(size == 1 || size == 2 || size == 4 || size == 8) { return .None }
+                if op is .StoreLayoutField { .. } | .StoreLayoutArr { .. } {
+                    // A single ordered list describes every returning path. A
+                    // branch may follow the stores but cannot introduce one.
+                    if forks != 0 { return .None }
+                    g.store_cost += tv_cost(g, regs[d])
+                    if g.store_cost > 131072 { return .None }
+                    g.stores.push((param, off, size.to_u8(), regs[d]))
+                } else {
+                    // Entry reads must be unchanged by earlier stores. Lean
+                    // checks physical separation using the actual policy.
+                    for (i, pos, width, _) in g.stores {
+                        if i == param && off.to_u64() < pos.to_u64() + width.to_u64() &&
+                            pos.to_u64() < off.to_u64() + size.to_u64() { return .None }
+                    }
+                    let id = tv_row(mut g, 6, 1)
+                    if g.render { g.lean.push("  let _v$id : TvIrProc := .memRead $param $off .w${size * 8}\n") }
+                    g.bytes.push(param)
+                    g.bytes.push_u32_le(off)
+                    g.bytes.push(size.to_u8())
+                    regs[d] = tv_loaded(mut g, id, types[d])
+                }
             }
             .SlotStore { slot, val } => {
                 regs[types.len() + slot.idx.to_u64()] = regs[val.idx.to_u64()]
@@ -205,7 +298,7 @@ priv fn tv_block(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lang
         let edge = pr.edges[i]
         if edge.from.idx.to_u64() != block { continue }
         match edge.kind {
-            .Uncond | .Fallthrough => return tv_follow(mut g, pr, types, regs, edge, depth, forks)
+            .Uncond | .Fallthrough => return tv_follow(mut g, idx, pr, types, regs, edge, depth, forks)
             .CondTrue(_) => yes = .Some(i)
             .CondFalse(_) => no = .Some(i)
         }
@@ -214,8 +307,8 @@ priv fn tv_block(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lang
     let .Some(f) = no else { return .None }
     let .CondTrue(cond) = pr.edges[t].kind else { return .None }
     if pr.edges[f].kind != .CondFalse(cond) { return .None }
-    let .Some(x) = tv_follow(mut g, pr, types, regs, pr.edges[t], depth, forks + 1) else { return .None }
-    let .Some(y) = tv_follow(mut g, pr, types, regs, pr.edges[f], depth, forks + 1) else { return .None }
+    let .Some(x) = tv_follow(mut g, idx, pr, types, regs, pr.edges[t], depth, forks + 1) else { return .None }
+    let .Some(y) = tv_follow(mut g, idx, pr, types, regs, pr.edges[f], depth, forks + 1) else { return .None }
     .Some(tv_choose(mut g, regs[cond.idx.to_u64()], x, y))
 }
 
@@ -265,13 +358,18 @@ priv fn tv_guard(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lang
     .Some(tv_binary(mut g, pred.op, a, b, ty, ty, .Bool))
 }
 
-priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
+priv fn tv_proc(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, name: str,
+    global_base: u32, render: bool, mut lean: str) -> bool {
     if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block ||
         pr.abi_params.len() > 256 || pr.ops.len() > 1024 || pr.blocks.is_empty() { return false }
     let .Some(result) = pr.ret_ty.lang_ty() else { return false }
     if mallow.ir.lang_is_float(result) { return false }
     let types: Vec<mallow.ir.LangScalarTy> = []
     for v in pr.vals {
+        if pr.is_export && v.ty is .Ptr { is_bare: false, .. } {
+            types.push(.U64)
+            continue
+        }
         let .Some(ty) = v.ty.lang_ty() else { return false }
         if mallow.ir.lang_is_float(ty) { return false }
         types.push(ty)
@@ -279,11 +377,15 @@ priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
     for slot in pr.slots {
         if slot.is_shared || !(slot.ty is .Prim(.U64) | .Prim(.I64)) { return false }
     }
-    let g = TvGraph {}
+    let g = TvGraph { global_base, render }
     let regs = Vec.filled(types.len() + pr.slots.len(), std.u32.MAX)
     for i in 0..pr.abi_params.len() {
         let d = pr.abi_params[i].val.idx.to_u64()
+        // A StructState provides field values only. Keep its raw address
+        // unavailable as a scalar node, even inside a requires predicate.
+        if pr.abi_params[i].ty is .Ptr { .. } { continue }
         let id = tv_row(mut g, 1, 1)
+        if g.render { g.lean.push("  let _v$id : TvIrProc := .param $i\n") }
         g.bytes.push(i.to_u8())
         let raw = if types[d] is .Bool { tv_cast(mut g, id, .U8) } else { id }
         regs[d] = tv_cast(mut g, raw, types[d])
@@ -295,7 +397,7 @@ priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
             guards.push(c)
         }
     }
-    let .Some(body) = tv_block(mut g, pr, types, move regs, 0, 0, 0) else { return false }
+    let .Some(body) = tv_block(mut g, idx, pr, types, move regs, 0, 0, 0) else { return false }
     let pre = tv_const(mut g, 1)
     if !guards.is_empty() {
         let trap = tv_const(mut g, 0)
@@ -304,18 +406,26 @@ priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
         }
     }
     if !g.valid || body == std.u32.MAX { return false }
+    if render { tv_lean_proc(mut lean, pr, g, pre, body) }
     out.push_u32_le(name.len().to_u32())
     for i in 0..name.len() { out.push(name.byte(i)) }
     out.push_u32_le(g.costs.len().to_u32())
     for b in g.bytes { out.push(b) }
     out.push_u32_le(pre)
     out.push_u32_le(body)
+    out.push_u32_le(g.stores.len().to_u32())
+    for (param, off, width, node) in g.stores {
+        out.push(param)
+        out.push_u32_le(off)
+        out.push(width)
+        out.push_u32_le(node)
+    }
     true
 }
 
 priv fn tv_header() -> Vec<u8> {
     let out: Vec<u8> = []
-    out.push_u32_le(0x3154574d)
+    out.push_u32_le(0x3254574d)
     out.push_u64_le(mallow.ir.LANG_SCHEMA_FINGERPRINT)
     out.push_u32_le(0)
     out
@@ -327,9 +437,10 @@ priv fn tv_finish(mut out: Vec<u8>, count: u32) {
 
 pub fn tv_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
     let out = tv_header()
+    let unused = ""
     let count: u32 = 0
     for pr in ir.procs {
-        if tv_proc(mut out, pr, pr.name) { count += 1 }
+        if tv_proc(mut out, ir.index, pr, pr.name, 0, false, mut unused) { count += 1 }
     }
     tv_finish(mut out, count)
     out
@@ -338,13 +449,140 @@ pub fn tv_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
 priv fn tv_workspace(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u8> {
     let pending = policy_modules(modules, root)
     let out = tv_header()
+    let unused = ""
     let count: u32 = 0
+    let base = workspace_policy(modules, pending).1
     for i in 0..pending.len() {
-        for pr in modules[pending[i]].ir.procs {
+        let ir = modules[pending[i]].ir
+        for pr in ir.procs {
             let name = if pending.len() == 1 || pr.is_export { pr.name.clone() } else { "m$i.${pr.name}" }
-            if tv_proc(mut out, pr, name) { count += 1 }
+            if tv_proc(mut out, ir.index, pr, name, base, false, mut unused) { count += 1 }
         }
+        base += ir.index.globals.len().to_u32()
     }
     tv_finish(mut out, count)
     out
+}
+
+// Every printed node has the same id as the corresponding arena entry.
+// Spec.accepted checks the reconstructed graph against the decoded witness.
+priv fn tv_lean_proc(mut out: str, pr: mallow.ir.IrProc, g: TvGraph, pre: u32, body: u32) {
+    let name = pr.name
+    let binders = ""
+    let vars = ""
+    let args: Vec<str> = []
+    let fields: Vec<str> = []
+    for i in 0..pr.abi_params.len() {
+        let ptr = pr.abi_params[i].ty is .Ptr { .. }
+        let ty = if ptr { "StructState" } else { "Word64" }
+        binders.push(" (arg$i : $ty)")
+        vars.push(" arg$i")
+        args.push(if ptr { "0" } else { "arg$i" })
+        if ptr { fields.push("($i, arg$i)") }
+    }
+    let stores: Vec<str> = []
+    for j in 0..g.stores.len() {
+        let (i, off, width, val) = g.stores[g.stores.len() - j - 1]
+        stores.push("($i, $off, .w${width.to_u32() * 8}, _v$val)")
+    }
+    out.push("\ndef ${name}_graph : TvSpec :=\n")
+    out.push(g.lean)
+    out.push("  { pre := _v$pre, body := _v$body, writes := [${std.text.join(stores, ", ")}] }\n")
+    out.push("\ndef ${name}_proc : AuthenticatedProc :=\n  ⟨artifact, \"$name\", ${name}_graph, tables⟩\n")
+    out.push("#guard ${name}_proc.accepted\n")
+    out.push("\ndef ${name}_inputs$binders : Env :=\n")
+    out.push("  environment [${std.text.join(args, ", ")}] [${std.text.join(fields, ", ")}] tables\n")
+    let inputs = "(${name}_inputs$vars)"
+    let scalar = g.stores.is_empty()
+    let guarded = !pr.requires_preds.is_empty()
+    let result = if scalar { "Word64" } else { "Output" }
+    let option = if guarded { "Option " } else { "" }
+    out.push("\ndef ${name}_spec$binders : $option$result :=\n")
+    let spec = "(${name}_spec$vars)"
+    let actual = "some $spec"
+    if scalar {
+        if guarded {
+            out.push("  (${name}_graph.eval $inputs).map Prod.fst\n")
+            actual = "($spec.map fun v => (v, []))"
+        } else {
+            out.push("  ${name}_graph.body.value $inputs\n")
+            actual = "some ($spec, [])"
+        }
+    } else if guarded {
+        out.push("  ${name}_graph.eval $inputs\n")
+        actual = spec
+    } else {
+        out.push("  (${name}_graph.eval $inputs).getD (0, [])\n")
+    }
+    out.push("\ntheorem ${name}_matches_machine (ok : ${name}_proc.accepted)$binders :\n")
+    out.push("    Matches ${name}_proc $inputs ($actual) := by\n")
+    if scalar && guarded {
+        out.push("  exact scalar_sound ok rfl $inputs\n")
+    } else {
+        out.push("  exact AuthenticatedProc.sound ok $inputs\n")
+    }
+}
+
+priv fn tv_lean_bytes(mut out: str, bytes: Vec<u8>) {
+    out.push("⟨#[")
+    for i in 0..bytes.len() {
+        if i > 0 { out.push(",") }
+        if i % 32 == 0 { out.push("\n    ") }
+        out.push("${bytes[i]}")
+    }
+    out.push("]⟩")
+}
+
+/// Export a single checked SysV module. Require the exact source witness and
+/// policy as well as successful validation. An unsupported public entry makes
+/// export fail, even if the other entries pass TV.
+pub fn export_lean_spec(ir: mallow.ir.IrModule, a: ArtifactInputs) -> Result<str, str> needs { MwCert } {
+    if !(ir.target is .X86_64 && a.target is .X86_64) { return .Err("export-lean requires x86_64 ELF64") }
+    if a.policy != public_policy_wire(ir) { return .Err("export-lean: policy does not match source") }
+    let out = tv_header()
+    let count = 0u32
+    let declarations = ""
+    for pr in ir.procs {
+        for i in 0..pr.name.len() {
+            let c = pr.name.byte(i)
+            if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || c == '_' || i > 0 && std.text.is_ascii_digit(c)) {
+                return .Err("export-lean: invalid procedure name")
+            }
+        }
+        if tv_proc(mut out, ir.index, pr, pr.name, 0, pr.is_export, mut declarations) { count += 1 }
+        else if pr.is_export { return .Err("export-lean: unsupported export '${pr.name}'") }
+    }
+    tv_finish(mut out, count)
+    if declarations.is_empty() { return .Err("export-lean: no public procedure") }
+    if a.tv != out { return .Err("export-lean: witness does not match source") }
+    let status = check_x86_tv_inproc(a.tv, a.policy, a.cert, a.object)
+    if !(status is .Ok) { return .Err(mach_check_error(status)) }
+
+    let text = "-- Generated by Mallow. Re-export after changing the source or object.\n"
+    text.push("import MallowCert.Spec\n\nnamespace Impl\nopen MallowCert.Tv MallowCert.Spec\n")
+    text.push("\ndef elf_sha256 : String := \"${mallow.runtime.sha256_hex(a.object)}\"\n")
+    text.push("\ndef tables : Tables := [")
+    let comma = false
+    for j in 0..ir.index.globals.len() {
+        // MWP1 prepends both the global descriptor and its bytes.
+        let t = ir.index.globals[ir.index.globals.len() - j - 1]
+        if t.is_mut { continue }
+        if comma { text.push(", ") }
+        comma = true
+        text.push("(${t.id}, ")
+        tv_lean_bytes(mut text, t.bytes)
+        text.push(")")
+    }
+    text.push("]\n\ndef artifact : Artifact where\n  tv := ")
+    tv_lean_bytes(mut text, a.tv)
+    text.push("\n  policy := ")
+    tv_lean_bytes(mut text, a.policy)
+    text.push("\n  cert := ")
+    tv_lean_bytes(mut text, a.cert)
+    text.push("\n  elf := ")
+    tv_lean_bytes(mut text, a.object)
+    text.push("\n")
+    text.push(declarations)
+    text.push("\nend Impl\n")
+    .Ok(text)
 }

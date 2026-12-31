@@ -1351,6 +1351,43 @@ priv fn arm_bits_source() -> str {
 }
 
 @timeout(ms: 120000)
+test "arm64 guarded division and an index below a remaining length certify, an unproved divisor does not" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_guard_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = arm_run_both(tmp.path(), """
+            target arm64;
+            export proc ratio(x: u64, y: u64) -> u64 { if y > 0 { return x / y; } return 0; }
+            export proc matches_at(hay: slice<u8>, needle: slice<u8>, at: u64) -> u64 {
+              if at <= hay.len {
+                lease room: u64 = hay.len - at;
+                if needle.len <= room {
+                  for k in 0..needle.len { if hay[at + k] != needle[k] { return 0; } }
+                  return 1;
+                }
+              }
+              return 0;
+            }
+            """, """
+            typedef unsigned long U;
+            extern U ratio(U,U), matches_at(const char*,U,const char*,U,U);
+            static int check(void){
+                if (ratio(7,0) || ratio(7,2)!=3 || ratio(~0UL,1)!=~0UL || ratio(1,~0UL)) return 1;
+                if (!matches_at("abcabd",6,"abd",3,3) || matches_at("abcabd",6,"abd",3,0)) return 2;
+                if (matches_at("abcabd",6,"abd",3,4) || matches_at("abcabd",6,"abd",3,~0UL)) return 3;
+                if (!matches_at("abcabd",6,"",0,6) || matches_at("abcabd",6,"",0,7)) return 4;
+                return 0;
+            }
+            """)?
+        // The front end accepts this divisor, the certifier has no rule for it.
+        let ir = mallow.ir.compile_to_ir("target arm64; export proc ratio(x: u64, y: u64) -> u64 { return x / (y | 1); }", .None).ir
+        for format in [Arm64Format.Elf64, .MachO64] {
+            let out: Result<Vec<u8>, ElfEmitError> = try certified_arm64_object(ir, format)
+            assert out is .Err(_)
+        }
+    }
+}
+
 test "arm64 bswap, lzcnt, tzcnt, popcnt and rev, rev16, clz, rbit on leases certify and match C" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_a64_bits_")?

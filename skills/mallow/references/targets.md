@@ -10,12 +10,12 @@
 | --- | --- | --- | :---: |
 | x86-64 ELF64 `.o` | `--emit elf` | Machine code, stack, saved registers, and integer return values where it can | yes |
 | x86-64 or ARM64 static library `.a` | `--emit staticlib` | The object inside | no |
-| ARM64 ELF64 `.o` | `--target arm64 --emit elf` | Machine code, stack, saved registers | yes |
+| ARM64 ELF64 `.o` | `--target arm64 --emit elf` | Machine code, stack, saved registers, `bounded(fuel)`, `volatile`, `secret` | yes |
 | ARM64 Mach-O `.o` | `--target arm64 --emit macho` | The same, for macOS | yes |
-| Wasm32 `.wasm` | `--emit wasm` | Module bytes, and that every access has a bounds guard | yes |
-| NVIDIA `.ptx` | `--emit ptx` | PTX text: bounds, termination, barriers, some write races | yes |
-| Vulkan SPIR-V `.spv` | `--emit spv` | SPIR-V 1.3 binary: bounds, termination, barriers | no |
-| Metal `.metal`, WebGPU `.wgsl` | `--emit metal`, `--emit wgsl` | Shader text: bounds, termination, barriers | no |
+| Wasm32 `.wasm` | `--emit wasm` | Module bytes, bounds guards, `bounded(fuel)`, `volatile` | yes |
+| NVIDIA `.ptx` | `--emit ptx` | PTX text: bounds, termination, barriers, global WW/RW & shared-epoch races | yes |
+| Vulkan SPIR-V `.spv` | `--emit spv` | SPIR-V binary: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
+| Metal `.metal`, WebGPU `.wgsl` | `--emit metal`, `--emit wgsl` | Shader text: bounds, termination, barriers, global WW/RW & shared-epoch races | no |
 
 - `--emit gas` prints assembly after Lean accepts the code. Your assembler is then trusted.
 - `--emit asm` prints an uncertified listing for reading.
@@ -38,7 +38,7 @@ The two words of a slice are placed one by one, so a slice can be split between 
 ## x86-64
 
 - `target x86_64;` alone is the SSE2 baseline and runs on every x86-64 CPU. Each feature you add is a promise about the caller's CPU. Use `mallow pack` to dispatch at run time.
-- `--hermetic`, `bounded(fuel)`, `par for`, `--emit-cert` and `verify --cert` exist only here.
+- `--hermetic`, `par for`, `--emit-cert`, `verify --cert` and `export-lean` exist only here. `bounded(fuel)` and `volatile` work on x86-64, ARM64 and Wasm32; `secret` (constant-time) works on x86-64 and ARM64.
 - `v256` and `v512` code ends with `vzeroupper;`.
 
 ## ARM64
@@ -72,7 +72,7 @@ SPIR-V, Metal and WGSL accept less than PTX. The file must have:
 | Storage buffers | | 15 | 8 |
 | Workgroup memory | | 32 KiB | 16 KiB |
 
-Output is limited to 128 KiB. Prefer building all four from one file, as [`gpu_add.mlw`](../examples/gpu_add.mlw) does: **only the PTX build checks for write races.**
+Output is limited to 128 KiB. Prefer building all four from one file, as [`gpu_add.mlw`](../examples/gpu_add.mlw) does: all four GPU backends share `Core/RaceFree.lean` for global WW/RW and shared-epoch races, and SPIR-V, Metal and WGSL enforce the stricter all-launches check (PTX still accepts kernels where at least one small launch is race-free; use `--launch grid.ptl1` to verify a specific PTX grid).
 
 ## What the host must do
 

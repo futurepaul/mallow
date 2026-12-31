@@ -2721,3 +2721,62 @@ test "MWP1 x86 par for proves both par_bands guards and rejects zero width or to
         assert found
     }
 }
+
+test "secret and volatile parameters write the policy rows that explicit masks write" {
+    provide { MwCert } {
+        let src = """
+            target x86_64;
+            layout Pair { lo: u64, hi: u64 }
+            global hits: u64;
+            export proc f(a: u64, secret b: u64, m: volatile slice<u8>, secret p: mut ptr<Pair>) -> u64 {
+              lease x: u64 = p.lo ^ b;
+              p.lo = x;
+              if a < m.len { return u64(m[a]); }
+              return a;
+            }
+            export bounded(n) proc g(n: u64, d: volatile mut slice<u32>) { for i in 0..d.len { d[i] = 7; } }
+            export proc h(a: u64) -> u64 { return a; }
+            """
+        let plain = mallow.ir.compile_to_ir(src.replace("secret ", "").replace("volatile ", ""), .None)
+        let marked = mallow.ir.compile_to_ir(src, .None)
+        assert plain.diags.is_empty() && marked.diags.is_empty()
+        let secret = x86_export_bits("f", 0b1010)
+        let shared = x86_export_bits("f", 0b0100)
+        shared.insert("g", 0b10)
+        for hermetic in [false, true] {
+            let base = public_policy_wire(plain.ir, hermetic)
+            let policy = public_policy_wire(marked.ir, hermetic)
+            assert policy == emit_x86_protected_policy_from_ir(plain.ir, secret, shared, hermetic)? && policy != base
+            // Without the rows the wire is the plain policy, byte for byte.
+            assert policy.slice(0, 12) == base.slice(0, 12)
+            assert policy.slice(policy.len() - (base.len() - 12), policy.len()) == base.slice(12, base.len())
+        }
+        // A caller can add protection but not take the declared rows away.
+        assert public_policy_wire(marked.ir, false, .Some(Map.new()), .Some(Map.new())) == public_policy_wire(marked.ir)
+        assert public_policy_wire(marked.ir, false, .Some(x86_export_bits("f", 1)))
+            == emit_x86_protected_policy_from_ir(plain.ir, x86_export_bits("f", 0b1011), shared)?
+
+        let xm = mallow.emit.lower_to_x86(marked.ir, analyze_callgraph(marked.ir, 0))?
+        let cert = mallow.emit.serialize_lean_cert(marked.ir, xm)?
+        let elf = mallow.emit.emit_x86_elf64(xm)?
+        assert elf == mallow.emit.emit_x86_elf64(mallow.emit.lower_to_x86(plain.ir, analyze_callgraph(plain.ir, 0))?)?
+        assert check_object_wire_inproc(public_policy_wire(marked.ir), cert.cert_wire, elf) is .Ok
+        // Lean's translation check has no reading of these rows, so there is no witness.
+        assert tv_wire(plain.ir).len() > 16 && tv_wire(marked.ir).len() == 16
+    }
+}
+
+test "secret parameters of a linked root are checked and those of a dependency are its own" {
+    provide { MwCert } {
+        let dep = "target x86_64; export proc mix(secret a: u64, b: u64) -> u64 { return (a ^ b) * 3; }"
+        for (body, ok) in [("return select(k != 0, m.len, k);", true), ("if k != 0 { return m.len; } return k;", false)] {
+            let root = "target x86_64; import \"dep.mlw\"; export proc plain(a: u64) -> u64 { return mix(a, 1); } export proc f(secret k: u64, m: volatile slice<u8>) -> u64 { $body }"
+            let ws = check_workspace_sources([WorkspaceSource { path: "root.mlw", src: root }, WorkspaceSource { path: "dep.mlw", src: dep.clone() }], .None)
+            assert ws.diags.is_empty()
+            let made = check_workspace_x86_inproc(ws.modules, 0)
+            assert made.is_ok() == ok
+            if made is .Err(e) { assert e.contains("constant-time: proc 'f'") }
+            assert check_workspace_x86_inproc(ws.modules, 1).is_ok()
+        }
+    }
+}

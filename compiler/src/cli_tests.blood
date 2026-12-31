@@ -1072,3 +1072,128 @@ test "CLI hermetic ELF bounds an infinite guest, returns normally, and rejects h
         let _ = isolated_build(bin, ["--hermetic", "--emit", "elf", "-o", "$dir/refused.o", file.clone()], 1)?
     }
 }
+
+@timeout(ms: 90000)
+test "CLI proves secret parameters constant-time and runs volatile readers without extra flags" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_secret_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/ct.mlw"
+        let demo = std.sys.Fs.read_text("../examples/lean_spec_demo/demo.mlw")?
+        let add = demo.replace("add256(a:ptr<U256>, b:ptr<U256>", "add256(secret a:ptr<U256>, secret b:ptr<U256>")
+        assert add != demo
+        let aes = """
+            target x86_64(+avx2,+aes);
+            export proc round2(secret block: mut slice<u8>, secret key: slice<u8>) {
+              if block.len < 16 || key.len < 32 { return; }
+              lease b: v128;
+              lease k: v128;
+              vmovdqu b, [block.ptr];
+              vmovdqu k, [key.ptr];
+              vaesenc b, b, k;
+              vmovdqu k, [key.ptr + 16];
+              vaesenclast b, b, k;
+              vmovdqu [block.ptr], b;
+            }
+            """
+        let select = "target x86_64; export proc ct_select(secret a: u64, secret b: u64, cond: u64) -> u64 { return select(cond != 0, a, b); }"
+        let ipc = """
+            target x86_64;
+            layout Hdr { seq: u32, len: u32 }
+            export proc read_ipc(msg: volatile slice<u8>) -> u64 {
+              if msg.len < 2 { return 0; }
+              lease n: u64 = u64(msg[0]);
+              if n < msg.len { return u64(msg[n]) + n * 256; }
+              return u64(msg[0]);
+            }
+            export proc publish(hdr: volatile mut ptr<Hdr>, fb: volatile mut slice<u32>) -> u32 {
+              if fb.len > 0 { fb[0] = hdr.len; }
+              hdr.seq = hdr.seq + 1;
+              return hdr.seq;
+            }
+            """
+        for (name, src) in [("select", select), ("add", add), ("aes", aes), ("ipc", ipc)] {
+            std.sys.write_text(file, src)?
+            let obj = "$dir/$name.o"
+            let made = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", obj.clone(), file.clone()], 0)?
+            assert made.stdout.contains("Lean-verified")
+            let _ = run_cli(bin, ["verify", obj, "--against", file.clone()], 0)?
+            // The modifiers change what is proved, not the code.
+            let bare = src.replace("secret ", "").replace("volatile ", "")
+            std.sys.write_text(file, bare)?
+            let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", "$dir/bare.o", file.clone()], 0)?
+            assert std.sys.Fs.read("$dir/bare.o")? == std.sys.Fs.read("$dir/$name.o")?
+        }
+        std.sys.write_text("$dir/main.c", """
+            #include <immintrin.h>
+            #include <stdint.h>
+            #include <string.h>
+            typedef uint64_t u64;
+            typedef struct { u64 w[4]; } U256;
+            typedef struct { uint32_t seq, len; } Hdr;
+            extern u64 ct_select(u64, u64, u64), add256(const U256 *, const U256 *, U256 *);
+            extern void round2(uint8_t *, u64, const uint8_t *, u64);
+            extern u64 read_ipc(const uint8_t *, u64);
+            extern uint32_t publish(Hdr *, uint32_t *, u64);
+            int main(void) {
+                if (ct_select(11, 22, 5) != 11 || ct_select(11, 22, 0) != 22) return 1;
+                U256 a = {{~0ull, ~0ull, 5, ~0ull}}, b = {{1, 0, 7, 0}}, d;
+                if (add256(&a, &b, &d) != 0 || d.w[0] || d.w[1] || d.w[2] != 13 || d.w[3] != ~0ull) return 2;
+                a.w[2] = ~0ull;
+                if (add256(&a, &b, &d) != 1 || d.w[0] || d.w[1] || d.w[2] != 7 || d.w[3]) return 3;
+                if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("aes")) {
+                    uint8_t block[16], key[32], want[16];
+                    for (int i = 0; i < 32; i++) { key[i] = i * 11 + 3; if (i < 16) block[i] = i * 29; }
+                    __m128i x = _mm_loadu_si128((void *)block);
+                    x = _mm_aesenc_si128(x, _mm_loadu_si128((void *)key));
+                    x = _mm_aesenclast_si128(x, _mm_loadu_si128((void *)(key + 16)));
+                    _mm_storeu_si128((void *)want, x);
+                    round2(block, 16, key, 32);
+                    if (memcmp(block, want, 16)) return 4;
+                }
+                uint8_t msg[4] = {3, 8, 9, 77};
+                if (read_ipc(msg, 4) != 77 + 3 * 256 || read_ipc(msg, 3) != 3 || read_ipc(msg, 1) != 0) return 5;
+                Hdr h = {41, 640};
+                uint32_t fb[2] = {1, 2};
+                if (publish(&h, fb, 2) != 42 || h.seq != 42 || h.len != 640 || fb[0] != 640 || fb[1] != 2) return 6;
+                return publish(&h, fb, 0) != 43 || fb[0] != 640;
+            }
+            """)?
+        let cc = std.sys.command("gcc")
+        cc.args = ["-maes", "-mavx2", "$dir/main.c", "$dir/select.o", "$dir/add.o", "$dir/aes.o", "$dir/ipc.o", "-o", "$dir/live"]
+        let _ = std.sys.Process.run(cc)?
+        let _ = std.sys.Process.run(std.sys.command("$dir/live"))?
+
+        // Each kernel is accepted as it stands. The word `secret` alone makes Lean refuse it.
+        for (name, src, reason) in [
+            ("bad_branch", "export proc bad_branch(secret a: u64, b: u64) -> u64 { if a < b { return 1; } return 0; }", "branch depends on confidential flags"),
+            ("bad_lookup", "rodata lut: [u8; 256] = [LUT]; export proc bad_lookup(secret a: u64) -> u8 { return lut[a & 255]; }", "confidential memory address"),
+            ("bad_divide", "export proc bad_divide(x: u64, secret a: u64) -> u64 { if x == 0 { return 0; } return x / (a | 1); }", "confidential division operand"),
+        ] {
+            let lut = "0"
+            for i in 1..256 { lut.push(", $i") }
+            let text = "target x86_64; ${src.replace("LUT", lut)}"
+            let dest = "$dir/$name.o"
+            std.sys.write_text(file, text.replace("secret ", ""))?
+            let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", dest.clone(), file.clone()], 0)?
+            std.sys.write_text(file, text)?
+            let late = run_cli(bin, ["verify", dest.clone(), "--against", file.clone()], 1)?
+            assert "${late.stdout}${late.stderr}".contains("constant-time: proc '$name'")
+            std.sys.Fs.remove(dest)?
+            let refused = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", dest.clone(), file.clone()], 1)?
+            assert refused.stderr.contains("constant-time: proc '$name'") && refused.stderr.contains(reason)
+            assert !std.sys.Fs.exists(dest)?
+            let check = run_cli(bin, ["check", "--certify-inproc", file.clone()], 1)?
+            assert check.stderr.contains("constant-time") && check.stderr.contains(reason)
+        }
+        for target in ["arm64", "wasm32"] {
+            std.sys.write_text(file, "target $target; export proc f(secret a: u64, m: volatile slice<u8>) -> u64 { return a; }")?
+            let refused = isolated_build(bin, ["--deny-unsafe", "-o", "$dir/other.out", file.clone()], 1)?
+            assert refused.stderr.contains("`secret` parameter 'a' of 'f' is not checked on target $target")
+            assert refused.stderr.contains("`volatile` parameter 'm' of 'f' is not checked on target $target")
+        }
+    }
+}

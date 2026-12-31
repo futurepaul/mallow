@@ -358,15 +358,19 @@ priv fn tv_guard(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.Lang
     .Some(tv_binary(mut g, pred.op, a, b, ty, ty, .Bool))
 }
 
+// `entry` marks a procedure the policy lists as an export. Lean accepts a read
+// through a pointer parameter only there: that is what states the region. A
+// linked dependency keeps `is_export` but has no policy row, so its pointer
+// procedures are left out, like the private ones.
 priv fn tv_proc(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, name: str,
-    global_base: u32, render: bool, mut lean: str) -> bool {
+    entry: bool, global_base: u32, render: bool, mut lean: str) -> bool {
     if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block ||
         pr.abi_params.len() > 256 || pr.ops.len() > 1024 || pr.blocks.is_empty() { return false }
     let .Some(result) = pr.ret_ty.lang_ty() else { return false }
     if mallow.ir.lang_is_float(result) { return false }
     let types: Vec<mallow.ir.LangScalarTy> = []
     for v in pr.vals {
-        if pr.is_export && v.ty is .Ptr { is_bare: false, .. } {
+        if entry && v.ty is .Ptr { is_bare: false, .. } {
             types.push(.U64)
             continue
         }
@@ -435,12 +439,20 @@ priv fn tv_finish(mut out: Vec<u8>, count: u32) {
     for i in 0..4 { out[12 + i] = (count >> (i * 8).to_u32()).to_u8() }
 }
 
+// Lean's translation check reads the plain MWP1 policy, not one with `secret` or
+// `volatile` rows. It also states a load as a value from entry, which `volatile`
+// memory does not have. The object check covers these modules without it.
+priv fn tv_applies(root: mallow.ir.IrModule) -> bool {
+    root.index.secret_masks().is_empty() && root.index.volatile_masks().is_empty()
+}
+
 pub fn tv_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
     let out = tv_header()
+    if !tv_applies(ir) { return out }
     let unused = ""
     let count: u32 = 0
     for pr in ir.procs {
-        if tv_proc(mut out, ir.index, pr, pr.name, 0, false, mut unused) { count += 1 }
+        if tv_proc(mut out, ir.index, pr, pr.name, pr.is_export, 0, false, mut unused) { count += 1 }
     }
     tv_finish(mut out, count)
     out
@@ -449,6 +461,7 @@ pub fn tv_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
 priv fn tv_workspace(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u8> {
     let pending = policy_modules(modules, root)
     let out = tv_header()
+    if !tv_applies(modules[root].ir) { return out }
     let unused = ""
     let count: u32 = 0
     let base = workspace_policy(modules, pending).1
@@ -456,7 +469,7 @@ priv fn tv_workspace(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u8> 
         let ir = modules[pending[i]].ir
         for pr in ir.procs {
             let name = if pending.len() == 1 || pr.is_export { pr.name.clone() } else { "m$i.${pr.name}" }
-            if tv_proc(mut out, ir.index, pr, name, base, false, mut unused) { count += 1 }
+            if tv_proc(mut out, ir.index, pr, name, i == 0 && pr.is_export, base, false, mut unused) { count += 1 }
         }
         base += ir.index.globals.len().to_u32()
     }
@@ -538,6 +551,7 @@ priv fn tv_lean_bytes(mut out: str, bytes: Vec<u8>) {
 /// export fail, even if the other entries pass TV.
 pub fn export_lean_spec(ir: mallow.ir.IrModule, a: ArtifactInputs) -> Result<str, str> needs { MwCert } {
     if !(ir.target is .X86_64 && a.target is .X86_64) { return .Err("export-lean requires x86_64 ELF64") }
+    if !tv_applies(ir) { return .Err("export-lean: `secret` and `volatile` parameters have no exported specification") }
     if a.policy != public_policy_wire(ir) { return .Err("export-lean: policy does not match source") }
     let out = tv_header()
     let count = 0u32
@@ -549,7 +563,7 @@ pub fn export_lean_spec(ir: mallow.ir.IrModule, a: ArtifactInputs) -> Result<str
                 return .Err("export-lean: invalid procedure name")
             }
         }
-        if tv_proc(mut out, ir.index, pr, pr.name, 0, pr.is_export, mut declarations) { count += 1 }
+        if tv_proc(mut out, ir.index, pr, pr.name, pr.is_export, 0, pr.is_export, mut declarations) { count += 1 }
         else if pr.is_export { return .Err("export-lean: unsupported export '${pr.name}'") }
     }
     tv_finish(mut out, count)

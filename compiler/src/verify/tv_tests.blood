@@ -372,3 +372,44 @@ test "TV retains MWT1 scalar compatibility and exports guarded results" {
         assert module.contains("Option Word64")
     }
 }
+
+priv fn tv_linked(root: str, dep: str) -> ArtifactInputs needs { MwCert } fails { mallow.emit.X86LowerError } {
+    let ws = check_workspace_sources([WorkspaceSource { path: "root.mlw", src: root.clone() }, WorkspaceSource { path: "dep.mlw", src: dep.clone() }], .None)
+    assert ws.diags.is_empty()
+    match artifact_inputs(ws.modules, 0, false) {
+        .Ok(a) => a
+        .Err(message) => fail mallow.emit.X86LowerError { message }
+    }
+}
+
+test "TV reads pointer fields only in exports of the root module" {
+    provide { std.sys.Host, MwCert } {
+        let dep = """
+            target x86_64;
+            layout S { a: u32, b: u32 }
+            export proc sig(p: ptr<S>) -> u32 { return p.a * 3 + p.b; }
+            export proc bump(p: mut ptr<S>) -> u32 { p.a = p.b + 1; return p.b; }
+            export proc scale(x: u64) -> u64 { return x * 3 + 1; }
+            """
+        let root = """
+            target x86_64;
+            import "dep.mlw";
+            export proc own(p: ptr<S>) -> u32 { return p.b * 5; }
+            export proc run(p: mut ptr<S>) -> u64 { return scale(u64(sig(p) + bump(p))); }
+            """
+        // The policy lists `own` and `run` alone. `sig` and `bump` are checked as
+        // object code there, and as translations when their module is the root.
+        let a = tv_linked(root, dep)?
+        assert a.tv[12] == 2
+        assert check_object_wire_inproc(a.policy, a.cert, a.object) is .Ok
+        assert check_x86_tv_inproc(a.tv, a.policy, a.cert, a.object) is .Ok
+        tv_positive(dep, 3)?
+        // Both validated procedures still have to match the machine code.
+        for (r, d) in [(root.clone(), dep.replace("x * 3 + 1", "x * 3 + 2")), (root.replace("p.b * 5", "p.a * 5"), dep.clone())] {
+            let other = tv_linked(r, d)?
+            assert other.policy == a.policy && other.tv[12] == 2
+            assert check_x86_tv_inproc(other.tv, a.policy, other.cert, other.object) is .Ok
+            assert check_x86_tv_inproc(a.tv, a.policy, other.cert, other.object) is .Rejected
+        }
+    }
+}

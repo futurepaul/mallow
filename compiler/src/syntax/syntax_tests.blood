@@ -597,3 +597,63 @@ test "const and mut parameters are rejected outside inline procs and on unsuppor
         for d in parsed.diags { if d.code == row.1 { assert !d.help.is_empty() } }
     }
 }
+
+test "secret and volatile parameters round trip in one canonical order" {
+    let src = """
+        target x86_64;
+        export proc f(secret a:u64,b:secret mut slice<u8>,m:volatile slice<u8>,secret k:volatile mut ptr<u8>)->u64 { return a; }
+        export io proc g(secret c:bool,fb:volatile mut slice<u32>) { }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let f = parsed.module.procs[0]
+    assert f.params.map({ p => p.is_secret }) == [true, true, false, true]
+    assert f.params.map({ p => p.is_volatile }) == [false, false, true, true]
+    let text = format_module(parsed.module)
+    assert text.contains("(\n  secret a: u64,\n  secret b: mut slice<u8>,\n  m: volatile slice<u8>,\n  secret k: volatile mut ptr<u8>,\n)")
+    assert text.contains("export io proc g(secret c: bool, fb: volatile mut slice<u32>)")
+    let again = parse_source(text)
+    assert again.diags.is_empty() && format_module(again.module) == text
+}
+
+test "secret and volatile stay usable as ordinary names" {
+    let src = """
+        target x86_64;
+        layout secret { volatile: u64, secret: u64 }
+        proc volatile(secret: u64, volatile: u64) -> u64 { return secret + volatile; }
+        export proc secret(secret secret: u64, volatile: volatile ptr<secret>) -> u64 {
+          lease move: u64 = volatile.secret;
+          return volatile(secret, move);
+        }
+        """
+    let parsed = parse_source(src)
+    assert parsed.diags.is_empty()
+    let inner = parsed.module.procs[0]
+    let outer = parsed.module.procs[1]
+    assert inner.params[0].name == "secret" && inner.params[1].name == "volatile"
+    assert !inner.params.any({ p => p.is_secret || p.is_volatile })
+    assert outer.params[0].is_secret && outer.params[0].name == "secret"
+    assert outer.params[1].is_volatile && !outer.params[1].is_secret
+    let text = format_module(parsed.module)
+    assert format_module(parse_source(text).module) == text
+}
+
+test "secret and volatile are rejected where no export row can hold them" {
+    for (src, text) in [
+        ("inline proc f(secret a: u64) {}", "safe `export proc`"),
+        ("proc f(a: secret u64) {}", "safe `export proc`"),
+        ("proc f(m: volatile slice<u8>) {}", "safe `export proc`"),
+        ("export unsafe proc f(secret a: u64) {}", "safe `export proc`"),
+        ("export gpu proc f(m: volatile buffer<u32>) workgroup(64) {}", "safe `export proc`"),
+        ("extern proc f(secret a: u64);", "safe `export proc`"),
+        ("export proc f(secret a: secret u64) {}", "duplicate `secret`"),
+        ("export proc f(m: volatile volatile slice<u8>) {}", "duplicate `volatile`"),
+        ("export proc f(volatile m: slice<u8>) {}", "belongs to the type"),
+        ("export proc f(m: volatile secret slice<u8>) {}", "expected"),
+        ("export proc f(m: slice<volatile u8>) {}", "expected"),
+        ("export proc f(a: u64) -> secret u64 { return a; }", "expected"),
+    ] {
+        let parsed = parse_source("target x86_64; $src")
+        assert !parsed.diags.is_empty() && parsed.diags[0].code == "E0102" && parsed.diags[0].message.contains(text)
+    }
+}

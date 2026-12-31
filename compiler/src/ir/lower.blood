@@ -305,6 +305,13 @@ priv fn lower_proc(
     // Lower body statements
     lower_stmts(mut lo, pr.body)
 
+    // Lean sees no body for a procedure that contains unsafe code.
+    if lo.has_unsafe_block && pr.params.any({ p => p.is_secret || p.is_volatile }) {
+        lo.diags.push(mallow.diag.Diag.at(
+            "E0302", pr.span, "'${pr.name}' has `secret` or `volatile` parameters, so it cannot contain an `unsafe` block"
+        ))
+    }
+
     // Ensure final block has an implicit return if not already terminated
     if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
         emit_op(mut lo, .Return { value: .None })
@@ -1521,6 +1528,11 @@ priv fn lower_condition(mut lo: ProcLowerer, id: mallow.syntax.ExprId, logical_o
     if expr is .Unary { op: .Not, operand } && logical_condition(lo, operand) {
         let inner = lower_condition(mut lo, operand)
         return Condition { yes: inner.no, no: inner.yes }
+    }
+    if expr is .Binary { op: .And, lhs, rhs } && lo.module.exprs[rhs.idx.to_u64()].kind is .BoolLit(true) {
+        let only = lower_condition(mut lo, lhs, true)
+        check_distinct("", expr_tag(lo, lhs), lo.module.exprs[id.idx.to_u64()].span, mut lo.diags)
+        return only
     }
     if expr is .Binary { op, lhs, rhs } && (op is .And | .Or) && !simple_predicate(lo, id) {
         let left = lower_condition(mut lo, lhs, true)

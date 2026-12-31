@@ -110,21 +110,21 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
       if !l.backOK p path s then
         if !l.kept s then return ← failAt "loop modifies a preserved register"
         return ← failAt "loop stride, guard or no-wrap bound not proven"
-      return ⟨[l.id],none,0⟩
+      return ⟨[l.id],none,0,[]⟩
     if let some l := suggest m pc n s then
       let .jump dest := act | return ← failAt "unsupported loop header"
       if !(l.pc == pc && l.id == n && l.entryOK s) then return ← failAt "loop entry invariant failed"
-      return closeLoop n (← go dest l.header path (l :: lp))
+      return closeLoop n (← go dest l.header (l.facts ++ path) (l :: lp))
     match act with
     | .fault => failAt "unsupported or invalid instruction"
-    | .ret => return ⟨[],some .done,0⟩
+    | .ret => return ⟨[],some .done,0,[]⟩
     | .assign d x => go (pc+1) (put s d (record n s d x)) path lp
     | .forget ds => go (pc+1) (fresh n s ds) path lp
     | .jump dest => go dest s path lp
     | .branch d yes no =>
       if !(s d).known then return ← failAt "unknown branch predicate"
-      let a ← diagnose m p n (splits-1) yes s (assumeTrue (s d) path) lp
-      let b ← diagnose m p n (splits-1-a.cost) no s path lp
+      let a ← diagnose m p n (splits-1) yes s (assume true (s d) path) lp
+      let b ← diagnose m p n (splits-1-a.cost) no s (assume false (s d) path) lp
       let some r := merge (s d) a b | return ← failAt "divergent barrier or warp synchronization"
       return r
     | .sync ds =>
@@ -133,11 +133,11 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
       return r
     | .mem w sp t a ds =>
       if !memoryOK m p path sp t w (s a) then return ← failAt "memory bounds, alignment or permissions not proven"
-      go (pc+1) (fresh n s ds) path lp
+      return (← go (pc+1) (loaded n s ds) path lp).log (storeSites pc path sp t w (s a))
     | .atomic _ d a _ _ =>
       if !memoryOK m p path .global .u32 true (s a) then
         return ← failAt "atomic bounds, alignment or write permission not proven"
-      go (pc+1) (fresh n s [d]) path lp
+      go (pc+1) (loaded n s [d]) path lp
     | .divide t d x y rem =>
       if !divOK path t (substTerm s y) then return ← failAt "division guard not proven"
       let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
@@ -158,6 +158,10 @@ def explainPtx (policy cert ptx : ByteArray) : String := Id.run do
     return loc ++ ": entry, workgroup, ABI, declarations or code size do not satisfy PTP1"
   match diagnose m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] [] with
   | .error reason => return s!"{loc}, {reason}"
-  | .ok _ => return loc ++ ": incomplete synchronization schedule"
+  | .ok rep =>
+    if rep.out.isNone then return loc ++ ": incomplete synchronization schedule"
+    let some s := racy m p (inside rep.sites) | return loc ++ ": accepted"
+    let ins := ((m.code[s.pc]?).map PtxInsn.render).getD "" |>.trimAscii
+    return s!"{loc}, PC {s.pc} ({ins}): distinct invocations may store to the same bytes of buffer '{s.name}' (write race)"
 
 end MallowCert.Ptx

@@ -1,7 +1,9 @@
 /- Safety projection of PTX. Inputs include arbitrary results for every load,
    floating operation and shuffle, independently at every dynamic instruction.
    The register machine executes actual branches and modular integer arithmetic.
-   Neither floating accuracy nor freedom from data races is claimed. -/
+   Floating accuracy is not claimed. Commit order between lanes is arbitrary, so
+   nothing here depends on the order of racing stores. PtxCertify proves which
+   non-atomic global stores of one dispatch are disjoint. -/
 import MallowCert.PtxMach
 import MallowCert.Domain
 
@@ -106,12 +108,14 @@ def Bin.eval (op : Bin) (x y : Nat) : Nat :=
   | .eq => if x = y then 1 else 0
 
 /-- The same syntax describes an instruction RHS and a symbolic value.
-    sym, idx and top never occur in decoded instructions. -/
+    sym, load, idx and top never occur in decoded instructions. sym and load
+    are both ghost snapshots. load marks a word that came out of memory. -/
 inductive Term where
   | num (n : Nat)
   | tid | cta | grid | top
   | scalar (name : String)
   | sym (id : Nat) (r : PtxReg)
+  | load (id : Nat) (r : PtxReg)
   | idx (id : Nat) (r : PtxReg)
   | tri (op : Tri) (x y z : Term)
   | base (name : String)
@@ -128,7 +132,7 @@ def Term.eval (u : Input) (r : Regs) : Term → Nat
   | .cta => u.cta
   | .grid => u.launch.blocks
   | .scalar s => u.launch.scalar s
-  | .sym id d => u.ghosts id d
+  | .sym id d | .load id d => u.ghosts id d
   | .idx id d => ((u.ghosts id d % (2^32-4)) / 4) * 4
   | .tri op x y z => op.eval (x.eval u r) (y.eval u r) (z.eval u r)
   | .base s => (u.launch.buf s).base
@@ -171,6 +175,15 @@ def alu (op : Op) (t : PtxType) (xs : List Term) : Option Term :=
   | .dp4a_u,.s32,[x,y,z] => some (.tri .dotU x y z)
   | .selp,.f32,[x,y,z] | .selp,.u32,[x,y,z] | .selp,.b32,[x,y,z] => some (.tri .sel x y z)
   | .mov,.s32,[x] => some (.low x)
+  | .mov,.s64,[x] => some x
+  -- Two's complement sums, differences and low products ignore the sign.
+  | .addOp,.s32,[x,y] => some (.bin .add32 x y)
+  | .subOp,.s32,[x,y] => some (.bin .sub32 x y)
+  | .mul_lo,.s32,[x,y] => some (.bin .mul32 x y)
+  | .addOp,.s64,[x,y] => some (.bin .add64 x y)
+  | .subOp,.s64,[x,y] => some (.bin .sub64 x y)
+  | .mul_lo,.s64,[x,y] => some (.bin .mul64 x y)
+  | .notOp,.pred,[x] => some (.bin .eq x (.num 0))
   | .mov,.pred,[x] => some x
   | .subOp,.u64,[x,y] => some (.bin .sub64 x y)
   | .xorOp,.b32,[x,y] => some (.bin .xor32 x y)

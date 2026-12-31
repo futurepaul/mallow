@@ -1,0 +1,94 @@
+namespace mallow.emit
+
+priv fn wgsl_checked(source: str) -> WgslArtifact needs { std.sys.Stdio, mallow.verify.MwCert } {
+    let .Ok(a) = emit_wgsl_artifact(shader_ir(source)) else {
+        std.sys.Stdio.eprintln("WGSL emission failed: $source")
+        assert false
+        return WgslArtifact { entry: "", policy: [], cert: [], wgsl: [] }
+    }
+    assert mallow.verify.check_wgsl_object_inproc(a.policy, a.cert, a.wgsl) is .Ok
+    a
+}
+
+test "WGSL certifies GPU programs with WebGPU bindings, builtins and Naga or Tint validation" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_wgsl_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for pair in spv_cases() {
+            let a = wgsl_checked(pair.1)
+            assert a.entry == pair.0
+            std.sys.Fs.write("${tmp.path()}/${a.entry}.wgsl", a.wgsl)?
+            let text = std.text.from_utf8_lossy(a.wgsl)
+            assert text.contains("@compute @workgroup_size(") && text.contains("fn ${a.entry}(")
+            assert text.contains("@builtin(global_invocation_id) gid : vec3<u32>")
+            assert text.contains("@builtin(local_invocation_id) tid : vec3<u32>")
+            assert text.contains("@builtin(workgroup_id) bid : vec3<u32>")
+            match a.entry {
+                "vec_add_f32" => {
+                    assert text.contains("@group(0) @binding(0) var<storage, read> b0 : array<f32>;")
+                    assert text.contains("@group(0) @binding(2) var<storage, read_write> b2 : array<f32>;")
+                    assert text.contains("arrayLength(&b2)")
+                }
+                "layout_transform" => assert text.contains("struct Record0 {")
+                "shared_reduce" => {
+                    assert text.contains("var<workgroup> sh0 : array<u32, 256>;")
+                    assert text.contains("workgroupBarrier();")
+                }
+                "atomic_append" => assert text.contains("atomicAdd(")
+                "atomic_ops" => {
+                    for op in ["Min", "Max", "Or", "CompareExchangeWeak"] { assert text.contains("atomic${op}(") }
+                }
+                "loop_kernel" => assert text.contains("for (;")
+                _ => {}
+            }
+        }
+        let cmd = std.sys.command("sh")
+        cmd.cwd = tmp.path().clone()
+        cmd.args = ["-ec", """
+            if command -v naga >/dev/null; then
+                for src in *.wgsl; do echo "naga $$src"; naga "$$src"; done
+            elif command -v tint >/dev/null; then
+                for src in *.wgsl; do echo "tint $$src"; tint --format wgsl "$$src" >/dev/null; done
+            else echo "No external WGSL validator on PATH"; fi
+            """]
+        let result = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => { dbg(output); assert false; return }
+            _ => ?
+        }
+        std.sys.Stdio.eprintln(result.stdout)
+    }
+}
+
+test "WGSL Lean rejects storage and workgroup OOB, immutable writes and divergent barriers" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for pair in shader_negatives() {
+            let c = mallow.ir.compile_to_ir(pair.0, .Some(.Ptx))
+            let .Err(msg) = emit_wgsl_artifact(c.ir) else { assert false; return }
+            std.sys.Stdio.eprintln(msg)
+            assert msg.contains("Rejected by Lean") && msg.contains(pair.1)
+        }
+        let restricted = mallow.ir.compile_to_ir(spv_cases()[3].1, .Some(.Ptx))
+        restricted.ir.procs[0].abi_params[2].ty = .Buffer { elem_label: "u32", elem_size: 4, is_mut: false }
+        assert emit_wgsl_artifact(restricted.ir) is .Err(reason) && reason.contains("Rejected by Lean: write to read-only")
+    }
+}
+
+test "WGSL Lean rejects changed WGSL, truncated text and foreign wire tags" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = wgsl_checked(spv_cases()[0].1)
+        for i in [0u64, a.wgsl.len() / 2, a.wgsl.len() - 1] {
+            let changed = a.wgsl.clone()
+            changed[i] ^= 1
+            assert mallow.verify.check_wgsl_object_inproc(a.policy, a.cert, changed) is .Rejected
+        }
+        let short = a.wgsl.clone()
+        short.truncate(short.len() - 1)
+        assert mallow.verify.check_wgsl_object_inproc(a.policy, a.cert, short) is .Rejected
+        let policy = a.policy.clone()
+        policy[0] ^= 1
+        assert mallow.verify.check_wgsl_object_inproc(policy, a.cert, a.wgsl) is .ParseError
+        let cert = a.cert.clone()
+        cert[0] ^= 1
+        assert mallow.verify.check_wgsl_object_inproc(a.policy, cert, a.wgsl) is .ParseError
+    }
+}

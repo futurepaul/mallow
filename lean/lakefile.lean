@@ -9,7 +9,11 @@ package «mallow-cert» where
 lean_lib MallowCert where
   -- The audit depends on the elaborator. Keep it out of the embedded archive.
   globs := #[.one `MallowCert, .one `MallowCert.Spirv.Mach, .one `MallowCert.Spirv.Machine,
-    .one `MallowCert.Spirv.Certify, .one `MallowCert.Spirv.Object, .one `MallowCert.Spirv.Ffi]
+    .one `MallowCert.Spirv.Certify, .one `MallowCert.Spirv.Object, .one `MallowCert.Spirv.Ffi,
+    .one `MallowCert.Metal.Mach, .one `MallowCert.Metal.Machine, .one `MallowCert.Metal.Certify,
+    .one `MallowCert.Metal.Object, .one `MallowCert.Metal.Ffi,
+    .one `MallowCert.Wgsl.Mach, .one `MallowCert.Wgsl.Machine, .one `MallowCert.Wgsl.Certify,
+    .one `MallowCert.Wgsl.Object, .one `MallowCert.Wgsl.Ffi]
 
 @[default_target]
 lean_lib Audit where
@@ -46,6 +50,14 @@ lean_lib ProtocolAudit where
 @[default_target]
 lean_lib CoreAudit where
   roots := #[`MallowCert.Core.CoreAudit]
+
+@[default_target]
+lean_lib MetalAudit where
+  roots := #[`MallowCert.Metal.Audit]
+
+@[default_target]
+lean_lib WgslAudit where
+  roots := #[`MallowCert.Wgsl.Audit]
 
 lean_exe «mw-gen-blood» where
   root := `ExportMain

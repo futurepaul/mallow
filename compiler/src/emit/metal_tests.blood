@@ -1,0 +1,267 @@
+namespace mallow.emit
+
+// The same Mallow programs exercise all three compute profiles. These tests
+// use only the source fixtures, not the SPIR-V emitter or its verdict.
+priv fn shader_ir(source: str) -> mallow.ir.IrModule needs { std.sys.Stdio } {
+    let c = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    for d in c.diags { std.sys.Stdio.eprintln(d.message) }
+    assert c.diags.is_empty()
+    let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+    for d in v.diags { std.sys.Stdio.eprintln(d.message) }
+    assert v.diags.is_empty()
+    c.ir
+}
+
+priv fn shader_negatives() -> Vec<(str, str)> {
+    let cases = spv_cases()
+    let shared = cases[2].1
+    let atomic = cases[3].1
+    let loop_src = cases[4].1
+    [
+        (loop_src.replace("out[i] =", "out[i + 1] ="), "index not proved in bounds"),
+        (loop_src.replace("mut buffer<u32>", "buffer<u32>"), "read-only"),
+        (loop_src.replace("out[i] + 1", "out[i + 1] + 1"), "index not proved in bounds"),
+        (atomic.replace("atomic_add(count[0]", "atomic_add(count[1]"), "index not proved in bounds"),
+        (shared.replace("sh[tid] =", "sh[tid + 256] ="), "shared array index"),
+        (shared.replace("barrier();", "if local_id.x < 16 { barrier(); }"), "divergent workgroup barrier"),
+        (cases[7].1.replace("0..4", "0..local_id.x"), "divergent workgroup barrier"),
+        (cases[8].1.replace("requires out.len >= src.len", ""), "index not proved in bounds"),
+    ]
+}
+
+priv fn metal_checked(source: str) -> MetalArtifact needs { std.sys.Stdio, mallow.verify.MwCert } {
+    let .Ok(a) = emit_metal_artifact(shader_ir(source)) else {
+        std.sys.Stdio.eprintln("MSL emission failed: $source")
+        assert false
+        return MetalArtifact { entry: "", policy: [], cert: [], msl: [] }
+    }
+    assert mallow.verify.check_metal_object_inproc(a.policy, a.cert, a.msl) is .Ok
+    a
+}
+
+test "Metal certifies checked GPU programs and emits the MSL binding and threadgroup ABI" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for pair in spv_cases() {
+            let a = metal_checked(pair.1)
+            assert a.entry == pair.0
+            let text = std.text.from_utf8_lossy(a.msl)
+            assert text.starts_with("#include <metal_stdlib>\nusing namespace metal;")
+            assert text.contains("kernel void ${a.entry}(")
+            assert text.contains("uint gid [[thread_position_in_grid]]")
+            assert text.contains("uint tid [[thread_position_in_threadgroup]]")
+            assert text.contains("uint bid [[threadgroup_position_in_grid]]")
+            match a.entry {
+                "vec_add_f32" => {
+                    assert text.contains("device const float* b0 [[buffer(0)]]")
+                    assert text.contains("device float* b2 [[buffer(2)]]")
+                    assert text.contains("constant uint& len2 [[buffer(5)]]")
+                }
+                "layout_transform" => assert text.contains("struct Record0 {")
+                "shared_reduce" => {
+                    assert text.contains("threadgroup uint sh0[256];")
+                    assert text.contains("threadgroup_barrier(mem_flags::mem_threadgroup);")
+                }
+                "atomic_append" => assert text.contains("atomic_fetch_add_explicit(")
+                "atomic_ops" => {
+                    for op in ["min", "max", "or"] { assert text.contains("atomic_fetch_${op}_explicit(") }
+                    assert text.contains("atomic_compare_exchange_weak_explicit(")
+                }
+                "loop_kernel" => assert text.contains("for (;")
+                _ => {}
+            }
+        }
+    }
+}
+
+test "Metal Lean rejects storage and threadgroup OOB, immutable writes and divergent barriers" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for pair in shader_negatives() {
+            let c = mallow.ir.compile_to_ir(pair.0, .Some(.Ptx))
+            let .Err(msg) = emit_metal_artifact(c.ir) else { assert false; return }
+            std.sys.Stdio.eprintln(msg)
+            assert msg.contains("Rejected by Lean") && msg.contains(pair.1)
+        }
+        let restricted = mallow.ir.compile_to_ir(spv_cases()[3].1, .Some(.Ptx))
+        restricted.ir.procs[0].abi_params[2].ty = .Buffer { elem_label: "u32", elem_size: 4, is_mut: false }
+        assert emit_metal_artifact(restricted.ir) is .Err(reason) && reason.contains("Rejected by Lean: write to read-only")
+    }
+}
+
+test "Metal Lean rejects changed MSL, truncated text and foreign wire tags" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let a = metal_checked(spv_cases()[0].1)
+        for i in [0u64, a.msl.len() / 2, a.msl.len() - 1] {
+            let changed = a.msl.clone()
+            changed[i] ^= 1
+            assert mallow.verify.check_metal_object_inproc(a.policy, a.cert, changed) is .Rejected
+        }
+        let short = a.msl.clone()
+        short.truncate(short.len() - 1)
+        assert mallow.verify.check_metal_object_inproc(a.policy, a.cert, short) is .Rejected
+        let policy = a.policy.clone()
+        policy[0] ^= 1
+        assert mallow.verify.check_metal_object_inproc(policy, a.cert, a.msl) is .ParseError
+        let cert = a.cert.clone()
+        cert[0] ^= 1
+        assert mallow.verify.check_metal_object_inproc(a.policy, cert, a.msl) is .ParseError
+    }
+}
+
+// All buffers have a leading 256-byte guard and an oversized tail. Compare
+// the whole allocation, including every byte of the read-only inputs.
+priv fn metal_runner() -> str {
+    """
+    #import <Foundation/Foundation.h>
+    #import <Metal/Metal.h>
+    #include <stdint.h>
+    #include <stdio.h>
+    #include <string.h>
+
+    #define MUST(x) do { if (!(x)) { NSLog(@"line %d: %s failed %@", __LINE__, #x, error); return 1; } } while (0)
+    enum { N = 137, GUARD = 64, WORDS = 1024, GROUPS = 3 };
+    static uint32_t bits(float value) { uint32_t x; memcpy(&x, &value, 4); return x; }
+
+    int main(int argc, char **argv) {
+      @autoreleasepool {
+        NSError *error = nil;
+        MUST(argc == 2);
+        NSString *name = [NSString stringWithUTF8String:argv[1]];
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        MUST(device);
+        NSURL *url = [NSURL fileURLWithPath:[name stringByAppendingString:@".metallib"]];
+        id<MTLLibrary> lib = [device newLibraryWithURL:url error:&error];
+        MUST(lib);
+        id<MTLFunction> fn = [lib newFunctionWithName:name];
+        MUST(fn);
+        id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
+        MUST(pipeline);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        MUST(encoder);
+        [encoder setComputePipelineState:pipeline];
+
+        BOOL vec = [name isEqualToString:@"vec_add_f32"];
+        BOOL layout = [name isEqualToString:@"layout_transform"];
+        BOOL append = [name isEqualToString:@"atomic_append"];
+        BOOL reduce = [name isEqualToString:@"shared_reduce"];
+        MUST(vec || layout || reduce || append || [name isEqualToString:@"loop_kernel"]);
+        int count = (vec || append) ? 3 : 1;
+        uint32_t lengths[] = { reduce ? GROUPS : N, N, append ? 1 : N };
+        id<MTLBuffer> buf[3];
+        uint32_t *data[3], storage[3][WORDS], *ref[3];
+        for (int k = 0; k < count; ++k) {
+          buf[k] = [device newBufferWithLength:sizeof storage[k] options:MTLResourceStorageModeShared];
+          MUST(buf[k]);
+          memset(buf[k].contents, 0xa5, sizeof storage[k]);
+          data[k] = (uint32_t *)buf[k].contents + GUARD;
+          ref[k] = storage[k] + GUARD;
+          [encoder setBuffer:buf[k] offset:GUARD*4 atIndex:k];
+          [encoder setBytes:&lengths[k] length:4 atIndex:count+k];
+        }
+        if (append) data[2][0] = 0;
+        for (int i = 0; i < N; ++i) {
+          if (vec) {
+            data[0][i] = bits((i-63)*0.25f);
+            data[1][i] = bits((i%11)*0.125f);
+          } else if (layout) {
+            data[0][4*i] = i*3;
+            data[0][4*i+1] = bits((i-17)*0.5f);
+            data[0][4*i+2] = bits((i%7)*0.25f);
+            data[0][4*i+3] = 0xe5030000u + i;
+          } else if (append) {
+            // Identical nonzero payloads keep all legal atomic orders bit-exact.
+            data[0][i] = i%3 ? 0xcafef00d : 0;
+          } else if (!reduce) data[0][i] = i*1234567u;
+        }
+        for (int k = 0; k < count; ++k) memcpy(storage[k], buf[k].contents, sizeof storage[k]);
+        for (int i = 0; i < N; ++i) {
+          if (vec) ref[2][i] = bits((i-63)*0.25f + (i%11)*0.125f);
+          else if (layout) {
+            ref[0][4*i+1] = bits((i-17)*0.5f + (i%7)*0.25f);
+            ref[0][4*i+3] ^= ref[0][4*i];
+          } else if (append) {
+            if (ref[0][i]) ref[1][ref[2][0]++] = ref[0][i];
+          } else if (!reduce) ref[0][i]++;
+        }
+        if (reduce) for (int g = 0; g < GROUPS; ++g) {
+          ref[0][g] = 0;
+          for (int i = 0; i < 256; ++i) ref[0][g] += g*256+i;
+        }
+
+        [encoder dispatchThreadgroups:MTLSizeMake(GROUPS,1,1)
+                threadsPerThreadgroup:MTLSizeMake(reduce ? 256 : 64,1,1)];
+        [encoder endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        error = commands.error;
+        MUST(commands.status == MTLCommandBufferStatusCompleted);
+        for (int k = 0; k < count; ++k) {
+          uint32_t *actual = (uint32_t *)buf[k].contents;
+          for (int i = 0; i < WORDS; ++i) if (actual[i] != storage[k][i]) {
+            fprintf(stderr, "%s b%d[%d] GPU %08x CPU %08x\\n", argv[1], k, i-GUARD, actual[i], storage[k][i]);
+            return 1;
+          }
+        }
+        printf("%s Metal %s bit-exact including canaries\\n", device.name.UTF8String, argv[1]);
+      }
+      return 0;
+    }
+    """
+}
+
+@timeout(ms: 120000)
+test "Metal live Apple GPU runs five certified kernels with bit-exact results and canaries" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let probe = std.sys.command("ssh")
+        probe.args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "mac", "true"]
+        let _ = std.sys.Process.run(probe) catch {
+            std.sys.Nonzero { .. } => { std.sys.Stdio.eprintln("Metal: mac offline"); return }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Metal: SSH unavailable"); return }
+        }
+        let tmp = std.r#test.TempDir.with_prefix("mw_metal_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cases = spv_cases()
+        for pair in cases {
+            let a = metal_checked(pair.1)
+            std.sys.Fs.write("${tmp.path()}/${a.entry}.metal", a.msl)?
+        }
+        std.sys.write_text("${tmp.path()}/runner.m", metal_runner())?
+        // A single SSH session owns the remote directory from creation to
+        // cleanup. Select the installed component if xcrun finds Xcode's stub.
+        let run = std.sys.command("sh")
+        run.cwd = tmp.path().clone()
+        run.args = ["-ec", "tar -cf - *.metal runner.m | ssh -o BatchMode=yes -o ConnectTimeout=3 mac \"$1\"", "metal", """
+            set -eu
+            ulimit -c 0
+            work=$(mktemp -d /tmp/mw_metal_m4_XXXXXXXX)
+            trap 'rm -rf "$$work"' EXIT
+            cd "$$work"
+            tar -xf -
+            if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+                toolchain=$(xcodebuild -showComponent MetalToolchain | awk '/Toolchain Identifier:/ { print $$NF }')
+                test -n "$$toolchain"
+                export TOOLCHAINS="$$toolchain"
+            fi
+            xcrun -sdk macosx metal --version
+            for src in *.metal; do
+                name=$${src%.metal}
+                xcrun -sdk macosx metal -c "$$src" -o "$$name.air"
+                xcrun -sdk macosx metallib "$$name.air" -o "$$name.metallib"
+            done
+            /usr/bin/clang -x objective-c -fobjc-arc -framework Metal -framework Foundation runner.m -o runner
+            for name in vec_add_f32 layout_transform shared_reduce atomic_append loop_kernel; do
+                ./runner "$$name"
+            done
+            """]
+        run.timeout_ns = 100_000_000_000
+        let result = std.sys.Process.run(run) catch {
+            std.sys.Nonzero { output, .. } => { dbg(output); assert false; return }
+            _ => ?
+        }
+        std.sys.Stdio.eprintln(result.stdout)
+        for i in 0..5 {
+            assert result.stdout.contains("Metal ${cases[i].0} bit-exact including canaries")
+        }
+    }
+}

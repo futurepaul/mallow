@@ -170,6 +170,25 @@ theorem Derived.graph_sound {op : Derived} {ρ : Core.Env} {d i j lo : Nat}
   · have hi := (ρ j).isLt
     exact Core.DiffGraph.stepRem_sound (Core.DiffGraph.addRange_sound h hl (by omega)) hv
 
+theorem upper_cap (es : List DiffEdge) (i : Nat) : upper es i ≤ 2^64-1 := by
+  unfold upper
+  generalize 2^64-1 = b
+  induction reach es i generalizing b with
+  | nil => exact Nat.le_refl _
+  | cons m ms ih => exact Nat.le_trans (ih _) (Nat.min_le_left _ _)
+
+/-- Constant bounds of a new name. -/
+def span (g lo hi : Nat) : List DiffEdge :=
+  (if 0 < lo then [⟨constId lo,8*g,0⟩] else []) ++ if hi < 2^64-1 then [⟨8*g,constId hi,0⟩] else []
+
+theorem span_sound {ρ : Nat → X} {g lo hi : Nat} (const : ∀ n, ρ (constId n) = BitVec.ofNat 64 n)
+    (hl : lo ≤ (ρ (8*g)).toNat) (hh : (ρ (8*g)).toNat ≤ hi) : ∀ d ∈ span g lo hi, d.holds ρ := by
+  have := (ρ (8*g)).isLt
+  intro d hd
+  simp only [span,List.mem_append] at hd
+  rcases hd with hd | hd <;> split at hd <;> simp only [List.mem_singleton,List.not_mem_nil] at hd <;>
+    subst d <;> simp only [DiffEdge.holds,const,BitVec.toNat_ofNat] <;> omega
+
 /-- Bounds a new name inherits from the value it stands for. -/
 def facts (g : Nat) (v : Value) (es : List DiffEdge) : List DiffEdge :=
   match v with
@@ -178,13 +197,15 @@ def facts (g : Nat) (v : Value) (es : List DiffEdge) : List DiffEdge :=
     if i%8 < 5 ∧ j%8 < 5 ∧ j < diffBase ∧ uses g (sumId i j) = false then
       [⟨sumId i j,8*g,0⟩] else []
   | .derived op i j =>
-    if uses g i || uses g j then [] else (op.graph (8*g) i j (lower es j)).diffs
+    (if op = .minimum then span g (min (lower es i) (lower es j)) (2^64-1) else []) ++
+      if uses g i || uses g j then [] else (op.graph (8*g) i j (lower es j)).diffs
   | .lit k => [⟨8*g,constId k.toNat,0⟩,⟨constId k.toNat,8*g,0⟩]
-  | .bits iv _ => [⟨8*g,constId iv.hi.toNat,0⟩]
+  | .bits iv _ => span g iv.lo.toNat iv.hi.toNat
   | .test _ _ => [⟨8*g,constId 1,0⟩]
-  | .ref h => if uses g h then [] else [⟨8*g,h,0⟩,⟨h,8*g,0⟩]
+  | .ref h => span g (lower es h) (kindCap h) ++ if uses g h then [] else [⟨8*g,h,0⟩,⟨h,8*g,0⟩]
   | .plus h k =>
-    if es.any (fun d => d.lhs == h && k.toNat ≤ d.offset) then
+    if upper es h + k.toNat < 2^64 ∨ es.any (fun d => d.lhs == h && k.toNat ≤ d.offset) = true then
+      span g (lower es h + k.toNat) (upper es h + k.toNat) ++
       (if uses g h then [] else [⟨h,8*g,k.toNat⟩]) ++
       es.filterMap (fun d => if d.lhs = h ∧ k.toNat ≤ d.offset ∧ uses g d.rhs = false then
         some ⟨8*g,d.rhs,d.offset-k.toNat⟩ else none) ++
@@ -199,6 +220,9 @@ theorem facts_sound {es : List DiffEdge} (hes : ∀ d ∈ es, d.holds (env e ν)
     (hv : v.den im (env e ν) x) {g : Nat} (hg : ghost0 ≤ g) :
     ∀ d ∈ facts g v es, d.holds (env e (upd ν g x)) := by
   have self := env_ghost e ν hg x
+  have range {lo hi : Nat} (hl : lo ≤ x.toNat) (hh : x.toNat ≤ hi) :
+      ∀ d ∈ span g lo hi, d.holds (env e (upd ν g x)) :=
+    span_sound (env_const e _) (by rwa [self]) (by rwa [self])
   unfold facts
   split
   · rename_i i j
@@ -211,48 +235,62 @@ theorem facts_sound {es : List DiffEdge} (hes : ∀ d ∈ es, d.holds (env e ν)
       exact Nat.and_le_left
     · simp
   · rename_i op i j
-    split
-    · simp
+    intro d hd
+    rcases List.mem_append.mp hd with least | old
+    · split at least
+      · subst op
+        have li := lower_sound hes i
+        have lj := lower_sound hes j
+        have eq : x.toNat = min (env e ν i).toNat (env e ν j).toNat := hv
+        exact range (by omega) (by have := x.isLt; omega) d least
+      · contradiction
+    split at old
+    · contradiction
     · rename_i fr
       simp only [Bool.or_eq_true,not_or,Bool.not_eq_true] at fr
       apply (Derived.graph_sound (op := op) (ρ := env e (upd ν g x)) (d := 8*g) (i := i) (j := j)
-        (lo := lower es j) ?_ ?_).diffs
+        (lo := lower es j) ?_ ?_).diffs d old
       · rw [self,env_upd e ν fr.1,env_upd e ν fr.2]; exact hv
       · rw [env_upd e ν fr.2]; exact lower_sound hes j
   · cases hv
     rename_i k
     simp [DiffEdge.holds,self,env_const]
   · rename_i iv tn
-    have := hv.1.2
-    rw [BitVec.le_def] at this
-    simp [DiffEdge.holds,self,env_const]
-    exact this
+    exact range (BitVec.le_def.mp hv.1.1) (BitVec.le_def.mp hv.1.2)
   · obtain ⟨f,_,eq⟩ := hv
     simp only [List.mem_singleton,forall_eq,DiffEdge.holds,self,env_const]
     rw [eq]; split <;> decide
   · rename_i h
-    split
-    · simp
+    rw [Value.den] at hv
+    intro d hd
+    rcases List.mem_append.mp hd with hd | hd
+    · exact range (by rw [hv]; exact lower_sound hes h) (by rw [hv]; exact kindCap_sound e ν h) d hd
+    split at hd
+    · contradiction
     · rename_i fr
       simp only [Bool.not_eq_true] at fr
-      rw [Value.den] at hv
-      intro d hd
       simp only [List.mem_cons,List.not_mem_nil,or_false] at hd
       rcases hd with rfl | rfl <;> simp only [DiffEdge.holds,self,env_upd e ν fr] <;> rw [hv] <;> exact Nat.le_refl _
   · rename_i h k
     rw [Value.den] at hv
     split
     · rename_i wrap
-      simp only [List.any_eq_true,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at wrap
-      obtain ⟨d,hd,rfl,le⟩ := wrap
-      have bound := hes d hd
-      unfold DiffEdge.holds at bound
-      have lim := (env e ν d.rhs).isLt
-      have val : x.toNat = (env e ν d.lhs).toNat + k.toNat := by
-        rw [hv,BitVec.toNat_add,Nat.mod_eq_of_lt (by omega)]
+      have low := lower_sound hes h
+      have high := upper_sound hes h
+      have fits : (env e ν h).toNat + k.toNat < 2^64 := by
+        simp only [List.any_eq_true,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at wrap
+        rcases wrap with small | ⟨d,hd,rfl,le⟩
+        · omega
+        · have bound := hes d hd
+          unfold DiffEdge.holds at bound
+          have lim := (env e ν d.rhs).isLt
+          omega
+      have val : x.toNat = (env e ν h).toNat + k.toNat := by
+        rw [hv,BitVec.toNat_add,Nat.mod_eq_of_lt fits]
       intro c hc
       simp only [List.mem_append,List.mem_filterMap,Option.ite_none_right_eq_some,Option.some.injEq] at hc
-      rcases hc with (hc | ⟨b,hb,⟨eq,le',fr⟩,rfl⟩) | ⟨b,hb,⟨eq,fr⟩,rfl⟩
+      rcases hc with ((hc | hc) | ⟨b,hb,⟨eq,le',fr⟩,rfl⟩) | ⟨b,hb,⟨eq,fr⟩,rfl⟩
+      · exact range (by omega) (by omega) c hc
       · split at hc
         · contradiction
         · rename_i fr
@@ -363,10 +401,17 @@ def vague : Value → Bool
   | .plus _ k => k.toNat ≥ 2^63
   | _ => false
 
-private def nameOperand (g : Nat) (r : R) (a : Abs) (cmp : Bool) : Abs :=
-  if vague (a.reg r) || (cmp && (a.reg r matches .addr ..)) then bindLoc g (.reg r) a else a
+def nameReg (g : Nat) (r : R) (a : Abs) : Abs := if vague (a.reg r) then bindLoc g (.reg r) a else a
 
-def nameReg (g : Nat) (r : R) (a : Abs) : Abs := nameOperand g r a false
+/-- A comparison also names a sum of two words, and a sum with a constant that
+    may wrap. The bound it learns is then one of the word itself. -/
+def unbounded (p : Arm64Policy) (a : Abs) : Value → Bool
+  | .addr .. => true
+  | .plus i k => !noWrap p a.edges i k
+  | v => vague v
+
+def nameSum (p : Arm64Policy) (g : Nat) (r : R) (a : Abs) : Abs :=
+  if unbounded p a (a.reg r) then bindLoc g (.reg r) a else a
 
 def nameSlot (g : Nat) (n : R) (off : Nat) (a : Abs) : Abs :=
   match frameAt a n off with
@@ -374,31 +419,33 @@ def nameSlot (g : Nat) (n : R) (off : Nat) (a : Abs) : Abs :=
   | none => a
 
 /-- Operands an instruction compares, adds, copies or spills get a name. -/
-def prep (pc : Nat) (i : Arm64Insn) (a : Abs) : Abs :=
+def prep (p : Arm64Policy) (pc : Nat) (i : Arm64Insn) (a : Abs) : Abs :=
   let g := ghostAt pc 0
   match i with
-  | .alu _ _ _ n m | .addShift _ _ n m _ | .cmp _ n m | .madd _ _ _ n m _ =>
-    let cmp := i matches .cmp ..
-    nameOperand (g+1) m (nameOperand g n a cmp) cmp
+  | .alu _ _ _ n m | .addShift _ _ n m _ | .madd _ _ _ n m _ => nameReg (g+1) m (nameReg g n a)
+  | .cmp _ n m => nameSum p (g+1) m (nameSum p g n a)
+  | .cmpImm _ n _ => nameSum p g n a
   | .mem op t _ (.index m _) => nameReg (g+1) m (if op matches .str .w64 then nameReg g t a else a)
   | .memF _ _ _ _ (.index m _) => nameReg g m a
-  | .addImm _ _ _ n _ | .cmpImm _ n _ | .mov _ _ n | .extend _ _ n | .cbz _ n _ | .cbnz _ n _
+  | .addImm _ _ _ n _ | .mov _ _ n | .extend _ _ n | .cbz _ n _ | .cbnz _ n _
   | .mem (.str .w64) n _ _ => nameReg g n a
   | .mem (.ldr .w64) _ n (.scaled k) => nameSlot g n (k.toNat*8) a
   | _ => a
 
-private theorem nameOperand_sound (h : Holds im e ν a s) (g : Nat) (r : R) (cmp : Bool) :
-    ∃ ν', Holds im e ν' (nameOperand g r a cmp) s := by
-  unfold nameOperand
-  split <;> split <;> first | exact bind_sound h g _ | exact ⟨_,h⟩
+theorem name_sound (h : Holds im e ν a s) (g : Nat) (r : R) : ∃ ν', Holds im e ν' (nameReg g r a) s := by
+  unfold nameReg
+  split <;> first | exact bind_sound h g _ | exact ⟨_,h⟩
 
-theorem name_sound (h : Holds im e ν a s) (g : Nat) (r : R) : ∃ ν', Holds im e ν' (nameReg g r a) s :=
-  nameOperand_sound h g r false
+theorem sum_name_sound (h : Holds im e ν a s) (g : Nat) (r : R) : ∃ ν', Holds im e ν' (nameSum p g r a) s := by
+  unfold nameSum
+  split <;> first | exact bind_sound h g _ | exact ⟨_,h⟩
 
-theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν', Holds im e ν' (prep pc i a) s := by
+theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν', Holds im e ν' (prep p pc i a) s := by
   unfold prep
   dsimp only
   split
+  case h_4 n m => obtain ⟨_,h⟩ := sum_name_sound (p := p) h (ghostAt pc 0) n; exact sum_name_sound h _ _
+  case h_5 => exact sum_name_sound h _ _
   case h_15 => exact ⟨_,h⟩
   case h_14 =>
     unfold nameSlot
@@ -409,9 +456,8 @@ theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν',
     · exact ⟨_,h⟩
   case h_1 n m => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
   case h_2 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
-  case h_3 n m => obtain ⟨_,h⟩ := nameOperand_sound h (ghostAt pc 0) n true; exact nameOperand_sound h _ _ true
-  case h_4 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
-  case h_5 t _ m _ =>
+  case h_3 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
+  case h_6 t _ m _ =>
     split
     · obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) t; exact name_sound h _ _
     · exact name_sound h _ _
@@ -437,38 +483,85 @@ theorem one_sound {x : X} {v : Value} (hv : v.den im (env e ν) x) (xor : Bool) 
     cases xor <;> simp only [Bool.false_eq_true,ite_true,ite_false,inverse_holds] <;> cases f.holds c <;> rfl
   all_goals cases xor <;> first | exact low | trivial
 
-/-- CSEL is an unsigned minimum only when NZCV still describes these
-    exact operands, in this order, at full width. -/
+/-- The identity of a word that is a name or a constant. -/
+def wordId : Value → Option Nat
+  | .ref i => some i
+  | .lit k => some (constId k.toNat)
+  | _ => none
+
+theorem word_id {v : Value} {x : X} {i : Nat} (hv : v.den im (env e ν) x) (id : wordId v = some i) : x = env e ν i := by
+  cases v <;> simp [wordId] at id <;> subst i <;> simp_all [Value.den,env_const]
+
+/-- CSEL picks one of two words. It is their unsigned minimum or maximum only
+    when NZCV still describes these exact operands, in this order, at full width. -/
 def selectVal (a : Abs) (w : Arm64Width) (n m : R) (c : Arm64Cond) : Value :=
-  match a.reg n, a.reg m with
-  | .ref i, .ref j =>
-    if w = .w64 ∧ c = .lo ∧ a.cmp = some (i,0,j) then .derived .minimum i j else .top
-  | _,_ => .top
+  match w, wordId (a.reg n), wordId (a.reg m) with
+  | .w64, some i, some j =>
+    let own := a.cmp = some (i,0,j)
+    if c = .lo ∧ own then .derived .minimum i j else
+    -- Next to a word that is not negative, so is the signed maximum.
+    if c = .gt ∧ own ∧ upper a.edges j < 2^63 then .bits ⟨BitVec.ofNat 64 (lower a.edges j),BitVec.ofNat 64 (2^63-1)⟩ .unknown else
+    let lo := if c = .hi ∧ own then lower a.edges j else min (lower a.edges i) (lower a.edges j)
+    .bits ⟨BitVec.ofNat 64 lo,BitVec.ofNat 64 (max (upper a.edges i) (upper a.edges j))⟩ .unknown
+  | _,_,_ => .top
 
 theorem select_sound (h : Holds im e ν a s) {w : Arm64Width} {n m : R} {c : Arm64Cond}
     (hn : n ≠ .sp) (hm : m ≠ .sp) :
     (selectVal a w n m c).den im (env e ν) (clip w (s.read (if s.nzcv.holds c then n else m))) := by
-  cases hi : a.reg n <;> simp only [selectVal,hi] <;> try exact True.intro
-  cases hj : a.reg m <;> simp only <;> try exact True.intro
+  cases w
+  · exact True.intro
+  cases hi : wordId (a.reg n) <;> simp only [selectVal,hi] <;> try exact True.intro
+  cases hj : wordId (a.reg m) <;> simp only <;> try exact True.intro
   rename_i i j
-  by_cases ok : w = .w64 ∧ c = .lo ∧ a.cmp = some (i,0,j)
-  case neg => rw [ite_eq_right ok]; trivial
-  rw [ite_eq_left ok]
-  obtain ⟨rfl,rfl,eq⟩ := ok
+  have x := word_id (h.reg n hn) hi
+  have y := word_id (h.reg m hm) hj
   have cmp := h.cmp
-  have x := h.reg n hn
-  have y := h.reg m hm
-  rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
-  rw [hi,Value.den] at x
-  rw [hj,Value.den] at y
-  simp [Value.den,Derived.den,cmp,clip]
-  split
-  · rename_i t
-    have le := unsigned_cmp (.inl rfl) t
-    rw [x, Nat.min_eq_left (by omega)]
-  · rename_i t
-    simp [flags,clip,NZCV.holds,BitVec.lt_def] at t
-    rw [y,Nat.min_eq_right t]
+  by_cases ok : c = .lo ∧ a.cmp = some (i,0,j)
+  · rw [ite_eq_left ok]
+    obtain ⟨rfl,eq⟩ := ok
+    rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
+    simp [Value.den,Derived.den,cmp,clip]
+    split
+    · rename_i t
+      have le := unsigned_cmp (.inl rfl) t
+      rw [x, Nat.min_eq_left (by omega)]
+    · rename_i t
+      simp [flags,clip,NZCV.holds,BitVec.lt_def] at t
+      rw [y,Nat.min_eq_right t]
+  · rw [ite_eq_right ok]
+    have li := lower_sound h.edges i
+    have lj := lower_sound h.edges j
+    have ui := upper_sound h.edges i
+    have uj := upper_sound h.edges j
+    have ti := (env e ν i).isLt
+    have tj := (env e ν j).isLt
+    have cap (k : Nat) : upper a.edges k ≤ 2^64-1 := upper_cap a.edges k
+    have hh := Nat.max_lt.mpr ⟨Nat.lt_succ_of_le (cap i),Nat.lt_succ_of_le (cap j)⟩
+    have pick : s.read (if s.nzcv.holds c then n else m) = if s.nzcv.holds c then env e ν i else env e ν j := by
+      split <;> assumption
+    change Value.den im _ (s.read (if s.nzcv.holds c then n else m)) _
+    rw [pick]
+    by_cases top : c = .gt ∧ a.cmp = some (i,0,j) ∧ upper a.edges j < 2^63
+    · rw [ite_eq_left top]
+      obtain ⟨rfl,eq,low⟩ := top
+      rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
+      rw [cmp]
+      refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat] <;>
+        split <;> rename_i t <;> try have := signed_gt (.inl rfl) (Nat.lt_of_le_of_lt uj low) t
+      all_goals simp at * <;> omega
+    rw [ite_eq_right top]
+    refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat]
+    · refine Nat.le_trans (Nat.mod_le _ _) ?_
+      by_cases top : c = .hi ∧ a.cmp = some (i,0,j)
+      · rw [ite_eq_left top]
+        obtain ⟨rfl,eq⟩ := top
+        rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
+        rw [cmp]
+        split
+        · rename_i t; have := unsigned_ge (.inr rfl) t; omega
+        · omega
+      · rw [ite_eq_right top]; split <;> omega
+    · rw [Nat.mod_eq_of_lt hh]; split <;> omega
 
 /-- Unsupported instructions, including unresolved calls, fail closed.
     This pass handles straight-line code. Branches and RET are below. -/
@@ -567,7 +660,7 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     return if store then a.wrote pl size .top else a
   | .madd sub w d n m r => do
     guard (n ≠ .sp ∧ m ≠ .sp ∧ r ≠ .sp)
-    put a d (maddVal sub w (a.reg n) (a.reg m) (a.reg r))
+    put a d (if w = .w32 then .bits .u32Any .u32Any else maddVal sub w (a.reg n) (a.reg m) (a.reg r))
   | .fcmp .. | .tst .. | .tstByte .. | .cmp .w32 .. | .cmpImm .w32 .. => some {a with cmp := none}
   | .carry _ d .. => put {a with cmp := none} d .top
   | .crypto2 _ d .. | .crypto3 _ d .. | .fp _ d _ | .neon _ d .. | .vec8 _ d _ => if d ∈ savedV then none else some a
@@ -733,7 +826,11 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     simp [guard,Option.bind_eq_some_iff] at ok
     obtain ⟨⟨hn,hm,hr⟩,ok⟩ := ok
     simp [DivSafe,step,guard,valid]
-    exact ht.putX (madd_sound (h.reg _ hn) (h.reg _ hm) (h.reg _ hr) sub w) ok
+    have out := madd_sound (h.reg _ hn) (h.reg _ hm) (h.reg _ hr) sub w
+    refine ht.putX ?_ ok
+    cases w
+    · exact word_sound _ _
+    · exact out
   case csel w d n m c =>
     simp [guard,Option.bind_eq_some_iff] at ok
     simp [DivSafe,step,guard,valid]

@@ -79,9 +79,9 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     (trans : edges p pc a i = some next) (sub : ∀ n ∈ next, covers g n = true) :
     Progress p im e g s i := by
   unfold edges at trans
-  obtain ⟨ν,h⟩ := prep_sound h₀ pc i
+  obtain ⟨ν,h⟩ := prep_sound (p := p) h₀ pc i
   dsimp only at trans
-  generalize prep pc i a = a at trans h
+  generalize prep p pc i a = a at trans h
   split at trans
   · right
     refine ⟨by simp,?_⟩
@@ -301,12 +301,15 @@ theorem arm64_certify_sound {cert} (ok : arm64_certify p cert im.code = true)
     · exact ⟨trivial,by simp,.inr ⟨k,rfl⟩⟩
     · exact ⟨div,fun eq => False.elim (ne eq),.inl ⟨t,st⟩⟩
 
+/-- A slice lent from a read-only region keeps its bytes. The image is the
+    host's own account of memory, so it may lend any region that way unless a
+    writable parameter or global names it too. -/
 theorem Safe.immutable_slice (he : Entry p im e) (safe : Safe im e)
-    {l} (hl : l ∈ p.slices) (ro : l.write = false) {entry fs} (reach : Reachable im e (entry::fs) s)
-    {i : Nat} (hi : i < (l.count.read e).toNat * l.stride) :
+    {l} (hl : l ∈ p.slices) (lent : ∀ r ∈ im.regions, r.base = l.base.read e → r.writable = false)
+    {entry fs} (reach : Reachable im e (entry::fs) s) {i : Nat} (hi : i < (l.count.read e).toNat * l.stride) :
     s.bytes ((l.base.read e).toNat+i) = e.bytes ((l.base.read e).toNat+i) := by
-  obtain ⟨_,_,_,r,hr,base,len,_,_,perm,_⟩ := he.slices l hl
-  exact (safe entry fs s reach).2.2.1 r hr (perm.trans ro) _ (by rw [base]; omega)
+  obtain ⟨_,_,_,r,hr,base,len,_⟩ := he.slices l hl
+  exact (safe entry fs s reach).2.2.1 r hr (lent r hr base) _ (by rw [base]; omega)
     (by rw [base,len]; omega)
 
 

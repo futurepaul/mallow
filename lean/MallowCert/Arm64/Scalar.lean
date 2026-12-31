@@ -6,11 +6,15 @@ variable {p : Arm64Policy} {im : Image} {e s : State} {ν : Nat → X} {a : Abs}
 
 def width : Arm64Width → Width | .w32 => .w32 | .w64 => .w64
 
+/-- Declared bounds of an entry register say more than guards only when they
+    say anything at all. -/
 def Value.range (p : Arm64Policy) (es : List DiffEdge) : Value → Interval × Tnum
-  | .ref i => if i%8 = 0 ∧ i/8 < 31 then p.bounds (i/8) else
+  | .ref i => if (i%8 = 0 ∧ i/8 < 31) ∧ p.bounds (i/8) ≠ (.full,.unknown) then p.bounds (i/8) else
       (⟨BitVec.ofNat 64 (min (lower es i) (2^64-1)),BitVec.ofNat 64 (min (upper es i) (2^64-1))⟩,.unknown)
   | .lit k => (.singleton k,.const k)
   | .bits iv tn => (iv,tn)
+  | .plus i k => if upper es i + k.toNat < 2^64 then
+      (⟨BitVec.ofNat 64 (lower es i + k.toNat),BitVec.ofNat 64 (upper es i + k.toNat)⟩,.unknown) else (.full,.unknown)
   | _ => (.full,.unknown)
 
 def excludes (p : Arm64Policy) (es : List DiffEdge) (v : Value) (w : Arm64Width) (k : X) : Bool :=
@@ -43,6 +47,7 @@ theorem exclude_sound (he : Entry p im e) (h : Holds im e ν a s) {v : Value} {x
     · rename_i i
       split
       · rename_i hi
+        replace hi := hi.1
         rw [hv,show i = 8*(i/8) by omega,env_atom]
         simpa [atom,hi.2,show 8*(i/8)/8 = i/8 by omega] using he.bounds (i/8) hi.2
       · subst x
@@ -51,6 +56,14 @@ theorem exclude_sound (he : Entry p im e) (h : Holds im e ν a s) {v : Value} {x
         have lt := (env e ν i).isLt
         refine ⟨⟨?_,?_⟩,unk⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat] <;> omega
     · subst x; simp [Interval.singleton,Interval.contains,Tnum.const,Tnum.contains]; exact BitVec.and_allOnes
+    · rename_i i k
+      split
+      · subst x
+        have lo := lower_sound h.edges i
+        have hi := upper_sound h.edges i
+        refine ⟨⟨?_,?_⟩,unk⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat,BitVec.toNat_add] <;>
+          repeat rw [Nat.mod_eq_of_lt (by omega)] <;> omega
+      · exact full
   obtain ⟨⟨lo,hi⟩,bits⟩ := rng
   intro eq
   subst k
@@ -364,6 +377,44 @@ theorem unequal_cmp {x y : X} (t : (flags .w64 false x y).holds .ne = true) : x 
   rintro rfl
   simp [flags,clip,NZCV.holds] at t
 
+private theorem sign_bit (x : X) : x.getLsbD 63 = decide (2^63 ≤ x.toNat) := by
+  simpa [BitVec.msb_eq_getLsbD_last] using BitVec.msb_eq_decide x
+
+/-- Next to a word that is not negative, the signed order is the unsigned one. -/
+theorem signed_lt {x y : X} {c : Arm64Cond} (hc : c = .lt ∨ c = .le) (hx : x.toNat < 2^63)
+    (t : (flags .w64 false x y).holds c = true) :
+    x.toNat + (if c = .lt then 1 else 0) ≤ y.toNat ∧ y.toNat < 2^63 := by
+  have lim := y.isLt
+  have dist := BitVec.toNat_sub x y
+  have less (n : ((x-y).getLsbD 63 != (x.getLsbD 63 != y.getLsbD 63 && x.getLsbD 63 != (x-y).getLsbD 63)) = true) :
+      x.toNat + 1 ≤ y.toNat ∧ y.toNat < 2^63 := by
+    simp only [sign_bit] at n
+    by_cases a : 2^63 ≤ x.toNat <;> by_cases b : 2^63 ≤ y.toNat <;> simp [a,b] at n <;> omega
+  rcases hc with rfl | rfl
+  · exact less t
+  · rcases Bool.or_eq_true_iff.mp t with z | n
+    · have : x = y := by simpa [flags,clip] using BitVec.sub_eq_iff_eq_add.mp (beq_iff_eq.mp z)
+      subst y; exact ⟨Nat.le_refl _,hx⟩
+    · exact (less n).imp_left Nat.le_of_succ_le
+
+theorem signed_gt {x y : X} {c : Arm64Cond} (hc : c = .gt ∨ c = .ge) (hy : y.toNat < 2^63)
+    (t : (flags .w64 false x y).holds c = true) :
+    y.toNat + (if c = .gt then 1 else 0) ≤ x.toNat ∧ x.toNat < 2^63 := by
+  have lim := x.isLt
+  have dist := BitVec.toNat_sub x y
+  have least (n : ((x-y).getLsbD 63 == (x.getLsbD 63 != y.getLsbD 63 && x.getLsbD 63 != (x-y).getLsbD 63)) = true) :
+      y.toNat ≤ x.toNat ∧ x.toNat < 2^63 := by
+    simp only [sign_bit] at n
+    by_cases a : 2^63 ≤ x.toNat <;> by_cases b : 2^63 ≤ y.toNat <;> simp [a,b] at n <;> omega
+  rcases hc with rfl | rfl
+  · obtain ⟨z,n⟩ := Bool.and_eq_true_iff.mp t
+    obtain ⟨le,top⟩ := least n
+    have ne : x.toNat ≠ y.toNat := fun eq => by
+      rw [BitVec.eq_of_toNat_eq eq] at z
+      simp [flags,clip] at z
+    exact ⟨by simp; omega,top⟩
+  · exact least t
+
 def inverse : Arm64Cond → Arm64Cond
   | .eq => .ne | .ne => .eq | .hs => .lo | .lo => .hs | .mi => .pl | .pl => .mi | .vs => .vc | .vc => .vs
   | .hi => .ls | .ls => .hi | .ge => .lt | .lt => .ge | .gt => .le | .le => .gt
@@ -493,6 +544,10 @@ def assume (p : Arm64Policy) (a : Abs) (cmp : Option (Nat × X × Nat)) (c : Arm
     else if c = .eq then learn (learn a ⟨l,i,0⟩) ⟨i,l,0⟩
     else if c = .ne then
       if prove a.edges i l 0 then learn a ⟨i,l,1⟩ else if prove a.edges l i 0 then learn a ⟨l,i,1⟩ else a
+    else if c = .lt ∨ c = .le then
+      if upper a.edges i < 2^63 then learn (learn a ⟨i,l,if c = .lt then 1 else 0⟩) ⟨l,constId (2^63-1),0⟩ else a
+    else if c = .gt ∨ c = .ge then
+      if upper a.edges l < 2^63 then learn (learn a ⟨l,i,if c = .gt then 1 else 0⟩) ⟨i,constId (2^63-1),0⟩ else a
     else a
 
 theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
@@ -535,6 +590,22 @@ theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
     · rename_i le
       have := prove_sound h.edges le
       exact learn_sound h (by simp only [DiffEdge.holds]; omega)
+    · exact h
+  have cap {y : X} (hy : y.toNat < 2^63) : y.toNat + 0 ≤ (env e ν (constId (2^63-1))).toNat := by
+    rw [env_const,BitVec.toNat_ofNat]; omega
+  split
+  · rename_i lt
+    split
+    · rename_i low
+      obtain ⟨le,top⟩ := signed_lt lt (Nat.lt_of_le_of_lt (upper_sound h.edges i) low) t
+      exact learn_sound (learn_sound h (d := ⟨i,l,_⟩) le) (cap top)
+    · exact h
+  split
+  · rename_i gt
+    split
+    · rename_i low
+      obtain ⟨le,top⟩ := signed_gt gt (Nat.lt_of_le_of_lt (upper_sound h.edges l) low) t
+      exact learn_sound (learn_sound h (d := ⟨l,i,_⟩) le) (cap top)
     · exact h
   · exact h
 

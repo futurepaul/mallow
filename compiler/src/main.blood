@@ -1408,7 +1408,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error: --allow-unsafe applies only to x86_64 and arm64 --emit elf and --emit staticlib, and to arm64 --emit macho")
         return 2
     }
-    if ir.target is .Arm64 && has_unsafe && !allow_unsafe {
+    if ir.target is .Arm64 && has_unsafe && !allow_unsafe && eff_emit != "asm" {
         std.sys.Stdio.eprintln("error[E0701]: arm64 output requires safe procedures; '$path' or its imports contain unsafe code that Lean cannot certify")
         return 1
     }
@@ -1500,15 +1500,24 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             .Ok(.Ptx(ptx)) => ptx
         }
     } else if ir.target is .Arm64 {
-        // The listing has no object of its own. Lean must accept the ELF64
-        // object lowered from the same IR before any text is printed.
-        let artifact = verify_target_artifact([ir.clone()], false)
-        phases.split_backend(backend.elapsed_ns(), ws.modules, 0, false)
-        if artifact is .Err(message) {
-            std.sys.Stdio.eprintln("error[E0701]: $path: $message")
-            return 1
+        // Text has no object of its own. Lean must accept the ELF64 object
+        // lowered from the same IR before GAS source is printed. The asm
+        // listing is for reading, often to see why Lean refused, so a refusal
+        // is reported beside it and does not withhold it.
+        let listing = eff_emit == "asm"
+        if has_unsafe {
+            std.sys.Stdio.eprintln("WARNING: Lean checked nothing in this listing: '$path' or its imports contain unsafe code")
+        } else {
+            let artifact = verify_target_artifact(if listing { mallow.verify.link_order(ws.modules, 0) } else { [ir.clone()] }, false)
+            phases.split_backend(backend.elapsed_ns(), ws.modules, 0, false)
+            if artifact is .Err(message) {
+                if !listing {
+                    std.sys.Stdio.eprintln("error[E0701]: $path: $message")
+                    return 1
+                }
+                std.sys.Stdio.eprintln("WARNING: no certified object matches this listing, and --emit elf would fail: $path: $message")
+            } else { std.sys.Stdio.eprintln("MachCheck OK: arm64 ELF64 object for '$path'") }
         }
-        std.sys.Stdio.eprintln("MachCheck OK: arm64 ELF64 object for '$path'")
         mallow.emit.emit_arm64_gas(ir)
     } else {
         let cg = mallow.verify.analyze_callgraph(ir, 0)

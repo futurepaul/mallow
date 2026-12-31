@@ -755,90 +755,93 @@ export proc mw_blur_v_mid_rgba_f32_avx512(
 
   lease mid_idx: u64 = mid_start;
 
-  // Main loop: 32 RGBA pixels (128 floats = 8 zmm) per tile
-  if mid_end >= 128 {
-    lease lim128: u64 = mid_end - 128;
-    if src.len >= 128 {
-      lease src_lim128: u64 = src.len - 128;
-      while mid_idx <= lim128 {
-        vmulps acc0, vw0, [src.ptr + mid_idx * 4];
-        vmulps acc1, vw0, [src.ptr + mid_idx * 4 + 64];
-        vmulps acc2, vw0, [src.ptr + mid_idx * 4 + 128];
-        vmulps acc3, vw0, [src.ptr + mid_idx * 4 + 192];
-        vmulps acc4, vw0, [src.ptr + mid_idx * 4 + 256];
-        vmulps acc5, vw0, [src.ptr + mid_idx * 4 + 320];
-        vmulps acc6, vw0, [src.ptr + mid_idx * 4 + 384];
-        vmulps acc7, vw0, [src.ptr + mid_idx * 4 + 448];
+  // Take src_lim16 before the 128-float loop. Computed after it, the certificate
+  // loses `src_lim16 + 16 <= src.len` at the 16-float loop head and Lean rejects.
+  if src.len >= 16 {
+    lease src_lim16: u64 = src.len - 16;
 
-        lease j: u64 = 1;
-        lease ra_idx: u64 = mid_idx;
-        lease rb_idx: u64 = mid_idx;
-        while j <= radius {
-          ra_idx -= row_floats;
-          if ra_idx > src_lim128 {
-            break;
+    // Main loop: 32 RGBA pixels (128 floats = 8 zmm) per tile
+    if mid_end >= 128 {
+      lease lim128: u64 = mid_end - 128;
+      if src.len >= 128 {
+        lease src_lim128: u64 = src.len - 128;
+        while mid_idx <= lim128 {
+          vmulps acc0, vw0, [src.ptr + mid_idx * 4];
+          vmulps acc1, vw0, [src.ptr + mid_idx * 4 + 64];
+          vmulps acc2, vw0, [src.ptr + mid_idx * 4 + 128];
+          vmulps acc3, vw0, [src.ptr + mid_idx * 4 + 192];
+          vmulps acc4, vw0, [src.ptr + mid_idx * 4 + 256];
+          vmulps acc5, vw0, [src.ptr + mid_idx * 4 + 320];
+          vmulps acc6, vw0, [src.ptr + mid_idx * 4 + 384];
+          vmulps acc7, vw0, [src.ptr + mid_idx * 4 + 448];
+
+          lease j: u64 = 1;
+          lease ra_idx: u64 = mid_idx;
+          lease rb_idx: u64 = mid_idx;
+          while j <= radius {
+            ra_idx -= row_floats;
+            if ra_idx > src_lim128 {
+              break;
+            }
+            rb_idx += row_floats;
+            if rb_idx > src_lim128 {
+              break;
+            }
+            vbroadcastss vwj, [weights.ptr + j * 4];
+
+            vmovups t0, [src.ptr + ra_idx * 4];
+            vmovups t1, [src.ptr + ra_idx * 4 + 64];
+            vmovups t2, [src.ptr + ra_idx * 4 + 128];
+            vmovups t3, [src.ptr + ra_idx * 4 + 192];
+            vaddps t0, t0, [src.ptr + rb_idx * 4];
+            vaddps t1, t1, [src.ptr + rb_idx * 4 + 64];
+            vaddps t2, t2, [src.ptr + rb_idx * 4 + 128];
+            vaddps t3, t3, [src.ptr + rb_idx * 4 + 192];
+            vmulps t0, t0, vwj;
+            vmulps t1, t1, vwj;
+            vmulps t2, t2, vwj;
+            vmulps t3, t3, vwj;
+            vaddps acc0, acc0, t0;
+            vaddps acc1, acc1, t1;
+            vaddps acc2, acc2, t2;
+            vaddps acc3, acc3, t3;
+
+            vmovups t0, [src.ptr + ra_idx * 4 + 256];
+            vmovups t1, [src.ptr + ra_idx * 4 + 320];
+            vmovups t2, [src.ptr + ra_idx * 4 + 384];
+            vmovups t3, [src.ptr + ra_idx * 4 + 448];
+            vaddps t0, t0, [src.ptr + rb_idx * 4 + 256];
+            vaddps t1, t1, [src.ptr + rb_idx * 4 + 320];
+            vaddps t2, t2, [src.ptr + rb_idx * 4 + 384];
+            vaddps t3, t3, [src.ptr + rb_idx * 4 + 448];
+            vmulps t0, t0, vwj;
+            vmulps t1, t1, vwj;
+            vmulps t2, t2, vwj;
+            vmulps t3, t3, vwj;
+            vaddps acc4, acc4, t0;
+            vaddps acc5, acc5, t1;
+            vaddps acc6, acc6, t2;
+            vaddps acc7, acc7, t3;
+
+            j += 1;
           }
-          rb_idx += row_floats;
-          if rb_idx > src_lim128 {
-            break;
-          }
-          vbroadcastss vwj, [weights.ptr + j * 4];
 
-          vmovups t0, [src.ptr + ra_idx * 4];
-          vmovups t1, [src.ptr + ra_idx * 4 + 64];
-          vmovups t2, [src.ptr + ra_idx * 4 + 128];
-          vmovups t3, [src.ptr + ra_idx * 4 + 192];
-          vaddps t0, t0, [src.ptr + rb_idx * 4];
-          vaddps t1, t1, [src.ptr + rb_idx * 4 + 64];
-          vaddps t2, t2, [src.ptr + rb_idx * 4 + 128];
-          vaddps t3, t3, [src.ptr + rb_idx * 4 + 192];
-          vmulps t0, t0, vwj;
-          vmulps t1, t1, vwj;
-          vmulps t2, t2, vwj;
-          vmulps t3, t3, vwj;
-          vaddps acc0, acc0, t0;
-          vaddps acc1, acc1, t1;
-          vaddps acc2, acc2, t2;
-          vaddps acc3, acc3, t3;
-
-          vmovups t0, [src.ptr + ra_idx * 4 + 256];
-          vmovups t1, [src.ptr + ra_idx * 4 + 320];
-          vmovups t2, [src.ptr + ra_idx * 4 + 384];
-          vmovups t3, [src.ptr + ra_idx * 4 + 448];
-          vaddps t0, t0, [src.ptr + rb_idx * 4 + 256];
-          vaddps t1, t1, [src.ptr + rb_idx * 4 + 320];
-          vaddps t2, t2, [src.ptr + rb_idx * 4 + 384];
-          vaddps t3, t3, [src.ptr + rb_idx * 4 + 448];
-          vmulps t0, t0, vwj;
-          vmulps t1, t1, vwj;
-          vmulps t2, t2, vwj;
-          vmulps t3, t3, vwj;
-          vaddps acc4, acc4, t0;
-          vaddps acc5, acc5, t1;
-          vaddps acc6, acc6, t2;
-          vaddps acc7, acc7, t3;
-
-          j += 1;
+          vmovups [dst.ptr + mid_idx * 4], acc0;
+          vmovups [dst.ptr + mid_idx * 4 + 64], acc1;
+          vmovups [dst.ptr + mid_idx * 4 + 128], acc2;
+          vmovups [dst.ptr + mid_idx * 4 + 192], acc3;
+          vmovups [dst.ptr + mid_idx * 4 + 256], acc4;
+          vmovups [dst.ptr + mid_idx * 4 + 320], acc5;
+          vmovups [dst.ptr + mid_idx * 4 + 384], acc6;
+          vmovups [dst.ptr + mid_idx * 4 + 448], acc7;
+          mid_idx += 128;
         }
-
-        vmovups [dst.ptr + mid_idx * 4], acc0;
-        vmovups [dst.ptr + mid_idx * 4 + 64], acc1;
-        vmovups [dst.ptr + mid_idx * 4 + 128], acc2;
-        vmovups [dst.ptr + mid_idx * 4 + 192], acc3;
-        vmovups [dst.ptr + mid_idx * 4 + 256], acc4;
-        vmovups [dst.ptr + mid_idx * 4 + 320], acc5;
-        vmovups [dst.ptr + mid_idx * 4 + 384], acc6;
-        vmovups [dst.ptr + mid_idx * 4 + 448], acc7;
-        mid_idx += 128;
       }
     }
-  }
 
-  // Cleanup: 4 RGBA pixels (16 floats = 1 zmm)
-  if mid_end >= 16 {
-    lease lim16: u64 = mid_end - 16;
-    if src.len >= 16 {
-      lease src_lim16: u64 = src.len - 16;
+    // Cleanup: 4 RGBA pixels (16 floats = 1 zmm)
+    if mid_end >= 16 {
+      lease lim16: u64 = mid_end - 16;
       while mid_idx <= lim16 {
         vmulps acc0, vw0, [src.ptr + mid_idx * 4];
 
@@ -962,82 +965,85 @@ export proc mw_blur_v_mid_rgba_f32_fma_avx512(
 
   lease mid_idx: u64 = mid_start;
 
-  // Main loop: 32 RGBA pixels (128 floats = 8 zmm) per tile
-  if mid_end >= 128 {
-    lease lim128: u64 = mid_end - 128;
-    if src.len >= 128 {
-      lease src_lim128: u64 = src.len - 128;
-      while mid_idx <= lim128 {
-        vmulps acc0, vw0, [src.ptr + mid_idx * 4];
-        vmulps acc1, vw0, [src.ptr + mid_idx * 4 + 64];
-        vmulps acc2, vw0, [src.ptr + mid_idx * 4 + 128];
-        vmulps acc3, vw0, [src.ptr + mid_idx * 4 + 192];
-        vmulps acc4, vw0, [src.ptr + mid_idx * 4 + 256];
-        vmulps acc5, vw0, [src.ptr + mid_idx * 4 + 320];
-        vmulps acc6, vw0, [src.ptr + mid_idx * 4 + 384];
-        vmulps acc7, vw0, [src.ptr + mid_idx * 4 + 448];
+  // Take src_lim16 before the 128-float loop. Computed after it, the certificate
+  // loses `src_lim16 + 16 <= src.len` at the 16-float loop head and Lean rejects.
+  if src.len >= 16 {
+    lease src_lim16: u64 = src.len - 16;
 
-        lease j: u64 = 1;
-        lease ra_idx: u64 = mid_idx;
-        lease rb_idx: u64 = mid_idx;
-        while j <= radius {
-          ra_idx -= row_floats;
-          if ra_idx > src_lim128 {
-            break;
+    // Main loop: 32 RGBA pixels (128 floats = 8 zmm) per tile
+    if mid_end >= 128 {
+      lease lim128: u64 = mid_end - 128;
+      if src.len >= 128 {
+        lease src_lim128: u64 = src.len - 128;
+        while mid_idx <= lim128 {
+          vmulps acc0, vw0, [src.ptr + mid_idx * 4];
+          vmulps acc1, vw0, [src.ptr + mid_idx * 4 + 64];
+          vmulps acc2, vw0, [src.ptr + mid_idx * 4 + 128];
+          vmulps acc3, vw0, [src.ptr + mid_idx * 4 + 192];
+          vmulps acc4, vw0, [src.ptr + mid_idx * 4 + 256];
+          vmulps acc5, vw0, [src.ptr + mid_idx * 4 + 320];
+          vmulps acc6, vw0, [src.ptr + mid_idx * 4 + 384];
+          vmulps acc7, vw0, [src.ptr + mid_idx * 4 + 448];
+
+          lease j: u64 = 1;
+          lease ra_idx: u64 = mid_idx;
+          lease rb_idx: u64 = mid_idx;
+          while j <= radius {
+            ra_idx -= row_floats;
+            if ra_idx > src_lim128 {
+              break;
+            }
+            rb_idx += row_floats;
+            if rb_idx > src_lim128 {
+              break;
+            }
+            vbroadcastss vwj, [weights.ptr + j * 4];
+
+            vmovups t0, [src.ptr + ra_idx * 4];
+            vmovups t1, [src.ptr + ra_idx * 4 + 64];
+            vmovups t2, [src.ptr + ra_idx * 4 + 128];
+            vmovups t3, [src.ptr + ra_idx * 4 + 192];
+            vaddps t0, t0, [src.ptr + rb_idx * 4];
+            vaddps t1, t1, [src.ptr + rb_idx * 4 + 64];
+            vaddps t2, t2, [src.ptr + rb_idx * 4 + 128];
+            vaddps t3, t3, [src.ptr + rb_idx * 4 + 192];
+            vfmadd231ps acc0, t0, vwj;
+            vfmadd231ps acc1, t1, vwj;
+            vfmadd231ps acc2, t2, vwj;
+            vfmadd231ps acc3, t3, vwj;
+
+            vmovups t0, [src.ptr + ra_idx * 4 + 256];
+            vmovups t1, [src.ptr + ra_idx * 4 + 320];
+            vmovups t2, [src.ptr + ra_idx * 4 + 384];
+            vmovups t3, [src.ptr + ra_idx * 4 + 448];
+            vaddps t0, t0, [src.ptr + rb_idx * 4 + 256];
+            vaddps t1, t1, [src.ptr + rb_idx * 4 + 320];
+            vaddps t2, t2, [src.ptr + rb_idx * 4 + 384];
+            vaddps t3, t3, [src.ptr + rb_idx * 4 + 448];
+            vfmadd231ps acc4, t0, vwj;
+            vfmadd231ps acc5, t1, vwj;
+            vfmadd231ps acc6, t2, vwj;
+            vfmadd231ps acc7, t3, vwj;
+
+            j += 1;
           }
-          rb_idx += row_floats;
-          if rb_idx > src_lim128 {
-            break;
-          }
-          vbroadcastss vwj, [weights.ptr + j * 4];
 
-          vmovups t0, [src.ptr + ra_idx * 4];
-          vmovups t1, [src.ptr + ra_idx * 4 + 64];
-          vmovups t2, [src.ptr + ra_idx * 4 + 128];
-          vmovups t3, [src.ptr + ra_idx * 4 + 192];
-          vaddps t0, t0, [src.ptr + rb_idx * 4];
-          vaddps t1, t1, [src.ptr + rb_idx * 4 + 64];
-          vaddps t2, t2, [src.ptr + rb_idx * 4 + 128];
-          vaddps t3, t3, [src.ptr + rb_idx * 4 + 192];
-          vfmadd231ps acc0, t0, vwj;
-          vfmadd231ps acc1, t1, vwj;
-          vfmadd231ps acc2, t2, vwj;
-          vfmadd231ps acc3, t3, vwj;
-
-          vmovups t0, [src.ptr + ra_idx * 4 + 256];
-          vmovups t1, [src.ptr + ra_idx * 4 + 320];
-          vmovups t2, [src.ptr + ra_idx * 4 + 384];
-          vmovups t3, [src.ptr + ra_idx * 4 + 448];
-          vaddps t0, t0, [src.ptr + rb_idx * 4 + 256];
-          vaddps t1, t1, [src.ptr + rb_idx * 4 + 320];
-          vaddps t2, t2, [src.ptr + rb_idx * 4 + 384];
-          vaddps t3, t3, [src.ptr + rb_idx * 4 + 448];
-          vfmadd231ps acc4, t0, vwj;
-          vfmadd231ps acc5, t1, vwj;
-          vfmadd231ps acc6, t2, vwj;
-          vfmadd231ps acc7, t3, vwj;
-
-          j += 1;
+          vmovups [dst.ptr + mid_idx * 4], acc0;
+          vmovups [dst.ptr + mid_idx * 4 + 64], acc1;
+          vmovups [dst.ptr + mid_idx * 4 + 128], acc2;
+          vmovups [dst.ptr + mid_idx * 4 + 192], acc3;
+          vmovups [dst.ptr + mid_idx * 4 + 256], acc4;
+          vmovups [dst.ptr + mid_idx * 4 + 320], acc5;
+          vmovups [dst.ptr + mid_idx * 4 + 384], acc6;
+          vmovups [dst.ptr + mid_idx * 4 + 448], acc7;
+          mid_idx += 128;
         }
-
-        vmovups [dst.ptr + mid_idx * 4], acc0;
-        vmovups [dst.ptr + mid_idx * 4 + 64], acc1;
-        vmovups [dst.ptr + mid_idx * 4 + 128], acc2;
-        vmovups [dst.ptr + mid_idx * 4 + 192], acc3;
-        vmovups [dst.ptr + mid_idx * 4 + 256], acc4;
-        vmovups [dst.ptr + mid_idx * 4 + 320], acc5;
-        vmovups [dst.ptr + mid_idx * 4 + 384], acc6;
-        vmovups [dst.ptr + mid_idx * 4 + 448], acc7;
-        mid_idx += 128;
       }
     }
-  }
 
-  // Cleanup: 4 RGBA pixels (16 floats = 1 zmm)
-  if mid_end >= 16 {
-    lease lim16: u64 = mid_end - 16;
-    if src.len >= 16 {
-      lease src_lim16: u64 = src.len - 16;
+    // Cleanup: 4 RGBA pixels (16 floats = 1 zmm)
+    if mid_end >= 16 {
+      lease lim16: u64 = mid_end - 16;
       while mid_idx <= lim16 {
         vmulps acc0, vw0, [src.ptr + mid_idx * 4];
 

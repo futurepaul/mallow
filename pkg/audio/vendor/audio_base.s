@@ -331,13 +331,13 @@ mw_audio_rms_sum_sq_f32_base:
   test rsi, rsi
   je .L_mw_audio_rms_sum_sq_f32_base_bb1
   xor eax, eax
-  vmovd xmm0, eax
+  movq xmm0, rax
   xor eax, eax
-  vmovd xmm1, eax
+  movq xmm1, rax
   xor eax, eax
-  vmovd xmm2, eax
+  movq xmm2, rax
   xor eax, eax
-  vmovd xmm3, eax
+  movq xmm3, rax
   xor r9d, r9d
   cmp rsi, 4
   jb .L_mw_audio_rms_sum_sq_f32_base_bb8
@@ -378,7 +378,7 @@ mw_audio_rms_sum_sq_f32_base:
   ret
 .L_mw_audio_rms_sum_sq_f32_base_bb1:
   xor eax, eax
-  vmovd xmm0, eax
+  movq xmm0, rax
   ret
 .size mw_audio_rms_sum_sq_f32_base, .-mw_audio_rms_sum_sq_f32_base
 
@@ -407,9 +407,9 @@ mw_audio_fir_convolve_f32_base:
   cmp r15, rsi
   jae .L_mw_audio_fir_convolve_f32_base_bb10
   xor eax, eax
-  vmovd xmm0, eax
+  movq xmm0, rax
   xor eax, eax
-  vmovd xmm1, eax
+  movq xmm1, rax
   xor ebx, ebx
   mov r12, r15
   cmp r9, 4

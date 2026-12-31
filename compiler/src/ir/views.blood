@@ -16,8 +16,7 @@ priv fn lower_view(mut lo: ProcLowerer, args: Vec<mallow.syntax.ExprId>, sp: mal
         return parent
     }
     let low = lower_expr(mut lo, args[1])
-    let length = alloc_val(mut lo, "parent_len", .Prim(.U64), false)
-    emit_op(mut lo, .LoadLayoutField { dst: length, base: parent, layout_name: "fat_handle", field: "len", offset: 8 })
+    let length = handle_len(mut lo, parent)
     let high = if args.len() == 3 { lower_expr(mut lo, args[2]) } else { length }
     lo.cur_span = sp
     for v in [low, high] {
@@ -58,15 +57,236 @@ priv fn mutable_handle(ty: IrType) -> bool {
     ty is .Slice { is_mut: true, .. } | .Pool { is_mut: true, .. } | .Ptr { is_mut: true, .. }
 }
 
-// Inline from the expanded local definition in an isolated lexical environment.
+/// How a shared body receives a parameter.
+@derive(Copy, Eq)
+priv enum ViewShape {
+    Whole
+    Prefix  // s[0..hi], as the parent and `hi`
+    Suffix  // s[lo..], as the parent and `lo`
+    Window  // s[lo..hi], as the parent, `lo` and `hi`
+}
+
+/// One procedure body for every call that passes sub-slices in the same places.
+priv struct ViewProc {
+    callee: str
+    shape: Vec<ViewShape>
+    sig: FrozenProcSig
+}
+
+// A call that would inline more bodies than this, at all levels together, uses
+// shared ones. Smaller calls keep their inline form and its facts.
+priv const MAX_VIEW_COPIES: u32 = 64
+// The same for a call that cannot share. Its copies can double at every level.
+priv const MAX_NESTED_VIEWS: u32 = 512
+
+priv fn view_u64(mut lo: ProcLowerer, name: str) -> ValId { alloc_val(mut lo, name, .Prim(.U64), false) }
+
+priv fn handle_len(mut lo: ProcLowerer, base: ValId) -> ValId {
+    let dst = view_u64(mut lo, "parent_len")
+    emit_op(mut lo, .LoadLayoutField { dst, base, layout_name: "fat_handle", field: "len", offset: 8 })
+    let _ = lo.whole_lens.insert(dst.idx)
+    dst
+}
+
+// The words of a shared body: every parameter in place, then the bounds.
+priv fn view_params(sig: FrozenProcSig, shape: Vec<ViewShape>) -> Vec<FrozenParam> {
+    let out = sig.params.clone()
+    for i in 0..shape.len() {
+        let p = sig.params[i]
+        if shape[i] == .Suffix || shape[i] == .Window {
+            // The first cell of a pool view is an index of that pool.
+            let ty: IrType = if p.ty is .Pool { layout_name, .. } { .Index { repr: .U64, pool_layout: layout_name.clone() } } else { .Prim(.U64) }
+            out.push(FrozenParam { name: "${p.name}.lo", ty, span: p.span })
+        }
+        if shape[i] == .Prefix || shape[i] == .Window { out.push(FrozenParam { name: "${p.name}.hi", ty: .Prim(.U64), span: p.span }) }
+    }
+    out
+}
+
+priv fn takes_handle(sig: FrozenProcSig) -> bool { sig.params.any({ p => p.ty is .Slice { .. } | .Pool { .. } }) }
+
+// Bodies that inlining `name` creates if every slice or pool it gets is a view.
+priv fn view_copies(mut lo: ProcLowerer, name: str) -> u32 {
+    if lo.view_copies.get_cloned(name) is .Some(n) { return n }
+    lo.view_copies.insert(name.clone(), 1)
+    let total: u32 = 1
+    for i in 0..lo.module.procs.len() {
+        if lo.module.procs[i].name != name || lo.module.procs[i].kind is .Inline { continue }
+        for call in mallow.syntax.proc_calls(lo.module, lo.module.procs[i].body, false) {
+            if lo.index.proc_by_name.get_cloned(call.0) is .Some(pi) && takes_handle(lo.index.procs[pi]) {
+                total = total.saturating_add(view_copies(mut lo, call.0))
+            }
+        }
+        break
+    }
+    lo.view_copies.insert(name.clone(), total)
+    total
+}
+
+priv fn view_shape(lo: ProcLowerer, view: SliceView) -> ViewShape {
+    if view.len == view.hi { .Prefix } else if lo.whole_lens.contains(view.hi.idx) { .Suffix } else { .Window }
+}
+
+// A shared body sees only its own parameters, so two arguments may name the same
+// parent only if neither can write. A disjointness proof needs the inline form.
+priv fn view_proc_shape(lo: ProcLowerer, sig: FrozenProcSig, fuel: bool, args: Vec<ValId>) -> Option<Vec<ViewShape>> {
+    let bounded = lo.block_labels[0].starts_with("bounded(")
+    if fuel || lo.in_unsafe || (bounded && !(lo.target is .X86_64)) { return .None }
+    let shape: Vec<ViewShape> = []
+    let roots: Vec<Option<u32>> = []
+    let words: u64 = 0
+    for i in 0..args.len() {
+        let handle = sig.params[i].ty is .Slice { .. } | .Pool { .. }
+        words += if handle { 2 } else { 1 }
+        if lo.views.get_cloned(args[i].idx) is .Some(view) {
+            let kind = view_shape(lo, view)
+            // Lean relates `lo + i` to the parent on ARM64 only for a suffix.
+            if kind == .Window && lo.target is .Arm64 { return .None }
+            shape.push(kind)
+            words += if kind == .Window { 2 } else { 1 }
+            roots.push(.Some(view.parent.idx))
+        } else {
+            shape.push(.Whole)
+            let root = lo.parents.get_cloned(args[i].idx) ?? args[i]
+            roots.push(if handle { .Some(root.idx) } else { .None })
+        }
+        for j in 0..i {
+            if roots[i].is_some() && roots[i] == roots[j]
+                && (mutable_handle(sig.params[i].ty) || mutable_handle(sig.params[j].ty)) { return .None }
+        }
+    }
+    // ARM64 calls pass every word in a register.
+    if lo.target is .Arm64 && words > 8 { return .None }
+    .Some(shape)
+}
+
+priv fn view_atom(atom: PredAtom, sig: FrozenProcSig, shape: Vec<ViewShape>) -> Option<PredAtom> {
+    let .ParamLen(name) = atom else { return .Some(atom.clone()) }
+    for i in 0..shape.len() {
+        if sig.params[i].name != name { continue }
+        return match shape[i] {
+            .Whole => .Some(atom.clone())
+            .Prefix => .Some(.Param("$name.hi"))
+            .Suffix | .Window => .None
+        }
+    }
+    .None
+}
+
+priv fn request_view_proc(mut lo: ProcLowerer, sig: FrozenProcSig, shape: Vec<ViewShape>) -> str {
+    let name = "${sig.name}.view"
+    for s in shape { name.push(if s == .Whole { "0" } else if s == .Prefix { "1" } else if s == .Suffix { "2" } else { "3" }) }
+    if lo.view_procs.any({ v => v.sig.name == name }) { return name }
+    let promises: Vec<IrPred> = []
+    for pred in sig.ensures_preds {
+        let .Some(lhs) = view_atom(pred.lhs, sig, shape) else { continue }
+        let .Some(rhs) = view_atom(pred.rhs, sig, shape) else { continue }
+        promises.push(IrPred { lhs, op: pred.op, rhs, text: pred.text.clone() })
+    }
+    let own = sig.clone()
+    own.name = name.clone()
+    own.is_export = false
+    own.params = view_params(sig, shape)
+    own.ensures_clauses = promises.map { p => p.text.clone() }
+    own.ensures_preds = promises
+    lo.view_procs.push(ViewProc { callee: sig.name.clone(), shape: shape.clone(), sig: own })
+    name
+}
+
+// Each caller proves its bounds statically. The body tests them once more,
+// because Lean checks a private body on its own and needs evidence in the code.
+priv fn enter_view_proc(mut lo: ProcLowerer, shape: Vec<ViewShape>) {
+    lo.shared_body = !shape.is_empty()
+    for i in 0..shape.len() {
+        if shape[i] == .Whole { continue }
+        // Parameters are the first values, in order.
+        let name = lo.vals[i].name.clone()
+        let parent = lo.locals.get_cloned(name) ?? continue
+        let hi = handle_len(mut lo, parent)
+        if lo.locals.get_cloned("$name.hi") is .Some(v) {
+            check_order(mut lo, v, hi)
+            hi = v
+        }
+        let len = hi
+        let low = if lo.locals.get_cloned("$name.lo") is .Some(v) {
+            check_order(mut lo, v, hi)
+            len = view_u64(mut lo, "view_len")
+            emit_op(mut lo, .BinOp { dst: len, op: .Sub, lhs: hi, rhs: v })
+            v
+        } else {
+            let zero = view_u64(mut lo, "zero")
+            emit_op(mut lo, .Const { dst: zero, value: 0, float_text: "", ty: .Prim(.U64) })
+            zero
+        }
+        let dst = alloc_val(mut lo, name, val_type(lo, parent), false)
+        emit_op(mut lo, .Copy { dst, src: parent })
+        lo.views.insert(dst.idx, SliceView { parent, lo: low, hi, len })
+        lo.locals.insert(name, dst)
+    }
+}
+
+priv fn check_order(mut lo: ProcLowerer, a: ValId, b: ValId) {
+    let cond = alloc_val(mut lo, "view_ok", .Prim(.Bool), false)
+    emit_op(mut lo, .BinOp { dst: cond, op: .Le, lhs: a, rhs: b })
+    emit_op(mut lo, .CheckAssert { cond, is_static: false })
+}
+
+priv fn shared_view_call(
+    mut lo: ProcLowerer, sig: FrozenProcSig, shape: Vec<ViewShape>, args: Vec<ValId>, sp: mallow.diag.Span
+) -> ValId {
+    let actual: Vec<ValId> = []
+    let bounds: Vec<ValId> = []
+    lo.cur_span = sp
+    for a in args {
+        let .Some(view) = lo.views.get_cloned(a.idx) else { actual.push(a); continue }
+        actual.push(view.parent)
+        let kind = view_shape(lo, view)
+        // `view.lo` of a pool is a tagged word already, and a cast drops the tag.
+        if kind != .Prefix { bounds.push(if val_type(lo, view.lo) is .Prim(.U64) { view.lo } else { convert(mut lo, view.lo, .Prim(.U64)) }) }
+        if kind != .Suffix { bounds.push(convert(mut lo, view.hi, .Prim(.U64))) }
+    }
+    actual.append_move(move bounds)
+    let callee = request_view_proc(mut lo, sig, shape)
+    let dst = alloc_val(mut lo, "res", sig.ret_ty, false)
+    tag_value(mut lo, dst, sig.ret_distinct)
+    let out: Option<ValId> = if sig.ret_ty is .Prim(.Void) { .None } else { .Some(dst) }
+    emit_op(mut lo, .Call { dst: out, callee, args: actual })
+    dst
+}
+
+// A small tree of calls is inlined from the expanded local definition in an
+// isolated lexical environment. A large one calls a body that is lowered once.
 // No view can escape through the ordinary two-word ABI or an opaque import.
 priv fn view_call(mut lo: ProcLowerer, pi: u64, args: Vec<ValId>, sp: mallow.diag.Span) -> ValId {
     let sig = lo.index.procs[pi].clone()
-    let result = alloc_val(mut lo, "view_result", sig.ret_ty, false)
+    let body: Vec<mallow.syntax.StmtId> = []
+    let fuel = false
+    for pr in lo.module.procs {
+        if pr.name == sig.name { body = pr.body.clone(); fuel = pr.fuel.is_some(); break }
+    }
     if !(sig.kind is .Safe) || sig.is_extern || !sig.requires_preds.is_empty()
         || args.len() != sig.params.len() || lo.view_stack.contains(sig.name) {
+        let result = alloc_val(mut lo, "view_result", sig.ret_ty, false)
         lo.diags.push(mallow.diag.Diag.at("E0341", sp, "a sub-slice requires a non-recursive local safe procedure without requires clauses"))
         return result
+    }
+    let copies = view_copies(mut lo, sig.name)
+    if copies > (if lo.shared_body { 1 } else { MAX_VIEW_COPIES }) && view_proc_shape(lo, sig, fuel, args) is .Some(shape) {
+        return shared_view_call(mut lo, sig, shape, args, sp)
+    }
+    let result = alloc_val(mut lo, "view_result", sig.ret_ty, false)
+    if lo.view_stack.is_empty() {
+        lo.nested_views = 0
+    } else {
+        lo.nested_views += 1
+        if lo.nested_views > MAX_NESTED_VIEWS {
+            if lo.nested_views == MAX_NESTED_VIEWS + 1 {
+                lo.diags.push(mallow.diag.Diag.with_help("E0341", sp,
+                    "a sub-slice argument would copy more than $MAX_NESTED_VIEWS nested calls into one procedure",
+                    "calls with two sub-slices of one parent, and on arm64 with `s[lo..hi]`, cannot share a procedure body. Pass the whole slice and the bounds instead"))
+            }
+            return result
+        }
     }
     lo.cur_span = sp
     emit_op(mut lo, .ViewCall { callee: sig.name.clone(), args: args.clone() })
@@ -77,10 +297,6 @@ priv fn view_call(mut lo: ProcLowerer, pi: u64, args: Vec<ValId>, sp: mallow.dia
             if a.parent != b.parent || !(mutable_handle(sig.params[i].ty) || mutable_handle(sig.params[j].ty)) { continue }
             emit_op(mut lo, .ViewCheck { lhs: a.hi, rhs: b.lo, strict: false, alternative: .Some((b.hi, a.lo)) })
         }
-    }
-    let body: Vec<mallow.syntax.StmtId> = []
-    for pr in lo.module.procs {
-        if pr.name == sig.name { body = pr.body.clone(); break }
     }
     let saved = std.mem.replace(mut lo.locals, Map.new())
     let slots = std.mem.replace(mut lo.slot_by_name, Map.new())

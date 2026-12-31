@@ -257,6 +257,8 @@ priv fn private_requirements(mut entry: CertAbs, pr: mallow.ir.IrProc) {
 // Longest run of derived invariants. Lean's derived states keep every fact, so
 // a pruned explicit state has to cut long straight-line code.
 const CERT_MAX_DERIVED_RUN: u64 = 32
+// Each round recomputes the states after the branches found so far.
+const CERT_MAX_SPLIT_ROUNDS: u32 = 4
 
 /// Result of abstract interpretation. The wire encoder consumes exactly
 /// these states and edge hints. Caller slots and intervals are implicit.
@@ -591,10 +593,14 @@ priv fn build_proc_cert(
     }
     let result = results.get_cloned(pr.name) ?? .None
 
+    // Branches whose flags name the compared value apart from its register.
+    let split: Vec<bool> = Vec.filled(n, false)
+    let split_rounds: u32 = 0
+
     // Forward fixpoint over PCs 0..n-1 (deduplicated FIFO queue for rapid nested-loop convergence)
     let invs: Vec<Option<CertAbs>> = Vec.filled(n, .None)
     let visits: Vec<u32> = Vec.filled(n, 0u32)
-    invs[0] = .Some(entry)
+    invs[0] = .Some(entry.clone())
     let worklist: Vec<u64> = [0]
     let in_wl: Vec<bool> = Vec.filled(n, false)
     if n > 0 { in_wl[0] = true }
@@ -606,11 +612,44 @@ priv fn build_proc_cert(
     let recheck = false
     while true {
         if wl_head == worklist.len() {
-            if !recheck { break }
-            recheck = false
-            for pc in 0..n {
-                if invs[pc].is_some() && succ_list[pc].any({ t => pred_count[t] > 1 }) { in_wl[pc] = true; worklist.push(pc) }
+            if recheck {
+                recheck = false
+                for pc in 0..n {
+                    if invs[pc].is_some() && succ_list[pc].any({ t => pred_count[t] > 1 }) { in_wl[pc] = true; worklist.push(pc) }
+                }
+                continue
             }
+            // Only a converged state tells an impossible edge from the first
+            // pass over a loop counter.
+            let stale: Vec<bool> = Vec.filled(n, false)
+            let found: Vec<u64> = []
+            if split_rounds < CERT_MAX_SPLIT_ROUNDS {
+                for pc in 0..n {
+                    if split[pc] || !(insns[pc] is .Jcc { .. }) { continue }
+                    if insns[pc] is .Jcc { cond, .. } && invs[pc] is .Some(st) && forgets_bound(st, cond) {
+                        split[pc] = true
+                        anchor[pc] = true
+                        found.push(pc)
+                    }
+                }
+            }
+            if found.is_empty() { break }
+            split_rounds += 1
+            // Joins never regain a bound, so recompute all that follows.
+            while !found.is_empty() {
+                let pc = found.pop() ?? break
+                if stale[pc] { continue }
+                stale[pc] = true
+                visits[pc] = 0
+                invs[pc] = if pc == 0 { .Some(entry.clone()) } else { .None }
+                for t in succ_list[pc] { found.push(t) }
+            }
+            worklist = []
+            wl_head = 0
+            for pc in 0..n {
+                if invs[pc].is_some() && (pc == 0 || succ_list[pc].any({ t => stale[t] })) { in_wl[pc] = true; worklist.push(pc) }
+            }
+            budget = n.to_u32() * 128 + 4096
             continue
         }
         if budget == 0 {
@@ -643,6 +682,7 @@ priv fn build_proc_cert(
                 if plain.diffs != sc.1.diffs { anchor[tgt] = true }
             }
             let post = if anchor[tgt] { prune_cert_abs(move sc.1, result) } else { move sc.1 }
+            if split[tgt] { post = split_compared(move post) }
             let changed = false
             match invs[tgt].clone() {
                 .None => {
@@ -846,6 +886,34 @@ priv fn add_cert_path(mut edges: Vec<(CertDiff, u32)>, edge: CertDiff, hops: u32
         }
     }
     edges.push((edge, hops))
+}
+
+/// One side of this branch contradicts what is known about the compared value.
+/// Lean has no unreachable state: it moves the bound to the tested constant, and
+/// the next join would keep that weaker bound (`len >= 16`, then `len > 0`).
+priv fn forgets_bound(st: CertAbs, cond: mallow.isa.MachCond) -> bool {
+    let .CmpImm { w, lhs, imm } = st.flags else { return false }
+    let known = get_cert_iv(st, lhs)
+    if !(w is .W64) && (!(w is .W32) || known.hi > 0xFFFF_FFFFu64) { return false }
+    !refine_imm(w, known, cond, imm).subsumed_by(known) || !refine_imm(w, known, cond.neg(), imm).subsumed_by(known)
+}
+
+/// Let the flags name the compared value by its own ID. The branch then refines
+/// that copy, and registers and capabilities keep the old bounds. The other side
+/// of such a branch adds nothing to them. The renaming maps the copy back.
+priv fn split_compared(move cur: CertAbs) -> CertAbs {
+    let st = cur
+    let .CmpImm { w, lhs, imm } = st.flags else { return st }
+    let copy = st.next_val
+    st.next_val += 1
+    st.flags = .CmpImm { w, lhs: copy, imm }
+    if st.ivs.get_cloned(lhs) is .Some(iv) { st.ivs.insert(copy, iv) }
+    if st.tnums.get_cloned(lhs) is .Some(tn) { st.tnums.insert(copy, tn) }
+    for sm in st.sums.clone() {
+        if sm.a == lhs { st.sums.push(CertSum { a: copy, b: sm.b, sum: sm.sum }) }
+        if sm.b == lhs { st.sums.push(CertSum { a: sm.a, b: copy, sum: sm.sum }) }
+    }
+    st
 }
 
 /// Every fact of `tgt` holds in `src` as is, under the same value IDs. Lean
@@ -1529,6 +1597,26 @@ priv fn signed_pair(w: mallow.isa.MachWidth, a: CertIv, b: CertIv, strict: bool)
     (a, b, false)
 }
 
+// The bounds of a value `liv` once `cmp value, raw` satisfied `cond`.
+priv fn refine_imm(w: mallow.isa.MachWidth, liv: CertIv, cond: mallow.isa.MachCond, raw: u64) -> CertIv {
+    let imm = if w is .W32 { raw & 0xFFFF_FFFFu64 } else { raw }
+    match cond {
+        .LtU => CertIv.refine_lt(liv, imm)
+        .LeU => CertIv.refine_le(liv, imm)
+        .GtU => CertIv.refine_gt(liv, imm)
+        .GeU => CertIv.refine_ge(liv, imm)
+        .Eq => CertIv.singleton(imm)
+        .Ne => {
+            if imm == 0 { liv.refine_ge(1) }
+            else if imm == mallow.ir.scalar_mask(w.bits().to_u64()) { liv.refine_lt(imm) }
+            else { liv }
+        }
+        .LtS | .LeS => signed_pair(w, liv, CertIv.singleton(imm), cond is .LtS).0
+        .GtS | .GeS => signed_pair(w, CertIv.singleton(imm), liv, cond is .GtS).1
+        .Sign | .NotSign => liv
+    }
+}
+
 priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bool, propagate_len: bool) -> CertAbs {
     let st = cur
     let eff = if taken { cond } else { cond.neg() }
@@ -1566,21 +1654,7 @@ priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bo
             let liv = get_cert_iv(st, lhs)
             let fits = (w is .W64) || ((w is .W32) && liv.hi <= 0xFFFF_FFFFu64)
             if fits {
-                let new_iv = match eff {
-                    .LtU => CertIv.refine_lt(liv, imm)
-                    .LeU => CertIv.refine_le(liv, imm)
-                    .GtU => CertIv.refine_gt(liv, imm)
-                    .GeU => CertIv.refine_ge(liv, imm)
-                    .Eq => CertIv.singleton(imm)
-                    .Ne => {
-                        if imm == 0 { liv.refine_ge(1) }
-                        else if imm == mallow.ir.scalar_mask(w.bits().to_u64()) { liv.refine_lt(imm) }
-                        else { liv }
-                    }
-                    .LtS | .LeS => signed_pair(w, liv, CertIv.singleton(imm), eff is .LtS).0
-                    .GtS | .GeS => signed_pair(w, CertIv.singleton(imm), liv, eff is .GtS).1
-                    .Sign | .NotSign => liv
-                }
+                let new_iv = refine_imm(w, liv, eff, raw)
                 if new_iv != CertIv.full() {
                     st.ivs.insert(lhs, new_iv)
                 }

@@ -39,6 +39,12 @@ priv struct ProcLowerer {
     views: Map<u32, SliceView> = Map.new()
     parents: Map<u32, ValId> = Map.new()
     view_stack: Vec<str> = []
+    // Shared bodies requested by calls with a sub-slice, see `views.blood`.
+    view_procs: Vec<ViewProc> = []
+    whole_lens: Set<u32> = Set.new()
+    view_copies: Map<str, u32> = Map.new()
+    shared_body: bool = false
+    nested_views: u32 = 0
     completions: Vec<(str, str)> = []
     float_exprs: Map<u32, (u64, u64)> = Map.new()
     nominal: DistinctValues = DistinctValues {}
@@ -119,13 +125,32 @@ pub fn lower_module(
 
     let ir_procs: Vec<IrProc> = []
     let distinct_values: Map<str, DistinctValues> = Map.new()
+    let view_procs: Vec<ViewProc> = []
     for pr in m.procs {
         if pr.kind is .Inline {
             continue
         }
         let proc_target: mallow.syntax.TargetArch = if pr.kind is .Gpu { .Ptx } else { target.model() }
-        let lowered_proc = lower_proc(m, env, idx, pr, proc_target, mut distinct_values, mut diags)
+        let lowered_proc = lower_proc(m, env, idx, pr, proc_target, [], mut view_procs, mut distinct_values, mut diags)
         ir_procs.push(move lowered_proc)
+    }
+    // Lowering a shared body can request further ones. Each name appears once.
+    let next: u64 = 0
+    while next < view_procs.len() {
+        let view = view_procs[next].clone()
+        next += 1
+        let sig = view.sig.clone()
+        sig.id = idx.procs.len().to_u32()
+        idx.proc_by_name.insert(sig.name.clone(), idx.procs.len())
+        for pr in m.procs {
+            if pr.name != view.callee { continue }
+            let decl = pr.clone()
+            decl.name = sig.name.clone()
+            decl.is_export = false
+            idx.procs.push(move sig)
+            ir_procs.push(lower_proc(m, env, idx, decl, target.model(), view.shape, mut view_procs, mut distinct_values, mut diags))
+            break
+        }
     }
 
     // Only x86 has a whole-module fuel proof. Diagnose opaque or unsafe
@@ -170,10 +195,10 @@ pub fn lower_module(
         }
     }
 
-    // Folded `const` arguments are now operands. They are not declarations, so
-    // keep them out of bindings and lints.
+    // Folded `const` arguments and private names are now operands. They are not
+    // declarations, so keep them out of bindings and lints.
     for c in m.consts {
-        if !c.name.starts_with(mallow.syntax.FOLDED_CONST) { continue }
+        if !c.name.starts_with(mallow.syntax.FOLDED_CONST) && !c.name.starts_with(mallow.syntax.PRIVATE_NAME) { continue }
         let _ = idx.consts.remove(c.name)
         let _ = idx.const_types.remove(c.name)
         let _ = idx.unsigned_consts.remove(c.name)
@@ -248,6 +273,8 @@ priv fn lower_proc(
     idx: ModuleIndex,
     pr: mallow.syntax.ProcDecl,
     target: mallow.syntax.TargetArch,
+    view_shape: Vec<ViewShape>,
+    mut view_procs: Vec<ViewProc>,
     mut distinct_values: Map<str, DistinctValues>,
     mut out_diags: Vec<mallow.diag.Diag>
 ) -> IrProc {
@@ -324,7 +351,10 @@ priv fn lower_proc(
     }
 
     // Lower body statements
+    lo.view_procs = std.mem.replace(mut view_procs, [])
+    enter_view_proc(mut lo, view_shape)
     lower_stmts(mut lo, pr.body)
+    view_procs = std.mem.replace(mut lo.view_procs, [])
 
     // Lean sees no body for a procedure that contains unsafe code.
     if lo.has_unsafe_block && pr.params.any({ p => p.is_secret || p.is_volatile }) {

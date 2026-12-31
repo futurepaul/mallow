@@ -301,6 +301,48 @@ priv fn live_on_entry(pr: mallow.ir.IrProc) -> Vec<Set<u32>> {
     live
 }
 
+/// Drop every difference that only concerns values dead on entry. A bound between
+/// two kept nodes may exist only through a dropped one (`4096 <= n`, `n = len`),
+/// so state it first. The replay proves it from the full state by the same steps.
+priv fn project_live(st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u32, u64>, live: Set<u32>) -> Dbm {
+    // A later branch on a stored condition still refines its operands.
+    let keep = live.clone()
+    let work = live.items_view().to_vec()
+    while !work.is_empty() {
+        let v = work.pop() ?? break
+        if !(pr.vals[v.to_u64()].ty is .Prim(.Bool)) { continue }
+        let .Some(oi) = def_op.get_cloned(v) else { continue }
+        for x in pr.ops[oi].inputs() { if keep.insert(x) { work.push(x) } }
+    }
+    for sum in st.limits {
+        if keep.contains(sum.limit) { let _ = keep.insert(sum.offset); let _ = keep.insert(sum.length) }
+    }
+
+    let g = st.dbm
+    let out = Dbm.empty()
+    let through: Vec<DbmEdge> = []
+    for e in g.edges {
+        if e.lhs < LEN_NODE_BASE && !keep.contains(e.lhs) { continue }
+        if e.rhs >= LEN_NODE_BASE || keep.contains(e.rhs) {
+            out.edges.push(e)
+            continue
+        }
+        let i = lower_bound_lhs(g, e.rhs)
+        while i < g.edges.len() && g.edges[i].lhs == e.rhs {
+            let f = g.edges[i]
+            i += 1
+            if f.rhs == e.lhs || (f.rhs < LEN_NODE_BASE && !keep.contains(f.rhs)) { continue }
+            if checked_add_i64(e.bound, f.bound) is .Some(bound) {
+                through.push(DbmEdge { lhs: e.lhs, rhs: f.rhs, bound })
+            }
+        }
+    }
+    through.sort_by { a, b => a.lhs.cmp(b.lhs).then(a.rhs.cmp(b.rhs)).then(a.bound.cmp(b.bound)) }
+    through.dedup_by { a, b => a.lhs == b.lhs && a.rhs == b.rhs }
+    merge_edges(mut out, through)
+    out
+}
+
 /// UNTRUSTED worklist + loop-header widening pass synthesizing candidate `BlockInv`s & `pdom`.
 /// Any mistake here is guaranteed to be caught by the straight-line trusted kernel `check.blood`!
 pub fn infer_proc_invs(
@@ -385,23 +427,21 @@ pub fn infer_proc_invs(
             let dst_bi = edge.to.idx.to_u64()
             let refined = apply_edge_transfer(st, pr, edge, def_op, pdom)
             if refined.dbm.is_bottom { continue }
-            // Sequential phi substitutions can otherwise fill the 4096-edge
-            // budget with dead temporaries and crowd out the next back-edge.
+            // Dead temporaries of a long procedure can otherwise fill the budget
+            // of `Dbm.add` and crowd out relations between values still in use.
             // Drop facts only during discovery. Replay checks the projection.
-            if refined.dbm.edges.len() >= DBM_EDGE_LIMIT * 3 / 4 {
-                if live.is_empty() { live = live_on_entry(pr) }
-                let keep = live[dst_bi]
-                refined.dbm.edges = refined.dbm.edges.filter { e =>
-                    (e.lhs >= LEN_NODE_BASE || keep.contains(e.lhs))
-                        && (e.rhs >= LEN_NODE_BASE || keep.contains(e.rhs))
-                }
-            }
+            // From then on project every state of the procedure. A join compares
+            // direct edges, so both sides must state a bound in the same way.
+            if live.is_empty() && refined.dbm.edges.len() >= DBM_GENERAL_LIMIT { live = live_on_entry(pr) }
+            if !live.is_empty() { refined.dbm = project_live(refined, pr, def_op, live[dst_bi]) }
 
             let updated = false
             if invs[dst_bi] is .Some(prev) {
                 if !BlockInv.subsumed_by(refined, prev) {
                     visits[dst_bi] += 1
-                    let merged = merge_block_inv(prev, refined, headers[dst_bi] && visits[dst_bi] >= 2)
+                    let old = prev.clone()
+                    if !live.is_empty() { old.dbm = project_live(old, pr, def_op, live[dst_bi]) }
+                    let merged = merge_block_inv(old, refined, headers[dst_bi] && visits[dst_bi] >= 2)
                     invs[dst_bi] = .Some(move merged)
                     updated = true
                 }

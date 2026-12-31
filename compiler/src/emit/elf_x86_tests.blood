@@ -3762,3 +3762,125 @@ test "bounded x86 calls keep fuel through a tail jump and a helper that borrows 
             """)?
     }
 }
+
+test "an inline procedure reads its own module's constants" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "main.mlw", src: """
+                target x86_64;
+                import "lib.mlw";
+                const FACTOR: u32 = 50;
+                inline proc helper(x: u32) -> u32 { return x + 1000; }
+                export proc scaled(x: u32) -> u32 { return scale(x); }
+                export proc helped(x: u32) -> u32 { return help(x); }
+                export proc ours(x: u32) -> u32 { return helper(x) * FACTOR; }
+                """ }
+            mallow.verify.WorkspaceSource { path: "lib.mlw", src: """
+                target x86_64;
+                const FACTOR: u32 = 2;
+                inline proc helper(x: u32) -> u32 { return x + 1; }
+                export inline proc scale(x: u32) -> u32 { return x * FACTOR; }
+                export inline proc help(x: u32) -> u32 { return helper(x); }
+                """ }
+        ], .None)
+        assert ws.diags.is_empty()
+        let ir = ws.modules[0].ir
+        link_and_run(lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?, """
+            extern uint32_t scaled(uint32_t), helped(uint32_t), ours(uint32_t);
+            int main(void) {
+                if (scaled(7) != 14) return 1;
+                if (helped(7) != 8) return 2;
+                return ours(7) != 50350;
+            }
+            """)?
+
+        // A local of the caller is not the constant of the body either.
+        link_and_run(verified_probe("""
+            target x86_64;
+            const FACTOR: u32 = 2;
+            inline proc scale(x: u32) -> u32 { return x * FACTOR; }
+            inline proc twice(x: u32) -> u32 { return scale(scale(x)); }
+            export proc local(x: u32) -> u32 { lease FACTOR: u32 = 50; return twice(x) + FACTOR; }
+            export proc param(FACTOR: u32) -> u32 { return scale(FACTOR) + FACTOR; }
+            """)?, """
+            extern uint32_t local(uint32_t), param(uint32_t);
+            int main(void) { return local(7) != 78 || param(7) != 21; }
+            """)?
+    }
+}
+
+test "certified x86 keeps a vector lease apart from an endless loop" {
+    provide { mallow.verify.MwCert } {
+        let _ = verified_probe("""
+            target x86_64(+avx2);
+            layout S { fuel: u64 }
+            export proc f(mem: mut slice<u8>, x: u32, s: mut ptr<S>) {
+                if mem.len < 16 { return; }
+                lease vt: v128;
+                if x == 0 {
+                    vmovd vt, x; vmovd [mem.ptr + 0], vt;
+                    loop { if s.fuel == 0 { return; } s.fuel -= 1; }
+                }
+                vmovd vt, x; vmovd [mem.ptr + 4], vt;
+            }
+            """)?
+    }
+}
+
+test "certified x86 keeps a bound across a weaker test, in registers, calls and indices" {
+    provide { mallow.verify.MwCert } {
+        for body in [
+            "if mem.len < 16 { return 0; } lease x: u64 = 0; if mem.len > 0 { x = u64(mem[0]); } lease v: v128; vmovq v, x; vmovdqu [mem.ptr + 0], v; return x;",
+            "if mem.len < 16 { return 0; } lease x: u64 = 0; if mem.len > 0 { x = u64(mem[0]); } return g(mem, x) + u64(mem[15]);",
+            "if mem.len < 8 || i >= 8 { return 0; } lease x: u64 = 0; if i < 100 { x = 1; } return u64(mem[i]) + x;",
+        ] {
+            let _ = verified_probe("""
+                target x86_64(+avx2);
+                proc g(mem: mut slice<u8>, x: u64) -> u64 { if mem.len > 0 { mem[0] = u8(x); } return x + 1; }
+                export proc f(mem: mut slice<u8>, i: u64) -> u64 { $body }
+                """)?
+        }
+    }
+}
+
+test "certified x86 many accesses behind one length test" {
+    provide { mallow.verify.MwCert } { let _ = verified_probe(mallow.verify.many_accesses_probe(340, 4096))? }
+}
+
+test "a shared sub-slice body certifies and computes the same as every inlined copy" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for (body, top, base) in [
+            ("if u64(i) < md.len { md[i] = md[i] + 1; return i + 1; } return 3;", "md[0..n]", "md, n"),
+            ("if u64(i) < md.len { md[i] = md[i] + 1; return i + 1; } return 3;", "md[n..]", "md + n, 8192 - n"),
+            ("if u64(i) < md.len { md[i] = md[i] + 1; return i + 1; } return 3;", "md[n - 5..n]", "md + n - 5, 5"),
+        ] {
+            let src = mallow.verify.diamond_probe(8, "x86_64", body, top).replace("n > md.len", "n > md.len || n < 5")
+            let c = mallow.ir.compile_to_ir(src, .None)
+            assert c.diags.is_empty() && c.ir.procs.len() < 24
+            let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            // Only the entry of a shared body tests a bound at run time.
+            assert v.diags.is_empty() && v.total_checks > v.elided_checks
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let cert = serialize_lean_cert(c.ir, xm, .Inproc)?
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            assert mallow.verify.check_object_wire_inproc(policy, cert.cert_wire, deterministic_object(xm)?) is .Ok
+            link_and_run(xm, """
+                extern uint32_t top(uint32_t *, uint64_t, uint64_t, uint32_t);
+                static uint32_t got[8192], want[8192];
+                static uint32_t p(int k, uint32_t *md, uint64_t len, uint32_t i) {
+                    if (k == 0) { if (i < len) { md[i]++; return i + 1; } return 3; }
+                    uint32_t a = p(k - 1, md, len, i), b = p(k - 1, md, len, a);
+                    return a + b;
+                }
+                static uint32_t ref(uint32_t *md, uint64_t n, uint32_t i) { return p(8, $base, i); }
+                int main(void) {
+                    uint64_t ns[] = {5, 6, 4096, 8192};
+                    for (int k = 0; k < 4; ++k) for (uint32_t i = 0; i < 12; ++i)
+                        if (top(got, 8192, ns[k], i) != ref(want, ns[k], i)) return 1;
+                    for (int i = 0; i < 8192; ++i) if (got[i] != want[i]) return 2;
+                    return top(got, 8191, 5, 0) || top(got, 8192, 8193, 0);
+                }
+                """)?
+        }
+    }
+}

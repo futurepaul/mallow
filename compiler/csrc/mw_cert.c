@@ -9,6 +9,8 @@ extern void lean_initialize_runtime_module(void);
 // Lean.Shell.Internal.setThreadStackSize in the pinned 4.37 runtime.
 extern lean_obj_res lean_internal_set_thread_stack_size(size_t bytes);
 extern lean_obj_res initialize_mallow_x2dcert_MallowCert(uint8_t builtin);
+extern lean_obj_res initialize_mallow_x2dcert_MallowCert_Spirv_Ffi(uint8_t builtin);
+extern lean_obj_res mw_lean_encode_spirv(lean_obj_arg, lean_obj_arg);
 extern uint32_t mw_lean_certify_wire(lean_obj_arg bytes);
 extern uint32_t mw_lean_certify_wire_with_policy(lean_obj_arg policy, lean_obj_arg cert);
 extern uint32_t mw_lean_certify_object_with_policy(lean_obj_arg policy, lean_obj_arg wire,
@@ -21,6 +23,8 @@ typedef lean_obj_res object_explain(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 extern object_check mw_lean_check_arm64_object, mw_lean_check_wasm_object, mw_lean_check_ptx;
 extern object_explain mw_lean_explain_object_with_policy, mw_lean_explain_arm64_object,
                       mw_lean_explain_wasm_object, mw_lean_explain_ptx;
+extern object_check mw_lean_check_spirv_object;
+extern object_explain mw_lean_explain_spirv_object;
 extern lean_obj_res mw_lean_explain_wire_with_policy(lean_obj_arg, lean_obj_arg);
 
 // Only retain a bounded copy. No Lean references survive a call.
@@ -62,6 +66,11 @@ static void init_checker(void) {
     lean_object *result = initialize_mallow_x2dcert_MallowCert(1);
     int ok = lean_io_result_is_ok(result);
     lean_dec_ref(result);
+    if (ok) {
+        result = initialize_mallow_x2dcert_MallowCert_Spirv_Ffi(1);
+        ok = lean_io_result_is_ok(result);
+        lean_dec_ref(result);
+    }
     if (ok) {
         lean_io_mark_end_initialization();
         atomic_store(&init_status, OK);
@@ -146,6 +155,30 @@ uint32_t mw_cert_check_wasm_object(const uint8_t *pol, size_t pol_len,
                                    const uint8_t *obj, size_t obj_len) {
     return check_object(mw_lean_check_wasm_object, mw_lean_explain_wasm_object,
                         pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+uint32_t mw_cert_check_spirv_object(const uint8_t *pol, size_t pol_len,
+                                    const uint8_t *cert, size_t cert_len,
+                                    const uint8_t *obj, size_t obj_len) {
+    return check_object(mw_lean_check_spirv_object, mw_lean_explain_spirv_object,
+                        pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+// Assemble only. The caller must separately certify the returned bytes.
+uint32_t mw_cert_encode_spirv(const uint8_t *pol, size_t pol_len,
+                              const uint8_t *cert, size_t cert_len,
+                              uint8_t *dest, size_t capacity) {
+    error_len = 0;
+    if (!pol || !cert || !dest || pol_len > 32768 || cert_len > 32768 || !checker_ready()) return 0;
+    lean_object *bytes = mw_lean_encode_spirv(copy_bytes(pol, pol_len), copy_bytes(cert, cert_len));
+    size_t n = lean_sarray_size(bytes);
+    if (n > capacity || n > 131072) n = 0;
+    if (n) memcpy(dest, lean_sarray_cptr(bytes), n);
+    lean_dec(bytes);
+    if (!n)
+        save_error(mw_lean_explain_spirv_object(copy_bytes(pol, pol_len), copy_bytes(cert, cert_len),
+                                               lean_alloc_sarray(1, 0, 0)));
+    return (uint32_t)n;
 }
 
 uint32_t mw_cert_check_ptx(const uint8_t *pol, size_t pol_len,

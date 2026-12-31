@@ -1,0 +1,354 @@
+namespace mallow.emit
+
+/// One Vulkan compute entry. Descriptor set zero follows ABI parameter
+/// order. The host must satisfy the source length requirements in SPP1.
+pub struct SpirvArtifact {
+    pub entry: str
+    pub policy: Vec<u8>
+    pub cert: Vec<u8>
+    pub spv: Vec<u8>
+}
+
+priv struct SpvError { message: str }
+
+priv fn spv_require(ok: bool, message: str) fails { SpvError } {
+    if !ok { fail SpvError { message: message.clone() } }
+}
+
+priv fn spv_words(mut wire: std.bytes.Bytes, words: Vec<u32>) {
+    for w in words { wire.push_u32_le(w) }
+}
+
+// Only a frozen source contract can relate two descriptor lengths.
+priv fn spv_at_least(pr: mallow.ir.IrProc, binding: u64) -> u32 {
+    let name = pr.abi_params[binding].name
+    for pred in pr.requires_preds {
+        if pred.lhs is .ParamLen(a) && pred.rhs is .ParamLen(b) {
+            for i in 0..pr.abi_params.len() {
+                let other = pr.abi_params[i].name
+                if (a == name && b == other && pred.op is .Ge | .Eq)
+                    || (b == name && a == other && pred.op is .Le | .Eq) {
+                    return i.to_u32()
+                }
+            }
+        }
+    }
+    binding.to_u32()
+}
+
+priv fn spv_policy(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Vec<u8> fails { SpvError } {
+    spv_require(pr.workgroup_size > 0 && pr.workgroup_size <= 1024, "expected workgroup(1..1024)")?
+    let w = std.bytes.Bytes.new()
+    w.push_str("SPP1")
+    w.push_u32_le(pr.name.len().to_u32())
+    for i in 0..pr.name.len() { w.push_u32_le(pr.name.byte(i).to_u32()) }
+    spv_words(mut w, [pr.workgroup_size, pr.abi_params.len().to_u32()])
+    for k in 0..pr.abi_params.len() {
+        let p = pr.abi_params[k]
+        let .Buffer { elem_label, elem_size, is_mut } = p.ty else {
+            fail SpvError { message: "expected storage buffer parameter '${p.name}'" }
+        }
+        spv_words(mut w, [if is_mut { 1 } else { 0 }, spv_at_least(pr, k), elem_size])
+        if elem_label == "u32" || elem_label == "f32" {
+            spv_words(mut w, [0, 1, if elem_label == "u32" { 0 } else { 1 }, 0])
+        } else {
+            let .Some(li) = idx.layout_by_name.get_cloned(elem_label) else {
+                fail SpvError { message: "unsupported buffer element '$elem_label'" }
+            }
+            let layout = idx.layouts[li]
+            spv_require(!layout.contains_ptr && layout.size == elem_size, "invalid storage layout")?
+            spv_words(mut w, [1, layout.fields.len().to_u32()])
+            for f in layout.fields {
+                spv_require(f.ty is .Prim(.U32 | .F32) && f.size == 4, "expected u32/f32 field '${f.name}'")?
+                spv_words(mut w, [if f.ty is .Prim(.U32) { 0 } else { 1 }, f.offset])
+            }
+        }
+    }
+    w.push_u32_le(pr.slots.len().to_u32())
+    for slot in pr.slots {
+        let .Array { elem_label: "u32", count, .. } = slot.ty else {
+            fail SpvError { message: "expected a shared u32 array" }
+        }
+        spv_require(slot.is_shared && slot.size == count * 4, "invalid shared array")?
+        w.push_u32_le(count)
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+priv struct SpvBuilder {
+    pr: mallow.ir.IrProc
+    wire: std.bytes.Bytes
+    bindings: Map<u32, u32>
+    fields: Map<(str, str), u32>
+    seen: Vec<bool>
+}
+
+priv fn spv_binding(b: SpvBuilder, base: mallow.ir.ValId) -> u32 fails { SpvError } {
+    let .Some(k) = b.bindings.get_cloned(base.idx) else {
+        fail SpvError { message: "unknown storage buffer v${base.idx}" }
+    }
+    k
+}
+
+// SPC1 operation numbers describe typed operations, independent of the
+// binary opcodes and physical IDs selected by MallowCert.Spirv.Mach.
+priv fn spv_binary(op: mallow.syntax.BinOp) -> u32 fails { SpvError } {
+    match op {
+        .Add => 0
+        .Sub => 1
+        .Mul => 2
+        .BitAnd => 3
+        .BitOr => 4
+        .BitXor => 5
+        .Shl => 6
+        .Shr => 7
+        .Eq => 8
+        .Ne => 9
+        .Lt => 10
+        .Le => 11
+        .Gt => 12
+        .Ge => 13
+        .Div => 14
+        _ => fail SpvError { message: "unsupported binary operation '${op.symbol()}'" }
+    }
+}
+
+priv fn spv_op(mut b: SpvBuilder, op: mallow.ir.IrOp) fails { SpvError } {
+    match op {
+        .Const { dst, value, float_text, ty } => {
+            if !float_text.is_empty() {
+                let .Some(bits) = mallow.ir.float_bits(float_text, ty) else {
+                    fail SpvError { message: "invalid float literal" }
+                }
+                spv_require(ty is .Prim(.F32), "only f32 literals are supported")?
+                spv_words(mut b.wire, [1, dst.idx, 1, bits.to_u32()])
+            } else {
+                spv_require(value >= 0 && value <= 4294967295, "literal exceeds u32")?
+                spv_words(mut b.wire, [1, dst.idx, 0, value.to_u32()])
+            }
+        }
+        .Copy { dst, src } | .Cast { dst, src, .. } => {
+            let from = b.pr.vals[src.idx.to_u64()].ty
+            let to = b.pr.vals[dst.idx.to_u64()].ty
+            let same_word = (from is .Prim(.U32 | .U64) | .Index { .. })
+                && (to is .Prim(.U32 | .U64) | .Index { .. })
+            spv_require(from == to || same_word, "unsupported SPIR-V conversion")?
+            spv_words(mut b.wire, [9, dst.idx, src.idx])
+        }
+        .BinOp { dst, op: bin, lhs, rhs } => {
+            let tag = spv_binary(bin)?
+            spv_words(mut b.wire, [4, dst.idx, tag, lhs.idx, rhs.idx])
+        }
+        .LoadLayoutField { dst, base, layout_name, field, .. } => {
+            if layout_name == "fat_handle" && field == "len" {
+                let k = spv_binding(b, base)?
+                spv_words(mut b.wire, [3, dst.idx, k])
+            } else {
+                spv_require(field == "x", "expected .x compute builtin")?
+                if layout_name == "workgroup_size" {
+                    let n = b.pr.workgroup_size
+                    spv_words(mut b.wire, [1, dst.idx, 0, n])
+                } else {
+                    let axis: u32 = match layout_name {
+                        "global_id" => 0
+                        "local_id" => 1
+                        "group_id" => 2
+                        _ => fail SpvError { message: "unsupported builtin '$layout_name'" }
+                    }
+                    spv_words(mut b.wire, [2, dst.idx, axis])
+                }
+            }
+        }
+        .LoadSlice { dst: v, base, index, elem_size } | .StoreSlice { base, index, val: v, elem_size } => {
+            spv_require(elem_size == 4, "expected scalar storage element")?
+            let k = spv_binding(b, base)?
+            spv_words(mut b.wire, [5, if op is .LoadSlice { .. } { 0 } else { 1 }, v.idx, k, 0, index.idx])
+        }
+        .LoadPoolField { dst: v, pool, index, byte_index, layout_name, field, .. }
+        | .StorePoolField { pool, index, byte_index, layout_name, field, val: v, .. } => {
+            spv_require(byte_index.is_none(), "dynamic field offset")?
+            let k = spv_binding(b, pool)?
+            let .Some(member) = b.fields.get_cloned((layout_name.clone(), field.clone())) else {
+                fail SpvError { message: "unknown field '$layout_name.$field'" }
+            }
+            spv_words(mut b.wire, [5, if op is .LoadPoolField { .. } { 0 } else { 1 }, v.idx, k, member, index.idx])
+        }
+        .SlotArrLoad { dst: v, slot, index } | .SlotArrStore { slot, index, val: v } => {
+            spv_words(mut b.wire, [5, if op is .SlotArrLoad { .. } { 0 } else { 1 }, v.idx, 32 + slot.idx, 0, index.idx])
+        }
+        .Call { dst: .Some(dst), callee, args } => {
+            let .Some(arity) = mallow.ir.atomic_arity(callee) else {
+                fail SpvError { message: "unsupported call '$callee'" }
+            }
+            spv_require(args.len() == arity + 2, "wrong atomic arity")?
+            let kind: u32 = match callee {
+                "atomic_add" => 2
+                "atomic_min" => 3
+                "atomic_max" => 4
+                "atomic_or" => 5
+                "atomic_cas" => 6
+                _ => fail SpvError { message: "unknown atomic operation" }
+            }
+            let k = spv_binding(b, args[0])?
+            spv_words(mut b.wire, [5, kind, dst.idx, k, 0, args[1].idx, args[2].idx])
+            if arity == 2 { b.wire.push_u32_le(args[3].idx) }
+        }
+        .Barrier => b.wire.push_u32_le(6)
+        _ => fail SpvError { message: "unsupported GPU instruction in '${b.pr.name}'" }
+    }
+}
+
+priv fn spv_edges(pr: mallow.ir.IrProc, bi: u64) -> Vec<mallow.ir.IrEdge> {
+    let edges: Vec<mallow.ir.IrEdge> = []
+    for e in pr.edges {
+        if e.from.idx.to_u64() == bi { edges.push(e.clone()) }
+    }
+    if edges.len() == 2 && edges[0].kind is .CondFalse(_) { edges.reverse() }
+    edges
+}
+
+// Walk false edges and skip loop bodies. In a structured diamond the first
+// common successor is its merge. spv_path checks both actual arms below.
+priv fn spv_chain(pr: mallow.ir.IrProc, start: u64) -> Vec<u64> {
+    let chain: Vec<u64> = []
+    let bi = start
+    while bi < pr.blocks.len() && !chain.contains(bi) {
+        chain.push(bi)
+        let edges = spv_edges(pr, bi)
+        if edges.is_empty() { break }
+        bi = edges[edges.len() - 1].to.idx.to_u64()
+    }
+    chain
+}
+
+priv fn spv_visit(mut b: SpvBuilder, i: u64) fails { SpvError } {
+    spv_require(i < b.seen.len() && !b.seen[i], "unstructured or cyclic control flow")?
+    b.seen[i] = true
+}
+
+// Recognize the lowered for-loop, checking the comparison and increment
+// before replacing the header, step and backedge with a single SPC1 loop.
+priv fn spv_loop(mut b: SpvBuilder, edge: mallow.ir.IrEdge, depth: u64) -> u64 fails { SpvError } {
+    let h = edge.to.idx.to_u64()
+    spv_visit(mut b, h)?
+    let header = b.pr.blocks[h].clone()
+    let guard_edges = spv_edges(b.pr, h)
+    spv_require(header.op_len == 1 && guard_edges.len() == 2 && edge.args.len() == header.params.len()
+        && (edge.args.len() == 1 || edge.args.len() == 2), "unsupported loop header or carried state")?
+    let .BinOp { dst, op: .Lt, lhs, rhs } = b.pr.ops[header.op_start.to_u64()] else {
+        fail SpvError { message: "expected exclusive loop bound" }
+    }
+    spv_require(lhs == header.params[0] && guard_edges[0].kind == .CondTrue(dst) && guard_edges[1].kind == .CondFalse(dst),
+        "expected loop induction guard")?
+    let exit = guard_edges[1].to.idx.to_u64()
+    let step = h + 2
+    spv_visit(mut b, step)?
+    let inc = b.pr.blocks[step].clone()
+    let back = spv_edges(b.pr, step)
+    spv_require(inc.label == "for_step" && inc.params.len() == edge.args.len() && inc.op_len == 2
+        && back.len() == 1 && back[0].to == edge.to && back[0].args.len() == inc.params.len(),
+        "expected single loop backedge")?
+    let .Const { dst: one, value: 1, .. } = b.pr.ops[inc.op_start.to_u64()] else {
+        fail SpvError { message: "loop step is not one" }
+    }
+    let .BinOp { dst: next, op: .Add, lhs: prev, rhs: delta } = b.pr.ops[inc.op_start.to_u64()+1] else {
+        fail SpvError { message: "expected unit loop increment" }
+    }
+    spv_require(prev == inc.params[0] && one == delta && next == back[0].args[0], "invalid loop increment")?
+    let acc = edge.args.len() == 2
+    spv_words(mut b.wire, [8, lhs.idx, edge.args[0].idx, rhs.idx, if acc { 1 } else { 0 }])
+    if acc {
+        spv_require(back[0].args[1] == inc.params[1] && guard_edges[1].args.len() == 1 && guard_edges[1].args[0] == header.params[1]
+            && b.pr.blocks[exit].params.len() == 1, "unsupported loop phi")?
+        spv_words(mut b.wire, [header.params[1].idx, edge.args[1].idx])
+    }
+    let args = spv_path(mut b, guard_edges[0].to.idx.to_u64(), step, depth + 1)?
+    spv_require(args.len() == edge.args.len() && args[0] == lhs, "unsupported loop continue")?
+    b.wire.push_u32_le(0)
+    if acc {
+        let result = b.pr.blocks[exit].params[0].idx
+        spv_words(mut b.wire, [args[1].idx, 9, result, header.params[1].idx])
+    }
+    exit
+}
+
+priv fn spv_path(mut b: SpvBuilder, start: u64, stop: u64, depth: u64) -> Vec<mallow.ir.ValId> fails { SpvError } {
+    spv_require(depth < 64, "control-flow nesting limit")?
+    let bi = start
+    while bi != stop {
+        spv_visit(mut b, bi)?
+        let blk = b.pr.blocks[bi].clone()
+        let edges = spv_edges(b.pr, bi)
+        let end = blk.op_start.to_u64() + blk.op_len.to_u64()
+        for i in blk.op_start.to_u64()..end {
+            let op = b.pr.ops[i].clone()
+            if op is .Return { value: .None } {
+                spv_require(i + 1 == end && edges.is_empty() && stop == b.pr.blocks.len(), "early return")?
+                return []
+            }
+            spv_op(mut b, op)?
+        }
+        if edges.len() == 1 && edges[0].kind is .Uncond | .Fallthrough {
+            let target = edges[0].to.idx.to_u64()
+            if target == stop { return edges[0].args.clone() }
+            if b.pr.blocks[target].label == "for_head" {
+                bi = spv_loop(mut b, edges[0], depth)?
+            } else {
+                spv_require(edges[0].args.is_empty(), "unsupported block arguments")?
+                bi = target
+            }
+        } else if edges.len() == 2 && edges[0].kind is .CondTrue(cond) && edges[1].kind == .CondFalse(cond) {
+            let yes = edges[0].to.idx.to_u64()
+            let no = edges[1].to.idx.to_u64()
+            let other = spv_chain(b.pr, no)
+            let merge = for k in spv_chain(b.pr, yes) {
+                if other.contains(k) { break k }
+            } else { fail SpvError { message: "missing selection merge" } }
+            spv_require(b.pr.blocks[merge].label == "if_merge" && b.pr.blocks[merge].params.is_empty()
+                && edges[0].args.is_empty() && edges[1].args.is_empty(), "unsupported selection phi")?
+            spv_words(mut b.wire, [7, cond.idx])
+            for arm in [yes, no] {
+                let args = spv_path(mut b, arm, merge, depth + 1)?
+                spv_require(args.is_empty(), "unexpected merge parameters")?
+                b.wire.push_u32_le(0)
+            }
+            bi = merge
+        } else {
+            fail SpvError { message: "expected a structured GPU branch or return" }
+        }
+    }
+    []
+}
+
+priv fn spv_certificate(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> Vec<u8> fails { SpvError } {
+    let b = SpvBuilder { pr: pr.clone(), wire: std.bytes.Bytes.new(), bindings: Map.new(),
+        fields: Map.new(), seen: Vec.filled(pr.blocks.len(), false) }
+    for i in 0..pr.abi_params.len() { b.bindings.insert(pr.abi_params[i].val.idx, i.to_u32()) }
+    for layout in idx.layouts {
+        for i in 0..layout.fields.len() {
+            b.fields.insert((layout.name.clone(), layout.fields[i].name.clone()), i.to_u32())
+        }
+    }
+    b.wire.push_str("SPC1")
+    let _ = spv_path(mut b, 0, pr.blocks.len(), 0)?
+    spv_require(!b.seen.contains(false), "unreachable GPU blocks")?
+    b.wire.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move b.wire)
+}
+
+/// Lower one checked gpu proc, assemble the binary through Lean, and return
+/// only the exact bytes re-decoded and certified by the in-process checker.
+pub fn emit_spirv_artifact(ir: mallow.ir.IrModule) -> Result<SpirvArtifact, str> needs { mallow.verify.MwCert } {
+    let entries = ir.procs.filter { pr => pr.kind is .Gpu }
+    if entries.len() != 1 { return .Err("SPIR-V requires exactly one gpu proc") }
+    let pr = entries[0]
+    let policy = spv_policy(ir.index, pr) catch { SpvError { message } => return .Err(message) }
+    let cert = spv_certificate(ir.index, pr) catch { SpvError { message } => return .Err(message) }
+    let spv = Vec.filled(131072, 0u8)
+    let n = mallow.verify.MwCert.encode_spirv(policy, cert, mut spv)
+    if n == 0 { return .Err(mallow.verify.mach_check_error(.ParseError)) }
+    spv.truncate(n.to_u64())
+    let status = mallow.verify.check_spirv_object_inproc(policy, cert, spv)
+    if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
+    .Ok(SpirvArtifact { entry: pr.name.clone(), policy, cert, spv })
+}

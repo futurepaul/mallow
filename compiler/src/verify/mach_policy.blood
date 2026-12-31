@@ -407,14 +407,15 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
     if !(p.target is .Arm64) { return .Err("A6P1 requires target arm64") }
     let count = p.procs.filter({ pr => !(pr.kind is .Gpu) }).len()
     let exported = p.procs.any { pr => pr.exported && !(pr.kind is .Gpu) }
-    if !exported || count + p.globals.len() > 255 || p.modules.len() != 1 || frames.len() != p.procs.len() {
+    if !exported || count + p.globals.len() >= 0x1000000 || p.modules.is_empty() || frames.len() != p.procs.len() {
         return .Err("invalid A6P1 module")
     }
     let budgets = p.stack_budgets()
     let out: Vec<u8> = []
     wire_text(mut out, "A6P1")
-    out.push(if macho { 3 } else { 2 })
-    out.push(count.to_u8())
+    let wide = count + p.globals.len() > 255
+    out.push(if wide { if macho { 5 } else { 4 } } else if macho { 3 } else { 2 })
+    if wide { out.push_u32_le(count.to_u32()) } else { out.push(count.to_u8()) }
     for i in 0..p.procs.len() {
         let pr = p.procs[i]
         if pr.kind is .Gpu { continue }
@@ -474,7 +475,7 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
         out.push_u32_le((arrays.len() / 8).to_u32())
         out.append_move(move arrays)
     }
-    out.push(p.globals.len().to_u8())
+    if wide { out.push_u32_le(p.globals.len().to_u32()) } else { out.push(p.globals.len().to_u8()) }
     for g in p.globals {
         if !wire_name16(mut out, g.name) { return .Err("invalid A64 wire name") }
         out.push_u32_le(g.size)

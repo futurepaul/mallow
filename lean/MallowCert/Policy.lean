@@ -17,6 +17,9 @@ structure ExportPolicy where
   transfers : Bool := false
   retained : List RegionId := []
 
+/-- The source allowlist authenticates the symbol and I/O kind. The host
+    audits the signature against the call annotations and promises synchronous
+    non-I/O borrows, the SysV frame contract and ExternEffect on return. -/
 structure ImportPolicy where
   name : String
   io : Bool

@@ -680,6 +680,103 @@ test "signed slice comparison needs a non-negative index to prove an unsigned bo
     }
 }
 
+test "Lean certifies synchronous extern borrows of slices and layout pointers" {
+    provide { MwCert } {
+        for src in [
+            "extern proc write_all(at: slice<u8>) -> i32; export proc edge_write(data: slice<u8>) -> i32 { return write_all(data); }",
+            "extern proc fill(at: mut slice<u8>); export proc edge_fill(data: mut slice<u8>) { fill(data); }",
+            "extern proc inspect(at: ptr<Cell>) -> u64; export proc edge_read(p: ptr<Cell>) -> u64 { return inspect(p); }",
+            "extern proc update(at: mut ptr<Cell>); export proc edge_update(p: mut ptr<Cell>) -> u64 { update(p); return p.n; }",
+            "extern proc copy(at: mut ptr<Cell>, src: slice<u8>); export proc edge_copy(p: mut ptr<Cell>, data: slice<u8>) { copy(p, data); }"
+        ] {
+            let c = mallow.ir.compile_to_ir("target x86_64; layout Cell { n: u64 } $src", .None)
+            assert c.diags.is_empty()
+            assert verify_module(c.ir, VerifyConfig.default()).diags.is_empty()
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            assert check_both(c.ir, xm)? is .Ok
+        }
+    }
+}
+
+test "certified extern borrows return mutable data to the native caller" {
+    provide { std.sys.Host, MwCert } {
+        run_certified("""
+            target x86_64;
+            layout Cell { n: u64 }
+            extern proc change(buf: mut slice<u8>, cell: mut ptr<Cell>);
+            export proc edge(buf: mut slice<u8>, p: mut ptr<Cell>) -> u64 {
+                change(buf, p);
+                return p.n;
+            }
+            """, """
+            extern uint64_t edge(uint8_t *, uint64_t, uint64_t *);
+            void change(uint8_t *buf, uint64_t len, uint64_t *cell) {
+                if (len) buf[len-1] = 42;
+                *cell += len;
+            }
+            int main(void) {
+                uint8_t buf[] = {3, 4, 5};
+                uint64_t cell = 9;
+                if (edge(buf, 3, &cell) != 12 || cell != 12 || buf[2] != 42) return 1;
+                return edge(buf, 0, &cell) != 12 || buf[0] != 3 || buf[1] != 4;
+            }
+            """)?
+    }
+}
+
+test "Lean rejects invalid extern borrows even when machine arguments bypass source checks" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            layout Cell { n: u64 }
+            extern proc copy(dst: mut ptr<Cell>, src: ptr<Cell>);
+            export proc edge(dst: mut ptr<Cell>, src: ptr<Cell>) { copy(dst, src); }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let dst: mallow.isa.MachCallArg = .Ptr { reg: .Rdi, min_bytes: 8, writable: true }
+        let src: mallow.isa.MachCallArg = .Ptr { reg: .Rsi, min_bytes: 8, writable: false }
+        let call: mallow.isa.MachInsn = .CallSafe { callee: 0, io: false, args: [dst, src], tail_call: true }
+        // Check the unmodified stream first, then change just one obligation.
+        xm.procs[0].body = .Safe([call.clone(), .Ret])
+        assert check_both(c.ir, xm)? is .Ok
+        let bad: Vec<Vec<mallow.isa.MachInsn>> = [
+            [.MovReg { w: .W64, dst: .Rsi, src: .Rdi }, call.clone(), .Ret],
+            [.MovImm { w: .W64, dst: .Rdi, imm: 0 }, call.clone(), .Ret],
+            [.CallSafe { callee: 0, io: false, args: [dst, .Ptr { reg: .Rsi, min_bytes: 8, writable: true }], tail_call: true }, .Ret],
+            [.CallSafe { callee: 0, io: false, args: [.Ptr { reg: .Rdi, min_bytes: 9, writable: true }, src], tail_call: true }, .Ret]
+        ]
+        for code in bad {
+            xm.procs[0].body = .Safe(code.clone())
+            assert check_both(c.ir, xm)? is .Rejected
+        }
+        xm.procs[0].body = .Safe([call, .Ret])
+        xm.procs[0].callee_symbols[0] = "undeclared"
+        assert check_both(c.ir, xm)? is .Rejected
+    }
+}
+
+test "Lean rejects an extern slice with a forged length or write permission" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            extern proc write_all(at: slice<u8>) -> i32;
+            export proc edge_write(data: slice<u8>) -> i32 { return write_all(data); }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        for writable in [false, true] {
+            let call: mallow.isa.MachInsn = .CallSafe { callee: 0, io: false, tail_call: true,
+                args: [.Slice { ptr_reg: .Rdi, len_reg: .Rsi, elem_size: 1, writable }] }
+            xm.procs[0].body = .Safe([call.clone(), .Ret])
+            let status = check_both(c.ir, xm)?
+            if writable { assert status is .Rejected } else { assert status is .Ok }
+            xm.procs[0].body = .Safe([.MovImm { w: .W64, dst: .Rsi, imm: 1 }, call, .Ret])
+            assert check_both(c.ir, xm)? is .Rejected
+        }
+    }
+}
+
 test "B4 rejects a missing outgoing store in the certificate and the object" {
     provide { MwCert } {
         let c = mallow.ir.compile_to_ir("""

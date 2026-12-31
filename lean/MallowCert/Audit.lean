@@ -150,3 +150,30 @@ run_cmd do
   for ins in bad do
     if ins.wellFormed then throwError "Accepted invalid instruction {repr ins}"
   logInfo m!"Checked {golden.length} encodings against GNU as and {bad.length} invalid forms"
+
+-- The import allowlist fixes the name and I/O bit. Exercise the additional
+-- machine-side checks with the same region in two distinct ABI registers.
+namespace MallowCert.ExternAudit
+
+private def state : AbsState :=
+  ⟨Reg.toNat, fun r => if r == .rdi || r == .rsi then .ptrRegion 0 8 true [] else .scalar,
+    [], [], [], [], [], [], [], [0], .none, none, 0, 0, [], 16, []⟩
+
+private def accepts (a : AbsState) (io : Bool) (args : List CallArgCheck)
+    (globals : List GlobalSpec := []) : Bool :=
+  args.all (checkCallArg 1 a) && externReady ⟨[("host", io)], globals, [], 0⟩ a io args
+
+private def write : CallArgCheck := .ptrRegion .rdi 8 true []
+private def read : CallArgCheck := .ptrRegion .rdi 8 false []
+private def second : CallArgCheck := .ptrRegion .rsi 8 false []
+
+#guard accepts state false [write]
+#guard accepts state false [read, second]
+#guard !accepts state false [write, second]
+#guard !accepts state false [second]
+#guard !accepts state false [write] [⟨0, 8, true, 8, [], true⟩]
+#guard !accepts state true [write]
+#guard !accepts { state with liveRegs := [], pending := [0] } false [read]
+#guard !accepts state false [.ptrRegion .rdi 9 false []]
+
+end MallowCert.ExternAudit

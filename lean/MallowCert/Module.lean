@@ -17,7 +17,7 @@ structure ProcBundle where
   rank : Nat
   result : RetBound := .none
 
-/-- Importing a name is an explicit ABI assumption, restricted to scalar calls. -/
+/-- Imports are explicit ABI assumptions. Non-I/O borrows end when the call returns. -/
 structure ProgramModule where
   imports : List (String × Bool)
   publicGlobals : List GlobalSpec
@@ -298,19 +298,47 @@ def externalPost (m : ProgramModule) (b : ProcBundle) (pc : Nat) (io : Bool) : B
 /-- A typed executor has the same SysV argument layout as its certified
     worker. Word zero is a positive chunk width at dispatch and an index
     at worker entry. The host must narrow mutable regions and join before
-    returning. No other opaque import acquires a pointer ABI. -/
+    returning. Reserved executor names must always pass this stronger check. -/
 def executorReady (m : ProgramModule) (b : ProcBundle) (a : AbsState)
     (pc : Nat) (name : String) (io : Bool) (args : List CallArgCheck) : Bool :=
   !io && decide (0 < (a.getInterval (a.regVals .rdi)).lo.toNat) &&
     m.procs.any fun w => w.exported && !w.io && w.cert.globals.isEmpty &&
       name == "mw_par_for_" ++ w.name && checkTarget b pc a false args w
 
+/-- Call annotations describe the GP words, in order. Floating-point arguments
+    occupy a separate register bank. A slice consumes two consecutive words. -/
+def externRegisters (a : AbsState) : List Reg → List CallArgCheck → Bool
+  | _, [] => true
+  | r :: rs, .scalar :: args => a.regCaps r == .scalar && externRegisters a rs args
+  | r :: rs, .ptrRegion p .. :: args => p == r && externRegisters a rs args
+  | r :: l :: rs, .sliceRegion p n stride _ :: args =>
+      p == r && n == l && a.regCaps l == .scalar && 0 < stride && externRegisters a rs args
+  | _, _ => false
+
+def CallArgCheck.writes : CallArgCheck → Bool
+  | .scalar => false
+  | .ptrRegion _ _ w _ | .sliceRegion _ _ _ w => w
+
+def CallArgCheck.region (a : AbsState) (arg : CallArgCheck) : Option RegionId :=
+  arg.ptr.bind fun r => regionOf (a.regCaps r)
+
+/-- checkInsn checks the live capability, size, field protections and permission
+    of every borrow. The linker additionally rules out writable aliases, including
+    a second route to a public global. I/O imports still take scalars only. -/
+def externReady (m : ProgramModule) (a : AbsState) (io : Bool) (args : List CallArgCheck) : Bool :=
+  (!io || args.all (fun arg => decide (arg = .scalar))) &&
+  externRegisters a [.rdi, .rsi, .rdx, .rcx, .r8, .r9] args &&
+  decide (args.Pairwise fun x y =>
+    (x.writes = false ∧ y.writes = false) ∨ x.region a ≠ y.region a) &&
+  args.all fun arg => m.linkGlobals.all fun g =>
+    (!arg.writes && !g.writable) || arg.region a != some g.rid
+
 def linked (m : ProgramModule) (b : ProcBundle) (a : AbsState)
     (pc : Nat) (name : String) (io : Bool) (args : List CallArgCheck) (tailCall : Bool) : Bool :=
   validCallFrame b pc a.spDelta tailCall && (!io || b.io) &&
   match m.procs.find? (·.name == name) with
   | none => m.imports.contains (name, io) &&
-      ((!name.startsWith "mw_par_for_" && args.all (fun arg => decide (arg = .scalar))) || executorReady m b a pc name io args) &&
+      ((!name.startsWith "mw_par_for_" && externReady m a io args) || executorReady m b a pc name io args) &&
       globalsAvailable b m.linkGlobals a && externalPost m b pc io
   | some c => checkTarget b pc a io args c
 
@@ -806,6 +834,130 @@ theorem return_sound {m : ProgramModule} {b : ProcBundle} {s : MachineState} {a 
       simp only [checkLink, hr, ha, he, Bool.and_eq_true] at hl
       exact checkReturn_sound hs hl.2
 
+/-! ## Effects of concrete execution -/
+
+/-- A procedure may change bytes and transfer ownership. Its memory
+    domain, physical layout, permissions and protected bytes are fixed. -/
+def RegionEffect (before after : Option Region) : Prop :=
+  match before with
+  | none => after = none
+  | some r => ∃ data flight, after = some { r with bytes := data, inFlight := flight } ∧
+      ∀ f ∈ r.fields, ∀ k, f.1 ≤ k ∧ k < f.2 → data k = r.bytes k
+
+def MemEffect (before after : Mem) : Prop :=
+  ∀ i, RegionEffect (before.regions i) (after.regions i)
+
+theorem RegionEffect.refl (r) : RegionEffect r r := by
+  cases r with
+  | none => rfl
+  | some r => exact ⟨r.bytes, r.inFlight, rfl, fun _ _ _ _ => rfl⟩
+
+theorem MemEffect.refl (m) : MemEffect m m := fun _ => RegionEffect.refl _
+
+theorem MemEffect.trans {m n p} (h : MemEffect m n) (k : MemEffect n p) : MemEffect m p := by
+  intro i
+  have a := h i
+  have b := k i
+  cases hi : m.regions i with
+  | none =>
+    rw [hi] at a
+    change n.regions i = none at a
+    rwa [a] at b
+  | some r =>
+    rw [hi] at a
+    obtain ⟨_, _, ha, fa⟩ := a
+    rw [ha] at b
+    obtain ⟨d, fl, hb, fb⟩ := b
+    exact ⟨d, fl, hb, fun f hf j hj => (fb f hf j hj).trans (fa f hf j hj)⟩
+
+theorem MemEffect.present {m n : Mem} (h : MemEffect m n) {i r} (hi : m.regions i = some r) :
+    ∃ data flight, n.regions i = some { r with bytes := data, inFlight := flight } ∧
+      ∀ f ∈ r.fields, ∀ k, f.1 ≤ k ∧ k < f.2 → data k = r.bytes k := by
+  have a := h i
+  rw [hi] at a
+  exact a
+
+theorem MemEffect.wf {m n maxRid globals} (h : MemEffect m n) (hw : MemWF maxRid globals m) :
+    MemWF maxRid globals n := by
+  constructor
+  · intro i j ri rj hi hj ne fi fj
+    cases ai : m.regions i with
+    | none => have e := h i; simp [RegionEffect, ai, fi] at e
+    | some x =>
+      cases aj : m.regions j with
+      | none => have e := h j; simp [RegionEffect, aj, fj] at e
+      | some y =>
+        obtain ⟨_, _, ei, _⟩ := h.present ai
+        obtain ⟨_, _, ej, _⟩ := h.present aj
+        rw [ei] at fi; cases fi
+        rw [ej] at fj; cases fj
+        exact hw.1 i j x y hi hj ne ai aj
+  · intro g hg
+    obtain ⟨lt, r, hr, rest⟩ := hw.2 g hg
+    obtain ⟨_, _, eq, _⟩ := h.present hr
+    exact ⟨lt, _, eq, rest⟩
+
+theorem MemEffect.cap {m n maxRid env val cap} (h : MemEffect m n)
+    (hc : CapValid maxRid m env val cap) : CapValid maxRid n env val cap := by
+  cases cap with
+  | scalar | rawPtr => trivial
+  | optPtr =>
+    intro nz
+    obtain ⟨lt, _, hr, rest⟩ := hc nz
+    obtain ⟨_, _, eq, _⟩ := h.present hr
+    exact ⟨lt, _, eq, rest⟩
+  | ptrRegion =>
+    obtain ⟨lt, _, hr, rest⟩ := hc
+    obtain ⟨_, _, eq, _⟩ := h.present hr
+    exact ⟨lt, _, eq, rest⟩
+  | sliceRegion =>
+    obtain ⟨lt, pos, size, _, hr, rest⟩ := hc
+    obtain ⟨_, _, eq, _⟩ := h.present hr
+    exact ⟨lt, pos, size, _, eq, rest⟩
+
+/-- The audited extern may replace data bytes. It returns all borrows,
+    preserving the layout, protected fields and ownership of every region.
+    The proof permits arbitrary changes to unprotected data, so it does
+    not depend on knowing which values the external code stores. -/
+structure ExternEffect (before after : Mem) : Prop where
+  effect : MemEffect before after
+  sp : after.spDelta = before.spDelta
+  ownership : ∀ i r, before.regions i = some r →
+    ∃ data, after.regions i = some { r with bytes := data }
+
+theorem ExternEffect.preserves {s : MachineState} {mem maxRid globals a env}
+    (h : ExternEffect s.mem mem) (hs : Satisfies maxRid globals s a env) :
+    Satisfies maxRid globals { s with mem } a env := by
+  refine { hs with
+    memWf := h.effect.wf hs.memWf
+    spDelta := h.sp.trans hs.spDelta
+    regCaps := fun r => h.effect.cap (hs.regCaps r)
+    slots := fun p hp => ⟨(hs.slots p hp).1, h.effect.cap (hs.slots p hp).2⟩
+    liveRegs := ?_
+    pending := ?_ }
+  · intro i hi
+    obtain ⟨lt, r, hr, rest⟩ := hs.liveRegs i hi
+    obtain ⟨_, eq⟩ := h.ownership i r hr
+    exact ⟨lt, _, eq, rest⟩
+  · intro i hi
+    obtain ⟨lt, r, hr, rest⟩ := hs.pending i hi
+    obtain ⟨_, eq⟩ := h.ownership i r hr
+    exact ⟨lt, _, eq, rest⟩
+
+/-- The register oracle can clobber any caller-saved register. The caller's
+    stack and saved registers are untouched by the call summary. -/
+theorem extern_frame {prog : Array Insn} {s t : MachineState} {maxRid name args tailCall result}
+    (hi : prog[s.pc]? = some (.callSafe name false args tailCall result))
+    (hn : stepConcrete prog s maxRid = .next t) :
+    t.mem = s.mem ∧ t.slots = s.slots ∧ t.stackBytes = s.stackBytes ∧ t.stackInit = s.stackInit ∧
+    ∀ r ∈ Reg.saved, t.regs.get r = s.regs.get r := by
+  simp only [stepConcrete, hi, Insn.stackSafe, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hn
+  split at hn <;> try cases hn
+  split at hn <;> cases hn
+  refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+  intro r hr
+  cases r <;> first | rfl | simp [Reg.saved] at hr
+
 /-- At every certified program point, check both the ordinary continuation
     (arbitrary caller-saved clobbers) and each internal invocation recursively. -/
 def moduleSafe (m : ProgramModule) : Nat → ProcBundle → MachineState → Prop
@@ -815,9 +967,12 @@ def moduleSafe (m : ProgramModule) : Nat → ProcBundle → MachineState → Pro
     (b.prog[s.pc]? = some .ret → returnsCleanly b s) ∧
     (∀ name io args tailCall result, b.prog[s.pc]? = some (.callSafe name io args tailCall result) →
       validCallFrame b s.pc s.mem.spDelta tailCall = true ∧ (io = true → b.io = true) ∧
-      (((name, io) ∈ m.imports ∧ ((∀ arg ∈ args, arg = .scalar) ∨
-        ∃ a, b.cert.invs[s.pc]? = some a ∧ executorReady m b a s.pc name io args = true) ∧
-        globalsLive m.linkGlobals s.mem ∧ externalPost m b s.pc io = true) ∨
+      (((name, io) ∈ m.imports ∧ (∀ arg ∈ args, argValid b s arg) ∧
+        (∃ a, b.cert.invs[s.pc]? = some a ∧
+          ((!name.startsWith "mw_par_for_" && externReady m a io args) || executorReady m b a s.pc name io args) = true) ∧
+        globalsLive m.linkGlobals s.mem ∧ externalPost m b s.pc io = true ∧
+        (io = false → ∀ t mem, stepConcrete b.prog s b.cert.maxRid = .next t →
+          ExternEffect t.mem mem → moduleSafe m n b { t with mem })) ∨
       ∃ c ∈ m.procs, c.name = name ∧ c.io = io ∧
         ∃ e, c.cert.invs[0]? = some e ∧ requiresHold e s c ∧
           (∀ r, argValid b s (formal e r)) ∧
@@ -875,10 +1030,16 @@ theorem certifyModule_sound {m : ProgramModule} (h : certifyModule m = true) :
         cases hf : m.procs.find? (·.name == name) with
         | none =>
           left
-          simp [hf, List.all_eq_true] at link
-          obtain ⟨⟨⟨imported, scalar⟩, available⟩, post⟩ := link
-          refine ⟨imported, ?_, globalsAvailable_sound (b := b) hs available, post⟩
-          exact scalar.imp (fun h => h.2) (fun ready => ⟨a, ha, ready⟩)
+          simp only [hf, Bool.and_eq_true, List.contains_iff_mem] at link
+          obtain ⟨⟨⟨imported, ready⟩, available⟩, post⟩ := link
+          refine ⟨imported, ?_, ⟨a, ha, ready⟩, globalsAvailable_sound (b := b) hs available, post, ?_⟩
+          · by_cases valid : args.all (CallArgCheck.holds s.mem b.cert.maxRid s.regs) = true
+            · exact List.all_eq_true.mp valid
+            · simp [stepConcrete, hi, Insn.stackSafe, valid] at step
+          · intro _ t mem hn effect
+            rw [hn] at step
+            obtain ⟨hp', a', env', ha', hs'⟩ := step
+            exact ih b hb _ hp' ⟨a', env', ha', effect.preserves hs'⟩
         | some c =>
           right
           have hc := List.mem_of_find?_eq_some hf
@@ -975,87 +1136,6 @@ theorem certifyModule_stack {m : ProgramModule} (h : certifyModule m = true)
       have nested := ih hc pos.1.1 ⟨e, _, he, init⟩
       rw [hs.spDelta]
       exact ⟨Nat.le_trans (Nat.add_le_add_left nested.1 _) ok.2.2, bounds.2⟩
-
-/-! ## Effects of concrete execution -/
-
-/-- A procedure may change bytes and transfer ownership. Its memory
-    domain, physical layout, permissions and protected bytes are fixed. -/
-def RegionEffect (before after : Option Region) : Prop :=
-  match before with
-  | none => after = none
-  | some r => ∃ data flight, after = some { r with bytes := data, inFlight := flight } ∧
-      ∀ f ∈ r.fields, ∀ k, f.1 ≤ k ∧ k < f.2 → data k = r.bytes k
-
-def MemEffect (before after : Mem) : Prop :=
-  ∀ i, RegionEffect (before.regions i) (after.regions i)
-
-theorem RegionEffect.refl (r) : RegionEffect r r := by
-  cases r with
-  | none => rfl
-  | some r => exact ⟨r.bytes, r.inFlight, rfl, fun _ _ _ _ => rfl⟩
-
-theorem MemEffect.refl (m) : MemEffect m m := fun _ => RegionEffect.refl _
-
-theorem MemEffect.trans {m n p} (h : MemEffect m n) (k : MemEffect n p) : MemEffect m p := by
-  intro i
-  have a := h i
-  have b := k i
-  cases hi : m.regions i with
-  | none =>
-    rw [hi] at a
-    change n.regions i = none at a
-    rwa [a] at b
-  | some r =>
-    rw [hi] at a
-    obtain ⟨_, _, ha, fa⟩ := a
-    rw [ha] at b
-    obtain ⟨d, fl, hb, fb⟩ := b
-    exact ⟨d, fl, hb, fun f hf j hj => (fb f hf j hj).trans (fa f hf j hj)⟩
-
-theorem MemEffect.present {m n : Mem} (h : MemEffect m n) {i r} (hi : m.regions i = some r) :
-    ∃ data flight, n.regions i = some { r with bytes := data, inFlight := flight } ∧
-      ∀ f ∈ r.fields, ∀ k, f.1 ≤ k ∧ k < f.2 → data k = r.bytes k := by
-  have a := h i
-  rw [hi] at a
-  exact a
-
-theorem MemEffect.wf {m n maxRid globals} (h : MemEffect m n) (hw : MemWF maxRid globals m) :
-    MemWF maxRid globals n := by
-  constructor
-  · intro i j ri rj hi hj ne fi fj
-    cases ai : m.regions i with
-    | none => have e := h i; simp [RegionEffect, ai, fi] at e
-    | some x =>
-      cases aj : m.regions j with
-      | none => have e := h j; simp [RegionEffect, aj, fj] at e
-      | some y =>
-        obtain ⟨_, _, ei, _⟩ := h.present ai
-        obtain ⟨_, _, ej, _⟩ := h.present aj
-        rw [ei] at fi; cases fi
-        rw [ej] at fj; cases fj
-        exact hw.1 i j x y hi hj ne ai aj
-  · intro g hg
-    obtain ⟨lt, r, hr, rest⟩ := hw.2 g hg
-    obtain ⟨_, _, eq, _⟩ := h.present hr
-    exact ⟨lt, _, eq, rest⟩
-
-theorem MemEffect.cap {m n maxRid env val cap} (h : MemEffect m n)
-    (hc : CapValid maxRid m env val cap) : CapValid maxRid n env val cap := by
-  cases cap with
-  | scalar | rawPtr => trivial
-  | optPtr =>
-    intro nz
-    obtain ⟨lt, _, hr, rest⟩ := hc nz
-    obtain ⟨_, _, eq, _⟩ := h.present hr
-    exact ⟨lt, _, eq, rest⟩
-  | ptrRegion =>
-    obtain ⟨lt, _, hr, rest⟩ := hc
-    obtain ⟨_, _, eq, _⟩ := h.present hr
-    exact ⟨lt, _, eq, rest⟩
-  | sliceRegion =>
-    obtain ⟨lt, pos, size, _, hr, rest⟩ := hc
-    obtain ⟨_, _, eq, _⟩ := h.present hr
-    exact ⟨lt, pos, size, _, eq, rest⟩
 
 private theorem effect_update {m : Mem} {i r data fl} (hr : m.regions i = some r)
     (fields : ∀ f ∈ r.fields, ∀ k, f.1 ≤ k ∧ k < f.2 → data k = r.bytes k) :

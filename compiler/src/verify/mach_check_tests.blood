@@ -2024,3 +2024,66 @@ test "a large interpreter dispatch loop converges beyond the former step cap" {
     let report = verify_module(c.ir, VerifyConfig.default())
     assert report.diags.is_empty() && report.total_checks == 1 && report.elided_checks == 1
 }
+
+test "cert order propagation stays sound on <= vector loops and cmovReg joins" {
+    provide { std.sys.Host, MwCert } {
+        // 1. Inclusive <= vector loop over clamped min length (audio/bloom/blur pattern).
+        let vec_src = """
+            target x86_64(+avx2, +fma);
+            export proc mix(dst: mut slice<f32>, src: slice<f32>, gain: f32) {
+                lease n: u64 = dst.len;
+                if src.len < n { n = src.len; }
+                if n == 0 || n > dst.len || n > src.len { return; }
+                lease i: u64 = 0;
+                lease vgain: v256;
+                lease vd: v256;
+                vbroadcastss vgain, gain;
+                if n >= 8 {
+                    lease lim8: u64 = n - 8;
+                    while i <= lim8 {
+                        vmovups vd, [dst.ptr + i * 4];
+                        vfmadd231ps vd, vgain, [src.ptr + i * 4];
+                        vmovups [dst.ptr + i * 4], vd;
+                        i += 8;
+                    }
+                }
+                vzeroupper;
+                while i < n {
+                    dst[i] = dst[i] + src[i] * gain;
+                    i += 1;
+                }
+            }
+            """
+        let c1 = mallow.ir.compile_to_ir(vec_src, .None)
+        assert c1.diags.is_empty()
+        let v1 = verify_module(c1.ir, VerifyConfig.default())
+        assert v1.diags.is_empty()
+        let xm1 = mallow.emit.lower_to_x86(c1.ir, analyze_callgraph(c1.ir, 0))?
+        let r1 = mallow.emit.certify_with_lean(c1.ir, xm1, .Inproc)?
+        assert r1.verified_elf.is_some()
+
+        // 2. Conditional move (cmovReg via min) after a slice-length bound in a loop.
+        let cmov_src = """
+            target x86_64;
+            export proc clamp_scan(s: slice<u8>, cap: u64) -> u64 {
+                lease lim: u64 = min(cap, s.len);
+                lease i: u64 = 0;
+                lease acc: u64 = 0;
+                while i < lim {
+                    lease next: u64 = min(i + 1, lim);
+                    acc += u64(s[i]);
+                    if next < s.len { acc += u64(s[next]); }
+                    i += 1;
+                }
+                return acc;
+            }
+            """
+        let c2 = mallow.ir.compile_to_ir(cmov_src, .None)
+        assert c2.diags.is_empty()
+        let v2 = verify_module(c2.ir, VerifyConfig.default())
+        assert v2.diags.is_empty()
+        let xm2 = mallow.emit.lower_to_x86(c2.ir, analyze_callgraph(c2.ir, 0))?
+        let r2 = mallow.emit.certify_with_lean(c2.ir, xm2, .Inproc)?
+        assert r2.verified_elf.is_some()
+    }
+}

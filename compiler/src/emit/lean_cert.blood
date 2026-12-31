@@ -708,8 +708,8 @@ priv fn step_cert_abs(
         .Ret | .Trap => (.None, .None)
         .Jmp { target_pc, .. } => (.None, .Some((target_pc.to_u64(), cur)))
         .Jcc { cond, target_pc, .. } => {
-            let taken = refine_cert_cond(cur.clone(), cond, true)
-            let fall = refine_cert_cond(move cur, cond, false)
+            let taken = refine_cert_cond(cur.clone(), cond, true, true)
+            let fall = refine_cert_cond(move cur, cond, false, true)
             (.Some((pc + 1, fall)), .Some((target_pc.to_u64(), taken)))
         }
         .MovReg { w, dst, src } => {
@@ -980,8 +980,8 @@ priv fn step_cert_abs(
             let s = src.to_u8().to_u64()
             let old_d = st.reg_vals[d]
             let old_s = st.reg_vals[s]
-            let t = refine_cert_cond(st.clone(), cond, true)
-            let f = refine_cert_cond(st.clone(), cond, false)
+            let t = refine_cert_cond(st.clone(), cond, true, false)
+            let f = refine_cert_cond(st.clone(), cond, false, false)
             let iv = CertIv.join(get_cert_iv(f, old_d), get_cert_iv(t, old_s)).trunc_bits(w.bits().to_u8())
             let tn = mallow.verify.Tnum.join(get_cert_tn(f, old_d), get_cert_tn(t, old_s)).trunc_bits(w.bits().to_u8())
             let cap = cert_cap_derived(st.reg_caps[d], st.reg_caps[s])
@@ -1351,7 +1351,7 @@ priv fn signed_pair(w: mallow.isa.MachWidth, a: CertIv, b: CertIv, strict: bool)
     (a, b, false)
 }
 
-priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bool) -> CertAbs {
+priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bool, propagate_len: bool) -> CertAbs {
     let st = cur
     let eff = if taken { cond } else { cond.neg() }
     match st.flags {
@@ -1359,17 +1359,17 @@ priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bo
             let fits = (w is .W64) || ((w is .W32) && get_cert_iv(st, lhs).hi <= 0xFFFF_FFFFu64 && get_cert_iv(st, rhs).hi <= 0xFFFF_FFFFu64)
             if fits {
                 match eff {
-                    .LtU => add_cert_order(mut st, lhs, rhs, 1)
-                    .LeU => add_cert_order(mut st, lhs, rhs, 0)
-                    .GtU => add_cert_order(mut st, rhs, lhs, 1)
+                    .LtU => add_cert_order(mut st, lhs, rhs, 1, propagate_len)
+                    .LeU => add_cert_order(mut st, lhs, rhs, 0, propagate_len)
+                    .GtU => add_cert_order(mut st, rhs, lhs, 1, propagate_len)
                     .GeU => {
-                        add_cert_order(mut st, rhs, lhs, 0)
+                        add_cert_order(mut st, rhs, lhs, 0, propagate_len)
                         let iv = get_cert_iv(st, lhs).refine_ge(get_cert_iv(st, rhs).lo)
                         if iv != CertIv.full() { st.ivs.insert(lhs, iv) }
                     }
                     .Eq => {
-                        add_cert_order(mut st, lhs, rhs, 0)
-                        add_cert_order(mut st, rhs, lhs, 0)
+                        add_cert_order(mut st, lhs, rhs, 0, propagate_len)
+                        add_cert_order(mut st, rhs, lhs, 0, propagate_len)
                     }
                     .LtS | .LeS | .GtS | .GeS => {
                         let (x, y) = if eff is .LtS | .LeS { (lhs, rhs) } else { (rhs, lhs) }
@@ -1377,7 +1377,7 @@ priv fn refine_cert_cond(move cur: CertAbs, cond: mallow.isa.MachCond, taken: bo
                         let (a, b, same) = signed_pair(w, get_cert_iv(st, x), get_cert_iv(st, y), strict)
                         if b != CertIv.full() { st.ivs.insert(y, b) }
                         if a != CertIv.full() { st.ivs.insert(x, a) }
-                        if same { add_cert_order(mut st, x, y, if strict { 1 } else { 0 }) }
+                        if same { add_cert_order(mut st, x, y, if strict { 1 } else { 0 }, propagate_len) }
                     }
                     .Ne | .Sign | .NotSign => {}
                 }
@@ -1485,30 +1485,26 @@ priv fn add_cert_diff(mut st: CertAbs, lhs: u32, rhs: u32, off: u64) {
     st.diffs.push(CertDiff { lhs, rhs, offset: off })
 }
 
-// Longest direct or two-edge path, with the same overflow rule as prove_cert_diff.
-priv fn cert_diff_slack(diffs: Vec<CertDiff>, lhs: u32, rhs: u32) -> Option<u64> {
+// Longest direct edge, so combining with `lhs + off <= rhs` stays a 2-hop
+// path that Lean's `proveDiffLe` can always re-derive on Jcc edges.
+priv fn cert_diff_direct_slack(diffs: Vec<CertDiff>, lhs: u32, rhs: u32) -> Option<u64> {
     let best: Option<u64> = .None
     for d1 in diffs {
-        if d1.lhs != lhs { continue }
-        if d1.rhs == rhs {
-            if d1.offset >= (best ?? 0) { best = .Some(d1.offset) }
-            continue
-        }
-        for d2 in diffs {
-            if d2.lhs != d1.rhs || d2.rhs != rhs || d1.offset > mallow.verify.U64_MAX_U64 - d2.offset { continue }
-            if d1.offset + d2.offset >= (best ?? 0) { best = .Some(d1.offset + d2.offset) }
+        if d1.lhs == lhs && d1.rhs == rhs && d1.offset >= (best ?? 0) {
+            best = .Some(d1.offset)
         }
     }
     best
 }
 
-// Lean's `add dst, k` only extends edges leaving dst itself. A bound through
-// a computed limit (i < lim, lim + 7 <= len) must therefore be stated against
-// the slice length too, or both the no-wrap fact and i + k <= len are lost.
-// Lean derives every added edge again by path relaxation on this branch.
-priv fn add_cert_order(mut st: CertAbs, lhs: u32, rhs: u32, off: u64) {
+// Lean's `add dst, k` only extends edges leaving dst itself. A strict bound
+// through a computed limit (i < lim, lim + 7 <= len) must therefore be stated
+// against the slice length too, or both the no-wrap fact and i + k <= len are lost.
+// Only run on Jcc branches (never CmovReg) and only over direct 1-hop slack so
+// Lean can always re-derive the edge by 2-hop path relaxation.
+priv fn add_cert_order(mut st: CertAbs, lhs: u32, rhs: u32, off: u64, propagate_len: bool) {
     add_cert_diff(mut st, lhs, rhs, off)
-    if lhs == rhs { return }
+    if !propagate_len || off == 0 || lhs == rhs { return }
     let lengths: Vec<u32> = []
     for cap in st.reg_caps {
         if cap is .SliceRegion { len_val, .. } && !lengths.contains(len_val) { lengths.push(len_val) }
@@ -1518,7 +1514,7 @@ priv fn add_cert_order(mut st: CertAbs, lhs: u32, rhs: u32, off: u64) {
     }
     for len in lengths {
         if len == lhs || len == rhs { continue }
-        if cert_diff_slack(st.diffs, rhs, len) is .Some(s) && s <= mallow.verify.U64_MAX_U64 - off {
+        if cert_diff_direct_slack(st.diffs, rhs, len) is .Some(s) && s > 0 && s <= mallow.verify.U64_MAX_U64 - off {
             add_cert_diff(mut st, lhs, len, off + s)
         }
     }

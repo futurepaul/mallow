@@ -305,7 +305,7 @@ pub fn float_move(mnem: str) -> bool {
 pub fn float_alu(mnem: str) -> bool {
     match mnem {
         "vaddss" | "vsubss" | "vmulss" | "vminss" | "vmaxss"
-        | "vaddps" | "vsubps" | "vmulps" | "vminps" | "vmaxps" | "vdivps" | "vfmadd231ps" => true
+        | "vaddps" | "vsubps" | "vmulps" | "vminps" | "vmaxps" | "vdivps" | "vfmadd231ps" | "vaddpd" => true
         _ => false
     }
 }
@@ -359,7 +359,8 @@ pub fn lookup_x86_safe_insn(mnem: str) -> Option<X86InsnSpec> {
         || mnem == "vcvtph2ps" || mnem == "vcvtdq2ps" || mnem == "vcvtps2dq" || mnem == "vsqrtps" {
         return .Some(X86InsnSpec { class: .VecPure, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: mnem != "vcvtph2ps", clobbers_flags: false })
     }
-    if mnem == "vpdpbusd" || mnem == "vpsignb" || mnem == "vpackssdw" || mnem == "vpacksswb" || mnem == "vpermd" {
+    if mnem == "vpdpbusd" || mnem == "vpsignb" || mnem == "vpackssdw" || mnem == "vpacksswb" || mnem == "vpermd"
+        || mnem == "vpmullw" || mnem == "vpackuswb" || mnem == "vpcmpgtb" || mnem == "vpcmpgtd" {
         return .Some(X86InsnSpec { class: .VecPure, min_ops: 3, max_ops: 3, needs_bmi2: false, needs_avx2: mnem != "vpdpbusd", clobbers_flags: false })
     }
     if evex_only(mnem) {
@@ -383,6 +384,9 @@ pub fn lookup_x86_safe_insn(mnem: str) -> Option<X86InsnSpec> {
         || mnem == "vpminsw" || mnem == "vpmaxsw" || mnem == "vpcmpgtw"
         || mnem == "vpminub" || mnem == "vpmaxub" || mnem == "vpminsd" || mnem == "vpmaxsd" {
         return .Some(X86InsnSpec { class: .VecPure, min_ops: 2, max_ops: 3, needs_bmi2: false, needs_avx2: true, clobbers_flags: mnem == "vptest" })
+    }
+    if mnem == "prefetcht0" {
+        return .Some(X86InsnSpec { class: .NopFence, min_ops: 1, max_ops: 1, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
     }
     if mnem == "nop" || mnem == "lfence" || mnem == "sfence" || mnem == "mfence" {
         return .Some(X86InsnSpec { class: .NopFence, min_ops: 0, max_ops: 0, needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
@@ -428,7 +432,7 @@ pub fn evex_vl_op(m: str) -> bool {
         | "vpshufb" | "vdivps" | "vpermd" | "vpaddb" | "vpaddw" | "vpaddd" | "vpsubb"
         | "vpsubd" | "vpmaddwd" | "vpmaxsd" | "vpminsd" | "vaddps" | "vsubps" | "vmulps"
         | "vminps" | "vmaxps" | "vfmadd231ps" | "vpshufd" | "vpsllw" | "vpsrlw" | "vpsraw"
-        | "vpslld" | "vpsrld" | "vpsrad" => true
+        | "vpslld" | "vpsrld" | "vpsrad" | "vpackssdw" => true
         _ => false
     }
 }
@@ -436,15 +440,22 @@ pub fn evex_vl_op(m: str) -> bool {
 pub fn evex_bw_op(m: str) -> bool {
     match m {
         "vmovdqu8" | "vpbroadcastb" | "vpaddb" | "vpaddw" | "vpsubb" | "vpmaddwd" | "vpmaddubsw"
-        | "vpshufb" | "vpmovsxbw" | "vpmovzxbw" | "vpsllw" | "vpsrlw" | "vpsraw" => true
+        | "vpshufb" | "vpmovsxbw" | "vpmovzxbw" | "vpsllw" | "vpsrlw" | "vpsraw"
+        | "vpackssdw" => true
         _ => false
     }
+}
+
+/// Register-count shifts read an XMM count at every data width.
+pub fn MachVecRRROp.count_shift(op: MachVecRRROp) -> bool {
+    op is .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw
 }
 
 pub fn MachVecRRROp.width_ok(op: MachVecRRROp, w: MachVecWidth) -> bool {
     match op {
         .Vpandd | .Vpord | .Vpxord => w is .W512
-        .Vpermd => w is .W256
+        .Vpermd => !(w is .W128)
+        .Vpackssdw | .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw => true
         .Vpdpbusd | .Vpmulld | .Vpmaddubsw | .Vpshufb | .Vdivps => true
         .Vpaddb | .Vpaddw | .Vpaddd | .Vpsubb | .Vpsubd | .Vpmaddwd | .Vpmaxsd | .Vpminsd
         | .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps | .Vfmadd231ps => true
@@ -532,6 +543,10 @@ pub fn check_x86_asm_width(
             span,
             "instruction '$mnem' expects ${spec.min_ops}..${spec.max_ops} operand(s), got $n"
         ))
+    }
+
+    if mnem == "prefetcht0" && !operands.is_empty() && !operands[0].contains("[") {
+        diags.push(mallow.diag.Diag.at("E0302", span, "prefetcht0 requires a memory operand"))
     }
 
     let uses_ymm = false

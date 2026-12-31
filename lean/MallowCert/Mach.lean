@@ -16,7 +16,7 @@ inductive VecReg where
 inductive VecWidth where
   | w128 | w256
   | w512
-  deriving BEq, Repr
+  deriving BEq, ReflBEq, LawfulBEq, Repr
 
 inductive ScalarOp where
   | crc32 | popcnt | tzcnt | lzcnt | bsf | bsr
@@ -68,6 +68,7 @@ inductive VecRRROp where
   | vpandd | vpord | vpxord
   | vdivss | vmovss | vmovsd
   | vpdpbusd | vpsignb | vdivps | vpackssdw | vpacksswb | vpermd
+  | vpsllw | vpsrlw | vpmullw | vpackuswb | vpcmpgtb | vpcmpgtd | vaddpd
   deriving BEq, Repr
 
 /-- Unaligned reads with a register left operand, including VNNI m32bcst. -/
@@ -78,7 +79,8 @@ inductive VecMemAluOp where
   | vfmadd231ps
   | vpandd | vpord | vpxord
   | vpdpbusd | vpmulld | vpshufb | vdivps
-  deriving BEq, Repr
+  | vpmullw | vpackuswb | vpcmpgtb | vpcmpgtd | vaddpd
+  deriving BEq, ReflBEq, LawfulBEq, Repr
 
 inductive VecRRIOp where
   | vpshufd | vextracti128 | vpslld | vpsrld | vpsrad | vpsllw | vpsrlw | vpsraw
@@ -142,6 +144,8 @@ inductive MachInsn where
   | trap
   | ret
   | fence (op : FenceOp)
+  /-- A cache hint. The CPU suppresses every fault, so the address is not an access. -/
+  | prefetcht0 (addr : Mach.Address)
   | movReg (w : Width) (dst src : Reg)
   | movImm (w : Width) (dst : Reg) (imm : Int64)
   | movzxReg (dstW srcW : Width) (dst src : Reg)
@@ -295,7 +299,8 @@ def vecRRROpWire := wireType% VecRRROp byte [
   43:vfmadd231ps(),
   44:vpandd(), 45:vpord(), 46:vpxord(),
   47:vdivss(), 48:vmovss(), 49:vmovsd(),
-  50:vpdpbusd(), 51:vpsignb(), 52:vdivps(), 53:vpackssdw(), 54:vpacksswb(), 55:vpermd()]
+  50:vpdpbusd(), 51:vpsignb(), 52:vdivps(), 53:vpackssdw(), 54:vpacksswb(), 55:vpermd(),
+  56:vpsllw(), 57:vpsrlw(), 58:vpmullw(), 59:vpackuswb(), 60:vpcmpgtb(), 61:vpcmpgtd(), 62:vaddpd()]
 instance : WireField VecRRROp := vecRRROpWire.asField
 
 def vecRRIOpWire := wireType% VecRRIOp byte [
@@ -310,7 +315,8 @@ def vecMemAluOpWire := wireType% VecMemAluOp byte [
   16:vaddps(), 17:vsubps(), 18:vmulps(), 19:vminps(), 20:vmaxps(),
   21:vfmadd231ps(),
   22:vpandd(), 23:vpord(), 24:vpxord(),
-  25:vpdpbusd(), 26:vpmulld(), 27:vpshufb(), 28:vdivps()]
+  25:vpdpbusd(), 26:vpmulld(), 27:vpshufb(), 28:vdivps(),
+  29:vpmullw(), 30:vpackuswb(), 31:vpcmpgtb(), 32:vpcmpgtd(), 33:vaddpd()]
 instance : WireField VecMemAluOp := vecMemAluOpWire.asField
 
 def fenceOpWire := wireType% FenceOp byte [
@@ -359,6 +365,7 @@ def machInsnWire := wireType% MachInsn word [
   0x0002:trap(),
   0x0003:ret(),
   0x0004:fence(op),
+  0x0005:prefetcht0(addr),
   0x0010:movReg(w, dst, src),
   0x0011:movImm(w, dst, imm),
   0x0012:movzxReg(dstW, srcW, dst, src),
@@ -505,7 +512,7 @@ end Mach
     MWC1 supplies the resolved name. Structural checks ignore the name. -/
 def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   match ins with
-  | .nop | .fence _ => .nop
+  | .nop | .fence _ | .prefetcht0 _ => .nop
   | .trap => .trap
   | .ret => .ret
   | .movReg w d s => .movReg w d s
@@ -600,20 +607,29 @@ def VecMemAluOp.rrr : VecMemAluOp → VecRRROp
   | .vpmaxsd => .vpmaxsd | .vpminsd => .vpminsd
   | .vpminsw => .vpminsw | .vpmaxsw => .vpmaxsw | .vpcmpgtw => .vpcmpgtw
   | .vpandd => .vpandd | .vpord => .vpord | .vpxord => .vpxord
+  | .vpmullw => .vpmullw | .vpackuswb => .vpackuswb | .vaddpd => .vaddpd
+  | .vpcmpgtb => .vpcmpgtb | .vpcmpgtd => .vpcmpgtd
 
 def VecOperand.vex (v : VecOperand) := v.number < 16 && v.w != .w512
+
+/-- Shifts by a register read the low 64 bits of an XMM count, even
+    when the data operands are YMM or ZMM. -/
+def VecRRROp.countShift : VecRRROp → Bool
+  | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw => true
+  | _ => false
 
 /-- Operations whose three-register form also exists in EVEX.VL. -/
 def VecRRROp.evexOK : VecRRROp → Bool
   | .vpaddb | .vpaddw | .vpaddd | .vpsubb | .vpsubd | .vpmaddwd | .vpmaxsd | .vpminsd
   | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps | .vfmadd231ps
-  | .vpdpbusd | .vpmulld | .vpmaddubsw | .vpshufb | .vdivps | .vpermd => true
+  | .vpdpbusd | .vpmulld | .vpmaddubsw | .vpshufb | .vdivps | .vpermd
+  | .vpackssdw | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw => true
   | _ => false
 
 def VecRRROp.widthOK (op : VecRRROp) (w : VecWidth) : Bool :=
   match op with
   | .vpandd | .vpord | .vpxord => w == .w512
-  | .vpermd => w == .w256
+  | .vpermd => w != .w128
   | _ => w != .w512 || op.evexOK
 
 def VecLoadOp.valid (op : VecLoadOp) (a : Bool) (w : VecWidth) (n : UInt8) : Bool :=
@@ -670,10 +686,9 @@ def VecPureOp.valid : VecPureOp → Bool
     | .vbroadcastss | .vpbroadcastb | .vpbroadcastd => s.w == .w128
     | .vpbroadcastw | .vpbroadcastq => d.vex && s.vex && s.w == .w128
   | .rrr op d l r =>
-    let shift := op == .vpslld || op == .vpsrld || op == .vpsrad
     let scalar := op == .vmovss || op == .vmovsd || op == .vdivss || op == .vaddss || op == .vsubss || op == .vmulss || op == .vminss || op == .vmaxss
     op.widthOK d.w && (d.w == .w512 || op.evexOK || (d.vex && l.vex && r.vex)) &&
-    (!scalar || d.w == .w128) && d.w == l.w && r.w == (if shift then .w128 else d.w)
+    (!scalar || d.w == .w128) && d.w == l.w && r.w == (if op.countShift then .w128 else d.w)
   | .rri op d s n =>
     match op with
     | .vextracti64x4 => d.w == .w256 && s.w == .w512 && n <= 1
@@ -722,6 +737,7 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
   | .storeReg w m _ => w == m.width && (m.addr.valid || m.narrowSlot)
   | .movsxMem _ d m | .lea _ d m | .scalarMem _ d m => d != .rsp && m.addr.valid
   | .cmpMem _ m _ => m.addr.valid
+  | .prefetcht0 a => a.valid
   | .storeImm w m n => m.addr.valid && Mach.immOK w n
   | .aluMem op d m => d != .rsp && m.addr.valid && !Mach.isShift op
   | .aluImm op w d n => d != .rsp &&
@@ -778,6 +794,31 @@ theorem Mach.VecLoadOp.vmovsd_size {a w n} (h : Mach.VecLoadOp.vmovsd.valid a w 
 
 theorem Mach.VecStoreOp.vmovsd_size {a w n} (h : Mach.VecStoreOp.vmovsd.valid a w n = true) :
     n = 8 := by simp [Mach.VecStoreOp.valid] at h; exact h.2.2
+
+/-- A register count is exactly an XMM operand at every data width. -/
+theorem Mach.VecPureOp.shift_count_xmm {op d l r} (h : (Mach.VecPureOp.rrr op d l r).valid = true)
+    (shift : op.countShift = true) : r.w = .w128 := by
+  simp only [Mach.VecPureOp.valid, Bool.and_eq_true, beq_iff_eq] at h
+  simpa [shift] using h.2
+
+/-- `{1to16}` is checked as a four-byte load, not as a 64-byte one. -/
+theorem MachInsn.broadcast_projection (d l : Mach.VecOperand) (a : Mach.Address) (name : String) :
+    (MachInsn.vecAluMem .vpdpbusd d l ⟨a, 4⟩).toInsn name = .vecLoad false ⟨a.toMem .w64, .narrow .w32⟩ := rfl
+
+/-- Only VNNI accepts a memory operand narrower than its vector. -/
+theorem MachInsn.vecAluMem_bytes {op d l m} (h : (MachInsn.vecAluMem op d l m).wellFormed = true) :
+    m.bytes = d.w.bytes ∨ (op = .vpdpbusd ∧ d.w = .w512 ∧ m.bytes = 4) := by
+  simp only [MachInsn.wellFormed, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+  rcases h.2.1.1.2 with full | bcst
+  · exact .inl full
+  · exact .inr ⟨bcst.1.1, bcst.1.2, bcst.2⟩
+
+/-- A prefetch steps from every state, whatever its address evaluates to,
+    and changes nothing but the program counter. -/
+theorem MachInsn.prefetcht0_step {prog : Array MachInsn} {s : MachineState} {a : Mach.Address} (maxRid : Nat)
+    (h : prog[s.pc]? = some (.prefetcht0 a)) :
+    stepConcrete (prog.map (·.toInsn)) s maxRid = .next { s with pc := s.pc + 1 } := by
+  simp [stepConcrete, h, MachInsn.toInsn, Insn.stackSafe]
 
 /-! Executable scalar instance of the vector oracle. The checker proves
 safety for *every* vector result, including this one. Arithmetic uses the

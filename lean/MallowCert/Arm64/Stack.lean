@@ -83,12 +83,12 @@ theorem word_store (s : State) (pos : Nat) (v : Q) :
   simp only [BitVec.truncate,BitVec.getLsbD_setWidth,← bit]
   simp [hi,show i < 128 by omega]
 
-theorem ro_stack (wf : MemWF im) (h : ReadOnly im e s.bytes)
+theorem ro_stack (wf : MemWF im) (h : ReadOnly im e s.bytes im.shared)
     {pos n} (lo : im.stackLo ≤ pos) (hi : pos + n ≤ im.stackHi) (v : Q) :
-    ReadOnly im e (s.store pos n v).bytes := by
-  intro r hr hw i hi₁ hi₂
+    ReadOnly im e (s.store pos n v).bytes im.shared := by
+  intro r hr hw i hi₁ hi₂ fixed
   have sep := (wf.2.2.2 r hr).2
-  simp [State.store, show ¬ (pos ≤ i ∧ i < pos+n) by omega, h r hr hw i hi₁ hi₂]
+  simp [State.store, show ¬ (pos ≤ i ∧ i < pos+n) by omega, h r hr hw i hi₁ hi₂ fixed]
 
 def pushPair (p : Arm64Policy) (a : Abs) (u v : R) : Option Abs := do
   guard (a.locals = 0 ∧ (a.pairs.length + 1)*16 ≤ p.stackBytes ∧ u ≠ .sp ∧ v ≠ .sp ∧
@@ -284,12 +284,12 @@ theorem Holds.store {pos n v pl} (h : Holds im e ν a s) (wf : MemWF im)
       exact same a.pairs (s.sp.toNat+a.locals) (by omega) h.saved
   · rcases access_sound h.stack acc with ⟨lo,lb,ub⟩ | ⟨r,hr,_,_,lb,ub,hw⟩
     · exact ro_stack (s := s) wf h.ro (Nat.le_trans lo lb) ub v
-    · intro t ht wt i il iu
+    · intro t ht wt i il iu fixed
       have miss : ¬ (pos ≤ i ∧ i < pos+n) := by
         intro hit
         have := separated (hw rfl).1 wt wf.2.2.1 hr ht (by omega) (by omega)
         omega
-      simp [State.store,miss,h.ro t ht wt i il iu]
+      simp [State.store,miss,h.ro t ht wt i il iu fixed]
 
   · intro i hi
     simp [State.store,h.init i hi]

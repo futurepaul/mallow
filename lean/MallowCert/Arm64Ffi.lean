@@ -178,10 +178,12 @@ theorem brk_roundtrip (k : UInt16) :
    counts except where indicated. The policy and certificate are separate.
    A6P1: format:u8, entry, stack:u32, slices:[base,count,stride,write],
          bounds:[id,lo:u64,hi:u64,value:u64,mask:u64].
-   Set bit 7 of the format byte to opt into constant-time checking. In
-   this form only, the original policy body is followed by one u64 privMask
-   per procedure in declaration order (one mask for a single entry).
-   No certificate can set this option.
+   Format bits 6, 5 and 7 add independent trailers, in that order.
+   Bit 6: one fuel argument register per procedure (0..7, or 255 for none).
+   Bit 5: one strict boolean per memory grant, slices then pointers in
+   source order within each procedure. Bit 7: the existing u64 privMask
+   per procedure. Each trailer visits procedures in declaration order.
+   No certificate can set these options.
    A6C1: words:[u32] (u32 count), symbols:[name,public,offset:u32,size:u32],
          cuts:[pc:u32,index,keep:[reg]]. PCs are word indices, symbol offsets
          and sizes are bytes.
@@ -243,12 +245,12 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
       let size := (← u32).toNat
       guard (size > 0)
       let write : Bool ← WireField.read
-      if aux == 255 then ptrs := ⟨base,size,write⟩ :: ptrs
+      if aux == 255 then ptrs := ⟨base,size,write,false⟩ :: ptrs
       else
         let some count := argLoc aux | failure
         guard (!used.contains count)
         used := count :: used
-        slices := ⟨base,count,size,write⟩ :: slices
+        slices := ⟨base,count,size,write,false⟩ :: slices
     let mut args : List (Nat × Nat) := []
     let mut stop := 0
     for _ in [:(← byte).toNat] do
@@ -294,7 +296,7 @@ private def policyBody (tag : UInt8) : WireDecode (Format × Arm64Policy) := do
     let stride := (← byte).toNat
     guard (stride > 0)
     let write : Bool ← WireField.read
-    slices := (⟨.reg base,.reg count,stride,write⟩ : Slice) :: slices
+    slices := (⟨.reg base,.reg count,stride,write,false⟩ : Slice) :: slices
   let mut limits : List (Nat × Interval × Tnum) := []
   for _ in [:(← byte).toNat] do
     let id := (← regField).code.toNat
@@ -304,10 +306,48 @@ private def policyBody (tag : UInt8) : WireDecode (Format × Arm64Policy) := do
     limits := (id,iv,tn) :: limits
   return (f,{name,stackBytes,slices,bounds := fun i => (limits.lookup i).getD (.full,.unknown)})
 
+private def fuelField (slices : List Slice) (ptrs : List PtrGrant) : WireDecode (Option R) := do
+  let id := (← byte).toNat
+  if id == 255 then return none
+  guard (id < 8)
+  let some r := regs[id]? | failure
+  guard (!slices.any (fun l => l.base == .reg r || l.count == .reg r) &&
+         !ptrs.any (fun l => l.base == .reg r))
+  return some r
+
+private def volatileFields (slices : List Slice) (ptrs : List PtrGrant) :
+    WireDecode (List Slice × List PtrGrant) := do
+  -- The body decoder conses each kind of grant in reverse source order.
+  let ss ← slices.reverse.mapM fun l => do return {l with volatile := ← WireField.read}
+  let ps ← ptrs.reverse.mapM fun l => do return {l with volatile := ← WireField.read}
+  return (ss.reverse,ps.reverse)
+
 private def policyFields : WireDecode (Format × Arm64Policy) := do
   guard ((← u32) == 0x31503641)
   let raw ← byte
-  let (f,p) ← policyBody (raw &&& 127)
+  let (f,base) ← policyBody (raw &&& 31)
+  let mut p := base
+  if raw &&& 64 != 0 then
+    if p.targets.isEmpty then
+      let some r ← fuelField p.slices p.ptrs | failure
+      p := {p with fuelReg := some r}
+    else
+      let targets ← p.targets.mapM fun q => do
+        return {q with fuelReg := ← fuelField q.slices q.ptrs}
+      guard (targets.any (·.fuelReg.isSome))
+      p := {p with targets}
+  if raw &&& 32 != 0 then
+    let any := fun (ss : List Slice) (ps : List PtrGrant) => ss.any (·.volatile) || ps.any (·.volatile)
+    if p.targets.isEmpty then
+      let (slices,ptrs) ← volatileFields p.slices p.ptrs
+      guard (any slices ptrs)
+      p := {p with slices,ptrs}
+    else
+      let targets ← p.targets.mapM fun q => do
+        let (slices,ptrs) ← volatileFields q.slices q.ptrs
+        return {q with slices,ptrs}
+      guard (targets.any fun q => any q.slices q.ptrs)
+      p := {p with targets}
   if raw < 128 then return (f,p)
   if p.targets.isEmpty then return (f,{p with constTime := true,privMask := (← u64).toNat})
   let targets ← p.targets.mapM fun q => do
@@ -416,6 +456,22 @@ theorem checkArm64ObjectStatus_sound {policy cert bytes}
     · contradiction
   · contradiction
 
+/-- The ABI flags and argument locations come only from A6P1. A6C1
+    supplies the decoded words, which must match the actual file. -/
+theorem checkArm64ObjectStatus_guarantees {policy cert bytes f p o c}
+    (ok : checkArm64ObjectStatus policy cert bytes = 0)
+    (hp : decodeArm64Policy policy = some (f,p)) (hc : decodeArm64Cert cert = some (o,c))
+    {q} (hq : q ∈ policies p o) {im : Image} {e : State}
+    (code : im.code = o.code) (wf : MemWF im) (layout : Layout im) (he : Entry q im e) :
+    Arm64ConcurrentSafe im e (q.shared e) ∧
+    ∀ r, q.fuelReg = some r → ReturnsWithin im e (((e.read r).toNat + 1) * o.code.size) e := by
+  simp only [checkArm64ObjectStatus,hp,hc] at ok
+  split at ok
+  · rename_i accepted
+    exact ⟨(arm64_export_safe_concurrent accepted hq code wf layout he).2.2,
+      fun _ fuel => (arm64_bounded_export_terminates accepted hq fuel code wf layout he).2.2⟩
+  · contradiction
+
 /-- The FFI checks the bitmap in the independent policy and the word
     stream decoded from the certificate against the supplied file. -/
 theorem checkArm64ObjectStatus_const_time {policy cert bytes f p o c}
@@ -454,6 +510,7 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
       if bytes[i]? != object[i]? then return s!"arm64 object '{p.name}' differs at byte {i}"
     return "arm64 object parse or instruction correspondence failed"
   for p in policies p o do
+    if !checkArm64Fuel p o.code then return s!"arm64 proc '{p.name}': bounded fuel check failed"
     if !zeroedPrologue p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
     if checkProc p c o.code then continue
     if p.requiresCT && !checkArm64ConstTime p o.code then

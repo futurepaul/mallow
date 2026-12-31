@@ -36,6 +36,9 @@ structure Image where
   regions : List Region := []
   stackLo : Nat
   stackHi : Nat
+  -- Proof parameter only. Execution, address checks and the loader contract
+  -- ignore this mask. The concurrent proof instantiates it from entry grants.
+  shared : Nat → Bool := fun _ => false
 
 structure State where
   x : Arm64Reg → X := fun _ => 0

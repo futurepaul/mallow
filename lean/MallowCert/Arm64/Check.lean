@@ -1,3 +1,4 @@
+import MallowCert.Arm64.Fuel
 import MallowCert.Arm64.CtCheck
 import MallowCert.Arm64.Step
 
@@ -128,8 +129,8 @@ theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
 def afterCall (a : Abs) : Abs :=
   {a with cmp := none, reg := fun r => if r ∈ savedX then a.reg r else .top, init := a.init % 2^a.locals}
 
-def Returned (im : Image) (entry u : State) : Prop :=
-  Preserved entry u ∧ ReadOnly im entry u.bytes ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
+def Returned (im : Image) (entry u : State) (shared : Nat → Bool := fun _ => false) : Prop :=
+  Preserved entry u ∧ ReadOnly im entry u.bytes shared ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
 
 def resume (u : State) : State := {u with pc := (u.read .x30).toNat}
 
@@ -147,11 +148,12 @@ theorem Saved.bounded {f g : Nat → UInt8} {pos pairs top}
     rw [show List.range 16 = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15] by decide]
     simp (disch := decide) only [List.foldl_cons,List.foldl_nil,hb]
 
-theorem ReadOnly.trans {u : State} (a : ReadOnly im e s.bytes) (b : ReadOnly im s u.bytes) :
-    ReadOnly im e u.bytes := fun r hr wr i lo hi => (b r hr wr i lo hi).trans (a r hr wr i lo hi)
+theorem ReadOnly.trans {u : State} {shared} (a : ReadOnly im e s.bytes shared)
+    (b : ReadOnly im s u.bytes shared) : ReadOnly im e u.bytes shared :=
+  fun r hr wr i lo hi h => (b r hr wr i lo hi h).trans (a r hr wr i lo hi h)
 
 theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
-    (post : Returned im (callState s addr) u) : Holds im e ν (afterCall a) (resume u) := by
+    (post : Returned im (callState s addr) u im.shared) : Holds im e ν (afterCall a) (resume u) := by
   obtain ⟨⟨sp,_,xs,vs⟩,ro,caller,platform⟩ := post
   change u.sp = s.sp at sp
   have dep := h.depth
@@ -461,16 +463,6 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
   let c := compact (settle c)
   return ({c with edges := c.edges.filter both}, phi ++ new)
 
-/-- Where an instruction can continue, ignoring its operands. -/
-private def exits (code : Array Arm64Insn) (pc : Nat) : List Nat :=
-  let to := fun (d : Int) => ((pc : Int)+d).toNat
-  match code[pc]? with
-  | some (.b k) => [to k.toInt]
-  | some (.bCond _ k) | some (.cbz _ _ k) | some (.cbnz _ _ k) => [to k.toInt,pc+1]
-  | some (.tb _ _ _ k) | some (.tbnz63 _ k) => [to k.toInt,pc+1]
-  | some .ret | some (.brk _) | none => []
-  | _ => [pc+1]
-
 /-- States live at the points where control flow meets, one at a loop head and
     a few elsewhere. A fixed point there determines every other assertion. -/
 def inferGraph (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Graph := Id.run do
@@ -482,7 +474,8 @@ def inferGraph (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : G
   for cut in cert do
     if start ≤ cut.pc then heads := heads.setIfInBounds (cut.pc-start) true
   for i in [start:stop] do
-    for t in exits code i do
+    let some ins := code[i]? | continue
+    for t in exits i ins do
       if start ≤ t && t < stop then
         preds := preds.modify (t-start) (· + 1)
         if t ≤ i then heads := heads.set! (t-start) true
@@ -563,7 +556,7 @@ def inferGraph (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : G
     The per-access initialized-byte invariant is checked independently. -/
 def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run do
   if p.arrays.isEmpty then return true
-  let mut pc := p.start
+  let mut pc := p.start + (if p.fuelReg.isSome then 1 else 0)
   for _ in [:code.size] do
     if let some (.stp ..) := code[pc]? then pc := pc+1 else break
   if let some (.addImm false .w64 .x29 .sp k) := code[pc]? then
@@ -579,7 +572,7 @@ def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run d
   return true
 
 def checkProc (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
-  zeroedPrologue p code && (!p.requiresCT || checkArm64ConstTime p code) &&
+  checkArm64Fuel p code && zeroedPrologue p code && (!p.requiresCT || checkArm64ConstTime p code) &&
     closed p code (inferGraph p cert code)
 
 def arm64_certify (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=

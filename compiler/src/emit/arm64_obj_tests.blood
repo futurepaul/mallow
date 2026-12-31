@@ -2776,3 +2776,251 @@ test "arm64 safe crypto and carry source certifies in both object formats" {
         }
     }
 }
+
+priv fn arm_fuel_source() -> str {
+    """
+    target arm64;
+    export bounded(fuel) proc spin(out: mut slice<u64>, fuel: u64) -> u64 {
+        lease i: u64 = 0;
+        while true {
+            if i < out.len { out[i] = i + 1; }
+            i += 1;
+        }
+        return 99;
+    }
+    export bounded(fuel) proc nine(out: mut slice<u64>, fuel: u64) -> u64 {
+        lease count: u64 = 0;
+        for i in 0..9 {
+            if i < out.len { out[i] = i + 1; }
+            count += 1;
+        }
+        return count;
+    }
+    export bounded(f) proc nested(f:u64, n:u64) -> u64 {
+        lease sum:u64 = 0;
+        for i in 0..n {
+            for j in 0..n {
+                if j == 0 { continue; }
+                sum += 1;
+            }
+        }
+        return sum;
+    }
+    export bounded(f) proc empty_loop(f:u64) { loop {} }
+    export bounded(f) proc last(a:u64,b:u64,c:u64,d:u64,e:u64,g:u64,h:u64,f:u64) -> u64 {
+        slot scratch:[u64;2];
+        for i in 0..2 { a += 1; scratch[i] = a; }
+        return f + scratch[1];
+    }
+    export proc regular() -> u64 { return 17; }
+    """
+}
+
+priv fn arm_fuel_driver() -> str {
+    """
+    typedef unsigned long U;
+    extern U spin(U *, U, U), nine(U *, U, U), nested(U, U), regular(void);
+    extern U last(U, U, U, U, U, U, U, U);
+    extern void empty_loop(U);
+    int run(void) {
+        U buf[104], cases[] = {0, 5, 100, 8, 9, 10};
+        for (int k = 0; k < 6; ++k) {
+            for (int i = 0; i < 104; ++i) buf[i] = ~0UL;
+            U f = cases[k];
+            U ret = k < 3 ? spin(buf + 1, 102, f) : nine(buf + 1, 102, f);
+            U n = k < 3 || f < 9 ? f : 9;
+            if (ret != (k < 3 || f < 9 ? 0 : 9)) return 10+k;
+            if (buf[0] != ~0UL || buf[103] != ~0UL) return 20+k;
+            for (U i = 0; i < 102; ++i)
+                if (buf[i+1] != (i < n ? i+1 : ~0UL)) return 30+k;
+        }
+        if (nested(11,3) != 0 || nested(12,3) != 6) return 40;
+        empty_loop(0);
+        empty_loop(5);
+        if (last(20,0,0,0,0,0,0,1) || last(20,0,0,0,0,0,0,3) != 25) return 41;
+        return regular() == 17 ? 0 : 42;
+    }
+    #ifdef __APPLE__
+    int main(void) { return run(); }
+    #else
+    __asm__(".globl _start; _start: bl run; mov x8,#93; svc #0");
+    #endif
+    """
+}
+
+test "arm64 bounded fuel certifies both containers and counts entered iterations on QEMU" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_fuel_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = mallow.ir.compile_to_ir(arm_fuel_source(), .None)
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        for format in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj) = arm64_artifact(c.ir, format)?
+            let check = mallow.verify.check_arm64_object_inproc(policy, cert, obj)
+            if !(check is .Ok) {
+                std.sys.Stdio.eprintln(emit_arm64_gas(c.ir))
+                std.sys.Stdio.eprintln(mallow.verify.mach_check_error(check))
+            }
+            assert check is .Ok
+            assert policy[4] & 64 != 0 && policy[policy.len()-6..] == [2u8,2,0,0,7,255]
+            assert mallow.verify.check_arm64_object_inproc(policy[..policy.len()-1], cert, obj) is .ParseError
+            let invalid = policy.clone()
+            invalid[invalid.len()-6] = 8
+            assert mallow.verify.check_arm64_object_inproc(invalid, cert, obj) is .ParseError
+            if format is .Elf64 { std.sys.Fs.write("$dir/kernels.o", obj)? }
+        }
+        std.sys.write_text("$dir/driver.c", arm_fuel_driver())?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o kernels.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static live
+            """, "arm64-fuel", dir.clone()]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+    }
+}
+
+// Regenerate A6C1 and the actual object after every mutation. All cases
+// still have an ordinary safety proof, so only the fuel check rejects them.
+test "arm64 bounded fuel rejects missing increasing bypassed or clobbered debits" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target arm64; export bounded(f) proc probe(f:u64) { loop {} }", .None)
+        assert c.diags.is_empty()
+        let orig = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new())
+        assert orig.insns[1] is .Cbz { w: .W64, n: .X15, .. }
+        assert orig.insns[2] is .AddImm { sub: true, w: .W64, d: .X15, n: .X15, k: 1 }
+        for change in 0..5 {
+            let code = orig.clone()
+            if change == 1 { code.insns[2] = .Mov { w: .W64, d: .X3, n: .X3 } }
+            if change == 2 { code.insns[2] = .AddImm { sub: false, w: .W64, d: .X15, n: .X15, k: 1 } }
+            if change == 3 {
+                // A write within the cycle, separate from the valid debit.
+                code.insns[3] = .Mov { w: .W32, d: .X15, n: .X0 }
+                let .Some(back) = code.targets.remove(3) else { assert false; return }
+                code.insns[4] = .B { delta: 0 }
+                code.targets.insert(4, back)
+            }
+            if change == 4 {
+                code.targets.insert(3, ".Lskip")
+                code.labels.push((2, ".Lskip"))
+            }
+            let obj = arm_matrix(code)?
+            let cert = arm_certificate(obj)?
+            for fmt in [Arm64Format.Elf64, .MachO64] {
+                let file = arm_image(obj, fmt)?
+                let policy = emit_arm64_policy_from_ir(c.ir, fmt)?
+                let plain = policy.slice(0, policy.len()-1)
+                plain[4] = plain[4] & 191
+                assert mallow.verify.check_arm64_object_inproc(plain, cert, file) is .Ok
+                let status = mallow.verify.check_arm64_object_inproc(policy, cert, file)
+                if change == 0 { assert status is .Ok } else {
+                    assert status is .Rejected && mallow.verify.mach_check_error(status).contains("bounded fuel")
+                }
+            }
+        }
+    }
+}
+
+test "arm64 bounded fuel refuses calls unsafe contracts and trapping checks" {
+    for decl in [
+        "proc wait() { loop {} } export bounded(f) proc bad(f:u64) { wait(); }",
+        "export bounded(f) proc bad(f:u64) { unsafe { nop; } }",
+        "export bounded(f) proc bad(f:u64) requires f > 0 {}",
+        "export bounded(f) proc bad(f:u64) -> u64 ensures ret == 1 { return 1; }",
+        "export bounded(f) proc bad(f:u64) { check f > 0; }",
+        "bounded(f) proc bad(f:u64) requires f > 0 {} export proc main() {}"
+    ] {
+        let c = mallow.ir.compile_to_ir("target arm64; $decl", .None)
+        if !c.diags.is_empty() { continue }
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let bad: Option<ArmObject> = try arm_object(c.ir, fmt)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "arm64 volatile grants cover independent reads and nested calls in both formats" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            layout Cell { x: u64 }
+            proc first(s:slice<u8>) -> u64 {
+                if s.len > 0 { return u64(s[0]); }
+                return 0;
+            }
+            export proc sample(p:ptr<Cell>, s:slice<u8>, n:u64, out:mut slice<u64>) -> u64 {
+                lease v:u64 = first(s) + first(s);
+                if n < out.len { out[n] = v; }
+                return v + p.x;
+            }
+            """, .None)
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (legacy, cert, obj) = arm64_artifact(c.ir, fmt)?
+            let shared: Map<str,u64> = Map.new()
+            assert emit_arm64_volatile_policy_from_ir(c.ir, fmt, shared)? == legacy
+            shared.insert("sample", 3)
+            let policy = emit_arm64_volatile_policy_from_ir(c.ir, fmt, shared)?
+            assert certified_arm64_object(c.ir, fmt, shared)? == obj
+            assert policy[4] == (legacy[4] | 32) && policy[legacy.len()..] == [0u8,1,0,1]
+            assert mallow.verify.check_arm64_object_inproc(policy, cert, obj) is .Ok
+            for n in 0..policy.len() {
+                assert mallow.verify.check_arm64_object_inproc(policy[..n], cert, obj) is .ParseError
+            }
+            let bad = policy.clone()
+            bad[legacy.len()+1] = 2
+            assert mallow.verify.check_arm64_object_inproc(bad, cert, obj) is .ParseError
+            shared.insert("sample", 8)
+            let writable = emit_arm64_volatile_policy_from_ir(c.ir, fmt, shared)?
+            assert writable[legacy.len()..] == [0u8,0,1,0]
+            assert mallow.verify.check_arm64_object_inproc(writable, cert, obj) is .Ok
+            for (name, mask) in [("first", 1u64), ("sample", 4), ("sample", 16), ("unknown", 1)] {
+                let invalid: Map<str,u64> = Map.new()
+                invalid.insert(name.clone(), mask)
+                let wire: Option<Vec<u8>> = try emit_arm64_volatile_policy_from_ir(c.ir, fmt, invalid)
+                assert wire.is_none()
+            }
+        }
+    }
+}
+
+test "arm64 bounded fuel and volatile flags follow the linked symbol order" {
+    provide { mallow.verify.MwCert } {
+        let ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "root.mlw", src: """
+                target arm64;
+                import "leaf.mlw";
+                export proc root(s:slice<u8>, f:u64) -> u64 { return scan(s, f); }
+                """ },
+            mallow.verify.WorkspaceSource { path: "leaf.mlw", src: """
+                target arm64;
+                export proc unused() {}
+                export bounded(f) proc scan(s:slice<u8>, f:u64) -> u64 {
+                    lease v:u64 = 0;
+                    for i in 0..s.len { v += u64(s[i]); }
+                    return v;
+                }
+                """ }
+        ], .Some(.Arm64))
+        assert ws.diags.is_empty()
+        let modules = mallow.verify.link_order(ws.modules, 0)
+        let shared: Map<str,u64> = Map.new()
+        shared.insert("root", 1)
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj) = arm64_linked_artifact(modules, fmt, shared)?
+            assert policy[4] & 96 == 96 && policy[policy.len()-4..] == [255u8,2,1,0]
+            assert mallow.verify.check_arm64_object_inproc(policy, cert, obj) is .Ok
+            let wrong = policy.clone()
+            wrong[wrong.len()-3] = 3
+            assert mallow.verify.check_arm64_object_inproc(wrong, cert, obj) is .Rejected
+        }
+    }
+}

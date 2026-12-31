@@ -132,6 +132,10 @@ priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.Ir
         if pr.kind is .Gpu || (scope is .Some(sc) && !sc.bodies.contains(pr.name)) { continue }
         let value = obj.text.len()
         let code = arm64_code(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new(), format is .MachO64)
+        if pr.fuel_reg().is_some() {
+            require_encoding(!code.insns.any({ i => i is .Bl { .. } | .Brk { .. } }),
+                "bounded ARM64 procedure '${pr.name}' cannot contain calls or trapping checks")?
+        }
         arm_append(mut obj, code.link()?)?
         require_encoding(obj.text.len() <= 2147483647, "A64 text too large")?
         defs.push(ElfSymbol { name: arm_name(mi, pr.name), exported: mi == 0 && pr.is_export, section: 1, value, size: obj.text.len() - value })
@@ -402,22 +406,38 @@ priv fn emit_arm64_certificate(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmi
     arm_certificate(arm_object(ir)?)?
 }
 
+// Independent A6P1 extension. One byte per non-GPU symbol in policy order,
+// including non-bounded helpers. Never infer the ABI register from code.
+priv fn arm_fuel_policy(move wire: Vec<u8>, move regs: Vec<u8>) -> Vec<u8> {
+    if regs.any({ r => r != 255 }) {
+        wire[4] = wire[4] | 64
+        wire.append_move(move regs)
+    }
+    wire
+}
+
 /// The independent module policy. Lowering contributes only the frame offsets
 /// of its slots, never a permission, an extent or a stack allowance.
 pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
     require_encoding(ir.target is .Arm64 && !(format is .Gas), "A6P1 requires target arm64")?
     let frames = ir.procs.map { pr => arm64_frame_plan(ir.index, pr, format is .MachO64).1 }
+    let regs: Vec<u8> = []
+    for pr in ir.procs {
+        if pr.kind is .Gpu { continue }
+        require_encoding(!arm64_invalid_bounded(ir.index, pr), "invalid bounded ARM64 procedure '${pr.name}'")?
+        regs.push(pr.fuel_reg() ?? 255)
+    }
     match mallow.verify.encode_arm64_policy(mallow.verify.extract_source_policy(ir), format is .MachO64, frames) {
-        .Ok(wire) => wire
+        .Ok(wire) => arm_fuel_policy(move wire, move regs)
         .Err(message) => fail ElfEmitError { message }
     }
 }
 
 /// Produce an independently scoped source policy and the matching object.
 /// The single-module path preserves the existing wire and object layout.
-pub fn arm64_linked_artifact(modules: Vec<mallow.ir.IrModule>, format: Arm64Format)
+pub fn arm64_linked_artifact(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, shared: Map<str, u64> = Map.new())
     -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { ElfEmitError } {
-    let part = arm_link(modules, format, [])?
+    let part = arm_link(modules, format, [], shared)?
     arm_finish(mut part.obj, part.defs)?
     (part.policy.clone(), arm_certificate(part.obj)?, arm_image(part.obj, format)?)
 }
@@ -433,13 +453,14 @@ priv struct ArmLinked {
     defs: Vec<ElfSymbol>
 }
 
-priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached: Vec<Set<str>>) -> ArmLinked fails { ElfEmitError } {
+priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached: Vec<Set<str>>,
+    shared: Map<str, u64> = Map.new()) -> ArmLinked fails { ElfEmitError } {
     require_encoding(!modules.is_empty() && !(format is .Gas) && modules.all({ ir => ir.target is .Arm64 }),
         "A6P1 requires target arm64")?
     let obj = ArmObject.new()
     let defs: Vec<ElfSymbol> = []
     if modules.len() == 1 {
-        let policy = emit_arm64_policy_from_ir(modules[0], format)?
+        let policy = emit_arm64_volatile_policy_from_ir(modules[0], format, shared)?
         arm_parts(mut obj, mut defs, modules[0], format, 0, .None)?
         return ArmLinked { policy, obj, defs }
     }
@@ -448,6 +469,7 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
     let scopes = arm_scopes(source, reached)?
     let policy = mallow.verify.SourcePolicy { target: .Arm64 }
     let frames: Vec<Vec<u32>> = []
+    let regs: Vec<u8> = []
     for mi in 0..modules.len() {
         let sc = scopes[mi]
         policy.modules.push(mallow.verify.SourceModule { procs: policy.procs.len(), globals: policy.globals.len() })
@@ -464,6 +486,7 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
                 let name = sp.calls[k].clone()
                 sp.calls[k] = sc.calls.get_cloned(name) ?? name.clone()
             }
+            regs.push(pr.fuel_reg() ?? 255)
             policy.procs.push(move sp)
             frames.push(arm64_frame_plan(ir.index, pr, format is .MachO64).1.clone())
         }
@@ -480,7 +503,9 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
         .Ok(bytes) => bytes
         .Err(message) => fail ElfEmitError { message }
     }
-    ArmLinked { policy: wire, obj, defs }
+    let bounded = arm_fuel_policy(move wire, move regs)
+    let protected = if shared.is_empty() { move bounded } else { arm_volatile_policy(move bounded, policy, shared)? }
+    ArmLinked { policy: protected, obj, defs }
 }
 
 priv fn emit_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Format) -> Result<Vec<u8>, ElfEmitError> {
@@ -490,17 +515,17 @@ priv fn emit_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Format)
     .Ok(move bytes)
 }
 
-pub fn certify_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Format) -> Vec<u8>
+pub fn certify_arm64_linked(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, shared: Map<str, u64> = Map.new()) -> Vec<u8>
     needs { mallow.verify.MwCert } fails { ElfEmitError } {
-    let (policy, cert, bytes) = arm64_linked_artifact(modules, format)?
+    let (policy, cert, bytes) = arm64_linked_artifact(modules, format, shared)?
     let status = mallow.verify.check_arm64_object_inproc(policy, cert, bytes)
     if !(status is .Ok) { fail ElfEmitError { message: mallow.verify.mach_check_error(status) } }
     bytes
 }
 
-pub fn certified_arm64_object(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8>
+pub fn certified_arm64_object(ir: mallow.ir.IrModule, format: Arm64Format, shared: Map<str, u64> = Map.new()) -> Vec<u8>
     needs { mallow.verify.MwCert } fails { ElfEmitError } {
-    certify_arm64_linked([ir.clone()], format)?
+    certify_arm64_linked([ir.clone()], format, shared)?
 }
 
 // ---- Objects that also hold unsafe code ----
@@ -556,6 +581,7 @@ priv fn mixed_arm64(modules: Vec<mallow.ir.IrModule>, format: Arm64Format) -> ma
         let pr = ir.procs[pi]
         if reached[mi].contains(pr.name) { continue }
         let _ = reached[mi].insert(pr.name.clone())
+        require_encoding(!arm64_invalid_bounded(ir.index, pr), "invalid bounded ARM64 procedure '${pr.name}'")?
         let safe = arm_is_safe(pr)
         let calls: Vec<str> = []
         if safe {

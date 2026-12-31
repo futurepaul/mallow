@@ -10,10 +10,13 @@ pub struct ArtifactInputs {
     pub object: Vec<u8>
 }
 
-/// Root module first. Other targets resolve cross-module calls at link time.
+/// Root module first, followed by same-target workspace modules.
 pub fn link_order(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<mallow.ir.IrModule> {
+    let target = modules[root].ir.target
     let irs = [modules[root].ir.clone()]
-    for i in 0..modules.len() { if i != root { irs.push(modules[i].ir.clone()) } }
+    for i in 0..modules.len() {
+        if i != root && modules[i].ir.target == target { irs.push(modules[i].ir.clone()) }
+    }
     irs
 }
 
@@ -24,7 +27,7 @@ pub fn artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bo
     match ir.target {
         .X86_64 => x86_artifact_inputs(modules, root)
         .Arm64 => {
-            let (policy, cert, object) = mallow.emit.arm64_artifact(ir, if macho { .MachO64 } else { .Elf64 }) catch {
+            let (policy, cert, object) = mallow.emit.arm64_linked_artifact(link_order(modules, root), if macho { .MachO64 } else { .Elf64 }) catch {
                 mallow.emit.ElfEmitError { message } => return .Err(message)
             }
             .Ok(ArtifactInputs { target: .Arm64, policy, cert, object })

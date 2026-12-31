@@ -1442,7 +1442,7 @@ test "nested fields require each array bound, pool bound, tag and write permissi
     assert check_has_code("$decl proc bad(s:mut pool<S>,k:index<u64 in Len>) { if k<s.len { s[k].h[1]=1; } }", .None, "E0359")
 }
 
-test "x86 narrow parameter bounds are exact and target specific" {
+test "x86 and arm64 narrow parameter bounds are exact and target specific" {
     let src = """
         target x86_64;
         export proc signed_byte(c:i8)->i64 ensures ret >= -128 && ret <= 127 { return c; }
@@ -1450,10 +1450,12 @@ test "x86 narrow parameter bounds are exact and target specific" {
         export proc unsigned_word(c:u16)->u64 ensures ret <= 65535 { return c; }
         """
     assert compile_and_verify(src, .None).diags.is_empty()
+    assert compile_and_verify(src, .Some(.Arm64)).diags.is_empty()
     for pair in [("-128", "-127"), ("32767", "32766"), ("65535", "65534")] {
         assert check_has_code(src.replace(pair.0, pair.1), .None, "E0349")
+        assert check_has_code(src.replace(pair.0, pair.1), .Some(.Arm64), "E0349")
     }
-    assert check_has_code(src, .Some(.Arm64), "E0349")
+    assert check_has_code(src, .Some(.Wasm32), "E0349")
 }
 
 test "short circuit bounds require the enabling edge" {

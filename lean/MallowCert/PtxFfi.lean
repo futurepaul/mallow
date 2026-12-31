@@ -96,6 +96,61 @@ theorem checkPtx_sound {policy cert ptx} (ok : checkPtx policy cert ptx = 0) :
   simp only [Bool.and_eq_true,beq_iff_eq] at h
   exact ⟨_,_,by assumption,by assumption,h⟩
 
+/-- PTL1, little endian: blocks:u32, [base:u64, count:u64], [bits:u64].
+    Both lists have u32 lengths and follow PTP1 order. Counts are elements.
+    Pass s32 and f32 as zero-extended raw bits. Use actual device addresses
+    so layout and any address-dependent predicates refer to this dispatch.
+    Shared symbols use the machine's zero-based shared address space. -/
+def decodePtxLaunch (p : PtxPolicy) := framed 0x314C5450 do
+  let blocks := (← WireReader.u32).toNat
+  let args ← readList do return ((← WireReader.u64).toNat,(← WireReader.u64).toNat)
+  let bits ← readList do return (← WireReader.u64).toNat
+  guard (args.length == p.buffers.length && bits.length == p.scalars.length)
+  let buffers := p.buffers.zipWith (fun b (base,count) =>
+    Buffer.mk b.name base count b.stride b.writable) args
+  let values := p.scalars.zip bits
+  guard (values.all fun ((ty,_),n) => n < ty.modulus)
+  let params := values.map fun ((_,name),n) => (name,n)
+  return Launch.mk blocks buffers (fun _ => 0) (fun n => (params.lookup n).getD 0)
+
+/-- The PTX bytes themselves are the witness. No separate PTC1 is needed.
+    Like `checkPtx`, this consumes three owned Lean ByteArray references. -/
+@[export mw_cert_check_ptx_launch]
+def checkPtxLaunch (policy ptx descriptor : ByteArray) : UInt32 :=
+  match decodePtxPolicy policy, (String.fromUTF8? ptx).bind decodePtx with
+  | some p, some m =>
+    match decodePtxLaunch p descriptor with
+    | some a => if (renderPtx m).toUTF8 == ptx && certifyLaunch m p a then 0 else 1
+    | none => 2
+  | _,_ => 2
+
+/-- Acceptance binds the exact text, policy and PTL1 launch to both
+    `ptx_certify_sound` and write disjointness with no buffer exceptions. -/
+theorem checkPtxLaunch_sound {policy ptx descriptor}
+    (ok : checkPtxLaunch policy ptx descriptor = 0) :
+    ∃ p m a, decodePtxPolicy policy = some p ∧ (renderPtx m).toUTF8 = ptx ∧
+      decodePtxLaunch p descriptor = some a ∧ certify m p ∧ launchOK p a ∧ raceOK m p a ∧
+      (∀ name size, (name,size) ∈ m.shared →
+        a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) ∧
+      (∀ op d addr args, PtxInsn.atom op d addr args ∉ m.code) ∧ WriteRaceFree m a [] := by
+  unfold checkPtxLaunch at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  rename_i h
+  obtain ⟨text,cert⟩ := Bool.and_eq_true_iff.mp h
+  exact ⟨_,_,_,by assumption,beq_iff_eq.mp text,by assumption,certifyLaunch_sound cert⟩
+
+@[export mw_lean_explain_ptx_launch]
+def explainPtxLaunch (policy ptx descriptor : ByteArray) : String := Id.run do
+  let some p := decodePtxPolicy policy | return "Malformed PTP1 policy"
+  let some m := (String.fromUTF8? ptx).bind decodePtx | return "Noncanonical or unsupported PTX"
+  let some a := decodePtxLaunch p descriptor | return "Malformed PTL1 or argument types/counts disagree with PTP1"
+  if !launchOK p a then return "Invalid grid, buffer length, alignment or aliasing"
+  if m.code.any (· matches .atom ..) then return "Concrete write disjointness does not cover atomic writes"
+  if !(scattered m p).isEmpty then return "Concrete write disjointness does not cover scattered writes"
+  return s!"PTX kernel '{p.entry}' failed certification or write disjointness for this launch"
+
 /-- Replay the bounded traversal with the same transfer predicates, retaining
     the first failed obligation. No report here can authorize execution. -/
 private def diagnose (m : PtxModule) (p : PtxPolicy) :
@@ -129,7 +184,7 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
     | .branch d yes no =>
       if !(s d).known then return ← failAt "unknown branch predicate"
       let a ← diagnose m p n (splits-1) yes s (assume true (s d) path) lp
-      let b ← diagnose m p n (splits-1-a.cost) no s (assume false (s d) path) lp
+      let b ← diagnose m p n (splits-1-a.cost) no s (assume false (branchTest (s d)) path) lp
       let some r := merge (s d) a b | return ← failAt "divergent barrier or warp synchronization"
       return r
     | .sync ds =>

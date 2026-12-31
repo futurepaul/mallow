@@ -468,6 +468,40 @@ run_cmd do
   for (blocks,a,want) in [(3,64,true),(3,63,false),(1,0,true),(2,0,false),(1000,64,true),(2,2^32-64,true)] do
     unless launchOK p (at_ blocks a) && raceOK m p (at_ blocks a) == want do
       throwError "PTX race audit: stride {a} over {blocks} groups should be {want}"
+  -- PTL1 checks the supplied grid, addresses and scalar bits. The very same
+  -- certified object races at stride 63 but not 64, or with one CTA.
+  let bytes := fun (n size : Nat) => Id.run do
+    let mut out := ByteArray.empty
+    for i in [:size] do out := out.push (n >>> (8*i)).toUInt8
+    return out
+  let u32 := fun n => bytes n 4
+  let u64 := fun n => bytes n 8
+  let str := fun (s : String) => u32 s.utf8ByteSize ++ s.toUTF8
+  let policy := "PTP1".toUTF8 ++ str "probe" ++ u32 64 ++ u32 1 ++ str "out" ++
+    bytes 1 1 ++ str "out" ++ u64 (2^31) ++ u32 2 ++ str "u32:param_a" ++ str "u32:param_b"
+  let ptl := fun grid base count stride => "PTL1".toUTF8 ++ u32 grid ++ u32 1 ++ u64 base ++
+    u64 count ++ u32 2 ++ u64 stride ++ u64 17
+  let text := (renderPtx m).toUTF8
+  let good := ptl 3 4096 192 64
+  for (wire,want) in [(good,0),(ptl 3 4096 192 63,1),(ptl 1 4096 192 0,0),(ptl 2 4096 192 0,1),
+      (ptl 3 4096 63 63,0),(ptl 0 4096 192 64,1),(ptl (2^31) 4096 192 64,1),
+      (ptl 3 4097 192 64,1),(ptl 3 4096 (2^31+1) 64,1),(ptl 3 4096 192 (2^32),2),
+      (good.set! 3 50,2),(good.push 0,2),(good.set! 8 0,2),(good.set! 28 1,2)] do
+    unless checkPtxLaunch policy text wire == want do throwError "PTL1 verdict should be {want}"
+  for i in [:good.size] do
+    unless (decodePtxLaunch p (good.extract 0 i)).isNone do throwError "accepted PTL1 prefix"
+  unless checkPtxLaunch policy (text.push 0) good == 2 &&
+      checkPtxLaunch (policy.push 0) text good == 2 do throwError "accepted noncanonical PTX or policy"
+  let indirect := addressed 0 (.r 1) 4 0 ++ [
+    PtxInsn.mem false .global .u32 (.tmp .a0) [.r 1],
+    .cvt .plain .u64 .u32 (.tmp .t64) (.reg (.r 1)),
+    .setp .lt .u64 (.r 2) (.reg (.tmp .t64)) (.reg (.len 0)),
+    .bra (some (.negative (.r 2))) "$L_next0"] ++ w4
+  for body in [bump,indirect] do
+    let other := raceWitness 64 [(set gid,always,body)]
+    unless certify other p && checkPtxLaunch policy (renderPtx other).toUTF8 good == 1 do
+      throwError "PTL1 must not silently omit atomic or scattered writes"
+  logInfo "Passed PTL1 concrete-launch and framing checks"
   logInfo m!"Passed {cases.length + 6} PTX write race checks"
 
 open Lean in

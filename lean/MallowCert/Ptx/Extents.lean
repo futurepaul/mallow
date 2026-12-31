@@ -108,13 +108,13 @@ theorem closed_val {t : Term} (h : t.closed) (u : Input) : t.val u.real = t.val 
 abbrev Env := List (Term × Nat)
 def Env.holds (e : Env) (u : Input) := ∀ x ∈ e, x.1.val u = x.2
 
-def plug (e : Env) (t : Term) : Term :=
+def substituteEnv (e : Env) (t : Term) : Term :=
   match e.lookup t with
   | some n => .num n
   | none => match t with
-    | .low x => .low (plug e x)
-    | .bin op x y => .bin op (plug e x) (plug e y)
-    | .tri op x y z => .tri op (plug e x) (plug e y) (plug e z)
+    | .low x => .low (substituteEnv e x)
+    | .bin op x y => .bin op (substituteEnv e x) (substituteEnv e y)
+    | .tri op x y z => .tri op (substituteEnv e x) (substituteEnv e y) (substituteEnv e z)
     | t => t
 
 theorem lookup_mem {e : Env} {t n} (h : e.lookup t = some n) : (t,n) ∈ e := by
@@ -129,10 +129,20 @@ theorem lookup_mem {e : Env} {t n} (h : e.lookup t = some n) : (t,n) ∈ e := by
       simp
     · exact List.mem_cons_of_mem _ (ih h)
 
-theorem plug_val {e : Env} {u : Input} (h : e.holds u) (t : Term) : (plug e t).val u = t.val u := by
+theorem substituteEnv_val {e : Env} {u : Input} (h : e.holds u) (t : Term) : (substituteEnv e t).val u = t.val u := by
   have hit {t n} (eq : e.lookup t = some n) : (Term.num n).val u = t.val u := (h _ (lookup_mem eq)).symm
-  induction t <;> unfold plug <;> split <;> (try exact hit (by assumption)) <;>
+  induction t <;> unfold substituteEnv <;> split <;> (try exact hit (by assumption)) <;>
     simp_all [Term.val,Term.eval]
+
+/-- Straight-line stores have no unknowns. Avoid rebuilding the expression
+    tree for every fact and offset in every invocation of such a plan. -/
+def plug (e : Env) (t : Term) : Term := if e.isEmpty then t else substituteEnv e t
+
+theorem plug_val {e : Env} {u : Input} (h : e.holds u) (t : Term) : (plug e t).val u = t.val u := by
+  unfold plug
+  split
+  · rfl
+  · exact substituteEnv_val h t
 
 /-- An upper bound of an unknown, itself free of unknowns. -/
 def boundOf (path : Path) (x : Term) : Option Term :=
@@ -230,17 +240,22 @@ def Plan.run (p : Plan) (u : Input) : Option (List Extent) :=
     else return rest) (some [])
 
 /-- Bounds the work, never the claim: an oversized plan proves nothing. -/
-def Plan.small (p : Plan) (u : Input) : Bool :=
-  (p.vars.map fun x => x.2.count u).foldl (· * ·) 1 ≤ 4096
+def Plan.small (p : Plan) (u : Input) (quota : Nat) : Bool :=
+  (p.vars.map fun x => x.2.count u).foldl (· * ·) 1 ≤ quota
 
 def invocations (a : Launch) (lanes : Nat) : List Input :=
   (List.range a.blocks).flatMap fun c => (List.range lanes).map fun t => ⟨a,c,t,fun _ _ => 0,fun _ => 0⟩
 
 /-- Every extent written through these sites, over a whole dispatch. -/
 def extents (a : Launch) (lanes : Nat) (sites : List Site) : Option (List Extent) := do
+  -- Bound both the caller-supplied grid and the product of loop choices
+  -- before materializing them. The linear engine has no enumeration limit.
+  let rows := a.blocks * lanes * sites.length
+  guard (rows ≤ 2^22)
+  let quota := min 4096 (2^22 / rows)
   let plans ← sites.mapM Site.plan
   let runs ← (invocations a lanes).mapM fun u => plans.mapM fun p =>
-    if p.small u then p.run u else none
+    if p.small u quota then p.run u else none
   return runs.flatten.flatten
 
 theorem boundOf_sound {v path x b} (h : Holds v path) (ok : boundOf path x = some b) :
@@ -352,7 +367,7 @@ theorem extents_sound {a lanes sites out} (ok : extents a lanes sites = some out
     (h : Holds v s.path) :
     ⟨s.offset.val v,s.offset.val v + s.width,v.cta,v.tid⟩ ∈ out := by
   simp only [extents,bind,Option.bind_eq_some_iff] at ok
-  obtain ⟨plans,hp,runs,hr,ok⟩ := ok
+  obtain ⟨_,_,plans,hp,runs,hr,ok⟩ := ok
   cases Option.some.inj ok
   obtain ⟨p,mp,plan⟩ := mapM_get hp hs
   have real : v.real = ⟨a,v.cta,v.tid,fun _ _ => 0,fun _ => 0⟩ := by rw [← launch]; rfl

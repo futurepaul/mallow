@@ -172,29 +172,29 @@ theorem buf_name (a : Launch) (n : String) : (a.buf n).name = n := by
   | some b => simpa using List.find?_some h
 
 theorem group_disjoint {m p a} (engine : ∀ n ∈ ((tracked m p).map Site.name).eraseDups,
-      let g := (tracked m p).filter (·.name == n)
-      (∃ k : Shape, linear k p g ∧ ∀ u : Input, u.launch = a → u.cta < a.blocks → u.tid < m.threads →
+      let g := ((tracked m p).filter (·.name == n)).filter (Site.possible a)
+      (∃ (k : Shape) (all : List Site), g ⊆ all ∧ linear k p all ∧ ∀ u : Input, u.launch = a → u.cta < a.blocks → u.tid < m.threads →
         k.sound u) ∨ listed m a g)
     {u v : Input} (lu : u.launch = a) (lv : v.launch = a) (cu : u.cta < a.blocks) (cv : v.cta < a.blocks)
     (tu : u.tid < m.threads) (tv : v.tid < m.threads) (ne : (u.cta,u.tid) ≠ (v.cta,v.tid))
     {s t : Site} (hs : s ∈ tracked m p) (ht : t ∈ tracked m p) (same : s.name = t.name)
     (pu : Holds u s.path) (pv : Holds v t.path) (sw : 0 < s.width) (tw : 0 < t.width) :
     s.offset.val u + s.width ≤ t.offset.val v ∨ t.offset.val v + t.width ≤ s.offset.val u := by
-  have ms : s ∈ (tracked m p).filter (·.name == s.name) := by simp [hs]
-  have mt : t ∈ (tracked m p).filter (·.name == s.name) := by simp [ht,same]
-  rcases engine s.name (by simpa using ⟨s,hs,rfl⟩) with ⟨k,ok,sound⟩ | ok
-  · have ok := List.all_eq_true.mp ok s ms
-    obtain ⟨b,_,ok⟩ := (Option.any_eq_true ..).mp ok
-    exact pair_sound (sound u lu cu tu) (sound v lv cv tv) (lu.trans lv.symm) pu pv (List.all_eq_true.mp ok t mt) ne sw tw
-  · obtain ⟨es,he,ok⟩ := (Option.any_eq_true ..).mp ok
-    exact apart_sound ok (extents_sound he ms lu cu tu pu) (extents_sound he mt lv cv tv pv) ne
+  have ms : s ∈ ((tracked m p).filter (·.name == s.name)).filter (Site.possible a) :=
+    List.mem_filter.mpr ⟨by simp [hs],possible_of_holds lu pu⟩
+  have mt : t ∈ ((tracked m p).filter (·.name == s.name)).filter (Site.possible a) :=
+    List.mem_filter.mpr ⟨by simp [ht,same],possible_of_holds lv pv⟩
+  rcases engine s.name (by simpa using ⟨s,hs,rfl⟩) with ⟨k,_,sub,ok,sound⟩ | ok
+  · exact linear_sound ok (sub ms) (sub mt) (sound u lu cu tu) (sound v lv cv tv)
+      (lu.trans lv.symm) pu pv ne sw tw
+  · exact listed_sound ok ms mt lu lv cu cv tu tv ne pu pv
 
 theorem write_disjoint {m p a} (cert : (explore m p).any (·.out.isSome)) (launch : launchOK p a)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64)
     (engine : ∀ n ∈ ((tracked m p).map Site.name).eraseDups,
-      let g := (tracked m p).filter (·.name == n)
-      (∃ k : Shape, linear k p g ∧ ∀ u : Input, u.launch = a → u.cta < a.blocks → u.tid < m.threads →
+      let g := ((tracked m p).filter (·.name == n)).filter (Site.possible a)
+      (∃ (k : Shape) (all : List Site), g ⊆ all ∧ linear k p all ∧ ∀ u : Input, u.launch = a → u.cta < a.blocks → u.tid < m.threads →
         k.sound u) ∨ listed m a g) :
     WriteRaceFree m a (scattered m p) := by
   obtain ⟨rep,hx,hout⟩ := (Option.any_eq_true ..).mp cert
@@ -262,7 +262,7 @@ theorem race_sound {m p a} (cert : (analyze m p).isSome) (launch : launchOK p a)
     WriteRaceFree m a (scattered m p) := by
   refine write_disjoint (analyzed cert) launch shared fun n hn => ?_
   rcases Bool.or_eq_true_iff.mp (List.all_eq_true.mp race n hn) with ok | ok
-  · exact .inl ⟨_,ok,fun u hu hc ht => ⟨hu ▸ atLaunch_sound a,hc,ht,grid_small launch,lanes_small cert⟩⟩
+  · exact .inl ⟨_,_,List.Subset.refl _,ok,fun u hu hc ht => ⟨hu ▸ atLaunch_sound a,hc,ht,grid_small launch,lanes_small cert⟩⟩
   · exact .inr ok
 
 /-- A kernel that passes `raceStatic` is free of write races in every legal
@@ -273,21 +273,54 @@ theorem race_static_sound {m p a grid} (cert : (analyze m p).isSome) (launch : l
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) :
     WriteRaceFree m a (scattered m p) := by
   obtain ⟨small,race⟩ := Bool.and_eq_true_iff.mp race
-  refine write_disjoint (analyzed cert) launch shared fun n hn => .inl ⟨_,List.all_eq_true.mp race n hn,?_⟩
+  refine write_disjoint (analyzed cert) launch shared fun n hn =>
+    .inl ⟨_,_,fun _ h => (List.mem_filter.mp h).1,List.all_eq_true.mp race n hn,?_⟩
   exact fun u hu hc ht => ⟨hu ▸ atCompile_sound a,Nat.lt_of_lt_of_le hc fits,ht,
     of_decide_eq_true small,lanes_small cert⟩
 
-theorem freeLaunch_sound {m p sites s a} (h : freeLaunch m p sites s = some a) :
-    launchOK p a ∧ s.feasible m a ∧ raceOn m p a sites := by
-  unfold freeLaunch at h
-  obtain ⟨_,_,h⟩ := List.exists_of_findSome?_eq_some h
-  obtain ⟨_,_,h⟩ := List.exists_of_findSome?_eq_some h
-  dsimp only at h
-  split at h <;> try contradiction
-  rename_i ok
-  cases Option.some.inj h
-  simp only [Bool.and_eq_true] at ok
-  exact ⟨ok.1.1,ok.1.2,ok.2⟩
+/-- The launch itself was checked. There are no omitted output buffers and
+    no atomic instructions whose writes would lie outside `WriteRaceFree`. -/
+theorem certifyLaunch_sound {m p a} (ok : certifyLaunch m p a) :
+    certify m p ∧ launchOK p a ∧ raceOK m p a ∧
+    (∀ name size, (name,size) ∈ m.shared →
+      a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) ∧
+    (∀ op d addr args, PtxInsn.atom op d addr args ∉ m.code) ∧ WriteRaceFree m a [] := by
+  simp only [certifyLaunch,Bool.and_eq_true,Option.any_eq_true] at ok
+  obtain ⟨⟨⟨launch,sh⟩,ordinary⟩,rep,hx,⟨⟨out,all⟩,free⟩,race⟩ := ok
+  have shared : ∀ name size, (name,size) ∈ m.shared →
+      a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64 := by
+    intro name size mem
+    simpa using List.all_eq_true.mp sh _ mem
+  have cert : certify m p := (Option.any_eq_true ..).mpr ⟨rep,hx,Bool.and_eq_true_iff.mpr ⟨out,free⟩⟩
+  have checked : raceOK m p a := by simpa [raceOK,tracked,stores,hx] using race
+  refine ⟨cert,launch,checked,shared,?_,?_⟩
+  · intro op d addr args mem
+    have := List.all_eq_true.mp ordinary (.atom op d addr args) (by simpa using mem)
+    contradiction
+  · have none_ : scattered m p = [] := by simp [scattered,stores,hx,List.isEmpty_iff.mp all]
+    rw [← none_]
+    exact race_sound (certify_analyze cert) launch checked shared
+
+theorem uncovered_sound {m p sites todo launches}
+    (sub : ∀ s ∈ todo, s ∈ sites) (ok : uncovered m p sites launches todo = none) :
+    ∀ s ∈ todo, ∃ t ∈ sites, t.pc = s.pc ∧ ∃ a, launchOK p a ∧ t.feasible m a ∧ raceOn m p a sites := by
+  induction launches generalizing todo with
+  | nil => simp [uncovered] at ok; simp [ok]
+  | cons a rest ih =>
+    rw [uncovered] at ok
+    split at ok
+    · rename_i empty; simp [List.isEmpty_iff.mp empty]
+    dsimp only at ok
+    split at ok
+    · rename_i checked
+      obtain ⟨⟨_,launch⟩,race⟩ := by simpa only [Bool.and_eq_true] using checked
+      intro s hs
+      by_cases hit : s.pc ∈ reachedPCs m a todo
+      · obtain ⟨t,mem,ht⟩ := List.any_eq_true.mp (List.mem_filter.mp hit).2
+        obtain ⟨eq,reach⟩ := Bool.and_eq_true_iff.mp ht
+        exact ⟨t,sub t mem,beq_iff_eq.mp eq,a,launch,reach,race⟩
+      · exact ih (fun t ht => sub _ (List.mem_filter.mp ht).1) ok s (by simp [hs,hit])
+    · exact ih sub ok
 
 /-- What a certificate says about races without knowing the launch. Either
     every launch of up to three groups is free of them, or each store that can
@@ -311,12 +344,8 @@ theorem certify_races {m p} (ok : certify m p) :
   · rename_i static
     exact .inl fun a launch fits shared => race_static_sound cert launch static fits shared
   · refine .inr fun s hs live => ?_
-    have h := List.find?_eq_none.mp none_ s hs
-    simp only [live,Bool.not_false,Bool.true_and,Bool.not_eq_true,Bool.not_eq_false',
-      List.any_eq_true,Bool.and_eq_true,beq_iff_eq] at h
-    obtain ⟨t,ht,same,w⟩ := h
-    obtain ⟨a,w⟩ := Option.isSome_iff_exists.mp w
-    obtain ⟨launch,reach,race⟩ := freeLaunch_sound w
+    obtain ⟨t,ht,same,a,launch,reach,race⟩ :=
+      uncovered_sound (fun _ h => (List.mem_filter.mp h).1) none_ s (by simp [hs,live])
     exact ⟨t,ht,same,a,launch,reach,race_sound cert launch race⟩
 
 /-- Instructions that a whole warp executes together. -/

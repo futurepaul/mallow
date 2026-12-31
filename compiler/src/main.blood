@@ -93,7 +93,7 @@ priv fn usage_text() -> str {
         mallow — Mallow compiler and verifier (x86_64, arm64, wasm32, ptx)
 
         Usage:
-          mallow check [--deny-unsafe] [--certify | --certify-inproc] [--objcheck] [--assumptions] [--target x86_64|arm64|wasm32|ptx] <file.mlw|dir> [...]
+          mallow check [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--target x86_64|arm64|wasm32|ptx] <file.mlw|dir> [...]
           mallow probe-mach
           mallow lint [--deny-warnings] <file.mlw|dir>
           mallow protocol <file.mlw> [--export-tla <dir>] [--dst-steps <N>]
@@ -609,7 +609,7 @@ priv fn check_target_artifact(ir: mallow.ir.IrModule, path: str) -> bool needs {
 
 priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let paths: Vec<str> = []
-    let certify: Option<mallow.emit.CertMode> = .None
+    let certify = false
     let deny_unsafe = false
     let run_objcheck = false
     let show_assumptions = false
@@ -618,12 +618,8 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     while i < args.len() {
         let a = args[i]
         if a == "--certify" || a == "--certify-inproc" {
-            let mode: mallow.emit.CertMode = if a == "--certify" { .Shadow } else { .Inproc }
-            if certify.is_some() && certify != .Some(mode) {
-                std.sys.Stdio.eprintln("error: choose either --certify or --certify-inproc")
-                return 2
-            }
-            certify = .Some(mode)
+            // Both spellings run the embedded checker on the object `build` emits.
+            certify = true
         } else if a == "--deny-unsafe" {
             deny_unsafe = true
         } else if a == "--objcheck" {
@@ -662,12 +658,13 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         i += 1
     }
     if paths.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow check [--deny-unsafe] [--certify | --certify-inproc] [--objcheck] [--assumptions] [--target ...] <file.mlw|dir> [...]")
+        std.sys.Stdio.eprintln("usage: mallow check [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--target ...] <file.mlw|dir> [...]")
         return 2
     }
 
-    // Use multi-file workspace checker when given a directory, multiple paths, or a file with `import "..."`
-    let use_workspace = paths.len() > 1
+    // Certification always takes the workspace path, the one `build` uses. So do
+    // a directory, multiple paths, or a file with `import "..."`.
+    let use_workspace = paths.len() > 1 || certify
     if !use_workspace {
         let is_dir = (try std.sys.Fs.list(paths[0])).is_ok()
         if is_dir {
@@ -684,12 +681,9 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     }
 
     if use_workspace {
-        // The legacy workspace shadow pass only understands x86. In-process
-        // verification dispatches per module after import resolution.
-        let shadow: Option<mallow.emit.CertMode> = if certify is .Some(.Shadow) { certify } else { .None }
         let ws = mallow.verify.check_workspace_paths(
             paths,
-            mallow.verify.WorkspaceOptions { target_override, certify: shadow, deny_unsafe }
+            mallow.verify.WorkspaceOptions { target_override, certify: .None, deny_unsafe }
         )
         if !ws.diags.is_empty() {
             for err in ws.error_details {
@@ -700,7 +694,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         let valid = true
         for m in ws.modules {
             if !check_declarations(m.ir, m.path, m.src) { valid = false }
-            if certify is .Some(.Inproc) {
+            if certify {
                 if m.ir.target is .X86_64 {
                     match mallow.verify.check_workspace_x86_inproc(ws.modules, m.module_id.to_u64()) {
                         .Ok(message) => write_stdout("$message\n")
@@ -735,7 +729,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         for cm in ws.cert_messages {
             write_stdout("$cm\n")
         }
-        if run_objcheck || certify is .Some(.Shadow) {
+        if run_objcheck {
             for m in ws.modules {
                 if m.ir.target is .X86_64 {
                     let has_safe_proc = for pr in m.ir.procs {
@@ -803,43 +797,16 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         print_assumptions(vrep.assumptions, vrep.launch_preconditions)
     }
 
-    if certify is .Some(.Inproc) && !(res.ir.target is .X86_64) {
-        return if check_target_artifact(res.ir, path) { 0 } else { 1 }
-    }
-    if certify.is_some() || run_objcheck {
+    if run_objcheck && res.ir.target is .X86_64 {
         let cg = mallow.verify.analyze_callgraph(res.ir, 0)
         let .Some(xm) = lower_cli_x86(res.ir, cg) else { return 1 }
-        if certify is .Some(mode) {
-            let policy = mallow.verify.public_policy_wire(res.ir)
-            match mallow.emit.certify_with_policy(res.ir, xm, policy, mode) {
-                .Ok(crep) => {
-                    if mode is .Inproc {
-                        let status = mallow.verify.validate_report_tv(mallow.verify.tv_wire(res.ir), policy, crep)
-                        if !(status is .Ok) {
-                            std.sys.Stdio.eprintln("error[E0701]: ${mallow.verify.mach_check_error(status)}")
-                            return 1
-                        }
-                    }
-                    write_stdout("LEAN CERTIFIED (${crep.certified_procs.len()} safe proc(s), ${crep.skipped_unsafe.len()} unsafe skipped)\n")
-                    if !crep.lean_stdout.is_empty() {
-                        write_stdout(crep.lean_stdout)
-                    }
-                }
-                .Err(ce) => {
-                    std.sys.Stdio.eprintln("error[certify]: ${ce.message}")
-                    return 1
-                }
+        match mallow.verify.verify_x86_object(res.ir, xm) {
+            .Ok(orep) => {
+                write_stdout("ELF OBJCHECK OK: $path (${orep.verified_procs} proc(s), ${orep.verified_insns} insns, ${orep.verified_relocs} relocs, ${orep.elf_bytes}B .o)\n")
             }
-        }
-        if res.ir.target is .X86_64 && (run_objcheck || certify is .Some(.Shadow)) {
-            match mallow.verify.verify_x86_object(res.ir, xm) {
-                .Ok(orep) => {
-                    write_stdout("ELF OBJCHECK OK: $path (${orep.verified_procs} proc(s), ${orep.verified_insns} insns, ${orep.verified_relocs} relocs, ${orep.elf_bytes}B .o)\n")
-                }
-                .Err(oe) => {
-                    std.sys.Stdio.eprintln("error[objcheck]: ${oe.message}")
-                    return 1
-                }
+            .Err(oe) => {
+                std.sys.Stdio.eprintln("error[objcheck]: ${oe.message}")
+                return 1
             }
         }
     }
@@ -1143,7 +1110,7 @@ priv fn write_static_library(ir: mallow.ir.IrModule, path: str, out_path: str, m
     0
 }
 
-priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs, std.sys.Stdio } {
     let deny_unsafe = false
     let path: str = ""
     let out_path: str = ""
@@ -1234,7 +1201,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         match ir.target {
             .Wasm32 => "wasm"
             .Ptx => "ptx"
-            .Arm64 if !has_unsafe && !out_path.ends_with(".s") => "elf"
+            .Arm64 if !out_path.ends_with(".s") => "elf"
             .X86_64 if out_path.ends_with(".o") || (out_path.is_empty() && !has_unsafe) => "elf"
             _ => "gas"
         }
@@ -1250,7 +1217,11 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         std.sys.Stdio.eprintln("error: --emit $eff_emit is incompatible with --target ${ir.target.name()}")
         return 2
     }
-    if (ir.target is .X86_64 | .Arm64) && has_unsafe && (eff_emit != "gas" || out_path.ends_with(".o")) {
+    if ir.target is .Arm64 && has_unsafe {
+        std.sys.Stdio.eprintln("error[E0701]: arm64 output requires safe procedures; '$path' or its imports contain unsafe code that Lean cannot certify")
+        return 1
+    }
+    if ir.target is .X86_64 && has_unsafe && (eff_emit != "gas" || out_path.ends_with(".o")) {
         std.sys.Stdio.eprintln("error[E0701]: direct Lean-verified object output requires safe procedures; use `--emit gas` for modules with unsafe blocks")
         return 1
     }
@@ -1278,6 +1249,13 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
             .Ok(.Ptx(ptx)) => ptx
         }
     } else if ir.target is .Arm64 {
+        // The listing has no object of its own. Lean must accept the ELF64
+        // object lowered from the same IR before any text is printed.
+        if verify_target_artifact(ir, false) is .Err(message) {
+            std.sys.Stdio.eprintln("error[E0701]: $path: $message")
+            return 1
+        }
+        std.sys.Stdio.eprintln("MachCheck OK: arm64 ELF64 object for '$path'")
         mallow.emit.emit_arm64_gas(ir)
     } else {
         let cg = mallow.verify.analyze_callgraph(ir, 0)
@@ -1285,7 +1263,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         if has_unsafe {
             std.sys.Stdio.eprintln("note: unsafe boundary in '$path' or its imports — unsafe procedures and <Unsafe> blocks are outside Lean certification")
         }
-        let checked = match mallow.verify.check_build_with_tv(ws.modules, xm, eff_emit == "elf") {
+        let checked = match mallow.verify.check_build_x86(ws.modules, xm) {
             .Err(e) => {
                 std.sys.Stdio.eprintln("error[E0701]: MachCheck failed for '$path': ${e.message}")
                 return 1
@@ -1324,7 +1302,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
     }
 }
 
-priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cmd_bindgen(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs, std.sys.Stdio } {
     let paths: Vec<str> = []
     let out_path: str = ""
     let is_blood = false

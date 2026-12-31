@@ -464,11 +464,23 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
                 _ => assert std.sys.Fs.read_text(dest)?.contains(".visible .entry swiglu_f32x4(")
             }
         }
+        // ARM64 has no partial certificate, so unsafe code blocks every format.
+        std.sys.write_text(file, "target arm64; unsafe proc raw() { nop; } export proc ok() {}")?
+        for ext in ["s", "o"] {
+            let refused = isolated_build(bin, ["-o", "$dir/unsafe.$ext", file.clone()], 1)?
+            assert refused.stderr.contains("E0701") && !std.sys.Fs.exists("$dir/unsafe.$ext")?
+        }
         std.sys.write_text(file, find.replace("target x86_64;", "target arm64;"))?
         let _ = isolated_build(bin, ["--deny-unsafe", file.clone()], 0)?
         assert std.sys.Fs.read("$dir/probe.o")? == std.sys.Fs.read("$dir/arm64.elf")?
         let gas = isolated_build(bin, ["--deny-unsafe", "--emit", "gas", file.clone()], 0)?
-        assert gas.stdout.contains("find_byte:")
+        assert gas.stdout.contains("find_byte:") && gas.stderr.contains("MachCheck OK: arm64")
+        // `--certify` is an alias: same in-process checker, same verdict line.
+        for flag in ["--certify", "--certify-inproc"] {
+            let one = run_cli("env", ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "check", flag.clone(),
+                "--target", "x86_64", "../examples/find_byte.mlw"], 0)?
+            assert one.stdout.contains("LEAN CERTIFIED OK (1 safe proc(s), 0 unsafe skipped)")
+        }
 
         std.sys.write_text("$dir/cpu.mlw", "target x86_64; export proc cpu() {}")?
         std.sys.write_text("$dir/web.mlw", "target wasm32, x86_64; export proc web() {}")?
@@ -488,6 +500,8 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
                 "proc 'wrong', PC 0 (ioReclaim): I/O ownership transfer or region liveness mismatch"),
             ("macho", "target arm64; export proc ratio(x:u64,y:u64)->u64 { if y>0 { return x/y; } return 0; }",
                 "division guard not proven"),
+            ("gas", "target arm64; export proc ratio(x:u64,y:u64)->u64 { if y>0 { return x/y; } return 0; }",
+                "division guard not proven"),
             ("ptx", rms.clone(), "no-wrap bound not proven")
         ]
         for (format, src, reason) in failures {
@@ -499,6 +513,26 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
             let check = run_cli("env", ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "check",
                 "--certify-inproc", "--deny-unsafe", file.clone()], 1)?
             assert check.stderr.contains(reason)
+        }
+        std.sys.write_text(file, "target x86_64; proc raw() { <Unsafe> nop; </Unsafe> } export proc ok() {}")?
+        assert run_cli(bin, ["check", "--certify-inproc", file.clone()], 1)?.stderr.contains("proc 'raw' contains an unproved `<Unsafe>` block")
+        // An import takes the same path: both commands accept, or both reject.
+        let root = "$dir/linked_root.mlw"
+        std.sys.write_text(root, "target x86_64; import \"linked_leaf.mlw\"; layout Cell { n:u64 } export io proc entry(p:mut ptr<Cell>) { leaf(p); }")?
+        for body in ["", "io_reclaim(comp:p);"] {
+            std.sys.write_text("$dir/linked_leaf.mlw", "target x86_64; layout Cell { n:u64 } export io proc leaf(p:mut ptr<Cell>) { $body }")?
+            let code: u8 = if body.is_empty() { 0 } else { 1 }
+            let dest = "$dir/linked.o"
+            let made = isolated_build(bin, ["--emit", "elf", "-o", dest.clone(), root.clone()], code)?
+            let seen = run_cli("env", ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "check",
+                "--certify-inproc", root.clone()], code)?
+            if code == 0 {
+                assert seen.stdout.contains("LEAN CERTIFIED OK") && std.sys.Fs.exists(dest)?
+                std.sys.Fs.remove(dest)?
+            } else {
+                let reason = "I/O ownership transfer or region liveness mismatch"
+                assert made.stderr.contains(reason) && seen.stderr.contains(reason) && !std.sys.Fs.exists(dest)?
+            }
         }
         std.sys.write_text(file, rms.replace("requires weight.len", "requires x.len <= 4294966271\n  requires weight.len"))?
         let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "ptx", "-o", "$dir/rms.ptx", file], 0)?

@@ -237,11 +237,11 @@ priv fn propagate_workspace_io(mut modules: Vec<WorkspaceModuleResult>) {
 }
 
 /// Load a directory or file list from disk, transitively discover any `import "..."` targets,
-/// run workspace checking, and optionally run Lean 4 `--certify` across every `x86_64` module.
+/// run workspace checking, and optionally check with embedded Lean across every `x86_64` module.
 pub fn check_workspace_paths(
     paths: Vec<str>,
     opts: WorkspaceOptions
-) -> WorkspaceReport needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> WorkspaceReport needs { MwCert, std.sys.Fs } {
     let file_paths: Vec<str> = []
     let io_diags: Vec<mallow.diag.Diag> = []
     let io_errs: Vec<str> = []
@@ -281,7 +281,7 @@ pub fn check_workspace_paths(
         }
         if !report.diags.is_empty() { return report }
     }
-    let .Some(mode) = opts.certify else { return report }
+    if opts.certify.is_none() { return report }
 
     // Workspace `--certify`: certify every x86_64 module, skip purely non-x86_64 modules with
     // explicit `CERTIFY SKIPPED (non-x86_64)`, and fail closed on mixed x86_64 + ptx modules!
@@ -308,29 +308,8 @@ pub fn check_workspace_paths(
             report.cert_messages.push("CERTIFY SKIPPED (no safe x86_64 procs): ${m.path}")
             continue
         }
-        if mode is .Inproc {
-            match check_module_x86(report.modules, m.module_id.to_u64()) {
-                .Ok(done) => report.cert_messages.push("CERTIFIED OK (${done.safe_count} safe proc(s), ${m.ir.procs.len() - done.safe_count} unsafe skipped): ${m.path}")
-                .Err(ce) => {
-                    let msg = "workspace --certify failed on '${m.path}': ${ce.message}"
-                    report.diags.push(mallow.diag.Diag.at("E0512", mallow.diag.Span.zero(), msg))
-                    report.error_details.push("error[certify]: $msg\n")
-                }
-            }
-            continue
-        }
-        let (xm, policy) = workspace_cert_code(report.modules, m.module_id.to_u64(), .None) catch {
-            mallow.emit.X86LowerError { message } => {
-                let msg = "x86 lowering failed on '${m.path}': $message"
-                report.diags.push(mallow.diag.Diag.at("E0512", mallow.diag.Span.zero(), msg))
-                report.error_details.push("error[certify]: $msg\n")
-                continue
-            }
-        }
-        match mallow.emit.certify_with_policy(m.ir, xm, policy, mode) {
-            .Ok(crep) => {
-                report.cert_messages.push("CERTIFIED OK (${crep.certified_procs.len()} safe proc(s), ${crep.skipped_unsafe.len()} unsafe skipped): ${m.path}")
-            }
+        match check_module_x86(report.modules, m.module_id.to_u64()) {
+            .Ok(done) => report.cert_messages.push(certified_message(m, done))
             .Err(ce) => {
                 let msg = "workspace --certify failed on '${m.path}': ${ce.message}"
                 report.diags.push(mallow.diag.Diag.at("E0512", mallow.diag.Span.zero(), msg))
@@ -354,20 +333,24 @@ pub struct CheckedX86Build {
     pub verified_elf: Option<Vec<u8>>
 }
 
+priv fn certified_message(m: WorkspaceModuleResult, done: CheckedX86Build) -> str {
+    "CERTIFIED OK (${done.safe_count} safe proc(s), ${m.ir.procs.len() - done.safe_count} unsafe skipped): ${m.path}"
+}
+
 /// A direct object includes any typed dependencies linked into the proof.
 /// Never publish a filtered proof of just the safe subset as a whole build.
 pub fn check_build_x86(
     modules: Vec<WorkspaceModuleResult>, xm: mallow.emit.X86Module
-) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert } {
     certify_x86_root(modules, 0, xm)
 }
 
-/// The one acceptance decision shared by `check --certify-inproc` and `build`.
-/// Both lower the root here, encode its ELF64 bytes, and give Lean those
-/// bytes along with the certificate, so neither accepts what the other rejects.
+/// The acceptance decision for `check --certify-inproc`. It lowers the root
+/// and then takes the same path as `build`: encode the ELF64 bytes, check them
+/// with the certificate, and validate the scalar translation.
 pub fn check_module_x86(
     modules: Vec<WorkspaceModuleResult>, root: u64
-) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert } {
     let m = modules[root]
     let xm = mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id)) catch {
         mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
@@ -377,7 +360,7 @@ pub fn check_module_x86(
 
 priv fn certify_x86_root(
     modules: Vec<WorkspaceModuleResult>, root: u64, xm: mallow.emit.X86Module
-) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Result<CheckedX86Build, mallow.emit.CertError> needs { MwCert } {
     let ir = modules[root].ir
     let safe_count: u64 = 0
     for pr in ir.procs {
@@ -393,19 +376,25 @@ priv fn certify_x86_root(
         }
         return .Ok(CheckedX86Build { safe_count, verified_elf: .None })
     }
-    let result = if modules.len() == 1 && safe_count == xm.procs.len() {
-        mallow.emit.certify_with_lean(ir, xm, .Inproc)
-    } else {
-        let (linked, policy) = workspace_cert_code(modules, root, .Some(xm.clone())) catch {
+    // A lone module links nothing, so its source policy is already complete.
+    let alone = modules.len() == 1
+    let (linked, policy) = if alone { (xm.clone(), public_policy_wire(ir)) } else {
+        workspace_cert_code(modules, root, .Some(xm.clone())) catch {
             mallow.emit.X86LowerError { message } => return .Err(mallow.emit.CertError { message })
         }
-        if linked.procs.any({ pr => pr.body is .Unsafe { declared: false, .. } }) {
-            linked.procs = linked.procs.filter { pr => pr.body is .Safe(_) }
-        }
-        mallow.emit.certify_with_policy(ir, linked, policy, .Inproc)
     }
-    match move result {
+    let partial = linked.procs.any({ pr => pr.body is .Unsafe { declared: false, .. } })
+    if partial { linked.procs = linked.procs.filter { pr => pr.body is .Safe(_) } }
+    match mallow.emit.certify_with_policy(ir, linked, policy) {
         .Ok(report) => {
+            // Translation validation needs the complete object.
+            if !partial && report.verified_elf is .Some(elf) {
+                let tv = if alone { tv_wire(ir) } else { tv_workspace(modules, root) }
+                if tv.len() > 16 {
+                    let status = check_x86_tv_inproc(tv, policy, report.cert_wire, elf)
+                    if !(status is .Ok) { return .Err(mallow.emit.CertError { message: mach_check_error(status) }) }
+                }
+            }
             let verified_elf: Option<Vec<u8>> = if modules.any({ m => m.has_unsafe }) { .None } else { move report.verified_elf }
             .Ok(CheckedX86Build { safe_count, verified_elf })
         }

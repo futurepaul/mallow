@@ -60,6 +60,67 @@ priv fn run_native_r10_harness(gas: str, c_src: str) -> bool needs { std.sys.Env
     true
 }
 
+/// Certify a module against the policy of its own source. `check` and `build`
+/// go through the workspace, which also links imports.
+pub fn certify_with_lean(
+    ir: mallow.ir.IrModule, xm: X86Module, mode: CertMode = .Inproc
+) -> Result<LeanCertReport, CertError> needs { mallow.verify.MwCert } {
+    certify_with_policy(ir, xm, mallow.verify.public_policy_wire(ir), mode)
+}
+
+/// Return the body of `name` once its caller slots, stack arrays and
+/// instructions are found, contiguous and in order, in the MWC1 bytes that
+/// Lean reads. Calls carry module symbol IDs, so `name` must be a leaf.
+pub fn wire_body(xm: X86Module, wire: [u8], name: str) -> Vec<mallow.isa.MachInsn> {
+    for pr in xm.procs {
+        if pr.name != name { continue }
+        let .Safe(body) = pr.body else { break }
+        let want: Vec<u8> = []
+        want.push_u32_le(pr.caller_args.len().to_u32())
+        for ca in pr.caller_args {
+            want.push_u64_le(ca.off.to_u64())
+            want.push_u32_le(ca.vid)
+            wire_cap(mut want, cert_entry_cap(ca.cap))
+            want.push(if ca.is_u32 { 1 } else { 0 })
+        }
+        want.push_u32_le(pr.stack_arrays.len().to_u32())
+        for ar in pr.stack_arrays {
+            want.push_u64_le(ar.base_off.to_u64())
+            want.push_u32_le(ar.byte_len)
+            want.push_u32_le(ar.elem_bytes)
+        }
+        want.push_u32_le(body.len().to_u32())
+        for ins in body { mallow.isa.encode_mach_insn(mut want, ins) }
+        assert wire_contains(wire, want)
+        return body.clone()
+    }
+    assert false
+    []
+}
+
+priv fn wire_contains(wire: [u8], want: [u8]) -> bool {
+    if want.len() > wire.len() { return false }
+    for at in 0..=wire.len() - want.len() {
+        let same = for i in 0..want.len() {
+            if wire[at + i] != want[i] { break false }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+
+/// Distinct byte counts of the vector memory operands in `body`.
+pub fn vec_access_sizes(body: [mallow.isa.MachInsn]) -> Vec<u32> {
+    let sizes: Vec<u32> = []
+    for ins in body {
+        if ins is .VecLoad { mem, .. } | .VecStore { mem, .. } | .VecAluMem { mem, .. } | .VecPtestMem { mem, .. } {
+            let n = mem.bytes.to_u32()
+            if !sizes.contains(n) { sizes.push(n) }
+        }
+    }
+    sizes
+}
+
 test "Round 10 P0-1: exact layout array store widths (u8, u16) pass Lean 4, objcheck, and silicon" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         // b01_arrwidth + b02_arrend + d02_u16arr combined
@@ -533,7 +594,7 @@ test "Round 10 P0-14 and P2-10: >6-arg outgoing SysV64 calls, Lean cert, and spi
         let gas = emit_gas(built.1)
         assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
         // Both stack-only and split writable handles must reach the same caller buffer.
-        assert certify_with_lean(built.0, built.1, .Shadow).is_ok()
+        assert certify_with_lean(built.0, built.1).is_ok()
 
         let c_call = """
             #include <stdint.h>
@@ -632,9 +693,15 @@ test "narrow scalar slots certify exact loads and stores and preserve signed val
         if cert is .Err(e) { dbg(e.message.clone()) }
         let .Ok(report) = cert else { assert false; return }
         assert report.certified_procs.len() == 7
-        assert report.cert_text.split("STACK_ARR ").len() == 8
-        assert report.cert_text.contains("storeReg w8 ") && report.cert_text.contains("movsxReg w64 ")
-        assert report.cert_text.contains("aluImm xor w32 ") && report.cert_text.contains("cmovReg ne w32 ")
+        let sent: Vec<mallow.isa.MachInsn> = []
+        for pr in built.1.procs {
+            assert pr.stack_arrays.len() == 1
+            sent.append_move(wire_body(built.1, report.cert_wire, pr.name))
+        }
+        assert sent.any { i => i is .StoreReg { w: .W8, .. } | .StackArrStore { w: .W8, .. } }
+        assert sent.any { i => i is .MovsxReg { dst_w: .W64, .. } }
+        assert sent.any { i => i is .AluImm { op: .Xor, w: .W32, .. } }
+        assert sent.any { i => i is .CmovReg { cond: .Ne, w: .W32, .. } }
         assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
         assert run_native_r10_harness(gas, """
             #include <stdint.h>
@@ -696,20 +763,6 @@ test "layout displacement folding stays inside disp32 and formats the minimum si
     assert gas.contains("9223372036854775807")
 }
 
-test "certifier resolves the local binary before the parent directory fallback" {
-    provide { std.sys.Host } {
-        provide { std.sys.MemFs } {
-            let here = "/repo/compiler/lean/.lake/build/bin/mallow-cert"
-            let parent = "/repo/compiler/../lean/.lake/build/bin/mallow-cert"
-            for path in [parent, here] {
-                std.sys.Fs.make_dir_all(std.path.parent(path)?)?
-                std.sys.write_text(path, "")?
-                assert find_mallow_cert_bin("/repo/compiler") == .Some(path.clone())
-            }
-        }
-    }
-}
-
 test "unsigned min and max with signed inputs and live narrowing casts certify on x86" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let built = compile_verify_lower_r10("""
@@ -738,7 +791,9 @@ test "x86 normalizes bool bytes, calls declared extrema and guards high unsigned
         let gas = emit_gas(built.1)
         assert gas.contains("call min")
         let .Ok(cert) = certify_with_lean(built.0, built.1) else { assert false; return }
-        assert cert.cert_text.contains("cmovReg ne w32 ")
+        let sent = wire_body(built.1, cert.cert_wire, "read_bit")
+        sent.append_move(wire_body(built.1, cert.cert_wire, "bool_arg"))
+        assert sent.any { i => i is .CmovReg { cond: .Ne, w: .W32, .. } }
         assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
         // Mixed-sign `requires` is rejected by check.blood (E0302); also verify x86 defense-in-depth guards on raw lowered IR.
         let mixed_c = mallow.ir.compile_to_ir("""
@@ -795,8 +850,11 @@ test "Lean vector widths follow typed operands even with misleading variable pre
         let gas = emit_gas(xm)
         assert gas.contains("vmovdqu ymm0, ymmword ptr") && gas.contains("vmovdqu xmm1, xmmword ptr")
         let .Ok(cert) = certify_with_lean(c.ir, xm) else { assert false; return }
-        assert cert.cert_text.contains(" w256") && cert.cert_text.contains(" w128")
-        assert cert.cert_text.contains(" w32 w32") && cert.cert_text.contains(" w32 w16")
+        let sent = wire_body(xm, cert.cert_wire, "masks")
+        let sizes = vec_access_sizes(sent)
+        assert sizes.contains(32) && sizes.contains(16)
+        assert sent.any { i => i is .VecToGpr { w: .W32, out_w: .W32, .. } }
+        assert sent.any { i => i is .VecToGpr { w: .W32, out_w: .W16, .. } }
         assert mallow.verify.verify_x86_object(c.ir, xm).is_ok()
     }
 }
@@ -865,8 +923,9 @@ test "Round 13 variable shifts load cl and preserve live rcx, including counts a
             }
         }
         let .Ok(report) = certify_with_lean(c.ir, xm) else { assert false; return }
-        assert report.cert_text.contains("movReg w32 rcx rsi")
-        assert report.cert_text.contains("aluReg shr w64 rax rcx")
+        let sent = wire_body(xm, report.cert_wire, "keep")
+        assert sent.any { i => i is .MovReg { w: .W32, dst: .Rcx, src: .Rsi } }
+        assert sent.any { i => i is .AluReg { op: .Shr, w: .W64, dst: .Rax, src: .Rcx } }
         assert mallow.verify.verify_x86_object(c.ir, xm).is_ok()
         assert run_native_r10_harness(gas, """
             #include <stdint.h>
@@ -913,8 +972,11 @@ test "Round 13 sibling vector declarations retain their own register widths and 
         let gas = emit_gas(built.1)
         assert gas.contains("vpor xmm1, xmm1, xmm1") && gas.contains("vpor ymm0, ymm0, ymm0")
         let .Ok(cert) = certify_with_lean(built.0, built.1) else { assert false; return }
-        assert cert.cert_text.contains(" w128") && cert.cert_text.contains(" w256")
-        assert cert.cert_text.contains(" w32 w16") && cert.cert_text.contains(" w32 w32")
+        let sent = wire_body(built.1, cert.cert_wire, "sibling")
+        let sizes = vec_access_sizes(sent)
+        assert sizes.contains(32) && sizes.contains(16)
+        assert sent.any { i => i is .VecToGpr { w: .W32, out_w: .W32, .. } }
+        assert sent.any { i => i is .VecToGpr { w: .W32, out_w: .W16, .. } }
         assert mallow.verify.verify_x86_object(built.0, built.1).is_ok()
         assert run_native_r10_harness(gas, """
             #include <stdint.h>

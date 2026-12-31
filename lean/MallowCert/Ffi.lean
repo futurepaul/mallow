@@ -1,16 +1,7 @@
-import MallowCert.Parser
 import MallowCert.Wire
 import MallowCert.Object
 
 namespace MallowCert
-
-/-- Match the exit codes of `mallow-cert certify`. -/
-@[export mw_lean_certify_text]
-def certifyTextStatus (content : String) : UInt32 :=
-  match certifyText content with
-  | .ok (_, true) => 0
-  | .ok (_, false) => 1
-  | .error _ => 2
 
 @[export mw_lean_certify_wire]
 def certifyWireStatus (bytes : ByteArray) : UInt32 := certifyWire bytes

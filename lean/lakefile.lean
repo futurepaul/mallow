@@ -34,8 +34,5 @@ lean_lib LangAudit where
 lean_lib TvAudit where
   roots := #[`MallowCert.TvAudit]
 
-lean_exe «mallow-cert» where
-  root := `Main
-
 lean_exe «mw-gen-blood» where
   root := `ExportMain

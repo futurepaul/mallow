@@ -1,45 +1,81 @@
 namespace mallow.verify
 
-priv fn generated_cert() -> (Vec<u8>, mallow.emit.LeanCertReport) needs { MwCert }
-    fails { mallow.emit.X86LowerError, mallow.emit.CertError } {
+/// Check the policy and the certificate alone. `check` and `build` always
+/// check an object too.
+pub fn check_cert_wire_inproc(policy: [u8], bytes: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_wire_with_policy(policy, bytes))
+}
+
+/// Validate the generated wire framing, fingerprint and every instruction
+/// with the linked Lean decoder.
+pub fn check_mach_insns(insns: [mallow.isa.MachInsn]) -> MachCheckStatus needs { MwCert } {
+    if insns.len() > std.u32.MAX.to_u64() { return .LimitExceeded }
+    match probe_mach_stream(mallow.isa.encode_mach_stream(insns)) {
+        .Ok(count) => if count.to_u64() == insns.len() { .Ok } else { .Rejected }
+        .Err(status) => status
+    }
+}
+
+priv fn generated_object() -> (Vec<u8>, mallow.emit.LeanCertReport, Vec<u8>) needs { MwCert }
+    fails { mallow.emit.X86LowerError, mallow.emit.CertError, mallow.emit.ElfEmitError } {
     let comp = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
     assert comp.diags.is_empty()
     assert verify_module(comp.ir, VerifyConfig.default()).diags.is_empty()
     let xm = mallow.emit.lower_to_x86(comp.ir, analyze_callgraph(comp.ir, 0))?
     // Fix the program to a single ret so the entry spDelta is at byte 92.
     xm.procs[0].body = .Safe([.Ret])
-    (public_policy_wire(comp.ir), mallow.emit.serialize_lean_cert(comp.ir, xm)?)
+    (public_policy_wire(comp.ir), mallow.emit.serialize_lean_cert(comp.ir, xm)?, mallow.emit.emit_x86_elf64(xm)?)
 }
 
-test "Lean accepts a generated x86 certificate repeatedly in one process" {
+priv fn generated_cert() -> (Vec<u8>, mallow.emit.LeanCertReport) needs { MwCert }
+    fails { mallow.emit.X86LowerError, mallow.emit.CertError, mallow.emit.ElfEmitError } {
+    let (policy, rep, _) = generated_object()?
+    (policy, rep)
+}
+
+// The certificate check and the object check must reach the same verdict.
+priv fn check_both(ir: mallow.ir.IrModule, xm: mallow.emit.X86Module) -> MachCheckStatus needs { MwCert }
+    fails { mallow.emit.CertError, mallow.emit.ElfEmitError } {
+    let policy = public_policy_wire(ir)
+    let cert = mallow.emit.serialize_lean_cert(ir, xm)?
+    let status = check_cert_wire_inproc(policy, cert.cert_wire)
+    assert check_object_wire_inproc(policy, cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?) == status
+    status
+}
+
+test "Lean accepts a generated x86 certificate and object repeatedly in one process" {
     provide { MwCert } {
-        let (policy, rep) = generated_cert()?
+        let (policy, rep, elf) = generated_object()?
         for _ in 0..32 {
-            assert check_cert_text_inproc(rep.cert_text) is .Ok
             assert check_cert_wire_inproc(policy, rep.cert_wire) is .Ok
+            assert check_object_wire_inproc(policy, rep.cert_wire, elf) is .Ok
         }
     }
 }
 
-test "Lean rejects a corrupted entry invariant in both checkers" {
-    provide { std.sys.Host, MwCert } {
-        let (policy, rep) = generated_cert()?
-        let text = rep.cert_text.replace("INV 0 0 ", "INV 0 8 ")
+test "Lean rejects a corrupted entry invariant in the certificate and object checks" {
+    provide { MwCert } {
+        let (policy, rep, elf) = generated_object()?
         rep.cert_wire[92] = 8
-        assert check_cert_text_inproc(text) is .Rejected
-        assert check_cert_wire_inproc(policy, rep.cert_wire) is .Rejected
-        let result = mallow.emit.check_lean_cert(policy, rep.cert_wire, text, .Shadow)
-        assert result is .Err(e) && e.message.contains("CERTIFY FAILED")
+        let wire = check_cert_wire_inproc(policy, rep.cert_wire)
+        assert wire is .Rejected && mach_check_error(wire).contains("Rejected by Lean")
+        let object = check_object_wire_inproc(policy, rep.cert_wire, elf)
+        assert object is .Rejected && mach_check_error(object).contains("Rejected by Lean")
     }
 }
 
-test "Lean distinguishes malformed certificate text and embedded NUL from rejection" {
-    provide { std.sys.Host, MwCert } {
-        assert check_cert_text_inproc("") is .ParseError
-        assert check_cert_text_inproc("not a certificate") is .ParseError
-        assert check_cert_text_inproc("STACKBOUND 0\n# comment\0") is .ParseError
-        let result = mallow.emit.check_lean_cert([], [], "broken", .Shadow)
-        assert result is .Err(e) && e.message.contains("CERTIFY PARSE ERROR")
+test "Lean distinguishes malformed certificate bytes and a trailing NUL from rejection" {
+    provide { MwCert } {
+        let (policy, rep, elf) = generated_object()?
+        let trailing = rep.cert_wire.clone()
+        trailing.push(0)
+        let empty: Vec<u8> = []
+        for bad in [empty, std.bytes.of_str("not a certificate"), trailing] {
+            let wire = check_cert_wire_inproc(policy, bad)
+            assert wire is .ParseError && !mach_check_error(wire).is_empty()
+            assert check_object_wire_inproc(policy, bad, elf) is .ParseError
+        }
     }
 }
 
@@ -48,7 +84,6 @@ test "Lean bounds certificate size before parsing" {
         let above_old_cap = std.text.repeat(" ", 32 * 1024 * 1024 + 1)
         assert check_cert_wire_inproc([], above_old_cap) is .ParseError
         let oversized = std.text.repeat(" ", 128 * 1024 * 1024 + 1)
-        assert check_cert_text_inproc(oversized) is .LimitExceeded
         assert check_cert_wire_inproc([], oversized) is .LimitExceeded
         assert check_cert_wire_inproc(oversized, []) is .LimitExceeded
         assert check_object_wire_inproc(oversized, [], []) is .LimitExceeded
@@ -60,18 +95,26 @@ test "Lean bounds certificate size before parsing" {
     }
 }
 
-test "Lean shadow mode fails closed in both directions and inproc bypasses the executable" {
+test "certificate and object fail closed in both directions and no external certifier is consulted" {
     provide { std.sys.Host, MwCert } {
         provide { std.sys.Env.Test } {
-            let (policy, rep) = generated_cert()?
+            let (policy, rep, elf) = generated_object()?
+            let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+            // An always-failing binary cannot veto a valid module.
             std.sys.Env.Test.set("MALLOW_CERT_BIN", "/bin/false")
-            let no = mallow.emit.check_lean_cert(policy, rep.cert_wire, rep.cert_text, .Shadow)
-            assert no is .Err(e) && e.message.contains("disagreement")
-            assert mallow.emit.check_lean_cert(policy, rep.cert_wire, "", .Inproc).is_ok()
+            assert mallow.emit.certify_with_lean(c.ir, xm) is .Ok(good) && good.verified_elf.is_some()
+            // An always-succeeding one cannot rescue either half of a bad pair.
             std.sys.Env.Test.set("MALLOW_CERT_BIN", "/bin/true")
+            xm.procs[0].body = .Safe([.LoadMem { w: .W64, dst: .Rax, mem: mallow.isa.MachMem {
+                addr: mallow.isa.MachAddress { base: .Some(.Rdi), index: .None, scale: 1, disp: 0, global_rid: .None }
+                width: .W64
+            } }, .Ret])
+            assert mallow.emit.certify_with_lean(c.ir, xm).is_err()
+            assert check_object_wire_inproc(policy, rep.cert_wire, elf) is .Ok
+            assert check_object_wire_inproc(policy, rep.cert_wire, mallow.emit.emit_x86_elf64(xm)?) is .Rejected
             rep.cert_wire[92] = 8
-            let yes = mallow.emit.check_lean_cert(policy, rep.cert_wire, rep.cert_text, .Shadow)
-            assert yes is .Err(e) && e.message.contains("disagreement")
+            assert check_object_wire_inproc(policy, rep.cert_wire, elf) is .Rejected
         }
     }
 }
@@ -202,12 +245,12 @@ priv fn x86_corpus() -> Vec<(str, u64, u64)> {
 }
 
 @timeout(ms: 60000)
-test "Session 1 x86 shadow baseline freezes certified and skipped module counts" {
+test "Session 1 x86 baseline freezes certified and skipped module counts" {
     provide { std.sys.Host, MwCert } {
         for row in x86_corpus() {
             let rep = check_workspace_paths([row.0.clone()], WorkspaceOptions {
                 target_override: .Some(.X86_64)
-                certify: .Some(.Shadow)
+                certify: .Some(.Inproc)
             })
             assert rep.diags.is_empty()
             assert rep.cert_messages.filter { m => m.starts_with("CERTIFIED OK") }.len() == row.1
@@ -273,7 +316,7 @@ test "x86 safe inline assembly accepts typed fences and rejects unsupported spel
     }
 }
 
-test "x86 caller loads retain W32 and W64 through streams and shadow certificates" {
+test "x86 caller loads retain W32 and W64 through streams and wire certificates" {
     provide { std.sys.Host, MwCert } {
         for ty in ["u32", "u64"] {
             let src = "target x86_64; export proc last(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:$ty)->$ty { return g; }"
@@ -285,26 +328,27 @@ test "x86 caller loads retain W32 and W64 through streams and shadow certificate
             let expected: mallow.isa.MachWidth = if ty == "u32" { .W32 } else { .W64 }
             assert insns.any { i => i is .CallerStackLoad { w, caller_off: 0, .. } && w == expected }
             let .Ok(report) = mallow.emit.certify_with_lean(c.ir, xm) else { assert false; return }
-            for ins in insns {
-                if ins is .CallerStackLoad { w, dst, caller_off } {
-                    assert report.cert_text.contains("callerStackLoad ${w.cert_name()} ${dst.name64()} $caller_off\n")
-                }
-            }
+            assert report.verified_elf.is_some()
+            let sent = mallow.emit.wire_body(xm, report.cert_wire, "last")
+            assert sent.any { i => i is .CallerStackLoad { w, caller_off: 0, .. } && w == expected }
         }
     }
 }
 
-test "certification rejects a malformed safe instruction before text projection" {
+test "certification rejects a malformed safe instruction in the stream, certificate and module checks" {
     provide { MwCert } {
         let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-        xm.procs[0].body = .Safe([.MovReg { w: .W64, dst: .Rsp, src: .Rax }, .Ret])
-        let result = mallow.emit.serialize_lean_cert(c.ir, xm)
-        assert result is .Err(e) && e.message.contains("Lean rejected MachInsn stream")
+        let bad: Vec<mallow.isa.MachInsn> = [.MovReg { w: .W64, dst: .Rsp, src: .Rax }, .Ret]
+        assert check_mach_insns(bad) is .Rejected
+        xm.procs[0].body = .Safe(bad)
+        let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        assert check_cert_wire_inproc(public_policy_wire(c.ir), cert.cert_wire) is .ParseError
+        assert mallow.emit.certify_with_lean(c.ir, xm).is_err()
     }
 }
 
-test "x86 vector shuffles encode imm8 and PTEST invalidates flags in the text projection" {
+test "x86 vector shuffles encode imm8 and PTEST invalidates flags in the certificate" {
     provide { std.sys.Host, MwCert } {
         let c = mallow.ir.compile_to_ir("""
             target x86_64(+avx2);
@@ -324,8 +368,28 @@ test "x86 vector shuffles encode imm8 and PTEST invalidates flags in the text pr
         assert gas.contains("vpshufd xmm1, xmm0, 27")
         assert gas.contains("vmovq xmm2, xmm1")
         let .Ok(report) = mallow.emit.certify_with_lean(c.ir, xm) else { assert false; return }
-        assert report.cert_text.contains(" vecPtest\n")
+        let sent = mallow.emit.wire_body(xm, report.cert_wire, "shuffle")
+        let ptest: Vec<mallow.isa.MachInsn> = sent.filter { i => i is .VecPure { op: .RR { op: .Vptest, .. } } }
+        assert ptest.len() == 1
         assert verify_x86_object(c.ir, xm).is_ok()
+
+        // The compare proves the load. A PTEST in between discards that fact.
+        let probe = mallow.ir.compile_to_ir("target x86_64(+avx2); export proc get(xs:slice<u8>, i:u64) {}", .None)
+        assert probe.diags.is_empty()
+        let low = mallow.emit.lower_to_x86(probe.ir, analyze_callgraph(probe.ir, 0))?
+        for clobber in [false, true] {
+            let middle: mallow.isa.MachInsn = if clobber { ptest[0].clone() } else { .Nop }
+            low.procs[0].body = .Safe([
+                .CmpReg { w: .W64, lhs: .Rdx, rhs: .Rsi }, middle, .Jcc { cond: .GeU, target_pc: 4 },
+                .MovzxMem { dst_w: .W32, dst: .Rax, mem: mallow.isa.MachMem {
+                    addr: mallow.isa.MachAddress { base: .Some(.Rdi), index: .Some(.Rdx), scale: 1, disp: 0, global_rid: .None }
+                    width: .W8
+                } },
+                .Ret
+            ])
+            let status = check_both(probe.ir, low)?
+            if clobber { assert status is .Rejected } else { assert status is .Ok }
+        }
     }
 }
 
@@ -427,8 +491,8 @@ test "MWC1 resolves local callee indices through a unique module table and rejec
         assert check_cert_wire_inproc(policy, wire) is .Ok
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("MALLOW_CERT_BIN", "/bin/false")
-            let .Ok(binary) = mallow.emit.certify_with_lean(c.ir, xm, .Inproc) else { assert false; return }
-            assert binary.cert_text.is_empty() && binary.cert_wire == wire
+            let .Ok(again) = mallow.emit.certify_with_lean(c.ir, xm) else { assert false; return }
+            assert again.verified_elf.is_some() && again.cert_wire == wire
         }
         // The first two length-prefixed names are one byte each.
         wire[35] = wire[30]
@@ -437,20 +501,14 @@ test "MWC1 resolves local callee indices through a unique module table and rejec
 }
 
 // Exercise MachCheck directly, independently of the source verifier. Every
-// rejected stream must still decode successfully in both certificate formats.
+// rejected stream must still encode as an object and decode as a certificate.
 priv fn check_signed_stream(insns: Vec<mallow.isa.MachInsn>, accept: bool) needs { MwCert }
-    fails { mallow.emit.X86LowerError, mallow.emit.CertError } {
+    fails { mallow.emit.X86LowerError, mallow.emit.CertError, mallow.emit.ElfEmitError } {
     let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
     let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
     xm.procs[0].body = .Safe(insns.clone())
-    let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
-    let text = check_cert_text_inproc(rep.cert_text)
-    let wire = check_cert_wire_inproc(public_policy_wire(c.ir), rep.cert_wire)
-    if accept {
-        assert text is .Ok && wire is .Ok
-    } else {
-        assert text is .Rejected && wire is .Rejected
-    }
+    let status = check_both(c.ir, xm)?
+    if accept { assert status is .Ok } else { assert status is .Rejected }
 }
 
 test "idiv requires a live matching sign extension and excludes exactly the overflow pair" {
@@ -534,21 +592,17 @@ test "signed slice comparison needs a non-negative index to prove an unsigned bo
             }
             """, .None)
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-        let policy = public_policy_wire(c.ir)
-        let good = mallow.emit.serialize_lean_cert(c.ir, xm)?
-        assert check_cert_wire_inproc(policy, good.cert_wire) is .Ok
+        assert check_both(c.ir, xm)? is .Ok
         // Guard an unrelated register instead of the index.
         let .Safe(insns) = xm.procs[0].body.clone() else { assert false; return }
         assert insns[0] is .TestReg { lhs: .Rdx, rhs: .Rdx, .. }
         insns[0] = .TestReg { w: .W64, lhs: .Rax, rhs: .Rax }
         xm.procs[0].body = .Safe(insns)
-        let bad = mallow.emit.serialize_lean_cert(c.ir, xm)?
-        assert check_cert_wire_inproc(policy, bad.cert_wire) is .Rejected
-        assert check_cert_text_inproc(bad.cert_text) is .Rejected
+        assert check_both(c.ir, xm)? is .Rejected
     }
 }
 
-test "B4 rejects a missing outgoing store in both certificate formats" {
+test "B4 rejects a missing outgoing store in the certificate and the object" {
     provide { MwCert } {
         let c = mallow.ir.compile_to_ir("""
             target x86_64;
@@ -557,10 +611,7 @@ test "B4 rejects a missing outgoing store in both certificate formats" {
             """, .None)
         assert c.diags.is_empty()
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-        let policy = public_policy_wire(c.ir)
-        let good = mallow.emit.serialize_lean_cert(c.ir, xm)?
-        assert check_cert_text_inproc(good.cert_text) is .Ok
-        assert check_cert_wire_inproc(policy, good.cert_wire) is .Ok
+        assert check_both(c.ir, xm)? is .Ok
         for pr in mut xm.procs {
             if pr.name != "send" { continue }
             let .Safe(code) = pr.body.clone() else { assert false; return }
@@ -568,9 +619,7 @@ test "B4 rejects a missing outgoing store in both certificate formats" {
             assert bad.len() + 1 == code.len()
             pr.body = .Safe(move bad)
         }
-        let bad = mallow.emit.serialize_lean_cert(c.ir, xm)?
-        assert check_cert_text_inproc(bad.cert_text) is .Rejected
-        assert check_cert_wire_inproc(policy, bad.cert_wire) is .Rejected
+        assert check_both(c.ir, xm)? is .Rejected
     }
 }
 
@@ -584,7 +633,6 @@ test "B4 only submitted regions can be reclaimed and in-flight memory stays inac
         let c = mallow.ir.compile_to_ir(src, .None)
         assert c.diags.is_empty()
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-        let policy = public_policy_wire(c.ir)
         let send: mallow.isa.MachInsn = .IoSubmit { reg: .Rdi }
         let take: mallow.isa.MachInsn = .IoReclaim { reg: .Rdi }
         let load: mallow.isa.MachInsn = .LoadMem {
@@ -603,14 +651,8 @@ test "B4 only submitted regions can be reclaimed and in-flight memory stays inac
         ]
         for i in 0..streams.len() {
             xm.procs[0].body = .Safe(streams[i].clone())
-            let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
-            let text = check_cert_text_inproc(rep.cert_text)
-            let wire = check_cert_wire_inproc(policy, rep.cert_wire)
-            if i == 0 {
-                assert text is .Ok && wire is .Ok
-            } else {
-                assert text is .Rejected && wire is .Rejected
-            }
+            let status = check_both(c.ir, xm)?
+            if i == 0 { assert status is .Ok } else { assert status is .Rejected }
         }
     }
 }
@@ -631,7 +673,9 @@ test "B4 MWP1 binds transfers and retained globals to source effects" {
         policy_rejects(public_policy_wire(idle.ir), released.cert_wire)
         clean.procs[0].is_io = false
         let bad = mallow.emit.serialize_lean_cert(release.ir, clean)?
-        assert check_cert_text_inproc(bad.cert_text) is .Rejected
+        // Without a policy, so this is the certificate's own transfer check.
+        assert MwCert.check_wire(bad.cert_wire) == 1
+        assert check_both(release.ir, clean)? is .Rejected
     }
 }
 
@@ -684,7 +728,7 @@ test "x86 build gates output on MWC1 acceptance and honors deny-unsafe across im
     }
 }
 
-test "plain x86 builds and shadow object checks accept signed division and indexing" {
+test "plain x86 builds and certified checks accept signed division and indexing" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_signed_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -723,12 +767,12 @@ test "plain x86 builds and shadow object checks accept signed division and index
             assert cmd_build(["build", file.clone(), "-o", asm.clone()]) == 0
             let gas = std.sys.Fs.read_text(asm)?
             assert gas.contains("idiv ") && gas.contains(if ty == "i32" { "cdq" } else { "cqo" })
-            assert cmd_check(["check", "--certify", file.clone()]) == 0
+            assert cmd_check(["check", "--certify", "--objcheck", file.clone()]) == 0
         }
     }
 }
 
-test "B4 mandatory build, shadow, object and native checks for wide internal calls" {
+test "B4 mandatory build, certificate, object and native checks for wide internal calls" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let tmp = std.r#test.TempDir.with_prefix("mw_wide_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -954,12 +998,10 @@ test "MachCheck independently rejects wrapping limits and insufficient displacem
         for src in invalid_limits() {
             let c = mallow.ir.compile_to_ir(src, .None)
             assert c.diags.is_empty()
-            // Deliberately bypass source verification. Both certificates must
+            // Deliberately bypass source verification. The certificate must
             // decode and fail during proof checking.
             let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-            let rep = mallow.emit.serialize_lean_cert(c.ir, xm)?
-            assert check_cert_text_inproc(rep.cert_text) is .Rejected
-            assert check_cert_wire_inproc(public_policy_wire(c.ir), rep.cert_wire) is .Rejected
+            assert check_both(c.ir, xm)? is .Rejected
         }
     }
 }
@@ -1011,14 +1053,8 @@ test "fused AVX2 reads require the entire displaced vector in both verifiers" {
             else { assert has_diag_code(v.diags, "E0341") }
             // Lower even the invalid cases so Lean independently sees the read.
             let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
-            let policy = public_policy_wire(c.ir)
-            let elf = mallow.emit.emit_x86_elf64(xm)?
-            let text = check_cert_text_inproc(cert.cert_text)
-            let wire = check_cert_wire_inproc(policy, cert.cert_wire)
-            let obj = check_object_wire_inproc(policy, cert.cert_wire, elf)
-            if slack == 64 { assert text is .Ok && wire is .Ok && obj is .Ok }
-            else { assert text is .Rejected && wire is .Rejected && obj is .Rejected }
+            let status = check_both(c.ir, xm)?
+            if slack == 64 { assert status is .Ok } else { assert status is .Rejected }
         }
         for operand in ["xmm(vd), [src.ptr + i + 32]", "vd, xmmword ptr [src.ptr + i + 32]"] {
             let bad = src.replace("vd, [src.ptr + i + 32]", operand)
@@ -1121,7 +1157,7 @@ test "T2.3 scalar floats stay out of integer control flow and ABI conversions" {
     }
 }
 
-test "T2.4A displaced ZMM reads and writes require 128 bytes in source, text, wire and ELF" {
+test "T2.4A displaced ZMM reads and writes require 128 bytes in source, wire and ELF" {
     provide { MwCert } {
         for access in ["vmovdqu8 zmm16, [s.ptr + i + 64]", "vpaddb zmm16, zmm31, [s.ptr + i + 64]",
             "vmovdqu8 [s.ptr + i + 64], zmm16"] {
@@ -1141,13 +1177,9 @@ test "T2.4A displaced ZMM reads and writes require 128 bytes in source, text, wi
                 // Bypass the source verifier to exercise Lean's own access proof.
                 let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
                 let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
-                assert cert.cert_text.contains(" w512")
-                let policy = public_policy_wire(c.ir)
-                let text = check_cert_text_inproc(cert.cert_text)
-                let wire = check_cert_wire_inproc(policy, cert.cert_wire)
-                let obj = check_object_wire_inproc(policy, cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?)
-                if slack == 128 { assert text is .Ok && wire is .Ok && obj is .Ok }
-                else { assert text is .Rejected && wire is .Rejected && obj is .Rejected }
+                assert mallow.emit.vec_access_sizes(mallow.emit.wire_body(xm, cert.cert_wire, "probe")) == [64]
+                let status = check_both(c.ir, xm)?
+                if slack == 128 { assert status is .Ok } else { assert status is .Rejected }
             }
         }
     }
@@ -1250,17 +1282,13 @@ test "T2.4B source and Lean independently reject excess lanes, stale masks and i
             assert c.diags.is_empty()
             let v = verify_module(c.ir, VerifyConfig.default())
             let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
-            let policy = public_policy_wire(c.ir)
-            let text = check_cert_text_inproc(cert.cert_text)
-            let wire = check_cert_wire_inproc(policy, cert.cert_wire)
-            let object = check_object_wire_inproc(policy, cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?)
+            let status = check_both(c.ir, xm)?
             if src == good {
                 assert v.diags.is_empty() && v.elided_checks == 2
-                assert text is .Ok && wire is .Ok && object is .Ok
+                assert status is .Ok
             } else {
                 assert has_diag_code(v.diags, "E0341")
-                assert text is .Rejected && wire is .Rejected && object is .Rejected
+                assert status is .Rejected
             }
         }
     }
@@ -1296,7 +1324,7 @@ test "T2.4B k0, zeroing stores, mask pressure and missing features fail closed" 
     }
 }
 
-test "T2.4B full prefixes, lane sizes and all seven mask leases certify through both formats" {
+test "T2.4B full prefixes, lane sizes and all seven mask leases certify through the wire and the object" {
     provide { MwCert } {
         for row in [("u8", "vmovdqu8", 64u32, 64u32), ("u32", "vmovdqu32", 16, 32),
             ("u64", "vmovdqu64", 8, 16), ("f32", "vmovups", 16, 16)] {
@@ -1325,9 +1353,7 @@ test "T2.4B full prefixes, lane sizes and all seven mask leases certify through 
                 }
             }
             assert seen.len() == 7
-            let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
-            assert check_cert_text_inproc(cert.cert_text) is .Ok
-            assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, mallow.emit.emit_x86_elf64(xm)?) is .Ok
+            assert check_both(c.ir, xm)? is .Ok
         }
     }
 }
@@ -1349,9 +1375,7 @@ test "T2.4B calls clobber even a known empty prefix" {
         assert c.diags.is_empty()
         assert has_diag_code(verify_module(c.ir, VerifyConfig.default()).diags, "E0341")
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-        let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
-        assert check_cert_text_inproc(cert.cert_text) is .Rejected
-        assert check_cert_wire_inproc(public_policy_wire(c.ir), cert.cert_wire) is .Rejected
+        assert check_both(c.ir, xm)? is .Rejected
     }
 }
 

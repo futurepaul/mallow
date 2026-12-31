@@ -23,7 +23,7 @@ test "switchblade_fast_search.mlw passes fmt, split-kernel verify (100% bounds e
         assert vrep.elided_checks == vrep.total_checks
         assert vrep.procs.len() == 6
 
-        // 3. Lower to x86-64, run real Lean 4 `mallow-cert`, and run real ELF `objcheck`
+        // 3. Lower to x86-64, check the ELF with embedded Lean, and run real ELF `objcheck`
         let cg = mallow.verify.analyze_callgraph(comp.ir, 0)
         let xm = lower_to_x86(comp.ir, cg)?
 
@@ -34,13 +34,13 @@ test "switchblade_fast_search.mlw passes fmt, split-kernel verify (100% bounds e
             return
         }
         assert crep.certified_procs.len() == 6
-        assert crep.skipped_unsafe.is_empty()
-        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_name_soa")
-        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_soa")
-        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_multi_soa")
-        assert crep.lean_stdout.contains("CERTIFIED OK: sb_prefilter_stage2_soa")
-        assert crep.lean_stdout.contains("CERTIFIED OK: sb_compute_word_starts")
-        assert crep.lean_stdout.contains("CERTIFIED OK: sb_score_exact_prefix_sub")
+        assert crep.skipped_unsafe.is_empty() && crep.verified_elf.is_some()
+        assert crep.certified_procs.contains("sb_prefilter_name_soa")
+        assert crep.certified_procs.contains("sb_prefilter_soa")
+        assert crep.certified_procs.contains("sb_prefilter_multi_soa")
+        assert crep.certified_procs.contains("sb_prefilter_stage2_soa")
+        assert crep.certified_procs.contains("sb_compute_word_starts")
+        assert crep.certified_procs.contains("sb_score_exact_prefix_sub")
 
         let obj_res = mallow.verify.verify_x86_object(comp.ir, xm)
         assert obj_res.is_ok()
@@ -455,7 +455,7 @@ test "odd-slot SysV64 r9 fat-handle regression passes Lean 4 certify, ELF objche
         assert vrep.assumptions.is_empty()
         assert vrep.total_checks > 0 && vrep.elided_checks == vrep.total_checks
 
-        // 2. Certify with real Lean 4 mallow-cert AND ELF objcheck
+        // 2. Certify with embedded Lean AND ELF objcheck
         let cg = mallow.verify.analyze_callgraph(comp.ir, 0)
         let xm = lower_to_x86(comp.ir, cg)?
         let cert_res = certify_with_lean(comp.ir, xm)
@@ -464,9 +464,12 @@ test "odd-slot SysV64 r9 fat-handle regression passes Lean 4 certify, ELF objche
             assert false
             return
         }
-        assert crep.lean_stdout.contains("CERTIFIED OK: odd_slot_r9_match")
-        assert crep.cert_text.contains("CALLER_ARG 8 16 u64")
-        assert crep.cert_text.contains("CALLER_ARG 16 17 ptr:")
+        assert crep.certified_procs.contains("odd_slot_r9_match")
+        assert crep.verified_elf.is_some()
+        let _ = wire_body(xm, crep.cert_wire, "odd_slot_r9_match")
+        let slots = xm.procs[0].caller_args
+        assert slots.any { ca => ca.off == 8 && ca.vid == 16 && ca.cap is .Scalar && !ca.is_u32 && !ca.is_signed }
+        assert slots.any { ca => ca.off == 16 && ca.vid == 17 && ca.cap is .Ptr { .. } }
 
         let obj_res = mallow.verify.verify_x86_object(comp.ir, xm)
         assert obj_res.is_ok()

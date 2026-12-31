@@ -2,7 +2,7 @@
 
 Lean-4-certified, zero-`unsafe`, zero-assumption, zero-`malloc` x86-64 (`+avx2, +bmi2`) HTTP/1.1 & pool KV server serving Wasm32 and WebGPU 3D raytracers.
 
-Compiled directly to Lean-verified ELF64 object files by the single-binary Mallow compiler (`/home/futurepaul/.cache/mallow/mallow`) with **zero GAS** and **zero external certifier** (`PATH="" MALLOW_CERT_BIN=/bin/false`).
+Compiled directly to Lean-verified ELF64 object files by the single-binary Mallow compiler (`target/mallow`) with **zero GAS** and **zero external certifier** (`PATH="" MALLOW_CERT_BIN=/bin/false`).
 
 ## Architecture & Files
 

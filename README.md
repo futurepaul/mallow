@@ -73,7 +73,7 @@ Then try this prompt with your coding agent.
 | --- | --- |
 | [Agent skill](skills/mallow/SKILL.md) | The language on one page, with six small kernels, each error and its fix |
 | [`examples/`](examples/find_byte.mlw), [`examples/interop/`](examples/interop/README.md) | Kernels to read, and one called from C11, Rust and Blood |
-| [`pkg/`](pkg/README.md) | Six packages for bytes, search, audio, blur, bloom and film grading. They ship the exact bytes Lean accepted, and pick a CPU or GPU tier at run time. |
+| [`pkg/`](pkg/README.md) | Seven packages for bytes, search, audio, blur, bloom, film grading and [bit-exact 2D painting](pkg/paint/README.md) across all CPU & GPU targets, plus [`pkg/jit`](pkg/jit/README.md) for sandboxed native guests. They ship the exact bytes Lean accepted. |
 | [Trust ledger](docs/verification.md) | Every claim on this page, with its theorem and its limits |
 | [Principles](docs/principles.md), [porting](docs/porting.md), [status](docs/status.md), [wishlist](WISHLIST.md) | How we build it, how to add a target, what is done and what is next |
 | [Colab benchmarks](benchmarks/colab/README.md) | Scripts that run the GPU kernels on a rented L4, A100 or H100 |
@@ -89,7 +89,7 @@ Then try this prompt with your coding agent.
 | WebAssembly | `wasm` | Node |
 | NVIDIA PTX, with INT8 Tensor Cores | `ptx` | RTX 5070 Ti |
 | SPIR-V binary for Vulkan 1.4 | `spv` | RTX 5070 Ti |
-| Metal and WebGPU shaders | `metal`, `wgsl` | Apple M4 Pro GPU. WGSL is only validated, by Naga. |
+| Metal and WebGPU shaders | `metal`, `wgsl` | Apple M4 Pro GPU (Metal); WGSL validated by Naga and executed via Naga→SPIR-V on Vulkan 1.4 ([`pkg/paint`](pkg/paint/README.md)) |
 
 SPIR-V, Metal and WGSL accept [a smaller language](skills/mallow/references/targets.md#portable-gpu-subset) than PTX. The CPU back ends share one register allocator, which cut the ARM64 code for 61 test programs from 6,659 instructions to 2,249. The PTX race check on our slowest kernel went from over 550 s to 54 ms. [More numbers](docs/status.md)
 
@@ -105,19 +105,19 @@ SPIR-V, Metal and WGSL accept [a smaller language](skills/mallow/references/targ
 | Terminates | P with `bounded(fuel)` | — | — | P | P |
 | No data races | F | n/a | n/a | P (some writes only) | **—** |
 | Integer return values match the IR | P (eligible) / T | T | T | T | T |
-| SIMD and float results match the source | T | T | T | T | T, WGSL — |
+| SIMD and float results match the source | T | T | T | T | T |
 | A violated `requires` traps | P (eligible) / T | T | T | **—** | **—** |
 
-**11 audits cover 15,006 theorems**, with no `sorry` and no axioms beyond Lean's standard ones and native `bv_decide` checks. That count includes the ones Lean generates. The source has 1,005 `theorem` declarations.
+**11 audits cover 15,617 theorems**, with no `sorry` and no axioms beyond Lean's standard ones and native `bv_decide` checks. That count includes the ones Lean generates. The source has 1,075 `theorem` declarations.
 
 | Audit | Theorems | Audit | Theorems | Audit | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
-| [x86-64](lean/MallowCert/Audit.lean) | 6,960 | [Return values](lean/MallowCert/TvAudit.lean) | 823 | [Ownership](lean/MallowCert/ProtocolAudit.lean) | 218 |
-| [ARM64](lean/MallowCert/Arm64Audit.lean) | 2,247 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 695 | [Metal](lean/MallowCert/Metal/Audit.lean) | 93 |
+| [x86-64](lean/MallowCert/Audit.lean) | 7,035 | [Return values](lean/MallowCert/TvAudit.lean) | 823 | [Ownership](lean/MallowCert/ProtocolAudit.lean) | 218 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 2,268 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 695 | [Metal](lean/MallowCert/Metal/Audit.lean) | 93 |
 | [PTX](lean/MallowCert/PtxAudit.lean) | 2,054 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 576 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 28 |
-| [Wasm32](lean/MallowCert/WasmAudit.lean) | 916 | [Language](lean/MallowCert/LangAudit.lean) | 396 | | |
+| [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,431 | [Language](lean/MallowCert/LangAudit.lean) | 396 | | |
 
-Five compiler modules are generated from Lean: the x86-64 and ARM64 encoders, the scalar and layout rules, the ownership tables and the C calling conventions. [Each theorem by name →](docs/verification.md#the-theorems)
+Five compiler modules are generated directly from Lean (including both the x86-64 and ARM64 binary encoders, the scalar and layout rules, the ownership tables and the C calling conventions). [Each theorem by name →](docs/verification.md#the-theorems)
 
 **What to watch for**
 
@@ -133,7 +133,22 @@ Five compiler modules are generated from Lean: the x86-64 and ARM64 encoders, th
 
 On x86-64, `--hermetic` refuses writable globals, externs, I/O and `unsafe`. Lean proves that such a guest writes only to its own arguments and stack (`hermetic_policy_sound`). An `export bounded(fuel) proc` also has to halt: Lean proves it returns within `(fuel + 1) × instructions` steps (`bounded_export_terminates`).
 
-[`pkg/jit`](pkg/jit/README.md) loads these guests into a seccomp sandbox on Linux, in Blood and Mallow with no C. **Its limit:** a sandboxed process that holds any writable file descriptor can map its own code and escape the check. Close them all first.
+[`pkg/jit`](pkg/jit/README.md) loads these guests into a zero-`PROT_EXEC` seccomp sandbox on Linux, in Blood and Mallow with no C: the tab pre-maps read-only `RX` code slots before seeing untrusted input, installs a filter that forbids **every** `PROT_EXEC` mapping thereafter (even if the tab holds writable framebuffer `memfd`s), and the broker runs in-process Lean verification before writing and sealing verified code (including multi-procedure guests with zero relocations) into a slot.
+
+## Bit-exact across every CPU and GPU target
+
+[`pkg/paint`](pkg/paint/README.md) implements deterministic integer premultiplied RGBA8888 2D rendering across **all 8 Mallow targets** plus pure Blood scalar. Every target produces the exact same SHA-256 on both a 256×256 UI scene (262,144 bytes) and a 2,000-command fuzz suite (26,616,000 bytes, **0 bytes different**):
+
+| Target | Hardware | Bytes different | UI scene (median) |
+| --- | --- | ---: | ---: |
+| Pure Blood scalar | Ryzen 9 9950X3D | reference | 1,845 µs |
+| x86-64 base / AVX2 ELF | Ryzen 9 9950X3D | **0** / **0** | 772 µs / 417 µs |
+| ARM64 Mach-O | Apple M4 Pro | **0** | 678 µs |
+| Wasm32 | Node / V8 | **0** | 3,073 µs |
+| NVIDIA PTX (CUDA) | RTX 5070 Ti | **0** | **63 µs** |
+| Khronos SPIR-V (Vulkan 1.4) | RTX 5070 Ti | **0** | 101 µs |
+| Apple Metal (MSL) | Apple M4 Pro GPU | **0** | 362 µs |
+| WebGPU WGSL (Naga→Vulkan 1.4) | RTX 5070 Ti | **0** | 103 µs |
 
 ## Benchmarks
 

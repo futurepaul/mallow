@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-MALLOW_BIN="${MALLOW_BIN:-/home/futurepaul/.cache/mallow/mallow}"
+MALLOW_BIN="${MALLOW_BIN:-$SCRIPT_DIR/../../target/mallow}"
 WGPU_PREFIX="${WGPU_PREFIX:-$HOME/.local/wgpu-native}"
 WGPU_INC="${WGPU_PREFIX}/include"
 WGPU_LIB="${WGPU_PREFIX}/lib/libwgpu_native.a"

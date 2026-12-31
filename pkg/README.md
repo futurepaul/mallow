@@ -10,7 +10,7 @@ Not every package has every tier.
 
 ## What is verified
 
-**All 6 packages ship Lean-certified objects via `mallow pack --vendor`.** Each `vendor/*.S` file holds the exact machine code that Lean checked, written out as bytes. No package ships compiler assembly text or a handwritten CPU dispatcher.
+**All 7 stdlib packages ship Lean-certified objects via `mallow pack --vendor`** (plus [`pkg/jit`](jit/README.md), a zero-C proof-carrying sandbox loader for Linux). Each `vendor/*.S` file holds the exact machine code that Lean checked, written out as bytes. No package ships compiler assembly text or a handwritten CPU dispatcher.
 
 | Piece | What you can rely on |
 | --- | --- |
@@ -22,7 +22,7 @@ Not every package has every tier.
 
 Run `pkg/<name>/build_pack.sh` after changing a kernel or the compiler. It certifies the kernels again, compares `vendor/` with the result down to the machine code, and runs the guard-page tests at every tier. `--update` replaces the generated files. Object files and archives are never committed.
 
-## Overview of Stdlib Packages (6 Packages)
+## Overview of Stdlib Packages (7 Packages + `pkg/jit`)
 
 | # | Package | Blood Service | Domain | Kernels | Tiers | One-Liner Blood DI |
 | ---: | --- | --- | --- | ---: | --- | --- |
@@ -32,6 +32,8 @@ Run `pkg/<name>/build_pack.sh` after changing a kernel or the compiler. It certi
 | 4 | [`pkg/blur`](blur/README.md) | `mallow_blur.BlurRgba` | `RGBA f32` separable Gaussian blur | 4 (+2 PTX) | PTX GPU, AVX-512, AVX2+FMA3, Base x86-64 + Scalar | `provide { mallow_blur.BlurRgba.Auto }` |
 | 5 | [`pkg/bloom`](bloom/README.md) | `mallow_bloom.BloomRgba` | `RGBA f32` Moffat-PSF & Dual-Kawase bloom | 5 (+5 PTX) | PTX GPU, AVX-512, AVX2+FMA3, Base x86-64 + Scalar | `provide { mallow_bloom.BloomRgba.Auto }` |
 | 6 | [`pkg/cinema`](cinema/README.md) | `mallow_cinema.Cinema` | CinemaGrade sRGB/vignette/grain + OCIO AgX | 4 (+7 PTX) | Resident-VRAM PTX GPU, AVX-512, AVX2+FMA3, Base x86-64 + Scalar | `provide { mallow_cinema.Cinema.Auto }` |
+| 7 | [`pkg/paint`](paint/README.md) | `mallow_paint.Paint` | Bit-exact 2D RGBA8888 mini-Skia (0-bit-diff on all 9 targets) | 5 (all CPU & GPU) | PTX, SPIR-V, Metal, WGSL, AVX2, Base x86-64, ARM64, Wasm32 + Scalar | `provide { mallow_paint.Paint.Auto }` |
+| — | [`pkg/jit`](jit/README.md) | `mallow_jit` | Zero-C zero-`PROT_EXEC` Broker+Tab proof-carrying guest loader | 20 Linux syscalls | x86-64 Linux (`seccomp-bpf` + pre-mapped sealed RX slots) | `mallow_jit.SlotPool` + `CodeSlots` |
 
 The timings below predate `mallow pack`. They used compiler assembly text and an AVX1 base tier, and have not been repeated.
 

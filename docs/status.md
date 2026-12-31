@@ -1,22 +1,25 @@
 # Mallow Build Status & Roadmap
 
-Snapshot of what is shipped on `main`, what is actively wrapping up in Wave 5, and what is queued next.
+Snapshot of what is shipped on `main` (Waves 1–6 complete), what is active in Wave 7, and what is queued next.
 
 ---
 
 ## 1. What We Have Built (Merged & Verified on `main`)
 
 ### Formal Verification & Lean 4 Proof Stack
-- **15,006 audited Lean 4 theorems across 11 audits** (`0` `sorry`, `0` forbidden axioms):
-  - `Audit` (x86-64): **6,960** · `Arm64Audit`: **2,247** · `PtxAudit`: **2,054** · `WasmAudit`: **916** · `TvAudit`: **823** · `CoreAudit`: **695** · `SpirvAudit`: **576** · `LangAudit`: **396** · `ProtocolAudit`: **218** · `Metal.Audit`: **93** · `Wgsl.Audit`: **28**
+- **15,617 audited Lean 4 environment theorems across 11 audits** (**1,075** source `theorem` declarations, `0` `sorry`, `0` forbidden axioms):
+  - `Audit` (x86-64): **7,035** · `Arm64Audit`: **2,268** · `PtxAudit`: **2,054** · `WasmAudit`: **1,431** · `TvAudit`: **823** · `CoreAudit`: **695** · `SpirvAudit`: **576** · `LangAudit`: **396** · `ProtocolAudit`: **218** · `Metal.Audit`: **93** · `Wgsl.Audit`: **28**
 - **Zero monoliths:** Modularized `X86/*` (12 modules), `Arm64/*` (7 modules), `Ptx/*` (9 modules), and `Spirv/*` (6 modules) — incremental Lean rebuilds dropped to ~2 s.
-- **Shared ISA-neutral `Core/` + 5 Lean → Blood codegen cascades** (enforced by `mw-gen-blood --check`):
-  1. `x86_mach_gen.blood` (x86-64 machine schema)
+- **Shared ISA-neutral `Core/` + 6 Lean → Blood codegen cascades** (5 generated modules enforced by `mw-gen-blood --check`):
+  1. `x86_mach_gen.blood` (x86-64 machine schema **+ safe binary encoder generated directly from `Object.lean`**, cutting **−718 net lines** from `elf_x86.blood`!)
   2. `arm64_mach_gen.blood` (ARM64 machine schema + typed encoder)
   3. `lang_gen.blood` (layout sizes, alignments, field offsets)
   4. `protocol_gen.blood` (`Protocol.lean` ownership & channel protocols — replaced deleted 1,614-LOC `protocol.blood`)
   5. `abi_gen.blood` (`Core/Abi.lean` calling conventions — 2,300/2,300 argument words matched against Clang across Darwin ARM64, Linux ARM64, Linux x86-64, Windows x86-64)
+- **Wasm32 whole-execution big-step safety theorem (`wasm_export_safe`):** Closes the inductive execution proof over structured branches, nested calls, frame restoration, memory permissions, read-only byte preservation and explicit traps (**1,431** audited Wasm theorems).
 - **In-process x86-64 Translation Validation (`Tv.lean`):** Proves scalar return equivalence (`evalMachine == Lang.eval`) including `.trap` on violated `requires` (823 theorems).
+- **Array-backed `X86/*` Lean FFI speedups:** Improved Lean FFI wall time across all 5 measured workloads (`vm.mlw` `120.0 → 100.5 ms`, `js.mlw` `518.8 → 447.5 ms`, `diamonds_800` `30.1 → 26.0 ms`).
+- **JSX deleted completely (−880 net LOC across 72 files):** Plain `unsafe { }`, `gpu_dispatch(...)`, `gpu_wait()`, `io_submit(b)`, `io_reclaim(b)` statements everywhere; `spirv`, `metal`, and `wgsl` are first-class `TargetArch` values with `match target` and fail-closed `E0504`. Tag `last-jsx` (`7516dd8`) preserves the final JSX-capable build.
 
 ### Targets & Hardware Capabilities
 - **x86-64 ELF64 & Static Archives (`.a`):**
@@ -47,46 +50,32 @@ Snapshot of what is shipped on `main`, what is actively wrapping up in Wave 5, a
   - **10th Lean Audit (`Metal.Audit`, 93 theorems):** compiled via `xcrun metal` + `metallib`, **5/5** kernels executed **live on Apple M4 Pro GPU** bit-exact with all canaries intact (`2.2 ms` build).
   - **11th Lean Audit (`Wgsl.Audit`, 28 theorems):** **9/9** WGSL shaders validated by Naga 31.0.1 (`2.3 ms` build).
 
-### Packaging, Tooling, Interop & Zero-C Stack
-- **`mallow pack --vendor`:** All **6 stdlib packages** (`bytes`, `search`, `audio`, `blur`, `bloom`, `cinema` — 42 kernels, 44 Lean-checked artifacts) ship exact Lean-checked machine bytes with generated CPU/GPU dispatchers (`-7,450+` net LOC; `tests/smoke.sh` 100% green).
-- **`pkg/jit` (Zero-C 2-Step Broker+Tab Proof-Carrying Loader):** Pure Blood + audited Mallow syscall edge (`0` lines of C, `10/10` live tests in debug/`--release`/`--asan`) — Broker runs in-process Lean + seals `memfd` (`F_SEAL_WRITE|SHRINK|GROW|SEAL`), sends via `SCM_RIGHTS` to a `seccomp-bpf` Tab process. Security limit for writable fds documented honestly in [`pkg/jit/README.md`](../pkg/jit/README.md).
+### Packaging, Stdlib, Sandboxing & Public Launch
+- **`mallow pack --vendor` & 7 stdlib packages:** `bytes`, `search`, `audio`, `blur`, `bloom`, `cinema`, and **`pkg/paint` ("mini Skia")** — deterministic integer premultiplied RGBA8888 verified **0 bytes different across 26.6 MB (2,000 random commands + 256×256 UI scene) on ALL 9 CPU & GPU targets** (Pure Blood scalar, x86-64 base + AVX2, Apple M4 Pro ARM64, Node/V8 Wasm32, RTX 5070 Ti CUDA PTX `63 µs`, Vulkan 1.4 SPIR-V `101 µs`, Apple M4 Pro Metal GPU `362 µs`, and Naga→Vulkan 1.4 WGSL `103 µs`).
+- **`pkg/jit` v2 (Airtight Zero-`PROT_EXEC` Broker+Tab Proof-Carrying Loader):** Pure Blood + audited Mallow syscall edge (`0` lines of C, **20/20** live uncached tests) — pre-mapped read-only RX `memfd` slots + `build_zero_exec_filter` closing the Linux 7.3 writable-fd bypass (`-EPERM` on all forged-code attempts from a tab holding a writable framebuffer `memfd`), `verify_elf_bytes` API, AND **intra-`.text` PC32 call resolution** (multi-procedure `call_private.mlw` compiles with 0 relocations and runs live inside a zero-`PROT_EXEC` slot!).
+- **Agent skill & Colab runners:** [`skills/mallow/`](../skills/mallow/SKILL.md) with executable `check.sh` (13 commands, 16 certified blocks, 9 rejections), [`AGENTS.md`](../AGENTS.md), [`CLAUDE.md`](../CLAUDE.md), and [`benchmarks/colab/`](../benchmarks/colab/README.md).
 - **Standalone verification & bindings:** `mallow verify <artifact> --against <src.mlw>` (and `--cert <x.cert>`), `--emit-cert`, `--emit asm` (explicitly uncertified), `--timings`, Rust/C/Blood bindgen with `@align(N)` + `checked_*` wrappers + staticlib `.a`.
-- **Radical honesty & deletions:** Deleted legacy text certificates (`-1,100` LOC), legacy `freeze` (`-1,070` LOC), untrusted `protocol.blood` (`-1,614` LOC), and hard-errored 5 lying no-op JSX tags. Added [`docs/principles.md`](principles.md), [`docs/porting.md`](porting.md), [`docs/verification.md`](verification.md), and [`WISHLIST.md`](../WISHLIST.md).
-- **Real-world external validation & installed binary:** **651/651** uncached compiler tests, **0** lint findings, **42/42** `tests/smoke.sh` package kernels, **10/10** `pkg/jit` tests, **117/117** `mallow-browser` x86-64 `@root`s, and **59/59** `mallow-llm` `@root`s.
-  - Installed `~/.cache/mallow/mallow`: commit **`7516dd8`**, `sha256: 673015ef7d14862d042700811e36cb95f958b6cfdb97df46f965cb09415437cd` (ready for `mallow-browser` and `mallow-llm` to pick up in the morning — neither was woken tonight).
+- **Full Wave 6 gate on `main`:** **662/662** uncached compiler tests, **0** lint findings, **11/11** Lean audits (`15,617` theorems), **43/43** workspace tests, **7/7** guard-page suites (`tests/smoke.sh` PASS), **20/20** `pkg/jit` tests, `skills/mallow/check.sh` PASS.
 
 ---
 
-## 2. What We Have Started Building (Active In-Flight Work)
+## 2. What We Have Started Building (Active Wave 7 Lanes)
 
-**All Wave 5 lanes are finished, merged, gated, and cleaned up (`0` active subagents, `0` leftover worktrees).**
-
-Small known items surfaced during Wave 5 that are ready for quick follow-up fixes:
-- **Docs refresh:** Refresh `README.md` and `docs/verification.md` with the final Wave 5 numbers (**11 audits, 15,006 theorems**, `--hermetic`, `bounded(fuel)`, `--emit spv|metal|wgsl`, ARM64 `--allow-unsafe`, `verify --launch`).
-- **3 edge bugs noted by Opus W5-5:**
-  1. In an `unsafe` x86 proc, `rax = &global` puts the address in the wrong register without error (`elf_x86.blood`).
-  2. On ARM64, `xs[i + j]` with two `u32` values passes `mallow check` but Lean rejects it (`Arm64/*`).
-  3. `tests/corpus/examples/cross/entry.arm64.mlw` macros aren't substituted before the mixed ARM64 emitter sees them.
+1. **Lean Spec → Fearless Assembly ("Bumper Cars") (`W7-1`):** Extending `Tv.lean` to `rodata` LUTs + fixed-size `ptr<Layout>` / `[u64; N]` structs, `MallowCert.Spec` + `export_lean_spec`, and 3 extensional-spec bumper-car proofs (`examples/lean_spec_demo/BumperCars.lean`) obeying [Principle 9](principles.md).
+2. **Shared `Core/ConstTime.lean` + ARM64 Constant-Time Proof & Hardware Crypto ISA (`W7-2`):** ISA-neutral constant-time noninterference lattice, `arm64_const_time_sound`, generalized `TBZ`/`TBNZ`, and ARM64 `aese`/`aesmc`/`pmull`/`pmull2`/`sha256h`/`sha256h2`/`sha256su0`/`sha256su1`/`adds`/`adcs`/`subs`/`sbcs` verified live on Apple M4 Pro.
+3. **x86-64 Hardware Crypto ISA Cascade (`W7-3`):** `vaesenc`, `vaesenclast`, `vaeskeygenassist`, `vpclmulqdq`, `sha256rnds2`, `sha256msg1`, `sha256msg2` cascading directly through W6-2's generated x86 encoder + live Zen 5 NIST AES-128 / GHASH / SHA-256 vectors.
+4. **PTX Split-Lane Static `Linear.lean` Proof & Offset-Aware `RaceFree.lean` (`W7-4`):** Proving `(tid >> k, tid & (2^k - 1))` / warp+lane split indices statically race-free and adding subtracted-offset `0` launch candidates to fix `mallow-llm`'s `attn_fin` regression.
 
 ---
 
 ## 3. What We Want to Build Next (Prioritized Queue)
 
-### Near-Term (Next Wave)
-- **Retire JSX completely:** Delete `component` / `<Tag>` grammar and expander; replace remaining `<Unsafe>` / `<GpuDispatch>` / `<IoSubmit>` / `<IoWait>` with plain statements.
-- **Unify `x86.blood` onto shared `regalloc.blood`:** Delete duplicate ~500-LOC x86 regalloc so x86-64 and ARM64 share one allocator and both enforce 1-to-1 instruction-shape tests.
-- **`pkg/jit` v2 (Airtight Browser Wasm AOT Loader):**
-  - Pre-mapped read-only RX `memfd` slot mode (zero `PROT_EXEC` syscalls allowed after `seccomp` even when tabs hold writable pixel `memfd`s).
-  - Intra-object PC32 relative call resolution inside `.text` (zero `.rela.text` for multi-proc guests).
-  - In-process `bytes → bytes` compile (no Lean) & contract-driven Lean check library APIs.
-- **Portable GPU CLI + Browser Paint Demo:** Single `gpu proc` emitting PTX / SPIR-V / Metal MSL / WGSL, plus a small verified blur/blend shader running live on both Vulkan (5070 Ti) and Metal (M4 Pro).
-- **Wasm32 whole-execution big-step safety theorem (`wasm_export_safe`):** Close the inductive big-step execution proof matching x86-64 and ARM64.
-
-### Medium-Term (Compiler Speed & Trust-Boundary Shrinkage)
-- **Sub-5 ms JIT-speed Lean FFI (`Array`-backed `X86/*`):** Replace `List` association lookups in `lean/MallowCert/X86/*` with `Array`s.
-- **Generate safe x86-64 binary encoder in `x86_mach_gen.blood` from `Object.lean`:** Delete duplicate ~500-LOC safe encoder in `elf_x86.blood`.
-- **Wasm AOT ergonomics:** `v128` register spilling (>16 live vectors), labelled `break`, dense `u32` `match` jump tables, bounded recursion, `store_u16_le/u32_le/u64_le`, and ARM64 NEON slice load/store.
-- **Quiet ~25-min benchmark window (`load < 2`):** Uncontended `mallow-llm` Tensor Core prefill + decode vs `llama.cpp` CUDA (and Bloodshot 1080p60).
+### Near-Term (Wave 7B / 8)
+- **End-to-end `secret` & `declassify(...)` constant-time checking** on both x86-64 and ARM64 (wiring `X86/*` onto `Core/ConstTime.lean` + surface syntax for `mallow-browser`'s TLS port).
+- **`mallow export-lean` CLI + real `vjeux/lean-web` spec integration** (`slean` dual-checked).
+- **Unify `x86.blood` onto shared `regalloc.blood`:** Delete duplicate x86 regalloc so x86-64 and ARM64 share one allocator and both enforce 1-to-1 instruction-shape tests.
+- **Small fixes:** ARM64 widened `u32 + u32` front-end `E0341` in `verify/check.blood`, `cross/entry.arm64.mlw` macro expansion before mixed ARM64 emit, x86 `adc`/`sbb` carry arithmetic after `Tv.lean` lands.
+- **Colab uncontended GPU benchmarks** (L4/A100/H100 for Bloodshot 1080p60 & `mallow-llm` once `W7-4` lands).
 
 ### Longer-Term (From [`WISHLIST.md`](../WISHLIST.md))
 - **Retire `lean_cert.blood` (~2,400 LOC):** Run certificate inference directly inside Lean so certificate-vs-checker drift disappears permanently.

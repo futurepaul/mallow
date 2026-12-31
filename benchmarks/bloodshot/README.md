@@ -6,7 +6,7 @@ This benchmark proves how fast real, unmodified 1080p60 **Bloodshot** flagship f
 
 - **CPU**: AMD Ryzen 9 9950X3D (16 cores / 32 threads, AVX-512F/BW/DQ/VL/VNNI/BF16, AVX2, FMA3, BMI2, F16C)
 - **GPU**: NVIDIA GeForce RTX 5070 Ti (16 GiB VRAM, Blackwell `sm_120`, driver 620.85.02; zero link-time `-lcuda` — loaded lazily via `dlopen("libcuda.so.1")` with silent CPU fallback when `MALLOW_GPU=0` or no GPU is present)
-- **Mallow Compiler**: Release `/home/futurepaul/.cache/mallow/mallow` (`47437e5457066387`)
+- **Mallow Compiler**: Release `mallow` (`47437e5457066387`)
 - **Apples-to-Apples Guarantee**:
   - Exact same 1920×1080 @ 60fps resolution, frame count, shutter samples, codec (`--backend ffmpeg`, libx264 H.264 + AAC stereo audio), and Bloodshot thread pool (`bs_rows` across all 32 threads) for Stock vs Mallow.
   - Stock Bloodshot compiles C passes with `clang -O3 -std=c23 -march=x86-64-v3 -ffp-contract=off` (so Stock is already multi-threaded clang AVX2!).

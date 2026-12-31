@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-MALLOW_BIN="${MALLOW_BIN:-/home/futurepaul/.cache/mallow/mallow}"
+MALLOW_BIN="${MALLOW_BIN:-$ROOT_DIR/../../target/mallow}"
 
 if [[ ! -x "$MALLOW_BIN" ]]; then
   echo "error: Mallow compiler not found or not executable at $MALLOW_BIN" >&2

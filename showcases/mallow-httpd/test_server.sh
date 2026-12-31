@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-MALLOW_BIN="${MALLOW_BIN:-/home/futurepaul/.cache/mallow/mallow}"
+MALLOW_BIN="${MALLOW_BIN:-$ROOT_DIR/../../target/mallow}"
 TMP_DIR="$(mktemp -d /tmp/mw_httpd_test.XXXXXX)"
 SRV_PID=""
 

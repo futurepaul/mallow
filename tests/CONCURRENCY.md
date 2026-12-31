@@ -4,7 +4,7 @@
 
 An `io proc` must return every caller borrow live, including on early returns.
 An explicit retained-global policy can cover globals. An outstanding borrowed
-argument fails with E0346. A bare `<IoWait buf={b} />` marks a completion
+argument fails with E0346. A bare `io_reclaim(b);` marks a completion
 supplied by the host. It emits no wait instruction. Run `check --assumptions`
 to see each completion and host executor, and a separate section for GPU
 launch preconditions. See [the I/O example](corpus/c_ok.mlw).

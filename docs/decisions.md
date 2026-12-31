@@ -41,6 +41,6 @@ High-leverage choices to align on before kicking off the next wave. Each item ha
 - **Recommendation:** **(1) Generated x86 encoder + `Array`-backed X86 Lean FFI** (cuts code AND unlocks `<5 ms` Wasm AOT verification) + **(3) Wasm32 big-step soundness** (closes the last per-step-only target proof).
 
 ## 7. `target/mallow` & Repo Hygiene: Push to Remote?
-- **Context:** None of today's commits (Waves 1–5) have been pushed to any remote git repo yet — everything is safely committed locally on `main` in `/home/futurepaul/.t3/projects/mallow`.
+- **Context:** Waves 1–5 were kept local on `main` while iterating rapidly.
 - **Decision:** Keep everything local while iterating, or push a milestone tag/branch tomorrow after Wave 5 merges and passes a full clean gate?
 - **Recommendation:** Review `git log` tomorrow morning, run one full uncached gate after the final Wave 5 lanes merge, and push once you've eyeballed the refreshed `README.md` / `docs/verification.md`.

@@ -2,7 +2,7 @@
 
 This is the ledger behind every safety claim in this repository. If another page says more than this one, this one wins.
 
-It describes the compiler at `7516dd8`. The counts and compiler behavior below were reproduced on that build. Results from the live GPU, Apple and FFmpeg tests are quoted from the pages they link to.
+It describes the Wave 6 compiler on `main`. The counts and compiler behavior below were reproduced directly on this tree. Results from the live GPU, Apple and FFmpeg tests are quoted from the pages they link to.
 
 **In one paragraph.** `mallow build` runs a Lean-verified checker, inside the compiler, on the exact output it is about to write. That holds for `elf`, `staticlib`, `macho`, `wasm`, `ptx`, `spv`, `metal` and `wgsl`. If the check fails, nothing is written. Lean proves memory safety on every one of them, return values for a subset of scalar x86-64 procedures, termination for x86-64 procedures marked `bounded(fuel)`, and that some PTX writes never collide. It does not prove that SIMD or floating-point results are right, that a GPU kernel is free of every data race, or that the front end understood your source.
 
@@ -43,7 +43,7 @@ It describes the compiler at `7516dd8`. The counts and compiler behavior below w
 | Terminates, with matching barriers | P⁴ | P⁴ | P⁴ | P⁴ |
 | No two invocations write the same bytes | P, partly⁶ | **—** | **—** | **—** |
 | No invocation reads what another writes | **—** | **—** | **—** | **—** |
-| Results match the source | T | T | T | —¹² |
+| Results match the source | T | T | T | T¹² |
 | A violated `requires` traps | **—**⁹ | **—**⁹ | **—**⁹ | **—**⁹ |
 
 1. The GPU driver, `ptxas`, Apple's compiler or the browser compiles this output afterwards, and is trusted.
@@ -57,7 +57,7 @@ It describes the compiler at `7516dd8`. The counts and compiler behavior below w
 9. See [`requires` at the boundary](#requires-at-the-boundary).
 10. See [bounded execution](#bounded-and-hermetic-guests).
 11. These formats refuse integer division.
-12. The WGSL text is validated by Naga. No test runs it.
+12. The WGSL text is validated by Naga; [`pkg/paint`](../pkg/paint/README.md) also translates its certified WGSL shader via Naga→SPIR-V and verifies 0-bit-diff execution on Vulkan 1.4 (RTX 5070 Ti). Browser WebGPU runtime execution is not yet automated.
 
 Every cell assumes the caller passes valid, disjoint regions and the CPU has the declared features. `unsafe` code is outside every cell. "Terminates —" is literal: an infinite loop certifies on x86-64, ARM64 and Wasm32.
 
@@ -73,7 +73,7 @@ Static libraries hold the same checked object. The archive around it is not chec
 | x86-64 termination | `bounded_export_terminates` in [`Object.lean`](../lean/MallowCert/Object.lean), from `bounded_fuel_terminates` in [`X86/Sound.lean`](../lean/MallowCert/X86/Sound.lean) | An export marked `bounded(fuel)` returns within `(fuel + 1) × instructions` steps, with no fault or trap. |
 | x86-64 hermetic guests | `hermetic_policy_sound` in [`Object.lean`](../lean/MallowCert/Object.lean) | No imports, I/O, unsafe code or writable globals. Every write lands in a writable argument or the guest's own stack. |
 | ARM64 ELF64 and Mach-O | `arm64_checkObject_sound` in [`Arm64Object.lean`](../lean/MallowCert/Arm64Object.lean) | Every reachable state, including nested calls, can take a safe step or stops at an intended trap. Returns restore the frame. |
-| Wasm32 | `checkWasmObject_sound` in [`WasmObject.lean`](../lean/MallowCert/WasmObject.lean) | The bytes are canonical and every function is well typed with safe accesses and divisions. This is a per-instruction result with step lemmas. There is no theorem over whole executions. |
+| Wasm32 | `checkWasmObject_sound` and `wasm_export_safe` in [`WasmObject.lean`](../lean/MallowCert/WasmObject.lean) | The bytes are canonical, every function is well typed, and whole-execution big-step safety holds across structured branches, nested calls, frame restoration, memory permissions, read-only byte preservation and explicit traps. |
 | PTX workgroups | `ptx_certify_sound` in [`Ptx/Sound.lean`](../lean/MallowCert/Ptx/Sound.lean) | For one workgroup, accesses are in bounds, every lane terminates and barriers agree. |
 | PTX writes | `certify_races`, `race_static_sound` and `race_sound` in [`Ptx/Sound.lean`](../lean/MallowCert/Ptx/Sound.lean) | See [write races](#write-races). |
 | One PTX launch | `checkPtxLaunch_sound` in [`PtxFfi.lean`](../lean/MallowCert/PtxFfi.lean) | This grid, with these buffers and scalars, meets the launch contract and has no write races. |
@@ -91,7 +91,7 @@ Static libraries hold the same checked object. The archive around it is not chec
 
 | Lean source | Generated Blood | Contents |
 | --- | --- | --- |
-| [`Mach.lean`](../lean/MallowCert/Mach.lean) | [`x86_mach_gen.blood`](../compiler/src/isa/x86_mach_gen.blood) | x86-64 instructions and encoder |
+| [`Mach.lean`](../lean/MallowCert/Mach.lean) + [`Object.lean`](../lean/MallowCert/Object.lean) | [`x86_mach_gen.blood`](../compiler/src/isa/x86_mach_gen.blood) | x86-64 instructions, wire schema and safe binary encoder |
 | [`Arm64Mach.lean`](../lean/MallowCert/Arm64Mach.lean) | [`arm64_mach_gen.blood`](../compiler/src/isa/arm64_mach_gen.blood) | ARM64 instructions and encoder |
 | [`Lang.lean`](../lean/MallowCert/Lang.lean) | [`lang_gen.blood`](../compiler/src/ir/lang_gen.blood) | Scalar and layout rules |
 | [`Protocol.lean`](../lean/MallowCert/Protocol.lean) | [`protocol_gen.blood`](../compiler/src/verify/protocol_gen.blood) | Ownership tables |
@@ -101,15 +101,15 @@ Static libraries hold the same checked object. The archive around it is not chec
 
 The two counts below measure different things, so we never quote one without the other.
 
-- **1,005 source declarations.** This counts every `theorem` written under `lean/MallowCert/`. Of these, 897 lines start with `theorem ` and the other 108 carry a modifier such as `private`.
-- **15,006 audited environment theorems.** This also includes helper and equation theorems that Lean generates. It is a measure of audit coverage, not of how much we proved by hand. No theorem is counted by two audits.
+- **1,075 source declarations.** This counts every `theorem` written under `lean/MallowCert/`. Of these, 959 lines start with `theorem ` and the other 116 carry an attribute or modifier such as `@[simp]` or `private`.
+- **15,617 audited environment theorems.** This also includes helper and equation theorems that Lean generates. It is a measure of audit coverage, not of how much we proved by hand. No theorem is counted by two audits.
 
 | Audit | Environment theorems | Native `bv_decide` checks |
 | --- | ---: | ---: |
-| [x86-64](../lean/MallowCert/Audit.lean) | 6,960 | 127 |
-| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 2,247 | none allowed |
+| [x86-64](../lean/MallowCert/Audit.lean) | 7,035 | 127 |
+| [ARM64](../lean/MallowCert/Arm64Audit.lean) | 2,268 | none allowed |
 | [PTX](../lean/MallowCert/PtxAudit.lean) | 2,054 | none allowed |
-| [Wasm32](../lean/MallowCert/WasmAudit.lean) | 916 | 4, also counted under x86-64 |
+| [Wasm32](../lean/MallowCert/WasmAudit.lean) | 1,431 | 4, also counted under x86-64 |
 | [Translation validation](../lean/MallowCert/TvAudit.lean) | 823 | 101 |
 | [Shared core](../lean/MallowCert/Core/CoreAudit.lean) | 695 | none allowed |
 | [SPIR-V](../lean/MallowCert/Spirv/Audit.lean) | 576 | none allowed |
@@ -117,7 +117,7 @@ The two counts below measure different things, so we never quote one without the
 | [Ownership protocols](../lean/MallowCert/ProtocolAudit.lean) | 218 | none allowed |
 | [Metal](../lean/MallowCert/Metal/Audit.lean) | 93 | none allowed |
 | [WGSL](../lean/MallowCert/Wgsl/Audit.lean) | 28 | none allowed |
-| **11 audits** | **15,006** | **259** |
+| **11 audits** | **15,617** | **259** |
 
 **Axioms.** The audits fail the build on any axiom outside a fixed list. They allow Lean's standard `propext`, `Classical.choice` and `Quot.sound`. Four of them also allow closed `bv_decide` checks, where a SAT certificate is checked by compiled native code instead of the Lean kernel. There are 259 of these, and they add Lean's compiler to what you trust.
 
@@ -177,7 +177,7 @@ Both are x86-64 only, and both are for code you did not write.
 
 - **`bounded(fuel)`** charges one unit of a `u64` argument for each loop iteration and returns 0 when it runs out. Lean proves the bound on the machine code of the ELF file. The procedure must be a leaf without unsafe code, I/O, `requires` or `ensures`.
 - **`--hermetic`** refuses writable globals, externs, I/O and unsafe code, in the front end and again in Lean. It does not limit time.
-- **Neither is a process sandbox.** [`pkg/jit`](../pkg/jit/README.md) runs such guests under seccomp. Its filter fails if the sandboxed process holds any writable file descriptor, because that process could then map its own bytes as code. Close them first.
+- **Neither is a process sandbox.** [`pkg/jit`](../pkg/jit/README.md) runs such guests under seccomp. Its default pre-mapped slot mode (`build_zero_exec_filter`) forbids **all** `PROT_EXEC` mappings after lockdown, even when the tab holds writable `memfd`s (such as shared pixel buffers); its legacy `build_filter` mode still requires closing all writable file descriptors first.
 
 ### Floating point on x86-64
 
@@ -274,7 +274,7 @@ The front end checks `own<T>`, `shared<T>`, channels and pool slots. The tables 
 | [Tensor Cores](../compiler/src/emit/ptx_cert_tests.blood) | INT8 matrix products on an NVIDIA GPU compared with a CPU model |
 | [Live Vulkan](../compiler/src/emit/spirv_tests.blood) | Nine SPIR-V kernels pass `spirv-val`. Five run on an RTX 5070 Ti under Vulkan 1.4 and match the CPU, with the bytes around each buffer unchanged. |
 | [Live Metal](../compiler/src/emit/metal_tests.blood) | Five kernels run on an Apple M4 Pro GPU and match bit for bit |
-| [WGSL](../compiler/src/emit/wgsl_tests.blood) | Nine shaders pass Naga. None is run. |
+| [WGSL](../compiler/src/emit/wgsl_tests.blood) & [`pkg/paint`](../pkg/paint/README.md) | Nine shaders pass Naga; `pkg/paint`'s WGSL shader also compiles via Naga→SPIR-V and matches all 8 other targets 0-bit-diff on Vulkan 1.4 (RTX 5070 Ti). |
 | [Calling conventions](../compiler/src/ir/abi_gen_tests.blood) | Where Lean's tables put arguments compared with Clang for Linux, macOS and Windows |
 | Raw assembly, [x86-64](../compiler/src/emit/elf_x86_tests.blood) and [ARM64](../compiler/src/emit/arm64_obj_tests.blood) | `--allow-unsafe` bytes compared with GNU `as` and Clang, plus a native `getpid` |
 | [FFmpeg `checkasm`](../benchmarks/ffmpeg_checkasm/README.md) | 22/22 checks on each of three seeds, for eight kernels |
@@ -283,9 +283,9 @@ The front end checks `own<T>`, `shared<T>`, channels and pool slots. The tables 
 
 ## Shipped packages
 
-The six [`pkg/`](../pkg/README.md) libraries ship machine code that Lean accepted, written as bytes in `vendor/*.S` by `mallow pack --vendor`. They no longer ship compiler assembly.
+The seven [`pkg/`](../pkg/README.md) libraries ship machine code that Lean accepted, written as bytes in `vendor/*.S` by `mallow pack --vendor`. They no longer ship compiler assembly.
 
-- **All 42 package kernels pass Lean and reproduce bit-for-bit.** `tests/smoke.sh` rebuilds every kernel offline through in-process Lean, runs each `pkg/*/build_pack.sh`, and confirms every vendored `.S` and `.ptx` matches fresh output.
+- **All package kernels pass Lean and reproduce bit-for-bit.** `tests/smoke.sh` rebuilds every kernel offline through in-process Lean, runs each `pkg/*/build_pack.sh` (including `pkg/paint`), verifies every vendored `.S` and `.ptx` matches fresh output, runs all 7 guard-page suites, and executes all 43 workspace Blood tests.
 - **Your assembler is trusted** to turn the `.S` bytes into an object. `mallow verify` does not read `.S` files.
 - **CPU dispatch is generated, not proved.** `vendor/*_pack_dispatch.c` tests CPU features with CPUID and XGETBV.
 - **GPU launchers and `vendor/api.c` are handwritten and trusted.** The launchers check 16-byte alignment. They have to meet the rest of the [launch contract](#ptx) too.

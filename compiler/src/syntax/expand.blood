@@ -431,10 +431,10 @@ priv fn eval_word(op: mallow.ir.ConstBinOp, a: i64, b: i64, unsigned: bool) -> O
 
 priv fn named_size_align(env: ComptimeEnv, name: str) -> Option<(u32, u32)> {
     if PrimType.parse(name) is .Some(pt) {
-        return .Some((mallow.ir.storage_bytes(.Prim(pt)), pt.align()))
+        return .Some(mallow.ir.prim_size_align(pt))
     }
     if env.enum_reprs.get_cloned(name) is .Some(pt) {
-        return .Some((mallow.ir.storage_bytes(.Prim(pt)), pt.align()))
+        return .Some(mallow.ir.prim_size_align(pt))
     }
     let .Some(lm) = env.layouts.get_view(name) else { return .None }
     .Some((lm.size, lm.align))
@@ -448,22 +448,12 @@ priv fn eval_offsetof(m: Module, env: ComptimeEnv, layout_arg: ExprId, field_arg
     .Some(off.to_i64())
 }
 
-priv fn align_up(offset: u32, align: u32) -> u32 {
-    if align <= 1 {
-        return offset
-    }
-    let rem = offset % align
-    if rem == 0 { offset } else { offset + (align - rem) }
-}
-
 priv fn type_size_align(m: Module, env: ComptimeEnv, tid: TypeId) -> Option<(u32, u32)> {
     let tn = m.types[tid.idx.to_u64()]
     match tn.kind {
-        .Prim(pt) | .Index { repr: pt, .. } | .Count { repr: pt } => {
-            .Some((mallow.ir.storage_bytes(.Prim(pt)), pt.align()))
-        }
-        .Slice { .. } | .Pool { .. } | .Buffer { .. } | .Vram { .. } => .Some((16, 8))
-        .Ptr { .. } => .Some((8, 8))
+        .Prim(pt) | .Index { repr: pt, .. } | .Count { repr: pt } => .Some(mallow.ir.prim_size_align(pt))
+        .Slice { .. } | .Pool { .. } | .Buffer { .. } | .Vram { .. } => .Some(mallow.ir.handle_size_align(.Descriptor))
+        .Ptr { .. } => .Some(mallow.ir.handle_size_align(.Pointer))
         .Opt(inner) => type_size_align(m, env, inner)
         .Named(name) => named_size_align(env, name)
         .Array { elem, len_expr } => {
@@ -587,19 +577,11 @@ priv fn evaluate_comptime_items(mut ex: Expander) {
                     .Some(1)
                 }
                 let .Some(min_align) = explicit_align else { continue }
-                let offset: u32 = 0
-                let max_align: u32 = min_align
+                let cursor = mallow.ir.LayoutCursor.new(min_align, l.is_packed)
                 let field_offsets: Map<str, u32> = Map.new()
                 let resolved = for f in l.fields {
                     if type_size_align(ex.module, ex.env, f.ty) is .Some(sa) {
-                        let fsize = sa.0
-                        let falign = if l.is_packed { 1u32 } else if sa.1 == 0 { 1u32 } else { sa.1 }
-                        offset = align_up(offset, falign)
-                        field_offsets.insert(f.name.clone(), offset)
-                        offset += fsize
-                        if falign > max_align {
-                            max_align = falign
-                        }
+                        field_offsets.insert(f.name.clone(), cursor.place(sa.0, sa.1).0)
                     } else {
                         break false
                     }
@@ -607,10 +589,10 @@ priv fn evaluate_comptime_items(mut ex: Expander) {
                     true
                 }
                 if resolved {
-                    let total_size = if l.is_packed { offset } else { align_up(offset, max_align) }
+                    let (size, align) = cursor.size_align()
                     ex.env.layouts.insert(l.name.clone(), LayoutMeta {
-                        size: total_size
-                        align: max_align
+                        size
+                        align
                         field_offsets
                     })
                     changed = true

@@ -56,6 +56,8 @@ for file in pkg/*/*.mlw; do
     for format in $formats; do
         if build "$target" "$format" "$tmp/$name.$format" "$file"; then objects=$((objects + 1)); fi
     done
+    # `mallow pack` packages ship object bytes, which build_pack.sh compares below.
+    if [[ $ext == s && -e $(dirname "$file")/pack.tiers ]]; then continue; fi
     fresh=$tmp/$vendor/$name.$ext
     mkdir -p "$tmp/$vendor"
     # Object builds do not cover the text printer, so emit the shipped format too.
@@ -64,6 +66,13 @@ for file in pkg/*/*.mlw; do
     if [[ $target == x86_64 ]]; then
         "$bin" bindgen --c "$file" -o "$tmp/abi.h" --c-abi-asm "$tmp/$abi" >/dev/null
         same "$tmp/$abi" "$abi"
+    fi
+done
+
+for script in pkg/*/build_pack.sh; do
+    if ! MALLOW=$bin "$script" >"$tmp/log" 2>&1; then
+        fail "$script failed"
+        cat "$tmp/log" >&2
     fi
 done
 

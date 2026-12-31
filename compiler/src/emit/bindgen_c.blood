@@ -527,44 +527,6 @@ pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
     out
 }
 
-/// Standalone paired output: blood run mallow.emit.main -- --c input.mlw -o path/prefix
-/// The prefix basename identifies the module regardless of the output directory.
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if !args.is_empty() && args[0] == "--dispatch" { return dispatch_bindgen(args)? }
-        if args.len() != 4 || args[0] != "--c" || args[2] != "-o" || args[3].is_empty() || args[3].ends_with("/") {
-            std.sys.Stdio.eprintln("usage: bindgen --c <file.mlw> -o <output-prefix>")
-            return 2
-        }
-        let src = std.sys.Fs.read_text(args[1])?
-        let comp = mallow.ir.compile_to_ir(src, .Some(.X86_64))
-        if !comp.diags.is_empty() {
-            std.sys.Stdio.eprintln(mallow.diag.format_diags(comp.diags, args[1], src))
-            return 1
-        }
-        let verified = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
-        if !verified.diags.is_empty() {
-            std.sys.Stdio.eprintln(mallow.diag.format_diags(verified.diags, args[1], src))
-            return 1
-        }
-        let prefix = args[3]
-        let parts = prefix.split("/")
-        let name = parts[parts.len() - 1]
-        let xm = lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0)) catch {
-            mallow.emit.X86LowerError { message } => {
-                std.sys.Stdio.eprintln("error[x86]: $message")
-                return 1
-            }
-        }
-        let gas = emit_gas(xm)
-        gas.push(emit_abi_fingerprint_asm(comp.ir, name))
-        std.sys.write_text("$prefix.s", gas)?
-        std.sys.write_text("$prefix.h", generate_c_header(comp.ir, name))?
-        0
-    }
-}
-
 /// A dispatch manifest uses the logical export, independent of CPU symbol spelling.
 pub fn dispatch_abi_fingerprint(record: str) -> str {
     abi_digest(record)
@@ -595,83 +557,6 @@ pub fn merge_dispatch_types(mut dst: mallow.ir.ModuleIndex, src: mallow.ir.Modul
         } else {
             dst.layout_by_name.insert(fl.name.clone(), dst.layouts.len())
             dst.layouts.push(fl.clone())
-        }
-    }
-}
-
-/// Standalone multi-target bindgen. The caller supplies already-built objects
-/// under distinct export names and chooses the native or portable Blood module.
-priv fn dispatch_bindgen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed } {
-    if args.len() < 7 || (args.len() - 3) % 4 != 0 {
-        std.sys.Stdio.eprintln("usage: bindgen --dispatch <output-prefix> <scalar-namespace> (<logical> <base|avx2|avx512|neon|wasm32|scalar|gpu:index:min_len> <symbol> <file.mlw>)+")
-        return 2
-    }
-    let prefix = args[1]
-    let parts = prefix.split("/")
-    let name = parts[parts.len() - 1]
-    let entries: Vec<DispatchEntry> = []
-    let i: u64 = 3
-    while i < args.len() {
-        let kind = args[i + 1]
-        let length: Option<u64> = .None
-        let threshold: u64 = 0
-        let tier: DispatchTierKind = match kind {
-            "base" => .X86Base
-            "avx2" => .X86Avx2
-            "avx512" => .X86Avx512
-            "neon" => .Arm64Neon
-            "wasm32" => .Wasm32
-            "scalar" => .HostScalar
-            "gpu" => .GpuPtx
-            _ => {
-                let gpu = kind.split(":")
-                if gpu.len() != 3 || gpu[0] != "gpu" {
-                    std.sys.Stdio.eprintln("unknown dispatch tier '$kind'")
-                    return 2
-                }
-                length = try std.num.parse_u64(gpu[1])
-                let min_len: Option<u64> = try std.num.parse_u64(gpu[2])
-                let .Some(n) = min_len else { std.sys.Stdio.eprintln("invalid GPU min_len"); return 2 }
-                if length.is_none() { std.sys.Stdio.eprintln("invalid GPU len_param"); return 2 }
-                threshold = n
-                .GpuPtx
-            }
-        }
-        let path = args[i + 3]
-        let src = std.sys.Fs.read_text(path)?
-        let comp = mallow.ir.compile_to_ir(src, .None)
-        if !comp.diags.is_empty() {
-            std.sys.Stdio.eprintln(mallow.diag.format_diags(comp.diags, path, src))
-            return 1
-        }
-        let verified = mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default())
-        if !verified.diags.is_empty() {
-            std.sys.Stdio.eprintln(mallow.diag.format_diags(verified.diags, path, src))
-            return 1
-        }
-        entries.push(DispatchEntry {
-            name: args[i].clone(), ir: comp.ir.clone(), len_param: length,
-            target: DispatchTarget { tier, symbol: args[i + 2].clone(), min_len: threshold }
-        })
-        i += 4
-    }
-    let opts = BloodBindgenOpts.default()
-    opts.lib_name = name.clone()
-    let files = generate_dispatch_bindings(name, entries, opts, args[2])
-    match files {
-        .Err(errors) => {
-            for message in errors { std.sys.Stdio.eprintln(message) }
-            1
-        }
-        .Ok(bindings) => {
-            std.sys.write_text("${prefix}_dispatch.h", bindings.header)?
-            std.sys.write_text("${prefix}_dispatch.c", bindings.source)?
-            std.sys.write_text("${prefix}_native.blood", bindings.service)?
-            std.sys.write_text("${prefix}_portable.blood", bindings.portable_service)?
-            std.sys.write_text("${prefix}_ffi.txt", bindings.manifest)?
-            std.sys.write_text("${prefix}_workspace_ffi.txt", bindings.workspace_manifest)?
-            0
         }
     }
 }

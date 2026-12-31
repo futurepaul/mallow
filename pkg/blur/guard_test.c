@@ -1,5 +1,6 @@
 // Guard-page verification test for Mallow pkg/blur across ALL CPU tiers (scalar, base, avx2, avx512, auto).
-// Exercises all 4 RGBA f32 blur kernels flush against both leading and trailing PROT_NONE guard pages.
+// Exercises all 4 RGBA f32 blur kernels flush against both leading and trailing PROT_NONE guard pages,
+// then the whole-image GPU blur against a reference, if there is a GPU.
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -170,6 +171,75 @@ static int run_tier_guard(uint32_t tier, int use_auto, int leading, uint64_t *ca
     return 0;
 }
 
+/* Direct double-precision separable blur along one axis, as the GPU kernels define it. */
+static void ref_blur_axis(float *dst, const float *src, const float *w, int width, int height,
+                          int radius, int clamp, int vertical) {
+    int lim = vertical ? height : width;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            for (int c = 0; c < 4; ++c) {
+                double acc = 0.0;
+                for (int j = -radius; j <= radius; ++j) {
+                    int at = (vertical ? y : x) + j;
+                    if (at < 0 || at >= lim) {
+                        if (!clamp) continue;
+                        at = at < 0 ? 0 : lim - 1;
+                    }
+                    int px = vertical ? at * width + x : y * width + at;
+                    acc += (double)w[abs(j)] * (double)src[px * 4 + c];
+                }
+                dst[(y * width + x) * 4 + c] = (float)acc;
+            }
+        }
+    }
+}
+
+static int run_gpu_suite(void) {
+    int has_gpu = mw_blur_gpu_available();
+    printf("GPU probe: available=%d device=\"%s\"\n", has_gpu, mw_blur_gpu_device_name());
+    const int shapes[][3] = { { 1, 1, 0 }, { 1, 9, 4 }, { 7, 5, 12 }, { 255, 3, 1 }, { 256, 8, 4 }, { 301, 37, 12 } };
+    for (size_t i = 0; i < 2 * sizeof(shapes) / sizeof(shapes[0]); ++i) {
+        int width = shapes[i / 2][0], height = shapes[i / 2][1], radius = shapes[i / 2][2], clamp = (int)(i % 2);
+        size_t n = (size_t)width * (size_t)height * 4;
+        float weights[13];
+        fill_weights(weights, (size_t)radius);
+        float *src = malloc(n * sizeof(float)), *dst = malloc(n * sizeof(float));
+        float *tmp = malloc(n * sizeof(float)), *ref = malloc(n * sizeof(float));
+        if (!src || !dst || !tmp || !ref) return 20;
+        fill_img(src, n);
+        ref_blur_axis(tmp, src, weights, width, height, radius, clamp, 0);
+        ref_blur_axis(ref, tmp, weights, width, height, radius, clamp, 1);
+
+        /* A slice that is one float short must be refused, and the output left alone. */
+        dst[0] = -7.0f;
+        uint32_t w = (uint32_t)width, h = (uint32_t)height, r = (uint32_t)radius, cl = (uint32_t)clamp;
+        if (mw_blur_rgba_f32_gpu_checked(dst, n - 1, src, n, weights, r + 1, w, h, r, cl)
+            || mw_blur_rgba_f32_gpu_checked(dst, n, src, n - 1, weights, r + 1, w, h, r, cl)
+            || mw_blur_rgba_f32_gpu_checked(dst, n, src, n, weights, r, w, h, r, cl) || dst[0] != -7.0f) {
+            fprintf(stderr, "FAIL GPU blur accepted a short slice\n");
+            return 21;
+        }
+        int ran = mw_blur_rgba_f32_gpu_checked(dst, n, src, n, weights, r + 1, w, h, r, cl);
+        if (ran != has_gpu) {
+            fprintf(stderr, "FAIL GPU blur returned %d with available=%d\n", ran, has_gpu);
+            return 22;
+        }
+        for (size_t k = 0; ran && k < n; ++k) {
+            if (!(fabsf(dst[k] - ref[k]) <= 2e-6f)) {
+                fprintf(stderr, "FAIL GPU blur %dx%d r=%d clamp=%d i=%zu got=%g exp=%g\n",
+                        width, height, radius, clamp, k, dst[k], ref[k]);
+                return 23;
+            }
+        }
+        free(src);
+        free(dst);
+        free(tmp);
+        free(ref);
+    }
+    puts(has_gpu ? "PASS GPU blur parity, clamped and zero edges" : "SKIP GPU blur parity (no GPU)");
+    return 0;
+}
+
 int main(void) {
     if (sysconf(_SC_PAGESIZE) != PAGE) {
         puts("SKIP guard_test (requires 4096-byte pages)");
@@ -195,5 +265,5 @@ int main(void) {
     }
     printf("PASS %llu guard-page calls across scalar/base/avx2/avx512/auto (leading & trailing PROT_NONE)\n",
            (unsigned long long)total_calls);
-    return 0;
+    return run_gpu_suite();
 }

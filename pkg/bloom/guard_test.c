@@ -1,5 +1,6 @@
 // Guard-page verification test for Mallow pkg/bloom across ALL CPU tiers (scalar, base, avx2, avx512, auto).
-// Exercises all 5 RGBA f32 bloom kernels flush against both leading and trailing PROT_NONE guard pages.
+// Exercises all 5 RGBA f32 bloom kernels flush against both leading and trailing PROT_NONE guard pages,
+// then the GPU kernels against a reference if there is a GPU, and the 16-byte alignment checks.
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <unistd.h>
 
 #include "include/mallow_bloom.h"
+#include "vendor/bloom_pack.h"
 
 enum { PAGE = 4096 };
 
@@ -179,6 +181,141 @@ static int run_tier_guard(uint32_t tier, int use_auto, int leading, uint64_t *ca
     return 0;
 }
 
+/* `n` floats starting `off` floats past a 16-byte boundary. free() the base in `*base`. */
+static float *alloc_at(size_t n, size_t off, void **base) {
+    size_t bytes = ((n + off) * sizeof(float) + 16) & ~(size_t)15;
+    float *p = aligned_alloc(16, bytes);
+    if (!p) abort();
+    *base = p;
+    return p + off;
+}
+
+/* Pixel index with the half-sample mirror that the PSF kernels use at every edge. */
+static size_t mirror(long at, long n) {
+    return (size_t)(at < 0 ? -1 - at : at >= n ? 2 * n - 1 - at : at);
+}
+
+/* Weighted sum of `taps` pixels `step` apart, scaled to unit gain. */
+static float ref_psf(const float *src, size_t width, long x, long y, long lim, int c, int vertical,
+                     const double *weights, int taps, int first) {
+    double acc = 0.0, sum = 0.0;
+    for (int k = 0; k < taps; ++k) {
+        size_t at = mirror((vertical ? y : x) + first + k, lim);
+        size_t px = vertical ? at * width + (size_t)x : (size_t)y * width + at;
+        acc += weights[k] * (double)src[px * 4 + (size_t)c];
+        sum += weights[k];
+    }
+    return (float)(acc / sum);
+}
+
+static int check_close(const char *name, const float *got, const float *want, size_t n, float tol) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!(fabsf(got[i] - want[i]) <= tol)) {
+            fprintf(stderr, "FAIL GPU %s n=%zu i=%zu got=%g exp=%g\n", name, n, i, got[i], want[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int run_gpu_images(int has_gpu, long width, long height) {
+    static const double B8[] = { 1, 8, 28, 56, 70, 56, 28, 8, 1 };
+    static const double B9[] = { 1, 9, 36, 84, 126, 126, 84, 36, 9, 1 };
+    size_t row = (size_t)width * 4, n = row * (size_t)height;
+    float *src = malloc(n * sizeof(float)), *tmp = malloc(n * sizeof(float));
+    float *dst = malloc(4 * n * sizeof(float)), *ref = malloc(4 * n * sizeof(float));
+    if (!src || !tmp || !dst || !ref) return 20;
+    fill_img(src, n, 7);
+    uint32_t w = (uint32_t)width, h = (uint32_t)height;
+
+    dst[0] = -7.0f;
+    if (mw_bloom_psf_b8_rgba_f32_gpu_checked(dst, n - 1, src, n, w, h)
+        || mw_bloom_psf_b8_rgba_f32_gpu_checked(dst, n, src, n - 1, w, h) || dst[0] != -7.0f) {
+        fprintf(stderr, "FAIL GPU psf_b8 accepted a short slice\n");
+        return 21;
+    }
+    if (mw_bloom_psf_b8_rgba_f32_gpu_checked(dst, n, src, n, w, h) != has_gpu) return 22;
+    for (size_t i = 0; i < n; ++i) {
+        long x = (long)(i % row / 4), y = (long)(i / row);
+        tmp[i] = ref_psf(src, (size_t)width, x, y, width, (int)(i % 4), 0, B8, 9, -4);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        long x = (long)(i % row / 4), y = (long)(i / row);
+        ref[i] = ref_psf(tmp, (size_t)width, x, y, height, (int)(i % 4), 1, B8, 9, -4);
+    }
+    if (has_gpu && check_close("psf_b8", dst, ref, n, 2e-6f)) return 23;
+
+    size_t n_half = row * (size_t)(height / 2);
+    if (mw_bloom_psf_reduce_v_b9_rgba_f32_gpu(dst, src, w, h, h / 2) != has_gpu) return 24;
+    for (size_t i = 0; i < n_half; ++i) {
+        long x = (long)(i % row / 4), y = (long)(i / row);
+        ref[i] = ref_psf(src, (size_t)width, x, 2 * y, height, (int)(i % 4), 1, B9, 10, -4);
+    }
+    if (has_gpu && check_close("psf_reduce_v_b9", dst, ref, n_half, 2e-6f)) return 25;
+
+    /* The GPU upscales the whole image, the CPU kernel one row. Neither writes the 4-pixel border. */
+    fill_img(dst, 4 * n, 43);
+    memcpy(ref, dst, 4 * n * sizeof(float));
+    if (mw_bloom_expand_tap13_rgba_f32_gpu(dst, src, w, h, 0.4f, 0.8f) != has_gpu) return 26;
+    for (size_t y = 4; y + 4 < 2 * (size_t)height; ++y) {
+        mw_bloom_expand_tap13_row_f32_tier(ref + y * 2 * row, 2 * row, src, n, row, y, 0.4f, 0.8f,
+                                           MW_BLOOM_TIER_SCALAR);
+    }
+    if (has_gpu && check_close("expand_tap13", dst, ref, 4 * n, 2e-6f)) return 27;
+
+    free(src);
+    free(tmp);
+    free(dst);
+    free(ref);
+    return 0;
+}
+
+/* `_auto` blend with each buffer some floats past a 16-byte boundary. */
+static int run_auto_blend(int has_gpu, size_t n, size_t od, size_t os) {
+    void *db, *sb, *rb;
+    float *dst = alloc_at(n, od, &db), *src = alloc_at(n, os, &sb), *ref = alloc_at(n, 0, &rb);
+    fill_img(dst, n, 3);
+    fill_img(src, n, 29);
+    memcpy(ref, dst, n * sizeof(float));
+    mw_bloom_blend_lerp_rgba_f32_auto(dst, n, src, n, 0.35f, 0.75f);
+    int want_gpu = has_gpu && od % 4 == 0 && os % 4 == 0 && n % 4 == 0;
+    if ((mw_bloom_pack_active_tier() == MW_TIER_GPU) != want_gpu) {
+        fprintf(stderr, "FAIL blend_lerp n=%zu offsets=%zu,%zu ran on %s\n", n, od, os, mw_bloom_pack_tier_name());
+        return 30;
+    }
+    mw_bloom_blend_lerp_rgba_f32_tier(ref, n, src, n, 0.35f, 0.75f, MW_BLOOM_TIER_SCALAR);
+    if (check_close("blend_lerp", dst, ref, n, 1e-6f)) return 31;
+    free(db);
+    free(sb);
+    free(rb);
+    return 0;
+}
+
+static int run_gpu_suite(void) {
+    int has_gpu = mw_bloom_gpu_available();
+    printf("GPU probe: available=%d device=\"%s\"\n", has_gpu, mw_bloom_gpu_device_name());
+    const long shapes[][2] = { { 10, 10 }, { 33, 17 }, { 128, 12 }, { 257, 40 }, { 300, 64 } };
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); ++i) {
+        int rc = run_gpu_images(has_gpu, shapes[i][0], shapes[i][1]);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL GPU images %ldx%ld rc=%d\n", shapes[i][0], shapes[i][1], rc);
+            return rc;
+        }
+    }
+    const size_t lengths[] = { 1, 4, 7, 8, 1020, 1024, 1028, 4099, 65536 };
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        int rc = run_auto_blend(has_gpu, lengths[i], 0, 0);
+        if (rc != 0) return rc;
+    }
+    for (size_t off = 0; off < 16; ++off) {
+        int rc = run_auto_blend(has_gpu, 1024, off % 4, off / 4);
+        if (rc != 0) return rc;
+    }
+    puts(has_gpu ? "PASS GPU image parity" : "SKIP GPU image parity (no GPU)");
+    puts("PASS _auto parity with the scalar tier; requires_align16 buffers reach the GPU only when aligned");
+    return 0;
+}
+
 int main(void) {
     if (sysconf(_SC_PAGESIZE) != PAGE) {
         puts("SKIP guard_test (requires 4096-byte pages)");
@@ -204,5 +341,5 @@ int main(void) {
     }
     printf("PASS %llu guard-page calls across scalar/base/avx2/avx512/auto (leading & trailing PROT_NONE)\n",
            (unsigned long long)total_calls);
-    return 0;
+    return run_gpu_suite();
 }

@@ -111,6 +111,15 @@ extern const char *mw_cinema_gpu_device_name(void);
 extern int mw_cinema_post_bgra_gpu(uint8_t *bgra_inout, const float *srgb_lut_256, const mw_cinema_post_cfg_t *cfg);
 extern int mw_cinema_develop_plate_gpu(float *dst_rgba, const float *src_rgba, const mw_cinema_develop_cfg_t *cfg);
 
+/*
+ * Length-checked forms of the GPU entry points above, for slices. `cfg` holds the struct fields in
+ * order as 32-bit words. Return 0 without touching the output if a slice has the wrong length.
+ */
+extern int mw_cinema_post_bgra_gpu_checked(uint32_t *bgra, size_t bgra_len, const float *srgb_lut, size_t lut_len,
+                                           const uint32_t *cfg, size_t cfg_len);
+extern int mw_cinema_develop_plate_gpu_checked(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                               const uint32_t *cfg, size_t cfg_len);
+
 /* Direct Lean-verified CPU tier kernels (call only after checking CPUID/arch). */
 #if defined(__x86_64__) || defined(_M_X64)
 extern void mw_cinema_encode_srgb_f32_avx512(float *dst, size_t dst_len, const float *src, size_t src_len);

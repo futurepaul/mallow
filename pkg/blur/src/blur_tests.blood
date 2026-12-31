@@ -170,3 +170,46 @@ test "BlurRgba tier introspection reports valid tier labels" {
     assert t_auto <= TIER_AVX512
     assert tier_name(t_auto) != "unknown"
 }
+
+test "GPU whole-image blur matches the Scalar kernels away from the edges" {
+    let width: u64 = 301
+    let height: u64 = 24
+    let r: u64 = 4
+    let rf = width * 4
+    let w = make_weights(r)
+    let src = make_img(height * rf)
+    let across = src.clone()
+    let y: u64 = 0
+    while y < height {
+        let lo = y * rf
+        provide { BlurRgba.Scalar } { run_h(mut across[lo..lo + rf], src[lo..lo + rf], w, r, width - r, r) }
+        y += 1
+    }
+    let expected = src.clone()
+    y = r
+    while y < height - r {
+        provide { BlurRgba.Scalar } { run_v(mut expected, across, w, rf, y, r, width - r, r) }
+        y += 1
+    }
+
+    let got = src.clone()
+    let (ran, available) = provide { BlurRgbaRaw } {
+        assert BlurRgbaRaw.mw_blur_rgba_f32_gpu_checked(mut got, src[1..src.len()], w, 301u32, 24u32, 4u32, 1u32) == 0
+        assert_exact_vec(got, src)
+        (
+            BlurRgbaRaw.mw_blur_rgba_f32_gpu_checked(mut got, src, w, 301u32, 24u32, 4u32, 1u32),
+            BlurRgbaRaw.mw_blur_gpu_available(),
+        )
+    }
+    assert ran == available
+    if ran == 0 {
+        assert_exact_vec(got, src)
+        return
+    }
+    y = r
+    while y < height - r {
+        let lo = y * rf
+        assert_close_vec(got[lo + r * 4..lo + (width - r) * 4], expected[lo + r * 4..lo + (width - r) * 4], 2e-6f32)
+        y += 1
+    }
+}

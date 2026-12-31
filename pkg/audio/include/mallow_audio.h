@@ -62,6 +62,19 @@ extern int mw_audio_rms_sum_sq_f32_gpu(const float *src, uint32_t n, float *out_
 extern int mw_audio_fir_convolve_f32_gpu(float *dst, const float *src, uint32_t src_n,
                                          const float *ir, uint32_t ir_n, uint32_t dst_n);
 
+/*
+ * GPU at any size if there is one, else the best CPU tier. Also the CPU when a buffer that
+ * the GPU kernel reads 16 bytes at a time is not 16-byte aligned (see audio_pack.h).
+ */
+extern void mw_audio_mix_scaled_f32_auto(float *dst, size_t dst_len, const float *src, size_t src_len, float gain);
+extern void mw_audio_mix_ducked_f32_auto(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                         const float *env, size_t env_len, float gain);
+extern void mw_audio_clip_f32_auto(float *dst, size_t dst_len, const float *src, size_t src_len, float lo,
+                                   float hi);
+extern float mw_audio_rms_sum_sq_f32_auto(const float *src, size_t src_len);
+extern void mw_audio_fir_convolve_f32_auto(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                           const float *ir, size_t ir_len);
+
 /* Direct Lean-verified tier kernels (call only after checking CPUID/arch). */
 #if defined(__x86_64__) || defined(_M_X64)
 extern void mw_audio_mix_scaled_f32_avx512(float *dst, size_t dst_len, const float *src, size_t src_len, float gain);
@@ -83,8 +96,7 @@ extern void mw_audio_fir_convolve_f32_avx2(float *dst, size_t dst_len, const flo
 extern void mw_audio_mix_scaled_f32_base(float *dst, size_t dst_len, const float *src, size_t src_len, float gain);
 extern void mw_audio_mix_ducked_f32_base(float *dst, size_t dst_len, const float *src, size_t src_len,
                                          const float *env, size_t env_len, float gain);
-extern void mw_audio_clip_u32_base(uint32_t *dst, size_t dst_len, const uint32_t *src, size_t src_len,
-                                   uint32_t lo_bits, uint32_t hi_bits);
+extern void mw_audio_clip_f32_base(float *dst, size_t dst_len, const float *src, size_t src_len, float lo, float hi);
 extern float mw_audio_rms_sum_sq_f32_base(const float *src, size_t src_len);
 extern void mw_audio_fir_convolve_f32_base(float *dst, size_t dst_len, const float *src, size_t src_len,
                                            const float *ir, size_t ir_len);

@@ -67,6 +67,18 @@ extern int mw_bloom_blend_lerp_rgba_f32_gpu(float *dst, const float *src, uint32
 extern int mw_bloom_expand_tap13_rgba_f32_gpu(float *dst, const float *src,
                                               uint32_t src_w, uint32_t src_h, float k_rgb, float k_a);
 
+/*
+ * GPU at any size if there is one, else the best CPU tier. Also the CPU when a buffer that
+ * the GPU kernel reads 16 bytes at a time is not 16-byte aligned (see bloom_pack.h).
+ */
+extern void mw_bloom_blend_lerp_rgba_f32_auto(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                              float k_rgb, float k_a);
+
+/* Length-checked forms of the GPU entry points above, for slices. Return 0 without touching the output
+ * if a slice is too short. */
+extern int mw_bloom_psf_b8_rgba_f32_gpu_checked(float *dst, size_t dst_len, const float *src, size_t src_len,
+                                                uint32_t width, uint32_t height);
+
 /* Direct Lean-verified tier kernels (call only after checking CPUID/arch). */
 #if defined(__x86_64__) || defined(_M_X64)
 extern void mw_bloom_psf_h_b8_row_f32_avx512(float *dst, size_t dst_len, const float *src, size_t src_len,

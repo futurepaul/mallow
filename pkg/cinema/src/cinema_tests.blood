@@ -154,3 +154,94 @@ test "Cinema tier introspection reports valid tier labels" {
     assert tier_name(t_auto) != "unknown"
     assert tier_name(TIER_GPU) == "gpu"
 }
+
+priv fn srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256)
+    for i in 0u64..256 {
+        // Close enough to the sRGB curve for a table: the GPU and the CPU read the same one.
+        let s = i.to_f32() / 255.0f32
+        lut.push(s * (s * (s * 0.305306011f32 + 0.682171111f32) + 0.012522878f32))
+    }
+    lut
+}
+
+test "GPU post pass matches the Scalar kernels within dither, without optical effects" {
+    let width: u64 = 301
+    let height: u64 = 24
+    let n = width * height
+    let lut = srgb_lut()
+    let src: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        src.push(((i * 2654435761 + 17) % 4294967296).to_u32())
+    }
+    let zero = 0u32
+    let cfg: Vec<u32> = [
+        301u32, 24u32, std.f32.to_bits(0.5f32), std.f32.to_bits(0.25f32), std.f32.to_bits(1.0f32), zero, zero, zero,
+        std.f32.to_bits(2.5f32), std.f32.to_bits(4.33f32), zero, zero, zero, zero, std.f32.to_bits(0.5f32), std.f32.to_bits(0.5f32),
+        std.f32.to_bits(4.0f32), zero, zero, zero, zero, zero, zero, zero, zero,
+    ]
+    let got = src.clone()
+    let (ran, available) = provide { CinemaRaw } {
+        assert CinemaRaw.mw_cinema_post_bgra_gpu_checked(mut got, lut, cfg[1..cfg.len()]) == 0
+        assert got == src
+        (
+            CinemaRaw.mw_cinema_post_bgra_gpu_checked(mut got, lut, cfg),
+            CinemaRaw.mw_cinema_gpu_available(),
+        )
+    }
+    assert ran == available
+    if ran == 0 {
+        assert got == src
+        return
+    }
+    let linear = make_f32(n * 4, 0.0f32, 0.0f32)
+    let encoded = linear.clone()
+    provide { Cinema.Scalar } {
+        run_load(mut linear, src, lut)
+        run_srgb(mut encoded, linear)
+    }
+    for i in 0u64..n {
+        let p = got[i]
+        assert p >> 24u32 == src[i] >> 24u32
+        // The dither is at most one code each way, and rounding half of one.
+        assert abs_f32(((p >> 16u32) & 255u32).to_f32() - encoded[i * 4] * 255.0f32) <= 1.51f32
+        assert abs_f32(((p >> 8u32) & 255u32).to_f32() - encoded[i * 4 + 1] * 255.0f32) <= 1.51f32
+        assert abs_f32((p & 255u32).to_f32() - encoded[i * 4 + 2] * 255.0f32) <= 1.51f32
+    }
+}
+
+test "GPU AgX develop keeps greys grey and maps 0.18 to 0.18" {
+    let width: u64 = 301
+    let n = width * 8 * 4
+    let src: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        src.push(if (i / 4) % 2 == 0 { 0.18f32 } else { ((i / 4) % width).to_f32() / 100.0f32 })
+    }
+    let zero = 0u32
+    let cfg: Vec<u32> = [
+        301u32, 8u32, zero, zero, zero, zero, zero, zero, zero, zero, zero, std.f32.to_bits(1.0f32),
+        zero, zero, std.f32.to_bits(0.5f32), std.f32.to_bits(0.5f32), std.f32.to_bits(4.0f32), zero, zero, zero, zero, zero,
+    ]
+    let got = make_f32(n, 0.0f32, 0.0f32)
+    let (ran, available) = provide { CinemaRaw } {
+        assert CinemaRaw.mw_cinema_develop_plate_gpu_checked(mut got, src[4..src.len()], cfg) == 0
+        (
+            CinemaRaw.mw_cinema_develop_plate_gpu_checked(mut got, src, cfg),
+            CinemaRaw.mw_cinema_gpu_available(),
+        )
+    }
+    assert ran == available
+    if ran == 0 {
+        return
+    }
+    for px in 0u64..n / 4 {
+        let r = got[px * 4]
+        assert r >= 0.0f32 && r <= 1.0f32
+        assert abs_f32(got[px * 4 + 1] - r) <= 2e-3f32
+        assert abs_f32(got[px * 4 + 2] - r) <= 2e-3f32
+        assert got[px * 4 + 3] == 1.0f32
+        if px % 2 == 0 {
+            assert abs_f32(r - 0.18f32) <= 1e-3f32
+        }
+    }
+}

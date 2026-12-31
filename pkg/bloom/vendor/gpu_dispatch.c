@@ -264,7 +264,9 @@ int mw_bloom_blend_lerp_rgba_f32_gpu(float *dst, const float *src, uint32_t num_
 
 int mw_bloom_expand_tap13_rgba_f32_gpu(float *dst, const float *src,
                                        uint32_t src_w, uint32_t src_h, float k_rgb, float k_a) {
-    if (!dst || !src || src_w < 3 || src_h < 3) return 0;
+    /* The kernel writes nothing for an image under 5 pixels, and indexes with u32. */
+    if (!dst || !src || src_w < 5 || src_h < 5) return 0;
+    if ((uint64_t)src_w * (uint64_t)src_h > 0x3FFFFFFFull / 16u) return 0;
     uint32_t dst_w = src_w * 2u;
     uint32_t dst_h = src_h * 2u;
     uint64_t src_f = (uint64_t)src_w * (uint64_t)src_h * 4ull;
@@ -279,10 +281,10 @@ int mw_bloom_expand_tap13_rgba_f32_gpu(float *dst, const float *src,
     int ok = (g_gpu.cuMemcpyHtoD(g_gpu.d_a, dst, (size_t)dst_f * sizeof(float)) == CUDA_SUCCESS);
     if (ok && g_gpu.cuMemcpyHtoD(g_gpu.d_b, src, (size_t)src_f * sizeof(float)) != CUDA_SUCCESS) ok = 0;
     if (ok) {
-        unsigned int gx = (src_w + MW_BLOOM_WG - 1u) / MW_BLOOM_WG;
+        unsigned int gx = (dst_w + MW_BLOOM_WG - 1u) / MW_BLOOM_WG;
         uint64_t dp = (uint64_t)g_gpu.d_a, sp = (uint64_t)g_gpu.d_b;
         void *p[8] = { &dp, &dst_f, &sp, &src_f, &src_w, &src_h, &k_rgb, &k_a };
-        if (g_gpu.cuLaunchKernel(g_gpu.fn_exp, gx, src_h, 1, MW_BLOOM_WG, 1, 1, 0, NULL, p, NULL) != CUDA_SUCCESS) ok = 0;
+        if (g_gpu.cuLaunchKernel(g_gpu.fn_exp, gx, dst_h, 1, MW_BLOOM_WG, 1, 1, 0, NULL, p, NULL) != CUDA_SUCCESS) ok = 0;
     }
     if (ok && g_gpu.cuMemcpyDtoH(dst, g_gpu.d_a, (size_t)dst_f * sizeof(float)) != CUDA_SUCCESS) ok = 0;
     pthread_mutex_unlock(&g_mu);

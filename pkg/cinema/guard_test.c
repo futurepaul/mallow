@@ -3,8 +3,9 @@
  * Verifies:
  *   1. Zero over-read / over-write across every buffer boundary for scalar, base, avx2, avx512, auto.
  *   2. Exact numerical parity across all CPU tiers.
- *   3. Live NVIDIA RTX PTX GPU execution (mw_cinema_post_bgra_gpu + mw_cinema_develop_plate_gpu)
- *      when available, and clean silent fallback when MALLOW_GPU=0.
+ *   3. If there is a GPU: mw_cinema_post_bgra_gpu within one code of the CPU kernels, the neutral
+ *      axis of mw_cinema_develop_plate_gpu, and that glow only adds light.
+ *   4. MALLOW_GPU=0 turns the GPU off, and short slices are refused.
  */
 #define _GNU_SOURCE
 #include <math.h>
@@ -49,6 +50,141 @@ static void check_close(const char *tag, const float *a, const float *b, size_t 
             exit(1);
         }
     }
+}
+
+static uint32_t hash32(uint32_t h) {
+    h = (h ^ (h >> 16)) * 2146121005u;
+    h = (h ^ (h >> 15)) * 2221713035u;
+    return h ^ (h >> 16);
+}
+
+static float clamp01(float x) {
+    return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+}
+
+static uint32_t *make_bgra(uint32_t w, uint32_t h) {
+    uint32_t *img = malloc((size_t)w * h * sizeof(uint32_t));
+    if (!img) { perror("malloc"); exit(1); }
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            img[(size_t)y * w + x] = ((x ^ y) & 255u) << 24 | (x * 255u / w) << 16 | (y * 255u / h) << 8
+                                     | (x * 7u + y * 13u) % 256u;
+        }
+    }
+    return img;
+}
+
+/* What the GPU pass does without glow, aberration, ambient light or grain, from the CPU kernels. */
+static void ref_post(uint32_t *bgra, uint32_t w, uint32_t h, const float *lut, float falloff) {
+    size_t row = (size_t)w * 4;
+    float *lin = malloc(row * sizeof(float)), *glow = calloc(row, sizeof(float)), *gain = malloc(row * sizeof(float));
+    float *enc = malloc(row * sizeof(float)), *grain = malloc(w * sizeof(float)), *dith = malloc(w * sizeof(float));
+    if (!lin || !glow || !gain || !enc || !grain || !dith) { perror("malloc"); exit(1); }
+    float aspect = (float)w / (float)h, r2_scale = 4.0f / (aspect * aspect + 1.0f);
+    for (uint32_t y = 0; y < h; ++y) {
+        uint32_t *line = bgra + (size_t)y * w;
+        mw_cinema_load_bgra_srgb_f32(lin, row, line, w, lut, 256);
+        for (size_t i = 0; i < row; ++i) {
+            float dx = (((float)(i / 4) + 0.5f) / (float)w - 0.5f) * aspect, dy = ((float)y + 0.5f) / (float)h - 0.5f;
+            float v = 1.0f / (1.0f + falloff * (dx * dx + dy * dy) * r2_scale);
+            gain[i] = v * v;
+        }
+        mw_cinema_grade_vig_srgb_f32(enc, row, lin, row, glow, row, gain, row);
+        mw_cinema_grain_dither_row_f32(grain, w, dith, w, 0, 0, 0, 0, hash32(y + 1374496523u), hash32(y + 3039394381u));
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t out = line[x] & 0xFF000000u;
+            for (int c = 0; c < 3; ++c) {
+                float e = enc[x * 4u + (uint32_t)c], edge = clamp01(255.0f * fminf(e, 1.0f - e));
+                out |= (uint32_t)(255.0f * clamp01(e + dith[x] * edge) + 0.5f) << (16 - 8 * c);
+            }
+            line[x] = out;
+        }
+    }
+    free(lin); free(glow); free(gain); free(enc); free(grain); free(dith);
+}
+
+static void check_post_gpu(uint32_t w, uint32_t h, const float *lut) {
+    size_t n = (size_t)w * h;
+    mw_cinema_post_cfg_t cfg = {
+        .width = w, .height = h, .th = 0.5f, .knee = 0.25f, .inv_4k = 1.0f / (1.0f + 1e-5f),
+        .sigma_core = 2.5f, .sigma_tail = 4.33f, .falloff = 0.15f, .amb_u = 0.5f, .amb_v = 0.5f, .inv_r2 = 4.0f
+    };
+    uint32_t words[sizeof(cfg) / 4];
+    memcpy(words, &cfg, sizeof(cfg));
+    uint32_t *got = make_bgra(w, h), *ref = make_bgra(w, h), *lit = make_bgra(w, h);
+
+    if (mw_cinema_post_bgra_gpu_checked(got, n - 1, lut, 256, words, 25)
+        || mw_cinema_post_bgra_gpu_checked(got, n, lut, 255, words, 25)
+        || mw_cinema_post_bgra_gpu_checked(got, n, lut, 256, words, 24) || memcmp(got, ref, n * 4) != 0) {
+        fprintf(stderr, "FAIL post_bgra accepted a short slice\n");
+        exit(1);
+    }
+    if (!mw_cinema_post_bgra_gpu_checked(got, n, lut, 256, words, 25)) {
+        fprintf(stderr, "FAIL post_bgra did not run on the GPU\n");
+        exit(1);
+    }
+    cfg.has_glow = 1;
+    cfg.bloom = 0.12f;
+    cfg.halation = 0.04f;
+    if (!mw_cinema_post_bgra_gpu((uint8_t *)lit, lut, &cfg)) {
+        fprintf(stderr, "FAIL post_bgra with glow did not run on the GPU\n");
+        exit(1);
+    }
+    ref_post(ref, w, h, lut, cfg.falloff);
+    uint64_t added = 0;
+    for (size_t i = 0; i < n; ++i) {
+        for (int c = 0; c < 32; c += 8) {
+            int g = (int)(got[i] >> c & 255u), e = (int)(ref[i] >> c & 255u), l = (int)(lit[i] >> c & 255u);
+            if (abs(g - e) > (c == 24 ? 0 : 1) || (c == 24 ? l != e : l < g - 1)) {
+                fprintf(stderr, "FAIL post_bgra %ux%u pixel %zu bit %d: gpu=%d cpu=%d with glow=%d\n", w, h, i, c, g, e, l);
+                exit(1);
+            }
+            if (l > g) added += (uint64_t)(l - g);
+        }
+    }
+    if (added == 0) {
+        fprintf(stderr, "FAIL post_bgra glow added no light\n");
+        exit(1);
+    }
+    free(got); free(ref); free(lit);
+}
+
+/* AgX keeps greys grey, never darkens a brighter input, and maps 0.18 to 0.18. */
+static void check_develop_gpu(uint32_t w, uint32_t h) {
+    size_t n = (size_t)w * h * 4;
+    float *src = malloc(n * sizeof(float)), *dst = malloc(n * sizeof(float));
+    if (!src || !dst) { perror("malloc"); exit(1); }
+    for (size_t i = 0; i < n; ++i) src[i] = 0.18f * exp2f((float)(i / 4 % w) / (float)(w - 1) * 16.0f - 8.0f);
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t c = 0; c < 4; ++c) src[(y * w + w / 2) * 4 + c] = 0.18f;
+    }
+    mw_cinema_develop_cfg_t cfg = { .width = w, .height = h, .contrast = 1.0f, .amb_u = 0.5f, .amb_v = 0.5f, .inv_r2 = 4.0f };
+    uint32_t words[sizeof(cfg) / 4];
+    memcpy(words, &cfg, sizeof(cfg));
+    dst[0] = -7.0f;
+    if (mw_cinema_develop_plate_gpu_checked(dst, n - 1, src, n, words, 22)
+        || mw_cinema_develop_plate_gpu_checked(dst, n, src, n - 1, words, 22)
+        || mw_cinema_develop_plate_gpu_checked(dst, n, src, n, words, 21) || dst[0] != -7.0f) {
+        fprintf(stderr, "FAIL develop_plate accepted a short slice\n");
+        exit(1);
+    }
+    if (!mw_cinema_develop_plate_gpu_checked(dst, n, src, n, words, 22)) {
+        fprintf(stderr, "FAIL develop_plate did not run on the GPU\n");
+        exit(1);
+    }
+    for (size_t i = 0; i < n; i += 4) {
+        const float *p = dst + i;
+        size_t x = i / 4 % w;
+        int ok = p[0] >= 0.0f && p[0] <= 1.0f && p[3] == 1.0f;
+        ok = ok && fabsf(p[0] - p[1]) <= 2e-3f && fabsf(p[0] - p[2]) <= 2e-3f;
+        ok = ok && (x == 0 || p[0] >= p[-4] - 1e-5f);
+        ok = ok && (x != w / 2 || fabsf(p[0] - 0.18f) <= 1e-3f);
+        if (!ok) {
+            fprintf(stderr, "FAIL develop_plate pixel %zu: grey %g became %g %g %g %g\n", i / 4, src[i], p[0], p[1], p[2], p[3]);
+            exit(1);
+        }
+    }
+    free(src); free(dst);
 }
 
 int main(void) {
@@ -122,7 +258,7 @@ int main(void) {
            mw_cinema_tier_name(mw_cinema_active_tier()));
 
     if (mw_cinema_gpu_available()) {
-        printf("GPU available: %s — running live resident-VRAM smoke test...\n", mw_cinema_gpu_device_name());
+        printf("GPU available: %s — running live resident-VRAM tests...\n", mw_cinema_gpu_device_name());
         const uint32_t w = 256, h = 144;
         uint8_t *img = (uint8_t *)calloc((size_t)w * h * 4, 1);
         for (uint32_t y = 0; y < h; ++y) {
@@ -144,6 +280,9 @@ int main(void) {
             .grain_amt = 0.015f, .grain_a = 12345u, .grain_b = 67890u,
             .has_glow = 1u, .sep_hal = 0u
         };
+        check_post_gpu(w, h, lut);
+        check_post_gpu(301, 37, lut);
+        check_develop_gpu(301, 9);
         if (!mw_cinema_post_bgra_gpu(img, lut, &cfg)) {
             fprintf(stderr, "FAIL: mw_cinema_post_bgra_gpu returned 0\n");
             return 1;
@@ -155,9 +294,9 @@ int main(void) {
             return 1;
         }
         free(img);
-        printf("GPU resident-VRAM + MALLOW_GPU=0 fallback PASS!\n");
+        printf("GPU post parity, develop neutral axis, glow and MALLOW_GPU=0 fallback PASS\n");
     } else {
-        printf("GPU not available (or MALLOW_GPU=0) — skipped live GPU smoke.\n");
+        printf("GPU not available (or MALLOW_GPU=0) — skipped live GPU tests.\n");
     }
     return 0;
 }

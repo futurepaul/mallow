@@ -97,7 +97,7 @@ pub layer Native: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw } {
     }
 }
 
-/// Safe checked scalar AVX1 base tier (clamps safely to C11 scalar on pre-AVX CPUs).
+/// Safe checked scalar SSE2 base tier.
 pub layer BaseNative: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw } {
     fn mix_scaled(mut dst: [f32], src: [f32], gain: f32) {
         mallow_audio.AudioDspRaw.mw_audio_mix_scaled_f32_tier(mut dst, src, gain, mallow_audio.TIER_BASE)
@@ -181,6 +181,37 @@ pub layer Avx512Native: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw }
     }
 }
 
+/// NVIDIA GPU at any size (PTX kernels, 16-byte aligned buffers), else the best CPU tier.
+pub layer GpuNative: mallow_audio.AudioDsp needs { mallow_audio.AudioDspRaw } {
+    fn mix_scaled(mut dst: [f32], src: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_scaled_f32_auto(mut dst, src, gain)
+    }
+
+    fn mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_mix_ducked_f32_auto(mut dst, src, env, gain)
+    }
+
+    fn clip(mut dst: [f32], src: [f32], lo: f32, hi: f32) {
+        mallow_audio.AudioDspRaw.mw_audio_clip_f32_auto(mut dst, src, lo, hi)
+    }
+
+    fn rms_sum_sq(src: [f32]) -> f32 {
+        mallow_audio.AudioDspRaw.mw_audio_rms_sum_sq_f32_auto(src)
+    }
+
+    fn fir_convolve(mut dst: [f32], src: [f32], ir: [f32]) {
+        mallow_audio.AudioDspRaw.mw_audio_fir_convolve_f32_auto(mut dst, src, ir)
+    }
+
+    fn active_tier() -> u32 {
+        if mallow_audio.AudioDspRaw.mw_audio_gpu_available() != 0 {
+            mallow_audio.TIER_GPU
+        } else {
+            mallow_audio.AudioDspRaw.mw_audio_active_tier()
+        }
+    }
+}
+
 /// One-line bundle providing runtime-dispatched Mallow kernels (`CPUID` + `XGETBV(0)`).
 pub bundle Auto = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Native }
 
@@ -188,6 +219,7 @@ pub bundle Auto = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Native }
 pub bundle Live = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Native }
 
 /// Explicit safe per-tier bundles (never SIGILL; clamp to hardware support).
+pub bundle Gpu = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.GpuNative }
 pub bundle Base = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.BaseNative }
 pub bundle Avx2 = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Avx2Native }
 pub bundle Avx512 = { mallow_audio.AudioDspRaw, mallow_audio.AudioDsp.Avx512Native }

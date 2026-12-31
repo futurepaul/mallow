@@ -4,6 +4,7 @@ pub const TIER_SCALAR: u32 = 0
 pub const TIER_BASE: u32 = 1
 pub const TIER_AVX2: u32 = 2
 pub const TIER_AVX512: u32 = 3
+pub const TIER_GPU: u32 = 4
 
 /// Human-readable tier name for `active_tier()` / `hw_tier()`.
 pub fn tier_name(tier: u32) -> str {
@@ -15,12 +16,14 @@ pub fn tier_name(tier: u32) -> str {
         "avx2"
     } else if tier == TIER_AVX512 {
         "avx512"
+    } else if tier == TIER_GPU {
+        "gpu"
     } else {
         "unknown"
     }
 }
 
-/// Verified pure 0-unsafe Mallow FFI backend (CPUID + XGETBV(0) dispatched; never SIGILLs).
+/// Verified pure 0-unsafe Mallow FFI backend (CPUID + XGETBV(0) + NVIDIA PTX GPU; never SIGILLs).
 pub shareable extern service AudioDspRaw {
     fn mw_audio_mix_scaled_f32(mut dst: [f32], src: [f32], gain: f32) = "mw_audio_mix_scaled_f32"
     fn mw_audio_mix_ducked_f32(mut dst: [f32], src: [f32], env: [f32], gain: f32) = "mw_audio_mix_ducked_f32"
@@ -34,12 +37,20 @@ pub shareable extern service AudioDspRaw {
     fn mw_audio_rms_sum_sq_f32_tier(src: [f32], max_tier: u32) -> f32 = "mw_audio_rms_sum_sq_f32_tier"
     fn mw_audio_fir_convolve_f32_tier(mut dst: [f32], src: [f32], ir: [f32], max_tier: u32) = "mw_audio_fir_convolve_f32_tier"
 
+    fn mw_audio_mix_scaled_f32_auto(mut dst: [f32], src: [f32], gain: f32) = "mw_audio_mix_scaled_f32_auto"
+    fn mw_audio_mix_ducked_f32_auto(mut dst: [f32], src: [f32], env: [f32], gain: f32) = "mw_audio_mix_ducked_f32_auto"
+    fn mw_audio_clip_f32_auto(mut dst: [f32], src: [f32], lo: f32, hi: f32) = "mw_audio_clip_f32_auto"
+    fn mw_audio_rms_sum_sq_f32_auto(src: [f32]) -> f32 = "mw_audio_rms_sum_sq_f32_auto"
+    fn mw_audio_fir_convolve_f32_auto(mut dst: [f32], src: [f32], ir: [f32]) = "mw_audio_fir_convolve_f32_auto"
+
     fn mw_audio_active_tier() -> u32 = "mw_audio_active_tier"
     fn mw_audio_hw_tier() -> u32 = "mw_audio_hw_tier"
+    fn mw_audio_gpu_available() -> i32 = "mw_audio_gpu_available"
 }
 
 /// Open f32 audio DSP service backed by either runtime-dispatched Lean-verified Mallow kernels
-/// (`provide { mallow_audio.AudioDsp.Auto }`) or pure Blood (`provide { mallow_audio.AudioDsp.Scalar }`).
+/// (`provide { mallow_audio.AudioDsp.Auto }`), the same with an NVIDIA GPU first
+/// (`provide { mallow_audio.AudioDsp.Gpu }`) or pure Blood (`provide { mallow_audio.AudioDsp.Scalar }`).
 pub shareable service AudioDsp {
     fn mix_scaled(mut dst: [f32], src: [f32], gain: f32)
     fn mix_ducked(mut dst: [f32], src: [f32], env: [f32], gain: f32)

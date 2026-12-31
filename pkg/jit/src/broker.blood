@@ -1,0 +1,105 @@
+namespace mallow_jit
+
+/// The Lean checker, linked into this process through the compiler's own bridge
+/// (`compiler/csrc/mw_cert.c`).
+pub shareable extern service LeanCert {
+    fn abi_version() -> u32 = "mw_cert_abi_version"
+    fn check_object(policy: [u8], cert: [u8], elf: [u8]) -> u32 = "mw_cert_check_object_with_policy"
+    fn copy_last_error(mut out: [u8]) -> u32 = "mw_cert_copy_last_error"
+}
+
+/// An object to load, with its proof. The broker trusts none of these bytes.
+pub struct Guest {
+    pub policy: Vec<u8>
+    pub cert: Vec<u8>
+    pub elf: Vec<u8>
+}
+
+/// Code that Lean accepted for calls of one shape. Only `verify_guest` makes one.
+pub struct VerifiedCode {
+    priv text: Vec<u8>
+    priv entry_offset: u64
+    priv shape: CallShape
+}
+
+/// An immutable memfd holding verified code, and how to call it.
+pub linear struct SealedCode {
+    pub fd: i64
+    pub size: u64
+    pub entry_offset: u64
+    pub shape: CallShape
+}
+
+/// Compile a source with `mallow build`. The compiler is a separate program and
+/// is not trusted: `verify_guest` still checks what it wrote.
+pub fn Guest.build(mallow: str, source: str, entry: str, shape: CallShape, out_dir: str) -> Guest
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let object = "$out_dir/$entry.o"
+    let proof = "$out_dir/$entry.cert"
+    let build = std.sys.command(mallow)
+    build.args = ["build", "--deny-unsafe", "--emit", "elf", "--emit-cert", proof.clone(), "-o", object.clone(), source.clone()]
+    let _ = std.sys.Process.run(build)?
+    let cert = std.sys.Fs.read(proof)?
+    Guest { policy: contract_policy(entry, shape, cert), cert, elf: std.sys.Fs.read(object)? }
+}
+
+/// Have Lean check a guest in this process, then find its code. This has no
+/// access to `Linux`, so a refused guest cannot reach a memfd.
+///
+/// Lean proves memory safety, bounded stack use and that saved registers
+/// survive. It proves neither the result nor that the code terminates.
+pub fn verify_guest(guest: Guest, entry: str, shape: CallShape) -> VerifiedCode needs { LeanCert } fails { JitError } {
+    if LeanCert.abi_version() != 1 { fail .Rejected { reason: "unknown Lean bridge version" } }
+    if guest.policy != contract_policy(entry, shape, guest.cert) { fail .WrongContract { entry: entry.clone() } }
+    let status = LeanCert.check_object(guest.policy, guest.cert, guest.elf)
+    if status != 0 { fail .Rejected { reason: lean_error(status) } }
+    let code = find_code(guest.elf, entry)?
+    VerifiedCode { text: guest.elf.slice(code.start, code.start + code.size), entry_offset: code.entry_offset, shape }
+}
+
+// Read on the checking thread, before the next check.
+priv fn lean_error(status: u32) -> str needs { LeanCert } {
+    let text: Vec<u8> = Vec.filled(2048, 0u8)
+    let size = LeanCert.copy_last_error(mut text).to_u64()
+    if size == 0 || size > text.len() { return "Lean status $status" }
+    std.text.from_utf8_lossy(text.view_of()[0..size])
+}
+
+/// Copy verified code into a new memfd and lock it. From then on no process
+/// can change the bytes, including this one.
+pub fn seal_code(code: VerifiedCode) -> SealedCode needs { Linux } fails { JitError } {
+    let made = Linux.memfd_create(c"mallow_jit", MFD_CLOEXEC | MFD_ALLOW_SEALING)
+    let sealed = SealedCode {
+        fd: check_sys("memfd_create", made)?.to_i64(), size: code.text.len()
+        entry_offset: code.entry_offset, shape: code.shape
+    }
+    errdefer SealedCode.close(move sealed)
+    let done: u64 = 0
+    while done < code.text.len() {
+        let wrote = check_sys("write", Linux.write(sealed.fd, code.text.view_of()[done..code.text.len()]))?
+        if wrote == 0 { fail .Syscall { call: "write", errno: 0 } }
+        done += wrote
+    }
+    let _ = check_sys("fcntl(F_ADD_SEALS)", Linux.fcntl(sealed.fd, F_ADD_SEALS, ALL_SEALS))?
+    sealed
+}
+
+/// Step 1, in the broker: verify a guest and seal its code.
+pub fn load_guest(guest: Guest, entry: str, shape: CallShape) -> SealedCode needs { LeanCert, Linux } fails { JitError } {
+    seal_code(verify_guest(guest, entry, shape)?)?
+}
+
+/// Close the descriptor. Copies sent to a tab stay open there.
+pub fn SealedCode.close(move code: SealedCode) needs { Linux } {
+    let SealedCode { fd, .. } = move code
+    let _ = Linux.close(fd)
+}
+
+/// Pass the code to the process at the other end of `sock`.
+pub fn SealedCode.send(code: SealedCode, sock: i64) needs { Linux } fails { JitError } {
+    let message = Message { fd: .Some(code.fd) }
+    message.words[0] = code.size
+    message.words[1] = code.entry_offset
+    message.words[2] = code.shape.to_tag()
+    message.send(sock)?
+}

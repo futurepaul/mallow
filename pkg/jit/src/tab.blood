@@ -1,0 +1,61 @@
+namespace mallow_jit
+
+// Nothing in this file allocates, so it is safe after `fork` in a process that
+// had other threads.
+
+/// Verified code, mapped readable and executable.
+pub linear struct MappedCode {
+    priv base: u64
+    priv size: u64
+    priv entry: u64
+    priv shape: CallShape
+}
+
+/// Lock this process down for good. `filter` comes from `build_filter`.
+///
+/// Call it before starting any thread. The filter covers the calling thread and
+/// what it starts later, not threads that already run. First close every
+/// descriptor the tab should not have: the filter blocks opening files, but not
+/// mapping one that is already open.
+pub fn enter_sandbox(filter: [u8]) needs { Linux } fails { JitError } {
+    let _ = check_sys("prctl(PR_SET_NO_NEW_PRIVS)", Linux.no_new_privs())?
+    let _ = check_sys("prctl(PR_SET_SECCOMP)", Linux.seccomp(filter))?
+}
+
+/// Wait for code from the broker. The seals are checked in `map`.
+pub fn SealedCode.recv(sock: i64) -> SealedCode needs { Linux } fails { JitError } {
+    let message = Message.recv(sock)?
+    let .Some(fd) = message.fd else { fail .BadMessage }
+    let .Some(shape) = CallShape.from_tag(message.words[2]) else {
+        let _ = Linux.close(fd)
+        fail .BadMessage
+    }
+    SealedCode { fd, size: message.words[0], entry_offset: message.words[1], shape }
+}
+
+/// Step 2, in the tab: map sealed code. Refuses a descriptor that lacks any of
+/// the four seals, because its bytes could still change. Always closes it.
+pub fn SealedCode.map(move code: SealedCode) -> MappedCode needs { Linux } fails { JitError } {
+    let SealedCode { fd, size, entry_offset, shape } = move code
+    defer Linux.close(fd)
+    let seals = check_sys("fcntl(F_GET_SEALS)", Linux.fcntl(fd, F_GET_SEALS, 0))?
+    if seals & ALL_SEALS != ALL_SEALS { fail .NotSealed { seals } }
+    if entry_offset >= size { fail .BadMessage }
+    let base = check_sys("mmap", Linux.mmap(size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd))?
+    MappedCode { base, size, entry: base + entry_offset, shape }
+}
+
+/// Run a `CallShape.U64U64` guest.
+pub fn MappedCode.call_u64_u64(code: MappedCode, a: u64, b: u64) -> u64 needs { Linux } requires code.shape == .U64U64 {
+    Linux.call_u64_u64(code.entry, a, b)
+}
+
+/// Run a `CallShape.SliceU8` guest.
+pub fn MappedCode.call_slice_u8(code: MappedCode, bytes: [u8]) -> u64 needs { Linux } requires code.shape == .SliceU8 {
+    Linux.call_slice_u8_u64(code.entry, bytes)
+}
+
+pub fn MappedCode.unmap(move code: MappedCode) needs { Linux } {
+    let MappedCode { base, size, .. } = move code
+    let _ = Linux.munmap(base, size)
+}

@@ -1,0 +1,348 @@
+namespace mallow_jit
+
+priv fn compile_guest(entry: str, shape: CallShape) -> Guest needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let mallow = std.sys.Env.var("MALLOW") ?? "../../target/mallow"
+    let tmp = std.r#test.TempDir.with_prefix("mallow_jit_")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    Guest.build(mallow, "guest/$entry.mlw", entry, shape, tmp.path())?
+}
+
+// What the two guests compute, written again in Blood.
+@overflow(wrap)
+priv fn want_mix(a: u64, b: u64) -> u64 { (a * 6364136223846793005 + b) ^ (a >> 17) }
+
+priv fn want_sum(bytes: [u8]) -> u64 {
+    let total: u64 = 0
+    for b in bytes { total += b.to_u64() }
+    total
+}
+
+@overflow(wrap)
+priv fn fill(mut bytes: [u8], seed: u64) {
+    let x = seed | 1
+    for i in 0..bytes.len() {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        bytes[i] = x.to_u8()
+    }
+}
+
+// Why loading failed. Closes the code if it did not.
+priv fn refusal(move got: Result<SealedCode, JitError>) -> Option<JitError> needs { Linux } {
+    match move got {
+        .Ok(code) => {
+            SealedCode.close(move code)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+// The lowest free descriptor number. It moves when something leaks one.
+priv fn next_fd() -> i64 needs { Linux } fails { JitError } {
+    let fd = check_sys("memfd_create", Linux.memfd_create(c"probe", 0))?.to_i64()
+    let _ = Linux.close(fd)
+    fd
+}
+
+priv fn code_mappings() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let count: u64 = 0
+    for line in std.sys.Fs.read_text("/proc/self/maps")?.lines() {
+        if line.contains("memfd:mallow_jit") {
+            assert line.contains(" r-xp ")
+            count += 1
+        }
+    }
+    count
+}
+
+// `run_both_kernels` again, with a trap on the first heap allocation. After a
+// raw `fork` another thread may have held the allocator's lock.
+@budget(max_heap_allocs: 0)
+priv fn run_without_heap(sock: i64, inherited: [i64], filter: [u8], mut data: [u8]) needs { Linux } fails { JitError } {
+    run_both_kernels(sock, inherited, filter, mut data)?
+}
+
+// The tab of the first test. It drops what `fork` copied from the broker, locks
+// itself down, and only then receives code and inputs.
+priv fn run_both_kernels(sock: i64, inherited: [i64], filter: [u8], mut data: [u8]) needs { Linux } fails { JitError } {
+    for fd in inherited {
+        let _ = check_sys("close", Linux.close(fd))?
+        if Linux.fcntl(fd, F_GET_SEALS, 0) != -9 { fail .BadMessage } // EBADF
+    }
+    enter_sandbox(filter)?
+    let mix = SealedCode.recv(sock)?.map()?
+    defer mix.unmap()
+    let sum = SealedCode.recv(sock)?.map()?
+    defer sum.unmap()
+    let input = Message.recv(sock)?
+    let reply = Message {}
+    reply.words[0] = mix.call_u64_u64(input.words[0], input.words[1])
+    fill(mut data, input.words[2])
+    reply.words[1] = sum.call_slice_u8(data)
+    reply.words[2] = sum.call_slice_u8(data[0..0])
+    reply.words[3] = sum.call_slice_u8(data[1..100])
+    reply.send(sock)?
+}
+
+@timeout(ms: 60000)
+test "a sandboxed tab runs two Lean-verified kernels it received over SCM_RIGHTS" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let mix = load_guest(compile_guest("mix", .U64U64)?, "mix", .U64U64)?
+        defer SealedCode.close(move mix)
+        let sum = load_guest(compile_guest("sum_bytes", .SliceU8)?, "sum_bytes", .SliceU8)?
+        defer SealedCode.close(move sum)
+        let filter = build_filter(TAB_SYSCALLS)
+        let data: Vec<u8> = Vec.filled(100003, 0u8)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try run_without_heap(tab, [broker, mix.fd, sum.fd], filter, mut data)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        mix.send(broker)?
+        sum.send(broker)?
+        let input = Message {}
+        input.words[0] = 0xfedcba9876543210
+        input.words[1] = 0x0123456789abcdef
+        input.words[2] = 494
+        input.send(broker)?
+        let reply = Message.recv(broker)?
+        assert wait_child(pid)? == 0
+        fill(mut data, 494)
+        assert reply.words[0] == want_mix(0xfedcba9876543210, 0x0123456789abcdef)
+        assert reply.words[1] == want_sum(data) && reply.words[1] > 12000000
+        assert reply.words[2] == 0
+        assert reply.words[3] == want_sum(data.view_of()[1..100])
+    }
+}
+
+@timeout(ms: 60000)
+test "one changed bit in the code is rejected by Lean before any memfd exists" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let guest = compile_guest("mix", .U64U64)?
+        // The control. It also starts Lean, which opens descriptors of its own.
+        SealedCode.close(load_guest(guest, "mix", .U64U64)?)
+        let code = find_code(guest.elf, "mix")?
+        let free = next_fd()?
+        for bit in 0..8 * code.size {
+            let bad = Guest { policy: guest.policy.clone(), cert: guest.cert.clone(), elf: guest.elf.clone() }
+            bad.elf[code.start + bit / 8] ^= 1u8 << (bit % 8).to_u8()
+            // `verify_guest` cannot call Linux. `load_guest` can, and leaks nothing.
+            assert refusal(try load_guest(bad, "mix", .U64U64)) is .Some(.Rejected { .. })
+            assert next_fd()? == free
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a tab refuses a memfd that lacks any seal, before it maps it" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let code = verify_guest(compile_guest("mix", .U64U64)?, "mix", .U64U64)?
+        for seals in 0..ALL_SEALS + 1 {
+            // What `seal_code` does, but with every subset of the seals.
+            let fd = check_sys("memfd_create", Linux.memfd_create(c"mallow_jit", MFD_CLOEXEC | MFD_ALLOW_SEALING))?.to_i64()
+            assert Linux.write(fd, code.text) == code.text.len().to_i64()
+            assert Linux.fcntl(fd, F_ADD_SEALS, seals) == 0
+            let offered = SealedCode { fd, size: code.text.len(), entry_offset: code.entry_offset, shape: code.shape }
+            match try SealedCode.map(move offered) {
+                .Ok(mapped) => {
+                    let result = mapped.call_u64_u64(3, 4)
+                    let mappings = code_mappings() ?? 0
+                    mapped.unmap()
+                    assert seals == ALL_SEALS && mappings == 1 && result == want_mix(3, 4)
+                }
+                .Err(e) => assert e == .NotSealed { seals } && seals != ALL_SEALS
+            }
+            assert code_mappings()? == 0
+            assert Linux.fcntl(fd, F_GET_SEALS, 0) == -9 // `map` closed it
+        }
+    }
+}
+
+test "sealed code cannot be written, resealed or mapped for shared writing" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let code = load_guest(compile_guest("mix", .U64U64)?, "mix", .U64U64)?
+        defer SealedCode.close(move code)
+        assert Linux.write(code.fd, [0x90u8]) == 0 - EPERM
+        assert Linux.fcntl(code.fd, F_ADD_SEALS, F_SEAL_WRITE) == 0 - EPERM
+        assert Linux.mmap(code.size, PROT_READ | PROT_WRITE, 1, code.fd) == 0 - EPERM // MAP_SHARED
+    }
+}
+
+// Ask the kernel for executable memory in each way the filter must judge.
+priv fn probe_kernel(sealed: i64, size: u64, page: u64, mut out: [u64]) needs { Linux } {
+    let rwx = PROT_READ | PROT_WRITE | PROT_EXEC
+    let rx = PROT_READ | PROT_EXEC
+    out[0] = Linux.mmap(4096, rwx, MAP_PRIVATE | MAP_ANONYMOUS, -1).to_u64()
+    out[1] = Linux.mmap(4096, rx, MAP_PRIVATE | MAP_ANONYMOUS, -1).to_u64()
+    out[2] = Linux.mprotect(page, 4096, rx).to_u64()
+    out[3] = Linux.mmap(size, rwx, MAP_PRIVATE, sealed).to_u64()
+    out[4] = Linux.mprotect(page, 4096, PROT_READ).to_u64()
+}
+
+priv fn probe_sandbox(sock: i64, filter: [u8]) needs { Linux } fails { JitError } {
+    let offer = Message.recv(sock)?
+    let fd = offer.fd ?? -1
+    let size = offer.words[0]
+    let page = check_sys("mmap", Linux.mmap(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1))?
+    let before = Message {}
+    probe_kernel(fd, size, page, mut before.words)
+    enter_sandbox(filter)?
+    let after = Message {}
+    probe_kernel(fd, size, page, mut after.words)
+    // Anonymous memory that is not executable still works.
+    after.words[5] = Linux.mmap(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1).to_u64()
+    after.words[6] = Linux.memfd_create(c"mine", 0).to_u64()
+    let mapped = SealedCode { fd, size, entry_offset: offer.words[1], shape: .U64U64 }.map()?
+    after.words[7] = mapped.call_u64_u64(5, 6)
+    mapped.unmap()
+    before.send(sock)?
+    after.send(sock)?
+}
+
+@timeout(ms: 60000)
+test "the kernel enforces the filter: only sealed memfd code becomes executable" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let mix = load_guest(compile_guest("mix", .U64U64)?, "mix", .U64U64)?
+        defer SealedCode.close(move mix)
+        let filter = build_filter(TAB_SYSCALLS)
+        let (broker, tab) = open_channel()?
+        let pid = check_sys("fork", Linux.fork())?.to_i64()
+        if pid == 0 {
+            let done = try probe_sandbox(tab, filter)
+            let _ = Linux.exit(if done.is_ok() { 0 } else { 70 })
+        }
+        let _ = Linux.close(tab)
+        defer Linux.close(broker)
+        mix.send(broker)?
+        let before = Message.recv(broker)?
+        let after = Message.recv(broker)?
+        assert wait_child(pid)? == 0
+        // Without the filter this kernel allows all of them, so the filter is
+        // what refuses them afterwards.
+        for i in 0..5 { assert before.words[i].to_i64() >= 0 }
+        for i in 0..4 { assert after.words[i].to_i64() == 0 - EPERM }
+        assert after.words[4] == 0
+        assert after.words[5].to_i64() > 0
+        assert after.words[6].to_i64() == 0 - EPERM
+        assert after.words[7] == want_mix(5, 6)
+    }
+}
+
+@timeout(ms: 60000)
+test "code with a relocation is refused after Lean accepts it and before sealing" {
+    provide { std.sys.Host, LeanCert, Linux } {
+        let guest = compile_guest("call_private", .U64U64)?
+        assert LeanCert.check_object(guest.policy, guest.cert, guest.elf) == 0
+        let free = next_fd()?
+        assert (try find_code(guest.elf, "call_private")) is .Err(e) && e == bad_object("the code has relocations")
+        assert refusal(try load_guest(guest, "call_private", .U64U64)) is .Some(.BadObject { .. })
+        assert next_fd()? == free
+    }
+}
+
+@timeout(ms: 60000)
+test "a guest must have exactly the contract of the call the tab will make" {
+    provide { std.sys.Host, LeanCert } {
+        // Lean accepts this guest under its own policy. Called with two numbers
+        // it would read memory wherever the first one points.
+        let guest = compile_guest("sum_bytes", .SliceU8)?
+        assert (try verify_guest(guest, "sum_bytes", .SliceU8)) is .Ok(_)
+        assert (try verify_guest(guest, "sum_bytes", .U64U64)) is .Err(.WrongContract { .. })
+        assert (try verify_guest(guest, "sum", .SliceU8)) is .Err(.WrongContract { .. })
+        let posing = Guest { policy: contract_policy("sum_bytes", .U64U64, guest.cert), cert: guest.cert.clone(), elf: guest.elf.clone() }
+        assert (try verify_guest(posing, "sum_bytes", .U64U64)) is .Err(.Rejected { .. })
+        // A certificate for other code proves nothing about this one.
+        let mix = compile_guest("mix", .U64U64)?
+        let swapped = Guest { policy: mix.policy.clone(), cert: guest.cert.clone(), elf: mix.elf.clone() }
+        assert (try verify_guest(swapped, "mix", .U64U64)) is .Err(.Rejected { .. })
+    }
+}
+
+@timeout(ms: 60000)
+test "find_code reads the object's layout and fails cleanly on damaged files" {
+    provide { std.sys.Host, LeanCert } {
+        let elf = compile_guest("mix", .U64U64)?.elf
+        let code = find_code(elf, "mix")?
+        assert code.start == 640 && code.entry_offset == 0 && elf[code.start + code.size - 1] == 0xc3
+        for name in ["", "mi", "mixx", ".text"] { assert (try find_code(elf, name)) is .Err(_) }
+        // Any trap here would end the test.
+        for size in 0..elf.len() { assert (try find_code(elf.view_of()[0..size], "mix")) is .Err(_) }
+        for at in 0..elf.len() {
+            for value in [0u8, 1, 0x7f, 0x80, 0xff] {
+                let bad = elf.clone()
+                bad[at] = value
+                if (try find_code(bad, "mix")) is .Ok(got) {
+                    assert got.start <= bad.len() && got.size <= bad.len() - got.start && got.entry_offset < got.size
+                }
+            }
+        }
+    }
+}
+
+test "a message without a descriptor, or a closed socket, is not code" {
+    provide { Linux } {
+        let (broker, tab) = open_channel()?
+        let empty = Message {}
+        empty.send(broker)?
+        assert refusal(try SealedCode.recv(tab)) == .Some(.BadMessage)
+        let _ = Linux.close(broker)
+        assert refusal(try SealedCode.recv(tab)) == .Some(.BadMessage)
+        let _ = Linux.close(tab)
+    }
+}
+
+// Run the filter the way the kernel does, over one `struct seccomp_data`.
+priv fn judge(filter: [u8], arch: u32, nr: u32, prot: u32, flags: u32) -> u32 {
+    let pc: u64 = 0
+    let acc: u32 = 0
+    while true {
+        let at = 8 * pc
+        let value = std.bytes.load_u32_le(filter, at + 4)
+        pc += 1
+        let taken = match std.bytes.load_u16_le(filter, at) {
+            LOAD_WORD => {
+                acc = match value {
+                    DATA_NR => nr
+                    DATA_ARCH => arch
+                    DATA_ARG2 => prot
+                    _ => flags
+                }
+                continue
+            }
+            JUMP_EQ => acc == value
+            JUMP_SET => acc & value != 0
+            _ => return value
+        }
+        pc += filter[at + (if taken { 2 } else { 3 })].to_u64()
+    }
+    0
+}
+
+test "the filter allows the listed calls and refuses every other route to code" {
+    let filter = build_filter(TAB_SYSCALLS)
+    let x86 = AUDIT_ARCH_X86_64
+    for nr in 0u32..1024 {
+        if nr == SYS_MMAP || nr == SYS_MPROTECT { continue }
+        let want = if TAB_SYSCALLS[0..].to_vec().contains(nr) { RET_ALLOW } else { RET_EPERM }
+        assert judge(filter, x86, nr, 0, 0) == want
+        assert judge(filter, 0x40000003, nr, 0, 0) == RET_EPERM // i386
+        assert judge(filter, x86, nr | 0x40000000, 0, 0) == RET_EPERM // x32
+    }
+    for prot in 0u32..8 {
+        let exec = prot & 4 != 0
+        assert judge(filter, x86, SYS_MPROTECT, prot, 0) == if exec { RET_EPERM } else { RET_ALLOW }
+        for flags in 0u32..256 {
+            let ok = !exec || (prot == 5 && flags == 2)
+            assert judge(filter, x86, SYS_MMAP, prot, flags) == if ok { RET_ALLOW } else { RET_EPERM }
+        }
+    }
+    // Flags the kernel ignores or that grow the mapping do not slip through.
+    assert judge(filter, x86, SYS_MMAP, 0x01000005, 2) == RET_EPERM
+    assert judge(filter, x86, SYS_MMAP, 5, 0x40002) == RET_EPERM
+}

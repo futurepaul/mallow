@@ -518,7 +518,7 @@ pub struct EnumDecl {
 pub enum ParamMode {
     /// A fresh local initialized from the argument.
     Value
-    /// `mut acc: v512`: another name for the caller's register lease.
+    /// `mut acc: v512`, `mut at: u64`: another name for the caller's lease.
     Mut
     /// `const off: u64`: a compile-time constant, folded at each use.
     Const
@@ -534,10 +534,11 @@ pub fn ParamMode.split(text: str) -> Option<(ParamMode, str)> {
     let tail: view str = text[(if mode is .Mut { 4 } else { 6 })..]
     let ty = tail.to_owned()
     if ty == "mask" { return if mode is .Mut { .Some((mode, ty)) } else { .None } }
+    if mode is .Mut && (ty.starts_with("ptr<") || ty.starts_with("mut ptr<")) { return .Some((mode, ty)) }
     let .Some(pt) = PrimType.parse(ty) else { return .None }
-    let vector = pt is .V128 | .V256 | .V512
     let word = pt is .Bool | .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64
-    if if mode is .Mut { vector } else { word } { .Some((mode, ty)) } else { .None }
+    let register = word || pt is .F16 | .F32 | .F64 | .V128 | .V256 | .V512
+    if if mode is .Mut { register } else { word } { .Some((mode, ty)) } else { .None }
 }
 
 /// Procedure parameter.

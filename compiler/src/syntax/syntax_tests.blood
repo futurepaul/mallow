@@ -561,9 +561,13 @@ test "inline proc const and mut parameters round-trip through the formatter" {
     let src = """
         target x86_64(+avx512f);
         inline proc tile(mut acc:v512,mut k:mask,x:v512,const off:u64,const on:bool,p:mut slice<u8>) { }
+        inline proc next(mut cur:u64,mut sum:f32,mut at:ptr<u8>,mut on:bool,step:u64) { }
         """
     let .Ok(once) = format_source(src) else { assert false; return }
-    for param in ["mut acc: v512,", "mut k: mask,", "x: v512,", "const off: u64,", "const on: bool,", "p: mut slice<u8>,"] {
+    for param in [
+        "mut acc: v512,", "mut k: mask,", "x: v512,", "const off: u64,", "const on: bool,", "p: mut slice<u8>,",
+        "mut cur: u64,", "mut sum: f32,", "mut at: ptr<u8>,", "mut on: bool,", "step: u64,",
+    ] {
         assert once.contains("  $param\n")
     }
     let .Ok(twice) = format_source(once) else { assert false; return }
@@ -575,7 +579,15 @@ test "const and mut parameters are rejected outside inline procs and on unsuppor
         ("export proc f(const n: u64) {}", "E0102"),
         ("proc f(mut acc: v512) {}", "E0102"),
         ("unsafe proc f(const n: u64) {}", "E0102"),
-        ("inline proc f(mut n: u64) {}", "E0302"),
+        // `mut` names a caller's lease, so only an inlined body can take one.
+        ("proc f(mut n: u64) {}", "E0102"),
+        ("export proc f(mut n: u64) {}", "E0102"),
+        ("unsafe proc f(mut n: f32) {}", "E0102"),
+        ("gpu proc f(mut n: u32) {}", "E0102"),
+        ("proc f(mut p: ptr<u8>) {}", "E0102"),
+        ("export proc f(mut p: ptr<u8>) {}", "E0102"),
+        ("inline proc f(mut s: slice<u8>) {}", "E0302"),
+        ("inline proc f(mut t: [u8; 4]) {}", "E0302"),
         ("inline proc f(const x: v512) {}", "E0302"),
         ("inline proc f(const x: f32) {}", "E0302"),
         ("inline proc f(const s: slice<u8>) {}", "E0302"),

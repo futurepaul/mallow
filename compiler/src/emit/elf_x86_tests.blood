@@ -3011,3 +3011,408 @@ test "x86 crypto native AES-128, GHASH product and SHA-256 abc on certified obje
             """)?
     }
 }
+
+// Inline-proc library ergonomics. Lean certifies every kernel here, and then it runs.
+
+// The instructions of one procedure, with its own name taken out of the labels.
+priv fn proc_text(xm: X86Module, name: str) -> str {
+    let gas = emit_gas(xm)
+    let parts = gas.split("\n$name:\n")
+    if parts.len() != 2 { return "" }
+    parts[1].split(".size $name,")[0].replace(".L_${name}_", ".L_")
+}
+
+priv fn insn_count(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() { if line.starts_with("  ") { count += 1 } }
+    count
+}
+
+priv fn vector_registers(text: str) -> u64 {
+    let regs: Set<str> = Set.new()
+    for word in text.replace(",", " ").replace("\n", " ").split(" ") {
+        if word == "ymmword" || word == "zmmword" { continue }
+        if word.starts_with("ymm") || word.starts_with("zmm") { let _ = regs.insert(word.clone()) }
+    }
+    regs.len()
+}
+
+priv struct StepProbe {
+    pub target: str
+    pub width: str
+    pub load: str
+    pub clear: str
+    pub bytes: u64
+    pub calls: u64
+    pub feature: str
+}
+
+// `single` makes every call itself. Each call in `nested` makes another one while
+// its own lease is live.
+priv fn step_probe(p: StepProbe) -> str {
+    let src = """
+        target x86_64(${p.target});
+        inline proc step(mut acc: ${p.width}, src: slice<u8>, off: u64) {
+          lease t: ${p.width};
+          ${p.load} t, [src.ptr + off];
+          vpaddd acc, acc, t;
+        }
+        inline proc pair(mut acc: ${p.width}, src: slice<u8>, off: u64) {
+          lease t: ${p.width};
+          ${p.load} t, [src.ptr + off];
+          step(acc, src, off + ${p.bytes});
+          vpslld t, t, 1;
+          vpaddd acc, acc, t;
+        }
+
+        """
+    for kernel in [("single", "step", 1u64), ("nested", "pair", 2)] {
+        let stride = kernel.2 * p.bytes
+        src.push("export proc ${kernel.0}(d: mut slice<u8>, src: slice<u8>) {\n")
+        src.push("  if d.len < ${p.bytes} || src.len < ${p.calls * stride} { return; }\n")
+        src.push("  lease acc: ${p.width};\n  ${p.clear} acc, acc, acc;\n")
+        for i in 0..p.calls { src.push("  ${kernel.1}(acc, src, ${i * stride});\n") }
+        src.push("  ${p.load} [d.ptr], acc;\n  vzeroupper;\n}\n")
+    }
+    src
+}
+
+test "an inline proc's vector leases are free again after each call" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for p in [
+            StepProbe {
+                target: "+avx2", width: "v256", load: "vmovdqu", clear: "vpxor", bytes: 32, calls: 25, feature: "avx2"
+            },
+            StepProbe {
+                target: "+avx512f, +avx512bw, +avx2, +bmi2", width: "v512", load: "vmovdqu32", clear: "vpxord",
+                bytes: 64, calls: 40, feature: "avx512bw"
+            },
+        ] {
+            let xm = verified_probe(step_probe(p))?
+            assert vector_registers(proc_text(xm, "single")) == 2
+            assert vector_registers(proc_text(xm, "nested")) == 3
+            link_and_run(xm, """
+                enum { BYTES = ${p.bytes}, WORDS = BYTES / 4, CALLS = ${p.calls} };
+                extern void single(uint8_t *, uint64_t, const uint8_t *, uint64_t);
+                extern void nested(uint8_t *, uint64_t, const uint8_t *, uint64_t);
+                int main(void) {
+                    if (!__builtin_cpu_supports("${p.feature}")) return 0;
+                    static uint32_t s[2 * CALLS * WORDS];
+                    uint32_t x = 1, d[WORDS], want[WORDS];
+                    for (int i = 0; i < 2 * CALLS * WORDS; i++) s[i] = x = x * 1664525u + 1013904223u;
+                    for (int w = 0; w < WORDS; w++) { d[w] = 7; want[w] = 0; }
+                    single((uint8_t *)d, BYTES, (uint8_t *)s, CALLS * BYTES - 1);
+                    for (int w = 0; w < WORDS; w++) if (d[w] != 7) return 1;
+                    for (int c = 0; c < CALLS; c++) for (int w = 0; w < WORDS; w++) want[w] += s[c * WORDS + w];
+                    single((uint8_t *)d, BYTES, (uint8_t *)s, CALLS * BYTES);
+                    for (int w = 0; w < WORDS; w++) if (d[w] != want[w]) return 2;
+                    for (int w = 0; w < WORDS; w++) want[w] = 0;
+                    for (int c = 0; c < 2 * CALLS; c++) for (int w = 0; w < WORDS; w++)
+                        want[w] += s[c * WORDS + w] << (c % 2 == 0);
+                    nested((uint8_t *)d, BYTES, (uint8_t *)s, 2 * CALLS * BYTES);
+                    for (int w = 0; w < WORDS; w++) if (d[w] != want[w]) return 3;
+                    return 0;
+                }
+                """)?
+        }
+    }
+}
+
+test "a mut scalar parameter updates the lease its caller named" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            target x86_64(+avx2);
+            rodata low { comptime for i in 0..64 { emit u8(i); } }
+            rodata high { comptime for i in 0..64 { emit u8(i + 100); } }
+            inline proc retarget(mut p: ptr<u8>) { p = &high; }
+            inline proc advance(mut cur: u64, step: u64) { cur += step; }
+            inline proc accum(mut sum: u64, x: u64) { sum += x; }
+            inline proc accumf(mut acc: f32, x: f32) { acc += x; }
+            inline proc accum32(mut sum: u32, x: u32) { sum += x; }
+            inline proc swap(mut a: u64, mut b: u64) { lease t: u64 = a; a = b; b = t; }
+            inline proc take(mut cur: u64, end: u64, n: u64) -> bool {
+              if cur > end || end - cur < n { return false; }
+              advance(cur, n);
+              return true;
+            }
+            inline proc clamp_add(mut c: u64, x: u64, cap: u64) {
+              if c > cap { return; }
+              c += x;
+              if c > cap { c = cap; return; }
+              c ^= 1;
+            }
+            export proc total(s: slice<u8>) -> u64 {
+              lease cur: u64 = 0;
+              lease sum: u64 = 0;
+              while cur < s.len {
+                accum(sum, u64(s[cur]));
+                advance(cur, 1);
+              }
+              return sum * 1000 + cur;
+            }
+            export proc parse(len: u64) -> u64 {
+              lease cur: u64 = 0;
+              if !take(cur, len, 4) { return cur + 1000; }
+              if !take(cur, len, 8) { return cur + 2000; }
+              if !take(cur, len, 16) { return cur + 3000; }
+              return cur;
+            }
+            export proc guarded(n: u64, end: u64) -> u64 {
+              lease cur: u64 = n;
+              if n > 5 && take(cur, end, 3) { return cur; }
+              return cur + 100;
+            }
+            export proc clamped(n: u64, x: u64, cap: u64) -> u64 {
+              lease c: u64 = n;
+              clamp_add(c, x, cap);
+              clamp_add(c, x + 1, cap);
+              return c;
+            }
+            export proc table(d: mut slice<u8>) {
+              if d.len < 64 { return; }
+              lease p: ptr<u8> = &low;
+              lease t: v256;
+              vmovdqu t, [p + 32];
+              vmovdqu [d.ptr], t;
+              retarget(p);
+              vmovdqu t, [p + 32];
+              vmovdqu [d.ptr + 32], t;
+              vzeroupper;
+            }
+            export proc swapped(a: u64, b: u64) -> u64 { swap(a, b); return a * 1000 + b; }
+            export proc wrapped(a: u32, b: u32) -> u32 { accum32(a, b); return a; }
+            export proc summed(a: f32, b: f32) -> f32 { accumf(a, b); accumf(a, a); return a; }
+            """)?
+        link_and_run(xm, """
+            typedef uint64_t u64;
+            extern u64 total(const uint8_t *, u64), parse(u64), guarded(u64, u64);
+            extern u64 clamped(u64, u64, u64), swapped(u64, u64);
+            extern uint32_t wrapped(uint32_t, uint32_t);
+            extern float summed(float, float);
+            extern void table(uint8_t *, u64);
+            static void clamp_add(u64 *c, u64 x, u64 cap) {
+                if (*c > cap) return;
+                *c += x;
+                if (*c > cap) { *c = cap; return; }
+                *c ^= 1;
+            }
+            int main(void) {
+                uint8_t s[100];
+                u64 sum = 0;
+                for (int i = 0; i < 100; i++) s[i] = i * 37;
+                for (u64 n = 0; n <= 100; n++) {
+                    if (total(s, n) != sum * 1000 + n) return 1;
+                    if (n < 100) sum += s[n];
+                    u64 want = n < 4 ? 1000 : n < 12 ? 2004 : n < 28 ? 3012 : 28;
+                    if (parse(n) != want) return 2;
+                }
+                for (u64 n = 0; n < 12; n++) for (u64 m = 0; m < 20; m++) {
+                    if (guarded(n, m) != (n > 5 && m >= n && m - n >= 3 ? n + 3 : n + 100)) return 3;
+                    for (u64 cap = 0; cap < 40; cap++) {
+                        u64 c = n;
+                        clamp_add(&c, m, cap);
+                        clamp_add(&c, m + 1, cap);
+                        if (clamped(n, m, cap) != c) return 4;
+                    }
+                    if (swapped(n, m) != m * 1000 + n) return 5;
+                }
+                if (__builtin_cpu_supports("avx2")) {
+                    uint8_t d[64];
+                    table(d, 64);
+                    for (int i = 0; i < 32; i++) if (d[i] != i + 32 || d[i + 32] != i + 132) return 7;
+                }
+                if (wrapped(4000000000u, 500000000u) != 205032704u) return 6;
+                return summed(1.5f, 2.25f) != 7.5f;
+            }
+            """)?
+    }
+}
+
+test "const parameters fold in every address as literals do" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        // The parameter `i` is 6, so each offset is `at` elements.
+        for row in [
+            ("i * 4", 24u64), ("i + 2", 8), ("i - 1", 5), ("i << 2", 24), ("i >> 1", 3),
+            ("(i & 4)", 4), ("(i | 9)", 15), ("(i ^ 3)", 5), ("((i + 1) * 2 - (i >> 1))", 11),
+        ] {
+            let (expr, at) = row
+            let simd = "(${expr}) * 4"
+            let xm = verified_probe("""
+                target x86_64(+avx2);
+                inline proc load(mut a: v256, s: slice<u32>, c: u64, const i: u64) {
+                  vmovdqu a, [s.ptr + c * 4 + $simd];
+                }
+                inline proc pick(s: slice<u32>, c: u64, const i: u64) -> u32 { return s[c + ($expr)]; }
+                export proc simd(d: mut slice<u8>, s: slice<u32>, c: u64) {
+                  if d.len < 32 || s.len < 40 || c > 4 { return; }
+                  lease a: v256;
+                  load(a, s, c, 6);
+                  vmovdqu [d.ptr], a;
+                }
+                export proc simd_literal(d: mut slice<u8>, s: slice<u32>, c: u64) {
+                  if d.len < 32 || s.len < 40 || c > 4 { return; }
+                  lease a: v256;
+                  vmovdqu a, [s.ptr + c * 4 + ${at * 4}];
+                  vmovdqu [d.ptr], a;
+                }
+                export proc scalar(s: slice<u32>, c: u64) -> u32 {
+                  if s.len < 40 || c > 4 { return 0; }
+                  lease x: u32 = pick(s, c, 6);
+                  return x;
+                }
+                export proc scalar_literal(s: slice<u32>, c: u64) -> u32 {
+                  if s.len < 40 || c > 4 { return 0; }
+                  lease x: u32 = s[c + $at];
+                  return x;
+                }
+                """)?
+            let simd = proc_text(xm, "simd")
+            assert simd.contains("[rdx + r8*4 + ${at * 4}]") && simd == proc_text(xm, "simd_literal")
+            let scalar = proc_text(xm, "scalar")
+            assert scalar.contains("[rdi + rdx*4 + ${at * 4}]") && scalar == proc_text(xm, "scalar_literal")
+            link_and_run(xm, """
+                extern void simd(uint8_t *, uint64_t, const uint32_t *, uint64_t, uint64_t);
+                extern uint32_t scalar(const uint32_t *, uint64_t, uint64_t);
+                int main(void) {
+                    if (!__builtin_cpu_supports("avx2")) return 0;
+                    uint32_t s[40], d[8];
+                    for (int i = 0; i < 40; i++) s[i] = i * 2654435761u;
+                    for (int c = 0; c <= 4; c++) {
+                        simd((uint8_t *)d, 32, s, 40, c);
+                        for (int w = 0; w < 8; w++) if (d[w] != s[c + $at + w]) return 1;
+                        if (scalar(s, 40, c) != s[c + $at]) return 2;
+                    }
+                    return 0;
+                }
+                """)?
+        }
+    }
+}
+
+test "an inferred table lease is as cheap as a ptr<u8> lease across inline calls" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = "target x86_64(+avx2);\n"
+        for t in 0..4 {
+            src.push("rodata tab$t { comptime for i in 0..64 { emit u8((i * ${t + 7}) & 255); } }\n")
+        }
+        src.push("""
+            inline proc look(mut acc: v256, s: slice<u8>, i: u64, kt: ptr<u8>) {
+              lease t: v256;
+              vmovdqu t, [s.ptr + i];
+              vpshufb t, t, [kt + 32];
+              vpaddb acc, acc, t;
+            }
+
+            """)
+        // Eight scalars stay live over the loop, so the table pointers are spilled.
+        for kernel in [("inferred", ""), ("typed", ": ptr<u8>")] {
+            src.push("export proc ${kernel.0}(d: mut slice<u8>, a: slice<u8>, n: u64) -> u64 {\n")
+            src.push("  if d.len < 32 || a.len < 32 { return 0; }\n  lease acc: v256;\n  vpxor acc, acc, acc;\n")
+            for t in 0..4 { src.push("  lease kt$t${kernel.1} = &tab$t;\n") }
+            for x in 0..8 { src.push("  lease x$x: u64 = n + ${x + 1};\n") }
+            src.push("  for i in 0..n {\n    if i > a.len - 32 { break; }\n")
+            for t in 0..4 { src.push("    look(acc, a, i, kt$t);\n") }
+            for x in 0..8 { src.push("    x$x += x${(x + 1) % 8};\n") }
+            src.push("  }\n  vmovdqu [d.ptr], acc;\n  vzeroupper;\n")
+            src.push("  return x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;\n}\n")
+        }
+        let xm = verified_probe(src)?
+        let inferred = proc_text(xm, "inferred")
+        assert inferred == proc_text(xm, "typed")
+        // A copy of the pointer per call would add a load and a store to each.
+        assert insn_count(inferred) == 105 && inferred.split("[rsp").len() == 17
+        link_and_run(xm, """
+            typedef uint64_t u64;
+            extern u64 inferred(uint8_t *, u64, const uint8_t *, u64, u64);
+            int main(void) {
+                if (!__builtin_cpu_supports("avx2")) return 0;
+                uint8_t a[80], d[32];
+                for (int i = 0; i < 80; i++) a[i] = i * 73 + 5;
+                for (u64 n = 0; n < 60; n++) {
+                    uint8_t want[32] = {0};
+                    u64 x[8], sum = 0;
+                    for (int k = 0; k < 8; k++) x[k] = n + k + 1;
+                    for (u64 i = 0; i < n && i <= 48; i++) {
+                        for (int t = 0; t < 4; t++) for (int b = 0; b < 32; b++) {
+                            uint8_t pick = (32 + b) * (t + 7);
+                            if (!(pick & 128)) want[b] += a[i + (b & 16) + (pick & 15)];
+                        }
+                        for (int k = 0; k < 8; k++) x[k] += x[(k + 1) % 8];
+                    }
+                    for (int k = 0; k < 8; k++) sum += x[k];
+                    if (inferred(d, 32, a, 80, n) != sum) return 1;
+                    for (int b = 0; b < 32; b++) if (d[b] != want[b]) return 2;
+                }
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "returning a bool inline call is as short as testing it" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx2);
+            inline proc need(off: u64, len: u64, want: u64) -> bool { return off <= len && len - off >= want; }
+            inline proc guard(d: slice<u8>, i: u64) -> bool {
+              if i >= d.len { return false; }
+              if d[i] == 0 { return false; }
+              return d[i] < 200;
+            }
+            inline proc either(d: slice<u8>, i: u64) -> bool {
+              if i == 9 { return true; }
+              return guard(d, i);
+            }
+            inline proc put(d: mut slice<u8>, i: u64, v: u8) -> bool {
+              if i >= d.len { return false; }
+              d[i] = v;
+              return true;
+            }
+
+            """
+        // (name, parameters, call, instructions)
+        let rows = [
+            ("fits", "off: u64, len: u64", "need(off, len, 8)", 10u64),
+            ("small", "d: slice<u8>, i: u64", "guard(d, i)", 12),
+            ("tail", "d: slice<u8>, i: u64", "either(d, i)", 14),
+            ("store", "d: mut slice<u8>, i: u64, v: u8", "put(d, i, v)", 8),
+        ]
+        for row in rows {
+            src.push("export proc ${row.0}(${row.1}) -> bool { return ${row.2}; }\n")
+            src.push("export proc ${row.0}_if(${row.1}) -> bool { if !${row.2} { return false; } return true; }\n")
+        }
+        let xm = verified_probe(src)?
+        for row in rows {
+            let text = proc_text(xm, row.0)
+            assert text == proc_text(xm, "${row.0}_if")
+            assert insn_count(text) == row.3
+            assert !text.contains("cmov") && !text.contains("set")
+        }
+        link_and_run(xm, """
+            #include <stdbool.h>
+            typedef uint64_t u64;
+            extern bool fits(u64, u64), small(const uint8_t *, u64, u64), tail(const uint8_t *, u64, u64);
+            extern bool store(uint8_t *, u64, u64, uint8_t);
+            int main(void) {
+                int seen[2] = {0};
+                for (u64 off = 0; off < 40; off++) for (u64 len = 0; len < 40; len++) {
+                    bool got = fits(off, len);
+                    if (got != (off + 8 <= len)) return 1;
+                    seen[got]++;
+                }
+                if (fits(~0ull, 8) || fits(8, 0) || !fits(0, ~0ull)) return 2;
+                uint8_t d[32];
+                for (int i = 0; i < 32; i++) d[i] = i % 5 ? i * 11 : 0;
+                for (u64 n = 0; n <= 32; n++) for (u64 i = 0; i < 40; i++) {
+                    bool ok = i < n && d[i] != 0 && d[i] < 200;
+                    if (small(d, n, i) != ok || tail(d, n, i) != (i == 9 || ok)) return 3;
+                    seen[ok]++;
+                    uint8_t old = i < 32 ? d[i] : 0;
+                    if (store(d, n, i, 77) != (i < n)) return 4;
+                    if (i < 32) { if (d[i] != (i < n ? 77 : old)) return 5; d[i] = old; }
+                }
+                return !seen[0] || !seen[1];
+            }
+            """)?
+    }
+}

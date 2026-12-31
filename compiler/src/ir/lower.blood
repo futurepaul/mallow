@@ -29,6 +29,10 @@ priv struct InlineTarget {
     // Set when a condition tests the result directly. Each `return` then
     // branches to the arms of that condition, and nothing joins at the exit.
     guard: Option<Condition> = .None
+    // Caller locals that the body assigns through `mut` parameters. Each
+    // `return` passes their current values on.
+    carried: Vec<str> = []
+    scope: u64 = 0
 }
 
 priv struct ProcLowerer {
@@ -69,6 +73,9 @@ priv struct ProcLowerer {
     in_unsafe: bool
     has_unsafe_block: bool
     val_global: Map<u32, u32>
+    // Integer constants, and those computed from a `const` argument.
+    known: Map<u32, i64> = Map.new()
+    const_args: Set<u32> = Set.new()
     diags: Vec<mallow.diag.Diag>
 }
 
@@ -515,6 +522,7 @@ priv fn emit_op(mut lo: ProcLowerer, move op: IrOp) {
                 }
             }
         }
+        if op is .Const { dst, value, ty, .. } && integer_scalar(ty) { lo.known.insert(dst.idx, value) }
         lo.block_ops[bi].push(move op)
         lo.block_spans[bi].push(lo.cur_span)
     }
@@ -601,7 +609,7 @@ priv fn lower_stmts(mut lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>) {
     let scope = lo.shadows.len()
     let i: u64 = 0
     while i < stmts.len() && !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
-        if i + 1 < stmts.len() && lower_guard_call(mut lo, stmts[i], stmts[i + 1]) {
+        if i + 1 < stmts.len() && (lower_guard_call(mut lo, stmts[i], stmts[i + 1]) || lower_tail_call(mut lo, stmts[i], stmts[i + 1])) {
             i += 2
             continue
         }
@@ -631,44 +639,105 @@ priv fn lower_guard_call(mut lo: ProcLowerer, scope: mallow.syntax.StmtId, branc
     let .If { cond, then_body, else_body } = lo.module.stmts[branch.idx.to_u64()].kind.clone() else { return false }
     let .Some((name, negated)) = tested_name(lo.module, cond) else { return false }
     let .Some(result) = lo.locals.get_cloned(rv) else { return false }
-    if name != rv || !(val_type(lo, result) is .Prim(.Bool)) || !value_tag(lo, result).is_empty() { return false }
+    if name != rv || !is_plain_bool(lo, result) { return false }
     lo.cur_span = lo.module.stmts[scope.idx.to_u64()].span
     let exit_bb = lo.cur_bb
-    lo.inline_stack.push(InlineTarget { exit_bb, ret_var: .None, ret_phi: .None, guard: .Some(Condition { yes: [], no: [] }) })
+    let carried = carried_locals(lo, body, rv)
+    lo.inline_stack.push(InlineTarget {
+        exit_bb, ret_var: .None, ret_phi: .None, guard: .Some(Condition { yes: [], no: [] }), carried, scope: lo.shadows.len()
+    })
     lower_stmts(mut lo, body)
+    // A body that ends without `return` leaves the initial value, false.
+    if !lo.block_terminated[lo.cur_bb.idx.to_u64()] { return_guard(mut lo, .None) }
     let top = lo.inline_stack.pop() ?? return true
     let branches = top.guard ?? Condition { yes: [], no: [] }
-    if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
-        // A body that ends without `return` leaves the initial value, false.
-        branches.no.push((lo.cur_bb, .Uncond))
-        lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
-    }
     if negated { branches = Condition { yes: branches.no, no: branches.yes } }
     lo.cur_span = lo.module.stmts[branch.idx.to_u64()].span
-    lower_branches(mut lo, move branches, then_body, else_body)
+    let yes = join_guard(mut lo, move branches.yes, top.carried)
+    let no = join_guard(mut lo, move branches.no, top.carried)
+    lower_branches(mut lo, move yes, move no, then_body, else_body)
     true
 }
 
-// Record the edges on which a guard returns true and false.
-priv fn return_guard(mut lo: ProcLowerer, move so_far: Condition, value: Option<mallow.syntax.ExprId>) {
+// `return g(..);` in an inlined body. Each `return` of `g` is one of the body.
+priv fn lower_tail_call(mut lo: ProcLowerer, scope: mallow.syntax.StmtId, exit: mallow.syntax.StmtId) -> bool {
+    let .InlineScope { ret_var: .Some(rv), body } = lo.module.stmts[scope.idx.to_u64()].kind.clone() else { return false }
+    let .Return { value: .Some(value) } = lo.module.stmts[exit.idx.to_u64()].kind else { return false }
+    let .Some((name, false)) = tested_name(lo.module, value) else { return false }
+    let .Some(result) = lo.locals.get_cloned(rv) else { return false }
+    if name != rv || lo.inline_stack.is_empty() || !is_plain_bool(lo, result) { return false }
+    let top = lo.inline_stack[lo.inline_stack.len() - 1]
+    if top.guard.is_none() && !(top.ret_phi is .Some(phi) && is_plain_bool(lo, phi)) { return false }
+    lower_stmts(mut lo, body)
+    if !lo.block_terminated[lo.cur_bb.idx.to_u64()] { lower_stmt(mut lo, exit) }
+    true
+}
+
+priv fn is_plain_bool(lo: ProcLowerer, v: ValId) -> bool { val_type(lo, v) is .Prim(.Bool) && value_tag(lo, v).is_empty() }
+
+// Locals of the caller that an inlined body assigns. Vector leases keep one
+// value id for life and need no join.
+priv fn carried_locals(lo: ProcLowerer, body: Vec<mallow.syntax.StmtId>, result: str) -> Vec<str> {
+    let assigned: Vec<str> = []
+    collect_assigned_vars(lo, body, mut assigned)
+    assigned.filter { name => name != result && lo.locals.get_cloned(name) is .Some(v) && !in_place(lo, val_type(lo, v)) }
+}
+
+// Record the edges on which a guard returns true and false, and the values
+// that the caller's locals have there.
+priv fn return_guard(mut lo: ProcLowerer, value: Option<mallow.syntax.ExprId>) {
     let known: Option<bool> = if value is .Some(eid) {
         if lo.module.exprs[eid.idx.to_u64()].kind is .BoolLit(b) { .Some(b) } else { .None }
     } else { .Some(false) }
+    let part = Condition { yes: [], no: [] }
     if known is .Some(b) {
-        let edge: (BlockId, EdgeKind) = (lo.cur_bb, .Uncond)
-        if b { so_far.yes.push(edge) } else { so_far.no.push(edge) }
+        let edge = Exit { from: lo.cur_bb, kind: .Uncond }
+        if b { part.yes.push(edge) } else { part.no.push(edge) }
     } else if value is .Some(eid) {
-        let part = if logical_condition(lo, eid) { lower_condition(mut lo, eid) } else {
+        part = if logical_condition(lo, eid) { lower_condition(mut lo, eid) } else {
             let v = lower_expr(mut lo, eid)
             check_distinct("", expr_tag(lo, eid), lo.cur_span, mut lo.diags)
             let cv = convert(mut lo, v, .Prim(.Bool))
-            Condition { yes: [(lo.cur_bb, .CondTrue(cv))], no: [(lo.cur_bb, .CondFalse(cv))] }
+            Condition { yes: [Exit { from: lo.cur_bb, kind: .CondTrue(cv) }], no: [Exit { from: lo.cur_bb, kind: .CondFalse(cv) }] }
         }
-        so_far.yes.append_move(move part.yes)
-        so_far.no.append_move(move part.no)
     }
     lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
-    lo.inline_stack[lo.inline_stack.len() - 1].guard = .Some(so_far)
+    let at = lo.inline_stack.len() - 1
+    let top = lo.inline_stack[at]
+    let args = loop_args(lo, top.carried, top.scope)
+    for e in mut part.yes { e.args = args.clone() }
+    for e in mut part.no { e.args = args.clone() }
+    let so_far = lo.inline_stack[at].guard.take() ?? Condition { yes: [], no: [] }
+    so_far.yes.append_move(move part.yes)
+    so_far.no.append_move(move part.no)
+    lo.inline_stack[at].guard = .Some(so_far)
+}
+
+// Where control goes for one outcome of a condition, and the locals there.
+priv struct Outcome {
+    exits: Vec<Exit>
+    locals: Map<str, ValId>
+}
+
+// Bind the locals a guard assigned for one of its outcomes. They need a join
+// only if two exits disagree about them.
+priv fn join_guard(mut lo: ProcLowerer, move exits: Vec<Exit>, carried: Vec<str>) -> Outcome {
+    let locals = lo.locals.clone()
+    if exits.is_empty() || carried.is_empty() { return Outcome { exits, locals } }
+    let values = exits[0].args.clone()
+    if exits.any({ e => e.args != values }) {
+        let bb = new_block(mut lo, "guard_join")
+        values.clear()
+        for name in carried {
+            let .Some(v) = lo.locals.get_cloned(name) else { continue }
+            values.push(add_block_param(mut lo, bb, name, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved))
+        }
+        for e in exits { emit_edge_args(mut lo, e.from, bb, e.kind, e.args.clone()) }
+        lo.block_terminated[bb.idx.to_u64()] = true
+        exits = [Exit { from: bb, kind: .Uncond }]
+    }
+    for i in 0..std.num.min(carried.len(), values.len()) { locals.insert(carried[i].clone(), values[i]) }
+    Outcome { exits, locals }
 }
 
 // Safe x86 instructions write vector leases in place. A lease keeps one value
@@ -709,17 +778,30 @@ priv fn lower_alias(mut lo: ProcLowerer, name: str, ty: Option<mallow.syntax.Typ
         // Unsafe code can pass a physical register by name.
         let physical = lo.in_unsafe && want is .Some(w) && physical_vector_bytes(source) == .Some(storage_bytes(w))
         if !physical {
-            let got = if lo.masks.contains(source) { "a mask" } else { "no vector lease" }
+            let got = if lo.masks.contains(source) { "a mask" } else if lo.slot_by_name.contains(source) { "a slot" } else { "no lease" }
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected a ${if want is .Some(w) { w.display() } else { "vector" }} lease, but '$source' names $got"))
         }
         return
     }
     let got = val_type(lo, v)
-    if want is .Some(w) && w != got {
-        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected a ${w.display()} lease, but '$source' has type ${got.display()}"))
+    let tag = value_tag(lo, v)
+    if want is .Some(w) && (w != got || !tag.is_empty()) {
+        let shown = if tag.is_empty() { got.display() } else { tag }
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "expected a ${w.display()} lease, but '$source' has type $shown"))
     }
     declare_binding(mut lo, name)
     lo.locals.insert(name.clone(), v)
+}
+
+// `lease t = &table;` is a pointer to the first element, as if it were declared
+// `ptr<T>`. Keeping the array type would copy it into every `ptr<T>` parameter.
+priv fn inferred_type(lo: ProcLowerer, v: ValId) -> IrType {
+    let ty = val_type(lo, v)
+    if lo.in_unsafe || !(ty is .Array { .. }) { return ty }
+    let .Some(gid) = lo.val_global.get_cloned(v.idx) else { return ty }
+    let g = lo.index.globals[gid.to_u64()]
+    if !g.elem_layout.is_empty() || !(g.elem_ty is .Prim(_)) { return ty }
+    .Ptr { target_name: g.elem_ty.display(), is_mut: g.is_mut, is_bare: false }
 }
 
 // An inlined parameter that receives a local of its own type starts as the same
@@ -795,9 +877,58 @@ priv fn needs_conversion(mut lo: ProcLowerer, src: ValId, to: IrType) -> bool {
 
 priv fn convert(mut lo: ProcLowerer, src: ValId, ty: IrType) -> ValId {
     if !needs_conversion(mut lo, src, ty) { return src }
-    let dst = alloc_val(mut lo, "cast", ty, false)
+    cast_value(mut lo, "cast", src, ty)
+}
+
+// Constants fold only where a `const` argument takes part. Other arithmetic is
+// emitted as written.
+priv fn cast_value(mut lo: ProcLowerer, name: str, src: ValId, ty: IrType) -> ValId {
+    let dst = alloc_val(mut lo, name, ty, false)
+    let from = val_type(lo, src)
+    if is_integer_primitive(from) && is_integer_primitive(ty) && lo.known.get_cloned(src.idx) is .Some(x) {
+        let value = eval_const_cast(x.to_u64(), from, ty).to_i64()
+        lo.known.insert(dst.idx, value)
+        if lo.const_args.contains(src.idx) { return const_result(mut lo, dst, value) }
+    }
     emit_op(mut lo, .Cast { dst, src, to_ty: ty.clone() })
     dst
+}
+
+priv fn const_result(mut lo: ProcLowerer, dst: ValId, value: i64) -> ValId {
+    let ty = val_type(lo, dst)
+    emit_op(mut lo, .Const { dst, value, float_text: "", ty })
+    let _ = lo.const_args.insert(dst.idx)
+    dst
+}
+
+priv fn fold_const_args(lo: ProcLowerer, op: mallow.syntax.BinOp, lhs: ValId, rhs: ValId, ty: IrType) -> Option<i64> {
+    let lt = val_type(lo, lhs)
+    let rt = val_type(lo, rhs)
+    if !(op is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr)
+        || !(lo.const_args.contains(lhs.idx) || lo.const_args.contains(rhs.idx))
+        || !is_integer_primitive(lt) || !is_integer_primitive(rt) || !is_integer_primitive(ty) { return .None }
+    let .Some(x) = lo.known.get_cloned(lhs.idx) else { return .None }
+    let .Some(y) = lo.known.get_cloned(rhs.idx) else { return .None }
+    let signed = is_signed_scalar(lt)
+    let bits = ty.compute_width(lo.target).bits().to_u64()
+    let sign: Signedness = if signed { .Signed } else { .Unsigned }
+    let .Some(raw) = fold_integer(const_op(op, signed), x.to_u64(), y.to_u64(), bits, sign, lo.target is .Ptx) else { return .None }
+    .Some(eval_const_cast(raw, .Prim(.U64), ty).to_i64())
+}
+
+// A zero `const` argument drops out of `0 + x`, `x - 0`, `x << 0` and the like.
+priv fn drop_const_zero(lo: ProcLowerer, op: mallow.syntax.BinOp, lhs: ValId, rhs: ValId, ty: IrType) -> Option<ValId> {
+    if !is_integer_primitive(ty) || val_type(lo, lhs) != ty || val_type(lo, rhs) != ty { return .None }
+    if is_const_zero(lo, rhs) && (op is .Add | .Sub | .BitOr | .BitXor | .Shl | .Shr) { return .Some(lhs) }
+    if is_const_zero(lo, lhs) {
+        if op is .Shl | .Shr { return .Some(lhs) }
+        if op is .Add | .BitOr | .BitXor { return .Some(rhs) }
+    }
+    .None
+}
+
+priv fn is_const_zero(lo: ProcLowerer, v: ValId) -> bool {
+    lo.const_args.contains(v.idx) && lo.known.get_cloned(v.idx) == .Some(0)
 }
 
 // Every local assignment creates a fresh SSA value and propagates provenance.
@@ -887,7 +1018,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                     check_distinct(distinct_name(lo.module, lo.index, tid), tag, sp, mut lo.diags)
                 }
                 let ity = val_type(lo, init_v)
-                let decl_ty = decl_ty_opt ?? ity.clone()
+                let decl_ty = decl_ty_opt ?? inferred_type(lo, init_v)
                 if !lo.in_unsafe {
                     if decl_ty is .Index { pool_layout: dl, .. } && !dl.is_empty() {
                         check_pool_tag(ity, dl, sp, mut lo.diags)
@@ -1007,8 +1138,8 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             }
         }
         .Return { value } => {
-            if !lo.inline_stack.is_empty() && lo.inline_stack[lo.inline_stack.len() - 1].guard is .Some(g) {
-                return_guard(mut lo, g.clone(), value)
+            if !lo.inline_stack.is_empty() && lo.inline_stack[lo.inline_stack.len() - 1].guard.is_some() {
+                return_guard(mut lo, value)
                 return
             }
             let ret_v: Option<ValId> = if value is .Some(eid) {
@@ -1038,6 +1169,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                 } else if ret_v is .Some(v) && top.ret_var is .Some(rv) && lo.locals.get_cloned(rv) is .Some(dst) {
                     copy_register(mut lo, dst, v, sp)
                 }
+                eargs.append_move(loop_args(lo, top.carried, top.scope))
                 jump(mut lo, top.exit_bb, move eargs)
             } else {
                 if !(lo.proc_kind is .Unsafe) {
@@ -1119,10 +1251,17 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
         .InlineScope { ret_var, body } => {
             // Straight-line instructions need no block to return to. A loop
             // around them keeps a single-block body.
-            if ret_var is .None && !body.any({ s => !(lo.module.stmts[s.idx.to_u64()].kind is .Asm { .. } | .Lease { .. }) }) {
+            let straight = body.all { s =>
+                let kind = lo.module.stmts[s.idx.to_u64()].kind
+                kind is .Asm { .. } | .Lease { .. }
+                    || (kind is .Assign { target, .. } && lo.module.exprs[target.idx.to_u64()].kind is .Ident(_))
+            }
+            if ret_var is .None && straight {
                 lower_stmts(mut lo, body)
                 return
             }
+            let carried = carried_locals(lo, body, ret_var ?? "")
+            let scope = lo.shadows.len()
             let exit_bb = new_block(mut lo, "inline_exit")
             let register = ret_var is .Some(rv) && lo.locals.get_cloned(rv) is .Some(v) && in_place(lo, val_type(lo, v))
             let ret_phi: Option<ValId> = if ret_var is .Some(rv) && !register {
@@ -1135,7 +1274,12 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             } else {
                 .None
             }
-            lo.inline_stack.push(InlineTarget { exit_bb, ret_var: ret_var.clone(), ret_phi })
+            let joined: Vec<ValId> = []
+            for name in carried {
+                let .Some(v) = lo.locals.get_cloned(name) else { continue }
+                joined.push(add_block_param(mut lo, exit_bb, name, val_type(lo, v), lo.vals[v.idx.to_u64()].is_saved))
+            }
+            lo.inline_stack.push(InlineTarget { exit_bb, ret_var: ret_var.clone(), ret_phi, carried: carried.clone(), scope })
             lower_stmts(mut lo, body)
             if !lo.block_terminated[lo.cur_bb.idx.to_u64()] {
                 let fargs: Vec<ValId> = []
@@ -1146,6 +1290,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                         }
                     }
                 }
+                fargs.append_move(gather_local_args(lo, carried))
                 jump(mut lo, exit_bb, move fargs)
             }
             if lo.inline_stack.len() > 0 {
@@ -1156,6 +1301,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                     lo.locals.insert(rv, rphi)
                 }
             }
+            for i in 0..joined.len() { lo.locals.insert(carried[i].clone(), joined[i]) }
             lo.cur_bb = exit_bb
         }
         .ComptimeIf { .. } | .ComptimeFor { .. } | .ComptimeLet { .. } | .Emit { .. }
@@ -1326,12 +1472,19 @@ priv fn lower_match(
 // Delay wiring the exits until their destinations (and merge arguments)
 // are known. Only the enabling edge enters a logical operator's RHS.
 priv struct Condition {
-    yes: Vec<(BlockId, EdgeKind)>
-    no: Vec<(BlockId, EdgeKind)>
+    yes: Vec<Exit>
+    no: Vec<Exit>
 }
 
-priv fn connect_condition(mut lo: ProcLowerer, exits: Vec<(BlockId, EdgeKind)>, target: BlockId, args: Vec<ValId>) {
-    for e in exits { emit_edge_args(mut lo, e.0, target, e.1, args.clone()) }
+priv struct Exit {
+    from: BlockId
+    kind: EdgeKind
+    // The values of the locals that an inlined guard assigns.
+    args: Vec<ValId> = []
+}
+
+priv fn connect_condition(mut lo: ProcLowerer, exits: Vec<Exit>, target: BlockId, args: Vec<ValId>) {
+    for e in exits { emit_edge_args(mut lo, e.from, target, e.kind, args.clone()) }
 }
 
 // Keep comparisons of already available scalars in the compact lazy
@@ -1389,7 +1542,7 @@ priv fn lower_condition(mut lo: ProcLowerer, id: mallow.syntax.ExprId, logical_o
     }
     let from = lo.cur_bb
     lo.block_terminated[from.idx.to_u64()] = true
-    Condition { yes: [(from, .CondTrue(v))], no: [(from, .CondFalse(v))] }
+    Condition { yes: [Exit { from, kind: .CondTrue(v) }], no: [Exit { from, kind: .CondFalse(v) }] }
 }
 
 /// CRITICAL INVARIANT (Round 9 P0-1): Always emit BOTH `CondTrue` and `CondFalse`
@@ -1402,25 +1555,27 @@ priv fn lower_if(
     else_body: Vec<mallow.syntax.StmtId>
 ) {
     let branches = lower_condition(mut lo, cond)
-    lower_branches(mut lo, move branches, then_body, else_body)
+    let yes = Outcome { exits: branches.yes, locals: lo.locals.clone() }
+    let no = Outcome { exits: branches.no, locals: lo.locals.clone() }
+    lower_branches(mut lo, move yes, move no, then_body, else_body)
 }
 
 priv fn lower_branches(
-    mut lo: ProcLowerer, move branches: Condition,
+    mut lo: ProcLowerer, move yes: Outcome, move no: Outcome,
     then_body: Vec<mallow.syntax.StmtId>, else_body: Vec<mallow.syntax.StmtId>
 ) {
     let then_bb = new_block(mut lo, "if_then")
     let has_else = !else_body.is_empty()
     let else_bb = if has_else { new_block(mut lo, "if_else") } else { lo.cur_bb }
-    connect_condition(mut lo, branches.yes, then_bb, [])
-    if has_else { connect_condition(mut lo, branches.no, else_bb, []) }
+    connect_condition(mut lo, yes.exits, then_bb, [])
+    if has_else { connect_condition(mut lo, no.exits, else_bb, []) }
 
-    let before = lo.locals.clone()
+    let before = std.mem.replace(mut lo.locals, yes.locals)
     lo.cur_bb = then_bb
     lower_stmts(mut lo, then_body)
     let then_end = lo.cur_bb
     let then_live = !lo.block_terminated[then_end.idx.to_u64()]
-    let then_locals = std.mem.replace(mut lo.locals, before.clone())
+    let then_locals = std.mem.replace(mut lo.locals, no.locals)
 
     // Without an else block the false edge jumps directly from the condition
     // to the merge, carrying the original bindings.
@@ -1457,7 +1612,7 @@ priv fn lower_branches(
         lo.block_terminated[then_end.idx.to_u64()] = true
     }
     if !has_else {
-        connect_condition(mut lo, branches.no, merge, else_args)
+        connect_condition(mut lo, no.exits, merge, else_args)
     } else if else_live {
         emit_edge_args(mut lo, else_end, merge, .Uncond, move else_args)
         lo.block_terminated[else_end.idx.to_u64()] = true
@@ -2502,6 +2657,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                     tag_value(mut lo, dst, tag)
                 }
                 emit_op(mut lo, .Const { dst, value: cv, float_text: "", ty: cty })
+                if name.starts_with(mallow.syntax.FOLDED_CONST) { let _ = lo.const_args.insert(dst.idx) }
                 return dst
             }
             if lo.env.float_consts.get_cloned(name) is .Some(ftxt) {
@@ -2695,8 +2851,10 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                     }
                 }
             }
+            if drop_const_zero(lo, op, lv, rv, res_ty) is .Some(same) { return same }
             let dst = alloc_val(mut lo, "b", res_ty, false)
             if !is_cmp && !(op is .And | .Or) { tag_value(mut lo, dst, tag) }
+            if fold_const_args(lo, op, lv, rv, res_ty) is .Some(value) { return const_result(mut lo, dst, value) }
             emit_float_expr(mut lo, dst, .BinOp { dst, op, lhs: lv, rhs: rv })
             dst
         }
@@ -3428,9 +3586,7 @@ priv fn lower_call(
                 && (to_ty.is_float() || val_type(lo, av).is_float()) && !float_cast(val_type(lo, av), to_ty) {
                 lo.diags.push(mallow.diag.Diag.at("E0302", sp, "floating-point cast '${to_ty.display()}(...)' is not supported in x86_64 safe proc"))
             }
-            let dst = alloc_val(mut lo, "cast", to_ty, false)
-            emit_op(mut lo, .Cast { dst, src: av, to_ty })
-            return dst
+            return cast_value(mut lo, "cast", av, to_ty)
         }
     }
 
@@ -3857,7 +4013,11 @@ priv fn vector_operand(lo: ProcLowerer, raw: str) -> str {
         if raw.trim() == name { return key }
         return if raw.trim().starts_with("xmm") { "xmm($key)" } else { "ymm($key)" }
     }
-    raw.trim()
+    let text = raw.trim()
+    if physical_vector_bytes(name).is_some() || lo.index.consts.contains(text) || mallow.syntax.parse_int_lit(text).is_some() { return text }
+    // An immediate such as `bits * 2`. The emitter reads names and literals.
+    if operand_expr(text) is .Some((m, root)) && operand_constant(lo, m, root) is .Some(c) { return "$c" }
+    text
 }
 
 pub fn physical_vector_bytes(s: str) -> Option<u32> {
@@ -3928,6 +4088,85 @@ priv fn vector_bytes(lo: ProcLowerer, raw: str) -> Option<u32> {
     .None
 }
 
+// Assembly operands are kept as text. Read one that has to be computed as an
+// ordinary expression, so it follows the precedence of the language.
+priv fn operand_expr(text: str) -> Option<(mallow.syntax.Module, mallow.syntax.ExprId)> {
+    if text.contains(";") { return .None }
+    let parsed = mallow.syntax.parse_source("const OPERAND = $text;")
+    if !parsed.diags.is_empty() || parsed.module.consts.len() != 1 { return .None }
+    let root = parsed.module.consts[0].value
+    .Some((parsed.module, root))
+}
+
+// The value of an operand made of literals and constants. A local hides a
+// constant of the same name.
+priv fn operand_constant(lo: ProcLowerer, m: mallow.syntax.Module, eid: mallow.syntax.ExprId) -> Option<i64> {
+    if names_local(lo, m, eid) { return .None }
+    mallow.syntax.eval_comptime_expr(m, lo.env, eid)
+}
+
+priv fn names_local(lo: ProcLowerer, m: mallow.syntax.Module, eid: mallow.syntax.ExprId) -> bool {
+    if m.exprs[eid.idx.to_u64()].kind is .Ident(name) { return lo.locals.contains(name) || lo.slot_by_name.contains(name) }
+    mallow.syntax.expr_children(m, eid).any({ e => names_local(lo, m, e) })
+}
+
+@derive(Copy)
+priv struct SimdAddress {
+    base: Option<ValId> = .None
+    index: Option<ValId> = .None
+    scale: u64 = 1
+    disp: i64 = 0
+    encodable: bool = true
+}
+
+priv const MAX_DISP: i64 = 2147483647
+
+// Add one term of `[base + index * scale + disp]`. Constant parts fold into
+// the displacement. Nothing else is rearranged.
+priv fn add_address_term(lo: ProcLowerer, m: mallow.syntax.Module, eid: mallow.syntax.ExprId, minus: bool, mut a: SimdAddress) -> bool {
+    let kind = m.exprs[eid.idx.to_u64()].kind
+    if operand_constant(lo, m, eid) is .Some(c) {
+        // A plain negative constant is a word of 2^63 or more, not a step back.
+        let huge = c < 0 && (kind is .IntLit { .. } | .Ident(_))
+        if huge || c < 0 - MAX_DISP || c > MAX_DISP { a.encodable = false; return true }
+        a.disp += if minus { 0 - c } else { c }
+        // Every partial sum is below 2^31, so the next one cannot overflow.
+        if a.disp < 0 - MAX_DISP || a.disp > MAX_DISP { a.encodable = false; a.disp = 0 }
+        return true
+    }
+    if kind is .Binary { op, lhs, rhs } && (op is .Add | .Sub) {
+        return add_address_term(lo, m, lhs, minus, mut a) && add_address_term(lo, m, rhs, minus != (op is .Sub), mut a)
+    }
+    if minus { return false }
+    match kind {
+        .Binary { op: .Mul, lhs, rhs } => {
+            let (name, by) = if m.exprs[lhs.idx.to_u64()].kind is .Ident(_) { (lhs, rhs) } else { (rhs, lhs) }
+            let .Ident(index) = m.exprs[name.idx.to_u64()].kind else { return false }
+            let .Some(scale) = operand_constant(lo, m, by) else { return false }
+            if a.index.is_some() || !(scale == 1 || scale == 2 || scale == 4 || scale == 8) { return false }
+            a.index = lo.locals.get_cloned(index)
+            a.scale = scale.to_u64()
+            a.index.is_some()
+        }
+        .Field { base, field: "ptr" } => {
+            let .Ident(name) = m.exprs[base.idx.to_u64()].kind else { return false }
+            if a.base.is_some() { return false }
+            a.base = lo.locals.get_cloned(name)
+            a.base.is_some()
+        }
+        .Ident(name) => {
+            let .Some(v) = lo.locals.get_cloned(name) else { return false }
+            let ty = val_type(lo, v)
+            let pointer = ty is .Slice { .. } | .Ptr { .. } | .Pool { .. } | .Buffer { .. } | .Vram { .. } || lo.val_global.contains(v.idx)
+            if a.base.is_none() && pointer { a.base = .Some(v) }
+            else if a.index.is_none() { a.index = .Some(v) }
+            else { return false }
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn parse_simd_mem_operand(
     lo: ProcLowerer,
     raw: str
@@ -3938,86 +4177,13 @@ priv fn parse_simd_mem_operand(
     let .Ok(lb) = (try s.find("[")) else { return .None }
     let .Ok(rb) = (try s.find("]")) else { return .None }
     if rb <= lb + 1 || rb + 1 != s.len() { return .None }
-    let inner_v: view str = s[(lb + 1)..rb]
-    let inner = inner_v.to_owned()
-    let parts = inner.split("+")
-    let base_v: Option<ValId> = .None
-    let idx_v: Option<ValId> = .None
-    let scale: u64 = 1
-    let disp: i64 = 0
-    for raw_part in parts {
-        let term = raw_part.trim()
-        if term.is_empty() { return .None }
-        if term.contains("*") {
-            let mul_parts = term.split("*")
-            if mul_parts.len() != 2 || idx_v.is_some() { return .None }
-            let lhs_t = mul_parts[0].trim()
-            let rhs_t = mul_parts[1].trim()
-            if simd_address_literal(rhs_t) is .Some(sc) && (sc == 1 || sc == 2 || sc == 4 || sc == 8) {
-                if lo.locals.get_cloned(lhs_t) is .Some(lv) {
-                    idx_v = .Some(lv)
-                    scale = sc.to_u64()
-                    continue
-                }
-            }
-            if simd_address_literal(lhs_t) is .Some(sc) && (sc == 1 || sc == 2 || sc == 4 || sc == 8) {
-                if lo.locals.get_cloned(rhs_t) is .Some(lv) {
-                    idx_v = .Some(lv)
-                    scale = sc.to_u64()
-                    continue
-                }
-            }
-            return .None
-        }
-        if term.ends_with(".ptr") && term.len() > 4 {
-            if base_v.is_some() { return .None }
-            let v_view: view str = term[0..(term.len() - 4)]
-            let vname = v_view.to_owned().trim()
-            if lo.locals.get_cloned(vname) is .Some(bv) {
-                base_v = .Some(bv)
-                continue
-            }
-            return .None
-        }
-        let literal: Option<i64> = if lo.index.consts.get_cloned(term) is .Some(cv) { .Some(cv) } else { simd_address_literal(term) }
-        if literal is .Some(constant) {
-            // Keep invalid terms out of the arithmetic. The verifier reports
-            // E0341 for the out-of-range sentinel, even for a sum of literals.
-            if constant < 0 || constant > 2147483647 - disp {
-                disp = 2147483648
-            } else {
-                disp += constant
-            }
-            continue
-        }
-        if lo.locals.get_cloned(term) is .Some(lv) {
-            let lty = val_type(lo, lv)
-            let is_ptr_like = lty is .Slice { .. } | .Ptr { .. } | .Pool { .. } | .Buffer { .. } | .Vram { .. }
-            if base_v.is_none() && (is_ptr_like || lo.val_global.contains(lv.idx)) {
-                base_v = .Some(lv)
-            } else if idx_v.is_none() {
-                idx_v = .Some(lv)
-            } else {
-                return .None
-            }
-            continue
-        }
-        return .None
-    }
-    if base_v is .Some(bv) {
-        .Some((bv, idx_v, scale, disp, hint_bytes))
-    } else {
-        .None
-    }
-}
-
-priv fn simd_address_literal(s: str) -> Option<i64> {
-    let t = s.trim()
-    if t.is_empty() { return .None }
-    if t.starts_with("-") { return .Some(-1) }
-    let parsed: Option<u64> = try std.num.parse_u64(t)
-    if parsed is .Some(u) && u <= 2147483647 { return .Some(u.to_i64()) }
-    if parsed.is_some() { .Some(2147483648) } else { .None }
+    let .Some((m, root)) = operand_expr(s[(lb + 1)..rb]) else { return .None }
+    let a = SimdAddress {}
+    if !add_address_term(lo, m, root, false, mut a) { return .None }
+    let .Some(base) = a.base else { return .None }
+    // The verifier reports E0341 for this out-of-range sentinel.
+    let disp = if a.encodable && a.disp >= 0 { a.disp } else { MAX_DISP + 1 }
+    .Some((base, a.index, a.scale, disp, hint_bytes))
 }
 
 // Only the opcode and register view determine how many bytes the CPU
@@ -4266,7 +4432,7 @@ priv fn lower_safe_x86_asm(
             let raw = if i < operands.len() { operands[i].trim() } else { "xmm0" }
             if immediate && i + 1 == operands.len() {
                 let value: Option<u64> = if lo.index.consts.get_cloned(raw) is .Some(n) { .Some(n.to_u64()) }
-                    else { mallow.syntax.parse_int_lit(raw) }
+                    else { mallow.syntax.parse_int_lit(vector_operand(lo, raw)) }
                 if (value ?? 256) > 255 {
                     lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic requires an unsigned byte immediate"))
                     return true

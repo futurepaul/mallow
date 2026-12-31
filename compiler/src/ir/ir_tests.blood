@@ -1462,3 +1462,172 @@ test "inline proc arguments that do not fit their parameter are rejected" {
         assert found
     }
 }
+
+test "vector pressure counts the leases live at once, not the names declared" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        // (features, width, load, registers)
+        for row in [
+            ("+avx2", "v256", "vmovdqu", 16u64),
+            ("+avx512f, +avx512bw, +avx2", "v512", "vmovdqu32", 32),
+        ] {
+            for extra in 0..2 {
+                let held = row.3 + extra
+                // Every lease is loaded before the first one is used.
+                let src = """
+                    target x86_64(${row.0});
+                    inline proc step(mut acc: ${row.1}, s: slice<u8>) { lease t: ${row.1}; ${row.2} t, [s.ptr]; vpaddd acc, acc, t; }
+                    export proc f(d: mut slice<u8>) {
+                      if d.len < 64 { return; }
+
+                    """
+                for i in 0..held { src.push("lease a$i: ${row.1}; ${row.2} a$i, [d.ptr];\n") }
+                for i in 1..held { src.push("vpaddd a0, a0, a$i;\n") }
+                // All but `a0` are free by now, whatever their names are.
+                for _ in 0..40 { src.push("step(a0, d);\n") }
+                src.push("${row.2} [d.ptr], a0; vzeroupper; }")
+                let c = compile_to_ir(src, .Some(.X86_64))
+                assert c.diags.is_empty()
+                let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+                if extra == 0 {
+                    assert report.diags.is_empty()
+                    let xm = mallow.emit.lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+                    assert mallow.emit.certify_with_lean(c.ir, xm, .Inproc)?.verified_elf.is_some()
+                } else {
+                    assert report.diags.len() == 1 && report.diags[0].code == "E0302"
+                    assert report.diags[0].message.contains("needs more than ${row.3} vector registers at once")
+                }
+            }
+        }
+    }
+}
+
+test "a lease in a repeated inline call starts out unwritten every time" {
+    // `t` may share a register with the previous call's `t`. It must not see its value.
+    let src = """
+        target x86_64(+avx2);
+        inline proc full(mut acc: v256, s: slice<u8>) { lease t: v256; vmovdqu t, [s.ptr]; vpaddd acc, acc, t; }
+        inline proc part(mut acc: v256, s: slice<u8>, n: u64) {
+          lease t: v256;
+          if n > 3 { vmovdqu t, [s.ptr]; }
+          vpaddd acc, acc, t;
+        }
+        export proc f(d: mut slice<u8>, n: u64) {
+          if d.len < 32 { return; }
+          lease acc: v256;
+          vpxor acc, acc, acc;
+          CALLS
+          vmovdqu [d.ptr], acc;
+          vzeroupper;
+        }
+        """
+    for row in [
+        ("full(acc, d); full(acc, d);", true),
+        ("for i in 0..n { full(acc, d); }", true),
+        ("full(acc, d); part(acc, d, n);", false),
+        ("for i in 0..n { full(acc, d); part(acc, d, i); }", false),
+    ] {
+        let c = compile_to_ir(src.replace("CALLS", row.0), .Some(.X86_64))
+        assert c.diags.is_empty()
+        let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert report.diags.is_empty() == row.1
+    }
+}
+
+test "mut scalar parameters reach the caller through early returns, loops and nested calls" {
+    let c = compile_to_ir("""
+        target x86_64;
+        inline proc bump(mut c: u64, lim: u64) -> bool { if c >= lim { return false; } c += 1; return true; }
+        inline proc twice(mut c: u64, lim: u64) -> bool { return bump(c, lim) && bump(c, lim); }
+        inline proc drain(mut c: u64, mut acc: u64) {
+          while c > 0 { acc += c; if acc > 40 { return; } c -= 1; }
+          acc += 7;
+        }
+        inline proc grow(mut a: u64, b: u64) { a += 1; a += b; }
+        inline proc next(c: u64) -> u64 { grow(c, 0); return c; }
+        inline proc sum(mut acc: u64, x: u64) { comptime for i in 0..3 { acc += x * i; } }
+        // Both operands may move the cursor, and a false left one must keep the right from running.
+        export proc both(n: u64, lim: u64) -> u64 { lease c: u64 = n; if twice(c, lim) { return c + 100; } return c; }
+        export proc left(n: u64, lim: u64) -> u64 { lease c: u64 = n; if n > 5 && bump(c, lim) { return c + 100; } return c; }
+        export proc either(n: u64, lim: u64) -> u64 { lease c: u64 = n; if n > 5 || bump(c, lim) { return c + 100; } return c; }
+        export proc loops(n: u64) -> u64 { lease c: u64 = n; lease acc: u64 = 0; drain(c, acc); return c * 1000 + acc; }
+        // A by-value argument keeps the value from before the call.
+        export proc alias(n: u64) -> u64 { lease c: u64 = n; grow(c, c); return c; }
+        export proc value(n: u64) -> u64 { lease x: u64 = n; lease y: u64 = next(x); return x * 1000 + y; }
+        // The caller's `i` is not the inlined `i`.
+        export proc names(i: u64) -> u64 { lease x: u64 = 2; sum(i, x); return i; }
+        """, .None)
+    for d in c.diags { dbg(d.message.clone()) }
+    assert c.diags.is_empty()
+    for row in [
+        ("both", 3u64, 9u64, 105u64), ("both", 8, 9, 9), ("both", 9, 9, 9),
+        ("left", 5, 9, 5), ("left", 6, 9, 107), ("left", 9, 9, 9),
+        ("either", 5, 9, 106), ("either", 6, 9, 106), ("either", 5, 5, 5),
+    ] {
+        let got = eval_proc(c.ir, row.0, [.Int(row.1), .Int(row.2)], DEFAULT_INTERP_STEPS)
+        assert got is .Ok(v) && v.value == InterpVal.Int(row.3)
+    }
+    for row in [
+        ("loops", 4u64, 17u64), ("loops", 20, 18_057), ("alias", 10, 21), ("value", 5, 5006), ("names", 7, 13),
+    ] {
+        let got = eval_proc(c.ir, row.0, [.Int(row.1)], DEFAULT_INTERP_STEPS)
+        assert got is .Ok(v) && v.value == InterpVal.Int(row.2)
+    }
+}
+
+test "a mut scalar parameter takes a lease of its own type and nothing else" {
+    let procs = """
+        const K = 8;
+        type Id = distinct u64;
+        layout S { a: u64 }
+        rodata table { comptime for i in 0..8 { emit u8(i); } }
+        inline proc advance(mut cur: u64, step: u64) { cur += step; }
+        inline proc two(mut a: u64, mut b: u64) { a += b; b += a; }
+        inline proc accum(mut acc: f32, x: f32) { acc += x; }
+        inline proc id(x: u64) -> u64 { return x; }
+        inline proc fixed(const c: u64) { advance(c, 1); }
+        """
+    for row in [
+        ("advance(K, 1);", "E0203", "must name a lease"),
+        ("advance(4, 1);", "E0203", "must name a lease"),
+        ("advance(n + 1, 1);", "E0203", "must name a lease"),
+        ("advance(id(n), 1);", "E0203", "must name a lease"),
+        ("advance(u64(w), 1);", "E0203", "must name a lease"),
+        ("advance(s.a, 1);", "E0203", "must name a lease"),
+        ("fixed(3);", "E0203", "must name a lease"),
+        ("two(n, n);", "E0203", "same lease"),
+        ("advance(w, 1);", "E0302", "expected a u64 lease, but 'w' has type u32"),
+        ("lease i: i64 = 0; advance(i, 1);", "E0302", "expected a u64 lease, but 'i' has type i64"),
+        ("accum(n, 1.0);", "E0302", "expected a f32 lease"),
+        ("advance(nope, 1);", "E0302", "names no lease"),
+        ("slot q: u64; advance(q, 1);", "E0302", "slot"),
+        ("lease t: Id = Id(n); advance(t, 1);", "E0302", "lease"),
+    ] {
+        let c = compile_to_ir("target x86_64;\n$procs\nexport proc f(n: u64, w: u32, s: mut ptr<S>) { ${row.0} }\n", .Some(.X86_64))
+        let found = for d in c.diags { if d.code == row.1 && d.message.contains(row.2) { break true } } else { false }
+        if !found { dbg(row.0.clone()); for d in c.diags { dbg((d.code.clone(), d.message.clone())) } }
+        assert found
+    }
+}
+
+test "a const argument folds only the arithmetic it takes part in" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            inline proc scale(x: u32, const n: i32, const k: u32) -> u32 {
+              return x + (k * 3 - 1) + u32(u8(n + 250)) + (k ^ k);
+            }
+            inline proc zero(x: i32, const c: i32) -> i32 { return ((c * 3) ^ x) + (c << 2); }
+            export proc folded(x: u32) -> u32 { return scale(x, 10, 7); }
+            export proc zeros(x: i32) -> i32 { return zero(x, 0); }
+            export proc plain(x: u32) -> u32 { lease k: u32 = 7; return x + k * 3; }
+            """
+        let gas = certified_gas(src, 0)?
+        // Only `plain`, which has no const argument, still multiplies.
+        assert gas.split("mul").len() == 2 && !gas.contains("shl") && !gas.contains("xor ")
+        let c = compile_to_ir(src, .Some(.X86_64))
+        for row in [("folded", 100u64, 124u64), ("zeros", 9, 9), ("plain", 100, 121)] {
+            let got = eval_proc(c.ir, row.0, [.Int(row.1)], DEFAULT_INTERP_STEPS)
+            assert got is .Ok(v) && v.value == InterpVal.Int(row.2)
+        }
+    }
+}

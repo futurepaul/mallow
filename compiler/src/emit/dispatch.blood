@@ -16,16 +16,27 @@ pub struct DispatchTarget {
     pub symbol: str
     pub features: Vec<str> = []
     pub min_len: u64 = 0
+    /// GPU only. Logical parameters whose base address must be 16-byte aligned.
+    /// Vector accesses of a PTX kernel add to this list.
+    pub align16_params: Vec<u64> = []
+    /// Vector-accessed kernel buffers without a host parameter of the same name.
+    /// The dispatcher cannot see them, so the registered runner must align them.
+    pub runner_align16: Vec<str> = []
+    /// Symbol that the tier's object defines for its exact signature.
+    pub abi_symbol: str = ""
 }
 
-/// One exported implementation. For PTX supply the host runner's ABI, not a
-/// device address space signature. The runner itself is registered at runtime.
+/// One exported implementation. A GPU entry takes either the PTX kernel or a
+/// CPU module with the host runner's ABI. The runner is registered at runtime.
 pub struct DispatchEntry {
     pub name: str
     pub ir: mallow.ir.IrModule
     pub target: DispatchTarget
     /// Zero-based logical parameter (before flattening). A slice/pool means its length.
     pub len_param: Option<u64> = .None
+    /// Use the ABI of the base tier instead of a procedure in `ir`, for a host
+    /// scalar written in C. PTX kernels always do, their buffers are device memory.
+    pub adopt_abi: bool = false
 }
 
 pub struct DispatchProc {
@@ -144,7 +155,49 @@ priv fn checked_target(entry: DispatchEntry, mut errors: Vec<str>) -> DispatchTa
     if t.min_len > 0 && !(t.tier is .GpuPtx) {
         errors.push("${entry.name}: min_len is only supported on the GPU tier")
     }
+    if !t.align16_params.is_empty() && !(t.tier is .GpuPtx) {
+        errors.push("${entry.name}: align16_params is only supported on the GPU tier")
+    }
     t
+}
+
+// Match the vector-accessed buffers of a kernel to host parameters by name.
+priv fn infer_align16(entry: DispatchEntry, host: mallow.ir.IrProc, mut t: DispatchTarget, mut errors: Vec<str>) {
+    let found: Option<mallow.ir.IrProc> = for pr in entry.ir.procs {
+        if pr.name == t.symbol && pr.kind is .Gpu { break .Some(pr.clone()) }
+    } else { .None }
+    let .Some(kernel) = found else {
+        errors.push("${entry.name}: missing GPU kernel '${t.symbol}'")
+        return
+    }
+    let names = mallow.isa.ptx_requires_align16_params(kernel)
+    if names.is_empty() && kernel.ops.any({ op => op is .VecLoad4 { .. } | .VecStore4 { .. } }) {
+        errors.push("${entry.name}: cannot trace the vector accesses of '${t.symbol}' to a buffer parameter")
+    }
+    for name in names {
+        let index: Option<u64> = for i in 0..host.abi_params.len() {
+            if host.abi_params[i].name == name && has_address(host.abi_params[i].ty) { break .Some(i) }
+        } else { .None }
+        if index is .Some(i) {
+            if !t.align16_params.contains(i) { t.align16_params.push(i) }
+        } else {
+            t.runner_align16.push(name.clone())
+        }
+    }
+}
+
+priv fn has_address(ty: mallow.ir.IrType) -> bool { ty.is_fat_handle() || ty is .Ptr { .. } }
+
+priv fn validate_align16(proc: DispatchProc, mut errors: Vec<str>) {
+    for t in proc.tiers {
+        for i in t.align16_params {
+            if i >= proc.signature.abi_params.len() {
+                errors.push("${proc.name}: align16_params index $i is out of range")
+            } else if !has_address(proc.signature.abi_params[i].ty) {
+                errors.push("${proc.name}: align16_params $i must be a pointer, slice or pool")
+            }
+        }
+    }
 }
 
 priv fn validate_signature(name: str, expected: mallow.ir.IrProc, actual: mallow.ir.IrProc,
@@ -188,6 +241,22 @@ priv fn validate_length(proc: DispatchProc, mut errors: Vec<str>) {
     }
 }
 
+priv fn add_tier(mut proc: DispatchProc, t: DispatchTarget, len_param: Option<u64>, mut errors: Vec<str>) {
+    for old in proc.tiers {
+        if old.tier == t.tier { errors.push("${proc.name}: duplicate tier ${t.tier}") }
+        if old.symbol == t.symbol && x86_path(old.tier) && x86_path(t.tier) {
+            errors.push("${proc.name}: x86 tiers cannot share symbol '${t.symbol}'")
+        }
+    }
+    if len_param is .Some(k) {
+        if proc.len_param is .Some(prev) && prev != k {
+            errors.push("${proc.name}: conflicting len_param indices")
+        }
+        proc.len_param = .Some(k)
+    }
+    proc.tiers.push(t.clone())
+}
+
 pub fn build_dispatch_plan(name: str, entries: Vec<DispatchEntry>) -> Result<DispatchPlan, Vec<str>> {
     let errors: Vec<str> = []
     if !dispatch_ident(name) { errors.push("invalid dispatch module identifier '$name'") }
@@ -213,6 +282,25 @@ pub fn build_dispatch_plan(name: str, entries: Vec<DispatchEntry>) -> Result<Dis
             errors.push("invalid dispatch identifier '$logical' or '${t.symbol}'")
             continue
         }
+        let is_kernel = t.tier is .GpuPtx && entry.ir.target is .Ptx
+        if is_kernel || entry.adopt_abi {
+            if !(t.tier is .GpuPtx | .HostScalar) {
+                errors.push("$logical: only GPU and scalar tiers can adopt an ABI")
+                continue
+            }
+            let .Some(i) = positions.get_cloned(logical) else {
+                errors.push("$logical: '${t.symbol}' needs a base tier for its host ABI")
+                continue
+            }
+            if is_kernel {
+                infer_align16(entry, procs[i].signature, mut t, mut errors)
+            } else {
+                if symbols.contains(t.symbol) { errors.push("$logical: symbol '${t.symbol}' is already assigned") }
+                symbols.insert(t.symbol.clone(), logical.clone())
+            }
+            add_tier(mut procs[i], t, entry.len_param, mut errors)
+            continue
+        }
         let found: Option<mallow.ir.IrProc> = for pr in entry.ir.procs {
             if pr.name == t.symbol && pr.is_export { break .Some(pr.clone()) }
         } else { .None }
@@ -228,21 +316,13 @@ pub fn build_dispatch_plan(name: str, entries: Vec<DispatchEntry>) -> Result<Dis
             errors.push("$logical: symbol '${t.symbol}' already assigned to '$other'")
         }
         symbols.insert(t.symbol.clone(), logical.clone())
+        // Wasm modules carry no such symbol, and a host scalar may be written in C.
+        if t.tier is .X86Base | .X86Avx2 | .X86Avx512 | .Arm64Neon {
+            t.abi_symbol = "__mw_abi_${t.symbol}_${compute_proc_abi_hash(entry.ir, pr)}"
+        }
         if positions.get_cloned(logical) is .Some(i) {
             validate_signature(logical, procs[i].signature, pr, records[i], record, mut errors)
-            for old in procs[i].tiers {
-                if old.tier == t.tier { errors.push("$logical: duplicate tier ${t.tier}") }
-                if old.symbol == t.symbol && x86_path(old.tier) && x86_path(t.tier) {
-                    errors.push("$logical: x86 tiers cannot share symbol '${t.symbol}'")
-                }
-            }
-            if entry.len_param is .Some(k) {
-                if procs[i].len_param is .Some(prev) && prev != k {
-                    errors.push("$logical: conflicting len_param indices")
-                }
-                procs[i].len_param = .Some(k)
-            }
-            procs[i].tiers.push(t.clone())
+            add_tier(mut procs[i], t, entry.len_param, mut errors)
         } else {
             positions.insert(logical.clone(), procs.len())
             merge_dispatch_types(mut index, entry.ir.index, mut errors)
@@ -262,6 +342,7 @@ pub fn build_dispatch_plan(name: str, entries: Vec<DispatchEntry>) -> Result<Dis
         } else { false }
         if !baseline { errors.push("${procs[i].name}: missing safe X86Base or HostScalar baseline") }
         validate_length(procs[i], mut errors)
+        validate_align16(procs[i], mut errors)
     }
     if !errors.is_empty() { return .Err(errors) }
     .Ok(DispatchPlan { name: name.clone(), procs, index })
@@ -276,6 +357,17 @@ priv fn find_tier(pr: DispatchProc, kind: DispatchTierKind) -> Option<DispatchTa
         if t.tier == kind { return .Some(t.clone()) }
     }
     .None
+}
+
+priv fn joined_params(first: str, rest: str) -> str { if rest == "void" { first.clone() } else { "$first, $rest" } }
+
+priv fn capped_params(sig: CFlatSignature) -> str {
+    if sig.params == "void" { "mw_dispatch_tier best" } else { "${sig.params}, mw_dispatch_tier best" }
+}
+
+// The C name that holds the address of a logical parameter.
+priv fn address_arg(p: mallow.ir.IrParam) -> str {
+    if p.ty.is_fat_handle() { "ptr_${p.name}" } else { "arg_${p.name}" }
 }
 
 priv fn gpu_params(sig: CFlatSignature) -> str {
@@ -314,6 +406,8 @@ pub fn emit_c_dispatch_header(plan: DispatchPlan) -> str {
     let prefix = "mw_${plan.name}"
     out.push("\n/* Last completed call on this thread, initially MW_TIER_NONE. */\n")
     out.push("mw_dispatch_tier ${prefix}_active_tier(void);\nconst char *${prefix}_tier_name(void);\n")
+    out.push("/* Tier named by MALLOW_CPU_TIER=avx512|avx2|base|scalar, else MW_TIER_NONE. Read once. */\n")
+    out.push("mw_dispatch_tier ${prefix}_tier_cap(void);\n")
     out.push("#ifndef mw_dispatch_active_tier\n#define mw_dispatch_active_tier ${prefix}_active_tier\n")
     out.push("#define mw_dispatch_tier_name ${prefix}_tier_name\n#endif\n")
     for pr in plan.procs {
@@ -322,6 +416,9 @@ pub fn emit_c_dispatch_header(plan: DispatchPlan) -> str {
         for mode in ["auto", "cpu"] {
             out.push("${sig.ret} ${dispatch_symbol(plan, pr, mode)}(${sig.params});\n")
         }
+        out.push("/* Best supported CPU tier no faster than `best`, ignoring MALLOW_CPU_TIER. */\n")
+        out.push("mw_dispatch_tier ${dispatch_symbol(plan, pr, "select")}(mw_dispatch_tier best);\n")
+        out.push("${sig.ret} ${dispatch_symbol(plan, pr, "capped")}(${capped_params(sig)});\n")
         if find_tier(pr, .HostScalar).is_none() {
             out.push("/* Provide this fallback on architectures without a compiled tier. */\n")
             out.push("${sig.ret} ${dispatch_symbol(plan, pr, "scalar")}(${sig.params});\n")
@@ -329,6 +426,12 @@ pub fn emit_c_dispatch_header(plan: DispatchPlan) -> str {
         if find_tier(pr, .GpuPtx) is .Some(gpu) {
             let runner = dispatch_symbol(plan, pr, "gpu")
             out.push("/* ${gpu.symbol}: return false without modifying inputs/outputs to retry on CPU. */\n")
+            for i in gpu.align16_params {
+                out.push("/* requires_align16: only called when ${address_arg(pr.signature.abi_params[i])} is 16-byte aligned. */\n")
+            }
+            for buffer in gpu.runner_align16 {
+                out.push("/* requires_align16: the runner must align the device buffer '$buffer' itself. */\n")
+            }
             out.push("typedef bool (*${runner}_fn)(${gpu_params(sig)});\n")
             out.push("void ${runner}_register(${runner}_fn runner);\n")
         }
@@ -338,6 +441,7 @@ pub fn emit_c_dispatch_header(plan: DispatchPlan) -> str {
 }
 
 priv const X86_GUARD: str = "defined(__x86_64__) || defined(_M_X64)"
+priv const ARM64_GUARD: str = "defined(__aarch64__) || defined(_M_ARM64)"
 
 // No feature-specific intrinsics in the baseline translation unit. Guard
 // XGETBV itself before executing it, including when running inside a VM.
@@ -345,8 +449,6 @@ priv fn cpu_probe() -> str {
     """
     #if defined(__x86_64__) || defined(_M_X64)
     #include <stdatomic.h>
-    #include <stdlib.h>
-    #include <string.h>
     #if defined(_MSC_VER)
     #include <intrin.h>
     static unsigned mw_cpuid(unsigned leaf, unsigned *b, unsigned *c) {
@@ -395,19 +497,44 @@ priv fn cpu_probe() -> str {
         if (b & (1u << 31)) caps |= MW_VL;
         return caps;
     }
-    static unsigned mw_caps(void) {
+    static unsigned mw_caps(mw_dispatch_tier best) {
         static _Atomic unsigned cached;
-        unsigned caps = atomic_load(&cached);
+        unsigned caps = atomic_load_explicit(&cached, memory_order_relaxed);
         if (!caps) {
             caps = mw_detect();
-            atomic_store(&cached, caps);
+            atomic_store_explicit(&cached, caps, memory_order_relaxed);
         }
-        const char *cap = getenv("MALLOW_CPU_TIER");
-        if (cap && !strcmp(cap, "base")) return 0;
-        if (cap && !strcmp(cap, "avx2")) caps &= ~MW_AVX512;
-        /* avx512 and auto retain only the detected capabilities. */
+        if (best > MW_TIER_AVX2) return 0;
+        if (best == MW_TIER_AVX2) caps &= ~MW_AVX512;
         return caps;
     }
+    #endif
+    """
+}
+
+// The variable can only lower the tier that the CPU supports.
+priv fn env_probe() -> str {
+    """
+    #if __STDC_HOSTED__ && !defined(__wasm32__)
+    #include <stdatomic.h>
+    #include <stdlib.h>
+    #include <string.h>
+    static mw_dispatch_tier mw_env_tier(void) {
+        static _Atomic int cached = -1;
+        int tier = atomic_load_explicit(&cached, memory_order_relaxed);
+        if (tier < 0) {
+            const char *cap = getenv("MALLOW_CPU_TIER");
+            tier = MW_TIER_NONE;
+            if (cap && !strcmp(cap, "avx512")) tier = MW_TIER_AVX512;
+            if (cap && !strcmp(cap, "avx2")) tier = MW_TIER_AVX2;
+            if (cap && !strcmp(cap, "base")) tier = MW_TIER_BASE;
+            if (cap && !strcmp(cap, "scalar")) tier = MW_TIER_SCALAR;
+            atomic_store_explicit(&cached, tier, memory_order_relaxed);
+        }
+        return (mw_dispatch_tier)tier;
+    }
+    #else
+    static mw_dispatch_tier mw_env_tier(void) { return MW_TIER_NONE; }
     #endif
     """
 }
@@ -424,44 +551,90 @@ priv fn required_caps(t: DispatchTarget) -> str {
     mask
 }
 
-priv fn emit_tier_call(mut out: str, sig: CFlatSignature, symbol: str, tier: str) {
+// `select` only names the tier that the same branch of the dispatcher would call.
+priv fn emit_tier_call(mut out: str, sig: CFlatSignature, symbol: str, tier: str, select: bool) {
+    if select {
+        out.push("    return MW_TIER_$tier;\n")
+        return
+    }
     out.push("    extern ${sig.ret} $symbol(${sig.params});\n")
     let prefix = if sig.ret == "void" { "" } else { "${sig.ret} result = " }
     out.push("    $prefix$symbol(${sig.args});\n    mw_last = MW_TIER_$tier;\n")
     out.push(if sig.ret == "void" { "    return;\n" } else { "    return result;\n" })
 }
 
-priv fn emit_cpu_wrapper(mut out: str, plan: DispatchPlan, pr: DispatchProc, sig: CFlatSignature) {
-    let cpu = dispatch_symbol(plan, pr, "cpu")
-    out.push("\n${sig.ret} $cpu(${sig.params}) {\n#if $X86_GUARD\n")
+priv fn emit_tier_chain(mut out: str, plan: DispatchPlan, pr: DispatchProc, sig: CFlatSignature, select: bool) {
+    out.push("    (void)best;\n#if $X86_GUARD\n")
     let has_simd = false
     for t in pr.tiers {
         if t.tier is .X86Avx2 | .X86Avx512 {
-            if !has_simd { out.push("    unsigned caps = mw_caps();\n"); has_simd = true }
+            if !has_simd { out.push("    unsigned caps = mw_caps(best);\n"); has_simd = true }
             let mask = required_caps(t)
             out.push("    if ((caps & ($mask)) == ($mask)) {\n")
-            emit_tier_call(mut out, sig, t.symbol, if t.tier is .X86Avx2 { "AVX2" } else { "AVX512" })
+            emit_tier_call(mut out, sig, t.symbol, if t.tier is .X86Avx2 { "AVX2" } else { "AVX512" }, select)
             out.push("    }\n")
         }
     }
-    let fallback = if find_tier(pr, .HostScalar) is .Some(host) {
-        host.symbol.clone()
-    } else { dispatch_symbol(plan, pr, "scalar") }
+    let host = find_tier(pr, .HostScalar)
+    let fallback = if host is .Some(h) { h.symbol.clone() } else { dispatch_symbol(plan, pr, "scalar") }
     if find_tier(pr, .X86Base) is .Some(base) {
-        emit_tier_call(mut out, sig, base.symbol, "BASE")
-    } else { emit_tier_call(mut out, sig, fallback, "SCALAR") }
+        if host.is_some() {
+            out.push("    if (best == MW_TIER_SCALAR) {\n")
+            emit_tier_call(mut out, sig, fallback, "SCALAR", select)
+            out.push("    }\n")
+        }
+        emit_tier_call(mut out, sig, base.symbol, "BASE", select)
+    } else { emit_tier_call(mut out, sig, fallback, "SCALAR", select) }
     if find_tier(pr, .Arm64Neon) is .Some(arm) {
-        out.push("#elif defined(__aarch64__) || defined(_M_ARM64)\n")
-        emit_tier_call(mut out, sig, arm.symbol, "NEON")
+        out.push("#elif $ARM64_GUARD\n")
+        if host.is_some() {
+            out.push("    if (best == MW_TIER_SCALAR) {\n")
+            emit_tier_call(mut out, sig, fallback, "SCALAR", select)
+            out.push("    }\n")
+        }
+        emit_tier_call(mut out, sig, arm.symbol, "NEON", select)
     }
     if find_tier(pr, .Wasm32) is .Some(wasm) {
         let guard = if wasm.features.contains("simd128") { " && defined(__wasm_simd128__)" } else { "" }
         out.push("#elif defined(__wasm32__)$guard\n")
-        emit_tier_call(mut out, sig, wasm.symbol, "WASM32")
+        emit_tier_call(mut out, sig, wasm.symbol, "WASM32", select)
     }
     out.push("#else\n")
-    emit_tier_call(mut out, sig, fallback, "SCALAR")
+    emit_tier_call(mut out, sig, fallback, "SCALAR", select)
     out.push("#endif\n}\n")
+}
+
+priv fn emit_cpu_wrapper(mut out: str, plan: DispatchPlan, pr: DispatchProc, sig: CFlatSignature) {
+    let run = "mw_run_${pr.name}"
+    let prefix = if sig.ret == "void" { "" } else { "return " }
+    out.push("\nmw_dispatch_tier ${dispatch_symbol(plan, pr, "select")}(mw_dispatch_tier best) {\n")
+    emit_tier_chain(mut out, plan, pr, sig, true)
+    out.push("static ${sig.ret} $run(${joined_params("mw_dispatch_tier best", sig.params)}) {\n")
+    emit_tier_chain(mut out, plan, pr, sig, false)
+    let args = if sig.args.is_empty() { "" } else { ", ${sig.args}" }
+    out.push("${sig.ret} ${dispatch_symbol(plan, pr, "capped")}(${capped_params(sig)}) {\n    $prefix$run(best$args);\n}\n")
+    out.push("${sig.ret} ${dispatch_symbol(plan, pr, "cpu")}(${sig.params}) {\n    $prefix$run(mw_env_tier()$args);\n}\n")
+}
+
+// Undefined references to the fingerprints of the linked objects. A kernel
+// rebuilt with another signature then fails to link instead of misreading registers.
+priv fn emit_abi_references(mut out: str, plan: DispatchPlan) {
+    let groups: Vec<(str, Vec<str>)> = [(X86_GUARD, []), (ARM64_GUARD, [])]
+    for pr in plan.procs {
+        for t in pr.tiers {
+            if t.abi_symbol.is_empty() { continue }
+            groups[if t.tier is .Arm64Neon { 1u64 } else { 0u64 }].1.push(t.abi_symbol.clone())
+        }
+    }
+    for group in groups {
+        if group.1.is_empty() { continue }
+        out.push("\n#if (defined(__GNUC__) || defined(__clang__)) && (${group.0})\n")
+        for sym in group.1 { out.push("extern const uint64_t $sym;\n") }
+        out.push("#if defined(__has_attribute)\n#if __has_attribute(retain)\n__attribute__((retain))\n#endif\n#endif\n")
+        out.push("static const uint64_t *const mw_abi_refs_${plan.name}[] __attribute__((used)) = {\n")
+        for sym in group.1 { out.push("    &$sym,\n") }
+        out.push("};\n#endif\n")
+    }
 }
 
 priv fn emit_auto_wrapper(mut out: str, plan: DispatchPlan, pr: DispatchProc, sig: CFlatSignature) {
@@ -479,6 +652,10 @@ priv fn emit_auto_wrapper(mut out: str, plan: DispatchPlan, pr: DispatchProc, si
             let p = pr.signature.abi_params[i]
             let arg = if p.ty.is_fat_handle() { "len_${p.name}" } else { "arg_${p.name}" }
             gate.push("(uint64_t)$arg >= UINT64_C(${t.min_len}) && ")
+        }
+        // A PTX vector access traps on a misaligned base, so take the CPU instead.
+        for i in t.align16_params {
+            gate.push("((uintptr_t)${address_arg(pr.signature.abi_params[i])} & 15u) == 0 && ")
         }
         out.push("    ${runner}_fn run = atomic_load(&$runner);\n")
         out.push("    if (${gate}run && mw_gpu_enabled()) {\n")
@@ -506,6 +683,8 @@ pub fn emit_c_dispatch_source(plan: DispatchPlan) -> str {
             if t.tier is .GpuPtx { gpu = true }
         }
     }
+    out.push(env_probe())
+    out.push("\n")
     if simd { out.push(cpu_probe()); out.push("\n") }
     if gpu {
         out.push("""
@@ -525,6 +704,7 @@ pub fn emit_c_dispatch_source(plan: DispatchPlan) -> str {
     }
     out.push("static _Thread_local mw_dispatch_tier mw_last;\n")
     out.push("mw_dispatch_tier ${prefix}_active_tier(void) { return mw_last; }\n")
+    out.push("mw_dispatch_tier ${prefix}_tier_cap(void) { return mw_env_tier(); }\n")
     out.push("const char *${prefix}_tier_name(void) {\n")
     out.push("""
             static const char *const names[] = {"none", "gpu", "avx512", "avx2", "base", "neon", "wasm32", "scalar"};
@@ -537,6 +717,7 @@ pub fn emit_c_dispatch_source(plan: DispatchPlan) -> str {
         emit_cpu_wrapper(mut out, plan, pr, sig)
         emit_auto_wrapper(mut out, plan, pr, sig)
     }
+    emit_abi_references(mut out, plan)
     out
 }
 
@@ -552,6 +733,11 @@ pub fn emit_blood_dispatch_service(plan: DispatchPlan, opts: BloodBindgenOpts,
     out.push("namespace ${opts.namespace_name}\n\n")
     emit_blood_abi_types(mut out, plan.index)
     for pr in plan.procs {
+        for t in pr.tiers {
+            if native && !t.abi_symbol.is_empty() {
+                out.push("/// The dispatcher links against `${t.abi_symbol}`.\n")
+            }
+        }
         out.push("pub fn mw_abi_fingerprint_${pr.name}() -> u64 { 0x${pr.fingerprint} }\n")
     }
     let service = opts.service_name

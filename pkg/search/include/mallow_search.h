@@ -49,7 +49,7 @@ extern uint64_t mw_count_byte_u8_cpu(const uint8_t *ptr_hay, size_t len_hay, uin
 extern uint64_t mw_find_literal_u8_cpu(const uint8_t *ptr_hay, size_t len_hay, const uint8_t *ptr_needle, size_t len_needle);
 extern uint64_t mw_count_matching_lines_u8_cpu(const uint8_t *ptr_hay, size_t len_hay, const uint8_t *ptr_needle, size_t len_needle);
 
-/* --- GPU-Preferred Entrypoints (uses RTX PTX GPU if available, silently falls back to CPU) --- */
+/* --- GPU-Preferred Entrypoints (CPU if there is no GPU or the haystack is not 16-byte aligned) --- */
 extern uint64_t mw_memchr_u8_gpu(const uint8_t *ptr_hay, size_t len_hay, uint8_t needle);
 extern uint64_t mw_count_byte_u8_gpu(const uint8_t *ptr_hay, size_t len_hay, uint8_t needle);
 extern uint64_t mw_find_literal_u8_gpu(const uint8_t *ptr_hay, size_t len_hay, const uint8_t *ptr_needle, size_t len_needle);
@@ -76,11 +76,11 @@ extern uint64_t mw_gpu_haystack_memchr_h(uint64_t handle, uint8_t needle);
 extern uint64_t mw_gpu_haystack_find_h(uint64_t handle, const uint8_t *ptr_needle, size_t len_needle);
 extern uint64_t mw_gpu_haystack_count_lines_h(uint64_t handle, const uint8_t *ptr_needle, size_t len_needle);
 
-/* --- Internal GPU try helpers (used by dispatch.c) --- */
-extern int mw_gpu_try_count_byte(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out);
-extern int mw_gpu_try_memchr(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out);
-extern int mw_gpu_try_find_literal(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out);
-extern int mw_gpu_try_count_matching_lines(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out);
+/* --- GPU runners registered with the generated dispatcher. False means nothing was written. --- */
+extern bool mw_gpu_try_count_byte(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out);
+extern bool mw_gpu_try_memchr(const uint8_t *hay, size_t hay_len, uint8_t needle, uint64_t *out);
+extern bool mw_gpu_try_find_literal(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out);
+extern bool mw_gpu_try_count_matching_lines(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t nlen, uint64_t *out);
 
 /* --- Direct Lean-verified tier kernels --- */
 #if defined(__x86_64__) || defined(_M_X64)

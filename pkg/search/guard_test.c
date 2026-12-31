@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "include/mallow_search.h"
+#include "vendor/search_pack.h"
 
 enum { PAGE = 4096 };
 
@@ -275,6 +276,32 @@ static int run_gpu_parity_suite(void) {
         }
         free(buf);
     }
+    // The PTX kernels need a 16-byte aligned base. The dispatcher must use the
+    // CPU for every other haystack address and still return the exact result.
+    enum { ALIGN_N = 70000 };
+    uint8_t *raw = (uint8_t *)aligned_alloc(64, ALIGN_N + 64);
+    if (!raw) return 60;
+    for (size_t i = 0; i < ALIGN_N + 64; ++i) raw[i] = (i % 97 == 96) ? '\n' : (uint8_t)('a' + (i % 25));
+    memcpy(raw + 65000, "needle", 6);
+    const uint8_t *ned = (const uint8_t *)"needle";
+    for (size_t off = 0; off <= 17; ++off) {
+        const uint8_t *hay = raw + off;
+        int want_gpu = has_gpu && off % 16 == 0;
+#define CHECK_TIER(call, expected) do { \
+            if ((call) != (expected)) return 61; \
+            if ((mw_search_pack_active_tier() == MW_TIER_GPU) != want_gpu) { \
+                fprintf(stderr, "FAIL offset=%zu ran on %s\n", off, mw_search_pack_tier_name()); \
+                return 62; \
+            } \
+        } while (0)
+        CHECK_TIER(mw_memchr_u8_gpu(hay, ALIGN_N, 0x00), ref_memchr(hay, ALIGN_N, 0x00));
+        CHECK_TIER(mw_count_byte_u8_gpu(hay, ALIGN_N, '\n'), ref_count_byte(hay, ALIGN_N, '\n'));
+        CHECK_TIER(mw_find_literal_u8_gpu(hay, ALIGN_N, ned, 6), ref_find_literal(hay, ALIGN_N, ned, 6));
+        CHECK_TIER(mw_count_matching_lines_u8_gpu(hay, ALIGN_N, ned, 6), ref_count_matching_lines(hay, ALIGN_N, ned, 6));
+#undef CHECK_TIER
+    }
+    free(raw);
+    printf("PASS requires_align16: offsets 0..17, GPU only at 16-byte aligned addresses\n");
     printf("PASS GPU parity suite (sizes 0..262159, block-boundary crossing matches, graceful fallback)\n");
     return 0;
 }

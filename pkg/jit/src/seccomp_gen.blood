@@ -1,0 +1,264 @@
+// GENERATED FROM lean/MallowCert/Core/SeccompBpf.lean — DO NOT EDIT BY HAND
+namespace mallow_jit
+
+const ARG_LO: [u32; 6] = [16, 24, 32, 40, 48, 56]
+const ARG_HI: [u32; 6] = [20, 28, 36, 44, 52, 60]
+const X32_BIT: u32 = 1073741824
+const AUDIT_ARCH_X86_64: u32 = 3221225534
+const RET_ALLOW: u32 = 2147418112
+const RET_EPERM: u32 = 327681
+const LOAD_WORD: u16 = 32
+const JUMP_EQ: u16 = 21
+const JUMP_SET: u16 = 69
+const RETURN: u16 = 6
+const DATA_NR: u32 = 0
+const DATA_ARCH: u32 = 4
+
+/// Argument indices are 0 through 5. The compiler rejects other indices.
+@derive(Copy, Eq, Show)
+pub enum SeccompArgPred {
+    Eq32 { arg: u32, val: u32 }
+    Eq64 { arg: u32, val: u64 }
+    HasBits32 { arg: u32, mask: u32 }
+    NoBits32 { arg: u32, mask: u32 }
+    NoBits64 { arg: u32, mask: u64 }
+    EqSelfPid32(u32)
+    EqSelfPid64(u32)
+}
+
+@derive(Eq, Show)
+pub struct SeccompRule {
+    pub nr: u32
+    pub preds: Vec<SeccompArgPred>
+    pub action: u32
+}
+
+@derive(Eq, Show)
+pub struct SeccompPolicy {
+    pub arch: u32
+    pub deny_x32: bool
+    pub bad_arch_action: u32
+    pub rules: Vec<SeccompRule>
+    pub default_action: u32
+}
+
+@derive(Copy)
+priv struct SeccompTest {
+    offset: u32
+    code: u16
+    skip_true: bool
+    k: u32
+}
+
+priv fn seccomp_lower(mut tests: Vec<SeccompTest>, p: SeccompArgPred, self_pid: u32) -> bool {
+    match p {
+        .Eq32 { arg, val } => {
+            if arg >= 6 { return false }
+            tests.push(SeccompTest { offset: ARG_LO[arg.to_u64()], code: 21, skip_true: false, k: val })
+        }
+        .Eq64 { arg, val } => {
+            if arg >= 6 { return false }
+            tests.push(SeccompTest { offset: ARG_LO[arg.to_u64()], code: 21, skip_true: false, k: val.to_u32() })
+            tests.push(SeccompTest { offset: ARG_HI[arg.to_u64()], code: 21, skip_true: false, k: (val >> 32).to_u32() })
+        }
+        .HasBits32 { arg, mask } => {
+            if arg >= 6 { return false }
+            tests.push(SeccompTest { offset: ARG_LO[arg.to_u64()], code: 69, skip_true: false, k: mask })
+        }
+        .NoBits32 { arg, mask } => {
+            if arg >= 6 { return false }
+            tests.push(SeccompTest { offset: ARG_LO[arg.to_u64()], code: 69, skip_true: true, k: mask })
+        }
+        .NoBits64 { arg, mask } => {
+            if arg >= 6 { return false }
+            tests.push(SeccompTest { offset: ARG_LO[arg.to_u64()], code: 69, skip_true: true, k: mask.to_u32() })
+            tests.push(SeccompTest { offset: ARG_HI[arg.to_u64()], code: 69, skip_true: true, k: (mask >> 32).to_u32() })
+        }
+        .EqSelfPid32(arg) => {
+            if arg >= 6 { return false }
+            tests.push(SeccompTest { offset: ARG_LO[arg.to_u64()], code: 21, skip_true: false, k: self_pid })
+        }
+        .EqSelfPid64(arg) => {
+            if arg >= 6 { return false }
+            tests.push(SeccompTest { offset: ARG_LO[arg.to_u64()], code: 21, skip_true: false, k: self_pid })
+            tests.push(SeccompTest { offset: ARG_HI[arg.to_u64()], code: 21, skip_true: false, k: 0 })
+        }
+    }
+    true
+}
+
+priv fn seccomp_step(mut out: Vec<u8>, code: u16, jt: u8, jf: u8, k: u32) {
+    out.push_u16_le(code)
+    out.push(jt)
+    out.push(jf)
+    out.push_u32_le(k)
+}
+
+// Each failed test skips the remaining pairs and the action.
+priv fn seccomp_emit(mut out: Vec<u8>, tests: [SeccompTest], action: u32) {
+    for i in 0..tests.len() {
+        let t = tests[i]
+        let skip = ((2 * (tests.len() - i - 1)) + 1).to_u8()
+        seccomp_step(mut out, LOAD_WORD, 0, 0, t.offset)
+        if t.skip_true {
+            seccomp_step(mut out, t.code, skip, 0, t.k)
+        } else {
+            seccomp_step(mut out, t.code, 0, skip, t.k)
+        }
+    }
+    seccomp_step(mut out, RETURN, 0, 0, action)
+}
+
+/// Returns little-endian Linux sock_filter bytes. The first matching rule wins.
+pub fn compile_seccomp_policy(policy: SeccompPolicy, self_pid: u32) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    seccomp_emit(mut out, [SeccompTest { offset: 4, code: 21, skip_true: true, k: policy.arch }], policy.bad_arch_action)
+    if policy.deny_x32 {
+        seccomp_emit(mut out, [SeccompTest { offset: 0, code: 69, skip_true: false, k: 1073741824 }], policy.bad_arch_action)
+    }
+    let tests: Vec<SeccompTest> = []
+    for r in policy.rules {
+        tests.clear()
+        tests.push(SeccompTest { offset: 0, code: 21, skip_true: false, k: r.nr })
+        for p in r.preds {
+            if !seccomp_lower(mut tests, p, self_pid) || tests.len() > 128 { return .None }
+        }
+        seccomp_emit(mut out, tests, r.action)
+        if out.len() >= 32768 { return .None } // Reserve the default return.
+    }
+    seccomp_step(mut out, RETURN, 0, 0, policy.default_action)
+    .Some(move out)
+}
+
+pub fn browser_page_policy() -> SeccompPolicy {
+    SeccompPolicy {
+        arch: 3221225534
+        deny_x32: true
+        bad_arch_action: 2147483648
+        rules: [
+            SeccompRule { nr: 0, preds: [], action: 2147418112 },
+            SeccompRule { nr: 1, preds: [], action: 2147418112 },
+            SeccompRule { nr: 17, preds: [], action: 2147418112 },
+            SeccompRule { nr: 18, preds: [], action: 2147418112 },
+            SeccompRule { nr: 19, preds: [], action: 2147418112 },
+            SeccompRule { nr: 20, preds: [], action: 2147418112 },
+            SeccompRule { nr: 3, preds: [], action: 2147418112 },
+            SeccompRule { nr: 5, preds: [], action: 2147418112 },
+            SeccompRule { nr: 8, preds: [], action: 2147418112 },
+            SeccompRule { nr: 44, preds: [], action: 2147418112 },
+            SeccompRule { nr: 45, preds: [], action: 2147418112 },
+            SeccompRule { nr: 7, preds: [], action: 2147418112 },
+            SeccompRule { nr: 72, preds: [.Eq32 { arg: 1, val: 1 }], action: 2147418112 },
+            SeccompRule { nr: 72, preds: [.Eq32 { arg: 1, val: 2 }], action: 2147418112 },
+            SeccompRule { nr: 72, preds: [.Eq32 { arg: 1, val: 3 }], action: 2147418112 },
+            SeccompRule { nr: 72, preds: [.Eq32 { arg: 1, val: 4 }], action: 2147418112 },
+            SeccompRule { nr: 290, preds: [], action: 2147418112 },
+            SeccompRule { nr: 285, preds: [], action: 2147418112 },
+            SeccompRule { nr: 9, preds: [.NoBits32 { arg: 2, mask: 4 }], action: 2147418112 },
+            SeccompRule { nr: 10, preds: [.NoBits32 { arg: 2, mask: 4 }], action: 2147418112 },
+            SeccompRule { nr: 11, preds: [], action: 2147418112 },
+            SeccompRule { nr: 12, preds: [], action: 2147418112 },
+            SeccompRule { nr: 25, preds: [], action: 2147418112 },
+            SeccompRule { nr: 27, preds: [], action: 2147418112 },
+            SeccompRule { nr: 28, preds: [], action: 2147418112 },
+            SeccompRule { nr: 56, preds: [.HasBits32 { arg: 0, mask: 65536 }], action: 2147418112 },
+            SeccompRule { nr: 435, preds: [], action: 327718 },
+            SeccompRule { nr: 202, preds: [], action: 2147418112 },
+            SeccompRule { nr: 449, preds: [], action: 2147418112 },
+            SeccompRule { nr: 24, preds: [], action: 2147418112 },
+            SeccompRule { nr: 186, preds: [], action: 2147418112 },
+            SeccompRule { nr: 273, preds: [], action: 2147418112 },
+            SeccompRule { nr: 334, preds: [], action: 2147418112 },
+            SeccompRule { nr: 324, preds: [], action: 2147418112 },
+            SeccompRule { nr: 204, preds: [], action: 2147418112 },
+            SeccompRule { nr: 157, preds: [.Eq32 { arg: 0, val: 15 }], action: 2147418112 },
+            SeccompRule { nr: 157, preds: [.Eq32 { arg: 0, val: 1398164801 }], action: 2147418112 },
+            SeccompRule { nr: 302, preds: [.Eq32 { arg: 0, val: 0 }, .Eq64 { arg: 2, val: 0 }], action: 2147418112 },
+            SeccompRule { nr: 228, preds: [], action: 2147418112 },
+            SeccompRule { nr: 229, preds: [], action: 2147418112 },
+            SeccompRule { nr: 230, preds: [], action: 2147418112 },
+            SeccompRule { nr: 35, preds: [], action: 2147418112 },
+            SeccompRule { nr: 219, preds: [], action: 2147418112 },
+            SeccompRule { nr: 13, preds: [], action: 2147418112 },
+            SeccompRule { nr: 14, preds: [], action: 2147418112 },
+            SeccompRule { nr: 15, preds: [], action: 2147418112 },
+            SeccompRule { nr: 131, preds: [], action: 2147418112 },
+            SeccompRule { nr: 39, preds: [], action: 2147418112 },
+            SeccompRule { nr: 234, preds: [.EqSelfPid32(0)], action: 2147418112 },
+            SeccompRule { nr: 60, preds: [], action: 2147418112 },
+            SeccompRule { nr: 231, preds: [], action: 2147418112 },
+            SeccompRule { nr: 98, preds: [], action: 2147418112 },
+            SeccompRule { nr: 99, preds: [], action: 2147418112 },
+            SeccompRule { nr: 318, preds: [], action: 2147418112 },
+            SeccompRule { nr: 257, preds: [], action: 327681 }
+        ]
+        default_action: 327681
+    }
+}
+
+priv fn tab_policy(allowed: [u32], private_code: bool) -> SeccompPolicy {
+    let rules: Vec<SeccompRule> = []
+    rules.push(SeccompRule { nr: 9, preds: [.NoBits32 { arg: 2, mask: 4 }], action: 2147418112 })
+    rules.push(SeccompRule { nr: 10, preds: [.NoBits32 { arg: 2, mask: 4 }], action: 2147418112 })
+    if private_code {
+        rules.push(SeccompRule { nr: 9, preds: [.Eq32 { arg: 2, val: 5 }, .Eq32 { arg: 3, val: 2 }], action: 2147418112 })
+    }
+    for nr in allowed {
+        if nr != SYS_MMAP && nr != SYS_MPROTECT {
+            rules.push(SeccompRule { nr, preds: [], action: RET_ALLOW })
+        }
+    }
+    SeccompPolicy {
+        arch: 3221225534
+        deny_x32: true
+        bad_arch_action: 327681
+        rules: move rules
+        default_action: 327681
+    }
+}
+
+test "the generated seccomp compiler reproduces Lean's sock_filter bytes" {
+    let policy = SeccompPolicy {
+        arch: 3221225534
+        deny_x32: false
+        bad_arch_action: 2147483648
+        rules: [
+            SeccompRule { nr: 42, preds: [.Eq32 { arg: 0, val: 7 }, .Eq64 { arg: 1, val: 1311768467463790320 }, .HasBits32 { arg: 2, mask: 8 }, .NoBits32 { arg: 3, mask: 16 }, .NoBits64 { arg: 4, mask: 18375248340854014016 }, .EqSelfPid32(5), .EqSelfPid64(0)], action: 2147418112 },
+            SeccompRule { nr: 42, preds: [], action: 327718 }
+        ]
+        default_action: 327681
+    }
+    let expected: Vec<u8> = [
+        32, 0, 0, 0, 4, 0, 0, 0,
+        21, 0, 1, 0, 62, 0, 0, 192,
+        6, 0, 0, 0, 0, 0, 0, 128,
+        32, 0, 0, 0, 0, 0, 0, 0,
+        21, 0, 0, 21, 42, 0, 0, 0,
+        32, 0, 0, 0, 16, 0, 0, 0,
+        21, 0, 0, 19, 7, 0, 0, 0,
+        32, 0, 0, 0, 24, 0, 0, 0,
+        21, 0, 0, 17, 240, 222, 188, 154,
+        32, 0, 0, 0, 28, 0, 0, 0,
+        21, 0, 0, 15, 120, 86, 52, 18,
+        32, 0, 0, 0, 32, 0, 0, 0,
+        69, 0, 0, 13, 8, 0, 0, 0,
+        32, 0, 0, 0, 40, 0, 0, 0,
+        69, 0, 11, 0, 16, 0, 0, 0,
+        32, 0, 0, 0, 48, 0, 0, 0,
+        69, 0, 9, 0, 64, 128, 48, 128,
+        32, 0, 0, 0, 52, 0, 0, 0,
+        69, 0, 7, 0, 2, 255, 1, 255,
+        32, 0, 0, 0, 56, 0, 0, 0,
+        21, 0, 0, 5, 120, 86, 52, 18,
+        32, 0, 0, 0, 16, 0, 0, 0,
+        21, 0, 0, 3, 120, 86, 52, 18,
+        32, 0, 0, 0, 20, 0, 0, 0,
+        21, 0, 0, 1, 0, 0, 0, 0,
+        6, 0, 0, 0, 0, 0, 255, 127,
+        32, 0, 0, 0, 0, 0, 0, 0,
+        21, 0, 0, 1, 42, 0, 0, 0,
+        6, 0, 0, 0, 38, 0, 5, 0,
+        6, 0, 0, 0, 1, 0, 5, 0
+    ]
+    assert compile_seccomp_policy(policy, 305419896) == .Some(move expected)
+}

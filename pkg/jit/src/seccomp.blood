@@ -24,32 +24,6 @@ pub const TAB_SYSCALLS: [u32; 17] = [
     318, // getrandom
 ]
 
-// Classic BPF operations.
-const LOAD_WORD: u16 = 0x20 // BPF_LD | BPF_W | BPF_ABS
-const JUMP_EQ: u16 = 0x15 // BPF_JMP | BPF_JEQ | BPF_K
-const JUMP_SET: u16 = 0x45 // BPF_JMP | BPF_JSET | BPF_K
-const RETURN: u16 = 0x06 // BPF_RET | BPF_K
-
-// Offsets in `struct seccomp_data`. An argument has 64 bits. The low word holds
-// every bit of `prot` and `flags` the kernel looks at.
-const DATA_NR: u32 = 0
-const DATA_ARCH: u32 = 4
-const DATA_ARG2: u32 = 32
-const DATA_ARG3: u32 = 40
-
-const AUDIT_ARCH_X86_64: u32 = 0xc000003e
-const RET_ALLOW: u32 = 0x7fff0000
-const RET_EPERM: u32 = 0x00050001 // SECCOMP_RET_ERRNO | EPERM
-
-// One `struct sock_filter`. A true and a false jump each skip that many
-// instructions, so jumps only go forward.
-priv fn step(mut out: Vec<u8>, code: u16, value: u32, skip_true: u64, skip_false: u64) {
-    out.push_u16_le(code)
-    out.push(skip_true.to_u8())
-    out.push(skip_false.to_u8())
-    out.push_u32_le(value)
-}
-
 /// Calls that can make or change executable memory without `mmap` or `mprotect`.
 /// `build_zero_exec_filter` refuses a list that names one.
 ///
@@ -79,8 +53,6 @@ pub const CODE_SYSCALLS: [u32; 19] = [
     438, // pidfd_getfd: another process
 ]
 
-const X32_BIT: u32 = 0x40000000
-
 priv fn makes_no_code(allowed: [u32]) -> bool {
     for nr in allowed {
         if nr & X32_BIT != 0 { return false }
@@ -98,7 +70,7 @@ priv fn makes_no_code(allowed: [u32]) -> bool {
 ///
 /// Traps if `allowed` names one of `CODE_SYSCALLS`, which would undo that.
 pub fn build_zero_exec_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() <= 200 && makes_no_code(allowed) {
-    assemble(allowed, false)
+    compiled_filter(compile_seccomp_policy(tab_policy(allowed, false), 0))
 }
 
 /// The filter for a tab that receives `SealedCode` after it is locked down.
@@ -112,37 +84,12 @@ pub fn build_zero_exec_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() 
 /// - `mmap` may ask for PROT_EXEC only as PROT_READ | PROT_EXEC with flags
 ///   MAP_PRIVATE and nothing else. That rules out writable code, anonymous code
 ///   and MAP_FIXED, and leaves the sealed memfd.
-pub fn build_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() <= 200 { assemble(allowed, true) }
+pub fn build_filter(allowed: [u32]) -> Vec<u8> requires allowed.len() <= 200 {
+    compiled_filter(compile_seccomp_policy(tab_policy(allowed, true), 0))
+}
 
-// Both filters as an array of `struct sock_filter`. They differ only in whether
-// `mmap` has its own rule or shares the one of `mprotect`.
-priv fn assemble(allowed: [u32], private_code: bool) -> Vec<u8> {
-    // Positions of the blocks after the allow list.
-    let refuse = 5 + allowed.len()
-    let map = refuse + 1
-    let protect = if private_code { map + 5 } else { map }
-    let allow = protect + 2
-    let refuse_last = allow + 1
-    let out: Vec<u8> = []
-    step(mut out, LOAD_WORD, DATA_ARCH, 0, 0)
-    step(mut out, JUMP_EQ, AUDIT_ARCH_X86_64, 0, refuse - 2)
-    step(mut out, LOAD_WORD, DATA_NR, 0, 0)
-    step(mut out, JUMP_EQ, SYS_MMAP, map - 4, 0)
-    step(mut out, JUMP_EQ, SYS_MPROTECT, protect - 5, 0)
-    for i in 0..allowed.len() { step(mut out, JUMP_EQ, allowed[i], allow - (6 + i), 0) }
-    step(mut out, RETURN, RET_EPERM, 0, 0)
-    let exec = PROT_EXEC.to_u32()
-    if private_code {
-        step(mut out, LOAD_WORD, DATA_ARG2, 0, 0)
-        step(mut out, JUMP_SET, exec, 0, allow - (map + 2))
-        step(mut out, JUMP_EQ, (PROT_READ | PROT_EXEC).to_u32(), 0, refuse_last - (map + 3))
-        step(mut out, LOAD_WORD, DATA_ARG3, 0, 0)
-        step(mut out, JUMP_EQ, MAP_PRIVATE.to_u32(), allow - (map + 5), refuse_last - (map + 5))
-    }
-    // No PROT_EXEC: `mprotect` in both filters, and `mmap` without its own rule.
-    step(mut out, LOAD_WORD, DATA_ARG2, 0, 0)
-    step(mut out, JUMP_SET, exec, refuse_last - (protect + 2), 0)
-    step(mut out, RETURN, RET_ALLOW, 0, 0)
-    step(mut out, RETURN, RET_EPERM, 0, 0)
-    out
+// tabPolicy_success proves that both tables fit for every permitted list.
+priv fn compiled_filter(move result: Option<Vec<u8>>) -> Vec<u8> {
+    assert result.is_some()
+    move result ?? []
 }

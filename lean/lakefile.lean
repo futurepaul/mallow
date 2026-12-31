@@ -59,6 +59,10 @@ lean_lib MetalAudit where
 lean_lib WgslAudit where
   roots := #[`MallowCert.Wgsl.Audit]
 
+@[default_target]
+lean_lib SeccompAudit where
+  roots := #[`MallowCert.SeccompAudit]
+
 lean_exe «mw-gen-blood» where
   root := `ExportMain
 

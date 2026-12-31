@@ -321,9 +321,10 @@ theorem below_sound {u path a b} (h : Holds u path) (ok : below path a b) :
 
 /-- Offsets are added modulo 2^32. This can only reduce the upper bound. -/
 def offsetOK (i base : Term) (w span : Nat) : Bool :=
-  (i == base && w ≤ span) || match i with
-  | .low (.bin .add32 x (.num c)) => narrow x == base && c + w ≤ span
-  | _ => false
+  (i == base && w ≤ span) || match i,base with
+  | .num j,.num k => j + w ≤ k + span
+  | .low (.bin .add32 x (.num c)),_ => narrow x == base && c + w ≤ span
+  | _,_ => false
 
 theorem offset_sound {i base w span} (u : Input) (ok : offsetOK i base w span) :
     i.val u + w ≤ base.val u + span := by
@@ -331,6 +332,7 @@ theorem offset_sound {i base w span} (u : Input) (ok : offsetOK i base w span) :
   rcases ok with ⟨rfl,hle⟩ | ok
   · omega
   split at ok <;> try contradiction
+  · exact of_decide_eq_true ok
   simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
   obtain ⟨rfl,hc⟩ := ok
   rw [narrow_val]
@@ -481,29 +483,50 @@ theorem extent_sound {u path i limit width base} (h : Holds u path) (al : base %
     have := covers_sound h hc
     omega
 
+/-- Recover a four-byte element index from the emitted byte offset.
+    Literal products must fit before truncation, even if wrapping would
+    put the address back inside the allocation. -/
+def elementIndex : Term → Option Term
+  | .bin .wide i (.num 4) => some (narrow i)
+  | .bin .mul64 (.num i) (.num k) =>
+    if i*k < 2^64 && i*k % 4 == 0 then some (.num (i*k/4)) else none
+  | .num n => if n % 4 == 0 then some (.num (n/4)) else none
+  | _ => none
+
+theorem element_index_sound {x i : Term} (u : Input) (ok : elementIndex x = some i) :
+    x.val u = i.val u * 4 := by
+  unfold elementIndex at ok
+  split at ok <;> try contradiction
+  · cases Option.some.inj ok
+    rw [narrow_val]
+    rfl
+  all_goals
+    split at ok <;> try contradiction
+    cases Option.some.inj ok
+    simp [Term.val,Term.eval,Bin.eval] at *
+    omega
+
 def globalOK (p : PtxPolicy) (path : Path) (name : String) (x : Term)
     (width : Nat) (w : Bool) : Bool :=
   p.buffers.any fun b => b.name == name && (!w || b.writable) &&
-    (extentOK path (narrow x) (.len b.atLeast) width ||
-     extentOK path (narrow x) (.len b.name) width)
+    (extentOK path x (.len b.atLeast) width ||
+     extentOK path x (.len b.name) width)
 
-theorem global_sound {m p u path name x t w sp} (v : Valid m p u) (h : Holds u path)
+theorem global_sound {m p u path name x i t w sp} (v : Valid m p u) (h : Holds u path)
     (hs : (sp == Space.shared) = false)
-    (ok : globalOK p path name x (PtxType.bytes t) w) :
-    Safe m u.launch (.access sp
-      ((Term.bin .add64 (.base name) (.bin .wide x (.num 4))).val u) t w) := by
+    (hi : elementIndex x = some i) (ok : globalOK p path name i (PtxType.bytes t) w) :
+    Safe m u.launch (.access sp ((Term.bin .add64 (.base name) x).val u) t w) := by
   simp only [globalOK,List.any_eq_true,Bool.and_eq_true,Bool.or_eq_true,
     Bool.not_eq_true',beq_iff_eq] at ok
   obtain ⟨b,hb,⟨rfl,hw⟩,cases⟩ := ok
   obtain ⟨mem,⟨_,_,endLt⟩,stride,al,wr,hl,_⟩ := buffer_facts v hb
   rw [Buffer.bytes,stride] at endLt
   simp only [Safe,hs,Bool.false_eq_true,↓reduceIte]
-  suffices bound : (narrow x).val u * 4 + t.bytes ≤ (u.launch.buf b.name).count * 4 ∧
-      ((u.launch.buf b.name).base + (narrow x).val u * 4) % t.bytes = 0 by
-    rw [narrow_val] at bound
+  suffices bound : i.val u * 4 + t.bytes ≤ (u.launch.buf b.name).count * 4 ∧
+      ((u.launch.buf b.name).base + i.val u * 4) % t.bytes = 0 by
+    rw [← element_index_sound u hi] at bound
     simp only [Term.val,Term.eval,Bin.eval] at bound ⊢
-    simp only [show 4 % 2^32 = 4 from rfl]
-    rw [Nat.mod_eq_of_lt (show (u.launch.buf b.name).base + (x.eval u (fun _ => 0) % 2^32) * 4 < 2^64 by omega)]
+    rw [Nat.mod_eq_of_lt (show (u.launch.buf b.name).base + x.eval u (fun _ => 0) < 2^64 by omega)]
     refine ⟨?_,?_,_,mem,by grind,?_,?_⟩ <;> try rw [Buffer.bytes,stride]
     all_goals omega
   rcases cases with hp | hp
@@ -541,7 +564,6 @@ theorem tid_upper_sound {m p u path} (v : Valid m p u) (h : Holds u path) :
     · exact htail
 
 def sharedLimit (m : PtxModule) (path : Path) : Term → Option Nat
-  | .num n => some n
   | .bin .mul64 (.num 0) _ => some 0
   | .bin .wide (.low .cta) (.num 4) => some (blocksIV.hi.toNat * 4)
   | .bin .wide (.low .tid) (.num 4) =>
@@ -570,9 +592,7 @@ theorem shared_limit_sound {m p u path x n} (v : Valid m p u) (h : Holds u path)
 def sharedOK (m : PtxModule) (path : Path) (name : String) (x : Term) (width : Nat) : Bool :=
   m.shared.any fun b => b.1 == name && (
     (width == 4 && (sharedLimit m path x).any fun n => n % 4 == 0 && n + 4 ≤ b.2) ||
-    match x with
-    | .bin .wide i (.num 4) => extentOK path (narrow i) (.num (b.2/4)) width
-    | _ => false)
+    (elementIndex x).any fun i => extentOK path i (.num (b.2/4)) width)
 
 theorem shared_sound {m p u path name x t w} (v : Valid m p u) (h : Holds u path)
     (ok : sharedOK m path name x (PtxType.bytes t)) :
@@ -590,17 +610,17 @@ theorem shared_sound {m p u path name x t w} (v : Valid m p u) (h : Holds u path
   · obtain ⟨hx,hal⟩ := shared_limit_sound v h hn ha
     rw [ht]
     omega
-  · split at he <;> try contradiction
+  · obtain ⟨i,hi,he⟩ := he
     obtain ⟨hle,ha⟩ := extent_sound h al he
-    rw [narrow_val] at hle ha
-    simp only [Term.val,Term.eval,Bin.eval,show 4 % 2^32 = 4 from rfl] at hle ha ⊢
+    rw [← element_index_sound u hi] at hle ha
+    simp only [Term.val,Term.eval] at hle ha ⊢
     exact ⟨by omega,ha,by cases t <;> decide⟩
 
 def memoryOK (m : PtxModule) (p : PtxPolicy) (path : Path) (sp : Space)
     (t : PtxType) (w : Bool) (addr : Term) : Bool :=
   addr.known && match addr with
-  | .bin .add64 (.base name) (.bin .wide x (.num 4)) =>
-    sp != .shared && globalOK p path name x t.bytes w
+  | .bin .add64 (.base name) x =>
+    sp != .shared && (elementIndex x).any fun i => globalOK p path name i t.bytes w
   | .bin .add64 (.shared name) x => sp == .shared && sharedOK m path name x t.bytes
   | _ => false
 
@@ -613,7 +633,9 @@ theorem memory_sound {m p u path sp t w s r d} (v : Valid m p u) (h : Holds u pa
   · obtain ⟨hs,hg⟩ := Bool.and_eq_true_iff.mp ok
     rename_i he
     rw [he]
-    exact global_sound v h (by cases sp <;> first | rfl | contradiction) hg
+    simp only [Option.any_eq_true] at hg
+    obtain ⟨i,hi,hg⟩ := hg
+    exact global_sound v h (by cases sp <;> first | rfl | contradiction) hi hg
   · obtain ⟨hs,hg⟩ := Bool.and_eq_true_iff.mp ok
     rename_i he
     rw [he]
@@ -730,14 +752,58 @@ def writes : PtxInsn → List PtxReg
   | .mem false _ _ _ ds => ds
   | _ => []
 
+/-- Mark on enqueue so even a cyclic graph takes at most one visit per PC. -/
+private def reachable (edges : Array (List Nat)) (start : Nat) : Array Bool := Id.run do
+  let mut seen := (Array.replicate edges.size false).set! start true
+  let mut todo := [start]
+  for _ in [:edges.size] do
+    let pc :: rest := todo | break
+    todo := rest
+    for dest in edges[pc]! do
+      unless seen[dest]! do
+        seen := seen.set! dest true
+        todo := dest :: todo
+  return seen
+
+/-- Cut edges into the header before walking from entry. A predecessor
+    still reachable without the header is not a backedge source. In
+    particular, a late nested block can jump backwards to a for-loop's
+    step block without making the step block a loop header. -/
+private def loopWrites (m : PtxModule) (header : Nat) : Option (List PtxReg) := do
+  let mut succ := Array.replicate m.code.size []
+  let mut pred := Array.replicate m.code.size []
+  for pc in [:m.code.size] do
+    let next := match fetch m pc with
+      | .jump dest => [dest]
+      | .branch _ yes no => [yes,no]
+      | .ret | .fault => []
+      | _ => [pc+1]
+    for dest in next do
+      if dest ≥ m.code.size then continue
+      if dest != header then succ := succ.modify pc (dest :: ·)
+      pred := pred.modify dest (pc :: ·)
+  if header != 0 then
+    let bypass := reachable succ 0
+    pred := pred.modify header (·.filter fun src => !bypass[src]!)
+  -- Intersect paths from the header with paths returning through a latch.
+  let forward := reachable succ header
+  guard (pred[header]!.any fun src => forward[src]!)
+  let backward := reachable pred header
+  let mut dirty := []
+  for pc in [:m.code.size] do
+    if forward[pc]! && backward[pc]! then dirty := writes m.code[pc]! ++ dirty
+  return dirty
+
 /-- Discovery is only a heuristic. Both the incoming and returning edges
     are checked, even when the apparent write set is incomplete. -/
 def suggest (m : PtxModule) (pc id : Nat) (s : Symbols) : Option Loop := do
   let .label label ← m.code[pc]? | none
   let body := m.code.extract pc m.code.size
-  let endPC ← body.findIdx? (· == .bra none label)
-  let ops := (body.extract 0 endPC).toList
-  let .setp cmp _ _ (.reg lhs) _ ← ops.find? (fun i => i matches .setp ..) | none
+  guard (body.contains (.bra none label))
+  -- Only the header's own guard can identify the induction variable.
+  let test ← body.findIdx? (· matches .setp .. | .bra .. | .trap .. | .ret)
+  let .setp cmp _ _ (.reg lhs) _ ← body[test]? | none
+  let ops := body.extract 0 test
   let vector := cmp == .le
   let i ← if vector then do
       let .alu .addOp .u32 _ [.reg i,_] ← ops.find? (fun op => writes op == [lhs]) | none
@@ -745,7 +811,7 @@ def suggest (m : PtxModule) (pc id : Nat) (s : Symbols) : Option Loop := do
     else match ops.find? (fun op => writes op == [lhs]) with
       | some (.cvt .plain .u64 .u32 _ (.reg i)) => some i
       | _ => some lhs
-  let dirty := ops.flatMap writes
+  let dirty ← loopWrites m pc
   let keep := (m.regs.flatMap Prod.snd).filter fun r =>
     !dirty.contains r && (s r).known
   return ⟨pc,id,i,vector,keep,s⟩

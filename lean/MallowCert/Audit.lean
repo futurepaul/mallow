@@ -264,3 +264,60 @@ private def facts : AbsState :=
 #guard !subsumesRen facts { facts with diffs := ⟨key 0, key 3, 4⟩ :: facts.diffs } []
 
 end MallowCert.JoinAudit
+
+namespace MallowCert.X86Audit
+
+private def ct (code : Array Insn) (mask : Nat := 32) :=
+  checkX86ConstTime code (fun _ => {}) mask
+
+private def compareXY : Insn := .cmpReg .w64 .rdi .rsi
+private def lut : MemOp := {global := some 0,index := some .rdi,width := .w8}
+
+#guard ct #[compareXY,.cmovReg .ltU .w64 .rax .rdi,.ret]
+#guard ct #[compareXY,.jcc .ltU 3,.nop,.ret] 0
+#guard !ct #[compareXY,.jcc .ltU 3,.nop,.ret]
+#guard !ct #[.aluImm .and .w64 .rdi 255,.movzxMem .w64 .rax lut,.ret]
+#guard !ct #[.divU .w64 .rdi,.ret]
+#guard !ct #[.movReg .w64 .rax .rdi,.cqo .w64,.divS .w64 .rsi,.ret]
+#guard !ct #[.shrx .w64 .rax .rsi .rdi,.ret]
+#guard !ct #[.stackStore .rdi 0 true,.stackLoad .rax 0 true,.ret]
+#guard ct #[.stackStore .rdi 0 true,.movImm .w64 .rdi 0,.stackStore .rdi 0 false,.adjRsp 8,.ret]
+
+private def crypto : Array MachInsn :=
+  let a : Mach.VecOperand := ⟨.v1,.w128⟩
+  let b : Mach.VecOperand := ⟨.v2,.w128⟩
+  #[.vecPure (.rrr .vaesenc a a b),.vecPure (.rrr .vaesenclast a a b),
+    .vecPure (.sha .sha256msg1 a b),.vecPure (.rrri .vpclmulqdq a a b 0x11),.ret]
+
+#guard checkX86ConstTime (crypto.map (·.toInsn)) (fun i => (crypto[i]?.map X86.Ct.aux).getD {}) (2^33)
+
+/-- Two actual module steps read a single byte from a read-only slice.
+    Replacing the second observation must not change the first register,
+    unshared bytes, permissions or bounds. -/
+private def twoReads (shared : Bool) : Bool := Id.run do
+  let read : MemOp := {base := some .rdi,width := .w8}
+  let b : ProcBundle :=
+    {name := "f",io := false,exported := true,transfers := false,retained := [],
+     prog := #[.movzxMem .w64 .rax read,.movzxMem .w64 .rcx read,.ret],
+     cert := {maxRid := 2,globals := [],invs := #[],fallRens := #[],branchRens := #[]},
+     localStackBound := 0,totalStackBound := 0,rank := 0}
+  let m : ProgramModule := ⟨[],[],[b],0⟩
+  let region : Region := ⟨0,1,false,false,true,fun _ => 7,[]⟩
+  let mem : Mem := {regions := fun i => if i < 2 then some {region with base := BitVec.ofNat 64 (16*i)} else none}
+  let s : MachineState := {pc := 0,regs := ⟨fun _ => 0⟩,flags := {},mem}
+  let grants := sharedRegion [⟨0,shared⟩,{rid := 1}] mem
+  let .next q := stepConcurrent m {cur := b,active := s} grants (fun _ _ => 42) (fun _ => 0)
+    | return false
+  let .next r := stepConcurrent m q grants (fun _ _ => 99) (fun _ => 0) | return false
+  let u := r.active
+  return u.regs.get .rax == (if shared then 42 else 7) &&
+    u.regs.get .rcx == (if shared then 99 else 7) &&
+    (u.mem.regions 1).any (fun region => region.bytes 0 == 7) &&
+    u.mem.canAccess 0 0 1 false && !u.mem.canAccess 0 0 1 true && !u.mem.canAccess 0 0 2 false
+
+#guard twoReads true
+#guard twoReads false
+#guard chunkCount 17 4 == 5
+#guard !(chunkCount 17 4 ≤ 4)
+
+end MallowCert.X86Audit

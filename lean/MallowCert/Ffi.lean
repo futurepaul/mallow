@@ -8,7 +8,7 @@ def certifyWireStatus (bytes : ByteArray) : UInt32 := certifyWire bytes
 
 @[export mw_lean_certify_wire_with_policy]
 def certifyWireWithPolicyStatus (policy cert : ByteArray) : UInt32 :=
-  certifyWireWithPolicy policy cert
+  certifyX86WireWithPolicy policy cert
 
 @[export mw_lean_certify_object_with_policy]
 def certifyObjectWithPolicyStatus (policy wire elf : ByteArray) : UInt32 :=
@@ -163,11 +163,42 @@ private def moduleReason (p : PublicPolicy) (w : WireMachModule) : String := Id.
     if !checkEntry b then return s!"{location w b 0}: invalid ABI entry, global or ownership contract"
   return "invalid procedure or invariant count"
 
+open X86.Ct in
+private def ctReason (w : WireMachModule) (row : X86Attributes) : String := Id.run do
+  let some proc := w.procs.find? (·.name == row.name) | return s!"missing export '{row.name}'"
+  let some mask := row.mask | return "missing mask"
+  let b := proc.toBundle w
+  let info := hints proc
+  for (pc,a) in inferGraph b.prog info mask do
+    let some i := b.prog[pc]? | return s!"{location w b pc}: missing instruction"
+    let z := info pc
+    if (inspect b.prog info (pc,a)).isSome then continue
+    let why :=
+      if i == .ret then "uncleared confidential spill"
+      else if !z.allowed || !allowed a z i then "unsupported operation or private stack write"
+      else if (branch i).isSome then "branch depends on confidential flags"
+      else if (divisor i).isSome then "confidential division operand"
+      else if (countReg i).isSome then "confidential shift count"
+      else "confidential memory address"
+    return s!"{location w b pc}: {why}"
+  return s!"proc '{row.name}': flow graph did not close"
+
 private def explainWithPolicy (policy wire : ByteArray) (elf : Option ByteArray) : String := Id.run do
-  let some p := decodePublicPolicy policy | return "x86_64 policy decode: malformed MWP1"
+  let some ext := decodeX86Policy policy | return "x86_64 policy decode: malformed MWP1"
   let some w := decodeWireMachModule wire | return "x86_64 wire decode: malformed MWC1 or schema mismatch"
+  let p := ext.base.toPublicPolicy
   if let some bytes := elf then
     if !validateElfAgainstModule p w bytes then return "ELF correspondence: " ++ Elf.explain p w bytes
+  if !checkCT ext w then
+    for row in ext.attributes do
+      if !checkCT {ext with attributes := [row]} w then
+        return "x86_64 constant-time: " ++ ctReason w row
+  if !Chunks.check p w.toProgramModule then
+    let m := w.toProgramModule
+    for b in m.procs do
+      for pc in [:b.prog.size] do
+        if !Chunks.checkSite p m b pc then
+          return s!"x86_64 par for: {location w b pc}: unproven positive width, insufficient scratch capacity or invalid worker"
   return "x86_64 module certification: " ++ moduleReason p w
 
 @[export mw_lean_explain_wire_with_policy]

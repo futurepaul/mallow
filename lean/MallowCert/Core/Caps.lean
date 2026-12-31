@@ -13,6 +13,7 @@ structure CoreRegion where
   base : BitVec 64
   len : Nat
   writable : Bool
+  volatile : Bool := false
 
 abbrev Regions := Nat → Option CoreRegion
 

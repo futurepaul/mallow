@@ -283,4 +283,29 @@ theorem certified_workers {p : PublicPolicy} {m : ProgramModule}
   obtain ⟨b, hb, _, name, _, _, _, safe⟩ := (checkModuleWithPolicy_sound ok).2.2.2.2 x hx
   exact ⟨b, hb, name, fun i _ entry => (safe _ _ entry).1⟩
 
+
+/-- The two arithmetic obligations are unconditional. Physical partitioning
+    uses the parent extent and the usual ABI no-wrap guarantee. Worker entry
+    states and the host's obligation to run and join them are separate. -/
+structure DispatchSafe (p : PublicPolicy) (m : ProgramModule) (worker : ExportPolicy)
+    (n width : Nat) (scratch : Option Nat) : Prop where
+  positive : 0 < width
+  capacity : ∀ cap, scratch = some cap → chunkCount n width ≤ cap
+  slot : ∀ cap, scratch = some cap → ∀ i, i < chunkCount n width →
+    Window.chunk cap 1 i = ⟨i,i+1⟩
+  disjoint : ∀ i j, i ≠ j → (Window.chunk n width i).disjoint (Window.chunk n width j)
+  layout : ∀ r : Region, ∀ stride, r.len = n * stride → r.base.toNat + r.len ≤ 2^64 →
+    0 < stride → MemWF (chunkCount n width) [] (Window.partition r n width stride)
+  workers : ∀ (states : Nat → MachineState) (words : Nat → ValId → BitVec 64), ∃ b ∈ m.procs, b.name = worker.name ∧
+    ∀ i, i < chunkCount n width → PolicyEntry p worker b.cert.maxRid (states i) (words i) →
+    ∀ fuel, callStackSafe m b (states i) fuel {cur := b,active := states i}
+
+theorem certified_dispatch {p m worker n width scratch}
+    (ok : checkModuleWithPolicy p m = true) (hx : worker ∈ p.exports) (hw : 0 < width)
+    (space : ∀ cap, scratch = some cap → chunkCount n width ≤ cap) :
+    DispatchSafe p m worker n width scratch :=
+  ⟨hw, space, fun cap h _ => Window.scratch_slot (space cap h),
+    fun _ _ => Window.chunk_disjoint _ _, fun _ _ size nowrap stride =>
+      Window.partition_wf size nowrap hw stride _, certified_workers ok hx n width⟩
+
 end MallowCert

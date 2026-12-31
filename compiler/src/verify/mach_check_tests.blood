@@ -2523,3 +2523,201 @@ test "bounded validates argument placement, effects and return type, and formats
         assert !mallow.ir.compile_to_ir("target x86_64; $decl", .None).diags.is_empty()
     }
 }
+
+priv fn x86_export_bits(name: str, bits: u64) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    m.insert(name.clone(), bits)
+    m
+}
+
+// Require the unmodified safety policy to accept the very same bytes first.
+// A failure to encode, decode, or prove memory safety is not a CT rejection.
+priv fn x86_ct_verdict(ir: mallow.ir.IrModule, xm: mallow.emit.X86Module,
+    name: str, bits: u64, accept: bool) needs { MwCert }
+    fails { mallow.emit.CertError, mallow.emit.ElfEmitError } {
+    assert check_both(ir, xm)? is .Ok
+    let policy = emit_x86_ct_policy_from_ir(ir, x86_export_bits(name, bits))?
+    let cert = mallow.emit.serialize_lean_cert(ir, xm)?
+    let elf = mallow.emit.emit_x86_elf64(xm)?
+    let wire = check_cert_wire_inproc(policy, cert.cert_wire)
+    let object = check_object_wire_inproc(policy, cert.cert_wire, elf)
+    assert wire == object
+    if accept {
+        assert object is .Ok
+    } else {
+        assert object is .Rejected
+        let detail = mach_check_error(object)
+        assert detail.contains("constant-time") && detail.contains(name) && detail.contains("PC ")
+    }
+}
+
+test "MWP1 x86 volatile read-only slice permits independent loads and preserves legacy bytes" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64;
+            export proc sample(s:slice<u8>) -> u64 {
+              if s.len > 0 { return u64(s[0]) + u64(s[0]); }
+              return 0;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let old = public_policy_wire(c.ir)
+        assert emit_x86_volatile_policy_from_ir(c.ir, Map.new())? == old
+        assert emit_x86_ct_policy_from_ir(c.ir, Map.new())? == old
+        let shared = x86_export_bits("sample", 1)
+        let policy = emit_x86_volatile_policy_from_ir(c.ir, shared)?
+        let both = emit_x86_protected_policy_from_ir(c.ir, shared, shared)?
+        assert policy != old && policy != both
+        assert public_policy_wire(c.ir, false, .None, .Some(shared.clone())) == policy
+        assert public_policy_wire(c.ir, false, .Some(shared.clone()), .Some(shared.clone())) == both
+        assert public_policy_wire(c.ir, false, .Some(x86_export_bits("sample", 2))).is_empty()
+        let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+        let elf = mallow.emit.emit_x86_elf64(xm)?
+        for p in [old, policy.clone(), both] {
+            assert check_cert_wire_inproc(p, cert.cert_wire) is .Ok
+            assert check_object_wire_inproc(p, cert.cert_wire, elf) is .Ok
+        }
+        for n in 0..policy.len() {
+            assert check_object_wire_inproc(policy.slice(0, n), cert.cert_wire, elf) is .ParseError
+        }
+        // First volatile region ID follows the export name, absent CT mask and grant count.
+        policy[35] = 255
+        assert check_object_wire_inproc(policy, cert.cert_wire, elf) is .ParseError
+    }
+}
+
+test "MWP1 x86 constant-time accepts cmov and rejects secret branches and division" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f(x:u64, y:u64) {}", .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let cmp: mallow.isa.MachInsn = .CmpReg { w: .W64, lhs: .Rdi, rhs: .Rsi }
+        xm.procs[0].body = .Safe([cmp.clone(), .CmovReg { cond: .LtU, w: .W64, dst: .Rsi, src: .Rdi }, .Ret])
+        x86_ct_verdict(c.ir, xm, "f", 3, true)?
+        xm.procs[0].body = .Safe([cmp, .Jcc { cond: .LtU, target_pc: 3 }, .Nop, .Ret])
+        x86_ct_verdict(c.ir, xm, "f", 0, true)?
+        x86_ct_verdict(c.ir, xm, "f", 1, false)?
+        for signed in [false, true] {
+            let high: mallow.isa.MachInsn = if signed { .Cqo { w: .W64 } } else {
+                .MovImm { w: .W32, dst: .Rdx, imm: 0 }
+            }
+            let div: mallow.isa.MachInsn = if signed { .DivS { w: .W64, divisor: .Rcx } } else {
+                .DivU { w: .W64, divisor: .Rcx }
+            }
+            xm.procs[0].body = .Safe([.MovReg { w: .W64, dst: .Rax, src: .Rdi }, high,
+                .MovImm { w: .W32, dst: .Rcx, imm: 3 }, div, .Ret])
+            x86_ct_verdict(c.ir, xm, "f", 1, false)?
+            x86_ct_verdict(c.ir, xm, "f", 2, true)?
+        }
+    }
+}
+
+test "MWP1 x86 constant-time requires erasure even when a confidential spill was popped" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f(x:u64) {}", .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        xm.procs[0].local_stack_bytes = 8
+        xm.procs[0].total_stack_bytes = 8
+        xm.max_stack_bytes = 8
+        for erased in [false, true] {
+            let code: Vec<mallow.isa.MachInsn> = [.StackStore { reg: .Rdi, disp: 0, is_push: true }]
+            if erased {
+                code.push(.MovImm { w: .W32, dst: .Rdi, imm: 0 })
+                code.push(.StackStore { reg: .Rdi, disp: 0, is_push: false })
+            }
+            code.push(.StackLoad { reg: .Rax, disp: 0, is_pop: true })
+            code.push(.Ret)
+            xm.procs[0].body = .Safe(move code)
+            x86_ct_verdict(c.ir, xm, "f", 1, erased)?
+        }
+    }
+}
+
+test "MWP1 x86 constant-time propagates AES-NI SHA-NI and PCLMUL operands" {
+    provide { MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f(x:u64) {}", .None)
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let a = lane_vec(1, .W128)
+        let b = lane_vec(2, .W128)
+        let ops: Vec<mallow.isa.MachInsn> = [
+            .GprToVec { op: .Vmovq, dst: a, src: .Rdi, w: .W64 },
+            .VecPure { op: .RRR { op: .Vaesenc, dst: a, lhs: a, rhs: b } },
+            .VecPure { op: .RRR { op: .Vaesenclast, dst: a, lhs: a, rhs: b } },
+            .VecPure { op: .Sha { op: .Sha256msg1, dst: a, src: b } },
+            .VecPure { op: .RRRI { op: .Vpclmulqdq, dst: a, lhs: a, rhs: b, imm: 0x11 } }]
+        let safe = ops.clone()
+        safe.push(.Ret)
+        xm.procs[0].body = .Safe(move safe)
+        x86_ct_verdict(c.ir, xm, "f", 1, true)?
+        ops.push(.VecPure { op: .RR { op: .Vptest, dst: a, src: b } })
+        ops.push(.Jcc { cond: .Eq, target_pc: 8 })
+        ops.push(.Nop)
+        ops.push(.Ret)
+        xm.procs[0].body = .Safe(move ops)
+        x86_ct_verdict(c.ir, xm, "f", 1, false)?
+    }
+}
+
+test "MWP1 x86 constant-time accepts branchless four-limb add and rejects secret rodata index" {
+    provide { std.sys.Host, MwCert } {
+        let src = std.sys.Fs.read_text("../examples/lean_spec_demo/demo.mlw")?
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        x86_ct_verdict(c.ir, xm, "add256", 3, true)?
+        x86_ct_verdict(c.ir, xm, "html_classify", 1, false)?
+        let masked = src.replace("html_classify(c:u8)", "html_classify(c:u64)").replace("html_class[u64(c)]", "html_class[c & 255]")
+        let digital = mallow.ir.compile_to_ir(masked, .None)
+        assert digital.diags.is_empty()
+        let machine = mallow.emit.lower_to_x86(digital.ir, analyze_callgraph(digital.ir, 0))?
+        x86_ct_verdict(digital.ir, machine, "html_classify", 1, false)?
+        let paeth = mallow.ir.compile_to_ir(std.sys.Fs.read_text("../examples/paeth_select.mlw")?, .None)
+        assert paeth.diags.is_empty()
+        let select = mallow.emit.lower_to_x86(paeth.ir, analyze_callgraph(paeth.ir, 0))?
+        x86_ct_verdict(paeth.ir, select, "paeth", 7, true)?
+    }
+}
+
+test "MWP1 x86 par for proves both par_bands guards and rejects zero width or too little scratch" {
+    provide { std.sys.Host, MwCert } {
+        let simple = mallow.ir.compile_to_ir("""
+            target x86_64;
+            proc touch(i:u64, b:mut slice<u8>) { if b.len > 0 { b[0] = u8(i); } }
+            export proc paint(width:u64, data:mut slice<u8>) {
+              if width > 0 { par for b in chunks(data, width) { touch(b.index, b.slice); } }
+            }
+            """, .None)
+        assert simple.diags.is_empty()
+        let plain = mallow.emit.lower_to_x86(simple.ir, analyze_callgraph(simple.ir, 0))?
+        assert check_both(simple.ir, plain)? is .Ok
+        let src = std.sys.Fs.read_text("../tests/corpus/par_bands.mlw")?
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        assert check_both(c.ir, xm)? is .Ok
+        let policy = public_policy_wire(c.ir)
+        let found = false
+        for j in 0..xm.procs.len() {
+            if xm.procs[j].name != "draw" { continue }
+            let .Safe(original) = xm.procs[j].body.clone() else { assert false; return }
+            for width in [0i64, 2] {
+                let body = original.clone()
+                for i in 0..body.len() {
+                    if body[i] is .MovImm { w, dst: .Rdi, imm: 4 } {
+                        // Leave the guard at ceil(n/4) but change the actual dispatch word.
+                        body[i] = .MovImm { w, dst: .Rdi, imm: width }
+                        found = true
+                    }
+                }
+                xm.procs[j].body = .Safe(move body)
+                let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
+                let elf = mallow.emit.emit_x86_elf64(xm)?
+                assert check_cert_wire_inproc(policy, cert.cert_wire) is .Rejected
+                let verdict = check_object_wire_inproc(policy, cert.cert_wire, elf)
+                assert verdict is .Rejected && mach_check_error(verdict).contains("par for")
+            }
+        }
+        assert found
+    }
+}

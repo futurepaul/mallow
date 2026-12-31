@@ -1,4 +1,7 @@
 import MallowCert.Wire
+import MallowCert.X86.Policy
+import MallowCert.X86.Chunks
+import MallowCert.X86.CtSound
 
 /-! Canonical relocatable x86-64 objects. Check the file before linking.
     The correspondence is to the existing Mach projection and its safety
@@ -883,12 +886,28 @@ private def inspectObject (p : PublicPolicy) (m : WireMachModule) (elf : ByteArr
 def validateElfAgainstModule (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : Bool :=
   (inspectObject p m elf).getD false
 
+def checkCT (p : X86Policy) (m : WireMachModule) : Bool :=
+  p.attributes.all fun row =>
+    match row.mask with
+    | none => true
+    | some mask => m.procs.any fun b => b.name == row.name && b.exported &&
+        checkX86ConstTime (b.toBundle m).prog (X86.Ct.hints b) mask
+
+def checkX86Module (p : X86Policy) (m : WireMachModule) : Bool :=
+  checkModuleWithPolicy p.base.toPublicPolicy m.toProgramModule && checkSandbox p.base m &&
+    Chunks.check p.base.toPublicPolicy m.toProgramModule && checkCT p m
+
+def certifyX86WireWithPolicy (policy wire : ByteArray) : UInt32 :=
+  match decodeX86Policy policy, decodeWireMachModule wire with
+  | some p, some m => if checkX86Module p m then 0 else 1
+  | _, _ => 2
+
 def checkObjectWithPolicy (policyBytes wireBytes elfBytes : ByteArray) : UInt32 :=
-  match decodeModulePolicy policyBytes, decodeWireMachModule wireBytes with
+  match decodeX86Policy policyBytes, decodeWireMachModule wireBytes with
   | some p, some m =>
-    match inspectObject p.toPublicPolicy m elfBytes with
+    match inspectObject p.base.toPublicPolicy m elfBytes with
     | none => 2
-    | some valid => if valid && checkModuleWithPolicy p.toPublicPolicy m.toProgramModule && checkSandbox p m then 0 else 1
+    | some valid => if valid && checkX86Module p m then 0 else 1
   | none, _ | some _, none => 2
 
 /-- Each certified body has an exact byte slice and an exact contiguous
@@ -915,7 +934,7 @@ def ObjectCorrespondence (p : PublicPolicy) (m : WireMachModule) (elf : ByteArra
     elf.extract t.symOffset t.strOffset = t.table.entries ∧
     elf.extract t.strOffset t.namesOffset = t.table.strings ∧
     elf.extract t.namesOffset t.fileSize = sectionNames ∧
-    (∀ b ∈ m.procs, ProcCorrespondence m elf t b) ∧
+    ((∀ b ∈ m.procs, ProcCorrespondence m elf t b) ∧ checkModuleWithPolicy p m.toProgramModule = true) ∧
     ModulePolicySound p m.toProgramModule
 
 theorem checkObjectWithPolicy_sound {p : PublicPolicy} {wm : WireMachModule} {elf : ByteArray}
@@ -931,7 +950,7 @@ theorem checkObjectWithPolicy_sound {p : PublicPolicy} {wm : WireMachModule} {el
     | some t =>
       simp only [hs, Option.bind_eq_bind, Option.bind_some, pure, Option.getD, ht, matchesFile, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at valid
       obtain ⟨⟨⟨⟨⟨⟨eq, size⟩, ro⟩, syms⟩, strs⟩, names⟩, all⟩ := valid
-      refine ⟨t, ht, eq ▸ hs, size, ro, syms, strs, names, ?_, checkModuleWithPolicy_sound safe⟩
+      refine ⟨t, ht, eq ▸ hs, size, ro, syms, strs, names, ⟨?_,safe⟩, checkModuleWithPolicy_sound safe⟩
       intro b hb
       have h := all (b, X86.encodeProc b) (List.mem_map.mpr ⟨b, hb, rfl⟩)
       cases he : X86.encodeProc b <;> cases hp : t.positions[b.name]? <;>
@@ -944,37 +963,67 @@ theorem checkObjectWithPolicy_sound {p : PublicPolicy} {wm : WireMachModule} {el
       obtain ⟨j, hj, rfl⟩ := Array.mem_iff_getElem.mp hi
       exact wf j hj
 
-/-- Keep the decoded extension and the same module witness used for ELF
-    correspondence. Both the ordinary and sandbox checks must succeed. -/
-theorem checkObject_sandbox {pb wb elf : ByteArray}
+/-- All checks use one decoded policy, machine projection and ELF witness. -/
+theorem checkObject_extended {pb wb elf : ByteArray}
     (ok : checkObjectWithPolicy pb wb elf = 0) :
-    ∃ p wm, decodeModulePolicy pb = some p ∧ decodeWireMachModule wb = some wm ∧
-      ObjectCorrespondence p.toPublicPolicy wm elf ∧ checkSandbox p wm = true ∧
-      checkModuleWithPolicy p.toPublicPolicy wm.toProgramModule = true := by
+    ∃ p wm, decodeX86Policy pb = some p ∧ decodeWireMachModule wb = some wm ∧
+      ObjectCorrespondence p.base.toPublicPolicy wm elf ∧ checkSandbox p.base wm = true ∧
+      checkModuleWithPolicy p.base.toPublicPolicy wm.toProgramModule = true ∧
+      Chunks.check p.base.toPublicPolicy wm.toProgramModule = true ∧ checkCT p wm = true := by
   unfold checkObjectWithPolicy at ok
   split at ok
   · rename_i p wm hp hm
-    cases hv : inspectObject p.toPublicPolicy wm elf with
+    cases hv : inspectObject p.base.toPublicPolicy wm elf with
     | none => simp [hv] at ok
     | some valid =>
       simp only [hv] at ok
       split at ok
       · rename_i both
-        obtain ⟨base, sandbox⟩ := Bool.and_eq_true_iff.mp both
-        obtain ⟨hv', safe⟩ := Bool.and_eq_true_iff.mp base
+        simp only [checkX86Module,Bool.and_eq_true] at both
+        obtain ⟨hv',⟨⟨⟨safe,sandbox⟩,chunks⟩,ct⟩⟩ := both
         exact ⟨p, wm, hp, hm, checkObjectWithPolicy_sound
-          (by simp [validateElfAgainstModule, hv, hv']) safe, sandbox, safe⟩
+          (by simp [validateElfAgainstModule, hv, hv']) safe, sandbox, safe, chunks, ct⟩
       · contradiction
   · contradiction
   · contradiction
 
-/-- A successful FFI result carries both decoding witnesses. -/
+theorem checkObject_sandbox {pb wb elf : ByteArray}
+    (ok : checkObjectWithPolicy pb wb elf = 0) :
+    ∃ p wm, (decodeX86Policy pb).map X86Policy.base = some p ∧ decodeWireMachModule wb = some wm ∧
+      ObjectCorrespondence p.toPublicPolicy wm elf ∧ checkSandbox p wm = true ∧
+      checkModuleWithPolicy p.toPublicPolicy wm.toProgramModule = true := by
+  obtain ⟨p, wm, hp, hm, corr, sandbox, safe, _⟩ := checkObject_extended ok
+  exact ⟨p.base,wm,by simp [hp],hm,corr,sandbox,safe⟩
+
+/-- A successful FFI result carries both decoding witnesses. Legacy public
+    policies retain their original interpretation (including TV proofs). -/
 theorem checkObjectWithPolicy_status_sound {pb wb elf : ByteArray}
     (ok : checkObjectWithPolicy pb wb elf = 0) :
-    ∃ p wm, decodePublicPolicy pb = some p ∧ decodeWireMachModule wb = some wm ∧
-      ObjectCorrespondence p wm elf := by
-  obtain ⟨p, wm, hp, hm, corr, _⟩ := checkObject_sandbox ok
-  exact ⟨p.toPublicPolicy, wm, by simp [decodePublicPolicy, hp], hm, corr⟩
+    ∃ p wm, (decodePublicPolicy pb <|> (decodeX86Policy pb).map (·.base.toPublicPolicy)) = some p ∧
+      decodeWireMachModule wb = some wm ∧ ObjectCorrespondence p wm elf := by
+  obtain ⟨p, wm, hp, hm, corr, _⟩ := checkObject_extended ok
+  refine ⟨p.base.toPublicPolicy, wm, ?_, hm, corr⟩
+  cases old : decodeModulePolicy pb with
+  | none => simp [decodePublicPolicy,old,hp]
+  | some base =>
+    simp [decodeX86Policy,old] at hp
+    subst p
+    simp [decodePublicPolicy,old]
+
+/-- For every reachable caller state (including states after arbitrary
+    interference), the actual ABI words satisfy the worker partition,
+    scratch and certified-worker obligations. -/
+theorem checkObjectWithPolicy_par_for_sound {pb wb elf : ByteArray}
+    (ok : checkObjectWithPolicy pb wb elf = 0) :
+    ∃ p wm, decodeX86Policy pb = some p ∧ decodeWireMachModule wb = some wm ∧
+      ObjectCorrespondence p.base.toPublicPolicy wm elf ∧
+      ∀ b ∈ wm.toProgramModule.procs, ∀ s, LocalPath b s → AtInvariant b s →
+        ∀ name io args tailCall result,
+          b.prog[s.pc]? = some (.callSafe name io args tailCall result) →
+          name.startsWith "mw_par_for_" → Chunks.ValidCall p.base.toPublicPolicy wm.toProgramModule s name := by
+  obtain ⟨p,wm,hp,hm,corr,_,base,chunks,_⟩ := checkObject_extended ok
+  exact ⟨p,wm,hp,hm,corr,fun _ member _ path inv _ _ _ _ _ ins par =>
+    Chunks.check_sound base chunks member path inv ins par⟩
 
 /-- The bound uses the actual source-named ABI word and counts decoded
     machine instructions, including the final return. -/
@@ -988,7 +1037,7 @@ theorem bounded_object_terminates {pb wb elf : ByteArray} {p : ModulePolicy}
         ReturnsWithin (b.insns.map (·.toInsn)) b.cert.maxRid
           (((s.regs.get r).toNat + 1) * b.insns.size) s := by
   obtain ⟨p', m, hp, hm, corr, sandbox, _⟩ := checkObject_sandbox ok
-  rw [policy] at hp
+  simp only [decodeX86Policy,policy,Option.map_some] at hp
   cases hp
   have h := List.all_eq_true.mp (Bool.and_eq_true_iff.mp sandbox).2 x member
   simp only [checkProcPolicy, fuel, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at h
@@ -1015,7 +1064,7 @@ theorem ObjectCorrespondence.export_safe {p : PublicPolicy} {m : WireMachModule}
   rw [bound] at run
   rw [m.toProgramModule_eq] at mem
   obtain ⟨b, hb, rfl⟩ := List.mem_map.mp mem
-  exact ⟨t, b, ht, hb, name, ex, code b hb, run⟩
+  exact ⟨t, b, ht, hb, name, ex, code.1 b hb, run⟩
 
 namespace Elf
 open X86
@@ -1370,7 +1419,7 @@ theorem bounded_export_terminates {pb wb elf : ByteArray} {p : ModulePolicy}
           (((s.regs.get r).toNat + 1) * b.insns.size) s := by
   obtain ⟨m, b, hm, corr, hb, name, run⟩ := bounded_object_terminates policy ok fuel rfl
   obtain ⟨p', m', hp, hm', _, _, base⟩ := checkObject_sandbox ok
-  rw [policy] at hp
+  simp only [decodeX86Policy,policy,Option.map_some] at hp
   rw [hm] at hm'
   cases hp
   cases hm'
@@ -1383,11 +1432,81 @@ theorem bounded_export_terminates {pb wb elf : ByteArray} {p : ModulePolicy}
   simp only [certifyModule, Bool.and_eq_true, decide_eq_true_eq] at distinct
   have eq := uniqueProcName distinct.1.1.1 mem he (name.trans ename.symm)
   subst entry
-  refine ⟨m, t, b, hm, planOk, hb, name, ex, code b hb, ?_⟩
+  refine ⟨m, t, b, hm, planOk, hb, name, ex, code.1 b hb, ?_⟩
   intro s words abi
   have inv := (valid s words abi).2
   rw [abi.pc] at inv
   exact run s abi.pc inv
+
+/-- The environment can replace every plain shared region before each
+    machine instruction. The proof is uniform in the entry grants, including
+    read-only ones. It follows the actual module stack through nested calls. -/
+theorem ObjectCorrespondence.export_safe_concurrent {p : PublicPolicy} {m : WireMachModule} {elf : ByteArray}
+    (ok : ObjectCorrespondence p m elf) {x : ExportPolicy} (hx : x ∈ p.exports) :
+    ∃ t b, plan p m (parts m) = some t ∧ b ∈ m.procs ∧ b.name = x.name ∧ b.exported = true ∧
+      ProcCorrespondence m elf t b ∧
+      ∀ s words, PolicyEntry p x b.cert.maxRid s words →
+        let entry := b.toBundle m
+        (∀ specs n, ConcurrentSafe m.toProgramModule entry s (sharedRegion specs s.mem) n
+          {cur := entry, active := s}) ∧
+        (∀ depth, StackUse m.toProgramModule entry s depth →
+          depth ≤ b.totalStackBound ∧ b.totalStackBound ≤ m.stackBound) := by
+  obtain ⟨t,ht,_,_,_,_,_,_,⟨code,base⟩,_⟩ := ok
+  obtain ⟨entry,mem,name,ex,inv⟩ := policyEntry_invariant base hx
+  have cert := (Bool.and_eq_true_iff.mp base).2
+  have orig := mem
+  rw [m.toProgramModule_eq] at mem
+  obtain ⟨b,hb,rfl⟩ := List.mem_map.mp mem
+  refine ⟨t,b,ht,hb,name,ex,code b hb,?_⟩
+  intro s words abi
+  have h := inv s words abi
+  refine ⟨fun _ n => Concurrent.safe cert orig h abi.pc _ n,fun depth use => ?_⟩
+  have bound := certifyModule_stack cert use orig h.1 h.2
+  rw [show m.toProgramModule.stackBound = m.stackBound by rw [m.toProgramModule_eq]] at bound
+  exact bound
+
+theorem checkObjectWithPolicy_concurrent_sound {pb wb elf : ByteArray}
+    (ok : checkObjectWithPolicy pb wb elf = 0) {p : X86Policy} (policy : decodeX86Policy pb = some p)
+    {x : ExportPolicy} (hx : x ∈ p.base.exports) :
+    ∃ m t b, decodeWireMachModule wb = some m ∧ plan p.base.toPublicPolicy m (parts m) = some t ∧
+      b ∈ m.procs ∧ b.name = x.name ∧ b.exported = true ∧ ProcCorrespondence m elf t b ∧
+      ∀ s words, PolicyEntry p.base.toPublicPolicy x b.cert.maxRid s words →
+        let entry := b.toBundle m
+        ∀ n, ConcurrentSafe m.toProgramModule entry s (sharedRegion (p.regions x.name) s.mem) n
+          {cur := entry, active := s} := by
+  obtain ⟨p',m,hp,hm,corr,_⟩ := checkObject_extended ok
+  rw [policy] at hp; cases hp
+  obtain ⟨t,b,ht,hb,name,ex,code,run⟩ := corr.export_safe_concurrent hx
+  exact ⟨m,t,b,hm,ht,hb,name,ex,code,fun s words abi => (run s words abi).1 _⟩
+
+/-- Bind the CT graph and operand metadata to the very same instruction
+    array whose encoding, relocations, public ABI and safety were checked. -/
+theorem checkObjectWithPolicy_const_time_sound {pb wb elf : ByteArray}
+    (ok : checkObjectWithPolicy pb wb elf = 0) {p : X86Policy} (policy : decodeX86Policy pb = some p)
+    {row : X86Attributes} (member : row ∈ p.attributes) {mask : Nat} (bits : row.mask = some mask)
+    {x : ExportPolicy} (hx : x ∈ p.base.exports) (nm : x.name = row.name) :
+    ∃ m t b, decodeWireMachModule wb = some m ∧ plan p.base.toPublicPolicy m (parts m) = some t ∧
+      b ∈ m.procs ∧ b.name = x.name ∧ b.exported = true ∧ ProcCorrespondence m elf t b ∧
+      ∀ s u words words', PolicyEntry p.base.toPublicPolicy x b.cert.maxRid s words →
+        PolicyEntry p.base.toPublicPolicy x b.cert.maxRid u words' → X86.Ct.PublicInputs mask s u →
+        X86.Ct.Noninterference (b.toBundle m) (X86.Ct.hints b) mask s u := by
+  obtain ⟨p',m,hp,hm,corr,_,base,_,ct⟩ := checkObject_extended ok
+  rw [policy] at hp; cases hp
+  obtain ⟨t,ht,_,_,_,_,_,_,⟨code,_⟩,_⟩ := corr
+  have check := List.all_eq_true.mp ct row member
+  simp only [bits,List.any_eq_true,Bool.and_eq_true,beq_iff_eq] at check
+  obtain ⟨b,hb,⟨name,ex⟩,checked⟩ := check
+  obtain ⟨entry,he,ename,_,valid⟩ := policyEntry_invariant base hx
+  have mem : b.toBundle m ∈ m.toProgramModule.procs := by
+    rw [m.toProgramModule_eq]; exact List.mem_map_of_mem hb
+  have safe := (Bool.and_eq_true_iff.mp base).2
+  simp only [certifyModule,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true] at safe
+  have eq := uniqueProcName safe.1.1.1 mem he ((name.trans nm.symm).trans ename.symm)
+  subst entry
+  refine ⟨m,t,b,hm,ht,hb,name.trans nm.symm,ex,code b hb,?_⟩
+  intro s u words words' left right agree
+  exact x86_const_time_sound (safe.2 _ mem).1.1 checked
+    (valid s words left) (valid u words' right) left.pc right.pc agree
 
 /-- A hermetic ELF has only read-only statics, no imports and no I/O bodies.
     From every valid source ABI entry, every finite execution prefix is
@@ -1406,7 +1525,7 @@ theorem hermetic_policy_sound {pb wb elf : ByteArray} {p : ModulePolicy}
         ∀ s words, PolicyEntry p.toPublicPolicy x b.cert.maxRid s words →
           ∀ n, GuestRuns m n b s := by
   obtain ⟨p', wm, hp, hm, corr, sandbox, base⟩ := checkObject_sandbox ok
-  rw [policy] at hp
+  simp only [decodeX86Policy,policy,Option.map_some] at hp
   cases hp
   have safe := (Bool.and_eq_true_iff.mp base).2
   have h := (Bool.and_eq_true_iff.mp sandbox).1

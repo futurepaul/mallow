@@ -108,6 +108,7 @@ priv fn arm64_branch(insn: mallow.isa.Arm64Insn, d: i64) -> mallow.isa.Arm64Insn
         .BCond { c, .. } => .BCond { c, delta: arm64_delta(d, 19)? }
         .Cbz { w, n, .. } => .Cbz { w, n, delta: arm64_delta(d, 19)? }
         .Cbnz { w, n, .. } => .Cbnz { w, n, delta: arm64_delta(d, 19)? }
+        .Tb { nonzero, n, bit, .. } => .Tb { nonzero, n, bit, delta: arm64_delta(d, 14)? }
         .Tbnz63 { n, .. } => .Tbnz63 { n, delta: arm64_delta(d, 14)? }
         _ => fail ElfEmitError { message: "label on an A64 instruction that is not a branch" }
     }
@@ -2100,8 +2101,21 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                 b.code.label(mnemonic.replace(":", ""))
                 return
             }
+            // Object emission has the complete target feature set, including
+            // for raw assembly procedures. A missing feature must fail link.
+            let feature = match mnemonic {
+                "aese" | "aesmc" => "aes"
+                "pmull" | "pmull2" => "pmull"
+                "sha256h" | "sha256h2" | "sha256su0" | "sha256su1" => "sha2"
+                _ => ""
+            }
+            if !feature.is_empty() && !b.index.has_feature(feature) {
+                b.code.verbatim(".error \"$mnemonic requires target feature +$feature\"")
+                return
+            }
             // The inline parser separates immediate and NEON arrangement tokens.
-            let args = operands.map { x => x.replace("# ", "#").replace("#- ", "#-").replace("] !", "]!").replace(".16 b", ".16b").replace(".4 s", ".4s") }
+            let args = operands.map { x => x.replace("# ", "#").replace("#- ", "#-").replace("] !", "]!").replace(".16 b", ".16b").replace(".4 s", ".4s")
+                .replace(".1 q", ".1q").replace(".1 d", ".1d").replace(".2 d", ".2d") }
             if mallow.isa.parse_arm64_asm(mnemonic, args) is .Some(a) {
                 if a.label is .Some(label) { b.code.jump(a.insn.clone(), label) } else { b.code.push(a.insn.clone()) }
             } else {
@@ -2171,4 +2185,37 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
             b.code.verbatim(".error \"unsupported MwIr operation for arm64\"")
         }
     }
+}
+
+/// Opt into the Lean timing check independently of the object and certificate.
+/// Each procedure name maps to a bitmap in source parameter order. Marking
+/// a pointer or slice protects the bytes, leaving the address and length public.
+/// Bit 31 of the ABI bitmap conservatively groups all caller stack arguments.
+priv fn emit_arm64_ct_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format,
+    masks: Map<str, u64>) -> Vec<u8> fails { ElfEmitError } {
+    let policy = emit_arm64_policy_from_ir(ir, format)?
+    policy[4] = policy[4] | 128
+    let count = 0u64
+    for pr in ir.procs {
+        if pr.kind is .Gpu { continue }
+        let .Some(mask) = masks.get_cloned(pr.name) else {
+            fail ElfEmitError { message: "missing ARM64 constant-time mask for '${pr.name}'" }
+        }
+        let params = arm64_params(pr, format is .MachO64)
+        require_encoding(params.len() <= 64 && (params.len() == 64 || (mask >> params.len()) == 0),
+            "invalid ARM64 constant-time parameter mask for '${pr.name}'")?
+        let bits = 0u64
+        for j in 0..params.len() {
+            if mask & (1u64 << j) == 0 { continue }
+            let bit = match params[j].loc {
+                .StackArg(_) => 31u64
+                .Reg(r) => r.to_u64() + if arm64_is_fp_ty(params[j].ty) { 32u64 } else { 0u64 }
+            }
+            bits = bits | (1u64 << bit)
+        }
+        policy.push_u64_le(bits)
+        count += 1
+    }
+    require_encoding(count == masks.len(), "constant-time mask for unknown ARM64 procedure")?
+    policy
 }

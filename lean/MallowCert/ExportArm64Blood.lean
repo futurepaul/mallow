@@ -9,12 +9,13 @@ namespace MallowCert.ExportArm64
 open Lean Meta Arm64
 
 private def types := [``Arm64Reg, ``Arm64VReg, ``Arm64Cond, ``Arm64Width, ``Alu, ``Ext, ``Neon,
-  ``BitOp, ``Vec8, ``Offset, ``Access, ``ScalarFP, ``FPUnary, ``FPExpr, ``Arm64Insn]
+  ``Crypto2, ``Crypto3, ``Carry, ``BitOp, ``Vec8, ``Offset, ``Access, ``ScalarFP, ``FPUnary, ``FPExpr, ``Arm64Insn]
 
 /-- Definitions in dependency order, with the visibility of their Blood form. -/
 private def functions := [
   (``Arm64Reg.code, true), (``Arm64VReg.code, true), (``Arm64Cond.code, true), (``Arm64Width.sf, false),
   (``Arm64Width.bits, true), (``Arm64Width.ft, false), (``Alu.opcode, false), (``Alu.shift, false), (``Ext.opcode, false),
+  (``Crypto2.opcode, false), (``Crypto3.opcode, false), (``Carry.opcode, false),
   (``Neon.opcode, false), (``BitOp.opcode, false), (``Vec8.opcode, false), (``Offset.encode, false), (``Access.opcode, false), (``ScalarFP.opcode, false),
   (``FPUnary.opcode, false), (``FPExpr.encode, false), (``Arm64.r3, false), (``Arm64.wide, false),
   (``encodeArm64, false), (``Offset.valid, false), (``Arm64Insn.valid, false)]
@@ -238,6 +239,10 @@ pub fn Arm64Insn.encode(x: Arm64Insn) -> Option<u32> {
     if x.fits() && x.valid() { .Some(arm64_word(x)) } else { .None }
 }",
     ← nameFn ``Arm64Reg, ← nameFn ``Arm64Cond, ← nameFn ``Alu, ← nameFn ``Ext, ← nameFn ``Neon, ← nameFn ``BitOp, ← nameFn ``Vec8,
+    ← nameFn ``Crypto2, ← nameFn ``Crypto3, ← nameFn ``Carry,
+    ← lookup ``Crypto2 "arm64_crypto2" "name" "str" quoted,
+    ← lookup ``Crypto3 "arm64_crypto3" "name" "str" quoted,
+    ← lookup ``Carry "arm64_carry" "name" "str" quoted,
     ← nameFn ``Access, ← nameFn ``ScalarFP,
     ← lookup ``Arm64Reg "arm64_reg" "n" "u8" number, ← lookup ``Arm64VReg "arm64_vreg" "n" "u8" number,
     ← lookup ``Arm64Cond "arm64_cond" "name" "str" quoted, ← lookup ``Alu "arm64_alu" "name" "str" quoted,

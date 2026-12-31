@@ -278,6 +278,7 @@ def entrySymbol (p : Arm64Policy) (o : ObjectSpec) : Bool := Id.run do
 def policies (p : Arm64Policy) (o : ObjectSpec) : List Arm64Policy :=
   if p.targets.isEmpty then [p] else
   let targets := p.targets.map fun q =>
+    let q := { q with privMask := p.privMask ||| q.privMask, constTime := p.constTime || q.constTime }
     match o.symbols.find? (·.name == q.name) with
     | some s => {q with start := s.value/4, stop := (s.value+s.size)/4}
     | none => q
@@ -318,5 +319,22 @@ theorem arm64_checkObject_sound {f p cert o bytes}
   refine ⟨entry,canonicalFile,parsed,?_⟩
   intro q hq im e code wf layout he
   exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he
+
+/-- Opt-in proof for the exact text and symbol extents in either container.
+    The same decoded array supplies the safety and timing invariants. -/
+theorem arm64_checkObject_const_time_sound {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) {q} (hq : q ∈ policies p o)
+    (ct : q.requiresCT = true) {im : Image} {s t : State} (code : im.code = o.code)
+    (wf : MemWF im) (layout : Layout im) (hs : Entry q im s) (ht : Entry q im t)
+    (agree : Ct.PublicInputs q im s t) :
+    canonical f o = some bytes ∧ (∃ parsed, parse f bytes = some parsed ∧ WordMatch bytes parsed o) ∧
+    Ct.Noninterference q im s t := by
+  obtain ⟨_,file,⟨parsed,hp,_,_,hw⟩,_⟩ := arm64_checkObject_sound ok
+  have certified : arm64_certify q cert im.code = true := by
+    rw [code]
+    exact module_checked (Bool.and_eq_true_iff.mp ok).2 hq
+  have checked := (Bool.and_eq_true_iff.mp certified).1
+  simp only [checkProc,ct,Bool.not_true,Bool.false_or,Bool.and_eq_true] at checked
+  exact ⟨file,⟨parsed,hp,hw⟩,arm64_const_time_sound certified checked.1.2 wf layout hs ht agree⟩
 
 end MallowCert.Arm64

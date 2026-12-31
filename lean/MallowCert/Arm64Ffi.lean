@@ -3,17 +3,13 @@ import MallowCert.WireReader
 
 namespace MallowCert.Arm64
 
-private def vecRegs : List Arm64VReg :=
-  [.v0,.v1,.v2,.v3,.v4,.v5,.v6,.v7,.v8,.v9,.v10,.v11,.v12,.v13,.v14,.v15,
-   .v16,.v17,.v18,.v19,.v20,.v21,.v22,.v23,.v24,.v25,.v26,.v27,.v28,.v29,.v30,.v31]
-
 private def conds : List Arm64Cond :=
   [.eq,.ne,.hs,.lo,.mi,.pl,.vs,.vc,.hi,.ls,.ge,.lt,.gt,.le]
 
 /-- Reuse the encoder as the final opcode and reserved-bit check. The
     register-31 interpretation is specific to each candidate. No fallback
     for unknown words or relocation placeholders. -/
-def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
+private def decodeBase (word : UInt32) : Option Arm64Insn := Id.run do
   let bits := fun (start : Nat) => word.toNat >>> start
   let g := fun (start : Nat) => (regs[(bits start) % 32]?).getD .xzr
   let x := fun (start : Nat) => if g start == .sp then Arm64Reg.xzr else g start
@@ -35,6 +31,7 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
     .movk w d (bits 5).toUInt16 (BitVec.ofNat 2 (bits 21)),
     .mvn w d m, .bitOne false d n, .bitOne true d n, .tstByte n, .tst w n m,
     .brk (bits 5).toUInt16, .tbnz63 d (BitVec.ofNat 14 (bits 5)),
+    .tb (bits 24 % 2 == 1) d (BitVec.ofNat 6 (bits 19 % 32 + 32 * bits 31)) (BitVec.ofNat 14 (bits 5)),
     .adjustSP false m, .adjustSP true m,
     .movz w d (bits 5).toUInt16 (BitVec.ofNat 2 (bits 21)),
     .cmp w n m, .cmpImm w (g 5) imm, .csel w d n m (cc (bits 12)),
@@ -68,10 +65,50 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
     [Vec8.cnt,.addv].map (fun op => .vec8 op (v 0) (v 5))
   return candidates.find? fun i => encodeArm64 i == word && i.valid
 
+/-- SUBS XZR,Xn,Xm is CMP. Preserve the comparison facts used by
+    the existing branch refinement and bounds proofs. -/
+def preferCompare : Arm64Insn → Arm64Insn
+  | .carry .subs .xzr n m => .cmp .w64 n m
+  | i => i
+
+private theorem preferCompare_sound {i : Arm64Insn} (ok : i.valid = true) :
+    encodeArm64 (preferCompare i) = encodeArm64 i ∧ (preferCompare i).valid = true := by
+  unfold preferCompare
+  split
+  · simp [Arm64Insn.valid] at ok
+    exact ⟨rfl,by simp [Arm64Insn.valid,Ne.symm ok.1,Ne.symm ok.2]⟩
+  · exact ⟨rfl,ok⟩
+
+def decodeArm64Word (word : UInt32) : Option Arm64Insn :=
+  match decodeExtension word with
+  | some i => some (preferCompare i)
+  | none => decodeBase word
+
 /-- A decoded instruction re-encodes to exactly the checked word. -/
 theorem decode_sound {word : UInt32} {i : Arm64Insn} (h : decodeArm64Word word = some i) :
     encodeArm64 i = word ∧ i.valid = true := by
-  simpa using List.find?_some h
+  unfold decodeArm64Word at h
+  split at h
+  · cases h
+    rename_i he
+    unfold decodeExtension at he
+    have info := (Option.filter_eq_some_iff.mp he).2
+    simp only [Bool.and_eq_true,beq_iff_eq] at info
+    obtain ⟨enc,valid⟩ := preferCompare_sound info.2
+    exact ⟨enc.trans info.1,valid⟩
+  · simpa using List.find?_some h
+
+theorem decode_crypto2 (op d n) :
+    decodeArm64Word (encodeArm64 (.crypto2 op d n)) = some (.crypto2 op d n) := by
+  simp [decodeArm64Word,crypto2_roundtrip,preferCompare]
+
+theorem decode_crypto3 (op d n m) :
+    decodeArm64Word (encodeArm64 (.crypto3 op d n m)) = some (.crypto3 op d n m) := by
+  simp [decodeArm64Word,crypto3_roundtrip,preferCompare]
+
+theorem decode_carry (op d n m) (hd : d ≠ .sp) (hn : n ≠ .sp) (hm : m ≠ .sp) :
+    decodeArm64Word (encodeArm64 (.carry op d n m)) = some (preferCompare (.carry op d n m)) := by
+  simp [decodeArm64Word,carry_roundtrip op d n m hd hn hm]
 
 /-- Top opcode byte. It separates BRK from every candidate tried before it. -/
 private def top (x : UInt32) : Nat := x.toNat >>> 24
@@ -129,7 +166,10 @@ theorem brk_roundtrip (k : UInt16) :
         rest.find? (fun i => encodeArm64 i == encodeArm64 (.brk k) && i.valid) := by
     have : encodeArm64 i ≠ encodeArm64 (.brk k) := fun eq => h (eq ▸ top_brk k)
     simp [this]
-  unfold decodeArm64Word
+  have skipExt : decodeExtension (encodeArm64 (.brk k)) = none := by
+    simp [decodeExtension, show (encodeArm64 (.brk k)).toNat >>> 24 = 0xd4 from top_brk k]
+  simp only [decodeArm64Word, skipExt]
+  unfold decodeBase
   simp only [Id.run, pure, List.cons_append]
   iterate 10 refine (skip (by simp [top_earlier])).trans ?_
   rw [brk_imm, List.find?_cons_of_pos (by simp [Arm64Insn.valid])]
@@ -138,6 +178,10 @@ theorem brk_roundtrip (k : UInt16) :
    counts except where indicated. The policy and certificate are separate.
    A6P1: format:u8, entry, stack:u32, slices:[base,count,stride,write],
          bounds:[id,lo:u64,hi:u64,value:u64,mask:u64].
+   Set bit 7 of the format byte to opt into constant-time checking. In
+   this form only, the original policy body is followed by one u64 privMask
+   per procedure in declaration order (one mask for a single entry).
+   No certificate can set this option.
    A6C1: words:[u32] (u32 count), symbols:[name,public,offset:u32,size:u32],
          cuts:[pc:u32,index,keep:[reg]]. PCs are word indices, symbol offsets
          and sizes are bytes.
@@ -235,9 +279,7 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
   let some first := targets.find? (·.exported) | failure
   return (f,{name := first.name, stackBytes := first.stackBytes,targets := targets.reverse,globals})
 
-private def policyFields : WireDecode (Format × Arm64Policy) := do
-  guard ((← u32) == 0x31503641)
-  let tag ← byte
+private def policyBody (tag : UInt8) : WireDecode (Format × Arm64Policy) := do
   if 2 ≤ tag && tag ≤ 5 then return ← moduleFields (if tag % 2 == 0 then .elf else .macho) (tag ≥ 4)
   let f ← match tag with
     | 0 => pure Format.elf
@@ -261,6 +303,16 @@ private def policyFields : WireDecode (Format × Arm64Policy) := do
     guard (iv.lo ≤ iv.hi && tn.val &&& tn.mask == 0 && !(limits.any (·.1 == id)))
     limits := (id,iv,tn) :: limits
   return (f,{name,stackBytes,slices,bounds := fun i => (limits.lookup i).getD (.full,.unknown)})
+
+private def policyFields : WireDecode (Format × Arm64Policy) := do
+  guard ((← u32) == 0x31503641)
+  let raw ← byte
+  let (f,p) ← policyBody (raw &&& 127)
+  if raw < 128 then return (f,p)
+  if p.targets.isEmpty then return (f,{p with constTime := true,privMask := (← u64).toNat})
+  let targets ← p.targets.mapM fun q => do
+    return {q with constTime := true,privMask := (← u64).toNat}
+  return (f,{p with targets})
 
 private def relocated (w : UInt32) (kind : UInt8) (sym : Symbol) : Option Arm64Insn := do
   let d ← regs[w.toNat % 32]?
@@ -364,6 +416,20 @@ theorem checkArm64ObjectStatus_sound {policy cert bytes}
     · contradiction
   · contradiction
 
+/-- The FFI checks the bitmap in the independent policy and the word
+    stream decoded from the certificate against the supplied file. -/
+theorem checkArm64ObjectStatus_const_time {policy cert bytes f p o c}
+    (ok : checkArm64ObjectStatus policy cert bytes = 0)
+    (hp : decodeArm64Policy policy = some (f,p)) (hc : decodeArm64Cert cert = some (o,c))
+    {q} (hq : q ∈ policies p o) (ct : q.requiresCT = true) {im : Image} {s t : State}
+    (code : im.code = o.code) (wf : MemWF im) (layout : Layout im) (hs : Entry q im s)
+    (ht : Entry q im t) (agree : Ct.PublicInputs q im s t) : Ct.Noninterference q im s t := by
+  simp only [checkArm64ObjectStatus,hp,hc] at ok
+  split at ok
+  · rename_i accepted
+    exact (arm64_checkObject_const_time_sound accepted hq ct code wf layout hs ht agree).2.2
+  · contradiction
+
 @[export mw_lean_explain_arm64_object]
 def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
   let some (f,p) := decodeArm64Policy policy | return "arm64 policy decode: malformed A6P1"
@@ -390,6 +456,8 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
   for p in policies p o do
     if !zeroedPrologue p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
     if checkProc p c o.code then continue
+    if p.requiresCT && !checkArm64ConstTime p o.code then
+      return s!"arm64 proc '{p.name}': constant-time flow or spill erasure not proven"
     let g := inferGraph p c o.code
     for n in g.pcs.flatMap (fun pc => (states g pc).map fun f => (pc,f.1)) do
       let loc := s!"arm64 proc '{p.name}', PC {n.1}"

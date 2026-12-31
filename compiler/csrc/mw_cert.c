@@ -23,9 +23,11 @@ extern uint64_t mw_lean_decode_mach_stream(lean_obj_arg bytes);
 
 typedef uint32_t object_check(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 typedef lean_obj_res object_explain(lean_obj_arg, lean_obj_arg, lean_obj_arg);
-extern object_check mw_lean_check_arm64_object, mw_lean_check_wasm_object, mw_lean_check_ptx;
+extern object_check mw_lean_check_arm64_object, mw_lean_check_wasm_object, mw_lean_check_ptx,
+                    mw_cert_check_ptx_launch;
 extern object_explain mw_lean_explain_object_with_policy, mw_lean_explain_arm64_object,
-                      mw_lean_explain_wasm_object, mw_lean_explain_ptx;
+                      mw_lean_explain_wasm_object, mw_lean_explain_ptx,
+                      mw_lean_explain_ptx_launch;
 extern object_check mw_lean_check_spirv_object, mw_lean_check_metal_object, mw_lean_check_wgsl_object;
 extern object_explain mw_lean_explain_spirv_object, mw_lean_explain_metal_object,
                       mw_lean_explain_wgsl_object;
@@ -184,6 +186,13 @@ uint32_t mw_cert_check_wgsl_object(const uint8_t *pol, size_t pol_len,
                                     const uint8_t *obj, size_t obj_len) {
     return check_object(mw_lean_check_wgsl_object, mw_lean_explain_wgsl_object,
                         pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+uint32_t mw_cert_check_ptx_launch_bytes(const uint8_t *pol, size_t pol_len,
+                                        const uint8_t *text, size_t text_len,
+                                        const uint8_t *launch, size_t launch_len) {
+    return check_object(mw_cert_check_ptx_launch, mw_lean_explain_ptx_launch,
+                        pol, pol_len, text, text_len, launch, launch_len);
 }
 
 // Assemble only. The caller must separately certify the returned bytes.

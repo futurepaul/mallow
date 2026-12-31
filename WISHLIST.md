@@ -11,7 +11,9 @@ Ideas we want to prove or build once we know how to make them 100% honest, sound
 - **Spectre-v1 mask/fence hardening mode (low priority, high demo value).**
   A guest SFI policy where Lean requires every untrusted-offset load to be either power-of-two bit-masked (`idx & mask`, which speculative execution cannot bypass) or guarded by `lfence`.
 - **Standalone object-certificate caching (`--emit-cert` + `verify --cert`).**
-  Emit a detached certificate beside `.o` during `mallow build` and re-verify cached objects on disk against a source policy without rebuilding (enabling zero-trust cached Wasm AOT compilation).
+  Emit a detached certificate beside `.o` during `mallow build` and re-verify cached objects on disk against a source policy without rebuilding (enabling zero-trust cached Wasm AOT compilation). *(Shipped!)*
+- **Zero-`PROT_EXEC` pre-mapped slot mode in `pkg/jit` + library compile/check APIs + self-contained multi-proc `.text`.**
+  Upgrade [`pkg/jit`](pkg/jit/README.md) with the pre-mapped read-only RX code-slot pattern (so tabs holding writable framebuffer `memfd`s can forbid **all** `PROT_EXEC` mappings in `seccomp` unconditionally), expose bytes→bytes compile (without Lean) and contract-driven Lean check library functions, and resolve intra-object relative `call`s inside `.text` so multi-proc guests leave zero `.rela.text` relocations.
 
 ## Formal Verification & Equivalence
 

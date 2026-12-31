@@ -51,11 +51,13 @@ The broker provides `mallow_jit.LeanCert` and `mallow_jit.Linux`. The tab provid
 | Calls in the list you pass, such as `TAB_SYSCALLS` | allowed |
 | Everything else, and every i386 or x32 call | `EPERM` |
 
-The filter cannot see seals. It relies on the tab holding no descriptor for a file it could write, so:
+**Critical limit — writable file descriptors defeat this filter.** Seccomp sees syscall flags, not file descriptors or seals. If a compromised tab holds **any** writable descriptor (for example, a `memfd` for shared framebuffer pixels), it can write arbitrary bytes into that descriptor and call `mmap(PROT_READ | PROT_EXEC, MAP_PRIVATE)` on it — bypassing the broker, Lean, and `F_GET_SEALS` completely (verified on Linux 7.3; `MFD_NOEXEC_SEAL` does not prevent it). This package's filter is therefore safe **only** when the tab holds zero writable file descriptors:
 
-- Close inherited descriptors before `enter_sandbox`.
-- Call it before starting threads. It does not cover threads that already run.
+- Close every inherited descriptor before `enter_sandbox`, and never hold writable file or `memfd` descriptors in the tab.
+- Call `enter_sandbox` before starting threads. It does not cover threads that already run.
 - Do not add calls that open files or make memory executable another way. `TAB_SYSCALLS` lists the ones to avoid.
+
+**Stronger pattern for tabs that hold writable `memfd`s:** pre-map $N$ empty code-slot `memfd`s as `PROT_READ | PROT_EXEC` through read-only descriptors *before* handling untrusted input, drop the tab's writable descriptors, and then install a seccomp filter that forbids **every** `PROT_EXEC` `mmap`/`mprotect` unconditionally. The broker holds the writable descriptors, writes Lean-verified `.text` into a slot, and seals it while mapped (tested on Linux 7.3: sealing works while mapped, and the tab can never make the slot writable).
 
 ## What you still trust
 

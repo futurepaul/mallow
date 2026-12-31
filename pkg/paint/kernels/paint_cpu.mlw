@@ -1,0 +1,150 @@
+target x86_64, arm64, wasm32;
+
+import "paint_math.mlw";
+
+// Portable kernels. One source builds x86-64 ELF, ARM64 ELF and Mach-O, and
+// Wasm32. Each primitive clips once and checks one bound per row of dst.
+
+// s over dst[lo..hi].
+inline proc paint_span(dst: mut slice<u32>, lo: u64, hi: u64, s: u32) {
+  lease i: u64 = lo;
+  lease k: u32 = 255 - (s >> 24);
+  if hi <= dst.len {
+    if k == 0 {
+      while i < hi {
+        dst[i] = s;
+        i += 1;
+      }
+    } else {
+      lease srb: u32 = s & 0x00FF00FF;
+      lease sga: u32 = (s >> 8) & 0x00FF00FF;
+      while i < hi {
+        dst[i] = paint_mix(dst[i], k, srb, sga);
+        i += 1;
+      }
+    }
+  }
+}
+
+export proc paint_fill_rect_rgba8(dst: mut slice<u32>, cmd: ptr<PaintCmd>) {
+  if paint_ready(cmd, dst.len) {
+    lease x0: u64 = paint_lo(cmd.x, cmd.clip_x0);
+    lease x1: u64 = paint_hi(cmd.x, cmd.w, cmd.clip_x1);
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      paint_span(dst, row + x0, row + x1, cmd.color);
+      y += 1;
+    }
+  }
+}
+
+export proc paint_blend_over_rgba8(
+  dst: mut slice<u32>,
+  src: slice<u32>,
+  cmd: ptr<PaintCmd>,
+) {
+  if paint_ready(cmd, dst.len) && paint_src_ready(cmd, src.len) {
+    lease x0: u64 = paint_lo(cmd.x, cmd.clip_x0);
+    lease x1: u64 = paint_hi(cmd.x, cmd.w, cmd.clip_x1);
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      lease i: u64 = row + x0;
+      lease end: u64 = row + x1;
+      lease j: u64 = paint_src_at(cmd, x0, y);
+      if end <= dst.len {
+        while i < end {
+          if j < src.len {
+            dst[i] = paint_over(dst[i], src[j]);
+          }
+          i += 1;
+          j += 1;
+        }
+      }
+      y += 1;
+    }
+  }
+}
+
+export proc paint_linear_grad_rgba8(dst: mut slice<u32>, cmd: ptr<PaintCmd>) {
+  if paint_ready(cmd, dst.len) {
+    lease a: u32 = cmd.color;
+    lease b: u32 = cmd.color2;
+    lease w: u32 = cmd.w;
+    lease x0: u64 = paint_lo(cmd.x, cmd.clip_x0);
+    lease x1: u64 = paint_hi(cmd.x, w, cmd.clip_x1);
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      lease i: u64 = row + x0;
+      lease end: u64 = row + x1;
+      lease lx: u32 = u32(x0) - cmd.x;
+      if end <= dst.len && w > 0 {
+        while i < end {
+          lease t: u32 = (lx << 16) / w;
+          lease s: u32 = paint_lerp(a, b, t);
+          s = s | (paint_lerp(a >> 8, b >> 8, t) << 8);
+          s = s | (paint_lerp(a >> 16, b >> 16, t) << 16);
+          s = s | (paint_lerp(a >> 24, b >> 24, t) << 24);
+          dst[i] = paint_over(dst[i], s);
+          i += 1;
+          lx += 1;
+        }
+      }
+      y += 1;
+    }
+  }
+}
+
+export proc paint_rounded_rect_rgba8(dst: mut slice<u32>, cmd: ptr<PaintCmd>) {
+  if paint_ready(cmd, dst.len) {
+    lease r: u32 = min(cmd.radius, min(cmd.w >> 1, cmd.h >> 1));
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      lease cut: u32 = paint_corner(u32(y) - cmd.y, cmd.h, r);
+      lease x0: u64 = paint_lo(cmd.x + cut, cmd.clip_x0);
+      lease x1: u64 = paint_hi(cmd.x + cut, cmd.w - 2 * cut, cmd.clip_x1);
+      paint_span(dst, row + x0, row + x1, cmd.color);
+      y += 1;
+    }
+  }
+}
+
+export proc paint_glyph_blit_rgba8(
+  dst: mut slice<u32>,
+  mask: slice<u8>,
+  cmd: ptr<PaintCmd>,
+) {
+  if paint_ready(cmd, dst.len) && paint_src_ready(cmd, mask.len) {
+    lease ink: u32 = cmd.color;
+    lease x0: u64 = paint_lo(cmd.x, cmd.clip_x0);
+    lease x1: u64 = paint_hi(cmd.x, cmd.w, cmd.clip_x1);
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      lease i: u64 = row + x0;
+      lease end: u64 = row + x1;
+      lease j: u64 = paint_src_at(cmd, x0, y);
+      if end <= dst.len {
+        while i < end {
+          if j < mask.len {
+            lease cov: u32 = mask[j];
+            if cov != 0 {
+              dst[i] = paint_over(dst[i], paint_mix(ink, cov, 0, 0));
+            }
+          }
+          i += 1;
+          j += 1;
+        }
+      }
+      y += 1;
+    }
+  }
+}

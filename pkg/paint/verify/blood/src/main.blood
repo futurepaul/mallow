@@ -1,0 +1,98 @@
+namespace paint_verify
+
+// Writes the scenes that every other target draws, and draws them in Blood with
+// the reference (Paint.Scalar) and through the dispatcher (Paint.Auto):
+//
+//   OUT_DIR/ui.bin      the app window. Only the finished frame is kept.
+//   OUT_DIR/narrow.bin  1500 random commands on 61x47, every frame kept
+//   OUT_DIR/wide.bin    500 random commands on 523x9, every frame kept
+//   OUT_DIR/NAME.{scalar,auto}.rgba
+//
+// It prints "<scene> <tier> <median ns>" for each run.
+
+priv const MAGIC: u32 = 0x4E43534D // "MSCN"
+
+/// A scene and whether to keep the framebuffer after every command, so that a
+/// later command cannot paint over a wrong pixel.
+priv struct Job {
+    priv name: str
+    priv scene: mallow_paint.Scene
+    priv trail: bool
+}
+
+/// The file host.h reads. Eight u32 header words, the commands, image words,
+/// mask bytes padded to a word, and the starting pixels, all little-endian.
+priv fn encode(job: Job) -> Vec<u8> {
+    let s = job.scene
+    let out = std.bytes.Bytes.new()
+    let trail: u32 = if job.trail { 1 } else { 0 }
+    for word in [
+        MAGIC, 1, s.width, s.height, s.cmds.len().to_u32(), s.images.len().to_u32(), s.masks.len().to_u32(), trail,
+    ] {
+        out.push_u32_le(word)
+    }
+    for c in s.cmds {
+        for word in [
+            c.op, c.width, c.height, c.clip_x0, c.clip_y0, c.clip_x1, c.clip_y1, c.x,
+            c.y, c.w, c.h, c.color, c.color2, c.radius, c.src_off, c.src_pitch,
+        ] {
+            out.push_u32_le(word)
+        }
+    }
+    for word in s.images { out.push_u32_le(word) }
+    out.push_bytes(s.masks)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    for word in s.pixels { out.push_u32_le(word) }
+    out.into_vec()
+}
+
+// Draw one job `rounds` times and write its pixels to OUT_DIR/NAME.LABEL.rgba.
+priv fn run(dir: str, label: str, job: Job, rounds: u64)
+    needs { mallow_paint.Paint, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = job.scene
+    let out = std.bytes.Bytes.new()
+    let times: Vec<u64> = []
+    for round in 0..rounds {
+        let dst = s.pixels.clone()
+        let start = std.perf.now_ns()
+        if job.trail {
+            for i in 0..s.cmds.len() {
+                mallow_paint.draw(mut dst, s.cmds[i..i + 1], s.images, s.masks)
+                for word in dst { out.push_u32_le(word) }
+            }
+        } else {
+            mallow_paint.draw(mut dst, s.cmds, s.images, s.masks)
+        }
+        times.push(std.perf.now_ns() - start)
+        if !job.trail && round + 1 == rounds {
+            for word in dst { out.push_u32_le(word) }
+        }
+    }
+    times.sort()
+    std.sys.Fs.write("$dir/${job.name}.$label.rgba", out.into_vec())?
+    let tier = mallow_paint.tier_name(mallow_paint.Paint.active_tier())
+    std.sys.Stdio.write_out("${job.name} $tier ${times[rounds / 2]}\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: paint_verify OUT_DIR")
+            return 2
+        }
+        let dir = args[0]
+        let jobs = [
+            Job { name: "ui", scene: mallow_paint.ui_scene(), trail: false },
+            Job { name: "narrow", scene: mallow_paint.fuzz_scene(0x5EED1234, 61, 47, 1500), trail: true },
+            Job { name: "wide", scene: mallow_paint.fuzz_scene(0x0DDBA115, 523, 9, 500), trail: true },
+        ]
+        for job in jobs {
+            std.sys.Fs.write("$dir/${job.name}.bin", encode(job))?
+            let rounds: u64 = if job.trail { 1 } else { 101 }
+            provide { mallow_paint.Paint.Scalar } { run(dir, "scalar", job, rounds)? }
+            provide { mallow_paint.Paint.Auto } { run(dir, "auto", job, rounds)? }
+        }
+        0
+    }
+}

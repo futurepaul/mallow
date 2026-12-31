@@ -1,0 +1,112 @@
+target x86_64, arm64, wasm32;
+
+// The command block, the pixel math and the clipping that every kernel in
+// pkg/paint shares. Pixels are premultiplied RGBA8888 in one u32:
+// R | G << 8 | B << 16 | A << 24. Everything here is integer arithmetic.
+
+// Every size and coordinate fits in 15 bits, so one compare can check them all
+// and no product below overflows: (w - 1) << 16 in the gradient, 2 * (2 * r)^2
+// in the corners. src_off fits in 30.
+const PAINT_MAX_DIM = 32767;
+
+// One draw call. x and y are two's complement, so shapes may start off screen.
+layout PaintCmd align(16) {
+  op: u32,
+  width: u32,
+  height: u32,
+  clip_x0: u32,
+  clip_y0: u32,
+  clip_x1: u32,
+  clip_y1: u32,
+  x: u32,
+  y: u32,
+  w: u32,
+  h: u32,
+  color: u32,
+  color2: u32,
+  radius: u32,
+  src_off: u32,
+  src_pitch: u32,
+}
+
+law paint_cmd_is_16_words {
+  sizeof(PaintCmd) == 64 && offsetof(PaintCmd, src_pitch) == 60
+}
+
+// d * k / 255 + s in all four channels, where srb and sga hold s as two pairs
+// of 16-bit lanes. Per channel this is
+//   t = d * k + 128;  out = min(255, s + ((t + (t >> 8)) >> 8))
+// A lane never carries into its neighbour: t + (t >> 8) <= 65407, and
+// s + 255 <= 510 leaves only bit 8 to saturate on.
+inline proc paint_mix(d: u32, k: u32, srb: u32, sga: u32) -> u32 {
+  lease rb: u32 = (d & 0x00FF00FF) * k + 0x00800080;
+  lease ga: u32 = ((d >> 8) & 0x00FF00FF) * k + 0x00800080;
+  rb = (((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF) + srb;
+  ga = (((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF) + sga;
+  rb = (rb | (((rb >> 8) & 0x00010001) * 255)) & 0x00FF00FF;
+  ga = (ga | (((ga >> 8) & 0x00010001) * 255)) & 0x00FF00FF;
+  return rb | (ga << 8);
+}
+
+// Premultiplied src-over: s + d * (255 - sa) / 255.
+inline proc paint_over(d: u32, s: u32) -> u32 {
+  return paint_mix(d, 255 - (s >> 24), s & 0x00FF00FF, (s >> 8) & 0x00FF00FF);
+}
+
+// One channel of a gradient at t / 65536, rounded to nearest.
+inline proc paint_lerp(a: u32, b: u32, t: u32) -> u32 {
+  return ((a & 255) * (65536 - t) + (b & 255) * t + 32768) >> 16;
+}
+
+// A command is drawn in full or not at all. See "Contract" in the README.
+inline proc paint_ready(c: ptr<PaintCmd>, dst_len: u64) -> bool {
+  lease clip: u32 = c.clip_x0 | c.clip_y0 | c.clip_x1 | c.clip_y1;
+  lease all: u32 = clip | c.width | c.height | c.w | c.h | c.radius | c.src_pitch | (c.src_off >> 15);
+  if all > PAINT_MAX_DIM || c.clip_x1 > c.width || c.clip_y1 > c.height {
+    return false;
+  }
+  return u64(c.width * c.height) <= dst_len;
+}
+
+// The w x h source image lies inside a buffer of src_len elements.
+inline proc paint_src_ready(c: ptr<PaintCmd>, src_len: u64) -> bool {
+  if c.h == 0 || c.w > c.src_pitch {
+    return false;
+  }
+  return u64(c.src_off + (c.h - 1) * c.src_pitch + c.w) <= src_len;
+}
+
+// First and one past last covered column (or row) after clipping. An empty
+// range has lo >= hi.
+inline proc paint_lo(at: u32, clip: u32) -> u64 {
+  return u64(max(i64(i32(at)), i64(clip)));
+}
+
+inline proc paint_hi(at: u32, size: u32, clip: u32) -> u64 {
+  return u64(max(min(i64(i32(at)) + i64(size), i64(clip)), 0));
+}
+
+// Index of the source element under device pixel (px, py).
+inline proc paint_src_at(c: ptr<PaintCmd>, px: u64, py: u64) -> u64 {
+  lease lx: u32 = u32(px) - c.x;
+  lease ly: u32 = u32(py) - c.y;
+  return u64(c.src_off) + u64(ly) * u64(c.src_pitch) + u64(lx);
+}
+
+// Pixels cut from each end of row ly of a shape h rows tall. In half-pixel
+// units the corner centre is 2r from both edges and pixel lx sits at 2 lx + 1,
+// so a pixel is inside when dx * dx + dy * dy <= (2r) * (2r).
+inline proc paint_corner(ly: u32, h: u32, r: u32) -> u32 {
+  lease cut: u32 = 0;
+  lease edge: u32 = min(ly, h - 1 - ly);
+  if edge < r {
+    lease dy: u32 = 2 * (r - edge) - 1;
+    lease dx: u32 = 2 * r - 1;
+    lease rest: u32 = 4 * r * r - dy * dy;
+    while dx * dx > rest {
+      dx -= 2;
+      cut += 1;
+    }
+  }
+  return cut;
+}

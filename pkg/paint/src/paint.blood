@@ -1,0 +1,202 @@
+namespace mallow_paint
+
+// Integer 2D painting on premultiplied RGBA8888 pixels, packed in a u32 as
+// R | G << 8 | B << 16 | A << 24. Every backend gives the same bits.
+
+pub const TIER_SCALAR: u32 = 0
+pub const TIER_BASE: u32 = 1
+pub const TIER_AVX2: u32 = 2
+pub const TIER_ARM64: u32 = 3
+
+/// Human-readable name for `Paint.active_tier()`.
+pub fn tier_name(tier: u32) -> str {
+    if tier == TIER_SCALAR {
+        "scalar"
+    } else if tier == TIER_BASE {
+        "base"
+    } else if tier == TIER_AVX2 {
+        "avx2"
+    } else if tier == TIER_ARM64 {
+        "arm64"
+    } else {
+        "unknown"
+    }
+}
+
+/// Largest framebuffer side, shape side, corner radius and source pitch.
+/// A command with a larger size draws nothing.
+pub const MAX_DIM: u32 = 32767
+
+/// `PaintCmd.op`. Kernels ignore it. `draw` and the GPU hosts route by it.
+pub const OP_FILL_RECT: u32 = 1
+pub const OP_BLEND_OVER: u32 = 2
+pub const OP_LINEAR_GRAD: u32 = 3
+pub const OP_ROUNDED_RECT: u32 = 4
+pub const OP_GLYPH_BLIT: u32 = 5
+
+/// One draw call: the 64-byte block that every CPU and GPU kernel reads.
+/// Build it with the `View` methods. `x` and `y` are two's complement.
+@repr(C)
+@align(16)
+@derive(Copy, Eq, Show)
+pub struct PaintCmd {
+    pub op: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub clip_x0: u32 = 0
+    pub clip_y0: u32 = 0
+    pub clip_x1: u32 = 0
+    pub clip_y1: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub color: u32 = 0
+    pub color2: u32 = 0
+    pub radius: u32 = 0
+    pub src_off: u32 = 0
+    pub src_pitch: u32 = 0
+}
+
+/// A shape's position and size in device pixels. It may start off screen.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: u32
+    pub h: u32
+}
+
+/// A framebuffer of `width * height` pixels and the clip that shapes draw through.
+@derive(Copy, Eq, Show)
+pub struct View {
+    pub width: u32
+    pub height: u32
+    pub clip: Rect
+}
+
+/// Where a source image or coverage mask starts in its buffer, and its row length.
+@derive(Copy, Eq, Show)
+pub struct Source {
+    pub off: u32
+    pub pitch: u32
+}
+
+/// The whole framebuffer.
+pub fn View.new(width: u32, height: u32) -> View {
+    View { width, height, clip: Rect { x: 0, y: 0, w: width, h: height } }
+}
+
+priv fn clamp_edge(at: i64, size: u32) -> i64 {
+    std.num.clamp(at, 0, size.to_i64())
+}
+
+/// The same framebuffer with its clip cut down to `r`.
+pub fn View.clip_to(v: View, r: Rect) -> View {
+    let x0 = std.num.max(clamp_edge(r.x.to_i64(), v.width), v.clip.x.to_i64())
+    let y0 = std.num.max(clamp_edge(r.y.to_i64(), v.height), v.clip.y.to_i64())
+    let x1 = std.num.min(clamp_edge(r.x.to_i64() + r.w.to_i64(), v.width), v.clip.x.to_i64() + v.clip.w.to_i64())
+    let y1 = std.num.min(clamp_edge(r.y.to_i64() + r.h.to_i64(), v.height), v.clip.y.to_i64() + v.clip.h.to_i64())
+    let clip = Rect {
+        x: x0.to_i32(), y: y0.to_i32()
+        w: std.num.max(x1 - x0, 0).to_u32(), h: std.num.max(y1 - y0, 0).to_u32()
+    }
+    View { clip, ..v }
+}
+
+// The low 32 bits of a signed coordinate.
+priv fn wire(v: i32) -> u32 {
+    (v.to_i64() & 0xFFFFFFFF).to_u32()
+}
+
+priv fn View.command(v: View, op: u32, r: Rect) -> PaintCmd {
+    let x0 = wire(v.clip.x)
+    let y0 = wire(v.clip.y)
+    PaintCmd {
+        op, width: v.width, height: v.height
+        clip_x0: x0, clip_y0: y0, clip_x1: x0 + v.clip.w, clip_y1: y0 + v.clip.h
+        x: wire(r.x), y: wire(r.y), w: r.w, h: r.h
+    }
+}
+
+/// Fill `r` with a premultiplied colour.
+pub fn View.fill_rect(v: View, r: Rect, color: u32) -> PaintCmd {
+    PaintCmd { color, ..v.command(OP_FILL_RECT, r) }
+}
+
+/// Composite an RGBA image of `r.w * r.h` pixels at `r`.
+pub fn View.blend_over(v: View, r: Rect, src: Source) -> PaintCmd {
+    PaintCmd { src_off: src.off, src_pitch: src.pitch, ..v.command(OP_BLEND_OVER, r) }
+}
+
+/// Fill `r` with a horizontal gradient between two premultiplied colours.
+pub fn View.linear_grad(v: View, r: Rect, left: u32, right: u32) -> PaintCmd {
+    PaintCmd { color: left, color2: right, ..v.command(OP_LINEAR_GRAD, r) }
+}
+
+/// Fill `r` with round corners. The radius is capped at half of either side.
+pub fn View.rounded_rect(v: View, r: Rect, radius: u32, color: u32) -> PaintCmd {
+    PaintCmd { color, radius, ..v.command(OP_ROUNDED_RECT, r) }
+}
+
+/// Paint an 8-bit coverage mask of `r.w * r.h` bytes at `r` in one ink colour.
+pub fn View.glyph_blit(v: View, r: Rect, mask: Source, ink: u32) -> PaintCmd {
+    PaintCmd { color: ink, src_off: mask.off, src_pitch: mask.pitch, ..v.command(OP_GLYPH_BLIT, r) }
+}
+
+/// `round(p / 255)` for a product of two bytes, without dividing.
+pub fn div255(p: u32) -> u32 {
+    let t = p + 128
+    (t + (t >> 8)) >> 8
+}
+
+/// Pack a straight-alpha colour as a premultiplied pixel. Each argument is 0..=255.
+pub fn rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    div255(r * a) | (div255(g * a) << 8) | (div255(b * a) << 16) | (a << 24)
+}
+
+/// The dispatcher that `mallow pack` generated over the Lean-checked kernels.
+/// `mw_paint_pack_cpu_*` honours `MALLOW_CPU_TIER`. `capped` takes the best tier to allow.
+pub shareable extern service PaintRaw {
+    fn mw_paint_pack_cpu_fill_rect_rgba8(mut dst: [u32], cmd: PaintCmd) = "mw_paint_pack_cpu_fill_rect_rgba8"
+    fn mw_paint_pack_cpu_blend_over_rgba8(mut dst: [u32], src: [u32], cmd: PaintCmd) = "mw_paint_pack_cpu_blend_over_rgba8"
+    fn mw_paint_pack_cpu_linear_grad_rgba8(mut dst: [u32], cmd: PaintCmd) = "mw_paint_pack_cpu_linear_grad_rgba8"
+    fn mw_paint_pack_cpu_rounded_rect_rgba8(mut dst: [u32], cmd: PaintCmd) = "mw_paint_pack_cpu_rounded_rect_rgba8"
+    fn mw_paint_pack_cpu_glyph_blit_rgba8(mut dst: [u32], mask: [u8], cmd: PaintCmd) = "mw_paint_pack_cpu_glyph_blit_rgba8"
+    fn mw_paint_pack_capped_fill_rect_rgba8(mut dst: [u32], cmd: PaintCmd, best: u32) = "mw_paint_pack_capped_fill_rect_rgba8"
+    fn mw_paint_pack_capped_blend_over_rgba8(mut dst: [u32], src: [u32], cmd: PaintCmd, best: u32) = "mw_paint_pack_capped_blend_over_rgba8"
+    fn mw_paint_pack_capped_linear_grad_rgba8(mut dst: [u32], cmd: PaintCmd, best: u32) = "mw_paint_pack_capped_linear_grad_rgba8"
+    fn mw_paint_pack_capped_rounded_rect_rgba8(mut dst: [u32], cmd: PaintCmd, best: u32) = "mw_paint_pack_capped_rounded_rect_rgba8"
+    fn mw_paint_pack_capped_glyph_blit_rgba8(mut dst: [u32], mask: [u8], cmd: PaintCmd, best: u32) = "mw_paint_pack_capped_glyph_blit_rgba8"
+    fn mw_paint_pack_select_blend_over_rgba8(best: u32) -> u32 = "mw_paint_pack_select_blend_over_rgba8"
+    fn mw_paint_pack_tier_cap() -> u32 = "mw_paint_pack_tier_cap"
+}
+
+/// The five paint primitives. `provide { mallow_paint.Paint.Auto }` runs the
+/// Lean-checked machine code, `provide { mallow_paint.Paint.Scalar }` pure Blood.
+/// An invalid command draws nothing.
+pub shareable service Paint {
+    fn fill_rect(mut dst: [u32], cmd: PaintCmd)
+    fn blend_over(mut dst: [u32], src: [u32], cmd: PaintCmd)
+    fn linear_grad(mut dst: [u32], cmd: PaintCmd)
+    fn rounded_rect(mut dst: [u32], cmd: PaintCmd)
+    fn glyph_blit(mut dst: [u32], mask: [u8], cmd: PaintCmd)
+    fn active_tier() -> u32
+}
+
+/// Run a display list in order. Commands with an unknown `op` are skipped.
+pub fn draw(mut dst: [u32], cmds: [PaintCmd], images: [u32], masks: [u8]) needs { Paint } {
+    for cmd in cmds {
+        if cmd.op == OP_FILL_RECT {
+            Paint.fill_rect(mut dst, cmd)
+        } else if cmd.op == OP_BLEND_OVER {
+            Paint.blend_over(mut dst, images, cmd)
+        } else if cmd.op == OP_LINEAR_GRAD {
+            Paint.linear_grad(mut dst, cmd)
+        } else if cmd.op == OP_ROUNDED_RECT {
+            Paint.rounded_rect(mut dst, cmd)
+        } else if cmd.op == OP_GLYPH_BLIT {
+            Paint.glyph_blit(mut dst, masks, cmd)
+        }
+    }
+}

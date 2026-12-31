@@ -1,0 +1,225 @@
+namespace mallow_paint
+
+/// A display list with everything it reads: the starting pixels, the images
+/// for `blend_over` and the coverage masks for `glyph_blit`.
+@derive(Eq)
+pub struct Scene {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u32>
+    pub images: Vec<u32>
+    pub masks: Vec<u8>
+    pub cmds: Vec<PaintCmd>
+}
+
+/// Draw the scene on a copy of its starting pixels.
+pub fn Scene.render(s: Scene) -> Vec<u32> needs { Paint } {
+    let dst = s.pixels.clone()
+    draw(mut dst, s.cmds, s.images, s.masks)
+    dst
+}
+
+// 5x7 letters, one byte per row, leftmost pixel in bit 4.
+priv const GLYPH_W: u32 = 5
+priv const GLYPH_H: u32 = 7
+priv const LETTERS: [u8; 28] = [
+    0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11, // M
+    0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11, // A
+    0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F, // L
+    0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, // O
+]
+priv const LETTER_W: [u8; 7] = [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11]
+
+// Each cell is a 5x7 letter at 3x with a one-pixel soft edge.
+priv const CELL_W: u32 = 17
+priv const CELL_H: u32 = 23
+
+priv fn ink_at(rows: [u8], x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= 3 * GLYPH_W.to_i64() || y >= 3 * GLYPH_H.to_i64() { return 0 }
+    (rows[(y / 3).to_u64()].to_u32() >> (4 - x / 3).to_u32()) & 1
+}
+
+// A 3x3 tent filter over the enlarged letter: coverage 0..=255.
+priv fn push_letter(mut out: Vec<u8>, rows: [u8]) {
+    for y in 0..CELL_H.to_i64() {
+        for x in 0..CELL_W.to_i64() {
+            let sum: u32 = 0
+            for dy in -1i64..2 {
+                for dx in -1i64..2 {
+                    let weight = (2 - dx * dx) * (2 - dy * dy)
+                    sum += weight.to_u32() * ink_at(rows, x - 1 + dx, y - 1 + dy)
+                }
+            }
+            out.push((sum * 255 / 16).to_u8())
+        }
+    }
+}
+
+// A round avatar: a two-colour blend whose alpha falls off towards the rim.
+priv fn avatar(size: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(size.to_u64() * size.to_u64())
+    let n = size.to_i64()
+    for y in 0..n {
+        for x in 0..n {
+            let dx = 2 * x + 1 - n
+            let dy = 2 * y + 1 - n
+            let a = std.num.clamp(1020 - 1020 * (dx * dx + dy * dy) / (n * n), 0, 255)
+            out.push(rgba((x * 255 / n).to_u32(), 90, (255 - y * 255 / n).to_u32(), a.to_u32()))
+        }
+    }
+    out
+}
+
+/// A 256x256 app window: gradient backdrop, shadowed card, header, avatar,
+/// text, buttons, a clipped list and a translucent overlay.
+pub fn ui_scene() -> Scene {
+    let v = View.new(256, 256)
+    let masks: Vec<u8> = []
+    for i in 0u64..4 { push_letter(mut masks, LETTERS[i * 7..i * 7 + 7]) }
+    push_letter(mut masks, LETTER_W)
+
+    let cmds: Vec<PaintCmd> = []
+    cmds.push(v.linear_grad(Rect { x: 0, y: 0, w: 256, h: 256 }, rgba(24, 32, 72, 255), rgba(196, 88, 120, 255)))
+    for i in 0i32..4 {
+        let grow = 8 - 2 * i
+        let halo = Rect { x: 32 - grow, y: 30 - grow, w: (192 + 2 * grow).to_u32(), h: (200 + 2 * grow).to_u32() }
+        cmds.push(v.rounded_rect(halo, 22, rgba(0, 0, 0, 22)))
+    }
+    cmds.push(v.rounded_rect(Rect { x: 32, y: 24, w: 192, h: 200 }, 18, rgba(246, 247, 250, 255)))
+
+    // Header: a gradient strip that overhangs the card and is cut back to it.
+    let header = v.clip_to(Rect { x: 40, y: 32, w: 176, h: 48 })
+    let strip = Rect { x: 12, y: 28, w: 230, h: 60 }
+    cmds.push(header.linear_grad(strip, rgba(64, 120, 255, 230), rgba(150, 60, 240, 160)))
+    cmds.push(v.blend_over(Rect { x: 44, y: 36, w: 40, h: 40 }, Source { off: 0, pitch: 40 }))
+
+    // "MALLOW" from the letters M A L O W.
+    let word = [0u32, 1, 2, 2, 3, 4]
+    let pen: i32 = 92
+    for letter in word {
+        let glyph = Source { off: letter * CELL_W * CELL_H, pitch: CELL_W }
+        cmds.push(v.glyph_blit(Rect { x: pen + 1, y: 46, w: CELL_W, h: CELL_H }, glyph, rgba(0, 0, 0, 110)))
+        cmds.push(v.glyph_blit(Rect { x: pen, y: 44, w: CELL_W, h: CELL_H }, glyph, rgba(255, 255, 255, 255)))
+        pen += 19
+    }
+
+    // A scrolled list: the first and last rows are cut by the viewport.
+    let list = v.clip_to(Rect { x: 44, y: 90, w: 168, h: 84 })
+    for row in 0i32..5 {
+        let y = 80 + 22 * row
+        let tint = 40 * row.to_u32()
+        cmds.push(list.fill_rect(Rect { x: 40, y, w: 180, h: 20 }, rgba(225 - tint / 4, 230, 240, 255)))
+        cmds.push(list.rounded_rect(Rect { x: 50, y: y + 3, w: 14, h: 14 }, 7, rgba(tint, 160, 220 - tint, 255)))
+        cmds.push(list.fill_rect(Rect { x: 72, y: y + 8, w: 120 - tint / 2, h: 4 }, rgba(60, 70, 90, 180)))
+    }
+
+    cmds.push(v.rounded_rect(Rect { x: 48, y: 186, w: 72, h: 26 }, 13, rgba(64, 120, 255, 255)))
+    cmds.push(v.rounded_rect(Rect { x: 132, y: 186, w: 75, h: 27 }, 40, rgba(230, 70, 90, 200)))
+
+    // A sheet over the lower right, an image half off screen, and a dimmed edge.
+    cmds.push(v.rounded_rect(Rect { x: 140, y: 150, w: 140, h: 130 }, 24, rgba(20, 24, 40, 150)))
+    cmds.push(v.blend_over(Rect { x: 230, y: 236, w: 40, h: 40 }, Source { off: 0, pitch: 40 }))
+    cmds.push(v.blend_over(Rect { x: -12, y: -9, w: 40, h: 40 }, Source { off: 0, pitch: 40 }))
+    cmds.push(v.fill_rect(Rect { x: -20, y: 240, w: 300, h: 40 }, rgba(0, 0, 0, 96)))
+    cmds.push(v.fill_rect(Rect { x: 0, y: 0, w: 256, h: 2 }, rgba(255, 255, 255, 255)))
+    Scene { width: 256, height: 256, pixels: Vec.filled(65536, 0), images: avatar(40), masks, cmds }
+}
+
+/// Xorshift32: the same sequence on every host.
+@derive(Copy)
+pub struct Rng {
+    priv state: u32
+}
+
+/// `seed` must not be 0.
+pub fn Rng.new(seed: u32) -> Rng {
+    Rng { state: seed }
+}
+
+/// The next value in `0..n`.
+pub fn Rng.below(mut r: Rng, n: u32) -> u32 {
+    let v = r.state.to_u64()
+    v = (v ^ (v << 13)) & 0xFFFFFFFF
+    v ^= v >> 17
+    v = (v ^ (v << 5)) & 0xFFFFFFFF
+    r.state = v.to_u32()
+    r.state % n
+}
+
+/// Usually a premultiplied colour, sometimes an arbitrary word.
+pub fn Rng.color(mut r: Rng) -> u32 {
+    if r.below(5) == 0 { return r.below(65536) << 16 | r.below(65536) }
+    let a = if r.below(3) == 0 { 255 } else { r.below(256) }
+    r.below(a + 1) | r.below(a + 1) << 8 | r.below(a + 1) << 16 | a << 24
+}
+
+// Where a shape starts and how long it is, on an axis `size` pixels long. One in
+// eight is up to MAX_DIM long and usually starts far off screen.
+priv fn Rng.span(mut r: Rng, size: u32) -> (i32, u32) {
+    if r.below(8) == 0 {
+        let len = r.below(MAX_DIM + 1)
+        (r.below(len + size).to_i32() - len.to_i32(), len)
+    } else {
+        (r.below(size + 24).to_i32() - 20, r.below(size / 2 + 12))
+    }
+}
+
+/// `count` random commands on a noisy framebuffer. Shapes hang off every side,
+/// clips and sizes may be empty, and one command in sixteen is invalid.
+pub fn fuzz_scene(seed: u32, width: u32, height: u32, count: u32) -> Scene {
+    let rng = Rng.new(seed)
+    let pixels: Vec<u32> = []
+    for i in 0..width * height { pixels.push(rng.color()) }
+    let images: Vec<u32> = []
+    for i in 0u32..64 * 48 { images.push(rng.color()) }
+    let masks: Vec<u8> = []
+    for i in 0u32..64 * 48 + 3 { masks.push(if rng.below(3) == 0 { 255 } else { rng.below(256).to_u8() }) }
+
+    let cmds: Vec<PaintCmd> = []
+    for i in 0..count {
+        let v = View.new(width, height)
+        if rng.below(2) == 0 {
+            let (cx, cw) = rng.span(width)
+            let (cy, ch) = rng.span(height)
+            v = v.clip_to(Rect { x: cx, y: cy, w: cw, h: ch })
+        }
+        let (x, w) = rng.span(width)
+        let (y, h) = rng.span(height)
+        let r = Rect { x, y, w, h }
+        let small = Rect { x, y, w: std.num.min(w, 64), h: std.num.min(h, 40) }
+        let src = Source { off: rng.below(512), pitch: 64 }
+        let kind = rng.below(5)
+        let cmd = if kind == 0 {
+            v.fill_rect(r, rng.color())
+        } else if kind == 1 {
+            v.blend_over(small, src)
+        } else if kind == 2 {
+            v.linear_grad(r, rng.color(), rng.color())
+        } else if kind == 3 {
+            let radius = if rng.below(8) == 0 { rng.below(MAX_DIM + 1) } else { rng.below(48) }
+            v.rounded_rect(r, radius, rng.color())
+        } else {
+            v.glyph_blit(small, src, rng.color())
+        }
+        cmds.push(if rng.below(16) == 0 { broken(mut rng, cmd) } else { cmd })
+    }
+    Scene { width, height, pixels, images, masks, cmds }
+}
+
+// One field out of range, so the command must draw nothing.
+priv fn broken(mut rng: Rng, cmd: PaintCmd) -> PaintCmd {
+    let kind = rng.below(6)
+    if kind == 0 {
+        PaintCmd { width: MAX_DIM + 1, ..cmd }
+    } else if kind == 1 {
+        PaintCmd { height: 0xFFFFFFFF, ..cmd }
+    } else if kind == 2 {
+        PaintCmd { clip_x1: cmd.width + 1, ..cmd }
+    } else if kind == 3 {
+        PaintCmd { clip_y1: cmd.height + 1, ..cmd }
+    } else if kind == 4 {
+        PaintCmd { w: 0x80000000, ..cmd }
+    } else {
+        PaintCmd { radius: MAX_DIM + 1, src_off: 1 << 30, ..cmd }
+    }
+}

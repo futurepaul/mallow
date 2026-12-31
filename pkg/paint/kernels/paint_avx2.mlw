@@ -1,0 +1,276 @@
+target x86_64(+avx2);
+
+import "paint_math.mlw";
+
+// Eight pixels at a time, with the arithmetic of paint_mix in 16-bit lanes.
+// vpaddusb is min(255, a + b), so it does the final add and clamp in one step.
+// Rows shorter than eight pixels, and row tails, run paint_mix itself.
+
+// s over dst[lo..hi].
+inline proc paint_span_avx2(dst: mut slice<u32>, lo: u64, hi: u64, s: u32) {
+  lease i: u64 = lo;
+  lease k: u32 = 255 - (s >> 24);
+  if hi <= dst.len {
+    lease vs: v256;
+    vmovd xmm(vs), s;
+    vpbroadcastd vs, xmm(vs);
+    if k == 0 {
+      if hi >= 8 {
+        while i <= hi - 8 {
+          vmovdqu [dst.ptr + i * 4], vs;
+          i += 8;
+        }
+      }
+      while i < hi {
+        dst[i] = s;
+        i += 1;
+      }
+    } else {
+      lease srb: u32 = s & 0x00FF00FF;
+      lease sga: u32 = (s >> 8) & 0x00FF00FF;
+      if hi >= 8 {
+        lease kk: u32 = k * 0x00010001;
+        lease half: u32 = 0x00800080;
+        lease vk: v256;
+        lease vh: v256;
+        lease rb: v256;
+        lease ga: v256;
+        lease t: v256;
+        vmovd xmm(vk), kk;
+        vpbroadcastd vk, xmm(vk);
+        vmovd xmm(vh), half;
+        vpbroadcastd vh, xmm(vh);
+        while i <= hi - 8 {
+          vmovdqu ga, [dst.ptr + i * 4];
+          vpsllw rb, ga, 8;
+          vpsrlw rb, rb, 8;
+          vpsrlw ga, ga, 8;
+          vpmullw rb, rb, vk;
+          vpmullw ga, ga, vk;
+          vpaddw rb, rb, vh;
+          vpaddw ga, ga, vh;
+          vpsrlw t, rb, 8;
+          vpaddw rb, rb, t;
+          vpsrlw rb, rb, 8;
+          vpsrlw t, ga, 8;
+          vpaddw ga, ga, t;
+          vpsrlw ga, ga, 8;
+          vpsllw ga, ga, 8;
+          vpor rb, rb, ga;
+          vpaddusb rb, rb, vs;
+          vmovdqu [dst.ptr + i * 4], rb;
+          i += 8;
+        }
+      }
+      while i < hi {
+        dst[i] = paint_mix(dst[i], k, srb, sga);
+        i += 1;
+      }
+    }
+  }
+}
+
+export proc paint_fill_rect_rgba8_avx2(dst: mut slice<u32>, cmd: ptr<PaintCmd>) {
+  if paint_ready(cmd, dst.len) {
+    lease x0: u64 = paint_lo(cmd.x, cmd.clip_x0);
+    lease x1: u64 = paint_hi(cmd.x, cmd.w, cmd.clip_x1);
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      paint_span_avx2(dst, row + x0, row + x1, cmd.color);
+      y += 1;
+    }
+  }
+  vzeroupper;
+}
+
+export proc paint_rounded_rect_rgba8_avx2(dst: mut slice<u32>, cmd: ptr<PaintCmd>) {
+  if paint_ready(cmd, dst.len) {
+    lease r: u32 = min(cmd.radius, min(cmd.w >> 1, cmd.h >> 1));
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      lease cut: u32 = paint_corner(u32(y) - cmd.y, cmd.h, r);
+      lease x0: u64 = paint_lo(cmd.x + cut, cmd.clip_x0);
+      lease x1: u64 = paint_hi(cmd.x + cut, cmd.w - 2 * cut, cmd.clip_x1);
+      paint_span_avx2(dst, row + x0, row + x1, cmd.color);
+      y += 1;
+    }
+  }
+  vzeroupper;
+}
+
+export proc paint_blend_over_rgba8_avx2(
+  dst: mut slice<u32>,
+  src: slice<u32>,
+  cmd: ptr<PaintCmd>,
+) {
+  if paint_ready(cmd, dst.len) && paint_src_ready(cmd, src.len) {
+    lease half: u32 = 0x00800080;
+    lease ones: u32 = 0x00FF00FF;
+    lease vh: v256;
+    lease vm: v256;
+    lease vs: v256;
+    lease vk: v256;
+    lease rb: v256;
+    lease ga: v256;
+    lease t: v256;
+    vmovd xmm(vh), half;
+    vpbroadcastd vh, xmm(vh);
+    vmovd xmm(vm), ones;
+    vpbroadcastd vm, xmm(vm);
+    lease x0: u64 = paint_lo(cmd.x, cmd.clip_x0);
+    lease x1: u64 = paint_hi(cmd.x, cmd.w, cmd.clip_x1);
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      lease i: u64 = row + x0;
+      lease end: u64 = row + x1;
+      lease j: u64 = paint_src_at(cmd, x0, y);
+      if end <= dst.len {
+        if end >= 8 && src.len >= 8 {
+          while i <= end - 8 && j <= src.len - 8 {
+            vmovdqu vs, [src.ptr + j * 4];
+            vmovdqu ga, [dst.ptr + i * 4];
+            // 255 - sa in both 16-bit halves of each pixel.
+            vpsrld vk, vs, 24;
+            vpslld t, vk, 16;
+            vpor vk, vk, t;
+            vpsubw vk, vm, vk;
+            vpand rb, ga, vm;
+            vpsrlw ga, ga, 8;
+            vpmullw rb, rb, vk;
+            vpmullw ga, ga, vk;
+            vpaddw rb, rb, vh;
+            vpaddw ga, ga, vh;
+            vpsrlw t, rb, 8;
+            vpaddw rb, rb, t;
+            vpsrlw rb, rb, 8;
+            vpsrlw t, ga, 8;
+            vpaddw ga, ga, t;
+            vpsrlw ga, ga, 8;
+            vpsllw ga, ga, 8;
+            vpor rb, rb, ga;
+            vpaddusb rb, rb, vs;
+            vmovdqu [dst.ptr + i * 4], rb;
+            i += 8;
+            j += 8;
+          }
+        }
+        while i < end {
+          if j < src.len {
+            dst[i] = paint_over(dst[i], src[j]);
+          }
+          i += 1;
+          j += 1;
+        }
+      }
+      y += 1;
+    }
+  }
+  vzeroupper;
+}
+
+export proc paint_glyph_blit_rgba8_avx2(
+  dst: mut slice<u32>,
+  mask: slice<u8>,
+  cmd: ptr<PaintCmd>,
+) {
+  if paint_ready(cmd, dst.len) && paint_src_ready(cmd, mask.len) {
+    lease ink: u32 = cmd.color;
+    lease half: u32 = 0x00800080;
+    lease ones: u32 = 0x00FF00FF;
+    lease vh: v256;
+    lease vm: v256;
+    lease irb: v256;
+    lease iga: v256;
+    lease vc: v256;
+    lease vk: v256;
+    lease srb: v256;
+    lease sga: v256;
+    lease rb: v256;
+    lease ga: v256;
+    lease t: v256;
+    vmovd xmm(vh), half;
+    vpbroadcastd vh, xmm(vh);
+    vmovd xmm(vm), ones;
+    vpbroadcastd vm, xmm(vm);
+    vmovd xmm(iga), ink;
+    vpbroadcastd iga, xmm(iga);
+    vpand irb, iga, vm;
+    vpsrlw iga, iga, 8;
+    lease x0: u64 = paint_lo(cmd.x, cmd.clip_x0);
+    lease x1: u64 = paint_hi(cmd.x, cmd.w, cmd.clip_x1);
+    lease y1: u64 = paint_hi(cmd.y, cmd.h, cmd.clip_y1);
+    lease y: u64 = paint_lo(cmd.y, cmd.clip_y0);
+    while y < y1 {
+      lease row: u64 = y * u64(cmd.width);
+      lease i: u64 = row + x0;
+      lease end: u64 = row + x1;
+      lease j: u64 = paint_src_at(cmd, x0, y);
+      if end <= dst.len {
+        if end >= 8 && mask.len >= 8 {
+          while i <= end - 8 && j <= mask.len - 8 {
+            // Coverage in both 16-bit halves of each pixel.
+            vpmovzxbd vc, [mask.ptr + j];
+            vpslld t, vc, 16;
+            vpor vc, vc, t;
+            // s = ink * coverage / 255
+            vpmullw srb, irb, vc;
+            vpmullw sga, iga, vc;
+            vpaddw srb, srb, vh;
+            vpaddw sga, sga, vh;
+            vpsrlw t, srb, 8;
+            vpaddw srb, srb, t;
+            vpsrlw srb, srb, 8;
+            vpsrlw t, sga, 8;
+            vpaddw sga, sga, t;
+            vpsrlw sga, sga, 8;
+            // k = 255 - sa
+            vpsrld vk, sga, 16;
+            vpslld t, vk, 16;
+            vpor vk, vk, t;
+            vpsubw vk, vm, vk;
+            vpsllw sga, sga, 8;
+            vpor srb, srb, sga;
+            // d * k / 255 + s
+            vmovdqu ga, [dst.ptr + i * 4];
+            vpand rb, ga, vm;
+            vpsrlw ga, ga, 8;
+            vpmullw rb, rb, vk;
+            vpmullw ga, ga, vk;
+            vpaddw rb, rb, vh;
+            vpaddw ga, ga, vh;
+            vpsrlw t, rb, 8;
+            vpaddw rb, rb, t;
+            vpsrlw rb, rb, 8;
+            vpsrlw t, ga, 8;
+            vpaddw ga, ga, t;
+            vpsrlw ga, ga, 8;
+            vpsllw ga, ga, 8;
+            vpor rb, rb, ga;
+            vpaddusb rb, rb, srb;
+            vmovdqu [dst.ptr + i * 4], rb;
+            i += 8;
+            j += 8;
+          }
+        }
+        while i < end {
+          if j < mask.len {
+            lease cov: u32 = mask[j];
+            if cov != 0 {
+              dst[i] = paint_over(dst[i], paint_mix(ink, cov, 0, 0));
+            }
+          }
+          i += 1;
+          j += 1;
+        }
+      }
+      y += 1;
+    }
+  }
+  vzeroupper;
+}

@@ -101,7 +101,7 @@ priv fn usage_text() -> str {
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--deny-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
+          mallow build [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -115,7 +115,10 @@ priv fn usage_text() -> str {
         Safe x86_64 and arm64 builds default to Lean-verified ELF64 at <input-stem>.o.
         Use --emit staticlib or -o lib.a for an archive with the object and its ABI fingerprints.
         Use --emit macho for arm64 Mach-O. Wasm and PTX output also require Lean verification.
-        Use --emit gas or -o file.s for assembly. Unsafe modules require GAS.
+        Use --emit gas or -o file.s for assembly. Object output refuses unsafe code by default.
+        build --allow-unsafe writes an x86_64 ELF64 object or static library that also holds
+        unsafe procs. Lean still has to accept every safe proc. The unsafe ones are listed
+        as assumptions, and verify refuses the object.
         --emit asm prints an uncertified x86_64 or arm64 listing for inspection only.
 
         verify rebuilds the policy and certificate from the source, then has Lean check the
@@ -1088,7 +1091,8 @@ priv fn module_stem(path: str) -> str {
     stem.to_owned()
 }
 
-priv fn write_static_library(ir: mallow.ir.IrModule, path: str, out_path: str, move object: Vec<u8>) -> u8
+// `built` says what Lean checked, for the message.
+priv fn write_static_library(ir: mallow.ir.IrModule, path: str, out_path: str, move object: Vec<u8>, built: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio } {
     let stem = module_stem(path)
     let dest = out_path.clone()
@@ -1104,7 +1108,7 @@ priv fn write_static_library(ir: mallow.ir.IrModule, path: str, out_path: str, m
         }
     }
     if !write_binary(dest, bytes) { return 1 }
-    write_stdout("ok: emitted Lean-verified ${ir.target.name()} static library -> $dest (${bytes.len()} bytes)\n")
+    write_stdout("ok: emitted $built ${ir.target.name()} static library -> $dest (${bytes.len()} bytes)\n")
     0
 }
 
@@ -1118,8 +1122,43 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Cl
     code
 }
 
+/// `build --allow-unsafe` for x86_64 ELF64 output. Any safe procedure that
+/// Lean rejects fails the build before a file is written.
+priv fn build_with_unsafe(modules: Vec<mallow.verify.WorkspaceModuleResult>, path: str, out_path: str, library: bool, mut phases: Phases) -> u8
+    needs { mallow.verify.MwCert, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let backend = std.time.Timer.start()
+    let verdict = mallow.verify.build_mixed_x86(modules, 0)
+    phases.split_backend(backend.elapsed_ns(), modules, 0, false)
+    let made = match verdict {
+        .Ok(m) => m
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error[E0701]: MachCheck failed for '$path': ${e.message}")
+            return 1
+        }
+    }
+    let safe = made.certified.len()
+    let assumed = made.assumed.len()
+    if safe > 0 { std.sys.Stdio.eprintln("MachCheck OK: $safe safe x86_64 proc(s) in '$path': ${std.text.join(made.certified, ", ")}") }
+    else { std.sys.Stdio.eprintln("WARNING: '$path' has no safe procedure, so Lean certified nothing") }
+    if assumed > 0 {
+        std.sys.Stdio.eprintln("WARNING: --allow-unsafe: Lean did NOT certify $assumed procedure(s) in this output. They are assumed:")
+        for a in made.assumed { std.sys.Stdio.eprintln("  - $a") }
+    } else { std.sys.Stdio.eprintln("note: '$path' imports unsafe code, but none of it is linked into this output") }
+    if safe > 0 && assumed > 0 {
+        std.sys.Stdio.eprintln("  The proofs of the safe procedures assume this code keeps the SysV ABI and stays out of their memory.")
+    }
+    std.sys.Stdio.eprintln("  `mallow verify` refuses this output.")
+    let built = "PARTLY CERTIFIED ($safe Lean-certified, $assumed assumed unsafe)"
+    if library { return write_static_library(modules[0].ir, path, out_path, made.object.clone(), built) }
+    let dest = if out_path.is_empty() { object_path(path) } else { out_path }
+    if !write_binary(dest, made.object) { return 1 }
+    write_stdout("ok: emitted $built x86_64 ELF64 -> $dest (${made.object.len()} bytes)\n")
+    0
+}
+
 priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verify.MwCert, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let deny_unsafe = false
+    let allow_unsafe = false
     let path: str = ""
     let out_path: str = ""
     let emit_kind: str = ""
@@ -1130,6 +1169,8 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         let a = args[i]
         if a == "--deny-unsafe" {
             deny_unsafe = true
+        } else if a == "--allow-unsafe" {
+            allow_unsafe = true
         } else if a == "--timings" {
             phases.on = true
         } else if a == "--emit" {
@@ -1191,7 +1232,11 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        return 2
+    }
+    if deny_unsafe && allow_unsafe {
+        std.sys.Stdio.eprintln("error: --deny-unsafe and --allow-unsafe contradict each other; pass one")
         return 2
     }
     if target_override.is_none() {
@@ -1224,7 +1269,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             .Wasm32 => "wasm"
             .Ptx => "ptx"
             .Arm64 if !out_path.ends_with(".s") => "elf"
-            .X86_64 if out_path.ends_with(".o") || (out_path.is_empty() && !has_unsafe) => "elf"
+            .X86_64 if out_path.ends_with(".o") || (out_path.is_empty() && (!has_unsafe || allow_unsafe)) => "elf"
             _ => "gas"
         }
     }
@@ -1244,12 +1289,23 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error: --emit-cert requires an x86_64 ELF64 object (--emit elf)")
         return 2
     }
+    if allow_unsafe && !(ir.target is .X86_64 && (eff_emit == "elf" || eff_emit == "staticlib")) {
+        std.sys.Stdio.eprintln("error: --allow-unsafe applies only to x86_64 --emit elf and --emit staticlib")
+        return 2
+    }
     if ir.target is .Arm64 && has_unsafe {
         std.sys.Stdio.eprintln("error[E0701]: arm64 output requires safe procedures; '$path' or its imports contain unsafe code that Lean cannot certify")
         return 1
     }
+    if allow_unsafe && has_unsafe {
+        if !cert_path.is_empty() {
+            std.sys.Stdio.eprintln("error[E0701]: --emit-cert requires safe procedures; no certificate covers '$path' with its unsafe code")
+            return 1
+        }
+        return build_with_unsafe(ws.modules, path, out_path, eff_emit == "staticlib", mut phases)
+    }
     if ir.target is .X86_64 && has_unsafe && (!is_text || out_path.ends_with(".o")) {
-        std.sys.Stdio.eprintln("error[E0701]: direct Lean-verified object output requires safe procedures; use `--emit gas` for modules with unsafe blocks")
+        std.sys.Stdio.eprintln("error[E0701]: direct Lean-verified object output requires safe procedures; use `--emit gas` for modules with unsafe blocks, or `--allow-unsafe` to certify only the safe ones")
         return 1
     }
 
@@ -1295,7 +1351,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 return 1
             }
             .Ok(.Binary(bytes)) => {
-                if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes) }
+                if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes, "Lean-verified") }
                 let dest = if !out_path.is_empty() { out_path }
                     else if ir.target is .Wasm32 { "out.wasm" } else { object_path(path) }
                 let summary: str = if ir.target is .Wasm32 {
@@ -1344,7 +1400,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 std.sys.Stdio.eprintln("error[E0701]: no complete Lean-verified ELF64 object for '$path' (safe procedures required)")
                 return 1
             }
-            if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes) }
+            if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes, "Lean-verified") }
             let dest = if out_path.is_empty() { object_path(path) } else { out_path }
             if !write_binary(dest, bytes) { return 1 }
             write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${bytes.len()} bytes)\n")

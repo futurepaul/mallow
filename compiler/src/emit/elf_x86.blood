@@ -9,6 +9,7 @@ pub struct ElfEmitError {
 pub enum ElfTarget {
     Global(u32) // module region id
     Callee(u32) // index in the enclosing procedure's callee_symbols
+    Address(u32) // the same index, as data (only raw assembly takes one)
 }
 
 @derive(Copy, Eq, Show)
@@ -538,6 +539,18 @@ priv fn Code.branch(mut c: Code, target: u32) {
     c.buf.push_u32_le(0)
 }
 
+priv fn Code.mov_imm(mut c: Code, w: mallow.isa.MachWidth, dst: mallow.isa.MachReg, imm: i64) fails { ElfEmitError } {
+    if w is .W64 && fits_i32(imm) {
+        c.group(w, 0xc6, 0, rm(dst))?
+        c.imm(w, imm)?
+    } else {
+        let d = gpr(dst)
+        c.rex(w, d >> 3, w is .W8 && d >= 4)
+        c.buf.push_byte((if w is .W8 { 0xb0 } else { 0xb8 }) | (d & 7))
+        if w is .W64 { c.buf.push_u64_le(imm.to_u64()) } else { c.imm(w, imm)? }
+    }
+}
+
 priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { ElfEmitError } {
     match ins {
         .Nop => c.buf.push_byte(0x90)
@@ -553,17 +566,7 @@ priv fn Code.insn(mut c: Code, ins: mallow.isa.MachInsn, pr: X86Proc) fails { El
         }
         .Prefetcht0 { addr } => c.legacy(.W32, 0x0f18, 1, .Mem(addr), false, false)?
         .MovReg { w, dst, src } => c.pair(w, 0x88, gpr(src), rm(dst))?
-        .MovImm { w, dst, imm } => {
-            if w is .W64 && fits_i32(imm) {
-                c.group(w, 0xc6, 0, rm(dst))?
-                c.imm(w, imm)?
-            } else {
-                let d = gpr(dst)
-                c.rex(w, d >> 3, w is .W8 && d >= 4)
-                c.buf.push_byte((if w is .W8 { 0xb0 } else { 0xb8 }) | (d & 7))
-                if w is .W64 { c.buf.push_u64_le(imm.to_u64()) } else { c.imm(w, imm)? }
-            }
-        }
+        .MovImm { w, dst, imm } => c.mov_imm(w, dst, imm)?
         .MovzxReg { dst_w, src_w, dst, src } => c.extend(false, dst_w, src_w, dst, rm(src))?
         .MovsxReg { dst_w, src_w, dst, src } => c.extend(true, dst_w, src_w, dst, rm(src))?
         .CmovReg { cond, w, dst, src } => {
@@ -780,26 +783,34 @@ priv fn encode_proc(pr: X86Proc) -> EncodedProcLayout fails { ElfEmitError } {
         c.insn(insns[pc], pr) catch {
             ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
         }
-        let end = c.buf.len()
-        let max_size: u64 = if insns[pc] is .StackZero { .. } { 19 } else { 15 }
-        require_encoding(end - offsets[pc] <= max_size && end <= 2147483647, "x86 instruction or procedure too large")?
-        offsets.push(end)
-        // ELF P names the field, whereas RIP points past the entire insn,
-        // including a possible trailing immediate (e.g. C7 /0).
-        for i in first..c.relocs.len() {
-            let bias = end - c.relocs[i].offset
-            c.relocs[i].addend -= bias.to_i64()
-        }
+        c.end_insn(mut offsets, first, if insns[pc] is .StackZero { .. } { 19 } else { 15 })?
     }
-    let bytes = std.bytes.Bytes.into_vec(move c.buf)
-    for fix in c.branches {
+    finish_proc(move c, move offsets)?
+}
+
+priv fn Code.end_insn(mut c: Code, mut offsets: Vec<u64>, first: u64, max_size: u64) fails { ElfEmitError } {
+    let end = c.buf.len()
+    require_encoding(end - offsets[offsets.len() - 1] <= max_size && end <= 2147483647, "x86 instruction or procedure too large")?
+    offsets.push(end)
+    // ELF P names the field, whereas RIP points past the entire insn,
+    // including a possible trailing immediate (e.g. C7 /0).
+    for i in first..c.relocs.len() {
+        let bias = end - c.relocs[i].offset
+        c.relocs[i].addend -= bias.to_i64()
+    }
+}
+
+priv fn finish_proc(move c: Code, move offsets: Vec<u64>) -> EncodedProcLayout fails { ElfEmitError } {
+    let Code { buf, branches, relocs } = move c
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    for fix in branches {
         let target = fix.1.to_u64()
-        require_encoding(target < insns.len() && offsets[target] < bytes.len(), "branch target outside procedure")?
+        require_encoding(target < offsets.len() - 1 && offsets[target] < bytes.len(), "branch target outside procedure")?
         let delta = offsets[target].to_i64() - (fix.0 + 4).to_i64()
         require_encoding(fits_i32(delta), "branch outside rel32")?
         for i in 0..4 { bytes[fix.0 + i] = (delta.to_u64() >> (8 * i)).to_u8() }
     }
-    EncodedProcLayout { bytes, offsets, relocations: c.relocs }
+    EncodedProcLayout { bytes, offsets, relocations: relocs }
 }
 
 // ET_REL: fixed section indices, shdrs immediately after the ELF header.
@@ -912,6 +923,24 @@ pub fn emit_x86_elf64(xm: X86Module) -> Result<Vec<u8>, ElfEmitError> {
 }
 
 priv fn build_elf(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
+    let text: Vec<TextProc> = []
+    for pr in xm.procs { text.push(safe_text(pr)?) }
+    write_elf(xm.globals, text)?
+}
+
+/// One encoded procedure, in `.text` order.
+priv struct TextProc {
+    name: str
+    exported: bool
+    layout: EncodedProcLayout
+    callees: Vec<str>
+}
+
+priv fn safe_text(pr: X86Proc) -> TextProc fails { ElfEmitError } {
+    TextProc { name: pr.name.clone(), exported: pr.is_export, layout: encode_x86_proc_bytes(pr)?, callees: pr.callee_symbols.clone() }
+}
+
+priv fn write_elf(statics: Vec<X86Global>, procs: Vec<TextProc>) -> Vec<u8> fails { ElfEmitError } {
     let defs: Vec<ElfSymbol> = []
     let globals: Map<u32, str> = Map.new()
     let objects: Set<str> = Set.new()
@@ -919,7 +948,7 @@ priv fn build_elf(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
     let ro_align: u64 = 1
     let bss_align: u64 = 1
     let bss: u64 = 0
-    for g in xm.globals {
+    for g in statics {
         let a = g.align.to_u64()
         let size = g.size.to_u64()
         require_encoding(a != 0 && (a & (a - 1)) == 0, "invalid alignment for '${g.name}'")?
@@ -945,15 +974,12 @@ priv fn build_elf(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
 
     // No intra-section padding: every text byte belongs to exactly one PC.
     let code = std.bytes.Bytes.new()
-    let layouts: Vec<Vec<ElfFixup>> = []
-    for pr in xm.procs {
-        let layout = encode_x86_proc_bytes(pr)?
+    for pr in procs {
         let value = code.len()
-        let size = layout.bytes.len()
+        let size = pr.layout.bytes.len()
         require_encoding(value + size <= 2147483647, "text exceeds small code model")?
-        defs.push(ElfSymbol { name: pr.name.clone(), exported: pr.is_export, section: ELF_TEXT, value, size })
-        code.push_bytes(layout.bytes)
-        layouts.push(move layout.relocations)
+        defs.push(ElfSymbol { name: pr.name.clone(), exported: pr.exported, section: ELF_TEXT, value, size })
+        code.push_bytes(pr.layout.bytes)
     }
 
     let tab = SymbolTable { indices: Map.new(), strings: std.bytes.Bytes.new(), entries: std.bytes.Bytes.new() }
@@ -966,16 +992,16 @@ priv fn build_elf(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
     // All calls (including local and tail calls) use PLT32. Undefined
     // symbols follow definitions, in first-reference order.
     let rela = std.bytes.Bytes.new()
-    for i in 0..layouts.len() {
-        let base = defs[xm.globals.len() + i].value
-        for fix in layouts[i] {
+    for i in 0..procs.len() {
+        let base = defs[statics.len() + i].value
+        for fix in procs[i].layout.relocations {
             let name = match fix.target {
                 .Global(id) => {
                     let .Some(n) = globals.get_cloned(id) else { fail ElfEmitError { message: "unknown global $id" } }
                     n
                 }
-                .Callee(id) => {
-                    let n = xm.procs[i].callee_symbols[id.to_u64()]
+                .Callee(id) | .Address(id) => {
+                    let n = procs[i].callees[id.to_u64()]
                     require_encoding(!objects.contains(n), "call targets an object")?
                     if !tab.indices.contains(n) {
                         tab.add(ElfSymbol { name: n.clone(), exported: true, section: 0, value: 0, size: 0 })?
@@ -985,7 +1011,7 @@ priv fn build_elf(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
             }
             let .Some(idx) = tab.indices.get_cloned(name) else { fail ElfEmitError { message: "unknown ELF symbol" } }
             rela.push_u64_le(base + fix.offset)
-            rela.push_u32_le(if fix.target is .Global(_) { 2 } else { 4 })
+            rela.push_u32_le(if fix.target is .Callee(_) { 4 } else { 2 })
             rela.push_u32_le(idx)
             rela.push_u64_le(fix.addend.to_u64())
         }
@@ -1005,4 +1031,1045 @@ priv fn build_elf(xm: X86Module) -> Vec<u8> fails { ElfEmitError } {
     require_encoding(img.headers.len() == ELF_DATA_OFFSET && img.names.view_of() == names.view_of(), "ELF table layout mismatch")?
     img.headers.push_bytes(img.data.view_of())
     std.bytes.Bytes.into_vec(move img.headers)
+}
+
+// Raw assembly from unsafe bodies, for `build --allow-unsafe`. Lean never sees
+// these bytes, so every form that is not encoded exactly here is an error.
+
+/// The names a module's raw assembly may use besides registers and labels.
+pub struct RawScope {
+    /// Set on private names by the workspace linker, for example `m1.`.
+    pub prefix: str
+    pub consts: Map<str, i64>
+}
+
+priv struct RawEnv {
+    prefix: str
+    consts: Map<str, i64>
+    globals: Map<str, u32>
+    procs: Set<str>
+    labels: Map<str, u32>
+    callees: Vec<str>
+    // Set by an operand that takes a procedure's address.
+    address: Option<u32> = .None
+}
+
+@derive(Copy)
+priv enum RawArg {
+    Reg(mallow.isa.MachWidth, mallow.isa.MachReg)
+    Mem(Option<mallow.isa.MachWidth>, mallow.isa.MachAddress)
+    Imm(i64)
+}
+
+/// A constant plus scaled registers plus at most one symbol.
+priv struct RawSum {
+    n: i64 = 0
+    regs: Vec<(mallow.isa.MachReg, i64)> = []
+    rip: bool = false
+    symbol: Option<str> = .None
+}
+
+priv struct RawTokens {
+    toks: Vec<str>
+    pos: u64 = 0
+}
+
+priv fn raw_error(message: str) fails { ElfEmitError } { fail ElfEmitError { message: message.clone() } }
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn raw_tokens(text: str) -> RawTokens fails { ElfEmitError } {
+    let toks: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let start = i
+        i += 1
+        if b == ' ' || b == '\t' { continue }
+        if is_name_byte(b) {
+            while i < text.len() && is_name_byte(text.byte(i)) { i += 1 }
+        } else {
+            require_encoding(b == '[' || b == ']' || b == '(' || b == ')' || b == '+' || b == '-' || b == '*' || b == '~',
+                "unsupported character in operand '$text'")?
+        }
+        let tok: view str = text[start..i]
+        toks.push(tok.to_owned())
+    }
+    RawTokens { toks }
+}
+
+priv fn RawTokens.take(mut t: RawTokens, word: str) -> bool {
+    if t.pos >= t.toks.len() || t.toks[t.pos] != word { return false }
+    t.pos += 1
+    true
+}
+
+// Literals cover u64. Its upper half denotes the same bits as a negative i64.
+priv fn raw_literal(tok: str) -> i64 fails { ElfEmitError } {
+    let hex = tok.starts_with("0x") || tok.starts_with("0X")
+    let base: u64 = if hex { 16 } else { 10 }
+    let n: u64 = 0
+    let at: u64 = if hex { 2 } else { 0 }
+    let digits: u64 = 0
+    while at < tok.len() {
+        let b = tok.byte(at)
+        at += 1
+        if b == '_' { continue }
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if hex && b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 16 }
+        require_encoding(d < base && n <= (std.u64.MAX - d) / base, "invalid integer '$tok'")?
+        n = n * base + d
+        digits += 1
+    }
+    require_encoding(digits > 0, "invalid integer '$tok'")?
+    n.to_i64()
+}
+
+// Terms stay far from the i64 limits, so sums and products cannot wrap. A
+// single literal may still use all 64 bits.
+priv fn raw_term_ok(n: i64) -> bool { n >= -1099511627776 && n <= 1099511627776 }
+
+priv fn RawSum.scale(mut s: RawSum, k: i64) fails { ElfEmitError } {
+    if k == 1 { return }
+    require_encoding(s.symbol.is_none() && !s.rip, "a symbol cannot be negated or scaled")?
+    if k != -1 || s.n == std.i64.MIN {
+        require_encoding(k >= -4194304 && k <= 4194304 && s.n >= -4194304 && s.n <= 4194304, "constant product too large")?
+    }
+    s.n = s.n * k
+    for r in mut s.regs {
+        require_encoding(k >= 1 && k <= 8 && r.1 <= 8, "invalid register scale")?
+        r.1 = r.1 * k
+    }
+}
+
+priv fn RawTokens.sum(mut t: RawTokens, env: RawEnv) -> RawSum fails { ElfEmitError } {
+    let acc = t.product(env)?
+    while t.pos < t.toks.len() && (t.toks[t.pos] == "+" || t.toks[t.pos] == "-") {
+        let minus = t.toks[t.pos] == "-"
+        t.pos += 1
+        let rhs = t.product(env)?
+        if minus { rhs.scale(-1)? }
+        require_encoding(raw_term_ok(acc.n) && raw_term_ok(rhs.n), "constant sum too large")?
+        acc.n += rhs.n
+        acc.regs.append_move(move rhs.regs)
+        require_encoding(!(acc.rip && rhs.rip) && (acc.symbol.is_none() || rhs.symbol.is_none()), "more than one symbol in an address")?
+        acc.rip = acc.rip || rhs.rip
+        if acc.symbol.is_none() { acc.symbol = move rhs.symbol }
+    }
+    acc
+}
+
+priv fn RawTokens.product(mut t: RawTokens, env: RawEnv) -> RawSum fails { ElfEmitError } {
+    let acc = t.factor(env)?
+    while t.take("*") {
+        let rhs = t.factor(env)?
+        if acc.regs.is_empty() && acc.symbol.is_none() && !acc.rip {
+            let k = acc.n
+            acc = move rhs
+            acc.scale(k)?
+        } else {
+            require_encoding(rhs.regs.is_empty() && rhs.symbol.is_none() && !rhs.rip, "cannot multiply two registers")?
+            acc.scale(rhs.n)?
+        }
+    }
+    acc
+}
+
+priv fn RawTokens.factor(mut t: RawTokens, env: RawEnv) -> RawSum fails { ElfEmitError } {
+    require_encoding(t.pos < t.toks.len(), "incomplete operand")?
+    let tok = t.toks[t.pos].clone()
+    t.pos += 1
+    if tok == "+" { return t.factor(env)? }
+    if tok == "-" {
+        let s = t.factor(env)?
+        s.scale(-1)?
+        return s
+    }
+    if tok == "~" {
+        let s = t.factor(env)?
+        require_encoding(s.regs.is_empty() && s.symbol.is_none() && !s.rip, "`~` needs a constant")?
+        s.n = -1 - s.n
+        return s
+    }
+    if tok == "(" {
+        let s = t.sum(env)?
+        require_encoding(t.take(")"), "missing `)` in operand")?
+        return s
+    }
+    if tok.byte(0) >= '0' && tok.byte(0) <= '9' { return RawSum { n: raw_literal(tok)? } }
+    if tok == "rip" { return RawSum { rip: true } }
+    if mallow.isa.parse_gpr(tok) is .Some(r) {
+        require_encoding(r.bits == 64, "address register '$tok' is not 64 bits wide")?
+        return RawSum { regs: [(r.family, 1)] }
+    }
+    require_encoding(is_name_byte(tok.byte(0)), "unexpected '$tok' in operand")?
+    if env.consts.get_cloned(tok) is .Some(n) { return RawSum { n } }
+    RawSum { symbol: .Some(tok) }
+}
+
+priv fn RawEnv.callee(mut env: RawEnv, name: str) -> u32 {
+    let private_name = "${env.prefix}$name"
+    let full = if env.procs.contains(private_name) { private_name } else { name.clone() }
+    for i in 0..env.callees.len() { if env.callees[i] == full { return i.to_u32() } }
+    env.callees.push(full)
+    (env.callees.len() - 1).to_u32()
+}
+
+priv fn RawEnv.address_of(mut env: RawEnv, move s: RawSum) -> mallow.isa.MachAddress fails { ElfEmitError } {
+    require_encoding(fits_i32(s.n), "displacement outside signed disp32")?
+    if s.symbol is .Some(name) {
+        require_encoding(s.rip, "'$name' is not a register or constant; write [rip + $name] for a global, or name a parameter's register")?
+        require_encoding(s.regs.is_empty(), "RIP-relative address with a register")?
+        let rid: u32 = if env.globals.get_cloned("${env.prefix}$name") is .Some(id) { id }
+            else if env.globals.get_cloned(name) is .Some(id) { id } else {
+                require_encoding(env.procs.contains(name) || env.procs.contains("${env.prefix}$name"), "unknown symbol '$name'")?
+                env.address = .Some(env.callee(name))
+                0
+            }
+        return mallow.isa.MachAddress { base: .None, index: .None, scale: 1, disp: s.n, global_rid: .Some(rid) }
+    }
+    require_encoding(!s.rip, "`rip` needs a symbol")?
+    require_encoding(s.regs.len() == 1 || s.regs.len() == 2, "an address needs one or two registers")?
+    let base: Option<mallow.isa.MachReg> = .None
+    let index: Option<(mallow.isa.MachReg, i64)> = .None
+    for r in s.regs {
+        if r.1 == 1 && base.is_none() { base = .Some(r.0) }
+        else if index.is_none() { index = .Some(r) }
+        else { raw_error("an address can scale only one register")? }
+    }
+    // SIB cannot index by rsp, but an unscaled pair can swap.
+    if index is .Some((.Rsp, 1)) && base is .Some(b) {
+        base = .Some(.Rsp)
+        index = .Some((b, 1))
+    }
+    let (reg, scale): (Option<mallow.isa.MachReg>, i64) = if index is .Some(i) { (.Some(i.0), i.1) } else { (.None, 1) }
+    require_encoding(scale == 1 || scale == 2 || scale == 4 || scale == 8, "invalid register scale")?
+    mallow.isa.MachAddress { base, index: reg, scale: scale.to_u8(), disp: s.n, global_rid: .None }
+}
+
+priv fn raw_width(word: str) -> Option<mallow.isa.MachWidth> {
+    match word {
+        "byte" => .Some(.W8)
+        "word" => .Some(.W16)
+        "dword" => .Some(.W32)
+        "qword" => .Some(.W64)
+        _ => .None
+    }
+}
+
+priv fn RawEnv.operand(mut env: RawEnv, text: str) -> RawArg fails { ElfEmitError } {
+    let t = raw_tokens(text)?
+    require_encoding(!t.toks.is_empty(), "empty operand")?
+    let size = raw_width(t.toks[0])
+    if size.is_some() {
+        t.pos = 1
+        let _ = t.take("ptr")
+    }
+    if t.take("[") {
+        let rel = t.take("rel")
+        let s = t.sum(env)?
+        s.rip = s.rip || rel
+        require_encoding(t.take("]") && t.pos == t.toks.len(), "malformed address '$text'")?
+        return .Mem(size, env.address_of(move s)?)
+    }
+    require_encoding(size.is_none(), "operand size without an address in '$text'")?
+    if t.toks.len() == 1 && mallow.isa.parse_gpr(t.toks[0]) is .Some(r) {
+        require_encoding(!r.is_high8, "high-byte register '$text' is not supported")?
+        let w: mallow.isa.MachWidth = if r.bits == 8 { .W8 } else if r.bits == 16 { .W16 } else if r.bits == 32 { .W32 } else { .W64 }
+        return .Reg(w, r.family)
+    }
+    let s = t.sum(env)?
+    require_encoding(t.pos == t.toks.len(), "malformed operand '$text'")?
+    if s.symbol is .Some(name) {
+        raw_error("'$name' is not a register, constant or address; raw assembly cannot name parameters or leases")?
+    }
+    require_encoding(s.regs.is_empty() && !s.rip, "malformed operand '$text'")?
+    .Imm(s.n)
+}
+
+// Split on commas outside brackets.
+priv fn raw_split(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    if text.trim().is_empty() { return parts }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '[' || b == '(' { depth += 1 }
+        if (b == ']' || b == ')') && depth > 0 { depth -= 1 }
+        if b == ',' && depth == 0 {
+            let part: view str = text[start..i]
+            parts.push(part.to_owned().trim())
+            start = i + 1
+        }
+    }
+    let last: view str = text[start..text.len()]
+    parts.push(last.to_owned().trim())
+    parts
+}
+
+priv fn raw_word(text: str) -> (str, str) {
+    for i in 0..text.len() {
+        if text.byte(i) == ' ' || text.byte(i) == '\t' {
+            let head: view str = text[0..i]
+            let tail: view str = text[i..text.len()]
+            return (head.to_owned(), tail.to_owned().trim())
+        }
+    }
+    (text.clone(), "")
+}
+
+priv fn raw_fixed(name: str) -> Option<Vec<u8>> {
+    match name {
+        "nop" => .Some([0x90])
+        "ret" => .Some([0xc3])
+        "syscall" => .Some([0x0f, 0x05])
+        "cpuid" => .Some([0x0f, 0xa2])
+        "rdtsc" => .Some([0x0f, 0x31])
+        "rdtscp" => .Some([0x0f, 0x01, 0xf9])
+        "rdpmc" => .Some([0x0f, 0x33])
+        "xgetbv" => .Some([0x0f, 0x01, 0xd0])
+        "ud2" => .Some([0x0f, 0x0b])
+        "int3" => .Some([0xcc])
+        "hlt" => .Some([0xf4])
+        "cld" => .Some([0xfc])
+        "std" => .Some([0xfd])
+        "clc" => .Some([0xf8])
+        "stc" => .Some([0xf9])
+        "cmc" => .Some([0xf5])
+        "pause" => .Some([0xf3, 0x90])
+        "lfence" => .Some([0x0f, 0xae, 0xe8])
+        "mfence" => .Some([0x0f, 0xae, 0xf0])
+        "sfence" => .Some([0x0f, 0xae, 0xf8])
+        "leave" => .Some([0xc9])
+        "cbw" => .Some([0x66, 0x98])
+        "cwde" => .Some([0x98])
+        "cdqe" => .Some([0x48, 0x98])
+        "cwd" => .Some([0x66, 0x99])
+        "cdq" => .Some([0x99])
+        "cqo" => .Some([0x48, 0x99])
+        "pushfq" => .Some([0x9c])
+        "popfq" => .Some([0x9d])
+        "endbr64" => .Some([0xf3, 0x0f, 0x1e, 0xfa])
+        "vzeroupper" => .Some([0xc5, 0xf8, 0x77])
+        _ => .None
+    }
+}
+
+// The byte opcode and whether the instruction compares (so `repne` applies).
+priv fn raw_string_op(name: str) -> Option<(u8, bool, mallow.isa.MachWidth)> {
+    if name.len() != 5 { return .None }
+    let w: mallow.isa.MachWidth = match name.byte(4) {
+        'b' => .W8
+        'w' => .W16
+        'd' => .W32
+        'q' => .W64
+        _ => return .None
+    }
+    let stem: view str = name[0..4]
+    match stem.to_owned() {
+        "movs" => .Some((0xa4, false, w))
+        "cmps" => .Some((0xa6, true, w))
+        "stos" => .Some((0xaa, false, w))
+        "lods" => .Some((0xac, false, w))
+        "scas" => .Some((0xae, true, w))
+        _ => .None
+    }
+}
+
+priv fn raw_cc(name: str, prefix: str) -> Option<u32> {
+    if !name.starts_with(prefix) { return .None }
+    let tail: view str = name[prefix.len()..name.len()]
+    match tail.to_owned() {
+        "o" => .Some(0)
+        "no" => .Some(1)
+        "b" | "c" | "nae" => .Some(2)
+        "ae" | "nb" | "nc" => .Some(3)
+        "e" | "z" => .Some(4)
+        "ne" | "nz" => .Some(5)
+        "be" | "na" => .Some(6)
+        "a" | "nbe" => .Some(7)
+        "s" => .Some(8)
+        "ns" => .Some(9)
+        "p" | "pe" => .Some(10)
+        "np" | "po" => .Some(11)
+        "l" | "nge" => .Some(12)
+        "ge" | "nl" => .Some(13)
+        "le" | "ng" => .Some(14)
+        "g" | "nle" => .Some(15)
+        _ => .None
+    }
+}
+
+priv fn raw_alu(name: str) -> Option<u8> {
+    match name {
+        "add" => .Some(0)
+        "or" => .Some(1)
+        "adc" => .Some(2)
+        "sbb" => .Some(3)
+        "and" => .Some(4)
+        "sub" => .Some(5)
+        "xor" => .Some(6)
+        "cmp" => .Some(7)
+        _ => .None
+    }
+}
+
+priv fn raw_unary(name: str) -> Option<(u32, u8)> {
+    match name {
+        "inc" => .Some((0xfe, 0))
+        "dec" => .Some((0xfe, 1))
+        "not" => .Some((0xf6, 2))
+        "neg" => .Some((0xf6, 3))
+        "mul" => .Some((0xf6, 4))
+        "imul" => .Some((0xf6, 5))
+        "div" => .Some((0xf6, 6))
+        "idiv" => .Some((0xf6, 7))
+        _ => .None
+    }
+}
+
+priv fn raw_shift(name: str) -> Option<u8> {
+    match name {
+        "rol" => .Some(0)
+        "ror" => .Some(1)
+        "rcl" => .Some(2)
+        "rcr" => .Some(3)
+        "shl" | "sal" => .Some(4)
+        "shr" => .Some(5)
+        "sar" => .Some(7)
+        _ => .None
+    }
+}
+
+priv fn raw_bit_test(name: str) -> Option<u8> {
+    match name {
+        "bt" => .Some(4)
+        "bts" => .Some(5)
+        "btr" => .Some(6)
+        "btc" => .Some(7)
+        _ => .None
+    }
+}
+
+// Sign-extend an immediate that fits `w` as either signed or unsigned.
+priv fn raw_imm(w: mallow.isa.MachWidth, n: i64) -> i64 fails { ElfEmitError } {
+    let (span, half): (i64, i64) = match w {
+        .W8 => (256, 128)
+        .W16 => (65536, 32768)
+        .W32 => (4294967296, 2147483648)
+        .W64 => return n
+    }
+    require_encoding(n >= 0 - half && n < span, "immediate $n does not fit $w")?
+    if n >= half { n - span } else { n }
+}
+
+priv fn imm8(n: i64) -> bool { n >= -128 && n <= 127 }
+
+// GNU as prefers imm8, then the accumulator form, then the general form.
+priv fn Code.raw_alu_imm(mut c: Code, w: mallow.isa.MachWidth, digit: u8, dst: RM, value: i64) fails { ElfEmitError } {
+    let n = raw_imm(w, value)?
+    if w != .W8 && imm8(n) {
+        c.legacy(w, 0x83, digit, dst, false, false)?
+        c.buf.push_byte(n.to_u8())
+        return
+    }
+    if dst is .Reg(0) {
+        c.rex(w, 0, false)
+        c.buf.push_byte((digit << 3) | (if w is .W8 { 4 } else { 5 }))
+    } else { c.group(w, 0x80, digit, dst)? }
+    c.imm(w, n)?
+}
+
+priv fn RawArg.width(a: RawArg) -> Option<mallow.isa.MachWidth> {
+    match a {
+        .Reg(w, _) => .Some(w)
+        .Mem(w, _) => w
+        .Imm(_) => .None
+    }
+}
+
+priv fn raw_rm(a: RawArg) -> RM fails { ElfEmitError } {
+    match a {
+        .Reg(_, r) => rm(r)
+        .Mem(_, addr) => .Mem(addr)
+        .Imm(_) => fail ElfEmitError { message: "an immediate cannot be used here" }
+    }
+}
+
+// The width two operands share. A bare address takes the register's.
+priv fn raw_common(a: RawArg, b: RawArg) -> mallow.isa.MachWidth fails { ElfEmitError } {
+    let own = a.width()
+    let .Some(w) = (if own.is_some() { own } else { b.width() }) else { fail ElfEmitError { message: "operand size is ambiguous; add byte, word, dword or qword" } }
+    require_encoding(a.width().is_none() || b.width().is_none() || a.width() == b.width(), "operand sizes differ")?
+    w
+}
+
+priv fn raw_own_width(a: RawArg) -> mallow.isa.MachWidth fails { ElfEmitError } {
+    let .Some(w) = a.width() else { fail ElfEmitError { message: "operand size is ambiguous; add byte, word, dword or qword" } }
+    w
+}
+
+priv fn Code.raw_symbol(mut c: Code, mut env: RawEnv, name: str) fails { ElfEmitError } {
+    if env.labels.get_cloned(name) is .Some(pc) { c.branch(pc); return }
+    require_encoding(!name.is_empty() && !name.starts_with(".") && !(name.byte(0) >= '0' && name.byte(0) <= '9'), "undefined label '$name'")?
+    for i in 0..name.len() { require_encoding(is_name_byte(name.byte(i)), "invalid branch target '$name'")? }
+    require_encoding(!env.consts.contains(name), "'$name' is a constant, not a branch target")?
+    let id = env.callee(name)
+    c.relocs.push(ElfFixup { offset: c.buf.len(), target: .Callee(id), addend: 0 })
+    c.buf.push_u32_le(0)
+}
+
+// `lock` needs a memory destination and one of these operations.
+priv fn raw_lockable(name: str) -> bool {
+    match name {
+        "add" | "or" | "adc" | "sbb" | "and" | "sub" | "xor" | "inc" | "dec" | "not" | "neg"
+            | "xchg" | "cmpxchg" | "cmpxchg8b" | "cmpxchg16b" | "xadd" | "bts" | "btr" | "btc" => true
+        _ => false
+    }
+}
+
+priv fn Code.raw(mut c: Code, mut env: RawEnv, text: str) fails { ElfEmitError } {
+    let (name, rest) = raw_word(text.trim())
+    let repeat: u8 = match name {
+        "rep" | "repe" | "repz" => 0xf3
+        "repne" | "repnz" => 0xf2
+        _ => 0
+    }
+    if repeat != 0 {
+        let .Some((opcode, compares, w)) = raw_string_op(rest) else { fail ElfEmitError { message: "'$name' needs a string instruction" } }
+        require_encoding(repeat == 0xf3 || compares, "'$name' needs a string comparison")?
+        if w is .W16 { c.buf.push_byte(0x66) }
+        c.buf.push_byte(repeat)
+        if w is .W64 { c.buf.push_byte(0x48) }
+        c.buf.push_byte(if w is .W8 { opcode } else { opcode + 1 })
+        return
+    }
+    let locked = name == "lock"
+    if locked {
+        let inner = raw_word(rest)
+        name = inner.0.clone()
+        rest = inner.1.clone()
+    }
+    let parts = raw_split(rest)
+    if !locked && parts.is_empty() {
+        if raw_fixed(name) is .Some(bytes) { c.buf.push_bytes(bytes); return }
+        if raw_string_op(name) is .Some((opcode, _, w)) {
+            c.rex(w, 0, false)
+            c.buf.push_byte(if w is .W8 { opcode } else { opcode + 1 })
+            return
+        }
+    }
+    // A branch target is a name, not an operand.
+    let is_call = name == "call"
+    let jump = raw_cc(name, "j")
+    if !locked && parts.len() == 1 && (is_call || name == "jmp" || jump.is_some()) {
+        let target = parts[0]
+        if jump is .Some(code) {
+            c.buf.push_byte(0x0f)
+            c.buf.push_byte(0x80 | code.to_u8())
+            c.raw_symbol(mut env, target)?
+        } else if target.contains("[") || mallow.isa.parse_gpr(target).is_some() {
+            let a = env.operand(target)?
+            require_encoding(a.width() is .None | .Some(.W64), "an indirect branch needs a 64-bit operand")?
+            c.legacy(.W32, 0xff, if is_call { 2 } else { 4 }, raw_rm(a)?, false, false)?
+        } else {
+            c.buf.push_byte(if is_call { 0xe8 } else { 0xe9 })
+            c.raw_symbol(mut env, target)?
+        }
+        return
+    }
+    let args: Vec<RawArg> = []
+    for part in parts { args.push(env.operand(part)?) }
+    if locked {
+        require_encoding(raw_lockable(name) && !args.is_empty()
+            && (args[0] is .Mem(_, _) || (name == "xchg" && args[args.len() - 1] is .Mem(_, _))),
+            "'lock $name' needs a memory destination and an atomic instruction")?
+        // GNU as puts the operand-size prefix first.
+        let w: Option<mallow.isa.MachWidth> = .None
+        for a in args { if w.is_none() { w = a.width() } }
+        let at = c.buf.len()
+        c.buf.push_byte(0xf0)
+        c.raw_args(name, args)?
+        if w is .Some(.W16) {
+            let pair = c.buf.slice_mut(at, at + 2)
+            pair[0] = 0x66
+            pair[1] = 0xf0
+        }
+        return
+    }
+    c.raw_args(name, args)?
+}
+
+priv fn Code.raw_args(mut c: Code, name: str, args: Vec<RawArg>) fails { ElfEmitError } {
+    match args.len() {
+        1 => c.raw_one(name, args[0])?
+        2 => c.raw_two(name, args[0], args[1])?
+        3 if name == "imul" => {
+            let .Reg(w, dst) = args[0] else { fail ElfEmitError { message: "imul needs a register destination" } }
+            let .Imm(value) = args[2] else { fail ElfEmitError { message: "imul needs an immediate third operand" } }
+            require_encoding(w != .W8 && raw_common(args[0], args[1])? == w, "invalid imul operands")?
+            let n = raw_imm(w, value)?
+            c.legacy(w, if imm8(n) { 0x6b } else { 0x69 }, gpr(dst), raw_rm(args[1])?, false, false)?
+            if imm8(n) { c.buf.push_byte(n.to_u8()) } else { c.imm(w, n)? }
+        }
+        _ => raw_error("unsupported instruction '$name' with ${args.len()} operand(s)")?
+    }
+}
+
+priv fn Code.raw_one(mut c: Code, name: str, a: RawArg) fails { ElfEmitError } {
+    if raw_unary(name) is .Some((opcode, digit)) { c.group(raw_own_width(a)?, opcode, digit, raw_rm(a)?)?; return }
+    if raw_cc(name, "set") is .Some(code) {
+        require_encoding(a.width() is .None | .Some(.W8), "'$name' needs a byte operand")?
+        c.legacy(.W8, 0x0f90 | code, 0, raw_rm(a)?, true, false)?
+        return
+    }
+    match name {
+        "push" | "pop" => {
+            let is_push = name == "push"
+            match a {
+                .Reg(.W64, r) => {
+                    c.rex(.W32, gpr(r) >> 3, false)
+                    c.buf.push_byte((if is_push { 0x50 } else { 0x58 }) | (gpr(r) & 7))
+                }
+                .Mem(.Some(.W64), _) => c.legacy(.W32, if is_push { 0xff } else { 0x8f }, if is_push { 6 } else { 0 }, raw_rm(a)?, false, false)?
+                .Imm(n) if is_push && imm8(n) => c.buf.push_bytes([0x6a, n.to_u8()])
+                .Imm(n) if is_push && fits_i32(n) => {
+                    c.buf.push_byte(0x68)
+                    c.buf.push_u32_le(n.to_u32())
+                }
+                _ => raw_error("'$name' needs a 64-bit operand")?
+            }
+        }
+        "ret" => {
+            let .Imm(n) = a else { fail ElfEmitError { message: "'ret' needs an immediate" } }
+            require_encoding(n >= 0 && n <= 65535, "'ret' count outside 16 bits")?
+            c.buf.push_byte(0xc2)
+            c.buf.push_u16_le(n.to_u16())
+        }
+        "int" => {
+            let .Imm(n) = a else { fail ElfEmitError { message: "'int' needs an immediate" } }
+            require_encoding(n >= 0 && n <= 255, "'int' vector outside 8 bits")?
+            if n == 3 { c.buf.push_byte(0xcc) } else { c.buf.push_bytes([0xcd, n.to_u8()]) }
+        }
+        "bswap" => {
+            let .Reg(w, r) = a else { fail ElfEmitError { message: "'bswap' needs a register" } }
+            require_encoding(wide(w), "invalid bswap width")?
+            c.rex(w, gpr(r) >> 3, false)
+            c.buf.push_byte(0x0f)
+            c.buf.push_byte(0xc8 | (gpr(r) & 7))
+        }
+        "rdrand" | "rdseed" => {
+            let .Reg(w, r) = a else { fail ElfEmitError { message: "'$name' needs a register" } }
+            require_encoding(w != .W8, "invalid $name width")?
+            c.legacy(w, 0x0fc7, if name == "rdrand" { 6 } else { 7 }, rm(r), false, false)?
+        }
+        "cmpxchg8b" | "cmpxchg16b" | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" | "prefetchw"
+            | "clflush" | "clflushopt" | "clwb" => {
+            require_encoding(a is .Mem(.None, _) || (a is .Mem(.Some(.W8), _) && !name.starts_with("cmpxchg")), "'$name' needs an address")?
+            let (opcode, digit): (u32, u8) = match name {
+                "cmpxchg8b" | "cmpxchg16b" => (0x0fc7, 1)
+                "prefetchnta" => (0x0f18, 0)
+                "prefetcht0" => (0x0f18, 1)
+                "prefetcht1" => (0x0f18, 2)
+                "prefetcht2" => (0x0f18, 3)
+                "prefetchw" => (0x0f0d, 1)
+                "clwb" => (0x0fae, 6)
+                _ => (0x0fae, 7)
+            }
+            if name == "clflushopt" || name == "clwb" { c.buf.push_byte(0x66) }
+            c.legacy(if name == "cmpxchg16b" { .W64 } else { .W32 }, opcode, digit, raw_rm(a)?, false, false)?
+        }
+        _ => raw_error("unsupported instruction '$name' with 1 operand(s)")?
+    }
+}
+
+priv fn Code.raw_two(mut c: Code, name: str, a: RawArg, b: RawArg) fails { ElfEmitError } {
+    require_encoding(!(a is .Imm(_)) && !(a is .Mem(_, _) && b is .Mem(_, _)), "invalid operands for '$name'")?
+    if raw_alu(name) is .Some(digit) {
+        let w = raw_common(a, b)?
+        match b {
+            .Reg(_, r) => c.pair(w, digit.to_u32() << 3, gpr(r), raw_rm(a)?)?
+            .Imm(n) => c.raw_alu_imm(w, digit, raw_rm(a)?, n)?
+            .Mem(_, addr) => {
+                let .Reg(_, r) = a else { return }
+                c.pair(w, (digit.to_u32() << 3) | 2, gpr(r), .Mem(addr))?
+            }
+        }
+        return
+    }
+    if raw_shift(name) is .Some(digit) {
+        let w = raw_own_width(a)?
+        match b {
+            .Reg(.W8, .Rcx) => c.group(w, 0xd2, digit, raw_rm(a)?)?
+            .Imm(1) => c.group(w, 0xd0, digit, raw_rm(a)?)?
+            .Imm(n) => {
+                require_encoding(n >= 0 && n <= 255, "shift count outside imm8")?
+                c.group(w, 0xc0, digit, raw_rm(a)?)?
+                c.buf.push_byte(n.to_u8())
+            }
+            _ => raw_error("a shift count is `cl` or an immediate")?
+        }
+        return
+    }
+    if raw_bit_test(name) is .Some(digit) {
+        let w = raw_common(a, b)?
+        require_encoding(w != .W8, "invalid $name width")?
+        match b {
+            .Reg(_, r) => c.legacy(w, 0x0f83 | (digit.to_u32() << 3), gpr(r), raw_rm(a)?, false, false)?
+            .Imm(n) => {
+                require_encoding(n >= 0 && n <= 255, "bit index outside imm8")?
+                c.legacy(w, 0x0fba, digit, raw_rm(a)?, false, false)?
+                c.buf.push_byte(n.to_u8())
+            }
+            _ => raw_error("invalid operands for '$name'")?
+        }
+        return
+    }
+    if name == "cmpxchg" || name == "xadd" {
+        let .Reg(_, r) = b else { fail ElfEmitError { message: "'$name' needs a register source" } }
+        c.pair(raw_common(a, b)?, if name == "xadd" { 0x0fc0 } else { 0x0fb0 }, gpr(r), raw_rm(a)?)?
+        return
+    }
+    if name == "mov" || name == "test" || name == "xchg" {
+        c.raw_move(name, a, b)?
+        return
+    }
+    // The rest write a register.
+    let .Reg(w, dst) = a else { fail ElfEmitError { message: "unsupported instruction '$name' with these operands" } }
+    if raw_cc(name, "cmov") is .Some(code) {
+        require_encoding(w != .W8 && raw_common(a, b)? == w, "invalid $name width")?
+        c.legacy(w, 0x0f40 | code, gpr(dst), raw_rm(b)?, false, false)?
+        return
+    }
+    match name {
+        "lea" => {
+            let .Mem(_, addr) = b else { fail ElfEmitError { message: "'lea' needs an address" } }
+            require_encoding(w != .W8, "byte lea")?
+            c.legacy(w, 0x8d, gpr(dst), .Mem(addr), false, false)?
+        }
+        "movzx" | "movsx" | "movsxd" => {
+            let from = raw_own_width(b)?
+            require_encoding((from is .W32) == (name == "movsxd"), "invalid $name source width")?
+            c.extend(name != "movzx", w, from, dst, raw_rm(b)?)?
+        }
+        "imul" => {
+            if b is .Imm(_) { c.raw_args(name, [a, a, b])?; return }
+            require_encoding(w != .W8 && raw_common(a, b)? == w, "invalid imul width")?
+            c.legacy(w, 0x0faf, gpr(dst), raw_rm(b)?, false, false)?
+        }
+        "bsf" | "bsr" | "popcnt" | "tzcnt" | "lzcnt" => {
+            require_encoding(raw_common(a, b)? == w, "invalid $name width")?
+            c.scalar(match name {
+                "bsf" => .Bsf
+                "bsr" => .Bsr
+                "popcnt" => .Popcnt
+                "tzcnt" => .Tzcnt
+                _ => .Lzcnt
+            }, w, dst, raw_rm(b)?)?
+        }
+        _ => raw_error("unsupported instruction '$name'")?
+    }
+}
+
+priv fn Code.raw_move(mut c: Code, name: str, a: RawArg, b: RawArg) fails { ElfEmitError } {
+    let w = raw_common(a, b)?
+    let dst = raw_rm(a)?
+    if b is .Imm(value) {
+        require_encoding(name != "xchg", "xchg with an immediate")?
+        let n = raw_imm(w, value)?
+        if name == "test" {
+            if dst is .Reg(0) {
+                c.rex(w, 0, false)
+                c.buf.push_byte(if w is .W8 { 0xa8 } else { 0xa9 })
+            } else { c.group(w, 0xf6, 0, dst)? }
+            c.imm(w, n)?
+        } else if a is .Reg(_, r) { c.mov_imm(w, r, n)? } else {
+            c.group(w, 0xc6, 0, dst)?
+            c.imm(w, n)?
+        }
+        return
+    }
+    if a is .Reg(_, l) && b is .Reg(_, r) && name == "xchg" && w != .W8 && (l is .Rax || r is .Rax) && !(w is .W32 && l == r) {
+        // 87 C0 is `xchg eax, eax`. 90 would be a nop that keeps the upper half.
+        let other = gpr(if l is .Rax { r } else { l })
+        c.rex(if w is .W64 && l == r { .W32 } else { w }, other >> 3, false)
+        c.buf.push_byte(0x90 | (other & 7))
+        return
+    }
+    let opcode: u32 = if name == "mov" { 0x88 } else if name == "test" { 0x84 } else { 0x86 }
+    if b is .Reg(_, r) { c.pair(w, opcode, gpr(r), dst)?; return }
+    // Only `mov` has a separate load. `test` and `xchg` are symmetric.
+    let .Reg(_, r) = a else { return }
+    c.pair(w, if name == "mov" { 0x8a } else { opcode }, gpr(r), raw_rm(b)?)?
+}
+
+// Compiled statements inside an unsafe body use the ordinary encoder.
+priv fn unsafe_text(pr: X86Proc, scope: RawScope, globals: Map<str, u32>, procs: Set<str>) -> TextProc fails { ElfEmitError } {
+    let .Unsafe { insns, .. } = pr.body else { fail ElfEmitError { message: "'${pr.name}' is not unsafe" } }
+    let env = RawEnv {
+        prefix: scope.prefix.clone(), consts: scope.consts.clone(), globals: globals.clone(), procs: procs.clone()
+        labels: Map.new(), callees: pr.callee_symbols.clone()
+    }
+    for pc in 0..insns.len() {
+        if insns[pc] is .RawAsm(text) && text.ends_with(":") {
+            let label: view str = text[0..text.len() - 1]
+            require_encoding(!env.labels.contains(label.to_owned()), "${pr.name}: duplicate label '$text'")?
+            env.labels.insert(label.to_owned(), pc.to_u32())
+        }
+    }
+    let c = Code { buf: std.bytes.Bytes.new(), branches: [], relocs: [] }
+    let offsets: Vec<u64> = [0]
+    for pc in 0..insns.len() {
+        let first = c.relocs.len()
+        let limit: u64 = 15
+        match insns[pc] {
+            .Mach(ins) => {
+                if ins is .StackZero { .. } { limit = 19 }
+                c.insn(ins, pr) catch {
+                    ElfEmitError { message } => fail ElfEmitError { message: "${pr.name} PC $pc: $message" }
+                }
+            }
+            .RawAsm(text) if text.ends_with(":") => {}
+            .RawAsm(text) => {
+                env.address = .None
+                c.raw(mut env, text) catch {
+                    ElfEmitError { message } => fail ElfEmitError {
+                        message: "unsafe procedure '${pr.name}': cannot encode `$text`: $message (`--emit gas` leaves raw assembly to GNU as)"
+                    }
+                }
+                if env.address is .Some(id) && c.relocs.len() > first { c.relocs[first].target = .Address(id) }
+            }
+        }
+        c.end_insn(mut offsets, first, limit)?
+    }
+    let layout = finish_proc(move c, move offsets) catch {
+        ElfEmitError { message } => fail ElfEmitError { message: "unsafe procedure '${pr.name}': $message" }
+    }
+    TextProc { name: pr.name.clone(), exported: pr.is_export, layout, callees: move env.callees }
+}
+
+/// Write an object that also holds unsafe code. Safe procedures come first, in
+/// order, so their text and relocations are those of the object with nothing
+/// else in it. `scopes` has one entry for each procedure.
+pub fn emit_x86_mixed_elf64(xm: X86Module, scopes: Vec<RawScope>) -> Result<Vec<u8>, ElfEmitError> {
+    try build_mixed_elf(xm, scopes)
+}
+
+priv fn build_mixed_elf(xm: X86Module, scopes: Vec<RawScope>) -> Vec<u8> fails { ElfEmitError } {
+    require_encoding(scopes.len() == xm.procs.len(), "one scope is needed for each procedure")?
+    let globals: Map<str, u32> = Map.new()
+    for g in xm.globals { globals.insert(g.name.clone(), g.rid) }
+    let names: Set<str> = Set.new()
+    for pr in xm.procs { let _ = names.insert(pr.name.clone()) }
+    let text: Vec<TextProc> = []
+    for pr in xm.procs { if pr.body is .Safe(_) { text.push(safe_text(pr)?) } }
+    for i in 0..xm.procs.len() {
+        if xm.procs[i].body is .Unsafe { .. } { text.push(unsafe_text(xm.procs[i], scopes[i], globals, names)?) }
+    }
+    write_elf(xm.globals, text)?
+}
+
+// A symbol's name, then everything else in its table entry.
+priv fn elf_symbol(elf: Vec<u8>, index: u64) -> Option<(str, Vec<u8>)> {
+    let .Some(table) = elf_section(elf, 64, ELF_SYMTAB.to_u64()) else { return .None }
+    let .Some(strings) = elf_section(elf, 64, ELF_STRTAB.to_u64()) else { return .None }
+    let at = table.0 + index * 24
+    if at + 24 > table.1 { return .None }
+    let name: Vec<u8> = []
+    let pos = strings.0 + read_le(elf, at, 4)
+    while pos < strings.1 && elf[pos] != 0 {
+        name.push(elf[pos])
+        pos += 1
+    }
+    .Some((std.text.from_utf8_lossy(name.view_of()), elf.slice(at + 4, at + 24)))
+}
+
+/// True when `mixed` still contains the whole object Lean accepted: the same
+/// text at the same offsets, data, symbols and relocations. Everything extra
+/// must lie after that text. Both objects come from this file's writer.
+pub fn keeps_checked_object(checked: Vec<u8>, mixed: Vec<u8>) -> bool {
+    let same: Option<bool> = compare_checked(checked, mixed)
+    same ?? false
+}
+
+priv fn compare_checked(checked: Vec<u8>, mixed: Vec<u8>) -> Option<bool> {
+    if checked.len() < ELF_DATA_OFFSET || mixed.len() < ELF_DATA_OFFSET
+        || checked.slice(0, 64) != mixed.slice(0, 64) { return .None }
+    for i in 1u64..4 {
+        // Type, flags and alignment, then the size of .rodata and .bss.
+        let at = 64 + 64 * i
+        if checked.slice(at + 4, at + 16) != mixed.slice(at + 4, at + 16)
+            || checked.slice(at + 48, at + 56) != mixed.slice(at + 48, at + 56) { return .None }
+        if i != 1 && read_le(checked, at + 32, 8) != read_le(mixed, at + 32, 8) { return .None }
+    }
+    let .Some(text) = elf_section(checked, 64, 1) else { return .None }
+    let .Some(all_text) = elf_section(mixed, 64, 1) else { return .None }
+    let size = text.1 - text.0
+    if size > all_text.1 - all_text.0
+        || checked.slice(text.0, text.1) != mixed.slice(all_text.0, all_text.0 + size) { return .None }
+    let .Some(data) = elf_section(checked, 64, 2) else { return .None }
+    let .Some(all_data) = elf_section(mixed, 64, 2) else { return .None }
+    if checked.slice(data.0, data.1) != mixed.slice(all_data.0, all_data.1) { return .None }
+
+    let .Some(symbols) = elf_section(checked, 64, ELF_SYMTAB.to_u64()) else { return .None }
+    let .Some(all_symbols) = elf_section(mixed, 64, ELF_SYMTAB.to_u64()) else { return .None }
+    let known: Map<str, Vec<u8>> = Map.new()
+    for i in 0..(symbols.1 - symbols.0) / 24 {
+        let .Some((name, entry)) = elf_symbol(checked, i) else { return .None }
+        known.insert(name, entry)
+    }
+    let kept: u64 = 0
+    for i in 0..(all_symbols.1 - all_symbols.0) / 24 {
+        let .Some((name, entry)) = elf_symbol(mixed, i) else { return .None }
+        if known.get_view(name) is .Some(old) {
+            if entry != old { return .None }
+            kept += 1
+            continue
+        }
+        // An unsafe procedure, or an external symbol it calls.
+        let section = read_le(entry, 2, 2)
+        if section != 0 && (section != 1 || read_le(entry, 4, 8) < size) { return .None }
+    }
+    if kept != known.len() { return .None }
+
+    let .Some(relocs) = elf_section(checked, 64, 4) else { return .None }
+    let .Some(all_relocs) = elf_section(mixed, 64, 4) else { return .None }
+    if relocs.1 - relocs.0 > all_relocs.1 - all_relocs.0 { return .None }
+    for i in 0..(all_relocs.1 - all_relocs.0) / 24 {
+        let b = all_relocs.0 + i * 24
+        let a = relocs.0 + i * 24
+        if a >= relocs.1 {
+            // An unsafe relocation must not patch checked text.
+            if read_le(mixed, b, 8) < size { return .None }
+            continue
+        }
+        let .Some((old, _)) = elf_symbol(checked, read_le(checked, a + 12, 4)) else { return .None }
+        let .Some((new, _)) = elf_symbol(mixed, read_le(mixed, b + 12, 4)) else { return .None }
+        if old != new || checked.slice(a, a + 12) != mixed.slice(b, b + 12)
+            || checked.slice(a + 16, a + 24) != mixed.slice(b + 16, b + 24) { return .None }
+    }
+    .Some(true)
+}
+
+namespace mallow.verify
+
+/// An x86_64 object that also holds unsafe code. It is never a verified
+/// artifact: `artifact_inputs`, and so `mallow verify`, refuse its source.
+pub struct MixedX86Build {
+    pub object: Vec<u8>
+    /// Procedures Lean checked, and the ones it did not.
+    pub certified: Vec<str>
+    pub assumed: Vec<str>
+}
+
+/// Build the root and the modules it links, unsafe procedures included. Lean
+/// checks an object holding every safe procedure, exactly as `check_build_x86`
+/// does, and also validates scalar results. The unsafe code is then appended.
+pub fn build_mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<MixedX86Build, mallow.emit.CertError> needs { MwCert } {
+    try mixed_x86(modules, root)
+}
+
+priv fn cert_error(message: str) -> mallow.emit.CertError { mallow.emit.CertError { message: message.clone() } }
+
+priv fn lower_part(m: WorkspaceModuleResult) -> mallow.emit.X86Module fails { mallow.emit.CertError } {
+    mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id)) catch {
+        mallow.emit.X86LowerError { message } => fail cert_error(message)
+    }
+}
+
+priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Build needs { MwCert } fails { mallow.emit.CertError } {
+    let ir = modules[root].ir
+    let xm = lower_part(modules[root])?
+    let alone = modules.len() == 1
+    let (linked, policy) = if alone { (move xm, public_policy_wire(ir)) } else {
+        workspace_cert_code(modules, root, .Some(move xm)) catch {
+            mallow.emit.X86LowerError { message } => fail cert_error(message)
+        }
+    }
+    // Which module each linked procedure came from. The linker renames private
+    // symbols and moves global IDs, but leaves unsafe bodies alone.
+    let parts: Vec<u64> = [root]
+    if !alone { parts = policy_modules(modules, root) }
+    let base = if parts.len() == 1 { 0u32 } else { workspace_policy(modules, parts).1 }
+    let scopes: Vec<mallow.emit.RawScope> = []
+    let assumed: Vec<str> = []
+    let certified: Vec<str> = []
+    for i in 0..parts.len() {
+        let m = modules[parts[i]]
+        let part = lower_part(m)?
+        for pr in part.procs {
+            let at = scopes.len()
+            if at >= linked.procs.len() { fail cert_error("linked procedures do not match their modules") }
+            scopes.push(mallow.emit.RawScope {
+                prefix: if parts.len() == 1 { "" } else { "m$i." }, consts: m.ir.index.consts.clone()
+            })
+            match linked.procs[at].body {
+                .Safe(_) => certified.push(pr.name.clone())
+                .Unsafe { declared, insns } => {
+                    // The wording `check --assumptions` uses.
+                    assumed.push(if declared { "${m.path}: unsafe proc '${pr.name}' (unverified trust boundary)" }
+                        else { "${m.path}: proc '${pr.name}' contains `<Unsafe>` block" })
+                    if parts.len() == 1 { continue }
+                    let moved: Vec<mallow.emit.X86UnsafeInsn> = []
+                    for item in insns {
+                        if item is .Mach(.Lea { w, dst, mem }) && mem.addr.global_rid is .Some(id) {
+                            let operand = mem
+                            operand.addr.global_rid = .Some(id + base)
+                            moved.push(.Mach(.Lea { w, dst, mem: operand }))
+                        } else { moved.push(item.clone()) }
+                    }
+                    linked.procs[at].body = .Unsafe { declared, insns: move moved }
+                }
+            }
+        }
+        base += part.globals.len().to_u32()
+    }
+    if scopes.len() != linked.procs.len() { fail cert_error("linked procedures do not match their modules") }
+    for pr in ir.procs {
+        if !(pr.kind is .Gpu | .Unsafe) && !pr.has_unsafe_block && !certified.contains(pr.name) {
+            fail cert_error("missing safe x86 body for '${pr.name}'")
+        }
+    }
+
+    // Lean would reject this too, as a call the policy does not authorize.
+    let unsafe_names: Set<str> = Set.new()
+    for pr in linked.procs { if pr.body is .Unsafe { .. } { let _ = unsafe_names.insert(pr.name.clone()) } }
+    for pr in linked.procs {
+        if pr.body is .Unsafe { .. } { continue }
+        for name in pr.callee_symbols {
+            if unsafe_names.contains(name) {
+                fail cert_error("safe procedure '${pr.name}' calls unsafe procedure '$name'; unsafe code has no contract Lean can use, so call it from the host or from another unsafe procedure")
+            }
+        }
+    }
+
+    let safe = linked.clone()
+    safe.procs = safe.procs.filter { pr => pr.body is .Safe(_) }
+    let checked: Option<Vec<u8>> = .None
+    if !safe.procs.is_empty() {
+        let report = match mallow.emit.serialize_lean_cert(ir, safe) {
+            .Ok(r) => r
+            .Err(e) => fail e
+        }
+        let object = match mallow.emit.emit_x86_elf64(safe) {
+            .Ok(bytes) => bytes
+            .Err(e) => fail cert_error(e.message)
+        }
+        let tv = if alone { tv_wire(ir) } else { tv_workspace(modules, root) }
+        let inputs = ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), tv, object: [] }
+        if check_artifact(inputs, object) is .Err(message) { fail cert_error(message) }
+        checked = .Some(move object)
+    }
+    let object = match mallow.emit.emit_x86_mixed_elf64(linked, scopes) {
+        .Ok(bytes) => bytes
+        .Err(e) => fail cert_error(e.message)
+    }
+    if checked is .Some(bytes) && !mallow.emit.keeps_checked_object(bytes, object) {
+        fail cert_error("the object with unsafe code does not contain the object Lean checked")
+    }
+    MixedX86Build { object, certified, assumed }
 }

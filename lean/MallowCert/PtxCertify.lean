@@ -26,12 +26,15 @@ theorem physical_disjoint {bs : List Buffer} (h : layout bs) {b c : Buffer}
   grind
 
 /-- Ordered ABI. A lower bound names another buffer whose element count
-    this buffer must cover. maxCount is an inclusive policy limit. -/
+    this buffer must cover. maxCount is an inclusive policy limit. Stride is
+    the element size in bytes: 4 for a word, 1 for a byte, otherwise the
+    size of a layout. -/
 structure BufferSpec where
   name : String
   writable : Bool
   atLeast : String
   maxCount : Nat
+  stride : Nat := 4
   deriving Repr
 
 structure PtxPolicy where
@@ -43,7 +46,7 @@ structure PtxPolicy where
 
 def conforms (a : Launch) (b : BufferSpec) : Bool :=
   let x := a.buf b.name
-  a.buffers.contains x && x.name == b.name && x.stride == 4 &&
+  a.buffers.contains x && x.name == b.name && x.stride == b.stride &&
   x.base % 16 == 0 && x.writable == b.writable &&
   (a.buf b.atLeast).count ≤ x.count && x.count ≤ b.maxCount
 
@@ -69,6 +72,9 @@ def Safe (m : PtxModule) (a : Launch) : Event → Prop
     else
       ∃ b ∈ a.buffers, (w = true → b.writable = true) ∧ b.base ≤ addr ∧
         addr + t.bytes ≤ b.base + b.bytes
+  | .atomic _ addr _ _ =>
+    addr % 4 = 0 ∧ addr + 4 < 2^64 ∧
+      ∃ b ∈ a.buffers, b.writable = true ∧ b.base ≤ addr ∧ addr + 4 ≤ b.base + b.bytes
   | .divide d overflow => d ≠ 0 ∧ overflow = false
   | .sync .. | .localOp => True
 
@@ -93,6 +99,16 @@ def PtxModule.hasPred (m : PtxModule) : Option PtxPred → Bool
   | none => true
   | some (.positive r) | some (.negative r) => m.regType r == some .pred
 
+/-- A memory operand must hold the whole access. Narrow loads may extend into
+    a wider register, but neither predicates nor f16 are memory types. -/
+def fitsRegister (t rt : PtxType) : Bool :=
+  t != .pred && t != .f16 && rt != .pred && rt.bytes ≥ (if t.bytes == 16 then 4 else t.bytes)
+
+def PtxModule.hasWord (m : PtxModule) : Arg → Bool
+  | .reg r => (m.regType r).any [.u32,.b32].contains
+  | .imm n => n < 2^32
+  | _ => false
+
 /-- Resolve declarations including dead blocks.
     In particular a memory address must be a declared 64-bit register. -/
 def wellFormed (m : PtxModule) : PtxInsn → Bool
@@ -102,7 +118,10 @@ def wellFormed (m : PtxModule) : PtxInsn → Bool
   | .mem w sp t addr rs =>
     m.regType addr == some .u64 && (!w || sp != .global_cs) &&
     rs.length == (if t.bytes == 16 then 4 else 1) && rs.all fun r =>
-      (m.regType r).any fun rt => rt.bytes ≥ min 4 t.bytes || (rt == .b16 && t.bytes == 2)
+      (m.regType r).any (fitsRegister t)
+  | .atom op d addr args =>
+    m.regType addr == some .u64 && m.hasWord (.reg d) &&
+    args.length == op.arity && args.all m.hasWord
   | .param t d name => m.params.contains (t,name) && m.regType d == some t
   | .setp _cmp _ty d x y => m.regType d == some .pred && m.hasArg x && m.hasArg y
   | .alu op t d args =>
@@ -120,7 +139,7 @@ def scalarOK (ty : PtxType) (name : String) : Bool :=
 
 def structureOK (m : PtxModule) (p : PtxPolicy) : Bool :=
   m.code.size ≤ 8192 && m.name == p.entry && m.threads == p.threads && 0 < m.threads && m.threads ≤ 1024 &&
-  p.scalars.all (fun (t,name) => scalarOK t name) &&
+  p.scalars.all (fun (t,name) => scalarOK t name) && p.buffers.all (0 < ·.stride) &&
   m.params == (p.buffers.flatMap fun b =>
     [(.u64,"param_" ++ b.name ++ "_ptr"),(.u64,"param_" ++ b.name ++ "_len")]) ++
       p.scalars &&
@@ -279,7 +298,7 @@ theorem aligned_sound (u : Input) (x : Term) (h : aligned4 x) : x.val u % 4 = 0 
 theorem buffer_facts {m p u} (v : Valid m p u) {b} (hb : b ∈ p.buffers) :
     let a := u.launch
     let x := a.buf b.name
-    x ∈ a.buffers ∧ x.valid ∧ x.stride = 4 ∧ x.base % 16 = 0 ∧
+    x ∈ a.buffers ∧ x.valid ∧ x.stride = b.stride ∧ x.base % 16 = 0 ∧
       x.writable = b.writable ∧ (a.buf b.atLeast).count ≤ x.count ∧ x.count ≤ b.maxCount := by
   have ha := v.launch
   simp only [launchOK,Bool.and_eq_true] at ha
@@ -466,72 +485,129 @@ theorem covers_sound {u path i limit w} (h : Holds u path) (ok : covers path i l
     have := test_true hh
     omega
 
-def extentOK (path : Path) (i limit : Term) (width : Nat) : Bool :=
-  (width == 4 && (covers path i limit 1 || rectOK path i limit)) ||
-  (width == 16 && aligned4 i && covers path i limit 4)
+/-- A field lies wholly inside its element and is naturally aligned in every
+    element. Layout alignment is thus checked here, not trusted. -/
+def fieldOK (stride offset width : Nat) : Bool :=
+  offset + width ≤ stride && stride % width == 0 && offset % width == 0 && 16 % width == 0
 
-theorem extent_sound {u path i limit width base} (h : Holds u path) (al : base % 16 = 0)
-    (ok : extentOK path i limit width) :
-    i.val u * 4 + width ≤ limit.val u * 4 ∧ (base + i.val u * 4) % width = 0 := by
+/-- Element `i` plus a byte offset, with `limit` counting elements. Only
+    word arrays permit one access to span four consecutive elements. -/
+def extentOK (path : Path) (i limit : Term) (stride offset width : Nat) : Bool :=
+  (fieldOK stride offset width && (covers path i limit 1 || rectOK path i limit)) ||
+  (stride == 4 && offset == 0 && width == 16 && aligned4 i && covers path i limit 4)
+
+theorem field_sound {i limit base stride offset width : Nat} (al : base % 16 = 0)
+    (hi : i + 1 ≤ limit) (ok : fieldOK stride offset width) :
+    i * stride + offset + width ≤ limit * stride ∧
+      (base + (i * stride + offset)) % width = 0 := by
+  simp only [fieldOK,Bool.and_eq_true,decide_eq_true_eq,beq_iff_eq] at ok
+  obtain ⟨⟨⟨fit,hs⟩,ho⟩,hw⟩ := ok
+  have room := Nat.mul_le_mul_right stride hi
+  rw [Nat.succ_mul] at room
+  refine ⟨by omega,Nat.mod_eq_zero_of_dvd ?_⟩
+  exact Nat.dvd_add
+    (Nat.dvd_trans (Nat.dvd_of_mod_eq_zero hw) (Nat.dvd_of_mod_eq_zero al))
+    (Nat.dvd_add (Nat.dvd_mul_left_of_dvd (Nat.dvd_of_mod_eq_zero hs) i)
+      (Nat.dvd_of_mod_eq_zero ho))
+
+theorem extent_sound {u path i limit stride offset width base} (h : Holds u path)
+    (al : base % 16 = 0) (ok : extentOK path i limit stride offset width) :
+    i.val u * stride + offset + width ≤ limit.val u * stride ∧
+      (base + (i.val u * stride + offset)) % width = 0 := by
   simp only [extentOK,Bool.or_eq_true,Bool.and_eq_true,beq_iff_eq] at ok
-  rcases ok with ⟨rfl,hc|hr⟩|⟨⟨rfl,ha⟩,hc⟩
-  · have := covers_sound h hc
-    omega
-  · have := rect_sound h hr
-    omega
+  rcases ok with ⟨hf,hc|hr⟩|⟨⟨⟨⟨rfl,rfl⟩,rfl⟩,ha⟩,hc⟩
+  · exact field_sound al (covers_sound h hc) hf
+  · exact field_sound al (rect_sound h hr) hf
   · have := aligned_sound u _ ha
     have := covers_sound h hc
     omega
 
-/-- Recover a four-byte element index from the emitted byte offset.
+/-- Recover an element index from the emitted, scaled byte offset.
     Literal products must fit before truncation, even if wrapping would
     put the address back inside the allocation. -/
-def elementIndex : Term → Option Term
-  | .bin .wide i (.num 4) => some (narrow i)
+def scaled (stride : Nat) : Term → Option Term
+  | .bin .wide i (.num k) => if k == stride && k < 2^32 then some (narrow i) else none
   | .bin .mul64 (.num i) (.num k) =>
-    if i*k < 2^64 && i*k % 4 == 0 then some (.num (i*k/4)) else none
-  | .num n => if n % 4 == 0 then some (.num (n/4)) else none
+    if i*k < 2^64 && i*k % stride == 0 then some (.num (i*k/stride)) else none
+  | .bin .mul64 i (.num k) => if k == stride then some i else none
+  | .num n => if n % stride == 0 then some (.num (n/stride)) else none
   | _ => none
 
-theorem element_index_sound {x i : Term} (u : Input) (ok : elementIndex x = some i) :
-    x.val u = i.val u * 4 := by
-  unfold elementIndex at ok
+/-- A 64-bit product is exact only below 2^64. The caller discharges that
+    premise from the element bound and the size of the allocation. -/
+theorem scaled_sound {stride : Nat} {x i : Term} (u : Input) (ok : scaled stride x = some i)
+    (fits : i.val u * stride < 2^64) : x.val u = i.val u * stride := by
+  unfold scaled at ok
   split at ok <;> try contradiction
-  · cases Option.some.inj ok
-    rw [narrow_val]
-    rfl
   all_goals
     split at ok <;> try contradiction
+    rename_i hk
     cases Option.some.inj ok
-    simp [Term.val,Term.eval,Bin.eval] at *
+  · simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at hk
+    obtain ⟨rfl,hk⟩ := hk
+    rw [narrow_val]
+    simp [Term.val,Term.eval,Bin.eval,Nat.mod_eq_of_lt hk]
+  · simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at hk
+    simp only [Term.val,Term.eval,Bin.eval]
+    rw [Nat.mod_eq_of_lt hk.1,Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hk.2)]
+  · cases beq_iff_eq.mp hk
+    exact Nat.mod_eq_of_lt fits
+  · exact (Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero (beq_iff_eq.mp hk))).symm
+
+/-- Split `index * stride + offset`. A constant of a whole element or more is
+    never a field offset, so it cannot stand in for a larger index. Bytes
+    are their own index and carry no scale. -/
+def elementAt (stride : Nat) (x : Term) : Option (Term × Nat) :=
+  if stride == 1 then some (x,0) else match x with
+  | .bin .add64 x (.num c) => if c < stride then (scaled stride x).map (·,c) else none
+  | x => (scaled stride x).map (·,0)
+
+theorem element_at_sound {stride : Nat} {x i : Term} {c : Nat} (u : Input)
+    (ok : elementAt stride x = some (i,c)) (fits : i.val u * stride + c < 2^64) :
+    x.val u = i.val u * stride + c := by
+  unfold elementAt at ok
+  split at ok
+  · rename_i one
+    cases Option.some.inj ok
+    simp [beq_iff_eq.mp one]
+  split at ok
+  · split at ok <;> try contradiction
+    obtain ⟨j,hj,he⟩ := Option.map_eq_some_iff.mp ok
+    cases he
+    have := scaled_sound u hj (by omega)
+    simp only [Term.val,Term.eval,Bin.eval] at this fits ⊢
     omega
+  · obtain ⟨j,hj,he⟩ := Option.map_eq_some_iff.mp ok
+    cases he
+    exact scaled_sound u hj (by omega)
 
 def globalOK (p : PtxPolicy) (path : Path) (name : String) (x : Term)
     (width : Nat) (w : Bool) : Bool :=
   p.buffers.any fun b => b.name == name && (!w || b.writable) &&
-    (extentOK path x (.len b.atLeast) width ||
-     extentOK path x (.len b.name) width)
+    (elementAt b.stride x).any fun e =>
+      extentOK path e.1 (.len b.atLeast) b.stride e.2 width ||
+      extentOK path e.1 (.len b.name) b.stride e.2 width
 
-theorem global_sound {m p u path name x i t w sp} (v : Valid m p u) (h : Holds u path)
+theorem global_sound {m p u path name x t w sp} (v : Valid m p u) (h : Holds u path)
     (hs : (sp == Space.shared) = false)
-    (hi : elementIndex x = some i) (ok : globalOK p path name i (PtxType.bytes t) w) :
+    (ok : globalOK p path name x (PtxType.bytes t) w) :
     Safe m u.launch (.access sp ((Term.bin .add64 (.base name) x).val u) t w) := by
   simp only [globalOK,List.any_eq_true,Bool.and_eq_true,Bool.or_eq_true,
-    Bool.not_eq_true',beq_iff_eq] at ok
-  obtain ⟨b,hb,⟨rfl,hw⟩,cases⟩ := ok
+    Bool.not_eq_true',beq_iff_eq,Option.any_eq_true] at ok
+  obtain ⟨b,hb,⟨rfl,hw⟩,⟨i,c⟩,hi,cases⟩ := ok
   obtain ⟨mem,⟨_,_,endLt⟩,stride,al,wr,hl,_⟩ := buffer_facts v hb
   rw [Buffer.bytes,stride] at endLt
   simp only [Safe,hs,Bool.false_eq_true,↓reduceIte]
-  suffices bound : i.val u * 4 + t.bytes ≤ (u.launch.buf b.name).count * 4 ∧
-      ((u.launch.buf b.name).base + i.val u * 4) % t.bytes = 0 by
-    rw [← element_index_sound u hi] at bound
+  suffices bound : i.val u * b.stride + c + t.bytes ≤ (u.launch.buf b.name).count * b.stride ∧
+      ((u.launch.buf b.name).base + (i.val u * b.stride + c)) % t.bytes = 0 by
+    rw [← element_at_sound u hi (by omega)] at bound
     simp only [Term.val,Term.eval,Bin.eval] at bound ⊢
     rw [Nat.mod_eq_of_lt (show (u.launch.buf b.name).base + x.eval u (fun _ => 0) < 2^64 by omega)]
     refine ⟨?_,?_,_,mem,by grind,?_,?_⟩ <;> try rw [Buffer.bytes,stride]
     all_goals omega
   rcases cases with hp | hp
   · obtain ⟨hle,ha⟩ := extent_sound h al hp
-    exact ⟨Nat.le_trans hle (Nat.mul_le_mul_right 4 hl),ha⟩
+    exact ⟨Nat.le_trans hle (Nat.mul_le_mul_right b.stride hl),ha⟩
   · exact extent_sound h al hp
 
 def tidTerm := Term.low .tid
@@ -592,7 +668,7 @@ theorem shared_limit_sound {m p u path x n} (v : Valid m p u) (h : Holds u path)
 def sharedOK (m : PtxModule) (path : Path) (name : String) (x : Term) (width : Nat) : Bool :=
   m.shared.any fun b => b.1 == name && (
     (width == 4 && (sharedLimit m path x).any fun n => n % 4 == 0 && n + 4 ≤ b.2) ||
-    (elementIndex x).any fun i => extentOK path i (.num (b.2/4)) width)
+    (elementAt 4 x).any fun e => extentOK path e.1 (.num (b.2/4)) 4 e.2 width)
 
 theorem shared_sound {m p u path name x t w} (v : Valid m p u) (h : Holds u path)
     (ok : sharedOK m path name x (PtxType.bytes t)) :
@@ -610,9 +686,12 @@ theorem shared_sound {m p u path name x t w} (v : Valid m p u) (h : Holds u path
   · obtain ⟨hx,hal⟩ := shared_limit_sound v h hn ha
     rw [ht]
     omega
-  · obtain ⟨i,hi,he⟩ := he
+  · obtain ⟨⟨i,c⟩,hi,he⟩ := he
     obtain ⟨hle,ha⟩ := extent_sound h al he
-    rw [← element_index_sound u hi] at hle ha
+    have small : i.val u * 4 + c + t.bytes ≤ size := by
+      simp only [Term.val,Term.eval] at hle ⊢
+      omega
+    rw [← element_at_sound u hi (by omega)] at hle ha
     simp only [Term.val,Term.eval] at hle ha ⊢
     exact ⟨by omega,ha,by cases t <;> decide⟩
 
@@ -620,7 +699,7 @@ def memoryOK (m : PtxModule) (p : PtxPolicy) (path : Path) (sp : Space)
     (t : PtxType) (w : Bool) (addr : Term) : Bool :=
   addr.known && match addr with
   | .bin .add64 (.base name) x =>
-    sp != .shared && (elementIndex x).any fun i => globalOK p path name i t.bytes w
+    sp != .shared && globalOK p path name x t.bytes w
   | .bin .add64 (.shared name) x => sp == .shared && sharedOK m path name x t.bytes
   | _ => false
 
@@ -633,15 +712,20 @@ theorem memory_sound {m p u path sp t w s r d} (v : Valid m p u) (h : Holds u pa
   · obtain ⟨hs,hg⟩ := Bool.and_eq_true_iff.mp ok
     rename_i he
     rw [he]
-    simp only [Option.any_eq_true] at hg
-    obtain ⟨i,hi,hg⟩ := hg
-    exact global_sound v h (by cases sp <;> first | rfl | contradiction) hi hg
+    exact global_sound v h (by cases sp <;> first | rfl | contradiction) hg
   · obtain ⟨hs,hg⟩ := Bool.and_eq_true_iff.mp ok
     rename_i he
     rw [he]
     cases sp <;> try contradiction
     exact shared_sound v h hg
   · contradiction
+
+/-- An atomic is checked exactly like an aligned four-byte global store. -/
+theorem atomic_sound {m p u path s r d op x y} (v : Valid m p u) (h : Holds u path)
+    (hr : Models u s r) (ok : memoryOK m p path .global .u32 true (s d)) :
+    Safe m u.launch (.atomic op (r d) x y) := by
+  obtain ⟨al,small,b,mem,wr,lo,hi⟩ := memory_sound v h hr ok
+  exact ⟨al,small,b,mem,wr rfl,lo,hi⟩
 
 def positive (path : Path) (step : Term) :=
   path.contains (.bin .lt (.num 0) step) || path.contains (.bin .ne step (.num 0))
@@ -747,7 +831,7 @@ structure Loop where
   saved : Symbols
 
 def writes : PtxInsn → List PtxReg
-  | .param _ d _ | .alu _ _ d _ | .cvt _ _ _ d _ | .setp _ _ d _ _ | .warp _ d _ => [d]
+  | .param _ d _ | .alu _ _ d _ | .cvt _ _ _ d _ | .setp _ _ d _ _ | .warp _ d _ | .atom _ d _ _ => [d]
   | .unpack x y _ => [x,y]
   | .mem false _ _ _ ds => ds
   | _ => []
@@ -1017,6 +1101,10 @@ def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Check
     if memoryOK m p path sp t w (s a) then
       go budget (pc+1) (fresh n s ds) path lp
     else none
+  | .atomic _ d a _ _ =>
+    if memoryOK m p path .global .u32 true (s a) then
+      go budget (pc+1) (fresh n s [d]) path lp
+    else none
   | .divide t d x y rem =>
     if divOK path t (substTerm s y) then
       let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
@@ -1152,6 +1240,11 @@ theorem inspect_sound {m p n budget go} (ih : ∀ b, Sound m p n (go b)) {pc s p
     split at ok <;> try contradiction
     rename_i hm
     exact Good.next (rest := goal) (by rw [hf,advance]) (memory_sound v h hr hm)
+      (Sound.next (ih _) ok v (st.next fun _ _ hg he => model_fresh hg he) fit) rfl
+  case atomic op d a x y =>
+    split at ok <;> try contradiction
+    rename_i hm
+    exact Good.next (rest := goal) (by rw [hf,advance]) (atomic_sound v h hr hm)
       (Sound.next (ih _) ok v (st.next fun _ _ hg he => model_fresh hg he) fit) rfl
   case divide t d x y rem =>
     split at ok <;> try contradiction
@@ -1352,7 +1445,7 @@ theorem progress {n} {m : PtxModule} {a : Launch} {s : PtxMachine n}
     | cons e tail =>
       cases e with
       | sync pc => exact .inr ⟨pc,tail,rfl⟩
-      | access | divide | localOp => exact False.elim (localReady ⟨i,_,tail,hd,rfl⟩)
+      | access | atomic | divide | localOp => exact False.elim (localReady ⟨i,_,tail,hd,rfl⟩)
   by_cases done : ∀ i, s.remaining i = []
   · exact .inl (by simp [PtxMachine.active, done])
   right

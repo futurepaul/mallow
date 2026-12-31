@@ -247,6 +247,27 @@ def Warp.arity : Warp → Nat
 def Warp.parse (s : String) : Option Warp :=
   [.down,.up,.bfly,.idx,.all,.any,.ballot].find? fun op => op.text == s
 
+/-- Global 32-bit read-modify-write operations. Each has exactly one spelling,
+    so a register-typed variant can never be decoded as another one. -/
+inductive Atom where
+  | add | min | max | or | cas
+  deriving DecidableEq, Repr
+
+def Atom.text : Atom → String
+  | .add => "atom.global.add.u32"
+  | .min => "atom.global.min.u32"
+  | .max => "atom.global.max.u32"
+  | .or => "atom.global.or.b32"
+  | .cas => "atom.global.cas.b32"
+
+/-- Operands after the address. cas takes the comparand, then the new value. -/
+def Atom.arity : Atom → Nat
+  | .cas => 2
+  | _ => 1
+
+def Atom.parse (s : String) : Option Atom :=
+  [.add,.min,.max,.or,.cas].find? fun op => op.text == s
+
 def Op.arity : Op → Nat
   | .mov | .neg | .notOp | .rsqrt_approx | .rcp_approx | .ex2_approx | .sqrt_rn
   | .sin_approx | .cos_approx | .lg2_approx | .sqrt_approx | .absOp | .clz | .popc | .brev => 1
@@ -264,6 +285,7 @@ inductive PtxInsn where
   | unpack (lo hi : PtxReg) (src : Arg)
   | warp (op : Warp) (dst : PtxReg) (args : List Arg)
   | mem (write : Bool) (space : Space) (ty : PtxType) (addr : PtxReg) (regs : List PtxReg)
+  | atom (op : Atom) (dst addr : PtxReg) (args : List Arg)
   | barrier
   | ret
   | trap (pred : Option PtxPred)
@@ -300,6 +322,8 @@ def PtxInsn.render : PtxInsn → String
     let address := "[" ++ addr.text ++ "]"
     let operands := if w then address ++ ", " ++ values else values ++ ", " ++ address
     "    " ++ (if w then "st." else "ld.") ++ space.text ++ "." ++ t.text ++ " " ++ operands ++ ";"
+  | .atom op d addr args =>
+    s!"    {op.text} {d.text}, [{addr.text}], " ++ String.intercalate ", " (args.map Arg.text) ++ ";"
   | .barrier => "    bar.sync 0;"
   | .ret => "    ret;"
   | .trap p => "    " ++ guardText p ++ "trap;"
@@ -365,6 +389,10 @@ def decodeInsn (line : String) : Option PtxInsn := do
   if let some warp := Warp.parse mn then
     guard (src.length == warp.arity + 1 && src.getLast? == some "0xffffffff")
     return .warp warp d (← src.dropLast.mapM Arg.parse)
+  if let some atom := Atom.parse mn then
+    let addr :: src := src | none
+    guard (src.length == atom.arity)
+    return .atom atom d (← PtxReg.parse (stripPair addr)) (← src.mapM Arg.parse)
   let ts :: op := (mn.splitOn ".").reverse | none
   let t ← PtxType.parse ts
   if mn.startsWith "cvt." then

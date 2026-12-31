@@ -694,3 +694,603 @@ test "PTX LLM exact instruction cap, uniform dot products, mixed scalar ABI and 
         assert mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(over), over) is .Rejected
     }
 }
+
+priv fn shift_source() -> str {
+    """
+    target ptx;
+
+    layout Node align(16) {
+      parent: u32,
+      x: i32,
+      w: i32,
+      flags: u32,
+    }
+
+    gpu proc shift(n: mut buffer<Node>, dx: buffer<i32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      if i < n.len {
+        if i < dx.len {
+          n[i].x = n[i].x + dx[i];
+        }
+      }
+    }
+    """
+}
+
+priv fn compact_source() -> str {
+    """
+    target ptx;
+
+    gpu proc compact(src: buffer<u32>, dst: mut buffer<u32>, count: mut buffer<u32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      if i < src.len {
+        lease v: u32 = src[i];
+        if v != 0 {
+          if 0 < count.len {
+            lease at: u32 = atomic_add(count[0], 1);
+            if at < dst.len {
+              dst[at] = v;
+            }
+          }
+        }
+      }
+    }
+    """
+}
+
+priv fn level_source() -> str {
+    """
+    target ptx;
+
+    gpu proc level(parent: buffer<u32>, x: mut buffer<i32>, first: u32, n: u32) workgroup(64) {
+      lease i: u32 = global_id.x;
+      if i < n {
+        lease me: u32 = first + i;
+        if me < parent.len {
+          if me < x.len {
+            lease p: u32 = parent[me];
+            if p < x.len {
+              x[me] = x[me] + x[p];
+            }
+          }
+        }
+      }
+    }
+    """
+}
+
+priv fn hash_source() -> str {
+    """
+    target ptx;
+
+    proc mix(h: u32, v: u32) -> u32 {
+      return (h ^ v) * 16777619;
+    }
+
+    gpu proc hash_run(text: buffer<u8>, off: buffer<u32>, len: buffer<u32>, dst: mut buffer<u32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      if i < off.len {
+        if i < len.len {
+          if i < dst.len {
+            lease h: u32 = 2166136261;
+            lease p: u32 = off[i];
+            for k in 0..min(len[i], 256) {
+              if p + k < text.len {
+                h = mix(h, u32(text[p + k]));
+              }
+            }
+            dst[i] = h;
+          }
+        }
+      }
+    }
+    """
+}
+
+// The launch shim passes three descriptors. Packing `off` and `len` into one
+// record runs the same loop and helper, over a layout buffer as well.
+priv fn hash_spans_source() -> str {
+    hash_source()
+        .replace("target ptx;", "target ptx;\nlayout Span align(8) { off: u32, len: u32, }")
+        .replace("off: buffer<u32>, len: buffer<u32>", "span: buffer<Span>")
+        .replace("i < len.len", "i < span.len")
+        .replace("i < off.len", "i < span.len")
+        .replace("off[i]", "span[i].off")
+        .replace("len[i]", "span[i].len")
+}
+
+priv fn gpu_artifact(source: str) -> PtxArtifact {
+    let c = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    assert c.diags.is_empty()
+    let .Ok(a) = emit_ptx_artifact(c.ir) else { assert false; return PtxArtifact { policy: [], cert: [], ptx: "" } }
+    a
+}
+
+/// Lean's verdict on the artifact after replacing `from` everywhere in the PTX.
+priv fn mutant_accepted(a: PtxArtifact, from: str, to: str) -> bool needs { mallow.verify.MwCert } {
+    let ptx = a.ptx.replace(from, to)
+    assert ptx != a.ptx
+    let status = mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(ptx), ptx)
+    assert status is .Ok | .Rejected
+    status is .Ok
+}
+
+/// Error codes of the lowerer and the verifier, without Lean.
+priv fn frontend_codes(source: str) -> Vec<str> {
+    let c = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    let codes: Vec<str> = []
+    for d in c.diags { codes.push(d.code.clone()) }
+    if codes.is_empty() {
+        for d in mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags { codes.push(d.code.clone()) }
+    }
+    codes
+}
+
+priv fn frontend_message(source: str, code: str) -> str {
+    let c = mallow.ir.compile_to_ir(source, .Some(.Ptx))
+    for d in c.diags { if d.code == code { return d.message.clone() } }
+    ""
+}
+
+test "PTX VRAM reproducers pass the verifier and Lean, with every bound proven" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for (src, checks) in [(shift_source(), 3u32), (compact_source(), 3), (level_source(), 4), (hash_source(), 4), (hash_spans_source(), 4)] {
+            let c = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+            assert c.diags.is_empty()
+            let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            assert report.diags.is_empty()
+            let total = 0u32
+            let elided = 0u32
+            for p in report.procs { total += p.total_checks; elided += p.elided_checks }
+            assert total == checks && elided == checks
+            let _ = llm_checked(src, true)
+        }
+        // The stride is part of the policy, except for four-byte elements.
+        let hash = gpu_artifact(hash_source())
+        assert std.text.from_utf8_lossy(hash.policy).contains("1:text")
+        assert hash.ptx.contains("ld.global.u8 ") && !hash.ptx.contains("call")
+        let shift = gpu_artifact(shift_source())
+        assert std.text.from_utf8_lossy(shift.policy).contains("16:n")
+        assert shift.ptx.contains("mul.wide.u32 %_a1, ") && shift.ptx.contains("    add.u64 %_a1, %_a1, 4;\n")
+        assert shift.ptx.contains("ld.global.s32 ") && shift.ptx.contains("st.global.s32 ")
+    }
+}
+
+test "PTX layout buffers reject missing guards, read-only stores and offsets outside or across a field" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = shift_source()
+        let unguarded = src.replace("if i < n.len {", "if i < dx.len {")
+        let readonly = src.replace("n: mut buffer<Node>", "n: buffer<Node>")
+        assert frontend_codes(unguarded) == ["E0341", "E0341"]
+        assert frontend_codes(readonly) == ["E0342"]
+        // Lean rejects the same programs independently of the frontend.
+        let _ = llm_checked(unguarded, false)
+        let _ = llm_checked(readonly, false)
+        let _ = llm_checked(src.replace("i < n.len", "i <= n.len"), false)
+        let _ = llm_checked(src.replace("n[i].x + dx[i]", "n[i + 1].x + dx[i]"), false)
+        let a = gpu_artifact(src)
+        let offset = "add.u64 %_a1, %_a1, 4;"
+        for good in [0u32, 8, 12] { assert mutant_accepted(a, offset, "add.u64 %_a1, %_a1, $good;") }
+        // Misaligned, straddling the element, or one whole element further.
+        for bad in [1u32, 2, 6, 13, 14, 16, 20] { assert !mutant_accepted(a, offset, "add.u64 %_a1, %_a1, $bad;") }
+        // The certificate cannot scale by anything but the stride of the policy.
+        for scale in [4u32, 8, 15, 17, 32] { assert !mutant_accepted(a, ", 16;", ", $scale;") }
+        assert !mutant_accepted(a, "ld.global.s32 ", "ld.global.s64 ")
+        // Fields that have no device representation, and whole elements.
+        let agg = src.replace("w: i32,", "w: [i32; 1],")
+        assert frontend_message(agg.replace("n[i].x + dx[i]", "n[i].w"), "E0366").contains("field 'w' has type")
+        assert frontend_message(src.replace("n[i].x = n[i].x + dx[i];", "lease q: u32 = n[i];"), "E0366").contains("whole `Node` element")
+        assert frontend_codes(src.replace("n[i].x + dx[i]", "n[i].y")) == ["E0301"]
+        // A 12-byte element cannot hold a 16-byte vector, even below the length.
+        let v4 = """
+        target ptx;
+        layout P align(4) { x: f32, y: f32, z: f32, }
+        gpu proc f(p: buffer<P>, out: mut buffer<f32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < p.len { if i < out.len { lease v: f32x4 = ld_v4_f32(p, i); out[i] = v.x; } }
+        }
+        """
+        assert frontend_codes(v4).contains("E0344")
+        let _ = llm_checked(v4, false)
+    }
+}
+
+test "PTX atomics require a guarded index of a writable u32 buffer and return an opaque word" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = compact_source()
+        let artifact = gpu_artifact(src)
+        assert artifact.ptx.contains("atom.global.add.u32 %r")
+        for (from, to) in [("if 0 < count.len {", "if 0 < dst.len {"), ("if at < dst.len {", "if at < src.len {"),
+            ("if at < dst.len {", "if at <= dst.len {"), ("count[0], 1);", "count[1], 1);"),
+            // The guard covers the first ticket, not the one drawn after it.
+            ("dst[at] = v;", "at = atomic_add(count[0], 1); dst[at] = v;")] {
+            let bad = src.replace(from, to)
+            assert bad != src && frontend_codes(bad) == ["E0341"]
+            let _ = llm_checked(bad, false)
+        }
+        // Lowering already refuses a read-only buffer, so give Lean a policy
+        // under which `count` may only be read.
+        let readonly = src.replace("count: mut buffer<u32>", "count: buffer<u32>")
+        assert frontend_codes(readonly) == ["E0342"]
+        assert frontend_message(readonly, "E0342").contains("declare it `mut buffer<u32>`")
+        for writable in [true, false] {
+            let max: u64 = 18446744073709551615
+            let policy = PtxPolicy { entry: "compact", threads: 64, buffers: [
+                PtxBufferSpec { name: "src", writable: false, at_least: "src", max_count: max },
+                PtxBufferSpec { name: "dst", writable: true, at_least: "dst", max_count: max },
+                PtxBufferSpec { name: "count", writable, at_least: "count", max_count: max },
+            ], floats: [] }
+            let status = mallow.verify.check_ptx_inproc(encode_ptx_policy(policy), artifact.cert, artifact.ptx)
+            assert if writable { status is .Ok } else { status is .Rejected }
+        }
+        for (op, mn) in [("atomic_min", "min.u32"), ("atomic_max", "max.u32"), ("atomic_or", "or.b32")] {
+            let text = llm_checked(src.replace("atomic_add", op), true)
+            assert text.contains("atom.global.$mn %r")
+            let _ = llm_checked(src.replace("atomic_add", op).replace("if 0 < count.len {", "if 0 < dst.len {"), false)
+        }
+        let cas = src.replace("atomic_add(count[0], 1)", "atomic_cas(count[0], 0, v)")
+        assert llm_checked(cas, true).contains("atom.global.cas.b32 %r")
+        let _ = llm_checked(cas.replace("if at < dst.len {", "if v < dst.len {"), false)
+        for (from, to) in [("count: mut buffer<u32>", "count: mut buffer<i32>"), ("count[0], 1)", "count, 1)"),
+            ("count[0], 1)", "count[0])"), ("count[0], 1)", "count[0], src.len)"), ("atomic_add(count[0], 1)", "atomic_cas(count[0], 1)")] {
+            assert frontend_codes(src.replace(from, to)).contains("E0302")
+        }
+        let cpu = "target x86_64; export proc f(c: mut slice<u32>) { if 0 < c.len { atomic_add(c[0], 1); } }"
+        assert mallow.ir.compile_to_ir(cpu, .Some(.X86_64)).diags[0].message.contains("only available inside `gpu proc`")
+        // Lanes see different previous values, so none may decide a barrier.
+        let divergent = src.replace("if at < dst.len {", "if at < 3 { barrier(); }\n if at < dst.len {")
+        assert frontend_codes(divergent).contains("E0365")
+        let _ = llm_checked(divergent, false)
+    }
+}
+
+test "PTX kernels inline scalar helpers, check their contracts and reject recursion and memory access" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+        target ptx;
+        proc rot(x: u32, n: u32) -> u32 requires n > 0 && n < 32 { return (x << n) | (x >> (32 - n)); }
+        proc clip(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { return lo; } if x > hi { return hi; } return x; }
+        proc ones(x: u32) -> u32 {
+          lease c: u32 = 0;
+          for k in u32(0)..u32(32) { if x == 0 { return c; } c = c + (x & 1); x = x >> 1; }
+          return rot(c, 3);
+        }
+        inline proc sq(x: u32) -> u32 { return x * x; }
+        proc lerp(a: f32, b: f32, t: f32) -> f32 { return a + (b - a) * t; }
+        gpu proc k(s: buffer<u32>, d: mut buffer<u32>, f: mut buffer<f32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < s.len { if i < d.len { if i < f.len {
+            lease x: u32 = s[i];
+            d[i] = ones(x) + rot(x, 7) + sq(i) + u32(clip(i32(x), -5, 5)) + x;
+            f[i] = lerp(f[i], 1.0, 0.25);
+          } } }
+        }
+        """
+        assert frontend_codes(src).is_empty()
+        let _ = llm_checked(src, true)
+        // Contracts are checked at the call, in the scope of the caller.
+        assert frontend_codes(src.replace("rot(x, 7)", "rot(x, 32)")) == ["E0341"]
+        assert frontend_codes(src.replace("rot(x, 7)", "rot(x)")).contains("E0302")
+        // A helper's result still needs its own guard before it is an index.
+        let index = src.replace("sq(i)", "s[sq(i)]")
+        assert frontend_codes(index) == ["E0341"]
+        let _ = llm_checked(index, false)
+        // Rebinding a parameter must not move the guarded index of the caller.
+        let rebind = """
+        target ptx;
+        proc next(j: u32) -> u32 { j = j + 1; return j; }
+        gpu proc k(d: mut buffer<u32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < d.len { lease n: u32 = next(i); d[i] = n; }
+        }
+        """
+        assert frontend_codes(rebind).is_empty()
+        let _ = llm_checked(rebind, true)
+        assert frontend_codes(rebind.replace("d[i] = n", "d[n] = i")) == ["E0341"]
+        let _ = llm_checked(rebind.replace("d[i] = n", "d[n] = i"), false)
+        // Inline PTX in the kernel never binds to a local of the helper.
+        let bound = rebind.replace("j = j + 1; return j;", "lease y: u32 = j + 1; return y;").replace("d[i] = n;", "mov.u32 y, %nctaid.x; d[i] = n;")
+        let c = mallow.ir.compile_to_ir(bound, .Some(.Ptx))
+        assert c.diags.is_empty() && emit_ptx_artifact(c.ir) is .Err(_)
+        for (helper, why) in [
+            ("proc next(j: u32) -> u32 { if j == 0 { return 1; } return next(j - 1); }", "it is recursive"),
+            ("unsafe proc next(j: u32) -> u32 { return j; }", "it is an `unsafe proc`"),
+            ("extern proc next(j: u32) -> u32;", "its body is not available"),
+            ("proc next(j: u32) {}", "is not a scalar"),
+            ("proc next(j: u32) -> u32 { mov.u32 j, %nctaid.x; return j; }", "inline assembly"),
+        ] {
+            let bad = rebind.replace("proc next(j: u32) -> u32 { j = j + 1; return j; }", helper)
+            assert bad != rebind && frontend_message(bad, "E0366").contains(why)
+        }
+        let memory = """
+        target ptx;
+        proc first(s: slice<u32>) -> u32 { if 0 < s.len { return s[0]; } return 0; }
+        gpu proc k(s: buffer<u32>, d: mut buffer<u32>) workgroup(64) { if 0 < d.len { d[0] = first(s); } }
+        """
+        assert frontend_message(memory, "E0366").contains("parameter 's' has the non-scalar type")
+        // Doubling calls stop at a fixed size instead of exhausting the host.
+        let deep = "target ptx;\nproc f0(x: u32) -> u32 { return x * 3; }\n"
+        for i in 1..40 { deep.push("proc f$i(x: u32) -> u32 { return f${i - 1}(x) ^ f${i - 1}(x + 1); }\n") }
+        deep.push("gpu proc k(d: mut buffer<u32>) workgroup(64) { if 0 < d.len { d[0] = f39(3); } }")
+        assert frontend_message(deep, "E0366").contains("size limit")
+    }
+}
+
+test "PTX repeated index expressions share a guard only while their operands are unchanged" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+        target ptx;
+        gpu proc f(s: buffer<u32>, d: mut buffer<u32>, p: u32) workgroup(64) {
+          lease q: u32 = p;
+          lease h: u32 = 0;
+          for i in 0..min(p, 9) {
+            if q + i < s.len {
+              h = h ^ s[q + i];
+            }
+          }
+          lease t: u32 = global_id.x;
+          if t < d.len { d[t] = h; }
+        }
+        """
+        assert frontend_codes(src).is_empty()
+        let _ = llm_checked(src, true)
+        // Each occurrence of a literal or a nested term is a separate value.
+        let scaled = src.replace("q + i", "q * 4 + i")
+        assert frontend_codes(scaled).is_empty()
+        let _ = llm_checked(scaled, true)
+        for other in ["q * 5 + i", "q * 4 + p", "i * 4 + i"] {
+            assert frontend_codes(scaled.replace("s[q * 4 + i]", "s[$other]")) == ["E0341"]
+            let _ = llm_checked(scaled.replace("s[q * 4 + i]", "s[$other]"), false)
+        }
+        for (from, to) in [("h = h ^ s[q + i];", "q = q + 1; h = h ^ s[q + i];"), ("h = h ^ s[q + i];", "h = h ^ s[q + i + 1];"),
+            ("h = h ^ s[q + i];", "h = h ^ s[q * i];"), ("if q + i < s.len {", "if q + i < s.len { h = h + 1; } if i < 9 {")] {
+            let bad = src.replace(from, to)
+            assert bad != src && frontend_codes(bad) == ["E0341"]
+            let _ = llm_checked(bad, false)
+        }
+    }
+}
+
+/// Launch a certified kernel once on real device memory. `counts` are the
+/// certified lengths. Every allocation ends in four words outside them, which
+/// must survive. `extra` fills the two argument words after two buffers.
+priv fn live_launch(
+    name: str, source: str, blocks: u32, data: Vec<Vec<u32>>, counts: Vec<u64>, extra: Vec<u64> = []
+) -> Vec<Vec<u32>> needs { mallow.runtime.MwCuda, mallow.verify.MwCert, std.sys.Stdio } {
+    let text = llm_checked(source, true)
+    let module_h = mallow.runtime.MwCuda.module_load_ptx(std.bytes.of_str(text))
+    if module_h == 0 {
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_last_error()}\n$text")
+        assert false
+    }
+    let fn_h = mallow.runtime.MwCuda.module_get_fn(module_h, std.bytes.of_str(name))
+    assert fn_h != 0 && (data.len() == 2 || data.len() == 3) && counts.len() == data.len()
+    let canary = -99.0f32
+    let ptrs: Vec<u64> = []
+    for words in data {
+        let bits: Vec<f32> = []
+        for w in words { bits.push(std.f32.from_bits(w)) }
+        for _ in 0..4 { bits.push(canary) }
+        let ptr = mallow.runtime.MwCuda.alloc(bits.len() * 4)
+        assert ptr != 0 && ptr % 16 == 0 && mallow.runtime.MwCuda.htod_f32(ptr, bits) == 0
+        ptrs.push(ptr)
+    }
+    // The driver reads as many argument words as the entry declares.
+    let (p2, l2): (u64, u64) = if data.len() == 3 { (ptrs[2], counts[2]) } else if extra.len() == 2 { (extra[0], extra[1]) } else { (0, 0) }
+    let ms = 0.0f64
+    let rc = mallow.runtime.MwCuda.launch_3buf(fn_h, blocks, 64, ptrs[0], counts[0], ptrs[1], counts[1], p2, l2, 0, 1, mut ms)
+    assert rc == 0 && mallow.runtime.MwCuda.sync() == 0
+    let out: Vec<Vec<u32>> = []
+    for i in 0..data.len() {
+        let got: Vec<f32> = Vec.filled(data[i].len() + 4, 0.0f32)
+        assert mallow.runtime.MwCuda.dtoh_f32(mut got, ptrs[i]) == 0
+        let words: Vec<u32> = []
+        for k in 0..data[i].len() { words.push(std.f32.to_bits(got[k])) }
+        for k in data[i].len()..got.len() { assert got[k] == canary }
+        out.push(move words)
+        assert mallow.runtime.MwCuda.free(ptrs[i]) == 0
+    }
+    assert mallow.runtime.MwCuda.module_unload(module_h) == 0
+    out
+}
+
+priv fn scramble(i: u64) -> u32 {
+    let x = (i.to_u32() + 1).wrapping_mul(2654435761)
+    x ^ (x >> 15)
+}
+
+test "PTX live layout buffers shift 256 nodes and update every scalar field width bit for bit" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let nodes: Vec<u32> = []
+        let dx: Vec<u32> = []
+        let want: Vec<u32> = []
+        for i in 0..256 {
+            for k in 0..4 { nodes.push(scramble(i * 4 + k)) }
+            dx.push(scramble(i + 5000))
+            for k in 0..4 { want.push(if k == 1 { nodes[i * 4 + 1].wrapping_add(dx[i]) } else { nodes[i * 4 + k] }) }
+        }
+        // Six groups: the last two are beyond both lengths.
+        let out = live_launch("shift", shift_source(), 6, [nodes.clone(), dx.clone()], [256, 256])
+        assert out[0] == want && out[1] == dx
+        // Only the certified prefix may change when the descriptor is shorter.
+        let part = live_launch("shift", shift_source(), 6, [nodes.clone(), dx.clone()], [100, 256])
+        for i in 0..1024 { assert part[0][i] == (if i < 400 { want[i] } else { nodes[i] }) }
+
+        let src = """
+        target ptx;
+        layout Rec align(8) { a: u8, b: i8, c: u16, d: i16, e: f32, f: u64, g: i64, h: i32, }
+        gpu proc fields(s: buffer<Rec>, d: mut buffer<Rec>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < s.len { if i < d.len {
+            d[i].a = s[i].a;
+            d[i].b = s[i].b;
+            d[i].c = s[i].c;
+            d[i].d = s[i].d;
+            d[i].e = s[i].e + 1.0;
+            d[i].f = s[i].f + 4294967295;
+            d[i].g = i64(s[i].b);
+            d[i].h = i32(s[i].d) + i32(s[i].b);
+          } }
+        }
+        """
+        let text = llm_checked(src, true)
+        for ty in ["u8", "s8", "u16", "s16", "f32", "u64", "s64", "s32"] {
+            assert text.contains("st.global.$ty [") && (ty == "s64" || ty == "s32" || text.contains("ld.global.$ty "))
+        }
+        // Offsets 0, 1, 2, 4, 8, 16, 24 and 32 in 40 bytes. Padding stays.
+        let recs: Vec<u32> = []
+        let expect: Vec<u32> = []
+        for i in 0..64 {
+            let w0 = scramble(i * 3)
+            let w1 = scramble(i * 3 + 1)
+            let lo = scramble(i * 3 + 2)
+            let row: Vec<u32> = [w0, w1, std.f32.to_bits(i.to_f32()), 7, lo, i.to_u32(), 9, 9, 9, 7]
+            for w in row { recs.push(w) }
+            let b = signed_byte(w0 >> 8).to_u32()
+            let d = if (w1 & 32768) != 0 { (w1 & 65535) | 4294901760 } else { w1 & 65535 }
+            let sum = lo.to_u64() + 4294967295
+            let ext: u32 = if (b >> 31) != 0 { 4294967295 } else { 0 }
+            let done: Vec<u32> = [w0, w1 & 65535, std.f32.to_bits(i.to_f32() + 1.0f32), 0,
+                (sum & 4294967295).to_u32(), i.to_u32() + (sum >> 32).to_u32(), b, ext, d.wrapping_add(b), 0]
+            for w in done { expect.push(w) }
+        }
+        let fields = live_launch("fields", src, 2, [recs.clone(), Vec.filled(640, 0u32)], [64, 64])
+        assert fields[0] == recs && fields[1] == expect
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} shift matched 256 nodes, fields matched 64 records, and canaries")
+    }
+}
+
+test "PTX live atomics compact 1024 words and match every operation" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let input: Vec<u32> = []
+        let kept: Vec<u32> = []
+        for i in 0..1024 {
+            // Values repeat, so losing or doubling one changes the multiset.
+            let v = if scramble(i) % 3 == 0 { 0u32 } else { scramble(i % 700) | 1 }
+            input.push(v)
+            if v != 0 { kept.push(v) }
+        }
+        kept.sort()
+        assert kept.len() > 600 && kept.len() < 760
+        let out = live_launch("compact", compact_source(), 17, [input.clone(), Vec.filled(1024, 0u32), [0]], [1024, 1024, 1])
+        assert out[0] == input && out[2] == [kept.len().to_u32()]
+        let got: Vec<u32> = []
+        for i in 0..1024 { if i < kept.len() { got.push(out[1][i]) } else { assert out[1][i] == 0 } }
+        got.sort()
+        assert got == kept
+        // A full list still counts every element but stores nothing past the end.
+        let full = live_launch("compact", compact_source(), 17, [input.clone(), Vec.filled(256, 0u32), [0]], [1024, 200, 1])
+        assert full[2] == [kept.len().to_u32()]
+        for i in 0..256 { assert (full[1][i] != 0) == (i < 200) }
+
+        let ops = """
+        target ptx;
+        gpu proc ops(v: buffer<u32>, c: mut buffer<u32>, seen: mut buffer<u32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < v.len { if 6 <= c.len {
+            lease x: u32 = v[i];
+            lease ticket: u32 = atomic_add(c[0], 1);
+            atomic_min(c[1], x);
+            atomic_max(c[2], x);
+            atomic_or(c[3], x & 2147483649);
+            if atomic_cas(c[4], 4294967295, i) == 4294967295 { atomic_add(c[5], 1); }
+            if ticket < seen.len { atomic_add(seen[ticket], 1); }
+          } }
+        }
+        """
+        let lo: u32 = 4294967295
+        let hi: u32 = 0
+        let bits: u32 = 0
+        let values: Vec<u32> = []
+        for i in 0..1024 {
+            let v = scramble(i)
+            values.push(v)
+            lo = std.num.min(lo, v)
+            hi = std.num.max(hi, v)
+            bits = bits | (v & 2147483649)
+        }
+        // The extremes differ under a signed order.
+        assert hi >= 2147483648 && lo < 2147483648
+        let all = live_launch("ops", ops, 16, [values.clone(), [0, 4294967295, 0, 0, 4294967295, 0], Vec.filled(1024, 0u32)], [1024, 6, 1024])
+        assert all[1][0] == 1024 && all[1][1] == lo && all[1][2] == hi && all[1][3] == bits
+        // Exactly one invocation wins the exchange, and tickets are unique.
+        assert all[1][4] < 1024 && all[1][5] == 1
+        assert all[2] == Vec.filled(1024, 1u32)
+
+        // Each instruction returns the previous word. cas stores its last
+        // operand, and only where the first one matches.
+        for (call, op) in [("atomic_add(d[i], x)", 0u32), ("atomic_min(d[i], x)", 1), ("atomic_max(d[i], x)", 2),
+            ("atomic_or(d[i], x)", 3), ("atomic_cas(d[i], x, i)", 4)] {
+            let src = """
+            target ptx;
+            gpu proc one(v: buffer<u32>, d: mut buffer<u32>, old: mut buffer<u32>) workgroup(64) {
+              lease i: u32 = global_id.x;
+              if i < v.len { if i < d.len { if i < old.len {
+                lease x: u32 = v[i];
+                old[i] = CALL;
+              } } }
+            }
+            """.replace("CALL", call)
+            let before: Vec<u32> = []
+            let after: Vec<u32> = []
+            for i in 0..1024 {
+                let x = values[i]
+                let w = if i % 3 == 0 { x } else { scramble(i + 9999) }
+                before.push(w)
+                after.push(if op == 0 { w.wrapping_add(x) } else if op == 1 { std.num.min(w, x) } else if op == 2 { std.num.max(w, x) }
+                    else if op == 3 { w | x } else if w == x { i.to_u32() } else { w })
+            }
+            let got = live_launch("one", src, 16, [values.clone(), before.clone(), Vec.filled(1024, 0u32)], [1024, 1024, 1024])
+            assert got[0] == values && got[1] == after && got[2] == before
+        }
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} compact kept ${kept.len()} of 1024 words, add min max or cas matched")
+    }
+}
+
+test "PTX live helper calls hash variable-length byte slices and tree levels read their parents" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        let words: Vec<u32> = []
+        for i in 0..1024 { words.push(scramble(i)) }
+        // The certified text ends inside a word. Some runs cross its end,
+        // some are empty, and some exceed the cap of 256 bytes.
+        let bytes: u64 = 4093
+        let spans: Vec<u32> = []
+        let want: Vec<u32> = []
+        for i in 0..512 {
+            let off: u32 = if i % 64 == 63 { 4294967290 } else { scramble(i + 77) % 4096 }
+            let len: u32 = if i % 16 == 0 { 0 } else { scramble(i + 991) % 300 }
+            spans.push(off)
+            spans.push(len)
+            let h: u32 = 2166136261
+            for k in 0..std.num.min(len, 256) {
+                // The kernel's sum wraps, and is then checked against the length.
+                let at = off.wrapping_add(k).to_u64()
+                if at < bytes {
+                    let byte = (words[at / 4] >> ((at % 4) * 8).to_u32()) & 255
+                    h = (h ^ byte).wrapping_mul(16777619)
+                }
+            }
+            want.push(h)
+        }
+        let out = live_launch("hash_run", hash_spans_source(), 9, [words.clone(), spans.clone(), Vec.filled(512, 0u32)], [bytes, 512, 512])
+        assert out[0] == words && out[1] == spans && out[2] == want
+
+        // One level: nodes 10..210 add the position of a parent in 0..10.
+        let parent: Vec<u32> = []
+        let x: Vec<u32> = []
+        for i in 0..300 {
+            parent.push(if i < 10 { 4294967295 } else { scramble(i) % 10 })
+            x.push(scramble(i + 300))
+        }
+        let level = live_launch("level", level_source(), 5, [parent.clone(), x.clone()], [300, 300], [10, 200])
+        for i in 0..300 {
+            let moved = i >= 10 && i < 210
+            assert level[1][i] == (if moved { x[i].wrapping_add(x[parent[i].to_u64()]) } else { x[i] })
+        }
+        assert level[0] == parent
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} hash_run matched 512 hashes, level matched 200 nodes, and canaries")
+    }
+}

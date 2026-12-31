@@ -5,9 +5,12 @@ namespace MallowCert.Ptx
 
 /- PTX wire v1. Little endian. Strings are u32 byte length + UTF-8, lists
    start with u32 counts. No NUL terminators, padding or trailing data.
-   PTP1: entry, threads:u32, [name, writable:u8, atLeast, maxCount:u64],
+   PTP1: entry, threads:u32, [element, writable:u8, atLeast, maxCount:u64],
          [scalar name]. Legacy bare names are f32. Integer names use a
-         u32:, s32: or u64: prefix in the same ordered string list. Buffers have stride 4 and alignment 16.
+         u32:, s32: or u64: prefix in the same ordered string list.
+         An element is a bare name for a four-byte stride, and otherwise
+         "<stride>:<name>" with a canonical decimal stride. atLeast is always
+         a bare name. Every buffer has alignment 16.
    PTC1: canonical PTX string. The symbolic proof is reconstructed from
          this witness. The separate object argument is exactly what CUDA
          will receive, and must equal the checked rendering byte for byte. -/
@@ -24,6 +27,18 @@ private def readIdent : WireDecode String := do
   let s ← readString 1024
   guard (ident s)
   return s
+
+private def readElement : WireDecode (String × Nat) := do
+  let raw ← readString 1045
+  let (name,stride) ← match raw.splitOn ":" with
+    | [name] => pure (name,4)
+    | [digits,name] =>
+      let some n := digits.toNat? | failure
+      guard (0 < n && n < 2^32 && n != 4 && toString n == digits)
+      pure (name,n)
+    | _ => failure
+  guard (ident name && name.utf8ByteSize ≤ 1024)
+  return (name,stride)
 
 private def readList (item : WireDecode α) : WireDecode (List α) := do
   let n := (← WireReader.u32).toNat
@@ -43,7 +58,8 @@ def decodePtxPolicy := framed 0x31505450 do
   let entry ← readIdent
   let threads := (← WireReader.u32).toNat
   let buffers ← readList (α := BufferSpec) do
-    return ⟨← readIdent,← WireField.read,← readIdent,(← WireReader.u64).toNat⟩
+    let (name,stride) ← readElement
+    return ⟨name,← WireField.read,← readIdent,(← WireReader.u64).toNat,stride⟩
   let names := buffers.map BufferSpec.name
   guard (names.Nodup && buffers.all fun b => names.contains b.atLeast)
   let scalars ← readList do
@@ -118,6 +134,10 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
     | .mem w sp t a ds =>
       if !memoryOK m p path sp t w (s a) then return ← failAt "memory bounds, alignment or permissions not proven"
       go (pc+1) (fresh n s ds) path lp
+    | .atomic _ d a _ _ =>
+      if !memoryOK m p path .global .u32 true (s a) then
+        return ← failAt "atomic bounds, alignment or write permission not proven"
+      go (pc+1) (fresh n s [d]) path lp
     | .divide t d x y rem =>
       if !divOK path t (substTerm s y) then return ← failAt "division guard not proven"
       let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))

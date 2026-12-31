@@ -68,6 +68,7 @@ priv enum PtxInsn {
     Unpack(str)
     Warp { op: str, dst: str, args: Vec<str> }
     Mem { write: bool, space: str, ty: str, addr: str, regs: str }
+    Atom { op: str, dst: str, addr: str, args: Vec<str> }
     Barrier
     Ret
     Trap(str)
@@ -87,6 +88,7 @@ priv fn render_ptx_insn(insn: PtxInsn) -> str {
             if write { "    st.$space.$ty [$addr], $regs;" }
             else { "    ld.$space.$ty $regs, [$addr];" }
         }
+        .Atom { op, dst, addr, args } => "    atom.global.$op $dst, [$addr], ${std.text.join(args, ", ")};"
         .Barrier => "    bar.sync 0;"
         .Ret => "    ret;"
         .Trap(pred) => "    @!$pred trap;"
@@ -452,7 +454,9 @@ priv fn emit_ptx_typed_store(mut b: PtxBuilder, space: str, val_vi: u32, et: mal
     }
 }
 
-priv fn emit_ptx_addr(mut b: PtxBuilder, base_expr: str, idx_vi: u32, elem_size: u32) {
+/// `%_a0 = base + u64(index) * elem_size + offset`. The scaled index and the
+/// field offset stay separate from the base so Lean can recover both.
+priv fn emit_ptx_addr(mut b: PtxBuilder, base_expr: str, idx_vi: u32, elem_size: u32, offset: u32) {
     let it = b.val_ty[idx_vi.to_u64()]
     let is_64 = it is .U64 | .S64
     if is_64 {
@@ -478,6 +482,9 @@ priv fn emit_ptx_addr(mut b: PtxBuilder, base_expr: str, idx_vi: u32, elem_size:
         } else {
             b.code.push(.Alu { op: "mul.wide.u32", dst: "%_a1", args: [ireg.clone(), "$elem_size"] })
         }
+    }
+    if offset > 0 {
+        b.code.push(.Alu { op: "add.u64", dst: "%_a1", args: ["%_a1", "$offset"] })
     }
     if base_expr.starts_with("%") {
         b.code.push(.Alu { op: "add.u64", dst: "%_a0", args: [base_expr.clone(), "%_a1"] })
@@ -814,7 +821,7 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             let .Some((et, esz)) = ptx_buf_elem_spec(b, base.idx, elem_size) else {
                 return ptx_err(mut b, span, "global access requires a buffer, vram or slice")
             }
-            emit_ptx_addr(mut b, "%p${base.idx}", index.idx, esz)
+            emit_ptx_addr(mut b, "%p${base.idx}", index.idx, esz, 0)
             if op is .LoadSlice { .. } {
                 emit_ptx_typed_load(mut b, "global", reg.idx, et)
             } else {
@@ -832,7 +839,7 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             }
             let esz = if elem_size == 0 { 4 } else { elem_size }
             let et = ptx_elem_type_for_label(elem_label, esz)
-            emit_ptx_addr(mut b, sl.name, index.idx, esz)
+            emit_ptx_addr(mut b, sl.name, index.idx, esz, 0)
             if op is .SlotArrLoad { .. } {
                 emit_ptx_typed_load(mut b, "shared", reg.idx, et)
             } else {
@@ -845,7 +852,7 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             let .Some((_, esz)) = ptx_buf_elem_spec(b, buf.idx, 0) else {
                 return ptx_err(mut b, span, "vector access requires a buffer, vram or slice")
             }
-            emit_ptx_addr(mut b, "%p${buf.idx}", index.idx, esz)
+            emit_ptx_addr(mut b, "%p${buf.idx}", index.idx, esz, 0)
             let suf = if vt is .U32x4 { "v4.u32" } else { "v4.f32" }
             let regs = "{%v${v}_0, %v${v}_1, %v${v}_2, %v${v}_3}"
             if op is .VecLoad4 { streaming, .. } {
@@ -978,11 +985,23 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
         .PoolTagCast { layout_name, .. } => {
             ptx_err(mut b, span, "pool index tag cast `index<$layout_name>` is unsupported in PTX emitter")
         }
-        .LoadPoolField { layout_name, field, .. } => {
-            ptx_err(mut b, span, "pool field load `${layout_name}.${field}` is unsupported in PTX emitter")
-        }
-        .StorePoolField { layout_name, field, .. } => {
-            ptx_err(mut b, span, "pool field store `${layout_name}.${field}` is unsupported in PTX emitter")
+        .LoadPoolField { dst: reg, pool, index, byte_index, layout_name, field, offset }
+        | .StorePoolField { pool, index, byte_index, layout_name, field, offset, val: reg } => {
+            let is_load = op is .LoadPoolField { .. }
+            let action = if is_load { "load" } else { "store" }
+            // Lowering gives the register exactly the type of the field.
+            let scalar = b.pr.vals[reg.idx.to_u64()].ty is .Prim(.U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64 | .F32)
+            if b.pr.vals[pool.idx.to_u64()].ty is .Buffer { elem_size, .. } && elem_size > 0 && scalar && byte_index.is_none() {
+                emit_ptx_addr(mut b, "%p${pool.idx}", index.idx, elem_size, offset)
+                let et = b.val_ty[reg.idx.to_u64()]
+                if is_load {
+                    emit_ptx_typed_load(mut b, "global", reg.idx, et)
+                } else {
+                    emit_ptx_typed_store(mut b, "global", reg.idx, et)
+                }
+            } else {
+                ptx_err(mut b, span, "pool field $action `${layout_name}.${field}` is unsupported in PTX emitter")
+            }
         }
         .StoreLayoutField { layout_name, field, .. } => {
             ptx_err(mut b, span, "layout field store `${layout_name}.${field}` is unsupported in PTX emitter")
@@ -1164,6 +1183,18 @@ priv fn emit_ptx_intrinsic(
         b.code.push(.Alu { op: mn, dst: "%r$d", args: ["%r${args[0].idx}", "%r${args[1].idx}", "%r${args[2].idx}"] })
         return
     }
+    if mallow.ir.atomic_arity(callee) is .Some(arity) && args.len() == arity + 2 {
+        if !(b.pr.vals[args[0].idx.to_u64()].ty is .Buffer { elem_size: 4, is_mut: true, .. }) {
+            return ptx_err(mut b, span, "`$callee` requires a `mut buffer<u32>` element")
+        }
+        emit_ptx_addr(mut b, "%p${args[0].idx}", args[1].idx, 4, 0)
+        let op = callee[7..callee.len()]
+        let suffix = if op == "or" || op == "cas" { "b32" } else { "u32" }
+        let regs: Vec<str> = []
+        for i in 2..args.len() { regs.push("%r${args[i].idx}") }
+        b.code.push(.Atom { op: "$op.$suffix", dst: "%r$d", addr: "%_a0", args: regs })
+        return
+    }
     let fast_mn: Option<str> = if callee == "rsqrt_f32" {
         .Some("rsqrt.approx.f32")
     } else if callee == "exp2_f32" {
@@ -1242,9 +1273,10 @@ pub struct PtxArtifact {
     pub ptx: str
 }
 
-/// PTP1 describes one entry, 16-byte aligned four-byte element buffers,
-/// then scalars in ABI order. PTP1's legacy string list keeps bare f32
-/// names and prefixes integer names with their type. Only source
+/// PTP1 describes one entry, 16-byte aligned buffers, then scalars in ABI
+/// order. A buffer name carries its stride as `<bytes>:<name>` unless the
+/// element has four bytes. PTP1's legacy string list keeps bare f32 names
+/// and prefixes integer names with their type. Only source
 /// requirements may narrow launch counts.
 priv fn ptx_source_policy(ir: mallow.ir.IrModule) -> Result<PtxPolicy, str> {
     if !(ir.target is .Ptx) { return .Err("PTP1 requires target ptx") }
@@ -1270,8 +1302,8 @@ priv fn ptx_source_policy(ir: mallow.ir.IrModule) -> Result<PtxPolicy, str> {
             let .Buffer { elem_size, is_mut, .. } = arg.ty else {
                 return .Err("PTP1 kernel '${pr.name}' requires buffer, f32, u32, i32 or u64 arguments")
             }
-            if elem_size != 4 || !policy.floats.is_empty() {
-                return .Err("PTP1 kernel '${pr.name}' requires 4-byte element buffers before scalar arguments")
+            if elem_size == 0 || !policy.floats.is_empty() {
+                return .Err("PTP1 kernel '${pr.name}' requires sized element buffers before scalar arguments")
             }
             let lower = arg.name.clone()
             let max_count = std.u64.MAX
@@ -1295,7 +1327,8 @@ priv fn ptx_source_policy(ir: mallow.ir.IrModule) -> Result<PtxPolicy, str> {
                     }
                 }
             }
-            policy.buffers.push(PtxBufferSpec { name: arg.name.clone(), writable: is_mut, at_least: lower, max_count })
+            let name = if elem_size == 4 { arg.name.clone() } else { "$elem_size:${arg.name}" }
+            policy.buffers.push(PtxBufferSpec { name, writable: is_mut, at_least: lower, max_count })
         }
     }
     if policy.entry.is_empty() { return .Err("PTP1 requires a GPU entry") }

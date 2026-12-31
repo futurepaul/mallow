@@ -1,0 +1,63 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law cinema_ptx_load_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified BGRA8 (packed u32) -> linear RGBA f32 unpack using 256-entry sRGB LUT.
+// Matches Bloodshot src/linux/layer.c:load_plane bit-for-bit.
+// Launch with 2D grid: (ceil(width / 256), height, 1), block (256, 1, 1).
+gpu proc mw_gpu_cinema_load_bgra_f32(
+  dst_rgba: mut buffer<f32>,
+  src_bgra: buffer<u32>,
+  srgb_lut: buffer<f32>,
+  width: u32,
+  height: u32,
+) workgroup(WG_SIZE) {
+  if width == 0 {
+    return;
+  }
+  if height == 0 {
+    return;
+  }
+  lease x: u32 = global_id.x;
+  lease y: u32 = group_id.y;
+  if x >= width {
+    return;
+  }
+  if y >= height {
+    return;
+  }
+  lease idx: u32 = y * width + x;
+  lease out_off: u32 = idx << 2;
+  if u64(idx) < src_bgra.len {
+    if u64(out_off) + 4 <= dst_rgba.len {
+      if srgb_lut.len >= 256 {
+        lease px: u32 = src_bgra[idx];
+        lease bi: u32 = px & 255;
+        lease gi: u32 = (px >> 8) & 255;
+        lease ri: u32 = (px >> 16) & 255;
+        lease ai: u32 = (px >> 24) & 255;
+        lease r: f32 = 0.0;
+        lease g: f32 = 0.0;
+        lease b: f32 = 0.0;
+        if u64(ri) < srgb_lut.len {
+          r = srgb_lut[ri];
+        }
+        if u64(gi) < srgb_lut.len {
+          g = srgb_lut[gi];
+        }
+        if u64(bi) < srgb_lut.len {
+          b = srgb_lut[bi];
+        }
+        lease a: f32 = f32(ai) * 0.00392156862745098;
+        dst_rgba[out_off] = r;
+        dst_rgba[out_off + 1] = g;
+        dst_rgba[out_off + 2] = b;
+        dst_rgba[out_off + 3] = a;
+      }
+    }
+  }
+}

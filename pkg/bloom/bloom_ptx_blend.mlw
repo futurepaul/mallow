@@ -1,0 +1,37 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law bloom_ptx_blend_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified RGBA f32 linear blend:
+// dst.rgb += (src.rgb - dst.rgb) * k_rgb, dst.a += (src.a - dst.a) * k_a.
+// Launch with 1D grid: (ceil(num_px / 256), 1, 1), block (256, 1, 1).
+gpu proc mw_gpu_bloom_blend_lerp_rgba_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  num_px: u32,
+  k_rgb: f32,
+  k_a: f32,
+) workgroup(WG_SIZE) {
+  lease idx: u32 = global_id.x;
+  if idx >= num_px {
+    return;
+  }
+  lease off: u32 = idx << 2;
+  if u64(off) + 4 <= dst.len {
+    if u64(off) + 4 <= src.len {
+      lease d: f32x4 = ld_v4_f32(dst, off);
+      lease s: f32x4 = ld_v4_f32(src, off);
+      lease res: f32x4 = fma_f32(s - d, k_rgb, d);
+      st_v4_f32(dst, off, res);
+      lease a_out: f32 = fma_f32(s.w - d.w, k_a, d.w);
+      lease a_idx: u32 = off + 3;
+      if u64(a_idx) < dst.len {
+        dst[a_idx] = a_out;
+      }
+    }
+  }
+}

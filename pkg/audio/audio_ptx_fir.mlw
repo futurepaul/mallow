@@ -1,0 +1,38 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law audio_ptx_fir_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified f32 FIR convolution: dst[n] = sum_{k=0..ir_n-1} src[n + k] * ir[k].
+gpu proc mw_gpu_audio_fir_convolve_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  ir: buffer<f32>,
+  dst_n: u32,
+  ir_n: u32,
+) workgroup(WG_SIZE) {
+  lease n: u32 = global_id.x;
+  if n >= dst_n {
+    return;
+  }
+  if u64(n) >= dst.len {
+    return;
+  }
+  lease acc: f32 = 0.0;
+  lease k: u32 = 0;
+  while k < ir_n {
+    lease s_idx: u32 = n + k;
+    if u64(s_idx) < src.len {
+      if u64(k) < ir.len {
+        acc = fma_f32(src[s_idx], ir[k], acc);
+      }
+    }
+    k += 1;
+  }
+  if u64(n) < dst.len {
+    dst[n] = acc;
+  }
+}

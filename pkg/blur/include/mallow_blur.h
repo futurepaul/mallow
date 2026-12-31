@@ -62,6 +62,16 @@ extern uint32_t mw_blur_active_tier(void);
 extern uint32_t mw_blur_hw_tier(void);
 extern const char *mw_blur_tier_name(uint32_t tier);
 
+/* Lean-4 PTX-certified NVIDIA GPU tier (lazy dlopen("libcuda.so.1"), returns 0 if unavailable / MALLOW_GPU=0). */
+extern int mw_blur_gpu_available(void);
+extern const char *mw_blur_gpu_device_name(void);
+extern int mw_blur_rgba_f32_gpu(float *dst, const float *src, const float *weights,
+                                uint32_t width, uint32_t height, uint32_t radius, uint32_t clamp);
+extern int mw_blur_h_rgba_f32_gpu(float *dst, const float *src, const float *weights,
+                                  uint32_t width, uint32_t height, uint32_t radius, uint32_t clamp);
+extern int mw_blur_v_rgba_f32_gpu(float *dst, const float *src, const float *weights,
+                                  uint32_t width, uint32_t height, uint32_t radius, uint32_t clamp);
+
 /* Direct Lean-verified tier kernels (call only after checking CPUID/arch). */
 #if defined(__x86_64__) || defined(_M_X64)
 extern void mw_blur_h_mid_rgba_f32_avx512(float *dst, size_t dst_len, const float *src, size_t src_len,

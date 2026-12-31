@@ -8,15 +8,16 @@ GPU (NVIDIA PTX, Lean PTP1) -> AVX-512 -> AVX2+FMA3 -> Base x86-64 -> ARM64 -> C
 
 Every native dispatcher (`vendor/dispatch.c`) is compiled with baseline `-march=x86-64` (verified 0 AVX/FMA/AVX-512 instructions via `objdump -d`) and checks exact `CPUID` + `XGETBV(0)` OS state (`XCR0[2:1] == 0x06` for YMM/AVX/AVX2, `XCR0[7:5,2:1] == 0xE6` for ZMM/AVX-512, plus `FMA`, `BMI2`, `AVX-512F`, `AVX-512BW`) before calling any SIMD tier. Requested overrides (`MALLOW_CPU_TIER=base|avx2|avx512|scalar|auto`) are safely clamped to hardware capabilities so no binary ever triggers `SIGILL`.
 
-## Overview of Stdlib Packages (5 Packages)
+## Overview of Stdlib Packages (6 Packages)
 
 | # | Package | Blood Service | Domain | Kernels | Lean-Verified Tiers | One-Liner Blood DI |
 | ---: | --- | --- | --- | ---: | --- | --- |
 | 1 | [`pkg/bytes`](bytes/) | `mallow_bytes.Bytes` | Bytewise slice arithmetic | 1 | AVX-512, AVX2, Base x86-64, ARM64 + Scalar | `provide { mallow_bytes.Bytes.Auto }` |
-| 2 | [`pkg/search`](search/README.md) | `mallow_search.Search` | Byte & literal search | 4 (+GPU) | PTX GPU, AVX-512, AVX2, Base x86-64, ARM64 + Scalar | `provide { mallow_search.Search.Auto }` |
-| 3 | [`pkg/audio`](audio/README.md) | `mallow_audio.AudioDsp` | `f32` audio mixing, clip, RMS, FIR | 5 | AVX-512, AVX2+FMA3, Base AVX1 Scalar + C11/Blood Scalar | `provide { mallow_audio.AudioDsp.Auto }` |
-| 4 | [`pkg/blur`](blur/README.md) | `mallow_blur.BlurRgba` | `RGBA f32` separable Gaussian blur | 4 | AVX-512, AVX2+FMA3, Base AVX1 Scalar + C11/Blood Scalar | `provide { mallow_blur.BlurRgba.Auto }` |
-| 5 | [`pkg/bloom`](bloom/README.md) | `mallow_bloom.BloomRgba` | `RGBA f32` Moffat-PSF & Dual-Kawase bloom | 5 | AVX-512, AVX2+FMA3, Base AVX1 Scalar + C11/Blood Scalar | `provide { mallow_bloom.BloomRgba.Auto }` |
+| 2 | [`pkg/search`](search/README.md) | `mallow_search.Search` | Byte & literal search | 4 (+3 PTX) | PTX GPU, AVX-512, AVX2, Base x86-64, ARM64 + Scalar | `provide { mallow_search.Search.Auto }` |
+| 3 | [`pkg/audio`](audio/README.md) | `mallow_audio.AudioDsp` | `f32` audio mixing, clip, RMS, FIR | 5 (+5 PTX) | PTX GPU, AVX-512, AVX2+FMA3, Base AVX1 Scalar + Scalar | `provide { mallow_audio.AudioDsp.Auto }` |
+| 4 | [`pkg/blur`](blur/README.md) | `mallow_blur.BlurRgba` | `RGBA f32` separable Gaussian blur | 4 (+2 PTX) | PTX GPU, AVX-512, AVX2+FMA3, Base AVX1 Scalar + Scalar | `provide { mallow_blur.BlurRgba.Auto }` |
+| 5 | [`pkg/bloom`](bloom/README.md) | `mallow_bloom.BloomRgba` | `RGBA f32` Moffat-PSF & Dual-Kawase bloom | 5 (+5 PTX) | PTX GPU, AVX-512, AVX2+FMA3, Base AVX1 Scalar + Scalar | `provide { mallow_bloom.BloomRgba.Auto }` |
+| 6 | [`pkg/cinema`](cinema/README.md) | `mallow_cinema.Cinema` | CinemaGrade sRGB/vignette/grain + OCIO AgX | 4 (+7 PTX) | Resident-VRAM PTX GPU, AVX-512, AVX2+FMA3, Base AVX1 + Scalar | `provide { mallow_cinema.Cinema.Auto }` |
 
 ---
 
@@ -50,6 +51,7 @@ Five `f32` audio DSP kernels (`mix_scaled`, `mix_ducked`, `clip`, `rms_sum_sq`, 
 | --- | --- | ---: | ---: | ---: |
 | **AVX-512** | `audio_avx512.mlw` | **95/95 (100%)** | **14.2 µs** | **64.0 µs** |
 | **AVX2+FMA3** | `audio_avx2.mlw` | **108/108 (100%)** | 25.2 µs | 65.1 µs |
+| **PTX GPU** | `audio_ptx_{mix,duck,clip,rms,fir}.mlw` | **24/24 (100%)** | Zero-`-lcuda` `dlopen("libcuda.so.1")` | Bit-exact vs AVX-512 |
 | **Base (AVX1 Scalar)** | `audio_base.mlw` | **53/53 (100%)** | 211.2 µs | 1747.4 µs |
 | **C11 / Blood Scalar** | `vendor/dispatch.c` / `src/scalar.blood` | Safe | Pre-AVX x86-64 / portable fallback | — |
 
@@ -67,6 +69,7 @@ Four `RGBA f32` separable Gaussian blur kernels (`blur_h_mid`, `blur_h_mid_fma`,
 | --- | --- | ---: | ---: | ---: |
 | **AVX-512** | `blur_avx512.mlw` | **180/180 (100%)** | 3.72 ms | **7.90 ms** |
 | **AVX2+FMA3** | `blur_avx2.mlw` | **176/176 (100%)** | **3.44 ms** | 11.29 ms |
+| **PTX GPU** | `blur_ptx_{h,v}.mlw` | **12/12 (100%)** | Resident-VRAM H+V (`mw_blur_rgba_f32_gpu`) | `1.19e-7` max diff vs AVX-512 |
 | **Base (AVX1 Scalar)** | `blur_base.mlw` | **36/36 (100%)** | 22.68 ms | 31.78 ms |
 | **C11 / Blood Scalar** | `vendor/dispatch.c` / `src/scalar.blood` | Safe | Pre-AVX x86-64 / portable fallback | — |
 
@@ -84,12 +87,31 @@ Five `RGBA f32` optical bloom kernels (`psf_h_b8_row`, `psf_v_b8_row`, `psf_redu
 | --- | --- | ---: | ---: | ---: | ---: |
 | **AVX-512** | `bloom_avx512.mlw` | **286/286 (100%)** | **2.50 ms** | **1.68 ms** | **3.32 ms** |
 | **AVX2+FMA3** | `bloom_avx2.mlw` | **307/307 (100%)** | 2.70 ms | 2.45 ms | 3.57 ms |
+| **PTX GPU** | `bloom_ptx_{psf_h,psf_v,reduce_v,blend,expand13}.mlw` | **51/51 (100%)** | Resident-VRAM H+V PSF | Pyramid kernels | Bit-exact blend |
 | **Base (AVX1 Scalar)** | `bloom_base.mlw` | **66/66 (100%)** | 12.34 ms | 9.14 ms | 19.89 ms |
 | **C11 / Blood Scalar** | `vendor/dispatch.c` / `src/scalar.blood` | Safe | Pre-AVX x86-64 / portable fallback | — | — |
 
 ```blood
 provide { mallow_bloom.BloomRgba.Auto } {
     mallow_bloom.BloomRgba.blend_lerp_rgba(mut dst, src, 0.35f32, 0.75f32)
+}
+```
+
+### 6. `pkg/cinema` (`mallow_cinema` v0.1.0)
+
+Four CinemaGrade CPU SIMD kernels (`encode_srgb`, `grade_vig_srgb`, `grain_dither_row`, `load_bgra_srgb`) across `base` / `avx2` / `avx512` + **7 Lean-4 PTX-certified resident-VRAM GPU kernels** (`mw_cinema_post_bgra_gpu` and `mw_cinema_develop_plate_gpu` with exact Blender 5.2 OCIO AgX Base Rec.1886 tonemapping). Keeps full 1080p60 framebuffers resident in RTX VRAM across all 6–7 passes (single pinned upload + single pinned download). See [pkg/cinema/README.md](cinema/README.md) and [benchmarks/bloodshot/README.md](../benchmarks/bloodshot/README.md).
+
+| Tier | Source | Bounds Elided | Notes |
+| --- | --- | ---: | --- |
+| **Resident-VRAM PTX GPU** | `cinema_ptx_{load,glow_down,neg_glow,blur_h,blur_v,grade_bgra,develop_agx}.mlw` | **87/87 (100%)** | `107.94 dB` PSNR (`<= 1/255`) on `copper_relay`, `90.89 dB` on OCIO AgX 3D |
+| **AVX-512** | `cinema_avx512.mlw` | **91/91 (100%)** | 16-wide ZMM + `k1` masked tails; bit-exact (`∞ dB`) vs stock Bloodshot |
+| **AVX2+FMA3** | `cinema_avx2.mlw` | **78/78 (100%)** | 8-wide YMM; bit-exact (`∞ dB`) vs stock Bloodshot |
+| **Base (AVX1 Scalar)** | `cinema_base.mlw` | **16/16 (100%)** | Zero AVX2/FMA/AVX-512 |
+| **C11 / Blood Scalar** | `vendor/dispatch.c` / `src/scalar.blood` | Safe | Pre-AVX x86-64 / portable fallback |
+
+```blood
+provide { mallow_cinema.Cinema.Auto } {
+    mallow_cinema.Cinema.grade_vig_srgb(mut dst, src, glow, gain)
 }
 ```
 

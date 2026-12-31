@@ -1,0 +1,28 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law audio_ptx_clip_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified exact f32 audio limiter / clamp: dst[i] = min(max(src[i], lo), hi).
+// 1 sample/thread with branchless hardware min.f32 / max.f32.
+gpu proc mw_gpu_audio_clip_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  n: u32,
+  lo: f32,
+  hi: f32,
+) workgroup(WG_SIZE) {
+  lease idx: u32 = global_id.x;
+  if idx < n {
+    if u64(idx) < src.len {
+      if u64(idx) < dst.len {
+        lease x: f32 = src[idx];
+        lease y: f32 = select(x > lo, x, lo);
+        dst[idx] = select(y < hi, y, hi);
+      }
+    }
+  }
+}

@@ -1,0 +1,156 @@
+namespace mallow_cinema
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+priv fn assert_close_vec(a: [f32], b: [f32], tol: f32) {
+    assert a.len() == b.len()
+    let i: u64 = 0
+    while i < a.len() {
+        assert abs_f32(a[i] - b[i]) <= tol
+        i += 1
+    }
+}
+
+priv fn make_f32(n: u64, scale: f32, bias: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let m = ((i * 73 + 11) % 257).to_f32() / 256.0f32
+        v.push(m * scale + bias)
+        i += 1
+    }
+    v
+}
+
+priv fn run_srgb(mut dst: [f32], src: [f32]) needs { Cinema } {
+    Cinema.encode_srgb(mut dst, src)
+}
+
+priv fn run_grade(mut dst: [f32], src: [f32], glow: [f32], gain: [f32]) needs { Cinema } {
+    Cinema.grade_vig_srgb(mut dst, src, glow, gain)
+}
+
+priv fn run_grain(mut g: [f32], mut d: [f32], a0: u32, a1: u32, b0: u32, b1: u32, d0: u32, d1: u32) needs { Cinema } {
+    Cinema.grain_dither_row(mut g, mut d, a0, a1, b0, b1, d0, d1)
+}
+
+priv fn run_load(mut dst: [f32], src: [u32], lut: [f32]) needs { Cinema } {
+    Cinema.load_bgra_srgb(mut dst, src, lut)
+}
+
+test "Cinema sRGB encode and fused grade_vig_srgb agree across Scalar, Base, AVX2, AVX-512, Auto" {
+    let sizes: Vec<u64> = [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129, 257]
+    for n in sizes {
+        let src = make_f32(n, 1.2f32, -0.1f32)
+        let glow = make_f32(n, 0.25f32, 0.0f32)
+        let gain = make_f32(n, 0.5f32, 0.5f32)
+        let zeros = Vec.with_capacity(n)
+        let k: u64 = 0
+        while k < n { zeros.push(0.0f32); k += 1 }
+
+        let s_sc = zeros.clone()
+        let s_ba = zeros.clone()
+        let s_a2 = zeros.clone()
+        let s_a5 = zeros.clone()
+        let s_au = zeros.clone()
+        provide { Cinema.Scalar } { run_srgb(mut s_sc, src) }
+        provide { Cinema.Base } { run_srgb(mut s_ba, src) }
+        provide { Cinema.Avx2 } { run_srgb(mut s_a2, src) }
+        provide { Cinema.Avx512 } { run_srgb(mut s_a5, src) }
+        provide { Cinema.Auto } { run_srgb(mut s_au, src) }
+
+        assert_close_vec(s_ba, s_sc, 1e-6f32)
+        assert_close_vec(s_a2, s_sc, 1e-6f32)
+        assert_close_vec(s_a5, s_sc, 1e-6f32)
+        assert_close_vec(s_au, s_sc, 1e-6f32)
+
+        let g_sc = zeros.clone()
+        let g_ba = zeros.clone()
+        let g_a2 = zeros.clone()
+        let g_a5 = zeros.clone()
+        let g_au = zeros.clone()
+        provide { Cinema.Scalar } { run_grade(mut g_sc, src, glow, gain) }
+        provide { Cinema.Base } { run_grade(mut g_ba, src, glow, gain) }
+        provide { Cinema.Avx2 } { run_grade(mut g_a2, src, glow, gain) }
+        provide { Cinema.Avx512 } { run_grade(mut g_a5, src, glow, gain) }
+        provide { Cinema.Auto } { run_grade(mut g_au, src, glow, gain) }
+
+        assert_close_vec(g_ba, g_sc, 1e-6f32)
+        assert_close_vec(g_a2, g_sc, 1e-6f32)
+        assert_close_vec(g_a5, g_sc, 1e-6f32)
+        assert_close_vec(g_au, g_sc, 1e-6f32)
+    }
+}
+
+test "Cinema grain_dither_row and load_bgra_srgb agree across all tiers" {
+    let sizes: Vec<u64> = [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65]
+    let lut = make_f32(256, 1.0f32, 0.0f32)
+    for n in sizes {
+        let zeros = Vec.with_capacity(n)
+        let k: u64 = 0
+        while k < n { zeros.push(0.0f32); k += 1 }
+
+        let g_sc = zeros.clone()
+        let d_sc = zeros.clone()
+        let g_ba = zeros.clone()
+        let d_ba = zeros.clone()
+        let g_a2 = zeros.clone()
+        let d_a2 = zeros.clone()
+        let g_a5 = zeros.clone()
+        let d_a5 = zeros.clone()
+        let g_au = zeros.clone()
+        let d_au = zeros.clone()
+
+        provide { Cinema.Scalar } { run_grain(mut g_sc, mut d_sc, 101u32, 202u32, 303u32, 404u32, 505u32, 606u32) }
+        provide { Cinema.Base } { run_grain(mut g_ba, mut d_ba, 101u32, 202u32, 303u32, 404u32, 505u32, 606u32) }
+        provide { Cinema.Avx2 } { run_grain(mut g_a2, mut d_a2, 101u32, 202u32, 303u32, 404u32, 505u32, 606u32) }
+        provide { Cinema.Avx512 } { run_grain(mut g_a5, mut d_a5, 101u32, 202u32, 303u32, 404u32, 505u32, 606u32) }
+        provide { Cinema.Auto } { run_grain(mut g_au, mut d_au, 101u32, 202u32, 303u32, 404u32, 505u32, 606u32) }
+
+        assert_close_vec(g_ba, g_sc, 1e-6f32)
+        assert_close_vec(g_a2, g_sc, 1e-6f32)
+        assert_close_vec(g_a5, g_sc, 1e-6f32)
+        assert_close_vec(g_au, g_sc, 1e-6f32)
+        assert_close_vec(d_ba, d_sc, 1e-6f32)
+        assert_close_vec(d_a2, d_sc, 1e-6f32)
+        assert_close_vec(d_a5, d_sc, 1e-6f32)
+        assert_close_vec(d_au, d_sc, 1e-6f32)
+
+        let bgra: Vec<u32> = Vec.with_capacity(n)
+        let j: u64 = 0
+        while j < n {
+            bgra.push((j * 2654435761 + 17).to_u32())
+            j += 1
+        }
+        let z4: Vec<f32> = Vec.with_capacity(n * 4)
+        let m: u64 = 0
+        while m < n * 4 { z4.push(0.0f32); m += 1 }
+        let l_sc = z4.clone()
+        let l_ba = z4.clone()
+        let l_a2 = z4.clone()
+        let l_a5 = z4.clone()
+        let l_au = z4.clone()
+        provide { Cinema.Scalar } { run_load(mut l_sc, bgra, lut) }
+        provide { Cinema.Base } { run_load(mut l_ba, bgra, lut) }
+        provide { Cinema.Avx2 } { run_load(mut l_a2, bgra, lut) }
+        provide { Cinema.Avx512 } { run_load(mut l_a5, bgra, lut) }
+        provide { Cinema.Auto } { run_load(mut l_au, bgra, lut) }
+
+        assert_close_vec(l_ba, l_sc, 0.0f32)
+        assert_close_vec(l_a2, l_sc, 0.0f32)
+        assert_close_vec(l_a5, l_sc, 0.0f32)
+        assert_close_vec(l_au, l_sc, 0.0f32)
+    }
+}
+
+test "Cinema tier introspection reports valid tier labels" {
+    let t_scalar = provide { Cinema.Scalar } { Cinema.active_tier() }
+    let t_auto = provide { Cinema.Auto } { Cinema.active_tier() }
+    assert t_scalar == TIER_SCALAR
+    assert tier_name(t_scalar) == "scalar"
+    assert t_auto <= TIER_AVX512
+    assert tier_name(t_auto) != "unknown"
+    assert tier_name(TIER_GPU) == "gpu"
+}

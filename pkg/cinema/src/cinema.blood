@@ -1,0 +1,52 @@
+namespace mallow_cinema
+
+pub const TIER_SCALAR: u32 = 0
+pub const TIER_BASE: u32 = 1
+pub const TIER_AVX2: u32 = 2
+pub const TIER_AVX512: u32 = 3
+pub const TIER_GPU: u32 = 4
+
+/// Human-readable tier name for `active_tier()` / `hw_tier()`.
+pub fn tier_name(tier: u32) -> str {
+    if tier == TIER_SCALAR {
+        "scalar"
+    } else if tier == TIER_BASE {
+        "base"
+    } else if tier == TIER_AVX2 {
+        "avx2"
+    } else if tier == TIER_AVX512 {
+        "avx512"
+    } else if tier == TIER_GPU {
+        "gpu"
+    } else {
+        "unknown"
+    }
+}
+
+/// Verified pure 0-unsafe Mallow FFI backend (CPUID + XGETBV(0) + NVIDIA PTX GPU).
+pub shareable extern service CinemaRaw {
+    fn mw_cinema_encode_srgb_f32(mut dst: [f32], src: [f32]) = "mw_cinema_encode_srgb_f32"
+    fn mw_cinema_grade_vig_srgb_f32(mut dst: [f32], src: [f32], glow: [f32], gain: [f32]) = "mw_cinema_grade_vig_srgb_f32"
+    fn mw_cinema_grain_dither_row_f32(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32) = "mw_cinema_grain_dither_row_f32"
+    fn mw_cinema_load_bgra_srgb_f32(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32]) = "mw_cinema_load_bgra_srgb_f32"
+
+    fn mw_cinema_encode_srgb_f32_tier(mut dst: [f32], src: [f32], max_tier: u32) = "mw_cinema_encode_srgb_f32_tier"
+    fn mw_cinema_grade_vig_srgb_f32_tier(mut dst: [f32], src: [f32], glow: [f32], gain: [f32], max_tier: u32) = "mw_cinema_grade_vig_srgb_f32_tier"
+    fn mw_cinema_grain_dither_row_f32_tier(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32, max_tier: u32) = "mw_cinema_grain_dither_row_f32_tier"
+    fn mw_cinema_load_bgra_srgb_f32_tier(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32], max_tier: u32) = "mw_cinema_load_bgra_srgb_f32_tier"
+
+    fn mw_cinema_active_tier() -> u32 = "mw_cinema_active_tier"
+    fn mw_cinema_hw_tier() -> u32 = "mw_cinema_hw_tier"
+    fn mw_cinema_gpu_available() -> i32 = "mw_cinema_gpu_available"
+}
+
+/// Open CinemaGrade post-processing service backed by either runtime-dispatched
+/// Lean-verified Mallow kernels (`provide { mallow_cinema.Cinema.Auto }`)
+/// or pure Blood (`provide { mallow_cinema.Cinema.Scalar }`).
+pub shareable service Cinema {
+    fn encode_srgb(mut dst: [f32], src: [f32])
+    fn grade_vig_srgb(mut dst: [f32], src: [f32], glow: [f32], gain: [f32])
+    fn grain_dither_row(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32)
+    fn load_bgra_srgb(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32])
+    fn active_tier() -> u32
+}

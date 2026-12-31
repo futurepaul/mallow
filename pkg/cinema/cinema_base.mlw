@@ -1,0 +1,213 @@
+// Mallow Stdlib (`pkg/cinema` — Scalar AVX1 base tier):
+// Lean-4 MachCheck-verified x86-64 (+AVX scalar only; zero AVX2, zero FMA, zero BMI2, zero AVX-512).
+// Pre-AVX x86-64 CPUs gracefully degrade in vendor/dispatch.c to baseline -march=x86-64 SSE2 C11.
+// 0 unsafe, 0 assumptions, 100% bounds-elided, direct Lean-verified ELF64 emission.
+
+target x86_64(+avx);
+
+// 1. IEC 61966-2-1 linear -> sRGB polynomial fit (exact match to Bloodshot encode_srgb_px).
+export proc mw_cinema_encode_srgb_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  lease i: u64 = 0;
+  while i < n {
+    lease x: f32 = src[i];
+    lease c: f32 = 0.0;
+    if x > 0.0 {
+      if x < 1.0 {
+        c = x;
+      } else {
+        c = 1.0;
+      }
+    }
+    lease out: f32 = 0.0;
+    if c < 0.0031308 {
+      out = c * 12.92;
+    } else {
+      lease s: f32 = sqrt(sqrt(c));
+      lease p: f32 = -0.0719658426 * s + 0.376334839;
+      p = p * s - 0.865389785;
+      p = p * s + 1.17733616;
+      p = p * s - 1.13820809;
+      p = p * s + 1.45586885;
+      p = p * s + 0.124537033;
+      p = p * s - 0.0585134138;
+      if p > 0.0 {
+        if p < 1.0 {
+          out = p;
+        } else {
+          out = 1.0;
+        }
+      }
+    }
+    dst[i] = out;
+    i += 1;
+  }
+  return;
+}
+
+// 2. Fused linear glow add + cosine-fourth vignette + IEC 61966-2-1 linear -> sRGB encode.
+export proc mw_cinema_grade_vig_srgb_f32_base(
+  dst: mut slice<f32>,
+  src: slice<f32>,
+  glow: slice<f32>,
+  gain: slice<f32>,
+) {
+  lease n: u64 = dst.len;
+  if src.len < n {
+    n = src.len;
+  }
+  if glow.len < n {
+    n = glow.len;
+  }
+  if gain.len < n {
+    n = gain.len;
+  }
+  if n == 0 || n > dst.len || n > src.len || n > glow.len || n > gain.len {
+    return;
+  }
+  lease i: u64 = 0;
+  while i < n {
+    lease x: f32 = (src[i] + glow[i]) * gain[i];
+    lease c: f32 = 0.0;
+    if x > 0.0 {
+      if x < 1.0 {
+        c = x;
+      } else {
+        c = 1.0;
+      }
+    }
+    lease out: f32 = 0.0;
+    if c < 0.0031308 {
+      out = c * 12.92;
+    } else {
+      lease s: f32 = sqrt(sqrt(c));
+      lease p: f32 = -0.0719658426 * s + 0.376334839;
+      p = p * s - 0.865389785;
+      p = p * s + 1.17733616;
+      p = p * s - 1.13820809;
+      p = p * s + 1.45586885;
+      p = p * s + 0.124537033;
+      p = p * s - 0.0585134138;
+      if p > 0.0 {
+        if p < 1.0 {
+          out = p;
+        } else {
+          out = 1.0;
+        }
+      }
+    }
+    dst[i] = out;
+    i += 1;
+  }
+  return;
+}
+
+// 3. Monochrome film grain + triangular dither row generator (exact hash32 match to optics.h).
+export proc mw_cinema_grain_dither_row_f32_base(
+  dst_grain: mut slice<f32>,
+  dst_dith: mut slice<f32>,
+  hy_a0: u32,
+  hy_a1: u32,
+  hy_b0: u32,
+  hy_b1: u32,
+  hy_d0: u32,
+  hy_d1: u32,
+) {
+  lease n: u64 = dst_grain.len;
+  if dst_dith.len < n {
+    n = dst_dith.len;
+  }
+  lease i: u64 = 0;
+  while i < n {
+    lease x: u32 = u32(i);
+    lease t0: u32 = x + hy_a0;
+    t0 = (t0 ^ (t0 >> 16)) * 2146121005;
+    t0 = (t0 ^ (t0 >> 15)) * 2221713035;
+    lease na0: f32 = f32((t0 ^ (t0 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    lease t1: u32 = x + hy_a1;
+    t1 = (t1 ^ (t1 >> 16)) * 2146121005;
+    t1 = (t1 ^ (t1 >> 15)) * 2221713035;
+    lease na1: f32 = f32((t1 ^ (t1 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    lease t2: u32 = x + hy_b0;
+    t2 = (t2 ^ (t2 >> 16)) * 2146121005;
+    t2 = (t2 ^ (t2 >> 15)) * 2221713035;
+    lease nb0p: f32 = f32((t2 ^ (t2 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    lease t3: u32 = x + 1 + hy_b0;
+    t3 = (t3 ^ (t3 >> 16)) * 2146121005;
+    t3 = (t3 ^ (t3 >> 15)) * 2221713035;
+    lease nb0n: f32 = f32((t3 ^ (t3 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    lease t4: u32 = x + hy_b1;
+    t4 = (t4 ^ (t4 >> 16)) * 2146121005;
+    t4 = (t4 ^ (t4 >> 15)) * 2221713035;
+    lease nb1p: f32 = f32((t4 ^ (t4 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    lease t5: u32 = x + 1 + hy_b1;
+    t5 = (t5 ^ (t5 >> 16)) * 2146121005;
+    t5 = (t5 ^ (t5 >> 15)) * 2221713035;
+    lease nb1n: f32 = f32((t5 ^ (t5 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    lease fine: f32 = na0 + na1 - 1.0;
+    lease clump: f32 = (nb0p + nb0n) + (nb1p + nb1n);
+    dst_grain[i] = fine * 0.75 + (clump * 0.5 - 1.0) * 1.05;
+
+    lease d0: u32 = x + hy_d0;
+    d0 = (d0 ^ (d0 >> 16)) * 2146121005;
+    d0 = (d0 ^ (d0 >> 15)) * 2221713035;
+    lease nd0: f32 = f32((d0 ^ (d0 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    lease d1: u32 = x + hy_d1;
+    d1 = (d1 ^ (d1 >> 16)) * 2146121005;
+    d1 = (d1 ^ (d1 >> 15)) * 2221713035;
+    lease nd1: f32 = f32((d1 ^ (d1 >> 16)) >> 8) * 0.000000059604644775390625;
+
+    dst_dith[i] = (nd0 - nd1) * 0.00392156862745098;
+    i += 1;
+  }
+  return;
+}
+
+// 4. BGRA8 (packed u32) -> linear RGBA f32 unpack via 256-entry sRGB LUT.
+export proc mw_cinema_load_bgra_srgb_f32_base(
+  dst_rgba: mut slice<f32>,
+  src_bgra: slice<u32>,
+  srgb_lut: slice<f32>,
+) {
+  if srgb_lut.len < 256 || dst_rgba.len < 4 {
+    return;
+  }
+  lease n: u64 = src_bgra.len;
+  lease max_px: u64 = dst_rgba.len >> 2;
+  if max_px < n {
+    n = max_px;
+  }
+  if n == 0 || n > src_bgra.len {
+    return;
+  }
+  lease lim4: u64 = dst_rgba.len - 4;
+  lease i: u64 = 0;
+  lease out_i: u64 = 0;
+  while i < n && out_i <= lim4 {
+    lease px: u32 = src_bgra[i];
+    lease bi: u64 = u64(px & 255);
+    lease gi: u64 = u64((px >> 8) & 255);
+    lease ri: u64 = u64((px >> 16) & 255);
+    lease ai: u32 = (px >> 24) & 255;
+    dst_rgba[out_i] = srgb_lut[ri];
+    dst_rgba[out_i + 1] = srgb_lut[gi];
+    dst_rgba[out_i + 2] = srgb_lut[bi];
+    dst_rgba[out_i + 3] = f32(ai) * 0.00392156862745098;
+    i += 1;
+    out_i += 4;
+  }
+  return;
+}

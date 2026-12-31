@@ -1,0 +1,193 @@
+namespace mallow_cinema.Cinema
+
+priv fn scalar_encode_srgb_one(x: f32) -> f32 {
+    let c: f32 = if x > 0.0f32 {
+        if x < 1.0f32 { x } else { 1.0f32 }
+    } else {
+        0.0f32
+    }
+    if c < 0.0031308f32 {
+        return c * 12.92f32
+    }
+    let s = std.f32.sqrt(std.f32.sqrt(c))
+    let p = -0.0719658426f32 * s + 0.376334839f32
+    p = p * s - 0.865389785f32
+    p = p * s + 1.17733616f32
+    p = p * s - 1.13820809f32
+    p = p * s + 1.45586885f32
+    p = p * s + 0.124537033f32
+    p = p * s - 0.0585134138f32
+    if p > 0.0f32 {
+        if p < 1.0f32 { p } else { 1.0f32 }
+    } else {
+        0.0f32
+    }
+}
+
+priv fn scalar_noise_row(x: u32, hy: u32) -> f32 {
+    let t = x.wrapping_add(hy)
+    t = (t ^ (t >> 16)).wrapping_mul(2146121005u32)
+    t = (t ^ (t >> 15)).wrapping_mul(2221713035u32)
+    ((t ^ (t >> 16)) >> 8).to_f32() * 0.000000059604644775390625f32
+}
+
+/// Pure-Blood scalar implementation of `mallow_cinema.Cinema` (runs on ANY OS/arch/Wasm, zero FFI).
+pub layer Scalar: mallow_cinema.Cinema {
+    fn encode_srgb(mut dst: [f32], src: [f32]) {
+        let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+        let i: u64 = 0
+        while i < n {
+            dst[i] = scalar_encode_srgb_one(src[i])
+            i += 1
+        }
+    }
+
+    fn grade_vig_srgb(mut dst: [f32], src: [f32], glow: [f32], gain: [f32]) {
+        let n = dst.len()
+        if src.len() < n { n = src.len() }
+        if glow.len() < n { n = glow.len() }
+        if gain.len() < n { n = gain.len() }
+        let i: u64 = 0
+        while i < n {
+            dst[i] = scalar_encode_srgb_one((src[i] + glow[i]) * gain[i])
+            i += 1
+        }
+    }
+
+    fn grain_dither_row(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32) {
+        let n = if dst_grain.len() < dst_dith.len() { dst_grain.len() } else { dst_dith.len() }
+        let i: u64 = 0
+        while i < n {
+            let x = i.to_u32()
+            let fine = scalar_noise_row(x, hy_a0) + scalar_noise_row(x, hy_a1) - 1.0f32
+            let clump = (scalar_noise_row(x, hy_b0) + scalar_noise_row(x.wrapping_add(1u32), hy_b0))
+                + (scalar_noise_row(x, hy_b1) + scalar_noise_row(x.wrapping_add(1u32), hy_b1))
+            dst_grain[i] = fine * 0.75f32 + (clump * 0.5f32 - 1.0f32) * 1.05f32
+            dst_dith[i] = (scalar_noise_row(x, hy_d0) - scalar_noise_row(x, hy_d1)) * 0.00392156862745098f32
+            i += 1
+        }
+    }
+
+    fn load_bgra_srgb(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32]) {
+        if srgb_lut.len() < 256 {
+            return
+        }
+        let max_px = dst_rgba.len() / 4
+        let n = if src_bgra.len() < max_px { src_bgra.len() } else { max_px }
+        let i: u64 = 0
+        while i < n {
+            let px = src_bgra[i]
+            let o = i * 4
+            dst_rgba[o] = srgb_lut[((px >> 16) & 255u32).to_u64()]
+            dst_rgba[o + 1] = srgb_lut[((px >> 8) & 255u32).to_u64()]
+            dst_rgba[o + 2] = srgb_lut[(px & 255u32).to_u64()]
+            dst_rgba[o + 3] = ((px >> 24) & 255u32).to_f32() * 0.00392156862745098f32
+            i += 1
+        }
+    }
+
+    fn active_tier() -> u32 {
+        mallow_cinema.TIER_SCALAR
+    }
+}
+
+/// Runtime CPUID + XGETBV(0) dispatched native implementation (honors `MALLOW_CPU_TIER`).
+pub layer Native: mallow_cinema.Cinema needs { mallow_cinema.CinemaRaw } {
+    fn encode_srgb(mut dst: [f32], src: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_encode_srgb_f32(mut dst, src)
+    }
+
+    fn grade_vig_srgb(mut dst: [f32], src: [f32], glow: [f32], gain: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_grade_vig_srgb_f32(mut dst, src, glow, gain)
+    }
+
+    fn grain_dither_row(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32) {
+        mallow_cinema.CinemaRaw.mw_cinema_grain_dither_row_f32(mut dst_grain, mut dst_dith, hy_a0, hy_a1, hy_b0, hy_b1, hy_d0, hy_d1)
+    }
+
+    fn load_bgra_srgb(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_load_bgra_srgb_f32(mut dst_rgba, src_bgra, srgb_lut)
+    }
+
+    fn active_tier() -> u32 {
+        mallow_cinema.CinemaRaw.mw_cinema_active_tier()
+    }
+}
+
+/// Safe checked scalar AVX1 base tier.
+pub layer BaseNative: mallow_cinema.Cinema needs { mallow_cinema.CinemaRaw } {
+    fn encode_srgb(mut dst: [f32], src: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_encode_srgb_f32_tier(mut dst, src, mallow_cinema.TIER_BASE)
+    }
+
+    fn grade_vig_srgb(mut dst: [f32], src: [f32], glow: [f32], gain: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_grade_vig_srgb_f32_tier(mut dst, src, glow, gain, mallow_cinema.TIER_BASE)
+    }
+
+    fn grain_dither_row(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32) {
+        mallow_cinema.CinemaRaw.mw_cinema_grain_dither_row_f32_tier(mut dst_grain, mut dst_dith, hy_a0, hy_a1, hy_b0, hy_b1, hy_d0, hy_d1, mallow_cinema.TIER_BASE)
+    }
+
+    fn load_bgra_srgb(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_load_bgra_srgb_f32_tier(mut dst_rgba, src_bgra, srgb_lut, mallow_cinema.TIER_BASE)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_cinema.CinemaRaw.mw_cinema_hw_tier()
+        if hw < mallow_cinema.TIER_BASE { hw } else { mallow_cinema.TIER_BASE }
+    }
+}
+
+/// Safe checked AVX2+FMA3 tier.
+pub layer Avx2Native: mallow_cinema.Cinema needs { mallow_cinema.CinemaRaw } {
+    fn encode_srgb(mut dst: [f32], src: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_encode_srgb_f32_tier(mut dst, src, mallow_cinema.TIER_AVX2)
+    }
+
+    fn grade_vig_srgb(mut dst: [f32], src: [f32], glow: [f32], gain: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_grade_vig_srgb_f32_tier(mut dst, src, glow, gain, mallow_cinema.TIER_AVX2)
+    }
+
+    fn grain_dither_row(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32) {
+        mallow_cinema.CinemaRaw.mw_cinema_grain_dither_row_f32_tier(mut dst_grain, mut dst_dith, hy_a0, hy_a1, hy_b0, hy_b1, hy_d0, hy_d1, mallow_cinema.TIER_AVX2)
+    }
+
+    fn load_bgra_srgb(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_load_bgra_srgb_f32_tier(mut dst_rgba, src_bgra, srgb_lut, mallow_cinema.TIER_AVX2)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_cinema.CinemaRaw.mw_cinema_hw_tier()
+        if hw < mallow_cinema.TIER_AVX2 { hw } else { mallow_cinema.TIER_AVX2 }
+    }
+}
+
+/// Safe checked AVX-512 tier.
+pub layer Avx512Native: mallow_cinema.Cinema needs { mallow_cinema.CinemaRaw } {
+    fn encode_srgb(mut dst: [f32], src: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_encode_srgb_f32_tier(mut dst, src, mallow_cinema.TIER_AVX512)
+    }
+
+    fn grade_vig_srgb(mut dst: [f32], src: [f32], glow: [f32], gain: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_grade_vig_srgb_f32_tier(mut dst, src, glow, gain, mallow_cinema.TIER_AVX512)
+    }
+
+    fn grain_dither_row(mut dst_grain: [f32], mut dst_dith: [f32], hy_a0: u32, hy_a1: u32, hy_b0: u32, hy_b1: u32, hy_d0: u32, hy_d1: u32) {
+        mallow_cinema.CinemaRaw.mw_cinema_grain_dither_row_f32_tier(mut dst_grain, mut dst_dith, hy_a0, hy_a1, hy_b0, hy_b1, hy_d0, hy_d1, mallow_cinema.TIER_AVX512)
+    }
+
+    fn load_bgra_srgb(mut dst_rgba: [f32], src_bgra: [u32], srgb_lut: [f32]) {
+        mallow_cinema.CinemaRaw.mw_cinema_load_bgra_srgb_f32_tier(mut dst_rgba, src_bgra, srgb_lut, mallow_cinema.TIER_AVX512)
+    }
+
+    fn active_tier() -> u32 {
+        let hw = mallow_cinema.CinemaRaw.mw_cinema_hw_tier()
+        if hw < mallow_cinema.TIER_AVX512 { hw } else { mallow_cinema.TIER_AVX512 }
+    }
+}
+
+pub bundle Auto = { mallow_cinema.CinemaRaw, mallow_cinema.Cinema.Native }
+pub bundle Live = { mallow_cinema.CinemaRaw, mallow_cinema.Cinema.Native }
+pub bundle Base = { mallow_cinema.CinemaRaw, mallow_cinema.Cinema.BaseNative }
+pub bundle Avx2 = { mallow_cinema.CinemaRaw, mallow_cinema.Cinema.Avx2Native }
+pub bundle Avx512 = { mallow_cinema.CinemaRaw, mallow_cinema.Cinema.Avx512Native }

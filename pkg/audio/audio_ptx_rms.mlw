@@ -1,0 +1,71 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+const NUM_WARPS = 8;
+
+law audio_ptx_rms_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32
+}
+
+// Lean-4 PTX-certified f32 audio RMS sum-of-squares block reducer.
+// Each thread sums 4 samples via 128-bit ld_v4_f32, reduces across warp via warp_shfl_down_f32
+// and across CTA via shared memory, writing one partial sum to block_sums[group_id.x].
+gpu proc mw_gpu_audio_rms_sum_sq_f32(
+  src: buffer<f32>,
+  block_sums: mut buffer<f32>,
+  n: u32,
+) workgroup(WG_SIZE) {
+  shared warp_sums: [f32; NUM_WARPS];
+  lease tid: index<u32> = local_id.x;
+  lease lane: u32 = tid & 31;
+  lease warp: u32 = tid >> 5;
+  lease base: u32 = global_id.x << 2;
+  lease acc: f32 = 0.0;
+
+  if base + 4 <= n {
+    if u64(base) + 4 <= src.len {
+      lease v: f32x4 = ld_v4_f32(src, base);
+      lease sq: f32x4 = v * v;
+      acc = (sq.x + sq.y) + (sq.z + sq.w);
+    }
+  } else {
+    lease k: u32 = 0;
+    while k < 4 {
+      lease idx: u32 = base + k;
+      if idx < n {
+        if u64(idx) < src.len {
+          lease x: f32 = src[idx];
+          acc = fma_f32(x, x, acc);
+        }
+      }
+      k += 1;
+    }
+  }
+
+  acc += warp_shfl_down_f32(acc, 16);
+  acc += warp_shfl_down_f32(acc, 8);
+  acc += warp_shfl_down_f32(acc, 4);
+  acc += warp_shfl_down_f32(acc, 2);
+  acc += warp_shfl_down_f32(acc, 1);
+
+  if lane == 0 {
+    warp_sums[warp] = acc;
+  }
+  barrier();
+
+  lease total: f32 = 0.0;
+  if tid < NUM_WARPS {
+    total = warp_sums[tid];
+  }
+  total += warp_shfl_down_f32(total, 4);
+  total += warp_shfl_down_f32(total, 2);
+  total += warp_shfl_down_f32(total, 1);
+
+  if tid == 0 {
+    lease bid: index<u32> = group_id.x;
+    if u64(bid) < block_sums.len {
+      block_sums[bid] = total;
+    }
+  }
+}

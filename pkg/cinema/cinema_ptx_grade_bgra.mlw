@@ -1,0 +1,338 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law cinema_ptx_grade_bgra_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified fused CinemaGrade display composite + CA + ambient + bloom/halation
+// + cosine-fourth vignette + IEC 61966-2-1 linear->sRGB + monochrome film grain + triangular dither -> BGRA8.
+// Matches Bloodshot src/linux/optics.h:cinema_row (non-pyramid, non-tooth, monochrome grain).
+// Branchless over feature flags (host passes 0.0 for disabled bloom/halation/amb/grain/ca).
+// params[0..15]: inv_w, inv_h, aspect, r2_scale, falloff, bloom, halation, ca,
+//                amb_u, amb_v, inv_r2, amb_r, amb_g, amb_b, grain_amt, sep_hal_f.
+// u_params[0..3]: grain_a, grain_b, unused, unused.
+// Launch with 2D grid: (ceil(width / 256), height, 1), block (256, 1, 1).
+gpu proc mw_gpu_cinema_grade_store_bgra_u32(
+  dst_bgra: mut buffer<u32>,
+  src_rgba: buffer<f32>,
+  core_rgba: buffer<f32>,
+  tail_rgba: buffer<f32>,
+  params: buffer<f32>,
+  u_params: buffer<u32>,
+  width: u32,
+  height: u32,
+  qw: u32,
+  qh: u32,
+) workgroup(WG_SIZE) {
+  if width == 0 {
+    return;
+  }
+  if height == 0 {
+    return;
+  }
+  if qw == 0 {
+    return;
+  }
+  if qh == 0 {
+    return;
+  }
+  lease x: u32 = global_id.x;
+  lease y: u32 = group_id.y;
+  if x >= width {
+    return;
+  }
+  if y >= height {
+    return;
+  }
+  lease idx: u32 = y * width + x;
+  lease off: u32 = idx << 2;
+  lease z0: u32 = (local_id.x & 0) << 2;
+
+  if u64(idx) < dst_bgra.len {
+    if u64(z0) + 16 <= params.len {
+      if u64(z0) + 4 <= u_params.len {
+        if u64(off) + 4 <= src_rgba.len {
+          lease pv0: f32x4 = ld_v4_f32(params, z0);
+          lease pv1: f32x4 = ld_v4_f32(params, z0 + 4);
+          lease pv2: f32x4 = ld_v4_f32(params, z0 + 8);
+          lease pv3: f32x4 = ld_v4_f32(params, z0 + 12);
+          lease uv0: u32x4 = ld_v4_u32(u_params, z0);
+
+          lease inv_w: f32 = pv0.x;
+          lease inv_h: f32 = pv0.y;
+          lease aspect: f32 = pv0.z;
+          lease r2_scale: f32 = pv0.w;
+          lease falloff: f32 = pv1.x;
+          lease bloom: f32 = pv1.y;
+          lease halation: f32 = pv1.z;
+          lease ca: f32 = pv1.w;
+          lease amb_u: f32 = pv2.x;
+          lease amb_v: f32 = pv2.y;
+          lease inv_r2: f32 = pv2.z;
+          lease amb_r: f32 = pv2.w;
+          lease amb_g: f32 = pv3.x;
+          lease amb_b: f32 = pv3.y;
+          lease grain_amt: f32 = pv3.z;
+          lease sep_hal_f: f32 = pv3.w;
+          lease grain_a: u32 = uv0.x;
+          lease grain_b: u32 = uv0.y;
+
+          lease fx: f32 = f32(x);
+          lease fy: f32 = f32(y);
+          lease u: f32 = (fx + 0.5) * inv_w;
+          lease v: f32 = (fy + 0.5) * inv_h;
+          lease dx: f32 = (u - 0.5) * aspect;
+          lease dy: f32 = v - 0.5;
+          lease d2: f32 = fma_f32(dx, dx, dy * dy);
+          lease r2: f32 = d2 * r2_scale;
+
+          lease s0: f32x4 = ld_v4_f32(src_rgba, off);
+          lease cr: f32 = s0.x;
+          lease cg: f32 = s0.y;
+          lease cb: f32 = s0.z;
+
+          lease offset: f32 = ca * r2 / max(0.000001, sqrt_f32(d2));
+          lease max_fx: f32 = f32(width - 1);
+          lease max_fy: f32 = f32(height - 1);
+          lease rx: f32 = min(max_fx, max(0.0, fx - dx * offset));
+          lease ry: f32 = min(max_fy, max(0.0, fy - dy * offset));
+          lease rix: u32 = u32(rx);
+          lease riy: u32 = u32(ry);
+          lease rix1: u32 = min(rix + 1, width - 1);
+          lease riy1: u32 = min(riy + 1, height - 1);
+          lease ra: f32 = rx - f32(rix);
+          lease rb: f32 = ry - f32(riy);
+          lease r00: u32 = (riy * width + rix) << 2;
+          lease r10: u32 = (riy * width + rix1) << 2;
+          lease r01: u32 = (riy1 * width + rix) << 2;
+          lease r11: u32 = (riy1 * width + rix1) << 2;
+
+          lease bx: f32 = min(max_fx, max(0.0, fx + dx * offset));
+          lease by: f32 = min(max_fy, max(0.0, fy + dy * offset));
+          lease bix: u32 = u32(bx);
+          lease biy: u32 = u32(by);
+          lease bix1: u32 = min(bix + 1, width - 1);
+          lease biy1: u32 = min(biy + 1, height - 1);
+          lease ba: f32 = bx - f32(bix);
+          lease bb: f32 = by - f32(biy);
+          lease b00: u32 = (biy * width + bix) << 2;
+          lease b10: u32 = (biy * width + bix1) << 2;
+          lease b01: u32 = (biy1 * width + bix) << 2;
+          lease b11: u32 = (biy1 * width + bix1) << 2;
+
+          lease qfx: f32 = min(f32(qw - 1), max(0.0, (fx + 0.5) * 0.25 - 0.5));
+          lease qfy: f32 = min(f32(qh - 1), max(0.0, (fy + 0.5) * 0.25 - 0.5));
+          lease qix: u32 = u32(qfx);
+          lease qiy: u32 = u32(qfy);
+          lease qix1: u32 = min(qix + 1, qw - 1);
+          lease qiy1: u32 = min(qiy + 1, qh - 1);
+          lease qa: f32 = qfx - f32(qix);
+          lease qb: f32 = qfy - f32(qiy);
+          lease q00: u32 = (qiy * qw + qix) << 2;
+          lease q10: u32 = (qiy * qw + qix1) << 2;
+          lease q01: u32 = (qiy1 * qw + qix) << 2;
+          lease q11: u32 = (qiy1 * qw + qix1) << 2;
+
+          if u64(r00) + 4 <= src_rgba.len {
+            if u64(r10) + 4 <= src_rgba.len {
+              if u64(r01) + 4 <= src_rgba.len {
+                if u64(r11) + 4 <= src_rgba.len {
+                  if u64(b00) + 4 <= src_rgba.len {
+                    if u64(b10) + 4 <= src_rgba.len {
+                      if u64(b01) + 4 <= src_rgba.len {
+                        if u64(b11) + 4 <= src_rgba.len {
+                          if u64(q00) + 4 <= core_rgba.len {
+                            if u64(q10) + 4 <= core_rgba.len {
+                              if u64(q01) + 4 <= core_rgba.len {
+                                if u64(q11) + 4 <= core_rgba.len {
+                                  if u64(q00) + 4 <= tail_rgba.len {
+                                    if u64(q10) + 4 <= tail_rgba.len {
+                                      if u64(q01) + 4 <= tail_rgba.len {
+                                        if u64(q11) + 4 <= tail_rgba.len {
+                                          lease sr00: f32x4 = ld_v4_f32(src_rgba, r00);
+                                          lease sr10: f32x4 = ld_v4_f32(src_rgba, r10);
+                                          lease sr01: f32x4 = ld_v4_f32(src_rgba, r01);
+                                          lease sr11: f32x4 = ld_v4_f32(src_rgba, r11);
+                                          lease vr0: f32 = fma_f32(sr10.x - sr00.x, ra, sr00.x);
+                                          lease vr1: f32 = fma_f32(sr11.x - sr01.x, ra, sr01.x);
+                                          cr = fma_f32(vr1 - vr0, rb, vr0);
+
+                                          lease sb00: f32x4 = ld_v4_f32(src_rgba, b00);
+                                          lease sb10: f32x4 = ld_v4_f32(src_rgba, b10);
+                                          lease sb01: f32x4 = ld_v4_f32(src_rgba, b01);
+                                          lease sb11: f32x4 = ld_v4_f32(src_rgba, b11);
+                                          lease vb0: f32 = fma_f32(sb10.z - sb00.z, ba, sb00.z);
+                                          lease vb1: f32 = fma_f32(sb11.z - sb01.z, ba, sb01.z);
+                                          cb = fma_f32(vb1 - vb0, bb, vb0);
+
+                                          // Ambient pool
+                                          lease au: f32 = (u - amb_u) * aspect;
+                                          lease av: f32 = v - amb_v;
+                                          lease dist: f32 = fma_f32(au, au, av * av) * inv_r2;
+                                          lease fall: f32 = exp2_f32(dist * -1.44269504);
+                                          cr = fma_f32(amb_r * fall, 1.0 - cr, cr);
+                                          cg = fma_f32(amb_g * fall, 1.0 - cg, cg);
+                                          cb = fma_f32(amb_b * fall, 1.0 - cb, cb);
+
+                                          // Bloom + halation
+                                          lease c00: f32x4 = ld_v4_f32(core_rgba, q00);
+                                          lease c10: f32x4 = ld_v4_f32(core_rgba, q10);
+                                          lease c01: f32x4 = ld_v4_f32(core_rgba, q01);
+                                          lease c11: f32x4 = ld_v4_f32(core_rgba, q11);
+                                          lease cm0: f32x4 = c00 * (1.0 - qa) + c10 * qa;
+                                          lease cm1: f32x4 = c01 * (1.0 - qa) + c11 * qa;
+                                          lease cv: f32x4 = cm0 * (1.0 - qb) + cm1 * qb;
+
+                                          lease t00: f32x4 = ld_v4_f32(tail_rgba, q00);
+                                          lease t10: f32x4 = ld_v4_f32(tail_rgba, q10);
+                                          lease t01: f32x4 = ld_v4_f32(tail_rgba, q01);
+                                          lease t11: f32x4 = ld_v4_f32(tail_rgba, q11);
+                                          lease tm0: f32x4 = t00 * (1.0 - qa) + t10 * qa;
+                                          lease tm1: f32x4 = t01 * (1.0 - qa) + t11 * qa;
+                                          lease tv: f32x4 = tm0 * (1.0 - qb) + tm1 * qb;
+
+                                          cr = fma_f32(fma_f32(cv.x, 0.55, tv.x * 0.45), bloom, cr);
+                                          cg = fma_f32(fma_f32(cv.y, 0.55, tv.y * 0.45), bloom, cg);
+                                          cb = fma_f32(fma_f32(cv.z, 0.55, tv.z * 0.45), bloom, cb);
+
+                                          lease hdot: f32 = fma_f32(tv.x, 0.55, fma_f32(tv.y, 0.35, tv.z * 0.10));
+                                          lease hstain: f32 = select(sep_hal_f > 0.5, tv.w, hdot) * halation;
+                                          cr = cr + hstain;
+                                          cg = fma_f32(hstain, 0.26, cg);
+                                          cb = fma_f32(hstain, 0.08, cb);
+
+                                          // Cosine-fourth vignette
+                                          lease gain: f32 = 1.0 / fma_f32(falloff, r2, 1.0);
+                                          lease gain2: f32 = gain * gain;
+                                          lease lr: f32 = min(1.0, max(0.0, cr * gain2));
+                                          lease lg: f32 = min(1.0, max(0.0, cg * gain2));
+                                          lease lb: f32 = min(1.0, max(0.0, cb * gain2));
+
+                                          // IEC 61966-2-1 linear -> sRGB polynomial fit
+                                          lease sr: f32 = sqrt_f32(sqrt_f32(lr));
+                                          lease sg: f32 = sqrt_f32(sqrt_f32(lg));
+                                          lease sb: f32 = sqrt_f32(sqrt_f32(lb));
+
+                                          lease pr: f32 = fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(-0.0719658426, sr, 0.376334839), sr, -0.865389785), sr, 1.17733616), sr, -1.13820809), sr, 1.45586885), sr, 0.124537033), sr, -0.0585134138);
+                                          lease pg: f32 = fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(-0.0719658426, sg, 0.376334839), sg, -0.865389785), sg, 1.17733616), sg, -1.13820809), sg, 1.45586885), sg, 0.124537033), sg, -0.0585134138);
+                                          lease pb: f32 = fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(fma_f32(-0.0719658426, sb, 0.376334839), sb, -0.865389785), sb, 1.17733616), sb, -1.13820809), sb, 1.45586885), sb, 0.124537033), sb, -0.0585134138);
+
+                                          lease er: f32 = min(1.0, max(0.0, select(lr < 0.0031308, lr * 12.92, pr)));
+                                          lease eg: f32 = min(1.0, max(0.0, select(lg < 0.0031308, lg * 12.92, pg)));
+                                          lease eb: f32 = min(1.0, max(0.0, select(lb < 0.0031308, lb * 12.92, pb)));
+
+                                          // Monochrome film grain
+                                          lease luma: f32 = fma_f32(er, 0.2126, fma_f32(eg, 0.7152, eb * 0.0722));
+                                          lease h0: u32 = y + grain_a;
+                                          h0 = (h0 ^ (h0 >> 16)) * 2146121005;
+                                          h0 = (h0 ^ (h0 >> 15)) * 2221713035;
+                                          lease hy_a0: u32 = h0 ^ (h0 >> 16);
+
+                                          lease h1: u32 = y + (grain_a ^ 2654435769);
+                                          h1 = (h1 ^ (h1 >> 16)) * 2146121005;
+                                          h1 = (h1 ^ (h1 >> 15)) * 2221713035;
+                                          lease hy_a1: u32 = h1 ^ (h1 >> 16);
+
+                                          lease h2: u32 = y + grain_b;
+                                          h2 = (h2 ^ (h2 >> 16)) * 2146121005;
+                                          h2 = (h2 ^ (h2 >> 15)) * 2221713035;
+                                          lease hy_b0: u32 = h2 ^ (h2 >> 16);
+
+                                          lease h3: u32 = y + 1 + grain_b;
+                                          h3 = (h3 ^ (h3 >> 16)) * 2146121005;
+                                          h3 = (h3 ^ (h3 >> 15)) * 2221713035;
+                                          lease hy_b1: u32 = h3 ^ (h3 >> 16);
+
+                                          lease t0: u32 = x + hy_a0;
+                                          t0 = (t0 ^ (t0 >> 16)) * 2146121005;
+                                          t0 = (t0 ^ (t0 >> 15)) * 2221713035;
+                                          lease na0: f32 = f32((t0 ^ (t0 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease t1: u32 = x + hy_a1;
+                                          t1 = (t1 ^ (t1 >> 16)) * 2146121005;
+                                          t1 = (t1 ^ (t1 >> 15)) * 2221713035;
+                                          lease na1: f32 = f32((t1 ^ (t1 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease t2: u32 = x + hy_b0;
+                                          t2 = (t2 ^ (t2 >> 16)) * 2146121005;
+                                          t2 = (t2 ^ (t2 >> 15)) * 2221713035;
+                                          lease nb0p: f32 = f32((t2 ^ (t2 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease t3: u32 = x + 1 + hy_b0;
+                                          t3 = (t3 ^ (t3 >> 16)) * 2146121005;
+                                          t3 = (t3 ^ (t3 >> 15)) * 2221713035;
+                                          lease nb0n: f32 = f32((t3 ^ (t3 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease t4: u32 = x + hy_b1;
+                                          t4 = (t4 ^ (t4 >> 16)) * 2146121005;
+                                          t4 = (t4 ^ (t4 >> 15)) * 2221713035;
+                                          lease nb1p: f32 = f32((t4 ^ (t4 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease t5: u32 = x + 1 + hy_b1;
+                                          t5 = (t5 ^ (t5 >> 16)) * 2146121005;
+                                          t5 = (t5 ^ (t5 >> 15)) * 2221713035;
+                                          lease nb1n: f32 = f32((t5 ^ (t5 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease fine: f32 = na0 + na1 - 1.0;
+                                          lease clump: f32 = (nb0p + nb0n) + (nb1p + nb1n);
+                                          lease gv: f32 = fma_f32(fine, 0.75, fma_f32(clump, 0.5, -1.0) * 1.05);
+                                          lease smx: f32 = min(1.0, max(0.0, luma * 5.0));
+                                          lease sm: f32 = smx * smx * (3.0 - 2.0 * smx);
+                                          lease delta: f32 = gv * grain_amt * (1.0 - luma * luma) * fma_f32(sm, 0.6, 0.4);
+                                          er = er + delta;
+                                          eg = eg + delta;
+                                          eb = eb + delta;
+
+                                          // Triangular dither + BGRA8 pack
+                                          lease hd0: u32 = y + 1374496523;
+                                          hd0 = (hd0 ^ (hd0 >> 16)) * 2146121005;
+                                          hd0 = (hd0 ^ (hd0 >> 15)) * 2221713035;
+                                          lease hyd0: u32 = hd0 ^ (hd0 >> 16);
+
+                                          lease hd1: u32 = y + 3039394381;
+                                          hd1 = (hd1 ^ (hd1 >> 16)) * 2146121005;
+                                          hd1 = (hd1 ^ (hd1 >> 15)) * 2221713035;
+                                          lease hyd1: u32 = hd1 ^ (hd1 >> 16);
+
+                                          lease td0: u32 = x + hyd0;
+                                          td0 = (td0 ^ (td0 >> 16)) * 2146121005;
+                                          td0 = (td0 ^ (td0 >> 15)) * 2221713035;
+                                          lease nd0: f32 = f32((td0 ^ (td0 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease td1: u32 = x + hyd1;
+                                          td1 = (td1 ^ (td1 >> 16)) * 2146121005;
+                                          td1 = (td1 ^ (td1 >> 15)) * 2221713035;
+                                          lease nd1: f32 = f32((td1 ^ (td1 >> 16)) >> 8) * 0.000000059604644775390625;
+
+                                          lease dith: f32 = (nd0 - nd1) * 0.00392156862745098;
+                                          lease mr: f32 = min(er, 1.0 - er);
+                                          lease mg: f32 = min(eg, 1.0 - eg);
+                                          lease mb: f32 = min(eb, 1.0 - eb);
+                                          lease qr: u32 = u32(fma_f32(255.0, min(1.0, max(0.0, fma_f32(dith, min(1.0, max(0.0, 255.0 * mr)), er))), 0.5));
+                                          lease qg: u32 = u32(fma_f32(255.0, min(1.0, max(0.0, fma_f32(dith, min(1.0, max(0.0, 255.0 * mg)), eg))), 0.5));
+                                          lease qb: u32 = u32(fma_f32(255.0, min(1.0, max(0.0, fma_f32(dith, min(1.0, max(0.0, 255.0 * mb)), eb))), 0.5));
+                                          lease orig_a: u32 = dst_bgra[idx] & 4278190080;
+                                          dst_bgra[idx] = orig_a | ((qr & 255) << 16) | ((qg & 255) << 8) | (qb & 255);
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

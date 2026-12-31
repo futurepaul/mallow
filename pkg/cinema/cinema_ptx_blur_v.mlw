@@ -1,0 +1,77 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law cinema_ptx_blur_v_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified separable vertical Gaussian blur over RGBA f32 pixels
+// for resident-VRAM CinemaGrade glow core/tail passes.
+gpu proc mw_gpu_cinema_blur_v_rgba_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  weights: buffer<f32>,
+  width: u32,
+  height: u32,
+  radius: u32,
+  clamp: u32,
+) workgroup(WG_SIZE) {
+  if width == 0 {
+    return;
+  }
+  if height == 0 {
+    return;
+  }
+  lease x: u32 = global_id.x;
+  lease y: u32 = group_id.y;
+  if x >= width {
+    return;
+  }
+  if y >= height {
+    return;
+  }
+  lease idx: u32 = y * width + x;
+  lease out_off: u32 = idx << 2;
+  lease max_y: u32 = height - 1;
+  if u64(out_off) + 4 <= src.len {
+    if u64(out_off) + 4 <= dst.len {
+      lease w0: f32 = 0.0;
+      lease z0: u32 = 0;
+      if u64(z0) < weights.len {
+        w0 = weights[z0];
+      }
+      lease acc: f32x4 = ld_v4_f32(src, out_off) * w0;
+      lease clamp_w_scale: f32 = select(clamp != 0, 1.0, 0.0);
+
+      lease lim: u32 = radius + 1;
+      lease j: u32 = 1;
+      while j < lim {
+        lease wj: f32 = 0.0;
+        if u64(j) < weights.len {
+          wj = weights[j];
+        }
+        lease has_lo: bool = y >= j;
+        lease ly: u32 = select(has_lo, y - j, 0);
+        lease w_lo: f32 = select(has_lo, wj, wj * clamp_w_scale);
+        lease has_hi: bool = y + j < height;
+        lease ry: u32 = select(has_hi, y + j, max_y);
+        lease w_hi: f32 = select(has_hi, wj, wj * clamp_w_scale);
+
+        lease lo_off: u32 = (ly * width + x) << 2;
+        lease hi_off: u32 = (ry * width + x) << 2;
+        if u64(lo_off) + 4 <= src.len {
+          if u64(hi_off) + 4 <= src.len {
+            lease a: f32x4 = ld_v4_f32(src, lo_off);
+            lease b: f32x4 = ld_v4_f32(src, hi_off);
+            acc = fma_f32(a, w_lo, acc);
+            acc = fma_f32(b, w_hi, acc);
+          }
+        }
+        j += 1;
+      }
+
+      st_v4_f32(dst, out_off, acc);
+    }
+  }
+}

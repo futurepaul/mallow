@@ -1,0 +1,95 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law bloom_ptx_expand13_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified Dual-Kawase 13-tap exact 2x upscale + RGBA blend over interior pixels.
+// Matches Bloodshot bloom.c expand_tap13 for dst_w = 2 * src_w, dst_h = 2 * src_h (src_w >= 5, src_h >= 5).
+// Launch with 2D grid: (ceil(dst_w / 256), dst_h, 1), block (256, 1, 1).
+gpu proc mw_gpu_bloom_expand_tap13_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  src_w: u32,
+  src_h: u32,
+  k_rgb: f32,
+  k_a: f32,
+) workgroup(WG_SIZE) {
+  if src_w < 5 {
+    return;
+  }
+  if src_h < 5 {
+    return;
+  }
+  lease dx: u32 = global_id.x;
+  lease dy: u32 = group_id.y;
+  lease dst_w: u32 = src_w << 1;
+  lease dst_h: u32 = src_h << 1;
+  if dx < 4 || dx + 4 >= dst_w {
+    return;
+  }
+  if dy < 4 || dy + 4 >= dst_h {
+    return;
+  }
+
+  lease u: u32 = dx >> 1;
+  lease vy: u32 = dy >> 1;
+  lease odd_x: bool = (dx & 1) != 0;
+  lease odd_y: bool = (dy & 1) != 0;
+
+  lease y0: u32 = select(odd_y, vy + 2, vy - 2);
+  lease y1: u32 = select(odd_y, vy + 1, vy - 1);
+  lease y2: u32 = vy;
+  lease y3: u32 = select(odd_y, vy - 1, vy + 1);
+
+  lease xm2: u32 = select(odd_x, u + 2, u - 2);
+  lease xm1: u32 = select(odd_x, u + 1, u - 1);
+  lease x0: u32 = u;
+  lease xp1: u32 = select(odd_x, u - 1, u + 1);
+
+  lease out_off: u32 = (dy * dst_w + dx) << 2;
+  lease p00: u32 = (y0 * src_w + xm1) << 2;
+  lease p01: u32 = (y0 * src_w + x0) << 2;
+  lease p10: u32 = (y1 * src_w + xm2) << 2;
+  lease p11: u32 = (y1 * src_w + xm1) << 2;
+  lease p12: u32 = (y1 * src_w + x0) << 2;
+  lease p13: u32 = (y1 * src_w + xp1) << 2;
+  lease p20: u32 = (y2 * src_w + xm2) << 2;
+  lease p21: u32 = (y2 * src_w + xm1) << 2;
+  lease p22: u32 = (y2 * src_w + x0) << 2;
+  lease p23: u32 = (y2 * src_w + xp1) << 2;
+  lease p31: u32 = (y3 * src_w + xm1) << 2;
+  lease p32: u32 = (y3 * src_w + x0) << 2;
+  lease p33: u32 = (y3 * src_w + xp1) << 2;
+
+  if u64(out_off) + 4 <= dst.len {
+    if u64(p00) + 4 <= src.len && u64(p01) + 4 <= src.len {
+      if u64(p10) + 4 <= src.len && u64(p11) + 4 <= src.len {
+        if u64(p12) + 4 <= src.len && u64(p13) + 4 <= src.len {
+          if u64(p20) + 4 <= src.len && u64(p21) + 4 <= src.len {
+            if u64(p22) + 4 <= src.len && u64(p23) + 4 <= src.len {
+              if u64(p31) + 4 <= src.len && u64(p32) + 4 <= src.len {
+                if u64(p33) + 4 <= src.len {
+                  lease a: f32x4 = (ld_v4_f32(src, p00) + ld_v4_f32(src, p10)) + (ld_v4_f32(src, p01) + ld_v4_f32(src, p20)) * 3.0;
+                  lease b: f32x4 = ld_v4_f32(src, p11) * 24.0 + (ld_v4_f32(src, p12) + ld_v4_f32(src, p21)) * 34.0 + ld_v4_f32(src, p22) * 38.0;
+                  lease c: f32x4 = (ld_v4_f32(src, p13) + ld_v4_f32(src, p31)) * 9.0 + (ld_v4_f32(src, p23) + ld_v4_f32(src, p32)) * 17.0 + ld_v4_f32(src, p33) * 2.0;
+                  lease v: f32x4 = ((a + b) + c) * 0.0052083333;
+                  lease d: f32x4 = ld_v4_f32(dst, out_off);
+                  lease res: f32x4 = fma_f32(v - d, k_rgb, d);
+                  st_v4_f32(dst, out_off, res);
+                  lease a_out: f32 = fma_f32(v.w - d.w, k_a, d.w);
+                  lease a_idx: u32 = out_off + 3;
+                  if u64(a_idx) < dst.len {
+                    dst[a_idx] = a_out;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

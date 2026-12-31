@@ -1,0 +1,131 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law cinema_ptx_neg_glow_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified quarter-res 4-tap bilinear highlight extract for linear 3D plates.
+// Matches Bloodshot src/linux/negative.c:glow (non-pyramid Gaussian path).
+// params[0..7] = { th, knee, inv_4k, hth, hknee, inv_4hk, valid_th, sep_hal_f }.
+// Launch with 2D grid: (ceil(qw / 256), qh, 1), block (256, 1, 1).
+gpu proc mw_gpu_cinema_neg_glow_down4x4_f32(
+  dst_core: mut buffer<f32>,
+  src_rgba: buffer<f32>,
+  params: buffer<f32>,
+  width: u32,
+  height: u32,
+  qw: u32,
+  qh: u32,
+  sep_hal: u32,
+) workgroup(WG_SIZE) {
+  if width == 0 {
+    return;
+  }
+  if height == 0 {
+    return;
+  }
+  lease qx: u32 = global_id.x;
+  lease qy: u32 = group_id.y;
+  if qx >= qw {
+    return;
+  }
+  if qy >= qh {
+    return;
+  }
+  if params.len < 8 {
+    return;
+  }
+  lease out_off: u32 = (qy * qw + qx) << 2;
+  if u64(out_off) + 4 > dst_core.len {
+    return;
+  }
+
+  lease p0: u32 = 0;
+  lease p1: u32 = 1;
+  lease p2: u32 = 2;
+  lease p3: u32 = 3;
+  lease p4: u32 = 4;
+  lease p5: u32 = 5;
+  lease th: f32 = 0.0;
+  lease knee: f32 = 0.0;
+  lease inv_4k: f32 = 0.0;
+  lease hth: f32 = 0.0;
+  lease hknee: f32 = 0.0;
+  lease inv_4hk: f32 = 0.0;
+  if u64(p0) < params.len {
+    th = params[p0];
+  }
+  if u64(p1) < params.len {
+    knee = params[p1];
+  }
+  if u64(p2) < params.len {
+    inv_4k = params[p2];
+  }
+  if u64(p3) < params.len {
+    hth = params[p3];
+  }
+  if u64(p4) < params.len {
+    hknee = params[p4];
+  }
+  if u64(p5) < params.len {
+    inv_4hk = params[p5];
+  }
+  lease two_k: f32 = knee + knee;
+  lease two_hk: f32 = hknee + hknee;
+  lease floor_b: f32 = th - knee;
+  lease floor_h: f32 = hth - hknee;
+  lease hal_on: f32 = select(sep_hal != 0, 1.0, 0.0);
+  lease max_x: u32 = width - 1;
+  lease max_y: u32 = height - 1;
+
+  // negative.c samples field(src, 4*i + 0.5 + 2*(t&1), 4*j + 0.5 + (t&2)) for t=0..3.
+  // Each half-integer tap (sx, sy) = (4*qx + ox + 0.5, 4*qy + oy + 0.5) is the exact
+  // average of the 2x2 texel block [ix..ix+1] x [iy..iy+1] clamped to [0..max_x] x [0..max_y].
+  lease acc_r: f32 = 0.0;
+  lease acc_g: f32 = 0.0;
+  lease acc_b: f32 = 0.0;
+  lease acc_a: f32 = 0.0;
+  lease t: u32 = 0;
+  while t < 4 {
+    lease ix0: u32 = min((qx << 2) + ((t & 1) << 1), max_x);
+    lease ix1: u32 = min(ix0 + 1, max_x);
+    lease iy0: u32 = min((qy << 2) + (t & 2), max_y);
+    lease iy1: u32 = min(iy0 + 1, max_y);
+
+    lease o00: u32 = (iy0 * width + ix0) << 2;
+    lease o10: u32 = (iy0 * width + ix1) << 2;
+    lease o01: u32 = (iy1 * width + ix0) << 2;
+    lease o11: u32 = (iy1 * width + ix1) << 2;
+
+    if u64(o00) + 4 <= src_rgba.len && u64(o10) + 4 <= src_rgba.len {
+      if u64(o01) + 4 <= src_rgba.len && u64(o11) + 4 <= src_rgba.len {
+        lease c: f32x4 = ((ld_v4_f32(src_rgba, o00) + ld_v4_f32(src_rgba, o10)) + (ld_v4_f32(src_rgba, o01) + ld_v4_f32(src_rgba, o11))) * 0.25;
+        lease pk: f32 = max(max(c.x, c.y), c.z);
+        lease inv_p: f32 = 0.25 / max(pk, 0.00001);
+        lease soft: f32 = min(two_k, max(0.0, pk - floor_b));
+        lease ex: f32 = max(soft * soft * inv_4k, pk - th);
+        lease gain: f32 = max(0.0, ex) * inv_p;
+        acc_r = fma_f32(c.x, gain, acc_r);
+        acc_g = fma_f32(c.y, gain, acc_g);
+        acc_b = fma_f32(c.z, gain, acc_b);
+
+        lease hs: f32 = min(two_hk, max(0.0, pk - floor_h));
+        lease hex: f32 = max(hs * hs * inv_4hk, pk - hth);
+        lease hgain: f32 = max(0.0, hex) * inv_p * hal_on;
+        lease hdot: f32 = fma_f32(c.x, 0.55, fma_f32(c.y, 0.35, c.z * 0.10));
+        acc_a = fma_f32(hdot, hgain, acc_a);
+      }
+    }
+    t += 1;
+  }
+
+  lease final_a: f32 = select(sep_hal != 0, acc_a, 1.0);
+  if u64(out_off) + 4 <= dst_core.len {
+    dst_core[out_off] = acc_r;
+    dst_core[out_off + 1] = acc_g;
+    dst_core[out_off + 2] = acc_b;
+    dst_core[out_off + 3] = final_a;
+  }
+}

@@ -1,0 +1,72 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law bloom_ptx_psf_h_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified 9-tap horizontal binomial B8 filter over RGBA f32 pixels:
+// weights = [1, 8, 28, 56, 70, 56, 28, 8, 1] / 256, with mirror-reflected borders (width >= 5).
+// Launch with 2D grid: (ceil(width / 256), height, 1), block (256, 1, 1).
+gpu proc mw_gpu_bloom_psf_h_b8_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  width: u32,
+  height: u32,
+) workgroup(WG_SIZE) {
+  if width < 5 {
+    return;
+  }
+  if height == 0 {
+    return;
+  }
+  lease x: u32 = global_id.x;
+  lease y: u32 = group_id.y;
+  if x >= width {
+    return;
+  }
+  if y >= height {
+    return;
+  }
+  lease row_px: u32 = y * width;
+  lease w2m1: u32 = width * 2 - 1;
+
+  lease xm4: u32 = select(x >= 4, x - 4, 3 - x);
+  lease xm3: u32 = select(x >= 3, x - 3, 2 - x);
+  lease xm2: u32 = select(x >= 2, x - 2, 1 - x);
+  lease xm1: u32 = select(x >= 1, x - 1, 0);
+  lease xp1: u32 = select(x + 1 < width, x + 1, w2m1 - (x + 1));
+  lease xp2: u32 = select(x + 2 < width, x + 2, w2m1 - (x + 2));
+  lease xp3: u32 = select(x + 3 < width, x + 3, w2m1 - (x + 3));
+  lease xp4: u32 = select(x + 4 < width, x + 4, w2m1 - (x + 4));
+
+  lease o0: u32 = (row_px + xm4) << 2;
+  lease o1: u32 = (row_px + xm3) << 2;
+  lease o2: u32 = (row_px + xm2) << 2;
+  lease o3: u32 = (row_px + xm1) << 2;
+  lease o4: u32 = (row_px + x) << 2;
+  lease o5: u32 = (row_px + xp1) << 2;
+  lease o6: u32 = (row_px + xp2) << 2;
+  lease o7: u32 = (row_px + xp3) << 2;
+  lease o8: u32 = (row_px + xp4) << 2;
+
+  if u64(o4) + 4 <= dst.len {
+    if u64(o0) + 4 <= src.len && u64(o8) + 4 <= src.len {
+      if u64(o1) + 4 <= src.len && u64(o7) + 4 <= src.len {
+        if u64(o2) + 4 <= src.len && u64(o6) + 4 <= src.len {
+          if u64(o3) + 4 <= src.len && u64(o5) + 4 <= src.len {
+            if u64(o4) + 4 <= src.len {
+              lease acc: f32x4 = ld_v4_f32(src, o0) + ld_v4_f32(src, o8);
+              acc = fma_f32(ld_v4_f32(src, o1) + ld_v4_f32(src, o7), 8.0, acc);
+              acc = fma_f32(ld_v4_f32(src, o2) + ld_v4_f32(src, o6), 28.0, acc);
+              acc = fma_f32(ld_v4_f32(src, o3) + ld_v4_f32(src, o5), 56.0, acc);
+              acc = fma_f32(ld_v4_f32(src, o4), 70.0, acc);
+              st_v4_f32(dst, o4, acc * 0.00390625);
+            }
+          }
+        }
+      }
+    }
+  }
+}

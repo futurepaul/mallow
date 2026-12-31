@@ -1,0 +1,357 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law cinema_ptx_develop_agx_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified linear 3D plate develop pass:
+// ambient pool + bilinear quarter-res bloom/halation + cosine-fourth vignette
+// + exact Blender 5.2 OCIO AgX Base Rec.1886 tonemap -> display-linear RGBA f32.
+// Matches Bloodshot src/linux/negative.c:develop (for agx_ocio=true, no warp/mtf/ca/stock).
+// params[0..15]: inv_w, inv_h, aspect, r2_scale, falloff, contrast, bloom, halation,
+//                amb_u, amb_v, inv_r2, amb_r, amb_g, amb_b, sep_hal_f, has_glow_f.
+// Launch with 2D grid: (ceil(width / 256), height, 1), block (256, 1, 1).
+gpu proc mw_gpu_cinema_develop_agx_f32(
+  dst_rgba: mut buffer<f32>,
+  src_rgba: buffer<f32>,
+  core_rgba: buffer<f32>,
+  tail_rgba: buffer<f32>,
+  params: buffer<f32>,
+  width: u32,
+  height: u32,
+  qw: u32,
+  qh: u32,
+) workgroup(WG_SIZE) {
+  if width == 0 {
+    return;
+  }
+  if height == 0 {
+    return;
+  }
+  if qw == 0 {
+    return;
+  }
+  if qh == 0 {
+    return;
+  }
+  lease x: u32 = global_id.x;
+  lease y: u32 = group_id.y;
+  if x >= width {
+    return;
+  }
+  if y >= height {
+    return;
+  }
+  lease off: u32 = (y * width + x) << 2;
+  lease z0: u32 = (local_id.x & 0) << 2;
+  lease inv_w: f32 = 0.0;
+  lease inv_h: f32 = 0.0;
+  lease aspect: f32 = 1.0;
+  lease r2_scale: f32 = 1.0;
+  lease falloff: f32 = 0.0;
+  lease contrast: f32 = 1.0;
+  lease bloom: f32 = 0.0;
+  lease halation: f32 = 0.0;
+  lease amb_u: f32 = 0.5;
+  lease amb_v: f32 = 0.5;
+  lease inv_r2: f32 = 1.0;
+  lease amb_r: f32 = 0.0;
+  lease amb_g: f32 = 0.0;
+  lease amb_b: f32 = 0.0;
+  lease sep_hal_f: f32 = 0.0;
+  lease has_glow_f: f32 = 0.0;
+
+  if u64(z0) + 16 <= params.len {
+    lease pv0: f32x4 = ld_v4_f32(params, z0);
+    lease pv1: f32x4 = ld_v4_f32(params, z0 + 4);
+    lease pv2: f32x4 = ld_v4_f32(params, z0 + 8);
+    lease pv3: f32x4 = ld_v4_f32(params, z0 + 12);
+    inv_w = pv0.x;
+    inv_h = pv0.y;
+    aspect = pv0.z;
+    r2_scale = pv0.w;
+    falloff = pv1.x;
+    contrast = pv1.y;
+    bloom = pv1.z;
+    halation = pv1.w;
+    amb_u = pv2.x;
+    amb_v = pv2.y;
+    inv_r2 = pv2.z;
+    amb_r = pv2.w;
+    amb_g = pv3.x;
+    amb_b = pv3.y;
+    sep_hal_f = pv3.z;
+    has_glow_f = pv3.w;
+  }
+
+  lease fx: f32 = f32(x);
+  lease fy: f32 = f32(y);
+  lease u: f32 = (fx + 0.5) * inv_w;
+  lease v: f32 = (fy + 0.5) * inv_h;
+  lease dx: f32 = (u - 0.5) * aspect;
+  lease dy: f32 = v - 0.5;
+  lease r2: f32 = fma_f32(dx, dx, dy * dy) * r2_scale;
+
+  lease cr: f32 = 0.0;
+  lease cg: f32 = 0.0;
+  lease cb: f32 = 0.0;
+  if u64(off) + 4 <= src_rgba.len {
+    lease s0: f32x4 = ld_v4_f32(src_rgba, off);
+    cr = s0.x;
+    cg = s0.y;
+    cb = s0.z;
+  }
+
+  // Ambient pool: c += amb_rgb * exp(-d) * (1 - clip(c))
+  lease au: f32 = (u - amb_u) * aspect;
+  lease av: f32 = v - amb_v;
+  lease adist: f32 = fma_f32(au, au, av * av) * inv_r2;
+  lease afall: f32 = exp2_f32(adist * -1.44269504);
+  cr = fma_f32(amb_r * afall, 1.0 - min(1.0, max(0.0, cr)), cr);
+  cg = fma_f32(amb_g * afall, 1.0 - min(1.0, max(0.0, cg)), cg);
+  cb = fma_f32(amb_b * afall, 1.0 - min(1.0, max(0.0, cb)), cb);
+
+  // Quarter-res bloom + halation
+  if has_glow_f > 0.5 {
+    lease qfx: f32 = min(f32(qw - 1), max(0.0, (fx + 0.5) * 0.25 - 0.5));
+    lease qfy: f32 = min(f32(qh - 1), max(0.0, (fy + 0.5) * 0.25 - 0.5));
+    lease qix: u32 = u32(qfx);
+    lease qiy: u32 = u32(qfy);
+    lease qix1: u32 = min(qix + 1, qw - 1);
+    lease qiy1: u32 = min(qiy + 1, qh - 1);
+    lease qa: f32 = qfx - f32(qix);
+    lease qb: f32 = qfy - f32(qiy);
+    lease q00: u32 = (qiy * qw + qix) << 2;
+    lease q10: u32 = (qiy * qw + qix1) << 2;
+    lease q01: u32 = (qiy1 * qw + qix) << 2;
+    lease q11: u32 = (qiy1 * qw + qix1) << 2;
+    if u64(q00) + 4 <= core_rgba.len {
+      if u64(q10) + 4 <= core_rgba.len {
+        if u64(q01) + 4 <= core_rgba.len {
+          if u64(q11) + 4 <= core_rgba.len {
+            if u64(q00) + 4 <= tail_rgba.len {
+              if u64(q10) + 4 <= tail_rgba.len {
+                if u64(q01) + 4 <= tail_rgba.len {
+                  if u64(q11) + 4 <= tail_rgba.len {
+                    lease c00: f32x4 = ld_v4_f32(core_rgba, q00);
+                    lease c10: f32x4 = ld_v4_f32(core_rgba, q10);
+                    lease c01: f32x4 = ld_v4_f32(core_rgba, q01);
+                    lease c11: f32x4 = ld_v4_f32(core_rgba, q11);
+                    lease cm0: f32x4 = c00 * (1.0 - qa) + c10 * qa;
+                    lease cm1: f32x4 = c01 * (1.0 - qa) + c11 * qa;
+                    lease cv: f32x4 = cm0 * (1.0 - qb) + cm1 * qb;
+
+                    lease t00: f32x4 = ld_v4_f32(tail_rgba, q00);
+                    lease t10: f32x4 = ld_v4_f32(tail_rgba, q10);
+                    lease t01: f32x4 = ld_v4_f32(tail_rgba, q01);
+                    lease t11: f32x4 = ld_v4_f32(tail_rgba, q11);
+                    lease tm0: f32x4 = t00 * (1.0 - qa) + t10 * qa;
+                    lease tm1: f32x4 = t01 * (1.0 - qa) + t11 * qa;
+                    lease tv: f32x4 = tm0 * (1.0 - qb) + tm1 * qb;
+
+                    cr = fma_f32(fma_f32(cv.x, 0.55, tv.x * 0.45), bloom, cr);
+                    cg = fma_f32(fma_f32(cv.y, 0.55, tv.y * 0.45), bloom, cg);
+                    cb = fma_f32(fma_f32(cv.z, 0.55, tv.z * 0.45), bloom, cb);
+
+                    lease hdot: f32 = fma_f32(tv.x, 0.55, fma_f32(tv.y, 0.35, tv.z * 0.10));
+                    lease hstain: f32 = select(sep_hal_f > 0.5, tv.w, hdot) * halation;
+                    cr = cr + hstain;
+                    cg = fma_f32(hstain, 0.26, cg);
+                    cb = fma_f32(hstain, 0.08, cb);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Cosine-fourth vignette
+  lease vden: f32 = fma_f32(falloff, r2, 1.0);
+  lease inv_v2: f32 = 1.0 / (vden * vden);
+  lease pr: f32 = max(0.0, cr * inv_v2);
+  lease pg: f32 = max(0.0, cg * inv_v2);
+  lease pb: f32 = max(0.0, cb * inv_v2);
+
+  // Exact Blender 5.2 OCIO AgX Base Rec.1886
+  // 1. Inset matrix
+  lease ir: f32 = fma_f32(pr, 0.544812996, fma_f32(pg, 0.373796137, pb * 0.081390866));
+  lease ig: f32 = fma_f32(pr, 0.140415538, fma_f32(pg, 0.754143246, pb * 0.105441215));
+  lease ib: f32 = fma_f32(pr, 0.088811903, fma_f32(pg, 0.178885106, pb * 0.732302991));
+
+  // Pre-hue
+  lease pre_mx: f32 = max(max(ir, ig), ib);
+  lease pre_mn: f32 = min(min(ir, ig), ib);
+  lease pre_d: f32 = pre_mx - pre_mn;
+  lease pre_h_raw: f32 = select(pre_mx == ir, (ig - ib) / max(pre_d, 1.0e-12), select(pre_mx == ig, (ib - ir) / max(pre_d, 1.0e-12) + 2.0, (ir - ig) / max(pre_d, 1.0e-12) + 4.0));
+  lease pre_h_s: f32 = select(pre_d > 0.0, pre_h_raw * 0.1666666667, 0.0);
+  lease pre_h: f32 = select(pre_h_s < 0.0, pre_h_s + 1.0, pre_h_s);
+
+  // 2. Log2 allocation (fast exact IEEE-754 log2 for R, G, B)
+  lease lvr: f32 = max(ir, 1.0e-10);
+  lease ur: u32 = f32_to_bits(lvr);
+  lease er_e: f32 = f32((ur >> 23) & 255) - 127.0;
+  lease mr_m: f32 = f32_from_bits((ur & 8388607) | 1065353216);
+  lease zr: f32 = (mr_m - 1.0) / (mr_m + 1.0);
+  lease zr2: f32 = zr * zr;
+  lease log2_r: f32 = er_e + zr * fma_f32(zr2, fma_f32(zr2, fma_f32(zr2, fma_f32(zr2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+
+  lease lvg: f32 = max(ig, 1.0e-10);
+  lease ug: u32 = f32_to_bits(lvg);
+  lease eg_e: f32 = f32((ug >> 23) & 255) - 127.0;
+  lease mg_m: f32 = f32_from_bits((ug & 8388607) | 1065353216);
+  lease zg: f32 = (mg_m - 1.0) / (mg_m + 1.0);
+  lease zg2: f32 = zg * zg;
+  lease log2_g: f32 = eg_e + zg * fma_f32(zg2, fma_f32(zg2, fma_f32(zg2, fma_f32(zg2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+
+  lease lvb: f32 = max(ib, 1.0e-10);
+  lease ub: u32 = f32_to_bits(lvb);
+  lease eb_e: f32 = f32((ub >> 23) & 255) - 127.0;
+  lease mb_m: f32 = f32_from_bits((ub & 8388607) | 1065353216);
+  lease zb: f32 = (mb_m - 1.0) / (mb_m + 1.0);
+  lease zb2: f32 = zb * zb;
+  lease log2_b: f32 = eb_e + zb * fma_f32(zb2, fma_f32(zb2, fma_f32(zb2, fma_f32(zb2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+
+  lease inv_range: f32 = 0.06060606060606061;
+  lease pivot: f32 = 0.6060606060606061;
+  lease lr0: f32 = (log2_r + 12.4739312) * inv_range;
+  lease lg0: f32 = (log2_g + 12.4739312) * inv_range;
+  lease lb0: f32 = (log2_b + 12.4739312) * inv_range;
+  lease lx: f32 = min(10.0, max(-10.0, fma_f32(lr0 - pivot, contrast, pivot)));
+  lease ly: f32 = min(10.0, max(-10.0, fma_f32(lg0 - pivot, contrast, pivot)));
+  lease lz: f32 = min(10.0, max(-10.0, fma_f32(lb0 - pivot, contrast, pivot)));
+
+  // 3. Piecewise power-sigmoid agx_ocio_curve for R, G, B
+  lease sr_s: f32 = select(lx < pivot, -0.565675607, 0.715198286);
+  lease tr_t: f32 = max(2.4 * (lx - pivot) / sr_s, 0.0);
+  lease ar_v: f32 = 1.0 + tr_t * sqrt_f32(tr_t);
+  lease uar: u32 = f32_to_bits(ar_v);
+  lease ear: f32 = f32((uar >> 23) & 255) - 127.0;
+  lease mar: f32 = f32_from_bits((uar & 8388607) | 1065353216);
+  lease zar: f32 = (mar - 1.0) / (mar + 1.0);
+  lease zar2: f32 = zar * zar;
+  lease l2_ar: f32 = ear + zar * fma_f32(zar2, fma_f32(zar2, fma_f32(zar2, fma_f32(zar2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+  lease sgr: f32 = max(0.0, fma_f32(sr_s, tr_t * exp2_f32(l2_ar * -0.666666667), 0.489437090));
+
+  lease sg_s: f32 = select(ly < pivot, -0.565675607, 0.715198286);
+  lease tg_t: f32 = max(2.4 * (ly - pivot) / sg_s, 0.0);
+  lease ag_v: f32 = 1.0 + tg_t * sqrt_f32(tg_t);
+  lease uag: u32 = f32_to_bits(ag_v);
+  lease eag: f32 = f32((uag >> 23) & 255) - 127.0;
+  lease mag: f32 = f32_from_bits((uag & 8388607) | 1065353216);
+  lease zag: f32 = (mag - 1.0) / (mag + 1.0);
+  lease zag2: f32 = zag * zag;
+  lease l2_ag: f32 = eag + zag * fma_f32(zag2, fma_f32(zag2, fma_f32(zag2, fma_f32(zag2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+  lease sgg: f32 = max(0.0, fma_f32(sg_s, tg_t * exp2_f32(l2_ag * -0.666666667), 0.489437090));
+
+  lease sb_s: f32 = select(lz < pivot, -0.565675607, 0.715198286);
+  lease tb_t: f32 = max(2.4 * (lz - pivot) / sb_s, 0.0);
+  lease ab_v: f32 = 1.0 + tb_t * sqrt_f32(tb_t);
+  lease uab: u32 = f32_to_bits(ab_v);
+  lease eab: f32 = f32((uab >> 23) & 255) - 127.0;
+  lease mab: f32 = f32_from_bits((uab & 8388607) | 1065353216);
+  lease zab: f32 = (mab - 1.0) / (mab + 1.0);
+  lease zab2: f32 = zab * zab;
+  lease l2_ab: f32 = eab + zab * fma_f32(zab2, fma_f32(zab2, fma_f32(zab2, fma_f32(zab2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+  lease sgb: f32 = max(0.0, fma_f32(sb_s, tb_t * exp2_f32(l2_ab * -0.666666667), 0.489437090));
+
+  // 4. Gamma 2.4 decode: y = sg ^ 2.4
+  lease usgr: u32 = f32_to_bits(max(sgr, 1.0e-12));
+  lease esgr: f32 = f32((usgr >> 23) & 255) - 127.0;
+  lease msgr: f32 = f32_from_bits((usgr & 8388607) | 1065353216);
+  lease zsgr: f32 = (msgr - 1.0) / (msgr + 1.0);
+  lease zsgr2: f32 = zsgr * zsgr;
+  lease l2_sgr: f32 = esgr + zsgr * fma_f32(zsgr2, fma_f32(zsgr2, fma_f32(zsgr2, fma_f32(zsgr2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+  lease yr: f32 = select(sgr > 0.0, exp2_f32(l2_sgr * 2.4), 0.0);
+
+  lease usgg: u32 = f32_to_bits(max(sgg, 1.0e-12));
+  lease esgg: f32 = f32((usgg >> 23) & 255) - 127.0;
+  lease msgg: f32 = f32_from_bits((usgg & 8388607) | 1065353216);
+  lease zsgg: f32 = (msgg - 1.0) / (msgg + 1.0);
+  lease zsgg2: f32 = zsgg * zsgg;
+  lease l2_sgg: f32 = esgg + zsgg * fma_f32(zsgg2, fma_f32(zsgg2, fma_f32(zsgg2, fma_f32(zsgg2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+  lease yg: f32 = select(sgg > 0.0, exp2_f32(l2_sgg * 2.4), 0.0);
+
+  lease usgb: u32 = f32_to_bits(max(sgb, 1.0e-12));
+  lease esgb: f32 = f32((usgb >> 23) & 255) - 127.0;
+  lease msgb: f32 = f32_from_bits((usgb & 8388607) | 1065353216);
+  lease zsgb: f32 = (msgb - 1.0) / (msgb + 1.0);
+  lease zsgb2: f32 = zsgb * zsgb;
+  lease l2_sgb: f32 = esgb + zsgb * fma_f32(zsgb2, fma_f32(zsgb2, fma_f32(zsgb2, fma_f32(zsgb2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+  lease yb: f32 = select(sgb > 0.0, exp2_f32(l2_sgb * 2.4), 0.0);
+
+  // 5. Hue preservation (BS_AGX_OCIO_HUE_KEEP = 0.4)
+  lease post_mx: f32 = max(max(yr, yg), yb);
+  lease post_mn: f32 = min(min(yr, yg), yb);
+  lease post_d: f32 = post_mx - post_mn;
+  if post_d > 1.0e-12 && post_mx > 0.0 {
+    lease post_h_raw: f32 = select(post_mx == yr, (yg - yb) / post_d, select(post_mx == yg, (yb - yr) / post_d + 2.0, (yr - yg) / post_d + 4.0));
+    lease post_h0: f32 = post_h_raw * 0.1666666667;
+    lease post_h1: f32 = select(post_h0 < 0.0, post_h0 + 1.0, post_h0);
+    lease dh: f32 = post_h1 - pre_h;
+    lease post_h: f32 = select(dh > 0.5, post_h1 - 1.0, select(dh < -0.5, post_h1 + 1.0, post_h1));
+    lease hf: f32 = fma_f32(0.4, post_h - pre_h, pre_h);
+    lease hf_pos: f32 = select(hf < 0.0, hf + 1.0, select(hf >= 1.0, hf - 1.0, hf));
+    lease hh: f32 = hf_pos * 6.0;
+    lease h_r: f32 = hh;
+    lease h_g: f32 = select(hh + 4.0 >= 6.0, hh - 2.0, hh + 4.0);
+    lease h_b: f32 = select(hh + 2.0 >= 6.0, hh - 4.0, hh + 2.0);
+    lease d_r: f32 = h_r - 3.0;
+    lease d_g: f32 = h_g - 3.0;
+    lease d_b: f32 = h_b - 3.0;
+    lease rr: f32 = min(1.0, max(0.0, select(d_r < 0.0, -d_r, d_r) - 1.0));
+    lease gg: f32 = min(1.0, max(0.0, select(d_g < 0.0, -d_g, d_g) - 1.0));
+    lease bb: f32 = min(1.0, max(0.0, select(d_b < 0.0, -d_b, d_b) - 1.0));
+    yr = fma_f32(rr, post_d, post_mn);
+    yg = fma_f32(gg, post_d, post_mn);
+    yb = fma_f32(bb, post_d, post_mn);
+  }
+
+  // 6. Outset matrix
+  lease or_: f32 = fma_f32(yr, 1.964894029, fma_f32(yg, -0.856007909, yb * -0.108886120));
+  lease og_: f32 = fma_f32(yr, -0.299309079, fma_f32(yg, 1.326391892, yb * -0.027082813));
+  lease ob_: f32 = fma_f32(yr, -0.164356444, fma_f32(yg, -0.238207402, yb * 1.402563846));
+
+  // 7. Lower sRGB guard-rail luminance preservation
+  lease y_mn: f32 = min(min(or_, og_), ob_);
+  if y_mn < 0.0 {
+    lease lum_y: f32 = fma_f32(or_, 0.210351141, fma_f32(og_, 0.649797770, ob_ * 0.139851089));
+    lease uy: u32 = f32_to_bits(max(lum_y, 1.0e-12));
+    lease ey: f32 = f32((uy >> 23) & 255) - 127.0;
+    lease my: f32 = f32_from_bits((uy & 8388607) | 1065353216);
+    lease zy: f32 = (my - 1.0) / (my + 1.0);
+    lease zy2: f32 = zy * zy;
+    lease l2_y: f32 = ey + zy * fma_f32(zy2, fma_f32(zy2, fma_f32(zy2, fma_f32(zy2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+    lease gy: f32 = select(lum_y > 0.0, min(1.0, max(0.0, exp2_f32(l2_y * 0.08))), 0.0);
+    lease y_tgt: f32 = fma_f32(lum_y - (2.0 * lum_y - y_mn), gy, 2.0 * lum_y - y_mn);
+
+    lease yor: f32 = or_ - y_mn;
+    lease yog: f32 = og_ - y_mn;
+    lease yob: f32 = ob_ - y_mn;
+    lease lum_yn: f32 = fma_f32(yor, 0.210351141, fma_f32(yog, 0.649797770, yob * 0.139851089));
+    lease uyn: u32 = f32_to_bits(max(lum_yn, 1.0e-12));
+    lease eyn: f32 = f32((uyn >> 23) & 255) - 127.0;
+    lease myn: f32 = f32_from_bits((uyn & 8388607) | 1065353216);
+    lease zyn: f32 = (myn - 1.0) / (myn + 1.0);
+    lease zyn2: f32 = zyn * zyn;
+    lease l2_yn: f32 = eyn + zyn * fma_f32(zyn2, fma_f32(zyn2, fma_f32(zyn2, fma_f32(zyn2, 0.32059890, 0.41219858), 0.57707802), 0.96179669), 2.88539008);
+    lease gyn: f32 = select(lum_yn > 0.0, min(1.0, max(0.0, exp2_f32(l2_yn * 0.08))), 0.0);
+    lease yn_tgt: f32 = fma_f32(lum_yn - 2.0 * lum_yn, gyn, 2.0 * lum_yn);
+
+    lease sc: f32 = select(yn_tgt > y_tgt, y_tgt / max(yn_tgt, 1.0e-12), 1.0);
+    or_ = yor * sc;
+    og_ = yog * sc;
+    ob_ = yob * sc;
+  }
+
+  if u64(off) + 4 <= dst_rgba.len {
+    dst_rgba[off] = min(1.0, max(0.0, or_));
+    dst_rgba[off + 1] = min(1.0, max(0.0, og_));
+    dst_rgba[off + 2] = min(1.0, max(0.0, ob_));
+    dst_rgba[off + 3] = 1.0;
+  }
+}

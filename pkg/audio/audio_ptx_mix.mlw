@@ -1,0 +1,40 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law audio_ptx_mix_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified f32 audio scaled additive mix: dst[i] += src[i] * gain.
+// 4 floats/thread via 128-bit ld_v4_f32 / st_v4_f32, with safe scalar tail.
+gpu proc mw_gpu_audio_mix_scaled_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  n: u32,
+  gain: f32,
+) workgroup(WG_SIZE) {
+  lease base: u32 = global_id.x << 2;
+  if base + 4 <= n {
+    if u64(base) + 4 <= dst.len {
+      if u64(base) + 4 <= src.len {
+        lease d: f32x4 = ld_v4_f32(dst, base);
+        lease s: f32x4 = ld_v4_f32(src, base);
+        st_v4_f32(dst, base, fma_f32(s, gain, d));
+      }
+    }
+  } else {
+    lease k: u32 = 0;
+    while k < 4 {
+      lease idx: u32 = base + k;
+      if idx < n {
+        if u64(idx) < dst.len {
+          if u64(idx) < src.len {
+            dst[idx] = fma_f32(src[idx], gain, dst[idx]);
+          }
+        }
+      }
+      k += 1;
+    }
+  }
+}

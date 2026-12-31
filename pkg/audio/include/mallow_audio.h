@@ -52,6 +52,16 @@ extern uint32_t mw_audio_active_tier(void);
 extern uint32_t mw_audio_hw_tier(void);
 extern const char *mw_audio_tier_name(uint32_t tier);
 
+/* Lean-4 PTX-certified NVIDIA GPU tier (lazy dlopen("libcuda.so.1"), returns 0 if unavailable / MALLOW_GPU=0). */
+extern int mw_audio_gpu_available(void);
+extern const char *mw_audio_gpu_device_name(void);
+extern int mw_audio_mix_scaled_f32_gpu(float *dst, const float *src, uint32_t n, float gain);
+extern int mw_audio_mix_ducked_f32_gpu(float *dst, const float *src, const float *env, uint32_t n, float gain);
+extern int mw_audio_clip_f32_gpu(float *dst, const float *src, uint32_t n, float lo, float hi);
+extern int mw_audio_rms_sum_sq_f32_gpu(const float *src, uint32_t n, float *out_sum_sq);
+extern int mw_audio_fir_convolve_f32_gpu(float *dst, const float *src, uint32_t src_n,
+                                         const float *ir, uint32_t ir_n, uint32_t dst_n);
+
 /* Direct Lean-verified tier kernels (call only after checking CPUID/arch). */
 #if defined(__x86_64__) || defined(_M_X64)
 extern void mw_audio_mix_scaled_f32_avx512(float *dst, size_t dst_len, const float *src, size_t src_len, float gain);

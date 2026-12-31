@@ -57,6 +57,16 @@ extern uint32_t mw_bloom_active_tier(void);
 extern uint32_t mw_bloom_hw_tier(void);
 extern const char *mw_bloom_tier_name(uint32_t tier);
 
+/* Lean-4 PTX-certified NVIDIA GPU tier (lazy dlopen("libcuda.so.1"), returns 0 if unavailable / MALLOW_GPU=0). */
+extern int mw_bloom_gpu_available(void);
+extern const char *mw_bloom_gpu_device_name(void);
+extern int mw_bloom_psf_b8_rgba_f32_gpu(float *dst, const float *src, uint32_t width, uint32_t height);
+extern int mw_bloom_psf_reduce_v_b9_rgba_f32_gpu(float *dst, const float *src,
+                                                 uint32_t width, uint32_t src_h, uint32_t dst_h);
+extern int mw_bloom_blend_lerp_rgba_f32_gpu(float *dst, const float *src, uint32_t num_px, float k_rgb, float k_a);
+extern int mw_bloom_expand_tap13_rgba_f32_gpu(float *dst, const float *src,
+                                              uint32_t src_w, uint32_t src_h, float k_rgb, float k_a);
+
 /* Direct Lean-verified tier kernels (call only after checking CPUID/arch). */
 #if defined(__x86_64__) || defined(_M_X64)
 extern void mw_bloom_psf_h_b8_row_f32_avx512(float *dst, size_t dst_len, const float *src, size_t src_len,

@@ -1,0 +1,46 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law audio_ptx_duck_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified f32 sidechain-ducked additive mix: dst[i] += src[i] * (env[i] * gain).
+// 4 floats/thread via 128-bit ld_v4_f32 / st_v4_f32, with safe scalar tail.
+gpu proc mw_gpu_audio_mix_ducked_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  env: buffer<f32>,
+  n: u32,
+  gain: f32,
+) workgroup(WG_SIZE) {
+  lease base: u32 = global_id.x << 2;
+  if base + 4 <= n {
+    if u64(base) + 4 <= dst.len {
+      if u64(base) + 4 <= src.len {
+        if u64(base) + 4 <= env.len {
+          lease d: f32x4 = ld_v4_f32(dst, base);
+          lease s: f32x4 = ld_v4_f32(src, base);
+          lease e: f32x4 = ld_v4_f32(env, base);
+          st_v4_f32(dst, base, fma_f32(s, e * gain, d));
+        }
+      }
+    }
+  } else {
+    lease k: u32 = 0;
+    while k < 4 {
+      lease idx: u32 = base + k;
+      if idx < n {
+        if u64(idx) < dst.len {
+          if u64(idx) < src.len {
+            if u64(idx) < env.len {
+              dst[idx] = fma_f32(src[idx], env[idx] * gain, dst[idx]);
+            }
+          }
+        }
+      }
+      k += 1;
+    }
+  }
+}

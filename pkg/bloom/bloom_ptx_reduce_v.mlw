@@ -1,0 +1,80 @@
+target ptx;
+
+const WG_SIZE = 256;
+
+law bloom_ptx_reduce_v_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE <= 1024
+}
+
+// Lean-4 PTX-certified 10-tap 2x vertical binomial B9 reduction over RGBA f32 pixels:
+// weights = [1, 9, 36, 84, 126, 126, 84, 36, 9, 1] / 512, with mirror-reflected borders (src_h >= 6).
+// Launch with 2D grid: (ceil(width / 256), dst_h, 1), block (256, 1, 1).
+gpu proc mw_gpu_bloom_psf_reduce_v_b9_f32(
+  dst: mut buffer<f32>,
+  src: buffer<f32>,
+  width: u32,
+  src_h: u32,
+  dst_h: u32,
+) workgroup(WG_SIZE) {
+  if width == 0 {
+    return;
+  }
+  if src_h < 6 {
+    return;
+  }
+  if dst_h == 0 {
+    return;
+  }
+  lease x: u32 = global_id.x;
+  lease y_out: u32 = group_id.y;
+  if x >= width {
+    return;
+  }
+  if y_out >= dst_h {
+    return;
+  }
+  lease y2: u32 = y_out << 1;
+  lease h2m1: u32 = src_h * 2 - 1;
+
+  lease r0: u32 = select(y2 >= 4, y2 - 4, 3 - y2);
+  lease r1: u32 = select(y2 >= 3, y2 - 3, 2 - y2);
+  lease r2: u32 = select(y2 >= 2, y2 - 2, 1 - y2);
+  lease r3: u32 = select(y2 >= 1, y2 - 1, 0);
+  lease r4: u32 = select(y2 < src_h, y2, h2m1 - y2);
+  lease r5: u32 = select(y2 + 1 < src_h, y2 + 1, h2m1 - (y2 + 1));
+  lease r6: u32 = select(y2 + 2 < src_h, y2 + 2, h2m1 - (y2 + 2));
+  lease r7: u32 = select(y2 + 3 < src_h, y2 + 3, h2m1 - (y2 + 3));
+  lease r8: u32 = select(y2 + 4 < src_h, y2 + 4, h2m1 - (y2 + 4));
+  lease r9: u32 = select(y2 + 5 < src_h, y2 + 5, h2m1 - (y2 + 5));
+
+  lease o0: u32 = (r0 * width + x) << 2;
+  lease o1: u32 = (r1 * width + x) << 2;
+  lease o2: u32 = (r2 * width + x) << 2;
+  lease o3: u32 = (r3 * width + x) << 2;
+  lease o4: u32 = (r4 * width + x) << 2;
+  lease o5: u32 = (r5 * width + x) << 2;
+  lease o6: u32 = (r6 * width + x) << 2;
+  lease o7: u32 = (r7 * width + x) << 2;
+  lease o8: u32 = (r8 * width + x) << 2;
+  lease o9: u32 = (r9 * width + x) << 2;
+  lease out_off: u32 = (y_out * width + x) << 2;
+
+  if u64(out_off) + 4 <= dst.len {
+    if u64(o0) + 4 <= src.len && u64(o9) + 4 <= src.len {
+      if u64(o1) + 4 <= src.len && u64(o8) + 4 <= src.len {
+        if u64(o2) + 4 <= src.len && u64(o7) + 4 <= src.len {
+          if u64(o3) + 4 <= src.len && u64(o6) + 4 <= src.len {
+            if u64(o4) + 4 <= src.len && u64(o5) + 4 <= src.len {
+              lease acc: f32x4 = ld_v4_f32(src, o0) + ld_v4_f32(src, o9);
+              acc = fma_f32(ld_v4_f32(src, o1) + ld_v4_f32(src, o8), 9.0, acc);
+              acc = fma_f32(ld_v4_f32(src, o2) + ld_v4_f32(src, o7), 36.0, acc);
+              acc = fma_f32(ld_v4_f32(src, o3) + ld_v4_f32(src, o6), 84.0, acc);
+              acc = fma_f32(ld_v4_f32(src, o4) + ld_v4_f32(src, o5), 126.0, acc);
+              st_v4_f32(dst, out_off, acc * 0.001953125);
+            }
+          }
+        }
+      }
+    }
+  }
+}

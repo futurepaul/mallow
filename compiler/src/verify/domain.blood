@@ -110,13 +110,53 @@ priv fn lower_bound_lhs(g: Dbm, lhs: u32) -> u64 {
     lo
 }
 
+/// First index at or after `from` of an edge that ends in `rhs`, or `edges.len()`.
+/// Tests eight edges per branch.
+priv fn next_incoming(edges: [DbmEdge], rhs: u32, from: u64) -> u64 {
+    let n = edges.len()
+    let i = from
+    while i < n && n - i >= 8 {
+        let w = edges[i..i + 8]
+        if w[0].rhs == rhs || w[1].rhs == rhs || w[2].rhs == rhs || w[3].rhs == rhs
+            || w[4].rhs == rhs || w[5].rhs == rhs || w[6].rhs == rhs || w[7].rhs == rhs { break }
+        i += 8
+    }
+    while i < n && edges[i].rhs != rhs { i += 1 }
+    std.num.min(i, n)
+}
+
+/// Every edge ending in `rhs`, in canonical order.
+priv fn incoming(g: Dbm, rhs: u32) -> Vec<DbmEdge> {
+    let out: Vec<DbmEdge> = []
+    let n = g.edges.len()
+    let i = next_incoming(g.edges, rhs, 0)
+    while i < n {
+        out.push(g.edges[i])
+        i = next_incoming(g.edges, rhs, i + 1)
+    }
+    out
+}
+
+/// Which of the first `n` nodes have an incoming edge. `dist(x, v)` is `.None` for every
+/// other `v != x`, because each path ends with an edge into `v`.
+pub fn Dbm.nodes_with_incoming(g: Dbm, n: u64) -> Vec<bool> {
+    let out = Vec.filled(n, g.is_bottom)
+    for e in g.edges {
+        if e.rhs.to_u64() < n { out[e.rhs.to_u64()] = true }
+    }
+    out
+}
+
 priv fn dist_2hop(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
     if lhs == rhs {
         return .Some(0)
     }
-    let best = find_edge(g, lhs, rhs)
     let i = lower_bound_lhs(g, lhs)
     let n = g.edges.len()
+    // `ZERO_NODE` reaches almost every value. Looking `rhs` up behind each of
+    // them costs far more than one scan for the few edges that end in `rhs`.
+    if i + 16 < n && g.edges[i + 16].lhs == lhs { return dist_into(g, lhs, rhs, incoming(g, rhs)) }
+    let best = find_edge(g, lhs, rhs)
     while i < n && g.edges[i].lhs == lhs {
         let e1 = g.edges[i]
         if find_edge(g, e1.rhs, rhs) is .Some(b2) {
@@ -125,6 +165,21 @@ priv fn dist_2hop(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
             }
         }
         i += 1
+    }
+    best
+}
+
+/// `dist_2hop(g, lhs, rhs)` for `lhs != rhs`, given all edges `into` ending in `rhs`.
+priv fn dist_into(g: Dbm, lhs: u32, rhs: u32, into: Vec<DbmEdge>) -> Option<i64> {
+    let best: Option<i64> = .None
+    for e2 in into {
+        if e2.lhs == lhs {
+            best = min_opt_i64(best, e2.bound)
+        } else if find_edge(g, lhs, e2.lhs) is .Some(b1) {
+            if checked_add_i64(b1, e2.bound) is .Some(sum) {
+                best = min_opt_i64(best, sum)
+            }
+        }
     }
     best
 }
@@ -200,7 +255,20 @@ pub fn Dbm.add(mut g: Dbm, lhs: u32, rhs: u32, bound: i64) {
         }
         return
     }
-    if g.dist(rhs, lhs) is .Some(rev) {
+    // Edges into `lhs` serve the cycle check and the closure. Nothing is
+    // derived through `ZERO_NODE`, and its many incoming edges are not needed.
+    let into: Vec<DbmEdge> = if lhs == ZERO_NODE { [] } else { incoming(g, lhs) }
+    let back = if lhs == ZERO_NODE { dist_2hop(g, rhs, lhs) } else { dist_into(g, rhs, lhs, into) }
+    if lhs != ZERO_NODE && rhs != ZERO_NODE && !into.is_empty() {
+        if dist_2hop(g, rhs, ZERO_NODE) is .Some(hi) {
+            if dist_into(g, ZERO_NODE, lhs, into) is .Some(neg_lo) {
+                if checked_add_i64(hi, neg_lo) is .Some(sum) {
+                    back = min_opt_i64(back, sum)
+                }
+            }
+        }
+    }
+    if back is .Some(rev) {
         if checked_add_i64(rev, bound) is .Some(cyc) {
             if cyc < 0 {
                 g.is_bottom = true
@@ -212,7 +280,9 @@ pub fn Dbm.add(mut g: Dbm, lhs: u32, rhs: u32, bound: i64) {
     if !insert_edge_raw(mut g, lhs, rhs, bound) {
         return
     }
-    let derived: Vec<DbmEdge> = []
+    // Both runs are sorted, and no key is in both: a shared key would need a self edge.
+    let from_lhs: Vec<DbmEdge> = []
+    let to_rhs: Vec<DbmEdge> = []
     // Preserve offset relations for unrolled loads while reserving headroom for ZERO_NODE and LEN_NODE_BASE bounds.
     let allow_general = g.edges.len() < DBM_GENERAL_LIMIT
     if rhs != ZERO_NODE {
@@ -223,27 +293,75 @@ pub fn Dbm.add(mut g: Dbm, lhs: u32, rhs: u32, bound: i64) {
             if e.rhs != lhs {
                 if allow_general || lhs == ZERO_NODE || e.rhs == ZERO_NODE || lhs >= LEN_NODE_BASE || e.rhs >= LEN_NODE_BASE {
                     if checked_add_i64(bound, e.bound) is .Some(nb) {
-                        derived.push(DbmEdge { lhs, rhs: e.rhs, bound: nb })
+                        from_lhs.push(DbmEdge { lhs, rhs: e.rhs, bound: nb })
                     }
                 }
             }
             i += 1
         }
     }
-    if lhs != ZERO_NODE {
-        for e in g.edges {
-            if e.rhs == lhs && e.lhs != rhs {
-                if allow_general || e.lhs == ZERO_NODE || rhs == ZERO_NODE || e.lhs >= LEN_NODE_BASE || rhs >= LEN_NODE_BASE {
-                    if checked_add_i64(e.bound, bound) is .Some(nb) {
-                        derived.push(DbmEdge { lhs: e.lhs, rhs, bound: nb })
-                    }
+    for e in into {
+        if e.lhs != rhs {
+            if allow_general || e.lhs == ZERO_NODE || rhs == ZERO_NODE || e.lhs >= LEN_NODE_BASE || rhs >= LEN_NODE_BASE {
+                if checked_add_i64(e.bound, bound) is .Some(nb) {
+                    to_rhs.push(DbmEdge { lhs: e.lhs, rhs, bound: nb })
                 }
             }
         }
     }
-    for d in derived {
-        let _ = insert_edge_raw(mut g, d.lhs, d.rhs, d.bound)
+    if g.edges.len() + from_lhs.len() + to_rhs.len() > DBM_EDGE_LIMIT {
+        // At the cap, insertion order decides which edges are kept.
+        for d in from_lhs { let _ = insert_edge_raw(mut g, d.lhs, d.rhs, d.bound) }
+        for d in to_rhs { let _ = insert_edge_raw(mut g, d.lhs, d.rhs, d.bound) }
+        return
     }
+    let split = to_rhs.find_index({ d => d.lhs > lhs }) ?? to_rhs.len()
+    let derived: Vec<DbmEdge> = Vec.with_capacity(from_lhs.len() + to_rhs.len())
+    for d in to_rhs[..split] { derived.push(d) }
+    for d in from_lhs { derived.push(d) }
+    for d in to_rhs[split..] { derived.push(d) }
+    merge_edges(mut g, derived)
+}
+
+/// Insert strictly sorted `items`, keeping the tighter bound of equal edges.
+/// Each existing edge moves at most once. The caller checks `DBM_EDGE_LIMIT`.
+priv fn merge_edges(mut g: Dbm, items: Vec<DbmEdge>) {
+    let fresh: Vec<(u64, DbmEdge)> = []
+    let at: u64 = 0
+    for d in items {
+        at = lower_bound_edge(g, d, at)
+        if at < g.edges.len() && g.edges[at].lhs == d.lhs && g.edges[at].rhs == d.rhs {
+            if d.bound < g.edges[at].bound { g.edges[at] = d }
+        } else {
+            fresh.push((at, d))
+        }
+    }
+    let end = g.edges.len()
+    for f in fresh { g.edges.push(f.1) }
+    let k = fresh.len()
+    while k > 0 {
+        k -= 1
+        let (pos, edge) = fresh[k]
+        g.edges.copy_within(pos + k + 1, pos, end - pos)
+        g.edges[pos + k] = edge
+        end = pos
+    }
+}
+
+/// First index at or after `from` whose key is at least `e`'s. All edges before `from` are smaller.
+priv fn lower_bound_edge(g: Dbm, e: DbmEdge, from: u64) -> u64 {
+    let lo = from
+    let hi = g.edges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if edge_before(g.edges[mid], e) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@inline
+priv fn edge_before(a: DbmEdge, b: DbmEdge) -> bool {
+    a.lhs < b.lhs || (a.lhs == b.lhs && a.rhs < b.rhs)
 }
 
 pub fn Dbm.set_const(mut g: Dbm, v: u32, k: i64) {
@@ -272,13 +390,21 @@ pub fn Dbm.drop_nodes(mut g: Dbm, nodes: Vec<u32>) {
     if g.is_bottom || nodes.is_empty() {
         return
     }
-    let kept: Vec<DbmEdge> = []
-    for e in g.edges {
-        if !nodes.contains(e.lhs) && !nodes.contains(e.rhs) {
-            kept.push(e)
-        }
+    let (lo, hi) = node_range(nodes)
+    g.edges.retain { e =>
+        !(e.lhs >= lo && e.lhs <= hi && nodes.contains(e.lhs)) && !(e.rhs >= lo && e.rhs <= hi && nodes.contains(e.rhs))
     }
-    g.edges = kept
+}
+
+/// Block parameters have neighbouring ids, so a range test rejects most edges.
+priv fn node_range(nodes: Vec<u32>) -> (u32, u32) {
+    let lo = nodes[0]
+    let hi = nodes[0]
+    for n in nodes {
+        lo = std.num.min(lo, n)
+        hi = std.num.max(hi, n)
+    }
+    (lo, hi)
 }
 
 /// Rename every occurrence of `from` to `to` in `g.edges` (maintaining canonical sorted order).
@@ -286,15 +412,34 @@ pub fn Dbm.rename_nodes(mut g: Dbm, pairs: Vec<(u32, u32)>) {
     if g.is_bottom || pairs.is_empty() {
         return
     }
-    let out = Dbm.empty()
+    let (lo, hi) = node_range(pairs.map({ p => p.0 }))
+    let kept = Dbm.empty()
+    let moved: Vec<DbmEdge> = []
     for e in g.edges {
+        if (e.lhs < lo || e.lhs > hi) && (e.rhs < lo || e.rhs > hi) {
+            kept.edges.push(e)
+            continue
+        }
         let nl = map_node(e.lhs, pairs)
         let nr = map_node(e.rhs, pairs)
-        if nl != nr {
-            let _ = insert_edge_raw(mut out, nl, nr, e.bound)
-        }
+        if nl != nr { moved.push(DbmEdge { lhs: nl, rhs: nr, bound: e.bound }) }
     }
-    g.edges = out.edges
+    if g.edges.len() > DBM_EDGE_LIMIT {
+        // A join can exceed the cap. Insertion order decides which edges are kept.
+        let out = Dbm.empty()
+        for e in g.edges {
+            let nl = map_node(e.lhs, pairs)
+            let nr = map_node(e.rhs, pairs)
+            if nl != nr { let _ = insert_edge_raw(mut out, nl, nr, e.bound) }
+        }
+        g.edges = out.edges
+        return
+    }
+    // Two nodes may be renamed to one. Keep the tightest of their equal edges.
+    moved.sort_by { a, b => a.lhs.cmp(b.lhs).then(a.rhs.cmp(b.rhs)).then(a.bound.cmp(b.bound)) }
+    moved.dedup_by { a, b => a.lhs == b.lhs && a.rhs == b.rhs }
+    merge_edges(mut kept, moved)
+    g.edges = kept.edges
 }
 
 /// Trusted subsumption check: `src ⊑ tgt` iff every edge in `tgt` is mathematically implied by `src`.

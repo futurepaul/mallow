@@ -113,10 +113,15 @@ private def scalar (op : ScalarOp) (w : Width) (d : Reg) (m : RM) : Encoding :=
 private def digit : AluOp → UInt8
   | .add => 0 | .or => 1 | .and | .shl => 4 | .sub | .shr => 5 | .xor => 6 | .sar => 7
 
-private def vex (op : UInt16) (pp : UInt8) (w long : Bool) (r v : UInt8) (m : RM) : Encoding :=
+private def vex (op : UInt16) (pp : UInt8) (w long : Bool) (r v : UInt8) (m : RM)
+    (compact := false) : Encoding :=
   let map := ((7 ^^^ rxb r m) <<< 5) ||| (op >>> 8).toUInt8
   let flags := (if w then 128 else 0 : UInt8) ||| (if long then 4 else 0 : UInt8) ||| ((15 ^^^ v) <<< 3) ||| pp
-  modrm ⟨#[0xc4, map, flags, op.toUInt8]⟩ r m
+  -- Register VEX2 carries R, but neither B, W nor an opcode map selector.
+  -- Keep the established three-byte encoding for memory operands.
+  if compact && !w && op >>> 8 == 1 && (match m with | .reg i => i < 8 | .mem _ => false) then
+    modrm ⟨#[0xc5, (map &&& 128) ||| flags, op.toUInt8]⟩ r m
+  else modrm ⟨#[0xc4, map, flags, op.toUInt8]⟩ r m
 
 /-- EVEX. X extends register r/m to five bits or selects the high
     SIB index bank. Full tuples use 64, broadcasts use the scalar size. -/
@@ -129,12 +134,12 @@ private def evex (op : UInt16) (pp : UInt8) (w : Bool) (r v : UInt8) (m : RM)
   modrm ⟨#[0x62, p0, p1, p2, op.toUInt8]⟩ r m tupleBytes
 
 private def vector (op : UInt16) (pp : UInt8) (d : VecOperand) (v : UInt8) (m : RM)
-    (w := false) (tupleBytes : Int64 := 64) : Encoding :=
+    (w := false) (tupleBytes : Int64 := 64) (compact := false) : Encoding :=
   let high := match m with | .reg i => decide (i ≥ 16) | .mem _ => false
   let ll : UInt8 := if d.w == .w512 then 0x40 else if d.w == .w256 then 0x20 else 0
   if d.w == .w512 || vr d ≥ 16 || v ≥ 16 || high || op == 0x250 then
     evex op pp w (vr d) v m tupleBytes 0 false (ll ||| if op == 0x250 && tupleBytes == 4 then 16 else 0)
-  else vex op pp false (d.w == .w256) (vr d) v m
+  else vex op pp false (d.w == .w256) (vr d) v m compact
 
 private def bmi (w : Width) (pp : UInt8) (d s c : Reg) : Encoding :=
   vex 0x2f7 pp (w == .w64) false (gpr d) (gpr c) (rm s)
@@ -176,6 +181,7 @@ private def vecLoad (op : VecLoadOp) (d : VecOperand) (m : RM) : Encoding :=
   let load := fun code pp => vector code pp d 0 m (op == .vmovdqa64 || op == .vmovdqu64) tupleBytes
   match op with
   | .movss | .movsd => scalarFloat (op == .movsd) .w32 0x0f10 (vr d) m
+  | .vbroadcasti128 => load 0x25a 1
   | .vmovsd => load 0x110 3
   | .vmovss => load 0x110 2 | .vmovups => load 0x110 0
   | .vmovaps => load 0x128 0 | .vbroadcastss => load 0x218 1
@@ -208,6 +214,13 @@ private def rrr : VecRRROp → UInt16
   | .vpminsw => 0x1ea | .vpmaxsw => 0x1ee | .vpcmpgtw => 0x165
   | .vpsllw => 0x1f1 | .vpsrlw => 0x1d1 | .vpmullw => 0x1d5 | .vpackuswb => 0x167
   | .vpcmpgtb => 0x164 | .vpcmpgtd => 0x166 | .vaddpd => 0x158
+  | .vpunpcklwd => 0x161 | .vpunpckhwd => 0x169 | .vpunpckldq => 0x162 | .vpunpckhdq => 0x16a
+  | .vpunpcklqdq => 0x16c | .vpunpckhqdq => 0x16d | .vpackusdw => 0x22b | .vpmulhrsw => 0x20b
+  | .vpmulhuw => 0x1e4 | .vpmulhw => 0x1e5 | .vpmuludq => 0x1f4 | .vpavgb => 0x1e0
+  | .vpaddsw => 0x1ed | .vpaddusb => 0x1dc | .vpsubsw => 0x1e9 | .vpsubusb => 0x1d8
+  | .vpmaxsb => 0x23c | .vpminsb => 0x238 | .vpminuw => 0x23a | .vphaddd => 0x202
+  | .vpsignw => 0x209 | .vpsllvd => 0x247 | .vpsravd => 0x246 | .vpsrlvd => 0x245
+  | .vpsraw => 0x1e1
 
 private def rrrPrefix : VecRRROp → UInt8
   | .vmovsd => 3
@@ -224,6 +237,7 @@ private def pureVec : VecPureOp → Encoding
       | .vmovdqa | .vmovdqu | .vmovdqu8 | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 => 0x16f | .vmovq => 0x17e
       | .vpbroadcastb => 0x278 | .vpbroadcastw => 0x279
       | .vpbroadcastd => 0x258 | .vpbroadcastq => 0x259
+      | .vpmovsxwd => 0x223 | .vpmovzxwd => 0x233
       | .vpmovsxbd => 0x221 | .vpmovsxbw => 0x220 | .vcvtph2ps => 0x213
       | .vcvtdq2ps | .vcvtps2dq => 0x15b | .vsqrtps => 0x151 | .vpabsb => 0x21c | .vpmovdb => 0x231
       | .vpmovzxbd => 0x231 | .vpmovzxbw => 0x230 | .vptest => 0x217 | .vpabsw => 0x21d
@@ -231,15 +245,27 @@ private def pureVec : VecPureOp → Encoding
       else if op == .vmovdqu || op == .vmovdqu32 || op == .vmovdqu64 || op == .vmovq then 2 else 1
     if op == .vpmovdb then evex code 2 false (vr s) 0 (.reg (vr d)) else
     vector code pp d 0 (.reg (vr s)) (op == .vmovdqa64 || op == .vmovdqu64)
-  | .rrr op d l r => vector (rrr op) (rrrPrefix op) d (vr l) (.reg (vr r))
+  | .rrr op d l r => vector (rrr op) (rrrPrefix op) d (vr l) (.reg (vr r)) (compact := op.compactVex)
+  | .rrri op d l r n =>
+    let code := match op with
+      | .vpalignr => 0x30f | .vpblendd => 0x302 | .vpblendw => 0x30e
+      | .vperm2i128 => 0x346 | .vinserti128 => 0x338
+    let e := vex code 1 false (d.w == .w256) (vr d) (vr l) (.reg (vr r))
+    { e with bytes := e.bytes.push n }
+  | .vpblendvb d l r mask =>
+    let e := vex 0x34c 1 false (d.w == .w256) (vr d) (vr l) (.reg (vr r))
+    { e with bytes := e.bytes.push (vr mask <<< 4) }
   | .rri op d s n =>
     let shift := fun code digit =>
-      if d.vex && s.vex then vex code 1 false (s.w == .w256) digit (vr d) (.reg (vr s))
+      if d.vex && s.vex then vex code 1 false (s.w == .w256) digit (vr d) (.reg (vr s)) (code == 0x173)
       else evex code 1 false digit (vr d) (.reg (vr s)) 64 0 false
         (if d.w == .w512 then 0x40 else if d.w == .w256 then 0x20 else 0)
     let e := match op with
       | .vextracti64x4 => evex 0x33b 1 true (vr s) 0 (.reg (vr d))
       | .vextracti128 => vex 0x339 1 false true (vr s) 0 (.reg (vr d))
+      | .vpermq => vex 0x300 1 true true (vr d) 0 (.reg (vr s))
+      | .vpshuflw => vector 0x170 3 d 0 (.reg (vr s)) (compact := true)
+      | .vpslldq => shift 0x173 7 | .vpsrldq => shift 0x173 3 | .vpsrlq => shift 0x173 2
       | .vpshufd => vector 0x170 1 d 0 (.reg (vr s))
       | .vpslld => shift 0x172 6 | .vpsrld => shift 0x172 2 | .vpsrad => shift 0x172 4
       | .vpsllw => shift 0x171 6 | .vpsrlw => shift 0x171 2 | .vpsraw => shift 0x171 4

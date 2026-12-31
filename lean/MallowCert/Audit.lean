@@ -69,11 +69,55 @@ run_cmd do
           unless (X86.encodeMachInsnBytes 0 ins).map (·.bytes.data) == some want do
             throwError "Invalid cmov encoding for {repr cond} {repr w} destination {d} source {s}"
 
--- Bytes copied from GNU as (VEX rows with the {vex3} prefix). The emitter is checked against the
+-- GNU as defaults for video rows, {vex3} for older forms. The emitter is checked against the
 -- same assembler separately, so neither encoder can drift alone.
 open Lean MallowCert in
 run_cmd do
+  let d : Mach.VecOperand := ⟨.v9, .w256⟩
+  let l : Mach.VecOperand := ⟨.v10, .w256⟩
+  let y3 : Mach.VecOperand := ⟨.v3, .w256⟩
+  let y11 : Mach.VecOperand := ⟨.v11, .w256⟩
+  let x11 : Mach.VecOperand := ⟨.v11, .w128⟩
   let golden : List (MachInsn × Array UInt8) := [
+    (.vecPure (.rrr .vpunpcklwd d l y3), #[0xc5, 0x2d, 0x61, 0xcb]),
+    (.vecPure (.rrr .vpunpckhwd d l y11), #[0xc4, 0x41, 0x2d, 0x69, 0xcb]),
+    (.vecPure (.rrr .vpunpckldq d l y3), #[0xc5, 0x2d, 0x62, 0xcb]),
+    (.vecPure (.rrr .vpunpckhdq d l y11), #[0xc4, 0x41, 0x2d, 0x6a, 0xcb]),
+    (.vecPure (.rrr .vpunpcklqdq d l y3), #[0xc5, 0x2d, 0x6c, 0xcb]),
+    (.vecPure (.rrr .vpunpckhqdq d l y11), #[0xc4, 0x41, 0x2d, 0x6d, 0xcb]),
+    (.vecPure (.rrr .vpackusdw d l y3), #[0xc4, 0x62, 0x2d, 0x2b, 0xcb]),
+    (.vecPure (.rrr .vpmulhrsw d l y11), #[0xc4, 0x42, 0x2d, 0x0b, 0xcb]),
+    (.vecPure (.rrr .vpmulhuw d l y3), #[0xc5, 0x2d, 0xe4, 0xcb]),
+    (.vecPure (.rrr .vpmulhw d l y11), #[0xc4, 0x41, 0x2d, 0xe5, 0xcb]),
+    (.vecPure (.rrr .vpmuludq d l y3), #[0xc5, 0x2d, 0xf4, 0xcb]),
+    (.vecPure (.rrr .vpavgb d l y11), #[0xc4, 0x41, 0x2d, 0xe0, 0xcb]),
+    (.vecPure (.rrr .vpaddsw d l y3), #[0xc5, 0x2d, 0xed, 0xcb]),
+    (.vecPure (.rrr .vpaddusb d l y11), #[0xc4, 0x41, 0x2d, 0xdc, 0xcb]),
+    (.vecPure (.rrr .vpsubsw d l y3), #[0xc5, 0x2d, 0xe9, 0xcb]),
+    (.vecPure (.rrr .vpsubusb d l y11), #[0xc4, 0x41, 0x2d, 0xd8, 0xcb]),
+    (.vecPure (.rrr .vpmaxsb d l y3), #[0xc4, 0x62, 0x2d, 0x3c, 0xcb]),
+    (.vecPure (.rrr .vpminsb d l y11), #[0xc4, 0x42, 0x2d, 0x38, 0xcb]),
+    (.vecPure (.rrr .vpminuw d l y3), #[0xc4, 0x62, 0x2d, 0x3a, 0xcb]),
+    (.vecPure (.rrr .vphaddd d l y11), #[0xc4, 0x42, 0x2d, 0x02, 0xcb]),
+    (.vecPure (.rrr .vpsignw d l y3), #[0xc4, 0x62, 0x2d, 0x09, 0xcb]),
+    (.vecPure (.rrr .vpsllvd d l y11), #[0xc4, 0x42, 0x2d, 0x47, 0xcb]),
+    (.vecPure (.rrr .vpsravd d l y3), #[0xc4, 0x62, 0x2d, 0x46, 0xcb]),
+    (.vecPure (.rrr .vpsrlvd d l y11), #[0xc4, 0x42, 0x2d, 0x45, 0xcb]),
+    (.vecPure (.rrr .vpsraw d l x11), #[0xc4, 0x41, 0x2d, 0xe1, 0xcb]),
+    (.vecPure (.rr .vpmovsxwd d x11), #[0xc4, 0x42, 0x7d, 0x23, 0xcb]),
+    (.vecPure (.rr .vpmovzxwd d x11), #[0xc4, 0x42, 0x7d, 0x33, 0xcb]),
+    (.vecPure (.rri .vpermq d y11 0xd8), #[0xc4, 0x43, 0xfd, 0x00, 0xcb, 0xd8]),
+    (.vecPure (.rri .vpshuflw d y3 0xd8), #[0xc5, 0x7f, 0x70, 0xcb, 0xd8]),
+    (.vecPure (.rri .vpslldq d y11 0xd8), #[0xc4, 0xc1, 0x35, 0x73, 0xfb, 0xd8]),
+    (.vecPure (.rri .vpsrldq d y3 0xd8), #[0xc5, 0xb5, 0x73, 0xdb, 0xd8]),
+    (.vecPure (.rri .vpsrlq d y11 0xd8), #[0xc4, 0xc1, 0x35, 0x73, 0xd3, 0xd8]),
+    (.vecPure (.rrri .vpalignr d l y11 0xa5), #[0xc4, 0x43, 0x2d, 0x0f, 0xcb, 0xa5]),
+    (.vecPure (.rrri .vpblendd d l y11 0xa5), #[0xc4, 0x43, 0x2d, 0x02, 0xcb, 0xa5]),
+    (.vecPure (.rrri .vpblendw d l y11 0xa5), #[0xc4, 0x43, 0x2d, 0x0e, 0xcb, 0xa5]),
+    (.vecPure (.rrri .vperm2i128 d l y11 0xa5), #[0xc4, 0x43, 0x2d, 0x46, 0xcb, 0xa5]),
+    (.vecPure (.rrri .vinserti128 d l x11 0xa5), #[0xc4, 0x43, 0x2d, 0x38, 0xcb, 0xa5]),
+    (.vecPure (.vpblendvb d l y11 ⟨.v15, .w256⟩), #[0xc4, 0x43, 0x2d, 0x4c, 0xcb, 0xf0]),
+    (.vecLoad .vbroadcasti128 false d ⟨⟨some .r8, some .r15, 4, 64, none⟩, 16⟩, #[0xc4, 0x02, 0x7d, 0x5a, 0x4c, 0xb8, 0x40]),
     (.vecPure (.rrr .vpsrlw ⟨.v1, .w128⟩ ⟨.v2, .w128⟩ ⟨.v11, .w128⟩),
       #[0xc4, 0xc1, 0x69, 0xd1, 0xcb]),
     (.vecPure (.rrr .vpsllw ⟨.v9, .w256⟩ ⟨.v2, .w256⟩ ⟨.v11, .w128⟩),
@@ -138,6 +182,12 @@ run_cmd do
   let hi : Mach.VecOperand := ⟨.v16, .w128⟩
   let a : Mach.Address := ⟨some .rdi, none, 1, 0, none⟩
   let bad : List MachInsn := [
+    .vecPure (.rr .vpmovsxwd d y), .vecPure (.rr .vpmovzxwd y hi),
+    .vecPure (.rri .vpermq x x 1), .vecPure (.rri .vpslldq z z 2),
+    .vecPure (.rrri .vinserti128 d l y 1), .vecPure (.rrri .vperm2i128 x x x 0),
+    .vecPure (.vpblendvb x x x hi), .vecPure (.vpblendvb y y y x),
+    .vecLoad .vbroadcasti128 false y ⟨a, 15⟩, .vecLoad .vbroadcasti128 false x ⟨a, 16⟩,
+    .vecLoad .vbroadcasti128 true y ⟨a, 16⟩,
     -- The count is never as wide as the data.
     .vecPure (.rrr .vpsrlw y y y), .vecPure (.rrr .vpslld z z z), .vecPure (.rrr .vpsllw y x x),
     .vecPure (.rrr .vpermd x x x), .vecPure (.rrr .vpackssdw z z y),

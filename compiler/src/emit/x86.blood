@@ -4380,7 +4380,7 @@ priv fn vec_operand(arg: VecArg) -> mallow.isa.MachVecOperand fails { X86LowerEr
 priv fn vec_pure_op(mnemonic: str, args: Vec<VecArg>) -> mallow.isa.MachVecPureOp fails { X86LowerError } {
     if mnemonic == "vzeroupper" && args.is_empty() { return .Vzeroupper }
     let invalid = X86LowerError { message: "invalid $mnemonic vector operands" }
-    if args.len() != 2 && args.len() != 3 { fail invalid }
+    if args.len() < 2 || args.len() > 4 { fail invalid }
     let dst = vec_operand(args[0])?
     let src = vec_operand(args[1])?
     if args.len() == 2 {
@@ -4388,13 +4388,27 @@ priv fn vec_pure_op(mnemonic: str, args: Vec<VecArg>) -> mallow.isa.MachVecPureO
         if !op.widths_ok(dst.w, src.w) { fail invalid }
         return .RR { op, dst, src }
     }
+    if args.len() == 4 {
+        let rhs = vec_operand(args[2])?
+        if mnemonic == "vpblendvb" {
+            let mask = vec_operand(args[3])?
+            if dst.w is .W512 || dst.w != src.w || dst.w != rhs.w || dst.w != mask.w { fail invalid }
+            return .Vpblendvb { dst, lhs: src, rhs, mask }
+        }
+        let .Some(op) = mallow.isa.vec_rrri_op(mnemonic) else { fail invalid }
+        let .Some(imm) = args[3].imm else { fail invalid }
+        if !op.widths_ok(dst.w, src.w, rhs.w) { fail invalid }
+        return .RRRI { op, dst, lhs: src, rhs, imm }
+    }
     if args[2].imm is .Some(imm) {
         let .Some(op) = mallow.isa.vec_rri_op(mnemonic) else { fail invalid }
         if op is .Vextracti64x4 {
             if dst.w != .W256 || src.w != .W512 || imm > 1 { fail invalid }
         } else if op is .Vextracti128 {
             if dst.w != .W128 || src.w != .W256 { fail invalid }
-        } else if dst.w != src.w { fail invalid }
+        } else if op is .Vpermq {
+            if dst.w != .W256 || src.w != .W256 { fail invalid }
+        } else if dst.w != src.w || (dst.w is .W512 && op is .Vpshuflw | .Vpslldq | .Vpsrldq | .Vpsrlq) { fail invalid }
         return .RRI { op, dst, src, imm }
     }
     let .Some(op) = mallow.isa.vec_rrr_op(mnemonic) else { fail invalid }
@@ -4456,6 +4470,10 @@ priv fn vec_load_bytes(op: mallow.isa.MachVecLoadOp, w: mallow.isa.MachVecWidth)
         .Vpmovzxbd | .Vpmovsxbd => n / 4
         .Vpmovzxbw | .Vpmovsxbw | .Vcvtph2ps => n / 2
         .Vcvtdq2ps | .Vcvtps2dq | .Vsqrtps => n
+        .Vbroadcasti128 => {
+            if w != .W256 { fail X86LowerError { message: "vbroadcasti128 requires a YMM destination" } }
+            16
+        }
         .Vpbroadcastb => 1
         .Vpbroadcastw => 2
         .Vbroadcastss | .Vpbroadcastd => 4
@@ -5050,6 +5068,8 @@ priv fn format_gas_insn(ins: mallow.isa.MachInsn, pr: X86Proc, globals: Vec<X86G
             .Sse { op: m, dst, src } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}"
             .RR { op: m, dst, src } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}"
             .RRR { op: m, dst, lhs, rhs } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(lhs)}, ${gas_vec(rhs)}"
+            .RRRI { op: m, dst, lhs, rhs, imm } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(lhs)}, ${gas_vec(rhs)}, $imm"
+            .Vpblendvb { dst, lhs, rhs, mask } => "vpblendvb ${gas_vec(dst)}, ${gas_vec(lhs)}, ${gas_vec(rhs)}, ${gas_vec(mask)}"
             .RRI { op: m, dst, src, imm } => "${m.mnem()} ${gas_vec(dst)}, ${gas_vec(src)}, $imm"
         }
         .Bzhi { w, dst, src, count } => "bzhi ${w.reg_name(dst)}, ${w.reg_name(src)}, ${w.reg_name(count)}"

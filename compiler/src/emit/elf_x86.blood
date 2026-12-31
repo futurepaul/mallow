@@ -235,14 +235,22 @@ priv fn alu_digit(op: mallow.isa.MachAluOp) -> u8 {
 
 priv fn is_shift(op: mallow.isa.MachAluOp) -> bool { op is .Shl | .Shr | .Sar }
 
-// VEX.3 for all ModRM forms. The high byte of op selects 0F (1),
+// The high byte of op selects 0F (1),
 // 0F38 (2), or 0F3A (3). pp = none/66/F3/F2. Unused vvvv encodes 1111.
 priv fn Code.vex(mut c: Code, op: u16, pp: u8, w: bool, long: bool,
-    reg: u8, v: u8, operand: RM) fails { ElfEmitError } {
+    reg: u8, v: u8, operand: RM, compact: bool = false) fails { ElfEmitError } {
     require_encoding(reg < 16 && v < 16 && !(operand is .Reg(r) && r >= 16), "VEX register out of range")?
-    c.buf.push_byte(0xc4)
-    c.buf.push_byte(((7 ^ rxb(reg, operand)) << 5) | (op >> 8).to_u8())
+    let map = ((7 ^ rxb(reg, operand)) << 5) | (op >> 8).to_u8()
     let flags: u8 = if w { 0x80 } else { 0 }
+    // VEX2 carries inverted R but no B, W or map selector. Memory uses
+    // the existing canonical VEX3 form even with a low base and index.
+    if compact && !w && (op >> 8) == 1 && operand is .Reg(r) && r < 8 {
+        c.buf.push_byte(0xc5)
+        flags |= map & 0x80
+    } else {
+        c.buf.push_byte(0xc4)
+        c.buf.push_byte(map)
+    }
     if long { flags |= 4 }
     c.buf.push_byte(flags | ((15 ^ v) << 3) | pp)
     c.buf.push_byte(op.to_u8())
@@ -264,12 +272,12 @@ priv fn Code.evex(mut c: Code, op: u16, pp: u8, w: bool, reg: u8, v: u8, operand
 }
 
 priv fn Code.vector(mut c: Code, op: u16, pp: u8, w: bool, dst: mallow.isa.MachVecOperand,
-    v: u8, operand: RM, tuple_bytes: i64) fails { ElfEmitError } {
+    v: u8, operand: RM, tuple_bytes: i64, compact: bool = false) fails { ElfEmitError } {
     if dst.w is .W512 || vr(dst) >= 16 || v >= 16 || (operand is .Reg(n) && n >= 16) || op == 0x250 {
         let flags: u8 = if op == 0x250 && tuple_bytes == 4 { 16 } else { 0 }
         c.evex(op, pp, w, vr(dst), v, operand, tuple_bytes, flags, dst.w)?
     } else {
-        c.vex(op, pp, false, dst.w is .W256, vr(dst), v, operand)?
+        c.vex(op, pp, false, dst.w is .W256, vr(dst), v, operand, compact)?
     }
 }
 
@@ -311,6 +319,10 @@ priv fn Code.vec_load(mut c: Code, op: mallow.isa.MachVecLoadOp, aligned: bool,
         .Vmovsd | .Vmovss | .Vmovups => 0x110
         .Vmovaps => 0x128
         .Vbroadcastss => 0x218
+        .Vbroadcasti128 => {
+            require_encoding(vr(dst) < 16, "vbroadcasti128 needs a VEX register")?
+            0x25a
+        }
         .Vmovdqa | .Vmovdqu | .Vmovdqu8 | .Vmovdqu32 | .Vmovdqu64 | .Vmovdqa32 | .Vmovdqa64 => 0x16f
         .Vpmovsxbd => 0x221
         .Vpmovsxbw => 0x220
@@ -422,6 +434,31 @@ priv fn rrr_opcode(op: mallow.isa.MachVecRRROp) -> u16 {
         .Vpcmpgtw => 0x165
         .Vpsllw => 0x1f1
         .Vpsrlw => 0x1d1
+        .Vpunpcklwd => 0x161
+        .Vpunpckhwd => 0x169
+        .Vpunpckldq => 0x162
+        .Vpunpckhdq => 0x16a
+        .Vpunpcklqdq => 0x16c
+        .Vpunpckhqdq => 0x16d
+        .Vpackusdw => 0x22b
+        .Vpmulhrsw => 0x20b
+        .Vpmulhuw => 0x1e4
+        .Vpmulhw => 0x1e5
+        .Vpmuludq => 0x1f4
+        .Vpavgb => 0x1e0
+        .Vpaddsw => 0x1ed
+        .Vpaddusb => 0x1dc
+        .Vpsubsw => 0x1e9
+        .Vpsubusb => 0x1d8
+        .Vpmaxsb => 0x23c
+        .Vpminsb => 0x238
+        .Vpminuw => 0x23a
+        .Vphaddd => 0x202
+        .Vpsignw => 0x209
+        .Vpsllvd => 0x247
+        .Vpsravd => 0x246
+        .Vpsrlvd => 0x245
+        .Vpsraw => 0x1e1
         .Vpmullw => 0x1d5
         .Vpackuswb => 0x167
         .Vpcmpgtb => 0x164
@@ -472,6 +509,9 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
         .Vzeroupper => c.buf.push_bytes([0xc5, 0xf8, 0x77])
         .RR { op, dst, src } => {
             require_encoding(op.widths_ok(dst.w, src.w), "invalid vector RR widths")?
+            if op is .Vpmovsxwd | .Vpmovzxwd {
+                require_encoding(vr(dst) < 16 && vr(src) < 16, "word extension requires VEX registers")?
+            }
             let opcode: u16 = match op {
                 .Vmovups => 0x110
                 .Vmovaps => 0x128
@@ -482,6 +522,8 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
                 .Vpbroadcastw => 0x279
                 .Vpbroadcastd => 0x258
                 .Vpbroadcastq => 0x259
+                .Vpmovsxwd => 0x223
+                .Vpmovzxwd => 0x233
                 .Vpmovsxbd => 0x221
                 .Vpmovsxbw => 0x220
                 .Vcvtph2ps => 0x213
@@ -505,7 +547,26 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
             let shift = op.count_shift()
             require_encoding(dst.w == lhs.w && rhs.w == (if shift { .W128 } else { dst.w }), "invalid vector RRR widths")?
             require_encoding(op.width_ok(dst.w), "invalid vector ALU width")?
-            c.vector(rrr_opcode(op), rrr_prefix(op), false, dst, vr(lhs), .Reg(vr(rhs)), 64)?
+            require_encoding(op.width_ok(.W512) || (vr(dst) < 16 && vr(lhs) < 16 && vr(rhs) < 16), "invalid VEX register")?
+            c.vector(rrr_opcode(op), rrr_prefix(op), false, dst, vr(lhs), .Reg(vr(rhs)), 64, op.compact_vex())?
+        }
+        .RRRI { op, dst, lhs, rhs, imm } => {
+            require_encoding(op.widths_ok(dst.w, lhs.w, rhs.w), "invalid vector RRRI widths")?
+            let code: u16 = match op {
+                .Vpalignr => 0x30f
+                .Vpblendd => 0x302
+                .Vpblendw => 0x30e
+                .Vperm2i128 => 0x346
+                .Vinserti128 => 0x338
+            }
+            c.vex(code, 1, false, dst.w is .W256, vr(dst), vr(lhs), .Reg(vr(rhs)))?
+            c.buf.push_byte(imm)
+        }
+        .Vpblendvb { dst, lhs, rhs, mask } => {
+            require_encoding(dst.w != .W512 && dst.w == lhs.w && dst.w == rhs.w && dst.w == mask.w
+                && vr(mask) < 16, "invalid vpblendvb operands")?
+            c.vex(0x34c, 1, false, dst.w is .W256, vr(dst), vr(lhs), .Reg(vr(rhs)))?
+            c.buf.push_byte(vr(mask) << 4)
         }
         .RRI { op, dst, src, imm } => {
             let long = src.w is .W256
@@ -517,6 +578,19 @@ priv fn Code.pure_vec(mut c: Code, ins: mallow.isa.MachVecPureOp) fails { ElfEmi
             match op {
                 .Vextracti64x4 => c.evex(0x33b, 1, true, vr(src), 0, .Reg(vr(dst)), 64, 0, .W512)?
                 .Vextracti128 => c.vex(0x339, 1, false, true, vr(src), 0, .Reg(vr(dst)))?
+                .Vpermq => {
+                    require_encoding(long, "vpermq needs YMM operands")?
+                    c.vex(0x300, 1, true, true, vr(dst), 0, .Reg(vr(src)))?
+                }
+                .Vpshuflw | .Vpslldq | .Vpsrldq | .Vpsrlq => {
+                    require_encoding(src.w != .W512, "invalid VEX shuffle width")?
+                    if op is .Vpshuflw {
+                        c.vex(0x170, 3, false, long, vr(dst), 0, .Reg(vr(src)), true)?
+                    } else {
+                        let digit: u8 = if op is .Vpslldq { 7 } else if op is .Vpsrldq { 3 } else { 2 }
+                        c.vex(0x173, 1, false, long, digit, vr(dst), .Reg(vr(src)), true)?
+                    }
+                }
                 .Vpshufd => c.vector(0x170, 1, false, dst, 0, .Reg(vr(src)), 64)?
                 .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => {
                     let word = op is .Vpsllw | .Vpsrlw | .Vpsraw

@@ -4015,7 +4015,7 @@ priv fn simd_access_bytes(mut lo: ProcLowerer, mnemonic: str, reg: str, hint: u3
         else if mnemonic == "vmovq" { 8u32 }
         else if mnemonic == "vpmovzxbd" || mnemonic == "vpmovsxbd" { width / 4 }
         else if mnemonic == "vpmovzxbw" || mnemonic == "vpmovsxbw" || mnemonic == "vcvtph2ps" { width / 2 }
-        else if mnemonic == "vpmovdb" { 16u32 }
+        else if mnemonic == "vpmovdb" || mnemonic == "vbroadcasti128" { 16u32 }
         else { width }
     if hint != 0 && hint != bytes {
         lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$mnemonic accesses $bytes bytes for '$reg', incompatible with $hint-byte memory size hint"))
@@ -4138,8 +4138,20 @@ priv fn lower_safe_x86_asm(
             lo.diags.push(mallow.diag.Diag.at("E0302", sp, "invalid $mnemonic move form"))
         }
     }
+    // This memory-only instruction bypasses the register allowlist checks.
+    if mnemonic == "vbroadcasti128" {
+        if !lo.index.has_feature("avx2") {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "vbroadcasti128 requires target feature `+avx2`"))
+            return true
+        }
+        if operands.len() != 2 || vector_bytes(lo, operands[0]) != .Some(32) || !operands[1].contains("[") {
+            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "vbroadcasti128 requires a YMM destination and a memory source"))
+            return true
+        }
+    }
     // Memory vector loads/stores and GPR<->XMM moves: `vmovdqu`, `vmovdqa`, `vpmovzxbd`, `vmovd`, `vmovq`
     if (mallow.isa.float_move(mnemonic) || mallow.isa.evex_move(mnemonic)
+        || mnemonic == "vbroadcasti128"
         || mnemonic == "vpbroadcastd" || mnemonic == "vpbroadcastb" || mnemonic == "vmovdqu" || mnemonic == "vmovdqa"
         || mnemonic == "vpmovzxbd" || mnemonic == "vpmovzxbw" || mnemonic == "vpmovsxbd" || mnemonic == "vpmovsxbw"
         || mnemonic == "vcvtph2ps" || mnemonic == "vpmovdb" || mnemonic == "vcvtdq2ps" || mnemonic == "vcvtps2dq"
@@ -4229,7 +4241,7 @@ priv fn lower_safe_x86_asm(
     // Pure vector-to-vector instructions (`vp*`, `vmovdqa reg, reg`, `vextracti128`)
     if (mallow.isa.float_move(mnemonic) || mallow.isa.float_alu(mnemonic)
         || (mallow.isa.vec_rr_op(mnemonic).is_some() && mnemonic != "vmovq" && mnemonic != "vmovd")
-        || mnemonic == "vextracti64x4"
+        || mnemonic == "vextracti64x4" || mnemonic == "vinserti128"
         || mnemonic.starts_with("vp") || mnemonic == "vmovdqa" || mnemonic == "vmovdqu" || mnemonic == "vextracti128") {
         let has_mem = for op in operands {
             if op.contains("[") { break true }

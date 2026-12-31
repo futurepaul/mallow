@@ -355,12 +355,24 @@ pub fn lookup_x86_safe_insn(mnem: str) -> Option<X86InsnSpec> {
         || mnem == "vpbroadcastb" || mnem == "vpbroadcastw" || mnem == "vpbroadcastd" || mnem == "vpbroadcastq" {
         return .Some(X86InsnSpec { class: .VecGprToVec, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: mnem.starts_with("vpbroadcast"), clobbers_flags: false })
     }
-    if mnem == "vpmovsxbd" || mnem == "vpmovsxbw" || mnem == "vpmovdb" || mnem == "vpabsb"
+    if vec_rrri_op(mnem).is_some() || mnem == "vpblendvb" {
+        return .Some(X86InsnSpec { class: .VecPure, min_ops: 4, max_ops: 4, needs_bmi2: false, needs_avx2: true, clobbers_flags: false })
+    }
+    if mnem == "vpmovsxwd" || mnem == "vpmovzxwd" || mnem == "vbroadcasti128"
+        || mnem == "vpmovsxbd" || mnem == "vpmovsxbw" || mnem == "vpmovdb" || mnem == "vpabsb"
         || mnem == "vcvtph2ps" || mnem == "vcvtdq2ps" || mnem == "vcvtps2dq" || mnem == "vsqrtps" {
         return .Some(X86InsnSpec { class: .VecPure, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: mnem != "vcvtph2ps", clobbers_flags: false })
     }
     if mnem == "vpdpbusd" || mnem == "vpsignb" || mnem == "vpackssdw" || mnem == "vpacksswb" || mnem == "vpermd"
-        || mnem == "vpmullw" || mnem == "vpackuswb" || mnem == "vpcmpgtb" || mnem == "vpcmpgtd" {
+        || mnem == "vpmullw" || mnem == "vpackuswb" || mnem == "vpcmpgtb" || mnem == "vpcmpgtd"
+        || mnem == "vpunpcklwd" || mnem == "vpunpckhwd" || mnem == "vpunpckldq" || mnem == "vpunpckhdq"
+        || mnem == "vpunpcklqdq" || mnem == "vpunpckhqdq" || mnem == "vpackusdw" || mnem == "vpmulhrsw"
+        || mnem == "vpmulhuw" || mnem == "vpmulhw" || mnem == "vpmuludq" || mnem == "vpavgb"
+        || mnem == "vpaddsw" || mnem == "vpaddusb" || mnem == "vpsubsw" || mnem == "vpsubusb"
+        || mnem == "vpmaxsb" || mnem == "vpminsb" || mnem == "vpminuw" || mnem == "vphaddd"
+        || mnem == "vpsignw" || mnem == "vpsllvd" || mnem == "vpsravd" || mnem == "vpsrlvd"
+        || mnem == "vpermq" || mnem == "vpshuflw" || mnem == "vpslldq" || mnem == "vpsrldq"
+        || mnem == "vpsrlq" {
         return .Some(X86InsnSpec { class: .VecPure, min_ops: 3, max_ops: 3, needs_bmi2: false, needs_avx2: mnem != "vpdpbusd", clobbers_flags: false })
     }
     if evex_only(mnem) {
@@ -448,14 +460,14 @@ pub fn evex_bw_op(m: str) -> bool {
 
 /// Register-count shifts read an XMM count at every data width.
 pub fn MachVecRRROp.count_shift(op: MachVecRRROp) -> bool {
-    op is .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw
+    op is .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw
 }
 
 pub fn MachVecRRROp.width_ok(op: MachVecRRROp, w: MachVecWidth) -> bool {
     match op {
         .Vpandd | .Vpord | .Vpxord => w is .W512
         .Vpermd => !(w is .W128)
-        .Vpackssdw | .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw => true
+        .Vpackssdw | .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => true
         .Vpdpbusd | .Vpmulld | .Vpmaddubsw | .Vpshufb | .Vdivps => true
         .Vpaddb | .Vpaddw | .Vpaddd | .Vpsubb | .Vpsubd | .Vpmaddwd | .Vpmaxsd | .Vpminsd
         | .Vaddps | .Vsubps | .Vmulps | .Vminps | .Vmaxps | .Vfmadd231ps => true
@@ -471,12 +483,21 @@ pub fn MachVecRROp.widths_ok(op: MachVecRROp, dst: MachVecWidth, src: MachVecWid
         .Vmovdqa | .Vmovdqu | .Vptest | .Vpabsw => dst != .W512 && dst == src
         .Vmovq => dst == .W128 && src == .W128
         .Vbroadcastss | .Vpbroadcastb | .Vpbroadcastd => src == .W128
-        .Vpbroadcastw | .Vpbroadcastq => dst != .W512 && src == .W128
+        .Vpmovsxwd | .Vpmovzxwd | .Vpbroadcastw | .Vpbroadcastq => dst != .W512 && src == .W128
         .Vpmovzxbd | .Vpmovsxbd => src == .W128
         .Vpmovzxbw | .Vpmovsxbw | .Vcvtph2ps => src == (if dst is .W512 { .W256 } else { .W128 })
         .Vcvtdq2ps | .Vcvtps2dq | .Vsqrtps => dst == src
         .Vpabsb => dst != .W512 && src == dst
         .Vpmovdb => dst == .W128 && src == .W512
+    }
+}
+
+pub fn MachVecRRRIOp.widths_ok(op: MachVecRRRIOp, dst: MachVecWidth, lhs: MachVecWidth, rhs: MachVecWidth) -> bool {
+    if dst != lhs || dst is .W512 { return false }
+    match op {
+        .Vinserti128 => dst == .W256 && rhs == .W128
+        .Vperm2i128 => dst == .W256 && rhs == .W256
+        .Vpalignr | .Vpblendd | .Vpblendw => dst == rhs
     }
 }
 

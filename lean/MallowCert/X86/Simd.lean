@@ -107,6 +107,17 @@ theorem vecReadable_sound {maxRid globals s a env aligned m}
   · exact hc
   · cases aligned <;> simp [hc.2, hc.1]
 
+/-- At the base of a byte slice the 128-bit broadcast source needs
+    sixteen proven bytes, even if the destination is a YMM register. -/
+theorem broadcast128_bound {maxRid globals a rid len wr}
+    (cap : AbsState.regCaps a .rdi = .sliceRegion rid len 1 wr)
+    (ok : checkVecAccess maxRid globals a false false
+      ⟨⟨some .rdi, none, 1, 0, none, .w64⟩, .w128⟩ = true) :
+    16 ≤ (a.getInterval len).lo.toNat := by
+  simp [checkVecAccess, VecMem.stack, VecWidth.bytes, checkAccessBytes, cap,
+    Core.elements] at ok
+  exact ok.2
+
 def vecStorePost (a : AbsState) (m : VecMem) : AbsState :=
   if m.stack then { a with slots := a.slots.filter (fun q => m.disjoint a.spDelta q.off) }
   else a

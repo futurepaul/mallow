@@ -29,6 +29,7 @@ inductive VecLoadOp where
   | vmovdqu8 | vmovdqu32 | vmovdqu64 | vmovdqa32 | vmovdqa64
   | movss | movsd | vmovsd
   | vpmovsxbd | vpmovsxbw | vcvtph2ps | vcvtdq2ps | vcvtps2dq | vsqrtps
+  | vbroadcasti128
   deriving BEq, Repr
 
 inductive VecStoreOp where
@@ -55,6 +56,7 @@ inductive VecRROp where
   | vmovups | vmovaps | vbroadcastss
   | vmovdqu8 | vmovdqu32 | vmovdqu64 | vmovdqa32 | vmovdqa64
   | vpmovsxbd | vpmovsxbw | vcvtph2ps | vcvtdq2ps | vcvtps2dq | vsqrtps | vpabsb | vpmovdb
+  | vpmovsxwd | vpmovzxwd
   deriving BEq, Repr
 
 inductive VecRRROp where
@@ -69,6 +71,11 @@ inductive VecRRROp where
   | vdivss | vmovss | vmovsd
   | vpdpbusd | vpsignb | vdivps | vpackssdw | vpacksswb | vpermd
   | vpsllw | vpsrlw | vpmullw | vpackuswb | vpcmpgtb | vpcmpgtd | vaddpd
+  | vpunpcklwd | vpunpckhwd | vpunpckldq | vpunpckhdq | vpunpcklqdq | vpunpckhqdq
+  | vpackusdw | vpmulhrsw | vpmulhuw | vpmulhw | vpmuludq | vpavgb
+  | vpaddsw | vpaddusb | vpsubsw | vpsubusb | vpmaxsb | vpminsb
+  | vpminuw | vphaddd | vpsignw | vpsllvd | vpsravd | vpsrlvd
+  | vpsraw
   deriving BEq, Repr
 
 /-- Unaligned reads with a register left operand, including VNNI m32bcst. -/
@@ -85,6 +92,11 @@ inductive VecMemAluOp where
 inductive VecRRIOp where
   | vpshufd | vextracti128 | vpslld | vpsrld | vpsrad | vpsllw | vpsrlw | vpsraw
   | vextracti64x4
+  | vpermq | vpshuflw | vpslldq | vpsrldq | vpsrlq
+  deriving BEq, Repr
+
+inductive VecRRRIOp where
+  | vpalignr | vpblendd | vpblendw | vperm2i128 | vinserti128
   deriving BEq, Repr
 
 inductive FenceOp where
@@ -127,6 +139,8 @@ inductive VecPureOp where
   | rr (op : VecRROp) (dst src : VecOperand)
   | rrr (op : VecRRROp) (dst lhs rhs : VecOperand)
   | rri (op : VecRRIOp) (dst src : VecOperand) (imm : UInt8)
+  | rrri (op : VecRRRIOp) (dst lhs rhs : VecOperand) (imm : UInt8)
+  | vpblendvb (dst lhs rhs mask : VecOperand)
   deriving BEq, Repr
 
 inductive CallArg where
@@ -259,7 +273,8 @@ def vecLoadOpWire := wireType% VecLoadOp byte [
   12:vmovss(), 13:vmovups(), 14:vmovaps(), 15:vbroadcastss(),
   16:vmovdqu8(), 17:vmovdqu32(), 18:vmovdqu64(), 19:vmovdqa32(), 20:vmovdqa64(),
   21:movss(), 22:movsd(), 23:vmovsd(),
-  24:vpmovsxbd(), 25:vpmovsxbw(), 26:vcvtph2ps(), 27:vcvtdq2ps(), 28:vcvtps2dq(), 29:vsqrtps()]
+  24:vpmovsxbd(), 25:vpmovsxbw(), 26:vcvtph2ps(), 27:vcvtdq2ps(), 28:vcvtps2dq(), 29:vsqrtps(),
+  30:vbroadcasti128()]
 instance : WireField VecLoadOp := vecLoadOpWire.asField
 
 def vecStoreOpWire := wireType% VecStoreOp byte [
@@ -285,7 +300,8 @@ def vecRROpWire := wireType% VecRROp byte [
   6:vpbroadcastq(), 7:vpmovzxbd(), 8:vpmovzxbw(), 9:vptest(), 10:vpabsw(),
   11:vmovups(), 12:vmovaps(), 13:vbroadcastss(),
   14:vmovdqu8(), 15:vmovdqu32(), 16:vmovdqu64(), 17:vmovdqa32(), 18:vmovdqa64(),
-  19:vpmovsxbd(), 20:vpmovsxbw(), 21:vcvtph2ps(), 22:vcvtdq2ps(), 23:vcvtps2dq(), 24:vsqrtps(), 25:vpabsb(), 26:vpmovdb()]
+  19:vpmovsxbd(), 20:vpmovsxbw(), 21:vcvtph2ps(), 22:vcvtdq2ps(), 23:vcvtps2dq(), 24:vsqrtps(), 25:vpabsb(), 26:vpmovdb(),
+  27:vpmovsxwd(), 28:vpmovzxwd()]
 instance : WireField VecRROp := vecRROpWire.asField
 
 def vecRRROpWire := wireType% VecRRROp byte [
@@ -300,13 +316,22 @@ def vecRRROpWire := wireType% VecRRROp byte [
   44:vpandd(), 45:vpord(), 46:vpxord(),
   47:vdivss(), 48:vmovss(), 49:vmovsd(),
   50:vpdpbusd(), 51:vpsignb(), 52:vdivps(), 53:vpackssdw(), 54:vpacksswb(), 55:vpermd(),
-  56:vpsllw(), 57:vpsrlw(), 58:vpmullw(), 59:vpackuswb(), 60:vpcmpgtb(), 61:vpcmpgtd(), 62:vaddpd()]
+  56:vpsllw(), 57:vpsrlw(), 58:vpmullw(), 59:vpackuswb(), 60:vpcmpgtb(), 61:vpcmpgtd(), 62:vaddpd(),
+  63:vpunpcklwd(), 64:vpunpckhwd(), 65:vpunpckldq(), 66:vpunpckhdq(), 67:vpunpcklqdq(),
+  68:vpunpckhqdq(), 69:vpackusdw(), 70:vpmulhrsw(), 71:vpmulhuw(), 72:vpmulhw(),
+  73:vpmuludq(), 74:vpavgb(), 75:vpaddsw(), 76:vpaddusb(), 77:vpsubsw(),
+  78:vpsubusb(), 79:vpmaxsb(), 80:vpminsb(), 81:vpminuw(), 82:vphaddd(),
+  83:vpsignw(), 84:vpsllvd(), 85:vpsravd(), 86:vpsrlvd(), 87:vpsraw()]
 instance : WireField VecRRROp := vecRRROpWire.asField
 
 def vecRRIOpWire := wireType% VecRRIOp byte [
   0:vpshufd(), 1:vextracti128(), 2:vpslld(), 3:vpsrld(), 4:vpsrad(), 5:vpsllw(), 6:vpsrlw(), 7:vpsraw(),
-  8:vextracti64x4()]
+  8:vextracti64x4(), 9:vpermq(), 10:vpshuflw(), 11:vpslldq(), 12:vpsrldq(), 13:vpsrlq()]
 instance : WireField VecRRIOp := vecRRIOpWire.asField
+
+def vecRRRIOpWire := wireType% VecRRRIOp byte [
+  0:vpalignr(), 1:vpblendd(), 2:vpblendw(), 3:vperm2i128(), 4:vinserti128()]
+instance : WireField VecRRRIOp := vecRRRIOpWire.asField
 
 def vecMemAluOpWire := wireType% VecMemAluOp byte [
   0:vpaddb(), 1:vpaddw(), 2:vpaddd(), 3:vpsubb(), 4:vpsubw(), 5:vpsubd(), 6:vpand(),
@@ -351,8 +376,48 @@ def vecPureOpWire := wireType% VecPureOp byte [
   0:vzeroupper(),
   1:rr(op, dst, src),
   2:rrr(op, dst, lhs, rhs),
-  3:rri(op, dst, src, imm), 4:sse(op, dst, src)]
+  3:rri(op, dst, src, imm), 4:sse(op, dst, src),
+  5:rrri(op, dst, lhs, rhs, imm), 6:vpblendvb(dst, lhs, rhs, mask)]
 instance : WireField VecPureOp := vecPureOpWire.asField
+
+/-- Single-byte opcode tags emitted by the schema must decode back to the
+    same typed operation, consuming exactly one byte. -/
+def tagRoundtrip {α : Type} (t : WireType α) (op : α) : Prop :=
+  let b := ByteArray.mk #[(t.tagOf op).toUInt8]
+  t.asField.read.run ⟨b, 0⟩ = some (op, ⟨b, 1⟩)
+
+theorem VecRRRIOp.tag_roundtrip (op : VecRRRIOp) : tagRoundtrip vecRRRIOpWire op := by
+  cases op <;> rfl
+
+theorem VecRRIOp.tag_roundtrip (op : VecRRIOp) : tagRoundtrip vecRRIOpWire op := by
+  cases op <;> rfl
+
+theorem VecRROp.tag_roundtrip (op : VecRROp) : tagRoundtrip vecRROpWire op := by
+  cases op <;> rfl
+
+theorem VecLoadOp.tag_roundtrip (op : VecLoadOp) : tagRoundtrip vecLoadOpWire op := by
+  cases op <;> rfl
+
+set_option maxHeartbeats 2000000 in
+theorem VecRRROp.tag_roundtrip (op : VecRRROp) : tagRoundtrip vecRRROpWire op := by
+  cases op <;> rfl
+
+/-- Exercise both four-operand wire layouts, including the XMM view
+    and every possible immediate or mask register. -/
+theorem VecPureOp.rrri_roundtrip (op : VecRRRIOp) (imm : UInt8) :
+    let rhs : VecOperand := ⟨.v11, if op == .vinserti128 then .w128 else .w256⟩
+    let ins := VecPureOp.rrri op ⟨.v9, .w256⟩ ⟨.v10, .w256⟩ rhs imm
+    let b := ByteArray.mk #[(vecPureOpWire.tagOf ins).toUInt8, (vecRRRIOpWire.tagOf op).toUInt8,
+      9, 1, 10, 1, 11, (vecWidthWire.tagOf rhs.w).toUInt8, imm]
+    vecPureOpWire.asField.read.run ⟨b, 0⟩ = some (ins, ⟨b, 9⟩) := by
+  cases op <;> rfl
+
+theorem VecPureOp.vpblendvb_roundtrip (mask : VecReg) :
+    let ins := VecPureOp.vpblendvb ⟨.v9, .w256⟩ ⟨.v10, .w256⟩ ⟨.v11, .w256⟩ ⟨mask, .w256⟩
+    let b := ByteArray.mk #[(vecPureOpWire.tagOf ins).toUInt8, 9, 1, 10, 1, 11, 1,
+      (vecRegWire.tagOf mask).toUInt8, 1]
+    vecPureOpWire.asField.read.run ⟨b, 0⟩ = some (ins, ⟨b, 9⟩) := by
+  cases mask <;> rfl
 
 def callArgWire := wireType% CallArg byte [
   0:scalar(),
@@ -433,7 +498,7 @@ def machSchema : List WireSchema := [
   maskRegWire.schema, maskWidthWire.schema, regWire.schema, widthWire.schema, aluOpWire.schema, condWire.schema, vecRegWire.schema,
   vecWidthWire.schema, scalarOpWire.schema, vecLoadOpWire.schema, vecStoreOpWire.schema,
   gprToVecOpWire.schema, vecToGprOpWire.schema, vecRROpWire.schema, vecRRROpWire.schema,
-  vecRRIOpWire.schema, vecMemAluOpWire.schema, fenceOpWire.schema, vecOperandWire.schema, addressWire.schema,
+  vecRRIOpWire.schema, vecRRRIOpWire.schema, vecMemAluOpWire.schema, fenceOpWire.schema, vecOperandWire.schema, addressWire.schema,
   memWire.schema, vecMemWire.schema, sseOpWire.schema, vecPureOpWire.schema, callArgWire.schema, machInsnWire.schema]
 
 def machWireMagic : UInt32 := 0x314d574d -- "MWM1", little endian
@@ -579,7 +644,8 @@ def MachInsn.toInsn (ins : MachInsn) (calleeName : String := "") : Insn :=
   | .vecPure (.sse op d s) =>
     if op == .ucomiss || op == .ucomisd then .ucomis (op == .ucomisd) d.index s.index else .vecPure
   | .vecPure (.rr op _ _) => if op == .vptest then .vecPtest false none else .vecPure
-  | .vecPure .vzeroupper | .vecPure (.rrr ..) | .vecPure (.rri ..) => .vecPure
+  | .vecPure .vzeroupper | .vecPure (.rrr ..) | .vecPure (.rri ..)
+  | .vecPure (.rrri ..) | .vecPure (.vpblendvb ..) => .vecPure
   | .vecPtestMem _ m => .vecPtest false (some m.toMem)
 
 namespace Mach
@@ -615,7 +681,15 @@ def VecOperand.vex (v : VecOperand) := v.number < 16 && v.w != .w512
 /-- Shifts by a register read the low 64 bits of an XMM count, even
     when the data operands are YMM or ZMM. -/
 def VecRRROp.countShift : VecRRROp → Bool
-  | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw => true
+  | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw | .vpsraw => true
+  | _ => false
+
+/-- Keep the established VEX3 bytes for older kernels. These packed video
+    operations opt in to the short prefix where the register bank permits. -/
+def VecRRROp.compactVex : VecRRROp → Bool
+  | .vpunpcklwd | .vpunpckhwd | .vpunpckldq | .vpunpckhdq | .vpunpcklqdq | .vpunpckhqdq
+  | .vpmulhuw | .vpmulhw | .vpmuludq | .vpavgb | .vpaddsw | .vpaddusb | .vpsubsw | .vpsubusb
+  | .vpsllw | .vpsrlw | .vpsraw | .vpmullw | .vpackuswb | .vpcmpgtb | .vpcmpgtd => true
   | _ => false
 
 /-- Operations whose three-register form also exists in EVEX.VL. -/
@@ -623,7 +697,7 @@ def VecRRROp.evexOK : VecRRROp → Bool
   | .vpaddb | .vpaddw | .vpaddd | .vpsubb | .vpsubd | .vpmaddwd | .vpmaxsd | .vpminsd
   | .vaddps | .vsubps | .vmulps | .vminps | .vmaxps | .vfmadd231ps
   | .vpdpbusd | .vpmulld | .vpmaddubsw | .vpshufb | .vdivps | .vpermd
-  | .vpackssdw | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw => true
+  | .vpackssdw | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw | .vpsraw => true
   | _ => false
 
 def VecRRROp.widthOK (op : VecRRROp) (w : VecWidth) : Bool :=
@@ -642,6 +716,7 @@ def VecLoadOp.valid (op : VecLoadOp) (a : Bool) (w : VecWidth) (n : UInt8) : Boo
   | .vpmovzxbd | .vpmovsxbd => n == w.bytes / 4
   | .vpmovzxbw | .vpmovsxbw | .vcvtph2ps => n == w.bytes / 2
   | .vcvtdq2ps | .vcvtps2dq | .vsqrtps => n == w.bytes
+  | .vbroadcasti128 => w == .w256 && n == 16
   | .vpbroadcastb => n == 1
   | .vpbroadcastw => w != .w512 && n == 2
   | .vbroadcastss | .vpbroadcastd => n == 4
@@ -675,6 +750,7 @@ def VecPureOp.valid : VecPureOp → Bool
   | .rr op d s =>
     match op with
     | .vpmovdb => d.w == .w128 && s.w == .w512
+    | .vpmovsxwd | .vpmovzxwd => d.vex && s.vex && s.w == .w128
     | .vpabsb => d.vex && s.vex && d.w == s.w
     | .vcvtdq2ps | .vcvtps2dq | .vsqrtps => d.w == s.w
     | .vpmovsxbd | .vpmovzxbd => s.w == .w128
@@ -693,7 +769,16 @@ def VecPureOp.valid : VecPureOp → Bool
     match op with
     | .vextracti64x4 => d.w == .w256 && s.w == .w512 && n <= 1
     | .vextracti128 => d.vex && s.vex && d.w == .w128 && s.w == .w256
+    | .vpermq => d.vex && s.vex && d.w == .w256 && s.w == .w256
+    | .vpshuflw | .vpslldq | .vpsrldq | .vpsrlq => d.vex && s.vex && d.w == s.w
     | .vpshufd | .vpslld | .vpsrld | .vpsrad | .vpsllw | .vpsrlw | .vpsraw => d.w == s.w
+  | .rrri op d l r _ =>
+    d.vex && l.vex && r.vex && d.w == l.w && match op with
+    | .vinserti128 => d.w == .w256 && r.w == .w128
+    | .vperm2i128 => d.w == .w256 && r.w == .w256
+    | .vpalignr | .vpblendd | .vpblendw => d.w == r.w
+  | .vpblendvb d l r m =>
+    d.vex && l.vex && r.vex && m.vex && d.w == l.w && d.w == r.w && d.w == m.w
 
 def CallArg.valid : CallArg → Bool
   | .scalar => true
@@ -764,6 +849,19 @@ def MachInsn.wellFormed (ins : MachInsn) : Bool :=
       (m.bytes == d.w.bytes || (op == .vpdpbusd && d.w == .w512 && m.bytes == 4)) &&
       op.rrr.widthOK d.w && (d.w == .w512 || op.rrr.evexOK || (d.vex && l.vex))
   | .vecPtestMem v m => v.vex && m.addr.valid && v.w.bytes == m.bytes
+
+/-- A valid broadcast always projects to a 16-byte read, regardless of any
+    size or alignment claimed by the wire producer. -/
+theorem MachInsn.vbroadcasti128_projection {a d m}
+    (h : (MachInsn.vecLoad .vbroadcasti128 a d m).wellFormed = true) (name : String) :
+    (MachInsn.vecLoad .vbroadcasti128 a d m).toInsn name =
+      .vecLoad false ⟨m.addr.toMem .w64, .w128⟩ := by
+  simp only [MachInsn.wellFormed, Bool.and_eq_true] at h
+  have hv := h.2.2
+  simp [Mach.VecLoadOp.valid] at hv
+  obtain ⟨ha, _, hn⟩ := hv
+  change a = false at ha
+  simp [MachInsn.toInsn, Mach.VecMem.toMem, ha, hn]
 
 theorem Mach.VecLoadOp.vpmovsxbd_size {a w n} (h : Mach.VecLoadOp.vpmovsxbd.valid a w n = true) :
     n = w.bytes / 4 := by simp [Mach.VecLoadOp.valid] at h; exact h.2

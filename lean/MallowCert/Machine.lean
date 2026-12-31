@@ -727,6 +727,14 @@ def vecReadable (s : MachineState) (maxRid : Nat) (aligned : Bool) (m : VecMem) 
 def MachineState.vecStep (s : MachineState) : MachineState :=
   { s with pc := s.pc+1, vregs := (s.vecOracle s.vecCount).bank, vecCount := s.vecCount+1 }
 
+/-- Integer SIMD, including blends with a fourth vector register, consumes
+    one oracle result without changing flags, masks, addresses or memory. -/
+theorem MachineState.vecStep_effects (s : MachineState) :
+    s.vecStep.vregs = (s.vecOracle s.vecCount).bank ∧
+    s.vecStep.regs = s.regs ∧ s.vecStep.flags = s.flags ∧
+    s.vecStep.kregs = s.kregs ∧ s.vecStep.mem = s.mem :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 def MachineState.kmov (s : MachineState) (w : MaskWidth) (k : MaskReg) (r : Reg) : MachineState :=
   { s with pc := s.pc+1, kregs := fun i =>
       if i == k.index then readBits w.width (s.regs.get r) else s.kregs i }

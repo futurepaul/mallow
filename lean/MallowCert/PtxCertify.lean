@@ -76,6 +76,9 @@ def Safe (m : PtxModule) (a : Launch) : Event → Prop
     addr % 4 = 0 ∧ addr + 4 < 2^64 ∧
       ∃ b ∈ a.buffers, b.writable = true ∧ b.base ≤ addr ∧ addr + 4 ≤ b.base + b.bytes
   | .divide d overflow => d ≠ 0 ∧ overflow = false
+  | .gather _ addr =>
+    addr % 16 = 0 ∧ addr + 16 < 2^64 ∧ ∃ name size, (name,size) ∈ m.shared ∧
+      a.sharedBase name ≤ addr ∧ addr + 16 ≤ a.sharedBase name + size
   | .sync .. | .localOp => True
 
 def tidRange (n : Nat) := Interval.range 0#64 (BitVec.ofNat 64 (n-1))
@@ -122,6 +125,11 @@ def wellFormed (m : PtxModule) : PtxInsn → Bool
   | .atom op d addr args =>
     m.regType addr == some .u64 && m.hasWord (.reg d) &&
     args.length == op.arity && args.all m.hasWord
+  | .mma op d a b c =>
+    d.length == 4 && a.length == op.words.1 && b.length == op.words.2 && c.length == 4 &&
+    (d ++ a ++ b ++ c).all fun r => m.hasWord (.reg r)
+  | .ldmatrix ds addr =>
+    m.regType addr == some .u64 && ds.length == 4 && ds.all fun r => m.hasWord (.reg r)
   | .param t d name => m.params.contains (t,name) && m.regType d == some t
   | .setp _cmp _ty d x y => m.regType d == some .pred && m.hasArg x && m.hasArg y
   | .alu op t d args =>
@@ -180,12 +188,13 @@ theorem const_val {x : Term} (h : x.const) {u v : Input} (same : u.launch = v.la
   unfold Term.val
   induction x <;> simp_all [Term.const,Term.eval]
 
-def common (u : Input) : Input := {u.real with tid := 0}
+/-- What all lanes of a group share, including the counters of shared loops. -/
+def common (u : Input) : Input := {u with tid := 0, ghosts := fun _ _ => 0}
 
 theorem uniform_val {x : Term} (h : x.uniform) (u : Input) :
     x.val (common u) = x.val u := by
   unfold Term.val
-  induction x <;> simp_all [Term.uniform,Term.eval,common,Input.real]
+  induction x <;> simp_all [Term.uniform,Term.eval,common]
 
 def narrow : Term → Term
   | .num n => .num (n % 2^32)
@@ -201,7 +210,7 @@ theorem narrow_known (x : Term) : (narrow x).known = x.known := by
 
 def substTerm (s : Symbols) : Term → Term
   | .reg r => s r
-  | .idx .. | .sym .. | .load .. => .num 0
+  | .idx .. | .sym .. | .load .. | .round .. => .num 0
   | .tri op x y z => .tri op (substTerm s x) (substTerm s y) (substTerm s z)
   | .low x => narrow (substTerm s x)
   | .bin op x y => .bin op (substTerm s x) (substTerm s y)
@@ -389,6 +398,81 @@ theorem buffer_facts {m p u} (v : Valid m p u) {b} (hb : b ∈ p.buffers) :
 
 theorem test_true {P : Prop} [Decidable P] (h : (if P then 1 else 0 : Nat) ≠ 0) : P := by
   split at h <;> simp_all
+
+/-- The low two bits of an index are zero. A loop counter keeps the residue of
+    its first value modulo a step that is a multiple of four. -/
+def quad (path : Path) : Term → Bool
+  | .num n => n % 4 == 0
+  | .idx .. => true
+  | .low x => quad path x || path.any fun
+    | .bin .eq (.bin .rem32 y (.num n)) (.bin .rem32 first (.num k)) =>
+      y == .low x && n == k && n % 4 == 0 && n < 2^32 && aligned4 first
+    | _ => false
+  | .bin .add32 x y | .bin .sub32 x y | .bin .bor x y => quad path x && quad path y
+  | .bin .mul32 x y | .bin .band x y => quad path x || quad path y
+  | .bin .shl x (.num n) => 2 ≤ n || quad path x
+  | _ => false
+
+theorem quad_sound {u path} (h : Holds u path) (x : Term) (ok : quad path x) : x.val u % 4 = 0 := by
+  induction x using quad.induct
+  case case10 => unfold quad at ok; split at ok <;> simp_all
+  all_goals rw [quad] at ok
+  case case1 n => exact beq_iff_eq.mp ok
+  case case2 => simp [Term.val,Term.eval]
+  case case3 x ih =>
+    rcases Bool.or_eq_true_iff.mp ok with ok | ok
+    · have := ih ok
+      change x.val u % 2^32 % 4 = 0
+      omega
+    · obtain ⟨t,ht,ok⟩ := List.any_eq_true.mp ok
+      split at ok <;> try contradiction
+      rename_i y n first k
+      simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
+      obtain ⟨⟨⟨⟨rfl,rfl⟩,four⟩,small⟩,al⟩ := ok
+      have eq : x.val u % 2^32 % 2^32 % (n % 2^32) = first.val u % 2^32 % (n % 2^32) := test_true (h _ ht)
+      have al := aligned_sound u first al
+      have dvd : 4 ∣ n := Nat.dvd_of_mod_eq_zero four
+      rw [Nat.mod_mod,Nat.mod_eq_of_lt small] at eq
+      have e := congrArg (· % 4) eq
+      simp only [Nat.mod_mod_of_dvd _ dvd] at e
+      change x.val u % 2^32 % 4 = 0
+      omega
+  case case4 x y ih jh | case5 x y ih jh =>
+    obtain ⟨hx,hy⟩ := Bool.and_eq_true_iff.mp ok
+    have := ih hx
+    have := jh hy
+    simp only [Term.val,Term.eval,Bin.eval] at *
+    omega
+  case case6 x y ih jh =>
+    obtain ⟨hx,hy⟩ := Bool.and_eq_true_iff.mp ok
+    have hx := ih hx
+    have hy := jh hy
+    change (x.val u ||| y.val u) % 2^32 % 4 = 0
+    rw [Nat.mod_mod_of_dvd _ (by decide),show 4 = 2^2 from rfl,Nat.or_mod_two_pow]
+    simp only [show 2^2 = 4 from rfl,hx,hy]
+    rfl
+  case case7 x y ih jh =>
+    change x.val u * y.val u % 2^32 % 4 = 0
+    rw [Nat.mod_mod_of_dvd _ (by decide),Nat.mul_mod]
+    rcases Bool.or_eq_true_iff.mp ok with ok | ok
+    · simp [ih ok]
+    · simp [jh ok]
+  case case8 x y ih jh =>
+    change (x.val u &&& y.val u) % 2^32 % 4 = 0
+    rw [Nat.mod_mod_of_dvd _ (by decide),show 4 = 2^2 from rfl,Nat.and_mod_two_pow]
+    simp only [show 2^2 = 4 from rfl]
+    rcases Bool.or_eq_true_iff.mp ok with ok | ok
+    · simp [ih ok]
+    · simp [jh ok]
+  case case9 x n ih =>
+    change (x.val u <<< min 32 n) % 2^32 % 4 = 0
+    rw [Nat.mod_mod_of_dvd _ (by decide),Nat.shiftLeft_eq,Nat.mul_mod]
+    rcases Bool.or_eq_true_iff.mp ok with ok | ok
+    · have : 2 ≤ min 32 n := by have := of_decide_eq_true ok; omega
+      have : 4 ∣ 2 ^ min 32 n := Nat.pow_dvd_pow 2 this
+      rw [Nat.mod_eq_zero_of_dvd this]
+      simp
+    · simp [ih ok]
 
 def word : Term → Bool
   | .num n => n < 2^32
@@ -589,7 +673,7 @@ theorem byte_sound {u path i limit} (h : Holds u path) (ok : byteOK path i limit
     word arrays permit one access to span four consecutive elements. -/
 def extentOK (path : Path) (i limit : Term) (stride offset width : Nat) : Bool :=
   (fieldOK stride offset width && (covers path i limit 1 || rectOK path i limit)) ||
-  (stride == 4 && offset == 0 && width == 16 && aligned4 i && covers path i limit 4) ||
+  (stride == 4 && offset == 0 && width == 16 && quad path i && covers path i limit 4) ||
   (stride == 1 && offset == 0 && width == 1 && byteOK path i limit)
 
 theorem field_sound {i limit base stride offset width : Nat} (al : base % 16 = 0)
@@ -614,7 +698,7 @@ theorem extent_sound {u path i limit stride offset width base} (h : Holds u path
   rcases ok with (⟨hf,hc|hr⟩|⟨⟨⟨⟨rfl,rfl⟩,rfl⟩,ha⟩,hc⟩)|⟨⟨⟨rfl,rfl⟩,rfl⟩,hb⟩
   · exact field_sound al (covers_sound h hc) hf
   · exact field_sound al (rect_sound h hr) hf
-  · have := aligned_sound u _ ha
+  · have := quad_sound h _ ha
     have := covers_sound h hc
     omega
   · have := byte_sound h hb
@@ -773,10 +857,161 @@ theorem shared_limit_sound {m p u path x n} (v : Valid m p u) (h : Holds u path)
     simp [Term.val,Term.eval,Bin.eval,Nat.shiftRight_eq_div_pow] at *
     <;> omega
 
+def lesser : Option Nat → Option Nat → Option Nat
+  | some a,some b => some (min a b)
+  | some a,none | none,some a => some a
+  | none,none => none
+
+theorem lesser_sound {v : Nat} {a b : Option Nat} (ha : ∀ n, a = some n → v ≤ n)
+    (hb : ∀ n, b = some n → v ≤ n) : ∀ n, lesser a b = some n → v ≤ n := by
+  intro n h
+  cases a <;> cases b <;> simp_all [lesser]
+  omega
+
+/-- The best literal bound of `x` among the branch facts. -/
+def factual (path : Path) (x : Term) : Option Nat :=
+  path.foldl (fun best f => lesser best (match f with
+    | .bin .lt y (.num n) => if y == x then some (n-1) else none
+    | .bin .le y (.num n) | .bin .eq y (.num n) => if y == x then some n else none
+    | _ => none)) none
+
+theorem factual_sound {u path} (h : Holds u path) (x : Term) :
+    ∀ n, factual path x = some n → x.val u ≤ n := by
+  unfold factual
+  suffices all : ∀ (best : Option Nat), (∀ n, best = some n → x.val u ≤ n) →
+      ∀ n, path.foldl _ best = some n → x.val u ≤ n from all none (by simp)
+  induction path with
+  | nil => exact fun _ hb => hb
+  | cons f fs ih =>
+    intro best hb
+    rw [List.foldl_cons]
+    refine ih (fun _ m => h _ (List.mem_cons_of_mem _ m)) _ (lesser_sound hb fun n hn => ?_)
+    have hf := h f (by simp)
+    split at hn <;> try contradiction
+    all_goals
+      split at hn <;> try contradiction
+      rename_i hy
+      cases beq_iff_eq.mp hy
+      cases Option.some.inj hn
+      have := test_true hf
+      simp only [Term.val,Term.eval] at this ⊢
+      omega
+
+/-- A literal upper bound of an index, from its lane, masks and shifts, and
+    from the guards of enclosing branches and loops. -/
+def upper (m : PtxModule) (path : Path) : Term → Option Nat
+  | .num n => some n
+  | .tid => some (m.threads - 1)
+  | .low x => lesser (lesser (upper m path x) (some (2^32-1))) (factual path (.low x))
+  | .bin op x y =>
+    let a := upper m path x
+    let b := upper m path y
+    let both := fun f : Nat → Nat → Nat => a.bind fun i => b.map (f i)
+    let bound := match op,y with
+      | .add32,_ | .add64,_ => both (· + ·)
+      | .mul32,_ | .mul64,_ | .wide,_ => both (· * ·)
+      | .band,_ | .min32,_ => lesser a b
+      | .shl,.num k => a.map (· * 2^(min 32 k))
+      | .shr,.num k => a.map (· / 2^(min 32 k))
+      | .div32,.num k => if k < 2^32 then a.map (· / k) else none
+      | .rem32,.num k => if 0 < k && k < 2^32 then lesser a (some (k-1)) else a
+      | _,_ => none
+    lesser bound (factual path (.bin op x y))
+  | _ => none
+
+theorem upper_sound {m p u path} (v : Valid m p u) (h : Holds u path) (x : Term) :
+    ∀ n, upper m path x = some n → x.val u ≤ n := by
+  induction x with
+  | num k => intro n e; cases Option.some.inj e; exact Nat.le_refl _
+  | tid =>
+    intro n e
+    cases Option.some.inj e
+    have := v.tid
+    simp only [Term.val,Term.eval]
+    omega
+  | low x ih =>
+    refine lesser_sound (lesser_sound (fun n e => ?_) fun n e => ?_) (factual_sound h _)
+    · exact Nat.le_trans (Nat.mod_le ..) (ih n e)
+    · cases Option.some.inj e
+      change x.val u % 2^32 ≤ _
+      omega
+  | bin op x y ih jh =>
+    refine lesser_sound (fun n e => ?_) (factual_sound h _)
+    have both {f : Nat → Nat → Nat} (e : ((upper m path x).bind fun i => (upper m path y).map (f i)) = some n) :
+        ∃ i j, x.val u ≤ i ∧ y.val u ≤ j ∧ f i j = n := by
+      obtain ⟨i,hi,e⟩ := Option.bind_eq_some_iff.mp e
+      obtain ⟨j,hj,e⟩ := Option.map_eq_some_iff.mp e
+      exact ⟨i,j,ih i hi,jh j hj,e⟩
+    change op.eval (x.val u) (y.val u) ≤ n
+    dsimp only at e
+    split at e
+    · obtain ⟨i,j,hi,hj,rfl⟩ := both e
+      exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add hi hj)
+    · obtain ⟨i,j,hi,hj,rfl⟩ := both e
+      exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add hi hj)
+    · obtain ⟨i,j,hi,hj,rfl⟩ := both e
+      exact Nat.le_trans (Nat.mod_le ..) (Nat.mul_le_mul hi hj)
+    · obtain ⟨i,j,hi,hj,rfl⟩ := both e
+      exact Nat.le_trans (Nat.mod_le ..) (Nat.mul_le_mul hi hj)
+    · obtain ⟨i,j,hi,hj,rfl⟩ := both e
+      exact Nat.mul_le_mul (Nat.le_trans (Nat.mod_le ..) hi) (Nat.le_trans (Nat.mod_le ..) hj)
+    · refine lesser_sound (v := (x.val u &&& y.val u) % 2^32) (fun k ek => ?_) (fun k ek => ?_) n e
+      · exact Nat.le_trans (Nat.mod_le ..) (Nat.le_trans Nat.and_le_left (ih k ek))
+      · exact Nat.le_trans (Nat.mod_le ..) (Nat.le_trans Nat.and_le_right (jh k ek))
+    · refine lesser_sound (v := min (x.val u % 2^32) (y.val u % 2^32)) (fun k ek => ?_) (fun k ek => ?_) n e
+      · exact Nat.le_trans (Nat.min_le_left ..) (Nat.le_trans (Nat.mod_le ..) (ih k ek))
+      · exact Nat.le_trans (Nat.min_le_right ..) (Nat.le_trans (Nat.mod_le ..) (jh k ek))
+    · obtain ⟨i,hi,rfl⟩ := Option.map_eq_some_iff.mp e
+      change (x.val u <<< _) % 2^32 ≤ _
+      rw [Nat.shiftLeft_eq]
+      exact Nat.le_trans (Nat.mod_le ..) (Nat.mul_le_mul_right _ (ih i hi))
+    · obtain ⟨i,hi,rfl⟩ := Option.map_eq_some_iff.mp e
+      change (x.val u % 2^32) >>> _ ≤ _
+      rw [Nat.shiftRight_eq_div_pow]
+      exact Nat.div_le_div_right (Nat.le_trans (Nat.mod_le ..) (ih i hi))
+    · split at e <;> try contradiction
+      rename_i k small
+      obtain ⟨i,hi,rfl⟩ := Option.map_eq_some_iff.mp e
+      change x.val u % 2^32 / (k % 2^32) ≤ _
+      rw [Nat.mod_eq_of_lt small]
+      exact Nat.div_le_div_right (Nat.le_trans (Nat.mod_le ..) (ih i hi))
+    · rename_i k
+      have le : x.val u % 2^32 % (k % 2^32) ≤ x.val u :=
+        Nat.le_trans (Nat.mod_le ..) (Nat.mod_le ..)
+      change x.val u % 2^32 % (k % 2^32) ≤ n
+      split at e
+      · rename_i hk
+        simp only [Bool.and_eq_true,decide_eq_true_eq] at hk
+        refine lesser_sound (fun j ej => Nat.le_trans le (ih j ej)) (fun j ej => ?_) n e
+        cases Option.some.inj ej
+        have := Nat.mod_lt (x.val u % 2^32) (show 0 < k % 2^32 by omega)
+        omega
+      · exact Nat.le_trans le (ih n e)
+    · contradiction
+  | _ => intro n e; contradiction
+
+/-- A word, or an aligned row of four, whose largest offset is inside. -/
+def boundedOK (m : PtxModule) (path : Path) (i : Term) (width size : Nat) : Bool :=
+  (upper m path i).any fun n =>
+    (width == 4 && n*4 + 4 ≤ size) || (width == 16 && quad path i && n/4*16 + 16 ≤ size)
+
+theorem bounded_sound {m p u path i width size base} (v : Valid m p u) (h : Holds u path)
+    (al : base % 16 = 0) (ok : boundedOK m path i width size) :
+    i.val u * 4 + 0 + width ≤ size ∧ (base + (i.val u * 4 + 0)) % width = 0 := by
+  simp only [boundedOK,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,Option.any_eq_true,
+    decide_eq_true_eq] at ok
+  obtain ⟨n,hn,ok⟩ := ok
+  have := upper_sound v h i n hn
+  rcases ok with ⟨rfl,fit⟩ | ⟨⟨rfl,ha⟩,fit⟩
+  · omega
+  · have := quad_sound h i ha
+    omega
+
 def sharedOK (m : PtxModule) (path : Path) (name : String) (x : Term) (width : Nat) : Bool :=
   m.shared.any fun b => b.1 == name && (
     (width == 4 && (sharedLimit m path x).any fun n => n % 4 == 0 && n + 4 ≤ b.2) ||
-    (elementAt 4 x).any fun e => extentOK path e.1 (.num (b.2/4)) 4 e.2 width)
+    (elementAt 4 x).any fun e => extentOK path e.1 (.num (b.2/4)) 4 e.2 width ||
+      (e.2 == 0 && boundedOK m path e.1 width b.2))
 
 theorem shared_sound {m p u path name x t w} (v : Valid m p u) (h : Holds u path)
     (ok : sharedOK m path name x (PtxType.bytes t)) :
@@ -795,12 +1030,17 @@ theorem shared_sound {m p u path name x t w} (v : Valid m p u) (h : Holds u path
     rw [ht]
     omega
   · obtain ⟨⟨i,c⟩,hi,he⟩ := he
-    obtain ⟨hle,ha⟩ := extent_sound h al he
-    have small : i.val u * 4 + c + t.bytes ≤ size := by
-      simp only [Term.val,Term.eval] at hle ⊢
-      omega
+    have ⟨small,ha⟩ : i.val u * 4 + c + t.bytes ≤ size ∧
+        (u.launch.sharedBase name + (i.val u * 4 + c)) % t.bytes = 0 := by
+      rcases he with he | ⟨rfl,he⟩
+      · obtain ⟨hle,ha⟩ := extent_sound h al he
+        refine ⟨?_,ha⟩
+        simp only [Term.val,Term.eval] at hle ⊢
+        omega
+      · exact bounded_sound v h al he
+    have hle := small
     rw [← element_at_sound u hi (by omega)] at hle ha
-    simp only [Term.val,Term.eval] at hle ha ⊢
+    simp only [Term.val] at hle ha ⊢
     exact ⟨by omega,ha,by cases t <;> decide⟩
 
 def memoryOK (m : PtxModule) (p : PtxPolicy) (path : Path) (sp : Space)
@@ -867,19 +1107,50 @@ theorem div_sound {m : PtxModule} {u s r path t x y} (hr : Models u s r) (hp : H
     rw [subst_sound hr y hk]
     exact ⟨Nat.ne_of_gt this,rfl⟩
 
-/-- Only a uniform branch can choose between different barrier schedules.
-    A loop backedge has no exit schedule of its own. No sync may occur on
-    the way to a backedge, even on just one path through an iteration. -/
+/-- Only a uniform branch can choose between different barrier schedules. The
+    backedge of a loop whose lanes count apart has no schedule of its own, so no
+    sync may occur on the way to it, even on one path through an iteration. A
+    loop whose lanes count together may synchronize: `loop` binds its counter,
+    and `back` returns to the header with the next value of the counter. -/
 inductive Schedule where
   | done
   | sync (pc : Nat) (tail : Schedule)
   | choice (guard : Term) (yes no : Schedule)
+  | back (pc : Nat) (next : Term)
+  | loop (pc : Nat) (start : Term) (body : Schedule)
   deriving DecidableEq, Repr
 
-def Schedule.eval (u : Input) : Schedule → List Nat
+/-- The rounds of a loop from counter `i` on. A round may continue only with a
+    larger 32-bit counter, hence the recursion ends without any fuel. -/
+def turns (f : (Nat → List Nat) → Nat → List Nat) (i : Nat) : List Nat :=
+  f (fun j => if i < j ∧ j < 2^32 then turns f j else []) i
+termination_by 2^32 - i
+
+def Input.turn (u : Input) (pc i : Nat) : Input :=
+  {u with rounds := fun q => if q = pc then i else u.rounds q}
+
+/-- `again pc i` is the schedule from the header `pc` of an enclosing loop on. -/
+def Schedule.eval (u : Input) (again : Nat → Nat → List Nat) : Schedule → List Nat
   | .done => []
-  | .sync pc tail => pc :: tail.eval u
-  | .choice x a b => if x.val (common u) ≠ 0 then a.eval u else b.eval u
+  | .sync pc tail => pc :: tail.eval u again
+  | .choice x a b => if x.val (common u) ≠ 0 then a.eval u again else b.eval u again
+  | .back pc next => again pc (next.val (common u))
+  | .loop pc start body => turns (fun next i => body.eval (u.turn pc i)
+      fun q j => if q = pc then next j else again q j) (start.val (common u))
+
+/-- A schedule depends on the lane in no way. -/
+theorem Schedule.eval_common {u v : Input} (same : common u = common v) (again) (s : Schedule) :
+    s.eval u again = s.eval v again := by
+  induction s generalizing u v again with
+  | done => rfl
+  | sync pc tail ih => simp only [eval,ih same]
+  | choice x a b ih jh => simp only [eval,same,ih same,jh same]
+  | back pc next => simp only [eval,same]
+  | loop pc start body ih =>
+    simp only [eval,same]
+    congr 1
+    funext next i
+    exact ih (u := u.turn pc i) (v := v.turn pc i) (show (common u).turn pc i = (common v).turn pc i by rw [same]) _
 
 /-- One non-atomic global store as the traversal saw it: `width` bytes at
     `offset` in the buffer `name`, under the branch facts of `path`. -/
@@ -898,8 +1169,15 @@ structure Report where
   sites : List Site := []
   deriving Repr
 
-def Report.fits (S : List Site) (u : Input) (again : Nat → List Nat) (goal : List Nat) (r : Report) :=
-  (∀ id ∈ r.back, goal = again id) ∧ (∀ s, r.out = some s → goal = s.eval u) ∧ ∀ s ∈ r.sites, s ∈ S
+/-- The rest of the schedule after a return to an enclosing loop. It is one
+    list where lanes count apart, and depends on the counter otherwise. -/
+structure Cont where
+  again : Nat → List Nat
+  turn : Nat → Nat → List Nat
+
+def Report.fits (S : List Site) (u : Input) (again : Cont) (goal : List Nat) (r : Report) :=
+  (∀ id ∈ r.back, goal = again.again id) ∧ (∀ s, r.out = some s → goal = s.eval u again.turn) ∧
+    ∀ s ∈ r.sites, s ∈ S
 
 def merge (x : Term) (a b : Report) : Option Report :=
   match a.out,b.out with
@@ -938,7 +1216,7 @@ theorem sync_sound {S u again goal pc a b} (hp : pushSync pc a = some b)
     ∃ tail, goal = pc :: tail ∧ a.fits S u again tail := by
   simp [pushSync,guard,Option.bind_eq_some_iff] at hp
   obtain ⟨ha,s,hs,rfl⟩ := hp
-  exact ⟨s.eval u,hf.2.1 _ rfl,by simpa [Report.fits,ha,hs] using hf.2.2⟩
+  exact ⟨s.eval u again.turn,hf.2.1 _ rfl,by simpa [Report.fits,ha,hs] using hf.2.2⟩
 
 /-- Each proof-search step owns one ghost snapshot. A loop rebinds its
     snapshot on every iteration, leaving all enclosing snapshots intact. -/
@@ -952,11 +1230,18 @@ structure Loop where
   /-- A step fixed by the launch. The counter then keeps its entry value
       modulo this step, which tells the counters of two lanes apart. -/
   modulus : Option Term := none
+  /-- All lanes have the same counter in every round, so the body may
+      synchronize. -/
+  turn : Bool := false
+
+def PtxInsn.syncs : PtxInsn → Bool
+  | .barrier | .warp .. | .mma .. | .ldmatrix .. => true
+  | _ => false
 
 def writes : PtxInsn → List PtxReg
   | .param _ d _ | .alu _ _ d _ | .cvt _ _ _ d _ | .setp _ _ d _ _ | .warp _ d _ | .atom _ d _ _ => [d]
   | .unpack x y _ => [x,y]
-  | .mem false _ _ _ ds => ds
+  | .mem false _ _ _ ds | .ldmatrix ds _ | .mma _ ds _ _ _ => ds
   | _ => []
 
 /-- Mark on enqueue so even a cyclic graph takes at most one visit per PC. -/
@@ -975,8 +1260,9 @@ private def reachable (edges : Array (List Nat)) (start : Nat) : Array Bool := I
 /-- Cut edges into the header before walking from entry. A predecessor
     still reachable without the header is not a backedge source. In
     particular, a late nested block can jump backwards to a for-loop's
-    step block without making the step block a loop header. -/
-private def loopWrites (m : PtxModule) (header : Nat) : Option (List PtxReg) := do
+    step block without making the step block a loop header. The flag tells
+    whether an iteration can synchronize. -/
+private def loopWrites (m : PtxModule) (header : Nat) : Option (List PtxReg × Bool) := do
   let mut succ := Array.replicate m.code.size []
   let mut pred := Array.replicate m.code.size []
   for pc in [:m.code.size] do
@@ -997,9 +1283,12 @@ private def loopWrites (m : PtxModule) (header : Nat) : Option (List PtxReg) := 
   guard (pred[header]!.any fun src => forward[src]!)
   let backward := reachable pred header
   let mut dirty := []
+  let mut syncs := false
   for pc in [:m.code.size] do
-    if forward[pc]! && backward[pc]! then dirty := writes m.code[pc]! ++ dirty
-  return dirty
+    if forward[pc]! && backward[pc]! then
+      dirty := writes m.code[pc]! ++ dirty
+      syncs := syncs || m.code[pc]!.syncs
+  return (dirty,syncs)
 
 /-- The step of a loop whose every latch adds the same launch constant. -/
 private def fixedStep (m : PtxModule) (body : Array PtxInsn) (i : PtxReg) (keep : List PtxReg)
@@ -1048,13 +1337,13 @@ def suggest (m : PtxModule) (pc id : Nat) (s : Symbols) : Option Loop := do
     else match ops.find? (fun op => writes op == [lhs]) with
       | some (.cvt .plain .u64 .u32 _ (.reg i)) => some i
       | _ => some lhs
-  let dirty ← loopWrites m pc
+  let (dirty,syncs) ← loopWrites m pc
   let keep := (m.regs.flatMap Prod.snd).filter fun r =>
     !dirty.contains r && (s r).known
-  return ⟨pc,id,i,vector,keep,s,fixedStep m body i keep s⟩
+  return ⟨pc,id,i,vector,keep,s,fixedStep m body i keep s,syncs && !vector && (s i).uniform⟩
 
 def Loop.index (l : Loop) : Term :=
-  .low (if l.vector then .idx l.id l.counter else .sym l.id l.counter)
+  .low (if l.turn then .round l.pc else if l.vector then .idx l.id l.counter else .sym l.id l.counter)
 
 def Loop.header (l : Loop) : Symbols := fun d =>
   if d = l.counter then l.index
@@ -1078,7 +1367,8 @@ def Loop.inv (l : Loop) (i : Nat) := i < 2^32 ∧ (l.vector → IndexOK i)
 def Loop.entryOK (l : Loop) (s : Symbols) :=
   l.kept s && (s l.counter).known && word (s l.counter) &&
     (!l.vector || s l.counter == .low (.bin .shl tidTerm (.num 2))) &&
-    s l.counter == l.saved l.counter && l.modulus.all Term.const
+    s l.counter == l.saved l.counter && l.modulus.all Term.const &&
+    (!l.turn || !l.vector && (s l.counter).uniform)
 
 /-- Counter values `i` and `j` agree modulo the step, if it is fixed. -/
 def Loop.cong (l : Loop) (u : Input) (i j : Nat) :=
@@ -1091,11 +1381,13 @@ def Loop.facts (l : Loop) : Path :=
 
 theorem entry_sound {l : Loop} {m p u s r} (v : Valid m p u) (hm : Models u s r)
     (ok : l.entryOK s) : l.preserves u r ∧ l.inv (r l.counter) ∧
-      r l.counter = (l.saved l.counter).val u ∧ ∀ M, l.modulus = some M → M.const := by
+      r l.counter = (l.saved l.counter).val u ∧ (∀ M, l.modulus = some M → M.const) ∧
+      (l.turn → (l.saved l.counter).uniform) := by
   simp only [Loop.entryOK,Bool.and_eq_true,Bool.or_eq_true,Bool.not_eq_true',beq_iff_eq] at ok
-  obtain ⟨⟨⟨⟨⟨hk,hc⟩,hw⟩,hv⟩,he⟩,hM⟩ := ok
+  obtain ⟨⟨⟨⟨⟨⟨hk,hc⟩,hw⟩,hv⟩,he⟩,hM⟩,ht⟩ := ok
   rw [hm _ hc]
-  refine ⟨kept_sound hm hk,⟨word_sound u hw,fun h => ?_⟩,by rw [he],fun M h => by simpa [h] using hM⟩
+  refine ⟨kept_sound hm hk,⟨word_sound u hw,fun h => ?_⟩,by rw [he],fun M h => by simpa [h] using hM,
+    fun h => he ▸ (ht.resolve_left (by simp [h])).2⟩
   rw [hv.resolve_left (by simp [h])]
   have := v.tid
   have := v.threads
@@ -1178,7 +1470,7 @@ theorem stride_sound {m p u path i step} (v : Valid m p u) (h : Holds u path)
     split at le <;> simp [Term.val,Term.eval] at lt <;> unfold Term.val at * <;> omega
 
 def Loop.backOK (l : Loop) (p : PtxPolicy) (path : Path) (s : Symbols) :=
-  l.kept s && (s l.counter).known && word (s l.counter) &&
+  l.kept s && (s l.counter).known && word (s l.counter) && (!l.turn || (s l.counter).uniform && !l.vector) &&
     match narrow (s l.counter) with
     | .low (.bin .add32 i step) => i == l.index && l.modulus.all (· == step) &&
       if l.vector then
@@ -1192,10 +1484,17 @@ def Loop.backOK (l : Loop) (p : PtxPolicy) (path : Path) (s : Symbols) :=
 theorem back_sound {l : Loop} {m p u path s r} (v : Valid m p u) (hm : Models u s r)
     (h : Holds u path) (ok : l.backOK p path s) :
     l.preserves u r ∧ l.index.val u < r l.counter ∧ l.inv (r l.counter) ∧
-      l.cong u (r l.counter) (l.index.val u) := by
+      l.cong u (r l.counter) (l.index.val u) ∧
+      (l.turn → (s l.counter).val (common u) = r l.counter) := by
   simp only [Loop.backOK,Bool.and_eq_true] at ok
-  obtain ⟨⟨⟨hk,hc⟩,hw⟩,ok⟩ := ok
+  obtain ⟨⟨⟨⟨hk,hc⟩,hw⟩,ht⟩,ok⟩ := ok
+  have shared (h : l.turn) : (s l.counter).val (common u) = r l.counter := by
+    rw [hm _ hc]
+    exact uniform_val (by simpa [h] using ht : _ ∧ _).1 u
+  have flat (h : l.vector) : l.turn = false := by cases e : l.turn <;> simp_all
   refine ⟨kept_sound hm hk,?_⟩
+  suffices l.index.val u < r l.counter ∧ l.inv (r l.counter) ∧
+      l.cong u (r l.counter) (l.index.val u) from ⟨this.1,this.2.1,this.2.2,shared⟩
   rw [hm _ hc,← Nat.mod_eq_of_lt (word_sound u hw),← narrow_val]
   split at ok <;> try contradiction
   rename_i i step he
@@ -1221,10 +1520,10 @@ theorem back_sound {l : Loop} {m p u path s r} (v : Valid m p u) (hm : Models u 
     obtain ⟨⟨pos,align⟩,b,hb,hmax,hg⟩ := ok
     obtain ⟨_,_,_,_,_,_,hl⟩ := buffer_facts v hb
     have hh := h _ hg
-    simp [loopGuard,Loop.index,vec,Term.val,Term.eval,Bin.eval] at hh
+    simp [loopGuard,Loop.index,vec,flat vec,Term.val,Term.eval,Bin.eval] at hh
     have mask := @Nat.and_le_left ((u.launch.buf b.name).count % 4294967296) 4294967292
-    refine and_assoc.mp ⟨?_,same (by simp [Loop.index,vec,Term.val,Term.eval]; omega)⟩
-    simp [Loop.inv,IndexOK,Loop.index,vec,Term.val,Term.eval,Bin.eval]
+    refine and_assoc.mp ⟨?_,same (by simp [Loop.index,vec,flat vec,Term.val,Term.eval]; omega)⟩
+    simp [Loop.inv,IndexOK,Loop.index,vec,flat vec,Term.val,Term.eval,Bin.eval]
     omega
   · rename_i vec
     have hs := stride_sound v h ok
@@ -1276,6 +1575,9 @@ def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Check
     merge (s d) a b
   | .sync ds => do
     pushSync pc (← go budget (pc+1) (fresh n s ds) path lp)
+  | .gather a ds => do
+    guard (memoryOK m p path .shared .v4_u32 false (s a))
+    pushSync pc (← go budget (pc+1) (loaded n s ds) path lp)
   | .mem w sp t a ds =>
     if memoryOK m p path sp t w (s a) then
       (go budget (pc+1) (loaded n s ds) path lp).map (·.log (storeSites pc path sp t w (s a)))
@@ -1291,8 +1593,15 @@ def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Check
       go budget (pc+1) next path lp
     else none
 
-def closeLoop (id : Nat) (r : Report) : Report :=
-  { r with back := r.back.filter (· != id) }
+/-- What a backedge contributes to the schedule. -/
+def Loop.returned (l : Loop) (s : Symbols) : Report :=
+  if l.turn then ⟨[],some (.back l.pc (s l.counter)),0,[]⟩ else ⟨[l.id],none,0,[]⟩
+
+def closeLoop (l : Loop) (r : Report) : Option Report :=
+  if l.turn then do
+    guard r.back.isEmpty
+    return {r with out := some (.loop l.pc (l.saved l.counter) (← r.out))}
+  else some {r with back := r.back.filter (· != l.id)}
 
 def check (m : PtxModule) (p : PtxPolicy) : Nat → Nat → Checker
   | 0, _ => fun _ _ _ _ => none
@@ -1300,12 +1609,12 @@ def check (m : PtxModule) (p : PtxPolicy) : Nat → Nat → Checker
     let go := check m p n
     if budget == 0 then none else
     if let some l := lp.find? (·.pc == pc) then
-      if l.backOK p path s then some ⟨[l.id],none,0,[]⟩ else none
+      if l.backOK p path s then some (l.returned s) else none
     else if let some l := suggest m pc n s then
       match fetch m pc with
       | .jump dest =>
         if l.pc == pc && l.id == n && l.entryOK s then
-          (go budget dest l.header (l.facts ++ path) (l :: lp)).map (closeLoop n)
+          (go budget dest l.header (l.facts ++ path) (l :: lp)).bind (closeLoop l)
         else none
       | _ => none
     else inspect m p n budget go pc s path lp (fetch m pc)
@@ -1315,7 +1624,7 @@ def check (m : PtxModule) (p : PtxPolicy) : Nat → Nat → Checker
 def Site.hits (s : Site) (u : Input) (addr width : Nat) : Prop :=
   let b := u.launch.buf s.name
   s.width = width ∧ b ∈ u.launch.buffers ∧ b.writable = true ∧ b.base + b.bytes < 2^64 ∧
-    ∃ g : Oracle, let v := {u with ghosts := g}
+    ∃ (g : Oracle) (ρ : Nat → Nat), let v := {u with ghosts := g, rounds := ρ}
       Holds v s.path ∧ addr = b.base + s.offset.val v ∧ s.offset.val v + width ≤ b.bytes
 
 /-- Every non-atomic global store is an instance of a logged site. -/
@@ -1337,7 +1646,7 @@ theorem store_logged {S m p u path sp t w s r d pc} (v : Valid m p u) (h : Holds
     have ne : (sp != .shared) = true := by cases sp <;> first | rfl | contradiction
     rw [he] at sub ⊢
     refine ⟨_,sub _ (by simp [storeSites,ne]; rfl),?_⟩
-    exact ⟨rfl,mem,wr rfl,small,u.ghosts,h,eq,fit⟩
+    exact ⟨rfl,mem,wr rfl,small,u.ghosts,u.rounds,h,eq,fit⟩
   · have shared := (Bool.and_eq_true_iff.mp ok).1
     cases sp <;> first | exact absurd rfl hs | exact absurd shared (by decide)
   · contradiction
@@ -1356,17 +1665,24 @@ theorem Good.next {S m u data k pc r e dest t rest goal}
   rw [← eq,← hs]
   cases e <;> rfl
 
-def Resume (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
-    (again : Nat → List Nat) (n : Nat) :=
-  ∀ l ∈ lp, n ≤ l.id ∧ ∀ k r, l.index.val u < r l.counter → l.inv (r l.counter) →
-    l.preserves u r → l.cong u (r l.counter) (l.index.val u) → Good S m u data k l.pc r (again l.id)
+/-- The rest of the schedule when a lane returns to the header with `r`. -/
+def Loop.goal (l : Loop) (again : Cont) (r : Regs) : List Nat :=
+  if l.turn then again.turn l.pc (r l.counter) else again.again l.id
 
-/-- Universally quantify all unused snapshots. Consequently a new load
-    cannot accidentally inherit a bound on a previous register value. -/
+def Resume (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
+    (again : Cont) (n : Nat) :=
+  ∀ l ∈ lp, n ≤ l.id ∧ ∀ k r, l.index.val u < r l.counter → l.inv (r l.counter) →
+    l.preserves u r → l.cong u (r l.counter) (l.index.val u) →
+    Good S m u data k l.pc r (l.goal again r)
+
+/-- Universally quantify all unused snapshots, and the counters of all loops
+    that are not open. Consequently a new load cannot accidentally inherit a
+    bound on a previous register value. -/
 def State (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (lp : List Loop)
-    (again : Nat → List Nat) (n : Nat) (s : Symbols) (path : Path) (r : Regs) :=
-  ∀ g : Oracle, (∀ j, n ≤ j → g j = u.ghosts j) →
-    let w := {u with ghosts := g}
+    (again : Cont) (n : Nat) (s : Symbols) (path : Path) (r : Regs) :=
+  ∀ (g : Oracle) (ρ : Nat → Nat), (∀ j, n ≤ j → g j = u.ghosts j) →
+    (∀ l ∈ lp, ρ l.pc = u.rounds l.pc) →
+    let w := {u with ghosts := g, rounds := ρ}
     Models w s r ∧ Holds w path ∧ Resume S m w data lp again n
 
 def bindGhost (u : Input) (n : Nat) (r : Regs) : Input :=
@@ -1376,8 +1692,9 @@ theorem State.next {S m u data lp again n s path r t r'}
     (st : State S m u data lp again (n+1) s path r)
     (transfer : ∀ w : Input, w.real = u.real → w.ghosts n = r' → Models w s r → Models w t r') :
     State S m (bindGhost u n r') data lp again n t path r' := by
-  intro g hg
-  obtain ⟨hm,hp,hr⟩ := st g (fun j hj => by rw [hg j (by omega)]; simp [bindGhost,show j ≠ n by omega])
+  intro g ρ hg hρ
+  obtain ⟨hm,hp,hr⟩ := st g ρ
+    (fun j hj => by rw [hg j (by omega)]; simp [bindGhost,show j ≠ n by omega]) hρ
   refine ⟨transfer _ rfl (by simpa [bindGhost] using hg n (by omega)) hm,hp,?_⟩
   intro l hl
   exact ⟨Nat.le_of_succ_le (hr l hl).1,(hr l hl).2⟩
@@ -1412,13 +1729,9 @@ theorem model_record {w s r n d x} (hg : Input.ghosts w n = put r d (x.eval w.re
       simp [Term.val,Term.eval,hg,put]
     · exact hm i
 
-theorem schedule_real (s : Schedule) (u : Input) : s.eval u = s.eval u.real := by
-  induction s <;> simp_all [Schedule.eval,common,Input.real] <;> split <;> simp_all
-
 theorem Report.rebind {S u again goal} {a : Report} (fit : Report.fits S u again goal a)
     (n r) : a.fits S (bindGhost u n r) again goal :=
-  ⟨fit.1,fun s hs => (fit.2.1 s hs).trans ((schedule_real s u).trans
-    (schedule_real s (bindGhost u n r)).symm),fit.2.2⟩
+  ⟨fit.1,fun s hs => (fit.2.1 s hs).trans (Schedule.eval_common (by rfl) _ s),fit.2.2⟩
 
 theorem fits_log {S u again goal} {a : Report} {new} (fit : Report.fits S u again goal (a.log new)) :
     a.fits S u again goal ∧ ∀ s ∈ new, s ∈ S :=
@@ -1444,7 +1757,7 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
     (ok : inspect m p n budget go pc s path lp (fetch m pc) = some report)
     {u data k r again goal} (v : Valid m p u) (st : State S m u data lp again (n+1) s path r)
     (fit : report.fits S u again goal) : Good S m u data k pc r goal := by
-  obtain ⟨hr,h,_⟩ := st u.ghosts (by simp)
+  obtain ⟨hr,h,_⟩ := st u.ghosts u.rounds (by simp) (by simp)
   cases hf : fetch m pc <;> rw [hf,inspect] at ok
   case fault => contradiction
   case ret =>
@@ -1462,6 +1775,15 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
   case jump dest =>
     exact Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
       (Sound.next (ih _) ok v (st.next fun _ _ _ hm => hm) fit) rfl
+  case gather a ds =>
+    simp only [bind,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨_,safe,rep,ha,hp⟩ := ok
+    split at safe <;> try contradiction
+    rename_i hm
+    obtain ⟨tail,eq,ft⟩ := sync_sound hp fit
+    exact Good.next (e := .gather pc (r a)) (rest := tail) (by rw [hf,advance])
+      ⟨memory_sound v h hr hm,trivial⟩
+      (Sound.next (ih _) ha v (st.next fun _ _ hg he => model_loaded hg he) ft) eq.symm
   case mem w sp t a ds =>
     split at ok <;> try contradiction
     rename_i hm
@@ -1500,19 +1822,22 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
     split
     · rename_i ht
       refine Sound.next (ih _) ha v ?_ (fa ((hr _ known) ▸ ht))
-      intro g hg
-      obtain ⟨hg',hp,hres⟩ := st' g hg
+      intro g ρ hg hρ
+      obtain ⟨hg',hp,hres⟩ := st' g ρ hg hρ
       exact ⟨hg',assume_sound _ _ _ hp (by simpa [← hg' _ known] using ht),hres⟩
     · rename_i ht
       refine Sound.next (ih _) hb v ?_ (fb (by rw [← hr _ known]; simpa using ht))
-      intro g hg
-      obtain ⟨hg',hp,hres⟩ := st' g hg
+      intro g ρ hg hρ
+      obtain ⟨hg',hp,hres⟩ := st' g ρ hg hρ
       exact ⟨hg',assume_sound _ _ _ hp (by simpa [← hg' _ known] using ht),hres⟩
 
-theorem index_eval {l : Loop} {w : Input} {r : Regs}
-    (hg : w.ghosts l.id = r) (hi : l.inv (r l.counter)) :
+theorem index_eval {l : Loop} {w : Input} {r : Regs} (hg : w.ghosts l.id = r)
+    (ht : l.turn → w.rounds l.pc = r l.counter) (hi : l.inv (r l.counter)) :
     l.index.val w = r l.counter := by
   unfold Loop.index
+  split
+  · rename_i h
+    exact (congrArg (· % 2^32) (ht h)).trans (Nat.mod_eq_of_lt hi.1)
   split
   · rename_i hv
     have := hi.2 hv
@@ -1521,86 +1846,144 @@ theorem index_eval {l : Loop} {w : Input} {r : Regs}
     omega
   · exact (congrArg (fun f : Regs => f l.counter % 2^32) hg).trans (Nat.mod_eq_of_lt hi.1)
 
+/-- One arrival at the header with the registers `regs`. The body may assume
+    the header's symbols and facts. It must hand any later arrival back to
+    `resume`, and every return to an outer loop to the outer continuation. -/
+theorem header_state {S m p} {l : Loop} {u data r again next lp path s} {ρ : Nat → Nat} {regs : Regs}
+    (v : Valid m p u) (st : State S m u data lp again (l.id+1) s path r) (entry : l.entryOK s)
+    (hi : l.inv (regs l.counter)) (hcong : l.cong u (regs l.counter) (r l.counter))
+    (kept : ∀ d ∈ l.keep, regs d = r d) (outer : ∀ o ∈ lp, ρ o.pc = u.rounds o.pc)
+    (count : l.turn → ρ l.pc = regs l.counter)
+    (others : ∀ o ∈ lp, l.id < o.id → ∀ r', o.goal next r' = o.goal again r')
+    (resume : ∀ k (regs' : Regs), regs l.counter < regs' l.counter → l.inv (regs' l.counter) →
+      l.cong u (regs' l.counter) (r l.counter) → (∀ d ∈ l.keep, regs' d = r d) →
+      Good S m u data k l.pc regs' (l.goal next regs')) :
+    State S m (bindGhost {u with rounds := ρ} l.id regs) data (l :: lp) next l.id l.header
+      (l.facts ++ path) regs := by
+  intro g σ hg hσ
+  have snap : g l.id = regs := by simpa [bindGhost] using hg l.id (by omega)
+  have turned : l.turn → σ l.pc = regs l.counter := fun h => (hσ l (by simp)).trans (count h)
+  obtain ⟨hm,hp,back⟩ := st g σ (fun j hj => by
+      rw [hg j (by omega)]; simp [bindGhost,show j ≠ l.id by omega])
+    fun o ho => (hσ o (List.mem_cons_of_mem _ ho)).trans (outer o ho)
+  let w : Input := {u with ghosts := g, rounds := σ}
+  have vi : Valid m p w := ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩
+  obtain ⟨preserved,start,first,fixed,_⟩ := entry_sound vi hm entry
+  have idx := index_eval (w := w) snap turned hi
+  refine ⟨?_,?_,?_⟩
+  · intro d
+    unfold Loop.header
+    split
+    · subst d; exact fun _ => idx.symm
+    · split
+      · rename_i hd
+        have hd' := List.contains_iff_mem.mp hd
+        exact fun _ => (kept d hd').trans (preserved d hd')
+      · exact fun _ => (congrFun snap d).symm
+  · intro x hx
+    rcases List.mem_append.mp hx with hx | hx
+    · unfold Loop.facts at hx
+      split at hx
+      · contradiction
+      · rename_i M hM
+        cases List.mem_singleton.mp hx
+        have e := hcong M hM
+        rw [← const_val (fixed M hM) (u := w) (v := u) rfl,first,← idx] at e
+        have small := start.1
+        rw [first] at small
+        have := hi.1
+        rw [← idx] at this
+        have eq : l.index.val w % 2^32 % (M.val w % 2^32) =
+            (l.saved l.counter).val w % 2^32 % (M.val w % 2^32) := by
+          rw [Nat.mod_eq_of_lt this,Nat.mod_eq_of_lt small,e]
+        exact Nat.ne_of_gt (Nat.lt_of_lt_of_eq Nat.zero_lt_one (ite_eq_left eq).symm)
+    · exact hp x hx
+  · intro other mem
+    rcases List.mem_cons.mp mem with rfl | mem
+    · refine ⟨Nat.le_refl _,fun k' regs' lt hi' hk hc => ?_⟩
+      refine resume k' regs' (idx ▸ lt) hi' (fun M hM => ?_) fun d hd =>
+        (hk d hd).trans (preserved d hd).symm
+      have e := hc M hM
+      have f := const_val (fixed M hM) (u := w) (v := u) rfl
+      exact (f ▸ e).trans ((congrArg (· % _) idx).trans (hcong M hM))
+    · obtain ⟨hge,hr⟩ := back other mem
+      refine ⟨by omega,fun k' regs' lt hi' hk hc => ?_⟩
+      rw [others other mem (by omega)]
+      exact hr k' regs' lt hi' hk hc
+
 /-- Returning to an inner header decreases its own rank. A return to an
     outer header must instead discharge the outer continuation unchanged. -/
-theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report path lp}
+theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report closed path lp}
     (hf : fetch m l.pc = .jump dest) (ok : go dest l.header (l.facts ++ path) (l :: lp) = some report)
+    (hc : closeLoop l report = some closed) (new : lp.find? (·.pc == l.pc) = none)
     {u data k r again goal s} (v : Valid m p u)
     (st : State S m u data lp again (l.id+1) s path r) (entry : l.entryOK s)
-    (fit : (closeLoop l.id report).fits S u again goal) :
-    Good S m u data k l.pc r goal := by
-  let next := fun id => if id = l.id then goal else again id
-  have fits : report.fits S u next goal := by
-    refine ⟨fun id hid => ?_,fit.2⟩
-    unfold next
-    split
-    · rfl
-    · exact fit.1 id (by simp [closeLoop, *])
-  suffices run : ∀ regs : Regs, l.inv (regs l.counter) → l.cong u (regs l.counter) (r l.counter) →
-      (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good S m u data k l.pc regs goal by
-    exact run r (entry_sound v (st u.ghosts (by simp)).1 entry).2.1 (fun _ _ => rfl) (by simp) k
-  intro regs
-  induction regs using (measure (fun regs : Regs => 2^32 - regs l.counter)).wf.induction with
-  | h regs recur =>
-    intro hi hcong kept k
-    refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
-      (Sound.next ih ok v ?_ fits) rfl
-    intro g hg
-    have snap : g l.id = regs := by simpa [bindGhost] using hg l.id (by omega)
-    obtain ⟨hm,hp,resume⟩ := st g (fun j hj => by
-      rw [hg j (by omega)]; simp [bindGhost,show j ≠ l.id by omega])
-    let w := {u with ghosts := g}
-    have vi : Valid m p w := ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩
-    obtain ⟨preserved,start,first,fixed⟩ := entry_sound vi hm entry
-    have idx := index_eval (w := w) snap hi
-    refine ⟨?_,?_,?_⟩
-    · intro d
-      unfold Loop.header
+    (fit : closed.fits S u again goal) : Good S m u data k l.pc r goal := by
+  obtain ⟨_,start,first,_,uni⟩ := entry_sound v (st u.ghosts u.rounds (by simp) (by simp)).1 entry
+  have apart : ∀ o ∈ lp, o.pc ≠ l.pc := by simpa using new
+  unfold closeLoop at hc
+  split at hc
+  · -- All lanes are in the same round, whose counter selects the schedule.
+    rename_i ht
+    simp only [bind,guard,pure,Option.bind_eq_some_iff] at hc
+    obtain ⟨_,hb,body,hout,he⟩ := hc
+    cases Option.some.inj he
+    replace hb : report.back = [] := by
+      cases e : report.back with
+      | nil => rfl
+      | cons => simp [e] at hb
+    let F : (Nat → List Nat) → Nat → List Nat := fun next i => body.eval (u.turn l.pc i)
+      fun q j => if q = l.pc then next j else again.turn q j
+    have whole : goal = turns F (r l.counter) := by
+      rw [fit.2.1 _ rfl,Schedule.eval,uniform_val (uni ht),first]
+    rw [whole]
+    suffices run : ∀ regs : Regs, l.inv (regs l.counter) → l.cong u (regs l.counter) (r l.counter) →
+        (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good S m u data k l.pc regs (turns F (regs l.counter)) by
+      exact run r start (fun _ _ => rfl) (by simp) k
+    intro regs
+    induction regs using (measure (fun regs : Regs => 2^32 - regs l.counter)).wf.induction with
+    | h regs recur =>
+      intro hi hcong kept k
+      let next : Cont := ⟨again.again,fun q j => if q = l.pc then
+        (if regs l.counter < j ∧ j < 2^32 then turns F j else []) else again.turn q j⟩
+      rw [turns]
+      refine Good.next (rest := _) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩) ?_ rfl
+      refine ih ok (u := bindGhost (u.turn l.pc (regs l.counter)) l.id regs) (again := next)
+        ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩ ?_ ?_
+      · refine header_state v st entry hi hcong kept (fun o ho => by simp [apart o ho])
+          (fun _ => by simp) (fun o ho _ r' => ?_) fun k' regs' lt hi' hc' hk => ?_
+        · simp [Loop.goal,next,apart o ho]
+        · have := hi'.1
+          simp only [Loop.goal,ht,next,↓reduceIte,lt,this,and_self]
+          exact recur regs' (by change 2^32 - _ < 2^32 - _; omega) hi' hc' hk k'
+      · refine ⟨by simp [hb],fun s hs => ?_,fit.2.2⟩
+        cases hout.symm.trans hs
+        exact Schedule.eval_common (by rfl) _ _
+  · -- Lanes may leave after different rounds, so no round synchronizes.
+    rename_i ht
+    cases Option.some.inj hc
+    let next : Cont := ⟨fun id => if id = l.id then goal else again.again id,again.turn⟩
+    have fits : report.fits S u next goal := by
+      refine ⟨fun id hid => ?_,fit.2⟩
+      simp only [next]
       split
-      · subst d; exact fun _ => idx.symm
-      · split
-        · rename_i hd
-          have hd' := List.contains_iff_mem.mp hd
-          exact fun _ => (kept d hd').trans (preserved d hd')
-        · exact fun _ => (congrFun snap d).symm
-    · intro x hx
-      rcases List.mem_append.mp hx with hx | hx
-      · unfold Loop.facts at hx
-        split at hx
-        · contradiction
-        · rename_i M hM
-          cases List.mem_singleton.mp hx
-          have e := hcong M hM
-          rw [← const_val (fixed M hM) (u := w) (v := u) rfl,first,← idx] at e
-          have small := word_sound w (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
-            (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp entry).1).1).1).2
-          rw [beq_iff_eq.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp entry).1).2] at small
-          have := hi.1
-          rw [← idx] at this
-          have eq : l.index.val w % 2^32 % (M.val w % 2^32) =
-              (l.saved l.counter).val w % 2^32 % (M.val w % 2^32) := by
-            rw [Nat.mod_eq_of_lt this,Nat.mod_eq_of_lt small,e]
-          exact Nat.ne_of_gt (Nat.lt_of_lt_of_eq Nat.zero_lt_one (ite_eq_left eq).symm)
-      · exact hp x hx
-    · intro other mem
-      rcases List.mem_cons.mp mem with rfl | mem
-      · refine ⟨Nat.le_refl _,?_⟩
-        intro k' regs' lt hi' hk hc
-        simp only [next,↓reduceIte]
-        refine recur regs' ?_ hi' (fun M hM => ?_) (fun d hd => (hk d hd).trans (preserved d hd).symm) k'
-        case refine_2 =>
-          have e := hc M hM
-          have f := const_val (fixed M hM) (u := w) (v := u) rfl
-          exact (f ▸ e).trans ((congrArg (· % _) idx).trans (hcong M hM))
-        change 2^32 - regs' _ < 2^32 - regs _
-        change other.index.val w < regs' other.counter at lt
-        rw [idx] at lt
-        have := hi'.1
-        omega
-      · obtain ⟨hge,hr⟩ := resume other mem
-        refine ⟨by omega,?_⟩
-        simp only [next,show other.id ≠ l.id by omega,↓reduceIte]
-        exact hr
+      · rfl
+      · exact fit.1 id (by simp [*])
+    suffices run : ∀ regs : Regs, l.inv (regs l.counter) → l.cong u (regs l.counter) (r l.counter) →
+        (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good S m u data k l.pc regs goal by
+      exact run r start (fun _ _ => rfl) (by simp) k
+    intro regs
+    induction regs using (measure (fun regs : Regs => 2^32 - regs l.counter)).wf.induction with
+    | h regs recur =>
+      intro hi hcong kept k
+      refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
+        (Sound.next ih ok v ?_ fits) rfl
+      refine header_state (ρ := u.rounds) v st entry hi hcong kept (fun _ _ => rfl)
+        (fun h => absurd h ht) (fun o _ ho r' => ?_) fun k' regs' lt hi' hc' hk => ?_
+      · simp [Loop.goal,next,show o.id ≠ l.id by omega]
+      · have := hi'.1
+        simp only [Loop.goal,ht,next,↓reduceIte,Bool.false_eq_true]
+        exact recur regs' (by change 2^32 - _ < 2^32 - _; omega) hi' hc' hk k'
 
 theorem check_sound (S m p n budget) : Sound S m p n (check m p n budget) := by
   induction n generalizing budget with
@@ -1615,12 +1998,20 @@ theorem check_sound (S m p n budget) : Sound S m p n (check m p n budget) := by
       split at ok <;> try contradiction
       rename_i hk
       cases Option.some.inj ok
-      obtain ⟨hm,h,resume⟩ := st u.ghosts (by simp)
-      obtain ⟨keep,lt,hi,hc⟩ := back_sound v hm h hk
+      obtain ⟨hm,h,resume⟩ := st u.ghosts u.rounds (by simp) (by simp)
+      obtain ⟨keep,lt,hi,hc,shared⟩ := back_sound v hm h hk
       have he : l.pc = pc := by simpa using List.find?_some eq
-      rw [fit.1 l.id (by simp),← he]
+      have back : goal = l.goal again r := by
+        unfold Loop.returned at fit
+        unfold Loop.goal
+        split at fit <;> rename_i ht <;> simp only [ht,↓reduceIte,Bool.false_eq_true]
+        · rw [fit.2.1 _ rfl,Schedule.eval,shared ht]
+        · exact fit.1 l.id (by simp)
+      rw [back,← he]
       exact (resume l (List.mem_of_find?_eq_some eq)).2 k r lt hi keep hc
-    · split at ok
+    · rename_i none_
+      replace none_ := Option.eq_none_iff_forall_ne_some.mpr none_
+      split at ok
       · rename_i l hs
         split at ok <;> try contradiction
         rename_i dest hf
@@ -1628,8 +2019,8 @@ theorem check_sound (S m p n budget) : Sound S m p n (check m p n budget) := by
         rename_i entry
         simp only [Bool.and_eq_true,beq_iff_eq] at entry
         obtain ⟨⟨rfl,rfl⟩,entry⟩ := entry
-        obtain ⟨rep,hrep,rfl⟩ := Option.map_eq_some_iff.mp ok
-        exact loop_sound (ih _) hf hrep v st entry fit
+        obtain ⟨rep,hrep,closed⟩ := Option.bind_eq_some_iff.mp ok
+        exact loop_sound (ih _) hf hrep closed none_ v st entry fit
       · exact inspect_sound ih ok v st fit
 
 /-- Total branch visits, debited across both successors. Deeply nested
@@ -2332,17 +2723,19 @@ def unknowns : Term → List Term
   | .low (.sym i r) => [.low (.sym i r)]
   | .low (.idx i r) => [.low (.idx i r)]
   | .low (.load i r) => [.low (.load i r)]
+  | .low (.round pc) => [.low (.round pc)]
   | .low x => unknowns x
   | .bin _ x y => unknowns x ++ unknowns y
   | .tri _ x y z => unknowns x ++ unknowns y ++ unknowns z
   | .sym i r => [.sym i r]
   | .idx i r => [.idx i r]
   | .load i r => [.load i r]
+  | .round pc => [.round pc]
   | _ => []
 
 /-- No ghost, hence a function of the launch, the group and the lane. -/
 def Term.closed : Term → Bool
-  | .sym .. | .idx .. | .load .. | .reg .. | .top => false
+  | .sym .. | .idx .. | .load .. | .round .. | .reg .. | .top => false
   | .low x => x.closed
   | .bin _ x y => x.closed && y.closed
   | .tri _ x y z => x.closed && y.closed && z.closed
@@ -2481,7 +2874,7 @@ def Plan.small (p : Plan) (u : Input) : Bool :=
   (p.vars.map fun x => x.2.count u).foldl (· * ·) 1 ≤ 4096
 
 def invocations (a : Launch) (lanes : Nat) : List Input :=
-  (List.range a.blocks).flatMap fun c => (List.range lanes).map fun t => ⟨a,c,t,fun _ _ => 0⟩
+  (List.range a.blocks).flatMap fun c => (List.range lanes).map fun t => ⟨a,c,t,fun _ _ => 0,fun _ => 0⟩
 
 /-- Every extent written through these sites, over a whole dispatch. -/
 def extents (a : Launch) (lanes : Nat) (sites : List Site) : Option (List Extent) := do
@@ -2602,8 +2995,8 @@ theorem extents_sound {a lanes sites out} (ok : extents a lanes sites = some out
   obtain ⟨plans,hp,runs,hr,ok⟩ := ok
   cases Option.some.inj ok
   obtain ⟨p,mp,plan⟩ := mapM_get hp hs
-  have real : v.real = ⟨a,v.cta,v.tid,fun _ _ => 0⟩ := by rw [← launch]; rfl
-  have inv : (⟨a,v.cta,v.tid,fun _ _ => 0⟩ : Input) ∈ invocations a lanes := by
+  have real : v.real = ⟨a,v.cta,v.tid,fun _ _ => 0,fun _ => 0⟩ := by rw [← launch]; rfl
+  have inv : (⟨a,v.cta,v.tid,fun _ _ => 0,fun _ => 0⟩ : Input) ∈ invocations a lanes := by
     simp only [invocations,List.mem_flatMap,List.mem_map,List.mem_range]
     exact ⟨_,cta,_,tid,rfl⟩
   obtain ⟨row,mr,hrow⟩ := mapM_get hr inv
@@ -2629,10 +3022,10 @@ def Term.literal : Term → Bool
   | _ => false
 
 def atLaunch (a : Launch) : Known := fun t =>
-  if t.const then some (t.val ⟨a,0,0,fun _ _ => 0⟩) else none
+  if t.const then some (t.val ⟨a,0,0,fun _ _ => 0,fun _ => 0⟩) else none
 
 def atCompile : Known := fun t =>
-  if t.literal then some (t.val ⟨⟨0,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩) else none
+  if t.literal then some (t.val ⟨⟨0,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩) else none
 
 theorem atLaunch_sound (a : Launch) : (atLaunch a).sound a := by
   intro t n h u hu
@@ -2781,12 +3174,12 @@ theorem swap_val (i j : Nat) (t : Term) (u : Input) :
   induction t <;> simp_all [Term.swap,Term.eval,swapId_twice]
 
 theorem swap_hits {s : Site} {u x w} (i j) (h : s.hits u x w) : (s.swap i j).hits u x w := by
-  obtain ⟨hw,mem,wr,small,g,hp,eq,fit⟩ := h
-  have e := swap_val i j s.offset {u with ghosts := g}
-  refine ⟨hw,mem,wr,small,fun n => g (swapId i j n),?_,?_,?_⟩
+  obtain ⟨hw,mem,wr,small,g,ρ,hp,eq,fit⟩ := h
+  have e := swap_val i j s.offset {u with ghosts := g, rounds := ρ}
+  refine ⟨hw,mem,wr,small,fun n => g (swapId i j n),ρ,?_,?_,?_⟩
   · intro t ht
     obtain ⟨t',mem,rfl⟩ := List.mem_map.mp ht
-    rw [swap_val i j t' {u with ghosts := g}]
+    rw [swap_val i j t' {u with ghosts := g, rounds := ρ}]
     exact hp t' mem
   · exact eq.trans (congrArg _ e.symm)
   · exact Nat.le_trans (Nat.le_of_eq (congrArg (· + w) e)) fit
@@ -2827,8 +3220,8 @@ def join (s : Site) : List Site → List Site
 
 theorem hits_weaken {s : Site} {u x w} (path : Path) (sub : ∀ t ∈ path, t ∈ s.path)
     (h : s.hits u x w) : ({s with path} : Site).hits u x w := by
-  obtain ⟨hw,mem,wr,small,g,hp,rest⟩ := h
-  exact ⟨hw,mem,wr,small,g,fun t ht => hp t (sub t ht),rest⟩
+  obtain ⟨hw,mem,wr,small,g,ρ,hp,rest⟩ := h
+  exact ⟨hw,mem,wr,small,g,ρ,fun t ht => hp t (sub t ht),rest⟩
 
 theorem join_hits {s : Site} {ts : List Site} {u x w} (h : s.hits u x w ∨ ∃ t ∈ ts, t.hits u x w) :
     ∃ t ∈ join s ts, t.hits u x w := by
@@ -3012,7 +3405,7 @@ theorem preserved {n} {m : PtxModule} {a : Launch} {s t : PtxMachine n}
     · intro j k
       simp only
       split <;> split <;> (try rw [eq]) <;> apply uniform
-  | rendezvous pc tails all =>
+  | rendezvous pc heads tails all same =>
     constructor
     · intro j ev he
       apply safe j
@@ -3020,7 +3413,7 @@ theorem preserved {n} {m : PtxModule} {a : Launch} {s t : PtxMachine n}
       exact List.mem_cons_of_mem _ he
     · intro j k
       have hjk := uniform j k
-      simpa [all, syncs, Event.syncPC] using hjk
+      simpa [all, syncs, same] using hjk
 
 /-- If anyone is still active there is an enabled local step or a unanimous
     rendezvous. An early return opposite a pending barrier is impossible. -/
@@ -3031,26 +3424,29 @@ theorem progress {n} {m : PtxModule} {a : Launch} {s : PtxMachine n}
   by_cases localReady : ∃ i e tail, s.remaining i = e :: tail ∧ e.syncPC = none
   · obtain ⟨i,e,tail,hd,he⟩ := localReady
     exact .inr ⟨_,.localStep i e tail (fun _index => 0) hd he⟩
-  have ready : ∀ i, s.remaining i = [] ∨ ∃ pc tail, s.remaining i = .sync pc :: tail := by
+  have ready : ∀ i, s.remaining i = [] ∨
+      ∃ e pc tail, s.remaining i = e :: tail ∧ e.syncPC = some pc := by
     intro i
     cases hd : s.remaining i with
     | nil => exact .inl rfl
     | cons e tail =>
-      cases e with
-      | sync pc => exact .inr ⟨pc,tail,rfl⟩
-      | access | atomic | divide | localOp => exact False.elim (localReady ⟨i,_,tail,hd,rfl⟩)
+      cases he : e.syncPC with
+      | none => exact False.elim (localReady ⟨i,e,tail,hd,he⟩)
+      | some pc => exact .inr ⟨e,pc,tail,rfl,he⟩
   by_cases done : ∀ i, s.remaining i = []
   · exact .inl (by simp [PtxMachine.active, done])
   right
   obtain ⟨i,hi⟩ := Classical.not_forall.mp done
-  obtain ⟨pc,tail,hd⟩ := (ready i).resolve_left hi
-  refine ⟨_,.rendezvous pc (fun j => (s.remaining j).drop 1) ?_⟩
-  intro j
-  have eq := h.2 i j
-  rcases ready j with hj | ⟨pc',tail',hj⟩
-  · simp [hd,hj,syncs,Event.syncPC] at eq
-  · simp [hd,hj,syncs,Event.syncPC] at eq
-    simp [hj,eq.1]
+  obtain ⟨e,pc,tail,hd,he⟩ := (ready i).resolve_left hi
+  have meet (j) : ∃ f rest, s.remaining j = f :: rest ∧ f.syncPC = some pc := by
+    have eq := h.2 i j
+    rcases ready j with hj | ⟨f,pc',tail',hj,hf⟩
+    · simp [hd,hj,syncs,he] at eq
+    · simp [hd,hj,syncs,he,hf] at eq
+      exact ⟨f,tail',hj,by rw [hf,eq.1]⟩
+  obtain ⟨heads,meet⟩ := Classical.axiomOfChoice meet
+  obtain ⟨tails,meet⟩ := Classical.axiomOfChoice meet
+  exact ⟨_,.rendezvous pc heads tails (fun j => (meet j).1) fun j => (meet j).2⟩
 
 def work {n} (s : PtxMachine n) : Nat :=
   ((List.finRange n).map fun i => (s.remaining i).length).sum
@@ -3083,7 +3479,7 @@ theorem work_decreases {n} (hn : 0 < n) {s t : PtxMachine n} (st : Step s t) :
         · subst j; simp [head]
         · exact Nat.le_refl _
       · exact ⟨i,by simp [head]⟩
-    | rendezvous pc tails all =>
+    | rendezvous pc heads tails all same =>
       exact ⟨by simp [all],⟨0,hn⟩,by simp [all]⟩
   obtain ⟨le,i,lt⟩ := decreases
   exact (sum_decreases _ _ le i lt _).2 (List.mem_finRange i)
@@ -3098,7 +3494,7 @@ theorem reachable_safe {n} {m : PtxModule} {a : Launch} {s t : PtxMachine n}
   | initial => exact init
   | next _ st ih => exact preserved ih st
 
-def laneInput (a : Launch) (cta : Nat) (i : Fin n) : Input := ⟨a,cta,i.val,fun _ _ => 0⟩
+def laneInput (a : Launch) (cta : Nat) (i : Fin n) : Input := ⟨a,cta,i.val,fun _ _ => 0,fun _ => 0⟩
 
 theorem explore_threads {m p rep} (ok : explore m p = some rep) :
     0 < m.threads ∧ m.threads ≤ 1024 := by
@@ -3109,10 +3505,10 @@ theorem explore_threads {m p rep} (ok : explore m p = some rep) :
 
 theorem lane_sound {m p rep plan} (ok : explore m p = some rep) (hout : rep.out = some plan)
     {u} (v : Valid m p u) (data : Oracle) (r : Regs) :
-    Good rep.sites m u data 0 0 r (plan.eval u) := by
+    Good rep.sites m u data 0 0 r (plan.eval u fun _ _ => []) := by
   simp [explore,guard,Option.bind_eq_some_iff] at ok
   obtain ⟨_,hgo,hb⟩ := ok
-  exact check_sound rep.sites m p _ _ hgo v (again := fun _ => [])
+  exact check_sound rep.sites m p _ _ hgo v (again := ⟨fun _ => [],fun _ _ => []⟩)
     (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,hb,hout])
 
 theorem executes_unique {m u data k pc r xs ys}
@@ -3189,14 +3585,14 @@ theorem write_disjoint {m p a} (cert : (explore m p).any (·.out.isSome)) (launc
     exact summarize_hits (by simpa [stores,hx] using mem) h
   obtain ⟨s,ms,hs⟩ := site c₁ t₁ hc₁ d₁ r₁ es₁ run₁ sp₁ x₁ ty₁ e₁ g₁
   obtain ⟨t,mt,ht⟩ := site c₂ t₂ hc₂ d₂ r₂ es₂ run₂ sp₂ x₂ ty₂ e₂ g₂
-  obtain ⟨ws,bs,wr,_,gs,ps,eqs,fs⟩ := hs
-  obtain ⟨wt,bt,_,_,gt,pt,eqt,ft⟩ := ht
+  obtain ⟨ws,bs,wr,_,gs,ρs,ps,eqs,fs⟩ := hs
+  obtain ⟨wt,bt,_,_,gt,ρt,pt,eqt,ft⟩ := ht
   have pos (t : PtxType) : 0 < t.bytes := by cases t <;> decide
   have lay : layout a.buffers := by
     simp only [launchOK,Bool.and_eq_true] at launch
     exact launch.1.1.2
-  let u : Input := {laneInput a c₁ t₁ with ghosts := gs}
-  let v : Input := {laneInput a c₂ t₂ with ghosts := gt}
+  let u : Input := {laneInput a c₁ t₁ with ghosts := gs, rounds := ρs}
+  let v : Input := {laneInput a c₂ t₂ with ghosts := gt, rounds := ρt}
   change x₁ = (a.buf s.name).base + s.offset.val u at eqs
   change x₂ = (a.buf t.name).base + t.offset.val v at eqt
   change s.offset.val u + ty₁.bytes ≤ (a.buf s.name).bytes at fs
@@ -3298,6 +3694,74 @@ theorem certify_races {m p} (ok : certify m p) :
     obtain ⟨launch,reach,race⟩ := freeLaunch_sound w
     exact ⟨t,ht,same,a,launch,reach,race_sound cert launch race⟩
 
+/-- Instructions that a whole warp executes together. -/
+def PtxInsn.collective : PtxInsn → Bool
+  | .warp .. | .mma .. | .ldmatrix .. => true
+  | _ => false
+
+/-- A collective instruction needs full warps. Otherwise it is a fault, and no
+    execution has an event for it. -/
+theorem collective_full {m : PtxModule} {pc : Nat} {op : PtxInsn} (code : m.code[pc]? = some op)
+    (coll : op.collective) (live : fetch m pc ≠ .fault) : m.threads % 32 = 0 := by
+  unfold fetch at live
+  simp only [code,Option.map_some,Option.getD_some] at live
+  cases op
+  case warp | mma | ldmatrix =>
+    simp only [lower] at live
+    split at live
+    · exact beq_iff_eq.mp (by assumption)
+    · exact absurd rfl live
+  all_goals exact Bool.noConfusion coll
+
+/-- An event carries the location of a synchronizing instruction only if the
+    lane really executed the instruction there. -/
+theorem executes_sync {m u data k pc r es} (run : Executes m u data k pc r es) :
+    ∀ e ∈ es, ∀ at_, e.syncPC = some at_ →
+      (∃ ds, fetch m at_ = .sync ds) ∨ ∃ a ds, fetch m at_ = .gather a ds := by
+  induction run with
+  | ret => intro e he; contradiction
+  | @next k pc r e dest s es h rest ih =>
+    intro e' he' at_ sync
+    rcases List.mem_cons.mp he' with rfl | he'
+    · cases hf : fetch m pc <;> rw [hf,advance] at h <;>
+        first
+        | contradiction
+        | (cases Option.some.inj h
+           first
+           | (cases Option.some.inj sync
+              first
+              | exact .inl ⟨_,hf⟩
+              | exact .inr ⟨_,_,hf⟩)
+           | contradiction)
+    · exact ih e' he' at_ sync
+
+/-- Position of a rendezvous in one lane, matched in another lane. -/
+theorem syncs_split {xs ys : List Event} (same : syncs xs = syncs ys) {pre e post pc}
+    (hx : xs = pre ++ e :: post) (he : e.syncPC = some pc) :
+    ∃ pre' e' post', ys = pre' ++ e' :: post' ∧ e'.syncPC = some pc ∧ syncs pre' = syncs pre := by
+  subst hx
+  have eq : syncs ys = syncs pre ++ pc :: syncs post := by
+    rw [← same]
+    simp [syncs,he]
+  clear same
+  generalize syncs pre = before at eq
+  induction ys generalizing before with
+  | nil => simp [syncs] at eq
+  | cons y ys ih =>
+    cases hy : y.syncPC with
+    | none =>
+      obtain ⟨pre',e',post',rfl,he',hp⟩ := ih before (by simpa [syncs,hy] using eq)
+      exact ⟨y :: pre',e',post',rfl,he',by simpa [syncs,hy] using hp⟩
+    | some q =>
+      cases before with
+      | nil =>
+        simp [syncs,hy] at eq
+        exact ⟨[],y,ys,rfl,by rw [hy,eq.1],rfl⟩
+      | cons b before =>
+        simp [syncs,hy] at eq
+        obtain ⟨pre',e',post',rfl,he',hp⟩ := ih before (by simpa [syncs] using eq.2)
+        exact ⟨y :: pre',e',post',rfl,he',by simp only [syncs] at hp; simp [syncs,hy,hp,eq.1]⟩
+
 /-- Any legal grid, descriptor lengths, physical addresses, arbitrary bytes,
     initial register contents and per-instruction read results. All lanes
     terminate. Every possible execution has the certified schedule. At every
@@ -3327,14 +3791,46 @@ theorem ptx_certify_sound {m p} (ok : certify m p)
     exact ⟨es,run⟩
   intro traces runs t reach
   have facts (i : Fin m.threads) :
-      (∀ e ∈ traces i, Safe m a e) ∧ syncs (traces i) = plan.eval ⟨a,cta,0,fun _ _ => 0⟩ := by
+      (∀ e ∈ traces i, Safe m a e) ∧ syncs (traces i) =
+        plan.eval ⟨a,cta,0,fun _ _ => 0,fun _ => 0⟩ fun _ _ => [] := by
     obtain ⟨es,run,safe,eq⟩ := lanes i
     rw [executes_unique (runs i) run]
-    refine ⟨fun e he => (safe e he).1,eq.trans ?_⟩
-    clear ha hx hout lanes eq
-    induction plan <;> simp_all only [Schedule.eval,laneInput,common] <;> rfl
+    exact ⟨fun e he => (safe e he).1,eq.trans (Schedule.eval_common (by rfl) _ plan)⟩
   have inv := reachable_safe (m := m) (a := a)
     ⟨fun i => (facts i).1, fun i j => (facts i).2.trans (facts j).2.symm⟩ reach
   exact ⟨inv,progress inv,fun _ st => work_decreases hn.1 st⟩
+
+/-- What `mma.sync`, `ldmatrix`, shuffles and votes require of a warp. Take any
+    complete executions of the lanes of one group, with arbitrary memory. If a
+    lane reaches such an instruction, then its warp has all 32 lanes, and each of
+    them reaches the same instruction after the same rendezvous as this lane.
+    Thus none has returned before or waits elsewhere. This holds separately for
+    every dynamic instance, such as each round of a loop, and does not depend on
+    how the lanes interleave. A lane's own row of an `ldmatrix` is 16-byte
+    aligned and inside one shared array, whatever the launch. -/
+theorem ptx_warp_sound {m p} (ok : certify m p)
+    (a : Launch) (cta : Nat) (launch : launchOK p a) (hc : cta < a.blocks)
+    (shared : ∀ name size, (name,size) ∈ m.shared →
+      a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64)
+    (data : Fin m.threads → Oracle) (regs : Fin m.threads → Regs) (traces : Fin m.threads → List Event)
+    (runs : ∀ i, Executes m (laneInput a cta i) (data i) 0 0 (regs i) (traces i))
+    (i : Fin m.threads) {pre e post pc op} (here : traces i = pre ++ e :: post)
+    (sync : e.syncPC = some pc) (code : m.code[pc]? = some op) (coll : op.collective) :
+    m.threads % 32 = 0 ∧
+    (∀ lane < 32, ∃ j : Fin m.threads, j.val = i.val / 32 * 32 + lane ∧
+      ∃ pre' e' post', traces j = pre' ++ e' :: post' ∧ e'.syncPC = some pc ∧ syncs pre' = syncs pre) ∧
+    ∀ addr, e = .gather pc addr → addr % 16 = 0 ∧ ∃ name size, (name,size) ∈ m.shared ∧
+      a.sharedBase name ≤ addr ∧ addr + 16 ≤ a.sharedBase name + size := by
+  have inv := ((ptx_certify_sound ok a cta launch hc shared data regs (fun _ => 0) (fun _ => 0)).2.2
+    traces runs _ .initial).1
+  have live : fetch m pc ≠ .fault := by
+    rcases executes_sync (runs i) e (by simp [here]) pc sync with ⟨_,h⟩ | ⟨_,_,h⟩ <;> simp [h]
+  have full := collective_full code coll live
+  refine ⟨full,fun lane hl => ?_,fun addr he => ?_⟩
+  · have := i.isLt
+    exact ⟨⟨i.val / 32 * 32 + lane,by omega⟩,rfl,syncs_split (inv.2 i _) here sync⟩
+  · have safe := inv.1 i e (by simp [here])
+    rw [he] at safe
+    exact ⟨safe.1,safe.2.2⟩
 
 end MallowCert.Ptx

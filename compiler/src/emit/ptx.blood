@@ -67,6 +67,8 @@ priv enum PtxInsn {
     Setp { cmp_ty: str, dst: str, lhs: str, rhs: str }
     Unpack(str)
     Warp { op: str, dst: str, args: Vec<str> }
+    Mma { op: str, dst: str, a: str, b: str, c: str }
+    Gather { regs: str, addr: str }
     Mem { write: bool, space: str, ty: str, addr: str, regs: str }
     Atom { op: str, dst: str, addr: str, args: Vec<str> }
     Barrier
@@ -84,6 +86,8 @@ priv fn render_ptx_insn(insn: PtxInsn) -> str {
         .Setp { cmp_ty, dst, lhs, rhs } => "    setp.$cmp_ty $dst, $lhs, $rhs;"
         .Unpack(src) => "    mov.b32 {%_h0, %_h1}, $src;"
         .Warp { op, dst, args } => "    $op $dst, ${std.text.join(args, ", ")}, 0xffffffff;"
+        .Mma { op, dst, a, b, c } => "    mma.sync.aligned.$op $dst, $a, $b, $c;"
+        .Gather { regs, addr } => "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 $regs, [$addr];"
         .Mem { write, space, ty, addr, regs } => {
             if write { "    st.$space.$ty [$addr], $regs;" }
             else { "    ld.$space.$ty $regs, [$addr];" }
@@ -699,6 +703,10 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
                 for lane in 0..4 {
                     b.code.push(.Alu { op: "mov.f32", dst: "%v${d}_$lane", args: [lit.clone()] })
                 }
+            } else if dt is .U32x4 {
+                for lane in 0..4 {
+                    b.code.push(.Alu { op: "mov.u32", dst: "%v${d}_$lane", args: ["$value"] })
+                }
             } else if dt is .F32 | .F16 {
                 let lit = if !float_text.is_empty() { ptx_float_hex(float_text) } else { ptx_float_hex("$value.0") }
                 b.code.push(.Alu { op: "mov.f32", dst: "%r$d", args: [lit.clone()] })
@@ -879,7 +887,7 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
             }
             emit_ptx_addr(mut b, "%p${buf.idx}", index.idx, esz, 0)
             let suf = if vt is .U32x4 { "v4.u32" } else { "v4.f32" }
-            let regs = "{%v${v}_0, %v${v}_1, %v${v}_2, %v${v}_3}"
+            let regs = ptx_vec4_regs(v)
             if op is .VecLoad4 { streaming, .. } {
                 let cache = if streaming { ".cs" } else { "" }
                 b.code.push(.Mem { write: false, space: "global${cache}", ty: suf.clone(), addr: "%_a0", regs: regs.clone() })
@@ -1191,6 +1199,8 @@ priv fn ensure_ptx_operand(
     tmp
 }
 
+priv fn ptx_vec4_regs(vi: u32) -> str { "{%v${vi}_0, %v${vi}_1, %v${vi}_2, %v${vi}_3}" }
+
 priv fn emit_ptx_intrinsic(
     mut b: PtxBuilder,
     d: u32,
@@ -1218,6 +1228,36 @@ priv fn emit_ptx_intrinsic(
         let regs: Vec<str> = []
         for i in 2..args.len() { regs.push("%r${args[i].idx}") }
         b.code.push(.Atom { op: "$op.$suffix", dst: "%r$d", addr: "%_a0", args: regs })
+        return
+    }
+    if callee == "u32x4" && args.len() == 4 {
+        for lane in 0..4 {
+            b.code.push(.Alu { op: "mov.u32", dst: "%v${d}_$lane", args: ["%r${args[lane].idx}"] })
+        }
+        return
+    }
+    if mallow.ir.mma_fragment(callee) is .Some(a_words) && args.len() == 4 {
+        let ty = if callee.ends_with("_s8") { "s8" } else { "u8" }
+        let shape = if a_words == 4 { "m16n8k32" } else { "m16n8k16" }
+        let (a, first_b): (str, u64) = if a_words == 4 {
+            (ptx_vec4_regs(args[1].idx), 2)
+        } else {
+            ("{%r${args[1].idx}, %r${args[2].idx}}", 3)
+        }
+        let words: Vec<str> = []
+        for i in first_b..4 { words.push("%r${args[i].idx}") }
+        b.code.push(.Mma { op: "$shape.row.col.s32.$ty.$ty.s32", dst: ptx_vec4_regs(d), a
+            b: "{${std.text.join(words, ", ")}}", c: ptx_vec4_regs(args[0].idx) })
+        return
+    }
+    if mallow.ir.shared_row_slot(callee) is .Some((load, slot)) && args.len() == 1 {
+        emit_ptx_addr(mut b, b.pr.slots[slot.to_u64()].name, args[0].idx, 4, 0)
+        let regs = ptx_vec4_regs(d)
+        if load == "ld_shared_v4_u32" {
+            b.code.push(.Mem { write: false, space: "shared", ty: "v4.u32", addr: "%_a0", regs })
+        } else {
+            b.code.push(.Gather { regs, addr: "%_a0" })
+        }
         return
     }
     let fast_mn: Option<str> = if callee == "rsqrt_f32" {

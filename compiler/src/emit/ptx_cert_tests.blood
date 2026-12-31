@@ -505,7 +505,11 @@ test "PTX LLM vector and shared windows, masks, and deep guard chains" {
         """
         let _ = llm_checked(shared_src, true)
         let _ = llm_checked(shared_src.replace("i < 256", "i < 257"), false)
-        let _ = llm_checked(shared_src.replace("x & 255", "x & 511"), false)
+        // 256 lanes keep `local_id.x & 511` below 256. A global index reaches 511.
+        let _ = llm_checked(shared_src.replace("x & 255", "x & 511"), true)
+        let _ = llm_checked(shared_src.replace("local_id.x", "global_id.x"), true)
+        let _ = llm_checked(shared_src.replace("local_id.x", "global_id.x").replace("x & 255", "x & 511"), false)
+        let _ = llm_checked(shared_src.replace("x & 255", "(x & 511) + 1"), false)
         let _ = llm_checked(shared_src.replace("i + 7", "i + 8"), false)
         let deep = "target ptx; gpu proc deep(w: buffer<u32>, out: mut buffer<u32>) workgroup(256) {
           lease t: u32 = global_id.x; lease s: u32 = 0; lease h: u32 = t << 4;"
@@ -1634,5 +1638,290 @@ test "PTX source-level load_u16_le and load_u32_le on buffer<u8> verify, certify
                 assert got[1][g] == 0
             }
         }
+    }
+}
+
+/// C[16x8] += A[16x32k] * B[32kx8] per warp. A is staged in `shared` once as
+/// matrix rows for `ldmatrix` and once as one 16-byte fragment per lane. B
+/// goes from the guarded global load straight into registers.
+priv fn mma_k32_source() -> str {
+    """
+    target ptx;
+    gpu proc mma32(a: buffer<u32>, b: buffer<u32>, out: mut buffer<u32>) workgroup(64) {
+      shared rows: [u32; 256];
+      shared frag: [u32; 256];
+      lease tid: u32 = local_id.x;
+      lease gid: u32 = global_id.x;
+      lease lane: u32 = tid & 31;
+      lease warp: u32 = tid >> 5;
+      lease g: u32 = lane >> 2;
+      lease t: u32 = lane & 3;
+      lease c: u32x4 = u32x4(0, 0, 0, 0);
+      lease e: u32x4 = u32x4(0, 0, 0, 0);
+      lease tiles: u32 = min(u32(a.len) >> 7, 1024);
+      lease k: u32 = 0;
+      while k < tiles {
+        lease w0: u32 = 0;
+        lease w1: u32 = 0;
+        lease w2: u32 = 0;
+        lease w3: u32 = 0;
+        lease idx: u32 = k * 128 + lane * 4;
+        if u64(idx) + 4 <= a.len {
+          lease w: u32x4 = ld_v4_u32(a, idx);
+          w0 = w.x;
+          w1 = w.y;
+          w2 = w.z;
+          w3 = w.w;
+        }
+        rows[tid << 2] = w0;
+        rows[(tid << 2) + 1] = w1;
+        rows[(tid << 2) + 2] = w2;
+        rows[(tid << 2) + 3] = w3;
+        barrier();
+        lease top: u32 = (warp << 7) + (g << 3) + t;
+        frag[tid << 2] = rows[top];
+        frag[(tid << 2) + 1] = rows[top + 64];
+        frag[(tid << 2) + 2] = rows[top + 4];
+        frag[(tid << 2) + 3] = rows[top + 68];
+        barrier();
+        lease b0: u32 = 0;
+        lease b1: u32 = 0;
+        lease at: u32 = k * 128 + warp * 64 + g * 8 + t;
+        if u64(at) < b.len { b0 = b[at]; }
+        if u64(at + 4) < b.len { b1 = b[at + 4]; }
+        lease p: u32x4 = ld_shared_v4_u32(frag, tid << 2);
+        c = mma_m16n8k32_s8(c, p, b0, b1);
+        lease q: u32x4 = ldmatrix_m8n8_x4_b16(rows, (warp << 7) + ((lane & 15) << 3) + ((lane >> 4) << 2));
+        e = mma_m16n8k32_s8(e, q, b0, b1);
+        barrier();
+        k = k + 1;
+      }
+      if u64(gid * 8) < out.len { out[gid * 8] = c.x; }
+      if u64(gid * 8 + 1) < out.len { out[gid * 8 + 1] = c.y; }
+      if u64(gid * 8 + 2) < out.len { out[gid * 8 + 2] = c.z; }
+      if u64(gid * 8 + 3) < out.len { out[gid * 8 + 3] = c.w; }
+      if u64(gid * 8 + 4) < out.len { out[gid * 8 + 4] = e.x; }
+      if u64(gid * 8 + 5) < out.len { out[gid * 8 + 5] = e.y; }
+      if u64(gid * 8 + 6) < out.len { out[gid * 8 + 6] = e.z; }
+      if u64(gid * 8 + 7) < out.len { out[gid * 8 + 7] = e.w; }
+    }
+    """
+}
+
+/// C[16x8] += A[16x16k] * B[16kx8] per warp. Matrices 0 and 1 of the load are
+/// A, matrix 2 holds the columns of B, and matrix 3 is not used.
+priv fn mma_k16_source() -> str {
+    """
+    target ptx;
+    gpu proc mma16(a: buffer<u32>, b: buffer<u32>, out: mut buffer<u32>) workgroup(64) {
+      shared tile: [u32; 256];
+      lease tid: u32 = local_id.x;
+      lease gid: u32 = global_id.x;
+      lease lane: u32 = tid & 31;
+      lease warp: u32 = tid >> 5;
+      lease c: u32x4 = u32x4(2147483600, 0, tid, 4294967295);
+      lease tiles: u32 = min(u32(a.len) >> 6, 1024);
+      lease k: u32 = 0;
+      while k < tiles {
+        for j in u32(0)..u32(4) {
+          lease v: u32 = 0;
+          if lane < 16 {
+            lease ia: u32 = k * 64 + lane * 4 + j;
+            if u64(ia) < a.len { v = a[ia]; }
+          } else {
+            if lane < 24 {
+              lease ib: u32 = k * 64 + warp * 32 + (lane - 16) * 4 + j;
+              if u64(ib) < b.len { v = b[ib]; }
+            }
+          }
+          tile[(tid << 2) + j] = v;
+        }
+        barrier();
+        lease m: u32x4 = ldmatrix_m8n8_x4_b16(tile, tid << 2);
+        c = mma_m16n8k16_s8(c, m.x, m.y, m.z);
+        barrier();
+        k = k + 1;
+      }
+      if u64(gid * 4) < out.len { out[gid * 4] = c.x; }
+      if u64(gid * 4 + 1) < out.len { out[gid * 4 + 1] = c.y; }
+      if u64(gid * 4 + 2) < out.len { out[gid * 4 + 2] = c.z; }
+      if u64(gid * 4 + 3) < out.len { out[gid * 4 + 3] = c.w; }
+    }
+    """
+}
+
+/// Byte `i` of `words` as a signed or unsigned 32-bit word, 0 at or past `n` words.
+priv fn mma_byte(words: Vec<u32>, n: u64, i: u64, signed: bool) -> u32 {
+    if i / 4 >= n { return 0 }
+    let v = narrow_at(words, i, 1)
+    if signed && v > 127 { v | 4294967040 } else { v }
+}
+
+/// Element (row, col) of the CPU product. `depth` is the K of one tile.
+priv fn mma_cpu(
+    a: Vec<u32>, a_len: u64, b: Vec<u32>, b_len: u64, depth: u64, warp: u64, row: u64, col: u64, signed: bool
+) -> u32 {
+    let sum = 0u32
+    let tile_a = 16 * depth
+    for k in 0..(a_len * 4 / tile_a) {
+        for i in 0..depth {
+            let x = mma_byte(a, a_len, k * tile_a + row * depth + i, signed)
+            let y = mma_byte(b, b_len, k * tile_a + warp * 8 * depth + col * depth + i, signed)
+            sum = sum.wrapping_add(x.wrapping_mul(y))
+        }
+    }
+    sum
+}
+
+/// Row and column of accumulator word `j` in `lane`, from the PTX ISA figure.
+priv fn mma_cell(lane: u64, j: u64) -> (u64, u64) { ((lane >> 2) + 8 * (j >> 1), (lane & 3) * 2 + (j & 1)) }
+
+test "PTX live INT8 mma.sync matches a CPU matrix product through ld.shared.v4 and ldmatrix" {
+    provide { std.sys.Host, mallow.runtime.MwCuda, mallow.verify.MwCert } {
+        assert mallow.runtime.MwCuda.open() == 0
+        for signed in [true, false] {
+            let ty = if signed { "s8" } else { "u8" }
+            let k32 = mma_k32_source().replace("k32_s8", "k32_$ty")
+            let k16 = mma_k16_source().replace("k16_s8", "k16_$ty")
+            for src in [k32.clone(), k16.clone()] {
+                assert frontend_codes(src).is_empty()
+                let text = llm_checked(src, true)
+                assert text.contains("mma.sync.aligned.m16n8k") && text.contains(".row.col.s32.$ty.$ty.s32 {")
+                assert text.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {")
+            }
+            assert llm_checked(k32, true).contains("ld.shared.v4.u32 {")
+            // `cut` words are missing at the end of B, so that only some lanes
+            // of the last warp pass the guard and the others keep a zero.
+            for (tiles, cut) in [(1u64, 0u64), (3, 0), (3, 29)] {
+                let a: Vec<u32> = []
+                let b: Vec<u32> = []
+                for i in 0..(tiles * 128) { a.push(scramble(i + 40 * tiles)); b.push(scramble(i + 7000)) }
+                // Every extreme product: -128 * -128, -128 * 127, 255 * 255.
+                a[0] = 2155905152
+                b[0] = 2155872128
+                a[8] = 4294967295
+                b[8] = 4294967295
+
+                let b_len = tiles * 128 - cut
+                let got = live_launch("mma32", k32, 1, [a.clone(), b.clone(), Vec.filled(512, 9u32)], [tiles * 128, b_len, 512])
+                assert got[0] == a && got[1] == b
+                for lane in 0..64 {
+                    for j in 0..8 {
+                        let (row, col) = mma_cell(lane % 32, j % 4)
+                        assert got[2][lane * 8 + j] == mma_cpu(a, tiles * 128, b, b_len, 32, lane / 32, row, col, signed)
+                    }
+                }
+
+                let n = tiles * 64
+                let got = live_launch("mma16", k16, 1, [a.clone(), b.clone(), Vec.filled(256, 9u32)], [n, n - cut, 256])
+                assert got[0] == a && got[1] == b
+                for lane in 0..64 {
+                    for j in 0..4 {
+                        let (row, col) = mma_cell(lane % 32, j)
+                        let start: u32 = match j { 0 => 2147483600, 1 => 0, 2 => lane.to_u32(), _ => 4294967295 }
+                        assert got[2][lane * 4 + j] == start.wrapping_add(mma_cpu(a, n, b, n - cut, 16, lane / 32, row, col, signed))
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("${mallow.runtime.cuda_get_device_name()} matched 16x8 INT8 products (s8, u8; K = 32, 96 by ld.shared.v4 and ldmatrix; K = 16, 48), and canaries")
+    }
+}
+
+priv fn warp_source(body: str) -> str {
+    """
+    target ptx;
+    gpu proc f(xs: buffer<u32>, out: mut buffer<u32>, n: u32) workgroup(64) {
+      shared sh: [u32; 64];
+      lease tid: u32 = local_id.x;
+      lease gid: u32 = global_id.x;
+      lease c: u32x4 = u32x4(0, 0, 0, 0);
+      lease v: u32 = 0;
+      lease k: u32 = 0;
+      $body
+      if u64(gid) < out.len { out[gid] = c.x ^ c.w; }
+    }
+    """
+}
+
+test "PTX warp-synchronous mma and 16-byte shared loads reject divergence, partial warps, misalignment and overruns" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let mma = "c = mma_m16n8k16_s8(c, v, v, v);"
+        let row = "(tid & 15) * 4"
+        let guarded = "if u64(gid) < xs.len { v = xs[gid]; }"
+        let good = [
+            "$mma",
+            "$guarded $mma",
+            "c = ld_shared_v4_u32(sh, $row);",
+            "c = ldmatrix_m8n8_x4_b16(sh, $row);",
+            "c = ldmatrix_m8n8_x4_b16(sh, 60);",
+            "if n > 3 { $mma }",
+            "while k < min(n, 9) { $guarded $mma k = k + 1; }",
+            // A plain shared load is not synchronous. Any lanes may run it.
+            "if tid < 16 { c = ld_shared_v4_u32(sh, tid << 2); }",
+        ]
+        for body in good {
+            if !frontend_codes(warp_source(body)).is_empty() { std.sys.Stdio.eprintln("$body ${frontend_codes(warp_source(body))}"); assert false }
+            let _ = llm_checked(warp_source(body), true)
+        }
+        let load = "c = ldmatrix_m8n8_x4_b16(sh, $row);"
+        let bad: Vec<(str, str, str)> = [
+            ("if tid < 16 { $mma }", "E0365", "divergent barrier or warp synchronization"),
+            ("if tid < 16 { $load }", "E0365", "divergent barrier or warp synchronization"),
+            ("$guarded if v > 3 { $mma }", "E0365", "divergent barrier or warp synchronization"),
+            ("if tid == 3 { return; } $mma", "E0365", "divergent barrier or warp synchronization"),
+            ("if tid == 3 { return; } $load", "E0365", "divergent barrier or warp synchronization"),
+            ("while k < (tid & 3) { $mma k = k + 1; }", "E0365", "divergent barrier or warp synchronization"),
+            ("k = tid & 3; while k < 4 { $mma k = k + 1; }", "E0365", "iterations differ between lanes"),
+            ("c = ld_shared_v4_u32(sh, 1);", "E0344", "memory bounds, alignment or permissions"),
+            ("c = ldmatrix_m8n8_x4_b16(sh, (tid & 15) * 2 + 1);", "E0344", "shared row bounds or 16-byte alignment"),
+            ("c = ld_shared_v4_u32(sh, (tid & 7) * 2);", "E0344", "memory bounds, alignment or permissions"),
+            ("c = ld_shared_v4_u32(sh, 64);", "E0341", "memory bounds, alignment or permissions"),
+            ("c = ldmatrix_m8n8_x4_b16(sh, 64);", "E0341", "shared row bounds or 16-byte alignment"),
+            ("c = ldmatrix_m8n8_x4_b16(sh, (tid & 31) * 4);", "E0341", "shared row bounds or 16-byte alignment"),
+            ("c = ld_shared_v4_u32(sh, tid * 4);", "E0341", "memory bounds, alignment or permissions"),
+        ]
+        for (body, code, reason) in bad { warp_rejected(warp_source(body), code, reason) }
+        // The front end only accepts powers of two, so rewrite the entry and the
+        // policy to show Lean every other group size too.
+        let max: u64 = 18446744073709551615
+        for (body, collective) in [(mma.clone(), true), (load.clone(), true), ("c = ld_shared_v4_u32(sh, $row);", false)] {
+            let a = gpu_artifact(warp_source(body))
+            for n in [1u32, 16, 31, 32, 33, 48, 64, 96] {
+                let ptx = a.ptx.replace(".reqntid 64,", ".reqntid $n,")
+                let policy = PtxPolicy { entry: "f", threads: n, buffers: [
+                    PtxBufferSpec { name: "xs", writable: false, at_least: "xs", max_count: max },
+                    PtxBufferSpec { name: "out", writable: true, at_least: "out", max_count: max },
+                ], floats: ["u32:param_n"] }
+                let status = mallow.verify.check_ptx_inproc(encode_ptx_policy(policy), encode_ptx_cert(ptx), ptx)
+                if collective && n % 32 != 0 {
+                    assert status is .Rejected
+                    assert mallow.verify.mach_check_error(status).contains("needs a workgroup of full warps, not $n threads")
+                } else { assert status is .Ok }
+                let source = warp_source(body).replace("workgroup(64)", "workgroup($n)")
+                if n == 16 || n == 48 { assert frontend_codes(source).contains("E0366") == (collective || n == 48) }
+            }
+        }
+        // Edits of the emitted text: shape, operand count, space and offset.
+        let a = gpu_artifact(warp_source("$load $mma"))
+        for (from, to) in [("m16n8k16.row", "m16n8k32.row"), ("m16n8k16", "m16n16k16"), (".row.col", ".col.row"),
+            ("s8.s8.s32", "s8.s8.s32.satfinite"), ("m8n8.x4", "m8n8.x2"), ("x4.shared", "x4.global"), ("ldmatrix.sync", "ldmatrix"),
+            (".align 16", ".align 8"), ("sh[256]", "sh[240]"), (".reqntid 64", ".reqntid 48")] {
+            let ptx = a.ptx.replace(from, to)
+            assert ptx != a.ptx && !(mallow.verify.check_ptx_inproc(a.policy, encode_ptx_cert(ptx), ptx) is .Ok)
+        }
+        assert mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx) is .Ok
+    }
+}
+
+/// The front end names `code`, and Lean alone rejects the same PTX for `reason`.
+priv fn warp_rejected(source: str, code: str, reason: str) needs { mallow.verify.MwCert, std.sys.Stdio } {
+    let codes = frontend_codes(source)
+    let a = gpu_artifact(source)
+    let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+    let message = mallow.verify.mach_check_error(status)
+    if !codes.contains(code) || !(status is .Rejected) || !message.contains(reason) {
+        std.sys.Stdio.eprintln("expected $code and '$reason', got $codes and '$message'\n$source")
+        assert false
     }
 }

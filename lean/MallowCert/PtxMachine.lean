@@ -48,8 +48,11 @@ structure Input where
   tid : Nat
   /-- Ghost snapshots for the verifier only. The machine always runs with these erased. -/
   ghosts : Oracle := fun _ _ => 0
+  /-- Counters of the loops that all lanes turn together, by header. Ghosts too,
+      but equal in every lane. -/
+  rounds : Nat → Nat := fun _ => 0
 
-def Input.real (u : Input) : Input := { u with ghosts := fun _ _ => 0 }
+def Input.real (u : Input) : Input := { u with ghosts := fun _ _ => 0, rounds := fun _ => 0 }
 
 def byteLane (signed : Bool) (word lane : Nat) : Int :=
   let byte := (word >>> (8*lane)) % 256
@@ -108,8 +111,9 @@ def Bin.eval (op : Bin) (x y : Nat) : Nat :=
   | .eq => if x = y then 1 else 0
 
 /-- The same syntax describes an instruction RHS and a symbolic value.
-    sym, load, idx and top never occur in decoded instructions. sym and load
-    are both ghost snapshots. load marks a word that came out of memory. -/
+    sym, load, idx, round and top never occur in decoded instructions. sym and
+    load are both ghost snapshots. load marks a word that came out of memory.
+    round is the counter that every lane has at the loop header `pc`. -/
 inductive Term where
   | num (n : Nat)
   | tid | cta | grid | top
@@ -117,6 +121,7 @@ inductive Term where
   | sym (id : Nat) (r : PtxReg)
   | load (id : Nat) (r : PtxReg)
   | idx (id : Nat) (r : PtxReg)
+  | round (pc : Nat)
   | tri (op : Tri) (x y z : Term)
   | base (name : String)
   | len (name : String)
@@ -134,6 +139,7 @@ def Term.eval (u : Input) (r : Regs) : Term → Nat
   | .scalar s => u.launch.scalar s
   | .sym id d | .load id d => u.ghosts id d
   | .idx id d => ((u.ghosts id d % (2^32-4)) / 4) * 4
+  | .round pc => u.rounds pc
   | .tri op x y z => op.eval (x.eval u r) (y.eval u r) (z.eval u r)
   | .base s => (u.launch.buf s).base
   | .len s => (u.launch.buf s).count
@@ -149,6 +155,7 @@ inductive Act where
   | jump (pc : Nat)
   | branch (p : PtxReg) (yes no : Nat)
   | sync (ds : List PtxReg)
+  | gather (a : PtxReg) (ds : List PtxReg)
   | mem (write : Bool) (sp : Space) (t : PtxType) (addr : PtxReg) (ds : List PtxReg)
   | atomic (op : Atom) (d addr : PtxReg) (x y : Term)
   | divide (t : PtxType) (d : PtxReg) (x y : Term) (rem : Bool)
@@ -214,6 +221,9 @@ def lower (m : PtxModule) (pc : Nat) : PtxInsn → Act
   | .label .. => .jump (pc+1)
   | .barrier => .sync []
   | .warp _ d _ => if m.threads % 32 == 0 then .sync [d] else .fault
+  -- The products are not claimed: each lane receives arbitrary words.
+  | .mma _ d _ _ _ => if m.threads % 32 == 0 then .sync d else .fault
+  | .ldmatrix ds a => if m.threads % 32 == 0 then .gather a ds else .fault
   | .unpack lo hi _ => .forget [lo,hi]
   | .bra p target =>
     match m.code.findIdx? (· == .label target) with
@@ -275,11 +285,13 @@ inductive Event where
   | atomic (op : Atom) (addr x y : Nat)
   | divide (divisor : Nat) (overflow : Bool)
   | sync (pc : Nat)
+  /-- A rendezvous at which the lane also has its 16-byte shared row read. -/
+  | gather (pc addr : Nat)
   | localOp
   deriving Repr
 
 def Event.syncPC : Event → Option Nat
-  | .sync pc => some pc
+  | .sync pc | .gather pc _ => some pc
   | _ => none
 
 def syncs (es : List Event) := es.filterMap Event.syncPC
@@ -301,6 +313,8 @@ def advance (u : Input) (pc : Nat) (r data : Regs) : Act → Option (Event × Na
   | .jump to => some (.localOp,to,r)
   | .branch p yes no => some (.localOp,if r p ≠ 0 then yes else no,r)
   | .sync ds => some (.sync pc,pc+1,overwrite r ds data)
+  -- The words come from the rows of other lanes, so they are opaque.
+  | .gather a ds => some (.gather pc (r a),pc+1,overwrite r ds data)
   | .mem w sp t a ds => some (.access sp (r a) t w,pc+1,overwrite r ds data)
   -- The word read is opaque: other lanes and groups may have updated it.
   | .atomic op d a x y =>
@@ -383,8 +397,8 @@ inductive Step {n : Nat} (s : PtxMachine n) : PtxMachine n → Prop where
   | localStep (i : Fin n) (e : Event) (tail : List Event) (data : Nat → UInt8)
       (head : s.remaining i = e :: tail) (localOnly : e.syncPC = none) :
       Step s {s.commit e data with remaining := fun j => if j = i then tail else s.remaining j}
-  | rendezvous (pc : Nat) (tails : Fin n → List Event)
-      (all : ∀ i, s.remaining i = .sync pc :: tails i) :
+  | rendezvous (pc : Nat) (heads : Fin n → Event) (tails : Fin n → List Event)
+      (all : ∀ i, s.remaining i = heads i :: tails i) (same : ∀ i, (heads i).syncPC = some pc) :
       Step s {s with remaining := tails}
 
 end MallowCert.Ptx

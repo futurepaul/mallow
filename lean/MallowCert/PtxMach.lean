@@ -268,6 +268,26 @@ def Atom.arity : Atom → Nat
 def Atom.parse (s : String) : Option Atom :=
   [.add,.min,.max,.or,.cas].find? fun op => op.text == s
 
+/-- INT8 tensor core products of 16x8 matrices with 16 or 32 inner elements.
+    Both factors have the same signedness and the accumulator wraps. -/
+inductive Mma where
+  | k16_s8 | k16_u8 | k32_s8 | k32_u8
+  deriving DecidableEq, Repr
+
+def Mma.text : Mma → String
+  | .k16_s8 => "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32"
+  | .k16_u8 => "mma.sync.aligned.m16n8k16.row.col.s32.u8.u8.s32"
+  | .k32_s8 => "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"
+  | .k32_u8 => "mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32"
+
+/-- Words of each factor held by one lane, for A and then B. -/
+def Mma.words : Mma → Nat × Nat
+  | .k16_s8 | .k16_u8 => (2,1)
+  | .k32_s8 | .k32_u8 => (4,2)
+
+def Mma.parse (s : String) : Option Mma :=
+  [.k16_s8,.k16_u8,.k32_s8,.k32_u8].find? fun op => op.text == s
+
 def Op.arity : Op → Nat
   | .mov | .neg | .notOp | .rsqrt_approx | .rcp_approx | .ex2_approx | .sqrt_rn
   | .sin_approx | .cos_approx | .lg2_approx | .sqrt_approx | .absOp | .clz | .popc | .brev => 1
@@ -286,6 +306,10 @@ inductive PtxInsn where
   | warp (op : Warp) (dst : PtxReg) (args : List Arg)
   | mem (write : Bool) (space : Space) (ty : PtxType) (addr : PtxReg) (regs : List PtxReg)
   | atom (op : Atom) (dst addr : PtxReg) (args : List Arg)
+  | mma (op : Mma) (d a b c : List PtxReg)
+  /-- Four 8x8 matrices of 16-bit elements. Every lane supplies the address of
+      one 16-byte row, and receives words read through other lanes' rows. -/
+  | ldmatrix (ds : List PtxReg) (addr : PtxReg)
   | barrier
   | ret
   | trap (pred : Option PtxPred)
@@ -302,6 +326,8 @@ structure PtxModule where
   deriving BEq, Repr
 
 def regList (rs : List PtxReg) := String.intercalate ", " (rs.map PtxReg.text)
+def braced (rs : List PtxReg) := "{" ++ regList rs ++ "}"
+def ldmatrixText := "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
 def guardText (p : Option PtxPred) := (p.map (·.text ++ " ")).getD ""
 
 def PtxInsn.render : PtxInsn → String
@@ -324,6 +350,9 @@ def PtxInsn.render : PtxInsn → String
     "    " ++ (if w then "st." else "ld.") ++ space.text ++ "." ++ t.text ++ " " ++ operands ++ ";"
   | .atom op d addr args =>
     s!"    {op.text} {d.text}, [{addr.text}], " ++ String.intercalate ", " (args.map Arg.text) ++ ";"
+  | .mma op d a b c =>
+    "    " ++ op.text ++ " " ++ String.intercalate ", " ([d,a,b,c].map braced) ++ ";"
+  | .ldmatrix ds addr => "    " ++ ldmatrixText ++ " " ++ braced ds ++ ", [" ++ addr.text ++ "];"
   | .barrier => "    bar.sync 0;"
   | .ret => "    ret;"
   | .trap p => "    " ++ guardText p ++ "trap;"
@@ -384,6 +413,13 @@ def decodeInsn (line : String) : Option PtxInsn := do
   if mn == "mov.b32" && operands.startsWith "{" then
     let [lo,hi,a] := args | none
     return .unpack (← PtxReg.parse (lo.drop 1).toString) (← PtxReg.parse (hi.dropEnd 1).toString) (← Arg.parse a)
+  if let some op := Mma.parse mn then
+    let [d,a,b,c] ← ((stripPair operands).splitOn "}, {").mapM fun s => (s.splitOn ", ").mapM PtxReg.parse
+      | none
+    return .mma op d a b c
+  if mn == ldmatrixText then
+    let [ds,a] := (operands.drop 1).toString.splitOn "}, " | none
+    return .ldmatrix (← (ds.splitOn ", ").mapM PtxReg.parse) (← PtxReg.parse (stripPair a))
   let dst :: src := args | none
   let d ← PtxReg.parse dst
   if let some warp := Warp.parse mn then

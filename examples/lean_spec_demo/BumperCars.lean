@@ -195,4 +195,26 @@ theorem blend_machine (ok : blend_proc.accepted) (src dst sa : UInt8) :
   rw [← blend_correct, BitVec.ofNat_toNat, BitVec.setWidth_eq]
   exact blend_matches_machine ok _ _ _
 
+/-- The high and low halves together are the exact natural-number product,
+    including at the maximal unsigned inputs. -/
+theorem product_correct (a b : Word64) :
+    (wordOp .mulhi .w64 .unsigned a b).toNat * 2^64 +
+      (wordOp .mul .w64 .unsigned a b).toNat = a.toNat * b.toNat := by
+  rw [mulhi64_op, mul64_op, mulhi_product]
+
+def adlerStep (s : Nat × Nat) (b : UInt8) : Nat × Nat :=
+  let a := (s.1 + b.toNat) % 65521
+  (a, (s.2 + a) % 65521)
+
+/-- The loop loads bytes by index. The specification only sees their list. -/
+def adlerLoop (bytes : ByteArray) : Nat → Nat × Nat
+  | 0 => (1, 0)
+  | i+1 => adlerStep (adlerLoop bytes i) (bytes[i]?.getD 0)
+
+theorem adler_correct (bytes : ByteArray) :
+    adlerLoop bytes bytes.size = bytes.toList.foldl adlerStep (1,0) := by
+  apply byteSlice_fold bytes adlerStep _ (adlerLoop bytes) rfl
+  intro i hi
+  rw [adlerLoop, getElem?_pos bytes i hi, Option.getD_some]
+
 end BumperCars

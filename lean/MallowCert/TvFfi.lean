@@ -23,8 +23,15 @@ private def storageWidth : WireDecode Width := do
   | 8 => return .w64
   | _ => failure
 
--- MWT2 adds fixed object fields (tag 6), immutable table reads (tag 7)
--- and a bounded, execution-order list of stores after the two roots.
+/- MWT2 additions (all indices are u32 little-endian):
+   * Tag 4, op 19, bits 64, sign 0, lhs index, rhs index = unsigned mulhi.
+     Boolean &, |, ^ keep tag 4, ops 5/6/7, bits 32 or 64, sign 0.
+   * Tags 6/7 read fixed fields and immutable tables. After pre index,
+     body index 0xffffffff means void (Lean: isVoid := true, body := .const 0).
+     The normal u32 store count and execution-order stores still follow.
+   * No loop opcode. Emit the value graph and stores for the unrolled constant
+     trips, using literal byte offsets. The checked machine keeps its branches.
+     Neither new sentinel nor op 19 is legal in MWT1. -/
 private def readProc (memory : Bool) : WireDecode TvSpec := do
   let n ← index
   guard (n > 0 && n ≤ 65536 && n ≤ (← get).remaining)
@@ -44,12 +51,13 @@ private def readProc (memory : Bool) : WireDecode TvSpec := do
         let (x,c,d) ← ref
         pure (.bitNot x,c+1,d+1)
       | 4 => do
-        let some op := #[ConstBinOp.add,.sub,.mul,.div,.rem,.bitAnd,.bitOr,.bitXor,.shl,.shr,.sar,
-          .eq,.ne,.lt,.le,.gt,.ge,.and,.or][(← byte).toNat]? | failure
+        let some op := #[TvBinOp.add,.sub,.mul,.div,.rem,.bitAnd,.bitOr,.bitXor,.shl,.shr,.sar,
+          .eq,.ne,.lt,.le,.gt,.ge,.and,.or,.mulhi][(← byte).toNat]? | failure
         let w ← match ← byte with
           | 32 => pure Width.w32 | 64 => pure Width.w64 | _ => failure
         let sign ← match ← byte with
           | 0 => pure Signedness.unsigned | 1 => pure Signedness.signed | _ => failure
+        guard (op != .mulhi || (memory && w == .w64 && sign == .unsigned))
         let (x,c,d) ← ref
         let (y,e,f) ← ref
         pure (.bin op w sign x y,c+e+1,max d f + 1)
@@ -71,7 +79,11 @@ private def readProc (memory : Bool) : WireDecode TvSpec := do
     guard (node.2.1 ≤ 131072 && node.2.2 ≤ 1024)
     nodes := nodes.push node
   let some (pre,_,_) := nodes[← index]? | failure
-  let some (body,_,_) := nodes[← index]? | failure
+  let bodyIdx ← index
+  let isVoid := memory && bodyIdx == 0xffffffff
+  let body ← if isVoid then pure (TvIrProc.const 0) else do
+    let some (body,_,_) := nodes[bodyIdx]? | failure
+    pure body
   let mut writes := []
   if memory then
     let count ← index
@@ -85,7 +97,7 @@ private def readProc (memory : Bool) : WireDecode TvSpec := do
       cost := cost + c
       guard (cost ≤ 131072)
       writes := (i.toFin,off,width,value) :: writes
-  return {pre, body, writes}
+  return {pre, body, writes, isVoid}
 
 private def readModule : WireDecode TvModule := do
   let magic ← u32
@@ -246,7 +258,7 @@ def Executes (p : PublicPolicy) (m : ProgramModule) (row : String × TvSpec) : P
     ∀ s words, PolicyEntry p x b.cert.maxRid s words →
       let ρ := atEntry s b.cert.maxRid
       (∀ fuel, runsSafely b.prog b.cert.maxRid fuel s) ∧
-      Runs b.prog b.cert.maxRid s.mem.regions s (addresses ρ (row.2.eval ρ))
+      RunsFor row.2.isVoid b.prog b.cert.maxRid s.mem.regions s (addresses ρ (row.2.eval ρ))
 
 theorem export_total {p m row} (safe : ModulePolicySound p m)
     (checked : ∀ b ∈ m.procs, b.name = Prod.fst row → tvCheckProc row.2 b.prog (policyShape p row.1)) :

@@ -71,6 +71,139 @@ private def interleaved : Array Insn :=
 #guard !tvCheckProc afterStore interleaved (fun _ => .ptrRegion 0 32 true [])
 #guard tvCheckProc afterStore interleaved (fun i => .ptrRegion i.val 32 true [])
 
+private def highProduct : TvIrProc := .bin .mulhi .w64 .unsigned (.param 0) (.param 1)
+private def lowProduct : TvIrProc := .bin .mul .w64 .unsigned (.param 0) (.param 1)
+private def mulCode : Array Insn :=
+  #[.movReg .w64 .rax .rdi, .mul .w64 .rsi, .movReg .w64 .r9 .rdx, .movReg .w64 .rax .r9, .ret]
+#guard accepts highProduct mulCode
+#guard !accepts lowProduct mulCode
+#guard !accepts highProduct #[.movReg .w64 .rax .rdi, .mul .w64 .rsi, .ret]
+#guard !accepts highProduct #[.movReg .w64 .rax .rdi, .mul .w32 .rsi, .movReg .w64 .rax .rdx, .ret]
+-- The same MUL must also supply the exact low word stored through the third parameter.
+#guard tvCheckProc {body := highProduct, writes := [(2,0,.w64,lowProduct)]}
+  #[.movReg .w64 .r8 .rdx, .movReg .w64 .rax .rdi, .mul .w64 .rsi,
+    .storeReg .w64 {base := some .r8} .rax, .movReg .w64 .rax .rdx, .ret]
+
+-- Specialize the audited concrete instruction theorem to the actual MUL above.
+example (s t : MachineState) (pc : s.pc = 1) (n : Nat)
+    (run : stepConcrete mulCode s n = .next t) :
+    (t.regs.get .rdx).toNat * 2^64 + (t.regs.get .rax).toNat =
+      (s.regs.get .rax).toNat * (s.regs.get .rsi).toNat :=
+  (mul64_step (r := .rsi) (by rw [pc]; rfl) run).2.2
+
+private def voidGraph : TvSpec :=
+  {isVoid := true, writes := [(0,0,.w32,.bin .add .w32 .unsigned
+    (.cast .u32 (.memRead 0 0 .w32)) (.const 1))]}
+private def voidCode (imm : Int) (offset : Int) (rax : Int) : Array Insn :=
+  #[.loadMem .w32 .r9 {base := some .rdi, width := .w32},
+    .movImm .w32 .rax imm, .movReg .w32 .r8 .rax, .aluReg .add .w32 .r9 .r8,
+    .storeReg .w32 {base := some .rdi, width := .w32, disp := offset} .r9,
+    .movImm .w64 .rax rax, .ret]
+#guard tvCheckProc voidGraph (voidCode 1 0 0)
+#guard tvCheckProc voidGraph (voidCode 1 0 (-1))
+#guard !tvCheckProc voidGraph (voidCode 2 0 0)
+#guard !tvCheckProc voidGraph (voidCode 1 4 0)
+#guard !tvCheckProc voidGraph #[.ret]
+#guard !tvCheckProc voidGraph #[.trap]
+#guard !tvCheckProc {voidGraph with isVoid := false} (voidCode 1 0 (-1))
+
+private def boolGraph (op : TvBinOp) : TvIrProc :=
+  let ab := TvIrProc.bin .le .w64 .unsigned (.param 0) (.param 1)
+  let ac := TvIrProc.bin .le .w64 .unsigned (.param 0) (.param 2)
+  .branch (.bin op .w32 .unsigned ab ac) (.param 0) (.param 1)
+
+private def byteCode (op : AluOp) (branch : Bool) : Array Insn :=
+  #[.cmpReg .w64 .rdi .rsi, .setcc .r8 .leU, .cmpReg .w64 .rdi .rdx, .setcc .r9 .leU,
+    .aluReg op .w8 .r8 .r9, .movReg .w64 .rax .rsi] ++
+  if branch then #[.jcc .eq 8, .movReg .w64 .rax .rdi, .ret]
+  else #[.testReg .w8 .r8 .r8, .cmovReg .ne .w64 .rax .rdi, .ret]
+
+#guard accepts (boolGraph .bitAnd) (byteCode .and false)
+#guard accepts (boolGraph .bitOr) (byteCode .or false)
+#guard accepts (boolGraph .bitXor) (byteCode .xor false)
+#guard accepts (boolGraph .bitAnd) (byteCode .and true)
+#guard accepts (boolGraph .bitOr) (byteCode .or true)
+#guard accepts (boolGraph .bitXor) (byteCode .xor true)
+#guard !accepts (boolGraph .bitOr) (byteCode .and false)
+-- The upper 56 bits of R8 are still arbitrary. A full-register test is unsound.
+#guard !accepts (boolGraph .bitAnd) ((byteCode .and false).set! 6 (.testReg .w64 .r8 .r8))
+
+-- MOVZX followed by a 32-bit AND, with the allocator exchanging its inputs.
+#guard accepts (.branch (.bin .bitAnd .w32 .unsigned
+    (.bin .le .w32 .unsigned (.param 0) (.param 1))
+    (.bin .le .w32 .unsigned (.param 0) (.param 2))) (.param 0) (.param 1))
+  #[.cmpReg .w32 .rdi .rsi, .setcc .r8 .leU, .movzxReg .w32 .w8 .r8 .r8,
+    .cmpReg .w32 .rdi .rdx, .setcc .r9 .leU, .movzxReg .w32 .w8 .r9 .r9,
+    .aluReg .and .w32 .r9 .r8, .movReg .w64 .rax .rsi,
+    .cmovReg .ne .w64 .rax .rdi, .ret]
+
+-- A constant condition is folded on both sides of the refinement.
+#guard tvCheckProc {pre := .bin .ge .w64 .unsigned (.const 4) (.const 1), body := .param 0}
+  #[.movImm .w64 .rax 4, .cmpImm .w64 .rax 1, .jcc .ltU 5,
+    .movReg .w64 .rax .rdi, .ret, .trap]
+
+#guard tvCheckProc {pre := .bin .lt .w64 .unsigned (.const 4) (.const 1), body := .param 0}
+  #[.movImm .w64 .rax 4, .cmpImm .w64 .rax 1, .jcc .geU 5,
+    .movReg .w64 .rax .rdi, .ret, .trap]
+#guard !tvCheckProc {pre := .const 0, isVoid := true}
+  #[.storeImm .w64 {base := some .rdi} 1, .trap]
+
+private def countCode (trips : Int) : Array Insn :=
+  #[.movImm .w32 .rax 0, .cmpImm .w32 .rax trips, .jcc .geU 5,
+    .incDec true .w32 .rax, .jmp 1, .ret]
+#guard accepts (.const 10) (countCode 10)
+#guard accepts (.const 64) (countCode 64)
+#guard !accepts (.const 63) (countCode 64)
+
+private def limbs (r : Reg) : MemOp :=
+  { base := some r, index := some .r8, scale := 8, width := .w64 }
+
+-- The register allocation, stack save, and both back/exit edges of loop4.mlw.
+private def loopCode (bound : Int) : Array Insn :=
+  #[.stackStore .rbx 0 true, .aluReg .xor .w32 .r9 .r9, .aluReg .xor .w32 .r8 .r8,
+    .cmpImm .w64 .r8 bound, .jcc .geU 23,
+    .loadMem .w64 .rcx (limbs .rdi), .loadMem .w64 .rbx (limbs .rsi),
+    .aluReg .add .w64 .rcx .rbx, .movReg .w64 .rbx .rcx, .aluReg .add .w64 .rbx .r9,
+    .loadMem .w64 .r9 (limbs .rdi), .cmpReg .w64 .rcx .r9,
+    .movImm .w32 .r9 0, .movImm .w32 .r11 1, .cmovReg .ltU .w32 .r9 .r11,
+    .cmpReg .w64 .rbx .rcx, .movImm .w32 .rcx 0, .movImm .w32 .r11 1,
+    .cmovReg .ltU .w32 .rcx .r11, .aluReg .or .w64 .r9 .rcx,
+    .storeReg .w64 (limbs .rdx) .rbx, .aluImm .add .w64 .r8 1, .jmp 3,
+    .movReg .w64 .rax .r9, .stackLoad .rbx 0 true, .ret]
+
+private def loopGraph : TvSpec :=
+  (List.range 4).foldl (fun p i =>
+    let a := TvIrProc.memRead 0 (8*i) .w64
+    let t := TvIrProc.bin .add .w64 .unsigned a (.memRead 1 (8*i) .w64)
+    let z := TvIrProc.bin .add .w64 .unsigned t p.body
+    { body := .bin .bitOr .w64 .unsigned (.bin .lt .w64 .unsigned t a) (.bin .lt .w64 .unsigned z t)
+      writes := (2,8*i,.w64,z)::p.writes }) {body := .const 0}
+
+private def distinctLimbs : Shape := fun i => .ptrRegion i.val 32 true []
+#guard tvCheckProc loopGraph (loopCode 4) distinctLimbs
+#guard !tvCheckProc loopGraph (loopCode 3) distinctLimbs
+#guard !tvCheckProc loopGraph (loopCode 5) distinctLimbs
+#guard !tvCheckProc loopGraph (loopCode 4)
+#guard !tvCheckProc {body := .const 0} #[.jmp 0]
+
+private def u32le (n : Nat) : ByteArray := ⟨(Array.range 4).map fun i => (n >>> (8 * i)).toUInt8⟩
+
+-- One procedure, "f", with params 0 and 1, precondition 1, and a binary node.
+private def fixture (v2 : Bool) (op bits sign : UInt8) (body : Nat) : ByteArray :=
+  (if v2 then "MWT2" else "MWT1").toUTF8 ++ Impl.artifact.tv.extract 4 12 ++
+    u32le 1 ++ u32le 1 ++ "f".toUTF8 ++ u32le 4 ++
+    ⟨#[1,0,1,1,0,1,0,0,0,0,0,0,0,4,op,bits,sign]⟩ ++ u32le 0 ++ u32le 1 ++
+    u32le 2 ++ u32le body ++ if v2 then u32le 0 else .empty
+
+#guard decodeTvModule (fixture false 2 64 0 3) = some #[("f",{body := lowProduct})]
+#guard decodeTvModule (fixture true 19 64 0 3) = some #[("f",{body := highProduct})]
+#guard decodeTvModule (fixture true 2 64 0 0xffffffff) = some #[("f",{isVoid := true})]
+#guard (decodeTvModule (fixture false 19 64 0 3)).isNone
+#guard (decodeTvModule (fixture false 2 64 0 0xffffffff)).isNone
+#guard (decodeTvModule (fixture true 19 32 0 3)).isNone
+#guard (decodeTvModule (fixture true 19 64 1 3)).isNone
+#guard (decodeTvModule (fixture true 19 64 0 4)).isNone
+
 -- Altering the generated graph or extracted table alone also fails, even
 -- when the original artifact and witness still pass their own checks.
 #guard !({Impl.html_classify_proc with tables := []} : Spec.AuthenticatedProc).accepted

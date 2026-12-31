@@ -1,7 +1,7 @@
 import MallowCert.Lang
 import MallowCert.X86.Sound
 
-/-! Translation validation for loop-free SysV procedures. The two evaluators share
+/-! Translation validation for bounded SysV procedures. The two evaluators share
     word operations, never locations or register allocation decisions. -/
 namespace MallowCert.Tv
 open Lang
@@ -32,14 +32,75 @@ def inputs (args : Nat → Word) (rs : Regions) (n : Nat) : Env where
   base := globalBase rs
   table := fun id w off => readAt rs n (globalBase rs id + off) w
 
-abbrev TvBinOp := ConstBinOp
+/-- Keep the language schema unchanged. Only TV adds an unsigned high product. -/
+inductive TvBinOp where
+  | scalar (op : ConstBinOp)
+  | mulhi
+  deriving Inhabited, DecidableEq, Repr
+
+namespace TvBinOp
+instance : Coe ConstBinOp TvBinOp := ⟨scalar⟩
+@[match_pattern] abbrev add := scalar .add
+@[match_pattern] abbrev sub := scalar .sub
+@[match_pattern] abbrev mul := scalar .mul
+@[match_pattern] abbrev div := scalar .div
+@[match_pattern] abbrev rem := scalar .rem
+@[match_pattern] abbrev bitAnd := scalar .bitAnd
+@[match_pattern] abbrev bitOr := scalar .bitOr
+@[match_pattern] abbrev bitXor := scalar .bitXor
+@[match_pattern] abbrev shl := scalar .shl
+@[match_pattern] abbrev shr := scalar .shr
+@[match_pattern] abbrev sar := scalar .sar
+@[match_pattern] abbrev min := scalar .min
+@[match_pattern] abbrev max := scalar .max
+@[match_pattern] abbrev eq := scalar .eq
+@[match_pattern] abbrev ne := scalar .ne
+@[match_pattern] abbrev lt := scalar .lt
+@[match_pattern] abbrev le := scalar .le
+@[match_pattern] abbrev gt := scalar .gt
+@[match_pattern] abbrev ge := scalar .ge
+@[match_pattern] abbrev and := scalar .and
+@[match_pattern] abbrev or := scalar .or
+end TvBinOp
+
+def mulhi (a b : Word) : Word := BitVec.ofNat 64 (a.toNat * b.toNat / 2^64)
+
+theorem mulhi_product (x y : Word) :
+    (mulhi x y).toNat * 2^64 + (x * y).toNat = x.toNat * y.toNat := by
+  have h : x.toNat * y.toNat < 2^64 * 2^64 :=
+    Nat.mul_lt_mul_of_lt_of_lt x.isLt y.isLt
+  rw [mulhi, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ((Nat.div_lt_iff_lt_mul (by decide)).mpr h),
+    BitVec.toNat_mul, Nat.mul_comm]
+  exact Nat.div_add_mod _ _
+
+/-- MUL reads both operands before modifying either RDX or RAX. -/
+theorem mul64_step {prog : Array Insn} {s t : MachineState} {n : Nat} {r : Reg}
+    (fetch : prog[s.pc]? = some (.mul .w64 r)) (step : stepConcrete prog s n = .next t) :
+    let a := s.regs.get .rax
+    let b := s.regs.get r
+    let lo := t.regs.get .rax
+    let hi := t.regs.get .rdx
+    lo = a * b ∧ hi = mulhi a b ∧ hi.toNat * 2^64 + lo.toNat = a.toNat * b.toNat := by
+  unfold stepConcrete at step
+  rw [fetch] at step
+  dsimp only at step
+  split at step <;> try contradiction
+  cases step
+  simp only [RegFile.write, RegFile.set, writeBits, readBits_w64, Width.bits,
+    Nat.shiftRight_eq_div_pow]
+  exact ⟨rfl,rfl,mulhi_product _ _⟩
+
+@[simp] def evalTvBin (op : TvBinOp) (w : Width) (sg : Signedness) (x y : Word) : Option UInt64 :=
+  match op with
+  | .scalar op => evalConstBinOp op ⟨x⟩ ⟨y⟩ w.bits sg false
+  | .mulhi => if w = .w64 ∧ sg = .unsigned then some ⟨mulhi x y⟩ else none
 
 def wordOp (op : TvBinOp) (w : Width) (sg : Signedness) (x y : Word) : Word :=
-  ((evalConstBinOp op ⟨x⟩ ⟨y⟩ w.bits sg false).getD 0).toBitVec
+  ((evalTvBin op w sg x y).getD 0).toBitVec
 
 def truth (p : Bool) : Word := if p then 1 else 0
 
-deriving instance Ord for Width, Signedness, ConstBinOp, Cond
+deriving instance Ord for Width, Signedness, ConstBinOp, TvBinOp, Cond
 
 inductive SymExpr where
   | const (v : Word)
@@ -119,6 +180,7 @@ def comparison : TvBinOp → Bool
 theorem cmp_eq (op : TvBinOp) (s : Signedness) (x y : Word) (h : comparison op) :
     truth (evalCond (ccOf op s) (cmpFlags .w64 x y)) = wordOp op .w64 s x y := by
   cases op <;> try contradiction
+  rename_i op; cases op <;> try contradiction
   all_goals cases s <;> simp [wordOp, evalConstBinOp, Width.bits, validWidth, scalarMask, lessWord,
     signExtendWord, truthWord, truth, ccOf, evalCond, cmpFlags, readBits, Width.mask64, Width.signBit,
     -BitVec.toNat_and, ← BitVec.lt_def] <;> bv_decide
@@ -134,12 +196,16 @@ def mkZext (w : Width) (a : SymExpr) : SymExpr :=
 
 theorem word_mask (op : TvBinOp) (w : Width) (s : Signedness) (x y : Word) :
     readBits w (wordOp op w s x y) = wordOp op w s x y := by
-  unfold wordOp
-  cases h : evalConstBinOp op ⟨x⟩ ⟨y⟩ w.bits s false with
-  | none => simp [readBits]
-  | some v =>
-    have hm := evalConstBinOp_masked op ⟨x⟩ ⟨y⟩ w.bits s false v h
-    cases w <;> simp [readBits, Width.mask64, Width.bits, scalarMask] at * <;> bv_decide
+  cases op with
+  | mulhi =>
+    cases w <;> cases s <;> simp [wordOp, readBits, Width.mask64] <;> bv_decide
+  | scalar op =>
+    simp only [wordOp, evalTvBin]
+    cases h : evalConstBinOp op ⟨x⟩ ⟨y⟩ w.bits s false with
+    | none => simp [readBits]
+    | some v =>
+      have hm := evalConstBinOp_masked op ⟨x⟩ ⟨y⟩ w.bits s false v h
+      cases w <;> simp [readBits, Width.mask64, Width.bits, scalarMask] at * <;> bv_decide
 
 @[simp] theorem eval_zext (ρ : Env) (w : Width) (a : SymExpr) :
     (mkZext w a).eval ρ = readBits w (a.eval ρ) := by
@@ -213,18 +279,20 @@ def write (w : Width) (old a : SymExpr) : SymExpr :=
   cases a <;> simp [write, SymExpr.eval, writeBits, readBits, Width.mask64] <;> split <;> rfl
 
 def commutes : TvBinOp → Bool
-  | .add | .mul | .bitAnd | .bitOr | .bitXor => true
+  | .add | .mul | .mulhi | .bitAnd | .bitOr | .bitXor => true
   | _ => false
 
 theorem comm_eq (op : TvBinOp) (w : Width) (s : Signedness) (x y : Word) (h : commutes op) :
     wordOp op w s x y = wordOp op w s y x := by
   unfold wordOp
-  cases op <;> try contradiction
-  · rw [Lang.add_comm]
-  · rw [Lang.mul_comm]
-  · rw [Lang.bitAnd_comm]
-  · rw [Lang.bitOr_comm]
-  · rw [Lang.bitXor_comm]
+  cases op
+  case mulhi => simp [mulhi, Nat.mul_comm]
+  rename_i op; cases op <;> try contradiction
+  · simp only [evalTvBin]; rw [Lang.add_comm]
+  · simp only [evalTvBin]; rw [Lang.mul_comm]
+  · simp only [evalTvBin]; rw [Lang.bitAnd_comm]
+  · simp only [evalTvBin]; rw [Lang.bitOr_comm]
+  · simp only [evalTvBin]; rw [Lang.bitXor_comm]
 
 def mkOrdered (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr :=
   if commutes op && compare a b == .lt then .bin op w s b a else .bin op w s a b
@@ -322,9 +390,66 @@ theorem cmp_eq32 (op : TvBinOp) (s : Signedness) (ρ : Env) (x y : SymExpr) (h :
     truth (evalCond (ccOf op s) (cmpFlags .w64 ((cmpWord s x).eval ρ) ((cmpWord s y).eval ρ))) =
       wordOp op .w32 s (x.eval ρ) (y.eval ρ) := by
   cases op <;> try contradiction
+  rename_i op; cases op <;> try contradiction
   all_goals cases s <;> simp [cmpWord, wordOp, evalConstBinOp, Width.bits, validWidth, scalarMask, lessWord,
     signExtendWord, signExtendBits, truthWord, truth, ccOf, evalCond, cmpFlags, readBits, Width.mask64,
     Width.signBit, -BitVec.toNat_and, ← BitVec.lt_def] <;> bv_decide
+
+/-- Only boolean-valued comparison results can ignore the ALU width. -/
+def materialized : SymExpr → Bool
+  | .ite _ (.const x) (.const y) => decide ((x = 0 ∨ x = 1) ∧ (y = 0 ∨ y = 1))
+  | _ => false
+
+theorem materialized_bit (ρ : Env) (a : SymExpr) (h : materialized a) :
+    a.eval ρ = 0 ∨ a.eval ρ = 1 := by
+  unfold materialized at h
+  split at h <;> try contradiction
+  simp only [decide_eq_true_eq] at h
+  rw [SymExpr.eval]
+  split
+  · exact h.1
+  · exact h.2
+
+/-- Normalize eager bitwise logic to the same decisions as a branch using
+    the materialized result. Ordinary words still use width-aware bitwise ops. -/
+def logicCore (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr :=
+  if materialized a && materialized b then
+    if op = .bitAnd then choose a b (.const 0)
+    else if op = .bitOr then choose a (.const 1) b
+    else if op = .bitXor then choose a (choose b (.const 0) (.const 1)) b
+    else mkBin op w s a b
+  else mkBin op w s a b
+
+@[simp] theorem eval_logicCore (ρ : Env) (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) :
+    (logicCore op w s a b).eval ρ = wordOp op w s (a.eval ρ) (b.eval ρ) := by
+  unfold logicCore
+  split
+  · rename_i h
+    obtain ⟨ha,hb⟩ := Bool.and_eq_true_iff.mp h
+    repeat' first | exact eval_bin .. | split
+    all_goals
+      subst op
+      simp only [eval_choose, SymExpr.eval]
+      rcases materialized_bit ρ a ha with e | e <;> rcases materialized_bit ρ b hb with f | f <;>
+        rw [e,f] <;> cases w <;> simp [wordOp, evalConstBinOp, Width.bits, validWidth, scalarMask]
+  exact eval_bin ..
+
+/-- The allocator may exchange operands of a commutative ALU operation.
+    Pick one predicate order before expanding either boolean into decisions. -/
+def logic (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr :=
+  if materialized a && materialized b && commutes op && compare a b == .gt then
+    logicCore op w s b a
+  else logicCore op w s a b
+
+@[simp] theorem eval_logic (ρ : Env) (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) :
+    (logic op w s a b).eval ρ = wordOp op w s (a.eval ρ) (b.eval ρ) := by
+  unfold logic
+  split
+  · rename_i h
+    rw [eval_logicCore]
+    simp only [Bool.and_eq_true] at h
+    exact comm_eq _ _ _ _ _ h.1.2
+  exact eval_logicCore ..
 
 def sourceOp (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr :=
   if op = .and ∧ w = .w64 then choose a (choose b (.const 1) (.const 0)) (.const 0)
@@ -333,7 +458,7 @@ def sourceOp (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymEx
     mkIte (.cmp (ccOf op s) .w64 a b) (.const 1) (.const 0)
   else if comparison op ∧ w = .w32 then
     mkIte (.cmp (ccOf op s) .w64 (cmpWord s a) (cmpWord s b)) (.const 1) (.const 0)
-  else mkBin op w s a b
+  else logic op w s a b
 
 @[simp] theorem eval_sourceOp (ρ : Env) (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) :
     (sourceOp op w s a b).eval ρ = wordOp op w s (a.eval ρ) (b.eval ρ) := by
@@ -354,7 +479,7 @@ def sourceOp (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymEx
   · rename_i h; rcases h with ⟨h,rfl⟩
     simp only [eval_ite, SymExpr.eval, ← cmp_eq32 op s ρ a b h]
     unfold truth; split <;> decide
-  · exact eval_bin ..
+  · exact eval_logic ..
 
 /-- Source value graph. Edges carrying block parameters are substituted
     simultaneously. A branch holds the two continuation results. -/
@@ -378,7 +503,7 @@ def evalTvIr (p : TvIrProc) (ρ : Env) : Option Word :=
   | .bin op w s a b => do
     let x ← evalTvIr a ρ
     let y ← evalTvIr b ρ
-    return (← evalConstBinOp op ⟨x⟩ ⟨y⟩ w.bits s false).toBitVec
+    return (← evalTvBin op w s x y).toBitVec
   | .branch c t f => do
     if (← evalTvIr c ρ) != 0 then evalTvIr t ρ else evalTvIr f ρ
   | .memRead i off w => some (ρ.field i off w)
@@ -531,49 +656,6 @@ def narrow (w : Width) (a : SymExpr) : SymExpr :=
     · rw [eval_zext]; rfl
   · split <;> rfl
 
-def normIte (c t f : SymExpr) : SymExpr :=
-  match c with
-  | .cmp .eq w a (.const v) => if v = 0 then onZero (narrow w a) t f else mkIte c t f
-  | _ => mkIte c t f
-
-@[simp] theorem eval_normIte (ρ : Env) (c t f : SymExpr) :
-    (normIte c t f).eval ρ = if c.eval ρ != 0 then t.eval ρ else f.eval ρ := by
-  unfold normIte; split
-  · split
-    · rename_i h; subst h
-      rw [eval_onZero, eval_narrow]
-      rename_i w a
-      simp only [SymExpr.eval]
-      have h (x : Word) : (truth (evalCond .eq (cmpFlags w x 0)) != 0) = decide (readBits w x = 0) := by
-        cases w <;> simp [truth, evalCond, cmpFlags, readBits, Width.mask64] <;> bv_decide
-      simp only [h, decide_eq_true_eq]
-    exact eval_ite ..
-  exact eval_ite ..
-
-/-- Fold the pair of 0/1 temporaries used to implement eager boolean logic.
-    Match only the actual constants, preserving arbitrary bitwise operands. -/
-def logic (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymExpr :=
-  match a, b with
-  | .ite p (.const i) (.const j), .ite _ (.const k) (.const l) =>
-    if i = 0 ∧ j = 1 ∧ k = 0 ∧ l = 1 ∧ w = .w32 then
-      if op = .bitOr then mkIte p b (.const 1)
-      else if op = .bitAnd then mkIte p (.const 0) b else mkBin op w s a b
-    else mkBin op w s a b
-  | _, _ => mkBin op w s a b
-
-@[simp] theorem eval_logic (ρ : Env) (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) :
-    (logic op w s a b).eval ρ = wordOp op w s (a.eval ρ) (b.eval ρ) := by
-  unfold logic; split
-  · split
-    · rename_i h; rcases h with ⟨rfl,rfl,rfl,rfl,rfl⟩
-      split
-      · subst op; simp only [eval_ite, SymExpr.eval]; (repeat' split) <;> simp [wordOp, evalConstBinOp, validWidth, Width.bits, scalarMask]
-      split
-      · subst op; simp only [eval_ite, SymExpr.eval]; (repeat' split) <;> simp [wordOp, evalConstBinOp, validWidth, Width.bits, scalarMask]
-      exact eval_bin ..
-    exact eval_bin ..
-  exact eval_bin ..
-
 /-- A 32-bit copy into ECX before a variable shift preserves the masked
     count. Use the low word on both sides; never narrow the data operand. -/
 def shiftOp : TvBinOp → Bool
@@ -586,6 +668,7 @@ theorem count_eq (op : TvBinOp) (w : Width) (s : Signedness) (x y : Word) (h : s
     apply UInt64.toBitVec_inj.mp
     cases w <;> simp [maskShiftCount, Width.bits, readBits, Width.mask64] <;> bv_decide
   cases op <;> try contradiction
+  rename_i op; cases op <;> try contradiction
   all_goals simp [wordOp, evalConstBinOp, shiftWord, m]
 
 def scaled (n : Word) (a : SymExpr) : SymExpr :=
@@ -607,7 +690,7 @@ def canonBin (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymEx
       else mkBin op w s a b
     | _,_ => mkBin op w s a (mkZext .w32 b)
   else if shiftOp op then mkBin op w s a (mkZext .w32 b)
-  else mkBin op w s a b
+  else logic op w s a b
 
 @[simp] theorem eval_scaled (ρ : Env) (n : Word) (a : SymExpr) :
     (scaled n a).eval ρ = wordOp .mul .w64 .unsigned (a.eval ρ) n := by
@@ -657,7 +740,7 @@ def canonBin (op : TvBinOp) (w : Width) (s : Signedness) (a b : SymExpr) : SymEx
     · rw [eval_bin, eval_zext, count_eq _ _ _ _ _ (by rfl)]
   split
   · rename_i h; rw [eval_bin, eval_zext, count_eq _ _ _ _ _ h]
-  exact eval_bin ..
+  exact eval_logic ..
 
 /-- SETcc writes just the low byte. Only erase the other bytes when the
     old register is known zero or MOVZX discards them. -/
@@ -686,13 +769,34 @@ def partialByte (old x : SymExpr) :=
 def narrowByte (w : Width) (a : SymExpr) :=
   match w, a with
   | .w8, .partialWrite .w8 _ (.cmp cc v x y) => materialize cc v x y
+  | .w8, .partialWrite .w8 _ x => narrow .w8 x
   | _, _ => narrow w a
 
 @[simp] theorem eval_narrowByte (ρ : Env) (w : Width) (a : SymExpr) :
     (narrowByte w a).eval ρ = readBits w (a.eval ρ) := by
   unfold narrowByte; split
   · simp [SymExpr.eval, truth, readBits, Width.mask64, writeBits]; bv_decide
+  · simp [SymExpr.eval, readBits, Width.mask64, writeBits]; bv_decide
   exact eval_narrow ..
+
+def normIte (c t f : SymExpr) : SymExpr :=
+  match c with
+  | .cmp .eq w a (.const v) => if v = 0 then onZero (narrowByte w a) t f else mkIte c t f
+  | _ => mkIte c t f
+
+@[simp] theorem eval_normIte (ρ : Env) (c t f : SymExpr) :
+    (normIte c t f).eval ρ = if c.eval ρ != 0 then t.eval ρ else f.eval ρ := by
+  unfold normIte; split
+  · split
+    · rename_i h; subst h
+      rw [eval_onZero, eval_narrowByte]
+      rename_i w a
+      simp only [SymExpr.eval]
+      have h (x : Word) : (truth (evalCond .eq (cmpFlags w x 0)) != 0) = decide (readBits w x = 0) := by
+        cases w <;> simp [truth, evalCond, cmpFlags, readBits, Width.mask64] <;> bv_decide
+      simp only [h, decide_eq_true_eq]
+    exact eval_ite ..
+  exact eval_ite ..
 
 def signedNarrow (w : Width) (a : SymExpr) : SymExpr :=
   match a with
@@ -704,12 +808,39 @@ def signedNarrow (w : Width) (a : SymExpr) : SymExpr :=
   induction a <;> simp only [signedNarrow, eval_sext, eval_ite, SymExpr.eval, *]
   split <;> rfl
 
+/-- Mirror the loop simulator's constant comparisons on the graph side.
+    Widen 32-bit comparisons with the appropriate signedness. The raw sign
+    flag is width-sensitive even when the extended operands compare equally. -/
+def canonCmp (cc : Cond) (w : Width) (a b : SymExpr) : SymExpr :=
+  match a,b with
+  | .const x, .const y => .const (truth (evalCond cc (cmpFlags w x y)))
+  | _,_ =>
+    if w = .w32 then
+      match cc with
+      | .sign | .notSign => .cmp cc w a b
+      | .ltS | .leS | .gtS | .geS => .cmp cc .w64 (signedNarrow w a) (signedNarrow w b)
+      | _ => .cmp cc .w64 (narrow w a) (narrow w b)
+    else .cmp cc w a b
+
+@[simp] theorem eval_canonCmp (ρ : Env) (cc : Cond) (w : Width) (a b : SymExpr) :
+    (canonCmp cc w a b).eval ρ = truth (evalCond cc (cmpFlags w (a.eval ρ) (b.eval ρ))) := by
+  unfold canonCmp
+  split
+  · rfl
+  split
+  · subst w
+    cases cc <;> try rfl
+    all_goals
+      simp [SymExpr.eval, truth, evalCond, cmpFlags, readBits, signExtendBits, Width.mask64,
+        Width.signBit, -BitVec.toNat_and, ← BitVec.lt_def] <;> bv_decide
+  rfl
+
 def canon : SymExpr → SymExpr
   | .zext w x => narrowByte w (canon x)
   | .sext w x => signedNarrow w (canon x)
   | .partialWrite .w8 old a => partialByte (canon old) (canon a)
   | .bin op w s a b => canonBin op w s (canon a) (canon b)
-  | .cmp cc w a b => .cmp cc w (canon a) (canon b)
+  | .cmp cc w a b => canonCmp cc w (canon a) (canon b)
   | .ite c t f => normIte (canon c) (canon t) (canon f)
   | .bitNot a => .bitNot (canon a)
   | .lutRead id w off => .lutRead id w (canon off)
@@ -725,6 +856,19 @@ def mkAlu (op : AluOp) (w : Width) (x y : SymExpr) : SymExpr :=
 @[simp] theorem eval_alu (ρ : Env) (op : AluOp) (w : Width) (x y : SymExpr) (hw : wide w) :
     (mkAlu op w x y).eval ρ = evalAlu op w (x.eval ρ) (y.eval ρ) := by
   rw [mkAlu, eval_logic, alu_eq op w _ _ hw]
+
+/-- The two destinations of unsigned MUL are computed from the same old operands. -/
+def mkMulHigh (w : Width) (x y : SymExpr) : SymExpr :=
+  if w = .w64 then mkBin .mulhi .w64 .unsigned x y else .mulHigh w x y
+
+@[simp] theorem eval_mulHigh (ρ : Env) (w : Width) (x y : SymExpr) :
+    (mkMulHigh w x y).eval ρ = BitVec.ofNat 64
+      (((readBits w (x.eval ρ)).toNat * (readBits w (y.eval ρ)).toNat) >>> w.bits) := by
+  unfold mkMulHigh
+  split
+  · subst w
+    simp [wordOp, mulhi, readBits_w64, Width.bits, Nat.shiftRight_eq_div_pow]
+  · rfl
 
 def mkMul (w : Width) (x y : SymExpr) : SymExpr := mkBin .mul w .unsigned x y
 
@@ -1028,6 +1172,49 @@ inductive Transition where
   | go (u : SymState)
   | fork (c : SymExpr) (t f : SymState)
 
+def bitwise : AluOp → Bool
+  | .and | .or | .xor => true
+  | _ => false
+
+/-- A byte ALU operation consumes only the low bytes of SETcc temporaries.
+    The destination still retains its other seven bytes, even after AND. -/
+def regAlu (op : AluOp) (w : Width) (x y : SymExpr) : SymExpr :=
+  if w = .w8 then
+    .partialWrite .w8 x (mkAlu op .w8 (narrowByte .w8 x) (narrowByte .w8 y))
+  else mkAlu op w x y
+
+theorem eval_regAlu (ρ : Env) (op : AluOp) (w : Width) (x y : SymExpr)
+    (hw : wide w ∨ w = .w8 ∧ bitwise op) :
+    (regAlu op w x y).eval ρ = evalAlu op w (x.eval ρ) (y.eval ρ) := by
+  rcases hw with h | ⟨rfl,h⟩
+  · rw [regAlu, ite_eq_right (by rcases h with rfl|rfl <;> decide), eval_alu _ _ _ _ _ h]
+  cases op <;> try contradiction
+  all_goals
+    simp [regAlu, SymExpr.eval, mkAlu, aluOp, wordOp, evalConstBinOp, validWidth,
+      scalarMask, Width.bits, evalAlu, readBits, Width.mask64, writeBits]
+    bv_decide
+
+theorem bitwise_flags (w : Width) (x y : Word) (old : Flags) (op : AluOp) (h : bitwise op) :
+    cmpFlags w (evalAlu op w x y) 0 = aluFlags op w x y old := by
+  have eq (v : Word) : cmpFlags w v 0 = testFlags w (readBits w v) (readBits w v) := by
+    cases w <;> simp [cmpFlags, testFlags, readBits, Width.mask64, Width.signBit,
+      Flags.mk.injEq, -BitVec.toNat_and] <;> bv_decide
+  rw [eq]
+  cases op <;> first | contradiction | rfl
+
+def stepAluReg (u : SymState) (op : AluOp) (w : Width) (d src : Reg) : Transition :=
+  if wide w ∨ w = .w8 ∧ bitwise op then
+    let v := regAlu op w (u.reg d) (u.reg src)
+    .go {u.put d v with pc := u.pc + 1, flags := if bitwise op then some (w,v,.const 0) else none}
+  else .fail
+
+/-- On a constant loop counter there is only one successor. Other comparisons
+    still fork and must validate both paths. -/
+def jump (cc : Cond) (w : Width) (x y : SymExpr) (t f : SymState) : Transition :=
+  match x, y with
+  | .const a, .const b => .go (if evalCond cc (cmpFlags w a b) then t else f)
+  | _, _ => .fork (.cmp cc w x y) t f
+
 def stepSym (u : SymState) (i : Insn) : Transition :=
   let r := u.reg
   let v := {u with pc := u.pc + 1}
@@ -1062,8 +1249,7 @@ def stepSym (u : SymState) (i : Insn) : Transition :=
     match locate r m with
     | some (.field i off) => .go {v with writes := (i,off,m.width,.const (BitVec.ofInt 64 imm)) :: u.writes}
     | _ => .fail
-  | .aluReg op w d a =>
-    if wide w then .go (cl.put d (mkAlu op w (r d) (r a))) else .fail
+  | .aluReg op w d a => stepAluReg u op w d a
   | .aluImm op w d x =>
     if wide w then .go (cl.put d (mkAlu op w (r d) (.const (BitVec.ofInt 64 x)))) else .fail
   | .shlx w d a b => if wide w then .go (v.put d (mkAlu .shl w (r a) (r b))) else .fail
@@ -1072,7 +1258,7 @@ def stepSym (u : SymState) (i : Insn) : Transition :=
   | .incDec inc w d =>
     if wide w then .go (cl.put d (mkAlu (if inc then .add else .sub) w (r d) (.const 1))) else .fail
   | .mul w d =>
-    if wide w then .go ((cl.put .rax (mkMul w (r .rax) (r d))).store .rdx w (.mulHigh w (r .rax) (r d)))
+    if wide w then .go ((cl.put .rax (mkMul w (r .rax) (r d))).store .rdx w (mkMulHigh w (r .rax) (r d)))
     else .fail
   | .imulReg w d a => if wide w then .go (cl.put d (mkMul w (r d) (r a))) else .fail
   | .imulImm w d a x =>
@@ -1107,7 +1293,7 @@ def stepSym (u : SymState) (i : Insn) : Transition :=
   | .jcc cc pc =>
     match u.flags with
     | none => .fail
-    | some (fw,x,y) => .fork (.cmp cc fw x y) {u with pc} v
+    | some (fw,x,y) => jump cc fw x y {u with pc} v
   | .adjRsp n => .go {cl with sp := u.sp + n}
   | .stackStore a off push =>
     let sp := if push then u.sp - 8 else u.sp
@@ -1142,6 +1328,39 @@ def Sim (ρ : Env) (n : Nat) (start : Regions) (s : MachineState) (tr : Transiti
     | .halted | .trap => False
     | .fault => True
 
+theorem sim_aluReg {ρ n start u s} (a : Agrees ρ n start u s)
+    (op : AluOp) (w : Width) (d src : Reg) :
+    Sim ρ n start s (stepAluReg u op w d src)
+      (if d == .rsp then .fault else .next {s with
+        pc := u.pc + 1
+        regs := s.regs.set d (evalAlu op w (s.regs.get d) (s.regs.get src)),
+        flags := aluFlags op w (s.regs.get d) (s.regs.get src) s.flags}) := by
+  unfold stepAluReg
+  split <;> try exact True.intro
+  rename_i hw
+  by_cases hd : (d == Reg.rsp) = true
+  · rw [ite_eq_left hd]; exact True.intro
+  rw [ite_eq_right hd]
+  simp only [Sim]
+  refine ⟨rfl, a.sp, ?_, ?_, a.slots, a.env, a.apart, a.memory⟩
+  · simp [SymState.put, RegFile.set, apply_ite (SymExpr.eval ρ), eval_regAlu ρ _ _ _ _ hw, a.reg]
+  · intro fw x y hf
+    dsimp only at hf
+    split at hf <;> try contradiction
+    rename_i h
+    cases hf
+    simp only [eval_regAlu ρ _ _ _ _ hw, a.reg, SymExpr.eval]
+    exact bitwise_flags _ _ _ _ _ h
+
+theorem sim_jump {ρ n start s cc w x y t f res}
+    (h : Sim ρ n start s (.fork (.cmp cc w x y) t f) res) :
+    Sim ρ n start s (jump cc w x y t f) res := by
+  unfold jump
+  split
+  · cases res <;> simp only [Sim, SymExpr.eval, truth] at * <;> try assumption
+    split <;> rename_i he <;> simp [he] at h <;> exact h
+  exact h
+
 theorem test_eq (w : Width) (x y : Word) :
     cmpFlags w (wordOp .bitAnd w .unsigned x y) 0 = testFlags w x y := by
   cases w <;> simp [wordOp, evalConstBinOp, validWidth, Width.bits, scalarMask, testFlags,
@@ -1164,10 +1383,11 @@ theorem sim_step {start : Regions} (ρ : Env) (u : SymState) (s : MachineState) 
   have hen := a.env
   have sep := a.apart
   cases i
+  case aluReg op w d src _ => exact sim_aluReg a op w d src
   case' unary64 d rot _ => cases rot
   all_goals simp only [stepSym, hp] <;> try exact True.intro
   all_goals
-    repeat' first | exact True.intro | exact hr .rax | (apply Agrees.mk; all_goals try assumption) | (change Sim _ _ _ _ _ _; split)
+    repeat' first | exact True.intro | apply sim_jump | exact hr .rax | (apply Agrees.mk; all_goals try assumption) | (change Sim _ _ _ _ _ _; split)
   all_goals try simp [SymState.store, SymState.put, RegFile.write, RegFile.set, SymExpr.eval, hr, hp,
       apply_ite (SymExpr.eval ρ)]
   all_goals try exact test_eq ..
@@ -1518,51 +1738,26 @@ theorem symEq_sound (ρ : Env) (a b : SymExpr) (h : symEq a b) : a.eval ρ = b.e
   · rw [h]
   · rw [← eval_canon ρ a, ← eval_canon ρ b, h]
 
-/-- A source procedure. An export with `requires` clauses returns `body` where
-    `pre` is nonzero and stops at a trap elsewhere. -/
+/-- A source procedure. On a nonzero precondition, return the specified
+    word (unless void) and commit the specified writes. Otherwise trap. -/
 structure TvSpec where
   pre : TvIrProc := .const 1
-  body : TvIrProc
+  body : TvIrProc := .const 0
   writes : List (Store TvIrProc) := []
+  isVoid : Bool := false
   deriving Inhabited
-
-/-- Finite executions of the machine code match the source. Neither a wrong
-    result nor a missing, misplaced or excessive trap satisfies this. -/
-structure Refines (p : TvSpec) (prog : Array Insn) (n : Nat) (ρ : Env) (s : MachineState) : Prop where
-  value : ∀ v result, evalTvIr p.body ρ = some v → Returns prog n s result → result = v
-  returns : ∀ g result, evalTvIr p.pre ρ = some g → Returns prog n s result → g ≠ 0
-  traps : ∀ g, evalTvIr p.pre ρ = some g → Traps prog n s → g = 0
 
 def TvSpec.stores (p : TvSpec) : List (Store SymExpr) :=
   p.writes.map fun (i,off,w,x) => (i,off,w,mkZext w (symEvalTvIr x))
 
+/-- Enough steps for 64 trips plus the exit test, capped independently of
+    the number of symbolic branches. Exhaustion is rejection, never success. -/
 def tvCheckProc (p : TvSpec) (prog : Array Insn) (shape : Shape := fun _ => .scalar) : Bool :=
-  match tvExecMach prog (initial shape) 8192 (min 4096 prog.size) with
-  | some e => symEq e.1.live (symEvalTvIr p.pre) && symEq e.1.value (symEvalTvIr p.body) &&
-      decide (e.1.writes = p.stores)
+  match tvExecMach prog (initial shape) 8192 (min 65536 (65 * prog.size)) with
+  | some e => symEq e.1.live (symEvalTvIr p.pre) &&
+      (decide (e.1.live = .const 0) ||
+        ((p.isVoid || symEq e.1.value (symEvalTvIr p.body)) && decide (e.1.writes = p.stores)))
   | none => false
-
-theorem tvCheckProc_sound (p : TvSpec) (prog : Array Insn) {shape : Shape} (accepted : tvCheckProc p prog shape)
-    (ρ : Env) (s : MachineState) (abi : Abi ρ s) (n : Nat) (env : ρ = inputs ρ.arg s.mem.regions n)
-    (sep : Separated shape ρ) : Refines p prog n ρ s := by
-  unfold tvCheckProc at accepted
-  split at accepted
-  · rename_i e ok
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at accepted
-    replace accepted := accepted.1
-    have agree := entry_agrees ρ s abi n env shape sep
-    have live := symEq_sound (extend ρ s) _ _ accepted.1
-    have value := symEq_sound (extend ρ s) _ _ accepted.2
-    have source (q : TvIrProc) (v : Word) (h : evalTvIr q ρ = some v) :
-        (symEvalTvIr q).eval (extend ρ s) = v :=
-      symEvalTvIr_sound q _ _ (by rw [extend_ir, h])
-    refine ⟨fun v result h run => ?_,fun g result h run => ?_,fun g h run => ?_⟩
-    · rw [← (exec_sound prog n _ _ _ _ _ _ _ agree ok run).2, value, source _ _ h]
-    · rw [← source _ _ h, ← live]
-      exact (exec_sound prog n _ _ _ _ _ _ _ agree ok run).1
-    · rw [← source _ _ h, ← live]
-      exact exec_trap prog n _ _ _ _ _ _ agree ok run
-  · contradiction
 
 /-- The total value of the checked graph. Unsafe division is ruled out by
     the separate machine safety proof, even on a path discarded by a branch. -/
@@ -1590,21 +1785,42 @@ def TvSpec.eval (p : TvSpec) (ρ : Env) : Result :=
 def addresses (ρ : Env) (out : Result) : Option (Word × List Update) :=
   out.map fun (v,ws) => (v,ws.map fun (i,off,w,x) => (ρ i + BitVec.ofNat 64 off,w,x))
 
+/-- A successful void return hides only RAX. A trap is still a distinct
+    outcome and all stores, including the empty list, must match exactly. -/
+def RunsFor (isVoid : Bool) (prog : Array Insn) (n : Nat) (start : Regions)
+    (s : MachineState) (result : Option (Word × List Update)) : Prop :=
+  if isVoid then
+    match result with
+    | none => Runs prog n start s none
+    | some (_,ws) => ∃ v, Runs prog n start s (some (v,ws))
+  else Runs prog n start s result
+
+theorem RunsFor.void_post {prog n start s v ws}
+    (run : RunsFor true prog n start s (some (v,ws))) {gs} (wf : MemWF n gs ⟨start,0⟩) :
+    ∃ fuel t, advance prog n fuel s = some t ∧ stepConcrete prog t n = .halted ∧
+      ∀ j r, j < n → start j = some r →
+        ∃ u, t.mem.regions j = some u ∧ u.base = r.base ∧ u.len = r.len ∧
+          ∀ k, k < r.len → u.bytes k = finalByte (r.base.toNat + k) (r.bytes k) ws := by
+  obtain ⟨_,h⟩ := run
+  obtain ⟨fuel,t,steps,ret,_,bytes⟩ := h.post wf
+  exact ⟨fuel,t,steps,ret,bytes⟩
+
 theorem tvCheckProc_total {p : TvSpec} {prog : Array Insn} {shape : Shape} (accepted : tvCheckProc p prog shape)
     {ρ : Env} {s : MachineState} (abi : Abi ρ s) {n : Nat} (env : ρ = inputs ρ.arg s.mem.regions n)
     (sep : Separated shape ρ) (safe : ∀ fuel, runsSafely prog n fuel s) :
-    Runs prog n s.mem.regions s (addresses ρ (p.eval ρ)) := by
+    RunsFor p.isVoid prog n s.mem.regions s (addresses ρ (p.eval ρ)) := by
   unfold tvCheckProc at accepted
   split at accepted
   · rename_i e ok
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at accepted
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at accepted
     have run := exec_total prog n _ _ _ _ _ _ (entry_agrees ρ s abi n env shape sep) ok (safe _)
-    have live := symEq_sound (extend ρ s) _ _ accepted.1.1
-    have value := symEq_sound (extend ρ s) _ _ accepted.1.2
-    rw [Outcome.eval, live, value, value_eq, value_eq, accepted.2] at run
+    have live := symEq_sound (extend ρ s) _ _ accepted.1
+    rw [Outcome.eval, live, value_eq] at run
     unfold addresses TvSpec.eval
     split <;> rename_i h <;> simp only [h, ↓reduceIte, Option.map_none, Option.map_some] at run ⊢
-    · exact run
+    · cases p.isVoid <;> exact run
+    have nz : e.1.live.eval (extend ρ s) ≠ 0 := by rw [live, value_eq]; exact h
+    obtain ⟨ret,writes⟩ := accepted.2.resolve_left (fun eq => nz (by rw [eq]; rfl))
     have stores : List.map (resolve (extend ρ s)) p.stores =
         p.writes.map (fun (i,off,w,x) => (ρ i + BitVec.ofNat 64 off,w,readBits w (x.value ρ))) := by
       rw [TvSpec.stores, List.map_map]
@@ -1612,9 +1828,46 @@ theorem tvCheckProc_total {p : TvSpec} {prog : Array Insn} {shape : Shape} (acce
       rintro ⟨i,off,w,x⟩ _
       simp only [Function.comp_apply, resolve, eval_zext, value_eq]
       simp [extend]
-    rw [stores] at run
+    rw [writes, stores] at run
     rw [List.map_map]
-    exact run
+    cases hv : p.isVoid
+    · have value := symEq_sound (extend ρ s) _ _ (ret.resolve_left (by simp [hv]))
+      rw [value, value_eq] at run
+      exact run
+    · exact ⟨_,run⟩
+  · contradiction
+
+/-- Finite executions of the machine code match the source. Neither a wrong
+    result nor a missing, misplaced or excessive trap satisfies this. -/
+structure Refines (p : TvSpec) (prog : Array Insn) (n : Nat) (ρ : Env) (s : MachineState) : Prop where
+  value : p.isVoid = false → ∀ v result, evalTvIr p.body ρ = some v → Returns prog n s result → result = v
+  returns : ∀ g result, evalTvIr p.pre ρ = some g → Returns prog n s result → g ≠ 0
+  traps : ∀ g, evalTvIr p.pre ρ = some g → Traps prog n s → g = 0
+  total : (∀ fuel, runsSafely prog n fuel s) →
+    RunsFor p.isVoid prog n s.mem.regions s (addresses ρ (p.eval ρ))
+
+theorem tvCheckProc_sound (p : TvSpec) (prog : Array Insn) {shape : Shape} (accepted : tvCheckProc p prog shape)
+    (ρ : Env) (s : MachineState) (abi : Abi ρ s) (n : Nat) (env : ρ = inputs ρ.arg s.mem.regions n)
+    (sep : Separated shape ρ) : Refines p prog n ρ s := by
+  have total := tvCheckProc_total accepted abi env sep
+  unfold tvCheckProc at accepted
+  split at accepted
+  · rename_i e ok
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at accepted
+    have agree := entry_agrees ρ s abi n env shape sep
+    have live := symEq_sound (extend ρ s) _ _ accepted.1
+    have source (q : TvIrProc) (v : Word) (h : evalTvIr q ρ = some v) :
+        (symEvalTvIr q).eval (extend ρ s) = v :=
+      symEvalTvIr_sound q _ _ (by rw [extend_ir, h])
+    refine ⟨fun hv v result h run => ?_,fun g result h run => ?_,fun g h run => ?_,total⟩
+    · obtain ⟨nz,returned⟩ := exec_sound prog n _ _ _ _ _ _ _ agree ok run
+      have ret := (accepted.2.resolve_left (fun eq => nz (by rw [eq]; rfl))).1
+      have value := symEq_sound (extend ρ s) _ _ (ret.resolve_left (by simp [hv]))
+      rw [← returned, value, source _ _ h]
+    · rw [← source _ _ h, ← live]
+      exact (exec_sound prog n _ _ _ _ _ _ _ agree ok run).1
+    · rw [← source _ _ h, ← live]
+      exact exec_trap prog n _ _ _ _ _ _ agree ok run
   · contradiction
 
 end MallowCert.Tv

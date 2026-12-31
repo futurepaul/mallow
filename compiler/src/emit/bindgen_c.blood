@@ -95,6 +95,38 @@ priv fn abi_atom(pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom, positional: boo
     }
 }
 
+/// `requires` clauses of `pr` as conditions of an output language. A kernel
+/// guard compares 64-bit words, so `term` spells each operand at that width
+/// for the given signedness. A clause that `term` cannot spell is left to the
+/// kernel, which checks all of them.
+priv fn guard_conditions(pr: mallow.ir.IrProc,
+    term: (mallow.ir.PredAtom, bool) -> Option<str>) -> Vec<(str, str)> {
+    let result: Vec<(str, str)> = []
+    for pred in pr.requires_preds {
+        let (signed, other) = guard_signs(pr, pred)
+        if signed != other { continue }
+        let .Some(lhs) = term(pred.lhs, signed) else { continue }
+        let .Some(rhs) = term(pred.rhs, signed) else { continue }
+        result.push(("$lhs ${pred.op.symbol()} $rhs", guard_text(pr, pred)))
+    }
+    result
+}
+
+/// A clause in source names, for comments and messages.
+priv fn guard_text(pr: mallow.ir.IrProc, pred: mallow.ir.IrPred) -> str {
+    let (signed, _) = guard_signs(pr, pred)
+    "${guard_text_atom(pr, pred.lhs, signed)} ${pred.op.symbol()} ${guard_text_atom(pr, pred.rhs, signed)}"
+}
+
+priv fn guard_text_atom(pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom, signed: bool) -> str {
+    if atom is .Const(k) && !signed { "${k.to_u64()}" } else { abi_atom(pr, atom, false) }
+}
+
+priv fn guard_param(pr: mallow.ir.IrProc, name: str) -> Option<mallow.ir.IrType> {
+    for p in pr.abi_params { if p.name == name { return .Some(p.ty.clone()) } }
+    .None
+}
+
 priv fn abi_signature(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc, name: str) -> str {
     let params: Vec<str> = []
     let sig = ir.index.proc_by_name.get_cloned(pr.name)
@@ -349,6 +381,19 @@ pub fn c_flat_signature(pr: mallow.ir.IrProc) -> CFlatSignature {
     CFlatSignature { ret: c_type(pr.ret_ty), params: std.text.join(raw, ", "), args: std.text.join(args, ", ") }
 }
 
+priv fn c_guard_term(pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom, signed: bool) -> Option<str> {
+    let word = if signed { "int64_t" } else { "uint64_t" }
+    match atom {
+        .Const(k) => .Some(if !signed { "UINT64_C(${k.to_u64()})" } else if k == std.i64.MIN { "INT64_MIN" } else { "INT64_C($k)" })
+        .ParamLen(name) => .Some("($word)arg_$name.len")
+        .Param(name) => {
+            let .Some(ty) = guard_param(pr, name) else { return .None }
+            .Some(if ty is .Ptr { .. } { "($word)(uintptr_t)arg_$name" } else { "($word)arg_$name" })
+        }
+        .Ret => .None
+    }
+}
+
 // A two-word C aggregate can skip r9 when only one integer register remains.
 // Only the inline wrapper takes aggregates. The external ABI always takes words.
 priv fn emit_c_proc(mut out: str, pr: mallow.ir.IrProc) {
@@ -369,11 +414,12 @@ priv fn emit_c_proc(mut out: str, pr: mallow.ir.IrProc) {
     let ret = c_type(pr.ret_ty)
     let prefix = if pr.ret_ty is .Prim(.Void) { "" } else { "return " }
     out.push("\n")
-    for pred in pr.requires_preds {
-        out.push("/* requires: ${abi_atom(pr, pred.lhs, false)} ${pred.op.symbol()} ${abi_atom(pr, pred.rhs, false)} */\n")
-    }
+    for pred in pr.requires_preds { out.push("/* requires: ${guard_text(pr, pred)} */\n") }
     out.push("extern $ret ${pr.name}(${flat.params});\n")
     out.push("static inline $ret mw_${pr.name}(${std.text.join(wrapped, ", ")}) {\n")
+    for guard in guard_conditions(pr, { atom, signed => c_guard_term(pr, atom, signed) }) {
+        out.push("    MW_REQUIRES(${guard.0});\n")
+    }
     out.push("    ${prefix}${pr.name}(${std.text.join(args, ", ")});\n}\n")
 }
 
@@ -438,6 +484,21 @@ pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
         MW_ABI_ASSERT(sizeof(void *) == 8, "Mallow requires 64-bit pointers");
         """
     out.push("\n")
+    let guarded = ir.procs.any { pr => abi_export(pr) && !pr.requires_preds.is_empty() }
+    if guarded {
+        out.push("""
+
+            /* The mw_ wrappers check each requires clause before the call. Define
+               MW_REQUIRES(condition) before this header to report a violation another way.
+               Mallow's x86-64, ARM64 and Wasm code traps on one either way, except in
+               unsafe procedures. */
+            #ifndef MW_REQUIRES
+            #include <assert.h>
+            #define MW_REQUIRES(condition) assert(condition)
+            #endif
+            """)
+        out.push("\n")
+    }
     emit_c_abi_types(mut out, ir.index, c_primitive_handles(ir))
 
     // A discarded expression like (void)sym leaves no relocation at -O2.
@@ -449,6 +510,8 @@ pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
     out.push("static const uint64_t *const mw_abi_refs_${abi_identifier(mod_name)}[] __attribute__((used)) = {\n")
     for item in symbols { out.push("    &${item.0},\n") }
     out.push("};\n")
+    // Widened guards on narrow parameters can be constant.
+    if guarded { out.push("\n#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wtype-limits\"\n") }
     for pr in ir.procs {
         if abi_export(pr) { emit_c_proc(mut out, pr) }
         for sig in ir.index.procs {
@@ -459,6 +522,7 @@ pub fn generate_c_header(ir: mallow.ir.IrModule, mod_name: str) -> str {
             }
         }
     }
+    if guarded { out.push("\n#pragma GCC diagnostic pop\n") }
     out.push("\n#undef MW_ABI_ASSERT\n#undef MW_ABI_ALIGNOF\n#ifdef __cplusplus\n}\n#endif\n")
     out
 }

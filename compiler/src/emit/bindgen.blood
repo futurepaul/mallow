@@ -414,6 +414,7 @@ pub fn try_emit_blood_bindings(
 /// 4. Per-export ABI fingerprints and `shareable extern service <Name>` (for pure 0-`unsafe` Mallow procs) mapping
 ///    `slice<T>` -> `[T]`, `mut slice<T>` -> `mut [T]`, `pool<L>` -> `[L]`, `mut pool<L>` -> `mut [L]`,
 ///    `ptr<L>` -> `L`, `mut ptr<L>` -> `mut L`, and exact scalar / enum / `index<u32 in L>` types.
+/// 5. `checked_<proc>` wrappers for exports with `requires`, and `verify_abi_layouts()` when there are layouts.
 /// Fails closed with an explicit `E0513` diagnostic (and non-compilable marker) if `validate_blood_bindings` rejects any proc.
 pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> str {
     let diags = validate_blood_bindings(ir)
@@ -469,11 +470,59 @@ pub fn emit_blood_bindings(ir: mallow.ir.IrModule, opts: BloodBindgenOpts) -> st
 
     for pr in ir.procs {
         if !pr.is_export || pr.kind is .Gpu { continue }
+        for pred in pr.requires_preds { out.push("    /// Requires `${guard_text(pr, pred)}`.\n") }
         out.push("    fn ${pr.name}${blood_abi_signature(pr)}")
         out.push(" = \"${pr.name}\"\n")
     }
     out.push("}\n")
+    for pr in ir.procs {
+        if abi_export(pr) && !pr.requires_preds.is_empty() { emit_blood_checked(mut out, ir.index, pr, opts.service_name) }
+    }
     out
+}
+
+// The service method is the raw ABI, where a violated clause raises SIGILL
+// inside the kernel. This wrapper lets Blood name the clause and the caller.
+priv fn emit_blood_checked(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, service: str) {
+    let guards: Vec<str> = []
+    for guard in guard_conditions(pr, { atom, signed => blood_guard_term(idx, pr, atom, signed) }) { guards.push(guard.0.clone()) }
+    if guards.is_empty() { return }
+    out.push("\n/// `$service.${pr.name}`, trapping in the caller's name when a `requires` clause fails.\n")
+    out.push("pub fn checked_${pr.name}${blood_abi_signature(pr)} needs { $service }\n")
+    out.push("    requires ${std.text.join(guards, "\n        && ")} {\n")
+    out.push("    $service.${pr.name}(${blood_abi_arguments(pr)})\n}\n")
+}
+
+priv fn blood_guard_term(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom, signed: bool) -> Option<str> {
+    let word = if signed { "i64" } else { "u64" }
+    let (name, ty): (str, mallow.ir.IrType) = match atom {
+        .Const(k) => return .Some(if signed { "${k}i64" } else { "${k.to_u64()}u64" })
+        .ParamLen(name) => return .Some("${escape_blood_ident(name)}.len()")
+        .Param(name) => {
+            let .Some(ty) = guard_param(pr, name) else { return .None }
+            (escape_blood_ident(name), ty)
+        }
+        .Ret => return .None
+    }
+    let repr: mallow.syntax.PrimType = match ty {
+        .Prim(.Bool) => return .Some("(if $name { 1$word } else { 0$word })")
+        .Prim(pt) => pt
+        .Index { repr, .. } => repr
+        .Enum { name: en, repr, .. } => {
+            let .Some(ei) = idx.enum_by_name.get_cloned(en) else { return .None }
+            let variants = sort_enum_variants(idx.enums[ei].variants)
+            if is_contiguous_zero_based_enum(variants) {
+                let arms: Vec<str> = []
+                for v in variants { arms.push(".${v.0} => ${v.1}$word") }
+                return .Some("(match $name { ${std.text.join(arms, ", ")} })")
+            }
+            name.push(".raw")
+            repr
+        }
+        // A Blood reference has no word to compare.
+        .Layout(_) | .Ptr { .. } | .Array { .. } | .Slice { .. } | .Pool { .. } | .Vram { .. } | .Buffer { .. } => return .None
+    }
+    .Some(if repr is .U64 | .I64 { name } else { "$name.to_$word()" })
 }
 
 pub fn emit_blood_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
@@ -548,6 +597,21 @@ pub fn emit_blood_abi_types(mut out: str, idx: mallow.ir.ModuleIndex) {
         }
         out.push("}\n")
     }
+
+    // 4. Blood checks no layout at compile time, so give hosts one call to make.
+    if idx.layouts.is_empty() { return }
+    out.push("\n/// Trap unless Blood gives every layout the size and alignment the kernels expect.\n")
+    out.push("/// Call it from a test, or once at startup.\n")
+    out.push("pub fn verify_abi_layouts() {\n")
+    for fl in idx.layouts {
+        out.push("    assert std.mem.size_of<${fl.name}>() == ${fl.size}\n")
+        // A packed layout with every field in place may be more aligned in Blood.
+        let shape = natural_shape(idx, fl, false)
+        let align = if shape.exact { std.num.max(shape.align, fl.align) } else { fl.align }
+        let note = if align == fl.align { "" } else { " // stricter than the packed ${fl.align}" }
+        out.push("    assert std.mem.align_of<${fl.name}>() == $align$note\n")
+    }
+    out.push("}\n")
 }
 
 pub fn blood_abi_signature(pr: mallow.ir.IrProc) -> str {

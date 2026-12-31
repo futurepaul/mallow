@@ -2255,16 +2255,14 @@ priv fn lower_proc_x86(
         }
     }
 
-    // 4b. Emit cold early-return stub if any export `requires` guard was emitted
+    // 4b. Every failed export `requires` guard stops at one cold `ud2`. Returning
+    // a word here could break the procedure's own `ensures` in the caller.
     if !req_fail_jumps.is_empty() {
         let fail_pc = b.insns.len().to_u32()
         if !b.pc_labels.contains(fail_pc) {
             b.pc_labels.insert(fail_pc, ".L_${pr.name}_req_fail")
         }
-        if !(pr.ret_ty is .Prim(.Void)) {
-            b.insns.push(.MovImm { w: .W32, dst: .Rax, imm: 0 })
-        }
-        emit_epilogue_and_ret(mut b)
+        b.insns.push(.Trap)
         for j_idx in req_fail_jumps {
             if b.insns[j_idx] is .Jcc { cond, .. } {
                 b.insns[j_idx] = .Jcc { cond, target_pc: fail_pc }

@@ -2,6 +2,8 @@ namespace mallow.verify
 
 // MWT1 is a value graph, independent of physical locations and instruction
 // selection. Each edge snapshots the old value map before binding phis.
+// Two indices follow the graph: the precondition under which an export
+// returns instead of trapping, then the value it returns.
 priv struct TvGraph {
     bytes: Vec<u8> = []
     costs: Vec<u32> = []
@@ -238,7 +240,7 @@ priv fn tv_pred_atom(mut g: TvGraph, pr: mallow.ir.IrProc, regs: Vec<u32>, atom:
     }
 }
 
-// An x86 export returns 0 when a `requires` clause fails. The guard compares
+// An x86 export stops at `ud2` when a `requires` clause fails. The guard compares
 // canonical 64-bit parameters, so u32 and i32 clauses are not narrowed. A
 // constant takes the signedness of the other operand and goes on the right.
 priv fn tv_guard(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
@@ -294,19 +296,20 @@ priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
         }
     }
     let .Some(body) = tv_block(mut g, pr, types, move regs, 0, 0, 0) else { return false }
-    let root = body
+    let pre = tv_const(mut g, 1)
     if !guards.is_empty() {
-        let zero = tv_const(mut g, 0)
+        let trap = tv_const(mut g, 0)
         for i in 0..guards.len() {
-            root = tv_choose(mut g, guards[guards.len() - 1 - i], root, zero)
+            pre = tv_choose(mut g, guards[guards.len() - 1 - i], pre, trap)
         }
     }
-    if !g.valid || root == std.u32.MAX { return false }
+    if !g.valid || body == std.u32.MAX { return false }
     out.push_u32_le(name.len().to_u32())
     for i in 0..name.len() { out.push(name.byte(i)) }
     out.push_u32_le(g.costs.len().to_u32())
     for b in g.bytes { out.push(b) }
-    out.push_u32_le(root)
+    out.push_u32_le(pre)
+    out.push_u32_le(body)
     true
 }
 

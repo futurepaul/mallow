@@ -216,6 +216,237 @@ test "bindgen --rust builds without warnings as a module, an include and a crate
     }
 }
 
+// Every operand a clause can name, at every width and signedness, plus
+// clauses that a narrow parameter or an unsigned word always meets.
+priv const GUARDED: str = """
+    target x86_64;
+    const LIMIT: i32 = -5;
+    enum Kind: u8 { Empty, Full }
+    enum Code: i32 { Bad = -7, Good = 5 }
+    layout Row { tag: u32, value: u64 }
+    packed layout Wire { tag: u8, word: u32 }
+    export proc fill(dst: mut slice<u8>, src: slice<u8>, at: u64) -> u64 requires at < dst.len && src.len >= 1 requires 0 <= at {
+        dst[at] = src[0];
+        return dst.len;
+    }
+    export proc value(rows: pool<Row>, type: index<u32 in Row>, bias: i32, wire: ptr<Wire>) -> u64
+        requires type < rows.len requires type < 5000000000 requires LIMIT <= bias {
+      if type < rows.len { return rows[type].value; }
+      return 0;
+    }
+    export proc pick(kind: Kind, code: Code, on: bool, count: u8, big: u64) -> u64
+        requires kind == Kind.Full requires code != Code.Bad requires on == true
+        requires count != 0 requires big >= 9223372036854775808 { return big; }
+    export proc plain(x: u64) -> u64 { return x; }
+    """
+
+@timeout(ms: 180000)
+test "bindings check requires clauses in C, Rust and Blood before the kernel traps" {
+    provide { std.sys.Host } {
+        let ir = c_test_ir(GUARDED)
+        assert mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let tmp = std.r#test.TempDir.with_prefix("mw_ergo_guard_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/unit.s", "${emit_gas(lower_to_x86(ir, mallow.verify.analyze_callgraph(ir, 0))?)}${emit_abi_fingerprint_asm(ir, "unit")}")?
+        let _ = ar_tool(root, "cc", ["-c", "unit.s", "-o", "unit.o"])?
+        let _ = ar_tool(root, "ar", ["rcs", "libunit.a", "unit.o"])?
+
+        // C asserts by default. A build that compiles the check out still traps.
+        let header = generate_c_header(ir, "unit")
+        assert header.contains("    MW_REQUIRES((uint64_t)arg_at < (uint64_t)arg_dst.len);\n")
+        assert header.contains("    MW_REQUIRES(INT64_C(-5) <= (int64_t)arg_bias);\n")
+        assert !generate_c_header(c_test_ir("export proc plain(x: u64) { }"), "unit").contains("MW_REQUIRES")
+        std.sys.write_text("$root/unit.h", header)?
+        std.sys.write_text("$root/main.c", """
+            ${sigill_harness()}
+            #include "unit.h"
+            #ifndef STOP
+            #define STOP SIGABRT
+            #endif
+            int main(void) {
+                static const Row rows[2] = {{1, 10}, {2, 20}};
+                static const Wire wire;
+                uint8_t bytes[3] = {0}, one[1] = {7};
+                mw_mut_slice_u8_t dst = {bytes, 3};
+                mw_slice_u8_t src = {one, 1}, none = {one, 0};
+                mw_pool_Row_t pool = {rows, 2};
+                uint64_t big = UINT64_C(1) << 63;
+                if (mw_fill(dst, src, 2) != 3 || bytes[2] != 7 || mw_plain(4) != 4) return 1;
+                if (mw_value(pool, 1, -5, &wire) != 20 || mw_pick(Kind_Full, Code_Good, true, 255, big) != big) return 2;
+                if (!MW_STOPS(STOP, mw_fill(dst, src, 3)) || !MW_STOPS(STOP, mw_fill(dst, none, 0))) return 3;
+                if (!MW_STOPS(STOP, mw_value(pool, 2, 0, &wire)) || !MW_STOPS(STOP, mw_value(pool, 0, -6, &wire))) return 4;
+                if (!MW_STOPS(STOP, mw_pick(Kind_Empty, Code_Good, true, 1, big))) return 5;
+                if (!MW_STOPS(STOP, mw_pick(Kind_Full, Code_Bad, true, 1, big))) return 6;
+                if (!MW_STOPS(STOP, mw_pick(Kind_Full, Code_Good, false, 1, big))) return 7;
+                if (!MW_STOPS(STOP, mw_pick(Kind_Full, Code_Good, true, 0, big))) return 8;
+                return !MW_STOPS(STOP, mw_pick(Kind_Full, Code_Good, true, 1, big - 1));
+            }
+            """)?
+        std.sys.write_text("$root/unit.cc", "#include \"unit.h\"\n")?
+        for cc in ["gcc", "clang"] {
+            for extra in [["-DSTOP=SIGABRT", "-UNDEBUG"], ["-DSTOP=SIGILL", "-DNDEBUG"], ["-DSTOP=SIGILL", "-DMW_REQUIRES(c)=((void)0)"],
+                ["-DSTOP=SIGTRAP", "-DMW_REQUIRES(c)=((c) ? (void)0 : (void)raise(SIGTRAP))"]] {
+                let args: Vec<str> = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers"]
+                for a in extra { args.push(a.clone()) }
+                for a in ["main.c", "libunit.a", "-o", "main_c"] { args.push(a.clone()) }
+                let _ = ar_tool(root, cc, move args)?
+                let _ = ar_tool(root, "$root/main_c", [])?
+            }
+            let _ = ar_tool(root, cc, ["-x", "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "unit.cc"])?
+        }
+
+        // Safe Rust panics with the clause, so it can unwind and be caught.
+        let rust = ergo_rust(GUARDED)
+        assert rust.contains("assert!((at as u64) < (dst.len() as u64), \"Mallow kernel `fill` requires `at < dst.len`\");")
+        std.sys.write_text("$root/kernels.rs", rust)?
+        std.sys.write_text("$root/main.rs", """
+            mod kernels;
+            use kernels::*;
+            const BIG: u64 = 1 << 63;
+            const ROWS: [Row; 2] = [Row { tag: 1, value: 10 }, Row { tag: 2, value: 20 }];
+            #[test]
+            fn valid() {
+                let mut dst = [0u8; 3];
+                assert_eq!((fill(&mut dst, &[7], 2), dst, plain(4)), (3, [0, 0, 7], 4));
+                assert_eq!(value(&ROWS, 1, -5, &Wire::default()), 20);
+                assert_eq!(pick(Kind::Full, Code::Good, true, 255, BIG), BIG);
+            }
+            #[test]
+            #[should_panic(expected = "Mallow kernel `fill` requires `at < dst.len`")]
+            fn length() { fill(&mut [0; 3], &[7], 3); }
+            #[test]
+            #[should_panic(expected = "requires `src.len >= 1`")]
+            fn empty() { fill(&mut [0; 3], &[], 0); }
+            #[test]
+            #[should_panic(expected = "requires `type < rows.len`")]
+            fn keyword() { value(&ROWS, 2, 0, &Wire::default()); }
+            #[test]
+            #[should_panic(expected = "requires `-5 <= bias`")]
+            fn signed() { value(&ROWS, 0, -6, &Wire::default()); }
+            #[test]
+            #[should_panic(expected = "requires `kind == 1`")]
+            fn tag() { pick(Kind::Empty, Code::Good, true, 1, BIG); }
+            #[test]
+            #[should_panic(expected = "requires `code != -7`")]
+            fn negative_tag() { pick(Kind::Full, Code::Bad, true, 1, BIG); }
+            #[test]
+            #[should_panic(expected = "requires `on == 1`")]
+            fn boolean() { pick(Kind::Full, Code::Good, false, 1, BIG); }
+            #[test]
+            #[should_panic(expected = "requires `count != 0`")]
+            fn narrow() { pick(Kind::Full, Code::Good, true, 0, BIG); }
+            #[test]
+            #[should_panic(expected = "requires `big >= 9223372036854775808`")]
+            fn high_word() { pick(Kind::Full, Code::Good, true, 1, BIG - 1); }
+            """)?
+        for opt in ["0", "3"] {
+            let _ = ar_tool(root, "rustc", ["--edition", "2024", "-D", "warnings", "-C", "opt-level=$opt", "--test",
+                "-L", "native=.", "-l", "static=unit", "main.rs", "-o", "main_rs"])?
+            assert ar_tool(root, "$root/main_rs", [])?.contains("10 passed; 0 failed")
+        }
+
+        // Blood names the clause. Unused wrappers and the layout check lint clean.
+        let opts = BloodBindgenOpts.default()
+        opts.namespace_name = "guard.mw"
+        let code = emit_blood_bindings(ir, opts)
+        assert code.contains("    /// Requires `at < dst.len`.\n    /// Requires `src.len >= 1`.\n    /// Requires `0 <= at`.\n    fn fill(mut dst: [u8], ")
+        assert code.contains("pub fn checked_fill(") && !code.contains("checked_plain")
+        std.sys.write_text("$root/package.blood", """
+            Package {
+                name: "guard"
+                entry: "guard.main"
+                ffi: Ffi {
+                    symbols: ["*"]
+                    common: Link { lib_dirs: ["."], libs: ["unit"] }
+                }
+            }
+            """)?
+        std.sys.write_text("$root/src/mw.blood", code)?
+        std.sys.write_text("$root/src/main.blood", "namespace guard\n\npub fn main() -> u8 { 0 }\n")?
+        assert ar_tool(root, "env", ["BLOOD_JOBS=2", "blood", "lint"])?.contains("0 lint findings")
+        let good = "Kind.Full, mw.Code_Good, true, 1, big"
+        for row in [("", ""), ("fill(mut dst, src, 3)", "checked_fill"), ("fill(mut dst, none, 0)", "checked_fill"),
+            ("value(rows, 2, 0, wire)", "checked_value"), ("value(rows, 0, -6, wire)", "checked_value"),
+            ("pick(mw.${good.replace("Full", "Empty")})", "checked_pick"), ("pick(mw.${good.replace("Good", "Bad")})", "checked_pick"),
+            ("pick(mw.${good.replace("true", "false")})", "checked_pick"), ("pick(mw.${good.replace("1,", "0,")})", "checked_pick"),
+            ("pick(mw.$good - 1)", "checked_pick")] {
+            let bad = if row.0.is_empty() { "" } else { "let _ = mw.checked_${row.0}" }
+            std.sys.write_text("$root/src/main.blood", """
+                namespace guard
+
+                pub fn main() -> u8 {
+                    mw.verify_abi_layouts()
+                    provide { mw.MallowKernels } {
+                        let dst: [u8; 3] = [0u8; 3]
+                        let src: [u8; 1] = [7u8]
+                        let none: Vec<u8> = []
+                        let rows = [mw.Row { tag: 1, value: 10 }, mw.Row { tag: 2, value: 20 }]
+                        let wire = mw.Wire { bytes: [0u8; 5] }
+                        let big: u64 = 9223372036854775808
+                        if mw.checked_fill(mut dst, src, 2) != 3 || dst[2] != 7 || none.len() != 0 { return 1 }
+                        if mw.checked_value(rows, 1, -5, wire) != 20 { return 2 }
+                        if mw.checked_pick(mw.Kind.Full, mw.Code_Good, true, 255, big) != big { return 3 }
+                        $bad
+                    }
+                    0
+                }
+                """)?
+            let run = std.sys.command("env")
+            run.cwd = root.clone()
+            run.args = ["BLOOD_JOBS=2", "blood", "run"]
+            run.timeout_ns = 120_000_000_000
+            let stopped = false
+            let out = std.sys.Process.run(run) catch {
+                std.sys.Nonzero { output, .. } => {
+                    stopped = true
+                    output
+                }
+                e => fail e
+            }
+            if stopped == bad.is_empty() { std.sys.Stdio.eprintln("${row.0}: ${out.stderr}") }
+            assert stopped == !bad.is_empty()
+            assert bad.is_empty() || out.stderr.contains("requires_violation in guard:guard.mw.${row.1}")
+        }
+    }
+}
+
+test "verify_abi_layouts covers every layout and traps on a size or alignment that drifts" {
+    provide { std.sys.Host } {
+        let code = emit_blood_bindings(c_test_ir(SHAPES), BloodBindgenOpts.default())
+        for item in ["size_of<Aligned>() == 32", "align_of<Aligned>() == 32", "size_of<Holds>() == 12", "align_of<Holds>() == 1",
+            "align_of<Placed>() == 4 // stricter than the packed 1"] { assert code.contains("    assert std.mem.$item\n") }
+        assert code.split("assert std.mem.size_of<").len() == 8
+        assert !emit_blood_bindings(c_test_ir("export proc f() { }"), BloodBindgenOpts.default()).contains("verify_abi_layouts")
+
+        let tmp = std.r#test.TempDir.with_prefix("mw_ergo_layouts_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/package.blood", "Package { name: \"drift\", entry: \"drift.main\", ffi: Ffi { symbols: [\"*\"] } }\n")?
+        std.sys.write_text("$root/src/main.blood", "namespace drift\n\npub fn main() { mw_ffi.verify_abi_layouts() }\n")?
+        for row in [("", ""), ("@align(32)\n", ""), ("pub struct Row2 {\n", "pub struct Row2 {\n    pub extra: u64 = 0\n")] {
+            std.sys.write_text("$root/src/mw_ffi.blood", if row.0.is_empty() { code } else { code.replace(row.0, row.1) })?
+            let run = std.sys.command("env")
+            run.cwd = root.clone()
+            run.args = ["BLOOD_JOBS=2", "blood", "run"]
+            run.timeout_ns = 120_000_000_000
+            let trapped = false
+            let _ = std.sys.Process.run(run) catch {
+                std.sys.Nonzero { output, .. } => {
+                    trapped = output.stderr.contains("verify_abi_layouts")
+                    if !trapped { std.sys.Stdio.eprintln(output.stderr) }
+                    assert trapped
+                    output
+                }
+                e => fail e
+            }
+            assert trapped == !row.0.is_empty()
+        }
+    }
+}
+
 test "bindgen --rust offers safe wrappers only for kernels that Lean covers" {
     let src = """
         target x86_64;

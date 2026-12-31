@@ -3,43 +3,63 @@ import MallowCert.TvFfi
 
 open MallowCert MallowCert.Tv
 
+private def accepts (body : TvIrProc) := tvCheckProc {body}
+
 private def mix (op : TvBinOp) : TvIrProc :=
   .bin op .w64 .unsigned (.cast .u32 (.param 0)) (.param 1)
 
 private def mixedCode (op : AluOp) (w : Width) : Array Insn :=
   #[.movReg .w32 .rdi .rdi, .aluReg op w .rdi .rsi, .movReg .w64 .rax .rdi, .ret]
 
-#guard tvCheckProc (mix .bitOr) (mixedCode .or .w64)
-#guard tvCheckProc (mix .bitXor) (mixedCode .xor .w64)
-#guard !tvCheckProc (mix .bitOr) (mixedCode .or .w32)
-#guard !tvCheckProc (mix .bitXor) (mixedCode .xor .w32)
+#guard accepts (mix .bitOr) (mixedCode .or .w64)
+#guard accepts (mix .bitXor) (mixedCode .xor .w64)
+#guard !accepts (mix .bitOr) (mixedCode .or .w32)
+#guard !accepts (mix .bitXor) (mixedCode .xor .w32)
 
 private def plus : TvIrProc := .bin .add .w64 .unsigned (.param 0) (.param 1)
-#guard tvCheckProc plus #[.movReg .w64 .rax .rsi, .aluReg .add .w64 .rax .rdi, .ret]
-#guard !tvCheckProc plus #[.movReg .w64 .rax .rdi, .aluReg .add .w64 .rax .rdi, .ret]
-#guard tvCheckProc plus #[.lea .w64 .rax {base := some .rdi, index := some .rsi}, .ret]
-#guard tvCheckProc plus #[.stackStore .rdi 0 true, .stackLoad .rax 0 true, .aluReg .add .w64 .rax .rsi, .ret]
-#guard tvCheckProc (.cast .i8 (.param 0)) #[.movsxReg .w64 .w8 .rax .rdi, .ret]
-#guard tvCheckProc (.cast .u8 (.param 0)) #[.movzxReg .w32 .w8 .rax .rdi, .ret]
-#guard !tvCheckProc (.cast .i8 (.param 0)) #[.movzxReg .w32 .w8 .rax .rdi, .ret]
-#guard !tvCheckProc (.bin .add .w64 .unsigned (.param 0) (.const 1))
+#guard accepts plus #[.movReg .w64 .rax .rsi, .aluReg .add .w64 .rax .rdi, .ret]
+#guard !accepts plus #[.movReg .w64 .rax .rdi, .aluReg .add .w64 .rax .rdi, .ret]
+#guard accepts plus #[.lea .w64 .rax {base := some .rdi, index := some .rsi}, .ret]
+#guard accepts plus #[.stackStore .rdi 0 true, .stackLoad .rax 0 true, .aluReg .add .w64 .rax .rsi, .ret]
+#guard accepts (.cast .i8 (.param 0)) #[.movsxReg .w64 .w8 .rax .rdi, .ret]
+#guard accepts (.cast .u8 (.param 0)) #[.movzxReg .w32 .w8 .rax .rdi, .ret]
+#guard !accepts (.cast .i8 (.param 0)) #[.movzxReg .w32 .w8 .rax .rdi, .ret]
+#guard !accepts (.bin .add .w64 .unsigned (.param 0) (.const 1))
   #[.movReg .w64 .rax .rdi, .aluImm .add .w64 .rax 2, .ret]
-#guard !tvCheckProc (.bin .sar .w64 .unsigned (.param 0) (.const 3))
+#guard !accepts (.bin .sar .w64 .unsigned (.param 0) (.const 3))
   #[.movReg .w64 .rax .rdi, .aluImm .shr .w64 .rax 3, .ret]
 private def smaller : TvIrProc :=
   .branch (.bin .lt .w64 .unsigned (.param 0) (.param 1)) (.param 0) (.param 1)
-#guard tvCheckProc smaller #[.cmpReg .w64 .rdi .rsi, .movReg .w64 .rax .rdi, .cmovReg .geU .w64 .rax .rsi, .ret]
-#guard tvCheckProc smaller #[.cmpReg .w64 .rdi .rsi, .jcc .geU 4, .movReg .w64 .rax .rdi,
+#guard accepts smaller #[.cmpReg .w64 .rdi .rsi, .movReg .w64 .rax .rdi, .cmovReg .geU .w64 .rax .rsi, .ret]
+#guard accepts smaller #[.cmpReg .w64 .rdi .rsi, .jcc .geU 4, .movReg .w64 .rax .rdi,
   .jmp 5, .movReg .w64 .rax .rsi, .ret]
-#guard tvCheckProc (.bin .add .w64 .unsigned
+#guard accepts (.bin .add .w64 .unsigned
     (.bin .add .w64 .unsigned (.param 0) (.bin .shl .w64 .unsigned (.param 1) (.const 2))) (.const 3))
   #[.lea .w64 .rax {base := some .rdi, index := some .rsi, scale := 4, disp := 3}, .ret]
-#guard tvCheckProc (.bin .mul .w64 .unsigned (.param 0) (.param 1))
+#guard accepts (.bin .mul .w64 .unsigned (.param 0) (.param 1))
   #[.movReg .w64 .rax .rdi, .mul .w64 .rsi, .ret]
 private def isLess : TvIrProc := .bin .lt .w64 .unsigned (.param 0) (.param 1)
-#guard tvCheckProc isLess #[.cmpReg .w64 .rdi .rsi, .movImm .w32 .rax 0, .setcc .rax .ltU, .ret]
-#guard tvCheckProc isLess #[.cmpReg .w64 .rdi .rsi, .setcc .rax .ltU, .movzxReg .w32 .w8 .rax .rax, .ret]
-#guard !tvCheckProc isLess #[.cmpReg .w64 .rdi .rsi, .setcc .rax .ltU, .ret]
+#guard accepts isLess #[.cmpReg .w64 .rdi .rsi, .movImm .w32 .rax 0, .setcc .rax .ltU, .ret]
+#guard accepts isLess #[.cmpReg .w64 .rdi .rsi, .setcc .rax .ltU, .movzxReg .w32 .w8 .rax .rax, .ret]
+#guard !accepts isLess #[.cmpReg .w64 .rdi .rsi, .setcc .rax .ltU, .ret]
+
+-- A failed `requires` clause must trap, on exactly the violating inputs.
+private def atLeast2 : TvSpec where
+  pre := .bin .ge .w64 .unsigned (.param 0) (.const 2)
+  body := .param 0
+private def guarded (imm : Int) (cc : Cond) (cold : Insn) : Array Insn :=
+  #[.cmpImm .w64 .rdi imm, .jcc cc 4, .movReg .w64 .rax .rdi, .ret, cold, .ret]
+#guard tvCheckProc atLeast2 (guarded 2 .ltU .trap)
+#guard !tvCheckProc atLeast2 (guarded 1 .ltU .trap)
+#guard !tvCheckProc atLeast2 (guarded 3 .ltU .trap)
+#guard !tvCheckProc atLeast2 (guarded 2 .ltS .trap)
+#guard !tvCheckProc atLeast2 (guarded 2 .geU .trap)
+#guard !tvCheckProc atLeast2 (guarded 2 .ltU (.movImm .w32 .rax 0))
+#guard !tvCheckProc atLeast2 #[.movReg .w64 .rax .rdi, .ret]
+#guard !tvCheckProc atLeast2 #[.trap]
+#guard !tvCheckProc {atLeast2 with body := .bin .add .w64 .unsigned (.param 0) (.const 1)} (guarded 2 .ltU .trap)
+#guard !accepts (.param 0) (guarded 2 .ltU .trap)
+#guard !accepts (.param 0) #[.trap]
 #guard (decodeTvModule .empty).isNone
 open Lean in
 run_cmd do

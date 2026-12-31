@@ -546,7 +546,7 @@ test "Round 10 P0-11, P1-14, P2-1: signed i32 cmp, arithmetic sar/sarx, and sign
         assert mallow.verify.verify_x86_object(built2.0, built2.1).is_ok()
 
         let c2 = """
-            #include <stdint.h>
+            ${sigill_harness()}
             #include <assert.h>
             extern uint64_t req_i64(const uint64_t*, uint64_t, int64_t);
             extern uint64_t req_i32(const uint64_t*, uint64_t, int32_t);
@@ -555,10 +555,10 @@ test "Round 10 P0-11, P1-14, P2-1: signed i32 cmp, arithmetic sar/sarx, and sign
               uint64_t a[4] = { 11, 22, 33, 44 };
               assert(req_i64(a, 4, 0) == 11);
               assert(req_i64(a, 4, 2) == 33);
-              assert(req_i64(a, 4, (int64_t)(1ULL << 63)) == 0);
-              assert(req_i64(a, 4, -1) == 0);
+              assert(MW_SIGILL(req_i64(a, 4, INT64_MIN)));
+              assert(MW_SIGILL(req_i64(a, 4, -1)));
               assert(req_i32(a, 4, 1) == 22);
-              assert(req_i32(a, 4, -5) == 0);
+              assert(MW_SIGILL(req_i32(a, 4, -5)));
               assert(i32_neg_branch(a, 4) == 7);
               return 0;
             }
@@ -808,22 +808,22 @@ test "x86 normalizes bool bytes, calls declared extrema and guards high unsigned
         assert mixed_gas.contains("jl .L_mixed_req_fail") && mixed_gas.contains("jae .L_mixed_req_fail")
         assert mixed_gas.contains("jbe .L_reversed_req_fail")
         assert run_native_r10_harness(gas, """
-            #include <stdint.h>
+            ${sigill_harness()}
             extern uint64_t caller(uint64_t), high(uint64_t);
             extern uint64_t read_bit(uint8_t*,uint64_t), bool_arg(uint8_t);
             int main(void) {
               uint8_t data[] = {255,254,0};
               return caller(4)!=15 || read_bit(data,3)!=1 || read_bit(data+1,2)!=1 || read_bit(data+2,1)!=0 ||
-                  bool_arg(254)!=1 || bool_arg(255)!=1 || bool_arg(0)!=0 || high(0)!=0 || high(UINT64_MAX)!=1;
+                  bool_arg(254)!=1 || bool_arg(255)!=1 || bool_arg(0)!=0 || !MW_SIGILL(high(0)) || high(UINT64_MAX)!=1;
             }
             """)
         assert run_native_r10_harness(mixed_gas, """
-            #include <stdint.h>
+            ${sigill_harness()}
             extern uint64_t mixed(uint8_t*,uint64_t,int64_t), reversed(uint8_t*,uint64_t,int64_t);
             int main(void) {
               uint8_t data[] = {1,2};
-              return mixed(data,UINT64_MAX,1)!=1 || mixed(data,UINT64_MAX,-2)!=0 ||
-                  reversed(data,UINT64_MAX,1)!=1 || reversed(data,UINT64_MAX,-2)!=0;
+              return mixed(data,UINT64_MAX,1)!=1 || !MW_SIGILL(mixed(data,UINT64_MAX,-2)) ||
+                  reversed(data,UINT64_MAX,1)!=1 || !MW_SIGILL(reversed(data,UINT64_MAX,-2));
             }
             """)
     }

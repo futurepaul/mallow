@@ -746,6 +746,7 @@ def SymState.store (u : SymState) (r : Reg) (w : Width) (x : SymExpr) : SymState
 
 inductive Transition where
   | fail
+  | trap
   | done (x : SymExpr)
   | go (u : SymState)
   | fork (c : SymExpr) (t f : SymState)
@@ -756,6 +757,7 @@ def stepSym (u : SymState) (i : Insn) : Transition :=
   let cl := {v with flags := none}
   match i with
   | .ret => .done (r .rax)
+  | .trap => .trap
   | .nop | .assertFact .. => .go v
   | .movReg w d a => .go (v.store d w (r a))
   | .movImm w d x => .go (v.store d w (.const (BitVec.ofInt 64 x)))
@@ -827,18 +829,21 @@ def stepSym (u : SymState) (i : Insn) : Transition :=
 def Sim (ρ : Env) (s : MachineState) (tr : Transition) (res : StepResult) : Prop :=
   match tr with
   | .fail => True
+  | .trap => match res with
+    | .next _ | .halted => False
+    | .trap | .fault => True
   | .done x => match res with
-    | .next _ => False
+    | .next _ | .trap => False
     | .halted => x.eval ρ = s.regs.get .rax
-    | _ => True
+    | .fault => True
   | .go u => match res with
     | .next t => Agrees ρ u t
-    | .halted => False
-    | _ => True
+    | .halted | .trap => False
+    | .fault => True
   | .fork c l r => match res with
     | .next t => Agrees ρ (if c.eval ρ != 0 then l else r) t
-    | .halted => False
-    | _ => True
+    | .halted | .trap => False
+    | .fault => True
 
 theorem test_eq (w : Width) (x y : Word) :
     cmpFlags w (wordOp .bitAnd w .unsigned x y) 0 = testFlags w x y := by
@@ -896,9 +901,51 @@ inductive Returns (prog : Array Insn) (n : Nat) : MachineState → Word → Prop
   | halt {s} : stepConcrete prog s n = .halted → Returns prog n s (s.regs.get .rax)
   | next {s t v} : stepConcrete prog s n = .next t → Returns prog n t v → Returns prog n s v
 
+/-- A finite execution ending at an explicit UD2, never at a fault. -/
+inductive Traps (prog : Array Insn) (n : Nat) : MachineState → Prop
+  | here {s} : stepConcrete prog s n = .trap → Traps prog n s
+  | next {s t} : stepConcrete prog s n = .next t → Traps prog n t → Traps prog n s
+
+/-- `live` is nonzero exactly where the code returns instead of trapping.
+    `value` is the returned word there and has no meaning elsewhere. -/
+structure Outcome where
+  live : SymExpr
+  value : SymExpr
+
+/-- A trapping arm contributes its condition to `live`, but no value. -/
+def join (c : SymExpr) (l r : Outcome) : Outcome where
+  live := mkIte c l.live r.live
+  value :=
+    if l.live = .const 0 then r.value
+    else if r.live = .const 0 then l.value
+    else mkIte c l.value r.value
+
+theorem join_live (ρ : Env) (c : SymExpr) (l r : Outcome) :
+    (join c l r).live.eval ρ = if c.eval ρ != 0 then l.live.eval ρ else r.live.eval ρ :=
+  eval_ite ..
+
+theorem join_value (ρ : Env) (c : SymExpr) (l r : Outcome) (h : (join c l r).live.eval ρ ≠ 0) :
+    (join c l r).value.eval ρ = if c.eval ρ != 0 then l.value.eval ρ else r.value.eval ρ := by
+  rw [join_live] at h
+  unfold join
+  dsimp only
+  split
+  · rename_i hl
+    rw [hl] at h
+    split
+    · rename_i hc; rw [ite_eq_left hc] at h; exact absurd rfl h
+    · rfl
+  split
+  · rename_i hr
+    rw [hr] at h
+    split
+    · rfl
+    · rename_i hc; rw [ite_eq_right hc] at h; exact absurd rfl h
+  exact eval_ite ..
+
 /-- Fuel bounds recursion on each path. The second bound counts forks
     across the entire tree, passing only the unused budget to the other arm. -/
-def tvExecMach (prog : Array Insn) (u : SymState) (branches : Nat) : Nat → Option (SymExpr × Nat)
+def tvExecMach (prog : Array Insn) (u : SymState) (branches : Nat) : Nat → Option (Outcome × Nat)
   | 0 => none
   | fuel+1 =>
     match prog[u.pc]? with
@@ -906,7 +953,8 @@ def tvExecMach (prog : Array Insn) (u : SymState) (branches : Nat) : Nat → Opt
     | some i =>
       match stepSym u i with
       | .fail => none
-      | .done e => some (e,branches)
+      | .trap => some (⟨.const 0,.const 0⟩,branches)
+      | .done e => some (⟨.const 1,e⟩,branches)
       | .go v => tvExecMach prog v branches fuel
       | .fork c l r =>
         match branches with
@@ -914,12 +962,12 @@ def tvExecMach (prog : Array Insn) (u : SymState) (branches : Nat) : Nat → Opt
         | k+1 => do
           let x ← tvExecMach prog l k fuel
           let y ← tvExecMach prog r x.2 fuel
-          return (mkIte c x.1 y.1, y.2)
+          return (join c x.1 y.1, y.2)
 
 theorem exec_sound (prog : Array Insn) (n : Nat) (ρ : Env) (u : SymState) (s : MachineState)
-    (k fuel : Nat) (e : SymExpr × Nat) (v : Word) (agree : Agrees ρ u s)
+    (k fuel : Nat) (e : Outcome × Nat) (v : Word) (agree : Agrees ρ u s)
     (ok : tvExecMach prog u k fuel = some e) (run : Returns prog n s v) :
-    e.1.eval ρ = v := by
+    e.1.live.eval ρ ≠ 0 ∧ e.1.value.eval ρ = v := by
   induction fuel generalizing k u s e with
   | zero => contradiction
   | succ fuel ih =>
@@ -930,13 +978,17 @@ theorem exec_sound (prog : Array Insn) (n : Nat) (ρ : Env) (u : SymState) (s : 
     have h := sim_step ρ u s prog n agree i fetch
     cases he : stepSym u i <;> rw [he] at h <;> simp only [he, Option.some.injEq] at ok
     · contradiction
+    · cases run with
+      | halt hr => rw [hr] at h; contradiction
+      | next hr _ => rw [hr] at h; contradiction
     · subst e; cases run with
-      | halt hr => rw [hr] at h; exact h
+      | halt hr => rw [hr] at h; exact ⟨by simp [SymExpr.eval],h⟩
       | next hr _ => rw [hr] at h; contradiction
     · cases run with
       | halt hr => rw [hr] at h; contradiction
       | next hr rest => rw [hr] at h; exact ih _ _ _ _ h ok rest
-    · cases k with
+    · rename_i c _ _
+      cases k with
       | zero => contradiction
       | succ k =>
         simp only [bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ok
@@ -946,8 +998,45 @@ theorem exec_sound (prog : Array Insn) (n : Nat) (ρ : Env) (u : SymState) (s : 
         | next hr rest =>
           rw [hr] at h
           simp only [Sim] at h
-          dsimp only
-          rw [eval_ite]
+          have both : (join c x.1 y.1).live.eval ρ ≠ 0 ∧
+              (if c.eval ρ != 0 then x.1.value.eval ρ else y.1.value.eval ρ) = v := by
+            rw [join_live]
+            split <;> rename_i hc <;> simp only [hc, ↓reduceIte] at h
+            · exact ih _ _ _ _ h hx rest
+            · exact ih _ _ _ _ h hy rest
+          exact ⟨both.1,(join_value _ _ _ _ both.1).trans both.2⟩
+
+theorem exec_trap (prog : Array Insn) (n : Nat) (ρ : Env) (u : SymState) (s : MachineState)
+    (k fuel : Nat) (e : Outcome × Nat) (agree : Agrees ρ u s)
+    (ok : tvExecMach prog u k fuel = some e) (run : Traps prog n s) : e.1.live.eval ρ = 0 := by
+  induction fuel generalizing k u s e with
+  | zero => contradiction
+  | succ fuel ih =>
+    rw [tvExecMach] at ok
+    split at ok
+    · contradiction
+    rename_i i fetch
+    have h := sim_step ρ u s prog n agree i fetch
+    cases he : stepSym u i <;> rw [he] at h <;> simp only [he, Option.some.injEq] at ok
+    · contradiction
+    · subst e; rfl
+    · cases run with
+      | here hr => rw [hr] at h; contradiction
+      | next hr _ => rw [hr] at h; contradiction
+    · cases run with
+      | here hr => rw [hr] at h; contradiction
+      | next hr rest => rw [hr] at h; exact ih _ _ _ _ h ok rest
+    · cases k with
+      | zero => contradiction
+      | succ k =>
+        simp only [bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ok
+        obtain ⟨x,hx,y,hy,rfl⟩ := ok
+        cases run with
+        | here hr => rw [hr] at h; contradiction
+        | next hr rest =>
+          rw [hr] at h
+          simp only [Sim] at h
+          rw [join_live]
           split <;> rename_i hc <;> simp only [hc, ↓reduceIte] at h
           · exact ih _ _ _ _ h hx rest
           · exact ih _ _ _ _ h hy rest
@@ -996,20 +1085,43 @@ theorem symEq_sound (ρ : Env) (a b : SymExpr) (h : symEq a b) : a.eval ρ = b.e
   · rw [h]
   · rw [← eval_canon ρ a, ← eval_canon ρ b, h]
 
-def tvCheckProc (p : TvIrProc) (prog : Array Insn) : Bool :=
+/-- A source procedure. An export with `requires` clauses returns `body` where
+    `pre` is nonzero and stops at a trap elsewhere. -/
+structure TvSpec where
+  pre : TvIrProc := .const 1
+  body : TvIrProc
+  deriving Inhabited
+
+/-- Finite executions of the machine code match the source. Neither a wrong
+    result nor a missing, misplaced or excessive trap satisfies this. -/
+structure Refines (p : TvSpec) (prog : Array Insn) (n : Nat) (ρ : Env) (s : MachineState) : Prop where
+  value : ∀ v result, evalTvIr p.body ρ = some v → Returns prog n s result → result = v
+  returns : ∀ g result, evalTvIr p.pre ρ = some g → Returns prog n s result → g ≠ 0
+  traps : ∀ g, evalTvIr p.pre ρ = some g → Traps prog n s → g = 0
+
+def tvCheckProc (p : TvSpec) (prog : Array Insn) : Bool :=
   match tvExecMach prog initial 8192 (min 4096 prog.size) with
-  | some e => symEq e.1 (symEvalTvIr p)
+  | some e => symEq e.1.live (symEvalTvIr p.pre) && symEq e.1.value (symEvalTvIr p.body)
   | none => false
 
-theorem tvCheckProc_sound (p : TvIrProc) (prog : Array Insn) (accepted : tvCheckProc p prog)
-    (ρ : Env) (s : MachineState) (abi : Abi ρ s) (n : Nat) (v result : Word)
-    (source : evalTvIr p ρ = some v) (machine : Returns prog n s result) : result = v := by
+theorem tvCheckProc_sound (p : TvSpec) (prog : Array Insn) (accepted : tvCheckProc p prog)
+    (ρ : Env) (s : MachineState) (abi : Abi ρ s) (n : Nat) : Refines p prog n ρ s := by
   unfold tvCheckProc at accepted
   split at accepted
   · rename_i e ok
-    have eq := symEq_sound (extend ρ s) e.1 _ accepted
-    rw [← exec_sound prog n _ _ _ _ _ _ _ (entry_agrees ρ s abi) ok machine, eq]
-    exact symEvalTvIr_sound p _ _ (by rw [extend_ir, source])
+    rw [Bool.and_eq_true] at accepted
+    have agree := entry_agrees ρ s abi
+    have live := symEq_sound (extend ρ s) _ _ accepted.1
+    have value := symEq_sound (extend ρ s) _ _ accepted.2
+    have source (q : TvIrProc) (v : Word) (h : evalTvIr q ρ = some v) :
+        (symEvalTvIr q).eval (extend ρ s) = v :=
+      symEvalTvIr_sound q _ _ (by rw [extend_ir, h])
+    refine ⟨fun v result h run => ?_,fun g result h run => ?_,fun g h run => ?_⟩
+    · rw [← (exec_sound prog n _ _ _ _ _ _ _ agree ok run).2, value, source _ _ h]
+    · rw [← source _ _ h, ← live]
+      exact (exec_sound prog n _ _ _ _ _ _ _ agree ok run).1
+    · rw [← source _ _ h, ← live]
+      exact exec_trap prog n _ _ _ _ _ _ agree ok run
   · contradiction
 
 end MallowCert.Tv

@@ -137,7 +137,7 @@ test "TV rejects memory-safe wrong arithmetic and authenticates ELF bytes" {
     }
 }
 
-test "TV models the export requires guard that returns zero" {
+test "TV proves that an export traps exactly when a requires clause fails" {
     provide { std.sys.Host, MwCert } {
         tv_positive("target x86_64; export proc nz(x: u64) -> u64 requires x >= 1 ensures ret >= 1 { return x; }", 1)?
         tv_positive("""
@@ -161,16 +161,23 @@ test "TV models the export requires guard that returns zero" {
     }
 }
 
-test "TV rejects a missing or wrong export requires guard" {
+test "TV rejects a missing, wrong or excessive requires trap and wrong arithmetic beside it" {
     provide { std.sys.Host, MwCert } {
         let mov: mallow.isa.MachInsn = .MovReg { w: .W64, dst: .Rax, src: .Rdi }
-        let fail_zero: mallow.isa.MachInsn = .MovImm { w: .W32, dst: .Rax, imm: 0 }
         let src = "(x:u64)->u64 requires x >= 2 { return x; }"
         tv_reject(src, "f_noguard", [mov.clone(), .Ret])?
-        tv_reject(src, "f_bound", [.CmpImm { w: .W64, lhs: .Rdi, imm: 1 },
-            .Jcc { cond: .LtU, target_pc: 4 }, mov.clone(), .Ret, fail_zero, .Ret])?
-        tv_reject(src, "f_result", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
-            .Jcc { cond: .LtU, target_pc: 4 }, mov, .Ret, .MovImm { w: .W32, dst: .Rax, imm: 1 }, .Ret])?
+        tv_reject(src, "f_always", [.Trap])?
+        for row in [("f_low", 1i64, mallow.isa.MachCond.LtU), ("f_high", 3i64, .LtU), ("f_sign", 2i64, .LtS), ("f_flip", 2i64, .GeU)] {
+            tv_reject(src, row.0, [.CmpImm { w: .W64, lhs: .Rdi, imm: row.1 },
+                .Jcc { cond: row.2, target_pc: 4 }, mov.clone(), .Ret, .Trap])?
+        }
+        // Returning zero was the old contract.
+        tv_reject(src, "f_zero", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
+            .Jcc { cond: .LtU, target_pc: 4 }, mov.clone(), .Ret, .MovImm { w: .W32, dst: .Rax, imm: 0 }, .Ret])?
+        tv_reject(src, "f_value", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
+            .Jcc { cond: .LtU, target_pc: 5 }, mov.clone(), .AluImm { op: .Add, w: .W64, dst: .Rax, imm: 1 }, .Ret, .Trap])?
+        tv_reject("(x:u64)->u64 { return x; }", "f_extra", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
+            .Jcc { cond: .LtU, target_pc: 4 }, mov, .Ret, .Trap])?
     }
 }
 

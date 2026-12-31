@@ -373,10 +373,105 @@ priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool) 
     out
 }
 
-pub fn public_policy_wire(ir: mallow.ir.IrModule, hermetic: bool = false) -> Vec<u8> {
+priv fn x86_base_policy(ir: mallow.ir.IrModule, hermetic: bool) -> Vec<u8> {
     let rows: Vec<(str, u8)> = []
     x86_budgets(mut rows, ir, 0, false)
     x86_guest_policy(extract_source_policy(ir), rows, hermetic)
+}
+
+// MWP1 v2. The marker precedes the payload so a truncated opt-in cannot
+// silently become a valid legacy policy. Masks are in source parameter order.
+// All pointer contents share a flow level, including through read-only aliases.
+// Argument addresses and slice lengths remain public.
+pub fn emit_x86_protected_policy_from_ir(ir: mallow.ir.IrModule, masks: Map<str, u64>,
+    shared: Map<str, u64>, hermetic: bool = false) -> Vec<u8> fails { mallow.emit.ElfEmitError } {
+    let base = x86_base_policy(ir, hermetic)
+    if base.is_empty() || (masks.is_empty() && shared.is_empty()) { return base }
+    let p = extract_source_policy(ir)
+    let rows: Vec<u8> = []
+    let count = 0u32
+    let used = 0u64
+    for pr in p.procs {
+        if !pr.exported || !pr.is_safe() { continue }
+        let ct = masks.get_cloned(pr.name)
+        let concurrent = shared.get_cloned(pr.name)
+        if ct is .None && concurrent is .None { continue }
+        let secret = ct ?? 0
+        let volatile = concurrent ?? 0
+        if pr.params.len() > 64 || (pr.params.len() < 64 && ((secret | volatile) >> pr.params.len()) != 0) {
+            fail mallow.emit.ElfEmitError { message: "invalid x86 parameter mask for '${pr.name}'" }
+        }
+        let bits = 0u64
+        let rid = p.module_globals(0).to_u32()
+        let grants: Vec<u32> = []
+        for j in 0..pr.params.len() {
+            let param = pr.params[j]
+            let memory = param.cpu_memory() is .Some(_)
+            if volatile & (1u64 << j) != 0 {
+                if !memory {
+                    fail mallow.emit.ElfEmitError { message: "volatile requires a pointer or slice" }
+                }
+                grants.push(rid)
+            }
+            if memory { rid += 1 }
+            if secret & (1u64 << j) == 0 { continue }
+            let bit = if memory { 16u64 } else {
+                match param.loc {
+                    .StackArg(_) => 17u64
+                    .Reg(r) => if param.ty.is_float() { 32u64 + r.to_u64() } else {
+                        let .Some(reg) = mallow.isa.sysv_arg_reg(r) else {
+                            fail mallow.emit.ElfEmitError { message: "invalid SysV register" }
+                        }
+                        reg.to_u8().to_u64()
+                    }
+                }
+            }
+            bits = bits | (1u64 << bit)
+        }
+        wire_name32(mut rows, pr.name)
+        wire_flag(mut rows, ct is .Some(_))
+        if ct is .Some(_) { rows.push_u64_le(bits); used += 1 }
+        if concurrent is .Some(_) { used += 1 }
+        rows.push_u32_le(grants.len().to_u32())
+        for id in grants {
+            rows.push_u32_le(id)
+            wire_flag(mut rows, true)
+        }
+        count += 1
+    }
+    if used != masks.len() + shared.len() {
+        fail mallow.emit.ElfEmitError { message: "unknown x86 protected export" }
+    }
+    let out = base.slice(0, 12)
+    out.push_u32_le(0xfffffffe)
+    out.push_u32_le(count)
+    out.append_move(move rows)
+    out.append_move(base.slice(12, base.len()))
+    out
+}
+
+pub fn emit_x86_ct_policy_from_ir(ir: mallow.ir.IrModule, masks: Map<str, u64>, hermetic: bool = false)
+    -> Vec<u8> fails { mallow.emit.ElfEmitError } {
+    emit_x86_protected_policy_from_ir(ir, masks, Map.new(), hermetic)?
+}
+
+pub fn emit_x86_volatile_policy_from_ir(ir: mallow.ir.IrModule, shared: Map<str, u64>, hermetic: bool = false)
+    -> Vec<u8> fails { mallow.emit.ElfEmitError } {
+    emit_x86_protected_policy_from_ir(ir, Map.new(), shared, hermetic)?
+}
+
+/// Keep existing callers byte-for-byte identical. Invalid opt-ins return an
+/// empty, uncheckable policy just like an unresolved pointer extent. Call the
+/// corresponding emit helper directly for a source-side error message.
+pub fn public_policy_wire(ir: mallow.ir.IrModule, hermetic: bool = false,
+    masks: Option<Map<str, u64>> = .None, shared: Option<Map<str, u64>> = .None) -> Vec<u8> {
+    let bytes: Option<Vec<u8>> = match (masks, shared) {
+        (.None, .None) => return x86_base_policy(ir, hermetic)
+        (.Some(ct), .None) => try emit_x86_ct_policy_from_ir(ir, ct, hermetic)
+        (.None, .Some(regions)) => try emit_x86_volatile_policy_from_ir(ir, regions, hermetic)
+        (.Some(ct), .Some(regions)) => try emit_x86_protected_policy_from_ir(ir, ct, regions, hermetic)
+    }
+    bytes ?? []
 }
 
 // ---- AArch64: A6P1 module form ----

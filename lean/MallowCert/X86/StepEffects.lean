@@ -265,4 +265,47 @@ theorem stepEffects_sound (ins : Insn) (family : ins.stepFamily = .effects) : St
       rw [h_ins] at hchk; simp at hchk
   | _ => simp [h_ins, Insn.stepFamily] at family
 
+/-- Recover the actual SysV dispatch word and the relation between two
+    actual length words. The latter may name initialized outgoing slots. -/
+theorem dispatch_width {n g s a env} (hs : Satisfies n g s a env)
+    (hw : 0 < (a.getInterval (a.regVals .rdi)).lo.toNat) :
+    0 < (s.regs.get .rdi).toNat := by
+  rw [hs.regVals]
+  exact Nat.lt_of_lt_of_le hw (BitVec.le_def.mp (hs.getInterval_sound _).1)
+
+theorem dispatch_lengths {n g s a env x y} (hs : Satisfies n g s a env)
+    (h : checkSlack a x y 0 || proveDiffLe x y 0 a.diffs) :
+    (env x).toNat ≤ (env y).toNat := by
+  rcases Bool.or_eq_true_iff.mp h with slack | diff
+  · exact checkSlack_sound hs slack
+  · exact proveDiffLe_sound env _ _ _ _ hs.diffs diff
+
+/-- The successor in the decoded instruction array. Call returns are the
+    following PC, including the synthetic RET after a tail call. -/
+def Insn.successor (i : Insn) (s : MachineState) : Nat :=
+  match i with
+  | .jmp j => j
+  | .jcc c j => if evalCond c s.flags then j else s.pc + 1
+  | _ => s.pc + 1
+
+def StepShape (i : Insn) (s : MachineState) : StepResult → Prop
+  | .next t => t.pc = i.successor s
+  | .halted => i = .ret
+  | .trap => i = .trap ∨ ∃ name io args tail bound, i = .callSafe name io args tail bound
+  | .fault => True
+
+set_option maxHeartbeats 1200000 in
+theorem step_shape {p : Array Insn} {s : MachineState} {i} (hi : p[s.pc]? = some i) (k) :
+    StepShape i s (stepConcrete p s k) := by
+  by_cases ok : i.stackSafe = true
+  · simp only [stepConcrete,hi,ok,Bool.not_true,Bool.false_eq_true,↓reduceIte]
+    cases i <;> dsimp only <;>
+      repeat' first
+        | exact True.intro
+        | exact rfl
+        | exact Or.inl rfl
+        | exact Or.inr ⟨_,_,_,_,_,rfl⟩
+        | split
+  · simp [stepConcrete,hi,ok,StepShape]
+
 end MallowCert

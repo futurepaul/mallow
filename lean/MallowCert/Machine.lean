@@ -214,6 +214,14 @@ structure Region where
   bytes    : Nat → UInt8
   fields   : FieldSpans := []
 
+/-- Concurrency is an entry grant, separate from the physical record so
+    existing positional Region constructors keep their ABI. The grant follows
+    the physical buffer through region renaming and read-only reborrows. -/
+structure RegionSpec where
+  rid : RegionId
+  volatile : Bool := false
+  deriving DecidableEq, Repr
+
 /-- I/O ownership lookup needs a unique writable base, even for empty
     buffers. Read-only views may share any bytes, including their base. -/
 def Region.separated (a b : Region) : Prop :=

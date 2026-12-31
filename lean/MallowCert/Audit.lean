@@ -78,7 +78,17 @@ run_cmd do
   let y3 : Mach.VecOperand := ⟨.v3, .w256⟩
   let y11 : Mach.VecOperand := ⟨.v11, .w256⟩
   let x11 : Mach.VecOperand := ⟨.v11, .w128⟩
+  let x1 : Mach.VecOperand := ⟨.v1, .w128⟩
+  let x9 : Mach.VecOperand := ⟨.v9, .w128⟩
+  let x10 : Mach.VecOperand := ⟨.v10, .w128⟩
   let golden : List (MachInsn × Array UInt8) := [
+    (.vecPure (.rrr .vaesenc x9 x10 x11), #[0xc4, 0x42, 0x29, 0xdc, 0xcb]),
+    (.vecPure (.rrr .vaesenclast x1 x10 x11), #[0xc4, 0xc2, 0x29, 0xdd, 0xcb]),
+    (.vecPure (.rri .vaeskeygenassist x9 x11 0x36), #[0xc4, 0x43, 0x79, 0xdf, 0xcb, 0x36]),
+    (.vecPure (.rrri .vpclmulqdq x9 x10 x11 0x11), #[0xc4, 0x43, 0x29, 0x44, 0xcb, 0x11]),
+    (.vecPure (.sha .sha256rnds2 x9 x11), #[0x45, 0x0f, 0x38, 0xcb, 0xcb]),
+    (.vecPure (.sha .sha256msg1 x1 ⟨.v2, .w128⟩), #[0x0f, 0x38, 0xcc, 0xca]),
+    (.vecPure (.sha .sha256msg2 x1 x11), #[0x41, 0x0f, 0x38, 0xcd, 0xcb]),
     (.vecPure (.rrr .vpunpcklwd d l y3), #[0xc5, 0x2d, 0x61, 0xcb]),
     (.vecPure (.rrr .vpunpckhwd d l y11), #[0xc4, 0x41, 0x2d, 0x69, 0xcb]),
     (.vecPure (.rrr .vpunpckldq d l y3), #[0xc5, 0x2d, 0x62, 0xcb]),
@@ -182,6 +192,9 @@ run_cmd do
   let hi : Mach.VecOperand := ⟨.v16, .w128⟩
   let a : Mach.Address := ⟨some .rdi, none, 1, 0, none⟩
   let bad : List MachInsn := [
+    .vecPure (.rrr .vaesenc y y y), .vecPure (.rrr .vaesenclast x hi x),
+    .vecPure (.rri .vaeskeygenassist z z 0), .vecPure (.rrri .vpclmulqdq y y y 0),
+    .vecPure (.sha .sha256rnds2 x y), .vecPure (.sha .sha256msg1 hi x), .vecPure (.sha .sha256msg2 z z),
     .vecPure (.rr .vpmovsxwd d y), .vecPure (.rr .vpmovzxwd y hi),
     .vecPure (.rri .vpermq x x 1), .vecPure (.rri .vpslldq z z 2),
     .vecPure (.rrri .vinserti128 d l y 1), .vecPure (.rrri .vperm2i128 x x x 0),

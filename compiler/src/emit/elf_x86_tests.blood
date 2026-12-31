@@ -2847,3 +2847,167 @@ test "nested-loop join rescues 3-hop diff chains pruned by inner loop header" {
         let _ = verified_probe(src)?
     }
 }
+
+test "x86 crypto XMM register banks and immediates match GNU as byte for byte" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = "target x86_64(+avx,+aes,+pclmulqdq,+sha); export proc f() {\n"
+        for i in 0..16 {
+            let d = "xmm$i"
+            let l = "xmm${(i + 5) % 16}"
+            let r = "xmm${(i + 11) % 16}"
+            src.push("vaesenc $d,$l,$r; vaesenclast $d,$l,$r;\n")
+            for n in [0u8, 1, 0x10, 0x11, 0x36, 0xff] {
+                src.push("vaeskeygenassist $d,$r,$n; vpclmulqdq $d,$l,$r,$n;\n")
+            }
+            src.push("sha256rnds2 $d,$r; sha256rnds2 $d,$r,xmm0; sha256msg1 $d,$r; sha256msg2 $d,$r;\n")
+        }
+        src.push("}")
+        let xm = verified_probe(src)?
+        let tmp = std.r#test.TempDir.with_prefix("mw_crypto_bytes_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/direct.o", deterministic_object(xm)?)?
+        std.sys.write_text("$dir/gas.s", emit_gas(xm))?
+        c_test_run(dir, "as", ["--64", "-o", "gas.o", "gas.s"])?
+        for name in ["direct", "gas"] {
+            c_test_run(dir, "objcopy", ["-O", "binary", "-j", ".text", "$name.o", "$name.bin"])?
+        }
+        let bytes = std.sys.Fs.read("$dir/direct.bin")?
+        assert bytes == std.sys.Fs.read("$dir/gas.bin")?
+        let _ = verified_probe("target x86_64(+sha); export proc f() { sha256rnds2 xmm9,xmm8; }")?
+    }
+}
+
+test "x86 crypto rejects missing features, wide operands and undefined SHA inputs" {
+    let all = "+avx2,+aes,+pclmulqdq,+sha"
+    let bad: Vec<(str, str)> = [
+        ("+avx2", "vaesenc xmm1,xmm2,xmm3"),
+        ("+avx2", "vaesenclast xmm1,xmm2,xmm3"),
+        ("+avx2", "vaeskeygenassist xmm1,xmm2,1"),
+        ("+avx2", "vpclmulqdq xmm1,xmm2,xmm3,0"),
+        ("+avx2", "sha256rnds2 xmm1,xmm2"),
+        ("+avx2", "sha256msg1 xmm1,xmm2"),
+        ("+avx2", "sha256msg2 xmm1,xmm2"),
+        ("+aes", "vaesenc xmm1,xmm2,xmm3"),
+        ("+pclmulqdq", "vpclmulqdq xmm1,xmm2,xmm3,0"),
+        (all.clone(), "vaesenc ymm1,ymm2,ymm3"),
+        (all.clone(), "vaeskeygenassist xmm1,xmm2,256"),
+        (all.clone(), "vaesenclast xmm1,xmm2,[rax]"),
+        (all.clone(), "vpclmulqdq ymm1,ymm2,ymm3,0"),
+        (all.clone(), "sha256rnds2 xmm1,xmm2,xmm3"),
+        (all.clone(), "sha256msg2 ymm1,ymm2"),
+        (all.clone(), "lease x:v128; lease y:v128; vpxor y,y,y; sha256msg1 x,y"),
+        (all.clone(), "lease x:v128; lease xmm0:v128; vpxor x,x,x; sha256rnds2 x,x"),
+    ]
+    for row in bad {
+        let c = mallow.ir.compile_to_ir("target x86_64(${row.0}); export proc f() { ${row.1}; }", .None)
+        if c.diags.is_empty() {
+            assert mallow.diag.has_code(mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags, "E0302")
+        } else { assert mallow.diag.has_code(c.diags, "E0302") }
+    }
+}
+
+test "x86 crypto native AES-128, GHASH product and SHA-256 abc on certified objects" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let rounds = ""
+        for rc in [1u8,2,4,8,16,32,64,128,27,54] {
+            let op = if rc == 54 { "vaesenclast" } else { "vaesenc" }
+            rounds.push("""
+                vaeskeygenassist a,k,$rc; vpshufd a,a,255;
+                vpslldq t,k,4; vpxor k,k,t;
+                vpslldq t,t,4; vpxor k,k,t;
+                vpslldq t,t,4; vpxor k,k,t;
+                vpxor k,k,a; $op x,x,k;
+                """)
+        }
+        let xm = verified_probe("""
+            target x86_64(+avx2,+aes,+pclmulqdq,+sha);
+            export proc encrypt(s:mut slice<u8>, key:slice<u8>) {
+                if s.len < 16 || key.len < 16 { return; }
+                lease x:v128; lease k:v128; lease t:v128; lease a:v128;
+                vmovdqu x,[s.ptr]; vmovdqu k,[key.ptr]; vpxor x,x,k;
+                $rounds
+                vmovdqu [s.ptr],x;
+            }
+            export proc products(d:mut slice<u8>, x:slice<u8>, h:slice<u8>) {
+                if d.len < 48 || x.len < 16 || h.len < 16 { return; }
+                lease a:v128; lease b:v128; lease p:v128; lease q:v128;
+                vmovdqu a,[x.ptr]; vmovdqu b,[h.ptr];
+                vpclmulqdq p,a,b,0; vmovdqu [d.ptr],p;
+                vpclmulqdq p,a,b,0x11; vmovdqu [d.ptr+16],p;
+                vpclmulqdq p,a,b,1; vpclmulqdq q,a,b,0x10;
+                vpxor p,p,q; vmovdqu [d.ptr+32],p;
+            }
+            export proc schedule(w:mut slice<u8>) {
+                if w.len < 80 { return; }
+                lease a:v128; lease b:v128;
+                vmovdqu a,[w.ptr]; vmovdqu b,[w.ptr+16]; sha256msg1 a,b;
+                vmovdqu b,[w.ptr+36]; vpaddd a,a,b;
+                vmovdqu b,[w.ptr+48]; sha256msg2 a,b; vmovdqu [w.ptr+64],a;
+            }
+            export proc four_rounds(s:mut slice<u8>, wk:slice<u8>) {
+                if s.len < 32 || wk.len < 16 { return; }
+                lease abef:v128; lease cdgh:v128; lease xmm0:v128;
+                vmovdqu abef,[s.ptr]; vmovdqu cdgh,[s.ptr+16];
+                vmovdqu xmm0,[wk.ptr]; sha256rnds2 cdgh,abef;
+                vpshufd xmm0,xmm0,14; sha256rnds2 abef,cdgh,xmm0;
+                vmovdqu [s.ptr],abef; vmovdqu [s.ptr+16],cdgh;
+            }
+            """)?
+        link_and_run(xm, """
+            #include <string.h>
+            #include <cpuid.h>
+            typedef uint32_t u32;
+            typedef uint64_t u64;
+            typedef __uint128_t u128;
+            void encrypt(uint8_t*,u64,const uint8_t*,u64);
+            void products(u128*,u64,const u64*,u64,const u64*,u64);
+            void schedule(u32*,u64);
+            void four_rounds(u32*,u64,const u32*,u64);
+            int main(void) {
+                if (!__builtin_cpu_supports("avx2")) return 0;
+                if (__builtin_cpu_supports("aes")) {
+                    uint8_t key[16], block[16];
+                    const uint8_t want[] = {0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a};
+                    for (int i=0;i<16;i++) { key[i]=i; block[i]=17*i; }
+                    encrypt(block,16,key,16);
+                    if (memcmp(block,want,16)) return 1;
+                }
+                if (__builtin_cpu_supports("pclmul")) {
+                    // GCM zero-key block and H, reflected into polynomial bit order.
+                    const u64 x[]={0x49c56d06735b11c0,0x1e7f4d8e9d4314cf}, h[]={0xdc3451f72bd29766,0x74d42c539a5f3211};
+                    u128 p[3];
+                    products(p,48,x,16,h,16);
+                    u128 hi=p[1]^(p[2]>>64);
+                    for (int i=0;i<128;i++) hi=(hi<<1)^((hi>>127)?0x87:0);
+                    u128 y=p[0]^(p[2]<<64)^hi;
+                    if ((u64)y!=0x11460e8962e3747a || (u64)(y>>64)!=0xed7bcaca160da134) return 2;
+                }
+                unsigned a,b,c,d;
+                if (!__get_cpuid_count(7,0,&a,&b,&c,&d) || !(b & (1u<<29))) return 0;
+                static const u32 K[]={
+                    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+                    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+                    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+                    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+                    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+                    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+                    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+                    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+                u32 w[64]={0x61626380,[15]=24};
+                const u32 iv[]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+                const u32 digest[]={0xba7816bf,0x8f01cfea,0x414140de,0x5dae2223,0xb00361a3,0x96177a9c,0xb410ff61,0xf20015ad};
+                const int lane[]={3,2,7,6,1,0,5,4};
+                u32 st[8],wk[4];
+                for (int i=0;i<8;i++) st[lane[i]]=iv[i];
+                for (int i=0;i<64;i+=4) {
+                    if (i>=16) schedule(w+i-16,80);
+                    for (int j=0;j<4;j++) wk[j]=w[i+j]+K[i+j];
+                    four_rounds(st,32,wk,16);
+                }
+                for (int i=0;i<8;i++) if (iv[i]+st[lane[i]]!=digest[i]) return 3;
+                return 0;
+            }
+            """)?
+    }
+}

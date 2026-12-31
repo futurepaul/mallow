@@ -4,6 +4,14 @@ import MallowCert.X86.Mem
 /-! Vector accesses, mask prefixes and active-lane preservation. -/
 namespace MallowCert
 
+/-- Register-only vector instructions preserve every scalar and memory
+    invariant for arbitrary vector results, including implicit vector inputs. -/
+theorem vecPure_sound {maxRid globals s a env} {prog : Array Insn}
+    (hs : Satisfies maxRid globals s a env) (h : prog[s.pc]? = some .vecPure) :
+    stepConcrete prog s maxRid = .next s.vecStep ∧
+    Satisfies maxRid globals s.vecStep a env := by
+  exact ⟨by simp [stepConcrete, h, Insn.stackSafe], { hs with }⟩
+
 /-- Check alignment through a direct symbol or the exact-base pointer
     capability produced by LEA. All additions are modulo 2^64. -/
 def globalAligned (globals : List GlobalSpec) (rid n : Nat) : Bool :=

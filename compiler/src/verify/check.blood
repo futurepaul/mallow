@@ -617,6 +617,10 @@ pub fn step_op(
         avx512vl: idx.has_feature("avx512vl")
         avx512vnni: idx.has_feature("avx512vnni")
         f16c: idx.has_feature("f16c")
+        avx: idx.has_feature("avx")
+        aes: idx.has_feature("aes")
+        pclmulqdq: idx.has_feature("pclmulqdq")
+        sha: idx.has_feature("sha")
     }
     let zmm = match op {
         .SimdLoad { dst_vec: v, .. } | .SimdStore { src_vec: v, .. }
@@ -3386,7 +3390,7 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp, mut regs: 
         .SimdLoad { mnemonic, dst_vec, lhs_vec: .Some(lhs), .. } => {
             effect.reads = vector_bit(mut regs, lhs)
             effect.writes = vector_bit(mut regs, dst_vec)
-            if mnemonic == "vfmadd231ps" || mnemonic == "vpdpbusd" { effect.reads |= effect.writes }
+            if mallow.isa.reads_vec_dst(mnemonic) { effect.reads |= effect.writes }
         }
         .SimdLoad { dst_vec, mask: .Some(_), zeroing: false, .. } => {
             effect.writes = vector_bit(mut regs, dst_vec)
@@ -3409,7 +3413,7 @@ priv fn vector_effect(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp, mut regs: 
                 let bit = vector_bit(mut regs, raw)
                 if i == 0 && mnemonic != "vptest" {
                     effect.writes = bit
-                    if mnemonic == "vfmadd231ps" || mnemonic == "vpdpbusd" { effect.reads |= bit }
+                    if mallow.isa.reads_vec_dst(mnemonic) { effect.reads |= bit }
                 }
                 else if !constant { effect.reads |= bit }
             }

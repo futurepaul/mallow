@@ -355,6 +355,15 @@ pub fn lookup_x86_safe_insn(mnem: str) -> Option<X86InsnSpec> {
         || mnem == "vpbroadcastb" || mnem == "vpbroadcastw" || mnem == "vpbroadcastd" || mnem == "vpbroadcastq" {
         return .Some(X86InsnSpec { class: .VecGprToVec, min_ops: 2, max_ops: 2, needs_bmi2: false, needs_avx2: mnem.starts_with("vpbroadcast"), clobbers_flags: false })
     }
+    if sha_op(mnem) is .Some(op) {
+        return .Some(X86InsnSpec { class: .VecPure, min_ops: 2, max_ops: if op is .Sha256rnds2 { 3 } else { 2 },
+            needs_bmi2: false, needs_avx2: false, clobbers_flags: false })
+    }
+    if vex_crypto(mnem) {
+        let n: u8 = if mnem == "vpclmulqdq" { 4 } else { 3 }
+        return .Some(X86InsnSpec { class: .VecPure, min_ops: n, max_ops: n, needs_bmi2: false,
+            needs_avx2: false, clobbers_flags: false })
+    }
     if vec_rrri_op(mnem).is_some() || mnem == "vpblendvb" {
         return .Some(X86InsnSpec { class: .VecPure, min_ops: 4, max_ops: 4, needs_bmi2: false, needs_avx2: true, clobbers_flags: false })
     }
@@ -425,6 +434,19 @@ pub struct X86Features {
     pub avx512vl: bool = false
     pub avx512vnni: bool = false
     pub f16c: bool = false
+    pub avx: bool = false
+    pub aes: bool = false
+    pub pclmulqdq: bool = false
+    pub sha: bool = false
+}
+
+pub fn vex_crypto(m: str) -> bool {
+    m == "vaesenc" || m == "vaesenclast" || m == "vaeskeygenassist" || m == "vpclmulqdq"
+}
+
+// Each of these instructions uses the old destination as a source.
+pub fn reads_vec_dst(m: str) -> bool {
+    m == "vfmadd231ps" || m == "vpdpbusd" || sha_op(m).is_some()
 }
 
 pub fn evex_move(m: str) -> bool {
@@ -466,6 +488,7 @@ pub fn MachVecRRROp.count_shift(op: MachVecRRROp) -> bool {
 pub fn MachVecRRROp.width_ok(op: MachVecRRROp, w: MachVecWidth) -> bool {
     match op {
         .Vpandd | .Vpord | .Vpxord => w is .W512
+        .Vaesenc | .Vaesenclast => w is .W128
         .Vpermd => !(w is .W128)
         .Vpackssdw | .Vpslld | .Vpsrld | .Vpsrad | .Vpsllw | .Vpsrlw | .Vpsraw => true
         .Vpdpbusd | .Vpmulld | .Vpmaddubsw | .Vpshufb | .Vdivps => true
@@ -495,6 +518,7 @@ pub fn MachVecRROp.widths_ok(op: MachVecRROp, dst: MachVecWidth, src: MachVecWid
 pub fn MachVecRRRIOp.widths_ok(op: MachVecRRRIOp, dst: MachVecWidth, lhs: MachVecWidth, rhs: MachVecWidth) -> bool {
     if dst != lhs || dst is .W512 { return false }
     match op {
+        .Vpclmulqdq => dst == .W128 && rhs == .W128
         .Vinserti128 => dst == .W256 && rhs == .W128
         .Vperm2i128 => dst == .W256 && rhs == .W256
         .Vpalignr | .Vpblendd | .Vpblendw => dst == rhs
@@ -583,6 +607,24 @@ pub fn check_x86_asm_width(
             "instruction '$mnem' requires target feature `+bmi2`",
             "declare `target x86_64(+bmi2);` to enable BMI2 shift instructions"
         ))
+    }
+    if vex_crypto(mnem) {
+        if mnem == "vpclmulqdq" {
+            if !features.pclmulqdq {
+                diags.push(mallow.diag.Diag.at("E0302", span, "$mnem requires +pclmulqdq"))
+            }
+        } else if !features.aes {
+            diags.push(mallow.diag.Diag.at("E0302", span, "$mnem requires +aes"))
+        }
+        if !features.avx && !has_avx2 {
+            diags.push(mallow.diag.Diag.at("E0302", span, "$mnem requires +avx or +avx2"))
+        }
+    }
+    if sha_op(mnem).is_some() && !features.sha {
+        diags.push(mallow.diag.Diag.at("E0302", span, "$mnem requires +sha"))
+    }
+    if (vex_crypto(mnem) || sha_op(mnem).is_some()) && (uses_ymm || zmm) {
+        diags.push(mallow.diag.Diag.at("E0302", span, "$mnem requires 128-bit XMM operands"))
     }
     check_evex(mnem, zmm, features, span, mut diags)
     if !zmm && mnem != "vpdpbusd" && mnem != "vcvtph2ps" && (spec.needs_avx2 || uses_ymm) && !has_avx2 {

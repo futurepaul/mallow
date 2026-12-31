@@ -1843,9 +1843,9 @@ priv fn lane_memory_cases() -> Vec<mallow.isa.MachInsn> {
     body
 }
 
-// GAS chooses two-byte VEX when it can. Pin the prefix, and nothing else, so
-// that the .text sections must agree byte for byte.
-priv fn gas_text_bytes(dir: str, xm: mallow.emit.X86Module) -> Vec<u8> needs { std.sys.Fs, std.sys.Process }
+// All video rows use GNU as defaults. Pin only older forms that retain
+// canonical VEX3, even when the registers permit a shorter encoding.
+priv fn gas_text_bytes(dir: str, xm: mallow.emit.X86Module, video: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero } {
     let src: str = ""
     for line in mallow.emit.emit_gas(xm).lines() {
@@ -1853,7 +1853,11 @@ priv fn gas_text_bytes(dir: str, xm: mallow.emit.X86Module) -> Vec<u8> needs { s
         if text.starts_with("v") {
             let evex = text.contains("zmm")
             for i in 16..32 { if text.contains("mm$i") { evex = true } }
-            src.push(if evex { "{evex} " } else { "{vex3} " })
+            if evex { src.push("{evex} ") }
+            else if !video && (text.contains("[") || text.starts_with("vaddpd ") || text.starts_with("vpsrld ")
+                || text.starts_with("vpslld ") || text.starts_with("vpsrad ") || text.starts_with("vpackssdw ")) {
+                src.push("{vex3} ")
+            }
         }
         src.push("$text\n")
     }
@@ -1861,6 +1865,54 @@ priv fn gas_text_bytes(dir: str, xm: mallow.emit.X86Module) -> Vec<u8> needs { s
     let _ = elf_tool("as", ["--64", "-o", "$dir/ref.o", "$dir/ref.s"])?
     let _ = elf_tool("objcopy", ["-O", "binary", "-j", ".text", "$dir/ref.o", "$dir/ref.bin"])?
     std.sys.Fs.read("$dir/ref.bin")?
+}
+
+// Cycle each register field through both VEX banks, including the /is4
+// mask, and exercise immediate values with the high bit set.
+priv fn video_cases(memory: bool) -> Vec<mallow.isa.MachInsn> {
+    let body: Vec<mallow.isa.MachInsn> = []
+    if memory {
+        for addr in lane_addresses() {
+            body.push(.VecLoad { op: .Vbroadcasti128, aligned: false, dst: lane_vec(15, .W256),
+                mem: mallow.isa.MachVecMem { addr, bytes: 16 } })
+        }
+        return body
+    }
+    let triples: Vec<mallow.isa.MachVecRRROp> = [
+        .Vpunpcklwd, .Vpunpckhwd, .Vpunpckldq, .Vpunpckhdq, .Vpunpcklqdq, .Vpunpckhqdq,
+        .Vpackusdw, .Vpackuswb, .Vpmullw, .Vpmulhrsw, .Vpmulhuw, .Vpmulhw, .Vpmuludq, .Vpavgb,
+        .Vpaddsw, .Vpaddusb, .Vpsubsw, .Vpsubusb, .Vpmaxsb, .Vpminsb, .Vpminuw, .Vphaddd, .Vpsignw,
+        .Vpsllvd, .Vpsravd, .Vpsrlvd, .Vpcmpgtb, .Vpcmpgtd, .Vpsraw, .Vpsllw, .Vpsrlw,
+    ]
+    let immediates: Vec<mallow.isa.MachVecRRIOp> = [.Vpshuflw, .Vpslldq, .Vpsrldq, .Vpsrlq, .Vpermq]
+    let blends: Vec<mallow.isa.MachVecRRRIOp> = [.Vpalignr, .Vpblendd, .Vpblendw, .Vperm2i128, .Vinserti128]
+    let widths: Vec<mallow.isa.MachVecWidth> = [.W128, .W256]
+    for w in widths {
+        for i in 0..16 {
+            let n = i.to_u32()
+            let dst = lane_vec(n, w)
+            let lhs = lane_vec((n + 5) % 16, w)
+            let rhs = lane_vec((n + 11) % 16, w)
+            let x = lane_vec((n + 11) % 16, .W128)
+            let mask = lane_vec(15 - n, w)
+            let imm = (n * 17).to_u8()
+            for op in triples {
+                body.push(.VecPure { op: .RRR { op, dst, lhs, rhs: if op.count_shift() { x } else { rhs } } })
+            }
+            body.push(.VecPure { op: .RR { op: .Vpmovsxwd, dst, src: x } })
+            body.push(.VecPure { op: .RR { op: .Vpmovzxwd, dst, src: x } })
+            for op in immediates {
+                if w is .W128 && op is .Vpermq { continue }
+                body.push(.VecPure { op: .RRI { op, dst, src: rhs, imm } })
+            }
+            for op in blends {
+                if w is .W128 && op is .Vperm2i128 | .Vinserti128 { continue }
+                body.push(.VecPure { op: .RRRI { op, dst, lhs, rhs: if op is .Vinserti128 { x } else { rhs }, imm } })
+            }
+            body.push(.VecPure { op: .Vpblendvb { dst, lhs, rhs, mask } })
+        }
+    }
+    body
 }
 
 test "browser and LLM vector forms equal GNU as byte for byte and Lean's own encoder" {
@@ -1871,14 +1923,15 @@ test "browser and LLM vector forms equal GNU as byte for byte and Lean's own enc
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
         let total: u64 = 0
-        for memory in [false, true] {
-            let body = if memory { lane_memory_cases() } else { lane_pure_cases() }
+        for (memory, video) in [(false, false), (true, false), (false, true), (true, true)] {
+            let body = if video { video_cases(memory) } else if memory { lane_memory_cases() } else { lane_pure_cases() }
+            if video { assert body.len() == (if memory { 72 } else { 1360 }) }
             total += body.len()
             body.push(.Ret)
             assert check_mach_insns(body) is .Ok
             xm.procs[0].body = .Safe(body.clone())
             let layout = mallow.emit.encode_x86_proc_bytes(xm.procs[0])?
-            let gas = gas_text_bytes(dir, xm)?
+            let gas = gas_text_bytes(dir, xm, video)?
             assert layout.bytes == gas[0..layout.bytes.len()]
             for i in layout.bytes.len()..gas.len() { assert gas[i] == 0 || gas[i] == 0x90 }
             // The disassembler sees one valid instruction at every offset.
@@ -1892,21 +1945,21 @@ test "browser and LLM vector forms equal GNU as byte for byte and Lean's own enc
                 assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, elf) is .Rejected
             }
         }
-        assert total == 1136
+        assert total == 1136 + 1432
     }
 }
 
 test "vector shifts by a register count match C for every count" {
     provide { std.sys.Host, MwCert } {
         let src: str = "target x86_64(+avx2);\n"
-        for op in ["vpsrlw", "vpsllw", "vpsrld", "vpslld", "vpsrad"] {
+        for op in ["vpsrlw", "vpsllw", "vpsraw", "vpsrld", "vpslld", "vpsrad"] {
             for (ty, n) in [("v128", 16u32), ("v256", 32)] {
                 src.push("export proc ${op}_$n(m: mut slice<u8>, k: u32) { if m.len < $n { return; } lease x: $ty; lease y: v128; vmovdqu x, [m.ptr]; vmovd y, k; $op x, x, y; vmovdqu [m.ptr], x; vzeroupper; }\n")
             }
         }
         run_certified(src, """
             #define DECL(op) extern void op##_16(void*,uint64_t,uint32_t), op##_32(void*,uint64_t,uint32_t);
-            DECL(vpsrlw) DECL(vpsllw) DECL(vpsrld) DECL(vpslld) DECL(vpsrad)
+            DECL(vpsrlw) DECL(vpsllw) DECL(vpsraw) DECL(vpsrld) DECL(vpslld) DECL(vpsrad)
             #define CHECK(op,T,expr) for (int n=16; n<=32; n*=2) { \\
                 T a[32/sizeof(T)], b[32/sizeof(T)]; memcpy(a,seed,32); memcpy(b,seed,32); \\
                 for (unsigned i=0; i<n/sizeof(T); i++) { T v=b[i]; b[i]=(T)(expr); } \\
@@ -1918,6 +1971,7 @@ test "vector shifts by a register count match C for every count" {
                 for (unsigned c=0; c<sizeof counts/sizeof *counts; c++) {
                     uint32_t k=counts[c];
                     CHECK(vpsrlw,uint16_t, k>15 ? 0 : v>>k)
+                    CHECK(vpsraw,int16_t, v>>(k>15 ? 15 : k))
                     CHECK(vpsllw,uint16_t, k>15 ? 0 : v<<k)
                     CHECK(vpsrld,uint32_t, k>31 ? 0 : v>>k)
                     CHECK(vpslld,uint32_t, k>31 ? 0 : v<<k)
@@ -2258,5 +2312,128 @@ test "cert order propagation stays sound on <= vector loops and cmovReg joins" {
         let xm2 = mallow.emit.lower_to_x86(c2.ir, analyze_callgraph(c2.ir, 0))?
         let r2 = mallow.emit.certify_with_lean(c2.ir, xm2, .Inproc)?
         assert r2.verified_elf.is_some()
+    }
+}
+
+test "video AVX2 broadcast needs sixteen proven bytes and gathers remain outside the safe ISA" {
+    provide { std.sys.Host, MwCert } {
+        for n in [15u32, 16] {
+            lane_bound("target x86_64(+avx2); export proc f(p: slice<u8>) { if p.len < $n { return; } lease x: v256; vbroadcasti128 x, [p.ptr]; vzeroupper; }", n == 16)?
+        }
+        let load = "export proc f(p: slice<u8>) { if p.len < 16 { return; } lease x: v256; vbroadcasti128 x, [p.ptr]; vzeroupper; }"
+        assert check_has_code("target x86_64; $load", .None, "E0302")
+        assert check_has_code("target x86_64(+avx2); ${load.replace("v256", "v128")}", .None, "E0302")
+        for insn in ["vpgatherdd a, [p.ptr + b * 1], b", "vpsrldv a, a, b", "vbroadcasti128 a, b"] {
+            let src = "target x86_64(+avx2); export proc f(p: slice<u8>) { lease a: v256; lease b: v256; if p.len >= 64 { vmovdqu a, [p.ptr]; vmovdqu b, [p.ptr + 32]; $insn; } vzeroupper; }"
+            assert check_has_code(src, .None, "E0302")
+        }
+        for insn in ["vinserti128 a, a, b, 1", "vpblendvb a, a, b, xmm (b)", "vpblendd a, a, b, 256",
+            "vpmovsxwd a, b", "vpblendvb a, a, b, 1", "vpalignr a, a, b, b"] {
+            let c = mallow.ir.compile_to_ir("target x86_64(+avx2); export proc f() { lease a: v256; lease b: v256; vpxor a, a, a; vpxor b, b, b; $insn; vzeroupper; }", .None)
+            let lowered = try mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))
+            assert !c.diags.is_empty() || lowered.is_err()
+        }
+    }
+}
+
+test "video AVX2 kernels match scalar C across both 128-bit halves" {
+    provide { std.sys.Host, MwCert } {
+        let src: str = "target x86_64(+avx2);\n"
+        let decls: str = ""
+        for op in ["vpunpcklwd", "vpunpckhwd", "vpunpckldq", "vpunpckhdq", "vpunpcklqdq", "vpunpckhqdq",
+            "vpackusdw", "vpackuswb", "vpmullw", "vpmulhrsw", "vpmulhuw", "vpmulhw", "vpmuludq",
+            "vpavgb", "vpaddsw", "vpaddusb", "vpsubsw", "vpsubusb", "vpmaxsb", "vpminsb", "vpminuw",
+            "vphaddd", "vpsignw", "vpsllvd", "vpsravd", "vpsrlvd", "vpcmpgtb", "vpcmpgtd",
+            "vpmovsxwd", "vpmovzxwd", "vpermq", "vpshuflw", "vpslldq", "vpsrldq", "vpsrlq", "vpalignr",
+            "vpblendd", "vpblendw", "vperm2i128", "vinserti128", "vpblendvb", "vbroadcasti128"] {
+            let args = match op {
+                "vpmovsxwd" | "vpmovzxwd" => "a, xmm (b)"
+                "vpermq" | "vpshuflw" => "a, a, 0xD8"
+                "vpslldq" | "vpsrldq" | "vpsrlq" => "a, a, 5"
+                "vpalignr" => "a, a, b, 5"
+                "vpblendd" | "vpblendw" => "a, a, b, 0xA5"
+                "vperm2i128" => "a, a, b, 0x13"
+                "vinserti128" => "a, a, xmm (b), 1"
+                "vpblendvb" => "a, a, b, mask"
+                "vbroadcasti128" => "a, [p.ptr + 1]"
+                _ => "a, a, b"
+            }
+            let mask = if op == "vpblendvb" { "lease mask: v256; vmovdqu mask, [p.ptr + 64];" } else { "" }
+            src.push("""
+                export proc test_$op(p: mut slice<u8>) {
+                    if p.len < 96 { return; }
+                    lease a: v256; lease b: v256;
+                    vmovdqu a, [p.ptr]; vmovdqu b, [p.ptr + 32];
+                    $mask
+                    $op $args;
+                    vmovdqu [p.ptr], a;
+                    vzeroupper;
+                }
+                """)
+            decls.push("extern void test_$op(void *, uint64_t);\n")
+        }
+        run_certified(src, """
+            $decls
+            typedef union {
+                uint8_t b[32]; int8_t sb[32]; uint16_t w[16]; int16_t sw[16];
+                uint32_t d[8]; int32_t sd[8]; uint64_t q[4];
+            } V;
+            static int sat(int v,int lo,int hi) { return v<lo ? lo : v>hi ? hi : v; }
+            #define CHECK(op) do { V got[3]={a,b,m}; test_##op(got,96); if(memcmp(got,&want,32) || memcmp(got+1,&b,32) || memcmp(got+2,&m,32)) return __LINE__; } while(0)
+            #define LANES(op,f,val) do { for(unsigned i=0;i<sizeof(want.f)/sizeof(want.f[0]);i++) want.f[i]=(val); CHECK(op); } while(0)
+            #define UNPACK(op,f,n,h) LANES(op,f, ((i&1)?b:a).f[(i/(n))*(n)+(h)*(n)/2+i%(n)/2])
+            int main(void) {
+                for(unsigned k=0;k<64;k++) {
+                    V a,b,m,want;
+                    for(int i=0;i<32;i++) {
+                        a.b[i]=k*67+i*137+13; b.b[i]=k*113+i*73+27; m.b[i]=k*53+i*31;
+                    }
+                    if(!k) { a.sw[0]=b.sw[0]=-32768; b.sw[1]=0; a.sd[3]=65535; b.sd[4]=65536; }
+                    UNPACK(vpunpcklwd,w,8,0); UNPACK(vpunpckhwd,w,8,1);
+                    UNPACK(vpunpckldq,d,4,0); UNPACK(vpunpckhdq,d,4,1);
+                    UNPACK(vpunpcklqdq,q,2,0); UNPACK(vpunpckhqdq,q,2,1);
+                    LANES(vpackusdw,w,sat(((i&4)?b:a).sd[i/8*4+i%4],0,65535));
+                    LANES(vpackuswb,b,sat(((i&8)?b:a).sw[i/16*8+i%8],0,255));
+                    LANES(vpmullw,w,(uint32_t)a.w[i]*b.w[i]);
+                    LANES(vpmulhrsw,w,(a.sw[i]*b.sw[i]+16384)>>15);
+                    LANES(vpmulhuw,w,((uint32_t)a.w[i]*b.w[i])>>16);
+                    LANES(vpmulhw,w,(a.sw[i]*b.sw[i])>>16);
+                    LANES(vpmuludq,q,(uint64_t)a.d[2*i]*b.d[2*i]);
+                    LANES(vpavgb,b,(a.b[i]+b.b[i]+1)/2);
+                    LANES(vpaddsw,sw,sat(a.sw[i]+b.sw[i],-32768,32767));
+                    LANES(vpsubsw,sw,sat(a.sw[i]-b.sw[i],-32768,32767));
+                    LANES(vpaddusb,b,sat(a.b[i]+b.b[i],0,255));
+                    LANES(vpsubusb,b,sat(a.b[i]-b.b[i],0,255));
+                    LANES(vpmaxsb,sb,a.sb[i]>b.sb[i]?a.sb[i]:b.sb[i]);
+                    LANES(vpminsb,sb,a.sb[i]<b.sb[i]?a.sb[i]:b.sb[i]);
+                    LANES(vpminuw,w,a.w[i]<b.w[i]?a.w[i]:b.w[i]);
+                    LANES(vpcmpgtb,b,a.sb[i]>b.sb[i]?255:0);
+                    LANES(vpcmpgtd,d,a.sd[i]>b.sd[i]?UINT32_MAX:0);
+                    for(int i=0;i<8;i++) {
+                        int j=i/4*4+i%2*2; V t=(i&2)?b:a; want.d[i]=t.d[j]+t.d[j+1];
+                    }
+                    CHECK(vphaddd);
+                    LANES(vpsignw,w,b.sw[i]<0?-a.sw[i]:b.sw[i]?a.sw[i]:0);
+                    LANES(vpmovsxwd,sd,b.sw[i]); LANES(vpmovzxwd,d,b.w[i]);
+                    LANES(vpermq,q,a.q[(0xd8>>(2*i))&3]);
+                    LANES(vpshuflw,w,a.w[(i&4)?i:i/8*8+((0xd8>>(2*(i%4)))&3)]);
+                    LANES(vpslldq,b,i%16<5?0:a.b[i-5]);
+                    LANES(vpsrldq,b,i%16>=11?0:a.b[i+5]);
+                    LANES(vpsrlq,q,a.q[i]>>5);
+                    LANES(vpalignr,b,i%16>=11?a.b[i-11]:b.b[i+5]);
+                    LANES(vpblendd,d,((0xa5>>i)&1)?b.d[i]:a.d[i]);
+                    LANES(vpblendw,w,((0xa5>>(i%8))&1)?b.w[i]:a.w[i]);
+                    LANES(vpblendvb,b,m.b[i]&128?b.b[i]:a.b[i]);
+                    LANES(vperm2i128,b,i<16?b.b[16+i]:a.b[i]);
+                    LANES(vinserti128,b,i<16?a.b[i]:b.b[i-16]);
+                    LANES(vbroadcasti128,b,a.b[1+i%16]);
+                    for(int i=0;i<8;i++) b.d[i]=(k+5*i)%40;
+                    LANES(vpsllvd,d,b.d[i]>=32?0:a.d[i]<<b.d[i]);
+                    LANES(vpsrlvd,d,b.d[i]>=32?0:a.d[i]>>b.d[i]);
+                    LANES(vpsravd,sd,a.sd[i]>>(b.d[i]>=32?31:b.d[i]));
+                }
+                return 0;
+            }
+            """)?
     }
 }

@@ -12,7 +12,7 @@ private def snake (s : String) : String := Id.run do
   return out
 
 private def variant (s : String) : String :=
-  if ["rr", "rrr", "rri"].contains s then s.toUpper else s.capitalize
+  if ["rr", "rrr", "rri", "rrri"].contains s then s.toUpper else s.capitalize
 
 private def tagName (c : WireCase) := "MACH_TAG_" ++ (snake c.name).toUpper
 
@@ -93,6 +93,10 @@ private def vecAPI (parser : String) (t : WireSchema) : String :=
 private def vecAPIs : List String :=
   let regs := Mach.vecMemAluOpWire.schema.cases.map fun c =>
     "        ." ++ variant c.name ++ " => ." ++ variant c.name
+  let compact := Mach.vecRRROpWire.ctors.filterMap fun c => do
+    let (op, _) ← c.read.run ⟨ByteArray.empty, 0⟩
+    guard op.compactVex
+    return "        ." ++ variant c.spec.name ++ " => true"
   let numbers := Mach.vecRegWire.schema.cases.map fun c =>
     s!"        .{variant c.name} => {c.tag}"
   let lookup := Mach.vecRegWire.schema.cases.map fun c =>
@@ -107,10 +111,13 @@ private def vecAPIs : List String :=
      "    match n {"] ++ lookup ++ ["        _ => .None", "    }", "}"]),
    vecAPI "sse_op" Mach.sseOpWire.schema,
    vecAPI "vec_rri_op" Mach.vecRRIOpWire.schema,
+   vecAPI "vec_rrri_op" Mach.vecRRRIOpWire.schema,
    vecAPI "vec_load_op" Mach.vecLoadOpWire.schema,
    vecAPI "vec_store_op" Mach.vecStoreOpWire.schema,
    vecAPI "vec_rr_op" Mach.vecRROpWire.schema,
    vecAPI "vec_rrr_op" Mach.vecRRROpWire.schema,
+   String.intercalate "\n" (["pub fn MachVecRRROp.compact_vex(op: MachVecRRROp) -> bool {",
+     "    match op {"] ++ compact ++ ["        _ => false", "    }", "}"]),
    vecAPI "vec_mem_alu_op" Mach.vecMemAluOpWire.schema,
    String.intercalate "\n" ([
      "pub fn MachVecMemAluOp.rrr(op: MachVecMemAluOp) -> MachVecRRROp {",

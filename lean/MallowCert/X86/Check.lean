@@ -561,8 +561,8 @@ theorem finishNext {prog : Array Insn} {cert : Certificate} : ∀ {s' : MachineS
 
 /-! Bounded procedures reserve RBP across the whole body. The save and
     initialization are the first two instructions. Only the final pop before
-    RET may restore RBP. Calls, traps, and multi-instruction stackZero (which
-    contains its own hidden loop) are outside this single-instruction model. -/
+    RET may restore RBP. Calls are handled separately by the module rule.
+    stackZero contains a hidden loop outside the single-instruction model. -/
 def fuelRegular : Insn → Bool
   | .movReg _ d _ | .movImm _ d _ | .movzxReg _ _ d _ | .movzxMem _ d _
   | .movsxReg _ _ d _ | .movsxMem _ d _ | .cmovReg _ _ d _ | .loadMem _ d _
@@ -590,13 +590,13 @@ def fuelSub := Insn.aluImm .sub .w64 .rbp 1
 /-- Topologically order the graph cut immediately after each debit. This
     handles nested loops, continue, hot/cold layout and multiple latches.
     This algorithm is untrusted: checkFuelAt independently checks each edge. -/
-def fuelRanks (prog : Array Insn) : Array Nat := Id.run do
+def fuelRanks (prog : Array Insn) (cutDebits : Bool := true) : Array Nat := Id.run do
   let n := prog.size
   let mut degree := Array.replicate n 0
   let mut ready := #[]
   let mut ranks := Array.replicate n n
   for ins in prog, pc in [:n] do
-    if ins != fuelSub then
+    if !cutDebits || ins != fuelSub then
       for t in fuelSucc pc ins do
         if h : t < degree.size then degree := degree.set t (degree[t] + 1)
   for d in degree, pc in [:n] do
@@ -605,7 +605,7 @@ def fuelRanks (prog : Array Insn) : Array Nat := Id.run do
     let some pc := ready[k]? | break
     ranks := ranks.set! pc k
     let some ins := prog[pc]? | break
-    if ins != fuelSub then
+    if !cutDebits || ins != fuelSub then
       for t in fuelSucc pc ins do
         if h : t < degree.size then
           if degree[t] == 1 then ready := ready.push t
@@ -627,8 +627,12 @@ def fuelGuard (prog : Array Insn) (pc : Nat) : Bool :=
       fuelRestore prog (exitPc+1) 8
   | _, _ => false
 
+def fuelCall : Insn → Bool
+  | .callSafe _ false _ false _ => true
+  | _ => false
+
 def checkFuelAt (src : Reg) (prog : Array Insn) (ranks : Array Nat)
-    (pc : Nat) (ins : Insn) (a : AbsState) : Bool :=
+    (pc : Nat) (ins : Insn) (a : AbsState) (calls : Bool := false) : Bool :=
   let rank := fun i => ranks.getD i prog.size
   decide (rank pc < prog.size) &&
     (if pc == 0 then decide (ins = .stackStore .rbp 0 true)
@@ -636,16 +640,33 @@ def checkFuelAt (src : Reg) (prog : Array Insn) (ranks : Array Nat)
      else if ins = fuelSub then
        decide (0 < (a.getInterval (a.regVals .rbp)).lo.toNat) && fuelGuard prog pc
      else if ins = .stackLoad .rbp 0 true then decide (prog[pc+1]? = some .ret)
-     else fuelRegular ins) &&
+     else fuelRegular ins || (calls && fuelCall ins)) &&
     (fuelSucc pc ins).all fun t =>
       decide ((pc < 2 ∨ 2 ≤ t) ∧ (ins = fuelSub ∨ rank pc < rank t))
 
-def checkFuelProgram (src : Reg) (prog : Array Insn) (invs : Array AbsState) : Bool :=
+def checkFuelProgram (src : Reg) (prog : Array Insn) (invs : Array AbsState)
+    (calls : Bool := false) : Bool :=
   let ranks := fuelRanks prog
   [.rdi, .rsi, .rdx, .rcx, .r8, .r9].contains src &&
     (List.range prog.size).all fun pc =>
       match prog[pc]?, invs[pc]? with
-      | some i, some a => checkFuelAt src prog ranks pc i a
+      | some i, some a => checkFuelAt src prog ranks pc i a calls
       | _, _ => false
+
+/-- Helpers may use the full callee-saved register set. No instruction,
+    even a subtraction from RBP, cuts an edge of their control-flow graph. -/
+def acyclicInsn : Insn → Bool
+  | .trap | .unsafeOp | .ioSubmit .. | .ioReclaim .. | .stackZero .. | .assertFact .. => false
+  | .callSafe _ io .. => !io
+  | _ => true
+
+def checkAcyclicProgram (prog : Array Insn) : Bool :=
+  let ranks := fuelRanks prog false
+  let rank := fun pc => ranks.getD pc prog.size
+  (List.range prog.size).all fun pc =>
+    match prog[pc]? with
+    | some i => acyclicInsn i && decide (rank pc < prog.size) &&
+        (fuelSucc pc i).all fun t => decide (rank pc < rank t)
+    | none => false
 
 end MallowCert

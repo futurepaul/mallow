@@ -126,6 +126,25 @@ pub fn lower_module(
         ir_procs.push(move lowered_proc)
     }
 
+    // Only x86 has a whole-module fuel proof. Diagnose opaque or unsafe
+    // callees and obvious non-returning blocks here. Lean checks every
+    // edge of the transitive helper graph on the finished object.
+    for caller in ir_procs {
+        if !(caller.target is .X86_64) || caller.fuel_reg().is_none() { continue }
+        for i in 0..caller.ops.len() {
+            if caller.ops[i] is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
+                let allowed = ir_procs.any { helper =>
+                    helper.name == callee && helper.kind is .Safe && !helper.has_unsafe_block
+                        && !helper.edges.any({ e => e.kind is .Uncond && e.from == e.to })
+                }
+                if !allowed {
+                    diags.push(mallow.diag.Diag.at("E0370", caller.op_spans[i],
+                        "bounded requires a safe acyclic internal helper, cannot call '$callee'"))
+                }
+            }
+        }
+    }
+
     idx.distinct_values = distinct_values
 
     // Preserve Tier-2 behavioral/quantified laws for the LRAT/Farkas proof-checked solver
@@ -349,7 +368,7 @@ priv fn lower_proc(
             lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded cannot contain unsafe code or I/O"))
         }
         for op in flat_ops {
-            if op is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
+            if !(target is .X86_64) && op is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
                 lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded cannot call '$callee' unless inlined"))
             }
         }

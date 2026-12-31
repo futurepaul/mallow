@@ -35,6 +35,7 @@ structure State where
   v : Arm64VReg → Q := fun _ => 0
   pc : Nat := 0
   bytes : Nat → UInt8 := fun _ => 0
+  initialized : Nat → Bool := fun _ => false
 
 def State.read (s : State) (r : Arm64Reg) : X :=
   if r == .sp then s.sp else if r == .xzr then 0 else s.x r
@@ -106,11 +107,14 @@ def loadBytes (bytes : Nat → UInt8) (p size : Nat) : Q :=
 def State.load (s : State) := loadBytes s.bytes
 
 def State.store (s : State) (p size : Nat) (a : Q) : State :=
-  { s with bytes := fun i => if p ≤ i ∧ i < p + size then
-      (a >>> (8 * (i-p))).toNat.toUInt8 else s.bytes i }
+  { s with
+    bytes := fun i => if p ≤ i ∧ i < p + size then
+      (a >>> (8 * (i-p))).toNat.toUInt8 else s.bytes i
+    initialized := fun i => (p ≤ i && i < p + size) || s.initialized i }
 
 def Image.access (im : Image) (s : State) (p size : Nat) (write : Bool) : Bool :=
-  (s.sp.toNat ≤ p && p + size ≤ im.stackHi) || im.regions.any fun r =>
+  (s.sp.toNat ≤ p && p + size ≤ im.stackHi &&
+    (write || (List.range size).all fun i => s.initialized (p+i))) || im.regions.any fun r =>
     r.alive && !r.inFlight && r.base.toNat ≤ p && p + size ≤ r.base.toNat + r.len &&
     (!write || (r.writable && rawWriteOK r.fields (p-r.base.toNat) (p+size-r.base.toNat)))
 
@@ -143,12 +147,78 @@ def branch (s : State) (take : Bool) (delta : Int) : Option State := do
 private def State.single (s : State) (n : Arm64VReg) : Float32 :=
   Float32.ofBits (s.v n).toNat.toUInt32
 
-private def State.putSingle (s : State) (d : Arm64VReg) (a : Float32) : State :=
-  s.putV d (BitVec.ofNat 128 a.toBits.toNat)
+private def State.double (s : State) (n : Arm64VReg) : Float :=
+  Float.ofBits (s.v n).toNat.toUInt64
 
-private def scalarResult (a b : Float32) : ScalarFP → Float32
-  | .fadd => a + b | .fsub => a - b | .fmul => a * b | .fdiv => a / b
-  | .fmin => extremum true a b | .fmax => extremum false a b
+private def doubleExtremum (lo : Bool) (a b : Float) : Float :=
+  if a.isNaN || b.isNaN then a + b
+  else if a == b then Float.ofBits (if lo then a.toBits ||| b.toBits else a.toBits &&& b.toBits)
+  else if (a < b) == lo then a else b
+
+def evalFP (s : State) (w : Arm64Width) (expr : FPExpr) : Q :=
+  let bits := fun n => (clip w ((s.v n).truncate 64)).zeroExtend 128
+  match expr with
+  | .bits n => (clip w (s.read n)).zeroExtend 128
+  | .select n m c => bits (if s.nzcv.holds c then n else m)
+  | .unary .mov n => bits n
+  | .unary .neg n => bits n ^^^ (1 <<< (w.bits-1))
+  | _ =>
+    match w with
+    | .w32 =>
+      let f := s.single
+      let value : Float32 := match expr with
+        | .binary op n m =>
+          let a := f n
+          let b := f m
+          match op with
+          | .fadd => a+b | .fsub => a-b | .fmul => a*b | .fdiv => a/b
+          | .fmin => extremum true a b | .fmax => extremum false a b
+        | .fma n m a => (f n).fma (f m) (f a)
+        | .unary .convert n => (s.double n).toFloat32
+        | .unary .sqrt n => (f n).sqrt
+        | .unary .floor n => (f n).floor
+        | .unary .ceil n => (f n).ceil
+        | .unary .trunc n => if f n < 0 then (f n).ceil else (f n).floor
+        | .int u iw n =>
+          let a := (signed iw (s.read n)).toNat.toUInt64
+          if u then (clip iw (s.read n)).toNat.toUInt64.toFloat32 else a.toInt64.toFloat32
+        | _ => 0
+      BitVec.ofNat 128 value.toBits.toNat
+    | .w64 =>
+      let f := s.double
+      let value : Float := match expr with
+        | .binary op n m =>
+          let a := f n
+          let b := f m
+          match op with
+          | .fadd => a+b | .fsub => a-b | .fmul => a*b | .fdiv => a/b
+          | .fmin => doubleExtremum true a b | .fmax => doubleExtremum false a b
+        | .fma n m a => (f n).fma (f m) (f a)
+        | .unary .convert n => (s.single n).toFloat
+        | .unary .sqrt n => (f n).sqrt
+        | .unary .floor n => (f n).floor
+        | .unary .ceil n => (f n).ceil
+        | .unary .trunc n => if f n < 0 then (f n).ceil else (f n).floor
+        | .int u iw n =>
+          let a := (signed iw (s.read n)).toNat.toUInt64
+          if u then (clip iw (s.read n)).toNat.toUInt64.toFloat else a.toInt64.toFloat
+        | _ => 0
+      BitVec.ofNat 128 value.toBits.toNat
+
+def fpFlags (s : State) (w : Arm64Width) (n : Arm64VReg) (m : Option Arm64VReg) : NZCV :=
+  let read := fun v => if w == .w32 then (s.single v).toFloat else s.double v
+  let a := read n
+  let b := (m.map read).getD 0
+  let unordered := a.isNaN || b.isNaN
+  ⟨decide (a < b), a == b, unordered || a ≥ b, unordered⟩
+
+def fpInteger (s : State) (w iw : Arm64Width) (u : Bool) (n : Arm64VReg) : X :=
+  let a := if w == .w32 then (s.single n).toFloat else s.double n
+  if a.isNaN then 0
+  else if u then BitVec.ofNat 64 (min a.toUInt64.toNat (2^iw.bits-1))
+  else
+    let lim := (2 : Int)^(iw.bits-1)
+    clip iw (BitVec.ofInt 64 (max (-lim) (min (lim-1) a.toInt64.toInt)))
 
 /-- Checked small step. Undefined encodings, unresolved references, traps,
     wrapped addresses and Mallow division by zero have no successful step.
@@ -232,27 +302,14 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
     let p ← im.resolve name
     return t.put d (r n + (p &&& 4095))
   | .brk _ => none
-  | .memS store a n off =>
-    let p ← address im s n off 4 store
-    return if store then t.store p 4 (s.v a) else t.putV a (s.load p 4)
-  | .scalar op d n m => return t.putSingle d (scalarResult (s.single n) (s.single m) op)
-  | .fmadd d n m a => return t.putSingle d ((s.single n).fma (s.single m) (s.single a))
-  | .fneg d n => return t.putSingle d (-(s.single n))
-  | .fsqrt d n => return t.putSingle d (s.single n).sqrt
-  | .fcmp n m =>
-    let a := s.single n
-    let b := (m.map s.single).getD 0
-    let unordered := a.isNaN || b.isNaN
-    return { t with nzcv := ⟨decide (a < b), a == b, unordered || a ≥ b, unordered⟩ }
-  | .fmov d n => return t.putV d (s.v n &&& 0xffffffff)
-  | .toS d n => return t.putV d ((clip .w32 (r n)).zeroExtend 128)
-  | .fromS d n => return write .w32 d ((s.v n).truncate 64)
-  | .cvtf u d n =>
-    let a := (r n).toNat.toUInt64
-    return t.putSingle d (if u then a.toFloat32 else a.toInt64.toFloat32)
-  | .fcvtz u d n =>
-    let a := s.single n
-    return t.put d (if u then BitVec.ofNat 64 a.toUInt64.toNat else BitVec.ofInt 64 a.toInt64.toInt)
+  | .memF w store a n off =>
+    let size := w.bits/8
+    let p ← address im s n off size store
+    return if store then t.store p size (s.v a) else t.putV a (s.load p size)
+  | .fp w d expr => return t.putV d (evalFP s w expr)
+  | .fcmp w n m => return { t with nzcv := fpFlags s w n m }
+  | .fromF w d n => return write w d ((s.v n).truncate 64)
+  | .fcvtz w iw u d n => return t.put d (fpInteger s w iw u n)
   | .neon op d n m => return t.putV d (neonResult op (s.v d) (s.v n) (s.v m))
 
 end MallowCert.Arm64

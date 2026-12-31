@@ -116,6 +116,35 @@ def ScalarFP.opcode : ScalarFP → UInt32
   | .fmul => 0x1e200800 | .fdiv => 0x1e201800
   | .fmin => 0x1e205800 | .fmax => 0x1e204800
 
+def Arm64Width.ft (w : Arm64Width) : UInt32 := if w == .w64 then 0x400000 else 0
+
+inductive FPUnary where
+  | mov | neg | sqrt | floor | ceil | trunc | convert
+  deriving Repr
+
+def FPUnary.opcode : FPUnary → UInt32
+  | .mov => 0x1e204000 | .neg => 0x1e214000 | .sqrt => 0x1e21c000
+  | .floor => 0x1e254000 | .ceil => 0x1e24c000 | .trunc => 0x1e25c000
+  | .convert => 0x1e22c000 -- FCVT D,S (destination width handled separately)
+
+inductive FPExpr where
+  | unary (op : FPUnary) (n : Arm64VReg)
+  | binary (op : ScalarFP) (n m : Arm64VReg)
+  | fma (n m a : Arm64VReg)
+  | select (n m : Arm64VReg) (c : Arm64Cond)
+  | bits (n : Arm64Reg)
+  | int (unsigned : Bool) (iw : Arm64Width) (n : Arm64Reg)
+  deriving Repr
+
+def FPExpr.encode (w : Arm64Width) : FPExpr → UInt32
+  | .unary .convert n => (if w == .w64 then (0x1e22c000 : UInt32) else 0x1e624000) ||| (n.code <<< 5)
+  | .unary op n => op.opcode ||| w.ft ||| (n.code <<< 5)
+  | .binary op n m => op.opcode ||| w.ft ||| (n.code <<< 5) ||| (m.code <<< 16)
+  | .fma n m a => (0x1f000000 : UInt32) ||| w.ft ||| (n.code <<< 5) ||| (m.code <<< 16) ||| (a.code <<< 10)
+  | .select n m c => (0x1e200c00 : UInt32) ||| w.ft ||| (n.code <<< 5) ||| (m.code <<< 16) ||| (c.code <<< 12)
+  | .bits n => (0x1e270000 : UInt32) ||| w.ft ||| w.sf ||| (n.code <<< 5)
+  | .int u iw n => (if u then (0x1e230000 : UInt32) else 0x1e220000) ||| w.ft ||| iw.sf ||| (n.code <<< 5)
+
 inductive Arm64Insn where
   | alu (op : Alu) (w : Arm64Width) (d n m : Arm64Reg)
   | addShift (w : Arm64Width) (d n m : Arm64Reg) (shift : BitVec 6)
@@ -149,17 +178,11 @@ inductive Arm64Insn where
   | adrp (d : Arm64Reg) (symbol : String)
   | addLo12 (d n : Arm64Reg) (symbol : String)
   | brk (k : UInt16)
-  | memS (store : Bool) (t : Arm64VReg) (n : Arm64Reg) (off : Offset)
-  | scalar (op : ScalarFP) (d n m : Arm64VReg)
-  | fmadd (d n m a : Arm64VReg)
-  | fneg (d n : Arm64VReg)
-  | fsqrt (d n : Arm64VReg)
-  | fcmp (n : Arm64VReg) (m : Option Arm64VReg)
-  | fmov (d n : Arm64VReg)
-  | toS (d : Arm64VReg) (n : Arm64Reg)
-  | fromS (d : Arm64Reg) (n : Arm64VReg)
-  | cvtf (unsigned : Bool) (d : Arm64VReg) (n : Arm64Reg)
-  | fcvtz (unsigned : Bool) (d : Arm64Reg) (n : Arm64VReg)
+  | memF (w : Arm64Width) (store : Bool) (t : Arm64VReg) (n : Arm64Reg) (off : Offset)
+  | fp (w : Arm64Width) (d : Arm64VReg) (expr : FPExpr)
+  | fcmp (w : Arm64Width) (n : Arm64VReg) (m : Option Arm64VReg)
+  | fromF (w : Arm64Width) (d : Arm64Reg) (n : Arm64VReg)
+  | fcvtz (w iw : Arm64Width) (unsigned : Bool) (d : Arm64Reg) (n : Arm64VReg)
   | neon (op : Neon) (d n m : Arm64VReg)
   deriving Repr
 
@@ -207,20 +230,14 @@ def encodeArm64 : Arm64Insn → UInt32
   | .adrp d _symbol => (0x90000000 : UInt32) ||| d.code
   | .addLo12 d n _symbol => (0x91000000 : UInt32) ||| d.code ||| (n.code <<< 5)
   | .brk k => (0xd4200000 : UInt32) ||| (k.toUInt32 <<< 5)
-  | .memS store t n off => (if store then (0xbc000000 : UInt32) else 0xbc400000) |||
-      t.code ||| (n.code <<< 5) ||| off.encode
-  | .scalar op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
-  | .fmadd d n m a => (0x1f000000 : UInt32) ||| d.code ||| (n.code <<< 5) |||
-      (m.code <<< 16) ||| (a.code <<< 10)
-  | .fneg d n => (0x1e214000 : UInt32) ||| d.code ||| (n.code <<< 5)
-  | .fsqrt d n => (0x1e21c000 : UInt32) ||| d.code ||| (n.code <<< 5)
-  | .fcmp n m => (0x1e202000 : UInt32) ||| (n.code <<< 5) |||
+  | .memF w store t n off => (if store then (0xbc000000 : UInt32) else 0xbc400000) |||
+      (if w == .w64 then (0x40000000 : UInt32) else 0) ||| t.code ||| (n.code <<< 5) ||| off.encode
+  | .fp w d expr => expr.encode w ||| d.code
+  | .fcmp w n m => (0x1e202000 : UInt32) ||| w.ft ||| (n.code <<< 5) |||
       (match m with | none => 8 | some v => v.code <<< 16)
-  | .fmov d n => (0x1e204000 : UInt32) ||| d.code ||| (n.code <<< 5)
-  | .toS d n => (0x1e270000 : UInt32) ||| d.code ||| (n.code <<< 5)
-  | .fromS d n => (0x1e260000 : UInt32) ||| d.code ||| (n.code <<< 5)
-  | .cvtf u d n => (if u then (0x9e230000 : UInt32) else 0x9e220000) ||| d.code ||| (n.code <<< 5)
-  | .fcvtz u d n => (if u then (0x9e390000 : UInt32) else 0x9e380000) ||| d.code ||| (n.code <<< 5)
+  | .fromF w d n => (0x1e260000 : UInt32) ||| w.ft ||| w.sf ||| d.code ||| (n.code <<< 5)
+  | .fcvtz w iw u d n => (if u then (0x1e390000 : UInt32) else 0x1e380000) |||
+      w.ft ||| iw.sf ||| d.code ||| (n.code <<< 5)
   | .neon op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
 
 private def Offset.valid : Offset → Bool
@@ -233,7 +250,8 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .alu _ _ d n m | .csel _ d n m _ => ![d,n,m].contains .sp
   | .addShift w d n m k => ![d,n,m].contains .sp && k.toNat < w.bits
   | .adjustSP _ m | .tstByte m | .cset _ m _ | .cbz _ m _ | .cbnz _ m _
-  | .tbnz63 m _ | .adrp m _ | .toS _ m | .fromS m _ | .cvtf _ _ m | .fcvtz _ m _ => m != .sp
+  | .tbnz63 m _ | .adrp m _ | .fromF _ m _ | .fcvtz _ _ _ m _
+  | .fp _ _ (.bits m) | .fp _ _ (.int _ _ m) => m != .sp
   | .mvn _ d n | .bitOne _ d n | .cmp _ d n | .tst _ d n | .extend _ d n
   | .stp d n => d != .sp && n != .sp
   | .ldp a other => a != .sp && other != .sp && a != other
@@ -243,8 +261,7 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .movz w d _ hw | .movk w d _ hw => d != .sp && hw.toNat * 16 < w.bits
   | .cmpImm _ n _ => n != .xzr
   | .mem _ t n off => t != .sp && n != .xzr && off.valid
-  | .ldrQ _ n off | .strQ _ n off | .memS _ _ n off => n != .xzr && off.valid
-  | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .scalar .. | .fmadd .. | .fneg ..
-  | .fsqrt .. | .fcmp .. | .fmov .. | .neon .. => true
+  | .ldrQ _ n off | .strQ _ n off | .memF _ _ _ n off => n != .xzr && off.valid
+  | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .fp .. | .fcmp .. | .neon .. => true
 
 end MallowCert.Arm64

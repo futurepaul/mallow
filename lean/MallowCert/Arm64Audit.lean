@@ -31,10 +31,12 @@ def matrix : ObjectSpec := Id.run do
     .mem .ldrh .x9 .x0 (.index .x3 true), .mem .strh .x6 .x7 (.scaled 4),
     .mem .ldrsb .x9 .x0 (.scaled 0), .mem .ldrsh .x8 .x7 (.scaled 0),
     .mem .ldrsw .x9 .x17 (.scaled 0), .ldrQ .v31 .x19 (.scaled 1), .strQ .v17 .x20 (.index .x2 true),
-    .memS false .v0 .sp (.index .x16 false), .memS true .v31 .sp (.scaled 3),
-    .toS .v16 .xzr, .fromS .x2 .v9, .fmov .v3 .v2, .fcmp .v5 none, .fcmp .v1 (some .v3),
-    .fmadd .v1 .v2 .v3 .v4, .fneg .v19 .v18, .fsqrt .v0 .v1, .cvtf false .v9 .x10,
-    .cvtf true .v10 .x0, .fcvtz false .x2 .v4, .fcvtz true .x3 .v9,
+    .memF .w32 false .v0 .sp (.index .x16 false), .memF .w32 true .v31 .sp (.scaled 3),
+    .fp .w32 .v16 (.bits .xzr), .fromF .w32 .x2 .v9, .fp .w32 .v3 (.unary .mov .v2),
+    .fcmp .w32 .v5 none, .fcmp .w32 .v1 (some .v3),
+    .fp .w32 .v1 (.fma .v2 .v3 .v4), .fp .w32 .v19 (.unary .neg .v18),
+    .fp .w32 .v0 (.unary .sqrt .v1), .fp .w32 .v9 (.int false .w64 .x10),
+    .fp .w32 .v10 (.int true .w64 .x0), .fcvtz .w32 .w64 false .x2 .v4, .fcvtz .w32 .w64 true .x3 .v9,
     .neon .add16b .v31 .v17 .v0, .cbz .w64 .x0 81, .cbnz .w32 .x1 (-50),
     .tbnz63 .x9 79, .b (-52), .brk 1]
   for op in [Alu.add,.sub,.and,.orr,.eor,.mul,.sdiv,.udiv,.lsl,.lsr,.asr] do
@@ -43,9 +45,24 @@ def matrix : ObjectSpec := Id.run do
     code := code.push (.bCond c (-(BitVec.ofNat 19 code.size)))
     code := (code.push (.cset .w32 .x3 c)).push (.csel .w64 .x8 .x19 .x20 c)
   for op in [ScalarFP.fadd,.fsub,.fmul,.fdiv,.fmin,.fmax] do
-    code := code.push (.scalar op .v17 .v0 .v31)
+    code := code.push (.fp .w32 .v17 (.binary op .v0 .v31))
   for op in [Neon.add4s,.fadd4s,.fmin4s,.fmax4s,.fmul4s,.fmla4s] do
     code := code.push (.neon op .v31 .v17 .v8)
+  for op in [ScalarFP.fadd,.fsub,.fmul,.fdiv,.fmin,.fmax] do
+    code := code.push (.fp .w64 .v17 (.binary op .v0 .v31))
+  for w in [Arm64Width.w32,.w64] do
+    for op in [FPUnary.floor,.ceil,.trunc,.mov,.sqrt,.neg] do
+      code := code.push (.fp w .v31 (.unary op .v16))
+    code := code ++ #[.fp w .v6 (.select .v18 .v0 .mi),.fp w .v6 (.fma .v18 .v0 .v31),
+      .fp w .v16 (.bits .x9),.fromF w .x17 .v31,
+      .memF w false .v16 .sp (.scaled 0),.memF w true .v31 .x0 (.scaled 0),
+      .fcmp w .v17 none,.fcmp w .v17 (some .v31)]
+    for iw in [Arm64Width.w32,.w64] do
+      for u in [false,true] do
+        code := code.push (.fp w .v2 (.int u iw .x3))
+        code := code.push (.fcvtz w iw u .x3 .v2)
+  code := code ++ #[.fp .w64 .v5 (.unary .convert .v3),.fp .w32 .v4 (.unary .convert .v6),
+    .mem (.str .w64) .xzr .sp (.scaled 1)]
   code := (code.push (.ldp .x29 .x30)).push .ret
   return { code, symbols := [⟨"probe",true,1,0,4*code.size⟩] }
 

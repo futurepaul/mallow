@@ -256,31 +256,67 @@ theorem checkArtifact_sound {f o b im fuel s last}
   · contradiction
 
 
-/-- The ABI policy names the sole exported entry. Internal text (e.g. a
-    reference implementation) is covered by canonical byte equality too.
-    Any control-flow edge into it must pass the same invariant checks. -/
-def entrySymbol (p : Arm64Policy) (o : ObjectSpec) : Bool :=
-  match o.symbols.filter (·.exported) with
-  | [sym] => sym.shndx == 1 && sym.name == p.name && sym.value == 0 && sym.size > 0
-  | _ => false
+/-- Only defined text symbols may be called. The policy names the complete
+    set of signatures, while offsets come from the byte-checked symbol table. -/
+def entrySymbol (p : Arm64Policy) (o : ObjectSpec) : Bool := Id.run do
+  if p.targets.isEmpty then
+    return match o.symbols.filter (·.exported) with
+      | [sym] => sym.shndx == 1 && sym.name == p.name && sym.value == 0 && sym.size > 0
+      | _ => false
+  unless p.targets.any (·.exported) && p.targets.length + p.globals.length == o.symbols.length do
+    return false
+  for s in o.symbols do
+    if s.shndx == 1 then
+      unless s.size > 0 && p.targets.any (fun q => q.name == s.name && q.exported == s.exported) do return false
+    else
+      unless p.globals.any (fun g => g.name == s.name && g.size == s.size &&
+        s.shndx == (if g.write then 3 else 2)) do return false
+    if o.symbols.any (fun t => s.name != t.name && s.shndx == t.shndx &&
+        s.value < t.value + t.size && t.value < s.value + s.size) then return false
+  return true
+
+def policies (p : Arm64Policy) (o : ObjectSpec) : List Arm64Policy :=
+  if p.targets.isEmpty then [p] else
+  let targets := p.targets.map fun q =>
+    match o.symbols.find? (·.name == q.name) with
+    | some s => {q with start := s.value/4, stop := (s.value+s.size)/4}
+    | none => q
+  let linked := {p with targets}
+  targets.map linked.forProc
 
 def arm64_checkObject (f : Format) (p : Arm64Policy) (cert : Arm64Cert)
     (o : ObjectSpec) (bytes : ByteArray) : Bool :=
-  entrySymbol p o && verifyObject f o bytes && arm64_certify p cert o.code
+  entrySymbol p o && verifyObject f o bytes && (policies p o).all (fun q => checkProc q cert o.code)
 
-/-- Applies to both EM_AARCH64 ELF64 and CPU_TYPE_ARM64 Mach-O. The loader
-    chooses the aligned base and physical regions, never the instruction array. -/
+theorem module_checked {p o cert} (ok : (policies p o).all (fun q => checkProc q cert o.code) = true)
+    {q} (hq : q ∈ policies p o) : arm64_certify q cert o.code = true := by
+  simp only [List.all_eq_true] at ok
+  refine Bool.and_eq_true_iff.mpr ⟨ok q hq,List.all_eq_true.mpr ?_⟩
+  unfold policies at hq ok
+  split at hq
+  · rename_i emp
+    simp at hq
+    subst q
+    simp [List.isEmpty_iff.mp emp]
+  · rename_i ne
+    simp only [ne, Bool.false_eq_true,ite_false] at ok
+    obtain ⟨t,_,rfl⟩ := List.mem_map.mp hq
+    intro r hr
+    exact ok _ (List.mem_map.mpr ⟨r,hr,rfl⟩)
+
+/-- Applies to every entry (including local helpers) on ELF64 and Mach-O.
+    The loader supplies the aligned base, resolved symbols and physical regions. -/
 theorem arm64_checkObject_sound {f p cert o bytes}
     (ok : arm64_checkObject f p cert o bytes = true) :
     entrySymbol p o = true ∧ canonical f o = some bytes ∧
     (∃ parsed, parse f bytes = some parsed ∧ parsed.size = 4 * o.code.size ∧
       bytes.extract parsed.ro (parsed.ro + o.ro.size) = o.ro ∧ WordMatch bytes parsed o) ∧
-    ∀ im e, im.code = o.code → MemWF im → Layout im → Entry p im e → Safe im e := by
+    ∀ q ∈ policies p o, ∀ im e, im.code = o.code → MemWF im → Layout im → Entry q im e → Safe im e := by
   simp only [arm64_checkObject,Bool.and_eq_true] at ok
   obtain ⟨⟨entry,file⟩,safety⟩ := ok
   obtain ⟨canonicalFile,parsed⟩ := verifyObject_sound file
   refine ⟨entry,canonicalFile,parsed,?_⟩
-  intro im e code wf layout he
-  exact arm64_certify_sound (code ▸ safety) wf layout he
+  intro q hq im e code wf layout he
+  exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he
 
 end MallowCert.Arm64

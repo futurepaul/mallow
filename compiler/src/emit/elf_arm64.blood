@@ -73,16 +73,17 @@ priv fn arm_mem(op: str, parts: Vec<str>) -> u32 fails { ElfEmitError } {
     let name = op.replace("ldur", "ldr").replace("stur", "str")
     let signed = name == "ldrsb" || name == "ldrsh" || name == "ldrsw"
     let q = reg.starts_with("q")
-    let fp = reg.starts_with("s")
+    let dbl = reg.starts_with("d")
+    let fp = reg.starts_with("s") || dbl
     let word = name == "ldr" || name == "str"
     let bytes: u32 = if name.ends_with("b") { 1 } else if name.ends_with("h") { 2 }
-        else if q { 16 } else if word && reg.starts_with("x") { 8 } else { 4 }
+        else if q { 16 } else if word && (reg.starts_with("x") || dbl) { 8 } else { 4 }
     require_encoding(word || signed || name == "ldrb" || name == "strb" || name == "ldrh" || name == "strh",
         "unsupported A64 memory opcode '$op'")?
     require_encoding(word || (!q && !fp), "bad vector load/store size")?
-    let t = if q { arm_vec(reg, "q", "")? } else if fp { arm_vec(reg, "s", "")? }
+    let t = if q { arm_vec(reg, "q", "")? } else if fp { arm_vec(reg, if dbl { "d" } else { "s" }, "")? }
         else { arm_reg(reg, if signed || bytes == 8 { 64 } else { 32 }, false)? }
-    let base: u32 = if q { 0x3c800000 } else if fp { 0xbc000000 }
+    let base: u32 = if q { 0x3c800000 } else if dbl { 0xfc000000 } else if fp { 0xbc000000 }
         else if bytes == 8 { 0xf8000000 } else if bytes == 4 { 0xb8000000 }
         else if bytes == 2 { 0x78000000 } else { 0x38000000 }
     if signed { base |= 0x00800000 } else if load { base |= 0x00400000 }
@@ -123,37 +124,59 @@ priv fn arm_neon(op: str, p: Vec<str>) -> u32 fails { ElfEmitError } {
 }
 
 priv fn arm_fp(op: str, p: Vec<str>) -> u32 fails { ElfEmitError } {
+    let out_int = op == "fcvtzs" || op == "fcvtzu" || (op == "fmov" && (p[1].starts_with("w") || p[1].starts_with("x")))
+    let dbl = p[if out_int { 2 } else { 1 }].starts_with("d")
+    let kind = if dbl { "d" } else { "s" }
+    let ft: u32 = if dbl { 0x400000 } else { 0 }
     if op == "fmov" && p.len() == 3 {
-        if p[1].starts_with("w") { return 0x1e260000u32 | arm_reg(p[1], 32, false)? | (arm_vec(p[2], "s", "")? << 5) }
-        let d = arm_vec(p[1], "s", "")?
-        if p[2].starts_with("w") { return 0x1e270000u32 | d | (arm_reg(p[2], 32, false)? << 5) }
-        return 0x1e204000u32 | d | (arm_vec(p[2], "s", "")? << 5)
+        let bits: u8 = if dbl { 64 } else { 32 }
+        let mode: u32 = if dbl { 0x80400000 } else { 0 }
+        if out_int { return mode | 0x1e260000 | arm_reg(p[1], bits, false)? | (arm_vec(p[2], kind, "")? << 5) }
+        let d = arm_vec(p[1], kind, "")?
+        if p[2].starts_with("w") || p[2].starts_with("x") {
+            return mode | 0x1e270000 | d | (arm_reg(p[2], bits, false)? << 5)
+        }
+        return ft | 0x1e204000 | d | (arm_vec(p[2], kind, "")? << 5)
     }
-    if (op == "scvtf" || op == "ucvtf") && p.len() == 3 {
-        let base: u32 = if op == "scvtf" { 0x9e220000 } else { 0x9e230000 }
-        return base | arm_vec(p[1], "s", "")? | (arm_reg(p[2], 64, false)? << 5)
+    if (op == "scvtf" || op == "ucvtf" || out_int) && p.len() == 3 {
+        let r = p[if out_int { 1 } else { 2 }]
+        let bits: u8 = if r.starts_with("x") { 64 } else { 32 }
+        let mode = if bits == 64 { ft | 0x80000000 } else { ft }
+        let g = arm_reg(r, bits, false)?
+        if out_int {
+            let base: u32 = if op == "fcvtzs" { 0x1e380000 } else { 0x1e390000 }
+            return mode | base | g | (arm_vec(p[2], kind, "")? << 5)
+        }
+        let base: u32 = if op == "scvtf" { 0x1e220000 } else { 0x1e230000 }
+        return mode | base | arm_vec(p[1], kind, "")? | (g << 5)
     }
-    if (op == "fcvtzs" || op == "fcvtzu") && p.len() == 3 {
-        let base: u32 = if op == "fcvtzs" { 0x9e380000 } else { 0x9e390000 }
-        return base | arm_reg(p[1], 64, false)? | (arm_vec(p[2], "s", "")? << 5)
+    let d = arm_vec(p[1], kind, "")?
+    if op == "fcvt" && p.len() == 3 {
+        let base: u32 = if dbl { 0x1e22c000 } else { 0x1e624000 }
+        return base | d | (arm_vec(p[2], if dbl { "s" } else { "d" }, "")? << 5)
     }
-    let d = arm_vec(p[1], "s", "")?
     if op == "fcmp" && p.len() == 3 {
-        if p[2] == "#0.0" { return 0x1e202008u32 | (d << 5) }
-        return 0x1e202000u32 | (d << 5) | (arm_vec(p[2], "s", "")? << 16)
+        if p[2] == "#0.0" { return ft | 0x1e202008 | (d << 5) }
+        return ft | 0x1e202000 | (d << 5) | (arm_vec(p[2], kind, "")? << 16)
     }
-    let dn = d | (arm_vec(p[2], "s", "")? << 5)
+    let dn = ft | d | (arm_vec(p[2], kind, "")? << 5)
+    if op == "frintm" && p.len() == 3 { return dn | 0x1e254000 }
+    if op == "frintp" && p.len() == 3 { return dn | 0x1e24c000 }
+    if op == "frintz" && p.len() == 3 { return dn | 0x1e25c000 }
+    if op == "fcsel" && p.len() == 5 {
+        return dn | 0x1e200c00 | (arm_vec(p[3], kind, "")? << 16) | (arm_cc(p[4])? << 12)
+    }
     if op == "fsqrt" && p.len() == 3 { return dn | 0x1e21c000 }
     if op == "fneg" && p.len() == 3 { return dn | 0x1e214000 }
     if op == "fmadd" && p.len() == 5 {
-        return dn | 0x1f000000 | (arm_vec(p[3], "s", "")? << 16) | (arm_vec(p[4], "s", "")? << 10)
+        return dn | 0x1f000000 | (arm_vec(p[3], kind, "")? << 16) | (arm_vec(p[4], kind, "")? << 10)
     }
     require_encoding(p.len() == 4, "bad A64 scalar FP operands")?
     let base: u32 = if op == "fadd" { 0x1e202800 } else if op == "fsub" { 0x1e203800 }
         else if op == "fmul" { 0x1e200800 } else if op == "fdiv" { 0x1e201800 }
         else if op == "fmin" { 0x1e205800 } else if op == "fmax" { 0x1e204800 }
         else { fail ElfEmitError { message: "unsupported FP opcode '$op'" } }
-    base | dn | (arm_vec(p[3], "s", "")? << 16)
+    base | dn | (arm_vec(p[3], kind, "")? << 16)
 }
 
 priv fn arm_word(line: str, labels: Map<str, i64>, pc: i64, mut fixes: Vec<ArmFix>) -> u32 fails { ElfEmitError } {
@@ -327,10 +350,11 @@ priv fn arm_object(ir: mallow.ir.IrModule) -> ArmObject fails { ElfEmitError } {
         defs.push(ElfSymbol { name: g.name.clone(), exported: g.is_export, section: if g.is_mut { 3 } else { 2 }, value, size })
     }
     let elisions = mallow.verify.assertion_elisions(ir)
+    let orientations = mallow.verify.view_orientations(ir)
     for pr in ir.procs {
         if pr.kind is .Gpu { continue }
         let value = obj.text.len()
-        arm_append(mut obj, arm64_lines(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new()))?
+        arm_append(mut obj, arm64_lines(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new()))?
         require_encoding(obj.text.len() <= 2147483647, "A64 text too large")?
         defs.push(ElfSymbol { name: pr.name.clone(), exported: pr.is_export, section: 1, value, size: obj.text.len() - value })
     }
@@ -510,24 +534,37 @@ priv fn arm_text_word(text: [u8], pc: u64) -> u32 {
     text[i].to_u32() | (text[i+1].to_u32() << 8) | (text[i+2].to_u32() << 16) | (text[i+3].to_u32() << 24)
 }
 
-/// A6C1 carries the exact text words, text symbols and loop widening
-/// hints. A back branch to CMP Xindex, Xcount starts a fresh index ID.
-/// The Lean checker rechecks the entry and both sides of every branch.
+/// The high bit of the count distinguishes the module extension. Sites
+/// are sorted word indices. Neither ABI permissions nor stack grants are
+/// taken from this untrusted witness.
 priv fn arm_certificate(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
     let count = obj.text.len() / 4
-    require_encoding(count > 0 && count <= 4096 && obj.text.len() % 4 == 0 && obj.symbols.len() <= 255 &&
-        obj.fixes.is_empty() && obj.ro.len() == 0 && obj.bss == 0, "A6C1 requires a text-only leaf object")?
+    require_encoding(count > 0 && count <= 16384 && obj.text.len() % 4 == 0 && obj.symbols.len() <= 255,
+        "A6C1 module exceeds size limit")?
     let out = std.bytes.Bytes.new()
     out.push_str("A6C1")
-    out.push_u32_le(count.to_u32())
+    out.push_u32_le(count.to_u32() | 0x80000000)
     out.push_bytes(obj.text.view_of())
     out.push_byte(obj.symbols.len().to_u8())
     for sym in obj.symbols {
-        require_encoding(sym.section == 1 && sym.value + sym.size <= obj.text.len(), "invalid A64 text symbol")?
+        require_encoding(sym.section >= 1 && sym.section <= 3, "A6C1 requires defined internal symbols")?
         arm_wire_name(mut out, sym.name)?
         out.push_byte(if sym.exported { 1 } else { 0 })
+        out.push_byte(sym.section.to_u8())
         out.push_u32_le(sym.value.to_u32())
         out.push_u32_le(sym.size.to_u32())
+    }
+    out.push_u32_le(obj.ro_align.to_u32())
+    out.push_u32_le(obj.bss_align.to_u32())
+    out.push_u32_le(obj.bss.to_u32())
+    out.push_u32_le(obj.ro.len().to_u32())
+    out.push_bytes(obj.ro.view_of())
+    out.push_u32_le(obj.fixes.len().to_u32())
+    for f in obj.fixes {
+        out.push_u32_le((f.offset / 4).to_u32())
+        out.push_byte(match f.kind { .Call => 0, .Page => 1, .Low => 2 })
+        let .Some(id) = obj.indices.get_cloned(f.name) else { fail ElfEmitError { message: "missing A64 symbol" } }
+        out.push_byte(id.to_u8())
     }
     let cuts = std.bytes.Bytes.new()
     let heads: Set<u64> = Set.new()
@@ -549,9 +586,8 @@ priv fn arm_certificate(obj: ArmObject) -> Vec<u8> fails { ElfEmitError } {
         require_encoding(num <= 255, "too many A64 loop heads")?
         cuts.push_u32_le(head.to_u32())
         cuts.push_byte(index)
-        cuts.push_byte(if limit < 8 { 8 } else { 9 })
-        for reg in 0..8 { cuts.push_byte(reg.to_u8()) }
-        if limit >= 8 { cuts.push_byte(limit) }
+        cuts.push_byte(31)
+        for reg in 0..31 { cuts.push_byte(reg.to_u8()) }
     }
     out.push_byte(num.to_u8())
     out.push_bytes(cuts.view_of())
@@ -562,36 +598,104 @@ priv fn emit_arm64_certificate(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmi
     arm_certificate(arm_object(ir)?)?
 }
 
-/// A6P1 authorizes one exported AAPCS64 entry at text offset zero.
-/// The caller supplies one page of stack, independently of emitted spills.
-/// A scalar or bare pointer never grants access to a memory region.
+/// One 4 KiB allowance per level of the static call tree. Lean checks
+/// the live frame plus the entire child budget at every branch-and-link.
+priv fn arm_stack_budgets(ir: mallow.ir.IrModule) -> Map<str, u32> {
+    let budgets: Map<str, u32> = Map.new()
+    for _ in 0..ir.procs.len() {
+        let changed = false
+        for pr in ir.procs {
+            if pr.kind is .Gpu || budgets.contains(pr.name) { continue }
+            let depth = 0u32
+            let ready = for op in pr.ops {
+                if op is .Call { callee, .. } && ir.index.proc_by_name.contains(callee) {
+                    if budgets.get_cloned(callee) is .Some(child) { depth = std.num.max(depth, child) }
+                    else { break false }
+                }
+            } else { true }
+            if ready {
+                budgets.insert(pr.name.clone(), depth + 4096)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    budgets
+}
+
+/// The independent module policy contains every local and exported ABI,
+/// typed pointer extents and static data permissions. No text offsets.
 pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) -> Vec<u8> fails { ElfEmitError } {
-    require_encoding(ir.target is .Arm64, "A6P1 requires target arm64")?
-    let name: str = ""
-    let slices: Vec<Arm64Slice> = []
+    require_encoding(ir.target is .Arm64 && !(format is .Gas), "A6P1 requires target arm64")?
+    let budgets = arm_stack_budgets(ir)
+    let out = std.bytes.Bytes.new()
+    out.push_str("A6P1")
+    out.push_byte(if format is .Elf64 { 2 } else { 3 })
+    let count = 0u32
+    let exported = false
     for pr in ir.procs {
         if pr.kind is .Gpu { continue }
-        if !name.is_empty() {
-            require_encoding(!pr.is_export, "A6P1 supports only one exported procedure")?
-            continue
-        }
-        require_encoding(pr.is_export, "A6P1 requires an exported entry at byte zero")?
-        name = pr.name.clone()
+        count += 1
+        if pr.is_export { exported = true }
+    }
+    require_encoding(exported && count + ir.index.globals.len().to_u32() <= 255, "invalid A6P1 module")?
+    out.push_byte(count.to_u8())
+    for pr in ir.procs {
+        if pr.kind is .Gpu { continue }
+        arm_wire_name(mut out, pr.name)?
+        out.push_byte(if pr.is_export { 1 } else { 0 })
+        let .Some(stack) = budgets.get_cloned(pr.name) else { fail ElfEmitError { message: "unbounded ARM64 call graph" } }
+        out.push_u32_le(stack)
+        let grants = std.bytes.Bytes.new()
+        let num = 0u8
         for arg in pr.abi_params {
             let (stride, writable) = match arg.ty {
                 .Slice { elem_size, is_mut, .. } => (elem_size, is_mut)
                 .Pool { layout_name, is_mut } => (ir.index.resolve_pointee_size(layout_name) ?? 0u32, is_mut)
+                .Ptr { target_name, is_mut, is_bare: false } => (ir.index.resolve_pointee_size(target_name) ?? 0u32, is_mut)
                 _ => continue
             }
-            let .Reg(base) = arg.loc else { fail ElfEmitError { message: "A6P1 requires register slice bases" } }
-            let .Some(.Reg(count)) = arg.aux_loc else { fail ElfEmitError { message: "A6P1 requires register slice lengths" } }
-            require_encoding(base < 8 && count < 8 && stride > 0 && stride <= 255,
+            let .Reg(base) = arg.loc else { fail ElfEmitError { message: "A6P1 requires register memory arguments" } }
+            let aux = if arg.aux_loc is .Some(.Reg(r)) { r } else { 255u8 }
+            require_encoding(base < 8 && (aux < 8 || arg.ty is .Ptr { .. }) && stride > 0,
                 "A6P1 cannot describe '${pr.name}' argument '${arg.name}'")?
-            slices.push(Arm64Slice { base, count, stride: stride.to_u8(), writable })
+            grants.push_byte(base)
+            grants.push_byte(aux)
+            grants.push_u32_le(stride)
+            grants.push_byte(if writable { 1 } else { 0 })
+            num += 1
         }
+        out.push_byte(num)
+        out.push_bytes(grants.view_of())
+        let stack_args = std.bytes.Bytes.new()
+        for arg in pr.abi_params {
+            if arg.loc is .StackArg(off) {
+                stack_args.push_u32_le(off)
+                stack_args.push_byte(if arg.ty is .Prim(.F32) { 4 } else { 8 })
+            }
+        }
+        require_encoding(stack_args.len() / 5 <= 255, "too many A6P1 stack arguments")?
+        out.push_byte((stack_args.len() / 5).to_u8())
+        out.push_bytes(stack_args.view_of())
+        let (_, offsets, _) = arm64_frame_plan(ir.index, pr)
+        let arrays = std.bytes.Bytes.new()
+        for i in 0..pr.slots.len() {
+            let sl = pr.slots[i]
+            if sl.ty is .Array { .. } && sl.size > 0 {
+                arrays.push_u32_le(offsets[i])
+                arrays.push_u32_le(sl.size)
+            }
+        }
+        out.push_u32_le((arrays.len() / 8).to_u32())
+        out.push_bytes(arrays.view_of())
     }
-    require_encoding(!name.is_empty(), "A6P1 requires one exported entry")?
-    emit_arm64_policy(format, name, 4096, slices, [])?
+    out.push_byte(ir.index.globals.len().to_u8())
+    for g in ir.index.globals {
+        arm_wire_name(mut out, g.name)?
+        out.push_u32_le(g.total_bytes)
+        out.push_byte(if g.is_mut { 1 } else { 0 })
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Generate both witnesses from the same lowering and return only the

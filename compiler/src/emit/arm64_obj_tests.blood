@@ -145,6 +145,28 @@ priv fn arm_matrix_lines() -> Vec<str> {
     for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax"] { lines.push("$op s17, s0, s31") }
     for op in ["add", "fadd", "fmin", "fmax", "fmul", "fmla"] { lines.push("$op v31.4s, v17.4s, v8.4s") }
     lines.push(".Lend:")
+    for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax"] { lines.push("$op d17, d0, d31") }
+    for kind in ["s", "d"] {
+        for op in ["frintm", "frintp", "frintz", "fmov", "fsqrt", "fneg"] { lines.push("$op ${kind}31, ${kind}16") }
+        let g = if kind == "d" { "x" } else { "w" }
+        lines.push("fcsel ${kind}6, ${kind}18, ${kind}0, mi")
+        lines.push("fmadd ${kind}6, ${kind}18, ${kind}0, ${kind}31")
+        lines.push("fmov ${kind}16, ${g}9")
+        lines.push("fmov ${g}17, ${kind}31")
+        lines.push("ldr ${kind}16, [sp]")
+        lines.push("str ${kind}31, [x0]")
+        lines.push("fcmp ${kind}17, #0.0")
+        lines.push("fcmp ${kind}17, ${kind}31")
+        for iw in ["w", "x"] {
+            for sign in ["s", "u"] {
+                lines.push("${sign}cvtf ${kind}2, ${iw}3")
+                lines.push("fcvtz$sign ${iw}3, ${kind}2")
+            }
+        }
+    }
+    lines.push("fcvt d5, s3")
+    lines.push("fcvt s4, d6")
+    lines.push("str xzr, [sp, #8]")
     lines.push("ldp x29, x30, [sp], #16")
     lines.push("ret")
     lines
@@ -168,7 +190,7 @@ test "arm64 direct shifted ALU, memory, conditions, FP and NEON Clang word parit
         for line in lines { gas.push("$line\n") }
         let count = arm_parity(tmp.path(), gas, arm_elf(obj)?, arm_macho(obj)?)?
         std.sys.Stdio.eprintln("A64 instruction matrix $count identical words")
-        assert count == 132 && count == lines.len() - 2
+        assert count == 185 && count == lines.len() - 2
     }
 }
 
@@ -483,5 +505,255 @@ test "arm64 universal Blood certificates, Lean FFI rejection and QEMU" {
             """, "arm64-live", dir.clone()]
         run.timeout_ns = 10_000_000_000
         let _ = std.sys.Process.run(run)?
+    }
+}
+
+priv fn arm_module_source() -> str {
+    let table = ""
+    for i in 0..256 {
+        if i != 0 { table.push(",") }
+        table.push("${255-i}")
+    }
+    """
+    target arm64;
+    layout Row { head:u64, x:f64, tail:u64, }
+    rodata cls: [u8; 256] = [$table];
+    global saved: [u8; 256];
+    proc classify(c:u64) -> u8 { if c < 256 { return cls[c]; } return 0; }
+    proc remember(c:u64) -> u8 {
+        if c < 256 {
+        lease old:u8 = saved[c];
+        saved[c] = classify(c);
+        return old;
+        }
+        return 0;
+    }
+    export proc lookup(c:u64) -> u8 { return remember(c); }
+    proc fill_bytes(v:u8, b:mut slice<u8>) {
+        for i in 0..b.len { b[i] = v; }
+    }
+    export proc paint(v:u8, b:mut slice<u8>) { fill_bytes(v,b); }
+    proc put_row(dst:mut ptr<Row>, src:pool<Row>) {
+        for i in 0..src.len { dst.x = src[index<Row>(i)].x; }
+    }
+    export proc last_row(dst:mut ptr<Row>, src:pool<Row>) { put_row(dst,src); }
+    """
+}
+
+@timeout(ms: 120000)
+test "arm64 lockstep certified modules, dirty stack, split views and C11 scalar oracle" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_module_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let count = 0u64
+        for item in [("calls",arm_module_source()),
+            ("scalar",std.sys.Fs.read_text("../tests/scalar_float/scalar.mlw")?.replace("target x86_64;", "target arm64;")),
+            ("slots",std.sys.Fs.read_text("../tests/corpus/slot_uninit.mlw")?),
+            ("split",std.sys.Fs.read_text("../tests/corpus/d_split.mlw")?),
+            ("views",std.sys.Fs.read_text("../tests/corpus/split_views.mlw")?)] {
+            let c = mallow.ir.compile_to_ir(item.1, .Some(.Arm64))
+            if !c.diags.is_empty() { dbg(c.diags.clone()) }
+            assert c.diags.is_empty()
+            let v = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+            if !v.diags.is_empty() { dbg(v.diags.clone()) }
+            assert v.diags.is_empty()
+            let obj = arm_object(c.ir)?
+            let cert = arm_certificate(obj)?
+            let elf = arm_elf(obj)?
+            let mac = arm_macho(obj)?
+            for fmt in [Arm64Format.Elf64, Arm64Format.MachO64] {
+                let policy = emit_arm64_policy_from_ir(c.ir, fmt)?
+                let status = mallow.verify.check_arm64_object_inproc(policy, cert, if fmt is .Elf64 { elf } else { mac })
+                if !(status is .Ok) {
+                    std.sys.Stdio.eprintln(emit_arm64_gas(c.ir))
+                    std.sys.Stdio.eprintln(mallow.verify.mach_check_error(status))
+                }
+                assert status is .Ok
+                if item.0 == "calls" {
+                    // sh_offset of .rela.text, or __text.reloff on Darwin.
+                    let broken = if fmt is .Elf64 { elf.clone() } else { mac.clone() }
+                    let table = arm_text_word(broken.view_of(), if fmt is .Elf64 { 86 } else { 40 }).to_u64()
+                    let type_byte = table + if fmt is .Elf64 { 8u64 } else { 7u64 }
+                    broken[type_byte] = broken[type_byte] ^ 0x10
+                    assert mallow.verify.check_arm64_object_inproc(policy,cert,broken) is .Rejected
+                }
+            }
+            std.sys.Fs.write("$dir/${item.0}.o", elf)?
+            if item.0 == "scalar" {
+                std.sys.write_text("$dir/kernel.h",generate_c_header(c.ir,"scalar"))?
+                std.sys.write_text("$dir/abi.s",emit_abi_fingerprint_asm(c.ir,"scalar"))?
+            }
+            // Keep Clang from folding local BL into a resolved displacement.
+            // Compare the actual relocation records separately below.
+            let gas = ""
+            for sym in obj.symbols {
+                if sym.section == 1 && !sym.exported { gas.push(".globl ${sym.name}\n") }
+            }
+            gas.push(emit_arm64_gas(c.ir))
+            count += arm_parity(dir, gas, elf, mac)?
+            let dis = mallow.verify.elf_tool("llvm-objdump", ["--macho","-dr","--syms","$dir/mac.o"])?
+            if item.0 == "calls" {
+                for word in ["_classify", "_lookup", "_paint", "_cls", "_saved", "BR26", "PAGE21", "PAGOF12"] { assert dis.contains(word) }
+                let rel = mallow.verify.elf_tool("readelf", ["-rW", "$dir/calls.o"])?
+                for word in ["R_AARCH64_CALL26","R_AARCH64_ADR_PREL_PG_HI21","R_AARCH64_ADD_ABS_LO12_NC"] { assert rel.contains(word) }
+            }
+            std.sys.Stdio.eprintln("A64 ${item.0}: certified ELF64 and Mach-O")
+        }
+        std.sys.Stdio.eprintln("A64 module parity $count identical words")
+        let oracle = std.sys.Fs.read_text("../tests/scalar_float/oracle.c")?
+        std.sys.write_text("$dir/oracle.c", oracle)?
+        std.sys.write_text("$dir/assert.h", "#define assert(x) do { if (!(x)) return __LINE__; } while (0)\n")?
+        std.sys.write_text("$dir/string.h", "#define memcpy __builtin_memcpy\n")?
+        let math = ""
+        for op in ["isnan","sqrt","sqrtf","ceil","ceilf","floor","floorf","trunc","truncf"] {
+            math.push("#define $op __builtin_$op\n")
+        }
+        std.sys.write_text("$dir/math.h",math)?
+        std.sys.write_text("$dir/driver.c", """
+            typedef unsigned long U;
+            typedef unsigned char B;
+            extern int main(void);
+            extern B lookup(U);
+            typedef struct { U head; double x; U tail; } Row;
+            extern void paint(B,B*,U), last_row(Row*,const Row*,U);
+            extern void f(U,B*,U), split_bytes(U,B*,U), split_cells(U,const unsigned*,U,unsigned*,U);
+            extern unsigned dirty(unsigned);
+            static int check(void) {
+                B b[17];
+                unsigned src[17], dst[17];
+                Row rows[17], row = {42, 0.0, 99};
+                for (unsigned c=0; c<256; ++c)
+                    if (lookup(c)!=0 || lookup(c)!=255-c) return 101;
+                for (unsigned i=0; i<64; ++i) if (dirty(i)!=0) return 102;
+                paint(53,b,17);
+                for (unsigned i=0; i<17; ++i) {
+                    if (b[i]!=53) return 103;
+                    src[i]=73+i;
+                    rows[i].x=73.5+i;
+                }
+                last_row(&row,rows,17);
+                if (row.x!=89.5 || row.head!=42 || row.tail!=99) return 104;
+                for (U m=0; m<=18; ++m) {
+                    paint(0,b,17);
+                    f(m,b,17);
+                    for (U i=0; i<17; ++i) if (b[i]!=(m>17?0:i<m?1:2)) return 105;
+                    split_bytes(m,b,17);
+                    for (U i=0; i<17; ++i) {
+                        if (b[i]!=(m>17?0:i<m?7:11)) return 106;
+                        dst[i]=0;
+                    }
+                    split_cells(m,src,17,dst,17);
+                    for (U i=0; i<17; ++i) if (dst[i]!=(i<m && i+m<17?src[i+m]:0)) return 107;
+                }
+                return main();
+            }
+            void _start(void) {
+                register long status __asm__("x0") = check();
+                register long nr __asm__("x8") = 93;
+                __asm__ volatile("svc #0" :: "r"(status), "r"(nr) : "memory");
+                __builtin_unreachable();
+            }
+            """)?
+        std.sys.write_text("$dir/dirty.s", """
+            .text
+            .globl dirty
+            dirty:
+              sub sp, sp, #256
+              movz x9, #0xabab
+              movk x9, #0xabab, lsl #16
+              movk x9, #0xabab, lsl #32
+              movk x9, #0xabab, lsl #48
+              mov x10, sp
+              mov x11, #16
+            1:
+              stp x9, x9, [x10], #16
+              subs x11, x11, #1
+              b.ne 1b
+              add sp, sp, #256
+              b leak1
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -std=c11 -O2 -ffreestanding -fno-math-errno -fno-stack-protector -I. -c driver.c oracle.c dirty.s abi.s
+            set -- -m aarch64elf -static -o live driver.o oracle.o dirty.o abi.o calls.o slots.o split.o views.o scalar.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static live
+            """, "arm64-lockstep",dir.clone()]
+        run.timeout_ns = 20_000_000_000
+        let _ = std.sys.Process.run(run) catch {
+            std.sys.Nonzero { output, .. } => {
+                dbg(output)
+                assert false
+                return
+            }
+            _ => ?
+        }
+    }
+}
+
+// Regenerate the certificate and both objects from each bad program. Rejection
+// must come from Lean's transfer rules, independently of byte correspondence.
+test "arm64 lockstep Lean rejects missing initializers, aliasing, OOB f64 and frame damage" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target arm64;
+            export proc probe(i:u64) -> u32 {
+                slot a:[u32; 8];
+                if i < 8 { return a[i]; }
+                return 0;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let lines = arm64_lines(c.ir.index,c.ir.procs[0],Set.new(),Set.new())
+        let removed = 0u32
+        for i in 0..lines.len() {
+            if !lines[i].contains("str xzr, [sp,") { continue }
+            for replacement in ["  mov x9, x9", lines[i].replace("xzr", "x0")] {
+                let bad = lines.clone()
+                bad[i] = replacement.clone()
+                let obj = arm_matrix(bad)?
+                for fmt in [Arm64Format.Elf64,Arm64Format.MachO64] {
+                    let policy = emit_arm64_policy_from_ir(c.ir,fmt)?
+                    let file = if fmt is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
+                    let status = mallow.verify.check_arm64_object_inproc(policy, arm_certificate(obj)?, file)
+                    assert status is .Rejected
+                    assert mallow.verify.mach_check_error(status).contains("initialization")
+                }
+            }
+            removed += 1
+        }
+        assert removed == 4
+        let overlap = """
+            proc two(a:mut slice<u8>, b:mut slice<u8>) {
+                for i in 0..a.len { a[i] = 1; }
+                for i in 0..b.len { b[i] = 2; }
+            }
+            export proc bad(b:mut slice<u8>, m:u64) {
+                if m <= b.len { two(b[0..m], b[0..m]); }
+            }
+            """
+        let alias_call = overlap.replace("two(b[0..m], b[0..m])", "two(b,b)")
+        for program in [overlap,alias_call] {
+            let bad = mallow.ir.compile_to_ir(program,.Some(.Arm64))
+            assert bad.diags.is_empty()
+            let obj = arm_object(bad.ir)?
+            let policy = emit_arm64_policy_from_ir(bad.ir,.Elf64)?
+            assert mallow.verify.check_arm64_object_inproc(policy,arm_certificate(obj)?,arm_elf(obj)?) is .Rejected
+        }
+        let ro = Arm64Slice { base: 0, count: 1, stride: 8, writable: false }
+        let invalid: Vec<Vec<str>> = [
+            ["cmp x2, x1","b.ls .Lbad","ret",".Lbad:","add x9, x0, x2, lsl #3","ldr d0, [x9]","ret"],
+            ["cmp x2, x1","b.lo .Lbad","ret",".Lbad:","add x9, x0, x2, lsl #3","str d0, [x9]","ret"],
+            ["sub sp, sp, #16","ret"],
+            ["sub sp, sp, #16","str w0, [sp]","ldr d0, [sp]","add sp, sp, #16","ret"]]
+        for bad in invalid {
+            let obj = arm_matrix(bad)?
+            let policy = emit_arm64_policy(.Elf64,"probe",16,[ro],[])?
+            assert mallow.verify.check_arm64_object_inproc(policy,arm_certificate(obj)?,arm_elf(obj)?) is .Rejected
+        }
     }
 }

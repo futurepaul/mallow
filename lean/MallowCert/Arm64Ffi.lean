@@ -30,6 +30,10 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
   -- alias so the abstract transfer keeps the most precise facts.
   let basic : List Arm64Insn := [
     .ret, .stp d (x 10), .ldp d (x 10), .mov w d m,
+    .movk w d (bits 5).toUInt16 (BitVec.ofNat 2 (bits 21)),
+    .mvn w d m, .bitOne false d n, .bitOne true d n, .tstByte n, .tst w n m,
+    .brk (bits 5).toUInt16, .tbnz63 d (BitVec.ofNat 14 (bits 5)),
+    .adjustSP false m, .adjustSP true m,
     .movz w d (bits 5).toUInt16 (BitVec.ofNat 2 (bits 21)),
     .cmp w n m, .cmpImm w (g 5) imm, .csel w d n m (cc (bits 12)),
     .cset w d (cc (bits 12 ^^^ 1)), .alu .add w d n m, .addShift w d n m (BitVec.ofNat 6 (bits 10)),
@@ -40,9 +44,21 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
   let ext := [Ext.uxtb,.uxth,.sxtb,.sxth,.sxtw]
   let mem := [Access.ldr .w64,.ldr .w32,.str .w64,.str .w32,.ldrb,.strb,.ldrh,.strh,.ldrsb,.ldrsh,.ldrsw]
   let neon := [Neon.add16b,.add4s,.fadd4s,.fmin4s,.fmax4s,.fmul4s,.fmla4s]
+  let fp : List Arm64Insn := [Arm64Width.w32,.w64].flatMap fun fw =>
+    let unary := [FPUnary.mov,.neg,.sqrt,.floor,.ceil,.trunc,.convert]
+    let binary := [ScalarFP.fadd,.fsub,.fmul,.fdiv,.fmin,.fmax]
+    [.memF fw false (v 0) (g 5) off,.memF fw true (v 0) (g 5) off,
+     .fp fw (v 0) (.select (v 5) (v 16) (cc (bits 12))),
+     .fp fw (v 0) (.bits n),.fromF fw d (v 5),
+     .fp fw (v 0) (.int true w n),.fp fw (v 0) (.int false w n),
+     .fcvtz fw w false d (v 5),.fcvtz fw w true d (v 5),
+     .fcmp fw (v 5) none,.fcmp fw (v 5) (some (v 16)),.fp fw (v 0) (.fma (v 5) (v 16) (v 10))] ++
+     unary.map (fun op => .fp fw (v 0) (.unary op (v 5))) ++
+     binary.map (fun op => .fp fw (v 0) (.binary op (v 5) (v 16)))
   let candidates := basic ++ alu.map (fun op => .alu op w d n m) ++
     ext.map (fun op => .extend op d n) ++ mem.map (fun op => .mem op d (g 5) off) ++
-    neon.map (fun op => .neon op (v 0) (v 5) (v 16))
+    neon.map (fun op => .neon op (v 0) (v 5) (v 16)) ++ fp ++
+    [.madd true w d n m (x 10),.madd false w d n m (x 10)]
   return candidates.find? fun i => encodeArm64 i == word && i.valid
 
 /- Version 1 uses little endian scalars, u16-sized UTF-8 names, and u8
@@ -51,8 +67,14 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
          bounds:[id,lo:u64,hi:u64,value:u64,mask:u64].
    A6C1: words:[u32] (u32 count), symbols:[name,public,offset:u32,size:u32],
          cuts:[pc:u32,index,keep:[reg]]. PCs are word indices, symbol offsets
-         and sizes are bytes. This wire subset accepts text-only leaf objects
-   with one exported entry at byte zero and at most 4096 instructions. -/
+         and sizes are bytes.
+   Format 2/3 selects a module policy: procedures with linkage, stack and
+   grants (base, count or 255 for ptr, stride:u32, write), stack arguments
+   (offset:u32, width), and arrays (u32 count, offset:u32, size:u32).
+   Module data grants (name, size:u32, write) follow the procedures.
+   The high bit of the A6C1 count adds a section byte to symbols, followed
+   by alignments, bss and ro sizes, ro bytes and sorted (pc,kind,symbol)
+   relocation sites before the cuts. Legacy leaf wires remain readable. -/
 
 open WireReader
 
@@ -71,9 +93,63 @@ private def regField : WireDecode R := do
   let some r := regs[id]? | failure
   return r
 
+private def moduleFields (f : Format) : WireDecode (Format × Arm64Policy) := do
+  let mut targets : List ProcGrant := []
+  let mut names : List String := []
+  for _ in [:(← byte).toNat] do
+    let name ← nameField
+    guard (!names.contains name)
+    names := name :: names
+    let exported : Bool ← WireField.read
+    let stackBytes := (← u32).toNat
+    let mut slices : List Slice := []
+    let mut ptrs : List PtrGrant := []
+    let mut used : List R := []
+    for _ in [:(← byte).toNat] do
+      let base ← regField
+      guard (base.code < 8 && !used.contains base)
+      used := base :: used
+      let aux := (← byte).toNat
+      let size := (← u32).toNat
+      guard (size > 0)
+      let write : Bool ← WireField.read
+      if aux == 255 then ptrs := ⟨base,size,write⟩ :: ptrs
+      else
+        let some count := regs[aux]? | failure
+        guard (aux < 8 && !used.contains count)
+        used := count :: used
+        slices := ⟨base,count,size,write⟩ :: slices
+    let mut args := []
+    for _ in [:(← byte).toNat] do
+      let off := (← u32).toNat
+      let width := (← byte).toNat
+      guard (off % 8 == 0 && (width == 4 || width == 8))
+      args := (off,width) :: args
+    let mut arrays := []
+    let count := (← u32).toNat
+    guard (count ≤ 512)
+    for _ in [:count] do
+      let off := (← u32).toNat
+      let size := (← u32).toNat
+      guard (off % 8 == 0 && size > 0 && off + size ≤ stackBytes)
+      arrays := (off,size) :: arrays
+    targets := {name,exported,stackBytes,slices,ptrs,args,arrays := arrays.reverse} :: targets
+  let mut globals : List DataGrant := []
+  for _ in [:(← byte).toNat] do
+    let name ← nameField
+    guard (!names.contains name)
+    names := name :: names
+    let size := (← u32).toNat
+    let write : Bool ← WireField.read
+    globals := ⟨name,size,write⟩ :: globals
+  let some first := targets.find? (·.exported) | failure
+  return (f,{name := first.name, stackBytes := first.stackBytes,targets := targets.reverse,globals})
+
 private def policyFields : WireDecode (Format × Arm64Policy) := do
   guard ((← u32) == 0x31503641)
-  let f ← match ← byte with
+  let tag ← byte
+  if tag == 2 || tag == 3 then return ← moduleFields (if tag == 2 then .elf else .macho)
+  let f ← match tag with
     | 0 => pure Format.elf
     | 1 => pure Format.macho
     | _ => failure
@@ -96,19 +172,63 @@ private def policyFields : WireDecode (Format × Arm64Policy) := do
     limits := (id,iv,tn) :: limits
   return (f,{name,stackBytes,slices,bounds := fun i => (limits.lookup i).getD (.full,.unknown)})
 
+private def relocated (w : UInt32) (kind : UInt8) (sym : Symbol) : Option Arm64Insn := do
+  let d ← regs[w.toNat % 32]?
+  let n ← regs[(w.toNat >>> 5) % 32]?
+  let i ← match kind with
+    | 0 => pure (Arm64Insn.bl sym.name)
+    | 1 => pure (.adrp d sym.name)
+    | 2 => pure (.addLo12 d n sym.name)
+    | _ => none
+  guard (i.valid && encodeArm64 i == w && ((kind == 0) == (sym.shndx == 1)))
+  return i
+
 private def certFields : WireDecode (ObjectSpec × Arm64Cert) := do
   guard ((← u32) == 0x31433641)
-  let n := (← u32).toNat
-  guard (0 < n && n ≤ 4096 && 4*n ≤ (← get).remaining)
-  let mut code := #[]
-  for _ in [:n] do
-    let some i := decodeArm64Word (← u32) | failure
-    code := code.push i
-  let mut symbols := []
+  let raw ← u32
+  let extended := raw ≥ 0x80000000
+  let n := (raw &&& 0x7fffffff).toNat
+  guard (0 < n && n ≤ 16384 && 4*n ≤ (← get).remaining)
+  let mut words := #[]
+  for _ in [:n] do words := words.push (← u32)
+  let mut symbols := #[]
   for _ in [:(← byte).toNat] do
     let name ← nameField
     let exported : Bool ← WireField.read
-    symbols := (⟨name,exported,1,(← u32).toNat,(← u32).toNat⟩ : Symbol) :: symbols
+    let sh ← if extended then byte else pure 1
+    guard (1 ≤ sh && sh ≤ 3)
+    symbols := symbols.push (⟨name,exported,sh.toNat,(← u32).toNat,(← u32).toNat⟩ : Symbol)
+  let mut roAlign := 1
+  let mut bssAlign := 1
+  let mut bss := 0
+  let mut ro := ByteArray.empty
+  let mut sites : Array (Option Arm64Insn) := Array.replicate n none
+  if extended then
+    roAlign := (← u32).toNat
+    bssAlign := (← u32).toNat
+    bss := (← u32).toNat
+    let len := (← u32).toNat
+    let r ← get
+    guard (len ≤ r.remaining)
+    ro := r.bytes.extract r.pos (r.pos+len)
+    set {r with pos := r.pos+len}
+    let count := (← u32).toNat
+    guard (count ≤ n)
+    let mut next := 0
+    for _ in [:count] do
+      let pc := (← u32).toNat
+      guard (next ≤ pc && pc < n)
+      next := pc+1
+      let kind ← byte
+      let some sym := symbols[(← byte).toNat]? | failure
+      let some word := words[pc]? | failure
+      let some i := relocated word kind sym | failure
+      sites := sites.set! pc (some i)
+  let mut code := #[]
+  for pc in [:n] do
+    let some word := words[pc]? | failure
+    let some i := sites[pc]!.orElse (fun _ => decodeArm64Word word) | failure
+    code := code.push i
   let mut cuts : Arm64Cert := []
   for _ in [:(← byte).toNat] do
     let pc := (← u32).toNat
@@ -117,7 +237,7 @@ private def certFields : WireDecode (ObjectSpec × Arm64Cert) := do
     let mut keep := []
     for _ in [:(← byte).toNat] do keep := (← regField) :: keep
     cuts := ⟨pc,index,keep⟩ :: cuts
-  return ({code,symbols := symbols.reverse},cuts)
+  return ({code,symbols := symbols.toList,ro,roAlign,bssAlign,bss},cuts)
 
 private def exactDecode (reader : WireDecode α) (bytes : ByteArray) : Option α := do
   let (a,r) ← reader.run ⟨bytes,0⟩
@@ -138,7 +258,7 @@ theorem checkArm64ObjectStatus_sound {policy cert bytes}
     (ok : checkArm64ObjectStatus policy cert bytes = 0) :
     ∃ f p o c, decodeArm64Policy policy = some (f,p) ∧ decodeArm64Cert cert = some (o,c) ∧
       canonical f o = some bytes ∧
-      ∀ im e, im.code = o.code → MemWF im → Layout im → Entry p im e → Safe im e := by
+      ∀ q ∈ policies p o, ∀ im e, im.code = o.code → MemWF im → Layout im → Entry q im e → Safe im e := by
   unfold checkArm64ObjectStatus at ok
   split at ok
   · rename_i f p o c hp hc
@@ -156,33 +276,37 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
     if cert.extract 0 4 != "A6C1".toUTF8 then return "arm64 wire decode: malformed A6C1 header"
     if let some (n,r) := WireReader.u32.run ⟨cert,4⟩ then
       let mut reader := r
-      for pc in [:min n.toNat 4096] do
+      for pc in [:min (n &&& 0x7fffffff).toNat 16384] do
         let some (w,next) := WireReader.u32.run reader | break
-        if (decodeArm64Word w).isNone then
+        if (decodeArm64Word w).isNone && w != 0x94000000 && w &&& 0xffffffe0 != 0x90000000 then
           return s!"arm64 A6C1 proc '{p.name}', PC {pc}: unsupported instruction word {w}"
         reader := next
     return s!"arm64 wire decode: malformed A6C1 for '{p.name}'"
-  if !entrySymbol p o then return s!"arm64 entry mismatch: expected sole export '{p.name}' at byte 0"
+  if !entrySymbol p o then return s!"arm64 entry mismatch: symbols or ABI for '{p.name}'"
   if !verifyObject f o object then
     let some bytes := canonical f o | return "arm64 object: invalid symbol or section layout"
     for i in [:max bytes.size object.size] do
       if bytes[i]? != object[i]? then return s!"arm64 object '{p.name}' differs at byte {i}"
     return "arm64 object parse or instruction correspondence failed"
-  let g := inferGraph p c o.code (8 * o.code.size + 1) [] [node c 0 {}]
-  for n in g.reverse do
-    let loc := s!"arm64 proc '{p.name}', PC {n.1}"
-    let some i := o.code[n.1]? | return loc ++ ": control flow outside code"
-    if ¬ Backed n.2 then return loc ++ ": callee-saved register not backed up"
-    let some next := inspect p c o.code n | do
-      let op := (((reprStr i).replace "MallowCert.Arm64.Arm64Insn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
-      let reason := match i with
-        | .ret => "unbalanced stack or callee-saved registers"
-        | .mem .. | .ldrQ .. | .strQ .. => "memory bounds or permission not proven"
-        | .alu .udiv .. | .alu .sdiv .. => "division guard not proven"
-        | .stp .. | .ldp .. | .addImm .. => "stack budget, alignment or register preservation failed"
-        | _ => "invalid control flow or register transfer"
-      return s!"{loc} ({op}): {reason}"
-    if !next.all (fun k => decide (k ∈ g)) then return loc ++ ": successor missing from inferred graph"
+  for p in policies p o do
+    if !zeroedPrologue p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
+    if checkProc p c o.code then continue
+    let g := inferGraph p c o.code (8 * o.code.size + 1) [] [node c p.start {}]
+    for n in g.reverse do
+      let loc := s!"arm64 proc '{p.name}', PC {n.1}"
+      let some i := o.code[n.1]? | return loc ++ ": control flow outside code"
+      if ¬ Backed n.2 then return loc ++ ": callee-saved register not backed up"
+      let some next := inspect p c o.code n | do
+        let op := (((reprStr i).replace "MallowCert.Arm64.Arm64Insn." "").takeWhile (fun c : Char => !c.isWhitespace)).toString
+        let reason := match i with
+          | .ret => "unbalanced stack or callee-saved registers"
+          | .mem .. | .memF .. | .ldrQ .. | .strQ .. => "memory bounds, initialization or permission not proven"
+          | .bl .. => "invalid call target, stack budget or overlapping memory grants"
+          | .alu .udiv .. | .alu .sdiv .. => "division guard not proven"
+          | .stp .. | .ldp .. | .addImm .. => "stack budget, alignment or register preservation failed"
+          | _ => "invalid control flow or register transfer"
+        return s!"{loc} ({op}): {reason}"
+      if !next.all (fun k => decide (k ∈ g)) then return loc ++ ": successor missing from inferred graph"
   return s!"arm64 proc '{p.name}': entry invariant missing"
 
 end MallowCert.Arm64

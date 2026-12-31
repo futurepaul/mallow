@@ -63,3 +63,196 @@ test "wasm32 rejects an out-of-bounds load even with a matching certificate" {
         assert mallow.verify.mach_check_error(bad).contains("memory bounds or permission")
     }
 }
+
+// Preserve both body length and Wasm typing. Repin the independent MWC
+// body too, so rejection must come from checking the decoded program.
+priv fn corrupt_wasm_debit(mut bytes: Vec<u8>, increment: bool) {
+    for i in 0..bytes.len() - 6 {
+        if bytes[i] == 0x20 && bytes[i+2] == 0x42 && bytes[i+3] == 1 && bytes[i+4] == 0x7D
+            && bytes[i+5] == 0x21 && bytes[i+1] == bytes[i+6] {
+            if increment { bytes[i+4] = 0x7C }
+            else {
+                let noop: Vec<u8> = [0x42, 0, 0x1A, 0x41, 0xC0, 0, 0x1A]
+                for j in 0..7 { bytes[i+j] = noop[j] }
+            }
+            return
+        }
+    }
+    assert false
+}
+
+test "wasm32 bounded leaf checks loop fuel in the actual object and runs in V8" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target wasm32;
+            export bounded(fuel) proc spin(out: mut slice<u32>, fuel: u64) -> u64 {
+                lease i: u64 = 0;
+                while true {
+                    if i < out.len { out[i] = u32(i + 1); }
+                    i += 1;
+                }
+                return 99;
+            }
+            export bounded(fuel) proc nine(out: mut slice<u32>, fuel: u64) -> u64 {
+                slot tmp: [u64; 2];
+                lease n: u64 = 0;
+                for i in 0..9 {
+                    n += 1;
+                    if i < out.len { out[i] = u32(n); }
+                    tmp[0] = n;
+                }
+                return tmp[0];
+            }
+            export bounded(fuel) proc nested(fuel: u64) -> u64 {
+                lease n: u64 = 0;
+                for i in 0..3 { for j in 0..2 { n += 1; } }
+                return n;
+            }
+            export bounded(fuel) proc echo(fuel: u64) -> u64 { return fuel; }
+            export bounded(fuel) proc read(xs: slice<u32>, fuel: u64) -> u32 {
+                slot tmp: [u32; 2];
+                tmp[0] = xs[0];
+                return tmp[0];
+            }
+            """, .Some(.Wasm32))
+        assert c.diags.is_empty() && c.ir.procs[0].fuel_reg() == .Some(2)
+        let a = match emit_wasm_artifact(c.ir) {
+            .Ok(result) => result
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); assert false; return }
+        }
+        let status = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+        if !(status is .Ok) { std.sys.Stdio.eprintln(mallow.verify.mach_check_error(status)) }
+        assert status is .Ok && a.policy[3] == 2
+        for inc in [false, true] {
+            let bytes = a.wasm.clone()
+            let cert = a.cert.clone()
+            corrupt_wasm_debit(mut bytes, inc)
+            corrupt_wasm_debit(mut cert, inc)
+            let bad = mallow.verify.check_wasm_object_inproc(a.policy, cert, bytes)
+            assert bad is .Rejected && mallow.verify.mach_check_error(bad).contains("fuel")
+        }
+        let tmp = std.r#test.TempDir.with_prefix("mw_wasm_fuel_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/bounded.wasm"
+        std.sys.Fs.write(path, a.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const assert = require('node:assert/strict');
+            const bytes = require('node:fs').readFileSync(process.argv[1]);
+            const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+            const words = new Uint32Array(e.memory.buffer, 4092, 102);
+            const guard = 0xdeadbeef;
+            function check(name, fuel, expected, written) {
+              words.fill(guard);
+              const result = e[name](4096,100,fuel);
+              assert.equal(result,expected);
+              for (let i=0;i<words.length;i++)
+                assert.equal(words[i],i>0 && i<=written ? i : guard);
+              console.log(name, fuel, result, written, 'words, canaries OK');
+            }
+            for (const f of [0n,5n,100n]) check('spin',f,0n,Number(f));
+            for (const f of [8n,9n,10n]) check('nine',f,f<9n ? 0n : 9n,Number(f<9n ? f : 9n));
+            for (let i=0;i<70000;i++) assert.equal(e.nine(4096,0,0n),0n);
+            assert.equal(e.nine(4096,0,9n),9n);
+            assert.equal(e.nested(8n),0n);
+            assert.equal(e.nested(9n),6n);
+            assert.equal(e.echo(-1n),-1n);
+            for (let i=0;i<70000;i++) assert.equal(e.read(4096,0,1n),0);
+            assert.equal(e.read(4096,1,1n),1);
+            console.log('WASM_FUEL_OK',process.version,process.versions.v8);
+            """, path]
+        node.timeout_ns = 15_000_000_000
+        let live = std.sys.Process.run(node)?
+        std.sys.Stdio.eprintln(live.stdout)
+        if !live.stderr.is_empty() { std.sys.Stdio.eprintln(live.stderr) }
+        assert live.stdout.contains("WASM_FUEL_OK")
+    }
+}
+
+test "wasm32 volatile grants select shared linear memory and reject invalid MWP rows" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target wasm32;
+            export proc sample(x: u64, s: slice<u8>) -> u64 {
+                if s.len > 0 { return x + u64(s[0]) + u64(s[0]); }
+                return x;
+            }
+            """, .Some(.Wasm32))
+        assert c.diags.is_empty()
+        let .Ok(legacy) = emit_wasm_artifact(c.ir) else { assert false; return }
+        let .Ok(empty) = emit_wasm_volatile([c.ir.clone()], Map.new()) else { assert false; return }
+        assert legacy.policy == empty.policy && legacy.policy[3] == 1 && legacy.wasm == empty.wasm
+        let shared: Map<str,u64> = Map.new()
+        shared.insert("sample", 2)
+        let .Ok(a) = emit_wasm_volatile([c.ir.clone()], shared) else { assert false; return }
+        assert a.policy[3] == 2 && a.cert == legacy.cert
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm) is .Ok
+        assert mallow.verify.check_wasm_object_inproc(a.policy, a.cert, legacy.wasm) is .Rejected
+        for n in 0..a.policy.len() {
+            assert mallow.verify.check_wasm_object_inproc(a.policy.slice(0, n), a.cert, a.wasm) is .ParseError
+        }
+        let invalid = a.policy.clone()
+        invalid[invalid.len() - 1] = 0
+        assert mallow.verify.check_wasm_object_inproc(invalid, a.cert, a.wasm) is .ParseError
+        shared.insert("sample", 1)
+        assert emit_wasm_volatile([c.ir.clone()], shared) is .Err
+        let tmp = std.r#test.TempDir.with_prefix("mw_wasm_shared_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/shared.wasm"
+        std.sys.Fs.write(path, a.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const assert = require('node:assert/strict');
+            const bytes = require('node:fs').readFileSync(process.argv[1]);
+            const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+            assert(e.memory.buffer instanceof SharedArrayBuffer);
+            const u8 = new Uint8Array(e.memory.buffer);
+            for (let i=0;i<256;i++) {
+              Atomics.store(u8,4096,i);
+              assert.equal(e.sample(3n,4096,1),3n+2n*BigInt(i));
+            }
+            const {Worker} = require('node:worker_threads');
+            const sync = new Int32Array(new SharedArrayBuffer(4));
+            const writer = new Worker(`
+                const {workerData} = require('node:worker_threads');
+                const bytes = new Uint8Array(workerData.buffer);
+                const control = workerData.sync;
+                Atomics.store(control,0,1);
+                Atomics.notify(control,0);
+                let n=0;
+                while (Atomics.load(control,0)) Atomics.store(bytes,4096,n++);
+            `, {eval:true,workerData:{buffer:u8.buffer,sync}});
+            assert.notEqual(Atomics.wait(sync,0,0,5000),'timed-out');
+            for (let i=0;i<50000;i++) {
+              const sum = e.sample(3n,4096,1);
+              assert(sum>=3n && sum<=513n);
+            }
+            Atomics.store(sync,0,0);
+            assert.equal(u8[4095],0);
+            assert.equal(u8[4097],0);
+            writer.on('exit',code => {assert.equal(code,0); console.log('WASM_SHARED_OK');});
+            """, path]
+        node.timeout_ns = 15_000_000_000
+        let live = std.sys.Process.run(node)?
+        std.sys.Stdio.eprintln(live.stdout)
+        if !live.stderr.is_empty() { std.sys.Stdio.eprintln(live.stderr) }
+        assert live.stdout.contains("WASM_SHARED_OK")
+    }
+}
+
+test "wasm32 bounded rejects non-leaf procedures, unsafe blocks and contracts" {
+    for source in [
+        "proc g() {} export bounded(f) proc bad(f:u64) { g(); }",
+        "export bounded(f) proc bad(f:u64) { unsafe { nop; } }",
+        "export bounded(f) proc bad(f:u64) requires f > 0 {}",
+        "export bounded(f) proc bad(f:u64) -> u64 ensures ret > 0 { return f; }",
+        "export bounded(f) proc bad(f:u64) { f += 1; }",
+        "export bounded(f) proc bad(f:u32) {}"
+    ] {
+        let bad = mallow.ir.compile_to_ir("target wasm32; $source", .Some(.Wasm32))
+        assert !bad.diags.is_empty()
+    }
+    // Non-exported preconditions do survive lowering. Fail at emission.
+    let hidden = mallow.ir.compile_to_ir("target wasm32; bounded(f) proc bad(f:u64) requires f > 0 {}", .Some(.Wasm32))
+    assert hidden.diags.is_empty() && emit_wasm_artifact(hidden.ir) is .Err
+}

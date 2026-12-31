@@ -38,6 +38,7 @@ priv struct WasmProcCtx {
     extra_locals: Vec<mallow.isa.WasmValType>
     pc_local: u32
     fp_local: u32
+    fuel: Option<u32>
     slot_offsets: Vec<u32>
     ret_ty: Option<mallow.isa.WasmValType>
     error: str = ""
@@ -225,6 +226,12 @@ pub fn emit_wasm_artifact(ir: mallow.ir.IrModule) -> Result<WasmArtifact, str> {
 /// cross-module handle delegation. Only the root's exports stay visible.
 /// Unreached procedures of the other modules are dropped.
 pub fn emit_wasm_linked(modules: Vec<mallow.ir.IrModule>) -> Result<WasmArtifact, str> {
+    emit_wasm_volatile(modules, Map.new())
+}
+
+/// Masks use source parameter order, independently of Wasm ABI flattening.
+/// Only explicitly selected export handles are shared with other workers.
+pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64>) -> Result<WasmArtifact, str> {
     let link = match wasm_link(modules) {
         .Ok(l) => l
         .Err(reason) => return .Err(reason)
@@ -256,6 +263,40 @@ pub fn emit_wasm_linked(modules: Vec<mallow.ir.IrModule>) -> Result<WasmArtifact
         statics: link.data.map { d => mallow.verify.WasmStatic { global: d.global, addr: d.addr } }
         static_ids: link.data_ids.clone()
     })
+    // MWP v2 appends a row per body. Change the version up front so
+    // truncation can never silently remove fuel or volatile permissions.
+    let share_memory = false
+    if !shared.is_empty() || link.funcs.any({ f => f.pr.fuel_reg().is_some() }) {
+        policy[3] = 2
+        let used = 0u64
+        for f in link.funcs {
+            let fuel = if f.pr.fuel_reg() is .Some(k) { k.to_u32() + 1 } else { 0u32 }
+            write_uleb128(mut policy, fuel)
+            let bases: Vec<u32> = []
+            if f.visible && shared.get_cloned(f.pr.name) is .Some(mask) {
+                used += 1
+                let args = f.pr.abi_params
+                if mask == 0 || args.len() > 64 || (args.len() < 64 && (mask >> args.len()) != 0) {
+                    return .Err("invalid wasm32 volatile parameter mask for '${f.pr.name}'")
+                }
+                let base = 0u32
+                for j in 0..args.len() {
+                    let ty = args[j].ty
+                    if mask & (1u64 << j) != 0 {
+                        if !(ty is .Slice { .. } | .Ptr { .. } | .Pool { .. }) {
+                            return .Err("volatile requires a pointer, pool or slice")
+                        }
+                        bases.push(base)
+                        share_memory = true
+                    }
+                    base += mallow.isa.wasm_param_types(ty).len().to_u32()
+                }
+            }
+            write_uleb128(mut policy, bases.len().to_u32())
+            for base in bases { write_uleb128(mut policy, base) }
+        }
+        if used != shared.len() { return .Err("unknown wasm32 volatile export") }
+    }
     let out: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
 
     // Section 1: Type section
@@ -277,8 +318,9 @@ pub fn emit_wasm_linked(modules: Vec<mallow.ir.IrModule>) -> Result<WasmArtifact
     // Section 5: Memory section (1 linear memory, min 16 pages = 1 MiB)
     let mem_sec: Vec<u8> = []
     write_uleb128(mut mem_sec, 1)
-    mem_sec.push(0x00u8)
+    mem_sec.push(if share_memory { 3u8 } else { 0u8 })
     write_uleb128(mut mem_sec, min_pages)
+    if share_memory { write_uleb128(mut mem_sec, min_pages) } // fixed shared memory
     write_wasm_section(mut out, 5, mem_sec)
 
     // Section 6: Global section (global 0 = mutable i32 shadow stack pointer initialized to `stack_top`)
@@ -420,6 +462,16 @@ priv fn emit_wasm_proc_body(
     let pc_local = next_local
     next_local += 1
     extra_locals.push(.I32)
+    let fuel: Option<u32> = .None
+    if pr.fuel_reg().is_some() {
+        if pr.kind is .Unsafe || pr.has_unsafe_block || !pr.requires_preds.is_empty() || !pr.ensures_preds.is_empty()
+            || pr.ops.any({ op => op is .Call { .. } | .ViewCall { .. } | .IoSubmit { .. } | .IoReclaim { .. } }) {
+            return .Err("bounded requires a safe leaf without calls, requires or ensures")
+        }
+        fuel = .Some(next_local)
+        next_local += 1
+        extra_locals.push(.I64)
+    }
     let fp_local = next_local
     next_local += 1
     extra_locals.push(.I32)
@@ -464,9 +516,15 @@ priv fn emit_wasm_proc_body(
         extra_locals
         pc_local
         fp_local
+        fuel
         slot_offsets
         ret_ty: mallow.isa.wasm_scalar_type(pr.ret_ty)
         body: []
+    }
+
+    if pr.fuel_reg() is .Some(param) {
+        wasm_local(mut ctx, 0x20, param.to_u32())
+        wasm_local(mut ctx, 0x21, fp_local - 1)
     }
 
     // Normalize narrow entry parameters (`u8`/`i8`/`u16`/`i16`) against untrusted JS callers
@@ -529,7 +587,8 @@ priv fn emit_wasm_proc_body(
         ctx.body.push(0x72u8) // i32.or
         ctx.body.push(0x04u8) // if (void)
         ctx.body.push(0x40u8)
-        ctx.body.push(0x00u8) // unreachable
+        if fuel.is_some() { wasm_zero_return(mut ctx, false) }
+        else { ctx.body.push(0x00u8) } // unreachable
         ctx.body.push(0x0Bu8) // end if
         ctx.body.push(0x20u8) // local.get $fp
         write_uleb128(mut ctx.body, fp_local)
@@ -548,7 +607,9 @@ priv fn emit_wasm_proc_body(
     }
 
     let nb = pr.blocks.len()
-    if nb == 1 {
+    if fuel is .Some(counter) && nb > 1 {
+        emit_wasm_bounded(mut ctx, counter, elided)
+    } else if nb == 1 {
         emit_wasm_block_ops(mut ctx, 0, elided)
     } else if nb > 1 {
         // Constant-depth (depth=2) structured loop/if dispatcher — 100% valid Wasm 1.0 for ANY CFG!
@@ -589,10 +650,26 @@ priv fn emit_wasm_proc_body(
     .Ok(full)
 }
 
+priv fn wasm_release_frame(mut ctx: WasmProcCtx) {
+    if ctx.pr.slot_frame_bytes == 0 { return }
+    ctx.body.push(0x01u8)
+    wasm_local(mut ctx, 0x20, ctx.fp_local)
+    write_i32_const(mut ctx.body, ctx.pr.slot_frame_bytes.to_i32())
+    ctx.body.push(0x6Au8)
+    wasm_local(mut ctx, 0x24, 0)
+}
+
+priv fn wasm_zero_return(mut ctx: WasmProcCtx, entered: bool) {
+    if ctx.ret_ty is .Some(rt) { wasm_word_const(mut ctx, rt is .I64, 0) }
+    if entered { wasm_release_frame(mut ctx) }
+    ctx.body.push(0x0Fu8)
+}
+
 priv fn wasm_trap_if(mut ctx: WasmProcCtx) {
     ctx.body.push(0x04u8) // if (void)
     ctx.body.push(0x40u8)
-    ctx.body.push(0x00u8) // unreachable
+    if ctx.fuel.is_some() { wasm_zero_return(mut ctx, true) }
+    else { ctx.body.push(0x00u8) } // unreachable
     ctx.body.push(0x0Bu8)
 }
 
@@ -927,7 +1004,81 @@ priv fn emit_wasm_block_ops(mut ctx: WasmProcCtx, bi: u64, elided: Set<u64>) {
     }
 }
 
-priv fn emit_wasm_block_edges(mut ctx: WasmProcCtx, bi: u64) {
+// Cut the CFG at iteration entries, not at tests or arbitrary jumps.
+// The remaining DAG runs in topological order. Its initial pass stops at
+// the first iteration. Subsequent passes start with exactly one debit.
+priv fn wasm_iteration(label: str) -> bool {
+    label == "for_body" || label == "while_body" || label == "loop_head"
+}
+
+priv fn emit_wasm_bounded(mut ctx: WasmProcCtx, counter: u32, elided: Set<u64>) {
+    let nb = ctx.pr.blocks.len()
+    let degree = Vec.filled(nb, 0u64)
+    for edge in ctx.pr.edges {
+        let dst = edge.to.idx.to_u64()
+        if !wasm_iteration(ctx.pr.blocks[dst].label) { degree[dst] += 1 }
+    }
+    let order: Vec<u64> = []
+    let loops = false
+    for i in 0..nb {
+        if degree[i] == 0 { order.push(i) }
+        if wasm_iteration(ctx.pr.blocks[i].label) { loops = true }
+    }
+    let cursor = 0u64
+    while cursor < order.len() {
+        for edge in ctx.pr.edges {
+            if edge.from.idx.to_u64() != order[cursor] { continue }
+            let dst = edge.to.idx.to_u64()
+            if wasm_iteration(ctx.pr.blocks[dst].label) { continue }
+            degree[dst] -= 1
+            if degree[dst] == 0 { order.push(dst) }
+        }
+        cursor += 1
+    }
+    if order.len() != nb { ctx.error = "unmetered cycle in bounded control flow"; return }
+
+    // $pc is a fresh zero-initialized local. Forward edges update it and
+    // fall through. Only starting another iteration can jump backwards.
+    for repeat_pass in [false, true] {
+        if repeat_pass {
+            if !loops { break }
+            ctx.body.push(0x03u8); ctx.body.push(0x40u8)
+            wasm_local(mut ctx, 0x20, counter)
+            ctx.body.push(0x50u8)
+            ctx.body.push(0x04u8); ctx.body.push(0x40u8)
+            wasm_zero_return(mut ctx, true)
+            ctx.body.push(0x0Bu8)
+            wasm_local(mut ctx, 0x20, counter)
+            wasm_word_const(mut ctx, true, 1)
+            ctx.body.push(0x7Du8)
+            wasm_local(mut ctx, 0x21, counter)
+        }
+        for bi in order {
+            if !repeat_pass && wasm_iteration(ctx.pr.blocks[bi].label) { continue }
+            wasm_local(mut ctx, 0x20, ctx.pc_local)
+            write_i32_const(mut ctx.body, bi.to_i32())
+            ctx.body.push(0x46u8)
+            ctx.body.push(0x04u8); ctx.body.push(0x40u8)
+            emit_wasm_block_ops(mut ctx, bi, elided)
+            emit_wasm_block_edges(mut ctx, bi, repeat_pass)
+            ctx.body.push(0x0Bu8)
+        }
+        if repeat_pass { ctx.body.push(0x0Bu8) }
+    }
+    wasm_zero_return(mut ctx, true)
+}
+
+priv fn wasm_jump(mut ctx: WasmProcCtx, edge: mallow.ir.IrEdge, depth: u32, repeat_pass: bool) {
+    emit_wasm_edge_moves(mut ctx, edge.to.idx, edge.args)
+    write_i32_const(mut ctx.body, edge.to.idx.to_i32())
+    wasm_local(mut ctx, 0x21, ctx.pc_local)
+    if ctx.fuel.is_none() || (repeat_pass && wasm_iteration(ctx.pr.blocks[edge.to.idx.to_u64()].label)) {
+        ctx.body.push(0x0Cu8)
+        write_uleb128(mut ctx.body, depth)
+    }
+}
+
+priv fn emit_wasm_block_edges(mut ctx: WasmProcCtx, bi: u64, repeat_pass: bool = false) {
     let true_ei: Option<u64> = .None
     let false_ei: Option<u64> = .None
     let uncond_ei: Option<u64> = .None
@@ -947,31 +1098,24 @@ priv fn emit_wasm_block_edges(mut ctx: WasmProcCtx, bi: u64) {
         emit_wasm_truthy_i32(mut ctx, cv)
         ctx.body.push(0x04u8) // if (void)
         ctx.body.push(0x40u8)
-        emit_wasm_edge_moves(mut ctx, te.to.idx, te.args.clone())
-        write_i32_const(mut ctx.body, te.to.idx.to_i32())
-        ctx.body.push(0x21u8)
-        write_uleb128(mut ctx.body, ctx.pc_local)
-        ctx.body.push(0x0Cu8) // br 2 -> loop
-        write_uleb128(mut ctx.body, 2)
+        wasm_jump(mut ctx, te, 2, repeat_pass)
         if false_ei is .Some(fei) {
             let fe = ctx.pr.edges[fei]
-            ctx.body.push(0x05u8) // else
-            emit_wasm_edge_moves(mut ctx, fe.to.idx, fe.args.clone())
-            write_i32_const(mut ctx.body, fe.to.idx.to_i32())
-            ctx.body.push(0x21u8)
-            write_uleb128(mut ctx.body, ctx.pc_local)
-            ctx.body.push(0x0Cu8) // br 2 -> loop
-            write_uleb128(mut ctx.body, 2)
+            if ctx.fuel.is_some() {
+                // A taken edge already changed the PC or restarted the loop.
+                // Keep every other branch in the metered subset forward-only.
+                ctx.body.push(0x0Bu8)
+                wasm_local(mut ctx, 0x20, ctx.pc_local)
+                write_i32_const(mut ctx.body, bi.to_i32())
+                ctx.body.push(0x46u8)
+                ctx.body.push(0x04u8); ctx.body.push(0x40u8)
+            } else { ctx.body.push(0x05u8) }
+            wasm_jump(mut ctx, fe, 2, repeat_pass)
         }
         ctx.body.push(0x0Bu8) // end if
     } else if uncond_ei is .Some(uei) {
         let ue = ctx.pr.edges[uei]
-        emit_wasm_edge_moves(mut ctx, ue.to.idx, ue.args.clone())
-        write_i32_const(mut ctx.body, ue.to.idx.to_i32())
-        ctx.body.push(0x21u8)
-        write_uleb128(mut ctx.body, ctx.pc_local)
-        ctx.body.push(0x0Cu8) // br 1 -> loop
-        write_uleb128(mut ctx.body, 1)
+        wasm_jump(mut ctx, ue, 1, repeat_pass)
     }
 }
 
@@ -1707,10 +1851,8 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
             if is_static { return }
             emit_wasm_truthy_i32(mut ctx, cond.idx)
             ctx.body.push(0x45u8) // i32.eqz
-            ctx.body.push(0x04u8) // if (void)
-            ctx.body.push(0x40u8)
-            ctx.body.push(0x00u8) // unreachable
-            ctx.body.push(0x0Bu8) // end
+            if ctx.fuel.is_some() { ctx.error = "bounded cannot trap on an unproved assertion"; return }
+            wasm_trap_if(mut ctx)
         }
         .Return { value } => {
             if ctx.ret_ty is .Some(rt) {
@@ -1734,13 +1876,7 @@ priv fn emit_wasm_op(mut ctx: WasmProcCtx, op: mallow.ir.IrOp) {
                     }
                 }
             }
-            if ctx.pr.slot_frame_bytes > 0 {
-                ctx.body.push(0x01u8) // checked frame release
-                ctx.body.push(0x20u8); write_uleb128(mut ctx.body, ctx.fp_local)
-                write_i32_const(mut ctx.body, ctx.pr.slot_frame_bytes.to_i32())
-                ctx.body.push(0x6Au8)
-                ctx.body.push(0x24u8); write_uleb128(mut ctx.body, 0)
-            }
+            wasm_release_frame(mut ctx)
             ctx.body.push(0x0Fu8) // return
         }
         .ViewCall { callee, args } => {

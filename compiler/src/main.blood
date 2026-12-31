@@ -562,8 +562,16 @@ priv enum VerifiedArtifact {
     Ptx(str)
 }
 
-priv fn verify_target_artifact(ir: mallow.ir.IrModule, macho: bool) -> Result<VerifiedArtifact, str>
+// Root module first. Other targets resolve cross-module calls at link time.
+priv fn link_order(modules: Vec<mallow.verify.WorkspaceModuleResult>, root: u64) -> Vec<mallow.ir.IrModule> {
+    let irs = [modules[root].ir.clone()]
+    for i in 0..modules.len() { if i != root { irs.push(modules[i].ir.clone()) } }
+    irs
+}
+
+priv fn verify_target_artifact(modules: Vec<mallow.ir.IrModule>, macho: bool) -> Result<VerifiedArtifact, str>
     needs { mallow.verify.MwCert } {
+    let ir = modules[0]
     match ir.target {
         .Arm64 => {
             let format: mallow.emit.Arm64Format = if macho { .MachO64 } else { .Elf64 }
@@ -573,7 +581,7 @@ priv fn verify_target_artifact(ir: mallow.ir.IrModule, macho: bool) -> Result<Ve
             .Ok(.Binary(move bytes))
         }
         .Wasm32 => {
-            let a = match mallow.emit.emit_wasm_artifact(ir) {
+            let a = match mallow.emit.emit_wasm_linked(modules) {
                 .Ok(data) => data
                 .Err(message) => return .Err(message)
             }
@@ -594,8 +602,9 @@ priv fn verify_target_artifact(ir: mallow.ir.IrModule, macho: bool) -> Result<Ve
     }
 }
 
-priv fn check_target_artifact(ir: mallow.ir.IrModule, path: str) -> bool needs { mallow.verify.MwCert, std.sys.Stdio } {
-    match verify_target_artifact(ir, false) {
+priv fn check_target_artifact(modules: Vec<mallow.ir.IrModule>, path: str) -> bool needs { mallow.verify.MwCert, std.sys.Stdio } {
+    let ir = modules[0]
+    match verify_target_artifact(modules, false) {
         .Ok(_) => {
             write_stdout("LEAN CERTIFIED (${ir.target.name()}): $path\n")
             true
@@ -705,7 +714,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
                     }
                 } else if m.ir.target is .Ptx && !paths.contains(m.path) && !m.ir.procs.any({ pr => pr.kind is .Gpu }) {
                     // Import-only helper module: its inline procs are certified inside each importing GPU kernel.
-                } else if !check_target_artifact(m.ir, m.path) { valid = false }
+                } else if !check_target_artifact(link_order(ws.modules, m.module_id.to_u64()), m.path) { valid = false }
             }
         }
         if !valid { return 1 }
@@ -1227,7 +1236,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs
     }
 
     let text: str = if !(ir.target is .X86_64) && eff_emit != "gas" {
-        match verify_target_artifact(ir, eff_emit == "macho") {
+        match verify_target_artifact(link_order(ws.modules, 0), eff_emit == "macho") {
             .Err(message) => {
                 std.sys.Stdio.eprintln("error[E0701]: $path: $message")
                 return 1
@@ -1251,7 +1260,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.Fs
     } else if ir.target is .Arm64 {
         // The listing has no object of its own. Lean must accept the ELF64
         // object lowered from the same IR before any text is printed.
-        if verify_target_artifact(ir, false) is .Err(message) {
+        if verify_target_artifact([ir.clone()], false) is .Err(message) {
             std.sys.Stdio.eprintln("error[E0701]: $path: $message")
             return 1
         }

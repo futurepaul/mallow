@@ -25,7 +25,9 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
   let m := x 16
   let imm := BitVec.ofNat 12 (bits 10)
   let off := Offset.scaled imm
+  let index := Offset.index m (bits 12 % 2 == 1)
   let delta := BitVec.ofNat 19 (bits 5)
+  let shift := fun (op : Alu) (k : Nat) => Arm64Insn.shiftImm op w d n (BitVec.ofNat 6 k)
   -- Prefer MOV over ORR with XZR and ADD over its shifted-by-zero
   -- alias so the abstract transfer keeps the most precise facts.
   let basic : List Arm64Insn := [
@@ -40,7 +42,7 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
     .addImm true w (g 0) (g 5) imm, .addImm false w (g 0) (g 5) imm,
     .b (BitVec.ofNat 26 word.toNat), .bCond (cc word.toNat) delta,
     .cbz w d delta, .cbnz w d delta, .ldrQ (v 0) (g 5) off, .strQ (v 0) (g 5) off]
-  let alu := [Alu.sub,.and,.orr,.eor,.mul,.udiv,.sdiv,.lsl,.lsr,.asr]
+  let alu := [Alu.sub,.and,.orr,.eor,.mul,.umulh,.udiv,.sdiv,.lsl,.lsr,.asr]
   let ext := [Ext.uxtb,.uxth,.sxtb,.sxth,.sxtw]
   let mem := [Access.ldr .w64,.ldr .w32,.str .w64,.str .w32,.ldrb,.strb,.ldrh,.strh,.ldrsb,.ldrsh,.ldrsw]
   let neon := [Neon.add16b,.add4s,.fadd4s,.fmin4s,.fmax4s,.fmul4s,.fmla4s]
@@ -48,6 +50,7 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
     let unary := [FPUnary.mov,.neg,.sqrt,.floor,.ceil,.trunc,.convert]
     let binary := [ScalarFP.fadd,.fsub,.fmul,.fdiv,.fmin,.fmax]
     [.memF fw false (v 0) (g 5) off,.memF fw true (v 0) (g 5) off,
+     .memF fw false (v 0) (g 5) index,.memF fw true (v 0) (g 5) index,
      .fp fw (v 0) (.select (v 5) (v 16) (cc (bits 12))),
      .fp fw (v 0) (.bits n),.fromF fw d (v 5),
      .fp fw (v 0) (.int true w n),.fp fw (v 0) (.int false w n),
@@ -56,7 +59,9 @@ def decodeArm64Word (word : UInt32) : Option Arm64Insn := Id.run do
      unary.map (fun op => .fp fw (v 0) (.unary op (v 5))) ++
      binary.map (fun op => .fp fw (v 0) (.binary op (v 5) (v 16)))
   let candidates := basic ++ alu.map (fun op => .alu op w d n m) ++
+    [shift .lsr (bits 16),shift .asr (bits 16),shift .lsl (w.bits - 1 - bits 10 % 64)] ++
     ext.map (fun op => .extend op d n) ++ mem.map (fun op => .mem op d (g 5) off) ++
+    mem.map (fun op => .mem op d (g 5) index) ++
     neon.map (fun op => .neon op (v 0) (v 5) (v 16)) ++ fp ++
     [.madd true w d n m (x 10),.madd false w d n m (x 10)] ++
     [BitOp.rbit,.rev16,.rev,.clz].map (fun op => .bitop op w d n) ++

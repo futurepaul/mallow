@@ -335,6 +335,7 @@ pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
     match x {
         .Alu { op: .Sub, w, d, n: .Xzr, m } => "neg ${w.reg(d)}, ${w.reg(m)}"
         .Alu { op, w, d, n, m } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}"
+        .ShiftImm { op, w, d, n, k } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}, #$k"
         .AddShift { w, d, n, m, shift } => "add ${w.reg(d)}, ${w.reg(n)}, ${w.reg(m)}, lsl #$shift"
         .AdjustSP { sub, m } => "${if sub { "sub" } else { "add" }} sp, sp, ${m.name64()}"
         .Mvn { w, d, n } => "mvn ${w.reg(d)}, ${w.reg(n)}"
@@ -682,6 +683,9 @@ priv fn asm_integer(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
     if len == 3 && p[2] == "#1" && (op == "and" || op == "eor") {
         asm_need(w is .W32)?
         return .BitOne { xor: op == "eor", d, n }
+    }
+    if len == 3 && p[2].starts_with("#") {
+        return .ShiftImm { op: asm_some(arm64_alu(op))?, w, d, n, k: asm_int(p[2], 0, 63)?.to_u32() }
     }
     let m = asm_reg_of(p[2], w)?
     if len == 3 { return .Alu { op: asm_some(arm64_alu(op))?, w, d, n, m } }

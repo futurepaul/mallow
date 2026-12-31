@@ -346,7 +346,7 @@ def closed (p : Arm64Policy) (code : Array Arm64Insn) (g : Graph) : Bool :=
     several, so a chain of branches costs linear instead of exponential space.
     A location with different values gets a ghost that keeps shared bounds. -/
 private def scalar : Value → Bool
-  | .ref _ | .lit _ | .plus .. | .derived .. => true
+  | .ref _ | .lit _ | .plus .. | .bits .. | .derived .. => true
   | _ => false
 
 private def locVal (a : Abs) : Loc → Value

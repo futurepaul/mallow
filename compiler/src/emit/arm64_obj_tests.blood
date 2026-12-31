@@ -126,7 +126,68 @@ test "arm64 direct corpus Clang word parity and Mach-O disassembly" {
             count += arm_parity(tmp.path(), emit_arm64_gas(c.ir), elf, mac)?
         }
         std.sys.Stdio.eprintln("A64 corpus $count identical words")
-        assert count == 1415
+        assert count == 488
+    }
+}
+
+priv fn arm_chain_source() -> str {
+    """
+    target arm64;
+    export proc chain_find(h: slice<u64>, first: u32, key: u64, most: u32) -> u32 {
+      lease at: u32 = first;
+      lease n: u32 = 0;
+      while n < most {
+        lease w: u64 = 0;
+        if u64(at) < h.len { w = h[at]; }
+        if (w >> 32) == key { return n; }
+        at = u32(w);
+        n += 1;
+      }
+      return n;
+    }
+    proc mix(x: u64) -> u64 { return x ^ 5; }
+    export proc mix_all(h: slice<u64>) -> u64 {
+      lease acc: u64 = 0;
+      for i in 0..h.len { acc += mix(h[i]); }
+      return acc;
+    }
+    """
+}
+
+test "arm64 lowering is one to one: a chain loop has no spill, no redundant move and no save" {
+    let c = mallow.ir.compile_to_ir(arm_chain_source(), .Some(.Arm64))
+    assert c.diags.is_empty()
+    for darwin in [false, true] {
+        let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), darwin)
+        let head = for l in code.labels { if l.1 == ".L_chain_find_bb1" { break l.0 } } else { 0u64 }
+        assert head > 0
+        let (adds, shifts, loads, words) = (0u32, 0u32, 0u32, 0u32)
+        for pc in 0..code.insns.len() {
+            match code.insns[pc] {
+                // A leaf with enough registers saves none and has no frame.
+                .Stp { .. } | .Ldp { .. } | .AdjustSP { .. } => assert false
+                .AddImm { sub, w, d, n, k } => { assert !sub && w is .W32 && d == n && !(d is .Sp) && k == 1; adds += 1 }
+                .ShiftImm { op, w, k, .. } => { assert op is .Lsr && w is .W64 && k == 32; shifts += 1 }
+                .Mem { op, n, off, .. } => {
+                    assert op is .Ldr { w: .W64 } && !(n is .Sp) && off is .Index { scaled: true, .. }
+                    loads += 1
+                }
+                // A 64-bit move only copies. None may run in the loop.
+                .Mov { w: .W64, d, n } => assert pc < head && d != n
+                .Mov { w: .W32, .. } => if pc >= head { words += 1 }
+                _ => {}
+            }
+        }
+        // `n += 1`, `w >> 32`, `h[at]` and `at = u32(w)` are one instruction each.
+        assert (adds, shifts, loads, words) == (1u32, 1u32, 1u32, 1u32)
+        assert code.insns.len() == 19
+
+        // Four values live across the call: base, length, index and sum.
+        let text = arm64_code(c.ir.index, c.ir.procs[2], Set.new(), Set.new(), darwin).text()
+        assert text.starts_with("  stp x19, x20, [sp, #-16]!\n  stp x21, x22, [sp, #-16]!\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n")
+        assert text.split("stp ").len() == 4 && text.split("ldp ").len() == 4
+        assert !text.contains("sub sp") && !text.contains("str ") && !text.contains("[sp, #0]")
+        assert text.split("ldr ").len() == 2
     }
 }
 
@@ -219,6 +280,16 @@ priv fn arm_matrix_code() -> Arm64Code {
     }
     c.push(.Vec8 { op: .Cnt, d: .V16, n: .V31 })
     c.push(.Vec8 { op: .Addv, d: .V31, n: .V16 })
+    c.push(.Alu { op: .Umulh, w: .W64, d: .X30, n: .X0, m: .X17 })
+    for op in [mallow.isa.Arm64Alu.Lsl, .Lsr, .Asr] {
+        for item in [(mallow.isa.Arm64Width.W32, 1u32), (.W32, 31), (.W64, 32), (.W64, 63)] {
+            c.push(.ShiftImm { op, w: item.0, d: .X19, n: .X29, k: item.1 })
+        }
+    }
+    let scaled: mallow.isa.Arm64Offset = .Index { reg: .X5, scaled: true }
+    c.push(.Mem { op: .Ldr { w: .W64 }, t: .X4, n: .X0, off: scaled })
+    c.push(.Mem { op: .Str { w: .W32 }, t: .X2, n: .X0, off: scaled })
+    c.push(.MemF { w: .W64, store: false, t: .V2, n: .X0, off: scaled })
     c.push(.Ldp { a: .X29, b: .X30 })
     c.push(.Ret)
     c
@@ -260,7 +331,7 @@ test "arm64 direct shifted ALU, memory, conditions, FP and NEON Clang word parit
         gas.push(code.text())
         let count = arm_parity(tmp.path(), gas, arm_elf(obj)?, arm_macho(obj)?)?
         std.sys.Stdio.eprintln("A64 instruction matrix $count identical words")
-        assert count == 195 && count == code.insns.len()
+        assert count == 211 && count == code.insns.len()
         // Printed displacements are the encoded ones, and the source parser
         // recovers every instruction from its printed form.
         let linked = code.link()?
@@ -281,6 +352,7 @@ test "arm64 direct invalid encodings fail closed" {
         // Fields wider than the instruction.
         .AddImm { sub: false, w: .W64, d: .X0, n: .X0, k: 4096 }, .CmpImm { w: .W64, n: .X0, k: 4096 },
         .AddShift { w: .W32, d: .X0, n: .X0, m: .X0, shift: 32 }, .AddShift { w: .W64, d: .X0, n: .X0, m: .X0, shift: 64 },
+        .ShiftImm { op: .Lsr, w: .W32, d: .X0, n: .X0, k: 32 }, .ShiftImm { op: .Lsl, w: .W64, d: .X0, n: .X0, k: 64 },
         .Movz { w: .W64, d: .X0, k: 1, hw: 4 }, .Movk { w: .W32, d: .X5, k: 1, hw: 2 },
         .Mem { op: .Ldrb, t: .X0, n: .X1, off: .Scaled { units: 4096 } },
         .Mem { op: .Ldrb, t: .X0, n: .X1, off: .Unscaled { bytes: 512 } },
@@ -293,6 +365,8 @@ test "arm64 direct invalid encodings fail closed" {
         .Mem { op: .Ldrb, t: .Sp, n: .X1, off: zero }, .Mem { op: .Ldrb, t: .X0, n: .Xzr, off: zero },
         .Mem { op: .Ldrb, t: .X0, n: .X1, off: .Index { reg: .Sp, scaled: false } },
         .Fp { w: .W64, d: .V0, expr: .Bits { n: .Sp } }, .Stp { a: .Sp, b: .X0 },
+        // Forms without an encoding.
+        .ShiftImm { op: .Mul, w: .W64, d: .X0, n: .X0, k: 3 }, .Alu { op: .Umulh, w: .W32, d: .X0, n: .X0, m: .X0 },
         // Architecturally unpredictable.
         .Ldp { a: .X0, b: .X0 }]
     for insn in bad {
@@ -304,7 +378,8 @@ test "arm64 direct invalid encodings fail closed" {
         "ldrb w0, [x1, ##1]", "ldr x0, [x1, #32768]", "ldur w1, [x2, #-257]", "add x1, x2, w3",
         "ldr q0, [sp, x2, lsl #3]", "cset x9, bad", "add v32.4s, v0.4s, v1.4s", "add v0.4s, v0.16b, v1.4s",
         "stp x0, x1, [x2, #-16]!", "ldr x0", "ldr x0, [x 1]", "mov x0, 5", "mov x0, w1", "tst x0, #0xff",
-        "uxtb x0, w1", "fmov d0, w1", "fadd s0, s1, d2", "adrp w0, sym", "madd x0, x1, x2", ".error unsupported"] {
+        "uxtb x0, w1", "fmov d0, w1", "fadd s0, s1, d2", "adrp w0, sym", "madd x0, x1, x2", ".error unsupported",
+        "lsl w0, w1, #32", "asr x0, x1, #64", "mul x0, x1, #3", "umulh w0, w1, w2"] {
         assert arm_reparse(line) is .None
     }
     let nop: mallow.isa.Arm64Insn = .Mov { w: .W64, d: .X0, n: .X0 }
@@ -328,6 +403,217 @@ test "arm64 direct invalid encodings fail closed" {
         (straight,"not a branch"), (text,"unsupported A64 instruction 'dmb ish'"), (far,"out of range")] {
         let result = try item.0.link()
         assert result is .Err(e) && e.message.contains(item.1)
+    }
+}
+
+// Raw statements in the source spelling. Clang reads the same words after
+// `[a + b]` becomes `[a, b]`.
+priv fn arm_raw_lines() -> Vec<str> {
+    let lines: Vec<str> = []
+    for text in ["""
+        mov x9, 0x180
+        mov x0, - 22
+        mov x4, -1
+        mov w3, -1
+        mov w3, 4294967295
+        mov x5, 0xffff0000
+        mov x5, 0xfffffffffffeffff
+        mov x5, 0x5555555555555555
+        mov w5, 0x00ff00ff
+        mov x5, 0x7ff0000000000000
+        mov x1, sp
+        mov sp, x9
+        mov w7, w8
+        mov x7, xzr
+        movz x3, 7, lsl 48
+        movn w3, 7, lsl 16
+        movk x2, 8, lsl 16
+        movk x9, 0x8000, lsl 48
+        add x9, sp, 48
+        add x0, x20, w0, sxtw
+        add x0, sp, x1
+        add sp, sp, x1, lsl 3
+        add w0, w1, w2, uxtb 2
+        add x0, x1, x2, lsr 63
+        add x0, x1, 4095
+        add x0, x1, 8192
+        add x0, x1, 3, lsl 12
+        add x0, x1, -5
+        adds x0, x1, x2
+        adds xzr, x1, 7
+        sub sp, sp, 32
+        sub x0, x0, 48
+        sub w0, w0, -48
+        subs w1, w2, w3, asr 31
+        cmp x4, 257
+        cmp x4, -1
+        cmp sp, 16
+        cmp w0, w1, uxth
+        cmp x0, w1, sxtw 3
+        cmp x0, x1, lsl 4
+        cmn x0, 1
+        cmn w0, 1
+        neg x0, x0
+        neg w0, w3, lsl 2
+        negs x0, x1
+        and x0, x0, 16383
+        and w0, w1, 0x80000001
+        and x0, x1, 0xfffffffffffffff0
+        and sp, x9, -16
+        ands x0, x1, 0xf0f0f0f0f0f0f0f0
+        orr x0, x1, 1
+        orr x0, x1, x2, ror 7
+        eor w0, w1, 3
+        eor x0, x1, x2, lsl 5
+        bic x0, x1, x2
+        orn w0, w1, w2
+        eon x0, x1, x2, asr 9
+        bics x0, x1, x2
+        tst x0, 7
+        tst x0, x1, lsl 2
+        mvn w0, w1
+        mvn x0, x1, lsr 3
+        lsl x20, x1, 2
+        lsl w1, w1, 31
+        lsr x1, x1, 12
+        asr w1, w1, 3
+        ror x1, x1, 63
+        lsl x0, x1, x2
+        ror w0, w1, w2
+        ubfx x0, x1, 3, 9
+        sbfx w0, w1, 0, 32
+        sxtb w0, w1
+        sxth x0, w1
+        sxtw x20, w0
+        uxtb w0, w1
+        uxth w0, w1
+        rbit x0, x1
+        rev w0, w1
+        rev x0, x1
+        rev16 w0, w1
+        rev32 x0, x1
+        clz w0, w1
+        cls x0, x1
+        mul x0, x1, x2
+        mneg w0, w1, w2
+        madd x0, x1, x2, x3
+        msub x13, x12, x11, x8
+        udiv x12, x8, x11
+        sdiv w1, w2, w3
+        umulh x0, x1, x2
+        smulh x0, x1, x2
+        umull x0, w1, w2
+        smull x0, w1, w2
+        csel x3, x3, xzr, ne
+        csinc w0, w1, w2, lo
+        csinv x0, x1, x2, mi
+        csneg x0, x1, x2, vs
+        cset w0, cs
+        csetm x0, ls
+        cinc x0, x1, gt
+        """, """
+        ldr w0, [x0]
+        ldr x9, [sp + 40]
+        str x9, [sp]
+        str xzr, [sp + 8]
+        str wzr, [x1 + 4]
+        ldrb w9, [x9 - 1]
+        ldrb w9, [x9, 4095]
+        ldrb w13, [x9 + x12]
+        ldrh w1, [x2 + 6]
+        ldrsb w1, [x2 + 6]
+        ldrsb x1, [x2]
+        ldrsh w1, [x2, w3, sxtw 1]
+        ldrsh x1, [x2 - 2]
+        ldrsw x1, [x2 + x3, lsl 2]
+        ldr x1, [x2, w3, uxtw]
+        ldr x1, [x2, x3, sxtx 3]
+        ldr x1, [x2 + 1]
+        ldr x1, [x2 + 32760]
+        strh w1, [x2 + x3]
+        str w1, [x2, - 256]
+        ldr x0, [x20], 8
+        strb w13, [x9], - 1
+        str x1, [sp, - 16]!
+        ldr w1, [x2 + 4]!
+        ldur x1, [x2 + 8]
+        sturb w1, [x2 - 3]
+        ldr q3, [x1 + 32]
+        str q31, [sp, - 32]!
+        ldr q3, [x1 + x2, lsl 4]
+        str d8, [sp, -16]!
+        ldr d8, [sp], 16
+        ldr s1, [x2 + 4]
+        stp x29, x30, [sp, - 16]!
+        ldp x29, x30, [sp], 16
+        stp x1, x2, [sp + 48]
+        stp w1, wzr, [x3 - 8]
+        ldp x1, x2, [x3]
+        ldp q1, q2, [x3 + 32]
+        stp d8, d9, [sp, - 32]!
+        blr x9
+        svc 0x80
+        brk 1
+        nop
+        dmb ish
+        dmb ishld
+        isb
+        """] {
+        for line in text.split("\n") { if !line.trim().is_empty() { lines.push(line.trim()) } }
+    }
+    lines
+}
+
+test "arm64 raw assembly of unsafe procedures equals Clang word for word and refuses the rest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_raw_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let none: Map<str, i64> = Map.new()
+        let lines = arm_raw_lines()
+        let gas = ".text\n"
+        let words: Vec<u32> = []
+        for line in lines {
+            gas.push("  ${line.replace(" + ", ", ").replace("- ", "-").replace(" -", ", -").replace(",,", ",")}\n")
+            let (word, label) = arm_raw_word(line, none) catch {
+                ElfEmitError { message } => { std.sys.Stdio.eprintln("$line: $message"); assert false; return }
+            }
+            assert label.is_empty()
+            words.push(word)
+        }
+        std.sys.write_text("$dir/raw.s", gas)?
+        let _ = mallow.verify.elf_tool("clang", ["--target=aarch64-linux-gnu", "-c", "$dir/raw.s", "-o", "$dir/raw.o"])?
+        let _ = mallow.verify.elf_tool("llvm-objcopy", ["--dump-section", ".text=$dir/raw.bin", "$dir/raw.o", "$dir/copy.o"])?
+        let bytes = std.sys.Fs.read("$dir/raw.bin")?
+        assert bytes.len() == lines.len() * 4
+        for i in 0..lines.len() {
+            let want = arm_text_word(bytes.view_of(), i)
+            if want != words[i] { std.sys.Stdio.eprintln("${lines[i]}: ${words[i]} instead of $want") }
+            assert want == words[i]
+        }
+        std.sys.Stdio.eprintln("raw A64 text: ${lines.len()} identical words")
+
+        // Constants and arithmetic on them.
+        let consts: Map<str, i64> = Map.new()
+        consts.insert("SIZE", 48)
+        for item in [("add x9, sp, SIZE", "add x9, sp, 48"), ("ldr x0, [sp + SIZE - 8]", "ldr x0, [sp + 40]"),
+            ("mov x0, SIZE * 2 + 1", "mov x0, 97"), ("sub x0, x0, #SIZE", "sub x0, x0, 48")] {
+            assert arm_raw_word(item.0, consts)? == arm_raw_word(item.1, none)?
+        }
+        for line in ["mov x0, 0x12345678", "mov x0, w1", "mov w0, 4294967296", "mov x0, SIZE", "mov x0, 1 2", "mov x0", "mov x0, 1, 2",
+            "mov xzr, sp", "add x0, x1, 4097", "add x0, x1, x2, ror 3", "add w0, w1, x2", "add x0, xzr, 1", "add x0, x1, sp",
+            "add x0, x1, w2", "add x0, x1, w2, uxtw 5", "add x0, x1, 1, lsl 3", "adds sp, sp, 1", "cmp xzr, 1", "and x0, x1, 5",
+            "and x0, x1, 0", "and sp, x1, x2", "bic x0, x1, 1", "tst sp, 1", "lsl x0, x1, 64", "lsr w0, w1, 32", "movz w0, 1, lsl 32",
+            "movk x0, 65536", "movk x0, 1, lsl 8", "ubfx x0, x1, 60, 5", "sxtw w0, w1", "uxtb x0, w1", "csel x0, x1, x2, zz",
+            "ldr x0, [w1]", "ldr x0, [xzr]", "ldr sp, [x0]", "ldr x0, [x1 + 32768]", "ldr x0, [x1 - 257]", "ldr x0, [x1 + x2, lsl 2]",
+            "ldr x0, [x1 + w2]", "ldr x0, [x1 + x2]!", "ldr x0, [x1 + 8], 8", "ldr x0, [x0], 8", "ldr x0, [x1], 256", "ldr x0, [x1, 8, 9]",
+            "ldrb x0, [x1]", "ldrsw w0, [x1]", "ldp x0, x0, [x1]", "ldp x0, w1, [x2]", "ldp x0, x1, [x2 + 4]", "ldp x0, x1, [x2 + 512]",
+            "ldp x1, x2, [x1], 16", "ldr x0, x1", "ldr x0, [x1", "ldr x0, []", "ldr q32, [x0]", "br x1", "bl f", "wat x0, x1", "wat", "mul x0, x1, w2",
+            "umulh w0, w1, w2", "neg x0, 1", ".error \"stop\""] {
+            let got: Option<(u32, str)> = try arm_raw_word(line, none)
+            if got.is_some() { std.sys.Stdio.eprintln("accepted '$line'") }
+            assert got.is_none()
+        }
     }
 }
 
@@ -438,22 +724,28 @@ test "arm64 direct QEMU find_byte, Paeth, sum_window, narrow ABI, csel, FP, NEON
     }
 }
 
-// The current loop lowering places i in x12. The inline block needs raw
-// register operands. Lean independently checks the lowered addresses and
-// rejects the same body under a read-only destination policy.
+// Inline assembly names raw registers. The parameters of a leaf procedure
+// keep their ABI registers, and no lease shares a register that the block
+// names. Lean independently checks the addresses and rejects the same body
+// under a read-only destination policy.
 priv fn arm_loop_source() -> str {
     """
     target arm64;
     export proc neon_loop(dst: u64, src: u64, blocks: u64) {
-        for i in 0..blocks {
-            <Unsafe>
-            add x16, x1, x12, lsl #4;
-            ldr q0, [x16];
-            add v1.16b, v0.16b, v0.16b;
-            add x16, x0, x12, lsl #4;
-            str q1, [x16];
-            </Unsafe>
-        }
+        <Unsafe>
+        movz x12, #0;
+        .Lneon_next:
+        cmp x12, x2;
+        b.hs .Lneon_done;
+        add x16, x1, x12, lsl #4;
+        ldr q0, [x16];
+        add v1.16b, v0.16b, v0.16b;
+        add x16, x0, x12, lsl #4;
+        str q1, [x16];
+        add x12, x12, #1;
+        b .Lneon_next;
+        .Lneon_done:
+        </Unsafe>
     }
     """
 }
@@ -1814,4 +2106,239 @@ test "arm64 large frame reuses disjoint spills across calls and branch joins" {
             }
             """)?
     }
+}
+
+priv fn arm_mixed(sources: Vec<str>, format: Arm64Format) -> Result<mallow.verify.MixedX86Build, CertError>
+    needs { std.sys.Stdio, mallow.verify.MwCert } {
+    let files: Vec<mallow.verify.WorkspaceSource> = []
+    for i in 0..sources.len() { files.push(mallow.verify.WorkspaceSource { path: if i == 0 { "root.mlw" } else { "leaf.mlw" }, src: sources[i].clone() }) }
+    let ws = mallow.verify.check_workspace_sources(files, .Some(.Arm64))
+    for detail in ws.error_details { std.sys.Stdio.eprintln(detail) }
+    assert ws.diags.is_empty()
+    build_mixed_arm64(mallow.verify.link_order(ws.modules, 0), format)
+}
+
+// What a module over a C library needs: calls with an argument on the stack,
+// callee-saved registers over calls, the address of private data, safe code.
+priv fn arm_mixed_leaf() -> str {
+    """
+    target arm64;
+    const BIAS = 0x10;
+    extern unsafe proc outside(a: x0 as u64, b: x1 as u64) -> x0 as i64 abi aapcs64;
+    rodata magic: [u8; 4] = [3, 1, 4, 1];
+    global hits: u64;
+    proc pick(i: u64) -> u64 { if i < 4 { return magic[i]; } return 0; }
+    export proc leaf(x: u64) -> u64 { return pick(x) + 1; }
+    unsafe proc bump() abi aapcs64 { x9 = &hits; ldr x10, [x9]; add x10, x10, 1; str x10, [x9]; ret; }
+    export unsafe proc raw_twice(a: x0 as u64) -> x0 as i64 abi aapcs64 {
+      slot more: [u8; 16];
+      mov x19, x0;
+      mov x9, BIAS;
+      str x9, [sp];
+      mov x1, 1;
+      bl outside;
+      sxtw x20, w0;
+      str d8, [sp + 8];
+      ldr d8, [sp];
+      mov x0, x19;
+      mov x1, 2;
+      bl outside;
+      cmn w0, 1;
+      b.eq .out;
+      bl bump;
+      add x0, x20, w0, sxtw;
+      ret;
+    .out:
+      mov x0, -22;
+      ret;
+    }
+    export unsafe proc raw_word(i: x0 as u64) -> x0 as u64 abi aapcs64 { mov x9, x0; x0 = &magic; ldrb w0, [x0 + x9]; }
+    export unsafe proc raw_hits() -> x0 as u64 abi aapcs64 { x0 = &hits; ldr x0, [x0]; ret; }
+    export unsafe proc raw_sum(n: x0 as u64) -> x0 as u64 abi aapcs64 {
+      mov x9, 0;
+    .out:
+      cbz x0, .done;
+      add x9, x9, x0;
+      sub x0, x0, 1;
+      b .out;
+    .done:
+      mov x0, x9;
+    }
+    """
+}
+
+@timeout(ms: 180000)
+test "arm64 allow-unsafe links certified and unsafe procedures into one ELF64 or Mach-O object" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_mixed_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let root = """
+            target arm64;
+            import "leaf.mlw";
+            rodata magic: [u8; 4] = [9, 9, 9, 9];
+            proc bump(x: u64) -> u64 { if x < 4 { return magic[x]; } return 0; }
+            export proc entry(x: u64) -> u64 { return leaf(x) + bump(0); }
+            export unsafe proc raw_safe(x: x0 as u64) -> x0 as u64 abi aapcs64 { bl entry; }
+            // The block finds y in x1. Leases keep clear of every other register
+            // it names, and x19 is saved.
+            export proc block(x: u64, y: u64) -> u64 {
+              lease a: u64 = x * 3;
+              <Unsafe>
+              add x1, x1, 1; mov x8, 7; mov x9, 7; mov x10, 7; mov x11, 7; mov x12, 7; mov x19, 7;
+              </Unsafe>
+              return a + y;
+            }
+            """
+        for format in [Arm64Format.Elf64, .MachO64] {
+            let linked = match arm_mixed([root.clone(), arm_mixed_leaf()], format) {
+                .Ok(m) => m
+                .Err(e) => { std.sys.Stdio.eprintln(e.message); assert false; return }
+            }
+            assert linked.certified == ["bump", "entry", "pick", "leaf"]
+            assert linked.assumed == ["unsafe proc 'raw_safe' (unverified trust boundary)", "proc 'block' contains `<Unsafe>` block"]
+            let single = match arm_mixed([arm_mixed_leaf()], format) {
+                .Ok(m) => m
+                .Err(e) => { std.sys.Stdio.eprintln(e.message); assert false; return }
+            }
+            assert single.certified == ["pick", "leaf"]
+            assert single.assumed.len() == 5 && single.assumed[1] == "unsafe proc 'raw_twice' (unverified trust boundary)"
+            let end = if format is .Elf64 { "elf" } else { "mac" }
+            std.sys.Fs.write("$dir/root.$end.o", linked.object)?
+            std.sys.Fs.write("$dir/leaf.$end.o", single.object)?
+        }
+        // The Mach-O object leaves its import undefined, under its C name.
+        let names = mallow.verify.elf_tool("llvm-nm", ["$dir/leaf.mac.o"])?
+        for line in [" U _outside\n", " T _raw_twice\n", " t _bump\n", " t _pick\n", " T _leaf\n"] { assert names.contains(line) }
+        let mac = mallow.verify.elf_tool("llvm-objdump", ["--macho", "-dr", "$dir/leaf.mac.o"])?
+        for word in ["BR26", "PAGE21", "PAGOF12", "_outside", "_magic", "_hits"] { assert mac.contains(word) }
+        assert !mac.contains("<unknown>")
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            ulimit -c 0
+            readelf -Ws leaf.elf.o > syms
+            grep -q 'GLOBAL.*UND outside$' syms
+            grep -q 'LOCAL.*bump$' syms
+            cat > driver.c <<'C'
+            typedef unsigned long U; typedef long L;
+            extern U entry(U), raw_safe(U), block(U, U), leaf(U), raw_word(U), raw_hits(void), raw_sum(U);
+            extern L raw_twice(U);
+            // The callee sees an aligned stack and the word at its bottom, and
+            // destroys every register that a call may destroy.
+            U seen_sp, seen_word;
+            __asm__(".globl outside; outside: mov x9, sp; adrp x10, seen_sp; str x9, [x10, :lo12:seen_sp];"
+                    "ldr x9, [sp]; adrp x10, seen_word; str x9, [x10, :lo12:seen_word]; mov w9, #11; madd w0, w0, w9, w1;"
+                    "mov x1, #-1; mov x2, x1; mov x3, x1; mov x8, x1; mov x11, x1; mov x16, x1; mov x17, x1; ret");
+            // Calls raw_twice with known values in x19, x20, x29 and d8.
+            extern L keeps(U);
+            __asm__("keeps: stp x29, x30, [sp, #-48]!; stp x19, x20, [sp, #16]; str d8, [sp, #32];"
+                    "mov x19, #19; mov x20, #20; mov x29, #29; fmov d8, #8.0; bl raw_twice;"
+                    "fmov d0, #8.0; fcmp d0, d8; cset x9, ne; cmp x19, #19; cinc x9, x9, ne; cmp x20, #20; cinc x9, x9, ne;"
+                    "cmp x29, #29; cinc x9, x9, ne; mov x10, #1000; madd x0, x9, x10, x0;"
+                    "ldr d8, [sp, #32]; ldp x19, x20, [sp, #16]; ldp x29, x30, [sp], #48; ret");
+            int run(void) {
+                if (entry(2) != 14 || raw_safe(2) != 14 || entry(9) != 10 || leaf(2) != 5 || block(14, 5) != 48) return 1;
+                if (raw_word(0) != 3 || raw_word(2) != 4 || raw_sum(100) != 5050 || raw_sum(0) != 0) return 2;
+                if (keeps(3) != 69 || seen_word != 16 || seen_sp % 16) return 3;
+                if (raw_hits() != 1 || raw_twice(4) != 91 || raw_hits() != 2) return 4;
+                if (keeps(3514064151) != -22 || raw_hits() != 2) return 5;
+                return 0;
+            }
+            __asm__(".globl _start; _start: bl run; mov x8,#93; svc #0");
+            C
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o root.elf.o leaf.elf.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static live
+            """, "arm64-mixed", dir.clone()]
+        let _ = std.sys.Process.run(run) catch {
+            std.sys.Nonzero { output, .. } => { dbg(output); assert false; return }
+            _ => ?
+        }
+    }
+}
+
+test "arm64 allow-unsafe refuses what Lean or the raw assembler cannot place" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let raw = "target arm64; unsafe proc raw() abi aapcs64 { nop; }"
+        for (src, reason) in [
+            // A safe caller has no contract for unsafe code, and a rejected safe
+            // procedure stops the build whatever stands next to it.
+            ("$raw export proc c(x: u64) -> u64 { raw(); return x; }", "calls unsafe procedure 'raw'"),
+            ("$raw export proc wrong(xs: slice<u32>, i: u32, j: u32) -> u32 { if i < 4 && j < 4 && xs.len >= 8 { return xs[i + j]; } return 0; }", "Rejected by Lean: arm64 proc 'wrong'"),
+            ("$raw proc alone(x: u64) -> u64 { return x; }", "only together with an exported one"),
+            ("target arm64; export unsafe proc f() abi aapcs64 { bl nobody; }", "calls 'nobody', which no module declares"),
+            ("target arm64; export unsafe proc f() abi aapcs64 { b .gone; }", "no label '.gone'"),
+            ("target arm64; export unsafe proc f() abi aapcs64 { wat x0; }", "wat"),
+            ("target arm64; export unsafe proc f(a: x0 as u64) -> x0 as u64 abi aapcs64 { mov x9, x0; if a > 3 { mov x0, 1; } }", "raw assembly"),
+            ("target arm64; export proc f(x: u64) -> u64 { <Unsafe> bl f; </Unsafe> return x; }", "write an unsafe procedure"),
+        ] {
+            for format in [Arm64Format.Elf64, .MachO64] {
+                match arm_mixed([src.clone()], format) {
+                    .Ok(_) => { std.sys.Stdio.eprintln("accepted $src"); assert false }
+                    .Err(e) => { if !e.message.contains(reason) { assert "$src: ${e.message}" == reason } }
+                }
+            }
+        }
+        let platform = "target arm64; export unsafe proc f() abi aapcs64 { mov x18, 1; }"
+        assert arm_mixed([platform.clone()], .Elf64) is .Ok(_)
+        assert arm_mixed([platform], .MachO64) is .Err(e) && e.message.contains("x18")
+        assert build_mixed_arm64([], .Elf64).is_err()
+        let ir = mallow.ir.compile_to_ir(raw, .None).ir
+        assert build_mixed_arm64([ir], .Gas).is_err()
+    }
+}
+
+test "arm64 allow-unsafe keeps every part of the object Lean checked" {
+    let c = mallow.ir.compile_to_ir("""
+        target arm64;
+        rodata lut: [u8; 4] = [3, 1, 4, 1];
+        proc pick(i: u64) -> u64 { if i < 4 { return lut[i]; } return 0; }
+        export proc entry(x: u64) -> u64 { return pick(x) + 1; }
+        """, .None)
+    assert c.diags.is_empty()
+    let old = arm_object(c.ir)?
+    let size = old.text.len()
+    assert old.fixes.len() == 3 && old.symbols.len() == 3
+    let mixed = old.clone()
+    arm_append(mut mixed, [.Adrp { d: .X0, symbol: "lut" }, .Bl { symbol: "entry" }, .Ret])?
+    mixed.ro.push_bytes([9u8])
+    arm_symbol(mut mixed, ElfSymbol { name: "raw", exported: true, section: 1, value: size, size: 12 })?
+    assert arm_keeps_checked(old, old) && arm_keeps_checked(old, mixed) && !arm_keeps_checked(mixed, old)
+    for at in 0..mixed.text.len() {
+        let bad = mixed.clone()
+        bad.text = std.bytes.Bytes.new()
+        for i in 0..mixed.text.len() { bad.text.push_bytes([mixed.text.view_of()[i] ^ (if i == at { 0x41u8 } else { 0u8 })]) }
+        // Unsafe text is not Lean's, so nothing compares it.
+        assert arm_keeps_checked(old, bad) == (at >= size)
+    }
+    let ro = mixed.clone()
+    ro.ro = std.bytes.Bytes.new()
+    ro.ro.push_bytes([3u8, 1, 4, 2, 9])
+    assert !arm_keeps_checked(old, ro)
+    for i in 0..old.symbols.len() {
+        let bad = mixed.clone()
+        bad.symbols[i].value += 4
+        assert !arm_keeps_checked(old, bad)
+        bad = mixed.clone()
+        bad.symbols[i].exported = !bad.symbols[i].exported
+        assert !arm_keeps_checked(old, bad)
+    }
+    for i in 0..old.fixes.len() {
+        let bad = mixed.clone()
+        bad.fixes[i].name = "raw"
+        assert !arm_keeps_checked(old, bad)
+        bad = mixed.clone()
+        bad.fixes[i].kind = if bad.fixes[i].kind is .Call { .Page } else { .Call }
+        assert !arm_keeps_checked(old, bad)
+    }
+    // An unsafe relocation or symbol inside checked text.
+    let patch = mixed.clone()
+    patch.fixes[3].offset = 0
+    assert !arm_keeps_checked(old, patch)
+    let inside = mixed.clone()
+    inside.symbols[3].value = 4
+    assert !arm_keeps_checked(old, inside)
 }

@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 5252753255650548627
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 10288236305595473607
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -111,6 +111,7 @@ pub enum Arm64Alu {
     Orr
     Eor
     Mul
+    Umulh
     Sdiv
     Udiv
     Lsl
@@ -206,6 +207,7 @@ pub enum Arm64FPExpr {
 @derive(Eq, Show)
 pub enum Arm64Insn {
     Alu { op: Arm64Alu, w: Arm64Width, d: Arm64Reg, n: Arm64Reg, m: Arm64Reg }
+    ShiftImm { op: Arm64Alu, w: Arm64Width, d: Arm64Reg, n: Arm64Reg, k: u32 }
     AddShift { w: Arm64Width, d: Arm64Reg, n: Arm64Reg, m: Arm64Reg, shift: u32 }
     AdjustSP { sub: bool, m: Arm64Reg }
     Mvn { w: Arm64Width, d: Arm64Reg, n: Arm64Reg }
@@ -366,11 +368,20 @@ priv fn Arm64Alu.opcode(x: Arm64Alu) -> u32 {
         .Orr => 0x2a000000u32
         .Eor => 0x4a000000u32
         .Mul => 0x1b007c00u32
+        .Umulh => 0x1bc07c00u32
         .Sdiv => 0x1ac00c00u32
         .Udiv => 0x1ac00800u32
         .Lsl => 0x1ac02000u32
         .Lsr => 0x1ac02400u32
         .Asr => 0x1ac02800u32
+    }
+}
+
+priv fn Arm64Alu.shift(op: Arm64Alu, bits: u32, k: u32) -> u32 {
+    match op {
+        .Add | .Sub | .And | .Orr | .Eor | .Mul | .Umulh | .Sdiv | .Udiv | .Lsr => (0x53000000u32 | (k << 16u32) | ((bits - 1u32) << 10u32))
+        .Lsl => (0x53000000u32 | (((bits - k) & (bits - 1u32)) << 16u32) | (((bits - 1u32) - k) << 10u32))
+        .Asr => (0x13000000u32 | (k << 16u32) | ((bits - 1u32) << 10u32))
     }
 }
 
@@ -493,6 +504,7 @@ priv fn arm64_wide(w: Arm64Width, d: Arm64Reg, k: u16, hw: u32) -> u32 {
 priv fn arm64_word(x: Arm64Insn) -> u32 {
     match x {
         .Alu { op, w, d, n, m } => (Arm64Width.sf(w) | Arm64Alu.opcode(op) | arm64_r3(d, n, m))
+        .ShiftImm { op, w, d, n, k } => (Arm64Width.sf(w) | Arm64Width.ft(w) | Arm64Alu.shift(op, Arm64Width.bits(w), k) | Arm64Reg.code(d) | (Arm64Reg.code(n) << 5u32))
         .AddShift { w, d, n, m, shift } => (Arm64Width.sf(w) | 0xb000000u32 | arm64_r3(d, n, m) | (shift << 10u32))
         .AdjustSP { sub, m } => ((if sub { 0xcb2063ffu32 } else { 0x8b2063ffu32 }) | (Arm64Reg.code(m) << 16u32))
         .Mvn { w, d, n } => (Arm64Width.sf(w) | 0x2a2003e0u32 | Arm64Reg.code(d) | (Arm64Reg.code(n) << 16u32))
@@ -547,7 +559,8 @@ priv fn Arm64Offset.valid(x: Arm64Offset) -> bool {
 
 priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
     match x {
-        .Alu { d, n, m, .. } | .Csel { d, n, m, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp)
+        .Alu { op, w, d, n, m } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && ((op != Arm64Alu.Umulh) || (w == Arm64Width.W64)))
+        .ShiftImm { op, w, d, n, k } => ((Arm64Alu.Lsl == op || Arm64Alu.Lsr == op || Arm64Alu.Asr == op) && (d != Arm64Reg.Sp) && (n != Arm64Reg.Sp) && (k < Arm64Width.bits(w)))
         .AddShift { w, d, n, m, shift } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && (shift < Arm64Width.bits(w)))
         .AdjustSP { m, .. } => (m != Arm64Reg.Sp)
         .Mvn { d, n, .. } | .BitOne { d, n, .. } | .Extend { d, n, .. } | .Bitop { d, n, .. } => ((d != Arm64Reg.Sp) && (n != Arm64Reg.Sp))
@@ -559,6 +572,7 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
         .CmpImm { n, .. } => (n != Arm64Reg.Xzr)
         .TstByte { n } | .Cbz { n, .. } | .Cbnz { n, .. } | .Tbnz63 { n, .. } => (n != Arm64Reg.Sp)
         .Cset { d, .. } | .Adrp { d, .. } | .FromF { d, .. } | .Fcvtz { d, .. } => (d != Arm64Reg.Sp)
+        .Csel { d, n, m, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp)
         .Mem { t, n, off, .. } => ((t != Arm64Reg.Sp) && (n != Arm64Reg.Xzr) && Arm64Offset.valid(off))
         .LdrQ { n, off, .. } | .StrQ { n, off, .. } | .MemF { n, off, .. } => ((n != Arm64Reg.Xzr) && Arm64Offset.valid(off))
         .Stp { a, b } => ((a != Arm64Reg.Sp) && (b != Arm64Reg.Sp))
@@ -587,6 +601,7 @@ priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
         | .Stp { .. } | .Ldp { .. } | .Bl { .. } | .Ret | .Adrp { .. } | .AddLo12 { .. } | .Brk { .. }
         | .Fp { .. } | .Fcmp { .. } | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. }
         | .Vec8 { .. } => true
+        .ShiftImm { k, .. } => k < 64
         .AddShift { shift, .. } => shift < 64
         .AddImm { k, .. } | .CmpImm { k, .. } => k < 4096
         .Movz { hw, .. } | .Movk { hw, .. } => hw < 4
@@ -667,6 +682,7 @@ pub fn Arm64Alu.name(x: Arm64Alu) -> str {
         .Orr => "orr"
         .Eor => "eor"
         .Mul => "mul"
+        .Umulh => "umulh"
         .Sdiv => "sdiv"
         .Udiv => "udiv"
         .Lsl => "lsl"
@@ -841,6 +857,7 @@ pub fn arm64_alu(name: str) -> Option<Arm64Alu> {
         "orr" => .Some(.Orr)
         "eor" => .Some(.Eor)
         "mul" => .Some(.Mul)
+        "umulh" => .Some(.Umulh)
         "sdiv" => .Some(.Sdiv)
         "udiv" => .Some(.Udiv)
         "lsl" => .Some(.Lsl)

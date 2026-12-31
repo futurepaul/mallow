@@ -62,14 +62,22 @@ def Arm64Width.bits : Arm64Width → Nat
   | .w32 => 32 | .w64 => 64
 
 inductive Alu where
-  | add | sub | and | orr | eor | mul | sdiv | udiv | lsl | lsr | asr
+  | add | sub | and | orr | eor | mul | umulh | sdiv | udiv | lsl | lsr | asr
   deriving DecidableEq, Repr
 
 def Alu.opcode : Alu → UInt32
   | .add => 0x0b000000 | .sub => 0x4b000000
   | .and => 0x0a000000 | .orr => 0x2a000000 | .eor => 0x4a000000
-  | .mul => 0x1b007c00 | .sdiv => 0x1ac00c00 | .udiv => 0x1ac00800
+  | .mul => 0x1b007c00 | .umulh => 0x1bc07c00 | .sdiv => 0x1ac00c00 | .udiv => 0x1ac00800
   | .lsl => 0x1ac02000 | .lsr => 0x1ac02400 | .asr => 0x1ac02800
+
+/-- UBFM and SBFM fields of a shift by a constant below the width. The left
+    shift rotates right by `bits - k` and keeps `bits - k` bits. -/
+def Alu.shift (op : Alu) (bits k : UInt32) : UInt32 :=
+  match op with
+  | .lsl => (0x53000000 : UInt32) ||| (((bits - k) &&& (bits - 1)) <<< 16) ||| ((bits - 1 - k) <<< 10)
+  | .asr => (0x13000000 : UInt32) ||| (k <<< 16) ||| ((bits - 1) <<< 10)
+  | _ => (0x53000000 : UInt32) ||| (k <<< 16) ||| ((bits - 1) <<< 10)
 
 inductive Ext where
   | uxtb | uxth | sxtb | sxth | sxtw
@@ -170,6 +178,7 @@ def FPExpr.encode (w : Arm64Width) : FPExpr → UInt32
 
 inductive Arm64Insn where
   | alu (op : Alu) (w : Arm64Width) (d n m : Arm64Reg)
+  | shiftImm (op : Alu) (w : Arm64Width) (d n : Arm64Reg) (k : BitVec 6)
   | addShift (w : Arm64Width) (d n m : Arm64Reg) (shift : BitVec 6)
   | adjustSP (sub : Bool) (m : Arm64Reg)
   | mvn (w : Arm64Width) (d n : Arm64Reg)
@@ -222,6 +231,8 @@ def wide (w : Arm64Width) (d : Arm64Reg) (k : UInt16) (hw : BitVec 2) : UInt32 :
 
 def encodeArm64 : Arm64Insn → UInt32
   | .alu op w d n m => w.sf ||| op.opcode ||| r3 d n m
+  | .shiftImm op w d n k => w.sf ||| w.ft ||| Alu.shift op w.bits.toUInt32 k.toNat.toUInt32 |||
+      d.code ||| (n.code <<< 5)
   | .addShift w d n m k => w.sf ||| (0x0b000000 : UInt32) ||| r3 d n m ||| (k.toNat.toUInt32 <<< 10)
   | .adjustSP sub m => (if sub then (0xcb2063ff : UInt32) else 0x8b2063ff) ||| (m.code <<< 16)
   | .mvn w d n => w.sf ||| (0x2a2003e0 : UInt32) ||| d.code ||| (n.code <<< 16)
@@ -275,7 +286,9 @@ def Offset.valid : Offset → Bool
 /-- Register 31 has a context-dependent meaning. Reject aliases that would
     give the instruction and the encoded word different semantics. -/
 def Arm64Insn.valid : Arm64Insn → Bool
-  | .alu _ _ d n m | .csel _ d n m _ => ![d,n,m].contains .sp
+  | .alu op w d n m => ![d,n,m].contains .sp && (op != .umulh || w == .w64)
+  | .shiftImm op w d n k => [Alu.lsl,.lsr,.asr].contains op && d != .sp && n != .sp && k.toNat < w.bits
+  | .csel _ d n m _ => ![d,n,m].contains .sp
   | .addShift w d n m k => ![d,n,m].contains .sp && k.toNat < w.bits
   | .adjustSP _ m | .tstByte m | .cset _ m _ | .cbz _ m _ | .cbnz _ m _
   | .tbnz63 m _ | .adrp m _ | .fromF _ m _ | .fcvtz _ _ _ m _
@@ -295,6 +308,6 @@ def Arm64Insn.valid : Arm64Insn → Bool
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 5252753255650548627
+def arm64SchemaFingerprint : UInt64 := 10288236305595473607
 
 end MallowCert.Arm64

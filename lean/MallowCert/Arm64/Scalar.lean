@@ -239,6 +239,9 @@ def aluVal (op : Alu) (w : Arm64Width) (x y : Value) : Value :=
   | .lsr,.w64 => match y with
     | .lit k => below ((BitVec.allOnes 64) >>> (k.toNat % 64))
     | _ => .top
+  | .lsr,.w32 => match y with
+    | .lit k => below ((0xffffffff : X) >>> ((clip .w32 k).toNat % 32))
+    | _ => .bits .u32Any .u32Any
   | _,.w32 => .bits .u32Any .u32Any
   | _,_ => .top
 
@@ -253,16 +256,19 @@ private theorem clip_and (w : Arm64Width) (x y : X) :
   · exact Nat.and_le_right
   · exact Nat.and_le_left
 
+/-- Every write to a W register clears the upper half. -/
+theorem word_sound (r : X) (ρ : Nat → X) : Value.den im ρ (clip .w32 r) (.bits .u32Any .u32Any) := by
+  refine ⟨⟨Nat.zero_le _,?_⟩,?_⟩
+  · change (r &&& 0xffffffff#64).toNat ≤ (0xffffffff#64).toNat
+    rw [BitVec.toNat_and]
+    exact Nat.and_le_right
+  · change (r &&& 0xffffffff#64) &&& ~~~0xffffffff#64 = 0
+    simp [BitVec.and_assoc]
+
 theorem alu_sound {v z : Value} {x y : X}
     (hv : v.den im (env e ν) x) (hz : z.den im (env e ν) y) (op : Alu) (w : Arm64Width) :
     (aluVal op w v z).den im (env e ν) (aluResult w x y op) := by
-  have mask (r : X) : Value.den im (env e ν) (clip .w32 r) (.bits .u32Any .u32Any) := by
-    refine ⟨⟨Nat.zero_le _,?_⟩,?_⟩
-    · change (r &&& 0xffffffff#64).toNat ≤ (0xffffffff#64).toNat
-      rw [BitVec.toNat_and]
-      exact Nat.and_le_right
-    · change (r &&& 0xffffffff#64) &&& ~~~0xffffffff#64 = 0
-      simp [BitVec.and_assoc]
+  have mask (r : X) := word_sound (im := im) r (env e ν)
   by_cases an : op = .and
   · subst op
     simp only [aluVal]
@@ -282,7 +288,25 @@ theorem alu_sound {v z : Value} {x y : X}
     · cases hv; cases hz; rfl
     · trivial
   cases w
-  · cases op <;> first | contradiction | exact mask _
+  · by_cases shr : op = .lsr
+    · subst op
+      simp only [aluVal]
+      split
+      · cases hz
+        rename_i k
+        apply below_sound
+        have low (z : X) : (clip .w32 z).toNat ≤ 0xffffffff := by
+          change (z &&& 0xffffffff#64).toNat ≤ (0xffffffff#64).toNat
+          rw [BitVec.toNat_and]; exact Nat.and_le_right
+        have cut (z : X) : (clip .w32 z).toNat ≤ z.toNat := by
+          change (z &&& 0xffffffff#64).toNat ≤ _
+          rw [BitVec.toNat_and]; exact Nat.and_le_left
+        simp only [aluResult,Arm64Width.bits]
+        refine Nat.le_trans (cut _) ?_
+        rw [BitVec.toNat_ushiftRight,BitVec.toNat_ushiftRight,Nat.shiftRight_eq_div_pow,Nat.shiftRight_eq_div_pow]
+        exact Nat.div_le_div_right (low x)
+      · exact mask _
+    cases op <;> first | contradiction | exact mask _
   · cases op <;> try trivial
     · simpa [aluResult,clip,aluVal] using sum_sound hv hz 0
     · exact sub_sound hv hz

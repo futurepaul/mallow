@@ -13,9 +13,9 @@ test "arm64 backend verifies and emits valid AArch64 GAS for switchblade_search 
         assert sb_v.diags.is_empty()
         let sb_gas = emit_arm64_gas(sb.ir)
         assert sb_gas.contains(".globl prefilter_soa")
-        assert sb_gas.contains("stp ")
-        assert sb_gas.contains("ldp ")
-        assert sb_gas.contains("sub sp, sp, #")
+        // This leaf saves no register. Its frame is the declared `[u32; 64]` slot alone.
+        assert !sb_gas.contains("stp ")
+        assert sb_gas.contains("sub sp, sp, #256\n") && !sb_gas.contains("str x8, [sp")
         assert sb_gas.contains(".L_prefilter_soa_bb")
         assert sb_gas.contains("ret")
 
@@ -603,12 +603,12 @@ test "Round 10 ARM64 soundness: !cond, returned cmp, inline min/max, exact store
         assert v.diags.is_empty()
         let gas = emit_arm64_gas(c.ir)
 
-        // 1. `!cond` and returned comparison materialize cleanly via `cset` — NEVER uninit `x9`!
+        // 1. `!cond` inverts the branch and a returned comparison is one `cset` — NEVER uninit `x9`!
         assert !gas.contains("eor x9, x9")
         assert !gas.contains("mov x0, x9")
         assert gas.contains("cset ")
-        assert gas.contains(", eq")
-        assert gas.contains(", lo")
+        assert gas.contains("test_not:\n  cmp x2, x1\n  b.lo .L_test_not_bb2\n")
+        assert gas.contains("cset x0, lo")
 
         // 2. `min` / `max` emit inline branchless `csel`, NEVER `bl min` / `bl max`!
         assert !gas.contains("bl min")
@@ -1355,9 +1355,9 @@ test "ARM64 and Wasm guard exported requires, normalize bool loads and call decl
         assert a.diags.is_empty()
         let arm = emit_arm64_gas(a.ir)
         assert arm.contains("bl min") && arm.contains("stp x29, x30")
-        assert arm.contains("ldrb w9") && arm.contains("tst w9, #0xff\n  cset w9, ne")
+        assert arm.contains("ldrb w0, [x0]\n  tst w0, #0xff\n  cset w0, ne")
         assert arm.contains("tst w0, #0xff\n  cset w0, ne")
-        assert arm.contains("tbnz x9, #63, .L_mixed_req_0_fail") && arm.contains("b.lo .L_mixed_req_0_ok")
+        assert arm.contains("tbnz x2, #63, .L_mixed_req_0_fail") && arm.contains("b.lo .L_mixed_req_0_ok")
         assert arm.contains("b.le .L_signed_req_0_ok") && arm.contains("b.hs .L_high_req_0_ok")
         assert arm.split("brk #1").len() == 5
         let tmp = std.r#test.TempDir.with_prefix("mw_export_guards_")?

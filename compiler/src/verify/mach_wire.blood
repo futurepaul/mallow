@@ -1,7 +1,7 @@
 // Keep the interpreter's private certificate types inside mallow.emit.
 namespace mallow.emit
 
-// MWC1 v1. See MallowCert/Wire.lean for the layout and decoding limits.
+// MWC1 v2. See MallowCert/Wire.lean for the layout and decoding limits.
 // Every symbol reference, including procedure-local CallSafe operands, is
 // rewritten against this module's single insertion-ordered name table.
 priv fn encode_cert_module_wire(
@@ -75,9 +75,12 @@ priv fn encode_cert_module_wire(
             }
         }
         for pc in 0..insns.len() {
-            wire_inv(mut out, b.invs[pc])
-            wire_ren(mut out, b.fall[pc])
-            wire_ren(mut out, b.branch[pc])
+            let fall = !b.fall[pc].is_empty()
+            let branch = !b.branch[pc].is_empty()
+            out.push((if b.explicit[pc] { 1u8 } else { 0u8 }) | (if fall { 2u8 } else { 0u8 }) | (if branch { 4u8 } else { 0u8 }))
+            if b.explicit[pc] { wire_inv(mut out, b.invs[pc]) }
+            if fall { wire_ren(mut out, b.fall[pc]) }
+            if branch { wire_ren(mut out, b.branch[pc]) }
             if out.len() > 128 * 1024 * 1024 { fail CertError { message: "MWC1 exceeds 128 MiB" } }
         }
         match b.result {

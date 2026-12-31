@@ -90,3 +90,62 @@ pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs {
     }
     .Ok(())
 }
+
+/// Load a source file and its imports for `check_with_cert`. This parses, type
+/// checks and compares contracts between modules. It does not run the range
+/// prover, laws or any lowering: Lean judges the machine code itself.
+pub fn load_policy_modules(path: str) -> Result<Vec<WorkspaceModuleResult>, str> needs { std.sys.Fs } {
+    let diags: Vec<mallow.diag.Diag> = []
+    let errs: Vec<str> = []
+    let (loaded, _) = load_workspace_files([path.clone()], .Some(.X86_64), mut diags, mut errs)
+    if !errs.is_empty() { return .Err(std.text.join(errs, "").trim().clone()) }
+    let by_path: Map<str, str> = Map.new()
+    for entry in loaded { by_path.insert(entry.path.clone(), entry.src.clone()) }
+    let modules: Vec<WorkspaceModuleResult> = []
+    for entry in loaded {
+        let parsed = mallow.syntax.parse_source(entry.src)
+        let found = parsed.diags
+        let targets = parsed.module.targets.map { t => t.arch }
+        if targets.is_empty() { targets.push(.X86_64) }
+        let has_gpu = targets.contains(.Ptx) || parsed.module.procs.any({ pr => pr.kind is .Gpu })
+        let explicit_unsafe = declares_unsafe(parsed.module)
+        let ir = compile_with_imports(entry.path, .X86_64, by_path, move parsed.module, mut found)
+        if !found.is_empty() { errs.push(workspace_diags(found, entry.path, entry.src, by_path)) }
+        modules.push(WorkspaceModuleResult {
+            module_id: modules.len().to_u32()
+            path: entry.path.clone()
+            src: entry.src.clone()
+            has_x86_target: targets.contains(.X86_64)
+            has_gpu_target: has_gpu
+            has_unsafe: explicit_unsafe || ir.procs.any({ pr => pr.has_unsafe_block })
+            declared_targets: targets
+            verify_report: ModuleVerifyReport {
+                procs: [], total_checks: 0, elided_checks: 0, max_stack_bytes: 0
+                law_proofs: [], assumptions: [], launch_preconditions: [], diags: []
+            }
+            ir
+        })
+    }
+    let assumptions: Vec<str> = []
+    let _ = validate_workspace_contracts(modules, mut diags, mut assumptions)
+    for d in diags { errs.push("error[${d.code}]: ${d.message}\n") }
+    if errs.is_empty() { .Ok(modules) } else { .Err(std.text.join(errs, "").trim().clone()) }
+}
+
+/// Have Lean check an x86_64 object against a certificate that both came from
+/// disk. Only the policy and the translation witness come from the source, and
+/// neither depends on lowering or on the certificate.
+pub fn check_with_cert(modules: Vec<WorkspaceModuleResult>, root: u64, cert: [u8], bytes: [u8])
+    -> Result<(), str> needs { MwCert } {
+    if modules.any({ m => m.has_unsafe }) { return .Err("unsafe code cannot be certified") }
+    let ir = modules[root].ir
+    let (policy, tv) = if modules.len() == 1 { (public_policy_wire(ir), tv_wire(ir)) } else {
+        (workspace_policy(modules, policy_modules(modules, root)).0, tv_workspace(modules, root))
+    }
+    // The translation check repeats the whole object check
+    // (`checkX86Tv_sound`), so one call covers both. A header alone means no
+    // procedure has a scalar translation to validate.
+    let status = if tv.len() > 16 { check_x86_tv_inproc(tv, policy, cert, bytes) }
+        else { check_object_wire_inproc(policy, cert, bytes) }
+    if status is .Ok { .Ok(()) } else { .Err(mach_check_error(status)) }
+}

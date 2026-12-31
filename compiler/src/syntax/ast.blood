@@ -25,6 +25,9 @@ pub enum TargetArch {
     Arm64
     Wasm32
     Ptx
+    Spirv
+    Metal
+    Wgsl
 }
 
 pub fn TargetArch.name(t: TargetArch) -> str {
@@ -33,6 +36,9 @@ pub fn TargetArch.name(t: TargetArch) -> str {
         .Arm64 => "arm64"
         .Wasm32 => "wasm32"
         .Ptx => "ptx"
+        .Spirv => "spirv"
+        .Metal => "metal"
+        .Wgsl => "wgsl"
     }
 }
 
@@ -41,8 +47,21 @@ pub fn TargetArch.parse(name: str) -> Option<TargetArch> {
     if name == "arm64" || name == "aarch64" { return .Some(.Arm64) }
     if name == "wasm32" || name == "wasm" { return .Some(.Wasm32) }
     if name == "ptx" || name == "cuda" { return .Some(.Ptx) }
+    if name == "spirv" { return .Some(.Spirv) }
+    if name == "metal" { return .Some(.Metal) }
+    if name == "wgsl" { return .Some(.Wgsl) }
     .None
 }
+
+/// The names `TargetArch.parse` documents, for usage text and errors.
+pub const TARGET_NAMES: str = "x86_64|arm64|wasm32|ptx|spirv|metal|wgsl"
+
+/// Targets that hold only `gpu proc` kernels.
+pub fn TargetArch.is_gpu(t: TargetArch) -> bool { t is .Ptx | .Spirv | .Metal | .Wgsl }
+
+/// The machine model that typed IR is lowered and checked against. Every GPU
+/// target shares the PTX one; each emitter then rejects what it cannot encode.
+pub fn TargetArch.model(t: TargetArch) -> TargetArch { if t.is_gpu() { .Ptx } else { t } }
 
 /// Target entry in a `target` declaration, e.g. `x86_64(+avx2, +bmi2)`.
 pub struct TargetSpec {
@@ -367,13 +386,6 @@ pub struct Expr {
     pub span: mallow.diag.Span
 }
 
-/// JSX attribute `name={expr}` or `name="str"`.
-pub struct JsxAttr {
-    pub name: str
-    pub value: ExprId
-    pub span: mallow.diag.Span
-}
-
 /// One arm of a `match target { arch => { ... }, _ => { ... } }` statement.
 /// `arch == .None` represents the wildcard `_` arm.
 pub struct TargetArm {
@@ -421,9 +433,10 @@ pub enum StmtKind {
     CompileError(ExprId)
     MatchEnum { subject: ExprId, arms: Vec<MatchArm> }
     MatchTarget { arms: Vec<TargetArm> }
-    Jsx { tag: str, attrs: Vec<JsxAttr>, children: Vec<StmtId> }
+    /// `unsafe { ... }`: statements outside Lean certification.
+    Unsafe { body: Vec<StmtId> }
     Asm { mnemonic: str, operands: Vec<str> }
-    /// Hygienic scope emitted by Phase 2 `inline proc` / component expansion.
+    /// Hygienic scope emitted by Phase 2 `inline proc` expansion.
     /// `Return` inside this scope assigns `ret_var` (if `.Some`) and jumps to scope exit.
     InlineScope { ret_var: Option<str>, body: Vec<StmtId> }
 }
@@ -561,14 +574,6 @@ pub struct ProcDecl {
     pub span: mallow.diag.Span
 }
 
-/// Parameterized JSX template component.
-pub struct ComponentDecl {
-    pub name: str
-    pub params: Vec<str>
-    pub body: Vec<StmtId>
-    pub span: mallow.diag.Span
-}
-
 /// Module import declaration: `import "path.mlw";`, `import extern "path.mlw";`, or `import target "prefix";`.
 pub struct ImportDecl {
     pub path: str
@@ -672,7 +677,6 @@ pub struct Module {
     pub enums: Vec<EnumDecl>
     pub extern_procs: Vec<ExternProcDecl>
     pub procs: Vec<ProcDecl>
-    pub components: Vec<ComponentDecl>
     pub laws: Vec<LawDecl>
     pub exprs: Vec<Expr>
     pub stmts: Vec<Stmt>
@@ -691,7 +695,6 @@ pub fn Module.empty() -> Module {
         enums: []
         extern_procs: []
         procs: []
-        components: []
         laws: []
         exprs: []
         stmts: []

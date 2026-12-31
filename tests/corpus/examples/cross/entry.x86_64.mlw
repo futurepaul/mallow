@@ -7,19 +7,14 @@ import target "../../std/std";
 const STDOUT_FD  = 1;
 const OUTBUF_CAP = 16384;
 const SYS_write  = 1;
-
-const BENCH_TASKS = [
-  (0, "task_collatz"),
-  (1, "task_maxsum"),
-  (2, "task_luhn"),
-  (3, "task_adler"),
-];
+const SYS_exit_group = 231;
 
 global g_outbuf: [u8; OUTBUF_CAP];
 
 unsafe proc write_u64_nl(val: rdi as u64, out: rsi as ptr) -> rax as ptr abi sysv64 {
-  <FormatU64 val={val} out={out} trailer={'\n'} />
-  lea rax, [out + rax + 1];
+  call format_u64;
+  mov byte [rsi + rax], '\n';
+  lea rax, [rsi + rax + 1];
   ret;
 }
 
@@ -28,34 +23,58 @@ entry unsafe proc _start() {
   cmp r12, 2;
   jb .bad_args;
   mov rdi, [rsp + 16];     // argv[1] = task id
-  <ParseU64 ptr={rdi} dst={r14} tmp={rcx} />
+  call parse_u64;
+  mov r14, rax;
 
-  r15 = &g_outbuf;
+  lea r15, [rip + g_outbuf];
   lea rbx, [rsp + 24];     // &argv[2]
   sub r12, 2;
 
-  loop {
-    test r12, r12;
-    jz .args_done;
-    mov rdi, [rbx];
-    <DispatchCall key={r14} table={BENCH_TASKS} on_default={.bad_args} />
-    mov rdi, rax;
-    mov rsi, r15;
-    call write_u64_nl;
-    mov r15, rax;
-    add rbx, 8;
-    dec r12;
-  }
+.next_arg:
+  test r12, r12;
+  jz .args_done;
+  mov rdi, [rbx];
+  cmp r14, 1;
+  jb .collatz;
+  je .maxsum;
+  cmp r14, 3;
+  jb .luhn;
+  je .adler;
+  jmp .bad_args;
+.collatz:
+  call task_collatz;
+  jmp .print;
+.maxsum:
+  call task_maxsum;
+  jmp .print;
+.luhn:
+  call task_luhn;
+  jmp .print;
+.adler:
+  call task_adler;
+.print:
+  mov rdi, rax;
+  mov rsi, r15;
+  call write_u64_nl;
+  mov r15, rax;
+  add rbx, 8;
+  dec r12;
+  jmp .next_arg;
 .args_done:
 
-  rsi = &g_outbuf;
+  lea rsi, [rip + g_outbuf];
   mov rdx, r15;
   sub rdx, rsi;
   mov rdi, STDOUT_FD;
   mov eax, SYS_write;
   syscall;
-  <LinuxExit code={0} />
+  xor edi, edi;
+  jmp .exit;
 
 .bad_args:
-  <LinuxExit code={64} />
+  mov edi, 64;
+.exit:
+  mov eax, SYS_exit_group;
+  syscall;
+  hlt;
 }

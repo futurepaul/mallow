@@ -3,18 +3,16 @@
 // abedelez/assemblium/src/render/gif.asm.
 //
 // Constitution Phase 1 clean:
-// - 0 `unsafe` procs, 0 `<Unsafe>`, 0 bare `ptr`, 0 pointers in memory, 0 recursion.
+// - 0 `unsafe` procs, 0 `unsafe { }`, 0 bare `ptr`, 0 pointers in memory, 0 recursion.
 // - 32/64-bit register ops only; 0 external calls -> 0 assumptions.
 // - Goose-style `mut pool<LzwEntry>` + `index<u32 in LzwEntry>` with zero-cost `index<LzwEntry>(...)`
 //   constructor for the 4096-entry variable-width LZW dictionary and bounded unwind stack.
-// - Typed `slot` stack locals (0 raw `[rsp+N]` / `<StackFrame>` / `<Leave />`), BMI2 `<<=`/`>>=`,
+// - Typed `slot` stack locals (0 raw `[rsp+N]`), BMI2 `<<=`/`>>=`,
 //   and structured `loop` / `for` control flow.
 // - AVX2 32-byte fast paths for RGBA canvas fill, snapshot/restore copy, rect disposal,
 //   and palette transfer.
 
 target x86_64(+avx2, +bmi2);
-
-import target "../../std/std";
 
 // ============================================================================
 // GIF87a / GIF89a & LZW Constants
@@ -1472,11 +1470,26 @@ export proc gif_composite_frame(
 }
 
 // ============================================================================
-// Internal component & helpers: zero + expand a 256-entry RGBA palette inside
+// Internal helpers: zero + expand a 256-entry RGBA palette inside
 // `state` (`GifDecoderState` slice) at comptime byte offset `pal_off`.
 // ============================================================================
 
-component LoadStatePaletteBody(src, pos, cnt, state, pal_off, idx, cval, rem, need, pix, v_zero) {
+inline proc gif_load_state_palette(
+  src: slice<u8>,
+  off: index<u64>,
+  num_entries: u64,
+  state: mut slice<u8>,
+  const pal_off: u64
+) -> i64 {
+  lease pos: index<u64> = off;
+  lease cnt: count<u64> = num_entries;
+  lease idx: u64 = 0;
+  lease cval: u32 = 0;
+  lease rem: count<u64> = 0;
+  lease need: u64 = 0;
+  lease pix: u32 = 0;
+  lease v_zero: v256;
+
   if state.len < GIF_ST_SIZE { return -1; }
   if cnt == 0 { return -1; }
   if cnt > GIF_MAX_PALETTE { return -1; }
@@ -1532,16 +1545,7 @@ proc gif_load_state_gct(
   num_entries: u64,
   state: mut slice<u8>
 ) -> i64 {
-  lease saved pos: index<u64> = off;
-  lease saved cnt: count<u64> = num_entries;
-  lease saved idx: u64 = 0;
-  lease saved cval: u32 = 0;
-  lease rem: count<u64> = 0;
-  lease need: u64 = 0;
-  lease pix: u32 = 0;
-  lease v_zero: v256;
-
-  <LoadStatePaletteBody src={src} pos={pos} cnt={cnt} state={state} pal_off={GIF_ST_GCT_OFF} idx={idx} cval={cval} rem={rem} need={need} pix={pix} v_zero={v_zero} />
+  return gif_load_state_palette(src, off, num_entries, state, GIF_ST_GCT_OFF);
 }
 
 proc gif_load_state_lct(
@@ -1550,16 +1554,7 @@ proc gif_load_state_lct(
   num_entries: u64,
   state: mut slice<u8>
 ) -> i64 {
-  lease saved pos: index<u64> = off;
-  lease saved cnt: count<u64> = num_entries;
-  lease saved idx: u64 = 0;
-  lease saved cval: u32 = 0;
-  lease rem: count<u64> = 0;
-  lease need: u64 = 0;
-  lease pix: u32 = 0;
-  lease v_zero: v256;
-
-  <LoadStatePaletteBody src={src} pos={pos} cnt={cnt} state={state} pal_off={GIF_ST_LCT_OFF} idx={idx} cval={cval} rem={rem} need={need} pix={pix} v_zero={v_zero} />
+  return gif_load_state_palette(src, off, num_entries, state, GIF_ST_LCT_OFF);
 }
 
 // ============================================================================

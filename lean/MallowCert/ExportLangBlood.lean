@@ -67,11 +67,14 @@ private def enumDecl (n : Name) (name : String) : MetaM String := do
     String.intercalate "\n" cases ++ "\n}"
 
 /-- The only mappings to the surface language are by constructor name.
-    A missing or renamed syntax variant then fails Blood's exhaustiveness check. -/
-private def bridge (n : Name) (fn src dst : String) (optional := false) : MetaM String := do
+    A missing or renamed syntax variant then fails Blood's exhaustiveness check.
+    `more` holds arms for surface variants that share a Lean constructor. -/
+private def bridge (n : Name) (fn src dst : String) (optional := false)
+    (more : List String := []) : MetaM String := do
   let mut cases := (← constructors n).map fun ctor =>
     let v := "." ++ variant ctor
     "        " ++ v ++ " => " ++ (if optional then ".Some(" ++ v ++ ")" else v)
+  cases := cases ++ more.map ("        " ++ ·)
   if optional then cases := cases ++ ["        _ => .None"]
   return "pub fn " ++ fn ++ "(x: " ++ src ++ ") -> " ++ dst ++ " {\n    match x {\n" ++
     String.intercalate "\n" cases ++ "\n    }\n}"
@@ -187,7 +190,9 @@ private def generate : MetaM String := do
   sections := sections ++ [← enumDecl ``ConstBinOp "ConstBinOp",
     ← bridge ``ScalarTy "lang_scalar_ty" "mallow.syntax.PrimType" "Option<LangScalarTy>" true,
     ← bridge ``ScalarTy "lang_prim" "LangScalarTy" "mallow.syntax.PrimType",
-    ← bridge ``TargetKind "lang_target" "mallow.syntax.TargetArch" "LangTarget",
+    -- Shader targets share the PTX model. Their own checkers judge the artifact.
+    ← bridge ``TargetKind "lang_target" "mallow.syntax.TargetArch" "LangTarget"
+      (more := [".Spirv | .Metal | .Wgsl => .Ptx"]),
     ← bridge ``ScalarBinOp "lang_bin_op" "mallow.syntax.BinOp" "LangBinOp",
     ← bridge ``ConstBinOp "lang_const_op" "ConstBinOp" "LangConstBinOp",
     ← bridge ``ConstBinOp "lang_ir_op" "LangConstBinOp" "ConstBinOp",

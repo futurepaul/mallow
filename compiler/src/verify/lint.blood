@@ -77,15 +77,6 @@ priv fn lint_errors(diags: Vec<mallow.diag.Diag>) -> LintReport {
 /// compile-time laws too, since only behavioral laws survive lowering.
 pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintReport {
     let target = if m.targets.is_empty() { mallow.syntax.TargetArch.X86_64 } else { m.targets[0].arch }
-    // Normalize the wait spelling for this analysis only. Let expansion
-    // discard inactive target arms and unused components before linting.
-    for st in mut m.stmts {
-        if st.kind is .Jsx { tag, attrs, children } {
-            if tag == "IoWait" {
-                st.kind = .Jsx { tag: "IoReclaim", attrs: attrs.clone(), children: children.clone() }
-            }
-        }
-    }
     let ex = mallow.syntax.expand_module(move m, target)
     if !ex.diags.is_empty() { return lint_errors(ex.diags) }
     let lowered = mallow.ir.lower_module(ex.module, ex.env, target)
@@ -426,7 +417,7 @@ priv fn lint_matches(m: mallow.syntax.Module, idx: mallow.ir.ModuleIndex, pr: ma
                 lint_matches(m, idx, pr, else_body, mut r)
             }
             .Loop { body: nested } | .For { body: nested, .. } | .While { body: nested, .. }
-            | .InlineScope { body: nested, .. } | .Jsx { children: nested, .. } =>
+            | .InlineScope { body: nested, .. } | .Unsafe { body: nested } =>
                 lint_matches(m, idx, pr, nested, mut r)
             .MatchEnum { subject, arms } => {
                 let tags: Vec<str> = []

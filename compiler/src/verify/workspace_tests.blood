@@ -7,9 +7,9 @@ priv fn ws_has_code(diags: Vec<mallow.diag.Diag>, code: str) -> bool {
     false
 }
 
-test "multi-file import resolves shared layouts, enums, consts, components, inline procs, and export proc calls" {
-    let types_src = "target x86_64;\nconst SCALE = 4;\nenum Tag: u8 { Zero = 0, One = 1 }\nlayout Pair { a: u64, b: u64 }\ncomponent Bump(v) {\n  v += SCALE;\n}\ninline proc add_pair(x: u64, y: u64) -> u64 {\n  return x + y;\n}\n"
-    let lib_src = "target x86_64;\nimport \"types.mlw\";\nproc secret_helper(v: u64) -> u64 {\n  return v + 1;\n}\nexport proc compute_pair(p: ptr<Pair>) -> u64 {\n  lease acc: u64 = add_pair(p.a, p.b);\n  <Bump v={acc} />\n  return secret_helper(acc);\n}\n"
+test "multi-file import resolves shared layouts, enums, consts, inline procs, and export proc calls" {
+    let types_src = "target x86_64;\nconst SCALE = 4;\nenum Tag: u8 { Zero = 0, One = 1 }\nlayout Pair { a: u64, b: u64 }\ninline proc add_pair(x: u64, y: u64) -> u64 {\n  return x + y * SCALE;\n}\n"
+    let lib_src = "target x86_64;\nimport \"types.mlw\";\nproc secret_helper(v: u64) -> u64 {\n  return v + 1;\n}\nexport proc compute_pair(p: ptr<Pair>) -> u64 {\n  lease acc: u64 = add_pair(p.a, p.b);\n  return secret_helper(acc);\n}\n"
     let main_src = "target x86_64;\nimport \"types.mlw\";\nimport \"lib.mlw\";\nexport proc entry_fn(p: ptr<Pair>) -> u64 {\n  return compute_pair(p);\n}\n"
 
     let rep = check_workspace_sources(
@@ -309,7 +309,7 @@ test "workspace checks distinct parameter, result and nested field names across 
 test "Borrowed submissions cannot escape even when an importer reclaims them" {
     let exporter = """
         export io proc send(first: mut slice<u8>, second: mut slice<u8>) {
-          <IoSubmit buf={second} />
+          io_submit(second);
         }
         """
     let importer = """
@@ -319,7 +319,7 @@ test "Borrowed submissions cannot escape even when an importer reclaims them" {
           if b.len > 0 { b[0] = 1; }
         }
         """
-    let safe = importer.replace("send(a, b);", "send(a, b); <IoReclaim buf={b} />")
+    let safe = importer.replace("send(a, b);", "send(a, b); io_reclaim(b);")
     let other = importer.replace("b.len", "a.len").replace("b[0]", "a[0]")
     for (src, code) in [
         (importer.clone(), "E0346"),
@@ -342,7 +342,7 @@ test "Borrowed submissions cannot escape even when an importer reclaims them" {
 test "Round 12 imported io ownership propagates through local and cross-module wrappers" {
     let leaf = """
         export io proc submit(buf: mut slice<u8>) {
-          <IoSubmit buf={buf} />
+          io_submit(buf);
         }
         """
     let relay = """
@@ -359,7 +359,7 @@ test "Round 12 imported io ownership propagates through local and cross-module w
         }
         """
     for reclaim in [false, true] {
-        let middle = if reclaim { relay.replace("forward(buf);", "forward(buf); <IoReclaim buf={buf} />") } else { relay.clone() }
+        let middle = if reclaim { relay.replace("forward(buf);", "forward(buf); io_reclaim(buf);") } else { relay.clone() }
         let ws = check_workspace_sources([
             WorkspaceSource { path: "io/root.mlw", src: root.clone() },
             WorkspaceSource { path: "io/relay.mlw", src: middle },
@@ -378,7 +378,7 @@ test "Round 12 imported io ownership propagates through local and cross-module w
 test "Round 13 shared global submissions survive imports, reordered globals and reclaim" {
     let leaf = """
         global data:[u64;8];
-        export io proc start() { <IoSubmit buf={data} /> }
+        export io proc start() { io_submit(data); }
         export proc peek()->u64 { return data[0]; }
         export proc poke() { data[0] = 1; }
         """
@@ -391,7 +391,7 @@ test "Round 13 shared global submissions survive imports, reordered globals and 
         """
     for action in ["read_data();", "write_data();", "send();", "data[0] = 2;", "lease x:u64 = data[0];"] {
         for reclaim in [true, false] {
-            let release = if reclaim { "<IoReclaim buf={data} />" } else { "" }
+            let release = if reclaim { "io_reclaim(data);" } else { "" }
             let root = """
                 import "relay.mlw";
                 global other:[u64;8];
@@ -411,7 +411,7 @@ test "Round 13 shared global submissions survive imports, reordered globals and 
 test "Round 13 extern-only wrappers preserve hidden globals without conflating private names" {
     let lib = """
         global data:[u64;8];
-        export io proc start() { <IoSubmit buf={data} /> }
+        export io proc start() { io_submit(data); }
         export proc poke() { data[0] = 1; }
         """
     let relay = """

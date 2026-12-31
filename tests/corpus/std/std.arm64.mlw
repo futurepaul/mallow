@@ -1,242 +1,45 @@
-// std/std.arm64.mlw — Mallow v2 Standard Hardware & Capability Component Library for ARM64
+// std/std.arm64.mlw — decimal parsing and formatting over raw C strings for ARM64
 //
 // Imported via `import target ".../std";` when compiling for `arm64`.
-// Legacy `<Loop>`, `<ForRange>`, `<ForRangeFrom>`, `<ForChunks>`, `<RepeatDown>`,
-// `<ScanSlice>`, `<StackFrame>`, and `<Leave />` have been removed in favor of
-// native Mallow v2 `loop`, `while`, `for`, typed `slot`, and `return`.
+// Mirrors `std/std.x86_64.mlw`.
 
 target arm64;
 
-// ============================================================================
-// Raw C-String Scanners (for unsafe FFI / benchmark harnesses)
-// ============================================================================
-
-// Scans every non-NUL byte of `ptr` into `reg32(ch)` and increments `ptr` per step.
-component ScanCstr(ptr, ch) {
-  let top = fresh_label("cstr_top");
-  let step = fresh_label("cstr_step");
-  let end = fresh_label("cstr_end");
-top:
-  ldrb reg32(ch), [ptr];
-  cbz reg32(ch), end;
-  <Children />
-step:
-  add ptr, ptr, 1;
-  b top;
-end:
+// Parses the leading decimal digits at `s`. Clobbers x8 and x9.
+export unsafe proc parse_u64(s: x0 as ptr) -> x0 as u64 abi aapcs64 {
+  mov x9, x0;
+  mov x0, 0;
+.digit:
+  ldrb w8, [x9], 1;
+  sub w8, w8, '0';
+  cmp w8, 9;
+  b.hi .done;
+  add x0, x0, x0, lsl 2;
+  add x0, x8, x0, lsl 1;
+  b .digit;
+.done:
+  ret;
 }
 
-// Advances `end_reg` from `start` to the NUL terminator byte using scratch `tmp`.
-component FindCstrEnd(start, end_reg, tmp) {
-  let top = fresh_label("find_nul");
-  let done = fresh_label("found_nul");
-  mov end_reg, start;
-top:
-  ldrb reg32(tmp), [end_reg];
-  cbz reg32(tmp), done;
-  add end_reg, end_reg, 1;
-  b top;
-done:
-}
-
-// Walks backward from `cursor` down to `start` via pre-indexed `ldrb [cursor, #-1]!`.
-component ScanRev(start, cursor, ch) {
-  let top = fresh_label("rev_top");
-  let end = fresh_label("rev_end");
-top:
-  cmp cursor, start;
-  b.ls end;
-  ldrb reg32(ch), [cursor - 1]!;
-  <Children />
-  b top;
-end:
-}
-
-// Bounded NUL-terminated string scanner: scans at most `max` bytes.
-component ScanCstrBounded(ptr, max, ch, rem) {
-  let top = fresh_label("scb_top");
-  let step = fresh_label("scb_step");
-  let end = fresh_label("scb_end");
-  mov rem, max;
-top:
-  cbz rem, end;
-  ldrb ch, [ptr];
-  cbz ch, end;
-  <Children />
-step:
-  add ptr, ptr, 1;
-  sub rem, rem, 1;
-  b top;
-end:
-}
-
-// ============================================================================
-// Branchless, Bit-Scan, Endian & Modular Arithmetic Primitives
-// ============================================================================
-
-// Fast unaligned big-endian u32 load (`ldr` + `rev`, 2 instructions).
-component LoadBe32(dst, base, off) {
-  ldr reg32(dst), [base + off];
-  rev reg32(dst), reg32(dst);
-}
-
-// Branchless clamp: `if reg < 0 { reg = zero_reg }` (`zero_reg` can be `xzr`!).
-component ClampMinZero(reg, zero_reg) {
-  cmp reg, 0;
-  csel reg, zero_reg, reg, lt;
-}
-
-// Branchless signed max: `if src > dst { dst = src }`
-component MaxInto(dst, src) {
-  cmp src, dst;
-  csel dst, src, dst, gt;
-}
-
-// Branchless unsigned min: `if src < dst { dst = src }`
-component MinUInto(dst, src) {
-  cmp dst, src;
-  csel dst, src, dst, hi;
-}
-
-// Modular addition assuming `acc < mod_reg` and `val <= mod_reg` (zero division!).
-component AddMod(acc, val, mod_reg) {
-  add acc, acc, val;
-  if acc >= mod_reg {
-    sub acc, acc, mod_reg;
-  }
-}
-
-// Count trailing zeros via `rbit` + `clz` (2 cycles on Apple Silicon!).
-component Tzcnt(dst, src) {
-  rbit dst, src;
-  clz dst, dst;
-}
-
-// Branchless strip of all trailing zero bits: shifts `val` right by `ctz(val)` and adds count to `acc`.
-component StripTrailingZeros(val, acc, tmp) {
-  rbit tmp, val;
-  clz tmp, tmp;
-  lsr val, val, tmp;
-  add acc, acc, tmp;
-}
-
-// Unsigned 64-bit remainder by constant: `dst = dst % divisor`.
-component RemU64(dst, divisor, tmp1, tmp2) {
-  mov tmp1, divisor;
-  udiv tmp2, dst, tmp1;
-  msub dst, tmp2, tmp1, dst;
-}
-
-// In-place ASCII uppercase -> lowercase for a 32-bit char register.
-component AsciiLower(reg) {
-  if reg >= 'A' {
-    if reg <= 'Z' {
-      add reg, reg, 32;
-    }
-  }
-}
-
-// ============================================================================
-// Parsing, Formatting & Dispatch Primitives
-// ============================================================================
-
-// Parses NUL-terminated unsigned decimal from `ptr` into `dst` using scratch `tmp`.
-component ParseU64(ptr, dst, tmp) {
-  mov dst, 0;
-  loop {
-    ldrb reg32(tmp), [ptr];
-    sub reg32(tmp), reg32(tmp), '0';
-    if reg32(tmp) > 9 { break; }
-    add dst, dst, dst, lsl 2;
-    lsl dst, dst, 1;
-    add dst, dst, reg64(tmp);
-    add ptr, ptr, 1;
-  }
-}
-
-// Formats unsigned 64-bit `val` into `out`, appending `trailer` byte (0 or '\n').
-// Leaves digit count (excluding trailer) in `x0`. Clobbers x0, x8..x13, flags.
-component FormatU64(val, out, trailer) {
-  slot tmp_digits: [u8; 32];
-  mov x8, val;
-  add x9, sp, 31;
+// Writes `val` in decimal at `out` and returns the digit count (1..=20). It writes no
+// terminator. Clobbers x8 to x13, and preserves `out` in x1.
+export unsafe proc format_u64(val: x0 as u64, out: x1 as ptr) -> x0 as u64 abi aapcs64 {
+  mov x8, x0;
+  mov x9, 10;
   mov x10, 0;
-  mov x11, 10;
-  if x8 == 0 {
-    mov w12, '0';
-    strb w12, [out];
-    mov w12, trailer;
-    strb w12, [out + 1];
-    mov x0, 1;
-    return;
-  }
-  loop {
-    udiv x12, x8, x11;
-    msub x13, x12, x11, x8;
-    add w13, w13, '0';
-    strb w13, [x9], -1;
-    mov x8, x12;
-    add x10, x10, 1;
-    if x8 == 0 { break; }
-  }
-  add x9, x9, 1;
-  mov x12, 0;
-  while x12 < x10 {
-    ldrb w13, [x9 + x12];
-    strb w13, [out + x12];
-    add x12, x12, 1;
-  }
-  mov w13, trailer;
-  strb w13, [out + x10];
+.count:
+  add x10, x10, 1;
+  udiv x8, x8, x9;
+  cbnz x8, .count;
+  mov x11, x10;
+.digit:
+  udiv x12, x0, x9;
+  msub x13, x12, x9, x0;
+  add w13, w13, '0';
+  sub x11, x11, 1;
+  strb w13, [x1, x11];
+  mov x0, x12;
+  cbnz x11, .digit;
   mov x0, x10;
-}
-
-// Comptime dispatch table: matches `key` against `[(id, target), ...]` and calls target.
-component DispatchCall(key, table, on_default) {
-  let done = fresh_label("disp_done");
-  comptime for (id, target) in table {
-    let next = fresh_label("disp_next");
-    cmp key, id;
-    b.ne next;
-    bl target;
-    b done;
-  next:
-  }
-  b on_default;
-done:
-}
-
-// ============================================================================
-// TigerStyle Explicit Division Intent
-// ============================================================================
-
-// Explicit unsigned floor division: `dst = floor(dst / divisor)` (shift if power-of-two).
-component DivFloor(dst, divisor, tmp) {
-  comptime if (divisor & (divisor - 1)) == 0 {
-    lsr dst, dst, log2(divisor);
-  } else {
-    mov tmp, divisor;
-    udiv dst, dst, tmp;
-  }
-}
-
-// Explicit unsigned ceiling division: `dst = ceil(dst / divisor)`.
-component DivCeil(dst, divisor, tmp) {
-  add dst, dst, divisor - 1;
-  <DivFloor dst={dst} divisor={divisor} tmp={tmp} />
-}
-
-// Explicit exact unsigned division: traps via `check` if `dst % divisor != 0`.
-component DivExact(dst, divisor, tmp1, tmp2) {
-  comptime if (divisor & (divisor - 1)) == 0 {
-    and tmp1, dst, divisor - 1;
-    check tmp1 == 0;
-    lsr dst, dst, log2(divisor);
-  } else {
-    mov tmp1, divisor;
-    udiv tmp2, dst, tmp1;
-    msub tmp1, tmp2, tmp1, dst;
-    check tmp1 == 0;
-    mov dst, tmp2;
-  }
+  ret;
 }

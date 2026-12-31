@@ -17,49 +17,49 @@ rodata paeth_pack_b align(16) {
 // Branchless 7-cycle critical-path 16-bit SIMD Paeth prediction + residual add (mod 256).
 // Uses vpaddb on zero-extended i16 lanes to compute (x + s) & 0xFF off the critical path
 // (eliminating & 0xFF masking) and 3 parallel vpcmpgtw predicates for minimum loop-carried latency.
-component PaethStep16(
-  va,
-  vb,
-  vc,
-  vs,
-  v_pack,
-  vp,
-  vq,
-  vr,
-  va_s,
-  vb_s,
-  vc_s,
-  vgt_ab,
-  vgt_ac,
-  vgt_bc,
-  vout,
+// Leaves the packed result in `vp`. `vq` onwards is scratch.
+inline proc paeth_step16(
+  mut va: v128,
+  vb: v128,
+  mut vc: v128,
+  vs: v128,
+  v_pack: v128,
+  mut vp: v128,
+  mut vq: v128,
+  mut vr: v128,
+  mut va_s: v128,
+  mut vb_s: v128,
+  mut vc_s: v128,
+  mut vgt_ab: v128,
+  mut vgt_ac: v128,
+  mut vgt_bc: v128
 ) {
-  vpsubw xmm(vp), xmm(vb), xmm(vc);
-  vpsubw xmm(vq), xmm(va), xmm(vc);
-  vpaddw xmm(vr), xmm(vp), xmm(vq);
-  vpabsw xmm(vp), xmm(vp);
-  vpabsw xmm(vq), xmm(vq);
-  vpabsw xmm(vr), xmm(vr);
+  vpsubw vp, vb, vc;
+  vpsubw vq, va, vc;
+  vpaddw vr, vp, vq;
+  vpabsw vp, vp;
+  vpabsw vq, vq;
+  vpabsw vr, vr;
 
-  vpaddb xmm(va_s), xmm(va), xmm(vs);
-  vpaddb xmm(vb_s), xmm(vb), xmm(vs);
-  vpaddb xmm(vc_s), xmm(vc), xmm(vs);
+  vpaddb va_s, va, vs;
+  vpaddb vb_s, vb, vs;
+  vpaddb vc_s, vc, vs;
 
-  vpcmpgtw xmm(vgt_ab), xmm(vp), xmm(vq);
-  vpcmpgtw xmm(vgt_ac), xmm(vp), xmm(vr);
-  vpcmpgtw xmm(vgt_bc), xmm(vq), xmm(vr);
+  vpcmpgtw vgt_ab, vp, vq;
+  vpcmpgtw vgt_ac, vp, vr;
+  vpcmpgtw vgt_bc, vq, vr;
 
-  vpandn xmm(vp), xmm(vgt_ab), xmm(va_s);
-  vpand xmm(vq), xmm(vgt_ab), xmm(vb_s);
-  vpandn xmm(vp), xmm(vgt_ac), xmm(vp);
-  vpandn xmm(vq), xmm(vgt_bc), xmm(vq);
-  vpand xmm(vr), xmm(vgt_ac), xmm(vc_s);
-  vpor xmm(vp), xmm(vp), xmm(vq);
-  vpand xmm(vr), xmm(vgt_bc), xmm(vr);
-  vpor xmm(va), xmm(vp), xmm(vr);
+  vpandn vp, vgt_ab, va_s;
+  vpand vq, vgt_ab, vb_s;
+  vpandn vp, vgt_ac, vp;
+  vpandn vq, vgt_bc, vq;
+  vpand vr, vgt_ac, vc_s;
+  vpor vp, vp, vq;
+  vpand vr, vgt_bc, vr;
+  vpor va, vp, vr;
 
-  vmovdqa xmm(vc), xmm(vb);
-  vpshufb xmm(vout), xmm(va), xmm(v_pack);
+  vmovdqa vc, vb;
+  vpshufb vp, va, v_pack;
 }
 
 // Modular bytewise addition: dst[i] = (src1[i] + src2[i]) & 0xff.
@@ -178,7 +178,7 @@ export proc mw_png_add_paeth_prediction(
             vpmovzxbw xmm(vb), xmm(vb);
             vmovq xmm(vs), [src.ptr + i];
             vpmovzxbw xmm(vs), xmm(vs);
-            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            paeth_step16(va, vb, vc, vs, v_pack, vp, vq, vr, va_s, vb_s, vc_s, vgt_ab, vgt_ac, vgt_bc);
             vmovq [dst_buf.ptr + i + 8], xmm(vp);
             i += 8;
           }
@@ -200,7 +200,7 @@ export proc mw_png_add_paeth_prediction(
             vpmovzxbw xmm(vb), xmm(vb);
             vmovq xmm(vs), [src.ptr + i];
             vpmovzxbw xmm(vs), xmm(vs);
-            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            paeth_step16(va, vb, vc, vs, v_pack, vp, vq, vr, va_s, vb_s, vc_s, vgt_ab, vgt_ac, vgt_bc);
             vmovq [dst_buf.ptr + i + 6], xmm(vp);
             i += 6;
           }
@@ -222,7 +222,7 @@ export proc mw_png_add_paeth_prediction(
             vpmovzxbw xmm(vb), xmm(vb);
             vmovd xmm(vs), [src.ptr + i];
             vpmovzxbw xmm(vs), xmm(vs);
-            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            paeth_step16(va, vb, vc, vs, v_pack, vp, vq, vr, va_s, vb_s, vc_s, vgt_ab, vgt_ac, vgt_bc);
             vmovd [dst_buf.ptr + i + 4], xmm(vp);
             i += 4;
           }
@@ -244,7 +244,7 @@ export proc mw_png_add_paeth_prediction(
             vpmovzxbw xmm(vb), xmm(vb);
             vmovd xmm(vs), [src.ptr + i];
             vpmovzxbw xmm(vs), xmm(vs);
-            <PaethStep16 va={va} vb={vb} vc={vc} vs={vs} v_pack={v_pack} vp={vp} vq={vq} vr={vr} va_s={va_s} vb_s={vb_s} vc_s={vc_s} vgt_ab={vgt_ab} vgt_ac={vgt_ac} vgt_bc={vgt_bc} vout={vp} />
+            paeth_step16(va, vb, vc, vs, v_pack, vp, vq, vr, va_s, vb_s, vc_s, vgt_ab, vgt_ac, vgt_bc);
             vmovd [dst_buf.ptr + i + 3], xmm(vp);
             i += 3;
           }

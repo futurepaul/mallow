@@ -910,8 +910,9 @@ priv fn eval_plain_call(
         if param.is_move && !v.fresh && v.bare.is_none() {
             report(mut ck, "E0376", at, "'$callee' takes ownership of argument ${i + 1}; pass `move handle`", "")
         }
-        if callee == "io_submit" || callee == "io_reclaim" {
-            if !v.loans.is_empty() { refuse_io(mut ck, v, at) }
+        let io = callee == "io_submit" || callee == "io_reclaim"
+        if (io || callee == "gpu_dispatch") && !v.loans.is_empty() { refuse_io(mut ck, v, at) }
+        if io {
             if !is_scalar_type(m, v.ty) { record_io(m, mut ck, args[i], callee) }
         } else {
             record_io_access(m, mut ck, args[i], if writes { .ReadWrite } else { .Read })
@@ -955,7 +956,7 @@ priv fn refuse_io(mut ck: OwnChecker, v: Value, span: mallow.diag.Span) {
     note_kept(mut ck, v)
     for h in v.loans {
         let name = ck.flow.locals[h].name.clone()
-        report_handle(mut ck, h, "E0376", span, "a view of own handle '$name' cannot be submitted for I/O or passed to an element",
+        report_handle(mut ck, h, "E0376", span, "a view of own handle '$name' cannot be submitted for I/O or dispatched to a GPU",
             "in-flight I/O on own<T> is not supported yet")
     }
 }
@@ -1338,16 +1339,9 @@ priv fn stmt_kind(m: mallow.syntax.Module, mut ck: OwnChecker, sid: mallow.synta
             let v = operand(m, mut ck, value)
             escaping_view(mut ck, v, s.span, "stored in a global")
         }
-        .Jsx { tag, attrs, children, .. } => {
-            let action = if tag == "IoSubmit" { "io_submit" } else if tag == "IoReclaim" || tag == "IoWait" { "io_reclaim" } else { "" }
-            for a in attrs {
-                let v = operand(m, mut ck, a.value)
-                refuse_io(mut ck, v, a.span)
-                if action.is_empty() || is_scalar_type(m, v.ty) || (tag == "IoWait" && a.name != "buf") { continue }
-                record_io(m, mut ck, a.value, action)
-            }
+        .Unsafe { body } => {
             ck.flow.slot = .None
-            block(m, mut ck, ck.flow.locals.len(), children)
+            block(m, mut ck, ck.flow.locals.len(), body)
         }
         .InlineScope { ret_var, body } => {
             let base = ck.flow.locals.len()
@@ -1888,7 +1882,6 @@ priv fn hand_offs(traces: Vec<OwnTrace>) -> Vec<OwnTrace> {
 }
 
 priv fn submits_io(m: mallow.syntax.Module) -> bool {
-    for s in m.stmts { if s.kind is .Jsx { tag, .. } && (tag == "IoSubmit" || tag == "IoReclaim" || tag == "IoWait") { return true } }
     for x in m.exprs {
         if x.kind is .Call { callee, .. } | .NamedCall { callee, .. } && (callee == "io_submit" || callee == "io_reclaim") { return true }
     }

@@ -534,7 +534,7 @@ test "own: handles never copy, drop or change type silently" {
         ("lease other: own<u32> = move frame; //!", "E0376", "declared 'own<u32>' but its value is 'own<FrameBuf>'"),
         ("return frame; //!", "E0376", "returns 'own<FrameBuf>' but the procedure returns nothing"),
         ("io_submit(frame.pixels, 1); //!", "E0376", "cannot be submitted for I/O"),
-        ("<IoSubmit buf={frame.pixels} /> //!", "E0376", "cannot be submitted for I/O")
+        ("io_submit(frame.pixels); //!", "E0376", "cannot be submitted for I/O")
     ]
     for (stmt, code, message) in cases {
         rejects("proc f(move frame: own<FrameBuf>) {\n  $stmt\n}", code, message)
@@ -598,9 +598,8 @@ test "own: unstructured code cannot hide a handle" {
     assert revived.len() == 1 && revived[0].code == "E0373"
 }
 
-test "own: expanded inline procedures and components are followed" {
+test "own: expanded inline procedures are followed" {
     let src = own_source("""
-        component Clear(f) { f.pixels[0] = 0; }
         inline proc retire(ch: mut channel_tx<own<FrameBuf>>, move f: own<FrameBuf>) -> bool {
           if chan_try_send(ch, move f) { return true; }
           frame_destroy(move f);
@@ -609,7 +608,7 @@ test "own: expanded inline procedures and components are followed" {
         inline proc fresh(w: u32) -> own<FrameBuf> { return frame_new(w, w); }
         proc ok(ch: mut channel_tx<own<FrameBuf>>) -> bool {
           lease frame = fresh(3);
-          <Clear f={frame} />
+          frame.pixels[0] = 0;
           return retire(ch, move frame);
         }
         proc bad(ch: mut channel_tx<own<FrameBuf>>) -> u32 {
@@ -734,10 +733,10 @@ test "own: Lean certifies pool slots and submitted buffers" {
             io proc f(p: mut ptr<Cell>, buf: mut slice<u8>, n: u32) -> u64 {
               for i in 0..n {
                 io_submit(comp: p);
-                <IoSubmit buf={buf} fd={3} />
-                if buf.len == 0 { io_reclaim(comp: p); } else { <IoReclaim comp={p} /> }
+                io_submit(buf: buf, fd: 3);
+                if buf.len == 0 { io_reclaim(comp: p); } else { io_reclaim(p); }
                 p.n = 1;
-                <IoWait buf={buf} />
+                io_reclaim(buf);
               }
               return p.n;
             }

@@ -4,7 +4,7 @@
 // Bugs from raw NASM prevented at compile time:
 // 1. arena_init 16-byte stack misalignment before `call mem_alloc_pages`
 // 2. arena_alloc 64-bit unsigned integer wraparound when `used + size` wraps past 2^64
-//    -> `<ArenaAlloc>` emits `jc .oom` guard automatically!
+//    -> `arena_alloc` branches to `.oom` on carry, before `used` moves
 // 3. Struct offset drift in Arena.{base, used, cap}
 //    -> Verified by `law arena_abi_exact` in `abi.mlw`!
 
@@ -16,44 +16,6 @@ import extern "sys.mlw";
 export global g_mem_mmap_count: u64;
 export global g_mem_mmap_bytes: u64;
 
-// Checked power-of-two round-up (`reg = (reg + align - 1) & ~(align - 1)`), branching on carry.
-component AlignUp(reg, align, on_overflow) {
-  add reg, align - 1;
-  jc on_overflow;
-  and reg, -(align);
-}
-
-// Checked unsigned addition (`dst += src`), branching to `on_overflow` on carry.
-component CheckedAdd(dst, src, on_overflow) {
-  add dst, src;
-  jc on_overflow;
-}
-
-// Overflow-safe bump allocator over `layout Arena` (`offsetof(base)=0, used=8, cap=16`).
-component ArenaAlloc(arena, size, align, dst, tmp1, tmp2, on_oom) {
-  mov tmp1, [arena + 8];
-  comptime if align > 1 {
-    add tmp1, align - 1;
-    jc on_oom;
-    and tmp1, -(align);
-  }
-  mov tmp2, tmp1;
-  add tmp2, size;
-  jc on_oom;
-  cmp tmp2, [arena + 16];
-  ja on_oom;
-  mov [arena + 8], tmp2;
-  mov dst, [arena + 0];
-  add dst, tmp1;
-}
-
-// Scoped O(1) arena watermark: saves `arena.used` in `mark` and restores on scope exit.
-component ArenaScope(arena, mark) {
-  mov mark, [arena + 8];
-  <Children />
-  mov [arena + 8], mark;
-}
-
 // ----------------------------------------------------------------------------
 // mem_alloc_pages(rdi=size) -> rax = ptr (or 0 on failure)
 // Rounds size up to 4096-byte page boundary (checked against overflow!), maps RW pages.
@@ -62,7 +24,9 @@ export unsafe proc mem_alloc_pages(size: rdi as u64) -> rax as opt<ptr> {
   push r12;
   test size, size;
   jz .fail;
-  <AlignUp reg={size} align={PAGE_SIZE} on_overflow={.fail} />
+  add size, PAGE_SIZE - 1;
+  jc .fail;
+  and size, -PAGE_SIZE;
   mov r12, size;
   mov rsi, r12;
   xor edi, edi;
@@ -92,7 +56,9 @@ export unsafe proc mem_free_pages(p: rdi as ptr, size: rsi as u64) -> rax as i64
   jz .done;
   test size, size;
   jz .done;
-  <AlignUp reg={size} align={PAGE_SIZE} on_overflow={.done} />
+  add size, PAGE_SIZE - 1;
+  jc .done;
+  and size, -PAGE_SIZE;
   jmp sys_munmap;
 .done:
   xor eax, eax;
@@ -109,7 +75,9 @@ export unsafe proc arena_init(arena: rdi as mut ptr<Arena>, cap: rsi as u64) -> 
   mov rbx, arena;
   test cap, cap;
   jz .fail;
-  <AlignUp reg={cap} align={PAGE_SIZE} on_overflow={.fail} />
+  add cap, PAGE_SIZE - 1;
+  jc .fail;
+  and cap, -PAGE_SIZE;
   mov r12, cap;
   mov rdi, r12;
   call mem_alloc_pages;
@@ -133,7 +101,18 @@ export unsafe proc arena_init(arena: rdi as mut ptr<Arena>, cap: rsi as u64) -> 
 // arena_alloc(rdi=arena_ptr, rsi=size) -> rax = 8-byte aligned ptr (or 0)
 // ----------------------------------------------------------------------------
 export unsafe proc arena_alloc(arena: rdi as mut ptr<Arena>, size: rsi as u64) -> rax as opt<ptr> {
-  <ArenaAlloc arena={arena} size={size} align={8} dst={rax} tmp1={rcx} tmp2={rdx} on_oom={.oom} />
+  mov rcx, [arena + 8];
+  add rcx, 7;
+  jc .oom;
+  and rcx, -8;
+  mov rdx, rcx;
+  add rdx, size;
+  jc .oom;
+  cmp rdx, [arena + 16];
+  ja .oom;
+  mov [arena + 8], rdx;
+  mov rax, [arena];
+  add rax, rcx;
   ret;
 .oom:
   xor eax, eax;
@@ -144,7 +123,15 @@ export unsafe proc arena_alloc(arena: rdi as mut ptr<Arena>, size: rsi as u64) -
 // arena_alloc_unaligned(rdi=arena_ptr, rsi=size) -> rax = ptr (or 0)
 // ----------------------------------------------------------------------------
 export unsafe proc arena_alloc_unaligned(arena: rdi as mut ptr<Arena>, size: rsi as u64) -> rax as opt<ptr> {
-  <ArenaAlloc arena={arena} size={size} align={1} dst={rax} tmp1={rcx} tmp2={rdx} on_oom={.oom} />
+  mov rcx, [arena + 8];
+  mov rdx, rcx;
+  add rdx, size;
+  jc .oom;
+  cmp rdx, [arena + 16];
+  ja .oom;
+  mov [arena + 8], rdx;
+  mov rax, [arena];
+  add rax, rcx;
   ret;
 .oom:
   xor eax, eax;
@@ -161,7 +148,8 @@ export unsafe proc arena_strdup(arena: rdi as mut ptr<Arena>, src: rsi as ptr, l
   mov r12, src;
   mov r13, len;
   mov rsi, len;
-  <CheckedAdd dst={rsi} src={1} on_overflow={.fail} />
+  add rsi, 1;
+  jc .fail;
   call arena_alloc_unaligned;
   test rax, rax;
   jz .fail;
@@ -268,9 +256,8 @@ export unsafe proc mem_cmp(a: rdi as ptr, b: rsi as ptr, len: rdx as u64) -> rax
 }
 
 // ----------------------------------------------------------------------------
-// Goose-style <ArenaScope> demonstration:
-// Allocates a temporary scratch buffer inside <ArenaScope>, reads its first byte,
-// and resets `arena.used` in O(1) on exit.
+// Scoped O(1) arena watermark: saves `arena.used`, allocates a scratch buffer,
+// reads its first byte, then restores `arena.used`.
 // ----------------------------------------------------------------------------
 export unsafe proc arena_scoped_scratch_sum(arena: rdi as mut ptr<Arena>, fill: rsi as u64) -> rax as u64 {
   push rbx;
@@ -278,12 +265,15 @@ export unsafe proc arena_scoped_scratch_sum(arena: rdi as mut ptr<Arena>, fill: 
   push r13;
   mov rbx, arena;
   mov r12, fill;
-  <ArenaScope arena={rbx} mark={r13}>
-    <ArenaAlloc arena={rbx} size={64} align={8} dst={r9} tmp1={rcx} tmp2={rdx} on_oom={.oom} />
-    mov byte [r9], r12b;
-    movzx eax, byte [r9];
-    xor r9d, r9d;
-  </ArenaScope>
+  mov r13, [rbx + 8];
+  mov rdi, rbx;
+  mov esi, 64;
+  call arena_alloc;
+  test rax, rax;
+  jz .oom;
+  mov byte [rax], r12b;
+  movzx eax, byte [rax];
+  mov [rbx + 8], r13;
   jmp .done;
 .oom:
   xor eax, eax;

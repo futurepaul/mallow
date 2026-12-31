@@ -114,7 +114,7 @@ pub fn lower_module(
         if pr.kind is .Inline {
             continue
         }
-        let proc_target: mallow.syntax.TargetArch = if pr.kind is .Gpu { .Ptx } else { target }
+        let proc_target: mallow.syntax.TargetArch = if pr.kind is .Gpu { .Ptx } else { target.model() }
         let lowered_proc = lower_proc(m, env, idx, pr, proc_target, mut distinct_values, mut diags)
         ir_procs.push(move lowered_proc)
     }
@@ -181,7 +181,7 @@ priv fn check_proc_call_graph(
                         "E0356",
                         call.1,
                         "direct call to gpu proc '$callee' is forbidden",
-                        "launch GPU kernels from host code using `<GpuDispatch kernel={$callee} ... />`"
+                        "launch GPU kernels from host code using `gpu_dispatch($callee, grid, (args...))`"
                     ))
                 }
                 if name_to_pi.get_cloned(callee) is .Some(dst) { edges.push(dst) }
@@ -382,13 +382,13 @@ priv fn assign_abi_params(
         .X86_64 => 6
         .Arm64 => 8
         .Wasm32 => 255
-        .Ptx => 0
+        .Ptx | .Spirv | .Metal | .Wgsl => 0
     }
     let max_fp_regs: u8 = match target {
         .X86_64 => 8
         .Arm64 => 8
         .Wasm32 => 255
-        .Ptx => 0
+        .Ptx | .Spirv | .Metal | .Wgsl => 0
     }
 
     for p in move params {
@@ -981,7 +981,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
         }
         .Assign { target, op, value } => lower_assign(mut lo, target, op, value, sp)
         .ExprStmt(eid) => {
-            let _ = lower_expr(mut lo, eid)
+            if !lower_effect(mut lo, eid, sp) { let _ = lower_expr(mut lo, eid) }
         }
         .If { cond, then_body, else_body } => lower_if(mut lo, cond, then_body, else_body)
         .MatchEnum { subject, arms } => lower_match(mut lo, subject, arms, sp)
@@ -1063,7 +1063,17 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                 lo.block_terminated[lo.cur_bb.idx.to_u64()] = true
             }
         }
-        .Jsx { tag, attrs, children } => lower_jsx(mut lo, tag, attrs, children, sp)
+        .Unsafe { body } => {
+            if inlining_gpu_helper(lo) {
+                lo.diags.push(mallow.diag.Diag.at("E0366", sp, "`unsafe` is not supported in a procedure called from `gpu proc`"))
+                return
+            }
+            lo.has_unsafe_block = true
+            let prev = lo.in_unsafe
+            lo.in_unsafe = true
+            lower_stmts(mut lo, body)
+            lo.in_unsafe = prev
+        }
         .Asm { mnemonic, operands } => {
             if inlining_gpu_helper(lo) {
                 lo.diags.push(mallow.diag.Diag.at("E0366", sp, "inline assembly is not supported in a procedure called from `gpu proc`"))
@@ -1107,6 +1117,12 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             emit_op(mut lo, .CheckAssert { cond: cv, is_static })
         }
         .InlineScope { ret_var, body } => {
+            // Straight-line instructions need no block to return to. A loop
+            // around them keeps a single-block body.
+            if ret_var is .None && !body.any({ s => !(lo.module.stmts[s.idx.to_u64()].kind is .Asm { .. } | .Lease { .. }) }) {
+                lower_stmts(mut lo, body)
+                return
+            }
             let exit_bb = new_block(mut lo, "inline_exit")
             let register = ret_var is .Some(rv) && lo.locals.get_cloned(rv) is .Some(v) && in_place(lo, val_type(lo, v))
             let ret_phi: Option<ValId> = if ret_var is .Some(rv) && !register {
@@ -1168,7 +1184,7 @@ priv fn collect_assigned_vars(lo: ProcLowerer, stmts: Vec<mallow.syntax.StmtId>,
                 for a in arms { collect_assigned_vars(lo, a.body, mut out) }
             }
             .Loop { body } | .While { body, .. } | .For { body, .. }
-            | .Jsx { children: body, .. } => collect_assigned_vars(lo, body, mut out)
+            | .Unsafe { body } => collect_assigned_vars(lo, body, mut out)
             .InlineScope { ret_var, body } => {
                 if ret_var is .Some(rv) {
                     if !out.contains(rv) {
@@ -1607,97 +1623,50 @@ priv fn convert_args(
     }
 }
 
-priv fn lower_jsx(
-    mut lo: ProcLowerer,
-    tag: str,
-    attrs: Vec<mallow.syntax.JsxAttr>,
-    children: Vec<mallow.syntax.StmtId>,
-    sp: mallow.diag.Span
-) {
-    if tag == "Unsafe" {
-        if inlining_gpu_helper(lo) {
-            lo.diags.push(mallow.diag.Diag.at("E0366", sp, "`<Unsafe>` is not supported in a procedure called from `gpu proc`"))
-            return
-        }
-        lo.has_unsafe_block = true
-        let prev = lo.in_unsafe
-        lo.in_unsafe = true
-        lower_stmts(mut lo, children)
-        lo.in_unsafe = prev
-        return
-    }
-    if tag == "GpuWait" {
-        emit_op(mut lo, .GpuWait)
-        return
-    }
-    if tag == "GpuDispatch" {
-        let kernel: str = ""
-        let grid_v: Option<ValId> = .None
-        let arg_ids: Vec<mallow.syntax.ExprId> = []
-        let arg_vals: Vec<ValId> = []
-        for a in attrs {
-            if a.name == "kernel" {
-                let ke = lo.module.exprs[a.value.idx.to_u64()]
-                if ke.kind is .Ident(kn) {
-                    kernel = kn.clone()
-                }
-            } else if a.name == "grid" {
-                grid_v = .Some(lower_expr(mut lo, a.value))
-            } else if a.name == "args" {
-                let ae = lo.module.exprs[a.value.idx.to_u64()].clone()
-                if ae.kind is .Tuple(items) {
-                    for it in items {
-                        arg_ids.push(it)
-                        arg_vals.push(lower_expr(mut lo, it))
-                    }
-                } else {
-                    arg_ids.push(a.value)
-                    arg_vals.push(lower_expr(mut lo, a.value))
-                }
+// Statements that submit or complete work outside the procedure. They have no
+// value. A declared procedure of the same name takes precedence.
+priv fn lower_effect(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, sp: mallow.diag.Span) -> bool {
+    let .Call { callee, args } = lo.module.exprs[eid.idx.to_u64()].kind.clone() else { return false }
+    if lo.index.proc_by_name.contains(callee) { return false }
+    match callee {
+        "io_submit" | "io_reclaim" => {
+            let vals: Vec<ValId> = []
+            for a in args { vals.push(lower_expr(mut lo, a)) }
+            if vals.is_empty() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects at least one buffer"))
+            } else if callee == "io_submit" {
+                emit_op(mut lo, .IoSubmit { args: vals })
+            } else {
+                for v in vals { lo.completions.push((callee.clone(), lo.vals[v.idx.to_u64()].name.clone())) }
+                emit_op(mut lo, .IoReclaim { args: vals })
             }
         }
-        let gv = if grid_v is .Some(v) {
-            v
-        } else {
-            let z = alloc_val(mut lo, "grid", .Prim(.U64), false)
-            emit_op(mut lo, .Const { dst: z, value: 1, float_text: "", ty: .Prim(.U64) })
-            z
+        "gpu_wait" => {
+            if !args.is_empty() { lo.diags.push(mallow.diag.Diag.at("E0302", sp, "gpu_wait expects no arguments")) }
+            emit_op(mut lo, .GpuWait)
         }
-        if lo.index.proc_by_name.get_cloned(kernel) is .Some(pi) {
-            convert_args(mut lo, pi, arg_ids, mut arg_vals, sp)
-        }
-        emit_op(mut lo, .GpuSubmit { kernel, grid: gv, args: arg_vals })
+        "gpu_dispatch" => lower_gpu_dispatch(mut lo, args, sp)
+        _ => return false
+    }
+    true
+}
+
+priv fn lower_gpu_dispatch(mut lo: ProcLowerer, args: Vec<mallow.syntax.ExprId>, sp: mallow.diag.Span) {
+    if args.len() != 3 {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "gpu_dispatch expects `gpu_dispatch(kernel, grid, (args...))`"))
         return
     }
-    if tag == "IoSubmit" {
-        let arg_vals: Vec<ValId> = []
-        for a in attrs {
-            arg_vals.push(lower_expr(mut lo, a.value))
-        }
-        emit_op(mut lo, .IoSubmit { args: arg_vals })
+    let .Ident(kernel) = lo.module.exprs[args[0].idx.to_u64()].kind.clone() else {
+        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "gpu_dispatch expects the name of a `gpu proc` as its kernel"))
         return
     }
-    if tag == "IoReclaim" || tag == "IoWait" {
-        let arg_vals: Vec<ValId> = []
-        for a in attrs {
-            if tag == "IoReclaim" || a.name == "buf" {
-                arg_vals.push(lower_expr(mut lo, a.value))
-            }
-        }
-        if tag == "IoWait" && arg_vals.is_empty() {
-            lo.diags.push(mallow.diag.Diag.at("E0202", sp, "IoWait requires a buf attribute"))
-            return
-        }
-        for v in arg_vals { lo.completions.push((tag.clone(), lo.vals[v.idx.to_u64()].name.clone())) }
-        emit_op(mut lo, .IoReclaim { args: arg_vals })
-        return
-    }
-    if tag == "GpuBatch" {
-        lower_stmts(mut lo, children)
-        return
-    }
-    // Expansion admits only the tags above.
-    lo.diags.push(mallow.diag.Diag.at("E0202", sp, "JSX tag '<$tag>' has no lowering"))
+    let grid = lower_expr(mut lo, args[1])
+    let ids: Vec<mallow.syntax.ExprId> =
+        if lo.module.exprs[args[2].idx.to_u64()].kind is .Tuple(items) { items.clone() } else { [args[2]] }
+    let vals: Vec<ValId> = []
+    for a in ids { vals.push(lower_expr(mut lo, a)) }
+    if lo.index.proc_by_name.get_cloned(kernel) is .Some(pi) { convert_args(mut lo, pi, ids, mut vals, sp) }
+    emit_op(mut lo, .GpuSubmit { kernel, grid, args: vals })
 }
 
 // =========================================================================
@@ -4361,7 +4330,7 @@ priv fn check_safe_inline_asm(
     span: mallow.diag.Span,
     mut diags: Vec<mallow.diag.Diag>
 ) {
-    // E0355: Forbidden raw safe stack operations outside `unsafe proc` / `<Unsafe>`
+    // E0355: Forbidden raw safe stack operations outside `unsafe proc` / `unsafe { }`
     if mnemonic == "push"
         || mnemonic == "pop"
         || mnemonic == "pushq"
@@ -4374,7 +4343,7 @@ priv fn check_safe_inline_asm(
             "E0355",
             span,
             "raw stack instruction '$mnemonic' is forbidden in safe proc",
-            "use typed `slot x: T;` or `slot arr: [T; N];` (or wrap raw stack ops in `<Unsafe>`)"
+            "use typed `slot x: T;` or `slot arr: [T; N];` (or wrap raw stack ops in `unsafe { }`)"
         ))
         return
     }

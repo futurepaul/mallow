@@ -92,25 +92,55 @@ test "parser parses inline asm including dotted ptx mnemonics" {
     assert found_asm
 }
 
-test "parser rejects deleted legacy jsx constructs with E0103 migration hints" {
-    let src = """
-        target x86_64;
-        proc old_stuff(n: u64) {
-          <StackFrame size={64}>
-            <ForRange idx={i} len={n}>
-              <Loop>
-                <Leave />
-              </Loop>
-            </ForRange>
-          </StackFrame>
-        }
-        """
-    let parsed = parse_source(src)
-    assert parsed.diags.len() == 4
-    for d in parsed.diags {
-        assert d.code == "E0103"
-        assert !d.help.is_empty()
+test "JSX and component declarations are ordinary syntax errors" {
+    for body in ["<Unsafe> nop; </Unsafe>", "<Loop><Leave /></Loop>", "<IoSubmit buf={b} />", "<IoWait buf={b} />",
+                 "<GpuDispatch kernel={k} grid={1} args={(b)} />", "<GpuWait />", "<Bump v={n} />",
+                 "<SaveRegs></SaveRegs>", "if n > 0 { <Children /> }"] {
+        let parsed = parse_source("target x86_64;\nproc f(b: mut slice<u8>, n: u64) {\n  $body\n}\n")
+        assert !parsed.diags.is_empty()
+        assert parsed.diags[0].code == "E0102" && parsed.diags[0].line == 3
+        assert parsed.diags[0].message == "unexpected token '<' at start of statement"
+        assert format_source("target x86_64;\nproc f() { $body }\n").is_err()
     }
+    let decl = parse_source("target x86_64;\ncomponent Bump(v) { v += 1; }\n")
+    assert decl.diags[0].code == "E0102" && decl.diags[0].message == "unexpected top-level token 'component'"
+    // The word is free for use as a name.
+    assert parse_source("target x86_64;\nproc component(component: u64) -> u64 { return component; }\n").diags.is_empty()
+}
+
+test "effects are plain statements that format canonically and expand" {
+    let src = """
+        target x86_64, ptx;
+
+        gpu proc kernel(v: mut buffer<f32>) workgroup(64) {
+          barrier();
+        }
+
+        io proc host(b: mut slice<u8>, v: mut vram<f32>) {
+          unsafe {
+            nop;
+          }
+          io_submit(b);
+          io_reclaim(b);
+          gpu_dispatch(kernel, 1, (v));
+          gpu_wait();
+        }
+
+        """
+    let .Ok(once) = format_source(src) else { assert false; return }
+    assert format_source(once) == .Ok(once.clone())
+    for want in ["  unsafe {\n    nop;\n  }\n", "  io_submit(b);\n  io_reclaim(b);\n",
+                 "  gpu_dispatch(kernel, 1, (v));\n  gpu_wait();\n"] {
+        assert once.contains(want)
+    }
+    let parsed = parse_source(once)
+    assert parsed.diags.is_empty()
+    let exp = expand_module(move parsed.module, .X86_64)
+    assert exp.diags.is_empty()
+    let body = exp.module.procs[1].body
+    assert body.len() == 5
+    let .Unsafe { body: inner } = exp.module.stmts[body[0].idx.to_u64()].kind else { assert false; return }
+    assert inner.len() == 1 && exp.module.stmts[inner[0].idx.to_u64()].kind is .Asm { .. }
 }
 
 test "formatter is canonical and idempotent on messy source" {
@@ -172,33 +202,94 @@ test "expander rejects false comptime law with E0205" {
     assert mallow.diag.has_code(exp.diags, "E0205")
 }
 
-test "expander resolves match target and user jsx components hygienically" {
+test "expander resolves match target around inline procs hygienically" {
     let src = """
         target x86_64, arm64;
-        component AddTwice(dst, amt) {
+        inline proc twice(amt: u64) -> u64 {
           lease tmp: u64 = amt;
-          dst += tmp;
-          dst += tmp;
+          return tmp + tmp;
         }
         proc bump(x: u64) -> u64 {
-          lease acc: u64 = x;
+          lease tmp: u64 = x;
           match target {
-            x86_64 => {
-              <AddTwice dst={acc} amt={3} />
-            }
-            arm64 => {
-              <AddTwice dst={acc} amt={5} />
-            }
+            x86_64 => { tmp += twice(3); }
+            arm64 => { tmp += twice(5); tmp += twice(7); }
           }
-          return acc;
+          return tmp;
         }
         """
-    let parsed = parse_source(src)
-    assert parsed.diags.is_empty()
-    let exp = expand_module(move parsed.module, .Arm64)
-    assert exp.diags.is_empty()
-    // lease acc + 3 expanded component stmts + return = 5 stmts
-    assert exp.module.procs[0].body.len() == 5
+    for (target, want) in [(TargetArch.X86_64, 1u64), (.Arm64, 2)] {
+        let parsed = parse_source(src)
+        assert parsed.diags.is_empty()
+        let exp = expand_module(move parsed.module, target)
+        assert exp.diags.is_empty()
+        // Only the selected arm's calls remain, and their `tmp` is not the caller's.
+        let scopes = 0u64
+        for sid in exp.module.procs[1].body {
+            let .InlineScope { body, .. } = exp.module.stmts[sid.idx.to_u64()].kind else { continue }
+            scopes += 1
+            for inner in body {
+                if exp.module.stmts[inner.idx.to_u64()].kind is .Lease { name, .. } { assert name != "tmp" }
+            }
+        }
+        assert scopes == want
+    }
+}
+
+test "GPU targets parse, print and stay distinct" {
+    for (name, target) in [("ptx", TargetArch.Ptx), ("spirv", .Spirv), ("metal", .Metal), ("wgsl", .Wgsl)] {
+        assert TargetArch.parse(name) == .Some(target) && target.name() == name
+        assert target.is_gpu() && target.model() == .Ptx
+        let src = "target $name;\n\ngpu proc k(v: mut buffer<f32>) workgroup(64) {\n  barrier();\n}\n"
+        assert format_source(src) == .Ok(src.clone())
+        let parsed = parse_source(src)
+        assert parsed.diags.is_empty() && parsed.module.targets.len() == 1
+        assert parsed.module.targets[0].arch == target
+    }
+    for target in [TargetArch.X86_64, .Arm64, .Wasm32] { assert !target.is_gpu() && target.model() == target }
+    for name in TARGET_NAMES.split("|") { assert TargetArch.parse(name) is .Some(t) && t.name() == name }
+    for src in ["target vulkan;", "target x86_64; proc f() { match target { vulkan => { } } }"] {
+        let parsed = parse_source(src)
+        assert parsed.diags[0].code == "E0102"
+        assert parsed.diags[0].message.contains("'vulkan'") && parsed.diags[0].message.contains(TARGET_NAMES)
+    }
+}
+
+test "match target in a gpu proc picks the requested GPU arm" {
+    let src = """
+        target x86_64, ptx, spirv, metal, wgsl;
+        gpu proc k(v: mut buffer<f32>) workgroup(64) {
+          match target {
+            ptx => { barrier(); }
+            spirv => { barrier(); barrier(); }
+            metal => { barrier(); barrier(); barrier(); }
+            wgsl => { barrier(); barrier(); barrier(); barrier(); }
+          }
+        }
+        """
+    // A CPU build of the module still checks its kernels, as the first GPU target.
+    for (target, want) in [(TargetArch.Ptx, 1u64), (.Spirv, 2), (.Metal, 3), (.Wgsl, 4), (.X86_64, 1)] {
+        let parsed = parse_source(src)
+        assert parsed.diags.is_empty()
+        let exp = expand_module(move parsed.module, target)
+        assert exp.diags.is_empty()
+        assert exp.module.procs[0].body.len() == want
+    }
+}
+
+test "match target without an arm for the target is E0504" {
+    let src = "target ptx, metal;\ngpu proc k(v: mut buffer<f32>) workgroup(64) {\n  match target { ptx => { barrier(); } }\n}\n"
+    for (text, target, bad) in [
+        (src.clone(), TargetArch.Ptx, false),
+        (src.clone(), .Metal, true),
+        (src.replace("} }\n", "} _ => { } }\n"), .Metal, false)
+    ] {
+        let parsed = parse_source(text)
+        assert parsed.diags.is_empty()
+        let exp = expand_module(move parsed.module, target)
+        assert exp.diags.is_empty() != bad
+        if bad { assert exp.diags[0].code == "E0504" && exp.diags[0].line == 3 && exp.diags[0].message.contains("'metal'") }
+    }
 }
 
 test "expander hygienically expands multi-call >6-arg inline proc" {
@@ -492,18 +583,5 @@ test "const and mut parameters are rejected outside inline procs and on unsuppor
         let parsed = parse_source("target x86_64(+avx512f);\n${row.0}\n")
         assert mallow.diag.has_code(parsed.diags, row.1)
         for d in parsed.diags { if d.code == row.1 { assert !d.help.is_empty() } }
-    }
-}
-
-test "JSX tags that never did anything are compile errors" {
-    for tag in ["SaveRegs", "EventLoop", "LoopScope", "GpuUpload", "GpuDownload"] {
-        for body in ["<$tag />", "<$tag></$tag>", "if n > 0 { <$tag></$tag> }"] {
-            let parsed = parse_source("target x86_64;\nproc f(n: u64) { $body }\n")
-            assert parsed.diags.is_empty()
-            let expanded = expand_module(move parsed.module, .X86_64)
-            assert expanded.diags.len() == 1
-            assert expanded.diags[0].code == "E0209" && expanded.diags[0].message.contains("<$tag>")
-            assert !expanded.diags[0].help.is_empty()
-        }
     }
 }

@@ -193,10 +193,10 @@ test "rejects E0355 raw safe stack ops outside unsafe but allows inside unsafe" 
           return;
         }
         proc scoped_ok() {
-          <Unsafe>
+          unsafe {
             push rbx;
             pop rbx;
-          </Unsafe>
+          }
           return;
         }
         """
@@ -341,8 +341,8 @@ test "dumps readable MwIr across x86_64 arm64 wasm32 and ptx targets" {
           }
         }
         export io proc run(a: vram<f32>, b: mut vram<f32>) {
-          <GpuDispatch kernel={vec_copy} grid={16} args={(a, b)} />
-          <GpuWait />
+          gpu_dispatch(vec_copy, 16, (a, b));
+          gpu_wait();
           return;
         }
         """
@@ -365,8 +365,8 @@ test "lowers io_submit io_reclaim loop while and inclusive for with break and co
     let src = """
         target x86_64;
         export io proc proactor_step(buf: mut slice<u8>, limit: u64) -> u64 {
-          <IoSubmit buf={buf} />
-          <IoReclaim buf={buf} />
+          io_submit(buf);
+          io_reclaim(buf);
           lease acc: u64 = 0;
           for i in 0..=limit {
             if i == 2 {
@@ -918,8 +918,8 @@ test "Round 11 nested inline expressions expand fully and while conditions run p
     }
 }
 
-test "Round 11 buffered IoWait lowers to IoReclaim on the submitted argument" {
-    let ir = interp_module("io proc f(b:mut slice<u8>) { <IoSubmit buf={b} /> <IoWait buf={b} /> }")
+test "Round 11 buffered io_reclaim lowers to IoReclaim on the submitted argument" {
+    let ir = interp_module("io proc f(b:mut slice<u8>) { io_submit(b); io_reclaim(b); }")
     let pr = ir.procs[0]
     assert pr.ops[1] is .IoReclaim { args } && args == [pr.abi_params[0].val]
 }

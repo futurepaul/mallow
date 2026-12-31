@@ -3,15 +3,13 @@
 // and request builder ported from abedelez/assemblium/src/net/http.asm.
 //
 // Constitution Phase 1 invariants:
-// - 0 `unsafe proc`, 0 `<Unsafe>`, 0 bare `ptr`, 0 pointers in memory, 0 recursion, 0 `extern`
+// - 0 `unsafe proc`, 0 `unsafe { }`, 0 bare `ptr`, 0 pointers in memory, 0 recursion, 0 `extern`
 // - Pure-data 64-byte `HttpResponse` & `HttpRequestSpec` layouts using `(off, len)` spans
 // - Goose typed `pool<HttpHeader>` + `index<u32 in HttpHeader>` header table (`E0358`/`E0359`-clean)
 // - AVX2 32-byte `vpcmpeqb` header-end scanner (`http_find_header_end`) + scalar tail
 // - Comptime 256-byte ASCII lowercase / hex / OWS LUTs & Kraken functional status laws
 
 target x86_64(+avx2);
-
-import target "../../std/std";
 
 // ============================================================================
 // HTTP/1.1 Protocol Constants
@@ -591,8 +589,8 @@ export proc http_parse_status_line(line: slice<u8>, out_resp: mut ptr<HttpRespon
 // Header Parsing & Case-Insensitive Lookup (Goose `pool<HttpHeader>`)
 // ============================================================================
 
-// Reusable comptime matcher comparing `raw[off..off+n]` CI against lowercase rodata `lit`.
-component HttpMatchLitCi(raw, off, lit, n) {
+// Returns 1 if `raw[off..off+n]` matches the lowercase literal `lit`, ignoring case.
+inline proc http_match_lit_ci(raw: slice<u8>, off: u64, lit: slice<u8>, const n: u64) -> u64 {
   lease ok: u64 = 1;
   for i in 0..n {
     lease pos: u64 = off + i;
@@ -615,12 +613,12 @@ component HttpMatchLitCi(raw, off, lit, n) {
 //   0="location"(8), 1="content-type"(12), 2="content-length"(14),
 //   3="transfer-encoding"(17), 4="content-encoding"(16), 5="connection"(10)
 proc http_match_hdr_name_ci(raw: slice<u8>, off: u64, hdr_id: u32) -> u64 {
-  if hdr_id == 0 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_location} n={8} /> }
-  if hdr_id == 1 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_ctype} n={12} /> }
-  if hdr_id == 2 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_clen} n={14} /> }
-  if hdr_id == 3 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_te} n={17} /> }
-  if hdr_id == 4 { <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_ce} n={16} /> }
-  <HttpMatchLitCi raw={raw} off={off} lit={http_hdr_conn} n={10} />
+  if hdr_id == 0 { return http_match_lit_ci(raw, off, http_hdr_location, 8); }
+  if hdr_id == 1 { return http_match_lit_ci(raw, off, http_hdr_ctype, 12); }
+  if hdr_id == 2 { return http_match_lit_ci(raw, off, http_hdr_clen, 14); }
+  if hdr_id == 3 { return http_match_lit_ci(raw, off, http_hdr_te, 17); }
+  if hdr_id == 4 { return http_match_lit_ci(raw, off, http_hdr_ce, 16); }
+  return http_match_lit_ci(raw, off, http_hdr_conn, 10);
 }
 
 // Helper: compares `raw[off..]` CI against well-known token literal ID & length:
@@ -628,30 +626,30 @@ proc http_match_hdr_name_ci(raw: slice<u8>, off: u64, hdr_id: u32) -> u64 {
 proc http_match_tok_ci(raw: slice<u8>, off: u64, seg_len: u64, tok_id: u32) -> u64 {
   if tok_id == 0 {
     if seg_len != 7 { return 0; }
-    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_chunked} n={7} />
+    return http_match_lit_ci(raw, off, http_tok_chunked, 7);
   }
   if tok_id == 1 {
     if seg_len != 4 { return 0; }
-    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_gzip} n={4} />
+    return http_match_lit_ci(raw, off, http_tok_gzip, 4);
   }
   if tok_id == 2 {
     if seg_len != 6 { return 0; }
-    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_xgzip} n={6} />
+    return http_match_lit_ci(raw, off, http_tok_xgzip, 6);
   }
   if tok_id == 3 {
     if seg_len != 2 { return 0; }
-    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_br} n={2} />
+    return http_match_lit_ci(raw, off, http_tok_br, 2);
   }
   if tok_id == 4 {
     if seg_len != 7 { return 0; }
-    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_deflate} n={7} />
+    return http_match_lit_ci(raw, off, http_tok_deflate, 7);
   }
   if tok_id == 5 {
     if seg_len != 10 { return 0; }
-    <HttpMatchLitCi raw={raw} off={off} lit={http_tok_keepalive} n={10} />
+    return http_match_lit_ci(raw, off, http_tok_keepalive, 10);
   }
   if seg_len != 5 { return 0; }
-  <HttpMatchLitCi raw={raw} off={off} lit={http_tok_close} n={5} />
+  return http_match_lit_ci(raw, off, http_tok_close, 5);
 }
 
 // Helper: returns 1 if comma-separated OWS-trimmed token list in `raw[val_off..+val_len]`
@@ -1326,8 +1324,9 @@ export proc http_unchunk(src: slice<u8>, dst: mut slice<u8>) -> i64 {
 // HTTP/1.1 Request Builder (Zero Buffer Overflows + CRLF Injection Defense)
 // ============================================================================
 
-// Comptime helper: appends a fixed-length rodata literal into `dst[cur..dst.len]`.
-component HttpAppendRodata(dst, cur, lit, n) {
+// Appends the `n` bytes of `lit` into `dst[pos..dst.len]`. Returns the new `pos`, or -1 if it does not fit.
+inline proc http_append_bytes(dst: mut slice<u8>, pos: count<u64>, lit: slice<u8>, const n: u64) -> i64 {
+  lease cur: count<u64> = pos;
   if cur > dst.len { return -1; }
   lease rem: count<u64> = dst.len - cur;
   if n > rem { return -1; }
@@ -1346,17 +1345,16 @@ component HttpAppendRodata(dst, cur, lit, n) {
 //   4=std_hdrs_ka(178), 5=std_hdrs_cl(173), 6=post_hdrs(65),
 //   7="Cookie: "(8), 8="If-None-Match: "(15), 9="\r\n"(2)
 proc http_append_lit(dst: mut slice<u8>, pos: count<u64>, lit_id: u32) -> i64 {
-  lease cur: count<u64> = pos;
-  if lit_id == 0 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_get} n={4} /> }
-  if lit_id == 1 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_post} n={5} /> }
-  if lit_id == 2 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_slash} n={1} /> }
-  if lit_id == 3 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_http11_host} n={HTTP_HTTP11_HOST_LEN} /> }
-  if lit_id == 4 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_std_hdrs_ka} n={HTTP_STD_HDRS_KA_LEN} /> }
-  if lit_id == 5 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_std_hdrs_cl} n={HTTP_STD_HDRS_CLOSE_LEN} /> }
-  if lit_id == 6 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_post_hdrs} n={HTTP_POST_HDRS_LEN} /> }
-  if lit_id == 7 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_cookie_hdr} n={8} /> }
-  if lit_id == 8 { <HttpAppendRodata dst={dst} cur={cur} lit={http_str_inm_hdr} n={15} /> }
-  <HttpAppendRodata dst={dst} cur={cur} lit={http_str_crlf} n={2} />
+  if lit_id == 0 { return http_append_bytes(dst, pos, http_str_get, 4); }
+  if lit_id == 1 { return http_append_bytes(dst, pos, http_str_post, 5); }
+  if lit_id == 2 { return http_append_bytes(dst, pos, http_str_slash, 1); }
+  if lit_id == 3 { return http_append_bytes(dst, pos, http_str_http11_host, HTTP_HTTP11_HOST_LEN); }
+  if lit_id == 4 { return http_append_bytes(dst, pos, http_str_std_hdrs_ka, HTTP_STD_HDRS_KA_LEN); }
+  if lit_id == 5 { return http_append_bytes(dst, pos, http_str_std_hdrs_cl, HTTP_STD_HDRS_CLOSE_LEN); }
+  if lit_id == 6 { return http_append_bytes(dst, pos, http_str_post_hdrs, HTTP_POST_HDRS_LEN); }
+  if lit_id == 7 { return http_append_bytes(dst, pos, http_str_cookie_hdr, 8); }
+  if lit_id == 8 { return http_append_bytes(dst, pos, http_str_inm_hdr, 15); }
+  return http_append_bytes(dst, pos, http_str_crlf, 2);
 }
 
 // Helper: appends `data[off..off+len]` (`span = (len << 32) | off`) into `dst[pos..dst.len]`.

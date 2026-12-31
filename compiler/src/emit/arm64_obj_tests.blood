@@ -732,7 +732,7 @@ priv fn arm_loop_source() -> str {
     """
     target arm64;
     export proc neon_loop(dst: u64, src: u64, blocks: u64) {
-        <Unsafe>
+        unsafe {
         movz x12, #0;
         .Lneon_next:
         cmp x12, x2;
@@ -745,7 +745,7 @@ priv fn arm_loop_source() -> str {
         add x12, x12, #1;
         b .Lneon_next;
         .Lneon_done:
-        </Unsafe>
+        }
     }
     """
 }
@@ -2184,9 +2184,9 @@ test "arm64 allow-unsafe links certified and unsafe procedures into one ELF64 or
             // it names, and x19 is saved.
             export proc block(x: u64, y: u64) -> u64 {
               lease a: u64 = x * 3;
-              <Unsafe>
+              unsafe {
               add x1, x1, 1; mov x8, 7; mov x9, 7; mov x10, 7; mov x11, 7; mov x12, 7; mov x19, 7;
-              </Unsafe>
+              }
               return a + y;
             }
             """
@@ -2196,7 +2196,7 @@ test "arm64 allow-unsafe links certified and unsafe procedures into one ELF64 or
                 .Err(e) => { std.sys.Stdio.eprintln(e.message); assert false; return }
             }
             assert linked.certified == ["bump", "entry", "pick", "leaf"]
-            assert linked.assumed == ["unsafe proc 'raw_safe' (unverified trust boundary)", "proc 'block' contains `<Unsafe>` block"]
+            assert linked.assumed == ["unsafe proc 'raw_safe' (unverified trust boundary)", "proc 'block' contains an `unsafe` block"]
             let single = match arm_mixed([arm_mixed_leaf()], format) {
                 .Ok(m) => m
                 .Err(e) => { std.sys.Stdio.eprintln(e.message); assert false; return }
@@ -2273,7 +2273,7 @@ test "arm64 allow-unsafe refuses what Lean or the raw assembler cannot place" {
             ("target arm64; export unsafe proc f() abi aapcs64 { b .gone; }", "no label '.gone'"),
             ("target arm64; export unsafe proc f() abi aapcs64 { wat x0; }", "wat"),
             ("target arm64; export unsafe proc f(a: x0 as u64) -> x0 as u64 abi aapcs64 { mov x9, x0; if a > 3 { mov x0, 1; } }", "raw assembly"),
-            ("target arm64; export proc f(x: u64) -> u64 { <Unsafe> bl f; </Unsafe> return x; }", "write an unsafe procedure"),
+            ("target arm64; export proc f(x: u64) -> u64 { unsafe { bl f; } return x; }", "write an unsafe procedure"),
         ] {
             for format in [Arm64Format.Elf64, .MachO64] {
                 match arm_mixed([src.clone()], format) {

@@ -21,7 +21,7 @@ pub struct ComptimeEnv {
     pub laws_checked: u32
 }
 
-/// Result of Phase 2 expansion (`comptime`, JSX templates, `inline proc`).
+/// Result of Phase 2 expansion (`comptime`, `match target`, `inline proc`).
 pub struct ExpandResult {
     pub module: Module
     pub env: ComptimeEnv
@@ -49,9 +49,16 @@ priv struct Expander {
     mutated: Vec<str> = []
 }
 
+// A CPU build still type checks its kernels, for the first GPU target declared.
+priv fn kernel_target(m: Module, host: TargetArch) -> TargetArch {
+    if host.is_gpu() { return host }
+    for ts in m.targets { if ts.arch.is_gpu() { return ts.arch } }
+    .Ptx
+}
+
 /// Run Phase 2 expansion on a parsed module for a specific target architecture.
 /// Evaluates `const`/`comptime`/`law`, checks `inline proc` acyclicity (`E0356`),
-/// resolves `comptime if` and `match target`, and expands JSX components and `inline proc`s.
+/// resolves `comptime if` and `match target`, and expands `inline proc`s.
 pub fn expand_module(move m: Module, target: TargetArch) -> ExpandResult {
     let env = ComptimeEnv {
         consts: Map.new()
@@ -98,7 +105,10 @@ pub fn expand_module(move m: Module, target: TargetArch) -> ExpandResult {
                 ex.shadowed = Set.new()
                 for p in ex.module.procs[i].params { shadow_const(mut ex, p.name) }
                 shadow_consts(mut ex, body)
+                let host = ex.target
+                if ex.module.procs[i].kind is .Gpu { ex.target = kernel_target(ex.module, host) }
                 let expanded = expand_stmts(mut ex, body, 0)
+                ex.target = host
                 ex.module.procs[i].body = expanded
             }
         }
@@ -173,7 +183,7 @@ priv fn stmt_parts(kind: StmtKind) -> (Vec<ExprId>, Vec<Vec<StmtId>>) {
             bodies.push(then_body.clone())
             bodies.push(else_body.clone())
         }
-        .Loop { body } | .InlineScope { body, .. } => bodies.push(body.clone())
+        .Loop { body } | .InlineScope { body, .. } | .Unsafe { body } => bodies.push(body.clone())
         .While { cond, body } => { exprs.push(cond); bodies.push(body.clone()) }
         .For { start, end, body, .. } => { exprs.push(start); exprs.push(end); bodies.push(body.clone()) }
         .ComptimeFor { start, end, iter_expr, body, .. } => {
@@ -185,10 +195,6 @@ priv fn stmt_parts(kind: StmtKind) -> (Vec<ExprId>, Vec<Vec<StmtId>>) {
             for a in arms { bodies.push(a.body.clone()) }
         }
         .MatchTarget { arms } => { for a in arms { bodies.push(a.body.clone()) } }
-        .Jsx { attrs, children, .. } => {
-            for a in attrs { exprs.push(a.value) }
-            bodies.push(children.clone())
-        }
         .Shared { .. } | .Break | .Continue | .Label(_) | .Asm { .. } => {}
     }
     (exprs, bodies)
@@ -746,7 +752,7 @@ priv fn eval_rodata_stmts(
             .Lease { .. } | .Slot { .. } | .Shared { .. } | .Assign { .. } | .ExprStmt(_)
             | .If { .. } | .Loop { .. } | .While { .. } | .For { .. } | .Break | .Continue | .Return { .. }
             | .Check { .. } | .GlobalStore { .. } | .Label(_) | .CompileError(_) | .MatchEnum { .. }
-            | .MatchTarget { .. } | .Jsx { .. } | .Asm { .. } | .InlineScope { .. } => {}
+            | .MatchTarget { .. } | .Unsafe { .. } | .Asm { .. } | .InlineScope { .. } => {}
         }
     }
 }
@@ -829,7 +835,7 @@ priv fn dfs_call_cycle(u: u64, adj: Vec<Vec<u64>>, mut color: Vec<u8>) -> Option
     .None
 }
 
-/// Before expansion include named calls, compile-time branches and JSX attributes.
+/// Before expansion include named calls and compile-time branches.
 /// After expansion only ordinary calls in runtime expressions form graph edges.
 pub fn proc_calls(m: Module, body: Vec<StmtId>, before_expansion: bool) -> Vec<(str, mallow.diag.Span)> {
     let calls: Vec<(str, mallow.diag.Span)> = []
@@ -853,7 +859,7 @@ priv fn collect_calls(m: Module, stmts: Vec<StmtId>, early: bool, mut calls: Vec
                 collect_calls(m, then_body, early, mut calls)
                 collect_calls(m, else_body, early, mut calls)
             }
-            .Loop { body } | .InlineScope { body, .. } => collect_calls(m, body, early, mut calls)
+            .Loop { body } | .InlineScope { body, .. } | .Unsafe { body } => collect_calls(m, body, early, mut calls)
             .While { cond, body } => {
                 expr_calls(m, cond, early, mut calls)
                 collect_calls(m, body, early, mut calls)
@@ -875,12 +881,6 @@ priv fn collect_calls(m: Module, stmts: Vec<StmtId>, early: bool, mut calls: Vec
             .MatchTarget { arms } => {
                 if !early { continue }
                 for arm in arms { collect_calls(m, arm.body, early, mut calls) }
-            }
-            .Jsx { attrs, children, .. } => {
-                if early {
-                    for a in attrs { expr_calls(m, a.value, early, mut calls) }
-                }
-                collect_calls(m, children, early, mut calls)
             }
             .Check { cond, .. } | .GlobalStore { value: cond, .. } => expr_calls(m, cond, early, mut calls)
             .ComptimeFor { body, .. } => if early { collect_calls(m, body, early, mut calls) }
@@ -917,7 +917,7 @@ priv fn expr_calls(m: Module, eid: ExprId, early: bool, mut calls: Vec<(str, mal
 }
 
 // =========================================================================
-// Statement & Template Expansion (comptime if, match target, JSX, inline proc)
+// Statement Expansion (comptime if, match target, inline proc)
 // =========================================================================
 
 priv fn find_inline_proc(m: Module, name: str) -> Option<u64> {
@@ -927,58 +927,6 @@ priv fn find_inline_proc(m: Module, name: str) -> Option<u64> {
         }
     }
     .None
-}
-
-priv fn find_component(m: Module, name: str) -> Option<u64> {
-    for i in 0..m.components.len() {
-        if m.components[i].name == name {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-// These tags once expanded to their children alone. Each name promised an
-// effect that never happened.
-priv fn removed_jsx_tag(tag: str) -> Option<(str, str)> {
-    match tag {
-        "SaveRegs" => .Some((
-            "<SaveRegs> does not save registers and has been removed",
-            "save and restore each callee-saved register with `push` and `pop`, or use `lease` locals in a safe proc"
-        ))
-        "EventLoop" => .Some((
-            "<EventLoop> does not loop and has been removed",
-            "write `loop { ... }`, or jump to a label in an `unsafe proc`"
-        ))
-        "LoopScope" => .Some((
-            "<LoopScope> does not redirect `break` or `continue` and has been removed",
-            "jump to the labels directly, or use `loop`, `while` or `for`"
-        ))
-        "GpuUpload" | "GpuDownload" => .Some((
-            "<$tag> does not copy any data and has been removed",
-            "copy between host and device memory in the host program, around `<GpuDispatch>` and `<GpuWait />`"
-        ))
-        _ => .None
-    }
-}
-
-priv fn is_builtin_jsx_tag(tag: str) -> bool {
-    tag == "GpuDispatch"
-        || tag == "GpuWait"
-        || tag == "GpuBatch"
-        || tag == "IoSubmit"
-        || tag == "IoReclaim"
-        || tag == "IoWait"
-        || tag == "Unsafe"
-}
-
-priv fn is_legacy_jsx_tag(tag: str) -> bool {
-    tag == "Loop"
-        || tag == "ForRange"
-        || tag == "ForRangeFrom"
-        || tag == "RepeatDown"
-        || tag == "StackFrame"
-        || tag == "Leave"
 }
 
 priv fn expand_stmts(mut ex: Expander, stmts: Vec<StmtId>, depth: u32) -> Vec<StmtId> {
@@ -1006,7 +954,7 @@ priv fn expand_iteration(mut ex: Expander, body: Vec<StmtId>, subst: Map<str, Ex
     let rename: Map<str, str> = Map.new()
     let hid = ex.next_hygiene
     ex.next_hygiene += 1
-    let cloned = clone_stmts_hygienic(mut ex.module, body, "__cf_${hid}_", mut rename, subst, [])
+    let cloned = clone_stmts_hygienic(mut ex.module, body, "__cf_${hid}_", mut rename, subst)
     expand_stmts(mut ex, cloned, depth + 1)
 }
 
@@ -1139,6 +1087,7 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
             out.push(ex.module.add_stmt(Stmt { kind: .MatchEnum { subject, arms: expanded }, span: sp }))
         }
         .MatchTarget { arms } => {
+            // Doing nothing on a target nobody considered would still certify.
             // Prefer the first exact match, even when a wildcard precedes it.
             let priority: Vec<Option<TargetArch>> = [.Some(ex.target), .None]
             for wanted in priority {
@@ -1149,36 +1098,12 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
                     }
                 }
             }
+            ex.diags.push(mallow.diag.Diag.at(
+                "E0504", sp, "match target has no arm for '${ex.target.name()}'; add one, or `_ => { }` to do nothing"))
         }
-        .Jsx { tag, attrs, children } => {
-            if is_legacy_jsx_tag(tag) {
-                // Already diagnosed with E0103 during parse; drop cleanly.
-                return
-            }
-            if removed_jsx_tag(tag) is .Some((message, help)) {
-                ex.diags.push(mallow.diag.Diag.with_help("E0209", sp, message, help))
-                // Visit the children for their own errors.
-                out.append_move(expand_stmts(mut ex, children, depth + 1))
-                return
-            }
-            if is_builtin_jsx_tag(tag) {
-                let attrs = attrs.clone()
-                for i in 0..attrs.len() {
-                    attrs[i].value = expand_expr(mut ex, attrs[i].value, depth, mut out)
-                }
-                let exp_children = expand_stmts(mut ex, children, depth + 1)
-                let new_sid = ex.module.add_stmt(Stmt {
-                    kind: .Jsx { tag, attrs, children: exp_children }
-                    span: sp
-                })
-                out.push(new_sid)
-                return
-            }
-            if find_component(ex.module, tag) is .Some(ci) {
-                expand_component_call(mut ex, ci, attrs, children, sp, depth + 1, mut out)
-            } else {
-                ex.diags.push(mallow.diag.Diag.at("E0202", sp, "unknown JSX component '<$tag>'"))
-            }
+        .Unsafe { body } => {
+            let nb = expand_stmts(mut ex, body, depth + 1)
+            out.push(ex.module.add_stmt(Stmt { kind: .Unsafe { body: nb }, span: sp }))
         }
         .Lease { name, saved, ty, init } => {
             let init = expand_optional(mut ex, init, depth, mut out)
@@ -1200,15 +1125,6 @@ priv fn expand_one_stmt(mut ex: Expander, sid: StmtId, depth: u32, mut out: Vec<
             let norm_e = expand_expr_inner(mut ex, eid, depth, false, mut out)
             let e = ex.module.exprs[norm_e.idx.to_u64()].clone()
             if e.kind is .Call { callee, args } {
-                if callee == "io_submit" || callee == "io_reclaim" {
-                    let tag = if callee == "io_submit" { "IoSubmit" } else { "IoReclaim" }
-                    let jattrs: Vec<JsxAttr> = []
-                    for ai in 0..args.len() {
-                        jattrs.push(JsxAttr { name: "arg$ai", value: args[ai], span: sp })
-                    }
-                    out.push(ex.module.add_stmt(Stmt { kind: .Jsx { tag, attrs: jattrs, children: [] }, span: sp }))
-                    return
-                }
                 if find_inline_proc(ex.module, callee) is .Some(pi) {
                     if ex.module.procs[pi].ret_ty.is_some() {
                         let unused = inline_result(mut ex, pi, args, sp, depth, mut out)
@@ -1300,6 +1216,7 @@ priv fn find_proc_param_names(m: Module, callee: str) -> Option<Vec<str>> {
             return .Some(names)
         }
     }
+    if callee == "gpu_dispatch" { return .Some(["kernel", "grid", "args"]) }
     .None
 }
 
@@ -1444,38 +1361,6 @@ priv fn expand_expr_inner(
     ex.module.add_expr(Expr { kind, span: sp })
 }
 
-priv fn expand_component_call(
-    mut ex: Expander,
-    comp_idx: u64,
-    attrs: Vec<JsxAttr>,
-    children: Vec<StmtId>,
-    sp: mallow.diag.Span,
-    depth: u32,
-    mut out: Vec<StmtId>
-) {
-    let comp = ex.module.components[comp_idx].clone()
-    let expr_subst: Map<str, ExprId> = Map.new()
-    for a in attrs {
-        expr_subst.insert(a.name.clone(), a.value)
-    }
-    for pname in comp.params {
-        if !expr_subst.contains(pname) {
-            ex.diags.push(mallow.diag.Diag.at(
-                "E0203",
-                sp,
-                "component '<${comp.name}>' missing required attribute '$pname'"
-            ))
-            return
-        }
-    }
-    let hid = ex.next_hygiene
-    ex.next_hygiene += 1
-    let prefix = "__cmp_${hid}_"
-    let rename: Map<str, str> = Map.new()
-    let cloned = clone_stmts_hygienic(mut ex.module, comp.body, prefix, mut rename, expr_subst, children)
-    out.append_move(expand_stmts(mut ex, cloned, depth))
-}
-
 priv fn expand_inline_proc_call(
     mut ex: Expander,
     proc_idx: u64,
@@ -1558,7 +1443,7 @@ priv fn inline_body(
         }))
     }
 
-    let cloned_body = clone_stmts_hygienic(mut ex.module, pr.body, prefix, mut rename, empty_subst, [])
+    let cloned_body = clone_stmts_hygienic(mut ex.module, pr.body, prefix, mut rename, empty_subst)
     scope.append_move(expand_stmts(mut ex, cloned_body, depth))
     true
 }
@@ -1606,8 +1491,6 @@ priv fn asm_name(name: str) -> str {
 
 // Whether the body of an inline procedure can write the register behind `name`.
 priv fn writes_register(ex: Expander, stmts: Vec<StmtId>, name: str) -> bool {
-    let names: Set<str> = Set.new()
-    let _ = names.insert(name.clone())
     for sid in stmts {
         let kind = ex.module.stmts[sid.idx.to_u64()].kind
         if kind is .Asm { mnemonic, operands } {
@@ -1617,10 +1500,7 @@ priv fn writes_register(ex: Expander, stmts: Vec<StmtId>, name: str) -> bool {
         }
         if kind is .Assign { target, .. } && plain_name(ex.module, target) == .Some(name.clone()) { return true }
         let (exprs, bodies) = stmt_parts(kind)
-        let opaque = kind is .Jsx { .. }
-        for e in exprs {
-            if if opaque { reads_any(ex.module, e, names) } else { passes_mut(ex, e, name) } { return true }
-        }
+        for e in exprs { if passes_mut(ex, e, name) { return true } }
         for body in bodies { if writes_register(ex, body, name) { return true } }
     }
     false
@@ -1663,21 +1543,12 @@ priv fn clone_stmts_hygienic(
     stmts: Vec<StmtId>,
     prefix: str,
     mut rename: Map<str, str>,
-    expr_subst: Map<str, ExprId>,
-    children_subst: Vec<StmtId>
+    expr_subst: Map<str, ExprId>
 ) -> Vec<StmtId> {
     let out: Vec<StmtId> = []
     for sid in stmts {
         let st = m.stmts[sid.idx.to_u64()].clone()
         let sp = st.span
-        if st.kind is .Jsx { tag, .. } {
-            if tag == "Children" {
-                for ch in children_subst {
-                    out.push(ch)
-                }
-                continue
-            }
-        }
         let kind: StmtKind = match st.kind {
             .Lease { name, saved, ty, init } => {
                 let new_init = clone_optional_expr(mut m, init, rename, expr_subst)
@@ -1706,19 +1577,19 @@ priv fn clone_stmts_hygienic(
                 let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)
                 let then_names = rename.clone()
                 let else_names = rename.clone()
-                let nt = clone_stmts_hygienic(mut m, then_body, prefix, mut then_names, expr_subst, children_subst)
-                let ne = clone_stmts_hygienic(mut m, else_body, prefix, mut else_names, expr_subst, children_subst)
+                let nt = clone_stmts_hygienic(mut m, then_body, prefix, mut then_names, expr_subst)
+                let ne = clone_stmts_hygienic(mut m, else_body, prefix, mut else_names, expr_subst)
                 .If { cond: nc, then_body: nt, else_body: ne }
             }
             .Loop { body } => {
                 let names = rename.clone()
-                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst, children_subst)
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst)
                 .Loop { body: nb }
             }
             .While { cond, body } => {
                 let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)
                 let names = rename.clone()
-                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst, children_subst)
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst)
                 .While { cond: nc, body: nb }
             }
             .For { var, start, end, inclusive, body } => {
@@ -1727,7 +1598,7 @@ priv fn clone_stmts_hygienic(
                 let fresh = "${prefix}${var}"
                 let names = rename.clone()
                 names.insert(var, fresh.clone())
-                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst, children_subst)
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst)
                 .For { var: fresh, start: ns, end: ne, inclusive, body: nb }
             }
             .Break => .Break
@@ -1738,15 +1609,15 @@ priv fn clone_stmts_hygienic(
             }
             .ComptimeIf { cond, then_body, else_body } => {
                 let nc = clone_expr_hygienic(mut m, cond, rename, expr_subst)
-                let nt = clone_stmts_hygienic(mut m, then_body, prefix, mut rename, expr_subst, children_subst)
-                let ne = clone_stmts_hygienic(mut m, else_body, prefix, mut rename, expr_subst, children_subst)
+                let nt = clone_stmts_hygienic(mut m, then_body, prefix, mut rename, expr_subst)
+                let ne = clone_stmts_hygienic(mut m, else_body, prefix, mut rename, expr_subst)
                 .ComptimeIf { cond: nc, then_body: nt, else_body: ne }
             }
             .ComptimeFor { var, var2, start, end, inclusive, iter_expr, body } => {
                 let ns = clone_optional_expr(mut m, start, rename, expr_subst)
                 let ne = clone_optional_expr(mut m, end, rename, expr_subst)
                 let ni = clone_optional_expr(mut m, iter_expr, rename, expr_subst)
-                let nb = clone_stmts_hygienic(mut m, body, prefix, mut rename, expr_subst, children_subst)
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut rename, expr_subst)
                 .ComptimeFor { var, var2, start: ns, end: ne, inclusive, iter_expr: ni, body: nb }
             }
             .ComptimeLet { name, value } => {
@@ -1772,7 +1643,7 @@ priv fn clone_stmts_hygienic(
                 let new_arms: Vec<MatchArm> = []
                 for a in arms {
                     let local = rename.clone()
-                    let body = clone_stmts_hygienic(mut m, a.body, prefix, mut local, expr_subst, children_subst)
+                    let body = clone_stmts_hygienic(mut m, a.body, prefix, mut local, expr_subst)
                     new_arms.push(MatchArm { patterns: a.patterns.clone(), body, span: a.span })
                 }
                 .MatchEnum { subject: value, arms: new_arms }
@@ -1780,19 +1651,15 @@ priv fn clone_stmts_hygienic(
             .MatchTarget { arms } => {
                 let new_arms: Vec<TargetArm> = []
                 for arm in arms {
-                    let nb = clone_stmts_hygienic(mut m, arm.body, prefix, mut rename, expr_subst, children_subst)
+                    let nb = clone_stmts_hygienic(mut m, arm.body, prefix, mut rename, expr_subst)
                     new_arms.push(TargetArm { arch: arm.arch, body: nb, span: arm.span })
                 }
                 .MatchTarget { arms: new_arms }
             }
-            .Jsx { tag, attrs, children } => {
-                let new_attrs: Vec<JsxAttr> = []
-                for a in attrs {
-                    let nv = clone_expr_hygienic(mut m, a.value, rename, expr_subst)
-                    new_attrs.push(JsxAttr { name: a.name.clone(), value: nv, span: a.span })
-                }
-                let nc = clone_stmts_hygienic(mut m, children, prefix, mut rename, expr_subst, children_subst)
-                .Jsx { tag, attrs: new_attrs, children: nc }
+            .Unsafe { body } => {
+                let names = rename.clone()
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut names, expr_subst)
+                .Unsafe { body: nb }
             }
             .Asm { mnemonic, operands } => {
                 let new_ops: Vec<str> = []
@@ -1807,7 +1674,7 @@ priv fn clone_stmts_hygienic(
                 } else {
                     .None
                 }
-                let nb = clone_stmts_hygienic(mut m, body, prefix, mut rename, expr_subst, children_subst)
+                let nb = clone_stmts_hygienic(mut m, body, prefix, mut rename, expr_subst)
                 .InlineScope { ret_var: nr, body: nb }
             }
         }

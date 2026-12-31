@@ -198,14 +198,14 @@ test "rejects direct and mutual recursion (E0356)" {
     assert has_diag_code(mutual.diags, "E0356") || has_diag_code(r_mutual.diags, "E0356")
 }
 
-test "Round 9 P0-4 & P0-3: rejects IoReclaim on gpu_in_flight (E0346) and live ymm across GpuDispatch (E0324)" {
-    let r9_p0_4 = compile_and_verify("target x86_64, ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nio proc bad_reclaim(v: mut vram<f32>) {\n  <GpuDispatch kernel={k} grid={1} args={(v)} />\n  <IoReclaim buf={v} />\n  <GpuWait />\n}\n", .Some(.X86_64))
+test "Round 9 P0-4 & P0-3: rejects io_reclaim on gpu_in_flight (E0346) and live ymm across gpu_dispatch (E0324)" {
+    let r9_p0_4 = compile_and_verify("target x86_64, ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nio proc bad_reclaim(v: mut vram<f32>) {\n  gpu_dispatch(k, 1, (v));\n  io_reclaim(v);\n  gpu_wait();\n}\n", .Some(.X86_64))
     assert has_diag_code(r9_p0_4.diags, "E0346")
 
-    let r9_p0_3_bad = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nproc bad_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  <GpuDispatch kernel={k} grid={1} args={(v)} />\n  <GpuWait />\n}\n", .Some(.X86_64))
+    let r9_p0_3_bad = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nproc bad_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  gpu_dispatch(k, 1, (v));\n  gpu_wait();\n}\n", .Some(.X86_64))
     assert has_diag_code(r9_p0_3_bad.diags, "E0324")
 
-    let r9_p0_3_ok = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nproc ok_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  vzeroupper;\n  <GpuDispatch kernel={k} grid={1} args={(v)} />\n  <GpuWait />\n}\n", .Some(.X86_64))
+    let r9_p0_3_ok = compile_and_verify("target x86_64(+avx2), ptx;\ngpu proc k(v: mut vram<f32>) workgroup(64) {\n}\nproc ok_ymm(v: mut vram<f32>) {\n  vpxor ymm0, ymm0, ymm0;\n  vzeroupper;\n  gpu_dispatch(k, 1, (v));\n  gpu_wait();\n}\n", .Some(.X86_64))
     assert r9_p0_3_ok.diags.is_empty()
 }
 
@@ -675,12 +675,12 @@ test "Round 10 PTX divergence, NaN, raw asm, unsupported PTX ops, and interproce
 
     // P1-9: interprocedural io_submits propagation (param and global)
     assert check_has_code(
-        "target x86_64;\nio proc sub(buf: mut slice<u64>) -> u64 { <IoSubmit buf={buf} /> return 0; }\nexport io proc f(buf: mut slice<u64>) -> u64 { lease r: u64 = sub(buf); if buf.len > 0 { buf[0] = 5; } return r; }\n",
+        "target x86_64;\nio proc sub(buf: mut slice<u64>) -> u64 { io_submit(buf); return 0; }\nexport io proc f(buf: mut slice<u64>) -> u64 { lease r: u64 = sub(buf); if buf.len > 0 { buf[0] = 5; } return r; }\n",
         .Some(.X86_64),
         "E0346"
     )
     assert check_has_code(
-        "target x86_64;\nglobal g: [u64; 8];\nexport io proc f() -> u64 { <IoSubmit buf={g} /> g[0] = 5; return 0; }\n",
+        "target x86_64;\nglobal g: [u64; 8];\nexport io proc f() -> u64 { io_submit(g); g[0] = 5; return 0; }\n",
         .Some(.X86_64),
         "E0346"
     )
@@ -1039,8 +1039,8 @@ test "Round 11 GPU dispatch checks every kernel requirement against host argumen
     let host = """
         export proc go(xs: mut slice<u32>, i: u32) {
           if i >= xs.len { return; }
-          <GpuDispatch kernel={k} grid={1} args={(xs, i)} />
-          <GpuWait />
+          gpu_dispatch(k, 1, (xs, i));
+          gpu_wait();
         }
         """
     assert compile_and_verify(kernel, .Some(.Ptx)).diags.is_empty()
@@ -1052,12 +1052,12 @@ test "Round 11 GPU dispatch checks every kernel requirement against host argumen
 }
 
 test "Round 11 I/O submission and reclaim require unique buffer identities after a join" {
-    for action in ["IoSubmit", "IoReclaim"] {
+    for action in ["io_submit", "io_reclaim"] {
         let src = """
             io proc f(b: mut slice<u8>, c: mut slice<u8>, z: u64) {
               lease d: mut slice<u8> = b;
               if z > 3 { d = c; }
-              <$action buf={d} />
+              $action(d);
             }
             """
         assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0346")
@@ -1174,9 +1174,9 @@ test "Round 12 direct and transitive callees cannot write in-flight globals" {
         proc write_data() { data[0] = 5; }
         proc relay() { write_data(); }
         export io proc f() {
-          <IoSubmit buf={data} />
+          io_submit(data);
           relay();
-          <IoReclaim buf={data} />
+          io_reclaim(data);
         }
         """
     for call in ["relay();", "write_data();"] {
@@ -1185,7 +1185,7 @@ test "Round 12 direct and transitive callees cannot write in-flight globals" {
         let separate = bad.replace("data[0]", "other[0]")
         assert compile_and_verify(separate, .Some(.X86_64)).diags.is_empty()
     }
-    let reclaimed = src.replace("relay();", "").replace("<IoReclaim buf={data} />", "<IoReclaim buf={data} /> relay();")
+    let reclaimed = src.replace("relay();", "").replace("io_reclaim(data);", "io_reclaim(data); relay();")
     assert compile_and_verify(reclaimed, .Some(.X86_64)).diags.is_empty()
     let field = src.replace("global data: [u64; 8];", "layout Node { x: u64, } global data: [Node; 8];").replace("data[0]", "data[0].x")
     assert has_diag_code(compile_and_verify(field, .Some(.X86_64)).diags, "E0346")
@@ -1254,9 +1254,9 @@ test "Round 13 callee reads of in-flight globals include fields and transitive c
         proc peek()->u64 { return data[0]; }
         proc relay()->u64 { return peek(); }
         export io proc f() {
-          <IoSubmit buf={data} />
+          io_submit(data);
           relay();
-          <IoReclaim buf={data} />
+          io_reclaim(data);
         }
         """
     for call in ["peek();", "relay();"] {
@@ -1414,11 +1414,11 @@ test "vector definitions must reach every read across joins, loops and vzerouppe
 }
 
 test "read-only views can alias but I/O ownership transfer requires a unique buffer" {
-    let src = "io proc f(s:slice<u8>) { <IoSubmit buf={s} /> }"
+    let src = "io proc f(s:slice<u8>) { io_submit(s); }"
     assert has_diag_code(compile_and_verify(src, .Some(.X86_64)).diags, "E0346")
     let borrowed = src.replace("s:slice", "s:mut slice")
     assert has_diag_code(compile_and_verify(borrowed, .Some(.X86_64)).diags, "E0346")
-    assert compile_and_verify(borrowed.replace("/> }", "/> <IoWait buf={s} /> }"), .Some(.X86_64)).diags.is_empty()
+    assert compile_and_verify(borrowed.replace("(s); }", "(s); io_reclaim(s); }"), .Some(.X86_64)).diags.is_empty()
 }
 
 test "nested fields require each array bound, pool bound, tag and write permission" {
@@ -1577,7 +1577,7 @@ test "scratch capacity must match this exact partition and scratch cannot alias 
 priv fn guard_probe(need: str, body: str) -> str {
     """
     target x86_64(+avx512f, +avx2);
-    component Copy64(d, p, i) {
+    inline proc copy64(d: mut slice<u8>, p: slice<u8>, i: u64) {
       lease x: v512;
       vmovdqu32 x, [p.ptr + i];
       vmovdqu32 [d.ptr], x;
@@ -1609,8 +1609,8 @@ test "bounds facts reach the caller of an inlined bool guard and Lean certifies 
                 "if need(i, p.len, 64) { $store }",
                 "if need(i, p.len, 64) && need(0, d.len, 64) { $store }",
                 "if !need(i, p.len, 64) || !need(0, d.len, 64) { return; } $store",
-                // Components take the same facts.
-                "if !need(i, p.len, 64) { return; } <Copy64 d={d} p={p} i={i} />",
+                // Raw loads and stores in the inlined body take the same facts.
+                "if !need(i, p.len, 64) { return; } copy64(d, p, i);",
             ] {
                 // A guard with several returns keeps its facts only as the whole condition.
                 if need == early && body.contains("need(0,") { continue }

@@ -4,13 +4,16 @@
 
 target x86_64(+avx2, +bmi2, +avx512f, +avx512bw);
 
-// Horizontal sum of 4 i32 lanes in vsrc (xmm) into i32 dst.
-component HSumI32x4(dst, vsrc, vtmp) {
-  vpshufd xmm(vtmp), xmm(vsrc), 0xEE;
-  vpaddd xmm(vsrc), xmm(vsrc), xmm(vtmp);
-  vpshufd xmm(vtmp), xmm(vsrc), 0x55;
-  vpaddd xmm(vsrc), xmm(vsrc), xmm(vtmp);
-  vmovd dst, xmm(vsrc);
+// Horizontal sum of the low 4 i32 lanes.
+inline proc hsum_i32x4(mut v: v512) -> i32 {
+  lease swap: v128;
+  lease sum: i32;
+  vpshufd swap, xmm(v), 0xEE;
+  vpaddd xmm(v), xmm(v), swap;
+  vpshufd swap, xmm(v), 0x55;
+  vpaddd xmm(v), xmm(v), swap;
+  vmovd sum, xmm(v);
+  return sum;
 }
 
 // 16-bit integer dot product: sum(i32(v1[i]) * i32(v2[i])).
@@ -106,7 +109,7 @@ export proc mw_audio_scalarproduct_int16(v1: slice<i16>, v2: slice<i16>) -> i32 
       i += 8;
     }
 
-    <HSumI32x4 dst={total} vsrc={vacc0} vtmp={va0} />
+    total = hsum_i32x4(vacc0);
     vzeroupper;
   }
 

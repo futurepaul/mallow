@@ -16,8 +16,6 @@
 
 target x86_64(+avx2, +bmi2);
 
-import target "../../std/std";
-
 // ============================================================================
 // Baseline JPEG Constants & Layout Offsets
 // ============================================================================
@@ -306,7 +304,7 @@ rodata jpeg_avx_consts align(32) {
 }
 
 // ============================================================================
-// Pure-v2 Slice Read/Write Helpers & Reusable AVX2 Component
+// Pure-v2 Slice Read/Write Helpers & Reusable AVX2 Conversion
 // ============================================================================
 
 proc jpeg_rd16_be(s: slice<u8>, off: u64) -> u32 {
@@ -446,7 +444,23 @@ proc jpeg_wr64_le(s: mut slice<u8>, off: u64, val: u64) {
 // Inputs: `vy`, `vcb`, `vcr` hold 8x u8 values zero-extended to 8x i32 in YMM lanes.
 // Constants: `vzero`, `v128`, `v255`, `valpha`, `v359`, `v88`, `v183`, `v454`.
 // Output: `vr` holds 8 packed RGBA8888 pixels (LE: R | (G << 8) | (B << 16) | 0xFF000000).
-component Avx2Ycbcr8ToRgba(vy, vcb, vcr, vr, vg, vb, vtmp, vzero, v128, v255, valpha, v359, v88, v183, v454) {
+inline proc ycbcr8_to_rgba(
+  vy: v256,
+  mut vcb: v256,
+  mut vcr: v256,
+  mut vr: v256,
+  mut vg: v256,
+  mut vb: v256,
+  mut vtmp: v256,
+  vzero: v256,
+  v128: v256,
+  v255: v256,
+  valpha: v256,
+  v359: v256,
+  v88: v256,
+  v183: v256,
+  v454: v256
+) {
   vpsubd vcb, vcb, v128;
   vpsubd vcr, vcr, v128;
 
@@ -2231,7 +2245,7 @@ export proc jpeg_ycbcr_mcu_to_rgba(
               }
               vpmovzxbd vcr, qword [st.ptr + t0 + JS_MCU_PLANES + 512];
 
-              <Avx2Ycbcr8ToRgba vy={vy} vcb={vcb} vcr={vcr} vr={vr} vg={vg} vb={vb} vtmp={vtmp} vzero={vzero} v128={v128} v255={v255} valpha={valpha} v359={v359} v88={v88} v183={v183} v454={v454} />
+              ycbcr8_to_rgba(vy, vcb, vcr, vr, vg, vb, vtmp, vzero, v128, v255, valpha, v359, v88, v183, v454);
 
               if dst_off < dst.len {
                 t0 = dst.len - dst_off;
@@ -2285,7 +2299,7 @@ export proc jpeg_ycbcr_mcu_to_rgba(
               vpunpcklbw xmm(vcr), xmm(vcr), xmm(vcr);
               vpmovzxbd vcr, xmm(vcr);
 
-              <Avx2Ycbcr8ToRgba vy={vy} vcb={vcb} vcr={vcr} vr={vr} vg={vg} vb={vb} vtmp={vtmp} vzero={vzero} v128={v128} v255={v255} valpha={valpha} v359={v359} v88={v88} v183={v183} v454={v454} />
+              ycbcr8_to_rgba(vy, vcb, vcr, vr, vg, vb, vtmp, vzero, v128, v255, valpha, v359, v88, v183, v454);
 
               if dst_off < dst.len {
                 t0 = dst.len - dst_off;

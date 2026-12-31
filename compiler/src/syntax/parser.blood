@@ -132,7 +132,6 @@ priv fn is_name_like(k: TokenKind) -> bool {
         .KwInline => true
         .KwExport => true
         .KwUnsafe => true
-        .KwComponent => true
         _ => false
     }
 }
@@ -142,7 +141,7 @@ priv fn is_asm_ident(k: TokenKind) -> bool {
         .Ident => true
         .KwTarget | .KwImport | .KwExtern | .KwConst | .KwRodata | .KwLayout | .KwEnum => true
         .KwProc | .KwInline | .KwExport | .KwIo | .KwGpu | .KwUnsafe => true
-        .KwComponent | .KwLaw | .KwRequires | .KwEnsures | .KwLease | .KwSlot | .KwShared => true
+        .KwLaw | .KwRequires | .KwEnsures | .KwLease | .KwSlot | .KwShared => true
         .KwMut | .KwIf | .KwElse | .KwLoop | .KwWhile | .KwFor | .KwIn => true
         .KwBreak | .KwContinue | .KwReturn | .KwComptime | .KwMatch => true
         .KwTrue | .KwFalse => true
@@ -173,7 +172,7 @@ priv fn sync_top_level(mut p: Parser) {
         let k = peek_kind(p)
         if k is .KwTarget | .KwImport | .KwExtern | .KwConst | .KwRodata | .KwLayout | .KwEnum
             | .KwProc | .KwInline | .KwExport | .KwIo | .KwGpu | .KwUnsafe
-            | .KwComponent | .KwLaw {
+            | .KwLaw {
             return
         }
         if k is .Ident && (peek_text(p) == "global" || peek_text(p) == "packed" || peek_text(p) == "strict" || peek_text(p) == "type" || peek_text(p) == "protocol") {
@@ -231,8 +230,6 @@ priv fn parse_module_items(mut p: Parser) {
             parse_protocol_decl(mut p)
         } else if k is .KwEnum || (k is .At && peek_text_at(p, 1) == "repr") {
             parse_enum_decl(mut p)
-        } else if k is .KwComponent {
-            parse_component_decl(mut p)
         } else if k is .KwLaw {
             parse_law_decl(mut p)
         } else if k is .KwExport && (peek_kind_at(p, 1) is .KwRodata) {
@@ -262,7 +259,7 @@ priv fn parse_target_decl(mut p: Parser) {
     let _ = advance(mut p)
     while !at_eof(p) {
         let sp = peek_span(p)
-        let arch_name = expect_ident(mut p, "target architecture (x86_64, arm64, wasm32, ptx)")
+        let arch_name = expect_ident(mut p, "target architecture (${TARGET_NAMES})")
         let features: Vec<str> = []
         if eat(mut p, .LParen) {
             while !at_eof(p) && !(peek_kind(p) is .RParen) {
@@ -289,7 +286,7 @@ priv fn parse_target_decl(mut p: Parser) {
             p.diags.push(mallow.diag.Diag.at(
                 "E0102",
                 sp,
-                "unknown target architecture '$arch_name'; expected x86_64, arm64, wasm32, or ptx"
+                "unknown target architecture '$arch_name'; expected ${TARGET_NAMES}"
             ))
         }
         if !eat(mut p, .Comma) {
@@ -788,30 +785,6 @@ priv fn parse_enum_decl(mut p: Parser) {
     p.module.enums.push(EnumDecl { name, repr, repr_attr, variants, span: start_sp })
 }
 
-priv fn parse_component_decl(mut p: Parser) {
-    let start_sp = advance(mut p).span
-    let name = expect_ident(mut p, "component name")
-    let params: Vec<str> = []
-    if eat(mut p, .LParen) {
-        while !at_eof(p) && !(peek_kind(p) is .RParen) {
-            let pname = expect_ident_like(mut p, "component parameter name")
-            if !pname.is_empty() {
-                params.push(pname)
-            }
-            // Optional `: Type` annotation on component parameter
-            if eat(mut p, .Colon) {
-                let _ = parse_type(mut p)
-            }
-            if !eat(mut p, .Comma) {
-                break
-            }
-        }
-        let _ = expect(mut p, .RParen, "')'")
-    }
-    let body = parse_block(mut p)
-    p.module.components.push(ComponentDecl { name, params, body, span: start_sp })
-}
-
 priv fn parse_law_decl(mut p: Parser) {
     let start_sp = advance(mut p).span
     let name = expect_ident(mut p, "law name")
@@ -1219,8 +1192,10 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
         }
         return .Some(parse_match_target_stmt(mut p))
     }
-    if k is .Lt {
-        return .Some(parse_jsx_stmt(mut p))
+    if k is .KwUnsafe && peek_kind_at(p, 1) is .LBrace {
+        p.pos += 1
+        let body = parse_block(mut p)
+        return .Some(p.module.add_stmt(Stmt { kind: .Unsafe { body }, span: sp }))
     }
     if k is .At {
         p.pos += 1
@@ -1532,7 +1507,7 @@ priv fn parse_match_target_stmt(mut p: Parser) -> StmtId {
         } else if TargetArch.parse(arch_name) is .Some(arch) {
             arms.push(TargetArm { arch: .Some(arch), body, span: asp })
         } else if !arch_name.is_empty() {
-            push_diag(mut p, mallow.diag.Diag.at("E0102", asp, "unknown target '$arch_name' in match target"))
+            push_diag(mut p, mallow.diag.Diag.at("E0102", asp, "unknown target '$arch_name' in match target; expected ${TARGET_NAMES}"))
         }
         if p.pos == before {
             p.pos += 1
@@ -1540,95 +1515,6 @@ priv fn parse_match_target_stmt(mut p: Parser) -> StmtId {
     }
     let _ = expect(mut p, .RBrace, "'}'")
     p.module.add_stmt(Stmt { kind: .MatchTarget { arms }, span: sp })
-}
-
-priv fn legacy_jsx_migration_hint(tag: str) -> Option<str> {
-    if tag == "Loop" {
-        return .Some("legacy <Loop> was removed in Mallow; replace with `loop { ... }`")
-    }
-    if tag == "ForRange" || tag == "ForRangeFrom" {
-        return .Some("legacy <$tag> was removed in Mallow; replace with `for i in start..end { ... }`")
-    }
-    if tag == "RepeatDown" {
-        return .Some("legacy <RepeatDown> was removed in Mallow; replace with `while` or `for`")
-    }
-    if tag == "StackFrame" {
-        return .Some("legacy <StackFrame> was removed in Mallow; replace with typed `slot x: T;` or `slot arr: [T; N];`")
-    }
-    if tag == "Leave" {
-        return .Some("legacy <Leave /> was removed in Mallow; replace with `return;`")
-    }
-    .None
-}
-
-priv fn parse_jsx_stmt(mut p: Parser) -> StmtId {
-    let sp = advance(mut p).span
-    let tag = expect_ident(mut p, "JSX tag name")
-    let attrs: Vec<JsxAttr> = []
-
-    while !at_eof(p) && !(peek_kind(p) is .Gt | .SlashGt) {
-        let before = p.pos
-        let asp = peek_span(p)
-        let aname = expect_field_name(mut p, "JSX attribute name")
-        let _ = expect(mut p, .Eq, "'='")
-        let aval = if eat(mut p, .LBrace) {
-            let e = parse_expr(mut p)
-            let _ = expect(mut p, .RBrace, "'}'")
-            e
-        } else {
-            parse_primary(mut p)
-        }
-        attrs.push(JsxAttr { name: aname, value: aval, span: asp })
-        if p.pos == before {
-            p.pos += 1
-        }
-    }
-
-    let children: Vec<StmtId> = []
-    if eat(mut p, .SlashGt) {
-        // Self-closing tag
-    } else if eat(mut p, .Gt) {
-        while !at_eof(p) && !(peek_kind(p) is .LtSlash) {
-            let before = p.pos
-            if peek_kind(p) is .Semi {
-                p.pos += 1
-                continue
-            }
-            if parse_stmt(mut p) is .Some(sid) {
-                children.push(sid)
-            }
-            if p.pos == before {
-                p.pos += 1
-            }
-        }
-        if eat(mut p, .LtSlash) {
-            let close_sp = peek_span(p)
-            let close_tag = expect_ident(mut p, "closing JSX tag name")
-            if !close_tag.is_empty() && close_tag != tag {
-                p.diags.push(mallow.diag.Diag.at(
-                    "E0102",
-                    close_sp,
-                    "mismatched JSX closing tag '</$close_tag>'; expected '</$tag>'"
-                ))
-            }
-            let _ = expect(mut p, .Gt, "'>'")
-        } else {
-            p.diags.push(mallow.diag.Diag.at("E0102", sp, "unclosed JSX tag '<$tag>'"))
-        }
-    } else {
-        p.diags.push(mallow.diag.Diag.at("E0102", sp, "expected '>' or '/>' to close '<$tag'"))
-    }
-
-    if legacy_jsx_migration_hint(tag) is .Some(hint) {
-        p.diags.push(mallow.diag.Diag.with_help(
-            "E0103",
-            sp,
-            "deleted legacy safe construct '<$tag>' is not permitted in Mallow",
-            hint
-        ))
-    }
-
-    p.module.add_stmt(Stmt { kind: .Jsx { tag, attrs, children }, span: sp })
 }
 
 priv fn token_assign_op(k: TokenKind) -> Option<AssignOp> {
@@ -2007,7 +1893,7 @@ priv fn parse_primary(mut p: Parser) -> ExprId {
 
     let got = peek_text(p)
     push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "expected expression, found '$got'"))
-    if !at_eof(p) && !(k is .Semi | .RBrace | .RParen | .RBracket | .Gt | .SlashGt) {
+    if !at_eof(p) && !(k is .Semi | .RBrace | .RParen | .RBracket | .Gt) {
         p.pos += 1
     }
     p.module.add_expr(Expr { kind: .IntLit { value: 0, raw: "0" }, span: sp })

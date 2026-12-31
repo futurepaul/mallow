@@ -5,8 +5,6 @@
 
 target x86_64(+avx2);
 
-import target "../../std/std";
-
 // ============================================================================
 // RFC 1951 / RFC 1950 / IEEE 802.3 Constants & Comptime Tables
 // ============================================================================
@@ -308,15 +306,19 @@ rodata adler_ones16_32 align(32) {
   }
 }
 
-// Horizontal sum of 8 u32 lanes in `vsrc` (v256) into 64-bit zero-extended GPR `dst`.
-component HSumU32x8(dst, vsrc, vtmp1, vtmp2) {
-  vextracti128 xmm(vtmp1), vsrc, 1;
-  vpaddd xmm(vtmp1), xmm(vtmp1), xmm(vsrc);
-  vpshufd xmm(vtmp2), xmm(vtmp1), 0xEE;
-  vpaddd xmm(vtmp1), xmm(vtmp1), xmm(vtmp2);
-  vpshufd xmm(vtmp2), xmm(vtmp1), 0x55;
-  vpaddd xmm(vtmp1), xmm(vtmp1), xmm(vtmp2);
-  vmovd reg32(dst), xmm(vtmp1);
+// Horizontal sum of 8 u32 lanes, zero-extended to 64 bits.
+inline proc hsum_u32x8(v: v256) -> u64 {
+  lease lanes: v256;
+  lease swap: v256;
+  lease sum: u32;
+  vextracti128 xmm(lanes), v, 1;
+  vpaddd xmm(lanes), xmm(lanes), xmm(v);
+  vpshufd xmm(swap), xmm(lanes), 0xEE;
+  vpaddd xmm(lanes), xmm(lanes), xmm(swap);
+  vpshufd xmm(swap), xmm(lanes), 0x55;
+  vpaddd xmm(lanes), xmm(lanes), xmm(swap);
+  vmovd sum, xmm(lanes);
+  return sum;
 }
 
 // ============================================================================
@@ -380,8 +382,8 @@ export proc inflate_adler32(src: slice<u8>) -> u64 {
     // Combine 32 * sum(v_s1_acc) + sum(v_s2) and reduce s1, s2 mod 65521
     vpslld v_s1_acc, v_s1_acc, 5;
     vpaddd v_s2, v_s2, v_s1_acc;
-    <HSumU32x8 dst={s1} vsrc={v_s1} vtmp1={v_w16} vtmp2={v_w32} />
-    <HSumU32x8 dst={tmp1} vsrc={v_s2} vtmp1={v_w16} vtmp2={v_w32} />
+    s1 = hsum_u32x8(v_s1);
+    tmp1 = hsum_u32x8(v_s2);
     s2 += tmp1;
     s1 %= ADLER_MOD;
     s2 %= ADLER_MOD;

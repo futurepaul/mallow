@@ -1,20 +1,30 @@
 # `mallow_blur` (`pkg/blur`)
 
-Self-contained Mallow standard library package providing **0-`unsafe`, 100% bounds-elided, Lean-4-verified** RGBA `f32` separable Gaussian blur kernels matching Bloodshot's `layer_blur.h` hot loops with **zero-`SIGILL` runtime dispatch** for Blood and C11:
+Self-contained Mallow standard library package providing **0-`unsafe`** RGBA `f32` separable Gaussian blur kernels matching Bloodshot's `layer_blur.h` hot loops with **runtime CPU dispatch** for Blood and C11:
 
 - `mw_blur_h_mid_rgba_f32` — exact **0-ULP** non-FMA horizontal interior pass
 - `mw_blur_h_mid_rgba_f32_fma` — peak-throughput FMA horizontal interior pass
 - `mw_blur_v_mid_rgba_f32` — exact **0-ULP** non-FMA vertical interior pass
 - `mw_blur_v_mid_rgba_f32_fma` — peak-throughput FMA vertical interior pass
 
-## Hardware Tiers & Formal Verification
+## Hardware tiers and verification
 
-| Tier | Source | Target | Bounds Elided | Stack | Verification |
+| Tier | Source | Target | Bounds Proved (Front End) | Stack | Verification |
 | --- | --- | --- | ---: | ---: | --- |
-| **AVX-512** | `blur_avx512.mlw` | `x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw)` | **180/180 (100%)** | 8 B | 0 unsafe, 0 assumptions, Lean ELF64 `MachCheck OK` |
-| **AVX2+FMA3** | `blur_avx2.mlw` | `x86_64(+avx2, +fma, +bmi2)` | **176/176 (100%)** | 0 B | 0 unsafe, 0 assumptions, Lean ELF64 `MachCheck OK` |
-| **Base (AVX1 Scalar)** | `blur_base.mlw` | `x86_64(+avx)` (zero AVX2/FMA/BMI2/AVX-512) | **36/36 (100%)** | 0 B | 0 unsafe, 0 assumptions, Lean ELF64 `MachCheck OK` |
+| **AVX-512** | `blur_avx512.mlw` | `x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw)` | **180/180 (100%)** | 8 B | 0 unsafe, 0 assumptions. **Front end only:** Lean rejects this kernel as of `6ca536e` |
+| **AVX2+FMA3** | `blur_avx2.mlw` | `x86_64(+avx2, +fma, +bmi2)` | **176/176 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
+| **Base (AVX1 Scalar)** | `blur_base.mlw` | `x86_64(+avx)` (zero AVX2/FMA/BMI2/AVX-512) | **36/36 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
 | **C11 Baseline / Blood Scalar** | `vendor/dispatch.c` / `src/scalar.blood` | `-march=x86-64` / Any OS / arch / Wasm | Safe | — | Zero AVX/FMA/AVX-512; pre-AVX x86-64 & portable fallback |
+
+### What Lean checks
+
+- **Kernel source.** `mallow build --deny-unsafe --emit elf` checks the exact object bytes for memory safety, stack use and ABI rules. Lean does not prove that SIMD or float results are right. The tests cover that.
+- **Shipped `vendor/*.s` files.** These are `--emit gas` text that your toolchain assembles, not Lean-checked objects. The assembly printer and assembler are trusted.
+- **Dispatch.** `vendor/dispatch.c` is handwritten and trusted. It checks CPUID and XGETBV before it calls a SIMD tier.
+- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment (`requires_align16`). `vendor/gpu_dispatch.c` handles buffer setup and checks that alignment before launch.
+- **AVX-512 exception.** Lean can't yet prove one 64-byte load in `mw_blur_v_mid_rgba_f32_avx512`, so `blur_avx512.mlw` does not build as a checked object. The shipped AVX-512 tier relies on the front end and tests. Set `MALLOW_CPU_TIER=avx2` to avoid it.
+
+See the [trust ledger](../../docs/verification.md) for the full list.
 
 ## Blood DI Usage (`mallow_blur.BlurRgba`)
 

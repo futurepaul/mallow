@@ -1,21 +1,32 @@
 # `mallow_search` (`pkg/search`)
 
-Self-contained Mallow standard library package providing **0-`unsafe`, 100% bounds-elided, Lean-4-verified** byte and literal search kernels across **6 hardware tiers** with **zero-`SIGILL` runtime dispatch** for Blood and C11:
+Self-contained Mallow standard library package providing **0-`unsafe`** byte and literal search kernels across **6 hardware tiers** with **runtime CPU and GPU dispatch** for Blood and C11:
 
 ```
-GPU (NVIDIA PTX, Lean PTP1) -> AVX-512 -> AVX2 -> Baseline x86-64 SWAR -> ARM64 SWAR -> Pure Blood Scalar
+GPU (NVIDIA PTX) -> AVX-512 -> AVX2 -> Baseline x86-64 SWAR -> ARM64 SWAR -> Pure Blood Scalar
 ```
 
-## Hardware Tiers & Formal Verification
+## Hardware tiers and verification
 
-| Tier | Source | Target | Bounds Elided | Verification |
+| Tier | Source | Target | Bounds Proved (Front End) | Verification |
 | --- | --- | --- | ---: | --- |
-| **AVX-512** | `search_avx512.mlw` | `x86_64(+avx2, +bmi2, +avx512f, +avx512bw)` | **77/77 (100%)** | 0 unsafe, 0B stack, Lean ELF64 `MachCheck OK` |
-| **AVX2** | `search_avx2.mlw` | `x86_64(+avx2, +bmi2)` | **92/92 (100%)** | 0 unsafe, 0B stack, Lean ELF64 `MachCheck OK` |
-| **Baseline x86-64** | `search_base.mlw` | `x86_64` (zero AVX/BMI2/POPCNT) | **44/44 (100%)** | 0 unsafe, 0B stack, Lean ELF64 `MachCheck OK` |
-| **ARM64** | `search_arm64.mlw` | `arm64` (64-bit SWAR) | **41/41 (100%)** | 0 unsafe, 0B stack, live `qemu-aarch64-static` PASS |
-| **NVIDIA PTX GPU** | `search_ptx_count.mlw`, `search_ptx_memchr.mlw`, `search_ptx_filter.mlw` | `ptx` (`sm_80`, `ld.global.cs.v4.u32`) | **17/17 (100%)** | 0 unsafe, 0 divergent barriers, **Lean-4 PTX (`PTP1`) Certified**, live RTX 5070 Ti PASS |
+| **AVX-512** | `search_avx512.mlw` | `x86_64(+avx2, +bmi2, +avx512f, +avx512bw)` | **77/77 (100%)** | 0 unsafe, 0B stack. Source builds as a Lean-checked ELF64 object |
+| **AVX2** | `search_avx2.mlw` | `x86_64(+avx2, +bmi2)` | **92/92 (100%)** | 0 unsafe, 0B stack. Source builds as a Lean-checked ELF64 object |
+| **Baseline x86-64** | `search_base.mlw` | `x86_64` (zero AVX/BMI2/POPCNT) | **44/44 (100%)** | 0 unsafe, 0B stack. Source builds as a Lean-checked ELF64 object |
+| **ARM64** | `search_arm64.mlw` | `arm64` (64-bit SWAR) | **41/41 (100%)** | 0 unsafe, 0B stack. **Front end only:** Lean rejects this kernel as of `6ca536e`. QEMU runs were manual and are not in the test suite |
+| **NVIDIA PTX GPU** | `search_ptx_count.mlw`, `search_ptx_memchr.mlw`, `search_ptx_filter.mlw` | `ptx` (`sm_80`, `ld.global.cs.v4.u32`) | **17/17 (100%)** | 0 unsafe. Source builds as Lean-checked PTX, tested on an RTX 5070 Ti. **Data races not checked** |
 | **Pure Blood Scalar** | `src/scalar.blood` | Any OS / arch / Wasm | Safe Blood | Pure Blood, zero FFI |
+
+### What Lean checks
+
+- **Kernel source.** `mallow build --deny-unsafe --emit elf` checks the exact object bytes for memory safety, stack use and ABI rules. Lean does not prove that SIMD or float results are right. The tests cover that.
+- **Shipped `vendor/*.s` files.** These are `--emit gas` text that your toolchain assembles, not Lean-checked objects. The assembly printer and assembler are trusted.
+- **Dispatch.** `vendor/dispatch.c` is handwritten and trusted. It checks CPUID and XGETBV before it calls a SIMD tier.
+- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment (`requires_align16`). `vendor/gpu_dispatch.c` handles buffer setup and allocates every buffer with `cuMemAlloc`. It relies on that call for alignment and does not test it.
+- **ARM64 exception.** Lean can't yet prove one load in `mw_memchr_u8_arm64`, so `search_arm64.mlw` does not build as a checked object.
+- **Vendored files.** As of `6ca536e`, all three `search_ptx_*.ptx` files differ from current compiler output.
+
+See the [trust ledger](../../docs/verification.md) for the full list.
 
 Notes on ISA design:
 - **AVX-512 (`search_avx512.mlw`)**: Uses 256 B/iter EVEX.512 `vmovdqu8` ZMM loads + `vextracti64x4` + `k1`-masked 1..63 B tails for `memchr`, `count_byte`, and 1-byte/empty literal paths (and 4×32 B YMM dual-load prefiltering where Mallow's ISA does not yet expose `vpcmpeqb k, zmm, zmm`).
@@ -27,9 +38,9 @@ Notes on ISA design:
 Declare `needs { mallow_search.Search }` in library code and pick the execution tier at `main()`:
 
 - `provide { mallow_search.Search.Auto }` — GPU when available + `len >= MALLOW_GPU_MIN_BYTES` (default 16 MiB), else best CPU SIMD tier.
-- `provide { mallow_search.Search.Cpu }` — best verified CPU tier (AVX-512 -> AVX2 -> Base -> ARM64); never touches GPU/`dlopen`.
+- `provide { mallow_search.Search.Cpu }` — best available CPU tier (AVX-512 -> AVX2 -> Base -> ARM64); never touches GPU/`dlopen`.
 - `provide { mallow_search.Search.Gpu }` — prefers RTX PTX GPU (and uses resident VRAM `mw_gpu_haystack_*` for `mw_count_matching_lines_batch`), falling back silently to CPU if unavailable.
-- `provide { mallow_search.Search.Avx512 }` / `Search.Avx2` / `Search.Base` — checked CPU tiers (clamped safely to hardware CPUID; never `SIGILL`s).
+- `provide { mallow_search.Search.Avx512 }` / `Search.Avx2` / `Search.Base` — checked CPU tiers (clamped to what CPUID reports).
 - `provide { mallow_search.Search.Scalar }` — pure Blood fallback (zero FFI, runs anywhere).
 
 Environment controls:
@@ -47,7 +58,7 @@ for f in search_avx512.mlw search_avx2.mlw search_base.mlw; do
   PATH="" MALLOW_CERT_BIN=/bin/false mallow build --deny-unsafe --emit elf -o "/tmp/${f%.mlw}.o" "$f"
 done
 
-# 2. Verify ARM64 & PTX kernels
+# 2. Check ARM64 (front end only) and build Lean-checked PTX
 mallow check --deny-unsafe --target arm64 --assumptions search_arm64.mlw
 for f in search_ptx_count.mlw search_ptx_memchr.mlw search_ptx_filter.mlw; do
   mallow check --deny-unsafe --target ptx --assumptions "$f"
@@ -78,7 +89,7 @@ Measured via `bench_kernels.c` on **AMD Ryzen 9 9950X3D + NVIDIA GeForce RTX 507
 
 Key takeaways:
 - **CPU SIMD (`AVX-512`):** **69.82 GB/s** `memchr` (**1.14×** glibc `memchr`) and **63.40 GB/s** `find_literal` (**2.11×** glibc `memmem`).
-- **Baseline x86-64 (zero AVX/BMI2/POPCNT):** **18–19 GB/s** byte scan, **7.3–7.6 GB/s** literal search — zero `SIGILL` on any x86-64 CPU.
-- **NVIDIA RTX 5070 Ti GPU (Lean-4 PTX-certified):**
+- **Baseline x86-64 (zero AVX/BMI2/POPCNT):** **18–19 GB/s** byte scan, **7.3–7.6 GB/s** literal search on any x86-64 CPU.
+- **NVIDIA RTX 5070 Ti GPU:**
   - **End-to-end single-shot** is PCIe pageable-memory H2D-bound (~19.5–20.3 GB/s), so single-shot CPU SIMD (`AVX-512`/`AVX2`) is faster for one-off host buffers.
   - **Resident VRAM (`mw_gpu_haystack_*`)** reaches **660–697 GB/s** on byte/literal scans (**10–11×** faster than Ryzen 9 9950X3D AVX-512, **22×** faster than glibc `memmem`) and **193–399 GB/s** on full matching-line counts (**3.3–7.1×** faster than AVX-512), winning in-process once a buffer is queried 3–4+ times!

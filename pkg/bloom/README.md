@@ -1,6 +1,6 @@
 # `mallow_bloom` (`pkg/bloom`)
 
-Self-contained Mallow standard library package providing **0-`unsafe`, 100% bounds-elided, Lean-4-verified** RGBA `f32` optical bloom, Moffat-PSF binomial pyramid, and Dual-Kawase 13-tap upscale kernels matching Bloodshot's `bloom.c` hot loops with **zero-`SIGILL` runtime dispatch** for Blood and C11:
+Self-contained Mallow standard library package providing **0-`unsafe`** RGBA `f32` optical bloom, Moffat-PSF binomial pyramid, and Dual-Kawase 13-tap upscale kernels matching Bloodshot's `bloom.c` hot loops with **runtime CPU dispatch** for Blood and C11:
 
 - `mw_bloom_psf_h_b8_row_f32` — horizontal 9-tap binomial B8 filter (`[1, 8, 28, 56, 70, 56, 28, 8, 1] / 256`)
 - `mw_bloom_psf_v_b8_row_f32` — vertical 9-tap binomial B8 filter (`[1, 8, 28, 56, 70, 56, 28, 8, 1] / 256`)
@@ -8,14 +8,23 @@ Self-contained Mallow standard library package providing **0-`unsafe`, 100% boun
 - `mw_bloom_blend_lerp_rgba_f32` — Dual-Kawase RGBA lerp blend (`dst[i] += (src[i] - dst[i]) * k`, `k = (k_rgb, k_rgb, k_rgb, k_a)`)
 - `mw_bloom_expand_tap13_row_f32` — Dual-Kawase 13-tap 2× upscale + RGBA lerp blend
 
-## Hardware Tiers & Formal Verification
+## Hardware tiers and verification
 
-| Tier | Source | Target | Bounds Elided | Stack | Verification |
+| Tier | Source | Target | Bounds Proved (Front End) | Stack | Verification |
 | --- | --- | --- | ---: | ---: | --- |
-| **AVX-512** | `bloom_avx512.mlw` | `x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw)` | **286/286 (100%)** | 0 B | 0 unsafe, 0 assumptions, Lean ELF64 `MachCheck OK` |
-| **AVX2+FMA3** | `bloom_avx2.mlw` | `x86_64(+avx2, +fma, +bmi2)` | **307/307 (100%)** | 0 B | 0 unsafe, 0 assumptions, Lean ELF64 `MachCheck OK` |
-| **Base (AVX1 Scalar)** | `bloom_base.mlw` | `x86_64(+avx)` (zero AVX2/FMA/BMI2/AVX-512) | **66/66 (100%)** | 0 B | 0 unsafe, 0 assumptions, Lean ELF64 `MachCheck OK` |
+| **AVX-512** | `bloom_avx512.mlw` | `x86_64(+avx2, +fma, +bmi2, +avx512f, +avx512bw)` | **286/286 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
+| **AVX2+FMA3** | `bloom_avx2.mlw` | `x86_64(+avx2, +fma, +bmi2)` | **307/307 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
+| **Base (AVX1 Scalar)** | `bloom_base.mlw` | `x86_64(+avx)` (zero AVX2/FMA/BMI2/AVX-512) | **66/66 (100%)** | 0 B | 0 unsafe, 0 assumptions. Source builds as a Lean-checked ELF64 object |
 | **C11 Baseline / Blood Scalar** | `vendor/dispatch.c` / `src/scalar.blood` | `-march=x86-64` / Any OS / arch / Wasm | Safe | — | Zero AVX/FMA/AVX-512; pre-AVX x86-64 & portable fallback |
+
+### What Lean checks
+
+- **Kernel source.** `mallow build --deny-unsafe --emit elf` checks the exact object bytes for memory safety, stack use and ABI rules. Lean does not prove that SIMD or float results are right. The tests cover that.
+- **Shipped `vendor/*.s` files.** These are `--emit gas` text that your toolchain assembles, not Lean-checked objects. The assembly printer and assembler are trusted.
+- **Dispatch.** `vendor/dispatch.c` is handwritten and trusted. It checks CPUID and XGETBV before it calls a SIMD tier.
+- **GPU kernels.** Lean checks the PTX text for in-bounds accesses, termination and matching barriers within a workgroup. **It does not rule out data races.** `ptxas` and the CUDA driver are trusted. The proof assumes true buffer lengths, disjoint writable buffers and 16-byte alignment (`requires_align16`). `vendor/gpu_dispatch.c` handles buffer setup and checks that alignment before launch.
+
+See the [trust ledger](../../docs/verification.md) for the full list.
 
 ## Blood DI Usage (`mallow_bloom.BloomRgba`)
 

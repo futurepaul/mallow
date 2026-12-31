@@ -198,7 +198,27 @@ priv fn emit_rust_requires(mut out: str, pr: mallow.ir.IrProc, indent: str, note
     if pr.requires_preds.is_empty() { return }
     out.push("$indent///\n$indent/// $note\n")
     for pred in pr.requires_preds {
-        out.push("$indent/// - `${abi_atom(pr, pred.lhs, false)} ${pred.op.symbol()} ${abi_atom(pr, pred.rhs, false)}`\n")
+        out.push("$indent/// - `${guard_text(pr, pred)}`\n")
+    }
+}
+
+// A parameter named like a constant would be a pattern that matches its value.
+priv fn rust_param(idx: mallow.ir.ModuleIndex, name: str) -> str {
+    if idx.consts.contains(name) { "arg_$name" } else { rust_ident(name) }
+}
+
+priv fn rust_guard_term(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, atom: mallow.ir.PredAtom, signed: bool) -> Option<str> {
+    let word = if signed { "i64" } else { "u64" }
+    match atom {
+        .Const(k) => .Some(if signed { "${k}i64" } else { "${k.to_u64()}u64" })
+        .ParamLen(name) => .Some("(${rust_param(idx, name)}.len() as $word)")
+        .Param(name) => {
+            let .Some(ty) = guard_param(pr, name) else { return .None }
+            // The wrapper takes a reference, which has no word to compare.
+            if ty is .Ptr { .. } { return .None }
+            .Some("(${rust_param(idx, name)} as $word)")
+        }
+        .Ret => .None
     }
 }
 
@@ -249,8 +269,7 @@ priv fn emit_rust_wrapper(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.i
     let params: Vec<str> = []
     let args: Vec<str> = []
     for p in pr.abi_params {
-        // A parameter named like a constant would be a pattern that matches its value.
-        let name = if idx.consts.contains(p.name) { "arg_${p.name}" } else { rust_ident(p.name) }
+        let name = rust_param(idx, p.name)
         match p.ty {
             .Ptr { target_name, is_mut, .. } => {
                 params.push("$name: ${if is_mut { "&mut " } else { "&" }}${rust_element(target_name)}")
@@ -270,9 +289,12 @@ priv fn emit_rust_wrapper(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.i
     }
     let name = rust_ident(pr.name)
     out.push("\n/// Safe wrapper for the Mallow kernel `${pr.name}`.\n")
-    emit_rust_requires(mut out, pr, "", "The kernel checks these conditions and stops the process when one is false:")
-    if !features.is_empty() {
-        out.push("///\n/// # Panics\n/// If the CPU lacks one of: ${std.text.join(features, ", ")}.\n")
+    if !features.is_empty() || !pr.requires_preds.is_empty() { out.push("///\n/// # Panics\n") }
+    if !features.is_empty() { out.push("/// If the CPU lacks one of: ${std.text.join(features, ", ")}.\n") }
+    if !pr.requires_preds.is_empty() {
+        if !features.is_empty() { out.push("///\n") }
+        out.push("/// Unless the caller ensures:\n")
+        for pred in pr.requires_preds { out.push("/// - `${guard_text(pr, pred)}`\n") }
     }
     out.push("pub fn $name(${std.text.join(params, ", ")})${rust_return(pr)} {\n")
     if !features.is_empty() {
@@ -280,6 +302,9 @@ priv fn emit_rust_wrapper(mut out: str, idx: mallow.ir.ModuleIndex, pr: mallow.i
         let checks: Vec<str> = []
         for f in features { checks.push("::std::arch::is_${arch}_feature_detected!(\"$f\")") }
         out.push("    assert!(\n        ${std.text.join(checks, "\n            && ")},\n        \"Mallow kernel `${pr.name}` needs CPU features: ${std.text.join(features, ", ")}\"\n    );\n")
+    }
+    for guard in guard_conditions(pr, { atom, signed => rust_guard_term(idx, pr, atom, signed) }) {
+        out.push("    assert!(${guard.0}, \"Mallow kernel `${pr.name}` requires `${guard.1}`\");\n")
     }
     out.push("    // SAFETY: each pointer and length comes from a live reference, and `&mut` excludes aliases.\n")
     out.push("    unsafe { ffi::$name(${std.text.join(args, ", ")}) }\n}\n")
@@ -310,7 +335,7 @@ pub fn emit_rust_bindings(set: BindingSet, trusted: Map<str, str>, opts: RustBin
 
         """
     out.push("\n#[cfg(not(target_arch = \"$arch\"))]\ncompile_error!(\"these Mallow bindings are for $arch\");\n\n")
-    out.push("#[allow(dead_code, improper_ctypes, non_camel_case_types, non_snake_case, non_upper_case_globals)]\n")
+    out.push("#[allow(dead_code, improper_ctypes, non_camel_case_types, non_snake_case, non_upper_case_globals, unused_comparisons)]\n")
     out.push("#[allow(clashing_extern_declarations, unused_imports, clippy::all)]\nmod mallow_bindings {\n")
 
     let body = ""

@@ -72,7 +72,7 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
         }
         assert ghosts == 2
         assert procs == 307
-        assert insns == 40563
+        assert insns == 40527
     }
 }
 
@@ -99,6 +99,36 @@ test "ELF64 PC boundaries include ghost instructions and both rel32 directions" 
     let p = encode_x86_proc_bytes(xm.procs[0])?
     assert p.offsets == [0, 5, 6, 6, 6, 12, 13]
     assert p.bytes == [0xe9, 1, 0, 0, 0, 0x90, 0x0f, 0x85, 0xf4, 0xff, 0xff, 0xff, 0xc3]
+}
+
+/// C prelude for native tests of a violated `requires`. `MW_STOPS(sig, call)`
+/// is true when a forked child dies of signal `sig` inside `call`. A zero core limit
+/// alone still runs a piped `core_pattern` handler, so the child also gives up
+/// being dumpable.
+pub fn sigill_harness() -> str {
+    """
+    #include <signal.h>
+    #include <stdint.h>
+    #include <sys/prctl.h>
+    #include <sys/resource.h>
+    #include <sys/wait.h>
+    #include <unistd.h>
+    #define MW_SIGILL(call) MW_STOPS(SIGILL, call)
+    #define MW_STOPS(sig, call) __extension__ ({ \\
+        pid_t mw_pid = fork(); \\
+        if (mw_pid == 0) { \\
+            struct rlimit mw_none = {0, 0}; \\
+            setrlimit(RLIMIT_CORE, &mw_none); \\
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0); \\
+            (void)(call); \\
+            _exit(0); \\
+        } \\
+        int mw_status = 0; \\
+        mw_pid > 0 && waitpid(mw_pid, &mw_status, 0) == mw_pid \\
+            && WIFSIGNALED(mw_status) && WTERMSIG(mw_status) == (sig); \\
+    })
+
+    """
 }
 
 // Clang's integrated assembler compiles just the C driver. GCC is used
@@ -2258,5 +2288,63 @@ test "mixed-width binary and compound operators match a C11 matrix in both opera
         std.sys.write_text("$dir/main.c", std.sys.Fs.read_text("../tests/csrc/mixed_width.c")?)?
         c_test_run(dir, "cc", ["-std=c11", "-O1", "-Wall", "-Werror", "main.c", "direct.o", "abi.s", "-o", "live"])?
         c_test_run(dir, "$dir/live", [])?
+    }
+}
+
+// Every ABI shape a guard can read: registers, slice lengths, narrow words,
+// callee-saved registers pushed before the guard, and the caller's stack.
+priv const TRAPPING_REQUIRES: str = """
+    target x86_64;
+    proc bump(x:u64) -> u64 { return x + 1; }
+    export proc nz(x:u64) -> u64 requires x >= 1 ensures ret >= 1 { return x; }
+    export proc pick(xs:slice<u64>, i:u64) -> u64 requires xs.len > i { return xs[i]; }
+    export proc copy(dst:mut slice<u8>, src:slice<u8>) requires dst.len >= src.len {
+        for i in 0..src.len { dst[i] = src[i]; }
+    }
+    export proc window(lo:i32, hi:i32) -> i64 requires lo >= -5 requires hi < 9 { return i64(hi) - i64(lo); }
+    export proc framed(x:u64, y:u64) -> u64 requires x != y { return bump(x) + y; }
+    export proc ninth(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,i:u64) -> u64 requires i > 7 { return i; }
+    """
+
+test "violated export requires stop with SIGILL and valid calls keep their ensures" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let comp = mallow.ir.compile_to_ir(TRAPPING_REQUIRES, .None)
+        assert comp.diags.is_empty()
+        assert mallow.verify.verify_module(comp.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let xm = lower_to_x86(comp.ir, mallow.verify.analyze_callgraph(comp.ir, 0))?
+        assert certify_with_lean(comp.ir, xm).is_ok()
+        assert mallow.verify.verify_x86_object(comp.ir, xm).is_ok()
+        for pr in xm.procs {
+            let .Safe(body) = pr.body else { assert false; return }
+            // One shared cold trap per guarded export, after every return.
+            assert body.filter({ ins => ins is .Trap }).len() == if pr.name == "bump" { 0 } else { 1 }
+            assert pr.name == "bump" || body[body.len() - 1] is .Trap
+        }
+        link_and_run(xm, """
+            ${sigill_harness()}
+            extern uint64_t nz(uint64_t), pick(const uint64_t *, uint64_t, uint64_t), framed(uint64_t, uint64_t);
+            extern uint64_t ninth(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+            extern void copy(uint8_t *, uint64_t, const uint8_t *, uint64_t);
+            extern int64_t window(int32_t, int32_t);
+            int main(void) {
+                static const uint64_t xs[] = {5, 6, 7};
+                static const uint8_t src[] = {1, 2, 3};
+                uint8_t dst[4] = {0};
+                if (nz(1) != 1 || nz(UINT64_MAX) != UINT64_MAX) return 1;
+                if (pick(xs, 3, 0) != 5 || pick(xs, 3, 2) != 7) return 2;
+                copy(dst, 4, src, 3);
+                if (dst[0] != 1 || dst[1] != 2 || dst[2] != 3 || dst[3] != 0) return 3;
+                if (window(-5, 8) != 13 || window(7, -9) != -16) return 4;
+                if (framed(3, 4) != 8 || framed(0, UINT64_MAX) != 0) return 5;
+                if (ninth(0, 0, 0, 0, 0, 0, 0, 0, 8) != 8) return 6;
+                if (!MW_SIGILL(nz(0))) return 11;
+                if (!MW_SIGILL(pick(xs, 3, 3)) || !MW_SIGILL(pick(xs, 0, 0))) return 12;
+                if (!MW_SIGILL(copy(dst, 2, src, 3))) return 13;
+                if (!MW_SIGILL(window(-6, 0)) || !MW_SIGILL(window(0, 9))) return 14;
+                if (!MW_SIGILL(framed(4, 4))) return 15;
+                if (!MW_SIGILL(ninth(9, 9, 9, 9, 9, 9, 9, 9, 7))) return 16;
+                return MW_SIGILL(nz(1)); // the harness itself can say no
+            }
+            """)?
     }
 }

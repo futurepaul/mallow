@@ -6,15 +6,16 @@ import MallowCert.Ffi
 namespace MallowCert.Tv
 open Lang WireReader
 
-abbrev TvModule := Array (String × TvIrProc)
+abbrev TvModule := Array (String × TvSpec)
 
 /- MWT1, little endian. Proc names are length-prefixed UTF-8. Each proc
-   contains a topologically ordered arena, followed by its root index.
+   contains a topologically ordered arena, followed by the indices of its
+   precondition (constant 1 without guarded `requires` clauses) and its body.
    References are strictly backward. Bound expanded size too, so a short
    sequence of repeated references cannot force exponential validation. -/
 private def index : WireDecode Nat := do return (← u32).toNat
 
-private def readProc : WireDecode TvIrProc := do
+private def readProc : WireDecode TvSpec := do
   let n ← index
   guard (n > 0 && n ≤ 65536 && n ≤ (← get).remaining)
   let mut nodes : Array (TvIrProc × Nat × Nat) := #[]
@@ -50,8 +51,9 @@ private def readProc : WireDecode TvIrProc := do
       | _ => failure
     guard (node.2.1 ≤ 131072 && node.2.2 ≤ 1024)
     nodes := nodes.push node
-  let some (root,_,_) := nodes[← index]? | failure
-  return root
+  let some (pre,_,_) := nodes[← index]? | failure
+  let some (body,_,_) := nodes[← index]? | failure
+  return {pre, body}
 
 private def readModule : WireDecode TvModule := do
   guard ((← u32) == 0x3154574d)
@@ -77,7 +79,7 @@ def decodeTvModule (bytes : ByteArray) : Option TvModule :=
 
 def mismatch := "return value mismatch between source IR and emitted machine code"
 
-def problem (m : WireMachModule) (row : String × TvIrProc) : Option String :=
+def problem (m : WireMachModule) (row : String × TvSpec) : Option String :=
   match m.toProgramModule.procs.find? (·.name == row.1) with
   | none => some "missing procedure in ELF"
   | some b => if tvCheckProc row.2 b.prog then none else some mismatch
@@ -106,8 +108,7 @@ theorem checkX86Tv_sound {tv policy wire elf : ByteArray} (ok : checkX86Tv tv po
     ∃ specs p m, decodeTvModule tv = some specs ∧ decodePublicPolicy policy = some p ∧
       decodeWireMachModule wire = some m ∧ ObjectCorrespondence p m elf ∧
       ∀ row ∈ specs, ∃ b, m.toProgramModule.procs.find? (·.name == row.1) = some b ∧
-        ∀ ρ s, Abi ρ s → ∀ n v result, evalTvIr row.2 ρ = some v →
-          Returns b.prog n s result → result = v := by
+        ∀ ρ s, Abi ρ s → ∀ n, Refines row.2 b.prog n ρ s := by
   unfold checkX86Tv checkTv at ok
   split at ok <;> try contradiction
   rename_i specs m ht hm

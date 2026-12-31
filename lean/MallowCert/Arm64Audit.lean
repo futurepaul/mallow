@@ -63,6 +63,9 @@ def matrix : ObjectSpec := Id.run do
         code := code.push (.fcvtz w iw u .x3 .v2)
   code := code ++ #[.fp .w64 .v5 (.unary .convert .v3),.fp .w32 .v4 (.unary .convert .v6),
     .mem (.str .w64) .xzr .sp (.scaled 1)]
+  for w in [Arm64Width.w32,.w64] do
+    for op in [BitOp.rbit,.rev16,.rev,.clz] do code := code.push (.bitop op w .x30 .x9)
+  code := code ++ #[.vec8 .cnt .v16 .v31,.vec8 .addv .v31 .v16]
   code := (code.push (.ldp .x29 .x30)).push .ret
   return { code, symbols := [⟨"probe",true,1,0,4*code.size⟩] }
 
@@ -119,7 +122,7 @@ run_cmd do
   -- a register before entering it must still be rejected.
   unless check #[.b 0] && !check #[.movz .w64 .x19 0 0,.b 0] do
     throwError "loop closure or intermediate register check failed"
-  let slice : Arm64Policy := {p with slices := [⟨.x0,.x1,1,false⟩]}
+  let slice : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false⟩]}
   if arm64_certify slice [] #[.movz .w64 .x3 4 0,.alu .add .w64 .x4 .x2 .x3,
       .cmp .w64 .x4 .x1,.bCond .ls 2,.ret,.alu .add .w64 .x5 .x0 .x2,
       .mem (.ldr .w32) .x0 .x5 (.scaled 0),.ret] then
@@ -141,7 +144,7 @@ run_cmd do
     if check bad then throwError "universal checker accepted unsafe trap path {repr bad}"
   -- A slice-length precondition carries bounds from one slice to the other,
   -- but only below the branch that establishes it.
-  let two : Arm64Policy := {p with slices := [⟨.x0,.x1,1,false⟩,⟨.x2,.x3,1,false⟩]}
+  let two : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false⟩,⟨.reg .x2,.reg .x3,1,false⟩]}
   let paired := fun (c : Arm64Cond) => arm64_certify two [] #[.cmp .w64 .x1 .x3,.bCond c 2,.brk 1,
     .cmp .w64 .x4 .x1,.bCond .lo 2,.ret,.alu .add .w64 .x5 .x2 .x4,.mem .ldrb .x0 .x5 (.scaled 0),.ret]
   unless paired .eq && paired .ls && !paired .hs && !paired .ne do
@@ -161,10 +164,66 @@ run_cmd do
       throwError "accepted possible signed division fault"
   logInfo "Universal branch, frame, division and register checks passed"
 
+-- Bit operations on zero, one, the sign bits and asymmetric byte patterns.
+run_cmd do
+  for (w,x,rev,rev16,rbit,clz) in ([
+      (.w32,0,0,0,0,32),(.w32,1,0x01000000,0x100,0x80000000,31),(.w32,0x80000000,0x80,0x00800000,1,0),
+      (.w32,0x01020304,0x04030201,0x02010403,0x20c04080,7),(.w32,0xffffffff01020304,0x04030201,0x02010403,0x20c04080,7),
+      (.w64,0,0,0,0,64),(.w64,1,0x0100000000000000,0x100,0x8000000000000000,63),(.w64,0x80000000,0x8000000000,0x00800000,0x100000000,32),
+      (.w64,0x0102030405060708,0x0807060504030201,0x0201040306050807,0x10e060a020c04080,7),
+      (.w64,0xffffffffffffffff,0xffffffffffffffff,0xffffffffffffffff,0xffffffffffffffff,0)] :
+      List (Arm64Width × X × X × X × X × X)) do
+    unless bitResult .rev w x == rev && bitResult .rev16 w x == rev16 && bitResult .rbit w x == rbit &&
+        bitResult .clz w x == clz do throwError "bit operation semantics differ at {x}"
+  for (x,n) in ([(0,0),(1,1),(0x80000000,1),(0x0102030405060708,13),(0xffffffffffffffff,64)] : List (X × Nat)) do
+    unless vec8Result .addv (vec8Result .cnt (x.zeroExtend 128)) == BitVec.ofNat 128 n do
+      throwError "population count semantics differ at {x}"
+
+-- A slice whose base and count arrive on the caller stack, in x9 and x10.
+open Lean in
+run_cmd do
+  let p : Arm64Policy := {stackBytes := 32, args := [(0,8),(8,8)], slices := [⟨.stack 0,.stack 8,4,false⟩]}
+  let rw : Arm64Policy := {p with slices := [⟨.stack 0,.stack 8,4,true⟩]}
+  let load := fun (r : Arm64Reg) (k : BitVec 12) => Arm64Insn.mem (.ldr .w64) r .sp (.scaled k)
+  let use := fun (c : Arm64Cond) (op : Access) => #[Arm64Insn.cmp .w64 .x2 .x10,.bCond c 2,.b 3,
+    .addShift .w64 .x16 .x9 .x2 2,.mem op .x0 .x16 (.scaled 0)]
+  let direct := fun (q : Arm64Policy) (c : Arm64Cond) (op : Access) =>
+    arm64_certify q [] (#[load .x9 0,load .x10 1] ++ use c op ++ #[.ret])
+  unless direct p .lo (.ldr .w32) && direct rw .lo (.str .w32) do throwError "stack slice rejected"
+  if direct p .ls (.ldr .w32) || direct rw .hi (.ldr .w32) then throwError "accepted an out-of-bounds stack slice"
+  if direct p .lo (.str .w32) then throwError "accepted a write through a read-only stack slice"
+  if direct p .lo (.ldr .w64) then throwError "accepted an access past the last stack slice element"
+  if arm64_certify p [] (#[load .x9 0,load .x10 0] ++ use .lo (.ldr .w32) ++ #[.ret]) then
+    throwError "accepted a stack slice pointer as its count"
+  if arm64_certify {p with args := [(0,8)]} [] (#[load .x9 0,load .x10 1] ++ use .lo (.ldr .w32) ++ #[.ret]) then
+    throwError "accepted a load past the caller arguments"
+  -- Spill both words, clobber the registers, damage the frame and reload.
+  let spilled := fun (q : Arm64Policy) (op : Access) (damage : Array Arm64Insn) (from_ : BitVec 12) =>
+    let down : Arm64Insn := .addImm true .w64 .sp .sp 32
+    let up : Arm64Insn := .addImm false .w64 .sp .sp 32
+    arm64_certify q [] (#[down,load .x9 4,load .x10 5,.mem (.str .w64) .x9 .sp (.scaled 0),.mem (.str .w64) .x10 .sp (.scaled 1),
+      .movz .w64 .x9 0 0,.movz .w64 .x10 0 0] ++ damage ++ #[load .x9 from_,load .x10 1] ++ use .lo op ++ #[up,.ret])
+  unless spilled p (.ldr .w32) #[] 0 && spilled rw (.str .w32) #[] 0 &&
+      spilled p (.ldr .w32) #[.mem .strb .x3 .sp (.scaled 16)] 0 do throwError "spilled stack slice rejected"
+  if spilled p (.str .w32) #[] 0 then throwError "accepted a write through a spilled read-only slice"
+  for damage in [Arm64Insn.mem (.str .w64) .x3 .sp (.scaled 0),.mem .strb .x3 .sp (.scaled 7),
+      .mem (.str .w32) .x3 .sp (.scaled 3),.mem .strh .xzr .sp (.scaled 4)] do
+    if spilled p (.ldr .w32) #[damage] 0 then throwError "accepted a damaged spill slot: {repr damage}"
+  if spilled p (.ldr .w32) #[] 2 then throwError "accepted an uninitialized spill slot"
+  -- Apple packs two u32 arguments into one word. AAPCS64 slots do not overlap it.
+  let packed : Arm64Policy := {stackBytes := 0, args := [(0,4),(4,4),(8,1),(9,1),(10,2)]}
+  for (good,i) in ([(true,.mem (.ldr .w32) .x0 .sp (.scaled 1)),(true,.mem .ldrsw .x0 .sp (.scaled 1)),
+      (true,.mem .ldrb .x0 .sp (.scaled 9)),(true,.mem .ldrsb .x0 .sp (.scaled 9)),(true,.mem .ldrh .x0 .sp (.scaled 5)),
+      (false,.mem (.ldr .w32) .x0 .sp (.scaled 2)),(false,.mem (.ldr .w64) .x0 .sp (.scaled 0)),
+      (false,.mem .ldrh .x0 .sp (.scaled 4)),(false,.mem .ldrb .x0 .sp (.scaled 12)),
+      (false,.mem (.str .w32) .x0 .sp (.scaled 1))] : List (Bool × Arm64Insn)) do
+    unless arm64_certify packed [] #[i,.ret] == good do throwError "packed caller argument: {repr i}"
+  logInfo "Caller stack slices, spill slots and packed arguments passed"
+
 private def checkWires (dir : String) : IO Unit := do
   for name in ["find_byte","paeth","sum_window","read_word","neon_loop","unbounded","readonly","imbalance"] do
     let cert ← IO.FS.readBinFile s!"{dir}/{name}.cert"
-    let some (o,c) := decodeArm64Cert cert | throw (IO.userError s!"invalid certificate for {name}")
+    let some (o,_) := decodeArm64Cert cert | throw (IO.userError s!"invalid certificate for {name}")
     for ext in ["elf","macho"] do
       let policy ← IO.FS.readBinFile s!"{dir}/{name}.{ext}.policy"
       let file ← IO.FS.readBinFile s!"{dir}/{name}.{ext}"
@@ -174,10 +233,7 @@ private def checkWires (dir : String) : IO Unit := do
       let expected : UInt32 := if ["unbounded","readonly","imbalance"].contains name then 1 else 0
       let status := checkArm64ObjectStatus policy cert file
       unless status == expected do
-        let g := inferGraph p c o.code (8*o.code.size+1) [] [node c 0 {}]
-        for n in g do
-          if (inspect p c o.code n).isNone then
-            IO.eprintln s!"failed at {n.1}: {repr o.code[n.1]?}"
+        IO.eprintln (explainArm64Object policy cert file)
         throw (IO.userError s!"{name}.{ext}: expected {expected}, got {status}")
       if expected == 0 then
         let some parsed := parse f file | throw (IO.userError "invalid format")

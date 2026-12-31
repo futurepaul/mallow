@@ -75,6 +75,27 @@ def extend (a : X) : Ext → X
   | .sxtb => (a.truncate 8).signExtend 64 | .sxth => (a.truncate 16).signExtend 64
   | .sxtw => signed .w32 a
 
+def byteAt (a : X) (i : Nat) : X := (a >>> (8*i)) &&& 255
+
+/-- Result of a one-source bit operation on the low `w.bits` bits. -/
+def bitResult (op : BitOp) (w : Arm64Width) (a : X) : X :=
+  let a := clip w a
+  let bytes := w.bits / 8
+  match op with
+  | .rbit => if w == .w32 then (a.truncate 32).reverse.zeroExtend 64 else a.reverse
+  | .clz => if w == .w32 then (a.truncate 32).clz.zeroExtend 64 else a.clz
+  | .rev => (List.range bytes).foldl (fun acc i => acc ||| (byteAt a (bytes-1-i) <<< (8*i))) 0
+  | .rev16 => (List.range bytes).foldl (fun acc i => acc ||| (byteAt a (i ^^^ 1) <<< (8*i))) 0
+
+def popByte (b : X) : Nat := (List.range 8).foldl (fun n i => n + (if b.getLsbD i then 1 else 0)) 0
+
+/-- CNT and ADDV of eight byte lanes. Both clear the upper half of Vd. -/
+def vec8Result (op : Vec8) (a : Q) : Q :=
+  let lane := fun i => byteAt (a.truncate 64) i
+  match op with
+  | .cnt => (List.range 8).foldl (fun acc i => acc ||| (BitVec.ofNat 128 (popByte (lane i)) <<< (8*i))) 0
+  | .addv => BitVec.ofNat 128 (((List.range 8).foldl (fun n i => n + (lane i).toNat) 0) % 256)
+
 -- Default FP environment. Keep each operand at binary32, including the
 -- single rounding of FMLA. FMIN/FMAX propagate NaNs and order signed zeros.
 private def extremum (lo : Bool) (a b : Float32) : Float32 :=
@@ -312,6 +333,8 @@ def step (im : Image) (s : State) (i : Arm64Insn) : Option State := do
   | .fromF w d n => return write w d ((s.v n).truncate 64)
   | .fcvtz w iw u d n => return t.put d (fpInteger s w iw u n)
   | .neon op d n m => return t.putV d (neonResult op (s.v d) (s.v n) (s.v m))
+  | .bitop op w d n => return t.put d (bitResult op w (r n))
+  | .vec8 op d n => return t.putV d (vec8Result op (s.v n))
 
 /-- `trap` is the synchronous debug exception of a violated `requires` or
     `check`. It carries the unchanged state: BRK writes no register, no flag

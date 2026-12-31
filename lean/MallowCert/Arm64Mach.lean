@@ -88,6 +88,25 @@ def Neon.opcode : Neon → UInt32
   | .fadd4s => 0x4e20d400 | .fmin4s => 0x4ea0f400
   | .fmax4s => 0x4e20f400 | .fmul4s => 0x6e20dc00 | .fmla4s => 0x4e20cc00
 
+/-- One-source bit operations on a general register. REV16 swaps the bytes
+    of each halfword. TZCNT is RBIT followed by CLZ. -/
+inductive BitOp where
+  | rbit | rev16 | rev | clz
+  deriving DecidableEq, Repr
+
+def BitOp.opcode (w : Arm64Width) : BitOp → UInt32
+  | .rbit => 0x5ac00000 | .rev16 => 0x5ac00400
+  | .rev => if w == .w64 then (0x5ac00c00 : UInt32) else 0x5ac00800
+  | .clz => 0x5ac01000
+
+/-- Byte population count and the horizontal byte sum of its result. -/
+inductive Vec8 where
+  | cnt | addv
+  deriving DecidableEq, Repr
+
+def Vec8.opcode : Vec8 → UInt32
+  | .cnt => 0x0e205800 | .addv => 0x0e31b800
+
 inductive Offset where
   | scaled (units : BitVec 12)
   | unscaled (bytes : BitVec 9)
@@ -188,6 +207,8 @@ inductive Arm64Insn where
   | fromF (w : Arm64Width) (d : Arm64Reg) (n : Arm64VReg)
   | fcvtz (w iw : Arm64Width) (unsigned : Bool) (d : Arm64Reg) (n : Arm64VReg)
   | neon (op : Neon) (d n m : Arm64VReg)
+  | bitop (op : BitOp) (w : Arm64Width) (d n : Arm64Reg)
+  | vec8 (op : Vec8) (d n : Arm64VReg)
   deriving Repr
 
 /-- BRK immediate that marks a proof obligation. The compiler places it below
@@ -244,6 +265,8 @@ def encodeArm64 : Arm64Insn → UInt32
   | .fcvtz w iw u d n => (if u then (0x1e390000 : UInt32) else 0x1e380000) |||
       w.ft ||| iw.sf ||| d.code ||| (n.code <<< 5)
   | .neon op d n m => op.opcode ||| d.code ||| (n.code <<< 5) ||| (m.code <<< 16)
+  | .bitop op w d n => w.sf ||| BitOp.opcode w op ||| d.code ||| (n.code <<< 5)
+  | .vec8 op d n => op.opcode ||| d.code ||| (n.code <<< 5)
 
 def Offset.valid : Offset → Bool
   | .index m _ => m != .sp
@@ -257,7 +280,7 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .adjustSP _ m | .tstByte m | .cset _ m _ | .cbz _ m _ | .cbnz _ m _
   | .tbnz63 m _ | .adrp m _ | .fromF _ m _ | .fcvtz _ _ _ m _
   | .fp _ _ (.bits m) | .fp _ _ (.int _ _ m) => m != .sp
-  | .mvn _ d n | .bitOne _ d n | .cmp _ d n | .tst _ d n | .extend _ d n
+  | .mvn _ d n | .bitOne _ d n | .bitop _ _ d n | .cmp _ d n | .tst _ d n | .extend _ d n
   | .stp d n => d != .sp && n != .sp
   | .ldp a other => a != .sp && other != .sp && a != other
   | .addImm _ _ d n _ | .addLo12 d n _ => d != .xzr && n != .xzr
@@ -267,11 +290,11 @@ def Arm64Insn.valid : Arm64Insn → Bool
   | .cmpImm _ n _ => n != .xzr
   | .mem _ t n off => t != .sp && n != .xzr && off.valid
   | .ldrQ _ n off | .strQ _ n off | .memF _ _ _ n off => n != .xzr && off.valid
-  | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .fp .. | .fcmp .. | .neon .. => true
+  | .b _ | .bCond .. | .bl _ | .ret | .brk _ | .fp .. | .fcmp .. | .neon .. | .vec8 .. => true
 
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 16670744221908443272
+def arm64SchemaFingerprint : UInt64 := 5252753255650548627
 
 end MallowCert.Arm64

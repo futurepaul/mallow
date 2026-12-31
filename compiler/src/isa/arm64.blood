@@ -390,6 +390,9 @@ pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
             let lanes = if name.ends_with("16b") { "16b" } else { "4s" }
             "${name.replace(lanes, "")} v${d.code()}.$lanes, v${n.code()}.$lanes, v${m.code()}.$lanes"
         }
+        .Bitop { op, w, d, n } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}"
+        .Vec8 { op: .Cnt, d, n } => "cnt v${d.code()}.8b, v${n.code()}.8b"
+        .Vec8 { op: .Addv, d, n } => "addv b${d.code()}, v${n.code()}.8b"
     }
 }
 
@@ -528,6 +531,8 @@ priv fn asm_insn(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
         asm_need(len == 2)?
         return asm_transfer(op, p[0], p[1])?
     }
+    if op == "cnt" && len == 2 { return .Vec8 { op: .Cnt, d: asm_vector(p[0], "v", ".8b")?, n: asm_vector(p[1], "v", ".8b")? } }
+    if op == "addv" && len == 2 { return .Vec8 { op: .Addv, d: asm_vector(p[0], "b", "")?, n: asm_vector(p[1], "v", ".8b")? } }
     if p[0].starts_with("v") {
         asm_need(len == 3)?
         let lanes = if p[0].ends_with(".16b") { "16b" } else { "4s" }
@@ -655,6 +660,7 @@ priv fn asm_integer(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
     }
     let n = asm_reg_of(p[1], w)?
     if len == 2 {
+        if arm64_bitop(op) is .Some(bit) { return .Bitop { op: bit, w, d, n } }
         return match op {
             "cmp" => .Cmp { w, n: d, m: n }
             "tst" => .Tst { w, n: d, m: n }

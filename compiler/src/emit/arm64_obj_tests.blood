@@ -214,6 +214,11 @@ priv fn arm_matrix_code() -> Arm64Code {
     c.push(.Fp { w: .W64, d: .V5, expr: .Unary { op: .Convert, n: .V3 } })
     c.push(.Fp { w: .W32, d: .V4, expr: .Unary { op: .Convert, n: .V6 } })
     c.push(.Mem { op: .Str { w: .W64 }, t: .Xzr, n: .Sp, off: .Scaled { units: 1 } })
+    for w in [mallow.isa.Arm64Width.W32, .W64] {
+        for op in [mallow.isa.Arm64BitOp.Rbit, .Rev16, .Rev, .Clz] { c.push(.Bitop { op, w, d: .X30, n: .X9 }) }
+    }
+    c.push(.Vec8 { op: .Cnt, d: .V16, n: .V31 })
+    c.push(.Vec8 { op: .Addv, d: .V31, n: .V16 })
     c.push(.Ldp { a: .X29, b: .X30 })
     c.push(.Ret)
     c
@@ -255,7 +260,7 @@ test "arm64 direct shifted ALU, memory, conditions, FP and NEON Clang word parit
         gas.push(code.text())
         let count = arm_parity(tmp.path(), gas, arm_elf(obj)?, arm_macho(obj)?)?
         std.sys.Stdio.eprintln("A64 instruction matrix $count identical words")
-        assert count == 185 && count == code.insns.len()
+        assert count == 195 && count == code.insns.len()
         // Printed displacements are the encoded ones, and the source parser
         // recovers every instruction from its printed form.
         let linked = code.link()?
@@ -1025,6 +1030,400 @@ test "arm64 requires and check traps certify as ELF64 and Mach-O and stop with S
     }
 }
 
+priv fn arm_abi_source() -> str {
+    """
+    target arm64;
+    export proc ninth(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32) -> u32 { return i; }
+    export proc tenth(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32) -> u32 { return j; }
+    export proc nine(p: slice<u8>, q: slice<u8>, r: slice<u8>, s: slice<u8>, t: slice<u8>, i: u64) -> u32 {
+      if i < t.len { return t[i]; }
+      return 0;
+    }
+    export proc many(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32, k: u8, l: u64, m: bool) -> u64 {
+      lease s: u64 = u64(a) + u64(b) * 2 + u64(c) * 3 + u64(d) * 4 + u64(e) * 5 + u64(f) * 6 + u64(g) * 7 + u64(h) * 8;
+      s += u64(i) * 1000 + u64(j) * 100000 + u64(k) * 10000000 + l * 1000000000;
+      if m { return s + 1; }
+      return s;
+    }
+    // Seven words, then a slice: the pointer is x7 and the length is on the stack.
+    export proc split(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, i: u64, out: mut slice<u32>) -> u64 {
+      if i < out.len { out[i] = u32((a + b + c + d + e + f) & 0xFFFFFFFF); return out.len; }
+      return 0;
+    }
+    proc inner(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, s: mut slice<u8>, k: u8, t: slice<u16>) -> u64 {
+      lease n: u64 = c + d + e + f + g;
+      if a < s.len { s[a] = k; n = n + s.len; }
+      if b < t.len { n = n + u64(t[b]) * 1000; }
+      return n;
+    }
+    export proc outer(s: mut slice<u8>, t: slice<u16>, i: u64, j: u64) -> u64 {
+      lease a: u64 = inner(i, j, 1, 2, 3, 4, 5, s, 7, t);
+      lease b: u64 = inner(j, i, 1, 2, 3, 4, 5, s, 9, t);
+      return a * 1000000 + b;
+    }
+    proc mixed_in(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
+      p: u8, q: u16, r: u32, s: u64, t: slice<u8>, u: i8, v: i16, w: i32, x: bool) -> i64 {
+      lease n: i64 = i64(p) + i64(q) * 3 + i64(r) * 5 + i64(s) * 7 + i64(u) * 11 + i64(v) * 13 + i64(w) * 17;
+      if x { n = n + 1000000; }
+      if a < t.len { n = n + i64(t[a]) * 19; }
+      return n;
+    }
+    export proc mixed(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
+      p: u8, q: u16, r: u32, s: u64, t: slice<u8>, u: i8, v: i16, w: i32, x: bool) -> i64 {
+      lease k: i64 = mixed_in(a, b, c, d, e, f, g, h, p, q, r, s, t, u, v, w, x);
+      if a < t.len { return k + i64(t[a]); }
+      return k;
+    }
+    export proc floats(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32, j: f32, k: f64, l: u8, m: f32) -> f32 {
+      return i * 100.0 + j * 10.0 + m;
+    }
+    proc leaf(x: u64, y: u64) -> u64 { return x * 3 + y; }
+    // Sixteen handle words. Eight are reloaded from the caller, all are spilled
+    // across two calls, and one is written.
+    export proc eight(a: slice<u32>, b: slice<u32>, c: slice<u32>, d: slice<u32>,
+      e: slice<u32>, f: slice<u32>, g: slice<u32>, out: mut slice<u32>, n: u64) -> u64 {
+      lease acc: u64 = 1;
+      lease i: u64 = 0;
+      while i < n {
+        lease t: u64 = leaf(acc, i);
+        if i < a.len { t = t + u64(a[i]); }
+        if i < b.len { t = t ^ u64(b[i]); }
+        if i < c.len { t = t + u64(c[i]) * 7; }
+        if i < d.len { t = t ^ (u64(d[i]) << 3); }
+        t = leaf(t, acc);
+        if i < e.len { t = t + u64(e[i]); }
+        if i < f.len { t = t ^ u64(f[i]); }
+        if i < g.len { t = t + u64(g[i]) * 5; }
+        if i < out.len { out[i] = u32(t & 0xFFFFFFFF); }
+        acc = acc + t;
+        i += 1;
+      }
+      return acc;
+    }
+    layout Node { next: u32, val: u32, big: u64 }
+    // Caller-stack pool, mutable pool, pointer and mutable pointer.
+    export proc handles(a: u32, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
+      p: pool<Node>, q: mut pool<Node>, r: ptr<Node>, s: mut ptr<Node>) -> u64 {
+      lease n: u64 = r.big;
+      if u64(a) < p.len { n = n + u64(p[index<Node>(a)].val); }
+      if u64(a) < q.len { q[index<Node>(a)].big = n; }
+      s.val = 77;
+      return n + q.len;
+    }
+    """
+}
+
+// Certify both formats, then run the same C oracle against each stack layout.
+// QEMU has no Darwin personality, so the Apple caller is Clang's own Darwin
+// assembly with its symbol and section spelling rewritten for ELF, and the
+// callee is the exact Mach-O text in an ELF wrapper.
+priv fn arm_run_both(dir: str, src: str, check: str) -> ArmObject
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, mallow.verify.MwCert }
+    fails { ElfEmitError, std.sys.IoError, std.sys.Nonzero } {
+    let c = mallow.ir.compile_to_ir(src, .None)
+    if !c.diags.is_empty() { dbg(c.diags.clone()) }
+    assert c.diags.is_empty()
+    let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+    if !report.diags.is_empty() { dbg(report.diags.clone()) }
+    assert report.diags.is_empty()
+    let elf = certified_arm64_object(c.ir, .Elf64)?
+    let mac = certified_arm64_object(c.ir, .MachO64)?
+    let same = arm_object(c.ir)?
+    let gas = emit_arm64_gas(c.ir)
+    for pr in c.ir.procs { if !pr.is_export { gas = gas.replace("${pr.name}:", ".globl ${pr.name}\n${pr.name}:") } }
+    let words = arm_parity(dir, gas, elf, arm_macho(same)?)?
+    std.sys.Stdio.eprintln("A64 ABI module: $words identical words")
+    let apple = arm_object(c.ir, .MachO64)?
+    assert arm_macho(apple)? == mac
+    std.sys.Fs.write("$dir/aapcs.o", elf)?
+    std.sys.Fs.write("$dir/apple.o", arm_elf(apple)?)?
+    std.sys.write_text("$dir/driver.c", "$check\nint run(void) { return check(); }\n")?
+    let run = std.sys.command("sh")
+    run.args = ["-ec", """
+        cd "$1"
+        ulimit -c 0
+        flags="-ffreestanding -fno-stack-protector -O2 -fno-builtin -fno-vectorize -fno-slp-vectorize"
+        clang --target=aarch64-linux-gnu $$flags -c driver.c -o driver-aapcs.o
+        clang --target=arm64-apple-macos14 $$flags -S driver.c -o apple.s
+        sed -E -e 's/;.*//' -e '/^[[:space:]]*[.](section|build_version|subsections_via_symbols|loh|zerofill|literal)/d' \\
+            -e 's/([A-Za-z_][A-Za-z0-9_.]*)@PAGEOFF/:lo12:\\1/g' -e 's/@PAGE//g' \\
+            -e 's/(^|[^A-Za-z0-9_.])_([a-z][A-Za-z0-9_]*)/\\1\\2/g' apple.s > apple-elf.s
+        clang --target=aarch64-linux-gnu -c apple-elf.s -o driver-apple.o
+        printf '.globl _start\n_start: mov x29,#0\nbl run\nmov x8,#93\nsvc #0\n' > start.s
+        clang --target=aarch64-linux-gnu -c start.s -o start.o
+        for abi in aapcs apple; do
+            set -- -m aarch64elf -static -o live-$$abi start.o driver-$$abi.o $$abi.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            status=0
+            qemu-aarch64-static live-$$abi || status=$$?
+            echo "$$abi: exit $$status"
+        done
+        """, "arm64-abi", dir.clone()]
+    run.timeout_ns = 60_000_000_000
+    let result = std.sys.Process.run(run) catch {
+        std.sys.Nonzero { output, .. } => { dbg(output); assert false; return apple }
+        _ => ?
+    }
+    if result.stdout != "aapcs: exit 0\napple: exit 0\n" { dbg(result.stdout.clone()) }
+    assert result.stdout == "aapcs: exit 0\napple: exit 0\n"
+    apple
+}
+
+@timeout(ms: 180000)
+test "arm64 caller stack handles, split slices, spills and Apple packing certify and run in both ABIs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_abi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let _ = arm_run_both(dir, arm_abi_source(), """
+            typedef unsigned long U; typedef unsigned u; typedef unsigned char B; typedef unsigned short H;
+            typedef signed char I8; typedef short I16; typedef long L;
+            typedef struct { u next, val; U big; } Node;
+            extern u ninth(u,u,u,u,u,u,u,u,u,u), tenth(u,u,u,u,u,u,u,u,u,u);
+            extern u nine(const B*,U,const B*,U,const B*,U,const B*,U,const B*,U,U);
+            extern U many(u,u,u,u,u,u,u,u,u,u,B,U,_Bool);
+            extern U split(U,U,U,U,U,U,U,u*,U);
+            extern U outer(B*,U,const H*,U,U,U);
+            extern L mixed(U,U,U,U,U,U,U,U,B,H,u,U,const B*,U,I8,I16,int,_Bool);
+            extern float floats(float,float,float,float,float,float,float,float,float,float,double,B,float);
+            extern U eight(const u*,U,const u*,U,const u*,U,const u*,U,const u*,U,const u*,U,const u*,U,u*,U,U);
+            extern U handles(u,U,U,U,U,U,U,U,const Node*,U,Node*,U,const Node*,Node*);
+            static U leaf(U x,U y){return x*3+y;}
+            static int check(void) {
+                u v[7][5]; u out[5], want[5]; B bytes[4]; H words[3]; Node p[3], q[3], r, s;
+                for (volatile int i=0;i<7;i++) for (volatile int j=0;j<5;j++) v[i][j]=0x9E3779B9u*(u)(i*5+j+1);
+                for (volatile int i=0;i<4;i++) bytes[i]=(B)(200+i*13);
+                for (volatile int i=0;i<3;i++) words[i]=(H)(60000+i);
+                if (ninth(1,2,3,4,5,6,7,8,9,10)!=9 || ninth(1,2,3,4,5,6,7,8,~0u,10)!=~0u) return 1;
+                if (tenth(1,2,3,4,5,6,7,8,9,10)!=10 || tenth(1,2,3,4,5,6,7,8,9,~0u)!=~0u) return 2;
+                for (U i=0;i<6;i++) if (nine(0,0,0,0,0,0,0,0,bytes,4,i)!=(i<4?bytes[i]:0)) return 3;
+                if (nine(0,0,0,0,0,0,0,0,0,0,0)!=0) return 4;
+                if (many(1,1,1,1,1,1,1,1,1,1,4,5,1)!=36+1000+100000+40000000UL+5000000000UL+1) return 5;
+                if (many(0,0,0,0,0,0,0,0,~0u,~0u,255,1UL<<30,0)!=(U)~0u*1000+(U)~0u*100000+2550000000UL+(1UL<<30)*1000000000UL) return 6;
+                for (volatile int i=0;i<5;i++) out[i]=0;
+                if (split(1,2,3,4,5,6,2,out,5)!=5 || out[2]!=21 || out[1] || out[3]) return 7;
+                if (split(1,2,3,4,5,6,5,out,5)!=0 || split(1,2,3,4,5,6,0,0,0)!=0) return 8;
+                if (outer(bytes,4,words,3,1,2)!=(15+4+60002000UL)*1000000+(15+4+60001000UL) || bytes[1]!=7 || bytes[2]!=9) return 9;
+                if (outer(bytes,4,words,3,9,9)!=15000015UL) return 10;
+                {   // Every narrow value at both ends of its range.
+                    B P[]={0,255}; H Q[]={65535,1}; u R[]={~0u,7}; U S[]={3,1UL<<40}; I8 X[]={-128,127}; I16 Y[]={32767,-32768}; int W[]={(int)0x80000000,0x7fffffff};
+                    for (int k=0;k<128;k++) {
+                        B pp=P[k&1]; H qq=Q[k>>1&1]; u rr=R[k>>2&1]; U ss=S[k>>3&1]; I8 xx=X[k>>4&1]; I16 yy=Y[k>>5&1]; int ww=W[k>>6&1];
+                        for (U a=2;a<6;a++) for (int b=0;b<2;b++) {
+                            L n=(L)pp+(L)qq*3+(L)rr*5+(L)ss*7+(L)xx*11+(L)yy*13+(L)ww*17+(b?1000000:0)+(a<4?(L)bytes[a]*20:0);
+                            if (mixed(a,~0UL,~0UL,~0UL,~0UL,~0UL,~0UL,~0UL,pp,qq,rr,ss,bytes,4,xx,yy,ww,b)!=n) return 11;
+                        }
+                    }
+                }
+                if (floats(9,9,9,9,9,9,9,9,1.5f,2.5f,1e9,255,0.25f)!=175.25f) return 12;
+                for (U n=0;n<8;n++) {
+                    U acc=1; for (volatile int i=0;i<5;i++) out[i]=want[i]=0xAAAAAAAA;
+                    for (U i=0;i<n;i++) {
+                        U t=leaf(acc,i);
+                        if(i<5)t+=v[0][i]; if(i<4)t^=v[1][i]; if(i<3)t+=(U)v[2][i]*7; if(i<2)t^=(U)v[3][i]<<3;
+                        t=leaf(t,acc);
+                        if(i<1)t+=v[4][i]; if(i<5)t^=v[5][i]; if(i<2)t+=(U)v[6][i]*5; if(i<4)want[i]=(u)t;
+                        acc+=t;
+                    }
+                    if (eight(v[0],5,v[1],4,v[2],3,v[3],2,v[4],1,v[5],5,v[6],2,out,4,n)!=acc) return 13;
+                    for (int i=0;i<5;i++) if (out[i]!=want[i]) return 14;
+                }
+                for (volatile int i=0;i<3;i++) { p[i].next=p[i].big=1; p[i].val=100+i; q[i].next=q[i].val=5; q[i].big=6; }
+                r.next=r.val=1; r.big=1UL<<50; s.next=3; s.val=4; s.big=8;
+                if (handles(2,0,0,0,0,0,0,0,p,3,q,3,&r,&s)!=(1UL<<50)+102+3 || q[2].big!=(1UL<<50)+102 || q[1].big!=6 || s.val!=77 || s.next!=3 || s.big!=8) return 15;
+                if (handles(3,0,0,0,0,0,0,0,p,3,q,3,&r,&s)!=(1UL<<50)+3) return 16;
+                return 0;
+            }
+            """)?
+        // One procedure per argument behind x7. Clang picks the same load and
+        // address for the Darwin callee.
+        let params = "a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u8, j: u16, k: u32, l: u64, m: u8, n: slice<u8>, o: i8, p: i16, q: i32, r: u8, s: u64, t: i8"
+        let cparams = "U a, U b, U c, U d, U e, U f, U g, U h, unsigned char i, unsigned short j, unsigned k, U l, unsigned char m, const char *n, U n1, signed char o, short p, int q, unsigned char r, U s, signed char t"
+        let mw: str = "target arm64;\n"
+        let cc: str = "typedef unsigned long U;\n"
+        for (name, mty, cty) in [("i", "u8", "U"), ("j", "u16", "U"), ("k", "u32", "U"), ("l", "u64", "U"), ("m", "u8", "U"),
+            ("n.len", "u64", "U"), ("o", "i8", "long"), ("p", "i16", "long"), ("q", "i32", "long"), ("r", "u8", "U"), ("s", "u64", "U"), ("t", "i8", "long")] {
+            let id = name.replace(".len", "1")
+            let wide = if cty == "U" { "u64" } else { "i64" }
+            mw.push("export proc get_$id($params) -> $wide { return ${if mty == wide { name.clone() } else { "$wide($name)" }}; }\n")
+            cc.push("$cty get_$id($cparams) { return $id; }\n")
+        }
+        let c = mallow.ir.compile_to_ir(mw, .None)
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        std.sys.Fs.write("$dir/ours.o", certified_arm64_object(c.ir, .MachO64)?)?
+        std.sys.write_text("$dir/theirs.c", cc)?
+        let _ = mallow.verify.elf_tool("clang", ["--target=arm64-apple-macos14", "-O2", "-fomit-frame-pointer", "-c", "$dir/theirs.c", "-o", "$dir/theirs.o"])?
+        let loads: Vec<Vec<str>> = []
+        for file in ["ours", "theirs"] {
+            let found: Vec<str> = []
+            for line in mallow.verify.elf_tool("llvm-objdump", ["-d", "--no-show-raw-insn", "$dir/$file.o"])?.lines() {
+                let words = line.replace("\t", " ").split(" ").filter { w => !w.is_empty() }
+                if words.len() < 4 || !words[1].starts_with("ldr") { continue }
+                // The register is a choice. Opcode and address are the ABI.
+                found.push("${words[1]} ${std.text.join(words[3..].to_vec(), " ")}")
+            }
+            loads.push(found)
+        }
+        if loads[0] != loads[1] { dbg(loads.clone()) }
+        assert loads[0].len() == 12 && loads[0] == loads[1]
+        std.sys.Stdio.eprintln("A64 Darwin packing: ${loads[0].len()} loads equal Clang's")
+
+        // Bad bodies under the contract of a good one.
+        let head = "target arm64; export proc f(a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, "
+        let slot = "s: mut slice<u32>, t: slice<u16>, k: u32, m: u32"
+        let good = "$head$slot) -> u32 { if a < s.len { s[a] = 1; } if b < t.len { return t[b]; } return m; }"
+        let ir = mallow.ir.compile_to_ir(good, .None).ir
+        for format in [Arm64Format.Elf64, .MachO64] {
+            let policy = emit_arm64_policy_from_ir(ir, format)?
+            for (body, message) in [
+                (good.clone(), ""),
+                (good.replace("a < s.len", "a <= s.len"), "memory bounds"),
+                (good.replace("b < t.len", "b < s.len"), "memory bounds"),
+                (good.replace("t: slice<u16>", "t: mut slice<u16>").replace("return t[b]", "t[b] = 1"), "permission"),
+                (good.replace("s: mut slice<u32>", "s: mut slice<u64>"), "memory bounds"),
+            ] {
+                let bad = mallow.ir.compile_to_ir(body, .None)
+                assert bad.diags.is_empty()
+                let obj = arm_object(bad.ir, format)?
+                let file = if format is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
+                let status = mallow.verify.check_arm64_object_inproc(policy, arm_certificate(obj)?, file)
+                if message.is_empty() { assert status is .Ok; continue }
+                if !(status is .Rejected) { dbg(body.clone()) }
+                assert status is .Rejected && mallow.verify.mach_check_error(status).contains(message)
+            }
+        }
+        // `m` sits at [sp,#28] for Apple and at [sp,#32] for AAPCS64, so the
+        // text of one format violates the contract of the other.
+        let swapped = arm_object(ir)?
+        assert mallow.verify.check_arm64_object_inproc(emit_arm64_policy_from_ir(ir, .MachO64)?,
+            arm_certificate(swapped)?, arm_macho(swapped)?) is .Rejected
+    }
+}
+
+priv fn arm_bits_source() -> str {
+    """
+    target arm64;
+    export proc swap2(x: u16) -> u16 { return bswap(x); }
+    export proc swap4(x: u32) -> u32 { return bswap(x); }
+    export proc swap8(x: u64) -> u64 { return bswap(x); }
+    export proc swaps(x: i32) -> i64 { return i64(bswap(x)); }
+    export proc lz4(x: u32) -> u32 { return lzcnt(x); }
+    export proc lz8(x: u64) -> u64 { return lzcnt(x); }
+    export proc tz4(x: u32) -> u32 { if x != 0 { return tzcnt(x); } return 32; }
+    export proc tz8(x: u64) -> u64 { if x != 0 { return tzcnt(x); } return 64; }
+    export proc pop4(x: u32) -> u32 { return popcnt(x); }
+    export proc pop8(x: u64) -> u64 { return popcnt(x); }
+    export proc pops(x: i32) -> i32 { return popcnt(x); }
+    export proc asm_rev4(x: u32) -> u32 { lease v: u32 = x; rev v, v; return v; }
+    export proc asm_rev8(x: u64) -> u64 { lease v: u64 = x; rev v, v; return v; }
+    export proc asm_clz4(x: u32) -> u32 { lease n: u32 = 7; clz n, x; return n; }
+    export proc asm_clz8(x: u64) -> u64 { lease n: u64 = 7; clz n, x; return n; }
+    export proc asm_rbit4(x: u32) -> u32 { lease y: u32 = 0; rbit y, x; return y; }
+    export proc asm_rbit8(x: u64) -> u64 { lease y: u64 = 0; rbit y, x; return y; }
+    export proc asm_rev16(x: u32) -> u32 { lease y: u32 = 0; rev16 y, x; return y; }
+    export proc asm_signed(x: i32) -> i64 { lease y: i32 = 0; rev y, x; return i64(y); }
+    // x arrives on the caller stack, and the eight values are live across a call.
+    proc id(x: u64) -> u64 { return x; }
+    export proc spilled(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, x: u64, y: u32) -> u64 {
+      lease r: u64 = bswap(x); lease l: u64 = lzcnt(x); lease p: u64 = popcnt(x); lease q: u64 = 0;
+      rbit q, x;
+      lease r4: u32 = bswap(y); lease l4: u32 = lzcnt(y); lease p4: u32 = popcnt(y); lease q4: u32 = 0;
+      rbit q4, y;
+      lease z: u64 = id(a);
+      return r + l * 3 + p * 5 + q * 7 + u64(r4) * 11 + u64(l4) * 13 + u64(p4) * 17 + u64(q4) * 19 + z + b + c + d + e + f + g + h;
+    }
+    // The asm updates carry through the loop, the branch and the inner shadow.
+    export proc folded(s: slice<u64>) -> u64 {
+      lease v: u64 = 1; lease n: u64 = 0; lease i: u64 = 0;
+      while i < s.len {
+        lease w: u64 = s[i];
+        rev w, w;
+        if w & 1 != 0 { rbit v, v; lease n: u64 = 3; clz n, w; v = v + n; }
+        else { clz n, v; }
+        v = v ^ w;
+        i += 1;
+      }
+      return v + n;
+    }
+    """
+}
+
+@timeout(ms: 120000)
+test "arm64 bswap, lzcnt, tzcnt, popcnt and rev, rev16, clz, rbit on leases certify and match C" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_bits_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = arm_run_both(tmp.path(), arm_bits_source(), """
+            typedef unsigned long U; typedef unsigned u; typedef long L;
+            #define X(n,r,t) extern r n(t);
+            X(swap2,unsigned short,unsigned short) X(swap4,u,u) X(swap8,U,U) X(swaps,L,int) X(lz4,u,u) X(lz8,U,U) X(tz4,u,u) X(tz8,U,U)
+            X(pop4,u,u) X(pop8,U,U) X(pops,int,int) X(asm_rev4,u,u) X(asm_rev8,U,U) X(asm_clz4,u,u) X(asm_clz8,U,U) X(asm_rbit4,u,u) X(asm_rbit8,U,U)
+            X(asm_rev16,u,u) X(asm_signed,L,int)
+            extern U spilled(U,U,U,U,U,U,U,U,U,u), folded(const U*,U);
+            static U rev(U x,int bits,int unit){U r=0;for(volatile int i=0;i<bits;i+=unit)r|=((x>>i)&((1UL<<unit)-1))<<(bits-unit-i);return r;}
+            static U lz(U x,int bits){volatile int n=0;while(n<bits&&!(x>>(bits-1-n)&1))n++;return n;}
+            static U pc(U x){volatile int n=0;for(;x;x&=x-1)n++;return n;}
+            static int check(void){
+                U v[10]; v[0]=0;v[1]=1;v[2]=0x80000000;v[3]=0x01020304;v[4]=0x0102030405060708;v[5]=~0UL;v[6]=0x8000000000000000;v[7]=0xFFFFFFFF;v[8]=0x100000000;v[9]=0xDEADBEEFCAFEF00D;
+                for (volatile int k=0;k<10;k++) {
+                    U x=v[k]; u w=(u)x; U s8=rev(x,64,8), s4=rev(w,32,8), b8=rev(x,64,1), b4=rev(w,32,1);
+                    if (swap2((unsigned short)x)!=(unsigned short)rev(x&65535,16,8)) return 1;
+                    if (swap4(w)!=s4 || swap8(x)!=s8 || swaps((int)w)!=(int)s4) return 2;
+                    if (lz4(w)!=lz(w,32) || lz8(x)!=lz(x,64)) return 3;
+                    if (tz4(w)!=lz(b4,32) || tz8(x)!=lz(b8,64)) return 4;
+                    if (pop4(w)!=pc(w) || pop8(x)!=pc(x) || pops((int)w)!=(int)pc(w)) return 5;
+                    if (asm_rev4(w)!=s4 || asm_rev8(x)!=s8 || asm_signed((int)w)!=(int)s4) return 6;
+                    if (asm_clz4(w)!=lz(w,32) || asm_clz8(x)!=lz(x,64)) return 7;
+                    if (asm_rbit4(w)!=b4 || asm_rbit8(x)!=b8) return 8;
+                    if (asm_rev16(w)!=(((w&0xff00ff)<<8)|((w>>8)&0xff00ff))) return 9;
+                    for (volatile int j=0;j<10;j++) {
+                        u y=(u)v[j];
+                        U want=s8+lz(x,64)*3+pc(x)*5+b8*7+rev(y,32,8)*11+lz(y,32)*13+pc(y)*17+rev(y,32,1)*19+36;
+                        if (spilled(1,2,3,4,5,6,7,8,x,y)!=want) return 10;
+                    }
+                }
+                for (U n=0;n<=10;n++) {
+                    U a=1,c=0;
+                    for (U i=0;i<n;i++) { U w=rev(v[i],64,8); if (w&1) a=rev(a,64,1)+lz(w,64); else c=lz(a,64); a^=w; }
+                    if (folded(v,n)!=a+c) return 11;
+                }
+                return 0;
+            }
+            """)?
+        // Direct IR: every operation at both widths is its own instruction,
+        // and an unknown one never reaches an object.
+        let base = mallow.ir.compile_to_ir("target arm64; export proc f(x: u64) -> u64 { return bswap(x); }", .None).ir
+        let k: u64 = 0
+        while !(base.procs[0].ops[k] is .ScalarBitOp { .. }) { k += 1 }
+        for (name, count) in [("bswap", 1u64), ("rev16", 1), ("rbit", 1), ("lzcnt", 1), ("tzcnt", 2), ("popcnt", 4), ("pdep", 0)] {
+            for width in [32u8, 64u8] {
+                let ir = base.clone()
+                let .ScalarBitOp { dst, src, .. } = ir.procs[0].ops[k] else { assert false; return }
+                ir.procs[0].ops[k] = .ScalarBitOp { op: name.clone(), dst, src, bits: width, expression: true }
+                let out: Result<Vec<u8>, ElfEmitError> = try certified_arm64_object(ir, .Elf64)
+                assert (out is .Ok(_)) == (count > 0)
+                let code = arm64_code(ir.index, ir.procs[0], Set.new(), Set.new())
+                assert code.insns.filter({ i => i is .Bitop { .. } | .Vec8 { .. } | .Fp { .. } | .FromF { .. } }).len() == count
+            }
+        }
+        for (body, message) in [
+            ("lease v: u32 = 0; clz v, x; return x;", "requires two 32-bit or two 64-bit integer leases"),
+            ("lease v: u64 = x; rev w0, w0; return v;", "physical GPR"),
+            ("lease v: u64 = x; rev v, nowhere; return v;", ""),
+        ] {
+            let c = mallow.ir.compile_to_ir("target arm64; export proc f(x: u64) -> u64 { $body }", .None)
+            let diags = c.diags.clone()
+            for d in mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags { diags.push(d.clone()) }
+            if message.is_empty() {
+                let out: Result<Vec<u8>, ElfEmitError> = try certified_arm64_object(c.ir, .Elf64)
+                assert !diags.is_empty() || out is .Err(_)
+            } else { assert diags.any { d => d.message.contains(message) } }
+        }
+    }
+}
+
 /// One module with every shape that a source policy describes: each kind of
 /// handle, narrow, nominal and stack arguments, packed and over-aligned
 /// layouts, and private and exported rodata and mutable data.
@@ -1073,7 +1472,17 @@ priv fn wire_digest(wire: Vec<u8>, skip: u64) -> str {
 test "source policy A6P1 bytes equal the former ARM64 extractor and lowering cannot widen them" {
     let ir = policy_ir(.Arm64, policy_fixture())
     assert wire_digest(emit_arm64_policy_from_ir(ir, .Elf64)?, 0) == "288:11215341144358963294"
-    assert wire_digest(emit_arm64_policy_from_ir(ir, .MachO64)?, 0) == "288:11906186547484050819"
+    // Apple packs i:u32, j:u8 and l:u64 of `many`, and i:f32 and j:f64 of `nine`.
+    let packed = emit_arm64_policy_from_ir(ir, .MachO64)?
+    assert wire_digest(packed, 0) == "288:74082563815804728"
+    let many: Vec<u8> = [3, 0, 0, 0, 0, 4, 4, 0, 0, 0, 1, 8, 0, 0, 0, 8]
+    let nine: Vec<u8> = [2, 0, 0, 0, 0, 4, 8, 0, 0, 0, 8]
+    for args in [many, nine] {
+        let found = for at in 0..(packed.len() - args.len()) {
+            if packed[at..(at + args.len())] == args { break true }
+        } else { false }
+        assert found
+    }
     let slots = policy_ir(.Arm64, """
         rodata lut: [u32; 3] = [1, 2, 3];
         proc sum(n: u64) -> u64 {
@@ -1105,7 +1514,7 @@ test "source policy A6P1 bytes equal the former ARM64 extractor and lowering can
         ("proc f() {}", "invalid A6P1 module"),
         ("extern proc g(x: u64) -> u64; export proc f(x: u64) -> u64 { return g(x); }", "unbounded ARM64 call graph"),
         ("layout E { } export proc f(p: ptr<E>) {}", "A6P1 cannot describe 'f' argument 'p'"),
-        ("export proc f(a: slice<u8>, b: slice<u8>, c: slice<u8>, d: slice<u8>, e: slice<u8>) {}", "A6P1 requires register memory arguments"),
+        ("export proc f(a: ptr<E>, b: slice<u8>) {} layout E { }", "A6P1 cannot describe 'f' argument 'a'"),
     ] {
         let bad = policy_ir(.Arm64, src)
         let r: Result<Vec<u8>, ElfEmitError> = try emit_arm64_policy_from_ir(bad, .Elf64)

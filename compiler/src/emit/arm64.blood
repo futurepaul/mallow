@@ -23,6 +23,7 @@ priv struct Arm64Builder {
     saved_pairs: Vec<(mallow.isa.Arm64Reg, mallow.isa.Arm64Reg)>
     frame_bytes: u32
     caller_stack_base: u32
+    darwin: bool
     branch_only_cmp: Set<u32>
     val_const: Map<u32, i64>
     val_cmp: Map<u32, (u32, u32, mallow.syntax.BinOp)>
@@ -309,14 +310,49 @@ priv fn collect_arm64_used_as_value(pr: mallow.ir.IrProc) -> Set<u32> {
 
 // Integer and FP registers advance independently, sharing a single stack
 // cursor in argument order. Each half of a fat handle consumes one slot.
+// AAPCS64 slots are whole words. Apple packs each argument at its natural size
+// and alignment.
 @derive(Copy)
 priv struct Arm64CallSlots {
-    ints: u8
-    fps: u8
-    stack: u32
+    darwin: bool
+    ints: u8 = 0
+    fps: u8 = 0
+    stack: u32 = 0
 }
 
-priv fn Arm64CallSlots.next_arg(mut slots: Arm64CallSlots, fp: bool) -> mallow.ir.ParamLoc {
+priv fn Arm64CallSlots.stack_arg(mut slots: Arm64CallSlots, bytes: u32) -> mallow.ir.ParamLoc {
+    let size = if slots.darwin { bytes } else { 8u32 }
+    let off = mallow.ir.align_up_u32(slots.stack, size)
+    slots.stack = off + size
+    .StackArg(off)
+}
+
+// The packed size follows the callee's declared type, not the value passed.
+priv fn arm64_arg_type(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, callee: str, k: u64, arg: u32) -> mallow.ir.IrType {
+    if idx.proc_by_name.get_cloned(callee) is .Some(pi) && k < idx.procs[pi].params.len() {
+        return idx.procs[pi].params[k].ty.clone()
+    }
+    pr.vals[arg.to_u64()].ty.clone()
+}
+
+priv fn arm64_arg_bytes(ty: mallow.ir.IrType) -> u32 {
+    if ty.is_fat_handle() || mallow.ir.scalar_prim(ty) is .None { return 8 }
+    match mallow.ir.storage_bytes(ty) { 1 => 1, 2 => 2, 4 => 4, _ => 8 }
+}
+
+// Lowering assigns AAPCS64 stack slots. Lay the same arguments out for Apple.
+priv fn arm64_params(pr: mallow.ir.IrProc, darwin: bool) -> Vec<mallow.ir.IrParam> {
+    let out = pr.abi_params.clone()
+    if !darwin { return out }
+    let slots = Arm64CallSlots { darwin }
+    for i in 0..out.len() {
+        if out[i].loc is .StackArg(_) { out[i].loc = slots.stack_arg(arm64_arg_bytes(out[i].ty)) }
+        if out[i].aux_loc is .Some(.StackArg(_)) { out[i].aux_loc = .Some(slots.stack_arg(8)) }
+    }
+    out
+}
+
+priv fn Arm64CallSlots.next_arg(mut slots: Arm64CallSlots, fp: bool, bytes: u32) -> mallow.ir.ParamLoc {
     if fp && slots.fps < 8 {
         slots.fps += 1
         return .Reg(slots.fps - 1)
@@ -325,32 +361,32 @@ priv fn Arm64CallSlots.next_arg(mut slots: Arm64CallSlots, fp: bool) -> mallow.i
         slots.ints += 1
         return .Reg(slots.ints - 1)
     }
-    slots.stack += 8
-    .StackArg(slots.stack - 8)
+    slots.stack_arg(bytes)
 }
 
-priv fn arm64_place_int_arg(mut b: Arm64Builder, home: Arm64Home, loc: mallow.ir.ParamLoc) {
+priv fn arm64_place_int_arg(mut b: Arm64Builder, home: Arm64Home, loc: mallow.ir.ParamLoc, bytes: u32) {
     match loc {
         .Reg(r) => arm64_load_home(mut b, home, mallow.isa.aapcs64_arg_reg(r) ?? .X0)
         .StackArg(off) => {
             let r = arm64_home_to_reg(mut b, home, .X9)
-            emit_arm64_sp_mem_store(mut b, r, off)
+            emit_arm64_sp_mem_store(mut b, r, off, if b.darwin { bytes } else { 8 })
         }
     }
 }
 
 // Both lowering and the independent policy need the exact slot extents,
 // including alignment above the outgoing call argument area.
-priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> (bool, Vec<u32>, u32) {
+priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwin: bool = false) -> (bool, Vec<u32>, u32) {
     let is_leaf = true
     let outgoing: u32 = 0
     for op in pr.ops {
         if op is .Call { callee, args, .. } && (idx.proc_by_name.contains(callee) || !arm64_is_inline_intrinsic(callee)) {
             is_leaf = false
-            let slots = Arm64CallSlots { ints: 0, fps: 0, stack: 0 }
-            for a in args {
-                let _ = slots.next_arg(arm64_is_fp_val(pr, a.idx))
-                if pr.vals[a.idx.to_u64()].ty.is_fat_handle() { let _ = slots.next_arg(false) }
+            let slots = Arm64CallSlots { darwin }
+            for k in 0..args.len() {
+                let a = args[k].idx
+                let _ = slots.next_arg(arm64_is_fp_val(pr, a), arm64_arg_bytes(arm64_arg_type(idx, pr, callee, k, a)))
+                if pr.vals[a.to_u64()].ty.is_fat_handle() { let _ = slots.next_arg(false, 8) }
             }
             outgoing = std.num.max(outgoing, slots.stack)
         }
@@ -374,8 +410,9 @@ priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> (b
 }
 
 // Shared lowering boundary. The object writers and the GAS printer read the same stream.
-priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>) -> Arm64Code {
-    let (is_leaf, slot_offsets, cur_frame) = arm64_frame_plan(idx, pr)
+priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>, reversed_views: Set<u64>, darwin: bool = false) -> Arm64Code {
+    let (is_leaf, slot_offsets, cur_frame) = arm64_frame_plan(idx, pr, darwin)
+    let params = arm64_params(pr, darwin)
     let n_vals = pr.vals.len()
     let homes: Vec<Arm64HomePair> = Vec.filled(n_vals, Arm64HomePair { primary: .FrameSlot(0), aux: .None })
     let is_param_val: Vec<bool> = Vec.filled(n_vals, false)
@@ -387,7 +424,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     let used_fp_arg_regs: Set<u8> = Set.new()
 
     // 2. Place ABI parameters (`x0..x7` for int/ptr/fat, `s0..s7` or `d0..d7` for `f32/f64`, + caller stack)
-    for p in pr.abi_params {
+    for p in params {
         let vi = p.val.idx.to_u64()
         is_param_val[vi] = true
         if arm64_is_fp_ty(p.ty) {
@@ -541,6 +578,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
         saved_pairs: saved_pairs.clone()
         frame_bytes
         caller_stack_base
+        darwin
         branch_only_cmp: branch_only_cmp.clone()
         val_const: Map.new()
         val_cmp: Map.new()
@@ -572,7 +610,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
     }
 
     // Normalize narrow register params (sign/zero-extend to 64-bit) & relocate params for non-leaf procs
-    for p in pr.abi_params {
+    for p in params {
         if arm64_is_fp_ty(p.ty) {
             if !is_leaf {
                 let dh = b.homes[p.val.idx.to_u64()]
@@ -755,7 +793,7 @@ priv fn emit_arm64_f32_const(mut b: Arm64Builder, d: mallow.isa.Arm64VReg, bits:
 }
 
 priv fn arm64_sp_offset(mut b: Arm64Builder, off: u32, bytes: u32) -> mallow.isa.Arm64Offset {
-    if off <= 4095 * bytes && off % 8 == 0 { return .Scaled { units: off / bytes } }
+    if off <= 4095 * bytes && off % bytes == 0 { return .Scaled { units: off / bytes } }
     emit_arm64_mov_imm(mut b, .X16, off.to_i64())
     .Index { reg: .X16, scaled: false }
 }
@@ -765,9 +803,18 @@ priv fn emit_arm64_sp_mem_load(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, off:
     b.code.push(.Mem { op: .Ldr { w: .W64 }, t, n: .Sp, off: at })
 }
 
-priv fn emit_arm64_sp_mem_store(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, off: u32) {
-    let at = arm64_sp_offset(mut b, off, 8)
-    b.code.push(.Mem { op: .Str { w: .W64 }, t, n: .Sp, off: at })
+priv fn emit_arm64_sp_mem_store(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, off: u32, bytes: u32 = 8) {
+    let at = arm64_sp_offset(mut b, off, bytes)
+    b.code.push(.Mem { op: arm64_store_access(bytes), t, n: .Sp, off: at })
+}
+
+// The bits of a caller slot above a narrow argument are unspecified, and on
+// Apple they belong to the next argument. Read exactly the declared width.
+priv fn emit_arm64_caller_load(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, off: u32, prim: Option<mallow.syntax.PrimType>) {
+    let bytes = if prim is .Some(p) { arm64_arg_bytes(.Prim(p)) } else { 8 }
+    let signed = if prim is .Some(p) { mallow.ir.is_signed_scalar(.Prim(p)) } else { false }
+    let at = arm64_sp_offset(mut b, b.caller_stack_base + off, bytes)
+    b.code.push(.Mem { op: arm64_load_access(bytes, signed), t, n: .Sp, off: at })
 }
 
 priv fn emit_arm64_sp_fp_load(mut b: Arm64Builder, w: mallow.isa.Arm64Width, t: mallow.isa.Arm64VReg, off: u32) {
@@ -822,8 +869,8 @@ priv fn arm64_load_home(mut b: Arm64Builder, h: Arm64Home, dst: mallow.isa.Arm64
         .FpReg(s) => b.code.push(.FromF { w: .W32, d: dst, n: s })
         .FrameSlot(off) => emit_arm64_sp_mem_load(mut b, dst, off)
         .CallerStack(off, prim) => {
-            emit_arm64_sp_mem_load(mut b, dst, b.caller_stack_base + off)
-            if prim is .Some(pt) { arm64_emit_narrow_ext(mut b, dst, .Prim(pt)) }
+            emit_arm64_caller_load(mut b, dst, off, prim)
+            if prim is .Some(.Bool) { arm64_emit_narrow_ext(mut b, dst, .Prim(.Bool)) }
         }
     }
 }
@@ -1113,7 +1160,7 @@ priv fn emit_arm64_cond_branch(mut b: Arm64Builder, cv: u32, target_lbl: str, wa
 }
 
 priv fn arm64_select_home(h: Arm64Home) -> Arm64Home {
-    if h is .CallerStack(off, .Some(.Bool)) { .CallerStack(off, .None) } else { h }
+    if h is .CallerStack(off, .Some(.Bool)) { .CallerStack(off, .Some(.U8)) } else { h }
 }
 
 priv fn arm64_compare(mut b: Arm64Builder, lhs: u32, rhs: u32, bop: mallow.syntax.BinOp) -> mallow.isa.Arm64Cond {
@@ -1188,25 +1235,31 @@ priv fn arm64_field_size(b: Arm64Builder, layout: str, field: str, vid: u32) -> 
     if size > 0 { .Some(size) } else { .None }
 }
 
-priv fn arm64_emit_typed_load(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg, bytes: u32, signed: bool, vid: u32) {
-    let op: mallow.isa.Arm64Access = match bytes {
+priv fn arm64_load_access(bytes: u32, signed: bool) -> mallow.isa.Arm64Access {
+    match bytes {
         1 => if signed { .Ldrsb } else { .Ldrb }
         2 => if signed { .Ldrsh } else { .Ldrh }
         4 => if signed { .Ldrsw } else { .Ldr { w: .W32 } }
         _ => .Ldr { w: .W64 }
     }
-    b.code.push(.Mem { op, t, n, off: .Scaled { units: 0 } })
-    if b.pr.vals[vid.to_u64()].ty is .Prim(.Bool) { arm64_emit_narrow_ext(mut b, t, .Prim(.Bool)) }
 }
 
-priv fn arm64_emit_typed_store(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg, bytes: u32) {
-    let op: mallow.isa.Arm64Access = match bytes {
+priv fn arm64_store_access(bytes: u32) -> mallow.isa.Arm64Access {
+    match bytes {
         1 => .Strb
         2 => .Strh
         4 => .Str { w: .W32 }
         _ => .Str { w: .W64 }
     }
-    b.code.push(.Mem { op, t, n, off: .Scaled { units: 0 } })
+}
+
+priv fn arm64_emit_typed_load(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg, bytes: u32, signed: bool, vid: u32) {
+    b.code.push(.Mem { op: arm64_load_access(bytes, signed), t, n, off: .Scaled { units: 0 } })
+    if b.pr.vals[vid.to_u64()].ty is .Prim(.Bool) { arm64_emit_narrow_ext(mut b, t, .Prim(.Bool)) }
+}
+
+priv fn arm64_emit_typed_store(mut b: Arm64Builder, t: mallow.isa.Arm64Reg, n: mallow.isa.Arm64Reg, bytes: u32) {
+    b.code.push(.Mem { op: arm64_store_access(bytes), t, n, off: .Scaled { units: 0 } })
 }
 
 priv fn arm64_compute_ea(
@@ -1898,12 +1951,14 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                 return
             }
 
-            let slots = Arm64CallSlots { ints: 0, fps: 0, stack: 0 }
-            for a in args {
+            let slots = Arm64CallSlots { darwin: b.darwin }
+            for k in 0..args.len() {
+                let a = args[k]
+                let bytes = arm64_arg_bytes(arm64_arg_type(b.index, b.pr, callee, k, a.idx))
                 let ah = b.homes[a.idx.to_u64()]
                 if arm64_is_fp_val(b.pr, a.idx) {
                     let w = arm64_fp_width(b.pr, a.idx)
-                    match slots.next_arg(true) {
+                    match slots.next_arg(true, bytes) {
                         .Reg(r) => arm64_load_fp_home(mut b, w, ah.primary, mallow.isa.arm64_vreg(r) ?? .V0)
                         .StackArg(off) => {
                             let r = arm64_fp_home_to_reg(mut b, w, ah.primary, .V16)
@@ -1911,9 +1966,9 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                         }
                     }
                 } else {
-                    arm64_place_int_arg(mut b, ah.primary, slots.next_arg(false))
+                    arm64_place_int_arg(mut b, ah.primary, slots.next_arg(false, bytes), bytes)
                     if ah.aux is .Some(a1) {
-                        arm64_place_int_arg(mut b, a1, slots.next_arg(false))
+                        arm64_place_int_arg(mut b, a1, slots.next_arg(false, 8), 8)
                     }
                 }
             }
@@ -1943,6 +1998,38 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                 b.code.verbatim(line)
             }
         }
+        .ScalarBitOp { op: bop, dst, src, bits, .. } => {
+            let _ = b.val_const.remove(dst.idx)
+            let w: mallow.isa.Arm64Width = if bits == 32 { .W32 } else { .W64 }
+            let n = arm64_home_to_reg(mut b, b.homes[src.idx.to_u64()].primary, .X9)
+            let dh = b.homes[dst.idx.to_u64()].primary
+            let d: mallow.isa.Arm64Reg = if dh is .Reg(r) { r } else { .X9 }
+            match bop {
+                "bswap" | "rev" => b.code.push(.Bitop { op: .Rev, w, d, n })
+                "rev16" => b.code.push(.Bitop { op: .Rev16, w, d, n })
+                "rbit" => b.code.push(.Bitop { op: .Rbit, w, d, n })
+                "lzcnt" | "clz" => b.code.push(.Bitop { op: .Clz, w, d, n })
+                "tzcnt" => {
+                    b.code.push(.Bitop { op: .Rbit, w, d, n })
+                    b.code.push(.Bitop { op: .Clz, w, d, n: d })
+                }
+                // Base AArch64 only counts bits in vector bytes. A W32 move
+                // clears the lanes above the operand.
+                "popcnt" => {
+                    b.code.push(.Fp { w, d: .V16, expr: .Bits { n } })
+                    b.code.push(.Vec8 { op: .Cnt, d: .V16, n: .V16 })
+                    b.code.push(.Vec8 { op: .Addv, d: .V16, n: .V16 })
+                    b.code.push(.FromF { w: .W32, d, n: .V16 })
+                }
+                _ => {
+                    b.code.verbatim(".error \"unsupported bit operation '$bop' for arm64\"")
+                    return
+                }
+            }
+            // The result of a 32-bit swap may set the sign of an i32.
+            if bits == 32 { arm64_emit_narrow_ext(mut b, d, b.pr.vals[dst.idx.to_u64()].ty) }
+            arm64_store_home(mut b, d, dh)
+        }
         .CheckAssert { cond, is_static } => {
             if is_static { return }
             b.label_seq += 1
@@ -1964,7 +2051,7 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
         }
         .ViewCall { .. } | .ViewCheck { .. } => {}
         .VecLoad4 { .. } | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. }
-        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .ScalarBitOp { .. }
+        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. }
         | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .IoSubmit { .. }
         | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait => {
             b.code.verbatim(".error \"unsupported MwIr operation for arm64\"")

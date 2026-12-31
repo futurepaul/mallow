@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 16670744221908443272
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 5252753255650548627
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -139,6 +139,20 @@ pub enum Arm64Neon {
 }
 
 @derive(Copy, Eq, Show)
+pub enum Arm64BitOp {
+    Rbit
+    Rev16
+    Rev
+    Clz
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arm64Vec8 {
+    Cnt
+    Addv
+}
+
+@derive(Copy, Eq, Show)
 pub enum Arm64Offset {
     Scaled { units: u32 }
     Unscaled { bytes: u32 }
@@ -229,6 +243,8 @@ pub enum Arm64Insn {
     FromF { w: Arm64Width, d: Arm64Reg, n: Arm64VReg }
     Fcvtz { w: Arm64Width, iw: Arm64Width, unsigned: bool, d: Arm64Reg, n: Arm64VReg }
     Neon { op: Arm64Neon, d: Arm64VReg, n: Arm64VReg, m: Arm64VReg }
+    Bitop { op: Arm64BitOp, w: Arm64Width, d: Arm64Reg, n: Arm64Reg }
+    Vec8 { op: Arm64Vec8, d: Arm64VReg, n: Arm64VReg }
 }
 
 pub fn Arm64Reg.code(x: Arm64Reg) -> u32 {
@@ -380,6 +396,22 @@ priv fn Arm64Neon.opcode(x: Arm64Neon) -> u32 {
     }
 }
 
+priv fn Arm64BitOp.opcode(w: Arm64Width, x: Arm64BitOp) -> u32 {
+    match x {
+        .Rbit => 0x5ac00000u32
+        .Rev16 => 0x5ac00400u32
+        .Rev => (if (w == Arm64Width.W64) { 0x5ac00c00u32 } else { 0x5ac00800u32 })
+        .Clz => 0x5ac01000u32
+    }
+}
+
+priv fn Arm64Vec8.opcode(x: Arm64Vec8) -> u32 {
+    match x {
+        .Cnt => 0xe205800u32
+        .Addv => 0xe31b800u32
+    }
+}
+
 priv fn Arm64Offset.encode(x: Arm64Offset) -> u32 {
     match x {
         .Scaled { units } => (0x1000000u32 | (units << 10u32))
@@ -501,6 +533,8 @@ priv fn arm64_word(x: Arm64Insn) -> u32 {
         .FromF { w, d, n } => (0x1e260000u32 | Arm64Width.ft(w) | Arm64Width.sf(w) | Arm64Reg.code(d) | (Arm64VReg.code(n) << 5u32))
         .Fcvtz { w, iw, unsigned, d, n } => ((if unsigned { 0x1e390000u32 } else { 0x1e380000u32 }) | Arm64Width.ft(w) | Arm64Width.sf(iw) | Arm64Reg.code(d) | (Arm64VReg.code(n) << 5u32))
         .Neon { op, d, n, m } => (Arm64Neon.opcode(op) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32) | (Arm64VReg.code(m) << 16u32))
+        .Bitop { op, w, d, n } => (Arm64Width.sf(w) | Arm64BitOp.opcode(w, op) | Arm64Reg.code(d) | (Arm64Reg.code(n) << 5u32))
+        .Vec8 { op, d, n } => (Arm64Vec8.opcode(op) | Arm64VReg.code(d) | (Arm64VReg.code(n) << 5u32))
     }
 }
 
@@ -516,7 +550,7 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
         .Alu { d, n, m, .. } | .Csel { d, n, m, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp)
         .AddShift { w, d, n, m, shift } => (!(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp) && (shift < Arm64Width.bits(w)))
         .AdjustSP { m, .. } => (m != Arm64Reg.Sp)
-        .Mvn { d, n, .. } | .BitOne { d, n, .. } | .Extend { d, n, .. } => ((d != Arm64Reg.Sp) && (n != Arm64Reg.Sp))
+        .Mvn { d, n, .. } | .BitOne { d, n, .. } | .Extend { d, n, .. } | .Bitop { d, n, .. } => ((d != Arm64Reg.Sp) && (n != Arm64Reg.Sp))
         .AddImm { d, n, .. } | .AddLo12 { d, n, .. } => ((d != Arm64Reg.Xzr) && (n != Arm64Reg.Xzr))
         .Madd { d, n, m, a, .. } => !(d == Arm64Reg.Sp || n == Arm64Reg.Sp || m == Arm64Reg.Sp || a == Arm64Reg.Sp)
         .Mov { d, n, .. } => !((d == Arm64Reg.Sp || n == Arm64Reg.Sp) && (d == Arm64Reg.Xzr || n == Arm64Reg.Xzr))
@@ -529,7 +563,8 @@ priv fn Arm64Insn.valid(x: Arm64Insn) -> bool {
         .LdrQ { n, off, .. } | .StrQ { n, off, .. } | .MemF { n, off, .. } => ((n != Arm64Reg.Xzr) && Arm64Offset.valid(off))
         .Stp { a, b } => ((a != Arm64Reg.Sp) && (b != Arm64Reg.Sp))
         .Ldp { a, b } => ((a != Arm64Reg.Sp) && (b != Arm64Reg.Sp) && (a != b))
-        .B { .. } | .BCond { .. } | .Bl { .. } | .Ret | .Brk { .. } | .Fcmp { .. } | .Neon { .. } => true
+        .B { .. } | .BCond { .. } | .Bl { .. } | .Ret | .Brk { .. } | .Fcmp { .. } | .Neon { .. }
+        | .Vec8 { .. } => true
         .Fp { expr, .. } => match expr {
             .Unary { .. } | .Binary { .. } | .Fma { .. } | .Select { .. } => true
             .Bits { n } | .Int { n, .. } => (n != Arm64Reg.Sp)
@@ -550,7 +585,8 @@ priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
         .Alu { .. } | .AdjustSP { .. } | .Mvn { .. } | .BitOne { .. } | .Madd { .. } | .Mov { .. }
         | .Cmp { .. } | .Tst { .. } | .TstByte { .. } | .Cset { .. } | .Csel { .. } | .Extend { .. }
         | .Stp { .. } | .Ldp { .. } | .Bl { .. } | .Ret | .Adrp { .. } | .AddLo12 { .. } | .Brk { .. }
-        | .Fp { .. } | .Fcmp { .. } | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } => true
+        | .Fp { .. } | .Fcmp { .. } | .FromF { .. } | .Fcvtz { .. } | .Neon { .. } | .Bitop { .. }
+        | .Vec8 { .. } => true
         .AddShift { shift, .. } => shift < 64
         .AddImm { k, .. } | .CmpImm { k, .. } => k < 4096
         .Movz { hw, .. } | .Movk { hw, .. } => hw < 4
@@ -658,6 +694,22 @@ pub fn Arm64Neon.name(x: Arm64Neon) -> str {
         .Fmax4s => "fmax4s"
         .Fmul4s => "fmul4s"
         .Fmla4s => "fmla4s"
+    }
+}
+
+pub fn Arm64BitOp.name(x: Arm64BitOp) -> str {
+    match x {
+        .Rbit => "rbit"
+        .Rev16 => "rev16"
+        .Rev => "rev"
+        .Clz => "clz"
+    }
+}
+
+pub fn Arm64Vec8.name(x: Arm64Vec8) -> str {
+    match x {
+        .Cnt => "cnt"
+        .Addv => "addv"
     }
 }
 
@@ -818,6 +870,16 @@ pub fn arm64_neon(name: str) -> Option<Arm64Neon> {
         "fmax4s" => .Some(.Fmax4s)
         "fmul4s" => .Some(.Fmul4s)
         "fmla4s" => .Some(.Fmla4s)
+        _ => .None
+    }
+}
+
+pub fn arm64_bitop(name: str) -> Option<Arm64BitOp> {
+    match name {
+        "rbit" => .Some(.Rbit)
+        "rev16" => .Some(.Rev16)
+        "rev" => .Some(.Rev)
+        "clz" => .Some(.Clz)
         _ => .None
     }
 }

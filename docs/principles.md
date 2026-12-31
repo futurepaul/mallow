@@ -44,6 +44,7 @@ Mallow is structured assembly with a machine-code proof checker, not a C compile
 
 - **1-to-1 means no hidden bloat:** `i += 1` must emit one `add reg, #1` (not 14 instructions and 4 stack round-trips); live leases stay in registers unless simultaneous live values exceed hardware registers; leaf procedures push zero callee-saved registers.
 - **1-to-1 means no hidden magic:** no speculative auto-vectorization, loop unrolling, loop-invariant hoisting, or algebraic reassociation behind the author's back. What you write is the instruction shape you get.
+- **When hot code needs more speed, write explicit target assembly — don't turn Mallow into LLVM.** Mallow makes per-target SIMD/assembly fearless (Lean verifies safety and `Core/CfgTv` / `MallowCert.Spec` verify semantics). The answer to a hot bottleneck is explicit per-target assembly, SIMD intrinsics, and composable `inline proc` parts — never creeping scalar optimizer passes or clever AST rewrites above IR.
 - **Guard 1-to-1 emission with tests.** Keep explicit instruction-shape assertions (zero spurious spills, zero redundant moves, immediate forms used) across every CPU target so bloat cannot creep back in.
 
 ## 6. Radical honesty about the trust boundary

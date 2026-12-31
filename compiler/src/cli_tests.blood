@@ -240,7 +240,7 @@ test "CLI direct ELF builds publish only the accepted bytes without external too
 }
 
 // Build once, then check the actual dispatch, exit status, streams and files.
-test "CLI lint, bindgen, protocol, equiv, diff-check and external assumptions" {
+test "CLI lint, bindgen, equiv, diff-check and external assumptions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_cli_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -307,7 +307,21 @@ test "CLI lint, bindgen, protocol, equiv, diff-check and external assumptions" {
             proc first_ref(xs: slice<u32>) -> u32 { if xs.len > 0 { return xs[0]; } return 0; }
             law same equiv { first == first_ref }
             """)?
-        assert run_cli(bin, ["check", file.clone()], 0)?.stdout.contains("sampled differential agreement")
+        // Sampling is not a proof, so accepting it takes an explicit flag.
+        let modes: Vec<Vec<str>> = [["check"], ["check", "--certify-inproc"]]
+        for args in modes {
+            let unproved = args.clone()
+            unproved.push(file.clone())
+            let refused = run_cli(bin, unproved, 1)?
+            assert refused.stderr.contains("error[E0205]") && refused.stderr.contains("LRAT equivalence proof unavailable")
+            assert refused.stderr.contains("sampling is not a proof") && !refused.stdout.contains("ok:")
+            unproved.push("--allow-sampled")
+            let sampled = run_cli(bin, unproved, 0)?
+            assert sampled.stderr.contains("warning: ") && sampled.stderr.contains("sampled only, not proved")
+            assert !sampled.stdout.contains("proved by LRAT")
+        }
+        std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("return xs[0]; } return 0;", "return xs[0]; } return 1;"))?
+        assert run_cli(bin, ["check", "--allow-sampled", file.clone()], 1)?.stderr.contains("differential counterexample")
         std.sys.write_text(file, "target x86_64; export proc f(x: f32) -> f32 { return x + 1.5; }")?
         let fp = run_cli(bin, ["bindgen", "--blood", file.clone()], 0)?
         assert fp.stdout.contains("fn f(x: f32) -> f32")
@@ -320,31 +334,19 @@ test "CLI lint, bindgen, protocol, equiv, diff-check and external assumptions" {
         let wasm = run_cli(bin, ["build", "--emit", "wasm", "-o", "$dir/test.wasm", file.clone()], 1)?
         assert wasm.stderr.contains("unsupported call 'c_eq'") && !wasm.stderr.contains("header check")
 
-        let ring = """
+        // Nothing checks these goals any more, so `check` must not accept them.
+        std.sys.write_text(file, """
             protocol GpuRing {
               slots: 2; states: Free | Busy;
               transition submit: Free -> Busy;
               transition recycle: Busy -> Free;
               invariant limit: count(Busy) <= 2;
-              liveness: no_deadlock, always_can_reach(Free);
             }
-            """
-        std.sys.write_text(file, ring)?
-        let tla = std.path.join(dir, "tla")
-        let checked = run_cli(bin, ["protocol", file.clone(), "--dst-steps", "20", "--export-tla", tla.clone()], 0)?
-        assert checked.stdout.contains("states=4, transitions=8, SCCs=1")
-        assert checked.stdout.contains("DST steps=20, coverage: submit=")
-        assert std.sys.Fs.read_text(std.path.join(tla, "GpuRing.tla"))?.contains("MODULE GpuRing")
-        assert std.sys.Fs.read_text(std.path.join(tla, "GpuRing.cfg"))?.contains("INVARIANT Inv_limit")
-        std.sys.write_text(file, ring.replace("transition recycle: Busy -> Free;", ""))?
-        let dead = run_cli(bin, ["protocol", file.clone()], 1)?
-        assert dead.stderr.contains("NoDeadlock: shortest counterexample (2 steps)")
-        assert dead.stderr.contains("submit[0]") && dead.stderr.contains("submit[1]")
-        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("NoDeadlock")
-        std.sys.write_text(file, ring.replace("<= 2", "== 0"))?
-        assert run_cli(bin, ["check", dir.clone()], 1)?.stderr.contains("limit: shortest counterexample (1 step)")
-        std.sys.write_text(file, ring.replace("transition recycle: Busy -> Free;", "transition spin: Busy -> Busy;"))?
-        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("AlwaysCanReach")
+            """)?
+        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("invariant and liveness goals are not verified")
+        for gone in ["protocol", "freeze", "verify-freeze"] {
+            assert run_cli(bin, [gone.clone(), file.clone()], 2)?.stderr.contains("unknown subcommand '$gone'")
+        }
         std.sys.write_text(file, "extern proc lookup(x: u64) -> u64 ensures ret < 4;")?
         let notes = run_cli(bin, ["check", "--assumptions", file], 0)?
         assert notes.stdout.contains("[ExternProc] extern proc 'lookup'") && notes.stdout.contains("ret < 4")
@@ -537,5 +539,107 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         std.sys.write_text(file, rms.replace("requires weight.len", "requires x.len <= 4294966271\n  requires weight.len"))?
         let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "ptx", "-o", "$dir/rms.ptx", file], 0)?
         assert std.sys.Fs.read_text("$dir/rms.ptx")?.contains(".visible .entry rmsnorm_f32x4(")
+    }
+}
+
+// Copy an artifact with one bit of the byte at `at` changed.
+priv fn flip_byte(path: str, at: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    bytes[at] = bytes[at] ^ 1
+    let out = "$path.flipped"
+    std.sys.Fs.write(out, bytes)?
+    out
+}
+
+@timeout(ms: 120000)
+test "CLI verify checks artifacts on disk against source and rejects any changed byte" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_verify_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let find = "../examples/find_byte.mlw"
+        let swi = "../tests/corpus/gpu_swiglu_f32x4.mlw"
+        // The root links a private helper, a global and a second module.
+        std.sys.write_text("$dir/leaf.mlw", """
+            target x86_64;
+            rodata lut:[u8;4] = [3,1,4,1];
+            proc pick(i:u64)->u64 { if i < 4 { return lut[i]; } return 0; }
+            export proc leaf(x:u64)->u64 { return pick(x) + 1; }
+            """)?
+        let root = "$dir/root.mlw"
+        std.sys.write_text(root, """
+            target x86_64;
+            import "leaf.mlw";
+            proc twice(x:u64)->u64 { return x + x; }
+            export proc entry(x:u64)->u64 { return leaf(twice(x)); }
+            """)?
+        let cases: Vec<(str, str, str, str)> = [
+            ("x86_64", "elf", "x86.o", find.clone()), ("arm64", "elf", "arm64.o", find.clone()),
+            ("arm64", "macho", "macho.o", find.clone()), ("wasm32", "wasm", "find.wasm", find.clone()),
+            ("ptx", "ptx", "swiglu.ptx", swi), ("x86_64", "elf", "linked.o", root)
+        ]
+        for (target, format, name, src) in cases {
+            let artifact = "$dir/$name"
+            let _ = isolated_build(bin, ["--deny-unsafe", "--emit", format.clone(), "--target", target.clone(),
+                "-o", artifact.clone(), src.clone()], 0)?
+            let good = run_cli("env", ["PATH=", bin.clone(), "verify", artifact.clone(), "--against", src.clone()], 0)?
+            assert good.stdout.contains("LEAN VERIFIED: $artifact") && good.stderr.contains("time: verify ")
+            let _ = run_cli(bin, ["verify", "--target", target.clone(), "--against", src.clone(), artifact.clone()], 0)?
+            // Header, body and last byte.
+            let len = std.sys.Fs.read(artifact)?.len()
+            for at in [5u64, len / 4, len / 2, len - 1] {
+                let bad = flip_byte(artifact, at)?
+                let seen = run_cli(bin, ["verify", bad, "--against", src.clone()], 1)?
+                assert seen.stderr.contains("REJECTED") && !seen.stdout.contains("VERIFIED")
+            }
+            // Past the magic number, the verdict on a changed byte is Lean's.
+            let lean = run_cli(bin, ["verify", flip_byte(artifact, len / 2)?, "--against", src.clone()], 1)?
+            assert lean.stderr.contains("Lean")
+        }
+        // A valid object for other source, or for another target.
+        std.sys.write_text("$dir/other.mlw", std.sys.Fs.read_text(find)?.replace("find_byte", "find_other"))?
+        assert run_cli(bin, ["verify", "$dir/x86.o", "--against", "$dir/other.mlw"], 1)?.stderr.contains("REJECTED")
+        assert run_cli(bin, ["verify", "$dir/x86.o", "--against", find.clone(), "--target", "arm64"], 1)?.stderr.contains("not arm64")
+        std.sys.write_text("$dir/unsafe.mlw", "target x86_64; unsafe proc raw() { nop; } export proc ok() {}")?
+        assert run_cli(bin, ["verify", "$dir/x86.o", "--against", "$dir/unsafe.mlw"], 1)?.stderr.contains("unsafe")
+        assert run_cli(bin, ["verify", "$dir/x86.o"], 2)?.stderr.contains("usage: mallow verify")
+    }
+}
+
+@timeout(ms: 60000)
+test "CLI labels assembly listings as uncertified and reports phase timings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_asm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let find = "../examples/find_byte.mlw"
+        for target in ["x86_64", "arm64"] {
+            let gas = isolated_build(bin, ["--emit", "gas", "--target", target.clone(), find.clone()], 0)?
+            let asm = isolated_build(bin, ["--emit", "asm", "--target", target.clone(), find.clone()], 0)?
+            assert asm.stdout == "$ASM_LISTING_HEADER\n${gas.stdout}"
+            assert asm.stdout.starts_with("; UNCERTIFIED ASSEMBLY LISTING") && asm.stderr.contains("MachCheck OK")
+        }
+        let _ = isolated_build(bin, ["--emit", "asm", "-o", "$dir/find.s", find.clone()], 0)?
+        assert std.sys.Fs.read_text("$dir/find.s")?.starts_with(ASM_LISTING_HEADER)
+        // An assembler refuses the listing, so it cannot become an object by accident.
+        let _ = run_cli("as", ["$dir/find.s", "-o", "$dir/find.o"], 1)?
+        assert isolated_build(bin, ["--emit", "asm", "--target", "wasm32", find.clone()], 2)?.stderr.contains("incompatible")
+
+        let plain = run_cli(bin, ["check", find.clone()], 0)?
+        assert plain.stderr.contains("time: check ") && !plain.stderr.contains("timings:")
+        let modes: Vec<Vec<str>> = [["check", "--timings"], ["check", "--timings", "--certify-inproc"], ["build", "--timings", "--emit", "gas"]]
+        for args in modes {
+            let argv = args.clone()
+            argv.push(find.clone())
+            let timed = run_cli(bin, argv, 0)?
+            for phase in ["parse+lower ", "verify ", "codegen+cert ", "Lean FFI ", "total "] {
+                assert timed.stderr.contains(phase)
+            }
+            assert timed.stderr.contains("time: ${args[0]} ") && !timed.stdout.contains("timings:")
+        }
     }
 }

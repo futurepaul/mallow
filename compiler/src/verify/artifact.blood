@@ -1,0 +1,92 @@
+namespace mallow.verify
+
+/// Everything Lean needs to judge one artifact, derived from source alone.
+/// `object` is what `build` would write. It is unchecked here.
+pub struct ArtifactInputs {
+    pub target: mallow.syntax.TargetArch
+    pub policy: Vec<u8>
+    pub cert: Vec<u8>
+    pub tv: Vec<u8> = []
+    pub object: Vec<u8>
+}
+
+/// Root module first. Other targets resolve cross-module calls at link time.
+pub fn link_order(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<mallow.ir.IrModule> {
+    let irs = [modules[root].ir.clone()]
+    for i in 0..modules.len() { if i != root { irs.push(modules[i].ir.clone()) } }
+    irs
+}
+
+/// Rebuild the policy and certificate for a checked workspace root.
+pub fn artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bool)
+    -> Result<ArtifactInputs, str> needs { MwCert } {
+    let ir = modules[root].ir
+    match ir.target {
+        .X86_64 => x86_artifact_inputs(modules, root)
+        .Arm64 => {
+            let (policy, cert, object) = mallow.emit.arm64_artifact(ir, if macho { .MachO64 } else { .Elf64 }) catch {
+                mallow.emit.ElfEmitError { message } => return .Err(message)
+            }
+            .Ok(ArtifactInputs { target: .Arm64, policy, cert, object })
+        }
+        .Wasm32 => match mallow.emit.emit_wasm_linked(link_order(modules, root)) {
+            .Ok(a) => .Ok(ArtifactInputs { target: .Wasm32, policy: a.policy.clone(), cert: a.cert.clone(), object: a.wasm.clone() })
+            .Err(message) => .Err(message)
+        }
+        .Ptx => match mallow.emit.emit_ptx_artifact(ir) {
+            .Ok(a) => .Ok(ArtifactInputs { target: .Ptx, policy: a.policy.clone(), cert: a.cert.clone(), object: std.bytes.of_str(a.ptx) })
+            .Err(message) => .Err(message)
+        }
+    }
+}
+
+// The same lowering, policy, certificate and translation witness as
+// `certify_x86_root`. A partial object is never an artifact, so unsafe code
+// anywhere in the workspace is an error.
+priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<ArtifactInputs, str> needs { MwCert } {
+    let m = modules[root]
+    if modules.any({ dep => dep.has_unsafe }) || m.ir.procs.any({ pr => pr.kind is .Unsafe }) {
+        return .Err("unsafe code cannot be certified")
+    }
+    let xm = mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id)) catch {
+        mallow.emit.X86LowerError { message } => return .Err(message)
+    }
+    let alone = modules.len() == 1
+    let (linked, policy) = if alone { (move xm, public_policy_wire(m.ir)) } else {
+        workspace_cert_code(modules, root, .Some(move xm)) catch {
+            mallow.emit.X86LowerError { message } => return .Err(message)
+        }
+    }
+    for pr in m.ir.procs {
+        if !(pr.kind is .Gpu) && !linked.procs.any({ p => (p.name == pr.name || p.name == "m0.${pr.name}") && p.body is .Safe(_) }) {
+            return .Err("missing safe x86 body for '${pr.name}'")
+        }
+    }
+    let report = match mallow.emit.serialize_lean_cert(m.ir, linked) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e.message)
+    }
+    let object = match mallow.emit.emit_x86_elf64(linked) {
+        .Ok(bytes) => bytes
+        .Err(e) => return .Err(e.message)
+    }
+    let tv = if alone { tv_wire(m.ir) } else { tv_workspace(modules, root) }
+    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), tv, object })
+}
+
+/// Have Lean check `bytes`, not the rebuilt object, against the source inputs.
+pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs { MwCert } {
+    let status = match a.target {
+        .X86_64 => check_object_wire_inproc(a.policy, a.cert, bytes)
+        .Arm64 => check_arm64_object_inproc(a.policy, a.cert, bytes)
+        .Wasm32 => check_wasm_object_inproc(a.policy, a.cert, bytes)
+        .Ptx => check_ptx_inproc(a.policy, a.cert, bytes)
+    }
+    if !(status is .Ok) { return .Err(mach_check_error(status)) }
+    // A header alone means no procedure has a scalar translation to validate.
+    if a.tv.len() > 16 {
+        let tv = check_x86_tv_inproc(a.tv, a.policy, a.cert, bytes)
+        if !(tv is .Ok) { return .Err(mach_check_error(tv)) }
+    }
+    .Ok(())
+}

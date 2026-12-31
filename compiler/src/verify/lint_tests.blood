@@ -171,40 +171,6 @@ test "lint W0604 lists only missing variants, including a catch-all" {
     assert lint_case(large).findings.is_empty()
 }
 
-test "lint W0605 verified ring witness must match and pass exploration" {
-    let ir = mallow.ir.compile_to_ir("target x86_64; layout Ring { head: u32, tail: u32 }", .None).ir
-    assert has_lint(lint_ir(ir), "W0605", "Ring", "witness", "protocol")
-    let spec = ProtocolSpec {
-        name: "Ring", slots: 1, states: ["Free", "Busy"],
-        transitions: [
-            ProtocolTransition { name: "push", role: .Host, to_state: 1 },
-            ProtocolTransition { name: "pop", role: .Device, from_state: 1 }
-        ],
-        liveness: [.NoDeadlock]
-    }
-    assert lint_ir_with_protocol(ir, .Some(spec.clone()), 8).findings.is_empty()
-    assert lint_ir_with_protocol(ir, .Some(spec.clone()), 1).warnings == 1
-    spec.name = "Other"
-    assert lint_ir_with_protocol(ir, .Some(spec.clone()), 8).warnings == 1
-    assert lint_case("target x86_64; layout Header { head: u32 }").findings.is_empty()
-}
-
-test "lint W0605 async operations and lifecycle fields" {
-    let r = lint_case("""
-        target x86_64, ptx;
-        gpu proc k(v: mut vram<f32>) workgroup(64) {}
-        io proc submit(v: mut vram<f32>) {
-          <GpuDispatch kernel={k} grid={1} args={(v)} />
-          <GpuWait />
-        }
-        """)
-    assert has_lint(r, "W0605", "submit", "async", "protocol")
-    assert lint_source("target x86_64; io proc wait() { <IoWait /> }").warnings == 1
-    for field in ["occupied", "in_flight", "fence"] {
-        assert lint_case("target x86_64; layout State { $field: u8 }").warnings == 1
-    }
-}
-
 test "lint W0606 counts fat handles and excludes separate floating point registers" {
     let r = lint_case("""
         target arm64;
@@ -334,19 +300,6 @@ test "lint W0604 distinct dispatches cannot cover one another" {
     assert r.warnings == 2
     assert has_lint(r, "W0604", "classify", "misses C, D", "explicitly")
     assert has_lint(r, "W0604", "classify", "misses A, B", "explicitly")
-}
-
-test "lint W0605 ignores waits in inactive target arms" {
-    let r = lint_source("""
-        target x86_64;
-        io proc work() {
-          match target {
-            arm64 => { <IoWait /> }
-            _ => { return; }
-          }
-        }
-        """)
-    assert r.findings.is_empty()
 }
 
 test "lint W0607 handles compound loop conditions" {

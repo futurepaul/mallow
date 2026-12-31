@@ -660,7 +660,7 @@ def laneUnit (xs : List (Nat × Term)) : Nat :=
     if needed then min n d.1 else n) (2^32)
 
 /-- Digits below the least significant lane digit only blur the position. -/
-def Shape.disjoint (k : Shape) (p q : Path) (a b : Cells) : Bool :=
+def Shape.disjoint (k : Shape) (localOnly : Bool) (p q : Path) (a b : Cells) : Bool :=
   let unit := laneUnit (a.form.xs ++ b.form.xs)
   let ah := a.form.xs.takeWhile (·.1 ≥ unit)
   let al := a.form.xs.dropWhile (·.1 ≥ unit)
@@ -668,11 +668,11 @@ def Shape.disjoint (k : Shape) (p q : Path) (a b : Cells) : Bool :=
   let bl := b.form.xs.dropWhile (·.1 ≥ unit)
   let shift := (b.form.c + 2^32 - a.form.c % 2^32) % 2^32
   let rest := max (k.reach p al + a.span) (shift + k.reach q bl + b.span)
-  k.separates p q ah .tid && k.separates p q ah .cta &&
+  k.separates p q ah .tid && (localOnly || k.separates p q ah .cta) &&
     (k.align p q ah bh rest).any (· ≤ 2^32)
 
 theorem disjoint_sound {k : Shape} {u v p q} (su : k.sound u) (sv : k.sound v) (hu : Holds u p)
-    (hv : Holds v q) {a b : Cells} (ok : k.disjoint p q a b) {i j : Nat} (hi : i < a.span)
+    (hv : Holds v q) {a b : Cells} {localOnly : Bool} (cta : localOnly → u.cta = v.cta) (ok : k.disjoint localOnly p q a b) {i j : Nat} (hi : i < a.span)
     (hj : j < b.span) (eq : (a.form.val u + i) % 2^32 = (b.form.val v + j) % 2^32) :
     u.tid = v.tid ∧ u.cta = v.cta := by
   unfold Shape.disjoint at ok
@@ -692,7 +692,10 @@ theorem disjoint_sound {k : Shape} {u v p q} (su : k.sound u) (sv : k.sound v) (
   simp only [Lin.val] at eq
   obtain ⟨_,lanes⟩ := inj (by omega)
   have tid : u.tid % 2^32 = v.tid % 2^32 := separates_sound su sv hu hv lanes ht
-  have cta : u.cta % 2^32 = v.cta % 2^32 := separates_sound su sv hu hv lanes hc
+  have cta : u.cta % 2^32 = v.cta % 2^32 := by
+    rcases Bool.or_eq_true_iff.mp hc with h | h
+    · rw [cta h]
+    · exact separates_sound su sv hu hv lanes h
   have := su.tid; have := su.cta; have := su.grid; have := su.lanes
   have := sv.tid; have := sv.cta
   omega

@@ -192,6 +192,25 @@ run_cmd do
   let when_ := fun (test : PtxInsn) (body : List PtxInsn) (l : String) =>
     [test,PtxInsn.bra (some (.negative (.r 21))) l] ++ body ++ [.label l]
   let below := fun (r n : Nat) => PtxInsn.setp .lt .u32 (.r 21) (.reg (.r r)) (.imm n)
+  -- A warp rendezvous is not a CTA memory fence. Both ordinary vector
+  -- loads and matrix rows overlap another lane's word without bar.sync.
+  let store := PtxInsn.mem true .shared .u32 (.tmp .a0) [.r 0]
+  let own := index [.alu .mov .u32 (.r 6) [.reg (.r 0)]] ++ [store]
+  let zero := index [const 6 0]
+  for load in [word,single,matrix] do
+    for (fence,want) in [([],false),([mma32],false),([PtxInsn.barrier],true)] do
+      let m := warpWitness 32 128 (own ++ fence ++ zero ++ [load,.ret])
+      unless (analyze m (warpPolicy 32)).isSome && certify m (warpPolicy 32) == want do
+        throwError "PTX shared conflict: {repr load} with {repr fence}"
+  -- A scalar may turn off a colliding scratch write. The launch-specific
+  -- gate must distinguish that case from the racy value of the same scalar.
+  let conditional := when_ (below 7 1) (zero ++ [store]) "$L_skip"
+  let dynamic := warpWitness 32 128 (own ++ conditional ++ [.ret])
+  for (n,want) in [(0,false),(1,true)] do
+    let launch : Launch := ⟨3,[],fun _ => 0,fun _ => n⟩
+    unless certify dynamic (warpPolicy 32) && certifyLaunch dynamic (warpPolicy 32) launch == want do
+      throwError "PTX shared launch condition failed at {n}"
+  logInfo "Passed 9 shared word/vector/matrix epoch checks and 2 scalar-dependent launches"
   let n := Arg.reg (.r 7)
   let fill := const 1 7
   let inner := loop 1 (const 4 0) (.imm 3) 1
@@ -649,11 +668,13 @@ run_cmd do
     -- and the local driver, independently of namespace spelling.
     if let some idx := env.getModuleIdxFor? name then
       let owner := env.header.moduleNames[idx.toNat]!
-      unless owner.toString.startsWith "MallowCert.Ptx" do continue
+      unless owner == `MallowCert.Core.RaceFree || owner.toString.startsWith "MallowCert.Ptx" do continue
+    if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
+      throwError "Incomplete PTX declaration {name}"
     if let .axiomInfo .. := ci then throwError "Unexpected PTX axiom {name}"
     unless ci.isTheorem do continue
     count := count + 1
     for ax in ← collectAxioms name do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-  logInfo m!"Audited {count} PTX theorems, 0 forbidden axioms"
+  logInfo m!"Audited {count} PTX theorems, 0 forbidden axioms, 0 unexpected axioms, 0 sorry"

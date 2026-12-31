@@ -22,10 +22,10 @@ def checkWgslObject (policyBytes certBytes wgslBytes : ByteArray) : Except Strin
         | none => .error "WGSL source differs from WGC1"
         | some decoded => certify p decoded
 
-theorem wgsl_checkObject_sound {policy cert wgsl}
+theorem wgsl_checkObject_races {policy cert wgsl}
     (ok : checkWgslObject policy cert wgsl = .ok ()) :
     ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
-      wgsl = render p m ∧ parse p m wgsl = some m ∧ SafeShader p m := by
+      wgsl = render p m ∧ parse p m wgsl = some m ∧ SafeShader p m ∧ Spirv.RaceFree p m := by
   unfold checkWgslObject at ok
   split at ok <;> try contradiction
   rename_i p hp
@@ -35,7 +35,14 @@ theorem wgsl_checkObject_sound {policy cert wgsl}
   split at ok <;> try contradiction
   rename_i decoded parsed
   obtain ⟨rfl,exactBytes⟩ := render_parse parsed
-  exact ⟨p,_,hp,hm,exactBytes,parsed,certify_sound ok⟩
+  exact ⟨p,_,hp,hm,exactBytes,parsed,certify_sound ok,certify_races ok⟩
+
+theorem wgsl_checkObject_sound {policy cert wgsl}
+    (ok : checkWgslObject policy cert wgsl = .ok ()) :
+    ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
+      wgsl = render p m ∧ parse p m wgsl = some m ∧ SafeShader p m := by
+  obtain ⟨p,m,hp,hm,bytes,parsed,safe,_⟩ := wgsl_checkObject_races ok
+  exact ⟨p,m,hp,hm,bytes,parsed,safe⟩
 
 theorem reject_changed_object {policy cert wgsl other}
     (ok : checkWgslObject policy cert wgsl = .ok ()) (diff : other ≠ wgsl) :

@@ -30,7 +30,7 @@ run_cmd do
   for (name, ci) in env.constants do
     if let some idx := env.getModuleIdxFor? name then
       let owner := env.header.moduleNames[idx.toNat]!
-      unless owner.toString.startsWith "MallowCert.Spirv." do continue
+      unless owner == `MallowCert.Core.RaceFree || owner.toString.startsWith "MallowCert.Spirv." do continue
       unless seen.contains owner do seen := owner :: seen
     if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
       throwError "Incomplete SPIR-V declaration {name}"
@@ -41,7 +41,7 @@ run_cmd do
     for ax in ← collectAxioms name do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-  for owner in [`MallowCert.Spirv.Mach, `MallowCert.Spirv.Machine, `MallowCert.Spirv.Certify,
+  for owner in [`MallowCert.Core.RaceFree, `MallowCert.Spirv.Mach, `MallowCert.Spirv.Machine, `MallowCert.Spirv.Certify,
       `MallowCert.Spirv.Object, `MallowCert.Spirv.Ffi] do
     unless seen.contains owner do throwError "Missing SPIR-V module {owner}"
   logInfo m!"Audited {count} SPIR-V theorems, 0 forbidden axioms, 0 unexpected axioms, 0 sorry ({stated} stated in source, the rest generated)"

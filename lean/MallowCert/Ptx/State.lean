@@ -1,4 +1,5 @@
 import MallowCert.PtxMachine
+import MallowCert.Core.RaceFree
 
 /-! Launch policy, instruction well-formedness, symbolic registers, path facts and store sites. -/
 
@@ -362,22 +363,25 @@ theorem word_sound {x : Term} (u : Input) (h : word x) : x.val u < 2^32 := by
   unfold word at h
   split at h <;> simp [Term.val,Term.eval,Bin.eval] at * <;> omega
 
-/-- One non-atomic global store as the traversal saw it: `width` bytes at
-    `offset` in the buffer `name`, under the branch facts of `path`. -/
+open Core (AccessKind AccessSpace)
+
+/-- A checked instruction occurrence, including its path and access mode.
+    Shared epoch labels can conservatively merge repeated loop iterations. -/
 structure Site where
   pc : Nat
-  name : String
+  space : AccessSpace
+  kind : AccessKind
   offset : Term
   width : Nat
   path : Path
   deriving DecidableEq, Repr
 
-/-- The site describes this store: its address is the symbolic one for some
-    ghost snapshot satisfying the facts of the path, inside the named buffer. -/
-def Site.hits (s : Site) (u : Input) (addr width : Nat) : Prop :=
-  let b := u.launch.buf s.name
-  s.width = width ∧ b ∈ u.launch.buffers ∧ b.writable = true ∧ b.base + b.bytes < 2^64 ∧
+def Site.name (s : Site) := s.space.name
+
+def Site.hits (s : Site) (u : Input) (sp : AccessSpace) (kind : AccessKind)
+    (off width : Nat) : Prop :=
+  s.space = sp ∧ s.kind = kind ∧ s.width = width ∧
     ∃ (g : Oracle) (ρ : Nat → Nat), let v := {u with ghosts := g, rounds := ρ}
-      Holds v s.path ∧ addr = b.base + s.offset.val v ∧ s.offset.val v + width ≤ b.bytes
+      Holds v s.path ∧ off = s.offset.val v
 
 end MallowCert.Ptx

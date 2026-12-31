@@ -248,3 +248,19 @@ test "PTX Lean still rejects colliding stores and distinct racy modes" {
         assert check_race_kernel(two, false).contains("write race")
     }
 }
+
+test "PTX checks global and shared read-write and write-write races across barrier epochs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for pair in gpu_race_cases() {
+            let c = mallow.ir.compile_to_ir(pair.0.replace("0..4", "u32(0)..u32(4)"), .Some(.Ptx))
+            assert c.diags.is_empty()
+            let .Ok(a) = emit_ptx_artifact(c.ir) else { assert false; return }
+            let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+            if (pair.1 && !(status is .Ok)) || (!pair.1 && !(status is .Rejected)) {
+                std.sys.Stdio.eprintln("expected accept=${pair.1} ${mallow.verify.mach_check_error(status)}\n${pair.0}\n${a.ptx}")
+                assert false
+            }
+            if !pair.1 { assert mallow.verify.mach_check_error(status).contains("write race") }
+        }
+    }
+}

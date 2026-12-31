@@ -440,8 +440,72 @@ def fresh (n : Nat) (s : Symbols) (ds : List PtxReg) : Symbols :=
 def loaded (n : Nat) (s : Symbols) (ds : List PtxReg) : Symbols :=
   overwrite s ds (.load n)
 
-def storeSites (pc : Nat) (path : Path) (sp : Space) (t : PtxType) (w : Bool) : Term → List Site
-  | .bin .add64 (.base name) x => if w && sp != .shared then [⟨pc,name,x,t.bytes,path⟩] else []
+open Core (AccessKind AccessSpace)
+
+/-- Only bar.sync advances the workgroup epoch. In particular neither
+    ldmatrix nor the warp rendezvous performed by mma is a memory fence. -/
+def barrier (m : PtxModule) (pc : Nat) := m.code[pc]? == some .barrier
+
+def epochEdges (m : PtxModule) (pc : Nat) : List Nat :=
+  match fetch m pc with
+  | .ret | .fault => []
+  | .jump dest => [dest]
+  | .branch _ yes no => [yes,no]
+  | .sync _ => if barrier m pc then [] else [pc+1]
+  | _ => [pc+1]
+
+def labelAt (labels : Array Nat) (pc : Nat) := labels[pc]?.getD 0
+
+/-- Give consecutive epochs increasing labels, then identify labels linked by
+    a non-barrier edge. Split also after a jump without fallthrough.
+    In particular the suffix and prefix of a loop share
+    a label across its backedge. This construction is only a heuristic. -/
+def proposeEpochs (m : PtxModule) : Array Nat := Id.run do
+  if m.shared.isEmpty then return #[]
+  let mut labels := #[0]
+  let mut epoch := 0
+  for pc in [:m.code.size] do
+    if !(epochEdges m pc).contains (pc+1) then epoch := epoch + 1
+    labels := labels.push epoch
+  for pc in [:m.code.size] do
+    for dst in epochEdges m pc do
+      let a := labelAt labels pc
+      let b := labelAt labels dst
+      if a != b then labels := labels.map fun x => if x == b then a else x
+  return labels
+
+def epochTable (m : PtxModule) : Array Nat :=
+  let labels := proposeEpochs m
+  if labels.isEmpty then #[] else
+  if (List.range m.code.size).all fun pc =>
+      (epochEdges m pc).all fun dst => labelAt labels pc == labelAt labels dst
+  then labels else #[]
+
+def epoch (m : PtxModule) (pc : Nat) := labelAt (epochTable m) pc
+
+theorem epoch_edge {m pc dst} (edge : dst ∈ epochEdges m pc) :
+    epoch m pc = epoch m dst := by
+  have lt : pc < m.code.size := by
+    apply Classical.byContradiction
+    intro h
+    simp [epochEdges,fetch,Array.getElem?_eq_none (Nat.le_of_not_gt h)] at edge
+  unfold epoch epochTable
+  dsimp only
+  split <;> try simp [labelAt]
+  split
+  · rename_i ok
+    exact ok pc lt dst edge
+  · simp
+
+/-- Defaults allow the diagnostic traversal (which lacks a policy at this
+    call site) to conservatively include reads. The prover passes both. -/
+def storeSites (pc : Nat) (path : Path) (_sp : Space) (t : PtxType) (w : Bool)
+    (addr : Term) (p : Option PtxPolicy := none) (phase : Nat := 0) : List Site :=
+  match addr with
+  | .bin .add64 (.base name) x =>
+    if w || p.all (fun policy => policy.buffers.any (fun b => b.name == name && b.writable))
+    then [⟨pc,.global name,.ofWrite w,x,t.bytes,path⟩] else []
+  | .bin .add64 (.shared name) x => [⟨pc,.shared name phase,.ofWrite w,x,t.bytes,path⟩]
   | _ => []
 
 def Report.log (r : Report) (new : List Site) : Report := {r with sites := new ++ r.sites}
@@ -463,7 +527,33 @@ def branchTest (x : Term) : Term :=
   · simp [Term.val,Term.eval,Bin.eval]; grind
   · rfl
 
-def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Checker)
+/-- Feed a proved bound on a lane permutation to the existing memory
+    checker. Only a shared word index can acquire this extra guard. -/
+def accessPath (m : PtxModule) (path : Path) : Term → Path
+  | .bin .add64 (.shared _) off =>
+    match elementAt 4 off with
+    | some (.low (.bin .xor32 x y),_) =>
+      match upper m path x,upper m path y with
+      | some a,some b =>
+        .bin .lt (.low (.bin .xor32 x y)) (.num (Core.RaceFree.xorLimit a b)) :: path
+      | _,_ => path
+    | _ => path
+  | _ => path
+
+theorem accessPath_sound {m p u path} (v : Valid m p u) (h : Holds u path) (addr) :
+    Holds u (accessPath m path addr) := by
+  unfold accessPath
+  split <;> try exact h
+  split <;> try exact h
+  rename_i x y c _
+  split <;> try exact h
+  rename_i a b ex ey
+  have lt := Core.RaceFree.xorLimit_sound (upper_sound v h x a ex) (upper_sound v h y b ey)
+  apply h.cons
+  simp only [Term.val,Term.eval,Bin.eval] at lt ⊢
+  simp; omega
+
+def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (n budget : Nat) (go : Nat → Checker)
     (pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Option Report
   | .fault => none
   | .ret => some ⟨[],some .done,0,[]⟩
@@ -479,10 +569,11 @@ def inspect (m : PtxModule) (p : PtxPolicy) (n budget : Nat) (go : Nat → Check
     pushSync pc (← go budget (pc+1) (fresh n s ds) path lp)
   | .gather a ds => do
     guard (memoryOK m p path .shared .v4_u32 false (s a))
-    pushSync pc (← go budget (pc+1) (loaded n s ds) path lp)
+    let tail ← pushSync pc (← go budget (pc+1) (loaded n s ds) path lp)
+    return tail.log (storeSites pc path .shared .v4_u32 false (s a) (some p) (labelAt labels pc))
   | .mem w sp t a ds =>
-    if memoryOK m p path sp t w (s a) then
-      (go budget (pc+1) (loaded n s ds) path lp).map (·.log (storeSites pc path sp t w (s a)))
+    if memoryOK m p (accessPath m path (s a)) sp t w (s a) then
+      (go budget (pc+1) (loaded n s ds) path lp).map (·.log (storeSites pc (accessPath m path (s a)) sp t w (s a) (some p) (labelAt labels pc)))
     else none
   | .atomic _ d a _ _ =>
     if memoryOK m p path .global .u32 true (s a) then
@@ -505,10 +596,10 @@ def closeLoop (l : Loop) (r : Report) : Option Report :=
     return {r with out := some (.loop l.pc (l.saved l.counter) (← r.out))}
   else some {r with back := r.back.filter (· != l.id)}
 
-def check (m : PtxModule) (p : PtxPolicy) : Nat → Nat → Checker
+def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) : Nat → Nat → Checker
   | 0, _ => fun _ _ _ _ => none
   | n+1, budget => fun pc s path lp =>
-    let go := check m p n
+    let go := checkWith m p labels n
     if budget == 0 then none else
     if let some l := lp.find? (·.pc == pc) then
       if l.backOK p path s then some (l.returned s) else none
@@ -519,7 +610,7 @@ def check (m : PtxModule) (p : PtxPolicy) : Nat → Nat → Checker
           (go budget dest l.header (l.facts ++ path) (l :: lp)).bind (closeLoop l)
         else none
       | _ => none
-    else inspect m p n budget go pc s path lp (fetch m pc)
+    else inspect m p labels n budget go pc s path lp (fetch m pc)
 
 /-- Total branch visits, debited across both successors. Deeply nested
     guards cost linearly and sequential diamonds cannot exhaust the host. -/
@@ -527,7 +618,7 @@ def branchBudget := 4096
 
 def explore (m : PtxModule) (p : PtxPolicy) : Option Report := do
   guard (structureOK m p)
-  let report ← check m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
+  let report ← checkWith m p (epochTable m) (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
   guard report.back.isEmpty
   return report
 

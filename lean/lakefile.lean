@@ -13,7 +13,8 @@ lean_lib MallowCert where
     .one `MallowCert.Metal.Mach, .one `MallowCert.Metal.Machine, .one `MallowCert.Metal.Certify,
     .one `MallowCert.Metal.Object, .one `MallowCert.Metal.Ffi,
     .one `MallowCert.Wgsl.Mach, .one `MallowCert.Wgsl.Machine, .one `MallowCert.Wgsl.Certify,
-    .one `MallowCert.Wgsl.Object, .one `MallowCert.Wgsl.Ffi]
+    .one `MallowCert.Wgsl.Object, .one `MallowCert.Wgsl.Ffi,
+    .one `MallowCert.Core.Guard, .one `MallowCert.X86.Guard]
 
 @[default_target]
 lean_lib Audit where
@@ -62,6 +63,10 @@ lean_lib WgslAudit where
 @[default_target]
 lean_lib SeccompAudit where
   roots := #[`MallowCert.SeccompAudit]
+
+@[default_target]
+lean_lib GuardAudit where
+  roots := #[`MallowCert.GuardAudit]
 
 lean_exe «mw-gen-blood» where
   root := `ExportMain

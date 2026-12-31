@@ -1,4 +1,5 @@
 import Lean
+import MallowCert.Core.CfgTv
 import MallowCert.Core.Caps
 import MallowCert.Core.ConstTime
 
@@ -8,7 +9,7 @@ open MallowCert MallowCert.Core
 open Lean in
 run_cmd do
   let env ← getEnv
-  let modules := [`MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps, `MallowCert.Core.ConstTime]
+  let modules := [`MallowCert.Core.CfgTv, `MallowCert.Core.Abi, `MallowCert.Core.DiffGraph, `MallowCert.Core.Caps, `MallowCert.Core.ConstTime]
   let mut total : Nat := 0
   let mut stated : Nat := 0
   let mut seen : List Name := []
@@ -30,6 +31,8 @@ run_cmd do
   logInfo m!"Audited {total} Core theorems, 0 forbidden axioms, 0 unexpected axioms, 0 sorry ({stated} stated in source, the rest generated)"
 
 -- A renamed or weakened headline theorem should break here, not in a later lane.
+example := @CfgTv.cfgTv_simulation
+#print axioms MallowCert.Core.CfgTv.cfgTv_simulation
 example := @placeParams_aligned
 example := @placeParams_no_overlap
 example := @placeParams_gp_regs_disjoint

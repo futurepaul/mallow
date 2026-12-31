@@ -1,7 +1,52 @@
 import Lean
 import MallowCert.Arm64Ffi
+import MallowCert.Arm64.CfgTvFfi
 
 namespace MallowCert.Arm64
+
+#print axioms arm64_checkObject_cfg_tv_sound
+#print axioms Cfg.status_guarantees
+
+section CfgRegression
+open Core.CfgTv
+set_option maxRecDepth 12000
+set_option maxHeartbeats 3000000
+
+-- No explicit read of the carried value inside the loop. Only the
+-- simultaneous substitution on the back edge demands its survival.
+private def carries (d : R) :=
+  let ir : Cfg.Proc := ⟨[0],#[
+    ⟨[],[],.br ⟨1,[(1,0)]⟩⟩,
+    ⟨[1],[.call none "step" []],.br ⟨1,[(1,1)]⟩⟩]⟩
+  checkArm64CfgTv ir #[.mov .w64 d .x0,.bl "step",.b (-1)]
+    ⟨0,3,#[⟨0,[(0,.reg .x0)]⟩,⟨1,[(1,.reg d)]⟩],#[]⟩
+
+theorem keep_rejects_x0 : carries .x0 = false := by decide +kernel
+theorem three_rejects_x8 : carries .x8 = false := by decide +kernel
+example : carries .x19 = true := by decide +kernel
+
+private def tracks (d : R) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[
+    ⟨[],[],.br ⟨1,[(2,0),(3,1)]⟩⟩,
+    ⟨[2,3],[],.br ⟨1,[(2,2),(3,3)]⟩⟩]⟩
+  checkArm64CfgTv ir #[.mov .w64 .x25 .x0,.mov .w64 d .x1,.b 0]
+    ⟨0,3,#[⟨0,[(0,.reg .x0),(1,.reg .x1)]⟩,⟨2,[(2,.reg .x25),(3,.reg d)]⟩],#[]⟩
+
+theorem tracks_half_rejects_x25 : tracks .x25 = false := by decide +kernel
+example : tracks .x26 = true := by decide +kernel
+
+private def updateLoop (alu : Alu) (src : R) :=
+  let ir : Cfg.Proc := ⟨[0],#[
+    ⟨[],[],.br ⟨1,[(1,0)]⟩⟩,
+    ⟨[1],[.binop 2 (.alu .add .w64) 1 1],.br ⟨1,[(1,2)]⟩⟩]⟩
+  checkArm64CfgTv ir #[.alu alu .w64 .x8 .x0 .x0,.mov .w64 .x0 src,.b (-2)]
+    ⟨0,3,#[⟨0,[(0,.reg .x0)]⟩,⟨0,[(1,.reg .x0)]⟩],#[]⟩
+
+theorem rejects_dropped_copy : updateLoop .add .x0 = false := by decide +kernel
+theorem rejects_bad_alu : updateLoop .sub .x8 = false := by decide +kernel
+example : updateLoop .add .x8 = true := by decide +kernel
+
+end CfgRegression
 
 /-- Also emitted independently by arm_fixture in arm64_obj_tests.blood. -/
 def fixture : ObjectSpec where

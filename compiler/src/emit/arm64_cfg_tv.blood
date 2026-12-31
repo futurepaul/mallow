@@ -1,0 +1,328 @@
+namespace mallow.emit
+
+/// One coverage decision per text symbol in policy order. Eligibility is
+/// determined before consulting the allocation or emitted instructions.
+pub struct Arm64CfgReport {
+    pub checked_procs: u32 = 0
+    pub skipped_procs: u32 = 0
+    pub skipped: Vec<(str, str)> = []
+    records: Vec<u8> = []
+}
+
+pub fn Arm64CfgReport.wire(r: Arm64CfgReport) -> Vec<u8> {
+    let out: Vec<u8> = [65, 54, 84, 49]
+    out.push_u32_le(r.checked_procs + r.skipped_procs)
+    for b in r.records { out.push(b) }
+    out
+}
+
+priv fn cfg_name(mut out: Vec<u8>, name: str) {
+    out.push_u32_le(name.len().to_u32())
+    for i in 0..name.len() { out.push(name.byte(i)) }
+}
+
+priv fn cfg_type(ty: mallow.ir.IrType) -> u8 {
+    match mallow.ir.scalar_prim(ty) {
+        .Some(.U8) => 1
+        .Some(.I8) => 2
+        .Some(.U16) => 3
+        .Some(.I16) => 4
+        .Some(.U32) => 5
+        .Some(.I32) => 6
+        .Some(.Bool) => 7
+        .Some(.I64) => 8
+        _ => 0
+    }
+}
+
+priv fn cfg_home(h: Arm64Home) -> u32 {
+    match h {
+        .Reg(r) => r.code()
+        .Imm(_) => std.u32.MAX - 1
+        .FrameSlot(off) => if off % 8 == 0 { 32 + off / 8 } else { 31 }
+        _ => std.u32.MAX
+    }
+}
+
+priv fn cfg_bin(op: mallow.syntax.BinOp) -> u8 {
+    match op {
+        .Add => 0
+        .Sub => 1
+        .Mul => 2
+        .Div => 3
+        .Rem => 4
+        .BitAnd => 5
+        .BitOr => 6
+        .BitXor => 7
+        .Shl => 8
+        .Shr => 9
+        .Eq => 10
+        .Ne => 11
+        .Lt => 12
+        .Le => 13
+        .Gt => 14
+        .Ge => 15
+        .And => 16
+        .Or => 17
+    }
+}
+
+priv fn cfg_bit(op: str) -> u8 {
+    match op {
+        "bswap" | "rev" => 0
+        "rev16" => 1
+        "rbit" => 2
+        "lzcnt" | "clz" => 3
+        "tzcnt" => 4
+        "popcnt" => 5
+        _ => 255
+    }
+}
+
+priv fn cfg_values(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for v in vals {
+        ids.push(v.idx * 2)
+        if pr.vals[v.idx.to_u64()].ty.is_fat_handle() { ids.push(v.idx * 2 + 1) }
+    }
+    ids
+}
+
+priv fn cfg_ids(mut out: Vec<u8>, ids: Vec<u32>) {
+    out.push_u32_le(ids.len().to_u32())
+    for id in ids { out.push_u32_le(id) }
+}
+
+priv fn cfg_reason(pr: mallow.ir.IrProc) -> u8 {
+    if !arm_is_safe(pr) { return 1 }
+    if pr.fuel_reg().is_some() { return 2 }
+    if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
+    if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
+    if pr.vals.any({ v => arm64_is_fp_ty(v.ty) }) { return 5 }
+    if cfg_values(pr, pr.abi_params.map { p => p.val }).len() > 8 { return 6 }
+    for op in pr.ops {
+        match op {
+            .Call { args, .. } => if cfg_values(pr, args).len() > 8 { return 6 }
+            .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
+            | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .Return { .. } => {}
+            .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
+            | .LoadPoolField { .. } | .StorePoolField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
+            | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
+            | .LoadGlobalField { .. } | .StoreGlobalField { .. } => {}
+            .CheckAssert { is_static, .. } => if !is_static { return 3 }
+            .InlineAsm { .. } => return 7
+            .ScalarBitOp { op: kind, .. } => if cfg_bit(kind) == 255 { return 8 }
+            _ => return 9
+        }
+    }
+    0
+}
+
+priv fn cfg_mem(mut out: Vec<u8>, store: bool, d: u32, base: u32, index: u32, bytes: u32, stride: u32, off: u32) {
+    out.push(if store { 8 } else { 7 })
+    out.push_u32_le(d * 2)
+    out.push_u32_le(base * 2)
+    out.push_u32_le(index * 2)
+    out.push(bytes.to_u8())
+    out.push_u32_le(stride)
+    out.push_u32_le(off)
+}
+
+priv fn cfg_global(mut out: Vec<u8>, store: bool, d: u32, name: str, signed: bool,
+    index: u32, bytes: u32, stride: u32, off: u32) {
+    out.push(if store { 16 } else { 15 })
+    out.push_u32_le(d * 2)
+    cfg_name(mut out, name)
+    out.push(if signed { 1 } else { 0 })
+    out.push_u32_le(index * 2)
+    out.push(bytes.to_u8())
+    out.push_u32_le(stride)
+    out.push_u32_le(off)
+}
+
+priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
+    scope: Option<ArmScope>, mi: u64) fails { ElfEmitError } {
+    match op {
+        .Return { .. } | .CheckAssert { is_static: true, .. } => out.push(0)
+        .Const { dst, value, .. } => {
+            out.push(1)
+            out.push_u32_le(dst.idx * 2)
+            out.push_u64_le(value.to_u64())
+        }
+        .Copy { dst, src } | .Cast { dst, src, .. } | .PoolTagCast { dst, src, .. } => {
+            out.push(if op is .Cast { .. } { 3 } else if pr.vals[dst.idx.to_u64()].ty.is_fat_handle() { 13 } else { 2 })
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(src.idx * 2)
+        }
+        .LoadLayoutField { dst, base, layout_name, field, offset } => {
+            if arm64_is_len(op) {
+                out.push(2)
+                out.push_u32_le(dst.idx * 2)
+                out.push_u32_le(base.idx * 2 + 1)
+            } else {
+                let bytes = idx.access_size(layout_name, field, pr.vals[dst.idx.to_u64()].ty)
+                cfg_mem(mut out, false, dst.idx, base.idx, pr.vals.len().to_u32(), bytes, 1, offset)
+            }
+        }
+        .StoreLayoutField { val, base, layout_name, field, offset } => {
+            let bytes = idx.access_size(layout_name, field, pr.vals[val.idx.to_u64()].ty)
+            cfg_mem(mut out, true, val.idx, base.idx, pr.vals.len().to_u32(), bytes, 1, offset)
+        }
+        .LoadLayoutArr { dst, base, layout_name, field, index, base_offset, elem_size }
+        | .StoreLayoutArr { val: dst, base, layout_name, field, index, base_offset, elem_size } => {
+            let stride = std.num.max(elem_size, 1u32)
+            let bytes = idx.element_access_size(layout_name, field, stride)
+            cfg_mem(mut out, op is .StoreLayoutArr { .. }, dst.idx, base.idx, index.idx, bytes, stride, base_offset)
+        }
+        .LoadPoolField { dst, pool, index, layout_name, field, offset, .. }
+        | .StorePoolField { val: dst, pool, index, layout_name, field, offset, .. } => {
+            let bytes = idx.access_size(layout_name, field, pr.vals[dst.idx.to_u64()].ty)
+            let stride = idx.resolve_pointee_size(layout_name) ?? 0
+            cfg_mem(mut out, op is .StorePoolField { .. }, dst.idx, pool.idx, index.idx, bytes, stride, offset)
+        }
+        .GlobalAddr { dst, name, .. } => {
+            out.push(14)
+            out.push_u32_le(dst.idx * 2)
+            cfg_name(mut out, arm_name(mi, name))
+        }
+        .LoadGlobal { dst, name, index, elem_size, signed, .. } => {
+            let bytes = std.num.max(elem_size, 1u32)
+            cfg_global(mut out, false, dst.idx, arm_name(mi, name), signed, index.idx, bytes, bytes, 0)
+        }
+        .StoreGlobal { val, name, index, elem_size, .. } => {
+            let bytes = std.num.max(elem_size, 1u32)
+            cfg_global(mut out, true, val.idx, arm_name(mi, name), false, index.idx, bytes, bytes, 0)
+        }
+        .LoadGlobalField { dst, name, index, stride, field_offset, field_size, signed, .. } => {
+            cfg_global(mut out, false, dst.idx, arm_name(mi, name), signed, index.idx,
+                if field_size == 0 { 4 } else { field_size }, stride, field_offset)
+        }
+        .StoreGlobalField { val, name, index, stride, field_offset, field_size, .. } => {
+            cfg_global(mut out, true, val.idx, arm_name(mi, name), false, index.idx,
+                if field_size == 0 { 4 } else { field_size }, stride, field_offset)
+        }
+        .UnOp { dst, op: kind, operand } => {
+            if kind is .AddrOf { out.push(2) } else {
+                out.push(4)
+                out.push(if kind is .Neg { 0 } else if kind is .Not { 1 } else { 2 })
+            }
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(operand.idx * 2)
+        }
+        .ScalarBitOp { dst, src, op: kind, bits, .. } => {
+            out.push(17)
+            out.push(cfg_bit(kind))
+            out.push(bits)
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(src.idx * 2)
+        }
+        .BinOp { dst, op: kind, lhs, rhs } => {
+            out.push(5)
+            out.push(cfg_bin(kind))
+            for v in [dst, lhs, rhs] { out.push_u32_le(v.idx * 2) }
+        }
+        .Select { dst, cond, true_val, false_val } => {
+            out.push(6)
+            for v in [dst, cond, true_val, false_val] { out.push_u32_le(v.idx * 2) }
+        }
+        .LoadSlice { dst, base, index, elem_size } | .LoadLe { dst, base, index, bytes: elem_size } => {
+            let bytes = std.num.max(elem_size, 1u32)
+            cfg_mem(mut out, false, dst.idx, base.idx, index.idx, bytes, if op is .LoadLe { .. } { 1 } else { bytes }, 0)
+        }
+        .StoreSlice { base, index, val, elem_size } => {
+            let bytes = std.num.max(elem_size, 1u32)
+            cfg_mem(mut out, true, val.idx, base.idx, index.idx, bytes, bytes, 0)
+        }
+        .Call { dst, callee, args } => {
+            let words = cfg_values(pr, args)
+            if !idx.proc_by_name.contains(callee) && arm64_is_inline_intrinsic(callee) {
+                let .Some(d) = dst else { fail ElfEmitError { message: "ARM64 CFG-TV missing intrinsic result" } }
+                require_encoding(words.len() == 2, "ARM64 CFG-TV unexpected intrinsic '$callee'")?
+                out.push(if callee == "mulhi" { 10 } else if callee.starts_with("min") { 11 } else { 12 })
+                out.push_u32_le(d.idx * 2)
+                for w in words { out.push_u32_le(w) }
+            } else {
+                out.push(9)
+                out.push_u32_le(if dst is .Some(v) { v.idx * 2 } else { std.u32.MAX })
+                let name = if scope is .Some(sc) { sc.calls.get_cloned(callee) ?? callee.clone() } else { callee.clone() }
+                cfg_name(mut out, name)
+                cfg_ids(mut out, words)
+            }
+        }
+        _ => fail ElfEmitError { message: "ARM64 CFG-TV unsupported operation in '${pr.name}'" }
+    }
+}
+
+// Write the original arguments, including (p,p), even if the physical
+// parallel-copy scheduler emitted nothing.
+priv fn cfg_edge(mut out: Vec<u8>, pr: mallow.ir.IrProc, e: mallow.ir.IrEdge) fails { ElfEmitError } {
+    let ps = cfg_values(pr, pr.blocks[e.to.idx.to_u64()].params)
+    let args = cfg_values(pr, e.args)
+    require_encoding(ps.len() == args.len(), "ARM64 CFG-TV edge arity in '${pr.name}'")?
+    out.push_u32_le(e.to.idx)
+    out.push_u32_le(ps.len().to_u32())
+    for i in 0..ps.len() {
+        out.push_u32_le(ps[i])
+        out.push_u32_le(args[i])
+    }
+}
+
+priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc,
+    name: str, code: Arm64Code, scope: Option<ArmScope>, mi: u64 = 0) fails { ElfEmitError } {
+    let reason = cfg_reason(pr)
+    cfg_name(mut report.records, name)
+    report.records.push(reason)
+    if reason != 0 {
+        let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
+            "floating point", "stack arguments", "inline assembly", "instruction intrinsic", "extended IR"]
+        report.skipped_procs += 1
+        report.skipped.push((name.clone(), reasons[reason.to_u64()].clone()))
+        return
+    }
+    require_encoding(code.homes.len() == pr.vals.len() && code.block_pc.len() == pr.blocks.len(),
+        "ARM64 CFG-TV missing physical homes for '$name'")?
+    report.checked_procs += 1
+    let out: Vec<u8> = []
+    out.push_u32_le(pr.vals.len().to_u32() * 2)
+    for i in 0..pr.vals.len() {
+        out.push(cfg_type(pr.vals[i].ty))
+        out.push_u32_le(cfg_home(code.homes[i].primary))
+        if code.homes[i].primary is .Imm(k) { out.push_u64_le(k.to_u64()) }
+        out.push(0)
+        out.push_u32_le(cfg_home(code.homes[i].aux ?? .Unread))
+    }
+    cfg_ids(mut out, cfg_values(pr, pr.abi_params.map { p => p.val }))
+    out.push_u32_le(pr.blocks.len().to_u32())
+    let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
+    for i in 0..pr.edges.len() { exits[pr.edges[i].from.idx.to_u64()].push(i) }
+    for bi in 0..pr.blocks.len() {
+        let b = pr.blocks[bi]
+        out.push_u32_le(code.block_pc[bi])
+        cfg_ids(mut out, cfg_values(pr, b.params))
+        out.push_u32_le(b.op_len)
+        let end = (b.op_start + b.op_len).to_u64()
+        let returned: Option<Option<mallow.ir.ValId>> = .None
+        for oi in b.op_start.to_u64()..end {
+            out.push_u32_le(if oi + 1 < end { code.op_pc[oi+1] } else { code.exit_pc[bi] })
+            let op = pr.ops[oi]
+            cfg_op(mut out, idx, pr, op, scope, mi)?
+            if op is .Return { value } { returned = .Some(value) }
+        }
+        if returned is .Some(ret) {
+            if ret is .Some(v) { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
+        } else if exits[bi].len() == 1 {
+            out.push(2)
+            cfg_edge(mut out, pr, pr.edges[exits[bi][0]])?
+        } else if exits[bi].len() == 2 {
+            let x = exits[bi][0]
+            let y = exits[bi][1]
+            let (t, f) = if pr.edges[x].kind is .CondTrue(_) { (x, y) } else { (y, x) }
+            let .CondTrue(c) = pr.edges[t].kind else { fail ElfEmitError { message: "ARM64 CFG-TV missing condition" } }
+            out.push(3)
+            out.push_u32_le(c.idx * 2)
+            cfg_edge(mut out, pr, pr.edges[t])?
+            cfg_edge(mut out, pr, pr.edges[f])?
+        } else { out.push(4) }
+    }
+    report.records.append_move(move out)
+}

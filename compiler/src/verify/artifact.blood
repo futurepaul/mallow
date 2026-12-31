@@ -28,10 +28,10 @@ pub fn artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bo
     match ir.target {
         .X86_64 => x86_artifact_inputs(modules, root, false)
         .Arm64 => {
-            let (policy, cert, object) = mallow.emit.arm64_linked_artifact(link_order(modules, root), if macho { .MachO64 } else { .Elf64 }) catch {
+            let (policy, cert, object, cfg) = mallow.emit.arm64_cfg_artifact(link_order(modules, root), if macho { .MachO64 } else { .Elf64 }) catch {
                 mallow.emit.ElfEmitError { message } => return .Err(message)
             }
-            .Ok(ArtifactInputs { target: .Arm64, policy, cert, object })
+            .Ok(ArtifactInputs { target: .Arm64, policy, cert, object, tv: cfg.wire() })
         }
         .Wasm32 => match mallow.emit.emit_wasm_linked(link_order(modules, root)) {
             .Ok(a) => .Ok(ArtifactInputs { target: .Wasm32, policy: a.policy.clone(), cert: a.cert.clone(), object: a.wasm.clone() })
@@ -110,6 +110,11 @@ pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs {
         .Wgsl => check_wgsl_object_inproc(a.policy, a.cert, bytes)
     }
     if !(status is .Ok) { return .Err(mach_check_error(status)) }
+    if a.target is .Arm64 {
+        let tv = check_arm64_cfg_tv_inproc(a.tv, a.policy, a.cert, bytes)
+        if !(tv is .Ok) { return .Err(mach_check_error(tv)) }
+        return .Ok(())
+    }
     // A header alone means no procedure has a scalar translation to validate.
     if a.tv.len() > 16 {
         let tv = check_x86_tv_inproc(a.tv, a.policy, a.cert, bytes)

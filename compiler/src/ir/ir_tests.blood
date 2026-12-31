@@ -1224,3 +1224,202 @@ test "nested aggregate offsets fold from the root and compound indices evaluate 
     assert offsets == [4, 32, 56, 28, 8]
     assert calls == 2
 }
+
+// An AVX-512 dot-product tile built from inline procs only. `need` is written
+// with a subtraction: `i + n <= len` alone can wrap.
+priv fn gemm_probe() -> str {
+    """
+    target x86_64(+avx512f, +avx512bw, +avx2, +bmi2);
+    const XB = 64;
+    inline proc need(i: u64, len: u64, const n: u64) -> bool {
+      return n <= len && i <= len - n;
+    }
+    inline proc load(p: slice<u8>, i: u64, const off: u64) -> v512 {
+      lease x: v512;
+      vmovdqu32 x, [p.ptr + i + off];
+      return x;
+    }
+    inline proc swap(raw: v512, const imm: u8) -> v512 {
+      lease x: v512;
+      vpshufd x, raw, imm;
+      return x;
+    }
+    inline proc dot(mut acc: v512, a: v512, b: v512, mut t: v512) {
+      vpmulld t, a, b;
+      vpaddd acc, acc, t;
+    }
+    inline proc tile(mut acc: v512, a: slice<u8>, b: slice<u8>, i: u64, const off: u64) {
+      lease t: v512;
+      dot(acc, swap(load(a, i, off), 0xB1), load(b, i, off), t);
+      dot(acc, load(a, i, off + XB), load(b, i, off + XB), t);
+    }
+    inline proc guarded(mut acc: v512, a: slice<u8>, b: slice<u8>, i: u64) {
+      if !need(i, a.len, XB * 2) { return; }
+      if !need(i, b.len, XB * 2) { return; }
+      tile(acc, a, b, i, 0);
+    }
+    export proc gemm(d: mut slice<u8>, a: slice<u8>, b: slice<u8>, i: u64) {
+      if d.len < 64 { return; }
+      lease acc: v512;
+      vpxord acc, acc, acc;
+      guarded(acc, a, b, i);
+      if !need(i, a.len, 128) { return; }
+      if !need(i, b.len, 128) { return; }
+      tile(acc, a, b, i, 0);
+      vmovdqu32 [d.ptr], acc;
+    }
+    """
+}
+
+priv const WIDE: str = "target x86_64(+avx512f, +avx512bw, +avx2, +bmi2);\n"
+
+// Verify and certify `src`, then return its assembly.
+priv fn certified_gas(src: str, checks: u32) -> str
+    needs { mallow.verify.MwCert } fails { mallow.emit.X86LowerError, mallow.emit.CertError } {
+    let c = compile_to_ir(src, .Some(.X86_64))
+    for d in c.diags { dbg(d.message.clone()) }
+    assert c.diags.is_empty()
+    let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+    for d in report.diags { dbg(d.message.clone()) }
+    assert report.diags.is_empty()
+    assert report.total_checks == checks && report.elided_checks == checks
+    let xm = mallow.emit.lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+    assert mallow.emit.certify_with_lean(c.ir, xm, .Inproc)?.verified_elf.is_some()
+    mallow.emit.emit_gas(xm)
+}
+
+test "an AVX-512 GEMM tile of inline procs is certified with every bound elided and no copies" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let gas = certified_gas(gemm_probe(), 9)?
+        // Leases stay in their registers: no vector or slice handle is copied.
+        // The one stack access loads `i`, the seventh argument word.
+        assert !gas.contains("vmovaps") && !gas.contains("vmovdqa") && gas.split("[rsp").len() == 2
+        // Constants reach displacements and immediates.
+        assert gas.split(" + 64]").len() == 5
+        assert gas.split(", 177").len() == 3
+        // Every product is added to the one accumulator.
+        assert gas.split("vpaddd zmm0, zmm0, ").len() == 5
+    }
+}
+
+test "inline proc vector parameters alias or copy by whether a write could be observed" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let procs = """
+            inline proc add(mut acc: v512, x: v512) { vpaddd acc, acc, x; }
+            inline proc twice(x: v512) -> v512 { vpaddd x, x, x; return x; }
+            inline proc inc(mut a: v512) -> u64 { vpaddd a, a, a; return 1; }
+            inline proc addn(mut a: v512, n: u64) { if n > 0 { vpaddd a, a, a; } }
+            inline proc sum(x: v512, n: u64) -> v512 {
+              lease t: v512;
+              vpaddd t, x, x;
+              if n > 0 { vpaddd t, t, x; }
+              return t;
+            }
+            inline proc fold(mut acc: v512, x: v512, n: u64) {
+              while n > 0 { n -= 1; add(acc, x); }
+            }
+            """
+        // (body, copies)
+        for row in [
+            ("add(a, b);", 0u64),
+            ("fold(a, b, n); if n > 3 { add(a, b); }", 0),
+            ("lease r: v512 = sum(b, n); add(a, r);", 0),
+            // The body writes its by-value parameter.
+            ("lease r: v512 = twice(a); add(a, r);", 1),
+            // `mut` writes the lease its caller named, not a copy of it.
+            ("addn(a, inc(a));", 0),
+            // A by-value argument keeps the value from before a later write.
+            ("lease r: v512 = sum(a, inc(a)); add(a, r);", 1),
+            // One register is read by value and written by `mut`.
+            ("add(a, a);", 1),
+        ] {
+            let src = """
+                $WIDE$procs
+                export proc f(d: mut slice<u8>, n: u64) {
+                  if d.len < 64 { return; }
+                  lease a: v512;
+                  lease b: v512;
+                  vmovdqu32 a, [d.ptr];
+                  vmovdqu32 b, [d.ptr];
+                  ${row.0}
+                  vmovdqu32 [d.ptr], a;
+                }
+                """
+            assert certified_gas(src, 3)?.split("vmovaps").len() == row.1 + 1
+        }
+    }
+}
+
+test "inline procs take mask leases and keep the caller's scalar arguments" {
+    let src = """
+        inline proc first(mut k: mask, n: u64) { prefix_mask64 k, n; }
+        inline proc tail(k: mask, mut x: v512, p: slice<u8>) { vmovdqu8 x{k}{z}, [p.ptr]; }
+        export proc f(d: mut slice<u8>, s: slice<u8>, n: u64) -> u64 {
+          if d.len < 64 || n > 64 || n > s.len { return 0; }
+          lease x: v512;
+          lease k: mask;
+          first(k, n);
+          tail(k, x, s);
+          vmovdqu32 [d.ptr], x;
+          return n;
+        }
+        """
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let gas = certified_gas("$WIDE$src", 2)?
+        assert gas.contains("{k1}{z}") && !gas.contains("k2")
+    }
+    let count = """
+        target x86_64;
+        inline proc drain(n: u64) -> u64 { lease c: u64 = 0; while n > 0 { n -= 1; c += 2; } return c; }
+        export proc f(n: u64) -> u64 { if n > 100 { return 0; } lease c: u64 = drain(n); return c * 1000 + n; }
+        """
+    let c = compile_to_ir(count, .None)
+    assert c.diags.is_empty()
+    assert eval_proc(c.ir, "f", [.Int(7)], DEFAULT_INTERP_STEPS) is .Ok(v) && v.value == InterpVal.Int(14_007)
+}
+
+test "const arguments fold and leave no trace in the module constants" {
+    let src = """
+        target x86_64;
+        const K = 8;
+        inline proc mix(x: u64, const s: u8, const neg: i32, const on: bool) -> u64 {
+          if on { return (x << s) + u64(u32(neg + 4)); }
+          return x;
+        }
+        inline proc outer(x: u64, const s: u8) -> u64 { return mix(x, s + 1, -1, true); }
+        export proc f(x: u64) -> u64 { return outer(x, K / 4) + mix(x, 1, 5, false); }
+        """
+    let c = compile_to_ir(src, .None)
+    for d in c.diags { dbg(d.message.clone()) }
+    assert c.diags.is_empty()
+    assert eval_proc(c.ir, "f", [.Int(5)], DEFAULT_INTERP_STEPS) is .Ok(v) && v.value == InterpVal.Int(48)
+    for name in c.ir.index.consts.keys_view() { assert !name.starts_with(mallow.syntax.FOLDED_CONST) }
+}
+
+test "inline proc arguments that do not fit their parameter are rejected" {
+    let procs = """
+        const K = 8;
+        inline proc sh(x: u64, const s: u8) -> u64 { return x << s; }
+        inline proc add(mut acc: v512, x: v512) { vpaddd acc, acc, x; }
+        inline proc two(mut a: v512, mut b: v512) { vpaddd a, a, b; vpaddd b, b, a; }
+        inline proc id(x: v512) -> v512 { return x; }
+        inline proc set(k: mask, n: u64) { prefix_mask64 k, n; }
+        """
+    for row in [
+        ("lease r: u64 = sh(1, n);", "E0201", "not a compile-time constant"),
+        ("lease K: u64 = n; lease r: u64 = sh(1, K);", "E0201", "not a compile-time constant"),
+        ("lease r: u64 = sh(1, 300);", "E0302", "constant 300 does not fit"),
+        ("lease r: u64 = sh(1, -1);", "E0302", "constant -1 does not fit"),
+        ("two(a, a);", "E0203", "same lease"),
+        ("add(id(a), a);", "E0203", "must name a lease"),
+        ("add(n, a);", "E0302", "v512"),
+        ("lease y: v256; add(y, a);", "E0302", "v512"),
+        ("lease k: mask; set(k, n);", "E0203", "mask parameter"),
+    ] {
+        let src = "$WIDE$procs\nexport proc f(n: u64) { lease a: v512; vpxord a, a, a; ${row.0} }\n"
+        let c = compile_to_ir(src, .Some(.X86_64))
+        let found = for d in c.diags { if d.code == row.1 && d.message.contains(row.2) { break true } } else { false }
+        if !found { dbg(row.0.clone()) }
+        assert found
+    }
+}

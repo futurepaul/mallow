@@ -1571,3 +1571,132 @@ test "scratch capacity must match this exact partition and scratch cannot alias 
     }
     assert has_diag_code(compile_and_verify(src.replace("with s in scratch", "with s in fb"), .None).diags, "E0348")
 }
+
+priv fn guard_probe(need: str, body: str) -> str {
+    """
+    target x86_64(+avx512f, +avx2);
+    component Copy64(d, p, i) {
+      lease x: v512;
+      vmovdqu32 x, [p.ptr + i];
+      vmovdqu32 [d.ptr], x;
+    }
+    inline proc need(i: u64, len: u64, const n: u64) -> bool { $need }
+    inline proc load(p: slice<u8>, i: u64, const off: u64) -> v512 {
+      lease x: v512;
+      vmovdqu32 x, [p.ptr + i + off];
+      return x;
+    }
+    inline proc copy(d: mut slice<u8>, p: slice<u8>, i: u64) {
+      $body
+    }
+    export proc f(d: mut slice<u8>, p: slice<u8>, i: u64) {
+      if d.len < 64 { return; }
+      copy(d, p, i);
+    }
+    """
+}
+
+test "bounds facts reach the caller of an inlined bool guard and Lean certifies the object" {
+    let store = "lease acc: v512 = load(p, i, 0); vmovdqu32 [d.ptr], acc;"
+    let needs_two = "return n <= len && i <= len - n;"
+    let early = "if len < n { return false; } if i > len - n { return false; } return true;"
+    provide { std.sys.Host, MwCert } {
+        for need in [needs_two, early.clone(), "return !(len < n || i > len - n);"] {
+            for body in [
+                "if !need(i, p.len, 64) { return; } $store",
+                "if need(i, p.len, 64) { $store }",
+                "if need(i, p.len, 64) && need(0, d.len, 64) { $store }",
+                "if !need(i, p.len, 64) || !need(0, d.len, 64) { return; } $store",
+                // Components take the same facts.
+                "if !need(i, p.len, 64) { return; } <Copy64 d={d} p={p} i={i} />",
+            ] {
+                // A guard with several returns keeps its facts only as the whole condition.
+                if need == early && body.contains("need(0,") { continue }
+                let c = mallow.ir.compile_to_ir(guard_probe(need, body), .Some(.X86_64))
+                assert c.diags.is_empty()
+                let report = verify_module(c.ir, VerifyConfig.default())
+                if !report.diags.is_empty() { dbg("$need / $body") }
+                assert report.diags.is_empty()
+                assert report.total_checks == 2 && report.elided_checks == 2
+                let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+                assert mallow.emit.certify_with_lean(c.ir, xm, .Inproc)?.verified_elf.is_some()
+            }
+        }
+    }
+    // A single comparison is enough once the slice length is known.
+    let single = guard_probe("return i <= len - n;", "if p.len < 64 { return; } if !need(i, p.len, 64) { return; } $store")
+    let report = compile_and_verify(single, .Some(.X86_64))
+    assert report.diags.is_empty() && report.elided_checks == 2
+}
+
+test "an inlined guard proves no more than it checks" {
+    let store = "lease acc: v512 = load(p, i, 0); vmovdqu32 [d.ptr], acc;"
+    let good = "return n <= len && i <= len - n;"
+    for row in [
+        // `i + n` wraps for an index near 2^64.
+        ("return i + n <= len;", "if !need(i, p.len, 64) { return; } $store"),
+        ("return i <= len - n;", "if !need(i, p.len, 64) { return; } $store"),
+        (good.clone(), "if !need(i, p.len, 63) { return; } $store"),
+        (good.clone(), "if need(i, p.len, 64) { return; } $store"),
+        (good.clone(), "if need(i, p.len, 64) { } $store"),
+        (good.clone(), "if !need(i, p.len, 64) && i > 5 { return; } $store"),
+        (good.clone(), "if !need(i, p.len, 64) { return; } i += 1; $store"),
+        ("if i > 9 { return true; } $good", "if !need(i, p.len, 64) { return; } $store"),
+    ] {
+        assert has_diag_code(compile_and_verify(guard_probe(row.0, row.1), .Some(.X86_64)).diags, "E0341")
+    }
+}
+
+test "imported inline procs keep their const and mut parameters" {
+    let lib = """
+        target x86_64(+avx512f, +avx2);
+        const WIDTH = 64;
+        inline proc add_at(mut acc: v512, p: slice<u8>, const off: u64) {
+          lease x: v512;
+          vmovdqu32 x, [p.ptr + off + WIDTH];
+          vpaddd acc, acc, x;
+        }
+        """
+    let main = """
+        target x86_64(+avx512f, +avx2);
+        import "lib.mlw";
+        export proc f(d: mut slice<u8>, p: slice<u8>, n: u64) {
+          if d.len < 64 || p.len < 192 { return; }
+          lease acc: v512;
+          vpxord acc, acc, acc;
+          add_at(acc, p, 64);
+          vmovdqu32 [d.ptr], acc;
+        }
+        """
+    let good = check_workspace_sources(
+        [WorkspaceSource { path: "p/lib.mlw", src: lib.clone() }, WorkspaceSource { path: "p/main.mlw", src: main.clone() }], .Some(.X86_64)
+    )
+    for d in good.diags { dbg(d.message.clone()) }
+    assert good.diags.is_empty()
+    for row in [("add_at(acc, p, 64)", "add_at(acc, p, 128)", "E0341"), ("add_at(acc, p, 64)", "add_at(acc, p, n)", "E0201")] {
+        let bad = check_workspace_sources(
+            [WorkspaceSource { path: "p/lib.mlw", src: lib.clone() }, WorkspaceSource { path: "p/main.mlw", src: main.replace(row.0, row.1) }],
+            .Some(.X86_64)
+        )
+        assert has_diag_code(bad.diags, row.2)
+    }
+}
+
+test "PTX accepts two and four byte little-endian loads from byte buffers only" {
+    let good = """
+        target ptx;
+        gpu proc read(src: buffer<u8>, dst: mut vram<u32>) workgroup(64) {
+          lease i: u32 = global_id.x;
+          if i < dst.len && src.len >= 4 && u64(i) <= src.len - 4 {
+            dst[i] = load_u32_le(src, u64(i));
+          }
+        }
+        """
+    let c = mallow.ir.compile_to_ir(good, .Some(.Ptx))
+    for d in c.diags { dbg(d.message.clone()) }
+    assert c.diags.is_empty()
+    let report = verify_module(c.ir, VerifyConfig.default())
+    for d in report.diags { dbg(d.message.clone()) }
+    assert report.diags.is_empty()
+    assert has_diag_code(compile_and_verify(good.replace("src.len - 4", "src.len - 3"), .Some(.Ptx)).diags, "E0341")
+}

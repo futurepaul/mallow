@@ -324,6 +324,29 @@ priv fn parse_param_type_maybe_reg(mut p: Parser, is_unsafe: bool) -> TypeId {
     parse_type(mut p, is_unsafe)
 }
 
+// `const off: u64` and `mut acc: v512` have no calling convention, so only
+// expansion can give them a meaning.
+priv fn qualify_param(mut p: Parser, qualifier: str, name: str, ty: TypeId, is_inline: bool, sp: mallow.diag.Span) -> TypeId {
+    let base = type_text(p.module, ty)
+    if !is_inline {
+        push_diag(mut p, mallow.diag.Diag.with_help(
+            "E0102", sp, "`$qualifier` parameter '$name' is only allowed in an `inline proc`",
+            if qualifier == "mut" { "a writable handle is spelled in its type, as in `$name: mut slice<u8>`" }
+            else { "declare the procedure `inline proc`, or pass '$name' by value" }
+        ))
+        return ty
+    }
+    if ParamMode.split("$qualifier $base").is_none() {
+        push_diag(mut p, mallow.diag.Diag.with_help(
+            "E0302", sp, "`$qualifier` parameter '$name' cannot have type '$base'",
+            if qualifier == "mut" { "`mut` parameters are `v128`, `v256`, `v512` or `mask` leases; a writable handle is spelled in its type, as in `$name: mut slice<u8>`" }
+            else { "`const` parameters are integers or `bool`" }
+        ))
+        return ty
+    }
+    p.module.add_type(TypeNode { kind: .Named("$qualifier $base"), span: sp })
+}
+
 priv struct ProcSignature {
     params: Vec<Param>
     ret_ty: Option<TypeId>
@@ -333,16 +356,19 @@ priv struct ProcSignature {
     workgroup_expr: Option<ExprId>
 }
 
-priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool) -> ProcSignature {
+priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is_inline: bool = false) -> ProcSignature {
     let _ = expect(mut p, .LParen, "'('")
     let params: Vec<Param> = []
     while !at_eof(p) && !(peek_kind(p) is .RParen) {
         let is_move = at_move(p)
         if is_move { p.pos += 1 }
         let psp = peek_span(p)
+        let qualifier = if peek_kind(p) is .KwConst { "const" } else if peek_kind(p) is .KwMut { "mut" } else { "" }
+        if !qualifier.is_empty() { p.pos += 1 }
         let pname = expect_ident_like(mut p, "parameter name")
         let _ = expect(mut p, .Colon, "':'")
         let pty = parse_param_type_maybe_reg(mut p, is_unsafe)
+        if !qualifier.is_empty() { pty = qualify_param(mut p, qualifier, pname, pty, is_inline, psp) }
         params.push(Param { name: pname, ty: pty, is_move, span: psp })
         if !eat(mut p, .Comma) {
             break
@@ -901,7 +927,7 @@ priv fn parse_proc_decl(mut p: Parser) {
         p.diags.push(mallow.diag.Diag.at("E0102", start_sp, "procedure '$name' cannot be both 'gpu' and 'io'"))
     }
 
-    let sig = parse_proc_signature(mut p, false, is_unsafe)
+    let sig = parse_proc_signature(mut p, false, is_unsafe, is_inline && !is_unsafe && !is_gpu)
     let body = parse_block(mut p)
     p.module.procs.push(ProcDecl {
         name

@@ -500,6 +500,33 @@ pub struct EnumDecl {
     pub span: mallow.diag.Span
 }
 
+/// How an `inline proc` binds one parameter at each call.
+@derive(Copy, Eq, Show)
+pub enum ParamMode {
+    /// A fresh local initialized from the argument.
+    Value
+    /// `mut acc: v512`: another name for the caller's register lease.
+    Mut
+    /// `const off: u64`: a compile-time constant, folded at each use.
+    Const
+}
+
+/// Decode the type text of a `mut` or `const` parameter into its mode and type.
+///
+/// Like a handle type, a qualified parameter is a `TypeKind.Named` holding its
+/// text, so it survives module merging. Expansion replaces it with the plain
+/// type. Any stage that sees it earlier rejects an unknown type name.
+pub fn ParamMode.split(text: str) -> Option<(ParamMode, str)> {
+    let mode: ParamMode = if text.starts_with("mut ") { .Mut } else if text.starts_with("const ") { .Const } else { return .None }
+    let tail: view str = text[(if mode is .Mut { 4 } else { 6 })..]
+    let ty = tail.to_owned()
+    if ty == "mask" { return if mode is .Mut { .Some((mode, ty)) } else { .None } }
+    let .Some(pt) = PrimType.parse(ty) else { return .None }
+    let vector = pt is .V128 | .V256 | .V512
+    let word = pt is .Bool | .U8 | .I8 | .U16 | .I16 | .U32 | .I32 | .U64 | .I64
+    if if mode is .Mut { vector } else { word } { .Some((mode, ty)) } else { .None }
+}
+
 /// Procedure parameter.
 pub struct Param {
     /// `move x: own<T>`: the callee takes ownership.

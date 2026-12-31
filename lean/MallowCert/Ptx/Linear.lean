@@ -75,6 +75,9 @@ def lin (ev : Known) (t : Term) : Lin :=
   | some n => ⟨n,[]⟩
   | none => match t with
     | .low x => lin ev x
+    | .tri .sel x y p => match ev p with
+      | some n => if n = 0 then lin ev y else lin ev x
+      | none => ⟨0,[(1,t)]⟩
     | .bin .add32 x y | .bin .add64 x y => (lin ev x).add (lin ev y)
     | .bin .mul32 x y | .bin .mul64 x y | .bin .wide x y =>
       if isZero ev x || isZero ev y then ⟨0,[]⟩ else
@@ -130,12 +133,26 @@ theorem lin_sound {ev : Known} {u : Input} (hev : ev.sound u.launch) (t : Term) 
       simp [Lin.val,dot,hev _ n h u rfl]
     · change (lin ev x).val u % 2^32 = x.val u % 2^32 % 2^32
       rw [ih,Nat.mod_mod]
+  | tri op x y p ih jh _ =>
+    unfold lin
+    split
+    · rename_i n h
+      simp [Lin.val,dot,hev _ n h u rfl]
+    · cases op <;> try exact lin_atom ..
+      dsimp only
+      split
+      · rename_i n h
+        change _ = (if p.val u ≠ 0 then x.val u else y.val u) % 2^32 % 2^32
+        rw [hev p n h u rfl,Nat.mod_mod]
+        split <;> rename_i e <;> simp [e,ih,jh]
+      · exact lin_atom ..
   | bin op x y ih jh =>
     unfold lin
     split
     · rename_i n h
       simp [Lin.val,dot,hev _ n h u rfl]
     · split
+      · contradiction
       · contradiction
       · rename_i he
         cases he
@@ -336,34 +353,47 @@ def Shape.bound (k : Shape) (path : Path) (x : Term) : Nat :=
   k.cap path x <| match x with
     | .tid => k.lanes
     | .cta => k.grid
+    | .low y => k.bound path y
     | .bin .band _ (.num n) => n + 1
-    | .bin .div32 (.low y) m =>
+    | .bin .shr y (.num n) => (k.bound path y - 1) / 2^(min 32 n) + 1
+    | .bin .div32 y m =>
       if (k.ev m).any (fun n => 0 < n && n < 2^32) then
-        (k.cap path y (2^32) - 1) / (k.ev m).getD 1 + 1
+        (k.bound path y - 1) / (k.ev m).getD 1 + 1
       else 2^32
     | _ => 2^32
 
 theorem bound_sound {k : Shape} {u path x} (s : k.sound u) (h : Holds u path) :
     x.val u % 2^32 < k.bound path x := by
+  induction x using Shape.bound.induct
+  rename_i x ih
+  unfold Shape.bound
   refine cap_sound s h ?_
   split
-  · have := s.tid; exact Nat.lt_of_le_of_lt (Nat.mod_le ..) this
-  · have := s.cta; exact Nat.lt_of_le_of_lt (Nat.mod_le ..) this
+  · exact Nat.lt_of_le_of_lt (Nat.mod_le ..) s.tid
+  · exact Nat.lt_of_le_of_lt (Nat.mod_le ..) s.cta
+  · rename_i y
+    change y.val u % 2^32 % 2^32 < _
+    rw [Nat.mod_mod]
+    exact ih
   · rename_i a n
     have := @Nat.and_le_right (a.val u) n
     change (a.val u &&& n) % 2^32 % 2^32 < n + 1
     omega
+  · rename_i y n
+    change ((y.val u % 2^32) >>> min 32 n) % 2^32 < _
+    rw [Nat.shiftRight_eq_div_pow]
+    change y.val u % 2^32 < k.bound path y at ih
+    exact Nat.lt_succ_of_le (Nat.le_trans (Nat.mod_le ..) (Nat.div_le_div_right (by omega)))
   · rename_i y m
     split
     · rename_i hm
       obtain ⟨n,hn,hr⟩ := (Option.any_eq_true ..).mp hm
       simp only [Bool.and_eq_true,decide_eq_true_eq] at hr
-      have := cap_sound (x := y) (n := 2^32) s h (by omega)
       rw [hn,Option.getD_some]
-      change (y.val u % 2^32) % 2^32 / (m.val u % 2^32) % 2^32 < _
-      rw [s.ev _ n hn u rfl,Nat.mod_eq_of_lt hr.2,Nat.mod_mod]
-      refine Nat.lt_succ_of_le (Nat.le_trans (Nat.mod_le ..) (Nat.div_le_div_right ?_))
-      omega
+      change (y.val u % 2^32) / (m.val u % 2^32) % 2^32 < _
+      rw [s.ev _ n hn u rfl,Nat.mod_eq_of_lt hr.2]
+      change y.val u % 2^32 < k.bound path y at ih
+      exact Nat.lt_succ_of_le (Nat.le_trans (Nat.mod_le ..) (Nat.div_le_div_right (by omega)))
     · omega
   · omega
 
@@ -485,13 +515,35 @@ theorem form_sound {k : Shape} {u path} (s : k.sound u) (h : Holds u path) (t : 
   have : dot u [] = 0 := rfl
   omega
 
+/-- Name a lane or group digit independently of the low-word casts
+    introduced by register moves. Shifts and masks still name distinct digits. -/
 def lane : Term → Option Term
   | .tid => some .tid
   | .cta => some .cta
+  | .low x => lane x
+  | .bin .shr x (.num n) => (lane x).map fun t => .bin .shr t (.num n)
+  | .bin .band x (.num n) => (lane x).map fun t => .bin .band t (.num n)
   | _ => none
 
-theorem lane_eq {x y : Term} (h : lane x = lane y) (is : (lane x).isSome) : x = y := by
-  cases x <;> first | contradiction | (cases y <;> first | rfl | contradiction)
+theorem lane_digit_sound {x t} (h : lane x = some t) (u : Input) :
+    x.val u % 2^32 = t.val u % 2^32 := by
+  induction x using lane.induct generalizing t <;> rw [lane] at h <;> try assumption
+  · cases Option.some.inj h; rfl
+  · cases Option.some.inj h; rfl
+  · rename_i x ih
+    change x.val u % 2^32 % 2^32 = _
+    rw [Nat.mod_mod,ih h]
+  · rename_i x n ih
+    obtain ⟨d,hd,rfl⟩ := Option.map_eq_some_iff.mp h
+    change ((x.val u % 2^32) >>> min 32 n) % 2^32 = _
+    rw [ih hd]; rfl
+  · rename_i x n ih
+    obtain ⟨d,hd,rfl⟩ := Option.map_eq_some_iff.mp h
+    change (x.val u &&& n) % 2^32 % 2^32 = (d.val u &&& n) % 2^32 % 2^32
+    rw [Nat.mod_mod,Nat.mod_mod,Nat.and_mod_two_pow,Nat.and_mod_two_pow,ih hd]
+  · contradiction
+
+def laneDigits (xs : List (Nat × Term)) : List Term := xs.filterMap fun d => lane d.2
 
 /-- Line up the digits of two indices. Each scale exceeds everything that the
     digits and the rest `r` below it can add up to, so a sum determines them. -/
@@ -516,11 +568,11 @@ theorem scaled_digits {k x y a b r : Nat} (ha : a < r) (hb : b < r) (hr : r ≤ 
 theorem align_sound {k : Shape} {u v p q} (su : k.sound u) (sv : k.sound v) (hu : Holds u p)
     (hv : Holds v q) {xs ys r n} (ok : k.align p q xs ys r = some n) {a b} (ha : a < r) (hb : b < r) :
     dot u xs + a < n ∧ dot v ys + b < n ∧ (dot u xs + a = dot v ys + b → a = b ∧
-      ∀ j x, (j,x) ∈ xs → (lane x).isSome → x.val u % 2^32 = x.val v % 2^32) := by
+      ∀ t ∈ laneDigits xs, t.val u % 2^32 = t.val v % 2^32) := by
   induction xs, ys, r using Shape.align.induct generalizing n with
   | case1 r =>
     cases Option.some.inj ok
-    simp [dot,ha,hb]
+    simp [dot,ha,hb,laneDigits]
   | case2 i x xs j y ys r ih =>
     simp only [Shape.align,guard,bind,Option.bind_eq_some_iff] at ok
     obtain ⟨m,hm,_,hg,ok⟩ := ok
@@ -539,12 +591,13 @@ theorem align_sound {k : Shape} {u v p q} (su : k.sound u) (sv : k.sound v) (hu 
     rw [Nat.add_assoc,Nat.add_assoc] at eq
     obtain ⟨same,eq⟩ := scaled_digits la lb room eq
     obtain ⟨rest,lanes⟩ := inj eq
-    refine ⟨rest,fun j' x' mem is => ?_⟩
-    rcases List.mem_cons.mp mem with e | mem
-    · cases e
-      cases lane_eq hl is
+    refine ⟨rest,fun t mem => ?_⟩
+    obtain ⟨d,mem,hd⟩ := List.mem_filterMap.mp mem
+    rcases List.mem_cons.mp mem with rfl | mem
+    · change lane x = some t at hd
+      rw [← lane_digit_sound hd u,← lane_digit_sound (hl.symm.trans hd) v]
       exact same
-    · exact lanes j' x' mem is
+    · exact lanes t (List.mem_filterMap.mpr ⟨d,mem,hd⟩)
   | case3 => simp [Shape.align] at ok
 
 /-- An element of `span` words starting at the index, all inside the store. -/
@@ -552,13 +605,63 @@ structure Cells where
   form : Lin
   span : Nat
 
-/-- Lanes and groups that this form can tell apart, or that are fixed. -/
+/-- A right shift and its complementary mask recover the whole word. -/
+theorem split_lane {x : Term} {u v : Input} {s : Nat} (hs : s < 32)
+    (hi : (Term.bin .shr x (.num s)).val u % 2^32 = (Term.bin .shr x (.num s)).val v % 2^32)
+    (lo : (Term.bin .band x (.num (2^s-1))).val u % 2^32 =
+      (Term.bin .band x (.num (2^s-1))).val v % 2^32) :
+    x.val u % 2^32 = x.val v % 2^32 := by
+  have le := Nat.le_of_lt hs
+  have small (a b : Nat) : a % 2^32 / b < 2^32 :=
+    Nat.lt_of_le_of_lt (Nat.div_le_self ..) (by omega)
+  have rem (a : Nat) : a % 2^s < 2^32 :=
+    Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.pow_pos (by decide))) (Nat.pow_le_pow_right (by decide) le)
+  simp only [Term.val,Term.eval,Bin.eval,Nat.min_eq_right le,Nat.shiftRight_eq_div_pow,
+    Nat.mod_eq_of_lt (small ..)] at hi
+  simp only [Term.val,Term.eval,Bin.eval,Nat.and_two_pow_sub_one_eq_mod,Nat.mod_eq_of_lt (rem _)] at lo
+  have recover (a : Nat) := Nat.div_add_mod (a % 2^32) (2^s)
+  simp only [Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 le)] at recover
+  exact (recover (x.val u)).symm.trans (by unfold Term.val; rw [hi,lo]; exact recover (x.val v))
+
+/-- A coordinate is fixed by a whole digit, by both parts of a bit split,
+    or by matching path conditions. -/
 def Shape.separates (k : Shape) (p q : Path) (xs : List (Nat × Term)) (x : Term) : Bool :=
-  xs.any (·.2 == x) || ((k.pin p x).isSome && k.pin p x == k.pin q x)
+  let ds := laneDigits xs
+  ds.contains x || (ds.any fun
+    | .bin .shr y (.num s) => y == x && 0 < s && s < 32 && ds.contains (.bin .band x (.num (2^s-1)))
+    | _ => false) || ((k.pin p x).isSome && k.pin p x == k.pin q x)
+
+theorem separates_sound {k : Shape} {u v p q xs x} (su : k.sound u) (sv : k.sound v)
+    (hu : Holds u p) (hv : Holds v q) (lanes : ∀ t ∈ laneDigits xs, t.val u % 2^32 = t.val v % 2^32)
+    (h : k.separates p q xs x) : x.val u % 2^32 = x.val v % 2^32 := by
+  simp only [Shape.separates,List.contains_iff_mem,Bool.or_eq_true,List.any_eq_true] at h
+  rcases h with (mem | ⟨t,mem,split⟩) | pinned
+  · exact lanes x mem
+  · split at split <;> try contradiction
+    simp only [Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq,List.contains_iff_mem] at split
+    obtain ⟨⟨⟨rfl,_⟩,hs⟩,lo⟩ := split
+    exact split_lane hs (lanes _ mem) (lanes _ lo)
+  · obtain ⟨some_,same⟩ := Bool.and_eq_true_iff.mp pinned
+    obtain ⟨n,hn⟩ := Option.isSome_iff_exists.mp some_
+    have same := beq_iff_eq.mp same
+    rw [pin_sound su hu hn,pin_sound sv hv (same ▸ hn)]
+
+/-- When an entire coordinate is present, a lower mask or shift of it
+    need not be recoverable. Count it in the remaining span as before. -/
+def laneUnit (xs : List (Nat × Term)) : Nat :=
+  let tid := xs.any (·.2 == .tid)
+  let cta := xs.any (·.2 == .cta)
+  xs.foldl (fun n d =>
+    let needed := match lane d.2 with
+      | some .tid | some .cta => true
+      | some (.bin _ .tid _) => !tid
+      | some (.bin _ .cta _) => !cta
+      | _ => false
+    if needed then min n d.1 else n) (2^32)
 
 /-- Digits below the least significant lane digit only blur the position. -/
 def Shape.disjoint (k : Shape) (p q : Path) (a b : Cells) : Bool :=
-  let unit := (a.form.xs ++ b.form.xs).foldl (fun n x => if (lane x.2).isSome then min n x.1 else n) (2^32)
+  let unit := laneUnit (a.form.xs ++ b.form.xs)
   let ah := a.form.xs.takeWhile (·.1 ≥ unit)
   let al := a.form.xs.dropWhile (·.1 ≥ unit)
   let bh := b.form.xs.takeWhile (·.1 ≥ unit)
@@ -574,7 +677,7 @@ theorem disjoint_sound {k : Shape} {u v p q} (su : k.sound u) (sv : k.sound v) (
     u.tid = v.tid ∧ u.cta = v.cta := by
   unfold Shape.disjoint at ok
   dsimp only at ok
-  generalize List.foldl _ _ _ = unit at ok
+  generalize laneUnit _ = unit at ok
   simp only [Bool.and_eq_true,Option.any_eq_true,decide_eq_true_eq] at ok
   obtain ⟨⟨ht,hc⟩,n,hn,small⟩ := ok
   have ea := congrArg (dot u) (List.takeWhile_append_dropWhile (p := fun x : Nat × Term => decide (x.1 ≥ unit)) (l := a.form.xs))
@@ -588,19 +691,8 @@ theorem disjoint_sound {k : Shape} {u v p q} (su : k.sound u) (sv : k.sound v) (
     (b := d + dot v (b.form.xs.dropWhile fun x => decide (x.1 ≥ unit)) + j) (by omega) (by omega)
   simp only [Lin.val] at eq
   obtain ⟨_,lanes⟩ := inj (by omega)
-  have known (x : Term) (is : (lane x).isSome)
-      (h : k.separates p q (a.form.xs.takeWhile fun x => decide (x.1 ≥ unit)) x) :
-      x.val u % 2^32 = x.val v % 2^32 := by
-    rcases Bool.or_eq_true_iff.mp h with h | h
-    · obtain ⟨⟨j,y⟩,mem,hy⟩ := List.any_eq_true.mp h
-      cases beq_iff_eq.mp hy
-      exact lanes j _ mem is
-    · obtain ⟨some_,same⟩ := Bool.and_eq_true_iff.mp h
-      obtain ⟨n,hn⟩ := Option.isSome_iff_exists.mp some_
-      have same := beq_iff_eq.mp same
-      rw [pin_sound su hu hn,pin_sound sv hv (same ▸ hn)]
-  have tid : u.tid % 2^32 = v.tid % 2^32 := known .tid rfl ht
-  have cta : u.cta % 2^32 = v.cta % 2^32 := known .cta rfl hc
+  have tid : u.tid % 2^32 = v.tid % 2^32 := separates_sound su sv hu hv lanes ht
+  have cta : u.cta % 2^32 = v.cta % 2^32 := separates_sound su sv hu hv lanes hc
   have := su.tid; have := su.cta; have := su.grid; have := su.lanes
   have := sv.tid; have := sv.cta
   omega

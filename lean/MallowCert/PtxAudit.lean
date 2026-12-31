@@ -375,7 +375,8 @@ run_cmd do
 
 /-- Bounds-checked stores into `out`, each at the index left in `%r1` by its
     code. Every store is skipped unless its condition `%r3` holds. -/
-private def raceWitness (threads : Nat) (writes : List (List PtxInsn × PtxInsn × List PtxInsn)) : PtxModule :=
+private def raceWitness (threads : Nat) (writes : List (List PtxInsn × PtxInsn × List PtxInsn))
+    (tail : List PtxInsn := []) : PtxModule :=
   let scalar := fun n r => PtxInsn.param .u32 r ("param_" ++ n)
   let entry : List PtxInsn := [.param .u64 (.ptr 0) "param_out_ptr",.param .u64 (.len 0) "param_out_len",
     scalar "a" (.r 5),scalar "b" (.r 6),
@@ -388,12 +389,68 @@ private def raceWitness (threads : Nat) (writes : List (List PtxInsn × PtxInsn 
       .bra (some (.negative (.r 2))) next] ++ store ++ [.label next]
   { name := "probe", align16 := [], threads, shared := []
     params := [(.u64,"param_out_ptr"),(.u64,"param_out_len"),(.u32,"param_a"),(.u32,"param_b")]
-    regs := [(.u32,[.r 0,.r 1,.r 4,.r 5,.r 6,.r 7,.r 8]),(.pred,[.r 2,.r 3]),
+    regs := [(.u32,[.r 0,.r 1,.r 4,.r 5,.r 6,.r 7,.r 8,.r 9,.r 10]),(.pred,[.r 2,.r 3]),
       (.u64,[.ptr 0,.len 0,.tmp .a0,.tmp .a1,.tmp .t64])]
-    code := (entry ++ body ++ [PtxInsn.ret]).toArray }
+    code := (entry ++ body ++ tail ++ [PtxInsn.ret]).toArray }
 
 private def racePolicy (threads stride : Nat) : PtxPolicy :=
   ⟨"probe",threads,[⟨"out",true,"out",2^31,stride⟩],[(.u32,"param_a"),(.u32,"param_b")]⟩
+
+open Lean in
+run_cmd do
+  -- The store loop of attn_fin. Keep the loop snapshot, its stride fact
+  -- and the low-word casts from the PTX moves in the static check.
+  let p := racePolicy 128 4
+  let store := addressed 0 (.r 1) 4 0 ++ [PtxInsn.mem true .global .u32 (.tmp .a0) [.r 8]]
+  let index := fun mask limit => [
+    PtxInsn.alu .shl .b32 (.r 7) [.reg (.r 7),.imm 3],
+    .alu .shr .b32 (.r 1) [.reg (.r 8),.imm 4],
+    .alu .addOp .u32 (.r 7) [.reg (.r 7),.reg (.r 1)],
+    .alu .shl .b32 (.r 7) [.reg (.r 7),.imm 6],
+    .alu .andOp .b32 (.r 8) [.reg (.r 8),.imm mask],
+    .alu .mov .u32 (.r 4) [.imm 0],.label "$L_head",
+    .setp .lt .u32 (.r 3) (.reg (.r 4)) (.imm limit),.bra (some (.negative (.r 3))) "$L_exit",
+    .alu .shl .b32 (.r 0) [.reg (.r 8),.imm 2],
+    .alu .addOp .u32 (.r 1) [.reg (.r 7),.reg (.r 0)],
+    .alu .addOp .u32 (.r 1) [.reg (.r 1),.reg (.r 4)]]
+  let step := [PtxInsn.alu .addOp .u32 (.r 9) [.reg (.r 4),.imm 1],
+    .alu .mov .u32 (.r 4) [.reg (.r 9)],.bra none "$L_head",.label "$L_exit"]
+  let always := PtxInsn.setp .eq .u32 (.r 3) (.imm 0) (.imm 0)
+  for (mask,limit,want) in [(15,4,true),(7,4,false),(15,8,false)] do
+    let m := raceWitness 128 [(index mask limit,always,store)] step
+    let sites := tracked m p
+    unless (analyze m p).isSome && !sites.isEmpty && staticOn m p 3 sites == want do
+      throwError "PTX split-lane static check failed for mask {mask}, loop bound {limit}"
+    -- Each group covers 512 words. One extra group wraps onto group zero.
+    if want && (!staticOn m p (2^23) sites || staticOn m p (2^23+1) sites) then
+      throwError "PTX split-lane wrap boundary"
+  -- Select either layout with param_b. Require a positive head count so
+  -- the all-zero tuple cannot witness the second layout.
+  let heads := (PtxType.u32,"param_heads")
+  let p := {p with scalars := p.scalars ++ [heads]}
+  let select := [
+    PtxInsn.alu .shl .b32 (.r 0) [.reg (.r 4),.imm 4],
+    .alu .addOp .u32 (.r 0) [.reg (.r 7),.reg (.r 0)],
+    .alu .addOp .u32 (.r 0) [.reg (.r 0),.reg (.r 8)],
+    .setp .gt .u32 (.r 3) (.reg (.r 6)) (.imm 0),
+    .alu .selp .u32 (.r 1) [.reg (.r 1),.reg (.r 0),.reg (.r 3)],
+    .alu .mov .u32 (.r 1) [.reg (.r 1)],.param .u32 (.r 10) heads.2]
+  let short := [PtxInsn.alu .subOp .u32 (.r 0) [.imm 0,.reg (.r 5)]]
+  let wide := [PtxInsn.cvt .plain .u64 .u32 (.tmp .a0) (.reg (.r 5)),
+    .alu .subOp .u64 (.tmp .a0) [.imm 0,.reg (.tmp .a0)],
+    .cvt .plain .u64 .u32 (.tmp .a1) (.reg (.r 10))]
+  for (offset,guard_) in [(short,PtxInsn.setp .lt .u32 (.r 3) (.reg (.r 0)) (.reg (.r 10))),
+      (wide,.setp .lt .u64 (.r 3) (.reg (.tmp .a0)) (.reg (.tmp .a1)))] do
+    let m := raceWitness 128 [(index 15 4 ++ select ++ offset,guard_,store)] step
+    let m := {m with params := m.params ++ [heads]}
+    let sites := tracked m p
+    for few in [true,false] do
+      let some a := (candidates m p sites).find? fun a =>
+          a.scalar "param_a" == 0 && (a.scalar "param_b" > 0) == few && a.scalar heads.2 > 0
+        | throwError "missing PTX offset candidate for layout {few}"
+      unless sites.any (Site.feasible m a) && linear ⟨atLaunch a,a.blocks,128⟩ p sites && certifyLaunch m p a do
+        throwError "PTX split-lane layout {few} did not certify"
+  logInfo "Passed PTX split-lane static, wraparound and selected-layout checks"
 
 open Lean in
 run_cmd do
@@ -411,9 +468,15 @@ run_cmd do
   let word := fun stride offset => addressed 0 (.r 1) stride offset ++ [PtxInsn.mem true .global .u32 (.tmp .a0) [gid]]
   let bump := addressed 0 (.r 1) 4 0 ++ [PtxInsn.atom .add (.r 4) (.tmp .a0) [.imm 1]]
   let w4 := word 4 0
+  let masked := fun n => [PtxInsn.alu .andOp .b32 (.r 4) [.reg tid,.imm n]] ++ plusr (.r 4)
+  let splitGroup := [PtxInsn.alu .shr .b32 (.r 1) [.reg cta,.imm 4],
+    .alu .shl .b32 (.r 1) [.reg (.r 1),.imm 10],.alu .andOp .b32 (.r 4) [.reg cta,.imm 15],
+    .alu .shl .b32 (.r 4) [.reg (.r 4),.imm 6]] ++ plusr (.r 4) ++ plusr tid
   -- (name, threads, stride, stores, accepted, groups for which every launch is race-free)
   let cases : List (String × Nat × Nat × List (List PtxInsn × PtxInsn × List PtxInsn) × Bool × Nat) := [
     ("out[gid]",64,4,[(set gid,always,w4)],true,2^20),
+    ("out[(cta >> 4)*1024+(cta & 15)*64+tid]",64,4,[(splitGroup,always,w4)],true,2^20),
+    ("out[gid*4+(tid&1)+(tid&2)]",64,4,[(op .mul_lo gid 4 ++ masked 1 ++ masked 2,always,w4)],true,2^20),
     ("out[gid*4+c]",64,4,[0,1,2,3].map fun c => (shl2 ++ plus c,always,w4),true,2^20),
     ("out[(ctaid*256+tid)*4+c]",256,4,[0,1,2,3].map fun c => (op .mul_lo gid 4 ++ plus c,always,w4),true,2^20),
     ("out[a+gid]",64,4,[(sum a gid,always,w4)],true,2^20),

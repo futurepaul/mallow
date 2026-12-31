@@ -6,6 +6,8 @@ namespace MallowCert.Arm64
 
 #print axioms arm64_checkObject_cfg_tv_sound
 #print axioms Cfg.status_guarantees
+#print axioms Cfg.sourceAddress_ok
+#print axioms Cfg.apart_of_region
 
 section CfgRegression
 open Core.CfgTv
@@ -45,6 +47,26 @@ private def updateLoop (alu : Alu) (src : R) :=
 theorem rejects_dropped_copy : updateLoop .add .x0 = false := by decide +kernel
 theorem rejects_bad_alu : updateLoop .sub .x8 = false := by decide +kernel
 example : updateLoop .add .x8 = true := by decide +kernel
+
+private def oneSpill : Cfg.Cert :=
+  ⟨0,4,#[⟨0,[(0,.reg .x0),(1,.reg .x1)]⟩],#[some (.frameSlot 0)]⟩
+
+-- The last byte of a private word still belongs to that word. The actual
+-- machine address check succeeds, but the frame condition must fail.
+theorem rejects_overlapping_store :
+    ¬ Cfg.privateAccess {code := #[], stackLo := 0, stackHi := 32} oneSpill
+      {sp := 16, x := fun _ => 23} .strb .x1 (.scaled 0) := by
+  intro h
+  exact (by decide +kernel : ¬ (23 + 1 ≤ 16 + 8*0 ∨ 16 + 8*0 + 8 ≤ 23))
+    (h (by decide) rfl 23 (by decide +kernel) 0 (by decide +kernel))
+
+private def overwrite (d : R) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[],.ret (some 0)⟩]⟩
+  checkArm64CfgTv ir #[.mem (.str .w64) .x0 .sp (.scaled 0),
+    .mem (.str .w64) d .sp (.scaled 0), .mem (.ldr .w64) .x0 .sp (.scaled 0), .ret] oneSpill
+
+theorem rejects_overwritten_spill : overwrite .x1 = false := by decide +kernel
+example : overwrite .x0 = true := by decide +kernel
 
 end CfgRegression
 

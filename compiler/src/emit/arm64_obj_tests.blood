@@ -3207,6 +3207,169 @@ test "arm64 preserves loop-carried block params across calls and no-call pressur
     }
 }
 
+@timeout(ms: 180000)
+test "arm64 CFG-TV certifies browser branches, addressing, live copies and spills on both ABIs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_arm64_cfg_browser_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src = """
+            target arm64;
+            layout Row { x: i32, a: [i32; 4] }
+            layout Large { pad: [u8; 4096], tail: [u8; 8] }
+            export proc f(p: u64) -> u64 {
+                lease w: bool = p != 7;
+                if w { return 1; }
+                return 2;
+            }
+            export proc signed_test(a: i64) -> i64 {
+                lease p: bool = a >= 7;
+                if p { return 1; }
+                return 2;
+            }
+            export proc choose_word(p: u64) -> u64 {
+                lease w: bool = p != 7;
+                return select(w, 11, 22);
+            }
+            export proc wide(b: u32) -> u64 {
+                lease w: bool = (b >> 4) != 0;
+                if w { return 129; }
+                return 65;
+            }
+            export proc field(s: ptr<Row>) -> i32 { return s.a[1]; }
+            export proc far_field(s: ptr<Large>, i: u64) -> u8 {
+                if i < 8 { return s.tail[i]; }
+                return s.tail[3];
+            }
+            inline proc word_at(d: slice<u8>, off: u64) -> u32 {
+                if off < d.len {
+                    if d.len - off >= 2 { return u32(load_u16_le(d, off)); }
+                }
+                return 0;
+            }
+            export proc odd_word(d: slice<u8>) -> u32 { return word_at(d, 1); }
+            export proc low_bit(x: u64) -> u64 { return (x >> 7) & ((1 << 1) - 1); }
+            export proc computed(n: u64) -> u64 {
+                lease v: u64 = 80;
+                if (v >> 3) < n { return n + (8 * 2); }
+                return min(4, n);
+            }
+            export proc aliases(x: u64) -> u64 { return (0 | x) << 0; }
+            export proc mirror(n: u64, dst: mut ptr<Row>) -> u64 {
+                lease k: u64 = 4;
+                dst.x = i32(k);
+                if k < n { return k; }
+                return n;
+            }
+            inline proc eput(out: mut slice<u8>, o: u64, c: u32) -> u64 {
+                if o < out.len { out[o] = u8(c); }
+                return o + 1;
+            }
+            export proc pct(out: mut slice<u8>, o: u64) -> u64 {
+                return eput(out, o, '%');
+            }
+            inline proc write_if(dst: mut ptr<Row>, n: u64) -> u64 {
+                if n > 7 { dst.x = 3; return 4; }
+                else { dst.x = 5; return 6; }
+            }
+            export proc dead_join(dst: mut ptr<Row>, n: u64) -> i32 {
+                lease unused: u64 = write_if(dst, n);
+                return dst.x;
+            }
+            proc next(n: u64) -> u64 { return n + 1; }
+            export proc halves(s: slice<u8>, i: u64) -> u64 {
+                lease n: u64 = next(i);
+                if n > 1 {
+                    lease t: slice<u8> = s;
+                    return t.len;
+                }
+                return n;
+            }
+            inline proc threshold(k: u64, n: u64) -> u64 {
+                if k <= n { return 1; }
+                return min(k - n, 26);
+            }
+            export proc remat(n: u64) -> u64 {
+                lease k: u64 = 36;
+                lease t: u64 = threshold(k, n);
+                while t < 3 {
+                    k += 36;
+                    t += 1;
+                }
+                return k + t;
+            }
+            export proc literal_cast(n: u64) -> i64 {
+                lease b: bool = bool(2);
+                lease neg: i64 = -5;
+                if n > 0 { return select(b, neg, 1); }
+                return -1;
+            }
+            export proc spills(n: u64, dst: mut ptr<Row>) -> u64 {
+                lease v0: u64 = n + 0;
+                lease v1: u64 = n + 1;
+                lease v2: u64 = n + 2;
+                lease v3: u64 = n + 3;
+                lease v4: u64 = n + 4;
+                lease v5: u64 = n + 5;
+                lease v6: u64 = n + 6;
+                lease v7: u64 = n + 7;
+                lease v8: u64 = n + 8;
+                lease v9: u64 = n + 9;
+                lease v10: u64 = n + 10;
+                lease v11: u64 = n + 11;
+                lease v12: u64 = n + 12;
+                dst.x = i32(next(n));
+                return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let code = arm64_code(c.ir.index, c.ir.procs[c.ir.procs.len()-1], Set.new(), Set.new())
+        assert code.homes.any({ h => h.primary is .FrameSlot(_) })
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 18 && cfg.skipped_procs == 0
+            check_arm64_artifact(policy, cert, obj, cfg)?
+        }
+        let _ = arm_run_certified_ir(tmp.path(), c.ir, """
+            typedef unsigned long U;
+            typedef unsigned char B;
+            typedef struct { int x, a[4]; } Row;
+            typedef struct { B pad[4096], tail[8]; } Large;
+            extern U f(U), choose_word(U), wide(unsigned), computed(U), aliases(U), remat(U);
+            extern long signed_test(long), literal_cast(U);
+            extern int field(Row *), dead_join(Row *, U);
+            extern unsigned odd_word(B *, U);
+            extern U low_bit(U);
+            extern B far_field(Large *, U);
+            extern U mirror(U, Row *), spills(U, Row *), pct(B *, U, U), halves(B *, U, U);
+            int check(void) {
+                Row r;
+                Large big;
+                B out[3];
+                r.a[1] = -13;
+                big.tail[2] = 91;
+                big.tail[3] = 17;
+                if (f(7) != 2 || f(8) != 1 || signed_test(-1) != 2 || signed_test(7) != 1) return 1;
+                if (choose_word(7) != 22 || choose_word(8) != 11 || wide(15) != 65 || wide(16) != 129) return 2;
+                if (field(&r) != -13 || far_field(&big, 2) != 91 || far_field(&big, 8) != 17) return 3;
+                if (computed(10) != 4 || computed(11) != 27 || computed(3) != 3 || aliases(~0UL) != ~0UL) return 4;
+                if (mirror(6, &r) != 4 || r.x != 4 || mirror(2, &r) != 2) return 5;
+                if (pct(out, 3, 1) != 2 || out[1] != '%' || pct(out, 3, 3) != 4) return 6;
+                if (dead_join(&r, 8) != 3 || dead_join(&r, 7) != 5) return 7;
+                if (halves(out, 3, 0) != 1 || halves(out, 3, 1) != 3) return 8;
+                if (remat(0) != 62 || remat(36) != 111 || remat(34) != 75) return 9;
+                if (literal_cast(1) != -5 || literal_cast(0) != -1) return 10;
+                if (spills(3, &r) != 117 || r.x != 4) return 11;
+                out[1] = 0x45;
+                out[2] = 0x89;
+                if (odd_word(out, 3) != 0x8945 || odd_word(out, 2) != 0) return 12;
+                if (low_bit(128) != 1 || low_bit(256) != 0) return 13;
+                return 0;
+            }
+            """)?
+    }
+}
+
 // Re-encode A6C1 as well as the object. All the negative controls below
 // remain memory-safe, so a rejection cannot be a stale byte comparison.
 test "arm64 CFG-TV rejects fresh safety certificates for scalar, branch and edge mutations" {
@@ -3216,7 +3379,9 @@ test "arm64 CFG-TV rejects fresh safety certificates for scalar, branch and edge
             ("return a + b;", 1u32),
             ("if a < b { return a; } return b;", 2u32),
             ("while a < b { a += 1; } return a;", 3u32),
-            ("lease i:u64 = 0; while i < 7 { lease t:u64 = a; a = b; b = t; i += 1; } return a;", 4u32)
+            ("lease i:u64 = 0; while i < 7 { lease t:u64 = a; a = b; b = t; i += 1; } return a;", 4u32),
+            ("lease w:bool = a != 7; if w { return a; } return b;", 5u32),
+            ("lease w:bool = a != 7; return select(w, a, b);", 6u32)
         ]
         for item in cases {
             let c = mallow.ir.compile_to_ir("target arm64; export proc probe(a:u64,b:u64)->u64 { ${item.0} }", .None)
@@ -3234,6 +3399,10 @@ test "arm64 CFG-TV rejects fresh safety certificates for scalar, branch and edge
                     code.insns[i] = .Mov { w, d, n }
                 } else if item.1 == 4 && insn is .Mov { w, d, n } && d != n && i + 1 < code.insns.len() && code.insns[i+1] is .B { .. } {
                     code.insns[i] = .Mov { w, d, n: d }
+                } else if item.1 == 5 && insn is .Cbz { w, n, delta } {
+                    code.insns[i] = .Cbnz { w, n, delta }
+                } else if item.1 == 6 && insn is .Csel { w, d, n, m, c: cond } {
+                    code.insns[i] = .Csel { w, d, n: m, m: n, c: cond }
                 } else { continue }
                 changed = true
                 break

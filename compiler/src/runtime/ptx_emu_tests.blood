@@ -1,5 +1,19 @@
 namespace mallow.runtime
 
+/// Build an `EmuBuffer` of little-endian `u32` words at the same address layout.
+priv fn emu_buf_from_u32(name: str, vals: Vec<u32>, slot_idx: u64, writable: bool) -> EmuBuffer {
+    let words: Vec<f32> = []
+    for v in vals { words.push(std.f32.from_bits(v)) }
+    emu_buf_from_f32(name, words, slot_idx, writable)
+}
+
+/// Read `u32` words back from an `EmuBuffer`.
+priv fn emu_buf_to_u32(buf: EmuBuffer) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for f in emu_buf_to_f32(buf) { out.push(std.f32.to_bits(f)) }
+    out
+}
+
 priv fn approx_eq_f32(got: f32, want: f32, rtol: f32) -> bool {
     let diff = std.f32.abs(got - want)
     let scale = std.f32.max(1.0f32, std.f32.abs(want))
@@ -232,4 +246,129 @@ test "PTX signed quotient and remainder truncate toward zero at the instruction 
         """
     let buffers: Vec<EmuBuffer> = []
     assert run_ptx_kernel(ptx, "division", 1, [], mut buffers, 100).is_ok()
+}
+
+/// One thread applies `insn` to `cells[0]` and stores the returned word in `cells[1]`.
+priv fn run_one_atomic(insn: str, old: u32) -> Result<Vec<u32>, PtxTrap> {
+    let ptx = """
+        .visible .entry rmw(
+            .param .u64 param_cells_ptr,
+            .param .u64 param_cells_len
+        )
+        .reqntid 1, 1, 1
+        {
+            .reg .u64 %p0, %a0;
+            .reg .u32 %r0;
+            ld.param.u64 %p0, [param_cells_ptr];
+            add.u64 %a0, %p0, 4;
+            $insn
+            st.global.u32 [%a0], %r0;
+            ret;
+        }
+        """
+    let bufs: Vec<EmuBuffer> = [emu_buf_from_u32("cells", [old, 0xA5A5_A5A5u32, 0x5A5A_5A5Au32], 0, true)]
+    match run_ptx_kernel(ptx, "rmw", 1, [.Buf { name: "cells", buf_idx: 0 }], mut bufs, 100) {
+        .Ok(_) => .Ok(emu_buf_to_u32(bufs[0]))
+        .Err(e) => .Err(e)
+    }
+}
+
+test "PTX emulator atomics return the old word and store the exact new one" {
+    // (instruction, old word, new word)
+    let cases: Vec<(str, u32, u32)> = [
+        ("atom.global.add.u32 %r0, [%p0], 5;", 7, 12),
+        ("atom.global.add.u32 %r0, [%p0], 5;", 0xFFFF_FFFEu32, 3),
+        ("atom.global.min.u32 %r0, [%p0], 5;", 7, 5),
+        ("atom.global.min.u32 %r0, [%p0], 9;", 7, 7),
+        ("atom.global.min.u32 %r0, [%p0], 0xffffffff;", 7, 7),
+        ("atom.global.max.u32 %r0, [%p0], 9;", 7, 9),
+        ("atom.global.max.u32 %r0, [%p0], 5;", 7, 7),
+        ("atom.global.max.u32 %r0, [%p0], 0xffffffff;", 7, 0xFFFF_FFFFu32),
+        ("atom.global.or.b32 %r0, [%p0], 0x80000001;", 6, 0x8000_0007u32),
+        ("atom.global.cas.b32 %r0, [%p0], 7, 42;", 7, 42),
+        ("atom.global.cas.b32 %r0, [%p0], 8, 42;", 7, 7),
+        ("atom.global.cas.b32 %r0, [%p0], 0xffffffff, 1;", 0xFFFF_FFFFu32, 1),
+    ]
+    for c in cases {
+        let got = run_one_atomic(c.0, c.1)
+        assert got is .Ok(_)
+        let .Ok(cells) = got else { return }
+        assert cells == [c.2, c.1, 0x5A5A_5A5Au32]
+    }
+}
+
+test "PTX emulator atomics discard an unused result and honour predicates" {
+    let .Ok(kept) = run_one_atomic("mov.u32 %r0, 3; ", 7) else { assert false; return }
+    assert kept[0] == 7 && kept[1] == 3
+    let .Ok(gone) = run_one_atomic("atom.global.add.u32 _, [%p0], 5;", 7) else { assert false; return }
+    assert gone == [12u32, 0, 0x5A5A_5A5Au32]
+}
+
+test "PTX emulator atomics trap on bounds, alignment, read-only buffers and unknown forms" {
+    for op in ["add.u32", "min.u32", "max.u32", "or.b32", "cas.b32"] {
+        let tail = if op == "cas.b32" { "0, 1" } else { "1" }
+        assert run_one_atomic("atom.global.$op %r0, [%p0+8], $tail;", 0).is_ok()
+        assert run_one_atomic("atom.global.$op %r0, [%p0+12], $tail;", 0) is .Err(.OutOfBoundsTrap { width: 4, .. })
+        assert run_one_atomic("atom.global.$op %r0, [%p0+2], $tail;", 0) is .Err(.MisalignedAtomicTrap { .. })
+        // A dropped or extra operand must not reach the ordinary ALU cases.
+        assert run_one_atomic("atom.global.$op %r0, [%p0];", 0) is .Err(.ParseError { .. })
+        assert run_one_atomic("atom.global.$op %r0, [%p0], $tail, 1;", 0) is .Err(.ParseError { .. })
+    }
+    assert run_one_atomic("atom.global.xor.b32 %r0, [%p0], 1;", 0) is .Err(.ParseError { .. })
+    let ptx = """
+        .visible .entry ro(
+            .param .u64 param_x_ptr
+        )
+        .reqntid 1, 1, 1
+        {
+            .reg .u64 %p0;
+            .reg .u32 %r0;
+            ld.param.u64 %p0, [param_x_ptr];
+            atom.global.add.u32 %r0, [%p0], 1;
+            ret;
+        }
+        """
+    let bufs: Vec<EmuBuffer> = [emu_buf_from_u32("x", [1u32], 0, false)]
+    assert run_ptx_kernel(ptx, "ro", 1, [.Buf { name: "x", buf_idx: 0 }], mut bufs, 100) is .Err(.ReadOnlyWriteTrap { .. })
+    assert emu_buf_to_u32(bufs[0]) == [1u32]
+}
+
+test "PTX emulator runs all five source atomics across three groups" {
+    let src = """
+        target ptx;
+        gpu proc tally(c: mut buffer<u32>, seen: mut buffer<u32>) workgroup(32) {
+            lease i: u32 = global_id.x;
+            if 6 <= c.len {
+                lease ticket: u32 = atomic_add(c[0], 1);
+                atomic_min(c[1], i + 9);
+                atomic_max(c[2], i + 9);
+                atomic_or(c[3], i);
+                if atomic_cas(c[4], 4294967295, i) == 4294967295 { atomic_add(c[5], 1); }
+                if ticket < seen.len { atomic_add(seen[ticket], 1); }
+            }
+        }
+        """
+    let compiled = mallow.ir.compile_to_ir(src, .Some(.Ptx))
+    assert compiled.diags.is_empty()
+    let ptx = mallow.emit.emit_ptx(compiled.ir)
+    let bufs: Vec<EmuBuffer> = [
+        emu_buf_from_u32("c", [0u32, 0xFFFF_FFFFu32, 0, 0, 0xFFFF_FFFFu32, 0], 0, true),
+        emu_buf_from_u32("seen", Vec.filled(97, 0u32), 1, true),
+    ]
+    let run = run_ptx_kernel(ptx, "tally", 3, [.Buf { name: "c", buf_idx: 0 }, .Buf { name: "seen", buf_idx: 1 }],
+        mut bufs, 100_000)
+    assert run.is_ok()
+    let c = emu_buf_to_u32(bufs[0])
+    assert c == [96u32, 9, 104, 127, 0, 1]
+    // Every ticket 0..95 is issued exactly once.
+    let seen = emu_buf_to_u32(bufs[1])
+    for k in 0..97u64 { assert seen[k] == (if k < 96 { 1u32 } else { 0 }) }
+}
+
+test "PTX emulator sign-extends s8 and s16 loads and zero-extends u8 and u16" {
+    for (ty, want) in [("s8", 0xFFFF_FF80u32), ("u8", 0x80u32), ("s16", 0xFFFF_8180u32), ("u16", 0x8180u32)] {
+        let got = run_one_atomic("ld.global.$ty %r0, [%p0];", 0x1234_8180u32)
+        let .Ok(cells) = got else { assert false; return }
+        assert cells == [0x1234_8180u32, want, 0x5A5A_5A5Au32]
+    }
 }

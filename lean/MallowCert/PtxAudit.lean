@@ -116,12 +116,13 @@ run_cmd do
 
 /-- One guarded access to a read-only `src` and a writable `dst`, addressed
     exactly as emitted. The element strides come from the policy. -/
-private def memoryWitness (guarded : Bool) (body : List PtxInsn) : PtxModule :=
+private def memoryWitness (guarded : Bool) (body : List PtxInsn) (perGroup := false) : PtxModule :=
   let name := fun s => "param_" ++ s
   let entry : List PtxInsn := [
     .param .u64 (.ptr 0) (name "src_ptr"),.param .u64 (.len 0) (name "src_len"),
     .param .u64 (.ptr 1) (name "dst_ptr"),.param .u64 (.len 1) (name "dst_len"),
-    .alu .mov .u32 (.r 0) [.special .ctaid_x],
+    .alu .mul_lo .u32 (.r 0) [.special .ctaid_x,.imm 128],
+    .alu .addOp .u32 (.r 0) [.reg (.r 0),if perGroup then .imm 0 else .special .tid_x],
     .cvt .plain .u64 .u32 (.tmp .t64) (.reg (.r 0)),
     .setp .lt .u64 (.r 2) (.reg (.tmp .t64)) (.reg (.len 0)),
     .setp .lt .u64 (.r 3) (.reg (.tmp .t64)) (.reg (.len 1))]
@@ -177,8 +178,9 @@ run_cmd do
     .alu .addOp .u64 (.tmp .a0) [.reg (.ptr 0),.reg (.tmp .a1)],.mem false .global .u32 (.tmp .a0) [w32]]
   expect "64-bit index" (memoryWitness true wide) (strided 16) true
   expect "unguarded 64-bit index" (memoryWitness false wide) (strided 16) false
-  expect "uniform barrier" (memoryWitness true [.barrier]) (strided 16) true
-  expect "zero stride" (memoryWitness true [.barrier]) (strided 0) false
+  expect "uniform barrier" (memoryWitness true [.barrier] true) (strided 16) true
+  expect "divergent barrier" (memoryWitness true [.barrier]) (strided 16) false
+  expect "zero stride" (memoryWitness true [.barrier] true) (strided 0) false
   -- Atomics: write permission, bounds, alignment and operand registers.
   let ops := [Atom.add,.min,.max,.or,.cas]
   let atom := fun (op : Atom) (d a : PtxReg) =>
@@ -227,6 +229,133 @@ run_cmd do
         t.globalMem 4095 == 0xAA && t.globalMem 4100 == 0xAA do
       throwError "wrong {op.text} semantics"
   logInfo m!"Passed {2 * fields.length + 4} PTX field and {ops.length} atomic operation checks"
+
+/-- Bounds-checked stores into `out`, each at the index left in `%r1` by its
+    code. Every store is skipped unless its condition `%r3` holds. -/
+private def raceWitness (threads : Nat) (writes : List (List PtxInsn × PtxInsn × List PtxInsn)) : PtxModule :=
+  let scalar := fun n r => PtxInsn.param .u32 r ("param_" ++ n)
+  let entry : List PtxInsn := [.param .u64 (.ptr 0) "param_out_ptr",.param .u64 (.len 0) "param_out_len",
+    scalar "a" (.r 5),scalar "b" (.r 6),
+    .alu .mov .u32 (.r 7) [.special .ctaid_x],.alu .mov .u32 (.r 8) [.special .tid_x],
+    .alu .mul_lo .u32 (.r 0) [.reg (.r 7),.imm threads],.alu .addOp .u32 (.r 0) [.reg (.r 0),.reg (.r 8)]]
+  let body := writes.zipIdx.flatMap fun ((index,cond,store),i) =>
+    let next := s!"$L_next{i}"
+    index ++ [cond,.bra (some (.negative (.r 3))) next,
+      .cvt .plain .u64 .u32 (.tmp .t64) (.reg (.r 1)),.setp .lt .u64 (.r 2) (.reg (.tmp .t64)) (.reg (.len 0)),
+      .bra (some (.negative (.r 2))) next] ++ store ++ [.label next]
+  { name := "probe", align16 := [], threads, shared := []
+    params := [(.u64,"param_out_ptr"),(.u64,"param_out_len"),(.u32,"param_a"),(.u32,"param_b")]
+    regs := [(.u32,[.r 0,.r 1,.r 4,.r 5,.r 6,.r 7,.r 8]),(.pred,[.r 2,.r 3]),
+      (.u64,[.ptr 0,.len 0,.tmp .a0,.tmp .a1,.tmp .t64])]
+    code := (entry ++ body ++ [PtxInsn.ret]).toArray }
+
+private def racePolicy (threads stride : Nat) : PtxPolicy :=
+  ⟨"probe",threads,[⟨"out",true,"out",2^31,stride⟩],[(.u32,"param_a"),(.u32,"param_b")]⟩
+
+open Lean in
+run_cmd do
+  let always := PtxInsn.setp .eq .u32 (.r 3) (.imm 0) (.imm 0)
+  let when_ := fun r (n : Nat) => PtxInsn.setp .eq .u32 (.r 3) (.reg (.r r)) (.imm n)
+  let gid := PtxReg.r 0; let a := PtxReg.r 5; let cta := PtxReg.r 7; let tid := PtxReg.r 8
+  let set := fun r => [PtxInsn.alu .mov .u32 (.r 1) [.reg r]]
+  let const := fun (n : Nat) => [PtxInsn.alu .mov .u32 (.r 1) [.imm n]]
+  let op := fun o r (n : Nat) => [PtxInsn.alu o .u32 (.r 1) [.reg r,.imm n]]
+  let shl2 := [PtxInsn.alu .shl .b32 (.r 1) [.reg gid,.imm 2]]
+  let sum := fun r t => [PtxInsn.alu .addOp .u32 (.r 1) [.reg r,.reg t]]
+  let times := fun r t => [PtxInsn.alu .mul_lo .u32 (.r 1) [.reg r,.reg t]]
+  let plus := fun (n : Nat) => [PtxInsn.alu .addOp .u32 (.r 1) [.reg (.r 1),.imm n]]
+  let plusr := fun r => [PtxInsn.alu .addOp .u32 (.r 1) [.reg (.r 1),.reg r]]
+  let word := fun stride offset => addressed 0 (.r 1) stride offset ++ [PtxInsn.mem true .global .u32 (.tmp .a0) [gid]]
+  let bump := addressed 0 (.r 1) 4 0 ++ [PtxInsn.atom .add (.r 4) (.tmp .a0) [.imm 1]]
+  let w4 := word 4 0
+  -- (name, threads, stride, stores, accepted, groups for which every launch is race-free)
+  let cases : List (String × Nat × Nat × List (List PtxInsn × PtxInsn × List PtxInsn) × Bool × Nat) := [
+    ("out[gid]",64,4,[(set gid,always,w4)],true,2^20),
+    ("out[gid*4+c]",64,4,[0,1,2,3].map fun c => (shl2 ++ plus c,always,w4),true,2^20),
+    ("out[(ctaid*256+tid)*4+c]",256,4,[0,1,2,3].map fun c => (op .mul_lo gid 4 ++ plus c,always,w4),true,2^20),
+    ("out[a+gid]",64,4,[(sum a gid,always,w4)],true,2^20),
+    ("out[ctaid*a+tid]",64,4,[(times cta a ++ plusr tid,always,w4)],true,0),
+    ("out[ctaid*a+tid*2+c]",64,4,[0,1].map fun c => (times cta a ++ plusr tid ++ plusr tid ++ plus c,always,w4),true,0),
+    ("four fields of out[gid]",64,16,[0,4,8,12].map fun f => (set gid,always,word 16 f),true,2^20),
+    ("tid == 0: out[ctaid]",64,4,[(set cta,when_ 8 0,w4)],true,2^20),
+    ("tid == 0: out[ctaid*8+row]",64,4,[0,7].map fun c => (op .mul_lo cta 8 ++ plus c,when_ 8 0,w4),true,2^20),
+    ("tid == 0: out[ctaid*a+row]",64,4,[0,1].map fun c => (times cta a ++ plus c,when_ 8 0,w4),true,0),
+    ("gid == 0: out[0]",64,4,[(const 0,when_ 0 0,w4)],true,2^20),
+    ("modes that exclude each other",64,4,[(times cta a ++ plusr tid,when_ 6 77,w4),(op .addOp gid 1,when_ 6 78,w4)],true,0),
+    ("two planes of one group",64,4,[(set gid,when_ 7 0,w4),(op .addOp gid 64,when_ 7 0,w4)],true,0),
+    ("two planes that fit together or not at all",64,4,[
+      (op .addOp gid 64 ++ [.cvt .plain .u64 .u32 (.tmp .t64) (.reg (.r 1))] ++ set gid,
+        .setp .lt .u64 (.r 3) (.reg (.tmp .t64)) (.reg (.len 0)),w4),
+      (op .addOp gid 64,always,w4)],true,0),
+    ("atomic_add(out, 0, 1)",64,4,[(const 0,always,bump)],true,2^20),
+    ("out[0] = gid",64,4,[(const 0,always,w4)],false,0),
+    ("out[7] = gid",64,4,[(const 7,always,w4)],false,0),
+    ("out[ctaid]",64,4,[(set cta,always,w4)],false,0),
+    ("out[tid] over several groups",64,4,[(set tid,when_ 7 0,w4),(set tid,when_ 7 1,w4)],false,0),
+    ("out[gid & 3]",64,4,[([PtxInsn.alu .andOp .b32 (.r 1) [.reg gid,.imm 3]],always,w4)],false,0),
+    ("out[gid >> 1]",64,4,[(op .shr gid 1,always,w4)],false,0),
+    ("out[ctaid*32+tid]",64,4,[(op .mul_lo cta 32 ++ plusr tid,always,w4)],false,0),
+    ("out[ctaid+tid]",64,4,[(sum cta tid,always,w4)],false,0),
+    ("out[gid] and out[gid+1]",64,4,[(set gid,always,w4),(op .addOp gid 1,always,w4)],false,0),
+    ("out[gid] and out[gid+64]",64,4,[(set gid,always,w4),(op .addOp gid 64,always,w4)],false,0),
+    ("out[gid*4+c] with c = 4",64,4,[0,4].map fun c => (shl2 ++ plus c,always,w4),false,0),
+    ("tid == 0: out[0]",64,4,[(const 0,when_ 8 0,w4)],false,0),
+    ("ctaid == 0: out[0]",64,4,[(const 0,when_ 7 0,w4)],false,0),
+    ("tid == 0: out[ctaid*8+row] with row = 8",64,4,[0,8].map fun c => (op .mul_lo cta 8 ++ plus c,when_ 8 0,w4),false,0),
+    ("a race in one mode",64,4,[(set gid,when_ 6 77,w4),(const 0,when_ 6 78,w4)],false,0)]
+  for (what,threads,stride,writes,want,grid) in cases do
+    let m := raceWitness threads writes
+    let p := racePolicy threads stride
+    -- Safety holds in every case, so only the race check can reject.
+    unless (analyze m p).isSome do throwError "PTX race audit: {what} is not even memory safe"
+    unless certifyText (renderPtx m) p == (if want then some m else none) do
+      throwError "PTX race audit: {what} should be {if want then "accepted" else "rejected"}"
+    unless scattered m p == [] do throwError "PTX race audit: {what} was not checked"
+    unless raceStatic m p grid || grid == 0 do throwError "PTX race audit: {what} is disjoint up to {grid} groups"
+    if grid == 0 && raceStatic m p 3 then throwError "PTX race audit: {what} is not disjoint for all scalars"
+    let policy := racePolicy threads stride
+    if want then continue
+    let at3 := fun s => candidate policy [] [] 3 (2^28) s s
+    if [0,1,64,77,78].all fun s => raceOK m policy (at3 s) then
+      throwError "PTX race audit: {what} has no race"
+  -- One launch at a time: the stride scalar decides.
+  let m := raceWitness 64 [(times cta a ++ plusr tid,always,w4)]
+  let p := racePolicy 64 4
+  let at_ := fun blocks a => candidate p [] [("param_a",a)] blocks (2^28) 0 0
+  for (blocks,a,want) in [(3,64,true),(3,63,false),(1,0,true),(2,0,false),(1000,64,true),(2,2^32-64,true)] do
+    unless launchOK p (at_ blocks a) && raceOK m p (at_ blocks a) == want do
+      throwError "PTX race audit: stride {a} over {blocks} groups should be {want}"
+  logInfo m!"Passed {cases.length + 6} PTX write race checks"
+
+open Lean in
+run_cmd do
+  -- The other integer types the emitter prints, on words that wrap.
+  let u : Input := ⟨⟨1,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0⟩
+  let runs : List (Op × PtxType × List Nat × Nat) := [
+    (.mov,.s64,[2^64-1],2^64-1),(.addOp,.s64,[2^64-1,2],1),(.subOp,.s64,[1,3],2^64-2),
+    (.mul_lo,.s64,[2^64-3,5],2^64-15),(.mul_lo,.u64,[2^63+3,6],18),
+    (.addOp,.s32,[2^32-1,2],1),(.subOp,.s32,[1,3],2^32-2),(.mul_lo,.s32,[2^32-3,5],2^32-15),
+    (.notOp,.pred,[0],1),(.notOp,.pred,[1],0)]
+  for (op,ty,args,want) in runs do
+    let d := if ty == .pred then PtxReg.r 2 else if ty.bytes == 8 then .tmp .a0 else .r 1
+    let x := if ty == .pred then PtxReg.r 3 else if ty.bytes == 8 then .tmp .a1 else .r 0
+    let y := if ty.bytes == 8 then PtxReg.tmp .t64 else .r 4
+    let ins := PtxInsn.alu op ty d ([Arg.reg x,.reg y].take args.length)
+    unless decodeInsn ins.render == some ins do throwError "{op.text}.{ty.text} does not round-trip"
+    let regs : Regs := fun r => if r == x then args[0]! else (args[1]?).getD 0
+    let some (_,1,after) := advance u 0 regs (fun _ => 42) (lower (witness []) 0 ins)
+      | throwError "{op.text}.{ty.text} did not execute"
+    unless after d == want do throwError "wrong {op.text}.{ty.text} semantics: {after d}"
+  -- A little-endian word read byte by byte behind one check of its last byte.
+  let bytes := fun (checked : Nat) (offsets : List Nat) =>
+    [PtxInsn.alu .addOp .u64 (.tmp .a1) [.reg (.tmp .t64),.imm checked],
+      .setp .le .u64 (.r 2) (.reg (.tmp .a1)) (.reg (.len 0)),.bra (some (.negative (.r 2))) "$L_end"] ++
+    offsets.flatMap fun k => addressed 0 (.r 0) 1 k ++ [.mem false .global .u8 (.tmp .a0) [.r 1]]
+  for (checked,offsets,want) in [(4,[0,1,2,3],true),(2,[0,1],true),(4,[0,1,2,3,4],false),(3,[0,1,2,3],false)] do
+    let m := memoryWitness true (bytes checked offsets)
+    unless (certifyText (renderPtx m) (strided 1)).isSome == want do
+      throwError "PTX audit: bytes {offsets} after a check of {checked} should be {want}"
+  logInfo m!"Passed {runs.length + 4} PTX integer and byte load checks"
 
 open Lean in
 run_cmd do

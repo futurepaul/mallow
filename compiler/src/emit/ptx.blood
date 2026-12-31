@@ -816,7 +816,32 @@ priv fn emit_ptx_op(mut b: PtxBuilder, op: mallow.ir.IrOp, span: mallow.diag.Spa
                 ptx_err(mut b, span, "layout field load `${layout_name}.${field}` is unsupported in PTX emitter")
             }
         }
-        .LoadLe { .. } => return ptx_err(mut b, span, "unaligned little-endian slice loads are unsupported")
+        .LoadLe { dst, base, index, bytes } => {
+            if !(b.pr.vals[base.idx.to_u64()].ty is .Buffer { elem_label: "u8", elem_size: 1, .. }) {
+                return ptx_err(mut b, span, "unaligned little-endian slice loads are unsupported")
+            }
+            if bytes != 2 && bytes != 4 && bytes != 8 {
+                return ptx_err(mut b, span, "a little-endian load reads 2, 4 or 8 bytes")
+            }
+            // A wide PTX load traps on an unaligned address, so read single
+            // bytes. Lean proves the bound of every one of them.
+            let d = "%r${dst.idx}"
+            for k in 0..bytes {
+                emit_ptx_addr(mut b, "%p${base.idx}", index.idx, 1, k)
+                b.code.push(.Mem { write: false, space: "global", ty: "u8", addr: "%_a0", regs: "%_t0" })
+                let byte = if bytes == 8 {
+                    b.code.push(.Cvt { types: "u64.u32", dst: "%_t64", src: "%_t0" })
+                    "%_t64"
+                } else { "%_t0" }
+                let bits = if bytes == 8 { "b64" } else { "b32" }
+                if k == 0 {
+                    b.code.push(.Alu { op: "mov.$bits", dst: d.clone(), args: [byte.clone()] })
+                } else {
+                    b.code.push(.Alu { op: "shl.$bits", dst: byte.clone(), args: [byte.clone(), "${k * 8}"] })
+                    b.code.push(.Alu { op: "or.$bits", dst: d.clone(), args: [d.clone(), byte.clone()] })
+                }
+            }
+        }
         .LoadSlice { dst: reg, base, index, elem_size } | .StoreSlice { base, index, val: reg, elem_size } => {
             let .Some((et, esz)) = ptx_buf_elem_spec(b, base.idx, elem_size) else {
                 return ptx_err(mut b, span, "global access requires a buffer, vram or slice")

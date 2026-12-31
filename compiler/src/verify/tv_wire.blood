@@ -1,0 +1,287 @@
+namespace mallow.verify
+
+// MWT1 is a value graph, independent of physical locations and instruction
+// selection. Each edge snapshots the old value map before binding phis.
+priv struct TvGraph {
+    bytes: Vec<u8> = []
+    costs: Vec<u32> = []
+    visits: u32 = 0
+    valid: bool = true
+}
+
+priv fn tv_cost(g: TvGraph, id: u32) -> u32 {
+    g.costs.get_cloned(id.to_u64()) ?? 131073
+}
+
+priv fn tv_row(mut g: TvGraph, tag: u8, cost: u32) -> u32 {
+    let id = g.costs.len().to_u32()
+    if cost > 131072 || id >= 65536 { g.valid = false }
+    g.costs.push(std.num.min(cost, 131073u32))
+    g.bytes.push(tag)
+    id
+}
+
+priv fn tv_const(mut g: TvGraph, x: u64) -> u32 {
+    let id = tv_row(mut g, 0, 1)
+    g.bytes.push_u64_le(x)
+    id
+}
+
+priv fn tv_cast(mut g: TvGraph, x: u32, ty: mallow.ir.LangScalarTy) -> u32 {
+    if ty is .U64 | .I64 { return x }
+    let cost = tv_cost(g, x) + 1
+    let id = tv_row(mut g, 2, cost)
+    let tag: u8 = match ty {
+        .U8 => 0
+        .I8 => 1
+        .U16 => 2
+        .I16 => 3
+        .U32 => 4
+        .I32 => 5
+        .Bool => 8
+        _ => 255
+    }
+    g.bytes.push(tag)
+    g.bytes.push_u32_le(x)
+    id
+}
+
+priv fn tv_bin(mut g: TvGraph, op: u8, bits: u8, signed: bool, a: u32, b: u32) -> u32 {
+    let cost = tv_cost(g, a) + tv_cost(g, b) + 1
+    let id = tv_row(mut g, 4, cost)
+    g.bytes.push(op)
+    g.bytes.push(bits)
+    g.bytes.push(if signed { 1 } else { 0 })
+    g.bytes.push_u32_le(a)
+    g.bytes.push_u32_le(b)
+    id
+}
+
+priv fn tv_choose(mut g: TvGraph, c: u32, a: u32, b: u32) -> u32 {
+    let cost = tv_cost(g, c) + tv_cost(g, a) + tv_cost(g, b) + 1
+    let id = tv_row(mut g, 5, cost)
+    g.bytes.push_u32_le(c)
+    g.bytes.push_u32_le(a)
+    g.bytes.push_u32_le(b)
+    id
+}
+
+priv fn tv_binary(mut g: TvGraph, op: mallow.syntax.BinOp, a: u32, b: u32,
+    lt: mallow.ir.LangScalarTy, rt: mallow.ir.LangScalarTy, dst: mallow.ir.LangScalarTy) -> u32 {
+    let signed = mallow.ir.lang_is_signed_int(lt)
+    let resolved = mallow.ir.lang_resolve_op(mallow.ir.lang_bin_op(op), signed)
+    let tag: u8 = match resolved {
+        .Add => 0
+        .Sub => 1
+        .Mul => 2
+        .Div => 3
+        .Rem => 4
+        .BitAnd => 5
+        .BitOr => 6
+        .BitXor => 7
+        .Shl => 8
+        .Shr => 9
+        .Sar => 10
+        .Eq => 11
+        .Ne => 12
+        .Lt => 13
+        .Le => 14
+        .Gt => 15
+        .Ge => 16
+        .And => 17
+        .Or => 18
+        .Min | .Max => 255
+    }
+    // Comparisons have a bool destination. Their compute width comes from the operands.
+    let sign = (tag == 3 || tag == 4 || tag >= 11 && tag <= 16) && (signed || mallow.ir.lang_is_signed_int(rt))
+    let width: u8 = if tag >= 17 { 64 } else if tag >= 11 {
+        std.num.max(mallow.ir.lang_compute_bits(lt), mallow.ir.lang_compute_bits(rt)).to_u8()
+    } else { mallow.ir.lang_compute_bits(dst).to_u8() }
+    let z = tv_bin(mut g, tag, width, sign, a, b)
+    if width == 32 && mallow.ir.lang_is_signed_int(dst) { tv_cast(mut g, z, .I32) } else { z }
+}
+
+priv fn tv_follow(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
+    regs: Vec<u32>, edge: mallow.ir.IrEdge, depth: u32, forks: u32) -> Option<u32> {
+    let next = edge.to.idx.to_u64()
+    let bb = pr.blocks[next]
+    if bb.params.len() != edge.args.len() { return .None }
+    let incoming = regs.clone()
+    for i in 0..edge.args.len() {
+        let d = bb.params[i].idx.to_u64()
+        let src = edge.args[i].idx.to_u64()
+        let value = regs[src]
+        incoming[d] = if types[src] == types[d] { value } else { tv_cast(mut g, value, types[d]) }
+    }
+    tv_block(mut g, pr, types, move incoming, next, depth + 1, forks)
+}
+
+priv fn tv_block(mut g: TvGraph, pr: mallow.ir.IrProc, types: Vec<mallow.ir.LangScalarTy>,
+    move regs: Vec<u32>, block: u64, depth: u32, forks: u32) -> Option<u32> {
+    if depth.to_u64() >= pr.blocks.len() || depth >= 256 || forks > 10 || g.visits >= 4096 { return .None }
+    g.visits += 1
+    let bb = pr.blocks[block]
+    for oi in bb.op_start.to_u64()..(bb.op_start + bb.op_len).to_u64() {
+        if !g.valid { return .None }
+        let op = pr.ops[oi]
+        match op {
+            .Const { dst, value, .. } => {
+                let id = tv_const(mut g, value.to_u64())
+                regs[dst.idx.to_u64()] = tv_cast(mut g, id, types[dst.idx.to_u64()])
+            }
+            .Cast { dst, src, .. } | .Copy { dst, src } => {
+                let d = dst.idx.to_u64()
+                let s = src.idx.to_u64()
+                if types[d] == types[s] { regs[d] = regs[s] }
+                else if op is .Copy { .. } && types[d] is .Bool && mallow.ir.lang_narrows_copy(types[d], types[s]) {
+                    let one = tv_const(mut g, 1)
+                    regs[d] = tv_bin(mut g, 5, 64, false, regs[s], one)
+                } else { regs[d] = tv_cast(mut g, regs[s], types[d]) }
+            }
+            .BinOp { dst, op: bop, lhs, rhs } => {
+                let l = lhs.idx.to_u64()
+                let r = rhs.idx.to_u64()
+                let d = dst.idx.to_u64()
+                regs[d] = tv_binary(mut g, bop, regs[l], regs[r], types[l], types[r], types[d])
+            }
+            .UnOp { dst, op: un, operand } => {
+                let d = dst.idx.to_u64()
+                let x = regs[operand.idx.to_u64()]
+                let ty = types[d]
+                let bits = mallow.ir.lang_compute_bits(ty).to_u8()
+                let z = match un {
+                    .Neg => {
+                        let zero = tv_const(mut g, 0)
+                        tv_bin(mut g, 1, bits, false, zero, x)
+                    }
+                    .BitNot if ty is .Bool => {
+                        let one = tv_const(mut g, 1)
+                        tv_bin(mut g, 7, 32, false, x, one)
+                    }
+                    .BitNot => {
+                        let cost = tv_cost(g, x) + 1
+                        let id = tv_row(mut g, 3, cost)
+                        g.bytes.push_u32_le(x)
+                        id
+                    }
+                    .Not => {
+                        let zero = tv_const(mut g, 0)
+                        tv_bin(mut g, 11, 64, false, x, zero)
+                    }
+                    .AddrOf => return .None
+                }
+                regs[d] = if un is .Not || ty is .Bool && un is .BitNot { z } else { tv_cast(mut g, z, ty) }
+            }
+            .SlotStore { slot, val } => {
+                regs[types.len() + slot.idx.to_u64()] = regs[val.idx.to_u64()]
+            }
+            .SlotLoad { dst, slot } => {
+                let id = regs[types.len() + slot.idx.to_u64()]
+                if id == std.u32.MAX { return .None }
+                regs[dst.idx.to_u64()] = id
+            }
+            .Select { dst, cond, true_val, false_val } => {
+                regs[dst.idx.to_u64()] = tv_choose(mut g, regs[cond.idx.to_u64()],
+                    regs[true_val.idx.to_u64()], regs[false_val.idx.to_u64()])
+            }
+            .Call { dst: .Some(dst), callee, args } if args.len() == 2 &&
+                (callee == "max" || callee == "min" || callee == "max_u64" || callee == "min_u64") => {
+                let l = args[0].idx.to_u64()
+                let r = args[1].idx.to_u64()
+                let cmp: mallow.syntax.BinOp = if callee.starts_with("min") { .Gt } else { .Lt }
+                let c = tv_binary(mut g, cmp, regs[l], regs[r], types[l], types[r], .Bool)
+                regs[dst.idx.to_u64()] = tv_choose(mut g, c, regs[r], regs[l])
+            }
+            .CheckAssert { is_static: true, .. } => {}
+            .Return { value: .Some(x) } => return .Some(regs[x.idx.to_u64()])
+            _ => return .None
+        }
+    }
+    let yes: Option<u64> = .None
+    let no: Option<u64> = .None
+    for i in 0..pr.edges.len() {
+        let edge = pr.edges[i]
+        if edge.from.idx.to_u64() != block { continue }
+        match edge.kind {
+            .Uncond | .Fallthrough => return tv_follow(mut g, pr, types, regs, edge, depth, forks)
+            .CondTrue(_) => yes = .Some(i)
+            .CondFalse(_) => no = .Some(i)
+        }
+    }
+    let .Some(t) = yes else { return .None }
+    let .Some(f) = no else { return .None }
+    let .CondTrue(cond) = pr.edges[t].kind else { return .None }
+    if pr.edges[f].kind != .CondFalse(cond) { return .None }
+    let .Some(x) = tv_follow(mut g, pr, types, regs, pr.edges[t], depth, forks + 1) else { return .None }
+    let .Some(y) = tv_follow(mut g, pr, types, regs, pr.edges[f], depth, forks + 1) else { return .None }
+    .Some(tv_choose(mut g, regs[cond.idx.to_u64()], x, y))
+}
+
+priv fn tv_proc(mut out: Vec<u8>, pr: mallow.ir.IrProc, name: str) -> bool {
+    if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block ||
+        pr.abi_params.len() > 256 || pr.ops.len() > 1024 || pr.blocks.is_empty() { return false }
+    let .Some(result) = pr.ret_ty.lang_ty() else { return false }
+    if mallow.ir.lang_is_float(result) { return false }
+    let types: Vec<mallow.ir.LangScalarTy> = []
+    for v in pr.vals {
+        let .Some(ty) = v.ty.lang_ty() else { return false }
+        if mallow.ir.lang_is_float(ty) { return false }
+        types.push(ty)
+    }
+    for slot in pr.slots {
+        if slot.is_shared || !(slot.ty is .Prim(.U64) | .Prim(.I64)) { return false }
+    }
+    let g = TvGraph {}
+    let regs = Vec.filled(types.len() + pr.slots.len(), std.u32.MAX)
+    for i in 0..pr.abi_params.len() {
+        let d = pr.abi_params[i].val.idx.to_u64()
+        let id = tv_row(mut g, 1, 1)
+        g.bytes.push(i.to_u8())
+        let raw = if types[d] is .Bool { tv_cast(mut g, id, .U8) } else { id }
+        regs[d] = tv_cast(mut g, raw, types[d])
+    }
+    let .Some(root) = tv_block(mut g, pr, types, move regs, 0, 0, 0) else { return false }
+    if !g.valid || root == std.u32.MAX { return false }
+    out.push_u32_le(name.len().to_u32())
+    for i in 0..name.len() { out.push(name.byte(i)) }
+    out.push_u32_le(g.costs.len().to_u32())
+    for b in g.bytes { out.push(b) }
+    out.push_u32_le(root)
+    true
+}
+
+priv fn tv_header() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x3154574d)
+    out.push_u64_le(mallow.ir.LANG_SCHEMA_FINGERPRINT)
+    out.push_u32_le(0)
+    out
+}
+
+priv fn tv_finish(mut out: Vec<u8>, count: u32) {
+    for i in 0..4 { out[12 + i] = (count >> (i * 8).to_u32()).to_u8() }
+}
+
+pub fn tv_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
+    let out = tv_header()
+    let count: u32 = 0
+    for pr in ir.procs {
+        if tv_proc(mut out, pr, pr.name) { count += 1 }
+    }
+    tv_finish(mut out, count)
+    out
+}
+
+priv fn tv_workspace(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u8> {
+    let pending = policy_modules(modules, root)
+    let out = tv_header()
+    let count: u32 = 0
+    for i in 0..pending.len() {
+        for pr in modules[pending[i]].ir.procs {
+            let name = if pending.len() == 1 || pr.is_export { pr.name.clone() } else { "m$i.${pr.name}" }
+            if tv_proc(mut out, pr, name) { count += 1 }
+        }
+    }
+    tv_finish(mut out, count)
+    out
+}

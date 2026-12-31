@@ -811,6 +811,13 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
             let policy = mallow.verify.public_policy_wire(res.ir)
             match mallow.emit.certify_with_policy(res.ir, xm, policy, mode) {
                 .Ok(crep) => {
+                    if mode is .Inproc {
+                        let status = mallow.verify.validate_report_tv(mallow.verify.tv_wire(res.ir), policy, crep)
+                        if !(status is .Ok) {
+                            std.sys.Stdio.eprintln("error[E0701]: ${mallow.verify.mach_check_error(status)}")
+                            return 1
+                        }
+                    }
                     write_stdout("LEAN CERTIFIED (${crep.certified_procs.len()} safe proc(s), ${crep.skipped_unsafe.len()} unsafe skipped)\n")
                     if !crep.lean_stdout.is_empty() {
                         write_stdout(crep.lean_stdout)
@@ -1244,7 +1251,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.En
         if has_unsafe {
             std.sys.Stdio.eprintln("note: unsafe boundary in '$path' or its imports — unsafe procedures and <Unsafe> blocks are outside Lean certification")
         }
-        let checked = match mallow.verify.check_build_x86(ws.modules, xm) {
+        let checked = match mallow.verify.check_build_with_tv(ws.modules, xm, eff_emit == "elf") {
             .Err(e) => {
                 std.sys.Stdio.eprintln("error[E0701]: MachCheck failed for '$path': ${e.message}")
                 return 1

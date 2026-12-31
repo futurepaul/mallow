@@ -173,3 +173,27 @@ uint64_t mw_cert_decode_mach_stream(const uint8_t *data, size_t len) {
     if (!checker_ready()) return INIT_ERROR;
     return mw_lean_decode_mach_stream(copy_bytes(data, len));
 }
+
+extern uint32_t mw_lean_check_x86_tv(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg);
+extern lean_obj_res mw_lean_explain_x86_tv(lean_obj_arg, lean_obj_arg, lean_obj_arg, lean_obj_arg);
+
+uint32_t mw_cert_check_x86_tv(const uint8_t *tv, size_t tv_len,
+                              const uint8_t *policy, size_t policy_len,
+                              const uint8_t *wire, size_t wire_len,
+                              const uint8_t *elf, size_t elf_len) {
+    error_len = 0;
+    const size_t limit = 128u * 1024u * 1024u;
+    if (tv_len > limit || policy_len > limit || wire_len > limit || elf_len > limit)
+        return LIMIT_EXCEEDED;
+    if (!tv || !tv_len) return missing_input("missing MWT1");
+    if (!policy || !policy_len) return missing_input("missing policy");
+    if (!wire || !wire_len) return missing_input("missing certificate");
+    if (!elf || !elf_len) return missing_input("missing object bytes");
+    if (!checker_ready()) return INIT_ERROR;
+    uint32_t status = mw_lean_check_x86_tv(copy_bytes(tv, tv_len), copy_bytes(policy, policy_len),
+                                          copy_bytes(wire, wire_len), copy_bytes(elf, elf_len));
+    if (status != OK)
+        save_error(mw_lean_explain_x86_tv(copy_bytes(tv, tv_len), copy_bytes(policy, policy_len),
+                                          copy_bytes(wire, wire_len), copy_bytes(elf, elf_len)));
+    return status;
+}

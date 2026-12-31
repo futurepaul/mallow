@@ -1,0 +1,75 @@
+import Lean
+import MallowCert.TvFfi
+
+open MallowCert MallowCert.Tv
+
+private def mix (op : TvBinOp) : TvIrProc :=
+  .bin op .w64 .unsigned (.cast .u32 (.param 0)) (.param 1)
+
+private def mixedCode (op : AluOp) (w : Width) : Array Insn :=
+  #[.movReg .w32 .rdi .rdi, .aluReg op w .rdi .rsi, .movReg .w64 .rax .rdi, .ret]
+
+#guard tvCheckProc (mix .bitOr) (mixedCode .or .w64)
+#guard tvCheckProc (mix .bitXor) (mixedCode .xor .w64)
+#guard !tvCheckProc (mix .bitOr) (mixedCode .or .w32)
+#guard !tvCheckProc (mix .bitXor) (mixedCode .xor .w32)
+
+private def plus : TvIrProc := .bin .add .w64 .unsigned (.param 0) (.param 1)
+#guard tvCheckProc plus #[.movReg .w64 .rax .rsi, .aluReg .add .w64 .rax .rdi, .ret]
+#guard !tvCheckProc plus #[.movReg .w64 .rax .rdi, .aluReg .add .w64 .rax .rdi, .ret]
+#guard tvCheckProc plus #[.lea .w64 .rax {base := some .rdi, index := some .rsi}, .ret]
+#guard tvCheckProc plus #[.stackStore .rdi 0 true, .stackLoad .rax 0 true, .aluReg .add .w64 .rax .rsi, .ret]
+#guard tvCheckProc (.cast .i8 (.param 0)) #[.movsxReg .w64 .w8 .rax .rdi, .ret]
+#guard tvCheckProc (.cast .u8 (.param 0)) #[.movzxReg .w32 .w8 .rax .rdi, .ret]
+#guard !tvCheckProc (.cast .i8 (.param 0)) #[.movzxReg .w32 .w8 .rax .rdi, .ret]
+#guard !tvCheckProc (.bin .add .w64 .unsigned (.param 0) (.const 1))
+  #[.movReg .w64 .rax .rdi, .aluImm .add .w64 .rax 2, .ret]
+#guard !tvCheckProc (.bin .sar .w64 .unsigned (.param 0) (.const 3))
+  #[.movReg .w64 .rax .rdi, .aluImm .shr .w64 .rax 3, .ret]
+private def smaller : TvIrProc :=
+  .branch (.bin .lt .w64 .unsigned (.param 0) (.param 1)) (.param 0) (.param 1)
+#guard tvCheckProc smaller #[.cmpReg .w64 .rdi .rsi, .movReg .w64 .rax .rdi, .cmovReg .geU .w64 .rax .rsi, .ret]
+#guard tvCheckProc smaller #[.cmpReg .w64 .rdi .rsi, .jcc .geU 4, .movReg .w64 .rax .rdi,
+  .jmp 5, .movReg .w64 .rax .rsi, .ret]
+#guard tvCheckProc (.bin .add .w64 .unsigned
+    (.bin .add .w64 .unsigned (.param 0) (.bin .shl .w64 .unsigned (.param 1) (.const 2))) (.const 3))
+  #[.lea .w64 .rax {base := some .rdi, index := some .rsi, scale := 4, disp := 3}, .ret]
+#guard tvCheckProc (.bin .mul .w64 .unsigned (.param 0) (.param 1))
+  #[.movReg .w64 .rax .rdi, .mul .w64 .rsi, .ret]
+private def isLess : TvIrProc := .bin .lt .w64 .unsigned (.param 0) (.param 1)
+#guard tvCheckProc isLess #[.cmpReg .w64 .rdi .rsi, .movImm .w32 .rax 0, .setcc .rax .ltU, .ret]
+#guard tvCheckProc isLess #[.cmpReg .w64 .rdi .rsi, .setcc .rax .ltU, .movzxReg .w32 .w8 .rax .rax, .ret]
+#guard !tvCheckProc isLess #[.cmpReg .w64 .rdi .rsi, .setcc .rax .ltU, .ret]
+#guard (decodeTvModule .empty).isNone
+open Lean in
+run_cmd do
+  let env ← getEnv
+  let mut native : NameSet := {}
+  let mut thms := #[]
+  let mut core := 0
+  let mut checks := 0
+  for (name, ci) in env.constants do
+    let some idx := env.getModuleIdxFor? name | continue
+    let own := [`MallowCert.Tv, `MallowCert.TvFfi].contains env.header.moduleNames[idx.toNat]!
+    unless own || (`MallowCert).isPrefixOf (privateToUserName name) do continue
+    if let .axiomInfo ai := ci then
+      let id := privateToUserName name
+      unless !ai.isUnsafe && id.getPrefix.getString! == "bv_decide" &&
+          id.getPrefix.getPrefix.getString! == "_native" && id.getString!.startsWith "ax_" &&
+          ai.type.isAppOfArity ``Eq 3 && ai.type.getAppArgs[0]! == mkConst ``Bool &&
+          ai.type.getAppArgs[1]!.isAppOfArity ``Std.Tactic.BVDecide.Reflect.verifyBVExpr 2 &&
+          ai.type.appArg! == mkConst ``Bool.true do
+        throwError "Unexpected Tv axiom {name}"
+      native := native.insert name
+      if own then checks := checks + 1
+    unless own do continue
+    if ci.isTheorem then
+      thms := thms.push name
+      if env.header.moduleNames[idx.toNat]! == `MallowCert.Tv then core := core + 1
+    if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
+      throwError "Incomplete Tv declaration {name}"
+  for name in thms do
+    for ax in ← collectAxioms name do
+      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax || native.contains ax do
+        throwError "{name} depends on forbidden axiom {ax}"
+  logInfo m!"Audited {thms.size} Tv theorems ({core} in Tv.lean), {checks} native bv_decide checks, 0 unexpected axioms, 0 forbidden axioms, 0 sorry"

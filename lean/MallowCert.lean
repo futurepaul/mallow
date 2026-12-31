@@ -8,3 +8,4 @@ import MallowCert.Object
 import MallowCert.Arm64Ffi
 import MallowCert.WasmFfi
 import MallowCert.PtxFfi
+import MallowCert.TvFfi

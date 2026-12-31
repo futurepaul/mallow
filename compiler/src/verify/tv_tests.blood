@@ -1,0 +1,183 @@
+namespace mallow.verify
+
+priv fn tv_positive(src: str, expected: u32) needs { MwCert, std.sys.Stdio }
+    fails { mallow.emit.X86LowerError, mallow.emit.CertError, mallow.emit.ElfEmitError } {
+    let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    if !c.diags.is_empty() { std.sys.Stdio.eprintln(mallow.diag.format_diags(c.diags, "tv", src)) }
+    assert c.diags.is_empty()
+    let v = verify_module(c.ir, VerifyConfig.default())
+    if !v.diags.is_empty() { std.sys.Stdio.eprintln(mallow.diag.format_diags(v.diags, "tv", src)) }
+    assert v.diags.is_empty()
+    let tv = tv_wire(c.ir)
+    assert tv[12].to_u32() == expected
+    let policy = public_policy_wire(c.ir)
+    let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+    let cert = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+    let elf = mallow.emit.emit_x86_elf64(xm)?
+    assert check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+    let status = check_x86_tv_inproc(tv, policy, cert.cert_wire, elf)
+    if !(status is .Ok) { std.sys.Stdio.eprintln(mach_check_error(status)) }
+    assert status is .Ok
+    let wrong_schema = tv.clone()
+    wrong_schema[4] ^= 1
+    assert check_x86_tv_inproc(wrong_schema, policy, cert.cert_wire, elf) is .ParseError
+    let extra = tv.clone()
+    extra.push(0)
+    assert check_x86_tv_inproc(extra, policy, cert.cert_wire, elf) is .ParseError
+    assert check_x86_tv_inproc(tv.view_of()[0..tv.len() - 1], policy, cert.cert_wire, elf) is .ParseError
+}
+
+test "TV emits an empty MWT1 for memory procedures" {
+    provide { std.sys.Host, MwCert } {
+        tv_positive("""
+            target x86_64;
+            export proc first(xs:slice<u8>)->u8 {
+                if xs.len > 0 { return xs[0]; }
+                return 0;
+            }
+            """, 0)?
+    }
+}
+
+test "TV checks mixed widths and Paeth including early returns" {
+    provide { std.sys.Host, MwCert } {
+        tv_positive(std.sys.Fs.read_text("../tests/corpus/mixed_width.mlw")?, 9)?
+        tv_positive(std.sys.Fs.read_text("../examples/paeth_select.mlw")?, 2)?
+        tv_positive(std.sys.Fs.read_text("../tests/corpus/scalar_select.mlw")?, 7)?
+    }
+}
+
+test "TV checks scalar arithmetic, both shift directions and division" {
+    provide { std.sys.Host, MwCert } {
+        for ty in ["u32", "u64", "i32", "i64"] {
+            let src = """
+                target x86_64;
+                export proc quotient(x:$ty)->$ty { return x / 3; }
+                export proc remainder(x:$ty)->$ty { return x % 3; }
+                export proc shift(x:$ty)->$ty { return (x << 2) >> 3; }
+                export proc math(x:$ty,y:$ty)->$ty { return (x - y) * (x + 9); }
+                """
+            tv_positive(src, 4)?
+        }
+    }
+}
+
+test "TV checks casts, compound updates, diamond branches and caller arguments" {
+    provide { std.sys.Host, MwCert } {
+        tv_positive("""
+            target x86_64(+bmi2);
+            export proc invert(x:bool)->bool { return ~x; }
+            export proc negative(x:bool)->bool { return !x; }
+            export proc less(x:i32,y:i32)->bool { return x < y; }
+            export proc same(x:u32,y:u32)->bool { return x == y; }
+            export proc local(x:u64)->u64 { slot t:u64 = x; t = t + 5; return t; }
+            export proc dynamic(x:u64,y:u64)->u64 { return x >> y; }
+            export proc cast_i8(x:i64)->i8 { return i8(x); }
+            export proc cast_i16(x:i64)->i16 { return i16(x); }
+            export proc cast8(x:i8)->i64 { return i64(x); }
+            export proc cast16(x:i16)->i32 { return i32(x); }
+            export proc cast32(x:u32)->u8 { return u8(x); }
+            export proc cast64(x:u64)->u16 { return u16(x); }
+            export proc update(x:u64,y:u64)->u64 {
+                lease z:u64 = x;
+                z += y; z -= 4; z &= 255; z |= 8; z ^= y;
+                if z < x { z = z + 3; } else { z = z - 5; }
+                return z;
+            }
+            export proc many(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64)->u64 {
+                return ((a+b)*(c+d)) ^ ((e+f)*(g+h));
+            }
+            """, 14)?
+    }
+}
+
+priv fn tv_reject(src: str, name: str, move body: Vec<mallow.isa.MachInsn>) needs { MwCert, std.sys.Stdio }
+    fails { mallow.emit.X86LowerError, mallow.emit.CertError, mallow.emit.ElfEmitError } {
+    let c = mallow.ir.compile_to_ir("target x86_64; export proc $name$src", .None)
+    assert c.diags.is_empty()
+    let tv = tv_wire(c.ir)
+    assert tv[12] == 1
+    let policy = public_policy_wire(c.ir)
+    let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+    xm.procs[0].body = .Safe(move body)
+    let cert = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
+    let elf = mallow.emit.emit_x86_elf64(xm)?
+    assert check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
+    let status = check_x86_tv_inproc(tv, policy, cert.cert_wire, elf)
+    assert status is .Rejected
+    let err = mach_check_error(status)
+    std.sys.Stdio.eprintln(err)
+    assert err == "Rejected by Lean: x86_64 translation validation: proc '$name': return value mismatch between source IR and emitted machine code"
+    if name == "f_or" {
+        elf[640] ^= 1
+        let corrupt = check_x86_tv_inproc(tv, policy, cert.cert_wire, elf)
+        assert corrupt is .Rejected
+        let message = mach_check_error(corrupt)
+        std.sys.Stdio.eprintln(message)
+        assert message == "Rejected by Lean: ELF correspondence: .text proc 'f_or', PC 0, byte +0 (file byte 640)"
+    }
+}
+
+test "TV rejects memory-safe wrong arithmetic and authenticates ELF bytes" {
+    provide { std.sys.Host, MwCert } {
+        let mov: mallow.isa.MachInsn = .MovReg { w: .W64, dst: .Rax, src: .Rdi }
+        let narrow: mallow.isa.MachInsn = .MovReg { w: .W32, dst: .Rdi, src: .Rdi }
+        tv_reject("(a:u32,b:u64)->u64 { return a | b; }", "f_or",
+            [narrow.clone(), .AluReg { op: .Or, w: .W32, dst: .Rdi, src: .Rsi }, mov.clone(), .Ret])?
+        tv_reject("(a:u32,b:u64)->u64 { return a ^ b; }", "f_xor",
+            [narrow, .AluReg { op: .Xor, w: .W32, dst: .Rdi, src: .Rsi }, mov.clone(), .Ret])?
+        tv_reject("(x:i64)->i64 { return x >> 3; }", "f_sar",
+            [mov.clone(), .AluImm { op: .Shr, w: .W64, dst: .Rax, imm: 3 }, .Ret])?
+        tv_reject("(x:i8)->i64 { return i64(x); }", "f_sext",
+            [.MovzxReg { dst_w: .W32, src_w: .W8, dst: .Rax, src: .Rdi }, .Ret])?
+        tv_reject("(a:u64,b:u64)->u64 { return a+b; }", "f_reg",
+            [mov.clone(), .AluReg { op: .Add, w: .W64, dst: .Rax, src: .Rdi }, .Ret])?
+        tv_reject("(x:u64)->u64 { return x+1; }", "f_imm",
+            [mov, .AluImm { op: .Add, w: .W64, dst: .Rax, imm: 2 }, .Ret])?
+    }
+}
+
+test "TV covers every eligible procedure in the top-level x86 corpus" {
+    provide { std.sys.Host, MwCert } {
+        let count: u32 = 0
+        for entry in std.sys.Fs.list("../tests/corpus")? {
+            if !entry.name.ends_with(".mlw") { continue }
+            let path = std.path.join("../tests/corpus", entry.name)
+            let src = std.sys.Fs.read_text(path)?
+            let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+            if !c.diags.is_empty() || c.ir.index.has_gpu_target { continue }
+            let tv = tv_wire(c.ir)
+            if tv.len() == 16 { continue }
+            let n = tv[12].to_u32()
+            tv_positive(src, n)?
+            count += n
+        }
+        assert count >= 18
+    }
+}
+
+test "TV follows register allocator spills and restores" {
+    provide { std.sys.Host, MwCert } {
+        let src = """
+            target x86_64;
+            export proc pressure(x:u64, y:u64) -> u64 {
+                lease a:u64 = x + 1; lease b:u64 = x + 2;
+                lease c:u64 = x + 3; lease d:u64 = x + 4;
+                lease e:u64 = x + 5; lease f:u64 = x + 6;
+                lease g:u64 = x + 7; lease h:u64 = x + 8;
+                lease i:u64 = x + 9; lease j:u64 = x + 10;
+                lease k:u64 = x + 11; lease l:u64 = x + 12;
+                lease m:u64 = x + 13; lease n:u64 = x + 14;
+                lease o:u64 = x + 15; lease p:u64 = x + 16;
+                return (a*b + c*d + e*f + g*h) ^ (i*j + k*l + m*n + o*p) ^ y;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+        let .Safe(body) = xm.procs[0].body else { assert false; return }
+        assert body.any({ ins => ins is .StackStore { is_push: false, .. } })
+        assert body.any({ ins => ins is .StackLoad { is_pop: false, .. } })
+        tv_positive(src, 1)?
+    }
+}

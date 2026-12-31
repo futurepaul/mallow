@@ -119,9 +119,6 @@ priv fn count_leading_closes(code: str) -> u32 {
         } else if bs[i] == '}' || bs[i] == ')' || bs[i] == ']' {
             closes += 1
             i += 1
-        } else if bs[i] == '<' && i + 1 < n && bs[i + 1] == '/' {
-            closes += 1
-            break
         } else {
             break
         }
@@ -157,38 +154,6 @@ priv fn count_block_deltas(code: str) -> (u32, u32) {
             opens += 1
         } else if b == '}' || b == ')' || b == ']' {
             closes += 1
-        } else if b == '<' && i + 1 < n {
-            let nxt = bs[i + 1]
-            if nxt == '/' {
-                closes += 1
-            } else if nxt >= 'A' && nxt <= 'Z' {
-                // Only count as block open if NOT self-closing `/>` and NOT type generic like `<Node>`
-                let j = i + 1
-                let is_type_or_self = false
-                let closed_gt = false
-                while j < n {
-                    if bs[j] == '/' && j + 1 < n && bs[j + 1] == '>' {
-                        is_type_or_self = true
-                        closed_gt = true
-                        break
-                    }
-                    if bs[j] == '>' {
-                        // Distinguish JSX `<Comp ...>` (at start of line or after space) from `ptr<Node>`
-                        if i > 0 {
-                            let prev = bs[i - 1]
-                            if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || prev == '_' {
-                                is_type_or_self = true
-                            }
-                        }
-                        closed_gt = true
-                        break
-                    }
-                    j += 1
-                }
-                if closed_gt && !is_type_or_self {
-                    opens += 1
-                }
-            }
         }
         i += 1
     }
@@ -416,18 +381,6 @@ pub fn format_module(m: Module) -> str {
             fmt_type(m, rt, mut out)
         }
         out.push(";\n")
-    }
-
-    // Component declarations
-    for comp in m.components {
-        if !out.is_empty() { out.push("\n") }
-        out.push("component ")
-        out.push(comp.name)
-        out.push("(")
-        out.push(std.text.join(comp.params, ", "))
-        out.push(")")
-        fmt_block(m, comp.body, 0, mut out)
-        out.push("\n")
     }
 
     // Procedure declarations
@@ -818,28 +771,10 @@ priv fn fmt_stmt(m: Module, sid: StmtId, depth: u32, mut out: str) {
             push_indent(depth, mut out)
             out.push("}\n")
         }
-        .Jsx { tag, attrs, children } => {
-            out.push("<")
-            out.push(tag)
-            for a in attrs {
-                out.push(" ")
-                out.push(a.name)
-                out.push("={")
-                fmt_expr(m, a.value, mut out)
-                out.push("}")
-            }
-            if children.is_empty() {
-                out.push(" />\n")
-            } else {
-                out.push(">\n")
-                for c in children {
-                    fmt_stmt(m, c, depth + 1, mut out)
-                }
-                push_indent(depth, mut out)
-                out.push("</")
-                out.push(tag)
-                out.push(">\n")
-            }
+        .Unsafe { body } => {
+            out.push("unsafe")
+            fmt_block(m, body, depth, mut out)
+            out.push("\n")
         }
         .Asm { mnemonic, operands } => {
             out.push(mnemonic)

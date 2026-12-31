@@ -1,9 +1,8 @@
 // examples/wasm_demo.mlw
 // Proves Mallow's "learn once, write anywhere" + Zig-style Wasm bootstrap target!
-// Shares `layout`, `offsetof`, `law`, and `<Component>` templates across x86-64 and Wasm32.
+// Shares `layout`, `offsetof`, `law`, and `inline proc` helpers across x86-64 and Wasm32.
 
 target wasm32;
-import "../std/std.wasm32.mlw";
 
 layout WasmArena {
   base: u32,
@@ -18,10 +17,9 @@ law wasm_arena_layout {
     && offsetof(WasmArena, cap)  == 8
 }
 
-// Reusable component for power-of-two round-up!
-component WasmAlignUp32(dst, align) {
-  dst += align - 1;
-  dst &= ~(align - 1);
+// Rounds up to a power of two, wrapping at 2^32.
+inline proc align_up(v: u32, const align: u32) -> u32 {
+  return (v + (align - 1)) & ~(align - 1);
 }
 
 export proc arena_init_wasm(arena_ptr: mut ptr<WasmArena>, base: u32, cap: u32) {
@@ -33,8 +31,7 @@ export proc arena_init_wasm(arena_ptr: mut ptr<WasmArena>, base: u32, cap: u32) 
 
 // Checked bump allocation inside Wasm linear memory (with overflow + cap guard!)
 export proc arena_alloc_wasm(arena_ptr: mut ptr<WasmArena>, size: u32) -> u32 {
-  lease aligned_used: u32 = arena_ptr.used;
-  <WasmAlignUp32 dst={aligned_used} align={8} />
+  lease aligned_used: u32 = align_up(arena_ptr.used, 8);
   lease next_used: u32 = aligned_used + size;
 
   // Overflow check: next_used < aligned_used => OOM (0)

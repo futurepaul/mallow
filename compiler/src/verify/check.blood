@@ -1277,7 +1277,7 @@ pub fn step_op(
         .GpuSubmit { kernel, args, .. } => {
             if check_mode {
                 if st.ymm_live {
-                    diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans `<GpuDispatch>` without `vzeroupper`"))
+                    diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans `gpu_dispatch` without `vzeroupper`"))
                 }
                 check_arg_aliasing(st, args, span, mut diags)
                 if idx.proc_by_name.get_cloned(kernel) is .Some(ki) {
@@ -1308,7 +1308,7 @@ pub fn step_op(
         }
         .GpuWait => {
             if check_mode && st.ymm_live {
-                diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans `<GpuWait />` without `vzeroupper`"))
+                diags.push(mallow.diag.Diag.at("E0324", span, "live wide vector state spans `gpu_wait` without `vzeroupper`"))
             }
             st.in_flight.wait_gpu()
         }
@@ -2697,7 +2697,7 @@ priv fn check_call_args(
     }
 }
 
-/// Strict safe inline-asm rules outside `<Unsafe>` (P0-7 `e01..e03,c12` & P1-2 `g08,g18`):
+/// Strict safe inline-asm rules outside `unsafe { }` (P0-7 `e01..e03,c12` & P1-2 `g08,g18`):
 /// - Reject ANY raw `[...]` memory operand (typed SIMD memory ops already lowered to `SimdLoad`/`SimdStore`!)
 /// - Reject raw x86 `div`/`idiv` (unverified `#DE` trap & implicit `rax`/`rdx` clobber)
 /// - Reject writing callee-saved registers (`rbx`/`rbp`/`r12..r15`/`rsp`, `x19..x30`/`sp`) or ANY raw physical GPR!
@@ -2713,7 +2713,7 @@ priv fn check_safe_raw_asm_strict(
             diags.push(mallow.diag.Diag.with_help(
                 "E0302",
                 span,
-                "raw memory operand '$op_s' in safe inline asm '$mnem' is forbidden outside `<Unsafe>`",
+                "raw memory operand '$op_s' in safe inline asm '$mnem' is forbidden outside `unsafe { }`",
                 "use verified slice/pool/layout/buffer indexing or typed SIMD vector ops (`vmovdqu`/`vmovdqa`)"
             ))
             break
@@ -2724,7 +2724,7 @@ priv fn check_safe_raw_asm_strict(
             diags.push(mallow.diag.Diag.at(
                 "E0302",
                 span,
-                "raw x86 '$mnem' is forbidden in safe proc outside `<Unsafe>` (untracked `rax`/`rdx` clobber / `#DE` hazard)"
+                "raw x86 '$mnem' is forbidden in safe proc outside `unsafe { }` (untracked `rax`/`rdx` clobber / `#DE` hazard)"
             ))
             return
         }
@@ -2737,13 +2737,13 @@ priv fn check_safe_raw_asm_strict(
                     diags.push(mallow.diag.Diag.at(
                         "E0355",
                         span,
-                        "safe inline asm '$mnem' cannot write callee-saved or stack register '$op0' outside `<Unsafe>`"
+                        "safe inline asm '$mnem' cannot write callee-saved or stack register '$op0' outside `unsafe { }`"
                     ))
                 } else {
                     diags.push(mallow.diag.Diag.at(
                         "E0302",
                         span,
-                        "raw physical GPR write to '$op0' in safe inline asm '$mnem' is forbidden outside `<Unsafe>`"
+                        "raw physical GPR write to '$op0' in safe inline asm '$mnem' is forbidden outside `unsafe { }`"
                     ))
                 }
             }
@@ -2755,13 +2755,13 @@ priv fn check_safe_raw_asm_strict(
                     diags.push(mallow.diag.Diag.at(
                         "E0355",
                         span,
-                        "safe inline asm 'xchg' cannot write callee-saved or stack register '$op1' outside `<Unsafe>`"
+                        "safe inline asm 'xchg' cannot write callee-saved or stack register '$op1' outside `unsafe { }`"
                     ))
                 } else {
                     diags.push(mallow.diag.Diag.at(
                         "E0302",
                         span,
-                        "raw physical GPR write to '$op1' in safe inline asm 'xchg' is forbidden outside `<Unsafe>`"
+                        "raw physical GPR write to '$op1' in safe inline asm 'xchg' is forbidden outside `unsafe { }`"
                     ))
                 }
             }
@@ -2778,13 +2778,13 @@ priv fn check_safe_raw_asm_strict(
                     diags.push(mallow.diag.Diag.at(
                         "E0355",
                         span,
-                        "safe arm64 inline asm '$mnem' cannot write callee-saved or stack register '$op0' outside `<Unsafe>`"
+                        "safe arm64 inline asm '$mnem' cannot write callee-saved or stack register '$op0' outside `unsafe { }`"
                     ))
                 } else {
                     diags.push(mallow.diag.Diag.at(
                         "E0302",
                         span,
-                        "raw physical GPR write to '$op0' in safe arm64 inline asm '$mnem' is forbidden outside `<Unsafe>`"
+                        "raw physical GPR write to '$op0' in safe arm64 inline asm '$mnem' is forbidden outside `unsafe { }`"
                     ))
                 }
             }
@@ -3586,7 +3586,7 @@ priv fn check_vector_registers(
     }
 }
 
-/// Check the original declarations too. An unused import, component, or
+/// Check the original declarations too. An unused import, inline procedure, or
 /// branch erased during expansion must not bypass the source boundary.
 pub fn check_hermetic(modules: Vec<WorkspaceModuleResult>) -> Result<(), str> {
     for m in modules {
@@ -3596,8 +3596,8 @@ pub fn check_hermetic(modules: Vec<WorkspaceModuleResult>) -> Result<(), str> {
             else if !ast.globals.is_empty() || m.ir.index.globals.any({ g => g.is_mut }) { "forbids writable globals" }
             else if !ast.extern_procs.is_empty() || ast.imports.any({ i => i.is_extern }) { "forbids extern declarations" }
             else if ast.procs.any({ p => p.kind is .Io })
-                || ast.stmts.any({ s => s.kind is .Asm { mnemonic: "syscall", .. } | .Jsx { tag: "IoSubmit" | "IoReclaim" | "IoWait", .. } })
-                || ast.exprs.any({ e => e.kind is .Call { callee: "io_submit" | "io_reclaim" | "syscall", .. } })
+                || ast.stmts.any({ s => s.kind is .Asm { mnemonic: "syscall", .. } })
+                || ast.exprs.any({ e => e.kind is .Call { callee: "io_submit" | "io_reclaim" | "gpu_dispatch" | "gpu_wait" | "syscall", .. } })
                 || m.ir.procs.any({ p => p.kind is .Io || p.ops.any({ op => op is .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } }) }) {
                 "forbids I/O procedures, syscalls and ownership transfers"
             } else { continue }

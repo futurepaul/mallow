@@ -231,13 +231,13 @@ priv fn x86_corpus() -> Vec<(str, u64, u64)> {
         ("../tests/corpus/mw_trusted_accel.mlw", 1, 0),
         ("../tests/corpus/dom_codec.mlw", 1, 0),
         ("../tests/corpus/pool_and_layout_arr.mlw", 1, 0),
-        ("../tests/corpus/examples/cross/base64.mlw", 1, 1),
+        ("../tests/corpus/examples/cross/base64.mlw", 1, 0),
         ("../tests/corpus/examples/cross/kraken_proofs.mlw", 1, 0),
-        ("../tests/corpus/examples/cross/tiger_sim.mlw", 1, 2),
+        ("../tests/corpus/examples/cross/tiger_sim.mlw", 1, 1),
         ("../tests/corpus/examples/goose_pool_tree.mlw", 1, 0),
-        ("../tests/corpus/examples/http/http_proactor.mlw", 1, 1),
+        ("../tests/corpus/examples/http/http_proactor.mlw", 1, 0),
         ("../tests/corpus/examples/http/http_server.mlw", 1, 3),
-        ("../tests/corpus/examples/http/http_sim.mlw", 2, 2),
+        ("../tests/corpus/examples/http/http_sim.mlw", 2, 1),
         ("../tests/corpus/examples/assemblium", 13, 5),
         ("../showcases/malssemblium/kernels/dom_css.mlw", 1, 0),
         ("../showcases/malssemblium/kernels/dom_html.mlw", 1, 0),
@@ -293,7 +293,7 @@ test "every safe x86 corpus procedure encodes a well-formed live Lean MachInsn s
         // Shared imports (e.g. http_proactor) are counted only once.
         assert checked == 307
         // Two ownership annotations in c_ok are zero-byte ghost instructions.
-        assert instructions == 40481
+        assert instructions == 40462
     }
 }
 
@@ -409,7 +409,7 @@ test "x86 raw assembly is confined to unsafe bodies and unsafe blocks cannot be 
         let c = mallow.ir.compile_to_ir("""
             target x86_64;
             unsafe proc raw() { syscall; }
-            proc mixed() { <Unsafe> nop; </Unsafe> }
+            proc mixed() { unsafe { nop; } }
             """, .None)
         assert c.diags.is_empty()
         let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
@@ -417,7 +417,7 @@ test "x86 raw assembly is confined to unsafe bodies and unsafe blocks cannot be 
         assert insns.any { i => i is .RawAsm(text) && text == "syscall" }
         assert xm.procs[1].body is .Unsafe { declared: false, .. }
         let result = mallow.emit.serialize_lean_cert(c.ir, xm)
-        assert result is .Err(e) && e.message.contains("unproved `<Unsafe>` block")
+        assert result is .Err(e) && e.message.contains("unproved `unsafe` block")
     }
 }
 
@@ -884,7 +884,7 @@ test "x86 build gates output on MWC1 acceptance and honors deny-unsafe across im
             assert cmd_build(["build", "--emit", "elf", file.clone()]) == 1
             assert !std.sys.Fs.exists(asm)? && !std.sys.Fs.exists(obj)?
         }
-        for boundary in ["unsafe proc raw() { nop; }", "proc raw() { <Unsafe> nop; </Unsafe> }"] {
+        for boundary in ["unsafe proc raw() { nop; }", "proc raw() { unsafe { nop; } }"] {
             std.sys.write_text(file, "target x86_64; $boundary export proc ok() {}")?
             assert cmd_build(["build", "--deny-unsafe", file.clone(), "-o", asm.clone()]) == 1
             assert cmd_check(["check", "--deny-unsafe", file.clone()]) == 1
@@ -1117,7 +1117,7 @@ test "Lean checks direct ELF bytes for the full safe corpus" {
                 }
             }
         }
-        assert modules == 30 && procs == 307 && decoded == 40479
+        assert modules == 30 && procs == 307 && decoded == 40460
         // Complete coverage of the remaining
         // instruction families in a reachable, straight-line procedure.
         let c = mallow.ir.compile_to_ir("target x86_64; global data: [u64; 8]; export proc f() {}", .None)
@@ -2199,7 +2199,7 @@ test "check and build share one x86 verdict, including unsafe neighbors" {
     provide { std.sys.Host, MwCert } {
         let lane = "export proc lane(m: mut slice<u8>, k: u32) { if m.len < 16 { return; } lease x: v128; lease y: v128; vmovdqu x, [m.ptr]; vmovd y, k; vpsrlw x, x, y; vmovdqu [m.ptr], x; }"
         for (extra, whole) in [("", true), ("unsafe proc raw() { syscall; }", false),
-            ("proc block() { <Unsafe> nop; </Unsafe> }", false)] {
+            ("proc block() { unsafe { nop; } }", false)] {
             for (body, accept) in [(lane.clone(), true),
                 (lane.replace("y: v128", "y: v256").replace("vmovd y, k;", "vmovdqu y, [m.ptr];").replace("m.len < 16", "m.len < 32"), false)] {
                 let ws = check_workspace_sources([WorkspaceSource { path: "m.mlw", src: "target x86_64(+avx2);\n$extra\n$body" }], .None)
@@ -2461,7 +2461,7 @@ test "MWP1 hermetic rejects writable globals, externs, IO and unsafe declaration
         // Unsafe bodies cannot be represented in a safe certificate. Even a
         // matching, pure object cannot satisfy a policy with unsafe source.
         let (_, cert, elf) = generated_object()?
-        for body in ["unsafe proc raw() { syscall; }", "proc mixed() { <Unsafe> nop; </Unsafe> }"] {
+        for body in ["unsafe proc raw() { syscall; }", "proc mixed() { unsafe { nop; } }"] {
             let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {} $body", .None)
             assert c.diags.is_empty()
             assert check_object_wire_inproc(public_policy_wire(c.ir), cert.cert_wire, elf) is .Ok
@@ -2518,7 +2518,7 @@ test "bounded validates argument placement, effects and return type, and formats
         "bounded(f) proc bad(f:u64) { bad(f); }",
         "proc wait() { loop {} } bounded(f) proc bad(f:u64) { wait(); }",
         "extern proc foreign(); bounded(f) proc bad(f:u64) { foreign(); }",
-        "bounded(f) proc bad(f:u64) { <Unsafe> nop; </Unsafe> }"
+        "bounded(f) proc bad(f:u64) { unsafe { nop; } }"
     ] {
         assert !mallow.ir.compile_to_ir("target x86_64; $decl", .None).diags.is_empty()
     }

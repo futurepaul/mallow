@@ -7,7 +7,7 @@
 //     2. `saxpy_f32`         — FP32 FMA vector kernel (`fma.rn.f32`)
 //     3. `workgroup_sum_f32` — shared-memory tree reduction (`shared tile: [f32; 256]`, uniform `barrier()`)
 //     4. `ascii_match_gpu`   — `gpucc`-inspired parallel case-insensitive ASCII byte classifier
-// - Host `io proc` dispatchers demonstrating `<GpuDispatch>` + `<GpuWait />` with verified
+// - Host `io proc` dispatchers demonstrating `gpu_dispatch` + `gpu_wait` with verified
 //   `InFlight` slice ownership (`E0346`) and disjoint mutable aliasing (`E0348`).
 
 target x86_64, ptx;
@@ -106,8 +106,8 @@ workgroup(WG_SIZE)
 }
 
 // Host-side verified GPU offload dispatchers (`target x86_64`):
-// Host slices become `InFlight` at `<GpuDispatch>` (touching before `<GpuWait />` is E0346!)
-// and are cleanly reclaimed at `<GpuWait />`.
+// Host slices become `InFlight` at `gpu_dispatch` (touching before `gpu_wait` is E0346!)
+// and are cleanly reclaimed at `gpu_wait`.
 // `grid` specifies the exact 1D workgroup (CTA) count (`gridDim.x` / `%nctaid.x`):
 // for `workgroup(256)` with 1 element/thread, `grid = ceil(len / 256)`.
 export io proc offload_png_up(row: mut slice<u8>, prev: slice<u8>) {
@@ -116,8 +116,8 @@ export io proc offload_png_up(row: mut slice<u8>, prev: slice<u8>) {
   ctas -= 1;
   ctas >>= 8;
   ctas += 1;
-  <GpuDispatch kernel={png_up_gpu} grid={ctas} args={(row, prev)} />
-  <GpuWait />
+  gpu_dispatch(png_up_gpu, ctas, (row, prev));
+  gpu_wait();
   return;
 }
 
@@ -127,8 +127,8 @@ export io proc offload_saxpy(a: f32, x: slice<f32>, y: mut slice<f32>) {
   ctas -= 1;
   ctas >>= 8;
   ctas += 1;
-  <GpuDispatch kernel={saxpy_f32} grid={ctas} args={(a, x, y)} />
-  <GpuWait />
+  gpu_dispatch(saxpy_f32, ctas, (a, x, y));
+  gpu_wait();
   return;
 }
 
@@ -138,8 +138,8 @@ export io proc offload_workgroup_sum(src: slice<f32>, block_sums: mut slice<f32>
   ctas -= 1;
   ctas >>= 8;
   ctas += 1;
-  <GpuDispatch kernel={workgroup_sum_f32} grid={ctas} args={(src, block_sums)} />
-  <GpuWait />
+  gpu_dispatch(workgroup_sum_f32, ctas, (src, block_sums));
+  gpu_wait();
   return;
 }
 
@@ -149,7 +149,7 @@ export io proc offload_ascii_match(haystack: slice<u8>, flags: mut slice<u8>, ta
   ctas -= 1;
   ctas >>= 8;
   ctas += 1;
-  <GpuDispatch kernel={ascii_match_gpu} grid={ctas} args={(haystack, flags, target_lo)} />
-  <GpuWait />
+  gpu_dispatch(ascii_match_gpu, ctas, (haystack, flags, target_lo));
+  gpu_wait();
   return;
 }

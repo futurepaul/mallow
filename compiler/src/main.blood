@@ -93,15 +93,15 @@ priv fn usage_text() -> str {
         mallow — Mallow compiler and verifier (x86_64, arm64, wasm32, ptx)
 
         Usage:
-          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target x86_64|arm64|wasm32|ptx] <file.mlw|dir> [...]
-          mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]
+          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
+          mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--target ${mallow.syntax.TARGET_NAMES}]
           mallow pack --name <pkg> --out-dir <dir> --scalar-ns <ns> [--vendor] --tier <spec> [...]
           mallow probe-mach
           mallow lint [--deny-warnings] <file.mlw|dir>
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>
+          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -109,7 +109,7 @@ priv fn usage_text() -> str {
           mallow fuzz [--seeds N]
           mallow parse <file.mlw>
           mallow fmt [--check] <file.mlw>
-          mallow dump-ir <file.mlw> [--target x86_64|arm64|wasm32|ptx]
+          mallow dump-ir <file.mlw> [--target ${mallow.syntax.TARGET_NAMES}]
           mallow doc-test <file.md>
 
         --hermetic implies --deny-unsafe and checks x86_64 guests with no writable globals,
@@ -309,14 +309,14 @@ priv fn cmd_dump_ir(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let a = args[i]
         if a == "--target" {
             if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("error: --target requires an architecture (x86_64|arm64|wasm32|ptx)")
+                std.sys.Stdio.eprintln("error: --target requires an architecture (${mallow.syntax.TARGET_NAMES})")
                 return 2
             }
             let tname = args[i + 1]
             if mallow.syntax.TargetArch.parse(tname) is .Some(t) {
                 target_override = .Some(t)
             } else {
-                std.sys.Stdio.eprintln("error: unknown target '$tname' (expected x86_64|arm64|wasm32|ptx)")
+                std.sys.Stdio.eprintln("error: unknown target '$tname' (expected ${mallow.syntax.TARGET_NAMES})")
                 return 2
             }
             i += 2
@@ -327,7 +327,7 @@ priv fn cmd_dump_ir(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if mallow.syntax.TargetArch.parse(tname) is .Some(t) {
                 target_override = .Some(t)
             } else {
-                std.sys.Stdio.eprintln("error: unknown target '$tname' (expected x86_64|arm64|wasm32|ptx)")
+                std.sys.Stdio.eprintln("error: unknown target '$tname' (expected ${mallow.syntax.TARGET_NAMES})")
                 return 2
             }
         } else if path.is_empty() {
@@ -339,7 +339,7 @@ priv fn cmd_dump_ir(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow dump-ir <file.mlw> [--target x86_64|arm64|wasm32|ptx]")
+        std.sys.Stdio.eprintln("usage: mallow dump-ir <file.mlw> [--target ${mallow.syntax.TARGET_NAMES}]")
         return 2
     }
     let loaded = mallow.verify.load_file_ir(path, target_override)
@@ -580,8 +580,40 @@ priv fn verify_target_artifact(modules: Vec<mallow.ir.IrModule>, macho: bool) ->
             if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
             .Ok(.Ptx(move a.ptx))
         }
+        // These emitters return only bytes that Lean already accepted.
+        .Spirv => match mallow.emit.emit_spirv_artifact(ir) {
+            .Ok(a) => .Ok(.Binary(a.spv))
+            .Err(message) => .Err(message)
+        }
+        .Metal => match mallow.emit.emit_metal_artifact(ir) {
+            .Ok(a) => .Ok(.Binary(a.msl))
+            .Err(message) => .Err(message)
+        }
+        .Wgsl => match mallow.emit.emit_wgsl_artifact(ir) {
+            .Ok(a) => .Ok(.Binary(a.wgsl))
+            .Err(message) => .Err(message)
+        }
         .X86_64 => .Err("x86_64 requires linked workspace certification")
     }
+}
+
+/// The shader target whose artifact `--emit <kind>` writes.
+priv fn shader_target(emit_kind: str) -> Option<mallow.syntax.TargetArch> {
+    match emit_kind {
+        "spv" => .Some(.Spirv)
+        "metal" => .Some(.Metal)
+        "wgsl" => .Some(.Wgsl)
+        _ => .None
+    }
+}
+
+/// The target to compile `path` for when the artifact is a shader. A file that
+/// declares only `ptx` keeps its `ptx` arms, whichever shader it becomes.
+priv fn source_target(path: str, shader: mallow.syntax.TargetArch) -> mallow.syntax.TargetArch needs { std.sys.Fs } {
+    // The workspace load reports an unreadable file.
+    let src: Option<str> = try std.sys.Fs.read_text(path)
+    let targets = mallow.syntax.parse_source(src ?? "").module.targets
+    if targets.any({ t => t.arch is .Ptx }) && !targets.any({ t => t.arch == shader }) { .Ptx } else { shader }
 }
 
 /// The artifact format, and the target it implies.
@@ -593,7 +625,11 @@ priv fn artifact_format(b: [u8]) -> Option<(mallow.syntax.TargetArch, str)> {
     }
     if b.len() >= 8 && b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe { return .Some((.Arm64, "arm64 Mach-O")) }
     if b.len() >= 8 && b[0] == 0 && b[1] == 0x61 && b[2] == 0x73 && b[3] == 0x6d { return .Some((.Wasm32, "wasm32 module")) }
+    if b.len() >= 4 && b[0] == 0x03 && b[1] == 0x02 && b[2] == 0x23 && b[3] == 0x07 { return .Some((.Spirv, "SPIR-V")) }
     if b.len() >= 2 && b[0] == 0x2f && b[1] == 0x2f { return .Some((.Ptx, "PTX")) }
+    let text = std.text.from_utf8_lossy(b)
+    if text.starts_with("#include <metal_stdlib>") { return .Some((.Metal, "Metal MSL")) }
+    if text.contains("@compute @workgroup_size(") { return .Some((.Wgsl, "WGSL")) }
     .None
 }
 
@@ -639,7 +675,7 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
             }
             wanted = mallow.syntax.TargetArch.parse(name)
             if wanted.is_none() {
-                std.sys.Stdio.eprintln("error: unknown target '$name' (expected x86_64|arm64|wasm32|ptx)")
+                std.sys.Stdio.eprintln("error: unknown target '$name' (expected ${mallow.syntax.TARGET_NAMES})")
                 return 2
             }
         } else if artifact.is_empty() && !a.starts_with("-") {
@@ -651,7 +687,7 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         i += 1
     }
     if artifact.is_empty() || source.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--target x86_64|arm64|wasm32|ptx]")
+        std.sys.Stdio.eprintln("usage: mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--target ${mallow.syntax.TARGET_NAMES}]")
         return 2
     }
     if mallow.verify.is_directory_path(source) {
@@ -665,7 +701,7 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         }
     }
     let .Some((target, format)) = artifact_format(bytes) else {
-        std.sys.Stdio.eprintln("REJECTED: $artifact is not an x86_64 or arm64 ELF64 object, arm64 Mach-O object, Wasm module or Mallow PTX file")
+        std.sys.Stdio.eprintln("REJECTED: $artifact is not an x86_64 or arm64 ELF64 object, arm64 Mach-O object, Wasm module, SPIR-V binary or Mallow PTX, Metal or WGSL file")
         return 1
     }
     if hermetic && !(target is .X86_64) {
@@ -707,12 +743,14 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
         return 0
     }
     let ws = mallow.verify.check_workspace_paths([source.clone()], mallow.verify.WorkspaceOptions {
-        target_override: .Some(target), certify: .None, deny_unsafe: true
+        target_override: .Some(if target is .Spirv | .Metal | .Wgsl { source_target(source, target) } else { target })
+        certify: .None, deny_unsafe: true
     })
     if !ws.diags.is_empty() {
         for err in ws.error_details { std.sys.Stdio.eprintln(err) }
         return 1
     }
+    ws.modules[0].ir.target = target
     let inputs = if hermetic { mallow.verify.hermetic_inputs(ws.modules, 0) }
         else { mallow.verify.artifact_inputs(ws.modules, 0, format == "arm64 Mach-O") }
     let verdict: Result<(), str> = match inputs {
@@ -795,7 +833,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             allow_sampled = true
         } else if a == "--target" {
             if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("error: --target requires an architecture (x86_64|arm64|wasm32|ptx)")
+                std.sys.Stdio.eprintln("error: --target requires an architecture (${mallow.syntax.TARGET_NAMES})")
                 return 2
             }
             let tname = args[i + 1]
@@ -890,7 +928,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                             valid = false
                         }
                     }
-                } else if m.ir.target is .Ptx && !paths.contains(m.path) && !m.ir.procs.any({ pr => pr.kind is .Gpu }) {
+                } else if m.ir.target.is_gpu() && !paths.contains(m.path) && !m.ir.procs.any({ pr => pr.kind is .Gpu }) {
                     // Import-only helper module: its inline procs are certified inside each importing GPU kernel.
                 } else if !check_target_artifact(mallow.verify.link_order(ws.modules, m.module_id.to_u64()), m.path) { valid = false }
                 phases.split_backend(backend.elapsed_ns(), ws.modules, m.module_id.to_u64(), false)
@@ -964,7 +1002,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     }
 
     if deny_unsafe && mallow.verify.declares_unsafe(mallow.syntax.parse_source(src).module) {
-        std.sys.Stdio.eprintln("error[E0701]: --deny-unsafe: '$path' contains an unsafe procedure or <Unsafe> block")
+        std.sys.Stdio.eprintln("error[E0701]: --deny-unsafe: '$path' contains an unsafe procedure or block")
         return 1
     }
     let laws = std.time.Timer.start()
@@ -1266,7 +1304,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             continue
         } else if a == "--target" {
             if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("error: --target requires an architecture (x86_64|arm64|wasm32|ptx)")
+                std.sys.Stdio.eprintln("error: --target requires an architecture (${mallow.syntax.TARGET_NAMES})")
                 return 2
             }
             let tname = args[i + 1]
@@ -1295,7 +1333,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx] [--emit-cert <file>] [-o out] [--target x86_64|arm64|wasm32|ptx] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
         return 2
     }
     if hermetic && allow_unsafe {
@@ -1308,7 +1346,8 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     }
     if target_override.is_none() {
         if emit_kind == "wasm" { target_override = .Some(.Wasm32) }
-        else if emit_kind == "ptx" || emit_kind == "spv" || emit_kind == "metal" || emit_kind == "wgsl" { target_override = .Some(.Ptx) }
+        else if emit_kind == "ptx" { target_override = .Some(.Ptx) }
+        else if shader_target(emit_kind) is .Some(t) { target_override = .Some(source_target(path, t)) }
         else if emit_kind == "macho" { target_override = .Some(.Arm64) }
     }
     if mallow.verify.is_directory_path(path) {
@@ -1339,6 +1378,9 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         match ir.target {
             .Wasm32 => "wasm"
             .Ptx => "ptx"
+            .Spirv => "spv"
+            .Metal => "metal"
+            .Wgsl => "wgsl"
             .Arm64 if !out_path.ends_with(".s") => "elf"
             .X86_64 if out_path.ends_with(".o") || (out_path.is_empty() && (!has_unsafe || allow_unsafe)) => "elf"
             _ => "gas"
@@ -1350,7 +1392,8 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         .X86_64 => eff_emit == "elf" || eff_emit == "staticlib" || is_text
         .Arm64 => eff_emit == "elf" || eff_emit == "staticlib" || eff_emit == "macho" || is_text
         .Wasm32 => eff_emit == "wasm"
-        .Ptx => eff_emit == "ptx" || eff_emit == "spv" || eff_emit == "metal" || eff_emit == "wgsl"
+        .Ptx => eff_emit == "ptx" || shader_target(eff_emit).is_some()
+        .Spirv | .Metal | .Wgsl => shader_target(eff_emit) == .Some(ir.target)
     }
     if !compatible {
         std.sys.Stdio.eprintln("error: --emit $eff_emit is incompatible with --target ${ir.target.name()}")
@@ -1381,37 +1424,6 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     }
 
     let backend = std.time.Timer.start()
-    if eff_emit == "spv" || eff_emit == "metal" || eff_emit == "wgsl" {
-        let emitted: Result<(Vec<u8>, str, str), str> = if eff_emit == "spv" {
-            match mallow.emit.emit_spirv_artifact(ir) {
-                .Ok(a) => .Ok((a.spv, "SPIR-V binary", "out.spv"))
-                .Err(msg) => .Err(msg)
-            }
-        } else if eff_emit == "metal" {
-            match mallow.emit.emit_metal_artifact(ir) {
-                .Ok(a) => .Ok((a.msl, "Metal MSL", "out.metal"))
-                .Err(msg) => .Err(msg)
-            }
-        } else {
-            match mallow.emit.emit_wgsl_artifact(ir) {
-                .Ok(a) => .Ok((a.wgsl, "WGSL", "out.wgsl"))
-                .Err(msg) => .Err(msg)
-            }
-        }
-        phases.split_backend(backend.elapsed_ns(), ws.modules, 0, false)
-        match emitted {
-            .Err(message) => {
-                std.sys.Stdio.eprintln("error[E0701]: $path: $message")
-                return 1
-            }
-            .Ok((bytes, label, def_name)) => {
-                let dest = if out_path.is_empty() { def_name } else { out_path }
-                if !write_binary(dest, bytes) { return 1 }
-                write_stdout("ok: emitted Lean-verified $label -> $dest (${bytes.len()} bytes)\n")
-                return 0
-            }
-        }
-    }
     if !cert_path.is_empty() || hermetic {
         let dest = if out_path.is_empty() { object_path(path) } else { out_path }
         if !cert_path.is_empty() && std.path.normalize(dest) == std.path.normalize(cert_path) {
@@ -1455,7 +1467,11 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         return 0
     }
     let text: str = if !(ir.target is .X86_64) && !is_text {
-        let artifact = verify_target_artifact(mallow.verify.link_order(ws.modules, 0), eff_emit == "macho")
+        let linked = mallow.verify.link_order(ws.modules, 0)
+        // The artifact's own target picks the emitter, for a `ptx` source too.
+        let target = shader_target(eff_emit) ?? ir.target
+        linked[0].target = target
+        let artifact = verify_target_artifact(linked, eff_emit == "macho")
         phases.split_backend(backend.elapsed_ns(), ws.modules, 0, eff_emit == "macho")
         match artifact {
             .Err(message) => {
@@ -1465,12 +1481,16 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             .Ok(.Binary(bytes)) => {
                 if eff_emit == "staticlib" { return write_static_library(ir, path, out_path, move bytes, "Lean-verified") }
                 let dest = if !out_path.is_empty() { out_path }
-                    else if ir.target is .Wasm32 { "out.wasm" } else { object_path(path) }
-                let summary: str = if ir.target is .Wasm32 {
-                    let dec = mallow.emit.decode_wasm_summary(bytes)
-                    "wasm32 binary -> $dest (${bytes.len()} bytes, funcs=${dec.func_count}, exports=${dec.export_names.len()})"
-                } else {
-                    "arm64 ($eff_emit) -> $dest (${bytes.len()} bytes)"
+                    else if target is .Arm64 { object_path(path) } else { "out.$eff_emit" }
+                let summary: str = match target {
+                    .Wasm32 => {
+                        let dec = mallow.emit.decode_wasm_summary(bytes)
+                        "wasm32 binary -> $dest (${bytes.len()} bytes, funcs=${dec.func_count}, exports=${dec.export_names.len()})"
+                    }
+                    .Spirv => "SPIR-V binary -> $dest (${bytes.len()} bytes)"
+                    .Metal => "Metal MSL -> $dest (${bytes.len()} bytes)"
+                    .Wgsl => "WGSL -> $dest (${bytes.len()} bytes)"
+                    _ => "arm64 ($eff_emit) -> $dest (${bytes.len()} bytes)"
                 }
                 if !write_binary(dest, bytes) { return 1 }
                 write_stdout("ok: emitted Lean-verified $summary\n")
@@ -1493,7 +1513,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         let cg = mallow.verify.analyze_callgraph(ir, 0)
         let .Some(xm) = lower_cli_x86(ir, cg, "E0701") else { return 1 }
         if has_unsafe {
-            std.sys.Stdio.eprintln("note: unsafe boundary in '$path' or its imports — unsafe procedures and <Unsafe> blocks are outside Lean certification")
+            std.sys.Stdio.eprintln("note: unsafe boundary in '$path' or its imports — unsafe procedures and blocks are outside Lean certification")
         }
         let verdict = mallow.verify.check_build_x86(ws.modules, xm)
         phases.split_backend(backend.elapsed_ns(), ws.modules, 0, false)

@@ -3,7 +3,7 @@
 //
 // Shared control flow & flat 2-op scalar statements keep algorithms readable,
 // while ISA-divergent hot-loop idioms (3-op LEA, dual-acc Luhn) stay explicit
-// and side-by-side inside exhaustive `match target { ... }` blocks (verified by E0504).
+// and side-by-side inside exhaustive `match target { ... }` blocks (a missing arm is E0504).
 
 target x86_64(+bmi1, +bmi2), arm64, wasm32;
 
@@ -29,15 +29,19 @@ import target "./entry";
 // Task 0: collatz(s: cstr) -> steps to reach 1
 // ----------------------------------------------------------------------------
 export unsafe proc task_collatz(s: ptr) -> u64 {
-  lease n: u64;
+  lease n: u64 = parse_u64(s);
   lease steps: u64 = 0;
   lease tz: u64;
-  lease tmp: u32;
 
-  <ParseU64 ptr={s} dst={n} tmp={tmp} />
   loop {
     if n <= 1 { break; }
-    <StripTrailingZeros val={n} acc={steps} tmp={tz} />
+    // Shift out every trailing zero bit at once.
+    match target {
+      x86_64 => { tzcnt tz, n; shrx n, n, tz; }
+      arm64 => { rbit tz, n; clz tz, tz; lsr n, n, tz; }
+      wasm32 => { local.get n; local.get n; i64.ctz; local.tee tz; i64.shr_u; local.set n; }
+    }
+    steps += tz;
     if n <= 1 { break; }
     match target {
       x86_64 => {
@@ -58,28 +62,25 @@ export unsafe proc task_collatz(s: ptr) -> u64 {
 
 // ----------------------------------------------------------------------------
 // Task 1: maxsum(s: cstr) -> max subarray sum of (byte - 53)
-// Optional single-target enhancement: ARM64 uses hardwired `xzr` via `_ =>`.
 // ----------------------------------------------------------------------------
 export unsafe proc task_maxsum(s: ptr) -> i64 {
   lease best: i64 = 0;
   lease cur: i64 = 0;
   lease ch: i32;
-  lease delta: i64;
-  match target {
-    arm64 => {}
-    _ => { lease zero: i64 = 0; }
-  }
 
-  <ScanCstr ptr={s} ch={ch}>
-    ch -= 53;
-    delta = ch;
-    cur += delta;
+  loop {
     match target {
-      arm64 => { <ClampMinZero reg={cur} zero_reg={xzr} /> }
-      _     => { <ClampMinZero reg={cur} zero_reg={zero} /> }
+      x86_64 => { movzx ch, byte [s]; }
+      arm64 => { ldrb ch, [s]; }
+      wasm32 => { local.get s; i32.load8_u 0; local.set ch; }
     }
-    <MaxInto dst={best} src={cur} />
-  </ScanCstr>
+    if ch == 0 { break; }
+    s += 1;
+    ch -= 53;
+    cur += i64(ch);
+    if cur < 0 { cur = 0; }
+    if cur > best { best = cur; }
+  }
   return best;
 }
 
@@ -94,7 +95,14 @@ export unsafe proc task_luhn(s: ptr) -> u64 {
   lease tmp1: u64;
   lease tmp2: u64;
 
-  <ScanCstr ptr={s} ch={ch}>
+  loop {
+    match target {
+      x86_64 => { movzx ch, byte [s]; }
+      arm64 => { ldrb ch, [s]; }
+      wasm32 => { local.get s; i32.load8_u 0; local.set ch; }
+    }
+    if ch == 0 { break; }
+    s += 1;
     match target {
       x86_64 => {
         sub ch, '0';
@@ -129,9 +137,8 @@ export unsafe proc task_luhn(s: ptr) -> u64 {
         local.get tmp2; local.set acc;
       }
     }
-  </ScanCstr>
-  <RemU64 dst={acc} divisor={10} tmp1={tmp1} tmp2={tmp2} />
-  return acc;
+  }
+  return acc % 10;
 }
 
 // ----------------------------------------------------------------------------
@@ -144,7 +151,6 @@ export unsafe proc task_adler(s: ptr) -> u64 {
   lease ch: u32;
   lease cnt: u32;
   lease tmp1: u64;
-  lease tmp2: u64;
 
   loop {
     cnt = 256;
@@ -162,8 +168,8 @@ export unsafe proc task_adler(s: ptr) -> u64 {
       s2 += s1;
       cnt -= 1;
     }
-    <RemU64 dst={s1} divisor={ADLER_MOD} tmp1={tmp1} tmp2={tmp2} />
-    <RemU64 dst={s2} divisor={ADLER_MOD} tmp1={tmp1} tmp2={tmp2} />
+    s1 %= ADLER_MOD;
+    s2 %= ADLER_MOD;
     if cnt != 0 { break; }
   }
 

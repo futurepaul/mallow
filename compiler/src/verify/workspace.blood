@@ -78,7 +78,7 @@ pub fn check_workspace_sources(
         for ts in parsed.module.targets {
             declared_targets.push(ts.arch)
             if ts.arch is .X86_64 { has_x86 = true }
-            if ts.arch is .Ptx { has_gpu = true }
+            if ts.arch.is_gpu() { has_gpu = true }
         }
         if declared_targets.is_empty() {
             declared_targets.push(.X86_64)
@@ -274,7 +274,7 @@ pub fn check_workspace_paths(
     if opts.deny_unsafe {
         for m in report.modules {
             if m.has_unsafe {
-                let msg = "--deny-unsafe: '${m.path}' contains an unsafe procedure or <Unsafe> block"
+                let msg = "--deny-unsafe: '${m.path}' contains an unsafe procedure or block"
                 report.diags.push(mallow.diag.Diag.at("E0701", mallow.diag.Span.zero(), msg))
                 report.error_details.push("error[E0701]: $msg\n")
             }
@@ -286,7 +286,7 @@ pub fn check_workspace_paths(
     // Workspace `--certify`: certify every x86_64 module, skip purely non-x86_64 modules with
     // explicit `CERTIFY SKIPPED (non-x86_64)`, and fail closed on mixed x86_64 + ptx modules!
     for m in report.modules {
-        let targets_x86 = m.has_x86_target && !(opts.target_override is .Some(.Arm64) | .Some(.Wasm32) | .Some(.Ptx))
+        let targets_x86 = m.has_x86_target && (opts.target_override ?? .X86_64) is .X86_64
         if !targets_x86 {
             report.cert_messages.push("CERTIFY SKIPPED (non-x86_64): ${m.path}")
             continue
@@ -321,11 +321,11 @@ pub fn check_workspace_paths(
     report
 }
 
-/// Check before expansion so an unused component or an unreachable block
+/// Check before expansion so an uncalled inline procedure or an unreachable block
 /// cannot hide an explicit unsafe boundary from --deny-unsafe.
 pub fn declares_unsafe(m: mallow.syntax.Module) -> bool {
     m.procs.any { p => p.kind is .Unsafe } || m.extern_procs.any { p => p.kind is .Unsafe }
-        || m.stmts.any { s => s.kind is .Jsx { tag: "Unsafe", .. } }
+        || m.stmts.any { s => s.kind is .Unsafe { .. } }
 }
 
 pub struct CheckedX86Build {
@@ -630,10 +630,7 @@ priv fn collect_mw_paths(
 }
 
 priv fn is_target_sibling(name: str) -> bool {
-    name.ends_with(".x86_64.mlw")
-        || name.ends_with(".arm64.mlw")
-        || name.ends_with(".wasm32.mlw")
-        || name.ends_with(".ptx.mlw")
+    mallow.syntax.TARGET_NAMES.split("|").any { t => name.ends_with(".$t.mlw") }
 }
 
 priv fn norm_ws_path(p: str) -> str {
@@ -763,7 +760,7 @@ priv fn validate_workspace_contracts(
                         drift.push("ensures contract")
                     }
                 }
-                if !sig.clobbers.is_empty() && !(m.ir.target is .Ptx) {
+                if !sig.clobbers.is_empty() && !m.ir.target.is_gpu() {
                     // Reject clobber contract declaring invalid/callee-saved clobber drift on safe SysV64 export
                     for reg_name in sig.clobbers {
                         if mallow.isa.parse_gpr(reg_name) is .Some(ri) {
@@ -886,7 +883,7 @@ priv fn validate_workspace_contracts(
         let ret_cost: u32 = match node_target[u] {
             .X86_64 => 8
             .Arm64 => 16
-            .Wasm32 | .Ptx => 0
+            .Wasm32 | .Ptx | .Spirv | .Metal | .Wgsl => 0
         }
         let loc = node_local_stack[u]
         let worst = loc
@@ -1389,7 +1386,7 @@ priv fn resolve_imports_in_memory(
 }
 
 /// Merge an imported module's shared declarations (`const`, `enum`, `layout`, `rodata`,
-/// `component`, `inline proc`) and `export proc` signatures (as `extern_procs`, NEVER duplicating
+/// `inline proc`) and `export proc` signatures (as `extern_procs`, NEVER duplicating
 /// bodies and NEVER exposing private procs!) into `dst`, remapping all arena indices cleanly.
 priv fn merge_imported_ast(
     mut dst: mallow.syntax.Module,
@@ -1501,19 +1498,6 @@ priv fn merge_imported_ast(
                     is_imported: true
                     fields
                     span: l.span
-                })
-            }
-        }
-
-        let seen_comps: Set<str> = Set.new()
-        for cp in dst.components { let _ = seen_comps.insert(cp.name.clone()) }
-        for cp in src.components {
-            if seen_comps.insert(cp.name.clone()) {
-                dst.components.push(mallow.syntax.ComponentDecl {
-                    name: cp.name.clone()
-                    params: cp.params.clone()
-                    body: shift_sids(cp.body, s_off)
-                    span: cp.span
                 })
             }
         }
@@ -1673,13 +1657,7 @@ priv fn shift_stmt(st: mallow.syntax.Stmt, e_off: u32, s_off: u32, t_off: u32) -
             }
             .MatchTarget { arms: new_arms }
         }
-        .Jsx { tag, attrs, children } => {
-            let nattrs: Vec<mallow.syntax.JsxAttr> = []
-            for a in attrs {
-                nattrs.push(mallow.syntax.JsxAttr { name: a.name.clone(), value: shift_eid(a.value, e_off), span: a.span })
-            }
-            .Jsx { tag: tag.clone(), attrs: nattrs, children: shift_sids(children, s_off) }
-        }
+        .Unsafe { body } => .Unsafe { body: shift_sids(body, s_off) }
         .InlineScope { ret_var, body } => .InlineScope { ret_var: ret_var.clone(), body: shift_sids(body, s_off) }
         .MatchEnum { subject, arms } => {
             let shifted: Vec<mallow.syntax.MatchArm> = []

@@ -1,7 +1,7 @@
 // examples/assemblium/sys.mlw
 // Complete 100% Strangler Fig replacement for abedelez/assemblium/src/sys.asm
 // - Comptime-generated seccomp BPF table (eliminates hand-counted 41..1 jump offsets!)
-// - Hygienic LinuxSyscall component (impossible to forget `mov r10, rcx`!)
+// - Inlined `linux_syscall` (impossible to forget `mov r10, rcx`!)
 
 target x86_64;
 import "abi.mlw";
@@ -114,68 +114,67 @@ export rodata seccomp_bpf_insns align(8) {
 export global g_sys_syscall_count: u64;
 export global g_sys_sandbox_active: u32;
 
-// Hygienic component for Linux x86-64 System V -> Kernel syscall ABI adaptation.
-component LinuxSyscall(nr, has_arg4) {
+// Linux x86-64 System V -> kernel syscall ABI. The kernel takes argument 4 in r10, not rcx.
+inline proc linux_syscall(const nr: u64, const has_arg4: bool) {
   lock inc qword [rel g_sys_syscall_count];
   mov eax, nr;
   comptime if has_arg4 {
     mov r10, rcx;
   }
   syscall;
-  ret;
 }
 
 // 50 counted Linux syscall wrappers
-export io unsafe proc sys_read() -> rax as i64 { <LinuxSyscall nr={SYS_read} has_arg4={false} /> }
-export io unsafe proc sys_write() -> rax as i64 { <LinuxSyscall nr={SYS_write} has_arg4={false} /> }
-export io unsafe proc sys_openat() -> rax as i64 { <LinuxSyscall nr={SYS_openat} has_arg4={true} /> }
-export io unsafe proc sys_close() -> rax as i64 { <LinuxSyscall nr={SYS_close} has_arg4={false} /> }
-export io unsafe proc sys_lseek() -> rax as i64 { <LinuxSyscall nr={SYS_lseek} has_arg4={false} /> }
-export io unsafe proc sys_mmap() -> rax as i64 { <LinuxSyscall nr={SYS_mmap} has_arg4={true} /> }
-export io unsafe proc sys_mprotect() -> rax as i64 { <LinuxSyscall nr={SYS_mprotect} has_arg4={false} /> }
-export io unsafe proc sys_munmap() -> rax as i64 { <LinuxSyscall nr={SYS_munmap} has_arg4={false} /> }
-export io unsafe proc sys_poll() -> rax as i64 { <LinuxSyscall nr={SYS_poll} has_arg4={false} /> }
-export io unsafe proc sys_socket() -> rax as i64 { <LinuxSyscall nr={SYS_socket} has_arg4={false} /> }
-export io unsafe proc sys_connect() -> rax as i64 { <LinuxSyscall nr={SYS_connect} has_arg4={false} /> }
-export io unsafe proc sys_accept() -> rax as i64 { <LinuxSyscall nr={SYS_accept} has_arg4={false} /> }
-export io unsafe proc sys_sendto() -> rax as i64 { <LinuxSyscall nr={SYS_sendto} has_arg4={true} /> }
-export io unsafe proc sys_recvfrom() -> rax as i64 { <LinuxSyscall nr={SYS_recvfrom} has_arg4={true} /> }
-export io unsafe proc sys_bind() -> rax as i64 { <LinuxSyscall nr={SYS_bind} has_arg4={false} /> }
-export io unsafe proc sys_listen() -> rax as i64 { <LinuxSyscall nr={SYS_listen} has_arg4={false} /> }
-export io unsafe proc sys_setsockopt() -> rax as i64 { <LinuxSyscall nr={SYS_setsockopt} has_arg4={true} /> }
-export io unsafe proc sys_shutdown() -> rax as i64 { <LinuxSyscall nr={SYS_shutdown} has_arg4={false} /> }
-export io unsafe proc sys_getsockname() -> rax as i64 { <LinuxSyscall nr={SYS_getsockname} has_arg4={false} /> }
-export io unsafe proc sys_clock_gettime() -> rax as i64 { <LinuxSyscall nr={SYS_clock_gettime} has_arg4={false} /> }
-export io unsafe proc sys_getrandom() -> rax as i64 { <LinuxSyscall nr={SYS_getrandom} has_arg4={false} /> }
-export io unsafe proc sys_stat() -> rax as i64 { <LinuxSyscall nr={SYS_stat} has_arg4={false} /> }
-export io unsafe proc sys_fstat() -> rax as i64 { <LinuxSyscall nr={SYS_fstat} has_arg4={false} /> }
-export io unsafe proc sys_fcntl() -> rax as i64 { <LinuxSyscall nr={SYS_fcntl} has_arg4={false} /> }
-export io unsafe proc sys_nanosleep() -> rax as i64 { <LinuxSyscall nr={SYS_nanosleep} has_arg4={false} /> }
-export io unsafe proc sys_getpid() -> rax as i64 { <LinuxSyscall nr={SYS_getpid} has_arg4={false} /> }
-export io unsafe proc sys_prctl() -> rax as i64 { <LinuxSyscall nr={SYS_prctl} has_arg4={true} /> }
-export io unsafe proc sys_seccomp() -> rax as i64 { <LinuxSyscall nr={SYS_seccomp} has_arg4={false} /> }
-export io unsafe proc sys_futex() -> rax as i64 { <LinuxSyscall nr={SYS_futex} has_arg4={true} /> }
-export io unsafe proc sys_sched_yield() -> rax as i64 { <LinuxSyscall nr={SYS_sched_yield} has_arg4={false} /> }
-export io unsafe proc sys_socketpair() -> rax as i64 { <LinuxSyscall nr={SYS_socketpair} has_arg4={true} /> }
-export io unsafe proc sys_sendmsg() -> rax as i64 { <LinuxSyscall nr={SYS_sendmsg} has_arg4={false} /> }
-export io unsafe proc sys_recvmsg() -> rax as i64 { <LinuxSyscall nr={SYS_recvmsg} has_arg4={false} /> }
-export io unsafe proc sys_fork() -> rax as i64 { <LinuxSyscall nr={SYS_fork} has_arg4={false} /> }
-export io unsafe proc sys_wait4() -> rax as i64 { <LinuxSyscall nr={SYS_wait4} has_arg4={true} /> }
-export io unsafe proc sys_kill() -> rax as i64 { <LinuxSyscall nr={SYS_kill} has_arg4={false} /> }
-export io unsafe proc sys_ftruncate() -> rax as i64 { <LinuxSyscall nr={SYS_ftruncate} has_arg4={false} /> }
-export io unsafe proc sys_memfd_create() -> rax as i64 { <LinuxSyscall nr={SYS_memfd_create} has_arg4={false} /> }
-export io unsafe proc sys_unshare() -> rax as i64 { <LinuxSyscall nr={SYS_unshare} has_arg4={false} /> }
-export io unsafe proc sys_landlock_create_ruleset() -> rax as i64 { <LinuxSyscall nr={SYS_landlock_create_ruleset} has_arg4={false} /> }
-export io unsafe proc sys_landlock_add_rule() -> rax as i64 { <LinuxSyscall nr={SYS_landlock_add_rule} has_arg4={true} /> }
-export io unsafe proc sys_landlock_restrict_self() -> rax as i64 { <LinuxSyscall nr={SYS_landlock_restrict_self} has_arg4={false} /> }
-export io unsafe proc sys_ioctl() -> rax as i64 { <LinuxSyscall nr={SYS_ioctl} has_arg4={false} /> }
-export io unsafe proc sys_pread64() -> rax as i64 { <LinuxSyscall nr={SYS_pread64} has_arg4={true} /> }
-export io unsafe proc sys_pwrite64() -> rax as i64 { <LinuxSyscall nr={SYS_pwrite64} has_arg4={true} /> }
-export io unsafe proc sys_fsync() -> rax as i64 { <LinuxSyscall nr={SYS_fsync} has_arg4={false} /> }
-export io unsafe proc sys_getdents64() -> rax as i64 { <LinuxSyscall nr={SYS_getdents64} has_arg4={false} /> }
-export io unsafe proc sys_mkdirat() -> rax as i64 { <LinuxSyscall nr={SYS_mkdirat} has_arg4={false} /> }
-export io unsafe proc sys_unlinkat() -> rax as i64 { <LinuxSyscall nr={SYS_unlinkat} has_arg4={false} /> }
-export io unsafe proc sys_renameat() -> rax as i64 { <LinuxSyscall nr={SYS_renameat} has_arg4={true} /> }
+export io unsafe proc sys_read() -> rax as i64 { linux_syscall(SYS_read, false); ret; }
+export io unsafe proc sys_write() -> rax as i64 { linux_syscall(SYS_write, false); ret; }
+export io unsafe proc sys_openat() -> rax as i64 { linux_syscall(SYS_openat, true); ret; }
+export io unsafe proc sys_close() -> rax as i64 { linux_syscall(SYS_close, false); ret; }
+export io unsafe proc sys_lseek() -> rax as i64 { linux_syscall(SYS_lseek, false); ret; }
+export io unsafe proc sys_mmap() -> rax as i64 { linux_syscall(SYS_mmap, true); ret; }
+export io unsafe proc sys_mprotect() -> rax as i64 { linux_syscall(SYS_mprotect, false); ret; }
+export io unsafe proc sys_munmap() -> rax as i64 { linux_syscall(SYS_munmap, false); ret; }
+export io unsafe proc sys_poll() -> rax as i64 { linux_syscall(SYS_poll, false); ret; }
+export io unsafe proc sys_socket() -> rax as i64 { linux_syscall(SYS_socket, false); ret; }
+export io unsafe proc sys_connect() -> rax as i64 { linux_syscall(SYS_connect, false); ret; }
+export io unsafe proc sys_accept() -> rax as i64 { linux_syscall(SYS_accept, false); ret; }
+export io unsafe proc sys_sendto() -> rax as i64 { linux_syscall(SYS_sendto, true); ret; }
+export io unsafe proc sys_recvfrom() -> rax as i64 { linux_syscall(SYS_recvfrom, true); ret; }
+export io unsafe proc sys_bind() -> rax as i64 { linux_syscall(SYS_bind, false); ret; }
+export io unsafe proc sys_listen() -> rax as i64 { linux_syscall(SYS_listen, false); ret; }
+export io unsafe proc sys_setsockopt() -> rax as i64 { linux_syscall(SYS_setsockopt, true); ret; }
+export io unsafe proc sys_shutdown() -> rax as i64 { linux_syscall(SYS_shutdown, false); ret; }
+export io unsafe proc sys_getsockname() -> rax as i64 { linux_syscall(SYS_getsockname, false); ret; }
+export io unsafe proc sys_clock_gettime() -> rax as i64 { linux_syscall(SYS_clock_gettime, false); ret; }
+export io unsafe proc sys_getrandom() -> rax as i64 { linux_syscall(SYS_getrandom, false); ret; }
+export io unsafe proc sys_stat() -> rax as i64 { linux_syscall(SYS_stat, false); ret; }
+export io unsafe proc sys_fstat() -> rax as i64 { linux_syscall(SYS_fstat, false); ret; }
+export io unsafe proc sys_fcntl() -> rax as i64 { linux_syscall(SYS_fcntl, false); ret; }
+export io unsafe proc sys_nanosleep() -> rax as i64 { linux_syscall(SYS_nanosleep, false); ret; }
+export io unsafe proc sys_getpid() -> rax as i64 { linux_syscall(SYS_getpid, false); ret; }
+export io unsafe proc sys_prctl() -> rax as i64 { linux_syscall(SYS_prctl, true); ret; }
+export io unsafe proc sys_seccomp() -> rax as i64 { linux_syscall(SYS_seccomp, false); ret; }
+export io unsafe proc sys_futex() -> rax as i64 { linux_syscall(SYS_futex, true); ret; }
+export io unsafe proc sys_sched_yield() -> rax as i64 { linux_syscall(SYS_sched_yield, false); ret; }
+export io unsafe proc sys_socketpair() -> rax as i64 { linux_syscall(SYS_socketpair, true); ret; }
+export io unsafe proc sys_sendmsg() -> rax as i64 { linux_syscall(SYS_sendmsg, false); ret; }
+export io unsafe proc sys_recvmsg() -> rax as i64 { linux_syscall(SYS_recvmsg, false); ret; }
+export io unsafe proc sys_fork() -> rax as i64 { linux_syscall(SYS_fork, false); ret; }
+export io unsafe proc sys_wait4() -> rax as i64 { linux_syscall(SYS_wait4, true); ret; }
+export io unsafe proc sys_kill() -> rax as i64 { linux_syscall(SYS_kill, false); ret; }
+export io unsafe proc sys_ftruncate() -> rax as i64 { linux_syscall(SYS_ftruncate, false); ret; }
+export io unsafe proc sys_memfd_create() -> rax as i64 { linux_syscall(SYS_memfd_create, false); ret; }
+export io unsafe proc sys_unshare() -> rax as i64 { linux_syscall(SYS_unshare, false); ret; }
+export io unsafe proc sys_landlock_create_ruleset() -> rax as i64 { linux_syscall(SYS_landlock_create_ruleset, false); ret; }
+export io unsafe proc sys_landlock_add_rule() -> rax as i64 { linux_syscall(SYS_landlock_add_rule, true); ret; }
+export io unsafe proc sys_landlock_restrict_self() -> rax as i64 { linux_syscall(SYS_landlock_restrict_self, false); ret; }
+export io unsafe proc sys_ioctl() -> rax as i64 { linux_syscall(SYS_ioctl, false); ret; }
+export io unsafe proc sys_pread64() -> rax as i64 { linux_syscall(SYS_pread64, true); ret; }
+export io unsafe proc sys_pwrite64() -> rax as i64 { linux_syscall(SYS_pwrite64, true); ret; }
+export io unsafe proc sys_fsync() -> rax as i64 { linux_syscall(SYS_fsync, false); ret; }
+export io unsafe proc sys_getdents64() -> rax as i64 { linux_syscall(SYS_getdents64, false); ret; }
+export io unsafe proc sys_mkdirat() -> rax as i64 { linux_syscall(SYS_mkdirat, false); ret; }
+export io unsafe proc sys_unlinkat() -> rax as i64 { linux_syscall(SYS_unlinkat, false); ret; }
+export io unsafe proc sys_renameat() -> rax as i64 { linux_syscall(SYS_renameat, true); ret; }
 
 export io unsafe proc sys_exit(code: rdi as u64) {
   mov eax, SYS_exit_group;

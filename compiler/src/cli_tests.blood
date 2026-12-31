@@ -442,7 +442,7 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         let find = std.sys.Fs.read_text("../examples/find_byte.mlw")?
         let swi = std.sys.Fs.read_text("../tests/corpus/gpu_swiglu_f32x4.mlw")?
         let wait = run_cli(bin, ["check", "--assumptions", "../tests/corpus/c_ok.mlw"], 0)?
-        assert wait.stdout.contains("<IoWait> assumes external completion") && !wait.stdout.contains("assumptions: none")
+        assert wait.stdout.contains("io_reclaim assumes external completion") && !wait.stdout.contains("assumptions: none")
         let launch = run_cli(bin, ["check", "--assumptions", "--target", "ptx", "../tests/corpus/gpu_swiglu_f32x4.mlw"], 0)?
         assert launch.stdout.contains("assumptions: none (0 trust boundaries)\nlaunch preconditions (3):")
         assert launch.stdout.contains("requires_align16")
@@ -516,8 +516,8 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
                 "--certify-inproc", "--deny-unsafe", file.clone()], 1)?
             assert check.stderr.contains(reason)
         }
-        std.sys.write_text(file, "target x86_64; proc raw() { <Unsafe> nop; </Unsafe> } export proc ok() {}")?
-        assert run_cli(bin, ["check", "--certify-inproc", file.clone()], 1)?.stderr.contains("proc 'raw' contains an unproved `<Unsafe>` block")
+        std.sys.write_text(file, "target x86_64; proc raw() { unsafe { nop; } } export proc ok() {}")?
+        assert run_cli(bin, ["check", "--certify-inproc", file.clone()], 1)?.stderr.contains("proc 'raw' contains an unproved `unsafe` block")
         // An import takes the same path: both commands accept, or both reject.
         let root = "$dir/linked_root.mlw"
         std.sys.write_text(root, "target x86_64; import \"linked_leaf.mlw\"; layout Cell { n:u64 } export io proc entry(p:mut ptr<Cell>) { leaf(p); }")?
@@ -539,6 +539,142 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         std.sys.write_text(file, rms.replace("requires weight.len", "requires x.len <= 4294966271\n  requires weight.len"))?
         let _ = isolated_build(bin, ["--deny-unsafe", "--emit", "ptx", "-o", "$dir/rms.ptx", file], 0)?
         assert std.sys.Fs.read_text("$dir/rms.ptx")?.contains(".visible .entry rmsnorm_f32x4(")
+    }
+}
+
+@timeout(ms: 90000)
+test "CLI builds and certifies one gpu proc for ptx, spirv, metal and wgsl through match target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_gpu_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/scale.mlw"
+        let other = "$dir/other.mlw"
+        let body = """
+            gpu proc scale(src: buffer<f32>, dst: mut buffer<f32>) workgroup(64) {
+              lease i: u32 = global_id.x;
+              if i < src.len && i < dst.len {
+                match target {
+                  ptx => { dst[i] = src[i] * 2.0; }
+                  spirv => { dst[i] = src[i] * 3.0; }
+                  metal => { dst[i] = src[i] * 4.0; }
+                  wgsl => { dst[i] = src[i] * 5.0; }
+                }
+              }
+            }
+            """
+        let src = "target ptx, spirv, metal, wgsl;\n$body"
+        std.sys.write_text(file, src)?
+        // Each target's own factor, so a certificate for one arm refuses the rest.
+        std.sys.write_text(other, src.replace("* 2.0", "* 7.0").replace("* 3.0", "* 7.0").replace("* 4.0", "* 7.0").replace("* 5.0", "* 7.0"))?
+        let rows: Vec<(str, str, str)> = [
+            ("ptx", "ptx", ".visible .entry scale("),
+            ("spirv", "spv", ""),
+            ("metal", "metal", "kernel void scale("),
+            ("wgsl", "wgsl", "@compute @workgroup_size(64) fn scale(")
+        ]
+        for (target, emit, entry) in rows {
+            let dest = "$dir/scale.$emit"
+            let _ = isolated_build(bin, ["--deny-unsafe", "--emit", emit.clone(), "-o", dest.clone(), file.clone()], 0)?
+            let bytes = std.sys.Fs.read(dest)?
+            if emit == "spv" {
+                assert bytes[0] == 3 && bytes[1] == 2 && bytes[2] == 0x23 && bytes[3] == 7
+            } else {
+                assert std.sys.Fs.read_text(dest)?.contains(entry)
+            }
+            let checked = run_cli("env", ["PATH=", "MALLOW_CERT_BIN=/bin/false", bin.clone(), "check",
+                "--certify-inproc", "--deny-unsafe", "--target", target.clone(), file.clone()], 0)?
+            assert checked.stdout.contains("LEAN CERTIFIED ($target)")
+            // The format follows from the target alone, and gives the same bytes.
+            let same = "$dir/same.$emit"
+            let _ = isolated_build(bin, ["--target", target.clone(), "-o", same.clone(), file.clone()], 0)?
+            assert std.sys.Fs.read(same)? == bytes
+            assert run_cli(bin, ["verify", dest.clone(), "--against", file.clone()], 0)?.stdout.contains("LEAN VERIFIED")
+            let _ = run_cli(bin, ["verify", dest.clone(), "--against", other.clone()], 1)?
+        }
+        let clash = isolated_build(bin, ["--target", "metal", "--emit", "spv", "-o", "$dir/clash.spv", file.clone()], 2)?
+        assert clash.stderr.contains("--emit spv is incompatible with --target metal") && !std.sys.Fs.exists("$dir/clash.spv")?
+
+        // A file that declares only ptx still builds every shader format, from its ptx arm.
+        std.sys.write_text(file, "target ptx;\n$body")?
+        for (emit, want) in [("ptx", ".visible .entry scale("), ("spv", ""), ("metal", "kernel void scale("), ("wgsl", "fn scale(")] {
+            let dest = "$dir/legacy.$emit"
+            let _ = isolated_build(bin, ["--deny-unsafe", "--emit", emit.clone(), "-o", dest.clone(), file.clone()], 0)?
+            if !want.is_empty() { assert std.sys.Fs.read_text(dest)?.contains(want) }
+            assert std.sys.Fs.read(dest)? != std.sys.Fs.read("$dir/scale.$emit")? || emit == "ptx"
+        }
+
+        // A declared target without an arm is an error, never an empty kernel.
+        std.sys.write_text(file, src.replace("wgsl => { dst[i] = src[i] * 5.0; }", ""))?
+        let hole = isolated_build(bin, ["--emit", "wgsl", "-o", "$dir/hole.wgsl", file.clone()], 1)?
+        assert hole.stderr.contains("E0504") && hole.stderr.contains("'wgsl'") && !std.sys.Fs.exists("$dir/hole.wgsl")?
+        // An index that no guard bounds stays an error on every target.
+        std.sys.write_text(file, src.replace("i < src.len && ", ""))?
+        for (target, emit, _) in rows {
+            let _ = run_cli(bin, ["check", "--target", target.clone(), file.clone()], 1)?
+            let _ = isolated_build(bin, ["--emit", emit.clone(), "-o", "$dir/open.$emit", file.clone()], 1)?
+            assert !std.sys.Fs.exists("$dir/open.$emit")?
+        }
+    }
+}
+
+@timeout(ms: 90000)
+test "CLI accepts plain effect statements and rejects their JSX spellings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_effects_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/effects.mlw"
+        let src = """
+            target x86_64, ptx;
+
+            global state: [u64; 4];
+
+            inline proc bump(v: u64, const by: u64) -> u64 {
+              return v + by;
+            }
+
+            gpu proc fill(v: mut vram<f32>) workgroup(64) {
+              barrier();
+            }
+
+            export io proc drive(b: mut slice<u8>, v: mut vram<f32>, x: u64) -> u64 {
+              io_submit(b);
+              io_reclaim(b);
+              gpu_dispatch(fill, 1, (v));
+              gpu_wait();
+              state[0] = bump(x, 3);
+              unsafe {
+                nop;
+              }
+              return state[0];
+            }
+
+            """
+        std.sys.write_text(file, src)?
+        let _ = run_cli(bin, ["fmt", "--check", file.clone()], 0)?
+        let ok = run_cli(bin, ["check", "--assumptions", file.clone()], 0)?
+        assert ok.stdout.contains("proc 'drive' contains an `unsafe` block")
+        assert ok.stdout.contains("io_reclaim assumes external completion of in-flight buffer 'b'")
+        let _ = isolated_build(bin, ["--allow-unsafe", "--emit", "elf", "-o", "$dir/effects.o", file.clone()], 0)?
+        for (plain, tag) in [
+            ("io_submit(b);", "<IoSubmit buf={b} />"),
+            ("io_reclaim(b);", "<IoReclaim buf={b} />"),
+            ("io_reclaim(b);", "<IoWait buf={b} />"),
+            ("gpu_dispatch(fill, 1, (v));", "<GpuDispatch kernel={fill} grid={1} args={(v)} />"),
+            ("gpu_wait();", "<GpuWait />"),
+            ("unsafe {\n    nop;\n  }", "<Unsafe> nop; </Unsafe>")
+        ] {
+            assert src.contains(plain)
+            std.sys.write_text(file, src.replace(plain, tag))?
+            assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("error[E0102]")
+            let _ = isolated_build(bin, ["--allow-unsafe", "--emit", "elf", "-o", "$dir/jsx.o", file.clone()], 1)?
+            assert !std.sys.Fs.exists("$dir/jsx.o")?
+        }
     }
 }
 
@@ -910,7 +1046,7 @@ test "CLI hermetic ELF bounds an infinite guest, returns normally, and rejects h
             "extern proc host();",
             "io proc io_helper() {}",
             "unsafe proc raw() { syscall; }",
-            "proc mixed() { <Unsafe> nop; </Unsafe> }"
+            "proc mixed() { unsafe { nop; } }"
         ] {
             std.sys.write_text(file, "target x86_64; export proc f() {} $bad")?
             let _ = run_cli(bin, ["check", "--hermetic", file.clone()], 1)?

@@ -199,8 +199,33 @@ priv fn arm64_gas(ir: mallow.ir.IrModule) -> str {
     out
 }
 
+// Base-2^32 long multiplication. Each cross product plus carry fits u64.
+// x8 is reserved (no indirect aggregate returns in the scalar ABI).
+priv fn arm64_mulhi(mut b: Arm64Builder, left: Arm64Home, right: Arm64Home, dst: Arm64Home) {
+    arm64_load_home(mut b, left, .X9)
+    arm64_load_home(mut b, right, .X10)
+    emit_arm64_mov_imm(mut b, .X8, 32)
+    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X16, n: .X9, m: .X8 })
+    b.code.push(.Mov { w: .W32, d: .X9, n: .X9 })
+    b.code.push(.Mov { w: .W32, d: .X10, n: .X10 })
+    b.code.push(.Alu { op: .Mul, w: .W64, d: .X17, n: .X9, m: .X10 })
+    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X17, n: .X17, m: .X8 })
+    b.code.push(.Madd { sub: false, w: .W64, d: .X17, n: .X16, m: .X10, a: .X17 })
+    arm64_load_home(mut b, right, .X10)
+    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X10, n: .X10, m: .X8 })
+    b.code.push(.Alu { op: .Mul, w: .W64, d: .X16, n: .X16, m: .X10 })
+    b.code.push(.Alu { op: .Mul, w: .W64, d: .X9, n: .X9, m: .X10 })
+    b.code.push(.Mov { w: .W32, d: .X10, n: .X17 })
+    b.code.push(.Alu { op: .Add, w: .W64, d: .X9, n: .X9, m: .X10 })
+    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X9, n: .X9, m: .X8 })
+    b.code.push(.Alu { op: .Lsr, w: .W64, d: .X17, n: .X17, m: .X8 })
+    b.code.push(.Alu { op: .Add, w: .W64, d: .X16, n: .X16, m: .X9 })
+    b.code.push(.Alu { op: .Add, w: .W64, d: .X9, n: .X16, m: .X17 })
+    arm64_store_home(mut b, .X9, dst)
+}
+
 priv fn arm64_is_inline_intrinsic(callee: str) -> bool {
-    callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64"
+    callee == "mulhi" || callee == "min" || callee == "max" || callee == "min_u64" || callee == "max_u64"
         || mallow.ir.float_builtin(callee) || callee == "sqrt_f32" || callee == "fma" || callee == "fma_f32"
 }
 
@@ -308,25 +333,6 @@ priv fn collect_arm64_used_as_value(pr: mallow.ir.IrProc) -> Set<u32> {
     used
 }
 
-// Integer and FP registers advance independently, sharing a single stack
-// cursor in argument order. Each half of a fat handle consumes one slot.
-// AAPCS64 slots are whole words. Apple packs each argument at its natural size
-// and alignment.
-@derive(Copy)
-priv struct Arm64CallSlots {
-    darwin: bool
-    ints: u8 = 0
-    fps: u8 = 0
-    stack: u32 = 0
-}
-
-priv fn Arm64CallSlots.stack_arg(mut slots: Arm64CallSlots, bytes: u32) -> mallow.ir.ParamLoc {
-    let size = if slots.darwin { bytes } else { 8u32 }
-    let off = mallow.ir.align_up_u32(slots.stack, size)
-    slots.stack = off + size
-    .StackArg(off)
-}
-
 // The packed size follows the callee's declared type, not the value passed.
 priv fn arm64_arg_type(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, callee: str, k: u64, arg: u32) -> mallow.ir.IrType {
     if idx.proc_by_name.get_cloned(callee) is .Some(pi) && k < idx.procs[pi].params.len() {
@@ -340,28 +346,46 @@ priv fn arm64_arg_bytes(ty: mallow.ir.IrType) -> u32 {
     match mallow.ir.storage_bytes(ty) { 1 => 1, 2 => 2, 4 => 4, _ => 8 }
 }
 
-// Lowering assigns AAPCS64 stack slots. Lay the same arguments out for Apple.
+// Use the generated Lean ABI for both sides of a call. Narrow types of
+// equal size have identical placement. FP and GP cursors are independent.
+priv fn arm64_abi(darwin: bool) -> mallow.ir.AbiKind {
+    if darwin { .DarwinArm64 } else { .LinuxArm64 }
+}
+
+priv fn arm64_shape(ty: mallow.ir.IrType) -> mallow.ir.AbiParamShape {
+    if ty.is_fat_handle() { return .Slice }
+    if ty is .Prim(.F32) { return .Scalar(.F32) }
+    if ty is .Prim(.F64) { return .Scalar(.F64) }
+    match arm64_arg_bytes(ty) {
+        1 => .Scalar(.U8)
+        2 => .Scalar(.U16)
+        4 => .Scalar(.U32)
+        _ => .Scalar(.U64)
+    }
+}
+
+priv fn arm64_loc(loc: mallow.ir.AbiArgLoc) -> mallow.ir.ParamLoc {
+    match loc {
+        .GpReg(r) | .FpReg(r) => .Reg(r.to_u8())
+        .Stack { byte_off, .. } => .StackArg(byte_off.to_u32())
+    }
+}
+
 priv fn arm64_params(pr: mallow.ir.IrProc, darwin: bool) -> Vec<mallow.ir.IrParam> {
     let out = pr.abi_params.clone()
-    if !darwin { return out }
-    let slots = Arm64CallSlots { darwin }
+    let locs = mallow.ir.abi_place_params(arm64_abi(darwin), out.map { p => arm64_shape(p.ty) })
     for i in 0..out.len() {
-        if out[i].loc is .StackArg(_) { out[i].loc = slots.stack_arg(arm64_arg_bytes(out[i].ty)) }
-        if out[i].aux_loc is .Some(.StackArg(_)) { out[i].aux_loc = .Some(slots.stack_arg(8)) }
+        out[i].loc = arm64_loc(locs[i].primary)
+        out[i].aux_loc = if locs[i].aux is .Some(loc) { .Some(arm64_loc(loc)) } else { .None }
     }
     out
 }
 
-priv fn Arm64CallSlots.next_arg(mut slots: Arm64CallSlots, fp: bool, bytes: u32) -> mallow.ir.ParamLoc {
-    if fp && slots.fps < 8 {
-        slots.fps += 1
-        return .Reg(slots.fps - 1)
-    }
-    if !fp && slots.ints < 8 {
-        slots.ints += 1
-        return .Reg(slots.ints - 1)
-    }
-    slots.stack_arg(bytes)
+priv fn arm64_call_shapes(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, callee: str,
+    args: Vec<mallow.ir.ValId>) -> Vec<mallow.ir.AbiParamShape> {
+    let shapes: Vec<mallow.ir.AbiParamShape> = []
+    for k in 0..args.len() { shapes.push(arm64_shape(arm64_arg_type(idx, pr, callee, k, args[k].idx))) }
+    shapes
 }
 
 priv fn arm64_place_int_arg(mut b: Arm64Builder, home: Arm64Home, loc: mallow.ir.ParamLoc, bytes: u32) {
@@ -382,13 +406,16 @@ priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwi
     for op in pr.ops {
         if op is .Call { callee, args, .. } && (idx.proc_by_name.contains(callee) || !arm64_is_inline_intrinsic(callee)) {
             is_leaf = false
-            let slots = Arm64CallSlots { darwin }
-            for k in 0..args.len() {
-                let a = args[k].idx
-                let _ = slots.next_arg(arm64_is_fp_val(pr, a), arm64_arg_bytes(arm64_arg_type(idx, pr, callee, k, a)))
-                if pr.vals[a.to_u64()].ty.is_fat_handle() { let _ = slots.next_arg(false, 8) }
+            let shapes = arm64_call_shapes(idx, pr, callee, args)
+            let locs = mallow.ir.abi_place_params(arm64_abi(darwin), shapes)
+            for loc in locs {
+                if loc.primary is .Stack { byte_off, size, align } {
+                    outgoing = std.num.max(outgoing, (byte_off + std.num.max(size, align)).to_u32())
+                }
+                if loc.aux is .Some(.Stack { byte_off, .. }) {
+                    outgoing = std.num.max(outgoing, byte_off.to_u32() + 8)
+                }
             }
-            outgoing = std.num.max(outgoing, slots.stack)
         }
         if op is .GpuSubmit { .. } | .GpuWait {
             is_leaf = false
@@ -407,6 +434,81 @@ priv fn arm64_frame_plan(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwi
     }
 
     (is_leaf, slot_offsets, frame.end())
+}
+
+// A spilled scalar only needs a word in blocks where it is live. Track
+// whole blocks (including both ends of parallel edge copies), so deferred
+// comparisons can still read their operands at the branch. Arguments,
+// views and explicit user slots keep their original homes.
+priv fn arm64_pack_spills(pr: mallow.ir.IrProc, mut homes: Vec<Arm64HomePair>, base: u32) -> u32 {
+    let nb = pr.blocks.len()
+    let pred: Vec<Vec<u64>> = Vec.filled(nb, [])
+    let defs = Vec.filled(pr.vals.len(), nb)
+    let uses: Vec<(u64, u32)> = []
+    let live: Vec<Set<u64>> = Vec.filled(pr.vals.len(), Set.new())
+    for bi in 0..nb {
+        let blk = pr.blocks[bi]
+        for v in blk.params {
+            defs[v.idx.to_u64()] = bi
+            uses.push((bi, v.idx))
+        }
+        let start = blk.op_start.to_u64()
+        for oi in start..(start + blk.op_len.to_u64()) {
+            let op = pr.ops[oi]
+            if op.dst_val() is .Some(v) {
+                defs[v.to_u64()] = bi
+                uses.push((bi, v))
+            }
+            for v in op.inputs() { uses.push((bi, v)) }
+        }
+    }
+    for edge in pr.edges {
+        let bi = edge.from.idx.to_u64()
+        let to = edge.to.idx.to_u64()
+        pred[to].push(bi)
+        for v in edge.args { uses.push((bi, v.idx)) }
+        if edge.kind is .CondTrue(v) | .CondFalse(v) { uses.push((bi, v.idx)) }
+    }
+    while !uses.is_empty() {
+        let (bi, v) = uses.pop() ?? break
+        let i = v.to_u64()
+        if defs[i] == nb || !live[i].insert(bi) || defs[i] == bi { continue }
+        for from in pred[bi] { uses.push((from, v)) }
+    }
+    for edge in pr.edges {
+        for v in pr.blocks[edge.to.idx.to_u64()].params {
+            let _ = live[v.idx.to_u64()].insert(edge.from.idx.to_u64())
+        }
+    }
+    let occupied: Vec<Set<u64>> = []
+    let end = base
+    // Leave untracked definitions and pairs in dedicated slots.
+    for i in 0..homes.len() {
+        if homes[i].primary is .FrameSlot(off) && off >= base {
+            if defs[i] == nb || homes[i].aux.is_some() {
+                homes[i].primary = .FrameSlot(end)
+                end += 8
+                if homes[i].aux.is_some() { homes[i].aux = .Some(.FrameSlot(end)); end += 8 }
+            }
+        }
+    }
+    for i in 0..homes.len() {
+        if defs[i] == nb || homes[i].aux.is_some() { continue }
+        let .FrameSlot(off) = homes[i].primary else { continue }
+        if off < base { continue }
+        let slot = 0u64
+        while slot < occupied.len() {
+            let clash = for bi in live[i].items_view() {
+                if occupied[slot].contains(bi) { break true }
+            } else { false }
+            if !clash { break }
+            slot += 1
+        }
+        if slot == occupied.len() { occupied.push(Set.new()) }
+        for bi in live[i].items_view() { let _ = occupied[slot].insert(bi) }
+        homes[i].primary = .FrameSlot(end + slot.to_u32() * 8)
+    }
+    end + occupied.len().to_u32() * 8
 }
 
 // Shared lowering boundary. The object writers and the GAS printer read the same stream.
@@ -509,6 +611,7 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
         if pr.ops[oi].dst_val() is .Some(d) { let _ = unused.insert(d) }
     }
 
+    let spill_base = cur_frame
     // 3. Assign homes to non-param ValIds
     for vi in 0..n_vals {
         if is_param_val[vi] || unused.contains(vi.to_u32()) { continue }
@@ -551,6 +654,12 @@ priv fn arm64_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set
             let h = alloc_arm64_persistent(callee_pool, mut next_callee, mut used_callee, mut cur_frame)
             homes[vi] = Arm64HomePair { primary: h, aux: .None }
         }
+    }
+
+    // Preserve ordinary frame layouts. Reuse spill words only when the
+    // frame and up to six saved pairs threaten the 4 KiB per-call budget.
+    if cur_frame > 4096 - 6 * 16 && cur_frame > spill_base && pr.views.is_empty() && pr.blocks.len() > 1 {
+        cur_frame = arm64_pack_spills(pr, mut homes, spill_base)
     }
 
     // Pair callee-saved registers into 16-byte `stp`/`ldp` pairs (`x29, x30` first if non-leaf)
@@ -1873,6 +1982,11 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
             }
         }
         .Call { dst, callee, args } => {
+            if callee == "mulhi" && !b.index.proc_by_name.contains(callee) && args.len() == 2 && dst is .Some(d) {
+                arm64_mulhi(mut b, b.homes[args[0].idx.to_u64()].primary, b.homes[args[1].idx.to_u64()].primary,
+                    b.homes[d.idx.to_u64()].primary)
+                return
+            }
             // Inline branchless `min` / `max` (NEVER `bl min` in a leaf proc!)
             if is_inline_math(b.index, callee) && args.len() == 2 {
                 if dst is .Some(dv) {
@@ -1951,14 +2065,15 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                 return
             }
 
-            let slots = Arm64CallSlots { darwin: b.darwin }
+            let shapes = arm64_call_shapes(b.index, b.pr, callee, args)
+            let locs = mallow.ir.abi_place_params(arm64_abi(b.darwin), shapes)
             for k in 0..args.len() {
                 let a = args[k]
                 let bytes = arm64_arg_bytes(arm64_arg_type(b.index, b.pr, callee, k, a.idx))
                 let ah = b.homes[a.idx.to_u64()]
                 if arm64_is_fp_val(b.pr, a.idx) {
                     let w = arm64_fp_width(b.pr, a.idx)
-                    match slots.next_arg(true, bytes) {
+                    match arm64_loc(locs[k].primary) {
                         .Reg(r) => arm64_load_fp_home(mut b, w, ah.primary, mallow.isa.arm64_vreg(r) ?? .V0)
                         .StackArg(off) => {
                             let r = arm64_fp_home_to_reg(mut b, w, ah.primary, .V16)
@@ -1966,9 +2081,9 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
                         }
                     }
                 } else {
-                    arm64_place_int_arg(mut b, ah.primary, slots.next_arg(false, bytes), bytes)
-                    if ah.aux is .Some(a1) {
-                        arm64_place_int_arg(mut b, a1, slots.next_arg(false, 8), 8)
+                    arm64_place_int_arg(mut b, ah.primary, arm64_loc(locs[k].primary), bytes)
+                    if ah.aux is .Some(a1) && locs[k].aux is .Some(aux) {
+                        arm64_place_int_arg(mut b, a1, arm64_loc(aux), 8)
                     }
                 }
             }

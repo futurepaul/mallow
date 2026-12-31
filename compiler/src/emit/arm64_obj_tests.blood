@@ -562,14 +562,9 @@ test "arm64 universal Blood certificates, Lean FFI rejection and QEMU" {
             lake build MallowCert.Arm64Audit MallowCert.Arm64Ffi
             lake env lean --run MallowCert/Arm64Audit.lean --cert "$1"
             dir=$1
-            modules="Machine Domain WireReader Arm64Mach Arm64Machine Arm64Certify Arm64Object Arm64Ffi"
-            set --
-            for m in $$modules; do set -- "$@" "MallowCert.$$m:c.o.export"; done
-            lake build "$@"
-            set --
-            for m in $$modules; do set -- "$@" ".lake/build/ir/MallowCert/$$m.c.o.export"; done
+            lake build MallowCert:static.export
             clang -I"$(lean --print-prefix)/include" -c "$$dir/ffi.c" -o "$$dir/ffi.o"
-            lake env leanc -o "$$dir/ffi" "$$dir/ffi.o" "$@"
+            lake env leanc -o "$$dir/ffi" "$$dir/ffi.o" .lake/build/lib/libmallow_x2dcert_MallowCert.a.export
             cd "$$dir"
             touch empty
             for fmt in elf macho; do
@@ -1657,5 +1652,166 @@ test "source policy PTP1 bytes equal the live PTX emitter and its refusals" {
                 }
             }
         }
+    }
+}
+
+test "arm64 linked imports certify both containers and run local callees and private data under QEMU" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_link_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let ws = mallow.verify.check_workspace_sources([
+            mallow.verify.WorkspaceSource { path: "a.mlw", src: """
+                target arm64;
+                import "b.mlw";
+                global calls: u32;
+                proc helper(x: u32) -> u32 { return x + 1; }
+                export proc a_sc(x: u32) -> u32 { return b_scalar(x); }
+                export proc a_two(s: slice<u8>) -> u32 { return b_get(s, 0) + b_get(s, 1); }
+                export proc a_count() -> u32 { calls[0] = helper(calls[0]); return calls[0] + b_count(); }
+                """ },
+            mallow.verify.WorkspaceSource { path: "b.mlw", src: """
+                target arm64;
+                import "c.mlw";
+                global calls: u32;
+                proc helper(x: u32) -> u32 { return triple(x); }
+                export proc b_get(s: slice<u8>, i: u64) -> u32 { if i < s.len { return s[i]; } return 0; }
+                export proc b_scalar(x: u32) -> u32 { return helper(x); }
+                export proc b_count() -> u32 { calls[0] = calls[0] + 10; return calls[0]; }
+                export proc b_unused(x: u32) -> u32 { return x; }
+                """ },
+            mallow.verify.WorkspaceSource { path: "c.mlw", src: """
+                target arm64;
+                export proc triple(x: u32) -> u32 { return x * 3; }
+                """ },
+        ], .Some(.Arm64))
+        for detail in ws.error_details { std.sys.Stdio.eprintln(detail) }
+        assert ws.diags.is_empty()
+        let modules = mallow.verify.link_order(ws.modules, 0)
+        assert emit_arm64_linked([], .Elf64) is .Err(_)
+        assert emit_arm64_linked([modules[0].clone()], .Elf64) is .Err(_)
+        assert emit_arm64_linked([modules[0].clone(), modules[1].clone(), modules[1].clone()], .MachO64) is .Err(_)
+        for format in [Arm64Format.Elf64, .MachO64] {
+            let bytes = certify_arm64_linked(modules, format)?
+            assert emit_arm64_linked(modules, format) is .Ok(raw) && raw == bytes
+            let (wire, cert, obj) = arm64_linked_artifact(modules, format)?
+            assert bytes == obj
+            let bad = obj.clone()
+            bad[bad.len()-1] ^= 1
+            assert mallow.verify.check_arm64_object_inproc(wire, cert, bad) is .Rejected
+            std.sys.Fs.write(if format is .Elf64 { "$dir/root.o" } else { "$dir/mac.o" }, bytes)?
+        }
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            readelf -Ws root.o > syms
+            grep -q 'LOCAL.*m1.b_get$' syms
+            grep -q 'LOCAL.*m2.triple$' syms
+            grep -q 'GLOBAL.*a_two$' syms
+            ! grep -q b_unused syms
+            llvm-nm mac.o > macsyms
+            grep -q ' t _m1.b_get$' macsyms
+            ! grep -q b_unused macsyms
+            cat > driver.c <<'C'
+            extern unsigned a_sc(unsigned), a_two(const unsigned char *, unsigned long), a_count(void);
+            int run(void) {
+                const unsigned char data[] = {4,9};
+                if (a_sc(17) != 51 || a_two(data,2) != 13 || a_two(data,1) != 4 || a_two(data,0) != 0) return 1;
+                if (a_count() != 11 || a_count() != 22) return 2;
+                return 0;
+            }
+            __asm__(".globl _start; _start: bl run; mov x8,#93; svc #0");
+            C
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o root.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static live
+            """, "arm64-linked", dir.clone()]
+        let _ = std.sys.Process.run(run)?
+    }
+}
+
+test "arm64 min mask remainder and countdown preserve exact bounds across branches and loops" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_bounds_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = arm_run_both(tmp.path(), """
+            target arm64;
+            export proc copy_min(d: mut slice<u8>, s: slice<u8>) {
+                for i in 0..min(s.len, d.len) { d[i] = s[i]; }
+            }
+            export proc last(s: slice<u8>, h: u64) -> u8 {
+                if s.len > 0 { return s[min(h, s.len - 1)]; } return 0;
+            }
+            export proc masked(s: slice<u8>, h: u64) -> u8 {
+                if s.len > 0 { return s[h & (s.len - 1)]; } return 0;
+            }
+            export proc modulo(s: slice<u8>, h: u64) -> u8 {
+                if s.len > 0 { return s[h % s.len]; } return 0;
+            }
+            export proc clear(d: mut slice<u8>) {
+                lease i: u64 = d.len;
+                while i > 0 { i -= 1; if i < d.len { d[i] = 0; } }
+            }
+            export proc divc(a: i32) -> i32 { return a / 10 + a % 7; }
+            """, """
+            typedef unsigned char B;
+            typedef unsigned long U;
+            extern void copy_min(B*,U,const B*,U), clear(B*,U);
+            extern B last(const B*,U,U), masked(const B*,U,U), modulo(const B*,U,U);
+            extern int divc(int);
+            static int check(void) {
+                B src[] = {1,2,3,4,5}, dst[] = {6,7,8,9};
+                copy_min(dst,3,src,5);
+                if (dst[0]!=1 || dst[2]!=3 || dst[3]!=9) return 1;
+                clear(dst,3);
+                if (dst[0] || dst[1] || dst[2] || dst[3]!=9) return 2;
+                if (last(src,0,7) || masked(src,0,1) || modulo(src,0,3)) return 3;
+                if (last(src,5,~0UL)!=5 || masked(src,5,3)!=1 || modulo(src,5,8)!=4) return 4;
+                if (divc(-127)!=-13 || divc(127)!=13) return 5;
+                return 0;
+            }
+            """)?
+    }
+}
+
+test "arm64 wide module wire retains high symbol indices and rejects truncation" {
+    provide { mallow.verify.MwCert } {
+        let src = "target arm64;\n"
+        for i in 0..260 { src.push("proc local$i() -> u64 { return $i; }\n") }
+        src.push("export proc entry() -> u64 { return local259(); }")
+        let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (wire, cert, bytes) = arm64_artifact(c.ir, fmt)?
+            assert wire[4] >= 4 && cert[7] == 0xc0
+            assert mallow.verify.check_arm64_object_inproc(wire, cert, bytes) is .Ok
+            assert mallow.verify.check_arm64_object_inproc(wire, cert[0..cert.len()-1], bytes) is .ParseError
+            assert mallow.verify.check_arm64_object_inproc(wire[0..wire.len()-1], cert, bytes) is .ParseError
+        }
+    }
+}
+
+test "arm64 large frame reuses disjoint spills across calls and branch joins" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_spills_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src = """
+            target arm64;
+            proc bump(x: u64) -> u64 { return x + 1; }
+            export proc many(n: u64) -> u64 { lease x: u64 = 3;
+            """
+        // Without reuse these temporaries exceed the 4 KiB per-call budget.
+        for i in 0..160 { src.push("if n > $i { x = bump(x) + $i; }\n") }
+        src.push("return x; }")
+        let _ = arm_run_both(tmp.path(), src, """
+            extern unsigned long many(unsigned long);
+            static int check(void) {
+                for (unsigned long i = 0; i <= 160; ++i)
+                    if (many(i) != 3 + i*(i+1)/2) return 1;
+                return many(~0UL) != many(160);
+            }
+            """)?
     }
 }

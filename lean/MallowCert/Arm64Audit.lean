@@ -123,6 +123,20 @@ run_cmd do
   unless check #[.b 0] && !check #[.movz .w64 .x19 0 0,.b 0] do
     throwError "loop closure or intermediate register check failed"
   let slice : Arm64Policy := {p with slices := [⟨.reg .x0,.reg .x1,1,false⟩]}
+  -- The nonzero edge must dominate subtraction. CSEL and MSUB must
+  -- reference the exact operands of the earlier comparison and division.
+  let access : Array Arm64Insn := #[.alu .add .w64 .x5 .x0 .x4,.mem .ldrb .x0 .x5 (.scaled 0),.ret]
+  let nonempty : Array Arm64Insn := #[.cmpImm .w64 .x1 0,.bCond .hi 2,.ret]
+  let last : Array Arm64Insn := #[.movz .w64 .x3 1 0,.alu .sub .w64 .x3 .x1 .x3]
+  let select := fun (r : R) => #[Arm64Insn.cmp .w64 .x2 .x3,.csel .w64 .x4 .x2 r .lo]
+  let mask : Array Arm64Insn := #[.alu .and .w64 .x4 .x2 .x3]
+  let rem := fun (r : R) => #[Arm64Insn.alu .udiv .w64 .x3 .x2 .x1,.madd true .w64 .x4 .x3 .x1 r]
+  let guarded := fun ops => arm64_certify slice [] (nonempty ++ ops ++ access)
+  unless guarded (last ++ select .x3) && guarded (last ++ mask) && guarded (rem .x2) &&
+      !guarded (last ++ select .x6) && !guarded (rem .x6) &&
+      !arm64_certify slice [] (last ++ mask ++ access) &&
+      !arm64_certify slice [] (rem .x2 ++ access) do
+    throwError "ARM64 min, mask or modulo lost its guard or operand identity"
   if arm64_certify slice [] #[.movz .w64 .x3 4 0,.alu .add .w64 .x4 .x2 .x3,
       .cmp .w64 .x4 .x1,.bCond .ls 2,.ret,.alu .add .w64 .x5 .x0 .x2,
       .mem (.ldr .w32) .x0 .x5 (.scaled 0),.ret] then

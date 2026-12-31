@@ -1,0 +1,520 @@
+import MallowCert.Arm64.Step
+
+namespace MallowCert.Arm64
+
+variable {p : Arm64Policy} {im : Image} {e s : State} {ν : Nat → X} {a : Abs}
+
+/-- An untrusted inference hint. A cut marks a loop head, where inference
+    keeps a single assertion. The closure pass never reads it. -/
+structure Cut where
+  pc : Nat
+  index : R
+  keep : List R
+
+abbrev Arm64Cert := List Cut
+
+def balanced (a : Abs) : Prop :=
+  a.locals = 0 ∧ a.pairs = [] ∧ ∀ r ∈ Arm64Reg.x30 :: savedX, a.reg r = .ref r.entryId
+
+instance (a : Abs) : Decidable (balanced a) := by unfold balanced; infer_instance
+
+theorem restored (h : Holds im e ν a s) (ok : balanced a) : Preserved e s := by
+  obtain ⟨locals,pairs,regs'⟩ := ok
+  have dep := h.depth
+  simp [locals,pairs] at dep
+  refine ⟨BitVec.eq_of_toNat_eq dep,h.pristine (r := .x30) (by decide) (regs' _ (by simp)),?_,h.vec⟩
+  intro r hr
+  have sp : r ≠ .sp := by rintro rfl; simp [savedX] at hr
+  have zr : r ≠ .xzr := by rintro rfl; simp [savedX] at hr
+  simpa [State.read,sp,zr] using h.pristine sp (regs' r (by simp [hr]))
+
+/-- The word a callee will read as this argument. A stack argument is a
+    tracked slot at the bottom of the caller's frame. -/
+def argVal (a : Abs) : Loc → Value
+  | .reg r => if r.code.toNat < 8 then a.reg r else .top
+  | .stack off => if off < 960 then (a.mem.lookup off).getD .top else .top
+
+-- Exact forwarding preserves the caller's physical region and its element
+-- count. Writable aliases are ruled out on the symbolic origins as well.
+def Borrow (p : Arm64Policy) (a : Abs) (q : ProcGrant) : Prop :=
+  a.depth + q.stackBytes ≤ p.stackBytes ∧
+  (∀ arg ∈ q.args, arg.1+arg.2 ≤ a.locals ∧ hasInit a arg.1 arg.2 = true) ∧
+  (∀ l ∈ q.slices, ∃ r ∈ p.slices, argVal a l.base = .ref r.base.id ∧ argVal a l.count = .ref r.count.id ∧
+      r.stride = l.stride ∧ r.write = l.write) ∧
+  (∀ l ∈ q.ptrs, ∃ r ∈ p.ptrs, argVal a l.base = .ref r.base.id ∧ r.size = l.size ∧ r.write = l.write) ∧
+  ∀ l ∈ handles q.slices q.ptrs, ∀ r ∈ handles q.slices q.ptrs,
+    l.1 ≠ r.1 → (l.2 = true ∨ r.2 = true) →
+    ∃ x ∈ handles p.slices p.ptrs, ∃ y ∈ handles p.slices p.ptrs,
+      x.1 ≠ y.1 ∧ (x.2 = true ∨ y.2 = true) ∧ x.1.ok ∧ y.1.ok ∧
+      argVal a l.1 = .ref x.1.id ∧ argVal a r.1 = .ref y.1.id
+
+set_option synthInstance.maxSize 2048 in
+instance (p a q) : Decidable (Borrow p a q) := by unfold Borrow; infer_instance
+
+def callState (s : State) (addr : X) : State :=
+  {s.put .x30 (BitVec.ofNat 64 (s.pc + 4)) with pc := addr.toNat}
+
+theorem call_bytes (s : State) (addr : X) : (callState s addr).bytes = s.bytes ∧ (callState s addr).sp = s.sp := by
+  simp [callState,State.put]
+
+theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
+    {q} {addr : X} (ok : Borrow p a q) (pc : addr.toNat = im.base + 4*q.start) :
+    Entry (p.forProc q) im (callState s addr) := by
+  have fwd {l x : Loc} (hx : x.ok) (val : argVal a l = .ref x.id) :
+      l.ok ∧ l.read (callState s addr) = x.read e := by
+    cases l with
+    | reg r =>
+      simp only [argVal] at val
+      split at val <;> try contradiction
+      rename_i hr
+      have ns : r ≠ .sp := by rintro rfl; contradiction
+      have nl : r ≠ .x30 := by rintro rfl; contradiction
+      refine ⟨ns,?_⟩
+      have old : (callState s addr).read r = s.read r := by simp [callState,State.put,State.read,ns,nl]
+      rw [Loc.read,old]
+      simpa [val,Value.den,env_loc e ν hx] using h.reg r ns
+    | stack off =>
+      simp only [argVal] at val
+      split at val <;> try contradiction
+      rename_i hr
+      refine ⟨hr,?_⟩
+      cases hv : a.mem.lookup off with
+      | none => simp [hv] at val
+      | some v =>
+        simp [hv] at val
+        subst v
+        have slot := (h.mem _ (lookup_mem hv)).2
+        rw [Loc.read,(call_bytes s addr).1,(call_bytes s addr).2]
+        simpa [Value.den,env_loc e ν hx] using slot
+  obtain ⟨space,args,ss,ps,distinct⟩ := ok
+  have dep := h.depth
+  unfold Abs.depth at space
+  refine ⟨pc,he.linked,h.stack,?_,?_,?_,?_,?_,?_,he.globals⟩
+  · change im.stackLo + q.stackBytes ≤ s.sp.toNat
+    have := he.space
+    omega
+  · intro i _
+    constructor
+    · simp [Arm64Policy.forProc,Interval.full,Interval.contains,BitVec.le_def]; omega
+    · change _ &&& ~~~(BitVec.allOnes 64) = 0
+      simp
+  · intro l hl r hr ne wr
+    obtain ⟨x,hx,y,hy,neq,w,ns,nt,h₁,h₂⟩ := distinct l hl r hr ne wr
+    rw [(fwd ns h₁).2,(fwd nt h₂).2]
+    exact he.distinct x hx y hy neq w
+  · intro l hl
+    obtain ⟨r,hr,rb,rc,stride,wr⟩ := ss l hl
+    obtain ⟨nb,nc,hc',mem⟩ := he.slices r hr
+    refine ⟨(fwd nb rb).1,(fwd nc rc).1,?_⟩
+    rw [(fwd nb rb).2,(fwd nc rc).2,← stride,← wr]
+    exact ⟨hc',mem⟩
+  · intro arg ha
+    obtain ⟨fit,init⟩ := args arg ha
+    have := he.stack.2.1
+    change s.sp.toNat + arg.1 + arg.2 ≤ im.stackHi ∧ ∀ i < arg.2, s.initialized (s.sp.toNat + arg.1 + i) = true
+    exact ⟨by omega,hasInit_sound h init⟩
+  · intro l hl
+    obtain ⟨r,hr,rb,size,wr⟩ := ps l hl
+    obtain ⟨nb,mem⟩ := he.ptrs r hr
+    refine ⟨(fwd nb rb).1,?_⟩
+    rw [(fwd nb rb).2,← size,← wr]
+    exact mem
+
+/-- The callee may overwrite caller-saved registers, but no byte at or above
+    the SP at the call. Initialized bytes, spilled slots and bounds remain. -/
+def afterCall (a : Abs) : Abs :=
+  {a with cmp := none, reg := fun r => if r ∈ savedX then a.reg r else .top, init := a.init % 2^a.locals}
+
+def Returned (im : Image) (entry u : State) : Prop :=
+  Preserved entry u ∧ ReadOnly im entry u.bytes ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
+
+def resume (u : State) : State := {u with pc := (u.read .x30).toNat}
+
+theorem Saved.bounded {f g : Nat → UInt8} {pos pairs top}
+    (h : Saved e f pos pairs) (room : pos + pairs.length * 16 ≤ top)
+    (hg : ∀ i, pos ≤ i → i < top → g i = f i) : Saved e g pos pairs := by
+  induction pairs generalizing pos with
+  | nil => trivial
+  | cons ab tail ih =>
+    simp only [Saved,List.length_cons] at h room ⊢
+    refine ⟨?_, ih h.2 (by omega) (fun i hi => hg i (by omega))⟩
+    rw [← h.1]
+    unfold loadBytes
+    have hb (i : Nat) (hi : i < 16) : g (pos+i) = f (pos+i) := hg _ (by omega) (by omega)
+    rw [show List.range 16 = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15] by decide]
+    simp (disch := decide) only [List.foldl_cons,List.foldl_nil,hb]
+
+theorem ReadOnly.trans {u : State} (a : ReadOnly im e s.bytes) (b : ReadOnly im s u.bytes) :
+    ReadOnly im e u.bytes := fun r hr wr i lo hi => (b r hr wr i lo hi).trans (a r hr wr i lo hi)
+
+theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
+    (post : Returned im (callState s addr) u) : Holds im e ν (afterCall a) (resume u) := by
+  obtain ⟨⟨sp,_,xs,vs⟩,ro,caller,platform⟩ := post
+  change u.sp = s.sp at sp
+  have dep := h.depth
+  have top := he.stack.2.1
+  have same (i) (lo : s.sp.toNat ≤ i) (hi : i < im.stackHi) :
+      u.bytes i = s.bytes i ∧ (s.initialized i = true → u.initialized i = true) := caller i lo hi
+  refine ⟨?_,trivial,h.edges,?_,?_,?_,h.ro.trans (s := s) ro,platform.trans h.platform,?_,?_,?_,?_⟩
+  · intro r hr
+    simp only [afterCall]
+    split
+    · rename_i mem
+      have ne : r ≠ .x30 := by rintro rfl; simp [savedX] at mem
+      have eq : (resume u).read r = s.read r := by simp [resume,State.read,hr,xs r mem,callState,State.put,ne]
+      rw [eq]
+      exact h.reg r hr
+    · trivial
+  · simpa only [resume,stackOK,sp] using h.stack
+  · simpa only [resume,afterCall,sp] using h.depth
+  · simp only [resume,afterCall,sp]
+    exact h.saved.bounded (top := im.stackHi) (by omega) fun i lo hi => (same i (by omega) hi).1
+  · intro i hi
+    simp only [afterCall,Nat.testBit_mod_two_pow,Bool.and_eq_true,decide_eq_true_eq] at hi
+    simp only [resume,sp]
+    exact (caller _ (by change s.sp.toNat ≤ _; omega) (by omega)).2 (h.init _ hi.2)
+  · intro i lo hi
+    have old := h.caller i lo hi
+    have mid := same i (by omega) hi
+    exact ⟨mid.1.trans old.1,mid.2 ∘ old.2⟩
+  · intro r hr
+    exact (vs r hr).trans (h.vec r hr)
+  · intro m hm
+    obtain ⟨fit,val⟩ := h.mem m hm
+    refine ⟨fit,?_⟩
+    simp only [resume,sp]
+    rw [word_same (f := s.bytes)]
+    · exact val
+    · intro i hi; exact (same _ (by omega) (by omega)).1
+
+/-- `implies a b`: every state described by `a` is described by `b`. -/
+def implies (a b : Abs) : Bool :=
+  a.locals == b.locals && a.pairs == b.pairs && regs.all (fun r => b.reg r == .top || a.reg r == b.reg r) &&
+  (b.cmp == none || a.cmp == b.cmp) && a.init &&& b.init == b.init &&
+  (a.mem == b.mem || b.mem.all (fun m => a.mem.contains m)) &&
+  b.edges.all (fun d => (a.edges.any fun c => decide (c = d)) || prove a.edges d.lhs d.rhs d.offset)
+
+theorem implies_sound (h : Holds im e ν a s) {b : Abs} (ok : implies a b = true) : Holds im e ν b s := by
+  simp only [implies,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,List.all_eq_true,List.contains_iff_mem] at ok
+  obtain ⟨⟨⟨⟨⟨⟨locals,pairs⟩,reg⟩,cmp⟩,init⟩,mem⟩,edges⟩ := ok
+  refine ⟨?_,?_,?_,h.stack,?_,?_,h.ro,h.platform,?_,h.caller,h.vec,?_⟩
+  · intro r hr
+    rcases reg r (mem_regs r) with top | eq
+    · rw [top]; trivial
+    · rw [← eq]; exact h.reg r hr
+  · rcases cmp with none | eq
+    · rw [none]; trivial
+    · rw [← eq]; exact h.cmp
+  · intro d hd
+    rcases edges d hd with old | new
+    · obtain ⟨c,hc,eq⟩ := List.any_eq_true.mp old
+      exact of_decide_eq_true eq ▸ h.edges c hc
+    · exact prove_sound h.edges new
+  · rw [← locals,← pairs]; exact h.depth
+  · rw [← locals,← pairs]; exact h.saved
+  · intro i hi
+    apply h.init
+    rw [← init,Nat.testBit_and,Bool.and_eq_true] at hi
+    exact hi.1
+  · intro m hm
+    rw [← locals]
+    exact h.mem m (mem.elim (fun eq => eq.symm ▸ hm) (fun sub => sub m hm))
+
+/-- An assertion with the locations it renames on arrival. -/
+abbrev Fix := Abs × List (Nat × Loc)
+abbrev Node := Nat × Abs
+/-- Store just this procedure's rows. Successors and ghost names still
+    refer to absolute word indices in the linked object. -/
+structure Graph where
+  start : Nat
+  rows : Array (List Fix)
+
+def Graph.pcs (g : Graph) := List.range' g.start g.rows.size
+
+def bindAll (phi : List (Nat × Loc)) (a : Abs) : Abs := phi.foldl (fun a m => bindLoc m.1 m.2 a) a
+
+theorem bindAll_sound (h : Holds im e ν a s) (phi : List (Nat × Loc)) :
+    ∃ ν', Holds im e ν' (bindAll phi a) s := by
+  induction phi generalizing ν a with
+  | nil => exact ⟨ν,h⟩
+  | cons m phi ih =>
+    obtain ⟨_,h⟩ := bind_sound h m.1 m.2
+    exact ih h
+
+def states (g : Graph) (pc : Nat) : List Fix :=
+  if pc < g.start then [] else (g.rows[pc - g.start]?).getD []
+
+def covers (g : Graph) (n : Node) : Bool := (states g n.1).any fun f => implies (bindAll f.2 n.2) f.1
+
+/-- The outcome of a comparison that the assertion already decides. -/
+def known (a : Abs) (c : Arm64Cond) : Bool :=
+  match a.cmp with
+  | some (i,k,l) => k == 0 && match c with
+    | .ls => prove a.edges i l 0
+    | .lo => prove a.edges i l 1
+    | .hs => prove a.edges l i 0
+    | .hi => prove a.edges l i 1
+    | _ => false
+  | none => false
+
+theorem known_sound (h : Holds im e ν a s) {c} (ok : known a c = true) : s.nzcv.holds c = true := by
+  have cmp := h.cmp
+  unfold known at ok
+  split at ok <;> try contradiction
+  rename_i i k l eq
+  simp only [Bool.and_eq_true,beq_iff_eq] at ok
+  obtain ⟨rfl,bound⟩ := ok
+  rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
+  cases t : s.nzcv.holds c
+  · have flip : s.nzcv.holds (inverse c) = true := by rw [inverse_holds,t]; rfl
+    rw [cmp] at flip
+    cases c <;> try contradiction
+    case hs =>
+      have := unsigned_cmp (.inl rfl) flip
+      have := prove_sound h.edges bound
+      simp [inverse] at *; omega
+    case lo =>
+      have := unsigned_ge (.inl rfl) flip
+      have := prove_sound h.edges bound
+      simp [inverse] at *; omega
+    case hi =>
+      have := unsigned_cmp (.inr rfl) flip
+      have := prove_sound h.edges bound
+      simp [inverse] at *; omega
+    case ls =>
+      have := unsigned_ge (.inr rfl) flip
+      have := prove_sound h.edges bound
+      simp [inverse] at *; omega
+  · rfl
+
+def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) := do
+  let a := prep pc i a₀
+  let jump := fun (d : Int) (b : Abs) => do
+    guard (0 ≤ (pc : Int) + d)
+    return (((pc : Int)+d).toNat, b)
+  match i with
+  | .ret => guard (balanced a); return []
+  | .brk k => guard (k ≠ proofTrap); return [] -- terminal: no fall-through edge
+  | .bl name =>
+    guard (∃ q ∈ p.targets, q.name = name ∧ Borrow p a q)
+    return [(pc+1,afterCall a)]
+  | .b k => return [← jump k.toInt a]
+  | .bCond c k =>
+    let taken ← jump k.toInt (assume p a a.cmp c)
+    return if known a c then [taken] else if known a (inverse c) then [(pc+1,a)] else
+      [taken,(pc+1,assume p a a.cmp (inverse c))]
+  | .cbz w n k => return [← jump k.toInt (assumeZ p a w n true),(pc+1,assumeZ p a w n false)]
+  | .cbnz w n k => return [← jump k.toInt (assumeZ p a w n false),(pc+1,assumeZ p a w n true)]
+  | .tbnz63 _ k => return [← jump k.toInt a,(pc+1,a)]
+  | _ => return [(pc+1,← advance p a i)]
+
+def inspect (p : Arm64Policy) (code : Array Arm64Insn) (n : Node) : Option (List Node) := do
+  let i ← code[n.1]?
+  guard (i.valid && (p.stop == 0 || (p.start ≤ n.1 && n.1 < p.stop)))
+  edges p n.1 n.2 i
+
+def Backed (a : Abs) : Prop :=
+  ∀ r ∈ Arm64Reg.x30 :: savedX, a.reg r = .ref r.entryId ∨
+    ∃ uv ∈ a.pairs, r = uv.1 ∨ r = uv.2
+
+instance (a : Abs) : Decidable (Backed a) := by unfold Backed; infer_instance
+
+/-- Even between the prologue and epilogue, every protected GPR is
+    pristine or has its entry value saved in the active physical frame. -/
+def FrameSafe (e s : State) : Prop :=
+  (∀ r ∈ savedV, (s.v r).truncate 64 = (e.v r).truncate 64) ∧
+  ∃ (locals : Nat) (pairs : List (R × R)), s.sp.toNat + locals + pairs.length * 16 = e.sp.toNat ∧
+    Saved e s.bytes (s.sp.toNat + locals) pairs ∧
+    ∀ r ∈ Arm64Reg.x30 :: savedX, s.read r = e.read r ∨
+      ∃ uv ∈ pairs, r = uv.1 ∨ r = uv.2
+
+theorem Holds.frameSafe (h : Holds im e ν a s) (backed : Backed a) : FrameSafe e s := by
+  refine ⟨h.vec,a.locals,a.pairs,h.depth,h.saved,?_⟩
+  intro r hr
+  have sp : r ≠ .sp := by rintro rfl; simp [savedX] at hr
+  exact (backed r hr).imp_left (h.pristine sp)
+
+/-- The table is inductive: it covers the entry and every successor of each of
+    its assertions. How inference found it is irrelevant. -/
+def closed (p : Arm64Policy) (code : Array Arm64Insn) (g : Graph) : Bool :=
+  covers g (p.start,{}) && g.pcs.all fun pc => (states g pc).all fun f =>
+    decide (Backed f.1) && match inspect p code (pc,f.1) with
+      | none => false
+      | some next => next.all (covers g)
+
+/-! Untrusted inference. States that meet are joined once a program point has
+    several, so a chain of branches costs linear instead of exponential space.
+    A location with different values gets a ghost that keeps shared bounds. -/
+private def scalar : Value → Bool
+  | .ref _ | .lit _ | .plus .. | .derived .. => true
+  | _ => false
+
+private def locVal (a : Abs) : Loc → Value
+  | .reg r => a.reg r
+  | .stack o => (a.mem.lookup o).getD .top
+
+private def insertEdge (es : List DiffEdge) (d : DiffEdge) : List DiffEdge :=
+  if d.lhs == d.rhs || prove es d.lhs d.rhs d.offset then es else d :: es
+
+private def Value.mentions : Value → List Nat
+  | .ref i | .plus i _ | .dataAddr _ i _ _ | .localAddr _ i _ _ => [i]
+  | .addr b l i _ _ => [b,l,i]
+  | .derived _ i j => [i,j]
+  | .test (some (i,_,l)) _ => [i,l]
+  | _ => []
+
+private def isGhost (i : Nat) : Bool := i%8 < 4 && ghost0 ≤ i/8
+
+/-- Eliminate ghosts no value mentions, keeping the bounds that pass through
+    them, and store registers in a table. -/
+private def compact (a : Abs) : Abs := Id.run do
+  let tab := (regs.map a.reg).toArray
+  let reg := fun r : R => tab[if r == .xzr then 32 else r.code.toNat]?.getD .top
+  if a.edges.isEmpty then return {a with reg}
+  let ids := tab.toList.flatMap Value.mentions ++ a.mem.flatMap (·.2.mentions) ++
+    (match a.cmp with | some (i,_,l) => [i,l] | none => [])
+  let ids := ids ++ ids.flatMap fun i => if i%8 == 5 then [i/8/diffBase,i/8%diffBase] else []
+  let mut es := a.edges.eraseDups
+  let dead := ((es.flatMap fun d => [d.lhs,d.rhs]).eraseDups).filter fun i => isGhost i && !ids.contains i
+  for g in dead do
+    -- Core elimination preserves constraints through dead intermediates.
+    -- Limit fanout in inference. Closure rechecks every retained edge.
+    if (es.countP (·.rhs == g)) * (es.countP (·.lhs == g)) ≤ 64 then
+      es := Core.DiffGraph.eliminate es g
+    else es := es.filter fun d => d.lhs != g && d.rhs != g
+  return {a with reg, edges := es}
+
+private def join (pc : Nat) (widen : Bool) (f : Fix) (a : Abs) : Fix := Id.run do
+  let (b,phi) := f
+  let a := bindAll phi a
+  let locs := (regs.filter fun r => ![Arm64Reg.sp,.xzr,.x18].contains r).map Loc.reg ++ b.mem.map (Loc.stack ·.1)
+  let diff := if widen then [] else locs.filter fun l =>
+    let x := locVal a l
+    let y := locVal b l
+    x != y && scalar x && scalar y
+  let new := (diff.take (60-phi.length)).zipIdx.map fun (l,i) => (ghostAt pc (2+phi.length+i),l)
+  let a := bindAll new a
+  let b := bindAll new b
+  let mut cands := b.edges
+  if !widen then
+    cands := cands ++ a.edges
+    let anchors := ((a.edges ++ b.edges).flatMap fun d => [d.lhs,d.rhs]).eraseDups.filter fun i => i%8 != 4
+    for (g,_) in new do
+      let hi := max (upper a.edges (8*g)) (upper b.edges (8*g))
+      let lo := min (lower a.edges (8*g)) (lower b.edges (8*g))
+      cands := (if hi < 2^64-1 then [⟨8*g,constId hi,0⟩] else []) ++ (if lo > 0 then [⟨constId lo,8*g,0⟩] else []) ++
+        cands ++ anchors.flatMap fun r => [⟨8*g,r,0⟩,⟨r,8*g,0⟩]
+  let mut es : List DiffEdge := []
+  for d in cands do
+    if prove a.edges d.lhs d.rhs d.offset && prove b.edges d.lhs d.rhs d.offset then es := insertEdge es d
+  let c : Abs := {b with
+    reg := fun r => if a.reg r == b.reg r then b.reg r else .top
+    cmp := if a.cmp == b.cmp then b.cmp else none
+    init := a.init &&& b.init
+    mem := b.mem.filter fun m => a.mem.contains m
+    edges := es}
+  return (compact c, phi ++ new)
+
+/-- Where an instruction can continue, ignoring its operands. -/
+private def exits (code : Array Arm64Insn) (pc : Nat) : List Nat :=
+  let to := fun (d : Int) => ((pc : Int)+d).toNat
+  match code[pc]? with
+  | some (.b k) => [to k.toInt]
+  | some (.bCond _ k) | some (.cbz _ _ k) | some (.cbnz _ _ k) => [to k.toInt,pc+1]
+  | some (.tbnz63 _ k) => [to k.toInt,pc+1]
+  | some .ret | some (.brk _) | none => []
+  | _ => [pc+1]
+
+/-- States live at the points where control flow meets, one at a loop head and
+    a few elsewhere. A fixed point there determines every other assertion. -/
+def inferGraph (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Graph := Id.run do
+  let start := p.start
+  let stop := if p.stop == 0 then code.size else min code.size p.stop
+  let n := stop - start
+  let mut preds : Array Nat := Array.replicate n 0
+  let mut heads : Array Bool := Array.replicate n false
+  for cut in cert do
+    if start ≤ cut.pc then heads := heads.setIfInBounds (cut.pc-start) true
+  for i in [start:stop] do
+    for t in exits code i do
+      if start ≤ t && t < stop then
+        preds := preds.modify (t-start) (· + 1)
+        if t ≤ i then heads := heads.set! (t-start) true
+  preds := preds.modify 0 (· + 2)
+  let meets := fun t => preds[t]! ≥ 2 || heads[t]!
+  let mut tab : Array (List Fix) := Array.replicate n []
+  let mut todo : Array (List Abs) := Array.replicate n []
+  let mut joins : Array Nat := Array.replicate n 0
+  todo := todo.setIfInBounds 0 [{}]
+  let mut pc := 0
+  for _ in [:128*n+128] do
+    if pc ≥ n then break
+    let arrivals := todo[pc]!
+    todo := todo.set! pc []
+    let mut fresh : List Fix := []
+    if meets pc then
+      let mut here := tab[pc]!
+      for a in arrivals.reverse do
+        if here.any fun f => implies (bindAll f.2 a) f.1 then continue
+        let limit := if heads[pc]! then 1 else 4
+        let f : Fix := match here with
+          | old :: _ => if here.length ≥ limit && old.1.locals == a.locals && old.1.pairs == a.pairs then
+              join (start+pc) (joins[pc]! ≥ 4) old a else (compact a,[])
+          | [] => (compact a,[])
+        joins := joins.modify pc (· + if here.length ≥ limit then 1 else 0)
+        let stale := fun (g : Fix) => implies (bindAll f.2 g.1) f.1
+        here := f :: here.filter (!stale ·)
+        fresh := f :: fresh.filter (!stale ·)
+      tab := tab.set! pc here
+    else fresh := arrivals.map fun a => (compact a,[])
+    let mut next := pc+1
+    for f in fresh do
+      for (t,b) in (inspect p code (start+pc,f.1)).getD [] do
+        if start ≤ t && t < stop then
+          todo := todo.modify (t-start) (b :: ·)
+          next := min next (t-start)
+    pc := next
+    for _ in [pc:n] do
+      if pc < n && todo[pc]!.isEmpty then pc := pc+1 else break
+  -- Spread the fixed point over the straight-line code between meeting points.
+  let mut work := (List.range n).filter fun k => !tab[k]!.isEmpty
+  for _ in [:2*n] do
+    match work with
+    | [] => break
+    | k :: rest =>
+      let mut reached : List Nat := []
+      for f in tab[k]! do
+        for (t,b) in (inspect p code (start+k,f.1)).getD [] do
+          if start ≤ t && t < stop && !meets (t-start) then
+            let t := t-start
+            tab := tab.modify t ((compact b,[]) :: ·)
+            if !reached.contains t then reached := t :: reached
+      work := reached ++ rest
+  return ⟨start,tab⟩
+
+/-- Check the complete zero-fill contract, including unused array elements.
+    The per-access initialized-byte invariant is checked independently. -/
+def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run do
+  if p.arrays.isEmpty then return true
+  let mut pc := p.start
+  for _ in [:code.size] do
+    if let some (.stp ..) := code[pc]? then pc := pc+1 else break
+  if let some (.addImm false .w64 .x29 .sp k) := code[pc]? then
+    if k == 0 then pc := pc+1
+  let some (.addImm true .w64 .sp .sp frame) := code[pc]? | return false
+  pc := pc+1
+  for (off,size) in p.arrays do
+    if off % 8 != 0 || size == 0 || off + size > frame.toNat then return false
+    for i in [:(size+7)/8] do
+      let some (.mem (.str .w64) .xzr .sp (.scaled k)) := code[pc]? | return false
+      if pc ≥ p.stop || k.toNat * 8 != off + 8*i then return false
+      pc := pc+1
+  return true
+
+def checkProc (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
+  zeroedPrologue p code && closed p code (inferGraph p cert code)
+
+def arm64_certify (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
+  checkProc p cert code && p.targets.all fun q => checkProc (p.forProc q) cert code
+
+end MallowCert.Arm64

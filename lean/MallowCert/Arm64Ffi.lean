@@ -147,7 +147,9 @@ theorem brk_roundtrip (k : UInt16) :
    The high bit of the A6C1 count adds the instruction schema fingerprint
    before the words and a section byte to symbols, followed by alignments,
    bss and ro sizes, ro bytes and sorted (pc,kind,symbol) relocation sites
-   before the cuts. Legacy leaf wires remain readable. -/
+   before the cuts. Tags 4/5 widen the procedure and global counts to u32. Bit 30
+   of the extended A6C1 header widens symbol count, relocation symbol
+   indices and cut count to u32. Legacy leaf and module wires remain readable. -/
 
 open WireReader
 
@@ -169,10 +171,13 @@ private def regField : WireDecode R := do
 private def argLoc (b : Nat) : Option Loc :=
   if b < 8 then (regs[b]?).map .reg else if 128 ≤ b ∧ b < 248 then some (.stack (8*(b-128))) else none
 
-private def moduleFields (f : Format) : WireDecode (Format × Arm64Policy) := do
+private def countField (wide : Bool) : WireDecode Nat := do
+  if wide then return (← u32).toNat else return (← byte).toNat
+
+private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm64Policy) := do
   let mut targets : List ProcGrant := []
   let mut names : List String := []
-  for _ in [:(← byte).toNat] do
+  for _ in [:(← countField wide)] do
     let name ← nameField
     guard (!names.contains name)
     names := name :: names
@@ -215,7 +220,7 @@ private def moduleFields (f : Format) : WireDecode (Format × Arm64Policy) := do
       arrays := (off,size) :: arrays
     targets := {name,exported,stackBytes,slices,ptrs,args,arrays := arrays.reverse} :: targets
   let mut globals : List DataGrant := []
-  for _ in [:(← byte).toNat] do
+  for _ in [:(← countField wide)] do
     let name ← nameField
     guard (!names.contains name)
     names := name :: names
@@ -228,7 +233,7 @@ private def moduleFields (f : Format) : WireDecode (Format × Arm64Policy) := do
 private def policyFields : WireDecode (Format × Arm64Policy) := do
   guard ((← u32) == 0x31503641)
   let tag ← byte
-  if tag == 2 || tag == 3 then return ← moduleFields (if tag == 2 then .elf else .macho)
+  if 2 ≤ tag && tag ≤ 5 then return ← moduleFields (if tag % 2 == 0 then .elf else .macho) (tag ≥ 4)
   let f ← match tag with
     | 0 => pure Format.elf
     | 1 => pure Format.macho
@@ -268,12 +273,14 @@ private def certFields : WireDecode (ObjectSpec × Arm64Cert) := do
   let raw ← u32
   let extended := raw ≥ 0x80000000
   if extended then guard ((← u64) == arm64SchemaFingerprint)
-  let n := (raw &&& 0x7fffffff).toNat
-  guard (0 < n && n ≤ 16384 && 4*n ≤ (← get).remaining)
+  guard (extended || raw < 0x40000000)
+  let wide := raw ≥ 0xc0000000
+  let n := (raw &&& 0x3fffffff).toNat
+  guard (0 < n && n ≤ 262144 && 4*n ≤ (← get).remaining)
   let mut words := #[]
   for _ in [:n] do words := words.push (← u32)
   let mut symbols := #[]
-  for _ in [:(← byte).toNat] do
+  for _ in [:(← countField wide)] do
     let name ← nameField
     let exported : Bool ← WireField.read
     let sh ← if extended then byte else pure 1
@@ -301,7 +308,7 @@ private def certFields : WireDecode (ObjectSpec × Arm64Cert) := do
       guard (next ≤ pc && pc < n)
       next := pc+1
       let kind ← byte
-      let some sym := symbols[(← byte).toNat]? | failure
+      let some sym := symbols[← countField wide]? | failure
       let some word := words[pc]? | failure
       let some i := relocated word kind sym | failure
       sites := sites.set! pc (some i)
@@ -311,7 +318,9 @@ private def certFields : WireDecode (ObjectSpec × Arm64Cert) := do
     let some i := sites[pc]!.orElse (fun _ => decodeArm64Word word) | failure
     code := code.push i
   let mut cuts : Arm64Cert := []
-  for _ in [:(← byte).toNat] do
+  let cutCount ← countField wide
+  guard (cutCount ≤ n)
+  for _ in [:cutCount] do
     let pc := (← u32).toNat
     let index ← regField
     guard (pc < n && !cuts.any (·.pc == pc))
@@ -361,7 +370,7 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
         let some (schema,next) := WireReader.u64.run r | return "arm64 wire decode: truncated A6C1 header"
         if schema != arm64SchemaFingerprint then return "arm64 wire decode: A6C1 instruction schema mismatch"
         reader := next
-      for pc in [:min (n &&& 0x7fffffff).toNat 16384] do
+      for pc in [:min (n &&& 0x3fffffff).toNat 262144] do
         let some (w,next) := WireReader.u32.run reader | break
         if (decodeArm64Word w).isNone && w != 0x94000000 && w &&& 0xffffffe0 != 0x90000000 then
           return s!"arm64 A6C1 proc '{p.name}', PC {pc}: unsupported instruction word {w}"
@@ -377,7 +386,7 @@ def explainArm64Object (policy cert object : ByteArray) : String := Id.run do
     if !zeroedPrologue p o.code then return s!"arm64 proc '{p.name}': missing array zero initialization"
     if checkProc p c o.code then continue
     let g := inferGraph p c o.code
-    for n in (List.range g.size).flatMap (fun pc => (states g pc).map fun f => (pc,f.1)) do
+    for n in g.pcs.flatMap (fun pc => (states g pc).map fun f => (pc,f.1)) do
       let loc := s!"arm64 proc '{p.name}', PC {n.1}"
       let some i := o.code[n.1]? | return loc ++ ": control flow outside code"
       if ¬ Backed n.2 then return loc ++ ": callee-saved register not backed up"

@@ -7,25 +7,17 @@ open Spirv
     checked under its dominating unsigned guards. Branches and counted loops
     containing barriers require uniform predicates and trip counts. -/
 def check (p : Policy) (m : Module) : Except String Unit :=
-  if p.threads = 0 then .error "zero workgroup size"
-  else if !syncOK true m.code then .error "divergent workgroup barrier"
-  else match issue p [] m.code with
-    | some msg => .error msg
-    | none => .ok ()
+  checkKernel p m "zero workgroup size"
 
-theorem check_sound {p m} (ok : check p m = .ok ()) : SafeModule p m := by
-  unfold check at ok
-  repeat first | contradiction | split at ok
-  rename_i pos sync _ bounds
-  exact certify_sound (by omega) bounds (by simpa using sync)
+theorem check_certified {p m} (ok : check p m = .ok ()) : SafeModule p m ∧ RaceFree p m :=
+  ⟨(checkKernel_sound ok).1,(checkKernel_sound ok).2.1⟩
+
+theorem check_sound {p m} (ok : check p m = .ok ()) : SafeModule p m :=
+  (check_certified ok).1
 
 theorem uniform_barriers {p m} (ok : check p m = .ok ()) (a u v) :
-    sites (trace p a u m.code) = sites (trace p a v m.code) := by
-  unfold check at ok
-  split at ok <;> try contradiction
-  split at ok <;> try contradiction
-  apply sync_sound
-  simpa using (by assumption : ¬ (!syncOK true m.code) = true)
+    sites (trace p a u m.code) = sites (trace p a v m.code) :=
+  sync_sound (checkKernel_sound ok).2.2 p a u v
 
 end MallowCert.ShaderText
 
@@ -39,9 +31,14 @@ def certify (p : Policy) (m : Module) : Except String Unit :=
 
 theorem certify_sound {p m} (ok : certify p m = .ok ()) : SafeKernel p m := by
   unfold certify at ok
-  repeat first | contradiction | split at ok
+  repeat' first | contradiction | split at ok
   intro d v inputs lanes mem
   exact ShaderText.safeGroup (ShaderText.check_sound ok) v.grants lanes mem
+
+theorem certify_races {p m} (ok : certify p m = .ok ()) : Spirv.RaceFree p m := by
+  unfold certify at ok
+  repeat' first | contradiction | split at ok
+  exact (ShaderText.check_certified ok).2
 
 /-- Every pending device access, including a retry, is below its actual
     constant length argument. A store or atomic requires write permission. -/

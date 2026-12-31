@@ -21,6 +21,7 @@ priv fn shader_negatives() -> Vec<(str, str)> {
         (loop_src.replace("out[i] =", "out[i + 1] ="), "index not proved in bounds"),
         (loop_src.replace("mut buffer<u32>", "buffer<u32>"), "read-only"),
         (loop_src.replace("out[i] + 1", "out[i + 1] + 1"), "index not proved in bounds"),
+        (atomic.replace("lease at: u32", "atomic_min(count[0], 0); lease at: u32"), "data race"),
         (atomic.replace("atomic_add(count[0]", "atomic_add(count[1]"), "index not proved in bounds"),
         (shared.replace("sh[tid] =", "sh[tid + 256] ="), "shared array index"),
         (shared.replace("barrier();", "if local_id.x < 16 { barrier(); }"), "divergent workgroup barrier"),
@@ -262,6 +263,24 @@ test "Metal live Apple GPU runs five certified kernels with bit-exact results an
         std.sys.Stdio.eprintln(result.stdout)
         for i in 0..5 {
             assert result.stdout.contains("Metal ${cases[i].0} bit-exact including canaries")
+        }
+    }
+}
+
+test "Metal checks global and shared read-write and write-write races across barrier epochs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for pair in gpu_race_cases() {
+            let c = mallow.ir.compile_to_ir(pair.0, .Some(.Ptx))
+            assert c.diags.is_empty()
+            match emit_metal_artifact(c.ir) {
+                .Ok(_) => { if !pair.1 { std.sys.Stdio.eprintln(pair.0); assert false } }
+                .Err(msg) => {
+                    if pair.1 || !msg.contains("Rejected by Lean") || !msg.contains("data race") {
+                        std.sys.Stdio.eprintln("$msg\n${pair.0}")
+                        assert false
+                    }
+                }
+            }
         }
     }
 }

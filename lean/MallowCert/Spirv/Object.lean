@@ -230,26 +230,28 @@ def checkSpirvObject (policyBytes certBytes spvBytes : ByteArray) : Except Strin
       else if spvBytes.extract 0 4 != ByteArray.mk #[3,2,35,7] then .error "invalid SPIR-V magic"
       else if spvBytes ≠ encode p m then .error "SPIR-V opcode or operand differs from SPC1"
       else if decodeBinary spvBytes ≠ some (m.bound,m.instructions p) then .error "SPIR-V decode"
-      else if p.threads = 0 then .error "zero LocalSize"
-      else if !syncOK true m.code then .error "divergent workgroup barrier"
-      else match issue p [] m.code with
-        | some msg => .error msg
-        | none => .ok ()
+      else checkKernel p m "zero LocalSize"
 
-theorem spirv_checkObject_sound {policy cert spv}
+theorem spirv_checkObject_races {policy cert spv}
     (ok : checkSpirvObject policy cert spv = .ok ()) :
     ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
-      spv = encode p m ∧ decodeBinary spv = some (m.bound,m.instructions p) ∧ SafeModule p m := by
+      spv = encode p m ∧ decodeBinary spv = some (m.bound,m.instructions p) ∧ SafeModule p m ∧ RaceFree p m := by
   unfold checkSpirvObject at ok
   split at ok <;> try contradiction
   rename_i p hp
   split at ok <;> try contradiction
   rename_i m hm
-  repeat first | contradiction | split at ok
-  rename_i raw parsed pos sync _ checked
-  refine ⟨p,m,hp,hm,Classical.byContradiction raw,Classical.byContradiction parsed,?_⟩
-  apply certify_sound (by omega) checked
-  simpa using sync
+  iterate 5 split at ok <;> try contradiction
+  rename_i raw parsed
+  have checked := checkKernel_sound ok
+  exact ⟨p,m,hp,hm,Classical.byContradiction raw,Classical.byContradiction parsed,checked.1,checked.2.1⟩
+
+theorem spirv_checkObject_sound {policy cert spv}
+    (ok : checkSpirvObject policy cert spv = .ok ()) :
+    ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
+      spv = encode p m ∧ decodeBinary spv = some (m.bound,m.instructions p) ∧ SafeModule p m := by
+  obtain ⟨p,m,hp,hm,bytes,parsed,safe,_⟩ := spirv_checkObject_races ok
+  exact ⟨p,m,hp,hm,bytes,parsed,safe⟩
 
 theorem reject_changed_object {policy cert spv other}
     (ok : checkSpirvObject policy cert spv = .ok ()) (diff : other ≠ spv) :

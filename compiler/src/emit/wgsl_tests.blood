@@ -92,3 +92,21 @@ test "WGSL Lean rejects changed WGSL, truncated text and foreign wire tags" {
         assert mallow.verify.check_wgsl_object_inproc(a.policy, cert, a.wgsl) is .ParseError
     }
 }
+
+test "WGSL checks global and shared read-write and write-write races across barrier epochs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for pair in gpu_race_cases() {
+            let c = mallow.ir.compile_to_ir(pair.0, .Some(.Ptx))
+            assert c.diags.is_empty()
+            match emit_wgsl_artifact(c.ir) {
+                .Ok(_) => { if !pair.1 { std.sys.Stdio.eprintln(pair.0); assert false } }
+                .Err(msg) => {
+                    if pair.1 || !msg.contains("Rejected by Lean") || !msg.contains("data race") {
+                        std.sys.Stdio.eprintln("$msg\n${pair.0}")
+                        assert false
+                    }
+                }
+            }
+        }
+    }
+}

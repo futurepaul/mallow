@@ -163,6 +163,7 @@ test "SPIR-V Lean rejects unchecked stores, shared OOB, read-only writes and div
             (cases[0].1.replace("mut buffer<f32>", "buffer<f32>"), "read-only"),
             (shared.replace("sh[tid] =", "sh[tid + 256] ="), "shared array index"),
             (shared.replace("barrier();", "if local_id.x < 16 { barrier(); }"), "divergent workgroup barrier"),
+            (atomic.replace("lease at: u32", "atomic_min(count[0], 0); lease at: u32"), "data race"),
             (atomic.replace("if at < dst.len", "if gid < dst.len"), "index not proved in bounds"),
             (cases[4].1.replace("out[i] + 1", "out[i + 1] + 1"), "index not proved in bounds"),
             (cases[7].1.replace("0..4", "0..local_id.x"), "divergent workgroup barrier"),
@@ -458,6 +459,105 @@ test "SPIR-V live Vulkan 1.4 compute matches CPU and untouched canaries" {
             let result = std.sys.Process.run(run)?
             std.sys.Stdio.eprintln(result.stdout)
             assert result.stdout.contains("Vulkan 1.4.") && result.stdout.contains("${a.entry} bit-exact")
+        }
+    }
+}
+
+// Every index is in bounds, including the neighbour load. Lower these
+// directly so the negative cases have to fail in the object checker.
+priv fn gpu_race_cases() -> Vec<(str, bool)> {
+    let own = """
+    target ptx;
+    gpu proc update(out: mut buffer<u32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      if i < out.len { out[i] = out[i] + 1; }
+    }
+    """
+    let shift = """
+    target ptx;
+    gpu proc shift_word(out: mut buffer<u32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      lease j: u32 = i + 1;
+      if i < out.len {
+        if j < out.len { out[i] = out[j]; }
+      }
+    }
+    """
+    let uniform = """
+    target ptx;
+    gpu proc collide(out: mut buffer<u32>) workgroup(64) {
+      if 0 < out.len { out[0] = global_id.x; }
+    }
+    """
+    let global_fence = """
+    target ptx;
+    gpu proc cross_group(out: mut buffer<u32>, dst: mut buffer<u32>) workgroup(64) {
+      lease i: u32 = global_id.x;
+      lease j: u32 = i + 1;
+      if i < out.len { out[i] = i; }
+      barrier();
+      if j < out.len {
+        if i < dst.len { dst[i] = out[j]; }
+      }
+    }
+    """
+    let tile = """
+    target ptx;
+    gpu proc exchange(out: mut buffer<u32>) workgroup(64) {
+      shared s: [u32; 64];
+      lease tid: u32 = local_id.x;
+      lease i: u32 = global_id.x;
+      s[tid] = i;
+      barrier();
+      if i < out.len { out[i] = s[(tid + 1) & 63]; }
+    }
+    """
+    let loop_src = """
+    target ptx;
+    gpu proc exchange_loop(out: mut buffer<u32>) workgroup(64) {
+      shared s: [u32; 64];
+      lease tid: u32 = local_id.x;
+      lease i: u32 = global_id.x;
+      for r in 0..4 {
+        s[tid] = r;
+        barrier();
+        if i < out.len { out[i] = s[(tid + 1) & 63]; }
+        barrier(); // finish round
+      }
+    }
+    """
+    [
+        (own, true),
+        (global_fence.clone(), false),
+        (global_fence.replace("out[j]", "out[i]").replace("if j <", "if i <"), true),
+        (uniform, false),
+        (shift.clone(), false),
+        (shift.replace("out[i] = out[j];", "out[j] = out[i];"), false),
+        (tile.clone(), true),
+        (tile.replace("barrier();", ""), false),
+        (tile.replace("s[tid] =", "s[0] ="), false),
+        (tile.replace("barrier();", "").replace("(tid + 1) & 63", "tid"), true),
+        (tile.replace("(tid + 1) & 63", "0"), true),
+        (tile.replace("(tid + 1) & 63", "tid ^ 1"), true),
+        (loop_src.clone(), true),
+        (loop_src.replace("barrier(); // finish round", ""), false),
+    ]
+}
+
+test "SPIR-V checks global and shared read-write and write-write races across barrier epochs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for pair in gpu_race_cases() {
+            let c = mallow.ir.compile_to_ir(pair.0, .Some(.Ptx))
+            assert c.diags.is_empty()
+            match emit_spirv_artifact(c.ir) {
+                .Ok(_) => { if !pair.1 { std.sys.Stdio.eprintln(pair.0); assert false } }
+                .Err(msg) => {
+                    if pair.1 || !msg.contains("Rejected by Lean") || !msg.contains("data race") {
+                        std.sys.Stdio.eprintln("$msg\n${pair.0}")
+                        assert false
+                    }
+                }
+            }
         }
     }
 }

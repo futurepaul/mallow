@@ -3,8 +3,8 @@ import MallowCert.Metal.Mach
 /-! Semantic projection for one-dimensional threadgroups. Reuse the compute
     machine's traces, address spaces and interleaved access/rendezvous steps.
     A weak CAS can additionally fail spuriously. This stutters at the same
-    checked address. No fairness, race freedom or floating-point equivalence
-    is needed or claimed. -/
+    checked address. The access proof does not need fairness or floating-point
+    equivalence. A retry introduces no new address or ordinary access. -/
 namespace MallowCert.ShaderText
 open Spirv
 

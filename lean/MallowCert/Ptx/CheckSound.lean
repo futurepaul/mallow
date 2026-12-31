@@ -1,46 +1,133 @@
 import MallowCert.Ptx.Check
 
-/-! Soundness of symbolic execution, including loop re-entry and the log of global stores. -/
+/-! Soundness of symbolic execution, including loop re-entry and the log of memory accesses. -/
 
 namespace MallowCert.Ptx
 
-/-- Every non-atomic global store is an instance of a logged site. -/
-def Logged (S : List Site) (u : Input) : Event → Prop
-  | .access sp addr t true => sp ≠ .shared → ∃ s ∈ S, s.hits u addr t.bytes
+open Core (AccessKind AccessSpace)
+
+/-- Every access is accounted for. Only an immutable global input can be
+    discharged without a log entry. Atomics are separate machine events. -/
+def LoggedAccess (S : List Site) (m : PtxModule) (u : Input) (phase : Nat)
+    (sp : Space) (addr width : Nat) (w : Bool) : Prop :=
+  if sp == .shared then
+    ∃ name size, (name,size) ∈ m.shared ∧ u.launch.sharedBase name ≤ addr ∧
+      addr + width ≤ u.launch.sharedBase name + size ∧
+      ∃ s ∈ S, s.hits u (.shared name phase) (.ofWrite w) (addr - u.launch.sharedBase name) width
+  else
+    ∃ name, let b := u.launch.buf name
+      b ∈ u.launch.buffers ∧ (w → b.writable) ∧ b.base ≤ addr ∧ addr + width ≤ b.base + b.bytes ∧
+      (b.writable → ∃ s ∈ S, s.hits u (.global name) (.ofWrite w) (addr - b.base) width)
+
+def Logged (S : List Site) (m : PtxModule) (u : Input) (phase : Nat) : Event → Prop
+  | .access sp addr t w => LoggedAccess S m u phase sp addr t.bytes w
+  | .gather _ addr => LoggedAccess S m u phase .shared addr 16 false
   | _ => True
 
-theorem store_logged {S m p u path sp t w s r d pc} (v : Valid m p u) (h : Holds u path)
+/-- Retain the actual symbol used by the address calculation. The existential
+    in Safe alone need not identify it if shared bases are zero-based. -/
+theorem shared_bounds {m p u path name x width} (v : Valid m p u) (h : Holds u path)
+    (ok : sharedOK m path name x width) :
+    ∃ size, (name,size) ∈ m.shared ∧ x.val u + width ≤ size ∧
+      (Term.bin .add64 (.shared name) x).val u = u.launch.sharedBase name + x.val u := by
+  simp only [sharedOK,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,Option.any_eq_true,
+    List.any_eq_true,decide_eq_true_eq] at ok
+  obtain ⟨⟨name,size⟩,hb,rfl,cases⟩ := ok
+  obtain ⟨al,bound⟩ := v.shared name size hb
+  suffices small : x.val u + width ≤ size by
+    refine ⟨size,hb,small,?_⟩
+    simp only [Term.val,Term.eval,Bin.eval] at small ⊢
+    exact Nat.mod_eq_of_lt (by omega)
+  rcases cases with ⟨rfl,n,hn,ha,hs⟩ | he
+  · exact Nat.le_trans (Nat.add_le_add_right (shared_limit_sound v h hn ha).1 _) hs
+  obtain ⟨⟨i,c⟩,hi,he⟩ := he
+  have small : i.val u * 4 + c + width ≤ size := by
+    rcases he with he | ⟨rfl,he⟩
+    · have := (extent_sound h al he).1
+      simp only [Term.val,Term.eval] at this ⊢
+      omega
+    · exact (bounded_sound v h al he).1
+  rwa [element_at_sound u hi (by omega)]
+
+theorem access_logged {S m p u path sp t w s r d pc} (v : Valid m p u) (h : Holds u path)
     (hr : Models u s r) (ok : memoryOK m p path sp t w (s d))
-    (sub : ∀ x ∈ storeSites pc path sp t w (s d), x ∈ S) :
-    Logged S u (.access sp (r d) t w) := by
-  cases w <;> try exact True.intro
-  intro hs
+    (sub : ∀ x ∈ storeSites pc path sp t w (s d) (some p) (epoch m pc), x ∈ S) :
+    LoggedAccess S m u (epoch m pc) sp (r d) t.bytes w := by
   obtain ⟨k,ok⟩ := Bool.and_eq_true_iff.mp ok
   rw [hr d k]
+  unfold LoggedAccess
   split at ok
   · rename_i name x he
-    obtain ⟨mem,wr,eq,fit,_,small⟩ := global_bounds v h (Bool.and_eq_true_iff.mp ok).2
-    have ne : (sp != .shared) = true := by cases sp <;> first | rfl | contradiction
-    rw [he] at sub ⊢
-    refine ⟨_,sub _ (by simp [storeSites,ne]; rfl),?_⟩
-    exact ⟨rfl,mem,wr rfl,small,u.ghosts,u.rounds,h,eq,fit⟩
-  · have shared := (Bool.and_eq_true_iff.mp ok).1
-    cases sp <;> first | exact absurd rfl hs | exact absurd shared (by decide)
+    obtain ⟨ng,valid⟩ := Bool.and_eq_true_iff.mp ok
+    obtain ⟨mem,wr,eq,fit,_⟩ := global_bounds v h valid
+    rw [ite_eq_right (show ¬ (sp == .shared) = true by cases sp <;> first | decide | contradiction),he,eq]
+    refine ⟨name,mem,wr,Nat.le_add_right ..,by omega,fun hw => ?_⟩
+    obtain ⟨b,hb,test⟩ := List.any_eq_true.mp valid
+    have hn := beq_iff_eq.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp test).1).1
+    have writable : p.buffers.any (fun b => b.name == name && b.writable) := by
+      apply List.any_eq_true.mpr
+      exact ⟨b,hb,Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr hn,by
+        rw [← (buffer_facts v hb).2.2.2.2.1,hn]; exact hw⟩⟩
+    rw [he] at sub
+    simp only [storeSites,Option.all_some,writable,Bool.or_true,↓reduceIte,List.mem_singleton] at sub
+    exact ⟨_,sub _ rfl,rfl,rfl,rfl,u.ghosts,u.rounds,h,Nat.add_sub_cancel_left ..⟩
+  · rename_i name x he
+    obtain ⟨sh,valid⟩ := Bool.and_eq_true_iff.mp ok
+    obtain ⟨size,mem,fit,eq⟩ := shared_bounds v h valid
+    rw [ite_eq_left sh,he,eq]
+    rw [he] at sub
+    exact ⟨name,size,mem,Nat.le_add_right ..,by omega,_,sub _ List.mem_cons_self,
+      rfl,rfl,rfl,u.ghosts,u.rounds,h,Nat.add_sub_cancel_left ..⟩
   · contradiction
+
+def barriers (m : PtxModule) (es : List Event) := (syncs es).filter (barrier m)
+
+/-- The exact dynamic epoch is the length of the executed barrier prefix.
+    Its last PC determines the conservative label used at check time. -/
+def phaseAfter (m : PtxModule) (pc : Nat) (pre : List Event) :=
+  (barriers m pre).foldl (fun _ q => epoch m (q+1)) (epoch m pc)
+
+theorem phase_step {m u pc r data e dest t}
+    (step : advance u pc r data (fetch m pc) = some (e,dest,t)) (pre : List Event) :
+    phaseAfter m pc (e :: pre) = phaseAfter m dest pre := by
+  have edge := @epoch_edge m pc
+  cases hf : fetch m pc <;> rw [hf,advance] at step <;> try contradiction
+  all_goals cases Option.some.inj step
+  case sync ds =>
+    by_cases b : barrier m pc
+    · simp [phaseAfter,barriers,syncs,Event.syncPC,b]
+    · simp [phaseAfter,barriers,syncs,Event.syncPC,b,edge (dst := pc+1) (by simp [epochEdges,hf,b])]
+  case gather =>
+    by_cases b : barrier m pc
+    · simp [phaseAfter,barriers,syncs,Event.syncPC,b]
+    · simp [phaseAfter,barriers,syncs,Event.syncPC,b,edge (dst := pc+1) (by simp [epochEdges,hf])]
+  all_goals
+    simp only [phaseAfter,barriers,syncs,List.filterMap_cons,Event.syncPC]
+    congr 1
+    apply edge
+    simp [epochEdges,hf]
+    <;> grind
 
 def Good (S : List Site) (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r : Regs)
     (goal : List Nat) :=
-  ∃ es, Executes m u.real data k pc r es ∧
-    (∀ e ∈ es, Safe m u.launch e ∧ Logged S u e) ∧ syncs es = goal
+  ∃ es, Executes m u.real data k pc r es ∧ (∀ e ∈ es, Safe m u.launch e) ∧
+    (∀ pre e post, es = pre ++ e :: post → Logged S m u (phaseAfter m pc pre) e) ∧ syncs es = goal
 
 theorem Good.next {S m u data k pc r e dest t rest goal}
     (exec : advance u.real pc r (data k) (fetch m pc) = some (e,dest,t))
-    (safe : Safe m u.launch e ∧ Logged S u e) (tail : Good S m u data (k+1) dest t rest)
+    (safe : Safe m u.launch e ∧ Logged S m u (epoch m pc) e) (tail : Good S m u data (k+1) dest t rest)
     (eq : (e.syncPC.toList ++ rest) = goal) : Good S m u data k pc r goal := by
-  obtain ⟨es,run,h,hs⟩ := tail
-  refine ⟨_,.next exec run,by simpa [safe] using h,?_⟩
-  rw [← eq,← hs]
-  cases e <;> rfl
+  obtain ⟨es,run,h,logs,hs⟩ := tail
+  refine ⟨_,.next exec run,by simpa [safe.1] using h,?_,?_⟩
+  · intro pre ev post at_
+    cases pre with
+    | nil => cases at_; exact safe.2
+    | cons x xs =>
+      cases at_
+      rw [phase_step exec]
+      exact logs _ _ _ rfl
+  · rw [← eq,← hs]
+    cases e <;> rfl
 
 /-- The rest of the schedule when a lane returns to the header with `r`. -/
 def Loop.goal (l : Loop) (again : Cont) (r : Regs) : List Nat :=
@@ -131,7 +218,7 @@ theorem Sound.next {S m p n go} (ih : Sound S m p n go) {pc s path lp report}
   ih ok (u := bindGhost u n r) (v.rebind _ _) st (Report.rebind fit _ _)
 
 theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc s path lp report}
-    (ok : inspect m p n budget go pc s path lp (fetch m pc) = some report)
+    (ok : inspect m p (epochTable m) n budget go pc s path lp (fetch m pc) = some report)
     {u data k r again goal} (v : Valid m p u) (st : State S m u data lp again (n+1) s path r)
     (fit : report.fits S u again goal) : Good S m u data k pc r goal := by
   obtain ⟨hr,h,_⟩ := st u.ghosts u.rounds (by simp) (by simp)
@@ -139,7 +226,7 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
   case fault => contradiction
   case ret =>
     cases Option.some.inj ok
-    exact ⟨[],.ret hf,by simp,(fit.2.1 _ rfl).symm⟩
+    exact ⟨[],.ret hf,by simp,by simp,(fit.2.1 _ rfl).symm⟩
   case assign d x =>
     refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
       (Sound.next (ih _) ok v (st.next ?_) fit) rfl
@@ -154,20 +241,23 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
       (Sound.next (ih _) ok v (st.next fun _ _ _ hm => hm) fit) rfl
   case gather a ds =>
     simp only [bind,guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨_,safe,rep,ha,hp⟩ := ok
+    obtain ⟨_,safe,rep,ha,tail,hp,ok⟩ := ok
+    cases Option.some.inj ok
+    obtain ⟨fit,sub⟩ := fits_log fit
     split at safe <;> try contradiction
     rename_i hm
     obtain ⟨tail,eq,ft⟩ := sync_sound hp fit
     exact Good.next (e := .gather pc (r a)) (rest := tail) (by rw [hf,advance])
-      ⟨memory_sound v h hr hm,trivial⟩
+      ⟨memory_sound v h hr hm,access_logged v h hr hm sub⟩
       (Sound.next (ih _) ha v (st.next fun _ _ hg he => model_loaded hg he) ft) eq.symm
   case mem w sp t a ds =>
     split at ok <;> try contradiction
     rename_i hm
     obtain ⟨rep,got,rfl⟩ := Option.map_eq_some_iff.mp ok
     obtain ⟨fit,sub⟩ := fits_log fit
+    have h := accessPath_sound v h (s a)
     exact Good.next (rest := goal) (by rw [hf,advance])
-      ⟨memory_sound v h hr hm,store_logged v h hr hm sub⟩
+      ⟨memory_sound v h hr hm,access_logged v h hr hm sub⟩
       (Sound.next (ih _) got v (st.next fun _ _ hg he => model_loaded hg he) fit) rfl
   case atomic op d a x y =>
     split at ok <;> try contradiction
@@ -362,12 +452,12 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
         simp only [Loop.goal,ht,next,↓reduceIte,Bool.false_eq_true]
         exact recur regs' (by change 2^32 - _ < 2^32 - _; omega) hi' hc' hk k'
 
-theorem check_sound (S m p n budget) : Sound S m p n (check m p n budget) := by
+theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable m) n budget) := by
   induction n generalizing budget with
   | zero => intro pc s path lp report h; contradiction
   | succ n ih =>
     intro pc s path lp report ok u data k r again goal v st fit
-    rw [check] at ok
+    rw [checkWith] at ok
     dsimp only at ok
     split at ok <;> try contradiction
     split at ok

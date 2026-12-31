@@ -1,5 +1,6 @@
 import MallowCert.Spirv.Mach
 import MallowCert.Core.Caps
+import MallowCert.Core.RaceFree
 
 /-! Memory-safety projection of a compute dispatch. As in PTX, a read can
     yield any word, independently per dynamic instruction. The same holds
@@ -261,5 +262,206 @@ theorem decreases {n} (hn : 0 < n) {s t : Group n} (st : Step s t) : work t < wo
     by_cases h : i = j
     · subst j; simp only [true_or, ite_true, eq_self]; omega
     · simp [h]; omega
+
+/-! The epoch of a dynamic access is the number of preceding workgroup
+    barriers. The last rendezvous labels it for static analysis. Equal epochs
+    have equal labels by uniformity, including repeated visits to a loop. -/
+def phase (k : Nat) (es : List Event) := (sites es).foldl (fun _ pc => pc+1) k
+
+theorem phase_append (k : Nat) (xs ys : List Event) :
+    phase k (xs ++ ys) = phase (phase k xs) ys := by simp [phase,sites]
+
+theorem phase_eq {xs ys xs' ys' : List Event}
+    (same : sites (xs ++ ys) = sites (xs' ++ ys')) (n : (sites xs).length = (sites xs').length) :
+    phase 0 xs = phase 0 xs' := by
+  have e := congrArg (List.take (sites xs).length) same
+  simp only [sites,List.filterMap_append] at e
+  unfold sites at n
+  rw [List.take_left,n,List.take_left] at e
+  unfold phase sites
+  rw [e]
+
+/-- A static block may return without crossing a barrier, or leave the
+    workgroup at one of these last barrier PCs. -/
+structure Ends where
+  skips : Bool
+  labels : List Nat
+
+def Ends.fromLabels (e : Ends) (ins : List Nat) :=
+  if e.skips then (ins ++ e.labels).eraseDups else e.labels
+
+-- Evaluate both child summaries exactly once, including on long sequences.
+@[noinline] def Ends.seq (x y : Ends) : Ends :=
+  ⟨x.skips && y.skips,y.fromLabels x.labels⟩
+
+@[noinline] def Ends.branch (x y : Ends) : Ends :=
+  ⟨x.skips || y.skips,x.labels ++ y.labels⟩
+
+def Code.ends : Code → Ends
+  | .done | .calc .. | .access .. => ⟨true,[]⟩
+  | .sync pc => ⟨false,[pc+1]⟩
+  | .seq x y => Ends.seq x.ends y.ends
+  | .branch _ _ x y => Ends.branch x.ends y.ends
+  | .loop _ _ _ _ body => ⟨true,body.ends.labels⟩
+
+theorem Ends.mem {n e ins} : n ∈ Ends.fromLabels e ins ↔
+    (e.skips ∧ n ∈ ins) ∨ n ∈ e.labels := by
+  cases h : e.skips <;> simp [fromLabels,h]
+
+theorem phase_sound (p a u k) (code : Code) :
+    (code.ends.skips ∧ phase k (trace p a u code) = k) ∨
+    phase k (trace p a u code) ∈ code.ends.labels := by
+  induction code generalizing u k with
+  | done | «calc» | access => exact .inl ⟨rfl,rfl⟩
+  | sync => exact .inr List.mem_cons_self
+  | seq x y ih jh =>
+    simp only [trace,phase_append,Code.ends,Ends.seq,Bool.and_eq_true,Ends.mem]
+    have hy := jh u (phase k (trace p a u x))
+    have hx := ih u k
+    grind
+  | branch d c x y ih jh =>
+    simp only [trace,Code.ends,Ends.branch,Bool.or_eq_true,List.mem_append]
+    split <;> have := ih u k <;> have := jh u k <;> grind
+  | loop d lo hi acc body ih =>
+    simp only [trace,Code.ends]
+    generalize List.range' _ _ = xs
+    induction xs generalizing k with
+    | nil => exact .inl ⟨trivial,rfl⟩
+    | cons i is step =>
+      rw [List.flatMap_cons,phase_append]
+      have := step (phase k (trace p a (u.turn d i) body))
+      have := ih (u.turn d i) k
+      grind
+
+theorem phase_mem {p a u k c ins} (mem : k ∈ ins) :
+    phase k (trace p a u c) ∈ c.ends.fromLabels ins := by
+  rw [Ends.mem]
+  rcases phase_sound p a u k c with ⟨skip,eq⟩ | last
+  · exact .inl ⟨skip,by rw [eq]; exact mem⟩
+  · exact .inr last
+
+/-- Writes to distinct columns of rows of a common pitch. The row and
+    column limits come from actual dominating unsigned comparisons. -/
+structure Tile where
+  y0 : Nat
+  pitch : Nat
+  x0 : Nat
+  bottom : Nat
+  right : Nat
+  deriving DecidableEq, Repr
+
+def Input.word (u : Input) (d : Nat) := u.regs d % 2^32
+
+def Tile.row (t : Tile) (a : Launch) (u : Input) := (u.word t.y0 + a.group) % 2^32
+
+def Tile.Owns (t : Tile) (a : Launch) (u : Input) (i : Nat) :=
+  t.row a u < u.word t.bottom ∧ ∃ x, x < u.word t.right ∧
+    x % 256 = (u.word t.x0 + u.lane) % 256 ∧ i = (t.row a u * u.word t.pitch + x) % 2^32
+
+def Tile.Fits (t : Tile) (u : Input) :=
+  u.word t.right ≤ u.word t.pitch ∧ u.word t.bottom * u.word t.pitch ≤ 2^32
+
+def Tile.Agree (t : Tile) (u v : Input) :=
+  u.word t.y0 = v.word t.y0 ∧ u.word t.x0 = v.word t.x0 ∧
+  u.word t.pitch = v.word t.pitch ∧ t.Fits u ∧ t.Fits v
+
+theorem split_row {i j x y pitch : Nat} (hx : x < pitch) (hy : y < pitch)
+    (eq : i*pitch + x = j*pitch + y) : i = j ∧ x = y := by
+  have inj {i j : Nat} (lt : i < j) : i*pitch + pitch ≤ j*pitch := by
+    simpa only [Nat.succ_mul] using Nat.mul_le_mul_right pitch lt
+  rcases Nat.lt_trichotomy i j with h | rfl | h
+  · have := inj h; omega
+  · omega
+  · have := inj h; omega
+
+theorem Tile.unique {t : Tile} {a b u v i} (x : t.Owns a u i) (y : t.Owns b v i)
+    (ga : a.group < 2^32) (gb : b.group < 2^32) (hu : u.lane < 256) (hv : v.lane < 256)
+    (agree : t.Agree u v) : (a.group,u.lane) = (b.group,v.lane) := by
+  have within {u : Input} {r x : Nat} (fits : t.Fits u) (row : r < u.word t.bottom)
+      (col : x < u.word t.right) : x < u.word t.pitch ∧ r * u.word t.pitch + x < 2^32 := by
+    have := Nat.mul_le_mul_right (u.word t.pitch) row
+    rw [Nat.succ_mul] at this
+    unfold Fits at fits
+    omega
+  obtain ⟨r,x,c,ex,ix⟩ := x
+  obtain ⟨s,y,d,ey,iy⟩ := y
+  obtain ⟨y0,x0,pitch,fu,fv⟩ := agree
+  obtain ⟨cx,fx⟩ := within fu r c
+  obtain ⟨cy,fy⟩ := within fv s d
+  rw [Nat.mod_eq_of_lt fx,pitch] at ix
+  rw [Nat.mod_eq_of_lt fy] at iy
+  rw [pitch] at cx
+  obtain ⟨rows,rfl⟩ := split_row cx cy (ix.symm.trans iy)
+  simp only [Tile.row,y0] at rows
+  rw [x0] at ex
+  exact Prod.ext (by dsimp; omega) (by dsimp; omega)
+
+/-- Each recognized family recovers the invocation from the index, or
+    fixes it by a dominating guard. Unknown families cannot authorize a
+    conflicting pair, even when both sites use identical SSA expressions. -/
+inductive Owner where
+  | globalId | localId | groupLeader | single
+  | ticket (d : Nat)
+  | tile (t : Tile)
+  | unknown
+  deriving DecidableEq, Repr
+
+def Owner.Owns (p : Policy) (a : Launch) (u : Input) (i : Nat) : Owner → Prop
+  | .globalId => i = (a.group*p.threads+u.lane) % 2^32
+  | .localId => i = u.lane
+  | .groupLeader => u.lane = 0 ∧ i = a.group
+  | .single => (a.group*p.threads+u.lane) % 2^32 = 0
+  | .ticket d => i = u.word d
+  | .tile t => t.Owns a u i
+  | .unknown => True
+
+/-- The memory-safety projection deliberately permits arbitrary read and
+    atomic results. Only ticket and tiled addressing need facts about those
+    results. A fetch-add returns the initial counter plus the invocation's
+    position in the atomic modification order, modulo the word size. With
+    one increment per invocation, positions fit even if the counter wraps.
+    These are explicit dispatch hypotheses. -/
+def Owner.Agree (u v : Input) : Owner → Prop
+  | .ticket d => ∃ start i j : Nat, i < 2^32 ∧ j < 2^32 ∧ i ≠ j ∧
+      u.word d = (start + i) % 2^32 ∧ v.word d = (start + j) % 2^32
+  | .tile t => t.Agree u v
+  | _ => True
+
+def Owner.supported (p : Policy) (sp : Core.AccessSpace) : Owner → Bool
+  | .unknown => false
+  | .localId => sp.localOnly
+  | .tile _ => !sp.localOnly && p.threads == 256
+  | .ticket _ => !sp.localOnly
+  | _ => true
+
+def FitsGrid (p : Policy) (a : Launch) (u : Input) :=
+  u.lane < p.threads ∧ a.group * p.threads + u.lane < 2^32
+
+theorem Owner.unique {o : Owner} {p a b u v i sp}
+    (su : FitsGrid p a u) (sv : FitsGrid p b v) (ga : a.group < 2^32) (gb : b.group < 2^32)
+    (ne : Core.AccessSpace.distinct sp (a.group,u.lane) (b.group,v.lane))
+    (ok : o.supported p sp) (agree : o.Agree u v) (x : o.Owns p a u i) (y : o.Owns p b v i) :
+    False := by
+  have diff := Core.AccessSpace.ne ne
+  have gid (e : (a.group*p.threads+u.lane) % 2^32 = (b.group*p.threads+v.lane) % 2^32) : False := by
+    rw [Nat.mod_eq_of_lt su.2,Nat.mod_eq_of_lt sv.2] at e
+    obtain ⟨group,lane⟩ := split_row su.1 sv.1 e
+    exact diff (Prod.ext group lane)
+  cases o with
+  | globalId => exact gid (Eq.trans (Eq.symm x) y)
+  | single => exact gid (Eq.trans x (Eq.symm y))
+  | groupLeader => exact diff (Prod.ext (x.2.symm.trans y.2) (x.1.trans y.1.symm))
+  | localId =>
+    have sh : sp.localOnly := ok
+    simp [Core.AccessSpace.distinct,sh] at ne
+    exact ne.2 (Eq.trans (Eq.symm x) y)
+  | ticket d =>
+    obtain ⟨_,_,_,_,_,_,_,_⟩ := agree
+    have eq : u.word d = v.word d := Eq.trans (Eq.symm x) y
+    omega
+  | tile t =>
+    have size := beq_iff_eq.mp (Bool.and_eq_true_iff.mp ok).2
+    exact diff (Tile.unique x y ga gb (size ▸ su.1) (size ▸ sv.1) agree)
+  | unknown => contradiction
 
 end MallowCert.Spirv

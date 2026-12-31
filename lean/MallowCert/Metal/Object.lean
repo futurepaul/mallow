@@ -22,10 +22,10 @@ def checkMetalObject (policyBytes certBytes mslBytes : ByteArray) : Except Strin
         | none => .error "Metal source differs from MTC1"
         | some decoded => certify p decoded
 
-theorem metal_checkObject_sound {policy cert msl}
+theorem metal_checkObject_races {policy cert msl}
     (ok : checkMetalObject policy cert msl = .ok ()) :
     ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
-      msl = render p m ∧ parse p m msl = some m ∧ SafeKernel p m := by
+      msl = render p m ∧ parse p m msl = some m ∧ SafeKernel p m ∧ Spirv.RaceFree p m := by
   unfold checkMetalObject at ok
   split at ok <;> try contradiction
   rename_i p hp
@@ -35,7 +35,14 @@ theorem metal_checkObject_sound {policy cert msl}
   split at ok <;> try contradiction
   rename_i decoded parsed
   obtain ⟨rfl,exactBytes⟩ := render_parse parsed
-  exact ⟨p,_,hp,hm,exactBytes,parsed,certify_sound ok⟩
+  exact ⟨p,_,hp,hm,exactBytes,parsed,certify_sound ok,certify_races ok⟩
+
+theorem metal_checkObject_sound {policy cert msl}
+    (ok : checkMetalObject policy cert msl = .ok ()) :
+    ∃ p m, decodePolicy policy = .ok p ∧ decodeCert p cert = .ok m ∧
+      msl = render p m ∧ parse p m msl = some m ∧ SafeKernel p m := by
+  obtain ⟨p,m,hp,hm,bytes,parsed,safe,_⟩ := metal_checkObject_races ok
+  exact ⟨p,m,hp,hm,bytes,parsed,safe⟩
 
 theorem reject_changed_object {policy cert msl other}
     (ok : checkMetalObject policy cert msl = .ok ()) (diff : other ≠ msl) :

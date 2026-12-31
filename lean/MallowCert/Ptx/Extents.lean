@@ -9,6 +9,7 @@ structure Extent where
   lo : Nat
   hi : Nat
   owner : Nat × Nat
+  kind : Core.AccessKind
 
 /-- One sweep over extents sorted by `lo`. Everything seen so far ends at `hi`,
     and extents not owned by `owner` ended before the current one began. -/
@@ -77,6 +78,31 @@ theorem apart_sound {es a b} (ok : apart es) (ha : a ∈ es) (hb : b ∈ es) (ne
     · contradiction
     · exact .inl (h.resolve_left ne)
     · exact .inr (h.resolve_left ne.symm)
+
+/-- Fast sorted sweep first. Shared allocations are private per CTA.
+    If distinct readers overlap, retry just the conflicting pairs. -/
+def sweepOwner (sp : Core.AccessSpace) (a : Extent) : Extent :=
+  if sp.localOnly then {a with owner := (0,a.owner.2)} else a
+
+def checkedExtents (sp : Core.AccessSpace) (es : List Extent) :=
+  (if sp.localOnly then apart (es.map (sweepOwner sp)) else apart es) ||
+    (es.length ≤ 4096 && Core.RaceFree.pairs Extent.kind (fun a b =>
+      a.owner == b.owner || (sp.localOnly && a.owner.1 != b.owner.1) ||
+      a.hi ≤ b.lo || b.hi ≤ a.lo) es)
+
+theorem checkedExtents_sound {sp es a b} (ok : checkedExtents sp es)
+    (ha : a ∈ es) (hb : b ∈ es) (ne : sp.distinct a.owner b.owner)
+    (conflict : a.kind.conflicts b.kind) : a.hi ≤ b.lo ∨ b.hi ≤ a.lo := by
+  rcases Bool.or_eq_true_iff.mp ok with fast | slow
+  · split at fast
+    · rename_i sh
+      simp only [Core.AccessSpace.distinct,sh,↓reduceIte] at ne
+      have := apart_sound fast (List.mem_map_of_mem ha) (List.mem_map_of_mem hb)
+      simpa [sweepOwner,sh,ne.2] using this
+    · exact apart_sound fast ha hb (Core.AccessSpace.ne ne)
+  · have := Core.RaceFree.pairs_sound (Bool.and_eq_true_iff.mp slow).2 ha hb conflict
+    have diff := Core.AccessSpace.ne ne
+    cases h : sp.localOnly <;> simp [Core.AccessSpace.distinct,h,diff] at ne this <;> grind
 
 /-- The unknown words of a term: loop counters and other ghost snapshots. -/
 def unknowns : Term → List Term
@@ -223,12 +249,13 @@ structure Plan where
   offset : Term
   facts : List Term
   width : Nat
+  kind : Core.AccessKind
 
 def erase (vars : List (Term × Range)) : Env := vars.map fun x => (x.1,0)
 
 def Site.plan (s : Site) : Option Plan := do
   let vars ← (unknowns s.offset).eraseDups.mapM fun x => (rangeOf s.path x).map fun r => (x,r)
-  return ⟨vars,s.offset,s.path.filter fun f => (plug (erase vars) f).closed,s.width⟩
+  return ⟨vars,s.offset,s.path.filter fun f => (plug (erase vars) f).closed,s.width,s.kind⟩
 
 def Plan.run (p : Plan) (u : Input) : Option (List Extent) :=
   (choices u p.vars).foldr (fun e rest => do
@@ -236,7 +263,7 @@ def Plan.run (p : Plan) (u : Input) : Option (List Extent) :=
     if p.facts.all fun f => (plug e f).val u != 0 || !(plug e f).closed then
       let x := plug e p.offset
       guard x.closed
-      return ⟨x.val u,x.val u + p.width,u.cta,u.tid⟩ :: rest
+      return ⟨x.val u,x.val u + p.width,(u.cta,u.tid),p.kind⟩ :: rest
     else return rest) (some [])
 
 /-- Bounds the work, never the claim: an oversized plan proves nothing. -/
@@ -304,7 +331,7 @@ theorem rangeOf_sound {v path x r} (h : Holds v path) (ok : rangeOf path x = som
 theorem run_mem {p : Plan} {u : Input} {out e} (ok : p.run u = some out) (mem : e ∈ choices u p.vars)
     (facts : ∀ f ∈ p.facts, (plug e f).closed → (plug e f).val u ≠ 0) :
     (plug e p.offset).closed ∧
-      ⟨(plug e p.offset).val u,(plug e p.offset).val u + p.width,u.cta,u.tid⟩ ∈ out := by
+      ⟨(plug e p.offset).val u,(plug e p.offset).val u + p.width,(u.cta,u.tid),p.kind⟩ ∈ out := by
   unfold Plan.run at ok
   generalize choices u p.vars = es at ok mem
   induction es generalizing out with
@@ -365,7 +392,7 @@ theorem mapM_fst {f : Term → Option Range} {xs : List Term} {ys}
 theorem extents_sound {a lanes sites out} (ok : extents a lanes sites = some out) {s} (hs : s ∈ sites)
     {v : Input} (launch : v.launch = a) (cta : v.cta < a.blocks) (tid : v.tid < lanes)
     (h : Holds v s.path) :
-    ⟨s.offset.val v,s.offset.val v + s.width,v.cta,v.tid⟩ ∈ out := by
+    ⟨s.offset.val v,s.offset.val v + s.width,(v.cta,v.tid),s.kind⟩ ∈ out := by
   simp only [extents,bind,Option.bind_eq_some_iff] at ok
   obtain ⟨_,_,plans,hp,runs,hr,ok⟩ := ok
   cases Option.some.inj ok

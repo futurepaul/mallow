@@ -14,9 +14,14 @@ def certify (p : Policy) (m : Module) : Except String Unit :=
 
 theorem certify_sound {p m} (ok : certify p m = .ok ()) : SafeShader p m := by
   unfold certify at ok
-  repeat first | contradiction | split at ok
+  repeat' first | contradiction | split at ok
   intro d v inputs lanes mem
   exact ShaderText.safeGroup (ShaderText.check_sound ok) v.grants lanes mem
+
+theorem certify_races {p m} (ok : certify p m = .ok ()) : Spirv.RaceFree p m := by
+  unfold certify at ok
+  repeat' first | contradiction | split at ok
+  exact (ShaderText.check_certified ok).2
 
 /-- The whole four-byte field fits within the actual storage binding,
     including the case where its byte size is not a multiple of the stride. -/

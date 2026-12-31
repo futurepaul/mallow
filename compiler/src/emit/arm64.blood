@@ -1210,7 +1210,8 @@ priv fn arm64_moves(mut b: Arm64Builder, moves: Vec<Arm64Move>) {
                     .Narrow(_) => { b.ints.read(s); b.ints.write(d); b.ints.hint(d, s) }
                 }
                 (.Some(d), .None) => if m.kind is .Fp(_) { b.fps.write(d) } else { b.ints.write(d) }
-                (.None, _) => {}
+                (.None, .Some(s)) => if m.kind is .Fp(_) { b.fps.read(s) } else { b.ints.read(s) }
+                (.None, .None) => {}
             }
         }
         return
@@ -1312,7 +1313,10 @@ priv fn emit_arm64_block(mut b: Arm64Builder, bi: u64, elided: Set<u64>) {
 }
 
 // The moves of one CFG edge. A block parameter without a reader gets none.
-priv fn arm64_edge_moves(b: Arm64Builder, ei: u64) -> Vec<Arm64Move> {
+// While recording liveness we keep self-moves `(p, p)` (loop-carried block
+// parameters passed back to themselves) so liveness keeps `p` alive across
+// the loop body and across any calls inside it.
+priv fn arm64_edge_moves(b: Arm64Builder, ei: u64, keep_self: bool = false) -> Vec<Arm64Move> {
     let e = b.pr.edges[ei]
     let params = b.pr.blocks[e.to.idx.to_u64()].params
     let out: Vec<Arm64Move> = []
@@ -1323,8 +1327,8 @@ priv fn arm64_edge_moves(b: Arm64Builder, ei: u64) -> Vec<Arm64Move> {
         let dst = b.homes[p.to_u64()]
         let kind: Arm64MoveKind = if arm64_is_fp_val(b.pr, p) { .Fp(arm64_fp_width(b.pr, p)) } else { .Word }
         let m = Arm64Move { dst: dst.primary, src: arm64_source(b, a), kind }
-        if !(m.dst is .Unread) && m.dst != m.src { out.push(m) }
-        if dst.aux is .Some(da) && b.homes[a.to_u64()].aux is .Some(sa) && !(da is .Unread) && da != sa {
+        if !(m.dst is .Unread) && (keep_self || m.dst != m.src) { out.push(m) }
+        if dst.aux is .Some(da) && b.homes[a.to_u64()].aux is .Some(sa) && !(da is .Unread) && (keep_self || da != sa) {
             out.push(Arm64Move { dst: da, src: sa, kind: .Word })
         }
     }
@@ -1334,7 +1338,7 @@ priv fn arm64_edge_moves(b: Arm64Builder, ei: u64) -> Vec<Arm64Move> {
 priv fn arm64_record_edge(mut b: Arm64Builder, ei: u64) {
     let ints: Vec<(u32, u32)> = []
     let fps: Vec<(u32, u32)> = []
-    for m in arm64_edge_moves(b, ei) {
+    for m in arm64_edge_moves(b, ei, true) {
         if m.dst is .Virtual(d) && m.src is .Virtual(s) { if m.kind is .Fp(_) { fps.push((d, s)) } else { ints.push((d, s)) } }
     }
     let e = b.pr.edges[ei]

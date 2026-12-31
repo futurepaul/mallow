@@ -126,7 +126,7 @@ test "arm64 direct corpus Clang word parity and Mach-O disassembly" {
             count += arm_parity(tmp.path(), emit_arm64_gas(c.ir), elf, mac)?
         }
         std.sys.Stdio.eprintln("A64 corpus $count identical words")
-        assert count == 488
+        assert count == 489
     }
 }
 
@@ -3022,5 +3022,124 @@ test "arm64 bounded fuel and volatile flags follow the linked symbol order" {
             wrong[wrong.len()-3] = 3
             assert mallow.verify.check_arm64_object_inproc(wrong, cert, obj) is .Rejected
         }
+    }
+}
+
+
+test "arm64 preserves loop-carried block params across calls and no-call pressure (x0, x8, x25)" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_arm64_loop_live_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let src = """
+            target arm64;
+            proc step(s: slice<u8>, i: u64) -> u64 {
+                if i < s.len {
+                    if s[i] == 0 { return 0; }
+                    return 1 + u64(s[i] & 1);
+                }
+                return 1;
+            }
+            export proc keep(s: slice<u8>) -> u32 {
+                lease i: u64 = 0;
+                lease res: u32 = 0;
+                while i < s.len {
+                    lease n: u64 = step(s, i);
+                    if n == 0 { res = 2; break; }
+                    i += n;
+                }
+                return res;
+            }
+            proc probe(s: slice<u8>, i: u64, want: u32) -> bool {
+                if i < s.len { return u32(s[i]) == want; }
+                return false;
+            }
+            export proc three(s: slice<u8>) -> u32 {
+                lease i: u64 = 0;
+                lease a: u32 = 0;
+                lease b: u32 = 0;
+                lease c: u32 = 0;
+                lease n: u32 = 0;
+                while i < s.len && n < 3 {
+                    lease t: u32 = u32(i) + 1;
+                    if a == 0 { if probe(s, i, 1) { a = t; n += 1; i += 1; continue; } }
+                    if b == 0 { if probe(s, i, 2) { b = t; n += 1; i += 1; continue; } }
+                    if c == 0 { if probe(s, i, 3) { c = t; n += 1; i += 1; continue; } }
+                    return 9;
+                }
+                return a + b * 100 + c * 10000;
+            }
+            export proc tracks_mode(s: slice<u8>) -> u32 {
+                lease i: u64 = 0;
+                lease mode: u32 = 0;
+                lease acc: u32 = 0;
+                while i < s.len {
+                    lease v: u32 = u32(s[i]);
+                    if v == 10 { mode = 1; i += 1; continue; }
+                    if v == 20 { mode = 2; i += 1; continue; }
+                    lease h0: u32 = v + 1;
+                    lease h1: u32 = v + 2;
+                    lease h2: u32 = v + 3;
+                    lease h3: u32 = v + 4;
+                    lease h4: u32 = v + 5;
+                    lease h5: u32 = v + 6;
+                    lease h6: u32 = v + 7;
+                    lease h7: u32 = v + 8;
+                    lease h8: u32 = v + 9;
+                    lease h9: u32 = v + 10;
+                    lease h10: u32 = v + 11;
+                    lease h11: u32 = v + 12;
+                    acc += h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7 + h8 + h9 + h10 + h11;
+                    i += 1;
+                }
+                return mode * 100000 + acc;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert c.diags.is_empty()
+        for format in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj) = arm64_artifact(c.ir, format)?
+            assert mallow.verify.check_arm64_object_inproc(policy, cert, obj) is .Ok
+            if format is .Elf64 { std.sys.Fs.write("$dir/kernels.o", obj)? }
+        }
+        std.sys.write_text("$dir/driver.c", """
+            #include <stdint.h>
+            extern uint32_t keep(const uint8_t *p, uint64_t n);
+            extern uint32_t three(const uint8_t *p, uint64_t n);
+            extern uint32_t tracks_mode(const uint8_t *p, uint64_t n);
+            static void exit_code(long code) {
+                register long x0 __asm__("x0") = code;
+                register long x8 __asm__("x8") = 93;
+                __asm__ volatile("svc #0" :: "r"(x0), "r"(x8));
+            }
+            void _start(void) {
+                static const uint8_t v[5] = {2, 2, 2, 2, 2};
+                static const uint8_t z[3] = {2, 0, 2};
+                static const uint8_t p[3] = {1, 2, 3};
+                static const uint8_t q[3] = {3, 2, 1};
+                static const uint8_t m1[4] = {10, 1, 2, 3};
+                static const uint8_t m2[4] = {20, 4, 5, 6};
+                if (keep(v, 5) != 0) exit_code(1);
+                if (keep(z, 3) != 2) exit_code(2);
+                if (three(p, 3) != 30201) exit_code(3);
+                if (three(q, 3) != 10203) exit_code(4);
+                // 3 non-mode bytes: (1+2+3)*12 + 3*(1+..+12) = 72 + 234 = 306
+                if (tracks_mode(m1, 4) != 100306) exit_code(5);
+                // 3 non-mode bytes: (4+5+6)*12 + 234 = 180 + 234 = 414
+                if (tracks_mode(m2, 4) != 200414) exit_code(6);
+                exit_code(0);
+            }
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o kernels.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static live
+            """, "arm64-loop-live", dir.clone()]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
     }
 }

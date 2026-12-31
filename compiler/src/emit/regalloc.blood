@@ -77,7 +77,7 @@ pub fn RegFlow.edge(mut f: RegFlow, from: u64, to: u64, moves: Vec<(u32, u32)>) 
     f.edges.push(RegEdge { from, to, moves: f.moves.len() })
     for m in moves {
         f.moves.push(m)
-        f.hints.push((from, m.0, m.1))
+        if m.0 != m.1 { f.hints.push((from, m.0, m.1)) }
     }
 }
 
@@ -261,7 +261,7 @@ pub fn reg_liveness(f: RegFlow) -> RegLiveness {
             oi -= 1
             if f.ops[oi].call {
                 let (start, end) = f.op_refs(oi)
-                for r in start..end { if f.refs[r] is .Def(d) { live.drop_reg(d) } }
+                for r in start..end { if f.refs[r] is .Def(d) | .Copy { dst: d, .. } { live.drop_reg(d) } }
                 for v in live.items { let _ = l.across_calls.insert(v) }
             }
             live.before(f, oi)
@@ -365,11 +365,13 @@ priv fn RegGraph.touches(mut g: RegGraph, a: u32, b: u32) -> bool {
 
 /// The first register that held the value of each register. Two registers of
 /// one origin are equal wherever both are live. Only a register with a single
-/// write has an origin other than itself.
-priv fn RegFlow.origins(f: RegFlow) -> Vec<u32> {
+/// write (and neither a block parameter nor a fixed ABI register) has an origin
+/// other than itself.
+priv fn RegFlow.origins(f: RegFlow, fixed_regs: Map<u32, u8>) -> Vec<u32> {
     let writes: Vec<u32> = Vec.filled(f.vregs.to_u64(), 0)
     for r in f.refs { if r is .Def(d) | .Copy { dst: d, .. } { writes[d.to_u64()] += 1 } }
-    for p in f.params { writes[p.to_u64()] += 1 }
+    for p in f.params { writes[p.to_u64()] += 2 }
+    for v in 0..f.vregs { if fixed_regs.contains(v) { writes[v.to_u64()] += 2 } }
     let origin: Vec<u32> = []
     for v in 0..f.vregs { origin.push(v) }
     for r in f.refs {
@@ -393,7 +395,7 @@ priv fn reg_interference(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegG
         if spec.fixed_regs.get_cloned(v) is .Some(r) { g.color[v.to_u64()] = r }
         else { g.in_memory[v.to_u64()] = spec.pinned_spill.contains(v) || g.allowed(v) == 0 }
     }
-    let origin = f.origins()
+    let origin = f.origins(spec.fixed_regs)
     let live = RegLiveSet.new(f.vregs)
     for bi in 0..f.blocks.len() {
         live.start_at_exit(l, bi)
@@ -629,7 +631,76 @@ pub fn allocate_registers(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> Reg
     }
     let used: Vec<u8> = []
     for r in spec.callee_saved { if (saved >> r.to_u64()) & 1 != 0 { used.push(r) } }
-    RegAllocation { homes, used_callee_saved: used, slots }
+    let alloc = RegAllocation { homes, used_callee_saved: used, slots }
+    verify_allocation(f, l, spec, alloc)
+    alloc
+}
+
+// Fail closed if any call-clobber, fixed-register or interference invariant is broken.
+priv fn verify_allocation(f: RegFlow, l: RegLiveness, spec: RegAllocSpec, alloc: RegAllocation) {
+    let caller_mask = 0u64
+    for r in spec.caller_saved { caller_mask |= 1u64 << r.to_u64() }
+    let saved_mask = 0u64
+    for r in alloc.used_callee_saved { saved_mask |= 1u64 << r.to_u64() }
+    let callee_mask = 0u64
+    for r in spec.callee_saved { callee_mask |= 1u64 << r.to_u64() }
+    for v in 0..f.vregs {
+        let h = alloc.homes[v.to_u64()]
+        if spec.fixed_regs.get_cloned(v) is .Some(fr) {
+            assert h == .Reg(fr)
+        }
+        if h is .Reg(r) {
+            let bit = 1u64 << r.to_u64()
+            if l.across_calls.contains(v) || spec.call_clobbered_live.contains(v) {
+                assert caller_mask & bit == 0
+            }
+            if !spec.fixed_regs.contains(v) && callee_mask & bit != 0 {
+                assert saved_mask & bit != 0
+            }
+        }
+    }
+    let origin = f.origins(spec.fixed_regs)
+    let live = RegLiveSet.new(f.vregs)
+    for bi in 0..f.blocks.len() {
+        live.start_at_exit(l, bi)
+        let (o0, o1) = f.block_ops(bi)
+        let oi = o1
+        while oi > o0 {
+            oi -= 1
+            let (start, end) = f.op_refs(oi)
+            for r in start..end {
+                let (d, same) = match f.refs[r] {
+                    .Def(d) => (d, d)
+                    .Copy { dst, src } => (dst, src)
+                    .Use(_) | .Dropped => continue
+                }
+                let dh = alloc.homes[d.to_u64()]
+                if dh is .Absent { continue }
+                for v in live.items {
+                    if v != d && v != same && origin[v.to_u64()] != origin[d.to_u64()] {
+                        assert alloc.homes[v.to_u64()] != dh
+                    }
+                }
+                for k in r + 1..end {
+                    if f.refs[k] is .Def(e) | .Copy { dst: e, .. } && e != d {
+                        assert alloc.homes[e.to_u64()] != dh
+                    }
+                }
+            }
+            live.before(f, oi)
+        }
+        let (p0, p1) = f.block_params(bi)
+        for p in p0..p1 {
+            let ph = alloc.homes[f.params[p].to_u64()]
+            if ph is .Absent { continue }
+            for v in live.items {
+                if v != f.params[p] { assert alloc.homes[v.to_u64()] != ph }
+            }
+            for q in p + 1..p1 {
+                assert alloc.homes[f.params[q].to_u64()] != ph
+            }
+        }
+    }
 }
 
 priv fn reg_first(pool: Vec<u8>, free: u64) -> Option<u8> {

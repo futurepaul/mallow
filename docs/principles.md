@@ -17,7 +17,8 @@ The compiler is **not** trusted for memory safety. The final executable artifact
 
 - **Verify the lowest artifact hardware or drivers execute:** ELF64 / Mach-O machine code, Wasm32 bytecode, PTX, or binary SPIR-V — not a high-level IR that codegen could later miscompile.
 - **Ship machine bytes, not compiler assembly text.** `mallow pack --vendor` emits the exact bytes Lean accepted; `mallow verify` checks on-disk artifacts directly against source policy.
-- **Lowering and register allocation sit outside the TCB.** A bug in codegen, instruction selection, or register allocation must result in a rejected build, never an unsafe binary.
+- **Lowering and register allocation sit outside the TCB — for both safety and semantics.** A bug in codegen, instruction selection, or register allocation must result in a rejected build, never an unsafe or silently wrong binary.
+- **No register-allocation or codegen optimization pass without Lean translation validation on that target.** Memory-safety certification alone cannot catch scalar value clobbers; every backend that optimizes register homes or instruction shapes must sit behind Lean CFG/value translation validation (`Core/CfgTv`, `Core/Tv`).
 
 ## 3. One source of truth — cascade from Lean downward
 

@@ -351,3 +351,27 @@ test "random procedures read every value from its home" {
     }
     assert spills > 0 && kept > 0 && shared > 0
 }
+
+
+test "loop-carried self-move block parameter stays live across calls and loop body" {
+    // bb0: res0 = 0; goto bb1(res := res0)
+    // bb1(res): call; tmp = def; use tmp; goto bb1(res := res) | bb2
+    // bb2: use res
+    let f = RegFlow.new(4)
+    f.block([])
+    f.op(); f.write(0)
+    f.edge(0, 1, [(1, 0)])
+    f.block([1])
+    f.op(true)
+    f.op(); f.write(2)
+    f.op(); f.read(2)
+    f.edge(1, 1, [(1, 1)])
+    f.edge(1, 2, [])
+    f.block([])
+    f.op(); f.read(1)
+    let l = reg_liveness(f)
+    assert l.across_calls.contains(1)
+    let a = reg_allocate(false, f)
+    assert a.homes[1] != a.homes[2]
+    if a.homes[1] is .Reg(r) { assert r >= 8u8 && r <= 11u8 }
+}

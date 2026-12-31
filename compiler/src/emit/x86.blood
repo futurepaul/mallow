@@ -639,6 +639,59 @@ pub fn x86_frame_depth(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided:
     if lowered is .Some(x) { .Some(x.real_sp_depth) } else { .None }
 }
 
+// SysV passes each non-floating scalar in one GP word. Only the two
+// floating types use the independent XMM bank.
+priv fn sysv_call_shapes(pr: mallow.ir.IrProc, args: Vec<mallow.ir.ValId>) -> Vec<mallow.ir.AbiParamShape> {
+    let shapes: Vec<mallow.ir.AbiParamShape> = []
+    for arg in args {
+        let ty = pr.vals[arg.idx.to_u64()].ty
+        if ty is .Pool { .. } { shapes.push(.Pool) }
+        else if ty.is_fat_handle() { shapes.push(.Slice) }
+        else if ty is .Ptr { .. } { shapes.push(.Ptr) }
+        else if ty is .Prim(.F32) { shapes.push(.Scalar(.F32)) }
+        else if ty is .Prim(.F64) { shapes.push(.Scalar(.F64)) }
+        else { shapes.push(.Scalar(.U64)) }
+    }
+    shapes
+}
+
+// The generated frame includes trailing alignment. Our single fixed frame
+// puts locals directly after the last argument slot and aligns only once,
+// after adding spills and accounting for pushes.
+priv fn sysv_outgoing_bytes(shapes: Vec<mallow.ir.AbiParamShape>) -> u32 {
+    let frame = mallow.ir.abi_frame_bytes(.SysvX64, shapes)
+    if frame == 0 { return 0 }
+    let slot = mallow.ir.abi_config(.SysvX64).stack_slot_min_bytes
+    for loc in mallow.ir.abi_place_params(.SysvX64, shapes) {
+        let last = loc.aux ?? loc.primary
+        if last is .Stack { byte_off, .. } && byte_off + slot == frame { return frame.to_u32() }
+    }
+    // SysV aligns pairs of eight-byte slots, so at most one slot is padding.
+    (frame - slot).to_u32()
+}
+
+priv fn place_call_word(
+    loc: mallow.ir.AbiArgLoc, src: ValHome,
+    mut moves: Vec<(ValHome, ValHome)>, mut stores: Vec<(ValHome, i64)>
+) -> Option<mallow.isa.MachReg> fails { X86LowerError } {
+    match loc {
+        .GpReg(i) => {
+            let .Some(reg) = mallow.isa.sysv_arg_reg(i.to_u8())
+                else { fail X86LowerError { message: "invalid SysV argument register" } }
+            moves.push((src, .Reg(reg)))
+            .Some(reg)
+        }
+        .FpReg(i) => {
+            moves.push((src, .Xmm(xmm(i.to_u8())?)))
+            .None
+        }
+        .Stack { byte_off, .. } => {
+            stores.push((src, byte_off.to_i64()))
+            .None
+        }
+    }
+}
+
 priv fn lower_proc_x86(
     idx: mallow.ir.ModuleIndex,
     pr: mallow.ir.IrProc,
@@ -656,23 +709,8 @@ priv fn lower_proc_x86(
         if op is .Call { callee, args, .. } {
             if !is_inline_math(idx, callee) {
                 has_calls = true
-                let arg_words: u32 = 0
-                let fp_words: u32 = 0
-                for a in args {
-                    if pr.vals[a.idx.to_u64()].ty is .Prim(.F32 | .F64) {
-                        fp_words += 1
-                    } else if pr.vals[a.idx.to_u64()].ty.is_fat_handle() {
-                        arg_words += 2
-                    } else {
-                        arg_words += 1
-                    }
-                }
-                if arg_words > 6 || fp_words > 8 {
-                    let need_out = (std.num.max(arg_words, 6) - 6 + (std.num.max(fp_words, 8) - 8)) * 8
-                    if need_out > max_out_stack_bytes {
-                        max_out_stack_bytes = need_out
-                    }
-                }
+                let need_out = sysv_outgoing_bytes(sysv_call_shapes(pr, args))
+                max_out_stack_bytes = std.num.max(max_out_stack_bytes, need_out)
             }
         }
         if op is .GpuSubmit { .. } | .GpuWait { .. } {
@@ -4036,9 +4074,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             } else {
                 false
             }
-            let reg_slot: u8 = 0
-            let fp_slot: u8 = 0
-            let out_stack_off: i64 = 0
+            let locations = mallow.ir.abi_place_params(.SysvX64, sysv_call_shapes(b.pr, args))
             let call_args: Vec<mallow.isa.MachCallArg> = []
             let arg_moves: Vec<(ValHome, ValHome)> = []
             let stack_stores: Vec<(ValHome, i64)> = []
@@ -4055,49 +4091,24 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 } else {
                     aty
                 }
-                if param_ty is .Prim(.F32 | .F64) {
-                    if fp_slot < 8 {
-                        arg_moves.push((ah.primary, .Xmm(xmm(fp_slot)?)))
-                        fp_slot += 1
-                    } else {
-                        stack_stores.push((ah.primary, out_stack_off))
-                        out_stack_off += 8
+                let loc = locations[ai]
+                let primary = place_call_word(loc.primary, ah.primary, mut arg_moves, mut stack_stores)?
+                if loc.aux is .Some(aux) {
+                    let .Some(length) = ah.aux else { fail X86LowerError { message: "missing handle length" } }
+                    let secondary = place_call_word(aux, length, mut arg_moves, mut stack_stores)?
+                    if primary is .Some(r0) {
+                        let (esz, wr) = slice_spec(b.index, param_ty)? ?? (1, false)
+                        if esz == 0 { call_args.push(.Ptr { reg: r0, min_bytes: 0, writable: wr }) }
+                        else if secondary is .Some(r1) {
+                            call_args.push(.Slice { ptr_reg: r0, len_reg: r1, elem_size: esz, writable: wr })
+                        }
                     }
-                } else if mallow.isa.sysv_arg_reg(reg_slot) is .Some(r0) {
-                    arg_moves.push((ah.primary, .Reg(r0)))
-                    reg_slot += 1
-                    if ah.aux is .Some(a1) {
-                        if mallow.isa.sysv_arg_reg(reg_slot) is .Some(r1) {
-                            arg_moves.push((a1, .Reg(r1)))
-                            reg_slot += 1
-                            let (esz, wr) = slice_spec(b.index, param_ty)? ?? (1, false)
-                            if esz == 0 { call_args.push(.Ptr { reg: r0, min_bytes: 0, writable: wr }) }
-                            else { call_args.push(.Slice { ptr_reg: r0, len_reg: r1, elem_size: esz, writable: wr }) }
-                        } else {
-                            // Split fat handle: ptr in r9, len at outgoing stack[+out_stack_off]
-                            if slice_spec(b.index, param_ty)? is .Some((0, wr)) {
-                                call_args.push(.Ptr { reg: r0, min_bytes: 0, writable: wr })
-                            }
-                            stack_stores.push((a1, out_stack_off))
-                            out_stack_off += 8
-                        }
-                    } else if param_ty is .Ptr { target_name, is_mut, is_bare } {
-                        if !is_bare {
-                            let mb = x86_pointee_size(b.index, target_name)?
-                            call_args.push(.Ptr { reg: r0, min_bytes: mb, writable: is_mut })
-                        } else {
-                            call_args.push(.Scalar)
-                        }
+                } else if primary is .Some(r0) {
+                    if param_ty is .Ptr { target_name, is_mut, is_bare: false } {
+                        let mb = x86_pointee_size(b.index, target_name)?
+                        call_args.push(.Ptr { reg: r0, min_bytes: mb, writable: is_mut })
                     } else {
                         call_args.push(.Scalar)
-                    }
-                } else {
-                    // SysV64 outgoing stack arguments (7th+ integer/pointer words) at `[rsp + out_stack_off]`
-                    stack_stores.push((ah.primary, out_stack_off))
-                    out_stack_off += 8
-                    if ah.aux is .Some(a1) {
-                        stack_stores.push((a1, out_stack_off))
-                        out_stack_off += 8
                     }
                 }
             }

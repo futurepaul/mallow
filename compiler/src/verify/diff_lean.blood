@@ -1,0 +1,1711 @@
+namespace mallow.verify
+
+// ---- Mallow types as Lean types ----
+//
+// `export-lean` states theorems over these types and `diff-lean` runs over
+// them, so that moving from tested to proved does not change a statement.
+
+/// The Lean side of a value in memory.
+priv enum LeanShape {
+    // The name is that of an enum, whose variants are the only valid values.
+    Scalar(mallow.syntax.PrimType, str)
+    // An index in `ModuleIndex.layouts`.
+    Struct(u64)
+    Array { elem: LeanShape, count: u64, stride: u64 }
+}
+
+priv const LEAN_WORDS: str = " abbrev at attribute axiom by calc catch class continue def deriving do else end example export extends finally for forall from fun have hiding if import in inductive infix infixl infixr init initialize instance let local macro match meta mk mut mutual namespace noncomputable nomatch nofun notation opaque open partial postfix prefix private protected public rec renaming return scoped section set_option show structure suffices syntax termination_by then theorem this throw to try unif_hint universe unless unsafe using variable where while with true false Type Prop Sort ofStructState toStructState "
+
+priv fn lean_name_ok(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || c == '_' || i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    !name.is_empty() && name != "_"
+}
+
+// A field keeps its name. `mk` and a few others would clash with what Lean
+// itself defines for a structure, and get a trailing underscore.
+priv fn lean_field(name: str) -> str {
+    if " mk rec ofStructState toStructState ".contains(" $name ") { return "${name}_" }
+    if LEAN_WORDS.contains(" $name ") { "«$name»" } else { name.clone() }
+}
+
+// Names of the generated module, of `MallowCert.Spec` and of Lean's prelude
+// that a layout must not hide.
+priv fn lean_struct(name: str) -> str {
+    let taken = " Env Width Word Word8 Word32 Word64 Tables LutTable StructState VoidOutput Output Artifact AuthenticatedProc TvSpec TvIrProc Matches MatchesVoid Store ByteSlice Vector Array List Option Some None Nat Int Bool Fin Prod UInt8 UInt16 UInt32 UInt64 Int8 Int16 Int32 Int64 Float Float32 ByteArray BitVec String Char Unit Result artifact tables stored environment hex elf_sha256 "
+    if taken.contains(" $name ") || LEAN_WORDS.contains(" $name ") { "${name}_" } else { name.clone() }
+}
+
+priv fn lean_prim(p: mallow.syntax.PrimType) -> Option<str> {
+    match p {
+        .U8 => .Some("UInt8")
+        .I8 => .Some("Int8")
+        .U16 => .Some("UInt16")
+        .I16 => .Some("Int16")
+        .U32 => .Some("UInt32")
+        .I32 => .Some("Int32")
+        .U64 => .Some("UInt64")
+        .I64 => .Some("Int64")
+        .Bool => .Some("Bool")
+        .F32 => .Some("Float32")
+        .F64 => .Some("Float")
+        .F16 | .F32x4 | .U32x4 | .V128 | .V256 | .V512 | .Void => .None
+    }
+}
+
+// Element types are recorded innermost first, one for each array depth.
+priv fn lean_shape(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType, elements: Vec<mallow.ir.IrType>, depth: u64) -> Result<LeanShape, str> {
+    match ty {
+        .Enum { name, repr } => .Ok(.Scalar(repr, name.clone()))
+        .Prim(p) | .Index { repr: p, .. } =>
+            if lean_prim(p).is_some() { .Ok(.Scalar(p, "")) } else { .Err("type '${ty.display()}' has no Lean counterpart") }
+        .Layout(name) => lean_layout_shape(idx, name)
+        .Array { count, elem_size, .. } => {
+            if depth == 0 { return .Err("unknown element type of '${ty.display()}'") }
+            match lean_shape(idx, elements[depth - 1], elements, depth - 1) {
+                .Ok(elem) => .Ok(.Array { elem, count: count.to_u64(), stride: elem_size.to_u64() })
+                .Err(e) => .Err(e)
+            }
+        }
+        .Slice { .. } | .Pool { .. } | .Ptr { .. } | .Vram { .. } | .Buffer { .. } => .Err("a stored '${ty.display()}' has no Lean counterpart")
+    }
+}
+
+priv fn lean_layout_shape(idx: mallow.ir.ModuleIndex, name: str) -> Result<LeanShape, str> {
+    let .Some(li) = idx.layout_by_name.get_cloned(name) else { return .Err("unknown layout '$name'") }
+    let fields = idx.layouts[li].fields
+    if fields.is_empty() { return .Err("layout '$name' has no fields") }
+    for f in fields {
+        if !lean_name_ok(f.name) { return .Err("field '$name.${f.name}' is not a Lean identifier") }
+        if lean_shape(idx, f.ty, f.elements, f.elements.len()) is .Err(e) { return .Err("field '$name.${f.name}': $e") }
+    }
+    .Ok(.Struct(li))
+}
+
+// Slices, pools and pointers keep only the name of what they refer to.
+priv fn lean_named(idx: mallow.ir.ModuleIndex, name: str) -> Result<LeanShape, str> {
+    if idx.layout_by_name.contains(name) { return lean_layout_shape(idx, name) }
+    if idx.enum_by_name.get_cloned(name) is .Some(ei) { return .Ok(.Scalar(idx.enums[ei].repr, name.clone())) }
+    let prim: Option<mallow.syntax.PrimType> = if idx.distinct_types.get_view(name) is .Some(d) { .Some(d.base) }
+        else { mallow.syntax.PrimType.parse(name) }
+    if prim is .Some(p) && lean_prim(p).is_some() { return .Ok(.Scalar(p, "")) }
+    .Err("element type '$name' has no Lean counterpart")
+}
+
+priv fn lean_type(idx: mallow.ir.ModuleIndex, shape: LeanShape) -> str {
+    match shape {
+        .Scalar(p, _) => lean_prim(p) ?? "Unit"
+        .Struct(li) => lean_struct(idx.layouts[li].name)
+        .Array { elem, count, .. } => {
+            let inner = lean_type(idx, elem)
+            if elem is .Array { .. } { "Vector ($inner) $count" } else { "Vector $inner $count" }
+        }
+    }
+}
+
+priv fn lean_field_shape(idx: mallow.ir.ModuleIndex, f: mallow.ir.FrozenField) -> LeanShape {
+    match lean_shape(idx, f.ty, f.elements, f.elements.len()) {
+        .Ok(shape) => shape
+        .Err(_) => .Scalar(.U64, "")
+    }
+}
+
+// Nested layouts first, each once.
+priv fn lean_collect(idx: mallow.ir.ModuleIndex, shape: LeanShape, mut order: Vec<u64>) {
+    match shape {
+        .Scalar(_, _) => {}
+        .Array { elem, .. } => lean_collect(idx, elem, mut order)
+        .Struct(li) => {
+            if order.contains(li) { return }
+            for f in idx.layouts[li].fields { lean_collect(idx, lean_field_shape(idx, f), mut order) }
+            if !order.contains(li) { order.push(li) }
+        }
+    }
+}
+
+priv fn lean_has_float(idx: mallow.ir.ModuleIndex, shape: LeanShape) -> bool {
+    match shape {
+        .Scalar(p, _) => p is .F32 | .F64
+        .Array { elem, .. } => lean_has_float(idx, elem)
+        .Struct(li) => idx.layouts[li].fields.any { f => lean_has_float(idx, lean_field_shape(idx, f)) }
+    }
+}
+
+/// One Lean `structure` with the names and types of the layout's fields.
+priv fn lean_structure(idx: mallow.ir.ModuleIndex, li: u64) -> str {
+    let l = idx.layouts[li]
+    let out = "\n/-- `layout ${l.name}`, ${l.size} bytes. -/\nstructure ${lean_struct(l.name)} where\n"
+    for f in l.fields { out.push("  ${lean_field(f.name)} : ${lean_type(idx, lean_field_shape(idx, f))}\n") }
+    out.push(if lean_has_float(idx, .Struct(li)) { "  deriving Repr, Inhabited, BEq\n" } else { "  deriving Repr, Inhabited, DecidableEq\n" })
+    out
+}
+
+priv fn lean_word(p: mallow.syntax.PrimType, e: str) -> str {
+    match p {
+        .Bool => "(if $e then 1 else 0)"
+        .U64 | .I64 => "($e).toBitVec"
+        .F32 | .F64 => "($e).toBits.toBitVec.setWidth 64"
+        _ => "($e).toBitVec.setWidth 64"
+    }
+}
+
+priv fn lean_unword(p: mallow.syntax.PrimType, w: str) -> str {
+    let bits = p.byte_size() * 8
+    match p {
+        .Bool => "($w != 0)"
+        .F32 => ".ofBits (.ofBitVec (($w).setWidth 32))"
+        .F64 => ".ofBits (.ofBitVec ($w))"
+        .U64 | .I64 => ".ofBitVec ($w)"
+        _ => ".ofBitVec (($w).setWidth $bits)"
+    }
+}
+
+priv fn lean_at(off: str, step: str) -> str { if off == "0" { step.clone() } else { "$off + $step" } }
+
+priv fn lean_step(i: str, stride: u64) -> str { if stride == 1 { i.clone() } else { "$i * $stride" } }
+
+priv fn lean_atom(e: str) -> str { if e.contains(" ") && !e.starts_with("(") { "($e)" } else { e.clone() } }
+
+// The word that a load of width `w` at byte `off` of the value `e` yields. A
+// load that is not exactly one field yields zero. No graph contains one.
+priv fn lean_read(idx: mallow.ir.ModuleIndex, shape: LeanShape, e: str, off: str) -> str {
+    match shape {
+        .Scalar(p, _) => "if $off = 0 ∧ w = .w${p.byte_size() * 8} then ${lean_word(p, e)} else 0"
+        .Struct(_) => "($e).toStructState ${lean_atom(off)} w"
+        .Array { elem, stride, .. } => lean_read(idx, elem, "(($e)[$off / $stride]?.getD default)", "($off % $stride)")
+    }
+}
+
+// The value whose first byte is at `off` of the state `s`.
+priv fn lean_write(idx: mallow.ir.ModuleIndex, shape: LeanShape, s: str, off: str, depth: u64) -> str {
+    match shape {
+        .Scalar(p, _) => lean_unword(p, "$s ${lean_atom(off)} .w${p.byte_size() * 8}")
+        .Struct(li) => {
+            let state = if off == "0" { s.clone() } else { "(fun off w => $s ($off + off) w)" }
+            "${lean_struct(idx.layouts[li].name)}.ofStructState $state"
+        }
+        .Array { elem, stride, .. } => "Vector.ofFn fun i$depth => ${lean_write(idx, elem, s, lean_at(off, lean_step("i$depth.val", stride)), depth + 1)}"
+    }
+}
+
+// The bridge between a structure and the fields that a graph reads and writes.
+priv fn lean_state(idx: mallow.ir.ModuleIndex, li: u64) -> str {
+    let l = idx.layouts[li]
+    let name = lean_struct(l.name)
+    let out = "\n/-- The fields of `$name` by byte offset and width, as the generated graphs read them. -/\n"
+    out.push("def $name.toStructState (x : $name) : StructState := fun off w =>\n")
+    for f in l.fields {
+        let e = "x.${lean_field(f.name)}"
+        let shape = lean_field_shape(idx, f)
+        if shape is .Scalar(p, _) {
+            out.push("  if off = ${f.offset} ∧ w = .w${p.byte_size() * 8} then ${lean_word(p, e)} else\n")
+        } else {
+            out.push("  if ${if f.offset == 0 { "" } else { "${f.offset} ≤ off ∧ " }}off < ${f.offset + f.size} then ${lean_read(idx, shape, e, if f.offset == 0 { "off" } else { "(off - ${f.offset})" })} else\n")
+        }
+    }
+    out.push("  0\n\ndef $name.ofStructState (s : StructState) : $name where\n")
+    for f in l.fields { out.push("  ${lean_field(f.name)} := ${lean_write(idx, lean_field_shape(idx, f), "s", "${f.offset}", 0)}\n") }
+    out
+}
+
+priv fn lean_pointee(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> Option<LeanShape> {
+    let .Ptr { target_name, is_bare: false, .. } = ty else { return .None }
+    if lean_named(idx, target_name) is .Ok(shape) { .Some(shape) } else { .None }
+}
+
+/// The structures that the pointer parameters of `procs` refer to, with their
+/// conversions, for the module that `export-lean` writes.
+priv fn lean_layouts(idx: mallow.ir.ModuleIndex, procs: Vec<mallow.ir.IrProc>) -> str {
+    let order: Vec<u64> = []
+    let writes = false
+    for pr in procs {
+        for p in pr.abi_params {
+            if lean_pointee(idx, p.ty) is .Some(shape) { lean_collect(idx, shape, mut order) }
+            if p.ty is .Ptr { is_mut: true, .. } { writes = true }
+        }
+    }
+    let out = ""
+    for li in order {
+        out.push(lean_structure(idx, li))
+        out.push(lean_state(idx, li))
+    }
+    if writes {
+        out.push("""
+
+            /-- The fields of argument `i` after the stores of a run, which are newest first. -/
+            def stored (i : Fin 256) (writes : VoidOutput) (s : StructState) : StructState := fun off w =>
+              ((writes.find? fun x => x.1 == i && x.2.1 == off && x.2.2.1 == w).map (·.2.2.2)).getD (s off w)
+
+            """)
+    }
+    out
+}
+
+// `NAME_fn` is `NAME_spec` over ordinary Lean types: scalars and structures
+// in, then the returned value and the final contents of each `mut` argument.
+priv fn lean_typed_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, guarded: bool, void: bool, scalar: bool) -> str {
+    let binders = ""
+    let args = ""
+    let outs: Vec<str> = []
+    let types: Vec<str> = []
+    let names: Vec<str> = []
+    if !void {
+        let .Some(p) = mallow.ir.scalar_prim(pr.ret_ty) else { return "" }
+        types.push(lean_prim(p) ?? "Unit")
+        outs.push(lean_unword(p, if scalar { "out" } else { "out.1" }))
+    }
+    for i in 0..pr.abi_params.len() {
+        let ty = pr.abi_params[i].ty
+        names.push("`arg$i` = `${pr.abi_params[i].name}`")
+        if mallow.ir.scalar_prim(ty) is .Some(p) {
+            binders.push(" (arg$i : ${lean_prim(p) ?? "Unit"})")
+            args.push(" (${lean_word(p, "arg$i")})")
+            continue
+        }
+        let .Some(shape) = lean_pointee(idx, ty) else { return "" }
+        let name = lean_type(idx, shape)
+        let state = if shape is .Struct(_) { "arg$i.toStructState" } else { "(fun off w => ${lean_read(idx, shape, "arg$i", "off")})" }
+        binders.push(" (arg$i : $name)")
+        args.push(" $state")
+        if ty is .Ptr { is_mut: true, .. } {
+            types.push(name)
+            let stores = if void { "out" } else { "out.2" }
+            outs.push(if scalar { "arg$i" } else { lean_write(idx, shape, "(stored $i $stores $state)", "0", 0) })
+        }
+    }
+    if types.is_empty() { return "" }
+    let result = std.text.join(types, " × ")
+    let value = if outs.len() == 1 { outs[0].clone() } else { "(${std.text.join(outs, ", ")})" }
+    let note = if names.is_empty() { "" } else { " Here ${std.text.join(names, ", ")}." }
+    let out = "\n/-- `${pr.name}` over ordinary Lean types, with the signature that `mallow diff-lean` runs.$note -/\n"
+    let spec = "${pr.name}_spec$args"
+    if guarded { out.push("def ${pr.name}_fn$binders : Option ($result) :=\n  ($spec).map fun out => $value\n") }
+    else { out.push("def ${pr.name}_fn$binders : $result :=\n  let out := $spec\n  $value\n") }
+    out
+}
+
+// ---- Loading one procedure ----
+
+/// A checked workspace whose root exports the wanted procedure.
+pub struct LeanTarget {
+    pub modules: Vec<WorkspaceModuleResult>
+    // True if the source does not export it. Only this artifact does.
+    pub promoted: bool = false
+}
+
+// The source with `name` exported, and whether that is a change. No name asks
+// for nothing. Modifiers come in any order, so `export` may come first. An
+// inline procedure has no code of its own, and becomes an ordinary one. Line
+// numbers stay the same.
+priv fn promote_source(src: str, name: str) -> Result<(str, bool), str> {
+    let parsed = mallow.syntax.parse_source(src)
+    if name.is_empty() || !parsed.diags.is_empty() { return .Ok((src.clone(), false)) }
+    let .Some(i) = parsed.module.procs.find_index({ pr => pr.name == name }) else {
+        let names = parsed.module.procs.map { pr => pr.name.clone() }
+        return .Err("no procedure '$name' (the file has ${if names.is_empty() { "none" } else { std.text.join(names, ", ") }})")
+    }
+    let pr = parsed.module.procs[i]
+    if pr.is_export || pr.kind is .Gpu { return .Ok((src.clone(), false)) }
+    let at = pr.span.start.to_u64()
+    let rest: view str = src[at..]
+    let head: view str = src[..at]
+    if pr.kind is .Inline {
+        let found: Option<u64> = try rest.find("inline")
+        if found is .Some(k) {
+            let before: view str = rest[..k]
+            let after: view str = rest[(k + 6)..]
+            return .Ok(("$head${before}export$after", true))
+        }
+    }
+    .Ok(("${head}export $rest", true))
+}
+
+/// Check `path` and its imports as safe x86_64 code. With `name`, make sure
+/// that the root exports that procedure.
+pub fn load_lean_target(path: str, name: str) -> Result<LeanTarget, str> needs { std.sys.Fs } {
+    let diags: Vec<mallow.diag.Diag> = []
+    let errs: Vec<str> = []
+    let sources = load_workspace_files([path.clone()], .Some(.X86_64), mut diags, mut errs).0
+    if !errs.is_empty() || sources.is_empty() { return .Err(std.text.join(errs, "").trim().clone()) }
+    let promoted = false
+    match promote_source(sources[0].src, name) {
+        .Err(e) => return .Err("$path: $e")
+        .Ok(done) => {
+            sources[0].src = done.0.clone()
+            promoted = done.1
+        }
+    }
+    let ws = check_workspace_sources(sources, .Some(.X86_64))
+    if !ws.diags.is_empty() { return .Err(std.text.join(ws.error_details, "").trim().clone()) }
+    for m in ws.modules {
+        if m.has_unsafe { return .Err("'${m.path}' contains an unsafe procedure or block, which Lean cannot certify") }
+    }
+    .Ok(LeanTarget { modules: move ws.modules, promoted })
+}
+
+// ---- mallow diff-lean: both sides on the same inputs ----
+//
+// Values travel as the bytes that Mallow keeps in memory, in hex, one group for
+// each parameter. The native runner answers in bytes and the Lean one in
+// decimal numbers, one for each scalar, which is also how answers are compared.
+
+priv struct DiffLeaf {
+    at: u64
+    prim: mallow.syntax.PrimType
+    // The valid values, if not all of them.
+    domain: Vec<u64> = []
+}
+
+priv struct DiffArg {
+    name: str
+    ty: str
+    shape: LeanShape
+    // One value, or one element of a slice.
+    size: u64
+    leaves: Vec<DiffLeaf> = []
+    many: bool = false
+    by_value: bool = false
+    is_mut: bool = false
+}
+
+/// What the Lean definition takes and returns, of the forms that are accepted.
+@derive(Copy)
+priv struct DiffForm {
+    // It takes the `mut` parameters too, not only the others.
+    whole: bool = true
+    // It returns the first `n` elements of the `mut` slice, for a returned `n`.
+    prefix: bool = false
+    // It returns an `Option` or `Except`, whose failure stands for a trap.
+    partial: bool = false
+}
+
+priv struct DiffPlan {
+    name: str
+    args: Vec<DiffArg> = []
+    ret: Option<mallow.syntax.PrimType> = .None
+    order: Vec<u64> = []
+    pre: Vec<mallow.ir.IrPred> = []
+    // Numbers in the source, where behavior tends to change.
+    marks: Vec<u64> = []
+}
+
+priv const DIFF_MAX_LEAVES: u64 = 65536
+priv const DIFF_MAX_BYTES: u64 = 1048576
+
+priv fn diff_leaves(idx: mallow.ir.ModuleIndex, shape: LeanShape, at: u64, mut out: Vec<DiffLeaf>) {
+    if out.len() > DIFF_MAX_LEAVES { return }
+    match shape {
+        .Scalar(p, name) => {
+            let domain: Vec<u64> = []
+            if p is .Bool { domain = [0, 1] }
+            if idx.enum_by_name.get_cloned(name) is .Some(ei) {
+                for v in idx.enums[ei].variants.values() { domain.push(v.to_u64() & diff_mask(p)) }
+                domain.sort()
+            }
+            out.push(DiffLeaf { at, prim: p, domain })
+        }
+        .Struct(li) => { for f in idx.layouts[li].fields { diff_leaves(idx, lean_field_shape(idx, f), at + f.offset.to_u64(), mut out) } }
+        .Array { elem, count, stride } => { for i in 0..count { diff_leaves(idx, elem, at + i * stride, mut out) } }
+    }
+}
+
+priv fn diff_mask(p: mallow.syntax.PrimType) -> u64 {
+    if p.byte_size() >= 8 { std.u64.MAX } else { (1u64 << (p.byte_size() * 8)) - 1 }
+}
+
+priv fn diff_arg(idx: mallow.ir.ModuleIndex, p: mallow.ir.IrParam) -> Result<DiffArg, str> {
+    let arg = DiffArg { name: p.name.clone(), ty: p.ty.display(), shape: .Scalar(.U64, ""), size: 0 }
+    let shape: Result<LeanShape, str> = match p.ty {
+        .Prim(_) | .Enum { .. } | .Index { .. } => { arg.by_value = true; lean_shape(idx, p.ty, [], 0) }
+        .Slice { elem_label, is_mut, .. } => { arg.many = true; arg.is_mut = is_mut; lean_named(idx, elem_label) }
+        .Pool { layout_name, is_mut } => { arg.many = true; arg.is_mut = is_mut; lean_named(idx, layout_name) }
+        .Ptr { target_name, is_mut, is_bare: false } => { arg.is_mut = is_mut; lean_named(idx, target_name) }
+        _ => .Err("type '${p.ty.display()}' has no Lean counterpart")
+    }
+    match shape {
+        .Err(e) => return .Err("parameter '${p.name}': $e")
+        .Ok(s) => { arg.shape = s }
+    }
+    diff_leaves(idx, arg.shape, 0, mut arg.leaves)
+    if arg.leaves.len() > DIFF_MAX_LEAVES { return .Err("parameter '${p.name}': more than $DIFF_MAX_LEAVES values") }
+    arg.size = match arg.shape {
+        .Struct(li) => idx.layouts[li].size.to_u64()
+        _ => arg.leaves[0].prim.byte_size().to_u64()
+    }
+    .Ok(arg)
+}
+
+priv fn diff_plan(ir: mallow.ir.IrModule, name: str) -> Result<DiffPlan, str> {
+    let .Some(k) = ir.procs.find_index({ pr => pr.name == name }) else { return .Err("no procedure '$name'") }
+    let pr = ir.procs[k]
+    if !(pr.kind is .Safe) { return .Err("'$name' is not a safe procedure") }
+    let plan = DiffPlan { name: name.clone(), pre: pr.requires_preds.clone() }
+    for p in pr.abi_params {
+        match diff_arg(ir.index, p) {
+            .Err(e) => return .Err("'$name' cannot run against Lean: $e")
+            .Ok(a) => {
+                lean_collect(ir.index, a.shape, mut plan.order)
+                plan.args.push(a)
+            }
+        }
+    }
+    if !(pr.ret_ty is .Prim(.Void)) {
+        let .Some(p) = mallow.ir.scalar_prim(pr.ret_ty) else { return .Err("'$name' cannot run against Lean: it returns '${pr.ret_ty.display()}'") }
+        if lean_prim(p).is_none() { return .Err("'$name' cannot run against Lean: it returns '${pr.ret_ty.display()}'") }
+        plan.ret = .Some(p)
+    } else if !plan.args.any({ a => a.is_mut }) {
+        return .Err("'$name' returns nothing and has no `mut` parameter, so there is no result to compare")
+    }
+    let found: Vec<u64> = []
+    for pred in pr.requires_preds {
+        if pred.lhs is .Const(v) { found.push(v.to_u64()) }
+        if pred.rhs is .Const(v) { found.push(v.to_u64()) }
+    }
+    for q in ir.procs {
+        for op in q.ops { if op is .Const { value, .. } { found.push(value.to_u64()) } }
+    }
+    for value in found {
+        for v in [value.wrapping_sub(1), value, value.wrapping_add(1)] {
+            if plan.marks.len() < 768 && !plan.marks.contains(v) { plan.marks.push(v) }
+        }
+    }
+    .Ok(plan)
+}
+
+// The one `mut` slice whose filled length the procedure returns, if it has
+// that form.
+priv fn diff_filled(plan: DiffPlan) -> Option<u64> {
+    let .Some(p) = plan.ret else { return .None }
+    if !(p is .U32 | .U64) || plan.args.count({ a => a.is_mut }) != 1 { return .None }
+    let .Some(i) = plan.args.find_index({ a => a.is_mut }) else { return .None }
+    if plan.args[i].many { .Some(i) } else { .None }
+}
+
+priv fn diff_type(idx: mallow.ir.ModuleIndex, a: DiffArg) -> str {
+    let t = lean_type(idx, a.shape)
+    if !a.many { return t }
+    if t == "UInt8" { return "ByteArray" }
+    "Array ${lean_atom(t)}"
+}
+
+priv fn diff_signature(idx: mallow.ir.ModuleIndex, plan: DiffPlan) -> str {
+    let out = "def ${plan.name}"
+    let results: Vec<str> = []
+    if plan.ret is .Some(p) { results.push(lean_prim(p) ?? "Unit") }
+    for a in plan.args {
+        let t = diff_type(idx, a)
+        out.push(" (${lean_field(a.name)} : $t)")
+        if a.is_mut { results.push(t) }
+    }
+    "$out : ${std.text.join(results, " × ")}"
+}
+
+/// The structures and the signature for `--emit-types` and for type errors.
+priv fn diff_types(ir: mallow.ir.IrModule, plan: DiffPlan) -> str {
+    let out = ""
+    for li in plan.order { out.push(lean_structure(ir.index, li)) }
+    for g in ir.index.globals {
+        if g.is_mut || g.bytes.len() > 4096 { continue }
+        out.push("\n/-- `rodata ${g.name}`, ${g.bytes.len()} bytes. -/\ndef ${lean_struct(g.name)} : ByteArray := ")
+        tv_lean_table(mut out, g.bytes)
+        out.push("\n")
+    }
+    out
+}
+
+// ---- The Lean side ----
+
+priv fn diff_tag(p: mallow.syntax.PrimType) -> str { ".${p.name()}" }
+
+priv fn diff_decode(idx: mallow.ir.ModuleIndex, shape: LeanShape, b: str, off: str, depth: u64) -> str {
+    match shape {
+        .Scalar(p, _) => "MallowDiff.Scalar.dec ${diff_tag(p)} (MallowDiff.rd ${diff_tag(p)} $b ${lean_atom(off)})"
+        .Struct(li) => {
+            let fields = idx.layouts[li].fields.map { f =>
+                let at = if f.offset == 0 { off.clone() } else { lean_at(off, "${f.offset}") }
+                "${lean_field(f.name)} := ${diff_decode(idx, lean_field_shape(idx, f), b, at, depth)}"
+            }
+            "{ ${std.text.join(fields, ", ")} }"
+        }
+        .Array { elem, count, stride } =>
+            "MallowDiff.Fixed.dec (n := $count) fun i$depth => ${diff_decode(idx, elem, b, lean_at(off, lean_step("i$depth", stride)), depth + 1)}"
+    }
+}
+
+priv fn diff_encode(idx: mallow.ir.ModuleIndex, shape: LeanShape, x: str, onto: str, depth: u64) -> str {
+    match shape {
+        .Scalar(p, _) => "(MallowDiff.put $onto ${diff_tag(p)} $x)"
+        .Struct(li) => {
+            let out = onto.clone()
+            for f in idx.layouts[li].fields { out = diff_encode(idx, lean_field_shape(idx, f), "$x.${lean_field(f.name)}", out, depth) }
+            out
+        }
+        .Array { elem, count, .. } =>
+            "((MallowDiff.Fixed.enc $count $x).foldl (fun o$depth x$depth => ${diff_encode(idx, elem, "x$depth", "o$depth", depth + 1)}) $onto)"
+    }
+}
+
+priv fn diff_attempt(idx: mallow.ir.ModuleIndex, plan: DiffPlan, target: str, form: DiffForm, wrap: str) -> str {
+    let call = "($target"
+    let names: Vec<str> = []
+    let outs: Vec<str> = []
+    if plan.ret is .Some(p) && !form.prefix {
+        names.push("r")
+        outs.push(diff_encode(idx, .Scalar(p, ""), "r", "#[]", 0))
+    }
+    for i in 0..plan.args.len() {
+        let a = plan.args[i]
+        let b = "b[$i]!"
+        if form.whole || !a.is_mut {
+            if a.many { call.push("\n        (MallowDiff.Slice.dec ($b.size / ${a.size}) fun i0 => ${diff_decode(idx, a.shape, b, lean_step("i0", a.size), 1)})") }
+            else { call.push("\n        (${diff_decode(idx, a.shape, b, "0", 0)})") }
+        }
+        if !a.is_mut { continue }
+        names.push("c$i")
+        if a.many { outs.push("((MallowDiff.Slice.enc c$i).foldl (fun o0 x0 => ${diff_encode(idx, a.shape, "x0", "o0", 1)}) #[])") }
+        else { outs.push(diff_encode(idx, a.shape, "c$i", "#[]", 0)) }
+    }
+    let bound = if names.len() == 1 { names[0].clone() } else { "⟨${std.text.join(names, ", ")}⟩" }
+    let label = "${if form.whole { "whole" } else { "inputs" }} ${if form.prefix { "prefix" } else { "full" }} ${if form.partial { "partial" } else { "total" }}"
+    let arms = match wrap {
+        "Option" => "\n        | none => none\n        | some $bound"
+        "Except" => "\n        | .error _ => none\n        | .ok $bound"
+        _ => "\n        | $bound"
+    }
+    "  | exact ⟨\"$label\", fun b =>\n      match $call) with$arms => some [${std.text.join(outs, ", ")}]⟩\n"
+}
+
+// `first` reports the error of the last attempt, so the plain form comes last.
+// No definition has the type of two of them.
+priv fn diff_harness(idx: mallow.ir.ModuleIndex, plan: DiffPlan, module: str, space: str, target: str) -> str {
+    let out = "import $module\n"
+    out.push(diff_prelude())
+    // In its own namespace a name comes before one of the same name outside.
+    if !space.is_empty() { out.push("\nnamespace $space\n") }
+    out.push("\n#check @$target\n\ndef mallowDiffImpl : MallowDiff.Impl := by first\n")
+    let inputs = plan.args.any({ a => a.is_mut }) && plan.args.any({ a => !a.is_mut })
+    let prefixes: Vec<bool> = if diff_filled(plan).is_some() { [true, false] } else { [false] }
+    let takes: Vec<bool> = if inputs { [false, true] } else { [true] }
+    for whole in takes {
+        for prefix in prefixes {
+            for wrap in ["Except", "Option", ""] {
+                out.push(diff_attempt(idx, plan, target, DiffForm { whole, prefix, partial: !wrap.is_empty() }, wrap))
+            }
+        }
+    }
+    let name = if space.is_empty() { "mallowDiffImpl" } else { out.push("\nend $space\n"); "$space.mallowDiffImpl" }
+    out.push("\ndef main : IO Unit := do\n  IO.println s!\"mallow-diff {$name.form}\"\n  (← IO.getStdout).flush\n  MallowDiff.serve $name.run\n")
+    out
+}
+
+priv fn diff_prelude() -> str {
+    """
+
+        namespace MallowDiff
+
+        inductive Ty where
+          | u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 | bool | f32 | f64
+
+        /-- How a Lean type stands for a Mallow scalar. Values travel as integers. -/
+        class Scalar (t : Ty) (α : Type) where
+          dec : Int → α
+          enc : α → Int
+
+        instance : Scalar .u8 UInt8 := ⟨fun n => .ofNat n.toNat, fun x => x.toNat⟩
+        instance : Scalar .u16 UInt16 := ⟨fun n => .ofNat n.toNat, fun x => x.toNat⟩
+        instance : Scalar .u32 UInt32 := ⟨fun n => .ofNat n.toNat, fun x => x.toNat⟩
+        instance : Scalar .u64 UInt64 := ⟨fun n => .ofNat n.toNat, fun x => x.toNat⟩
+        instance : Scalar .i8 Int8 := ⟨fun n => .ofInt n, fun x => x.toInt⟩
+        instance : Scalar .i16 Int16 := ⟨fun n => .ofInt n, fun x => x.toInt⟩
+        instance : Scalar .i32 Int32 := ⟨fun n => .ofInt n, fun x => x.toInt⟩
+        instance : Scalar .i64 Int64 := ⟨fun n => .ofInt n, fun x => x.toInt⟩
+        instance : Scalar .bool Bool := ⟨fun n => n != 0, fun x => if x then 1 else 0⟩
+        instance : Scalar .f32 Float32 := ⟨fun n => .ofBits (.ofNat n.toNat), fun x => if x.isNaN then 0x7fc00000 else x.toBits.toNat⟩
+        instance : Scalar .f64 Float := ⟨fun n => .ofBits (.ofNat n.toNat), fun x => if x.isNaN then 0x7ff8000000000000 else x.toBits.toNat⟩
+
+        /-- `Nat`, `Int` and `BitVec` may stand for the integer types too. -/
+        class Unsigned (t : Ty)
+        class Signed (t : Ty)
+        instance : Unsigned .u8 := ⟨⟩
+        instance : Unsigned .u16 := ⟨⟩
+        instance : Unsigned .u32 := ⟨⟩
+        instance : Unsigned .u64 := ⟨⟩
+        instance : Signed .i8 := ⟨⟩
+        instance : Signed .i16 := ⟨⟩
+        instance : Signed .i32 := ⟨⟩
+        instance : Signed .i64 := ⟨⟩
+        instance {t} [Unsigned t] : Scalar t Nat := ⟨Int.toNat, Int.ofNat⟩
+        instance {t} [Unsigned t] : Scalar t Int := ⟨id, id⟩
+        instance {t} [Signed t] : Scalar t Int := ⟨id, id⟩
+        instance {t n} [Unsigned t] : Scalar t (BitVec n) := ⟨BitVec.ofInt n, fun x => x.toNat⟩
+        instance {t n} [Signed t] : Scalar t (BitVec n) := ⟨BitVec.ofInt n, fun x => x.toInt⟩
+
+        /-- A slice, whose length is part of the value. -/
+        class Slice (α : Type) (β : outParam Type) where
+          dec : Nat → (Nat → β) → α
+          enc : α → Array β
+
+        instance : Slice ByteArray UInt8 := ⟨fun n f => ⟨(Array.range n).map f⟩, ByteArray.data⟩
+        instance {β} : Slice (Array β) β := ⟨fun n f => (Array.range n).map f, id⟩
+        instance {β} : Slice (List β) β := ⟨fun n f => (List.range n).map f, List.toArray⟩
+
+        /-- An array field, whose length is part of the type. -/
+        class Fixed (n : Nat) (α : Type) (β : outParam Type) where
+          dec : (Nat → β) → α
+          enc : α → Array β
+
+        instance {n β} : Fixed n (Vector β n) β := ⟨fun f => .ofFn fun i => f i.val, Vector.toArray⟩
+        instance {n α β} [Slice α β] : Fixed n α β := ⟨Slice.dec n, Slice.enc⟩
+
+        def bytes (b : ByteArray) (off n : Nat) : Nat :=
+          (List.range n).foldr (fun i acc => acc * 256 + (b.data[off + i]?.getD 0).toNat) 0
+
+        def signed (n bits : Nat) : Int := if n < 2 ^ (bits - 1) then n else (n : Int) - 2 ^ bits
+
+        def rd (t : Ty) (b : ByteArray) (off : Nat) : Int :=
+          match t with
+          | .u8 | .bool => bytes b off 1
+          | .u16 => bytes b off 2
+          | .u32 | .f32 => bytes b off 4
+          | .u64 | .f64 => bytes b off 8
+          | .i8 => signed (bytes b off 1) 8
+          | .i16 => signed (bytes b off 2) 16
+          | .i32 => signed (bytes b off 4) 32
+          | .i64 => signed (bytes b off 8) 64
+
+        abbrev Out := Array Int
+
+        def put (o : Out) (t : Ty) {α : Type} [Scalar t α] (x : α) : Out := o.push (Scalar.enc t x)
+
+        structure Impl where
+          form : String
+          run : Array ByteArray → Option (List Out)
+
+        def request (line : String) : Array ByteArray := Id.run do
+          let mut out := #[]
+          let mut cur := ByteArray.empty
+          let mut high : Option UInt8 := none
+          for c in line.toUTF8.data do
+            if c == 32 || c == 10 then
+              out := out.push cur
+              cur := ByteArray.empty
+            else if c != 45 then
+              let d := if c < 58 then c - 48 else c - 87
+              match high with
+              | none => high := some d
+              | some h =>
+                cur := cur.push (h * 16 + d)
+                high := none
+          return out
+
+        def answer : Option (List Out) → String
+          | none => "none"
+          | some l => " ".intercalate (l.map fun o => if o.isEmpty then "-" else ",".intercalate (o.toList.map toString))
+
+        partial def serve (run : Array ByteArray → Option (List Out)) : IO Unit := do
+          let line ← (← IO.getStdin).getLine
+          if line.isEmpty then return
+          let out ← IO.getStdout
+          out.putStrLn (answer (run (request line)))
+          out.flush
+          serve run
+
+        end MallowDiff
+
+        """
+}
+
+// ---- The native side ----
+
+priv fn diff_c_type(p: mallow.syntax.PrimType) -> str {
+    match p {
+        .Bool => "_Bool"
+        .F32 => "float"
+        .F64 => "double"
+        _ => if p.name().starts_with("i") { "int${p.byte_size() * 8}_t" } else { "uint${p.byte_size() * 8}_t" }
+    }
+}
+
+// The object is loaded on its own, so its exports cannot replace anything that
+// the runner itself uses. Each trial has a process of its own, because a
+// violated `requires` ends it.
+priv fn diff_runner(plan: DiffPlan) -> str {
+    let types: Vec<str> = []
+    let args: Vec<str> = []
+    let shows = ""
+    for i in 0..plan.args.len() {
+        let a = plan.args[i]
+        if a.by_value {
+            let t = diff_c_type(a.leaves[0].prim)
+            types.push(t.clone())
+            args.push("*($t *)buf[$i]")
+            continue
+        }
+        types.push("void *")
+        args.push("buf[$i]")
+        if a.many {
+            types.push("uint64_t")
+            args.push("len[$i] / ${a.size}")
+        }
+        if a.is_mut { shows.push("      show(buf[$i], len[$i]);\n") }
+    }
+    let n = plan.args.len()
+    let ret = "void"
+    let call = "f(${std.text.join(args, ", ")});"
+    let back = ""
+    if plan.ret is .Some(p) {
+        ret = diff_c_type(p)
+        call = "*($ret *)buf[$n] = $call"
+        back = "      show(buf[$n], ${p.byte_size()});\n"
+    }
+    """
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <signal.h>
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <sys/mman.h>
+        #include <sys/prctl.h>
+        #include <sys/time.h>
+        #include <sys/wait.h>
+        #include <unistd.h>
+        static uint8_t *buf[${n + 1}];
+        static uint64_t len[${n + 1}];
+        static void show(const uint8_t *p, uint64_t n) {
+          putchar(' ');
+          if (!n) putchar('-');
+          for (uint64_t i = 0; i < n; ++i) printf("%02x", p[i]);
+        }
+        static int digit(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+        int main(int argc, char **argv) {
+          void *so = argc == 2 ? dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) : 0;
+          if (!so) { fprintf(stderr, "%s\\n", dlerror()); return 1; }
+          $ret (*f)(${if types.is_empty() { "void" } else { std.text.join(types, ", ") }}) = dlsym(so, "${plan.name}");
+          if (!f) { fprintf(stderr, "%s\\n", dlerror()); return 1; }
+          for (int i = 0; i <= $n; ++i) {
+            buf[i] = mmap(0, $DIFF_MAX_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            if (buf[i] == MAP_FAILED) { perror("mmap"); return 1; }
+          }
+          char *line = 0;
+          size_t cap = 0;
+          while (getline(&line, &cap, stdin) > 0) {
+            char *c = line;
+            for (int i = 0; i < $n; ++i, ++c) {
+              len[i] = 0;
+              for (; *c > ' '; ++c) {
+                if (*c == '-') continue;
+                buf[i][len[i]++] = digit(c[0]) << 4 | digit(c[1]);
+                ++c;
+              }
+            }
+            pid_t pid = fork();
+            if (pid < 0) { perror("fork"); return 1; }
+            if (!pid) {
+              struct itimerval limit = { { 0, 0 }, { 0, 50000 } };
+              prctl(PR_SET_DUMPABLE, 0);
+              setitimer(ITIMER_VIRTUAL, &limit, 0);
+              $call
+              _exit(0);
+            }
+            int st = 0;
+            waitpid(pid, &st, 0);
+            int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+            if (sig == SIGILL) printf("trap");
+            else if (sig == SIGVTALRM) printf("slow");
+            else if (sig) printf("signal %d", sig);
+            else {
+              printf("ok");
+        $back$shows    }
+            putchar('\\n');
+            fflush(stdout);
+          }
+          return 0;
+        }
+
+        """
+}
+
+// ---- Inputs ----
+
+@derive(Copy)
+priv struct DiffGen {
+    state: u64
+    // Integers with more bits than this kept one of the sides from finishing.
+    bits: u32 = 64
+    // Then for all integers, because Lean had to be started again.
+    strict: bool = false
+}
+
+priv fn DiffGen.below(mut g: DiffGen, n: u64) -> u64 {
+    let x = mallow.fuzz.splitmix64(mut g.state)
+    if n == 0 { 0 } else { x % n }
+}
+
+priv fn diff_float(mut g: DiffGen, wide: bool) -> u64 {
+    let special: Vec<u64> = if wide {
+        [0, 0x3ff0000000000000, 0xbff0000000000000, 0x8000000000000000, 1, 0x7fefffffffffffff, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000]
+    } else { [0, 0x3f800000, 0xbf800000, 0x80000000, 1, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000] }
+    if g.below(3) == 0 { return special[g.below(special.len())] }
+    // Magnitudes near one, with few bits half of the time.
+    let sign = g.below(2)
+    let near = g.below(24)
+    let mantissa = mallow.fuzz.splitmix64(mut g.state)
+    if g.below(2) == 0 { mantissa &= 0xe0000000_00000000 }
+    if wide { sign << 63 | (1011 + near) << 52 | mantissa >> 12 } else { sign << 31 | (115 + near) << 23 | mantissa >> 41 }
+}
+
+// The first rounds give every number the same edge value.
+priv fn diff_pick(mut g: DiffGen, leaf: DiffLeaf, marks: Vec<u64>, round: u64) -> u64 {
+    let n = leaf.domain.len()
+    if n > 0 { return leaf.domain[if round < 2 { round % n } else { g.below(n) }] }
+    if leaf.prim is .F32 | .F64 { return if round == 0 { 0 } else { diff_float(mut g, leaf.prim is .F64) } }
+    let mask = diff_mask(leaf.prim)
+    let high = (mask >> 1) + 1
+    let edges: Vec<u64> = [0, 1, mask, high - 1, high, mask - 1, high + 1, 2]
+    let v = if round < 5 { edges[round] } else { match g.below(9) {
+        0 => g.below(4)
+        1 | 2 => g.below(256)
+        3 => edges[g.below(edges.len())]
+        4 | 5 => if marks.is_empty() { g.below(1024) } else { marks[g.below(marks.len())] }
+        6 => (1u64 << g.below(64)).wrapping_sub(g.below(2))
+        _ => {
+            let shift = g.below(64)
+            mallow.fuzz.splitmix64(mut g.state) >> shift
+        }
+    } }
+    if g.bits < 64 && (g.strict || g.below(4) > 0) { v &= (1u64 << g.bits) - 1 }
+    v & mask
+}
+
+priv fn diff_put(mut bytes: Vec<u8>, at: u64, p: mallow.syntax.PrimType, v: u64) {
+    for i in 0..p.byte_size().to_u64() { bytes[at + i] = (v >> (8 * i) & 255).to_u8() }
+}
+
+priv fn diff_get(bytes: Vec<u8>, at: u64, p: mallow.syntax.PrimType) -> u64 {
+    let v = 0u64
+    for i in 0..p.byte_size().to_u64() { v |= bytes[at + i].to_u64() << (8 * i) }
+    v
+}
+
+priv fn diff_signed(p: mallow.syntax.PrimType) -> bool { p is .I8 | .I16 | .I32 | .I64 }
+
+priv fn diff_extend(p: mallow.syntax.PrimType, v: u64) -> i64 {
+    let shift = 64 - 8 * p.byte_size()
+    (v << shift).to_i64() >> shift.to_i64()
+}
+
+priv fn diff_zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+priv fn diff_trial(mut g: DiffGen, plan: DiffPlan, form: DiffForm, round: u64) -> Vec<Vec<u8>> {
+    let lengths: Vec<u64> = [0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4, 5, 7, 8, 9, 127, 128, 129]
+    let trial: Vec<Vec<u8>> = []
+    let most = 0u64
+    let total = 0u64
+    for a in plan.args {
+        let count = 1u64
+        let fresh = !form.whole && a.is_mut
+        if a.many && !fresh {
+            count = if round < lengths.len() { lengths[round] } else {
+                match g.below(4) {
+                    0 => lengths[g.below(lengths.len())]
+                    1 => if plan.marks.is_empty() { g.below(40) } else { plan.marks[g.below(plan.marks.len())] % 1024 }
+                    2 => g.below(20)
+                    _ => g.below(300)
+                }
+            }
+            count = std.num.min(count, 32768 / a.size)
+        }
+        let bytes = diff_zeros(if fresh && a.many { 0 } else { count * a.size })
+        if !fresh {
+            // Runs, few distinct values, or anything.
+            let style = if a.many { g.below(5) } else { 4 }
+            let few: Vec<u64> = []
+            for _ in 0..(if style == 0 { 1u64 } else { 3 }) { few.push(mallow.fuzz.splitmix64(mut g.state)) }
+            for i in 0..count {
+                for leaf in a.leaves {
+                    let v = match style {
+                        0 | 1 => {
+                            let pick = few[g.below(few.len())]
+                            if leaf.domain.is_empty() { pick } else { leaf.domain[pick % leaf.domain.len()] }
+                        }
+                        _ => diff_pick(mut g, leaf, plan.marks, if a.many { 99 } else { round })
+                    }
+                    diff_put(mut bytes, i * a.size + leaf.at, leaf.prim, v)
+                }
+            }
+            if a.many { most = std.num.max(most, count) }
+            total += bytes.len()
+        }
+        trial.push(bytes)
+    }
+    if !form.whole {
+        for i in 0..plan.args.len() {
+            let a = plan.args[i]
+            if !a.is_mut || !a.many { continue }
+            let room = if form.prefix { 4 * total / a.size + 256 } else { most }
+            trial[i] = diff_zeros(std.num.min(room * a.size, DIFF_MAX_BYTES / a.size * a.size))
+        }
+    }
+    trial
+}
+
+// ---- Preconditions ----
+
+priv fn diff_atom(plan: DiffPlan, trial: Vec<Vec<u8>>, atom: mallow.ir.PredAtom) -> Option<(bool, u64)> {
+    match atom {
+        .Const(v) => .Some((v < 0, v.to_u64()))
+        .ParamLen(name) => {
+            let .Some(i) = plan.args.find_index({ a => a.name == name && a.many }) else { return .None }
+            .Some((false, trial[i].len() / plan.args[i].size))
+        }
+        .Param(name) => {
+            let .Some(i) = plan.args.find_index({ a => a.name == name && a.by_value }) else { return .None }
+            let p = plan.args[i].leaves[0].prim
+            if p is .F32 | .F64 { return .None }
+            let v = diff_get(trial[i], 0, p)
+            if diff_signed(p) { .Some((true, diff_extend(p, v).to_u64())) } else { .Some((false, v)) }
+        }
+        .Ret => .None
+    }
+}
+
+// `.None` for a predicate that only the procedure itself can check.
+priv fn diff_holds(plan: DiffPlan, trial: Vec<Vec<u8>>, q: mallow.ir.IrPred) -> Option<bool> {
+    let .Some((ls, l)) = diff_atom(plan, trial, q.lhs) else { return .None }
+    let .Some((rs, r)) = diff_atom(plan, trial, q.rhs) else { return .None }
+    let less = if ls || rs { l.to_i64() < r.to_i64() } else { l < r }
+    match q.op {
+        .Eq => .Some(l == r)
+        .Ne => .Some(l != r)
+        .Lt => .Some(less)
+        .Le => .Some(less || l == r)
+        .Gt => .Some(!less && l != r)
+        .Ge => .Some(!less)
+        _ => .None
+    }
+}
+
+priv fn diff_met(plan: DiffPlan, trial: Vec<Vec<u8>>) -> bool {
+    !plan.pre.any({ q => (diff_holds(plan, trial, q) ?? true) == false })
+}
+
+priv fn diff_set(plan: DiffPlan, mut trial: Vec<Vec<u8>>, atom: mallow.ir.PredAtom, v: u64) -> bool {
+    match atom {
+        .Param(name) => {
+            let .Some(i) = plan.args.find_index({ a => a.name == name && a.by_value }) else { return false }
+            let p = plan.args[i].leaves[0].prim
+            let kept = v & diff_mask(p)
+            if (if diff_signed(p) { diff_extend(p, kept).to_u64() } else { kept }) != v { return false }
+            diff_put(mut trial[i], 0, p, v)
+            true
+        }
+        .ParamLen(name) => {
+            let .Some(i) = plan.args.find_index({ a => a.name == name && a.many }) else { return false }
+            let size = plan.args[i].size
+            if v > DIFF_MAX_BYTES / size { return false }
+            trial[i].truncate(std.num.min(v * size, trial[i].len()))
+            let had = trial[i].len() / size
+            while trial[i].len() < v * size { trial[i].push(0) }
+            // Zero is not a value of every enum.
+            for e in had..v {
+                for leaf in plan.args[i].leaves {
+                    if !leaf.domain.is_empty() { diff_put(mut trial[i], e * size + leaf.at, leaf.prim, leaf.domain[0]) }
+                }
+            }
+            true
+        }
+        .Const(_) | .Ret => false
+    }
+}
+
+// Change parameters until every precondition holds. `pinned` is the last one to
+// change. A nonzero `spread` picks a value below a bound instead of the bound.
+priv fn diff_repair(plan: DiffPlan, mut trial: Vec<Vec<u8>>, pinned: str, spread: u64) -> bool {
+    for _ in 0..12 {
+        let .Some(k) = plan.pre.find_index({ q => (diff_holds(plan, trial, q) ?? true) == false }) else { return true }
+        let q = plan.pre[k]
+        let (_, l) = diff_atom(plan, trial, q.lhs) ?? (false, 0)
+        let (_, r) = diff_atom(plan, trial, q.rhs) ?? (false, 0)
+        let left = match q.op {
+            .Gt | .Ne => r.wrapping_add(1)
+            .Lt => r.wrapping_sub(1)
+            _ => r
+        }
+        let right = match q.op {
+            .Gt => l.wrapping_sub(1)
+            .Lt | .Ne => l.wrapping_add(1)
+            _ => l
+        }
+        if spread != 0 && q.op is .Lt | .Le && left < std.i64.MAX.to_u64() { left = spread % (left + 1) }
+        let held = match q.lhs {
+            .Param(name) | .ParamLen(name) => name == pinned
+            _ => false
+        }
+        let done = if held { diff_set(plan, mut trial, q.rhs, right) || diff_set(plan, mut trial, q.lhs, left) }
+            else { diff_set(plan, mut trial, q.lhs, left) || diff_set(plan, mut trial, q.rhs, right) }
+        if !done { return false }
+    }
+    diff_met(plan, trial)
+}
+
+// ---- Running a trial ----
+
+priv enum DiffStep {
+    Agree
+    Differ { native: str, lean: str }
+    // One side did not finish, or refused an input that only it can judge.
+    Skip { slow: bool, lean: bool }
+    Broken(str)
+}
+
+// One line for one line.
+priv fn diff_line(mut c: std.sys.IoChild, mut held: std.bytes.Bytes, timeout_ns: u64) -> Option<str> {
+    let from = 0u64
+    while true {
+        for i in from..held.len() {
+            if held.byte(i) != '\n' { continue }
+            let line: Option<str> = try held.to_str_range(0, i)
+            held.consume(i + 1)
+            return line
+        }
+        from = held.len()
+        let got: Option<u64> = try std.sys.IoChild.read_stdout_within(mut c, mut held, timeout_ns)
+        if (got ?? 0) == 0 { return .None }
+    }
+    .None
+}
+
+priv fn diff_ask(mut c: std.sys.IoChild, request: str, timeout_ns: u64) -> Option<str> {
+    if (try std.sys.IoChild.write_all(mut c, std.bytes.of_str(request))).is_err() { return .None }
+    let held = std.bytes.Bytes.new()
+    diff_line(mut c, mut held, timeout_ns)
+}
+
+// Bytes that are not in hex differ from every result.
+priv fn diff_unhex(word: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if word != "-" { out.push_hex_decoded(word) catch { std.Malformed { .. } => return [] } }
+    out.into_vec()
+}
+
+// The numbers that Lean prints for the same bytes.
+priv fn diff_words(a: DiffArg, bytes: Vec<u8>, count: u64) -> str {
+    let words: Vec<str> = []
+    for i in 0..count {
+        for leaf in a.leaves {
+            let v = diff_get(bytes, i * a.size + leaf.at, leaf.prim)
+            words.push(match leaf.prim {
+                .F32 => if v & 0x7fffffff > 0x7f800000 { "2143289344" } else { "$v" }
+                .F64 => if v & 0x7fffffffffffffff > 0x7ff0000000000000 { "9221120237041090560" } else { "$v" }
+                _ => if diff_signed(leaf.prim) { "${diff_extend(leaf.prim, v)}" } else { "$v" }
+            })
+        }
+    }
+    if words.is_empty() { "-" } else { std.text.join(words, ",") }
+}
+
+priv fn diff_ret(p: mallow.syntax.PrimType) -> DiffArg {
+    DiffArg { name: "", ty: "", shape: .Scalar(p, ""), size: p.byte_size().to_u64(), leaves: [DiffLeaf { at: 0, prim: p }] }
+}
+
+// The native answer as Lean would print it.
+priv fn diff_native(plan: DiffPlan, form: DiffForm, trial: Vec<Vec<u8>>, reply: str) -> str {
+    let words = reply.split(" ")
+    if words[0] != "ok" { return if reply == "trap" && form.partial { "none" } else { reply.clone() } }
+    let out: Vec<str> = []
+    let at = 1u64
+    let filled = 0u64
+    if plan.ret is .Some(p) {
+        let bytes = diff_unhex(words[at])
+        at += 1
+        if form.prefix { filled = diff_get(bytes, 0, p) } else { out.push(diff_words(diff_ret(p), bytes, 1)) }
+    }
+    for i in 0..plan.args.len() {
+        let a = plan.args[i]
+        if !a.is_mut { continue }
+        let bytes = diff_unhex(words[at])
+        at += 1
+        let count = trial[i].len() / a.size
+        if form.prefix {
+            if filled > count { return if form.partial { "none" } else { "length $filled, but `${a.name}` has $count" } }
+            count = filled
+        }
+        out.push(diff_words(a, bytes, count))
+    }
+    std.text.join(out, " ")
+}
+
+priv fn diff_run(
+    plan: DiffPlan, form: DiffForm, trial: Vec<Vec<u8>>, mut native: std.sys.IoChild, mut lean: std.sys.IoChild
+) -> DiffStep {
+    let line = std.bytes.Bytes.new()
+    for i in 0..trial.len() {
+        if i > 0 { line.push_byte(' ') }
+        if trial[i].is_empty() { line.push_byte('-') }
+        for b in trial[i] { line.push_hex(b.to_u64(), 2, .Lower) }
+    }
+    line.push_byte('\n')
+    let request = line.into_str_lossy()
+    let .Some(reply) = diff_ask(mut native, request, 20_000_000_000) else { return .Broken("the native runner stopped") }
+    if reply == "slow" { return .Skip { slow: true, lean: false } }
+    if reply == "trap" && !form.partial && plan.pre.any({ q => diff_holds(plan, trial, q).is_none() }) { return .Skip { slow: false, lean: false } }
+    let ours = diff_native(plan, form, trial, reply)
+    let .Some(theirs) = diff_ask(mut lean, request, 3_000_000_000) else { return .Skip { slow: true, lean: true } }
+    if ours == theirs { .Agree } else { .Differ { native: ours, lean: theirs } }
+}
+
+/// How to start the Lean side, and to start it again.
+priv struct DiffLaunch {
+    cmd: std.sys.Command
+    log: str
+}
+
+// Lean prints messages before `main` runs, and then the form that matched.
+priv fn diff_start_lean(how: DiffLaunch) -> Result<(std.sys.IoChild, DiffForm), str> needs { std.sys.Fs, std.sys.Process } {
+    let child = match diff_spawn(how.cmd, how.log) {
+        .Err(e) => return .Err(e)
+        .Ok(c) => move c
+    }
+    let held = std.bytes.Bytes.new()
+    let said = ""
+    while true {
+        let .Some(line) = diff_line(mut child, mut held, 300_000_000_000) else { break }
+        if line.starts_with("mallow-diff ") {
+            return .Ok((move child, DiffForm {
+                whole: line.contains(" whole ")
+                prefix: line.contains(" prefix ")
+                partial: line.ends_with(" partial")
+            }))
+        }
+        said.push("$line\n")
+    }
+    std.sys.IoChild.abort(move child)
+    let log: Option<str> = try std.sys.Fs.read_text(how.log)
+    .Err("$said${log ?? ""}")
+}
+
+priv fn diff_spawn(cmd: std.sys.Command, log: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone(), append: false }, own_group: true, reset_sigpipe: true, detached: false
+    }) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot run `${cmd.program}`: $kind")
+    }
+    .Ok(move child)
+}
+
+// ---- Shrinking ----
+
+priv struct DiffFound {
+    trial: Vec<Vec<u8>>
+    native: str
+    lean: str
+    steps: u64 = 0
+}
+
+// Keep `next` if both sides still disagree on it.
+priv fn diff_keep(
+    plan: DiffPlan, form: DiffForm, mut best: DiffFound, move next: Vec<Vec<u8>>, mut native: std.sys.IoChild, mut lean: std.sys.IoChild, how: DiffLaunch
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if best.steps >= 4000 || !form.partial && !diff_met(plan, next) { return false }
+    best.steps += 1
+    match diff_run(plan, form, next, mut native, mut lean) {
+        .Differ { native: ours, lean: theirs } => {
+            best.trial = next
+            best.native = ours
+            best.lean = theirs
+            true
+        }
+        .Skip { lean: true, .. } => {
+            if diff_start_lean(how) is .Ok((fresh, _)) { std.sys.IoChild.abort(std.mem.replace(mut lean, move fresh)) } else { best.steps = 4000 }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn diff_shrink(
+    plan: DiffPlan, form: DiffForm, mut best: DiffFound, mut native: std.sys.IoChild, mut lean: std.sys.IoChild, how: DiffLaunch
+) needs { std.sys.Fs, std.sys.Process } {
+    let changed = true
+    while changed && best.steps < 4000 {
+        changed = false
+        for i in 0..plan.args.len() {
+            let a = plan.args[i]
+            if a.is_mut && !form.whole { continue }
+            // Drop ever shorter runs of elements.
+            let run = if a.many { best.trial[i].len() / a.size } else { 0 }
+            while run > 0 {
+                let at = 0u64
+                while at < best.trial[i].len() / a.size {
+                    let next = best.trial.clone()
+                    let end = std.num.min((at + run) * a.size, next[i].len())
+                    next[i] = best.trial[i].slice(0, at * a.size)
+                    next[i].append_copy(best.trial[i].slice(end, best.trial[i].len()))
+                    if !form.partial { let _ = diff_repair(plan, mut next, a.name, 0) }
+                    if next[i].len() < best.trial[i].len() && diff_keep(plan, form, mut best, move next, mut native, mut lean, how) { changed = true }
+                    else { at += run }
+                }
+                run /= 2
+            }
+            // Clear ever shorter runs of values.
+            let width = a.leaves.len()
+            let count = width * (best.trial[i].len() / a.size)
+            run = count
+            while run > 0 {
+                for start in 0..((count + run - 1) / run) {
+                    let next = best.trial.clone()
+                    for k in (start * run)..std.num.min((start + 1) * run, count) {
+                        let leaf = a.leaves[k % width]
+                        let zero = if leaf.domain.is_empty() { 0 } else { leaf.domain[0] }
+                        diff_put(mut next[i], k / width * a.size + leaf.at, leaf.prim, zero)
+                    }
+                    if next[i] != best.trial[i] && diff_keep(plan, form, mut best, move next, mut native, mut lean, how) { changed = true }
+                }
+                run /= 2
+            }
+            // Bring what is left closer to zero.
+            for k in 0..count {
+                let leaf = a.leaves[k % width]
+                if !leaf.domain.is_empty() || leaf.prim is .F32 | .F64 { continue }
+                let at = k / width * a.size + leaf.at
+                let v = diff_get(best.trial[i], at, leaf.prim)
+                let below = diff_signed(leaf.prim) && diff_extend(leaf.prim, v) < 0
+                let size = if below { diff_extend(leaf.prim, v).to_u64().wrapping_neg() } else { v }
+                if below {
+                    let next = best.trial.clone()
+                    diff_put(mut next[i], at, leaf.prim, size)
+                    if diff_keep(plan, form, mut best, move next, mut native, mut lean, how) { changed = true; below = false }
+                }
+                // Small numbers first, then ever smaller steps down. The step
+                // and the one after it differ in parity.
+                let small = 1u64
+                let step = size - size / 2
+                while size > 1 && step > 0 {
+                    let lowers: Vec<u64> = if small < 16 { [small] } else { [size - step, size - std.num.min(step + 1, size)] }
+                    let kept = false
+                    for lower in lowers {
+                        if kept || lower >= size { continue }
+                        let next = best.trial.clone()
+                        diff_put(mut next[i], at, leaf.prim, if below { lower.wrapping_neg() } else { lower })
+                        if diff_keep(plan, form, mut best, move next, mut native, mut lean, how) {
+                            changed = true
+                            kept = true
+                            size = lower
+                            step = size - size / 2
+                        }
+                    }
+                    if small < 16 { small += 1 } else if !kept { step /= 2 }
+                }
+            }
+        }
+    }
+}
+
+// ---- Showing values ----
+
+priv fn diff_hex(word: str, width: u64) -> str {
+    let v: Option<u64> = try std.num.parse_u64(word)
+    let out = std.bytes.Bytes.new()
+    out.push_hex(v ?? 0, width, .Lower)
+    "0x${out.into_str_lossy()}"
+}
+
+// Values as Lean writes them, so that they can go into an `#eval`.
+priv fn diff_show(idx: mallow.ir.ModuleIndex, shape: LeanShape, words: Vec<str>, mut at: u64) -> str {
+    match shape {
+        .Scalar(p, _) => {
+            let w = if at < words.len() { words[at].clone() } else { "?" }
+            at += 1
+            match p {
+                .Bool => if w == "1" { "true" } else { "false" }
+                .F32 => "Float32.ofBits ${diff_hex(w, 8)}"
+                .F64 => "Float.ofBits ${diff_hex(w, 16)}"
+                _ => w
+            }
+        }
+        .Struct(li) => {
+            let fields: Vec<str> = []
+            for f in idx.layouts[li].fields { fields.push("${lean_field(f.name)} := ${diff_show(idx, lean_field_shape(idx, f), words, mut at)}") }
+            "{ ${std.text.join(fields, ", ")} }"
+        }
+        .Array { elem, count, .. } => {
+            let items: Vec<str> = []
+            for i in 0..count {
+                let item = diff_show(idx, elem, words, mut at)
+                if i < 64 { items.push(item) }
+            }
+            if count > 64 { items.push("...") }
+            "#v[${std.text.join(items, ", ")}]"
+        }
+    }
+}
+
+priv fn diff_show_arg(idx: mallow.ir.ModuleIndex, a: DiffArg, text: str) -> str {
+    let words = if text == "-" { [] } else { text.split(",") }
+    let at = 0u64
+    if !a.many { return diff_show(idx, a.shape, words, mut at) }
+    let items: Vec<str> = []
+    let count = words.len() / a.leaves.len()
+    for i in 0..count {
+        let item = diff_show(idx, a.shape, words, mut at)
+        if i < 64 { items.push(item) }
+    }
+    if count > 64 { items.push("...") }
+    "#[${std.text.join(items, ", ")}] ($count ${if count == 1 { "element" } else { "elements" }})"
+}
+
+priv fn diff_show_answer(idx: mallow.ir.ModuleIndex, plan: DiffPlan, form: DiffForm, text: str) -> str {
+    if text == "none" { return "none (a trap${if form.prefix { ", or a length past the end" } else { "" }})" }
+    if text.contains("trap") || text.contains("signal") || text.contains("length") { return text.clone() }
+    let shown: Vec<str> = []
+    let parts = text.split(" ")
+    let k = 0u64
+    if plan.ret is .Some(p) && !form.prefix {
+        shown.push(diff_show_arg(idx, diff_ret(p), parts[0]))
+        k = 1
+    }
+    for a in plan.args {
+        if !a.is_mut { continue }
+        if k < parts.len() { shown.push("${a.name} = ${diff_show_arg(idx, a, parts[k])}") }
+        k += 1
+    }
+    std.text.join(shown, ", ")
+}
+
+// ---- The command ----
+
+priv struct DiffOptions {
+    path: str = ""
+    name: str = ""
+    target: str = ""
+    file: str = ""
+    dir: str = ""
+    import_name: str = ""
+    types: str = ""
+    trials: u64 = 200
+    seed: u64 = 1
+}
+
+priv fn diff_options(args: Vec<str>) -> Option<DiffOptions> {
+    let o = DiffOptions {}
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if !a.starts_with("-") {
+            if !o.path.is_empty() { return .None }
+            o.path = a.clone()
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { return .None }
+        let v = args[i + 1].clone()
+        match a {
+            "--proc" => { o.name = v }
+            "--lean" => { o.target = v }
+            "--lean-file" => { o.file = v }
+            "--lean-dir" => { o.dir = v }
+            "--import" => { o.import_name = v }
+            "--emit-types" => { o.types = v }
+            "--trials" | "--seed" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                let .Some(n) = parsed else { return .None }
+                if a == "--seed" { o.seed = n } else if n == 0 || n > 1_000_000 { return .None } else { o.trials = n }
+            }
+            _ => return .None
+        }
+        i += 2
+    }
+    if o.path.is_empty() || o.name.is_empty() || o.target.is_empty() && o.types.is_empty() { return .None }
+    .Some(o)
+}
+
+priv fn diff_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if stat is .Some(st) { st.kind is .File } else { false }
+}
+
+// A library's modules live below the project or below its `srcDir`.
+priv fn diff_source_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [dir.clone()]
+    for name in ["lakefile.toml", "lakefile.lean"] {
+        let text: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, name))
+        for line in (text ?? "").split("\n") {
+            let words = line.split("\"")
+            if words[0].trim().starts_with("srcDir") && words.len() >= 2 { out.push(std.path.join(dir, words[1])) }
+        }
+    }
+    out
+}
+
+/// The module to import, the namespace to open, and the name in it.
+priv fn diff_module(o: DiffOptions, dir: str) -> Result<(str, str, str), str> needs { std.sys.Fs } {
+    if !o.import_name.is_empty() {
+        let head = "${o.import_name}."
+        if o.target.starts_with(head) { return .Ok((o.import_name.clone(), o.import_name.clone(), o.target[head.len()..].clone())) }
+        return .Ok((o.import_name.clone(), "", o.target.clone()))
+    }
+    let parts = o.target.split(".")
+    let dirs = diff_source_dirs(dir)
+    let n = parts.len()
+    while n > 1 {
+        n -= 1
+        let head = std.text.join(parts.slice(0, n), ".")
+        for d in dirs {
+            if diff_is_file(std.path.join(d, "${std.text.join(parts.slice(0, n), "/")}.lean")) {
+                return .Ok((head.clone(), head, std.text.join(parts.slice(n, parts.len()), ".")))
+            }
+        }
+    }
+    .Err("no module of '$dir' matches the start of '${o.target}'. Name it with --import <Module>, or give a file with --lean-file")
+}
+
+priv fn diff_tool(cmd: std.sys.Command) -> Result<(), str> needs { std.sys.Process } {
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot run `${cmd.program} ${std.text.join(cmd.args, " ")}`: $kind")
+        std.sys.Nonzero { output, .. } => return .Err("${output.stdout}${output.stderr}".trim().clone())
+    }
+    .Ok(())
+}
+
+// Features have the names that Linux uses, apart from underscores.
+priv fn diff_cpu(features: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/proc/cpuinfo")
+    let .Some(info) = text else { return .Err("it needs an x86_64 Linux host") }
+    for line in info.split("\n") {
+        if !line.starts_with("flags") { continue }
+        let flags = " ${line.replace("_", "")} "
+        for f in features {
+            let name = f.replace("+", "")
+            if !flags.contains(" ${name.replace("_", "")} ") { return .Err("this CPU has no $name, which the target asks for") }
+        }
+        return .Ok(())
+    }
+    .Err("it needs an x86_64 Linux host")
+}
+
+/// `mallow diff-lean`: run a procedure and a Lean definition on the same
+/// inputs. Agreement is evidence from samples and never a proof.
+pub fn run_diff_lean(args: Vec<str>) -> u8 needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(o) = diff_options(args) else {
+        std.sys.Stdio.eprintln("""
+            usage: mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def>
+                       [--lean-file <Spec.lean>] [--lean-dir <lake project>] [--import <Module>]
+                       [--trials N] [--seed S] [--emit-types <Types.lean>]
+            """)
+        return 2
+    }
+    match diff_lean(o) {
+        .Ok(code) => code
+        .Err(e) => { std.sys.Stdio.eprintln("error: diff-lean: $e"); 1 }
+    }
+}
+
+priv fn diff_lean(o: DiffOptions) -> Result<u8, str> needs { MwCert, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let made = match load_lean_target(o.path, o.name) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let ir = made.modules[0].ir
+    let plan = match diff_plan(ir, o.name) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let signature = diff_signature(ir.index, plan)
+    if !o.types.is_empty() {
+        let text = "-- Generated by Mallow: the Lean types of `${o.name}`. Its definition has the signature\n--   $signature\n${diff_types(ir, plan)}"
+        if (try std.sys.write_text(o.types, text)).is_err() { return .Err("cannot write '${o.types}'") }
+        say("ok: wrote ${o.types}\n$signature")
+        if o.target.is_empty() { return .Ok(0) }
+    }
+    if diff_cpu(ir.index.target_features) is .Err(e) { return .Err(e) }
+    let inputs = match artifact_inputs(made.modules, 0, false) {
+        .Ok(a) => a
+        .Err(e) => return .Err("could not construct the ELF64 object: $e")
+    }
+    if check_artifact(inputs, inputs.object) is .Err(e) { return .Err("Lean does not accept the object: $e") }
+
+    let tmp = std.r#test.TempDir.with_prefix("mallow_diff_") catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot create a temporary directory: $kind")
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let object = std.path.join(tmp.path(), "proc.o")
+    let shared = std.path.join(tmp.path(), "proc.so")
+    let source = std.path.join(tmp.path(), "runner.c")
+    let runner = std.path.join(tmp.path(), "runner")
+    if (try std.sys.Fs.write(object, inputs.object)).is_err() || (try std.sys.write_text(source, diff_runner(plan))).is_err() {
+        return .Err("cannot write to '${tmp.path()}'")
+    }
+    let link: Vec<str> = ["-shared", "-nostdlib", "-Wl,-Bsymbolic", "-o", shared.clone(), object]
+    let compile: Vec<str> = ["-O1", "-w", "-o", runner.clone(), source, "-ldl"]
+    let lines: Vec<Vec<str>> = [link, compile]
+    for line in lines {
+        let cc = std.sys.command("cc")
+        cc.args = line.clone()
+        cc.timeout_ns = 60_000_000_000
+        if diff_tool(cc) is .Err(e) { return .Err("cannot link the native runner:\n$e") }
+    }
+
+    // A project's own toolchain applies in its directory, and a file's in its.
+    let file = ""
+    let dir = if o.dir.is_empty() { "." } else { o.dir.clone() }
+    if !o.file.is_empty() {
+        let full: Option<str> = try std.sys.Fs.resolve(o.file)
+        if full.is_none() || !diff_is_file(o.file) { return .Err("cannot read '${o.file}'") }
+        file = full ?? ""
+    }
+    let lake = file.is_empty() || !o.dir.is_empty()
+    if lake && !diff_is_file(std.path.join(dir, "lakefile.toml")) && !diff_is_file(std.path.join(dir, "lakefile.lean")) {
+        return .Err("'$dir' has no lakefile. Give a Lake project with --lean-dir, or a file with --lean-file")
+    }
+    let above: Option<str> = try std.path.parent(file)
+    let home = above ?? "."
+    if !lake { dir = home.clone() }
+    let known = std.sys.Env.var("LEAN_PATH")
+    let env = "LEAN_PATH=${tmp.path()}${if known is .Some(p) { ":$p" } else { "" }}"
+    let lean: Vec<str> = if lake { [env, "lake", "env", "lean"] } else { [env, "lean"] }
+    let module = "MallowDiffSpec"
+    let space = ""
+    let target = o.target.clone()
+    if !file.is_empty() {
+        let cmd = std.sys.command("env")
+        cmd.args = lean.clone()
+        for a in ["--root=$home", "-o", std.path.join(tmp.path(), "$module.olean"), file.clone()] { cmd.args.push(a.clone()) }
+        cmd.cwd = dir.clone()
+        cmd.timeout_ns = 600_000_000_000
+        if diff_tool(cmd) is .Err(e) { return .Err("'${o.file}' does not compile:\n$e") }
+        let name = file.split("/")
+        let stem = name[name.len() - 1].replace(".lean", "")
+        if target.starts_with("$stem.") {
+            target = target[(stem.len() + 1)..].clone()
+            space = stem
+        }
+    } else {
+        match diff_module(o, dir) {
+            .Err(e) => return .Err(e)
+            .Ok(found) => {
+                module = found.0.clone()
+                space = found.1.clone()
+                target = found.2.clone()
+            }
+        }
+        let cmd = std.sys.command("lake")
+        cmd.args = ["build", module.clone()]
+        cmd.cwd = dir.clone()
+        cmd.timeout_ns = 3_600_000_000_000
+        if diff_tool(cmd) is .Err(e) { return .Err("`lake build $module` fails:\n$e") }
+    }
+    let harness = std.path.join(tmp.path(), "Harness.lean")
+    if (try std.sys.write_text(harness, diff_harness(ir.index, plan, module, space, target))).is_err() {
+        return .Err("cannot write to '${tmp.path()}'")
+    }
+    let cmd = std.sys.command("env")
+    cmd.args = lean
+    cmd.args.push("--run")
+    cmd.args.push(harness.clone())
+    cmd.cwd = dir
+    let how = DiffLaunch { cmd, log: std.path.join(tmp.path(), "lean.log") }
+    match diff_start_lean(how) {
+        .Err(e) => .Err("'${o.target}' cannot stand for '${o.name}'.\nexpected:${diff_types_note(ir, plan)}\n  $signature\n${diff_hint(plan)}Lean says:\n${e.replace("$harness:", "").trim()}")
+        .Ok((child, form)) => diff_session(o, ir, plan, form, runner, shared, move child, how)
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("error: stdout write failed: $kind")
+    }
+}
+
+priv fn diff_types_note(ir: mallow.ir.IrModule, plan: DiffPlan) -> str {
+    let out = ""
+    for li in plan.order { out.push(lean_structure(ir.index, li).replace("\n", "\n  ")) }
+    out
+}
+
+priv fn diff_hint(plan: DiffPlan) -> str {
+    let out = "It may also use Nat, Int or BitVec for an integer, and Array or List for a slice.\nWith an Option or Except result, a failure stands for a trap.\n"
+    if plan.args.any({ a => a.is_mut }) && plan.args.any({ a => !a.is_mut }) { out.push("It may leave out the `mut` parameters, which then start as zeros.\n") }
+    if diff_filled(plan) is .Some(i) { out.push("It may return only the first elements of `${plan.args[i].name}`, as many as the returned number.\n") }
+    out
+}
+
+priv fn diff_session(
+    o: DiffOptions, ir: mallow.ir.IrModule, plan: DiffPlan, form: DiffForm, runner: str, shared: str, move lean: std.sys.IoChild, how: DiffLaunch
+) -> Result<u8, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    defer std.sys.IoChild.abort(move lean)
+    let cmd = std.sys.command(runner)
+    cmd.args = [shared.clone()]
+    let native = match diff_spawn(cmd, "${how.log}.native") {
+        .Err(e) => return .Err(e)
+        .Ok(c) => move c
+    }
+    defer std.sys.IoChild.abort(move native)
+    let g = DiffGen { state: o.seed }
+    let compared = 0u64
+    let passed = 0u64
+    let slow = 0u64
+    let restarts = 0u64
+    let round = 0u64
+    let first: Option<DiffFound> = .None
+    while compared < o.trials && round < o.trials * 4 + 64 {
+        let trial = diff_trial(mut g, plan, form, round)
+        round += 1
+        if !(form.partial && g.below(3) == 0) {
+            let spread = mallow.fuzz.splitmix64(mut g.state)
+            if !diff_repair(plan, mut trial, "", if round % 2 == 0 { spread | 1 } else { 0 }) && !form.partial { continue }
+        }
+        match diff_run(plan, form, trial, mut native, mut lean) {
+            .Agree => { compared += 1; passed += 1 }
+            .Differ { native: ours, lean: theirs } => {
+                compared += 1
+                if first.is_some() { continue }
+                let found = DiffFound { trial, native: ours, lean: theirs }
+                diff_shrink(plan, form, mut found, mut native, mut lean, how)
+                first = .Some(found)
+            }
+            .Skip { slow: late, lean: stuck } => {
+                if !late { continue }
+                slow += 1
+                g.bits = std.num.max(g.bits / 2, 8)
+                if !stuck { continue }
+                g.strict = true
+                restarts += 1
+                if restarts > 6 { return .Err("Lean keeps running out of time or stack on inputs like\n${diff_show_trial(ir.index, plan, form, trial)}") }
+                match diff_start_lean(how) {
+                    .Err(e) => return .Err("Lean does not start again: $e")
+                    .Ok((fresh, _)) => std.sys.IoChild.abort(std.mem.replace(mut lean, move fresh))
+                }
+            }
+            .Broken(e) => return .Err(e)
+        }
+    }
+    if slow > 0 { std.sys.Stdio.eprintln("note: $slow inputs were not compared, because one side did not finish on them") }
+    if compared == 0 { return .Err("no input satisfied the preconditions of '${plan.name}'") }
+    if first is .Some(found) {
+        say("counterexample:\n${diff_show_trial(ir.index, plan, form, found.trial).trim_end()}")
+        say("Mallow: ${diff_show_answer(ir.index, plan, form, found.native)}")
+        say("Lean:   ${diff_show_answer(ir.index, plan, form, found.lean)}")
+        say("$passed of $compared agree (first counterexample shrunk)")
+        return .Ok(1)
+    }
+    say("ok: $passed of $compared agree (${plan.name} vs ${o.target})")
+    .Ok(0)
+}
+
+priv fn diff_show_trial(idx: mallow.ir.ModuleIndex, plan: DiffPlan, form: DiffForm, trial: Vec<Vec<u8>>) -> str {
+    let out = ""
+    for i in 0..plan.args.len() {
+        let a = plan.args[i]
+        if a.is_mut && !form.whole { continue }
+        out.push("  ${a.name} = ${diff_show_arg(idx, a, diff_words(a, trial[i], trial[i].len() / a.size))}\n")
+    }
+    out
+}

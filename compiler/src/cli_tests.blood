@@ -1209,3 +1209,168 @@ test "CLI proves secret parameters constant-time and runs volatile readers witho
         assert refused.stderr.contains("`secret` parameter 'a' of 'f' is not checked on target wasm32")
     }
 }
+
+@timeout(ms: 120000)
+test "CLI export-lean names every skipped proc and exports one with --only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_export_lean_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let file = "$dir/two.mlw"
+        let out = "$dir/Impl.lean"
+        std.sys.write_text(file, """
+            target x86_64;
+            export proc f(a: bool, b: bool) -> u32 { if a & b { return 1; } return 0; }
+            export proc g(s: slice<u8>) -> u64 { return s.len; }
+            proc inner(x: u64) -> u64 { return mulhi(x, x); }
+            """)?
+        let args: Vec<str> = ["export-lean", file.clone(), "-o", out.clone()]
+        let some = run_cli(bin, args, 0)?
+        assert some.stdout == "ok: exported f -> $out\n"
+        assert some.stderr == "skipped 1 of 2 exports in $file:\n  proc 'g', line 3: slice parameter 's'\n"
+        let text = std.sys.Fs.read_text(out)?
+        assert text.contains("-- Not exported: proc 'g', line 3: slice parameter 's'") && text.contains("#guard f_proc.accepted")
+        std.sys.Fs.remove(out)?
+
+        args = ["export-lean", file.clone(), "--only", "g", "-o", out.clone()]
+        let none = run_cli(bin, args, 1)?
+        assert none.stderr.contains("proc 'g', line 3: slice parameter 's'") && !std.sys.Fs.exists(out)?
+        args = ["export-lean", file.clone(), "--only", "h", "-o", out.clone()]
+        assert run_cli(bin, args, 1)?.stderr.contains("no procedure 'h' (the file has f, g, inner)")
+        args = ["export-lean", "--only", "inner", file.clone(), "-o", out.clone()]
+        let one = run_cli(bin, args, 0)?
+        assert one.stdout == "ok: exported inner -> $out\n" && one.stderr.is_empty()
+        text = std.sys.Fs.read_text(out)?
+        assert text.starts_with("-- The source does not export `inner`.")
+        assert text.contains(".bin .mulhi .w64 .unsigned") && !text.contains("f_proc")
+        for bad in ["--only", "$file -o $out", "$file"] {
+            args = ["export-lean", file.clone()]
+            for word in bad.split(" ") { args.push(word.clone()) }
+            assert run_cli(bin, args, 2)?.stderr.starts_with("usage: mallow export-lean")
+        }
+    }
+}
+
+// Lean maps more address space than the other CLI tests allow.
+priv fn run_diff(bin: str, dir: str, name: str, def: str, extra: Vec<str>, expected: u8) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    cmd.args = ["diff-lean", "$dir/procs.mlw", "--proc", name.clone(), "--lean", def.clone(), "--lean-file", "$dir/Spec.lean"]
+    for a in extra { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 120_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => output
+        e => fail e
+    }
+    if out.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("diff-lean $name $def: ${out.status}\n${out.stdout}\n${out.stderr}")
+        assert false
+    }
+    out
+}
+
+@timeout(ms: 600000)
+test "CLI diff-lean compares native code with Lean and shrinks the first difference" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_diff_lean_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        // The Lean of this repository, in a directory without a Lake project.
+        std.sys.write_text("$dir/lean-toolchain", std.sys.Fs.read_text("../lean/lean-toolchain")?)?
+        std.sys.write_text("$dir/dep.mlw", "target x86_64; export proc twice(x: u64) -> u64 { return x + x; }")?
+        std.sys.write_text("$dir/procs.mlw", """
+            target x86_64;
+            import "dep.mlw";
+            layout U256 { w: [u64; 4] }
+            layout Item { id: i16, on: bool, big: i64 }
+            layout Box { items: [Item; 2], sum: U256 }
+            export proc high(a: u64, b: u64, c: u32) -> u64 { return (mulhi(a, b) ^ (a + b)) + u64(c); }
+            export proc add256(a: ptr<U256>, b: ptr<U256>, dst: mut ptr<U256>) -> u64 {
+                lease c: u64 = 0;
+                for i in 0..4 {
+                    lease t: u64 = a.w[i] + b.w[i];
+                    lease z: u64 = t + c;
+                    c = u64(t < a.w[i]) | u64(z < t);
+                    dst.w[i] = z;
+                }
+                return c;
+            }
+            export proc adler(s: slice<u8>) -> u32 {
+                lease a: u32 = 1;
+                lease b: u32 = 0;
+                for i in 0..s.len {
+                    a = (a + u32(s[i])) % 65521;
+                    b = (b + a) % 65521;
+                }
+                return (b << 16) | a;
+            }
+            export proc flip(s: mut slice<u8>) { for i in 0..s.len { s[i] = s[i] ^ 0x20; } }
+            export proc copy(src: slice<u8>, dst: mut slice<u8>) -> u64 {
+                if dst.len < src.len { return 0xffffffffffffffff; }
+                for i in 0..src.len { if i < dst.len { dst[i] = src[i] + 1; } }
+                return src.len;
+            }
+            export proc gap(x: u64, y: u64) -> u64 requires x < y requires y <= 100 { return y - x; }
+            export proc touch(b: mut ptr<Box>, k: i64) { b.items[1].big = b.items[0].big + k; b.items[0].on = true; }
+            export proc over(x: u64) -> u64 { if x >= 17 { return x * 2 + 1; } return x * 2; }
+            export proc fifth(s: slice<u8>) -> u64 {
+                lease n: u64 = 0;
+                for i in 0..s.len { if i != 4 { n = n + u64(s[i]); } }
+                return n;
+            }
+            proc main(x: u64) -> u64 { return twice(x) + 1; }
+            export proc quiet(x: u64) { }
+            """)?
+        let types = run_diff(bin, dir, "touch", "Spec.touch", ["--emit-types", "$dir/Types.lean"], 1)?
+        assert types.stderr.contains("cannot read") && types.stdout.contains("def touch (b : Box) (k : Int64) : Box")
+        let head = std.sys.Fs.read_text("$dir/Types.lean")?
+        for want in ["structure Item where", "  items : Vector Item 2", "  sum : U256"] { assert head.contains(want) }
+        std.sys.write_text("$dir/Spec.lean", """
+            $head
+            namespace Spec
+            def high (a b : UInt64) (c : UInt32) : UInt64 := (.ofNat (a.toNat * b.toNat / 2^64) ^^^ (a + b)) + c.toUInt64
+            def num (x : U256) : Nat := x.w.toList.foldr (fun d acc => d.toNat + 2^64 * acc) 0
+            def add256 (a b : U256) : UInt64 × U256 :=
+              let s := num a + num b
+              (.ofNat (s / 2^256), ⟨.ofFn fun i => .ofNat (s / 2 ^ (64 * i.val))⟩)
+            def adler (s : ByteArray) : UInt32 :=
+              let (a, b) := s.data.foldl (fun (a, b) x => let a := (a + x.toNat) % 65521; (a, (b + a) % 65521)) (1, 0)
+              .ofNat (b * 65536 + a)
+            def flip (s : ByteArray) : ByteArray := ⟨s.data.map (· ^^^ 0x20)⟩
+            def copy (s : ByteArray) : ByteArray := ⟨s.data.map (· + 1)⟩
+            def copyInto (s d : ByteArray) : Option ByteArray := if d.size < s.size then none else some (copy s)
+            def gap (x y : UInt64) : Option UInt64 := if x < y ∧ y ≤ 100 then some (y - x) else none
+            def touch (b : Box) (k : Int64) : Box :=
+              { b with items := #v[{ b.items[0] with on := true }, { b.items[1] with big := b.items[0].big + k }] }
+            def double (x : Nat) : Nat := x * 2 % 2^64
+            def sum (s : ByteArray) : Nat := s.data.foldl (fun a x => a + x.toNat) 0
+            def odd (x : UInt64) : UInt64 := 2 * x + 1
+            def wrong (s : String) : Nat := s.length
+            end Spec
+            """)?
+        for (name, def) in [
+            ("high", "Spec.high"), ("add256", "Spec.add256"), ("adler", "Spec.adler"), ("flip", "Spec.flip"), ("copy", "Spec.copy"),
+            ("copy", "Spec.copyInto"), ("gap", "Spec.gap"), ("touch", "Spec.touch"), ("main", "Spec.odd"),
+        ] {
+            assert run_diff(bin, dir, name, def, [], 0)?.stdout == "ok: 200 of 200 agree ($name vs $def)\n"
+        }
+        // The smallest input that shows each bug.
+        let over = run_diff(bin, dir, "over", "Spec.double", ["--trials", "100", "--seed", "9"], 1)?.stdout
+        assert over.starts_with("counterexample:\n  x = 17\nMallow: 35\nLean:   34\n")
+        assert over.ends_with(" of 100 agree (first counterexample shrunk)\n")
+        let fifth = run_diff(bin, dir, "fifth", "Spec.sum", [], 1)?.stdout
+        assert fifth.starts_with("counterexample:\n  s = #[0, 0, 0, 0, 1] (5 elements)\nMallow: 0\nLean:   1\n")
+        assert run_diff(bin, dir, "fifth", "Spec.sum", [], 1)?.stdout == fifth
+        // A definition of the wrong type is answered with the right one.
+        let wrong = run_diff(bin, dir, "adler", "Spec.wrong", [], 1)?.stderr
+        assert wrong.contains("def adler (s : ByteArray) : UInt32") && wrong.contains("wrong : String → Nat")
+        assert run_diff(bin, dir, "adler", "Spec.missing", [], 1)?.stderr.contains("missing")
+        assert run_diff(bin, dir, "quiet", "Spec.odd", [], 1)?.stderr.contains("no result to compare")
+        assert run_diff(bin, dir, "nope", "Spec.odd", [], 1)?.stderr.contains("no procedure 'nope'")
+        assert run_diff(bin, dir, "over", "Spec.double", ["--trials", "0"], 2)?.stderr.starts_with("usage: mallow diff-lean")
+    }
+}

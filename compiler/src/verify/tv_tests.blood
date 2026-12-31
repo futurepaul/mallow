@@ -232,6 +232,17 @@ test "TV follows register allocator spills and restores" {
     }
 }
 
+priv fn tv_export(src: str, only: str) -> LeanExport needs { MwCert, std.sys.Stdio } fails { std.Malformed } {
+    let .Ok((text, _)) = promote_source(src, only) else { fail std.Malformed { at: 0 } }
+    let ws = check_workspace_sources([WorkspaceSource { path: "root.mlw", src: text.clone() }], .Some(.X86_64))
+    for e in ws.error_details { std.sys.Stdio.eprintln(e) }
+    let .Ok(a) = artifact_inputs(ws.modules, 0, false) else { fail std.Malformed { at: 1 } }
+    match export_lean_spec(ws.modules, 0, a, only) {
+        .Ok(made) => made
+        .Err(e) => { std.sys.Stdio.eprintln(e); fail std.Malformed { at: 2 } }
+    }
+}
+
 test "TV demo exports checked ELF and exact graph" {
     provide { std.sys.Host, MwCert } {
         let ws = check_workspace_paths(["../examples/lean_spec_demo/demo.mlw"], WorkspaceOptions {
@@ -239,28 +250,29 @@ test "TV demo exports checked ELF and exact graph" {
         })
         for e in ws.error_details { std.sys.Stdio.eprintln(e) }
         assert ws.diags.is_empty() && ws.modules.len() == 1
-        let ir = ws.modules[0].ir
         let .Ok(a) = artifact_inputs(ws.modules, 0, false) else { assert false; return }
         assert a.tv[12] == 3
-        let result = export_lean_spec(ir, a)
+        let result = export_lean_spec(ws.modules, 0, a)
         if result is .Err(e) { std.sys.Stdio.eprintln(e) }
-        let .Ok(module) = result else { assert false; return }
+        let .Ok(made) = result else { assert false; return }
+        assert made.skipped.is_empty() && made.exported == ["html_classify", "add256", "blend"]
+        let module = made.text
         assert module == std.sys.Fs.read_text("../examples/lean_spec_demo/Impl.lean")?
         assert module.contains("theorem add256_matches_machine")
         assert module.contains("def html_classify_spec")
         assert module.contains("def blend_spec")
         let bad = a.clone()
         bad.object[640] ^= 1
-        assert export_lean_spec(ir, bad) is .Err(_)
+        assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
         bad = a.clone()
         bad.cert[4] ^= 1
-        assert export_lean_spec(ir, bad) is .Err(_)
+        assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
         bad = a.clone()
         bad.policy[4] ^= 1
-        assert export_lean_spec(ir, bad) is .Err(_)
+        assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
         bad = a.clone()
         bad.tv = tv_wire(mallow.ir.IrModule.empty(.X86_64))
-        assert export_lean_spec(ir, bad) is .Err(_)
+        assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
         // The section table is canonical. Read sh_offset for section 2 (.rodata).
         let start = 64u64 + 2 * 64 + 24
         let ro = 0u64
@@ -268,7 +280,7 @@ test "TV demo exports checked ELF and exact graph" {
         bad = a.clone()
         bad.object[ro + 32] ^= 1
         assert check_x86_tv_inproc(a.tv, a.policy, a.cert, bad.object) is .Rejected
-        assert export_lean_spec(ir, bad) is .Err(_)
+        assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
     }
 }
 
@@ -299,9 +311,7 @@ test "TV checks pointer fields, array offsets, narrow stores and word tables" {
             export proc lut_quad(i:u64)->u64 { return q[i & 3]; }
             """
         tv_positive(tables, 2)?
-        let c = mallow.ir.compile_to_ir(tables, .None)
-        let a = tv_inputs(c.ir)?
-        let .Ok(module) = export_lean_spec(c.ir, a) else { assert false; return }
+        let module = tv_export(tables, "")?.text
         assert module.contains("def tables : Tables := [(1, ") && module.contains("def lut_quad_spec")
     }
 }
@@ -327,11 +337,9 @@ test "TV validates disjoint reads after writes and declines overlapping reads" {
             }
             """, .None)
         assert c.diags.is_empty()
-        // A successful partial witness cannot justify exporting the module.
         let a = tv_inputs(c.ir)?
         assert a.tv[12] == 1
         assert check_x86_tv_inproc(a.tv, a.policy, a.cert, a.object) is .Ok
-        assert export_lean_spec(c.ir, a) is .Err(_)
     }
 }
 
@@ -368,8 +376,7 @@ test "TV retains MWT1 scalar compatibility and exports guarded results" {
         let old = a.tv.slice(0, a.tv.len() - 4)
         old[3] = '1'
         assert check_x86_tv_inproc(old, a.policy, a.cert, a.object) is .Ok
-        let .Ok(module) = export_lean_spec(c.ir, a) else { assert false; return }
-        assert module.contains("Option Word64")
+        assert tv_export("target x86_64; export proc f(x:u64)->u64 requires x >= 1 { return x; }", "")?.text.contains("Option Word64")
     }
 }
 
@@ -441,4 +448,242 @@ test "TV validates nested boolean conjunctions inside disjunctions (css tok cls)
             }
             """, 1)?
     }
+}
+
+test "TV covers mulhi, boolean operators and void procedures" {
+    provide { std.sys.Host, MwCert } {
+        let src = """
+            target x86_64;
+            layout L { w: [u64; 4], n: u32 }
+            export proc high(a: u64, b: u64) -> u64 { return mulhi(a, b); }
+            export proc scale(a: ptr<L>, k: u64, d: mut ptr<L>) -> u64 {
+                lease lo: u64 = a.w[0] * k;
+                lease hi: u64 = mulhi(a.w[0], k);
+                lease m: u64 = a.w[1] * k + hi;
+                d.w[0] = lo;
+                d.w[1] = m;
+                return mulhi(a.w[1], k) + u64(m < hi);
+            }
+            export proc bools(a: bool, b: bool, c: u32) -> bool { return (a & b) | ((c > 3) ^ a); }
+            export proc bump(p: mut ptr<L>) { p.n = p.n + 1; }
+            export proc nothing(x: u64) { }
+            """
+        tv_positive(src, 5)?
+        let made = tv_export(src, "")?
+        assert made.exported.len() == 5 && made.skipped.is_empty()
+        for want in [".bin .mulhi .w64 .unsigned", "isVoid := true", "MatchesVoid bump_proc", "exact void_sound ok rfl",
+            "structure L where\n  w : Vector UInt64 4\n  n : UInt32\n", "def L.toStructState (x : L) : StructState",
+            "def scale_fn (arg0 : L) (arg1 : UInt64) (arg2 : L) : UInt64 × L", "def bump_fn (arg0 : L) : L"] {
+            assert made.text.contains(want)
+        }
+    }
+}
+
+test "TV unrolls constant loops and no others" {
+    provide { std.sys.Host, MwCert } {
+        tv_positive("""
+            target x86_64(+bmi2);
+            layout V { w: [u32; 64] }
+            layout M { m: [u32; 4] }
+            export proc full(a: ptr<V>, d: mut ptr<V>) -> u32 {
+                lease s: u32 = 9;
+                for i in 0..64 { s = (s ^ a.w[i]) * 3 + 1; d.w[i] = s; }
+                return s;
+            }
+            export proc down(x: u64) -> u64 {
+                lease i: u64 = 10;
+                while i > 0 { x = (x << 5) ^ i; i = i - 2; }
+                return x;
+            }
+            export proc leave(x: u64) -> u64 {
+                lease n: u64 = 0;
+                for i in 0..4 { if ((x >> i) & 1) == 0 { return n; } n = n + 1; }
+                return n;
+            }
+            export proc nested(a: ptr<M>) -> u32 {
+                lease s: u32 = 7;
+                for i in 0..2 { for j in 0..2 { for k in 0..4 { s = s * 3 + a.m[k] * u32(i + j + 2); } } }
+                return s;
+            }
+            export proc never(x: u64) -> u64 { for i in 0..0 { x = x + i; } return x; }
+            """, 5)?
+        tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..64 { x = x * 3 + i; } return x; }", 1)?
+        tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..65 { x = x * 3 + i; } return x; }", 0)?
+        tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..x { x = x * 3 + i; } return x; }", 0)?
+    }
+}
+
+test "TV rejects wrong code behind loops, mulhi and void procedures" {
+    provide { std.sys.Host, MwCert } {
+        let head = "target x86_64; layout V { w: [u64; 4] } export proc f(a: ptr<V>, d: mut ptr<V>)"
+        let sum = "$head -> u64 { lease s: u64 = 0; for i in 0..4 { s = s + a.w[i]; d.w[i] = s; } return s; }"
+        for (old, new) in [("0..4", "0..3"), ("0..4", "1..4"), ("s + a.w[i]", "s ^ a.w[i]"), ("d.w[i] = s", "d.w[(i + 1) & 3] = s"), ("return s", "return s + 1")] {
+            tv_diff(sum, sum.replace(old, new))?
+        }
+        let void = "$head { d.w[0] = mulhi(a.w[0], a.w[1]); }"
+        for other in ["d.w[0] = a.w[0] * a.w[1];", "d.w[0] = mulhi(a.w[0], a.w[2]);", "d.w[1] = mulhi(a.w[0], a.w[1]);", "d.w[0] = mulhi(a.w[0], a.w[1]); d.w[2] = 0;", ""] {
+            tv_diff(void, "$head { $other }")?
+        }
+    }
+}
+
+test "TV export-lean gives the line and the construct of each skipped proc" {
+    provide { std.sys.Host, MwCert } {
+        let made = tv_export("""
+            target x86_64(+avx2);
+            layout V { v: [u64; 4] }
+            proc helper(x: u64) -> u64 { return x * x; }
+            export proc good(x: u64) -> u64 { return x + 1; }
+            export proc bytes(s: slice<u8>) -> u64 { return s.len; }
+            export proc real(x: f32) -> f32 { return x; }
+            export proc calls(x: u64) -> u64 {
+                return helper(x);
+            }
+            export proc spins(n: u64) -> u64 {
+                lease s: u64 = 0;
+                for i in 0..n { s = s + i; }
+                return s;
+            }
+            export proc long(x: u64) -> u64 {
+                for i in 0..65 { x = x * 3; }
+                return x;
+            }
+            export proc again(a: mut ptr<V>) -> u64 {
+                a.v[0] = 42;
+                return a.v[0];
+            }
+            export proc hidden(secret x: u64) -> u64 { return x; }
+            export proc picks(a: ptr<V>, i: u64) -> u64 requires i < 4 { return a.v[i]; }
+            """, "")?
+        assert made.exported == ["good"]
+        let shown = std.text.join(made.skipped.map { s => s.text() }, "\n")
+        for want in [
+            "proc 'bytes', line 5: slice parameter 's'",
+            "proc 'real', line 6: float type 'f32'",
+            "proc 'calls', line 8: call to 'helper'",
+            "proc 'spins', line 12: unbounded loop",
+            "proc 'long', line 16: loop exceeds constant unroll limit (64 trips)",
+            "proc 'again', line 21: store/read overlap: 'a.v' (byte 0) is read after it is stored",
+            "proc 'hidden', line 23: secret parameter 'x'",
+            "proc 'picks', line 24: index of 'a.v' depends on an input",
+        ] {
+            if !shown.contains(want) { std.sys.Stdio.eprintln("missing: $want\n$shown") }
+            assert shown.contains(want) && made.text.contains("-- Not exported: $want")
+        }
+        assert made.skipped.len() == 8
+    }
+}
+
+test "TV export-lean --only reaches private, inline and sibling procs" {
+    provide { std.sys.Host, MwCert } {
+        let src = """
+            target x86_64;
+            proc hidden(x: u64) -> u64 { return x * x + 1; }
+            inline proc small(x: u64) -> u64 { return x ^ 5; }
+            export proc user(s: slice<u8>) -> u64 { return hidden(s.len) + small(s.len); }
+            export proc plain(x: u64) -> u64 { return x; }
+            """
+        for name in ["hidden", "small", "plain"] {
+            let made = tv_export(src, name)?
+            assert made.exported == [name.clone()] && made.skipped.is_empty()
+            assert made.text.contains("def ${name}_proc") && !made.text.contains("Not exported")
+        }
+        for (name, promoted) in [("hidden", true), ("small", true), ("plain", false), ("", false)] {
+            let .Ok((text, done)) = promote_source(src, name) else { assert false; return }
+            assert done == promoted && (done || text == src)
+            assert text.split("\n").len() == src.split("\n").len()
+        }
+        assert promote_source(src, "small") is .Ok((text, _)) && text.contains("export proc small(") && !text.contains("inline")
+        assert promote_source(src, "nope") is .Err(e) && e == "no procedure 'nope' (the file has hidden, small, user, plain)"
+    }
+}
+
+test "TV export-lean covers the exports of a module with imports" {
+    provide { std.sys.Host, MwCert } {
+        let ws = check_workspace_sources([
+            WorkspaceSource { path: "root.mlw", src: """
+                target x86_64;
+                import "dep.mlw";
+                rodata odd: [u8; 4] = [1, 3, 5, 7];
+                export proc own(i: u64) -> u8 { return odd[i & 3]; }
+                export proc far(x: u64) -> u64 { return scale(x); }
+                """ },
+            WorkspaceSource { path: "dep.mlw", src: """
+                target x86_64;
+                rodata even: [u8; 4] = [2, 4, 6, 8];
+                export proc scale(x: u64) -> u64 { return x * 3 + u64(even[x & 3]); }
+                """ },
+        ], .Some(.X86_64))
+        for e in ws.error_details { std.sys.Stdio.eprintln(e) }
+        let .Ok(a) = artifact_inputs(ws.modules, 0, false) else { assert false; return }
+        let result = export_lean_spec(ws.modules, 0, a)
+        if result is .Err(e) { std.sys.Stdio.eprintln(e) }
+        let .Ok(made) = result else { assert false; return }
+        assert made.exported == ["own"] && made.skipped.len() == 1 && made.skipped[0].reason == "call to 'scale'"
+        assert made.text.contains("1,3,5,7]") && made.text.contains("2,4,6,8]")
+    }
+}
+
+priv fn diff_test_plan(src: str, name: str) -> DiffPlan fails { std.Malformed } {
+    let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert c.diags.is_empty()
+    match diff_plan(c.ir, name) {
+        .Ok(p) => p
+        .Err(_) => fail std.Malformed { at: 0 }
+    }
+}
+
+test "diff-lean inputs satisfy the preconditions and repeat for one seed" {
+    let src = """
+        target x86_64;
+        enum Kind : u8 { A = 3, B = 7 }
+        layout P { x: i16, k: Kind, y: i64 }
+        export proc f(a: slice<u8>, d: mut slice<u8>, n: u64, i: i32, k: Kind, p: pool<P>) -> u64
+            requires d.len == a.len requires n <= a.len requires i >= -4 requires i < 10 requires p.len > 0 { return n; }
+        """
+    let plan = diff_test_plan(src, "f")?
+    assert plan.args.len() == 6 && plan.args[5].size == 16 && plan.marks.contains(10)
+    let runs: Vec<Vec<Vec<Vec<u8>>>> = []
+    for _ in 0..2 {
+        let g = DiffGen { state: 7 }
+        let trials: Vec<Vec<Vec<u8>>> = []
+        for round in 0..200 {
+            let t = diff_trial(mut g, plan, DiffForm {}, round)
+            let spread = mallow.fuzz.splitmix64(mut g.state)
+            if !diff_repair(plan, mut t, "", spread) { continue }
+            assert t[0].len() == t[1].len() && diff_get(t[2], 0, .U64) <= t[0].len() && t[5].len() >= 16
+            assert diff_extend(.I32, diff_get(t[3], 0, .I32)) >= -4 && diff_extend(.I32, diff_get(t[3], 0, .I32)) < 10
+            assert t[4][0] == 3 || t[4][0] == 7
+            for e in 0..(t[5].len() / 16) { assert t[5][e * 16 + 2] == 3 || t[5][e * 16 + 2] == 7 }
+            trials.push(t)
+        }
+        assert trials.len() > 150
+        runs.push(trials)
+    }
+    assert runs[0] == runs[1]
+    // Dropping an element of either slice shortens the other one with it.
+    let t = runs[0].find({ t => t[0].len() == 31 }) ?? []
+    assert !t.is_empty()
+    for i in 0..2 {
+        let next = t.clone()
+        next[i].truncate(5)
+        assert diff_repair(plan, mut next, plan.args[i].name, 0) && next[0].len() == 5 && next[1].len() == 5
+    }
+}
+
+test "diff-lean refuses procs without a Lean type or a result" {
+    for (src, want) in [
+        ("export proc f(x: u64) { }", "no result to compare"),
+        ("layout L { p: ptr<L> } export proc f(l: ptr<L>) -> u64 { return 1; }", "parameter 'l'"),
+        ("export proc f(x: v128) -> u64 { return 1; }", "has no Lean counterpart"),
+    ] {
+        let c = mallow.ir.compile_to_ir("target x86_64; $src", .Some(.X86_64))
+        let r = diff_plan(c.ir, "f")
+        assert r is .Err(e) && e.contains(want)
+    }
+    // A layout and a field may have names that Lean reserves.
+    let c = mallow.ir.compile_to_ir("target x86_64; layout Env { from: u32, mk: u8 } export proc f(e: mut ptr<Env>) { e.mk = 1; }", .Some(.X86_64))
+    let .Ok(plan) = diff_plan(c.ir, "f") else { assert false; return }
+    assert diff_signature(c.ir.index, plan) == "def f (e : Env_) : Env_"
+    assert diff_types(c.ir, plan).contains("structure Env_ where\n  «from» : UInt32\n  mk_ : UInt8\n")
 }

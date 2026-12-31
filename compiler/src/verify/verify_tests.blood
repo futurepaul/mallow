@@ -1700,3 +1700,153 @@ test "PTX accepts two and four byte little-endian loads from byte buffers only" 
     assert report.diags.is_empty()
     assert has_diag_code(compile_and_verify(good.replace("src.len - 4", "src.len - 3"), .Some(.Ptx)).diags, "E0341")
 }
+
+priv fn next_random(mut seed: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed
+}
+
+// The unoptimized `Dbm.add`, `drop_nodes` and `rename_nodes`: one insertion per
+// derived edge and a full scan per lookup. Kept as the reference for the fast ones.
+priv fn ref_find(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    for e in g.edges { if e.lhs == lhs && e.rhs == rhs { return .Some(e.bound) } }
+    .None
+}
+
+priv fn ref_two_hop(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    if lhs == rhs { return .Some(0) }
+    let best = ref_find(g, lhs, rhs)
+    for e in g.edges {
+        if e.lhs != lhs { continue }
+        if ref_find(g, e.rhs, rhs) is .Some(b) && checked_add_i64(e.bound, b) is .Some(sum) {
+            best = .Some(std.num.min(best ?? sum, sum))
+        }
+    }
+    best
+}
+
+priv fn ref_dist(g: Dbm, lhs: u32, rhs: u32) -> Option<i64> {
+    let best = ref_two_hop(g, lhs, rhs)
+    if lhs != ZERO_NODE && rhs != ZERO_NODE {
+        if ref_two_hop(g, lhs, ZERO_NODE) is .Some(hi) && ref_two_hop(g, ZERO_NODE, rhs) is .Some(lo)
+            && checked_add_i64(hi, lo) is .Some(sum) {
+            best = .Some(std.num.min(best ?? sum, sum))
+        }
+    }
+    best
+}
+
+priv fn ref_add(mut g: Dbm, lhs: u32, rhs: u32, bound: i64) {
+    if g.is_bottom || bound < MIN_BOUND_I64 { return }
+    let cycle: Option<i64> = if lhs == rhs { .Some(0i64) } else { ref_dist(g, rhs, lhs) }
+    if cycle is .Some(back) && checked_add_i64(back, bound) is .Some(sum) && sum < 0 {
+        g.is_bottom = true
+        g.edges = []
+        return
+    }
+    if lhs == rhs || !insert_edge_raw(mut g, lhs, rhs, bound) { return }
+    let general = g.edges.len() < 4096
+    let derived: Vec<DbmEdge> = []
+    for e in g.edges {
+        if e.lhs == rhs && rhs != ZERO_NODE && e.rhs != lhs && checked_add_i64(bound, e.bound) is .Some(nb) {
+            derived.push(DbmEdge { lhs, rhs: e.rhs, bound: nb })
+        }
+    }
+    for e in g.edges {
+        if e.rhs == lhs && lhs != ZERO_NODE && e.lhs != rhs && checked_add_i64(e.bound, bound) is .Some(nb) {
+            derived.push(DbmEdge { lhs: e.lhs, rhs, bound: nb })
+        }
+    }
+    for d in derived {
+        if general || d.lhs >= LEN_NODE_BASE || d.rhs >= LEN_NODE_BASE {
+            let _ = insert_edge_raw(mut g, d.lhs, d.rhs, d.bound)
+        }
+    }
+}
+
+priv fn ref_rename(mut g: Dbm, from: u32, to: u32) {
+    let out = Dbm.empty()
+    for e in g.edges {
+        let l = if e.lhs == from { to } else { e.lhs }
+        let r = if e.rhs == from { to } else { e.rhs }
+        if l != r { let _ = insert_edge_raw(mut out, l, r, e.bound) }
+    }
+    g.edges = out.edges
+}
+
+test "Dbm.add, drop_nodes, rename_nodes and dist match the unoptimized reference edge for edge" {
+    let seed: u64 = 0xD1B5_4A32_D192_ED03
+    for round in 0..60 {
+        let nodes: Vec<u32> = [ZERO_NODE, LEN_NODE_BASE, LEN_NODE_BASE + 1, TEMP_NODE_BASE]
+        for v in 0..(4 + round % 30) { nodes.push(v.to_u32()) }
+        let fast = Dbm.empty()
+        let slow = Dbm.empty()
+        for _ in 0..80 {
+            let a = nodes[next_random(mut seed) % nodes.len()]
+            let b = nodes[next_random(mut seed) % nodes.len()]
+            let pick = next_random(mut seed) % 16
+            if pick == 0 {
+                fast.drop_nodes([a, b])
+                slow.edges = slow.edges.filter { e => e.lhs != a && e.rhs != a && e.lhs != b && e.rhs != b }
+            } else if pick == 1 {
+                fast.rename_nodes([(a, b)])
+                ref_rename(mut slow, a, b)
+            } else {
+                // Mostly satisfiable bounds, with overflowing sums and contradictions mixed in.
+                let r = (next_random(mut seed) % 1000).to_i64()
+                let bound = if pick == 2 { MAX_LEN_63 - r } else if pick == 3 { r - 900 } else { r }
+                fast.add(a, b, bound)
+                ref_add(mut slow, a, b, bound)
+            }
+            assert fast == slow
+            if fast.is_bottom { break }
+        }
+        let entered = fast.nodes_with_incoming(40)
+        for a in nodes {
+            for b in nodes {
+                assert fast.dist(a, b) == ref_dist(fast, a, b)
+                if b < 40 && a != b && !entered[b.to_u64()] { assert fast.dist(a, b).is_none() }
+            }
+        }
+    }
+}
+
+test "Dbm.add keeps the reference insertion order at the edge caps" {
+    // Values 0..n in both directions. 64 * 63 edges sit just below the general cap,
+    // 128 * 127 just below the hard cap.
+    for n in [64u32, 128u32] {
+        let fast = Dbm.empty()
+        for a in 0..n {
+            for b in 0..n { if a != b { fast.edges.push(DbmEdge { lhs: a, rhs: b, bound: 50 }) } }
+        }
+        let slow = fast.clone()
+        for k in 0..6u32 {
+            for node in [500 + k, LEN_NODE_BASE + k, ZERO_NODE] {
+                fast.add(node, k, 7)
+                ref_add(mut slow, node, k, 7)
+                assert fast == slow
+                fast.add(k + 9, node, 11)
+                ref_add(mut slow, k + 9, node, 11)
+                assert fast == slow
+            }
+        }
+        if n == 128 { assert fast.edges.len() == 16384 }
+        fast.rename_nodes([(500, 3), (501, 900)])
+        for p in [(500u32, 3u32), (501u32, 900u32)] { ref_rename(mut slow, p.0, p.1) }
+        assert fast == slow
+    }
+}
+
+test "Dbm.add finds a contradiction that only shows through ZERO_NODE" {
+    let g = Dbm.empty()
+    g.add(1, 2, 0)
+    g.add(3, ZERO_NODE, 5)
+    g.add(2, 3, 0)
+    g.add(ZERO_NODE, 9, -6)
+    // v1 <= 5 is implied but not stored, and v9 >= 6.
+    assert find_edge(g, 1, ZERO_NODE).is_none()
+    g.add(9, 1, 0)
+    assert g.is_bottom
+}

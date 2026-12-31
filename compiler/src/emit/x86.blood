@@ -282,58 +282,96 @@ priv fn bitset_clear(mut bs: Vec<u64>, idx: u32) {
     }
 }
 
-priv fn bitset_add_interf(mut interf: Vec<Vec<u64>>, u: u32, v: u32) {
+priv fn bitrow_set(mut rows: Vec<u64>, row: u64, idx: u32) {
+    rows[row + (idx >> 6).to_u64()] |= 1u64 << (idx & 63).to_u64()
+}
+
+/// `dst |= src` over one row. Returns whether `dst` gained a bit.
+priv fn bitrow_or_changed(mut dst: [u64], src: [u64]) -> bool {
+    let gained: u64 = 0
+    for i in 0..dst.len() {
+        let old = dst[i]
+        let new = old | src[i]
+        gained |= new ^ old
+        dst[i] = new
+    }
+    gained != 0
+}
+
+/// `dst |= src & ~kill` over the same row of three arrays. Returns whether `dst` gained a bit.
+priv fn bitrow_or_andnot_changed(mut dst: Vec<u64>, src: Vec<u64>, kill: Vec<u64>, row: u64, words: u64) -> bool {
+    let gained: u64 = 0
+    for i in row..(row + words) {
+        let old = dst[i]
+        let new = old | (src[i] & ~kill[i])
+        gained |= new ^ old
+        dst[i] = new
+    }
+    gained != 0
+}
+
+/// Values a block needs from its predecessors: live on entry, but not bound by its own parameters.
+priv fn copy_live_through(mut out: Vec<u64>, live_in: Vec<u64>, row: u64, words: u64, params: Vec<mallow.ir.ValId>, n_vals: u64) {
+    for i in row..(row + words) { out[i] = live_in[i] }
+    for p in params {
+        if p.idx.to_u64() < n_vals {
+            out[row + (p.idx >> 6).to_u64()] &= ~(1u64 << (p.idx & 63).to_u64())
+        }
+    }
+}
+
+/// Dense interference graph, one row of `words` per value. `degree[v]` always
+/// equals the number of bits in row `v`, so coalescing never recounts a row.
+priv struct InterfGraph {
+    words: u64
+    bits: Vec<u64>
+    degree: Vec<u32>
+}
+
+priv fn InterfGraph.new(n_vals: u64, words: u64) -> InterfGraph {
+    InterfGraph { words, bits: Vec.filled(n_vals * words, 0u64), degree: Vec.filled(n_vals, 0u32) }
+}
+
+priv fn InterfGraph.word(g: InterfGraph, u: u32, wi: u64) -> u64 {
+    g.bits[u.to_u64() * g.words + wi]
+}
+
+priv fn InterfGraph.contains(g: InterfGraph, u: u32, v: u32) -> bool {
+    (g.word(u, (v >> 6).to_u64()) & (1u64 << (v & 63).to_u64())) != 0
+}
+
+priv fn InterfGraph.set_half(mut g: InterfGraph, u: u32, v: u32) {
+    let at = u.to_u64() * g.words + (v >> 6).to_u64()
+    let bit = 1u64 << (v & 63).to_u64()
+    if (g.bits[at] & bit) == 0 {
+        g.bits[at] |= bit
+        g.degree[u.to_u64()] += 1
+    }
+}
+
+priv fn InterfGraph.clear_half(mut g: InterfGraph, u: u32, v: u32) {
+    let at = u.to_u64() * g.words + (v >> 6).to_u64()
+    let bit = 1u64 << (v & 63).to_u64()
+    if (g.bits[at] & bit) != 0 {
+        g.bits[at] ^= bit
+        g.degree[u.to_u64()] -= 1
+    }
+}
+
+priv fn InterfGraph.add(mut g: InterfGraph, u: u32, v: u32) {
     if u == v { return }
-    let ui = u.to_u64()
-    let vi = v.to_u64()
-    let wu = (u >> 6).to_u64()
-    let wv = (v >> 6).to_u64()
-    interf[ui][wv] = interf[ui][wv] | (1u64 << (v & 63).to_u64())
-    interf[vi][wu] = interf[vi][wu] | (1u64 << (u & 63).to_u64())
+    g.set_half(u, v)
+    g.set_half(v, u)
+}
+
+priv fn InterfGraph.union_degree(g: InterfGraph, u: u32, v: u32) -> u32 {
+    let c: u64 = 0
+    for wi in 0..g.words { c += std.u64.popcount(g.word(u, wi) | g.word(v, wi)) }
+    c.to_u32()
 }
 
 priv fn ctz_u64(v: u64) -> u32 {
-    if v == 0 { return 64 }
-    let x = v
-    let n: u32 = 0
-    if (x & 0xFFFF_FFFFu64) == 0 { n += 32; x >>= 32 }
-    if (x & 0x0000_FFFFu64) == 0 { n += 16; x >>= 16 }
-    if (x & 0x0000_00FFu64) == 0 { n += 8; x >>= 8 }
-    if (x & 0x0000_000Fu64) == 0 { n += 4; x >>= 4 }
-    if (x & 0x0000_0003u64) == 0 { n += 2; x >>= 2 }
-    if (x & 0x0000_0001u64) == 0 { n += 1 }
-    n
-}
-
-priv fn bitset_popcount_u64(v: u64) -> u32 {
-    let x = v
-    let c: u32 = 0
-    while x != 0 {
-        x = x & (x - 1)
-        c += 1
-    }
-    c
-}
-
-priv fn bitset_count(bs: Vec<u64>) -> u32 {
-    let c: u32 = 0
-    for w in bs {
-        if w != 0 {
-            c += bitset_popcount_u64(w)
-        }
-    }
-    c
-}
-
-priv fn bitset_union_count(a: Vec<u64>, b: Vec<u64>) -> u32 {
-    let c: u32 = 0
-    for i in 0..a.len() {
-        let u = a[i] | b[i]
-        if u != 0 {
-            c += bitset_popcount_u64(u)
-        }
-    }
-    c
+    std.u64.trailing_zeros(v).to_u32()
 }
 
 priv fn uf_find_val(mut parent: Vec<u32>, start: u32) -> u32 {
@@ -1081,8 +1119,14 @@ priv fn lower_proc_x86(
         term_uses[bi] = tu
     }
 
-    let use_gen: Vec<Vec<u64>> = Vec.filled(nb, Vec.filled(words, 0u64))
-    let def_kill: Vec<Vec<u64>> = Vec.filled(nb, Vec.filled(words, 0u64))
+    // Rows of `words` per block in flat arrays. Liveness only ever adds bits, so
+    // the fixpoint updates rows in place: `live_in` starts as the upward-exposed
+    // uses, `live_out` as the branch and edge-argument uses, and `live_through`
+    // is `live_in` without the block's own parameters.
+    let live_in: Vec<u64> = Vec.filled(nb * words, 0u64)
+    let live_out: Vec<u64> = Vec.filled(nb * words, 0u64)
+    let live_through: Vec<u64> = Vec.filled(nb * words, 0u64)
+    let def_kill: Vec<u64> = Vec.filled(nb * words, 0u64)
     let aux_use_gen: Vec<u64> = Vec.filled(nb, 0u64)
     let aux_edge_gen: Vec<u64> = Vec.filled(nb, 0u64)
     for bi in 0..nb {
@@ -1118,18 +1162,26 @@ priv fn lower_proc_x86(
             }
         }
         let aeg: u64 = 0
+        let row = bi * words
+        for u in cond_uses[bi] {
+            if u.to_u64() < n_vals { bitrow_set(mut live_out, row, u) }
+        }
         for ei in out_edges[bi] {
             for a in pr.edges[ei].args {
                 let ai = a.idx.to_u64()
                 if ai < n_vals {
+                    bitrow_set(mut live_out, row, a.idx)
                     if fat_param_idx[ai] is .Some(pi) {
                         aeg = aeg | (1u64 << pi.to_u64())
                     }
                 }
             }
         }
-        use_gen[bi] = ug
-        def_kill[bi] = dk
+        for wi in 0..words {
+            def_kill[row + wi] = dk[wi]
+            live_in[row + wi] = ug[wi] | (live_out[row + wi] & ~dk[wi])
+        }
+        copy_live_through(mut live_through, live_in, row, words, blk.params, n_vals)
         aux_use_gen[bi] = aug
         aux_edge_gen[bi] = aeg
     }
@@ -1152,67 +1204,40 @@ priv fn lower_proc_x86(
         }
     }
 
-    let live_in: Vec<Vec<u64>> = Vec.filled(nb, Vec.filled(words, 0u64))
-    let live_out: Vec<Vec<u64>> = Vec.filled(nb, Vec.filled(words, 0u64))
     let aux_live_in: Vec<u64> = Vec.filled(nb, 0u64)
     let aux_live_out: Vec<u64> = Vec.filled(nb, 0u64)
+    for bi in 0..nb {
+        aux_live_out[bi] = aux_edge_gen[bi]
+        aux_live_in[bi] = aux_use_gen[bi] | aux_edge_gen[bi]
+    }
     let liveness_changed = true
     while liveness_changed {
         liveness_changed = false
         let bi = nb
         while bi > 0 {
             bi -= 1
-            let nout: Vec<u64> = Vec.filled(words, 0u64)
-            let aout: u64 = aux_edge_gen[bi]
-            for u in cond_uses[bi] {
-                if u.to_u64() < n_vals { bitset_set(mut nout, u) }
-            }
+            let row = bi * words
+            let grew = false
             for ei in out_edges[bi] {
-                let edge = pr.edges[ei]
-                let succ = edge.to.idx.to_u64()
-                if succ < nb {
-                    aout = aout | aux_live_in[succ]
-                    let s_in = live_in[succ].clone()
-                    for pv in pr.blocks[succ].params {
-                        if pv.idx.to_u64() < n_vals {
-                            bitset_clear(mut s_in, pv.idx)
-                        }
-                    }
-                    for wi in 0..words {
-                        nout[wi] = nout[wi] | s_in[wi]
-                    }
-                }
-                for a in edge.args {
-                    if a.idx.to_u64() < n_vals { bitset_set(mut nout, a.idx) }
-                }
+                let succ = pr.edges[ei].to.idx.to_u64()
+                if succ >= nb { continue }
+                aux_live_out[bi] |= aux_live_in[succ]
+                if bitrow_or_changed(mut live_out.slice_mut(row, row + words), live_through[succ * words..(succ + 1) * words]) { grew = true }
             }
-            live_out[bi] = nout.clone()
-            aux_live_out[bi] = aout
-            let ain = aux_use_gen[bi] | aout
+            let ain = aux_live_in[bi] | aux_live_out[bi]
             if ain != aux_live_in[bi] {
                 aux_live_in[bi] = ain
                 liveness_changed = true
             }
-            let nin: Vec<u64> = Vec.filled(words, 0u64)
-            for wi in 0..words {
-                nin[wi] = use_gen[bi][wi] | (nout[wi] & (~def_kill[bi][wi]))
-            }
-            let diff = for wi in 0..words {
-                if nin[wi] != live_in[bi][wi] {
-                    break true
-                }
-            } else {
-                false
-            }
-            if diff {
-                live_in[bi] = nin
+            if grew && bitrow_or_andnot_changed(mut live_in, live_out, def_kill, row, words) {
+                copy_live_through(mut live_through, live_in, row, words, pr.blocks[bi].params, n_vals)
                 liveness_changed = true
             }
         }
     }
 
     // 4. Build exact interference graph, call/div crossings, loop weights, and copy/ALU affinities
-    let interf: Vec<Vec<u64>> = Vec.filled(n_vals, Vec.filled(words, 0u64))
+    let interf = InterfGraph.new(n_vals, words)
     let val_aux_interf: Vec<u64> = Vec.filled(n_vals, 0u64)
     let crosses_call: Vec<bool> = Vec.filled(n_vals, false)
     let crosses_div: Vec<bool> = Vec.filled(n_vals, false)
@@ -1229,7 +1254,7 @@ priv fn lower_proc_x86(
     for bi in 0..nb {
         let d_lvl = loop_depths[bi]
         let w: u64 = if d_lvl == 0 { 1 } else if d_lvl == 1 { 10 } else if d_lvl == 2 { 100 } else { 1000 }
-        let cur_live = live_out[bi].clone()
+        let cur_live = live_out.slice(bi * words, (bi + 1) * words)
         let cur_aux_live: u64 = aux_live_out[bi]
         for u in cond_uses[bi] {
             if u.to_u64() < n_vals {
@@ -1313,7 +1338,7 @@ priv fn lower_proc_x86(
                             let bit = ctz_u64(word)
                             let v = (wi.to_u32() << 6) + bit
                             if v != d && copy_src_opt != .Some(v) {
-                                bitset_add_interf(mut interf, d, v)
+                                interf.add(d, v)
                             }
                             word = word & (word - 1)
                         }
@@ -1420,7 +1445,7 @@ priv fn lower_proc_x86(
                         let bit = ctz_u64(word)
                         let v = (wi.to_u32() << 6) + bit
                         if v != pid {
-                            bitset_add_interf(mut interf, pid, v)
+                            interf.add(pid, v)
                         }
                         word = word & (word - 1)
                     }
@@ -1446,7 +1471,7 @@ priv fn lower_proc_x86(
 
     // All ABI params are simultaneously live at proc entry (and pinned across raw inline asm!)
     if nb > 0 {
-        let entry_live = live_in[0].clone()
+        let entry_live = live_in.slice(0, words)
         let entry_aux_live: u64 = aux_live_in[0]
         for p in pr.abi_params {
             bitset_set(mut entry_live, p.val.idx)
@@ -1459,7 +1484,7 @@ priv fn lower_proc_x86(
             if has_raw_asm {
                 for vi in 0..n_vals {
                     if vi.to_u32() != pid {
-                        bitset_add_interf(mut interf, pid, vi.to_u32())
+                        interf.add(pid, vi.to_u32())
                     }
                 }
             } else {
@@ -1469,7 +1494,7 @@ priv fn lower_proc_x86(
                         let bit = ctz_u64(word)
                         let v = (wi.to_u32() << 6) + bit
                         if v != pid {
-                            bitset_add_interf(mut interf, pid, v)
+                            interf.add(pid, v)
                         }
                         word = word & (word - 1)
                     }
@@ -1536,7 +1561,7 @@ priv fn lower_proc_x86(
             let used = reserved
             for other in floats {
                 if other >= id { break }
-                if bitset_get(interf[vi], other) && homes[other.to_u64()].primary is .Xmm(v) {
+                if interf.contains(id, other) && homes[other.to_u64()].primary is .Xmm(v) {
                     used |= 1u64 << vr(v).to_u64()
                 }
             }
@@ -1714,7 +1739,7 @@ priv fn lower_proc_x86(
             let ra = uf_find_val(mut parent, u)
             let rb = uf_find_val(mut parent, v)
             if ra == rb { continue }
-            if bitset_get(interf[ra.to_u64()], rb) { continue }
+            if interf.contains(ra, rb) { continue }
 
             // Never merge two differently pre-colored nodes; keep pre-colored node as root `ra`
             let fa = fixed_reg[ra.to_u64()]
@@ -1747,19 +1772,20 @@ priv fn lower_proc_x86(
             let merged_call = crosses_call[ra.to_u64()] || crosses_call[rb.to_u64()]
             let merged_div = crosses_div[ra.to_u64()] || crosses_div[rb.to_u64()]
             let k_avail: u32 = if merged_call { 6 } else if merged_div { 11 } else { 12 }
-            let total_deg = bitset_union_count(interf[ra.to_u64()], interf[rb.to_u64()])
+            let total_deg = interf.union_degree(ra, rb)
             let can_merge = if total_deg < k_avail {
                 true
             } else {
                 // Full Briggs check: count neighbors of (ra U rb) that themselves have deg >= k_avail
                 let high_deg: u32 = 0
                 for wi in 0..words {
-                    let uw = interf[ra.to_u64()][wi] | interf[rb.to_u64()][wi]
+                    if high_deg >= k_avail { break }
+                    let uw = interf.word(ra, wi) | interf.word(rb, wi)
                     while uw != 0 {
                         let bit = ctz_u64(uw)
                         let nb_v = (wi.to_u32() << 6) + bit
                         if nb_v != ra && nb_v != rb {
-                            if bitset_count(interf[nb_v.to_u64()]) >= k_avail {
+                            if interf.degree[nb_v.to_u64()] >= k_avail {
                                 high_deg += 1
                             }
                         }
@@ -1776,13 +1802,13 @@ priv fn lower_proc_x86(
                 preferred_reg[ra.to_u64()] = preferred_reg[rb.to_u64()]
             }
             for wi in 0..words {
-                let bw = interf[rb.to_u64()][wi]
+                let bw = interf.word(rb, wi)
                 while bw != 0 {
                     let bit = ctz_u64(bw)
                     let w_id = (wi.to_u32() << 6) + bit
                     if w_id != ra && w_id != rb {
-                        bitset_clear(mut interf[w_id.to_u64()], rb)
-                        bitset_add_interf(mut interf, ra, w_id)
+                        interf.clear_half(w_id, rb)
+                        interf.add(ra, w_id)
                     }
                     bw = bw & (bw - 1)
                 }
@@ -1879,7 +1905,7 @@ priv fn lower_proc_x86(
         }
         let used_spills: Vec<u32> = []
         for wi in 0..words {
-            let iw = interf[ri][wi]
+            let iw = interf.word(rep, wi)
             while iw != 0 {
                 let bit = ctz_u64(iw)
                 let nb_raw = (wi.to_u32() << 6) + bit
@@ -4588,8 +4614,8 @@ priv fn allocate_vec_regs(
     let conflicts: Vec<Vec<u32>> = Vec.filled(pr.vals.len(), [])
     // Preserve distinct registers and the existing instruction layout
     // when the entire procedure fits without sharing.
-    let share = low.len() + bitset_popcount_u64(fixed & 0xffff).to_u64() > 16
-        || order.len() + bitset_popcount_u64(fixed).to_u64() > 32
+    let share = low.len() + std.u64.popcount(fixed & 0xffff) > 16
+        || order.len() + std.u64.popcount(fixed) > 32
     let changed = share
     while changed {
         changed = false

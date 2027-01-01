@@ -25,6 +25,34 @@ test "multi-file import resolves shared layouts, enums, consts, inline procs, an
     assert rep.total_procs == 3
 }
 
+test "diamond imports preserve fresh IR and ordered parse diagnostics for every root" {
+    for suffix in ["", "\nconst BROKEN = ;"] {
+        let sources: Vec<WorkspaceSource> = [
+            WorkspaceSource { path: "left.mlw", src: "import \"leaf.mlw\"; export proc left(x:u64)->u64 { return inc(x); }" },
+            WorkspaceSource { path: "right.mlw", src: "import \"./leaf.mlw\"; export proc right(x:u64)->u64 { return inc(x); }" },
+            WorkspaceSource { path: "top.mlw", src: "import \"left.mlw\"; import \"right.mlw\"; export proc top(x:u64)->u64 { return left(x); }" },
+            WorkspaceSource { path: "leaf.mlw", src: "inline proc inc(x:u64)->u64 { return x + 1; }$suffix" },
+        ]
+        let ws = check_workspace_sources(sources, .None)
+        let files: Map<str, str> = Map.new()
+        for s in sources { files.insert(s.path.clone(), s.src.clone()) }
+        let expected: Vec<mallow.diag.Diag> = []
+        let details: Vec<str> = []
+        for i in 0..sources.len() {
+            let s = sources[i]
+            let parsed = mallow.syntax.parse_source(s.src)
+            let ds = parsed.diags
+            let ir = compile_with_imports(s.path, .X86_64, files, move parsed.module, mut ds)
+            assert mallow.ir.dump_ir_module(ws.modules[i].ir) == mallow.ir.dump_ir_module(ir)
+            if !ds.is_empty() { details.push(workspace_diags(ds, s.path, s.src, files)) }
+            expected.append_move(move ds)
+        }
+        assert details.len() == (if suffix.is_empty() { 0 } else { 4 })
+        assert ws.diags == expected
+        assert ws.error_details == details
+    }
+}
+
 test "Round 7 P0-1 ws_stack: private helper isolation is order-independent (exact 4024B in both (a,b) and (b,a))" {
     let mod_big = "target x86_64;\nproc helper(x: u64) -> u64 {\n  slot buf: [u64; 500];\n  buf[0] = x;\n  return buf[0];\n}\nexport proc big(x: u64) -> u64 {\n  slot pad: u64 = x;\n  return helper(pad);\n}\n"
     let mod_small = "target x86_64;\nproc helper(x: u64) -> u64 {\n  return x;\n}\nexport proc small(x: u64) -> u64 {\n  return helper(x);\n}\n"

@@ -52,6 +52,17 @@ pub fn check_workspace_sources(
     sources: Vec<WorkspaceSource>,
     target_override: Option<mallow.syntax.TargetArch>
 ) -> WorkspaceReport {
+    let roots: Map<str, mallow.syntax.ParseResult> = Map.new()
+    check_workspace_parsed(sources, target_override, mut roots)
+}
+
+// Discovery parses each root with source ID zero. Imports need their own
+// source IDs from the frozen path map, so keep those parses separate.
+priv fn check_workspace_parsed(
+    sources: Vec<WorkspaceSource>, target_override: Option<mallow.syntax.TargetArch>,
+    mut roots: Map<str, mallow.syntax.ParseResult>
+) -> WorkspaceReport {
+    let imports = ImportCache { shared: true, parsed: Map.new() }
     let by_path: Map<str, str> = Map.new()
     for s in sources {
         by_path.insert(norm_ws_path(s.path), s.src.clone())
@@ -68,7 +79,7 @@ pub fn check_workspace_sources(
     for mi in 0..sources.len() {
         let entry = sources[mi]
         let norm_p = norm_ws_path(entry.path)
-        let parsed = mallow.syntax.parse_source(entry.src)
+        let parsed = roots.remove(norm_p) ?? mallow.syntax.parse_source(entry.src)
         let m_diags = parsed.diags
 
         // Record declared targets BEFORE import merging so `--certify` knows each module's own targets!
@@ -90,7 +101,7 @@ pub fn check_workspace_sources(
 
         let explicit_unsafe = declares_unsafe(parsed.module)
         let target = target_override ?? declared_targets[0]
-        let ir = compile_with_imports(norm_p, target, by_path, move parsed.module, mut m_diags)
+        let ir = compile_with_imports_cached(norm_p, target, by_path, mut imports, move parsed.module, mut m_diags)
         let has_unsafe = explicit_unsafe || ir.procs.any { p => p.has_unsafe_block }
         let vrep = verify_module(ir, VerifyConfig.default())
         if !m_diags.is_empty() {
@@ -256,8 +267,9 @@ pub fn check_workspace_paths(
     }
 
     let loaded: Vec<WorkspaceSource> = []
+    let roots: Map<str, mallow.syntax.ParseResult> = Map.new()
     if io_diags.is_empty() {
-        let sources = load_workspace_files(file_paths, opts.target_override, mut io_diags, mut io_errs)
+        let sources = discover_workspace(file_paths, opts.target_override, mut io_diags, mut io_errs, mut roots, true)
         loaded = sources.0
     }
     if !io_diags.is_empty() {
@@ -274,7 +286,7 @@ pub fn check_workspace_paths(
         }
     }
 
-    let report = check_workspace_sources(loaded, opts.target_override)
+    let report = check_workspace_parsed(loaded, opts.target_override, mut roots)
     if !report.diags.is_empty() { return report }
     if opts.deny_unsafe {
         for m in report.modules {
@@ -470,12 +482,13 @@ pub fn load_file_ir(
     let np = norm_ws_path(path)
     let diags: Vec<mallow.diag.Diag> = []
     let errs: Vec<str> = []
-    let (loaded, target) = load_workspace_files([np.clone()], target_override, mut diags, mut errs)
+    let roots: Map<str, mallow.syntax.ParseResult> = Map.new()
+    let (loaded, target) = discover_workspace([np.clone()], target_override, mut diags, mut errs, mut roots, false)
     if !errs.is_empty() { return (mallow.ir.IrModule.empty(target), errs) }
     let by_path: Map<str, str> = Map.new()
     for entry in loaded { by_path.insert(entry.path.clone(), entry.src.clone()) }
     let src = loaded[0].src
-    let parsed = mallow.syntax.parse_source(src)
+    let parsed = roots.remove(np) ?? mallow.syntax.parse_source(src)
     diags = parsed.diags
     let ir = compile_with_imports(np, target, by_path, move parsed.module, mut diags)
     if !diags.is_empty() { errs.push(workspace_diags(diags, path, src, by_path)) }
@@ -511,13 +524,29 @@ priv fn workspace_diags(ds: Vec<mallow.diag.Diag>, path: str, src: str, files: M
     out
 }
 
+// A single root already deduplicates imports with visited. Only retain
+// copies when more roots will reuse them.
+priv struct ImportCache {
+    shared: bool
+    parsed: Map<str, mallow.syntax.ParseResult>
+}
+
 priv fn compile_with_imports(
     path: str, target: mallow.syntax.TargetArch, by_path: Map<str, str>,
     move merged: mallow.syntax.Module, mut diags: Vec<mallow.diag.Diag>
 ) -> mallow.ir.IrModule {
+    let imports = ImportCache { shared: false, parsed: Map.new() }
+    compile_with_imports_cached(path, target, by_path, mut imports, move merged, mut diags)
+}
+
+priv fn compile_with_imports_cached(
+    path: str, target: mallow.syntax.TargetArch, by_path: Map<str, str>,
+    mut imports: ImportCache,
+    move merged: mallow.syntax.Module, mut diags: Vec<mallow.diag.Diag>
+) -> mallow.ir.IrModule {
     let visited: Set<str> = Set.new()
     let _ = visited.insert(path.clone())
-    let origins = resolve_imports_in_memory(path, target, by_path, mut visited, mut merged, mut diags)
+    let origins = resolve_imports_cached(path, target, by_path, mut imports, mut visited, mut merged, mut diags)
     let expanded = mallow.syntax.expand_module(move merged, target)
     diags.append_move(move expanded.diags)
     let lowered = mallow.ir.lower_module(expanded.module, expanded.env, target)
@@ -533,6 +562,15 @@ priv fn compile_with_imports(
 priv fn load_workspace_files(
     file_paths: Vec<str>, target_override: Option<mallow.syntax.TargetArch>,
     mut io_diags: Vec<mallow.diag.Diag>, mut io_errs: Vec<str>
+) -> (Vec<WorkspaceSource>, mallow.syntax.TargetArch) needs { std.sys.Fs } {
+    let roots: Map<str, mallow.syntax.ParseResult> = Map.new()
+    discover_workspace(file_paths, target_override, mut io_diags, mut io_errs, mut roots, false)
+}
+
+priv fn discover_workspace(
+    file_paths: Vec<str>, target_override: Option<mallow.syntax.TargetArch>,
+    mut io_diags: Vec<mallow.diag.Diag>, mut io_errs: Vec<str>,
+    mut roots: Map<str, mallow.syntax.ParseResult>, all_roots: bool
 ) -> (Vec<WorkspaceSource>, mallow.syntax.TargetArch) needs { std.sys.Fs } {
     let first_target: mallow.syntax.TargetArch = .X86_64
     let loaded: Vec<WorkspaceSource> = []
@@ -578,6 +616,7 @@ priv fn load_workspace_files(
             }
         }
         if qi == 1 { first_target = active_target }
+        if all_roots || qi == 1 { roots.insert(cur_path.clone(), move parsed) }
         loaded.push(WorkspaceSource { path: cur_path, src })
     }
     (loaded, first_target)
@@ -1348,9 +1387,18 @@ priv fn named_type_structurally_equal(
 // Merge the import graph of `dst` into it. Returns the file that declares each
 // `global` and `rodata`, by its name in the merged module.
 priv fn resolve_imports_in_memory(
+    path: str, target: mallow.syntax.TargetArch, by_path: Map<str, str>,
+    mut visited: Set<str>, mut dst: mallow.syntax.Module, mut diags: Vec<mallow.diag.Diag>
+) -> Map<str, str> {
+    let imports = ImportCache { shared: false, parsed: Map.new() }
+    resolve_imports_cached(path, target, by_path, mut imports, mut visited, mut dst, mut diags)
+}
+
+priv fn resolve_imports_cached(
     path: str,
     target: mallow.syntax.TargetArch,
     by_path: Map<str, str>,
+    mut imports: ImportCache,
     mut visited: Set<str>,
     mut dst: mallow.syntax.Module,
     mut diags: Vec<mallow.diag.Diag>
@@ -1359,7 +1407,7 @@ priv fn resolve_imports_in_memory(
     let files: Vec<mallow.syntax.ImportedFile> = [
         mallow.syntax.ImportedFile { path: path.clone(), id: source_id(by_path, path), module: move root }
     ]
-    load_imports(0, target, by_path, mut visited, mut files, mut diags)
+    load_imports(0, target, by_path, mut imports, mut visited, mut files, mut diags)
     mallow.syntax.separate_imports(mut files)
 
     dst = std.mem.replace(mut files[0].module, mallow.syntax.Module.empty())
@@ -1388,22 +1436,30 @@ priv fn load_imports(
     at: u64,
     target: mallow.syntax.TargetArch,
     by_path: Map<str, str>,
+    mut imports: ImportCache,
     mut visited: Set<str>,
     mut files: Vec<mallow.syntax.ImportedFile>,
     mut diags: Vec<mallow.diag.Diag>
 ) {
     for imp in files[at].module.imports.clone() {
         let resolved = import_path(files[at].path, imp, target)
-        let .Some(src_text) = by_path.get_cloned(resolved) else {
+        let .Some(src_text) = by_path.get_view(resolved) else {
             diags.push(mallow.diag.Diag.at("E0501", imp.span, "imported module '${imp.path}' (resolved '$resolved') not found"))
             continue
         }
         if visited.insert(resolved.clone()) {
             let id = source_id(by_path, resolved)
-            let parsed = mallow.syntax.parse_source_id(src_text, id)
+            // separate_imports rewrites each graph. Keep the cached AST pristine.
+            let parsed = if imports.parsed.get_cloned(resolved) is .Some(hit) {
+                hit
+            } else {
+                let fresh = mallow.syntax.parse_source_id(src_text, id)
+                if imports.shared { imports.parsed.insert(resolved.clone(), fresh.clone()) }
+                fresh
+            }
             diags.append_move(move parsed.diags)
             files.push(mallow.syntax.ImportedFile { path: resolved.clone(), id, module: move parsed.module })
-            load_imports(files.len() - 1, target, by_path, mut visited, mut files, mut diags)
+            load_imports(files.len() - 1, target, by_path, mut imports, mut visited, mut files, mut diags)
         }
         if imp.is_extern { continue }
         for file in 0..files.len() {

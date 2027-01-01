@@ -3,7 +3,7 @@
   Formally verified abstract domains (Width-aware `Interval`, Linux-eBPF `Tnum`,
   and Difference-Constraint Slack Graph `DiffEdge`) with ZERO `sorry`s!
   Every bitvector transfer function is proved sound against `Machine.lean`
-  by Lean 4's kernel (`bv_decide` / `omega`).
+  by Lean 4's kernel using arithmetic and bitwise lemmas.
 -/
 import MallowCert.Machine
 import Std.Tactic.BVDecide
@@ -206,63 +206,284 @@ def Interval.clampGe (iv : Interval) (bound : BitVec 64) : Interval :=
 /-! ### Interval Soundness Theorems (0 `sorry`s!) -/
 
 theorem Interval.full_contains (x : BitVec 64) : Interval.full.contains x := by
-  unfold Interval.full Interval.contains
-  bv_decide
+  simp [Interval.full, Interval.contains, BitVec.le_def]
+  omega
 
 theorem Interval.singleton_contains (v : BitVec 64) : (Interval.singleton v).contains v := by
-  unfold Interval.singleton Interval.contains
-  bv_decide
+  exact ⟨BitVec.le_refl _, BitVec.le_refl _⟩
 
 theorem Interval.subsumedBy_sound {a b : Interval} {x : BitVec 64}
     (hsub : a.subsumedBy b = true) (hx : a.contains x) : b.contains x := by
-  unfold Interval.subsumedBy Interval.contains at *
-  bv_decide
+  simp only [Interval.subsumedBy, Bool.and_eq_true, decide_eq_true_eq] at hsub
+  exact ⟨BitVec.le_trans hsub.1 hx.1, BitVec.le_trans hx.2 hsub.2⟩
 
 theorem Interval.join_sound_left {a b : Interval} {x : BitVec 64}
     (hx : a.contains x) : (a.join b).contains x := by
-  unfold Interval.join Interval.contains at *
-  bv_decide
+  simp only [Interval.join, Interval.contains] at *
+  split <;> split <;> simp only [BitVec.le_def] at * <;> omega
 
 theorem Interval.join_sound_right {a b : Interval} {x : BitVec 64}
     (hx : b.contains x) : (a.join b).contains x := by
-  unfold Interval.join Interval.contains at *
-  bv_decide
+  simp only [Interval.join, Interval.contains] at *
+  split <;> split <;> simp only [BitVec.le_def] at * <;> omega
+
+private theorem mask_top (x : BitVec 64) : x &&& 0xffffffffffffffff#64 = x :=
+  BitVec.and_allOnes
+
+private theorem and_le_left (x y : BitVec 64) : x &&& y ≤ x := by
+  rw [BitVec.le_def, BitVec.toNat_and]
+  exact Nat.and_le_left
+
+private theorem and_le_right (x y : BitVec 64) : x &&& y ≤ y := by
+  rw [BitVec.and_comm]
+  exact and_le_left _ _
+
+private theorem read_nat (w : Width) (x : BitVec 64) :
+    (readBits w x).toNat = x.toNat % 2 ^ w.bits := by
+  have hm : w.mask64.toNat = 2 ^ w.bits - 1 := by cases w <;> rfl
+  rw [readBits, BitVec.toNat_and, hm, Nat.and_two_pow_sub_one_eq_mod]
+
+private theorem mask32_eq {x : BitVec 64} (h : x ≤ 0xffffffff#64) :
+    x &&& 0xffffffff#64 = x := by
+  apply BitVec.eq_of_toNat_eq
+  rw [show x &&& 0xffffffff#64 = readBits .w32 x from rfl, read_nat]
+  exact Nat.mod_eq_of_lt (Nat.lt_succ_of_le (BitVec.le_def.mp h))
+
+private theorem masked32 (x : BitVec 64) : Interval.u32Any.contains (x &&& 0xffffffff#64) :=
+  ⟨Nat.zero_le _, and_le_right _ _⟩
+
+private theorem Interval.exact_of_singleton {iv : Interval} {x : BitVec 64}
+    (hx : iv.contains x) (he : iv.lo = iv.hi) : x = iv.lo := by
+  simp only [Interval.contains, BitVec.le_def, ← BitVec.toNat_inj] at *
+  omega
 
 theorem Interval.truncateBits_sound {iv : Interval} {old x : BitVec 64} (w : Width)
     (hx : iv.contains x) : (iv.truncateBits w).contains (writeBits w old x) := by
-  cases w <;> unfold Interval.truncateBits Interval.singleton Interval.u32Any Interval.full
-    Interval.contains writeBits at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact full_contains _
+  | w64 => exact hx
+  | w32 =>
+    simp only [truncateBits, writeBits, beq_iff_eq]
+    split
+    · rename_i h
+      rwa [mask32_eq (BitVec.le_trans hx.2 h)]
+    · split
+      · rename_i he
+        rw [exact_of_singleton hx he]
+        exact singleton_contains _
+      · exact masked32 _
 
 theorem Interval.andMaskBits_sound {iv : Interval} {x mask : BitVec 64} (w : Width)
     (hx : iv.contains x) : (iv.andMaskBits mask w).contains (evalAlu .and w x mask) := by
-  cases w <;> unfold Interval.andMaskBits Interval.singleton Interval.full Interval.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact full_contains _
+  | w32 =>
+    simp only [andMaskBits, evalAlu, readBits, Width.mask64, writeBits, beq_iff_eq,
+      BitVec.and_assoc, BitVec.and_self]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · rw [← BitVec.and_assoc]
+      refine ⟨Nat.zero_le _, ?_⟩
+      dsimp only
+      split <;> split
+      · exact BitVec.le_trans (and_le_left _ _) (BitVec.le_trans (and_le_left _ _) hx.2)
+      · exact and_le_right _ _
+      · exact BitVec.le_trans (and_le_left _ _) (and_le_right _ _)
+      · exact and_le_right _ _
+  | w64 =>
+    simp only [andMaskBits, evalAlu, readBits, Width.mask64, writeBits, mask_top, beq_iff_eq]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · refine ⟨Nat.zero_le _, ?_⟩
+      dsimp only
+      split
+      · exact BitVec.le_trans (and_le_left _ _) hx.2
+      · exact and_le_right _ _
+
+private theorem shr_mono {x y : BitVec 64} (h : x ≤ y) (s : BitVec 64) :
+    x >>> s ≤ y >>> s := by
+  simp only [BitVec.le_def, BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight,
+    Nat.shiftRight_eq_div_pow]
+  exact Nat.div_le_div_right (BitVec.le_def.mp h)
+
+private theorem shr32 (x s : BitVec 64) :
+    ((x &&& 0xffffffff#64) >>> s) &&& 0xffffffff#64 = (x &&& 0xffffffff#64) >>> s := by
+  apply mask32_eq
+  rw [BitVec.le_def, BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  exact Nat.le_trans (Nat.div_le_self _ _) (BitVec.le_def.mp (and_le_right _ _))
+
+private theorem shift_count32 (sh : BitVec 64) :
+    sh &&& 0xffffffff#64 &&& 31#64 = sh &&& 31#64 := by
+  rw [BitVec.and_assoc]
+  rfl
 
 theorem Interval.shrConstBits_sound {iv : Interval} {x : BitVec 64} (sh : BitVec 64) (w : Width)
     (hx : iv.contains x) : (iv.shrConstBits sh w).contains (evalAlu .shr w x sh) := by
-  cases w <;> unfold Interval.shrConstBits Interval.singleton Interval.full Interval.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact full_contains _
+  | w64 =>
+    simp only [shrConstBits, evalAlu, readBits, Width.mask64, writeBits, mask_top]
+    exact ⟨shr_mono hx.1 _, shr_mono hx.2 _⟩
+  | w32 =>
+    simp only [shrConstBits, evalAlu, readBits, Width.mask64, writeBits, beq_iff_eq,
+      shift_count32, shr32]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · split
+      · rename_i h
+        rw [mask32_eq (BitVec.le_trans hx.2 h)]
+        exact ⟨shr_mono hx.1 _, shr_mono hx.2 _⟩
+      · exact ⟨Nat.zero_le _, shr_mono (and_le_right _ _) _⟩
+
+-- Recovering the high endpoint by shifting back rules out any lost high
+-- bits, so every product in the interval is exact.
+private theorem shl_range {iv : Interval} {x : BitVec 64} (hx : iv.contains x)
+    (s : BitVec 64) (w : Width) (h : readBits w (iv.hi <<< s) >>> s = iv.hi) :
+    Interval.contains ⟨readBits w (iv.lo <<< s), readBits w (iv.hi <<< s)⟩
+      (readBits w (x <<< s)) := by
+  have hw : w.bits ≤ 64 := by cases w <;> decide
+  have hd := Nat.pow_dvd_pow 2 hw
+  have prod (v : BitVec 64) : (readBits w (v <<< s)).toNat =
+      v.toNat * 2^s.toNat % 2^w.bits := by
+    rw [read_nat, BitVec.shiftLeft_eq', BitVec.toNat_shiftLeft, Nat.shiftLeft_eq,
+      Nat.mod_mod_of_dvd _ hd]
+  have hh := congrArg BitVec.toNat h
+  rw [BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, prod] at hh
+  have top : iv.hi.toNat * 2^s.toNat < 2^w.bits :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_of_le_div _ _ _ (Nat.le_of_eq hh.symm)) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
+  have lo := Nat.mul_le_mul_right (2^s.toNat) (BitVec.le_def.mp hx.1)
+  have hi := Nat.mul_le_mul_right (2^s.toNat) (BitVec.le_def.mp hx.2)
+  simp only [Interval.contains, BitVec.le_def, prod, Nat.mod_eq_of_lt top,
+    Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hi top),
+    Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt lo (Nat.lt_of_le_of_lt hi top))]
+  exact ⟨lo, hi⟩
 
 theorem Interval.shlConstBits_sound {iv : Interval} {x : BitVec 64} (sh : BitVec 64) (w : Width)
     (hx : iv.contains x) : (iv.shlConstBits sh w).contains (evalAlu .shl w x sh) := by
-  cases w <;> unfold Interval.shlConstBits Interval.singleton Interval.u32Any Interval.full
-    Interval.contains evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact full_contains _
+  | w32 =>
+    simp only [shlConstBits, evalAlu, readBits, Width.mask64, writeBits, beq_iff_eq, shift_count32]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · split
+      · rename_i h
+        rw [mask32_eq (BitVec.le_trans hx.2 h)]
+        split
+        · exact shl_range hx (sh &&& 31#64) .w32 (by assumption)
+        · exact masked32 _
+      · exact masked32 _
+  | w64 =>
+    simp only [shlConstBits, evalAlu, readBits, Width.mask64, writeBits, mask_top, beq_iff_eq]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · split
+      · rename_i h
+        simpa only [readBits, Width.mask64, mask_top] using
+          shl_range hx (sh &&& 63#64) .w64 (by simpa only [readBits, Width.mask64, mask_top] using h)
+      · exact full_contains _
 
 theorem Interval.addConstBits_sound {iv : Interval} {x k : BitVec 64} (w : Width)
     (hx : iv.contains x) : (iv.addConstBits k w).contains (evalAlu .add w x k) := by
-  cases w <;> unfold Interval.addConstBits Interval.singleton Interval.u32Any Interval.full
-    Interval.contains evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact full_contains _
+  | w32 =>
+    simp only [addConstBits, evalAlu, readBits, Width.mask64, writeBits, beq_iff_eq,
+      Bool.and_eq_true, decide_eq_true_eq]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · split
+      · rename_i h
+        rw [mask32_eq (BitVec.le_trans hx.2 h.1.1)]
+        simp only [contains, BitVec.le_def, BitVec.toNat_add, BitVec.toNat_ofNat] at hx h ⊢
+        rw [mask32_eq (x := x + (k &&& 0xffffffff#64)) (by simp only [BitVec.le_def, BitVec.toNat_add, BitVec.toNat_ofNat]; omega)]
+        simp only [BitVec.toNat_add]
+        omega
+      · exact masked32 _
+  | w64 =>
+    simp only [addConstBits, evalAlu, readBits, Width.mask64, writeBits, mask_top, beq_iff_eq]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · split
+      · simp only [contains, BitVec.le_def, BitVec.toNat_add] at *
+        omega
+      · exact full_contains _
 
 theorem Interval.subConstBits_sound {iv : Interval} {x k : BitVec 64} (w : Width)
     (hx : iv.contains x) : (iv.subConstBits k w).contains (evalAlu .sub w x k) := by
-  cases w <;> unfold Interval.subConstBits Interval.singleton Interval.u32Any Interval.full
-    Interval.contains evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact full_contains _
+  | w32 =>
+    simp only [subConstBits, evalAlu, readBits, Width.mask64, writeBits, beq_iff_eq,
+      Bool.and_eq_true, decide_eq_true_eq]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · split
+      · rename_i h
+        rw [mask32_eq (BitVec.le_trans hx.2 h.1)]
+        have hk := BitVec.le_trans h.2 hx.1
+        have hh := BitVec.le_trans hk hx.2
+        have fit : x - (k &&& 0xffffffff#64) ≤ 0xffffffff#64 := by
+          rw [BitVec.le_def, BitVec.toNat_sub_of_le hk]
+          exact Nat.le_trans (Nat.sub_le _ _) (BitVec.le_def.mp (BitVec.le_trans hx.2 h.1))
+        rw [mask32_eq fit]
+        simp only [contains, BitVec.le_def, BitVec.toNat_sub_of_le h.2,
+          BitVec.toNat_sub_of_le hk, BitVec.toNat_sub_of_le hh] at hx ⊢
+        omega
+      · exact masked32 _
+  | w64 =>
+    simp only [subConstBits, evalAlu, readBits, Width.mask64, writeBits, mask_top, beq_iff_eq]
+    split
+    · rename_i he
+      rw [exact_of_singleton hx he]
+      exact singleton_contains _
+    · split
+      · rename_i h
+        have hk := BitVec.le_trans h hx.1
+        have hh := BitVec.le_trans hk hx.2
+        simp only [contains, BitVec.le_def, BitVec.toNat_sub_of_le h,
+          BitVec.toNat_sub_of_le hk, BitVec.toNat_sub_of_le hh] at hx ⊢
+        omega
+      · exact full_contains _
 
 theorem Interval.addBits_sound {a b : Interval} {x y : BitVec 64} (w : Width)
     (hx : a.contains x) (hy : b.contains y) :
     (a.addBits b w).contains (evalAlu .add w x y) := by
-  cases w <;> unfold Interval.addBits Interval.u32Any Interval.full Interval.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact full_contains _
+  | w32 =>
+    simp only [addBits, evalAlu, readBits, Width.mask64, writeBits,
+      Bool.and_eq_true, decide_eq_true_eq]
+    split
+    · rename_i h
+      rw [mask32_eq (BitVec.le_trans hx.2 h.1.1), mask32_eq (BitVec.le_trans hy.2 h.1.2)]
+      simp only [contains, BitVec.le_def, BitVec.toNat_add, BitVec.toNat_ofNat] at hx hy h ⊢
+      rw [mask32_eq (x := x + y) (by simp only [BitVec.le_def, BitVec.toNat_add, BitVec.toNat_ofNat]; omega)]
+      simp only [BitVec.toNat_add]
+      omega
+    · exact masked32 _
+  | w64 =>
+    simp only [addBits, evalAlu, readBits, Width.mask64, writeBits, mask_top]
+    split
+    · simp only [contains, BitVec.le_def, BitVec.toNat_add] at *
+      omega
+    · exact full_contains _
 
 theorem Interval.mulConstBits_sound {a : Interval} {old x k : BitVec 64} (w : Width)
     (hx : a.contains x) :
@@ -309,7 +530,7 @@ theorem Interval.mulConstBits_sound {a : Interval} {old x k : BitVec 64} (w : Wi
                 BitVec.toNat_mul, Nat.mod_eq_of_lt (by omega)]
           constructor <;> apply BitVec.le_def.mpr <;>
             rw [hw32, BitVec.toNat_mul, Nat.mod_eq_of_lt (by omega)] <;> omega
-        · unfold writeBits Interval.u32Any Interval.contains; bv_decide
+        · exact masked32 _
   | w64 =>
       unfold Interval.mulConstBits
       dsimp only
@@ -323,8 +544,8 @@ theorem Interval.mulConstBits_sound {a : Interval} {old x k : BitVec 64} (w : Wi
       · split
         · rename_i hprod
           simp only [decide_eq_true_eq] at hprod
-          have hrx : readBits .w64 x = x := by unfold readBits Width.mask64; bv_decide
-          have hrk : readBits .w64 k = k := by unfold readBits Width.mask64; bv_decide
+          have hrx : readBits .w64 x = x := mask_top _
+          have hrk : readBits .w64 k = k := mask_top _
           rw [hrx, hrk]
           have hmul_lo := Nat.mul_le_mul_right k.toNat hlo_le
           have hmul_hi := Nat.mul_le_mul_right k.toNat hx_le
@@ -335,21 +556,19 @@ theorem Interval.mulConstBits_sound {a : Interval} {old x k : BitVec 64} (w : Wi
 
 theorem Interval.clampLt_sound {iv : Interval} {x bound : BitVec 64}
     (hx : iv.contains x) (hlt : x.toNat < bound.toNat) : (iv.clampLt bound).contains x := by
-  unfold Interval.clampLt Interval.contains at *
-  have h1 : x < bound := BitVec.lt_def.mpr hlt
-  bv_decide
+  simp only [Interval.clampLt, Interval.contains, beq_iff_eq] at *
+  repeat' split
+  all_goals simp only [BitVec.le_def, BitVec.toNat_sub, BitVec.toNat_ofNat] at * <;> omega
 
 theorem Interval.clampLe_sound {iv : Interval} {x bound : BitVec 64}
     (hx : iv.contains x) (hle : x.toNat ≤ bound.toNat) : (iv.clampLe bound).contains x := by
-  unfold Interval.clampLe Interval.contains at *
-  have h1 : x ≤ bound := BitVec.le_def.mpr hle
-  bv_decide
+  simp only [Interval.clampLe, Interval.contains] at *
+  split <;> split <;> simp only [BitVec.le_def] at * <;> omega
 
 theorem Interval.clampGe_sound {iv : Interval} {x bound : BitVec 64}
     (hx : iv.contains x) (hge : bound.toNat ≤ x.toNat) : (iv.clampGe bound).contains x := by
-  unfold Interval.clampGe Interval.contains at *
-  have h1 : bound ≤ x := BitVec.le_def.mpr hge
-  bv_decide
+  simp only [Interval.clampGe, Interval.contains] at *
+  split <;> split <;> simp only [BitVec.le_def] at * <;> omega
 
 /-- Normalize all signed comparisons to x + gap ≤ y in signed order.
     A negative x and non-negative y are the only case that reverses the
@@ -357,6 +576,18 @@ theorem Interval.clampGe_sound {iv : Interval} {x bound : BitVec 64}
 def SignedBelow (w : Width) (x y : BitVec 64) (strict : Bool) : Prop :=
   (w.signBit ≤ x ∧ y < w.signBit) ∨
   ((x < w.signBit ↔ y < w.signBit) ∧ x.toNat + strict.toNat ≤ y.toNat)
+
+private theorem sign_test (w : Width) (a : BitVec 64) :
+    ((a &&& w.signBit) != 0#64) = decide (w.signBit ≤ readBits w a) := by
+  have hs : w.signBit = BitVec.twoPow 64 (w.bits - 1) := by cases w <;> rfl
+  simp only [hs, BitVec.and_twoPow, BitVec.le_def, read_nat]
+  have hn : BitVec.twoPow 64 (w.bits - 1) ≠ 0#64 := by cases w <;> decide
+  have ht : a.getLsbD (w.bits - 1) = decide (a.toNat / 2^(w.bits - 1) % 2 = 1) :=
+    Nat.testBit_eq_decide_div_mod_eq
+  rw [ht]
+  apply Bool.eq_iff_iff.mpr
+  simp only [bne_iff_ne, ne_eq, decide_eq_true_eq, ite_eq_right_iff, hn]
+  cases w <;> simp [Width.bits, BitVec.toNat_twoPow] <;> omega
 
 theorem cmpFlags_signed {w : Width} {a b : BitVec 64}
     (ha : readBits w a = a) (hb : readBits w b = b) :
@@ -368,7 +599,26 @@ theorem cmpFlags_signed {w : Width} {a b : BitVec 64}
       ((cmpFlags w a b).sf ≠ (cmpFlags w a b).of ↔
         (w.signBit ≤ a ∧ b < w.signBit) ∨
         ((a < w.signBit ↔ b < w.signBit) ∧ a < b)) := by
-    cases w <;> unfold cmpFlags readBits Width.mask64 Width.signBit at * <;> bv_decide
+    have bound (v : BitVec 64) (hv : readBits w v = v) : v.toNat < 2^w.bits := by
+      rw [← hv, read_nat]
+      exact Nat.mod_lt _ (Nat.pow_pos (by decide))
+    have ha' := bound a ha
+    have hb' := bound b hb
+    have sign (v : BitVec 64) (hv : readBits w v = v) :
+        ((v &&& w.signBit) != 0#64) = decide (w.signBit ≤ v) := by
+      rw [sign_test, hv]
+    have hd : readBits w (readBits w (a - b)) = readBits w (a - b) := by
+      simp [readBits, BitVec.and_assoc]
+    simp only [cmpFlags, ha, hb, ← show readBits w (a - b) = (a - b) &&& w.mask64 from rfl,
+      sign a ha, sign b hb, sign _ hd, beq_iff_eq, ← BitVec.toNat_inj, BitVec.le_def,
+      BitVec.lt_def, read_nat, BitVec.toNat_sub, BitVec.toNat_zero]
+    have flags (sa sb sd : Bool) :
+        (sd ≠ ((sa != sb) && (sd != sa))) ↔
+          (sa = true ∧ sb = false) ∨ (sa = sb ∧ sd = true) := by
+      cases sa <;> cases sb <;> cases sd <;> decide
+    rw [flags]
+    simp only [decide_eq_true_eq, decide_eq_false_iff_not, decide_eq_decide]
+    cases w <;> simp [Width.bits, Width.signBit] at ha' hb' ⊢ <;> omega
   have ge := not_congr facts.2
   simp only [ne_eq, Decidable.not_not] at ge
   simp only [evalCond, bne_iff_ne, beq_iff_eq, Bool.and_eq_true, Bool.or_eq_true,
@@ -567,94 +817,302 @@ def Tnum.isNonZero (t : Tnum) : Bool := t.val != 0#64
 def Tnum.isAligned (t : Tnum) (align : BitVec 64) : Bool :=
   ((t.val ||| t.mask) &&& (align - 1#64)) == 0#64
 
-/-! ### Tnum Soundness Theorems (0 `sorry`s, kernel-checked by `bv_decide`!) -/
+/-! ### Tnum Soundness Theorems -/
+
+private theorem Tnum.bit {t : Tnum} {x : BitVec 64} (hx : t.contains x)
+    (i : Nat) (hi : i < 64) :
+    (x.getLsbD i && !t.mask.getLsbD i) = t.val.getLsbD i := by
+  have h := congrArg (fun v : BitVec 64 => v.getLsbD i) hx
+  simpa [hi] using h
 
 theorem Tnum.unknown_contains (x : BitVec 64) : Tnum.unknown.contains x := by
-  unfold Tnum.unknown Tnum.contains; bv_decide
+  change x &&& ~~~(BitVec.allOnes 64) = 0#64
+  simp
 
 theorem Tnum.const_contains (v : BitVec 64) : (Tnum.const v).contains v := by
-  unfold Tnum.const Tnum.contains; bv_decide
+  simp [Tnum.const, Tnum.contains, mask_top]
 
 theorem Tnum.subsumedBy_sound {a b : Tnum} {x : BitVec 64}
     (hsub : a.subsumedBy b = true) (hx : a.contains x) : b.contains x := by
-  unfold Tnum.subsumedBy Tnum.contains at *; bv_decide
+  simp only [subsumedBy, Bool.and_eq_true, beq_iff_eq] at hsub
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hm := congrArg (fun v : BitVec 64 => v.getLsbD i) hsub.1
+  have hv := congrArg (fun v : BitVec 64 => v.getLsbD i) hsub.2
+  have h := bit hx i hi
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_zero,
+    hi, decide_true, Bool.true_and] at hm hv ⊢
+  grind
 
 theorem Tnum.join_sound_left {a b : Tnum} {x : BitVec 64}
     (hx : a.contains x) : (a.join b).contains x := by
-  unfold Tnum.join Tnum.contains at *; bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx i hi
+  simp only [Tnum.join, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or, BitVec.getLsbD_xor,
+    hi, decide_true, Bool.true_and]
+  grind
 
 theorem Tnum.join_sound_right {a b : Tnum} {x : BitVec 64}
     (hx : b.contains x) : (a.join b).contains x := by
-  unfold Tnum.join Tnum.contains at *; bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx i hi
+  simp only [Tnum.join, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or, BitVec.getLsbD_xor,
+    hi, decide_true, Bool.true_and]
+  grind
 
 theorem Tnum.and_sound {a b : Tnum} {x y : BitVec 64}
     (hx : a.contains x) (hy : b.contains y) : (a.and b).contains (x &&& y) := by
-  unfold Tnum.and Tnum.contains at *; bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx i hi
+  have k := bit hy i hi
+  simp only [Tnum.and, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or,
+    hi, decide_true, Bool.true_and]
+  grind
 
 theorem Tnum.or_sound {a b : Tnum} {x y : BitVec 64}
     (hx : a.contains x) (hy : b.contains y) : (a.or b).contains (x ||| y) := by
-  unfold Tnum.or Tnum.contains at *; bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx i hi
+  have k := bit hy i hi
+  simp only [Tnum.or, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or,
+    hi, decide_true, Bool.true_and]
+  grind
 
 theorem Tnum.xor_sound {a b : Tnum} {x y : BitVec 64}
     (hx : a.contains x) (hy : b.contains y) : (a.xor b).contains (x ^^^ y) := by
-  unfold Tnum.xor Tnum.contains at *; bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx i hi
+  have k := bit hy i hi
+  simp only [Tnum.xor, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or, BitVec.getLsbD_xor,
+    hi, decide_true, Bool.true_and]
+  grind
+
+-- A concrete input lies between its known ones and all its possible
+-- ones in the bitwise order. Carry is monotone in this order.
+private def BitSubset (x y : BitVec 64) : Prop :=
+  ∀ i, i < 64 → x.getLsbD i = true → y.getLsbD i = true
+
+private theorem Tnum.bounds {t : Tnum} {x : BitVec 64} (hx : t.contains x) :
+    BitSubset t.val x ∧ BitSubset x (t.val ||| t.mask) := by
+  constructor <;> intro i hi <;> have h := bit hx i hi
+  · grind
+  · rw [BitVec.getLsbD_or]
+    grind
+
+private theorem BitSubset.compl {x y : BitVec 64} (h : BitSubset x y) :
+    BitSubset (~~~y) (~~~x) := by
+  intro i hi
+  have := h i hi
+  simp only [BitVec.getLsbD_not, hi, decide_true, Bool.true_and]
+  grind
+
+private theorem carry_mono {a b x y : BitVec 64} (ha : BitSubset a x) (hb : BitSubset b y)
+    (c : Bool) (i : Nat) (hi : i < 64) :
+    BitVec.carry i a b c = true → BitVec.carry i x y c = true := by
+  induction i with
+  | zero => simp
+  | succ i ih =>
+    have lt : i < 64 := by omega
+    specialize ih lt
+    have h := ha i lt
+    have k := hb i lt
+    rw [BitVec.carry_succ, BitVec.carry_succ]
+    unfold Bool.atLeastTwo
+    grind
+
+private theorem sub_bit (x y : BitVec 64) (i : Nat) (hi : i < 64) :
+    (x - y).getLsbD i =
+      (x.getLsbD i ^^ ((!y.getLsbD i) ^^ BitVec.carry i x (~~~y) true)) := by
+  rw [BitVec.sub_eq_add_neg, BitVec.neg_eq_not_add, ← BitVec.add_assoc]
+  simpa [hi] using BitVec.getLsbD_add_add_bool hi x (~~~y) true
 
 theorem Tnum.add_sound {a b : Tnum} {x y : BitVec 64}
     (ha : a.wf) (hb : b.wf) (hx : a.contains x) (hy : b.contains y) :
     (a.add b).contains (x + y) := by
-  unfold Tnum.add Tnum.wf Tnum.contains at *; bv_decide
+  have upper : a.mask + b.mask + (a.val + b.val) =
+      (a.val ||| a.mask) + (b.val ||| b.mask) := by
+    rw [← BitVec.add_eq_or_of_and_eq_zero _ _ ha, ← BitVec.add_eq_or_of_and_eq_zero _ _ hb]
+    ac_rfl
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx i hi
+  have k := bit hy i hi
+  have low := carry_mono (bounds hx).1 (bounds hy).1 false i hi
+  have high := carry_mono (bounds hx).2 (bounds hy).2 false i hi
+  simp only [Tnum.add, upper, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or,
+    BitVec.getLsbD_xor, BitVec.getLsbD_add hi, hi, decide_true, Bool.true_and]
+  grind
 
 theorem Tnum.sub_sound {a b : Tnum} {x y : BitVec 64}
     (ha : a.wf) (hb : b.wf) (hx : a.contains x) (hy : b.contains y) :
     (a.sub b).contains (x - y) := by
-  unfold Tnum.sub Tnum.wf Tnum.contains at *; bv_decide
-
-theorem Tnum.andBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
-    (hx : a.contains x) (hy : b.contains y) :
-    (a.andBits b w).contains (evalAlu .and w x y) := by
-  cases w <;> unfold Tnum.andBits Tnum.and Tnum.truncateBits Tnum.unknown Tnum.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
-
-theorem Tnum.orBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
-    (hx : a.contains x) (hy : b.contains y) :
-    (a.orBits b w).contains (evalAlu .or w x y) := by
-  cases w <;> unfold Tnum.orBits Tnum.or Tnum.truncateBits Tnum.unknown Tnum.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
-
-theorem Tnum.xorBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
-    (hx : a.contains x) (hy : b.contains y) :
-    (a.xorBits b w).contains (evalAlu .xor w x y) := by
-  cases w <;> unfold Tnum.xorBits Tnum.xor Tnum.truncateBits Tnum.unknown Tnum.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
-
-theorem Tnum.addBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
-    (ha : a.wf) (hb : b.wf) (hx : a.contains x) (hy : b.contains y) :
-    (a.addBits b w).contains (evalAlu .add w x y) := by
-  cases w <;> unfold Tnum.addBits Tnum.add Tnum.truncateBits Tnum.unknown Tnum.wf Tnum.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
-
-theorem Tnum.subBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
-    (ha : a.wf) (hb : b.wf) (hx : a.contains x) (hy : b.contains y) :
-    (a.subBits b w).contains (evalAlu .sub w x y) := by
-  cases w <;> unfold Tnum.subBits Tnum.sub Tnum.truncateBits Tnum.unknown Tnum.wf Tnum.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
-
-theorem Tnum.shlConstBits_sound {t : Tnum} {x : BitVec 64} (sh : BitVec 64) (w : Width)
-    (hx : t.contains x) :
-    (t.shlConstBits sh w).contains (evalAlu .shl w x sh) := by
-  cases w <;> unfold Tnum.shlConstBits Tnum.truncateBits Tnum.unknown Tnum.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
-
-theorem Tnum.shrConstBits_sound {t : Tnum} {x : BitVec 64} (sh : BitVec 64) (w : Width)
-    (hx : t.contains x) :
-    (t.shrConstBits sh w).contains (evalAlu .shr w x sh) := by
-  cases w <;> unfold Tnum.shrConstBits Tnum.truncateBits Tnum.unknown Tnum.contains
-    evalAlu readBits writeBits Width.mask64 at * <;> bv_decide
+  have upper : a.val - b.val + a.mask = (a.val ||| a.mask) - b.val := by
+    rw [← BitVec.add_eq_or_of_and_eq_zero _ _ ha, BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg]
+    ac_rfl
+  have lower : a.val - b.val - b.mask = a.val - (b.val ||| b.mask) := by
+    rw [BitVec.sub_sub, BitVec.add_eq_or_of_and_eq_zero _ _ hb]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx i hi
+  have k := bit hy i hi
+  have low := carry_mono (bounds hx).1 (bounds hy).2.compl true i hi
+  have high := carry_mono (bounds hx).2 (bounds hy).1.compl true i hi
+  have left := carry_mono (a := a.val) (x := a.val) (fun _ _ h => h)
+    (show BitSubset b.val (b.val ||| b.mask) from by
+      intro j _ hj; simp [hj]).compl true i hi
+  have right := carry_mono (show BitSubset a.val (a.val ||| a.mask) from by
+      intro j _ hj; simp [hj]) (b := ~~~b.val) (y := ~~~b.val) (fun _ _ h => h) true i hi
+  simp only [Tnum.sub, upper, lower, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or,
+    BitVec.getLsbD_xor, sub_bit _ _ i hi, hi, decide_true, Bool.true_and]
+  grind
 
 theorem Tnum.truncateBits_sound {t : Tnum} {old x : BitVec 64} (w : Width)
     (hx : t.contains x) :
     (t.truncateBits w).contains (writeBits w old x) := by
-  cases w <;> unfold Tnum.truncateBits Tnum.unknown Tnum.contains writeBits at * <;> bv_decide
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 => exact hx
+  | w32 =>
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have h := bit hx i hi
+    simp only [truncateBits, writeBits, BitVec.getLsbD_and, BitVec.getLsbD_not,
+      hi, decide_true, Bool.true_and]
+    grind
+
+private theorem Tnum.low32 {t : Tnum} {x : BitVec 64} (hx : t.contains x) :
+    (t.truncateBits .w32).contains (x &&& 0xffffffff#64) :=
+  truncateBits_sound (old := 0) .w32 hx
+
+private theorem Tnum.wf32 {t : Tnum} (h : t.wf) : (t.truncateBits .w32).wf := by
+  unfold wf at *
+  simp only [truncateBits]
+  rw [show t.val &&& 0xffffffff#64 &&& (t.mask &&& 0xffffffff#64) =
+    (t.val &&& t.mask) &&& (0xffffffff#64 &&& 0xffffffff#64) by ac_rfl, h, BitVec.zero_and]
+
+theorem Tnum.andBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
+    (hx : a.contains x) (hy : b.contains y) :
+    (a.andBits b w).contains (evalAlu .and w x y) := by
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, mask_top]
+    exact and_sound hx hy
+  | w32 =>
+    have masked (a b m : BitVec 64) :
+        ((a &&& m) &&& (b &&& m)) &&& m = (a &&& m) &&& (b &&& m) := by
+      ext i
+      simp only [BitVec.getElem_and]
+      grind
+    simp only [evalAlu, writeBits, readBits, Width.mask64, masked]
+    exact and_sound (low32 hx) (low32 hy)
+
+theorem Tnum.orBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
+    (hx : a.contains x) (hy : b.contains y) :
+    (a.orBits b w).contains (evalAlu .or w x y) := by
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, mask_top]
+    exact or_sound hx hy
+  | w32 =>
+    have masked (a b m : BitVec 64) :
+        ((a &&& m) ||| (b &&& m)) &&& m = (a &&& m) ||| (b &&& m) := by
+      ext i
+      simp only [BitVec.getElem_and, BitVec.getElem_or]
+      grind
+    simp only [evalAlu, writeBits, readBits, Width.mask64, masked]
+    exact or_sound (low32 hx) (low32 hy)
+
+theorem Tnum.xorBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
+    (hx : a.contains x) (hy : b.contains y) :
+    (a.xorBits b w).contains (evalAlu .xor w x y) := by
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, mask_top]
+    exact xor_sound hx hy
+  | w32 =>
+    have masked (a b m : BitVec 64) :
+        ((a &&& m) ^^^ (b &&& m)) &&& m = (a &&& m) ^^^ (b &&& m) := by
+      ext i
+      simp only [BitVec.getElem_and, BitVec.getElem_xor]
+      grind
+    simp only [evalAlu, writeBits, readBits, Width.mask64, masked]
+    exact xor_sound (low32 hx) (low32 hy)
+
+theorem Tnum.addBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
+    (ha : a.wf) (hb : b.wf) (hx : a.contains x) (hy : b.contains y) :
+    (a.addBits b w).contains (evalAlu .add w x y) := by
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, mask_top]
+    exact add_sound ha hb hx hy
+  | w32 =>
+    exact truncateBits_sound (old := x) .w32
+      (add_sound (wf32 ha) (wf32 hb) (low32 hx) (low32 hy))
+
+theorem Tnum.subBits_sound {a b : Tnum} {x y : BitVec 64} (w : Width)
+    (ha : a.wf) (hb : b.wf) (hx : a.contains x) (hy : b.contains y) :
+    (a.subBits b w).contains (evalAlu .sub w x y) := by
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, mask_top]
+    exact sub_sound ha hb hx hy
+  | w32 =>
+    exact truncateBits_sound (old := x) .w32
+      (sub_sound (wf32 ha) (wf32 hb) (low32 hx) (low32 hy))
+
+private theorem Tnum.shl_sound {t : Tnum} {x : BitVec 64} (hx : t.contains x)
+    (s : BitVec 64) : Tnum.contains ⟨t.val <<< s, t.mask <<< s⟩ (x <<< s) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := bit hx (i - s.toNat) (by omega)
+  simp only [BitVec.shiftLeft_eq', BitVec.getLsbD_and, BitVec.getLsbD_not,
+    BitVec.getLsbD_shiftLeft, hi, decide_true, Bool.true_and]
+  grind
+
+theorem Tnum.shlConstBits_sound {t : Tnum} {x : BitVec 64} (sh : BitVec 64) (w : Width)
+    (hx : t.contains x) :
+    (t.shlConstBits sh w).contains (evalAlu .shl w x sh) := by
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, mask_top]
+    exact shl_sound hx _
+  | w32 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, shift_count32]
+    have h := low32 (shl_sound (low32 hx) (sh &&& 31#64))
+    simpa only [shlConstBits, truncateBits] using h
+
+private theorem Tnum.shr_sound {t : Tnum} {x : BitVec 64} (hx : t.contains x)
+    (s : BitVec 64) : Tnum.contains ⟨t.val >>> s, t.mask >>> s⟩ (x >>> s) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.ushiftRight_eq', BitVec.getLsbD_and, BitVec.getLsbD_not,
+    BitVec.getLsbD_ushiftRight, hi, decide_true, Bool.true_and]
+  by_cases h : s.toNat + i < 64
+  · exact bit hx _ h
+  · simp [BitVec.getLsbD_of_ge _ _ (Nat.le_of_not_lt h)]
+
+theorem Tnum.shrConstBits_sound {t : Tnum} {x : BitVec 64} (sh : BitVec 64) (w : Width)
+    (hx : t.contains x) :
+    (t.shrConstBits sh w).contains (evalAlu .shr w x sh) := by
+  cases w with
+  | w8 | w16 => exact unknown_contains _
+  | w64 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, mask_top]
+    exact shr_sound hx _
+  | w32 =>
+    simp only [evalAlu, writeBits, readBits, Width.mask64, shift_count32, shr32]
+    exact shr_sound (low32 hx) _
 
 /-- Exclude a particular low word by known bits, or by projecting an
     interval whose endpoints share all bits above the operand width. -/
@@ -666,16 +1124,43 @@ def excludesWord (w : Width) (iv : Interval) (tn : Tnum) (k : BitVec 64) : Bool 
 theorem excludesWord_sound {w : Width} {iv : Interval} {tn : Tnum} {k x : BitVec 64}
     (hi : iv.contains x) (ht : tn.contains x) (h : excludesWord w iv tn k = true) :
     readBits w x ≠ k := by
-  cases w <;> unfold Interval.contains Tnum.contains excludesWord readBits Width.mask64 at * <;>
-    bv_decide
+  rintro rfl
+  simp only [excludesWord, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne,
+    decide_eq_true_eq] at h
+  rcases h with h | ⟨he, h⟩
+  · apply h
+    unfold readBits
+    rw [← show x &&& ~~~tn.mask = tn.val from ht]
+    ac_rfl
+  · have upper (v : BitVec 64) :
+        (v &&& ~~~w.mask64).toNat = v.toNat - (readBits w v).toNat := by
+      have eq : v - readBits w v = v &&& ~~~w.mask64 := by
+        rw [BitVec.sub_eq_iff_eq_add, readBits, BitVec.add_eq_or_of_and_eq_zero]
+        · ext i
+          simp only [BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not]
+          grind
+        · ext i
+          simp only [BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero]
+          grind
+      rw [← eq, BitVec.toNat_sub_of_le (show readBits w v ≤ v from and_le_left _ _)]
+    have hu := congrArg BitVec.toNat he
+    simp only [upper, Interval.contains, BitVec.le_def, BitVec.lt_def, read_nat] at hu hi h
+    cases w <;> simp only [Width.bits] at hu h <;> omega
 
 theorem Tnum.isNonZero_sound {t : Tnum} {x : BitVec 64}
     (hnz : t.isNonZero = true) (hx : t.contains x) : x ≠ 0#64 := by
-  unfold Tnum.isNonZero Tnum.contains at *; bv_decide
+  rintro rfl
+  simp [isNonZero, ← show 0#64 &&& ~~~t.mask = t.val from hx] at hnz
 
 theorem Tnum.isAligned_sound {t : Tnum} {x align : BitVec 64}
     (hal : t.isAligned align = true) (hx : t.contains x) : (x &&& (align - 1#64)) = 0#64 := by
-  unfold Tnum.isAligned Tnum.contains at *; bv_decide
+  have he := eq_of_beq hal
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h := congrArg (fun v : BitVec 64 => v.getLsbD i) he
+  have k := (bounds hx).2 i hi
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_zero] at h k ⊢
+  grind
 
 /-! ## 3. Difference-Constraint Graph & Hardware Safety Lemmas -/
 
@@ -684,25 +1169,35 @@ abbrev ValId := Nat
 def PrefixBits (v count : BitVec 64) (bits : Nat) : Prop :=
   ∀ j < bits, v.getLsbD j = true ↔ j < count.toNat
 
+private theorem mask8_eq {c : BitVec 64} (hc : c ≤ 255#64) : c &&& 255#64 = c := by
+  apply BitVec.eq_of_toNat_eq
+  change (readBits .w8 c).toNat = _
+  rw [read_nat]
+  exact Nat.mod_eq_of_lt (Nat.lt_succ_of_le (BitVec.le_def.mp hc))
+
 /-- Includes counts 0, 16, 32 and 64 without modular shift counts. -/
 theorem bzhi_ones (c : BitVec 64) (h : c ≤ 255#64) :
     bzhiBits .w64 0xffffffffffffffff#64 c = (1#64 <<< c) - 1 ∧
     bzhiBits .w32 0xffffffff#64 c = readBits .w32 ((1#64 <<< c) - 1) ∧
     bzhiBits .w16 0xffff#64 c = readBits .w16 ((1#64 <<< c) - 1) := by
-  simp only [bzhiBits, readBits, Width.mask64]
-  bv_decide
+  have hm : 0xffffffffffffffff#64 = -1#64 := by decide
+  have hs : ~~~(0xffffffffffffffff#64 <<< c) = (1#64 <<< c) - 1 := by
+    rw [hm, BitVec.shiftLeft_eq', BitVec.shiftLeft_neg, BitVec.not_neg, BitVec.shiftLeft_eq']
+    rfl
+  simp only [bzhiBits, mask8_eq h, hs, readBits, Width.mask64, BitVec.and_self,
+    BitVec.and_comm]
+  rw [BitVec.and_comm, mask_top]
+  simp
 
 theorem readBits_low (w : Width) (x : BitVec 64) (j : Nat) (hj : j < w.bits) :
     (readBits w x).getLsbD j = x.getLsbD j := by
-  have he : readBits w x = (x.setWidth w.bits).setWidth 64 := by
-    cases w <;> simp only [readBits, Width.bits, Width.mask64] <;> bv_decide
-  rw [he]
-  have h : j < 64 := by cases w <;> simp [Width.bits] at hj <;> omega
-  simp [hj, h]
+  change (readBits w x).toNat.testBit j = x.toNat.testBit j
+  rw [read_nat, Nat.testBit_mod_two_pow]
+  simp [hj]
 
 theorem bzhi_prefix (w : Width) (x c : BitVec 64) (hx : readBits w x = w.mask64)
     (hc : c ≤ 255#64) : PrefixBits (bzhiBits w x c) c w.bits := by
-  have h : c &&& 255#64 = c := by bv_decide
+  have h : c &&& 255#64 = c := mask8_eq hc
   have ho : readBits w (~~~0#64) = w.mask64 := by
     cases w <;> simp [readBits, Width.mask64]
   intro j hj
@@ -918,7 +1413,7 @@ theorem divU64_no_fault (raxVal rdxVal divVal : BitVec 64)
     (hnz : divVal ≠ 0#64) (hnoov : rdxVal.toNat < divVal.toNat) :
     (execDivU .w64 raxVal rdxVal divVal).isSome = true := by
   unfold execDivU readBits Width.mask64 Width.bits
-  have hmask : ∀ v : BitVec 64, v &&& 0xFFFFFFFFFFFFFFFF#64 = v := by intro v; bv_decide
+  have hmask : ∀ v : BitVec 64, v &&& 0xFFFFFFFFFFFFFFFF#64 = v := mask_top
   have hwne : (Width.w64 == Width.w8) = false := by decide
   simp only [hmask, hwne, Bool.false_eq_true, ↓reduceIte]
   have hd_pos : divVal.toNat > 0 := by
@@ -952,7 +1447,7 @@ theorem divU32_no_fault (raxVal rdxVal divVal : BitVec 64)
   simp only [hd_ne, Bool.false_eq_true, ↓reduceIte]
   have hrax_lt : (readBits .w32 raxVal).toNat < 2^32 := by
     unfold readBits Width.mask64
-    have : (raxVal &&& 0x00000000FFFFFFFF#64) ≤ 0x00000000FFFFFFFF#64 := by bv_decide
+    have : (raxVal &&& 0x00000000FFFFFFFF#64) ≤ 0x00000000FFFFFFFF#64 := and_le_right _ _
     rw [BitVec.le_def] at this
     simpa using Nat.lt_succ_of_le this
   have hq_lt : ((readBits .w32 rdxVal).toNat * 2^32 + (readBits .w32 raxVal).toNat) / (readBits .w32 divVal).toNat ≤ 2^32 - 1 := by
@@ -990,7 +1485,7 @@ private theorem divS_no_fault (w : Width) (a hi b : BitVec 64)
     (hov : ¬(readBits w a = w.signBit ∧ readBits w b = w.mask64)) :
     (execDivS w a hi b).isSome = true := by
   have fit (x : BitVec 64) : (readBits w x).toNat < 2 ^ w.bits := by
-    have h : readBits w x ≤ w.mask64 := by unfold readBits; bv_decide
+    have h : readBits w x ≤ w.mask64 := and_le_right _ _
     rcases hw with rfl | rfl <;> simp [BitVec.le_def, Width.mask64, Width.bits] at h ⊢ <;> omega
   have ha := fit a
   have hb := fit b
@@ -1022,7 +1517,7 @@ private theorem signHigh_correct {w : Width} (hw : w = .w32 ∨ w = .w64) (a : B
     toSignedInt w hi * Int.ofNat (2 ^ w.bits) + Int.ofNat (readBits w a).toNat =
       toSignedInt w a := by
   have hbit : ((a &&& w.signBit) != 0#64) = decide (w.signBit ≤ readBits w a) := by
-    rcases hw with rfl | rfl <;> unfold Width.signBit readBits Width.mask64 <;> bv_decide
+    exact sign_test w a
   have hhalf : w.signBit.toNat = 2 ^ (w.bits - 1) := by rcases hw with rfl | rfl <;> rfl
   simp only [hbit, BitVec.le_def, hhalf]
   by_cases h : (readBits w a).toNat < 2 ^ (w.bits - 1)

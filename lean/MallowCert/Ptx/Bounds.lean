@@ -68,11 +68,12 @@ def quad (path : Path) : Term → Bool
   | .bin .add32 x y | .bin .sub32 x y | .bin .bor x y => quad path x && quad path y
   | .bin .mul32 x y | .bin .band x y => quad path x || quad path y
   | .bin .shl x (.num n) => 2 ≤ n || quad path x
+  | .tri .sel x y _ | .tri .sel64 x y _ => quad path x && quad path y
   | _ => false
 
 theorem quad_sound {u path} (h : Holds u path) (x : Term) (ok : quad path x) : x.val u % 4 = 0 := by
   induction x using quad.induct
-  case case10 => unfold quad at ok; split at ok <;> simp_all
+  case case12 => unfold quad at ok; split at ok <;> simp_all
   all_goals rw [quad] at ok
   case case1 n => exact beq_iff_eq.mp ok
   case case2 => simp [Term.val,Term.eval]
@@ -130,6 +131,12 @@ theorem quad_sound {u path} (h : Holds u path) (x : Term) (ok : quad path x) : x
       rw [Nat.mod_eq_zero_of_dvd this]
       simp
     · simp [ih ok]
+  case case10 x y _ ih jh | case11 x y _ ih jh =>
+    obtain ⟨a,b⟩ := Bool.and_eq_true_iff.mp ok
+    have := ih a
+    have := jh b
+    simp only [Term.val,Term.eval,Tri.eval] at *
+    split <;> omega
 
 def below (path : Path) (a b : Term) : Bool :=
   a == b || path.contains (.bin .le a b) || match a,b with

@@ -49,10 +49,22 @@ theorem shared_bounds {m p u path name x width} (v : Valid m p u) (h : Holds u p
     · exact (bounded_sound v h al he).1
   rwa [element_at_sound u hi (by omega)]
 
-theorem access_logged {S m p u path sp t w s r d pc} (v : Valid m p u) (h : Holds u path)
+theorem Clock.env_sound (c : Clock) (u : Input) :
+    (c.env (((c.header.map u.rounds).getD 0 % 2^32 + c.ticks) % 2)).holds u := by
+  intro x hx
+  unfold Clock.env at hx
+  split at hx
+  · contradiction
+  rename_i pc e
+  cases List.mem_singleton.mp hx
+  simp only [Term.val,Term.eval,Bin.eval,e,Option.map_some,Option.getD_some]
+  rw [show 1 = 2^1-1 by decide,Nat.and_two_pow_sub_one_eq_mod]
+  omega
+
+theorem access_logged {c : Clock} {S m p u path sp t w s r d pc} (v : Valid m p u) (h : Holds u path)
     (hr : Models u s r) (ok : memoryOK m p path sp t w (s d))
-    (sub : ∀ x ∈ storeSites pc path sp t w (s d) (some p) (epoch m pc), x ∈ S) :
-    LoggedAccess S m u (epoch m pc) sp (r d) t.bytes w := by
+    (sub : ∀ x ∈ c.sites pc path sp t w (s d) p (epoch m pc), x ∈ S) :
+    LoggedAccess S m u (phaseKey (epoch m pc) (c.count u)) sp (r d) t.bytes w := by
   obtain ⟨k,ok⟩ := Bool.and_eq_true_iff.mp ok
   rw [hr d k]
   unfold LoggedAccess
@@ -69,15 +81,22 @@ theorem access_logged {S m p u path sp t w s r d pc} (v : Valid m p u) (h : Hold
       exact ⟨b,hb,Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr hn,by
         rw [← (buffer_facts v hb).2.2.2.2.1,hn]; exact hw⟩⟩
     rw [he] at sub
-    simp only [storeSites,Option.all_some,writable,Bool.or_true,↓reduceIte,List.mem_singleton] at sub
+    simp only [Clock.sites,ite_self,storeSites,Option.all_some,writable,Bool.or_true,↓reduceIte,List.mem_singleton] at sub
     exact ⟨_,sub _ rfl,rfl,rfl,rfl,u.ghosts,u.rounds,h,Nat.add_sub_cancel_left ..⟩
   · rename_i name x he
     obtain ⟨sh,valid⟩ := Bool.and_eq_true_iff.mp ok
     obtain ⟨size,mem,fit,eq⟩ := shared_bounds v h valid
     rw [ite_eq_left sh,he,eq]
     rw [he] at sub
-    exact ⟨name,size,mem,Nat.le_add_right ..,by omega,_,sub _ List.mem_cons_self,
-      rfl,rfl,rfl,u.ghosts,u.rounds,h,Nat.add_sub_cancel_left ..⟩
+    refine ⟨name,size,mem,Nat.le_add_right ..,by omega,?_⟩
+    cases enabled : c.enabled
+    · simp only [Clock.sites,Clock.count,enabled,Bool.false_eq_true,↓reduceIte,phaseKey] at sub ⊢
+      exact ⟨_,sub _ List.mem_cons_self,rfl,rfl,rfl,u.ghosts,u.rounds,h,Nat.add_sub_cancel_left ..⟩
+    · simp only [Clock.sites,Clock.count,enabled,↓reduceIte,phaseKey] at sub ⊢
+      let n := (c.header.map u.rounds).getD 0 % 2^32 + c.ticks
+      have bit : n % 2 ∈ [0,1] := by simp; omega
+      refine ⟨_,sub _ (List.mem_map_of_mem bit),rfl,rfl,rfl,u.ghosts,u.rounds,h,?_⟩
+      exact (Nat.add_sub_cancel_left ..).trans (plug_val (c.env_sound u) x).symm
   · contradiction
 
 def barriers (m : PtxModule) (es : List Event) := (syncs es).filter (barrier m)
@@ -131,27 +150,49 @@ def ConsistentReads (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r 
 structure Evidence where
   sites : List Site
   immutable : Bool
+  splitPhase : Bool := false
+
+def Evidence.start (S : Evidence) (n : Nat) := if S.splitPhase then some n else none
+
+def advanceCount (m : PtxModule) (e : Event) (count : Option Nat) :=
+  match e.syncPC with
+  | some pc => if barrier m pc then count.map (·+1) else count
+  | none => count
+
+theorem clock_step (m : PtxModule) (pc ticks : Nat) (lp : List Loop) (b : Bool) (u : Input)
+    (e : Event) (he : e.syncPC = some pc) :
+    (clock b lp (tick m pc ticks)).count u = advanceCount m e ((clock b lp ticks).count u) := by
+  cases b <;> cases hb : barrier m pc <;>
+    simp [advanceCount,he,hb,clock,Clock.count,tick,Nat.add_assoc]
 
 def Good (S : Evidence) (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r : Regs)
-    (goal : List Nat) :=
+    (goal : List Nat) (count : Option Nat := none) :=
   (S.immutable → ConsistentReads m u data k pc r) →
   ∃ es, Executes m u.real data k pc r es ∧ (∀ e ∈ es, Safe m u.launch e) ∧
-    (∀ pre e post, es = pre ++ e :: post → Logged S.sites m u (phaseAfter m pc pre) e) ∧ syncs es = goal
+    (∀ pre e post, es = pre ++ e :: post → Logged S.sites m u (phaseKey (phaseAfter m pc pre) (count.map (· + (barriers m pre).length))) e) ∧ syncs es = goal
 
-theorem Good.next {S : Evidence} {m u data k pc r e dest t rest goal}
+theorem Good.next {S : Evidence} {m u data k pc r e dest t rest goal count}
     (exec : advance u.real pc r (data k) (fetch m pc) = some (e,dest,t))
-    (safe : Safe m u.launch e ∧ Logged S.sites m u (epoch m pc) e) (tail : Good S m u data (k+1) dest t rest)
-    (eq : (e.syncPC.toList ++ rest) = goal) : Good S m u data k pc r goal := by
+    (safe : Safe m u.launch e ∧ Logged S.sites m u (phaseKey (epoch m pc) count) e)
+    (tail : Good S m u data (k+1) dest t rest (advanceCount m e count))
+    (eq : (e.syncPC.toList ++ rest) = goal) : Good S m u data k pc r goal count := by
   intro consistent
   obtain ⟨es,run,h,logs,hs⟩ := tail fun mode _ _ _ steps => consistent mode (.next exec steps)
   refine ⟨_,.next exec run,by simpa [safe.1] using h,?_,?_⟩
   · intro pre ev post at_
     cases pre with
-    | nil => cases at_; exact safe.2
+    | nil => cases at_; simpa [phaseAfter,barriers,syncs] using safe.2
     | cons x xs =>
       cases at_
       rw [phase_step exec]
-      exact logs _ _ _ rfl
+      have log := logs xs ev post rfl
+      suffices (count.map (· + (barriers m (e :: xs)).length)) =
+          (advanceCount m e count).map (· + (barriers m xs).length) by rwa [this]
+      cases h : e.syncPC with
+      | none => simp [advanceCount,h,barriers,syncs]
+      | some q =>
+        cases count <;> cases hb : barrier m q <;>
+          simp [advanceCount,h,hb,barriers,syncs] <;> omega
   · rw [← eq,← hs]
     cases e <;> rfl
 
@@ -163,7 +204,7 @@ def Resume (S : Evidence) (m : PtxModule) (u : Input) (data : Oracle) (lp : List
     (again : Cont) (n : Nat) :=
   ∀ l ∈ lp, n ≤ l.id ∧ ∀ k r, l.index.val u < r l.counter → l.inv (r l.counter) →
     l.preserves u r → l.cong u (r l.counter) (l.index.val u) →
-    Good S m u data k l.pc r (l.goal again r)
+    Good S m u data k l.pc r (l.goal again r) (S.start (r l.counter))
 
 /-- Universally quantify all unused snapshots, and the counters of all loops
     that are not open. Consequently a new load cannot accidentally inherit a
@@ -228,19 +269,35 @@ theorem fits_log {S u again goal} {a : Report} {new} (fit : Report.fits S u agai
   ⟨⟨fit.1,fit.2.1,fun s h => fit.2.2 s (List.mem_append_right _ h)⟩,
     fun s h => fit.2.2 s (List.mem_append_left _ h)⟩
 
+theorem verdict_bind {α β} {r : Except Refusal α} {f : α → Except Refusal β} {y} :
+    (r >>= f) = .ok y ↔ ∃ x, r = .ok x ∧ f x = .ok y := by
+  cases r <;> simp [bind,Except.bind]
+
+theorem verdict_map {r : Verdict} {f : Report → Report} {y} :
+    (f <$> r) = .ok y ↔ ∃ x, r = .ok x ∧ f x = y := by
+  cases r <;> simp [Functor.map,Except.map]
+
+theorem result_ok {x why y} : result x why = .ok y ↔ x = some y := by
+  cases x <;> simp [result]
+
+theorem read_ok {candidate x y} : onRead candidate x = .ok y ↔ x = .ok y := by
+  cases x with
+  | ok => simp [onRead]
+  | error e => cases e <;> simp [onRead] <;> split <;> simp
+
 def Sound (S : Evidence) (m : PtxModule) (p : PtxPolicy) (n : Nat) (go : Checker) :=
-  ∀ {pc s path lp report}, go pc s path lp = some report →
+  ∀ {ticks pc s path lp report}, go ticks pc s path lp = .ok report →
   ∀ {u data k r again goal}, Valid m p u → State S m u data lp again n s path r →
-    report.fits S.sites u again goal → Good S m u data k pc r goal
+    report.fits S.sites u again goal → Good S m u data k pc r goal ((clock S.splitPhase lp ticks).count u)
 
 theorem Valid.rebind {m p u} (v : Valid m p u) (n r) : Valid m p (bindGhost u n r) :=
   ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩
 
-theorem Sound.next {S m p n go} (ih : Sound S m p n go) {pc s path lp report}
-    (ok : go pc s path lp = some report)
+theorem Sound.next {S m p n go} (ih : Sound S m p n go) {ticks pc s path lp report}
+    (ok : go ticks pc s path lp = .ok report)
     {u data k r again goal} (v : Valid m p u)
     (st : State S m (bindGhost u n r) data lp again n s path r)
-    (fit : report.fits S.sites u again goal) : Good S m u data k pc r goal :=
+    (fit : report.fits S.sites u again goal) : Good S m u data k pc r goal ((clock S.splitPhase lp ticks).count u) :=
   ih ok (u := bindGhost u n r) (v.rebind _ _) st (Report.rebind fit _ _)
 
 theorem State.map {S m u data lp again n s path r t r'}
@@ -261,14 +318,14 @@ theorem model_forget {w s r ds result} (hm : Models w s r) :
 
 /-- Every instruction on the chosen arm is executed, and contributes to
     the same safety and dynamic access log as a normal checker step. -/
-theorem arm_sound {S m p u data lp again n path stop fuel pc s result k r goal changed nested} {initial : Symbols}
-    (ok : arm m p (epochTable m) stop fuel path nested pc s changed = some result)
+theorem arm_sound {ticks S m p u data lp again n path stop fuel pc s result k r goal changed nested} {initial : Symbols}
+    (ok : arm m p (epochTable m) stop (clock S.splitPhase lp ticks) fuel path nested pc s changed = some result)
     (same : ∀ d, d ∉ changed → s d = initial d)
     (v : Valid m p u) (st : State S m u data lp again n s path r)
     (sub : result.sites ⊆ S.sites)
     (next : ∀ k' r' regs path', (∀ d, d ∉ result.changed → regs d = initial d) →
       State S m u data lp again n regs path' r' →
-      Good S m u data k' stop r' goal) : Good S m u data k pc r goal := by
+      Good S m u data k' stop r' goal ((clock S.splitPhase lp ticks).count u)) : Good S m u data k pc r goal ((clock S.splitPhase lp ticks).count u) := by
   induction fuel generalizing pc s k r result changed path nested with
   | zero =>
     rw [arm] at ok
@@ -343,20 +400,20 @@ theorem joinRegs_sound {n u r} {s regs : Symbols} {a b : Arm} (hg : Input.ghosts
     exact h d
 
 theorem diamond_sound {S m p n go} (ih : Sound S m p n go)
-    {pc} {s : Symbols} {path lp report u data k r again goal d yes no stop a b}
+    {ticks pc} {s : Symbols} {path lp report u data k r again goal d yes no stop a b}
     (hf : fetch m pc = .branch d yes no) (known : (s d).known)
-    (arms : diamond m p (epochTable m) s path (s d) yes no = some (stop,a,b))
-    (ok : go stop (joinRegs n s a b) path lp = some report)
+    (arms : diamond m p (epochTable m) s path (s d) yes no (clock S.splitPhase lp ticks) = some (stop,a,b))
+    (ok : go ticks stop (joinRegs n s a b) path lp = .ok report)
     (v : Valid m p u) (st : State S m u data lp again (n+1) s path r)
     (fit : (report.log (a.sites ++ b.sites)).fits S.sites u again goal) :
-    Good S m u data k pc r goal := by
+    Good S m u data k pc r goal ((clock S.splitPhase lp ticks).count u) := by
   simp only [diamond,bind,Option.bind_eq_some_iff] at arms
   obtain ⟨_,_,_,ha,_,hb,_,_,arms⟩ := arms
   cases Option.some.inj arms
   obtain ⟨tail,logs⟩ := fits_log fit
   have join {path' k' r'} {regs : Symbols} (same : ∀ d, d ∉ a.changed ++ b.changed → regs d = s d)
       (hs : State S m u data lp again (n+1) regs path' r') :
-      Good S m u data k' stop r' goal := by
+      Good S m u data k' stop r' goal ((clock S.splitPhase lp ticks).count u) := by
     apply Sound.next ih ok v _ tail
     have joined := hs.next (t := joinRegs n s a b)
       (r' := r') (fun _ _ hg hm => joinRegs_sound hg same hm)
@@ -379,15 +436,15 @@ theorem diamond_sound {S m p n go} (ih : Sound S m p n go)
     obtain ⟨hm,hp,hr⟩ := st g ρ hg hρ
     exact ⟨hm,assume_sound _ _ _ hp (by simpa [← hm _ known] using ht),hr⟩
 
-theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc s path lp report}
-    (ok : inspect m p (epochTable m) S.immutable n budget go pc s path lp (fetch m pc) = some report)
+theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {ticks pc s path lp report}
+    (ok : inspect m p (epochTable m) S.immutable S.splitPhase n budget go ticks pc s path lp (fetch m pc) = .ok report)
     {u data k r again goal} (v : Valid m p u) (st : State S m u data lp again (n+1) s path r)
-    (fit : report.fits S.sites u again goal) : Good S m u data k pc r goal := by
+    (fit : report.fits S.sites u again goal) : Good S m u data k pc r goal ((clock S.splitPhase lp ticks).count u) := by
   obtain ⟨hr,h,_⟩ := st u.ghosts u.rounds (by simp) (by simp)
   cases hf : fetch m pc <;> rw [hf,inspect] at ok
   case fault => contradiction
   case ret =>
-    cases Option.some.inj ok
+    cases Except.ok.inj ok
     intro _
     exact ⟨[],.ret hf,by simp,by simp,(fit.2.1 _ rfl).symm⟩
   case assign d x =>
@@ -403,20 +460,20 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
     exact Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
       (Sound.next (ih _) ok v (st.next fun _ _ _ hm => hm) fit) rfl
   case gather a ds =>
-    simp only [bind,guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨_,safe,rep,ha,tail,hp,ok⟩ := ok
-    cases Option.some.inj ok
+    split at ok <;> try contradiction
+    rename_i safe
+    have hm : memoryOK m p path .shared .v4_u32 false (s a) := by simpa using safe
+    simp only [verdict_bind,result_ok,pure,Except.pure,Except.ok.injEq] at ok
+    obtain ⟨rep,ha,tail,hp,rfl⟩ := ok
     obtain ⟨fit,sub⟩ := fits_log fit
-    split at safe <;> try contradiction
-    rename_i hm
     obtain ⟨tail,eq,ft⟩ := sync_sound hp fit
     exact Good.next (e := .gather pc (r a)) (rest := tail) (by rw [hf,advance])
       ⟨memory_sound v h hr hm,access_logged v h hr hm sub⟩
-      (Sound.next (ih _) ha v (st.next fun _ _ hg he => model_loaded hg he) ft) eq.symm
+      (by rw [← clock_step _ pc _ _ _ _ _ rfl]; exact Sound.next (ih _) ha v (st.next fun _ _ hg he => model_loaded hg he) ft) eq.symm
   case mem w sp t a ds =>
     split at ok <;> try contradiction
     rename_i hm
-    obtain ⟨rep,got,rfl⟩ := Option.map_eq_some_iff.mp ok
+    obtain ⟨rep,got,rfl⟩ := verdict_map.mp (read_ok.mp ok)
     obtain ⟨fit,sub⟩ := fits_log fit
     have h := accessPath_sound v h (s a)
     intro consistent
@@ -431,7 +488,7 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
       · rename_i d name off addr
         split
         · rename_i test
-          simp only [Bool.and_eq_true,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at test
+          simp only [uniformSource,Bool.and_eq_true,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at test
           obtain ⟨_,b,hb,eq,readonly⟩ := test
           subst name
           have known := (Bool.and_eq_true_iff.mp hm).1
@@ -476,21 +533,21 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
     · exact model_record (x := .bin (if rem then .rem32 else .div32) x y) hg hm
     · exact model_fresh hg hm
   case sync ds =>
-    simp only [bind,Option.bind_eq_some_iff] at ok
+    simp only [verdict_bind,result_ok] at ok
     obtain ⟨a,ha,hp⟩ := ok
     obtain ⟨tail,eq,ft⟩ := sync_sound hp fit
     exact Good.next (e := .sync pc) (rest := tail) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
-      (Sound.next (ih _) ha v (st.next fun _ _ hg hm => model_fresh hg hm) ft) eq.symm
+      (by rw [← clock_step _ pc _ _ _ _ _ rfl]; exact Sound.next (ih _) ha v (st.next fun _ _ hg hm => model_fresh hg hm) ft) eq.symm
   case branch d yes no =>
     split at ok <;> try contradiction
     rename_i test
     have known : (s d).known := by simpa using test
     split at ok
     · rename_i stop a b arms
-      obtain ⟨tail,ht,rfl⟩ := Option.map_eq_some_iff.mp ok
+      obtain ⟨tail,ht,rfl⟩ := verdict_map.mp (read_ok.mp ok)
       split at arms <;> try contradiction
       exact diamond_sound (ih _) hf known arms ht v st fit
-    simp [Option.bind_eq_some_iff] at ok
+    simp only [verdict_bind,result_ok] at ok
     obtain ⟨a,ha,b,hb,hm⟩ := ok
     obtain ⟨fa,fb⟩ := merge_sound hm fit
     have st' := st.next (t := s) (r' := r) fun _ _ _ hm => hm
@@ -533,7 +590,7 @@ theorem header_state {S m p} {l : Loop} {u data r again next lp path s} {ρ : Na
     (others : ∀ o ∈ lp, l.id < o.id → ∀ r', o.goal next r' = o.goal again r')
     (resume : ∀ k (regs' : Regs), regs l.counter < regs' l.counter → l.inv (regs' l.counter) →
       l.cong u (regs' l.counter) (r l.counter) → (∀ d ∈ l.keep, regs' d = r d) →
-      Good S m u data k l.pc regs' (l.goal next regs')) :
+      Good S m u data k l.pc regs' (l.goal next regs') (S.start (regs' l.counter))) :
     State S m (bindGhost {u with rounds := ρ} l.id regs) data (l :: lp) next l.id l.header
       (l.facts ++ path) regs := by
   intro g σ hg hσ
@@ -589,13 +646,22 @@ theorem header_state {S m p} {l : Loop} {u data r again next lp path s} {ρ : Na
 
 /-- Returning to an inner header decreases its own rank. A return to an
     outer header must instead discharge the outer continuation unchanged. -/
-theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report closed path lp}
-    (hf : fetch m l.pc = .jump dest) (ok : go dest l.header (l.facts ++ path) (l :: lp) = some report)
+theorem loop_sound {ticks S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report closed path lp}
+    (hf : fetch m l.pc = .jump dest) (ok : go 0 dest l.header (l.facts ++ path) (l :: lp) = .ok report)
     (hc : closeLoop l report = some closed) (new : lp.find? (·.pc == l.pc) = none)
     {u data k r again goal s} (v : Valid m p u)
     (st : State S m u data lp again (l.id+1) s path r) (entry : l.entryOK s)
-    (fit : closed.fits S.sites u again goal) : Good S m u data k l.pc r goal := by
+    (ec : (clock S.splitPhase lp ticks).entry l)
+    (fit : closed.fits S.sites u again goal) :
+    Good S m u data k l.pc r goal ((clock S.splitPhase lp ticks).count u) := by
   obtain ⟨_,start,first,_,uni⟩ := entry_sound v (st u.ghosts u.rounds (by simp) (by simp)).1 entry
+  have startCount : (clock S.splitPhase lp ticks).count u = S.start (r l.counter) := by
+    cases h : S.splitPhase
+    · simp [Evidence.start,h,clock,Clock.count]
+    simp [clock,Clock.entry,h] at ec
+    obtain ⟨⟨⟨rfl,rfl⟩,_⟩,he⟩ := ec
+    simp [clock,Clock.count,Evidence.start,h,first,he,Term.val,Term.eval]
+  rw [startCount]
   have apart : ∀ o ∈ lp, o.pc ≠ l.pc := by simpa using new
   unfold closeLoop at hc
   split at hc
@@ -614,7 +680,7 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
       rw [fit.2.1 _ rfl,Schedule.eval,uniform_val (uni ht),first]
     rw [whole]
     suffices run : ∀ regs : Regs, l.inv (regs l.counter) → l.cong u (regs l.counter) (r l.counter) →
-        (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good S m u data k l.pc regs (turns F (regs l.counter)) by
+        (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good S m u data k l.pc regs (turns F (regs l.counter)) (S.start (regs l.counter)) by
       exact run r start (fun _ _ => rfl) (by simp) k
     intro regs
     induction regs using (measure (fun regs : Regs => 2^32 - regs l.counter)).wf.induction with
@@ -624,6 +690,11 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
         (if regs l.counter < j ∧ j < 2^32 then turns F j else []) else again.turn q j⟩
       rw [turns]
       refine Good.next (rest := _) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩) ?_ rfl
+      have count : S.start (regs l.counter) =
+          (clock S.splitPhase (l :: lp) 0).count (u.turn l.pc (regs l.counter)) := by
+        simp [Evidence.start,clock,Clock.count,Input.turn,Nat.mod_eq_of_lt hi.1]
+      change Good _ _ _ _ _ _ _ _ (S.start (regs l.counter))
+      rw [count]
       refine ih ok (u := bindGhost (u.turn l.pc (regs l.counter)) l.id regs) (again := next)
         ⟨v.launch,v.cta,v.tid,v.threads,v.shared⟩ ?_ ?_
       · refine header_state v st entry hi hcong kept (fun o ho => by simp [apart o ho])
@@ -646,14 +717,23 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
       · rfl
       · exact fit.1 id (by simp [*])
     suffices run : ∀ regs : Regs, l.inv (regs l.counter) → l.cong u (regs l.counter) (r l.counter) →
-        (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good S m u data k l.pc regs goal by
+        (∀ d ∈ l.keep, regs d = r d) → ∀ k, Good S m u data k l.pc regs goal (S.start (regs l.counter)) by
       exact run r start (fun _ _ => rfl) (by simp) k
     intro regs
     induction regs using (measure (fun regs : Regs => 2^32 - regs l.counter)).wf.induction with
     | h regs recur =>
       intro hi hcong kept k
       refine Good.next (rest := goal) (by rw [hf,advance]) (by exact ⟨trivial,trivial⟩)
-        (Sound.next ih ok v ?_ fits) rfl
+        ?_ rfl
+      have off : S.splitPhase = false := by
+        cases he : S.splitPhase
+        · rfl
+        simp [Clock.entry,clock,he,ht] at ec
+      have count : S.start (regs l.counter) = (clock S.splitPhase (l :: lp) 0).count u := by
+        simp [off,Evidence.start,clock,Clock.count]
+      change Good _ _ _ _ _ _ _ _ (S.start (regs l.counter))
+      rw [count]
+      refine Sound.next ih ok v ?_ fits
       refine header_state (ρ := u.rounds) v st entry hi hcong kept (fun _ _ => rfl)
         (fun h => absurd h ht) (fun o _ ho r' => ?_) fun k' regs' lt hi' hc' hk => ?_
       · simp [Loop.goal,next,show o.id ≠ l.id by omega]
@@ -661,11 +741,11 @@ theorem loop_sound {S m p go} {l : Loop} (ih : Sound S m p l.id go) {dest report
         simp only [Loop.goal,ht,next,↓reduceIte,Bool.false_eq_true]
         exact recur regs' (by change 2^32 - _ < 2^32 - _; omega) hi' hc' hk k'
 
-theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable m) S.immutable n budget) := by
+theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable m) S.immutable S.splitPhase n budget) := by
   induction n generalizing budget with
-  | zero => intro pc s path lp report h; contradiction
+  | zero => intro ticks pc s path lp report h; contradiction
   | succ n ih =>
-    intro pc s path lp report ok u data k r again goal v st fit
+    intro ticks pc s path lp report ok u data k r again goal v st fit
     rw [checkWith] at ok
     dsimp only at ok
     split at ok <;> try contradiction
@@ -673,9 +753,12 @@ theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable 
     · rename_i l eq
       split at ok <;> try contradiction
       rename_i hk
-      cases Option.some.inj ok
+      have valid : l.backOK p path s := by simpa using hk
+      split at ok <;> try contradiction
+      rename_i bc
+      cases Except.ok.inj ok
       obtain ⟨hm,h,resume⟩ := st u.ghosts u.rounds (by simp) (by simp)
-      obtain ⟨keep,lt,hi,hc,shared⟩ := back_sound v hm h hk
+      obtain ⟨keep,lt,hi,hc,shared⟩ := back_sound v hm h valid
       have he : l.pc = pc := by simpa using List.find?_some eq
       have back : goal = l.goal again r := by
         unfold Loop.returned at fit
@@ -683,7 +766,19 @@ theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable 
         split at fit <;> rename_i ht <;> simp only [ht,↓reduceIte,Bool.false_eq_true]
         · rw [fit.2.1 _ rfl,Schedule.eval,shared ht]
         · exact fit.1 l.id (by simp)
-      rw [back,← he]
+      have count : (clock S.splitPhase lp ticks).count u = S.start (r l.counter) := by
+        cases flag : S.splitPhase
+        · simp [Evidence.start,flag,clock,Clock.count]
+        simp only [clock,Clock.back,flag,Bool.not_true,Bool.false_or,Bool.and_eq_true,beq_iff_eq] at bc
+        obtain ⟨⟨⟨head,rfl⟩,turn⟩,step⟩ := bc
+        have known := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
+          (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp valid).1).1).1).2
+        have val := congrArg (Term.val u) step
+        rw [narrow_val,← hm _ known,Nat.mod_eq_of_lt hi.1] at val
+        simp [clock,Clock.count,Evidence.start,flag,head]
+        simp only [Loop.index,turn,↓reduceIte,Term.val,Term.eval,Bin.eval] at val lt
+        omega
+      rw [back,count,← he]
       exact (resume l (List.mem_of_find?_eq_some eq)).2 k r lt hi keep hc
     · rename_i none_
       replace none_ := Option.eq_none_iff_forall_ne_some.mpr none_
@@ -695,8 +790,10 @@ theorem check_sound (S m p n budget) : Sound S m p n (checkWith m p (epochTable 
         rename_i entry
         simp only [Bool.and_eq_true,beq_iff_eq] at entry
         obtain ⟨⟨rfl,rfl⟩,entry⟩ := entry
-        obtain ⟨rep,hrep,closed⟩ := Option.bind_eq_some_iff.mp ok
-        exact loop_sound (ih _) hf hrep closed none_ v st entry fit
+        split at ok <;> try contradiction
+        rename_i ec
+        obtain ⟨rep,hrep,closed⟩ := verdict_bind.mp ok
+        exact loop_sound (ih _) hf hrep (result_ok.mp closed) none_ v st entry ec fit
       · exact inspect_sound ih ok v st fit
 
 end MallowCert.Ptx

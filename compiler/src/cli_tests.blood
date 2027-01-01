@@ -430,6 +430,70 @@ test "select builds isolated Lean-checked ELF and agrees with branched LRAT refe
     }
 }
 
+priv fn check_mix(bin: str, target: str, file: str, flags: Vec<str>, expected: u8) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let args: Vec<str> = ["check", "--certify-inproc", "--target", target.clone(), file.clone()]
+    for flag in flags { args.push(flag.clone()) }
+    run_cli(bin, args, expected)?
+}
+
+@timeout(ms: 90000)
+test "CLI says which procs Lean compared with their source and can require it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_cli_tv_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let bin = "$dir/mallow"
+        build_cli(bin)?
+        let help = run_cli(bin, ["--help"], 0)?
+        for flag in ["--tv-report", "--require-tv <proc>", "--require-tv-all"] { assert help.stdout.contains(flag) }
+        let mix = "$dir/mix.mlw"
+        std.sys.write_text(mix, "target x86_64, arm64, wasm32;\nexport proc add(a: u64, b: u64) -> u64 { return a + b; }\nexport proc half(x: f32) -> f32 { return x * 0.5; }\n")?
+        let plain = "$dir/plain.mlw"
+        std.sys.write_text(plain, "target x86_64, arm64; export proc add(a: u64, b: u64) -> u64 { return a + b; }")?
+
+        for (target, format, class, reason) in [
+            ("arm64", "macho", "floating point", "floating point")
+            ("arm64", "elf", "floating point", "floating point")
+            ("x86_64", "elf", "float type", "float type 'f32' (parameter 'x')")
+        ] {
+            let summary = "tv: compared 1/2 procs (skipped: 1 — $class: 1)\n"
+            let skipped = "  tv skipped: proc 'half', line 3: $reason\n"
+            let refusal = "Lean did not compare proc 'half' (line 3) with its source, which --require-tv"
+            let quiet = check_mix(bin, target, mix, [], 0)?
+            assert quiet.stdout.contains(summary) && !quiet.stdout.contains("tv skipped:")
+            let listed = check_mix(bin, target, mix, ["--tv-report"], 0)?
+            assert listed.stdout.contains("$summary$skipped  tv compared: proc 'add'\n")
+            assert check_mix(bin, target, mix, ["--require-tv", "half"], 1)?.stderr.contains("$refusal requires: $reason")
+            assert check_mix(bin, target, mix, ["--require-tv-all"], 1)?.stderr.contains("$refusal-all requires: $reason")
+            let open = check_mix(bin, target, mix, ["--assumptions"], 0)?
+            assert open.stdout.contains("assumptions: no unsafe or external code (0 trust boundaries)\nuncompared-tv: 1/2 procs in $mix ($class: 1): ")
+            let _ = check_mix(bin, target, mix, ["--require-tv", "add"], 0)?
+
+            // Nothing is written, and an older output stays as it was.
+            let dest = "$dir/$target.$format"
+            let requirements: Vec<Vec<str>> = [["--require-tv", "add", "--require-tv", "half"], ["--require-tv", "gone"], ["--require-tv-all"]]
+            for required in requirements {
+                let args: Vec<str> = ["--emit", format.clone(), "-o", dest.clone(), "--target", target.clone(), mix.clone()]
+                for a in required { args.push(a.clone()) }
+                let refused = isolated_build(bin, args, 1)?
+                assert refused.stderr.contains(if required.contains("gone") { "'gone'" } else { refusal }) && !std.sys.Fs.exists(dest)?
+            }
+            let built = isolated_build(bin, ["--emit", format.clone(), "-o", dest.clone(), "--tv-report", "--require-tv", "add", "--target", target.clone(), mix.clone()], 0)?
+            assert built.stderr.contains("$summary$skipped") && std.sys.Fs.exists(dest)?
+        }
+
+        for target in ["arm64", "x86_64"] {
+            let full = run_cli(bin, ["check", "--require-tv-all", "--assumptions", "--target", target.clone(), plain.clone()], 0)?
+            assert full.stdout.contains("tv: compared 1/1 procs\n") && !full.stdout.contains("uncompared-tv") && full.stdout.contains("assumptions: none")
+            let unrun = run_cli(bin, ["check", "--assumptions", "--target", target.clone(), plain.clone()], 0)?
+            assert unrun.stdout.contains("uncompared-tv: 1/1 procs in $plain: Lean did not run") && !unrun.stdout.contains("assumptions: none")
+        }
+        // Wasm has no comparison yet, so nothing there can meet a requirement.
+        assert run_cli(bin, ["check", "--require-tv", "add", "--target", "wasm32", mix.clone()], 1)?.stderr.contains("no comparison for wasm32 yet")
+    }
+}
+
 @timeout(ms: 90000)
 test "CLI embeds all four Lean targets and fails closed before publishing bytes" {
     provide { std.sys.Host } {
@@ -444,7 +508,8 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         let wait = run_cli(bin, ["check", "--assumptions", "../tests/corpus/c_ok.mlw"], 0)?
         assert wait.stdout.contains("io_reclaim assumes external completion") && !wait.stdout.contains("assumptions: none")
         let launch = run_cli(bin, ["check", "--assumptions", "--target", "ptx", "../tests/corpus/gpu_swiglu_f32x4.mlw"], 0)?
-        assert launch.stdout.contains("assumptions: none (0 trust boundaries)\nlaunch preconditions (3):")
+        assert launch.stdout.contains("assumptions: no unsafe or external code (0 trust boundaries)\nuncompared-tv: 1/1 procs in ../tests/corpus/gpu_swiglu_f32x4.mlw: Lean did not run, and has no comparison for ptx yet\nlaunch preconditions (3):")
+        assert !launch.stdout.contains("assumptions: none")
         assert launch.stdout.contains("requires_align16")
         let par = run_cli(bin, ["check", "--assumptions", "--certify-inproc", "../tests/corpus/par_bands.mlw"], 0)?
         assert par.stdout.contains("[ParExecutor]") && par.stdout.contains("mw_par_for_raster_band")

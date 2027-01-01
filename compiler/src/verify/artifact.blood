@@ -9,6 +9,7 @@ pub struct ArtifactInputs {
     pub tv: Vec<u8> = []
     pub object: Vec<u8>
     pub x86_stack_bound: u32 = 0
+    pub coverage: TvCoverageReport = TvCoverageReport {}
 }
 
 /// Root module first, followed by same-target workspace modules.
@@ -31,7 +32,7 @@ pub fn artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bo
             let (policy, cert, object, cfg) = mallow.emit.arm64_cfg_artifact(link_order(modules, root), if macho { .MachO64 } else { .Elf64 }) catch {
                 mallow.emit.ElfEmitError { message } => return .Err(message)
             }
-            .Ok(ArtifactInputs { target: .Arm64, policy, cert, object, tv: cfg.wire() })
+            .Ok(ArtifactInputs { target: .Arm64, policy, cert, object, tv: cfg.wire(), coverage: cfg.coverage.clone() })
         }
         .Wasm32 => match mallow.emit.emit_wasm_linked(link_order(modules, root)) {
             .Ok(a) => .Ok(ArtifactInputs { target: .Wasm32, policy: a.policy.clone(), cert: a.cert.clone(), object: a.wasm.clone() })
@@ -94,8 +95,8 @@ priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, herm
         .Ok(bytes) => bytes
         .Err(e) => return .Err(e.message)
     }
-    let tv = if alone { tv_wire(m.ir) } else { tv_workspace(modules, root) }
-    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, tv, object })
+    let (tv, coverage) = tv_covered(modules, root)
+    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, tv, object, coverage })
 }
 
 /// Have Lean check `bytes`, not the rebuilt object, against the source inputs.
@@ -183,12 +184,13 @@ pub fn check_with_cert(modules: Vec<WorkspaceModuleResult>, root: u64, cert: [u8
     if status is .Ok { .Ok(()) } else { .Err(mach_check_error(status)) }
 }
 
-pub fn certify_hermetic(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<u32, str> needs { MwCert } {
+/// The stack bound of the accepted object, and what the translation check covers.
+pub fn certify_hermetic(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<(u32, TvCoverageReport), str> needs { MwCert } {
     if certify_linked_ownership(modules, root) is .Err(reason) { return .Err(reason) }
     let a = match hermetic_inputs(modules, root) {
         .Ok(inputs) => inputs
         .Err(message) => return .Err(message)
     }
     if check_artifact(a, a.object) is .Err(message) { return .Err(message) }
-    .Ok(a.x86_stack_bound)
+    .Ok((a.x86_stack_bound, a.coverage.clone()))
 }

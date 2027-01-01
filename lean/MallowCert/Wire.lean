@@ -1,6 +1,7 @@
 import MallowCert.PolicyWire
 import MallowCert.Mach
 import MallowCert.Policy
+import MallowCert.X86.Infer
 
 namespace MallowCert
 
@@ -70,9 +71,9 @@ private def zmmSample : ByteArray := ByteArray.mk #[
    are u32 unless marked otherwise. Variable lists use u32 element counts.
    One count covers instructions and the per-PC certificate records. Each
    record starts with a tag: bit 0 marks an explicit invariant, bits 1 and 2
-   the fall-through and branch renamings. Without bit 0 the invariant is the
-   postcondition of the previous PC, which the decoder recomputes. Entry,
-   branch targets and PCs after a jump therefore need explicit states.
+   the fall-through and branch renamings. An entry alone with no hints
+   requests inference over the annotated CFG. In explicit certificates a
+   missing invariant is the fall-through postcondition of the previous PC.
    Like the text format, facts are prepended in encounter order, and caller
    slots and u32 intervals are shared implicit tails of every invariant. -/
 def certWireMagic : UInt32 := 0x3143574d
@@ -105,6 +106,7 @@ structure WireMachProc where
   totalStackBound : Nat
   rank : Nat
   result : RetBound
+  inferenceFailure : Option X86Infer.Failure := none
 
 /-- The safety projection of a body, with the summaries of its private callees. -/
 def bundleOf (names : Array String) (procs : List WireMachProc) (b : WireMachProc) : ProcBundle :=
@@ -380,8 +382,28 @@ private structure SparseProc where
 
 private def SparseProc.expand (names : Array String) (procs : List WireMachProc) (s : SparseProc) :
     Option WireMachProc := do
-  let invs ← expandInvs s.proc.cert.globals (bundleOf names procs s.proc).prog s.invs
-  return { s.proc with cert := { s.proc.cert with invs } }
+  let p := s.proc
+  let c := p.cert
+  let prog := (bundleOf names procs p).prog
+  let some entry ← s.invs[0]? | none
+  if (s.invs.all Option.isNone (start := 1)) && c.fallRens.all List.isEmpty &&
+      c.branchRens.all List.isEmpty then
+    match inferProcCert.propose c.maxRid c.globals entry c.callerArgs c.arrays prog with
+    | .error why =>
+      -- A well-framed but unprovable body must be rejected, not reported
+      -- as a parse error. An empty invariant array always fails checkEntry.
+      return { p with inferenceFailure := some why }
+    | .ok cert =>
+      -- As with the other proposed facts, checkLink verifies retention at
+      -- every return and policyMatches checks the exported effect.
+      let retained := if p.io && p.retained.isEmpty then
+        c.globals.filterMap fun g =>
+          if prog.zip cert.invs |>.any (fun (i, a) => i == .ret && !a.liveRegs.contains g.rid)
+          then some g.rid else none
+        else p.retained
+      return { p with cert, retained }
+  let invs ← expandInvs c.globals prog s.invs
+  return { p with cert := { c with invs } }
 
 private def bundle (names : Array String) : WireDecode SparseProc := do
   let name ← resolve names (← nat)
@@ -507,18 +529,18 @@ private def entry : List UInt8 := plainState 0 16
 private def ren (tgt src : UInt8) : List UInt8 := [1,0,0,0, tgt,0,0,0, src,0,0,0]
 
 #guard certifyWire (certBody 3 (inc ++ inc ++ [3,0]) (1 :: entry ++ [0, 0])) == 0
--- The entry state, a branch target and code after a return cannot be derived.
+-- Inference needs an entry and handles jumps and unreachable code.
 #guard certifyWire (certBody 1 [3,0] [0]) == 2
-#guard certifyWire (certBody 2 (jmp 1 ++ [3,0]) (1 :: entry ++ [0])) == 2
+#guard certifyWire (certBody 2 (jmp 1 ++ [3,0]) (1 :: entry ++ [0])) == 0
 #guard certifyWire (certBody 2 (jmp 1 ++ [3,0]) (1 :: entry ++ 1 :: entry)) == 0
-#guard certifyWire (certBody 2 [3,0,3,0] (1 :: entry ++ [0])) == 2
+#guard certifyWire (certBody 2 [3,0,3,0] (1 :: entry ++ [0])) == 0
 #guard certifyWire (certBody 2 (inc ++ [3,0]) (1 :: entry ++ [8])) == 2
 -- A stale explicit state is still checked, as is a branch out of the body.
 #guard certifyWire (certBody 2 (inc ++ [3,0]) (1 :: entry ++ 1 :: entry)) == 1
 #guard certifyWire (certBody 2 (inc ++ jmp 2) (1 :: entry ++ [0])) == 1
--- A loop needs a header state that both incoming edges imply.
+-- The entry cannot be weakened. An internal loop header can be inferred.
 #guard certifyWire (certBody 2 (inc ++ jmp 0) (1 :: entry ++ [0])) == 1
-#guard certifyWire (certBody 3 (inc ++ inc ++ jmp 1) (1 :: entry ++ [0, 0])) == 1
+#guard certifyWire (certBody 3 (inc ++ inc ++ jmp 1) (1 :: entry ++ [0, 0])) == 0
 #guard certifyWire (certBody 3 ([1,0] ++ inc ++ jmp 1)
   (3 :: entry ++ ren 16 0 ++ 1 :: plainState 16 17 ++ 4 :: ren 16 17)) == 0
 #guard certifyWire (certBody 3 ([1,0] ++ inc ++ jmp 1)

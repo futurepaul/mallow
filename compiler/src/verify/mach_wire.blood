@@ -1,4 +1,3 @@
-// Keep the interpreter's private certificate types inside mallow.emit.
 namespace mallow.emit
 
 // MWC1 v2. See MallowCert/Wire.lean for the layout and decoding limits.
@@ -42,7 +41,7 @@ priv fn encode_cert_module_wire(
         out.push(if pr.is_io { 1 } else { 0 })
         out.push(if pr.is_export { 1 } else { 0 })
         out.push(if b.transfers { 1 } else { 0 })
-        wire_ids(mut out, b.retained)
+        out.push_u32_le(0) // Lean derives retained globals from return states.
         out.push_u32_le(pr.local_stack_bytes)
         out.push_u32_le(b.total_stack)
         // The total stack bound is also the decreasing internal-call rank.
@@ -54,7 +53,7 @@ priv fn encode_cert_module_wire(
         for ca in pr.caller_args {
             out.push_u64_le(ca.off.to_u64())
             out.push_u32_le(ca.vid)
-            wire_cap(mut out, cert_entry_cap(ca.cap))
+            wire_cap(mut out, ca.cap)
             out.push(if ca.is_u32 { 1 } else { 0 })
         }
         out.push_u32_le(pr.stack_arrays.len().to_u32())
@@ -74,15 +73,9 @@ priv fn encode_cert_module_wire(
                 mallow.isa.encode_mach_insn(mut out, ins)
             }
         }
-        for pc in 0..insns.len() {
-            let fall = !b.fall[pc].is_empty()
-            let branch = !b.branch[pc].is_empty()
-            out.push((if b.explicit[pc] { 1u8 } else { 0u8 }) | (if fall { 2u8 } else { 0u8 }) | (if branch { 4u8 } else { 0u8 }))
-            if b.explicit[pc] { wire_inv(mut out, b.invs[pc]) }
-            if fall { wire_ren(mut out, b.fall[pc]) }
-            if branch { wire_ren(mut out, b.branch[pc]) }
-            if out.len() > 128 * 1024 * 1024 { fail CertError { message: "MWC1 exceeds 128 MiB" } }
-        }
+        out.push(1) // Explicit entry, no edge hints.
+        wire_entry(mut out, pr, b)
+        for _ in 1..insns.len() { out.push(0) }
         match b.result {
             .None => out.push(0)
             .AtMost(k) => { out.push(1); out.push_u64_le(k) }
@@ -91,11 +84,6 @@ priv fn encode_cert_module_wire(
     }
     if out.len() > 128 * 1024 * 1024 { fail CertError { message: "MWC1 exceeds 128 MiB" } }
     out
-}
-
-priv fn wire_ids(mut out: Vec<u8>, ids: Vec<u32>) {
-    out.push_u32_le(ids.len().to_u32())
-    for id in ids { out.push_u32_le(id) }
 }
 
 priv fn wire_global(mut out: Vec<u8>, g: X86Global) {
@@ -107,18 +95,17 @@ priv fn wire_global(mut out: Vec<u8>, g: X86Global) {
     out.push(if g.is_export { 1 } else { 0 })
 }
 
-priv fn wire_cap(mut out: Vec<u8>, cap: CertRegCap) {
+priv fn wire_cap(mut out: Vec<u8>, cap: X86EntryCap) {
     match cap {
         .Scalar => out.push(0)
-        .RawPtr => out.push(1)
-        .PtrRegion { rid, min_bytes, writable } => {
+        .Ptr { rid, min_bytes, writable } => {
             out.push(2)
             out.push_u32_le(rid)
             out.push_u32_le(min_bytes)
             out.push(if writable { 1 } else { 0 })
             out.push_u32_le(0)
         }
-        .SliceRegion { rid, len_val, elem_size, writable } => {
+        .Slice { rid, len_val, elem_size, writable } => {
             out.push(3)
             out.push_u32_le(rid)
             out.push_u32_le(len_val)
@@ -128,94 +115,44 @@ priv fn wire_cap(mut out: Vec<u8>, cap: CertRegCap) {
     }
 }
 
-priv fn wire_inv(mut out: Vec<u8>, inv: CertAbs) {
-    out.push_u64_le(inv.sp_delta.to_u64())
-    out.push_u32_le(inv.next_val)
-    if inv.rdx_sign_ext is .Some(w) {
-        out.push(1)
-        mallow.isa.write_mach_width(mut out, w)
-    } else {
-        out.push(0)
-    }
-    match inv.flags {
-        .None => out.push(0)
-        .CmpVals { w, lhs, rhs } => {
-            out.push(1)
-            mallow.isa.write_mach_width(mut out, w)
-            out.push_u32_le(lhs)
-            out.push_u32_le(rhs)
-        }
-        .CmpImm { w, lhs, imm } => {
-            out.push(2)
-            mallow.isa.write_mach_width(mut out, w)
-            out.push_u32_le(lhs)
-            out.push_u64_le(imm)
-        }
-    }
-    for id in inv.reg_vals { out.push_u32_le(id) }
-    for cap in inv.reg_caps { wire_cap(mut out, cap) }
-    out.push_u32_le(inv.ivs.len().to_u32())
-    for k in inv.ivs.keys_view() {
-        if inv.ivs.get_cloned(k) is .Some(iv) {
-            out.push_u32_le(k)
-            out.push_u64_le(iv.lo)
-            out.push_u64_le(iv.hi)
-        }
-    }
-    out.push_u32_le(inv.tnums.len().to_u32())
-    for k in inv.tnums.keys_view() {
-        if inv.tnums.get_cloned(k) is .Some(tn) {
-            out.push_u32_le(k)
-            out.push_u64_le(tn.value)
-            out.push_u64_le(tn.mask)
-        }
-    }
-    out.push_u32_le(inv.diffs.len().to_u32())
-    for d in inv.diffs {
-        out.push_u32_le(d.lhs)
-        out.push_u32_le(d.rhs)
-        out.push_u64_le(d.offset)
-    }
-    out.push_u32_le(inv.sums.len().to_u32())
-    for sm in inv.sums {
-        out.push_u32_le(sm.a)
-        out.push_u32_le(sm.b)
-        out.push_u32_le(sm.sum)
-    }
-    out.push_u32_le(inv.scaled.len().to_u32())
-    for sc in inv.scaled {
-        out.push_u32_le(sc.scaled)
-        out.push_u32_le(sc.idx)
-        out.push_u64_le(sc.stride)
-        out.push_u64_le(sc.extra)
-    }
-    wire_ids(mut out, inv.sext32)
-    out.push_u32_le(inv.mask_prefixes.len().to_u32())
-    for p in inv.mask_prefixes {
-        if p.k is .Some(k) {
-            out.push(1)
-            mallow.isa.write_mach_mask_reg(mut out, k)
-        } else { out.push(0) }
-        out.push_u32_le(p.vid)
-        out.push_u32_le(p.count)
-        out.push_u32_le(p.bits)
-    }
-    out.push_u32_le(inv.init_bytes)
-    wire_ids(mut out, inv.live_rids)
-    wire_ids(mut out, inv.pending)
-    // Includes the caller's initialized outgoing argument area at call PCs.
-    out.push_u32_le(inv.slots.len().to_u32())
-    for sl in inv.slots {
-        out.push_u64_le(sl.off.to_u64())
-        out.push_u32_le(sl.vid)
-        wire_cap(mut out, sl.cap)
+priv fn entry_region(mut live: Vec<u32>, cap: X86EntryCap) {
+    if cap is .Ptr { rid, .. } | .Slice { rid, .. } {
+        if !live.contains(rid) { live.push(rid) }
     }
 }
 
-priv fn wire_ren(mut out: Vec<u8>, ren: Vec<(u32, u32)>) {
-    out.push_u32_le(ren.len().to_u32())
-    for pair in ren {
-        out.push_u32_le(pair.0)
-        out.push_u32_le(pair.1)
+priv fn wire_entry(mut out: Vec<u8>, pr: X86Proc, b: ProcCert) {
+    out.push_u64_le(0) // spDelta
+    out.push_u32_le(16 + pr.caller_args.len().to_u32())
+    out.push(0) // No RDX sign extension
+    out.push(0) // No flags
+    for r in 0..16 { out.push_u32_le(r.to_u32()) }
+    let live: Vec<u32> = []
+    for g in b.globals { live.push(g.rid) }
+    for cap in pr.entry_caps {
+        wire_cap(mut out, cap)
+        entry_region(mut live, cap)
     }
+    for ca in pr.caller_args { entry_region(mut live, ca.cap) }
+    out.push_u32_le(b.bounds.len().to_u32())
+    for id in b.bounds.keys_view() {
+        if b.bounds.get_cloned(id) is .Some(iv) {
+            out.push_u32_le(id)
+            out.push_u64_le(iv.0)
+            out.push_u64_le(iv.1)
+        }
+    }
+    out.push_u32_le(0) // tnums
+    out.push_u32_le(b.orders.len().to_u32())
+    for d in b.orders {
+        out.push_u32_le(d.0)
+        out.push_u32_le(d.1)
+        out.push_u64_le(d.2)
+    }
+    // No sums, scales, sign extensions, mask prefixes or initialized frame.
+    for _ in 0..5 { out.push_u32_le(0) }
+    out.push_u32_le(live.len().to_u32())
+    for id in live { out.push_u32_le(id) }
+    out.push_u32_le(0) // pending
+    out.push_u32_le(0) // caller slots are implicit
 }

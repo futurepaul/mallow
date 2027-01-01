@@ -148,6 +148,33 @@ private def vec : VecMem := ⟨{ base := some .rdi }, .w128⟩
 #guard accepts (slice true) #[.cmpImm .w64 .rsi 2, .jcc .ltU 5,
   .cmpImm .w64 .rsi 0, .jcc .eq 4, .vecLoad false vec, .ret]
 
+-- i < len - 7 proves i + 8 cannot wrap. The second guard supplies
+-- the remaining eight bytes for the vector read.
+private def bytes : AbsState :=
+  { entry with liveRegs := [0], regCaps := fun r =>
+      if r == .rdi then .sliceRegion 0 Reg.rsi.toNat 1 false else .scalar }
+
+private def guardedVector (step : Int) : Array Insn := #[
+  .cmpImm .w64 .rsi 16, .jcc .ltU 11,
+  .movReg .w64 .rax .rsi, .aluImm .sub .w64 .rax 7,
+  .cmpReg .w64 .rcx .rax, .jcc .geU 11,
+  .movReg .w64 .rdx .rcx, .aluImm .add .w64 .rdx step,
+  .cmpReg .w64 .rdx .rax, .jcc .geU 11,
+  .vecLoad false ⟨{ base := some .rdi, index := some .rcx }, .w128⟩, .ret]
+
+#guard accepts bytes (guardedVector 8)
+#guard rejects bytes (guardedVector 7)
+#guard rejects bytes (guardedVector 9)
+
+-- The first incoming arm supplies an invalid sentinel. Once the second
+-- arm reaches the join, the guard must narrow the actual index.
+#guard accepts { entry with liveRegs := [0], regCaps := fun r =>
+    if r == .rdi then .ptrRegion 0 64 false [] else .scalar } #[
+  .movImm .w32 .rax (-1), .cmpImm .w64 .rcx 0, .jcc .eq 6,
+  .nop, .nop, .movReg .w32 .rax .rdx,
+  .cmpImm .w64 .rax 8, .jcc .geU 9,
+  .loadMem .w64 .rcx { cell with index := some .rax }, .ret]
+
 -- More writes than maxFacts should require only a small live set.
 #guard accepts entry ((Array.replicate (maxFacts + 1) (.movImm .w64 .rax 1)).push .ret)
   fun c => c.invs.all fun a => a.intervals.length <= 32 && a.tnums.length <= 32

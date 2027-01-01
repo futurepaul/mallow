@@ -107,36 +107,106 @@ theorem split_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
   have := Nat.mod_le ((env e ν x).toNat + (env e ν y).toNat) (2^64)
   omega
 
-/-- `x + y + n ≤ c` through a difference, constant bounds, or a checked W sum:
-    below 2^32 that is the X sum, and it carries the bound of an earlier guard. -/
-def sumOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
-  let hi := upper es x + upper es y
-  splitOK es c x y n || splitOK es c y x n || hi + n ≤ lower es c ||
-    (hi < 2^32 && x % 8 < 5 && y % 8 < 5 && y < diffBase && prove es (sumId x y) c n) ||
-    prove es x c (upper es y + n) || prove es y c (upper es x + n)
+/-- Each way of proving a sum bound carries its own justification. -/
+structure SumRule where
+  name : String
+  test : List DiffEdge → Nat → Nat → Nat → Nat → Bool
+  sound : ∀ {e : State} {ν : Nat → X} {es : List DiffEdge}, (∀ d ∈ es, d.holds (env e ν)) →
+    ∀ {c x y n : Nat}, test es c x y n = true →
+      (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat
 
-theorem sum_within {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y n : Nat}
-    (ok : sumOK es c x y n = true) : (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat := by
-  have ux := upper_sound h x
-  have uy := upper_sound h y
-  have lc := lower_sound h c
-  have wrap : (env e ν x + env e ν y).toNat ≤ (env e ν x).toNat + (env e ν y).toNat := by
-    rw [BitVec.toNat_add]; exact Nat.mod_le _ _
-  simp only [sumOK,Bool.or_eq_true,Bool.and_eq_true,decide_eq_true_eq] at ok
-  rcases ok with ((((ok | ok) | ok) | ⟨⟨⟨⟨small,kx⟩,ky⟩,ly⟩,ok⟩) | ok) | ok
-  · exact split_sound h ok
-  · rw [BitVec.add_comm]; exact split_sound h ok
-  · omega
-  · have le := prove_sound h ok
+private theorem sum_upper {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (x y : Nat) :
+    (env e ν x + env e ν y).toNat ≤ upper es x + upper es y := by
+  rw [BitVec.toNat_add]
+  exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add (upper_sound h x) (upper_sound h y))
+
+namespace SumRule
+
+def swap (rule : SumRule) : SumRule where
+  name := rule.name ++ " (swapped)"
+  test es c x y n := rule.test es c y x n
+  sound := by
+    intro e ν es h c x y n ok
+    rw [BitVec.add_comm]
+    exact rule.sound h ok
+
+def difference : SumRule where
+  name := "difference"
+  test := splitOK
+  sound := split_sound
+
+def constants : SumRule where
+  name := "constant bounds"
+  test es c x y n := upper es x + upper es y + n ≤ lower es c
+  sound := by
+    intro e ν es h c x y n ok
+    exact Nat.le_trans (Nat.add_le_add_right (sum_upper h x y) n)
+      (Nat.le_trans (of_decide_eq_true ok) (lower_sound h c))
+
+/-- A guard on the W sum applies to the X sum only when it fits in 32 bits. -/
+def wordSum : SumRule where
+  name := "checked W sum"
+  test es c x y n := upper es x + upper es y < 2^32 && x % 8 < 5 && y % 8 < 5 &&
+    y < diffBase && prove es (sumId x y) c n
+  sound := by
+    intro e ν es h c x y n ok
+    simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
+    obtain ⟨⟨⟨⟨small,kx⟩,ky⟩,ly⟩,ok⟩ := ok
+    have le := prove_sound h ok
     rw [env_sum kx ky ly] at le
+    have hi := Nat.lt_of_le_of_lt (sum_upper h x y) small
     have : clip .w32 (env e ν x + env e ν y) = env e ν x + env e ν y := by
       apply BitVec.eq_of_toNat_eq
       change (_ &&& 0xffffffff#64).toNat = _
       rw [BitVec.toNat_and]
-      exact (Nat.and_two_pow_sub_one_eq_mod _ 32).trans (Nat.mod_eq_of_lt (by omega))
+      exact (Nat.and_two_pow_sub_one_eq_mod _ 32).trans (Nat.mod_eq_of_lt hi)
     rwa [this] at le
-  · have := prove_sound h ok; omega
-  · have := prove_sound h ok; omega
+
+def offset : SumRule where
+  name := "bounded offset"
+  test es c x y n := prove es x c (upper es y + n)
+  sound := by
+    intro e ν es h c x y n ok
+    have := prove_sound h ok
+    have := upper_sound h y
+    rw [BitVec.toNat_add]
+    have := Nat.mod_le ((env e ν x).toNat + (env e ν y).toNat) (2^64)
+    omega
+
+end SumRule
+
+def sumRules : List SumRule :=
+  [.difference, .swap .difference, .constants, .wordSum, .offset, .swap .offset]
+
+def sumOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
+  sumRules.any (·.test es c x y n)
+
+theorem sum_within {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y n : Nat}
+    (ok : sumOK es c x y n = true) : (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat := by
+  obtain ⟨rule, _, accepted⟩ := List.any_eq_true.mp ok
+  exact rule.sound h accepted
+
+-- Each pair exercises one table entry at the exact limit and one past it.
+-- Difference in either order: 8 ≤ 24 and 16 + 2 ≤ (24 - 8), using symbol IDs.
+#guard sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 8 16 2
+#guard !sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 8 16 3
+#guard sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 16 8 2
+#guard !sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 16 8 3
+
+-- Constant bounds: two byte symbols each have upper bound 255.
+#guard sumOK [] (constId 512) 2 10 2
+#guard !sumOK [] (constId 512) 2 10 3
+
+-- W sum: adding zero to a full W register fits, adding one can wrap.
+#guard sumOK [⟨sumId 1 8,24,2⟩, ⟨8,constId 0,0⟩] 24 1 8 2
+#guard !sumOK [⟨sumId 1 8,24,2⟩, ⟨8,constId 0,0⟩] 24 1 8 3
+#guard !sumOK [⟨sumId 1 8,24,2⟩, ⟨8,constId 1,0⟩] 24 1 8 2
+
+-- Bounded offset in either order: a byte consumes 255 of the 257 units.
+#guard sumOK [⟨8,24,257⟩] 24 8 2 2
+#guard !sumOK [⟨8,24,257⟩] 24 8 2 3
+#guard sumOK [⟨8,24,257⟩] 24 2 8 2
+#guard !sumOK [⟨8,24,257⟩] 24 2 8 3
 
 /-- Index within a slice, or below the constant extent of a pointee. -/
 def elemOK (p : Arm64Policy) (es : List DiffEdge) (b low i k d n : Nat) (wr : Bool) : Bool :=
@@ -148,7 +218,6 @@ def elemOK (p : Arm64Policy) (es : List DiffEdge) (b low i k d n : Nat) (wr : Bo
    (p.ptrs.any fun l => b == l.base.id && (!wr || l.write) &&
      (upper es low + upper es i)*k + d + n ≤ l.size))
 
-set_option maxHeartbeats 900000 in
 theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     {b low i k d n wr} {x : X} (hx : x = env e ν b + (env e ν low + env e ν i) * BitVec.ofNat 64 k + BitVec.ofNat 64 d)
     {off : Nat} (ok : elemOK p a.edges b low i k (d+off) n wr = true) :
@@ -185,12 +254,7 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     exact perm (by simpa [hw] using write)
   · obtain ⟨hb,r,hm,rb,rl,live,free,perm⟩ := he.ptrs l hl
     have nowrap := (wf.2.2.2 r hm).1
-    have ul := upper_sound h.edges low
-    have ui := upper_sound h.edges i
-    have sum : (env e ν low + env e ν i).toNat ≤ upper a.edges low + upper a.edges i := by
-      rw [BitVec.toNat_add]
-      exact Nat.le_trans (Nat.mod_le _ _) (Nat.add_le_add ul ui)
-    have mul := Nat.mul_le_mul_right k sum
+    have mul := Nat.mul_le_mul_right k (sum_upper h.edges low i)
     rw [env_loc e ν hb,← rb] at hx ⊢
     have loc : x.toNat = r.base.toNat + (env e ν low + env e ν i).toNat * k + d := by
       rw [hx,BitVec.toNat_add,BitVec.toNat_add,BitVec.toNat_mul,BitVec.toNat_ofNat,
@@ -231,7 +295,6 @@ def place (p : Arm64Policy) (a : Abs) (base : R) (off n : Nat) (wr : Bool) : Opt
     | .addr b low i k d => if elemOK p a.edges b low i k (d+off) n wr then some .region else none
     | _ => none
 
-set_option maxHeartbeats 900000 in
 theorem addr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     {base off n wr pl} (ok : place p a base off n wr = some pl) :
     Span im a s ((s.read base).toNat + off) n wr pl := by
@@ -410,10 +473,7 @@ theorem index_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
       rw [rb] at resolve
       cases resolve
       have lim := (wf.2.2.2 r hr).1
-      have sum : (env e ν low + env e ν i).toNat ≤ upper a.edges low + upper a.edges i := by
-        rw [BitVec.toNat_add]
-        exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add (upper_sound h.edges low) (upper_sound h.edges i))
-      have bound := Nat.mul_le_mul_right k (Nat.add_le_add_right sum j)
+      have bound := Nat.mul_le_mul_right k (Nat.add_le_add_right (sum_upper h.edges low i) j)
       have le := Nat.le_mul_of_pos_right ((env e ν low + env e ν i).toNat + j) kpos
       have idx : (s.read m).toNat = (env e ν low + env e ν i).toNat + j := by
         rw [hm,BitVec.toNat_add,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (show j < 2^64 by omega)]

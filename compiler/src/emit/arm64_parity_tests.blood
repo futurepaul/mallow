@@ -404,3 +404,91 @@ test "arm64 parity NEON shifts and two-instruction ChaCha20 rotates certify and 
         let _ = std.sys.Process.run(run)?
     }
 }
+
+// arm64_code runs verify_allocation for both register banks. Check the
+// linked instructions as well as the safety and CFG-TV verdicts for both ABIs.
+priv fn arm_parity_shape(source: str, count: u64, self_moves: u64) needs { mallow.verify.MwCert } fails { ElfEmitError } {
+    arm_parity_verdict(source, "")?
+    let c = mallow.ir.compile_to_ir(source, .Some(.Arm64))
+    for darwin in [false, true] {
+        let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), darwin)
+        let insns = code.link()?
+        let moves = 0u64
+        for insn in insns {
+            if insn is .Mov { w: .W32, d, n } && d == n { moves += 1 }
+        }
+        assert moves == self_moves && insns.len() == count
+    }
+}
+
+test "arm64 parity eliminates only proven redundant W self moves" {
+    provide { mallow.verify.MwCert } {
+        let masked = "export proc f(x:u64) -> u64 { lease y:u64 = 123; return u64(u32(y & 4294967295)) * x; }"
+        arm_parity_shape(masked, 3, 0)?
+        for mask in ["1", "255", "65535"] {
+            arm_parity_shape(masked.replace("4294967295", mask), 4, 0)?
+        }
+        arm_parity_shape(masked.replace("123", "4294967297"), 5, 1)?
+        arm_parity_shape(masked.replace("* x", "+ x"), 3, 0)?
+        arm_parity_shape("export proc f(x:u64) -> u32 { return u32(x); }", 2, 1)?
+        arm_parity_shape("export proc f(x:u64) -> u64 { return u64(u32(x) + 1); }", 3, 0)?
+        // The explicit second cast needs a narrow term even after ADD W.
+        arm_parity_shape("export proc f(x:u64) -> u64 { return u64(u32(u64(u32(x) + 1))) + 2; }", 5, 1)?
+        // A successor imports z in its assigned home, no longer as a literal.
+        arm_parity_shape("""
+            export proc f(x:u64) -> u64 {
+                lease y:u64 = 123;
+                lease z:u64 = y & 4294967295;
+                if x > 0 { return z + x; }
+                return z;
+            }
+            """, 7, 0)?
+    }
+}
+
+test "arm64 parity coalesced branches fall through without empty jump blocks" {
+    provide { mallow.verify.MwCert } {
+        let source = """
+            export proc f(x:u64) -> u64 {
+                lease y:u64 = x;
+                if x > 0 { y += 2; } else { lease z:u64 = x; y = z; }
+                if y > 3 { y = y; } else { y += 4; }
+                return y;
+            }
+            """
+        arm_parity_verdict(source, "")?
+        let c = mallow.ir.compile_to_ir(source, .Some(.Arm64))
+        for darwin in [false, true] {
+            let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), darwin)
+            let insns = code.link()?
+            assert insns.len() == 7 && !insns.any({ i => i is .B { .. } })
+            assert code.block_pc[2] == code.block_pc[3] && code.block_pc[4] == code.block_pc[6]
+        }
+    }
+}
+
+test "arm64 parity shared continue paths retain one real backward step" {
+    provide { mallow.verify.MwCert } {
+        let source = """
+            export proc f(x:u64) -> u64 {
+                lease y:u64 = x;
+                while y > 0 {
+                    y -= 1;
+                    if y > 2 { continue; }
+                    if y == 1 { continue; }
+                }
+                return y;
+            }
+            """
+        arm_parity_verdict(source, "")?
+        let c = mallow.ir.compile_to_ir(source, .Some(.Arm64))
+        for darwin in [false, true] {
+            let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), darwin)
+            let insns = code.link()?
+            let latch = code.block_pc[4]
+            assert latch == code.block_pc[6] && latch == code.block_pc[7]
+            assert insns[latch.to_u64()] is .B { delta } && delta == (1u32 << 26) + code.block_pc[1] - latch
+            assert insns.len() == 10 && !insns.any({ i => i is .B { delta: 1 } })
+        }
+    }
+}

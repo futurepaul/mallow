@@ -358,23 +358,26 @@ private def badAfterRead := memoryWitness true (addressed 0 (.r 0) 4 0 ++
 #guard [guardedSync true false,guardedSync false false,guardedSync true true].all fun m =>
   structureOK m (strided 4) && structureOK m writableInput
 
+private theorem reject_of_no_report {m p} (h : (chosen m p).toOption.isNone = true) :
+    certify m p = false := by
+  unfold certify explore
+  rw [Option.isNone_iff_eq_none.mp h]
+  cases structureOK m p <;> rfl
+
 set_option maxRecDepth 8000 in
-set_option maxHeartbeats 4000000 in
 theorem reject_mutable_sync : certify (guardedSync true false) writableInput = false := by
-  unfold certify explore
-  cases structureOK (guardedSync true false) writableInput <;> decide +kernel
+  apply reject_of_no_report
+  decide +kernel
 
 set_option maxRecDepth 8000 in
-set_option maxHeartbeats 4000000 in
 theorem reject_lane_load_sync : certify (guardedSync false false) (strided 4) = false := by
-  unfold certify explore
-  cases structureOK (guardedSync false false) (strided 4) <;> decide +kernel
+  apply reject_of_no_report
+  decide +kernel
 
 set_option maxRecDepth 8000 in
-set_option maxHeartbeats 4000000 in
 theorem reject_lane_sync : certify (guardedSync true true) (strided 4) = false := by
-  unfold certify explore
-  cases structureOK (guardedSync true true) (strided 4) <;> decide +kernel
+  apply reject_of_no_report
+  decide +kernel
 
 private def race00Policy : PtxPolicy :=
   ⟨"race",64,[⟨"bins",true,"bins",2^31,4⟩,⟨"x",false,"x",2^31,4⟩],[]⟩
@@ -402,11 +405,11 @@ private def race00 : PtxModule :=
 #guard (analyze race00 race00Policy).isSome && (scatterIssue race00 race00Policy (tracked race00 race00Policy)).isSome
 
 set_option maxRecDepth 8000 in
-set_option maxHeartbeats 4000000 in
 theorem reject_00_race : certify race00 race00Policy = false := by
   unfold certify explore
-  cases structureOK race00 race00Policy <;> simp only [guard, Bool.false_eq_true,
-    ↓reduceIte, bind, Option.bind, Option.any, pure, failure] <;> decide +kernel
+  cases structureOK race00 race00Policy
+  · rfl
+  · decide +kernel
 
 open Lean in
 run_cmd do

@@ -704,7 +704,6 @@ private def videoFields (x : UInt32) (v : VideoTag) : Prop :=
 
 private instance (x v) : Decidable (videoFields x v) := by unfold videoFields; infer_instance
 
-set_option maxHeartbeats 4000000 in
 private theorem neonFields (op : Neon) (a : Lanes) (h : op.valid a = true) :
     videoFields (op.tagBits a) (.lanes op a) ∧ field 16 (op.tagBits a) = 0 := by
   revert h
@@ -724,7 +723,6 @@ private theorem extractFields (full : Bool) (k : BitVec 4) :
     videoFields x (.extract full k) ∧ field 16 x = 0 := by
   revert k; cases full <;> decide +kernel
 
-set_option maxHeartbeats 1500000 in
 theorem extract_roundtrip (full : Bool) (d n m : Arm64VReg) (k : BitVec 4)
     (h : (full || k.toNat < 8) = true) :
     decodeExtension (encodeArm64 (.extractV full d n m k)) = some (.extractV full d n m k) := by
@@ -738,7 +736,6 @@ theorem extract_roundtrip (full : Bool) (d n m : Arm64VReg) (k : BitVec 4)
     tag_or, field_or, vFields, Nat.zero_or, Nat.or_zero, ht,hq,h0,h5,h16,h2,h3,hc,hv,ite_false]
   rfl
 
-set_option maxHeartbeats 4000000 in
 private theorem shiftFields (op : VShift) (i : BitVec 7) :
     let x := op.opcode ||| (i.toNat.toUInt32 <<< 16)
     videoFields x (.shift op) ∧ imm7 x = i := by
@@ -752,12 +749,11 @@ private theorem imm7_regs (x : UInt32) (d n : Arm64VReg) :
     cases r <;> decide
   simp only [imm7,UInt32.toNat_or,Nat.shiftRight_or_distrib,lo,Nat.or_zero]
 
-set_option maxHeartbeats 1500000 in
 theorem shiftV_roundtrip (op : VShift) (d n : Arm64VReg) (i : BitVec 7)
     (h : op.valid i = true) :
     decodeExtension (encodeArm64 (.shiftV op d n i)) = some (.shiftV op d n i) := by
   apply Option.filter_eq_some_iff.mpr
-  refine ⟨?_, by simp [Arm64Insn.valid,h]⟩
+  refine ⟨?_, by simp only [Arm64Insn.valid,h,beq_self_eq_true,Bool.and_self]⟩
   suffices ∀ x, videoFields x (.shift op) ∧ imm7 x = i →
       candidate (x ||| d.code ||| (n.code <<< 5)) = some (.shiftV op d n i) from
     this _ (shiftFields op i)

@@ -1,0 +1,115 @@
+target x86_64(+avx2, +bmi2, +pclmulqdq);
+
+// RFC 4180 CSV quote-aware structural scanner (64 B/iter AVX2 + scalar tail).
+// Sets bit (i % 64) of `out_bits[i / 64]` iff `src[i]` is an unquoted ',' or '\n'.
+export proc csv_scan_structural(src: slice<u8>, out_bits: mut slice<u64>) -> u64
+ensures ret <= src.len
+{
+  if src.len == 0 {
+    return 0;
+  }
+  lease words: u64 = (src.len >> 6) + select((src.len & 63) != 0, 1, 0);
+  if out_bits.len < words {
+    return 0;
+  }
+
+  lease q32: u32 = 34;
+  lease c32: u32 = 44;
+  lease n32: u32 = 10;
+  lease all_ones: u64 = 18446744073709551615;
+
+  lease v_quote: v256;
+  lease v_comma: v256;
+  lease v_nl: v256;
+  lease v_ones: v128;
+  vmovd xmm (v_quote), q32;
+  vpbroadcastb v_quote, xmm (v_quote);
+  vmovd xmm (v_comma), c32;
+  vpbroadcastb v_comma, xmm (v_comma);
+  vmovd xmm (v_nl), n32;
+  vpbroadcastb v_nl, xmm (v_nl);
+  vmovq v_ones, all_ones;
+
+  lease d0: v256;
+  lease d1: v256;
+  lease q0: v256;
+  lease q1: v256;
+  lease s0: v256;
+  lease s1: v256;
+  lease t0: v256;
+  lease t1: v256;
+  lease vq: v128;
+
+  lease i: u64 = 0;
+  lease w: u64 = 0;
+  lease carry: u64 = 0;
+  lease total: u64 = 0;
+
+  if src.len >= 64 {
+    lease last64: u64 = src.len - 64;
+    while i <= last64 && w < out_bits.len {
+      vmovdqu d0, [src.ptr + i];
+      vmovdqu d1, [src.ptr + i + 32];
+
+      vpcmpeqb q0, d0, v_quote;
+      vpcmpeqb q1, d1, v_quote;
+      vpcmpeqb s0, d0, v_comma;
+      vpcmpeqb s1, d1, v_comma;
+      vpcmpeqb t0, d0, v_nl;
+      vpcmpeqb t1, d1, v_nl;
+      vpor s0, s0, t0;
+      vpor s1, s1, t1;
+
+      lease qml: u32 = 0;
+      lease qmh: u32 = 0;
+      lease sml: u32 = 0;
+      lease smh: u32 = 0;
+      vpmovmskb qml, q0;
+      vpmovmskb qmh, q1;
+      vpmovmskb sml, s0;
+      vpmovmskb smh, s1;
+
+      lease q_mask: u64 = u64(qml) | (u64(qmh) << 32);
+      lease s_mask: u64 = u64(sml) | (u64(smh) << 32);
+
+      // 1-instruction carryless multiply computes prefix-XOR across all 64 bytes.
+      vmovq vq, q_mask;
+      vpclmulqdq vq, vq, v_ones, 0;
+      lease in_quote: u64 = 0;
+      vmovq in_quote, vq;
+      in_quote = in_quote ^ carry;
+      carry = u64(i64(in_quote) >> 63);
+
+      lease active: u64 = s_mask & (~in_quote);
+      out_bits[w] = active;
+      lease cnt: u64 = 0;
+      popcnt cnt, active;
+      total += cnt;
+
+      i += 64;
+      w += 1;
+    }
+  }
+  vzeroupper;
+
+  // Scalar tail (0..63 bytes, zero over-reads).
+  if i < src.len && w < out_bits.len {
+    lease in_q: u64 = carry & 1;
+    lease bits: u64 = 0;
+    lease bit: u64 = 0;
+    while i < src.len {
+      lease b: u8 = src[i];
+      if b == 34 {
+        in_q = in_q ^ 1;
+      } else if in_q == 0 && (b == 44 || b == 10) {
+        bits = bits | (1 << bit);
+        total += 1;
+      }
+      bit += 1;
+      i += 1;
+    }
+    out_bits[w] = bits;
+  }
+
+  return min(total, src.len);
+}

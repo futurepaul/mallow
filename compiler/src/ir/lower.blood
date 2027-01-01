@@ -123,13 +123,17 @@ pub fn lower_module(
 
     let ir_procs: Vec<IrProc> = []
     let distinct_values: Map<str, DistinctValues> = Map.new()
+    // Keep one owned copy of the read-only inputs. Each fresh lowerer takes
+    // the context for its body and returns it before the next signature is added.
+    let module = m.clone()
+    let shared_env = env.clone()
     let view_procs: Vec<ViewProc> = []
     for pr in m.procs {
         if pr.kind is .Inline {
             continue
         }
         let proc_target: mallow.syntax.TargetArch = if pr.kind is .Gpu { .Ptx } else { target.model() }
-        let lowered_proc = lower_proc(m, env, idx, pr, proc_target, [], mut view_procs, mut distinct_values, mut diags)
+        let lowered_proc = lower_proc(mut module, mut shared_env, mut idx, pr, proc_target, [], mut view_procs, mut distinct_values, mut diags)
         ir_procs.push(move lowered_proc)
     }
     // Lowering a shared body can request further ones. Each name appears once.
@@ -146,7 +150,7 @@ pub fn lower_module(
             decl.name = sig.name.clone()
             decl.is_export = false
             idx.procs.push(move sig)
-            ir_procs.push(lower_proc(m, env, idx, decl, target.model(), view.shape, mut view_procs, mut distinct_values, mut diags))
+            ir_procs.push(lower_proc(mut module, mut shared_env, mut idx, decl, target.model(), view.shape, mut view_procs, mut distinct_values, mut diags))
             break
         }
     }
@@ -280,9 +284,9 @@ pub fn IrProc.fuel_reg(pr: IrProc) -> Option<u8> {
 }
 
 priv fn lower_proc(
-    m: mallow.syntax.Module,
-    env: mallow.syntax.ComptimeEnv,
-    idx: ModuleIndex,
+    mut m: mallow.syntax.Module,
+    mut env: mallow.syntax.ComptimeEnv,
+    mut idx: ModuleIndex,
     pr: mallow.syntax.ProcDecl,
     target: mallow.syntax.TargetArch,
     view_shape: Vec<ViewShape>,
@@ -294,9 +298,9 @@ priv fn lower_proc(
     let sig = idx.procs[sig_idx].clone()
 
     let lo = ProcLowerer {
-        index: idx.clone()
-        module: m.clone()
-        env: env.clone()
+        index: move idx
+        module: move m
+        env: move env
         proc_kind: pr.kind
         ret_ty: sig.ret_ty.clone()
         ret_distinct: sig.ret_distinct.clone()
@@ -416,6 +420,10 @@ priv fn lower_proc(
     if !lo.nominal.values.is_empty() || !lo.nominal.expressions.is_empty() {
         distinct_values.insert(pr.name.clone(), move lo.nominal)
     }
+
+    idx = move lo.index
+    m = move lo.module
+    env = move lo.env
 
     let aligned_frame = align_up_u32(lo.slot_offset, 16)
     IrProc {

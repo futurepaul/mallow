@@ -34,7 +34,7 @@ theorem restored (h : Holds im e ν a s) (ok : balanced a) : Preserved e s := by
     tracked slot at the bottom of the caller's frame. -/
 def argVal (a : Abs) : Loc → Value
   | .reg r => if r.code.toNat < 8 then a.reg r else .top
-  | .stack off => if off < 960 then (a.mem.lookup off).getD .top else .top
+  | .stack off => if off < callerLimit then (a.mem.lookup off).getD .top else .top
 
 -- Exact forwarding preserves the caller's physical region and its element
 -- count. The callee may ask for less than the caller holds, so a writable
@@ -127,7 +127,7 @@ theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
 /-- The callee may overwrite caller-saved registers, but no byte at or above
     the SP at the call. Initialized bytes, spilled slots and bounds remain. -/
 def afterCall (a : Abs) : Abs :=
-  {a with cmp := none, reg := fun r => if r ∈ savedX then a.reg r else if r = .xzr then .ref 256 else .top, init := a.init % 2^a.locals}
+  {a with cmp := none, reg := fun r => if r ∈ savedX then a.reg r else if r = .xzr then .ref Sym.zero else .top, init := a.init % 2^a.locals}
 
 def Returned (im : Image) (entry u : State) (shared : Nat → Bool := fun _ => false) : Prop :=
   Preserved entry u ∧ ReadOnly im entry u.bytes shared ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
@@ -195,15 +195,15 @@ theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
     · intro i hi; exact (same _ (by omega) (by omega)).1
 
 /-- A floor above a ceiling. No execution reaches such a state. -/
-def infeasible (es : List DiffEdge) : Bool := es.any fun d => match cval d.lhs with
+def infeasible (es : List SymEdge) : Bool := es.any fun d => match cval d.lhs with
   | some k => upper es d.rhs < k + d.offset
   | none => false
 
-theorem infeasible_sound {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (no : infeasible es = true) : False := by
+theorem infeasible_sound {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (no : infeasible es = true) : False := by
   obtain ⟨d,hd,no⟩ := List.any_eq_true.mp no
   have le := h d hd
   have top := upper_sound h d.rhs
-  unfold DiffEdge.holds at le
+  unfold SymEdge.holds at le
   split at no
   · rename_i k hk
     rw [cval_sound e ν hk] at le
@@ -390,17 +390,15 @@ private def locVal (a : Abs) : Loc → Value
   | .reg r => a.reg r
   | .stack o => (a.mem.lookup o).getD .top
 
-private def insertEdge (es : List DiffEdge) (d : DiffEdge) : List DiffEdge :=
+private def insertEdge (es : List SymEdge) (d : SymEdge) : List SymEdge :=
   if d.lhs == d.rhs || prove es d.lhs d.rhs d.offset then es else d :: es
 
-private def Value.mentions : Value → List Nat
+private def Value.mentions : Value → List Sym
   | .ref i | .plus i _ | .dataAddr _ i _ _ | .localAddr _ i _ _ => [i]
   | .addr b l i _ _ => [b,l,i]
   | .derived _ i j => [i,j]
   | .test (some (i,_,l)) _ => [i,l]
   | _ => []
-
-private def isGhost (i : Nat) : Bool := (i%8 < 4 || i%8 == 7) && ghost0 ≤ i/8
 
 /-- Eliminate ghosts no value mentions, keeping the bounds that pass through
     them, and store registers in a table. -/
@@ -410,16 +408,17 @@ private def compact (a : Abs) : Abs := Id.run do
   if a.edges.isEmpty then return {a with reg}
   let ids := tab.toList.flatMap Value.mentions ++ a.mem.flatMap (·.2.mentions) ++
     (match a.cmp with | some (i,_,l) => [i,l] | none => [])
-  let ids := ids ++ ids.flatMap fun i => if i%8 == 5 || i%8 == 6 then [i/8/diffBase,i/8%diffBase] else []
+  let ids := ids ++ ids.flatMap Sym.operands
   -- A live X name can carry an equality with its SXTW projection.
-  let ids := ids ++ ids.filterMap fun i => if i%8 == 0 then some (i+7) else none
+  let ids := ids ++ ids.filterMap fun i => if i.isFull then some (.sxtw i) else none
   let mut es := a.edges.eraseDups
-  let dead := ((es.flatMap fun d => [d.lhs,d.rhs]).eraseDups).filter fun i => isGhost i && !ids.contains i
+  let dead := (symbols es).eraseDups.filter fun i => i.isGhost && !ids.contains i
   for g in dead do
     -- Core elimination preserves constraints through dead intermediates.
     -- Limit fanout in inference. Closure rechecks every retained edge.
     if (es.countP (·.rhs == g)) * (es.countP (·.lhs == g)) ≤ 64 then
-      es := Core.DiffGraph.eliminate es g
+      let tab := g :: symbols es
+      es := (Core.DiffGraph.eliminate (es.map (SymEdge.encode tab)) 0).map (SymEdge.decode tab)
     else es := es.filter fun d => d.lhs != g && d.rhs != g
   return {a with reg, edges := es}
 
@@ -431,7 +430,7 @@ private def settle (a : Abs) : Abs := Id.run do
   for d in a.edges do
     if let some k := cval d.lhs then
       for (r,m) in reach a.edges d.lhs do
-        if (cval r).isNone && lower es r < k+m && prove a.edges (constId (k+m)) r 0 then es := ⟨constId (k+m),r,0⟩ :: es
+        if (cval r).isNone && lower es r < k+m && prove a.edges (Sym.const (k+m)) r 0 then es := ⟨Sym.const (k+m),r,0⟩ :: es
   return {a with edges := es}
 
 private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Abs) : Fix := Id.run do
@@ -448,13 +447,14 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
   -- Widening keeps old bounds only.
   let mut cands := if widen then b.edges else b.edges ++ a.edges
   if !new.isEmpty then
-    let anchors := ((a.edges ++ b.edges).flatMap fun d => [d.lhs,d.rhs]).eraseDups.filter fun i => i%8 != 4
+    let anchors := (symbols (a.edges ++ b.edges)).eraseDups.filter fun i => !i.isConst
     for (g,_) in new do
-      let hi := max (upper a.edges (8*g)) (upper b.edges (8*g))
-      let lo := min (lower a.edges (8*g)) (lower b.edges (8*g))
-      cands := (if hi < 2^64-1 then [⟨8*g,constId hi,0⟩] else []) ++ (if lo > 0 then [⟨constId lo,8*g,0⟩] else []) ++
-        cands ++ anchors.flatMap fun r => [⟨8*g,r,1⟩,⟨r,8*g,1⟩,⟨8*g,r,0⟩,⟨r,8*g,0⟩]
-  let both := fun (d : DiffEdge) => prove a.edges d.lhs d.rhs d.offset && prove b.edges d.lhs d.rhs d.offset
+      let id := Sym.ghost g
+      let hi := max (upper a.edges id) (upper b.edges id)
+      let lo := min (lower a.edges id) (lower b.edges id)
+      cands := (if hi < 2^64-1 then [⟨id,Sym.const hi,0⟩] else []) ++ (if lo > 0 then [⟨Sym.const lo,id,0⟩] else []) ++
+        cands ++ anchors.flatMap fun r => [⟨id,r,1⟩,⟨r,id,1⟩,⟨id,r,0⟩,⟨r,id,0⟩]
+  let both := fun (d : SymEdge) => prove a.edges d.lhs d.rhs d.offset && prove b.edges d.lhs d.rhs d.offset
   -- A bound implied through an edge that fails here must be stated directly,
   -- and a constant ceiling that grew falls back to a constant of the program.
   let failed := b.edges.filter (!both ·)
@@ -463,8 +463,8 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
   cands := cands ++ (through.eraseDups.flatMap fun l => (reach b.edges l).map fun m => ⟨l,m.1,m.2⟩) ++
     failed.filterMap fun d => if (cval d.rhs).isNone then none else
       let hi := max (upper a.edges d.lhs) (upper b.edges d.lhs)
-      (limits.find? (hi ≤ ·)).map fun k => ⟨d.lhs,constId k,0⟩
-  let mut es : List DiffEdge := []
+      (limits.find? (hi ≤ ·)).map fun k => ⟨d.lhs,Sym.const k,0⟩
+  let mut es : List SymEdge := []
   for d in cands do
     if both d then es := insertEdge es d
   let c : Abs := {b with
@@ -511,7 +511,7 @@ def inferGraph (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : G
   let mut full := tab
   for _ in [:8] do
     let mut pc := 0
-    for _ in [:128*n+128] do
+    for _ in [:128 * n + 128] do
       if pc ≥ n then break
       let arrivals := todo[pc]!
       todo := todo.set! pc []
@@ -578,10 +578,10 @@ def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run d
   let some (.addImm true .w64 .sp .sp frame) := code[pc]? | return false
   pc := pc+1
   for (off,size) in p.arrays do
-    if off % 8 != 0 || size == 0 || off + size > frame.toNat then return false
-    for i in [:(size+7)/8] do
+    if off % wordBytes != 0 || size == 0 || off + size > frame.toNat then return false
+    for i in [:(size + wordBytes - 1) / wordBytes] do
       let some (.mem (.str .w64) .xzr .sp (.scaled k)) := code[pc]? | return false
-      if pc ≥ p.stop || k.toNat * 8 != off + 8*i then return false
+      if pc ≥ p.stop || k.toNat * wordBytes != off + wordBytes * i then return false
       pc := pc+1
   return true
 

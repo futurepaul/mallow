@@ -158,72 +158,128 @@ def regs : List R := [.x0,.x1,.x2,.x3,.x4,.x5,.x6,.x7,.x8,.x9,.x10,.x11,
 
 theorem mem_regs (r : R) : r ∈ regs := by cases r <;> decide
 
-/-! Symbols. An atom is an entry register 0..30, zero 32, the entry SP 33, the
-    caller stack word at byte offset a-64 for 64 ≤ a < 1024, or a ghost bound
-    by the checker. An ID packs an atom and a kind: 0 full, 1 u32, 2 byte,
-    3 u16, 4 the constant a, 5 the difference of two IDs, 6 the zero-extended W sum of two IDs,
-    7 the sign-extended W register. -/
-def ghost0 : Nat := 1024
-def diffBase : Nat := 2^32
-def constId (n : Nat) : Nat := 8*n+4
-def diffId (hi lo : Nat) : Nat := 8*(hi*diffBase+lo)+5
-def sumId (i j : Nat) : Nat := 8*(i*diffBase+j)+6
+/-! Symbols are structural. Only the shared difference graph needs numeric
+    indices, allocated locally for a single graph operation below. -/
+inductive Atom where
+  | reg (index : Fin 31)
+  | zero
+  | sp
+  | caller (off : Nat)
+  | ghost (name : Nat)
+  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
+
+inductive Narrow where
+  | u32 | byte | u16
+  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
+
+def kindMask : Narrow → X
+  | .u32 => 0xffffffff
+  | .byte => 255
+  | .u16 => 65535
+
+inductive Sym where
+  | full (a : Atom)
+  | trunc (k : Narrow) (i : Sym)
+  | sxtw (i : Sym)
+  | const (n : Nat)
+  | diff (hi lo : Sym)
+  | sum (i j : Sym)
+  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
+
+/-- Preserve the inference numbering of the 64 ghost slots per PC. -/
+def ghostAt (pc k : Nat) : Nat := 1024 + pc*64 + k
+
+namespace Sym
+
+@[match_pattern] abbrev zero : Sym := .full .zero
+def sp : Sym := .full .sp
+def reg (i : Fin 31) : Sym := .full (.reg i)
+def caller (off : Nat) : Sym := .full (.caller off)
+def ghost (g : Nat) : Sym := .full (.ghost g)
+
+def entryReg? : Sym → Option (Fin 31)
+  | .full (.reg i) => some i
+  | _ => none
+
+def isFull (i : Sym) : Bool := i matches .full _
+def isSxtw (i : Sym) : Bool := i matches .sxtw _
+def isConst (i : Sym) : Bool := i matches .const _
+def isComposite (i : Sym) : Bool := i matches .diff .. | .sum ..
+def basic (i : Sym) : Bool := i matches .full _ | .trunc .. | .const _
+
+/-- Retain the checker's original inference budget for right operands.
+    This limit is independent of the identity and meaning of a symbol. -/
+def smallOperand : Sym → Bool
+  | .full (.ghost g) | .const g => g < 2^29
+  | .trunc _ i | .sxtw i => i.smallOperand
+  | .full _ => true
+  | .diff .. | .sum .. => false
+
+def canCombine (i j : Sym) : Bool := i.basic && j.basic && j.smallOperand
+
+/-- An inequality against a constant also admits a sign-extended operand. -/
+def canExclude (i : Sym) : Bool := (i.basic || i.isSxtw) && i.smallOperand
+
+def operands : Sym → List Sym
+  | .diff i j | .sum i j => [i,j]
+  | _ => []
+
+def isGhost : Sym → Bool
+  | .full (.ghost _) => true
+  | .trunc _ i | .sxtw i => i.isGhost
+  | _ => false
+
+end Sym
 
 /-- Caller stack arguments are read as little endian words. -/
 def word (bytes : Nat → UInt8) (p : Nat) : X := (loadBytes bytes p 8).truncate 64
 
-def atom (e : State) (ν : Nat → X) (a : Nat) : X :=
-  if a < 31 then e.read (regs[a]?.getD .xzr) else
-  if a = 32 then 0 else if a = 33 then e.sp else
-  if 64 ≤ a ∧ a < ghost0 then word e.bytes (e.sp.toNat + (a-64)) else ν a
+def atom (e : State) (ν : Nat → X) : Atom → X
+  | .reg i => e.read (regs[i.val]?.getD .xzr)
+  | .zero => 0
+  | .sp => e.sp
+  | .caller off => word e.bytes (e.sp.toNat + off)
+  | .ghost g => ν g
 
-def kindMask (k : Nat) : X :=
-  if k = 1 then 0xffffffff else if k = 2 then 255 else if k = 3 then 65535 else BitVec.allOnes 64
+def env (e : State) (ν : Nat → X) : Sym → X
+  | .full a => atom e ν a
+  | .trunc k i => env e ν i &&& kindMask k
+  | .sxtw i => extend (env e ν i) .sxtw
+  | .const n => BitVec.ofNat 64 n
+  | .diff hi lo => env e ν hi - env e ν lo
+  | .sum i j => clip .w32 (env e ν i + env e ν j)
 
-def plain (e : State) (ν : Nat → X) (i : Nat) : X :=
-  if i%8 = 4 then BitVec.ofNat 64 (i/8) else
-  if i%8 = 7 then extend (atom e ν (i/8)) .sxtw else atom e ν (i/8) &&& kindMask (i%8)
+theorem env_atom (e : State) (ν : Nat → X) (a : Atom) : env e ν (.full a) = atom e ν a := rfl
 
-def env (e : State) (ν : Nat → X) (i : Nat) : X :=
-  if i%8 = 5 then plain e ν (i/8/diffBase) - plain e ν (i/8%diffBase) else
-  if i%8 = 6 then clip .w32 (plain e ν (i/8/diffBase) + plain e ν (i/8%diffBase)) else plain e ν i
+theorem env_kind (e : State) (ν : Nat → X) (i : Sym) (k : Narrow) :
+    env e ν (.trunc k i) = env e ν i &&& kindMask k := rfl
 
-theorem env_atom (e : State) (ν : Nat → X) (a : Nat) : env e ν (8*a) = atom e ν a := by
-  have all (x : X) : x &&& 18446744073709551615#64 = x := BitVec.and_allOnes
-  simp [env,plain,kindMask,all]
-
-theorem env_kind (e : State) (ν : Nat → X) {i k : Nat} (hi : i%8 = 0) (hk : k < 4) :
-    env e ν (i+k) = env e ν i &&& kindMask k := by
-  have all (x : X) : x &&& kindMask 0 = x := BitVec.and_allOnes
-  simp [env,plain,show (i+k)%8 = k by omega,show (i+k)/8 = i/8 by omega,hi,all,
-    show k ≠ 4 by omega,show k ≠ 5 by omega,show k ≠ 6 by omega,show k ≠ 7 by omega]
-
-theorem env_sxtw (e : State) (ν : Nat → X) {i : Nat} (hi : i%8 = 0) :
-    env e ν (i+7) = extend (env e ν i) .sxtw := by
-  have all (x : X) : x &&& kindMask 0 = x := BitVec.and_allOnes
-  simp [env,plain,show (i+7)%8 = 7 by omega,show (i+7)/8 = i/8 by omega,hi,all]
+theorem env_sxtw (e : State) (ν : Nat → X) (i : Sym) :
+    env e ν (.sxtw i) = extend (env e ν i) .sxtw := rfl
 
 /-- A sign-extended word lies in one of two disjoint X intervals. -/
-theorem sxtw_range {e : State} {ν : Nat → X} {i : Nat} (hi : i%8 = 7) :
+theorem sxtw_range {e : State} {ν : Nat → X} {i : Sym} (hi : i.isSxtw = true) :
     (env e ν i).toNat < 2^31 ∨ 2^64 - 2^31 ≤ (env e ν i).toNat := by
-  let y := (atom e ν (i/8)).truncate 32
-  have eq : env e ν i = y.signExtend 64 := by simp [env,plain,hi]; rfl
+  cases i <;> try contradiction
+  rename_i i
+  let y := (env e ν i).truncate 32
+  have eq : env e ν (.sxtw i) = y.signExtend 64 := rfl
   rw [eq,BitVec.toNat_signExtend,BitVec.toNat_setWidth,BitVec.msb_eq_decide]
   have := y.isLt
   simp only [decide_eq_true_eq,Nat.mod_eq_of_lt (show y.toNat < 2^64 by omega)]
   split <;> omega
 
-def nonnegCap (i : Nat) := if i%8 = 7 then 2^31-1 else 2^63-1
-def negativeFloor (i : Nat) := if i%8 = 7 then 2^64-2^31 else 2^63
+def nonnegCap (i : Sym) := if i.isSxtw then 2^31-1 else 2^63-1
+def negativeFloor (i : Sym) := if i.isSxtw then 2^64-2^31 else 2^63
 
-theorem nonnegCap_sound {e : State} {ν : Nat → X} {i : Nat}
+theorem nonnegCap_sound {e : State} {ν : Nat → X} {i : Sym}
     (h : (env e ν i).toNat < 2^63) : (env e ν i).toNat ≤ nonnegCap i := by
   unfold nonnegCap
   split
   · have := sxtw_range (e := e) (ν := ν) (i := i) (by assumption); omega
   · omega
 
-theorem negativeFloor_sound {e : State} {ν : Nat → X} {i : Nat}
+theorem negativeFloor_sound {e : State} {ν : Nat → X} {i : Sym}
     (h : 2^63 ≤ (env e ν i).toNat) : negativeFloor i ≤ (env e ν i).toNat := by
   unfold negativeFloor
   split
@@ -231,69 +287,43 @@ theorem negativeFloor_sound {e : State} {ν : Nat → X} {i : Nat}
   · omega
 
 theorem env_const (e : State) (ν : Nat → X) (n : Nat) :
-    env e ν (constId n) = BitVec.ofNat 64 n := by
-  simp [env,plain,constId,show (8*n+4)%8 = 4 by omega,show (8*n+4)/8 = n by omega]
+    env e ν (.const n) = BitVec.ofNat 64 n := rfl
 
-theorem env_zero (e : State) (ν : Nat → X) : env e ν 256 = 0#64 := by
-  rw [show 256 = 8*32 from rfl,env_atom]; rfl
+theorem env_zero (e : State) (ν : Nat → X) : env e ν (.full .zero) = 0#64 := rfl
 
-theorem env_sp (e : State) (ν : Nat → X) : env e ν 264 = e.sp := by
-  rw [show 264 = 8*33 from rfl,env_atom]; rfl
+theorem env_sp (e : State) (ν : Nat → X) : env e ν .sp = e.sp := rfl
 
-theorem env_plain_diff {hi lo : Nat} (hh : hi%8 < 5) (hl : lo%8 < 5 ∨ lo%8 = 7) (hb : lo < diffBase) (e : State) (ν : Nat → X) :
-    env e ν (diffId hi lo) = env e ν hi - env e ν lo := by
-  unfold diffBase at hb
-  have a : (8*(hi*2^32+lo)+5)%8 = 5 := by omega
-  have b : (8*(hi*2^32+lo)+5)/8/2^32 = hi := by omega
-  have c : (8*(hi*2^32+lo)+5)/8%2^32 = lo := by omega
-  unfold diffId diffBase env
-  simp only [diffBase,a,b,c,show hi%8 ≠ 5 by omega,show lo%8 ≠ 5 by omega,
-    show hi%8 ≠ 6 by omega,show lo%8 ≠ 6 by omega,ite_true,ite_false]
+theorem env_plain_diff (e : State) (ν : Nat → X) (hi lo : Sym) :
+    env e ν (.diff hi lo) = env e ν hi - env e ν lo := rfl
 
-theorem env_diff {hi lo : Nat} (hh : hi%8 < 5) (hl : lo%8 < 5) (hb : lo < diffBase) (e : State) (ν : Nat → X) :
-    env e ν (diffId hi lo) = env e ν hi - env e ν lo :=
-  env_plain_diff hh (.inl hl) hb e ν
+theorem env_diff (e : State) (ν : Nat → X) (hi lo : Sym) :
+    env e ν (.diff hi lo) = env e ν hi - env e ν lo := env_plain_diff e ν hi lo
 
-theorem env_sum {i j : Nat} (hi : i%8 < 5) (hj : j%8 < 5) (hb : j < diffBase) (e : State) (ν : Nat → X) :
-    env e ν (sumId i j) = clip .w32 (env e ν i + env e ν j) := by
-  unfold diffBase at hb
-  unfold sumId diffBase env
-  simp [diffBase, show (8*(i*2^32+j)+6)%8 = 6 by omega,
-    show (8*(i*2^32+j)+6)/8/2^32 = i by omega, show (8*(i*2^32+j)+6)/8%2^32 = j by omega,
-    show i%8 ≠ 5 by omega,show j%8 ≠ 5 by omega,show i%8 ≠ 6 by omega,show j%8 ≠ 6 by omega]
+theorem env_sum (e : State) (ν : Nat → X) (i j : Sym) :
+    env e ν (.sum i j) = clip .w32 (env e ν i + env e ν j) := rfl
 
-/-- Rebind one ghost. IDs that do not mention it keep their value. -/
+/-- Rebind one ghost. Symbols that do not mention it keep their value. -/
 def upd (ν : Nat → X) (g : Nat) (x : X) : Nat → X := fun a => if a = g then x else ν a
 
-def uses (g i : Nat) : Bool :=
-  if i%8 = 5 ∨ i%8 = 6 then i/8/diffBase/8 == g || i/8%diffBase/8 == g else i%8 != 4 && i/8 == g
+def uses (g : Nat) : Sym → Bool
+  | .full a => a == .ghost g
+  | .trunc _ i | .sxtw i => uses g i
+  | .const _ => false
+  | .diff i j | .sum i j => uses g i || uses g j
 
-theorem atom_upd (e : State) (ν : Nat → X) {g a : Nat} (ne : a ≠ g) (x : X) :
+theorem atom_upd (e : State) (ν : Nat → X) {g : Nat} {a : Atom} (ne : a ≠ .ghost g) (x : X) :
     atom e (upd ν g x) a = atom e ν a := by
-  simp [atom,upd,ne]
+  cases a <;> simp_all [atom,upd]
 
-theorem env_upd (e : State) (ν : Nat → X) {g i : Nat} (h : uses g i = false) (x : X) :
+theorem env_upd (e : State) (ν : Nat → X) {g : Nat} {i : Sym} (h : uses g i = false) (x : X) :
     env e (upd ν g x) i = env e ν i := by
-  unfold uses at h
-  unfold env plain
-  split at h
-  · rename_i hk
-    simp only [Bool.or_eq_false_iff,beq_eq_false_iff_ne] at h
-    rcases hk with hk | hk <;> simp [hk,atom_upd e ν h.1,atom_upd e ν h.2]
-  · rename_i hk
-    simp only [not_or] at hk
-    simp only [hk.1,hk.2,ite_false]
-    split
-    · rfl
-    · rename_i hc
-      rw [atom_upd e ν (by simpa [hc] using h)]
+  induction i <;> simp only [uses,Bool.or_eq_false_iff,beq_eq_false_iff_ne] at h
+  case full => exact atom_upd e ν h x
+  all_goals simp_all [env]
 
-theorem env_ghost (e : State) (ν : Nat → X) {g : Nat} (h : ghost0 ≤ g) (x : X) :
-    env e (upd ν g x) (8*g) = x := by
-  unfold ghost0 at h
-  rw [env_atom]
-  simp [atom,upd,ghost0,show ¬g < 31 by omega,show g ≠ 32 by omega,show g ≠ 33 by omega,
-    show ¬g < 1024 by omega]
+theorem env_ghost (e : State) (ν : Nat → X) (g : Nat) (x : X) :
+    env e (upd ν g x) (.ghost g) = x := by
+  simp [Sym.ghost,env,atom,upd]
 
 /-- Where the ABI places one word of an argument at entry. -/
 inductive Loc where
@@ -301,15 +331,19 @@ inductive Loc where
   | stack (off : Nat)
   deriving DecidableEq
 
-def Arm64Reg.entryId (r : R) : Nat := 8*(if r = .xzr then 32 else r.code.toNat)
+def Arm64Reg.entryId (r : R) : Sym :=
+  if h : r.code.toNat < 31 then .reg ⟨_,h⟩ else if r = .xzr then .zero else .sp
 
-def Loc.id : Loc → Nat
+def Loc.id : Loc → Sym
   | .reg r => r.entryId
-  | .stack off => 8*(64+off)
+  | .stack off => .caller off
+
+/-- Byte offsets tracked by both caller and callee for stack arguments. -/
+def callerLimit : Nat := 960
 
 def Loc.ok : Loc → Prop
   | .reg r => r ≠ .sp
-  | .stack off => off < 960
+  | .stack off => off < callerLimit
 
 instance (l : Loc) : Decidable l.ok := by cases l <;> (unfold Loc.ok; infer_instance)
 
@@ -319,17 +353,12 @@ def Loc.read (e : State) : Loc → X
 
 theorem env_entry (e : State) (ν : Nat → X) (r : R) (h : r ≠ .sp) :
     env e ν r.entryId = e.read r := by
-  rw [Arm64Reg.entryId,env_atom]
-  cases r <;> first | rfl | contradiction
+  cases r <;> rfl
 
 theorem env_loc (e : State) (ν : Nat → X) {l : Loc} (h : l.ok) : env e ν l.id = l.read e := by
   cases l with
   | reg r => exact env_entry e ν r h
-  | stack off =>
-    unfold Loc.ok at h
-    rw [Loc.id,env_atom]
-    simp [atom,ghost0,Loc.read,show ¬64+off < 31 by omega,show 64+off ≠ 32 by omega,
-      show 64+off ≠ 33 by omega,show 64+off < 1024 by omega]
+  | stack _ => rfl
 
 structure Slice where
   base : Loc
@@ -426,16 +455,49 @@ structure Entry (p : Arm64Policy) (im : Image) (e : State) : Prop where
 
 /-! Difference constraints. The relaxation is shared with the x86 checker and
     stops once a pass adds nothing. Constants compare by value. -/
-def reachGo (es : List DiffEdge) : Nat → List (Nat × Nat) → List (Nat × Nat)
+structure SymEdge where
+  lhs : Sym
+  rhs : Sym
+  offset : Nat
+  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
+
+def SymEdge.holds (ρ : Sym → X) (d : SymEdge) : Prop :=
+  (ρ d.lhs).toNat + d.offset ≤ (ρ d.rhs).toNat
+
+/-- Intern only the symbols of the current graph. Repeated endpoints have
+    the same index. No bound on the size of a symbol is needed. -/
+def symbols (es : List SymEdge) : List Sym := es.flatMap fun d => [d.lhs,d.rhs]
+
+def symbolAt (tab : List Sym) (i : Nat) : Sym := tab[i]?.getD .zero
+
+theorem symbolAt_idxOf {tab : List Sym} {i : Sym} (h : i ∈ tab) :
+    symbolAt tab (tab.idxOf i) = i := by
+  have lt := List.idxOf_lt_length_of_mem h
+  simp [symbolAt,List.getElem?_eq_getElem lt,List.getElem_idxOf]
+
+def SymEdge.encode (tab : List Sym) (d : SymEdge) : DiffEdge :=
+  ⟨tab.idxOf d.lhs,tab.idxOf d.rhs,d.offset⟩
+
+def SymEdge.decode (tab : List Sym) (d : DiffEdge) : SymEdge :=
+  ⟨symbolAt tab d.lhs,symbolAt tab d.rhs,d.offset⟩
+
+theorem SymEdge.decode_encode (root : Sym) {es : List SymEdge} {d : SymEdge} (hd : d ∈ es) :
+    decode (root :: symbols es) (encode (root :: symbols es) d) = d := by
+  have hl : d.lhs ∈ symbols es := List.mem_flatMap.mpr ⟨d,hd,by simp⟩
+  have hr : d.rhs ∈ symbols es := List.mem_flatMap.mpr ⟨d,hd,by simp⟩
+  simp only [decode,encode,symbolAt_idxOf (List.mem_cons_of_mem root hl),
+    symbolAt_idxOf (List.mem_cons_of_mem root hr)]
+
+private def reachGo (es : List DiffEdge) : Nat → List (Nat × Nat) → List (Nat × Nat)
   | 0, best => best
   | n+1, best =>
     let next := relaxStep es best
     if next.length == best.length then best else reachGo es n next
 
-def reach (es : List DiffEdge) (l : Nat) : List (Nat × Nat) := reachGo es 16 [(l,0)]
+private def reachIds (es : List DiffEdge) (l : Nat) : List (Nat × Nat) := reachGo es 16 [(l,0)]
 
-theorem reach_sound {ρ : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds ρ) (l : Nat) :
-    ∀ m ∈ reach es l, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
+private theorem reachIds_sound {ρ : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds ρ) (l : Nat) :
+    ∀ m ∈ reachIds es l, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
   have go : ∀ n best, (∀ m ∈ best, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat) →
       ∀ m ∈ reachGo es n best, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
     intro n
@@ -449,31 +511,42 @@ theorem reach_sound {ρ : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.h
       · exact ih _ (relaxStep_sound ρ l es h best hb)
   exact go 16 _ (by simp)
 
-def cval (i : Nat) : Option Nat :=
-  if i%8 = 4 then some (i/8 % 2^64) else if i = 256 then some 0 else none
+def reach (es : List SymEdge) (l : Sym) : List (Sym × Nat) :=
+  let tab := l :: symbols es
+  (reachIds (es.map (SymEdge.encode tab)) 0).map fun m => (symbolAt tab m.1,m.2)
 
-theorem cval_sound (e : State) (ν : Nat → X) {i n : Nat} (h : cval i = some n) : (env e ν i).toNat = n := by
+theorem reach_sound {ρ : Sym → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds ρ) (l : Sym) :
+    ∀ m ∈ reach es l, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
+  let tab := l :: symbols es
+  have edges : ∀ d ∈ es.map (SymEdge.encode tab), d.holds (ρ ∘ symbolAt tab) := by
+    intro d hd
+    obtain ⟨d,mem,rfl⟩ := List.mem_map.mp hd
+    change (SymEdge.decode tab (SymEdge.encode tab d)).holds ρ
+    rw [SymEdge.decode_encode l mem]
+    exact h d mem
+  intro m hm
+  obtain ⟨m,mem,rfl⟩ := List.mem_map.mp hm
+  exact reachIds_sound edges 0 m mem
+
+def cval : Sym → Option Nat
+  | .const n => some (n % 2^64)
+  | .zero => some 0
+  | _ => none
+
+theorem cval_sound (e : State) (ν : Nat → X) {i : Sym} {n : Nat} (h : cval i = some n) :
+    (env e ν i).toNat = n := by
   unfold cval at h
-  split at h
-  · rename_i hi
-    simp at h
-    simp [env,plain,hi,h]
-  · split at h
-    · rename_i hi
-      subst i
-      simp at h
-      rw [env_zero,← h]; rfl
-    · contradiction
+  split at h <;> cases h <;> rfl
 
 /-- A constant below an ID, from its own value or a direct edge. -/
-def lower (es : List DiffEdge) (r : Nat) : Nat :=
+def lower (es : List SymEdge) (r : Sym) : Nat :=
   es.foldl (fun b d => match cval d.lhs with
     | some c => if d.rhs = r then max b (c+d.offset) else b
     | none => b) ((cval r).getD 0)
 
-theorem lower_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (r : Nat) :
+theorem lower_sound {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (r : Sym) :
     lower es r ≤ (env e ν r).toNat := by
-  have go : ∀ (es : List DiffEdge) (b : Nat), (∀ d ∈ es, d.holds (env e ν)) → b ≤ (env e ν r).toNat →
+  have go : ∀ (es : List SymEdge) (b : Nat), (∀ d ∈ es, d.holds (env e ν)) → b ≤ (env e ν r).toNat →
       es.foldl (fun b d => match cval d.lhs with
         | some c => if d.rhs = r then max b (c+d.offset) else b
         | none => b) b ≤ (env e ν r).toNat := by
@@ -484,7 +557,7 @@ theorem lower_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
       intro b h hb
       refine ih _ (fun d hd => h d (List.mem_cons_of_mem _ hd)) ?_
       have hd := h d List.mem_cons_self
-      unfold DiffEdge.holds at hd
+      unfold SymEdge.holds at hd
       dsimp only
       split
       · rename_i c hc
@@ -499,21 +572,21 @@ theorem lower_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
   | some c => simp [cval_sound e ν hc]
 
 /-- `prove es l r n` derives l + n ≤ r. -/
-def proveVia (es : List DiffEdge) (l r n : Nat) : Bool :=
+def proveVia (es : List SymEdge) (l r : Sym) (n : Nat) : Bool :=
   let low := lower es r
   (reach es l).any fun m => (m.1 == r && n ≤ m.2) || match cval m.1 with
     | some c => c + n ≤ low + m.2
     | none => false
 
 /-- A constant may also start from any bound that begins with a constant. -/
-def prove (es : List DiffEdge) (l r n : Nat) : Bool :=
+def prove (es : List SymEdge) (l r : Sym) (n : Nat) : Bool :=
   proveVia es l r n || match cval l with
     | some c => es.any fun d => match cval d.lhs with
       | some k => d.lhs != l && (reach es d.lhs).any fun m => m.1 == r && c + n ≤ k + m.2
       | none => false
     | none => false
 
-theorem proveVia_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {l r n : Nat}
+theorem proveVia_sound {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {l r : Sym} {n : Nat}
     (ok : proveVia es l r n = true) : (env e ν l).toNat + n ≤ (env e ν r).toNat := by
   simp only [proveVia,List.any_eq_true,Bool.or_eq_true,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
   obtain ⟨m,hm,⟨rfl,le⟩ | ok⟩ := ok
@@ -527,7 +600,7 @@ theorem proveVia_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : �
       omega
     · contradiction
 
-theorem prove_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {l r n : Nat}
+theorem prove_sound {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {l r : Sym} {n : Nat}
     (ok : prove es l r n = true) : (env e ν l).toNat + n ≤ (env e ν r).toNat := by
   simp only [prove,Bool.or_eq_true] at ok
   rcases ok with ok | ok
@@ -546,26 +619,24 @@ theorem prove_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
       · contradiction
     · contradiction
 
-def kindCap (i : Nat) : Nat :=
-  if i%8 = 1 ∨ i%8 = 6 then 2^32-1 else if i%8 = 2 then 255 else if i%8 = 3 then 65535 else 2^64-1
+def kindCap : Sym → Nat
+  | .trunc k _ => (kindMask k).toNat
+  | .sum .. => 2^32-1
+  | _ => 2^64-1
 
-theorem kindCap_sound (e : State) (ν : Nat → X) (i : Nat) : (env e ν i).toNat ≤ kindCap i := by
-  unfold kindCap
-  split
-  · rename_i h; rcases h with h | h <;> simp [env,plain,h,kindMask,clip] <;> exact Nat.and_le_right
-  split
-  · rename_i h; simp only [env,plain,h,kindMask]; simp; exact Nat.and_le_right
-  split
-  · rename_i h; simp only [env,plain,h,kindMask]; simp; exact Nat.and_le_right
-  · have := (env e ν i).isLt; omega
+theorem kindCap_sound (e : State) (ν : Nat → X) (i : Sym) : (env e ν i).toNat ≤ kindCap i := by
+  have max := (env e ν i).isLt
+  cases i <;> simp only [kindCap] <;> try omega
+  · rw [env_kind,BitVec.toNat_and]; exact Nat.and_le_right
+  · rw [env_sum]; simp [clip]; exact Nat.and_le_right
 
 /-- Greatest value an ID can take, from its kind, constants and edges. -/
-def upper (es : List DiffEdge) (i : Nat) : Nat :=
+def upper (es : List SymEdge) (i : Sym) : Nat :=
   (reach es i).foldl (fun b m => min b ((cval m.1).getD (kindCap m.1) - m.2)) (2^64-1)
 
-theorem upper_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (i : Nat) :
+theorem upper_sound {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (i : Sym) :
     (env e ν i).toNat ≤ upper es i := by
-  have go : ∀ (ms : List (Nat × Nat)) (b : Nat), (∀ m ∈ ms, (env e ν i).toNat + m.2 ≤ (env e ν m.1).toNat) →
+  have go : ∀ (ms : List (Sym × Nat)) (b : Nat), (∀ m ∈ ms, (env e ν i).toNat + m.2 ≤ (env e ν m.1).toNat) →
       (env e ν i).toNat ≤ b →
       (env e ν i).toNat ≤ ms.foldl (fun b m => min b ((cval m.1).getD (kindCap m.1) - m.2)) b := by
     intro ms
@@ -582,7 +653,7 @@ theorem upper_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
       | some c => exact Nat.le_of_eq (cval_sound e ν hc)
   exact go _ _ (reach_sound h i) (by have := (env e ν i).isLt; omega)
 
-def CmpDen (ρ : Nat → X) (f : NZCV) : Option (Nat × X × Nat) → Prop
+def CmpDen (ρ : Sym → X) (f : NZCV) : Option (Sym × X × Sym) → Prop
   | none => True
   | some (i,k,l) => f = flags .w64 false (ρ i + k) (ρ l)
 
@@ -600,40 +671,40 @@ def Derived.den (x y z : X) : Derived → Prop
 inductive Value where
   | top
   | signedWord
-  | ref (id : Nat)
+  | ref (id : Sym)
   | lit (v : X)
-  | plus (id : Nat) (k : X)
-  | addr (base low index stride disp : Nat)
-  | localAddr (depth index shift disp : Nat)
+  | plus (id : Sym) (k : X)
+  | addr (base low index : Sym) (stride disp : Nat)
+  | localAddr (depth : Nat) (index : Sym) (shift disp : Nat)
   | page (name : String)
-  | dataAddr (name : String) (index shift disp : Nat)
-  | test (cmp : Option (Nat × X × Nat)) (c : Arm64Cond)
+  | dataAddr (name : String) (index : Sym) (shift disp : Nat)
+  | test (cmp : Option (Sym × X × Sym)) (c : Arm64Cond)
   | bits (iv : Interval) (tn : Tnum)
-  | derived (op : Derived) (i j : Nat)
+  | derived (op : Derived) (i j : Sym)
   deriving DecidableEq
 
-def Value.den (im : Image) (ρ : Nat → X) (x : X) : Value → Prop
+def Value.den (im : Image) (ρ : Sym → X) (x : X) : Value → Prop
   | .top => True
   | .signedWord => x = extend x .sxtw
   | .ref i => x = ρ i
   | .lit v => x = v
   | .plus i k => x = ρ i + k
   | .addr b l i k d => x = ρ b + (ρ l + ρ i) * BitVec.ofNat 64 k + BitVec.ofNat 64 d
-  | .localAddr depth i k d => x = ρ 264 - BitVec.ofNat 64 depth + (ρ i <<< k) + BitVec.ofNat 64 d
+  | .localAddr depth i k d => x = ρ .sp - BitVec.ofNat 64 depth + (ρ i <<< k) + BitVec.ofNat 64 d
   | .page name => ∃ v, im.resolve name = some v ∧ x = v &&& 0xfffffffffffff000
   | .dataAddr name i k d => ∃ v, im.resolve name = some v ∧ x = v + (ρ i <<< k) + BitVec.ofNat 64 d
   | .test cmp c => ∃ f, CmpDen ρ f cmp ∧ x = if f.holds c then 1 else 0
   | .bits iv tn => iv.contains x ∧ tn.contains x
   | .derived op i j => op.den x (ρ i) (ρ j)
 
-def cmpFree (g : Nat) : Option (Nat × X × Nat) → Bool
+def cmpFree (g : Nat) : Option (Sym × X × Sym) → Bool
   | none => true
   | some (i,_,l) => !uses g i && !uses g l
 
 /-- A value whose symbols do not mention ghost `g`. -/
 def Value.free (g : Nat) : Value → Bool
   | .ref i | .plus i _ | .dataAddr _ i _ _ => !uses g i
-  | .localAddr _ i _ _ => !uses g i && !uses g 264
+  | .localAddr _ i _ _ => !uses g i
   | .addr b l i _ _ => !uses g b && !uses g l && !uses g i
   | .test cmp _ => cmpFree g cmp
   | .derived _ i j => !uses g i && !uses g j
@@ -653,7 +724,7 @@ theorem den_upd {im : Image} {e : State} {ν : Nat → X} {g : Nat} {v : Value} 
   · simpa only [Value.den,env_upd e ν h] using hv
   · simpa only [Value.den,env_upd e ν h] using hv
   · simpa only [Value.den,env_upd e ν h.1.1,env_upd e ν h.1.2,env_upd e ν h.2] using hv
-  · simpa only [Value.den,env_upd e ν h.1,env_upd e ν h.2] using hv
+  · simpa only [Value.den,env_sp,env_upd e ν h] using hv
   · simpa only [Value.den,env_upd e ν h] using hv
   · obtain ⟨f,hf,eq⟩ := hv
     exact ⟨f,cmp_upd h x hf,eq⟩
@@ -663,8 +734,8 @@ theorem den_upd {im : Image} {e : State} {ν : Nat → X} {g : Nat} {v : Value} 
     eight-byte frame slot to the word stored there. -/
 structure Abs where
   reg : R → Value := fun r => .ref r.entryId
-  cmp : Option (Nat × X × Nat) := none
-  edges : List DiffEdge := []
+  cmp : Option (Sym × X × Sym) := none
+  edges : List SymEdge := []
   pairs : List (R × R) := []
   locals : Nat := 0
   init : Nat := 0

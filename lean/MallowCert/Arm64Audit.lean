@@ -31,6 +31,16 @@ namespace MallowCert.Arm64
 #print axioms Cfg.unpack_pack
 #print axioms Cfg.lift_ok
 
+-- A large right operand must never change the identity of the left one,
+-- including when the two symbols pass through the shared graph.
+#guard (let x := Sym.diff (.reg 0) (.ghost (2^32))
+        let y := Sym.diff (.reg 1) (.reg 0)
+        let es : List SymEdge := [⟨x,.sp,1⟩,⟨.sp,.caller 0,2⟩]
+        prove es x (.caller 0) 3 && !prove es y (.caller 0) 3)
+#guard Sym.caller callerLimit != Sym.ghost (ghostAt 0 0)
+#guard uses 3 (.sum (.reg 0) (.sxtw (.ghost 3)))
+#guard !uses 3 (.diff (.const 3) (.trunc .byte (.reg 3)))
+
 section CfgRegression
 open Core.CfgTv
 set_option maxRecDepth 12000
@@ -557,7 +567,8 @@ run_cmd do
   for (name,got,good) in checks do
     unless got == good do throwError m!"{name}: expected {good}"
   -- Only a floor strictly above a ceiling rules a state out.
-  let between := fun (lo hi : Nat) => infeasible [⟨constId lo,8*ghost0,0⟩,⟨8*ghost0,constId hi,0⟩]
+  let g := Sym.ghost (ghostAt 0 0)
+  let between := fun (lo hi : Nat) => infeasible [⟨.const lo,g,0⟩,⟨g,.const hi,0⟩]
   unless between 2 1 && !between 1 1 && !between 0 1 && !infeasible [] do throwError "infeasible states"
   logInfo m!"Bounds of guards, selects and sums: {checks.length} bodies decided as expected"
 

@@ -103,7 +103,7 @@ priv fn usage_text() -> str {
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
+          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -119,6 +119,10 @@ priv fn usage_text() -> str {
         to charge a u64 argument once per loop iteration and return zero on exhaustion.
 
         Safe x86_64 and arm64 builds default to Lean-verified ELF64 at <input-stem>.o.
+        For certified ELF and Mach-O objects, --assumptions prints workspace totals and
+        trust boundaries. TV counts cover the linked object. --c-header writes the
+        root C interface for the selected target. --c-abi-asm writes bindgen's ELF-style
+        fingerprint assembly even for Mach-O. Both match bindgen --c for the same ABI.
         Use --emit staticlib or -o lib.a for an archive with the object and its ABI fingerprints.
         Use --emit macho for arm64 Mach-O. Wasm and PTX output also require Lean verification.
         Use --emit gas or -o file.s for assembly. Object output refuses unsafe code by default.
@@ -171,11 +175,11 @@ priv fn usage_text() -> str {
 
 /// `uncompared` says which procedures Lean did not compare with their source.
 /// Trusting those to compute the right value is an assumption too.
-priv fn print_assumptions(trust: Vec<str>, uncompared: Vec<str>, launch: Vec<str>) needs { std.sys.Stdio } {
+priv fn print_assumptions(trust: Vec<str>, uncompared: Vec<str>, launch: Vec<str>, partial_tv: bool = false) needs { std.sys.Stdio } {
     if !trust.is_empty() {
         write_stdout("assumptions (${trust.len()}):\n")
         for a in trust { write_stdout("  - $a\n") }
-    } else if uncompared.is_empty() {
+    } else if uncompared.is_empty() && !partial_tv {
         write_stdout("assumptions: none (0 trust boundaries)\n")
     } else {
         write_stdout("assumptions: no unsafe or external code (0 trust boundaries)\n")
@@ -184,6 +188,24 @@ priv fn print_assumptions(trust: Vec<str>, uncompared: Vec<str>, launch: Vec<str
     if !launch.is_empty() {
         write_stdout("launch preconditions (${launch.len()}):\n")
         for a in launch { write_stdout("  - $a\n") }
+    }
+}
+
+priv fn print_workspace(ws: mallow.verify.WorkspaceReport, max_stack: u32, show_assumptions: bool, uncompared: Vec<str>, partial_tv: bool = false)
+    needs { std.sys.Stdio } {
+    write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B)\n")
+    if show_assumptions {
+        // Workspace resolution reports only unresolved externs. Discard
+        // provisional per-module notes, including imported exports.
+        let resolved: Vec<str> = []
+        for a in ws.assumptions {
+            if !a.contains(": [ExternProc] extern proc ") { resolved.push(a.clone()) }
+        }
+        let launch: Vec<str> = []
+        for m in ws.modules {
+            for req in m.verify_report.launch_preconditions { launch.push("${m.path}: $req") }
+        }
+        print_assumptions(resolved, uncompared, launch, partial_tv)
     }
 }
 
@@ -1047,20 +1069,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 report_emit_stats(m.ir, m.module_id)
             }
         }
-        write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B)\n")
-        if show_assumptions {
-            // Workspace resolution reports only unresolved externs. Discard
-            // provisional per-module notes, including imported exports.
-            let resolved: Vec<str> = []
-            for a in ws.assumptions {
-                if !a.contains(": [ExternProc] extern proc ") { resolved.push(a.clone()) }
-            }
-            let launch: Vec<str> = []
-            for m in ws.modules {
-                for req in m.verify_report.launch_preconditions { launch.push("${m.path}: $req") }
-            }
-            print_assumptions(resolved, uncompared, launch)
-        }
+        print_workspace(ws, max_stack, show_assumptions, uncompared)
         for cm in ws.cert_messages {
             write_stdout("$cm\n")
         }
@@ -1350,6 +1359,31 @@ priv fn build_with_unsafe(modules: Vec<mallow.verify.WorkspaceModuleResult>, pat
     0
 }
 
+priv struct BuildExtras {
+    assumptions: bool = false
+    header: str = ""
+    asm_path: str = ""
+}
+
+// Called only after Lean and the requested TV checks accepted the linked object.
+priv fn BuildExtras.finish(extra: BuildExtras, ws: mallow.verify.WorkspaceReport, path: str,
+    coverage: mallow.verify.TvCoverageReport, max_stack: u32) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let ir = ws.modules[0].ir
+    if !extra.header.is_empty() {
+        let name = module_stem(path)
+        if !write_artifact(extra.header, mallow.emit.generate_c_header(ir, name)) { return 1 }
+        if !extra.asm_path.is_empty() && !write_artifact(extra.asm_path, mallow.emit.emit_abi_fingerprint_asm(ir, name)) { return 1 }
+    }
+    if extra.assumptions {
+        // Only check certifies every module as a root. Leave individual TV
+        // decisions to the linked object's report, including on arm64 where
+        // imports can contain procedures absent from the object.
+        let partial_tv = !coverage.skipped.is_empty() || coverage.total() < ws.total_procs.to_u64()
+        print_workspace(ws, max_stack, true, [], partial_tv)
+    }
+    0
+}
+
 priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verify.MwCert, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let deny_unsafe = false
     let hermetic = false
@@ -1358,6 +1392,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let out_path: str = ""
     let emit_kind: str = ""
     let cert_path: str = ""
+    let extra = BuildExtras {}
     let emit_stats = false
     let tv = TvFlags {}
     let target_override: Option<mallow.syntax.TargetArch> = .None
@@ -1376,6 +1411,17 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             deny_unsafe = true
         } else if a == "--allow-unsafe" {
             allow_unsafe = true
+        } else if a == "--assumptions" {
+            extra.assumptions = true
+        } else if a == "--c-header" || a == "--c-abi-asm" {
+            if i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("-") {
+                std.sys.Stdio.eprintln("error: $a requires an output path")
+                return 2
+            }
+            if a == "--c-header" { extra.header = args[i + 1].clone() }
+            else { extra.asm_path = args[i + 1].clone() }
+            i += 2
+            continue
         } else if a == "--emit-stats" {
             emit_stats = true
         } else if a == "--timings" {
@@ -1439,7 +1485,11 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
+        return 2
+    }
+    if !extra.asm_path.is_empty() && extra.header.is_empty() {
+        std.sys.Stdio.eprintln("error: --c-abi-asm requires --c-header")
         return 2
     }
     if hermetic && allow_unsafe {
@@ -1517,6 +1567,20 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error[E0701]: arm64 output requires safe procedures; '$path' or its imports contain unsafe code that Lean cannot certify")
         return 1
     }
+    if extra.assumptions || !extra.header.is_empty() {
+        if (eff_emit != "elf" && eff_emit != "macho") || (allow_unsafe && has_unsafe) {
+            std.sys.Stdio.eprintln("error: --assumptions and --c-header require a fully certified ELF or Mach-O object")
+            return 2
+        }
+        let dest = if out_path.is_empty() { object_path(path) } else { out_path.clone() }
+        let outputs: Set<str> = Set.new()
+        for output in [dest, cert_path.clone(), extra.header.clone(), extra.asm_path.clone()] {
+            if !output.is_empty() && !outputs.insert(std.path.normalize(output)) {
+                std.sys.Stdio.eprintln("error: multiple build outputs name the same file '$output'")
+                return 2
+            }
+        }
+    }
     if allow_unsafe && has_unsafe {
         if !cert_path.is_empty() {
             std.sys.Stdio.eprintln("error[E0701]: --emit-cert requires safe procedures; no certificate covers '$path' with its unsafe code")
@@ -1574,7 +1638,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         if !write_binary(dest, made.object) { return 1 }
         write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${made.object.len()} bytes)\n")
         if !cert_path.is_empty() { write_stdout("ok: emitted MWC1 certificate -> $cert_path (${made.cert.len()} bytes)\n") }
-        return 0
+        return extra.finish(ws, path, made.coverage, if hermetic { made.x86_stack_bound } else { ws.max_stack_bytes })
     }
     let text: str = if !(ir.target is .X86_64) && !is_text {
         let linked = mallow.verify.link_order(ws.modules, 0)
@@ -1609,7 +1673,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 }
                 if !write_binary(dest, bytes) { return 1 }
                 write_stdout("ok: emitted Lean-verified $summary\n")
-                return 0
+                return extra.finish(ws, path, coverage, ws.max_stack_bytes)
             }
             .Ptx(ptx) => ptx
         }
@@ -1672,7 +1736,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             let dest = if out_path.is_empty() { object_path(path) } else { out_path }
             if !write_binary(dest, bytes) { return 1 }
             write_stdout("ok: emitted Lean-verified x86_64 ELF64 -> $dest (${bytes.len()} bytes)\n")
-            return 0
+            return extra.finish(ws, path, checked.coverage, ws.max_stack_bytes)
         }
         mallow.emit.emit_gas(xm)
     }

@@ -27,17 +27,128 @@ priv struct X86CfgSource {
     first_global: Option<u32> = .None
 }
 
+// SysV assigns scalar floats independently of integer words. Project
+// both sides of every substitution, retaining each fat handle in order.
+priv fn x86_cfg_values(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>) -> Vec<u32> {
+    cfg_values(pr, vals.filter { v => !pr.vals[v.idx.to_u64()].ty.is_float() })
+}
+
+// An FP edge may transport a private spill word. Give a crossing its
+// own block so a conditional edge observes the transfer only when taken.
+// The PC is a cut hint. Core checks arrival and both edge substitutions.
+priv fn x86_cfg_edge(mut out: Vec<u8>, b: X86ProcBuilder, e: mallow.ir.IrEdge,
+    mut extra: Vec<Vec<u8>>, after_true: bool) fails { ElfEmitError } {
+    let pr = b.pr
+    if b.fp_scratch.is_empty() { cfg_edge(mut out, pr, e)?; return }
+    let params = pr.blocks[e.to.idx.to_u64()].params
+    let ps = x86_cfg_values(pr, params)
+    let args = x86_cfg_values(pr, e.args)
+    require_encoding(params.len() == e.args.len() && ps.len() == args.len(), "x86 CFG-TV edge arity in '${pr.name}'")?
+    let transfers: Vec<(bool, u32)> = []
+    for i in 0..params.len() {
+        let d = params[i].idx
+        let a = e.args[i].idx
+        if !pr.vals[d.to_u64()].ty.is_float() { continue }
+        let src_slot = b.homes[a.to_u64()].primary is .FrameSlot(_)
+        if b.homes[d.to_u64()].primary is .FrameSlot(_) {
+            ps.push(d * 2)
+            // The unused auxiliary ID receives the MOVQ reply, avoiding
+            // any overwrite of a source argument during parallel moves.
+            args.push(if src_slot { a * 2 } else { d * 2 + 1 })
+            if !src_slot { transfers.push((true, d * 2 + 1)) }
+        } else if src_slot { transfers.push((false, a * 2)) }
+    }
+    let edge: Vec<u8> = []
+    edge.push_u32_le(e.to.idx)
+    edge.push_u32_le(ps.len().to_u32())
+    for i in 0..ps.len() {
+        edge.push_u32_le(ps[i])
+        edge.push_u32_le(args[i])
+    }
+    if transfers.is_empty() { for byte in edge { out.push(byte) }; return }
+    let block = pr.blocks[e.from.idx.to_u64()]
+    let pc = if block.op_len == 0 { b.block_start_pc[e.from.idx.to_u64()] }
+        else { b.op_end_pc[(block.op_start + block.op_len - 1).to_u64()] }
+    if e.kind is .CondTrue(_) | .CondFalse(_) {
+        for k in pc.to_u64()..b.insns.len() {
+            if (after_true && b.insns[k] is .Jmp { .. }) || (!after_true && b.insns[k] is .Jcc { .. }) {
+                pc = k.to_u32() + 1
+                break
+            }
+        }
+    }
+    out.push_u32_le(pr.blocks.len().to_u32() + extra.len().to_u32())
+    out.push_u32_le(0)
+    let row: Vec<u8> = []
+    row.push_u32_le(pc)
+    row.push_u32_le(0)
+    row.push_u32_le(transfers.len().to_u32())
+    for (spill, id) in transfers {
+        row.push_u32_le(pc)
+        row.push(if spill { 26 } else { 25 })
+        row.push_u32_le(id)
+        if spill { row.push(8) }
+    }
+    row.push(2)
+    for byte in edge { row.push(byte) }
+    extra.push(move row)
+}
+
+priv fn x86_cfg_fp_slots(b: X86ProcBuilder, vals: Vec<mallow.ir.ValId>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for v in vals {
+        if b.pr.vals[v.idx.to_u64()].ty.is_float() && b.homes[v.idx.to_u64()].primary is .FrameSlot(_) {
+            ids.push(v.idx * 2)
+        }
+    }
+    ids
+}
+
+// XMM-to-XMM copies are silent. A register permutation with no free
+// destination saves one word in a GPR, then moves that same word back.
+// Schedule only the FP bank here. The GPR moves cannot block an XMM.
+priv fn x86_cfg_fp_args(b: X86ProcBuilder, args: Vec<mallow.ir.ValId>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if !args.any({ a => b.pr.vals[a.idx.to_u64()].ty.is_float() }) { return ids }
+    let locs = mallow.ir.abi_place_params(.SysvX64, sysv_call_shapes(b.pr, args))
+    let moves: Vec<(u32, u32, u32)> = []
+    for i in 0..args.len() {
+        if locs[i].primary is .FpReg(dst) {
+            let v = args[i].idx
+            let src = if b.homes[v.to_u64()].primary is .Xmm(r) { r.reg.number().to_u32() } else { 32u32 }
+            if src != dst.to_u32() { moves.push((src, dst.to_u32(), v * 2)) }
+        }
+    }
+    while !moves.is_empty() {
+        let ready: Option<(u32, u32, u32)> = .None
+        for m in moves {
+            if !moves.any({ other => other.0 == m.1 }) { ready = .Some(m); break }
+        }
+        let m = ready ?? moves[0]
+        if ready.is_none() { ids.push(b.pr.vals.len().to_u32() * 2) }
+        else if m.0 == 32 { ids.push(m.2) }
+        moves = moves.filter { other => other.1 != m.1 }
+    }
+    ids
+}
+
 priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> u8 {
     let pr = b.pr
     if pr.kind is .Unsafe || pr.has_unsafe_block { return 1 }
     if pr.fuel_reg().is_some() { return 2 }
     if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
     if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
-    if pr.vals.any({ v => v.ty.is_float() || v.ty is .Prim(.U32x4) }) { return 5 }
-    if cfg_values(pr, pr.abi_params.map { p => p.val }).len() > 256 { return 6 }
+    if pr.vals.any({ v => v.ty is .Prim(.F16 | .F32x4 | .U32x4) }) { return 5 }
+    // Overflow XMM arguments share the outgoing stack area with GPR
+    // words. Dropping one would shift every subsequent scalar offset.
+    if pr.abi_params.any({ p => p.ty.is_float() && p.loc is .StackArg(_) }) { return 11 }
+    if x86_cfg_values(pr, pr.abi_params.map { p => p.val }).len() > 256 { return 6 }
     for oi in 0..pr.ops.len() {
         match pr.ops[oi] {
-            .Call { args, .. } => if cfg_values(pr, args).len() > 256 { return 6 }
+            .Call { args, .. } => {
+                if x86_cfg_values(pr, args).len() > 256 { return 6 }
+                if args.filter({ v => pr.vals[v.idx.to_u64()].ty.is_float() }).len() > 8 { return 11 }
+            }
             .CheckAssert { is_static, .. } => if !is_static && !dead[oi] { return 3 }
             .SimdLoad { .. } | .SimdStore { .. } | .SimdPure { .. }
             | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } => {}
@@ -83,6 +194,30 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
     match op {
         // PREFETCHT0 projects to NOP in the concrete machine.
         .CheckAssert { .. } | .SimdLoad { mnemonic: "prefetcht0", .. } => out.push(0)
+        .Const { dst, float_text, ty, .. } => {
+            if !ty.is_float() { cfg_op(mut out, b.index, b.pr, op, .None, 0)?; return }
+            let .Some(bits) = mallow.ir.float_bits(float_text, ty) else { fail ElfEmitError { message: "invalid x86 float literal" } }
+            out.push(1)
+            out.push_u32_le(dst.idx * 2)
+            out.push_u64_le(bits)
+        }
+        .StoreSlice { base, index, val, elem_size } => {
+            if !b.pr.vals[val.idx.to_u64()].ty.is_float() {
+                cfg_op(mut out, b.index, b.pr, op, .None, 0)?
+                return
+            }
+            out.push(30)
+            for v in [val, base, index] { out.push_u32_le(v.idx * 2) }
+            out.push(elem_size.to_u8())
+            out.push_u32_le(elem_size)
+            out.push_u32_le(0)
+        }
+        .SimdFromGpr { mnemonic: "vbroadcastss", src, .. } | .Return { value: .Some(src) } => {
+            if b.pr.vals[src.idx.to_u64()].ty.is_float() && b.homes[src.idx.to_u64()].primary is .FrameSlot(_) {
+                out.push(29)
+                out.push_u32_le(src.idx * 2)
+            } else { out.push(0) }
+        }
         .Cast { dst, src, .. } => {
             // Store-only truncation is performed by the narrow store.
             out.push(if b.store_only_cast[dst.idx.to_u64()] { 18 } else { 3 })
@@ -130,16 +265,36 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
                 if field_size == 0 { 4 } else { field_size }, stride, field_offset)
         }
         .Call { dst, callee, args } => {
-            let words = cfg_values(b.pr, args)
+            let words = x86_cfg_values(b.pr, args)
             if is_inline_math(b.index, callee) {
                 let .Some(d) = dst else { fail ElfEmitError { message: "x86 CFG-TV missing intrinsic result" } }
+                if args.len() == 1 {
+                    out.push(match callee {
+                        "f32_from_bits" | "f64_from_bits" => 31
+                        "f32_to_bits" | "f64_to_bits" => 32
+                        "sqrt" => 33
+                        "floor" | "ceil" => 35
+                        "trunc" => 36
+                        _ => fail ElfEmitError { message: "x86 CFG-TV unexpected intrinsic '$callee'" }
+                    })
+                    out.push_u32_le(d.idx * 2)
+                    out.push_u32_le(args[0].idx * 2)
+                    return
+                }
+                if b.pr.vals[d.idx.to_u64()].ty.is_float() {
+                    out.push(if callee == "min" { 11 } else { 12 })
+                    for v in [d, args[0], args[1]] { out.push_u32_le(v.idx * 2) }
+                    return
+                }
                 require_encoding(words.len() == 2, "x86 CFG-TV unexpected intrinsic '$callee'")?
                 out.push(match callee { "mulhi" => 10, "min" => 11, "max" => 12, "min_u64" => 19, _ => 20 })
                 out.push_u32_le(d.idx * 2)
                 for w in words { out.push_u32_le(w) }
             } else {
-                out.push(9)
-                out.push_u32_le(if dst is .Some(v) && !cfg_vector(b.pr, v) { v.idx * 2 } else { std.u32.MAX })
+                let reloads = x86_cfg_fp_args(b, args)
+                if reloads.is_empty() { out.push(9) } else { out.push(34); cfg_ids(mut out, reloads) }
+                out.push_u32_le(if dst is .Some(v) && !cfg_vector(b.pr, v)
+                    && (!b.pr.vals[v.idx.to_u64()].ty.is_float() || b.homes[v.idx.to_u64()].primary is .FrameSlot(_)) { v.idx * 2 } else { std.u32.MAX })
                 cfg_name(mut out, callee)
                 cfg_ids(mut out, words)
             }
@@ -155,13 +310,18 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
     let out: Vec<u8> = []
     out.push_u32_le(pr.vals.len().to_u32() * 2)
     for i in 0..pr.vals.len() {
-        out.push(cfg_type(pr.vals[i].ty))
+        let ty = pr.vals[i].ty
+        out.push(if ty is .Prim(.F32) { 9 } else if ty is .Prim(.F64) { 10 } else { cfg_type(ty) })
         let deferred = b.lazy_cond_vals.contains(i.to_u32()) || b.slice_idx_fold[i].is_some() || pr.vals[i].ty is .Prim(.Void | .V128 | .V256 | .V512)
         x86_cfg_home(mut out, if deferred { .None } else { .Some(b.homes[i].primary) })
         out.push(0)
         x86_cfg_home(mut out, b.homes[i].aux)
     }
-    cfg_ids(mut out, cfg_values(pr, pr.abi_params.map { p => p.val }))
+    let params = pr.abi_params.map { p => p.val }
+    let spills = x86_cfg_fp_slots(b, params)
+    cfg_ids(mut out, x86_cfg_values(pr, params))
+    let extra: Vec<Vec<u8>> = []
+    let count_pos = out.len()
     out.push_u32_le(pr.blocks.len().to_u32())
     let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
     for i in 0..pr.edges.len() { exits[pr.edges[i].from.idx.to_u64()].push(i) }
@@ -169,8 +329,15 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
         let block = pr.blocks[bi]
         let pc = if bi == 0 { 0u32 } else { b.block_start_pc[tramp[bi].to_u64()] }
         out.push_u32_le(pc)
-        cfg_ids(mut out, cfg_values(pr, block.params))
-        out.push_u32_le(block.op_len)
+        let words = x86_cfg_values(pr, block.params)
+        for id in x86_cfg_fp_slots(b, block.params) { words.push(id) }
+        cfg_ids(mut out, words)
+        if bi == 0 && !spills.is_empty() {
+            out.push_u32_le(block.op_len + 1)
+            out.push_u32_le(b.block_start_pc[0])
+            out.push(28)
+            cfg_ids(mut out, spills)
+        } else { out.push_u32_le(block.op_len) }
         let returned: Option<Option<mallow.ir.ValId>> = .None
         for oi in block.op_start.to_u64()..(block.op_start + block.op_len).to_u64() {
             out.push_u32_le(if tramp[bi].to_u64() == bi { b.op_end_pc[oi] } else { pc })
@@ -179,10 +346,10 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             if op is .Return { value } { returned = .Some(value) }
         }
         if returned is .Some(ret) {
-            if ret is .Some(v) && !cfg_vector(pr, v) { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
+            if ret is .Some(v) && !cfg_vector(pr, v) && !pr.vals[v.idx.to_u64()].ty.is_float() { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
         } else if exits[bi].len() == 1 {
             out.push(2)
-            cfg_edge(mut out, pr, pr.edges[exits[bi][0]])?
+            x86_cfg_edge(mut out, b, pr.edges[exits[bi][0]], mut extra, false)?
         } else if exits[bi].len() == 2 {
             let x = exits[bi][0]
             let y = exits[bi][1]
@@ -190,9 +357,15 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             let .CondTrue(c) = pr.edges[t].kind else { fail ElfEmitError { message: "x86 CFG-TV missing condition" } }
             out.push(3)
             out.push_u32_le(c.idx * 2)
-            cfg_edge(mut out, pr, pr.edges[t])?
-            cfg_edge(mut out, pr, pr.edges[f])?
+            x86_cfg_edge(mut out, b, pr.edges[t], mut extra, false)?
+            let true_moves = !edge_moves_are_noop(b, pr.edges[t].to.idx, pr.edges[t].args)
+            x86_cfg_edge(mut out, b, pr.edges[f], mut extra, true_moves)?
         } else { out.push(4) }
+    }
+    if !extra.is_empty() {
+        let total = (pr.blocks.len() + extra.len()).to_u32()
+        for i in 0..4 { out[count_pos + i] = (total >> (8 * i.to_u32())).to_u8() }
+        for row in extra { for byte in row { out.push(byte) } }
     }
     out.push_u32_le(b.rotations.len().to_u32())
     for (body, pc) in b.rotations { out.push_u32_le(body); out.push_u32_le(pc) }
@@ -208,7 +381,8 @@ pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
         report.records.push(src.reason)
         if src.reason != 0 {
             let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
-                "floating point", "over 256 ABI words", "inline assembly", "instruction intrinsic", "extended IR", "guarded end"]
+                "unsupported float or vector type", "over 256 ABI words", "inline assembly", "instruction intrinsic", "extended IR", "guarded end",
+                "stack-passed floating point"]
             let why = reasons[src.reason.to_u64()].clone()
             report.skipped_procs += 1
             report.coverage.skip(p.name, src.line, why)

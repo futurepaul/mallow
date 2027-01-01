@@ -25,6 +25,8 @@ inductive Op where
   | swap (w : Width)
   | count (o : CountOp) (w : Width)
   | cmp (c : Cond) (w : Width)
+  | fpCond (c : Cond)
+  | sib (constant : Bool)
   | choose (w : Width)
   | flagsOf (c : Cond)
   | select (w : Width)
@@ -45,6 +47,21 @@ def signWord (w : Width) (x : Word) : Word :=
 
 def divide (signed : Bool) := if signed then execDivS else execDivU
 
+/-- The opaque comparison reply carries both flags. In particular unordered
+    is distinct from equal, and multiple consumers see the same reply. -/
+def packCC (f : Flags) : Word :=
+  if f.cf then (if f.zf then 3 else 2) else (if f.zf then 1 else 0)
+
+def unpackCC (x : Word) : Flags := {zf := x == 1 || x == 3, cf := x == 2 || x == 3}
+
+theorem unpack_ucomis (dbl x y) :
+    unpackCC (packCC (ucomisFlags dbl x y)) = ucomisFlags dbl x y := by
+  have round (z c : Bool) : unpackCC (packCC {zf := z, cf := c}) = {zf := z, cf := c} := by
+    cases z <;> cases c <;> rfl
+  unfold ucomisFlags
+  dsimp only
+  repeat' first | apply round | split
+
 def eval : Algebra Op
   | .alu o w,x,y,_ => evalAlu o w x y
   | .bzhi w,x,y,_ => bzhiBits w x y
@@ -61,6 +78,8 @@ def eval : Algebra Op
   | .swap w,x,_,_ => writeBits w 0 (swapBytes w x)
   | .count o w,x,_,_ => writeBits w 0 (BitVec.ofNat 64 (countBits o w (readBits w x)))
   | .cmp c w,x,y,_ => if evalCond c (cmpFlags w x y) then 1 else 0
+  | .sib constant,x,_,_ => if constant then 0 else x
+  | .fpCond c,x,_,_ => if evalCond c (unpackCC x) then 1 else 0
   | .choose w,x,y,z => writeBits w 0 (if x != 0 then y else z)
   | .flagsOf c,x,y,_ => if evalCond c (cmpFlags .w64 x y) then 1 else 0
   | .select w,x,y,z => writeBits w 0 (if x != 0 then y else z)
@@ -170,8 +189,26 @@ def fitsImm : E → Bool
   | .lit k => decide (-2147483648 ≤ k.toInt ∧ k.toInt ≤ 2147483647)
   | _ => false
 
+theorem full (x : Word) : readBits .w64 x = x := by
+  change x &&& BitVec.allOnes 64 = x
+  exact BitVec.and_allOnes
+
+/-- A folded slice index contributes its constant part to the displacement.
+    Recover both components from the IR term, never from the encoded SIB. -/
+def splitIndex : E → E × E
+  | .app (.alu .add .w64) x (.lit k) _ => (x,.lit k)
+  | x => (x,zero)
+
+theorem splitIndex_ok (v r : Values) (i : E) :
+    (splitIndex i).1.eval eval v r + (splitIndex i).2.eval eval v r = i.eval eval v r := by
+  unfold splitIndex
+  split
+  · simp [Term.eval,eval,evalAlu,writeBits,full]
+  · simp [zero,Term.eval]
+
 def source (o : Op) (x y z : E) : E :=
   match o with
+  | .sib constant => if constant then (splitIndex x).2 else (splitIndex x).1
   | .flagsOf _ => .app o x y zero
   | .andThen | .orElse | .neg => .app o x y z
   | .boolOf c w => selectCC .w32 c w x y one zero
@@ -183,10 +220,6 @@ def source (o : Op) (x y z : E) : E :=
   | .minmax c => selectCC .w64 c .w64 x y y x
   | .alu .sub w => if x == zero then un (.minus w) y else bin o x y
   | _ => mk o x y z
-
-theorem full (x : Word) : readBits .w64 x = x := by
-  change x &&& BitVec.allOnes 64 = x
-  exact BitVec.and_allOnes
 
 /-- Fold literal SIB indices identically on the two sides. Keep the field
     displacement even when an array is not the first field of its struct. -/
@@ -331,6 +364,7 @@ def load (a : Sym) (pc k : Nat) (d : Reg) (m : MemOp) (sx : Bool) : Option Out :
     Core call event without applying any SysV register clobbers. -/
 def vecTag (store : Bool) (bytes mask lane : Nat) :=
   s!"\x00simd:{store}:{bytes}:{mask}:{lane}"
+def compareTag (dbl : Bool) := if dbl then "\x00ucomisd" else "\x00ucomiss"
 def inputTag := "\x00toVec"
 def outputTag (bytes : Nat) := s!"\x00fromVec:{bytes}"
 def maskTag (k bits : Nat) := s!"\x00kmov:{k}:{bits}"
@@ -351,7 +385,10 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
   let write := fun (d : Reg) (x : E) => next (a.forget.put d (some x))
   match i with
   | .nop | .vecPure => return next a
-  | .vecPtest _ none | .ucomis .. => return next a.forget
+  | .vecPtest _ none => return next a.forget
+  | .ucomis dbl .. =>
+    return .effect (.call (compareTag dbl)) [] (pc+1)
+      {a with cc := some fun c => un (.fpCond c) (.reply req.1)}
   | .gprToVec src =>
     return .effect (.call inputTag) [← a.reg src] (pc+1) a
   | .vecToGpr dst w bits =>
@@ -457,7 +494,7 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
 
 def silent : Insn → Prop
   | .vecLoad _ m | .vecStore _ m => m.stack
-  | .gprToVec .. | .vecToGpr .. | .kmovFromGpr .. | .maskedMove .. => False
+  | .ucomis .. | .gprToVec .. | .vecToGpr .. | .kmovFromGpr .. | .maskedMove .. => False
   | .loadMem .. | .movzxMem .. | .movsxMem .. | .storeReg .. | .lea .. | .callSafe .. | .ret => False
   | _ => True
 
@@ -471,6 +508,7 @@ def vecAddress (s : MachineState) (m : MemOp) : List Word → Prop
 
 def observe (s : MachineState) (i : Insn) (e : Event) (args : List Word) : Prop :=
   match i,e,args with
+  | .ucomis dbl .., .call f, [] => f = compareTag dbl
   | .gprToVec src, .call f, [x] => f = inputTag ∧ s.regs.get src = x
   | .vecToGpr _ _ bits, .call f, [] => f = outputTag bits.bytes
   | .kmovFromGpr w k src, .call f, [x] =>
@@ -493,6 +531,7 @@ def observe (s : MachineState) (i : Insn) (e : Event) (args : List Word) : Prop 
 
 def response (_ : MachineState) (i : Insn) (t : MachineState) : Word :=
   match i with
+  | .ucomis .. => packCC t.flags
   | .vecToGpr d .. | .loadMem _ d _ | .movzxMem _ d _ | .movsxMem _ d _ | .lea _ d _ => t.regs.get d
   | _ => t.regs.get .rax
 
@@ -711,7 +750,6 @@ theorem Agrees.masked (h : Agrees v r a s) {n wr lane reg k z m j}
       · contradiction
       split at run <;> refine ih ?_ run <;> exact ⟨h.reg,h.slot,h.flags⟩
 
-set_option maxHeartbeats 6000000 in
 theorem lift_ok {i req tr pc}
     (h : Agrees v r a s) (base : s.pc = pc)
     (ok : lift a pc i req = some tr) (run : transitions prog rid s i t) :
@@ -750,7 +788,11 @@ theorem lift_ok {i req tr pc}
   case ucomis =>
     simp [lift] at ok
     subst tr; cases run
-    exact ⟨trivial,rfl,h.reg,h.slot,by simp [Sym.forget]⟩
+    refine ⟨rfl,rfl,fun reply => ⟨h.reg,h.slot,?_⟩⟩
+    intro f hf c
+    cases hf
+    simp only [model,response] at reply
+    simp only [un,mk_eval,Term.eval,eval,← reply,unpack_ucomis]
   case vecPtest _ mem =>
     cases mem <;> simp [lift] at ok
     subst tr

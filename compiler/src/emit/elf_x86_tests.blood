@@ -4210,3 +4210,138 @@ test "x86 six literal arguments go directly to the SysV registers" {
         }
     }
 }
+
+test "x86 CFG-TV opaque floats check SSE2 and AVX2 scalar paths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            export proc mix(d: mut slice<f32>, s: slice<f32>, i: u64, x: f32) {
+                if i < s.len && i < d.len {
+                    d[i] = min(max(s[i] * x + x, x), sqrt(x));
+                }
+            }
+            export proc convert(d: mut slice<f64>, i: u64, n: i64) -> i64 {
+                if i < d.len {
+                    lease x: f64 = d[i] + f64(n);
+                    d[i] = x / 2.0;
+                    if x >= 1.0 { return i64(x) + n; }
+                }
+                return n;
+            }
+            proc mixed(x:f64, i:u64, y:f32, j:u64) -> u64 {
+                if x != f64(y) { return i + j; }
+                return j;
+            }
+            export proc call_mixed(x:f64, i:u64, y:f32) -> u64 {
+                return mixed(x, i, y, 9);
+            }
+            proc twice(x:f64) -> f64 { return x + x; }
+            export proc across(x:f64) -> f64 { return twice(x) + x; }
+            """
+        for code in [src.clone(), src.replace("x86_64;", "x86_64(+avx2);")] {
+            let c = mallow.ir.compile_to_ir(code, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            let r = certify_with_policy(c.ir, xm, policy)
+            if r is .Err(err) { std.sys.Stdio.eprintln(err.message); assert false; return }
+            let .Ok(rep) = r else { assert false; return }
+            assert rep.cfg.checked_procs == 6 && rep.cfg.skipped_procs == 0
+        }
+    }
+}
+
+test "x86 CFG-TV opaque floats reject safe f64 address arithmetic and guard mutations" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            export proc change(d: mut slice<f64>, x: f64, n: u64) -> u64 {
+                if d.len >= 2 {
+                    d[0] = d[0] + x;
+                    if x > 0.0 { return n + 7; }
+                }
+                return n;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+        assert c.diags.is_empty()
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        for mutation in 0..4 {
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let good = certify_with_policy(c.ir, xm, policy)?
+            assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
+            let .Some(original) = good.verified_elf else { assert false; return }
+            let .Safe(body) = xm.procs[0].body.clone() else { assert false; return }
+            let changed = false
+            for i in 0..body.len() {
+                if mutation == 0 && body[i].clone() is .VecStore { op, aligned, src: v, mem: old } {
+                    let mem = old
+                    mem.addr.disp = 8
+                    body[i] = .VecStore { op, aligned, src: v, mem }
+                } else if mutation == 1 && body[i] is .AluImm { op: .Add, w, dst, imm: 7 } {
+                    body[i] = .AluImm { op: .Add, w, dst, imm: 8 }
+                } else if mutation == 2 && body[i] is .CmovReg { cond: .GtU, w, dst, src: r } {
+                    body[i] = .CmovReg { cond: .GeU, w, dst, src: r }
+                } else if mutation == 3 && body[i] is .CmpImm { w, lhs, imm: 2 } {
+                    body[i] = .CmpImm { w, lhs, imm: 3 }
+                } else { continue }
+                changed = true
+                break
+            }
+            assert changed
+            xm.procs[0].body = .Safe(move body)
+            let elf = deterministic_object(xm)?
+            assert elf != original
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+        }
+    }
+}
+
+test "x86 CFG-TV opaque floats cover conversions, permutations, loop spills and folded indices" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let scalar = std.sys.Fs.read_text("../tests/scalar_float/scalar.mlw")?
+        for code in [scalar.clone(), float_kernels(), """
+            target x86_64;
+            proc inner(x:f32,y:f32) -> f32 { return x - y; }
+            export proc outer(x:f32,y:f32) -> f32 { return inner(y,x) * x + 1.5; }
+            export proc permute(x:f32,y:f32) -> f32 { return inner(y,x); }
+            """, """
+            target x86_64;
+            proc identity(x:f64) -> f64 { return x; }
+            export proc calls(d:slice<f64>) -> f64 {
+                lease sum:f64 = 0.0;
+                for i in 0..d.len { sum += identity(d[i]); }
+                return sum;
+            }
+            export proc sum64(d:slice<f64>) -> f64 {
+                lease sum:f64 = 0.0;
+                for i in 0..d.len { sum += d[i]; }
+                return sum;
+            }
+            export proc shifted(d:mut slice<f64>, i:u64) {
+                if d.len >= 2 && i <= d.len - 2 { d[i+1] = d[i]; }
+            }
+            """] {
+            let c = mallow.ir.compile_to_ir(code, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            let r = certify_with_policy(c.ir, xm, policy)
+            if r is .Err(err) { std.sys.Stdio.eprintln(err.message); assert false; return }
+            let .Ok(rep) = r else { assert false; return }
+            assert rep.cfg.checked_procs + rep.cfg.skipped_procs == xm.procs.len().to_u32()
+            if code == scalar {
+                assert rep.cfg.skipped_procs == 4 && rep.cfg.checked_procs == 62
+                for (name, reason) in rep.cfg.skipped {
+                    if name == "storage64" { assert reason == "local storage or view" }
+                    else {
+                        assert name == "ten64" || name == "call64" || name == "ninth32"
+                        assert reason == "stack-passed floating point"
+                    }
+                }
+            } else { assert rep.cfg.skipped_procs == 0 }
+        }
+    }
+}

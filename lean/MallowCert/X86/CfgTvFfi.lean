@@ -84,10 +84,87 @@ private def narrow (t d a n : Nat) : List U :=
 private def finish (t d n : Nat) (op : U) : List U :=
   if t == 0 || t == 5 || t == 8 then [op] else op :: narrow t d d n
 
+-- XMM values (9 = f32, 10 = f64) do not enter scalar expressions.
+-- Private FP spills use MOVQ through a GPR, so their eight-byte words
+-- must survive exactly the same slot and clobber checks as integer spills.
+private def fp (t : Nat) := t == 9 || t == 10
+private def fpBytes (t : Nat) := if t == 10 then 8 else 4
+private def intoVec (a : Nat) : U := .call none inputTag [a]
+private def fromVec (d : Nat) (bytes := 8) : U := .call (some d) (outputTag bytes) []
+private def reload (hs : Array (Option H)) (a : Nat) : List U :=
+  if hs[a]?.join.isSome then [intoVec a] else []
+private def spill (hs : Array (Option H)) (d : Nat) : List U :=
+  if hs[d]?.join.isSome then [fromVec d] else []
+private def bitsIn (hs : Array (Option H)) (a tmp : Nat) : List U :=
+  if hs[a]?.join.isSome then [.copy tmp a] else [fromVec tmp]
+private def bitsOut (hs : Array (Option H)) (d tmp : Nat) : List U :=
+  if hs[d]?.join.isSome then [.copy d tmp] else [intoVec tmp]
+
+-- Match the actual CMOV conditions, including the unordered correction
+-- for equality. LT/LE reverse the opaque operands before UCOMIS.
+private def fpCompare (n d t kind : Nat) : List U :=
+  let first := if kind ≤ 11 then Cond.eq else if kind == 12 || kind == 14 then .gtU else .ltU
+  let inv := kind == 13 || kind == 15
+  let init : List U := [.call (some (n+1)) (compareTag (t == 10)) [],
+    .const (n+2) 1,.unop (n+3) (.fpCond first) (n+1),
+    .select d (.choose .w32) (n+3) (if inv then n else n+2) (if inv then n+2 else n)]
+  if kind > 11 then init else
+    init ++ [.unop (n+3) (.fpCond .ltU) (n+1),.select d (.choose .w32) (n+3) n d] ++
+      (if kind == 11 then [.binop d (.alu .xor .w32) d (n+2)] else [])
+
+private def fpCast (ts : Array Nat) (hs : Array (Option H)) (d a : Nat) : List U :=
+  let n := ts.size
+  let t := ts[d]!
+  let u := ts[a]!
+  if fp u && fp t then
+    if t != u then reload hs a ++ spill hs d
+    else if hs[a]?.join.isSome then bitsOut hs d a else spill hs d
+  else if fp u then
+    let start := reload hs a ++ [fromVec d (if t == 6 then 4 else 8)]
+    if t != 0 then start ++ normalize t d d n else
+    -- Unsigned conversion selects the corrected upper-half candidate.
+    start ++ [.const (n+1) (if u == 10 then 0x43e0000000000000 else 0x5f000000),
+      intoVec (n+1),fromVec (n+1),.const (n+2) 0x8000000000000000,
+      .binop (n+1) (.alu .xor .w64) (n+1) (n+2),
+      .call (some (n+2)) (compareTag (u == 10)) [],.unop (n+2) (.fpCond .ltU) (n+2),
+      .select d (.choose .w64) (n+2) d (n+1)]
+  else if u == 0 then
+    [intoVec a,.const (n+1) 1,.binop (n+2) (.alu .shr .w64) a (n+1),
+      .binop (n+1) (.alu .and .w64) a (n+1),.binop (n+2) (.alu .or .w64) (n+2) (n+1),
+      intoVec (n+2),fromVec (n+1) (fpBytes t),fromVec (n+2) (fpBytes t),
+      .binop (n+3) (.cmp .sign .w64) a n,.select (n+1) (.choose .w64) (n+3) (n+2) (n+1)] ++
+      bitsOut hs d (n+1)
+  else (if u == 5 then [.cast (n+1) (.zx .w32) a,intoVec (n+1)] else [intoVec a]) ++ spill hs d
+
+-- SSE2 rounding crosses the bank several times. Check sign restoration,
+-- the exponent threshold and both conditional moves on the returned bits.
+private def fpRound (hs : Array (Option H)) (n d a t : Nat) (adjust : Bool) : List U :=
+  let dbl := t == 10
+  let w := if dbl then Width.w64 else .w32
+  let bytes := fpBytes t
+  let x := n+1
+  let y := n+2
+  let z := n+3
+  let correction : List U := if !adjust then [] else
+    [.const z (if dbl then 0x3ff0000000000000 else 0x3f800000),intoVec z,
+      .call (some z) (compareTag dbl) [],fromVec y bytes,
+      .unop z (.fpCond .gtU) z,.select x (.choose w) z y x]
+  reload hs a ++ [fromVec x,intoVec x,fromVec x bytes] ++ correction ++
+    [fromVec y bytes,.const z (if dbl then 0x8000000000000000 else 0x80000000),
+     .binop z (.alu .and w) z y,.binop x (.alu .or w) x z,
+     if dbl then .copy z y else .cast z (.zx .w32) y,
+     .const d 1,.binop z (.alu .shl w) z d,.const d (if dbl then 53 else 24),
+     .binop z (.alu .shr w) z d,.const d (if dbl then 1075 else 150),
+     .binop z (.cmp .ltU w) z d,.select x (.choose w) z x y] ++ bitsOut hs d x
+
 private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat) : Option (List U) := do
   let t := ts[d]!
-  let w := width t
   let n := ts.size
+  if fp ts[a]! then
+    guard (ts[a]! == ts[b]! && (tag ≤ 3 || (10 ≤ tag && tag ≤ 15)))
+    let inputs := reload homes a ++ reload homes b
+    return inputs ++ (if tag ≤ 3 then spill homes d else fpCompare n d ts[a]! tag)
+  let w := width t
   let sx := isSigned ts[a]! || isSigned ts[b]!
   let live := homes[d]?.join.isSome
   if tag == 16 || tag == 17 then
@@ -114,10 +191,10 @@ private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat)
   let op := IrOp.binop d o a b
   return if tag ≤ 2 || tag == 8 || t == 6 then finish t d n op else [op]
 
-private def memory (ts : Array Nat) (tag : Nat) (baseRid : Nat) : WireDecode (List U) := do
+private def memory (ts : Array Nat) (hs : Array (Option H)) (tag : Nat) (baseRid : Nat) : WireDecode (List U) := do
   let n := ts.size
   let d ← idField n
-  let store := tag == 8 || tag == 16 || tag == 22
+  let store := tag == 8 || tag == 16 || tag == 22 || tag == 30
   let mut setup := []
   let mut a := n+1
   let mut sx := isSigned ts[d]!
@@ -156,6 +233,22 @@ private def memory (ts : Array Nat) (tag : Nat) (baseRid : Nat) : WireDecode (Li
       setup := setup ++ [.const (n+2) (BitVec.ofNat 64 k),.binop (n+2) op j (n+2)]
     j := n+2
     stride := 1
+  if fp ts[d]! then
+    guard (size == fpBytes ts[d]!)
+    -- Slices use MOVSS/MOVSD. Struct stores and global accesses go
+    -- through a scalar register, so retain their ordinary memory events.
+    if tag == 30 || (!store && tag != 15) then
+      let scale : U := .const (n+1) (BitVec.ofNat 64 stride)
+      let folded := j < n && hs[j]?.join.isNone && off == 0
+      let addr : List U := if folded then
+          [.unop (n+2) (.sib false) j,.unop (n+3) (.sib true) j,
+            .binop (n+3) (.mul .w64) (n+3) (n+1)]
+        else [.const (n+3) (BitVec.ofNat 64 off)]
+      let req := scale :: addr ++ [.call none (vecTag store size 0 0) [a,if folded then n+2 else j,n+1,n+3]]
+      return setup ++ (if store then reload hs d ++ req else req ++ spill hs d)
+    if store then return setup ++ bitsIn hs d (n+3) ++ [.store size a j stride off (n+3)]
+    return setup ++ [.load (n+3) size false a j stride off] ++ bitsOut hs d (n+3)
+  guard (tag != 30)
   if store then return setup ++ [.store size a j stride off d]
   let load : U := .load d size (size < 8 && sx) a j stride off
   return setup ++ (if ts[d]! == 7 then load :: normalize 7 d d n else [load])
@@ -192,11 +285,25 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) (baseRid : Nat)
     guard (0 < mask && mask ≤ 7 && [16,32,64].contains bits)
     return [.const (n+1) (BitVec.allOnes 64),.binop (n+2) (.bzhi .w64) (n+1) src,
       .call none (maskTag mask bits) [n+2]]
-  | 1 => return [.const (← val) (BitVec.ofNat 64 (← u64).toNat)]
+  | 28 => return (← ids n 8).map (fun d => fromVec d)
+  | 29 => return [intoVec (← val)]
+  | 31 | 32 | 33 | 35 | 36 =>
+    let d ← val
+    let a ← val
+    if tag ≥ 35 then return fpRound homes n d a ts[d]! (tag == 35)
+    if tag == 31 then return [intoVec a] ++ spill homes d
+    if tag == 32 then return reload homes a ++ [fromVec d (fpBytes ts[a]!)]
+    return reload homes a ++ spill homes d
+  | 1 =>
+    let d ← val
+    let x := BitVec.ofNat 64 (← u64).toNat
+    if fp ts[d]! && homes[d]?.join.isNone then return [.const (n+1) x,intoVec (n+1)]
+    return [.const d x]
   | 2 | 3 | 18 =>
     let d ← val
     let a ← val
     let t := ts[d]!
+    if fp t || fp ts[a]! then return fpCast ts homes d a
     if tag == 3 then return narrow t d a n
     if tag == 2 && bits t < bits ts[a]! then
       if t == 7 then return [.const (n+1) 1,.binop d (.alu .and .w32) a (n+1)]
@@ -207,6 +314,10 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) (baseRid : Nat)
     let d ← val
     let a ← val
     let t := ts[d]!
+    if fp t then
+      guard (kind == 0)
+      return bitsIn homes a (n+1) ++ [.const (n+2) (if t == 10 then 0x8000000000000000 else 0x80000000),
+        .binop (n+1) (.alu .xor .w64) (n+1) (n+2)] ++ bitsOut homes d (n+1)
     match kind with
     | 0 => return finish t d n (.unop d (.minus (width t)) a)
     | 1 =>
@@ -224,21 +335,36 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) (baseRid : Nat)
   | 6 =>
     let d ← val
     let w := if ts[d]! == 5 || ts[d]! == 7 then Width.w32 else .w64
-    return [.select d (.select w) (← val) (← val) (← val)]
-  | 7 | 8 | 15 | 16 | 21 | 22 => memory ts tag baseRid
-  | 9 =>
+    let c ← val
+    let x ← val
+    let y ← val
+    if fp ts[d]! then
+      if x == y then return fpCast ts homes d x
+      return bitsIn homes y (n+1) ++ bitsIn homes x (n+2) ++
+        [.select (n+1) (.select w) c (n+2) (n+1)] ++ bitsOut homes d (n+1)
+    return [.select d (.select w) c x y]
+  | 7 | 8 | 15 | 16 | 21 | 22 | 30 => memory ts homes tag baseRid
+  | 9 | 34 =>
+    let mut before : List U := []
+    if tag == 34 then
+      for id in ← ids (n+1) 8 do
+        -- A parallel XMM permutation saves one word in a scratch GPR
+        -- per cycle. The same reply must be moved back into the bank.
+        before := before ++ (if id == n then [fromVec (n+1),intoVec (n+1)] else [intoVec id])
     let x := (← u32).toNat
     guard (x == 0xffffffff || x < n)
     let sym ← name
     let f := ren.getD sym sym
     let args ← ids n 256
-    if x == 0xffffffff then return [.call none f args]
-    return .call (some x) f args :: normalize ts[x]! x x n
+    if x == 0xffffffff then return before ++ [.call none f args]
+    if fp ts[x]! then return before ++ [.call none f args,fromVec x]
+    return before ++ (.call (some x) f args :: normalize ts[x]! x x n)
   | 10 => return [.binop (← val) .high (← val) (← val)]
   | 11 | 12 | 19 | 20 =>
     let d ← val
     let a ← val
     let b ← val
+    if fp ts[d]! then return reload homes a ++ reload homes b ++ spill homes d
     let sx := tag < 19 && (isSigned ts[a]! || isSigned ts[b]!)
     let c := if tag == 11 || tag == 19 then (if sx then Cond.gtS else .gtU) else (if sx then .ltS else .ltU)
     let op : U := .binop d (.minmax c) a b
@@ -453,7 +579,7 @@ private def readProc (nm : String) (lo hi : Nat) : WireDecode Witness := do
   let mut homes := #[]
   for _ in [:n] do
     let t := (← byte).toNat
-    guard (t ≤ 8)
+    guard (t ≤ 10)
     ts := ts.push t
     homes := homes.push (← home)
   let params ← ids n 256
@@ -566,7 +692,7 @@ private def readModule (m : WireMachModule) : WireDecode (List Witness) := do
     let nm ← name
     guard (nm == b.name)
     let reason ← byte
-    guard (reason ≤ 10)
+    guard (reason ≤ 11)
     if reason == 0 then checked := (← readProc nm 0 b.insns.size) :: checked
   guard ((← get).remaining == 0)
   return checked.reverse

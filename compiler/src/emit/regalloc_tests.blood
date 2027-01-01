@@ -621,3 +621,126 @@ test "x86 vector declarations take no register until the first write" {
     let rows = x86_vec_args(c.ir.index, pr, compute_block_loop_depths(pr))?.filter { row => !row.is_empty() }
     assert rows[0][0].reg == rows[17][0].reg
 }
+
+// Lowering checks verify_allocation on the actual bank. Require Lean to
+// validate the final ELF and every source CFG, with no coverage skips.
+priv fn checked_x86_cleanup(src: str) -> X86Module needs { mallow.verify.MwCert }
+    fails { X86LowerError, CertError } {
+    let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+    assert c.diags.is_empty()
+    assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+    let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+    let report = certify_with_policy(c.ir, xm, mallow.verify.public_policy_wire(c.ir))?
+    assert report.verified_elf.is_some() && report.cfg.skipped_procs == 0
+    assert report.cfg.checked_procs == xm.procs.len().to_u32()
+    xm
+}
+
+test "x86 cleanup keeps ABI and truncation moves but reuses dword producers" {
+    provide { mallow.verify.MwCert } {
+        let xm = checked_x86_cleanup("""
+            target x86_64(+avx2);
+            export proc add_word(x:u32) -> u32 { return u32(x + 7); }
+            export proc truncate(x:u64) -> u64 { return u64(u32(x)); }
+            export proc shift(x:u32, y:u32, z:u32, c:u32) -> u32 { return x << (c + 3); }
+            """)?
+        for p in xm.procs {
+            let .Safe(body) = p.body else { assert false; return }
+            let self_moves = 0u64
+            for ins in body {
+                if ins is .MovReg { w: .W32, dst, src } && dst == src { self_moves += 1 }
+            }
+            if p.name == "shift" {
+                // Four ABI normalizations, no second ECX write or save/restore.
+                assert self_moves == 4 && body.len() == 10
+                assert body.any { i => i is .AluImm { w: .W32, dst: .Rcx, op: .Add, .. } }
+            } else {
+                assert self_moves == 1 && body[0] is .MovReg { w: .W32, dst: .Rdi, src: .Rdi }
+                if p.name == "add_word" {
+                    assert body.len() == 4 && body[2] is .MovReg { w: .W32, dst: .Rax, src: .Rdi }
+                }
+            }
+        }
+    }
+}
+
+test "x86 cleanup rematerializes loop constants under GP pressure" {
+    provide { mallow.verify.MwCert } {
+        let xm = checked_x86_cleanup("""
+            export proc pressure(n:u64, a:u64, b:u64, c:u64, d:u64, e:u64) -> u64 {
+                lease k:u64 = 19;
+                lease k2:u64 = 23;
+                lease k3:u64 = 29;
+                lease k4:u64 = 31;
+                lease k5:u64 = 37;
+                lease k6:u64 = 41;
+                lease k7:u64 = 43;
+                lease k8:u64 = 47;
+                lease i:u64 = n;
+                lease sum:u64 = a;
+                while i > 0 {
+                    sum += k + b + k2 + c + k3 + d + k4 + e + k5 + k6 + k7 + k8;
+                    i -= 1;
+                }
+                return sum;
+            }
+            """)?
+        assert xm.procs[0].spill_bytes == 0
+        let .Safe(body) = xm.procs[0].body else { assert false; return }
+        let back = false
+        for pc in 0..body.len() {
+            if body[pc] is .Jmp { target_pc } | .Jcc { target_pc, .. } && target_pc.to_u64() < pc {
+                back = true
+                let immediates: Vec<i64> = []
+                for j in target_pc.to_u64()..pc {
+                    assert !(body[j] is .StackLoad { .. } | .StackStore { .. })
+                    if body[j] is .AluImm { op: .Add, imm, .. } { immediates.push(imm) }
+                }
+                assert immediates == [19, 23, 29, 31, 37, 41, 43, 47]
+            }
+        }
+        assert back
+    }
+}
+
+test "x86 cleanup threads empty copies and falls through after edge moves" {
+    provide { mallow.verify.MwCert } {
+        let xm = checked_x86_cleanup("""
+            export proc forward_copy(x:u64, y:u64) -> u64 {
+                lease a:u64 = x;
+                if x < y { a += 1; } else { a = x; }
+                return a + 4;
+            }
+            export proc fall_after_move(x:u64, y:u64) -> u64 {
+                lease a:u64 = x;
+                if !(x < y && true) { a = y; }
+                return a + x;
+            }
+            export proc same(x:u64, y:u64) -> u64 {
+                lease a:u64 = x;
+                if x < y { a = x; }
+                return a + 4;
+            }
+            """)?
+        for p in xm.procs {
+            let .Safe(body) = p.body else { assert false; return }
+            assert !body.any({ i => i is .Jmp { .. } })
+            assert body.any { i => i is .Jcc { .. } }
+        }
+    }
+}
+
+test "x86 cleanup preserves the loop entry anchor and real backedge" {
+    provide { mallow.verify.MwCert } {
+        let xm = checked_x86_cleanup("""
+            export proc countdown(n:u64) -> u64 {
+                lease i:u64 = n;
+                while i > 0 { i -= 1; }
+                return i;
+            }
+            """)?
+        let .Safe(body) = xm.procs[0].body else { assert false; return }
+        assert body[0] is .Nop
+        assert body.any { i => i is .Jmp { target_pc: 1 } }
+    }
+}

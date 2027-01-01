@@ -412,6 +412,47 @@ priv fn x86_fold_integer(
     .Some(mallow.ir.eval_const_cast(raw, .Prim(.U64), ty).to_i64())
 }
 
+// A named literal adds a Copy or Cast to an otherwise immediate word.
+// Only rematerialize arithmetic operands after choosing addressing modes.
+// Preserve the original homes of edge arguments, guard inputs and values
+// used directly as addresses or indices.
+priv fn x86_loop_literals(pr: mallow.ir.IrProc, depths: Vec<u32>, params: Vec<bool>, guards: Set<u32>,
+    mut known: Map<u32, i64>, mut folded: Vec<bool>) {
+    if !depths.any({ depth => depth > 0 }) { return }
+    let hot: Vec<bool> = Vec.filled(pr.vals.len(), false)
+    let pinned: Vec<bool> = Vec.filled(pr.vals.len(), false)
+    for bi in 0..pr.blocks.len() {
+        let blk = pr.blocks[bi]
+        for oi in blk.op_start.to_u64()..(blk.op_start + blk.op_len).to_u64() {
+            let op = pr.ops[oi]
+            if op is .BinOp { op: .Add | .Sub | .Mul | .BitAnd | .BitOr | .BitXor, lhs, rhs, .. } {
+                if depths[bi] > 0 {
+                    hot[lhs.idx.to_u64()] = true
+                    hot[rhs.idx.to_u64()] = true
+                }
+            } else {
+                for v in op.inputs() { pinned[v.to_u64()] = true }
+            }
+        }
+    }
+    for edge in pr.edges {
+        for arg in edge.args { pinned[arg.idx.to_u64()] = true }
+    }
+    for oi in 0..pr.ops.len() {
+        let op = pr.ops[oi]
+        if op is .Copy { dst, src } | .Cast { dst, src, .. } {
+            let d = dst.idx.to_u64()
+            if !hot[d] || pinned[d] || params[d] || folded[oi] || guards.contains(dst.idx) { continue }
+            if !(pr.vals[d].ty is .Prim(.U64 | .I64 | .U32 | .I32)) { continue }
+            if op is .Copy { .. } && pr.vals[d].ty != pr.vals[src.idx.to_u64()].ty { continue }
+            if x86_fold_integer(pr, op, known, dst.idx) is .Some(k) && k >= -2_147_483_648 && k <= 2_147_483_647 {
+                known.insert(dst.idx, k)
+                folded[oi] = true
+            }
+        }
+    }
+}
+
 // Use the same allocator as emission, without recursively verifying assertions.
 pub fn x86_frame_depth(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided: Set<u64>) -> Option<u32> {
     let lowered: Option<X86Proc> = try lower_proc_x86(idx, pr, 0, 0, 0, elided, Set.new(), false)
@@ -679,6 +720,21 @@ priv fn x86_allocate_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, fp: 
     let live = reg_liveness(b.flow)
     let fixed: Map<u32, u8> = Map.new()
     for r in 0..16u8 { fixed.insert(r.to_u32(), r) }
+    // A final u32 cast needs a zx32 checkpoint even if its producer
+    // already wrote a dword. Put that checkpoint in EAX itself, folding
+    // the self-move into the return transfer. No scratch use intervenes.
+    if !fp && !raw {
+        for block in pr.blocks {
+            if block.op_len < 2 { continue }
+            let last = (block.op_start + block.op_len).to_u64() - 1
+            if pr.ops[last] is .Return { value: .Some(v) } && !dead[last - 1]
+                && pr.ops[last - 1] is .Cast { dst, src, to_ty: .Prim(.U32) } && dst.idx == v.idx
+                && pr.vals[src.idx.to_u64()].ty is .Prim(.U8 | .U16 | .U32)
+                && b.word[v.idx.to_u64()] is .Some(d) {
+                fixed.insert(d, mallow.isa.MachReg.Rax.to_u8())
+            }
+        }
+    }
     // SIMD address proofs use the incoming slice lengths across loop
     // joins. Keep these words in their ABI registers up to their last use,
     // unless a call or a fixed-register instruction needs that register.
@@ -1130,6 +1186,10 @@ priv fn lower_proc_x86(
         }
     }
 
+    let loop_depths = compute_block_loop_depths(pr)
+    if !has_raw_asm {
+        x86_loop_literals(pr, loop_depths, is_block_param, guard_inputs, mut const_vals, mut folded_const)
+    }
     let dead_ops = move folded_const
     for oi in elided.items_view() { dead_ops[oi] = true }
     for vi in 0..n_vals {
@@ -1149,7 +1209,6 @@ priv fn lower_proc_x86(
             collect_cond_leaf_uses(pr, def_op, cmp_vals, cv.idx, mut branches[from], 0)
         }
     }
-    let loop_depths = compute_block_loop_depths(pr)
 
     // Explicit SIMD operands reserve their registers in the scalar FP bank.
     let vec_args = x86_vec_args(idx, pr, loop_depths)?
@@ -1332,28 +1391,20 @@ priv fn lower_proc_x86(
     for bi in 1..pr.blocks.len() {
         let blk = pr.blocks[bi]
         let has_live_op = for oi in blk.op_start.to_u64()..(blk.op_start.to_u64() + blk.op_len.to_u64()) {
-            if !dead_ops[oi] { break true }
+            if dead_ops[oi] { continue }
+            // A coalesced rename has a CFG checkpoint but emits no code.
+            // Leave loop cuts and narrowing copies in place.
+            if loop_depths[bi] == 0 && pr.ops[oi] is .Copy { dst, src }
+                && !pr.vals[dst.idx.to_u64()].ty.narrows_copy_from(pr.vals[src.idx.to_u64()].ty)
+                && b.homes[dst.idx.to_u64()] == b.homes[src.idx.to_u64()] { continue }
+            break true
         } else {
             false
         }
-        if !has_live_op && !has_live_arg_in[bi] && !(fuel.is_some() && fuel_body(blk.label)) {
-            let out_cnt: u32 = 0
-            let only_dst: Option<u32> = .None
-            for edge in pr.edges {
-                if edge.from.idx.to_u64() == bi {
-                    out_cnt += 1
-                    if (edge.kind is .Uncond | .Fallthrough)
-                        && edge_moves_are_noop(b, edge.to.idx, edge.args)
-                        && edge.to.idx.to_u64() != bi {
-                        only_dst = .Some(edge.to.idx)
-                    } else {
-                        only_dst = .None
-                    }
-                }
-            }
-            if out_cnt == 1 {
-                tramp_next[bi] = only_dst
-            }
+        if has_live_op || has_live_arg_in[bi] || out_edges[bi].len() != 1 || (fuel.is_some() && fuel_body(blk.label)) { continue }
+        let edge = pr.edges[out_edges[bi][0]]
+        if edge.kind is .Uncond | .Fallthrough && edge.to.idx.to_u64() != bi && edge_moves_are_noop(b, edge.to.idx, edge.args) {
+            tramp_next[bi] = .Some(edge.to.idx)
         }
     }
     let skip_tramp: Vec<bool> = Vec.filled(pr.blocks.len(), false)
@@ -1951,6 +2002,13 @@ priv fn emit_epilogue_and_ret(mut b: X86ProcBuilder) {
     b.insns.push(.Ret)
 }
 
+priv fn x86_empty_arm(pr: mallow.ir.IrProc, arm: u32, other: u32, args: Vec<mallow.ir.ValId>) -> bool {
+    let block = pr.blocks[arm.to_u64()]
+    block.op_len == 0 && block.params.is_empty() && pr.edges.any { e =>
+        e.from.idx == arm && e.to.idx == other && e.args == args && e.kind is .Uncond | .Fallthrough
+    }
+}
+
 priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_final: Vec<u32>, dead_ops: Vec<bool>) fails { X86LowerError } {
     b.select_flags = .None
     let blk = b.pr.blocks[bi]
@@ -1998,7 +2056,11 @@ priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_fin
             if false_bb is .Some(fbb) {
                 let false_noop = edge_moves_are_noop(b, fbb, false_args)
                 let f_dst = if false_noop { tramp_final[fbb.to_u64()] } else { fbb }
-                if false_noop && t_dst == f_dst {
+                // CFG-TV only drops a conditional for a truly empty arm
+                // forwarding to the other successor. Coalesced copies still
+                // need the test, even when the two cuts share a PC.
+                if false_noop && t_dst == f_dst
+                    && (x86_empty_arm(b.pr, true_bb, fbb, false_args) || x86_empty_arm(b.pr, fbb, true_bb, true_args)) {
                     if t_dst.to_u64() != next_live {
                         let j_idx = b.insns.len()
                         b.insns.push(.Jmp { target_pc: 0 })
@@ -2020,6 +2082,13 @@ priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_fin
                 emit_cond_jump(mut b, cv, t_dst, true)
             }
         } else {
+            // Let true-path copies fall through when the other edge can
+            // branch straight to its destination without any moves.
+            if true_bb.to_u64() == next_live && false_bb is .Some(fbb) && edge_moves_are_noop(b, fbb, false_args) {
+                emit_cond_jump(mut b, cv, tramp_final[fbb.to_u64()], false)
+                emit_edge_moves(mut b, true_bb, true_args)
+                return
+            }
             // Rare case: `CondTrue` carries edge args — invert branch around true-path moves
             let skip_patches: Vec<u64> = []
             emit_cond_branch(mut b, cv, .None, mut skip_patches, false)
@@ -2746,14 +2815,21 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                     if need_post { emit_narrow_post_norm(mut b, sh_dst, dst_ty) }
                     store_reg_to_home(mut b, sh_dst, dh)
                 } else {
-                    // Capture the left operand before overwriting ecx. The
-                    // destination can alias either input, including the count.
-                    // rax, r10 and r11 are reserved by the scalar allocator.
+                    // Cfg.regAlu strips exactly one zx32 from a CL count.
+                    // A dword arithmetic result is already zero-extended
+                    // and its symbolic term has no leading zx32. Keep the
+                    // explicit move for casts, ABI inputs and wide words.
+                    let ready = rr == .Rcx && oi > 0
+                        && b.pr.ops[oi - 1] is .BinOp { dst: count, .. } | .ScalarBitOp { dst: count, bits: 32, .. }
+                        && count.idx == rhs.idx && b.pr.vals[rhs.idx.to_u64()].ty is .Prim(.U32)
+                    // Capture the left operand before overwriting ECX.
                     if lr != .Rax { b.insns.push(.MovReg { w: .W64, dst: .Rax, src: lr }) }
-                    if dh != .Reg(.Rcx) { b.insns.push(.MovReg { w: .W64, dst: .R11, src: .Rcx }) }
-                    b.insns.push(.MovReg { w: .W32, dst: .Rcx, src: rr })
+                    if !ready {
+                        if dh != .Reg(.Rcx) { b.insns.push(.MovReg { w: .W64, dst: .R11, src: .Rcx }) }
+                        b.insns.push(.MovReg { w: .W32, dst: .Rcx, src: rr })
+                    }
                     b.insns.push(.AluReg { op: shift_op, w: alu_w, dst: .Rax, src: .Rcx })
-                    if dh != .Reg(.Rcx) { b.insns.push(.MovReg { w: .W64, dst: .Rcx, src: .R11 }) }
+                    if !ready && dh != .Reg(.Rcx) { b.insns.push(.MovReg { w: .W64, dst: .Rcx, src: .R11 }) }
                     if need_post { emit_narrow_post_norm(mut b, .Rax, dst_ty) }
                     store_reg_to_home(mut b, .Rax, dh)
                 }

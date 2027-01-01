@@ -168,6 +168,23 @@ private def vec : VecMem := ⟨{ base := some .rdi }, .w128⟩
   .cmpImm .w64 .rsi 0, .jcc .eq 4, .vecLoad false vec, .ret] fun c =>
     !c.fallRens[2]!.isEmpty && c.fallRens[0]!.isEmpty && c.branchRens[1]!.isEmpty
 
+-- An impossible loop guard leaves a shadowed interval before exposeSlack and
+-- splitCompared break structural equality with raw; both must prune first.
+#guard accepts (slice true) #[
+  .cmpImm .w64 .rsi 64, .jcc .ltU 13,
+  .movReg .w64 .r9 .rsi, .aluImm .sub .w64 .r9 32, .aluReg .xor .w32 .r8 .r8,
+  .aluReg .xor .w32 .rax .rax, .testReg .w64 .rax .rax, .jcc .eq 12,
+  .cmpReg .w64 .r8 .r9, .jcc .geU 12,
+  .cmpImm .w64 .rsi 1, .jcc .gtU 5,
+  .ret, .ret]
+
+-- Same shadowed interval before a non-cyclic splitCompared edge.
+#guard accepts (slice true) #[
+  .cmpImm .w64 .rsi 64, .jcc .ltU 7,
+  .aluReg .xor .w32 .rax .rax, .testReg .w64 .rax .rax, .jcc .eq 7,
+  .cmpImm .w64 .rsi 1, .jcc .ltU 7, .ret] fun c =>
+    !c.fallRens[5]!.isEmpty
+
 -- i < len - 7 proves i + 8 cannot wrap. The second guard supplies
 -- the remaining eight bytes for the vector read.
 private def bytes : AbsState :=

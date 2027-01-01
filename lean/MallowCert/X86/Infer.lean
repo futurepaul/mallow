@@ -239,16 +239,21 @@ private def join (a b : AbsState) (widen : Bool) (latch : Option Cond) : AbsStat
 /-- The checker propagates slack across an addition only from a direct edge.
     After testing i < limit, expose i + (1 + k) ≤ len from limit + k ≤ len.
     The incoming edge checker can rederive this by a two-hop path. -/
-private def exposeSlack (raw post : AbsState) : AbsState := Id.run do
-  let d :: ds := raw.diffs | return post
-  if d.offset != 1 || d.lhs == d.rhs then return post
+private def exposeSlack (raw post : AbsState) (pruned : Bool) : AbsState × Bool := Id.run do
+  let d :: ds := raw.diffs | return (post, pruned)
+  if d.offset != 1 || d.lhs == d.rhs then return (post, pruned)
   let lens := lengths post
-  let mut diffs := post.diffs
+  let mut added := []
   for e in ds do
     if e.lhs == d.rhs && e.rhs != d.lhs && e.offset > 0 && lens.contains e.rhs &&
-        !diffs.any (fun f => f.lhs == d.lhs && f.rhs == e.rhs && f.offset > e.offset) then
-      diffs := ⟨d.lhs, e.rhs, e.offset + 1⟩ :: diffs
-  return { post with diffs }
+        !post.diffs.any (fun f => f.lhs == d.lhs && f.rhs == e.rhs && f.offset > e.offset) &&
+        !added.any (fun f => f.lhs == d.lhs && f.rhs == e.rhs && f.offset > e.offset) then
+      added := ⟨d.lhs, e.rhs, e.offset + 1⟩ :: added
+  if added.isEmpty then return (post, pruned)
+  -- Adding edges breaks structural equality with raw, so checkInsn will scan
+  -- every entry in intervals and tnums. Prune shadowed facts first.
+  let base := if pruned then post else prune raw
+  return ({ base with diffs := added ++ base.diffs }, true)
 
 private structure Edge where
   target : Nat
@@ -393,15 +398,19 @@ private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array I
     let mut a := initial
     -- A later join can split a previously renamed alias. Reconcile the
     -- cached inputs at the join, without replaying their predecessor PCs.
-    if visits[pc]! > 1 && (cyclic[pc]! || preds[pc]!.length > 2) then
-      for p in preds[pc]! do
-        for e in hints[p]! do
-          if e.target != pc then continue
-          let raw := e.post.state
-          if subsumes raw a.state (rename entry.nextVal raw a.state) then continue
-          a := { state := join a.state (prune raw) false none }
-          if !a.state.bounded then throw (p, s!"invariant at PC {pc} exceeds fact limit")
-          invs := invs.set! pc (some a)
+    if visits[pc]! > 1 && !preds[pc]!.tail.isEmpty && (cyclic[pc]! || preds[pc]!.length > 2) then
+      for _ in [:4] do
+        let mut changed := false
+        for p in preds[pc]! do
+          for e in hints[p]! do
+            if e.target != pc then continue
+            let raw := e.post.state
+            if subsumes raw a.state (rename entry.nextVal raw a.state) then continue
+            a := { state := join a.state (prune raw) false none }
+            if !a.state.bounded then throw (p, s!"invariant at PC {pc} exceeds fact limit")
+            invs := invs.set! pc (some a)
+            changed := true
+        if !changed then break
     let some i := prog[pc]? | throw (pc, "missing instruction")
     let some outgoing := edges globals pc a i | throw (pc, transferFailure i)
     let mut keep := []
@@ -415,8 +424,9 @@ private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array I
         if subsumes raw prev.state ren then continue
         if t == 0 then throw (pc, "back edge does not preserve the entry invariant")
         if prev.state.spDelta != raw.spDelta then throw (pc, s!"inconsistent stack depth at PC {t}")
-      let post := if merge || e.branch || t % 32 == 0 || !raw.bounded then prune raw else raw
-      let post := if i matches .jcc .. then exposeSlack raw post else post
+      let pruned := merge || e.branch || t % 32 == 0 || !raw.bounded
+      let post := if pruned then prune raw else raw
+      let (post, pruned) := if i matches .jcc .. then exposeSlack raw post pruned else (post, pruned)
       let mut next := { e.post with state := post }
       if merge then
         if let some prev := invs[t]! then
@@ -430,7 +440,8 @@ private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array I
       else
         let some target := prog[t]? | throw (pc, "missing successor")
         if needsSplit target post cyclic[t]! entry.nextVal then
-          next := { next with state := splitCompared post }
+          let base := if pruned then post else prune post
+          next := { next with state := splitCompared base }
           keep := e :: keep
       if !next.state.bounded then throw (pc, s!"invariant at PC {t} exceeds fact limit")
       invs := invs.set! t (some next)

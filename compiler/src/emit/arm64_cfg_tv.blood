@@ -394,6 +394,16 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
     }
     cfg_ids(mut out, cfg_values(pr, pr.abi_params.map { p => p.val }, true))
     out.push_u32_le(pr.blocks.len().to_u32())
+    // Inline returns introduce default FP literals, and assignments can
+    // overwrite a lease on every path. Resolve demand through copies and
+    // edge arguments before projecting away the FP bank. Never use the
+    // absence of a register or instruction to infer that a transfer is dead.
+    let needed: Vec<bool> = []
+    if pr.vals.any({ v => v.ty is .Prim(.F32 | .F64) }) {
+        let source = arm64_builder(idx, pr, false)
+        source.known = arm64_known_values(pr)
+        needed = arm64_needed_values(source, Set.new())
+    }
     let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
     for i in 0..pr.edges.len() { exits[pr.edges[i].from.idx.to_u64()].push(i) }
     for bi in 0..pr.blocks.len() {
@@ -406,6 +416,11 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
         for oi in b.op_start.to_u64()..end {
             out.push_u32_le(if oi + 1 < end { code.op_pc[oi+1] } else { code.exit_pc[bi] })
             let op = pr.ops[oi]
+            if op is .Const { dst, .. } | .Cast { dst, .. } && !needed.is_empty() && !needed[dst.idx.to_u64()]
+                && (cfg_vector(pr, dst) || (op is .Cast { src, .. } && cfg_vector(pr, src))) {
+                out.push(CFG_TV_OP_NOP)
+                continue
+            }
             cfg_op(mut out, idx, pr, op, scope, mi)?
             if op is .Return { value } { returned = .Some(value) }
         }

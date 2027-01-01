@@ -206,7 +206,9 @@ private def operation (ts : Array UInt8)
   | opConst =>
     let d ← val
     let k := BitVec.ofNat 64 (← u64).toNat
-    if fp ts[d]! then return [.const d k,.call none (toV (width ts[d]!)) [d]]
+    if fp ts[d]! then
+      let some ops := fpLiteral (width ts[d]!) d k | failure
+      return ops
     return [.const d k,normalize ts[d]! d d]
   | opBinop =>
     let kind ← byte

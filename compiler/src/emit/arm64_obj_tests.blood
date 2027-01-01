@@ -3617,6 +3617,88 @@ test "arm64 CFG-TV opaque FP only skips conditionally executed comparisons" {
     }
 }
 
+test "arm64 CFG-TV opaque FP distinguishes dead defaults from live fallback transfers on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        for source in [
+            """
+            target arm64;
+            inline proc sample(i:u64, w:slice<f32>) -> f32 {
+                lease v:f32 = 0.0;
+                if i < w.len { v = w[i]; }
+                return v;
+            }
+            export proc probe(i:u64, w:slice<f32>) -> f32 { return sample(i, w); }
+            """,
+            """
+            target arm64;
+            inline proc row(i:u64, w:slice<u64>) -> f64 {
+                if i < w.len { return f64_from_bits(w[i]); }
+                return 0.0;
+            }
+            export proc probe(i:u64, w:slice<u64>) -> f64 { return row(i, w); }
+            """,
+            """
+            target arm64;
+            export proc probe(i:u64, x:f64) -> f64 {
+                lease v:f64 = 17.0;
+                if i == 0 { v = x; } else { v = 0.0; }
+                return v;
+            }
+            """,
+            """
+            target arm64;
+            export proc probe(i:u64, x:f64) -> f32 {
+                lease v:f32 = f32(x);
+                v = 0.0;
+                if i == 0 { v = f32(i); }
+                return v;
+            }
+            """
+        ] {
+            let c = mallow.ir.compile_to_ir(source, .None)
+            assert c.diags.is_empty()
+            for fmt in [Arm64Format.Elf64, .MachO64] {
+                let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+                assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+                check_arm64_artifact(policy, cert, obj, cfg)?
+                let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+                let transfers = 0u32
+                for i in 0..code.insns.len() {
+                    if code.insns[i] is .Fp { w, d, expr: .Bits { n: .Xzr } } {
+                        transfers += 1
+                        code.insns[i] = .Fp { w, d, expr: .Bits { n: .X0 } }
+                    }
+                }
+                assert transfers == 1
+                let bad = arm_matrix(code)?
+                let file = arm_image(bad, fmt)?
+                let wire = arm_certificate(bad)?
+                assert file != obj
+                assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
+                assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, wire, file) is .Rejected
+            }
+        }
+    }
+}
+
+test "arm64 CFG-TV opaque FP rejects noncanonical f32 literals on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target arm64; export proc probe() -> f32 { return 1.0; }", .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+            check_arm64_artifact(policy, cert, obj, cfg)?
+            // The eight payload bytes precede the return PC, NOP and void exit.
+            let tv = cfg.wire()
+            let high = tv.len() - 7
+            assert tv[high] == 0 && tv[high - 4] == 0x3f
+            tv[high] = 1
+            assert mallow.verify.check_arm64_cfg_tv_inproc(tv, policy, cert, obj) is .ParseError
+        }
+    }
+}
+
 test "arm64 CFG-TV opaque FP checks the scalar float corpus on both ABIs" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let source = std.sys.Fs.read_text("../tests/scalar_float/scalar.mlw")?.replace("target x86_64;", "target arm64;")

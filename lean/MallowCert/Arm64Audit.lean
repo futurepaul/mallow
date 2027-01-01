@@ -157,6 +157,21 @@ theorem fp_cast_wrong_input : fpCast .x1 false .add = false := by decide +kernel
 theorem fp_cast_wrong_sign : fpCast .x0 true .add = false := by decide +kernel
 theorem fp_cast_wrong_sum : fpCast .x0 false .sub = false := by decide +kernel
 
+-- An unused inline default has no transfer. A live fallback on one
+-- branch must still transfer its exact bits, once, at the correct width.
+private def fpDefault (w : Arm64Width) (live : Bool) (body : Array Arm64Insn) : Bool := Id.run do
+  let some ops := Cfg.fpLiteral w 2 0 | return false
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],if live then ops else [],.ret none⟩]⟩
+  checkArm64CfgTv ir (body.push .ret) {oneSpill with stop := body.size + 1}
+
+theorem fp_dead_default : fpDefault .w64 false #[] = true := by decide +kernel
+theorem fp_extra_default : fpDefault .w64 false #[.fp .w64 .v0 (.bits .xzr)] = false := by decide +kernel
+theorem fp_live_default : fpDefault .w32 true #[.fp .w32 .v0 (.bits .xzr)] = true := by decide +kernel
+theorem fp_missing_default : fpDefault .w32 true #[] = false := by decide +kernel
+theorem fp_wrong_default : fpDefault .w64 true #[.fp .w64 .v0 (.bits .x0)] = false := by decide +kernel
+theorem fp_wrong_width : fpDefault .w32 true #[.fp .w64 .v0 (.bits .xzr)] = false := by decide +kernel
+theorem fp_high_bits : (Cfg.fpLiteral .w32 2 0x100000000).isNone := by decide +kernel
+
 private def fpGuard (c : Arm64Cond) :=
   let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[.call (some 2) (Cfg.compareFP .w32 true) [],
     .unop 3 (.fpFlagsOf .mi) 2,.select 4 .choose 3 0 1],.ret (some 4)⟩]⟩

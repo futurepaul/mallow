@@ -1,9 +1,10 @@
+import MallowCert.CfgTvWire
 import MallowCert.Core.Abi
 import MallowCert.Arm64.CfgTv
 import MallowCert.Arm64Ffi
 
 namespace MallowCert.Arm64.Cfg
-open Core.CfgTv WireReader
+open Core.CfgTv WireReader CfgTvWire
 
 /- A6T1. All counts and IDs are LE u32. Each source value gets two IDs
    (pointer and optional length). Physical locations never supply an IR
@@ -34,19 +35,19 @@ private def ids (n : Nat) (limit := 65536) : WireDecode (List Nat) := do
 -- Eight registers in each bank plus A6P1's one-byte stack count.
 private def maxWords := 16 + 255
 
-private def scalar : Nat → Core.AbiScalarKind
-  | 1 => .u8 | 2 => .i8 | 3 => .u16 | 4 => .i16 | 5 => .u32 | 6 => .i32
-  | 7 => .bool | 8 => .i64 | 9 => .f32 | 10 | 11 => .f64 | _ => .u64
+private def scalar : UInt8 → Core.AbiScalarKind
+  | tyU8 => .u8 | tyI8 => .i8 | tyU16 => .u16 | tyI16 => .i16 | tyU32 => .u32 | tyI32 => .i32
+  | tyBool => .bool | tyI64 => .i64 | tyF32 => .f32 | tyF64 | armTyV128 => .f64 | _ => .u64
 
--- A V128 (tag 11) takes an FP register but its uninitialized lease
+-- A V128 takes an FP register but its uninitialized lease
 -- declaration is not a scalar constant or an FMOV.
-private def fp (t : Nat) := t == 9 || t == 10
+private def fp (t : UInt8) := t == tyF32 || t == tyF64
 
-private def gpWords (ts : Array Nat) (ids : List Nat) := ids.filter fun id => !Core.scalarIsFloat (scalar ts[id]!)
+private def gpWords (ts : Array UInt8) (ids : List Nat) := ids.filter fun id => !Core.scalarIsFloat (scalar ts[id]!)
 
 /-- The scalar projection already splits slices and pools into two words.
     AAPCS64 reserves eight bytes but only the declared width may be read. -/
-private def stackParams (fmt : Format) (ts : Array Nat) (params : List Nat) :=
+private def stackParams (fmt : Format) (ts : Array UInt8) (params : List Nat) :=
   let cfg := Core.abiConfig (if fmt == .elf then .linuxArm64 else .darwinArm64)
   let kinds := params.map fun id => scalar ts[id]!
   let words := Core.placeWords cfg (Core.startCursor cfg) kinds
@@ -66,14 +67,14 @@ private def frameDepth (code : Array Arm64Insn) (lo hi : Nat) : Nat := Id.run do
     | _ => break
   return depth
 
-private def home (depth t : Nat) : WireDecode (Option H) := do
+private def home (depth : Nat) (t : UInt8) : WireDecode (Option H) := do
   let x := (← u32).toNat
-  if x == 0xffffffff then return none
-  if x == 0xfffffffe then return some (.imm (BitVec.ofNat 64 (← u64).toNat))
+  if x == homeAbsent.toNat then return none
+  if x == homeImm.toNat then return some (.imm (BitVec.ofNat 64 (← u64).toNat))
   if x < 29 then return some (.reg (← regs[x]?))
-  guard (32 ≤ x && x < 4128 + 255*8)
-  if x < 4128 then return some (.frameSlot (slotId (8*(x-32)) 8))
-  return some (.frameSlot (slotId (depth+(x-4128)) (Core.scalarBytes (scalar t))))
+  guard (homeFrame.toNat ≤ x && x < armHomeCaller.toNat + 255*8)
+  if x < armHomeCaller.toNat then return some (.frameSlot (slotId (8*(x-homeFrame.toNat)) 8))
+  return some (.frameSlot (slotId (depth+(x-armHomeCaller.toNat)) (Core.scalarBytes (scalar t))))
 
 private def edge (n blocks : Nat) : WireDecode Edge := do
   let dest ← idField blocks
@@ -83,34 +84,34 @@ private def edge (n blocks : Nat) : WireDecode Edge := do
 
 private def exitField (n blocks : Nat) : WireDecode Exit := do
   match ← byte with
-  | 0 => return .ret none
-  | 1 => return .ret (some (← idField n))
-  | 2 => return .br (← edge n blocks)
-  | 3 => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
-  | 4 => return .unreachable
+  | exitVoid => return .ret none
+  | exitValue => return .ret (some (← idField n))
+  | exitBr => return .br (← edge n blocks)
+  | exitCondBr => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
+  | exitUnreachable => return .unreachable
   | _ => failure
 
 abbrev U := IrOp Op
 
-private def width (t : Nat) := if t == 5 || t == 6 || t == 9 then Arm64Width.w32 else .w64
-private def isSigned (t : Nat) := t == 2 || t == 4 || t == 6 || t == 8
-private def bits (t : Nat) := if t == 7 then 1 else if t == 0 then 64 else 8 * 2^((t-1)/2)
+private def width (t : UInt8) := if t == tyU32 || t == tyI32 || t == tyF32 then Arm64Width.w32 else .w64
+private def isSigned (t : UInt8) := t == tyI8 || t == tyI16 || t == tyI32 || t == tyI64
+private def bits (t : UInt8) := if t == tyBool then 1 else if t == tyU64 then 64 else 8 * 2^((t.toNat-1)/2)
 
-private def normalize (t d a : Nat) : U :=
+private def normalize (t : UInt8) (d a : Nat) : U :=
   match t with
-  | 1 => .cast d (.ext .uxtb) a
-  | 2 => .cast d (.ext .sxtb) a
-  | 3 => .cast d (.ext .uxth) a
-  | 4 => .cast d (.ext .sxth) a
-  | 5 => .cast d .narrow a
-  | 6 => .cast d (.ext .sxtw) a
-  | 7 => .cast d (.tst .ne) a
+  | tyU8 => .cast d (.ext .uxtb) a
+  | tyI8 => .cast d (.ext .sxtb) a
+  | tyU16 => .cast d (.ext .uxth) a
+  | tyI16 => .cast d (.ext .sxth) a
+  | tyU32 => .cast d .narrow a
+  | tyI32 => .cast d (.ext .sxtw) a
+  | tyBool => .cast d (.tst .ne) a
   | _ => .copy d a
 
-private def finish (t d : Nat) (op : U) : List U :=
-  if t == 0 || t == 5 || t == 8 then [op] else [op, normalize t d d]
+private def finish (t : UInt8) (d : Nat) (op : U) : List U :=
+  if t == tyU64 || t == tyU32 || t == tyI64 then [op] else [op, normalize t d d]
 
-private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat) : Option (List U) := do
+private def binary (ts : Array UInt8) (homes : Array (Option H)) (tag : UInt8) (d a b : Nat) : Option (List U) := do
   let ty := ts[d]!
   let w := width ty
   let sx := isSigned ts[a]! || isSigned ts[b]!
@@ -118,27 +119,52 @@ private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat)
     guard (ts[a]! == ts[b]!)
     if fp ty then
       guard (ty == ts[a]!)
-      let op ← #[ScalarFP.fadd,.fsub,.fmul,.fdiv][tag]?
+      let op ← match tag with
+        | binAdd => pure ScalarFP.fadd
+        | binSub => pure .fsub
+        | binMul => pure .fmul
+        | binDiv => pure .fdiv
+        | _ => failure
       return [.call none (binaryFP w op) []]
     -- Ordered comparisons must retain the unordered (NaN) case.
-    guard (tag ≥ 10 && ty == 7)
-    let cc ← #[Arm64Cond.eq,.ne,.mi,.ls,.gt,.ge][tag-10]?
+    guard (ty == tyBool)
+    let cc ← match tag with
+      | binEq => pure Arm64Cond.eq
+      | binNe => pure .ne
+      | binLt => pure .mi
+      | binLe => pure .ls
+      | binGt => pure .gt
+      | binGe => pure .ge
+      | _ => failure
     let test := if homes[d]?.join.isSome then Op.fpTest else Op.fpFlagsOf
     return [.call (some d) (compareFP (width ts[a]!) true) [], .unop d (test cc) d]
-  if tag ≥ 10 then
-    let ops : Array Op := #[.cmp .eq,.cmp .ne,.cmp (if sx then .lt else .lo),
-      .cmp (if sx then .le else .ls),.cmp (if sx then .gt else .hi),.cmp (if sx then .ge else .hs),
-      .andThen,.orElse]
-    let op ← ops[tag-10]?
-    let .cmp c := op | return [.binop d op a b]
+  if tag ≥ binEq then
+    if tag == binAnd then return [.binop d .andThen a b]
+    if tag == binOr then return [.binop d .orElse a b]
+    let c ← match tag with
+      | binEq => pure Arm64Cond.eq
+      | binNe => pure .ne
+      | binLt => pure (if sx then .lt else .lo)
+      | binLe => pure (if sx then .le else .ls)
+      | binGt => pure (if sx then .gt else .hi)
+      | binGe => pure (if sx then .ge else .hs)
+      | _ => failure
     -- A deferred comparison is evaluated by the branch/select itself.
     -- A CSET result instead denotes a word which can be tested again.
     let cmp := if homes[d]?.join.isSome then Op.cmp else Op.flagsOf
     return [.binop d (cmp c) a b]
-  let div := if isSigned ty then Alu.sdiv else .udiv
-  let ops := #[Alu.add,.sub,.mul,div,div,.and,.orr,.eor,.lsl,if isSigned ty then .asr else .lsr]
-  let op ← ops[tag]?
-  if tag == 4 then
+  let op ← match tag with
+    | binAdd => pure Alu.add
+    | binSub => pure .sub
+    | binMul => pure .mul
+    | binDiv | binRem => pure (if isSigned ty then .sdiv else .udiv)
+    | binBitAnd => pure .and
+    | binBitOr => pure .orr
+    | binBitXor => pure .eor
+    | binShl => pure .lsl
+    | binShr => pure (if isSigned ty then .asr else .lsr)
+    | _ => failure
+  if tag == binRem then
     let tmp := ts.size + 1
     return .binop tmp (.alu op w) a b :: finish ty d (.select d (.combine true w) tmp b a)
   return finish ty d (.binop d (.alu op w) a b)
@@ -146,11 +172,11 @@ private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat)
 /-- Place both banks before projecting the GP arguments. In particular,
     the ninth FP argument can precede a packed GP stack byte. The policy
     supplies the callee's declared widths even for wider source values. -/
-private def readCall (fmt : Format) (targets : List ProcGrant) (ts : Array Nat) :
+private def readCall (fmt : Format) (targets : List ProcGrant) (ts : Array UInt8) :
     WireDecode (String × List (Nat × Nat) × List U) := do
   let n := ts.size
   let x := (← u32).toNat
-  guard (x == 0xffffffff || x < n)
+  guard (x == noResult.toNat || x < n)
   let f ← name
   let allArgs ← ids n maxWords
   let layout := stackParams fmt ts allArgs
@@ -167,29 +193,29 @@ private def readCall (fmt : Format) (targets : List ProcGrant) (ts : Array Nat) 
       casts := IrOp.cast tmp op id :: casts
       words := tmp :: words
     else words := id :: words
-  let d := if x == 0xffffffff then none else some x
+  let d := if x == noResult.toNat then none else some x
   let call := IrOp.call d f words.reverse
   return (f,slots,casts.reverse ++ (if d.isSome then [call,normalize ts[x]! x x] else [call]))
 
-private def operation (ts : Array Nat)
-    (homes : Array (Option H)) (tag : Nat) : WireDecode (List U) := do
+private def operation (ts : Array UInt8)
+    (homes : Array (Option H)) (tag : UInt8) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
   match tag with
-  | 0 => return []
-  | 1 =>
+  | opNop => return []
+  | opConst =>
     let d ← val
     let k := BitVec.ofNat 64 (← u64).toNat
     if fp ts[d]! then return [.const d k,.call none (toV (width ts[d]!)) [d]]
     return [.const d k,normalize ts[d]! d d]
-  | 5 =>
-    let kind := (← byte).toNat
+  | opBinop =>
+    let kind ← byte
     let d ← val
     let a ← val
     let b ← val
     let some ops := binary ts homes kind d a b | failure
     return ops
-  | 6 =>
+  | opSelect =>
     let d ← val
     let c ← val
     let a ← val
@@ -197,25 +223,25 @@ private def operation (ts : Array Nat)
     if fp ts[d]! then
       return [.unop (n+1) .fpCondition c, .call none (selectFP (width ts[d]!)) [n+1]]
     return [.select d .choose c a b]
-  | 10 => return [.binop (← val) (.alu .umulh .w64) (← val) (← val)]
+  | opMulHi => return [.binop (← val) (.alu .umulh .w64) (← val) (← val)]
   | _ => failure
 
 -- A page relocation and its low twelve bits must both name the IR symbol.
 private def globalAddress (d tmp : Nat) (sym : String) : List U :=
   [.reloc d sym false,.reloc tmp sym true,.binop d (.alu .add .w64) d tmp]
 
-private def memory (ts : Array Nat) (tag : Nat) : WireDecode (List U) := do
+private def memory (ts : Array UInt8) (tag : UInt8) : WireDecode (List U) := do
   let n := ts.size
   let d ← idField n
-  let store := tag == 8 || tag == 16
+  let store := tag == opStore || tag == opStoreGlobal
   let mut setup := []
   let mut a := n+1
   let mut sx := isSigned ts[d]!
-  if tag ≥ 15 then
+  if tag ≥ opLoadGlobal then
     setup := globalAddress a (n+2) (← name)
     let flag ← byte
-    guard (flag ≤ 1)
-    sx := flag == 1
+    guard (flag == flagUnsigned || flag == flagSigned)
+    sx := flag == flagSigned
   else a ← idField n
   let j := (← u32).toNat
   guard (j ≤ n)
@@ -231,20 +257,25 @@ private def memory (ts : Array Nat) (tag : Nat) : WireDecode (List U) := do
     return tagged ++ [.load (n+2) size false addr j stride off]
   if store then return setup ++ [.store size a j stride off d]
   let load : U := .load d size (size < 8 && sx) a j stride off
-  return setup ++ (if ts[d]! == 7 then [load,normalize 7 d d] else [load])
+  return setup ++ (if ts[d]! == tyBool then [load,normalize tyBool d d] else [load])
 
-private def readOp (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : WireDecode (List U) := do
+private def readOp (ts : Array UInt8) (homes : Array (Option H)) (tag : UInt8) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
-  if tag == 28 then
+  if tag == armOpFloat then
     let d ← val
     guard (fp ts[d]!)
     let w := width ts[d]!
-    let kind := (← byte).toNat
-    if kind == 4 then return [.call none (fmaFP w) []]
-    let some op := #[FPUnary.sqrt,.floor,.ceil,.trunc][kind]? | failure
+    let kind ← byte
+    if kind == armFpFma then return [.call none (fmaFP w) []]
+    let op ← match kind with
+      | armFpSqrt => pure FPUnary.sqrt
+      | armFpFloor => pure .floor
+      | armFpCeil => pure .ceil
+      | armFpTrunc => pure .trunc
+      | _ => failure
     return [.call none (unaryFP w op) []]
-  if tag == 23 || tag == 24 then
+  if tag == opSimdLoad || tag == opSimdStore then
     let a ← val
     let j := (← u32).toNat
     let size ← byte
@@ -252,19 +283,19 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : Wir
     let off := (← u32).toNat
     let mask ← byte
     let lane ← byte
-    guard (j ≤ n && size == 16 && stride > 0 && mask == 0 && lane == 0)
+    guard (j ≤ n && size == 16 && stride > 0 && mask == noMask && lane == noMask)
     -- No scalar binding for the 128-bit payload.
-    if tag == 24 then return [.store 16 a j stride off n]
+    if tag == opSimdStore then return [.store 16 a j stride off n]
     return [.load (n+1) 16 false a j stride off]
-  if tag == 25 then
+  if tag == opSimdFromGpr then
     let a ← val
     return [.call none (toV (width ts[a]!)) [a]]
-  if tag == 26 then
+  if tag == opSimdToGpr then
     let d ← val
     let bytes ← byte
     guard (bytes == 4 || bytes == 8)
     return [.call (some d) (fromV (if bytes == 4 then .w32 else .w64)) []]
-  if tag == 2 || tag == 3 then
+  if tag == opCopy || tag == opCast then
     let d ← val
     let a ← val
     let t := ts[d]!
@@ -274,37 +305,37 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : Wir
       return [.call none (unaryFP (width t) .convert) []]
     if fp t then return [.call none (convert true (width t) (width u) (!isSigned u)) [a]]
     if fp u then
-      if t == 7 then return [.call (some d) (compareFP (width u) false) [],.unop d (.fpTest .ne) d]
+      if t == tyBool then return [.call (some d) (compareFP (width u) false) [],.unop d (.fpTest .ne) d]
       return finish t d (.call (some d) (convert false (width u) (width t) (!isSigned t)) [])
-    if tag == 2 then
-      if t == 7 && u != 7 then return [.cast d (.bit false) a]
+    if tag == opCopy then
+      if t == tyBool && u != tyBool then return [.cast d (.bit false) a]
       if bits t < bits u then return [normalize t d a]
       return [.copy d a]
-    if t == 7 && u != 7 then return [.cast d .toBool a]
-    if bits t == 64 || u == 7 ||
+    if t == tyBool && u != tyBool then return [.cast d .toBool a]
+    if bits t == 64 || u == tyBool ||
         (if isSigned u then isSigned t && bits t ≥ bits u
          else bits t > bits u || (bits t == bits u && !isSigned t)) then return [.copy d a]
     return [normalize t d a]
-  if tag == 4 then
+  if tag == opUnop then
     let kind ← byte
     let d ← val
     let a ← val
     let t := ts[d]!
-    if fp t && kind == 0 then return [.call none (unaryFP (width t) .neg) []]
+    if fp t && kind == unNeg then return [.call none (unaryFP (width t) .neg) []]
     match kind with
-    | 0 => return finish t d (.unop d (.minus (width t)) a)
-    | 1 => return [.unop d .neg a]
-    | 2 =>
-      if t == 7 || ts[a]! == 7 then return [.unop d (.bit true) a]
+    | unNeg => return finish t d (.unop d (.minus (width t)) a)
+    | unNot => return [.unop d .neg a]
+    | unBitNot =>
+      if t == tyBool || ts[a]! == tyBool then return [.unop d (.bit true) a]
       return finish t d (.unop d (.inv (width t)) a)
     | _ => failure
-  if tag == 7 || tag == 8 || tag == 15 || tag == 16 then return ← memory ts tag
-  if tag == 13 then
+  if tag == opLoad || tag == opStore || tag == opLoadGlobal || tag == opStoreGlobal then return ← memory ts tag
+  if tag == opCopyPair then
     let d ← val
     let a ← val
     guard (d%2 == 0 && a%2 == 0 && d+1 < n && a+1 < n)
     return [.copy d a,.copy (d+1) (a+1)]
-  if tag == 17 then
+  if tag == opBit then
     let kind ← byte
     let width ← byte
     guard (width == 32 || width == 64)
@@ -313,28 +344,28 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : Wir
     let a ← val
     let bits := fun op => IrOp.unop d (Op.bitop op w) a
     let ops ← match kind with
-      | 0 => pure [bits .rev]
-      | 1 => pure [bits .rev16]
-      | 2 => pure [bits .rbit]
-      | 3 => pure [bits .clz]
-      | 4 => pure [bits .rbit,.unop d (.bitop .clz w) d]
-      | 5 => pure [.call none (toV w) [a],if width == 32 then .cast d .narrow a else .copy d a,
+      | bitSwap => pure [bits .rev]
+      | bitRev16 => pure [bits .rev16]
+      | bitRbit => pure [bits .rbit]
+      | bitClz => pure [bits .clz]
+      | bitCtz => pure [bits .rbit,.unop d (.bitop .clz w) d]
+      | bitPopcnt => pure [.call none (toV w) [a],if width == 32 then .cast d .narrow a else .copy d a,
           .unop d (.lanes .cnt) d,.unop d (.lanes .addv) d,.cast d .narrow d]
       | _ => failure
-    return if width == 32 && ts[d]! != 5 then ops ++ [normalize ts[d]! d d] else ops
-  if tag == 14 then return globalAddress (← val) (n+2) (← name)
-  if tag == 11 || tag == 12 then
+    return if width == 32 && ts[d]! != tyU32 then ops ++ [normalize ts[d]! d d] else ops
+  if tag == opGlobalAddr then return globalAddress (← val) (n+2) (← name)
+  if tag == opMin || tag == opMax then
     let d ← val
     let a ← val
     let b ← val
     if fp ts[d]! then
       let w := width ts[d]!
-      let cc := if tag == 11 then Arm64Cond.mi else .gt
-      let op := if tag == 11 then ScalarFP.fmin else .fmax
+      let cc := if tag == opMin then Arm64Cond.mi else .gt
+      let op := if tag == opMin then ScalarFP.fmin else .fmax
       return [.call (some d) (compareFP w true) [],.unop d (.fpTest cc) d,
         .call none (binaryFP w op) [],.call none (selectFP w) [d]]
     let sx := isSigned ts[d]! || isSigned ts[a]! || isSigned ts[b]!
-    let cc : Arm64Cond := if tag == 11 then (if sx then .lt else .lo) else (if sx then .gt else .hi)
+    let cc : Arm64Cond := if tag == opMin then (if sx then .lt else .lo) else (if sx then .gt else .hi)
     return [.binop d (.minmax cc) a b]
   operation ts homes tag
 
@@ -506,8 +537,8 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   let mut ts := #[]
   let mut homes := #[]
   for _ in [:n] do
-    let t := (← byte).toNat
-    guard (t ≤ 11)
+    let t ← byte
+    guard (t ≤ armTyV128)
     ts := ts.push t
     homes := homes.push (← home depth t)
   let allParams ← ids n maxWords
@@ -521,7 +552,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   -- Carry their unextended input across cuts, as on x86-64.
   let raw := fun id => match homes[id]?.join with
     | some (.frameSlot j) =>
-      if depth ≤ slotOff j && [2,4,6,7].contains ts[id]! then n+4+id else id
+      if depth ≤ slotOff j && [tyI8,tyI16,tyI32,tyBool].contains ts[id]! then n+4+id else id
     | _ => id
   let args := params.map raw
   let nb ← count 8192
@@ -539,7 +570,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
       if bi == 0 || raw id != id then
         -- An unsigned stack load is already zero-extended to 64 bits.
         let t := ts[id]!
-        if i < 8 || [2,4,6,7].contains t then ops := normalize t id (raw id) :: ops
+        if i < 8 || [tyI8,tyI16,tyI32,tyBool].contains t then ops := normalize t id (raw id) :: ops
     -- A shared expression DAG can denote an exponentially large tree
     -- (e.g. x := x+x). Bound structural comparison work before expanding it.
     let mut sizes : Std.HashMap Nat Nat := {}
@@ -552,9 +583,9 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
       prev := atPC
-      let tag := (← byte).toNat
+      let tag ← byte
       let mut seq := []
-      if tag == 9 then
+      if tag == opCall then
         let (f,slots,body) ← readCall fmt q.targets ts
         guard (calls.getD f slots == slots)
         calls := calls.insert f slots
@@ -637,7 +668,7 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   return ⟨q.name,ir,{cert with targets}⟩
 
 private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Witness) := do
-  guard ((← u32) == 0x31543641)
+  guard ((← u32) == armMagic)
   let ps := policies p o
   guard ((← count) == ps.length)
   let mut checked := []
@@ -645,8 +676,10 @@ private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireD
     let nm ← name
     guard (nm == q.name)
     let reason ← byte
-    guard (reason ≤ 10 && reason != 6)
-    if reason == 0 then checked := (← readProc fmt q o.code) :: checked
+    -- Stack arguments are checked on ARM64. Reject the retired skip code.
+    guard ([checkedRow,skipUnsafe,skipFuel,skipGuard,skipStorage,skipType,
+      skipAsm,skipIntrinsic,skipExtended,armSkipShortCircuitFp].contains reason)
+    if reason == checkedRow then checked := (← readProc fmt q o.code) :: checked
   guard ((← get).remaining == 0)
   return checked.reverse
 

@@ -37,6 +37,7 @@ priv struct Arm64Builder {
     lazy: Set<u32>
     conds: Map<u32, mallow.ir.IrOp>
     known: Map<u32, i64>
+    masked: Map<u32, i64> = Map.new()
     needed: Vec<bool>
     exits: Vec<Vec<u64>>
     redirect: Vec<u64> = []
@@ -873,30 +874,68 @@ priv fn arm64_prologue(mut b: Arm64Builder, record: bool) {
     }
 }
 
+// A forwarder can still contain IR operations after all their copies
+// coalesce. Only skip renames whose physical emission is empty, including
+// both halves of a fat handle. A narrowing cast can need a self-move.
+priv fn arm64_empty_body(b: Arm64Builder, bi: u64, elided: Set<u64>) -> bool {
+    let blk = b.pr.blocks[bi]
+    for oi in blk.op_start.to_u64()..(blk.op_start + blk.op_len).to_u64() {
+        if elided.contains(oi) { continue }
+        let op = b.pr.ops[oi]
+        let .Some(d) = op.dst_val() else { return false }
+        if !arm64_is_rename(op, b.known) { return false }
+        if !b.needed[d.to_u64()] { continue }
+        let dst = b.homes[d.to_u64()]
+        if b.known.contains(d) {
+            if dst.primary is .Reg(_) { return false }
+            continue
+        }
+        let ty = b.pr.vals[d.to_u64()].ty
+        match op {
+            .Copy { src, .. } | .PoolTagCast { src, .. } => {
+                if dst != b.homes[src.idx.to_u64()] { return false }
+                if op is .Copy { .. } && ty.narrows_copy_from(b.pr.vals[src.idx.to_u64()].ty) { return false }
+            }
+            .Cast { src, .. } => {
+                let from = b.pr.vals[src.idx.to_u64()].ty
+                if arm64_is_fp_ty(from) || arm64_is_fp_ty(ty) || !arm64_widens(from, ty)
+                    || dst.primary != arm64_primary(b, src.idx) { return false }
+            }
+            .LoadLayoutField { base, .. } => if b.homes[base.idx.to_u64()].aux != .Some(dst.primary) { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
 // CFG-TV permits a zero-instruction edge only to a later source block.
-// Alias empty forward blocks to their successor. A loop latch still needs
-// a real branch, so put a single-entry latch next to its predecessor.
-priv fn arm64_layout(mut b: Arm64Builder) -> Vec<u64> {
+// Backward cuts with the same destination can share one real branch.
+priv fn arm64_layout(mut b: Arm64Builder, elided: Set<u64>) -> Vec<u64> {
     let n = b.pr.blocks.len()
     let order = b.redirect.clone()
     if b.recording || b.pr.fuel_reg().is_some() || b.pr.has_unsafe_block
         || b.pr.ops.any({ op => op is .InlineAsm { .. } }) { return order }
     let stub: Vec<bool> = Vec.filled(n, false)
+    let latch: Vec<u64> = Vec.filled(n, n)
     let i = n
     while i > 1 {
         i -= 1
-        if b.pr.blocks[i].op_len != 0 || b.exits[i].len() != 1 { continue }
+        if b.exits[i].len() != 1 || !arm64_empty_body(b, i, elided) { continue }
         let ei = b.exits[i][0]
         let e = b.pr.edges[ei]
         if !(e.kind is .Uncond | .Fallthrough) || !arm64_edge_moves(b, ei).is_empty() { continue }
         let to = e.to.idx.to_u64()
         if to > i { b.redirect[i] = b.redirect[to] }
-        else { stub[i] = true }
+        else if latch[to] != n { b.redirect[i] = latch[to] }
+        else { stub[i] = true; latch[to] = i }
     }
-    let incoming: Vec<u32> = Vec.filled(n, 0)
+    // Place a shared branch after its last predecessor, so earlier
+    // predecessors can target it without introducing new back edges.
+    let last: Vec<u64> = Vec.filled(n, 0)
     for e in b.pr.edges {
         let from = e.from.idx.to_u64()
-        if b.redirect[from] == from { incoming[b.redirect[e.to.idx.to_u64()]] += 1 }
+        let to = b.redirect[e.to.idx.to_u64()]
+        if b.redirect[from] == from && from > last[to] { last[to] = from }
     }
     order.clear()
     let placed: Vec<bool> = Vec.filled(n, false)
@@ -906,7 +945,7 @@ priv fn arm64_layout(mut b: Arm64Builder) -> Vec<u64> {
         if b.exits[bi].len() == 2 && b.exits[bi].any({ ei => !arm64_edge_moves(b, ei).is_empty() }) { continue }
         for ei in b.exits[bi] {
             let to = b.redirect[b.pr.edges[ei].to.idx.to_u64()]
-            if to > bi && stub[to] && incoming[to] == 1 {
+            if to > bi && stub[to] && last[to] == bi {
                 order.push(to)
                 placed[to] = true
                 break
@@ -924,7 +963,7 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
         b.code.push(.Mov { w: .W64, d: .X15, n: mallow.isa.aapcs64_arg_reg(r) ?? .Xzr })
     }
     arm64_prologue(mut b, !b.is_leaf)
-    let order = arm64_layout(mut b)
+    let order = arm64_layout(mut b, elided)
     if !b.recording {
         b.code.block_pc = Vec.filled(b.pr.blocks.len(), 0)
         b.code.exit_pc = Vec.filled(b.pr.blocks.len(), 0)
@@ -957,6 +996,8 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
                 let pc = b.code.block_pc[b.redirect[i]]
                 b.code.block_pc[i] = pc
                 b.code.exit_pc[i] = pc
+                let blk = b.pr.blocks[i]
+                for oi in blk.op_start..blk.op_start + blk.op_len { b.code.op_pc[oi.to_u64()] = pc }
             }
         }
         // A fallthrough needs a CFG cut, but no assembler label.
@@ -1420,6 +1461,7 @@ priv fn emit_arm64_epilogue_ret(mut b: Arm64Builder) {
 }
 
 priv fn emit_arm64_block(mut b: Arm64Builder, bi: u64, elided: Set<u64>) {
+    if !b.masked.is_empty() { b.masked = Map.new() }
     let blk = b.pr.blocks[bi]
     let start = blk.op_start.to_u64()
     let end = start + blk.op_len.to_u64()
@@ -1529,7 +1571,8 @@ priv fn emit_arm64_exit(mut b: Arm64Builder, bi: u64) {
         b.label_seq += 1
         let skip = ".L_${b.pr.name}_sk${b.label_seq}"
         emit_arm64_cond_branch(mut b, cv, skip, t_next)
-        arm64_take_edge(mut b, if t_next { fei } else { tei })
+        // Even if both targets alias, the first arm must skip the other moves.
+        arm64_take_edge(mut b, if t_next { fei } else { tei }, false)
         b.code.label(skip)
         arm64_take_edge(mut b, if t_next { tei } else { fei })
     }
@@ -1537,7 +1580,7 @@ priv fn emit_arm64_exit(mut b: Arm64Builder, bi: u64) {
 
 priv fn arm64_block_label(b: Arm64Builder, ei: u64) -> str { ".L_${b.pr.name}_bb${b.redirect[b.pr.edges[ei].to.idx.to_u64()]}" }
 
-priv fn arm64_take_edge(mut b: Arm64Builder, ei: u64) {
+priv fn arm64_take_edge(mut b: Arm64Builder, ei: u64, fallthrough: bool = true) {
     if b.recording { arm64_record_edge(mut b, ei); return }
     arm64_moves(mut b, arm64_edge_moves(b, ei))
     let edge = b.pr.edges[ei]
@@ -1546,7 +1589,7 @@ priv fn arm64_take_edge(mut b: Arm64Builder, ei: u64) {
     // A forward alias can put a backward edge next to its target. The
     // source cut must still take a machine step before returning to it.
     let back = to <= from && from < b.code.block_pc.len() && b.code.block_pc[from].to_u64() == b.code.insns.len()
-    if back || b.redirect[to] != b.next_block { b.code.jump(.B { delta: 0 }, arm64_block_label(b, ei)) }
+    if !fallthrough || back || b.redirect[to] != b.next_block { b.code.jump(.B { delta: 0 }, arm64_block_label(b, ei)) }
 }
 
 priv fn emit_arm64_cond_branch(mut b: Arm64Builder, cv: u32, target_lbl: str, want_true: bool) {
@@ -1811,13 +1854,19 @@ priv fn arm64_fp_result(mut b: Arm64Builder, d: u32, expr: mallow.isa.Arm64FPExp
     arm64_store_fp_home(mut b, w, t, h)
 }
 
+// CFG-TV folds narrow(literal) within an expression, but does not
+// import a binary operation as a literal at the next block cut.
+priv fn arm64_alu_literal(b: Arm64Builder, v: u32) -> Option<i64> {
+    if b.known.get_cloned(v) is .Some(k) { .Some(k) } else { b.masked.get_cloned(v) }
+}
+
 // One instruction for `lhs op rhs`, with a literal operand as an immediate.
 // `.None` asks for the register form. `.Some(true)` means that the result
 // already has the register form of its type.
 priv fn arm64_immediate_op(mut b: Arm64Builder, op: mallow.syntax.BinOp, w: mallow.isa.Arm64Width, signed: bool,
-    d: mallow.isa.Arm64Reg, lhs: u32, rhs: u32) -> Option<bool> {
-    let left = b.known.get_cloned(lhs)
-    let (v, k) = if b.known.get_cloned(rhs) is .Some(k) { (lhs, k) }
+    d: mallow.isa.Arm64Reg, dst: u32, lhs: u32, rhs: u32) -> Option<bool> {
+    let left = arm64_alu_literal(b, lhs)
+    let (v, k) = if arm64_alu_literal(b, rhs) is .Some(k) { (lhs, k) }
         else if (op is .Add | .BitAnd | .BitXor) && left is .Some(k) { (rhs, k) } else { return .None }
     let word = if w is .W32 { k.to_u64() & 0xffff_ffff } else { k.to_u64() }
     let insn: mallow.isa.Arm64Insn = match op {
@@ -1843,6 +1892,13 @@ priv fn arm64_immediate_op(mut b: Arm64Builder, op: mallow.syntax.BinOp, w: mall
             .BitOne { xor: true, d, n: arm64_read(mut b, v, .X9) }
         }
         _ => return .None
+    }
+    // CFG-TV folds these masks on literals only. A W result of an
+    // arbitrary expression still needs an explicit narrow term.
+    if op is .BitAnd && b.pr.vals[dst.to_u64()].ty is .Prim(.U32 | .U64 | .I64)
+        && arm64_alu_literal(b, v) is .Some(x) {
+        b.masked.insert(dst, (x.to_u64() & word).to_i64())
+        if insn is .Mov { w: .W32, n, .. } && d == n && x.to_u64() <= word { return .Some(false) }
     }
     b.code.push(insn)
     .Some(op is .BitAnd && word <= 0xffff)
@@ -1906,7 +1962,7 @@ priv fn arm64_bin_op(mut b: Arm64Builder, dst: u32, bop: mallow.syntax.BinOp, lh
             return
         }
     }
-    let done = arm64_immediate_op(mut b, bop, w, signed, d, lhs, rhs)
+    let done = arm64_immediate_op(mut b, bop, w, signed, d, dst, lhs, rhs)
     if done is .None {
         let n = arm64_read(mut b, lhs, .X9)
         let m = arm64_read(mut b, rhs, .X10)
@@ -2130,6 +2186,13 @@ priv fn arm64_neon_op(mut b: Arm64Builder, op: str, args: Vec<str>) {
 }
 
 priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
+    // A masked literal is already in the register form of all three
+    // types. Keep recording the operands until allocation fixes the homes.
+    if op is .Cast { dst, src, .. } | .Copy { dst, src } && b.masked.get_cloned(src.idx) is .Some(k)
+        && b.pr.vals[dst.idx.to_u64()].ty is .Prim(.U32 | .U64 | .I64) {
+        b.masked.insert(dst.idx, k)
+        if arm64_primary(b, src.idx) is .Reg(r) && arm64_primary(b, dst.idx) == .Reg(r) { return }
+    }
     match op {
         .Const { dst, value, float_text, .. } => {
             // A vector declaration starts an uninitialized lease.

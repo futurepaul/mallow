@@ -138,11 +138,81 @@ pub fn RegFlow.prune(mut f: RegFlow, optional: Vec<bool>) {
     }
 }
 
-/// Expected executions of each block: ten per enclosing loop. In layout order
-/// a backward edge spans the blocks of its loop.
+/// Count the natural loops containing each IR block, in block ID order.
+priv fn compute_block_loop_depths(pr: mallow.ir.IrProc) -> Vec<u32> {
+    let nb = pr.blocks.len()
+    let depths: Vec<u32> = Vec.filled(nb, 0u32)
+    if nb == 0 { return depths }
+    let succs: Vec<Vec<u64>> = Vec.filled(nb, [])
+    let preds: Vec<Vec<u64>> = Vec.filled(nb, [])
+    for e in pr.edges {
+        let u = e.from.idx.to_u64()
+        let v = e.to.idx.to_u64()
+        if u < nb && v < nb {
+            if !succs[u].contains(v) { succs[u].push(v) }
+            if !preds[v].contains(u) { preds[v].push(u) }
+        }
+    }
+    // Find back-edges via iterative DFS from entry block 0
+    let color: Vec<u8> = Vec.filled(nb, 0u8)
+    let stk_n: Vec<u64> = [0]
+    let stk_e: Vec<u64> = [0]
+    let back_edges: Vec<(u64, u64)> = []
+    color[0] = 1
+    while !stk_n.is_empty() {
+        let top = stk_n.len() - 1
+        let u = stk_n[top]
+        let ei = stk_e[top]
+        if ei < succs[u].len() {
+            stk_e[top] = ei + 1
+            let v = succs[u][ei]
+            if color[v] == 1 {
+                back_edges.push((u, v))
+            } else if color[v] == 0 {
+                color[v] = 1
+                stk_n.push(v)
+                stk_e.push(0)
+            }
+        } else {
+            color[u] = 2
+            stk_n.truncate(top)
+            stk_e.truncate(top)
+        }
+    }
+    // Natural loop membership via reverse BFS from each back-edge tail up to header
+    for be in back_edges {
+        let tail = be.0
+        let head = be.1
+        let in_loop: Vec<bool> = Vec.filled(nb, false)
+        in_loop[head] = true
+        let q: Vec<u64> = []
+        if !in_loop[tail] {
+            in_loop[tail] = true
+            q.push(tail)
+        }
+        let qh: u64 = 0
+        while qh < q.len() {
+            let cur = q[qh]
+            qh += 1
+            for pr_b in preds[cur] {
+                if !in_loop[pr_b] {
+                    in_loop[pr_b] = true
+                    q.push(pr_b)
+                }
+            }
+        }
+        for bi in 0..nb {
+            if in_loop[bi] {
+                depths[bi] += 1
+            }
+        }
+    }
+    depths
+}
+
+/// Estimate ten executions per enclosing loop. Without IR depths, approximate
+/// each loop by the layout span of its backward edges.
 pub fn RegFlow.weights(f: RegFlow) -> Vec<u64> {
-    // A backend with an existing CFG analysis can supply natural loops.
-    // Block numbers alone also count backwards jumps to non-loop joins.
     if !f.loop_depths.is_empty() {
         return f.loop_depths.map { depth =>
             let w = 1u64

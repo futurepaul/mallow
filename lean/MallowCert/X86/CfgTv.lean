@@ -1,6 +1,5 @@
 import MallowCert.Core.CfgTv
 import MallowCert.Object
-import MallowCert.Tv
 
 /-! Validate the decoded, symbol-resolved SysV program used by the safety
 checker. A cut is before a block's first instruction, including the entire
@@ -9,7 +8,7 @@ namespace MallowCert
 open Core.CfgTv
 namespace X86.Cfg
 
-deriving instance Ord for AluOp, CountOp, Term
+deriving instance Ord for Width, Cond, AluOp, CountOp, Term
 
 inductive Op where
   | alu (o : AluOp) (w : Width)

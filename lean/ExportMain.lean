@@ -3,6 +3,7 @@ import MallowCert.ExportLangBlood
 import MallowCert.ExportArm64Blood
 import MallowCert.ExportWasmBlood
 import MallowCert.ExportPolicyBlood
+import MallowCert.ExportCfgTvBlood
 import MallowCert.ExportAbiBlood
 import MallowCert.ExportSeccompBlood
 
@@ -17,6 +18,7 @@ def main (args : List String) : IO UInt32 := do
       ("../compiler/src/isa/arm64_mach_gen.blood", MallowCert.exportArm64Blood),
       ("../compiler/src/isa/wasm_mach_gen.blood", MallowCert.exportWasmBlood),
       ("../compiler/src/verify/policy_wire_gen.blood", MallowCert.exportPolicyBlood),
+      ("../compiler/src/emit/cfg_tv_gen.blood", MallowCert.exportCfgTvBlood),
       ("../compiler/src/ir/abi_gen.blood", MallowCert.exportAbiBlood),
       ("../pkg/jit/src/seccomp_gen.blood", MallowCert.exportSeccompBlood)] do
     if ← System.FilePath.pathExists path then

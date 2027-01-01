@@ -1,3 +1,4 @@
+import MallowCert.CfgTvWire
 import MallowCert.Wasm.CfgTv
 import MallowCert.WasmFfi
 import MallowCert.WireReader
@@ -8,7 +9,7 @@ namespace MallowCert.Wasm
 abbrev checkWasmObjectWithPolicy := checkWasmObjectStatus
 
 namespace Cfg
-open Core.CfgTv WireReader
+open Core.CfgTv WireReader CfgTvWire
 
 /- W3T1 uses LE u32 counts and IDs. Each IR value has a primary ID and
 an optional length ID. Only cuts and checkpoints consult local homes.
@@ -46,27 +47,27 @@ private def edge (n blocks : Nat) : WireDecode Edge := do
 
 private def exitField (n blocks : Nat) : WireDecode Exit := do
   match ← WireReader.byte with
-  | 0 => return .ret none
-  | 1 => return .ret (some (← idField n))
-  | 2 => return .br (← edge n blocks)
-  | 3 => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
-  | 4 => return .unreachable
+  | exitVoid => return .ret none
+  | exitValue => return .ret (some (← idField n))
+  | exitBr => return .br (← edge n blocks)
+  | exitCondBr => return .condBr (← idField n) (← edge n blocks) (← edge n blocks)
+  | exitUnreachable => return .unreachable
   | _ => failure
 
 abbrev U := IrOp Op
 
-private def readType : WireDecode Nat := do
-  let t := (← WireReader.byte).toNat
-  guard (t ≤ 11)
+private def readType : WireDecode UInt8 := do
+  let t ← WireReader.byte
+  guard (t ≤ wasmTyF64)
   return t
 
--- 9 is void. 10 and 11 denote opaque f32 and f64 payloads.
-private def floating (t : Nat) := t == 10 || t == 11
-private def width (t : Nat) : Width := if t == 0 || t == 8 || t == 11 then .w64 else .w32
-private def valType (t : Nat) := if floating t then (width t).fty else (width t).ty
-private def sign (t : Nat) := [2,4,6,8].contains t
-private def storage (t : Nat) :=
-  if t == 7 then 8 else if t == 0 || t == 8 then 64 else 8 * 2^((t-1)/2)
+-- Wasm has a separate void type and opaque f32 and f64 payloads.
+private def floating (t : UInt8) := t == wasmTyF32 || t == wasmTyF64
+private def width (t : UInt8) : Width := if t == tyU64 || t == tyI64 || t == wasmTyF64 then .w64 else .w32
+private def valType (t : UInt8) := if floating t then (width t).fty else (width t).ty
+private def sign (t : UInt8) := [tyI8,tyI16,tyI32,tyI64].contains t
+private def storage (t : UInt8) :=
+  if t == tyBool then 8 else if t == tyU64 || t == tyI64 then 64 else 8 * 2^((t.toNat-1)/2)
 
 private def coerce (fromW toW : Width) (signed : Bool) (d a : Nat) : List U :=
   if fromW == toW then [.copy d a]
@@ -78,7 +79,7 @@ private def unaryEvent (d : Nat) (o : Unary) (a : Nat) : U :=
 private def floatEvent (d : Nat) (w : Width) (o : FBin) (a b : Nat) : U :=
   .call (some d) (floatTag w o) [a,b]
 
-private def convert (src dst : Nat) (signed : Bool) (d a : Nat) : List U :=
+private def convert (src dst : UInt8) (signed : Bool) (d a : Nat) : List U :=
   let x := width src
   let y := width dst
   if floating src && floating dst then
@@ -87,64 +88,89 @@ private def convert (src dst : Nat) (signed : Bool) (d a : Nat) : List U :=
   else if floating dst then [unaryEvent d (.convert y x signed) a]
   else coerce x y signed d a
 
-private def asType (ts : Array Nat) (a d t : Nat) : List U :=
+private def asType (ts : Array UInt8) (a d : Nat) (t : UInt8) : List U :=
   convert ts[a]! t (if floating ts[a]! then sign t else sign ts[a]!) d a
 
-private def asWord (ts : Array Nat) (a d : Nat) (w : Width) : List U :=
-  asType ts a d (if w == .w64 then 0 else 5)
+private def asWord (ts : Array UInt8) (a d : Nat) (w : Width) : List U :=
+  asType ts a d (if w == .w64 then tyU64 else tyU32)
 
-private def narrow (t d n : Nat) : List U :=
+private def narrow (t : UInt8) (d n : Nat) : List U :=
   match t with
-  | 1 | 3 => [.const (n+1) (if t == 1 then 255 else 65535),.binop d (.bin .w32 .and) d (n+1)]
-  | 2 | 4 => [.const (n+1) (if t == 2 then 24 else 16),.binop d (.bin .w32 .shl) d (n+1),
+  | tyU8 | tyU16 => [.const (n+1) (if t == tyU8 then 255 else 65535),.binop d (.bin .w32 .and) d (n+1)]
+  | tyI8 | tyI16 => [.const (n+1) (if t == tyI8 then 24 else 16),.binop d (.bin .w32 .shl) d (n+1),
               .binop d (.bin .w32 .shrS) d (n+1)]
-  | 7 => [.binop d (.cmp .w32 .ne) d n]
+  | tyBool => [.binop d (.cmp .w32 .ne) d n]
   | _ => []
 
-private def truthOp (ts : Array Nat) (d a : Nat) : U :=
+private def truthOp (ts : Array UInt8) (d a : Nat) : U :=
   if floating ts[a]! then floatEvent d (width ts[a]!) .ne a ts.size
   else .binop d (.cmp (width ts[a]!) .ne) a ts.size
 
-private def binary (ts : Array Nat) (tag d a b : Nat) : Option (List U) := do
+private def binary (ts : Array UInt8) (tag : UInt8) (d a b : Nat) : Option (List U) := do
   let n := ts.size
   let x := n+2
   let y := n+3
   let t := ts[d]!
   let dst := width t
-  let sx := sign ts[a]! || (sign ts[b]! && tag != 9)
-  if tag == 16 || tag == 17 then
-    return [truthOp ts x a,truthOp ts y b,.binop d (.bin .w32 (if tag == 16 then .and else .or)) x y] ++
+  let sx := sign ts[a]! || (sign ts[b]! && tag != binShr)
+  if tag == binAnd || tag == binOr then
+    return [truthOp ts x a,truthOp ts y b,.binop d (.bin .w32 (if tag == binAnd then .and else .or)) x y] ++
       coerce .w32 dst false d d
-  let work := if tag < 10 then t else max ts[a]! ts[b]!
+  let work := if tag < binEq then t else max ts[a]! ts[b]!
   if floating work then
-    let op ← if tag < 10 then #[FBin.add,.sub,.mul,.div][tag]?
-             else #[FBin.eq,.ne,.lt,.le,.gt,.ge][tag-10]?
+    let op ← match tag with
+      | binAdd => pure FBin.add
+      | binSub => pure .sub
+      | binMul => pure .mul
+      | binDiv => pure .div
+      | binEq => pure .eq
+      | binNe => pure .ne
+      | binLt => pure .lt
+      | binLe => pure .le
+      | binGt => pure .gt
+      | binGe => pure .ge
+      | _ => failure
     return asType ts a x work ++ asType ts b y work ++ [floatEvent d (width work) op x y] ++
-      (if tag ≥ 10 then coerce .w32 dst false d d else [])
-  let w := if tag < 10 then dst else
+      (if tag ≥ binEq then coerce .w32 dst false d d else [])
+  let w := if tag < binEq then dst else
     if width ts[a]! == .w64 || width ts[b]! == .w64 then Wasm.Word.w64 else .w32
   let setup := asWord ts a x w ++ asWord ts b y w
-  if tag ≥ 10 then
-    let cmp ← #[Cmp.eq,.ne,if sx then .ltS else .ltU,if sx then .leS else .leU,
-      if sx then .gtS else .gtU,if sx then .geS else .geU][tag-10]?
+  if tag ≥ binEq then
+    let cmp ← match tag with
+      | binEq => pure Cmp.eq
+      | binNe => pure .ne
+      | binLt => pure (if sx then .ltS else .ltU)
+      | binLe => pure (if sx then .leS else .leU)
+      | binGt => pure (if sx then .gtS else .gtU)
+      | binGe => pure (if sx then .geS else .geU)
+      | _ => failure
     return setup ++ [.binop d (.cmp w cmp) x y] ++ coerce .w32 dst false d d
-  let op ← #[Op.bin w .add,.bin w .sub,.bin w .mul,.quot w (if sx then .divS else .divU) true,
-    .quot w (if sx then .remS else .remU) true,.bin w .and,.bin w .or,.bin w .xor,
-    .bin w .shl,.bin w (if sx then .shrS else .shrU)][tag]?
+  let op ← match tag with
+    | binAdd => pure (Op.bin w .add)
+    | binSub => pure (.bin w .sub)
+    | binMul => pure (.bin w .mul)
+    | binDiv => pure (.quot w (if sx then .divS else .divU) true)
+    | binRem => pure (.quot w (if sx then .remS else .remU) true)
+    | binBitAnd => pure (.bin w .and)
+    | binBitOr => pure (.bin w .or)
+    | binBitXor => pure (.bin w .xor)
+    | binShl => pure (.bin w .shl)
+    | binShr => pure (.bin w (if sx then .shrS else .shrU))
+    | _ => failure
   return setup ++ [.binop d op x y] ++ narrow t d n
 
-private def unaryOps (ts : Array Nat) (tag d a : Nat) : Option (List U) := do
+private def unaryOps (ts : Array UInt8) (tag : UInt8) (d a : Nat) : Option (List U) := do
   let n := ts.size
   let t := ts[d]!
   let w := width t
   let x := n+2
   match tag with
-  | 0 =>
+  | unNeg =>
     if floating t then return convert ts[a]! t true x a ++ [unaryEvent d (.fp w .neg) x]
     return coerce (width ts[a]!) w true x a ++ [.binop d (.bin w .sub) n x] ++ narrow t d n
-  | 1 => return [truthOp ts x a,.unop d (.un (.eqz .w32)) x] ++ coerce .w32 w false d d
-  | 2 =>
-    if t == 7 || ts[a]! == 7 then
+  | unNot => return [truthOp ts x a,.unop d (.un (.eqz .w32)) x] ++ coerce .w32 w false d d
+  | unBitNot =>
+    if t == tyBool || ts[a]! == tyBool then
       return asWord ts a x .w32 ++ [.const (n+1) 1,.binop x (.bin .w32 .xor) x (n+1),
         .binop d (.bin .w32 .and) x (n+1)] ++ coerce .w32 w false d d
     return coerce (width ts[a]!) w false x a ++ [.const (n+1) (bits (word w (-1))),
@@ -156,26 +182,29 @@ private def swapLanes (n d a : Nat) (w : Width) (mask shift : W) : List U :=
    .binop (n+3) (.bin w .shl) (n+3) (n+2),.binop (n+4) (.bin w .shrU) a (n+2),
    .binop (n+4) (.bin w .and) (n+4) (n+1),.binop d (.bin w .or) (n+3) (n+4)]
 
-private def bitOps (ts : Array Nat) (tag size d a : Nat) : Option (List U) := do
-  guard (size == 32 || size == 64 || (size == 16 && tag == 0))
+private def bitOps (ts : Array UInt8) (tag : UInt8) (size d a : Nat) : Option (List U) := do
+  guard (size == 32 || size == 64 || (size == 16 && tag == bitSwap))
   let n := ts.size
   let w := if size == 64 then Wasm.Word.w64 else .w32
   let mut ops := asWord ts a d w
-  if tag == 0 then
+  if tag == bitSwap then
     let mask : W := if size == 16 then 255 else if size == 32 then 0xff00ff else 0xff00ff00ff00ff
     ops := ops ++ swapLanes n d d w mask 8
     if size == 64 then ops := ops ++ swapLanes n d d w 0xffff0000ffff 16
     if size != 16 then ops := ops ++ [.const (n+1) (if size == 64 then 32 else 16),
       .binop d (.bin w .rotl) d (n+1)]
   else
-    guard (tag ≥ 3)
-    let kind ← #[BitCount.clz,.ctz,.popcnt][tag-3]?
+    let kind ← match tag with
+      | bitClz => pure BitCount.clz
+      | bitCtz => pure .ctz
+      | bitPopcnt => pure .popcnt
+      | _ => failure
     ops := ops ++ [.unop d (.un (.count w kind)) d]
   return ops ++ coerce w (width ts[d]!) false d d ++ narrow ts[d]! d n
 
 abbrev Statics := Std.HashMap Nat Nat
 
-private def memory (ts : Array Nat) (statics : Statics) (tag : Nat) : WireDecode (List U) := do
+private def memory (ts : Array UInt8) (statics : Statics) (tag : UInt8) : WireDecode (List U) := do
   let n := ts.size
   let d ← idField n
   let addr := n+2
@@ -183,12 +212,12 @@ private def memory (ts : Array Nat) (statics : Statics) (tag : Nat) : WireDecode
   let k := n+1
   let mut setup : List U := []
   let mut signed := sign ts[d]!
-  if tag == 15 || tag == 16 then
+  if tag == opLoadGlobal || tag == opStoreGlobal then
     let some base := statics[(← u32).toNat]? | failure
     setup := [.const addr (BitVec.ofNat 64 base)]
     let flag ← WireReader.byte
-    guard (flag ≤ 1)
-    signed := flag == 1
+    guard (flag == flagUnsigned || flag == flagSigned)
+    signed := flag == flagSigned
   else
     let a ← idField n
     setup := asWord ts a addr .w32
@@ -207,16 +236,16 @@ private def memory (ts : Array Nat) (statics : Statics) (tag : Nat) : WireDecode
   -- Both float widths use ordinary memory effects. A store checks the
   -- payload's provenance in addition to address, displacement and size.
   let t := ts[d]!
-  let memTy := if floating t && (width t).bits == size*8 then t else if size == 8 then 0 else 5
-  if tag == 8 || tag == 16 then
+  let memTy := if floating t && (width t).bits == size*8 then t else if size == 8 then tyU64 else tyU32
+  if tag == opStore || tag == opStoreGlobal then
     return setup ++ asType ts d idx memTy ++ [.store size addr n 0 0 idx]
   return setup ++ [.load d size (signed && size < 4) addr n 0 0] ++
-    convert memTy t signed d d ++ (if t == 7 then narrow 7 d n else [])
+    convert memTy t signed d d ++ (if t == tyBool then narrow tyBool d n else [])
 
-private def readCall (ts : Array Nat) : WireDecode (List U) := do
+private def readCall (ts : Array UInt8) : WireDecode (List U) := do
   let n := ts.size
   let d := (← u32).toNat
-  guard (d == 0xffffffff || d < n)
+  guard (d == noResult.toNat || d < n)
   let callee ← u32
   let args ← ids n
   let rt ← readType
@@ -229,45 +258,45 @@ private def readCall (ts : Array Nat) : WireDecode (List U) := do
   let mut setup := #[]
   let mut actuals := []
   for t in types, i in [:types.length] do
-    guard (t != 9)
+    guard (t != wasmTyVoid)
     let some a := (if floating t then payloads else scalars).head? | failure
     if floating t then payloads := payloads.tail else scalars := scalars.tail
     let x := n+5+i
     for op in asType ts a x t ++ narrow t x n do setup := setup.push op
     actuals := x :: actuals
-  let dest := if d == 0xffffffff || rt == 9 then none else some d
+  let dest := if d == noResult.toNat || rt == wasmTyVoid then none else some d
   let call : U := .call dest (toString callee.toNat) actuals.reverse
   if dest.isNone then return setup.toList ++ [call]
   return setup.toList ++ [call] ++ convert rt ts[d]! (sign rt) d d
 
-private def readOp (ts : Array Nat) (statics : Statics) : WireDecode (List U) := do
+private def readOp (ts : Array UInt8) (statics : Statics) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
-  let tag := (← WireReader.byte).toNat
+  let tag ← WireReader.byte
   match tag with
-  | 0 => return []
-  | 1 =>
+  | opNop => return []
+  | opConst =>
     let d ← val
     return [.const d (bits (word (width ts[d]!) (← u64).toNat))]
-  | 2 | 3 | 18 =>
+  | opCopy | opCast | opRawCopy =>
     let d ← val
     let a ← val
     let t := ts[d]!
-    if tag == 3 && t == 7 then return [truthOp ts d a]
-    if tag != 3 && (floating t || floating ts[a]!) then
+    if tag == opCast && t == tyBool then return [truthOp ts d a]
+    if tag != opCast && (floating t || floating ts[a]!) then
       return convert ts[a]! t (sign ts[a]!) d a
     let setup := asType ts a d t
-    if tag == 2 && t == 7 && ts[a]! != 7 then
+    if tag == opCopy && t == tyBool && ts[a]! != tyBool then
       return setup ++ [.const (n+1) 1,.binop d (.bin .w32 .and) d (n+1)]
-    if tag == 3 || (tag == 2 && storage t < storage ts[a]!) then return setup ++ narrow t d n
+    if tag == opCast || (tag == opCopy && storage t < storage ts[a]!) then return setup ++ narrow t d n
     return setup
-  | 4 =>
-    let some ops := unaryOps ts (← WireReader.byte).toNat (← val) (← val) | failure
+  | opUnop =>
+    let some ops := unaryOps ts (← WireReader.byte) (← val) (← val) | failure
     return ops
-  | 5 =>
-    let some ops := binary ts (← WireReader.byte).toNat (← val) (← val) (← val) | failure
+  | opBinop =>
+    let some ops := binary ts (← WireReader.byte) (← val) (← val) (← val) | failure
     return ops
-  | 6 =>
+  | opSelect =>
     let d ← val
     let c ← val
     let x ← val
@@ -275,52 +304,59 @@ private def readOp (ts : Array Nat) (statics : Statics) : WireDecode (List U) :=
     let t := ts[d]!
     return asType ts x (n+2) t ++ asType ts y (n+3) t ++ asWord ts c (n+1) .w32 ++
       [.select d .select (n+1) (n+2) (n+3)]
-  | 7 | 8 | 15 | 16 => memory ts statics tag
-  | 9 => readCall ts
-  | 11 | 12 | 19 | 20 =>
+  | opLoad | opStore | opLoadGlobal | opStoreGlobal => memory ts statics tag
+  | opCall => readCall ts
+  | opMin | opMax | opMinU64 | opMaxU64 =>
     let d ← val
     let a ← val
     let b ← val
     if floating ts[d]! then
       let t := ts[d]!
-      let op := if tag == 11 || tag == 19 then FBin.min else .max
+      let op := if tag == opMin || tag == opMinU64 then FBin.min else .max
       return asType ts a (n+2) t ++ asType ts b (n+3) t ++ [floatEvent d (width t) op (n+2) (n+3)]
-    let sx := tag < 19 && (sign ts[d]! || sign ts[a]! || sign ts[b]!)
-    let cmp := if tag == 11 || tag == 19 then (if sx then Cmp.ltS else .ltU)
+    let sx := tag < opMinU64 && (sign ts[d]! || sign ts[a]! || sign ts[b]!)
+    let cmp := if tag == opMin || tag == opMinU64 then (if sx then Cmp.ltS else .ltU)
                else (if sx then Cmp.gtS else .gtU)
-    let w := if tag ≥ 19 then Wasm.Word.w64 else width ts[d]!
+    let w := if tag ≥ opMinU64 then Wasm.Word.w64 else width ts[d]!
     let x := n+2
     let y := n+3
     return asWord ts a x w ++ asWord ts b y w ++ [.binop (n+1) (.cmp w cmp) x y,
       .select d .select (n+1) x y] ++ coerce w (width ts[d]!) sx d d ++
-      (if tag ≥ 19 then narrow ts[d]! d n else [])
-  | 13 =>
+      (if tag ≥ opMinU64 then narrow ts[d]! d n else [])
+  | opCopyPair =>
     let d ← val
     let a ← val
     guard (d%2 == 0 && a%2 == 0 && d+1 < n && a+1 < n)
     return [.copy d a,.copy (d+1) (a+1)]
-  | 14 =>
+  | opGlobalAddr =>
     let d ← val
     let some base := statics[(← u32).toNat]? | failure
     return [.const d (BitVec.ofNat 64 base)] ++ coerce .w32 (width ts[d]!) false d d
-  | 17 =>
-    let some ops := bitOps ts (← WireReader.byte).toNat (← WireReader.byte).toNat (← val) (← val) | failure
+  | opBit =>
+    let some ops := bitOps ts (← WireReader.byte) (← WireReader.byte).toNat (← val) (← val) | failure
     return ops
-  | 21 =>
-    let kind := (← WireReader.byte).toNat
+  | wasmOpFloat =>
+    let kind ← WireReader.byte
     let d ← val
     let a ← val
     let w := width ts[a]!
-    let some op := #[Unary.fp w .sqrt,.fp w .ceil,.fp w .floor,.fp w .trunc,
-      .reinterpret .w32 false,.reinterpret .w64 false,.reinterpret .w32 true,.reinterpret .w64 true][kind]?
-      | failure
+    let op ← match kind with
+      | wasmFpSqrt => pure (Unary.fp w .sqrt)
+      | wasmFpCeil => pure (.fp w .ceil)
+      | wasmFpFloor => pure (.fp w .floor)
+      | wasmFpTrunc => pure (.fp w .trunc)
+      | wasmFpF32ToBits => pure (.reinterpret .w32 false)
+      | wasmFpF64ToBits => pure (.reinterpret .w64 false)
+      | wasmFpF32FromBits => pure (.reinterpret .w32 true)
+      | wasmFpF64FromBits => pure (.reinterpret .w64 true)
+      | _ => failure
     guard (op.types == (valType ts[a]!, valType ts[d]!))
     return [unaryEvent d op a]
   | _ => failure
 
 -- Edge conversions are simultaneous. Keep the true and false arms'
 -- temporaries separate even when they have the same destination.
-private def convertEdge (ts : Array Nat) (base : Nat) (e : Edge) : Option (List U × Edge) := do
+private def convertEdge (ts : Array UInt8) (base : Nat) (e : Edge) : Option (List U × Edge) := do
   let mut ops := []
   let mut moves := []
   for (d,a) in e.moves do
@@ -334,13 +370,13 @@ private def convertEdge (ts : Array Nat) (base : Nat) (e : Edge) : Option (List 
       moves := (d,temp) :: moves
   return (ops,{e with moves := moves.reverse})
 
-private def finish (ts : Array Nat) (rt : Nat) (e : Exit) : Option (List U × Exit) := do
+private def finish (ts : Array UInt8) (rt : UInt8) (e : Exit) : Option (List U × Exit) := do
   let n := ts.size
   match e with
   | .ret (some x) =>
-    guard (rt != 9)
+    guard (rt != wasmTyVoid)
     return (asType ts x (n+2) rt ++ narrow rt (n+2) n,.ret (some (n+2)))
-  | .ret none => guard (rt == 9); return ([],e)
+  | .ret none => guard (rt == wasmTyVoid); return ([],e)
   | .br edge =>
     let (ops,j) ← convertEdge ts (n+5) edge
     return (ops,.br j)
@@ -473,7 +509,7 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
       | _ => false))
     statics := statics.insert gid addr
   let rt ← readType
-  guard (f.sig.result == if rt == 9 then none else some (valType rt))
+  guard (f.sig.result == if rt == wasmTyVoid then none else some (valType rt))
   let n ← count
   guard (n % 2 == 0)
   let mut ts := #[]
@@ -482,8 +518,8 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
   for _ in [:n] do
     ts := ts.push (← readType)
     let k := (← u32).toNat
-    guard (k == 0xffffffff || k < fp)
-    homes := homes.push (if k == 0xffffffff then none else some (.reg k))
+    guard (k == homeAbsent.toNat || k < fp)
+    homes := homes.push (if k == homeAbsent.toNat then none else some (.reg k))
   let args ← ids n
   guard (args.Nodup && args.map (fun a => valType ts[a]!) == f.sig.args)
   let nb ← count 8192
@@ -557,14 +593,15 @@ private def readProc (nm : String) (index : Nat) (f : Func) (contract : Contract
   return ⟨nm,index,ir,⟨0,f.code.length,cuts,homes⟩⟩
 
 private def readModule (p : WasmPolicy) (m : WasmModule) : WireDecode (List Witness) := do
-  guard ((← u32) == 0x31543357 && (← count) == m.funcs.length && p.funcs.length == m.funcs.length)
+  guard ((← u32) == wasmMagic && (← count) == m.funcs.length && p.funcs.length == m.funcs.length)
   let mut checked := []
   for f in m.funcs, contract in p.funcs, k in [:m.funcs.length] do
     let nm ← name
     guard (m.exports.all fun row => row.2 != k || row.1 == nm)
     let reason ← WireReader.byte
-    guard (reason ≤ 9)
-    if reason == 0 then checked := (← readProc nm k f contract) :: checked
+    guard ([checkedRow,skipUnsafe,skipFuel,skipGuard,skipStorage,wasmSkipEdgeCast,
+      wasmSkipVector,wasmSkipIntrinsic,wasmSkipPoolIndex,skipExtended].contains reason)
+    if reason == checkedRow then checked := (← readProc nm k f contract) :: checked
   guard ((← get).remaining == 0)
   return checked.reverse
 

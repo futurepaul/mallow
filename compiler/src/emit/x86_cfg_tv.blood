@@ -11,7 +11,8 @@ pub struct X86CfgReport {
 }
 
 pub fn X86CfgReport.wire(r: X86CfgReport) -> Vec<u8> {
-    let out: Vec<u8> = [88, 54, 84, 49]
+    let out: Vec<u8> = []
+    out.push_u32_le(CFG_TV_X86_MAGIC)
     out.push_u32_le(r.checked_procs + r.skipped_procs)
     for b in r.records { out.push(b) }
     out
@@ -21,6 +22,7 @@ pub fn X86CfgReport.wire(r: X86CfgReport) -> Vec<u8> {
 /// and rebases global IDs. No machine operand supplies an IR expression.
 priv struct X86CfgSource {
     reason: u8
+    why: str = ""
     line: u32 = 0
     data: Vec<u8> = []
     callees: Vec<str> = []
@@ -85,11 +87,11 @@ priv fn x86_cfg_edge(mut out: Vec<u8>, b: X86ProcBuilder, e: mallow.ir.IrEdge,
     row.push_u32_le(transfers.len().to_u32())
     for (spill, id) in transfers {
         row.push_u32_le(pc)
-        row.push(if spill { 26 } else { 25 })
+        row.push(if spill { CFG_TV_OP_SIMD_TO_GPR } else { CFG_TV_OP_SIMD_FROM_GPR })
         row.push_u32_le(id)
         if spill { row.push(8) }
     }
-    row.push(2)
+    row.push(CFG_TV_EXIT_BR)
     for byte in edge { row.push(byte) }
     extra.push(move row)
 }
@@ -132,58 +134,74 @@ priv fn x86_cfg_fp_args(b: X86ProcBuilder, args: Vec<mallow.ir.ValId>) -> Vec<u3
     ids
 }
 
-priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> u8 {
+priv fn x86_cfg_reason(b: X86ProcBuilder, dead: Vec<bool>) -> (u8, str) {
     let pr = b.pr
-    if pr.kind is .Unsafe || pr.has_unsafe_block { return 1 }
-    if pr.fuel_reg().is_some() { return 2 }
-    if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
-    if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
-    if pr.vals.any({ v => v.ty is .Prim(.F16 | .F32x4 | .U32x4) }) { return 5 }
+    if pr.kind is .Unsafe || pr.has_unsafe_block { return (CFG_TV_SKIP_UNSAFE, "unsafe") }
+    if pr.fuel_reg().is_some() { return (CFG_TV_SKIP_FUEL, "bounded fuel") }
+    if pr.is_export && !pr.requires_preds.is_empty() { return (CFG_TV_SKIP_GUARD, "runtime guard") }
+    if !pr.slots.is_empty() || !pr.views.is_empty() { return (CFG_TV_SKIP_STORAGE, "local storage or view") }
+    if pr.vals.any({ v => v.ty is .Prim(.F16 | .F32x4 | .U32x4) }) {
+        return (CFG_TV_SKIP_TYPE, "unsupported float or vector type")
+    }
     // Overflow XMM arguments share the outgoing stack area with GPR
     // words. Dropping one would shift every subsequent scalar offset.
-    if pr.abi_params.any({ p => p.ty.is_float() && p.loc is .StackArg(_) }) { return 11 }
-    if x86_cfg_values(pr, pr.abi_params.map { p => p.val }).len() > 256 { return 6 }
+    if pr.abi_params.any({ p => p.ty.is_float() && p.loc is .StackArg(_) }) {
+        return (CFG_TV_X86_SKIP_STACK_FP, "stack-passed floating point")
+    }
+    if x86_cfg_values(pr, pr.abi_params.map { p => p.val }).len() > CFG_TV_X86_MAX_WORDS.to_u64() {
+        return (CFG_TV_SKIP_STACK_ARGS, "over 256 ABI words")
+    }
     for oi in 0..pr.ops.len() {
         match pr.ops[oi] {
             .Call { args, .. } => {
-                if x86_cfg_values(pr, args).len() > 256 { return 6 }
-                if args.filter({ v => pr.vals[v.idx.to_u64()].ty.is_float() }).len() > 8 { return 11 }
+                if x86_cfg_values(pr, args).len() > CFG_TV_X86_MAX_WORDS.to_u64() {
+                    return (CFG_TV_SKIP_STACK_ARGS, "over 256 ABI words")
+                }
+                if args.filter({ v => pr.vals[v.idx.to_u64()].ty.is_float() }).len() > 8 {
+                    return (CFG_TV_X86_SKIP_STACK_FP, "stack-passed floating point")
+                }
             }
-            .CheckAssert { is_static, .. } => if !is_static && !dead[oi] { return 3 }
+            .CheckAssert { is_static, .. } => if !is_static && !dead[oi] { return (CFG_TV_SKIP_GUARD, "runtime guard") }
             .SimdLoad { .. } | .SimdStore { .. } | .SimdPure { .. }
             | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } => {}
-            .InlineAsm { .. } => return 7
-            .ScalarBitOp { op, .. } => if !(op == "bswap" || op == "lzcnt" || op == "clz" || op == "tzcnt" || op == "popcnt") { return 8 }
-            .LoadPoolField { byte_index, .. } | .StorePoolField { byte_index, .. } => if byte_index.is_some() { return 9 }
-            .BinOp { lhs, op: .Le | .Lt | .Gt | .Ge, .. } => if b.slice_idx_fold[lhs.idx.to_u64()].is_some() { return 10 }
+            .InlineAsm { .. } => return (CFG_TV_SKIP_ASM, "inline assembly")
+            .ScalarBitOp { op, .. } => if !(op == "bswap" || op == "lzcnt" || op == "clz" || op == "tzcnt" || op == "popcnt") {
+                return (CFG_TV_SKIP_INTRINSIC, "instruction intrinsic")
+            }
+            .LoadPoolField { byte_index, .. } | .StorePoolField { byte_index, .. } => if byte_index.is_some() {
+                return (CFG_TV_SKIP_EXTENDED, "extended IR")
+            }
+            .BinOp { lhs, op: .Le | .Lt | .Gt | .Ge, .. } => if b.slice_idx_fold[lhs.idx.to_u64()].is_some() {
+                return (CFG_TV_X86_SKIP_GUARDED_END, "guarded end")
+            }
             .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
             | .Cast { .. } | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .Return { .. }
             | .Copy { .. } | .LoadLayoutField { .. } | .StoreLayoutField { .. }
             | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
             | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
             | .LoadGlobalField { .. } | .StoreGlobalField { .. } => {}
-            _ => return 9
+            _ => return (CFG_TV_SKIP_EXTENDED, "extended IR")
         }
     }
-    0
+    (CFG_TV_CHECKED_ROW, "")
 }
 
 priv fn x86_cfg_home(mut out: Vec<u8>, home: Option<ValHome>) {
     match home {
         .Some(.Reg(r)) => out.push_u32_le(r.to_u8().to_u32())
-        .Some(.CallerStack(off, _)) => out.push_u32_le(if off % 8 == 0 { 131104 + off / 8 } else { 31 })
-        .Some(.FrameSlot(off)) => out.push_u32_le(if off >= 0 && off % 8 == 0 { 32 + off.to_u32() / 8 } else { 31 })
-        .Some(.ConstImm(v)) => { out.push_u32_le(std.u32.MAX - 1); out.push_u64_le(v.to_u64()) }
-        _ => out.push_u32_le(std.u32.MAX)
+        .Some(.CallerStack(off, _)) => out.push_u32_le(if off % 8 == 0 { CFG_TV_X86_HOME_CALLER + off / 8 } else { CFG_TV_HOME_INVALID })
+        .Some(.FrameSlot(off)) => out.push_u32_le(if off >= 0 && off % 8 == 0 { CFG_TV_HOME_FRAME + off.to_u32() / 8 } else { CFG_TV_HOME_INVALID })
+        .Some(.ConstImm(v)) => { out.push_u32_le(CFG_TV_HOME_IMM); out.push_u64_le(v.to_u64()) }
+        _ => out.push_u32_le(CFG_TV_HOME_ABSENT)
     }
 }
 
 priv fn x86_cfg_global(mut out: Vec<u8>, store: bool, d: u32, gid: u32, signed: bool,
     index: u32, bytes: u32, stride: u32, off: u32) {
-    out.push(if store { 16 } else { 15 })
+    out.push(if store { CFG_TV_OP_STORE_GLOBAL } else { CFG_TV_OP_LOAD_GLOBAL })
     out.push_u32_le(d * 2)
     out.push_u32_le(gid)
-    out.push(if signed { 1 } else { 0 })
+    out.push(if signed { CFG_TV_FLAG_SIGNED } else { CFG_TV_FLAG_UNSIGNED })
     out.push_u32_le(index * 2)
     out.push(bytes.to_u8())
     out.push_u32_le(stride)
@@ -193,11 +211,11 @@ priv fn x86_cfg_global(mut out: Vec<u8>, store: bool, d: u32, gid: u32, signed: 
 priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fails { ElfEmitError } {
     match op {
         // PREFETCHT0 projects to NOP in the concrete machine.
-        .CheckAssert { .. } | .SimdLoad { mnemonic: "prefetcht0", .. } => out.push(0)
+        .CheckAssert { .. } | .SimdLoad { mnemonic: "prefetcht0", .. } => out.push(CFG_TV_OP_NOP)
         .Const { dst, float_text, ty, .. } => {
             if !ty.is_float() { cfg_op(mut out, b.index, b.pr, op, .None, 0)?; return }
             let .Some(bits) = mallow.ir.float_bits(float_text, ty) else { fail ElfEmitError { message: "invalid x86 float literal" } }
-            out.push(1)
+            out.push(CFG_TV_OP_CONST)
             out.push_u32_le(dst.idx * 2)
             out.push_u64_le(bits)
         }
@@ -206,7 +224,7 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
                 cfg_op(mut out, b.index, b.pr, op, .None, 0)?
                 return
             }
-            out.push(30)
+            out.push(CFG_TV_X86_OP_STORE_FLOAT)
             for v in [val, base, index] { out.push_u32_le(v.idx * 2) }
             out.push(elem_size.to_u8())
             out.push_u32_le(elem_size)
@@ -214,18 +232,18 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
         }
         .SimdFromGpr { mnemonic: "vbroadcastss", src, .. } | .Return { value: .Some(src) } => {
             if b.pr.vals[src.idx.to_u64()].ty.is_float() && b.homes[src.idx.to_u64()].primary is .FrameSlot(_) {
-                out.push(29)
+                out.push(CFG_TV_X86_OP_RELOAD)
                 out.push_u32_le(src.idx * 2)
-            } else { out.push(0) }
+            } else { out.push(CFG_TV_OP_NOP) }
         }
         .Cast { dst, src, .. } => {
             // Store-only truncation is performed by the narrow store.
-            out.push(if b.store_only_cast[dst.idx.to_u64()] { 18 } else { 3 })
+            out.push(if b.store_only_cast[dst.idx.to_u64()] { CFG_TV_OP_RAW_COPY } else { CFG_TV_OP_CAST })
             out.push_u32_le(dst.idx * 2)
             out.push_u32_le(src.idx * 2)
         }
         .PoolTagCast { dst, src, .. } => {
-            out.push(18)
+            out.push(CFG_TV_OP_RAW_COPY)
             out.push_u32_le(dst.idx * 2)
             out.push_u32_le(src.idx * 2)
         }
@@ -235,7 +253,7 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
             // element's width and its enclosing struct stride can differ.
             let bytes = b.index.field_width(layout_name, field)
                 ?? mallow.ir.ir_type_size_align(b.index, b.pr.vals[dst.idx.to_u64()].ty).0
-            out.push(if op is .StoreLayoutArr { .. } { 22 } else { 21 })
+            out.push(if op is .StoreLayoutArr { .. } { CFG_TV_X86_OP_STORE_LAYOUT } else { CFG_TV_X86_OP_LOAD_LAYOUT })
             out.push_u32_le(dst.idx * 2)
             out.push_u32_le(base.idx * 2)
             out.push_u32_le(index.idx * 2)
@@ -244,7 +262,7 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
             out.push_u32_le(base_offset)
         }
         .GlobalAddr { dst, gid, .. } => {
-            out.push(14)
+            out.push(CFG_TV_OP_GLOBAL_ADDR)
             out.push_u32_le(dst.idx * 2)
             out.push_u32_le(gid)
         }
@@ -270,11 +288,11 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
                 let .Some(d) = dst else { fail ElfEmitError { message: "x86 CFG-TV missing intrinsic result" } }
                 if args.len() == 1 {
                     out.push(match callee {
-                        "f32_from_bits" | "f64_from_bits" => 31
-                        "f32_to_bits" | "f64_to_bits" => 32
-                        "sqrt" => 33
-                        "floor" | "ceil" => 35
-                        "trunc" => 36
+                        "f32_from_bits" | "f64_from_bits" => CFG_TV_X86_OP_FROM_BITS
+                        "f32_to_bits" | "f64_to_bits" => CFG_TV_X86_OP_TO_BITS
+                        "sqrt" => CFG_TV_X86_OP_SQRT
+                        "floor" | "ceil" => CFG_TV_X86_OP_ROUND
+                        "trunc" => CFG_TV_X86_OP_TRUNC
                         _ => fail ElfEmitError { message: "x86 CFG-TV unexpected intrinsic '$callee'" }
                     })
                     out.push_u32_le(d.idx * 2)
@@ -282,19 +300,25 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
                     return
                 }
                 if b.pr.vals[d.idx.to_u64()].ty.is_float() {
-                    out.push(if callee == "min" { 11 } else { 12 })
+                    out.push(if callee == "min" { CFG_TV_OP_MIN } else { CFG_TV_OP_MAX })
                     for v in [d, args[0], args[1]] { out.push_u32_le(v.idx * 2) }
                     return
                 }
                 require_encoding(words.len() == 2, "x86 CFG-TV unexpected intrinsic '$callee'")?
-                out.push(match callee { "mulhi" => 10, "min" => 11, "max" => 12, "min_u64" => 19, _ => 20 })
+                out.push(match callee {
+                    "mulhi" => CFG_TV_OP_MUL_HI
+                    "min" => CFG_TV_OP_MIN
+                    "max" => CFG_TV_OP_MAX
+                    "min_u64" => CFG_TV_OP_MIN_U64
+                    _ => CFG_TV_OP_MAX_U64
+                })
                 out.push_u32_le(d.idx * 2)
                 for w in words { out.push_u32_le(w) }
             } else {
                 let reloads = x86_cfg_fp_args(b, args)
-                if reloads.is_empty() { out.push(9) } else { out.push(34); cfg_ids(mut out, reloads) }
+                if reloads.is_empty() { out.push(CFG_TV_OP_CALL) } else { out.push(CFG_TV_X86_OP_CALL_RELOAD); cfg_ids(mut out, reloads) }
                 out.push_u32_le(if dst is .Some(v) && !cfg_vector(b.pr, v)
-                    && (!b.pr.vals[v.idx.to_u64()].ty.is_float() || b.homes[v.idx.to_u64()].primary is .FrameSlot(_)) { v.idx * 2 } else { std.u32.MAX })
+                    && (!b.pr.vals[v.idx.to_u64()].ty.is_float() || b.homes[v.idx.to_u64()].primary is .FrameSlot(_)) { v.idx * 2 } else { CFG_TV_NO_RESULT })
                 cfg_name(mut out, callee)
                 cfg_ids(mut out, words)
             }
@@ -304,17 +328,17 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
 }
 
 priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X86CfgSource fails { ElfEmitError } {
-    let reason = x86_cfg_reason(b, dead)
+    let (reason, why) = x86_cfg_reason(b, dead)
     let pr = b.pr
-    if reason != 0 { return X86CfgSource { reason, line: pr.span.line } }
+    if reason != CFG_TV_CHECKED_ROW { return X86CfgSource { reason, why, line: pr.span.line } }
     let out: Vec<u8> = []
     out.push_u32_le(pr.vals.len().to_u32() * 2)
     for i in 0..pr.vals.len() {
         let ty = pr.vals[i].ty
-        out.push(if ty is .Prim(.F32) { 9 } else if ty is .Prim(.F64) { 10 } else { cfg_type(ty) })
+        out.push(if ty is .Prim(.F32) { CFG_TV_TY_F32 } else if ty is .Prim(.F64) { CFG_TV_TY_F64 } else { cfg_type(ty) })
         let deferred = b.lazy_cond_vals.contains(i.to_u32()) || b.slice_idx_fold[i].is_some() || pr.vals[i].ty is .Prim(.Void | .V128 | .V256 | .V512)
         x86_cfg_home(mut out, if deferred { .None } else { .Some(b.homes[i].primary) })
-        out.push(0)
+        out.push(CFG_TV_TY_U64)
         x86_cfg_home(mut out, b.homes[i].aux)
     }
     let params = pr.abi_params.map { p => p.val }
@@ -335,7 +359,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
         if bi == 0 && !spills.is_empty() {
             out.push_u32_le(block.op_len + 1)
             out.push_u32_le(b.block_start_pc[0])
-            out.push(28)
+            out.push(CFG_TV_X86_OP_SPILL_ARGS)
             cfg_ids(mut out, spills)
         } else { out.push_u32_le(block.op_len) }
         let returned: Option<Option<mallow.ir.ValId>> = .None
@@ -346,21 +370,24 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             if op is .Return { value } { returned = .Some(value) }
         }
         if returned is .Some(ret) {
-            if ret is .Some(v) && !cfg_vector(pr, v) && !pr.vals[v.idx.to_u64()].ty.is_float() { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
+            if ret is .Some(v) && !cfg_vector(pr, v) && !pr.vals[v.idx.to_u64()].ty.is_float() {
+                out.push(CFG_TV_EXIT_VALUE)
+                out.push_u32_le(v.idx * 2)
+            } else { out.push(CFG_TV_EXIT_VOID) }
         } else if exits[bi].len() == 1 {
-            out.push(2)
+            out.push(CFG_TV_EXIT_BR)
             x86_cfg_edge(mut out, b, pr.edges[exits[bi][0]], mut extra, false)?
         } else if exits[bi].len() == 2 {
             let x = exits[bi][0]
             let y = exits[bi][1]
             let (t, f) = if pr.edges[x].kind is .CondTrue(_) { (x, y) } else { (y, x) }
             let .CondTrue(c) = pr.edges[t].kind else { fail ElfEmitError { message: "x86 CFG-TV missing condition" } }
-            out.push(3)
+            out.push(CFG_TV_EXIT_COND_BR)
             out.push_u32_le(c.idx * 2)
             x86_cfg_edge(mut out, b, pr.edges[t], mut extra, false)?
             let true_moves = !edge_moves_are_noop(b, pr.edges[t].to.idx, pr.edges[t].args)
             x86_cfg_edge(mut out, b, pr.edges[f], mut extra, true_moves)?
-        } else { out.push(4) }
+        } else { out.push(CFG_TV_EXIT_UNREACHABLE) }
     }
     if !extra.is_empty() {
         let total = (pr.blocks.len() + extra.len()).to_u32()
@@ -379,14 +406,10 @@ pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
         let .Some(src) = p.cfg else { fail CertError { message: "x86 CFG-TV missing source for '${p.name}'" } }
         cfg_name(mut report.records, p.name)
         report.records.push(src.reason)
-        if src.reason != 0 {
-            let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
-                "unsupported float or vector type", "over 256 ABI words", "inline assembly", "instruction intrinsic", "extended IR", "guarded end",
-                "stack-passed floating point"]
-            let why = reasons[src.reason.to_u64()].clone()
+        if src.reason != CFG_TV_CHECKED_ROW {
             report.skipped_procs += 1
-            report.coverage.skip(p.name, src.line, why)
-            report.skipped.push((p.name.clone(), why))
+            report.coverage.skip(p.name, src.line, src.why)
+            report.skipped.push((p.name.clone(), src.why.clone()))
             continue
         }
         report.checked_procs += 1

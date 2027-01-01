@@ -166,11 +166,11 @@ inductive Atom where
   | sp
   | caller (off : Nat)
   | ghost (name : Nat)
-  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
+  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Hashable, Repr
 
 inductive Narrow where
   | u32 | byte | u16
-  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
+  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Hashable, Repr
 
 def kindMask : Narrow → X
   | .u32 => 0xffffffff
@@ -184,7 +184,7 @@ inductive Sym where
   | const (n : Nat)
   | diff (hi lo : Sym)
   | sum (i j : Sym)
-  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
+  deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Hashable, Repr
 
 /-- Preserve the inference numbering of the 64 ghost slots per PC. -/
 def ghostAt (pc k : Nat) : Nat := 1024 + pc*64 + k
@@ -488,16 +488,61 @@ theorem SymEdge.decode_encode (root : Sym) {es : List SymEdge} {d : SymEdge} (hd
   simp only [decode,encode,symbolAt_idxOf (List.mem_cons_of_mem root hl),
     symbolAt_idxOf (List.mem_cons_of_mem root hr)]
 
-private def reachGo (es : List DiffEdge) : Nat → List (Nat × Nat) → List (Nat × Nat)
+private def relaxSymStep (edges : List SymEdge) (best : List (Sym × Nat)) : List (Sym × Nat) :=
+  edges.foldl (fun acc e =>
+    match acc.find? (fun p => p.1 == e.lhs) with
+    | none => acc
+    | some (_, du) =>
+      let cand := du + e.offset
+      match acc.find? (fun p => p.1 == e.rhs) with
+      | none => (e.rhs, cand) :: acc
+      | some (_, prev) => if cand > prev then (e.rhs, cand) :: acc else acc
+  ) best
+
+private theorem relaxSymStep_sound {ρ : Sym → X} {l : Sym} {edges : List SymEdge}
+    (hedges : ∀ d ∈ edges, d.holds ρ) {best : List (Sym × Nat)}
+    (hbest : ∀ m ∈ best, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat) :
+    ∀ m ∈ relaxSymStep edges best, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
+  unfold relaxSymStep
+  induction edges generalizing best with
+  | nil => exact hbest
+  | cons e es ih =>
+    simp only [List.foldl_cons]
+    apply ih (fun d hd => hedges d (List.mem_cons_of_mem e hd))
+    have he := hedges e List.mem_cons_self
+    unfold SymEdge.holds at he
+    cases hf : best.find? (fun p => p.1 == e.lhs) with
+    | none => exact hbest
+    | some pu =>
+      have hpu_mem := List.mem_of_find?_eq_some hf
+      have hpu_eq : pu.1 = e.lhs := by simpa using List.find?_some hf
+      have hpu_le : (ρ l).toNat + pu.2 ≤ (ρ e.lhs).toNat := by rw [← hpu_eq]; exact hbest pu hpu_mem
+      dsimp only
+      cases hf2 : best.find? (fun p => p.1 == e.rhs) with
+      | none =>
+        intro m hm
+        rcases List.mem_cons.mp hm with rfl | hm
+        · dsimp only; omega
+        · exact hbest m hm
+      | some pv =>
+        dsimp only
+        split
+        · intro m hm
+          rcases List.mem_cons.mp hm with rfl | hm
+          · dsimp only; omega
+          · exact hbest m hm
+        · exact hbest
+
+private def reachGo (es : List SymEdge) : Nat → List (Sym × Nat) → List (Sym × Nat)
   | 0, best => best
   | n+1, best =>
-    let next := relaxStep es best
+    let next := relaxSymStep es best
     if next.length == best.length then best else reachGo es n next
 
-private def reachIds (es : List DiffEdge) (l : Nat) : List (Nat × Nat) := reachGo es 16 [(l,0)]
+def reach (es : List SymEdge) (l : Sym) : List (Sym × Nat) := reachGo es 16 [(l,0)]
 
-private theorem reachIds_sound {ρ : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds ρ) (l : Nat) :
-    ∀ m ∈ reachIds es l, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
+theorem reach_sound {ρ : Sym → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds ρ) (l : Sym) :
+    ∀ m ∈ reach es l, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
   have go : ∀ n best, (∀ m ∈ best, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat) →
       ∀ m ∈ reachGo es n best, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
     intro n
@@ -508,25 +553,8 @@ private theorem reachIds_sound {ρ : Nat → X} {es : List DiffEdge} (h : ∀ d 
       simp only [reachGo]
       split
       · exact hb
-      · exact ih _ (relaxStep_sound ρ l es h best hb)
+      · exact ih _ (relaxSymStep_sound h hb)
   exact go 16 _ (by simp)
-
-def reach (es : List SymEdge) (l : Sym) : List (Sym × Nat) :=
-  let tab := l :: symbols es
-  (reachIds (es.map (SymEdge.encode tab)) 0).map fun m => (symbolAt tab m.1,m.2)
-
-theorem reach_sound {ρ : Sym → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds ρ) (l : Sym) :
-    ∀ m ∈ reach es l, (ρ l).toNat + m.2 ≤ (ρ m.1).toNat := by
-  let tab := l :: symbols es
-  have edges : ∀ d ∈ es.map (SymEdge.encode tab), d.holds (ρ ∘ symbolAt tab) := by
-    intro d hd
-    obtain ⟨d,mem,rfl⟩ := List.mem_map.mp hd
-    change (SymEdge.decode tab (SymEdge.encode tab d)).holds ρ
-    rw [SymEdge.decode_encode l mem]
-    exact h d mem
-  intro m hm
-  obtain ⟨m,mem,rfl⟩ := List.mem_map.mp hm
-  exact reachIds_sound edges 0 m mem
 
 def cval : Sym → Option Nat
   | .const n => some (n % 2^64)
@@ -573,6 +601,8 @@ theorem lower_sound {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d 
 
 /-- `prove es l r n` derives l + n ≤ r. -/
 def proveVia (es : List SymEdge) (l r : Sym) (n : Nat) : Bool :=
+  (l == r && n == 0) ||
+  es.any (fun d => d.lhs == l && d.rhs == r && n ≤ d.offset) ||
   let low := lower es r
   (reach es l).any fun m => (m.1 == r && n ≤ m.2) || match cval m.1 with
     | some c => c + n ≤ low + m.2
@@ -589,7 +619,9 @@ def prove (es : List SymEdge) (l r : Sym) (n : Nat) : Bool :=
 theorem proveVia_sound {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {l r : Sym} {n : Nat}
     (ok : proveVia es l r n = true) : (env e ν l).toNat + n ≤ (env e ν r).toNat := by
   simp only [proveVia,List.any_eq_true,Bool.or_eq_true,Bool.and_eq_true,beq_iff_eq,decide_eq_true_eq] at ok
-  obtain ⟨m,hm,⟨rfl,le⟩ | ok⟩ := ok
+  rcases ok with (⟨rfl,rfl⟩ | ⟨d,hd,⟨rfl,rfl⟩,le⟩) | ⟨m,hm,⟨rfl,le⟩ | ok⟩
+  · omega
+  · have := h d hd; unfold SymEdge.holds at this; omega
   · have := reach_sound h l m hm; omega
   · have := reach_sound h l m hm
     have low := lower_sound h r

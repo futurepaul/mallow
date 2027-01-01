@@ -4580,3 +4580,57 @@ test "arm64 division preserves word bounds across sign extension, selects and lo
         check_arm64_artifact(policy, cert, bytes, cfg)?
     }
 }
+
+test "arm64 join recovers slice bound across widened constant bridge" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            layout DisplayItem align(64) { x: i32, y: i32, w: i32, color: u32 }
+            layout RasterState align(64) { ex: i32 }
+            layout GfxSave align(64) { ex: i32 }
+            proc cover_add(x0: i64, y0: i64, x1: i64, y1: i64, at: u32, color: u32, st: mut ptr<RasterState>) {}
+            inline proc dev_x(x: i64, st: mut ptr<RasterState>) -> i64 { return x >> 16; }
+            inline proc dev_y(y: i64, st: mut ptr<RasterState>) -> i64 { return 0; }
+            inline proc snap(v: i64) -> i64 { return v + 32; }
+            inline proc snap_end(a: i64, b: i64) -> i64 {
+                lease e: i64 = snap(b);
+                if e == snap(a) && b - a > 4 {}
+                return e;
+            }
+            export proc gfx_reach_bare(i: u32, n_items: u32, st: mut ptr<RasterState>, items: pool<DisplayItem>, aux: slice<u32>, stack: mut pool<GfxSave>) -> bool {
+                return true;
+            }
+            export proc gfx_covers(n_items: u32, st: mut ptr<RasterState>, items: pool<DisplayItem>, aux: slice<u32>, stack: mut pool<GfxSave>) {
+                lease off: u32 = 0;
+                lease i: u32 = 0;
+                while i < n_items {
+                    lease k: index<u32 in DisplayItem> = index<DisplayItem>(i);
+                    if k >= items.len { break; }
+                    i += 1;
+                    if off > 0 { continue; }
+                    lease round: bool = items[k].x != 0;
+                    if 0 == 9 && gfx_reach_bare(i, n_items, st, items, aux, stack) {}
+                    if true {
+                        off = 1;
+                        continue;
+                    } else if (items[k].color >> 24) != 255 {
+                        continue;
+                    }
+                    lease y0: i64 = dev_y(i64(items[k].y), st);
+                    lease x1: i64 = dev_x(i64(items[k].x) + i64(items[k].w), st);
+                    x1 = snap_end(0, x1);
+                    if true {
+                    } else {
+                        cover_add(0, y0, x1, 0, i, items[k].color, st);
+                    }
+                }
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 3 && cfg.skipped.is_empty()
+            check_arm64_artifact(policy, cert, bytes, cfg)?
+        }
+    }
+}

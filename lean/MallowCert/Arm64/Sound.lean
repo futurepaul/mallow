@@ -72,15 +72,37 @@ theorem branch_pair {pc g} (ok : closed p im.code g = true)
   · exact jump_sound ok layout hp (hfall rfl) (by simp; omega) (by simpa)
   · exact jump_sound ok layout hp (ht rfl) lo hn
 
+theorem branch_live {pc g} (ok : closed p im.code g = true)
+    (layout : Layout im) (hp : s.pc = im.base + 4*pc)
+    {take : Bool} {d : Int} {b f : Abs} (ht : take = true → Holds im e ν b s)
+    (hfall : take = false → Holds im e ν f s)
+    (lo : 0 ≤ (pc : Int) + d)
+    (sub : ∀ n ∈ liveBranch (((pc : Int) + d).toNat, b) ++ liveBranch (pc+1, f), covers g n = true) :
+    ∃ t, branch s take d = some t ∧ AtNode im e g t := by
+  have mem_live {n : Node} (hn : Holds im e ν n.2 s) : n ∈ liveBranch n := by
+    have hf : infeasible n.2.edges = false := Bool.eq_false_iff.mpr fun bad => infeasible_sound hn.edges bad
+    simp [liveBranch, hf]
+  cases take
+  · have h' := hfall rfl
+    exact jump_sound ok layout hp h' (by simp; omega)
+      (by simpa using sub (pc+1, f) (List.mem_append_right _ (mem_live h')))
+  · have h' := ht rfl
+    exact jump_sound ok layout hp h' lo
+      (sub _ (List.mem_append_left _ (mem_live h')))
+
 set_option maxHeartbeats 900000 in
 theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     {pc g next i} (ok : closed p im.code g = true)
     (hp : s.pc = im.base + 4*pc) (h₀ : Holds im e ν a s) (valid : i.valid = true)
     (trans : edges p pc a i = some next) (sub : ∀ n ∈ next, covers g n = true) :
     Progress p im e g s i := by
-  have live : infeasible a.edges ≠ true := fun bad => infeasible_sound h₀.edges bad
-  unfold edges at trans
-  rw [ite_eq_right live] at trans
+  have live : infeasible a.edges = false := Bool.eq_false_iff.mpr fun bad => infeasible_sound h₀.edges bad
+  have trans : edgesCore p pc a i = some next := by
+    unfold edges at trans
+    cases hc : edgesCore p pc a i with
+    | none => simp [hc, live] at trans
+    | some ns => simp [hc] at trans; exact congrArg some trans
+  unfold edgesCore at trans
   obtain ⟨ν,h⟩ := prep_sound (p := p) h₀ pc i
   dsimp only at trans
   generalize prep p pc i a = a at trans h
@@ -118,9 +140,9 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     rename_i c k
     cases yes : known a c
     · cases no : known a (inverse c)
-      · simp [yes,no] at sub
-        exact branch_pair ok layout hp (assume_sound he h h.cmp)
-          (fun f => assume_sound he h h.cmp (by rw [inverse_holds,f]; rfl)) lo sub.1 sub.2
+      · exact branch_live ok layout hp (assume_sound he h h.cmp)
+          (fun f => assume_sound he h h.cmp (by rw [inverse_holds,f]; rfl)) lo
+          (fun n hn => sub n (by simpa [yes, no] using hn))
       · have f := known_sound h no
         rw [inverse_holds] at f
         simp at f
@@ -128,7 +150,10 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
         simp [yes,no] at sub
         exact jump_sound ok layout hp h (by simp; omega) (by simpa using sub)
     · rw [known_sound h yes]
-      exact jump_sound ok layout hp (assume_sound he h h.cmp (known_sound h yes)) lo (sub _ (by simp [yes]))
+      have h' := assume_sound he h h.cmp (known_sound h yes)
+      have hf : infeasible (assume p a a.cmp c).edges = false :=
+        Bool.eq_false_iff.mpr fun bad => infeasible_sound h'.edges bad
+      exact jump_sound ok layout hp h' lo (sub _ (by simp [yes, liveBranch, hf]))
   · right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
@@ -136,8 +161,7 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     refine ⟨trivial,.inr (.inr ⟨by simp,?_⟩)⟩
     simp only [step,guard,valid]
     simp [Arm64Insn.valid] at valid
-    exact branch_pair ok layout hp (fun z => assumeZ_sound he h valid z) (fun z => assumeZ_sound he h valid z)
-      lo (sub _ (by simp)) (sub _ (by simp))
+    exact branch_live ok layout hp (fun z => assumeZ_sound he h valid z) (fun z => assumeZ_sound he h valid z) lo sub
   · right
     refine ⟨by simp,?_⟩
     simp [guard,Option.bind_eq_some_iff,-Prod.exists] at trans
@@ -146,8 +170,8 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     simp only [step,guard,valid]
     simp [Arm64Insn.valid] at valid
     rename_i w n k
-    refine branch_pair (b := assumeZ p a w n false) (f := assumeZ p a w n true) ok layout hp
-      (fun z => assumeZ_sound he h valid ?_) (fun z => assumeZ_sound he h valid ?_) lo (sub _ (by simp)) (sub _ (by simp))
+    refine branch_live (b := assumeZ p a w n false) (f := assumeZ p a w n true) ok layout hp
+      (fun z => assumeZ_sound he h valid ?_) (fun z => assumeZ_sound he h valid ?_) lo sub
     · simpa using z
     · simpa using z
   · right

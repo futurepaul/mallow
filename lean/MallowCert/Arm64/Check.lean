@@ -195,12 +195,15 @@ theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
     · intro i hi; exact (same _ (by omega) (by omega)).1
 
 /-- A floor above a ceiling. No execution reaches such a state. -/
-def infeasible (es : List SymEdge) : Bool := es.any fun d => match cval d.lhs with
-  | some k => upper es d.rhs < k + d.offset
-  | none => false
+def infeasible (es : List SymEdge) : Bool :=
+  es.any (fun d => (cval d.rhs).isSome || kindCap d.rhs < 2^64-1) &&
+  es.any fun d => match cval d.lhs with
+    | some k => upper es d.rhs < k + d.offset
+    | none => false
 
 theorem infeasible_sound {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (no : infeasible es = true) : False := by
-  obtain ⟨d,hd,no⟩ := List.any_eq_true.mp no
+  simp only [infeasible,Bool.and_eq_true] at no
+  obtain ⟨d,hd,no⟩ := List.any_eq_true.mp no.2
   have le := h d hd
   have top := upper_sound h d.rhs
   unfold SymEdge.holds at le
@@ -215,14 +218,17 @@ theorem infeasible_sound {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e �
 def implies (a b : Abs) : Bool :=
   (a.locals == b.locals && a.pairs == b.pairs && regs.all (fun r => b.reg r == .top || a.reg r == b.reg r) &&
   (b.cmp == none || a.cmp == b.cmp) && a.init &&& b.init == b.init &&
-  (a.mem == b.mem || b.mem.all (fun m => a.mem.contains m)) &&
-  b.edges.all (fun d => (a.edges.any fun c => decide (c = d)) || prove a.edges d.lhs d.rhs d.offset)) ||
+  withPtrEq a.mem b.mem (fun _ => a.mem == b.mem || b.mem.all (fun m => a.mem.contains m))
+    (fun h => by simp [h]) &&
+  withPtrEq a.edges b.edges
+    (fun _ => b.edges.all (fun d => (a.edges.any fun c => decide (c = d)) || prove a.edges d.lhs d.rhs d.offset))
+    (fun h => by rw [h]; simp only [List.all_eq_true, Bool.or_eq_true, List.any_eq_true, decide_eq_true_eq]; exact fun d hd => .inl ⟨d, hd, rfl⟩)) ||
     infeasible a.edges
 
 theorem implies_sound (h : Holds im e ν a s) {b : Abs} (ok : implies a b = true) : Holds im e ν b s := by
   rcases Bool.or_eq_true_iff.mp ok with ok | no
   case inr => exact (infeasible_sound h.edges no).elim
-  simp only [Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,List.all_eq_true,List.contains_iff_mem] at ok
+  simp only [withPtrEq,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,List.all_eq_true,List.contains_iff_mem] at ok
   obtain ⟨⟨⟨⟨⟨⟨locals,pairs⟩,reg⟩,cmp⟩,init⟩,mem⟩,edges⟩ := ok
   refine ⟨?_,?_,?_,h.stack,?_,?_,h.ro,h.platform,?_,h.caller,h.vec,?_⟩
   · intro r hr
@@ -321,10 +327,10 @@ theorem known_sound (h : Holds im e ν a s) {c} (ok : known a c = true) : s.nzcv
       simp [inverse] at *; omega
   · rfl
 
-def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) := do
-  -- Contradictory guards can reach a later join syntactically. They
-  -- impose no obligations on the next load, even if no live state subsumes them.
-  if infeasible a₀.edges then return []
+def liveBranch (n : Node) : List Node :=
+  if infeasible n.2.edges then [] else [n]
+
+def edgesCore (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) := do
   let a := prep p pc i a₀
   let jump := fun (d : Int) (b : Abs) => do
     guard (0 ≤ (pc : Int) + d)
@@ -338,12 +344,23 @@ def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (Li
   | .b k => return [← jump k.toInt a]
   | .bCond c k =>
     let taken ← jump k.toInt (assume p a a.cmp c)
-    return if known a c then [taken] else if known a (inverse c) then [(pc+1,a)] else
-      [taken,(pc+1,assume p a a.cmp (inverse c))]
-  | .cbz w n k => return [← jump k.toInt (assumeZ p a w n true),(pc+1,assumeZ p a w n false)]
-  | .cbnz w n k => return [← jump k.toInt (assumeZ p a w n false),(pc+1,assumeZ p a w n true)]
+    return if known a c then liveBranch taken else if known a (inverse c) then [(pc+1,a)] else
+      liveBranch taken ++ liveBranch (pc+1,assume p a a.cmp (inverse c))
+  | .cbz w n k =>
+    let taken ← jump k.toInt (assumeZ p a w n true)
+    return liveBranch taken ++ liveBranch (pc+1,assumeZ p a w n false)
+  | .cbnz w n k =>
+    let taken ← jump k.toInt (assumeZ p a w n false)
+    return liveBranch taken ++ liveBranch (pc+1,assumeZ p a w n true)
   | .tb _ _ _ k | .tbnz63 _ k => return [← jump k.toInt a,(pc+1,a)]
   | _ => return [(pc+1,← advance p a i)]
+
+def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) :=
+  -- Contradictory guards can reach a later join syntactically. Only check
+  -- infeasibility when the ordinary transfer fails, avoiding per-instruction graph scans.
+  match edgesCore p pc a₀ i with
+  | some next => some next
+  | none => if infeasible a₀.edges then some [] else none
 
 def inspect (p : Arm64Policy) (code : Array Arm64Insn) (n : Node) : Option (List Node) := do
   let i ← code[n.1]?
@@ -400,25 +417,51 @@ private def Value.mentions : Value → List Sym
   | .test (some (i,_,l)) _ => [i,l]
   | _ => []
 
+private def keepBestSym (kept : List SymEdge) (e : SymEdge) : List SymEdge :=
+  if kept.any (fun k => k.lhs == e.lhs && k.rhs == e.rhs && e.offset ≤ k.offset) then kept
+  else e :: kept.filter fun k => !(k.lhs == e.lhs && k.rhs == e.rhs)
+
+private def eliminateSym (es : List SymEdge) (v : Sym) : List SymEdge :=
+  let into := es.filter fun e => e.rhs == v && e.lhs != v
+  let from_ := es.filter fun e => e.lhs == v && e.rhs != v
+  let next := into.flatMap (fun i => from_.map fun o => ⟨i.lhs, o.rhs, i.offset + o.offset⟩) ++
+    es.filter fun e => e.lhs != v && e.rhs != v
+  next.foldl keepBestSym []
+
 /-- Eliminate ghosts no value mentions, keeping the bounds that pass through
     them, and store registers in a table. -/
 private def compact (a : Abs) : Abs := Id.run do
   let tab := (regs.map a.reg).toArray
   let reg := fun r : R => tab[if r == .xzr then 32 else r.code.toNat]?.getD .top
-  if a.edges.isEmpty then return {a with reg}
-  let ids := tab.toList.flatMap Value.mentions ++ a.mem.flatMap (·.2.mentions) ++
-    (match a.cmp with | some (i,_,l) => [i,l] | none => [])
-  let ids := ids ++ ids.flatMap Sym.operands
-  -- A live X name can carry an equality with its SXTW projection.
-  let ids := ids ++ ids.filterMap fun i => if i.isFull then some (.sxtw i) else none
+  if a.edges.isEmpty || !a.edges.any (fun d => d.lhs.isGhost || d.rhs.isGhost) then return {a with reg}
+  let mut live : Std.HashSet Sym := {}
+  let addSym (s : Std.HashSet Sym) (i : Sym) : Std.HashSet Sym :=
+    let s := s.insert i
+    let s := match i with
+      | .diff x y | .sum x y => (s.insert x).insert y
+      | _ => s
+    if i.isFull then s.insert (.sxtw i) else s
+  for v in tab do
+    for i in v.mentions do live := addSym live i
+  for m in a.mem do
+    for i in m.2.mentions do live := addSym live i
+  if let some (i,_,l) := a.cmp then
+    live := addSym (addSym live i) l
+  let hasDead := a.edges.any fun d =>
+    (d.lhs.isGhost && !live.contains d.lhs) || (d.rhs.isGhost && !live.contains d.rhs)
+  if !hasDead then return {a with reg}
   let mut es := a.edges.eraseDups
-  let dead := (symbols es).eraseDups.filter fun i => i.isGhost && !ids.contains i
+  let mut dead : List Sym := []
+  let mut seenDead : Std.HashSet Sym := {}
+  for d in es do
+    for i in [d.lhs, d.rhs] do
+      if i.isGhost && !live.contains i && !seenDead.contains i then
+        seenDead := seenDead.insert i
+        dead := i :: dead
   for g in dead do
-    -- Core elimination preserves constraints through dead intermediates.
     -- Limit fanout in inference. Closure rechecks every retained edge.
     if (es.countP (·.rhs == g)) * (es.countP (·.lhs == g)) ≤ 64 then
-      let tab := g :: symbols es
-      es := (Core.DiffGraph.eliminate (es.map (SymEdge.encode tab)) 0).map (SymEdge.decode tab)
+      es := eliminateSym es g
     else es := es.filter fun d => d.lhs != g && d.rhs != g
   return {a with reg, edges := es}
 
@@ -433,6 +476,56 @@ private def settle (a : Abs) : Abs := Id.run do
         if (cval r).isNone && lower es r < k+m && prove a.edges (Sym.const (k+m)) r 0 then es := ⟨Sym.const (k+m),r,0⟩ :: es
   return {a with edges := es}
 
+/-- Precomputed per-source reachability and constant floors for one side of a join. -/
+private structure ProveCache where
+  es : List SymEdge
+  lows : Std.HashMap Sym Nat
+  consts : List (Sym × Nat × List (Sym × Nat))
+  reached : Std.HashMap Sym (List (Sym × Nat)) := {}
+
+private def ProveCache.init (es : List SymEdge) : ProveCache := Id.run do
+  let mut lows : Std.HashMap Sym Nat := {}
+  let mut csrcs : List (Sym × Nat) := []
+  let mut seenC : Std.HashSet Sym := {}
+  for d in es do
+    if let some k := cval d.lhs then
+      let b := k + d.offset
+      if lows.getD d.rhs ((cval d.rhs).getD 0) < b then lows := lows.insert d.rhs b
+      if !seenC.contains d.lhs then
+        seenC := seenC.insert d.lhs
+        csrcs := (d.lhs, k) :: csrcs
+  let consts := csrcs.map fun (s, k) => (s, k, reach es s)
+  return { es, lows, consts }
+
+private def ProveCache.prove (c : ProveCache) (l r : Sym) (n : Nat) : Bool × ProveCache := Id.run do
+  if l == r && n == 0 then return (true, c)
+  if c.es.any (fun d => d.lhs == l && d.rhs == r && n ≤ d.offset) then return (true, c)
+  let low := c.lows.getD r ((cval r).getD 0)
+  let (rs, c) := match c.reached[l]? with
+    | some rs => (rs, c)
+    | none =>
+      let rs := reach c.es l
+      (rs, { c with reached := c.reached.insert l rs })
+  let okVia := rs.any fun m => (m.1 == r && n ≤ m.2) || match cval m.1 with
+    | some k => k + n ≤ low + m.2
+    | none => false
+  if okVia then return (true, c)
+  match cval l with
+  | some k =>
+    let okConst := c.consts.any fun (s, kc, ms) =>
+      s != l && ms.any fun m => m.1 == r && k + n ≤ kc + m.2
+    return (okConst, c)
+  | none => return (false, c)
+
+private def ProveCache.upper (c : ProveCache) (i : Sym) : Nat × ProveCache :=
+  let (rs, c) := match c.reached[i]? with
+    | some rs => (rs, c)
+    | none =>
+      let rs := reach c.es i
+      (rs, { c with reached := c.reached.insert i rs })
+  let hi := rs.foldl (fun b m => min b ((cval m.1).getD (kindCap m.1) - m.2)) (2^64-1)
+  (hi, c)
+
 private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Abs) : Fix := Id.run do
   let (b,phi) := f
   let a := bindAll phi a
@@ -444,29 +537,87 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
   let new := (diff.take (60-phi.length)).zipIdx.map fun (l,i) => (ghostAt pc (2+phi.length+i),l)
   let a := bindAll new a
   let b := bindAll new b
+  let mut cacheA := ProveCache.init a.edges
+  let mut cacheB := ProveCache.init b.edges
   -- Widening keeps old bounds only.
-  let mut cands := if widen then b.edges else b.edges ++ a.edges
+  let mut headCands : List SymEdge := []
+  let mut tailCands : List SymEdge := []
   if !new.isEmpty then
-    let anchors := (symbols (a.edges ++ b.edges)).eraseDups.filter fun i => !i.isConst
+    let mut seenA : Std.HashSet Sym := {}
+    let mut anchorsRev : List Sym := []
+    for d in a.edges do
+      for s in [d.lhs, d.rhs] do
+        if !s.isConst && !seenA.contains s then
+          seenA := seenA.insert s
+          anchorsRev := s :: anchorsRev
+    for d in b.edges do
+      for s in [d.lhs, d.rhs] do
+        if !s.isConst && !seenA.contains s then
+          seenA := seenA.insert s
+          anchorsRev := s :: anchorsRev
+    let anchors := anchorsRev.reverse
     for (g,_) in new do
       let id := Sym.ghost g
-      let hi := max (upper a.edges id) (upper b.edges id)
-      let lo := min (lower a.edges id) (lower b.edges id)
-      cands := (if hi < 2^64-1 then [⟨id,Sym.const hi,0⟩] else []) ++ (if lo > 0 then [⟨Sym.const lo,id,0⟩] else []) ++
-        cands ++ anchors.flatMap fun r => [⟨id,r,1⟩,⟨r,id,1⟩,⟨id,r,0⟩,⟨r,id,0⟩]
-  let both := fun (d : SymEdge) => prove a.edges d.lhs d.rhs d.offset && prove b.edges d.lhs d.rhs d.offset
+      let (hiA, ca) := cacheA.upper id; cacheA := ca
+      let (hiB, cb) := cacheB.upper id; cacheB := cb
+      let hi := max hiA hiB
+      let lo := min (cacheA.lows.getD id ((cval id).getD 0)) (cacheB.lows.getD id ((cval id).getD 0))
+      if lo > 0 then headCands := ⟨Sym.const lo, id, 0⟩ :: headCands
+      if hi < 2^64-1 then headCands := ⟨id, Sym.const hi, 0⟩ :: headCands
+      for r in anchors do
+        tailCands := ⟨r, id, 0⟩ :: ⟨id, r, 0⟩ :: ⟨r, id, 1⟩ :: ⟨id, r, 1⟩ :: tailCands
+  let mut cands := headCands ++ (if widen then b.edges else b.edges ++ a.edges) ++ tailCands.reverse
+  let mut failed : List SymEdge := []
+  for d in b.edges do
+    let (okA, ca) := cacheA.prove d.lhs d.rhs d.offset
+    cacheA := ca
+    if !okA then failed := d :: failed
+    else
+      let (okB, cb) := cacheB.prove d.lhs d.rhs d.offset
+      cacheB := cb
+      if !okB then failed := d :: failed
   -- A bound implied through an edge that fails here must be stated directly,
-  -- and a constant ceiling that grew falls back to a constant of the program.
-  let failed := b.edges.filter (!both ·)
+  -- including relational bounds dropped behind a constant bridge `l + o ≤ c ≤ k ≤ r`.
+  let constFloorFailed := failed.any fun f => (cval f.lhs).isSome
   let through := b.edges.filterMap fun d =>
-    if failed.any fun f => f.lhs == d.lhs || f.lhs == d.rhs then some d.lhs else none
-  cands := cands ++ (through.eraseDups.flatMap fun l => (reach b.edges l).map fun m => ⟨l,m.1,m.2⟩) ++
-    failed.filterMap fun d => if (cval d.rhs).isNone then none else
-      let hi := max (upper a.edges d.lhs) (upper b.edges d.lhs)
-      (limits.find? (hi ≤ ·)).map fun k => ⟨d.lhs,Sym.const k,0⟩
+    if failed.any (fun f => f.lhs == d.lhs || f.lhs == d.rhs) || (constFloorFailed && (cval d.rhs).isSome) then
+      some d.lhs
+    else none
+  let mut constFloors : List (Nat × Sym) := []
+  for e in b.edges do
+    if let some k := cval e.lhs then
+      if (cval e.rhs).isNone then constFloors := (k + e.offset, e.rhs) :: constFloors
+  let mut extra : List SymEdge := []
+  for l in through.eraseDups do
+    let (ms, cb) := match cacheB.reached[l]? with
+      | some ms => (ms, cacheB)
+      | none =>
+        let ms := reach b.edges l
+        (ms, { cacheB with reached := cacheB.reached.insert l ms })
+    cacheB := cb
+    for m in ms do
+      extra := ⟨l, m.1, m.2⟩ :: extra
+      if let some cv := cval m.1 then
+        for (floor, r) in constFloors do
+          if l != r && cv ≤ floor then
+            let gap := floor - cv + m.2
+            extra := (if gap > 0 then [⟨l, r, 0⟩] else []) ++
+              (if gap > 1 then [⟨l, r, 1⟩] else []) ++ ⟨l, r, gap⟩ :: extra
+  for d in failed do
+    if (cval d.rhs).isSome then
+      let (hiA, ca) := cacheA.upper d.lhs; cacheA := ca
+      let (hiB, cb) := cacheB.upper d.lhs; cacheB := cb
+      let hi := max hiA hiB
+      if let some k := limits.find? (hi ≤ ·) then extra := ⟨d.lhs, Sym.const k, 0⟩ :: extra
+  cands := cands ++ extra.reverse
   let mut es : List SymEdge := []
   for d in cands do
-    if both d then es := insertEdge es d
+    let (okA, ca) := cacheA.prove d.lhs d.rhs d.offset
+    cacheA := ca
+    if okA then
+      let (okB, cb) := cacheB.prove d.lhs d.rhs d.offset
+      cacheB := cb
+      if okB then es := insertEdge es d
   let c : Abs := {b with
     reg := fun r => if a.reg r == b.reg r then b.reg r else .top
     cmp := if a.cmp == b.cmp then b.cmp else none
@@ -475,7 +626,15 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
     edges := es}
   -- An edge composed through a dead ghost can be out of reach of `prove`.
   let c := compact (settle c)
-  return ({c with edges := c.edges.filter both}, phi ++ new)
+  let mut kept : List SymEdge := []
+  for d in c.edges do
+    let (okA, ca) := cacheA.prove d.lhs d.rhs d.offset
+    cacheA := ca
+    if okA then
+      let (okB, cb) := cacheB.prove d.lhs d.rhs d.offset
+      cacheB := cb
+      if okB then kept := d :: kept
+  return ({c with edges := kept.reverse}, phi ++ new)
 
 /-- States live at the points where control flow meets, one at a loop head and
     a few elsewhere. A fixed point there determines every other assertion. -/

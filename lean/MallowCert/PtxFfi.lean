@@ -226,11 +226,16 @@ def explainPtx (policy cert ptx : ByteArray) : String := Id.run do
     for ins in m.code, pc in [:m.code.size] do
       if !wellFormed m ins then return s!"{loc}, PC {pc} ({ins.render.trimAscii}): invalid operands"
     return loc ++ ": entry, workgroup, ABI, declarations or code size do not satisfy PTP1"
-  match diagnose m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] [] with
-  | .error reason => return s!"{loc}, {reason}"
-  | .ok rep =>
+  -- Use the successful traversal's sites, including an immutable-read
+  -- retry. Only replay transfer failures when neither pass succeeded.
+  match explore m p with
+  | none =>
+    match diagnose m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] [] with
+    | .error reason => return s!"{loc}, {reason}"
+    | .ok _ => return loc ++ ": incomplete synchronization schedule"
+  | some rep =>
     if rep.out.isNone then return loc ++ ": incomplete synchronization schedule"
-    let some s := raceIssue m p (tracked m p) | return loc ++ ": accepted"
+    let some s := raceIssue m p (summarize rep.sites) | return loc ++ ": accepted"
     if stripProof m p then return loc ++ ": accepted"
     let ins := ((m.code[s.pc]?).map PtxInsn.render).getD "" |>.trimAscii
     return s!"{loc}, PC {s.pc} ({ins}): distinct invocations may store to the same bytes of buffer '{s.name}' (write race)"

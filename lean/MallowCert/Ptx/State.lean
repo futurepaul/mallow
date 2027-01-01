@@ -227,13 +227,15 @@ def Term.val (u : Input) (x : Term) := x.eval u (fun _ => 0)
 def Term.known : Term → Bool
   | .reg .. | .top => false
   | .tri _ x y z => x.known && y.known && z.known
-  | .low x => x.known
+  | .low x | .ro _ x => x.known
   | .bin _ x y => x.known && y.known
   | _ => true
 
+/-- A uniform term can depend on the CTA and on synchronized loop
+    counters. Only a coherent immutable load inherits address uniformity. -/
 def Term.uniform : Term → Bool
   | .idx .. | .sym .. | .load .. | .tid | .reg .. | .top => false
-  | .low x => x.uniform
+  | .low x | .ro _ x => x.uniform
   | .bin _ x y => x.uniform && y.uniform
   | .tri _ x y z => x.uniform && y.uniform && z.uniform
   | _ => true
@@ -275,6 +277,7 @@ def substTerm (s : Symbols) : Term → Term
   | .reg r => s r
   | .idx .. | .sym .. | .load .. | .round .. => .num 0
   | .tri op x y z => .tri op (substTerm s x) (substTerm s y) (substTerm s z)
+  | .ro name a => .ro name (substTerm s a)
   | .low x => narrow (substTerm s x)
   | .bin op x y => .bin op (substTerm s x) (substTerm s y)
   | x => x
@@ -288,6 +291,9 @@ theorem subst_sound {u : Input} {s : Symbols} {r : Regs} (h : Models u s r)
   induction x with
   | idx => simp [Term.eval,Input.real,Term.val,substTerm]
   | reg d => exact h d k
+  | ro name a ih =>
+    rw [Term.eval,ih k]
+    rfl
   | low x ih =>
     rw [substTerm,narrow_val,Term.eval,ih (by simpa [substTerm,narrow_known] using k)]
   | tri op x y z ih jh kh =>

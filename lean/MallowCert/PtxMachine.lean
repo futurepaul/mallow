@@ -28,6 +28,12 @@ structure Launch where
 def Launch.buf (a : Launch) (name : String) : Buffer :=
   (a.buffers.find? (·.name == name)).getD ⟨name,0,0,0,false⟩
 
+/-- The launch scalar map is total. Its reserved, non-identifier keys
+    represent the host's immutable input image, indexed by byte offset.
+    No bits of this image come from a trial launch. -/
+def roKey (name : String) (off : Nat) := s!"ro:{name}:{off}"
+def Launch.roMem (a : Launch) (name : String) (off : Nat) := a.scalar (roKey name off)
+
 def PtxType.bytes : PtxType → Nat
   | .pred | .u8 | .s8 => 1
   | .u16 | .s16 | .b16 | .f16 => 2
@@ -120,6 +126,9 @@ inductive Term where
   | scalar (name : String)
   | sym (id : Nat) (r : PtxReg)
   | load (id : Nat) (r : PtxReg)
+  /-- A verifier expression for one immutable global word. The decoded
+      machine still takes its value from the per-instruction oracle. -/
+  | ro (name : String) (address : Term)
   | idx (id : Nat) (r : PtxReg)
   | round (pc : Nat)
   | tri (op : Tri) (x y z : Term)
@@ -137,6 +146,7 @@ def Term.eval (u : Input) (r : Regs) : Term → Nat
   | .cta => u.cta
   | .grid => u.launch.blocks
   | .scalar s => u.launch.scalar s
+  | .ro name addr => u.launch.roMem name (addr.eval u r - (u.launch.buf name).base)
   | .sym id d | .load id d => u.ghosts id d
   | .idx id d => ((u.ghosts id d % (2^32-4)) / 4) * 4
   | .round pc => u.rounds pc

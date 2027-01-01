@@ -435,7 +435,7 @@ def Term.spend : Term → Nat → Option Nat
   | _, 0 => none
   | .tri _ a b c, n+1 => ((a.spend n).bind b.spend).bind c.spend
   | .bin _ a b, n+1 => (a.spend n).bind b.spend
-  | .low a, n+1 => a.spend n
+  | .low a, n+1 | .ro _ a, n+1 => a.spend n
   | _, n+1 => some n
 
 def record (n : Nat) (s : Symbols) (d : PtxReg) (x : Term) : Term :=
@@ -640,21 +640,16 @@ theorem literal_val {t : Term} (h : t.literal) (u v : Input) : t.val u = t.val v
 def Term.literalValue (t : Term) :=
   t.val ⟨⟨0,[],fun _ => 0,fun _ => 0⟩,0,0,fun _ _ => 0,fun _ => 0⟩
 
-/-- The launch scalar map is total. Its reserved, non-identifier keys
-    represent the host's immutable input image, indexed by byte offset.
-    No bits of this image come from a trial launch. -/
-def roKey (name : String) (off : Nat) := s!"ro:{name}:{off}"
-def Launch.roMem (a : Launch) (name : String) (off : Nat) := a.scalar (roKey name off)
-
-/-- The optional second traversal uses a shared symbol only for a single
-    u32 fetched at a literal offset of an immutable allocation. -/
+/-- Only the coherent pass may read the immutable image. Literal offsets
+    remain launch constants for the static layout proofs. Other uniform
+    addresses can vary by CTA or by iteration of a synchronized loop. -/
 def afterMemory (ro : Bool) (p : PtxPolicy) (n : Nat) (s : Symbols) (w : Bool)
     (sp : Space) (t : PtxType) (a : PtxReg) (ds : List PtxReg) : Symbols :=
   if ro then
     match w,sp,t,ds,s a with
     | false,.global,.u32,[d],.bin .add64 (.base name) off =>
-      if off.literal && p.buffers.any (fun b => b.name == name && !b.writable)
-      then put s d (.scalar (roKey name off.literalValue))
+      if off.uniform && p.buffers.any (fun b => b.name == name && !b.writable) then
+        put s d (if off.literal then .scalar (roKey name off.literalValue) else .ro name (s a))
       else loaded n s ds
     | _,_,_,_,_ => loaded n s ds
   else loaded n s ds
@@ -668,7 +663,9 @@ def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro : Bool) (n 
   | .jump dest => go budget dest s path lp
   | .branch d yes no =>
     if !(s d).known then none else
-    match diamond m p labels s path (s d) yes no with
+    -- A diamond forgets the destinations of both arms. In coherent
+    -- mode follow uniform guards separately so a guarded read survives.
+    match (if ro && (s d).uniform then none else diamond m p labels s path (s d) yes no) with
     | some (stop,a,b) =>
       let joined := joinRegs n s a b
       (go (budget-1) stop joined path lp).map fun tail =>
@@ -728,9 +725,16 @@ def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro : Bool) :
     guards cost linearly and sequential diamonds cannot exhaust the host. -/
 def branchBudget := 4096
 
+def traversal (m : PtxModule) (p : PtxPolicy) (ro : Bool) :=
+  checkWith m p (epochTable m) ro (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
+
+/-- Preserve arbitrary-oracle proofs whenever the ordinary pass succeeds.
+    Retry with the immutable launch image only on a failed traversal. -/
+def needsCoherence (m : PtxModule) (p : PtxPolicy) := (traversal m p false).isNone
+
 def explore (m : PtxModule) (p : PtxPolicy) : Option Report := do
   guard (structureOK m p)
-  let report ← checkWith m p (epochTable m) false (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
+  let report ← (traversal m p false).orElse fun _ => traversal m p true
   guard report.back.isEmpty
   return report
 

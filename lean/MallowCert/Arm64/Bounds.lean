@@ -330,7 +330,7 @@ def indexParts : Value → Option (Nat × Nat × Nat)
   | .ref i => some (256,i,0)
   | .lit c => some (256,constId c.toNat,0)
   | .plus i j => some (256,i,j.toNat)
-  | .addr low 256 i 1 0 => some (low,i,0)
+  | .addr low 256 i 1 d => some (low,i,d)
   | _ => none
 
 theorem indexParts_sound {v : Value} {x : X} (hv : v.den im (env e ν) x) {low i j : Nat}

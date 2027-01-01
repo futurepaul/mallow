@@ -118,6 +118,9 @@ inductive Future (m : PtxModule) (u : Input) (data : Oracle) :
       (step : advance u pc r (data k) (fetch m pc) = some (e,dest,t))
       (tail : Future m u data (k+1) dest t j q regs) : Future m u data k pc r j q regs
 
+/-- Every actual single-word ld.global.u32 from a read-only allocation
+    returns the launch image at that buffer and byte offset, across lanes,
+    CTAs and loop iterations. No constraint on shared or writable loads. -/
 def ConsistentReads (m : PtxModule) (u : Input) (data : Oracle) (k pc : Nat) (r : Regs) :=
   ∀ {j q regs}, Future m u.real data k pc r j q regs →
     ∀ a d, fetch m q = .mem false .global .u32 a [d] →
@@ -429,21 +432,30 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
         split
         · rename_i test
           simp only [Bool.and_eq_true,List.any_eq_true,beq_iff_eq,Bool.not_eq_true'] at test
-          obtain ⟨lit,b,hb,eq,readonly⟩ := test
+          obtain ⟨_,b,hb,eq,readonly⟩ := test
           subst name
           have known := (Bool.and_eq_true_iff.mp hm).1
           rw [addr] at hm h
           have valid := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hm).2).2
           obtain ⟨mem,_,bound,within,_⟩ := global_bounds v h valid
-          have value := consistent mode .here a d hf b.name off.literalValue mem
-            ((buffer_facts v hb).2.2.2.2.1.trans readonly)
-            (by rw [hr a known,addr,bound]; exact congrArg _ (literal_val lit _ _))
-            (by unfold Term.literalValue; rw [literal_val lit _ u]; exact within)
+          have actual : r a = (u.launch.buf b.name).base + off.val u := by rw [hr a known,addr,bound]
+          have value := consistent mode .here a d hf b.name (off.val u) mem
+            ((buffer_facts v hb).2.2.2.2.1.trans readonly) actual within
           have launch : z.launch = u.launch := (congrArg Input.launch he : z.real.launch = u.real.launch)
           intro i
           by_cases e : i = d
           · subst i
-            simpa [put,overwrite,Term.val,Term.eval,Term.known,launch,Launch.roMem] using value
+            -- Even under fresh ghost bindings the address term denotes
+            -- the actual machine register, including at a loop backedge.
+            simp only [put,overwrite,show [d].contains d = true by simp,↓reduceIte]
+            split
+            · rename_i lit
+              rw [show off.val u = off.literalValue from literal_val lit _ _] at value
+              simpa [Term.val,Term.eval,Term.known,launch,Launch.roMem,Term.literalValue] using value
+            · intro _
+              change data k d = z.launch.roMem b.name ((s a).val z - (z.launch.buf b.name).base)
+              rw [launch,← model a known,actual,Nat.add_sub_cancel_left]
+              exact value
           · simpa [put,overwrite,e,Ne.symm e] using model i
         · exact model_loaded hg model
       · exact model_loaded hg model
@@ -476,6 +488,7 @@ theorem inspect_sound {S m p n budget go} (ih : ∀ b, Sound S m p n (go b)) {pc
     split at ok
     · rename_i stop a b arms
       obtain ⟨tail,ht,rfl⟩ := Option.map_eq_some_iff.mp ok
+      split at arms <;> try contradiction
       exact diamond_sound (ih _) hf known arms ht v st fit
     simp [Option.bind_eq_some_iff] at ok
     obtain ⟨a,ha,b,hb,hm⟩ := ok

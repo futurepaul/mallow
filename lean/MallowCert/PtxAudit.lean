@@ -321,6 +321,47 @@ private def addressed (buf : Nat) (idx : PtxReg) (scale offset : Nat) : List Ptx
   (if offset == 0 then [] else [.alu .addOp .u64 (.tmp .a1) [.reg (.tmp .a1),.imm offset]]) ++
   [.alu .addOp .u64 (.tmp .a0) [.reg (.ptr buf),.reg (.tmp .a1)]]
 
+/-- Both paths reach the join. Only a uniform test and immutable
+    uniform-address load may choose whether the CTA reaches the barrier. -/
+private def guardedSync (perGroup direct : Bool) : PtxModule :=
+  memoryWitness false ([
+    .alu .mov .u32 (.r 1) [.imm 0],
+    .bra (some (.negative (.r 2))) "$L_join"] ++
+    addressed 0 (.r 0) 4 0 ++ [
+    .mem false .global .u32 (.tmp .a0) [.r 1],
+    .label "$L_join",
+    .setp .eq .u32 (.r 2) (if direct then .special .tid_x else .reg (.r 1)) (.imm 0),
+    .bra (some (.positive (.r 2))) "$L_end",.barrier]) perGroup
+
+private def writableInput : PtxPolicy :=
+  {strided 4 with buffers := (strided 4).buffers.map fun b => {b with writable := true}}
+
+#guard (Term.scalar (roKey "src" 0)).loaded
+#guard !(Term.scalar (roKey "src" 0)).closed
+#guard !(Term.ro "src" (.bin .add64 (.base "src") .cta)).const
+#guard needsCoherence (guardedSync true false) (strided 4)
+#guard certify (guardedSync true false) (strided 4)
+#guard [guardedSync true false,guardedSync false false,guardedSync true true].all fun m =>
+  structureOK m (strided 4) && structureOK m writableInput
+
+set_option maxRecDepth 8000 in
+set_option maxHeartbeats 4000000 in
+theorem reject_mutable_sync : certify (guardedSync true false) writableInput = false := by
+  unfold certify explore
+  cases structureOK (guardedSync true false) writableInput <;> decide +kernel
+
+set_option maxRecDepth 8000 in
+set_option maxHeartbeats 4000000 in
+theorem reject_lane_load_sync : certify (guardedSync false false) (strided 4) = false := by
+  unfold certify explore
+  cases structureOK (guardedSync false false) (strided 4) <;> decide +kernel
+
+set_option maxRecDepth 8000 in
+set_option maxHeartbeats 4000000 in
+theorem reject_lane_sync : certify (guardedSync true true) (strided 4) = false := by
+  unfold certify explore
+  cases structureOK (guardedSync true true) (strided 4) <;> decide +kernel
+
 private def race00Policy : PtxPolicy :=
   ⟨"race",64,[⟨"bins",true,"bins",2^31,4⟩,⟨"x",false,"x",2^31,4⟩],[]⟩
 

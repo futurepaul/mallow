@@ -104,10 +104,16 @@ theorem checkedExtents_sound {sp es a b} (ok : checkedExtents sp es)
     have diff := Core.AccessSpace.ne ne
     cases h : sp.localOnly <;> simp [Core.AccessSpace.distinct,h,diff] at ne this <;> grind
 
-/-- The unknown words of a term: loop counters and other ghost snapshots. -/
+/-- The immutable input image is shared, but its contents are never
+    supplied by a candidate launch. This includes a literal-offset read
+    encoded by roKey for the static command layout proofs. -/
+def imageKey (name : String) := name.startsWith "ro:"
+
+/-- Words unavailable to a launch witness. -/
 def unknowns : Term → List Term
   | .low (.sym i r) => [.low (.sym i r)]
   | .low (.idx i r) => [.low (.idx i r)]
+  | .low (.ro n a) => [.low (.ro n a)]
   | .low (.load i r) => [.low (.load i r)]
   | .low (.round pc) => [.low (.round pc)]
   | .low x => unknowns x
@@ -115,13 +121,16 @@ def unknowns : Term → List Term
   | .tri _ x y z => unknowns x ++ unknowns y ++ unknowns z
   | .sym i r => [.sym i r]
   | .idx i r => [.idx i r]
+  | .scalar name => if imageKey name then [.scalar name] else []
+  | .ro n a => [.ro n a]
   | .load i r => [.load i r]
   | .round pc => [.round pc]
   | _ => []
 
-/-- No ghost, hence a function of the launch, the group and the lane. -/
+/-- A function of the supplied launch arguments, group and lane alone. -/
 def Term.closed : Term → Bool
-  | .sym .. | .idx .. | .load .. | .round .. | .reg .. | .top => false
+  | .scalar name => !imageKey name
+  | .sym .. | .idx .. | .load .. | .ro .. | .round .. | .reg .. | .top => false
   | .low x => x.closed
   | .bin _ x y => x.closed && y.closed
   | .tri _ x y z => x.closed && y.closed && z.closed

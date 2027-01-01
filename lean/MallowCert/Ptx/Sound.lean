@@ -130,10 +130,15 @@ theorem explore_threads {m p rep} (ok : explore m p = some rep) :
 
 theorem lane_sound {m p rep plan} (ok : explore m p = some rep) (hout : rep.out = some plan)
     {u} (v : Valid m p u) (data : Oracle) (r : Regs) :
-    Good ⟨rep.sites,false⟩ m u data 0 0 r (plan.eval u fun _ _ => []) := by
-  simp [explore,guard,Option.bind_eq_some_iff] at ok
+    Good ⟨rep.sites,needsCoherence m p⟩ m u data 0 0 r (plan.eval u fun _ _ => []) := by
+  have mode : ((traversal m p false).orElse fun _ => traversal m p true) =
+      traversal m p (needsCoherence m p) := by
+    unfold needsCoherence
+    cases h : traversal m p false <;> simp [h]
+  rw [explore,mode] at ok
+  simp [guard,Option.bind_eq_some_iff] at ok
   obtain ⟨_,hgo,hb⟩ := ok
-  exact check_sound ⟨rep.sites,false⟩ m p _ _ hgo v (again := ⟨fun _ => [],fun _ _ => []⟩)
+  exact check_sound ⟨rep.sites,needsCoherence m p⟩ m p _ _ hgo v (again := ⟨fun _ => [],fun _ _ => []⟩)
     (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,hb,hout])
 
 theorem executes_unique {m u data k pc r xs ys}
@@ -154,12 +159,18 @@ theorem executes_unique {m u data k pc r xs ys}
 open Core (AccessKind AccessSpace)
 open Core.RaceFree (Apart)
 
-/-- Arbitrary traces of any two different invocations in a dispatch. Reads
+/-- Only an execution checked by the coherent traversal requires an
+    immutable image. This condition is vacuous in the ordinary pass. -/
+def ReadContract (ro : Bool) (m : PtxModule) (u : Input) (data : Oracle) (r : Regs) :=
+  ro → ConsistentReads m u data 0 0 r
+
+/-- Traces of any two different invocations in a dispatch. Reads
     of immutable inputs need no log, since layout separates them from every
     writable buffer. The first access can be either the read or the write. -/
-def GlobalRaceFree (m : PtxModule) (a : Launch) (except : List String) : Prop :=
+def GlobalRaceFree (m : PtxModule) (a : Launch) (except : List String) (ro := false) : Prop :=
   ∀ (c₁ c₂ : Nat) (t₁ t₂ : Fin m.threads), c₁ < a.blocks → c₂ < a.blocks → (c₁,t₁) ≠ (c₂,t₂) →
   ∀ (d₁ d₂ : Oracle) (r₁ r₂ : Regs) (es₁ es₂ : List Event),
+    ReadContract ro m (laneInput a c₁ t₁) d₁ r₁ → ReadContract ro m (laneInput a c₂ t₂) d₂ r₂ →
     Executes m (laneInput a c₁ t₁) d₁ 0 0 r₁ es₁ → Executes m (laneInput a c₂ t₂) d₂ 0 0 r₂ es₂ →
   ∀ sp₁ sp₂ x₁ x₂ ty₁ ty₂ w₁ w₂,
     .access sp₁ x₁ ty₁ w₁ ∈ es₁ → .access sp₂ x₂ ty₂ w₂ ∈ es₂ →
@@ -180,9 +191,10 @@ def SharedLayout (m : PtxModule) (a : Launch) : Prop :=
 
 /-- Dynamic occurrences are indexed by the exact count of preceding
     bar.sync instructions, including all earlier loop iterations. -/
-def SharedRaceFree (m : PtxModule) (a : Launch) : Prop :=
+def SharedRaceFree (m : PtxModule) (a : Launch) (ro := false) : Prop :=
   ∀ (c : Nat) (t₁ t₂ : Fin m.threads), c < a.blocks → t₁ ≠ t₂ →
   ∀ (d₁ d₂ : Oracle) (r₁ r₂ : Regs) (pre₁ pre₂ : List Event) (e₁ e₂ : Event) (post₁ post₂ : List Event),
+    ReadContract ro m (laneInput a c t₁) d₁ r₁ → ReadContract ro m (laneInput a c t₂) d₂ r₂ →
     Executes m (laneInput a c t₁) d₁ 0 0 r₁ (pre₁ ++ e₁ :: post₁) →
     Executes m (laneInput a c t₂) d₂ 0 0 r₂ (pre₂ ++ e₂ :: post₂) →
     (barriers m pre₁).length = (barriers m pre₂).length →
@@ -197,7 +209,7 @@ theorem SharedRaceFree.physical {m a} (h : SharedRaceFree m a) (layout : SharedL
     (phase : (barriers m pre₁).length = (barriers m pre₂).length)
     {x y i j w z} (hx : SharedAccess e₁ x i w) (hy : SharedAccess e₂ y j z)
     (conflict : w = true ∨ z = true) : Apart x i y j := by
-  rcases h _ _ _ hc ne _ _ _ _ _ _ _ _ _ _ r s phase _ _ _ _ _ _ hx hy conflict with
+  rcases h _ _ _ hc ne _ _ _ _ _ _ _ _ _ _ (by simp [ReadContract]) (by simp [ReadContract]) r s phase _ _ _ _ _ _ hx hy conflict with
     apart | ⟨n,k,l,r,diff,hn,hk,_,_,_,_⟩
   · exact apart
   · have := layout n l hn k r hk diff
@@ -206,8 +218,8 @@ theorem SharedRaceFree.physical {m a} (h : SharedRaceFree m a) (layout : SharedL
 
 /-- Kept as the PTL1 interface name. This includes both read-write and
     write-write conflicts, globally and in each workgroup epoch. -/
-def WriteRaceFree (m : PtxModule) (a : Launch) (except : List String) : Prop :=
-  GlobalRaceFree m a except ∧ SharedRaceFree m a
+def WriteRaceFree (m : PtxModule) (a : Launch) (except : List String) (ro := false) : Prop :=
+  GlobalRaceFree m a except ro ∧ SharedRaceFree m a ro
 
 theorem buf_name (a : Launch) (n : String) : (a.buf n).name = n := by
   unfold Launch.buf
@@ -302,10 +314,11 @@ theorem Schedule.label_common {u v : Input} (same : common u = common v) (plan :
     shared memory by the exact number of barriers that precede the access.
     This includes repeated visits to the same PC across loop iterations. -/
 theorem execution_logged {m p rep plan u data r es} (ok : explore m p = some rep)
-    (hout : rep.out = some plan) (v : Valid m p u) (run : Executes m u.real data 0 0 r es) :
+    (hout : rep.out = some plan) (v : Valid m p u)
+    (reads : ReadContract (needsCoherence m p) m u data r) (run : Executes m u.real data 0 0 r es) :
     ∀ pre e post, es = pre ++ e :: post →
       Logged (stores m p) m u (plan.label m u (barriers m pre).length) e := by
-  obtain ⟨es',run',_,log,schedule⟩ := lane_sound ok hout v data r (by simp)
+  obtain ⟨es',run',_,log,schedule⟩ := lane_sound ok hout v data r reads
   rw [executes_unique run run']
   intro pre e post eq
   have pref : ((plan.eval u fun _ _ => []).filter (barrier m)).take (barriers m pre).length =
@@ -331,21 +344,22 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
     (race : RaceProof m p a)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) :
-    WriteRaceFree m a [] := by
+    WriteRaceFree m a [] (needsCoherence m p) := by
   obtain ⟨rep,hx,hout⟩ := (Option.any_eq_true ..).mp (analyzed cert)
   obtain ⟨plan,hout⟩ := Option.isSome_iff_exists.mp hout
   have logs (c) (t : Fin m.threads) (hc : c < a.blocks) (d r es)
+      (reads : ReadContract (needsCoherence m p) m (laneInput a c t) d r)
       (run : Executes m (laneInput a c t) d 0 0 r es) :
       ∀ pre e post, es = pre ++ e :: post →
         Logged (stores m p) m (laneInput a c t)
           (plan.label m (laneInput a c t) (barriers m pre).length) e :=
-    execution_logged hx hout (u := laneInput a c t) ⟨launch,hc,t.isLt,(explore_threads hx).2,shared⟩ run
+    execution_logged hx hout (u := laneInput a c t) ⟨launch,hc,t.isLt,(explore_threads hx).2,shared⟩ reads run
   constructor
-  · intro c d u v cu cv ne d₁ d₂ r₁ r₂ xs ys rx ry sp sq x y i j w z ex ey gx gy conflict out
+  · intro c d u v cu cv ne d₁ d₂ r₁ r₂ xs ys read₁ read₂ rx ry sp sq x y i j w z ex ey gx gy conflict out
     obtain ⟨pre,e,eq⟩ := List.append_of_mem ex
     obtain ⟨pre',e',eq'⟩ := List.append_of_mem ey
-    have lx := logs c u cu _ _ _ rx _ _ _ eq
-    have ly := logs d v cv _ _ _ ry _ _ _ eq'
+    have lx := logs c u cu _ _ _ read₁ rx _ _ _ eq
+    have ly := logs d v cv _ _ _ read₂ ry _ _ _ eq'
     have ng {s : Space} (h : s ≠ .shared) : (s == .shared) = false := by
       cases s <;> first | rfl | contradiction
     simp only [Logged,LoggedAccess,ng gx,ng gy,Bool.false_eq_true,↓reduceIte,laneInput] at lx ly
@@ -365,9 +379,9 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
       have := physical_disjoint lay hn hk (by rwa [buf_name,buf_name]) wr
       unfold Apart
       omega
-  · intro c u v hc ne d₁ d₂ r₁ r₂ pre pre' e e' post post' rx ry count x y i j w z ex ey conflict
-    obtain ⟨pos,lx⟩ := shared_log (logs c u hc _ _ _ rx _ _ _ rfl) ex
-    obtain ⟨pos',ly⟩ := shared_log (logs c v hc _ _ _ ry _ _ _ rfl) ey
+  · intro c u v hc ne d₁ d₂ r₁ r₂ pre pre' e e' post post' read₁ read₂ rx ry count x y i j w z ex ey conflict
+    obtain ⟨pos,lx⟩ := shared_log (logs c u hc _ _ _ read₁ rx _ _ _ rfl) ex
+    obtain ⟨pos',ly⟩ := shared_log (logs c v hc _ _ _ read₂ ry _ _ _ rfl) ey
     rw [← count,Schedule.label_common (u := laneInput a c v) (v := laneInput a c u) rfl] at ly
     simp only [LoggedAccess,show (Space.shared == Space.shared) = true from rfl,↓reduceIte,laneInput] at lx ly
     obtain ⟨n,l,hn,bx,fx,lx⟩ := lx
@@ -384,14 +398,14 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
 theorem race_sound {m p a} (cert : (analyze m p).isSome) (launch : launchOK p a) (race : raceOK m p a)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) :
-    WriteRaceFree m a [] :=
+    WriteRaceFree m a [] (needsCoherence m p) :=
   access_disjoint cert launch (.inl race) shared
 
 theorem race_static_sound {m p a grid} (cert : (analyze m p).isSome) (launch : launchOK p a)
     (race : raceStatic m p grid) (fits : a.blocks ≤ grid)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) :
-    WriteRaceFree m a [] :=
+    WriteRaceFree m a [] (needsCoherence m p) :=
   access_disjoint cert launch (.inr ⟨grid,fits,race⟩) shared
 
 /-- The launch itself was checked. There are no omitted output buffers and
@@ -402,7 +416,7 @@ theorem certifyLaunch_sound {m p a} (ok : certifyLaunch m p a) :
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) ∧
     (∀ op d addr args, PtxInsn.atom op d addr args ∉ m.code) ∧ WriteRaceFree m a [] := by
   simp only [certifyLaunch,Bool.and_eq_true,Option.any_eq_true] at ok
-  obtain ⟨⟨⟨launch,sh⟩,ordinary⟩,rep,hx,⟨out,free⟩,race⟩ := ok
+  obtain ⟨⟨⟨launch,sh⟩,ordinary⟩,rep,hx,⟨⟨mode,out⟩,free⟩,race⟩ := ok
   have shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64 := by
     intro name size mem
@@ -413,7 +427,7 @@ theorem certifyLaunch_sound {m p a} (ok : certifyLaunch m p a) :
   · intro op d addr args mem
     have := List.all_eq_true.mp ordinary (.atom op d addr args) (by simpa using mem)
     contradiction
-  · exact race_sound (certify_analyze cert) launch checked shared
+  · simpa [show needsCoherence m p = false by simpa using mode] using race_sound (certify_analyze cert) launch checked shared
 
 theorem uncovered_sound {m p sites todo launches}
     (sub : ∀ s ∈ todo, s ∈ sites) (ok : uncovered m p sites launches todo = none) :
@@ -422,7 +436,7 @@ theorem uncovered_sound {m p sites todo launches}
   | nil =>
     cases todo with
     | nil => simp
-    | cons => simp [uncovered,Option.or] at ok; split at ok <;> contradiction
+    | cons => contradiction
   | cons a rest ih =>
     rw [uncovered] at ok
     split at ok
@@ -602,11 +616,11 @@ theorem certify_races {m p} (ok : certify m p) :
     StripFree m p ∨
     (∀ a, launchOK p a → a.blocks ≤ 3 → (∀ name size, (name,size) ∈ m.shared →
         a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
-      WriteRaceFree m a []) ∨
+      WriteRaceFree m a [] (needsCoherence m p)) ∨
     ∀ s ∈ tracked m p, s.dead = false → ∃ t ∈ tracked m p, t.goal = s.goal ∧ ∃ a, launchOK p a ∧
       t.feasible m a ∧ ((∀ name size, (name,size) ∈ m.shared →
         a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
-      WriteRaceFree m a []) := by
+      WriteRaceFree m a [] (needsCoherence m p)) := by
   have cert := certify_analyze ok
   obtain ⟨rep,hx,ok⟩ := (Option.any_eq_true ..).mp ok
   rcases Bool.or_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2 with free | strip
@@ -693,8 +707,10 @@ theorem syncs_split {xs ys : List Event} (same : syncs xs = syncs ys) {pre e pos
         obtain ⟨pre',e',post',rfl,he',hp⟩ := ih before (by simpa [syncs] using eq.2)
         exact ⟨y :: pre',e',post',rfl,he',by simp only [syncs] at hp; simp [syncs,hy,hp,eq.1]⟩
 
-/-- Any legal grid, descriptor lengths, physical addresses, arbitrary bytes,
-    initial register contents and per-instruction read results. All lanes
+/-- For any legal launch and arbitrary initial registers. When the ordinary
+    traversal succeeds, all load results are arbitrary. Otherwise each lane's
+    actual immutable global word reads must agree with the same launch image
+    at their buffer and byte offset (ConsistentReads). All lanes
     terminate. Every possible execution has the certified schedule. At every
     reachable state either the CTA has returned or a step is enabled and
     every possible step strictly decreases the remaining work. -/
@@ -703,6 +719,7 @@ theorem ptx_certify_sound {m p} (ok : certify m p)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64)
     (data : Fin m.threads → Oracle) (regs : Fin m.threads → Regs)
+    (reads : ∀ i, ReadContract (needsCoherence m p) m (laneInput a cta i) (data i) (regs i))
     (g sh : Nat → UInt8) :
     layout a.buffers = true ∧
     (∀ i : Fin m.threads, ∃ es, Executes m (laneInput a cta i) (data i) 0 0 (regs i) es) ∧
@@ -715,7 +732,7 @@ theorem ptx_certify_sound {m p} (ok : certify m p)
   obtain ⟨rep,hx,hout⟩ := Option.bind_eq_some_iff.mp ha
   have hn := explore_threads hx
   have lanes (i : Fin m.threads) := lane_sound hx hout (u := laneInput a cta i)
-    ⟨launch,hc,i.isLt,hn.2,shared⟩ (data i) (regs i) (by simp)
+    ⟨launch,hc,i.isLt,hn.2,shared⟩ (data i) (regs i) (reads i)
   refine ⟨by simp only [launchOK,Bool.and_eq_true] at launch; exact launch.1.1.2,
     fun i => ?_,?_⟩
   · obtain ⟨es,run,_⟩ := lanes i
@@ -732,7 +749,7 @@ theorem ptx_certify_sound {m p} (ok : certify m p)
   exact ⟨inv,progress inv,fun _ st => work_decreases hn.1 st⟩
 
 /-- What `mma.sync`, `ldmatrix`, shuffles and votes require of a warp. Take any
-    complete executions of the lanes of one group, with arbitrary memory. If a
+    complete executions of one group under the same read contract. If a
     lane reaches such an instruction, then its warp has all 32 lanes, and each of
     them reaches the same instruction after the same rendezvous as this lane.
     Thus none has returned before or waits elsewhere. This holds separately for
@@ -744,6 +761,7 @@ theorem ptx_warp_sound {m p} (ok : certify m p)
     (shared : ∀ name size, (name,size) ∈ m.shared →
       a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64)
     (data : Fin m.threads → Oracle) (regs : Fin m.threads → Regs) (traces : Fin m.threads → List Event)
+    (reads : ∀ i, ReadContract (needsCoherence m p) m (laneInput a cta i) (data i) (regs i))
     (runs : ∀ i, Executes m (laneInput a cta i) (data i) 0 0 (regs i) (traces i))
     (i : Fin m.threads) {pre e post pc op} (here : traces i = pre ++ e :: post)
     (sync : e.syncPC = some pc) (code : m.code[pc]? = some op) (coll : op.collective) :
@@ -752,7 +770,7 @@ theorem ptx_warp_sound {m p} (ok : certify m p)
       ∃ pre' e' post', traces j = pre' ++ e' :: post' ∧ e'.syncPC = some pc ∧ syncs pre' = syncs pre) ∧
     ∀ addr, e = .gather pc addr → addr % 16 = 0 ∧ ∃ name size, (name,size) ∈ m.shared ∧
       a.sharedBase name ≤ addr ∧ addr + 16 ≤ a.sharedBase name + size := by
-  have inv := ((ptx_certify_sound ok a cta launch hc shared data regs (fun _ => 0) (fun _ => 0)).2.2
+  have inv := ((ptx_certify_sound ok a cta launch hc shared data regs reads (fun _ => 0) (fun _ => 0)).2.2
     traces runs _ .initial).1
   have live : fetch m pc ≠ .fault := by
     rcases executes_sync (runs i) e (by simp [here]) pc sync with ⟨_,h⟩ | ⟨_,_,h⟩ <;> simp [h]

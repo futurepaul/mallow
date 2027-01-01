@@ -2090,3 +2090,94 @@ test "PTX checks the full nine-bit OR index against the shared table extent" {
         let _ = llm_checked(src.replace("h & 1", "h & 3"), false)
     }
 }
+
+test "PTX early return before a barrier needs a CTA-uniform immutable read" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target ptx;
+            gpu proc batch_uniform(ids: buffer<u32>, out: mut buffer<u32>) workgroup(32) {
+              lease job: u32 = group_id.x / 18;
+              lease e: u32 = 0;
+              if u64(job) < ids.len { e = ids[job]; }
+              if e == 0 { return; }
+              barrier();
+              lease i: u32 = global_id.x;
+              if u64(i) < out.len { out[i] = e; }
+            }
+            """
+        let _ = llm_checked(src, true)
+        for index in ["0", "group_id.x + workgroup_size.x", "group_id.y + workgroup_size.z", "group_id.z + workgroup_size.y"] {
+            let _ = llm_checked(src.replace("group_id.x / 18", index), true)
+        }
+        let scalar = src.replace("out: mut buffer<u32>", "out: mut buffer<u32>, n: u32")
+        let _ = llm_checked(scalar.replace("group_id.x / 18", "group_id.x / 18 + n"), true)
+        for bad in [
+            src.replace("ids: buffer", "ids: mut buffer"),
+            src.replace("group_id.x / 18", "local_id.x"),
+            src.replace("group_id.x / 18", "global_id.x"),
+            src.replace("if e == 0", "if local_id.x == 0"),
+        ] {
+            let artifact = gpu_artifact(bad)
+            let status = mallow.verify.check_ptx_inproc(artifact.policy, artifact.cert, artifact.ptx)
+            assert status is .Rejected
+            assert mallow.verify.mach_check_error(status).contains("divergent barrier")
+        }
+    }
+}
+
+test "PTX a uniform read is still unknown to a candidate launch" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        // e = 0 makes the stride one. At UINT_MAX it wraps to zero,
+        // so no guessed immutable image can justify the stores.
+        let src = """
+            target ptx;
+            gpu proc derived(ids: buffer<u32>, out: mut buffer<u32>) workgroup(32) {
+              lease zero: u32 = 0;
+              if u64(zero) >= ids.len { return; }
+              lease e: u32 = ids[zero];
+              if e == 3 { return; }
+              barrier();
+              lease i: u32 = global_id.x * (e + 1);
+              if u64(i) < out.len { out[i] = e; }
+            }
+            """
+        for index in ["0", "group_id.x"] {
+            let kernel = src.replace("zero: u32 = 0", "zero: u32 = $index")
+            let _ = llm_checked(kernel.replace(" * (e + 1)", ""), true)
+            let a = gpu_artifact(kernel)
+            let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+            assert status is .Rejected
+            assert mallow.verify.mach_check_error(status).contains("buffer 'out' (write race)")
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "PTX E0701 identifies the failing store after a disjoint output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_ptx_write_site_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("$dir/write.mlw", """
+            target ptx;
+            gpu proc write_two(a: mut buffer<u32>, b: mut buffer<u32>) workgroup(32) {
+              lease i: u32 = global_id.x;
+              if u64(i) < a.len { a[i] = 1; }
+              if b.len > 0 { b[0] = 2; }
+            }
+            """)?
+        let build = std.sys.command("blood")
+        build.args = ["build", "--dev", "-o", "$dir/mallow"]
+        let _ = std.sys.Process.run(build)?
+        let cmd = std.sys.command("$dir/mallow")
+        cmd.args = ["check", "--deny-unsafe", "--certify-inproc", "--target", "ptx", "$dir/write.mlw"]
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => output
+            e => fail e
+        }
+        assert out.status == (.Code { code: 1 })
+        assert out.stderr.contains("error[E0701]") && out.stderr.contains("Rejected by Lean")
+        assert out.stderr.contains("PC 32 (st.global.u32") && out.stderr.contains("buffer 'b' (write race)")
+        assert !out.stderr.contains("buffer 'a'")
+    }
+}

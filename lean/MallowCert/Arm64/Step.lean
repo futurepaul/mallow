@@ -536,6 +536,11 @@ def selectVal (a : Abs) (w : Arm64Width) (n m : R) (c : Arm64Cond) : Value :=
     if c = .gt ∧ own ∧ upper a.edges j < 2^63 then
       .bits ⟨BitVec.ofNat 64 (lower a.edges j),
         BitVec.ofNat 64 (max (nonnegCap i) (upper a.edges j))⟩ .unknown else
+    -- Signed minimum with a negative right operand. Retain its high
+    -- X interval, including the tighter lower endpoint for SXTW.
+    if c = .lt ∧ own ∧ 2^63 ≤ lower a.edges j then
+      .bits ⟨BitVec.ofNat 64 (min (negativeFloor i) (lower a.edges j)),
+        BitVec.ofNat 64 (upper a.edges j)⟩ .unknown else
     let lo := if c = .hi ∧ own then lower a.edges j else min (lower a.edges i) (lower a.edges j)
     .bits ⟨BitVec.ofNat 64 lo,BitVec.ofNat 64 (max (upper a.edges i) (upper a.edges j))⟩ .unknown
   | _,_,_ => .top
@@ -596,6 +601,25 @@ theorem select_sound (h : Holds im e ν a s) {w : Arm64Width} {n m : R} {c : Arm
           exact Nat.le_trans (nonnegCap_sound (signed_gt (.inl rfl) (Nat.lt_of_le_of_lt uj low) t).2) (Nat.le_max_left ..)
         · exact Nat.le_trans uj (Nat.le_max_right ..)
     rw [ite_eq_right top]
+    by_cases neg : c = .lt ∧ a.cmp = some (i,0,j) ∧ 2^63 ≤ lower a.edges j
+    · rw [ite_eq_left neg]
+      obtain ⟨rfl,eq,low⟩ := neg
+      rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
+      rw [cmp]
+      have sign := Nat.le_trans low lj
+      refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat]
+      · refine Nat.le_trans (Nat.mod_le ..) ?_
+        split
+        · rename_i t
+          exact Nat.le_trans (Nat.min_le_left ..) (negativeFloor_sound (signed_negative (.inl rfl) (.inl sign) t).1)
+        · exact Nat.le_trans (Nat.min_le_right ..) lj
+      · rw [Nat.mod_eq_of_lt (Nat.lt_succ_of_le (cap j))]
+        split
+        · rename_i t
+          have := (signed_negative (.inl rfl) (.inl sign) t).2 sign
+          omega
+        · exact uj
+    rw [ite_eq_right neg]
     refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat]
     · refine Nat.le_trans (Nat.mod_le _ _) ?_
       by_cases top : c = .hi ∧ a.cmp = some (i,0,j)

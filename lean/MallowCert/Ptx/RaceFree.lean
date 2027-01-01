@@ -18,7 +18,7 @@ open Core.RaceFree (coalesce coalesce_covers)
 
 /-- Numbers known before any launch, and numbers known at one launch. -/
 def atLaunch (a : Launch) : Known := fun t =>
-  if t.const then some (t.val ⟨a,0,0,fun _ _ => 0,fun _ => 0⟩) else none
+  if t.const && t.closed then some (t.val ⟨a,0,0,fun _ _ => 0,fun _ => 0⟩) else none
 
 def atCompile : Known := fun t =>
   if t.literal then some (t.literalValue) else none
@@ -29,7 +29,7 @@ theorem atLaunch_sound (a : Launch) : (atLaunch a).sound a := by
   split at h <;> try contradiction
   rename_i c
   cases Option.some.inj h
-  exact const_val c hu
+  exact const_val (Bool.and_eq_true_iff.mp c).1 hu
 
 theorem atCompile_sound (a : Launch) : atCompile.sound a := by
   intro t n h u _
@@ -151,7 +151,10 @@ theorem pair_sound {k : Shape} {n u v} {s t : Site} {a b : Cells} {r w : Region}
 /-- An address built from memory contents, or from a loop counter that only
     memory contents bound. No launch condition can describe such a store. -/
 def Term.loaded (t : Term) : Bool :=
-  (unknowns t).any fun x => x matches .load .. | .low (.load ..)
+  (unknowns t).any fun
+    | .scalar name => imageKey name
+    | .load .. | .low (.load ..) | .ro .. | .low (.ro ..) => true
+    | _ => false
 
 def Site.scattered (s : Site) : Bool :=
   (unknowns s.offset).any fun x => x.loaded ||
@@ -165,6 +168,7 @@ def swapId (i j n : Nat) : Nat := if n = i then j else if n = j then i else n
 def Term.swap (i j : Nat) : Term → Term
   | .sym n r => .sym (swapId i j n) r
   | .idx n r => .idx (swapId i j n) r
+  | .ro name a => .ro name (a.swap i j)
   | .load n r => .load (swapId i j n) r
   | .low x => .low (x.swap i j)
   | .bin op x y => .bin op (x.swap i j) (y.swap i j)
@@ -592,11 +596,29 @@ def Site.goal (s : Site) : Nat ⊕ (AccessSpace × AccessKind) :=
 def reachedGoals (m : PtxModule) (a : Launch) (todo : List Site) :=
   (todo.map Site.goal).eraseDups.filter fun goal => todo.any fun s => s.goal == goal && s.feasible m a
 
+/-- A launch fails as a whole. Attribute a missing witness to the write
+    whose allocation failed static checking, preferring a store that
+    already fails by itself. The fallback is only for an uncovered goal.
+    Choosing a diagnostic never changes whether any goal was covered. -/
+def failedWrite (m : PtxModule) (p : PtxPolicy) (sites todo : List Site) : Option Site :=
+  let k : Shape := ⟨atCompile,3,m.threads⟩
+  let writes := todo.filter (·.kind == .write)
+  let failed := (writes.map Site.space).eraseDups.filter fun sp =>
+    !linear k p (sites.filter (·.space == sp)) sp.localOnly
+  let suspects := writes.filter fun s => failed.contains s.space
+  (suspects.find? fun s => !linear k p [s] s.space.localOnly).orElse fun _ =>
+    -- If each store is injective, locate a write that conflicts with
+    -- another access to the same allocation (including a read).
+    (suspects.find? fun s => sites.any fun t =>
+      t.space == s.space && !linear k p [s,t] s.space.localOnly).or
+        (suspects.head?.or writes.head?)
+
 /-- One successful launch witnesses every goal it reaches. Prefer the
     conflicting destination over an input when explaining a failure. -/
 def uncovered (m : PtxModule) (p : PtxPolicy) (sites : List Site) :
     List Launch → List Site → Option Site
-  | [],todo => (todo.find? (·.kind == .write)).or todo.head?
+  | [],[] => none
+  | [],s :: todo => some ((failedWrite m p sites (s :: todo)).getD s)
   | a :: rest,todo =>
     if todo.isEmpty then none else
     let reached := reachedGoals m a todo
@@ -1170,8 +1192,7 @@ theorem coherentGroup_sound {m p sp g u v} {s t : Site} (ok : coherentGroup m p 
     rw [ws,wt]
     exact Strip.unique os ot launch (by omega) (by omega) (by omega) (by omega) ne
 
-/-- A strictly static pass under coherent immutable reads. The ordinary
-    safety pass always runs first and assumes arbitrary load results. -/
+/-- A strictly static pass under coherent immutable reads. -/
 def stripProof (m : PtxModule) (p : PtxPolicy) : Bool :=
   m.threads ≤ 1024 && m.code.toList.all (fun i => !(i matches .atom ..)) &&
   (checkWith m p (epochTable m) true (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []).any fun rep =>
@@ -1187,8 +1208,9 @@ def certifyLaunch (m : PtxModule) (p : PtxPolicy) (a : Launch) : Bool :=
   (m.shared.all fun (name,size) => a.sharedBase name % 16 == 0 && a.sharedBase name + size < 2^64) &&
   (m.code.toList.all fun i => !(i matches .atom ..)) &&
   (explore m p).any fun rep =>
+    -- PTL1 carries no immutable image. Keep its arbitrary-oracle contract.
     let sites := summarize rep.sites
-    rep.out.isSome && (raceIssue m p sites).isNone && raceOn m p a sites
+    !needsCoherence m p && rep.out.isSome && (raceIssue m p sites).isNone && raceOn m p a sites
 
 def certifyText (text : String) (p : PtxPolicy) : Option PtxModule := do
   let m ← decodePtx text

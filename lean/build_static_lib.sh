@@ -17,10 +17,7 @@ awk -F= '
         cap[$1] = $2
         next
     }
-    FNR == 1 {
-        depth = 0
-        allowed = FILENAME ~ /^MallowCert\/(Tv|Spec|TvAudit)\.lean$/
-    }
+    FNR == 1 { depth = 0 }
     /maxHeartbeats/ { heartbeats++ }
     {
         line = $0
@@ -35,11 +32,8 @@ awk -F= '
         }
         if (!depth) code = code line
         if (code ~ /(^|[^[:alnum:]_])bv_decide([^[:alnum:]_]|$)/) {
-            if (allowed) tactics++
-            else {
-                print FILENAME ":" FNR ": bv_decide forbidden outside Tv.lean, Spec.lean and TvAudit.lean" > "/dev/stderr"
-                forbidden++
-            }
+            tactics++
+            print FILENAME ":" FNR ": bv_decide forbidden" > "/dev/stderr"
         }
     }
     function check(key, actual) {
@@ -54,10 +48,10 @@ awk -F= '
     END {
         check("bv_decide_tactic_lines", tactics + 0)
         check("max_heartbeats_lines", heartbeats + 0)
-        if (failed || forbidden) exit 1
-        print "Ratchet: 0 bv_decide tactic lines outside Tv.lean, Spec.lean and TvAudit.lean"
+        if (failed || tactics) exit 1
+        print "Ratchet: 0 bv_decide tactic lines across all Lean files"
     }
-' ratchet.txt MallowCert/**/*.lean
+' ratchet.txt *.lean MallowCert/**/*.lean ../examples/lean_spec_demo/*.lean
 )
 if [[ ${1:-} == --check-ratchet ]]; then exit 0; fi
 
@@ -69,9 +63,9 @@ if [[ $version != "Lean (version ${toolchain##*:v},"* ]]; then
 fi
 
 # Lake's static.export facet uses the pinned llvm-ar and the library's
-# native objects only. The generator and all fourteen audits belong to separate targets.
+# native objects only. The generator and all audits belong to separate targets.
 export LEAN_NUM_THREADS=2
-lake build MallowCert MallowCert.Arm64.CfgTvFfi MallowCert.X86.CfgTvFfi X86CfgTvAudit MallowCert.Wasm.CfgTvFfi WasmCfgTvAudit Audit Arm64Audit WasmAudit PtxAudit LangAudit TvAudit CoreAudit SpirvAudit MetalAudit WgslAudit SeccompAudit GuardAudit mw-gen-blood
+lake build MallowCert LeanSpecDemo MallowCert.Arm64.CfgTvFfi MallowCert.X86.CfgTvFfi X86CfgTvAudit MallowCert.Wasm.CfgTvFfi WasmCfgTvAudit Audit Arm64Audit WasmAudit PtxAudit LangAudit CoreAudit SpirvAudit MetalAudit WgslAudit SeccompAudit GuardAudit mw-gen-blood
 lake env lean --run MallowCert/LangAudit.lean
 lake exe mw-gen-blood --check
 echo "mw-gen-blood --check passed"

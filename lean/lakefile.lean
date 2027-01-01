@@ -45,10 +45,6 @@ lean_lib LangAudit where
   roots := #[`MallowCert.LangAudit]
 
 @[default_target]
-lean_lib TvAudit where
-  roots := #[`MallowCert.TvAudit]
-
-@[default_target]
 lean_lib X86CfgTvAudit where
   roots := #[`MallowCert.X86.CfgTvAudit]
 

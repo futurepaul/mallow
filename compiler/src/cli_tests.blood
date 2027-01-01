@@ -777,15 +777,8 @@ test "CLI verify checks artifacts on disk against source and rejects any changed
     }
 }
 
-// Milliseconds from the `time: <command> N.N ms` line.
-priv fn elapsed_ms(stderr: str, command: str) -> u64 {
-    let after = stderr.split("time: $command ")
-    if after.len() < 2 { return 0 }
-    std.num.parse_u64(after[1].split(".")[0]) ?? 0
-}
-
 @timeout(ms: 180000)
-test "CLI build --emit-cert saves a certificate that verify --cert checks without compiling" {
+test "CLI build --emit-cert saves a certificate that verify --cert checks against the source CFG" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_cli_cert_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -859,7 +852,7 @@ test "CLI build --emit-cert saves a certificate that verify --cert checks withou
         let _ = isolated_build(bin, ["--target", "arm64", "-o", "$dir/arm.o", find.clone()], 0)?
         assert run_cli(bin, ["verify", "--cert", cert.clone(), "--against", find.clone(), "$dir/arm.o"], 2)?.stderr.contains("x86_64 ELF64 objects only")
 
-        // Rebuilding allocates registers and infers the certificate again.
+        // Both paths reconstruct CFG placement. Exercise a large branch table on each.
         let body = ""
         for i in 0..160 { body.push("if (a >> ${i % 64}) & 1 != 0 { v${i % 12} = v${(i + 5) % 12} + $i; } else { v${(i + 7) % 12} ^= v${i % 12}; }\n") }
         let vars = ""
@@ -868,9 +861,10 @@ test "CLI build --emit-cert saves a certificate that verify --cert checks withou
         let big = "$dir/big.mlw"
         std.sys.write_text(big, "target x86_64;\nexport proc big(a: u64) -> u64 {\n$vars${body}return $total;\n}\n")?
         let _ = isolated_build(bin, ["--emit-cert", "$dir/big.cert", "-o", "$dir/big.o", big.clone()], 0)?
-        let rebuilt = elapsed_ms(run_cli(bin, ["verify", "--against", big.clone(), "$dir/big.o"], 0)?.stderr, "verify")
-        let reused = elapsed_ms(run_cli(bin, ["verify", "--cert", "$dir/big.cert", "--against", big, "$dir/big.o"], 0)?.stderr, "verify")
-        assert reused * 2 < rebuilt
+        let rebuilt = run_cli(bin, ["verify", "--against", big.clone(), "$dir/big.o"], 0)?
+        let reused = run_cli(bin, ["verify", "--cert", "$dir/big.cert", "--against", big, "$dir/big.o"], 0)?
+        assert rebuilt.stdout.contains("LEAN VERIFIED: $dir/big.o")
+        assert reused.stdout.contains("LEAN VERIFIED: $dir/big.o") && reused.stdout.contains("with $dir/big.cert")
     }
 }
 
@@ -1256,20 +1250,20 @@ test "CLI export-lean names every skipped proc and exports one with --only" {
         std.sys.write_text(file, """
             target x86_64;
             export proc f(a: bool, b: bool) -> u32 { if a & b { return 1; } return 0; }
-            export proc g(s: slice<u8>) -> u64 { return s.len; }
+            export proc g(x: u64) -> u64 requires x >= 1 { return x; }
             proc inner(x: u64) -> u64 { return mulhi(x, x); }
             """)?
         let args: Vec<str> = ["export-lean", file.clone(), "-o", out.clone()]
         let some = run_cli(bin, args, 0)?
         assert some.stdout == "ok: exported f -> $out\n"
-        assert some.stderr == "skipped 1 of 2 exports in $file:\n  proc 'g', line 3: slice parameter 's'\n"
+        assert some.stderr == "skipped 1 of 2 exports in $file:\n  proc 'g', line 3: runtime guard\n"
         let text = std.sys.Fs.read_text(out)?
-        assert text.contains("-- Not exported: proc 'g', line 3: slice parameter 's'") && text.contains("#guard f_proc.accepted")
+        assert text.contains("-- Not exported: proc 'g', line 3: runtime guard") && text.contains("#guard f_proc.accepted")
         std.sys.Fs.remove(out)?
 
         args = ["export-lean", file.clone(), "--only", "g", "-o", out.clone()]
         let none = run_cli(bin, args, 1)?
-        assert none.stderr.contains("proc 'g', line 3: slice parameter 's'") && !std.sys.Fs.exists(out)?
+        assert none.stderr.contains("proc 'g', line 3: runtime guard") && !std.sys.Fs.exists(out)?
         args = ["export-lean", file.clone(), "--only", "h", "-o", out.clone()]
         assert run_cli(bin, args, 1)?.stderr.contains("no procedure 'h' (the file has f, g, inner)")
         args = ["export-lean", "--only", "inner", file.clone(), "-o", out.clone()]
@@ -1277,7 +1271,7 @@ test "CLI export-lean names every skipped proc and exports one with --only" {
         assert one.stdout == "ok: exported inner -> $out\n" && one.stderr.is_empty()
         text = std.sys.Fs.read_text(out)?
         assert text.starts_with("-- The source does not export `inner`.")
-        assert text.contains(".bin .mulhi .w64 .unsigned") && !text.contains("f_proc")
+        assert text.contains("theorem inner_matches_machine") && !text.contains("f_proc")
         for bad in ["--only", "$file -o $out", "$file"] {
             args = ["export-lean", file.clone()]
             for word in bad.split(" ") { args.push(word.clone()) }

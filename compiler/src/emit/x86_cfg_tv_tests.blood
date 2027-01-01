@@ -1,0 +1,60 @@
+namespace mallow.emit
+
+test "x86 CFG-TV checks the RMS reduction's VMOVD reply through the scalar XMM home" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for tier in ["avx2", "avx512"] {
+            let src = std.sys.Fs.read_text("../pkg/audio/audio_${tier}.mlw")?
+            let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            let good = certify_with_policy(c.ir, xm, policy)?
+            let name = "mw_audio_rms_sum_sq_f32_$tier"
+            assert good.cfg.skipped_procs == 0 && good.cfg.coverage.checked.contains(name)
+
+            // Feed the slice length to MOVQ instead of the reduction. This
+            // remains memory-safe, but loses the preceding VMOVD reply.
+            let changed = false
+            for k in 0..xm.procs.len() {
+                if xm.procs[k].name != name { continue }
+                let .Safe(body) = xm.procs[k].body.clone() else { assert false; return }
+                for i in 1..body.len() {
+                    if body[i - 1] is .VecToGpr { op: .Vmovd, dst: result, .. }
+                        && body[i] is .GprToVec { op: .Movq, dst, src: result_reg, w } {
+                        assert result_reg == result && result != .Rsi
+                        body[i] = .GprToVec { op: .Movq, dst, src: .Rsi, w }
+                        changed = true
+                        break
+                    }
+                }
+                xm.procs[k].body = .Safe(move body)
+            }
+            assert changed
+            let elf = emit_x86_elf64(xm)?
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            let result = mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf)
+            assert result is .Rejected
+            assert mallow.verify.mach_check_error(result).contains("x86 CFG-TV '$name'")
+        }
+    }
+}
+
+test "x86 CFG-TV checks a scalar XMM source copied through a GPR to a vector lease" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64(+avx2);
+            export proc bits(x:f32) -> u32 {
+                lease a:v128;
+                lease y:u32 = 0;
+                vmovd a, x;
+                vmovd y, a;
+                return y;
+            }
+            """, .Some(.X86_64))
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let good = certify_with_policy(c.ir, xm, mallow.verify.public_policy_wire(c.ir))?
+        assert good.cfg.checked_procs == 1 && good.cfg.skipped_procs == 0
+    }
+}

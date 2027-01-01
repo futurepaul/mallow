@@ -378,6 +378,24 @@ priv fn x86_cfg_op(mut out: Vec<u8>, mut offsets: Vec<u64>, b: X86ProcBuilder, o
     }
 }
 
+// A SIMD transfer with a scalar XMM home crosses the GPR bank twice.
+// SimdToGpr extracts the requested width, then store_reg_to_home uses
+// MOVQ. In the other direction load_home_into always reads eight bytes.
+// The spare ID ties the second effect to the exact reply of the first.
+priv fn x86_cfg_xmm_transfer(b: X86ProcBuilder, op: mallow.ir.IrOp) -> Option<(u32, u8)> {
+    match op {
+        .SimdToGpr { dst, out_bytes, .. } if b.homes[dst.idx.to_u64()].primary is .Xmm(_) =>
+            .Some((dst.idx * 2 + 1, out_bytes.to_u8()))
+        .SimdFromGpr { mnemonic, src, .. } if mnemonic != "vbroadcastss" && b.homes[src.idx.to_u64()].primary is .Xmm(_) =>
+            .Some((src.idx * 2 + 1, 8))
+        _ => .None
+    }
+}
+
+priv fn x86_cfg_patch_count(mut out: Vec<u8>, pos: u64, count: u32) {
+    for i in 0..4 { out[pos + i] = (count >> (8 * i.to_u32())).to_u8() }
+}
+
 priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X86CfgSource fails { ElfEmitError } {
     let (reason, why) = x86_cfg_reason(b, dead)
     let pr = b.pr
@@ -408,21 +426,34 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
         let words = x86_cfg_values(pr, block.params)
         for id in x86_cfg_fp_slots(b, block.params) { words.push(id) }
         cfg_ids(mut out, words)
+        let op_count_pos = out.len()
+        let op_count = block.op_len
+        out.push_u32_le(0)
         if bi == 0 && !spills.is_empty() {
-            out.push_u32_le(block.op_len + 1)
+            op_count += 1
             out.push_u32_le(b.block_start_pc[0])
             out.push(CFG_TV_X86_OP_SPILL_ARGS)
             cfg_ids(mut out, spills)
-        } else { out.push_u32_le(block.op_len) }
+        }
         let returned: Option<Option<mallow.ir.ValId>> = .None
         for oi in block.op_start.to_u64()..(block.op_start + block.op_len).to_u64() {
-            out.push_u32_le(if tramp[bi].to_u64() == bi { b.op_end_pc[oi] } else { pc })
+            let end_pc = if tramp[bi].to_u64() == bi { b.op_end_pc[oi] } else { pc }
+            out.push_u32_le(end_pc)
             let op = pr.ops[oi]
-            if dead[oi] && op is .Copy { dst, .. } && pr.vals[dst.idx.to_u64()].ty.is_float() {
+            if x86_cfg_xmm_transfer(b, op) is .Some((id, bytes)) {
+                out.push(CFG_TV_OP_SIMD_TO_GPR)
+                out.push_u32_le(id)
+                out.push(bytes)
+                out.push_u32_le(end_pc)
+                out.push(CFG_TV_OP_SIMD_FROM_GPR)
+                out.push_u32_le(id)
+                op_count += 1
+            } else if dead[oi] && op is .Copy { dst, .. } && pr.vals[dst.idx.to_u64()].ty.is_float() {
                 out.push(CFG_TV_OP_NOP)
             } else { x86_cfg_op(mut out, mut offsets, b, op)? }
             if op is .Return { value } { returned = .Some(value) }
         }
+        x86_cfg_patch_count(mut out, op_count_pos, op_count)
         if returned is .Some(ret) {
             if ret is .Some(v) && !cfg_vector(pr, v) && !pr.vals[v.idx.to_u64()].ty.is_float() {
                 out.push(CFG_TV_EXIT_VALUE)
@@ -445,7 +476,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
     }
     if !extra.is_empty() {
         let total = (pr.blocks.len() + extra.len()).to_u32()
-        for i in 0..4 { out[count_pos + i] = (total >> (8 * i.to_u32())).to_u8() }
+        x86_cfg_patch_count(mut out, count_pos, total)
         for row in extra { for byte in row { out.push(byte) } }
     }
     out.push_u32_le(b.rotations.len().to_u32())

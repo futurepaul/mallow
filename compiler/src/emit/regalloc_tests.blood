@@ -520,6 +520,27 @@ test "arm64 spills the cold argument outside a loop under register pressure" {
     }
 }
 
+priv fn x86_flow_fixture(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc) -> X86ProcBuilder fails { X86LowerError } {
+    let n = pr.vals.len()
+    let homes = Vec.filled(n, HomePair { primary: .Reg(.Rax), aux: .None })
+    let constants: Map<u32, i64> = Map.new()
+    for op in pr.ops {
+        if op is .Const { dst, value, ty, .. } && !ty.is_float() && !(ty is .Prim(.V128 | .V256 | .V512)) {
+            homes[dst.idx.to_u64()].primary = .ConstImm(value)
+            constants.insert(dst.idx, value)
+        }
+    }
+    let b = x86_builder(idx, pr, Set.new(), homes, [], constants, Set.new(), Vec.filled(n, false), Vec.filled(n, .None))
+    b.block_params = Vec.filled(n, false)
+    for block in pr.blocks { for p in block.params { b.block_params[p.idx.to_u64()] = true } }
+    for p in pr.abi_params {
+        homes[p.val.idx.to_u64()].primary = if p.ty.is_float() && p.loc is .Reg(i) { .Xmm(xmm(i)?) }
+            else { param_loc_to_home(p.loc, narrow_norm_for_ty(p.ty)) }
+    }
+    x86_record(mut b, homes, false, Vec.filled(pr.ops.len(), false), compute_block_loop_depths(pr))?
+    b
+}
+
 test "x86 RegFlow treats vptest as two reads and no vector definition" {
     let c = mallow.ir.compile_to_ir("""
         target x86_64(+avx2);
@@ -532,7 +553,8 @@ test "x86 RegFlow treats vptest as two reads and no vector definition" {
         """, .None)
     assert c.diags.is_empty()
     let pr = c.ir.procs[0]
-    let b = x86_vec_bank(c.ir.index, pr, compute_block_loop_depths(pr))?
+    let dry = x86_flow_fixture(c.ir.index, pr)?
+    let b = x86_vec_bank(move dry.vectors)?
     let (first, end) = b.flow.op_refs(b.flow.ops.len() - 1)
     assert end == first + 2
     let .Use(lhs) = b.flow.refs[first] else { assert false; return }
@@ -559,7 +581,8 @@ test "x86 RegFlow verifies VEX restrictions on every view of an EVEX lease" {
         """, .None)
     assert c.diags.is_empty()
     let pr = c.ir.procs[0]
-    let b = x86_vec_bank(c.ir.index, pr, compute_block_loop_depths(pr))?
+    let dry = x86_flow_fixture(c.ir.index, pr)?
+    let b = x86_vec_bank(move dry.vectors)?
     let a = allocate_registers(b.flow, b.live, b.spec)
     assert a.slots == 0
     let rows = b.args.filter { row => !row.is_empty() }
@@ -586,8 +609,8 @@ test "x86 RegFlow weights vector loops and rejects caller-saved leases live over
             """, .None)
         assert c.diags.is_empty()
         let pr = c.ir.procs[1]
-        let depths = compute_block_loop_depths(pr)
-        let b = x86_vec_bank(c.ir.index, pr, depths)?
+        let dry = x86_flow_fixture(c.ir.index, pr)?
+        let b = x86_vec_bank(move dry.vectors)?
         assert b.flow.weights() == [1, 10, 10, 1]
         let v = b.args.filter({ row => !row.is_empty() })[0][0].vreg
         let a = allocate_registers(b.flow, b.live, b.spec)
@@ -598,11 +621,11 @@ test "x86 RegFlow weights vector loops and rejects caller-saved leases live over
             b.spec.call_clobbered_live = Set.new()
             a.homes[v.to_u64()] = .Reg(0)
             assert !verify_allocation(b.flow, b.spec, a)
-            let result = try x86_vec_args(c.ir.index, pr, depths)
+            let result = try lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))
             assert result is .Err(e) && e.message.contains("live across call")
         } else {
             assert b.live.across_calls.is_empty() && a.homes[v.to_u64()] is .Reg(_)
-            let _ = x86_vec_args(c.ir.index, pr, depths)?
+            let _ = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
         }
     }
 }
@@ -618,7 +641,8 @@ test "x86 vector declarations take no register until the first write" {
     let c = mallow.ir.compile_to_ir(src, .None)
     assert c.diags.is_empty()
     let pr = c.ir.procs[0]
-    let rows = x86_vec_args(c.ir.index, pr, compute_block_loop_depths(pr))?.filter { row => !row.is_empty() }
+    let dry = x86_flow_fixture(c.ir.index, pr)?
+    let rows = x86_vec_args(move dry.vectors)?.filter { row => !row.is_empty() }
     assert rows[0][0].reg == rows[17][0].reg
 }
 
@@ -634,6 +658,89 @@ priv fn checked_x86_cleanup(src: str) -> X86Module needs { mallow.verify.MwCert 
     assert report.verified_elf.is_some() && report.cfg.skipped_procs == 0
     assert report.cfg.checked_procs == xm.procs.len().to_u32()
     xm
+}
+
+test "x86 emission records the fixed outputs of CL shifts, division and high multiply" {
+    provide { mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx2,+popcnt,+lzcnt,+bmi1);
+            export proc shift(x:u64,n:u64,p:u64,live:u64)->u64 { return (x >> n) + live; }
+            export proc quotient(x:u64,n:u64,live:u64)->u64 {
+                if n == 0 { return 0; }
+                return x / n + live;
+            }
+            export proc remainder(x:u64,n:u64,live:u64)->u64 {
+                if n == 0 { return 0; }
+                return x % n + live;
+            }
+            export proc high(x:u64,n:u64,live:u64)->u64 { return mulhi(x,n) + live; }
+            export proc bits(x:u64)->u64 {
+                if x == 0 { return 0; }
+                return bswap(x) + lzcnt(x) + tzcnt(x) + popcnt(x);
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        for pr in c.ir.procs {
+            let dry = x86_flow_fixture(c.ir.index, pr)?
+            let f = dry.gp.flow
+            let writes: Vec<u32> = []
+            for r in f.refs { if r is .Def(v) && v < 16 { writes.push(v) } }
+            if pr.name == "bits" {
+                assert writes.is_empty()
+                for op in pr.ops {
+                    if op is .ScalarBitOp { dst, src: input, .. } {
+                        let .Virtual(s, _) = dry.homes[input.idx.to_u64()].primary else { assert false; return }
+                        let .Virtual(d, _) = dry.homes[dst.idx.to_u64()].primary else { assert false; return }
+                        assert f.refs.any { r => r is .Use(v) && v == s }
+                        assert f.refs.any { r => r is .Def(v) && v == d }
+                    }
+                }
+            } else if pr.name == "shift" {
+                assert writes == [mallow.isa.MachReg.Rcx.to_u8().to_u32()]
+            } else {
+                assert writes == [mallow.isa.MachReg.Rax.to_u8().to_u32(), mallow.isa.MachReg.Rdx.to_u8().to_u32()]
+            }
+        }
+        let xm = checked_x86_cleanup(src)?
+        for pr in xm.procs { assert pr.spill_bytes == 0 }
+        // Neither an immediate nor a BMI2 shift goes through CL.
+        for code in ["target x86_64; export proc f(x:u64)->u64 { return x >> 3; }",
+            "target x86_64(+bmi2); export proc f(x:u64,n:u64)->u64 { return x >> n; }"] {
+            let other = mallow.ir.compile_to_ir(code, .None)
+            assert other.diags.is_empty()
+            let dry = x86_flow_fixture(other.ir.index, other.ir.procs[0])?
+            assert !dry.gp.flow.refs.any({ r => r is .Def(v) && v < 16 })
+            let _ = checked_x86_cleanup(code)?
+        }
+    }
+}
+
+test "x86 emission marks calls in all three banks and keeps scalar values live across them" {
+    provide { mallow.verify.MwCert } {
+        let src = """
+            target x86_64(+avx2);
+            proc inner(x:f64)->f64 { return x + 1.0; }
+            export proc outer(x:f64,n:u64)->f64 {
+                lease a:v128; lease b:v128;
+                vpxor a, a, a; vpxor b, b, b; vptest a, b;
+                lease y:f64 = inner(x);
+                if n == 0 { return y; }
+                return x + y;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let dry = x86_flow_fixture(c.ir.index, c.ir.procs[1])?
+        assert dry.gp.flow.ops.count({ op => op.call }) == 1
+        assert dry.fp.flow.ops.count({ op => op.call }) == 1
+        assert dry.vectors.flow.ops.count({ op => op.call }) == 1
+        assert reg_liveness(dry.gp.flow).across_calls.len() == 1
+        assert reg_liveness(dry.fp.flow).across_calls.len() == 1
+        assert reg_liveness(dry.vectors.flow).across_calls.is_empty()
+        let xm = checked_x86_cleanup(src)?
+        assert xm.procs[1].spill_bytes == 8
+    }
 }
 
 test "x86 cleanup keeps ABI and truncation moves but reuses dword producers" {

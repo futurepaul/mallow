@@ -18,17 +18,13 @@ for related tests. The following paths are relative to
 | --- | --- |
 | `abi.mlw`, `sys.mlw`, `mem.mlw`, `util_str.mlw`, `util_url.mlw`, `test_native.mlw` | ABI and syscall definitions, memory, strings, URLs and native tests |
 | `cli_markdown.mlw`, `dom_codec.mlw`, `dom_core.mlw` | CLI Markdown, HTML, Base64 and hex tables, DOM |
+| `dom_css.mlw`, `dom_html.mlw` | CSS parsing, style computation and HTML parsing |
 | `net_dns.mlw`, `net_http.mlw`, `net_inflate.mlw` | DNS, HTTP byte classes, RFCs 1950–1952, Huffman tables, CRC-32 and Adler-32 |
 | `render_fb.mlw`, `render_layout.mlw` | Framebuffer, bitmap text and layout |
 | `render_gif.mlw`, `render_jpeg.mlw`, `render_png.mlw` | GIF/LZW, JPEG T.81 (including Loeffler/IJG fixed-point IDCT constants), PNG filters and Huffman codes |
 
-The HTTP, framebuffer and layout ports also appear in
-`showcases/malssemblium/kernels/net_http.mlw`, `render_fb.mlw` and
-`render_layout.mlw` in the same directory. Both copies of `render_fb.mlw`
-embed the same 768-byte `font8x8` table. The port credits Assemblium's
-`fb.asm` and `font.asm`, but the original glyph source and any separate font
-terms are unconfirmed. Verify the glyph rights or replace the table before
-redistributing those files or their compiled forms.
+The bitmap renderer in `render_fb.mlw` uses synthetic test glyphs generated
+for Mallow from alternating rows of bits.
 
 Related references under `tests/corpus/examples/` include
 `cross/base64.mlw`, `gpu_offload.mlw` (PNG Up and a gpucc-inspired ASCII
@@ -105,7 +101,7 @@ source distribution was identified for the following implementations.
   `pkg/bytes/add_base.mlw` and its variants implement byte addition.
   `pkg/search/search_base.mlw` and `pkg/search/search_arm64.mlw` use repeated
   byte masks for word-at-a-time search. `pkg/search/bench_kernels.c` benchmarks
-  against libc. `showcases/mgrep/package.blood` uses the local search package.
+  against libc.
 - `pkg/paint/kernels/paint_math.mlw`, `paint_cpu.mlw` and `paint_avx2.mlw`
   implement integer raster operations including Porter–Duff source-over.
   `pkg/paint/src/scene.blood` uses Marsaglia's xorshift32. The HTML byte
@@ -115,9 +111,9 @@ source distribution was identified for the following implementations.
   decision-list idea and uses SplitMix64. FNV-1a appears in
   `lean/MallowCert/Arm64Mach.lean`, `lean/MallowCert/Mach.lean`,
   `showcases/mallow-httpd/kv_store.mlw` and `tests/corpus/web_kv_server/kv_store.mlw`.
-  `showcases/mallow-httpd/raytracer.mlw` embeds a sine table. The shaders in
-  `showcases/mallow-httpd/www/raytracer_webgpu.wgsl` and `showcases/malssemblium/assets/raytracer_webgpu.wgsl`
-  use Schlick's Fresnel approximation.
+  `showcases/mallow-httpd/raytracer.mlw` embeds a sine table. The shader in
+  `showcases/mallow-httpd/www/raytracer_webgpu.wgsl` uses
+  Schlick's Fresnel approximation.
 - `tests/corpus/switchblade_fast_search.mlw` (byte classes) and
   `tests/corpus/switchblade_search.mlw` exercise search and scoring through
   `compiler/src/emit/switchblade_bindgen_tests.blood`. `tests/corpus/dom_codec.mlw`
@@ -199,9 +195,5 @@ request the libraries below. `compiler/csrc/mw_cert.c` bridges the verifier
   CUDA, Vulkan, Metal and JavaScript hosts. Driver and SDK terms apply
   separately. Clang, GNU binutils, QEMU, Node/V8, Naga and SPIRV-Tools
   are external build or validation tools.
-- `showcases/malssemblium/build.sh` and `package.blood` link wgpu-native
-  (MIT OR Apache-2.0, static, audit its Rust dependencies), Wayland client,
-  xkbcommon (permissive X11/MIT-family notices) and libpng16 (libpng license).
-  Retain the xdg-shell XML notices with generated Wayland bindings.
-  `showcases/mallow-httpd/build.sh` uses the system C toolchain.
+- `showcases/mallow-httpd/build.sh` uses the system C toolchain.
   `examples/interop/rust/Cargo.toml` declares no external crates.

@@ -121,12 +121,26 @@ def splitTest (x : E) (yes no : Nat) (a : Sym) : Out :=
   | .lit k => .next (if k != 0 then yes else no) a
   | _ => .test x yes no a
 
+-- A Wasm scalar fits in one word, including the opaque bits of either
+-- float width. Keep their provenance across locals, selects and ABI moves.
+-- FP calculations use Core's request/reply protocol. The opcode and input
+-- words are observable, but no numeric property of the reply is assumed.
+-- Numeric function indices cannot collide with these event names.
+def fpUnary : Unary → Bool
+  | .fp .. | .convert .. | .sat .. | .reinterpret .. | .promote | .demote => true
+  | _ => false
+
+def unaryTag (o : Unary) := s!"\x00u{o.opcode.toNat}"
+def floatTag (w : Width) (o : FBin) := s!"\x00f{(FBin.opcode w o).toNat}"
+
 def ordinary (m : WasmModule) (a : Sym) (j : Nat) (i : WasmInsn) (k : Nat) : Option Out :=
   match i, a.stack with
   | .get n, xs => (a.loc n).map fun x => .next j (a.withStack (x :: xs))
   | .set n, x :: xs => some (.next j ((a.put n x).withStack xs))
   | .iconst w n, xs => some (.next j (a.withStack (.lit (bits (word w n)) :: xs)))
-  | .unary o, x :: xs => some (.next j (a.withStack (.app (.un o) x z z :: xs)))
+  | .unary o, x :: xs =>
+    if fpUnary o then some (.effect (.call (unaryTag o)) [x] j (a.withStack (.reply k :: xs)))
+    else some (.next j (a.withStack (.app (.un o) x z z :: xs)))
   | .bin w o, y :: x :: xs => some (.next j (a.withStack (.app (.bin w o) x y z :: xs)))
   | .cmp w o, y :: x :: xs => some (.next j (a.withStack (applyOp (.cmp w o) x y z :: xs)))
   | .quot w o g, y :: x :: xs => some (.next j (a.withStack (.app (.quot w o g) x y z :: xs)))
@@ -144,6 +158,11 @@ def ordinary (m : WasmModule) (a : Sym) (j : Nat) (i : WasmInsn) (k : Nat) : Opt
     guard (n ≤ xs.length)
     let ret := if f.sig.result.isSome then [Term.reply (O := Op) k] else []
     return .effect (.call (toString idx)) (xs.take n).reverse j (a.withStack (ret ++ xs.drop n))
+  | .tee n, x :: xs => some (.next j ((a.put n x).withStack (x :: xs)))
+  | .fconst n, xs => some (.next j (a.withStack (.lit (bits ⟨.f32,n.toNat⟩) :: xs)))
+  | .dconst n, xs => some (.next j (a.withStack (.lit (bits ⟨.f64,n.toNat⟩) :: xs)))
+  | .float w o, y :: x :: xs =>
+    some (.effect (.call (floatTag w o)) [x,y] j (a.withStack (.reply k :: xs)))
   | _, _ => none
 
 def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
@@ -174,7 +193,8 @@ def lift (m : WasmModule) (c : Context) (a : Sym) (pc : Nat) (i : WasmInsn)
     ordinary m a (pc+1) i req.1
 
 def silent : WasmInsn → Prop
-  | .mem .. | .call .. | .ret => False
+  | .mem .. | .call .. | .float .. | .ret => False
+  | .unary o => fpUnary o = false
   | _ => True
 
 def observe (m : WasmModule) (s : WasmMachine) (i : WasmInsn) (e : Event) (args : List W) : Prop :=
@@ -185,6 +205,10 @@ def observe (m : WasmModule) (s : WasmMachine) (i : WasmInsn) (e : Event) (args 
   | .mem op off _, .store n scale disp =>
     op.write = true ∧ n = op.bytes ∧ scale = 0 ∧ disp = off ∧
     ∃ x a rest, s.stack = x :: a :: rest ∧ args = [bits a,0,bits x]
+  | .unary o, .call name =>
+    fpUnary o = true ∧ name = unaryTag o ∧ ∃ x rest, s.stack = x :: rest ∧ args = [bits x]
+  | .float w o, .call name =>
+    name = floatTag w o ∧ ∃ y x rest, s.stack = y :: x :: rest ∧ args = [bits x,bits y]
   | .call idx, .call name =>
     ∃ f, m.funcs[idx]? = some f ∧ name = toString idx ∧
       args = ((s.stack.take f.sig.args.length).reverse.map bits)
@@ -198,7 +222,7 @@ For calls we quantify over *all* ABI returns to the saved activation.
 Scalar words have at most 64 bits and local writes are in range. -/
 def transitions (m : WasmModule) (s : WasmMachine) (i : WasmInsn) (t : WasmMachine) : Prop :=
   s.todo.head? = some i ∧ (∀ x ∈ s.stack, x.bits < 2^64) ∧
-  (∀ n, i = .set n → n < s.locals.length) ∧
+  (∀ n, i = .set n ∨ i = .tee n → n < s.locals.length) ∧
   match i with
   | .call idx =>
     ∃ f, m.funcs[idx]? = some f ∧ t.todo = s.todo.tail ∧ t.labels = s.labels ∧
@@ -230,7 +254,7 @@ variable {m : WasmModule} {c : Context} {v r : Values} {a : Sym} {s t : WasmMach
 step. Metered procedures have a different exit on guard failure. -/
 theorem transitions_of_step {i} (live : s.done = false) (fuel : s.f.fuel? = none)
     (head : s.todo.head? = some i) (ordinary : ∀ k, i ≠ .call k)
-    (words : ∀ x ∈ s.stack, x.bits < 2^64) (range : ∀ n, i = .set n → n < s.locals.length)
+    (words : ∀ x ∈ s.stack, x.bits < 2^64) (range : ∀ n, i = .set n ∨ i = .tee n → n < s.locals.length)
     (run : step m s = .ok t) : transitions m s i t := by
   have raw : rawStep m s = .ok t := by
     unfold step resolveGuard at run
@@ -332,7 +356,6 @@ theorem access_ok {op off cap addr data}
     repeat' first | split at run | obtain ⟨_,_,run⟩ := run | contradiction | subst t
   all_goals simp_all
 
-set_option maxHeartbeats 1600000 in
 theorem ordinary_ok {i k tr} (h : Agrees v r a s) (addr : At c s pc)
     (ls : c.levels (pc+1) = c.levels pc)
     (ok : ordinary m a (pc+1) i k = some tr) (step : transitions m s i t) :
@@ -353,7 +376,7 @@ theorem ordinary_ok {i k tr} (h : Agrees v r a s) (addr : At c s pc)
     simp [execute,st,fetch,bind,Except.bind,pure,Except.pure] at run
     subst t
     cases ok
-    exact ⟨trivial,addr.advance ls rfl rfl,h.assign (range n rfl) eq rfl ⟨tail,rest⟩⟩
+    exact ⟨trivial,addr.advance ls rfl rfl,h.assign (range n (.inl rfl)) eq rfl ⟨tail,rest⟩⟩
   · rename_i w n
     simp [execute,pure,Except.pure] at run
     subst t
@@ -364,9 +387,13 @@ theorem ordinary_ok {i k tr} (h : Agrees v r a s) (addr : At c s pc)
       s.stack.map bits = x.eval eval v r :: (xs.map (Term.eval eval v r) ++ tail))
     simp [execute,st,fetch,bind,Except.bind,pure,Except.pure] at run
     subst t
-    cases ok
-    exact ⟨trivial,addr.advance ls rfl rfl,h.keep rfl ⟨tail,by
-      simp [Term.eval,eval,nat_eq eq (bounds y (by simp [st])),rest]⟩⟩
+    cases fp : fpUnary o <;> simp only [fp,Bool.false_eq_true,↓reduceIte] at ok <;> cases ok
+    · exact ⟨fp,addr.advance ls rfl rfl,h.keep rfl ⟨tail,by
+        simp [Term.eval,eval,nat_eq eq (bounds y (by simp [st])),rest]⟩⟩
+    · refine ⟨⟨fp,rfl,y,ys,st,by simp [model,lang,eq]⟩,addr.advance ls rfl rfl,fun reply =>
+        h.keep rfl ⟨tail,?_⟩⟩
+      simp [model,response,value] at reply
+      simp [Term.eval,rest,reply]
   case h_5 | h_6 | h_7 =>
     rename_i y x xs he
     simp only [he,List.map_cons,List.cons_append] at stack
@@ -453,6 +480,31 @@ theorem ordinary_ok {i k tr} (h : Agrees v r a s) (addr : At c s pc)
         change value t (.frameSlot 0) = r k at reply
         simp [value,res] at reply
         simp [res,reply,rest,Term.eval]
+  · rename_i n x xs he
+    simp only [he,List.map_cons,List.cons_append] at stack
+    obtain ⟨y,ys,st,eq,rest⟩ := pop stack
+    simp [execute,st,fetch,bind,Except.bind,pure,Except.pure] at run
+    subst t
+    cases ok
+    exact ⟨trivial,addr.advance ls rfl rfl,h.assign (range n (.inr rfl)) eq rfl
+      ⟨tail,by simp [eq,rest]⟩⟩
+  case h_13 | h_14 =>
+    simp [execute,pure,Except.pure] at run
+    subst t
+    cases ok
+    exact ⟨trivial,addr.advance ls rfl rfl,h.keep rfl ⟨tail,by simp [stack,Term.eval]⟩⟩
+  · rename_i w o y x xs he
+    simp only [he,List.map_cons,List.cons_append] at stack
+    obtain ⟨b,_,st,hb,rest⟩ := pop stack
+    obtain ⟨d,ys,st₂,hd,rest⟩ := pop rest
+    rw [st₂] at st
+    cases ok
+    cases w <;> simp [execute,st,fetch,bind,Except.bind,pure,Except.pure] at run <;> subst t
+    all_goals
+      refine ⟨⟨rfl,b,d,ys,st,by simp [model,lang,hb,hd]⟩,addr.advance ls rfl rfl,fun reply =>
+        h.keep rfl ⟨tail,?_⟩⟩
+      simp [model,response,value] at reply
+      simp [Term.eval,rest,reply]
   · contradiction
 
 theorem Agrees.same (h : Agrees v r a s) (hl : t.locals = s.locals) (st : t.stack = s.stack) :
@@ -464,7 +516,6 @@ theorem split_ok {x j b k} (h : Agrees v r a t)
     Accurate (model m c) v r s .ifThen t k (splitTest x j b a) := by
   cases x <;> exact ⟨trivial,addr,h⟩
 
-set_option maxHeartbeats 1200000 in
 theorem lift_ok {i req tr} (h : Agrees v r a s) (addr : At c s pc)
     (ok : lift m c a pc i req = some tr) (step : transitions m s i t) :
     Accurate (model m c) v r s i t req.1 tr := by

@@ -7,7 +7,7 @@ const HI32: u32 = 2155905152;
 const NL_BCAST: u32 = 168430090;
 
 law bgrep_ptx_wg_valid {
-  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32
+  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32 && NUM_WARPS == 8
 }
 
 // Associative line-match monoid combine:
@@ -47,7 +47,7 @@ gpu proc bgrep_gpu_count_lines_u32x4(
   cfg: buffer<u32>,
   block_out: mut buffer<u32>,
 ) workgroup(WG_SIZE) {
-  shared warp_states: [u32; NUM_WARPS];
+  shared warp_states: [u32; WG_SIZE];
   lease tid: index<u32> = local_id.x;
   lease lane: u32 = tid & 31;
   lease warp: u32 = tid >> 5;
@@ -202,8 +202,11 @@ gpu proc bgrep_gpu_count_lines_u32x4(
   lease r16: u32 = warp_shfl_down(state, 16);
   state = combine_line_state(state, r16);
 
+  // Transpose (warp, lane) into (lane, warp). All eight thread-ID bits
+  // survive in the store index, so Lean can prove unique writers on every
+  // grid. The eight lane-zero results still occupy contiguous words 0..7.
   if lane == 0 {
-    warp_states[warp] = state;
+    warp_states[warp | (lane << 3)] = state;
   }
   barrier();
 

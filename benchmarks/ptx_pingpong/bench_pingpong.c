@@ -1,11 +1,11 @@
 /*
- * Zero-SDK CUDA Driver Benchmark for Mallow PTX 1-Barrier Ping-Pong Parity Proof.
+ * Zero-SDK CUDA Driver Benchmark for Mallow PTX 1-Barrier Ping-Pong.
  *
  * Loads libcuda.so.1 dynamically via dlopen (no -lcuda link dependency),
  * JIT-compiles two Lean-certified PTX modules (tile_2barrier.ptx and
  * tile_1barrier_pingpong.ptx), inspects NVIDIA driver PTXAS JIT stats
  * (registers, static shared memory, local/spill bytes, occupancy), verifies
- * 0-byte bit-exact parity against a C11 IEEE-754 scalar reference, and runs
+ * full-buffer bit-exact parity against a C11 IEEE-754 scalar reference, and runs
  * paired randomized interleaved CUDA-event benchmarks with 95% paired
  * bootstrap confidence intervals.
  *
@@ -14,7 +14,6 @@
  *     --wg <int>         workgroup size (default: 64)
  *     --rounds <int>     advection-relaxation rounds per block (default: 256)
  *     --blocks <int>     grid block count (default: 262144)
- *     --cpu-blocks <int> blocks checked against CPU scalar ref (0 = all, default: 16384)
  *     --pairs <int>      paired interleaved runs (default: 31, min: 21)
  *     --warmup <int>     warmup pairs (default: 6)
  *     --seed <u64>       PRNG seed for pair ordering & bootstrap (default: 0x50707120270101ULL)
@@ -404,7 +403,7 @@ static void print_kernel_info(const char *label, const KernelInfo *ki, int wg_si
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <ptx_2barrier> <ptx_1barrier_pingpong> [--wg N] [--rounds R] [--blocks B] [--cpu-blocks C] [--pairs P] [--warmup W] [--seed S] [--fn2 NAME] [--fn1 NAME]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <ptx_2barrier> <ptx_1barrier_pingpong> [--wg N] [--rounds R] [--blocks B] [--pairs P] [--warmup W] [--seed S] [--fn2 NAME] [--fn1 NAME]\n", argv[0]);
         return 2;
     }
     const char *ptx2_path = argv[1];
@@ -412,7 +411,6 @@ int main(int argc, char **argv) {
     uint32_t wg = 64;
     uint32_t rounds = 256;
     uint32_t blocks = 262144;
-    uint32_t cpu_blocks_arg = 16384;
     int pairs = 31;
     int warmup = 6;
     uint64_t seed = 0x50707120270101ULL;
@@ -423,7 +421,6 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--wg") == 0 && i + 1 < argc) wg = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--rounds") == 0 && i + 1 < argc) rounds = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) blocks = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--cpu-blocks") == 0 && i + 1 < argc) cpu_blocks_arg = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--pairs") == 0 && i + 1 < argc) pairs = atoi(argv[++i]);
         else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = atoi(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], NULL, 0);
@@ -433,6 +430,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 2;
         }
+    }
+    /* global_id.x must not wrap outside the static proof's grid limit. */
+    if (blocks == 0 || wg < 4 || (wg & (wg - 1)) != 0 || (uint64_t)blocks * wg > (1ULL << 32)) {
+        fprintf(stderr, "FATAL: require a nonempty grid, power-of-two wg >= 4 and blocks * wg <= 2^32\n");
+        return 2;
     }
     if (pairs < 21) {
         fprintf(stderr, "FATAL: --pairs must be >= 21 (got %d)\n", pairs);
@@ -517,36 +519,30 @@ int main(int argc, char **argv) {
     cu_check(cu.cuMemcpyDtoH(h_out2, d_out2, bytes), "cuMemcpyDtoH(out2)");
     cu_check(cu.cuMemcpyDtoH(h_out1, d_out1, bytes), "cuMemcpyDtoH(out1)");
 
-    uint32_t cpu_blocks = (cpu_blocks_arg == 0 || cpu_blocks_arg > blocks) ? blocks : cpu_blocks_arg;
-    size_t cpu_bytes = (size_t)cpu_blocks * wg * sizeof(float);
-    float *h_ref = (float *)malloc(cpu_bytes);
+    float *h_ref = (float *)malloc(bytes);
     if (!h_ref) {
         fprintf(stderr, "FATAL: host ref allocation failed\n");
         return 1;
     }
-    upwind_cpu_ref(h_rhs, h_ref, cpu_blocks, wg, rounds);
+    upwind_cpu_ref(h_rhs, h_ref, blocks, wg, rounds);
 
     size_t diff_gpu_gpu = count_diff_bytes(h_out2, h_out1, bytes);
-    size_t diff_2b_cpu = count_diff_bytes(h_out2, h_ref, cpu_bytes);
-    size_t diff_1p_cpu = count_diff_bytes(h_out1, h_ref, cpu_bytes);
+    size_t diff_2b_cpu = count_diff_bytes(h_out2, h_ref, bytes);
+    size_t diff_1p_cpu = count_diff_bytes(h_out1, h_ref, bytes);
 
     uint64_t hash_2b = fnv1a_64(h_out2, bytes);
     uint64_t hash_1p = fnv1a_64(h_out1, bytes);
-    uint64_t hash_cpu_sub = fnv1a_64(h_ref, cpu_bytes);
-    uint64_t hash_2b_sub = fnv1a_64(h_out2, cpu_bytes);
-    uint64_t hash_1p_sub = fnv1a_64(h_out1, cpu_bytes);
+    uint64_t hash_cpu = fnv1a_64(h_ref, bytes);
 
     printf("Bit-Exact Parity Receipt:\n");
     printf("  GPU tile_2barrier vs GPU tile_1barrier_pingpong (%zu bytes, %u blocks): %zu BYTES DIFFERENT\n",
            bytes, blocks, diff_gpu_gpu);
     printf("  GPU tile_2barrier vs CPU scalar ref             (%zu bytes, %u blocks): %zu BYTES DIFFERENT\n",
-           cpu_bytes, cpu_blocks, diff_2b_cpu);
+           bytes, blocks, diff_2b_cpu);
     printf("  GPU tile_1barrier_pingpong vs CPU scalar ref    (%zu bytes, %u blocks): %zu BYTES DIFFERENT\n",
-           cpu_bytes, cpu_blocks, diff_1p_cpu);
-    printf("  FNV1a-64 full grid  : 2barrier=0x%016llx  1barrier_pingpong=0x%016llx\n",
-           (unsigned long long)hash_2b, (unsigned long long)hash_1p);
-    printf("  FNV1a-64 CPU-checked: cpu=0x%016llx  2b=0x%016llx  1p=0x%016llx\n",
-           (unsigned long long)hash_cpu_sub, (unsigned long long)hash_2b_sub, (unsigned long long)hash_1p_sub);
+           bytes, blocks, diff_1p_cpu);
+    printf("  FNV1a-64 full grid: cpu=0x%016llx  2b=0x%016llx  1p=0x%016llx\n",
+           (unsigned long long)hash_cpu, (unsigned long long)hash_2b, (unsigned long long)hash_1p);
     printf("  Sample outputs [0..3]: %.7f, %.7f, %.7f, %.7f\n\n",
            h_out1[0], h_out1[1], h_out1[2], h_out1[3]);
 

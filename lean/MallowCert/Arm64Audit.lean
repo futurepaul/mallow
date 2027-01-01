@@ -718,10 +718,55 @@ run_cmd do
   logInfo "Constant-time branches, addresses, divisions, spills and object policy checks passed"
 
 #print axioms arm64_bounded_fuel_terminates
+#print axioms arm64_bounded_module_terminates
+#print axioms arm64_bounded_calls_acyclic
+#print axioms arm64_bounded_object_acyclic
 #print axioms arm64_bounded_export_terminates
 #print axioms arm64_export_safe_concurrent
 #print axioms checkArm64ObjectStatus_guarantees
 #print axioms Arm64ConcurrentSafe.no_fault
+
+open Lean in
+run_cmd do
+  let grant := fun (name : String) (stackBytes : Nat) (exported : Bool) =>
+    ({name,stackBytes,exported,slices := [],ptrs := [],
+      fuelReg := if exported then some .x0 else none} : ProcGrant)
+  let p : Arm64Policy := {stackBytes := 32,targets :=
+    [grant "root" 32 true,grant "leaf" 0 false,grant "middle" 16 false]}
+  let code : Array Arm64Insn := #[.mov .w64 .x15 .x0,.stp .x29 .x30,.bl "middle",.ldp .x29 .x30,.ret,
+    .stp .x29 .x30,.bl "leaf",.ldp .x29 .x30,.ret,.mov .w64 .x1 .x0,.ret]
+  let obj : ObjectSpec := {code,symbols := [⟨"middle",false,1,20,16⟩,⟨"leaf",false,1,36,8⟩,⟨"root",true,1,0,20⟩]}
+  let some root := (policies p obj).head? | throwError "missing bounded root"
+  -- An unreachable backward edge is still forbidden in a helper. A
+  -- procedure outside the bounded closure may loop and use X15.
+  let back := (code.set! 9 .ret).set! 10 (.b (-1))
+  if checkArm64ModuleFuel root back then throwError "accepted backward branch after RET"
+  let unrelated := ((code.set! 2 (.bl "leaf")).set! 5 (.mov .w64 .x15 .x1)).set! 6 (.b 0)
+  unless checkArm64ModuleFuel root unrelated do throwError "meter leaked to unrelated code"
+  if checkArm64ModuleFuel root (unrelated.set! 6 (.bl "middle")) then
+    throwError "accepted a cycle outside the bounded closure"
+  let array : Arm64Policy := {stackBytes := 16,stop := 5,fuelReg := some .x0,arrays := [(0,8)]}
+  let fill : Array Arm64Insn := #[.mov .w64 .x15 .x0,.addImm true .w64 .sp .sp 16,
+    .mem (.str .w64) .xzr .sp (.scaled 0),.addImm false .w64 .sp .sp 16,.ret]
+  unless checkModuleProc array [] fill && !checkModuleProc array [] (fill.set! 2 (.mov .w64 .x1 .x0)) do
+    throwError "bounded zero initialization must follow the initial fuel move"
+  for f in [Format.elf,.macho] do
+    for target in ["leaf","middle"] do
+      let o := {obj with code := code.set! 2 (.bl target)}
+      let some bytes := canonical f o | throwError "invalid bounded object"
+      unless arm64_checkObject f p [] o bytes do throwError "rejected bounded call to {target}"
+    for (pc,bad) in ([(9,.b 0),(9,.b (-1)),(9,.brk 1),(9,.mov .w32 .x15 .x0),
+        (9,.bl "middle"),(6,.bl "middle"),(6,.bl "root"),(6,.bl "external")] : List (Nat × Arm64Insn)) do
+      let symbols := if bad = .bl "external" then obj.symbols ++ [⟨"external",true,0,0,0⟩] else obj.symbols
+      let o := {obj with symbols,code := code.set! pc bad}
+      if checkArm64ModuleFuel root o.code then throwError "accepted bounded call mutation {repr bad}"
+      let some bytes := canonical f o | throwError "invalid {repr f} fixture for {repr bad}"
+      if arm64_checkObject f p [] o bytes then throwError "accepted bad {repr f} call"
+    logInfo m!"{repr f}: bounded direct and chained calls passed, loop/backedge/trap/X15/cycles/external rejected"
+  -- There is no indirect control-transfer or UDF constructor in the ISA.
+  for word in [0xd63f0000,0xd61f0000,0] do
+    if (decodeArm64Word word).isSome then throwError "accepted BLR, BR or UDF"
+  logInfo "ARM64 indirect calls, indirect branches and UDF rejected"
 
 private def fuelLoop : Array Arm64Insn :=
   #[.mov .w64 .x15 .x2,.cbz .w64 .x15 4,.addImm true .w64 .x15 .x15 1,

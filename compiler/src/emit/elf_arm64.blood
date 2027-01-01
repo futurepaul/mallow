@@ -129,13 +129,17 @@ priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.Ir
     }
     let elisions = mallow.verify.assertion_elisions(ir)
     let orientations = mallow.verify.view_orientations(ir)
+    let helpers = mallow.ir.bounded_helpers(ir.procs)
     for pr in ir.procs {
         if pr.kind is .Gpu || (scope is .Some(sc) && !sc.bodies.contains(pr.name)) { continue }
         let value = obj.text.len()
-        let code = arm64_code(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(), orientations.get_cloned(pr.name) ?? Set.new(), format is .MachO64)
-        if pr.fuel_reg().is_some() {
-            require_encoding(!code.insns.any({ i => i is .Bl { .. } | .Brk { .. } }),
-                "bounded ARM64 procedure '${pr.name}' cannot contain calls or trapping checks")?
+        let helper = helpers.contains(pr.name)
+        require_encoding(!arm64_invalid_bounded(ir.index, pr, helper), "invalid bounded ARM64 procedure '${pr.name}'")?
+        let code = arm64_code(ir.index, pr, elisions.get_cloned(pr.name) ?? Set.new(),
+            orientations.get_cloned(pr.name) ?? Set.new(), format is .MachO64, helper)
+        if pr.fuel_reg().is_some() || helper {
+            require_encoding(!code.insns.any({ i => i is .Brk { .. } }),
+                "bounded ARM64 procedure '${pr.name}' cannot contain trapping checks")?
         }
         cfg_proc(mut obj.cfg, ir.index, pr, arm_name(mi, pr.name), code, scope, mi)?
         arm_append(mut obj, code.link()?)?

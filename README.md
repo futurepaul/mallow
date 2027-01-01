@@ -266,6 +266,7 @@ The full suite also uses Clang, GNU binutils, Node, QEMU, `spirv-val`, Naga, an 
 - CompCert, CakeML, Vale, Jasmin and VeriWasm inspired our approach to verified systems and assembly.
 - FFmpeg supplies the `checkasm` benchmark harness. Bloodshot supplies the 1080p60 render benchmark.
 - We build and test with Clang/LLVM, GNU binutils, Node/V8, QEMU, Naga, Vulkan and the CUDA driver.
+- See [THIRD_PARTY.md](THIRD_PARTY.md) for third-party notices and binary redistribution requirements.
 
 ## Your turn
 

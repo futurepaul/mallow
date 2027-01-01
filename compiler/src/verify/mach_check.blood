@@ -127,14 +127,14 @@ priv fn mach_status(code: u32) -> MachCheckStatus {
 
 /// Certify the selected x86 root exactly as `build` does. Dispatch uses the
 /// active IR target, even for files declaring several targets.
-pub fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u64)
-    -> Result<str, str> needs { MwCert } {
+pub fn check_workspace_x86_covered(modules: Vec<WorkspaceModuleResult>, root: u64)
+    -> Result<(str, TvCoverageReport), str> needs { MwCert } {
     let m = modules[root]
     if m.has_gpu_target {
         return .Err("mixed x86_64 + ptx module requires separate GPU certification with --target ptx")
     }
     if !m.ir.procs.any({ pr => !(pr.kind is .Unsafe | .Gpu) }) {
-        return .Ok("CERTIFY SKIPPED (no safe x86_64 procs): ${m.path}")
+        return .Ok(("CERTIFY SKIPPED (no safe x86_64 procs): ${m.path}", TvCoverageReport {}))
     }
     // `build --emit gas` may skip an undeclared unsafe body after a warning. A
     // certification verdict may not, here or in anything the root links.
@@ -147,8 +147,16 @@ pub fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u64
     }
     if certify_linked_ownership(modules, root) is .Err(reason) { return .Err(reason) }
     match check_module_x86(modules, root) {
-        .Ok(done) => .Ok("LEAN ${certified_message(m, done)}")
+        .Ok(done) => .Ok(("LEAN ${certified_message(m, done)}", done.coverage.clone()))
         .Err(e) => .Err(e.message)
+    }
+}
+
+priv fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u64)
+    -> Result<str, str> needs { MwCert } {
+    match check_workspace_x86_covered(modules, root) {
+        .Ok((message, _)) => .Ok(message)
+        .Err(message) => .Err(message)
     }
 }
 

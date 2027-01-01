@@ -2167,3 +2167,34 @@ test "a local of the caller does not capture the table of an inline body" {
         assert compile_and_verify("target x86_64; global total: u64; $body export proc a(total: u64) -> u64 { return f(total); }", .None).diags.is_empty()
     }
 }
+
+test "nested loop entry edge joins outer guard instead of widening under live DBM projection" {
+    // When a later large block activates live projection before the outer loop's
+    // body runs, widening on the inner loop's forward entry edge blew `j` from
+    // iteration-1's 127 straight to U32_MAX, erasing the `j < 4096` guard.
+    let tail = ""
+    for k in 0..100u32 { tail.push("  lease t$k: u32 = tid + $k; if t$k < 4096 { acc = acc + sc[t$k]; }\n") }
+    let src = """
+        target ptx;
+        gpu proc nested_outer_guard(out: mut buffer<u32>, n: u32, n_c: u32) workgroup(128) {
+          shared sc: [u32; 4096];
+          lease tid: u32 = local_id.x;
+          lease r: u32 = 0;
+          while r < 32 {
+            lease j: u32 = (r << 7) + tid;
+            if j < n && j < 4096 {
+              lease c: u32 = 0;
+              lease s: u32 = 0;
+              while c < n_c { s = s + c; c += 1; }
+              sc[j] = s;
+            }
+            r += 1;
+          }
+          barrier();
+          lease acc: u32 = 0;
+        $tail
+          if u64(tid) < out.len { out[tid] = acc; }
+        }
+        """
+    assert compile_and_verify(src, .Some(.Ptx)).diags.is_empty()
+}

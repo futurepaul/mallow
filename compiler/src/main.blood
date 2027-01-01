@@ -890,6 +890,10 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
 
 priv fn check_target_artifact(modules: Vec<mallow.ir.IrModule>, path: str) -> Option<mallow.verify.TvCoverageReport> needs { mallow.verify.MwCert, std.sys.Stdio } {
     let ir = modules[0]
+    if !ir.target.is_gpu() && !ir.procs.any({ pr => !(pr.kind is .Gpu) }) {
+        write_stdout("CERTIFY SKIPPED (no safe ${ir.target.name()} procs): $path\n")
+        return .Some(mallow.verify.TvCoverageReport {})
+    }
     match verify_target_artifact(modules, false) {
         .Ok((_, coverage)) => {
             write_stdout("LEAN CERTIFIED (${ir.target.name()}): $path\n")
@@ -1031,20 +1035,19 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             if certify {
                 let backend = std.time.Timer.start()
                 if m.ir.target is .X86_64 {
-                    let verdict: Result<str, str> = if hermetic && !m.ir.procs.is_empty() {
+                    let verdict: Result<(str, mallow.verify.TvCoverageReport), str> = if hermetic && !m.ir.procs.is_empty() {
                         match mallow.verify.certify_hermetic(ws.modules, m.module_id.to_u64()) {
                             .Ok((bound, compared)) => {
                                 max_stack = std.num.max(max_stack, bound)
-                                done = .Some(compared)
-                                .Ok("LEAN CERTIFIED (hermetic x86_64): ${m.path}")
+                                .Ok(("LEAN CERTIFIED (hermetic x86_64): ${m.path}", compared))
                             }
                             .Err(message) => .Err(message)
                         }
-                    } else { mallow.verify.check_workspace_x86_inproc(ws.modules, m.module_id.to_u64()) }
+                    } else { mallow.verify.check_workspace_x86_covered(ws.modules, m.module_id.to_u64()) }
                     match verdict {
-                        .Ok(message) => {
+                        .Ok((message, compared)) => {
                             write_stdout("$message\n")
-                            if done.is_none() { done = .Some(mallow.verify.x86_tv_coverage(ws.modules, m.module_id.to_u64())) }
+                            done = .Some(compared)
                         }
                         .Err(message) => {
                             std.sys.Stdio.eprintln("error[E0701]: ${m.path}: $message")
@@ -1383,7 +1386,7 @@ priv fn build_with_unsafe(modules: Vec<mallow.verify.WorkspaceModuleResult>, pat
         std.sys.Stdio.eprintln("  The proofs of the safe procedures assume this code keeps the ${if arm64 { "AAPCS64" } else { "SysV" }} ABI and stays out of their memory.")
     }
     std.sys.Stdio.eprintln("  `mallow verify` refuses this output.")
-    if !arm64 { coverage = mallow.verify.x86_tv_coverage(modules, 0, true) }
+    if !arm64 { coverage = made.coverage.clone() }
     if !tv.allow_build(path, modules[0].ir.target, coverage) { return 1 }
     let built = "PARTLY CERTIFIED ($safe Lean-certified, $assumed assumed unsafe)"
     if emit == "staticlib" { return write_static_library(modules[0].ir, path, out_path, made.object.clone(), built) }

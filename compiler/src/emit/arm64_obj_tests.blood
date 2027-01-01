@@ -4009,3 +4009,73 @@ test "arm64 NEON video Lean rejects short Q accesses and immutable stores in bot
         }
     }
 }
+
+test "arm64 rodata bound to slice lease uses exact static length on scalar and NEON paths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_a64_rodata_len_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let src = """
+            target arm64;
+            rodata T: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            export proc rodata_neon(d: mut slice<u8>) {
+                lease z: slice<u8> = T;
+                if d.len >= 16 && z.len >= 16 {
+                    lease v: v128;
+                    ldr v, [z.ptr];
+                    str v, [d.ptr];
+                }
+            }
+            export proc rodata_scalar(d: mut slice<u8>) -> u64 {
+                lease z: slice<u8> = T;
+                if d.len >= 16 && z.len >= 16 {
+                    d[0] = z[3];
+                    return z.len;
+                }
+                return 0;
+            }
+            """
+        let c = mallow.ir.compile_to_ir(src, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert report.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            check_arm64_artifact(policy, cert, obj, cfg)?
+            assert cfg.checked_procs == 1 && cfg.skipped_procs == 1
+            if fmt is .Elf64 { std.sys.Fs.write("$dir/rodata.o", obj)? }
+        }
+        std.sys.write_text("$dir/driver.c", """
+            #include <stdint.h>
+            extern void rodata_neon(uint8_t *d, uint64_t len);
+            extern uint64_t rodata_scalar(uint8_t *d, uint64_t len);
+            void _start(void) {
+                uint8_t out[16] = {0};
+                // Clobber caller-saved scratch registers before calling so an
+                // uninitialized aux length register would fail the >= 16 check.
+                __asm__ volatile("mov x11, #0\\nmov x9, #0\\nmov x10, #0\\n" ::: "x9", "x10", "x11");
+                rodata_neon(out, 16);
+                uint64_t rc = 0;
+                for (int i = 0; i < 16; i++) if (out[i] != (uint8_t)(i + 1)) rc = 1;
+                uint8_t out2[16] = {0};
+                uint64_t n = rodata_scalar(out2, 16);
+                if (n != 16 || out2[0] != 4) rc = 2;
+                register uint64_t x0 __asm__("x0") = rc;
+                register uint64_t x8 __asm__("x8") = 93;
+                __asm__ volatile("svc #0" :: "r"(x0), "r"(x8) : "memory");
+                __builtin_unreachable();
+            }
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -O2 -c driver.c
+            set -- -m aarch64elf -static -o live driver.o rodata.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static -cpu max live
+            """, "arm64-rodata-len", dir.clone()]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+    }
+}

@@ -362,6 +362,7 @@ pub fn infer_proc_invs(
     let cfg_info = find_loop_headers_and_rpo(pr)
     let headers = cfg_info.0
     let rpo_rank = cfg_info.1
+    let back_edges = cfg_info.2
     let out_edges: Vec<Vec<u64>> = Vec.filled(nb, [])
     for ei in 0..pr.edges.len() {
         out_edges[pr.edges[ei].from.idx.to_u64()].push(ei)
@@ -438,10 +439,13 @@ pub fn infer_proc_invs(
             let updated = false
             if invs[dst_bi] is .Some(prev) {
                 if !BlockInv.subsumed_by(refined, prev) {
-                    visits[dst_bi] += 1
+                    // Widen only on cycle-closing edges so a forward entry edge
+                    // carrying an outer loop's refined guard joins cleanly.
+                    let is_back = back_edges[ei] || (headers[dst_bi] && rpo_rank[bi] >= rpo_rank[dst_bi])
+                    if is_back { visits[dst_bi] += 1 }
                     let old = prev.clone()
                     if !live.is_empty() { old.dbm = project_live(old, pr, def_op, live[dst_bi]) }
-                    let merged = merge_block_inv(old, refined, headers[dst_bi] && visits[dst_bi] >= 2)
+                    let merged = merge_block_inv(old, refined, is_back && visits[dst_bi] >= 2)
                     invs[dst_bi] = .Some(move merged)
                     updated = true
                 }
@@ -526,36 +530,44 @@ priv fn merge_block_inv(a: BlockInv, b: BlockInv, widen: bool) -> BlockInv {
     }
 }
 
-priv fn find_loop_headers_and_rpo(pr: mallow.ir.IrProc) -> (Vec<bool>, Vec<u32>) {
+priv fn find_loop_headers_and_rpo(pr: mallow.ir.IrProc) -> (Vec<bool>, Vec<u32>, Vec<bool>) {
     let nb = pr.blocks.len()
     let headers: Vec<bool> = Vec.filled(nb, false)
-    let adj: Vec<Vec<u64>> = Vec.filled(nb, [])
-    for e in pr.edges { adj[e.from.idx.to_u64()].push(e.to.idx.to_u64()) }
+    let back_edges: Vec<bool> = Vec.filled(pr.edges.len(), false)
+    let adj: Vec<Vec<(u64, u64)>> = Vec.filled(nb, [])
+    for ei in 0..pr.edges.len() {
+        let e = pr.edges[ei]
+        adj[e.from.idx.to_u64()].push((ei, e.to.idx.to_u64()))
+    }
     let color: Vec<u8> = Vec.filled(nb, 0u8)
     let postorder: Vec<u64> = []
-    if nb > 0 { dfs_headers_rpo(0, adj, mut color, mut headers, mut postorder) }
+    if nb > 0 { dfs_headers_rpo(0, adj, mut color, mut headers, mut back_edges, mut postorder) }
     let rpo_rank: Vec<u32> = Vec.filled(nb, nb.to_u32())
     let npo = postorder.len()
     for i in 0..npo {
         let bi = postorder[npo - 1 - i]
         rpo_rank[bi] = i.to_u32()
     }
-    (headers, rpo_rank)
+    (headers, rpo_rank, back_edges)
 }
 
 priv fn dfs_headers_rpo(
     u: u64,
-    adj: Vec<Vec<u64>>,
+    adj: Vec<Vec<(u64, u64)>>,
     mut color: Vec<u8>,
     mut headers: Vec<bool>,
+    mut back_edges: Vec<bool>,
     mut postorder: Vec<u64>
 ) {
     color[u] = 1
-    for v in adj[u] {
+    for pair in adj[u] {
+        let ei = pair.0
+        let v = pair.1
         if color[v] == 1 {
             headers[v] = true
+            back_edges[ei] = true
         } else if color[v] == 0 {
-            dfs_headers_rpo(v, adj, mut color, mut headers, mut postorder)
+            dfs_headers_rpo(v, adj, mut color, mut headers, mut back_edges, mut postorder)
         }
     }
     color[u] = 2

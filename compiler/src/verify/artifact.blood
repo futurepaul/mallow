@@ -7,6 +7,7 @@ pub struct ArtifactInputs {
     pub policy: Vec<u8>
     pub cert: Vec<u8>
     pub tv: Vec<u8> = []
+    pub cfg_tv: Vec<u8> = []
     pub object: Vec<u8>
     pub x86_stack_bound: u32 = 0
     pub coverage: TvCoverageReport = TvCoverageReport {}
@@ -95,14 +96,16 @@ priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, herm
         .Ok(bytes) => bytes
         .Err(e) => return .Err(e.message)
     }
-    let (tv, coverage) = tv_covered(modules, root)
-    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, tv, object, coverage })
+    let cfg = mallow.emit.x86_cfg_report(linked) catch { e => return .Err(e.message) }
+    let tv = tv_workspace(modules, root)
+    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, tv, cfg_tv: cfg.wire(), object, coverage: cfg.coverage.clone() })
 }
 
 /// Have Lean check `bytes`, not the rebuilt object, against the source inputs.
 pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs { MwCert } {
     let status = match a.target {
-        .X86_64 => check_object_wire_inproc(a.policy, a.cert, bytes)
+        .X86_64 => if !a.cfg_tv.is_empty() { check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes) }
+            else { check_object_wire_inproc(a.policy, a.cert, bytes) }
         .Arm64 => check_arm64_object_inproc(a.policy, a.cert, bytes)
         .Wasm32 => check_wasm_object_inproc(a.policy, a.cert, bytes)
         .Ptx => check_ptx_inproc(a.policy, a.cert, bytes)

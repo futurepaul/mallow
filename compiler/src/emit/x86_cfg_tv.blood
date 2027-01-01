@@ -6,6 +6,7 @@ pub struct X86CfgReport {
     pub checked_procs: u32 = 0
     pub skipped_procs: u32 = 0
     pub skipped: Vec<(str, str)> = []
+    pub coverage: mallow.verify.TvCoverageReport = mallow.verify.TvCoverageReport {}
     records: Vec<u8> = []
 }
 
@@ -20,6 +21,9 @@ pub fn X86CfgReport.wire(r: X86CfgReport) -> Vec<u8> {
 /// and rebases global IDs. No machine operand supplies an IR expression.
 priv struct X86CfgSource {
     reason: u8
+    line: u32 = 0
+    has_vectors: bool = false
+    has_floats: bool = false
     data: Vec<u8> = []
     callees: Vec<str> = []
     first_global: Option<u32> = .None
@@ -145,8 +149,10 @@ priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fail
 
 priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X86CfgSource fails { ElfEmitError } {
     let reason = x86_cfg_reason(b, dead)
-    if reason != 0 { return X86CfgSource { reason } }
     let pr = b.pr
+    let has_vectors = pr.vals.any({ v => v.ty is .Prim(.V128 | .V256 | .V512 | .F32x4 | .U32x4) })
+    let has_floats = pr.vals.any({ v => v.ty.is_float() })
+    if reason != 0 { return X86CfgSource { reason, line: pr.span.line, has_vectors, has_floats } }
     let out: Vec<u8> = []
     out.push_u32_le(pr.vals.len().to_u32() * 2)
     for i in 0..pr.vals.len() {
@@ -191,7 +197,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
     }
     out.push_u32_le(b.rotations.len().to_u32())
     for (body, pc) in b.rotations { out.push_u32_le(body); out.push_u32_le(pc) }
-    X86CfgSource { reason, data: move out, callees: b.callee_symbols.clone(), first_global: b.used_globals.get_cloned(0) }
+    X86CfgSource { reason, line: pr.span.line, has_vectors, has_floats, data: move out, callees: b.callee_symbols.clone(), first_global: b.used_globals.get_cloned(0) }
 }
 
 pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
@@ -204,11 +210,18 @@ pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
         if src.reason != 0 {
             let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
                 "floating point or vector", "over 256 ABI words", "inline assembly", "instruction intrinsic", "extended IR", "guarded end"]
+            let why = if src.reason == 5 {
+                if src.has_vectors && !src.has_floats { "vector instructions" }
+                else if !src.has_vectors && src.has_floats { "floating point" }
+                else { "floating point or vector" }
+            } else { reasons[src.reason.to_u64()].clone() }
             report.skipped_procs += 1
-            report.skipped.push((p.name.clone(), reasons[src.reason.to_u64()].clone()))
+            report.coverage.skip(p.name, src.line, why)
+            report.skipped.push((p.name.clone(), why))
             continue
         }
         report.checked_procs += 1
+        report.coverage.compared(p.name)
         let base = if src.first_global is .Some(gid) { (p.used_globals.get_cloned(0) ?? gid) - gid } else { 0u32 }
         report.records.push_u32_le(base)
         let ren: Vec<(str, str)> = []

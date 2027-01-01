@@ -1200,6 +1200,23 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                             "Mallow forbids converting pointers or fat handles into scalar integers"
                         ))
                     }
+                    // A global array carries a static length rather than a runtime fat-handle
+                    // auxiliary register. Keep its 1-word array type so `.len` folds to the
+                    // exact declared count and no backend can read an uninitialized length home.
+                    if decl_ty is .Slice { elem_label: se, elem_size: ss, is_mut: sm, .. }
+                        && ity is .Array { elem_label: ae, elem_size: asz, count: ac, .. }
+                        && lo.val_global.get_cloned(init_v.idx) is .Some(gid) {
+                        let g = lo.index.globals[gid.to_u64()]
+                        if sm && !g.is_mut {
+                            lo.diags.push(mallow.diag.Diag.at("E0342", sp, "cannot bind read-only global '${g.name}' to `mut slice<$se>`"))
+                        } else if ae != se || asz != ss {
+                            lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot bind global '${g.name}' (`[$ae; $ac]`) to `${decl_ty.display()}`"))
+                        }
+                        decl_ty = ity.clone()
+                    } else if decl_ty.is_fat_handle() && !ity.is_fat_handle() {
+                        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot initialize `${decl_ty.display()}` with '${ity.display()}'"))
+                        decl_ty = ity.clone()
+                    }
                 }
                 declare_binding(mut lo, name)
                 if in_place(lo, decl_ty) {
@@ -1217,6 +1234,9 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             } else {
                 declare_binding(mut lo, name)
                 let decl_ty = decl_ty_opt ?? .Prim(.U64)
+                if !lo.in_unsafe && decl_ty.is_fat_handle() {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "fat handle '$name: ${decl_ty.display()}' requires an initializer"))
+                }
                 let dst = alloc_val(mut lo, name, decl_ty, saved)
                 if ty is .Some(tid) {
                     let tag = distinct_name(lo.module, lo.index, tid)
@@ -1240,6 +1260,9 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
             let slot_ty = resolve_ast_type(lo.module, lo.env, lo.index, ty, mut lo.diags)
             let initial: Option<ValId> = if init is .Some(eid) {
                 let v = lower_expr(mut lo, eid)
+                if !lo.in_unsafe && slot_ty.is_fat_handle() && !val_type(lo, v).is_fat_handle() {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot initialize '${slot_ty.display()}' slot '$name' with '${val_type(lo, v).display()}'"))
+                }
                 .Some(convert(mut lo, v, slot_ty))
             } else { .None }
             let slot_id = alloc_slot(mut lo, name, ty, move slot_ty, false, sp)
@@ -2436,6 +2459,9 @@ priv fn lower_assign(
                 if !lo.in_unsafe && (sty is .Index { pool_layout: sl, .. }) && !sl.is_empty() {
                     check_pool_tag(val_type(lo, final_v), sl, sp, mut lo.diags)
                 }
+                if !lo.in_unsafe && sty.is_fat_handle() && !val_type(lo, final_v).is_fat_handle() {
+                    lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot store '${val_type(lo, final_v).display()}' into '${sty.display()}' slot '$name'"))
+                }
                 let stored = convert(mut lo, final_v, sty)
                 emit_op(mut lo, .SlotStore { slot: sid, val: stored })
             } else {
@@ -2455,6 +2481,10 @@ priv fn lower_assign(
                     }
                     if !lo.in_unsafe && (oty is .Index { pool_layout: ol, .. }) && !ol.is_empty() {
                         check_pool_tag(fty, ol, sp, mut lo.diags)
+                    }
+                    if !lo.in_unsafe && (oty.is_fat_handle() != fty.is_fat_handle()
+                        || (oty is .Array { .. } && fty is .Array { .. } && oty != fty)) {
+                        lo.diags.push(mallow.diag.Diag.at("E0302", sp, "cannot assign '${fty.display()}' to '${oty.display()}'"))
                     }
                     if integer_scalar(oty) || oty.is_float() || wide_vector(oty) { dst_ty = oty.clone() }
                 } else if !lo.in_unsafe {
@@ -3338,6 +3368,12 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                 if lo.views.get_cloned(base_v.idx) is .Some(view) { return view.len }
                 let dst = alloc_val(mut lo, "len", .Prim(.U64), false)
                 emit_op(mut lo, .LoadLayoutField { dst, base: base_v, layout_name: "fat_handle", field: "len", offset: 8 })
+                return dst
+            }
+            if field == "len" && bty is .Array { count, .. } {
+                let dst = alloc_val(mut lo, "len", .Prim(.U64), false)
+                lo.known.insert(dst.idx, count.to_i64())
+                emit_op(mut lo, .Const { dst, value: count.to_i64(), float_text: "", ty: .Prim(.U64) })
                 return dst
             }
             if (bty is .Prim(.F32x4) | .Prim(.U32x4)) && (field == "x" || field == "y" || field == "z" || field == "w") {
@@ -4690,7 +4726,7 @@ priv fn lower_neon(mut lo: ProcLowerer, mnemonic: str, operands: Vec<str>) -> bo
         if operands.len() != 2 || !lo.locals.contains(operands[0]) || !operands[1].starts_with("[") { return false }
         let raw = operands[1].replace(", #", " + ").replace("+ #", "+ ")
         let .Some((base, index, scale, disp, _)) = parse_simd_mem_operand(lo, raw) else { return false }
-        if !(val_type(lo, base) is .Slice { .. } | .Ptr { .. }) || lo.views.contains(base.idx) { return false }
+        if !(val_type(lo, base) is .Slice { .. } | .Ptr { .. } || lo.val_global.contains(base.idx)) || lo.views.contains(base.idx) { return false }
         if index is .Some(i) && !(val_type(lo, i) is .Prim(.U64 | .U32)) { return false }
         let vec = vector_operand(lo, operands[0])
         if mnemonic == "ldr" {

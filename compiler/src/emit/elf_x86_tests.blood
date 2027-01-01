@@ -72,7 +72,7 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
         }
         assert ghosts == 2
         assert procs == 307
-        assert insns == 40462
+        assert insns == 40418
     }
 }
 
@@ -4108,6 +4108,35 @@ test "x86 loop latch keeps the positive counter refinement used by stack array i
             let xm = verified_probe(src)?
             let report = x86_cfg_report(xm)?
             assert report.skipped_procs == 1 && report.skipped[0].1 == "local storage or view"
+        }
+    }
+}
+
+test "x86 rodata bound to slice lease certifies CFG-TV and rejects mut or element mismatch" {
+    provide { mallow.verify.MwCert } {
+        let src = """
+            target x86_64;
+            rodata T: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            export proc rodata_len(d: mut slice<u8>) -> u64 {
+                lease z: slice<u8> = T;
+                if d.len >= 16 && z.len >= 16 {
+                    d[0] = z[3];
+                    return z.len;
+                }
+                return 0;
+            }
+            """
+        let xm = verified_probe(src)?
+        let report = x86_cfg_report(xm)?
+        assert report.checked_procs == 1 && report.skipped_procs == 0
+        assert report.coverage.checked == ["rodata_len"]
+        for (bad, code) in [
+            ("rodata T: [u8; 16] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; export proc f() { lease z: mut slice<u8> = T; }", "E0342")
+            ("rodata T: [u8; 16] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; export proc f() { lease z: slice<u32> = T; }", "E0302")
+            ("rodata T: [u8; 16] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]; export proc f(d: slice<u8>, c: bool) -> u64 { lease z: slice<u8> = d; if c { z = T; } return z.len; }", "E0302")
+        ] {
+            let c = mallow.ir.compile_to_ir("target x86_64; $bad", .Some(.X86_64))
+            assert mallow.diag.has_code(c.diags, code)
         }
     }
 }

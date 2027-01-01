@@ -450,12 +450,22 @@ test "CLI says which procs Lean compared with their source and can require it" {
         let mix = "$dir/mix.mlw"
         std.sys.write_text(mix, "target x86_64, arm64, wasm32;\nexport proc add(a: u64, b: u64) -> u64 { return a + b; }\nexport proc half(x: f32) -> f32 { return x * 0.5; }\n")?
         let plain = "$dir/plain.mlw"
-        std.sys.write_text(plain, "target x86_64, arm64; export proc add(a: u64, b: u64) -> u64 { return a + b; }")?
+        std.sys.write_text(plain, """
+            target x86_64, arm64;
+            proc step(x: u64, y: u64) -> u64 { return x + y; }
+            export proc sum(s: slice<u64>) -> u64 {
+                lease acc: u64 = 0;
+                for i in 0..s.len { acc = step(acc, s[i]); }
+                return acc;
+            }
+            """)?
+        let empty = "$dir/only_const.mlw"
+        std.sys.write_text(empty, "target x86_64, arm64; const LIMIT: u32 = 16; inline proc bump(x: u32) -> u32 { return x + LIMIT; }")?
 
         for (target, format, class, reason) in [
             ("arm64", "macho", "floating point", "floating point")
             ("arm64", "elf", "floating point", "floating point")
-            ("x86_64", "elf", "float type", "float type 'f32' (parameter 'x')")
+            ("x86_64", "elf", "floating point", "floating point")
         ] {
             let summary = "tv: compared 1/2 procs (skipped: 1 — $class: 1)\n"
             let skipped = "  tv skipped: proc 'half', line 3: $reason\n"
@@ -485,9 +495,12 @@ test "CLI says which procs Lean compared with their source and can require it" {
 
         for target in ["arm64", "x86_64"] {
             let full = run_cli(bin, ["check", "--require-tv-all", "--assumptions", "--target", target.clone(), plain.clone()], 0)?
-            assert full.stdout.contains("tv: compared 1/1 procs\n") && !full.stdout.contains("uncompared-tv") && full.stdout.contains("assumptions: none")
+            assert full.stdout.contains("tv: compared 2/2 procs\n") && !full.stdout.contains("uncompared-tv") && full.stdout.contains("assumptions: none")
             let unrun = run_cli(bin, ["check", "--assumptions", "--target", target.clone(), plain.clone()], 0)?
-            assert unrun.stdout.contains("uncompared-tv: 1/1 procs in $plain: Lean did not run") && !unrun.stdout.contains("assumptions: none")
+            assert unrun.stdout.contains("uncompared-tv: 2/2 procs in $plain: Lean did not run") && !unrun.stdout.contains("assumptions: none")
+            let skipped_mod = run_cli(bin, ["check", "--certify-inproc", "--assumptions", "--target", target.clone(), empty.clone()], 0)?
+            assert skipped_mod.stdout.contains("CERTIFY SKIPPED (no safe $target procs)")
+            assert run_cli(bin, ["check", "--require-tv-all", "--target", target.clone(), empty.clone()], 1)?.stderr.contains("holds no safe procedure")
         }
         // Wasm has no comparison yet, so nothing there can meet a requirement.
         assert run_cli(bin, ["check", "--require-tv", "add", "--target", "wasm32", mix.clone()], 1)?.stderr.contains("no comparison for wasm32 yet")

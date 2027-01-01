@@ -1320,11 +1320,12 @@ pub struct MixedX86Build {
     /// Procedures Lean checked, and the ones it did not.
     pub certified: Vec<str>
     pub assumed: Vec<str>
+    pub coverage: TvCoverageReport = TvCoverageReport {}
 }
 
 /// Build the root and the modules it links, unsafe procedures included. Lean
 /// checks an object holding every safe procedure, exactly as `check_build_x86`
-/// does, and also validates scalar results. The unsafe code is then appended.
+/// does, and also validates CFG and scalar translation. The unsafe code is then appended.
 pub fn build_mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<MixedX86Build, mallow.emit.CertError> needs { MwCert } {
     try mixed_x86(modules, root)
 }
@@ -1406,6 +1407,7 @@ priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Bui
     let safe = linked.clone()
     safe.procs = safe.procs.filter { pr => pr.body is .Safe(_) }
     let checked: Option<Vec<u8>> = .None
+    let coverage = TvCoverageReport {}
     if !safe.procs.is_empty() {
         let report = match mallow.emit.serialize_lean_cert(ir, safe) {
             .Ok(r) => r
@@ -1415,9 +1417,11 @@ priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Bui
             .Ok(bytes) => bytes
             .Err(e) => fail cert_error(e.message)
         }
+        let cfg = mallow.emit.x86_cfg_report(safe)?
         let tv = if alone { tv_wire(ir) } else { tv_workspace(modules, root) }
-        let inputs = ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), tv, object: [] }
+        let inputs = ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), tv, cfg_tv: cfg.wire(), object: [] }
         if check_artifact(inputs, object) is .Err(message) { fail cert_error(message) }
+        coverage = cfg.coverage.clone()
         checked = .Some(move object)
     }
     let object = match mallow.emit.emit_x86_mixed_elf64(linked, scopes) {
@@ -1427,5 +1431,5 @@ priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Bui
     if checked is .Some(bytes) && !mallow.emit.keeps_checked_object(bytes, object) {
         fail cert_error("the object with unsafe code does not contain the object Lean checked")
     }
-    MixedX86Build { object, certified, assumed }
+    MixedX86Build { object, certified, assumed, coverage }
 }

@@ -18,6 +18,9 @@ priv struct ArmObject {
     symbols: Vec<ElfSymbol>
     indices: Map<str, u32>
     fixes: Vec<ArmFix>
+    // Declaration coordinates survive the safe-to-mixed handoff without copying table bytes.
+    tables: Map<str, Vec<(u64, u64)>> = Map.new()
+    data_names: Map<str, str> = Map.new()
     cfg: Arm64CfgReport = Arm64CfgReport {}
 }
 
@@ -57,6 +60,7 @@ priv fn arm_symbol(mut obj: ArmObject, sym: ElfSymbol) fails { ElfEmitError } {
 priv struct ArmScope {
     bodies: Set<str> = Set.new()
     globals: Set<u32> = Set.new()
+    data: Map<str, str> = Map.new()
     calls: Map<str, str> = Map.new()
 }
 
@@ -120,12 +124,41 @@ priv fn arm_global(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.I
     defs.push(ElfSymbol { name: arm_name(mi, g.name), exported: mi == 0 && g.is_export, section: if g.is_mut { 3 } else { 2 }, value, size })
 }
 
+// Expansion can put the same declaration in several module indexes. Keep
+// the first live definition and use its name in A6P1, A6T1 and relocations.
+priv fn arm_place(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, modules: Vec<mallow.ir.IrModule>,
+    mi: u64, gi: u64) -> str fails { ElfEmitError } {
+    let g = modules[mi].index.globals[gi]
+    let name = arm_name(mi, g.name)
+    if obj.data_names.get_cloned(name) is .Some(dest) { return dest }
+    if !g.is_mut && !g.origin.is_empty() {
+        let key = "${g.origin}:${mallow.syntax.declared_name(g.name)}"
+        let copies = obj.tables.get_cloned(key) ?? []
+        for (dm, dg) in copies {
+            let other = modules[dm].index.globals[dg]
+            if dm != mi && other.total_bytes == g.total_bytes && other.align == g.align && other.bytes == g.bytes {
+                let dest = arm_name(dm, other.name)
+                obj.data_names.insert(name, dest.clone())
+                return dest
+            }
+        }
+        copies.push((mi, gi))
+        obj.tables.insert(key, move copies)
+    }
+    arm_global(mut obj, mut defs, modules[mi], gi, mi)?
+    obj.data_names.insert(name.clone(), name.clone())
+    name
+}
+
+priv fn arm_data_name(scope: Option<ArmScope>, mi: u64, name: str) -> str {
+    if scope is .Some(sc) { sc.data.get_cloned(name) ?? arm_name(mi, name) } else { name.clone() }
+}
+
 priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.IrModule,
     format: Arm64Format, mi: u64, scope: Option<ArmScope>) fails { ElfEmitError } {
     let start = obj.fixes.len()
-    for gi in 0..ir.index.globals.len() {
-        if mi != 0 && scope is .Some(sc) && !sc.globals.contains(ir.index.globals[gi].id) { continue }
-        arm_global(mut obj, mut defs, ir, gi, mi)?
+    if scope is .None {
+        for gi in 0..ir.index.globals.len() { arm_global(mut obj, mut defs, ir, gi, mi)? }
     }
     let elisions = mallow.verify.assertion_elisions(ir)
     let orientations = mallow.verify.view_orientations(ir)
@@ -153,7 +186,7 @@ priv fn arm_parts(mut obj: ArmObject, mut defs: Vec<ElfSymbol>, ir: mallow.ir.Ir
                 let .Some(dest) = sc.calls.get_cloned(name) else { fail ElfEmitError { message: "undeclared ARM64 call '$name'" } }
                 obj.fixes[i].name = dest
             } else {
-                obj.fixes[i].name = arm_name(mi, name)
+                obj.fixes[i].name = arm_data_name(scope, mi, name)
             }
         }
     }
@@ -477,9 +510,9 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
     let frames: Vec<Vec<u32>> = []
     let regs: Vec<u8> = []
     for mi in 0..modules.len() {
-        let sc = scopes[mi]
+        let sc = scopes[mi].clone()
         policy.modules.push(mallow.verify.SourceModule { procs: policy.procs.len(), globals: policy.globals.len() })
-        if sc.bodies.is_empty() { continue }
+        if mi != 0 && sc.bodies.is_empty() { continue }
         let ir = modules[mi]
         let base = source.modules[mi]
         for pi in 0..ir.procs.len() {
@@ -497,13 +530,17 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
             frames.push(arm64_frame_plan(ir.index, pr, format is .MachO64).1.clone())
         }
         for gi in 0..ir.index.globals.len() {
+            let decl = ir.index.globals[gi]
+            if !sc.globals.contains(decl.id) && !(mi == 0 && (decl.is_mut || decl.is_export)) { continue }
+            let dest = arm_place(mut obj, mut defs, modules, mi, gi)?
+            sc.data.insert(decl.name.clone(), dest.clone())
+            if dest != arm_name(mi, decl.name) { continue }
             let g = source.globals[base.globals + gi].clone()
-            if mi != 0 && !sc.globals.contains(g.id) { continue }
-            g.name = arm_name(mi, g.name)
+            g.name = dest
             g.exported = mi == 0 && g.exported
             policy.globals.push(move g)
         }
-        arm_parts(mut obj, mut defs, ir, format, mi, .Some(sc.clone()))?
+        arm_parts(mut obj, mut defs, ir, format, mi, .Some(move sc))?
     }
     let wire = match mallow.verify.encode_arm64_policy(policy, format is .MachO64, frames) {
         .Ok(bytes) => bytes
@@ -655,10 +692,16 @@ priv fn mixed_arm64(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, mut c
         checked = .Some(part.obj.clone())
     }
 
-    // Append the unsafe text, then the data that only it uses.
-    let present: Set<str> = Set.new()
-    for d in defs { let _ = present.insert(d.name.clone()) }
-    let wanted: Vec<Set<str>> = Vec.filled(modules.len(), Set.new())
+    // Without a checked part, retain root exports and mutable storage here.
+    // Single-module objects keep their original complete data layout.
+    if certified.is_empty() {
+        for gi in 0..modules[0].index.globals.len() {
+            let g = modules[0].index.globals[gi]
+            if modules.len() == 1 || g.is_mut || g.is_export {
+                let _ = arm_place(mut obj, mut defs, modules, 0, gi)?
+            }
+        }
+    }
     for mi in 0..modules.len() {
         for pi in 0..modules[mi].procs.len() {
             for item in raw {
@@ -673,18 +716,16 @@ priv fn mixed_arm64(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, mut c
                 for i in first..obj.fixes.len() {
                     let name = obj.fixes[i].name.clone()
                     if obj.fixes[i].kind is .Call { obj.fixes[i].name = links[mi].get_cloned(name) ?? name; continue }
-                    require_encoding(modules[mi].index.global_by_name.contains(name), "unsafe procedure '${pr.name}': unknown global '$name'")?
-                    obj.fixes[i].name = arm_name(mi, name)
-                    let _ = wanted[mi].insert(name)
+                    let .Some(gi) = modules[mi].index.global_by_name.get_cloned(name) else {
+                        fail ElfEmitError { message: "unsafe procedure '${pr.name}': unknown global '$name'" }
+                    }
+                    if modules.len() > 1 {
+                        let dest = arm_place(mut obj, mut defs, modules, mi, gi)?
+                        obj.fixes[i].name = dest
+                    }
                 }
                 defs.push(ElfSymbol { name: arm_name(mi, pr.name), exported: mi == 0 && pr.is_export, section: 1, value, size: obj.text.len() - value })
             }
-        }
-    }
-    for mi in 0..modules.len() {
-        for gi in 0..modules[mi].index.globals.len() {
-            let name = modules[mi].index.globals[gi].name
-            if !present.contains(arm_name(mi, name)) && (mi == 0 || wanted[mi].contains(name)) { arm_global(mut obj, mut defs, modules[mi], gi, mi)? }
         }
     }
     arm_finish(mut obj, defs)?

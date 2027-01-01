@@ -272,7 +272,10 @@ theorem excludes_sound {maxRid globals s abs env w}
     apply excludesWord_sound hi ht h
     rw [readBits_w64, ← eq]
     have low (x : BitVec 64) : signExtendBits .w32 (readBits .w32 x) = signExtendBits .w32 x := by
-      unfold signExtendBits readBits Width.mask64; bv_decide
+      dsimp only [signExtendBits]
+      congr 1
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.truncate_eq_setWidth, BitVec.toNat_setWidth, readBits_toNat, Width.bits, Nat.mod_mod]
     rw [low, hs.sext32 _ mem]
 
 def AbsState.divSignedSafe (abs : AbsState) (w : Width) (divisor : Reg) : Bool :=
@@ -335,7 +338,8 @@ theorem movsxRegIv_sound {maxRid globals s a env} (hs : Satisfies maxRid globals
     have eq := BitVec.le_antisymm hi.1 (h.2.symm ▸ hi.2)
     rw [hs.regVals src, ← eq, h.1]
     exact Interval.singleton_contains _
-  · cases dw <;> simp [writeBits, Interval.u32Any, Interval.full, Interval.contains] <;> bv_decide
+  · simpa only [beq_iff_eq] using
+      (writeBits_contains dw (s.regs.get dst) (signExtendBits sw (s.regs.get src))).1
 
 def returnPost (a post : AbsState) : RetBound → AbsState
   | .none => post
@@ -370,10 +374,11 @@ theorem execDivU_rem {w x y d q r} (wide : w = Width.w32 ∨ w = .w64)
     (h : execDivU w x y d = some (q,r)) : r.toNat < d.toNat := by
   have small : (w == Width.w8) = false := by rcases wide with rfl | rfl <;> decide
   have mask : (readBits w d).toNat ≤ d.toNat := by
-    rw [← BitVec.le_def]; unfold readBits; bv_decide
+    rw [readBits_toNat]
+    exact Nat.mod_le _ _
   have write (n : Nat) : (writeBits w y (BitVec.ofNat 64 n)).toNat ≤ n := by
     have le : writeBits w y (BitVec.ofNat 64 n) ≤ BitVec.ofNat 64 n := by
-      rcases wide with rfl | rfl <;> simp only [writeBits] <;> bv_decide
+      exact wide_write_le w y _ wide
     exact Nat.le_trans (BitVec.le_def.mp le) (Nat.mod_le _ _)
   unfold execDivU at h
   simp only [small, Bool.false_eq_true, ↓reduceIte] at h

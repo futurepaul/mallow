@@ -519,6 +519,22 @@ private theorem xmm_inverse (d : VecOperand) (hw : d.w = .w128) : readXmm (vr d)
   cases hw
   cases r <;> rfl
 
+-- Reduce prefix and ModRM identities to the eight bit positions of a byte.
+private theorem byte_eq {x y : UInt8} : x = y ↔
+    ∀ i ∈ [0, 1, 2, 3, 4, 5, 6, 7], x.toBitVec.getLsbD i = y.toBitVec.getLsbD i := by
+  constructor
+  · rintro rfl i _; rfl
+  · intro h
+    apply UInt8.toBitVec_inj.mp
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    exact h i (by simp; omega)
+
+private theorem high_zero {x bound : UInt8} (h : x < bound) (i : Nat)
+    (hi : bound.toNat ≤ 2^i) (hi' : i < 8) : x.toBitVec[i] = false := by
+  rw [← BitVec.getLsbD_eq_getElem]
+  exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h hi)
+
 private theorem pair_inverse (d r : VecOperand) (hd : vr d < 16) (hr : vr r < 16)
     (dw : d.w = .w128) (rw : r.w = .w128) (ext : UInt8)
     (he : ext &&& 5 = rxb (vr d) (.reg (vr r))) :
@@ -526,8 +542,14 @@ private theorem pair_inverse (d r : VecOperand) (hd : vr d < 16) (hr : vr r < 16
   unfold rxb at he
   unfold readPair
   let m := (0xc0 : UInt8) ||| ((vr d &&& 7) <<< 3) ||| (vr r &&& 7)
-  have a : ((ext &&& 4) <<< 1) ||| ((m >>> 3) &&& 7) = vr d := by unfold m; bv_decide
-  have b : ((ext &&& 1) <<< 3) ||| (m &&& 7) = vr r := by unfold m; bv_decide
+  have a : ((ext &&& 4) <<< 1) ||| ((m >>> 3) &&& 7) = vr d := by
+    have high := congrArg (fun x : UInt8 => x.toBitVec.getLsbD 2) he
+    simp (disch := decide) [high_zero hr] at high
+    simp (disch := decide) [byte_eq, m, high_zero hd, high]
+  have b : ((ext &&& 1) <<< 3) ||| (m &&& 7) = vr r := by
+    have high := congrArg (fun x : UInt8 => x.toBitVec.getLsbD 0) he
+    simp at high
+    simp (disch := decide) [byte_eq, m, high_zero hr, high]
   unfold m at a b
   rw [a, b, xmm_inverse d dw, xmm_inverse r rw]
   rfl
@@ -537,14 +559,13 @@ private theorem vex_pair_inverse (d r : VecOperand) (hd : vr d < 16) (hr : vr r 
     readPair ((((((7 : UInt8) ^^^ rxb (vr d) (.reg (vr r))) <<< 5) ||| map) >>> 5) ^^^ 7)
       ((0xc0 : UInt8) ||| ((vr d &&& 7) <<< 3) ||| (vr r &&& 7)) = some (d, r) := by
   apply pair_inverse d r hd hr dw rw
-  unfold rxb
-  bv_decide
+  simp (disch := decide) [byte_eq, rxb, high_zero hd, high_zero hr, high_zero hm]
 
 private theorem vex_lhs_inverse (l : VecOperand) (hl : vr l < 16) (lw : l.w = .w128) :
     readXmm (((((((15 : UInt8) ^^^ vr l) <<< 3) ||| 1) >>> 3) &&& 15) ^^^ 15) = some l := by
   rw [← xmm_inverse l lw]
   congr 1
-  bv_decide
+  simp (disch := decide) [byte_eq, high_zero hl]
 
 private theorem readCrypto_inverse {op : VecPureOp} (hc : Crypto op) (h : op.valid = true) :
     readCrypto (pureVec op).bytes.data.toList = some op := by
@@ -572,7 +593,7 @@ private theorem readCrypto_inverse {op : VecPureOp} (hc : Crypto op) (h : op.val
     · have inv := pair (0x40 ||| rxb (vr d) (.reg (vr r))) (by
         change vr d < 16 at hd
         change vr r < 16 at hr
-        unfold rxb; bv_decide)
+        simp (disch := decide) [byte_eq, rxb, high_zero hd, high_zero hr])
       cases op <;> simp [pureVec, legacy, rex, he, modrm, readCrypto, readSha, inv] <;> rfl
 
 theorem crypto_roundtrip {op : VecPureOp} (hc : Crypto op) (h : op.valid = true) (sp : Int) :

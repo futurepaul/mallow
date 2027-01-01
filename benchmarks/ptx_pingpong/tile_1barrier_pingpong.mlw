@@ -1,0 +1,51 @@
+// 1D Upwind Advection-Relaxation PDE Tiled Solver — SAFE 1-barrier alternating-half ping-pong.
+//
+// Uses double-buffered shared memory ([f32; 2 * WG_SIZE]) indexed by round parity
+// half = (r & 1) << 6:
+//   - Round r writes half (r & 1), executes ONE CTA barrier, and reads half (r & 1).
+//   - Faster warps immediately enter round r+1 and write the disjoint half ((r + 1) & 1)
+//     while slower warps still finish reading half (r & 1) from round r.
+//   - Eliminates 50% of CTA barriers (256 instead of 512 per threadblock) with
+//     bit-exact identical results to tile_2barrier.mlw.
+//
+// Verdict: PASSES Lean PTX race checker via the alternating-half parity clock proof.
+target ptx;
+
+const WG_SIZE = 64;
+const DOUBLE_TILE = 128;
+const MASK = 63;
+const DOUBLE_MASK = 127;
+
+law tile_1barrier_pingpong_valid {
+  is_pow2(WG_SIZE) && DOUBLE_TILE == WG_SIZE * 2 && MASK == WG_SIZE - 1
+}
+
+gpu proc upwind_tile_1barrier_pingpong(
+  rhs: buffer<f32>,
+  out: mut buffer<f32>,
+) workgroup(WG_SIZE) {
+  shared tile: [f32; DOUBLE_TILE];
+  lease t: u32 = local_id.x;
+  lease g: u32 = global_id.x;
+
+  lease src: f32 = 0.0;
+  if u64(g) < rhs.len {
+    src = rhs[g];
+  }
+  lease rhs_scaled: f32 = 0.125 * src;
+  lease val: f32 = src;
+
+  lease r: u32 = 0;
+  while r < 256 {
+    lease half: u32 = (r & 1) << 6;
+    tile[(half + t) & DOUBLE_MASK] = val;
+    barrier();
+    lease up: f32 = tile[(half + ((t + MASK) & MASK)) & DOUBLE_MASK];
+    val = fma(0.5, up, fma(0.375, val, rhs_scaled));
+    r += 1;
+  }
+
+  if u64(g) < out.len {
+    out[g] = val;
+  }
+}

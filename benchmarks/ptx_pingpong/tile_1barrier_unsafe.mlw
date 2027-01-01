@@ -1,0 +1,47 @@
+// 1D Upwind Advection-Relaxation PDE Tiled Solver — UNSAFE 1-barrier same-half control.
+//
+// Identical to tile_2barrier.mlw except the second CTA barrier is removed while
+// still reusing the single 64-float shared buffer across consecutive rounds.
+// Faster warps entering round r+1 can overwrite tile[t] before slower warps
+// finish reading tile[(t + 63) & 63] from round r (cross-iteration write/read race).
+//
+// Verdict: MUST BE REJECTED by Lean PTX race checker with error[E0701] (write race)
+//          and emit NO .ptx artifact.
+target ptx;
+
+const WG_SIZE = 64;
+const MASK = 63;
+
+law tile_1barrier_unsafe_valid {
+  is_pow2(WG_SIZE) && MASK == WG_SIZE - 1
+}
+
+gpu proc upwind_tile_1barrier_unsafe(
+  rhs: buffer<f32>,
+  out: mut buffer<f32>,
+) workgroup(WG_SIZE) {
+  shared tile: [f32; WG_SIZE];
+  lease t: u32 = local_id.x;
+  lease g: u32 = global_id.x;
+
+  lease src: f32 = 0.0;
+  if u64(g) < rhs.len {
+    src = rhs[g];
+  }
+  lease rhs_scaled: f32 = 0.125 * src;
+  lease val: f32 = src;
+  lease up_idx: u32 = (t + MASK) & MASK;
+
+  lease r: u32 = 0;
+  while r < 256 {
+    tile[t] = val;
+    barrier();
+    lease up: f32 = tile[up_idx];
+    val = fma(0.5, up, fma(0.375, val, rhs_scaled));
+    r += 1;
+  }
+
+  if u64(g) < out.len {
+    out[g] = val;
+  }
+}

@@ -1,0 +1,53 @@
+// 1D Upwind Advection-Relaxation PDE Tiled Solver — SAFE 2-barrier single-half.
+//
+// Solves R = 256 temporal steps of the first-order upwind advection-relaxation
+// scheme (CFL = 0.5) on each 64-cell periodic tile in shared memory:
+//   u[r+1, i] = 0.5 * u[r, (i - 1) mod 64] + 0.375 * u[r, i] + 0.125 * rhs[i]
+//
+// workgroup(64) = 2 warps per CTA (warp 0: threads 0..31, warp 1: threads 32..63).
+// Threads 0 and 32 read across the warp boundary every round, so a CTA barrier
+// is required. Because a single 64-float shared buffer is reused every round,
+// TWO CTA barriers per round are required:
+//   1. After st.shared (before neighbor loads)
+//   2. After ld.shared (before the next round overwrites tile[t])
+//
+// Verdict: PASSES Lean PTX race checker.
+target ptx;
+
+const WG_SIZE = 64;
+const MASK = 63;
+
+law tile_2barrier_valid {
+  is_pow2(WG_SIZE) && MASK == WG_SIZE - 1
+}
+
+gpu proc upwind_tile_2barrier(
+  rhs: buffer<f32>,
+  out: mut buffer<f32>,
+) workgroup(WG_SIZE) {
+  shared tile: [f32; WG_SIZE];
+  lease t: u32 = local_id.x;
+  lease g: u32 = global_id.x;
+
+  lease src: f32 = 0.0;
+  if u64(g) < rhs.len {
+    src = rhs[g];
+  }
+  lease rhs_scaled: f32 = 0.125 * src;
+  lease val: f32 = src;
+  lease up_idx: u32 = (t + MASK) & MASK;
+
+  lease r: u32 = 0;
+  while r < 256 {
+    tile[t] = val;
+    barrier();
+    lease up: f32 = tile[up_idx];
+    val = fma(0.5, up, fma(0.375, val, rhs_scaled));
+    barrier();
+    r += 1;
+  }
+
+  if u64(g) < out.len {
+    out[g] = val;
+  }
+}

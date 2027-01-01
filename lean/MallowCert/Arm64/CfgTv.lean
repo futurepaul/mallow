@@ -508,6 +508,13 @@ def bankStep (cert : Cert) (a : Sym) (pc size : Nat) (store : Bool) (n : R) (off
 def toV (w : Arm64Width) := s!"\x00toV{w.bits}"
 def fromV (w : Arm64Width) := s!"\x00fromV{w.bits}"
 
+/-- A live FP literal must cross the GP/FP boundary exactly once. The
+    payload is the raw encoding, including the sign bit of negative zero.
+    Reject high bits that a W-register transfer would silently discard. -/
+def fpLiteral (w : Arm64Width) (d : Nat) (k : X) : Option (List (IrOp Op)) := do
+  guard (clip w k == k)
+  return [.const d k, .call none (toV w) [d]]
+
 -- Keep scalar operation and width in the trace without assigning a
 -- value to the result. Register copies and private spills stay silent.
 def unaryFP (w : Arm64Width) (op : FPUnary) := s!"\x00unary{w.bits}:{op.opcode}"

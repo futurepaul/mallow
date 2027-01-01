@@ -28,9 +28,13 @@ private theorem byte_cast (x : Q) : BitVec.ofNat 128 x.toNat.toUInt8.toNat = (x.
   apply BitVec.eq_of_toNat_eq
   simp [BitVec.truncate,BitVec.zeroExtend,Nat.toUInt8,UInt8.ofNat, UInt8.toNat]
 
+-- Keep units visible in byte and slot arithmetic while exposing numerals to omega.
+scoped notation "bitsPerByte" => (8 : Nat)
+scoped notation "wordBytes" => (8 : Nat)
+
 /-- A little endian load, bit by bit. Narrow loads are truncations of wide ones. -/
 theorem load_bit (f : Nat → UInt8) (p : Nat) {n : Nat} (hn : n ≤ 16) (i : Nat) :
-    (loadBytes f p n).getLsbD i = (decide (i < 8*n) && (f (p+i/8)).toNat.testBit (i%8)) := by
+    (loadBytes f p n).getLsbD i = (decide (i < bitsPerByte * n) && (f (p + i / bitsPerByte)).toNat.testBit (i % bitsPerByte)) := by
   induction n with
   | zero => simp [loadBytes]
   | succ n ih =>
@@ -39,27 +43,29 @@ theorem load_bit (f : Nat → UInt8) (p : Nat) {n : Nat} (hn : n ≤ 16) (i : Na
     unfold loadBytes at *
     rw [List.range_succ,List.foldl_append,List.foldl_cons,List.foldl_nil,BitVec.getLsbD_or,ih (by omega)]
     simp only [BitVec.getLsbD_shiftLeft,BitVec.getLsbD_ofNat]
-    by_cases lt : i < 8*n
-    · simp [lt,show i < 8*(n+1) by omega]
-    · by_cases ub : i < 8*(n+1)
-      · have q : i/8 = n := by omega
-        simp [lt,ub,show i < 128 by omega,q,show i-8*n = i%8 by omega,show i%8 < 128 by omega]
-      · simp [lt,ub,byte (i-8*n) (by omega)]
+    by_cases lt : i < bitsPerByte * n
+    · simp [lt,show i < bitsPerByte * (n+1) by omega]
+    · by_cases ub : i < bitsPerByte * (n+1)
+      · have q : i / bitsPerByte = n := by omega
+        simp [lt,ub,show i < 128 by omega,q,show i - bitsPerByte * n = i % bitsPerByte by omega,
+          show i % bitsPerByte < 128 by omega]
+      · simp [lt,ub,byte (i - bitsPerByte * n) (by omega)]
 
 theorem store_load (s : State) (pos : Nat) (v : Q) :
     loadBytes (s.store pos 16 v).bytes pos 16 = v := by
   apply BitVec.eq_of_getLsbD_eq_iff.mpr
   intro i hi
   rw [load_bit _ _ (by decide)]
-  have hb : (s.store pos 16 v).bytes (pos+i/8) = (v >>> (8*(i/8))).toNat.toUInt8 := by
-    simp [State.store,show i/8 < 16 by omega]
-  have eq := congrArg (fun x : Q => x.getLsbD (i%8)) (byte_cast (v >>> (8*(i/8))))
+  have hb : (s.store pos 16 v).bytes (pos + i / bitsPerByte) = (v >>> (bitsPerByte * (i / bitsPerByte))).toNat.toUInt8 := by
+    simp [State.store,show i / bitsPerByte < 16 by omega]
+  have eq := congrArg (fun x : Q => x.getLsbD (i % bitsPerByte)) (byte_cast (v >>> (bitsPerByte * (i / bitsPerByte))))
   simp only [BitVec.getLsbD_ofNat,BitVec.truncate,BitVec.zeroExtend,BitVec.getLsbD_setWidth,BitVec.getLsbD_ushiftRight] at eq
   rw [hb]
-  simpa [show i < 8*16 by omega,show i%8 < 128 by omega,show i%8 < 8 by omega,show 8*(i/8)+i%8 = i by omega] using eq
+  simpa [show i < bitsPerByte * 16 by omega,show i % bitsPerByte < 128 by omega,
+    show i % bitsPerByte < 8 by omega,show bitsPerByte * (i / bitsPerByte) + i % bitsPerByte = i by omega] using eq
 
 theorem word_bit (f : Nat → UInt8) (p i : Nat) :
-    (word f p).getLsbD i = (decide (i < 64) && (f (p+i/8)).toNat.testBit (i%8)) := by
+    (word f p).getLsbD i = (decide (i < 64) && (f (p + i / bitsPerByte)).toNat.testBit (i % bitsPerByte)) := by
   simp only [word,BitVec.truncate,BitVec.getLsbD_setWidth]
   rw [load_bit _ _ (by decide)]
   by_cases h : i < 64 <;> simp [h]

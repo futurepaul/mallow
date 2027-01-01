@@ -8,7 +8,7 @@ variable {p : Arm64Policy} {im : Image} {e s : State} {ν : Nat → X} {a : Abs}
 def frameAt (a : Abs) (base : R) (off : Nat) : Option Nat :=
   if base = .sp then some off else
   match a.reg base with
-  | .localAddr depth i _ d => if i = 256 ∧ depth ≤ a.depth then some (a.depth-depth+d+off) else none
+  | .localAddr depth i _ d => if i = Sym.zero ∧ depth ≤ a.depth then some (a.depth-depth+d+off) else none
   | _ => none
 
 /-- Constant offsets may address the frame or a declared caller argument. -/
@@ -60,7 +60,7 @@ theorem slot_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
   simp only [Image.access,Bool.or_eq_true,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true,List.mem_range]
   exact .inl ⟨⟨by omega,room.1⟩,room.2.2⟩
 
-def ptrOK (p : Arm64Policy) (id off n : Nat) (wr : Bool) : Bool :=
+def ptrOK (p : Arm64Policy) (id : Sym) (off n : Nat) (wr : Bool) : Bool :=
   p.ptrs.any fun l => id == l.base.id && off+n ≤ l.size && (!wr || l.write)
 
 theorem fixed_span (wf : MemWF im) (h : Holds im e ν a s) {r : Region} (hm : r ∈ im.regions)
@@ -93,16 +93,16 @@ theorem ptr_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
   exact perm (by simpa [hw] using write)
 
 /-- `x + y + n ≤ c`, shown through a bound on the difference `c - x`. -/
-def splitOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
-  x % 8 < 5 && x < diffBase && c % 8 < 5 && prove es x c 0 && prove es y (diffId c x) n
+def splitOK (es : List SymEdge) (c x y : Sym) (n : Nat) : Bool :=
+  c.canCombine x && prove es x c 0 && prove es y (Sym.diff c x) n
 
-theorem split_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y n : Nat}
+theorem split_sound {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y : Sym} {n : Nat}
     (ok : splitOK es c x y n = true) : (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat := by
-  simp only [splitOK,Bool.and_eq_true,decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨⟨klow,hlow⟩,hcount⟩,order⟩,diff⟩ := ok
+  simp only [splitOK,Bool.and_eq_true] at ok
+  obtain ⟨⟨_,order⟩,diff⟩ := ok
   have le := prove_sound h order
   have lt := prove_sound h diff
-  rw [env_diff hcount klow hlow,BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; omega)] at lt
+  rw [env_diff,BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; omega)] at lt
   rw [BitVec.toNat_add]
   have := Nat.mod_le ((env e ν x).toNat + (env e ν y).toNat) (2^64)
   omega
@@ -110,12 +110,12 @@ theorem split_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
 /-- Each way of proving a sum bound carries its own justification. -/
 structure SumRule where
   name : String
-  test : List DiffEdge → Nat → Nat → Nat → Nat → Bool
-  sound : ∀ {e : State} {ν : Nat → X} {es : List DiffEdge}, (∀ d ∈ es, d.holds (env e ν)) →
-    ∀ {c x y n : Nat}, test es c x y n = true →
+  test : List SymEdge → Sym → Sym → Sym → Nat → Bool
+  sound : ∀ {e : State} {ν : Nat → X} {es : List SymEdge}, (∀ d ∈ es, d.holds (env e ν)) →
+    ∀ {c x y : Sym} {n : Nat}, test es c x y n = true →
       (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat
 
-private theorem sum_upper {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (x y : Nat) :
+private theorem sum_upper {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (x y : Sym) :
     (env e ν x + env e ν y).toNat ≤ upper es x + upper es y := by
   rw [BitVec.toNat_add]
   exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add (upper_sound h x) (upper_sound h y))
@@ -146,14 +146,13 @@ def constants : SumRule where
 /-- A guard on the W sum applies to the X sum only when it fits in 32 bits. -/
 def wordSum : SumRule where
   name := "checked W sum"
-  test es c x y n := upper es x + upper es y < 2^32 && x % 8 < 5 && y % 8 < 5 &&
-    y < diffBase && prove es (sumId x y) c n
+  test es c x y n := upper es x + upper es y < 2^32 && x.canCombine y && prove es (Sym.sum x y) c n
   sound := by
     intro e ν es h c x y n ok
     simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
-    obtain ⟨⟨⟨⟨small,kx⟩,ky⟩,ly⟩,ok⟩ := ok
+    obtain ⟨⟨small,_⟩,ok⟩ := ok
     have le := prove_sound h ok
-    rw [env_sum kx ky ly] at le
+    rw [env_sum] at le
     have hi := Nat.lt_of_le_of_lt (sum_upper h x y) small
     have : clip .w32 (env e ν x + env e ν y) = env e ν x + env e ν y := by
       apply BitVec.eq_of_toNat_eq
@@ -178,42 +177,45 @@ end SumRule
 def sumRules : List SumRule :=
   [.difference, .swap .difference, .constants, .wordSum, .offset, .swap .offset]
 
-def sumOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
+def sumOK (es : List SymEdge) (c x y : Sym) (n : Nat) : Bool :=
   sumRules.any (·.test es c x y n)
 
-theorem sum_within {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y n : Nat}
+theorem sum_within {e : State} {ν : Nat → X} {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y : Sym} {n : Nat}
     (ok : sumOK es c x y n = true) : (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat := by
   obtain ⟨rule, _, accepted⟩ := List.any_eq_true.mp ok
   exact rule.sound h accepted
 
 -- Each pair exercises one table entry at the exact limit and one past it.
--- Difference in either order: 8 ≤ 24 and 16 + 2 ≤ (24 - 8), using symbol IDs.
-#guard sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 8 16 2
-#guard !sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 8 16 3
-#guard sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 16 8 2
-#guard !sumOK [⟨8,24,0⟩, ⟨16,diffId 24 8,2⟩] 24 16 8 3
+-- Difference in either order: x1 ≤ x3 and x2 + 2 ≤ (x3 - x1).
+#guard sumOK [⟨.reg 1,.reg 3,0⟩, ⟨.reg 2,.diff (.reg 3) (.reg 1),2⟩] (.reg 3) (.reg 1) (.reg 2) 2
+#guard !sumOK [⟨.reg 1,.reg 3,0⟩, ⟨.reg 2,.diff (.reg 3) (.reg 1),2⟩] (.reg 3) (.reg 1) (.reg 2) 3
+#guard sumOK [⟨.reg 1,.reg 3,0⟩, ⟨.reg 2,.diff (.reg 3) (.reg 1),2⟩] (.reg 3) (.reg 2) (.reg 1) 2
+#guard !sumOK [⟨.reg 1,.reg 3,0⟩, ⟨.reg 2,.diff (.reg 3) (.reg 1),2⟩] (.reg 3) (.reg 2) (.reg 1) 3
 
 -- Constant bounds: two byte symbols each have upper bound 255.
-#guard sumOK [] (constId 512) 2 10 2
-#guard !sumOK [] (constId 512) 2 10 3
+#guard sumOK [] (.const 512) (.trunc .byte (.reg 0)) (.trunc .byte (.reg 1)) 2
+#guard !sumOK [] (.const 512) (.trunc .byte (.reg 0)) (.trunc .byte (.reg 1)) 3
 
 -- W sum: adding zero to a full W register fits, adding one can wrap.
-#guard sumOK [⟨sumId 1 8,24,2⟩, ⟨8,constId 0,0⟩] 24 1 8 2
-#guard !sumOK [⟨sumId 1 8,24,2⟩, ⟨8,constId 0,0⟩] 24 1 8 3
-#guard !sumOK [⟨sumId 1 8,24,2⟩, ⟨8,constId 1,0⟩] 24 1 8 2
+#guard sumOK [⟨.sum (.trunc .u32 (.reg 0)) (.reg 1),.reg 3,2⟩, ⟨.reg 1,.const 0,0⟩]
+  (.reg 3) (.trunc .u32 (.reg 0)) (.reg 1) 2
+#guard !sumOK [⟨.sum (.trunc .u32 (.reg 0)) (.reg 1),.reg 3,2⟩, ⟨.reg 1,.const 0,0⟩]
+  (.reg 3) (.trunc .u32 (.reg 0)) (.reg 1) 3
+#guard !sumOK [⟨.sum (.trunc .u32 (.reg 0)) (.reg 1),.reg 3,2⟩, ⟨.reg 1,.const 1,0⟩]
+  (.reg 3) (.trunc .u32 (.reg 0)) (.reg 1) 2
 
 -- Bounded offset in either order: a byte consumes 255 of the 257 units.
-#guard sumOK [⟨8,24,257⟩] 24 8 2 2
-#guard !sumOK [⟨8,24,257⟩] 24 8 2 3
-#guard sumOK [⟨8,24,257⟩] 24 2 8 2
-#guard !sumOK [⟨8,24,257⟩] 24 2 8 3
+#guard sumOK [⟨.reg 1,.reg 3,257⟩] (.reg 3) (.reg 1) (.trunc .byte (.reg 0)) 2
+#guard !sumOK [⟨.reg 1,.reg 3,257⟩] (.reg 3) (.reg 1) (.trunc .byte (.reg 0)) 3
+#guard sumOK [⟨.reg 1,.reg 3,257⟩] (.reg 3) (.trunc .byte (.reg 0)) (.reg 1) 2
+#guard !sumOK [⟨.reg 1,.reg 3,257⟩] (.reg 3) (.trunc .byte (.reg 0)) (.reg 1) 3
 
 /-- Index within a slice, or below the constant extent of a pointee. -/
-def elemOK (p : Arm64Policy) (es : List DiffEdge) (b low i k d n : Nat) (wr : Bool) : Bool :=
+def elemOK (p : Arm64Policy) (es : List SymEdge) (b low i : Sym) (k d n : Nat) (wr : Bool) : Bool :=
   decide (0 < k ∧ k < 2^64) && ((p.slices.any fun l =>
     b == l.base.id && k == l.stride && (!wr || l.write) &&
     let units := Core.elements (d+n) l.stride
-    (if low == 256 then prove es i l.count.id units || splitOK es l.count.id i (constId 0) units
+    (if low == Sym.zero then prove es i l.count.id units || splitOK es l.count.id i (Sym.const 0) units
      else sumOK es l.count.id low i units)) ||
    (p.ptrs.any fun l => b == l.base.id && (!wr || l.write) &&
      (upper es low + upper es i)*k + d + n ≤ l.size))
@@ -267,8 +269,8 @@ theorem elem_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     exact perm (by simpa [hw] using write)
 
 /-- A constant offset from the start of a slice, below a proven length. -/
-def headOK (p : Arm64Policy) (es : List DiffEdge) (b d n : Nat) (wr : Bool) : Bool :=
-  p.slices.any fun l => b == l.base.id && elemOK p es b 256 (constId 0) l.stride d n wr
+def headOK (p : Arm64Policy) (es : List SymEdge) (b : Sym) (d n : Nat) (wr : Bool) : Bool :=
+  p.slices.any fun l => b == l.base.id && elemOK p es b Sym.zero (Sym.const 0) l.stride d n wr
 
 theorem head_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
     {b d n wr} {x : X} (hx : x = env e ν b + BitVec.ofNat 64 d)
@@ -392,14 +394,14 @@ theorem scaled_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
   simp [address,guard,nb,good.1,hi]
 
 /-- An index register as a sum of two symbols and a constant. -/
-def indexParts : Value → Option (Nat × Nat × Nat)
-  | .ref i => some (256,i,0)
-  | .lit c => some (256,constId c.toNat,0)
-  | .plus i j => some (256,i,j.toNat)
-  | .addr low 256 i 1 d => some (low,i,d)
+def indexParts : Value → Option (Sym × Sym × Nat)
+  | .ref i => some (Sym.zero,i,0)
+  | .lit c => some (Sym.zero,Sym.const c.toNat,0)
+  | .plus i j => some (Sym.zero,i,j.toNat)
+  | .addr low Sym.zero i 1 d => some (low,i,d)
   | _ => none
 
-theorem indexParts_sound {v : Value} {x : X} (hv : v.den im (env e ν) x) {low i j : Nat}
+theorem indexParts_sound {v : Value} {x : X} (hv : v.den im (env e ν) x) {low i : Sym} {j : Nat}
     (ok : indexParts v = some (low,i,j)) : x = env e ν low + env e ν i + BitVec.ofNat 64 j := by
   unfold indexParts at ok
   split at ok <;> simp only [Option.some.injEq,Prod.mk.injEq,reduceCtorEq] at ok
@@ -417,11 +419,11 @@ def placeIndex (p : Arm64Policy) (a : Abs) (base m : R) (k n : Nat) (wr : Bool) 
   | some (low,i,j) =>
     match a.reg base with
     | .ref b => if elemOK p a.edges b low i k (j*k) n wr then some .region else none
-    | .dataAddr name 256 0 0 => if (p.globals.any fun l =>
+    | .dataAddr name Sym.zero 0 0 => if (p.globals.any fun l =>
         name == l.name && (upper a.edges low + upper a.edges i + j)*k + n ≤ l.size && (!wr || l.write)) = true then some .region else none
-    | .localAddr depth 256 0 d =>
+    | .localAddr depth Sym.zero 0 d =>
       let size := (upper a.edges i + j)*k + n
-      if low = 256 ∧ depth = a.depth ∧ d+size ≤ a.locals ∧ (wr = true ∨ hasInit a d size = true) then
+      if low = Sym.zero ∧ depth = a.depth ∧ d+size ≤ a.locals ∧ (wr = true ∨ hasInit a d size = true) then
         some (.range d (d+size)) else none
     | _ => none
 
@@ -523,15 +525,15 @@ theorem index_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
 
 /-- The word at a frame slot, or the projection of a caller argument. -/
 def loadVal (a : Abs) (pl : Place) (n : Nat) (sx : Bool) : Value :=
-  let rest : Value := if n < 8 then .bits ⟨0,BitVec.ofNat 64 (2^(8*n)-1)⟩ .unknown else .top
+  let rest : Value := if n < 8 then .bits ⟨0,BitVec.ofNat 64 (2^(bitsPerByte * n)-1)⟩ .unknown else .top
   if sx then .signedWord else
   match pl with
   | .slot o =>
     if n = 8 ∧ (a.mem.lookup o).isSome then (a.mem.lookup o).getD .top else
-    if a.depth ≤ o ∧ o < a.depth + 960 then
-      let id := 8*(64+(o-a.depth))
-      if n = 8 then .ref id else if n = 4 then .ref (id+1) else if n = 2 then .ref (id+3) else
-      if n = 1 then .ref (id+2) else rest
+    if a.depth ≤ o ∧ o < a.depth + callerLimit then
+      let id := Sym.caller (o-a.depth)
+      if n = 8 then .ref id else if n = 4 then .ref (.trunc .u32 id) else if n = 2 then .ref (.trunc .u16 id) else
+      if n = 1 then .ref (.trunc .byte id) else rest
     else rest
   | _ => rest
 
@@ -554,21 +556,21 @@ private theorem mask_bit (k i : Nat) (hi : i < 64) :
   simp [hi]
 
 theorem load_mask {f g : Nat → UInt8} {p n : Nat} (hn : n ≤ 8) (same : ∀ i < n, f (p+i) = g (p+i)) :
-    (loadBytes f p n).truncate 64 = word g p &&& BitVec.ofNat 64 (2^(8*n)-1) := by
+    (loadBytes f p n).truncate 64 = word g p &&& BitVec.ofNat 64 (2^(bitsPerByte * n)-1) := by
   apply BitVec.eq_of_getLsbD_eq_iff.mpr
   intro i hi
   rw [BitVec.getLsbD_and,word_bit,mask_bit _ _ hi]
   simp only [BitVec.truncate,BitVec.getLsbD_setWidth]
   rw [load_bit _ _ (by omega)]
-  by_cases lt : i < 8*n
-  · rw [same (i/8) (by omega)]; simp [hi,lt]
+  by_cases lt : i < bitsPerByte * n
+  · rw [same (i / bitsPerByte) (by omega)]; simp [hi,lt]
   · simp [lt]
 
 theorem loadVal_sound (h : Holds im e ν a s) {pos n pl}
     (hs : Span im a s pos n false pl) (hn : n ≤ 8) :
     Value.den im (env e ν) ((s.load pos n).truncate 64) (loadVal a pl n false) := by
   have rest : Value.den im (env e ν) ((s.load pos n).truncate 64)
-      (if n < 8 then .bits ⟨0,BitVec.ofNat 64 (2^(8*n)-1)⟩ .unknown else .top) := by
+      (if n < 8 then .bits ⟨0,BitVec.ofNat 64 (2^(bitsPerByte * n)-1)⟩ .unknown else .top) := by
     split
     · rw [State.load,load_mask hn (g := s.bytes) (fun _ _ => rfl)]
       refine ⟨⟨by simp [BitVec.le_def],?_⟩,?_⟩
@@ -592,23 +594,22 @@ theorem loadVal_sound (h : Holds im e ν a s) {pos n pl}
     · rename_i good
       have dep := h.depth
       have eqd : s.sp.toNat + a.depth = e.sp.toNat := by unfold Abs.depth; omega
-      have loc : env e ν (8*(64+(o-a.depth))) = word e.bytes (s.sp.toNat+o) := by
+      have loc : env e ν (Sym.caller (o-a.depth)) = word e.bytes (s.sp.toNat+o) := by
         have := env_loc e ν (l := .stack (o-a.depth)) (by unfold Loc.ok; omega)
         rw [Loc.id] at this
         rw [this,Loc.read,show e.sp.toNat+(o-a.depth) = s.sp.toNat+o by omega]
       have masked := load_mask (f := s.bytes) (g := e.bytes) (p := s.sp.toNat+o) hn
         (fun i hi' => (h.caller _ (by omega) (by omega)).1)
-      have kind {k : Nat} (hk : k < 4) := env_kind e ν (i := 8*(64+(o-a.depth))) (k := k) (by omega) hk
       split
       · subst n
         rw [Value.den,loc,State.load,masked]
         exact BitVec.and_allOnes
       split
-      · subst n; rw [Value.den,kind (by decide),loc,State.load,masked]; rfl
+      · subst n; rw [Value.den,env_kind,loc,State.load,masked]; rfl
       split
-      · subst n; rw [Value.den,kind (by decide),loc,State.load,masked]; rfl
+      · subst n; rw [Value.den,env_kind,loc,State.load,masked]; rfl
       split
-      · subst n; rw [Value.den,kind (by decide),loc,State.load,masked]; rfl
+      · subst n; rw [Value.den,env_kind,loc,State.load,masked]; rfl
       · exact rest
     · exact rest
   · exact rest

@@ -8,23 +8,27 @@ def width : Arm64Width → Width | .w32 => .w32 | .w64 => .w64
 
 /-- Declared bounds of an entry register say more than guards only when they
     say anything at all. -/
-def Value.range (p : Arm64Policy) (es : List DiffEdge) : Value → Interval × Tnum
-  | .ref i => if (i%8 = 0 ∧ i/8 < 31) ∧ p.bounds (i/8) ≠ (.full,.unknown) then p.bounds (i/8) else
-      (⟨BitVec.ofNat 64 (min (lower es i) (2^64-1)),BitVec.ofNat 64 (min (upper es i) (2^64-1))⟩,.unknown)
+def Value.range (p : Arm64Policy) (es : List SymEdge) : Value → Interval × Tnum
+  | .ref i =>
+      let bounds : Interval × Tnum := (⟨BitVec.ofNat 64 (min (lower es i) (2^64-1)),
+        BitVec.ofNat 64 (min (upper es i) (2^64-1))⟩,.unknown)
+      match i.entryReg? with
+      | some r => if p.bounds r.val ≠ (.full,.unknown) then p.bounds r.val else bounds
+      | none => bounds
   | .lit k => (.singleton k,.const k)
   | .bits iv tn => (iv,tn)
   | .plus i k => if upper es i + k.toNat < 2^64 then
       (⟨BitVec.ofNat 64 (lower es i + k.toNat),BitVec.ofNat 64 (upper es i + k.toNat)⟩,.unknown) else (.full,.unknown)
   | _ => (.full,.unknown)
 
-def rangeExcludes (p : Arm64Policy) (es : List DiffEdge) (v : Value) (w : Arm64Width) (k : X) : Bool :=
+def rangeExcludes (p : Arm64Policy) (es : List SymEdge) (v : Value) (w : Arm64Width) (k : X) : Bool :=
   let (iv,tn) := v.range p es
   (k &&& ~~~tn.mask) != clip w tn.val ||
     (iv.hi ≤ (width w).mask64 && (k < iv.lo || iv.hi < k)) ||
     (k == 0 && match v with
       -- learn omits redundant edges. A chain 0 < w < s can therefore
       -- discharge the test even when lower (direct edges only) returns 0.
-      | .ref i => prove es (constId 0) i 1 && (w == .w64 || upper es i < 2^32)
+      | .ref i => prove es (Sym.const 0) i 1 && (w == .w64 || upper es i < 2^32)
       | _ => false)
 
 private theorem clip_small {w : Arm64Width} {x : X} (h : w = .w64 ∨ x.toNat < 2^32) : clip w x = x := by
@@ -47,16 +51,18 @@ theorem rangeExclude_sound (he : Entry p im e) (h : Holds im e ν a s) {v : Valu
       simp [Interval.full,Interval.contains,BitVec.le_def]; omega
     cases v <;> simp only [Value.den,Value.range] at hv ⊢ <;> try assumption
     · rename_i i
+      subst x
+      have lo := lower_sound h.edges i
+      have hi := upper_sound h.edges i
+      have lt := (env e ν i).isLt
       split
-      · rename_i hi
-        replace hi := hi.1
-        rw [hv,show i = 8*(i/8) by omega,env_atom]
-        simpa [atom,hi.2,show 8*(i/8)/8 = i/8 by omega] using he.bounds (i/8) hi.2
-      · subst x
-        have lo := lower_sound h.edges i
-        have hi := upper_sound h.edges i
-        have lt := (env e ν i).isLt
-        refine ⟨⟨?_,?_⟩,unk⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat] <;> omega
+      · rename_i r hr
+        split
+        · unfold Sym.entryReg? at hr
+          split at hr <;> cases hr
+          exact he.bounds _ (Fin.isLt _)
+        · refine ⟨⟨?_,?_⟩,unk⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat] <;> omega
+      · refine ⟨⟨?_,?_⟩,unk⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat] <;> omega
     · subst x; simp [Interval.singleton,Interval.contains,Tnum.const,Tnum.contains]; exact BitVec.and_allOnes
     · rename_i i k
       split
@@ -102,7 +108,7 @@ theorem rangeExclude_sound (he : Entry p im e) (h : Holds im e ν a s) {v : Valu
 /-- Reconstruct a compared X value from the low word only if it is
     sign-extended, either by construction or by its proven range. -/
 private theorem signed_clip {i w} (h : Holds im e ν a s)
-    (ok : w = Arm64Width.w64 ∨ i%8 = 7 ∨ 2^64-2^31 ≤ lower a.edges i) :
+    (ok : w = Arm64Width.w64 ∨ i.isSxtw = true ∨ 2^64-2^31 ≤ lower a.edges i) :
     signed w (clip w (env e ν i)) = env e ν i := by
   cases w
   · have hi : (env e ν i).toNat < 2^31 ∨ 2^64-2^31 ≤ (env e ν i).toNat := by
@@ -123,13 +129,13 @@ private theorem signed_clip {i w} (h : Holds im e ν a s)
 
 /-- An interior hole (notably INT_MIN) is represented by a nonzero
     modular difference. No signed comparison is inferred from raw W bits. -/
-def excludes (p : Arm64Policy) (es : List DiffEdge) (v : Value) (w : Arm64Width) (k : X) : Bool :=
+def excludes (p : Arm64Policy) (es : List SymEdge) (v : Value) (w : Arm64Width) (k : X) : Bool :=
   rangeExcludes p es v w k || match v with
     | .ref i =>
       let x := (signed w k).toNat
-      (w == .w64 || i%8 == 7 || 2^64-2^31 ≤ lower es i) &&
+      (w == .w64 || i.isSxtw || 2^64-2^31 ≤ lower es i) &&
         (x < lower es i || upper es i < x ||
-         ((i%8 < 5 || i%8 == 7) && i < diffBase && 0 < lower es (diffId (constId x) i)))
+         (i.canExclude && 0 < lower es (Sym.diff (Sym.const x) i)))
     | _ => false
 
 theorem exclude_sound (he : Entry p im e) (h : Holds im e ν a s) {v : Value} {x k w}
@@ -144,11 +150,11 @@ theorem exclude_sound (he : Entry p im e) (h : Holds im e ν a s) {v : Value} {x
   simp only [Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,decide_eq_true_eq] at more
   obtain ⟨valid,more⟩ := more
   rw [signed_clip h (or_assoc.mp valid)] at more
-  rcases more with (lo | hi) | ⟨⟨kind,small⟩,nz⟩
+  rcases more with (lo | hi) | ⟨_,nz⟩
   · exact Nat.not_lt_of_ge (lower_sound h.edges i) lo
   · exact Nat.not_lt_of_ge (upper_sound h.edges i) hi
   · have pos := Nat.lt_of_lt_of_le nz (lower_sound h.edges _)
-    rw [env_plain_diff (by unfold constId; omega) kind small,env_const] at pos
+    rw [env_plain_diff,env_const] at pos
     simp at pos
 
 def minInt (w : Arm64Width) : X := 1 <<< (w.bits - 1)
@@ -180,20 +186,20 @@ theorem div_sound (he : Entry p im e) (h : Holds im e ν a s)
 /-- v + (w << shift), where v is the base and w the index. -/
 def sumVal (v w : Value) (shift : Nat) : Value :=
   match v,w with
-  | .ref i,.ref l => .addr i 256 l (2^shift) 0
-  | .ref i,.addr low 256 l 1 0 => .addr i low l (2^shift) 0
-  | .ref i,.plus l k => .addr i 256 l (2^shift) (k <<< shift).toNat
-  | .plus i k,.ref l => .addr i 256 l (2^shift) k.toNat
-  | .addr b 256 l m d,.ref i => if m = 2^shift then .addr b l i m d else .top
+  | .ref i,.ref l => .addr i Sym.zero l (2^shift) 0
+  | .ref i,.addr low Sym.zero l 1 0 => .addr i low l (2^shift) 0
+  | .ref i,.plus l k => .addr i Sym.zero l (2^shift) (k <<< shift).toNat
+  | .plus i k,.ref l => .addr i Sym.zero l (2^shift) k.toNat
+  | .addr b Sym.zero l m d,.ref i => if m = 2^shift then .addr b l i m d else .top
   | .lit k,.ref i => if shift = 0 then .plus i k else .top
   | .addr b l i m d,.lit k => .addr b l i m (d + (k <<< shift).toNat)
   | .ref i,.lit k => .plus i (k <<< shift)
   | .plus i k,.lit l => .plus i (k + (l <<< shift))
   | .lit k,.lit l => .lit (k + (l <<< shift))
-  | .localAddr d 256 0 0,.ref i => .localAddr d i shift 0
-  | .localAddr d 256 0 0,.lit k => .localAddr d (constId k.toNat) shift 0
-  | .dataAddr g 256 0 0,.ref i => .dataAddr g i shift 0
-  | .dataAddr g 256 0 0,.lit k => .dataAddr g (constId k.toNat) shift 0
+  | .localAddr d Sym.zero 0 0,.ref i => .localAddr d i shift 0
+  | .localAddr d Sym.zero 0 0,.lit k => .localAddr d (Sym.const k.toNat) shift 0
+  | .dataAddr g Sym.zero 0 0,.ref i => .dataAddr g i shift 0
+  | .dataAddr g Sym.zero 0 0,.lit k => .dataAddr g (Sym.const k.toNat) shift 0
   | _,_ => .top
 
 theorem sum_sound {v w : Value} {x y : X}
@@ -232,10 +238,10 @@ def maddVal (sub : Bool) (w : Arm64Width) (x y z : Value) : Value :=
     | .derived .quotient i j,.ref m,.ref n => if i = n ∧ j = m then .derived .remainder i j else .top
     | _,_,_ => .top
   | false,.w64 => match x,y,z with
-    | .ref i,.lit k,.ref b => .addr b 256 i k.toNat 0
-    | .plus i j,.lit k,.ref b => .addr b 256 i k.toNat (j*k).toNat
-    | .ref i,.lit k,.plus b d => .addr b 256 i k.toNat d.toNat
-    | .addr low 256 i 1 0,.lit k,.ref b => .addr b low i k.toNat 0
+    | .ref i,.lit k,.ref b => .addr b Sym.zero i k.toNat 0
+    | .plus i j,.lit k,.ref b => .addr b Sym.zero i k.toNat (j*k).toNat
+    | .ref i,.lit k,.plus b d => .addr b Sym.zero i k.toNat d.toNat
+    | .addr low Sym.zero i 1 0,.lit k,.ref b => .addr b low i k.toNat 0
     | .lit i,.lit k,.ref b => .plus b (i*k)
     | _,_,_ => .top
   | _,_ => .top
@@ -271,7 +277,7 @@ theorem madd_sound {v w u : Value} {x y z : X}
 
 def subVal (a b : Value) : Value :=
   match a,b with
-  | .ref hi,.ref lo => if hi%8 < 5 ∧ lo%8 < 5 ∧ lo < diffBase then .ref (diffId hi lo) else .top
+  | .ref hi,.ref lo => if hi.canCombine lo then .ref (Sym.diff hi lo) else .top
   | .lit x,.lit y => .lit (x-y)
   | .ref i,.lit k => .plus i (-k)
   | .plus i k,.lit l => .plus i (k-l)
@@ -283,8 +289,7 @@ theorem sub_sound {v w : Value} {x y : X}
   unfold subVal
   split
   · split
-    · rename_i h
-      simp [Value.den,env_diff h.1 h.2.1 h.2.2] at hv hw ⊢
+    · simp [Value.den,env_diff] at hv hw ⊢
       rw [hv,hw]
     · trivial
   all_goals simp only [Value.den] at hv hw ⊢; try grind
@@ -292,7 +297,7 @@ theorem sub_sound {v w : Value} {x y : X}
 /-- Unsigned range up to a constant. -/
 def below (k : X) : Value := .bits ⟨0,k⟩ .unknown
 
-theorem below_sound {x k : X} (h : x.toNat ≤ k.toNat) (ρ : Nat → X) : (below k).den im ρ x := by
+theorem below_sound {x k : X} (h : x.toNat ≤ k.toNat) (ρ : Sym → X) : (below k).den im ρ x := by
   refine ⟨⟨by simp [BitVec.le_def],h⟩,?_⟩
   change x &&& ~~~(BitVec.allOnes 64) = 0
   simp
@@ -333,7 +338,7 @@ private theorem clip_and (w : Arm64Width) (x y : X) :
   · exact Nat.and_le_left
 
 /-- Every write to a W register clears the upper half. -/
-theorem word_sound (r : X) (ρ : Nat → X) : Value.den im ρ (clip .w32 r) (.bits .u32Any .u32Any) := by
+theorem word_sound (r : X) (ρ : Sym → X) : Value.den im ρ (clip .w32 r) (.bits .u32Any .u32Any) := by
   refine ⟨⟨Nat.zero_le _,?_⟩,?_⟩
   · change (r &&& 0xffffffff#64).toNat ≤ (0xffffffff#64).toNat
     rw [BitVec.toNat_and]
@@ -408,14 +413,14 @@ theorem alu_sound {v z : Value} {x y : X}
         exact Nat.div_le_div_right (by have := x.isLt; omega)
       · trivial
 
-def compare (x y : Value) : Option (Nat × X × Nat) :=
+def compare (x y : Value) : Option (Sym × X × Sym) :=
   match x,y with
-  | .ref i,.lit k => some (i,0,constId k.toNat)
+  | .ref i,.lit k => some (i,0,Sym.const k.toNat)
   | .ref i,.ref l => some (i,0,l)
   | .plus i k,.ref l => some (i,k,l)
-  | .plus i k,.lit l => some (i,k,constId l.toNat)
-  | .lit k,.ref l => some (constId k.toNat,0,l)
-  | .lit k,.lit l => some (constId k.toNat,0,constId l.toNat)
+  | .plus i k,.lit l => some (i,k,Sym.const l.toNat)
+  | .lit k,.ref l => some (Sym.const k.toNat,0,l)
+  | .lit k,.lit l => some (Sym.const k.toNat,0,Sym.const l.toNat)
   | _,_ => none
 
 theorem cmp_sound {v z : Value} {x y : X}
@@ -518,22 +523,20 @@ def inverse : Arm64Cond → Arm64Cond
 theorem inverse_holds (f : NZCV) (c : Arm64Cond) : f.holds (inverse c) = !f.holds c := by
   cases c <;> simp [inverse,NZCV.holds] <;> cases f.n <;> cases f.v <;> cases f.z <;> rfl
 
-theorem Holds.addEdge (h : Holds im e ν a s) {d : DiffEdge} (hd : d.holds (env e ν)) :
+theorem Holds.addEdge (h : Holds im e ν a s) {d : SymEdge} (hd : d.holds (env e ν)) :
     Holds im e ν {a with edges := d :: a.edges} s :=
   {h with edges := fun _ hm => (List.mem_cons.mp hm).elim (· ▸ hd) (h.edges _)}
 
 /-- Keep only facts that do not already follow. A lower bound of a remaining
     length hi-lo also bounds lo below hi once the difference cannot wrap. -/
-def learn (a : Abs) (d : DiffEdge) : Abs :=
+def learn (a : Abs) (d : SymEdge) : Abs :=
   let a := if prove a.edges d.lhs d.rhs d.offset then a else {a with edges := d :: a.edges}
-  let hi := d.rhs/8/diffBase
-  let lo := d.rhs/8%diffBase
-  match cval d.lhs with
-  | some c => if d.rhs%8 = 5 ∧ d.rhs = diffId hi lo ∧ hi%8 < 5 ∧ lo%8 < 5 ∧ lo < diffBase ∧ prove a.edges lo hi 0 = true then
+  match cval d.lhs, d.rhs with
+  | some c, .diff hi lo => if hi.canCombine lo ∧ prove a.edges lo hi 0 = true then
       {a with edges := ⟨lo,hi,c+d.offset⟩ :: a.edges} else a
-  | none => a
+  | _, _ => a
 
-theorem learn_sound (h : Holds im e ν a s) {d : DiffEdge} (hd : d.holds (env e ν)) :
+theorem learn_sound (h : Holds im e ν a s) {d : SymEdge} (hd : d.holds (env e ν)) :
     Holds im e ν (learn a d) s := by
   unfold learn
   have mid : Holds im e ν (if prove a.edges d.lhs d.rhs d.offset then a else {a with edges := d :: a.edges}) s := by
@@ -543,15 +546,15 @@ theorem learn_sound (h : Holds im e ν a s) {d : DiffEdge} (hd : d.holds (env e 
   generalize (if prove a.edges d.lhs d.rhs d.offset then a else {a with edges := d :: a.edges}) = b at mid ⊢
   dsimp only
   split
-  · rename_i c hc
+  · rename_i c hi lo hc eq
     split
     · rename_i ok
-      obtain ⟨_,eq,hh,hl,lim,ord⟩ := ok
+      obtain ⟨_,ord⟩ := ok
       have le := prove_sound mid.edges ord
       apply mid.addEdge
-      unfold DiffEdge.holds at hd ⊢
+      unfold SymEdge.holds at hd ⊢
       dsimp only
-      rw [cval_sound e ν hc,eq,env_diff hh hl lim,BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; omega)] at hd
+      rw [cval_sound e ν hc,eq,env_diff,BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; omega)] at hd
       omega
     · exact mid
   · exact mid
@@ -568,13 +571,12 @@ theorem alu_addW (x y : X) : aluResult .w32 x y .add = clip .w32 (x+y) := by
   omega
 
 /-- A successful range check also gives the *untruncated* sum. -/
-theorem sumId_exact (h : Holds im e ν a s) {i j : Nat}
-    (hi : i%8 < 5) (hj : j%8 < 5) (hb : j < diffBase)
+theorem sumId_exact (h : Holds im e ν a s) {i j : Sym}
     (small : upper a.edges i + upper a.edges j < 2^32) :
-    (env e ν (sumId i j)).toNat = (env e ν i).toNat + (env e ν j).toNat := by
+    (env e ν (Sym.sum i j)).toNat = (env e ν i).toNat + (env e ν j).toNat := by
   have := upper_sound h.edges i
   have := upper_sound h.edges j
-  rw [env_sum hi hj hb,clip_small (.inr (by rw [BitVec.toNat_add]; omega)),
+  rw [env_sum,clip_small (.inr (by rw [BitVec.toNat_add]; omega)),
     BitVec.toNat_add,Nat.mod_eq_of_lt (by omega)]
 
 /-- Keep the same symbol across a guard and a recomputed index. Only
@@ -582,10 +584,10 @@ theorem sumId_exact (h : Holds im e ν a s) {i j : Nat}
 def putAddW (a : Abs) (d : R) (x y : Value) : Option Abs :=
   match x,y with
   | .ref i,.ref j =>
-    if i%8 < 5 ∧ j%8 < 5 ∧ j < diffBase then
+    if i.canCombine j then
       let hi := upper a.edges i + upper a.edges j
-      let b := if hi < 2^32 then learn a ⟨sumId i j,constId hi,0⟩ else a
-      put b d (.ref (sumId i j))
+      let b := if hi < 2^32 then learn a ⟨Sym.sum i j,Sym.const hi,0⟩ else a
+      put b d (.ref (Sym.sum i j))
     else put a d (.bits .u32Any .u32Any)
   | .ref i,.lit k | .lit k,.ref i =>
     if upper a.edges i + k.toNat < 2^32 then put a d (.plus i k) else put a d (.bits .u32Any .u32Any)
@@ -598,19 +600,17 @@ theorem putAddW_sound (h : Holds im e ν a s) {x y : X} {v z : Value} {d b}
   split at ok
   · rename_i i j
     split at ok
-    · rename_i good
-      obtain ⟨hi,hj,hb⟩ := good
-      rw [Value.den] at hx hy
-      rw [hx,hy,← env_sum hi hj hb]
+    · rw [Value.den] at hx hy
+      rw [hx,hy,← env_sum e ν i j]
       dsimp only at ok
       split at ok
       · rename_i small
-        refine (learn_sound h ?_).putX (v := .ref (sumId i j)) rfl ok
-        rw [DiffEdge.holds]
+        refine (learn_sound h ?_).putX (v := .ref (Sym.sum i j)) rfl ok
+        rw [SymEdge.holds]
         dsimp only
-        rw [sumId_exact h hi hj hb small,env_const,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega)]
+        rw [sumId_exact h small,env_const,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega)]
         simpa using Nat.add_le_add (upper_sound h.edges i) (upper_sound h.edges j)
-      · exact h.putX (v := .ref (sumId i j)) rfl ok
+      · exact h.putX (v := .ref (Sym.sum i j)) rfl ok
     · exact h.putX (word_sound _ _) ok
   · rename_i i k
     split at ok
@@ -633,7 +633,7 @@ theorem putAddW_sound (h : Holds im e ν a s) {x y : X} {v z : Value} {d b}
   · exact h.putX (word_sound _ _) ok
 
 /-- An addition that cannot wrap: from its bound, or below a slice length. -/
-def noWrap (p : Arm64Policy) (es : List DiffEdge) (i : Nat) (k : X) : Bool :=
+def noWrap (p : Arm64Policy) (es : List SymEdge) (i : Sym) (k : X) : Bool :=
   k == 0 || upper es i + k.toNat < 2^64 ||
     (k.toNat < 2^63 && p.slices.any fun sl => prove es i sl.count.id 0)
 
@@ -650,22 +650,22 @@ theorem noWrap_sound (he : Entry p im e) (h : Holds im e ν a s) {i k}
 
 /-- A signed maximum with a nonnegative operand is bounded by the
     positive half of the source width, also after a loop join. -/
-def positiveCap (es : List DiffEdge) (i : Nat) : Nat :=
-  if i%8 = 0 ∧ prove es i (i+7) 0 ∧ prove es (i+7) i 0 then nonnegCap (i+7) else nonnegCap i
+def positiveCap (es : List SymEdge) (i : Sym) : Nat :=
+  if i.isFull ∧ prove es i (.sxtw i) 0 ∧ prove es (.sxtw i) i 0 then nonnegCap (.sxtw i) else nonnegCap i
 
-theorem positiveCap_sound (h : Holds im e ν a s) {i : Nat}
+theorem positiveCap_sound (h : Holds im e ν a s) {i : Sym}
     (lt : (env e ν i).toNat < 2^63) : (env e ν i).toNat ≤ positiveCap a.edges i := by
   unfold positiveCap
   split
   · rename_i ok
     have := prove_sound h.edges ok.2.1
     have := prove_sound h.edges ok.2.2
-    rw [show (env e ν i).toNat = (env e ν (i+7)).toNat by omega]
+    rw [show (env e ν i).toNat = (env e ν (.sxtw i)).toNat by omega]
     exact nonnegCap_sound (by omega)
   · exact nonnegCap_sound lt
 
 /-- Refine by a comparison known to hold. -/
-def assume (p : Arm64Policy) (a : Abs) (cmp : Option (Nat × X × Nat)) (c : Arm64Cond) : Abs :=
+def assume (p : Arm64Policy) (a : Abs) (cmp : Option (Sym × X × Sym)) (c : Arm64Cond) : Abs :=
   match cmp with
   | none => a
   | some (i,k,l) =>
@@ -676,15 +676,15 @@ def assume (p : Arm64Policy) (a : Abs) (cmp : Option (Nat × X × Nat)) (c : Arm
     else if c = .eq then learn (learn a ⟨l,i,0⟩) ⟨i,l,0⟩
     else if c = .ne then
       if prove a.edges i l 0 then learn a ⟨i,l,1⟩ else if prove a.edges l i 0 then learn a ⟨l,i,1⟩
-      else if l%8 = 4 ∧ (i%8 < 5 ∨ i%8 = 7) ∧ i < diffBase then
-        learn a ⟨constId 0,diffId l i,1⟩ else a
+      else if l.isConst ∧ i.canExclude then
+        learn a ⟨Sym.const 0,Sym.diff l i,1⟩ else a
     else if c = .lt ∨ c = .le then
-      if upper a.edges i < 2^63 then learn (learn a ⟨i,l,if c = .lt then 1 else 0⟩) ⟨l,constId (positiveCap a.edges l),0⟩
+      if upper a.edges i < 2^63 then learn (learn a ⟨i,l,if c = .lt then 1 else 0⟩) ⟨l,Sym.const (positiveCap a.edges l),0⟩
       else if 2^63 ≤ lower a.edges l then
-        learn (learn a ⟨constId (negativeFloor i),i,0⟩) ⟨i,l,if c = .lt then 1 else 0⟩
-      else if c = .lt ∧ upper a.edges l = 0 then learn a ⟨constId (negativeFloor i),i,0⟩ else a
+        learn (learn a ⟨Sym.const (negativeFloor i),i,0⟩) ⟨i,l,if c = .lt then 1 else 0⟩
+      else if c = .lt ∧ upper a.edges l = 0 then learn a ⟨Sym.const (negativeFloor i),i,0⟩ else a
     else if c = .gt ∨ c = .ge then
-      if upper a.edges l < 2^63 then learn (learn a ⟨l,i,if c = .gt then 1 else 0⟩) ⟨i,constId (positiveCap a.edges i),0⟩ else a
+      if upper a.edges l < 2^63 then learn (learn a ⟨l,i,if c = .gt then 1 else 0⟩) ⟨i,Sym.const (positiveCap a.edges i),0⟩ else a
     else a
 
 theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
@@ -702,7 +702,7 @@ theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
     · rename_i nw
       have cmp := unsigned_cmp lt t
       rw [BitVec.toNat_add,Nat.mod_eq_of_lt (noWrap_sound he h nw)] at cmp
-      exact learn_sound h (by simpa [DiffEdge.holds,Nat.add_assoc] using cmp)
+      exact learn_sound h (by simpa [SymEdge.holds,Nat.add_assoc] using cmp)
     · exact h
   split
   · exact h
@@ -715,23 +715,21 @@ theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
   split
   · subst c
     have eq := equal_cmp t
-    exact learn_sound (learn_sound h (by simp [DiffEdge.holds,eq])) (by simp [DiffEdge.holds,eq])
+    exact learn_sound (learn_sound h (by simp [SymEdge.holds,eq])) (by simp [SymEdge.holds,eq])
   split
   · subst c
     have ne : (env e ν i).toNat ≠ (env e ν l).toNat := fun eq => unequal_cmp t (BitVec.eq_of_toNat_eq eq)
     split
     · rename_i le
       have := prove_sound h.edges le
-      exact learn_sound h (by simp only [DiffEdge.holds]; omega)
+      exact learn_sound h (by simp only [SymEdge.holds]; omega)
     split
     · rename_i le
       have := prove_sound h.edges le
-      exact learn_sound h (by simp only [DiffEdge.holds]; omega)
+      exact learn_sound h (by simp only [SymEdge.holds]; omega)
     split
-    · rename_i ok
-      obtain ⟨hl,hi,small⟩ := ok
-      apply learn_sound h
-      simp only [DiffEdge.holds,env_const,env_plain_diff (show l%8 < 5 by omega) hi small]
+    · apply learn_sound h
+      simp only [SymEdge.holds,env_const,env_plain_diff]
       have nz : (env e ν l - env e ν i).toNat ≠ 0 := by
         intro eq
         have eq := BitVec.sub_eq_iff_eq_add.mp (show env e ν l - env e ν i = 0 from BitVec.eq_of_toNat_eq eq)
@@ -739,11 +737,11 @@ theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
       simp; omega
     · exact h
   have floor (neg : 2^63 ≤ (env e ν i).toNat) :
-      DiffEdge.holds (env e ν) ⟨constId (negativeFloor i),i,0⟩ := by
-    simp only [DiffEdge.holds,env_const,BitVec.toNat_ofNat,Nat.add_zero]
+      SymEdge.holds (env e ν) ⟨Sym.const (negativeFloor i),i,0⟩ := by
+    simp only [SymEdge.holds,env_const,BitVec.toNat_ofNat,Nat.add_zero]
     exact Nat.le_trans (Nat.mod_le ..) (negativeFloor_sound neg)
-  have cap {j : Nat} (hy : (env e ν j).toNat < 2^63) :
-      (env e ν j).toNat + 0 ≤ (env e ν (constId (positiveCap a.edges j))).toNat := by
+  have cap {j : Sym} (hy : (env e ν j).toNat < 2^63) :
+      (env e ν j).toNat + 0 ≤ (env e ν (Sym.const (positiveCap a.edges j))).toNat := by
     rw [env_const,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by unfold positiveCap nonnegCap; split <;> split <;> omega)]
     exact positiveCap_sound h hy
   split
@@ -778,8 +776,8 @@ def assumeZ (p : Arm64Policy) (a : Abs) (w : Arm64Width) (n : R) (zero : Bool) :
   match a.reg n with
   | .test cmp c => assume p a cmp (if zero then inverse c else c)
   | .ref i =>
-    if zero then if w = .w64 ∨ upper a.edges i < 2^32 then learn a ⟨i,constId 0,0⟩ else a
-    else learn a ⟨constId 0,i,1⟩
+    if zero then if w = .w64 ∨ upper a.edges i < 2^32 then learn a ⟨i,Sym.const 0,0⟩ else a
+    else learn a ⟨Sym.const 0,i,1⟩
   | _ => a
 
 theorem assumeZ_sound (he : Entry p im e) (h : Holds im e ν a s)
@@ -806,12 +804,12 @@ theorem assumeZ_sound (he : Entry p im e) (h : Holds im e ν a s)
         rw [clip_small (small.imp_right fun lt => by omega)] at yes
         apply learn_sound h
         simp only [beq_iff_eq] at yes
-        simp [DiffEdge.holds,yes]
+        simp [SymEdge.holds,yes]
       · exact h
     · rename_i no
       subst zero
       apply learn_sound h
-      simp only [DiffEdge.holds,env_const]
+      simp only [SymEdge.holds,env_const]
       have : env e ν i ≠ 0 := by
         intro z; apply no; rw [z]; cases w <;> rfl
       have : (env e ν i).toNat ≠ 0 := fun z => this (BitVec.eq_of_toNat_eq z)

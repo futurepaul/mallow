@@ -48,9 +48,9 @@ def outgoing (targets : List ProcGrant) (name : String) : List (Nat × Nat) :=
 
 /-- Encode byte ranges in the shared frame-slot namespace. Unlike a spill
     word, two adjacent Darwin parameters can share the same aligned word. -/
-def slotId (off size : Nat) := 8 * off + (8 - size)
-def slotOff (j : Nat) := j / 8
-def slotSize (j : Nat) := 8 - j % 8
+def slotId (off size : Nat) := wordBytes * off + (wordBytes - size)
+def slotOff (j : Nat) := j / wordBytes
+def slotSize (j : Nat) := wordBytes - j % wordBytes
 
 def stackValue (s : State) (j : Nat) :=
   (s.load (s.sp.toNat + slotOff j) (slotSize j)).truncate 64
@@ -390,7 +390,7 @@ def Sym.reset (a : Sym) : Sym := {a with slot := fun _ => none, vec := none}
 /-- Rebase every surviving interval when the prologue lowers SP. The newly
     allocated bytes contain no known values (including STP save pairs). -/
 def Sym.push (a : Sym) (size : Nat) : Sym :=
-  {a with slot := fun j => if size ≤ slotOff j then a.slot (j - 8*size) else none}
+  {a with slot := fun j => if size ≤ slotOff j then a.slot (j - wordBytes * size) else none}
 
 def Sym.store (a : Sym) (off size : Nat) (val : Option E) : Sym :=
   {a with slot := fun j =>
@@ -526,7 +526,7 @@ def lift (cert : Cert) (a : Sym) (pc : Nat) (i : Arm64Insn) (req : Nat × Nat) :
     return .next (pc+1) {a with vec := none}
   | .ldrQ _ n off => bankStep cert a pc 16 false n off id
   | .strQ _ n off => bankStep cert a pc 16 true n off id
-  | .memF w store _ n off => bankStep cert a pc (w.bits/8) store n off (un .fpAddress)
+  | .memF w store _ n off => bankStep cert a pc (w.bits / bitsPerByte) store n off (un .fpAddress)
   | .fp w _ (.int u iw n) =>
     return .effect (.call (convert true w iw u)) [← a.get n] (pc+1) {a with vec := none}
   | .fcvtz w iw u d _ =>
@@ -689,7 +689,7 @@ def transitions (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (t : Stat
   match i with
   | .mem op _ n off => step im s i = some t ∧ privateAccess im cert s op n off
   | .memF w true _ n off => step im s i = some t ∧
-      (n ≠ .sp → ∀ p, address im s n off (w.bits/8) true = some p → Apart cert s p (w.bits/8))
+      (n ≠ .sp → ∀ p, address im s n off (w.bits / bitsPerByte) true = some p → Apart cert s p (w.bits / bitsPerByte))
   | .strQ _ n off => step im s i = some t ∧
       (n ≠ .sp → ∀ p, address im s n off 16 true = some p → Apart cert s p 16)
   | .addImm sub w d n k => step im s i = some t ∧
@@ -719,9 +719,9 @@ def observe (im : Image) (cert : Cert) (s : State) (i : Arm64Insn) (event : Even
   | .fp w _ (.select _ _ c), .call f, [x] =>
     f = selectFP w ∧ x = (if s.nzcv.holds c then 1 else 0)
   | .memF w false _ n off, .load size false scale disp, [base,idx] =>
-    size = w.bits/8 ∧ n ≠ .sp ∧ address im s n off size false = some (base.toNat + idx.toNat*scale + disp)
+    size = w.bits / bitsPerByte ∧ n ≠ .sp ∧ address im s n off size false = some (base.toNat + idx.toNat*scale + disp)
   | .memF w true _ n off, .store size scale disp, [base,idx,placeholder] =>
-    size = w.bits/8 ∧ placeholder = 0 ∧ n ≠ .sp ∧
+    size = w.bits / bitsPerByte ∧ placeholder = 0 ∧ n ≠ .sp ∧
       address im s n off size true = some (base.toNat + idx.toNat*scale + disp)
   | .ldrQ _ n off, .load 16 false scale disp, [base,idx] =>
     n ≠ .sp ∧ address im s n off 16 false = some (base.toNat + idx.toNat*scale + disp)
@@ -907,8 +907,8 @@ theorem jump_ok {k j} (base : s.pc = im.base + 4*pc) (ok : jump pc k = some j)
 
 theorem stackValue_eq (s : State) (off size : Nat) (hs : 0 < size ∧ size ≤ 8) :
     stackValue s (slotId off size) = (s.load (s.sp.toNat+off) size).truncate 64 := by
-  unfold stackValue slotOff slotSize slotId
-  rw [show (8*off+(8-size))/8 = off by omega,show 8-(8*off+(8-size))%8 = size by omega]
+  rw [stackValue,show slotOff (slotId off size) = off by unfold slotOff slotId; omega,
+    show slotSize (slotId off size) = size by unfold slotSize slotId; omega]
 
 theorem stackValue_same {s t : State} {i j : Nat}
     (pos : t.sp.toNat + slotOff j = s.sp.toNat + slotOff i) (width : slotSize j = slotSize i)
@@ -929,7 +929,7 @@ theorem Agrees.push (h : Agrees v r a s) {t : State} {size : Nat}
     simp only [Sym.push] at hx
     split at hx <;> try contradiction
     rename_i le
-    refine (stackValue_same (s := s) (i := j-8*size) ?_ ?_ (fun k _ => keep _ (by omega))).trans (h.slot hx)
+    refine (stackValue_same (s := s) (i := j - wordBytes * size) ?_ ?_ (fun k _ => keep _ (by omega))).trans (h.slot hx)
     · unfold slotOff at *; omega
     · unfold slotOff at le; unfold slotSize; omega
   · rw [vec]; exact h.vec
@@ -1093,7 +1093,7 @@ theorem qStore_ok {d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4
     fun _ => agree_external (h.advance _) (access sp p hp)⟩
 
 theorem fpMem_ok {w : Arm64Width} {store d n off k tr} (h : Agrees v r a s) (base : s.pc = im.base + 4*pc)
-    (ok : bankStep cert a pc (w.bits/8) store n off (un .fpAddress) = some tr)
+    (ok : bankStep cert a pc (w.bits / bitsPerByte) store n off (un .fpAddress) = some tr)
     (run : transitions im cert s (.memF w store d n off) t) :
     Accurate (model im cert) v r s (.memF w store d n off) t k tr := by
   have inc : s.pc + 4 = im.base + 4*(pc+1) := by omega

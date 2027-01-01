@@ -492,7 +492,5 @@ private def twoReads (shared : Bool) : Bool := Id.run do
 
 #guard twoReads true
 #guard twoReads false
-#guard chunkCount 17 4 == 5
-#guard !(chunkCount 17 4 ≤ 4)
 
 end MallowCert.X86Audit

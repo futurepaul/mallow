@@ -456,32 +456,6 @@ test "diagnostic formatter renders code location source snippet and help" {
     assert rendered.contains("= help:")
 }
 
-test "surface syntax preserves protocols and equivalence pairs in module index" {
-    let c = compile_to_ir("""
-        protocol Ring {
-          slots: 2;
-          states: Free | Busy;
-          transition start: Free -> Busy;
-          invariant limit: count(Busy) <= 1;
-          liveness: no_deadlock, always_can_reach(Free);
-        }
-        proc fast(x:i32)->i32{return x;}
-        proc slow(x:i32)->i32{return x;}
-        law clamp_equiv equiv (x:i32) { fast(x) == slow(x) }
-        law bare equiv { fast == slow }
-        """, .None)
-    assert c.diags.is_empty()
-    assert c.ir.index.protocols[0].transitions[0].from_state == "Free"
-    assert c.ir.index.protocols[0].invariants[0].state == "Busy"
-    assert c.ir.index.equiv_laws.len() == 2
-    for eq in c.ir.index.equiv_laws {
-        assert eq.fast_proc == "fast" && eq.ref_proc == "slow"
-        assert eq.span.line > 0
-    }
-    assert c.ir.index.equiv_laws[0].law_name == "clamp_equiv"
-    assert c.ir.index.laws_checked == 0
-}
-
 test "surface syntax exhaustive match executes on interp x86 and wasm" {
     let src = """
         target x86_64, wasm32;
@@ -891,7 +865,7 @@ test "Round 11 distinct identities survive min max ranges contracts and laws" {
     let prefix = "type M = distinct u64; type F = distinct u64;"
     for decl in ["proc f(m:M,g:F)->M { return min_u64(m,g); }", "proc f(m:M,g:F)->M { return max_u64(m,g); }",
                  "proc f(m:M,g:F) { for i in m..g {} }", "proc f(m:M,g:F) requires m <= g {}",
-                 "proc f(m:M,g:F)->M ensures ret == g { return m; }", "law bad(m:M,g:F) { m + g == g + m }"] {
+                 "proc f(m:M,g:F)->M ensures ret == g { return m; }", "law bad { M(1) == F(1) }"] {
         let c = compile_to_ir("$prefix $decl", .None)
         assert mallow.diag.has_code(c.diags, "E0302")
     }

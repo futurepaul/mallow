@@ -275,31 +275,6 @@ pub fn format_module(m: Module) -> str {
         out.push("type ${d.name} = distinct ${d.base.name()};\n")
     }
 
-    for p in m.protocols {
-        if !out.is_empty() { out.push("\n") }
-        fmt_protocol_head(p, mut out)
-        for t in p.transitions {
-            let step = "${t.from_state} -> ${t.to_state}"
-            let body = if t.actor.is_empty() { step } else { "${t.actor}($step)" }
-            out.push("  transition ${t.name}: $body;\n")
-        }
-        for i in p.invariants {
-            out.push("  invariant ${i.name}: count(${i.state}) ${i.op.symbol()} ${i.bound};\n")
-        }
-        if !p.liveness.is_empty() {
-            out.push("  liveness: ")
-            for i in 0..p.liveness.len() {
-                if i != 0 { out.push(", ") }
-                match p.liveness[i] {
-                    .NoDeadlock => out.push("no_deadlock")
-                    .AlwaysCanReach(state) => out.push("always_can_reach($state)")
-                }
-            }
-            out.push(";\n")
-        }
-        out.push("}\n")
-    }
-
     // Enum declarations
     for e in m.enums {
         if !out.is_empty() { out.push("\n") }
@@ -350,15 +325,6 @@ pub fn format_module(m: Module) -> str {
         if !out.is_empty() { out.push("\n") }
         out.push("law ")
         out.push(law.name)
-        if law.equiv { out.push(" equiv") }
-        if !law.params.is_empty() {
-            if law.equiv { out.push(" ") }
-            fmt_params(m, law.params, false, mut out)
-        }
-        if law.for_proc is .Some(pname) {
-            out.push(" for ")
-            out.push(pname)
-        }
         out.push(" {\n  ")
         fmt_expr(m, law.expr, mut out)
         out.push("\n}\n")
@@ -392,23 +358,6 @@ pub fn format_module(m: Module) -> str {
     out
 }
 
-priv fn fmt_protocol_head(p: ProtocolDecl, mut out: str) {
-    out.push("protocol ${p.name} {\n")
-    if !p.roles.is_empty() { out.push("  roles: ${std.text.join(p.roles, ", ")};\n") }
-    out.push("  slots: ${p.slots};\n  states: ")
-    for i in 0..p.states.len() {
-        if i > 0 { out.push(" | ") }
-        out.push(p.states[i])
-        let grants: Vec<str> = []
-        for g in p.permissions {
-            if g.state == p.states[i] { grants.push("${g.role}: ${if g.writable { "rw" } else { "ro" }}") }
-        }
-        if !grants.is_empty() { out.push(" { ${std.text.join(grants, ", ")} }") }
-    }
-    out.push(";\n")
-    if !p.terminal.is_empty() { out.push("  terminal: ${std.text.join(p.terminal, ", ")};\n") }
-}
-
 /// Canonical source text of a type.
 pub fn type_text(m: Module, tid: TypeId) -> str {
     let out: str = ""
@@ -421,7 +370,6 @@ priv fn fmt_params(m: Module, params: Vec<Param>, multiline: bool, mut out: str)
     for i in 0..params.len() {
         if multiline { out.push("  ") } else if i > 0 { out.push(", ") }
         if params[i].is_secret { out.push("secret ") }
-        if params[i].is_move { out.push("move ") }
         let qualified: Option<(ParamMode, str)> = if m.types[params[i].ty.idx.to_u64()].kind is .Named(text) { ParamMode.split(text) } else { .None }
         if qualified is .Some((mode, _)) { out.push(if mode is .Mut { "mut " } else { "const " }) }
         if params[i].is_mut { out.push("mut ") }
@@ -580,15 +528,6 @@ priv fn fmt_stmt(m: Module, sid: StmtId, depth: u32, mut out: str) {
                 out.push("lease ($left, $right) = split($parent, ")
                 fmt_expr(m, midpoint, mut out)
                 out.push(");\n")
-            }
-            .Parallel { band, buffer, width, slot, scratch, body } => {
-                push_indent(depth, mut out)
-                out.push("par for $band in chunks($buffer, ")
-                fmt_expr(m, width, mut out)
-                out.push(")")
-                if !slot.is_empty() { out.push(" with $slot in $scratch") }
-                fmt_block(m, body, depth, mut out)
-                out.push("\n")
             }
         }
         return
@@ -897,18 +836,6 @@ priv fn fmt_expr(m: Module, eid: ExprId, mut out: str) {
                 out.push("..")
                 if args.len() == 3 { fmt_expr(m, args[2], mut out) }
                 out.push("]")
-                return
-            }
-            if callee == ".move" && args.len() == 1 {
-                out.push("move ")
-                fmt_expr(m, args[0], mut out)
-                return
-            }
-            if callee == ".some" && args.len() == 2 {
-                fmt_expr(m, args[0], mut out)
-                out.push(" is .Some(")
-                fmt_expr(m, args[1], mut out)
-                out.push(")")
                 return
             }
             if callee == ".raw" && args.len() == 1 {

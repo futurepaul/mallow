@@ -105,23 +105,23 @@ SPIR-V, Metal and WGSL accept [a smaller language](skills/mallow/references/targ
 | Terminates | P with `bounded(fuel)` (incl. non-rec calls) | P with `bounded(fuel)` (leaf) | P with `bounded(fuel)` (leaf) | P | P |
 | Concurrent memory (`volatile` slices/ptrs) | P | P | P | n/a | n/a |
 | Constant-time (`secret` noninterference) | P | P | — | n/a | n/a |
-| No data races | P (`par for` bounds) | n/a | n/a | P (global WW/RW + shared epoch) | P (global WW/RW + shared epoch) |
+| No data races | — | — | — | P (global WW/RW + shared epoch) | P (global WW/RW + shared epoch) |
 | Scalar control flow, bounds, calls & values match IR (CFG-TV) | P (eligible + SIMD scalar) / T | P (eligible + SIMD scalar) / T | P (eligible) / T | T | T |
 | Return values & struct stores match Lean spec (`export-lean`) | P (eligible) / T | T | T | T | T |
 | SIMD and float arithmetic results match the source | T | T | T | T | T |
 | A violated `requires` traps | P (eligible) / T | T | T | **—** | **—** |
 
-**15 audits cover 23,307 distinct environment theorems** (24,821 across individual audits before subtracting shared-module overlaps, plus 80 `LeanSpecDemo` theorems), with zero `sorry` and zero axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`) and 247 unique closed native `bv_decide` checks (11 of 15 audits use zero `bv_decide`). The source has **1,718** `theorem` declarations (**1,461** plain `theorem` lines).
+**14 audits cover 22,848 distinct environment theorems** (24,362 across individual audits before subtracting shared-module overlaps, plus 80 `LeanSpecDemo` theorems), with zero `sorry` and zero axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`) and 247 unique closed native `bv_decide` checks (10 of 14 audits use zero `bv_decide`). The source has **1,665** `theorem` declarations (**1,414** plain `theorem` lines).
 
 | Audit | Theorems | Audit | Theorems | Audit | Theorems |
 | --- | ---: | --- | ---: | --- | ---: |
-| [x86-64](lean/MallowCert/Audit.lean) | 9,927 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,034 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 |
-| [ARM64](lean/MallowCert/Arm64Audit.lean) | 4,367 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,015 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 284 |
-| [PTX](lean/MallowCert/PtxAudit.lean) | 2,607 | [Syscall & GPU guards](lean/MallowCert/GuardAudit.lean) | 730 | [Metal](lean/MallowCert/Metal/Audit.lean) | 220 |
-| [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,651 | [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 724 | [Ownership](lean/MallowCert/ProtocolAudit.lean) | 218 |
-| [Return values & specs](lean/MallowCert/TvAudit.lean) | 1,205 | [Language](lean/MallowCert/LangAudit.lean) | 396 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 157 |
+| [x86-64](lean/MallowCert/Audit.lean) | 9,563 | [SPIR-V](lean/MallowCert/Spirv/Audit.lean) | 1,034 | [Seccomp BPF](lean/MallowCert/SeccompAudit.lean) | 286 |
+| [ARM64](lean/MallowCert/Arm64Audit.lean) | 4,451 | [Shared core](lean/MallowCert/Core/CoreAudit.lean) | 1,015 | [Wasm32 CFG-TV](lean/MallowCert/Wasm/CfgTvAudit.lean) | 284 |
+| [PTX](lean/MallowCert/PtxAudit.lean) | 2,646 | [Syscall & GPU guards](lean/MallowCert/GuardAudit.lean) | 730 | [Metal](lean/MallowCert/Metal/Audit.lean) | 220 |
+| [Wasm32](lean/MallowCert/WasmAudit.lean) | 1,651 | [x86-64 CFG-TV](lean/MallowCert/X86/CfgTvAudit.lean) | 724 | [WGSL](lean/MallowCert/Wgsl/Audit.lean) | 157 |
+| [Return values & specs](lean/MallowCert/TvAudit.lean) | 1,205 | [Language](lean/MallowCert/LangAudit.lean) | 396 | | |
 
-Six Blood modules are generated directly from Lean (`mw-gen-blood --check` enforces sync): both x86-64 and ARM64 binary encoders, scalar/layout rules, ownership tables, C calling conventions, and `pkg/jit`'s classic BPF seccomp policy compiler. [Each theorem by name →](docs/verification.md#the-theorems)
+Five Blood modules are generated directly from Lean (`mw-gen-blood --check` enforces sync): both x86-64 and ARM64 binary encoders, scalar/layout rules, C calling conventions, and `pkg/jit`'s classic BPF seccomp policy compiler. [Each theorem by name →](docs/verification.md#the-theorems)
 
 **What to watch for**
 

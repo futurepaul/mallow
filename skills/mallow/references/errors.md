@@ -249,22 +249,20 @@ If the code is clearly safe and still rejected, it is a prover gap. Reduce it to
 | Code | Meaning | Fix |
 | --- | --- | --- |
 | `E0101`, `E0102` | Syntax | Compare with the [language page](language.md). `lease mut`, `as`, `?:` and integer `match` don't exist. |
-| `E0103`, `E0202` | A JSX tag that was removed or is unknown | Use plain statements and `inline proc`. |
 | `E0201`, `E0203`, `E0204` | Compile-time constant, inline argument, or expansion limit | Pass constants to `const` parameters. Shorten unrolls. |
-| `E0205` | A `law` is false or has no proof | Simplify it to integer `select` and arithmetic. `--allow-sampled` is not a proof. |
-| `E0301` | Unknown name or type | Check the import. `own<T>` and channels land here. |
+| `E0205` | A `law` is false or nonconstant | Check the constants and layout, and remove runtime dependencies. |
+| `E0301` | Unknown name or type | Check the spelling and imports. |
 | `E0302` | Type or instruction error | Cast explicitly. For variable shifts add `+bmi2`. |
 | `E0324` | Wide vector state across a call | `vzeroupper;` |
-| `E0341` | Bounds, `requires`, or division | See above. |
+| `E0341` | Bounds, `requires`, `check static`, or division | See above. |
 | `E0342` | Write through a read-only `slice` | Take `mut slice<T>`. |
 | `E0344` | vec4 index not a multiple of four | `<< 2` |
 | `E0346` | Buffer still in flight when an `io proc` returns | Complete the I/O on every path. |
-| `E0348` | Two mutable arguments may overlap, or `par for` shape | `split` the slice, or pass separate ones. |
+| `E0348` | Two mutable arguments may overlap | `split` the slice, or pass separate ones. |
 | `E0349` | A `return` breaks `ensures` | Clamp the value, or weaken the clause. |
 | `E0357`, `E0358` | Bare `ptr`, or a pointer stored in memory | Use `slice`, `ptr<L>`, or an index. |
 | `E0365`, `E0366` | Divergent barrier, or something a `gpu proc` can't use | See above. |
-| `E0370` to `E0376` | Ownership rules. `E0370` also covers `bounded(fuel)` misuse. | Read the note under the error. |
+| `E0370` | Invalid `bounded(fuel)` declaration or body | Use a read-only `u64` fuel parameter and follow the diagnostic for the target. |
 | `E0501` | File not found or unreadable | |
 | `E0701` | Lean or the object writer refused | See above. |
-| `W0602` (lint) | A SIMD kernel has no `equiv` law | Add one if the kernel is small, or test against a reference. |
 | `W0609` (lint) | A `lease` shadows a parameter name | Rename the `lease` to avoid silent shadowing. |

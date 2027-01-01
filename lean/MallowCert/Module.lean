@@ -295,16 +295,6 @@ def externalPost (m : ProgramModule) (b : ProcBundle) (pc : Nat) (io : Bool) : B
     | none => false
     | some post => m.linkGlobals.all fun g => !post.liveRegs.contains g.rid)
 
-/-- A typed executor has the same SysV argument layout as its certified
-    worker. Word zero is a positive chunk width at dispatch and an index
-    at worker entry. The host must narrow mutable regions and join before
-    returning. Reserved executor names must always pass this stronger check. -/
-def executorReady (m : ProgramModule) (b : ProcBundle) (a : AbsState)
-    (pc : Nat) (name : String) (io : Bool) (args : List CallArgCheck) : Bool :=
-  !io && decide (0 < (a.getInterval (a.regVals .rdi)).lo.toNat) &&
-    m.procs.any fun w => w.exported && !w.io && w.cert.globals.isEmpty &&
-      name == "mw_par_for_" ++ w.name && checkTarget b pc a false args w
-
 /-- Call annotations describe the GP words, in order. Floating-point arguments
     occupy a separate register bank. A slice consumes two consecutive words. -/
 def externRegisters (a : AbsState) : List Reg → List CallArgCheck → Bool
@@ -338,7 +328,7 @@ def linked (m : ProgramModule) (b : ProcBundle) (a : AbsState)
   validCallFrame b pc a.spDelta tailCall && (!io || b.io) &&
   match m.procs.find? (·.name == name) with
   | none => m.imports.contains (name, io) &&
-      ((!name.startsWith "mw_par_for_" && externReady m a io args) || executorReady m b a pc name io args) &&
+      externReady m a io args &&
       globalsAvailable b m.linkGlobals a && externalPost m b pc io
   | some c => checkTarget b pc a io args c
 
@@ -969,7 +959,7 @@ def moduleSafe (m : ProgramModule) : Nat → ProcBundle → MachineState → Pro
       validCallFrame b s.pc s.mem.spDelta tailCall = true ∧ (io = true → b.io = true) ∧
       (((name, io) ∈ m.imports ∧ (∀ arg ∈ args, argValid b s arg) ∧
         (∃ a, b.cert.invs[s.pc]? = some a ∧
-          ((!name.startsWith "mw_par_for_" && externReady m a io args) || executorReady m b a s.pc name io args) = true) ∧
+          externReady m a io args = true) ∧
         globalsLive m.linkGlobals s.mem ∧ externalPost m b s.pc io = true ∧
         (io = false → ∀ t mem, stepConcrete b.prog s b.cert.maxRid = .next t →
           ExternEffect t.mem mem → moduleSafe m n b { t with mem })) ∨

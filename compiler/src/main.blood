@@ -93,7 +93,7 @@ priv fn usage_text() -> str {
         mallow — Mallow compiler and verifier (${mallow.syntax.TARGET_NAMES})
 
         Usage:
-          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
+          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
           mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
           mallow export-lean <file.mlw> [--only <name>] -o <Impl.lean>
           mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
@@ -159,9 +159,8 @@ priv fn usage_text() -> str {
         --timings adds a phase breakdown to the elapsed time that check and build print on stderr.
         It repeats verification and the Lean calls to measure them, and leaves that out of the total.
 
-        check proves equivalence laws and fails when no LRAT proof is available.
-        --allow-sampled accepts differential sampling instead, which is not a proof.
-        Use trusted sources for diff-check, diff-lean and check --allow-sampled. Differential tests run compiled code.
+        check evaluates law declarations at compile time. False or nonconstant laws fail with E0205.
+        Use trusted sources for diff-check and diff-lean. Differential tests run compiled code.
 
         """
 }
@@ -516,59 +515,6 @@ priv fn cmd_lint(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if failed { 1 } else { 0 }
 }
 
-priv fn equiv_error(label: str, e: mallow.verify.EquivError) needs { std.sys.Stdio } {
-    let code = if e is .TrivialSelfEquiv | .DegenerateConstantOutputs { "E0602" } else { "E0205" }
-    std.sys.Stdio.eprintln("error[$code]: $label: $e")
-}
-
-priv fn check_declarations(ir: mallow.ir.IrModule, path: str, src: str, allow_sampled: bool) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let ok = true
-    // The front end checks permission tables. Nothing explores these goals, so
-    // accepting them would report a property that was never checked.
-    for decl in ir.index.protocols {
-        if decl.invariants.is_empty() && decl.liveness.is_empty() { continue }
-        std.sys.Stdio.eprintln("error: $path:${decl.span.line}: protocol ${decl.name}: invariant and liveness goals are not verified; remove them")
-        ok = false
-    }
-    let invalid = mallow.verify.validate_equiv_inputs(ir, src)
-    if !invalid.is_empty() {
-        std.sys.Stdio.eprintln(mallow.diag.format_diags(invalid, path, src))
-        return false
-    }
-    for law in ir.index.equiv_laws {
-        let label = "$path:${law.span.line}: law ${law.law_name} equiv ${law.fast_proc} == ${law.ref_proc}"
-        match mallow.verify.prove_procs_equiv_lrat(ir, law.fast_proc, law.ref_proc) {
-            .Err(e) => { equiv_error(label, e); ok = false }
-            .Ok(.ProvedLrat { clauses, lrat_steps }) => {
-                write_stdout("ok: $label proved by LRAT ($clauses clauses, $lrat_steps steps)\n")
-            }
-            .Ok(.Counterexample { inputs, fast_out, ref_out }) => {
-                std.sys.Stdio.eprintln("error[E0205]: $label: counterexample inputs=$inputs, fast=$fast_out, reference=$ref_out")
-                ok = false
-            }
-            .Ok(.NeedsDifferential(reason)) => {
-                if !allow_sampled {
-                    std.sys.Stdio.eprintln("error[E0205]: $label: LRAT equivalence proof unavailable: $reason\n  help: sampling is not a proof; pass --allow-sampled to accept differential sampling instead")
-                    ok = false
-                    continue
-                }
-                match mallow.verify.check_procs_equiv_differential(ir, law.fast_proc, law.ref_proc) {
-                    .Err(e) => { equiv_error(label, e); ok = false }
-                    .Ok(.Agreed { cases, distinct_outputs }) => {
-                        std.sys.Stdio.eprintln("warning: $label: sampled only, not proved ($cases cases, $distinct_outputs distinct outputs, LRAT unavailable: $reason)")
-                    }
-                    .Ok(.Mismatch { case_index, inputs, fast_out, ref_out, .. }) => {
-                        std.sys.Stdio.eprintln("error[E0205]: $label: differential counterexample $case_index: $inputs, fast=$fast_out, reference=$ref_out")
-                        ok = false
-                    }
-                }
-            }
-        }
-    }
-    ok
-}
-
 // Exercise scalar boundaries and short, nonuniform buffers. The interpreter
 // consumes a byte count followed by packed little-endian words for handles.
 priv fn diff_vectors(ir: mallow.ir.IrModule, pr: mallow.ir.IrProc) -> Result<Vec<Vec<u64>>, str> {
@@ -920,7 +866,6 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let hermetic = false
     let run_objcheck = false
     let show_assumptions = false
-    let allow_sampled = false
     let tv = TvFlags {}
     let target_override: Option<mallow.syntax.TargetArch> = .None
     let i: u64 = 1
@@ -948,8 +893,6 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             show_assumptions = true
         } else if a == "--timings" {
             phases.on = true
-        } else if a == "--allow-sampled" {
-            allow_sampled = true
         } else if a == "--target" {
             if i + 1 >= args.len() {
                 std.sys.Stdio.eprintln("error: --target requires an architecture (${mallow.syntax.TARGET_NAMES})")
@@ -982,7 +925,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if paths.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--allow-sampled] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
+        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
         return 2
     }
 
@@ -1027,9 +970,6 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         let uncompared: Vec<str> = []
         let max_stack = if hermetic { 0u32 } else { ws.max_stack_bytes }
         for m in ws.modules {
-            let laws = std.time.Timer.start()
-            if !check_declarations(m.ir, m.path, m.src, allow_sampled) { valid = false }
-            phases.verify += laws.elapsed_ns()
             let done: Option<mallow.verify.TvCoverageReport> = .None
             if certify {
                 let backend = std.time.Timer.start()
@@ -1072,10 +1012,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         }
         if valid && !tv.all_found(coverage) { valid = false }
         if !valid { return 1 }
-        let laws_proved: u32 = 0
-        for m in ws.modules { laws_proved += m.verify_report.law_proofs.len().to_u32() }
-        let law_s = if laws_proved > 0 { ", laws proved=$laws_proved (LRAT/Farkas)" } else { "" }
-        write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B${law_s})\n")
+        write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B)\n")
         if show_assumptions {
             // Workspace resolution reports only unresolved externs. Discard
             // provisional per-module notes, including imported exports.
@@ -1142,25 +1079,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error[E0701]: --deny-unsafe: '$path' contains an unsafe procedure or block")
         return 1
     }
-    let laws = std.time.Timer.start()
-    let lawful = check_declarations(res.ir, path, src, allow_sampled)
-    phases.verify += laws.elapsed_ns()
-    if !lawful { return 1 }
-
-    let law_tag = if !vrep.law_proofs.is_empty() {
-        let lrat_n: u32 = 0
-        let farkas_n: u32 = 0
-        for lp in vrep.law_proofs {
-            match lp.kind {
-                .Lrat => lrat_n += 1
-                .Farkas => farkas_n += 1
-            }
-        }
-        ", laws proved=${vrep.law_proofs.len()} (LRAT=$lrat_n, Farkas=$farkas_n)"
-    } else {
-        ""
-    }
-    let summary = "ok: $path (target=${res.ir.target.name()}, procs=${vrep.procs.len()}, bounds elided=${vrep.elided_checks}/${vrep.total_checks}, max stack=${vrep.max_stack_bytes}B${law_tag})\n"
+    let summary = "ok: $path (target=${res.ir.target.name()}, procs=${vrep.procs.len()}, bounds elided=${vrep.elided_checks}/${vrep.total_checks}, max stack=${vrep.max_stack_bytes}B)\n"
     write_stdout(summary)
 
     if show_assumptions {

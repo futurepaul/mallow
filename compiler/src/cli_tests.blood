@@ -240,7 +240,7 @@ test "CLI direct ELF builds publish only the accepted bytes without external too
 }
 
 // Build once, then check the actual dispatch, exit status, streams and files.
-test "CLI lint, bindgen, equiv, diff-check and external assumptions" {
+test "CLI lint, bindgen, constant laws, diff-check and external assumptions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_cli_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -254,11 +254,7 @@ test "CLI lint, bindgen, equiv, diff-check and external assumptions" {
                 if x >= 256 { return 255; }
                 return x;
             }
-            proc clamp_ref(x: u32) -> u32 {
-                if x > 255 { return 255; }
-                return x;
-            }
-            law same equiv(x: u32) { clamp_fast(x) == clamp_ref(x) }
+            law byte_max { u8(255) == 255 }
             """
         std.sys.write_text(file, clamp)?
         assert run_cli(bin, ["lint", file.clone()], 0)?.stdout.is_empty()
@@ -289,39 +285,14 @@ test "CLI lint, bindgen, equiv, diff-check and external assumptions" {
         let caller = std.path.join(dir, "caller")
         let _ = run_cli("cc", ["-std=c11", "-Werror", c, gas, asm, "-o", caller.clone()], 0)?
         let _ = run_cli(caller, [], 0)?
-        let proof = run_cli(bin, ["check", file.clone()], 0)?
-        assert proof.stdout.contains("clamp_fast == clamp_ref proved by LRAT")
+        let _ = run_cli(bin, ["check", file.clone()], 0)?
         let diff = run_cli(bin, ["diff-check", file.clone(), "--proc", "clamp_fast"], 0)?
         assert diff.stdout.contains("MwIr vs x86_64") && diff.stdout.contains("MwIr vs wasm32")
-        std.sys.write_text(file, clamp.replace(">= 256", "> 256"))?
-        let bug = run_cli(bin, ["check", file.clone()], 1)?
-        assert bug.stderr.contains("E0205") && bug.stderr.contains("counterexample inputs=[256]")
-        std.sys.write_text(file, clamp.replace("== clamp_ref(x)", "== clamp_ref(0)"))?
-        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("E0205")
-        std.sys.write_text(file, "proc first(x:u32)->u32{return 7;} proc second(x:u32)->u32{return 7;} law same equiv {first == second}")?
-        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("E0602")
-        std.sys.write_text(file, clamp.replace("== clamp_ref(x)", "== clamp_fast(x)"))?
-        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("E0602")
-        std.sys.write_text(file, """
-            proc first(xs: slice<u32>) -> u32 { if xs.len == 0 { return 0; } return xs[0]; }
-            proc first_ref(xs: slice<u32>) -> u32 { if xs.len > 0 { return xs[0]; } return 0; }
-            law same equiv { first == first_ref }
-            """)?
-        // Sampling is not a proof, so accepting it takes an explicit flag.
-        let modes: Vec<Vec<str>> = [["check"], ["check", "--certify-inproc"]]
-        for args in modes {
-            let unproved = args.clone()
-            unproved.push(file.clone())
-            let refused = run_cli(bin, unproved, 1)?
-            assert refused.stderr.contains("error[E0205]") && refused.stderr.contains("LRAT equivalence proof unavailable")
-            assert refused.stderr.contains("sampling is not a proof") && !refused.stdout.contains("ok:")
-            unproved.push("--allow-sampled")
-            let sampled = run_cli(bin, unproved, 0)?
-            assert sampled.stderr.contains("warning: ") && sampled.stderr.contains("sampled only, not proved")
-            assert !sampled.stdout.contains("proved by LRAT")
+        for expr in ["u8(256) == 256", "clamp_fast(256) == 255", "missing == missing", "later != earlier"] {
+            std.sys.write_text(file, clamp.replace("u8(255) == 255", expr))?
+            let failed = run_cli(bin, ["check", "--certify-inproc", file.clone()], 1)?
+            assert failed.stderr.contains("E0205") && failed.stderr.contains("byte_max")
         }
-        std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("return xs[0]; } return 0;", "return xs[0]; } return 1;"))?
-        assert run_cli(bin, ["check", "--allow-sampled", file.clone()], 1)?.stderr.contains("differential counterexample")
         std.sys.write_text(file, "target x86_64; export proc f(x: f32) -> f32 { return x + 1.5; }")?
         let fp = run_cli(bin, ["bindgen", "--blood", file.clone()], 0)?
         assert fp.stdout.contains("fn f(x: f32) -> f32")
@@ -334,19 +305,6 @@ test "CLI lint, bindgen, equiv, diff-check and external assumptions" {
         let wasm = run_cli(bin, ["build", "--emit", "wasm", "-o", "$dir/test.wasm", file.clone()], 1)?
         assert wasm.stderr.contains("unsupported call 'c_eq'") && !wasm.stderr.contains("header check")
 
-        // Nothing checks these goals any more, so `check` must not accept them.
-        std.sys.write_text(file, """
-            protocol GpuRing {
-              slots: 2; states: Free | Busy;
-              transition submit: Free -> Busy;
-              transition recycle: Busy -> Free;
-              invariant limit: count(Busy) <= 2;
-            }
-            """)?
-        assert run_cli(bin, ["check", file.clone()], 1)?.stderr.contains("invariant and liveness goals are not verified")
-        for gone in ["protocol", "freeze", "verify-freeze"] {
-            assert run_cli(bin, [gone.clone(), file.clone()], 2)?.stderr.contains("unknown subcommand '$gone'")
-        }
         std.sys.write_text(file, "extern proc lookup(x: u64) -> u64 ensures ret < 4;")?
         let notes = run_cli(bin, ["check", "--assumptions", file], 0)?
         assert notes.stdout.contains("[ExternProc] extern proc 'lookup'") && notes.stdout.contains("ret < 4")
@@ -396,7 +354,7 @@ test "CLI verifier proves unguarded KV offsets only with nonwrapping strict boun
 }
 
 @timeout(ms: 60000)
-test "select builds isolated Lean-checked ELF and agrees with branched LRAT references and V8" {
+test "select builds isolated Lean-checked ELF and agrees with V8" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("mw_select_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -407,10 +365,7 @@ test "select builds isolated Lean-checked ELF and agrees with branched LRAT refe
         let built = isolated_build(bin, ["--deny-unsafe", "--emit", "elf", "-o", obj.clone(), src.clone()], 0)?
         assert built.stderr.contains("MachCheck OK")
         let proof = run_cli(bin, ["check", src.clone()], 0)?
-        assert proof.stdout.contains("LRAT=1") && proof.stdout.contains("bounds elided=1/1")
-        for name in ["magnitude", "smaller", "paeth"] {
-            assert proof.stdout.contains("$name == ${name}_ref proved by LRAT")
-        }
+        assert proof.stdout.contains("bounds elided=1/1")
         let diff = run_cli(bin, ["diff-check", src.clone()], 0)?
         for name in ["magnitude", "smaller", "bigger", "paeth", "safe_at"] {
             for target in ["x86_64", "wasm32"] {
@@ -526,8 +481,6 @@ test "CLI embeds all four Lean targets and fails closed before publishing bytes"
         assert launch.stdout.contains("assumptions: no unsafe or external code (0 trust boundaries)\nuncompared-tv: 1/1 procs in ../tests/corpus/gpu_swiglu_f32x4.mlw: Lean did not run, and has no comparison for ptx yet\nlaunch preconditions (3):")
         assert !launch.stdout.contains("assumptions: none")
         assert launch.stdout.contains("requires_align16")
-        let par = run_cli(bin, ["check", "--assumptions", "--certify-inproc", "../tests/corpus/par_bands.mlw"], 0)?
-        assert par.stdout.contains("[ParExecutor]") && par.stdout.contains("mw_par_for_raster_band")
         let cases: Vec<(str,str)> = [("x86_64","elf"), ("arm64","elf"), ("arm64","macho"), ("wasm32","wasm"), ("ptx","ptx")]
         for (target, format) in cases {
             let src = if target == "ptx" { swi } else { find }

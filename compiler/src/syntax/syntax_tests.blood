@@ -355,23 +355,12 @@ test "expander rejects self and mutual inline proc cycles with E0356" {
     assert mallow.diag.has_code(e2.diags, "E0356")
 }
 
-test "surface syntax round trips distinct match protocol and equiv" {
+test "surface syntax round trips distinct types, match and constant laws" {
     let src = """
         type Off=distinct u32;
         @repr(u8) enum Route{Html,Wasm,Other}
-        protocol GpuRing {
-          slots:3; states:Free|CpuWriting|GpuInFlight|FenceSignaled;
-          transition begin_write:Free->CpuWriting;
-          transition submit:CpuWriting->GpuInFlight;
-          transition signal:GpuInFlight->FenceSignaled;
-          transition recycle:FenceSignaled->Free;
-          invariant no_race:count(CpuWriting)<=1;
-          liveness:no_deadlock,always_can_reach(Free);
-        }
-        law same equiv(x:u32){fast(x)==slow(x)}
-        law bare equiv{fast==slow}
+        law width{sizeof(Off)==4}
         proc fast(x:u32)->u32{return Off(x).raw();}
-        proc slow(x:u32)->u32{return x;}
         proc f(r:Route)->u32{match r {Route.Html|Route.Wasm=>return 1;,_=>{return 0;}}}
         proc expr(r:Route){ match r {Route.Html => 1 + 2; _ => fast(4);} }
         """
@@ -379,62 +368,18 @@ test "surface syntax round trips distinct match protocol and equiv" {
     assert parsed.diags.is_empty()
     assert parsed.module.distinct_types[0].base is .U32
     assert parsed.module.enums[0].repr is .U8
-    let ring = parsed.module.protocols[0]
-    assert ring.slots == 3 && ring.states.len() == 4
-    assert ring.transitions[1].to_state == "GpuInFlight"
-    assert ring.invariants[0].bound == 1
-    assert ring.liveness[1] is .AlwaysCanReach(state) && state == "Free"
-    assert parsed.module.laws[0].equiv && parsed.module.laws[1].equiv
+    assert parsed.module.laws[0].name == "width"
     let .Ok(once) = format_source(src) else { assert false; return }
     assert once.contains("type Off = distinct u32;")
     assert once.contains("Off(x).raw()")
     assert once.contains("Route.Html | Route.Wasm => {")
     assert once.contains("Route.Html => 1 + 2;")
-    assert once.contains("law same equiv (x: u32)")
-    assert once.contains("invariant no_race: count(CpuWriting) <= 1;")
+    assert once.contains("law width {")
     let .Ok(twice) = format_source(once) else { assert false; return }
     assert once == twice
 }
 
-test "ownership types, move and conditional receive round trip" {
-    let src = """
-        layout FrameBuf { width: u32, pixels: mut slice<u32> }
-        extern proc frame_destroy(move frame:own<FrameBuf>);
-        proc page(tx:mut channel_tx<own<FrameBuf>>,move frame:own<FrameBuf>)->bool{
-          if !chan_try_send(tx,move frame) {frame_destroy(move frame);return false;}
-          return true;
-        }
-        proc ui(rx:mut channel_rx<own<FrameBuf>>,out:mut channel_tx<shared<FrameBuf>>,p:mut pool<Option<own<FrameBuf>>>){
-          while chan_try_recv(rx) is .Some(frame) {
-            if pool_take(p,0) is .Some(old) {frame_destroy(move old);}
-            lease held:shared<FrameBuf> = freeze(move frame);
-            chan_try_send(out,held);
-          }
-        }
-        """
-    let parsed = parse_source(src)
-    assert parsed.diags.is_empty()
-    let page = parsed.module.procs[0].clone()
-    assert page.name == "page"
-    assert !page.params[0].is_move && page.params[1].is_move
-    let tx = HandleType.parse(type_text(parsed.module, page.params[0].ty))
-    assert tx == .Some(HandleType { kind: .ChannelTx, is_mut: true, elem: "own<FrameBuf>" })
-    let frame = HandleType.parse(type_text(parsed.module, page.params[1].ty))
-    assert frame == .Some(HandleType { kind: .Own, is_mut: false, elem: "FrameBuf" })
-    let .Ok(once) = format_source(src) else { assert false; return }
-    assert once.contains("frame_destroy(move frame: own<FrameBuf>)")
-    assert once.contains("tx: mut channel_tx<own<FrameBuf>>, move frame: own<FrameBuf>")
-    assert once.contains("chan_try_send(tx, move frame)")
-    assert once.contains("rx: mut channel_rx<own<FrameBuf>>, out: mut channel_tx<shared<FrameBuf>>")
-    assert once.contains("p: mut pool<Option<own<FrameBuf>>>")
-    assert once.contains("while chan_try_recv(rx) is .Some(frame) {")
-    assert once.contains("if pool_take(p, 0) is .Some(old) {")
-    assert once.contains("lease held: shared<FrameBuf> = freeze(move frame);")
-    let .Ok(twice) = format_source(once) else { assert false; return }
-    assert once == twice
-}
-
-test "ownership words stay usable as ordinary names" {
+test "ordinary names round trip in parameters and expressions" {
     let src = """
         proc own(move: u32, is: u32) -> u32 {
           lease channel_tx: u32 = move + is;
@@ -444,66 +389,10 @@ test "ownership words stay usable as ordinary names" {
         """
     let parsed = parse_source(src)
     assert parsed.diags.is_empty()
-    assert parsed.module.procs[0].params[0].name == "move" && !parsed.module.procs[0].params[0].is_move
+    assert parsed.module.procs[0].params[0].name == "move"
     let .Ok(once) = format_source(src) else { assert false; return }
     assert once.contains("proc own(move: u32, is: u32) -> u32")
     assert once.contains("own(move, channel_tx)")
-    let bad = parse_source("proc f(p: pool<Option<shared<u32>>>) { return; }")
-    assert mallow.diag.has_code(bad.diags, "E0102")
-}
-
-test "protocol roles, permissions and terminal states round trip" {
-    let src = """
-        protocol FrameHandoff {
-          roles:Page,Ui;
-          states:PageOwned{Page:rw},InChannel,UiOwned{Ui:rw},Shown{Page:ro,Ui:ro},Freed;
-          terminal:Shown,Freed;
-          transition page_commit:Page(PageOwned->InChannel);
-          transition ui_recv:Ui(InChannel->UiOwned);
-          transition ui_show:Ui(UiOwned->Shown);
-          transition ui_destroy:Ui(UiOwned->Freed);
-        }
-        """
-    let parsed = parse_source(src)
-    assert parsed.diags.is_empty()
-    let p = parsed.module.protocols[0]
-    assert p.slots == 1 && p.states.len() == 5 && p.permissions.len() == 4
-    assert p.roles == ["Page", "Ui"] && p.terminal == ["Shown", "Freed"]
-    assert p.permissions[1].state == "UiOwned" && p.permissions[1].role == "Ui" && p.permissions[1].writable
-    assert !p.permissions[2].writable
-    assert p.transitions[1].actor == "Ui" && p.transitions[1].to_state == "UiOwned"
-    let .Ok(once) = format_source(src) else { assert false; return }
-    let states = "PageOwned { Page: rw } | InChannel | UiOwned { Ui: rw } | Shown { Page: ro, Ui: ro } | Freed"
-    assert once.contains("roles: Page, Ui;")
-    assert once.contains("states: $states;")
-    assert once.contains("terminal: Shown, Freed;")
-    assert once.contains("transition ui_recv: Ui(InChannel -> UiOwned);")
-    let .Ok(twice) = format_source(once) else { assert false; return }
-    assert once == twice
-    let bad = parse_source("protocol P { roles: A; states: S { A: wo }; }")
-    assert mallow.diag.has_code(bad.diags, "E0102")
-}
-
-test "a protocol without roles formats exactly as before" {
-    let src = """
-        protocol Ring {
-          slots: 2;
-          states: Free | Busy;
-          transition take: Free -> Busy;
-          transition put: Busy -> Free;
-          invariant one: count(Busy) <= 1;
-          liveness: no_deadlock, always_can_reach(Free);
-        }
-        """
-    let parsed = parse_source(src)
-    assert parsed.diags.is_empty()
-    let p = parsed.module.protocols[0]
-    assert p.roles.is_empty() && p.permissions.is_empty() && p.terminal.is_empty()
-    assert p.transitions[0].actor.is_empty()
-    let .Ok(out) = format_source(src) else { assert false; return }
-    assert out.trim() == src.trim()
-    // Without roles, the slot count is still required.
-    assert !parse_source("protocol P { states: A | B; transition t: A -> B; }").diags.is_empty()
 }
 
 test "comptime laws diagnose s2 and ct while preserving signed comparisons" {
@@ -515,7 +404,6 @@ test "comptime laws diagnose s2 and ct while preserving signed comparisons" {
         law s1 { (1 << 64) == 0 }
         law s2 { 18446744073709551615 < 1 }
         law s3 { nosuch(3) == 4 }
-        law every_u64_exceeds_max(x: u64) { x > BIG }
         law ct { 18446744073709551615 < 1 }
         law indirect { ALIAS <= 1 }
         law signed { -1 < 1 && i64(BIG) < 0 }

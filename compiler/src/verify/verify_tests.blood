@@ -857,8 +857,7 @@ test "Round 11 bswap and vmovq write hardware width and SIMD displacement must f
     assert has_diag_code(compile_and_verify(disp, .Some(.X86_64)).diags, "E0341")
 }
 
-// Shared with the law and equivalence tests. These mutations restore the
-// unchecked IR shapes that lowering now prevents.
+// Restore the unchecked IR shapes that lowering now prevents.
 priv fn narrow_extremum_result(mut pr: mallow.ir.IrProc) {
     for op in pr.ops {
         if op is .Call { dst: .Some(d), callee, .. } && (callee == "min" || callee == "max") {
@@ -1505,26 +1504,6 @@ test "unsupported safe x86 rotate and crc32 instructions fail during check" {
     }
 }
 
-test "parallel scopes reject unchecked widths, shared mutation and escaping control" {
-    let src = """
-        proc worker(i:u64, src:slice<u8>, dst:mut slice<u8>) { }
-        export proc launch(width:u64, data:mut slice<u8>, items:slice<u8>) {
-          if width > 0 {
-            par for b in chunks(data, width) { worker(b.index, items, b.slice); }
-          }
-        }
-        """
-    for bad in [src.replace("width > 0", "width >= 0"),
-                src.replace("items:slice", "items:mut slice"),
-                src.replace("worker(b.index", "return; worker(b.index"),
-                src.replace("worker(b.index", "break; worker(b.index"),
-                src.replace("worker(b.index", "continue; worker(b.index"),
-                src.replace("proc worker", "global g:[u8;1]; proc worker").replace("{ }", "{ g[0] = 42; }")] {
-        let c = mallow.ir.compile_to_ir(bad, .None)
-        assert !c.diags.is_empty() || !verify_module(c.ir, VerifyConfig.default()).diags.is_empty()
-    }
-}
-
 test "all integer backends widen bitwise inputs before the operation and preserve shift width" {
     for target in [mallow.syntax.TargetArch.X86_64, .Arm64, .Wasm32, .Ptx] {
         for ty in ["u8", "u16", "u32", "i8", "i16", "i32"] {
@@ -1560,23 +1539,6 @@ test "all integer backends widen bitwise inputs before the operation and preserv
             assert checks == 7
         }
     }
-}
-
-test "scratch capacity must match this exact partition and scratch cannot alias the output" {
-    let src = """
-        proc worker(i:u64, data:mut slice<u8>, s:mut slice<u8>) {}
-        export proc draw(fb:mut slice<u8>, scratch:mut slice<u8>) {
-          if chunk_count(fb, 4) <= scratch.len {
-            par for b in chunks(fb, 4) with s in scratch { worker(b.index, b.slice, s); }
-          }
-        }
-        """
-    assert compile_and_verify(src, .None).diags.is_empty()
-    for bad in [src.replace("chunk_count(fb, 4)", "chunk_count(fb, 8)"),
-                src.replace("chunk_count(fb, 4)", "1")] {
-        assert has_diag_code(compile_and_verify(bad, .None).diags, "E0341")
-    }
-    assert has_diag_code(compile_and_verify(src.replace("with s in scratch", "with s in fb"), .None).diags, "E0348")
 }
 
 priv fn guard_probe(need: str, body: str) -> str {

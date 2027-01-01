@@ -24,8 +24,6 @@ Ideas we want to prove or build once we know how to make them 100% honest, sound
   Extend `Tv.lean` beyond scalar/struct/LUT procedures to loops (via invariant/lockstep bisimulation), SIMD vector semantics, and floating point, plus a structured property/differential harness.
 - **Lean-inferred certificates (`Certify.lean` replacing `lean_cert.blood`).**
   Today `compiler/src/emit/lean_cert.blood` (~2,400 LOC) re-implements Lean's abstract interpreter by hand so Blood can emit certificate hints. Running fixpoint inference directly inside Lean on the decoded machine code would eliminate certificate-vs-checker drift forever (Audit PR 17). Needs a compile-time benchmark prototype first.
-- **Move `solver.blood` into Lean (`Tv.lean` + Lean `bv_decide` / CaDiCaL).**
-  Retire the ~2,300 lines of Blood-side LRAT/Farkas/CDCL/bit-blaster code so `law` checking trusts only Lean's kernel and `Lang.lean` semantics (Audit PR 13).
 - **Lean-specified policy extraction.**
   Unify policy extraction into one `SourcePolicy` (done), then formalize the source-to-policy contract in Lean so even the policy boundary shrinks.
 - **Reproducible silicon differential harness.**
@@ -33,8 +31,8 @@ Ideas we want to prove or build once we know how to make them 100% honest, sound
 
 ## GPU, VRAM & Cross-Target Compute
 
-- **Async pipelined shared memory (`cp.async` + `commit_group`/`wait_group` via `Protocol.lean`).**
-  Double-buffered VRAM→SRAM pipelines proved race-free by `Protocol.lean`.
+- **Async pipelined shared memory (`cp.async` + `commit_group`/`wait_group`).**
+  Prove race freedom for double-buffered transfers from VRAM to SRAM.
 - **Write-race checks for SPIR-V, Metal, and WGSL + scalar params on portable GPU kernels.**
   Extend `Ptx/RaceFree.lean`'s static write-disjointness prover to SPIR-V/Metal/WGSL and support scalar kernel arguments beyond buffers.
 - **Indirect GPU dispatch & multi-dispatch command graphs.**
@@ -53,6 +51,6 @@ Ideas we want to prove or build once we know how to make them 100% honest, sound
 - **Source-mapped Lean rejection diagnostics.**
   Carry source spans per `MachInsn` so if Lean ever rejects a compiler-emitted object, the diagnostic points directly to the `.mlw` line, buffer name, and missing bound—and explicitly flags frontend-accepts/Lean-rejects mismatches as compiler bugs.
 - **Direct OS / proactor ergonomics (`io_uring` / `kqueue`) without C shims.**
-  Build on `Protocol.lean` + `own<T>` + typed channels so Mallow kernels can drive OS proactor rings directly with Lean-checked buffer hand-offs and zero layers of C glue.
+  Prove that host-managed buffer hand-offs respect the lifetime of each outstanding I/O operation.
 - **Clean split of `emit/x86.blood` monolith.**
   Split the 5,000-line x86 backend along its numbered passes (`x86_select`, `x86_live`, `x86_alloc`, `x86_frame`) with byte-identical output (Audit PR 16).

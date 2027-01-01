@@ -2284,24 +2284,19 @@ test "division by max and guarded unsigned low word certify in Lean" {
     }
 }
 
-test "native disjoint views and typed fork-join match the C oracle on one and eight threads" {
+test "native disjoint views match the C oracle" {
     provide { std.sys.Host, mallow.verify.MwCert } {
-        let tmp = std.r#test.TempDir.with_prefix("mw_parallel_")?
+        let tmp = std.r#test.TempDir.with_prefix("mw_views_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
-        for name in ["d_split", "split_views", "par_bands"] {
+        for name in ["d_split", "split_views"] {
             let src = std.sys.Fs.read_text("../tests/corpus/$name.mlw")?
             let xm = verified_probe(src)?
             std.sys.Fs.write("$dir/$name.o", deterministic_object(xm)?)?
-            if name == "par_bands" {
-                let ir = c_test_ir(src)
-                std.sys.write_text("$dir/kernel.h", generate_c_header(ir, name))?
-                std.sys.write_text("$dir/abi.s", emit_abi_fingerprint_asm(ir, name))?
-            }
         }
-        std.sys.write_text("$dir/main.c", std.sys.Fs.read_text("../tests/csrc/parallel.c")?)?
-        c_test_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Werror", "-pthread", "main.c", "d_split.o",
-            "split_views.o", "par_bands.o", "abi.s", "-o", "live"])?
+        std.sys.write_text("$dir/main.c", std.sys.Fs.read_text("../tests/csrc/split_views.c")?)?
+        c_test_run(dir, "cc", ["-std=c11", "-O2", "-Wall", "-Werror", "main.c", "d_split.o",
+            "split_views.o", "-o", "live"])?
         c_test_run(dir, "$dir/live", [])?
     }
 }

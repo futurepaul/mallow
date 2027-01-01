@@ -3,9 +3,9 @@
 Every `mlw` block on this page is certified by [`check.sh`](../check.sh).
 
 - [File layout](#file-layout) · [Types](#types) · [Statements](#statements) · [Arithmetic](#arithmetic)
-- [Proving bounds](#proving-bounds) · [Contracts](#contracts) · [Layouts and pools](#layouts-and-pools) · [Views and parallel calls](#views-and-parallel-calls)
+- [Proving bounds](#proving-bounds) · [Contracts](#contracts) · [Layouts and pools](#layouts-and-pools) · [Views](#views)
 - [SIMD and raw instructions](#simd-and-raw-instructions) · [Inline procs](#inline-procs) · [Many targets](#many-targets)
-- [GPU kernels](#gpu-kernels) · [Bounded loops](#bounded-loops) · [Laws](#laws) · [Unsafe edges](#unsafe-edges) · [Ownership](#ownership)
+- [GPU kernels](#gpu-kernels) · [Bounded loops](#bounded-loops) · [Laws](#laws) · [Unsafe edges](#unsafe-edges)
 
 ## File layout
 
@@ -172,7 +172,7 @@ export proc sum_list(nodes: pool<Node>, start: u32) -> u32 {
 
 `layout Rgba align(16) { … }` sets alignment. `packed layout` removes padding. Nothing about an index loaded from memory is known, so guard it as above.
 
-## Views and parallel calls
+## Views
 
 ```mlw
 target x86_64;
@@ -188,24 +188,10 @@ export proc two_tone(buf: mut slice<u8>, mid: u64) requires mid <= buf.len {
   fill(left, 1);
   fill(right, 2);
 }
-
-proc paint(row: u64, px: mut slice<u32>) {
-  for i in 0..px.len {
-    px[i] = u32(row);
-  }
-}
-
-export proc paint_rows(fb: mut slice<u32>, width: u64) {
-  if width > 0 {
-    par for band in chunks(fb, width) {
-      paint(band.index, band.slice);
-    }
-  }
-}
 ```
 
 - `buf[a..b]` and `split` make views. Two mutable arguments must not overlap (`E0348`).
-- `par for` is x86-64 only. It calls a host function, `mw_par_for_<worker>`, that you supply. It must run each chunk once and join before it returns. See the [host contract](../../../tests/CONCURRENCY.md#host-contract).
+- The host can run separate calls concurrently with disjoint mutable slices. See [concurrent access](../../../tests/CONCURRENCY.md#concurrent-access).
 
 ## SIMD and raw instructions
 
@@ -331,7 +317,7 @@ requires x.len >= y.len
 
 ## Laws
 
-A `law` is checked when you run `mallow check`.
+A `law` names a compile-time assertion. Use it to check constants, layout sizes and field offsets.
 
 ```mlw
 target x86_64;
@@ -339,19 +325,9 @@ target x86_64;
 const LANES: u64 = 8;
 
 law lanes_is_pow2 { is_pow2(LANES) }
-
-proc twice(x: u32) -> u32 {
-  return x + x;
-}
-
-export proc shifted(x: u32) -> u32 {
-  return x << 1;
-}
-
-law shift_is_twice equiv(x: u32) { shifted(x) == twice(x) }
 ```
 
-`equiv` compares two integer procs for every input and prints `proved by LRAT`. If it finds no proof, it fails with `E0205`. `--allow-sampled` tests samples instead, which is not a proof.
+The expression must evaluate to true at compile time. A false result or a runtime dependency fails with `E0205`. Inside a procedure, use `check static <expr>;` for a local assertion.
 
 ## Unsafe edges
 
@@ -362,9 +338,3 @@ System calls and unsupported instructions go in `unsafe proc`. Give each one a t
 - Build with `--allow-unsafe`. Lean certifies the safe procs and the build lists the others. `mallow verify` refuses the file.
 
 See [`syscall_edge.mlw`](../examples/syscall_edge.mlw).
-
-## Ownership
-
-`own<T>`, `shared<T>`, `channel_tx<T>`, `move`, `freeze` and `protocol` describe who may touch a value. The checker reports use after move, leaks and double frees as `E0370` to `E0376`.
-
-**You can't build with them yet.** No back end lowers handles, so a proc that takes `own<Frame>` stops at `E0301: unknown type`. Pass plain slices for now, and keep ownership in the host language.

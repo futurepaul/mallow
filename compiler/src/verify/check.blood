@@ -89,7 +89,6 @@ pub struct ModuleVerifyReport {
     pub total_checks: u32
     pub elided_checks: u32
     pub max_stack_bytes: u32
-    pub law_proofs: Vec<LawProofSummary>
     pub assumptions: Vec<str>
     pub launch_preconditions: Vec<str>
     pub diags: Vec<mallow.diag.Diag>
@@ -383,7 +382,7 @@ pub fn check_proc_with_invs(
                             diags.push(mallow.diag.Diag.at("E0348", sp, "cannot prove mutable sub-slices disjoint"))
                         }
                     } else {
-                        diags.push(mallow.diag.Diag.at("E0341", sp, "cannot prove slice or chunk bounds"))
+                        diags.push(mallow.diag.Diag.at("E0341", sp, "cannot prove slice bounds"))
                     }
                 }
                 if op is .CheckAssert { cond, is_static } {
@@ -1663,8 +1662,8 @@ priv fn transfer_gpu_mul(mut st: BlockInv, d: u32, l: u32, r: u32, tl: Tnum, tr:
     st.tnums.insert(d, Tnum { value: tn.value & ~low, mask: tn.mask & ~low })
     // Neither factor is negative and the largest product fits, so nothing wraps.
     let (.Some((ll, lh)), .Some((rl, rh))) = (natural_range(st.dbm, l), natural_range(st.dbm, r)) else { return }
-    if mul_i64_checked(lh, rh) is .Some(hi) && hi <= max && mul_i64_checked(ll, rl) is .Some(lo) {
-        st.dbm.set_bounds(d, lo, hi)
+    if ll <= lh && rl <= rh && (rh == 0 || lh <= max / rh) {
+        st.dbm.set_bounds(d, ll * rl, lh * rh)
     }
 }
 
@@ -2663,10 +2662,6 @@ priv fn check_call_args(
         let arg_cap = st.caps.get_cloned(av) ?? .RawPtr
         let arg_tag = st.pool_tags.get_cloned(av) ?? .Untagged
         let arg_num = k + 1
-        if !sig.executor_for.is_empty() && arg_cap.is_mutable()
-            && !(param.ty is .Slice { is_mut: true, .. } | .Pool { is_mut: true, .. }) {
-            diags.push(mallow.diag.Diag.at("E0348", span, "parallel captures cannot alias mutable capabilities"))
-        }
         match param.ty {
             .Slice { elem_label: pe, is_mut: pm, .. } => {
                 if arg_cap is .SlicePtr { is_mut: am, .. } {

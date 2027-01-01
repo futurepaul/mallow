@@ -83,37 +83,6 @@ test "lint W0601 checks each output span and ignores ordinary mut pointers" {
     assert has_lint(r, "W0601", "bad", "hit.key_len", "offset")
 }
 
-test "lint W0602 vector, assembly and GPU kernels require independent scalar laws" {
-    let r = lint_case("""
-        target x86_64(+avx2), ptx;
-        export proc vector(x: u32x4) -> u32x4 { return x + x; }
-        export unsafe proc raw() { push rbx; pop rbx; return; }
-        gpu proc sync() workgroup(32) { barrier(); }
-        proc internal(x: v128) -> v128 { return x; }
-        proc plain(x: u64) -> u64 { return x; }
-        """)
-    assert r.warnings == 3
-    for name in ["vector", "raw", "sync"] {
-        assert has_lint(r, "W0602", name, "law", "pure scalar")
-    }
-}
-
-test "lint W0602 accepts result and direct scalar comparisons but rejects wrappers and self laws" {
-    let src = """
-        target x86_64(+avx2);
-        proc reference(x: u64) -> u64 { return x; }
-        export proc fast(x: u64) -> u64 { vpxor ymm0, ymm0, ymm0; return x; }
-        proc wrapper(x: u64) -> u64 { return fast(x); }
-        """
-    assert lint_case("$src\nlaw same(x: u64) for fast { result == reference(x) }").findings.is_empty()
-    assert lint_case("$src\nlaw same(x: u64) { reference(x) == fast(x) }").findings.is_empty()
-    let r = lint_case("$src\nlaw bogus(x: u64) { fast(x) == fast((x)) }\nlaw circular(x: u64) { fast(x) == wrapper(x) }")
-    assert r.warnings == 2
-    assert has_lint(r, "W0602", "bogus", "itself", "independent")
-    assert has_lint(r, "W0602", "fast", "law", "scalar")
-    assert lint_case("$src\nlaw different(x: u64) { fast(x) == fast(x + 1) }").warnings == 1
-}
-
 test "lint W0603 adjacent runs stop at type boundaries and private interfaces" {
     let r = lint_case("""
         target x86_64;

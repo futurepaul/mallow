@@ -10,7 +10,7 @@ Everything flows **from Lean 4 down into Blood** via `lake exe mw-gen-blood --wr
 | --- | --- | --- |
 | **1. New OS or ABI on an existing CPU** (e.g. macOS ARM64, Windows x64, FreeBSD, bare-metal) | `Core/Abi.lean` (+ container parser only if not ELF64/Mach-O64) + thin `.mlw` syscall module | Small ABI theorems only; **zero** new instruction or bounds proofs |
 | **2. New instructions / ISA extension on an existing target** (e.g. AVX-512 VNNI, NEON dotprod, PTX `mma.sync`) | `<Arch>/Mach.lean`, `<Arch>/Machine.lean`, `<Arch>/Step*.lean`, `emit/<arch>.blood` | Encoding roundtrip + step preservation for the new ops only |
-| **3. Brand-new CPU or GPU architecture** (e.g. RISC-V RV64GC, SPIR-V Vulkan compute) | New `<Arch>/` adapter over shared `Core/` + `emit/<arch>.blood` | Thin ISA-to-`Core/` adapter; inherits `Lang`, `Core/Abi`, `Core/DiffGraph`, `Core/Caps`, `Protocol`, and `SourcePolicy` |
+| **3. Brand-new CPU or GPU architecture** (e.g. RISC-V RV64GC, SPIR-V Vulkan compute) | New `<Arch>/` adapter over shared `Core/` + `emit/<arch>.blood` | Thin ISA-to-`Core/` adapter; inherits `Lang`, `Core/Abi`, `Core/DiffGraph`, `Core/Caps`, and `SourcePolicy` |
 
 ---
 
@@ -49,11 +49,10 @@ Everything flows **from Lean 4 down into Blood** via `lake exe mw-gen-blood --wr
 
 ## Case 3: Brand-new CPU or GPU architecture
 
-A new architecture plugs into **five shared pieces you do not rewrite**:
+A new architecture plugs into **four shared pieces you do not rewrite**:
 - `lean/MallowCert/Lang.lean` → `compiler/src/ir/lang_gen.blood` (scalar arithmetic, casts, layout size/align/field offsets)
 - `lean/MallowCert/Core/Abi.lean` → `compiler/src/ir/abi_gen.blood` (register & caller-stack parameter placement)
 - `lean/MallowCert/Core/DiffGraph.lean` & `Core/Caps.lean` (relational bounds, early-return refinement, `min`/mask/div rules, stack-slot capabilities & init tracking)
-- `lean/MallowCert/Protocol.lean` → `compiler/src/verify/protocol_gen.blood` (ownership / channel / slot-pool exclusivity)
 - `compiler/src/verify/mach_policy.blood` (`extract_source_policy` → thin per-target wire serializer)
 
 ### Step-by-step checklist

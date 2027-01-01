@@ -8,8 +8,8 @@ Never ship something that *looks* like a safety mechanism without being one.
 
 - **Fail closed everywhere.** `mallow check --certify-inproc` and `mallow build` run the exact same Lean verifier; rejected builds never write output bytes.
 - **Bad calls trap, never silently forge values.** Violated export `requires` executes `ud2` (x86-64), `brk #1` (ARM64), or `unreachable` (Wasm32) — never a quiet `return 0`.
-- **Uncertified outputs are loud and quarantined.** `--emit asm` is explicitly labeled uncertified; sampled `law .. equiv` refuses unless `--allow-sampled` is passed; `--allow-unsafe` lists every uncertified procedure and `mallow verify` refuses the resulting object.
-- **Delete half-measures.** Legacy `freeze` (random byte fuzzing that missed domain invariants), untrusted `protocol.blood`, text certificates, and no-op JSX tags were deleted rather than left half-working beside the real proof path.
+- **Uncertified outputs are loud and quarantined.** `--emit asm` is explicitly labeled uncertified; `--allow-unsafe` lists every uncertified procedure and `mallow verify` refuses the resulting object.
+- **Delete half-measures.** Remove incomplete syntax and obsolete certificate paths when the underlying checks go away.
 
 ## 2. Design and verify from the bottom up
 
@@ -22,13 +22,13 @@ The compiler is **not** trusted for memory safety. The final executable artifact
 
 ## 3. One source of truth — cascade from Lean downward
 
-Never maintain duplicate instruction tables, ABI rules, layout formulas, or protocol state machines by hand in both Lean and Blood.
+Never maintain duplicate instruction tables, ABI rules, or layout formulas by hand in both Lean and Blood.
 
 - **Define and prove once in Lean, generate Blood automatically** via `mw-gen-blood --check` as a hard build gate:
   - Machine instruction schemas (`x86_mach_gen.blood`, `arm64_mach_gen.blood`)
   - Language layout sizes/alignments/offsets (`lang_gen.blood`)
-  - Ownership & transfer protocols (`protocol_gen.blood`)
   - Cross-OS calling-convention parameter placement (`abi_gen.blood`)
+  - Seccomp policy compiler (`seccomp_gen.blood`)
 - **Scale as $O(\text{ISAs})$, never $O(\text{ISAs} \times \text{OSes})$.** OS/ABI differences belong in a small Lean table (`Core/Abi.lean`), a container format writer, and isolated OS syscall edge modules — never forked per-OS `.lean` proof files. See [docs/porting.md](porting.md).
 
 ## 4. One right way — no second, weaker paths
@@ -36,7 +36,7 @@ Never maintain duplicate instruction tables, ABI rules, layout formulas, or prot
 Every duplicated backend pass, alternate checker, or overlapping language abstraction rots silently and splits the trust story.
 
 - **Share ISA-neutral machinery once:** `Core/{Abi,DiffGraph,Caps}` in Lean; unified `SourcePolicy`, shared `regalloc.blood`, and hygienic `inline proc` in Blood.
-- **Prefer one clean abstraction over two overlapping ones.** Plain statements (`unsafe { }`, `io_submit`, `gpu_dispatch`) and `inline proc` beat ad-hoc macro/JSX layers.
+- **Prefer one clean abstraction over two overlapping ones.** Plain statements and `inline proc` keep control flow visible.
 
 ## 5. 1-to-1 structured assembly, not a speculative scalar optimizer
 
@@ -52,7 +52,7 @@ Mallow is structured assembly with a machine-code proof checker, not a C compile
 State clearly what Lean proves, what is only tested, and what is still trusted.
 
 - Every trust assumption (`unsafe`, `extern proc`, GPU launch contracts, assemblers, machine models) is printed by `mallow check --assumptions` and tracked in [docs/verification.md](verification.md).
-- Never conflate **memory safety** with **functional correctness** (`Tv.lean` / `law .. equiv`), or **existential / bounded checks** with **unconditional proofs**.
+- Never conflate **memory safety** with **functional correctness** (`Tv.lean`), or **existential / bounded checks** with **unconditional proofs**.
 
 ## 7. Zero C in the middle
 

@@ -3617,6 +3617,40 @@ test "arm64 CFG-TV opaque FP only skips conditionally executed comparisons" {
     }
 }
 
+test "arm64 artifacts authenticate object bytes even when every CFG row is skipped" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc probe(x:f64, y:f64, n:u64) -> u64 {
+                if n > 0 && x < y { return 1; }
+                return 0;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 0 && cfg.skipped_procs == 1
+            check_arm64_artifact(policy, cert, bytes, cfg)?
+            let a = mallow.verify.ArtifactInputs { target: .Arm64, policy, cert, object: bytes, cfg_tv: cfg.wire() }
+            let bad = a.object.clone()
+            bad[0] ^= 1
+            let .Err(message) = mallow.verify.check_artifact(a, bad) else { assert false; return }
+            assert message.contains("differs at byte 0")
+            let rejected = false
+            check_arm64_artifact(a.policy, a.cert, bad, cfg) catch {
+                e => { assert e.message == message; rejected = true }
+            }
+            assert rejected
+            a.cfg_tv = []
+            let .Err(missing) = mallow.verify.check_artifact(a, a.object) else { assert false; return }
+            assert missing == "Lean parse error: missing A6T1"
+            a.policy = [0u8]
+            let .Err(malformed) = mallow.verify.check_artifact(a, a.object) else { assert false; return }
+            assert malformed == "Lean parse error: arm64 policy decode: malformed A6P1"
+        }
+    }
+}
+
 test "arm64 CFG-TV opaque FP distinguishes dead defaults from live fallback transfers on both ABIs" {
     provide { mallow.verify.MwCert } {
         for source in [
@@ -3753,6 +3787,9 @@ test "arm64 CFG-TV opaque FP rejects safe store, sum and flag mutations on both 
                 assert file != bytes
                 assert mallow.verify.check_arm64_object_inproc(policy, cert, file) is .Ok
                 assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, file) is .Rejected
+                let a = mallow.verify.ArtifactInputs { target: .Arm64, policy: policy.clone(), cert, object: file, cfg_tv: cfg.wire() }
+                let .Err(message) = mallow.verify.check_artifact(a, a.object) else { assert false; return }
+                assert message.contains("Rejected by Lean: ARM64 CFG-TV")
             }
         }
     }

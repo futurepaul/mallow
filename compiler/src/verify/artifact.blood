@@ -100,11 +100,25 @@ priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, herm
     .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, cfg_tv: cfg.wire(), object, coverage: cfg.coverage.clone() })
 }
 
+/// Lean checks object safety even if all CFG rows are skipped. A parse
+/// error precedes that check, so recover the original object diagnostics
+/// only then. Save the CFG error before the next call overwrites it.
+pub fn check_arm64_artifact_bytes(tv: [u8], policy: [u8], cert: [u8], bytes: [u8]) -> Result<(), str> needs { MwCert } {
+    let status = check_arm64_cfg_tv_inproc(tv, policy, cert, bytes)
+    if status is .Ok { return .Ok(()) }
+    let message = mach_check_error(status)
+    if status is .ParseError {
+        let safety = check_arm64_object_inproc(policy, cert, bytes)
+        if !(safety is .Ok) { return .Err(mach_check_error(safety)) }
+    }
+    .Err(message)
+}
+
 /// Have Lean check `bytes`, not the rebuilt object, against the source inputs.
 pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs { MwCert } {
     let status = match a.target {
         .X86_64 => check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes)
-        .Arm64 => check_arm64_object_inproc(a.policy, a.cert, bytes)
+        .Arm64 => return check_arm64_artifact_bytes(a.cfg_tv, a.policy, a.cert, bytes)
         .Wasm32 => check_wasm_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes)
         .Ptx => check_ptx_inproc(a.policy, a.cert, bytes)
         .Spirv => check_spirv_object_inproc(a.policy, a.cert, bytes)
@@ -112,10 +126,6 @@ pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs {
         .Wgsl => check_wgsl_object_inproc(a.policy, a.cert, bytes)
     }
     if !(status is .Ok) { return .Err(mach_check_error(status)) }
-    if a.target is .Arm64 {
-        let tv = check_arm64_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes)
-        if !(tv is .Ok) { return .Err(mach_check_error(tv)) }
-    }
     .Ok(())
 }
 

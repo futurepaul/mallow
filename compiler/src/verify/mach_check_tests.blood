@@ -7,6 +7,12 @@ pub fn check_cert_wire_inproc(policy: [u8], bytes: [u8]) -> MachCheckStatus need
     mach_status(MwCert.check_wire_with_policy(policy, bytes))
 }
 
+/// Isolate the object check in mutation tests. Production always checks X6T1 too.
+pub fn check_object_wire_inproc(policy: [u8], cert_wire: [u8], elf_bytes: [u8]) -> MachCheckStatus needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .InitError }
+    mach_status(MwCert.check_object_with_policy(policy, cert_wire, elf_bytes))
+}
+
 /// Validate the generated wire framing, fingerprint and every instruction
 /// with the linked Lean decoder.
 pub fn check_mach_insns(insns: [mallow.isa.MachInsn]) -> MachCheckStatus needs { MwCert } {
@@ -2719,8 +2725,8 @@ test "secret and volatile parameters write the policy rows that explicit masks w
         let elf = mallow.emit.emit_x86_elf64(xm)?
         assert elf == mallow.emit.emit_x86_elf64(mallow.emit.lower_to_x86(plain.ir, analyze_callgraph(plain.ir, 0))?)?
         assert check_object_wire_inproc(public_policy_wire(marked.ir), cert.cert_wire, elf) is .Ok
-        // Lean's translation check has no reading of these rows, so there is no witness.
-        assert tv_wire(plain.ir).len() > 16 && tv_wire(marked.ir).len() == 16
+        let cfg = mallow.emit.x86_cfg_report(xm)?
+        assert check_x86_cfg_tv_inproc(cfg.wire(), public_policy_wire(marked.ir), cert.cert_wire, elf) is .Ok
     }
 }
 

@@ -3,9 +3,8 @@ import Impl
 /-! Each public specification states only the desired result. The implementation
     can change its lookup strategy, carry propagation or rounding algorithm. -/
 namespace BumperCars
-open Impl MallowCert MallowCert.Spec MallowCert.Tv
+open Impl MallowCert MallowCert.Spec MallowCert.X86.Cfg MallowCert.Core.CfgTv
 
-set_option maxHeartbeats 2000000
 set_option maxRecDepth 4096
 
 /-- HTML ASCII whitespace, quotes, ampersand, slash and tag delimiters. -/
@@ -13,40 +12,35 @@ def isHtmlSpaceOrDelim (c : UInt8) : Bool :=
   c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0c || c == 0x0d ||
   c == 0x22 || c == 0x26 || c == 0x27 || c == 0x2f || c == 0x3c || c == 0x3d || c == 0x3e
 
--- Exhaust all byte indices in the kernel, including the 244 negative cases.
+def htmlEntry (c : UInt8) : Word64 :=
+  byte (((tables.lookup 0).getD .empty)[c.toNat]?.getD 0)
+
+-- Exhaust the actual authenticated table, including all 244 negative cases.
 theorem html_correct (c : UInt8) :
-    html_classify_spec (byte c) = if isHtmlSpaceOrDelim c then 1 else 0 := by
+    htmlEntry c = if isHtmlSpaceOrDelim c then 1 else 0 := by
   have table : ∀ i : Fin 256,
-      html_classify_spec (byte (UInt8.ofFin i)) = if isHtmlSpaceOrDelim (UInt8.ofFin i) then 1 else 0 := by
+      htmlEntry (UInt8.ofFin i) = if isHtmlSpaceOrDelim (UInt8.ofFin i) then 1 else 0 := by
     decide +kernel
   exact table c.toFin
 
--- The only requirements at entry are a byte argument and the normal
--- read-only image of the object. In particular the index is always in range.
-theorem html_supplied (e : Env) (c : UInt8) (arg : e 0 = byte c) (ro : Loaded tables e) :
-    Supplied html_classify_graph e (html_classify_inputs (byte c)) := by
-  refine ⟨trivial,fun _ => ⟨⟨⟨arg,trivial⟩,?_⟩,by simp [html_classify_graph]⟩⟩
-  let t := (tables.lookup 0).getD ByteArray.empty
-  let off := wordOp .mul .w64 .unsigned (Lang.evalCast ⟨byte c⟩ .u64 .u8).toBitVec 1
-  apply ro 0 t (by rfl) .w8 off
-  have fits : ∀ i : Fin 256, (wordOp .mul .w64 .unsigned
-      (Lang.evalCast ⟨byte (UInt8.ofFin i)⟩ .u64 .u8).toBitVec 1).toNat + 1 ≤ 256 := by
-    decide +kernel
-  exact fits c.toFin
-
-theorem html_machine (ok : html_classify_proc.accepted) (c : UInt8) :
-    Matches html_classify_proc (html_classify_inputs (byte c))
-      (some (if isHtmlSpaceOrDelim c then 1 else 0, [])) := by
+/-- The loader chooses the relocated base and supplies the authenticated byte. -/
+theorem html_machine (ok : html_classify_proc.accepted) (c : UInt8) (base : Word64) :
+    Matches html_classify_proc [byte c]
+      (.effect (.reloc "0" false) [] base
+        (.effect (.load 1 false 1 0) [base,byte c] (htmlEntry c)
+          (.ret (some (if isHtmlSpaceOrDelim c then 1 else 0))))) := by
   rw [← html_correct]
-  exact html_classify_matches_machine ok _
+  have h := html_classify_matches_machine ok 1 [byte c] (fun _ i => if i = 0 then base else htmlEntry c)
+  change Matches _ _ (.effect (.reloc "0" false) [] base
+    (.effect (.load 1 false 1 0) [base,readBits .w8 (byte c)] (htmlEntry c)
+      (.ret (some (htmlEntry c))))) at h
+  rwa [byte_ok] at h
 
 structure U256 where
   a : Word64
   b : Word64
   c : Word64
   d : Word64
-
-def U256.input (x : U256) := StructState.words [x.a,x.b,x.c,x.d]
 
 def U256.nat (x : U256) : Nat :=
   x.a.toNat + 2^64 * x.b.toNat + 2^128 * x.c.toNat + 2^192 * x.d.toNat
@@ -55,10 +49,11 @@ def U256.nat (x : U256) : Nat :=
 def addSpec (a b : U256) : Nat × Nat :=
   ((a.nat + b.nat) % 2^256, (a.nat + b.nat) / 2^256)
 
+abbrev Output := Word64 × Word64 × Word64 × Word64 × Word64
+
 def output (r : Nat × Nat) : Output :=
-  (BitVec.ofNat 64 r.2, [(2,24,.w64,BitVec.ofNat 64 (r.1 / 2^192)),
-    (2,16,.w64,BitVec.ofNat 64 (r.1 / 2^128)), (2,8,.w64,BitVec.ofNat 64 (r.1 / 2^64)),
-    (2,0,.w64,BitVec.ofNat 64 r.1)])
+  (BitVec.ofNat 64 r.2, BitVec.ofNat 64 (r.1 / 2^192),
+    BitVec.ofNat 64 (r.1 / 2^128), BitVec.ofNat 64 (r.1 / 2^64), BitVec.ofNat 64 r.1)
 
 private def limb (x y k : Word64) : Word64 × Word64 :=
   let t := x + y
@@ -70,7 +65,8 @@ private theorem limb_ok (x y k : Word64) (bound : k.toNat ≤ 1) :
   constructor
   · have bit : (limb x y k).2 = 0 ∨ (limb x y k).2 = 1 := by
       unfold limb
-      bv_decide
+      dsimp only
+      split <;> split <;> decide
     rcases bit with h | h <;> rw [h] <;> decide
   unfold limb
   dsimp only
@@ -81,15 +77,7 @@ private def ripple (x y : U256) : Output :=
   let m := limb x.b y.b l.2
   let n := limb x.c y.c m.2
   let h := limb x.d y.d n.2
-  (h.2, [(2,24,.w64,h.1),(2,16,.w64,n.1),(2,8,.w64,m.1),(2,0,.w64,l.1)])
-
-private theorem add_graph (x y : U256) (z : StructState) :
-    add256_spec x.input y.input z = ripple x y := by
-  simp only [add256_spec, add256_graph, TvSpec.eval, TvIrProc.value, add64_op, or64_op, lt64_op,
-    List.map_cons, List.map_nil, Option.getD_some, readBits_w64, ripple, limb,
-    show (1 : Word64) ≠ 0 by decide, show ∀ x : Word64, x + 0 = x from BitVec.add_zero,
-    BitVec.lt_irrefl, ↓reduceIte, show ∀ x : Word64, x ||| 0 = x from fun _ => BitVec.or_zero]
-  rfl
+  (h.2,h.1,n.1,m.1,l.1)
 
 private theorem ripple_ok (x y : U256) : ripple x y = output (addSpec x y) := by
   have h0 := limb_ok x.a y.a 0 (by decide)
@@ -97,33 +85,58 @@ private theorem ripple_ok (x y : U256) : ripple x y = output (addSpec x y) := by
   have h2 := limb_ok x.c y.c _ h1.1
   have h3 := limb_ok x.d y.d _ h2.1
   rw [show (0 : Word64).toNat = 0 from rfl] at h0
-  simp only [ripple, output, addSpec, U256.nat, Prod.mk.injEq, List.cons.injEq, and_true, true_and]
+  simp only [ripple, output, addSpec, U256.nat, Prod.mk.injEq]
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   all_goals apply BitVec.eq_of_toNat_eq
   all_goals simp only [BitVec.toNat_ofNat] <;> omega
 
-theorem add256_correct (x y : U256) (z : StructState) :
-    add256_spec x.input y.input z = output (addSpec x y) :=
-  (add_graph x y z).trans (ripple_ok x y)
+/-- A store has no result in the IR. Quantify over every possible machine
+    response at that position, independently of all input words. -/
+def addReplies (x y : U256) (r : Nat → Word64) : Replies := fun _ i =>
+  [x.a,y.a,r 0,x.b,y.b,r 1,x.c,y.c,r 2,x.d,y.d,r 3][i]?.getD 0
 
--- The output can initially contain any bytes. Its address and the addresses
--- of the two input buffers never enter the arithmetic specification.
-theorem add256_supplied (e : Env) (x y : U256) (z : StructState)
-    (a : ∀ i : Fin 4, e.field 0 (8 * i.val) .w64 = x.input (8 * i.val) .w64)
-    (b : ∀ i : Fin 4, e.field 1 (8 * i.val) .w64 = y.input (8 * i.val) .w64) :
-    Supplied add256_graph e (add256_inputs x.input y.input z) := by
-  simp only [Supplied, add256_graph, Provides, List.mem_cons, List.not_mem_nil,
-    forall_eq_or_imp, or_false, forall_eq, true_and]
-  intro _
-  repeat' first
-    | constructor
-    | exact a 0 | exact a 1 | exact a 2 | exact a 3
-    | exact b 0 | exact b 1 | exact b 2 | exact b 3
+def addTrace (a b dst : Word64) (x y : U256) (r : Nat → Word64) (out : Output) : Trace :=
+  let round (off : Nat) (u v z reply : Word64) (rest : Trace) :=
+    Trace.effect (.load 8 false 1 off) [a,0] u
+      (.effect (.load 8 false 1 off) [b,0] v (.effect (.store 8 1 off) [dst,0,z] reply rest))
+  let (carry,w3,w2,w1,w0) := out
+  round 0 x.a y.a w0 (r 0) <| round 8 x.b y.b w1 (r 1) <|
+    round 16 x.c y.c w2 (r 2) <| round 24 x.d y.d w3 (r 3) (.ret (some carry))
 
-theorem add256_machine (ok : add256_proc.accepted) (x y : U256) (z : StructState) :
-    Matches add256_proc (add256_inputs x.input y.input z) (some (output (addSpec x y))) := by
-  rw [← add256_correct x y z]
-  exact add256_matches_machine ok _ _ _
+-- Keep canonicalization opaque. mk_eval proves the value independently
+-- of which operand the checker puts first.
+private def plus (x y : E) := bin (.alu .add .w64) x y
+private def carryBit (x y : E) := selectCC .w32 .ltU .w64 x y one zero
+
+private theorem carryBit_eq (v r : Values) (x y : E) :
+    (carryBit x y).eval eval v r = if x.eval eval v r < y.eval eval v r then 1 else 0 := by
+  change (mk (.choose .w32) (bin (.cmp .ltU .w64) x y) one zero).eval eval v r = _
+  simp only [bin, mk_eval, lt64_op]
+  split <;> simp [one, zero, Term.eval, eval, writeBits]
+
+private def step (x y k : E) : E × E :=
+  let t := plus x y
+  let z := plus t k
+  (z, bin (.alu .or .w64) (carryBit t x) (carryBit z t))
+
+private def addWords (x y : U256) (r v : Values) : Output :=
+  let l := plus (.reply 0) (.reply 1)
+  let m := step (.reply 3) (.reply 4) (carryBit l (.reply 0))
+  let n := step (.reply 6) (.reply 7) m.2
+  let h := step (.reply 9) (.reply 10) n.2
+  let get := Term.eval eval v (addReplies x y r 0)
+  (get h.2,get h.1,get n.1,get m.1,get l)
+
+theorem add256_correct (x y : U256) (r v : Values) : addWords x y r v = output (addSpec x y) := by
+  rw [← ripple_ok]
+  simp only [addWords, step, plus, bin, mk_eval, carryBit_eq, Term.eval, add64_op, or64_op]
+  simp [ripple, limb, addReplies]
+
+theorem add256_machine (ok : add256_proc.accepted) (a b dst : Word64)
+    (x y : U256) (r : Nat → Word64) :
+    Matches add256_proc [a,b,dst] (addTrace a b dst x y r (output (addSpec x y))) := by
+  rw [← add256_correct x y r (arguments add256_graph [a,b,dst])]
+  exact add256_matches_machine ok 1 [a,b,dst] (addReplies x y r)
 
 /-- Exact rounded source-over for one premultiplied channel, saturated even
     when supplied a triple outside the premultiplied domain. -/
@@ -135,16 +148,26 @@ private def fastBlend (src dst sa : Word64) :=
   let v := src + ((t + (t >>> 8)) >>> 8)
   if 255 < v then 255 else v
 
-private theorem blend_graph_eq (src dst sa : UInt8) :
-    blend_spec (byte src) (byte dst) (byte sa) = fastBlend (byte src) (byte dst) (byte sa) := by
-  have shr8 (v : Word64) : wordOp .shr .w64 .unsigned v 8 = v >>> 8 := shr64_op v 8
-  let e := blend_inputs (byte src) (byte dst) (byte sa)
-  have x : e (0 : Fin 256) = byte src := rfl
-  have y : e (1 : Fin 256) = byte dst := rfl
-  have z : e (2 : Fin 256) = byte sa := rfl
-  change blend_graph.body.value e = _
-  simp only [blend_graph, TvIrProc.value, x,y,z, byte_ok, add64_op, sub64_op, mul64_op,
-    shr8, gt64_op, fastBlend]
+private def blendTerm : E :=
+  let zx (i : Nat) := un (.zx .w8) (.input i)
+  let shr (x : E) := bin (.alu .shr .w64) x (.lit 8)
+  let t := plus (bin (.mul .w64) (zx 2) (bin (.alu .sub .w64) (.lit 255) (zx 4))) (.lit 128)
+  plus (zx 0) (shr (plus t (shr t)))
+
+private theorem blend_graph_eq (src dst sa : UInt8) (r : Replies) :
+    blend_spec 2 [byte src, byte dst, byte sa] r =
+      .ret (some (fastBlend (byte src) (byte dst) (byte sa))) := by
+  let v := arguments blend_graph [byte src, byte dst, byte sa]
+  let c := bin (.cmp .gtU .w64) blendTerm (.lit 255)
+  change (if c.eval eval v (r 0) != 0 then Trace.ret (some 255)
+    else Trace.ret (some (blendTerm.eval eval v (r 0)))) = _
+  have zx (x : UInt8) (y z : Word64) : eval (.zx .w8) (byte x) y z = byte x := byte_ok x
+  have shr8 (x z : Word64) : eval (.alu .shr .w64) x 8 z = x >>> 8 := shr64_op x 8 z
+  have x : v 0 = byte src := rfl
+  have y : v 2 = byte dst := rfl
+  have z : v 4 = byte sa := rfl
+  simp only [c, blendTerm, plus, bin, un, mk_eval, Term.eval, x,y,z,zx,
+    add64_op, mul64_op, sub64_op, shr8, gt64_op, fastBlend]
   split <;> simp_all
 
 -- Write p + 127 = 255*q + r. The inner shift produces either q or
@@ -166,8 +189,7 @@ private theorem rounded (p : Nat) (hp : p ≤ 65025) (s : Nat) (hs : s ≤ 255) 
   rw [show (2:Nat)^8 = 256 by decide, round255 p hp, Nat.mod_eq_of_lt (by omega)]
 
 theorem blend_correct (src dst sa : UInt8) :
-    (blend_spec (byte src) (byte dst) (byte sa)).toNat = srcOver src dst sa := by
-  rw [blend_graph_eq]
+    (fastBlend (byte src) (byte dst) (byte sa)).toNat = srcOver src dst sa := by
   have bound (x : UInt8) : x.toNat ≤ 255 := by have := x.toNat_lt; omega
   have widen (x : UInt8) : (byte x).toNat = x.toNat := by simp [byte]
   have hsa : byte sa ≤ 255 := by rw [BitVec.le_def, widen]; exact bound sa
@@ -181,26 +203,24 @@ theorem blend_correct (src dst sa : UInt8) :
     show (255 : Word64).toNat = 255 from rfl, show (128 : Word64).toNat = 128 from rfl,
     rounded _ product _ srcBound] at * <;> omega
 
-theorem blend_supplied (e : Env) (src dst sa : UInt8)
-    (s : e 0 = byte src) (d : e 1 = byte dst) (a : e 2 = byte sa) :
-    Supplied blend_graph e (blend_inputs (byte src) (byte dst) (byte sa)) := by
-  simp only [Supplied, blend_graph, Provides, List.not_mem_nil, false_implies,
-    forall_const, and_true, true_and]
-  intro _
-  split <;> repeat' first | constructor | exact s | exact d | exact a
-
 theorem blend_machine (ok : blend_proc.accepted) (src dst sa : UInt8) :
-    Matches blend_proc (blend_inputs (byte src) (byte dst) (byte sa))
-      (some (BitVec.ofNat 64 (srcOver src dst sa), [])) := by
-  rw [← blend_correct, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    Matches blend_proc [byte src,byte dst,byte sa]
+      (.ret (some (BitVec.ofNat 64 (srcOver src dst sa)))) := by
+  rw [← blend_correct, BitVec.ofNat_toNat, BitVec.setWidth_eq, ← blend_graph_eq src dst sa (fun _ _ => 0)]
   exact blend_matches_machine ok _ _ _
 
-/-- The high and low halves together are the exact natural-number product,
-    including at the maximal unsigned inputs. -/
-theorem product_correct (a b : Word64) :
-    (wordOp .mulhi .w64 .unsigned a b).toNat * 2^64 +
-      (wordOp .mul .w64 .unsigned a b).toNat = a.toNat * b.toNat := by
-  rw [mulhi64_op, mul64_op, mulhi_product]
+/-- The two halves recover the entire unsigned product. -/
+theorem product_correct (x y : Word64) :
+    (eval .high x y 0).toNat * 2^64 + (eval (.mul .w64) x y 0).toNat = x.toNat * y.toNat := by
+  have h : x.toNat * y.toNat < 2^64 * 2^64 :=
+    Nat.mul_lt_mul_of_lt_of_lt x.isLt y.isLt
+  rw [mul64_op, eval, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt ((Nat.div_lt_iff_lt_mul (by decide)).mpr h), BitVec.toNat_mul, Nat.mul_comm]
+  exact Nat.div_add_mod _ _
+
+#print axioms html_machine
+#print axioms add256_machine
+#print axioms blend_machine
 
 def adlerStep (s : Nat × Nat) (b : UInt8) : Nat × Nat :=
   let a := (s.1 + b.toNat) % 65521
@@ -218,3 +238,31 @@ theorem adler_correct (bytes : ByteArray) :
   rw [adlerLoop, getElem?_pos bytes i hi, Option.getD_some]
 
 end BumperCars
+
+-- Quoted data and the public name are independently bound to the artifact.
+#guard !({Impl.html_classify_proc with tables := []} : MallowCert.Spec.Proc).accepted
+#guard !({Impl.add256_proc with graph := {Impl.add256_graph with ir := Impl.blend_graph.ir}} : MallowCert.Spec.Proc).accepted
+#guard !({Impl.blend_proc with name := "missing"} : MallowCert.Spec.Proc).accepted
+
+open Lean in
+run_cmd do
+  let env ← getEnv
+  let modules := [`MallowCert.Spec, `Impl, env.header.mainModule]
+  let mut seen : NameSet := {}
+  let mut count := 0
+  for (name, ci) in env.constants do
+    let mod := if let some i := env.getModuleIdxFor? name then
+        env.header.moduleNames[i.toNat]! else env.header.mainModule
+    unless modules.contains mod do continue
+    if ci matches .axiomInfo _ then throwError "Unexpected axiom {name}"
+    if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
+      throwError "Incomplete declaration {name}"
+    if ci.isTheorem then
+      seen := seen.insert mod
+      count := count + 1
+      for ax in ← collectAxioms name do
+        unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
+          throwError "{name} depends on forbidden axiom {ax}"
+  for mod in modules do
+    unless seen.contains mod do throwError "{mod} missing from specification audit"
+  logInfo m!"Audited {count} specification and demo theorems, 0 forbidden axioms, 0 sorry"

@@ -6,7 +6,6 @@ pub struct ArtifactInputs {
     pub target: mallow.syntax.TargetArch
     pub policy: Vec<u8>
     pub cert: Vec<u8>
-    pub tv: Vec<u8> = []
     pub cfg_tv: Vec<u8> = []
     pub object: Vec<u8>
     pub x86_stack_bound: u32 = 0
@@ -33,7 +32,7 @@ pub fn artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, macho: bo
             let (policy, cert, object, cfg) = mallow.emit.arm64_cfg_artifact(link_order(modules, root), if macho { .MachO64 } else { .Elf64 }) catch {
                 mallow.emit.ElfEmitError { message } => return .Err(message)
             }
-            .Ok(ArtifactInputs { target: .Arm64, policy, cert, object, tv: cfg.wire(), coverage: cfg.coverage.clone() })
+            .Ok(ArtifactInputs { target: .Arm64, policy, cert, object, cfg_tv: cfg.wire(), coverage: cfg.coverage.clone() })
         }
         .Wasm32 => match mallow.emit.emit_wasm_linked(link_order(modules, root)) {
             .Ok(a) => .Ok(ArtifactInputs { target: .Wasm32, policy: a.policy.clone(), cert: a.cert.clone(), object: a.wasm.clone(),
@@ -98,15 +97,13 @@ priv fn x86_artifact_inputs(modules: Vec<WorkspaceModuleResult>, root: u64, herm
         .Err(e) => return .Err(e.message)
     }
     let cfg = mallow.emit.x86_cfg_report(linked) catch { e => return .Err(e.message) }
-    let tv = tv_workspace(modules, root)
-    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, tv, cfg_tv: cfg.wire(), object, coverage: cfg.coverage.clone() })
+    .Ok(ArtifactInputs { target: .X86_64, policy, cert: report.cert_wire.clone(), x86_stack_bound: report.stack_bound, cfg_tv: cfg.wire(), object, coverage: cfg.coverage.clone() })
 }
 
 /// Have Lean check `bytes`, not the rebuilt object, against the source inputs.
 pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs { MwCert } {
     let status = match a.target {
-        .X86_64 => if !a.cfg_tv.is_empty() { check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes) }
-            else { check_object_wire_inproc(a.policy, a.cert, bytes) }
+        .X86_64 => check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes)
         .Arm64 => check_arm64_object_inproc(a.policy, a.cert, bytes)
         .Wasm32 => check_wasm_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes)
         .Ptx => check_ptx_inproc(a.policy, a.cert, bytes)
@@ -116,13 +113,7 @@ pub fn check_artifact(a: ArtifactInputs, bytes: [u8]) -> Result<(), str> needs {
     }
     if !(status is .Ok) { return .Err(mach_check_error(status)) }
     if a.target is .Arm64 {
-        let tv = check_arm64_cfg_tv_inproc(a.tv, a.policy, a.cert, bytes)
-        if !(tv is .Ok) { return .Err(mach_check_error(tv)) }
-        return .Ok(())
-    }
-    // A header alone means no procedure has a scalar translation to validate.
-    if a.tv.len() > 16 {
-        let tv = check_x86_tv_inproc(a.tv, a.policy, a.cert, bytes)
+        let tv = check_arm64_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bytes)
         if !(tv is .Ok) { return .Err(mach_check_error(tv)) }
     }
     .Ok(())
@@ -169,22 +160,30 @@ pub fn load_policy_modules(path: str) -> Result<Vec<WorkspaceModuleResult>, str>
     if errs.is_empty() { .Ok(modules) } else { .Err(std.text.join(errs, "").trim().clone()) }
 }
 
+// A supplied certificate or export must be checked against independently
+// reconstructed source rows, including the register and stack placement.
+priv fn source_x86_cfg(modules: Vec<WorkspaceModuleResult>, root: u64, hermetic: bool)
+    -> Result<(Vec<u8>, mallow.emit.X86CfgReport), str> {
+    let (linked, policy) = workspace_cert_code(modules, root, .None) catch {
+        mallow.emit.X86LowerError { message } => return .Err(message)
+    }
+    if hermetic { policy = workspace_policy(modules, policy_modules(modules, root), true).0 }
+    let cfg = mallow.emit.x86_cfg_report(linked) catch { e => return .Err(e.message) }
+    .Ok((move policy, move cfg))
+}
+
 /// Have Lean check an x86_64 object against a certificate that both came from
-/// disk. Only the policy and the translation witness come from the source, and
-/// neither depends on lowering or on the certificate.
+/// disk. Reconstruct the policy and X6T1 homes from the source. The actual
+/// instructions and ELF bytes are always those supplied by the caller.
 pub fn check_with_cert(modules: Vec<WorkspaceModuleResult>, root: u64, cert: [u8], bytes: [u8], hermetic: bool = false)
     -> Result<(), str> needs { MwCert } {
     if hermetic && check_hermetic(modules) is .Err(message) { return .Err(message) }
     if modules.any({ m => m.has_unsafe }) { return .Err("unsafe code cannot be certified") }
-    let ir = modules[root].ir
-    let (policy, tv) = if modules.len() == 1 { (public_policy_wire(ir, hermetic), tv_wire(ir)) } else {
-        (workspace_policy(modules, policy_modules(modules, root), hermetic).0, tv_workspace(modules, root))
+    let (policy, cfg) = match source_x86_cfg(modules, root, hermetic) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
     }
-    // The translation check repeats the whole object check
-    // (`checkX86Tv_sound`), so one call covers both. A header alone means no
-    // procedure has a scalar translation to validate.
-    let status = if tv.len() > 16 { check_x86_tv_inproc(tv, policy, cert, bytes) }
-        else { check_object_wire_inproc(policy, cert, bytes) }
+    let status = check_x86_cfg_tv_inproc(cfg.wire(), policy, cert, bytes)
     if status is .Ok { .Ok(()) } else { .Err(mach_check_error(status)) }
 }
 
@@ -196,4 +195,112 @@ pub fn certify_hermetic(modules: Vec<WorkspaceModuleResult>, root: u64) -> Resul
     }
     if check_artifact(a, a.object) is .Err(message) { return .Err(message) }
     .Ok((a.x86_stack_bound, a.coverage.clone()))
+}
+
+/// Why a procedure has no exact graph, for people to act on.
+pub struct TvSkipReason {
+    pub name: str
+    pub line: u32
+    pub reason: str
+}
+
+pub fn TvSkipReason.text(s: TvSkipReason) -> str { "proc '${s.name}', line ${s.line}: ${s.reason}" }
+
+/// Which safe procedures of one object Lean compared with their source, by
+/// value. The safety certificate covers the others too, but nothing says that
+/// their instructions compute what the source says.
+///
+/// A back end calls `compared` or `skip` once for each procedure it puts in the
+/// object. The command line formats and enforces every target in the same way.
+pub struct TvCoverageReport {
+    pub checked: Vec<str> = []
+    pub skipped: Vec<TvSkipReason> = []
+}
+
+pub fn TvCoverageReport.compared(mut r: TvCoverageReport, name: str) { r.checked.push(name.clone()) }
+
+pub fn TvCoverageReport.skip(mut r: TvCoverageReport, name: str, line: u32, reason: str) {
+    r.skipped.push(TvSkipReason { name: name.clone(), line, reason: reason.clone() })
+}
+
+pub fn TvCoverageReport.total(r: TvCoverageReport) -> u64 { r.checked.len() + r.skipped.len() }
+
+// A reason without the names that differ between procedures, for counting.
+priv fn tv_reason_class(reason: str) -> str {
+    if reason.starts_with("requires clause") { return "requires clause" }
+    // The type is what matters here.
+    if reason.starts_with("value of type") || reason.starts_with("result of type") { return reason.replace("'", "") }
+    let end = reason.len()
+    for mark in ["'", " (", ", ", ": "] {
+        if (try reason.find(mark)) is .Ok(at) && at < end { end = at }
+    }
+    let head: view str = reason[0..end]
+    let class = head.trim()
+    for word in [" to", " of", " through"] {
+        if class.ends_with(word) {
+            let cut: view str = class[0..class.len() - word.len()]
+            class = cut.to_owned()
+        }
+    }
+    class
+}
+
+/// `floating point: 2, caller-stack args: 1`, the most frequent reason first.
+pub fn TvCoverageReport.reasons(r: TvCoverageReport) -> str {
+    let found: Vec<(str, u64)> = []
+    for s in r.skipped {
+        let class = tv_reason_class(s.reason)
+        if found.find_index({ f => f.0 == class }) is .Some(i) { found[i].1 += 1 } else { found.push((class, 1)) }
+    }
+    // Reasons with equal counts keep the order of the procedures.
+    let parts: Vec<str> = []
+    let rest = r.skipped.len()
+    while rest > 0 && parts.len() < 6 {
+        let best: u64 = 0
+        for i in 1..found.len() { if found[i].1 > found[best].1 { best = i } }
+        parts.push("${found[best].0}: ${found[best].1}")
+        rest -= found[best].1
+        found[best].1 = 0
+    }
+    if rest > 0 { parts.push("other: $rest") }
+    std.text.join(parts, ", ")
+}
+
+/// The line `check` and `build` print whenever Lean certifies a CPU object.
+pub fn TvCoverageReport.summary(r: TvCoverageReport) -> str {
+    let head = "tv: compared ${r.checked.len()}/${r.total()} procs"
+    if r.skipped.is_empty() { head } else { "$head (skipped: ${r.skipped.len()} — ${r.reasons()})" }
+}
+
+/// Every procedure by name, for `--tv-report`.
+pub fn TvCoverageReport.details(r: TvCoverageReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in r.skipped { out.push("  tv skipped: ${s.text()}") }
+    for name in r.checked { out.push("  tv compared: proc '$name'") }
+    out
+}
+
+// `m1.helper` is the private `helper` of a linked module.
+priv fn tv_names(symbol: str, wanted: str) -> bool { symbol == wanted || symbol.ends_with(".$wanted") }
+
+/// Whether the object holds a safe procedure of this name.
+pub fn TvCoverageReport.mentions(r: TvCoverageReport, wanted: str) -> bool {
+    r.checked.any({ name => tv_names(name, wanted) }) || r.skipped.any({ s => tv_names(s.name, wanted) })
+}
+
+/// The skipped procedures that `--require-tv` or `--require-tv-all` refuses.
+pub fn TvCoverageReport.missing(r: TvCoverageReport, wanted: Vec<str>, all: bool) -> Vec<TvSkipReason> {
+    r.skipped.filter { s => all || wanted.any({ name => tv_names(s.name, name) }) }
+}
+
+/// Every procedure of an object for which Lean has no comparison, or ran none.
+pub fn tv_uncompared(modules: Vec<mallow.ir.IrModule>, reason: str) -> TvCoverageReport {
+    let r = TvCoverageReport {}
+    for i in 0..modules.len() {
+        for pr in modules[i].procs {
+            if pr.kind is .Unsafe || pr.has_unsafe_block || (pr.kind is .Gpu) != modules[i].target.is_gpu() { continue }
+            r.skip(if i == 0 || pr.is_export { pr.name.clone() } else { "m$i.${pr.name}" }, pr.span.line, reason)
+        }
+    }
+    r
 }

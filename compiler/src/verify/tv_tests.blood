@@ -5,8 +5,9 @@ priv fn tv_inputs(ir: mallow.ir.IrModule) -> ArtifactInputs needs { MwCert }
     let xm = mallow.emit.lower_to_x86(ir, analyze_callgraph(ir, 0))?
     let cert = mallow.emit.serialize_lean_cert(ir, xm, .Inproc)?
     let elf = mallow.emit.emit_x86_elf64(xm)?
+    let cfg = mallow.emit.x86_cfg_report(xm)?
     ArtifactInputs { target: .X86_64, policy: public_policy_wire(ir), cert: cert.cert_wire.clone(),
-        tv: tv_wire(ir), object: elf }
+        cfg_tv: cfg.wire(), coverage: cfg.coverage.clone(), object: elf }
 }
 
 priv fn tv_positive(src: str, expected: u32) needs { MwCert, std.sys.Stdio }
@@ -18,22 +19,24 @@ priv fn tv_positive(src: str, expected: u32) needs { MwCert, std.sys.Stdio }
     if !v.diags.is_empty() { std.sys.Stdio.eprintln(mallow.diag.format_diags(v.diags, "tv", src)) }
     assert v.diags.is_empty()
     let a = tv_inputs(c.ir)?
-    let tv = a.tv
-    assert tv[12].to_u32() == expected
+    let tv = a.cfg_tv
+    assert tv.slice(0, 4) == std.bytes.of_str("X6T1")
+    if a.coverage.checked.len() != expected.to_u64() { std.sys.Stdio.eprintln(a.coverage.summary()) }
+    assert a.coverage.checked.len() == expected.to_u64()
     assert check_object_wire_inproc(a.policy, a.cert, a.object) is .Ok
-    let status = check_x86_tv_inproc(tv, a.policy, a.cert, a.object)
+    let status = check_x86_cfg_tv_inproc(tv, a.policy, a.cert, a.object)
     if !(status is .Ok) { std.sys.Stdio.eprintln(mach_check_error(status)) }
     assert status is .Ok
-    let wrong_schema = tv.clone()
-    wrong_schema[4] ^= 1
-    assert check_x86_tv_inproc(wrong_schema, a.policy, a.cert, a.object) is .ParseError
+    let wrong_count = tv.clone()
+    wrong_count[4] ^= 1
+    assert check_x86_cfg_tv_inproc(wrong_count, a.policy, a.cert, a.object) is .ParseError
     let extra = tv.clone()
     extra.push(0)
-    assert check_x86_tv_inproc(extra, a.policy, a.cert, a.object) is .ParseError
-    assert check_x86_tv_inproc(tv.view_of()[0..tv.len() - 1], a.policy, a.cert, a.object) is .ParseError
+    assert check_x86_cfg_tv_inproc(extra, a.policy, a.cert, a.object) is .ParseError
+    assert check_x86_cfg_tv_inproc(tv.view_of()[0..tv.len() - 1], a.policy, a.cert, a.object) is .ParseError
 }
 
-test "TV leaves unsupported dynamic slices out of MWT2" {
+test "TV checks a dynamic slice length and guarded load" {
     provide { std.sys.Host, MwCert } {
         tv_positive("""
             target x86_64;
@@ -41,7 +44,7 @@ test "TV leaves unsupported dynamic slices out of MWT2" {
                 if xs.len > 0 { return xs[0]; }
                 return 0;
             }
-            """, 0)?
+            """, 1)?
     }
 }
 
@@ -49,7 +52,7 @@ test "TV checks mixed widths and Paeth including early returns" {
     provide { std.sys.Host, MwCert } {
         tv_positive(std.sys.Fs.read_text("../tests/corpus/mixed_width.mlw")?, 9)?
         tv_positive(std.sys.Fs.read_text("../examples/paeth_select.mlw")?, 2)?
-        tv_positive(std.sys.Fs.read_text("../tests/corpus/scalar_select.mlw")?, 7)?
+        tv_positive(std.sys.Fs.read_text("../tests/corpus/scalar_select.mlw")?, 8)?
     }
 }
 
@@ -93,33 +96,32 @@ test "TV checks casts, compound updates, diamond branches and caller arguments" 
             export proc many(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64)->u64 {
                 return ((a+b)*(c+d)) ^ ((e+f)*(g+h));
             }
-            """, 14)?
+            """, 13)?
     }
 }
 
-priv fn tv_reject(src: str, name: str, move body: Vec<mallow.isa.MachInsn>) needs { MwCert, std.sys.Stdio }
+priv fn tv_reject(src: str, name: str, move body: Vec<mallow.isa.MachInsn>) needs { MwCert }
     fails { mallow.emit.X86LowerError, mallow.emit.CertError, mallow.emit.ElfEmitError } {
     let c = mallow.ir.compile_to_ir("target x86_64; export proc $name$src", .None)
     assert c.diags.is_empty()
-    let tv = tv_wire(c.ir)
-    assert tv[12] == 1
     let policy = public_policy_wire(c.ir)
     let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
+    let tv = mallow.emit.x86_cfg_report(xm)?.wire()
     xm.procs[0].body = .Safe(move body)
     let cert = mallow.emit.serialize_lean_cert(c.ir, xm, .Inproc)?
     let elf = mallow.emit.emit_x86_elf64(xm)?
     assert check_object_wire_inproc(policy, cert.cert_wire, elf) is .Ok
-    let status = check_x86_tv_inproc(tv, policy, cert.cert_wire, elf)
-    assert status is .Rejected
+    let status = check_x86_cfg_tv_inproc(tv, policy, cert.cert_wire, elf)
+    assert status is .Rejected | .ParseError
     let err = mach_check_error(status)
-    std.sys.Stdio.eprintln(err)
-    assert err == "Rejected by Lean: x86_64 translation validation: proc '$name': return value mismatch between source IR and emitted machine code"
+    assert err.contains("x86 CFG-TV")
+    // A same-length substitution must get past framing and fail the value check.
+    if name == "f_imm" { assert status is .Rejected && err.contains("'f_imm'") }
     if name == "f_or" {
         elf[640] ^= 1
-        let corrupt = check_x86_tv_inproc(tv, policy, cert.cert_wire, elf)
+        let corrupt = check_x86_cfg_tv_inproc(tv, policy, cert.cert_wire, elf)
         assert corrupt is .Rejected
         let message = mach_check_error(corrupt)
-        std.sys.Stdio.eprintln(message)
         assert message == "Rejected by Lean: ELF correspondence: .text proc 'f_or', PC 0, byte +0 (file byte 640)"
     }
 }
@@ -143,47 +145,17 @@ test "TV rejects memory-safe wrong arithmetic and authenticates ELF bytes" {
     }
 }
 
-test "TV proves that an export traps exactly when a requires clause fails" {
+test "TV records why guarded exports lack a checked row" {
     provide { std.sys.Host, MwCert } {
-        tv_positive("target x86_64; export proc nz(x: u64) -> u64 requires x >= 1 ensures ret >= 1 { return x; }", 1)?
-        tv_positive("""
-            target x86_64;
-            export proc two(x:u64,y:u64)->u64 requires x >= 1 requires y < x { return x - y; }
-            export proc both(x:u64,y:u64)->u64 requires x != 0 && y <= x { return x - y; }
-            export proc flipped(x:u64)->u64 requires 1 <= x requires 9 > x { return x; }
-            export proc signed(x:i64,y:i64)->i64 requires x >= -5 requires x < y { return x; }
-            export proc narrow(x:u32,y:u8)->u32 requires x < 5000000000 requires y == 7 { return x; }
-            export proc narrow_signed(x:i32,y:i16)->i32 requires x > -9 requires y <= x { return x; }
-            export proc wide(x:u64)->u64 requires x <= 5000000000 { return x; }
-            export proc constant(x:u64)->u64 requires 4 >= 1 { return x; }
-            export proc stacked(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,x:u64,y:i32)->u64
-                requires x >= 1 requires y >= -1 { return a + x; }
-            export proc branches(x:u64,y:u64)->u64 requires y >= 1 {
-                if x > y { return x / y; }
-                return y;
-            }
-            proc internal(x:u64)->u64 requires x >= 1 { return x; }
-            """, 11)?
-    }
-}
-
-test "TV rejects a missing, wrong or excessive requires trap and wrong arithmetic beside it" {
-    provide { std.sys.Host, MwCert } {
-        let mov: mallow.isa.MachInsn = .MovReg { w: .W64, dst: .Rax, src: .Rdi }
-        let src = "(x:u64)->u64 requires x >= 2 { return x; }"
-        tv_reject(src, "f_noguard", [mov.clone(), .Ret])?
-        tv_reject(src, "f_always", [.Trap])?
-        for row in [("f_low", 1i64, mallow.isa.MachCond.LtU), ("f_high", 3i64, .LtU), ("f_sign", 2i64, .LtS), ("f_flip", 2i64, .GeU)] {
-            tv_reject(src, row.0, [.CmpImm { w: .W64, lhs: .Rdi, imm: row.1 },
-                .Jcc { cond: row.2, target_pc: 4 }, mov.clone(), .Ret, .Trap])?
-        }
-        // Returning zero was the old contract.
-        tv_reject(src, "f_zero", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
-            .Jcc { cond: .LtU, target_pc: 4 }, mov.clone(), .Ret, .MovImm { w: .W32, dst: .Rax, imm: 0 }, .Ret])?
-        tv_reject(src, "f_value", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
-            .Jcc { cond: .LtU, target_pc: 5 }, mov.clone(), .AluImm { op: .Add, w: .W64, dst: .Rax, imm: 1 }, .Ret, .Trap])?
-        tv_reject("(x:u64)->u64 { return x; }", "f_extra", [.CmpImm { w: .W64, lhs: .Rdi, imm: 2 },
-            .Jcc { cond: .LtU, target_pc: 4 }, mov, .Ret, .Trap])?
+        let src = "target x86_64; export proc guarded(x:u64)->u64 requires x >= 2 { return x; }"
+        tv_positive(src, 0)?
+        let ws = check_workspace_sources([WorkspaceSource { path: "root.mlw", src }], .Some(.X86_64))
+        let .Ok(a) = artifact_inputs(ws.modules, 0, false) else { assert false; return }
+        assert a.coverage.skipped.len() == 1 && a.coverage.skipped[0].reason == "runtime guard"
+        assert export_lean_spec(ws.modules, 0, a) is .Err(e) && e.contains("runtime guard")
+        let empty = a.clone()
+        empty.cfg_tv.clear()
+        assert check_artifact(empty, a.object) is .Err(_)
     }
 }
 
@@ -196,9 +168,9 @@ test "TV covers every eligible procedure in the top-level x86 corpus" {
             let src = std.sys.Fs.read_text(path)?
             let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
             if !c.diags.is_empty() || c.ir.index.has_gpu_target { continue }
-            let tv = tv_wire(c.ir)
-            if tv.len() == 16 { continue }
-            let n = tv[12].to_u32()
+            let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0)) catch { mallow.emit.X86LowerError { .. } => continue }
+            let n = mallow.emit.x86_cfg_report(xm)?.checked_procs
+            if n == 0 { continue }
             tv_positive(src, n)?
             count += n
         }
@@ -251,7 +223,7 @@ test "TV demo exports checked ELF and exact graph" {
         for e in ws.error_details { std.sys.Stdio.eprintln(e) }
         assert ws.diags.is_empty() && ws.modules.len() == 1
         let .Ok(a) = artifact_inputs(ws.modules, 0, false) else { assert false; return }
-        assert a.tv[12] == 3
+        assert a.coverage.checked.len() == 3
         let result = export_lean_spec(ws.modules, 0, a)
         if result is .Err(e) { std.sys.Stdio.eprintln(e) }
         let .Ok(made) = result else { assert false; return }
@@ -271,7 +243,7 @@ test "TV demo exports checked ELF and exact graph" {
         bad.policy[4] ^= 1
         assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
         bad = a.clone()
-        bad.tv = tv_wire(mallow.ir.IrModule.empty(.X86_64))
+        bad.cfg_tv.clear()
         assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
         // The section table is canonical. Read sh_offset for section 2 (.rodata).
         let start = 64u64 + 2 * 64 + 24
@@ -279,7 +251,7 @@ test "TV demo exports checked ELF and exact graph" {
         for i in 0..8 { ro |= a.object[start + i].to_u64() << (8 * i) }
         bad = a.clone()
         bad.object[ro + 32] ^= 1
-        assert check_x86_tv_inproc(a.tv, a.policy, a.cert, bad.object) is .Rejected
+        assert check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, bad.object) is .Rejected
         assert export_lean_spec(ws.modules, 0, bad) is .Err(_)
     }
 }
@@ -316,7 +288,7 @@ test "TV checks pointer fields, array offsets, narrow stores and word tables" {
     }
 }
 
-test "TV validates disjoint reads after writes and declines overlapping reads" {
+test "TV checks ordered loads including reads after overlapping writes" {
     provide { std.sys.Host, MwCert } {
         tv_positive("""
             target x86_64;
@@ -338,8 +310,8 @@ test "TV validates disjoint reads after writes and declines overlapping reads" {
             """, .None)
         assert c.diags.is_empty()
         let a = tv_inputs(c.ir)?
-        assert a.tv[12] == 1
-        assert check_x86_tv_inproc(a.tv, a.policy, a.cert, a.object) is .Ok
+        assert a.coverage.checked.len() == 2
+        assert check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, a.object) is .Ok
     }
 }
 
@@ -348,12 +320,13 @@ priv fn tv_diff(src: str, other: str) needs { MwCert }
     let c = mallow.ir.compile_to_ir(src, .Some(.X86_64))
     let alt = mallow.ir.compile_to_ir(other, .Some(.X86_64))
     assert c.diags.is_empty() && alt.diags.is_empty()
-    let tv = tv_wire(c.ir)
+    let orig = tv_inputs(c.ir)?
+    let tv = orig.cfg_tv
     let a = tv_inputs(alt.ir)?
-    assert tv[12] == 1 && a.tv[12] == 1
+    assert orig.coverage.checked.len() == 1 && a.coverage.checked.len() == 1
     assert a.policy == public_policy_wire(c.ir)
     assert check_object_wire_inproc(a.policy, a.cert, a.object) is .Ok
-    assert check_x86_tv_inproc(tv, a.policy, a.cert, a.object) is .Rejected
+    assert check_x86_cfg_tv_inproc(tv, a.policy, a.cert, a.object) is .Rejected | .ParseError
 }
 
 test "TV rejects safe wrong fields, values, missing writes and table indices" {
@@ -368,18 +341,6 @@ test "TV rejects safe wrong fields, values, missing writes and table indices" {
     }
 }
 
-test "TV retains MWT1 scalar compatibility and exports guarded results" {
-    provide { std.sys.Host, MwCert } {
-        let c = mallow.ir.compile_to_ir("target x86_64; export proc f(x:u64)->u64 requires x >= 1 { return x; }", .None)
-        assert c.diags.is_empty()
-        let a = tv_inputs(c.ir)?
-        let old = a.tv.slice(0, a.tv.len() - 4)
-        old[3] = '1'
-        assert check_x86_tv_inproc(old, a.policy, a.cert, a.object) is .Ok
-        assert tv_export("target x86_64; export proc f(x:u64)->u64 requires x >= 1 { return x; }", "")?.text.contains("Option Word64")
-    }
-}
-
 priv fn tv_linked(root: str, dep: str) -> ArtifactInputs needs { MwCert } fails { mallow.emit.X86LowerError } {
     let ws = check_workspace_sources([WorkspaceSource { path: "root.mlw", src: root.clone() }, WorkspaceSource { path: "dep.mlw", src: dep.clone() }], .None)
     assert ws.diags.is_empty()
@@ -389,7 +350,7 @@ priv fn tv_linked(root: str, dep: str) -> ArtifactInputs needs { MwCert } fails 
     }
 }
 
-test "TV reads pointer fields only in exports of the root module" {
+test "TV checks linked callees and their pointer fields" {
     provide { std.sys.Host, MwCert } {
         let dep = """
             target x86_64;
@@ -404,19 +365,17 @@ test "TV reads pointer fields only in exports of the root module" {
             export proc own(p: ptr<S>) -> u32 { return p.b * 5; }
             export proc run(p: mut ptr<S>) -> u64 { return scale(u64(sig(p) + bump(p))); }
             """
-        // The policy lists `own` and `run` alone. `sig` and `bump` are checked as
-        // object code there, and as translations when their module is the root.
         let a = tv_linked(root, dep)?
-        assert a.tv[12] == 2
+        assert a.coverage.checked.len() == 5
         assert check_object_wire_inproc(a.policy, a.cert, a.object) is .Ok
-        assert check_x86_tv_inproc(a.tv, a.policy, a.cert, a.object) is .Ok
+        assert check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, a.cert, a.object) is .Ok
         tv_positive(dep, 3)?
-        // Both validated procedures still have to match the machine code.
+        // The root and dependency still have to match the machine code.
         for (r, d) in [(root.clone(), dep.replace("x * 3 + 1", "x * 3 + 2")), (root.replace("p.b * 5", "p.a * 5"), dep.clone())] {
             let other = tv_linked(r, d)?
-            assert other.policy == a.policy && other.tv[12] == 2
-            assert check_x86_tv_inproc(other.tv, a.policy, other.cert, other.object) is .Ok
-            assert check_x86_tv_inproc(a.tv, a.policy, other.cert, other.object) is .Rejected
+            assert other.policy == a.policy && other.coverage.checked.len() == 5
+            assert check_x86_cfg_tv_inproc(other.cfg_tv, a.policy, other.cert, other.object) is .Ok
+            assert check_x86_cfg_tv_inproc(a.cfg_tv, a.policy, other.cert, other.object) is .Rejected
         }
     }
 }
@@ -450,7 +409,7 @@ test "TV validates nested boolean conjunctions inside disjunctions (css tok cls)
     }
 }
 
-test "TV bddIte canonicalizes mixed boolean guards, negations and nested logic" {
+test "TV checks mixed boolean guards, negations and nested logic" {
     provide { std.sys.Host, MwCert } {
         tv_positive("""
             target x86_64;
@@ -483,15 +442,14 @@ test "TV covers mulhi, boolean operators and void procedures" {
         tv_positive(src, 5)?
         let made = tv_export(src, "")?
         assert made.exported.len() == 5 && made.skipped.is_empty()
-        for want in [".bin .mulhi .w64 .unsigned", "isVoid := true", "MatchesVoid bump_proc", "exact void_sound ok rfl",
-            "structure L where\n  w : Vector UInt64 4\n  n : UInt32\n", "def L.toStructState (x : L) : StructState",
-            "def scale_fn (arg0 : L) (arg1 : UInt64) (arg2 : L) : UInt64 × L", "def bump_fn (arg0 : L) : L"] {
+        for want in ["def high_spec", "def bump_spec", "theorem nothing_matches_machine",
+            "Matches scale_proc args", "#guard bump_proc.accepted"] {
             assert made.text.contains(want)
         }
     }
 }
 
-test "TV unrolls constant loops and no others" {
+test "TV checks constant and dynamic loops without unrolling" {
     provide { std.sys.Host, MwCert } {
         tv_positive("""
             target x86_64(+bmi2);
@@ -520,8 +478,8 @@ test "TV unrolls constant loops and no others" {
             export proc never(x: u64) -> u64 { for i in 0..0 { x = x + i; } return x; }
             """, 5)?
         tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..64 { x = x * 3 + i; } return x; }", 1)?
-        tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..65 { x = x * 3 + i; } return x; }", 0)?
-        tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..x { x = x * 3 + i; } return x; }", 0)?
+        tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..65 { x = x * 3 + i; } return x; }", 1)?
+        tv_positive("target x86_64; export proc f(x: u64) -> u64 { for i in 0..x { x = x * 3 + i; } return x; }", 1)?
     }
 }
 
@@ -567,22 +525,10 @@ test "TV export-lean gives the line and the construct of each skipped proc" {
             export proc hidden(secret x: u64) -> u64 { return x; }
             export proc picks(a: ptr<V>, i: u64) -> u64 requires i < 4 { return a.v[i]; }
             """, "")?
-        assert made.exported == ["good"]
-        let shown = std.text.join(made.skipped.map { s => s.text() }, "\n")
-        for want in [
-            "proc 'bytes', line 5: slice parameter 's'",
-            "proc 'real', line 6: float type 'f32'",
-            "proc 'calls', line 8: call to 'helper'",
-            "proc 'spins', line 12: unbounded loop",
-            "proc 'long', line 16: loop exceeds constant unroll limit (64 trips)",
-            "proc 'again', line 21: store/read overlap: 'a.v' (byte 0) is read after it is stored",
-            "proc 'hidden', line 23: secret parameter 'x'",
-            "proc 'picks', line 24: index of 'a.v' depends on an input",
-        ] {
-            if !shown.contains(want) { std.sys.Stdio.eprintln("missing: $want\n$shown") }
-            assert shown.contains(want) && made.text.contains("-- Not exported: $want")
-        }
-        assert made.skipped.len() == 8
+        assert made.exported == ["good", "bytes", "real", "calls", "spins", "long", "again", "hidden"]
+        assert made.skipped.len() == 1
+        assert made.skipped[0].text() == "proc 'picks', line 24: runtime guard"
+        assert made.text.contains("-- Not exported: ${made.skipped[0].text()}")
     }
 }
 
@@ -631,7 +577,7 @@ test "TV export-lean covers the exports of a module with imports" {
         let result = export_lean_spec(ws.modules, 0, a)
         if result is .Err(e) { std.sys.Stdio.eprintln(e) }
         let .Ok(made) = result else { assert false; return }
-        assert made.exported == ["own"] && made.skipped.len() == 1 && made.skipped[0].reason == "call to 'scale'"
+        assert made.exported == ["own", "far"] && made.skipped.is_empty()
         assert made.text.contains("1,3,5,7]") && made.text.contains("2,4,6,8]")
     }
 }
@@ -700,7 +646,7 @@ test "diff-lean refuses procs without a Lean type or a result" {
     assert diff_types(c.ir, plan).contains("structure Env_ where\n  «from» : UInt32\n  mk_ : UInt8\n")
 }
 
-test "MWT2 orders seven ORed pairs of comparisons with repeated predicates" {
+test "TV checks seven ORed pairs of comparisons with repeated predicates" {
     provide { std.sys.Host, MwCert } {
         tv_positive("""
             target x86_64;

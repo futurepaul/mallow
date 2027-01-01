@@ -2,8 +2,7 @@ namespace mallow.verify
 
 // ---- Mallow types as Lean types ----
 //
-// `export-lean` states theorems over these types and `diff-lean` runs over
-// them, so that moving from tested to proved does not change a statement.
+// diff-lean uses ordinary Lean values. CFG proofs expose the actual ABI words.
 
 /// The Lean side of a value in memory.
 priv enum LeanShape {
@@ -34,7 +33,7 @@ priv fn lean_field(name: str) -> str {
 // Names of the generated module, of `MallowCert.Spec` and of Lean's prelude
 // that a layout must not hide.
 priv fn lean_struct(name: str) -> str {
-    let taken = " Env Width Word Word8 Word32 Word64 Tables LutTable StructState VoidOutput Output Artifact AuthenticatedProc TvSpec TvIrProc Matches MatchesVoid Store ByteSlice Vector Array List Option Some None Nat Int Bool Fin Prod UInt8 UInt16 UInt32 UInt64 Int8 Int16 Int32 Int64 Float Float32 ByteArray BitVec String Char Unit Result artifact tables stored environment hex elf_sha256 "
+    let taken = " Env Word8 Word32 Word64 Tables Artifact Proc Matches Trace Replies ByteSlice Vector Array List Option Some None Nat Int Bool Fin Prod UInt8 UInt16 UInt32 UInt64 Int8 Int16 Int32 Int64 Float Float32 ByteArray BitVec String Char Unit Result artifact tables stored environment hex elf_sha256 "
     if taken.contains(" $name ") || LEAN_WORDS.contains(" $name ") { "${name}_" } else { name.clone() }
 }
 
@@ -142,149 +141,11 @@ priv fn lean_structure(idx: mallow.ir.ModuleIndex, li: u64) -> str {
     out
 }
 
-priv fn lean_word(p: mallow.syntax.PrimType, e: str) -> str {
-    match p {
-        .Bool => "(if $e then 1 else 0)"
-        .U64 | .I64 => "($e).toBitVec"
-        .F32 | .F64 => "($e).toBits.toBitVec.setWidth 64"
-        _ => "($e).toBitVec.setWidth 64"
-    }
-}
-
-priv fn lean_unword(p: mallow.syntax.PrimType, w: str) -> str {
-    let bits = p.byte_size() * 8
-    match p {
-        .Bool => "($w != 0)"
-        .F32 => ".ofBits (.ofBitVec (($w).setWidth 32))"
-        .F64 => ".ofBits (.ofBitVec ($w))"
-        .U64 | .I64 => ".ofBitVec ($w)"
-        _ => ".ofBitVec (($w).setWidth $bits)"
-    }
-}
-
 priv fn lean_at(off: str, step: str) -> str { if off == "0" { step.clone() } else { "$off + $step" } }
 
 priv fn lean_step(i: str, stride: u64) -> str { if stride == 1 { i.clone() } else { "$i * $stride" } }
 
 priv fn lean_atom(e: str) -> str { if e.contains(" ") && !e.starts_with("(") { "($e)" } else { e.clone() } }
-
-// The word that a load of width `w` at byte `off` of the value `e` yields. A
-// load that is not exactly one field yields zero. No graph contains one.
-priv fn lean_read(idx: mallow.ir.ModuleIndex, shape: LeanShape, e: str, off: str) -> str {
-    match shape {
-        .Scalar(p, _) => "if $off = 0 ∧ w = .w${p.byte_size() * 8} then ${lean_word(p, e)} else 0"
-        .Struct(_) => "($e).toStructState ${lean_atom(off)} w"
-        .Array { elem, stride, .. } => lean_read(idx, elem, "(($e)[$off / $stride]?.getD default)", "($off % $stride)")
-    }
-}
-
-// The value whose first byte is at `off` of the state `s`.
-priv fn lean_write(idx: mallow.ir.ModuleIndex, shape: LeanShape, s: str, off: str, depth: u64) -> str {
-    match shape {
-        .Scalar(p, _) => lean_unword(p, "$s ${lean_atom(off)} .w${p.byte_size() * 8}")
-        .Struct(li) => {
-            let state = if off == "0" { s.clone() } else { "(fun off w => $s ($off + off) w)" }
-            "${lean_struct(idx.layouts[li].name)}.ofStructState $state"
-        }
-        .Array { elem, stride, .. } => "Vector.ofFn fun i$depth => ${lean_write(idx, elem, s, lean_at(off, lean_step("i$depth.val", stride)), depth + 1)}"
-    }
-}
-
-// The bridge between a structure and the fields that a graph reads and writes.
-priv fn lean_state(idx: mallow.ir.ModuleIndex, li: u64) -> str {
-    let l = idx.layouts[li]
-    let name = lean_struct(l.name)
-    let out = "\n/-- The fields of `$name` by byte offset and width, as the generated graphs read them. -/\n"
-    out.push("def $name.toStructState (x : $name) : StructState := fun off w =>\n")
-    for f in l.fields {
-        let e = "x.${lean_field(f.name)}"
-        let shape = lean_field_shape(idx, f)
-        if shape is .Scalar(p, _) {
-            out.push("  if off = ${f.offset} ∧ w = .w${p.byte_size() * 8} then ${lean_word(p, e)} else\n")
-        } else {
-            out.push("  if ${if f.offset == 0 { "" } else { "${f.offset} ≤ off ∧ " }}off < ${f.offset + f.size} then ${lean_read(idx, shape, e, if f.offset == 0 { "off" } else { "(off - ${f.offset})" })} else\n")
-        }
-    }
-    out.push("  0\n\ndef $name.ofStructState (s : StructState) : $name where\n")
-    for f in l.fields { out.push("  ${lean_field(f.name)} := ${lean_write(idx, lean_field_shape(idx, f), "s", "${f.offset}", 0)}\n") }
-    out
-}
-
-priv fn lean_pointee(idx: mallow.ir.ModuleIndex, ty: mallow.ir.IrType) -> Option<LeanShape> {
-    let .Ptr { target_name, is_bare: false, .. } = ty else { return .None }
-    if lean_named(idx, target_name) is .Ok(shape) { .Some(shape) } else { .None }
-}
-
-/// The structures that the pointer parameters of `procs` refer to, with their
-/// conversions, for the module that `export-lean` writes.
-priv fn lean_layouts(idx: mallow.ir.ModuleIndex, procs: Vec<mallow.ir.IrProc>) -> str {
-    let order: Vec<u64> = []
-    let writes = false
-    for pr in procs {
-        for p in pr.abi_params {
-            if lean_pointee(idx, p.ty) is .Some(shape) { lean_collect(idx, shape, mut order) }
-            if p.ty is .Ptr { is_mut: true, .. } { writes = true }
-        }
-    }
-    let out = ""
-    for li in order {
-        out.push(lean_structure(idx, li))
-        out.push(lean_state(idx, li))
-    }
-    if writes {
-        out.push("""
-
-            /-- The fields of argument `i` after the stores of a run, which are newest first. -/
-            def stored (i : Fin 256) (writes : VoidOutput) (s : StructState) : StructState := fun off w =>
-              ((writes.find? fun x => x.1 == i && x.2.1 == off && x.2.2.1 == w).map (·.2.2.2)).getD (s off w)
-
-            """)
-    }
-    out
-}
-
-// `NAME_fn` is `NAME_spec` over ordinary Lean types: scalars and structures
-// in, then the returned value and the final contents of each `mut` argument.
-priv fn lean_typed_proc(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, guarded: bool, void: bool, scalar: bool) -> str {
-    let binders = ""
-    let args = ""
-    let outs: Vec<str> = []
-    let types: Vec<str> = []
-    let names: Vec<str> = []
-    if !void {
-        let .Some(p) = mallow.ir.scalar_prim(pr.ret_ty) else { return "" }
-        types.push(lean_prim(p) ?? "Unit")
-        outs.push(lean_unword(p, if scalar { "out" } else { "out.1" }))
-    }
-    for i in 0..pr.abi_params.len() {
-        let ty = pr.abi_params[i].ty
-        names.push("`arg$i` = `${pr.abi_params[i].name}`")
-        if mallow.ir.scalar_prim(ty) is .Some(p) {
-            binders.push(" (arg$i : ${lean_prim(p) ?? "Unit"})")
-            args.push(" (${lean_word(p, "arg$i")})")
-            continue
-        }
-        let .Some(shape) = lean_pointee(idx, ty) else { return "" }
-        let name = lean_type(idx, shape)
-        let state = if shape is .Struct(_) { "arg$i.toStructState" } else { "(fun off w => ${lean_read(idx, shape, "arg$i", "off")})" }
-        binders.push(" (arg$i : $name)")
-        args.push(" $state")
-        if ty is .Ptr { is_mut: true, .. } {
-            types.push(name)
-            let stores = if void { "out" } else { "out.2" }
-            outs.push(if scalar { "arg$i" } else { lean_write(idx, shape, "(stored $i $stores $state)", "0", 0) })
-        }
-    }
-    if types.is_empty() { return "" }
-    let result = std.text.join(types, " × ")
-    let value = if outs.len() == 1 { outs[0].clone() } else { "(${std.text.join(outs, ", ")})" }
-    let note = if names.is_empty() { "" } else { " Here ${std.text.join(names, ", ")}." }
-    let out = "\n/-- `${pr.name}` over ordinary Lean types, with the signature that `mallow diff-lean` runs.$note -/\n"
-    let spec = "${pr.name}_spec$args"
-    if guarded { out.push("def ${pr.name}_fn$binders : Option ($result) :=\n  ($spec).map fun out => $value\n") }
-    else { out.push("def ${pr.name}_fn$binders : $result :=\n  let out := $spec\n  $value\n") }
-    out
-}
 
 // ---- Loading one procedure ----
 
@@ -509,7 +370,7 @@ priv fn diff_types(ir: mallow.ir.IrModule, plan: DiffPlan) -> str {
     for g in ir.index.globals {
         if g.is_mut || g.bytes.len() > 4096 { continue }
         out.push("\n/-- `rodata ${g.name}`, ${g.bytes.len()} bytes. -/\ndef ${lean_struct(g.name)} : ByteArray := ")
-        tv_lean_table(mut out, g.bytes)
+        lean_table(mut out, g.bytes)
         out.push("\n")
     }
     out
@@ -1708,4 +1569,155 @@ priv fn diff_show_trial(idx: mallow.ir.ModuleIndex, plan: DiffPlan, form: DiffFo
         out.push("  ${a.name} = ${diff_show_arg(idx, a, diff_words(a, trial[i], trial[i].len() / a.size))}\n")
     }
     out
+}
+
+// ---- Checked CFG exports ----
+
+// Lean's compiler recurses along an array literal and gives up on a few
+// thousand bytes, so the artifact is spelled in hex.
+priv fn lean_hex(mut out: str, bytes: Vec<u8>) {
+    let digits = "0123456789abcdef"
+    out.push("hex \"")
+    for i in 0..bytes.len() {
+        if i % 48 == 0 { out.push("\\\n    ") }
+        let b = bytes[i].to_u64()
+        out.push(digits[(b >> 4)..((b >> 4) + 1)])
+        out.push(digits[(b & 15)..((b & 15) + 1)])
+    }
+    out.push("\"")
+}
+
+// Proofs may look into a table, and a literal reduces.
+priv fn lean_table(mut out: str, bytes: Vec<u8>) {
+    if bytes.len() > 1024 { lean_hex(mut out, bytes); return }
+    out.push("⟨#[")
+    for i in 0..bytes.len() {
+        if i > 0 { out.push(",") }
+        if i % 32 == 0 { out.push("\n    ") }
+        out.push("${bytes[i]}")
+    }
+    out.push("]⟩")
+}
+
+/// The generated module, and what it covers.
+pub struct LeanExport {
+    pub text: str
+    pub exported: Vec<str> = []
+    pub skipped: Vec<TvSkipReason> = []
+}
+
+/// Reconstruct the source rows independently of the supplied artifact.
+/// In particular, an empty or substituted skip row cannot authorize a proof.
+pub fn export_lean_spec(modules: Vec<WorkspaceModuleResult>, root: u64, a: ArtifactInputs, only: str = "")
+    -> Result<LeanExport, str> needs { MwCert } {
+    let ir = modules[root].ir
+    if !(ir.target is .X86_64 && a.target is .X86_64) { return .Err("export-lean requires x86_64 ELF64") }
+    let (policy, cfg) = match source_x86_cfg(modules, root, false) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    if a.policy != policy { return .Err("export-lean: policy does not match source") }
+    if a.cfg_tv != cfg.wire() { return .Err("export-lean: witness does not match source") }
+    if check_artifact(a, a.object) is .Err(e) { return .Err(e) }
+    let done = LeanExport { text: "" }
+    for pr in ir.procs {
+        if !pr.is_export || !only.is_empty() && pr.name != only { continue }
+        if cfg.coverage.skipped.find_index({ row => row.name == pr.name }) is .Some(i) {
+            done.skipped.push(cfg.coverage.skipped[i].clone())
+        } else if !lean_name_ok(pr.name) {
+            done.skipped.push(TvSkipReason { name: pr.name.clone(), line: pr.span.line, reason: "name that is not a Lean identifier" })
+        } else if cfg.coverage.checked.contains(pr.name) {
+            done.exported.push(pr.name.clone())
+        } else { return .Err("export-lean: missing CFG row for '${pr.name}'") }
+    }
+    if done.exported.is_empty() {
+        if done.skipped.is_empty() { return .Err(if only.is_empty() { "export-lean: no public procedure" } else { "export-lean: no public procedure '$only'" }) }
+        let reasons = done.skipped.map { s => "  ${s.text()}" }
+        return .Err("export-lean: no procedure can be exported\n${std.text.join(reasons, "\n")}")
+    }
+    let text = "-- Generated by Mallow. Re-export after changing the source or object.\n"
+    for s in done.skipped { text.push("-- Not exported: ${s.text().replace("\n", " ")}\n") }
+    text.push("""
+        import Lean
+        import MallowCert.Spec
+        namespace Impl
+        open MallowCert.Spec
+        open MallowCert.Core.CfgTv MallowCert.X86.Cfg
+        deriving instance Lean.ToExpr for MallowCert.Width
+        deriving instance Lean.ToExpr for MallowCert.Reg
+        deriving instance Lean.ToExpr for MallowCert.AluOp
+        deriving instance Lean.ToExpr for MallowCert.CountOp
+        deriving instance Lean.ToExpr for MallowCert.Cond
+        deriving instance Lean.ToExpr for Op
+        deriving instance Lean.ToExpr for Home
+        deriving instance Lean.ToExpr for IrOp
+        deriving instance Lean.ToExpr for Edge
+        deriving instance Lean.ToExpr for Exit
+        deriving instance Lean.ToExpr for Block
+        deriving instance Lean.ToExpr for CfgIrProc
+        deriving instance Lean.ToExpr for Cut
+        deriving instance Lean.ToExpr for BlockHomeCert
+        deriving instance Lean.ToExpr for Witness
+        """)
+    text.push("\ndef elf_sha256 : String := \"${mallow.runtime.sha256_hex(a.object)}\"\n")
+    text.push("""
+
+        /-- The bytes that a string of lower-case hexadecimal digits spells. -/
+        def hex (s : String) : ByteArray :=
+          let digit (c : UInt8) : UInt8 := if c < 58 then c - 48 else c - 87
+          let t := s.toUTF8
+          ⟨Array.ofFn fun i : Fin (t.size / 2) => digit (t.get! (2 * i.val)) * 16 + digit (t.get! (2 * i.val + 1))⟩
+
+        """)
+    let pending = policy_modules(modules, root)
+    let base = if pending.len() == 1 { 0u32 } else { workspace_policy(modules, pending).1 }
+    text.push("\ndef tables : Tables := [")
+    // MWP1 prepends both the global descriptor and its bytes.
+    let tables: Vec<(u32, u64, u64)> = []
+    for i in pending {
+        let globals = modules[i].ir.index.globals
+        for j in 0..globals.len() { if !globals[j].is_mut { tables.push((base + globals[j].id, i, j)) } }
+        base += globals.len().to_u32()
+    }
+    for k in 0..tables.len() {
+        let (rid, i, j) = tables[tables.len() - k - 1]
+        if k > 0 { text.push(", ") }
+        text.push("($rid, ")
+        lean_table(mut text, modules[i].ir.index.globals[j].bytes)
+        text.push(")")
+    }
+    text.push("]\n\ndef artifact : Artifact where\n  cfg := ")
+    lean_hex(mut text, a.cfg_tv)
+    text.push("\n  policy := ")
+    lean_hex(mut text, policy)
+    text.push("\n  cert := ")
+    lean_hex(mut text, a.cert)
+    text.push("\n  elf := ")
+    lean_hex(mut text, a.object)
+
+    text.push("\n")
+    for name in done.exported {
+        text.push("""
+
+            def ${name}_graph : Witness := by
+              run_tac
+                let some w := artifact.lookup "$name" | throwError "missing CFG export"
+                Lean.Elab.Tactic.closeMainGoal `graph (Lean.toExpr w)
+
+            def ${name}_proc : MallowCert.Spec.Proc := ⟨artifact, "$name", ${name}_graph, tables⟩
+            #guard ${name}_proc.accepted
+
+            def ${name}_spec (fuel : Nat) (args : List Word64) (r : Replies) : Trace :=
+              ${name}_proc.trace fuel args r
+
+            theorem ${name}_matches_machine (ok : ${name}_proc.accepted)
+                (fuel : Nat) (args : List Word64) (r : Replies) :
+                Matches ${name}_proc args (${name}_spec fuel args r) :=
+              MallowCert.Spec.Proc.sound ok fuel args r
+
+            """)
+    }
+    text.push("\nend Impl\n")
+    done.text = move text
+    .Ok(move done)
 }

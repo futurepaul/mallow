@@ -368,6 +368,14 @@ def inputTag := "\x00toVec"
 def outputTag (bytes : Nat) := s!"\x00fromVec:{bytes}"
 def maskTag (k bits : Nat) := s!"\x00kmov:{k}:{bits}"
 
+/-- Project a scalar float layout load with a folded index. The machine
+    must supply the complete tuple (base, zero, one, index*stride+offset).
+    As in the wire decoder, n is the block's zero word. -/
+def foldedLayoutLoad (n base index bytes stride offset : Nat) : List (IrOp Op) :=
+  [.const (n+1) (BitVec.ofNat 64 stride),.binop (n+2) (.mul .w64) index (n+1),
+   .const (n+3) (BitVec.ofNat 64 offset),.binop (n+3) (.alu .add .w64) (n+2) (n+3),
+   .const (n+1) 1,.call none (vecTag false bytes 0 0) [base,n,n+1,n+3]]
+
 /-- Observe the complete addressing tuple, even for a fully masked move. -/
 def vecArgs (a : Sym) (m : MemOp) : Option (List E) := do
   guard (m.global = none)

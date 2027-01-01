@@ -4345,3 +4345,89 @@ test "x86 CFG-TV opaque floats cover conversions, permutations, loop spills and 
         }
     }
 }
+
+test "x86 CFG-TV float edge shuffles preserve scratch replies and read slots before overwriting" {
+    let x: ValHome = .Xmm(mallow.isa.MachVecOperand { reg: .V0, w: .W128 })
+    let y: ValHome = .Xmm(mallow.isa.MachVecOperand { reg: .V1, w: .W128 })
+    let z: ValHome = .Xmm(mallow.isa.MachVecOperand { reg: .V2, w: .W128 })
+    let slot: ValHome = .FrameSlot(8)
+    let cycle = x86_cfg_fp_moves([(x,y,0,7), (y,x,2,9)])
+    assert cycle == [(true,9), (false,9)]
+    // A cycle through a slot needs to save the XMM word before
+    // consuming the old slot, then write the saved reply to that slot.
+    let mixed = x86_cfg_fp_moves([(slot,x,2,7), (x,slot,0,9)])
+    assert mixed == [(true,9), (false,2)]
+    let chain = x86_cfg_fp_moves([(x,slot,0,7), (slot,z,2,9)])
+    assert chain == [(false,2), (true,7)]
+    assert chain != mixed
+}
+
+test "x86 CFG-TV float clamp, layout, copies and short-circuit edges reject safe mutations" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let audio = std.sys.Fs.read_text("../pkg/audio/audio_base.mlw")?
+        let src = """
+            target x86_64(+avx2);
+            layout Table { tag: u64, data: [f64; 16], }
+            export proc field(p: ptr<Table>) -> f64 { return p.data[13]; }
+            proc step(x: f64) -> f64 { return x + 1.0; }
+            export proc fork(x: f64, i: u64) -> f64 {
+                lease y: f64 = x + 2.0;
+                if i != 11 && i != 12 && i != 13 { y = step(x) + y; }
+                return y;
+            }
+            export proc pair(x: f64) -> f64 { return step(x) + step(x); }
+            export proc swap(x: f64, y: f64, n: u64) -> f64 {
+                lease a: f64 = x;
+                lease b: f64 = y;
+                for i in 0..n {
+                    lease t: f64 = a;
+                    a = b;
+                    b = t;
+                }
+                return a - b;
+            }
+            """
+        for (name, fault) in [("mw_audio_clip_f32_base", "clamp"), ("field", "offset"),
+            ("fork", "condition"), ("fork", "spill"), ("pair", "reply"), ("swap", "scratch")] {
+            let c = mallow.ir.compile_to_ir(if fault == "clamp" { audio } else { src }, .Some(.X86_64))
+            assert c.diags.is_empty()
+            let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+            let policy = mallow.verify.public_policy_wire(c.ir)
+            let good = certify_with_policy(c.ir, xm, policy)?
+            assert good.cfg.skipped_procs == 0
+            assert good.cfg.checked_procs == 5
+            let changed = false
+            for k in 0..xm.procs.len() {
+                if xm.procs[k].name != name { continue }
+                let .Safe(body) = xm.procs[k].body.clone() else { assert false; return }
+                let called = false
+                for i in 0..body.len() {
+                    if body[i] is .CallSafe { .. } { called = true }
+                    if fault == "clamp" && body[i] is .CmovReg { cond: .GtU, w, dst, src: r } {
+                        body[i] = .CmovReg { cond: .GeU, w, dst, src: r }
+                    } else if fault == "offset" && body[i].clone() is .VecLoad { op, aligned, dst, mem: old } {
+                        let mem = old
+                        assert mem.addr.disp == 112 && mem.addr.index.is_none()
+                        mem.addr.disp = 104
+                        body[i] = .VecLoad { op, aligned, dst, mem }
+                    } else if fault == "condition" && body[i] is .CmpImm { w, lhs, imm: 13 } {
+                        body[i] = .CmpImm { w, lhs, imm: 14 }
+                    } else if fault == "scratch" && body[i] is .GprToVec { op, dst, src: .R10, w } {
+                        body[i] = .GprToVec { op, dst, src: .Rdi, w }
+                    } else if ((fault == "spill" && !called) || (fault == "reply" && called))
+                        && body[i] is .VecToGpr { op: .Movq, dst, src: v, .. } {
+                        body[i] = .VecToGpr { op: .Movd, dst, src: v, w: .W32, out_w: .W32 }
+                    } else { continue }
+                    changed = true
+                    break
+                }
+                xm.procs[k].body = .Safe(move body)
+            }
+            assert changed
+            let elf = deterministic_object(xm)?
+            let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
+            assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
+            assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+        }
+    }
+}

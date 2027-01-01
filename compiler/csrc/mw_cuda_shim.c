@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -335,7 +337,9 @@ static int run_sandbox_grandchild(const SandboxReq *req, const char *ptx, const 
 }
 
 static void zygote_loop(int req_r, int rep_w) {
+#ifdef __linux__
     prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
     for (;;) {
         SandboxReq req;
         if (read_full(req_r, &req, sizeof(req)) != 0) _exit(0);
@@ -363,7 +367,9 @@ static void zygote_loop(int req_r, int rep_w) {
 
         pid_t child = fork();
         if (child == 0) {
+#ifdef __linux__
             prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
             close(req_r);
             close(rep_w);
             close(res_pipe[0]);

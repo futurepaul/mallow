@@ -5,7 +5,12 @@ cd "$(dirname "$0")"
 # Count source lines before starting Lake. Ignore strings, line comments and
 # nested Lean block comments so audit messages do not count as tactics.
 (
-shopt -s globstar dotglob
+# macOS ships Bash 3.2, which lacks globstar.
+shopt -s dotglob
+sources=(*.lean ../examples/lean_spec_demo/*.lean)
+while IFS= read -r -d '' file; do
+    sources+=("$file")
+done < <(find MallowCert -type f -name '*.lean' -print0)
 awk -F= '
     FILENAME == "ratchet.txt" {
         if (/^[[:space:]]*(#|$)/) next
@@ -51,7 +56,7 @@ awk -F= '
         if (failed || tactics) exit 1
         print "Ratchet: 0 bv_decide tactic lines across all Lean files"
     }
-' ratchet.txt *.lean MallowCert/**/*.lean ../examples/lean_spec_demo/*.lean
+' ratchet.txt "${sources[@]}"
 )
 if [[ ${1:-} == --check-ratchet ]]; then exit 0; fi
 
@@ -78,7 +83,13 @@ cp .lake/build/lib/libmallow_x2dcert_MallowCert.a.export "$vendor/lib/libmwlean.
 for lib in Std Init leanrt cadical; do
     cp "$prefix/lib/lean/lib$lib.a" "$vendor/lib/"
 done
-for lib in c++ c++abi gmp uv unwind; do
+# Darwin supplies libc++, its ABI and the unwinder through the system SDK.
+case $(uname -s) in
+    Linux) runtime=(c++ c++abi gmp uv unwind) ;;
+    Darwin) runtime=(gmp uv) ;;
+    *) echo "Unsupported host: $(uname -s)" >&2; exit 1 ;;
+esac
+for lib in "${runtime[@]}"; do
     cp "$prefix/lib/lib$lib.a" "$vendor/lib/"
 done
 cp "$prefix"/include/lean/*.h "$vendor/include/lean/"

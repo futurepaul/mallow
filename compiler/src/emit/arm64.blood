@@ -2516,7 +2516,8 @@ priv fn emit_arm64_op(mut b: Arm64Builder, op: mallow.ir.IrOp) {
 priv fn emit_arm64_ct_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format,
     masks: Map<str, u64>) -> Vec<u8> fails { ElfEmitError } {
     let policy = emit_arm64_policy_from_ir(ir, format)?
-    policy[4] = policy[4] | 128
+    let fmt_off = mallow.verify.A6P1_FORMAT_OFFSET.to_u64()
+    policy[fmt_off] = policy[fmt_off] | mallow.verify.A6P1_CONST_TIME
     let count = 0u64
     for pr in ir.procs {
         if pr.kind is .Gpu { continue }
@@ -2569,18 +2570,19 @@ priv fn arm_volatile_policy(move policy: Vec<u8>, source: mallow.verify.SourcePo
             "invalid ARM64 volatile parameter mask for '${pr.name}'")?
         let ptrs: Vec<u8> = []
         for j in 0..pr.params.len() {
-            let flag = if j < 64 && bits & (1u64 << j) != 0 { 1u8 } else { 0u8 }
+            let flag = if j < 64 && bits & (1u64 << j) != 0 { mallow.verify.POLICY_FLAG_ON } else { mallow.verify.POLICY_FLAG_OFF }
             if pr.params[j].memory is .Some(r) && r.shape != .Buffer {
                 if r.shape == .Object { ptrs.push(flag) } else { flags.push(flag) }
             } else {
-                require_encoding(flag == 0, "volatile requires an ARM64 pointer or slice")?
+                require_encoding(flag == mallow.verify.POLICY_FLAG_OFF, "volatile requires an ARM64 pointer or slice")?
             }
         }
         flags.append_move(move ptrs)
     }
     require_encoding(used == shared.len(), "unknown ARM64 volatile export")?
-    if flags.contains(1) {
-        policy[4] = policy[4] | 32
+    if flags.contains(mallow.verify.POLICY_FLAG_ON) {
+        let fmt_off = mallow.verify.A6P1_FORMAT_OFFSET.to_u64()
+        policy[fmt_off] = policy[fmt_off] | mallow.verify.A6P1_VOLATILE
         policy.append_move(move flags)
     }
     policy
@@ -2589,7 +2591,8 @@ priv fn arm_volatile_policy(move policy: Vec<u8>, source: mallow.verify.SourcePo
 priv fn arm_secret_policy(move policy: Vec<u8>, source: mallow.verify.SourcePolicy, secret: Map<str, u64>)
     -> Vec<u8> fails { ElfEmitError } {
     if secret.is_empty() { return policy }
-    policy[4] |= 128
+    let fmt_off = mallow.verify.A6P1_FORMAT_OFFSET.to_u64()
+    policy[fmt_off] |= mallow.verify.A6P1_CONST_TIME
     let used = 0u64
     for pr in source.procs {
         if pr.kind is .Gpu { continue }

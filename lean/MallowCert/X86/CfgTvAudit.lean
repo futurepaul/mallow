@@ -23,7 +23,6 @@ def loop (x : Reg) (y := Reg.r13) (op := AluOp.add) (cc := Cond.geU) (drop := fa
     if drop then .nop else .movReg .w64 x .r10, .jmp 2, .movReg .w64 .rax x, .ret] (homes x y)
 
 set_option maxRecDepth 8192
-set_option maxHeartbeats 2000000
 theorem accepts_loop : loop .r12 = true := by decide +kernel
 theorem rejects_rax : loop .rax = false := by decide +kernel
 theorem rejects_rcx : loop .rcx = false := by decide +kernel
@@ -43,13 +42,14 @@ theorem accepts_disjoint : spill 8 = true := by decide +kernel
 theorem rejects_overlap : spill 0 = false := by decide +kernel
 theorem rejects_partial_overlap : spill 1 = false := by decide +kernel
 
-def vectorTransfer (src dst : Reg) :=
+def vectorTransfer (src dst : Reg) (w := Width.w32) :=
   let ir : Proc := ⟨[0,1],#[⟨[],[.call none inputTag [0],
-    .call (some 2) (outputTag 4) []],.ret (some 2)⟩]⟩
-  checkX86CfgTv ir #[.gprToVec src,.vecPure,.vecToGpr dst .w32 .w32,.ret]
+    .call (some 2) (outputTag w.bytes) []],.ret (some 2)⟩]⟩
+  checkX86CfgTv ir #[.gprToVec src,.vecPure,.vecToGpr dst w w,.ret]
     ⟨0,4,#[⟨0,[(0,.reg .rdi),(1,.reg .rsi)]⟩],#[]⟩
 
 theorem vector_reply : vectorTransfer .rdi .rax = true := by decide +kernel
+theorem float_i64_transfer : vectorTransfer .rdi .rax .w64 = true := by decide +kernel
 theorem rejects_vector_input : vectorTransfer .rsi .rax = false := by decide +kernel
 theorem rejects_vector_output : vectorTransfer .rdi .rcx = false := by decide +kernel
 
@@ -63,6 +63,33 @@ def vectorSpill (off : Int) :=
 theorem vector_spill_adjacent : vectorSpill 16 = true := by decide +kernel
 theorem vector_spill_overlap : vectorSpill 0 = false := by decide +kernel
 theorem vector_spill_partial : vectorSpill 15 = false := by decide +kernel
+
+-- A scalar FP update and an integer return share the same index.
+def floatMemory (idx : Reg) (w : Width) (op : AluOp) (width := Width.w64) :=
+  let ir : Proc := ⟨[0,1],#[⟨[],[.const 2 8,.const 3 0,
+    .call none (vecTag false width.bytes 0 0) [0,1,2,3],.call none (vecTag true width.bytes 0 0) [0,1,2,3],
+    .binop 4 (.alu .add .w64) 1 2],.ret (some 4)⟩]⟩
+  let mem : VecMem := ⟨{base := some .rdi,index := some .rsi,scale := 8},.narrow width⟩
+  let dst := {mem with addr := {mem.addr with index := some idx},size := .narrow w}
+  checkX86CfgTv ir #[.vecLoad false mem,.vecPure,.vecStore false dst,
+    .movReg .w64 .rax .rsi,.aluImm op .w64 .rax 8,.ret]
+    ⟨0,6,#[⟨0,[(0,.reg .rdi),(1,.reg .rsi)]⟩],#[]⟩
+
+theorem float_update : floatMemory .rsi .w64 .add = true := by decide +kernel
+theorem float_update32 : floatMemory .rsi .w32 .add .w32 = true := by decide +kernel
+theorem rejects_float_index : floatMemory .rdi .w64 .add = false := by decide +kernel
+theorem rejects_float_size : floatMemory .rsi .w32 .add = false := by decide +kernel
+theorem rejects_float_alu : floatMemory .rsi .w64 .sub = false := by decide +kernel
+
+def floatGuard (dbl : Bool) (cc : Cond) :=
+  let ir : Proc := ⟨[],#[⟨[],[.call (some 0) (compareTag true) [],.const 1 1,.const 2 0,
+    .unop 3 (.fpCond .gtU) 0,.select 4 (.choose .w32) 3 1 2],.ret (some 4)⟩]⟩
+  checkX86CfgTv ir #[.ucomis dbl 0 1,.movImm .w32 .rax 0,.movImm .w32 .r10 1,
+    .cmovReg cc .w32 .rax .r10,.ret] ⟨0,5,#[⟨0,[]⟩],#[]⟩
+
+theorem float_guard : floatGuard true .gtU = true := by decide +kernel
+theorem rejects_float_precision : floatGuard false .gtU = false := by decide +kernel
+theorem rejects_float_condition : floatGuard true .geU = false := by decide +kernel
 
 end MallowCert.X86.Cfg.Audit
 

@@ -113,6 +113,7 @@ priv enum NarrowNorm {
 /// Storage location of a lowered `MwIr` `ValId` during x86-64 codegen.
 @derive(Copy, Eq, Show)
 priv enum ValHome {
+    Virtual(u32, bool) // bank-local ID, scalar FP
     Xmm(mallow.isa.MachVecOperand)
     Reg(mallow.isa.MachReg)
     FrameSlot(i64)
@@ -143,6 +144,11 @@ priv struct PendingFixup {
 }
 
 priv struct X86ProcBuilder {
+    recording: bool = false
+    gp: X86Bank = X86Bank {}
+    fp: X86Bank = X86Bank {}
+    vectors: X86Vectors = X86Vectors {}
+    block_params: Vec<bool> = []
     reversed_views: Set<u64>
     index: mallow.ir.ModuleIndex
     pr: mallow.ir.IrProc
@@ -171,7 +177,6 @@ priv struct X86ProcBuilder {
     lazy_cond_vals: Set<u32>
     store_only_cast: Vec<bool>
     slice_idx_fold: Vec<Option<(u32, u64)>>
-    vec_args: Vec<Vec<VecArg>>
 }
 
 /// Lower a verified `IrModule` (`x86_64`) into structured `X86Module` for GAS & Lean cert.
@@ -266,44 +271,9 @@ priv fn is_inline_math(idx: mallow.ir.ModuleIndex, callee: str) -> bool {
     mallow.ir.float_builtin(callee) || callee == "mulhi" || callee == "min" || callee == "min_u64" || callee == "max" || callee == "max_u64"
 }
 
-priv fn x86_call_clobbers(idx: mallow.ir.ModuleIndex, op: mallow.ir.IrOp) -> bool {
-    op is .GpuSubmit { .. } | .GpuWait || (op is .Call { callee, .. } && !is_inline_math(idx, callee))
-}
-
 priv fn x86_op_def(op: mallow.ir.IrOp) -> Option<u32> {
     // Unpack updates an existing vector rather than defining a new SSA value.
     if op is .UnpackF16x2 { dst_vec, .. } { .Some(dst_vec.idx) } else { op.dst_val() }
-}
-
-priv fn collect_cond_leaf_uses(
-    pr: mallow.ir.IrProc,
-    def_op: Map<u32, u64>,
-    cmp_vals: Set<u32>,
-    vid: u32,
-    mut out: Vec<u32>,
-    depth: u32
-) {
-    if depth.to_u64() > pr.vals.len() { return }
-    if cmp_vals.contains(vid) {
-        if def_op.get_cloned(vid) is .Some(oi) {
-            if pr.ops[oi] is .BinOp { op: bop, lhs, rhs, .. } {
-                if bop is .And | .Or {
-                    collect_cond_leaf_uses(pr, def_op, cmp_vals, lhs.idx, mut out, depth + 1)
-                    collect_cond_leaf_uses(pr, def_op, cmp_vals, rhs.idx, mut out, depth + 1)
-                    return
-                }
-                if bop is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
-                    if !out.contains(lhs.idx) { out.push(lhs.idx) }
-                    if !out.contains(rhs.idx) { out.push(rhs.idx) }
-                    return
-                }
-            } else if pr.ops[oi] is .UnOp { op: .Not, operand, .. } {
-                collect_cond_leaf_uses(pr, def_op, cmp_vals, operand.idx, mut out, depth + 1)
-                return
-            }
-        }
-    }
-    if !out.contains(vid) { out.push(vid) }
 }
 
 priv fn flip_binop_for_swap(op: mallow.syntax.BinOp) -> mallow.syntax.BinOp {
@@ -515,46 +485,29 @@ priv fn place_call_word(
 // One flow per register bank. IDs 0..15 stand for physical registers.
 // The two words of a slice or pool have independent live ranges.
 priv struct X86Bank {
-    word: Vec<Option<u32>>
-    length: Vec<Option<u32>>
-    flow: RegFlow
-    optional: Vec<bool>
+    flow: RegFlow = RegFlow.new(16)
+    optional: Vec<bool> = Vec.filled(16, false)
 }
 
-priv fn X86Bank.new(pr: mallow.ir.IrProc, fp: bool, homes: Vec<HomePair>, lazy: Set<u32>,
-    folded: Vec<Option<(u32, u64)>>) -> X86Bank {
-    let n = pr.vals.len()
-    let b = X86Bank { word: Vec.filled(n, .None), length: Vec.filled(n, .None),
-        flow: RegFlow.new(16), optional: Vec.filled(16, false) }
-    for i in 0..n {
-        let ty = pr.vals[i].ty
-        if (ty is .Prim(.F32 | .F64)) != fp || ty is .Prim(.Void | .V128 | .V256 | .V512)
-            || homes[i].primary is .ConstImm(_) || lazy.contains(i.to_u32()) || folded[i].is_some() { continue }
-        b.word[i] = .Some(b.flow.vregs)
-        b.flow.vregs += 1
-        b.optional.push(false)
-        if ty.is_fat_handle() {
-            b.length[i] = .Some(b.flow.vregs)
-            b.flow.vregs += 1
-            b.optional.push(false)
-        }
+priv fn X86Bank.virtual_home(mut bank: X86Bank, fp: bool) -> ValHome {
+    let v = bank.flow.vregs
+    bank.flow.vregs += 1
+    bank.optional.push(false)
+    .Virtual(v, fp)
+}
+
+priv fn X86ProcBuilder.hint(mut b: X86ProcBuilder, dst: ValHome, src: ValHome) {
+    if dst is .Virtual(d, fp) && src is .Virtual(s, other) && fp == other {
+        if fp { b.fp.flow.hint(d, s) } else { b.gp.flow.hint(d, s) }
     }
-    b
 }
 
-priv fn X86Bank.read(mut b: X86Bank, v: u32, folded: Vec<Option<(u32, u64)>>) {
-    let src = if folded[v.to_u64()] is .Some((base, _)) { base } else { v }
-    if b.word[src.to_u64()] is .Some(s) { b.flow.read(s) }
-}
-
-priv fn X86Bank.hint(mut b: X86Bank, d: u32, v: u32) {
-    if b.word[v.to_u64()] is .Some(s) { b.flow.hint(d, s) }
-}
-
-priv fn X86Bank.argument(mut b: X86Bank, src: Option<u32>, loc: mallow.ir.AbiArgLoc) {
-    let .Some(v) = src else { return }
-    if loc is .GpReg(i) && mallow.isa.sysv_arg_reg(i.to_u8()) is .Some(r) { b.flow.hint(v, r.to_u8().to_u32()) }
-    if loc is .FpReg(i) { b.flow.hint(v, i.to_u32()) }
+// Inputs die before the fixed writes. Start a fresh group for the result
+// so it may occupy a register that the instruction itself destroyed.
+priv fn X86ProcBuilder.clobber(mut b: X86ProcBuilder, regs: Vec<mallow.isa.MachReg>) {
+    if !b.recording { return }
+    for r in regs { b.gp.flow.write(r.to_u8().to_u32()) }
+    b.gp.flow.op()
 }
 
 priv fn X86Bank.enter(mut b: X86Bank, v: u32, home: ValHome, raw: bool) {
@@ -564,89 +517,84 @@ priv fn X86Bank.enter(mut b: X86Bank, v: u32, home: ValHome, raw: bool) {
     if home is .Xmm(x) { b.flow.hint(v, x.reg.number().to_u32()) }
 }
 
-priv fn X86Bank.record(mut b: X86Bank, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
-    fp: bool, folded: Vec<Option<(u32, u64)>>, store_only: Vec<bool>, block_params: Vec<bool>, condition: Option<Vec<u32>>) {
-    let call = x86_call_clobbers(idx, op)
-    b.flow.op(call)
-    let dst = op.dst_val()
-    let result: Option<u32> = if dst is .Some(v) { b.word[v.to_u64()] } else { .None }
-    // Only word-preserving operations may alias a source that remains live.
-    if op is .LoadLayoutField { base, layout_name: "fat_handle", field: "len", .. } {
-        if result is .Some(d) && b.length[base.idx.to_u64()] is .Some(s) {
-            b.flow.transfer(d, s)
-            b.optional[d.to_u64()] = true
+// The dry run uses the same operand helpers, delayed comparisons and
+// parallel edge moves as final emission. Only physical layout waits for
+// allocation. Discard the scratch instructions and their PC metadata.
+priv fn x86_record(mut b: X86ProcBuilder, entry: Vec<HomePair>, raw: bool, dead: Vec<bool>,
+    depths: Vec<u32>) fails { X86LowerError } {
+    b.recording = true
+    b.gp.flow.loop_depths = depths.clone()
+    b.fp.flow.loop_depths = depths.clone()
+    b.vectors = x86_vectors(b.pr, depths)
+    for i in 0..b.pr.vals.len() {
+        let ty = b.pr.vals[i].ty
+        if ty is .Prim(.Void | .V128 | .V256 | .V512) || b.homes[i].primary is .ConstImm(_)
+            || b.lazy_cond_vals.contains(i.to_u32()) || b.slice_idx_fold[i].is_some() { continue }
+        b.homes[i].primary = if ty is .Prim(.F32 | .F64) { b.fp.virtual_home(true) } else { b.gp.virtual_home(false) }
+        if ty.is_fat_handle() { b.homes[i].aux = .Some(b.gp.virtual_home(false)) }
+    }
+    if b.fp.flow.vregs > 16 { b.fp_scratch = [xmm(15)?, xmm(14)?, xmm(13)?] }
+    for bi in 0..b.pr.blocks.len() {
+        let gp: Vec<u32> = []
+        let fp: Vec<u32> = []
+        for p in b.pr.blocks[bi].params {
+            let h = b.homes[p.idx.to_u64()]
+            if h.primary is .Virtual(v, float) { if float { fp.push(v) } else { gp.push(v) } }
+            if h.aux is .Some(.Virtual(v, _)) { gp.push(v) }
         }
-        return
+        b.gp.flow.block(gp)
+        b.fp.flow.block(fp)
+        b.vectors.flow.block([])
+        if bi == 0 { let _ = emit_x86_entry(mut b, b.pr, entry, raw) }
+        emit_block_x86(mut b, bi, 0, [], dead)?
     }
-    if op is .Copy { dst: dv, src } | .PoolTagCast { dst: dv, src, .. } | .Cast { dst: dv, src, .. } {
-        let to = pr.vals[dv.idx.to_u64()].ty
-        let from = pr.vals[src.idx.to_u64()].ty
-        let same = if op is .Cast { .. } {
-            !from.is_float() && !to.is_float() && (narrow_norm_for_ty(to) is .None || store_only[dv.idx.to_u64()])
-        } else { !to.narrows_copy_from(from) }
-        if same && result is .Some(d) {
-            if b.word[src.idx.to_u64()] is .Some(s) { b.flow.transfer(d, s) } else { b.flow.write(d) }
-            if b.length[dv.idx.to_u64()] is .Some(dl) && b.length[src.idx.to_u64()] is .Some(sl) {
-                b.flow.transfer(dl, sl)
-            } else { b.optional[d.to_u64()] = true }
-            return
-        }
-    }
-    let uses = if op is .CheckAssert { .. } | .Select { .. } { condition ?? [] } else { op.inputs() }
-    for v in uses {
-        b.read(v, folded)
-        if op is .Call { .. } | .SlotStore { .. } | .Return { .. } && b.length[v.to_u64()] is .Some(l) { b.flow.read(l) }
-    }
-    if call && op is .Call { args, .. } {
-        let locs = mallow.ir.abi_place_params(.SysvX64, sysv_call_shapes(pr, args))
-        for k in 0..args.len() {
-            let i = args[k].idx.to_u64()
-            b.argument(b.word[i], locs[k].primary)
-            if locs[k].aux is .Some(loc) { b.argument(b.length[i], loc) }
-        }
-    }
-    if fp && op is .Return { value: .Some(rv) } { b.hint(0, rv.idx) }
-    // DIV consumes both inputs (a divisor in RDX is copied to R10), then
-    // destroys RDX. MULHI has the same clobber. The result may use RDX.
-    let rdx = mallow.isa.MachReg.Rdx.to_u8().to_u32()
-    let high = !call && op is .Call { callee: "mulhi", .. }
-    if !fp && (high || (op is .BinOp { op: .Div | .Rem, lhs, .. } && !pr.vals[lhs.idx.to_u64()].ty.is_float())) {
-        b.flow.write(rdx)
-        b.flow.op()
-    }
-    let .Some(d) = result else { return }
-    b.flow.write(d)
-    if dst is .Some(v) && b.length[v.to_u64()] is .Some(l) { b.flow.write(l) }
-    if op is .BinOp { op: kind, lhs, rhs, .. } {
-        if !fp && kind is .Rem { b.flow.hint(d, rdx) }
-        else if fp || !(kind is .Div | .Eq | .Ne | .Lt | .Le | .Gt | .Ge) {
-            b.hint(d, lhs.idx)
-            // Prefer the loop-carried edge over commuting an accumulator
-            // into the destination. MWT2 simplifies a right-hand identity
-            // (e.g. an initial carry of zero) before ordering operands.
-            if !fp && !block_params[rhs.idx.to_u64()] && kind is .Add | .Mul | .BitAnd | .BitOr | .BitXor {
-                b.hint(d, rhs.idx)
-            }
-        }
-    } else if op is .UnOp { operand, .. } | .Cast { src: operand, .. } | .Copy { src: operand, .. } {
-        b.hint(d, operand.idx)
-    } else if op is .Select { true_val, false_val, .. } {
-        b.hint(d, false_val.idx)
-        b.hint(d, true_val.idx)
-    } else if high { b.flow.hint(d, rdx) }
-    else if call && fp { b.flow.hint(d, 0) }
 }
 
-priv fn X86Bank.edge(mut b: X86Bank, pr: mallow.ir.IrProc, e: mallow.ir.IrEdge) {
-    let params = pr.blocks[e.to.idx.to_u64()].params
-    let moves: Vec<(u32, u32)> = []
-    for k in 0..params.len() {
-        let a = e.args[k].idx.to_u64()
-        let p = params[k].idx.to_u64()
-        if b.word[p] is .Some(d) && b.word[a] is .Some(s) { moves.push((d, s)) }
-        if b.length[p] is .Some(d) && b.length[a] is .Some(s) { moves.push((d, s)) }
+priv fn emit_x86_entry(mut b: X86ProcBuilder, pr: mallow.ir.IrProc, param_entry_homes: Vec<HomePair>, raw: bool) -> Vec<u64> {
+    // A 32-bit register move can both relocate and zero-extend a
+    // parameter. Mark its destination so the width survives cycle breaking.
+    let reloc_moves: Vec<(ValHome, ValHome)> = []
+    let zero_extend = 0u64
+    if b.recording { b.gp.flow.op(); b.fp.flow.op() }
+    for p in pr.abi_params {
+        let vi = p.val.idx.to_u64()
+        let eh = param_entry_homes[vi]
+        let dh = b.homes[vi]
+        if b.recording {
+            if dh.primary is .Virtual(v, float) {
+                if float { b.fp.enter(v, eh.primary, raw) } else { b.gp.enter(v, eh.primary, raw) }
+            }
+            if dh.aux is .Some(.Virtual(v, _)) && eh.aux is .Some(h) { b.gp.enter(v, h, raw) }
+            continue
+        }
+        if eh.primary is .Reg(src) {
+            let norm = narrow_norm_for_ty(p.ty)
+            if norm is .ZextU32 && dh.primary is .Reg(dst) && dst != src {
+                zero_extend |= 1u64 << dst.to_u8().to_u64()
+            } else { emit_reg_narrow_norm(mut b, src, norm) }
+        }
+        if eh.primary != dh.primary {
+            reloc_moves.push((eh.primary, dh.primary))
+        }
+        if eh.aux is .Some(ea) {
+            if dh.aux is .Some(da) && ea != da {
+                reloc_moves.push((ea, da))
+            }
+        }
     }
-    b.flow.edge(e.from.idx.to_u64(), e.to.idx.to_u64(), moves)
+    emit_parallel_moves(mut b, move reloc_moves, zero_extend)
+
+    // 3b. For `export proc` with `requires` clauses, emit lightweight ABI-boundary guards
+    // so external callers cannot violate memory safety and Lean `exportedEntry` certifies
+    // with ZERO unproved entry `DIFF` assumptions!
+    let req_fail_jumps: Vec<u64> = []
+    if pr.is_export && !(pr.kind is .Unsafe) && !pr.requires_preds.is_empty() {
+        if b.recording { b.gp.flow.op() }
+        for pred in pr.requires_preds {
+            emit_export_requires_guard(mut b, pred, mut req_fail_jumps)
+        }
+    }
+    req_fail_jumps
 }
 
 priv fn x86_assigned(h: RegHome, fp: bool, base: u32, entry: ValHome) -> ValHome fails { X86LowerError } {
@@ -666,56 +614,9 @@ priv fn x86_assigned(h: RegHome, fp: bool, base: u32, entry: ValHome) -> ValHome
     }
 }
 
-priv fn x86_allocate_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, fp: bool,
+priv fn x86_allocate_bank(mut b: X86Bank, pr: mallow.ir.IrProc, fp: bool,
     move caller: Vec<u8>, callee: Vec<u8>, entry: Vec<HomePair>, raw: bool,
-    lazy: Set<u32>, folded: Vec<Option<(u32, u64)>>, store_only: Vec<bool>,
-    block_params: Vec<bool>, conditions: Map<u64, Vec<u32>>, branches: Vec<Vec<u32>>, exits: Vec<Vec<u64>>, depths: Vec<u32>,
     mut dead: Vec<bool>, mut homes: Vec<HomePair>, mut frame: u32) -> Vec<u8> fails { X86LowerError } {
-    let b = X86Bank.new(pr, fp, homes, lazy, folded)
-    for bi in 0..pr.blocks.len() {
-        let block = pr.blocks[bi]
-        let params: Vec<u32> = []
-        for p in block.params {
-            if b.word[p.idx.to_u64()] is .Some(v) { params.push(v) }
-            if b.length[p.idx.to_u64()] is .Some(v) { params.push(v) }
-        }
-        b.flow.block(params)
-        if bi == 0 {
-            // All destinations are written in parallel, after reading the
-            // incoming registers and before testing the export guards.
-            b.flow.op()
-            for p in pr.abi_params {
-                let i = p.val.idx.to_u64()
-                if b.word[i] is .Some(v) { b.enter(v, entry[i].primary, raw) }
-                if b.length[i] is .Some(v) && entry[i].aux is .Some(h) { b.enter(v, h, raw) }
-            }
-            if !fp && pr.is_export && !(pr.kind is .Unsafe) {
-                b.flow.op()
-                for pred in pr.requires_preds {
-                    for atom in [pred.lhs.clone(), pred.rhs.clone()] {
-                        if atom is .Param(name) | .ParamLen(name) {
-                            for p in pr.abi_params {
-                                if p.name != name { continue }
-                                let i = p.val.idx.to_u64()
-                                let v = if atom is .ParamLen(_) { b.length[i] } else { b.word[i] }
-                                if v is .Some(s) { b.flow.read(s) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for oi in block.op_start.to_u64()..(block.op_start + block.op_len).to_u64() {
-            if dead[oi] { continue }
-            let op = pr.ops[oi]
-            if op.dst_val() is .Some(d) && lazy.contains(d) { continue }
-            b.record(idx, pr, op, fp, folded, store_only, block_params, conditions.get_cloned(oi))
-        }
-        b.flow.op()
-        for v in branches[bi] { b.read(v, folded) }
-        for ei in exits[bi] { b.edge(pr, pr.edges[ei]) }
-    }
-    b.flow.loop_depths = depths.clone()
     b.flow.prune(b.optional)
     let live = reg_liveness(b.flow)
     let fixed: Map<u32, u8> = Map.new()
@@ -730,7 +631,7 @@ priv fn x86_allocate_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, fp: 
             if pr.ops[last] is .Return { value: .Some(v) } && !dead[last - 1]
                 && pr.ops[last - 1] is .Cast { dst, src, to_ty: .Prim(.U32) } && dst.idx == v.idx
                 && pr.vals[src.idx.to_u64()].ty is .Prim(.U8 | .U16 | .U32)
-                && b.word[v.idx.to_u64()] is .Some(d) {
+                && homes[v.idx.to_u64()].primary is .Virtual(d, false) {
                 fixed.insert(d, mallow.isa.MachReg.Rax.to_u8())
             }
         }
@@ -744,35 +645,52 @@ priv fn x86_allocate_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, fp: 
         // these registers out of the ordinary pool for the whole procedure.
         for p in pr.abi_params {
             let i = p.val.idx.to_u64()
-            let parts: Vec<(Option<u32>, Option<ValHome>)> = [(b.word[i], .Some(entry[i].primary)), (b.length[i], entry[i].aux)]
+            let parts: Vec<(Option<ValHome>, Option<ValHome>)> = [
+                (.Some(homes[i].primary), .Some(entry[i].primary)), (homes[i].aux, entry[i].aux)]
             for (id, src) in parts {
-                let .Some(v) = id else { continue }
+                let .Some(.Virtual(v, float)) = id else { continue }
+                if fp != float { continue }
                 let r = if src is .Some(.Reg(g)) { g.to_u8() }
                     else if src is .Some(.Xmm(x)) { x.reg.number() } else { continue }
                 if raw { caller = caller.filter { x => x != r } }
-                else if id != b.length[i] || !b.flow.refs.any({ ref => ref is .Def(d) && d == v }) { continue }
-                if !live.across_calls.contains(v) && (fp || r != mallow.isa.MachReg.Rdx.to_u8()
-                    || !b.flow.refs.any({ ref => ref is .Def(d) && d == r.to_u32() })) { fixed.insert(v, r) }
+                else if id != homes[i].aux || !b.flow.refs.any({ ref => ref is .Def(d) && d == v }) { continue }
+                if !live.across_calls.contains(v) && !b.flow.refs.any({ ref => ref is .Def(d) && d == r.to_u32() }) {
+                    fixed.insert(v, r)
+                }
             }
         }
     }
     let alloc = allocate_registers(b.flow, live, RegAllocSpec { caller_saved: move caller, callee_saved: callee.clone(),
         fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: b.flow.move_hints(),
         call_clobbered_live: live.across_calls.clone() })
+    for oi in 0..pr.ops.len() {
+        if pr.ops[oi].dst_val() is .Some(d) && homes[d.to_u64()].primary is .Virtual(v, float) && fp == float
+            && b.optional[v.to_u64()] && alloc.homes[v.to_u64()] is .Absent { dead[oi] = true }
+    }
     for i in 0..pr.vals.len() {
-        if b.word[i] is .Some(v) {
+        if homes[i].primary is .Virtual(v, float) && fp == float {
             homes[i].primary = x86_assigned(alloc.homes[v.to_u64()], fp, frame, entry[i].primary)?
         }
-        if b.length[i] is .Some(v) {
+        if !fp && homes[i].aux is .Some(.Virtual(v, _)) {
             homes[i].aux = .Some(x86_assigned(alloc.homes[v.to_u64()], false, frame, entry[i].aux ?? .Reg(.Rax))?)
         }
     }
-    for oi in 0..pr.ops.len() {
-        if pr.ops[oi].dst_val() is .Some(d) && b.word[d.to_u64()] is .Some(v)
-            && b.optional[v.to_u64()] && alloc.homes[v.to_u64()] is .Absent { dead[oi] = true }
-    }
     frame += alloc.slots * 8
     alloc.used_callee_saved
+}
+
+priv fn x86_builder(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, reversed: Set<u64>, homes: Vec<HomePair>,
+    offsets: Vec<i64>, constants: Map<u32, i64>, lazy: Set<u32>, store_only: Vec<bool>,
+    folded: Vec<Option<(u32, u64)>>) -> X86ProcBuilder {
+    X86ProcBuilder {
+        index: idx.clone(), pr: pr.clone(), reversed_views: reversed.clone(), has_bmi2: idx.has_feature("bmi2")
+        homes: homes.clone(), slot_offsets: offsets.clone(), val_const: constants.clone(), lazy_cond_vals: lazy.clone()
+        store_only_cast: store_only.clone(), slice_idx_fold: folded.clone(), val_cmp: Map.new()
+        fp_scratch: [], saved_regs: [], frame_bytes: 0, wipe_spills: .None, has_stack_args: false, has_stack_array: false
+        used_globals: [], insns: [], unsafe_asm: Map.new(), callee_symbols: [], stack_callees: Set.new()
+        block_start_pc: Vec.filled(pr.blocks.len(), 0u32), op_end_pc: Vec.filled(pr.ops.len(), 0u32)
+        fixups: [], pc_labels: Map.new()
+    }
 }
 
 priv fn lower_proc_x86(
@@ -1171,21 +1089,6 @@ priv fn lower_proc_x86(
         fold_guarded_ends(pr, def_op, cmp_vals, fat_len_src, mut slice_idx_fold)
     }
 
-    // Delayed comparisons read their operands at the check/select, even
-    // across intervening calls and computations of either selected value.
-    let condition_uses: Map<u64, Vec<u32>> = Map.new()
-    for oi in 0..pr.ops.len() {
-        if pr.ops[oi] is .CheckAssert { cond, is_static: false } && !elided.contains(oi) {
-            let leaves: Vec<u32> = []
-            collect_cond_leaf_uses(pr, def_op, cmp_vals, cond.idx, mut leaves, 0)
-            condition_uses.insert(oi, move leaves)
-        } else if pr.ops[oi] is .Select { cond, true_val, false_val, .. } {
-            let leaves: Vec<u32> = [true_val.idx, false_val.idx]
-            collect_cond_leaf_uses(pr, def_op, cmp_vals, cond.idx, mut leaves, 0)
-            condition_uses.insert(oi, move leaves)
-        }
-    }
-
     let loop_depths = compute_block_loop_depths(pr)
     if !has_raw_asm {
         x86_loop_literals(pr, loop_depths, is_block_param, guard_inputs, mut const_vals, mut folded_const)
@@ -1200,25 +1103,17 @@ priv fn lower_proc_x86(
     }
 
     let out_edges: Vec<Vec<u64>> = Vec.filled(nb, [])
-    let branches: Vec<Vec<u32>> = Vec.filled(nb, [])
-    for ei in 0..pr.edges.len() {
-        let edge = pr.edges[ei]
-        let from = edge.from.idx.to_u64()
-        out_edges[from].push(ei)
-        if edge.kind is .CondTrue(cv) | .CondFalse(cv) {
-            collect_cond_leaf_uses(pr, def_op, cmp_vals, cv.idx, mut branches[from], 0)
-        }
-    }
+    for ei in 0..pr.edges.len() { out_edges[pr.edges[ei].from.idx.to_u64()].push(ei) }
 
+    let dry = x86_builder(idx, pr, reversed_views, homes, slot_offsets, const_vals, cmp_vals, store_only_cast, slice_idx_fold)
+    dry.block_params = is_block_param
+    x86_record(mut dry, param_entry_homes, has_raw_asm, dead_ops, loop_depths)?
+    homes = move dry.homes
     // Explicit SIMD operands reserve their registers in the scalar FP bank.
-    let vec_args = x86_vec_args(idx, pr, loop_depths)?
+    let written = dry.vectors.written
+    let vec_args = x86_vec_args(move dry.vectors)?
     let reserved: u64 = 0
-    let written: u64 = 0
-    for oi in 0..vec_args.len() {
-        let row = vec_args[oi]
-        if !row.is_empty() && x86_vec_access(pr.ops[oi]) is .Write | .ReadWrite {
-            written |= 1u64 << row[0].reg.to_u64()
-        }
+    for row in vec_args {
         for a in row {
             if a.imm.is_none() { reserved |= 1u64 << a.reg.to_u64() }
         }
@@ -1244,19 +1139,17 @@ priv fn lower_proc_x86(
         }
         let caller: Vec<u8> = []
         for r in 0..16u8 { if reserved & (1u64 << r.to_u64()) == 0 { caller.push(r) } }
-        let _ = x86_allocate_bank(idx, pr, true, move caller, [], param_entry_homes, has_raw_asm,
-            cmp_vals, slice_idx_fold, store_only_cast, is_block_param, condition_uses, branches, out_edges, loop_depths, mut dead_ops, mut homes, mut cur_frame)?
+        let _ = x86_allocate_bank(mut dry.fp, pr, true, move caller, [], param_entry_homes, has_raw_asm,
+            mut dead_ops, mut homes, mut cur_frame)?
     }
 
-    // RAX, R10 and R11 are scratch. Non-BMI2 shifts save and restore
-    // live RCX around CL. RBP holds the budget in bounded procedures.
+    // RAX, R10 and R11 are scratch. RBP holds the budget in bounded procedures.
     let fuel = pr.fuel_reg()
     let caller: Vec<mallow.isa.MachReg> = [.R9, .R8, .Rcx, .Rdx, .Rsi, .Rdi]
     let callee: Vec<mallow.isa.MachReg> = [.Rbx, .R12, .R13, .R14, .R15]
     if fuel.is_none() { callee.push(.Rbp) }
-    let used = x86_allocate_bank(idx, pr, false, caller.map { r => r.to_u8() }, callee.map { r => r.to_u8() },
-        param_entry_homes, has_raw_asm, cmp_vals, slice_idx_fold, store_only_cast, is_block_param, condition_uses, branches, out_edges, loop_depths,
-        mut dead_ops, mut homes, mut cur_frame)?
+    let used = x86_allocate_bank(mut dry.gp, pr, false, caller.map { r => r.to_u8() }, callee.map { r => r.to_u8() },
+        param_entry_homes, has_raw_asm, mut dead_ops, mut homes, mut cur_frame)?
     let spill_bytes = cur_frame - slots_end_frame + max_out_stack_bytes
     let saved_regs: Vec<mallow.isa.MachReg> = []
     if fuel.is_some() { saved_regs.push(.Rbp) }
@@ -1294,35 +1187,13 @@ priv fn lower_proc_x86(
         && idx.proc_by_name.get_cloned(pr.name) is .Some(pi) && idx.procs[pi].params.any({ p => p.is_secret }) {
         .Some((slots_end_frame, cur_frame))
     } else { .None }
-    let b = X86ProcBuilder {
-        wipe_spills
-        reversed_views: reversed_views.clone()
-        index: idx.clone()
-        pr: pr.clone()
-        has_bmi2: idx.has_feature("bmi2")
-        fp_scratch
-        homes
-        slot_offsets
-        saved_regs: saved_regs.clone()
-        frame_bytes
-        has_stack_args
-        has_stack_array: false
-        used_globals: []
-        insns: []
-        unsafe_asm: Map.new()
-        callee_symbols: []
-        stack_callees: Set.new()
-        block_start_pc: Vec.filled(pr.blocks.len(), 0u32)
-        op_end_pc: Vec.filled(pr.ops.len(), 0u32)
-        fixups: []
-        pc_labels: Map.new()
-        val_const: const_vals
-        val_cmp: Map.new()
-        lazy_cond_vals: cmp_vals.clone()
-        store_only_cast
-        slice_idx_fold
-        vec_args
-    }
+    let b = x86_builder(idx, pr, reversed_views, homes, slot_offsets, const_vals, cmp_vals, store_only_cast, slice_idx_fold)
+    b.wipe_spills = wipe_spills
+    b.fp_scratch = fp_scratch
+    b.saved_regs = saved_regs.clone()
+    b.frame_bytes = frame_bytes
+    b.has_stack_args = has_stack_args
+    b.vectors.args = vec_args
 
     // 8. Emit prologue: push callee-saved regs + `sub rsp, frame_bytes`
     for r in saved_regs {
@@ -1344,40 +1215,7 @@ priv fn lower_proc_x86(
         }
     }
 
-    // A 32-bit register move can both relocate and zero-extend a
-    // parameter. Mark its destination so the width survives cycle breaking.
-    let reloc_moves: Vec<(ValHome, ValHome)> = []
-    let zero_extend = 0u64
-    for p in pr.abi_params {
-        let vi = p.val.idx.to_u64()
-        let eh = param_entry_homes[vi]
-        let dh = b.homes[vi]
-        if eh.primary is .Reg(src) {
-            let norm = narrow_norm_for_ty(p.ty)
-            if norm is .ZextU32 && dh.primary is .Reg(dst) && dst != src {
-                zero_extend |= 1u64 << dst.to_u8().to_u64()
-            } else { emit_reg_narrow_norm(mut b, src, norm) }
-        }
-        if eh.primary != dh.primary {
-            reloc_moves.push((eh.primary, dh.primary))
-        }
-        if eh.aux is .Some(ea) {
-            if dh.aux is .Some(da) && ea != da {
-                reloc_moves.push((ea, da))
-            }
-        }
-    }
-    emit_parallel_moves(mut b, move reloc_moves, zero_extend)
-
-    // 3b. For `export proc` with `requires` clauses, emit lightweight ABI-boundary guards
-    // so external callers cannot violate memory safety and Lean `exportedEntry` certifies
-    // with ZERO unproved entry `DIFF` assumptions!
-    let req_fail_jumps: Vec<u64> = []
-    if pr.is_export && !(pr.kind is .Unsafe) && !pr.requires_preds.is_empty() {
-        for pred in pr.requires_preds {
-            emit_export_requires_guard(mut b, pred, mut req_fail_jumps)
-        }
-    }
+    let req_fail_jumps = emit_x86_entry(mut b, pr, param_entry_homes, has_raw_asm)
 
     // 4. Identify empty trampoline blocks (including blocks whose incoming/outgoing SSA edge args
     // coalesced to zero moves!) so branches target their final destination directly!
@@ -1846,7 +1684,7 @@ priv fn ValHome.reg_or(home: ValHome, scratch: mallow.isa.MachReg) -> mallow.isa
 priv fn load_home_to_reg(mut b: X86ProcBuilder, home: ValHome, scratch: mallow.isa.MachReg) -> mallow.isa.MachReg {
     match home {
         .Reg(r) => r
-        .Xmm(_) => {
+        .Virtual(_, _) | .Xmm(_) => {
             load_home_into(mut b, home, scratch)
             scratch
         }
@@ -1868,6 +1706,7 @@ priv fn load_home_to_reg(mut b: X86ProcBuilder, home: ValHome, scratch: mallow.i
 
 priv fn load_home_into(mut b: X86ProcBuilder, home: ValHome, dst: mallow.isa.MachReg) {
     match home {
+        .Virtual(v, fp) => if fp { b.fp.flow.read(v) } else { b.gp.flow.read(v) }
         .Xmm(src) => fp_bits(mut b, true, dst, src)
         .Reg(r) => {
             if r != dst {
@@ -1887,11 +1726,39 @@ priv fn load_home_into(mut b: X86ProcBuilder, home: ValHome, dst: mallow.isa.Mac
     }
 }
 
+// Only a pure rename may be pruned when its result has no readers.
+priv fn emit_rename(mut b: X86ProcBuilder, src: ValHome, dst: ValHome) {
+    if dst is .Virtual(v, fp) {
+        if fp { b.fp.optional[v.to_u64()] = true } else { b.gp.optional[v.to_u64()] = true }
+    }
+    emit_single_home_move(mut b, src, dst)
+}
+
 priv fn emit_single_home_move(mut b: X86ProcBuilder, src: ValHome, dst: ValHome) {
     if src == dst {
         return
     }
+    if src is .Virtual(s, fp) {
+        if dst is .Virtual(d, other) && fp == other {
+            if fp { b.fp.flow.transfer(d, s) } else { b.gp.flow.transfer(d, s) }
+            return
+        }
+        if fp {
+            b.fp.flow.read(s)
+            if dst is .Xmm(x) && x.reg.number() < 8 { b.fp.flow.hint(s, x.reg.number().to_u32()) }
+        } else {
+            b.gp.flow.read(s)
+            if dst is .Reg(r) && r != .Rax { b.gp.flow.hint(s, r.to_u8().to_u32()) }
+        }
+        if !(dst is .Virtual(_, _)) { return }
+    }
     match dst {
+        .Virtual(d, fp) => {
+            if fp {
+                b.fp.flow.write(d)
+                if src is .Xmm(x) && x.reg.number() == 0 { b.fp.flow.hint(d, 0) }
+            } else { b.gp.flow.write(d) }
+        }
         .Xmm(d) => {
             if src is .Xmm(v) {
                 // Untyped parallel moves preserve the full scalar word,
@@ -1916,6 +1783,10 @@ priv fn emit_single_home_move(mut b: X86ProcBuilder, src: ValHome, dst: ValHome)
 /// Emit a set of simultaneous parallel moves `(src -> dst)` using `.Rax` for loads
 /// and `.R10` to break any register/slot permutation cycles cleanly.
 priv fn emit_parallel_moves(mut b: X86ProcBuilder, move raw_moves: Vec<(ValHome, ValHome)>, zero_extend: u64 = 0) {
+    if b.recording {
+        for (src, dst) in raw_moves { emit_single_home_move(mut b, src, dst) }
+        return
+    }
     let moves: Vec<(ValHome, ValHome)> = []
     for m in move raw_moves {
         if m.0 != m.1 {
@@ -1966,6 +1837,7 @@ priv fn emit_parallel_moves(mut b: X86ProcBuilder, move raw_moves: Vec<(ValHome,
 
 priv fn store_reg_to_home(mut b: X86ProcBuilder, src: mallow.isa.MachReg, home: ValHome) {
     match home {
+        .Virtual(v, fp) => if fp { b.fp.flow.write(v) } else { b.gp.flow.write(v) }
         .Xmm(dst) => fp_from_bits(mut b, true, dst, src)
         .Reg(r) => {
             if r != src {
@@ -2017,6 +1889,7 @@ priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_fin
 
     for oi in start..end {
         if !dead_ops[oi] {
+            if b.recording { b.gp.flow.op(); b.fp.flow.op() }
             let op = b.pr.ops[oi].clone()
             emit_op_x86(mut b, op, oi)?
         }
@@ -2038,6 +1911,27 @@ priv fn emit_block_x86(mut b: X86ProcBuilder, bi: u64, next_live: u64, tramp_fin
         }
     }
 
+    if b.recording {
+        b.gp.flow.op()
+        b.fp.flow.op()
+        for ei in [true_edge_idx, false_edge_idx, uncond_edge_idx] {
+            let .Some(i) = ei else { continue }
+            let edge = b.pr.edges[i].clone()
+            if edge.kind is .CondTrue(cv) { emit_cond_jump(mut b, cv.idx, edge.to.idx, true) }
+            let gp: Vec<(u32, u32)> = []
+            let fp: Vec<(u32, u32)> = []
+            for (src, dst) in x86_edge_moves(b, edge.to.idx, edge.args) {
+                if dst is .Virtual(d, float) && src is .Virtual(s, _) {
+                    if float { fp.push((d, s)) } else { gp.push((d, s)) }
+                }
+            }
+            let to = edge.to.idx.to_u64()
+            b.gp.flow.edge(bi, to, gp)
+            b.fp.flow.edge(bi, to, fp)
+            b.vectors.flow.edge(bi, to, [])
+        }
+        return
+    }
     if true_edge_idx is .Some(tei) {
         let te = b.pr.edges[tei]
         let cv = if te.kind is .CondTrue(v) { v.idx } else { 0u32 }
@@ -2150,30 +2044,23 @@ priv fn edge_moves_are_noop(b: X86ProcBuilder, dst_bb: u32, args: Vec<mallow.ir.
     true
 }
 
-/// Emit SSA edge-argument parallel moves `edge.args[k] -> dst_bb.params[k]` before transferring control.
-priv fn emit_edge_moves(mut b: X86ProcBuilder, dst_bb: u32, args: Vec<mallow.ir.ValId>) {
+// Keep self-copies while recording, including loop-carried parameters
+// that have no other use in the loop.
+priv fn x86_edge_moves(b: X86ProcBuilder, dst_bb: u32, args: Vec<mallow.ir.ValId>) -> Vec<(ValHome, ValHome)> {
     let params = b.pr.blocks[dst_bb.to_u64()].params
-    if args.is_empty() || args.len() != params.len() {
-        return
-    }
     let moves: Vec<(ValHome, ValHome)> = []
+    if args.len() != params.len() { return moves }
     for k in 0..params.len() {
-        let a_idx = args[k].idx
-        let p_idx = params[k].idx
-        if a_idx == p_idx {
-            continue
-        }
-        let sh = b.homes[a_idx.to_u64()]
-        let dh = b.homes[p_idx.to_u64()]
-        if sh.primary != dh.primary {
-            moves.push((sh.primary, dh.primary))
-        }
-        if sh.aux is .Some(sa) {
-            if dh.aux is .Some(da) && sa != da {
-                moves.push((sa, da))
-            }
-        }
+        let sh = b.homes[args[k].idx.to_u64()]
+        let dh = b.homes[params[k].idx.to_u64()]
+        if b.recording || sh.primary != dh.primary { moves.push((sh.primary, dh.primary)) }
+        if sh.aux is .Some(sa) && dh.aux is .Some(da) && (b.recording || sa != da) { moves.push((sa, da)) }
     }
+    moves
+}
+
+priv fn emit_edge_moves(mut b: X86ProcBuilder, dst_bb: u32, args: Vec<mallow.ir.ValId>) {
+    let moves = x86_edge_moves(b, dst_bb, args)
     emit_parallel_moves(mut b, move moves)
 }
 
@@ -2290,7 +2177,9 @@ priv fn emit_select(mut b: X86ProcBuilder, dst: u32, cv: u32, x: u32, y: u32) {
     let dh = b.homes[dst.to_u64()].primary
     let a = b.homes[x.to_u64()].primary
     let f = b.homes[y.to_u64()].primary
-    if a == f {
+    b.hint(dh, f)
+    b.hint(dh, a)
+    if !b.recording && a == f {
         emit_single_home_move(mut b, a, dh)
         return
     }
@@ -2300,7 +2189,7 @@ priv fn emit_select(mut b: X86ProcBuilder, dst: u32, cv: u32, x: u32, y: u32) {
     // predicate at the previous select's end PC, within this basic block.
     let predicate = b.val_cmp.get_cloned(cv)
     let cc = if predicate is .Some(.Cmp { op, lhs, rhs }) {
-        if b.select_flags is .Some((pc, prev, cond)) && pc == b.insns.len() && predicate == .Some(prev) {
+        if !b.recording && b.select_flags is .Some((pc, prev, cond)) && pc == b.insns.len() && predicate == .Some(prev) {
             cond
         } else {
             emit_compare(mut b, op, lhs, rhs)
@@ -2342,6 +2231,12 @@ priv fn emit_cmp_pair(mut b: X86ProcBuilder, lhs: u32, rhs: u32) {
 }
 
 priv fn emit_call(mut b: X86ProcBuilder, name: str, io: bool, move args: Vec<mallow.isa.MachCallArg>, stack: bool) {
+    if b.recording {
+        b.gp.flow.op(true)
+        b.fp.flow.op(true)
+        b.vectors.flow.op(true)
+        return
+    }
     let callee = for i in 0..b.callee_symbols.len() {
         if b.callee_symbols[i] == name { break i.to_u32() }
     } else {
@@ -2418,6 +2313,7 @@ priv fn float_binary_x86(mut b: X86ProcBuilder, op: mallow.isa.MachSseOp, d: u32
     let lhs = read_float(mut b, l, 1)
     let rhs = read_float(mut b, r, 0)
     let home = b.homes[d.to_u64()].primary
+    b.hint(home, b.homes[l.to_u64()].primary)
     let vex: Option<mallow.isa.MachVecRRROp> = match op {
         .Addss => .Some(.Vaddss)
         .Subss => .Some(.Vsubss)
@@ -2445,6 +2341,7 @@ priv fn float_cast_x86(mut b: X86ProcBuilder, d: u32, s: u32) {
     let to = b.pr.vals[d.to_u64()].ty
     let sh = b.homes[s.to_u64()].primary
     let dh = b.homes[d.to_u64()].primary
+    b.hint(dh, sh)
     if from == to { emit_single_home_move(mut b, sh, dh); return }
     let dbl = from is .Prim(.F64) || to is .Prim(.F64)
     let tmp = b.fp_scratch[1]
@@ -2569,7 +2466,15 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 emit_single_home_move(mut b, .ConstImm(bits.to_i64()), b.homes[d.to_u64()].primary)
                 return
             }
-            if b.pr.vals[d.to_u64()].ty is .Prim(.V128) | .Prim(.V256) | .Prim(.V512) | .Prim(.Void) {
+            if ty is .Prim(.Void) { return }
+            if ty is .Prim(.V128 | .V256 | .V512) {
+                if b.recording {
+                    let .Some(arg) = b.vectors.locals.get_cloned(b.pr.vals[d.to_u64()].name)
+                        else { fail X86LowerError { message: "missing x86 vector declaration" } }
+                    b.vectors.flow.op()
+                    b.vectors.declarations.push((b.vectors.flow.refs.len(), arg.vreg))
+                    b.vectors.flow.refs.push(.Dropped)
+                }
                 return
             }
             b.val_const.insert(d, value)
@@ -2581,6 +2486,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                     b.insns.push(.MovImm { w, dst: .Rax, imm: value })
                     b.insns.push(.StackStore { reg: .Rax, disp: off, is_push: false })
                 }
+                .Virtual(v, _) => b.gp.flow.write(v)
                 .Xmm(_) | .CallerStack(_, _) | .ConstImm(_) => {}
             }
         }
@@ -2592,6 +2498,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let dh = b.homes[d.to_u64()]
             let ty = b.pr.vals[d.to_u64()].ty
             if ty.narrows_copy_from(b.pr.vals[s.to_u64()].ty) {
+                b.hint(dh.primary, sh.primary)
                 let r = dh.primary.reg_or(.Rax)
                 load_home_into(mut b, sh.primary, r)
                 // Raw narrowing copies truncate, unlike ABI and memory reads.
@@ -2603,7 +2510,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             }
             if sh.aux is .Some(sa) && dh.aux is .Some(da) {
                 emit_parallel_moves(mut b, [(sh.primary, dh.primary), (sa, da)])
-            } else { emit_single_home_move(mut b, sh.primary, dh.primary) }
+            } else { emit_rename(mut b, sh.primary, dh.primary) }
         }
         .Select { dst, cond, true_val, false_val } => emit_select(mut b, dst.idx, cond.idx, true_val.idx, false_val.idx)
         .UnOp { dst, op: uop, operand } => {
@@ -2618,6 +2525,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 b.val_cmp.insert(d, .Not { inner: operand.idx })
                 return
             }
+            b.hint(dh, b.homes[operand.idx.to_u64()].primary)
             let target_r: mallow.isa.MachReg = dh.reg_or(.Rax)
             if uop is .Not {
                 let sr = load_home_to_reg(mut b, b.homes[operand.idx.to_u64()].primary, .Rax)
@@ -2695,6 +2603,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 let dh = b.homes[d.to_u64()].primary
                 let dst_reg: mallow.isa.MachReg = dh.reg_or(.Rax)
                 if bop is .And | .Or {
+                    b.hint(dh, b.homes[lhs.idx.to_u64()].primary)
                     let lr = load_home_to_reg(mut b, b.homes[lhs.idx.to_u64()].primary, .Rax)
                     b.insns.push(.CmpImm { w: .W64, lhs: lr, imm: 0 })
                     b.insns.push(.MovImm { w: .W32, dst: .Rax, imm: 0 })
@@ -2726,6 +2635,11 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let dst_ty = b.pr.vals[d.to_u64()].ty
             let alu_w = x86_width_for_type(dst_ty)
 
+            if !(bop is .Div | .Rem) { b.hint(dh, lhs_home) }
+            // Prefer the loop-carried edge over commuting an accumulator.
+            if b.recording && !b.block_params[rhs.idx.to_u64()] && bop is .Add | .Mul | .BitAnd | .BitOr | .BitXor {
+                b.hint(dh, rhs_home)
+            }
             if bop is .Sub && b.val_const.get_cloned(lhs.idx) == .Some(0) {
                 load_home_into(mut b, rhs_home, dst_reg)
                 b.insns.push(.Neg { w: alu_w, dst: dst_reg })
@@ -2781,7 +2695,9 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                     b.insns.push(.MovImm { w: .W32, dst: .Rdx, imm: 0 })
                     b.insns.push(.DivU { w: alu_w, divisor: rr })
                 }
+                b.clobber([.Rax, .Rdx])
                 let res_reg: mallow.isa.MachReg = if bop is .Rem { .Rdx } else { .Rax }
+                if dh is .Virtual(v, _) && res_reg is .Rdx { b.gp.flow.hint(v, res_reg.to_u8().to_u32()) }
                 emit_narrow_post_norm(mut b, res_reg, dst_ty)
                 store_reg_to_home(mut b, res_reg, dh)
                 return
@@ -2824,12 +2740,23 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                         && count.idx == rhs.idx && b.pr.vals[rhs.idx.to_u64()].ty is .Prim(.U32)
                     // Capture the left operand before overwriting ECX.
                     if lr != .Rax { b.insns.push(.MovReg { w: .W64, dst: .Rax, src: lr }) }
+                    // ECX truncates a wide count. Model saving that operand
+                    // around the clobber so even a live count can stay in
+                    // RCX. Other live words must stay clear of the clobber.
+                    let keep = !ready && dh != .Reg(.Rcx) && (rr == .Rcx || b.pr.kind is .Unsafe || b.pr.has_unsafe_block)
+                    let saved = mallow.isa.MachReg.R11.to_u8().to_u32()
                     if !ready {
-                        if dh != .Reg(.Rcx) { b.insns.push(.MovReg { w: .W64, dst: .R11, src: .Rcx }) }
+                        if rhs_home is .Virtual(s, _) { b.gp.flow.transfer(saved, s) }
+                        if keep { b.insns.push(.MovReg { w: .W64, dst: .R11, src: .Rcx }) }
+                        b.clobber([.Rcx])
                         b.insns.push(.MovReg { w: .W32, dst: .Rcx, src: rr })
                     }
                     b.insns.push(.AluReg { op: shift_op, w: alu_w, dst: .Rax, src: .Rcx })
-                    if !ready && dh != .Reg(.Rcx) { b.insns.push(.MovReg { w: .W64, dst: .Rcx, src: .R11 }) }
+                    if keep { b.insns.push(.MovReg { w: .W64, dst: .Rcx, src: .R11 }) }
+                    if rhs_home is .Virtual(s, _) {
+                        b.gp.flow.transfer(s, saved)
+                        b.gp.flow.op()
+                    }
                     if need_post { emit_narrow_post_norm(mut b, .Rax, dst_ty) }
                     store_reg_to_home(mut b, .Rax, dh)
                 }
@@ -2898,9 +2825,10 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let src_h = b.homes[src.idx.to_u64()].primary
             let norm = narrow_norm_for_ty(to_ty)
             if (norm is .None) || (d.to_u64() < b.store_only_cast.len() && b.store_only_cast[d.to_u64()]) {
-                emit_single_home_move(mut b, src_h, dh)
+                emit_rename(mut b, src_h, dh)
                 return
             }
+            b.hint(dh, src_h)
             let dst_r: mallow.isa.MachReg = dh.reg_or(.Rax)
             let sr = load_home_to_reg(mut b, src_h, .Rax)
             match norm {
@@ -2954,7 +2882,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             // 0-cost compile-time tag cast: straight register/home copy!
             let d = dst.idx
             let _ = b.val_const.remove(d)
-            emit_single_home_move(mut b, b.homes[src.idx.to_u64()].primary, b.homes[d.to_u64()].primary)
+            emit_rename(mut b, b.homes[src.idx.to_u64()].primary, b.homes[d.to_u64()].primary)
         }
         .LoadSlice { dst, base, index, elem_size } | .LoadLe { dst, base, index, bytes: elem_size } => {
             let d = dst.idx
@@ -3022,7 +2950,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             if layout_name == "fat_handle" && field == "len" {
                 let bh = b.homes[base.idx.to_u64()]
                 if bh.aux is .Some(len_h) {
-                    emit_single_home_move(mut b, len_h, dh)
+                    emit_rename(mut b, len_h, dh)
                 }
                 return
             }
@@ -3250,7 +3178,10 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                         load_home_into(mut b, b.homes[args[0].idx.to_u64()].primary, .Rax)
                         let src = load_home_to_reg(mut b, b.homes[args[1].idx.to_u64()].primary, .R10)
                         b.insns.push(.Mul { w: .W64, src })
-                        store_reg_to_home(mut b, .Rdx, b.homes[dv.idx.to_u64()].primary)
+                        b.clobber([.Rax, .Rdx])
+                        let dh = b.homes[dv.idx.to_u64()].primary
+                        if dh is .Virtual(v, _) { b.gp.flow.hint(v, mallow.isa.MachReg.Rdx.to_u8().to_u32()) }
+                        store_reg_to_home(mut b, .Rdx, dh)
                         return
                     }
                     let is_min = callee == "min" || callee == "min_u64"
@@ -3267,7 +3198,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                     let rhs_h = b.homes[args[1].idx.to_u64()].primary
                     let target_r: mallow.isa.MachReg = match dh {
                         .Reg(r) => if rhs_h == .Reg(r) { .Rax } else { r }
-                        .Xmm(_) | .ConstImm(_) | .CallerStack(_, _) | .FrameSlot(_) => .Rax
+                        _ => .Rax
                     }
                     load_home_into(mut b, b.homes[args[0].idx.to_u64()].primary, target_r)
                     let rr = load_home_to_reg(mut b, rhs_h, .R10)
@@ -3412,10 +3343,20 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 b.insns.push(.Prefetcht0 { addr })
                 return
             }
-            let v = vec_operand(b.vec_args[oi][0])?
+            if b.recording {
+                if op is .SimdLoad { dst_vec, lhs_vec, mask, zeroing, .. } {
+                    let raw: Vec<str> = [dst_vec.clone()]
+                    if lhs_vec is .Some(lhs) { raw.push(lhs.clone()) }
+                    let merge = (mask.is_some() && !zeroing) || mallow.isa.reads_vec_dst(mnemonic)
+                    x86_vector_row(mut b, oi, mnemonic, raw, if merge { .ReadWrite } else { .Write })?
+                } else if op is .SimdStore { src_vec, .. } {
+                    x86_vector_row(mut b, oi, mnemonic, [src_vec.clone()], .Read)?
+                }
+            }
+            let v = vec_operand(b.vectors.args[oi][0])?
             let mem = mallow.isa.MachVecMem { addr, bytes: bytes.to_u8() }
             if op is .SimdLoad { lhs_vec: .Some(_), .. } {
-                let lhs = vec_operand(b.vec_args[oi][1])?
+                let lhs = vec_operand(b.vectors.args[oi][1])?
                 let .Some(alu) = mallow.isa.vec_mem_alu_op(mnemonic)
                     else { fail X86LowerError { message: "invalid $mnemonic memory ALU" } }
                 let broadcast = alu is .Vpdpbusd && v.w is .W512 && bytes == 4
@@ -3447,8 +3388,9 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 }
             }
         }
-        .SimdFromGpr { mnemonic, src, .. } => {
-            let dst = vec_operand(b.vec_args[oi][0])?
+        .SimdFromGpr { mnemonic, src, dst_vec } => {
+            if b.recording { x86_vector_row(mut b, oi, mnemonic, [dst_vec.clone()], .Write)? }
+            let dst = vec_operand(b.vectors.args[oi][0])?
             if mnemonic == "vbroadcastss" {
                 let v = read_float(mut b, src.idx, 1)
                 b.insns.push(.VecPure { op: .RR { op: .Vbroadcastss, dst, src: v } })
@@ -3464,8 +3406,9 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             }
             b.insns.push(.GprToVec { op: transfer, dst, src: sr, w })
         }
-        .SimdToGpr { mnemonic, dst, out_bytes, .. } => {
-            let src = vec_operand(b.vec_args[oi][0])?
+        .SimdToGpr { mnemonic, dst, out_bytes, src_vec } => {
+            if b.recording { x86_vector_row(mut b, oi, mnemonic, [src_vec.clone()], .Read)? }
+            let src = vec_operand(b.vectors.args[oi][0])?
             let transfer = vec_to_gpr_op(mnemonic)?
             if (transfer is .Vmovd | .Vmovq | .Movd | .Movq) && src.w != .W128 {
                 fail X86LowerError { message: "$mnemonic requires an XMM source" }
@@ -3485,8 +3428,12 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             b.insns.push(.VecToGpr { op: transfer, dst: dst_r, src, w, out_w })
             store_reg_to_home(mut b, dst_r, dh)
         }
-        .SimdPure { mnemonic, .. } => {
-            let pure = vec_pure_op(mnemonic, b.vec_args[oi])?
+        .SimdPure { mnemonic, operands } => {
+            if b.recording {
+                let access: mallow.isa.X86OperandAccess = if mallow.isa.x86_insn_metadata(mnemonic) is .Some(spec) { spec.op0 } else { .None }
+                x86_vector_row(mut b, oi, mnemonic, operands, access)?
+            }
+            let pure = vec_pure_op(mnemonic, b.vectors.args[oi])?
             b.insns.push(.VecPure { op: pure })
         }
         .ScalarBitOp { op: bop, dst, src, bits, .. } => {
@@ -3770,17 +3717,16 @@ priv fn resolve_vec_reg(idx: mallow.ir.ModuleIndex, locals: Map<str, VecArg>, ra
     .Some(VecArg { vreg: 0, reg: 0, w: .W128, imm: .Some(n.to_u8()) })
 }
 
-// Memory and GPR transfers keep only their vector operands in the row.
-priv fn x86_vec_access(op: mallow.ir.IrOp) -> mallow.isa.X86OperandAccess {
-    match op {
-        .SimdPure { mnemonic, .. } => if mallow.isa.x86_insn_metadata(mnemonic) is .Some(spec) { spec.op0 } else { .None }
-        .SimdLoad { mnemonic, mask, zeroing, .. } => if (mask.is_some() && !zeroing) || mallow.isa.reads_vec_dst(mnemonic) {
-            .ReadWrite
-        } else { .Write }
-        .SimdFromGpr { .. } => .Write
-        .SimdStore { .. } | .SimdToGpr { .. } => .Read
-        _ => .None
-    }
+priv struct X86Vectors {
+    args: Vec<Vec<VecArg>> = []
+    locals: Map<str, VecArg> = Map.new()
+    flow: RegFlow = RegFlow.new(32)
+    masks: Vec<u64> = []
+    order: Vec<u32> = []
+    seen: Vec<bool> = []
+    declarations: Vec<(u64, u32)> = []
+    reserved: u64 = 0
+    written: u64 = 0
 }
 
 priv struct X86VecBank {
@@ -3790,9 +3736,7 @@ priv struct X86VecBank {
     spec: RegAllocSpec
 }
 
-priv fn x86_vec_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, depths: Vec<u32>)
-    -> X86VecBank fails { X86LowerError } {
-    let args: Vec<Vec<VecArg>> = Vec.filled(pr.ops.len(), [])
+priv fn x86_vectors(pr: mallow.ir.IrProc, depths: Vec<u32>) -> X86Vectors {
     let locals: Map<str, VecArg> = Map.new()
     for vm in pr.vals {
         if !(vm.ty is .Prim(.V128 | .V256 | .V512)) { continue }
@@ -3803,73 +3747,65 @@ priv fn x86_vec_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, depths: V
     }
     let flow = RegFlow.new(32 + locals.len().to_u32())
     flow.loop_depths = depths.clone()
-    let masks = Vec.filled(flow.vregs.to_u64(), 0xffffffffu64)
-    let order: Vec<u32> = []
-    let seen = Vec.filled(flow.vregs.to_u64(), false)
-    let declarations: Vec<(u64, u32)> = []
     let reserved = 0u64
     for p in pr.abi_params {
         if p.ty is .Prim(.F32 | .F64) && p.loc is .Reg(i) { reserved |= 1u64 << i.to_u64() }
     }
-    for blk in pr.blocks {
-        flow.block([])
-        for oi in blk.op_start.to_u64()..(blk.op_start + blk.op_len).to_u64() {
-            let op = pr.ops[oi]
-            if x86_call_clobbers(idx, op) { flow.op(true); continue }
-            if op is .Const { dst, ty: .Prim(.V128 | .V256 | .V512), .. } {
-                let .Some(arg) = locals.get_cloned(pr.vals[dst.idx.to_u64()].name)
-                    else { fail X86LowerError { message: "missing x86 vector declaration" } }
-                flow.op()
-                declarations.push((flow.refs.len(), arg.vreg))
-                flow.refs.push(.Dropped)
-                continue
-            }
-            // A hint has an address but no vector operand.
-            if op is .SimdLoad { mnemonic: "prefetcht0", .. } { continue }
-            let raw: Vec<str> = if op is .SimdLoad { dst_vec, lhs_vec: .Some(lhs), .. } {
-                [dst_vec.clone(), lhs.clone()]
-            } else if op is .SimdLoad { dst_vec: v, .. } | .SimdFromGpr { dst_vec: v, .. }
-                | .SimdStore { src_vec: v, .. } | .SimdToGpr { src_vec: v, .. } { [v.clone()] }
-                else if op is .SimdPure { operands, .. } { operands.clone() }
-                else { continue }
-            for operand in raw {
-                let .Some(arg) = resolve_vec_reg(idx, locals, operand)
-                    else { fail X86LowerError { message: "unresolved x86 vector operand '$operand'" } }
-                args[oi].push(arg)
-            }
-            // EVEX also encodes the narrow operand of a ZMM instruction.
-            let vl = op is .SimdPure { mnemonic, .. } | .SimdLoad { mnemonic, .. } | .SimdStore { mnemonic, .. }
-                && idx.has_feature("avx512f") && idx.has_feature("avx512vl") && mallow.isa.evex_vl_op(mnemonic)
-                && (!mallow.isa.evex_bw_op(mnemonic) || idx.has_feature("avx512bw"))
-            let evex = vl || args[oi].any({ a => a.w is .W512 })
-            let constant = op is .SimdPure { mnemonic, operands } && operands.len() == 3 && operands[1] == operands[2]
-                && (mnemonic == "vpxor" || mnemonic == "vpxord" || mnemonic.starts_with("vpcmpeq"))
-            let access = x86_vec_access(op)
-            flow.op()
-            for i in 0..args[oi].len() {
-                let arg = args[oi][i]
-                if arg.imm.is_some() { continue }
-                let v = arg.vreg
-                if v < 32 { reserved |= 1u64 << v.to_u64() }
-                else if !seen[v.to_u64()] { seen[v.to_u64()] = true; order.push(v) }
-                if !evex { masks[v.to_u64()] &= 0xffff }
-                if i == 2 && op is .SimdPure { mnemonic: "sha256rnds2", .. } {
-                    masks[v.to_u64()] = 1
-                    reserved |= 1
-                }
-                if i == 0 && access is .Write | .ReadWrite { flow.write(v) }
-                if !constant && (i != 0 || access is .Read | .ReadWrite) { flow.read(v) }
-            }
-        }
+    let n = flow.vregs.to_u64()
+    X86Vectors { locals, flow, reserved,
+        masks: Vec.filled(n, 0xffffffffu64), seen: Vec.filled(n, false) }
+}
+
+// Resolve the very row consumed by instruction selection. The generated
+// operand metadata distinguishes destructive destinations from tests.
+priv fn x86_vector_row(mut b: X86ProcBuilder, oi: u64, mnemonic: str, raw: Vec<str>,
+    access: mallow.isa.X86OperandAccess) fails { X86LowerError } {
+    let row: Vec<VecArg> = []
+    for operand in raw {
+        let .Some(arg) = resolve_vec_reg(b.index, b.vectors.locals, operand)
+            else { fail X86LowerError { message: "unresolved x86 vector operand '$operand'" } }
+        row.push(arg)
     }
-    for e in pr.edges { flow.edge(e.from.idx.to_u64(), e.to.idx.to_u64(), []) }
+    let vl = b.index.has_feature("avx512f") && b.index.has_feature("avx512vl") && mallow.isa.evex_vl_op(mnemonic)
+        && (!mallow.isa.evex_bw_op(mnemonic) || b.index.has_feature("avx512bw"))
+    let evex = vl || row.any({ a => a.w is .W512 })
+    let constant = raw.len() == 3 && raw[1] == raw[2]
+        && (mnemonic == "vpxor" || mnemonic == "vpxord" || mnemonic.starts_with("vpcmpeq"))
+    b.vectors.flow.op()
+    for i in 0..row.len() {
+        let arg = row[i]
+        if arg.imm.is_some() { continue }
+        let v = arg.vreg
+        let k = v.to_u64()
+        if v < 32 { b.vectors.reserved |= 1u64 << k }
+        else if !b.vectors.seen[k] { b.vectors.seen[k] = true; b.vectors.order.push(v) }
+        if !evex { b.vectors.masks[k] &= 0xffff }
+        if i == 2 && mnemonic == "sha256rnds2" {
+            b.vectors.masks[k] = 1
+            b.vectors.reserved |= 1
+        }
+        if i == 0 && access is .Write | .ReadWrite {
+            b.vectors.flow.write(v)
+            if v < 32 { b.vectors.written |= 1u64 << k }
+        }
+        if !constant && (i != 0 || access is .Read | .ReadWrite) { b.vectors.flow.read(v) }
+    }
+    if b.vectors.args.is_empty() { b.vectors.args = Vec.filled(b.pr.ops.len(), []) }
+    b.vectors.args[oi] = move row
+}
+
+priv fn x86_vec_bank(move bank: X86Vectors) -> X86VecBank fails { X86LowerError } {
+    let flow = move bank.flow
+    let masks = move bank.masks
+    let order = move bank.order
+    let reserved = bank.reserved
     // A declaration emits no write. Only guarded initialization can leave a
     // lease live at entry (the source verifier checks the matching guards).
     // Seed those names at their declarations without creating false conflicts
     // for leases declared before an earlier value's last use.
     let live = reg_liveness(flow)
     let seeded = false
-    for (at, v) in declarations {
+    for (at, v) in bank.declarations {
         let (w, bit) = reg_bit(0, v)
         if live.live_in[w] & bit != 0 {
             flow.refs[at] = .Def(v)
@@ -3908,14 +3844,12 @@ priv fn x86_vec_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, depths: V
     let spec = RegAllocSpec { caller_saved: move caller, callee_saved: [],
         fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: move hints, reg_masks: move masks,
         call_clobbered_live: live.across_calls.clone() }
-    X86VecBank { args, flow, live, spec }
+    X86VecBank { args: move bank.args, flow, live, spec }
 }
 
-priv fn x86_vec_args(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, depths: Vec<u32>)
-    -> Vec<Vec<VecArg>> fails { X86LowerError } {
-    if !pr.ops.any({ op => op is .SimdLoad { .. } | .SimdStore { .. } | .SimdFromGpr { .. }
-        | .SimdToGpr { .. } | .SimdPure { .. } }) { return [] }
-    let b = x86_vec_bank(idx, pr, depths)?
+priv fn x86_vec_args(move vectors: X86Vectors) -> Vec<Vec<VecArg>> fails { X86LowerError } {
+    if vectors.args.is_empty() { return [] }
+    let b = x86_vec_bank(move vectors)?
     let alloc = allocate_registers(b.flow, b.live, b.spec)
     for row in mut b.args {
         for i in 0..row.len() {

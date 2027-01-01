@@ -112,7 +112,8 @@ theorem split_sound {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d
 def sumOK (es : List DiffEdge) (c x y n : Nat) : Bool :=
   let hi := upper es x + upper es y
   splitOK es c x y n || splitOK es c y x n || hi + n ≤ lower es c ||
-    (hi < 2^32 && x % 8 < 5 && y % 8 < 5 && y < diffBase && prove es (sumId x y) c n)
+    (hi < 2^32 && x % 8 < 5 && y % 8 < 5 && y < diffBase && prove es (sumId x y) c n) ||
+    prove es x c (upper es y + n) || prove es y c (upper es x + n)
 
 theorem sum_within {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d ∈ es, d.holds (env e ν)) {c x y n : Nat}
     (ok : sumOK es c x y n = true) : (env e ν x + env e ν y).toNat + n ≤ (env e ν c).toNat := by
@@ -122,7 +123,7 @@ theorem sum_within {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d 
   have wrap : (env e ν x + env e ν y).toNat ≤ (env e ν x).toNat + (env e ν y).toNat := by
     rw [BitVec.toNat_add]; exact Nat.mod_le _ _
   simp only [sumOK,Bool.or_eq_true,Bool.and_eq_true,decide_eq_true_eq] at ok
-  rcases ok with ((ok | ok) | ok) | ⟨⟨⟨⟨small,kx⟩,ky⟩,ly⟩,ok⟩
+  rcases ok with ((((ok | ok) | ok) | ⟨⟨⟨⟨small,kx⟩,ky⟩,ly⟩,ok⟩) | ok) | ok
   · exact split_sound h ok
   · rw [BitVec.add_comm]; exact split_sound h ok
   · omega
@@ -134,6 +135,8 @@ theorem sum_within {e : State} {ν : Nat → X} {es : List DiffEdge} (h : ∀ d 
       rw [BitVec.toNat_and]
       exact (Nat.and_two_pow_sub_one_eq_mod _ 32).trans (Nat.mod_eq_of_lt (by omega))
     rwa [this] at le
+  · have := prove_sound h ok; omega
+  · have := prove_sound h ok; omega
 
 /-- Index within a slice, or below the constant extent of a pointee. -/
 def elemOK (p : Arm64Policy) (es : List DiffEdge) (b low i k d n : Nat) (wr : Bool) : Bool :=
@@ -351,8 +354,8 @@ def placeIndex (p : Arm64Policy) (a : Abs) (base m : R) (k n : Nat) (wr : Bool) 
   | some (low,i,j) =>
     match a.reg base with
     | .ref b => if elemOK p a.edges b low i k (j*k) n wr then some .region else none
-    | .dataAddr name 256 0 0 => if low = 256 ∧ (p.globals.any fun l =>
-        name == l.name && (upper a.edges i + j)*k + n ≤ l.size && (!wr || l.write)) = true then some .region else none
+    | .dataAddr name 256 0 0 => if (p.globals.any fun l =>
+        name == l.name && (upper a.edges low + upper a.edges i + j)*k + n ≤ l.size && (!wr || l.write)) = true then some .region else none
     | .localAddr depth 256 0 d =>
       let size := (upper a.edges i + j)*k + n
       if low = 256 ∧ depth = a.depth ∧ d+size ≤ a.locals ∧ (wr = true ∨ hasInit a d size = true) then
@@ -398,7 +401,6 @@ theorem index_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
       split at ok <;> try contradiction
       rename_i good
       cases ok
-      obtain ⟨rfl,good⟩ := good
       rw [eq,Value.den,env_zero] at hb
       obtain ⟨v,resolve,hb⟩ := hb
       simp only [BitVec.zero_shiftLeft,BitVec.add_zero] at hb
@@ -408,11 +410,13 @@ theorem index_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
       rw [rb] at resolve
       cases resolve
       have lim := (wf.2.2.2 r hr).1
-      have bound := Nat.mul_le_mul_right k (Nat.add_le_add_right (upper_sound h.edges i) j)
-      have le := Nat.le_mul_of_pos_right ((env e ν i).toNat + j) kpos
-      have idx : (s.read m).toNat = (env e ν i).toNat + j := by
-        rw [hm,env_zero,BitVec.toNat_add,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (show j < 2^64 by omega)]
-        simp only [BitVec.zero_add]
+      have sum : (env e ν low + env e ν i).toNat ≤ upper a.edges low + upper a.edges i := by
+        rw [BitVec.toNat_add]
+        exact Nat.le_trans (Nat.mod_le ..) (Nat.add_le_add (upper_sound h.edges low) (upper_sound h.edges i))
+      have bound := Nat.mul_le_mul_right k (Nat.add_le_add_right sum j)
+      have le := Nat.le_mul_of_pos_right ((env e ν low + env e ν i).toNat + j) kpos
+      have idx : (s.read m).toNat = (env e ν low + env e ν i).toNat + j := by
+        rw [hm,BitVec.toNat_add,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (show j < 2^64 by omega)]
         exact Nat.mod_eq_of_lt (by omega)
       rw [hb,idx]
       refine fixed_span wf h hr live free ?_ (by omega) (by omega)
@@ -460,7 +464,7 @@ theorem index_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s)
 /-- The word at a frame slot, or the projection of a caller argument. -/
 def loadVal (a : Abs) (pl : Place) (n : Nat) (sx : Bool) : Value :=
   let rest : Value := if n < 8 then .bits ⟨0,BitVec.ofNat 64 (2^(8*n)-1)⟩ .unknown else .top
-  if sx then .top else
+  if sx then .signedWord else
   match pl with
   | .slot o =>
     if n = 8 ∧ (a.mem.lookup o).isSome then (a.mem.lookup o).getD .top else

@@ -48,13 +48,13 @@ def update (p : Arm64Policy) (a : Flow) : Arm64Insn → Option Flow
   | .fp _ d (.bits n) => some (a.putV d (a.x n))
   | .fcmp .. => some (a.setF .priv)
   | .mem op r n off =>
-    if op.shape.2.1 then store p a n off op.shape.1 (a.x r) (a.literal r)
+    if op.shape.2.1 then store a n off op.shape.1 (a.x r) (a.literal r)
     else a.write r (a.load n off op.shape.1)
   | .memF w wr r n off =>
-    if wr then store p a n off (w.bits/8) (a.v r) false
+    if wr then store a n off (w.bits/8) (a.v r) false
     else some (a.putV r (a.load n off (w.bits/8)))
   | .ldrQ r n off => some (a.putV r (a.load n off 16))
-  | .strQ r n off => store p a n off 16 (a.v r) false
+  | .strQ r n off => store a n off 16 (a.v r) false
   | .stp r q => do
     guard (fits p a true 16)
     return (a.resize true 16).spill 0 16 (flowJoin (a.x r) (a.x q)) (a.literal r && a.literal q)
@@ -63,6 +63,14 @@ def update (p : Arm64Policy) (a : Flow) : Arm64Insn → Option Flow
     let l := a.slot 0 16
     return ((a.putX r l).putX q l).resize false 16
   | _ => none
+
+/-- Check secret outputs against the same prepared abstract state that
+    justified the memory instruction in the safety graph. -/
+def storage (p : Arm64Policy) (A : Abs) (a : Flow) : Arm64Insn → Bool
+  | .mem op r n off => !op.shape.2.1 || storeOK p A n off op.shape.1 (a.x r)
+  | .memF w wr r n off => !wr || storeOK p A n off (w.bits/8) (a.v r)
+  | .strQ r n off => storeOK p A n off 16 (a.v r)
+  | _ => true
 
 /-- The trace contains the actual checked effective address, the decision
     (even for delta 1), and both operands at the instruction's width. -/
@@ -121,9 +129,11 @@ theorem Low.write (h : Low im e a s t) {d l x y lit} (ok : a.write d l lit = som
   exact {h.putX (d := d) (by assumption) eq with}
 
 set_option maxHeartbeats 1800000 in
-theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e) (st : stackOK im s)
+theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e)
+    {ν A} (ha : Holds im e ν A s) (safe : storage p A a i = true)
     (valid : i.valid = true) (obs : observed a i = .pub) (ok : update p a i = some b)
     (hs : step im s i = some u) (ht : step im t i = some v) : Post im e b s t u v := by
+  have st := ha.stack
   have h' := h.atPc (s.pc+4) (t.pc+4)
   cases i <;> simp only [update] at ok <;> try contradiction
   case fp w d expr =>
@@ -136,11 +146,12 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e) (st
     simp only [step,valid,guard,ite_true,Option.bind_eq_bind,pure,Option.bind_some,← addr] at hs ht
     cases hp : address im s n off op.shape.1 op.shape.2.1 <;> rw [hp] at hs ht
     · contradiction
-    cases wr : op.shape.2.1 <;> rw [wr] at ok hs ht hp <;> simp at ok hs ht <;> subst u v
+    simp only [storage] at safe
+    cases wr : op.shape.2.1 <;> rw [wr] at ok hs ht hp safe <;> simp at ok hs ht <;> subst u v
     · refine ⟨by simp,by simp,h'.write ok ?_⟩
       intro hl
       rw [h.load st hp hl]
-    · exact ⟨rfl,rfl,h'.store wf he ok hp (fun hl => by rw [h.x _ hl])⟩
+    · exact ⟨rfl,rfl,h'.store wf he (ha.atPc _) (by simpa using safe) ok hp (fun hl => by rw [h.x _ hl])⟩
   case memF w wr r n off =>
     have addr := h.addr (n := n) (off := off) obs (w.bits/8) wr
     simp [step,valid,guard,Option.bind_eq_some_iff,← addr] at hs ht
@@ -150,7 +161,7 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e) (st
     cases wr <;> simp at ok ⊢
     · subst b
       exact ⟨rfl,rfl,h'.putV (h.load st hp)⟩
-    · exact ⟨rfl,rfl,h'.store wf he ok hp (h.v _)⟩
+    · exact ⟨rfl,rfl,h'.store wf he (ha.atPc _) (by simpa [storage] using safe) ok hp (h.v _)⟩
   case ldrQ r n off =>
     have addr := h.addr (n := n) (off := off) obs 16 false
     simp [step,valid,guard,Option.bind_eq_some_iff,← addr] at hs ht
@@ -164,7 +175,7 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e) (st
     obtain ⟨pos,hp,rfl⟩ := hs
     simp [hp] at ht
     subst v
-    exact ⟨rfl,rfl,h'.store wf he ok hp (h.v _)⟩
+    exact ⟨rfl,rfl,h'.store wf he (ha.atPc _) (by simpa [storage] using safe) ok hp (h.v _)⟩
   case adrp | addLo12 =>
     simp [step,valid,guard,Option.bind_eq_some_iff] at hs ht
     obtain ⟨pos,hp,rfl⟩ := hs

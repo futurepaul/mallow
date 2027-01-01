@@ -599,6 +599,7 @@ def Derived.den (x y z : X) : Derived → Prop
 
 inductive Value where
   | top
+  | signedWord
   | ref (id : Nat)
   | lit (v : X)
   | plus (id : Nat) (k : X)
@@ -613,6 +614,7 @@ inductive Value where
 
 def Value.den (im : Image) (ρ : Nat → X) (x : X) : Value → Prop
   | .top => True
+  | .signedWord => x = extend x .sxtw
   | .ref i => x = ρ i
   | .lit v => x = v
   | .plus i k => x = ρ i + k
@@ -635,7 +637,7 @@ def Value.free (g : Nat) : Value → Bool
   | .addr b l i _ _ => !uses g b && !uses g l && !uses g i
   | .test cmp _ => cmpFree g cmp
   | .derived _ i j => !uses g i && !uses g j
-  | .top | .lit _ | .page _ | .bits .. => true
+  | .top | .signedWord | .lit _ | .page _ | .bits .. => true
 
 theorem cmp_upd {e : State} {ν : Nat → X} {g f cmp} (h : cmpFree g cmp = true) (x : X)
     (hc : CmpDen (env e ν) f cmp) : CmpDen (env e (upd ν g x)) f cmp := by

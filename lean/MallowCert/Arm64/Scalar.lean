@@ -185,6 +185,7 @@ def sumVal (v w : Value) (shift : Nat) : Value :=
   | .ref i,.plus l k => .addr i 256 l (2^shift) (k <<< shift).toNat
   | .plus i k,.ref l => .addr i 256 l (2^shift) k.toNat
   | .addr b 256 l m d,.ref i => if m = 2^shift then .addr b l i m d else .top
+  | .lit k,.ref i => if shift = 0 then .plus i k else .top
   | .addr b l i m d,.lit k => .addr b l i m (d + (k <<< shift).toNat)
   | .ref i,.lit k => .plus i (k <<< shift)
   | .plus i k,.lit l => .plus i (k + (l <<< shift))
@@ -211,6 +212,12 @@ theorem sum_sound {v w : Value} {x y : X}
       subst hm
       simp only [Value.den,env_zero,pow,shift] at hv hw ⊢
       rw [hv,hw]; grind
+    · trivial
+  case h_6 =>
+    split
+    · rename_i zero
+      simp only [Value.den] at hv hw ⊢
+      rw [hv,hw,zero,BitVec.shiftLeft_zero,BitVec.add_comm]
     · trivial
   all_goals simp only [Value.den,env_zero,env_sp,env_const,pow,shift,cast,BitVec.ofNat_toNat,BitVec.setWidth_eq] at hv hw ⊢
   all_goals first
@@ -580,6 +587,8 @@ def putAddW (a : Abs) (d : R) (x y : Value) : Option Abs :=
       let b := if hi < 2^32 then learn a ⟨sumId i j,constId hi,0⟩ else a
       put b d (.ref (sumId i j))
     else put a d (.bits .u32Any .u32Any)
+  | .ref i,.lit k | .lit k,.ref i =>
+    if upper a.edges i + k.toNat < 2^32 then put a d (.plus i k) else put a d (.bits .u32Any .u32Any)
   | _,_ => put a d (.bits .u32Any .u32Any)
 
 theorem putAddW_sound (h : Holds im e ν a s) {x y : X} {v z : Value} {d b}
@@ -603,6 +612,24 @@ theorem putAddW_sound (h : Holds im e ν a s) {x y : X} {v z : Value} {d b}
         simpa using Nat.add_le_add (upper_sound h.edges i) (upper_sound h.edges j)
       · exact h.putX (v := .ref (sumId i j)) rfl ok
     · exact h.putX (word_sound _ _) ok
+  · rename_i i k
+    split at ok
+    · rename_i small
+      change x = env e ν i at hx
+      change y = k at hy
+      have := upper_sound h.edges i
+      refine h.putX (v := .plus i k) ?_ ok
+      rw [Value.den,clip_small (.inr (by rw [hx,hy,BitVec.toNat_add]; omega)),hx,hy]
+    · exact h.putX (word_sound _ _) ok
+  · rename_i k i
+    split at ok
+    · rename_i small
+      change x = k at hx
+      change y = env e ν i at hy
+      have := upper_sound h.edges i
+      refine h.putX (v := .plus i k) ?_ ok
+      rw [Value.den,clip_small (.inr (by rw [hx,hy,BitVec.toNat_add]; omega)),hx,hy,BitVec.add_comm]
+    · exact h.putX (word_sound _ _) ok
   · exact h.putX (word_sound _ _) ok
 
 /-- An addition that cannot wrap: from its bound, or below a slice length. -/
@@ -621,6 +648,22 @@ theorem noWrap_sound (he : Entry p im e) (h : Holds im e ν a s) {i k}
     rw [env_loc e ν hs] at b
     omega
 
+/-- A signed maximum with a nonnegative operand is bounded by the
+    positive half of the source width, also after a loop join. -/
+def positiveCap (es : List DiffEdge) (i : Nat) : Nat :=
+  if i%8 = 0 ∧ prove es i (i+7) 0 ∧ prove es (i+7) i 0 then nonnegCap (i+7) else nonnegCap i
+
+theorem positiveCap_sound (h : Holds im e ν a s) {i : Nat}
+    (lt : (env e ν i).toNat < 2^63) : (env e ν i).toNat ≤ positiveCap a.edges i := by
+  unfold positiveCap
+  split
+  · rename_i ok
+    have := prove_sound h.edges ok.2.1
+    have := prove_sound h.edges ok.2.2
+    rw [show (env e ν i).toNat = (env e ν (i+7)).toNat by omega]
+    exact nonnegCap_sound (by omega)
+  · exact nonnegCap_sound lt
+
 /-- Refine by a comparison known to hold. -/
 def assume (p : Arm64Policy) (a : Abs) (cmp : Option (Nat × X × Nat)) (c : Arm64Cond) : Abs :=
   match cmp with
@@ -636,12 +679,12 @@ def assume (p : Arm64Policy) (a : Abs) (cmp : Option (Nat × X × Nat)) (c : Arm
       else if l%8 = 4 ∧ (i%8 < 5 ∨ i%8 = 7) ∧ i < diffBase then
         learn a ⟨constId 0,diffId l i,1⟩ else a
     else if c = .lt ∨ c = .le then
-      if upper a.edges i < 2^63 then learn (learn a ⟨i,l,if c = .lt then 1 else 0⟩) ⟨l,constId (nonnegCap l),0⟩
+      if upper a.edges i < 2^63 then learn (learn a ⟨i,l,if c = .lt then 1 else 0⟩) ⟨l,constId (positiveCap a.edges l),0⟩
       else if 2^63 ≤ lower a.edges l then
         learn (learn a ⟨constId (negativeFloor i),i,0⟩) ⟨i,l,if c = .lt then 1 else 0⟩
       else if c = .lt ∧ upper a.edges l = 0 then learn a ⟨constId (negativeFloor i),i,0⟩ else a
     else if c = .gt ∨ c = .ge then
-      if upper a.edges l < 2^63 then learn (learn a ⟨l,i,if c = .gt then 1 else 0⟩) ⟨i,constId (nonnegCap i),0⟩ else a
+      if upper a.edges l < 2^63 then learn (learn a ⟨l,i,if c = .gt then 1 else 0⟩) ⟨i,constId (positiveCap a.edges i),0⟩ else a
     else a
 
 theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
@@ -700,9 +743,9 @@ theorem assume_sound (he : Entry p im e) (h : Holds im e ν a s)
     simp only [DiffEdge.holds,env_const,BitVec.toNat_ofNat,Nat.add_zero]
     exact Nat.le_trans (Nat.mod_le ..) (negativeFloor_sound neg)
   have cap {j : Nat} (hy : (env e ν j).toNat < 2^63) :
-      (env e ν j).toNat + 0 ≤ (env e ν (constId (nonnegCap j))).toNat := by
-    rw [env_const,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by unfold nonnegCap; split <;> omega)]
-    exact nonnegCap_sound hy
+      (env e ν j).toNat + 0 ≤ (env e ν (constId (positiveCap a.edges j))).toNat := by
+    rw [env_const,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by unfold positiveCap nonnegCap; split <;> split <;> omega)]
+    exact positiveCap_sound h hy
   split
   · rename_i lt
     split

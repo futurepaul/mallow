@@ -51,7 +51,7 @@ priv struct Expander {
     expanded_stmts: u32
     // Parameter modes of every procedure, by procedure and parameter index.
     modes: Vec<Vec<ParamMode>> = []
-    // Module constants that the current procedure shadows with a local.
+    // Module constants and data that the current procedure shadows with a local.
     shadowed: Set<str> = Set.new()
     // Register leases that hold a result and have no other name.
     owned: Set<str> = Set.new()
@@ -200,7 +200,8 @@ priv fn takes_block(m: Module, pr: ProcDecl) -> Option<Vec<BlockParam>> {
 }
 
 priv fn shadow_const(mut ex: Expander, name: str) {
-    if ex.env.consts.contains(name) || ex.env.float_consts.contains(name) { let _ = ex.shadowed.insert(name.clone()) }
+    let data = ex.module.rodatas.any({ r => r.name == name }) || ex.module.globals.any({ g => g.name == name })
+    if data || ex.env.consts.contains(name) || ex.env.float_consts.contains(name) { let _ = ex.shadowed.insert(name.clone()) }
 }
 
 priv fn shadow_consts(mut ex: Expander, stmts: Vec<StmtId>) {
@@ -1635,8 +1636,16 @@ priv fn inline_body(
     ex.next_hygiene += 1
     let prefix = "__inl_${hid}_"
     let rename: Map<str, str> = Map.new()
-    // The body means the module constants, whatever the caller calls its locals.
-    for name in ex.shadowed.clone().items_view() { rename.insert(name.clone(), unshadowed_const(mut ex, name)) }
+    // The body means the module's names, whatever the caller calls its locals.
+    let hidden: Vec<str> = []
+    for name in ex.shadowed.clone().items_view() {
+        if ex.env.consts.contains(name) || ex.env.float_consts.contains(name) {
+            rename.insert(name.clone(), unshadowed_const(mut ex, name))
+        } else {
+            rename.insert(name.clone(), "${PRIVATE_NAME}0_$name")
+            hidden.push(name.clone())
+        }
+    }
     let empty_subst: Map<str, ExprId> = Map.new()
     let modes = ex.modes[proc_idx].clone()
 
@@ -1706,6 +1715,14 @@ priv fn inline_body(
     }
 
     let cloned_body = clone_stmts_hygienic(mut ex.module, pr.body, prefix, mut rename, empty_subst)
+    for name in hidden {
+        if !mentions(ex.module, cloned_body, "${PRIVATE_NAME}0_$name") || copy_rodata(mut ex, name) { continue }
+        ex.diags.push(mallow.diag.Diag.with_help(
+            "E0203", sp, "a local of the caller hides global '$name', which inline proc '${pr.name}' uses",
+            "rename the local '$name'"
+        ))
+        return false
+    }
     let outer = std.mem.replace(mut ex.returns_bool, false)
     scope.append_move(expand_stmts(mut ex, cloned_body, depth))
     ex.returns_bool = outer
@@ -1773,31 +1790,155 @@ priv fn unshadowed_const(mut ex: Expander, name: str) -> str {
     alias
 }
 
-/// Rename the constants and inline procedures of an import whose names `into`
-/// already uses, so that its inline procedures keep their own meaning there.
-/// `id` is the source file of the import. Contracts of ordinary procedures keep
-/// their names, because the workspace compares them with the definition (E0511).
-pub fn isolate_import(mut m: Module, into: Module, id: u32) {
-    let rename: Map<str, str> = Map.new()
-    let taken: Set<str> = Set.new()
-    for c in into.consts { let _ = taken.insert(c.name.clone()) }
-    for c in mut m.consts {
-        if !taken.contains(c.name) { continue }
-        let name = "$PRIVATE_NAME${id}_${c.name}"
-        rename.insert(c.name.clone(), name.clone())
-        c.name = name
+// Give a table that a local of the caller shadows its other name. A copy reads
+// the same because nothing writes it. Writable data has no such copy.
+priv fn copy_rodata(mut ex: Expander, name: str) -> bool {
+    let alias = "${PRIVATE_NAME}0_$name"
+    if ex.module.rodatas.any({ r => r.name == alias }) { return true }
+    for r in ex.module.rodatas {
+        if r.name != name { continue }
+        let copy = r.clone()
+        copy.name = alias
+        copy.is_export = false
+        ex.module.rodatas.push(move copy)
+        return true
     }
-    taken.clear()
-    for pr in into.procs { let _ = taken.insert(pr.name.clone()) }
-    for pr in mut m.procs {
-        // An exported procedure has one definition for the whole workspace.
-        if !taken.contains(pr.name) || (pr.is_export && !(pr.kind is .Inline)) { continue }
-        let name = "$PRIVATE_NAME${id}_${pr.name}"
-        rename.insert(".call ${pr.name}", name.clone())
-        pr.name = name
-    }
-    if rename.is_empty() { return }
+    false
+}
 
+priv fn mentions(m: Module, stmts: Vec<StmtId>, name: str) -> bool {
+    let names: Set<str> = Set.new()
+    let _ = names.insert(name.clone())
+    stmts.any { sid =>
+        let kind = m.stmts[sid.idx.to_u64()].kind
+        if kind is .Asm { operands, .. } { return operands.any({ op => op.contains(name) }) }
+        let (exprs, bodies) = stmt_parts(kind)
+        exprs.any({ e => reads_any(m, e, names) }) || bodies.any({ body => mentions(m, body, name) })
+    }
+}
+
+/// One file of an import graph, parsed once however many files import it.
+pub struct ImportedFile {
+    pub path: str
+    /// Tells its private names from those of every other file.
+    pub id: u32
+    pub module: Module
+    /// The files whose declarations it sees, in source order.
+    pub imports: Vec<ImportEdge> = []
+}
+
+@derive(Copy)
+pub struct ImportEdge {
+    pub file: u64
+    pub line: u32
+}
+
+/// `at` and every file it sees, in the order that decides which one of several
+/// declarations of a name it means: its own, then those of each import in turn.
+pub fn visible_files(files: Vec<ImportedFile>, at: u64) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let order: Vec<u64> = []
+    let pending: Vec<u64> = [at]
+    while !pending.is_empty() {
+        let file = pending.pop() ?? break
+        if !seen.insert(file) { continue }
+        order.push(file)
+        let i = files[file].imports.len()
+        while i > 0 {
+            i -= 1
+            pending.push(files[file].imports[i].file)
+        }
+    }
+    order
+}
+
+/// Rename the declarations whose name an earlier file of the graph already
+/// uses, and every reference that means them. The first file imports the others
+/// and keeps all its names. Contracts of ordinary procedures keep theirs too,
+/// because the workspace compares them with the definition (E0511).
+pub fn separate_imports(mut files: Vec<ImportedFile>) {
+    let order = visible_files(files, 0)
+    let owners: Map<str, u32> = Map.new()
+    for at in order {
+        let own: Set<str> = Set.new()
+        for d in declared_names(files[at].module) { if own.insert(d.key.clone()) { owners.insert(d.key.clone(), (owners.get_cloned(d.key) ?? 0) + 1) } }
+    }
+    let contested: Vec<Vec<Declared>> = []
+    let renamed: Vec<Map<str, str>> = []
+    for _ in files { contested.push([]); renamed.push(Map.new()) }
+    let taken: Set<str> = Set.new()
+    for at in order {
+        for d in declared_names(files[at].module) {
+            if (owners.get_cloned(d.key) ?? 0) < 2 { continue }
+            let first = if d.is_hidden { at == 0 } else { !taken.contains(d.key) }
+            // An exported procedure has one definition for the whole workspace.
+            if !first && !d.is_linked { renamed[at].insert(d.key.clone(), "$PRIVATE_NAME${files[at].id}_${d.name}") }
+            contested[at].push(d.clone())
+        }
+        for d in contested[at] { if !d.is_hidden || at == 0 { let _ = taken.insert(d.key.clone()) } }
+    }
+
+    for at in order {
+        let known: Set<str> = Set.new()
+        let rename: Map<str, str> = Map.new()
+        for from in visible_files(files, at) {
+            for d in contested[from] {
+                if (d.is_hidden && from != at) || !known.insert(d.key.clone()) { continue }
+                let .Some(alias) = renamed[from].get_cloned(d.key) else { continue }
+                // `@NAME` means the data whatever a local is called.
+                if d.is_data { rename.insert("@${d.key}", alias.clone()) }
+                rename.insert(d.key.clone(), move alias)
+            }
+        }
+        rename_declared(mut files[at].module, renamed[at])
+        rename_references(mut files[at].module, rename)
+    }
+}
+
+// A name that a file declares at its top level. Values and procedures do not
+// share names, so the key of a procedure is one that no source can spell.
+priv struct Declared {
+    key: str
+    name: str
+    is_data: bool = false
+    // An ordinary procedure, which another file sees only if it is exported.
+    is_hidden: bool = false
+    is_linked: bool = false
+}
+
+priv fn declared_names(m: Module) -> Vec<Declared> {
+    let out: Vec<Declared> = []
+    for c in m.consts { out.push(Declared { key: c.name.clone(), name: c.name.clone() }) }
+    for r in m.rodatas { out.push(Declared { key: r.name.clone(), name: r.name.clone(), is_data: true }) }
+    for g in m.globals { out.push(Declared { key: g.name.clone(), name: g.name.clone(), is_data: true }) }
+    for pr in m.procs {
+        let is_linked = pr.is_export && !(pr.kind is .Inline)
+        out.push(Declared {
+            key: ".call ${pr.name}", name: pr.name.clone(), is_linked, is_hidden: !is_linked && !(pr.kind is .Inline)
+        })
+    }
+    out
+}
+
+/// The name in the source of a declaration that `PRIVATE_NAME` starts.
+pub fn declared_name(name: str) -> str {
+    if !name.starts_with(PRIVATE_NAME) { return name.clone() }
+    let rest = name[PRIVATE_NAME.len()..]
+    let found: Option<u64> = try rest.find("_")
+    let .Some(at) = found else { return name.clone() }
+    rest[(at + 1)..].clone()
+}
+
+priv fn rename_declared(mut m: Module, rename: Map<str, str>) {
+    if rename.is_empty() { return }
+    for c in mut m.consts { if rename.get_cloned(c.name) is .Some(name) { c.name = name } }
+    for r in mut m.rodatas { if rename.get_cloned(r.name) is .Some(name) { r.name = name } }
+    for g in mut m.globals { if rename.get_cloned(g.name) is .Some(name) { g.name = name } }
+    for pr in mut m.procs { if rename.get_cloned(".call ${pr.name}") is .Some(name) { pr.name = name } }
+}
+
+priv fn rename_references(mut m: Module, rename: Map<str, str>) {
+    if rename.is_empty() { return }
     let none: Map<str, ExprId> = Map.new()
     for i in 0..m.consts.len() { m.consts[i].value = clone_expr_hygienic(mut m, m.consts[i].value, rename, none) }
     for i in 0..m.types.len() {
@@ -2035,7 +2176,7 @@ priv fn clone_stmts_hygienic(
             }
             .GlobalStore { name, value } => {
                 let nv = clone_expr_hygienic(mut m, value, rename, expr_subst)
-                .GlobalStore { name, value: nv }
+                .GlobalStore { name: rename.get_cloned("@$name") ?? name, value: nv }
             }
             .Label(lname) => .Label("${prefix}${lname}")
             .CompileError(msg) => .CompileError(clone_expr_hygienic(mut m, msg, rename, expr_subst))
@@ -2292,6 +2433,10 @@ priv fn clone_expr_hygienic(
             let ni = clone_expr_hygienic(mut m, inner, rename, expr_subst)
             m.add_expr(Expr { kind: .Paren(ni), span: sp })
         }
-        .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_) | .GlobalRef(_) => eid
+        .GlobalRef(name) => {
+            let .Some(fresh) = rename.get_cloned("@$name") else { return eid }
+            m.add_expr(Expr { kind: .GlobalRef(fresh), span: sp })
+        }
+        .IntLit { .. } | .FloatLit(_) | .BoolLit(_) | .StrLit(_) | .CharLit(_) => eid
     }
 }

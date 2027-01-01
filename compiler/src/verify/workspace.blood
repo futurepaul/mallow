@@ -190,7 +190,12 @@ priv fn propagate_workspace_io(mut modules: Vec<WorkspaceModuleResult>) {
     for mi in 0..modules.len() {
         pending.push(mi)
         let local = GlobalNames {}
-        for g in modules[mi].ir.index.globals { let _ = local.intern("${g.origin}:${g.name}") }
+        // One key per global ID. A copy that expansion made shares its key.
+        for g in modules[mi].ir.index.globals {
+            let key = "${g.origin}:${mallow.syntax.declared_name(g.name)}"
+            if !local.ids.contains(key) { local.ids.insert(key.clone(), local.keys.len().to_u32()) }
+            local.keys.push(move key)
+        }
         names.push(move local)
     }
     while !pending.is_empty() {
@@ -331,6 +336,7 @@ pub fn declares_unsafe(m: mallow.syntax.Module) -> bool {
 pub struct CheckedX86Build {
     pub safe_count: u64
     pub verified_elf: Option<Vec<u8>>
+    pub coverage: TvCoverageReport = TvCoverageReport {}
 }
 
 priv fn certified_message(m: WorkspaceModuleResult, done: CheckedX86Build) -> str {
@@ -388,15 +394,17 @@ priv fn certify_x86_root(
     match mallow.emit.certify_with_policy(ir, linked, policy) {
         .Ok(report) => {
             // Translation validation needs the complete object.
+            let coverage = tv_unsafe_object(policy_modules(modules, root).map { i => modules[i].ir.clone() })
             if !partial && report.verified_elf is .Some(elf) {
-                let tv = if alone { tv_wire(ir) } else { tv_workspace(modules, root) }
+                let (tv, covered) = tv_covered(modules, root)
+                coverage = move covered
                 if tv.len() > 16 {
                     let status = check_x86_tv_inproc(tv, policy, report.cert_wire, elf)
                     if !(status is .Ok) { return .Err(mallow.emit.CertError { message: mach_check_error(status) }) }
                 }
             }
             let verified_elf: Option<Vec<u8>> = if modules.any({ m => m.has_unsafe }) { .None } else { move report.verified_elf }
-            .Ok(CheckedX86Build { safe_count, verified_elf })
+            .Ok(CheckedX86Build { safe_count, verified_elf, coverage })
         }
         .Err(e) => .Err(e)
     }
@@ -528,7 +536,10 @@ priv fn compile_with_imports(
     diags.append_move(check_ownership(expanded.module))
     let lowered = mallow.ir.lower_module(expanded.module, expanded.env, target)
     diags.append_move(move lowered.diags)
-    for g in mut lowered.ir.index.globals { g.origin = origins.get_cloned(g.name) ?? path.clone() }
+    for g in mut lowered.ir.index.globals {
+        // Expansion copies a table that a local hides.
+        g.origin = origins.get_cloned(g.name) ?? origins.get_cloned(mallow.syntax.declared_name(g.name)) ?? path.clone()
+    }
     lowered.ir
 }
 
@@ -1348,42 +1359,71 @@ priv fn named_type_structurally_equal(
 // Arena-Safe AST Import Resolution (`import "mod.mlw";`)
 // =========================================================================
 
+// Merge the import graph of `dst` into it. Returns the file that declares each
+// `global` and `rodata`, by its name in the merged module.
 priv fn resolve_imports_in_memory(
-    cur_path: str,
+    path: str,
     target: mallow.syntax.TargetArch,
     by_path: Map<str, str>,
     mut visited: Set<str>,
     mut dst: mallow.syntax.Module,
     mut diags: Vec<mallow.diag.Diag>
 ) -> Map<str, str> {
-    // Match the first-declaration-wins rule in merge_imported_ast. Private
-    // globals of the same name in unrelated modules are separate objects.
+    let root = std.mem.replace(mut dst, mallow.syntax.Module.empty())
+    let files: Vec<mallow.syntax.ImportedFile> = [
+        mallow.syntax.ImportedFile { path: path.clone(), id: source_id(by_path, path), module: move root }
+    ]
+    load_imports(0, target, by_path, mut visited, mut files, mut diags)
+    mallow.syntax.separate_imports(mut files)
+
+    dst = std.mem.replace(mut files[0].module, mallow.syntax.Module.empty())
     let origins: Map<str, str> = Map.new()
-    for g in dst.globals { origins.insert(g.name.clone(), cur_path.clone()) }
-    for r in dst.rodatas { origins.insert(r.name.clone(), cur_path.clone()) }
-    let imports = dst.imports.clone()
-    for imp in imports {
-        let resolved = import_path(cur_path, imp, target)
+    for g in dst.globals { origins.insert(g.name.clone(), path.clone()) }
+    for r in dst.rodatas { origins.insert(r.name.clone(), path.clone()) }
+    let merged: Set<u64> = Set.new()
+    let _ = merged.insert(0)
+    for edge in files[0].imports.clone() {
+        for at in mallow.syntax.visible_files(files, edge.file) {
+            if !merged.insert(at) { continue }
+            let file = files[at]
+            for g in file.module.globals { origins.insert(g.name.clone(), file.path.clone()) }
+            for r in file.module.rodatas { origins.insert(r.name.clone(), file.path.clone()) }
+            merge_imported_ast(mut dst, file.module, false, edge.line)
+        }
+    }
+    // The rest is behind an `import extern`, which shares signatures alone.
+    for at in 0..files.len() {
+        if merged.insert(at) { merge_imported_ast(mut dst, files[at].module, true, 0) }
+    }
+    origins
+}
+
+priv fn load_imports(
+    at: u64,
+    target: mallow.syntax.TargetArch,
+    by_path: Map<str, str>,
+    mut visited: Set<str>,
+    mut files: Vec<mallow.syntax.ImportedFile>,
+    mut diags: Vec<mallow.diag.Diag>
+) {
+    for imp in files[at].module.imports.clone() {
+        let resolved = import_path(files[at].path, imp, target)
         let .Some(src_text) = by_path.get_cloned(resolved) else {
             diags.push(mallow.diag.Diag.at("E0501", imp.span, "imported module '${imp.path}' (resolved '$resolved') not found"))
             continue
         }
-        if !visited.insert(resolved.clone()) {
-            continue
+        if visited.insert(resolved.clone()) {
+            let id = source_id(by_path, resolved)
+            let parsed = mallow.syntax.parse_source_id(src_text, id)
+            diags.append_move(move parsed.diags)
+            files.push(mallow.syntax.ImportedFile { path: resolved.clone(), id, module: move parsed.module })
+            load_imports(files.len() - 1, target, by_path, mut visited, mut files, mut diags)
         }
-        let sub_parsed = mallow.syntax.parse_source_id(src_text, source_id(by_path, resolved))
-        diags.append_move(move sub_parsed.diags)
-        let sub_mod = sub_parsed.module
-        let imported = resolve_imports_in_memory(resolved, target, by_path, mut visited, mut sub_mod, mut diags)
-        if !imp.is_extern {
-            for name in imported.keys_view() {
-                if !origins.contains(name) { origins.insert(name.clone(), imported.get_cloned(name) ?? resolved.clone()) }
-            }
+        if imp.is_extern { continue }
+        for file in 0..files.len() {
+            if files[file].path == resolved { files[at].imports.push(mallow.syntax.ImportEdge { file, line: imp.span.line }) }
         }
-        if !imp.is_extern { mallow.syntax.isolate_import(mut sub_mod, dst, source_id(by_path, resolved)) }
-        merge_imported_ast(mut dst, sub_mod, imp.is_extern, imp.span.line)
     }
-    origins
 }
 
 /// Merge an imported module's shared declarations (`const`, `enum`, `layout`, `rodata`,

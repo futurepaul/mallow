@@ -30,6 +30,105 @@ pub struct TvSkipReason {
 
 pub fn TvSkipReason.text(s: TvSkipReason) -> str { "proc '${s.name}', line ${s.line}: ${s.reason}" }
 
+/// Which safe procedures of one object Lean compared with their source, by
+/// value. The safety certificate covers the others too, but nothing says that
+/// their instructions compute what the source says.
+///
+/// A back end calls `compared` or `skip` once for each procedure it puts in the
+/// object. The command line formats and enforces every target in the same way.
+pub struct TvCoverageReport {
+    pub checked: Vec<str> = []
+    pub skipped: Vec<TvSkipReason> = []
+}
+
+pub fn TvCoverageReport.compared(mut r: TvCoverageReport, name: str) { r.checked.push(name.clone()) }
+
+pub fn TvCoverageReport.skip(mut r: TvCoverageReport, name: str, line: u32, reason: str) {
+    r.skipped.push(TvSkipReason { name: name.clone(), line, reason: reason.clone() })
+}
+
+pub fn TvCoverageReport.total(r: TvCoverageReport) -> u64 { r.checked.len() + r.skipped.len() }
+
+// A reason without the names that differ between procedures, for counting.
+priv fn tv_reason_class(reason: str) -> str {
+    if reason.starts_with("requires clause") { return "requires clause" }
+    // The type is what matters here.
+    if reason.starts_with("value of type") || reason.starts_with("result of type") { return reason.replace("'", "") }
+    let end = reason.len()
+    for mark in ["'", " (", ", ", ": "] {
+        if (try reason.find(mark)) is .Ok(at) && at < end { end = at }
+    }
+    let head: view str = reason[0..end]
+    let class = head.trim()
+    for word in [" to", " of", " through"] {
+        if class.ends_with(word) {
+            let cut: view str = class[0..class.len() - word.len()]
+            class = cut.to_owned()
+        }
+    }
+    class
+}
+
+/// `floating point: 2, caller-stack args: 1`, the most frequent reason first.
+pub fn TvCoverageReport.reasons(r: TvCoverageReport) -> str {
+    let found: Vec<(str, u64)> = []
+    for s in r.skipped {
+        let class = tv_reason_class(s.reason)
+        if found.find_index({ f => f.0 == class }) is .Some(i) { found[i].1 += 1 } else { found.push((class, 1)) }
+    }
+    // Reasons with equal counts keep the order of the procedures.
+    let parts: Vec<str> = []
+    let rest = r.skipped.len()
+    while rest > 0 && parts.len() < 6 {
+        let best: u64 = 0
+        for i in 1..found.len() { if found[i].1 > found[best].1 { best = i } }
+        parts.push("${found[best].0}: ${found[best].1}")
+        rest -= found[best].1
+        found[best].1 = 0
+    }
+    if rest > 0 { parts.push("other: $rest") }
+    std.text.join(parts, ", ")
+}
+
+/// The line `check` and `build` print whenever Lean certifies a CPU object.
+pub fn TvCoverageReport.summary(r: TvCoverageReport) -> str {
+    let head = "tv: compared ${r.checked.len()}/${r.total()} procs"
+    if r.skipped.is_empty() { head } else { "$head (skipped: ${r.skipped.len()} — ${r.reasons()})" }
+}
+
+/// Every procedure by name, for `--tv-report`.
+pub fn TvCoverageReport.details(r: TvCoverageReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in r.skipped { out.push("  tv skipped: ${s.text()}") }
+    for name in r.checked { out.push("  tv compared: proc '$name'") }
+    out
+}
+
+// `m1.helper` is the private `helper` of a linked module.
+priv fn tv_names(symbol: str, wanted: str) -> bool { symbol == wanted || symbol.ends_with(".$wanted") }
+
+/// Whether the object holds a safe procedure of this name.
+pub fn TvCoverageReport.mentions(r: TvCoverageReport, wanted: str) -> bool {
+    r.checked.any({ name => tv_names(name, wanted) }) || r.skipped.any({ s => tv_names(s.name, wanted) })
+}
+
+/// The skipped procedures that `--require-tv` or `--require-tv-all` refuses.
+pub fn TvCoverageReport.missing(r: TvCoverageReport, wanted: Vec<str>, all: bool) -> Vec<TvSkipReason> {
+    r.skipped.filter { s => all || wanted.any({ name => tv_names(s.name, name) }) }
+}
+
+/// Every procedure of an object for which Lean has no comparison, or ran none.
+pub fn tv_uncompared(modules: Vec<mallow.ir.IrModule>, reason: str) -> TvCoverageReport {
+    let r = TvCoverageReport {}
+    for i in 0..modules.len() {
+        for pr in modules[i].procs {
+            if pr.kind is .Unsafe || pr.has_unsafe_block || (pr.kind is .Gpu) != modules[i].target.is_gpu() { continue }
+            r.skip(if i == 0 || pr.is_export { pr.name.clone() } else { "m$i.${pr.name}" }, pr.span.line, reason)
+        }
+    }
+    r
+}
+
 // Lean normalizes a returned value before it compares, and compares a stored
 // value as it is. The instructions for some constructs are correct but give a
 // term that Lean does not equate with the graph. A procedure that stores a
@@ -1014,35 +1113,53 @@ priv fn tv_applies(root: mallow.ir.IrModule) -> bool {
     root.index.secret_masks().is_empty() && root.index.volatile_masks().is_empty()
 }
 
-pub fn tv_wire(ir: mallow.ir.IrModule) -> Vec<u8> {
-    let out = tv_header()
-    if !tv_applies(ir) { return out }
-    let unused = ""
-    let count: u32 = 0
-    for pr in ir.procs {
-        if tv_proc(mut out, ir.index, pr, pr.name, pr.is_export, 0, false, mut unused).is_none() { count += 1 }
-    }
-    tv_finish(mut out, count)
-    out
+pub fn tv_wire(ir: mallow.ir.IrModule) -> Vec<u8> { tv_build([ir.clone()], 0).0 }
+
+priv fn tv_workspace(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u8> { tv_covered(modules, root).0 }
+
+// The witness for the object that `root` links, and what it covers.
+priv fn tv_covered(modules: Vec<WorkspaceModuleResult>, root: u64) -> (Vec<u8>, TvCoverageReport) {
+    if modules.len() == 1 { return tv_build([modules[root].ir.clone()], 0) }
+    let pending = policy_modules(modules, root)
+    tv_build(pending.map { i => modules[i].ir.clone() }, workspace_policy(modules, pending).1)
 }
 
-priv fn tv_workspace(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u8> {
-    let pending = policy_modules(modules, root)
+// The witness for a linked object, root first, and what it leaves out.
+priv fn tv_build(irs: Vec<mallow.ir.IrModule>, global_base: u32) -> (Vec<u8>, TvCoverageReport) {
     let out = tv_header()
-    if !tv_applies(modules[root].ir) { return out }
+    let cover = TvCoverageReport {}
+    let applies = tv_applies(irs[0])
     let unused = ""
-    let count: u32 = 0
-    let base = workspace_policy(modules, pending).1
-    for i in 0..pending.len() {
-        let ir = modules[pending[i]].ir
+    let base = global_base
+    for i in 0..irs.len() {
+        let ir = irs[i]
         for pr in ir.procs {
-            let name = if pending.len() == 1 || pr.is_export { pr.name.clone() } else { "m$i.${pr.name}" }
-            if tv_proc(mut out, ir.index, pr, name, i == 0 && pr.is_export, base, false, mut unused).is_none() { count += 1 }
+            let name = if irs.len() == 1 || pr.is_export { pr.name.clone() } else { "m$i.${pr.name}" }
+            let skip = if applies { tv_proc(mut out, ir.index, pr, name, i == 0 && pr.is_export, base, false, mut unused) }
+                else { tv_skip(pr.name, pr.span.line, "module with secret or volatile parameters") }
+            // Unsafe and GPU code is no part of the object that Lean checks.
+            if pr.kind is .Unsafe | .Gpu || pr.has_unsafe_block { continue }
+            if skip is .Some(s) { cover.skip(name, s.line, s.reason) } else { cover.compared(name) }
         }
         base += ir.index.globals.len().to_u32()
     }
-    tv_finish(mut out, count)
-    out
+    tv_finish(mut out, cover.checked.len().to_u32())
+    (out, cover)
+}
+
+priv fn tv_unsafe_object(irs: Vec<mallow.ir.IrModule>) -> TvCoverageReport {
+    tv_uncompared(irs, "object that also holds unsafe code")
+}
+
+/// What the translation check of an x86_64 root covers. `mixed` is an object
+/// from `build --allow-unsafe`, whose safe part Lean checks on its own. Any
+/// other object that links unsafe code is incomplete, and Lean compares nothing.
+pub fn x86_tv_coverage(modules: Vec<WorkspaceModuleResult>, root: u64, mixed: bool = false) -> TvCoverageReport {
+    if !mixed {
+        let irs = policy_modules(modules, root).map { i => modules[i].ir.clone() }
+        if irs.any({ ir => ir.procs.any({ pr => pr.kind is .Unsafe || pr.has_unsafe_block }) }) { return tv_unsafe_object(irs) }
+    }
+    tv_covered(modules, root).1
 }
 
 // Every printed node has the same id as the corresponding arena entry.

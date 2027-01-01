@@ -2004,3 +2004,166 @@ test "an import keeps the constants and helpers that the importer also names" {
     ], .None)
     assert !hidden.diags.is_empty()
 }
+
+// A kernel whose lane ids are below the 512 elements of `t`.
+priv fn lane_kernel(body: str) -> str {
+    "target ptx; gpu proc k(w: buffer<u32>, c: mut buffer<u32>, n: u32) workgroup(512) { shared t: [u32; 512]; lease i: u32 = local_id.x; lease v: u32 = 0; $body }"
+}
+
+test "GPU bounds follow products, disjoint bits and repeated operations" {
+    let cases: Vec<(str, str)> = [
+        // A guarded or masked factor times a constant.
+        ("if i < 7 { lease j: u32 = i * 72; v = t[j + 64]; }", ""),
+        ("if i < 8 { lease j: u32 = i * 72; v = t[j + 64]; }", "E0341"),
+        ("if i < 5 { v = t[i * 96 + 64]; }", ""),
+        ("v = t[(n & 7) * 64 + 63];", ""),
+        ("v = t[(n & 7) * 64 + 64];", "E0341"),
+        ("v = t[(n % 7) * 72 + 64];", ""),
+        ("v = t[(n % 8) * 72 + 64];", "E0341"),
+        ("v = t[(i >> 5) * (n & 31)];", ""),
+        ("v = t[(i >> 5) * (n & 63)];", "E0341"),
+        // The product wraps, so its factor bounds say nothing about it.
+        ("if n < 2147483648 { lease j: u32 = n * 4; if j < 2048 { v = t[n]; } }", "E0341"),
+        ("v = t[n * 72];", "E0341"),
+        // `|` stays below the sum, and no lower than either operand.
+        ("if n < 256 { v = t[n | ((i & 1) << 8)]; }", ""),
+        ("if n < 256 { v = t[n | ((i & 2) << 8)]; }", "E0341"),
+        ("v = t[(n % 200) | 256];", ""),
+        ("v = t[n | 256];", "E0341"),
+    ]
+    for (body, code) in cases {
+        let src = lane_kernel(body)
+        if code.is_empty() { assert compile_and_verify(src, .Some(.Ptx)).diags.is_empty() } else { assert check_has_code(src, .Some(.Ptx), code) }
+    }
+
+    // A guard over an operation also covers the same operation written again.
+    for op in ["i >> 1", "i / 9", "i % 9", "i & n", "i | 9", "i ^ n", "i << 3", "i * n"] {
+        assert compile_and_verify(lane_kernel("if u64($op) < c.len { c[$op] = 1; }"), .Some(.Ptx)).diags.is_empty()
+    }
+    for body in [
+        "if u64(i >> 1) < c.len { c[i >> 2] = 1; }"
+        "if u64(i >> 1) < c.len { c[(i >> 1) + 1] = 1; }"
+        "if u64(i - n) < c.len { c[n - i] = 1; }"
+        "lease j: u32 = i; if u64(j ^ n) < c.len { j = j + 1; c[j ^ n] = 1; }"
+        "if u64(i ^ n) < w.len { c[i ^ n] = 1; }"
+    ] { assert check_has_code(lane_kernel(body), .Some(.Ptx), "E0341") }
+}
+
+test "GPU vector loads accept alignment from products and sums" {
+    for (at, ok) in [
+        ("2048 + h * 384 + lane * 8", true), ("2048 + h * 384 + lane * 4", true), ("h * 6 * 2", true)
+        ("2048 + h * 384 + lane * 2", false), ("2050 + h * 384 + lane * 8", false), ("h * 6", false), ("h * lane", false)
+    ] {
+        let src = "target ptx; gpu proc k(q: buffer<f32>) workgroup(64) { lease h: u32 = group_id.x & 7; lease lane: u32 = local_id.x & 15; lease qi: u32 = $at; if u64(qi) + 4 <= q.len { lease v: f32x4 = ld_v4_f32(q, qi); } }"
+        if ok { assert compile_and_verify(src, .Some(.Ptx)).diags.is_empty() } else { assert check_has_code(src, .Some(.Ptx), "E0344") }
+    }
+}
+
+test "a CPU keeps a check that only the GPU product bounds would prove" {
+    // Lean needs the comparison that a proved check would lose (E0701).
+    for target in [mallow.syntax.TargetArch.X86_64, mallow.syntax.TargetArch.Arm64] {
+        let report = compile_and_verify(
+            "target x86_64, arm64; export proc f(xs: slice<u8>, i: u64) -> u8 { if xs.len < 512 || i >= 7 { return 0; } lease k: u64 = i * 72; check(k < xs.len); return xs[k]; }",
+            .Some(target))
+        assert report.diags.is_empty() && report.elided_checks < report.total_checks
+    }
+}
+
+// The bytes of the table that each procedure of the first file reads.
+priv fn tables_read(files: Vec<(str, str)>) -> Map<str, Vec<u8>> {
+    let sources: Vec<WorkspaceSource> = []
+    for (path, src) in files { sources.push(WorkspaceSource { path: path.clone(), src: "target x86_64; $src" }) }
+    let out: Map<str, Vec<u8>> = Map.new()
+    let ws = check_workspace_sources(sources, .None)
+    if !ws.diags.is_empty() { return out }
+    let ir = ws.modules[0].ir
+    for pr in ir.procs {
+        for op in pr.ops { if op is .LoadGlobal { gid, .. } { out.insert(pr.name.clone(), ir.index.globals[gid.to_u64()].bytes.clone()) } }
+    }
+    out
+}
+
+priv fn reads(tables: Map<str, Vec<u8>>, name: str, bytes: Vec<u8>) -> bool {
+    if tables.get_cloned(name) is .Some(found) { found == bytes } else { false }
+}
+
+priv fn table_reader(name: str) -> str {
+    "export inline proc $name(i: u64) -> u8 { if i < 4 { return TAB[i]; } return 0; }"
+}
+
+test "an import keeps the tables that another file also names" {
+    let base = "const K: u64 = 7; rodata TAB: [u8; 4] = [11, 12, 13, 14];"
+    let ours: Vec<u8> = [91, 92]
+    let theirs: Vec<u8> = [11, 12, 13, 14]
+    let other: Vec<u8> = [21, 22, 23, 24]
+
+    // The table is ours here and theirs in their body, whose bound differs.
+    let direct = tables_read([
+        ("main.mlw", "import \"lib.mlw\"; rodata TAB: [u8; 2] = [91, 92]; export proc a(i: u64) -> u8 { return get(i); } export proc m(i: u64) -> u8 { if i < 2 { return TAB[i]; } return 0; }")
+        ("lib.mlw", "$base ${table_reader("get")}")
+    ])
+    assert reads(direct, "a", theirs) && reads(direct, "m", ours)
+    let past = check_workspace_sources([
+        WorkspaceSource { path: "main.mlw", src: "target x86_64; import \"lib.mlw\"; rodata TAB: [u8; 2] = [91, 92]; export proc m(i: u64) -> u8 { if i < 4 { return TAB[i]; } return 0; }" }
+        WorkspaceSource { path: "lib.mlw", src: "target x86_64; $base ${table_reader("get")}" }
+    ], .None)
+    assert mallow.diag.has_code(past.diags, "E0341")
+
+    // Two imports collide with each other, and a constant takes a table's name.
+    let siblings = tables_read([
+        ("main.mlw", "import \"a.mlw\"; import \"b.mlw\"; export proc a(i: u64) -> u8 { return geta(i); } export proc b(i: u64) -> u8 { return getb(i); } export proc m() -> u8 { return TAB[0]; }")
+        ("a.mlw", "$base ${table_reader("geta")}"), ("b.mlw", "rodata TAB: [u8; 4] = [21, 22, 23, 24]; ${table_reader("getb")}")
+    ])
+    assert reads(siblings, "a", theirs) && reads(siblings, "b", other) && reads(siblings, "m", theirs)
+    let constant = tables_read([
+        ("main.mlw", "import \"lib.mlw\"; const TAB: u64 = 3; export proc a(i: u64) -> u8 { return get(i + TAB - TAB); }")
+        ("lib.mlw", "$base ${table_reader("get")}")
+    ])
+    assert reads(constant, "a", theirs)
+
+    // `b` reaches a file that `a` has already imported.
+    let diamond: Vec<(str, str)> = [
+        ("main.mlw", "import \"a.mlw\"; import \"b.mlw\"; const K: u64 = 1000; rodata TAB: [u8; 2] = [91, 92]; export proc a(i: u64) -> u8 { return geta(i); } export proc b(i: u64) -> u8 { return getb(i); } export proc k() -> u64 { return kb(); } export proc m() -> u8 { return TAB[0]; }")
+        ("a.mlw", "import \"c.mlw\"; ${table_reader("geta")}"), ("b.mlw", "import \"c.mlw\"; ${table_reader("getb")} export inline proc kb() -> u64 { return K; }")
+        ("c.mlw", base.clone())
+    ]
+    let shared = tables_read(diamond)
+    assert reads(shared, "a", theirs) && reads(shared, "b", theirs) && reads(shared, "m", ours)
+    let sources: Vec<WorkspaceSource> = []
+    for (path, src) in diamond { sources.push(WorkspaceSource { path: path.clone(), src: "target x86_64; $src" }) }
+    let ir = check_workspace_sources(sources, .None).modules[0].ir
+    assert ir.index.globals.len() == 2 && ir.index.globals[0].origin == "main.mlw" && ir.index.globals[1].origin == "c.mlw"
+    assert ir.procs.any({ pr => pr.name == "k" && pr.ops.any({ op => if op is .Const { value, .. } { value == 7 } else { false } }) })
+    assert !ir.procs.any({ pr => pr.name == "k" && pr.ops.any({ op => if op is .Const { value, .. } { value == 1000 } else { false } }) })
+
+    // A table of constants keeps the values of its own file.
+    let forms = tables_read([
+        ("main.mlw", "import \"lib.mlw\"; const K: u64 = 1; rodata TAB: [u8; 2] = [91, 92]; rodata DERIVED: [u8; 1] = [1]; export proc a() -> u8 { return first(); }")
+        ("lib.mlw", "$base rodata DERIVED: [u8; 2] = [K, K + 1]; export inline proc first() -> u8 { return DERIVED[1]; }")
+    ])
+    let derived: Vec<u8> = [7, 8]
+    assert reads(forms, "a", derived)
+
+    // Assembly and `@NAME` mean the table too.
+    let ws = check_workspace_sources([
+        WorkspaceSource { path: "main.mlw", src: "target x86_64; import \"lib.mlw\"; rodata TAB: [u8; 2] = [91, 92]; export unsafe proc a() { unsafe { touch(); } }" }
+        WorkspaceSource { path: "lib.mlw", src: "target x86_64; $base inline proc touch() { unsafe { lea rax, [TAB + 1]; lease p: ptr<u8> = @TAB; } }" }
+    ], .None)
+    let ops = ws.modules[0].ir.procs[0].ops
+    assert ops.any({ op => if op is .InlineAsm { operands, .. } { operands.any({ o => o.contains(mallow.syntax.PRIVATE_NAME) && o.contains("_TAB") }) } else { false } })
+    assert ops.any({ op => if op is .GlobalAddr { gid, .. } { ws.modules[0].ir.index.globals[gid.to_u64()].bytes == theirs } else { false } })
+}
+
+test "a local of the caller does not capture the table of an inline body" {
+    let read = "rodata TAB: [u8; 4] = [11, 12, 13, 14]; export inline proc get(i: u64) -> u8 { if i < 4 { return TAB[i]; } return 0; }"
+    let theirs: Vec<u8> = [11, 12, 13, 14]
+    for head in ["export proc a(i: u64, TAB: slice<u8>) -> u8 { if TAB.len < 4 { return 9; }", "export proc a(i: u64) -> u8 { slot TAB: [u8; 4] = [1, 2, 3, 4];"] {
+        assert reads(tables_read([("main.mlw", "import \"lib.mlw\"; $head return get(i); }"), ("lib.mlw", read.clone())]), "a", theirs)
+    }
+    // Writable data has one address, so there is no copy to read instead.
+    let count = "global total: u64; inline proc bump() { @total = 1; total = 2; }"
+    assert check_has_code("target x86_64; $count export proc a(total: u64) { bump(); }", .None, "E0203")
+    for body in ["inline proc f(total: u64) -> u64 { return total; }", "inline proc f(x: u64) -> u64 { lease total: u64 = x; return total + 1; }"] {
+        assert compile_and_verify("target x86_64; global total: u64; $body export proc a(total: u64) -> u64 { return f(total); }", .None).diags.is_empty()
+    }
+}

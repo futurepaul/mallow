@@ -757,6 +757,7 @@ pub fn step_op(
         .BinOp { dst, op: bop, lhs, rhs } => {
             step_binop(mut st, pr, dst.idx, bop, lhs.idx, rhs.idx, features, span, check_mode, mut diags)
             // `if p + k < buf.len { buf[p + k] }` guards the first sum and indexes the second.
+            // `j >> 1` and the other integer operations work the same way.
             if pr.kind is .Gpu && gpu_same_value(st, pr, def_op, dst.idx, bop, lhs.idx, rhs.idx) is .Some(prev) {
                 st.dbm.set_eq(dst.idx, prev)
             }
@@ -1634,6 +1635,35 @@ priv fn operand_tnum(st: BlockInv, pr: mallow.ir.IrProc, v: u32, bits: u8) -> Tn
     t.trunc_bits(bits)
 }
 
+// Facts about a product and about `|` that only a kernel uses. The PTX checker
+// derives a product's bound again, and it accepts no runtime check. On a CPU, a
+// check that these facts prove would be removed, and Lean needs its comparison.
+priv fn transfer_gpu_mul(mut st: BlockInv, d: u32, l: u32, r: u32, tl: Tnum, tr: Tnum, bits: u8, max: i64) {
+    // A multiple of 2^a times a multiple of 2^b is one of 2^(a+b), also after it wraps.
+    let zeros = (tl.value | tl.mask).trailing_zeros() + (tr.value | tr.mask).trailing_zeros()
+    let low = mallow.ir.scalar_mask(std.num.min(zeros, bits.to_u64()))
+    let tn = (st.tnums.get_cloned(d) ?? Tnum.unknown()).trunc_bits(bits)
+    st.tnums.insert(d, Tnum { value: tn.value & ~low, mask: tn.mask & ~low })
+    // Neither factor is negative and the largest product fits, so nothing wraps.
+    let (.Some((ll, lh)), .Some((rl, rh))) = (natural_range(st.dbm, l), natural_range(st.dbm, r)) else { return }
+    if mul_i64_checked(lh, rh) is .Some(hi) && hi <= max && mul_i64_checked(ll, rl) is .Some(lo) {
+        st.dbm.set_bounds(d, lo, hi)
+    }
+}
+
+// max(x, y) <= x | y <= x + y for natural numbers. Known bits alone lose the
+// bound of an operand that comes from a comparison or from `%`.
+priv fn transfer_gpu_or(mut st: BlockInv, d: u32, l: u32, r: u32, max: i64) {
+    let (.Some((ll, lh)), .Some((rl, rh))) = (natural_range(st.dbm, l), natural_range(st.dbm, r)) else { return }
+    if checked_add_i64(lh, rh) is .Some(hi) && hi <= max { st.dbm.set_bounds(d, std.num.max(ll, rl), hi) }
+}
+
+/// Both bounds of `v`, when it has them and is not negative.
+priv fn natural_range(dbm: Dbm, v: u32) -> Option<(i64, i64)> {
+    if dbm.lower_i64(v) is .Some(lo) && lo >= 0 && dbm.upper_i64(v) is .Some(hi) { return .Some((lo, hi)) }
+    .None
+}
+
 priv fn step_binop(
     mut st: BlockInv, pr: mallow.ir.IrProc, d: u32, bop: mallow.syntax.BinOp,
     l: u32, r: u32, features: mallow.isa.X86Features, span: mallow.diag.Span,
@@ -1860,6 +1890,7 @@ priv fn step_binop(
                     st.tnums.insert(d, Tnum { value: cur_tn.value & (~low_mask), mask: cur_tn.mask & (~low_mask) }.trunc_bits(bits))
                 }
             }
+            if pr.kind is .Gpu { transfer_gpu_mul(mut st, d, l, r, tl, tr, bits, max_ty) }
         }
         .BitAnd | .BitOr | .BitXor => {
             let raw = if bop is .BitAnd { Tnum.bit_and(tl, tr) }
@@ -1871,6 +1902,7 @@ priv fn step_binop(
             if (is_u || (hi_u & sign_bit_mask) == 0) && hi_u <= MAX_LEN_63.to_u64() {
                 st.dbm.set_bounds(d, tn.value.to_i64(), hi_u.to_i64())
             }
+            if bop is .BitOr && pr.kind is .Gpu { transfer_gpu_or(mut st, d, l, r, max_ty) }
             if is_u && (bop is .BitAnd) {
                 if st.dbm.prove_le(ZERO_NODE, l, 0) { st.dbm.add(d, l, 0) }
                 if st.dbm.prove_le(ZERO_NODE, r, 0) { st.dbm.add(d, r, 0) }
@@ -2434,14 +2466,15 @@ priv fn check_pool_access(
     }
 }
 
-/// Find an earlier integer sum, difference or product that every path to `d`
-/// has just passed, whose operands are unchanged since and equal those of `d`.
-/// Equal inputs of one type give identical registers, wrapped or not.
+/// Find an earlier integer operation that every path to `d` has just passed,
+/// whose operands are unchanged since and equal those of `d`. Equal inputs of
+/// one type give identical registers, wrapped or not. A zero divisor, whose
+/// result PTX leaves open, is rejected on its own (E0341).
 priv fn gpu_same_value(
     st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u32, u64>, d: u32, op: mallow.syntax.BinOp, lhs: u32, rhs: u32
 ) -> Option<u32> {
     let ty = pr.vals[d.to_u64()].ty
-    if !(op is .Add | .Sub | .Mul) || ty.is_float() || mallow.ir.scalar_prim(ty).is_none() { return .None }
+    if !(op is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr) || ty.is_float() || mallow.ir.scalar_prim(ty).is_none() { return .None }
     let .Some(at) = def_op.get_cloned(d) else { return .None }
     let bb: u64 = for i in 0..pr.blocks.len() {
         let start = pr.blocks[i].op_start.to_u64()

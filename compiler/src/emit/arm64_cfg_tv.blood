@@ -6,6 +6,7 @@ pub struct Arm64CfgReport {
     pub checked_procs: u32 = 0
     pub skipped_procs: u32 = 0
     pub skipped: Vec<(str, str)> = []
+    pub coverage: mallow.verify.TvCoverageReport = mallow.verify.TvCoverageReport {}
     records: Vec<u8> = []
 }
 
@@ -278,12 +279,15 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
         report.skipped_procs += 1
         // Reason 5 covers both classes using the FP/SIMD register bank.
         let vectors = reason == 5 && pr.vals.any({ v => v.ty is .Prim(.V128) })
-        report.skipped.push((name.clone(), if vectors { "vector instructions" } else { reasons[reason.to_u64()].clone() }))
+        let why = if vectors { "vector instructions" } else { reasons[reason.to_u64()].clone() }
+        report.coverage.skip(name, pr.span.line, why)
+        report.skipped.push((name.clone(), why))
         return
     }
     require_encoding(code.homes.len() == pr.vals.len() && code.block_pc.len() == pr.blocks.len(),
         "ARM64 CFG-TV missing physical homes for '$name'")?
     report.checked_procs += 1
+    report.coverage.compared(name)
     let out: Vec<u8> = []
     out.push_u32_le(pr.vals.len().to_u32() * 2)
     for i in 0..pr.vals.len() {

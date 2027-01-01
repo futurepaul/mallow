@@ -28,9 +28,9 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
       · simp only [hrsp, Bool.false_eq_true, ↓reduceIte] at hchk ⊢
         let v := writeBits w (s.regs.get dst) (readBits w (s.regs.get dst) * readBits w (s.regs.get src))
         have hiv : (if w == .w32 then Interval.u32Any else Interval.full).contains v := by
-          cases w <;> simp [v, writeBits, Interval.u32Any, Interval.full, Interval.contains] <;> bv_decide
+          exact (writeBits_contains w _ _).1
         have htn : (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
-          cases w <;> simp [v, writeBits, Tnum.u32Any, Tnum.unknown, Tnum.contains] <;> bv_decide
+          exact (writeBits_contains w _ _).2
         have hstep := writeFresh_sound (dst := dst) (newVal := v) (cap := (abs.regCaps dst).derived (abs.regCaps src))
           (keepFlags := false) (newFlags := {}) hwf hs hiv htn derived_valid (by intro h; cases h)
         exact finishNext hchk hstep
@@ -45,7 +45,7 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
           rw [← hs.regVals src] at hsrc
           exact Interval.mulConstBits_sound w hsrc
         have htn : (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
-          cases w <;> simp [v, writeBits, Tnum.u32Any, Tnum.unknown, Tnum.contains] <;> bv_decide
+          exact (writeBits_contains w _ _).2
         have hstep := writeFresh_sound (dst := dst) (newVal := v) (cap := (abs.regCaps src).derived)
           (keepFlags := false) (newFlags := {}) hwf hs hiv htn derived_valid (by intro h; cases h)
         by_cases hw : w = .w64
@@ -154,8 +154,10 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
       | w32 =>
           simp only [bne_self_eq_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true] at hchk
           let sign := if (s.regs.get .rax &&& 0x80000000#64) != 0#64 then 0x00000000FFFFFFFF#64 else 0#64
-          have hiv : Interval.u32Any.contains sign := by dsimp only [sign]; split <;> (unfold Interval.u32Any Interval.contains; bv_decide)
-          have htn : Tnum.u32Any.contains sign := by dsimp only [sign]; split <;> (unfold Tnum.u32Any Tnum.contains; bv_decide)
+          have hiv : Interval.u32Any.contains sign := by
+            dsimp only [sign]; split <;> unfold Interval.u32Any Interval.contains <;> decide
+          have htn : Tnum.u32Any.contains sign := by
+            dsimp only [sign]; split <;> unfold Tnum.u32Any Tnum.contains <;> decide
           have hstep := writeFresh_sound (dst := .rdx) (newVal := sign) (cap := .scalar)
             (keepFlags := true) (newFlags := s.flags) hwf hs hiv htn trivial (fun _ => rfl)
           have hrdx' : RdxSignExtHolds (some .w32) (s.regs.set .rdx sign) := by
@@ -205,7 +207,10 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
             rw [← hs.regVals .rdx] at hivRdx
             have hnz : s.regs.get divisor ≠ 0#64 := by
               rcases hsafe.1 with hlo | htn
-              · have h1 := BitVec.le_trans hlo hivDiv.1; bv_decide
+              · intro hz
+                have h1 := BitVec.le_trans hlo hivDiv.1
+                rw [hz] at h1
+                exact absurd h1 (by decide)
               · exact Tnum.isNonZero_sound htn htnDiv
             have hlt : (s.regs.get .rdx).toNat < (s.regs.get divisor).toNat := by
               rcases hsafe.2 with (hivLt | hr0) | hdiff
@@ -274,7 +279,10 @@ theorem stepScalar_sound (ins : Insn) (family : ins.stepFamily = .scalar) : Step
             have hnz : readBits .w32 (s.regs.get divisor) ≠ 0#64 := by
               rw [hreadDiv]
               rcases hsafe.1.2 with hlo | htn
-              · have h1 := BitVec.le_trans hlo hivDiv.1; bv_decide
+              · intro hz
+                have h1 := BitVec.le_trans hlo hivDiv.1
+                rw [hz] at h1
+                exact absurd h1 (by decide)
               · exact Tnum.isNonZero_sound htn htnDiv
             have hlt : (readBits .w32 (s.regs.get .rdx)).toNat < (readBits .w32 (s.regs.get divisor)).toNat := by
               rw [hreadDiv, hreadRdx]

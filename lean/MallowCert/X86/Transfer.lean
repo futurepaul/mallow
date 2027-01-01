@@ -319,7 +319,8 @@ private def refineSignedVals (abs : AbsState) (w : Width) (x y : ValId) (strict 
 
 private theorem fits_mask {w : Width} {v : BitVec 64} (h : readBits w v = v) :
     v ≤ w.mask64 := by
-  rw [← h]; unfold readBits; bv_decide
+  rw [← h]
+  exact readBits_le_mask w v
 
 private theorem refineSignedVals_sound {maxRid globals s abs env w x y strict}
     (hs : Satisfies maxRid globals s abs env) (hy : readBits w (env y) = env y)
@@ -464,9 +465,13 @@ theorem cmpFlags_eq {w : Width} {a b : BitVec 64}
     (h : evalCond .eq (cmpFlags w a b) = true) : a = b := by
   unfold evalCond cmpFlags at h
   rw [ha, hb] at h
-  have ha' : a &&& w.mask64 = a := ha
-  have hb' : b &&& w.mask64 = b := hb
-  cases w <;> unfold Width.mask64 at ha' hb' h <;> bv_decide
+  have hz : readBits w (a - b) = 0#64 := eq_of_beq h
+  have diff := congrArg BitVec.toNat hz
+  rw [readBits_toNat, BitVec.toNat_sub] at diff
+  have la := fits_mask ha
+  have lb := fits_mask hb
+  apply BitVec.eq_of_toNat_eq
+  cases w <;> simp [Width.mask64, Width.bits, BitVec.le_def] at la lb diff <;> omega
 
 theorem cmpFlags_ne {w : Width} {a b : BitVec 64}
     (ha : readBits w a = a) (hb : readBits w b = b)
@@ -500,7 +505,7 @@ theorem testFlags_eq {w : Width} {a : BitVec 64}
     (h : evalCond .eq (testFlags w a a) = true) : a = 0#64 := by
   unfold evalCond testFlags at h
   rw [ha] at h
-  bv_decide
+  simpa using h
 
 theorem testFlags_ne {w : Width} {a : BitVec 64}
     (h : evalCond .ne (testFlags w a a) = true) : a ≠ 0#64 := by
@@ -601,7 +606,8 @@ theorem refineCond_sound {maxRid globals s abs env cond taken}
           · exact readBits_eq_of_le_mask (BitVec.le_trans (hs.getInterval_sound lhs).2 fit)
         have hsf := hs.flags; simp only [hfl, FlagFact.holds] at hsf
         have hfl_keep : (FlagFact.cmpImm w lhs raw).holds s.flags env := hfl ▸ hs.flags
-        have mask : readBits w (readBits w raw) = readBits w raw := by unfold readBits; bv_decide
+        have mask : readBits w (readBits w raw) = readBits w raw :=
+          readBits_eq_of_le_mask (readBits_le_mask w raw)
         have norm : cmpFlags w (env lhs) raw = cmpFlags w (env lhs) (readBits w raw) := by
           unfold cmpFlags; rw [mask]
         rw [hsf, norm] at heff
@@ -719,7 +725,8 @@ theorem refineCond_sound {maxRid globals s abs env cond taken}
               · rename_i hm
                 have bound := fits_mask hl
                 rw [← eq_of_beq hm] at bound
-                have lt : env lhs < imm := by bv_decide
+                have lt : env lhs < imm := BitVec.lt_def.mpr
+                  (Nat.lt_of_le_of_ne (BitVec.le_def.mp bound) (fun eq => hne (BitVec.eq_of_toNat_eq eq)))
                 rw [← hfl]
                 exact addInterval_sound hs (Interval.clampLt_sound hi (BitVec.lt_def.mp lt))
               · exact hs

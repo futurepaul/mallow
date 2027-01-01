@@ -176,7 +176,7 @@ theorem stepData_sound (ins : Insn) (family : ins.stepFamily = .data) : StepRule
         let v := writeBits dstW (s.regs.get dst) (signExtendBits srcW (s.regs.get src))
         have hiv := movsxRegIv_sound hs dstW srcW dst src
         have htn : (if dstW == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
-          cases dstW <;> simp [v, writeBits, Tnum.u32Any, Tnum.unknown, Tnum.contains] <;> bv_decide
+          exact (writeBits_contains dstW _ _).2
         have hstep := writeFresh_sound (dst := dst) (newVal := v)
           (cap := (abs.regCaps src).derived) (keepFlags := true) (newFlags := s.flags) hwf hs hiv htn derived_valid (fun _ => rfl)
         have post : Satisfies cert.maxRid cert.globals
@@ -190,7 +190,9 @@ theorem stepData_sound (ins : Insn) (family : ins.stepFamily = .data) : StepRule
             refine { hstep with sext32 := fun i hi => ?_ }
             rcases List.mem_cons.mp hi with rfl | hi
             · simp only [beq_self_eq_true, ↓reduceIte, v, writeBits, signExtendBits]
-              bv_decide
+              congr 1
+              ext i hi
+              simp [BitVec.truncate_eq_setWidth, BitVec.getElem_setWidth, BitVec.getElem_signExtend, hi, show i < 64 by omega]
             · exact hstep.sext32 i hi
           · simp only [movsxPost, hw]
             exact hstep
@@ -209,9 +211,9 @@ theorem stepData_sound (ins : Insn) (family : ins.stepFamily = .data) : StepRule
               rcases pr with ⟨rid, r⟩
               let v := writeBits dstW (s.regs.get dst) (signExtendBits memOp.width (loadBytesFromRegion r ((evalMemAddr s.regs s.mem memOp).toNat - r.base.toNat) memOp.width.bytes))
               have hiv : (if dstW == .w32 then Interval.u32Any else Interval.full).contains v := by
-                cases dstW <;> simp [v, writeBits, Interval.u32Any, Interval.full, Interval.contains] <;> bv_decide
+                exact (writeBits_contains dstW _ _).1
               have htn : (if dstW == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
-                cases dstW <;> simp [v, writeBits, Tnum.u32Any, Tnum.unknown, Tnum.contains] <;> bv_decide
+                exact (writeBits_contains dstW _ _).2
               have hstep := writeFresh_sound (dst := dst) (newVal := v)
                 (cap := .scalar) (keepFlags := true) (newFlags := s.flags) hwf hs hiv htn trivial (fun _ => rfl)
               exact finishNext hchk hstep
@@ -258,9 +260,9 @@ theorem stepData_sound (ins : Insn) (family : ins.stepFamily = .data) : StepRule
               rcases pr with ⟨rid, r⟩
               let v := writeBits w (s.regs.get dst) (loadBytesFromRegion r ((evalMemAddr s.regs s.mem memOp).toNat - r.base.toNat) memOp.width.bytes)
               have hiv : (if w == .w32 then Interval.u32Any else Interval.full).contains v := by
-                cases w <;> simp [v, writeBits, Interval.u32Any, Interval.full, Interval.contains] <;> bv_decide
+                exact (writeBits_contains w _ _).1
               have htn : (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
-                cases w <;> simp [v, writeBits, Tnum.u32Any, Tnum.unknown, Tnum.contains] <;> bv_decide
+                exact (writeBits_contains w _ _).2
               have hstep := writeFresh_sound (dst := dst) (newVal := v)
                 (cap := .scalar) (keepFlags := true) (newFlags := s.flags) hwf hs hiv htn trivial (fun _ => rfl)
               exact finishNext hchk hstep
@@ -296,9 +298,9 @@ theorem stepData_sound (ins : Insn) (family : ins.stepFamily = .data) : StepRule
         let addr := evalMemAddr s.regs s.mem memOp
         let v := writeBits w (s.regs.get dst) addr
         have hiv : (if w == .w32 then Interval.u32Any else Interval.full).contains v := by
-          cases w <;> simp [v, writeBits, Interval.u32Any, Interval.full, Interval.contains] <;> bv_decide
+          exact (writeBits_contains w _ _).1
         have htn : (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains v := by
-          cases w <;> simp [v, writeBits, Tnum.u32Any, Tnum.unknown, Tnum.contains] <;> bv_decide
+          exact (writeBits_contains w _ _).2
         let cap := leaCap cert.globals abs w memOp
         have hcap : CapValid cert.maxRid s.mem (fun k => if k == abs.nextVal then v else env k) v cap := by
           dsimp only [cap, leaCap]

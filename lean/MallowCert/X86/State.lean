@@ -29,74 +29,101 @@ theorem Reg.mem_all (r : Reg) : r ∈ Reg.all := by
   cases r <;> simp [Reg.all]
 
 theorem Tnum.wf_of_contains {t : Tnum} {x : BitVec 64} (h : t.contains x) : t.wf := by
-  unfold Tnum.contains Tnum.wf at *; bv_decide
+  unfold Tnum.contains at h
+  unfold Tnum.wf
+  rw [← h, BitVec.and_assoc]
+  simp
+
+theorem readBits_toNat (w : Width) (x : BitVec 64) :
+    (readBits w x).toNat = x.toNat % 2^w.bits := by
+  have mask : w.mask64.toNat = 2^w.bits - 1 := by cases w <;> rfl
+  rw [readBits, BitVec.toNat_and, mask, Nat.and_two_pow_sub_one_eq_mod]
+
+theorem readBits_le_mask (w : Width) (x : BitVec 64) : readBits w x ≤ w.mask64 := by
+  rw [BitVec.le_def, readBits, BitVec.toNat_and]
+  exact Nat.and_le_right
 
 theorem readBits_eq_of_le_mask {w : Width} {x : BitVec 64} (hle : x ≤ w.mask64) :
     readBits w x = x := by
-  cases w <;> unfold readBits Width.mask64 at * <;> bv_decide
+  apply BitVec.eq_of_toNat_eq
+  rw [readBits_toNat]
+  apply Nat.mod_eq_of_lt
+  cases w <;> exact Nat.lt_succ_of_le (BitVec.le_def.mp hle)
 
 theorem readBits_w64 (x : BitVec 64) : readBits .w64 x = x := by
-  unfold readBits Width.mask64; bv_decide
+  exact BitVec.and_allOnes
 
 theorem writeBits_w64 (old v : BitVec 64) : writeBits .w64 old v = v := rfl
 
+private theorem mask_contains (w : Width) {x : BitVec 64} (h : x ≤ w.mask64) :
+    (Interval.mk 0 w.mask64).contains x ∧ (Tnum.mk 0 w.mask64).contains x := by
+  refine ⟨⟨BitVec.le_def.mpr (Nat.zero_le _), h⟩, ?_⟩
+  change x &&& ~~~w.mask64 = 0
+  rw [← readBits_eq_of_le_mask h, readBits, BitVec.and_assoc]
+  simp
+
+theorem wide_write_le (w : Width) (old v : BitVec 64) (hw : w = .w32 ∨ w = .w64) :
+    writeBits w old v ≤ v := by
+  rcases hw with rfl | rfl
+  · rw [BitVec.le_def, writeBits, BitVec.toNat_and]
+    exact Nat.and_le_left
+  · exact BitVec.le_refl _
+
 theorem writeBits_w32_u32Any (old res : BitVec 64) :
     Interval.u32Any.contains (writeBits .w32 old res) ∧ Tnum.u32Any.contains (writeBits .w32 old res) := by
-  unfold writeBits Interval.u32Any Interval.contains Tnum.u32Any Tnum.contains
-  bv_decide
+  exact mask_contains .w32 (readBits_le_mask .w32 res)
+
+theorem writeBits_contains (w : Width) (old res : BitVec 64) :
+    (if w == .w32 then Interval.u32Any else Interval.full).contains (writeBits w old res) ∧
+    (if w == .w32 then Tnum.u32Any else Tnum.unknown).contains (writeBits w old res) := by
+  by_cases hw : w = .w32
+  · subst w; exact writeBits_w32_u32Any old res
+  · simp only [beq_false_of_ne hw, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨Interval.full_contains _, Tnum.unknown_contains _⟩
 
 theorem le_u8_contains (dstW : Width) (old v0 : BitVec 64)
     (hw : dstW = .w32 ∨ dstW = .w64) (hle : v0 ≤ 0xFF#64) :
-    Interval.u8Any.contains (writeBits dstW old v0) ∧ Tnum.u8Any.contains (writeBits dstW old v0) := by
-  rcases hw with rfl | rfl <;>
-    exact ⟨by unfold writeBits Interval.u8Any Interval.contains; bv_decide,
-           by unfold writeBits Tnum.u8Any Tnum.contains; bv_decide⟩
+    Interval.u8Any.contains (writeBits dstW old v0) ∧ Tnum.u8Any.contains (writeBits dstW old v0) :=
+  mask_contains .w8 (BitVec.le_trans (wide_write_le dstW old v0 hw) hle)
 
 theorem le_u16_contains (dstW : Width) (old v0 : BitVec 64)
     (hw : dstW = .w32 ∨ dstW = .w64) (hle : v0 ≤ 0xFFFF#64) :
-    Interval.u16Any.contains (writeBits dstW old v0) ∧ Tnum.u16Any.contains (writeBits dstW old v0) := by
-  rcases hw with rfl | rfl <;>
-    exact ⟨by unfold writeBits Interval.u16Any Interval.contains; bv_decide,
-           by unfold writeBits Tnum.u16Any Tnum.contains; bv_decide⟩
+    Interval.u16Any.contains (writeBits dstW old v0) ∧ Tnum.u16Any.contains (writeBits dstW old v0) :=
+  mask_contains .w16 (BitVec.le_trans (wide_write_le dstW old v0 hw) hle)
 
 theorem le_u32_contains (old v0 : BitVec 64) (hle : v0 ≤ 0xFFFFFFFF#64) :
     Interval.u32Any.contains (writeBits .w64 old v0) ∧ Tnum.u32Any.contains (writeBits .w64 old v0) :=
-  ⟨by unfold writeBits Interval.u32Any Interval.contains; bv_decide,
-   by unfold writeBits Tnum.u32Any Tnum.contains; bv_decide⟩
+  mask_contains .w32 hle
 
 theorem readBits_writeBits_u8 (dstW : Width) (old v : BitVec 64)
     (hw : dstW = .w32 ∨ dstW = .w64) :
     Interval.u8Any.contains (writeBits dstW old (readBits .w8 v)) ∧
     Tnum.u8Any.contains (writeBits dstW old (readBits .w8 v)) := by
-  rcases hw with rfl | rfl <;>
-    unfold writeBits readBits Width.mask64 Interval.u8Any Interval.contains Tnum.u8Any Tnum.contains <;>
-    bv_decide
+  exact le_u8_contains dstW old _ hw (readBits_le_mask .w8 v)
 
 theorem readBits_writeBits_u16 (dstW : Width) (old v : BitVec 64)
     (hw : dstW = .w32 ∨ dstW = .w64) :
     Interval.u16Any.contains (writeBits dstW old (readBits .w16 v)) ∧
     Tnum.u16Any.contains (writeBits dstW old (readBits .w16 v)) := by
-  rcases hw with rfl | rfl <;>
-    unfold writeBits readBits Width.mask64 Interval.u16Any Interval.contains Tnum.u16Any Tnum.contains <;>
-    bv_decide
+  exact le_u16_contains dstW old _ hw (readBits_le_mask .w16 v)
 
 theorem readBits_writeBits_u32 (dstW : Width) (old v : BitVec 64)
     (hw : dstW = .w32 ∨ dstW = .w64) :
     Interval.u32Any.contains (writeBits dstW old (readBits .w32 v)) ∧
     Tnum.u32Any.contains (writeBits dstW old (readBits .w32 v)) := by
-  rcases hw with rfl | rfl <;>
-    unfold writeBits readBits Width.mask64 Interval.u32Any Interval.contains Tnum.u32Any Tnum.contains <;>
-    bv_decide
+  rcases hw with rfl | rfl
+  · exact writeBits_w32_u32Any _ _
+  · exact le_u32_contains old _ (readBits_le_mask .w32 v)
 
 theorem evalAlu_xor_self_zero (w : Width) (x : BitVec 64) :
     (w = .w32 ∨ w = .w64) → evalAlu .xor w x x = 0#64 := by
   intro hw
-  rcases hw with rfl | rfl <;> unfold evalAlu readBits writeBits Width.mask64 <;> bv_decide
+  rcases hw with rfl | rfl <;> simp [evalAlu, writeBits]
 
 theorem evalAlu_sub_self_zero (w : Width) (x : BitVec 64) :
     (w = .w32 ∨ w = .w64) → evalAlu .sub w x x = 0#64 := by
   intro hw
-  rcases hw with rfl | rfl <;> unfold evalAlu readBits writeBits Width.mask64 <;> bv_decide
+  rcases hw with rfl | rfl <;> simp [evalAlu, writeBits]
 
 theorem rawWriteOK_mono {fields lo stop lo' stop'}
     (h : rawWriteOK fields lo stop = true) (hl : lo ≤ lo') (hu : stop' ≤ stop) :

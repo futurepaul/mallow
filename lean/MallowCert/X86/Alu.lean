@@ -308,12 +308,12 @@ theorem stepAluRegAbs_sound {maxRid globals s abs env op w dst src}
           refine { hbase with diffs := fun e he => ?_ }
           rcases List.mem_cons.mp he with rfl | he
           · simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old (lt src),
-              v', evalAlu, writeBits, readBits_w64, ← hs.regVals src, Nat.add_zero, ← BitVec.le_def]
-            bv_decide
+              v', evalAlu, writeBits, readBits_w64, ← hs.regVals src, Nat.add_zero, BitVec.toNat_and]
+            exact Nat.and_le_right
           rcases List.mem_cons.mp he with rfl | hold
           · simp only [DiffEdge.holds, env', beq_self_eq_true, ↓reduceIte, env_upd_old (lt dst),
-              v', evalAlu, writeBits, readBits_w64, ← hs.regVals dst, Nat.add_zero, ← BitVec.le_def]
-            bv_decide
+              v', evalAlu, writeBits, readBits_w64, ← hs.regVals dst, Nat.add_zero, BitVec.toNat_and]
+            exact Nat.and_le_left
           exact hbase.diffs e hold
         · exact hbase
 

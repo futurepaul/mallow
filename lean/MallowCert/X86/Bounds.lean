@@ -50,33 +50,115 @@ def slotsSubsumed (ren : List (ValId × ValId)) (src tgt : List Slot) : Bool :=
   tgt.all fun t => src.any fun a =>
     a.off == t.off && applyRen ren t.vid == a.vid && capSubsumed a.cap t.cap ren
 
-/-- A bound between two values. Most needed bounds are single edges, so look
-    for one, then for a short path, before the full relaxation. -/
+/-- Indexed joins restrict the direct lookup to a bucket. Paths still use
+    all edges, and slice checks can also use the state's intervals. -/
+private structure BoundFacts where
+  edges : List DiffEdge
+  candidates : List DiffEdge
+  interval : ValId → Interval := fun _ => Interval.full
+
+private structure BoundFacts.Holds (f : BoundFacts) (env : ValId → BitVec 64) : Prop where
+  edges : ∀ e ∈ f.edges, e.holds env
+  candidates : f.candidates ⊆ f.edges
+  interval : ∀ v, (f.interval v).contains (env v)
+
+/-- Each rule proves the same unsigned, non-wrapping bound. -/
+private structure BoundRule where
+  test : BoundFacts → ValId → ValId → Nat → Bool
+  sound : ∀ {f env}, BoundFacts.Holds f env → ∀ {idx len needed}, test f idx len needed = true →
+    (env idx).toNat + needed ≤ (env len).toNat
+
+namespace BoundRule
+
+private def direct : BoundRule where
+  test f idx len needed := f.candidates.any fun e =>
+    e.lhs == idx && e.rhs == len && decide (needed ≤ e.offset)
+  sound := by
+    intro f env h idx len needed ok
+    obtain ⟨e, he, ok⟩ := List.any_eq_true.mp ok
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+    have hd := h.edges e (h.candidates he)
+    unfold DiffEdge.holds at hd
+    rw [ok.1.1, ok.1.2] at hd
+    omega
+
+private def shortPath : BoundRule where
+  test f idx len needed := (maxDiffSlack idx len f.edges 2).any (fun k => decide (needed ≤ k))
+  sound := by
+    intro f env h idx len needed ok
+    cases hs : maxDiffSlack idx len f.edges 2 with
+    | none => simp [hs] at ok
+    | some k =>
+      simp only [hs, Option.any_some, decide_eq_true_eq] at ok
+      have := maxDiffSlack_sound env idx len f.edges h.edges 2 hs
+      omega
+
+private def fullPath : BoundRule where
+  test f idx len needed := proveDiffLe idx len needed f.edges
+  sound := by
+    intro f env h idx len needed ok
+    exact proveDiffLe_sound env idx len needed f.edges h.edges ok
+
+private def intervals : BoundRule where
+  test f idx len needed := decide ((f.interval idx).hi.toNat + needed ≤ (f.interval len).lo.toNat)
+  sound := by
+    intro f env h idx len needed ok
+    exact Nat.le_trans (Nat.add_le_add_right (BitVec.le_def.mp (h.interval idx).2) needed)
+      (Nat.le_trans (of_decide_eq_true ok) (BitVec.le_def.mp (h.interval len).1))
+
+/-- An edge supplies the slack, and its endpoint is at most the length. -/
+private def fromIndex : BoundRule where
+  test f idx len needed := f.edges.any fun e =>
+    e.lhs == idx && decide (needed ≤ e.offset) && decide ((f.interval e.rhs).hi ≤ (f.interval len).lo)
+  sound := by
+    intro f env h idx len needed accepted
+    obtain ⟨e, he, ok⟩ := List.any_eq_true.mp accepted
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+    have hd := h.edges e he
+    unfold DiffEdge.holds at hd
+    rw [ok.1.1] at hd
+    have := BitVec.le_def.mp (BitVec.le_trans (h.interval e.rhs).2
+      (BitVec.le_trans ok.2 (h.interval len).1))
+    omega
+
+/-- The lower bound on an edge's start plus its offset bounds the length below. -/
+private def toLength : BoundRule where
+  test f idx len needed := f.edges.any fun e =>
+    e.rhs == len && decide ((f.interval idx).hi.toNat + needed ≤ (f.interval e.lhs).lo.toNat + e.offset)
+  sound := by
+    intro f env h idx len needed accepted
+    obtain ⟨e, he, ok⟩ := List.any_eq_true.mp accepted
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+    have hd := h.edges e he
+    unfold DiffEdge.holds at hd
+    rw [ok.1] at hd
+    have := BitVec.le_def.mp (h.interval e.lhs).1
+    have := BitVec.le_def.mp (h.interval idx).2
+    omega
+
+end BoundRule
+
+private def edgeRules : List BoundRule := [.direct, .shortPath, .fullPath]
+private def slackRules : List BoundRule := .intervals :: edgeRules ++ [.fromIndex, .toLength]
+
+private def checkBounds (rules : List BoundRule) (f : BoundFacts) (idx len needed : Nat) : Bool :=
+  rules.any (·.test f idx len needed)
+
+private theorem checkBounds_sound {rules f env idx len needed} (h : BoundFacts.Holds f env)
+    (ok : checkBounds rules f idx len needed = true) :
+    (env idx).toNat + needed ≤ (env len).toNat := by
+  obtain ⟨rule, _, accepted⟩ := List.any_eq_true.mp ok
+  exact rule.sound h accepted
+
 private def edgeLeVia (lhs rhs : ValId) (needed : Nat) (edges candidates : List DiffEdge) : Bool :=
-  candidates.any (fun e => e.lhs == lhs && e.rhs == rhs && decide (needed ≤ e.offset)) ||
-  (maxDiffSlack lhs rhs edges 2).any (fun s => decide (needed ≤ s)) ||
-  proveDiffLe lhs rhs needed edges
+  checkBounds edgeRules { edges, candidates } lhs rhs needed
 
 private theorem edgeLeVia_sound (env : ValId → BitVec 64) (lhs rhs : ValId) (needed : Nat)
     (edges : List DiffEdge) (hedges : ∀ e ∈ edges, e.holds env)
     (candidates : List DiffEdge) (hc : candidates ⊆ edges)
     (h : edgeLeVia lhs rhs needed edges candidates = true) :
-    (env lhs).toNat + needed ≤ (env rhs).toNat := by
-  simp only [edgeLeVia, Bool.or_eq_true] at h
-  rcases h with (one | short) | full
-  · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp one
-    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-    have hd := hedges e (hc he)
-    unfold DiffEdge.holds at hd
-    rw [ok.1.1, ok.1.2] at hd
-    omega
-  · cases hs : maxDiffSlack lhs rhs edges 2 with
-    | none => simp [hs] at short
-    | some k =>
-      simp only [hs, Option.any_some, decide_eq_true_eq] at short
-      have := maxDiffSlack_sound env lhs rhs edges hedges 2 hs
-      omega
-  · exact proveDiffLe_sound env lhs rhs needed edges hedges full
+    (env lhs).toNat + needed ≤ (env rhs).toNat :=
+  checkBounds_sound ⟨hedges, hc, fun v => Interval.full_contains (env v)⟩ h
 
 def edgeLe (lhs rhs : ValId) (needed : Nat) (edges : List DiffEdge) : Bool :=
   edgeLeVia lhs rhs needed edges edges
@@ -421,40 +503,34 @@ theorem checkFixedAccess_sound {maxRid globals s a env index scale disp n size w
     exact h.2.imp_right fun ok => rawWriteOK_mono ok (by omega) (by omega)
 
 def checkSlack (a : AbsState) (idx len needed : Nat) : Bool :=
-  decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval len).lo.toNat) ||
-    edgeLe idx len needed a.diffs ||
-    a.diffs.any (fun e => e.lhs == idx && decide (needed ≤ e.offset) &&
-      decide ((a.getInterval e.rhs).hi ≤ (a.getInterval len).lo)) ||
-    a.diffs.any (fun e => e.rhs == len &&
-      decide ((a.getInterval idx).hi.toNat + needed ≤ (a.getInterval e.lhs).lo.toNat + e.offset))
+  checkBounds slackRules ⟨a.diffs, a.diffs, a.getInterval⟩ idx len needed
 
 theorem checkSlack_sound {maxRid globals s a env idx len needed}
     (hs : Satisfies maxRid globals s a env) (h : checkSlack a idx len needed = true) :
-    (env idx).toNat + needed ≤ (env len).toNat := by
-  simp only [checkSlack, Bool.or_eq_true, decide_eq_true_eq] at h
-  rcases h with ((hi | hd) | edge) | lower
-  · have := BitVec.le_def.mp (hs.getInterval_sound idx).2
-    have := BitVec.le_def.mp (hs.getInterval_sound len).1
-    omega
-  · exact edgeLe_sound env _ _ _ _ hs.diffs hd
+    (env idx).toNat + needed ≤ (env len).toNat :=
+  checkBounds_sound ⟨hs.diffs, fun _ he => he, hs.getInterval_sound⟩ h
 
-  · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp edge
-    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-    have hd := hs.diffs e he
-    unfold DiffEdge.holds at hd
-    rw [ok.1.1] at hd
-    have := BitVec.le_def.mp (BitVec.le_trans (hs.getInterval_sound e.rhs).2
-      (BitVec.le_trans ok.2 (hs.getInterval_sound len).1))
-    omega
+-- Exercise each rule in isolation as well as through the public checker:
+-- a longer path search could otherwise mask a broken fast path.
+private def slackCase (rule : BoundRule) (edges : List DiffEdge)
+    (ivs : List (ValId × Interval) := []) : Bool :=
+  let a : AbsState :=
+    { regVals := Reg.toNat, regCaps := fun _ => .scalar, nextVal := 16
+      intervals := ivs, tnums := [], diffs := edges, sums := [], scaledBy := []
+      liveRegs := [], flags := .none, rdxSignExt := none, spDelta := 0, slots := [] }
+  let test := rule.test ⟨edges, edges, a.getInterval⟩ 0 1
+  test 2 && !test 3 && !test (2^64 + 2) &&
+    checkSlack a 0 1 2 && !checkSlack a 0 1 3 && !checkSlack a 0 1 (2^64 + 2)
 
-  · obtain ⟨e, he, ok⟩ := List.any_eq_true.mp lower
-    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-    have hd := hs.diffs e he
-    unfold DiffEdge.holds at hd
-    rw [ok.1] at hd
-    have := BitVec.le_def.mp (hs.getInterval_sound e.lhs).1
-    have := BitVec.le_def.mp (hs.getInterval_sound idx).2
-    omega
+-- Reverse edge order forces one relaxation pass per hop.
+#guard slackCase .direct [⟨0,1,2⟩]
+#guard slackCase .shortPath [⟨2,1,1⟩, ⟨0,2,1⟩]
+#guard slackCase .fullPath [⟨3,1,1⟩, ⟨2,3,0⟩, ⟨0,2,1⟩]
+
+-- The exact upper endpoint fits. One more would wrap a 64-bit addition.
+#guard slackCase .intervals [] [(0, ⟨0, 0xfffffffffffffffd⟩), (1, .singleton 0xffffffffffffffff)]
+#guard slackCase .fromIndex [⟨0,2,2⟩] [(2, ⟨0, 8⟩), (1, ⟨8, 10⟩)]
+#guard slackCase .toLength [⟨2,1,1⟩] [(0, ⟨0, 7⟩), (2, ⟨8, 10⟩)]
 
 /-- Check if a `MemOp` access (`isWrite = false` load, `true` store) is provably safe. -/
 def checkAccessBytes (maxRid : Nat) (globals : List GlobalSpec) (abs : AbsState)

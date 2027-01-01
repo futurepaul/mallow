@@ -1,0 +1,849 @@
+diff -ruN '--exclude=mallow' a/apps/bgrep/file/huge.blood b/apps/bgrep/file/huge.blood
+--- a/apps/bgrep/file/huge.blood	2026-12-30 22:36:40.879927084 -0600
++++ b/apps/bgrep/file/huge.blood	2027-01-01 17:22:19.561482450 -0600
+@@ -19,7 +19,7 @@
+ /// Zero-copy `std.ReadMap` (`std.os.mmap_ro`) path for regular files whose first line exceeds `READ_BLOCK`
+ /// (64 KiB): eliminates `read()` copying, `carry` `mremap` chains, and `sink` double-copying on
+ /// huge single-line files while falling back to exact 64 KiB streaming if any NUL byte appears.
+-priv fn try_search_huge_mapped(path: [u8], opts: Options, e: Engine, _raw_fd: i32, size: u64, checked: u64, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++priv fn try_search_huge_mapped(path: [u8], opts: Options, e: Engine, _raw_fd: i32, size: u64, checked: u64, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> Option<FileHit> needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let map_opt: Option<std.ReadMap> = try {
+         .Some(open_read_map(path)?)
+     } catch {
+@@ -38,7 +38,7 @@
+     let limit: Option<u64> = file_limit(opts)
+     let color: bool = paint.fmt.color
+     if is_count_only(opts) {
+-        let lines: u64 = count_block(data, opts, e, limit)?
++        let lines: u64 = count_block_fast(data, opts, e, limit)?
+         let matched: bool = emit_summary_mode(mut sink, path, opts, shape, lines, 0, paint.fmt.color)
+         if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+         return .Some(FileHit { matched, matched_lines: lines, matches: 0, searched: data.len })
+@@ -96,7 +96,7 @@
+     path: [u8], opts: Options, e: Engine, fd: std.os.Fd, size: u64, origin: PathOrigin,
+     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
+     shape: Shape, sink_mode: SinkMode,
+-) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> Option<FileHit> needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if size < HUGE || opts.binary || opts.multiline || opts.null_data || opts.json || opts.stats || (sink_mode is .LineFlush) {
+         return .None
+     }
+@@ -112,7 +112,7 @@
+     path: [u8], opts: Options, e: Engine, fd: std.os.Fd, size: u64,
+     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
+     shape: Shape, sink_mode: SinkMode,
+-) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> Option<FileHit> needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if !std.os.linux() || !opts.walk_mmap || !opts.text { return .None }
+     if size < HUGE || size > WALK_MMAP_MAX || opts.binary || opts.multiline || opts.null_data || opts.json || opts.stats || (sink_mode is SinkMode.LineFlush) {
+         return .None
+@@ -160,7 +160,7 @@
+     path: [u8], opts: Options, e: Engine, fd: std.os.Fd, size: u64,
+     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
+     shape: Shape, sink_mode: SinkMode,
+-) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> Option<FileHit> needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if opts.text {
+         return try_search_walked_mapped(path, opts, e, fd, size, mut carry, mut sink, mut ctx, paint, shape, sink_mode)?
+     }
+@@ -172,7 +172,7 @@
+     path: [u8], opts: Options, e: Engine, fd: std.os.Fd, size: u64, origin: PathOrigin,
+     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
+     shape: Shape, sink_mode: SinkMode,
+-) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> Option<FileHit> needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     search_mapped_lines_core(path, opts, e, fd, size, origin, false, mut carry, mut sink, mut ctx, paint, shape, sink_mode)?
+ }
+ 
+@@ -181,7 +181,7 @@
+     check_walked_nul: bool,
+     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
+     shape: Shape, sink_mode: SinkMode,
+-) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> Option<FileHit> needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if size < HUGE || opts.binary || opts.multiline || opts.null_data || opts.json || opts.stats || (sink_mode is .LineFlush) {
+         return .None
+     }
+@@ -222,7 +222,7 @@
+     }
+     if direct_count {
+         if !walked_nul {
+-            let n: u64 = count_part(data, opts, e, st.remaining)?
++            let n: u64 = count_part_fast(data, opts, e, st.remaining)?
+             st.matched_lines = n
+             spend_budget(mut st, n, false, 0u64, 0u64)
+             st.base = size
+@@ -237,7 +237,7 @@
+                     if find_nul_range(data, checked, nul_hi) < nul_hi { return .None }
+                     checked = nul_hi
+                 }
+-                let n: u64 = count_part(data[lo..hi], opts, e, st.remaining)?
++                let n: u64 = count_part_fast(data[lo..hi], opts, e, st.remaining)?
+                 st.matched_lines += n
+                 spend_budget(mut st, n, false, 0u64, 0u64)
+                 st.base = hi
+@@ -357,7 +357,7 @@
+ /// path when line 1 has no newline in the first 64 KiB, to `huge_search_par` across all `workers`
+ /// when `workers > 1` without context/`-m`, to chunked `std.ReadMap` scanning on explicit files
+ /// under `MmapMode.Always`, or to serial `CHUNK` streaming otherwise.
+-priv fn huge_search_step(path: [u8], opts: Options, e: Engine, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, raw_fd: i32, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
++priv fn huge_search_step(path: [u8], opts: Options, e: Engine, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, raw_fd: i32, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if opts.multiline {
+         return search_multiline_raw_carry(path, opts, e, mut carry, mut sink, mut ctx, paint, shape, fd, size, origin, sink_mode)?
+     }
+@@ -382,7 +382,7 @@
+ 
+ /// Serial streaming loop behind `search_stdin`, `stream_file_64k`, `-j 1` huge files, and worker `search_file_at`.
+ /// Uses zero-memset `carry.read_from_fd` for `read_step > READ_BLOCK` (`CHUNK`) in a warm L2 buffer.
+-pub fn huge_search_serial(path: [u8], opts: Options, e: Engine, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++pub fn huge_search_serial(path: [u8], opts: Options, e: Engine, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let acc: FragmentAccum = FragmentAccum {}
+     let (hit, _) = huge_search_serial_core(path, opts, e, mut carry, mut sink, mut ctx, paint, shape, fd, size, origin, read_step, sink_mode, mut acc)?
+     hit
+@@ -394,7 +394,7 @@
+     path: [u8], opts: Options, e: Engine, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes,
+     mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin,
+     read_step: u64, sink_mode: SinkMode, mut acc: FragmentAccum, key: Option<FragmentKey>, mut log: FragmentLog,
+-) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let (hit, clean_eof) = huge_search_serial_core(path, opts, e, mut carry, mut sink, mut ctx, paint, shape, fd, size, origin, read_step, sink_mode, mut acc)?
+     if clean_eof && acc.active {
+         if key is .Some(k) { acc.commit(mut log, k) }
+@@ -406,7 +406,7 @@
+     path: [u8], opts: Options, e: Engine, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes,
+     mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin,
+     read_step: u64, sink_mode: SinkMode, mut acc: FragmentAccum,
+-) -> (FileHit, bool) needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> (FileHit, bool) needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if opts.multiline {
+         return (search_multiline_raw_carry(path, opts, e, mut carry, mut sink, mut ctx, paint, shape, fd, size, origin, sink_mode)?, false)
+     }
+@@ -418,7 +418,7 @@
+ 
+ /// Streams a BOM-prefixed or `-E`-transcoded file (`carry` holds any already-decoded prefix, and
+ /// `tc` carries the live streaming decoder state).
+-pub fn search_huge_bom(path: [u8], opts: Options, e: Engine, tc: Transcoder, fd: std.os.Fd, size: u64, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++pub fn search_huge_bom(path: [u8], opts: Options, e: Engine, tc: Transcoder, fd: std.os.Fd, size: u64, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if opts.multiline {
+         return search_multiline_fd(path, opts, e, tc, fd, origin, mut carry, mut sink, mut ctx, paint, shape, sink_mode)?
+     }
+@@ -580,13 +580,13 @@
+     huge_search_transcoded_from(path, opts, e, st, tc, mut carry, mut sink, mut ctx, paint, shape, fd, origin, step_tc, sink_mode)?
+ }
+ 
+-pub fn huge_search_serial_from(path: [u8], opts: Options, e: Engine, init_st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++pub fn huge_search_serial_from(path: [u8], opts: Options, e: Engine, init_st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let acc: FragmentAccum = FragmentAccum {}
+     let (hit, _) = huge_search_serial_from_core(path, opts, e, init_st, mut carry, mut sink, mut ctx, paint, shape, fd, size, origin, read_step, sink_mode, false, false, mut acc)?
+     hit
+ }
+ 
+-priv fn huge_search_serial_from_core(path: [u8], opts: Options, e: Engine, init_st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode, sniff_carry: bool, init_utf8_bom: bool, mut acc: FragmentAccum) -> (FileHit, bool) needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++priv fn huge_search_serial_from_core(path: [u8], opts: Options, e: Engine, init_st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, origin: PathOrigin, read_step: u64, sink_mode: SinkMode, sniff_carry: bool, init_utf8_bom: bool, mut acc: FragmentAccum) -> (FileHit, bool) needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let st: StreamState = init_st
+     let reached_eof: bool = false
+     let from: u64 = 0
+@@ -674,7 +674,7 @@
+                 if opts.fragments is .Some(c) { acc.feed(c, carry.view_of()[head..head + cut]) }
+             }
+             if direct_count {
+-                let n: u64 = count_part(carry.view_of()[head..head + cut], opts, e, st.remaining)?
++                let n: u64 = count_part_fast(carry.view_of()[head..head + cut], opts, e, st.remaining)?
+                 st.matched_lines = st.matched_lines + n
+                 spend_budget(mut st, n, false, 0, 0)
+                 st.base = st.base + cut
+@@ -738,7 +738,7 @@
+                     if opts.fragments is .Some(c) { acc.feed(c, carry.view_of()) }
+                 }
+                 if direct_count {
+-                    let n: u64 = count_part(carry.view_of(), opts, e, st.remaining)?
++                    let n: u64 = count_part_fast(carry.view_of(), opts, e, st.remaining)?
+                     st.matched_lines = st.matched_lines + n
+                     spend_budget(mut st, n, false, 0, 0)
+                     st.base = st.base + carry.len()
+@@ -809,7 +809,7 @@
+ /// Parallel `Fd.pread` range search for single large files `>= PAR_HUGE_MIN` (`2 MiB`): partitions
+ /// `[0..size)` into `workers` disjoint whole-line segments, each streamed into a private 512 KiB
+ /// buffer with flat RSS; falls back to exact 64 KiB `huge_search_serial` if any NUL byte appears.
+-pub fn huge_search_par(path: [u8], opts: Options, e: Engine, workers: u64, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, raw_fd: i32, size: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
++pub fn huge_search_par(path: [u8], opts: Options, e: Engine, workers: u64, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, raw_fd: i32, size: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if size < PAR_HUGE_MIN || workers <= 1 {
+         return huge_search_serial(path, opts, e, mut carry, mut sink, mut ctx, paint, shape, fd, size, origin, CHUNK, sink_mode)?
+     }
+diff -ruN '--exclude=mallow' a/apps/bgrep/file/pread_par.blood b/apps/bgrep/file/pread_par.blood
+--- a/apps/bgrep/file/pread_par.blood	2026-12-30 22:36:40.879927084 -0600
++++ b/apps/bgrep/file/pread_par.blood	2027-01-01 17:22:19.561599280 -0600
+@@ -871,7 +871,7 @@
+     path: [u8], opts: Options, e: Engine, workers: u64, origin: PathOrigin,
+     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+     paint: Paint, shape: Shape, fd: std.os.Fd, raw_fd: i32, size: u64, sink_mode: SinkMode,
+-) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno, NotFound } {
+     carry.clear()
+     let color: bool = paint.fmt.color
+     let limit_one: bool = quits_on_first_match(opts)
+diff -ruN '--exclude=mallow' a/apps/bgrep/file/stream.blood b/apps/bgrep/file/stream.blood
+--- a/apps/bgrep/file/stream.blood	2026-12-30 22:36:40.881695239 -0600
++++ b/apps/bgrep/file/stream.blood	2027-01-01 17:22:19.561660900 -0600
+@@ -314,7 +314,14 @@
+ /// [[search_slice]] for the file paths that flush `sink` as it grows: `--json` and `--vimgrep`
+ /// stream one row at a time, so a line with 32k matches costs O(chunk) RAM instead of
+ /// O(line * matches). Every other shape keeps the whole-slice renderer unchanged.
+-pub fn search_slice_live(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++pub fn search_slice_live(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
++    if is_count_only(opts) && !opts.multiline && !opts.null_data {
++        if !opts.text && (check is BinaryCheck.Needed) && is_binary(data) { return skipped_binary_hit(opts) }
++        let lines: u64 = count_block_fast(data, opts, e, file_limit(opts))?
++        let matched: bool = emit_summary_mode(mut sink, path, opts, shape, lines, 0, color)
++        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
++        return FileHit { matched, matched_lines: lines, matches: 0, searched: data.len }
++    }
+     let live: bool = !(sink_mode is SinkMode.Buffer) && (opts.json || opts.vimgrep)
+         && !opts.multiline && !opts.passthru
+         && !(shape is Shape.Context) && !(shape is Shape.Quiet)
+@@ -875,7 +882,7 @@
+ 
+ /// Searches a file over `HUGE`, reading `CHUNK` at a time or fanning out across parallel `pread`
+ /// workers when `-j > 1`. Always closes `fd` on return or failure.
+-pub fn search_huge(path: [u8], opts: Options, e: Engine, move fd: std.os.Fd, size: u64, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
++pub fn search_huge(path: [u8], opts: Options, e: Engine, move fd: std.os.Fd, size: u64, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let raw_fd: i32 = std.os.into_raw(move fd)
+     let owned_fd: std.os.Fd = std.os.from_raw(raw_fd)
+     defer std.os.close_quiet(move owned_fd)
+diff -ruN '--exclude=mallow' a/apps/bgrep/file/zip.blood b/apps/bgrep/file/zip.blood
+--- a/apps/bgrep/file/zip.blood	2026-12-30 22:36:40.881695239 -0600
++++ b/apps/bgrep/file/zip.blood	2027-01-01 17:22:19.561705080 -0600
+@@ -201,7 +201,7 @@
+ priv fn zip_whole_search(
+     path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, origin: PathOrigin,
+     mut s: DecompressStream, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode, start_ns: u64,
+-) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let raw: Vec<u8> = Vec.with_capacity(READ_BLOCK)
+     let chunk: Vec<u8> = Vec.with_capacity_u8(STREAM_CHUNK)
+     let decode_err: Option<i32> = .None
+@@ -246,7 +246,7 @@
+ pub fn search_compressed_path(
+     path: [u8], opts: Options, e: Engine, color: bool, shape: Shape,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+-) -> FileHit needs { std.os.Libc, std.sys.Process } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, std.sys.Process, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if budget_spent(opts.limit) { return no_hit() }
+     let start_ns: u64 = if opts.json || opts.stats { std.perf.now_ns() } else { 0 }
+     let fd: std.os.Fd = open_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK)?
+@@ -274,7 +274,7 @@
+ pub fn search_compressed_in_dir(
+     path: [u8], name: [u8], opts: Options, e: Engine, color: bool, shape: Shape, fd: std.os.Fd,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+-) -> FileHit needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, std.sys.ProcSys, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if budget_spent(opts.limit) { return no_hit() }
+     let start_ns: u64 = if opts.json || opts.stats { std.perf.now_ns() } else { 0 }
+     let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+@@ -296,7 +296,7 @@
+ pub fn search_compressed_stdin(
+     path: [u8], opts: Options, e: Engine, color: bool, shape: Shape,
+     move bytes: std.bytes.Bytes, head: [u8], mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+-) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let start_ns: u64 = if opts.json || opts.stats { std.perf.now_ns() } else { 0 }
+     let whole: bool = opts.null_data || opts.multiline
+     let max_out: u64 = if whole { ZIP_WHOLE_MAX_BYTES } else { 0u64 }
+diff -ruN '--exclude=mallow' a/apps/bgrep/file.blood b/apps/bgrep/file.blood
+--- a/apps/bgrep/file.blood	2026-12-30 22:36:40.879820494 -0600
++++ b/apps/bgrep/file.blood	2027-01-01 17:22:19.561761069 -0600
+@@ -850,7 +850,7 @@
+     binary_first_line_matches(scratch, 0, line_mode, opts, e)?
+ }
+ 
+-pub fn search_binary_fd(path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64, fd: std.os.Fd, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++pub fn search_binary_fd(path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64, fd: std.os.Fd, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if budget_spent(opts.limit) {
+         scratch.clear()
+         return no_hit()
+@@ -992,7 +992,7 @@
+ 
+ /// Searches an explicit CLI file that contained a NUL at `at`: reports full counts/`--json` match
+ /// records past NUL, or ripgrep's `binary file matches` notice without dumping raw binary bytes.
+-pub fn search_binary_explicit(path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++pub fn search_binary_explicit(path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if budget_spent(opts.limit) {
+         scratch.clear()
+         return no_hit()
+@@ -1005,7 +1005,7 @@
+ /// Streams `path` in 64 KiB (`READ_BLOCK`) chunks with ripgrep's NUL-after-match semantics.
+ /// When the first 64 KiB block has neither a match nor a NUL and `size >= PAR_HUGE_MIN` with
+ /// `-j > 1`, upgrades cleanly to parallel `pread` range scanning.
+-pub fn stream_file_64k(path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin, shape: Shape, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
++pub fn stream_file_64k(path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin, shape: Shape, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if budget_spent(opts.limit) {
+         scratch.clear()
+         return no_hit()
+@@ -1087,7 +1087,7 @@
+ pub fn search_file_null_data(
+     path: [u8], opts: Options, e: Engine, color: bool,
+     mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+-) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     if budget_spent(opts.limit) { return no_hit() }
+     // A record's NUL is a terminator, never a binary marker; `\r` and `-U` mean nothing across records.
+     let o: Options = copy_options(opts)
+@@ -1143,7 +1143,7 @@
+ priv fn finish_zip_search(
+     path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, data: [u8], origin: PathOrigin,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode, start_ns: u64,
+-) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let paint: Paint = make_paint(path, opts, color, shape)
+     // Explicit roots bypass [[search_file]]'s per-file reset, so a compressed file must start its
+     // own `-A/-B/-C` window or the previous file's context leaks into it.
+@@ -1164,7 +1164,7 @@
+ /// for `-q`, `-l`, `--files-without-match`, and `-m1` (and any file whose first NUL byte falls
+ /// at or after `READ_BLOCK`) so binary NUL-after-match semantics match `rg 15.2.0` across modes.
+ /// A named file's NUL past 64 KiB follows how ripgrep reads that file ([[finish_late_nul]]).
+-pub fn search_file(path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
++pub fn search_file(path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let shape: Shape = file_shape(opts)
+     // A new file always starts a fresh context window. `--null-data` records can hold newlines, so
+     // they are searched record by record inside `search_file_null_data`; this reset must happen
+@@ -1246,13 +1246,13 @@
+ }
+ 
+ /// Streams standard input (fd 0, never closed) as `<stdin>` with full-buffer NUL checking.
+-pub fn search_stdin(opts: Options, e: Engine, color: bool, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
++pub fn search_stdin(opts: Options, e: Engine, color: bool, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let fd0: std.os.Fd = std.os.from_raw(0)
+     defer { let _raw: i32 = std.os.into_raw(move fd0); () }
+     search_stdin_fd(fd0, opts, e, color, mut scratch, mut sink, mut ctx, sink_mode)?
+ }
+ 
+-priv fn search_stdin_fd(fd0: std.os.Fd, opts: Options, e: Engine, color: bool, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
++priv fn search_stdin_fd(fd0: std.os.Fd, opts: Options, e: Engine, color: bool, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let path: [u8] = "<stdin>"
+     let shape: Shape = file_shape(opts)
+     let paint: Paint = make_paint(path, opts, color, shape)
+diff -ruN '--exclude=mallow' a/apps/bgrep/main.blood b/apps/bgrep/main.blood
+--- a/apps/bgrep/main.blood	2026-12-30 22:36:40.881695239 -0600
++++ b/apps/bgrep/main.blood	2027-01-01 17:22:19.562461118 -0600
+@@ -286,7 +286,7 @@
+     path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin,
+     mut totals: Totals, mut status: RunResult, mut scratch: std.bytes.Bytes,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+-) -> bool needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process } fails { std.os.Errno, NotFound } {
++) -> bool needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let hit: Option<FileHit> = try {
+         // `-z`: an explicit compressed file (or non-regular FIFO routed to `ZIP_ERR_NOT_REGULAR`)
+         // goes through `search_compressed_path`; plain regular files take `search_file`.
+@@ -305,7 +305,7 @@
+ priv fn run_stdin(
+     opts: Options, e: Engine, color: bool, mut totals: Totals, mut status: RunResult,
+     mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+-) -> bool needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
++) -> bool needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Fs, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let hit: Option<FileHit> = try {
+         .Some(search_stdin(opts, e, color, mut scratch, mut sink, mut ctx, sink_mode)?)
+     } catch {
+@@ -356,7 +356,7 @@
+ /// in `--files` mode (NUL-separated into a buffer), so `-L`, `-d`, `--ignore-file`,
+ /// `--no-ignore-parent`, globs, types and `--max-filesize` are exactly a search's filters — no
+ /// second walk to drift. Each path is then `stat`ed for its time; a failed `stat` is an error.
+-pub fn collect_time_entries(root: [u8], opts: Options, key: SortKey, mut entries: Vec<SortEntry>, mut had_error: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
++pub fn collect_time_entries(root: [u8], opts: Options, key: SortKey, mut entries: Vec<SortEntry>, mut had_error: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } {
+     let wopts: Options = copy_options(opts)
+     wopts.mode = Mode.Files
+     wopts.quiet = false
+@@ -408,7 +408,7 @@
+ pub fn search_time_sorted(
+     opts: Options, e: Engine, color: bool, mut totals: Totals, mut sink: std.bytes.Bytes,
+     mut ctx: Ctx, sink_mode: SinkMode, mut status: RunResult,
+-) -> TimeSortOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys } fails { std.os.Errno, NotFound } {
++) -> TimeSortOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let key: SortKey = opts.sort_mode.key()
+     let entries: Vec<SortEntry> = []
+     let out: TimeSortOutcome = TimeSortOutcome {}
+@@ -475,7 +475,7 @@
+     run_with_raw_args(roots_from_text(argv))?
+ }
+ 
+-priv fn run_with_raw_args(raw_words: Vec<std.bytes.Bytes>) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } fails { Fault, std.sys.IoError, Malformed, std.os.Errno, regex.Refused, NotFound } {
++priv fn run_with_raw_args(raw_words: Vec<std.bytes.Bytes>) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock, MallowBgrep } fails { Fault, std.sys.IoError, Malformed, std.os.Errno, regex.Refused, NotFound } {
+     check_argv_utf8_cli(raw_words.view_of(), std.os.target_os())?
+     let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_words.view_of())
+     let opts: Options = parse_argv_bytes(eff_argv.view_of())?
+@@ -673,7 +673,7 @@
+ }
+ 
+ pub fn main() -> u8 {
+-    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
++    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, MallowBgrep, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+         let guard: Option<std.sys.SigpipeGuard> = try {
+             .Some(std.sys.ignore_sigpipe_scoped()?)
+         } catch {
+diff -ruN '--exclude=mallow' a/apps/bgrep/mallow_ffi.blood b/apps/bgrep/mallow_ffi.blood
+--- a/apps/bgrep/mallow_ffi.blood	1969-12-31 18:00:00.000000000 -0600
++++ b/apps/bgrep/mallow_ffi.blood	2027-01-01 17:22:19.562479408 -0600
+@@ -0,0 +1,58 @@
++/// Lean-certified Mallow ARM64 NEON kernel binding for bgrep's exact literal line-counting loop.
++/// Keeps bgrep's public API and pure-Blood fallback intact (`MALLOW_BGREP=0` runs stock Blood).
++namespace bgrep
++
++pub shareable extern service MallowBgrep {
++    fn bgrep_mallow_count_lit_lines(hay: [u8], needle: [u8], k1: u64, k2: u64, single_k: u64) -> u64 = "bgrep_mallow_count_lit_lines"
++    fn bgrep_mallow_active_tier() -> u32 = "bgrep_mallow_active_tier"
++}
++
++@inline
++pub fn try_count_exact_literal_mallow(data: [u8], opts: Options, e: Engine, limit: Option<u64>) -> Option<u64> needs { MallowBgrep } {
++    if opts.word || !(limit is Option.None) || data.len() == 0u64 {
++        return Option.None
++    }
++    let Engine.Literal { needle, fold, probe, has_nl, .. } = e else { return Option.None }
++    if fold || needle.len() == 0u64 { return Option.None }
++    let nv: [u8] = needle.view_of()
++    let m: u64 = nv.len()
++    if data.len() < m {
++        if opts.invert { return Option.Some { value: count_lines(data) } }
++        return Option.Some { value: 0u64 }
++    }
++    let pr: LitScanProbe = match probe {
++        Option.Some(p) => if has_nl { return Option.None } else { p },
++        Option.None => if std.bytes.find_byte(nv, 0u64, m, NL) < m { return Option.None } else { make_lit_probe(nv, false) },
++    }
++    let ok_pr: bool = m >= 2u64 && pr.has_pair && pr.k1 < m && pr.k2 < m && pr.k1 != pr.k2
++        && nv[pr.k1] == pr.c1 && nv[pr.k2] == pr.c2
++    let k1: u64 = if ok_pr { pr.k1 } else { 0u64 }
++    let k2: u64 = if ok_pr { pr.k2 } else if m >= 2u64 { m - 1u64 } else { 0u64 }
++    let single_k: u64 = if data.len() >= 256u64 {
++        let rk: u64 = if m >= 2u64 && regex.BYTE_FREQ[nv[k2].to_u64()].to_u64() < regex.BYTE_FREQ[nv[k1].to_u64()].to_u64() { k2 } else { k1 }
++        if regex.BYTE_FREQ[nv[rk].to_u64()].to_u64() <= 32u64 { rk } else { m }
++    } else {
++        m
++    }
++    let matched: u64 = MallowBgrep.bgrep_mallow_count_lit_lines(data, nv, k1, k2, single_k)
++    if matched == std.u64.MAX { return Option.None }
++    if opts.invert {
++        let total: u64 = count_lines(data)
++        Option.Some { value: if total > matched { total - matched } else { 0u64 } }
++    } else {
++        Option.Some { value: matched }
++    }
++}
++
++@inline
++pub fn count_block_fast(data: [u8], opts: Options, e: Engine, limit: Option<u64>) -> u64 needs { MallowBgrep } fails { std.os.Errno } {
++    if budget_spent(limit) || data.len == 0u64 { return 0u64 }
++    if try_count_exact_literal_mallow(data, opts, e, limit) is Option.Some(n) { return n }
++    count_block(data, opts, e, limit)?
++}
++
++@inline
++pub fn count_part_fast(data: [u8], opts: Options, e: Engine, limit: Option<u64>) -> u64 needs { MallowBgrep } fails { std.os.Errno } {
++    if opts.null_data { return count_part(data, opts, e, limit)? }
++    count_block_fast(data, opts, e, limit)?
++}
+diff -ruN '--exclude=mallow' a/apps/bgrep/package.blood b/apps/bgrep/package.blood
+--- a/apps/bgrep/package.blood	2026-12-30 22:36:40.883695248 -0600
++++ b/apps/bgrep/package.blood	2027-01-01 17:22:19.562487998 -0600
+@@ -1,11 +1,25 @@
+ /// `bgrep`: a recursive searcher with ripgrep's contract; literals take the SIMD path
+-/// and regex patterns run through `pkg/regex`'s DFA. Pure Blood with zero C code and zero unsafe
+-/// blocks (uses `std.os.Libc` for OS syscalls).
++/// and regex patterns run through `pkg/regex`'s DFA. Pure Blood fallback preserved under MALLOW_BGREP=0.
+ Package {
+     name: "bgrep"
+     src: "."
+     entry: "bgrep.main"
+     deps: [Dep { name: "regex" }, Dep { name: "walk", caps: [.Env, .Fs], allow_ffi: true }]
+     test_deps: [Dep { name: "verify" }]
+-    ffi: Ffi {}
++    ffi: Ffi {
++        symbols: [
++            "bgrep_mallow_count_lit_lines",
++            "bgrep_mallow_active_tier",
++        ]
++        macos: Link {
++            c_sources: ["mallow/bgrep_arm64_dispatch.c"]
++            lib_dirs: ["mallow"]
++            libs: ["bgrep_arm64"]
++        }
++        linux: Link {
++            c_sources: ["mallow/bgrep_arm64_dispatch.c"]
++            lib_dirs: ["mallow"]
++            libs: ["bgrep_arm64"]
++        }
++    }
+ }
+diff -ruN '--exclude=mallow' a/apps/bgrep/walk/explicit.blood b/apps/bgrep/walk/explicit.blood
+--- a/apps/bgrep/walk/explicit.blood	2026-12-30 22:36:40.885500342 -0600
++++ b/apps/bgrep/walk/explicit.blood	2027-01-01 17:22:19.561930839 -0600
+@@ -54,7 +54,7 @@
+     roots: [std.bytes.Bytes], w_opts: Options, e: Engine, color: bool,
+     sink_mode: SinkMode, batch: u64, next_idx: std.sync.Atomic<u64>,
+     stop_flag: std.sync.Atomic<u64>, out_mx: std.sync.Mutex<i32>,
+-) -> ExplicitWorkerOut needs { std.os.Libc, std.tasks.Tasks } {
++) -> ExplicitWorkerOut needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } {
+     let is_buffered: bool = sink_mode is SinkMode.Buffer
+     let is_count: bool = is_count_only(w_opts)
+     let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+@@ -136,7 +136,7 @@
+     roots: [std.bytes.Bytes], w_opts: Options, e: Engine, color: bool,
+     workers: u64, sink_mode: SinkMode, mut totals: Totals, mut status: RunResult,
+     mut sink: std.bytes.Bytes,
+-) -> (Vec<u64>, Vec<u64>) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
++) -> (Vec<u64>, Vec<u64>) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno } {
+     if !(sink_mode is SinkMode.Buffer) && sink.len() > 0u64 { flush(mut sink)? }
+     let plan: walk.FdPlan = walk.compute_fd_plan(if std.os.target_os() == 1u8 && workers > 8u64 { 8u64 } else { workers })
+     let w: u64 = if plan.workers > roots.len { roots.len } else if plan.workers < 1u64 { 1u64 } else { plan.workers }
+@@ -182,7 +182,7 @@
+     opts: Options, e: Engine, color: bool, workers: u64, sink_mode: SinkMode,
+     mut totals: Totals, mut status: RunResult, mut scratch: std.bytes.Bytes,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno, NotFound } {
++) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno, NotFound } {
+     let pending_dirs: Vec<std.bytes.Bytes> = []
+     let di: u64 = 0u64
+     let si: u64 = 0u64
+diff -ruN '--exclude=mallow' a/apps/bgrep/walk/par.blood b/apps/bgrep/walk/par.blood
+--- a/apps/bgrep/walk/par.blood	2026-12-30 22:36:40.885767932 -0600
++++ b/apps/bgrep/walk/par.blood	2027-01-01 17:22:19.561971599 -0600
+@@ -440,7 +440,7 @@
+     dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+     mut shown_buf: std.bytes.Bytes, opts: Options, engine: Engine, fcfg: WalkFileCfg, trust_short_eof: bool, frag_bytes: [u8],
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+-) -> WalkFileStep needs { std.os.Libc } {
++) -> WalkFileStep needs { std.os.Libc, MallowBgrep } {
+     let nr: bool = false
+     par_walked_step_in(dir, names, off, len, mut shown_buf, opts, engine, fcfg, trust_short_eof, frag_bytes, mut scratch, mut out, mut ctx, mut log, mut nr)
+ }
+@@ -450,7 +450,7 @@
+     mut shown_buf: std.bytes.Bytes, opts: Options, engine: Engine, fcfg: WalkFileCfg, trust_short_eof: bool, frag_bytes: [u8],
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+     mut non_replayable: bool,
+-) -> WalkFileStep needs { std.os.Libc } {
++) -> WalkFileStep needs { std.os.Libc, MallowBgrep } {
+     if is_par_direct_step(opts, fcfg) {
+         let policy = read_policy(opts)
+         policy.expect_reg = fcfg.expect_reg
+@@ -606,7 +606,7 @@
+ priv fn try_inline_batch(
+     dir: std.os.DirFd, dir_rel: [u8], fb: FileBatch, move init_out: std.bytes.Bytes,
+     run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken, mut w: SortedWorker,
+-) -> InlineBatch needs { std.os.Libc, std.tasks.Tasks } {
++) -> InlineBatch needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } {
+     if run.opts.mode is .Files { return .Bail }
+     let cfg: WalkRunCfg = pool.cfg
+     let shape: Shape = file_shape(run.opts)
+@@ -743,7 +743,7 @@
+ priv fn process_sorted_dir(
+     move dt: DirTask, move init_out: std.bytes.Bytes, root_dir: std.os.DirFd, root_path: [u8],
+     run: SortedRun, rules: SortedRules, pool: SortedPool, tok: std.tasks.CancelToken, mut w: SortedWorker,
+-) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } {
++) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } {
+     let DirTask { dir_id, depth: dt_depth, rel, path_cstr, rel_off, dig_id: dt_dig, ancestors: dt_anc_in, inline_ok, .. } = move dt
+     let cfg: WalkRunCfg = pool.cfg
+     let dt_anc: Vec<std.sys.FileId> = move dt_anc_in
+@@ -833,7 +833,7 @@
+ priv fn process_sorted_files(
+     move ft: FileTask, move init_out: std.bytes.Bytes, dref: SortedDirRef, root_dir: std.os.DirFd,
+     run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken, mut w: SortedWorker,
+-) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
++) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, MallowBgrep } {
+     let FileTask { dir_id, dfs_key, step_idx, batch_idx, at, names, spans, reserved, .. } = move ft
+     let out: std.bytes.Bytes = move init_out
+     out.clear()
+@@ -913,7 +913,7 @@
+ priv fn search_sorted_batch(
+     bdir: std.os.DirFd, move job: SortedBatchJob, dir_rel: [u8], run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken,
+     mut w: SortedWorker,
+-) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
++) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, MallowBgrep } {
+     let SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: init_out } = move job
+     let cfg: WalkRunCfg = pool.cfg
+     let out: std.bytes.Bytes = move init_out
+@@ -995,7 +995,7 @@
+ 
+ priv fn run_sorted_worker(
+     root_dir: std.os.DirFd, root_path: [u8], run: SortedRun, rules: SortedRules, pool: SortedPool, tok: std.tasks.CancelToken,
+-) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } {
++) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } {
+     let cfg: WalkRunCfg = pool.cfg
+     let w: SortedWorker = SortedWorker {
+         list: SortedListBufs { dent: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), spans: [] },
+diff -ruN '--exclude=mallow' a/apps/bgrep/walk/par_sched.blood b/apps/bgrep/walk/par_sched.blood
+--- a/apps/bgrep/walk/par_sched.blood	2026-12-30 22:36:40.885767932 -0600
++++ b/apps/bgrep/walk/par_sched.blood	2027-01-01 17:22:19.562038959 -0600
+@@ -7,7 +7,7 @@
+     root_path: [u8], prefix_mode: RootPrefix, global_ignore: Option<str>, excludes: [walk.Glob],
+     opts: Options, engine: Engine, color: bool, workers: u64, raw_caps: ReorderCaps,
+     sink_mode: SinkMode, mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     par_search_dir_inner(root_path, prefix_mode, global_ignore, excludes, opts, engine, color, workers, raw_caps, sink_mode, b"", mut totals, mut sink, mut ctx)?
+ }
+ 
+@@ -15,7 +15,7 @@
+     root_path: [u8], prefix_mode: RootPrefix, global_ignore: Option<str>, excludes: [walk.Glob],
+     opts: Options, engine: Engine, color: bool, workers: u64, raw_caps: ReorderCaps,
+     sink_mode: SinkMode, frag_bytes: [u8], mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     if opts.max_depth is .Some(md) && md == 0 {
+         return ParDirOutcome { matched: false, had_error: false, peak_buffered_bytes: 0 }
+     }
+@@ -511,7 +511,7 @@
+     pool: LeanPool, thresh: u64, mut local_stack: Vec<LeanWork>,
+     mut shown_buf: std.bytes.Bytes, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+     mut ctx: Ctx, mut log: FragmentLog, mut totals: Totals, mut matched: bool, mut had_error: bool,
+-) needs { std.os.Libc } {
++) needs { std.os.Libc, MallowBgrep } {
+     let shape: Shape = cfg.shape
+     let fcfg: WalkFileCfg = WalkFileCfg { color: cfg.color, shape, early_64k: cfg.early_64k, sink_mode: .Buffer }
+     format_shown_dir_into(mut shown_buf, cfg.shown_prefix, dctx.rel)
+@@ -574,7 +574,7 @@
+     }
+ }
+ 
+-priv fn run_lean_worker(cfg: LeanWalkCfg, dig_mx: std.sync.Mutex<walk.DigBank>, pool: LeanPool) -> LeanWorkerRes needs { std.os.Libc, walk.DarwinBulkSys } {
++priv fn run_lean_worker(cfg: LeanWalkCfg, dig_mx: std.sync.Mutex<walk.DigBank>, pool: LeanPool) -> LeanWorkerRes needs { std.os.Libc, walk.DarwinBulkSys, MallowBgrep } {
+     let dent_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+     let names: std.bytes.Bytes = std.bytes.Bytes.new()
+     let spans: Vec<walk.RawDirItem> = []
+@@ -752,7 +752,7 @@
+     root_path: [u8], shown_prefix: [u8], root_ig: walk.RootIgnore, move root_dig: walk.DirIgnore,
+     opts: Options, engine: Engine, color: bool, workers: u64, flush_cap: u64, sink_mode: SinkMode,
+     init_had_error: bool, mut totals: Totals, mut sink: std.bytes.Bytes,
+-) -> ParDirOutcome needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     let shape: Shape = file_shape(opts)
+     let cfg: LeanWalkCfg = LeanWalkCfg {
+         opts, engine, color, shape, early_64k: is_early_stream(opts, shape),
+@@ -807,7 +807,7 @@
+     root_path: [u8], prefix_mode: RootPrefix, global_ignore: Option<str>, excludes: [walk.Glob],
+     opts: Options, engine: Engine, color: bool, workers: u64, sink_mode: SinkMode, frag_bytes: [u8],
+     mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     par_search_dir_inner(root_path, prefix_mode, global_ignore, excludes, opts, engine, color, workers, default_reorder_caps(), sink_mode, frag_bytes, mut totals, mut sink, mut ctx)?
+ }
+ 
+@@ -816,6 +816,6 @@
+     root_path: [u8], prefix_mode: RootPrefix, global_ignore: Option<str>, excludes: [walk.Glob],
+     opts: Options, engine: Engine, color: bool, workers: u64, sink_mode: SinkMode,
+     mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     par_search_dir_with_caps(root_path, prefix_mode, global_ignore, excludes, opts, engine, color, workers, default_reorder_caps(), sink_mode, mut totals, mut sink, mut ctx)?
+ }
+diff -ruN '--exclude=mallow' a/apps/bgrep/walk/seq.blood b/apps/bgrep/walk/seq.blood
+--- a/apps/bgrep/walk/seq.blood	2026-12-30 22:36:40.885767932 -0600
++++ b/apps/bgrep/walk/seq.blood	2027-01-01 17:22:19.562092009 -0600
+@@ -20,7 +20,7 @@
+     dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+     shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg,
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx,
+-) -> Result<FileHit, i32> needs { std.os.Libc } {
++) -> Result<FileHit, i32> needs { std.os.Libc, MallowBgrep } {
+     try {
+         let fd: std.os.Fd = dir.open_file_at_in(names, off, len)?
+         defer std.os.close_quiet(move fd)
+@@ -67,7 +67,7 @@
+     dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+     shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+-) -> WalkLoaded needs { std.os.Libc } {
++) -> WalkLoaded needs { std.os.Libc, MallowBgrep } {
+     let learn: bool = false
+     let existing_pos: u64 = 0
+     if opts.fragments is .Some(c) {
+@@ -160,7 +160,7 @@
+     shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+     move hfd: std.os.Fd, size: u64, key: Option<FragmentKey>, existing_pos: u64,
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+-) -> Result<FileHit, i32> needs { std.os.Libc } {
++) -> Result<FileHit, i32> needs { std.os.Libc, MallowBgrep } {
+     defer std.os.close_quiet(move hfd)
+     let paint: Paint = make_paint(shown, opts, fcfg.color, fcfg.shape)
+     let acc: FragmentAccum = if key is .Some(_) {
+@@ -181,7 +181,7 @@
+     dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+     shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+-) -> WalkFileStep needs { std.os.Libc } {
++) -> WalkFileStep needs { std.os.Libc, MallowBgrep } {
+     if fcfg.shape is .Context { Ctx.begin_file(mut ctx) }
+     // `-z`: a compressed file (by case-insensitive suffix, or by magic in its first bytes) decodes
+     // into the same streaming search every walker already shares. A tool-only format runs its tool
+@@ -249,7 +249,7 @@
+     dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+     mut shown_buf: std.bytes.Bytes, opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+-) -> Result<FileHit, i32> needs { std.os.Libc } {
++) -> Result<FileHit, i32> needs { std.os.Libc, MallowBgrep } {
+     let step: WalkFileStep = if !opts.search_zip && !opts.null_data && !fcfg.early_64k && is_direct_human(opts, fcfg.color, fcfg.shape) {
+         match load_walked_in_dir(dir, names, off, len, shown_buf.view_of(), opts, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log) {
+             .Whole => {
+@@ -388,7 +388,7 @@
+     move root_dig: walk.DirIgnore, root_errors: [str], move root_names: std.bytes.Bytes, move root_spans: Vec<walk.RawDirItem>,
+     excludes: [walk.Glob], opts: Options, engine: Engine, scfg: SeqCfg, frag_bytes: [u8],
+     mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     let matched: bool = false
+     let had_error: bool = false
+     for bad in root_errors { had_error = true; if !opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+diff -ruN '--exclude=mallow' a/apps/bgrep/walk/unsorted.blood b/apps/bgrep/walk/unsorted.blood
+--- a/apps/bgrep/walk/unsorted.blood	2026-12-30 22:36:40.885767932 -0600
++++ b/apps/bgrep/walk/unsorted.blood	2027-01-01 17:22:19.562154298 -0600
+@@ -237,7 +237,7 @@
+     dir: std.os.DirFd, buf: std.bytes.Bytes, at: UnsortedSpan, expect_reg: bool,
+     shown_prefix: [u8], parent_rel: [u8], need_path: bool,
+     files: UnsortedFiles, pool: UnsortedPool, mut ub: UnsortedBuf,
+-) -> bool needs { std.os.Libc, std.sys.Stdio } {
++) -> bool needs { std.os.Libc, std.sys.Stdio, MallowBgrep } {
+     if files.opts.mode is .Files {
+         if !files.opts.quiet { push_path(mut ub.out, ub.shown.view_of(), files.opts, files.fcfg.color) }
+         ub.matched = true
+@@ -352,7 +352,7 @@
+ priv fn run_unsorted_file_spans(
+     dir: std.os.DirFd, names: std.bytes.Bytes, spans: [walk.RawDirItem], rng: UnsortedRange,
+     shown_prefix: [u8], parent_rel: [u8], need_path: bool, files: UnsortedFiles, pool: UnsortedPool, mut ub: UnsortedBuf,
+-) needs { std.os.Libc, std.sys.Stdio } {
++) needs { std.os.Libc, std.sys.Stdio, MallowBgrep } {
+     let base_len: u64 = 0
+     if need_path {
+         format_shown_dir_into(mut ub.shown, shown_prefix, parent_rel)
+@@ -420,7 +420,7 @@
+ priv fn run_unsorted_worker(
+     dig_mx: std.sync.Mutex<walk.DigBank>, roots: [UnsortedRoot], wcfg: UnsortedWalk, pc: UnsortedPoolCfg,
+     pool: UnsortedPool,
+-) -> UnsortedWorkerRes needs { std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
++) -> UnsortedWorkerRes needs { std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys, MallowBgrep } {
+     let shape: Shape = file_shape(wcfg.opts)
+     let fcfg: WalkFileCfg = WalkFileCfg { color: pc.color, shape, early_64k: is_early_stream(wcfg.opts, shape), sink_mode: .Buffer, allow_mmap: wcfg.opts.walk_mmap }
+     let files: UnsortedFiles = UnsortedFiles { opts: wcfg.opts, engine: wcfg.engine, frag_bytes: wcfg.frag_bytes, fcfg, flush_cap: pc.flush_cap, sink_mode: pc.sink_mode }
+@@ -743,7 +743,7 @@
+     dig_mx: std.sync.Mutex<walk.DigBank>, roots: [UnsortedRoot], mut seeds: Vec<UnsortedWork>,
+     init_had_error: bool, wcfg: UnsortedWalk, pc: UnsortedPoolCfg,
+     mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     if seeds.len() == 0 {
+         return ParDirOutcome { matched: false, had_error: init_had_error, peak_buffered_bytes: 0 }
+     }
+@@ -801,7 +801,7 @@
+ pub fn par_walk_unsorted_listed(
+     dig_mx: std.sync.Mutex<walk.DigBank>, move lr: UnsortedListedRoot, wcfg: UnsortedWalk,
+     pc: UnsortedPoolCfg, mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     let UnsortedListedRoot { dir, cstr, shown_prefix, ig, dig, errors, names, spans } = move lr
+     let had_error: bool = false
+     for bad in errors { had_error = true; if !wcfg.opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+@@ -817,7 +817,7 @@
+ pub fn par_walk_unsorted(
+     dig_mx: std.sync.Mutex<walk.DigBank>, root_path: [u8], move wr: UnsortedWalkRoot,
+     wcfg: UnsortedWalk, pc: UnsortedPoolCfg, mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     let UnsortedWalkRoot { shown_prefix, ig, in_repo, errors } = move wr
+     let had_error: bool = false
+     for bad in errors { had_error = true; if !wcfg.opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+@@ -843,7 +843,7 @@
+     root_paths: [std.bytes.Bytes], prefix_mode: RootPrefix, opts: Options, engine: Engine,
+     color: bool, workers: u64, sink_mode: SinkMode,
+     mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> ParDirOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.os.Errno } {
++) -> ParDirOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MallowBgrep } fails { std.os.Errno } {
+     if opts.max_depth is .Some(md) && md == 0 {
+         return ParDirOutcome { matched: false, had_error: false, peak_buffered_bytes: 0 }
+     }
+diff -ruN '--exclude=mallow' a/apps/bgrep/walk/workers.blood b/apps/bgrep/walk/workers.blood
+--- a/apps/bgrep/walk/workers.blood	2026-12-30 22:36:40.885767932 -0600
++++ b/apps/bgrep/walk/workers.blood	2027-01-01 17:22:19.562215308 -0600
+@@ -315,7 +315,7 @@
+     seg: [u8], opts: Options, engine: Engine, stripe_cap: u64, agg_cap: u64, line_prefix: u64,
+     used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>,
+     mut path_buf: std.bytes.Bytes, mut out_buf: std.bytes.Bytes, mut reserved: u64,
+-) -> Result<u64, i32> {
++) -> Result<u64, i32> needs { MallowBgrep } {
+     let n: u64 = seg.len()
+     if n == 0u64 { return .Ok(0u64) }
+     if opts.invert || opts.crlf || !(opts.limit is .None) || opts.line_number {
+@@ -331,7 +331,7 @@
+         return emit_flat_stripe_sub(seg, opts, engine, stripe_cap, agg_cap, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved)
+     }
+     let cr: Result<u64, i32> = try {
+-        .Ok(count_block(seg, opts, engine, .None)?)
++        .Ok(count_block_fast(seg, opts, engine, .None)?)
+     } catch {
+         std.os.Errno { .. } => .Err(COUNT_RANGE_FALLBACK),
+     }
+@@ -417,12 +417,12 @@
+     stripe_cap: u64, agg_cap: u64, line_prefix: u64,
+     used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>,
+     mut path_buf: std.bytes.Bytes, mut out_buf: std.bytes.Bytes, mut reserved: u64,
+-) -> Result<u64, i32> {
++) -> Result<u64, i32> needs { MallowBgrep } {
+     if check_nul && find_nul_range(seg, 0u64, seg.len()) < seg.len() { return .Err(COUNT_RANGE_FALLBACK) }
+     if is_human {
+         return scan_flat_stripe_human(seg, opts, engine, stripe_cap, agg_cap, line_prefix, used_bytes, peak_bytes, mut path_buf, mut out_buf, mut reserved)
+     }
+-    try { .Ok(count_block(seg, opts, engine, .None)?) } catch { std.os.Errno { .. } => .Err(COUNT_RANGE_FALLBACK) }
++    try { .Ok(count_block_fast(seg, opts, engine, .None)?) } catch { std.os.Errno { .. } => .Err(COUNT_RANGE_FALLBACK) }
+ }
+ 
+ /// Executes one line-aligned stripe `[st.start, st.end)` using the caller's reusable `buf` and
+@@ -432,7 +432,7 @@
+     used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+     shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine,
+     mut buf: std.bytes.Bytes, mut path_buf: std.bytes.Bytes,
+-) -> FlatStripeOut needs { std.os.Libc } {
++) -> FlatStripeOut needs { std.os.Libc, MallowBgrep } {
+     let off: u64 = sp.off.to_u64()
+     let len: u64 = sp.len.to_u64()
+     if off > names.len() || len > names.len() - off || st.start > st.end {
+@@ -518,7 +518,7 @@
+     data: [u8], names: std.bytes.Bytes, sp: walk.RawDirItem, st: FlatStripe,
+     used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+     shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine, mut path_buf: std.bytes.Bytes,
+-) -> FlatStripeOut {
++) -> FlatStripeOut needs { MallowBgrep } {
+     let off: u64 = sp.off.to_u64()
+     let len: u64 = sp.len.to_u64()
+     if off > names.len() || len > names.len() - off || st.start > st.end || st.end > data.len() {
+@@ -559,7 +559,7 @@
+     stripes: [FlatStripe], order: [u64], next: std.sync.Atomic<u64>,
+     used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+     shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine,
+-) -> Vec<FlatStripeDone> needs { std.os.Libc } {
++) -> Vec<FlatStripeDone> needs { std.os.Libc, MallowBgrep } {
+     let buf: std.bytes.Bytes = if views.len() == 0u64 { std.bytes.Bytes.with_capacity(CHUNK) } else { std.bytes.Bytes.new() }
+     let path_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if mode is .Human { 256u64 } else { 0u64 })
+     let done: Vec<FlatStripeDone> = Vec.new()
+@@ -592,7 +592,7 @@
+     stripes: [FlatStripe], order: [u64], next: std.sync.Atomic<u64>,
+     used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+     shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine, mut all: Vec<Vec<FlatStripeDone>>,
+-) needs { std.os.Libc, std.tasks.Tasks } {
++) needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } {
+     let rem_w: u64 = if wi >= PAR_MAX_WORKERS { PAR_MAX_WORKERS - 1u64 } else { wi }
+     if rem_w == 0u64 {
+         all.push(flat_stripe_worker_maps(dir, names, kept, views, stripes, order, next, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine))
+@@ -609,7 +609,7 @@
+     stripes: [FlatStripe], order: [u64], next: std.sync.Atomic<u64>,
+     used_bytes: std.sync.Atomic<u64>, peak_bytes: std.sync.Atomic<u64>, agg_cap: u64,
+     shown_prefix: [u8], mode: FlatStripeMode, opts: Options, engine: Engine, mut all: Vec<Vec<FlatStripeDone>>,
+-) needs { std.os.Libc, std.tasks.Tasks } {
++) needs { std.os.Libc, std.tasks.Tasks, MallowBgrep } {
+     fork_flat_stripes_maps(wi, dir, names, kept, [], stripes, order, next, used_bytes, peak_bytes, agg_cap, shown_prefix, mode, opts, engine, mut all)
+ }
+ 
+@@ -646,7 +646,7 @@
+     shown_prefix: [u8], excludes: [walk.Glob], root_ig: walk.RootIgnore, dig: walk.DirIgnore,
+     opts: Options, engine: Engine, cfg: FlatStripeCfg, root_errors: [str],
+     mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> Option<ParDirOutcome> needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno } {
++) -> Option<ParDirOutcome> needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, MallowBgrep } fails { std.os.Errno } {
+     if cfg.sink_mode is .LineFlush { return .None }
+     let shape: Shape = file_shape(opts)
+     let mode: FlatStripeMode = flat_stripe_mode(opts, cfg.color, shape, cfg.workers, spans.len())?

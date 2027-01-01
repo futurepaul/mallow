@@ -185,4 +185,120 @@ def lhsScratch (fp : Nat) : Word → Nat
   | .w32 => fp + 1
   | .w64 => fp + 5
 
+/-! Binary format shared by the object codec and the generated Blood emitter.
+    Prefixed instructions keep their subopcode separate from the prefix.
+    SIMD arithmetic subopcodes are unsigned LEBs, not single bytes. -/
+
+abbrev Bytes := List UInt8
+
+def Section.type : UInt8 := 0x01
+def Section.function : UInt8 := 0x03
+def Section.memory : UInt8 := 0x05
+def Section.global : UInt8 := 0x06
+def Section.export : UInt8 := 0x07
+def Section.code : UInt8 := 0x0a
+def Section.data : UInt8 := 0x0b
+
+def funcType : UInt8 := 0x60
+def emptyBlock : UInt8 := 0x40
+
+def WasmValType.encoding : WasmValType → UInt8
+  | .i32 => 0x7f
+  | .i64 => 0x7e
+  | .f32 => 0x7d
+  | .f64 => 0x7c
+  | .v128 => 0x7b
+
+def Op.unreachable : UInt8 := 0x00
+def Op.nop : UInt8 := 0x01
+def Op.block : UInt8 := 0x02
+def Op.loop : UInt8 := 0x03
+def Op.ifThen : UInt8 := 0x04
+def Op.otherwise : UInt8 := 0x05
+def Op.endBlock : UInt8 := 0x0b
+def Op.br : UInt8 := 0x0c
+def Op.brIf : UInt8 := 0x0d
+def Op.ret : UInt8 := 0x0f
+def Op.call : UInt8 := 0x10
+def Op.drop : UInt8 := 0x1a
+def Op.select : UInt8 := 0x1b
+def Op.localGet : UInt8 := 0x20
+def Op.localSet : UInt8 := 0x21
+def Op.localTee : UInt8 := 0x22
+def Op.globalGet : UInt8 := 0x23
+def Op.globalSet : UInt8 := 0x24
+def Op.i32Const : UInt8 := 0x41
+def Op.i64Const : UInt8 := 0x42
+def Op.f32Const : UInt8 := 0x43
+def Op.f64Const : UInt8 := 0x44
+def Op.misc : UInt8 := 0xfc
+def Op.simd : UInt8 := 0xfd
+def Op.memoryFill : UInt8 := 0x0b
+
+private def iop (w : Word) (b : UInt8) : UInt8 := if w == .w32 then b else b+0x12
+
+private def binCode : Bin → UInt8
+  | .add => 0x6a | .sub => 0x6b | .mul => 0x6c
+  | .and => 0x71 | .or => 0x72 | .xor => 0x73
+  | .shl => 0x74 | .shrS => 0x75 | .shrU => 0x76 | .rotl => 0x77
+
+private def cmpCode : Cmp → UInt8
+  | .eq => 0x46 | .ne => 0x47 | .ltS => 0x48 | .ltU => 0x49
+  | .gtS => 0x4a | .gtU => 0x4b | .leS => 0x4c | .leU => 0x4d
+  | .geS => 0x4e | .geU => 0x4f
+
+def Unary.opcode : Unary → UInt8
+  | .eqz .w32 => 0x45 | .eqz .w64 => 0x50
+  | .wrap => 0xa7
+  | .extend s => if s then 0xac else 0xad
+  | .fp w op =>
+    let code : UInt8 := match op with
+      | .neg => 0x8c | .sqrt => 0x91 | .ceil => 0x8d | .floor => 0x8e | .trunc => 0x8f
+    if w == .w32 then code else code+14
+  | .convert d w sign =>
+    (if d == .w32 then 0xb2 else 0xb7) + (if w == .w32 then 0 else 2) + (if sign then 0 else 1)
+  | .sat d w sign =>
+    (if d == .w32 then 0 else 4) + (if w == .w32 then 0 else 2) + (if sign then 0 else 1)
+  | .count w op => iop w (match op with | .clz => 0x67 | .ctz => 0x68 | .popcnt => 0x69)
+  | .promote => 0xbb
+  | .demote => 0xb6
+  | .reinterpret w toFloat => (if toFloat then 0xbe else 0xbc) + (if w == .w32 then 0 else 1)
+
+private def fop : FBin → UInt8
+  | .add => 0x92 | .sub => 0x93 | .mul => 0x94 | .div => 0x95
+  | .min => 0x96 | .max => 0x97 | .eq => 0x5b | .ne => 0x5c
+  | .lt => 0x5d | .gt => 0x5e | .le => 0x5f | .ge => 0x60
+
+def VecBin.opcode : VecBin → Nat
+  | .and => 78 | .or => 80 | .xor => 81 | .add32 => 174 | .sub32 => 177
+  | .mul32 => 181 | .addF => 228 | .subF => 229 | .mulF => 230 | .divF => 231
+
+def MemOp.opcode : MemOp → UInt8
+  | .load8S => 0x2c | .load8U => 0x2d | .load16S => 0x2e | .load16U => 0x2f
+  | .load32 => 0x28 | .load64 => 0x29 | .loadF => 0x2a | .loadV => 0
+  | .store8 => 0x3a | .store16 => 0x3b | .store32 => 0x36 | .store64 => 0x37
+  | .loadD => 0x2b | .storeD => 0x39
+  | .storeF => 0x38 | .storeV => 11
+
+private def divCode : DivOp → UInt8
+  | .divS => 0x6d | .divU => 0x6e | .remS => 0x6f | .remU => 0x70
+
+
+def Bin.opcode (w : Word) (op : Bin) := iop w (binCode op)
+def DivOp.opcode (w : Word) (op : DivOp) := iop w (divCode op)
+def Cmp.opcode (w : Word) (op : Cmp) := cmpCode op + (if w == .w32 then 0 else 11)
+def FBin.opcode (w : Word) (op : FBin) :=
+  let b := fop op
+  if w == .w32 then b else b + (if b < 0x80 then 6 else 14)
+
+def unaryCode (op : Unary) : Bytes :=
+  match op with
+  | .sat .. => [Op.misc, op.opcode]
+  | _ => [op.opcode]
+
+def memCode (op : MemOp) : Bytes :=
+  match op with
+  | .loadV | .storeV => [Op.simd, op.opcode]
+  | _ => [op.opcode]
+
 end MallowCert.Wasm

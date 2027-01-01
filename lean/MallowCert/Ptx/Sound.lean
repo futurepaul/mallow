@@ -472,43 +472,107 @@ theorem certify_scatter_disjoint {m p} (ok : certify m p) (ordinary : stripProof
     (fun h => by simp [Core.AccessSpace.distinct,h] at ne; exact ne.1)
     (by simp [Core.AccessKind.conflicts_iff,write]) sw tw
 
-/-- Race freedom for row strips uses a single immutable image for both
-    invocations. Mutable loads still range over arbitrary oracle results.
-    This profile has neither workgroup storage nor atomic operations. -/
+/-- Shared accesses in the immutable pass use the same dynamic barrier
+    count and conflict rule as SharedRaceFree. -/
+def CoherentShared (m : PtxModule) (a : Launch) : Prop :=
+  ∀ (c : Nat) (t₁ t₂ : Fin m.threads), c < a.blocks → t₁ ≠ t₂ →
+  ∀ (d₁ d₂ : Oracle) (r₁ r₂ : Regs) (pre₁ pre₂ : List Event) (e₁ e₂ : Event) (post₁ post₂ : List Event),
+    ConsistentReads m (laneInput a c t₁) d₁ 0 0 r₁ → ConsistentReads m (laneInput a c t₂) d₂ 0 0 r₂ →
+    Executes m (laneInput a c t₁) d₁ 0 0 r₁ (pre₁ ++ e₁ :: post₁) →
+    Executes m (laneInput a c t₂) d₂ 0 0 r₂ (pre₂ ++ e₂ :: post₂) →
+    (barriers m pre₁).length = (barriers m pre₂).length →
+  ∀ x y i j w z, SharedAccess e₁ x i w → SharedAccess e₂ y j z → (w = true ∨ z = true) →
+    Apart x i y j ∨ ∃ n k l r, n ≠ k ∧ (n,l) ∈ m.shared ∧ (k,r) ∈ m.shared ∧
+      a.sharedBase n ≤ x ∧ x+i ≤ a.sharedBase n+l ∧ a.sharedBase k ≤ y ∧ y+j ≤ a.sharedBase k+r
+
+/-- All conflicting accesses for a single immutable image, across the
+    entire dispatch range. Mutable loads still have arbitrary results. -/
 def StripFree (m : PtxModule) (p : PtxPolicy) : Prop :=
-  m.shared = [] ∧ (∀ op d addr args, PtxInsn.atom op d addr args ∉ m.code) ∧
+  (∀ op d addr args, PtxInsn.atom op d addr args ∉ m.code) ∧
   ∀ (a : Launch), launchOK p a →
-  ∀ (c₁ c₂ : Nat) (t₁ t₂ : Fin m.threads), c₁ < a.blocks → c₂ < a.blocks → (c₁,t₁) ≠ (c₂,t₂) →
+    (∀ name size, (name,size) ∈ m.shared →
+      a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
+  CoherentShared m a ∧
+  (∀ (c₁ c₂ : Nat) (t₁ t₂ : Fin m.threads), c₁ < a.blocks → c₂ < a.blocks → (c₁,t₁) ≠ (c₂,t₂) →
   ∀ (d₁ d₂ : Oracle) (r₁ r₂ : Regs) (es₁ es₂ : List Event),
     ConsistentReads m (laneInput a c₁ t₁) d₁ 0 0 r₁ → ConsistentReads m (laneInput a c₂ t₂) d₂ 0 0 r₂ →
     Executes m (laneInput a c₁ t₁) d₁ 0 0 r₁ es₁ → Executes m (laneInput a c₂ t₂) d₂ 0 0 r₂ es₂ →
   ∀ sp₁ sp₂ x₁ x₂ ty₁ ty₂ w₁ w₂,
     .access sp₁ x₁ ty₁ w₁ ∈ es₁ → .access sp₂ x₂ ty₂ w₂ ∈ es₂ →
-    sp₁ ≠ .shared → sp₂ ≠ .shared → (w₁ = true ∨ w₂ = true) → Apart x₁ ty₁.bytes x₂ ty₂.bytes
+    sp₁ ≠ .shared → sp₂ ≠ .shared → (w₁ = true ∨ w₂ = true) → Apart x₁ ty₁.bytes x₂ ty₂.bytes)
 
 theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
-  simp only [stripProof,Bool.and_eq_true,beq_iff_eq,Option.any_eq_true,List.isEmpty_iff,
+  simp only [stripProof,Bool.and_eq_true,decide_eq_true_eq,Option.any_eq_true,List.isEmpty_iff,
     Option.isSome_iff_exists,List.all_eq_true] at ok
-  obtain ⟨⟨⟨size,empty⟩,ordinary⟩,rep,hgo,⟨back,plan,hout⟩,⟨strip,k⟩,_,all⟩ := ok
-  refine ⟨empty,fun op d addr args mem => ?_,?_⟩
+  obtain ⟨⟨size,ordinary⟩,rep,hgo,⟨back,plan,hout⟩,groups⟩ := ok
+  refine ⟨fun op d addr args mem => ?_,?_⟩
   · have := ordinary (.atom op d addr args) (by simpa using mem)
     contradiction
-  intro a launch c d u v cu cv ne d₁ d₂ r₁ r₂ xs ys coherent₁ coherent₂ rx ry sp sq x y i j w z ex ey gx gy conflict
+  intro a launch shared
+  have apart {sp : AccessSpace} {c d} {u v : Fin m.threads}
+      (cu : c < a.blocks) (cv : d < a.blocks) (ne : sp.distinct (c,u.val) (d,v.val))
+      {x y i j w z} (conflict : w = true ∨ z = true) (pos : 0 < i) (pos' : 0 < j)
+      (s : ∃ s ∈ rep.sites, s.hits (laneInput a c u) sp (.ofWrite w) x i)
+      (t : ∃ t ∈ rep.sites, t.hits (laneInput a d v) sp (.ofWrite z) y j) :
+      Apart x i y j := by
+    obtain ⟨s,ms,ss,ks,ws,g,ρ,ps,es⟩ := s
+    obtain ⟨t,mt,st,kt,wt,g',ρ',pt,et⟩ := t
+    have conf : s.kind.conflicts t.kind := by
+      rw [ks,kt,AccessKind.conflicts_iff]
+      simpa [AccessKind.ofWrite] using conflict
+    have group := Core.RaceFree.groups_sound groups ms mt (ss.trans st.symm) conf
+    rw [es,et,← ws,← wt]
+    have grid := grid_small launch
+    apply coherentGroup_sound (u := {laneInput a c u with ghosts := g, rounds := ρ})
+      (v := {laneInput a d v with ghosts := g', rounds := ρ'}) group
+      (by simp [ms]) (by simp [mt,st,ss])
+      ⟨atCompile_sound _,Nat.lt_of_lt_of_le cu grid,u.isLt,Nat.le_refl _,by dsimp; omega⟩
+      ⟨atCompile_sound _,Nat.lt_of_lt_of_le cv grid,v.isLt,Nat.le_refl _,by dsimp; omega⟩
+      rfl ps pt (AccessSpace.ne ne) _ conf (by omega) (by omega)
+    intro h
+    rw [ss] at h
+    simp [AccessSpace.distinct,h] at ne
+    exact ne.1
   have logs (g) (t : Fin m.threads) (hc : g < a.blocks) (data r es)
       (consistent : ConsistentReads m (laneInput a g t) data 0 0 r)
-      (run : Executes m (laneInput a g t) data 0 0 r es) {e} (mem : e ∈ es) :
-      ∃ phase, Logged rep.sites m (laneInput a g t) phase e := by
-    have valid : Valid m p (laneInput a g t) :=
-      ⟨launch,hc,t.isLt,by omega,by simp [empty]⟩
-    obtain ⟨events,ran,_,logged,_⟩ := check_sound ⟨rep.sites,true⟩ m p _ _ hgo valid
+      (run : Executes m (laneInput a g t) data 0 0 r es) :
+      ∀ pre e post, es = pre ++ e :: post →
+        Logged rep.sites m (laneInput a g t) (plan.label m (laneInput a g t) (barriers m pre).length) e := by
+    have valid : Valid m p (laneInput a g t) := ⟨launch,hc,t.isLt,size,shared⟩
+    obtain ⟨events,ran,_,logged,schedule⟩ := check_sound ⟨rep.sites,true⟩ m p _ _ hgo valid
       (data := data) (r := r) (k := 0) (again := ⟨fun _ => [],fun _ _ => []⟩)
       (goal := plan.eval (laneInput a g t) fun _ _ => [])
       (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,back,hout])
       (fun _ => consistent)
-    obtain ⟨pre,post,eq⟩ := List.append_of_mem mem
-    exact ⟨_,logged pre e post ((executes_unique ran run).trans eq)⟩
-  obtain ⟨_,lx⟩ := logs c u cu _ _ _ coherent₁ rx ex
-  obtain ⟨_,ly⟩ := logs d v cv _ _ _ coherent₂ ry ey
+    rw [executes_unique run ran]
+    intro pre e post eq
+    have pref : ((plan.eval (laneInput a g t) fun _ _ => []).filter (barrier m)).take
+        (barriers m pre).length = barriers m pre := by
+      rw [← schedule,eq]
+      simp [syncs,barriers]
+    simpa only [Schedule.label,pref,phaseAfter] using logged pre e post eq
+  constructor
+  · intro c u v hc ne d₁ d₂ r₁ r₂ pre pre' e e' post post' coherent₁ coherent₂ rx ry count x y i j w z ex ey conflict
+    obtain ⟨pos,lx⟩ := shared_log (logs c u hc _ _ _ coherent₁ rx _ _ _ rfl) ex
+    obtain ⟨pos',ly⟩ := shared_log (logs c v hc _ _ _ coherent₂ ry _ _ _ rfl) ey
+    rw [← count,Schedule.label_common (u := laneInput a c v) (v := laneInput a c u) rfl] at ly
+    simp only [LoggedAccess,show (Space.shared == Space.shared) = true from rfl,↓reduceIte,laneInput] at lx ly
+    obtain ⟨n,l,hn,bx,fx,lx⟩ := lx
+    obtain ⟨k,r,hk,by_,fy,ly⟩ := ly
+    by_cases eq : n = k
+    · subst k
+      have dis := apart (sp := .shared n (plan.label m (laneInput a c u) (barriers m pre).length))
+        (u := u) (v := v) hc hc ⟨rfl,fun h => ne (Fin.ext h)⟩ conflict pos pos' lx ly
+      left
+      unfold Apart at *
+      omega
+    · exact .inr ⟨n,k,l,r,eq,hn,hk,bx,fx,by_,fy⟩
+
+  intro c d u v cu cv ne d₁ d₂ r₁ r₂ xs ys coherent₁ coherent₂ rx ry sp sq x y i j w z ex ey gx gy conflict
+  obtain ⟨pre,post,ex⟩ := List.append_of_mem ex
+  obtain ⟨pre',post',ey⟩ := List.append_of_mem ey
+  have lx := logs c u cu _ _ _ coherent₁ rx _ _ _ ex
+  have ly := logs d v cv _ _ _ coherent₂ ry _ _ _ ey
   have ng {s : Space} (h : s ≠ .shared) : (s == .shared) = false := by
     cases s <;> first | rfl | contradiction
   simp only [Logged,LoggedAccess,ng gx,ng gy,Bool.false_eq_true,↓reduceIte,laneInput] at lx ly
@@ -518,15 +582,9 @@ theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
   by_cases same : n = k
   · subst k
     have hw := wr.elim id id
-    obtain ⟨s,ms,_,_,ws,g,ρ,ps,es⟩ := lx hw
-    obtain ⟨t,mt,_,_,wt,g',ρ',pt,et⟩ := ly hw
-    have gc : c < 2^32 := by have := grid_small launch; omega
-    have gd : d < 2^32 := by have := grid_small launch; omega
-    obtain ⟨is,_,os⟩ := Strip.check_sound (all s ms) ps gc
-    obtain ⟨it,_,ot⟩ := Strip.check_sound (all t mt) pt gd
-    have dis := Strip.unique os ot rfl gc gd (size ▸ u.isLt) (size ▸ v.isLt)
-      (fun eq => ne (by simpa [Fin.ext_iff] using eq))
-    rw [← es,← et] at dis
+    have pos (t : PtxType) : 0 < t.bytes := by cases t <;> decide
+    have dis := apart (sp := .global n) (u := u) (v := v) cu cv
+      (fun eq => ne (by simpa [Fin.ext_iff] using eq)) conflict (pos i) (pos j) (lx hw) (ly hw)
     unfold Apart at *
     omega
   · have lay : layout a.buffers := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp launch).1).1 |>
@@ -535,7 +593,7 @@ theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
     unfold Apart
     omega
 
-/-- Immutable row strips are checked for all launches with coherent reads.
+/-- Immutable layouts are checked for all launches with coherent reads.
     Otherwise every launch of up to three groups is race-free or each live
     global PC and shared array/epoch/kind has a legal race-free witness.
     In both ordinary cases `certify_scatter_disjoint` additionally requires

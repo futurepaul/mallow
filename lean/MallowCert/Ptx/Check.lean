@@ -326,12 +326,17 @@ theorem runtimeStep_sound {u path bound step} (h : Holds u path) (ok : runtimeSt
   have := test_true hb
   omega
 
+/-- A dominating comparison on a runtime limit is a bound on every
+    iteration that still uses that symbolic value. A fresh loop snapshot
+    cannot inherit a comparison about an overwritten register. -/
 def strideOK (p : PtxPolicy) (path : Path) (i step : Term) :=
   (p.buffers.any fun b =>
     (path.contains (.bin .lt i (.len b.name)) || path.contains (.bin .lt i (.low (.len b.name)))) &&
     stepOK path step (2^32 - b.maxCount)) ||
   path.any fun t => match t with
-    | .bin .lt j bound => i == j && (stepOK path step (2^32 - bound.ceiling) || runtimeStep path bound step)
+    | .bin .lt j bound => i == j && (stepOK path step (2^32 - bound.ceiling) ||
+        runtimeStep path bound step ||
+        (factual path bound).any fun n => stepOK path step (2^32 - n))
     | _ => false
 
 theorem stride_sound {m p u path i step} (v : Valid m p u) (h : Holds u path)
@@ -348,6 +353,12 @@ theorem stride_sound {m p u path i step} (v : Valid m p u) (h : Holds u path)
     simp only [Bool.and_eq_true,beq_iff_eq] at hg
     obtain ⟨rfl,hs⟩ := hg
     have lt : i.val u < bound.val u := test_true (h _ ht)
+    rcases Bool.or_eq_true_iff.mp hs with hs|hs
+    case inr =>
+      obtain ⟨n,hn,ok⟩ := (Option.any_eq_true ..).mp hs
+      have := factual_sound h bound n hn
+      have := step_sound h ok
+      omega
     rcases Bool.or_eq_true_iff.mp hs with hs|hs
     case inr =>
       have := runtimeStep_sound h hs

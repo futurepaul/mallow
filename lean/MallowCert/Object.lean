@@ -1,4 +1,5 @@
 import MallowCert.Wire
+import MallowCert.X86.EncodeSound
 import MallowCert.X86.Policy
 import MallowCert.X86.Chunks
 import MallowCert.X86.CtSound
@@ -28,20 +29,6 @@ private def vr := VecOperand.number
 private def cc : Cond → UInt8
   | .ltU => 2 | .geU => 3 | .eq => 4 | .ne => 5 | .leU => 6 | .gtU => 7
   | .sign => 8 | .notSign => 9 | .ltS => 12 | .geS => 13 | .leS => 14 | .gtS => 15
-
-inductive Target where
-  | global (rid : Nat)
-  | callee (id : Nat)
-
-structure Fixup where
-  offset : Nat
-  target : Target
-  addend : Int
-
-structure Encoding where
-  bytes : ByteArray
-  fixup : Option Fixup := none
-  branch : Option Nat := none
 
 private def literal (xs : Array UInt8) : Encoding := { bytes := ⟨xs⟩ }
 
@@ -601,18 +588,36 @@ structure Layout where
   offsets : Array Nat
   fixups : Array Fixup
 
-def encodeProc (p : WireMachProc) : Option Layout := do
+private def inverseIndex := Inverse.buildIndex encodeMachInsnBytes
+
+def decodeMachInsn := Inverse.decode encodeMachInsnBytes inverseIndex
+
+def checkedEncode := checked encodeMachInsnBytes inverseIndex
+
+/-- Collision safety of every instruction that can enter a procedure.
+    Local branch targets are still symbolic in this first pass. -/
+theorem encode_eq_imp_step_eq {sp₁ sp₂ i₁ i₂ e₁ e₂}
+    (h₁ : checkedEncode sp₁ i₁ = some e₁) (h₂ : checkedEncode sp₂ i₂ = some e₂)
+    (bytes : e₁.bytes = e₂.bytes) (fixup : e₁.fixup = e₂.fixup)
+    (target : e₁.branch = e₂.branch) (annotations : annotation sp₁ i₁ = annotation sp₂ i₂) :
+    ∀ s n name, stepInsn i₁ s n name = stepInsn i₂ s n name :=
+  checked_collision h₁ h₂ bytes fixup target annotations
+
+private def frame (p : WireMachProc) (pc : Nat) : Option Encoding := do
+  let ins ← p.insns[pc]?
+  let inv ← p.cert.invs[pc]?
+  let e ← checkedEncode inv.spDelta ins
+  guard (e.bytes.size ≤ match ins with | .stackZero .. => 19 | _ => 15)
+  return e
+
+def assemble (frames : List Encoding) : Option Layout := do
   let mut bytes := ByteArray.empty
   let mut offsets := #[0]
   let mut branches := #[]
   let mut fixups := #[]
-  for pc in [:p.insns.size] do
-    let ins ← p.insns[pc]?
-    let inv ← p.cert.invs[pc]?
-    let e ← encodeMachInsnBytes inv.spDelta ins
+  for e in frames do
     let start := bytes.size
-    let maxSize := match ins with | .stackZero .. => 19 | _ => 15
-    guard (e.bytes.size ≤ maxSize && start + e.bytes.size ≤ 2147483647)
+    guard (start + e.bytes.size ≤ 2147483647)
     bytes := bytes ++ e.bytes
     offsets := offsets.push bytes.size
     if let some t := e.branch then branches := branches.push (bytes.size, t)
@@ -631,6 +636,41 @@ def encodeProc (p : WireMachProc) : Option Layout := do
       if h : i < bytes.size then bytes := bytes.set i (delta >>> (8*j).toUInt64).toUInt8
       else failure
   return ⟨bytes, offsets, fixups⟩
+
+def encodeProc (p : WireMachProc) : Option Layout :=
+  ((List.range p.insns.size).mapM (frame p)).bind assemble
+
+private theorem frame_at {f : Nat → Option Encoding} {pcs es} {pc k : Nat}
+    (h : List.mapM f pcs = some es) (atPC : pcs[k]? = some pc) :
+    ∃ e, es[k]? = some e ∧ f pc = some e := by
+  induction pcs generalizing es k with
+  | nil => simp at atPC
+  | cons a xs ih =>
+    simp only [List.mapM_cons,bind,Option.bind_eq_some_iff] at h
+    obtain ⟨b,hb,bs,hbs,h⟩ := h
+    cases Option.some.inj h
+    cases k with
+    | zero => cases Option.some.inj atPC; exact ⟨_,rfl,hb⟩
+    | succ k => exact ih (es := bs) (k := k) hbs atPC
+
+/-- These are the actual frames passed to layout and branch patching.
+    Recover an equivalent instruction for every PC in the wire body. -/
+theorem encodeProc_sound {p : WireMachProc} {layout} (ok : encodeProc p = some layout) :
+    ∃ frames, assemble frames = some layout ∧
+      ∀ (pc : Nat) i, p.insns[pc]? = some i →
+        ∃ (inv : AbsState) (e : Encoding) (j : MachInsn), p.cert.invs[pc]? = some inv ∧ frames[pc]? = some e ∧
+          checkedEncode inv.spDelta i = some e ∧ encodeMachInsnBytes inv.spDelta i = some e ∧
+          decodeMachInsn (annotation inv.spDelta i) e = some j ∧ aliases i j ∧
+          ∀ s n name, stepInsn i s n name = stepInsn j s n name := by
+  obtain ⟨frames,got,layout⟩ := Option.bind_eq_some_iff.mp ok
+  refine ⟨frames,layout,fun pc i hi => ?_⟩
+  have lt := (Array.getElem?_eq_some_iff.mp hi).choose
+  obtain ⟨e,he,frameOk⟩ := frame_at (k := pc) (pc := pc) got (by simp [lt])
+  simp only [frame,hi,bind,Option.bind_eq_some_iff,Option.some.injEq] at frameOk
+  obtain ⟨_,rfl,inv,hv,e',check,_,_,eq⟩ := frameOk
+  cases Option.some.inj eq
+  obtain ⟨raw,j,invj,alias,step⟩ := checked_sound check
+  exact ⟨inv,e,j,hv,he,check,raw,invj,alias,step⟩
 
 end X86
 
@@ -932,6 +972,21 @@ def ProcCorrespondence (m : WireMachModule) (elf : ByteArray) (t : Plan) (b : Wi
     partBytes m t pos e = some (elf.extract (640 + pos.text) (640 + pos.text + e.bytes.size),
       elf.extract (t.relaOffset + pos.rela) (t.relaOffset + pos.rela + pos.relaSize))
 
+/-- Specialize the inverse check to the first-pass bytes at any
+    certified PC, so the collision theorem applies to corresponding ELF bodies. -/
+theorem ProcCorrespondence.checked {m elf t b} (ok : ProcCorrespondence m elf t b)
+    {pc : Nat} {i : MachInsn} {inv : AbsState} {e : X86.Encoding}
+    (hi : b.insns[pc]? = some i) (hinv : b.cert.invs[pc]? = some inv)
+    (raw : X86.encodeMachInsnBytes inv.spDelta i = some e) : X86.checkedEncode inv.spDelta i = some e := by
+  obtain ⟨_,_,_,h,_⟩ := ok.2
+  obtain ⟨_,_,frames⟩ := X86.encodeProc_sound h
+  obtain ⟨_,_,_,hi',_,chk,raw',_⟩ := frames pc i hi
+  rw [hinv] at hi'
+  cases Option.some.inj hi'
+  rw [raw] at raw'
+  cases Option.some.inj raw'
+  exact chk
+
 /-- The section table is exactly the canonical one. The plan fixes every
     symbol, including local-first order, binding, visibility, size and name.
     The procedure slices partition the text and relocation payloads by the
@@ -1121,7 +1176,7 @@ def explain (p : PublicPolicy) (m : WireMachModule) (elf : ByteArray) : String :
       for i in [:b.insns.size] do
         if let some ins := b.insns[i]? then
           if let some inv := b.cert.invs[i]? then
-            if (encodeMachInsnBytes inv.spDelta ins).isNone then
+            if (checkedEncode inv.spDelta ins).isNone then
               return s!"proc '{b.name}', PC {i}: instruction has no canonical encoding"
       return s!"proc '{b.name}': invalid branch or instruction layout"
   let some t := plan p m ps | return "symbol, global or relocation plan conflicts with policy"

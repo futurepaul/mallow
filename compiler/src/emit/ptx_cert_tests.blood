@@ -2006,3 +2006,67 @@ priv fn warp_rejected(source: str, code: str, reason: str) needs { mallow.verify
         assert false
     }
 }
+
+test "PTX loop steps use the dominating bound on the same value" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+        target ptx;
+        gpu proc stride(n: u32, other: u32) workgroup(32) {
+          if n > 4294967264 { return; }
+          lease i: u32 = local_id.x;
+          while i < n { i += 32; }
+        }
+        """
+        let _ = llm_checked(src, true)
+        let _ = llm_checked(src.replace("4294967264", "4294967265"), false)
+        let _ = llm_checked(src.replace("n > 4294967264", "other > 4294967264"), false)
+        let _ = llm_checked(src.replace("if n > 4294967264 { return; }", ""), false)
+    }
+}
+
+test "PTX packed tiles recover the group and lane under immutable reads" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+        target ptx;
+        gpu proc tiles(cfg: buffer<u32>, a: mut buffer<f32>, b: mut buffer<f32>, c: mut buffer<f32>,
+                       per: u32, base: u32, stride: u32, d: u32) workgroup(128) {
+          shared scratch: [f32; 128];
+          lease tid: u32 = local_id.x;
+          if per == 0 { return; }
+          lease q: u32 = group_id.x / per;
+          lease r: u32 = group_id.x - q * per;
+          lease zero: u32 = 0;
+          if u64(zero) >= cfg.len { return; }
+          lease pos: u32 = cfg[zero] + q;
+          scratch[tid] = 1.0;
+          barrier();
+          lease x: f32 = scratch[0];
+          lease i: u32 = ((r - base) << 7) + tid;
+          lease j: u32 = (((((i >> 6) * (stride >> 2) + (pos >> 2)) << 6) + (i & 63)) << 2) + (pos & 3);
+          if stride > 3 && stride <= 65536 && (stride & 3) == 0 && pos < stride && r - base < 512 && u64(j) < a.len {
+            a[j] = x;
+          }
+          if tid < d && d <= 128 {
+            lease k: u32 = (((((r - base) * stride + (pos - (pos & 31))) * (d >> 2)) + ((tid >> 2) << 5) + (pos & 31)) << 2) + (tid & 3);
+            if stride <= 65536 && (stride & 31) == 0 && (d & 3) == 0 && pos < stride && r - base < 512 && u64(k) < b.len {
+              b[k] = x;
+            }
+            lease l: u32 = (q * base + r) * d + tid;
+            if q < 65536 && base <= 512 && r < base && u64(l) < c.len { c[l] = x; }
+          }
+        }
+        """
+        let _ = llm_checked(src, true)
+        let full_tile = src.replace("(stride & 3) == 0", "(pos >> 2) < (stride >> 2)")
+        let _ = llm_checked(full_tile, true)
+        let _ = llm_checked(full_tile.replace("(pos >> 2) <", "(pos >> 2) <="), false)
+        for missing in ["stride > 3 && ", "pos < stride && ", "stride <= 65536 && ", "(stride & 3) == 0 && ",
+                        "r - base < 512 && ", "(stride & 31) == 0 && ", "(d & 3) == 0 && ", "r < base && ",
+                        "q < 65536 && ", "barrier();"] {
+            let _ = llm_checked(src.replace(missing, ""), false)
+        }
+        let _ = llm_checked(src.replace("cfg: buffer", "cfg: mut buffer"), false)
+        let _ = llm_checked(src.replace("zero: u32 = 0", "zero: u32 = group_id.x"), false)
+        let _ = llm_checked(src.replace("a[j] = x;", "a[j] = x; a[0] = x;"), false)
+    }
+}

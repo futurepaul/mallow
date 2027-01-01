@@ -11,6 +11,18 @@ private def witness (code : List PtxInsn) : PtxModule :=
 
 private def probePolicy : PtxPolicy := ⟨"probe",128,[],[]⟩
 
+/-- All lanes of a warp can take the last step at this bound. One
+    extra iteration would wrap the lane with residue zero. -/
+private def warpStride (bound : Nat) :=
+  let i := Term.low (.sym 1 (.r 0))
+  let n := Term.low (.scalar "param_n")
+  strideOK probePolicy [.bin .lt i n, .bin .le n (.num bound)] i (.num 32)
+
+#guard warpStride (2^32 - 32)
+#guard !warpStride (2^32 - 31)
+#guard Packed.tile 64 4 5 64 0 == Packed.tile 64 4 5 0 4
+#guard Packed.tile 64 4 8 64 0 != Packed.tile 64 4 8 0 4
+
 open Lean in
 run_cmd do
   let tid := PtxInsn.alu .mov .u32 (.r 0) [.special .tid_x]

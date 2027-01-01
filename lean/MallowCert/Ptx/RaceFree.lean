@@ -765,13 +765,418 @@ theorem unique {l : Layout} {u v x y} (p : l.Owns u x) (q : l.Owns v y)
 
 end Strip
 
-/-- A second, strictly static pass for row-strided kernels. The ordinary
+/- A tiled rectangular array, with two independent intra-tile digits.
+   The pitch and both coordinates are in elements, not bytes. -/
+namespace Packed
+
+open Core.RaceFree (split_row)
+
+def tile (a b pitch x y : Nat) :=
+  ((x/a * (pitch/b) + y/b)*a + x%a)*b + y%b
+
+theorem tile_injective {a b pitch x y x' y' : Nat} (ha : 0 < a) (hb : 0 < b)
+    (ly : y/b < pitch/b) (ly' : y'/b < pitch/b)
+    (eq : tile a b pitch x y = tile a b pitch x' y') : x = x' ∧ y = y' := by
+  obtain ⟨e,ey⟩ := split_row (Nat.mod_lt y hb) (Nat.mod_lt y' hb) eq
+  obtain ⟨e,ex⟩ := split_row (Nat.mod_lt x ha) (Nat.mod_lt x' ha) e
+  obtain ⟨qx,qy⟩ := split_row ly ly' e
+  exact ⟨by simpa only [← qx,← ex,Nat.div_add_mod] using
+    (Nat.div_add_mod x' a), by simpa only [← qy,← ey,Nat.div_add_mod] using
+    (Nat.div_add_mod y' b)⟩
+
+theorem join_lt {i j n p : Nat} (hi : i < n) (hj : j < p) : i*p+j < n*p := by
+  have h := Nat.mul_le_mul_right p hi
+  rw [Nat.succ_mul] at h
+  omega
+
+theorem div_lt {x n a : Nat} (ha : 0 < a) (da : a ∣ n) (hx : x < n) : x/a < n/a := by
+  rwa [Nat.div_lt_iff_lt_mul ha,Nat.div_mul_cancel da]
+
+theorem tile_lt {a b pitch rows x y : Nat} (ha : 0 < a) (hb : 0 < b)
+    (da : a ∣ rows) (hx : x < rows) (hy : y/b < pitch/b) :
+    tile a b pitch x y < rows * pitch := by
+  have h := join_lt (join_lt (join_lt (div_lt ha da hx) hy)
+    (Nat.mod_lt x ha)) (Nat.mod_lt y hb)
+  rw [Nat.mul_right_comm (rows/a),Nat.div_mul_cancel da,Nat.mul_assoc] at h
+  exact Nat.lt_of_lt_of_le h (Nat.mul_le_mul_left _ (Nat.div_mul_le_self ..))
+
+/-- Equivalent spelling when the row is given as an aligned base plus
+    a variable position and the low position bits are added separately. -/
+theorem tile_block {a base : Nat} (da : a ∣ base) (b pitch x y : Nat) :
+    tile a b pitch (base+x) y =
+      ((base + (x - x%a)) * (pitch/b) + y/b*a + x%a)*b + y%b := by
+  have rem : (base+x)%a = x%a := by rw [Nat.add_mod,Nat.mod_eq_zero_of_dvd da]; simp
+  have eq : (base+x)/a*a = base + (x-x%a) := by
+    have := Nat.div_add_mod (base+x) a
+    rw [rem,Nat.mul_comm] at this
+    have := Nat.mod_le x a
+    omega
+  rw [tile,rem,Nat.add_mul _ _ a,Nat.mul_right_comm _ (pitch/b),eq]
+
+/-- The split need not assume a perfect rectangle. Two equal quotients
+    and two equal modular residuals determine the original group. -/
+def major (p : Term) : Term := .low (.bin .div32 (.low .cta) p)
+def minor (p : Term) : Term := .low (.bin .sub32 (.low .cta) (.bin .mul32 (major p) p))
+def first (p start : Term) : Term := .bin .sub32 (minor p) start
+def second (p bias : Term) : Term := .low (.bin .add32 bias (major p))
+
+theorem group_unique {p : Term} {u v : Input} (same : u.launch = v.launch) (hp : p.const)
+    (gu : u.cta < 2^32) (gv : v.cta < 2^32)
+    (q : (major p).val u = (major p).val v) (r : (minor p).val u = (minor p).val v) :
+    u.cta = v.cta := by
+  change ((u.cta % 2^32 % 2^32 + 2^32 - ((major p).val u * p.val u) % 2^32 % 2^32) % 2^32) % 2^32 =
+    ((v.cta % 2^32 % 2^32 + 2^32 - ((major p).val v * p.val v) % 2^32 % 2^32) % 2^32) % 2^32 at r
+  rw [q,const_val hp same] at r
+  omega
+
+theorem digits_unique {p start bias : Term} {u v : Input} (same : u.launch = v.launch)
+    (hp : p.const) (hs : start.const) (hb : bias.const)
+    (gu : u.cta < 2^32) (gv : v.cta < 2^32)
+    (i : (first p start).val u = (first p start).val v)
+    (j : (second p bias).val u = (second p bias).val v) : u.cta = v.cta := by
+  have hi (t : Input) : (minor p).val t < 2^32 := word_sound _ rfl
+  have hj (t : Input) : (major p).val t < 2^32 := word_sound _ rfl
+  change ((minor p).val u % 2^32 + 2^32 - start.val u % 2^32) % 2^32 =
+    ((minor p).val v % 2^32 + 2^32 - start.val v % 2^32) % 2^32 at i
+  change (bias.val u + (major p).val u) % 2^32 % 2^32 =
+    (bias.val v + (major p).val v) % 2^32 % 2^32 at j
+  rw [const_val hs same] at i
+  rw [const_val hb same] at j
+  exact group_unique same hp gu gv (by have := hj u; have := hj v; omega)
+    (by have := hi u; have := hi v; omega)
+
+def limit (path : Path) (x : Term) : Option Nat :=
+  match x with
+  | .num n => some n
+  | _ => factual path x
+
+def fits (path : Path) (x y z : Term) :=
+  (limit path x).any fun i => (limit path y).any fun j => (limit path z).any fun k =>
+    (i+1)*j*k ≤ 2^32
+
+theorem fits_sound {path x y z u} (facts : Holds u path) (ok : fits path x y z) :
+    (x.val u+1)*y.val u*z.val u ≤ 2^32 := by
+  have bound {t n} (e : limit path t = some n) : t.val u ≤ n := by
+    unfold limit at e
+    split at e
+    · cases Option.some.inj e; exact Nat.le_refl _
+    · exact factual_sound facts _ _ e
+  simp only [fits,Option.any_eq_true,decide_eq_true_eq] at ok
+  obtain ⟨_,i,_,j,_,k,le⟩ := ok
+  exact Nat.le_trans (Nat.mul_le_mul (Nat.mul_le_mul (Nat.succ_le_succ (bound i)) (bound j)) (bound k)) le
+
+def sh (x : Term) (k : Nat) : Term := .bin .shl x (.num k)
+def high (x : Term) (k : Nat) : Term := .bin .shr x (.num k)
+def lowBits (x : Term) (k : Nat) : Term := .bin .band x (.num (2^k-1))
+def aligned (path : Path) (x : Term) (k : Nat) :=
+  path.contains (.bin .eq (.low (lowBits x k)) (.num 0))
+
+theorem low_val (x : Term) (k : Nat) (u : Input) (hx : x.val u < 2^32) :
+    (lowBits x k).val u = x.val u % 2^k := by
+  change (x.val u &&& 2^k-1) % 2^32 = _
+  rw [Nat.and_two_pow_sub_one_eq_mod,Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.mod_le ..) hx)]
+
+theorem high_val {x : Term} {k : Nat} {u : Input} (hx : x.val u < 2^32) (hk : k ≤ 32) :
+    (high x k).val u = x.val u / 2^k := by
+  change (x.val u % 2^32) >>> min 32 k = _
+  rw [Nat.mod_eq_of_lt hx,Nat.min_eq_right hk,Nat.shiftRight_eq_div_pow]
+
+theorem aligned_sound {path u x k} (facts : Holds u path) (ok : aligned path x k)
+    (hx : x.val u < 2^32) : 2^k ∣ x.val u := by
+  have h : (lowBits x k).val u % 2^32 = 0 := test_true (facts _ (List.contains_iff_mem.mp ok))
+  rw [low_val _ _ _ hx,Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.mod_le ..) hx)] at h
+  exact Nat.dvd_of_mod_eq_zero h
+
+inductive Order where
+  | plain
+  | lanes (a b k : Nat)
+  | rows (a b : Nat)
+  deriving Repr
+
+/-- Split the grid into two digits. Optionally rebase both by launch
+    constants, including immutable input words. The address must match
+    exactly on every path to every access of this allocation. -/
+structure Rect where
+  order : Order
+  divisor : Term
+  start : Term
+  bias : Term
+  pitch : Term
+  width : Term
+  deriving Repr
+
+def Rect.x (r : Rect) := match r.order with
+  | .plain => major r.divisor
+  | _ => first r.divisor r.start
+def Rect.y (r : Rect) := match r.order with
+  | .plain => minor r.divisor
+  | _ => second r.divisor r.bias
+
+def add := Term.bin .add32
+def mul := Term.bin .mul32
+def packedIndex (a b : Nat) (p x y : Term) :=
+  add (sh (add (sh (add (mul (high x a) (high p b)) (high y b)) a) (lowBits x a)) b) (lowBits y b)
+
+def Order.index (p w x y : Term) : Order → Term
+  | .plain => add (mul (add (mul x p) y) w) tidTerm
+  | .lanes a b k => packedIndex a b p (.low (add (sh x k) tidTerm)) y
+  | .rows a b =>
+    let base := add (mul x p) (.bin .sub32 y (lowBits y a))
+    add (sh (add (add (mul base (high w b)) (sh (high tidTerm b) a)) (lowBits y a)) b)
+      (lowBits tidTerm b)
+
+def Rect.offset (r : Rect) :=
+  Term.bin .wide (.low (r.order.index r.pitch r.width r.x r.y)) (.num 4)
+
+def Order.rank (p w x y t : Nat) : Order → Nat
+  | .plain => (x*p+y)*w+t
+  | .lanes a b _ => tile (2^a) (2^b) p (x*w+t) y
+  | .rows a b => tile (2^a) (2^b) w (x*p+y) t
+
+def Order.valid (p w y : Nat) : Order → Prop
+  | .plain => True
+  | .lanes a b k => a ≤ 32 ∧ b ≤ 32 ∧ k ≤ 32 ∧ w = 2^k ∧ 2^a ∣ w ∧ 2^b ≤ p ∧ y/2^b < p/2^b
+  | .rows a b => a ≤ 32 ∧ b ≤ 32 ∧ 2^a ∣ p ∧ 2^b ∣ w
+
+theorem Order.unique {o : Order} {x y t x' y' t' p w : Nat}
+    (ok : o.valid p w y) (ok' : o.valid p w y') (hy : y < p) (ht : t < w) (hy' : y' < p) (ht' : t' < w)
+    (eq : o.rank p w x y t = o.rank p w x' y' t') : x = x' ∧ y = y' ∧ t = t' := by
+  cases o with
+  | plain =>
+    obtain ⟨e,et⟩ := split_row ht ht' eq
+    exact and_assoc.mp ⟨split_row hy hy' e,et⟩
+  | lanes a b k =>
+    obtain ⟨_,_,_,_,_,_,ly⟩ := ok
+    obtain ⟨_,_,_,_,_,_,ly'⟩ := ok'
+    obtain ⟨e,ey⟩ := tile_injective (Nat.two_pow_pos a) (Nat.two_pow_pos b) ly ly' eq
+    obtain ⟨ex,et⟩ := split_row ht ht' e
+    exact ⟨ex,ey,et⟩
+  | rows a b =>
+    obtain ⟨_,_,_,db⟩ := ok
+    obtain ⟨e,et⟩ := tile_injective (Nat.two_pow_pos a) (Nat.two_pow_pos b)
+      (div_lt (Nat.two_pow_pos b) db ht) (div_lt (Nat.two_pow_pos b) db ht') eq
+    exact and_assoc.mp ⟨split_row hy hy' e,et⟩
+
+theorem Order.bound {o : Order} {x y t p w : Nat}
+    (ok : o.valid p w y) (hy : y < p) (ht : t < w) :
+    o.rank p w x y t < (x+1)*p*w := by
+  have row := join_lt (Nat.lt_succ_self x) hy
+  cases o with
+  | plain => exact join_lt row ht
+  | lanes a b k =>
+    obtain ⟨_,_,_,_,da,_,ly⟩ := ok
+    rw [Nat.mul_right_comm]
+    exact tile_lt (Nat.two_pow_pos a) (Nat.two_pow_pos b) (Nat.dvd_mul_left_of_dvd da _)
+      (join_lt (Nat.lt_succ_self x) ht) ly
+  | rows a b =>
+    obtain ⟨_,_,da,db⟩ := ok
+    exact tile_lt (Nat.two_pow_pos a) (Nat.two_pow_pos b) (Nat.dvd_mul_left_of_dvd da _) row
+      (div_lt (Nat.two_pow_pos b) db ht)
+
+theorem add_val (x y : Term) (u : Input) : (add x y).val u = (x.val u + y.val u) % 2^32 := rfl
+theorem mul_val (x y : Term) (u : Input) : (mul x y).val u = (x.val u * y.val u) % 2^32 := rfl
+theorem sh_val {k : Nat} (x : Term) (u : Input) (hk : k ≤ 32) :
+    (sh x k).val u = (x.val u * 2^k) % 2^32 := by
+  change (x.val u <<< min 32 k) % 2^32 = _
+  rw [Nat.min_eq_right hk,Nat.shiftLeft_eq]
+theorem sub_val {y : Term} {a : Nat} {u : Input} (hy : y.val u < 2^32) :
+    (Term.bin .sub32 y (lowBits y a)).val u = y.val u - y.val u % 2^a := by
+  change (y.val u % 2^32 + 2^32 - (lowBits y a).val u % 2^32) % 2^32 = _
+  rw [low_val _ _ _ hy]
+  have := Nat.mod_le (y.val u) (2^a)
+  omega
+
+theorem Order.index_val {o : Order} {u : Input} {x y p w : Term}
+    (ok : o.valid (p.val u) (w.val u) (y.val u)) (py : y.val u < p.val u) (tw : tidTerm.val u < w.val u)
+    (hp : p.val u < 2^32) (hw : w.val u < 2^32)
+    (fit : (x.val u+1)*p.val u*w.val u ≤ 2^32) :
+    (o.index p w x y).val u = o.rank (p.val u) (w.val u) (x.val u) (y.val u) (tidTerm.val u) := by
+  have small := Nat.lt_of_lt_of_le (Order.bound ok py tw) fit
+  rw [← Nat.mod_eq_of_lt small]
+  have hy := Nat.lt_trans py hp
+  have ht := Nat.lt_trans tw hw
+  cases o with
+  | plain => simp only [index,rank,add_val,mul_val,Nat.mod_mul_mod,Nat.mod_add_mod]
+  | lanes a b k =>
+    obtain ⟨ha,hb,hk,ew,_,pitch,_⟩ := ok
+    let i := Term.low (add (sh x k) tidTerm)
+    have hi : i.val u = x.val u * w.val u + tidTerm.val u := by
+      have lt := join_lt (Nat.lt_succ_self (x.val u)) tw
+      have le := Nat.mul_le_mul_right (w.val u)
+        (Nat.le_mul_of_pos_right (x.val u+1) (Nat.lt_of_lt_of_le (Nat.two_pow_pos b) pitch))
+      change (add (sh x k) tidTerm).val u % 2^32 = _
+      rw [add_val,sh_val _ _ hk,← ew,Nat.mod_add_mod,Nat.mod_mod,Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le lt (Nat.le_trans le fit))]
+    have wi : i.val u < 2^32 := word_sound _ (x := i) rfl
+    change (packedIndex a b p i y).val u = _
+    simp only [packedIndex,rank,tile,add_val,mul_val,sh_val _ _ ha,sh_val _ _ hb,
+      high_val wi ha,high_val hp hb,high_val hy hb,low_val i a u wi,low_val y b u hy,hi,
+      Nat.mod_mul_mod,Nat.mod_add_mod]
+  | rows a b =>
+    obtain ⟨ha,hb,da,_⟩ := ok
+    simp only [index,rank,tile_block (Nat.dvd_mul_left_of_dvd da (x.val u)),add_val,mul_val,
+      sub_val hy,sh_val _ _ ha,sh_val _ _ hb,high_val hw hb,high_val ht hb,
+      low_val y a u hy,low_val tidTerm b u ht,Nat.mod_mul_mod,Nat.mod_add_mod,Nat.add_mod_mod]
+
+/-- Extract candidate dimensions only. Equality against the entire term
+    below checks all repeated operands, masks, shifts and word truncations. -/
+def parse : Term → Option Rect
+  | .bin .wide (.low (.bin .add32 (.bin .mul32
+      (.bin .add32 (.bin .mul32 (.low (.bin .div32 _ p)) pitch) _) w) _)) _ =>
+    some ⟨.plain,p,.num 0,.num 0,pitch,w⟩
+  | .bin .wide (.low (.bin .add32 (.bin .shl
+      (.bin .add32 (.bin .shl (.bin .add32
+        (.bin .mul32 (.bin .shr (.low (.bin .add32
+          (.bin .shl (.bin .sub32 _ start) (.num k)) _)) (.num a)) (.bin .shr pitch _))
+        (.bin .shr (.low (.bin .add32 bias (.low (.bin .div32 _ p)))) _)) _) _)
+      (.num b)) _)) _ =>
+    some ⟨.lanes a b k,p,start,bias,pitch,.num (2^(min 32 k))⟩
+  | .bin .wide (.low (.bin .add32 (.bin .shl
+      (.bin .add32 (.bin .add32 (.bin .mul32 (.bin .add32
+        (.bin .mul32 (.bin .sub32 _ start) pitch)
+        (.bin .sub32 (.low (.bin .add32 bias (.low (.bin .div32 _ p)))) _))
+        (.bin .shr w _)) (.bin .shl _ (.num a))) _) (.num b)) _)) _ =>
+    some ⟨.rows a b,p,start,bias,pitch,w⟩
+  | _ => none
+
+def Order.check (path : Path) (threads : Nat) (p w y : Term) : Order → Bool
+  | .plain => path.contains (.bin .lt tidTerm w)
+  | .lanes a b k => a ≤ 32 && b ≤ 32 && k ≤ 32 && w == .num (2^k) && threads ≤ 2^k &&
+      decide (2^a ∣ 2^k) && path.contains (.bin .lt (.num (2^b-1)) p) &&
+      (aligned path p b || path.contains (.bin .lt (.low (high y b)) (.low (high p b))))
+  | .rows a b => a ≤ 32 && b ≤ 32 && aligned path p a && aligned path w b &&
+      path.contains (.bin .lt tidTerm w)
+
+theorem Order.check_sound {u path threads p w y o} (facts : Holds u path)
+    (tid : u.tid < threads) (ok : Order.check path threads p w y o) (py : y.val u < p.val u)
+    (hp : p.val u < 2^32) (hw : w.val u < 2^32) :
+    o.valid (p.val u) (w.val u) (y.val u) ∧ tidTerm.val u < w.val u := by
+  cases o <;> simp only [check,valid,Bool.and_eq_true,decide_eq_true_eq,beq_iff_eq,
+    List.contains_iff_mem] at ok ⊢
+  · exact ⟨trivial,test_true (facts _ ok)⟩
+  · rename_i a b k
+    obtain ⟨⟨⟨⟨⟨⟨⟨ha,hb⟩,hk⟩,rfl⟩,size⟩,da⟩,minp⟩,guarded⟩ := ok
+    have minp : 2^b-1 < p.val u := test_true (facts _ minp)
+    refine ⟨⟨ha,hb,hk,rfl,da,by omega,?_⟩,
+      Nat.lt_of_le_of_lt (Nat.mod_le ..) (Nat.lt_of_lt_of_le tid size)⟩
+    rcases Bool.or_eq_true_iff.mp guarded with al|lt
+    · exact div_lt (Nat.two_pow_pos b) (aligned_sound facts al hp) py
+    · have h : (high y b).val u % 2^32 < (high p b).val u % 2^32 :=
+        test_true (facts _ (List.contains_iff_mem.mp lt))
+      have hy := Nat.lt_trans py hp
+      rw [high_val hy hb,high_val hp hb,
+        Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self ..) hy),
+        Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self ..) hp)] at h
+      exact h
+  · obtain ⟨⟨⟨⟨ha,hb⟩,a⟩,b⟩,lt⟩ := ok
+    exact ⟨⟨ha,hb,aligned_sound facts a hp,aligned_sound facts b hw⟩,test_true (facts _ lt)⟩
+
+def Rect.check (r : Rect) (threads : Nat) (s : Site) :=
+  r.order.check s.path threads r.pitch r.width r.y && s.width == 4 && s.offset == r.offset &&
+    r.divisor.const && r.start.const && r.bias.const && r.pitch.const && r.width.const &&
+    word r.pitch && word r.width && s.path.contains (.bin .lt r.y r.pitch) &&
+    fits s.path (narrow r.x) r.pitch r.width
+
+structure Rect.Owns (r : Rect) (u : Input) (s : Site) : Prop where
+  divisor : r.divisor.const
+  start : r.start.const
+  bias : r.bias.const
+  pitch : r.pitch.const
+  width : r.width.const
+  valid : r.order.valid (r.pitch.val u) (r.width.val u) (r.y.val u)
+  inside : r.y.val u < r.pitch.val u
+  lane : tidTerm.val u < r.width.val u
+  size : s.width = 4
+  rank : s.offset.val u =
+    r.order.rank (r.pitch.val u) (r.width.val u) (r.x.val u) (r.y.val u) (tidTerm.val u) * 4
+
+theorem Rect.check_sound {r : Rect} {s threads u} (ok : r.check threads s)
+    (facts : Holds u s.path) (tid : u.tid < threads) : r.Owns u s := by
+  simp only [check,Bool.and_eq_true,beq_iff_eq,List.contains_iff_mem] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨order,size⟩,off⟩,d⟩,start⟩,bias⟩,p⟩,w⟩,pw⟩,ww⟩,py⟩,fit⟩ := ok
+  have hp := word_sound u pw
+  have hw := word_sound u ww
+  have py : r.y.val u < r.pitch.val u := test_true (facts _ py)
+  obtain ⟨valid,tw⟩ := Order.check_sound facts tid order py hp hw
+  refine ⟨d,start,bias,p,w,valid,py,tw,size,?_⟩
+  have fit := fits_sound facts fit
+  have small : r.x.val u < 2^32 := by
+    unfold x; split
+    · exact word_sound _ rfl
+    · simp only [first,Term.val,Term.eval,Bin.eval]; omega
+  rw [narrow_val,Nat.mod_eq_of_lt small] at fit
+  rw [off]
+  change (r.order.index r.pitch r.width r.x r.y).val u % 2^32 % 2^32 * 4 = _
+  rw [Order.index_val valid py tw hp hw fit,Nat.mod_mod,Nat.mod_eq_of_lt
+    (Nat.lt_of_lt_of_le (Order.bound valid py tw) fit)]
+
+theorem Rect.unique {r : Rect} {u v : Input} {s t : Site} (hs : r.Owns u s) (ht : r.Owns v t)
+    (same : u.launch = v.launch) (gu : u.cta < 2^32) (gv : v.cta < 2^32)
+    (tu : u.tid < 2^32) (tv : v.tid < 2^32) (ne : (u.cta,u.tid) ≠ (v.cta,v.tid)) :
+    Core.RaceFree.Apart (s.offset.val u) s.width (t.offset.val v) t.width := by
+  unfold Core.RaceFree.Apart
+  rw [hs.rank,ht.rank,hs.size,ht.size]
+  have valid := ht.valid
+  have py := ht.inside
+  have tw := ht.lane
+  rw [← const_val hs.pitch same] at valid py ⊢
+  rw [← const_val hs.width same] at valid tw ⊢
+  suffices r.order.rank (r.pitch.val u) (r.width.val u) (r.x.val u) (r.y.val u) (tidTerm.val u) ≠
+      r.order.rank (r.pitch.val u) (r.width.val u) (r.x.val v) (r.y.val v) (tidTerm.val v) by omega
+  intro eq
+  obtain ⟨x,y,lane⟩ := Order.unique hs.valid valid hs.inside hs.lane py tw eq
+  apply ne
+  refine Prod.ext ?_ (by simpa [tidTerm,Term.val,Term.eval,Nat.mod_eq_of_lt tu,Nat.mod_eq_of_lt tv] using lane)
+  unfold Rect.x at x
+  unfold Rect.y at y
+  cases ho : r.order <;> rw [ho] at x y
+  · exact group_unique same hs.divisor gu gv x y
+  all_goals exact digits_unique same hs.divisor hs.start hs.bias gu gv x y
+
+def check (threads : Nat) (g : List Site) :=
+  (g.head?.bind (parse ·.offset)).any fun r => g.all (r.check threads)
+
+end Packed
+
+/-- In the coherent pass, shared epochs still use the ordinary static
+    proof. A global group must have one checked layout for all paths and
+    accesses, or be independently disjoint for arbitrary data. -/
+def coherentGroup (m : PtxModule) (p : PtxPolicy) (sp : AccessSpace) (g : List Site) : Bool :=
+  linear ⟨atCompile,2^31,m.threads⟩ p g sp.localOnly ||
+    (!sp.localOnly && (Packed.check m.threads g ||
+      (m.threads == 256 && (g.head?.bind (Strip.parse ·.offset)).any fun info =>
+        g.all (Strip.check info.1))))
+
+theorem coherentGroup_sound {m p sp g u v} {s t : Site} (ok : coherentGroup m p sp g)
+    (ms : s ∈ g) (mt : t ∈ g) (su : Shape.sound ⟨atCompile,2^31,m.threads⟩ u)
+    (sv : Shape.sound ⟨atCompile,2^31,m.threads⟩ v) (launch : u.launch = v.launch)
+    (hs : Holds u s.path) (ht : Holds v t.path) (ne : (u.cta,u.tid) ≠ (v.cta,v.tid))
+    (cta : sp.localOnly → u.cta = v.cta) (conflict : s.kind.conflicts t.kind)
+    (sw : 0 < s.width) (tw : 0 < t.width) :
+    Core.RaceFree.Apart (s.offset.val u) s.width (t.offset.val v) t.width := by
+  rcases Bool.or_eq_true_iff.mp ok with lin|ok
+  · exact linear_sound lin ms mt su sv launch hs ht ne cta conflict sw tw
+  have gu : u.cta < 2^31 := su.cta
+  have gv : v.cta < 2^31 := sv.cta
+  have tu : u.tid < m.threads := su.tid
+  have tv : v.tid < m.threads := sv.tid
+  have size : m.threads ≤ 2^31 := su.lanes
+  simp only [Packed.check,Bool.and_eq_true,Bool.or_eq_true,Option.any_eq_true,List.all_eq_true,
+    beq_iff_eq] at ok
+  rcases ok.2 with ⟨r,_,all⟩|⟨eq,⟨r,k⟩,_,all⟩
+  · exact Packed.Rect.unique (Packed.Rect.check_sound (all s ms) hs tu)
+      (Packed.Rect.check_sound (all t mt) ht tv) launch (by omega) (by omega) (by omega) (by omega) ne
+  · obtain ⟨ws,_,os⟩ := Strip.check_sound (all s ms) hs (by omega)
+    obtain ⟨wt,_,ot⟩ := Strip.check_sound (all t mt) ht (by omega)
+    rw [ws,wt]
+    exact Strip.unique os ot launch (by omega) (by omega) (by omega) (by omega) ne
+
+/-- A strictly static pass under coherent immutable reads. The ordinary
     safety pass always runs first and assumes arbitrary load results. -/
 def stripProof (m : PtxModule) (p : PtxPolicy) : Bool :=
-  m.threads == 256 && m.shared.isEmpty && m.code.toList.all (fun i => !(i matches .atom ..)) &&
+  m.threads ≤ 1024 && m.code.toList.all (fun i => !(i matches .atom ..)) &&
   (checkWith m p (epochTable m) true (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []).any fun rep =>
-    rep.back.isEmpty && rep.out.isSome && (rep.sites.head?.bind (Strip.parse ·.offset)).any fun info =>
-      rep.sites.all (Strip.check info.1)
+    rep.back.isEmpty && rep.out.isSome &&
+      Core.RaceFree.groups Site.space Site.kind (coherentGroup m p) rep.sites
 
 def certify (m : PtxModule) (p : PtxPolicy) : Bool :=
   (explore m p).any fun rep => rep.out.isSome && ((raceIssue m p (summarize rep.sites)).isNone || stripProof m p)

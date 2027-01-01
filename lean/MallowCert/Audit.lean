@@ -7,6 +7,7 @@ import MallowCert.Spatial
 import MallowCert.Policy
 import MallowCert.Wire
 import MallowCert.Object
+import MallowCert.X86.EncodeSound
 import MallowCert.Ffi
 
 namespace MallowCert.FuelAudit
@@ -116,9 +117,23 @@ run_cmd do
         unless ty.isForall && ty.bindingName!.toString == field do
           throwError "Wire field {ctor}.{field} disagrees with the Lean constructor"
         ty := ty.bindingBody!
+  for name in [``MallowCert.X86.encode_eq_imp_step_eq, ``MallowCert.X86.encodeProc_sound,
+      ``MallowCert.ProcCorrespondence.checked] do
+    for ax in ← collectAxioms name do
+      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
+        throwError "{name} depends on forbidden axiom {ax}"
   let mut theorems := 0
   let mut native : NameSet := {}
   for (name, ci) in env.constants do
+    if let some idx := env.getModuleIdxFor? name then
+      if env.header.moduleNames[idx.toNat]! == `MallowCert.X86.EncodeSound then
+        if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
+          throwError "Incomplete x86 inverse declaration {name}"
+        if let .axiomInfo .. := ci then throwError "Unexpected x86 inverse axiom {name}"
+        if ci.isTheorem then
+          for ax in ← collectAxioms name do
+            unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
+              throwError "{name} depends on forbidden axiom {ax}"
     let userName := privateToUserName name
     unless (`MallowCert).isPrefixOf userName do continue
     if let .axiomInfo ai := ci then
@@ -137,6 +152,76 @@ run_cmd do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax || native.contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
   logInfo m!"Audited {theorems} MallowCert theorems, {native.toList.length} native bv_decide checks, 0 forbidden axioms"
+
+-- Exercise each inverse operand template, including high registers, SIB,
+-- signed and compressed displacements and symbolic RIP-relative references.
+open Lean MallowCert MallowCert.X86 MallowCert.X86.Inverse in
+run_cmd do
+  let mut tested : Nat := 0
+  for f in [sample,
+      {sample with r := 10, m := 9, v := 15, k := .k5, z := true, address := ⟨some .r12,some .r15,8,-64,none⟩},
+      {sample with r := 31, m := 18, v := 22, k := .k7, address := ⟨some .r13,none,1,64,none⟩,
+                   bytes := ⟨#[0,0,1,0,0,0,0,1]⟩},
+      {sample with r := 5, m := 6, v := 0, k := .k2, address := ⟨none,none,1,-1,some 42⟩,
+                   bytes := ⟨#[0,0,1,0,0,0,0,255]⟩}] do
+    for pattern in patterns do
+      let i := pattern f
+      if !i.wellFormed then continue
+      if (checkedEncode 0 i).isNone then throwError "Inverse rejected {repr i}"
+      tested := tested + 1
+  logInfo m!"Checked {tested} x86 inverse operand samples"
+  -- Force an opcode collision in the forward map, including its use in
+  -- building the table. Only the independent deterministic winner survives.
+  let broken : Emitter := fun sp i => encodeMachInsnBytes sp (if i == .ret then .nop else i)
+  let table := buildIndex broken
+  unless (checked broken table 0 .ret).isSome != (checked broken table 0 .nop).isSome do
+    throwError "x86 inverse missed a simulated RET/NOP collision"
+
+open Lean MallowCert MallowCert.X86 in
+run_cmd do
+  let addr : Mach.Address := ⟨some .rdi, none, 1, 0, none⟩
+  let spellings : List (Int64 → MachInsn) := [
+    .movImm .w32 .rax, .cmpImm .w32 .rax, .imulImm .w32 .rax .rbx,
+    .aluImm .add .w32 .rax, .aluImm .sub .w32 .rax, .aluImm .xor .w32 .rax,
+    .aluImm .and .w32 .rax, .aluImm .or .w32 .rax, .storeImm .w32 ⟨addr,.w32⟩]
+  let pairs : List (MachInsn × MachInsn) := [
+    (.storeImm .w8 ⟨addr,.w8⟩ (-1), .storeImm .w8 ⟨addr,.w8⟩ 255),
+    (.storeImm .w16 ⟨addr,.w16⟩ (-1), .storeImm .w16 ⟨addr,.w16⟩ 65535),
+    (.lea .w64 .rax ⟨addr,.w8⟩, .lea .w64 .rax ⟨addr,.w64⟩)]
+  for (a,b) in pairs ++ spellings.map (fun f => (f (-1), f 4294967295)) do
+    unless a.wellFormed && b.wellFormed && aliases a b && (checkedEncode 0 a).isSome &&
+        decide (checkedEncode 0 a = checkedEncode 0 b) do
+      throwError "Unrecognized x86 semantic alias {repr a} / {repr b}"
+  -- Equal byte strings with a distinct relocation, branch or annotation.
+  let globalLoad := fun id disp => MachInsn.loadMem .w64 .rax ⟨⟨none,none,1,disp,some id⟩,.w64⟩
+  let erased : List (MachInsn × Int × MachInsn × Int) := [
+    (.jmp 1, 0, .jmp 2, 0), (.jcc .eq 1, 0, .jcc .eq 2, 0),
+    (.jmp 1, 0, .callSafe 1 false #[] true, 0),
+    (.callSafe 1 false #[] false, 0, .callSafe 2 false #[] false, 0),
+    (.callSafe 1 false #[] false, 0, .callSafe 1 true #[] false, 0),
+    (.callSafe 1 false #[] false, 0, .callSafe 1 false #[.scalar] false, 0),
+    (globalLoad 1 0, 0, globalLoad 2 0, 0), (globalLoad 1 0, 0, globalLoad 1 8, 0),
+    (.ioSubmit .rax, 0, .ioReclaim .rax, 0), (.ioSubmit .rax, 0, .assertOrder .rax .rbx true, 0),
+    (.ioReclaim .rax, 0, .assertOrder .rax .rbx false, 0),
+    (.callerStackLoad .w64 .rax 0, 0, .stackLoad .rax 8 false, 0),
+    (.callerStackLoad .w32 .rax 0, 0, .loadMem .w32 .rax ⟨⟨some .rsp,none,1,8,none⟩,.w32⟩, 0),
+    (.callerStackLoad .w64 .rax 0, -8, .callerStackLoad .w64 .rax 8, 0)]
+  for (a,sp,b,sp') in erased do
+    let some e := checkedEncode sp a | throwError "Rejected {repr a}"
+    let some f := checkedEncode sp' b | throwError "Rejected {repr b}"
+    unless e.bytes == f.bytes && decide (e ≠ f ∨ annotation sp a ≠ annotation sp' b) do
+      throwError "Lost x86 frame metadata {repr a} / {repr b}"
+  -- The raw encoder can express ADD/SUB RSP. The Mach checker reserves
+  -- those encodings for adjRsp, whose semantics also update the stack model.
+  for (op,n) in [(AluOp.add,(8 : Int64)), (.sub,-8)] do
+    let ins := MachInsn.aluImm op .w64 .rsp 8
+    let some e := checkedEncode 0 (.adjRsp n) | throwError "Rejected adjRsp"
+    unless decide (encodeMachInsnBytes 0 ins = some e) && !ins.wellFormed && (checkedEncode 0 ins).isNone do
+      throwError "Invalid ALU write of RSP"
+  let some mov := checkedEncode 0 (.movImm .w32 .r11 1) | throwError "Rejected MOV"
+  let some zero := checkedEncode 0 (.stackZero 8) | throwError "Rejected stack clear"
+  unless mov.bytes.size < zero.bytes.size && mov.bytes == zero.bytes.extract 0 mov.bytes.size do
+    throwError "Expected MOV prefix of stack clear"
 
 -- Exercise the object checker independently of the emitter's register
 -- numbering, including REX.R/B and the optional prefix on 32-bit cmov.
@@ -274,7 +359,7 @@ run_cmd do
       #[0x41, 0x0f, 0x18, 0x8c, 0x24, 0x7f, 0xff, 0xff, 0xff])]
   for (ins, want) in golden do
     unless ins.wellFormed do throwError "Rejected instruction {repr ins}"
-    unless (X86.encodeMachInsnBytes 0 ins).map (·.bytes.data) == some want do
+    unless (X86.checkedEncode 0 ins).map (·.bytes.data) == some want do
       throwError "Encoding differs from GNU as for {repr ins}"
   let x : Mach.VecOperand := ⟨.v1, .w128⟩
   let y : Mach.VecOperand := ⟨.v2, .w256⟩

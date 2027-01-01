@@ -35,14 +35,14 @@ def update (p : Arm64Policy) (a : Flow) : Arm64Insn → Option Flow
   | .carry op d n m => (a.setF (a.carry op n m)).write d (a.carry op n m)
   | .vec8 _ d n => some (a.putV d (a.v n))
   | .crypto2 op d n =>
-    some (a.putV d (if op == .aesmc then a.v n else flowJoin (a.v d) (a.v n)))
+    some (a.putV d (if op.readsDst then flowJoin (a.v d) (a.v n) else a.v n))
   | .crypto3 op d n m =>
     let src := flowJoin (a.v n) (a.v m)
-    some (a.putV d (if op == .pmull || op == .pmull2 then src else flowJoin (a.v d) src))
+    some (a.putV d (if op.readsDst then flowJoin (a.v d) src else src))
   | .neon op _ d n m =>
     some (a.putV d (flowJoin (a.v d) (flowJoin (a.v n) (flowJoin (a.v m) (a.v (tableNext op n))))))
   | .extractV _ d n m _ => some (a.putV d (flowJoin (a.v n) (a.v m)))
-  | .shiftV _ d n _ => some (a.putV d (flowJoin (a.v d) (a.v n)))
+  | .shiftV op d n _ => some (a.putV d (if op.readsDst then flowJoin (a.v d) (a.v n) else a.v n))
   | .fcvtz _ _ _ d _ => a.write d .priv
   | .fromF _ d n => a.write d (a.v n)
   | .fp _ d (.bits n) => some (a.putV d (a.x n))
@@ -257,14 +257,14 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e)
   case crypto2 op d n =>
     cases ok; apply h'.putV
     intro hl
-    cases op <;> simp [flowJoin_pub] at hl
+    cases op <;> simp [Crypto2.readsDst,flowJoin_pub] at hl
     · rw [h.v _ hl.1,h.v _ hl.2]
     · simp only [crypto2Result,h.v n hl]
     · rw [h.v _ hl.1,h.v _ hl.2]
   case crypto3 op d n m =>
     cases ok; apply h'.putV
     intro hl
-    cases op <;> simp [flowJoin_pub] at hl
+    cases op <;> simp [Crypto3.readsDst,flowJoin_pub] at hl
     · simp only [crypto3Result,h.v n hl.1,h.v m hl.2]
     · simp only [crypto3Result,h.v n hl.1,h.v m hl.2]
     all_goals rw [h.v _ hl.1,h.v _ hl.2.1,h.v _ hl.2.2]
@@ -273,7 +273,16 @@ theorem Low.advance (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e)
     intro hl
     simp only [flowJoin_pub] at hl
     rw [h.v _ hl.1,h.v _ hl.2.1,h.v _ hl.2.2.1,h.v _ hl.2.2.2]
-  case extractV | shiftV =>
+  case shiftV op d n imm =>
+    cases ok; apply h'.putV
+    intro hl
+    split at hl
+    · rw [h.v d (flowJoin_pub.mp hl).1,h.v n (flowJoin_pub.mp hl).2]
+    · rw [h.v n hl]
+      cases op with
+      | lane k full => cases k <;> first | rfl | contradiction
+      | _ => first | rfl | contradiction
+  case extractV =>
     cases ok; apply h'.putV
     intro hl
     simp only [flowJoin_pub] at hl

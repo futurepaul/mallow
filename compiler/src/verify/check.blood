@@ -1203,10 +1203,7 @@ pub fn step_op(
         }
         .SimdPure { mnemonic, operands } => {
             if pr.target is .Arm64 {
-                let feature = mallow.isa.arm64_feature(mnemonic)
-                if check_mode && !feature.is_empty() && !idx.has_feature(feature) {
-                    diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature +$feature"))
-                }
+                if check_mode { check_arm64_vector_feature(idx, mnemonic, span, mut diags) }
             } else if mnemonic == "vzeroupper" {
                 st.ymm_live = false
             } else {
@@ -1461,6 +1458,7 @@ pub fn step_op(
                 } else if pr.target is .Arm64 {
                     let out = mallow.isa.check_arm64_safe_asm(mnemonic, operands, idx.has_feature("crc32"), span)
                     if check_mode {
+                        check_arm64_vector_feature(idx, mnemonic, span, mut diags)
                         for dg in move out.diags { diags.push(move dg) }
                         for sreg in out.store_src_regs {
                             check_arm64_src_cap(st, pr, sreg, span, "arm64 non-stack store", mut diags)
@@ -3433,6 +3431,13 @@ priv fn vector_lease(mut regs: Map<str, u64>, raw: str) -> Option<u64> {
     let id = regs.len()
     regs.insert(name, id)
     .Some(id)
+}
+
+priv fn check_arm64_vector_feature(idx: mallow.ir.ModuleIndex, mnemonic: str, span: mallow.diag.Span, mut diags: Vec<mallow.diag.Diag>) {
+    let feature = mallow.isa.arm64_feature(mnemonic)
+    if !feature.is_empty() && !idx.has_feature(feature) {
+        diags.push(mallow.diag.Diag.at("E0302", span, "$mnemonic requires target feature +$feature"))
+    }
 }
 
 // The leases an instruction reads, and the one it writes or declares.

@@ -257,3 +257,150 @@ test "arm64 parity carries byte bounds through a slice view and a three term sum
         arm_parity_verdict(triple.replace("< 47", "< 46"), "memory bounds")?
     }
 }
+
+test "arm64 parity NEON immediate shifts match Clang for all 880 lane and count combinations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_shift_words_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let code = Arm64Code.new()
+        let gas = ".text\n.globl probe\nprobe:\n"
+        for op in ["shl", "ushr", "sshr", "sli", "sri"] {
+            let left = op == "shl" || op == "sli"
+            for (arr, bits) in [("8b", 8u32), ("4h", 16), ("2s", 32), ("16b", 8), ("8h", 16), ("4s", 32), ("2d", 64)] {
+                let args = "v27.$arr, v3.$arr"
+                for i in 0..bits {
+                    let k = if left { i } else { i + 1 }
+                    let line = "$op $args, #$k"
+                    let .Some(parsed) = arm_reparse(line) else { dbg(line.clone()); assert false; return }
+                    assert parsed.insn.text(.None) == line
+                    code.push(parsed.insn.clone())
+                    gas.push("  $line\n")
+                }
+                assert arm_reparse("$op $args, #-1").is_none()
+                assert arm_reparse("$op $args, #${if left { bits } else { 0 }}").is_none()
+                assert arm_reparse("$op $args, #${bits + 1}").is_none()
+            }
+        }
+        code.push(.Ret)
+        gas.push("  ret\n")
+        let obj = arm_matrix(code)?
+        assert arm_parity(tmp.path(), gas, arm_elf(obj)?, arm_macho(obj)?)? == 881
+    }
+}
+
+test "arm64 parity NEON shifts require matching lanes and only inserts read their destination" {
+    for op in ["shl", "ushr", "sshr", "sli", "sri"] {
+        let src = "target arm64; export proc f(x:v128) -> v128 { lease r:v128; $op r.4s, x.4s, #7; return r; }"
+        let c = mallow.ir.compile_to_ir(src, .None)
+        assert c.diags.is_empty()
+        let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        if op == "sli" || op == "sri" {
+            assert report.diags.any({ d => d.message.contains("read before initialization") })
+        } else { assert report.diags.is_empty() }
+        for bad in ["x.8h, #7", "x.2s, #7", "x.4s, #33", "x.4s, x.4s", "x.4s"] {
+            assert mallow.diag.has_code(mallow.ir.compile_to_ir(src.replace("x.4s, #7", bad), .None).diags, "E0302")
+        }
+    }
+}
+
+test "arm64 parity NEON physical operands use the generated forms and crypto features" {
+    for (target, line, valid) in [
+        ("arm64", "shl v0.4s, v1.4s, #31", true),
+        ("arm64", "shl v0.4s, v1.4s, #32", false),
+        ("arm64", "sri v0.4s, v1.8h, #7", false),
+        ("arm64", "tbl2 v0.16b, v1.16b, v2.16b", false),
+        ("arm64", "sha256h q0, q1, v2.4s", false),
+        ("arm64(+sha2)", "sha256h q0, q1, v2.4s", true),
+    ] {
+        let c = mallow.ir.compile_to_ir("target $target; export proc f() { $line; }", .None)
+        assert c.diags.is_empty()
+        let report = mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default())
+        assert report.diags.is_empty() == valid
+        if !valid { assert mallow.diag.has_code(report.diags, "E0302") }
+    }
+}
+
+// Run the certified ELF itself. CFG-TV checks the scalar control and memory
+// effects, while the scalar oracle checks the vector results independently.
+test "arm64 parity NEON shifts and two-instruction ChaCha20 rotates certify and run under QEMU" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let source = """
+            target arm64;
+            export proc shifts(p:mut slice<u8>) {
+              if p.len < 128 { return; }
+              lease x:v128; lease r:v128;
+              ldr x, [p.ptr];
+              shl r.4s, x.4s, #13;
+              str r, [p.ptr, #16];
+              ushr r.4s, x.4s, #9;
+              str r, [p.ptr, #32];
+              sshr r.4s, x.4s, #9;
+              str r, [p.ptr, #48];
+              shl r.4s, x.4s, #12;
+              sri r.4s, x.4s, #20;
+              str r, [p.ptr, #64];
+              ushr r.4s, x.4s, #25;
+              sli r.4s, x.4s, #7;
+              str r, [p.ptr, #80];
+              sshr r.2d, x.2d, #64;
+              str r, [p.ptr, #96];
+              shl r.2s, x.2s, #0;
+              str r, [p.ptr, #112];
+            }
+            """
+        let c = mallow.ir.compile_to_ir(source, .None)
+        assert c.diags.is_empty()
+        assert mallow.verify.verify_module(c.ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let tmp = std.r#test.TempDir.with_prefix("mw_neon_shift_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert mallow.verify.check_arm64_object_inproc(policy, cert, obj) is .Ok
+            assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+            assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, obj) is .Ok
+            if fmt is .Elf64 { std.sys.Fs.write("$dir/shifts.o", obj)? }
+        }
+        let gas = emit_arm64_gas(c.ir)
+        assert gas.contains("#12\n  sri ") && gas.contains("#25\n  sli ")
+        std.sys.write_text("$dir/check.c", """
+            typedef unsigned U;
+            extern void shifts(U *, unsigned long);
+            static int check(void) {
+                U p[32], seed = 0x80000001;
+                for (int n = 0; n < 256; ++n) {
+                    for (int i = 0; i < 4; ++i) p[i] = seed = seed*1664525u + 1013904223u;
+                    shifts(p, sizeof p);
+                    for (int i = 0; i < 4; ++i) {
+                        U x = p[i];
+                        if (p[4+i] != (x << 13)) return 1;
+                        if (p[8+i] != (x >> 9)) return 2;
+                        if (p[12+i] != (U)((int)x >> 9)) return 3;
+                        if (p[16+i] != ((x << 12) | (x >> 20))) return 4;
+                        if (p[20+i] != ((x << 7) | (x >> 25))) return 5;
+                        if (p[24+i] != 0u - (p[i|1] >> 31)) return 6;
+                        if (p[28+i] != (i < 2 ? x : 0)) return 7;
+                    }
+                }
+                return 0;
+            }
+            void _start(void) {
+                register long result __asm__("x0") = check();
+                register long nr __asm__("x8") = 93;
+                __asm__ volatile("svc #0" : : "r"(result), "r"(nr) : "memory");
+                __builtin_unreachable();
+            }
+            """)?
+        let run = std.sys.command("sh")
+        run.args = ["-ec", """
+            cd "$1"
+            clang --target=aarch64-linux-gnu -ffreestanding -fno-stack-protector -fno-vectorize -fno-slp-vectorize -O2 -c check.c
+            set -- -m aarch64elf -static -o live check.o shifts.o
+            if command -v ld.lld >/dev/null; then ld.lld "$@"
+            else "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-lld -flavor gnu "$@"; fi
+            exec qemu-aarch64-static -cpu max live
+            """, "arm64-shifts", dir.clone()]
+        run.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(run)?
+    }
+}

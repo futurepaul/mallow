@@ -183,9 +183,20 @@ def extractResult (full : Bool) (a b : Q) (k : Nat) : Q :=
   lanes 8 count fun i => if i+k < count then lane a 8 (i+k) else lane b 8 (i+k-count)
 
 def shiftVResult (op : VShift) (d a : Q) (imm : Nat) : Q :=
-  let w := if imm < 16 then 8 else if imm < 32 then 16 else 32
-  if op == .uxtl then lanes (2*w) (64/w) fun i => lane a w i
-  else
+  let w := shiftWidth imm
+  match op with
+  | .lane kind full =>
+    let k := if op.left then imm - w else 2*w - imm
+    lanes w ((if full then 128 else 64) / w) fun i =>
+      let x := lane a w i
+      match kind with
+      | .shl => x <<< k
+      | .ushr => x >>> k
+      | .sshr => signedLane a w i / 2^k
+      | .sli => (x <<< k) ||| (lane d w i % 2^k)
+      | .sri => (x >>> k) ||| ((lane d w i >>> (w-k)) <<< (w-k))
+  | .uxtl => lanes (2*w) (64/w) fun i => lane a w i
+  | .sqrshrun | .sqrshrun2 =>
     let k := 2*w - imm
     let narrowed := lanes w (64/w) fun i =>
       min (2^w-1) (max 0 ((signedLane a (2*w) i + 2^(k-1)) / 2^k))

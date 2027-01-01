@@ -8,7 +8,7 @@ import MallowCert.Arm64Mach
 namespace MallowCert.ExportArm64
 open Lean Meta Arm64
 
-private def types := [``Arm64Reg, ``Arm64VReg, ``Arm64Cond, ``Arm64Width, ``Alu, ``Ext, ``Lanes, ``Neon, ``VShift,
+private def types := [``Arm64Reg, ``Arm64VReg, ``Arm64Cond, ``Arm64Width, ``Alu, ``Ext, ``Lanes, ``Neon, ``LaneShift, ``VShift, ``VectorOp,
   ``Crypto2, ``Crypto3, ``Carry, ``BitOp, ``Vec8, ``Offset, ``Access, ``ScalarFP, ``FPUnary, ``FPExpr, ``Arm64Insn]
 
 /-- Definitions in dependency order, with the visibility of their Blood form. -/
@@ -17,7 +17,10 @@ private def functions := [
   (``Arm64Width.bits, true), (``Arm64Width.ft, false), (``Alu.opcode, false), (``Alu.shift, false), (``Ext.opcode, false),
   (``Crypto2.opcode, false), (``Crypto3.opcode, false), (``Carry.opcode, false),
   (``Lanes.bits, true), (``Lanes.full, true), (``Lanes.encode, false),
-  (``Neon.opcode, false), (``Neon.tagBits, false), (``Neon.valid, true), (``Neon.readsDst, true),
+  (``Neon.opcode, false), (``Neon.tagBits, false), (``Neon.valid, true), (``Lanes.suffix, true),
+  (``Lanes.widen, false), (``Neon.dst, true), (``shiftLanes, false), (``shiftWidth, true),
+  (``VShift.src, true), (``VShift.dst, true), (``VShift.left, true), (``Crypto2.lanes, true),
+  (``LaneShift.opcode, false),
   (``VShift.opcode, false), (``VShift.valid, false), (``BitOp.opcode, false), (``Vec8.opcode, false), (``Offset.encode, false), (``Access.opcode, false), (``ScalarFP.opcode, false),
   (``FPUnary.opcode, false), (``FPExpr.encode, false), (``Arm64.r3, false), (``Arm64.wide, false),
   (``encodeArm64, false), (``Offset.valid, false), (``Arm64Insn.valid, false)]
@@ -138,6 +141,7 @@ private partial def renderMatch (e : Expr) (pad : String) : MetaM String := do
 private partial def render (term : Expr) (pad : String) : MetaM String := do
   let e := term.consumeMData
   if e.isFVar then return ← localName e
+  if let .lit (.strVal s) := e then return reprStr s
   let some n := e.getAppFn.constName? | throwError "Unsupported ARM64 term {e}"
   let args := e.getAppArgs
   let last := args.size - 1
@@ -212,6 +216,7 @@ private def fits (n : Name) (nested : List Name) : MetaM String := do
 /-- Constructors named after their mnemonic print and parse without a table. -/
 private def nameFn (n : Name) : MetaM String := do
   let arms ← (← ctors n).mapM fun c => fieldsOf c fun xs => do
+    if c == ``VShift.lane then return (".Lane { kind, .. }", "kind.name()")
     return ("." ++ variant c ++ (if xs.isEmpty then "" else " { .. }"), "\"" ++ c.getString! ++ "\"")
   return "pub fn " ++ bloodType n ++ ".name(x: " ++ bloodType n ++ ") -> str {\n    " ++
     matchText "x" "    " arms ++ "\n}"
@@ -225,11 +230,57 @@ private def lookup (n : Name) (fn param ty : String) (key : String → Option St
 private def number (s : String) : Option String := (s.drop 1).toString.toNat?.map toString
 private def quoted (s : String) : Option String := some ("\"" ++ s ++ "\"")
 
+private def tagName [Repr α] (x : α) : String :=
+  "." ++ ((reprStr x).splitOn "." |>.getLast!).capitalize
+
+private def vectorOp : VectorOp → String
+  | .neon op a => ".Neon" ++ braces ["op: " ++ tagName op, "arr: " ++ tagName a]
+  | .moveV a => ".MoveV" ++ braces ["arr: " ++ tagName a]
+  | .extract full => ".Extract" ++ braces [s!"full: {full}"]
+  | .shift op bits =>
+    let kind := match op with
+      | .lane k full => ".Lane" ++ braces ["kind: " ++ tagName k, s!"full: {full}"]
+      | _ => tagName op
+    ".Shift" ++ braces ["op: " ++ kind, s!"bits: {bits}"]
+  | .crypto2 op => ".Crypto2" ++ braces ["op: " ++ tagName op]
+  | .crypto3 op => ".Crypto3" ++ braces ["op: " ++ tagName op]
+  | .vec8 op => ".Vec8" ++ braces ["op: " ++ tagName op]
+
+/-- Project the same rows into a mnemonic index for effects and a precise
+    operand index for parsing. Refuse ambiguous spellings at generation. -/
+private def vectorTable : MetaM String := do
+  let mut specs := []
+  let mut forms := []
+  for row in vectorForms do
+    let key := reprStr (String.intercalate "." (row.name :: row.lanes))
+    if forms.any (fun (k,_) => k == key) then throwError "Duplicate vector form {key}"
+    forms := forms ++ [(key, ".Some(" ++ vectorOp row.op ++ ")")]
+    let name := reprStr row.name
+    let count := if row.op matches .neon .tbl2 _ then 3 else row.lanes.length
+    let spec := ".Some(Arm64VectorSpec" ++ braces [s!"count: {count}", s!"reads_dst: {row.readsDst}",
+      "feature: " ++ reprStr row.feature] ++ ")"
+    if let some old := specs.lookup name then
+      unless old == spec do throwError "Inconsistent vector properties for {name}"
+    else specs := specs ++ [(name,spec)]
+  let crypto := Crypto3.all.map fun op =>
+    (tagName op, "(" ++ String.intercalate ", " (op.lanes.map reprStr) ++ ")")
+  return String.intercalate "\n\n" [
+    "pub struct Arm64VectorSpec {\n    pub count: u8\n    pub reads_dst: bool\n    pub feature: str\n}",
+    "pub fn arm64_vector_spec(name: str) -> Option<Arm64VectorSpec> {\n    " ++
+      matchText "name" "    " (specs ++ [("_",".None")]) ++ "\n}",
+    "pub fn arm64_feature(name: str) -> str {\n    if arm64_vector_spec(name) is .Some(s) { s.feature.clone() } else { \"\" }\n}",
+    "pub fn arm64_neon_reads_dst(name: str) -> bool {\n    arm64_vector_spec(name) is .Some(s) && s.reads_dst\n}",
+    "pub fn arm64_vector_form(key: str) -> Option<Arm64VectorOp> {\n    " ++
+      matchText "key" "    " (forms ++ [("_",".None")]) ++ "\n}",
+    "pub fn Arm64Crypto3.lanes(op: Arm64Crypto3) -> (str, str, str) {\n    " ++
+      matchText "op" "    " crypto ++ "\n}"]
+
+set_option maxHeartbeats 4000000 in
 private def generate : MetaM String := do
   let schema := String.intercalate "\n\n" (s!"/// BRK immediate that Lean must prove unreachable.\npub const ARM64_PROOF_TRAP: u16 = {proofTrap}" ::
     (← types.mapM enumDecl) ++
     (← functions.mapM fun (n, p) => functionDecl n p) ++
-    [← fits ``Offset [], ← fits ``Arm64Insn [``Offset]])
+    [← fits ``Offset [], ← fits ``Arm64Insn [``Offset], ← vectorTable])
   let hash : UInt64 := schema.toUTF8.data.foldl (fun h b => (h ^^^ b.toUInt64) * 1099511628211) 14695981039346656037
   unless hash == arm64SchemaFingerprint do
     throwError "The ARM64 instruction schema changed. Set arm64SchemaFingerprint to {hash} in Arm64Mach.lean."
@@ -240,16 +291,13 @@ private def generate : MetaM String := do
 pub fn Arm64Insn.encode(x: Arm64Insn) -> Option<u32> {
     if x.fits() && x.valid() { .Some(arm64_word(x)) } else { .None }
 }",
-    ← nameFn ``Arm64Reg, ← nameFn ``Arm64Cond, ← nameFn ``Alu, ← nameFn ``Ext, ← nameFn ``Neon, ← nameFn ``VShift, ← nameFn ``BitOp, ← nameFn ``Vec8,
+    ← nameFn ``Arm64Reg, ← nameFn ``Arm64Cond, ← nameFn ``Alu, ← nameFn ``Ext, ← nameFn ``Neon, ← nameFn ``LaneShift, ← nameFn ``VShift, ← nameFn ``BitOp, ← nameFn ``Vec8,
     ← nameFn ``Crypto2, ← nameFn ``Crypto3, ← nameFn ``Carry,
-    ← lookup ``Crypto2 "arm64_crypto2" "name" "str" quoted,
-    ← lookup ``Crypto3 "arm64_crypto3" "name" "str" quoted,
     ← lookup ``Carry "arm64_carry" "name" "str" quoted,
     ← nameFn ``Access, ← nameFn ``ScalarFP,
     ← lookup ``Arm64Reg "arm64_reg" "n" "u8" number, ← lookup ``Arm64VReg "arm64_vreg" "n" "u8" number,
     ← lookup ``Arm64Cond "arm64_cond" "name" "str" quoted, ← lookup ``Alu "arm64_alu" "name" "str" quoted,
-    ← lookup ``Ext "arm64_ext" "name" "str" quoted, ← lookup ``Neon "arm64_neon" "name" "str" quoted,
-    ← lookup ``VShift "arm64_vshift" "name" "str" quoted,
+    ← lookup ``Ext "arm64_ext" "name" "str" quoted,
     ← lookup ``BitOp "arm64_bitop" "name" "str" quoted,
     ← lookup ``ScalarFP "arm64_scalar_fp" "name" "str" quoted] ++ "\n"
 
@@ -257,4 +305,5 @@ elab "arm64Blood%" : term => return mkStrLit (← generate)
 
 end MallowCert.ExportArm64
 
+set_option maxHeartbeats 4000000 in
 def MallowCert.exportArm64Blood : String := arm64Blood%

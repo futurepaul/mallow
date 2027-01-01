@@ -1,7 +1,7 @@
 // GENERATED FROM lean/MallowCert/Arm64Mach.lean — DO NOT EDIT BY HAND
 namespace mallow.isa
 
-pub const ARM64_SCHEMA_FINGERPRINT: u64 = 12981595484569831786
+pub const ARM64_SCHEMA_FINGERPRINT: u64 = 10364608394705075563
 
 /// BRK immediate that Lean must prove unreachable.
 pub const ARM64_PROOF_TRAP: u16 = 2
@@ -178,10 +178,31 @@ pub enum Arm64Neon {
 }
 
 @derive(Copy, Eq, Show)
+pub enum Arm64LaneShift {
+    Shl
+    Ushr
+    Sshr
+    Sli
+    Sri
+}
+
+@derive(Copy, Eq, Show)
 pub enum Arm64VShift {
     Sqrshrun
     Sqrshrun2
     Uxtl
+    Lane { kind: Arm64LaneShift, full: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arm64VectorOp {
+    Neon { op: Arm64Neon, arr: Arm64Lanes }
+    MoveV { arr: Arm64Lanes }
+    Extract { full: bool }
+    Shift { op: Arm64VShift, bits: u32 }
+    Crypto2 { op: Arm64Crypto2 }
+    Crypto3 { op: Arm64Crypto3 }
+    Vec8 { op: Arm64Vec8 }
 }
 
 @derive(Copy, Eq, Show)
@@ -579,12 +600,86 @@ pub fn Arm64Neon.valid(op: Arm64Neon, a: Arm64Lanes) -> bool {
     }
 }
 
-pub fn Arm64Neon.readsDst(x: Arm64Neon) -> bool {
+pub fn Arm64Lanes.suffix(x: Arm64Lanes) -> str {
     match x {
-        .Add | .Sub | .Eor | .Orr | .And | .Fadd | .Fmin | .Fmax | .Fmul | .Tbl | .Tbl2 | .Zip1 | .Zip2
-        | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Umull | .Umull2 | .Sqrdmulh | .Urhadd | .Uqadd | .Uqsub
-        | .Uabd | .Umin | .Umax | .Cmhi => false
-        .Fmla | .Umlal | .Umlsl | .Smlal | .Bsl | .Udot | .Usdot => true
+        .B8 => "8b"
+        .H4 => "4h"
+        .S2 => "2s"
+        .B16 => "16b"
+        .H8 => "8h"
+        .S4 => "4s"
+        .D2 => "2d"
+    }
+}
+
+priv fn Arm64Lanes.widen(x: Arm64Lanes) -> Arm64Lanes {
+    match x {
+        .B8 | .B16 => Arm64Lanes.H8
+        .H4 | .H8 => Arm64Lanes.S4
+        .S2 | .S4 | .D2 => Arm64Lanes.D2
+    }
+}
+
+pub fn Arm64Neon.dst(op: Arm64Neon, a: Arm64Lanes) -> Arm64Lanes {
+    match op {
+        .Add | .Sub | .Eor | .Orr | .And | .Fadd | .Fmin | .Fmax | .Fmul | .Fmla | .Tbl | .Tbl2 | .Zip1
+        | .Zip2 | .Uzp1 | .Uzp2 | .Trn1 | .Trn2 | .Sqrdmulh | .Urhadd | .Uqadd | .Uqsub | .Uabd | .Umin
+        | .Umax | .Cmhi | .Bsl => a
+        .Umull | .Umull2 | .Umlal | .Umlsl | .Smlal => Arm64Lanes.widen(a)
+        .Udot | .Usdot => (if Arm64Lanes.full(a) { Arm64Lanes.S4 } else { Arm64Lanes.S2 })
+    }
+}
+
+priv fn arm64_shiftLanes(w: u32, full: bool) -> Arm64Lanes {
+    (if (w == 8u32) { (if full { Arm64Lanes.B16 } else { Arm64Lanes.B8 }) } else { (if (w == 16u32) { (if full { Arm64Lanes.H8 } else { Arm64Lanes.H4 }) } else { (if (w == 32u32) { (if full { Arm64Lanes.S4 } else { Arm64Lanes.S2 }) } else { Arm64Lanes.D2 }) }) })
+}
+
+pub fn arm64_shiftWidth(imm: u32) -> u32 {
+    (if (imm < 16u32) { 8u32 } else { (if (imm < 32u32) { 16u32 } else { (if (imm < 64u32) { 32u32 } else { 64u32 }) }) })
+}
+
+pub fn Arm64VShift.src(op: Arm64VShift, w: u32) -> Arm64Lanes {
+    match op {
+        .Sqrshrun | .Sqrshrun2 => Arm64Lanes.widen(arm64_shiftLanes(w, false))
+        .Uxtl => arm64_shiftLanes(w, false)
+        .Lane { full, .. } => arm64_shiftLanes(w, full)
+    }
+}
+
+pub fn Arm64VShift.dst(op: Arm64VShift, w: u32) -> Arm64Lanes {
+    match op {
+        .Sqrshrun => arm64_shiftLanes(w, (Arm64VShift.Sqrshrun == Arm64VShift.Sqrshrun2))
+        .Sqrshrun2 => arm64_shiftLanes(w, (Arm64VShift.Sqrshrun2 == Arm64VShift.Sqrshrun2))
+        .Uxtl => Arm64Lanes.widen(arm64_shiftLanes(w, false))
+        .Lane { full, .. } => arm64_shiftLanes(w, full)
+    }
+}
+
+pub fn Arm64VShift.left(x: Arm64VShift) -> bool {
+    match x {
+        .Sqrshrun | .Sqrshrun2 => false
+        .Uxtl => true
+        .Lane { kind, .. } => match kind {
+            .Shl | .Sli => true
+            .Ushr | .Sshr | .Sri => false
+        }
+    }
+}
+
+pub fn Arm64Crypto2.lanes(x: Arm64Crypto2) -> str {
+    match x {
+        .Aese | .Aesmc => "16b"
+        .Sha256su0 => "4s"
+    }
+}
+
+priv fn Arm64LaneShift.opcode(x: Arm64LaneShift) -> u32 {
+    match x {
+        .Shl => 0xf005400u32
+        .Ushr => 0x2f000400u32
+        .Sshr => 0xf000400u32
+        .Sli => 0x2f005400u32
+        .Sri => 0x2f004400u32
     }
 }
 
@@ -593,11 +688,16 @@ priv fn Arm64VShift.opcode(x: Arm64VShift) -> u32 {
         .Sqrshrun => 0x2f008c00u32
         .Sqrshrun2 => 0x6f008c00u32
         .Uxtl => 0x2f00a400u32
+        .Lane { kind, full } => (Arm64LaneShift.opcode(kind) | (if full { 0x40000000u32 } else { 0u32 }))
     }
 }
 
 priv fn Arm64VShift.valid(op: Arm64VShift, imm: u32) -> bool {
-    (if (op == Arm64VShift.Uxtl) { ((imm == 8u32) || (imm == 16u32) || (imm == 32u32)) } else { (7u32 < imm) })
+    match op {
+        .Sqrshrun | .Sqrshrun2 => ((7u32 < imm) && (imm < 64u32))
+        .Uxtl => ((imm == 8u32) || (imm == 16u32) || (imm == 32u32))
+        .Lane { full, .. } => ((7u32 < imm) && (full || (imm < 64u32)))
+    }
 }
 
 priv fn Arm64BitOp.opcode(w: Arm64Width, x: Arm64BitOp) -> u32 {
@@ -813,7 +913,254 @@ priv fn Arm64Insn.fits(x: Arm64Insn) -> bool {
         .BCond { delta, .. } | .Cbz { delta, .. } | .Cbnz { delta, .. } => delta < 524288
         .Tbnz63 { delta, .. } => delta < 16384
         .ExtractV { k, .. } => k < 16
-        .ShiftV { imm, .. } => imm < 64
+        .ShiftV { imm, .. } => imm < 128
+    }
+}
+
+pub struct Arm64VectorSpec {
+    pub count: u8
+    pub reads_dst: bool
+    pub feature: str
+}
+
+pub fn arm64_vector_spec(name: str) -> Option<Arm64VectorSpec> {
+    match name {
+        "add" | "sub" | "eor" | "orr" | "and" | "fadd" | "fmin" | "fmax" | "fmul" | "tbl" | "zip1"
+        | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2" | "umull" | "umull2" | "sqrdmulh" | "urhadd"
+        | "uqadd" | "uqsub" | "uabd" | "umin" | "umax" | "cmhi" | "sqrshrun" | "shl" | "ushr" | "sshr" => .Some(Arm64VectorSpec { count: 3, reads_dst: false, feature: "" })
+        "fmla" | "umlal" | "umlsl" | "smlal" | "bsl" | "sqrshrun2" | "sli" | "sri" => .Some(Arm64VectorSpec { count: 3, reads_dst: true, feature: "" })
+        "udot" => .Some(Arm64VectorSpec { count: 3, reads_dst: true, feature: "dotprod" })
+        "usdot" => .Some(Arm64VectorSpec { count: 3, reads_dst: true, feature: "i8mm" })
+        "uxtl" | "mov" | "cnt" | "addv" => .Some(Arm64VectorSpec { count: 2, reads_dst: false, feature: "" })
+        "aese" => .Some(Arm64VectorSpec { count: 2, reads_dst: true, feature: "aes" })
+        "aesmc" => .Some(Arm64VectorSpec { count: 2, reads_dst: false, feature: "aes" })
+        "sha256su0" => .Some(Arm64VectorSpec { count: 2, reads_dst: true, feature: "sha2" })
+        "pmull" | "pmull2" => .Some(Arm64VectorSpec { count: 3, reads_dst: false, feature: "pmull" })
+        "sha256h" | "sha256h2" | "sha256su1" => .Some(Arm64VectorSpec { count: 3, reads_dst: true, feature: "sha2" })
+        "ext" => .Some(Arm64VectorSpec { count: 4, reads_dst: false, feature: "" })
+        _ => .None
+    }
+}
+
+pub fn arm64_feature(name: str) -> str {
+    if arm64_vector_spec(name) is .Some(s) { s.feature.clone() } else { "" }
+}
+
+pub fn arm64_neon_reads_dst(name: str) -> bool {
+    arm64_vector_spec(name) is .Some(s) && s.reads_dst
+}
+
+pub fn arm64_vector_form(key: str) -> Option<Arm64VectorOp> {
+    match key {
+        "add.8b.8b.8b" => .Some(.Neon { op: .Add, arr: .B8 })
+        "add.4h.4h.4h" => .Some(.Neon { op: .Add, arr: .H4 })
+        "add.2s.2s.2s" => .Some(.Neon { op: .Add, arr: .S2 })
+        "add.16b.16b.16b" => .Some(.Neon { op: .Add, arr: .B16 })
+        "add.8h.8h.8h" => .Some(.Neon { op: .Add, arr: .H8 })
+        "add.4s.4s.4s" => .Some(.Neon { op: .Add, arr: .S4 })
+        "add.2d.2d.2d" => .Some(.Neon { op: .Add, arr: .D2 })
+        "sub.8b.8b.8b" => .Some(.Neon { op: .Sub, arr: .B8 })
+        "sub.4h.4h.4h" => .Some(.Neon { op: .Sub, arr: .H4 })
+        "sub.2s.2s.2s" => .Some(.Neon { op: .Sub, arr: .S2 })
+        "sub.16b.16b.16b" => .Some(.Neon { op: .Sub, arr: .B16 })
+        "sub.8h.8h.8h" => .Some(.Neon { op: .Sub, arr: .H8 })
+        "sub.4s.4s.4s" => .Some(.Neon { op: .Sub, arr: .S4 })
+        "sub.2d.2d.2d" => .Some(.Neon { op: .Sub, arr: .D2 })
+        "eor.8b.8b.8b" => .Some(.Neon { op: .Eor, arr: .B8 })
+        "eor.16b.16b.16b" => .Some(.Neon { op: .Eor, arr: .B16 })
+        "orr.8b.8b.8b" => .Some(.Neon { op: .Orr, arr: .B8 })
+        "orr.16b.16b.16b" => .Some(.Neon { op: .Orr, arr: .B16 })
+        "and.8b.8b.8b" => .Some(.Neon { op: .And, arr: .B8 })
+        "and.16b.16b.16b" => .Some(.Neon { op: .And, arr: .B16 })
+        "fadd.4s.4s.4s" => .Some(.Neon { op: .Fadd, arr: .S4 })
+        "fmin.4s.4s.4s" => .Some(.Neon { op: .Fmin, arr: .S4 })
+        "fmax.4s.4s.4s" => .Some(.Neon { op: .Fmax, arr: .S4 })
+        "fmul.4s.4s.4s" => .Some(.Neon { op: .Fmul, arr: .S4 })
+        "fmla.4s.4s.4s" => .Some(.Neon { op: .Fmla, arr: .S4 })
+        "tbl.8b.16b.8b" => .Some(.Neon { op: .Tbl, arr: .B8 })
+        "tbl.16b.16b.16b" => .Some(.Neon { op: .Tbl, arr: .B16 })
+        "tbl.8b.16b.16b.8b" => .Some(.Neon { op: .Tbl2, arr: .B8 })
+        "tbl.16b.16b.16b.16b" => .Some(.Neon { op: .Tbl2, arr: .B16 })
+        "zip1.8b.8b.8b" => .Some(.Neon { op: .Zip1, arr: .B8 })
+        "zip1.4h.4h.4h" => .Some(.Neon { op: .Zip1, arr: .H4 })
+        "zip1.2s.2s.2s" => .Some(.Neon { op: .Zip1, arr: .S2 })
+        "zip1.16b.16b.16b" => .Some(.Neon { op: .Zip1, arr: .B16 })
+        "zip1.8h.8h.8h" => .Some(.Neon { op: .Zip1, arr: .H8 })
+        "zip1.4s.4s.4s" => .Some(.Neon { op: .Zip1, arr: .S4 })
+        "zip1.2d.2d.2d" => .Some(.Neon { op: .Zip1, arr: .D2 })
+        "zip2.8b.8b.8b" => .Some(.Neon { op: .Zip2, arr: .B8 })
+        "zip2.4h.4h.4h" => .Some(.Neon { op: .Zip2, arr: .H4 })
+        "zip2.2s.2s.2s" => .Some(.Neon { op: .Zip2, arr: .S2 })
+        "zip2.16b.16b.16b" => .Some(.Neon { op: .Zip2, arr: .B16 })
+        "zip2.8h.8h.8h" => .Some(.Neon { op: .Zip2, arr: .H8 })
+        "zip2.4s.4s.4s" => .Some(.Neon { op: .Zip2, arr: .S4 })
+        "zip2.2d.2d.2d" => .Some(.Neon { op: .Zip2, arr: .D2 })
+        "uzp1.8b.8b.8b" => .Some(.Neon { op: .Uzp1, arr: .B8 })
+        "uzp1.4h.4h.4h" => .Some(.Neon { op: .Uzp1, arr: .H4 })
+        "uzp1.2s.2s.2s" => .Some(.Neon { op: .Uzp1, arr: .S2 })
+        "uzp1.16b.16b.16b" => .Some(.Neon { op: .Uzp1, arr: .B16 })
+        "uzp1.8h.8h.8h" => .Some(.Neon { op: .Uzp1, arr: .H8 })
+        "uzp1.4s.4s.4s" => .Some(.Neon { op: .Uzp1, arr: .S4 })
+        "uzp1.2d.2d.2d" => .Some(.Neon { op: .Uzp1, arr: .D2 })
+        "uzp2.8b.8b.8b" => .Some(.Neon { op: .Uzp2, arr: .B8 })
+        "uzp2.4h.4h.4h" => .Some(.Neon { op: .Uzp2, arr: .H4 })
+        "uzp2.2s.2s.2s" => .Some(.Neon { op: .Uzp2, arr: .S2 })
+        "uzp2.16b.16b.16b" => .Some(.Neon { op: .Uzp2, arr: .B16 })
+        "uzp2.8h.8h.8h" => .Some(.Neon { op: .Uzp2, arr: .H8 })
+        "uzp2.4s.4s.4s" => .Some(.Neon { op: .Uzp2, arr: .S4 })
+        "uzp2.2d.2d.2d" => .Some(.Neon { op: .Uzp2, arr: .D2 })
+        "trn1.8b.8b.8b" => .Some(.Neon { op: .Trn1, arr: .B8 })
+        "trn1.4h.4h.4h" => .Some(.Neon { op: .Trn1, arr: .H4 })
+        "trn1.2s.2s.2s" => .Some(.Neon { op: .Trn1, arr: .S2 })
+        "trn1.16b.16b.16b" => .Some(.Neon { op: .Trn1, arr: .B16 })
+        "trn1.8h.8h.8h" => .Some(.Neon { op: .Trn1, arr: .H8 })
+        "trn1.4s.4s.4s" => .Some(.Neon { op: .Trn1, arr: .S4 })
+        "trn1.2d.2d.2d" => .Some(.Neon { op: .Trn1, arr: .D2 })
+        "trn2.8b.8b.8b" => .Some(.Neon { op: .Trn2, arr: .B8 })
+        "trn2.4h.4h.4h" => .Some(.Neon { op: .Trn2, arr: .H4 })
+        "trn2.2s.2s.2s" => .Some(.Neon { op: .Trn2, arr: .S2 })
+        "trn2.16b.16b.16b" => .Some(.Neon { op: .Trn2, arr: .B16 })
+        "trn2.8h.8h.8h" => .Some(.Neon { op: .Trn2, arr: .H8 })
+        "trn2.4s.4s.4s" => .Some(.Neon { op: .Trn2, arr: .S4 })
+        "trn2.2d.2d.2d" => .Some(.Neon { op: .Trn2, arr: .D2 })
+        "umull.8h.8b.8b" => .Some(.Neon { op: .Umull, arr: .B8 })
+        "umull.4s.4h.4h" => .Some(.Neon { op: .Umull, arr: .H4 })
+        "umull.2d.2s.2s" => .Some(.Neon { op: .Umull, arr: .S2 })
+        "umull2.8h.16b.16b" => .Some(.Neon { op: .Umull2, arr: .B16 })
+        "umull2.4s.8h.8h" => .Some(.Neon { op: .Umull2, arr: .H8 })
+        "umull2.2d.4s.4s" => .Some(.Neon { op: .Umull2, arr: .S4 })
+        "umlal.8h.8b.8b" => .Some(.Neon { op: .Umlal, arr: .B8 })
+        "umlal.4s.4h.4h" => .Some(.Neon { op: .Umlal, arr: .H4 })
+        "umlal.2d.2s.2s" => .Some(.Neon { op: .Umlal, arr: .S2 })
+        "umlsl.8h.8b.8b" => .Some(.Neon { op: .Umlsl, arr: .B8 })
+        "umlsl.4s.4h.4h" => .Some(.Neon { op: .Umlsl, arr: .H4 })
+        "umlsl.2d.2s.2s" => .Some(.Neon { op: .Umlsl, arr: .S2 })
+        "smlal.8h.8b.8b" => .Some(.Neon { op: .Smlal, arr: .B8 })
+        "smlal.4s.4h.4h" => .Some(.Neon { op: .Smlal, arr: .H4 })
+        "smlal.2d.2s.2s" => .Some(.Neon { op: .Smlal, arr: .S2 })
+        "sqrdmulh.4h.4h.4h" => .Some(.Neon { op: .Sqrdmulh, arr: .H4 })
+        "sqrdmulh.2s.2s.2s" => .Some(.Neon { op: .Sqrdmulh, arr: .S2 })
+        "sqrdmulh.8h.8h.8h" => .Some(.Neon { op: .Sqrdmulh, arr: .H8 })
+        "sqrdmulh.4s.4s.4s" => .Some(.Neon { op: .Sqrdmulh, arr: .S4 })
+        "urhadd.8b.8b.8b" => .Some(.Neon { op: .Urhadd, arr: .B8 })
+        "urhadd.4h.4h.4h" => .Some(.Neon { op: .Urhadd, arr: .H4 })
+        "urhadd.2s.2s.2s" => .Some(.Neon { op: .Urhadd, arr: .S2 })
+        "urhadd.16b.16b.16b" => .Some(.Neon { op: .Urhadd, arr: .B16 })
+        "urhadd.8h.8h.8h" => .Some(.Neon { op: .Urhadd, arr: .H8 })
+        "urhadd.4s.4s.4s" => .Some(.Neon { op: .Urhadd, arr: .S4 })
+        "uqadd.8b.8b.8b" => .Some(.Neon { op: .Uqadd, arr: .B8 })
+        "uqadd.4h.4h.4h" => .Some(.Neon { op: .Uqadd, arr: .H4 })
+        "uqadd.2s.2s.2s" => .Some(.Neon { op: .Uqadd, arr: .S2 })
+        "uqadd.16b.16b.16b" => .Some(.Neon { op: .Uqadd, arr: .B16 })
+        "uqadd.8h.8h.8h" => .Some(.Neon { op: .Uqadd, arr: .H8 })
+        "uqadd.4s.4s.4s" => .Some(.Neon { op: .Uqadd, arr: .S4 })
+        "uqadd.2d.2d.2d" => .Some(.Neon { op: .Uqadd, arr: .D2 })
+        "uqsub.8b.8b.8b" => .Some(.Neon { op: .Uqsub, arr: .B8 })
+        "uqsub.4h.4h.4h" => .Some(.Neon { op: .Uqsub, arr: .H4 })
+        "uqsub.2s.2s.2s" => .Some(.Neon { op: .Uqsub, arr: .S2 })
+        "uqsub.16b.16b.16b" => .Some(.Neon { op: .Uqsub, arr: .B16 })
+        "uqsub.8h.8h.8h" => .Some(.Neon { op: .Uqsub, arr: .H8 })
+        "uqsub.4s.4s.4s" => .Some(.Neon { op: .Uqsub, arr: .S4 })
+        "uqsub.2d.2d.2d" => .Some(.Neon { op: .Uqsub, arr: .D2 })
+        "uabd.8b.8b.8b" => .Some(.Neon { op: .Uabd, arr: .B8 })
+        "uabd.4h.4h.4h" => .Some(.Neon { op: .Uabd, arr: .H4 })
+        "uabd.2s.2s.2s" => .Some(.Neon { op: .Uabd, arr: .S2 })
+        "uabd.16b.16b.16b" => .Some(.Neon { op: .Uabd, arr: .B16 })
+        "uabd.8h.8h.8h" => .Some(.Neon { op: .Uabd, arr: .H8 })
+        "uabd.4s.4s.4s" => .Some(.Neon { op: .Uabd, arr: .S4 })
+        "umin.8b.8b.8b" => .Some(.Neon { op: .Umin, arr: .B8 })
+        "umin.4h.4h.4h" => .Some(.Neon { op: .Umin, arr: .H4 })
+        "umin.2s.2s.2s" => .Some(.Neon { op: .Umin, arr: .S2 })
+        "umin.16b.16b.16b" => .Some(.Neon { op: .Umin, arr: .B16 })
+        "umin.8h.8h.8h" => .Some(.Neon { op: .Umin, arr: .H8 })
+        "umin.4s.4s.4s" => .Some(.Neon { op: .Umin, arr: .S4 })
+        "umax.8b.8b.8b" => .Some(.Neon { op: .Umax, arr: .B8 })
+        "umax.4h.4h.4h" => .Some(.Neon { op: .Umax, arr: .H4 })
+        "umax.2s.2s.2s" => .Some(.Neon { op: .Umax, arr: .S2 })
+        "umax.16b.16b.16b" => .Some(.Neon { op: .Umax, arr: .B16 })
+        "umax.8h.8h.8h" => .Some(.Neon { op: .Umax, arr: .H8 })
+        "umax.4s.4s.4s" => .Some(.Neon { op: .Umax, arr: .S4 })
+        "cmhi.8b.8b.8b" => .Some(.Neon { op: .Cmhi, arr: .B8 })
+        "cmhi.4h.4h.4h" => .Some(.Neon { op: .Cmhi, arr: .H4 })
+        "cmhi.2s.2s.2s" => .Some(.Neon { op: .Cmhi, arr: .S2 })
+        "cmhi.16b.16b.16b" => .Some(.Neon { op: .Cmhi, arr: .B16 })
+        "cmhi.8h.8h.8h" => .Some(.Neon { op: .Cmhi, arr: .H8 })
+        "cmhi.4s.4s.4s" => .Some(.Neon { op: .Cmhi, arr: .S4 })
+        "cmhi.2d.2d.2d" => .Some(.Neon { op: .Cmhi, arr: .D2 })
+        "bsl.8b.8b.8b" => .Some(.Neon { op: .Bsl, arr: .B8 })
+        "bsl.16b.16b.16b" => .Some(.Neon { op: .Bsl, arr: .B16 })
+        "udot.2s.8b.8b" => .Some(.Neon { op: .Udot, arr: .B8 })
+        "udot.4s.16b.16b" => .Some(.Neon { op: .Udot, arr: .B16 })
+        "usdot.2s.8b.8b" => .Some(.Neon { op: .Usdot, arr: .B8 })
+        "usdot.4s.16b.16b" => .Some(.Neon { op: .Usdot, arr: .B16 })
+        "uxtl.8h.8b" => .Some(.Shift { op: .Uxtl, bits: 8 })
+        "uxtl.4s.4h" => .Some(.Shift { op: .Uxtl, bits: 16 })
+        "uxtl.2d.2s" => .Some(.Shift { op: .Uxtl, bits: 32 })
+        "sqrshrun.8b.8h.#" => .Some(.Shift { op: .Sqrshrun, bits: 8 })
+        "sqrshrun.4h.4s.#" => .Some(.Shift { op: .Sqrshrun, bits: 16 })
+        "sqrshrun.2s.2d.#" => .Some(.Shift { op: .Sqrshrun, bits: 32 })
+        "sqrshrun2.16b.8h.#" => .Some(.Shift { op: .Sqrshrun2, bits: 8 })
+        "sqrshrun2.8h.4s.#" => .Some(.Shift { op: .Sqrshrun2, bits: 16 })
+        "sqrshrun2.4s.2d.#" => .Some(.Shift { op: .Sqrshrun2, bits: 32 })
+        "shl.8b.8b.#" => .Some(.Shift { op: .Lane { kind: .Shl, full: false }, bits: 8 })
+        "shl.4h.4h.#" => .Some(.Shift { op: .Lane { kind: .Shl, full: false }, bits: 16 })
+        "shl.2s.2s.#" => .Some(.Shift { op: .Lane { kind: .Shl, full: false }, bits: 32 })
+        "shl.16b.16b.#" => .Some(.Shift { op: .Lane { kind: .Shl, full: true }, bits: 8 })
+        "shl.8h.8h.#" => .Some(.Shift { op: .Lane { kind: .Shl, full: true }, bits: 16 })
+        "shl.4s.4s.#" => .Some(.Shift { op: .Lane { kind: .Shl, full: true }, bits: 32 })
+        "shl.2d.2d.#" => .Some(.Shift { op: .Lane { kind: .Shl, full: true }, bits: 64 })
+        "ushr.8b.8b.#" => .Some(.Shift { op: .Lane { kind: .Ushr, full: false }, bits: 8 })
+        "ushr.4h.4h.#" => .Some(.Shift { op: .Lane { kind: .Ushr, full: false }, bits: 16 })
+        "ushr.2s.2s.#" => .Some(.Shift { op: .Lane { kind: .Ushr, full: false }, bits: 32 })
+        "ushr.16b.16b.#" => .Some(.Shift { op: .Lane { kind: .Ushr, full: true }, bits: 8 })
+        "ushr.8h.8h.#" => .Some(.Shift { op: .Lane { kind: .Ushr, full: true }, bits: 16 })
+        "ushr.4s.4s.#" => .Some(.Shift { op: .Lane { kind: .Ushr, full: true }, bits: 32 })
+        "ushr.2d.2d.#" => .Some(.Shift { op: .Lane { kind: .Ushr, full: true }, bits: 64 })
+        "sshr.8b.8b.#" => .Some(.Shift { op: .Lane { kind: .Sshr, full: false }, bits: 8 })
+        "sshr.4h.4h.#" => .Some(.Shift { op: .Lane { kind: .Sshr, full: false }, bits: 16 })
+        "sshr.2s.2s.#" => .Some(.Shift { op: .Lane { kind: .Sshr, full: false }, bits: 32 })
+        "sshr.16b.16b.#" => .Some(.Shift { op: .Lane { kind: .Sshr, full: true }, bits: 8 })
+        "sshr.8h.8h.#" => .Some(.Shift { op: .Lane { kind: .Sshr, full: true }, bits: 16 })
+        "sshr.4s.4s.#" => .Some(.Shift { op: .Lane { kind: .Sshr, full: true }, bits: 32 })
+        "sshr.2d.2d.#" => .Some(.Shift { op: .Lane { kind: .Sshr, full: true }, bits: 64 })
+        "sli.8b.8b.#" => .Some(.Shift { op: .Lane { kind: .Sli, full: false }, bits: 8 })
+        "sli.4h.4h.#" => .Some(.Shift { op: .Lane { kind: .Sli, full: false }, bits: 16 })
+        "sli.2s.2s.#" => .Some(.Shift { op: .Lane { kind: .Sli, full: false }, bits: 32 })
+        "sli.16b.16b.#" => .Some(.Shift { op: .Lane { kind: .Sli, full: true }, bits: 8 })
+        "sli.8h.8h.#" => .Some(.Shift { op: .Lane { kind: .Sli, full: true }, bits: 16 })
+        "sli.4s.4s.#" => .Some(.Shift { op: .Lane { kind: .Sli, full: true }, bits: 32 })
+        "sli.2d.2d.#" => .Some(.Shift { op: .Lane { kind: .Sli, full: true }, bits: 64 })
+        "sri.8b.8b.#" => .Some(.Shift { op: .Lane { kind: .Sri, full: false }, bits: 8 })
+        "sri.4h.4h.#" => .Some(.Shift { op: .Lane { kind: .Sri, full: false }, bits: 16 })
+        "sri.2s.2s.#" => .Some(.Shift { op: .Lane { kind: .Sri, full: false }, bits: 32 })
+        "sri.16b.16b.#" => .Some(.Shift { op: .Lane { kind: .Sri, full: true }, bits: 8 })
+        "sri.8h.8h.#" => .Some(.Shift { op: .Lane { kind: .Sri, full: true }, bits: 16 })
+        "sri.4s.4s.#" => .Some(.Shift { op: .Lane { kind: .Sri, full: true }, bits: 32 })
+        "sri.2d.2d.#" => .Some(.Shift { op: .Lane { kind: .Sri, full: true }, bits: 64 })
+        "aese.16b.16b" => .Some(.Crypto2 { op: .Aese })
+        "aesmc.16b.16b" => .Some(.Crypto2 { op: .Aesmc })
+        "sha256su0.4s.4s" => .Some(.Crypto2 { op: .Sha256su0 })
+        "pmull.1q.1d.1d" => .Some(.Crypto3 { op: .Pmull })
+        "pmull2.1q.2d.2d" => .Some(.Crypto3 { op: .Pmull2 })
+        "sha256h...4s" => .Some(.Crypto3 { op: .Sha256h })
+        "sha256h2...4s" => .Some(.Crypto3 { op: .Sha256h2 })
+        "sha256su1.4s.4s.4s" => .Some(.Crypto3 { op: .Sha256su1 })
+        "mov.8b.8b" => .Some(.MoveV { arr: .B8 })
+        "ext.8b.8b.8b.#" => .Some(.Extract { full: false })
+        "mov.16b.16b" => .Some(.MoveV { arr: .B16 })
+        "ext.16b.16b.16b.#" => .Some(.Extract { full: true })
+        "cnt.8b.8b" => .Some(.Vec8 { op: .Cnt })
+        "addv.b.8b" => .Some(.Vec8 { op: .Addv })
+        _ => .None
+    }
+}
+
+pub fn Arm64Crypto3.lanes(op: Arm64Crypto3) -> (str, str, str) {
+    match op {
+        .Pmull => ("1q", "1d", "1d")
+        .Pmull2 => ("1q", "2d", "2d")
+        .Sha256h | .Sha256h2 => ("", "", "4s")
+        .Sha256su1 => ("4s", "4s", "4s")
     }
 }
 
@@ -945,11 +1292,22 @@ pub fn Arm64Neon.name(x: Arm64Neon) -> str {
     }
 }
 
+pub fn Arm64LaneShift.name(x: Arm64LaneShift) -> str {
+    match x {
+        .Shl => "shl"
+        .Ushr => "ushr"
+        .Sshr => "sshr"
+        .Sli => "sli"
+        .Sri => "sri"
+    }
+}
+
 pub fn Arm64VShift.name(x: Arm64VShift) -> str {
     match x {
         .Sqrshrun => "sqrshrun"
         .Sqrshrun2 => "sqrshrun2"
         .Uxtl => "uxtl"
+        .Lane { kind, .. } => kind.name()
     }
 }
 
@@ -993,26 +1351,6 @@ pub fn Arm64Carry.name(x: Arm64Carry) -> str {
         .Adcs => "adcs"
         .Subs => "subs"
         .Sbcs => "sbcs"
-    }
-}
-
-pub fn arm64_crypto2(name: str) -> Option<Arm64Crypto2> {
-    match name {
-        "aese" => .Some(.Aese)
-        "aesmc" => .Some(.Aesmc)
-        "sha256su0" => .Some(.Sha256su0)
-        _ => .None
-    }
-}
-
-pub fn arm64_crypto3(name: str) -> Option<Arm64Crypto3> {
-    match name {
-        "pmull" => .Some(.Pmull)
-        "pmull2" => .Some(.Pmull2)
-        "sha256h" => .Some(.Sha256h)
-        "sha256h2" => .Some(.Sha256h2)
-        "sha256su1" => .Some(.Sha256su1)
-        _ => .None
     }
 }
 
@@ -1171,55 +1509,6 @@ pub fn arm64_ext(name: str) -> Option<Arm64Ext> {
         "sxtb" => .Some(.Sxtb)
         "sxth" => .Some(.Sxth)
         "sxtw" => .Some(.Sxtw)
-        _ => .None
-    }
-}
-
-pub fn arm64_neon(name: str) -> Option<Arm64Neon> {
-    match name {
-        "add" => .Some(.Add)
-        "sub" => .Some(.Sub)
-        "eor" => .Some(.Eor)
-        "orr" => .Some(.Orr)
-        "and" => .Some(.And)
-        "fadd" => .Some(.Fadd)
-        "fmin" => .Some(.Fmin)
-        "fmax" => .Some(.Fmax)
-        "fmul" => .Some(.Fmul)
-        "fmla" => .Some(.Fmla)
-        "tbl" => .Some(.Tbl)
-        "tbl2" => .Some(.Tbl2)
-        "zip1" => .Some(.Zip1)
-        "zip2" => .Some(.Zip2)
-        "uzp1" => .Some(.Uzp1)
-        "uzp2" => .Some(.Uzp2)
-        "trn1" => .Some(.Trn1)
-        "trn2" => .Some(.Trn2)
-        "umull" => .Some(.Umull)
-        "umull2" => .Some(.Umull2)
-        "umlal" => .Some(.Umlal)
-        "umlsl" => .Some(.Umlsl)
-        "smlal" => .Some(.Smlal)
-        "sqrdmulh" => .Some(.Sqrdmulh)
-        "urhadd" => .Some(.Urhadd)
-        "uqadd" => .Some(.Uqadd)
-        "uqsub" => .Some(.Uqsub)
-        "uabd" => .Some(.Uabd)
-        "umin" => .Some(.Umin)
-        "umax" => .Some(.Umax)
-        "cmhi" => .Some(.Cmhi)
-        "bsl" => .Some(.Bsl)
-        "udot" => .Some(.Udot)
-        "usdot" => .Some(.Usdot)
-        _ => .None
-    }
-}
-
-pub fn arm64_vshift(name: str) -> Option<Arm64VShift> {
-    match name {
-        "sqrshrun" => .Some(.Sqrshrun)
-        "sqrshrun2" => .Some(.Sqrshrun2)
-        "uxtl" => .Some(.Uxtl)
         _ => .None
     }
 }

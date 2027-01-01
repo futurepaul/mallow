@@ -93,6 +93,8 @@ inductive Lanes where
   | b8 | h4 | s2 | b16 | h8 | s4 | d2
   deriving DecidableEq, Repr
 
+def Lanes.all : List Lanes := [Lanes.b8,.h4,.s2,.b16,.h8,.s4,.d2]
+
 def Lanes.bits : Lanes → Nat
   | .b8 | .b16 => 8 | .h4 | .h8 => 16 | .s2 | .s4 => 32 | .d2 => 64
 
@@ -109,6 +111,10 @@ inductive Neon where
   | umull | umull2 | umlal | umlsl | smlal | sqrdmulh
   | urhadd | uqadd | uqsub | uabd | umin | umax | cmhi | bsl | udot | usdot
   deriving DecidableEq, Repr
+
+def Neon.all : List Neon := [Neon.add,.sub,.eor,.orr,.and,.fadd,.fmin,.fmax,.fmul,.fmla,
+    .tbl,.tbl2,.zip1,.zip2,.uzp1,.uzp2,.trn1,.trn2,.umull,.umull2,.umlal,.umlsl,.smlal,
+    .sqrdmulh,.urhadd,.uqadd,.uqsub,.uabd,.umin,.umax,.cmhi,.bsl,.udot,.usdot]
 
 def Neon.opcode : Neon → UInt32
   | .add => 0x0e208400 | .sub => 0x2e208400
@@ -143,17 +149,46 @@ def Neon.readsDst : Neon → Bool
   | .fmla | .umlal | .umlsl | .smlal | .bsl | .udot | .usdot => true
   | _ => false
 
-/-- immh:immb encodes twice the destination width minus the right shift.
-    UXTL is USHLL with a zero left shift. -/
+inductive LaneShift where
+  | shl | ushr | sshr | sli | sri
+  deriving DecidableEq, Repr
+
+def LaneShift.opcode : LaneShift → UInt32
+  | .shl => 0x0f005400 | .ushr => 0x2f000400 | .sshr => 0x0f000400
+  | .sli => 0x2f005400 | .sri => 0x2f004400
+
+def LaneShift.all : List LaneShift := [.shl,.ushr,.sshr,.sli,.sri]
+
+/-- immh:immb encodes w+k for left shifts and 2*w-k for right shifts.
+    UXTL is USHLL with a zero left shift. Only Q=1 admits 64-bit lanes. -/
 inductive VShift where
   | sqrshrun | sqrshrun2 | uxtl
+  | lane (kind : LaneShift) (full : Bool)
   deriving DecidableEq, Repr
+
+def VShift.all : List VShift :=
+  [.uxtl,.sqrshrun,.sqrshrun2] ++ LaneShift.all.flatMap fun k => [.lane k false,.lane k true]
 
 def VShift.opcode : VShift → UInt32
   | .sqrshrun => 0x2f008c00 | .sqrshrun2 => 0x6f008c00 | .uxtl => 0x2f00a400
+  | .lane kind full => kind.opcode ||| (if full then (0x40000000 : UInt32) else 0)
 
-def VShift.valid (op : VShift) (imm : BitVec 6) : Bool :=
-  if op == .uxtl then imm.toNat == 8 || imm.toNat == 16 || imm.toNat == 32 else 7 < imm.toNat
+def VShift.valid (op : VShift) (imm : BitVec 7) : Bool :=
+  match op with
+  | .uxtl => imm.toNat == 8 || imm.toNat == 16 || imm.toNat == 32
+  | .lane _ full => 7 < imm.toNat && (full || imm.toNat < 64)
+  | _ => 7 < imm.toNat && imm.toNat < 64
+
+def VShift.left : VShift → Bool
+  | .lane .shl _ | .lane .sli _ | .uxtl => true
+  | _ => false
+
+def VShift.readsDst : VShift → Bool
+  | .lane .sli _ | .lane .sri _ | .sqrshrun2 => true
+  | _ => false
+
+def shiftWidth (imm : Nat) : Nat :=
+  if imm < 16 then 8 else if imm < 32 then 16 else if imm < 64 then 32 else 64
 
 /-- One-source bit operations on a general register. REV16 swaps the bytes
     of each halfword. TZCNT is RBIT followed by CLZ. -/
@@ -239,6 +274,8 @@ inductive Crypto2 where
   | aese | aesmc | sha256su0
   deriving DecidableEq, Repr
 
+def Crypto2.all : List Crypto2 := [Crypto2.aese,.aesmc,.sha256su0]
+
 def Crypto2.opcode : Crypto2 → UInt32
   | .aese => 0x4e284800 | .aesmc => 0x4e286800 | .sha256su0 => 0x5e282800
 
@@ -246,9 +283,104 @@ inductive Crypto3 where
   | pmull | pmull2 | sha256h | sha256h2 | sha256su1
   deriving DecidableEq, Repr
 
+def Crypto3.all : List Crypto3 := [Crypto3.pmull,.pmull2,.sha256h,.sha256h2,.sha256su1]
+
 def Crypto3.opcode : Crypto3 → UInt32
   | .pmull => 0x0ee0e000 | .pmull2 => 0x4ee0e000
   | .sha256h => 0x5e004000 | .sha256h2 => 0x5e005000 | .sha256su1 => 0x5e006000
+
+def Lanes.suffix : Lanes → String
+  | .b8 => "8b" | .h4 => "4h" | .s2 => "2s" | .b16 => "16b"
+  | .h8 => "8h" | .s4 => "4s" | .d2 => "2d"
+
+def Lanes.widen : Lanes → Lanes
+  | .b8 | .b16 => .h8 | .h4 | .h8 => .s4 | _ => .d2
+
+def Neon.dst (op : Neon) (a : Lanes) : Lanes :=
+  match op with
+  | .umull | .umull2 | .umlal | .umlsl | .smlal => a.widen
+  | .udot | .usdot => if a.full then .s4 else .s2
+  | _ => a
+
+def shiftLanes (w : Nat) (full : Bool) : Lanes :=
+  if w == 8 then (if full then .b16 else .b8)
+  else if w == 16 then (if full then .h8 else .h4)
+  else if w == 32 then (if full then .s4 else .s2)
+  else .d2
+
+def VShift.dst (op : VShift) (w : Nat) : Lanes :=
+  match op with
+  | .lane _ full => shiftLanes w full
+  | .uxtl => (shiftLanes w false).widen
+  | _ => shiftLanes w (op == .sqrshrun2)
+
+def VShift.src (op : VShift) (w : Nat) : Lanes :=
+  match op with
+  | .lane _ full => shiftLanes w full
+  | .uxtl => shiftLanes w false
+  | _ => (shiftLanes w false).widen
+
+def Crypto2.readsDst (op : Crypto2) := op != .aesmc
+def Crypto3.readsDst (op : Crypto3) := op != .pmull && op != .pmull2
+
+/-- One entry per legal assembly form. Empty suffixes denote Q registers,
+    # denotes an immediate and TBL's register list is flattened. -/
+inductive VectorOp where
+  | neon (op : Neon) (arr : Lanes)
+  | moveV (arr : Lanes)
+  | extract (full : Bool)
+  | shift (op : VShift) (bits : Nat)
+  | crypto2 (op : Crypto2)
+  | crypto3 (op : Crypto3)
+  | vec8 (op : Vec8)
+  deriving Repr
+
+structure VectorForm where
+  name : String
+  lanes : List String
+  op : VectorOp
+  readsDst : Bool := false
+  feature : String := ""
+
+-- Nullary constructors use their architectural spelling.
+private def mnemonic [Repr α] (op : α) : String :=
+  (reprStr op).splitOn "." |>.getLast!
+
+def Crypto2.lanes : Crypto2 → String
+  | .sha256su0 => "4s" | _ => "16b"
+
+def Crypto3.lanes : Crypto3 → List String
+  | .pmull => ["1q","1d","1d"] | .pmull2 => ["1q","2d","2d"]
+  | .sha256h | .sha256h2 => ["","","4s"]
+  | .sha256su1 => ["4s","4s","4s"]
+
+def vectorForms : List VectorForm :=
+  let neon := Neon.all.flatMap fun op => (Lanes.all.filter op.valid).map fun a =>
+    let src := a.suffix
+    let lanes := match op with
+      | .tbl => [src,"16b",src]
+      | .tbl2 => [src,"16b","16b",src]
+      | _ => [(op.dst a).suffix,src,src]
+    let feature := match op with | .udot => "dotprod" | .usdot => "i8mm" | _ => ""
+    VectorForm.mk (if op == .tbl2 then "tbl" else mnemonic op) lanes (.neon op a) op.readsDst feature
+  let shifts := VShift.all.flatMap fun op =>
+    let name := match op with | .lane k _ => mnemonic k | _ => mnemonic op
+    [8,16,32,64].filterMap fun w => do
+      guard (op.valid (BitVec.ofNat 7 w))
+      let args := [(op.dst w).suffix,(op.src w).suffix] ++ if op == .uxtl then [] else ["#"]
+      return VectorForm.mk name args (.shift op w) op.readsDst ""
+  let crypto2 := Crypto2.all.map fun op =>
+    VectorForm.mk (mnemonic op) [op.lanes,op.lanes] (.crypto2 op) op.readsDst
+      (if op == .sha256su0 then "sha2" else "aes")
+  let crypto3 := Crypto3.all.map fun op =>
+    VectorForm.mk (mnemonic op) op.lanes (.crypto3 op) op.readsDst
+      (if op == .pmull || op == .pmull2 then "pmull" else "sha2")
+  let aliases := [Lanes.b8,.b16].flatMap fun a =>
+    let s := a.suffix
+    [VectorForm.mk "mov" [s,s] (.moveV a) false "", VectorForm.mk "ext" [s,s,s,"#"] (.extract a.full) false ""]
+  neon ++ shifts ++ crypto2 ++ crypto3 ++ aliases ++
+    [{name := "cnt", lanes := ["8b","8b"], op := .vec8 .cnt},
+     {name := "addv", lanes := ["b","8b"], op := .vec8 .addv}]
 
 inductive Carry where
   | adds | adcs | subs | sbcs
@@ -302,7 +434,7 @@ inductive Arm64Insn where
   | fcvtz (w iw : Arm64Width) (unsigned : Bool) (d : Arm64Reg) (n : Arm64VReg)
   | neon (op : Neon) (arr : Lanes) (d n m : Arm64VReg)
   | extractV (full : Bool) (d n m : Arm64VReg) (k : BitVec 4)
-  | shiftV (op : VShift) (d n : Arm64VReg) (imm : BitVec 6)
+  | shiftV (op : VShift) (d n : Arm64VReg) (imm : BitVec 7)
   | bitop (op : BitOp) (w : Arm64Width) (d n : Arm64Reg)
   | vec8 (op : Vec8) (d n : Arm64VReg)
   deriving Repr
@@ -409,7 +541,7 @@ def Arm64Insn.valid : Arm64Insn → Bool
 /-- FNV-1a of the Blood types, encoder and validity checks derived from the
     definitions above. ExportArm64Blood.lean recomputes it and refuses to
     build when they change without this value. -/
-def arm64SchemaFingerprint : UInt64 := 12981595484569831786
+def arm64SchemaFingerprint : UInt64 := 10364608394705075563
 
 
 def vecRegs : List Arm64VReg :=
@@ -435,35 +567,32 @@ private inductive VideoTag where
 private def videoTag (key : Nat) : Option VideoTag := do
   if key &&& 0xbfff87ff == 0x2e000000 then
     return .extract (key >>> 30 == 1) (BitVec.ofNat 4 (key >>> 11))
-  if let some op := [VShift.uxtl,.sqrshrun,.sqrshrun2].find? (·.opcode.toNat == key &&& 0xffdfffff) then
+  if let some op := VShift.all.find? (·.opcode.toNat == key &&& 0xff9fffff) then
     return .shift op
-  let ops := [Neon.add,.sub,.eor,.orr,.and,.fadd,.fmin,.fmax,.fmul,.fmla,
-    .tbl,.tbl2,.zip1,.zip2,.uzp1,.uzp2,.trn1,.trn2,.umull,.umull2,.umlal,.umlsl,.smlal,
-    .sqrdmulh,.urhadd,.uqadd,.uqsub,.uabd,.umin,.umax,.cmhi,.bsl,.udot,.usdot]
   -- Filter by the fixed bits first, then compare the complete encoding.
-  ops.findSome? fun op => do
+  Neon.all.findSome? fun op => do
     guard (op.opcode.toNat &&& 0xbf3fffff == key &&& 0xbf3fffff)
-    let a ← [Lanes.b8,.h4,.s2,.b16,.h8,.s4,.d2].find? fun a =>
+    let a ← Lanes.all.find? fun a =>
       op.valid a && (op.tagBits a).toNat == key
     return .lanes op a
 
-private def imm6 (x : UInt32) := BitVec.ofNat 6 (x.toNat >>> 16)
+private def imm7 (x : UInt32) := BitVec.ofNat 7 (x.toNat >>> 16)
 
 private def extCandidate (w : UInt32) : Option Arm64Insn := do
   let d := field 0 w
   let n := field 5 w
   let m := field 16 w
   let key := tag w
-  if let some op := [Crypto2.aese,.aesmc,.sha256su0].find? (tag ·.opcode == key) then
+  if let some op := Crypto2.all.find? (tag ·.opcode == key) then
     return .crypto2 op (vrAt d) (vrAt n)
-  if let some op := [Crypto3.pmull,.pmull2,.sha256h,.sha256h2,.sha256su1].find? (tag ·.opcode == key) then
+  if let some op := Crypto3.all.find? (tag ·.opcode == key) then
     return .crypto3 op (vrAt d) (vrAt n) (vrAt m)
   if let some op := [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == key) then
     return .carry op (xrAt d) (xrAt n) (xrAt m)
   match ← videoTag key with
   | .lanes op arr => return .neon op arr (vrAt d) (vrAt n) (vrAt m)
   | .extract full k => return .extractV full (vrAt d) (vrAt n) (vrAt m) k
-  | .shift op => return .shiftV op (vrAt d) (vrAt n) (imm6 w)
+  | .shift op => return .shiftV op (vrAt d) (vrAt n) (imm7 w)
 
 private def baseAt (n : Nat) := if n = 31 then Arm64Reg.sp else xrAt n
 
@@ -568,8 +697,8 @@ theorem carry_roundtrip (op : Carry) (d n m : Arm64Reg)
     below are independent, including destructive and overlapping operands. -/
 private def videoFields (x : UInt32) (v : VideoTag) : Prop :=
   x.toNat >>> 24 ≠ 0xd4 ∧ ¬ (x.toNat >>> 24 = 0x3c ∨ x.toNat >>> 24 = 0x3d) ∧ field 0 x = 0 ∧ field 5 x = 0 ∧
-  [Crypto2.aese,.aesmc,.sha256su0].find? (tag ·.opcode == tag x) = none ∧
-  [Crypto3.pmull,.pmull2,.sha256h,.sha256h2,.sha256su1].find? (tag ·.opcode == tag x) = none ∧
+  Crypto2.all.find? (tag ·.opcode == tag x) = none ∧
+  Crypto3.all.find? (tag ·.opcode == tag x) = none ∧
   [Carry.adds,.adcs,.subs,.sbcs].find? (tag ·.opcode == tag x) = none ∧
   videoTag (tag x) = some v
 
@@ -609,29 +738,32 @@ theorem extract_roundtrip (full : Bool) (d n m : Arm64VReg) (k : BitVec 4)
     tag_or, field_or, vFields, Nat.zero_or, Nat.or_zero, ht,hq,h0,h5,h16,h2,h3,hc,hv,ite_false]
   rfl
 
-private theorem shiftFields (op : VShift) (i : BitVec 6) :
+set_option maxHeartbeats 4000000 in
+private theorem shiftFields (op : VShift) (i : BitVec 7) :
     let x := op.opcode ||| (i.toNat.toUInt32 <<< 16)
-    videoFields x (.shift op) ∧ imm6 x = i := by
-  revert i; cases op <;> decide +kernel
+    videoFields x (.shift op) ∧ imm7 x = i := by
+  revert i; cases op with
+  | lane kind full => cases kind <;> cases full <;> decide +kernel
+  | _ => decide +kernel
 
-private theorem imm6_regs (x : UInt32) (d n : Arm64VReg) :
-    imm6 (x ||| d.code ||| (n.code <<< 5)) = imm6 x := by
+private theorem imm7_regs (x : UInt32) (d n : Arm64VReg) :
+    imm7 (x ||| d.code ||| (n.code <<< 5)) = imm7 x := by
   have lo (r : Arm64VReg) : r.code.toNat >>> 16 = 0 ∧ (r.code <<< 5).toNat >>> 16 = 0 := by
     cases r <;> decide
-  simp only [imm6,UInt32.toNat_or,Nat.shiftRight_or_distrib,lo,Nat.or_zero]
+  simp only [imm7,UInt32.toNat_or,Nat.shiftRight_or_distrib,lo,Nat.or_zero]
 
 set_option maxHeartbeats 1500000 in
-theorem shiftV_roundtrip (op : VShift) (d n : Arm64VReg) (i : BitVec 6)
+theorem shiftV_roundtrip (op : VShift) (d n : Arm64VReg) (i : BitVec 7)
     (h : op.valid i = true) :
     decodeExtension (encodeArm64 (.shiftV op d n i)) = some (.shiftV op d n i) := by
   apply Option.filter_eq_some_iff.mpr
   refine ⟨?_, by simp [Arm64Insn.valid,h]⟩
-  suffices ∀ x, videoFields x (.shift op) ∧ imm6 x = i →
+  suffices ∀ x, videoFields x (.shift op) ∧ imm7 x = i →
       candidate (x ||| d.code ||| (n.code <<< 5)) = some (.shiftV op d n i) from
     this _ (shiftFields op i)
   rintro x ⟨⟨ht,hq,h0,h5,h2,h3,hc,hv⟩,hi⟩
   simp only [candidate,extCandidate, UInt32.toNat_or, Nat.shiftRight_or_distrib,
-    tag_or, field_or, vFields, Nat.zero_or, Nat.or_zero, ht,hq,h0,h5,h2,h3,hc,hv,imm6_regs,hi,ite_false]
+    tag_or, field_or, vFields, Nat.zero_or, Nat.or_zero, ht,hq,h0,h5,h2,h3,hc,hv,imm7_regs,hi,ite_false]
   rfl
 
 theorem decodeExtension_brk {w : UInt32} (h : w.toNat >>> 24 = 0xd4) :

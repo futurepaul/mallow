@@ -131,13 +131,8 @@ pub fn lookup_arm64_safe_insn(mnem: str) -> Option<Arm64InsnSpec> {
         || mnem == "bic" || mnem == "lsl" || mnem == "lsr" || mnem == "asr" || mnem == "ror" {
         return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 4, needs_crc32: false, clobbers_flags: false })
     }
-    if mnem != "tbl2" && (arm64_neon(mnem).is_some() || arm64_vshift(mnem).is_some() || mnem == "ext") {
-        let count: u8 = if mnem == "ext" { 4 } else if mnem == "uxtl" { 2 } else { 3 }
-        return .Some(Arm64InsnSpec { class: .VecPure, min_ops: count, max_ops: count, needs_crc32: false, clobbers_flags: false })
-    }
-    if arm64_crypto2(mnem).is_some() || arm64_crypto3(mnem).is_some() {
-        let count: u8 = if arm64_crypto2(mnem).is_some() { 2 } else { 3 }
-        return .Some(Arm64InsnSpec { class: .VecPure, min_ops: count, max_ops: count, needs_crc32: false, clobbers_flags: false })
+    if mnem != "mov" && arm64_vector_spec(mnem) is .Some(spec) {
+        return .Some(Arm64InsnSpec { class: .VecPure, min_ops: spec.count, max_ops: spec.count, needs_crc32: false, clobbers_flags: false })
     }
     if mnem == "adcs" || mnem == "sbcs" {
         return .Some(Arm64InsnSpec { class: .Alu, min_ops: 3, max_ops: 3, needs_crc32: false, clobbers_flags: true })
@@ -196,10 +191,6 @@ pub fn lookup_arm64_safe_insn(mnem: str) -> Option<Arm64InsnSpec> {
     if mnem == "fmov" || mnem == "dup" || mnem == "ins" {
         return .Some(Arm64InsnSpec { class: .VecGprToVec, min_ops: 2, max_ops: 2, needs_crc32: false, clobbers_flags: false })
     }
-    if mnem == "addv" || mnem == "cmeq" || mnem == "cmhi" || mnem == "cmhs"
-        || mnem == "umin" || mnem == "umax" || mnem == "tbl" || mnem == "cnt" {
-        return .Some(Arm64InsnSpec { class: .VecPure, min_ops: 2, max_ops: 3, needs_crc32: false, clobbers_flags: false })
-    }
     if mnem == "crc32b" || mnem == "crc32h" || mnem == "crc32w" || mnem == "crc32x"
         || mnem == "crc32cb" || mnem == "crc32ch" || mnem == "crc32cw" || mnem == "crc32cx" {
         return .Some(Arm64InsnSpec { class: .Crc32, min_ops: 3, max_ops: 3, needs_crc32: true, clobbers_flags: false })
@@ -247,6 +238,11 @@ pub fn check_arm64_safe_asm(
             span,
             "arm64 instruction '$mnem' expects ${spec.min_ops}..${spec.max_ops} operand(s), got $n"
         ))
+    }
+
+    if (spec.class is .VecPure || (!operands.is_empty() && is_arm64_vec_reg(operands[0]) && arm64_vector_spec(mnem).is_some()))
+        && parse_arm64_asm(mnem, operands).is_none() {
+        diags.push(mallow.diag.Diag.at("E0302", span, "invalid NEON operands or lane arrangement for '$mnem'"))
     }
 
     if spec.needs_crc32 && !has_crc32 {
@@ -341,20 +337,17 @@ priv fn arm64_transfer(op: str, reg: str, n: Arm64Reg, off: Arm64Offset, bytes: 
     "$name $reg, ${arm64_address(n, off, bytes)}"
 }
 
+priv fn Arm64VReg.arranged(r: Arm64VReg, lanes: str) -> str {
+    if lanes.is_empty() { "q${r.code()}" } else { "v${r.code()}.$lanes" }
+}
+
 /// GNU assembler syntax. Without a label, a branch prints its displacement.
 pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
     match x {
-        .Crypto2 { op, d, n } => {
-            let lanes = if op is .Sha256su0 { "4s" } else { "16b" }
-            "${op.name()} v${d.code()}.$lanes, v${n.code()}.$lanes"
-        }
-        .Crypto3 { op, d, n, m } => match op {
-            .Pmull | .Pmull2 => {
-                let lanes = if op is .Pmull { "1d" } else { "2d" }
-                "${op.name()} v${d.code()}.1q, v${n.code()}.$lanes, v${m.code()}.$lanes"
-            }
-            .Sha256h | .Sha256h2 => "${op.name()} q${d.code()}, q${n.code()}, v${m.code()}.4s"
-            .Sha256su1 => "sha256su1 v${d.code()}.4s, v${n.code()}.4s, v${m.code()}.4s"
+        .Crypto2 { op, d, n } => "${op.name()} ${d.arranged(op.lanes())}, ${n.arranged(op.lanes())}"
+        .Crypto3 { op, d, n, m } => {
+            let (dst, src, last) = op.lanes()
+            "${op.name()} ${d.arranged(dst)}, ${n.arranged(src)}, ${m.arranged(last)}"
         }
         .Carry { op, d, n, m } => "${op.name()} ${d.name64()}, ${n.name64()}, ${m.name64()}"
         .Tb { nonzero, n, bit, delta } => {
@@ -416,7 +409,7 @@ pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
         .Fcvtz { w, iw, unsigned, d, n } => "${if unsigned { "fcvtzu" } else { "fcvtzs" }} ${iw.reg(d)}, ${w.freg(n)}"
         .Neon { op, arr, d, n, m } => {
             let src = arr.suffix()
-            let dst = neon_dst(op, arr).suffix()
+            let dst = op.dst(arr).suffix()
             if op is .Tbl | .Tbl2 {
                 let extra = if op is .Tbl2 { ", v${(n.code() + 1) % 32}.16b" } else { "" }
                 "tbl v${d.code()}.$dst, {v${n.code()}.16b$extra}, v${m.code()}.$src"
@@ -429,12 +422,10 @@ pub fn Arm64Insn.text(x: Arm64Insn, label: Option<str>) -> str {
             "ext v${d.code()}.$a, v${n.code()}.$a, v${m.code()}.$a, #$k"
         }
         .ShiftV { op, d, n, imm } => {
-            let low: Arm64Lanes = if imm < 16 { .B8 } else if imm < 32 { .H4 } else { .S2 }
-            let wide = low.widen().suffix()
-            if op is .Uxtl { "uxtl v${d.code()}.$wide, v${n.code()}.${low.suffix()}" } else {
-                let dst = if op is .Sqrshrun2 { low.upper() } else { low }
-                "${op.name()} v${d.code()}.${dst.suffix()}, v${n.code()}.$wide, #${low.bits() * 2 - imm}"
-            }
+            let bits = arm64_shiftWidth(imm)
+            let args = "${d.arranged(op.dst(bits).suffix())}, ${n.arranged(op.src(bits).suffix())}"
+            let k = if op.left() { imm - bits } else { 2 * bits - imm }
+            if op is .Uxtl { "${op.name()} $args" } else { "${op.name()} $args, #$k" }
         }
         .Bitop { op, w, d, n } => "${op.name()} ${w.reg(d)}, ${w.reg(n)}"
         .Vec8 { op: .Cnt, d, n } => "cnt v${d.code()}.8b, v${n.code()}.8b"
@@ -530,45 +521,17 @@ priv fn asm_vector(s: str, prefix: str, suffix: str) -> Arm64VReg fails { Arm64A
     asm_some(arm64_vreg(asm_some(parsed)?))?
 }
 
-priv fn Arm64Lanes.suffix(a: Arm64Lanes) -> str {
-    match a {
-        .B8 => "8b", .H4 => "4h", .S2 => "2s", .B16 => "16b", .H8 => "8h", .S4 => "4s", .D2 => "2d"
+// The lexer separates the number and letter of a lane suffix (e.g. "4 s").
+priv fn neon_part(p: str) -> str {
+    let pair = p.split(".")
+    if pair.len() == 2 {
+        let suffix = pair[1].split(" ")
+        if suffix.len() == 2 && suffix[1].len() == 1 {
+            let count: Option<u8> = try std.num.parse_u8(suffix[0])
+            if count.is_some() { return "${pair[0]}.${suffix[0]}${suffix[1]}" }
+        }
     }
-}
-
-priv fn Arm64Lanes.upper(a: Arm64Lanes) -> Arm64Lanes {
-    match a { .B8 => .B16, .H4 => .H8, .S2 => .S4, _ => a }
-}
-
-priv fn Arm64Lanes.widen(a: Arm64Lanes) -> Arm64Lanes {
-    match a { .B8 | .B16 => .H8, .H4 | .H8 => .S4, _ => .D2 }
-}
-
-priv fn neon_dst(op: Arm64Neon, a: Arm64Lanes) -> Arm64Lanes {
-    match op {
-        .Umull | .Umull2 | .Umlal | .Umlsl | .Smlal => a.widen()
-        .Udot | .Usdot => if a.full() { .S4 } else { .S2 }
-        _ => a
-    }
-}
-
-pub fn arm64_neon_reads_dst(op: str) -> bool {
-    if arm64_neon(op) is .Some(kind) { return kind.readsDst() }
-    match op {
-        "sqrshrun2" | "aese" | "sha256h" | "sha256h2" | "sha256su0" | "sha256su1" => true
-        _ => false
-    }
-}
-
-pub fn arm64_feature(op: str) -> str {
-    match op {
-        "aese" | "aesmc" => "aes"
-        "pmull" | "pmull2" => "pmull"
-        "sha256h" | "sha256h2" | "sha256su0" | "sha256su1" => "sha2"
-        "udot" => "dotprod"
-        "usdot" => "i8mm"
-        _ => ""
-    }
+    p.clone()
 }
 
 // Preserve both table inputs independently until register allocation.
@@ -576,92 +539,62 @@ pub fn arm64_neon_parts(op: str, operands: Vec<str>) -> Option<Vec<str>> {
     let parts: Vec<str> = []
     if op == "tbl" && operands.len() != 3 { return .None }
     for i in 0..operands.len() {
-        let p = operands[i].replace("# ", "#").replace(".16 b", ".16b").replace(".8 b", ".8b")
-            .replace(".8 h", ".8h").replace(".4 h", ".4h").replace(".4 s", ".4s").replace(".2 s", ".2s")
-            .replace(".1 q", ".1q").replace(".1 d", ".1d").replace(".2 d", ".2d")
+        let p = operands[i].replace("# ", "#")
         if op == "tbl" && i == 1 {
             if !p.starts_with("{") || !p.ends_with("}") { return .None }
             let table = p[1..p.len() - 1].clone().split(",")
             if table.is_empty() || table.len() > 2 { return .None }
-            for t in table { parts.push(t.trim()) }
-        } else { parts.push(p) }
+            for t in table { parts.push(neon_part(t.trim())) }
+        } else { parts.push(neon_part(p)) }
     }
     .Some(parts)
 }
 
-priv fn asm_arr(p: str) -> Arm64Lanes fails { Arm64AsmError } {
-    let pair = p.split(".")
-    asm_need(pair.len() == 2 && !pair[0].is_empty())?
-    for a in [Arm64Lanes.B8, .H4, .S2, .B16, .H8, .S4, .D2] {
-        if a.suffix() == pair[1] { return a }
-    }
-    fail Arm64AsmError {}
-}
-
 // Leases and physical operands go through the same shape and immediate checks.
 pub fn arm64_neon_insn(op: str, p: Vec<str>, regs: Vec<Arm64VReg>) -> Option<Arm64Insn> {
-    let result: Option<Arm64Insn> = try asm_neon(op, p, regs)
+    let result: Option<Arm64Insn> = try asm_neon(op, p, regs, false)
     if result is .Some(x) && x.encode().is_some() { result } else { .None }
 }
 
-priv fn crypto_lanes(p: str, lanes: str) -> bool {
-    let pair = p.split(".")
-    !pair[0].is_empty() && (if lanes.is_empty() { pair.len() == 1 } else { pair.len() == 2 && pair[1] == lanes })
-}
-
-priv fn asm_neon(op: str, p: Vec<str>, regs: Vec<Arm64VReg>) -> Arm64Insn fails { Arm64AsmError } {
-    asm_need(p.len() >= 2 && regs.len() >= 2)?
-    // A bare v128 lease occupies a Q operand. Arranged operands use V syntax.
-    if arm64_crypto2(op) is .Some(kind) {
-        asm_need(p.len() == 2 && regs.len() == 2)?
-        let lanes = if kind is .Sha256su0 { "4s" } else { "16b" }
-        asm_need(crypto_lanes(p[0], lanes) && crypto_lanes(p[1], lanes))?
-        return .Crypto2 { op: kind, d: regs[0], n: regs[1] }
+// A bare lease has Q syntax. The generated form checks every suffix and
+// immediate position before any register or immediate is consumed.
+priv fn asm_neon(op: str, p: Vec<str>, regs: Vec<Arm64VReg>, physical: bool) -> Arm64Insn fails { Arm64AsmError } {
+    asm_need(!op.contains("."))?
+    let key = op.clone()
+    let count = 0u64
+    for part in p {
+        key.push(".")
+        if part.starts_with("#") { key.push("#"); continue }
+        let pair = part.split(".")
+        asm_need(!pair[0].is_empty() && pair.len() <= 2)?
+        if pair.len() == 2 {
+            asm_need(!pair[1].is_empty() && pair[1] != "#" && pair[1] != "b")?
+            key.push(pair[1])
+        } else if physical && part.starts_with("b") { key.push("b") }
+        count += 1
     }
-    if arm64_crypto3(op) is .Some(kind) {
-        asm_need(p.len() == 3 && regs.len() == 3)?
-        let (dst, src, last) = match kind {
-            .Pmull => ("1q", "1d", "1d")
-            .Pmull2 => ("1q", "2d", "2d")
-            .Sha256h | .Sha256h2 => ("", "", "4s")
-            .Sha256su1 => ("4s", "4s", "4s")
-        }
-        asm_need(crypto_lanes(p[0], dst) && crypto_lanes(p[1], src) && crypto_lanes(p[2], last))?
-        return .Crypto3 { op: kind, d: regs[0], n: regs[1], m: regs[2] }
-    }
-    let dst = asm_arr(p[0])?
-    let src = asm_arr(p[1])?
+    asm_need(count == regs.len() && count >= 2)?
+    let form = asm_some(arm64_vector_form(key))?
     let (d, n) = (regs[0], regs[1])
-    if op == "mov" {
-        asm_need(p.len() == 2 && dst == src)?
-        return .Neon { op: .Orr, arr: src, d, n, m: n }
-    }
-    if arm64_vshift(op) is .Some(kind) {
-        if kind is .Uxtl {
-            asm_need(p.len() == 2 && !src.full() && dst == src.widen())?
-            return .ShiftV { op: kind, d, n, imm: src.bits() }
+    match form {
+        .Crypto2 { op: kind } => .Crypto2 { op: kind, d, n }
+        .Crypto3 { op: kind } => .Crypto3 { op: kind, d, n, m: regs[2] }
+        .MoveV { arr } => .Neon { op: .Orr, arr, d, n, m: n }
+        .Neon { op: kind, arr } => {
+            if kind is .Tbl2 { asm_need(regs[2].code() == (n.code() + 1) % 32)? }
+            .Neon { op: kind, arr, d, n, m: regs[count - 1] }
         }
-        asm_need(p.len() == 3 && dst.bits() < 64 && dst.full() == (kind is .Sqrshrun2) && src == dst.widen())?
-        let k = asm_int(p[2], 1, dst.bits().to_i64())?.to_u32()
-        return .ShiftV { op: kind, d, n, imm: dst.bits() * 2 - k }
-    }
-    asm_need(p.len() >= 3 && regs.len() >= 3)?
-    let m = regs[2]
-    if op == "ext" {
-        asm_need(p.len() == 4 && dst.bits() == 8 && dst == src && dst == asm_arr(p[2])?)?
-        return .ExtractV { full: dst.full(), d, n, m, k: asm_int(p[3], 0, 15)?.to_u32() }
-    }
-    if op == "tbl" {
-        asm_need((p.len() == 3 || p.len() == 4) && regs.len() == p.len() && src is .B16 && dst == asm_arr(p[p.len() - 1])?)?
-        if p.len() == 4 {
-            asm_need(asm_arr(p[2])? is .B16 && m.code() == (n.code() + 1) % 32)?
-            return .Neon { op: .Tbl2, arr: dst, d, n, m: regs[3] }
+        .Extract { full } => .ExtractV { full, d, n, m: regs[2], k: asm_int(p[3], 0, 15)?.to_u32() }
+        .Shift { op: kind, bits } => {
+            let imm = if kind is .Uxtl { bits } else if kind.left() {
+                bits + asm_int(p[2], 0, bits.to_i64() - 1)?.to_u32()
+            } else {
+                2 * bits - asm_int(p[2], 1, bits.to_i64())?.to_u32()
+            }
+            .ShiftV { op: kind, d, n, imm }
         }
-        return .Neon { op: .Tbl, arr: dst, d, n, m }
+        .Vec8 { op: kind } => .Vec8 { op: kind, d, n }
     }
-    let kind = asm_some(arm64_neon(op))?
-    asm_need(!(kind is .Tbl2) && p.len() == 3 && src == asm_arr(p[2])? && dst == neon_dst(kind, src))?
-    .Neon { op: kind, arr: src, d, n, m }
 }
 
 priv fn asm_freg(s: str) -> (Arm64VReg, Arm64Width) fails { Arm64AsmError } {
@@ -711,26 +644,19 @@ priv fn asm_insn(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
         asm_need(len == 2)?
         return asm_transfer(op, p[0], p[1])?
     }
-    if arm64_crypto2(op).is_some() || arm64_crypto3(op).is_some() {
-        let regs: Vec<Arm64VReg> = []
-        for part in p {
-            let pair = part.split(".")
-            regs.push(asm_vector(pair[0], if pair.len() == 1 { "q" } else { "v" }, "")?)
-        }
-        return asm_neon(op, p, regs)?
-    }
     if arm64_carry(op) is .Some(kind) && len == 3 {
         return .Carry { op: kind, d: asm_reg_of(p[0], .W64)?, n: asm_reg_of(p[1], .W64)?, m: asm_reg_of(p[2], .W64)? }
     }
-    if op == "cnt" && len == 2 { return .Vec8 { op: .Cnt, d: asm_vector(p[0], "v", ".8b")?, n: asm_vector(p[1], "v", ".8b")? } }
-    if op == "addv" && len == 2 { return .Vec8 { op: .Addv, d: asm_vector(p[0], "b", "")?, n: asm_vector(p[1], "v", ".8b")? } }
-    if p[0].starts_with("v") {
+    if p[0].starts_with("v") || p[0].starts_with("q") || p[0].starts_with("b") {
         let parts = asm_some(arm64_neon_parts(op, p))?
         let regs: Vec<Arm64VReg> = []
         for part in parts {
-            if !part.starts_with("#") { regs.push(asm_vector(part.split(".")[0], "v", "")?) }
+            if part.starts_with("#") { continue }
+            let pair = part.split(".")
+            let prefix = if pair.len() != 1 { "v" } else if part.starts_with("b") { "b" } else { "q" }
+            regs.push(asm_vector(pair[0], prefix, "")?)
         }
-        return asm_neon(op, parts, regs)?
+        return asm_neon(op, parts, regs, true)?
     }
     if op.starts_with("f") || op == "scvtf" || op == "ucvtf" { return asm_fp(op, p)? }
     asm_integer(op, p)?

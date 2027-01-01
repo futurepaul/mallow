@@ -127,7 +127,7 @@ theorem decode_extractV (full : Bool) (d n m) (k : BitVec 4) (h : (full || k.toN
     decodeArm64Word (encodeArm64 (.extractV full d n m k)) = some (.extractV full d n m k) := by
   simp [decodeArm64Word,extract_roundtrip full d n m k h,preferCompare]
 
-theorem decode_shiftV (op : VShift) (d n) (i : BitVec 6) (h : op.valid i = true) :
+theorem decode_shiftV (op : VShift) (d n) (i : BitVec 7) (h : op.valid i = true) :
     decodeArm64Word (encodeArm64 (.shiftV op d n i)) = some (.shiftV op d n i) := by
   simp [decodeArm64Word,shiftV_roundtrip op d n i h,preferCompare]
 

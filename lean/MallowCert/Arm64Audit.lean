@@ -1,9 +1,20 @@
 import Lean
 import MallowCert.Arm64Ffi
+import MallowCert.Arm64.EncodeSound
 import MallowCert.Arm64.CfgTvFfi
 
 namespace MallowCert.Arm64
 
+#print axioms arm64_encode_eq_imp_step_eq
+#print axioms arm64_encodeProc_sound
+#print axioms checkedEncoding_sound
+#print axioms Ct.heapPlace_sound
+#print axioms Ct.Low.store
+#print axioms arm64_const_time_sound
+#print axioms arm64_checkObject_const_time_sound
+#print axioms arm64_checkObject_sound
+#print axioms positiveCap_sound
+#print axioms sum_within
 #print axioms arm64_checkObject_cfg_tv_sound
 #print axioms Cfg.status_guarantees
 #print axioms Cfg.sourceAddress_ok
@@ -581,11 +592,42 @@ private def spillSecret (wipe : Array Arm64Insn) : Array Arm64Insn :=
 #guard checkArm64ConstTime secret (spillSecret #[.cbnz .w64 .x1 (-1),.mem (.str .w64) .xzr .sp (.scaled 0)])
 #guard !checkArm64ConstTime secret #[.bl "unsummarized",.ret]
 
+-- Both slice bases are public. Only a public index can address either
+-- secret grant. The same rule applies when the grant is a fixed-size pointer.
+private def secretSlices : Arm64Policy :=
+  {secret with privMask := 5, slices := [⟨.reg .x0,.reg .x1,1,false,false⟩,⟨.reg .x2,.reg .x3,1,true,false⟩]}
+private def copyByte (off : Offset) : Array Arm64Insn :=
+  #[.cbz .w64 .x1 5,.cbz .w64 .x3 4,.movz .w64 .x4 0 0,
+    .mem .ldrb .x5 .x0 off,.mem .strb .x5 .x2 off,.ret]
+#guard arm64_certify secretSlices [] (copyByte (.scaled 0))
+#guard arm64_certify secretSlices [] (copyByte (.index .x4 false))
+private def secretBuffer : Arm64Policy :=
+  {secret with privMask := 3, ptrs := [⟨.reg .x0,256,true,false⟩]}
+private def indexedStore : Array Arm64Insn :=
+  #[.extend .uxtb .x3 .x1,.mem .ldrb .x4 .x0 (.scaled 0),.mem .strb .x4 .x0 (.index .x3 false),.ret]
+#guard arm64_certify {secretBuffer with privMask := 1} [] indexedStore
+#guard !arm64_certify secretBuffer [] indexedStore
+#guard !arm64_certify secretBuffer [] #[.mem .ldrb .x4 .x0 (.scaled 0),.cbnz .w64 .x4 1,.ret]
+#guard !arm64_certify secretBuffer [] #[.movz .w64 .x3 7 0,.alu .udiv .w64 .x2 .x1 .x3,.ret]
+#guard !arm64_certify secret [] (spillSecret #[])
+-- Writing through a copy of SP cannot hide a private spill as heap output.
+#guard !arm64_certify secret [] #[.addImm true .w64 .sp .sp 16,.addImm false .w64 .x1 .sp 0,
+  .mem (.str .w64) .x0 .x1 (.scaled 0),.addImm false .w64 .sp .sp 16,.ret]
+
 private def ctWire (tag : UInt8) (mask : List UInt8) : ByteArray :=
   "A6P1".toUTF8 ++ ⟨(tag :: [1,0,102,0,0,0,0,0,0] ++ mask).toArray⟩
 
 open Lean in
 run_cmd do
+  let add := Arm64Insn.addImm false .w64 .x1 .x0 0
+  let lo := Arm64Insn.addLo12 .x1 .x0 "data"
+  unless encodeArm64 add == encodeArm64 lo && relocation add != relocation lo &&
+      checkedEncoding add && checkedEncoding lo && checkedEncoding (.adrp .x0 "data") do
+    throwError "ADD and its relocated spelling must be distinguished by metadata"
+  unless encodeArm64 (.bl "f") == encodeArm64 (.bl "g") && relocation (.bl "f") != relocation (.bl "g") &&
+      checkedEncoding (.bl "f") && checkedEncoding (.bl "g") do
+    throwError "call target missing from encoding check"
+  if checkedEncoding (.carry .subs .xzr .x0 .x1) then throwError "noncanonical CMP alias"
   unless decodeArm64Word (encodeArm64 (.cmp .w64 .x0 .x1)) matches some (.cmp .w64 .x0 .x1) do
     throwError "SUBS XZR must keep the CMP bounds refinement"
   for nz in [false,true] do

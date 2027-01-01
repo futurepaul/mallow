@@ -57,11 +57,6 @@ theorem inspect_closed {p code g pc a} (ok : closed p code g = true) (hn : (pc,a
 
 end Ct
 
-/-- The constant-time check supplements the usual safety certificate.
-    An explicit call also checks an all-public policy. -/
-def checkArm64ConstTime (p : Arm64Policy) (code : Array Arm64Insn) : Bool :=
-  Ct.closed p code (Ct.inferGraph p code)
-
 def Arm64Policy.requiresCT (p : Arm64Policy) : Bool := p.constTime || p.privMask != 0
 
 end MallowCert.Arm64

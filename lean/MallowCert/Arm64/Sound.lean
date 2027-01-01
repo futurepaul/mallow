@@ -78,7 +78,9 @@ theorem progress (wf : MemWF im) (he : Entry p im e) (layout : Layout im)
     (hp : s.pc = im.base + 4*pc) (h₀ : Holds im e ν a s) (valid : i.valid = true)
     (trans : edges p pc a i = some next) (sub : ∀ n ∈ next, covers g n = true) :
     Progress p im e g s i := by
+  have live : infeasible a.edges ≠ true := fun bad => infeasible_sound h₀.edges bad
   unfold edges at trans
+  rw [ite_eq_right live] at trans
   obtain ⟨ν,h⟩ := prep_sound (p := p) h₀ pc i
   dsimp only at trans
   generalize prep p pc i a = a at trans h
@@ -388,13 +390,13 @@ def run (im : Image) : Nat → State → Option State
   | 0, s => some s
   | n+1, s => (run im n s).bind (next im)
 
-variable {t u v f : State} {g : List Ct.Node} {pc : Nat} {l : Flow} {i : Arm64Insn}
+variable {t u v f : State} {g : List Ct.Node} {safe : Graph} {pc : Nat} {l : Flow} {i : Arm64Insn}
 
 def At (im : Image) (e : State) (g : List Ct.Node) (s t : State) : Prop :=
   ∃ pc a, (pc,a) ∈ g ∧ s.pc = im.base + 4*pc ∧ t.pc = s.pc ∧ Low im e a s t
 
-structure Pair (im : Image) (e f : State) (g : List Ct.Node) (s t : State) : Prop where
-  left : Reachable im e [e] s
+structure Pair (im : Image) (e f : State) (safe : Graph) (g : List Ct.Node) (s t : State) : Prop where
+  left : AtNode im e safe s
   right : Reachable im f [f] t
   node : At im e g s t
 
@@ -415,7 +417,8 @@ private theorem jump (h : Low im e l s t) (hp : s.pc = im.base + 4*pc) (eq : t.p
   · exact ⟨_,_,no rfl,by simp; omega,rfl,h.atPc ..⟩
   · exact ⟨_,_,yes,by simp; omega,rfl,h.atPc ..⟩
 
-private theorem follow (wf : MemWF im) (he : Entry p im e) (stack : stackOK im s)
+private theorem follow (wf : MemWF im) (he : Entry p im e)
+    (ha : Holds im e ν a s) (out : storage p a l i = true)
     (h : Low im e l s t) (hp : s.pc = im.base + 4*pc) (eq : t.pc = s.pc)
     (valid : i.valid = true) (obs : observed l i = .pub) {ns}
     (edges : successors p pc l i = some ns) (cover : ∀ n ∈ ns, n ∈ g)
@@ -439,14 +442,15 @@ private theorem follow (wf : MemWF im) (he : Entry p im e) (stack : stackOK im s
       exact jump h hp eq hs ht lo (cover _ (by simp)) (fun _ => cover _ (by simp))
   simp [Option.bind_eq_some_iff] at edges
   obtain ⟨b,ok,rfl⟩ := edges
-  obtain ⟨up,vp,low⟩ := h.advance wf he stack valid obs ok hs ht
+  obtain ⟨up,vp,low⟩ := h.advance wf he ha out valid obs ok hs ht
   exact ⟨pc+1,b,cover _ (by simp),by omega,by omega,low⟩
 
 private theorem lockstep (ok : Ct.closed p im.code g = true) (wf : MemWF im) (layout : Layout im)
-    (he : Entry p im e) (se : Safe im e) (sf : Safe im f)
-    (s t : State) (pair : Pair im e f g s t) :
+    (he : Entry p im e) (cl : Arm64.closed p im.code safe = true)
+    (outputs : checkStores p im.code safe g = true) (sf : Safe im f)
+    (s t : State) (pair : Pair im e f safe g s t) :
     observe im s = observe im t ∧ (next im s = none ∧ next im t = none ∨
-      ∃ u v, next im s = some u ∧ next im t = some v ∧ Pair im e f g u v) := by
+      ∃ u v, next im s = some u ∧ next im t = some v ∧ Pair im e f safe g u v) := by
   obtain ⟨pc,l,hn,hp,eq,h⟩ := pair.node
   obtain ⟨i,ns,word,valid,obs,edges,cover⟩ := Ct.inspect_closed ok hn
   have fs := fetch_at layout hp word
@@ -460,15 +464,26 @@ private theorem lockstep (ok : Ct.closed p im.code g = true) (wf : MemWF im) (la
   have nc : ∀ name, i ≠ .bl name := by
     rintro name rfl
     simp [successors,update] at edges
-  obtain ⟨st,_,_,_,_,fi,_,_,stepS⟩ := se _ _ _ pair.left
+  obtain ⟨_,_,_,_,fi,post⟩ := node_progress wf he layout cl pair.left
   obtain ⟨_,_,_,_,_,fj,_,_,stepT⟩ := sf _ _ _ pair.right
   rw [fs] at fi; cases fi
   rw [ft] at fj; cases fj
-  obtain ⟨u,hs⟩ := stepS.resolve_right trap
+  rcases post with ⟨name,_,_,eq,_⟩ | ⟨_,_,⟨ret,_⟩ | bad | ⟨_,u,hs,hu⟩⟩
+  · exact (nc name eq).elim
+  · exact (nr ret).elim
+  · exact (trap bad).elim
+  obtain ⟨k,r,ν,hr,hk,ha⟩ := pair.left
+  have : k = pc := by omega
+  subst k
+  have out := List.all_eq_true.mp outputs _ hn
+  simp only [word,List.all_eq_true] at out
+  have live : infeasible r.1.edges ≠ true := fun bad => infeasible_sound ha.edges bad
+  have check := (Bool.or_eq_true_iff.mp (out r hr)).resolve_left live
+  obtain ⟨_,ha⟩ := prep_sound (p := p) ha pc i
   obtain ⟨v,ht⟩ := stepT.resolve_right trap
   right
-  refine ⟨u,v,?_,?_,.next pair.left fs nr nc hs,.next pair.right ft nr nc ht,
-    follow wf he st h hp eq valid obs edges cover nr hs ht⟩
+  refine ⟨u,v,?_,?_,hu,.next pair.right ft nr nc ht,
+    follow wf he ha check h hp eq valid obs edges cover nr hs ht⟩
   · simp only [next,fs,Option.bind_eq_bind,Option.bind_some]
     exact hs
   · simp only [next,ft,Option.bind_eq_bind,Option.bind_some]
@@ -483,7 +498,7 @@ def CleanReturn (im : Image) (g : List Ct.Node) (e u v : State) : Prop :=
       ∀ l, (pc,l) ∈ g → l.dirty = []
 
 theorem paired_return (ok : Ct.closed p im.code g = true) (layout : Layout im)
-    (pair : Pair im e f g s t) (ret : fetch im s = some .ret) : CleanReturn im g e s t := by
+    (pair : Pair im e f safe g s t) (ret : fetch im s = some .ret) : CleanReturn im g e s t := by
   obtain ⟨pc,l,hn,hp,eq,h⟩ := pair.node
   obtain ⟨i,_,word,_,obs,edges,_⟩ := Ct.inspect_closed ok hn
   have hi := fetch_at layout hp word
@@ -509,20 +524,24 @@ end Ct
     invariant covers all successors and every return, without a fuel bound. -/
 theorem arm64_const_time_sound {cert : Arm64Cert} {f : State}
     (certified : arm64_certify p cert im.code = true)
-    (checked : checkArm64ConstTime p im.code = true)
+    (checked : checkArm64ConstTime p im.code (inferGraph p cert im.code) = true)
     (wf : MemWF im) (layout : Layout im) (he : Entry p im e) (hf : Entry p im f)
     (agree : Ct.PublicInputs p im e f) : Ct.Noninterference p im e f := by
   let g := Ct.inferGraph p im.code
-  have ok : Ct.closed p im.code g = true := checked
-  have start : Ct.Pair im e f g e f := by
+  let safe := inferGraph p cert im.code
+  have cl : closed p im.code safe = true := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp certified).1).2
+  have ok : Ct.closed p im.code g = true := (Bool.and_eq_true_iff.mp checked).1
+  have outputs : Ct.checkStores p im.code safe g = true := (Bool.and_eq_true_iff.mp checked).2
+  have start : Ct.Pair im e f safe g e f := by
     have init : (p.start,Ct.initial p) ∈ g := of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1
-    exact ⟨.start,.start,_,_,init,he.pc,hf.pc.trans he.pc.symm,agree.sp,rfl,agree.gpr,
-      fun _ _ _ => rfl,agree.vec,fun _ => agree.flags,agree.init,fun j hj _ => agree.bytes j hj⟩
-  have lock := Ct.lockstep ok wf layout he (arm64_certify_sound certified wf layout he)
+    have node : AtNode im e safe e := at_node (Bool.and_eq_true_iff.mp cl).1 he.pc (initial (ν := fun _ => 0) he)
+    exact ⟨node,.start,_,_,init,he.pc,hf.pc.trans he.pc.symm,agree.sp,rfl,agree.gpr,
+      agree.vec,fun _ => agree.flags,agree.init,fun j hj _ => agree.bytes j hj⟩
+  have lock := Ct.lockstep ok wf layout he cl outputs
     (arm64_certify_sound certified wf layout hf)
   refine ⟨ct_trace_eq_of_low_equiv lock start,?_⟩
   have runs (n : Nat) : (Ct.run im n e = none ∧ Ct.run im n f = none) ∨
-      ∃ u v, Ct.run im n e = some u ∧ Ct.run im n f = some v ∧ Ct.Pair im e f g u v := by
+      ∃ u v, Ct.run im n e = some u ∧ Ct.run im n f = some v ∧ Ct.Pair im e f safe g u v := by
     induction n with
     | zero => exact .inr ⟨e,f,rfl,rfl,start⟩
     | succ n ih =>

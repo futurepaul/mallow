@@ -127,7 +127,7 @@ theorem borrow_sound (he : Entry p im e) (h : Holds im e ν a s)
 /-- The callee may overwrite caller-saved registers, but no byte at or above
     the SP at the call. Initialized bytes, spilled slots and bounds remain. -/
 def afterCall (a : Abs) : Abs :=
-  {a with cmp := none, reg := fun r => if r ∈ savedX then a.reg r else .top, init := a.init % 2^a.locals}
+  {a with cmp := none, reg := fun r => if r ∈ savedX then a.reg r else if r = .xzr then .ref 256 else .top, init := a.init % 2^a.locals}
 
 def Returned (im : Image) (entry u : State) (shared : Nat → Bool := fun _ => false) : Prop :=
   Preserved entry u ∧ ReadOnly im entry u.bytes shared ∧ Caller im entry u ∧ u.x .x18 = entry.x .x18
@@ -169,7 +169,9 @@ theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
       have eq : (resume u).read r = s.read r := by simp [resume,State.read,hr,xs r mem,callState,State.put,ne]
       rw [eq]
       exact h.reg r hr
-    · trivial
+    · split
+      · subst r; simp [Value.den,env_zero,State.read]
+      · trivial
   · simpa only [resume,stackOK,sp] using h.stack
   · simpa only [resume,afterCall,sp] using h.depth
   · simp only [resume,afterCall,sp]
@@ -320,6 +322,9 @@ theorem known_sound (h : Holds im e ν a s) {c} (ok : known a c = true) : s.nzcv
   · rfl
 
 def edges (p : Arm64Policy) (pc : Nat) (a₀ : Abs) (i : Arm64Insn) : Option (List Node) := do
+  -- Contradictory guards can reach a later join syntactically. They
+  -- impose no obligations on the next load, even if no live state subsumes them.
+  if infeasible a₀.edges then return []
   let a := prep p pc i a₀
   let jump := fun (d : Int) (b : Abs) => do
     guard (0 ≤ (pc : Int) + d)
@@ -378,7 +383,7 @@ def closed (p : Arm64Policy) (code : Array Arm64Insn) (g : Graph) : Bool :=
     several, so a chain of branches costs linear instead of exponential space.
     A location with different values gets a ghost that keeps shared bounds. -/
 private def scalar : Value → Bool
-  | .ref _ | .lit _ | .plus .. | .bits .. | .derived .. => true
+  | .ref _ | .lit _ | .plus .. | .bits .. | .derived .. | .signedWord | .addr _ _ _ 1 _ => true
   | _ => false
 
 private def locVal (a : Abs) : Loc → Value
@@ -406,6 +411,8 @@ private def compact (a : Abs) : Abs := Id.run do
   let ids := tab.toList.flatMap Value.mentions ++ a.mem.flatMap (·.2.mentions) ++
     (match a.cmp with | some (i,_,l) => [i,l] | none => [])
   let ids := ids ++ ids.flatMap fun i => if i%8 == 5 || i%8 == 6 then [i/8/diffBase,i/8%diffBase] else []
+  -- A live X name can carry an equality with its SXTW projection.
+  let ids := ids ++ ids.filterMap fun i => if i%8 == 0 then some (i+7) else none
   let mut es := a.edges.eraseDups
   let dead := ((es.flatMap fun d => [d.lhs,d.rhs]).eraseDups).filter fun i => isGhost i && !ids.contains i
   for g in dead do
@@ -578,9 +585,23 @@ def zeroedPrologue (p : Arm64Policy) (code : Array Arm64Insn) : Bool := Id.run d
       pc := pc+1
   return true
 
+/-- Flow inference is path-sensitive. Every possible private output at
+    a PC must be a writable external span in every live safety state there. -/
+def Ct.checkStores (p : Arm64Policy) (code : Array Arm64Insn) (safe : Graph) (g : List Ct.Node) :=
+  g.all fun (pc,l) => match code[pc]? with
+    | none => false
+    | some i => (states safe pc).all fun f =>
+        infeasible f.1.edges || Ct.storage p (prep p pc i f.1) l i
+
+def checkArm64ConstTime (p : Arm64Policy) (code : Array Arm64Insn)
+    (safe : Graph := inferGraph p [] code) : Bool :=
+  let g := Ct.inferGraph p code
+  Ct.closed p code g && Ct.checkStores p code safe g
+
 def checkProc (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
-  checkArm64Fuel p code && zeroedPrologue p code && (!p.requiresCT || checkArm64ConstTime p code) &&
-    closed p code (inferGraph p cert code)
+  let safe := inferGraph p cert code
+  checkArm64Fuel p code && zeroedPrologue p code && (!p.requiresCT || checkArm64ConstTime p code safe) &&
+    closed p code safe
 
 def arm64_certify (p : Arm64Policy) (cert : Arm64Cert) (code : Array Arm64Insn) : Bool :=
   checkProc p cert code && p.targets.all fun q => checkProc (p.forProc q) cert code

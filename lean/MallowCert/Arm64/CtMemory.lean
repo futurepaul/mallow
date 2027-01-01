@@ -1,4 +1,5 @@
 import MallowCert.Arm64.CtState
+import MallowCert.Arm64.Bounds
 
 namespace MallowCert.Arm64.Ct
 open Core
@@ -37,7 +38,7 @@ theorem Low.resize (h : Low im e a s t) (he : Entry p im e) {sub : Bool} {size :
     Low im e (a.resize sub size.toNat)
       {s with sp := if sub then s.sp - size else s.sp + size}
       {t with sp := if sub then t.sp - size else t.sp + size} := by
-  refine {h with sp := by simp [h.sp], depth := ?_, x := ?_, orig := ?_}
+  refine {h with sp := by simp [h.sp], depth := ?_, x := ?_}
   · have := h.depth
     have := he.space
     have := e.sp.isLt
@@ -45,8 +46,6 @@ theorem Low.resize (h : Low im e a s t) (he : Entry p im e) {sub : Bool} {size :
   · intro r hr
     have eq := h.x r hr
     by_cases nr : r = .sp <;> simp [State.read,nr,h.sp] at eq ⊢ <;> assumption
-  · intro r nr hr
-    simpa [State.read,nr] using h.orig r nr hr
 
 /-- Byte distances covering [SP+off, SP+off+size). -/
 def span (a : Flow) (off size : Nat) : List Nat := List.range' (a.depth - (off + size) + 1) size
@@ -82,21 +81,52 @@ theorem Low.spill (h : Low im e a s t) {off size : Nat} (fit : off + size ≤ a.
     apply h.mem j hpub
     cases l <;> cases wipe <;> simpa [Flow.spill,miss] using clean
 
-/-- Public stores through aliases do not discharge erasure obligations.
-    For secret non-SP stores require a fixed-size external grant, including
-    proof that the base still denotes the entry pointer. -/
-def store (p : Arm64Policy) (a : Flow) (n : R) (off : Offset) (size : Nat)
+/-- Reuse the safety proof for both the effective address and write
+    permission. A frame pointer or a dynamic stack range is never a grant. -/
+def heapPlace (p : Arm64Policy) (a : Abs) (n : R) (off : Offset) (size : Nat) : Bool :=
+  (a.reg n matches .ref _ | .plus .. | .addr ..) &&
+    match off with
+    | .scaled k => (place p a n (k.toNat*size) size true matches some .region)
+    | .index m scale => (placeIndex p a n m (if scale then size else 1) size true matches some .region)
+    | .unscaled _ => false
+
+theorem heapPlace_sound (wf : MemWF im) (he : Entry p im e) {ν A}
+    (ha : Holds im e ν A s) {n off size pos}
+    (ok : heapPlace p A n off size = true) (addr : address im s n off size true = some pos)
+    (sz : 0 < size) : pos + size ≤ im.stackLo ∨ im.stackHi ≤ pos := by
+  have span : Span im A s pos size true .region := by
+    have nb : n ≠ .xzr := by rintro rfl; cases off <;> contradiction
+    have ok := (Bool.and_eq_true_iff.mp ok).2
+    cases off with
+    | unscaled => contradiction
+    | scaled k =>
+      have pl : place p A n (k.toNat*size) size true = some .region := by
+        dsimp only at ok
+        split at ok <;> first | assumption | contradiction
+      obtain ⟨hp,span⟩ := scaled_sound wf he ha nb pl
+      rw [addr] at hp; cases hp; exact span
+    | index m scale =>
+      have pl : placeIndex p A n m (if scale then size else 1) size true = some .region := by
+        dsimp only at ok
+        split at ok <;> first | assumption | contradiction
+      obtain ⟨hp,span⟩ := index_sound wf he ha nb sz pl
+      rw [addr] at hp; cases hp; exact span
+  rcases access_sound ha.stack span.1 with stack | ⟨r,hr,_,_,lo,hi,_⟩
+  · have sep := span.2.2.2
+    unfold Place.spans at sep
+    omega
+  · have := (wf.2.2.2 r hr).2
+    omega
+
+/-- Non-SP public stores through aliases never discharge spill obligations.
+    Private outputs require an independent heapPlace check at this PC. -/
+def store (a : Flow) (n : R) (off : Offset) (size : Nat)
     (l : FlowLevel) (wipe : Bool) : Option Flow := do
-  match off with
-  | .scaled k =>
-    let disp := k.toNat * size
-    if n = .sp then
-      guard (disp + size ≤ a.depth)
-      return a.spill disp size l wipe
-    if l = .pub then return a
-    guard (n ∉ a.changed ∧ ∃ ptr ∈ p.ptrs, ptr.base = .reg n ∧ disp + size ≤ ptr.size)
-    return {a with heap := .priv}
-  | _ => guard (l = .pub); return a
+  if n = .sp then
+    let .scaled k := off | failure
+    guard (k.toNat * size + size ≤ a.depth)
+    return a.spill (k.toNat * size) size l wipe
+  return {a with heap := flowJoin a.heap l}
 
 private theorem Low.publicStore (h : Low im e a s t) (pos size : Nat) (x : Q) :
     Low im e a (s.store pos size x) (t.store pos size x) := by
@@ -104,42 +134,38 @@ private theorem Low.publicStore (h : Low im e a s t) (pos size : Nat) (x : Q) :
   intro j pub cl
   simp only [State.store,h.mem j pub cl]
 
+def storeOK (p : Arm64Policy) (A : Abs) (n : R) (off : Offset) (size : Nat) (l : FlowLevel) :=
+  l == .pub || n == .sp || heapPlace p A n off size
+
 theorem Low.store (h : Low im e a s t) (wf : MemWF im) (he : Entry p im e)
-    {n off size l wipe pos u v} (ok : store p a n off size l wipe = some b)
+    {ν A} (ha : Holds im e ν A s) {n off size l wipe pos u v}
+    (safe : storeOK p A n off size l = true) (ok : store a n off size l wipe = some b)
     (addr : address im s n off size true = some pos) (eq : l = .pub → u = v) :
     Low im e b (s.store pos size u) (t.store pos size v) := by
   unfold Ct.store at ok
-  cases off <;> dsimp only at ok
-  case scaled k =>
+  split at ok
+  · subst n
+    cases off <;> try contradiction
+    simp [guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨fit,rfl⟩ := ok
     rw [scaled addr]
-    split at ok
-    · subst n
-      simp [guard,Option.bind_eq_some_iff] at ok
-      obtain ⟨fit,rfl⟩ := ok
-      simpa [State.read] using h.spill fit eq wipe
-    rename_i ns
-    split at ok
-    · rename_i pub
-      cases ok
-      rw [eq pub]
-      exact h.publicStore ..
-    simp [guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨⟨same,ptr,hp,base,fit⟩,rfl⟩ := ok
-    obtain ⟨_,r,hr,rb,len,_⟩ := he.ptrs ptr hp
-    rw [base] at rb
-    have sep := (wf.2.2.2 r hr).2
+    simpa [State.read] using h.spill fit eq wipe
+  rename_i ns
+  cases ok
+  cases l
+  · rw [eq rfl]
+    rw [show flowJoin a.heap .pub = a.heap by cases a.heap <;> rfl]
+    exact h.publicStore pos size v
+  simp [storeOK,ns] at safe
+  refine {h with init := by simp [State.store,h.init], mem := ?_}
+  intro j pub cl
+  have hj : im.stackLo ≤ j ∧ j < e.sp.toNat := pub.resolve_left (by simp)
+  have outside : ¬ (pos ≤ j ∧ j < pos + size) := by
+    intro inside
+    have := heapPlace_sound wf he ha safe addr (by omega)
     have := he.stack.2.1
-    rw [h.orig n ns same, ← show r.base = e.read n from rb]
-    refine {h with init := by simp [State.store,h.init], mem := ?_}
-    intro j pub cl
-    have hj : im.stackLo ≤ j ∧ j < e.sp.toNat := pub.resolve_left (by simp)
-    have outside : ¬(r.base.toNat + k.toNat * size ≤ j ∧ j < r.base.toNat + k.toNat * size + size) := by omega
-    simp [State.store,outside,h.mem j (.inr hj) cl]
-  all_goals
-    simp [guard,Option.bind_eq_some_iff] at ok
-    obtain ⟨rfl,rfl⟩ := ok
-    rw [eq rfl]
-    exact h.publicStore ..
+    omega
+  simp [State.store,outside,h.mem j (.inr hj) cl]
 
 private theorem load_eq {f g : Nat → UInt8} {pos size : Nat} (eq : ∀ i < size, f (pos+i) = g (pos+i)) :
     loadBytes f pos size = loadBytes g pos size := by

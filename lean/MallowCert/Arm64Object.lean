@@ -1,4 +1,5 @@
 import MallowCert.Arm64Certify
+import MallowCert.Arm64.EncodeSound
 import MallowCert.Arm64.Bounded
 
 /- Canonical relocatable objects, before linking. Symbol addresses and
@@ -84,11 +85,11 @@ private def relocs (o : ObjectSpec) (f : Format) : Option ByteArray := do
   for j in [:o.code.size] do
     let i := if f == .elf then j else o.code.size - 1 - j
     let ins ← o.code[i]?
-    let (name, elf, mach) : String × Nat × Nat ← match ins with
-      | .bl n => pure (n, 283, 0x2d000000)
-      | .adrp _ n => pure (n, 275, 0x3d000000)
-      | .addLo12 _ _ n => pure (n, 277, 0x4c000000)
-      | _ => continue
+    let (name, elf, mach) : String × Nat × Nat ← match relocation ins with
+      | some (.call n) => pure (n, 283, 0x2d000000)
+      | some (.page n) => pure (n, 275, 0x3d000000)
+      | some (.lo12 n) => pure (n, 277, 0x4c000000)
+      | none => continue
     let index := o.symbols.findIdx (·.name == name)
     let sym ← o.symbols[index]?
     guard ((elf == 283) == (sym.shndx ≤ 1))
@@ -288,7 +289,8 @@ def policies (p : Arm64Policy) (o : ObjectSpec) : List Arm64Policy :=
 
 def arm64_checkObject (f : Format) (p : Arm64Policy) (cert : Arm64Cert)
     (o : ObjectSpec) (bytes : ByteArray) : Bool :=
-  entrySymbol p o && verifyObject f o bytes && (policies p o).all (fun q => checkProc q cert o.code)
+  entrySymbol p o && verifyObject f o bytes && o.code.all checkedEncoding &&
+    (policies p o).all (fun q => checkProc q cert o.code)
 
 theorem module_checked {p o cert} (ok : (policies p o).all (fun q => checkProc q cert o.code) = true)
     {q} (hq : q ∈ policies p o) : arm64_certify q cert o.code = true := by
@@ -315,11 +317,32 @@ theorem arm64_checkObject_sound {f p cert o bytes}
       bytes.extract parsed.ro (parsed.ro + o.ro.size) = o.ro ∧ WordMatch bytes parsed o) ∧
     ∀ q ∈ policies p o, ∀ im e, im.code = o.code → MemWF im → Layout im → Entry q im e → Safe im e := by
   simp only [arm64_checkObject,Bool.and_eq_true] at ok
-  obtain ⟨⟨entry,file⟩,safety⟩ := ok
+  obtain ⟨⟨⟨entry,file⟩,_⟩,safety⟩ := ok
   obtain ⟨canonicalFile,parsed⟩ := verifyObject_sound file
   refine ⟨entry,canonicalFile,parsed,?_⟩
   intro q hq im e code wf layout he
   exact arm64_certify_sound (cert := cert) (code ▸ module_checked safety hq) wf layout he
+
+/-- Recover the instruction for every PC from the actual four text bytes
+    and the relocation used by the canonical ELF/Mach-O writer. This covers
+    the entire array, including local procedures at nonzero symbol offsets. -/
+theorem arm64_encodeProc_sound {f p cert o bytes}
+    (ok : arm64_checkObject f p cert o bytes = true) :
+    canonical f o = some bytes ∧ ∃ parsed, parse f bytes = some parsed ∧
+      parsed.size = 4 * o.code.size ∧ ∀ pc : Fin o.code.size,
+      ∃ word : UInt32, readLE bytes (parsed.text + 4*pc.val) 4 = some word.toNat ∧
+        word = encodeArm64 o.code[pc] ∧ checkedEncoding o.code[pc] = true ∧
+        decodeWithRelocation word (relocation o.code[pc]) = some o.code[pc] ∧
+        ∀ j, checkedEncoding j = true → encodeArm64 j = word →
+          relocation j = relocation o.code[pc] → ∀ im s, step im s j = step im s o.code[pc] := by
+  obtain ⟨_,file,⟨parsed,hp,size,_,words⟩,_⟩ := arm64_checkObject_sound ok
+  have all := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
+  refine ⟨file,parsed,hp,size,?_⟩
+  intro pc
+  have checked : checkedEncoding o.code[pc] = true :=
+    Array.all_eq_true_iff_forall_mem.mp all _ (Array.getElem_mem pc.isLt)
+  exact ⟨_,words pc,rfl,checked,(checkedEncoding_sound checked).2,
+    fun _ hj hw ht => arm64_encode_eq_imp_step_eq hj checked hw ht⟩
 
 /-- The exact words of either object format execute at most the stated
     number of instructions, counting the clean return. Applies to all

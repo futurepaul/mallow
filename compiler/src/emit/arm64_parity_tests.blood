@@ -80,3 +80,180 @@ test "arm64 parity includes the displacement in a bounded sum index" {
         arm_parity_verdict(tight.replace("1114113", "1114112"), "memory bounds")?
     }
 }
+
+test "arm64 parity proves remaining length for a computed offset and checks both guards" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        for expr in ["p - q", "p + q", "p + 10"] {
+            let source = """
+                export proc f(d: slice<u8>, p: u64, q: u64) -> u32 {
+                  lease off: u64 = $expr;
+                  if off < d.len {
+                    if d.len - off >= 4 { return load_u32_le(d, off); }
+                  }
+                  return 0;
+                }
+                """
+            arm_parity_verdict(source, "")?
+            arm_parity_verdict(source.replace(">= 4", ">= 3"), "memory bounds")?
+            arm_parity_verdict(source.replace("off < d.len", "off != d.len"), "memory bounds")?
+        }
+    }
+}
+
+test "arm64 parity keeps the sign extension of loop carried i32 divisors" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let source = """
+            export proc f(a: i32, b: i32, c: i32) -> i32 {
+              lease r: i32 = 0;
+              lease s: i32 = b;
+              while r < a { r += a / max(s, 1); s += c; }
+              return r;
+            }
+            """
+        arm_parity_verdict(source, "")?
+        for k in ["0", "-1"] {
+            arm_parity_verdict(source.replace("max(s, 1)", "max(s, $k)"), "division guard")?
+        }
+    }
+}
+
+test "arm64 parity checks the second load on every feasible branch" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let source = """
+            inline proc rd(d: slice<u8>, p: u64) -> u32 {
+              if d.len >= 2 { if p <= d.len - 2 { return u32(load_u16_le(d, p)); } }
+              return 0;
+            }
+            export proc f(d: slice<u8>, p: u64, len: u64, ct: u32, o: mut slice<u32>) {
+              if o.len < 8 { return; }
+              if ct == 0 && len == 2 { o[0] = rd(d, p); }
+              if ct == 2 && len == 6 { o[0] = rd(d, p); }
+            }
+            """
+        arm_parity_verdict(source, "")?
+        arm_parity_verdict(source.replace("6 { o[0] = rd(d, p)", "6 { o[0] = u32(load_u16_le(d, p))"), "memory bounds")?
+    }
+}
+
+test "arm64 parity permits public indices into secret grants and rejects secret observations" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let layout = "layout W { bytes: [u8; 8192] }"
+        arm_parity_verdict("""
+            $layout
+            export proc f(dst: u32, src: u32, n: u32, secret w: mut ptr<W>) {
+              if n > 8192 { return; }
+              for i in 0..n { w.bytes[(dst + i) & 8191] = w.bytes[(src + i) & 8191]; }
+            }
+            """, "")?
+        arm_parity_verdict("""
+            export proc f(secret a: slice<u8>, secret b: mut slice<u8>) {
+              if a.len < b.len { return; }
+              for i in 0..b.len { b[i] = a[i]; }
+            }
+            """, "")?
+        arm_parity_verdict("""
+            export proc f(secret a: slice<u8>, secret b: mut slice<u8>) {
+              if a.len > 0 && b.len > 0 { b[0] = a[0]; }
+            }
+            """, "")?
+        for bad in [
+            "$layout export proc f(secret i: u32, secret w: mut ptr<W>) { w.bytes[i & 8191] = w.bytes[0]; }",
+            "$layout export proc f(secret i: u32, secret w: ptr<W>) -> u8 { return w.bytes[i & 8191]; }",
+            "export proc f(secret x: u64) -> u64 { if x != 0 { return 1; } return 0; }",
+            "export proc f(secret x: u64, d: u64) -> u64 { if d > 0 { return x / d; } return 0; }",
+        ] {
+            arm_parity_verdict(bad, "constant-time")?
+        }
+    }
+}
+
+test "arm64 parity rejects an unwiped secret spill in an otherwise safe object" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let code = arm_code([
+            .AddImm { sub: true, w: .W64, d: .Sp, n: .Sp, k: 16 },
+            .Mem { op: .Str { w: .W64 }, t: .X0, n: .Sp, off: .Scaled { units: 0 } },
+            .AddImm { sub: false, w: .W64, d: .Sp, n: .Sp, k: 16 },
+            .Ret,
+        ])
+        let obj = arm_matrix(code)?
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let policy = emit_arm64_policy(fmt, "probe", 16, [], [])?
+            let file = if fmt is .Elf64 { arm_elf(obj)? } else { arm_macho(obj)? }
+            let cert = arm_certificate(obj)?
+            assert mallow.verify.check_arm64_object_inproc(policy, cert, file) is .Ok
+            policy[4] |= 128
+            policy.push_u64_le(1)
+            let status = mallow.verify.check_arm64_object_inproc(policy, cert, file)
+            assert status is .Rejected && mallow.verify.mach_check_error(status).contains("spill erasure")
+        }
+    }
+}
+
+test "arm64 parity checks secret rows independently of ordinary callers" {
+    provide { mallow.verify.MwCert } {
+        for secret_body in ["return x + 1;", "if x != 0 { return 1; } return 0;"] {
+            let c = mallow.ir.compile_to_ir("""
+                target arm64;
+                export proc leaf(secret x: u64) -> u64 { $secret_body }
+                export proc caller(y: u64) -> u64 { return leaf(y); }
+                """, .None)
+            assert c.diags.is_empty()
+            for format in [Arm64Format.Elf64, .MachO64] {
+                let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], format)?
+                let status = mallow.verify.check_arm64_object_inproc(policy, cert, obj)
+                if secret_body == "return x + 1;" {
+                    assert status is .Ok
+                    assert cfg.checked_procs == 2 && cfg.skipped_procs == 0
+                    assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, obj) is .Ok
+                } else {
+                    assert status is .Rejected && mallow.verify.mach_check_error(status).contains("constant-time")
+                }
+            }
+        }
+    }
+}
+
+test "arm64 parity bounds shifted indices and signed loads at their actual widths" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let shifted = """
+            layout W { words: [u64; 32] }
+            export proc f(w: ptr<W>, i: u64) -> u64 {
+              if i >= 32 { return 0; }
+              return w.words[28 + (i >> 3)];
+            }
+            """
+        arm_parity_verdict(shifted, "")?
+        arm_parity_verdict(shifted.replace(">= 32", ">= 33"), "memory bounds")?
+        let division = """
+            layout W { d: i16 }
+            export proc f(w: ptr<W>, x: i32) -> i32 {
+              return x / max(i32(w.d), 1);
+            }
+            """
+        arm_parity_verdict(division, "")?
+        arm_parity_verdict(division.replace("w.d), 1", "w.d), 0"), "division guard")?
+    }
+}
+
+test "arm64 parity carries byte bounds through a slice view and a three term sum" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let window = """
+            export proc f(d: slice<u8>, p: u64, off: u64) -> u8 {
+              if p < d.len {
+                if d.len - p >= 512 && off < 512 { return d[p + off]; }
+              }
+              return 0;
+            }
+            """
+        arm_parity_verdict(window, "")?
+        arm_parity_verdict(window.replace("off < 512", "off <= 512"), "memory bounds")?
+        let triple = """
+            export proc f(d: slice<u8>, p: u64, i: u64, j: u64) -> u8 {
+              if d.len < 47 || p > 16 || i > 15 || j > 15 { return 0; }
+              return d[p + i + j];
+            }
+            """
+        arm_parity_verdict(triple, "")?
+        arm_parity_verdict(triple.replace("< 47", "< 46"), "memory bounds")?
+    }
+}

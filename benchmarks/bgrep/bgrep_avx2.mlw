@@ -1,0 +1,741 @@
+target x86_64(+avx2, +bmi2);
+
+// 1. AVX2 128 B/iter rare-byte line counter (4 YMM loads / 128 B).
+// Returns matched line count, or u64::MAX if event density exceeds 1 per 2 KiB.
+export proc bgrep_count_rare_avx2(
+  hay: slice<u8>,
+  needle: slice<u8>,
+  rk: u64,
+) -> u64 {
+  if needle.len == 0 || needle.len > hay.len || rk >= needle.len {
+    return 0;
+  }
+  lease m: u64 = needle.len;
+  lease starts: u64 = hay.len - m + 1;
+  lease rc: u8 = needle[rk];
+  lease v_rc: v256;
+  lease v_nl: v256;
+  lease v0: v256;
+  lease v1: v256;
+  lease v2: v256;
+  lease v3: v256;
+  lease va: v256;
+  lease vb: v256;
+  lease rc32: u32 = u32(rc);
+  lease nl32: u32 = 10;
+  vmovd xmm (v_rc), rc32;
+  vpbroadcastb v_rc, xmm (v_rc);
+  vmovd xmm (v_nl), nl32;
+  vpbroadcastb v_nl, xmm (v_nl);
+
+  lease at: u64 = 0;
+  lease count: u64 = 0;
+  lease events: u64 = 0;
+
+  loop {
+    if at >= starts || starts - at < 128 {
+      break;
+    }
+    lease base: u64 = at + rk;
+    if base > hay.len || hay.len - base < 128 {
+      break;
+    }
+    vmovdqu v0, [hay.ptr + base];
+    vmovdqu v1, [hay.ptr + base + 32];
+    vmovdqu v2, [hay.ptr + base + 64];
+    vmovdqu v3, [hay.ptr + base + 96];
+    vpcmpeqb v0, v0, v_rc;
+    vpcmpeqb v1, v1, v_rc;
+    vpcmpeqb v2, v2, v_rc;
+    vpcmpeqb v3, v3, v_rc;
+    vpor va, v0, v1;
+    vpor vb, v2, v3;
+    vpor va, va, vb;
+    lease any_m: u32 = 0;
+    vpmovmskb any_m, va;
+    if any_m == 0 {
+      at += 128;
+      continue;
+    }
+    lease off: u64 = 128;
+    lease m0: u32 = 0;
+    lease m1: u32 = 0;
+    vpmovmskb m0, v0;
+    vpmovmskb m1, v1;
+    lease q0: u64 = u64(m0) | (u64(m1) << 32);
+    if q0 != 0 {
+      tzcnt off, q0;
+    } else {
+      lease m2: u32 = 0;
+      lease m3: u32 = 0;
+      vpmovmskb m2, v2;
+      vpmovmskb m3, v3;
+      lease q1: u64 = u64(m2) | (u64(m3) << 32);
+      if q1 != 0 {
+        lease t1: u64 = 0;
+        tzcnt t1, q1;
+        off = 64 + t1;
+      }
+    }
+    lease pos: u64 = at + off;
+    events += 1;
+    lease ok: u64 = 1;
+    lease j: u64 = 0;
+    while j < m && j < needle.len {
+      lease idx: u64 = pos + j;
+      if idx >= hay.len {
+        ok = 0;
+        break;
+      }
+      if hay[idx] != needle[j] {
+        ok = 0;
+        break;
+      }
+      j += 1;
+    }
+    if ok != 0 {
+      count += 1;
+      lease np: u64 = pos + m;
+      lease nfound: u64 = hay.len;
+      loop {
+        if np >= hay.len || hay.len - np < 32 {
+          break;
+        }
+        vmovdqu v0, [hay.ptr + np];
+        vpcmpeqb v0, v0, v_nl;
+        lease nm: u32 = 0;
+        vpmovmskb nm, v0;
+        if nm != 0 {
+          lease nl_l: u32 = 0;
+          tzcnt reg32 (nl_l), nm;
+          nfound = np + u64(nl_l);
+          break;
+        }
+        np += 32;
+      }
+      if nfound == hay.len {
+        while np < hay.len {
+          if hay[np] == 10 {
+            nfound = np;
+            break;
+          }
+          np += 1;
+        }
+      }
+      if nfound >= hay.len || nfound + 1 >= starts {
+        vzeroupper;
+        return count;
+      }
+      at = nfound + 1;
+    } else {
+      at = pos + 1;
+    }
+    if events >= 8 && (at >> 11) < events {
+      vzeroupper;
+      return 18446744073709551615;
+    }
+  }
+
+  lease borrow: u64 = 0;
+  while at < starts {
+    if hay[at] == 10 {
+      borrow = 0;
+    } else if borrow == 0 {
+      lease ok_t: u64 = 1;
+      lease jt: u64 = 0;
+      while jt < m && jt < needle.len {
+        lease idxt: u64 = at + jt;
+        if idxt >= hay.len {
+          ok_t = 0;
+          break;
+        }
+        if hay[idxt] != needle[jt] {
+          ok_t = 0;
+          break;
+        }
+        jt += 1;
+      }
+      if ok_t != 0 {
+        count += 1;
+        borrow = 1;
+      }
+    }
+    at += 1;
+  }
+  vzeroupper;
+  return count;
+}
+
+// 2. AVX2 64 B/iter dual-probe carry-borrow line counter (4 <= needle.len <= 8).
+export proc bgrep_count_pair_u32_avx2(
+  hay: slice<u8>,
+  needle: slice<u8>,
+  k1: u64,
+  k2: u64,
+) -> u64 {
+  if needle.len < 4 || needle.len > 8 || needle.len > hay.len || k1 >= needle.len || k2 >= needle.len {
+    return 0;
+  }
+  lease m: u64 = needle.len;
+  lease starts: u64 = hay.len - m + 1;
+  lease tail4: u64 = m - 4;
+  lease n_lo: u32 = load_u32_le(needle, 0);
+  lease n_hi: u32 = load_u32_le(needle, tail4);
+
+  if starts < 64 {
+    lease sc: u64 = 0;
+    lease sa: u64 = 0;
+    lease sb: u64 = 0;
+    while sa < starts {
+      if hay[sa] == 10 {
+        sb = 0;
+      } else if sb == 0 && sa <= hay.len && hay.len - sa >= 4 {
+        lease sa_hi: u64 = sa + tail4;
+        if sa_hi <= hay.len && hay.len - sa_hi >= 4 {
+          if load_u32_le(hay, sa) == n_lo && load_u32_le(hay, sa_hi) == n_hi {
+            sc += 1;
+            sb = 1;
+          }
+        }
+      }
+      sa += 1;
+    }
+    return sc;
+  }
+
+  lease c1_32: u32 = u32(needle[k1]);
+  lease c2_32: u32 = u32(needle[k2]);
+  lease nl_32: u32 = 10;
+
+  lease v_c1: v256;
+  lease v_c2: v256;
+  lease v_nl: v256;
+  lease v0: v256;
+  lease v1: v256;
+  lease v2: v256;
+  lease v3: v256;
+  lease va: v256;
+
+  vmovd xmm (v_c1), c1_32;
+  vpbroadcastb v_c1, xmm (v_c1);
+  vmovd xmm (v_c2), c2_32;
+  vpbroadcastb v_c2, xmm (v_c2);
+  vmovd xmm (v_nl), nl_32;
+  vpbroadcastb v_nl, xmm (v_nl);
+
+  lease count: u64 = 0;
+  lease at: u64 = 0;
+  lease borrow: u64 = 0;
+
+  loop {
+    if at >= starts || starts - at < 64 {
+      break;
+    }
+    lease a_off: u64 = at + k1;
+    lease b_off: u64 = at + k2;
+    if a_off > hay.len || hay.len - a_off < 64 || b_off > hay.len || hay.len - b_off < 64 || hay.len - at < 64 {
+      break;
+    }
+    vmovdqu v0, [hay.ptr + a_off];
+    vmovdqu v1, [hay.ptr + b_off];
+    vmovdqu v2, [hay.ptr + a_off + 32];
+    vmovdqu v3, [hay.ptr + b_off + 32];
+    vpcmpeqb v0, v0, v_c1;
+    vpcmpeqb v1, v1, v_c2;
+    vpand v0, v0, v1;
+    vpcmpeqb v2, v2, v_c1;
+    vpcmpeqb v3, v3, v_c2;
+    vpand v2, v2, v3;
+    vpor va, v0, v2;
+    lease any64: u32 = 0;
+    vpmovmskb any64, va;
+    if any64 == 0 {
+      if borrow != 0 {
+        vmovdqu v0, [hay.ptr + at];
+        vmovdqu v2, [hay.ptr + at + 32];
+        vpcmpeqb v0, v0, v_nl;
+        vpcmpeqb v2, v2, v_nl;
+        vpor va, v0, v2;
+        lease anl: u32 = 0;
+        vpmovmskb anl, va;
+        if anl != 0 {
+          borrow = 0;
+        }
+      }
+      at += 64;
+      continue;
+    }
+    lease cm0: u32 = 0;
+    lease cm1: u32 = 0;
+    vpmovmskb cm0, v0;
+    vpmovmskb cm1, v2;
+    lease cand: u64 = u64(cm0) | (u64(cm1) << 32);
+    vmovdqu v0, [hay.ptr + at];
+    vmovdqu v2, [hay.ptr + at + 32];
+    vpcmpeqb v0, v0, v_nl;
+    vpcmpeqb v2, v2, v_nl;
+    lease nl0: u32 = 0;
+    lease nl1: u32 = 0;
+    vpmovmskb nl0, v0;
+    vpmovmskb nl1, v2;
+    lease nl_m: u64 = u64(nl0) | (u64(nl1) << 32);
+    lease rem: u64 = cand;
+    if borrow != 0 {
+      if nl_m == 0 {
+        rem = 0;
+      } else {
+        borrow = 0;
+        lease ntz: u64 = 0;
+        tzcnt ntz, nl_m;
+        lease cur: u64 = ntz + 1;
+        if cur >= 64 {
+          rem = 0;
+        } else {
+          rem = cand & (0 - (1 << cur));
+        }
+      }
+    }
+    while rem != 0 {
+      lease bit: u64 = 0;
+      tzcnt bit, rem;
+      lease pos: u64 = at + bit;
+      lease ok: u64 = 0;
+      if pos <= hay.len && hay.len - pos >= 4 {
+        lease hi: u64 = pos + tail4;
+        if hi <= hay.len && hay.len - hi >= 4 {
+          if load_u32_le(hay, pos) == n_lo && load_u32_le(hay, hi) == n_hi {
+            ok = 1;
+          }
+        }
+      }
+      if ok != 0 {
+        count += 1;
+        if bit + 1 >= 64 {
+          borrow = 1;
+          rem = 0;
+        } else {
+          lease after: u64 = nl_m >> (bit + 1);
+          if after == 0 {
+            borrow = 1;
+            rem = 0;
+          } else {
+            lease an: u64 = 0;
+            tzcnt an, after;
+            lease nxt: u64 = bit + 2 + an;
+            if nxt >= 64 {
+              rem = 0;
+            } else {
+              rem = rem & (0 - (1 << nxt));
+            }
+          }
+        }
+      } else {
+        rem = rem & (rem - 1);
+      }
+    }
+    at += 64;
+  }
+
+  while at < starts {
+    if hay[at] == 10 {
+      borrow = 0;
+    } else if borrow == 0 {
+      if at <= hay.len && hay.len - at >= 4 {
+        lease hi_t: u64 = at + tail4;
+        if hi_t <= hay.len && hay.len - hi_t >= 4 {
+          if load_u32_le(hay, at) == n_lo && load_u32_le(hay, hi_t) == n_hi {
+            count += 1;
+            borrow = 1;
+          }
+        }
+      }
+    }
+    at += 1;
+  }
+  vzeroupper;
+  return count;
+}
+
+// 3. AVX2 64 B/iter dual-probe carry-borrow line counter (9 <= needle.len <= 16).
+export proc bgrep_count_pair_u64_avx2(
+  hay: slice<u8>,
+  needle: slice<u8>,
+  k1: u64,
+  k2: u64,
+) -> u64 {
+  if needle.len < 9 || needle.len > 16 || needle.len > hay.len || k1 >= needle.len || k2 >= needle.len {
+    return 0;
+  }
+  lease m: u64 = needle.len;
+  lease starts: u64 = hay.len - m + 1;
+  lease tail8: u64 = m - 8;
+  lease n_lo: u64 = load_u64_le(needle, 0);
+  lease n_hi: u64 = load_u64_le(needle, tail8);
+
+  if starts < 64 {
+    lease sc: u64 = 0;
+    lease sa: u64 = 0;
+    lease sb: u64 = 0;
+    while sa < starts {
+      if hay[sa] == 10 {
+        sb = 0;
+      } else if sb == 0 && sa <= hay.len && hay.len - sa >= 8 {
+        lease sa_hi: u64 = sa + tail8;
+        if sa_hi <= hay.len && hay.len - sa_hi >= 8 {
+          if load_u64_le(hay, sa) == n_lo && load_u64_le(hay, sa_hi) == n_hi {
+            sc += 1;
+            sb = 1;
+          }
+        }
+      }
+      sa += 1;
+    }
+    return sc;
+  }
+
+  lease c1_32: u32 = u32(needle[k1]);
+  lease c2_32: u32 = u32(needle[k2]);
+  lease nl_32: u32 = 10;
+
+  lease v_c1: v256;
+  lease v_c2: v256;
+  lease v_nl: v256;
+  lease v0: v256;
+  lease v1: v256;
+  lease v2: v256;
+  lease v3: v256;
+  lease va: v256;
+
+  vmovd xmm (v_c1), c1_32;
+  vpbroadcastb v_c1, xmm (v_c1);
+  vmovd xmm (v_c2), c2_32;
+  vpbroadcastb v_c2, xmm (v_c2);
+  vmovd xmm (v_nl), nl_32;
+  vpbroadcastb v_nl, xmm (v_nl);
+
+  lease count: u64 = 0;
+  lease at: u64 = 0;
+  lease borrow: u64 = 0;
+
+  loop {
+    if at >= starts || starts - at < 64 {
+      break;
+    }
+    lease a_off: u64 = at + k1;
+    lease b_off: u64 = at + k2;
+    if a_off > hay.len || hay.len - a_off < 64 || b_off > hay.len || hay.len - b_off < 64 || hay.len - at < 64 {
+      break;
+    }
+    vmovdqu v0, [hay.ptr + a_off];
+    vmovdqu v1, [hay.ptr + b_off];
+    vmovdqu v2, [hay.ptr + a_off + 32];
+    vmovdqu v3, [hay.ptr + b_off + 32];
+    vpcmpeqb v0, v0, v_c1;
+    vpcmpeqb v1, v1, v_c2;
+    vpand v0, v0, v1;
+    vpcmpeqb v2, v2, v_c1;
+    vpcmpeqb v3, v3, v_c2;
+    vpand v2, v2, v3;
+    vpor va, v0, v2;
+    lease any64: u32 = 0;
+    vpmovmskb any64, va;
+    if any64 == 0 {
+      if borrow != 0 {
+        vmovdqu v0, [hay.ptr + at];
+        vmovdqu v2, [hay.ptr + at + 32];
+        vpcmpeqb v0, v0, v_nl;
+        vpcmpeqb v2, v2, v_nl;
+        vpor va, v0, v2;
+        lease anl: u32 = 0;
+        vpmovmskb anl, va;
+        if anl != 0 {
+          borrow = 0;
+        }
+      }
+      at += 64;
+      continue;
+    }
+    lease cm0: u32 = 0;
+    lease cm1: u32 = 0;
+    vpmovmskb cm0, v0;
+    vpmovmskb cm1, v2;
+    lease cand: u64 = u64(cm0) | (u64(cm1) << 32);
+    vmovdqu v0, [hay.ptr + at];
+    vmovdqu v2, [hay.ptr + at + 32];
+    vpcmpeqb v0, v0, v_nl;
+    vpcmpeqb v2, v2, v_nl;
+    lease nl0: u32 = 0;
+    lease nl1: u32 = 0;
+    vpmovmskb nl0, v0;
+    vpmovmskb nl1, v2;
+    lease nl_m: u64 = u64(nl0) | (u64(nl1) << 32);
+    lease rem: u64 = cand;
+    if borrow != 0 {
+      if nl_m == 0 {
+        rem = 0;
+      } else {
+        borrow = 0;
+        lease ntz: u64 = 0;
+        tzcnt ntz, nl_m;
+        lease cur: u64 = ntz + 1;
+        if cur >= 64 {
+          rem = 0;
+        } else {
+          rem = cand & (0 - (1 << cur));
+        }
+      }
+    }
+    while rem != 0 {
+      lease bit: u64 = 0;
+      tzcnt bit, rem;
+      lease pos: u64 = at + bit;
+      lease ok: u64 = 0;
+      if pos <= hay.len && hay.len - pos >= 8 {
+        lease hi: u64 = pos + tail8;
+        if hi <= hay.len && hay.len - hi >= 8 {
+          if load_u64_le(hay, pos) == n_lo && load_u64_le(hay, hi) == n_hi {
+            ok = 1;
+          }
+        }
+      }
+      if ok != 0 {
+        count += 1;
+        if bit + 1 >= 64 {
+          borrow = 1;
+          rem = 0;
+        } else {
+          lease after: u64 = nl_m >> (bit + 1);
+          if after == 0 {
+            borrow = 1;
+            rem = 0;
+          } else {
+            lease an: u64 = 0;
+            tzcnt an, after;
+            lease nxt: u64 = bit + 2 + an;
+            if nxt >= 64 {
+              rem = 0;
+            } else {
+              rem = rem & (0 - (1 << nxt));
+            }
+          }
+        }
+      } else {
+        rem = rem & (rem - 1);
+      }
+    }
+    at += 64;
+  }
+
+  while at < starts {
+    if hay[at] == 10 {
+      borrow = 0;
+    } else if borrow == 0 {
+      if at <= hay.len && hay.len - at >= 8 {
+        lease hi_t: u64 = at + tail8;
+        if hi_t <= hay.len && hay.len - hi_t >= 8 {
+          if load_u64_le(hay, at) == n_lo && load_u64_le(hay, hi_t) == n_hi {
+            count += 1;
+            borrow = 1;
+          }
+        }
+      }
+    }
+    at += 1;
+  }
+  vzeroupper;
+  return count;
+}
+
+// 4. General AVX2 64 B/iter dual-probe carry-borrow line counter (any needle.len).
+export proc bgrep_count_pair_gen_avx2(
+  hay: slice<u8>,
+  needle: slice<u8>,
+  k1_in: u64,
+  k2_in: u64,
+) -> u64 {
+  if needle.len == 0 || needle.len > hay.len {
+    return 0;
+  }
+  lease m: u64 = needle.len;
+  lease starts: u64 = hay.len - m + 1;
+  lease k1: u64 = 0;
+  lease k2: u64 = m - 1;
+  if m >= 2 {
+    if k1_in < m {
+      k1 = k1_in;
+    }
+    if k2_in < m {
+      k2 = k2_in;
+    }
+  }
+  if k1 >= needle.len || k2 >= needle.len {
+    return 0;
+  }
+  lease c1_32: u32 = u32(needle[k1]);
+  lease c2_32: u32 = u32(needle[k2]);
+  lease nl_32: u32 = 10;
+
+  lease v_c1: v256;
+  lease v_c2: v256;
+  lease v_nl: v256;
+  lease v0: v256;
+  lease v1: v256;
+  lease v2: v256;
+  lease v3: v256;
+  lease va: v256;
+
+  vmovd xmm (v_c1), c1_32;
+  vpbroadcastb v_c1, xmm (v_c1);
+  vmovd xmm (v_c2), c2_32;
+  vpbroadcastb v_c2, xmm (v_c2);
+  vmovd xmm (v_nl), nl_32;
+  vpbroadcastb v_nl, xmm (v_nl);
+
+  lease count: u64 = 0;
+  lease at: u64 = 0;
+  lease borrow: u64 = 0;
+
+  loop {
+    if at >= starts || starts - at < 64 {
+      break;
+    }
+    lease a_off: u64 = at + k1;
+    lease b_off: u64 = at + k2;
+    if a_off > hay.len || hay.len - a_off < 64 || b_off > hay.len || hay.len - b_off < 64 || hay.len - at < 64 {
+      break;
+    }
+    vmovdqu v0, [hay.ptr + a_off];
+    vmovdqu v2, [hay.ptr + a_off + 32];
+    vpcmpeqb v0, v0, v_c1;
+    vpcmpeqb v2, v2, v_c1;
+    if m >= 2 {
+      vmovdqu v1, [hay.ptr + b_off];
+      vmovdqu v3, [hay.ptr + b_off + 32];
+      vpcmpeqb v1, v1, v_c2;
+      vpcmpeqb v3, v3, v_c2;
+      vpand v0, v0, v1;
+      vpand v2, v2, v3;
+    }
+    vpor va, v0, v2;
+    lease any64: u32 = 0;
+    vpmovmskb any64, va;
+    if any64 == 0 {
+      if borrow != 0 {
+        vmovdqu v0, [hay.ptr + at];
+        vmovdqu v2, [hay.ptr + at + 32];
+        vpcmpeqb v0, v0, v_nl;
+        vpcmpeqb v2, v2, v_nl;
+        vpor va, v0, v2;
+        lease anl: u32 = 0;
+        vpmovmskb anl, va;
+        if anl != 0 {
+          borrow = 0;
+        }
+      }
+      at += 64;
+      continue;
+    }
+    lease cm0: u32 = 0;
+    lease cm1: u32 = 0;
+    vpmovmskb cm0, v0;
+    vpmovmskb cm1, v2;
+    lease cand: u64 = u64(cm0) | (u64(cm1) << 32);
+    vmovdqu v0, [hay.ptr + at];
+    vmovdqu v2, [hay.ptr + at + 32];
+    vpcmpeqb v0, v0, v_nl;
+    vpcmpeqb v2, v2, v_nl;
+    lease nl0: u32 = 0;
+    lease nl1: u32 = 0;
+    vpmovmskb nl0, v0;
+    vpmovmskb nl1, v2;
+    lease nl_m: u64 = u64(nl0) | (u64(nl1) << 32);
+    lease rem: u64 = cand;
+    if borrow != 0 {
+      if nl_m == 0 {
+        rem = 0;
+      } else {
+        borrow = 0;
+        lease ntz: u64 = 0;
+        tzcnt ntz, nl_m;
+        lease cur: u64 = ntz + 1;
+        if cur >= 64 {
+          rem = 0;
+        } else {
+          rem = cand & (0 - (1 << cur));
+        }
+      }
+    }
+    while rem != 0 {
+      lease bit: u64 = 0;
+      tzcnt bit, rem;
+      lease pos: u64 = at + bit;
+      lease ok: u64 = 1;
+      lease j: u64 = 0;
+      while j < m && j < needle.len {
+        lease idx: u64 = pos + j;
+        if idx >= hay.len {
+          ok = 0;
+          break;
+        }
+        if hay[idx] != needle[j] {
+          ok = 0;
+          break;
+        }
+        j += 1;
+      }
+      if ok != 0 {
+        count += 1;
+        if bit + 1 >= 64 {
+          borrow = 1;
+          rem = 0;
+        } else {
+          lease after: u64 = nl_m >> (bit + 1);
+          if after == 0 {
+            borrow = 1;
+            rem = 0;
+          } else {
+            lease an: u64 = 0;
+            tzcnt an, after;
+            lease nxt: u64 = bit + 2 + an;
+            if nxt >= 64 {
+              rem = 0;
+            } else {
+              rem = rem & (0 - (1 << nxt));
+            }
+          }
+        }
+      } else {
+        rem = rem & (rem - 1);
+      }
+    }
+    at += 64;
+  }
+
+  while at < starts {
+    if hay[at] == 10 {
+      borrow = 0;
+    } else if borrow == 0 {
+      lease ok_t: u64 = 1;
+      lease jt: u64 = 0;
+      while jt < m && jt < needle.len {
+        lease idxt: u64 = at + jt;
+        if idxt >= hay.len {
+          ok_t = 0;
+          break;
+        }
+        if hay[idxt] != needle[jt] {
+          ok_t = 0;
+          break;
+        }
+        jt += 1;
+      }
+      if ok_t != 0 {
+        count += 1;
+        borrow = 1;
+      }
+    }
+    at += 1;
+  }
+  vzeroupper;
+  return count;
+}

@@ -1,0 +1,227 @@
+target ptx;
+
+const WG_SIZE = 256;
+const NUM_WARPS = 8;
+const LO32: u32 = 16843009;
+const HI32: u32 = 2155905152;
+const NL_BCAST: u32 = 168430090;
+
+law bgrep_ptx_wg_valid {
+  is_pow2(WG_SIZE) && WG_SIZE == NUM_WARPS * 32
+}
+
+// Associative line-match monoid combine:
+// state = (count << 3) | (has_nl << 2) | (pre_hit << 1) | suf_hit
+// Identity element = 0. Exact across arbitrary line lengths, multi-hit lines,
+// and workgroup boundaries with zero CPU fallback on dense or sparse queries.
+inline proc combine_line_state(a: u32, b: u32) -> u32 {
+  lease a_cnt: u32 = a >> 3;
+  lease a_nl: u32 = (a >> 2) & 1;
+  lease a_pre: u32 = (a >> 1) & 1;
+  lease a_suf: u32 = a & 1;
+
+  lease b_cnt: u32 = b >> 3;
+  lease b_nl: u32 = (b >> 2) & 1;
+  lease b_pre: u32 = (b >> 1) & 1;
+  lease b_suf: u32 = b & 1;
+
+  lease both_nl: u32 = a_nl & b_nl;
+  lease seam: u32 = both_nl & (a_suf | b_pre);
+  lease c_cnt: u32 = a_cnt + b_cnt + seam;
+  lease c_nl: u32 = a_nl | b_nl;
+  lease c_pre: u32 = select(a_nl != 0, a_pre, a_pre | b_pre);
+  lease c_suf: u32 = select(b_nl != 0, b_suf, a_suf | b_suf);
+  return (c_cnt << 3) | (c_nl << 2) | (c_pre << 1) | c_suf;
+}
+
+// Lean-4 PTX-certified exact matching-line counter (16 B/thread via ld.global.cs.v4.u32).
+// cfg[0] = needle[0] * 0x01010101
+// cfg[1] = prefix_target (little-endian u32 of needle[0..min(4, nlen)])
+// cfg[2] = prefix_mask   (0xFF, 0xFFFF, 0xFFFFFF, or 0xFFFFFFFF)
+// cfg[3] = nlen          (1..64)
+// cfg[4] = valid_starts  (hay_bytes - nlen + 1)
+// cfg[5] = hay_bytes     (exact unpadded file length)
+// cfg[8..23] = needle packed as 16 little-endian u32 words (zero-padded)
+gpu proc bgrep_gpu_count_lines_u32x4(
+  hay: buffer<u32>,
+  cfg: buffer<u32>,
+  block_out: mut buffer<u32>,
+) workgroup(WG_SIZE) {
+  shared warp_states: [u32; NUM_WARPS];
+  lease tid: index<u32> = local_id.x;
+  lease lane: u32 = tid & 31;
+  lease warp: u32 = tid >> 5;
+
+  lease b0_bcast: u32 = 0;
+  lease pfx_target: u32 = 0;
+  lease pfx_mask: u32 = 0;
+  lease nlen: u32 = 0;
+  lease valid_starts: u32 = 0;
+  lease hay_bytes: u32 = 0;
+  lease b0: u32 = 0;
+  if cfg.len >= 24 {
+    b0_bcast = cfg[0];
+    pfx_target = cfg[1];
+    pfx_mask = cfg[2];
+    nlen = cfg[3];
+    if nlen > 64 {
+      nlen = 64;
+    }
+    valid_starts = cfg[4];
+    hay_bytes = cfg[5];
+    b0 = b0_bcast & 255;
+  }
+
+  lease state: u32 = 0;
+  lease base: u32 = global_id.x << 2;
+  if base + 4 <= hay.len {
+    lease v0: u32x4 = ld_v4_u32(hay, base);
+    lease w0: u32 = v0.x;
+    lease w1: u32 = v0.y;
+    lease w2: u32 = v0.z;
+    lease w3: u32 = v0.w;
+
+    // Fast SWAR check for '\n' (0x0A) and needle[0] across all 16 bytes.
+    lease xn0: u32 = w0 ^ NL_BCAST;
+    lease mn0: u32 = (xn0 - LO32) & (~xn0) & HI32;
+    lease xn1: u32 = w1 ^ NL_BCAST;
+    lease mn1: u32 = (xn1 - LO32) & (~xn1) & HI32;
+    lease xn2: u32 = w2 ^ NL_BCAST;
+    lease mn2: u32 = (xn2 - LO32) & (~xn2) & HI32;
+    lease xn3: u32 = w3 ^ NL_BCAST;
+    lease mn3: u32 = (xn3 - LO32) & (~xn3) & HI32;
+    lease nl_any: u32 = mn0 | mn1 | mn2 | mn3;
+
+    lease xh0: u32 = w0 ^ b0_bcast;
+    lease mh0: u32 = (xh0 - LO32) & (~xh0) & HI32;
+    lease xh1: u32 = w1 ^ b0_bcast;
+    lease mh1: u32 = (xh1 - LO32) & (~xh1) & HI32;
+    lease xh2: u32 = w2 ^ b0_bcast;
+    lease mh2: u32 = (xh2 - LO32) & (~xh2) & HI32;
+    lease xh3: u32 = w3 ^ b0_bcast;
+    lease mh3: u32 = (xh3 - LO32) & (~xh3) & HI32;
+    lease hit_any: u32 = mh0 | mh1 | mh2 | mh3;
+
+    lease byte_base: u32 = base << 2;
+    if hit_any == 0 {
+      // Fast path (~85-100% of threads): zero overlap loads, pure 128-bit streaming!
+      if nl_any != 0 {
+        state = 4;
+      }
+    } else {
+      // Candidate path: exact full-needle verification + in-order 16-byte monoid update.
+      lease w4: u32 = 0;
+      lease next_w: u32 = base + 4;
+      if u64(next_w) < hay.len {
+        w4 = hay[next_w];
+      }
+      lease cnt: u32 = 0;
+      lease has_nl: u32 = 0;
+      lease pre_hit: u32 = 0;
+      lease suf_hit: u32 = 0;
+
+      lease k: u32 = 0;
+      while k < 16 {
+        lease pos: u32 = byte_base + k;
+        if pos >= hay_bytes {
+          break;
+        }
+        // Extract current word pair (cur_w, nxt_w) and byte offset sh = (k & 3) * 8.
+        lease wi: u32 = k >> 2;
+        lease cur_w: u32 = select(wi == 0, w0, select(wi == 1, w1, select(wi == 2, w2, w3)));
+        lease nxt_w: u32 = select(wi == 0, w1, select(wi == 1, w2, select(wi == 2, w3, w4)));
+        lease sh: u32 = (k & 3) << 3;
+        lease cur_byte: u32 = (cur_w >> sh) & 255;
+
+        if cur_byte == 10 {
+          if has_nl != 0 {
+            cnt = cnt + suf_hit;
+          }
+          has_nl = 1;
+          suf_hit = 0;
+        } else if cur_byte == b0 && pos < valid_starts {
+          lease pfx: u32 = select(sh == 0, cur_w, (cur_w >> sh) | (nxt_w << (32 - sh)));
+          if (pfx & pfx_mask) == pfx_target {
+            lease ok: u32 = 1;
+            if nlen > 4 {
+              // Verify remaining bytes in 4-byte aligned chunks via funnel shift from hay[].
+              lease off: u32 = 4;
+              while off < 64 {
+                if off >= nlen {
+                  break;
+                }
+                lease bpos: u32 = pos + off;
+                lease bwi: u32 = bpos >> 2;
+                lease bsh: u32 = (bpos & 3) << 3;
+                lease hw0: u32 = 0;
+                lease hw1: u32 = 0;
+                if u64(bwi) < hay.len {
+                  hw0 = hay[bwi];
+                }
+                if bsh != 0 && u64(bwi + 1) < hay.len {
+                  hw1 = hay[bwi + 1];
+                }
+                lease hword: u32 = select(bsh == 0, hw0, (hw0 >> bsh) | (hw1 << (32 - bsh)));
+                lease nwi: u32 = 8 + (off >> 2);
+                lease nword: u32 = 0;
+                if u64(nwi) < cfg.len {
+                  nword = cfg[nwi];
+                }
+                lease rem_b: u32 = nlen - off;
+                lease cmask: u32 = select(rem_b >= 4, 4294967295, select(rem_b == 3, 16777215, select(rem_b == 2, 65535, 255)));
+                if (hword & cmask) != (nword & cmask) {
+                  ok = 0;
+                  break;
+                }
+                off = off + 4;
+              }
+            }
+            if ok != 0 {
+              if has_nl == 0 {
+                pre_hit = 1;
+              }
+              suf_hit = 1;
+            }
+          }
+        }
+        k = k + 1;
+      }
+      state = (cnt << 3) | (has_nl << 2) | (pre_hit << 1) | suf_hit;
+    }
+  }
+
+  // Exact in-order associative warp reduction (ascending distances 1, 2, 4, 8, 16).
+  lease r1: u32 = warp_shfl_down(state, 1);
+  state = combine_line_state(state, r1);
+  lease r2: u32 = warp_shfl_down(state, 2);
+  state = combine_line_state(state, r2);
+  lease r4: u32 = warp_shfl_down(state, 4);
+  state = combine_line_state(state, r4);
+  lease r8: u32 = warp_shfl_down(state, 8);
+  state = combine_line_state(state, r8);
+  lease r16: u32 = warp_shfl_down(state, 16);
+  state = combine_line_state(state, r16);
+
+  if lane == 0 {
+    warp_states[warp] = state;
+  }
+  barrier();
+
+  lease bstate: u32 = 0;
+  if tid < NUM_WARPS {
+    bstate = warp_states[tid];
+  }
+  lease w1r: u32 = warp_shfl_down(bstate, 1);
+  bstate = combine_line_state(bstate, w1r);
+  lease w2r: u32 = warp_shfl_down(bstate, 2);
+  bstate = combine_line_state(bstate, w2r);
+  lease w4r: u32 = warp_shfl_down(bstate, 4);
+  bstate = combine_line_state(bstate, w4r);
+
+  if tid == 0 {
+    lease bid: index<u32> = group_id.x;
+    if u64(bid) < block_out.len {
+      block_out[bid] = bstate;
+    }
+  }
+}

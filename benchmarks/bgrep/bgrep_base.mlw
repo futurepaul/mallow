@@ -1,0 +1,155 @@
+target x86_64;
+
+const LO_BYTES: u64 = 72340172838076673;
+const HI_BYTES: u64 = 9259542123273814144;
+
+// Baseline x86-64 SWAR exact literal line counter (zero AVX/BMI2/POPCNT/XMM).
+// Runs on 100% of x86-64 CPUs with Lean-verified bounds and zero unsafe.
+export proc bgrep_count_lit_lines_base(
+  hay: slice<u8>,
+  needle: slice<u8>,
+  k1_in: u64,
+  k2_in: u64,
+) -> u64 {
+  if needle.len == 0 || needle.len > hay.len {
+    return 0;
+  }
+  lease m: u64 = needle.len;
+  lease starts: u64 = hay.len - m + 1;
+  lease k1: u64 = 0;
+  lease k2: u64 = m - 1;
+  if m >= 2 {
+    if k1_in < m {
+      k1 = k1_in;
+    }
+    if k2_in < m {
+      k2 = k2_in;
+    }
+  }
+  if k1 >= needle.len || k2 >= needle.len {
+    return 0;
+  }
+  lease b1: u64 = u64(needle[k1]) * LO_BYTES;
+  lease b2: u64 = u64(needle[k2]) * LO_BYTES;
+  lease bnl: u64 = 10 * LO_BYTES;
+
+  lease count: u64 = 0;
+  lease cur: u64 = 0;
+  while cur < starts {
+    lease hit: u64 = hay.len;
+    lease i: u64 = cur;
+    loop {
+      if i >= starts || starts - i < 8 {
+        break;
+      }
+      lease a_off: u64 = i + k1;
+      lease b_off: u64 = i + k2;
+      if a_off > hay.len || hay.len - a_off < 8 || b_off > hay.len || hay.len - b_off < 8 {
+        break;
+      }
+      lease w1: u64 = load_u64_le(hay, a_off) ^ b1;
+      lease m1: u64 = (w1 - LO_BYTES) & ~w1 & HI_BYTES;
+      lease cand: u64 = m1;
+      if m >= 2 {
+        lease w2: u64 = load_u64_le(hay, b_off) ^ b2;
+        lease m2: u64 = (w2 - LO_BYTES) & ~w2 & HI_BYTES;
+        cand = m1 & m2;
+      }
+      if cand != 0 {
+        lease lane: u64 = 0;
+        while lane < 8 {
+          if (cand & 128) != 0 {
+            lease pos: u64 = i + lane;
+            lease ok: u64 = 1;
+            lease j: u64 = 0;
+            while j < m && j < needle.len {
+              lease idx: u64 = pos + j;
+              if idx >= hay.len {
+                ok = 0;
+                break;
+              }
+              if hay[idx] != needle[j] {
+                ok = 0;
+                break;
+              }
+              j += 1;
+            }
+            if ok != 0 {
+              hit = pos;
+              break;
+            }
+          }
+          cand = cand >> 8;
+          lane += 1;
+        }
+      }
+      if hit != hay.len {
+        break;
+      }
+      i += 8;
+    }
+    if hit == hay.len {
+      while i < starts {
+        lease ok_s: u64 = 1;
+        lease js: u64 = 0;
+        while js < m && js < needle.len {
+          lease idxs: u64 = i + js;
+          if idxs >= hay.len {
+            ok_s = 0;
+            break;
+          }
+          if hay[idxs] != needle[js] {
+            ok_s = 0;
+            break;
+          }
+          js += 1;
+        }
+        if ok_s != 0 {
+          hit = i;
+          break;
+        }
+        i += 1;
+      }
+    }
+    if hit >= hay.len {
+      break;
+    }
+    count += 1;
+    lease np: u64 = hit + m;
+    lease nfound: u64 = hay.len;
+    loop {
+      if np >= hay.len || hay.len - np < 8 {
+        break;
+      }
+      lease wn: u64 = load_u64_le(hay, np) ^ bnl;
+      lease mn: u64 = (wn - LO_BYTES) & ~wn & HI_BYTES;
+      if mn != 0 {
+        lease nlane: u64 = 0;
+        while nlane < 8 {
+          if (mn & 128) != 0 {
+            nfound = np + nlane;
+            break;
+          }
+          mn = mn >> 8;
+          nlane += 1;
+        }
+        break;
+      }
+      np += 8;
+    }
+    if nfound == hay.len {
+      while np < hay.len {
+        if hay[np] == 10 {
+          nfound = np;
+          break;
+        }
+        np += 1;
+      }
+    }
+    if nfound >= hay.len {
+      break;
+    }
+    cur = nfound + 1;
+  }
+  return count;
+}

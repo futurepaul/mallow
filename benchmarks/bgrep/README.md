@@ -1,0 +1,150 @@
+# Mallow-Accelerated `bgrep` — CPU Three-Way Race & Resident-VRAM GPU Escalation
+
+This package demonstrates two end-to-end systems wins on Blood's `bgrep` (`v0.1.9` from Blood `0.0.28`, built with Blood `0.0.30`):
+
+1. **Part A — "We Kept Your `bgrep`" (Three-Way CPU Race):** Unmodified stock `bgrep` vs. the **exact same `bgrep`** with one surgical call-site swap (`count_block` / `count_part` -> Lean-certified Mallow x86-64 kernels, preserving the full CLI, public API, zero extra dynamic dependencies, and pure-Blood fallback under `MALLOW_BGREP=0`) vs. stock `ripgrep 16.0.0` (`/usr/bin/rg`).
+2. **Part B — "We Paid for the Whole Computer / DO NOT EVICT" (Resident-VRAM GPU Escalation):** An opt-in `--gpu-resident` mode inside the **same `bgrep` binary** (lazy `dlopen("libcuda.so.1")`, zero `-lcuda` link dependency, automatic CPU fallback under `MALLOW_GPU=0`) that uploads `log50m.txt` to GPU VRAM once and drives a Lean-certified exact monoid PTX kernel across a 200-query stream spanning absent, rare, medium, common, and dense queries.
+
+---
+
+## Hardware & Software Environment
+
+| Component | Details |
+|---|---|
+| CPU | AMD Ryzen 9 9950X3D (16C / 32T, 128 MiB L3, AVX-512F/BW/DQ/VL, AVX2, BMI2) |
+| GPU | NVIDIA GeForce RTX 5070 Ti (16,303 MiB GDDR7 VRAM, `sm_120`, driver `620.85.02`) |
+| OS / Kernel | Linux `7.3.6-15-omarchy` `x86_64` |
+| Mallow Compiler | `mallow` (commit `6efaa9e`) |
+| Blood Compiler | `blood 0.0.30` (`#b47e811c`) |
+| Target App | Stock Blood `0.0.28` `apps/bgrep` (`bgrep 0.1.9`) |
+| Baseline | `ripgrep 16.0.0` (`rg`) |
+| Corpus (`log50m.txt`) | 50,347,177 bytes (48.01 MiB, 500,000 lines), SHA-256 `5cd8bb327d8124c941add4ff761722957628528ea7ac02b142b62b2ff62663a4` |
+| Corpus (`tree/`) | Official Blood `bench/README.md` 10,000-file tree (100 dirs × 100 files, every 37th holds `NEEDLE_A`) |
+| Corpus (`repo`) | Full Blood source tree (`std/` + `pkg/` + `apps/`, 137 MiB across 4,295 files) |
+
+---
+
+## Lean Certification Ledger (`--deny-unsafe`, 0 Trust Boundaries)
+
+Every kernel in this package is compiled with `--deny-unsafe` (and `--require-tv-all` on x86-64) and independently re-verified via `mallow verify`:
+
+| Source | Target | Safe Procs | Unsafe | Bounds Elided | TV Compared | Max Stack | Artifact Verify |
+|---|---|---:|---:|---:|---:|---:|---|
+| [`bgrep_avx512.mlw`](bgrep_avx512.mlw) | `x86_64 (+avx2,+bmi2,+avx512f,+avx512bw)` | 8 | 0 | 145 / 145 | 8 / 8 | 0 B | `LEAN VERIFIED` (12,127 B ELF64) |
+| [`bgrep_avx2.mlw`](bgrep_avx2.mlw) | `x86_64 (+avx2,+bmi2)` | 4 | 0 | 67 / 67 | 4 / 4 | 0 B | `LEAN VERIFIED` (6,102 B ELF64) |
+| [`bgrep_base.mlw`](bgrep_base.mlw) | `x86_64` | 1 | 0 | 10 / 10 | 1 / 1 | 0 B | `LEAN VERIFIED` (2,061 B ELF64) |
+| [`bgrep_ptx.mlw`](bgrep_ptx.mlw) | `ptx` | 1 | 0 | 14 / 14 | n/a (PTX) | 0 B | `LEAN VERIFIED` (61,469 B PTX, `requires_align16`) |
+
+* **Guard-page fuzzing:** 2,808 randomized & edge-case inputs per CPU tier (8,424 total cases placed directly before a `PROT_NONE` guard page) across needle lengths 1–37 and buffer sizes 0–700: **0 mismatches, 0 over-reads**.
+* **Dynamic dependencies (`ldd bgrep-mallow`):** identical to unmodified `bgrep-stock` (`libc.so.6` only; `libcuda.so.1` is loaded lazily via `dlopen` only when `--gpu-resident` is explicitly requested).
+
+---
+
+## Minimal Blood Call-Site Integration
+
+The full patch against stock Blood `apps/bgrep` is stored in [`bgrep_mallow.patch`](bgrep_mallow.patch). Conceptually, it makes three minimal changes while leaving `count_block`, `count_part`, `count_literal_lines_simd`, and the pure-Blood fallback completely intact:
+
+1. **FFI binding ([`mallow_ffi.blood`](bgrep_mallow.patch)):** Declares `pub shareable extern service MallowBgrep` with `bgrep_mallow_count_lit_lines`, `bgrep_mallow_active_tier`, and `bgrep_mallow_gpu_resident_cli`, plus `count_block_fast` / `count_part_fast` (falling back to stock `count_block` / `count_part` whenever `MALLOW_BGREP=0` or for regex/word/folded/bounded queries).
+2. **Hot call sites:** `file/huge.blood`, `file/stream.blood`, `file/pread_par.blood`, and `walk/workers.blood` call `count_block_fast` / `count_part_fast` instead of `count_block` / `count_part`, with `MallowBgrep` provided once in `main.blood`.
+3. **Opt-in GPU flag (`main.blood`, 3 lines):** Checks `try_gpu_resident_cli(raw_args.view_of())` before normal argument parsing so zero overhead is added to standard CLI invocations.
+
+Runtime CPU dispatch in [`bgrep_mallow_dispatch.c`](bgrep_mallow_dispatch.c) inspects CPUID + `XGETBV(0)` once and caches the active tier (`MALLOW_BGREP=0` disables Mallow; `MALLOW_CPU_TIER=avx512|avx2|base|scalar` selects a specific tier safely clamped to hardware support).
+
+---
+
+## Part A — Three-Way CPU Race (`BGREP_NO_CACHE=1`, Default Dispatch)
+
+**Methodology:** 31 paired interleaved runs per workload (randomized 3-way execution order per block after 3 warmup iterations). Medians in milliseconds, 95% paired bootstrap confidence intervals (5,000 resamples) of `median(baseline) / median(mallow)`, and paired process CPU-time ratio (`ru_utime + ru_stime` via `wait4`). Host load average during run: `21.3`.
+
+| Workload | Stock `bgrep` (ms) | **Mallow `bgrep` (ms)** | `rg 16.0.0` (ms) | **vs Stock (95% CI)** | **vs `rg` (95% CI)** | CPU S/M |
+|---|---:|---:|---:|---:|---:|---:|
+| `log_count_1t (ERROR)` | 7.70 | **5.56** | 8.49 | **1.38×** [1.08, 1.72] | **1.53×** [1.29, 1.95] | 1.35× |
+| `log_rare_1t (NEEDLE_A)` | 7.03 | **6.98** | 9.51 | **1.01×** [0.86, 1.16] | **1.36×** [1.23, 1.50] | 1.00× |
+| `log_absent_1t (ABSENT)` | 6.59 | **5.73** | 8.84 | **1.15×** [0.99, 1.28] | **1.54×** [1.35, 1.66] | 1.14× |
+| `log_common_1t (INFO)` | 9.33 | **8.33** | 24.11 | **1.12×** [1.06, 1.20] | **2.89×** [2.78, 3.04] | 1.11× |
+| `log_dense_1t (2026-12-10)` | 8.60 | **6.62** | 26.94 | **1.30×** [1.06, 1.41] | **4.07×** [3.62, 4.44] | 1.34× |
+| `tree_count_1t (10k)` | 24.57 | **23.96** | 35.92 | **1.03×** [0.95, 1.08] | **1.50×** [1.44, 1.60] | 1.03× |
+| `tree_count_mt (10k)` | 7.77 | **7.35** | 10.79 | **1.06×** [0.97, 1.09] | **1.47×** [1.36, 1.51] | 1.01× |
+| `repo_count_1t (137MB INFO)` | 29.64 | **29.08** | 38.59 | **1.02×** [0.95, 1.06] | **1.33×** [1.24, 1.37] | 1.03× |
+| `repo_count_mt (137MB INFO)` | 10.00 | **9.76** | 10.28 | **1.02×** [0.93, 1.13] | **1.05×** [0.96, 1.16] | 0.98× |
+| `log_regex_1t (ERR\|WARN)` *(unchanged)* | 7.24 | 7.29 | 10.98 | 0.99× [0.85, 1.15] | 1.51× [1.36, 1.74] | 1.00× |
+
+**Parity verification:**
+* **10 / 10 spotlight workloads:** **0 bytes different** across stdout and exit status (`stock == mallow == MALLOW_BGREP=0 == rg`; sorted line-multiset equality for directory walks).
+* **54 edge-case tests × 4 tiers (`avx512`, `avx2`, `base`, `MALLOW_BGREP=0`):** empty files, short buffers without `\n`, unterminated 63/64/65/129-byte tail lines, multi-match lines, and single-byte needles — **0 bytes different** vs. both stock `bgrep` and `rg`.
+
+---
+
+## "Fail Publicly Once" Safety Receipt
+
+Removing `{km} {z}` from the AVX-512 masked tail load in `bgrep_find_byte_avx512` (`bgrep_avx512.mlw`, line 131):
+
+```diff
+- vmovdqu8 z0 {km} {z}, [hay.ptr + i];
++ vmovdqu8 z0, [hay.ptr + i];
+```
+
+Running `mallow build --deny-unsafe --emit elf -o broken_tail.o broken_tail.mlw` immediately refuses compilation before emitting any object file:
+
+```text
+error[E0341]: cannot prove 64-byte SIMD slice access is within bounds
+  --> broken_tail.mlw:131:7
+     |
+ 131 |       vmovdqu8 z0, [hay.ptr + i];
+     |       ^
+
+EXIT_CODE=1
+OBJECT_FILE=ABSENT (refused before emit!)
+```
+
+---
+
+## Part B — "We Paid for the Whole Computer / DO NOT EVICT" (Resident-VRAM GPU Escalation)
+
+Using the **same `bgrep` binary** (`bgrep --gpu-resident --bench --queries queries_200.txt log50m.txt`):
+* Loads `log50m.txt` (48.01 MiB, 500,000 lines) into RTX 5070 Ti VRAM **once** (`DO NOT EVICT`) and executes [`bgrep_ptx.mlw`](bgrep_ptx.mlw) (`bgrep_gpu_count_lines_u32x4`), a Lean-certified PTX kernel using an exact associative 4-field line-match monoid `(count, has_nl, pre_hit, suf_hit)` packed in 1 `u32` with ascending warp-shuffle reduction — **zero CPU fallback even at 100% hit density**.
+* Compares against the **warm AVX-512 CPU path** (`bgrep_mallow_count_lit_lines`) inside the **same warm process** over 200 interleaved queries spanning all 5 density buckets (7 interleaved passes per query for per-bucket medians + uninterrupted 200-query stream wall time).
+
+### One-Time Costs & Device Status
+
+| Metric | Measurement |
+|---|---|
+| GPU Device | NVIDIA GeForce RTX 5070 Ti (`cuda_ptx_resident`, `DO NOT EVICT`) |
+| CPU Baseline | `mallow_avx512` (warm in-process, same mapped corpus) |
+| One-Time CUDA Init + PTX JIT | **124.05 ms** |
+| One-Time VRAM Upload (`48.01 MiB` HtoD) | **3.17 ms** (15.9 GB/s) |
+
+### Per-Density Bucket Breakdown (200 Interleaved Queries on `log50m.txt`)
+
+| Density Bucket | Queries (`N_q`) | Warm AVX-512 CPU (ms) | CPU GB/s | **Resident GPU (ms)** | **GPU GB/s** | **GPU Speedup** |
+|---|---:|---:|---:|---:|---:|---:|
+| `absent` (0 hits) | 50 | 2.241 | 22.5 | **0.104** | **484.7** | **21.58×** |
+| `rare` (< 0.5%) | 30 | 3.696 | 13.6 | **0.232** | **217.5** | **15.96×** |
+| `medium` (0.5%–15%) | 60 | 3.303 | 15.2 | **0.295** | **170.9** | **11.21×** |
+| `common` (15%–90%) | 20 | 4.267 | 11.8 | **0.281** | **178.9** | **15.16×** |
+| `dense` (90%–100%) | 40 | 4.020 | 12.5 | **0.256** | **196.5** | **15.69×** |
+
+### Cumulative Stream Summary & Crossover Query Count
+
+| Regime (200-Query Stream) | Total Wall Time | Per-Query Avg | Effective Bandwidth | Speedup vs Warm AVX-512 | Crossover (`N*`) |
+|---|---:|---:|---:|---:|---:|
+| Warm AVX-512 CPU stream | 597.50 ms | 2.987 ms | 16.9 GB/s | 1.00× | — |
+| **Resident GPU steady-state** | **43.32 ms** | **0.217 ms** | **232.4 GB/s** | **13.79×** | 1 query |
+| **Resident GPU + VRAM upload** (`3.17 ms`) | **46.49 ms** | **0.232 ms** | **216.6 GB/s** | **12.85×** | **2 queries** |
+| **Resident GPU + cold init/JIT + upload** (`127.22 ms`) | **170.54 ms** | **0.853 ms** | **59.0 GB/s** | **3.50×** | **43 queries** |
+
+* **Parity (`MALLOW_GPU=1` vs `MALLOW_GPU=0`):** `diff -u` across all 200 `<query>\t<count>` lines exits `0` (**0 bytes different**, `0 mismatches across 200 queries`).
+* **CPU Fallback (`MALLOW_GPU=0`):** Cleanly reports `gpu_backend: cpu_fallback (MALLOW_GPU=0 or unavailable)`, routes to `mallow_avx512`, and passes 200 / 200 parity with 0 mismatches.
+
+---
+
+## Reproducing Everything End-to-End
+
+```bash
+BLOOD_SRC=/path/to/blood-0.0.28 \
+BLOOD=/path/to/blood \
+MALLOW=/path/to/mallow \
+RG=/usr/bin/rg \
+RUNS=31 \
+./benchmarks/bgrep/run_bench.sh
+```

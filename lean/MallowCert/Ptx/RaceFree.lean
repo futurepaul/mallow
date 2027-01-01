@@ -626,11 +626,13 @@ def uncovered (m : PtxModule) (p : PtxPolicy) (sites : List Site) :
       uncovered m p sites rest (todo.filter fun s => !reached.contains s.goal)
     else uncovered m p sites rest todo
 
+def nonWrappingGrid (m : PtxModule) : Nat := min (2^31) (2^32 / m.threads)
+
 /-- Require a static proof across the entire non-wrapping dispatch range
     for any destination whose address depends on memory. Include reads
     and all other writes to that allocation, even on different paths. -/
 def scatterIssue (m : PtxModule) (p : PtxPolicy) (sites : List Site) : Option Site :=
-  let grid := min (2^31) (2^32 / m.threads)
+  let grid := nonWrappingGrid m
   sites.find? fun s => s.kind == .write && s.scattered &&
     !linear ⟨atCompile,grid,m.threads⟩ p (sites.filter (·.space == s.space)) s.space.localOnly
 
@@ -1201,6 +1203,19 @@ def stripProof (m : PtxModule) (p : PtxPolicy) : Bool :=
 
 def certify (m : PtxModule) (p : PtxPolicy) : Bool :=
   (explore m p).any fun rep => rep.out.isSome && ((raceIssue m p (summarize rep.sites)).isNone || stripProof m p)
+
+/-- Scope of the non-atomic access proof for a certified module. The
+    ordinary tiers retain the traversal's own immutable-read contract. -/
+inductive RaceScope where
+  | allGrids | allGridsCoherent | nonWrappingGrids | bounded3Cta | witnessOnly
+  deriving BEq, Repr
+
+def raceScope (m : PtxModule) (p : PtxPolicy) : RaceScope :=
+  if raceStatic m p (2^31) then .allGrids
+  else if stripProof m p then .allGridsCoherent
+  else if raceStatic m p (nonWrappingGrid m) then .nonWrappingGrids
+  else if raceStatic m p 3 then .bounded3Cta
+  else .witnessOnly
 
 /-- Atomic events remain distinct from the ordinary race log. -/
 def certifyLaunch (m : PtxModule) (p : PtxPolicy) (a : Launch) : Bool :=

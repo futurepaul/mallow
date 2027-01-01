@@ -98,6 +98,39 @@ theorem checkPtx_sound {policy cert ptx} (ok : checkPtx policy cert ptx = 0) :
   simp only [Bool.and_eq_true,beq_iff_eq] at h
   exact ⟨_,_,by assumption,by assumption,h⟩
 
+/-- Separate from the status ABI. Low byte is the tier, bits 8 and 9
+    indicate coherent reads and excluded atomic events, and the high
+    word carries the non-wrapping limit when applicable. Zero fails closed. -/
+def raceScopeWire (m : PtxModule) (p : PtxPolicy) : UInt64 :=
+  let scope := raceScope m p
+  let tag : Nat := match scope with
+    | .allGrids => 1
+    | .allGridsCoherent => 2
+    | .nonWrappingGrids => 3 ||| (nonWrappingGrid m <<< 32)
+    | .bounded3Cta => 4
+    | .witnessOnly => 5
+  let coherent := scope == .allGridsCoherent || needsCoherence m p
+  (tag ||| (if coherent then 256 else 0) ||| (if m.code.any (· matches .atom ..) then 512 else 0)).toUInt64
+
+@[export mw_lean_ptx_race_scope]
+def ptxRaceScope (policy cert ptx : ByteArray) : UInt64 :=
+  match decodePtxPolicy policy, decodePtxCert cert with
+  | some p, some m =>
+    if (renderPtx m).toUTF8 == ptx && certify m p then raceScopeWire m p else 0
+  | _,_ => 0
+
+theorem ptxRaceScope_sound {policy cert ptx} (ok : ptxRaceScope policy cert ptx ≠ 0) :
+    ∃ p m, decodePtxPolicy policy = some p ∧ decodePtxCert cert = some m ∧
+      (renderPtx m).toUTF8 = ptx ∧ certify m p ∧
+      ptxRaceScope policy cert ptx = raceScopeWire m p ∧ (raceScope m p).Guarantee m p := by
+  generalize h : ptxRaceScope policy cert ptx = wire at *
+  unfold ptxRaceScope at h
+  split at h <;> try exact absurd h.symm ok
+  split at h <;> try exact absurd h.symm ok
+  rename_i accepted
+  obtain ⟨text,certified⟩ := Bool.and_eq_true_iff.mp accepted
+  exact ⟨_,_,by assumption,by assumption,beq_iff_eq.mp text,certified,h.symm,raceScope_sound certified⟩
+
 /-- PTL1, little endian: blocks:u32, [base:u64, count:u64], [bits:u64].
     Both lists have u32 lengths and follow PTP1 order. Counts are elements.
     Pass s32 and f32 as zero-extended raw bits. Use actual device addresses
@@ -153,6 +186,19 @@ def explainPtxLaunch (policy ptx descriptor : ByteArray) : String := Id.run do
   if (scatterIssue m p (tracked m p)).isSome then return "Unproved data-dependent store"
   return s!"PTX kernel '{p.entry}' failed certification or write disjointness for this launch"
 
+/-- In diagnostic replay only, ask the existing scalar loop heuristic
+    for the backedge and stride. The temporary comparison is never checked
+    or executed. A vector guard computes its left operand in the header. -/
+private def inclusiveUnitLoop (m : PtxModule) (pc id : Nat) (s : Symbols) : Bool := Id.run do
+  let some (.label _) := m.code[pc]? | return false
+  let body := m.code.extract pc m.code.size
+  let some n := body.findIdx? (· matches .setp .. | .bra .. | .trap .. | .ret) | return false
+  let some (.setp .le .u32 d (.reg i) bound) := body[n]? | return false
+  if (body.extract 0 n).any (fun op => (writes op).contains i) then return false
+  let code := m.code.set! (pc+n) (.setp .lt .u32 d (.reg i) bound)
+  let some l := suggest {m with code} pc id s | return false
+  return l.counter == i && l.modulus == some (.num 1)
+
 /-- Replay the bounded traversal with the same transfer predicates, retaining
     the first failed obligation. No report here can authorize execution. -/
 private def diagnose (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) :
@@ -174,6 +220,8 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) :
       let some r := closeLoop l (← go dest l.header (l.facts ++ path) (l :: lp))
         | return ← failAt "synchronization inside loop, nested in a loop whose iterations differ between lanes"
       return r
+    if inclusiveUnitLoop m pc n s then
+      return ← failAt "unsupported inclusive u32 loop guard 'j <= bound' (unit increment can wrap when bound == UINT32_MAX; use an exclusive bound '< bound + 1' after establishing that bound + 1 fits in u32)"
     match act with
     | .fault =>
       if (m.code[pc]?).any PtxInsn.collective && m.threads % 32 != 0 then

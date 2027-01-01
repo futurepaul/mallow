@@ -93,7 +93,7 @@ priv fn usage_text() -> str {
         mallow — Mallow compiler and verifier (${mallow.syntax.TARGET_NAMES})
 
         Usage:
-          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
+          mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw|dir> [...]
           mallow verify [--hermetic] <artifact> --against <src.mlw> [--cert <file>] [--launch <file.ptl1>] [--target ${mallow.syntax.TARGET_NAMES}]
           mallow export-lean <file.mlw> [--only <name>] -o <Impl.lean>
           mallow diff-lean <file.mlw> --proc <name> --lean <Mod.def> [--lean-file <Spec.lean>] [--lean-dir <dir>] [--import <Module>] [--trials N] [--seed S] [--emit-types <Types.lean>]
@@ -103,7 +103,7 @@ priv fn usage_text() -> str {
           mallow diff-check <file.mlw> [--proc <name>]
           mallow objcheck <file.mlw>
           mallow gpu-bench <file.mlw> [--mb N] [--sandbox]
-          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
+          mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--require-ptx-race-static] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>
           mallow bindgen --c <file.mlw> [-o <out.h>] [--c-abi-asm <out.s>]
           mallow bindgen --blood [--service Name] [--namespace Name] [--lib Name] [--lib-dir Dir] [--manifest] [-o out.blood] <file.mlw> [...]
           mallow bindgen --rust [--lib Name] [-o out.rs] <file.mlw> [...]
@@ -125,6 +125,10 @@ priv fn usage_text() -> str {
         fingerprint assembly even for Mach-O. Both match bindgen --c for the same ABI.
         Use --emit staticlib or -o lib.a for an archive with the object and its ABI fingerprints.
         Use --emit macho for arm64 Mach-O. Wasm and PTX output also require Lean verification.
+        Certified PTX reports its race proof scope. --require-ptx-race-static runs Lean
+        and requires coverage of all legal or all non-wrapping grids. Coherent reads
+        may be required and atomic accesses are excluded. PTX build diagnostics,
+        including --assumptions, go to stderr.
         Use --emit gas or -o file.s for assembly. Object output refuses unsafe code by default.
         build --allow-unsafe writes an x86_64 ELF64 object or static library that also holds
         unsafe procs. Lean still has to accept every safe proc. The unsafe ones are listed
@@ -173,27 +177,31 @@ priv fn usage_text() -> str {
         """
 }
 
+priv fn report_line(stderr: bool, line: str) needs { std.sys.Stdio } {
+    if stderr { std.sys.Stdio.eprintln(line) } else { write_stdout("$line\n") }
+}
+
 /// `uncompared` says which procedures Lean did not compare with their source.
 /// Trusting those to compute the right value is an assumption too.
-priv fn print_assumptions(trust: Vec<str>, uncompared: Vec<str>, launch: Vec<str>, partial_tv: bool = false) needs { std.sys.Stdio } {
+priv fn print_assumptions(trust: Vec<str>, uncompared: Vec<str>, launch: Vec<str>, partial_tv: bool = false, stderr: bool = false) needs { std.sys.Stdio } {
     if !trust.is_empty() {
-        write_stdout("assumptions (${trust.len()}):\n")
-        for a in trust { write_stdout("  - $a\n") }
+        report_line(stderr, "assumptions (${trust.len()}):")
+        for a in trust { report_line(stderr, "  - $a") }
     } else if uncompared.is_empty() && !partial_tv {
-        write_stdout("assumptions: none (0 trust boundaries)\n")
+        report_line(stderr, "assumptions: none (0 trust boundaries)")
     } else {
-        write_stdout("assumptions: no unsafe or external code (0 trust boundaries)\n")
+        report_line(stderr, "assumptions: no unsafe or external code (0 trust boundaries)")
     }
-    for line in uncompared { write_stdout("uncompared-tv: $line\n") }
+    for line in uncompared { report_line(stderr, "uncompared-tv: $line") }
     if !launch.is_empty() {
-        write_stdout("launch preconditions (${launch.len()}):\n")
-        for a in launch { write_stdout("  - $a\n") }
+        report_line(stderr, "launch preconditions (${launch.len()}):")
+        for a in launch { report_line(stderr, "  - $a") }
     }
 }
 
-priv fn print_workspace(ws: mallow.verify.WorkspaceReport, max_stack: u32, show_assumptions: bool, uncompared: Vec<str>, partial_tv: bool = false)
+priv fn print_workspace(ws: mallow.verify.WorkspaceReport, max_stack: u32, show_assumptions: bool, uncompared: Vec<str>, partial_tv: bool = false, stderr: bool = false)
     needs { std.sys.Stdio } {
-    write_stdout("ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B)\n")
+    report_line(stderr, "ok: workspace (${ws.modules.len()} module(s), procs=${ws.total_procs}, bounds elided=${ws.elided_checks}/${ws.total_checks}, max stack=${max_stack}B)")
     if show_assumptions {
         // Workspace resolution reports only unresolved externs. Discard
         // provisional per-module notes, including imported exports.
@@ -205,7 +213,7 @@ priv fn print_workspace(ws: mallow.verify.WorkspaceReport, max_stack: u32, show_
         for m in ws.modules {
             for req in m.verify_report.launch_preconditions { launch.push("${m.path}: $req") }
         }
-        print_assumptions(resolved, uncompared, launch, partial_tv)
+        print_assumptions(resolved, uncompared, launch, partial_tv, stderr)
     }
 }
 
@@ -623,12 +631,28 @@ priv fn cmd_diff_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
 // Only the build caller is allowed to publish the returned artifact.
 priv enum VerifiedArtifact {
     Binary(Vec<u8>)
-    Ptx(str)
+    Ptx(str, mallow.verify.PtxRaceScope)
+}
+
+priv fn ptx_race_line(scope: mallow.verify.PtxRaceScope) -> str {
+    let extent = match scope.tier {
+        .AllGrids | .AllGridsCoherent => "all legal grids"
+        .NonWrappingGrids => "non-wrapping grids (grid <= ${scope.grid_limit})"
+        .Bounded3Cta => "bounded (<= 3 CTAs)"
+        .WitnessOnly => "per-goal witness only"
+    }
+    let reads = if scope.coherent { " (coherent reads)" } else { "" }
+    let atoms = if scope.atomics { " (atomic accesses excluded)" } else { "" }
+    let advice = if scope.is_static() { "" }
+        else if scope.coherent || scope.atomics { " (--launch unavailable for this kernel)" }
+        else if scope.tier is .Bounded3Cta { " (run 'mallow verify --launch <grid.ptl1>' for larger grids)" }
+        else { " (run 'mallow verify --launch <grid.ptl1>' for your launch grid)" }
+    "ptx-race: $extent$reads$atoms$advice"
 }
 
 // The report says which procedures Lean also compared with their source. When a
 // target gains that comparison, its arm returns the report instead of `none`.
-priv fn verify_target_artifact(modules: Vec<mallow.ir.IrModule>, macho: bool) -> Result<(VerifiedArtifact, mallow.verify.TvCoverageReport), str>
+priv fn verify_target_artifact(modules: Vec<mallow.ir.IrModule>, macho: bool, require_ptx_static: bool = false) -> Result<(VerifiedArtifact, mallow.verify.TvCoverageReport), str>
     needs { mallow.verify.MwCert } {
     let ir = modules[0]
     // GPU kernels take their helpers inline, so nothing else is linked.
@@ -657,7 +681,13 @@ priv fn verify_target_artifact(modules: Vec<mallow.ir.IrModule>, macho: bool) ->
             }
             let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
             if !(status is .Ok) { return .Err(mallow.verify.mach_check_error(status)) }
-            .Ok((.Ptx(move a.ptx), none))
+            let .Some(scope) = mallow.verify.ptx_race_scope_inproc(a.policy, a.cert, a.ptx) else {
+                return .Err("Lean returned no PTX race scope for this artifact")
+            }
+            if require_ptx_static && !scope.is_static() {
+                return .Err("--require-ptx-race-static requires all legal or non-wrapping grids. ${ptx_race_line(scope)}")
+            }
+            .Ok((.Ptx(move a.ptx, scope), none))
         }
         // These emitters return only bytes that Lean already accepted.
         .Spirv => match mallow.emit.emit_spirv_artifact(ir) {
@@ -859,15 +889,16 @@ priv fn run_verify(args: Vec<str>) -> u8 needs { mallow.verify.MwCert, std.sys.F
     0
 }
 
-priv fn check_target_artifact(modules: Vec<mallow.ir.IrModule>, path: str) -> Option<mallow.verify.TvCoverageReport> needs { mallow.verify.MwCert, std.sys.Stdio } {
+priv fn check_target_artifact(modules: Vec<mallow.ir.IrModule>, path: str, require_ptx_static: bool) -> Option<mallow.verify.TvCoverageReport> needs { mallow.verify.MwCert, std.sys.Stdio } {
     let ir = modules[0]
     if !ir.target.is_gpu() && !ir.procs.any({ pr => !(pr.kind is .Gpu) }) {
         write_stdout("CERTIFY SKIPPED (no safe ${ir.target.name()} procs): $path\n")
         return .Some(mallow.verify.TvCoverageReport {})
     }
-    match verify_target_artifact(modules, false) {
-        .Ok((_, coverage)) => {
+    match verify_target_artifact(modules, false, require_ptx_static) {
+        .Ok((artifact, coverage)) => {
             write_stdout("LEAN CERTIFIED (${ir.target.name()}): $path\n")
+            if artifact is .Ptx(_, scope) { write_stdout("${ptx_race_line(scope)}\n") }
             .Some(coverage)
         }
         .Err(message) => {
@@ -916,6 +947,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let show_assumptions = false
     let emit_stats = false
     let tv = TvFlags {}
+    let require_ptx_static = false
     let target_override: Option<mallow.syntax.TargetArch> = .None
     let i: u64 = 1
     while i < args.len() {
@@ -929,6 +961,9 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         }
         if a == "--certify" || a == "--certify-inproc" {
             // Both spellings run the embedded checker on the object `build` emits.
+            certify = true
+        } else if a == "--require-ptx-race-static" {
+            require_ptx_static = true
             certify = true
         } else if a == "--hermetic" {
             hermetic = true
@@ -976,7 +1011,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if paths.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
+        std.sys.Stdio.eprintln("usage: mallow check [--hermetic] [--deny-unsafe] [--certify-inproc] [--require-ptx-race-static] [--objcheck] [--assumptions] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--target ...] <file.mlw|dir> [...]")
         return 2
     }
 
@@ -1016,6 +1051,10 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             std.sys.Stdio.eprintln("error[E0701]: $message")
             return 1
         }
+        if require_ptx_static && !ws.modules.any({ m => m.ir.target is .Ptx && m.ir.procs.any({ pr => pr.kind is .Gpu }) }) {
+            std.sys.Stdio.eprintln("error: --require-ptx-race-static requires a PTX kernel")
+            return 2
+        }
         let valid = true
         let coverage: Vec<mallow.verify.TvCoverageReport> = []
         let uncompared: Vec<str> = []
@@ -1047,7 +1086,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 } else if m.ir.target.is_gpu() && !paths.contains(m.path) && !m.ir.procs.any({ pr => pr.kind is .Gpu }) {
                     // Import-only helper module: its inline procs are certified inside each importing GPU kernel.
                 } else {
-                    done = check_target_artifact(mallow.verify.link_order(ws.modules, m.module_id.to_u64()), m.path)
+                    done = check_target_artifact(mallow.verify.link_order(ws.modules, m.module_id.to_u64()), m.path, require_ptx_static)
                     if done.is_none() { valid = false }
                 }
                 phases.split_backend(backend.elapsed_ns(), ws.modules, m.module_id.to_u64(), false)
@@ -1057,6 +1096,9 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                     coverage.push(r.clone())
                 }
             } else {
+                if show_assumptions && m.ir.target is .Ptx {
+                    write_stdout("ptx-race: Lean did not run for ${m.path} (pass --certify-inproc)\n")
+                }
                 let r = mallow.verify.tv_uncompared([m.ir.clone()], "Lean did not run")
                 if !r.skipped.is_empty() { uncompared.push(uncompared_line(m.path, m.ir.target, r, false)) }
             }
@@ -1129,6 +1171,7 @@ priv fn run_check(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
 
     if show_assumptions {
         // Certification always takes the workspace path above.
+        if res.ir.target is .Ptx { write_stdout("ptx-race: Lean did not run (pass --certify-inproc)\n") }
         let r = mallow.verify.tv_uncompared([res.ir.clone()], "Lean did not run")
         print_assumptions(vrep.assumptions, if r.skipped.is_empty() { [] } else { [uncompared_line(path, res.ir.target, r, false)] }, vrep.launch_preconditions)
     }
@@ -1395,6 +1438,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
     let extra = BuildExtras {}
     let emit_stats = false
     let tv = TvFlags {}
+    let require_ptx_static = false
     let target_override: Option<mallow.syntax.TargetArch> = .None
     let i: u64 = 1
     while i < args.len() {
@@ -1411,6 +1455,8 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
             deny_unsafe = true
         } else if a == "--allow-unsafe" {
             allow_unsafe = true
+        } else if a == "--require-ptx-race-static" {
+            require_ptx_static = true
         } else if a == "--assumptions" {
             extra.assumptions = true
         } else if a == "--c-header" || a == "--c-abi-asm" {
@@ -1485,7 +1531,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         i += 1
     }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
+        std.sys.Stdio.eprintln("usage: mallow build [--hermetic] [--deny-unsafe | --allow-unsafe] [--require-ptx-race-static] [--assumptions] [--c-header <out.h> [--c-abi-asm <out.s>]] [--timings] [--emit-stats] [--tv-report] [--require-tv <proc>] [--require-tv-all] [--emit elf|staticlib|macho|gas|asm|wasm|ptx|spv|metal|wgsl] [--emit-cert <file>] [-o out] [--target ${mallow.syntax.TARGET_NAMES}] <file.mlw>")
         return 2
     }
     if !extra.asm_path.is_empty() && extra.header.is_empty() {
@@ -1567,9 +1613,13 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         std.sys.Stdio.eprintln("error[E0701]: arm64 output requires safe procedures; '$path' or its imports contain unsafe code that Lean cannot certify")
         return 1
     }
-    if extra.assumptions || !extra.header.is_empty() {
+    if require_ptx_static && eff_emit != "ptx" {
+        std.sys.Stdio.eprintln("error: --require-ptx-race-static requires PTX output")
+        return 2
+    }
+    if (extra.assumptions && eff_emit != "ptx") || !extra.header.is_empty() {
         if (eff_emit != "elf" && eff_emit != "macho") || (allow_unsafe && has_unsafe) {
-            std.sys.Stdio.eprintln("error: --assumptions and --c-header require a fully certified ELF or Mach-O object")
+            std.sys.Stdio.eprintln("error: --c-header requires a fully certified ELF or Mach-O object. --assumptions also accepts PTX")
             return 2
         }
         let dest = if out_path.is_empty() { object_path(path) } else { out_path.clone() }
@@ -1645,7 +1695,7 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
         // The artifact's own target picks the emitter, for a `ptx` source too.
         let target = shader_target(eff_emit) ?? ir.target
         linked[0].target = target
-        let artifact = verify_target_artifact(linked, eff_emit == "macho")
+        let artifact = verify_target_artifact(linked, eff_emit == "macho", require_ptx_static)
         phases.split_backend(backend.elapsed_ns(), ws.modules, 0, eff_emit == "macho")
         let (made, coverage) = match artifact {
             .Err(message) => {
@@ -1675,7 +1725,14 @@ priv fn run_build(args: Vec<str>, mut phases: Phases) -> u8 needs { mallow.verif
                 write_stdout("ok: emitted Lean-verified $summary\n")
                 return extra.finish(ws, path, coverage, ws.max_stack_bytes)
             }
-            .Ptx(ptx) => ptx
+            .Ptx(ptx, scope) => {
+                std.sys.Stdio.eprintln(ptx_race_line(scope))
+                if extra.assumptions {
+                    let skipped = uncompared_line(path, target, coverage, true)
+                    print_workspace(ws, ws.max_stack_bytes, true, [skipped], false, true)
+                }
+                ptx
+            }
         }
     } else if ir.target is .Arm64 {
         // Text has no object of its own. Lean must accept the ELF64 object

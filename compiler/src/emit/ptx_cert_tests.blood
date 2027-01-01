@@ -318,6 +318,9 @@ test "PTX row strips require immutable uniform inputs and a checked pitch" {
           }
         }
         """
+        let a = gpu_artifact(src)
+        let .Some(scope) = mallow.verify.ptx_race_scope_inproc(a.policy, a.cert, a.ptx) else { assert false; return }
+        assert scope.tier is .AllGridsCoherent && scope.coherent && scope.is_static()
         let _ = llm_checked(src, true)
         let _ = llm_checked(src.replace("cmd: buffer", "cmd: mut buffer"), false)
         let _ = llm_checked(src.replace("(pitch - right)", "0"), false)
@@ -2144,6 +2147,9 @@ test "PTX early return before a barrier needs a CTA-uniform immutable read" {
               if u64(i) < out.len { out[i] = e; }
             }
             """
+        let a = gpu_artifact(src)
+        let .Some(scope) = mallow.verify.ptx_race_scope_inproc(a.policy, a.cert, a.ptx) else { assert false; return }
+        assert scope.tier is .NonWrappingGrids && scope.coherent && scope.is_static()
         let _ = llm_checked(src, true)
         for index in ["0", "group_id.x + workgroup_size.x", "group_id.y + workgroup_size.z", "group_id.z + workgroup_size.y"] {
             let _ = llm_checked(src.replace("group_id.x / 18", index), true)
@@ -2218,5 +2224,142 @@ test "PTX E0701 identifies the failing store after a disjoint output" {
         assert out.stderr.contains("error[E0701]") && out.stderr.contains("Rejected by Lean")
         assert out.stderr.contains("PC 32 (st.global.u32") && out.stderr.contains("buffer 'b' (write race)")
         assert !out.stderr.contains("buffer 'a'")
+    }
+}
+
+test "PTX race scope binds all three inputs and qualifies atomic accesses" {
+    provide { mallow.verify.MwCert } {
+        let a = gpu_artifact(race_source("if 0 < out.len { atomic_add(out[0], 1); }"))
+        let .Some(scope) = mallow.verify.ptx_race_scope_inproc(a.policy, a.cert, a.ptx) else { assert false; return }
+        assert scope.tier is .AllGrids && scope.atomics && !scope.coherent
+        let other = gpu_artifact(race_source(race_store("gid")))
+        assert mallow.verify.ptx_race_scope_inproc(a.policy, a.cert, other.ptx).is_none()
+        assert mallow.verify.ptx_race_scope_inproc(a.policy, other.cert, a.ptx).is_none()
+        assert mallow.verify.ptx_race_scope_inproc([], a.cert, a.ptx).is_none()
+        let bad = gpu_artifact(race_source(race_store("0")))
+        assert mallow.verify.ptx_race_scope_inproc(bad.policy, bad.cert, bad.ptx).is_none()
+    }
+}
+
+test "PTX 769 writes per 768-word row have only witnesses and fail a two-CTA launch" {
+    provide { mallow.verify.MwCert } {
+        let a = gpu_artifact("""
+            target ptx;
+            gpu proc rows(out: mut buffer<u32>, n: u32) workgroup(64) {
+              lease r: u32 = global_id.x;
+              if r < n && r < 4194304 {
+                lease off: u32 = r * 768;
+                lease d: u32 = 0;
+                while d < 769 {
+                  lease i: u32 = off + d;
+                  if u64(i) < out.len { out[i] = r; }
+                  d = d + 1;
+                }
+              }
+            }
+            """)
+        let .Some(scope) = mallow.verify.ptx_race_scope_inproc(a.policy, a.cert, a.ptx) else { assert false; return }
+        assert scope.tier is .WitnessOnly && !scope.is_static()
+        // Same valid PTL1 layout in both launches. One active row cannot overlap.
+        for rows in [1u64, 128u64] {
+            let wire: Vec<u8> = []
+            wire.push_u32_le(0x314c5450)
+            wire.push_u32_le(2)
+            wire.push_u32_le(1)
+            wire.push_u64_le(4096)
+            wire.push_u64_le(128 * 768)
+            wire.push_u32_le(1)
+            wire.push_u64_le(rows)
+            let status = mallow.verify.check_ptx_launch_inproc(a.policy, a.ptx, wire)
+            if rows == 1 { assert status is .Ok } else { assert status is .Rejected }
+        }
+    }
+}
+
+test "PTX scalar inclusive unit loops explain wrap before following nested or flat backedges" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target ptx;
+            gpu proc probe(k: buffer<f32>, o: mut buffer<f32>, seq: u32, hd: u32) workgroup(32) {
+              lease row: u32 = global_id.x;
+              if seq > 0 && row < 4194304 {
+                lease qi: u32 = row % seq;
+                lease t: f32 = 0.0;
+                lease j: u32 = 0;
+                while j <= qi {
+                  lease d: u32 = 0;
+                  while d < hd { if u64(d) < k.len { t = t + k[d]; } d = d + 1; }
+                  j = j + 1;
+                }
+                if u64(row) < o.len { o[row] = t; }
+              }
+            }
+            """
+        let flat = src.replace("while d < hd { if u64(d) < k.len { t = t + k[d]; } d = d + 1; }", "t = t + 1.0;")
+        for body in [src.clone(), flat] {
+            let a = gpu_artifact(body)
+            let status = mallow.verify.check_ptx_inproc(a.policy, a.cert, a.ptx)
+            assert status is .Rejected
+            let reason = mallow.verify.mach_check_error(status)
+            assert reason.contains("unsupported inclusive u32 loop guard 'j <= bound'")
+            assert reason.contains("UINT32_MAX") && reason.contains("exclusive bound '< bound + 1'")
+        }
+        let _ = llm_checked(src.replace("j <= qi", "j < qi"), true)
+    }
+}
+
+@timeout(ms: 180000)
+test "PTX check and build enforce static race scope before publishing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mw_ptx_scope_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let build = std.sys.command("blood")
+        build.args = ["build", "--dev", "-o", "$dir/mallow"]
+        let _ = std.sys.Process.run(build)?
+        let cmd = std.sys.command("$dir/mallow")
+        let file = "$dir/probe.mlw"
+        // A missing col < n guard lets the last tile spill into the next row.
+        let tile = """
+            target ptx;
+            gpu proc tile(out: mut buffer<u32>, m: u32, n: u32, gw: u32) workgroup(256) {
+              lease t: u32 = local_id.x;
+              if gw > 0 && m < 65536 && n < 65536 {
+                lease row: u32 = (group_id.x / gw) * 16 + (t >> 4);
+                lease col: u32 = (group_id.x % gw) * 16 + (t & 15);
+                if row < m {
+                  lease o: u32 = row * n + col;
+                  if u64(o) < out.len { out[o] = t; }
+                }
+              }
+            }
+            """
+        for (source, scope) in [(tile, "per-goal witness only"), (race_source(race_store("gid * 4")), "bounded (<= 3 CTAs)")] {
+            std.sys.write_text(file, source)?
+            cmd.args = ["check", "--certify-inproc", "--assumptions", file.clone()]
+            let checked = std.sys.Process.run(cmd)?
+            assert checked.stdout.contains("ptx-race: $scope") && checked.stdout.contains("--launch")
+            for action in ["check", "build"] {
+                cmd.args = [action.clone(), "--require-ptx-race-static", file.clone()]
+                let rejected = std.sys.Process.run(cmd) catch {
+                    std.sys.Nonzero { output, .. } => output
+                    e => fail e
+                }
+                assert rejected.status == (.Code { code: 1 }) && rejected.stdout.is_empty()
+                assert rejected.stderr.contains("--require-ptx-race-static") && rejected.stderr.contains(scope)
+            }
+        }
+        for (body, scope) in [(race_store("gid"), "non-wrapping grids (grid <= 67108864)"),
+            ("if tid == 0 { ${race_store("cta")} }", "all legal grids")] {
+            std.sys.write_text(file, race_source(body))?
+            cmd.args = ["check", "--assumptions", file.clone()]
+            assert std.sys.Process.run(cmd)?.stdout.contains("ptx-race: Lean did not run")
+            cmd.args = ["check", "--require-ptx-race-static", file.clone()]
+            assert std.sys.Process.run(cmd)?.stdout.contains("ptx-race: $scope")
+            cmd.args = ["build", "--emit", "ptx", "--require-ptx-race-static", "--assumptions", file.clone()]
+            let built = std.sys.Process.run(cmd)?
+            assert built.stdout == kernel_text(race_source(body))
+            assert built.stderr.contains("ptx-race: $scope") && built.stderr.contains("assumptions:")
+        }
     }
 }

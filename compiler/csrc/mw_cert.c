@@ -19,6 +19,7 @@ extern uint32_t mw_lean_certify_wire_with_policy(lean_obj_arg policy, lean_obj_a
 extern uint32_t mw_lean_certify_object_with_policy(lean_obj_arg policy, lean_obj_arg wire,
                                                    lean_obj_arg elf);
 extern uint64_t mw_lean_schema_fingerprint(uint8_t unused);
+extern uint64_t mw_lean_ptx_race_scope(lean_obj_arg, lean_obj_arg, lean_obj_arg);
 extern uint64_t mw_lean_decode_mach_stream(lean_obj_arg bytes);
 
 typedef uint32_t object_check(lean_obj_arg, lean_obj_arg, lean_obj_arg);
@@ -239,6 +240,17 @@ uint32_t mw_cert_check_ptx(const uint8_t *pol, size_t pol_len,
                            const uint8_t *obj, size_t obj_len) {
     return check_object(mw_lean_check_ptx, mw_lean_explain_ptx,
                         pol, pol_len, cert, cert_len, obj, obj_len);
+}
+
+// Zero means no certified scope. Keep the status and diagnostic ABI separate.
+uint64_t mw_cert_ptx_race_scope(const uint8_t *pol, size_t pol_len,
+                                const uint8_t *cert, size_t cert_len,
+                                const uint8_t *ptx, size_t ptx_len) {
+    const size_t limit = 128u * 1024u * 1024u;
+    if (!pol || !pol_len || pol_len > limit || !cert || !cert_len || cert_len > limit ||
+        !ptx || !ptx_len || ptx_len > limit || !checker_ready()) return 0;
+    return mw_lean_ptx_race_scope(copy_bytes(pol, pol_len), copy_bytes(cert, cert_len),
+                                  copy_bytes(ptx, ptx_len));
 }
 
 uint64_t mw_cert_decode_mach_stream(const uint8_t *data, size_t len) {

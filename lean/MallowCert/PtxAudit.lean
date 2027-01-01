@@ -5,6 +5,8 @@ namespace MallowCert.Ptx
 
 #print axioms or32_le
 #print axioms upper_sound
+#print axioms raceScope_sound
+#print axioms ptxRaceScope_sound
 
 /-- Small structured witnesses exercise both the instruction semantics and
     decoder. All test mutations must still be canonical PTX. -/

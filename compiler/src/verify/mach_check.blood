@@ -18,6 +18,7 @@ pub extern service MwCert {
     fn check_wgsl_object(policy: [u8], cert: [u8], wgsl: [u8]) -> u32 = "mw_cert_check_wgsl_object"
     fn encode_wgsl(policy: [u8], cert: [u8], mut dest: [u8]) -> u32 = "mw_cert_encode_wgsl"
     fn check_ptx(policy: [u8], cert: [u8], ptx: [u8]) -> u32 = "mw_cert_check_ptx"
+    fn ptx_race_scope(policy: [u8], cert: [u8], ptx: [u8]) -> u64 = "mw_cert_ptx_race_scope"
     fn check_ptx_launch(policy: [u8], text: [u8], launch: [u8]) -> u32 = "mw_cert_check_ptx_launch_bytes"
     fn copy_last_error(mut buf: [u8]) -> u32 = "mw_cert_copy_last_error"
     fn check_wire(data: [u8]) -> u32 = "mw_cert_check_wire"
@@ -75,6 +76,42 @@ pub fn check_wgsl_object_inproc(policy: [u8], cert: [u8], wgsl: [u8]) -> MachChe
 pub fn check_ptx_inproc(policy: [u8], cert: [u8], ptx: [u8]) -> MachCheckStatus needs { MwCert } {
     if MwCert.abi_version() != 1 { return .InitError }
     mach_status(MwCert.check_ptx(policy, cert, ptx))
+}
+
+@derive(Copy, Eq, Show)
+pub enum PtxRaceTier {
+    AllGrids
+    AllGridsCoherent
+    NonWrappingGrids
+    Bounded3Cta
+    WitnessOnly
+}
+
+@derive(Copy, Eq, Show)
+pub struct PtxRaceScope {
+    tier: PtxRaceTier
+    grid_limit: u32
+    coherent: bool
+    atomics: bool
+}
+
+pub fn PtxRaceScope.is_static(scope: PtxRaceScope) -> bool {
+    scope.tier is .AllGrids | .AllGridsCoherent | .NonWrappingGrids
+}
+
+/// Decode raceScopeWire only for the exact policy, witness and artifact.
+pub fn ptx_race_scope_inproc(policy: [u8], cert: [u8], ptx: [u8]) -> Option<PtxRaceScope> needs { MwCert } {
+    if MwCert.abi_version() != 1 { return .None }
+    let wire = MwCert.ptx_race_scope(policy, cert, ptx)
+    let tier: PtxRaceTier = match wire.to_u32() & 255 {
+        1 => .AllGrids
+        2 => .AllGridsCoherent
+        3 => .NonWrappingGrids
+        4 => .Bounded3Cta
+        5 => .WitnessOnly
+        _ => return .None
+    }
+    .Some(PtxRaceScope { tier, grid_limit: (wire >> 32).to_u32(), coherent: (wire & 256) != 0, atomics: (wire & 512) != 0 })
 }
 
 pub fn check_ptx_launch_inproc(policy: [u8], text: [u8], launch: [u8]) -> MachCheckStatus needs { MwCert } {

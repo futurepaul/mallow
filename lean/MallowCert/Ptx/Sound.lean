@@ -501,7 +501,7 @@ theorem certify_scatter_disjoint {m p} (ok : certify m p) (ordinary : stripProof
   have grid := Nat.le_min.mpr ⟨grid_small launch,
     ((Nat.le_div_iff_mul_le (show 0 < m.threads by omega)).mpr fits)⟩
   exact linear_sound (by simpa using test :
-      linear ⟨atCompile,min (2^31) (2^32/m.threads),m.threads⟩ p
+      linear ⟨atCompile,nonWrappingGrid m,m.threads⟩ p
         ((tracked m p).filter (·.space == s.space)) s.space.localOnly)
     (by simp [ms]) (by simp [mt,same])
     ⟨atCompile_sound _,Nat.lt_of_lt_of_le cu grid,tu,Nat.min_le_left ..,lanes⟩
@@ -631,6 +631,57 @@ theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
     unfold Apart
     omega
 
+def RaceWitnesses (m : PtxModule) (p : PtxPolicy) : Prop :=
+    ∀ s ∈ tracked m p, s.dead = false → ∃ t ∈ tracked m p, t.goal = s.goal ∧ ∃ a, launchOK p a ∧
+      t.feasible m a ∧ ((∀ name size, (name,size) ∈ m.shared →
+        a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
+      WriteRaceFree m a [] (needsCoherence m p))
+
+private theorem ordinary_races {m p} (ok : certify m p) (ordinary : ¬ stripProof m p) :
+    raceStatic m p 3 ∨ RaceWitnesses m p := by
+  have cert := certify_analyze ok
+  obtain ⟨rep,hx,ok⟩ := (Option.any_eq_true ..).mp ok
+  have free := (Bool.or_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2).resolve_right ordinary
+  have none_ := Option.isNone_iff_eq_none.mp free
+  have eq : summarize rep.sites = tracked m p := by simp [tracked,stores,hx]
+  rw [eq] at none_
+  unfold raceIssue at none_
+  split at none_ <;> try contradiction
+  split at none_
+  · exact .inl (by assumption)
+  · refine .inr fun s hs live => ?_
+    obtain ⟨t,ht,same,a,launch,reach,race⟩ :=
+      uncovered_sound (fun _ h => (List.mem_filter.mp h).1) none_ s (by simp [hs,live])
+    exact ⟨t,ht,same,a,launch,reach,race_sound cert launch race⟩
+
+def GridRaceFree (m : PtxModule) (p : PtxPolicy) (grid : Nat) : Prop :=
+  ∀ a, launchOK p a → a.blocks ≤ grid → (∀ name size, (name,size) ∈ m.shared →
+      a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
+    WriteRaceFree m a [] (needsCoherence m p)
+
+def RaceScope.Guarantee (m : PtxModule) (p : PtxPolicy) : RaceScope → Prop
+  | .allGrids => GridRaceFree m p (2^31)
+  | .allGridsCoherent => StripFree m p
+  | .nonWrappingGrids => GridRaceFree m p (nonWrappingGrid m)
+  | .bounded3Cta => GridRaceFree m p 3
+  | .witnessOnly => RaceWitnesses m p
+
+theorem raceScope_sound {m p} (ok : certify m p) :
+    (raceScope m p).Guarantee m p := by
+  have grids {grid} (h : raceStatic m p grid) : GridRaceFree m p grid :=
+    fun _ launch fits shared => race_static_sound (certify_analyze ok) launch h fits shared
+  unfold raceScope
+  split
+  · exact grids (by assumption)
+  split
+  · exact stripProof_sound (by assumption)
+  rename_i ordinary
+  split
+  · exact grids (by assumption)
+  split
+  · exact grids (by assumption)
+  · exact (ordinary_races ok ordinary).resolve_left (by assumption)
+
 /-- Immutable layouts are checked for all launches with coherent reads.
     Otherwise every launch of up to three groups is race-free or each live
     global PC and shared array/epoch/kind has a legal race-free witness.
@@ -638,30 +689,11 @@ theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
     a static proof for destinations indexed by loaded data. -/
 theorem certify_races {m p} (ok : certify m p) :
     StripFree m p ∨
-    (∀ a, launchOK p a → a.blocks ≤ 3 → (∀ name size, (name,size) ∈ m.shared →
-        a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
-      WriteRaceFree m a [] (needsCoherence m p)) ∨
-    ∀ s ∈ tracked m p, s.dead = false → ∃ t ∈ tracked m p, t.goal = s.goal ∧ ∃ a, launchOK p a ∧
-      t.feasible m a ∧ ((∀ name size, (name,size) ∈ m.shared →
-        a.sharedBase name % 16 = 0 ∧ a.sharedBase name + size < 2^64) →
-      WriteRaceFree m a [] (needsCoherence m p)) := by
-  have cert := certify_analyze ok
-  obtain ⟨rep,hx,ok⟩ := (Option.any_eq_true ..).mp ok
-  rcases Bool.or_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).2 with free | strip
-  case inr => exact .inl (stripProof_sound strip)
-  right
-  have none_ := Option.isNone_iff_eq_none.mp free
-  have eq : summarize rep.sites = tracked m p := by simp [tracked,stores,hx]
-  rw [eq] at none_
-  unfold raceIssue at none_
-  split at none_ <;> try contradiction
-  split at none_
-  · rename_i static
-    exact .inl fun a launch fits shared => race_static_sound cert launch static fits shared
-  · refine .inr fun s hs live => ?_
-    obtain ⟨t,ht,same,a,launch,reach,race⟩ :=
-      uncovered_sound (fun _ h => (List.mem_filter.mp h).1) none_ s (by simp [hs,live])
-    exact ⟨t,ht,same,a,launch,reach,race_sound cert launch race⟩
+    GridRaceFree m p 3 ∨ RaceWitnesses m p := by
+  by_cases strip : stripProof m p
+  · exact .inl (stripProof_sound strip)
+  exact .inr ((ordinary_races ok strip).imp_left fun h _ launch fits shared =>
+    race_static_sound (certify_analyze ok) launch h fits shared)
 
 /-- Instructions that a whole warp executes together. -/
 def PtxInsn.collective : PtxInsn → Bool

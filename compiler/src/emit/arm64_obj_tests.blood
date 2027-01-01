@@ -3434,6 +3434,162 @@ test "arm64 CFG-TV rejects fresh safety certificates for scalar, branch and edge
     }
 }
 
+test "arm64 CFG-TV opaque FP checks slices, casts, flags and mixed stack calls on both ABIs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc transform(d:mut slice<f64>, s:slice<f32>, i:u64, x:i64) -> i64 {
+                if i < d.len && i < s.len {
+                    lease y:f64 = f64(s[i]) * f64(x) + d[i];
+                    d[i] = y;
+                    if y < f64(x) { return i64(y) + x; }
+                }
+                return x;
+            }
+            export proc update(s:mut slice<f32>, i:u64, x:f32) -> u32 {
+                if i < s.len {
+                    s[i] = select(s[i] >= x, -x, sqrt(x));
+                    return f32_to_bits(s[i]);
+                }
+                return 0;
+            }
+            export proc choose(x:f64, y:f64, a:u64, b:u64) -> u64 {
+                return select(x <= y, a, b);
+            }
+            export proc fused(x:f64, y:f64, z:f64) -> bool { return bool(fma(x,y,z)); }
+            export proc sum(s:slice<f64>, seed:f64) -> i64 {
+                lease i:u64 = 0;
+                while i < s.len { seed += s[i]; i += 1; }
+                return i64(seed) + i64(i);
+            }
+            proc packed(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,
+                        i:f32,j:f32,k:f32,l:f32,m:f32,n:f32,o:f32,p:f32,q:f32,r:u8) -> u64 {
+                return u64(q) + u64(r);
+            }
+            export proc invoke(x:f32, y:u8, z:u64) -> u64 {
+                return packed(z,z,z,z,z,z,z,z,x,x,x,x,x,x,x,x,x,y);
+            }
+            """, .None)
+        if !c.diags.is_empty() { dbg(c.diags.clone()) }
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 7 && cfg.skipped_procs == 0
+            check_arm64_artifact(policy, cert, obj, cfg)?
+
+            // The ninth float occupies stack offset 0. The ninth GP word
+            // follows it at +4 on Darwin and +8 on Linux.
+            let darwin = fmt is .MachO64
+            let bad = arm_object(c.ir, fmt)?
+            bad.text = std.bytes.Bytes.new()
+            bad.fixes = []
+            let changed = false
+            for pr in c.ir.procs {
+                let code = arm64_code(c.ir.index, pr, Set.new(), Set.new(), darwin)
+                if pr.name == "invoke" {
+                    for i in 0..code.insns.len() {
+                        if code.insns[i] is .Mem { op, t, n: .Sp, off: .Scaled { units } } && !(t is .Xzr)
+                            && (if darwin { op is .Strb && units == 4 } else { op is .Str { w: .W64 } && units == 1 }) {
+                            code.insns[i] = .Mem { op, t: .Xzr, n: .Sp, off: .Scaled { units } }
+                            changed = true
+                            break
+                        }
+                    }
+                }
+                arm_append(mut bad, code.link()?)?
+            }
+            assert changed
+            let file = arm_image(bad, fmt)?
+            let wire = arm_certificate(bad)?
+            assert file != obj
+            assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
+            assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, wire, file) is .Rejected
+        }
+    }
+}
+
+test "arm64 CFG-TV opaque FP only skips conditionally executed comparisons" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc first(x:f64, y:f64, n:u64) -> u64 {
+                if x < y && n > 0 { return 1; }
+                return 0;
+            }
+            export proc second(x:f64, y:f64, n:u64) -> u64 {
+                if n > 0 && x < y { return 1; }
+                return 0;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 1 && cfg.skipped_procs == 1
+            assert cfg.skipped[0].0 == "second" && cfg.skipped[0].1 == "short-circuit FP comparison"
+            check_arm64_artifact(policy, cert, obj, cfg)?
+        }
+    }
+}
+
+test "arm64 CFG-TV opaque FP checks the scalar float corpus on both ABIs" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let source = std.sys.Fs.read_text("../tests/scalar_float/scalar.mlw")?.replace("target x86_64;", "target arm64;")
+        let c = mallow.ir.compile_to_ir(source, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs + 1 == c.ir.procs.len().to_u32()
+            assert cfg.skipped_procs == 1 && cfg.skipped[0].0 == "storage64" && cfg.skipped[0].1 == "local storage or view"
+            check_arm64_artifact(policy, cert, obj, cfg)?
+        }
+    }
+}
+
+test "arm64 CFG-TV opaque FP rejects safe store, sum and flag mutations on both ABIs" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc probe(s:mut slice<f64>, x:f64, a:i64) -> i64 {
+                if s.len > 1 { s[1] = x * x; }
+                if x < f64(a) { return i64(x) + a; }
+                return a;
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        for fmt in [Arm64Format.Elf64, .MachO64] {
+            let (policy, original, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
+            assert cfg.checked_procs == 1 && cfg.skipped_procs == 0
+            check_arm64_artifact(policy, original, bytes, cfg)?
+            for mutation in 0..4 {
+                let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new(), fmt is .MachO64)
+                let changed = false
+                for i in 0..code.insns.len() {
+                    let insn = code.insns[i].clone()
+                    if mutation == 0 && insn is .MemF { w: .W64, store: true, t, n, off: .Scaled { units: 1 } } && !(n is .Sp) {
+                        // Both elements are in bounds under the original guard.
+                        code.insns[i] = .MemF { w: .W64, store: true, t, n, off: .Scaled { units: 0 } }
+                    } else if mutation == 1 && insn is .Alu { op: .Add, w, d, n, m } {
+                        code.insns[i] = .Alu { op: .Sub, w, d, n, m }
+                    } else if mutation == 2 && insn is .BCond { c: cond, delta } && cond is .Mi | .Pl {
+                        code.insns[i] = .BCond { c: if cond is .Mi { .Pl } else { .Mi }, delta }
+                    } else if mutation == 3 && insn is .Fp { w, d, expr: .Binary { op: .Fmul, n, m } } {
+                        code.insns[i] = .Fp { w, d, expr: .Binary { op: .Fadd, n, m } }
+                    } else { continue }
+                    changed = true
+                    break
+                }
+                assert changed
+                let bad = arm_matrix(code)?
+                let file = arm_image(bad, fmt)?
+                let cert = arm_certificate(bad)?
+                assert file != bytes
+                assert mallow.verify.check_arm64_object_inproc(policy, cert, file) is .Ok
+                assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, file) is .Rejected
+            }
+        }
+    }
+}
+
 test "arm64 CFG-TV checks incoming and outgoing stack bytes on both ABIs" {
     provide { mallow.verify.MwCert } {
         let c = mallow.ir.compile_to_ir("""
@@ -3572,8 +3728,7 @@ test "arm64 CFG-TV reports coverage on the safe ARM64 corpus" {
         assert kernels.diags.is_empty()
         for fmt in [Arm64Format.Elf64, .MachO64] {
             let (policy, cert, obj, cfg) = arm64_cfg_artifact([kernels.ir.clone()], fmt)?
-            assert cfg.checked_procs == 4 && cfg.skipped_procs == 1
-            assert cfg.skipped[0].0 == "float_mul_add" && cfg.skipped[0].1 == "floating point"
+            assert cfg.checked_procs == 5 && cfg.skipped_procs == 0
             check_arm64_artifact(policy, cert, obj, cfg)?
         }
         let paths = [

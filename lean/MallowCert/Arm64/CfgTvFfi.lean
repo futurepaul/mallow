@@ -31,20 +31,27 @@ private def ids (n : Nat) (limit := 65536) : WireDecode (List Nat) := do
   for _ in [:(← count limit)] do xs := (← idField n) :: xs
   return xs.reverse
 
--- Eight GP registers plus A6P1's one-byte count of stack arguments.
-private def maxWords := 8 + 255
+-- Eight registers in each bank plus A6P1's one-byte stack count.
+private def maxWords := 16 + 255
 
 private def scalar : Nat → Core.AbiScalarKind
   | 1 => .u8 | 2 => .i8 | 3 => .u16 | 4 => .i16 | 5 => .u32 | 6 => .i32
-  | 7 => .bool | 8 => .i64 | _ => .u64
+  | 7 => .bool | 8 => .i64 | 9 => .f32 | 10 | 11 => .f64 | _ => .u64
+
+-- A V128 (tag 11) takes an FP register but its uninitialized lease
+-- declaration is not a scalar constant or an FMOV.
+private def fp (t : Nat) := t == 9 || t == 10
+
+private def gpWords (ts : Array Nat) (ids : List Nat) := ids.filter fun id => !Core.scalarIsFloat (scalar ts[id]!)
 
 /-- The scalar projection already splits slices and pools into two words.
     AAPCS64 reserves eight bytes but only the declared width may be read. -/
 private def stackParams (fmt : Format) (ts : Array Nat) (params : List Nat) :=
   let cfg := Core.abiConfig (if fmt == .elf then .linuxArm64 else .darwinArm64)
-  let words := Core.placeWords cfg (Core.startCursor cfg) (params.map fun id => scalar ts[id]!)
-  words.filterMap fun
-    | .stack off size _ => some (off,size)
+  let kinds := params.map fun id => scalar ts[id]!
+  let words := Core.placeWords cfg (Core.startCursor cfg) kinds
+  (words.zip kinds).filterMap fun
+    | (.stack off size _,kind) => some (Core.scalarIsFloat kind,off,size)
     | _ => none
 
 /-- Only a hint for non-entry cuts. The symbolic execution of STP and SUB
@@ -85,7 +92,7 @@ private def exitField (n blocks : Nat) : WireDecode Exit := do
 
 abbrev U := IrOp Op
 
-private def width (t : Nat) := if t == 5 || t == 6 then Arm64Width.w32 else .w64
+private def width (t : Nat) := if t == 5 || t == 6 || t == 9 then Arm64Width.w32 else .w64
 private def isSigned (t : Nat) := t == 2 || t == 4 || t == 6 || t == 8
 private def bits (t : Nat) := if t == 7 then 1 else if t == 0 then 64 else 8 * 2^((t-1)/2)
 
@@ -107,6 +114,17 @@ private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat)
   let ty := ts[d]!
   let w := width ty
   let sx := isSigned ts[a]! || isSigned ts[b]!
+  if fp ts[a]! then
+    guard (ts[a]! == ts[b]!)
+    if fp ty then
+      guard (ty == ts[a]!)
+      let op ← #[ScalarFP.fadd,.fsub,.fmul,.fdiv][tag]?
+      return [.call none (binaryFP w op) []]
+    -- Ordered comparisons must retain the unordered (NaN) case.
+    guard (tag ≥ 10 && ty == 7)
+    let cc ← #[Arm64Cond.eq,.ne,.mi,.ls,.gt,.ge][tag-10]?
+    let test := if homes[d]?.join.isSome then Op.fpTest else Op.fpFlagsOf
+    return [.call (some d) (compareFP (width ts[a]!) true) [], .unop d (test cc) d]
   if tag ≥ 10 then
     let ops : Array Op := #[.cmp .eq,.cmp .ne,.cmp (if sx then .lt else .lo),
       .cmp (if sx then .le else .ls),.cmp (if sx then .gt else .hi),.cmp (if sx then .ge else .hs),
@@ -125,7 +143,35 @@ private def binary (ts : Array Nat) (homes : Array (Option H)) (tag d a b : Nat)
     return .binop tmp (.alu op w) a b :: finish ty d (.select d (.combine true w) tmp b a)
   return finish ty d (.binop d (.alu op w) a b)
 
-private def operation (targets : List ProcGrant) (ts : Array Nat)
+/-- Place both banks before projecting the GP arguments. In particular,
+    the ninth FP argument can precede a packed GP stack byte. The policy
+    supplies the callee's declared widths even for wider source values. -/
+private def readCall (fmt : Format) (targets : List ProcGrant) (ts : Array Nat) :
+    WireDecode (String × List (Nat × Nat) × List U) := do
+  let n := ts.size
+  let x := (← u32).toNat
+  guard (x == 0xffffffff || x < n)
+  let f ← name
+  let allArgs ← ids n maxWords
+  let layout := stackParams fmt ts allArgs
+  let grants := outgoing targets f
+  guard (layout.length == grants.length)
+  let slots := (layout.zip grants).filterMap fun (loc,slot) => if loc.1 then none else some slot
+  let args := gpWords ts allArgs
+  guard (args.length - 8 == slots.length)
+  let mut casts := []
+  let mut words := (args.take 8).reverse
+  for id in args.drop 8, slot in slots, i in [:slots.length] do
+    if let some op := lowOp slot.2 then
+      let tmp := 2*n+4+i
+      casts := IrOp.cast tmp op id :: casts
+      words := tmp :: words
+    else words := id :: words
+  let d := if x == 0xffffffff then none else some x
+  let call := IrOp.call d f words.reverse
+  return (f,slots,casts.reverse ++ (if d.isSome then [call,normalize ts[x]! x x] else [call]))
+
+private def operation (ts : Array Nat)
     (homes : Array (Option H)) (tag : Nat) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
@@ -133,7 +179,9 @@ private def operation (targets : List ProcGrant) (ts : Array Nat)
   | 0 => return []
   | 1 =>
     let d ← val
-    return [.const d (BitVec.ofNat 64 (← u64).toNat),normalize ts[d]! d d]
+    let k := BitVec.ofNat 64 (← u64).toNat
+    if fp ts[d]! then return [.const d k,.call none (toV (width ts[d]!)) [d]]
+    return [.const d k,normalize ts[d]! d d]
   | 5 =>
     let kind := (← byte).toNat
     let d ← val
@@ -141,27 +189,14 @@ private def operation (targets : List ProcGrant) (ts : Array Nat)
     let b ← val
     let some ops := binary ts homes kind d a b | failure
     return ops
-  | 6 => return [.select (← val) .choose (← val) (← val) (← val)]
-  | 9 =>
-    let x := (← u32).toNat
-    guard (x == 0xffffffff || x < n)
-    let f ← name
-    let args ← ids n maxWords
-    -- Observe the bytes in the declared callee slots, even when a wider
-    -- source value was passed. Temporary IDs are distinct per argument.
-    let slots := outgoing targets f
-    guard (args.length - 8 == slots.length)
-    let mut casts := []
-    let mut words := (args.take 8).reverse
-    for id in args.drop 8, slot in slots, i in [:slots.length] do
-      if let some op := lowOp slot.2 then
-        let tmp := 2*n+4+i
-        casts := IrOp.cast tmp op id :: casts
-        words := tmp :: words
-      else words := id :: words
-    let d := if x == 0xffffffff then none else some x
-    let call := IrOp.call d f words.reverse
-    return casts.reverse ++ (if d.isSome then [call,normalize ts[x]! x x] else [call])
+  | 6 =>
+    let d ← val
+    let c ← val
+    let a ← val
+    let b ← val
+    if fp ts[d]! then
+      return [.unop (n+1) .fpCondition c, .call none (selectFP (width ts[d]!)) [n+1]]
+    return [.select d .choose c a b]
   | 10 => return [.binop (← val) (.alu .umulh .w64) (← val) (← val)]
   | _ => failure
 
@@ -188,14 +223,27 @@ private def memory (ts : Array Nat) (tag : Nat) : WireDecode (List U) := do
   let stride := (← u32).toNat
   let off := (← u32).toNat
   guard ([1,2,4,8].contains size && stride > 0)
+  if fp ts[d]! then
+    guard (size == (width ts[d]!).bits/8)
+    let addr := n+3
+    let tagged := setup ++ [.unop addr .fpAddress a]
+    if store then return tagged ++ [.store size addr j stride off n]
+    return tagged ++ [.load (n+2) size false addr j stride off]
   if store then return setup ++ [.store size a j stride off d]
   let load : U := .load d size (size < 8 && sx) a j stride off
   return setup ++ (if ts[d]! == 7 then [load,normalize 7 d d] else [load])
 
-private def readOp (targets : List ProcGrant) (ts : Array Nat) (homes : Array (Option H)) : WireDecode (List U) := do
-  let tag := (← byte).toNat
+private def readOp (ts : Array Nat) (homes : Array (Option H)) (tag : Nat) : WireDecode (List U) := do
   let n := ts.size
   let val := idField n
+  if tag == 28 then
+    let d ← val
+    guard (fp ts[d]!)
+    let w := width ts[d]!
+    let kind := (← byte).toNat
+    if kind == 4 then return [.call none (fmaFP w) []]
+    let some op := #[FPUnary.sqrt,.floor,.ceil,.trunc][kind]? | failure
+    return [.call none (unaryFP w op) []]
   if tag == 23 || tag == 24 then
     let a ← val
     let j := (← u32).toNat
@@ -221,6 +269,13 @@ private def readOp (targets : List ProcGrant) (ts : Array Nat) (homes : Array (O
     let a ← val
     let t := ts[d]!
     let u := ts[a]!
+    if fp t && fp u then
+      if t == u then return []
+      return [.call none (unaryFP (width t) .convert) []]
+    if fp t then return [.call none (convert true (width t) (width u) (!isSigned u)) [a]]
+    if fp u then
+      if t == 7 then return [.call (some d) (compareFP (width u) false) [],.unop d (.fpTest .ne) d]
+      return finish t d (.call (some d) (convert false (width u) (width t) (!isSigned t)) [])
     if tag == 2 then
       if t == 7 && u != 7 then return [.cast d (.bit false) a]
       if bits t < bits u then return [normalize t d a]
@@ -235,6 +290,7 @@ private def readOp (targets : List ProcGrant) (ts : Array Nat) (homes : Array (O
     let d ← val
     let a ← val
     let t := ts[d]!
+    if fp t && kind == 0 then return [.call none (unaryFP (width t) .neg) []]
     match kind with
     | 0 => return finish t d (.unop d (.minus (width t)) a)
     | 1 => return [.unop d .neg a]
@@ -271,10 +327,16 @@ private def readOp (targets : List ProcGrant) (ts : Array Nat) (homes : Array (O
     let d ← val
     let a ← val
     let b ← val
+    if fp ts[d]! then
+      let w := width ts[d]!
+      let cc := if tag == 11 then Arm64Cond.mi else .gt
+      let op := if tag == 11 then ScalarFP.fmin else .fmax
+      return [.call (some d) (compareFP w true) [],.unop d (.fpTest cc) d,
+        .call none (binaryFP w op) [],.call none (selectFP w) [d]]
     let sx := isSigned ts[d]! || isSigned ts[a]! || isSigned ts[b]!
     let cc : Arm64Cond := if tag == 11 then (if sx then .lt else .lo) else (if sx then .gt else .hi)
     return [.binop d (.minmax cc) a b]
-  operation targets ts homes tag
+  operation ts homes tag
 
 private def dependencies : U → Option Nat × List Nat
   | .record d _ => (none,[d])
@@ -445,13 +507,16 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
   let mut homes := #[]
   for _ in [:n] do
     let t := (← byte).toNat
-    guard (t ≤ 8)
+    guard (t ≤ 11)
     ts := ts.push t
     homes := homes.push (← home depth t)
-  let params ← ids n maxWords
-  guard params.Nodup
-  let incoming := stackParams fmt ts params
-  guard (incoming.map (fun (off,size) => (off,if fmt == .elf then 8 else size)) == q.args.reverse)
+  let allParams ← ids n maxWords
+  guard allParams.Nodup
+  let layout := stackParams fmt ts allParams
+  guard (layout.map (fun (isFP,off,size) => (off,if fmt == .elf && !isFP then 8 else size)) == q.args.reverse)
+  let params := gpWords ts allParams
+  let incoming := layout.filterMap fun (isFP,slot) => if isFP then none else some slot
+  let mut calls : Std.HashMap String (List (Nat × Nat)) := {}
   -- Signed and boolean caller-stack homes are reloaded in later blocks.
   -- Carry their unextended input across cuts, as on x86-64.
   let raw := fun id => match homes[id]?.join with
@@ -479,12 +544,28 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
     -- (e.g. x := x+x). Bound structural comparison work before expanding it.
     let mut sizes : Std.HashMap Nat Nat := {}
     let mut budget := 4194304
+    -- Deferred comparisons run at each consumer, after any effects in
+    -- the SELECT arms. Keep their replies local to this block.
+    let mut pending : Std.HashMap Nat (List U) := {}
     let mut prev := pc
     for _ in [:(← count 8192)] do
       let atPC := lo + (← u32).toNat
       guard (prev ≤ atPC && atPC ≤ hi)
       prev := atPC
-      let seq ← readOp q.targets ts homes
+      let tag := (← byte).toNat
+      let mut seq := []
+      if tag == 9 then
+        let (f,slots,body) ← readCall fmt q.targets ts
+        guard (calls.getD f slots == slots)
+        calls := calls.insert f slots
+        seq := body
+      else seq ← readOp ts homes tag
+      if let [.call _ _ _,.unop d (.fpFlagsOf _) _] := seq then
+        pending := pending.insert d seq
+        continue
+      if let some first := seq.head? then
+        for id in (dependencies first).2 do
+          if let some cmp := pending[id]? then seq := cmp ++ seq
       for op in seq do
         let (d,uses) := dependencies op
         let cost := uses.foldl (fun k id => k + sizes.getD id 1) 1
@@ -508,7 +589,10 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
                 ops := .binop d (.alu (if o == .andThen then .and else .orr) .w64) (n+1) (n+2) :: ops
             if let .unop _ .neg a := op then ops := .binop d (.cmp .eq) a n :: ops
             ops := .record d atPC :: ops
-    blocks := blocks.push (Block.mk ps ops.reverse (← exitField n nb))
+    let tail ← exitField n nb
+    if let .condBr id .. := tail then
+      if let some cmp := pending[id]? then ops := cmp.reverse ++ ops
+    blocks := blocks.push (Block.mk ps ops.reverse tail)
   let some (ir,starts) := reachable ⟨args,blocks⟩ pcs | failure
   let some ir := pruneRenames ir | failure
   let known := literals ir
@@ -545,7 +629,12 @@ private def readProc (fmt : Format) (q : Arm64Policy) (code : Array Arm64Insn) :
         if let some k := literal then
           if !(loc matches some (.imm _)) then hs := (id,.imm k) :: hs
     cuts := cuts.push (Core.CfgTv.Cut.mk starts[bi]! hs)
-  return ⟨q.name,ir,⟨⟨lo,hi,cuts,homes⟩,incoming,q.targets⟩⟩
+  let cert : Cert := ⟨⟨lo,hi,cuts,homes⟩,incoming,q.targets⟩
+  -- Even the omitted FP slots must be disjoint from surviving GP homes.
+  for (f,_) in calls do guard (callApart cert (outgoing q.targets f))
+  let targets := q.targets.map fun t =>
+    if let some slots := calls[t.name]? then {t with args := slots.reverse} else t
+  return ⟨q.name,ir,{cert with targets}⟩
 
 private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireDecode (List Witness) := do
   guard ((← u32) == 0x31543641)
@@ -556,7 +645,7 @@ private def readModule (fmt : Format) (p : Arm64Policy) (o : ObjectSpec) : WireD
     let nm ← name
     guard (nm == q.name)
     let reason ← byte
-    guard (reason ≤ 9 && reason != 6)
+    guard (reason ≤ 10 && reason != 6)
     if reason == 0 then checked := (← readProc fmt q o.code) :: checked
   guard ((← get).remaining == 0)
   return checked.reverse

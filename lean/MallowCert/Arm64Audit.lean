@@ -27,6 +27,9 @@ namespace MallowCert.Arm64
 #print axioms forgetRef_sound
 #print axioms alu_sound
 #print axioms Cfg.sxtw_small
+#print axioms Cfg.fpMem_ok
+#print axioms Cfg.unpack_pack
+#print axioms Cfg.lift_ok
 
 section CfgRegression
 open Core.CfgTv
@@ -107,6 +110,50 @@ private def vectorTransfer (src dst : R) :=
 theorem vector_reply : vectorTransfer .x0 .x0 = true := by decide +kernel
 theorem rejects_vector_input : vectorTransfer .x1 .x0 = false := by decide +kernel
 theorem rejects_vector_output : vectorTransfer .x0 .x1 = false := by decide +kernel
+
+private def fpSpill (slot : BitVec 12) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[],.ret (some 0)⟩]⟩
+  checkArm64CfgTv ir #[.mem (.str .w64) .x0 .sp (.scaled 0),
+    .memF .w32 true .v0 .sp (.scaled slot),.mem (.ldr .w64) .x0 .sp (.scaled 0),.ret] oneSpill
+
+theorem fp_spill_preserves_adjacent : fpSpill 2 = true := by decide +kernel
+theorem fp_spill_invalidates_high_half : fpSpill 1 = false := by decide +kernel
+
+private def fpStore (w : Arm64Width) (index : R) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[.const 2 0,.unop 3 .fpAddress 0,
+    .store 8 3 1 8 0 2],.ret none⟩]⟩
+  checkArm64CfgTv ir #[.memF w true .v0 .x0 (.index index true),.ret] {oneSpill with stop := 2}
+
+theorem fp_store_address : fpStore .w64 .x1 = true := by decide +kernel
+theorem fp_store_wrong_index : fpStore .w64 .x0 = false := by decide +kernel
+theorem fp_store_wrong_size : fpStore .w32 .x1 = false := by decide +kernel
+
+-- The placeholder for an opaque FP store must not match a literal GP zero.
+private def zeroStore (insn : Arm64Insn) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[.const 2 0,.store 8 0 1 8 0 2],.ret none⟩]⟩
+  checkArm64CfgTv ir #[insn,.ret] {oneSpill with stop := 2}
+
+theorem gp_zero_store : zeroStore (.mem (.str .w64) .xzr .x0 (.index .x1 true)) = true := by decide +kernel
+theorem fp_cannot_store_gp_zero : zeroStore (.memF .w64 true .v0 .x0 (.index .x1 true)) = false := by decide +kernel
+
+private def fpCast (src : R) (unsigned : Bool) (op : Alu) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[.call none (Cfg.convert true .w64 .w64 false) [0],
+    .call (some 2) (Cfg.convert false .w64 .w64 false) [],.binop 3 (.alu .add .w64) 2 1],.ret (some 3)⟩]⟩
+  checkArm64CfgTv ir #[.fp .w64 .v0 (.int false .w64 src),.fcvtz .w64 .w64 unsigned .x0 .v0,
+    .alu op .w64 .x0 .x0 .x1,.ret] oneSpill
+
+theorem fp_cast_reply : fpCast .x0 false .add = true := by decide +kernel
+theorem fp_cast_wrong_input : fpCast .x1 false .add = false := by decide +kernel
+theorem fp_cast_wrong_sign : fpCast .x0 true .add = false := by decide +kernel
+theorem fp_cast_wrong_sum : fpCast .x0 false .sub = false := by decide +kernel
+
+private def fpGuard (c : Arm64Cond) :=
+  let ir : Cfg.Proc := ⟨[0,1],#[⟨[],[.call (some 2) (Cfg.compareFP .w32 true) [],
+    .unop 3 (.fpFlagsOf .mi) 2,.select 4 .choose 3 0 1],.ret (some 4)⟩]⟩
+  checkArm64CfgTv ir #[.fcmp .w32 .v0 (some .v1),.csel .w64 .x0 .x0 .x1 c,.ret] {oneSpill with stop := 3}
+
+theorem fp_ordered_less : fpGuard .mi = true := by decide +kernel
+theorem fp_rejects_unordered_less : fpGuard .lt = false := by decide +kernel
 
 end CfgRegression
 

@@ -76,9 +76,15 @@ priv fn lint_errors(diags: Vec<mallow.diag.Diag>) -> LintReport {
 /// Follow the frontend's target selection and expansion.
 pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintReport {
     let target = if m.targets.is_empty() { mallow.syntax.TargetArch.X86_64 } else { m.targets[0].arch }
-    // Expansion renames the locals of inline procedures, so look at them first.
-    let shadows = LintReport {}
-    for proc in m.procs { lint_shadowing(m, proc, proc.body, mut shadows) }
+    // Check grouping and local names before expansion folds expressions
+    // and renames the locals of inline procedures.
+    let source = LintReport {}
+    for c in m.consts { lint_shifts(m, c.name, c.value, mut source) }
+    for proc in m.procs {
+        for e in proc.requires_clauses { lint_shifts(m, proc.name, e, mut source) }
+        for e in proc.ensures_clauses { lint_shifts(m, proc.name, e, mut source) }
+        lint_statements(m, proc, proc.body, mut source)
+    }
     let ex = mallow.syntax.expand_module(move m, target)
     if !ex.diags.is_empty() { return lint_errors(ex.diags) }
     let lowered = mallow.ir.lower_module(ex.module, ex.env, target)
@@ -87,7 +93,7 @@ pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintRe
     if strict && !lowered.diags.is_empty() { return lint_errors(lowered.diags) }
     let ir = lowered.ir
     let r = lint_ir(ir)
-    for f in shadows.findings { r.add(f.code, f.proc_name, f.span_line, f.message, f.suggestion) }
+    for f in source.findings { r.add(f.code, f.proc_name, f.span_line, f.message, f.suggestion) }
     let pi: u64 = 0
     for proc in ex.module.procs {
         if proc.kind is .Inline { continue }
@@ -99,7 +105,7 @@ pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintRe
 
 // W0609. After `lease nb: u32 = ...`, later uses of parameter `nb` read the
 // lease, also in a bound that was meant for the parameter.
-priv fn lint_shadowing(m: mallow.syntax.Module, proc: mallow.syntax.ProcDecl, stmts: Vec<mallow.syntax.StmtId>, mut r: LintReport) {
+priv fn lint_statements(m: mallow.syntax.Module, proc: mallow.syntax.ProcDecl, stmts: Vec<mallow.syntax.StmtId>, mut r: LintReport) {
     for sid in stmts {
         let st = m.stmts[sid.idx.to_u64()]
         // An imported inline procedure is linted in its own file.
@@ -114,8 +120,27 @@ priv fn lint_shadowing(m: mallow.syntax.Module, proc: mallow.syntax.ProcDecl, st
             r.add("W0609", proc.name, st.span.line, "local '$name' shadows a parameter of '${proc.name}'",
                 "Rename the local, so that every use of '$name' means the parameter.")
         }
-        for body in mallow.syntax.stmt_parts(st.kind).1 { lint_shadowing(m, proc, body, mut r) }
+        let (exprs, bodies) = mallow.syntax.stmt_parts(st.kind)
+        for e in exprs { lint_shifts(m, proc.name, e, mut r) }
+        for body in bodies { lint_statements(m, proc, body, mut r) }
     }
+}
+
+// W0610. A Paren node groups its operand explicitly. Recurse through it
+// to check any shifts inside, but never strip it from a shift operand.
+priv fn lint_shifts(m: mallow.syntax.Module, name: str, id: mallow.syntax.ExprId, mut r: LintReport) {
+    let expr = m.exprs[id.idx.to_u64()]
+    if expr.span.source_id != 0 { return }
+    if expr.kind is .Binary { op, lhs, rhs } && (op is .Shl | .Shr) {
+        for operand in [lhs, rhs] {
+            if m.exprs[operand.idx.to_u64()].kind is .Binary { op: inner, .. } && (inner is .Add | .Sub) {
+                r.add("W0610", name, expr.span.line, "'${inner.symbol()}' binds more tightly than '${op.symbol()}'",
+                    "Parenthesize the arithmetic or the shift to make the intended order explicit.")
+                break
+            }
+        }
+    }
+    for child in mallow.syntax.expr_children(m, id) { lint_shifts(m, name, child, mut r) }
 }
 
 priv fn lint_imported_globals(ir: mallow.ir.IrModule, mut r: LintReport) {

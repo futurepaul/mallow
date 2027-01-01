@@ -353,3 +353,18 @@ test "lint W0609 reports a local that takes the name of a parameter" {
         """)
     assert !clean.findings.any({ f => f.code == "W0609" })
 }
+
+test "lint W0610 flags unparenthesized addition and subtraction on either side of a shift" {
+    for expr in ["a + b << 2", "a - b >> 2", "a << b + 2", "a >> b - 2", "a + (((b << 2) + a) & 255) << 2", "(a + b << 2)"] {
+        let r = lint_source("proc f(a: u32, b: u32) -> u32 { return $expr; }", true)
+        assert r.errors == 0 && r.warnings == 1
+        assert has_lint(r, "W0610", "f", "binds more tightly", "Parenthesize")
+    }
+}
+
+test "lint W0610 respects explicit grouping and other operators" {
+    for expr in ["(a + b) << 2", "(a - b) >> 2", "a << (b + 2)", "a >> (b - 2)", "a + (b << 2)", "a * b << 2"] {
+        let r = lint_source("proc f(a: u32, b: u32) -> u32 { return $expr; }", true)
+        assert r.findings.is_empty()
+    }
+}

@@ -809,6 +809,30 @@ test "Round 11 negation wraps at signed minima and preserves safe intervals" {
     assert compile_and_verify(min.replace("y > 0", "y == -2147483648"), .Some(.X86_64)).diags.is_empty()
 }
 
+test "signed division requires both a nonzero divisor and an overflow guard" {
+    for target in [mallow.syntax.TargetArch.X86_64, .Arm64] {
+        for (ty, min) in [("i8", "-128"), ("i16", "-32768"), ("i32", "-2147483648"), ("i64", "-9223372036854775808")] {
+            let guard = "d == 0 || n == $min"
+            let src = "proc f(n: $ty, d: $ty) -> $ty { if $guard { return 0; } return n / d; }"
+            assert compile_and_verify(src, .Some(target)).diags.is_empty()
+            let positive = "proc f(n: $ty, d: $ty) -> $ty { if d != 0 && n != $min { return n % d; } return 0; }"
+            assert compile_and_verify(positive, .Some(target)).diags.is_empty()
+            for weak in ["d == 0", "n == $min", "d == 0 || n == -1"] {
+                assert check_has_code(src.replace(guard, weak), .Some(target), "E0341")
+            }
+            assert compile_and_verify(src.replace(guard, "d == 0 || d == -1"), .Some(target)).diags.is_empty()
+        }
+    }
+}
+
+test "signed division by min with a negative upper bound excludes zero and minus one" {
+    for ty in ["i32", "i64"] {
+        let src = "proc f(n: $ty, d: $ty) -> $ty { return n / min(d, $ty(-2)); }"
+        assert compile_and_verify(src, .None).diags.is_empty()
+        assert check_has_code(src.replace("-2", "-1"), .None, "E0341")
+    }
+}
+
 test "Round 11 scans and division check nonzero at the operation width" {
     for body in ["bsf reg32(d), x;", "bsr reg32(d), x;", "tzcnt reg32(d), x;", "d = d / u32(x);", "d = d % u32(x);"] {
         let src = "proc f(x: u64) -> u32 { lease d: u32 = 1; if x >= 1 { $body } return d; }"

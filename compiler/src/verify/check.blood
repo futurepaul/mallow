@@ -1630,6 +1630,10 @@ priv fn apply_hardware_bounds(mut st: BlockInv, pr: mallow.ir.IrProc, d: u32, bi
     }
 }
 
+priv fn signed_limit(ty: mallow.ir.IrType) -> i64 {
+    (mallow.ir.scalar_mask(ty.storage_bits().to_u64()) >> 1).to_i64()
+}
+
 // A nonzero high word cannot justify a scan or division of the low word.
 priv fn nonzero_at_width(st: BlockInv, v: u32, bits: u8) -> bool {
     let tn = st.tnums.get_cloned(v) ?? Tnum.unknown()
@@ -1743,7 +1747,10 @@ priv fn step_binop(
             let l_fits = (bits == 64 && mallow.ir.is_signed_scalar(lty)) || st.dbm.prove_le(l, ZERO_NODE, limit)
             let r_pos = st.dbm.prove_le(ZERO_NODE, r, -1) && r_fits
             let r_le_m2 = st.dbm.prove_le(r, ZERO_NODE, -2) && (bits == 64 || st.dbm.prove_le(ZERO_NODE, r, 2_147_483_648))
-            let l_safe = st.dbm.prove_le(ZERO_NODE, l, limit) && l_fits
+            // Narrow inputs compute in a wider register, but still exclude
+            // the signed minimum of the input type for division by -1.
+            let dividend_limit = std.num.min(limit, signed_limit(lty))
+            let l_safe = st.dbm.prove_le(ZERO_NODE, l, dividend_limit) && l_fits
             if !r_pos && !r_le_m2 && !l_safe && !(same_width && st.excluded_divisors.contains((r, -1))) {
                 diags.push(mallow.diag.Diag.at(
                     "E0341", span,
@@ -2208,8 +2215,15 @@ priv fn refine_cond(mut st: BlockInv, pr: mallow.ir.IrProc, def_op: Map<u32, u64
             }
         }
         .Ne => {
-            if lt is .Prim(.I32 | .I64) && st.dbm.const_i64(r) is .Some(k) && (k == 0 || k == -1) {
-                let _ = st.excluded_divisors.insert((l, k))
+            // INT64_MIN has an exact word but no representable DBM edge.
+            // Excluding the minimum gives the representable bound -x <= MAX.
+            if lt is .Prim(.I8 | .I16 | .I32 | .I64) && known_word(st, r, rt, pr.target) is .Some(word) {
+                let k = word.to_i64()
+                if k == 0 || k == -1 { let _ = st.excluded_divisors.insert((l, k)) }
+                let limit = signed_limit(lt)
+                if k == -limit - 1 && (lt is .Prim(.I64) || st.dbm.prove_le(ZERO_NODE, l, limit + 1)) {
+                    st.dbm.add(ZERO_NODE, l, limit)
+                }
             }
             if st.dbm.const_i64(r) == .Some(0) && st.dbm.prove_le(ZERO_NODE, l, 0) {
                 st.dbm.add(ZERO_NODE, l, -1)

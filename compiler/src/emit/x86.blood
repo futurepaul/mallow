@@ -152,6 +152,7 @@ priv struct X86ProcBuilder {
     slot_offsets: Vec<i64>
     saved_regs: Vec<mallow.isa.MachReg>
     frame_bytes: u32
+    wipe_spills: Option<(u32, u32)>
     has_stack_args: bool
     has_stack_array: bool
     used_globals: Vec<u32>
@@ -278,117 +279,8 @@ priv fn bitset_set(mut bs: Vec<u64>, idx: u32) {
     }
 }
 
-priv fn bitset_clear(mut bs: Vec<u64>, idx: u32) {
-    let w = (idx >> 6).to_u64()
-    if w < bs.len() {
-        bs[w] = bs[w] & (~(1u64 << (idx & 63).to_u64()))
-    }
-}
-
-priv fn bitrow_set(mut rows: Vec<u64>, row: u64, idx: u32) {
-    rows[row + (idx >> 6).to_u64()] |= 1u64 << (idx & 63).to_u64()
-}
-
-/// `dst |= src` over one row. Returns whether `dst` gained a bit.
-priv fn bitrow_or_changed(mut dst: [u64], src: [u64]) -> bool {
-    let gained: u64 = 0
-    for i in 0..dst.len() {
-        let old = dst[i]
-        let new = old | src[i]
-        gained |= new ^ old
-        dst[i] = new
-    }
-    gained != 0
-}
-
-/// `dst |= src & ~kill` over the same row of three arrays. Returns whether `dst` gained a bit.
-priv fn bitrow_or_andnot_changed(mut dst: Vec<u64>, src: Vec<u64>, kill: Vec<u64>, row: u64, words: u64) -> bool {
-    let gained: u64 = 0
-    for i in row..(row + words) {
-        let old = dst[i]
-        let new = old | (src[i] & ~kill[i])
-        gained |= new ^ old
-        dst[i] = new
-    }
-    gained != 0
-}
-
-/// Values a block needs from its predecessors: live on entry, but not bound by its own parameters.
-priv fn copy_live_through(mut out: Vec<u64>, live_in: Vec<u64>, row: u64, words: u64, params: Vec<mallow.ir.ValId>, n_vals: u64) {
-    for i in row..(row + words) { out[i] = live_in[i] }
-    for p in params {
-        if p.idx.to_u64() < n_vals {
-            out[row + (p.idx >> 6).to_u64()] &= ~(1u64 << (p.idx & 63).to_u64())
-        }
-    }
-}
-
-/// Dense interference graph, one row of `words` per value. `degree[v]` always
-/// equals the number of bits in row `v`, so coalescing never recounts a row.
-priv struct InterfGraph {
-    words: u64
-    bits: Vec<u64>
-    degree: Vec<u32>
-}
-
-priv fn InterfGraph.new(n_vals: u64, words: u64) -> InterfGraph {
-    InterfGraph { words, bits: Vec.filled(n_vals * words, 0u64), degree: Vec.filled(n_vals, 0u32) }
-}
-
-priv fn InterfGraph.word(g: InterfGraph, u: u32, wi: u64) -> u64 {
-    g.bits[u.to_u64() * g.words + wi]
-}
-
-priv fn InterfGraph.contains(g: InterfGraph, u: u32, v: u32) -> bool {
-    (g.word(u, (v >> 6).to_u64()) & (1u64 << (v & 63).to_u64())) != 0
-}
-
-priv fn InterfGraph.set_half(mut g: InterfGraph, u: u32, v: u32) {
-    let at = u.to_u64() * g.words + (v >> 6).to_u64()
-    let bit = 1u64 << (v & 63).to_u64()
-    if (g.bits[at] & bit) == 0 {
-        g.bits[at] |= bit
-        g.degree[u.to_u64()] += 1
-    }
-}
-
-priv fn InterfGraph.clear_half(mut g: InterfGraph, u: u32, v: u32) {
-    let at = u.to_u64() * g.words + (v >> 6).to_u64()
-    let bit = 1u64 << (v & 63).to_u64()
-    if (g.bits[at] & bit) != 0 {
-        g.bits[at] ^= bit
-        g.degree[u.to_u64()] -= 1
-    }
-}
-
-priv fn InterfGraph.add(mut g: InterfGraph, u: u32, v: u32) {
-    if u == v { return }
-    g.set_half(u, v)
-    g.set_half(v, u)
-}
-
-priv fn InterfGraph.union_degree(g: InterfGraph, u: u32, v: u32) -> u32 {
-    let c: u64 = 0
-    for wi in 0..g.words { c += std.u64.popcount(g.word(u, wi) | g.word(v, wi)) }
-    c.to_u32()
-}
-
 priv fn ctz_u64(v: u64) -> u32 {
     std.u64.trailing_zeros(v).to_u32()
-}
-
-priv fn uf_find_val(mut parent: Vec<u32>, start: u32) -> u32 {
-    let x = start
-    let root = x
-    while parent[root.to_u64()] != root {
-        root = parent[root.to_u64()]
-    }
-    while parent[x.to_u64()] != root {
-        let nxt = parent[x.to_u64()]
-        parent[x.to_u64()] = root
-        x = nxt
-    }
-    root
 }
 
 priv fn x86_op_def(op: mallow.ir.IrOp) -> Option<u32> {
@@ -498,34 +390,6 @@ priv fn compute_block_loop_depths(pr: mallow.ir.IrProc) -> Vec<u32> {
     depths
 }
 
-priv fn aux_bit(params: Vec<Option<u32>>, v: mallow.ir.ValId) -> u64 {
-    if v.idx.to_u64() < params.len() && params[v.idx.to_u64()] is .Some(pi) { 1u64 << pi.to_u64() } else { 0 }
-}
-
-// The pointer half is live on memory ops, the length only on explicit .len
-// reads and transfers of the entire handle.
-priv fn x86_op_aux_uses_mask(op: mallow.ir.IrOp, params: Vec<Option<u32>>) -> u64 {
-    match op {
-        .LoadLayoutField { base, layout_name, field, .. } =>
-            if layout_name == "fat_handle" && field == "len" { aux_bit(params, base) } else { 0 }
-        .Copy { src, .. } | .SlotStore { val: src, .. } | .Return { value: .Some(src) } => aux_bit(params, src)
-        .Call { args, .. } | .IoSubmit { args } | .IoReclaim { args } | .GpuSubmit { args, .. } => {
-            let mask = if op is .GpuSubmit { grid, .. } { aux_bit(params, grid) } else { 0 }
-            for a in args { mask |= aux_bit(params, a) }
-            mask
-        }
-        .Const { .. } | .Select { .. } | .BinOp { .. } | .UnOp { .. } | .Cast { .. } | .PoolTagCast { .. }
-        | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .LoadPoolField { .. }
-        | .StorePoolField { .. } | .StoreLayoutField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
-        | .SlotLoad { .. } | .SlotArrLoad { .. } | .SlotArrStore { .. } | .GlobalAddr { .. }
-        | .LoadGlobal { .. } | .StoreGlobal { .. } | .LoadGlobalField { .. } | .StoreGlobalField { .. }
-        | .VecLoad4 { .. } | .VecStore4 { .. } | .SimdLoad { .. } | .SimdStore { .. }
-        | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. } | .SimdPure { .. } | .ScalarBitOp { .. }
-        | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier | .GpuWait | .InlineAsm { .. }
-        | .CheckAssert { .. } | .ViewCall { .. } | .ViewCheck { .. } | .Return { value: .None } => 0
-    }
-}
-
 priv fn flip_binop_for_swap(op: mallow.syntax.BinOp) -> mallow.syntax.BinOp {
     match op {
         .Lt => .Gt
@@ -535,10 +399,6 @@ priv fn flip_binop_for_swap(op: mallow.syntax.BinOp) -> mallow.syntax.BinOp {
         .Eq | .Ne | .And | .Or | .Add | .Sub | .Mul | .Div | .Rem
         | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => op
     }
-}
-
-priv fn reg_bit_mask(r: mallow.isa.MachReg) -> u16 {
-    1u16 << r.to_u8().to_u16()
 }
 
 priv fn x86_pointee_size(idx: mallow.ir.ModuleIndex, name: str) -> u32 fails { X86LowerError } {
@@ -695,6 +555,254 @@ priv fn place_call_word(
     }
 }
 
+// One flow per register bank. IDs 0..15 stand for physical registers.
+// The two words of a slice or pool have independent live ranges.
+priv struct X86Bank {
+    word: Vec<Option<u32>>
+    length: Vec<Option<u32>>
+    flow: RegFlow
+    optional: Vec<bool>
+}
+
+priv fn X86Bank.new(pr: mallow.ir.IrProc, fp: bool, homes: Vec<HomePair>, lazy: Set<u32>,
+    folded: Vec<Option<(u32, u64)>>) -> X86Bank {
+    let n = pr.vals.len()
+    let b = X86Bank { word: Vec.filled(n, .None), length: Vec.filled(n, .None),
+        flow: RegFlow.new(16), optional: Vec.filled(16, false) }
+    for i in 0..n {
+        let ty = pr.vals[i].ty
+        if (ty is .Prim(.F32 | .F64)) != fp || ty is .Prim(.Void | .V128 | .V256 | .V512)
+            || homes[i].primary is .ConstImm(_) || lazy.contains(i.to_u32()) || folded[i].is_some() { continue }
+        b.word[i] = .Some(b.flow.vregs)
+        b.flow.vregs += 1
+        b.optional.push(false)
+        if ty.is_fat_handle() {
+            b.length[i] = .Some(b.flow.vregs)
+            b.flow.vregs += 1
+            b.optional.push(false)
+        }
+    }
+    b
+}
+
+priv fn X86Bank.read(mut b: X86Bank, v: u32, folded: Vec<Option<(u32, u64)>>) {
+    let src = if folded[v.to_u64()] is .Some((base, _)) { base } else { v }
+    if b.word[src.to_u64()] is .Some(s) { b.flow.read(s) }
+}
+
+priv fn X86Bank.hint(mut b: X86Bank, d: u32, v: u32) {
+    if b.word[v.to_u64()] is .Some(s) { b.flow.hint(d, s) }
+}
+
+priv fn X86Bank.argument(mut b: X86Bank, src: Option<u32>, loc: mallow.ir.AbiArgLoc) {
+    let .Some(v) = src else { return }
+    if loc is .GpReg(i) && mallow.isa.sysv_arg_reg(i.to_u8()) is .Some(r) { b.flow.hint(v, r.to_u8().to_u32()) }
+    if loc is .FpReg(i) { b.flow.hint(v, i.to_u32()) }
+}
+
+priv fn X86Bank.enter(mut b: X86Bank, v: u32, home: ValHome, raw: bool) {
+    b.flow.write(v)
+    b.optional[v.to_u64()] = !raw
+    if home is .Reg(r) { b.flow.hint(v, r.to_u8().to_u32()) }
+    if home is .Xmm(x) { b.flow.hint(v, x.reg.number().to_u32()) }
+}
+
+priv fn X86Bank.record(mut b: X86Bank, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
+    fp: bool, folded: Vec<Option<(u32, u64)>>, store_only: Vec<bool>, block_params: Vec<bool>, condition: Option<Vec<u32>>) {
+    let call = op is .GpuSubmit { .. } | .GpuWait || (op is .Call { callee, .. } && !is_inline_math(idx, callee))
+    b.flow.op(call)
+    let dst = op.dst_val()
+    let result: Option<u32> = if dst is .Some(v) { b.word[v.to_u64()] } else { .None }
+    // Only word-preserving operations may alias a source that remains live.
+    if op is .LoadLayoutField { base, layout_name: "fat_handle", field: "len", .. } {
+        if result is .Some(d) && b.length[base.idx.to_u64()] is .Some(s) {
+            b.flow.transfer(d, s)
+            b.optional[d.to_u64()] = true
+        }
+        return
+    }
+    if op is .Copy { dst: dv, src } | .PoolTagCast { dst: dv, src, .. } | .Cast { dst: dv, src, .. } {
+        let to = pr.vals[dv.idx.to_u64()].ty
+        let from = pr.vals[src.idx.to_u64()].ty
+        let same = if op is .Cast { .. } {
+            !from.is_float() && !to.is_float() && (narrow_norm_for_ty(to) is .None || store_only[dv.idx.to_u64()])
+        } else { !to.narrows_copy_from(from) }
+        if same && result is .Some(d) {
+            if b.word[src.idx.to_u64()] is .Some(s) { b.flow.transfer(d, s) } else { b.flow.write(d) }
+            if b.length[dv.idx.to_u64()] is .Some(dl) && b.length[src.idx.to_u64()] is .Some(sl) {
+                b.flow.transfer(dl, sl)
+            } else { b.optional[d.to_u64()] = true }
+            return
+        }
+    }
+    let uses = if op is .CheckAssert { .. } | .Select { .. } { condition ?? [] } else { op.inputs() }
+    for v in uses {
+        b.read(v, folded)
+        if op is .Call { .. } | .SlotStore { .. } | .Return { .. } && b.length[v.to_u64()] is .Some(l) { b.flow.read(l) }
+    }
+    if call && op is .Call { args, .. } {
+        let locs = mallow.ir.abi_place_params(.SysvX64, sysv_call_shapes(pr, args))
+        for k in 0..args.len() {
+            let i = args[k].idx.to_u64()
+            b.argument(b.word[i], locs[k].primary)
+            if locs[k].aux is .Some(loc) { b.argument(b.length[i], loc) }
+        }
+    }
+    if fp && op is .Return { value: .Some(rv) } { b.hint(0, rv.idx) }
+    // DIV consumes both inputs (a divisor in RDX is copied to R10), then
+    // destroys RDX. MULHI has the same clobber. The result may use RDX.
+    let rdx = mallow.isa.MachReg.Rdx.to_u8().to_u32()
+    let high = !call && op is .Call { callee: "mulhi", .. }
+    if !fp && (high || (op is .BinOp { op: .Div | .Rem, lhs, .. } && !pr.vals[lhs.idx.to_u64()].ty.is_float())) {
+        b.flow.write(rdx)
+        b.flow.op()
+    }
+    let .Some(d) = result else { return }
+    b.flow.write(d)
+    if dst is .Some(v) && b.length[v.to_u64()] is .Some(l) { b.flow.write(l) }
+    if op is .BinOp { op: kind, lhs, rhs, .. } {
+        if !fp && kind is .Rem { b.flow.hint(d, rdx) }
+        else if fp || !(kind is .Div | .Eq | .Ne | .Lt | .Le | .Gt | .Ge) {
+            b.hint(d, lhs.idx)
+            // Prefer the loop-carried edge over commuting an accumulator
+            // into the destination. MWT2 simplifies a right-hand identity
+            // (e.g. an initial carry of zero) before ordering operands.
+            if !fp && !block_params[rhs.idx.to_u64()] && kind is .Add | .Mul | .BitAnd | .BitOr | .BitXor {
+                b.hint(d, rhs.idx)
+            }
+        }
+    } else if op is .UnOp { operand, .. } | .Cast { src: operand, .. } | .Copy { src: operand, .. } {
+        b.hint(d, operand.idx)
+    } else if op is .Select { true_val, false_val, .. } {
+        b.hint(d, false_val.idx)
+        b.hint(d, true_val.idx)
+    } else if high { b.flow.hint(d, rdx) }
+    else if call && fp { b.flow.hint(d, 0) }
+}
+
+priv fn X86Bank.edge(mut b: X86Bank, pr: mallow.ir.IrProc, e: mallow.ir.IrEdge) {
+    let params = pr.blocks[e.to.idx.to_u64()].params
+    let moves: Vec<(u32, u32)> = []
+    for k in 0..params.len() {
+        let a = e.args[k].idx.to_u64()
+        let p = params[k].idx.to_u64()
+        if b.word[p] is .Some(d) && b.word[a] is .Some(s) { moves.push((d, s)) }
+        if b.length[p] is .Some(d) && b.length[a] is .Some(s) { moves.push((d, s)) }
+    }
+    b.flow.edge(e.from.idx.to_u64(), e.to.idx.to_u64(), moves)
+}
+
+priv fn x86_assigned(h: RegHome, fp: bool, base: u32, entry: ValHome) -> ValHome fails { X86LowerError } {
+    match h {
+        .Absent => entry
+        .Reg(r) => {
+            if fp { return .Xmm(xmm(r)?) }
+            let .Some(gpr) = mallow.isa.MachReg.from_u8(r) else { fail X86LowerError { message: "invalid allocated register" } }
+            .Reg(gpr)
+        }
+        .Slot(s) => {
+            // A spilled, immutable incoming word already has a slot. Keep
+            // truncating loads and bool normalization at the ABI boundary.
+            if entry is .CallerStack(_, .None) { return entry }
+            .FrameSlot((base + s * 8).to_i64())
+        }
+    }
+}
+
+priv fn x86_allocate_bank(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, fp: bool,
+    move caller: Vec<u8>, callee: Vec<u8>, entry: Vec<HomePair>, raw: bool,
+    lazy: Set<u32>, folded: Vec<Option<(u32, u64)>>, store_only: Vec<bool>,
+    block_params: Vec<bool>, conditions: Map<u64, Vec<u32>>, branches: Vec<Vec<u32>>, exits: Vec<Vec<u64>>, depths: Vec<u32>,
+    mut dead: Vec<bool>, mut homes: Vec<HomePair>, mut frame: u32) -> Vec<u8> fails { X86LowerError } {
+    let b = X86Bank.new(pr, fp, homes, lazy, folded)
+    for bi in 0..pr.blocks.len() {
+        let block = pr.blocks[bi]
+        let params: Vec<u32> = []
+        for p in block.params {
+            if b.word[p.idx.to_u64()] is .Some(v) { params.push(v) }
+            if b.length[p.idx.to_u64()] is .Some(v) { params.push(v) }
+        }
+        b.flow.block(params)
+        if bi == 0 {
+            // All destinations are written in parallel, after reading the
+            // incoming registers and before testing the export guards.
+            b.flow.op()
+            for p in pr.abi_params {
+                let i = p.val.idx.to_u64()
+                if b.word[i] is .Some(v) { b.enter(v, entry[i].primary, raw) }
+                if b.length[i] is .Some(v) && entry[i].aux is .Some(h) { b.enter(v, h, raw) }
+            }
+            if !fp && pr.is_export && !(pr.kind is .Unsafe) {
+                b.flow.op()
+                for pred in pr.requires_preds {
+                    for atom in [pred.lhs.clone(), pred.rhs.clone()] {
+                        if atom is .Param(name) | .ParamLen(name) {
+                            for p in pr.abi_params {
+                                if p.name != name { continue }
+                                let i = p.val.idx.to_u64()
+                                let v = if atom is .ParamLen(_) { b.length[i] } else { b.word[i] }
+                                if v is .Some(s) { b.flow.read(s) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for oi in block.op_start.to_u64()..(block.op_start + block.op_len).to_u64() {
+            if dead[oi] { continue }
+            let op = pr.ops[oi]
+            if op.dst_val() is .Some(d) && lazy.contains(d) { continue }
+            b.record(idx, pr, op, fp, folded, store_only, block_params, conditions.get_cloned(oi))
+        }
+        b.flow.op()
+        for v in branches[bi] { b.read(v, folded) }
+        for ei in exits[bi] { b.edge(pr, pr.edges[ei]) }
+    }
+    b.flow.loop_depths = depths.clone()
+    b.flow.prune(b.optional)
+    let live = reg_liveness(b.flow)
+    let fixed: Map<u32, u8> = Map.new()
+    for r in 0..16u8 { fixed.insert(r.to_u32(), r) }
+    // SIMD address proofs use the incoming slice lengths across loop
+    // joins. Keep these words in their ABI registers up to their last use,
+    // unless a call or a fixed-register instruction needs that register.
+    let simd = !fp && pr.ops.any({ op => op is .SimdLoad { .. } | .SimdStore { .. } })
+    if raw || simd {
+        // Assembly can read an incoming register without an SSA use. Keep
+        // these registers out of the ordinary pool for the whole procedure.
+        for p in pr.abi_params {
+            let i = p.val.idx.to_u64()
+            let parts: Vec<(Option<u32>, Option<ValHome>)> = [(b.word[i], .Some(entry[i].primary)), (b.length[i], entry[i].aux)]
+            for (id, src) in parts {
+                let .Some(v) = id else { continue }
+                let r = if src is .Some(.Reg(g)) { g.to_u8() }
+                    else if src is .Some(.Xmm(x)) { x.reg.number() } else { continue }
+                if raw { caller = caller.filter { x => x != r } }
+                else if id != b.length[i] || !b.flow.refs.any({ ref => ref is .Def(d) && d == v }) { continue }
+                if !live.across_calls.contains(v) && (fp || r != mallow.isa.MachReg.Rdx.to_u8()
+                    || !b.flow.refs.any({ ref => ref is .Def(d) && d == r.to_u32() })) { fixed.insert(v, r) }
+            }
+        }
+    }
+    let alloc = allocate_registers(b.flow, live, RegAllocSpec { caller_saved: move caller, callee_saved: callee.clone(),
+        fixed_regs: move fixed, pinned_spill: Set.new(), move_hints: b.flow.move_hints(),
+        call_clobbered_live: live.across_calls.clone() })
+    for i in 0..pr.vals.len() {
+        if b.word[i] is .Some(v) {
+            homes[i].primary = x86_assigned(alloc.homes[v.to_u64()], fp, frame, entry[i].primary)?
+        }
+        if b.length[i] is .Some(v) {
+            homes[i].aux = .Some(x86_assigned(alloc.homes[v.to_u64()], false, frame, entry[i].aux ?? .Reg(.Rax))?)
+        }
+    }
+    for oi in 0..pr.ops.len() {
+        if pr.ops[oi].dst_val() is .Some(d) && b.word[d.to_u64()] is .Some(v)
+            && b.optional[v.to_u64()] && alloc.homes[v.to_u64()] is .Absent { dead[oi] = true }
+    }
+    frame += alloc.slots * 8
+    alloc.used_callee_saved
+}
+
 priv fn lower_proc_x86(
     idx: mallow.ir.ModuleIndex,
     pr: mallow.ir.IrProc,
@@ -734,8 +842,7 @@ priv fn lower_proc_x86(
     // Assign homes for every ValId in `pr.vals`
     let n_vals = pr.vals.len()
     let nb = pr.blocks.len()
-    let homes: Vec<HomePair> = Vec.filled(n_vals, HomePair { primary: .FrameSlot(0), aux: .None })
-    let is_param_val: Vec<bool> = Vec.filled(n_vals, false)
+    let homes: Vec<HomePair> = Vec.filled(n_vals, HomePair { primary: .Reg(.Rax), aux: .None })
     let has_stack_args = false
 
     // Reserve outgoing >6-arg stack area at `[rsp + 0 .. rsp + max_out_stack_bytes)` (constant rsp!),
@@ -752,10 +859,9 @@ priv fn lower_proc_x86(
     let slots_end_frame: u32 = cur_frame
 
     // 1. Record Lean entry capabilities & entry ABI locations for all parameters
-    let param_entry_homes: Vec<HomePair> = Vec.filled(n_vals, HomePair { primary: .FrameSlot(0), aux: .None })
+    let param_entry_homes: Vec<HomePair> = Vec.filled(n_vals, HomePair { primary: .Reg(.Rax), aux: .None })
     for p in pr.abi_params {
         let vi = p.val.idx.to_u64()
-        is_param_val[vi] = true
         let h0: ValHome = if p.ty is .Prim(.F32 | .F64) && p.loc is .Reg(i) {
             .Xmm(xmm(i)?)
         } else if p.ty is .Prim(.F32) && p.loc is .StackArg(off) {
@@ -820,8 +926,9 @@ priv fn lower_proc_x86(
     let val_block: Vec<u64> = Vec.filled(n_vals, nb)
     let lazy_flags: Vec<bool> = Vec.filled(n_vals, false)
     let const_vals: Map<u32, i64> = Map.new()
-    // Rematerialize shift counts, constant guard limits and the cast zero in "0 - x". Other
-    // constants may need their original register identity for bounds proofs.
+    // Place literal arguments straight into ABI registers. Keep other
+    // casts that provide index identity or signed range facts for Lean.
+    let call_inputs: Set<u32> = Set.new()
     let sub_lhs: Set<u32> = Set.new()
     let shift_inputs: Set<u32> = Set.new()
     let guard_inputs: Set<u32> = Set.new()
@@ -829,12 +936,15 @@ priv fn lower_proc_x86(
     while rev > 0 {
         rev -= 1
         let op = pr.ops[rev]
+        if op is .Call { callee, args, .. } && !is_inline_math(idx, callee) {
+            for arg in args { let _ = call_inputs.insert(arg.idx) }
+        }
+        if op is .BinOp { op: .Sub, lhs, .. } { let _ = sub_lhs.insert(lhs.idx) }
         if op is .BinOp { op: .Shl | .Shr, rhs, .. } { let _ = shift_inputs.insert(rhs.idx) }
         if op is .BinOp { op: .Lt | .Le | .Gt | .Ge, lhs, rhs, .. } {
             let _ = guard_inputs.insert(lhs.idx)
             let _ = guard_inputs.insert(rhs.idx)
         }
-        if op is .BinOp { op: .Sub, lhs, .. } { let _ = sub_lhs.insert(lhs.idx) }
         if op is .Copy { dst, .. } | .Cast { dst, .. } | .BinOp { dst, .. } {
             // Do not rematerialize copies or casts of the index. Its
             // register identity can tie a later load to this comparison.
@@ -847,20 +957,7 @@ priv fn lower_proc_x86(
         }
     }
     let folded_const: Vec<bool> = Vec.filled(pr.ops.len(), false)
-    let fat_param_idx: Vec<Option<u32>> = Vec.filled(n_vals, .None)
-    let fat_param_val: Vec<bool> = Vec.filled(n_vals, false)
-    let all_fat_aux_mask: u64 = 0
-    for pi in 0..pr.abi_params.len() {
-        let p = pr.abi_params[pi]
-        let vi = p.val.idx.to_u64()
-        if p.ty.is_fat_handle() && pi < 64 && vi < n_vals {
-            fat_param_idx[vi] = .Some(pi.to_u32())
-            fat_param_val[vi] = true
-            all_fat_aux_mask = all_fat_aux_mask | (1u64 << pi)
-        }
-    }
     let fat_len_src: Vec<Option<u32>> = Vec.filled(n_vals, .None)
-    let fat_len_copy_src: Vec<Option<u32>> = Vec.filled(n_vals, .None)
     for bi in 0..nb {
         let blk = pr.blocks[bi]
         let s = blk.op_start.to_u64()
@@ -888,9 +985,12 @@ priv fn lower_proc_x86(
             if op is .Const { dst, value, ty, .. } && !(ty is .Prim(.F32 | .F64)) {
                 const_vals.insert(dst.idx, value)
             } else if op is .Copy { dst, .. } | .Cast { dst, .. } | .BinOp { dst, .. } {
-                let cast_zero = sub_lhs.contains(dst.idx) && op is .Cast { src, .. } && const_vals.get_cloned(src.idx) == .Some(0)
                 let limit = guard_inputs.contains(dst.idx) && op is .BinOp { .. }
-                if (cast_zero || limit || shift_inputs.contains(dst.idx)) && !is_block_param[dst.idx.to_u64()]
+                let literal = op is .Cast { src, .. } && (call_inputs.contains(dst.idx)
+                    || (pr.vals[dst.idx.to_u64()].ty is .Prim(.U32)
+                        && const_vals.get_cloned(src.idx) is .Some(imm) && imm >= 0 && imm <= 4294967295)
+                    || (sub_lhs.contains(dst.idx) && const_vals.get_cloned(src.idx) == .Some(0)))
+                if (literal || limit || shift_inputs.contains(dst.idx)) && !is_block_param[dst.idx.to_u64()]
                     && x86_fold_integer(pr, op, const_vals, dst.idx) is .Some(cv) {
                     const_vals.insert(dst.idx, cv)
                     folded_const[oi] = true
@@ -921,19 +1021,8 @@ priv fn lower_proc_x86(
                 let bi_v = base.idx.to_u64()
                 if layout_name == "fat_handle" && field == "len"
                     && di < n_vals && !is_block_param[di]
-                    && bi_v < n_vals && fat_param_val[bi_v] {
+                    && bi_v < n_vals && pr.vals[bi_v].ty.is_fat_handle() {
                     fat_len_src[di] = .Some(base.idx)
-                }
-            }
-            if op is .Copy { dst, src } {
-                let di = dst.idx.to_u64()
-                let si = src.idx.to_u64()
-                if di < n_vals && si < n_vals && !is_block_param[di] {
-                    if fat_len_src[si] is .Some(base_v) && !pr.vals[di].ty.narrows_copy_from(pr.vals[si].ty) {
-                        // Track Copy of fat-handle `.len` for preferred-reg hint & CallerStack remat
-                        // (without pinning a reg away from hotter inner loops!)
-                        fat_len_copy_src[di] = .Some(base_v)
-                    }
                 }
             }
         }
@@ -1125,436 +1214,28 @@ priv fn lower_proc_x86(
         }
     }
 
-    // 3. Exact backward dataflow liveness over SSA blocks (loop-aware!)
-    let words: u64 = if n_vals == 0 { 1 } else { (n_vals + 63) / 64 }
-    let out_edges: Vec<Vec<u64>> = Vec.filled(nb, [])
-    for ei in 0..pr.edges.len() {
-        let f = pr.edges[ei].from.idx.to_u64()
-        if f < nb {
-            out_edges[f].push(ei)
-        }
-    }
-
-    let cond_uses: Vec<Vec<u32>> = Vec.filled(nb, [])
-    let term_uses: Vec<Vec<u32>> = Vec.filled(nb, [])
-    for bi in 0..nb {
-        let cu: Vec<u32> = []
-        let tu: Vec<u32> = []
-        for ei in out_edges[bi] {
-            let e = pr.edges[ei]
-            for a in e.args {
-                if !tu.contains(a.idx) { tu.push(a.idx) }
-            }
-            match e.kind {
-                .CondTrue(cv) | .CondFalse(cv) => {
-                    collect_cond_leaf_uses(pr, def_op, cmp_vals, cv.idx, mut cu, 0)
-                }
-                .Fallthrough | .Uncond => {}
-            }
-        }
-        for i in 0..cu.len() {
-            if slice_idx_fold[cu[i].to_u64()] is .Some((base_idx, _)) { cu[i] = base_idx }
-            let u = cu[i]
-            if !tu.contains(u) { tu.push(u) }
-        }
-        cond_uses[bi] = cu
-        term_uses[bi] = tu
-    }
-
-    // Rows of `words` per block in flat arrays. Liveness only ever adds bits, so
-    // the fixpoint updates rows in place: `live_in` starts as the upward-exposed
-    // uses, `live_out` as the branch and edge-argument uses, and `live_through`
-    // is `live_in` without the block's own parameters.
-    let live_in: Vec<u64> = Vec.filled(nb * words, 0u64)
-    let live_out: Vec<u64> = Vec.filled(nb * words, 0u64)
-    let live_through: Vec<u64> = Vec.filled(nb * words, 0u64)
-    let def_kill: Vec<u64> = Vec.filled(nb * words, 0u64)
-    let aux_use_gen: Vec<u64> = Vec.filled(nb, 0u64)
-    let aux_edge_gen: Vec<u64> = Vec.filled(nb, 0u64)
-    for bi in 0..nb {
-        let ug: Vec<u64> = Vec.filled(words, 0u64)
-        let dk: Vec<u64> = Vec.filled(words, 0u64)
-        let aug: u64 = 0
-        let blk = pr.blocks[bi]
-        let s = blk.op_start.to_u64()
-        let e = s + blk.op_len.to_u64()
-        for oi in s..e {
-            let op = pr.ops[oi]
-            if elided.contains(oi) || (op is .Const { ty, .. } && !(ty is .Prim(.F32 | .F64))) { continue }
-            if folded_const[oi] { continue }
-            if op is .BinOp { dst, .. } && dst.idx.to_u64() < n_vals && slice_idx_fold[dst.idx.to_u64()].is_some() { continue }
-            if op is .BinOp { dst, .. } && cmp_vals.contains(dst.idx) { continue }
-            if op is .UnOp { dst, .. } && cmp_vals.contains(dst.idx) { continue }
-            aug = aug | x86_op_aux_uses_mask(op, fat_param_idx)
-            let uses = if op is .CheckAssert { .. } | .Select { .. } { condition_uses.get_cloned(oi) ?? [] } else { op.inputs() }
-            for raw_u in uses {
-                let u = if raw_u.to_u64() < n_vals {
-                    if slice_idx_fold[raw_u.to_u64()] is .Some((bv, _)) { bv } else { raw_u }
-                } else {
-                    raw_u
-                }
-                if u.to_u64() < n_vals && !bitset_get(dk, u) {
-                    bitset_set(mut ug, u)
-                }
-            }
-            if x86_op_def(op) is .Some(d) {
-                if d.to_u64() < n_vals {
-                    bitset_set(mut dk, d)
-                }
-            }
-        }
-        let aeg: u64 = 0
-        let row = bi * words
-        for u in cond_uses[bi] {
-            if u.to_u64() < n_vals { bitrow_set(mut live_out, row, u) }
-        }
-        for ei in out_edges[bi] {
-            for a in pr.edges[ei].args {
-                let ai = a.idx.to_u64()
-                if ai < n_vals {
-                    bitrow_set(mut live_out, row, a.idx)
-                    if fat_param_idx[ai] is .Some(pi) {
-                        aeg = aeg | (1u64 << pi.to_u64())
-                    }
-                }
-            }
-        }
-        for wi in 0..words {
-            def_kill[row + wi] = dk[wi]
-            live_in[row + wi] = ug[wi] | (live_out[row + wi] & ~dk[wi])
-        }
-        copy_live_through(mut live_through, live_in, row, words, blk.params, n_vals)
-        aux_use_gen[bi] = aug
-        aux_edge_gen[bi] = aeg
-    }
-    if nb > 0 && pr.is_export && !(pr.kind is .Unsafe) && !pr.requires_preds.is_empty() {
-        for pred in pr.requires_preds {
-            if pred.lhs is .ParamLen(nm) {
-                for pi in 0..pr.abi_params.len() {
-                    if pi < 64 && pr.abi_params[pi].name == nm {
-                        aux_use_gen[0] = aux_use_gen[0] | (1u64 << pi)
-                    }
-                }
-            }
-            if pred.rhs is .ParamLen(nm) {
-                for pi in 0..pr.abi_params.len() {
-                    if pi < 64 && pr.abi_params[pi].name == nm {
-                        aux_use_gen[0] = aux_use_gen[0] | (1u64 << pi)
-                    }
-                }
-            }
-        }
-    }
-
-    let aux_live_in: Vec<u64> = Vec.filled(nb, 0u64)
-    let aux_live_out: Vec<u64> = Vec.filled(nb, 0u64)
-    for bi in 0..nb {
-        aux_live_out[bi] = aux_edge_gen[bi]
-        aux_live_in[bi] = aux_use_gen[bi] | aux_edge_gen[bi]
-    }
-    let liveness_changed = true
-    while liveness_changed {
-        liveness_changed = false
-        let bi = nb
-        while bi > 0 {
-            bi -= 1
-            let row = bi * words
-            let grew = false
-            for ei in out_edges[bi] {
-                let succ = pr.edges[ei].to.idx.to_u64()
-                if succ >= nb { continue }
-                aux_live_out[bi] |= aux_live_in[succ]
-                if bitrow_or_changed(mut live_out.slice_mut(row, row + words), live_through[succ * words..(succ + 1) * words]) { grew = true }
-            }
-            let ain = aux_live_in[bi] | aux_live_out[bi]
-            if ain != aux_live_in[bi] {
-                aux_live_in[bi] = ain
-                liveness_changed = true
-            }
-            if grew && bitrow_or_andnot_changed(mut live_in, live_out, def_kill, row, words) {
-                copy_live_through(mut live_through, live_in, row, words, pr.blocks[bi].params, n_vals)
-                liveness_changed = true
-            }
-        }
-    }
-
-    // 4. Build exact interference graph, call/div crossings, loop weights, and copy/ALU affinities
-    let interf = InterfGraph.new(n_vals, words)
-    let val_aux_interf: Vec<u64> = Vec.filled(n_vals, 0u64)
-    let crosses_call: Vec<bool> = Vec.filled(n_vals, false)
-    let crosses_div: Vec<bool> = Vec.filled(n_vals, false)
-    let aux_crosses_call: Vec<bool> = Vec.filled(64, false)
-    let aux_crosses_div: Vec<bool> = Vec.filled(64, false)
-    let has_non_copy_use: Vec<bool> = Vec.filled(n_vals, false)
-    let use_weight: Vec<u64> = Vec.filled(n_vals, 0u64)
     let dead_ops = move folded_const
     for oi in elided.items_view() { dead_ops[oi] = true }
-    let loop_depths = compute_block_loop_depths(pr)
-    let move_affinities: Vec<(u32, u32, u64)> = []
-    let alu_affinities: Vec<(u32, u32, u64)> = []
-
-    for bi in 0..nb {
-        let d_lvl = loop_depths[bi]
-        let w: u64 = if d_lvl == 0 { 1 } else if d_lvl == 1 { 10 } else if d_lvl == 2 { 100 } else { 1000 }
-        let cur_live = live_out.slice(bi * words, (bi + 1) * words)
-        let cur_aux_live: u64 = aux_live_out[bi]
-        for u in cond_uses[bi] {
-            if u.to_u64() < n_vals {
-                has_non_copy_use[u.to_u64()] = true
-            }
-        }
-        for u in term_uses[bi] {
-            if u.to_u64() < n_vals {
-                use_weight[u.to_u64()] += w
-            }
-        }
-        // Record SSA edge-argument affinities `(arg, param)`
-        for ei in out_edges[bi] {
-            let edge = pr.edges[ei]
-            let succ = edge.to.idx.to_u64()
-            if succ < nb {
-                let sparams = pr.blocks[succ].params
-                if edge.args.len() == sparams.len() {
-                    let ew = w * 4
-                    for k in 0..sparams.len() {
-                        let a_id = edge.args[k].idx
-                        let p_id = sparams[k].idx
-                        if a_id != p_id {
-                            move_affinities.push((a_id, p_id, ew))
-                        }
-                    }
-                }
-            }
-        }
-
-        let blk = pr.blocks[bi]
-        let s = blk.op_start.to_u64()
-        let e = s + blk.op_len.to_u64()
-        let oi = e
-        while oi > s {
-            oi -= 1
-            let op = pr.ops[oi]
-            if dead_ops[oi] || (op is .Const { ty, .. } && !(ty is .Prim(.F32 | .F64))) { continue }
-            if op is .BinOp { dst, .. } && dst.idx.to_u64() < n_vals && slice_idx_fold[dst.idx.to_u64()].is_some() {
-                dead_ops[oi] = true
-                continue
-            }
-            if op is .BinOp { dst, .. } && cmp_vals.contains(dst.idx) { continue }
-            if op is .UnOp { dst, .. } && cmp_vals.contains(dst.idx) { continue }
-
-            let is_widening_cast = if op is .Cast { dst, src, to_ty } && !pr.vals[src.idx.to_u64()].ty.is_float() && !to_ty.is_float() {
-                (narrow_norm_for_ty(to_ty) is .None)
-                    || (dst.idx.to_u64() < n_vals && store_only_cast[dst.idx.to_u64()])
-            } else {
-                false
-            }
-            // Narrowing changes the word, so a live source must interfere with its destination.
-            let copy_src_opt: Option<u32> = if op is .Copy { dst, src }
-                && pr.vals[dst.idx.to_u64()].ty.narrows_copy_from(pr.vals[src.idx.to_u64()].ty) {
-                .None
-            } else if op is .Copy { src, .. } | .PoolTagCast { src, .. } {
-                .Some(src.idx)
-            } else if is_widening_cast && op is .Cast { src, .. } { .Some(src.idx) } else { .None }
-            if op is .Copy { dst, .. } {
-                if dst.idx.to_u64() < n_vals && !bitset_get(cur_live, dst.idx) {
-                    dead_ops[oi] = true
-                    continue
-                }
-            }
-            if is_widening_cast {
-                if op is .Cast { dst, .. } {
-                    if dst.idx.to_u64() < n_vals && !bitset_get(cur_live, dst.idx) {
-                        dead_ops[oi] = true
-                        continue
-                    }
-                }
-            }
-            if x86_op_def(op) is .Some(d) {
-                if d.to_u64() < n_vals {
-                    use_weight[d.to_u64()] += w
-                    val_aux_interf[d.to_u64()] = val_aux_interf[d.to_u64()] | cur_aux_live
-                    // `d` interferes with every value live right after this op (except `copy_src`)
-                    for wi in 0..words {
-                        let word = cur_live[wi]
-                        while word != 0 {
-                            let bit = ctz_u64(word)
-                            let v = (wi.to_u32() << 6) + bit
-                            if v != d && copy_src_opt != .Some(v) {
-                                interf.add(d, v)
-                            }
-                            word = word & (word - 1)
-                        }
-                    }
-                    bitset_clear(mut cur_live, d)
-                }
-            }
-
-            // Record Copy / PoolTagCast / widening Cast / 2-address ALU affinities.
-            if op is .Copy { dst, src } | .PoolTagCast { dst, src, .. } | .Cast { dst, src, .. } {
-                if dst.idx != src.idx {
-                    if copy_src_opt.is_some() {
-                        move_affinities.push((dst.idx, src.idx, w * 3))
-                    } else {
-                        alu_affinities.push((dst.idx, src.idx, w))
-                    }
-                }
-            } else if op is .BinOp { dst, op: bop, lhs, rhs } && !(bop is .Div | .Rem) {
-                if dst.idx != lhs.idx { alu_affinities.push((dst.idx, lhs.idx, w * 2)) }
-                if (bop is .Add | .Mul | .BitAnd | .BitOr | .BitXor) && dst.idx != rhs.idx {
-                    alu_affinities.push((dst.idx, rhs.idx, w))
-                }
-            } else if op is .Select { dst, true_val, false_val, .. } {
-                alu_affinities.push((dst.idx, false_val.idx, w * 2))
-                alu_affinities.push((dst.idx, true_val.idx, w * 2))
-            } else if op is .UnOp { dst, operand, .. } && dst.idx != operand.idx {
-                alu_affinities.push((dst.idx, operand.idx, w))
-            }
-
-            let is_call_op = (op is .GpuSubmit { .. } | .GpuWait)
-                || (op is .Call { callee, .. } && !is_inline_math(idx, callee))
-            if is_call_op {
-                for pi in 0..64 {
-                    if (cur_aux_live & (1u64 << pi)) != 0 {
-                        aux_crosses_call[pi] = true
-                    }
-                }
-                for wi in 0..words {
-                    let word = cur_live[wi]
-                    while word != 0 {
-                        let bit = ctz_u64(word)
-                        let v = (wi.to_u32() << 6) + bit
-                        crosses_call[v.to_u64()] = true
-                        word = word & (word - 1)
-                    }
-                }
-            }
-            // Both DIV and unsigned MUL overwrite RDX, including any live slice length.
-            let div = op is .BinOp { op: .Div | .Rem, rhs, .. } && !pr.vals[rhs.idx.to_u64()].ty.is_float()
-            let high_mul = op is .Call { callee: "mulhi", .. } && !idx.proc_by_name.contains("mulhi")
-            if div || high_mul {
-                if op is .BinOp { rhs, .. } && rhs.idx.to_u64() < n_vals {
-                    crosses_div[rhs.idx.to_u64()] = true
-                }
-                for pi in 0..64 {
-                    if (cur_aux_live & (1u64 << pi)) != 0 {
-                        aux_crosses_div[pi] = true
-                    }
-                }
-                for wi in 0..words {
-                    let word = cur_live[wi]
-                    while word != 0 {
-                        let bit = ctz_u64(word)
-                        let v = (wi.to_u32() << 6) + bit
-                        crosses_div[v.to_u64()] = true
-                        word = word & (word - 1)
-                    }
-                }
-            }
-
-            let is_pure_copy_op = copy_src_opt.is_some()
-            let uses = if op is .CheckAssert { .. } | .Select { .. } { condition_uses.get_cloned(oi) ?? [] } else { op.inputs() }
-            for raw_u in uses {
-                let u = if raw_u.to_u64() < n_vals {
-                    if slice_idx_fold[raw_u.to_u64()] is .Some((bv, _)) { bv } else { raw_u }
-                } else {
-                    raw_u
-                }
-                if u.to_u64() < n_vals {
-                    use_weight[u.to_u64()] += w
-                    if !is_pure_copy_op {
-                        has_non_copy_use[u.to_u64()] = true
-                    }
-                    bitset_set(mut cur_live, u)
-                }
-            }
-            cur_aux_live = cur_aux_live | x86_op_aux_uses_mask(op, fat_param_idx)
-        }
-
-        // All block params of `bi` are defined simultaneously at block entry and interfere with cur_live
-        for pv in blk.params {
-            if pv.idx.to_u64() < n_vals {
-                use_weight[pv.idx.to_u64()] += w * 2
-                val_aux_interf[pv.idx.to_u64()] = val_aux_interf[pv.idx.to_u64()] | cur_aux_live
-                bitset_set(mut cur_live, pv.idx)
-            }
-        }
-        for pv in blk.params {
-            let pid = pv.idx
-            if pid.to_u64() < n_vals {
-                for wi in 0..words {
-                    let word = cur_live[wi]
-                    while word != 0 {
-                        let bit = ctz_u64(word)
-                        let v = (wi.to_u32() << 6) + bit
-                        if v != pid {
-                            interf.add(pid, v)
-                        }
-                        word = word & (word - 1)
-                    }
-                }
-            }
-        }
-    }
-
-    if has_raw_asm {
-        for vi in 0..n_vals {
-            val_aux_interf[vi] = val_aux_interf[vi] | all_fat_aux_mask
-        }
-    }
-    // Propagate call/div crossings from zero-copy `.len` aliases back to their fat-handle ABI param `.aux`
     for vi in 0..n_vals {
-        if fat_len_src[vi] is .Some(base_v) {
-            if fat_param_idx[base_v.to_u64()] is .Some(pi) {
-                if crosses_call[vi] { aux_crosses_call[pi.to_u64()] = true }
-                if crosses_div[vi] { aux_crosses_div[pi.to_u64()] = true }
-            }
+        if !is_block_param[vi] && const_vals.get_cloned(vi.to_u32()) is .Some(k) {
+            homes[vi].primary = .ConstImm(k)
         }
+        if slice_idx_fold[vi].is_some() && def_op.get_cloned(vi.to_u32()) is .Some(oi) { dead_ops[oi] = true }
     }
 
-    // All ABI params are simultaneously live at proc entry (and pinned across raw inline asm!)
-    if nb > 0 {
-        let entry_live = live_in.slice(0, words)
-        let entry_aux_live: u64 = aux_live_in[0]
-        for p in pr.abi_params {
-            bitset_set(mut entry_live, p.val.idx)
-        }
-        for p in pr.abi_params {
-            let pid = p.val.idx
-            if pid.to_u64() < n_vals {
-                val_aux_interf[pid.to_u64()] = val_aux_interf[pid.to_u64()] | entry_aux_live
-            }
-            if has_raw_asm {
-                for vi in 0..n_vals {
-                    if vi.to_u32() != pid {
-                        interf.add(pid, vi.to_u32())
-                    }
-                }
-            } else {
-                for wi in 0..words {
-                    let word = entry_live[wi]
-                    while word != 0 {
-                        let bit = ctz_u64(word)
-                        let v = (wi.to_u32() << 6) + bit
-                        if v != pid {
-                            interf.add(pid, v)
-                        }
-                        word = word & (word - 1)
-                    }
-                }
-            }
+    let out_edges: Vec<Vec<u64>> = Vec.filled(nb, [])
+    let branches: Vec<Vec<u32>> = Vec.filled(nb, [])
+    for ei in 0..pr.edges.len() {
+        let edge = pr.edges[ei]
+        let from = edge.from.idx.to_u64()
+        out_edges[from].push(ei)
+        if edge.kind is .CondTrue(cv) | .CondFalse(cv) {
+            collect_cond_leaf_uses(pr, def_op, cmp_vals, cv.idx, mut branches[from], 0)
         }
     }
+    let loop_depths = compute_block_loop_depths(pr)
 
-    // 5. Determine allocability, fixed entry register pre-colors, and relocated fat handles
-    let allocable: Vec<bool> = Vec.filled(n_vals, false)
-    let fixed_reg: Vec<Option<mallow.isa.MachReg>> = Vec.filled(n_vals, .None)
-    let pre_placed: Vec<bool> = Vec.filled(n_vals, false)
-    let remat_caller_stack: Vec<Option<(u32, NarrowNorm)>> = Vec.filled(n_vals, .None)
-    let preferred_reg: Vec<Option<mallow.isa.MachReg>> = Vec.filled(n_vals, .None)
-
-    // Allocate scalar SSA values from the same register bank as SIMD leases.
-    // Entry XMMs are fixed. Noninterfering SSA values may reuse them. All
-    // XMMs are caller-saved, so keep live-through values in frame slots.
+    // Explicit SIMD operands reserve their registers in the scalar FP bank.
     let vec_args = match allocate_vec_regs(idx, pr, out_edges, val_block, def_op) {
         .Ok(args) => args
         .Err(message) => fail X86LowerError { message }
@@ -1571,14 +1252,11 @@ priv fn lower_proc_x86(
             if a.imm.is_none() { reserved |= 1u64 << a.reg.to_u64() }
         }
     }
-    let floats: Vec<u32> = []
-    for vm in pr.vals {
-        if vm.ty is .Prim(.F32 | .F64) { floats.push(vm.id.idx) }
-    }
+    let has_fp = pr.vals.any { v => v.ty is .Prim(.F32 | .F64) }
     // Allocate temporary registers outside the eight SysV argument slots.
     // Scalar conversions can need two candidates and one spilled input.
     let fp_scratch: Vec<mallow.isa.MachVecOperand> = []
-    if !floats.is_empty() {
+    if has_fp {
         for i in 0..8 {
             let r = 15 - i
             if (reserved & (1u64 << r)) != 0 { continue }
@@ -1587,539 +1265,31 @@ priv fn lower_proc_x86(
             if fp_scratch.len() == 3 { break }
         }
         if fp_scratch.len() < 3 { fail X86LowerError { message: "no XMM temporaries available for scalar floats" } }
-    }
-    for id in floats {
-        let vi = id.to_u64()
-        pre_placed[vi] = true
-        if crosses_call[vi] {
-            homes[vi].primary = .FrameSlot(cur_frame.to_i64())
-            cur_frame += 8
-        } else if param_entry_homes[vi].primary is .Xmm(v) {
-            if (written & (1u64 << v.reg.number().to_u64())) != 0 {
+        for p in pr.abi_params {
+            if param_entry_homes[p.val.idx.to_u64()].primary is .Xmm(v)
+                && (written & (1u64 << v.reg.number().to_u64())) != 0 {
                 fail X86LowerError { message: "physical register aliases float parameter" }
             }
-            homes[vi].primary = .Xmm(v)
-        } else {
-            let used = reserved
-            for other in floats {
-                if other >= id { break }
-                if interf.contains(id, other) && homes[other.to_u64()].primary is .Xmm(v) {
-                    used |= 1u64 << v.reg.number().to_u64()
-                }
-            }
-            let r = ctz_u64(~used)
-            if r >= 16 {
-                homes[vi].primary = .FrameSlot(cur_frame.to_i64())
-                cur_frame += 8
-            } else { homes[vi].primary = .Xmm(xmm(r.to_u8())?) }
         }
+        let caller: Vec<u8> = []
+        for r in 0..16u8 { if reserved & (1u64 << r.to_u64()) == 0 { caller.push(r) } }
+        let _ = x86_allocate_bank(idx, pr, true, move caller, [], param_entry_homes, has_raw_asm,
+            cmp_vals, slice_idx_fold, store_only_cast, is_block_param, condition_uses, branches, out_edges, loop_depths, mut dead_ops, mut homes, mut cur_frame)?
     }
 
-    // Callee-saved pool for relocated fat-handle ABI params that cross calls/divs
+    // RAX, R10 and R11 are scratch. Non-BMI2 shifts save and restore
+    // live RCX around CL. RBP holds the budget in bounded procedures.
     let fuel = pr.fuel_reg()
-    let callee_pool: Vec<mallow.isa.MachReg> = [.Rbx, .R12, .R13, .R14, .R15]
-    if fuel.is_none() { callee_pool.push(.Rbp) }
-    let reloc_callee_idx: u64 = 0
-
-    for pi in 0..pr.abi_params.len() {
-        let p = pr.abi_params[pi]
-        let vi = p.val.idx.to_u64()
-        if pre_placed[vi] { continue }
-        let eh = param_entry_homes[vi]
-        if p.ty.is_fat_handle() {
-            let need0 = if eh.primary is .Reg(r0) {
-                crosses_call[vi] || (crosses_div[vi] && (r0 is .Rdx))
-            } else if eh.primary is .CallerStack(_, _) {
-                // Promote doubly-nested loop-hot CallerStack slice/pool base ptr into a callee-saved GPR!
-                !has_calls && !has_raw_asm && use_weight[vi] >= 100 && reloc_callee_idx < callee_pool.len()
-            } else {
-                false
-            }
-            let a_call = if pi < 64 { aux_crosses_call[pi] } else { crosses_call[vi] }
-            let a_div = if pi < 64 { aux_crosses_div[pi] } else { crosses_div[vi] }
-            let need1 = if eh.aux is .Some(.Reg(r1)) {
-                a_call || (a_div && (r1 is .Rdx))
-            } else {
-                false
-            }
-            let h0: ValHome = if need0 {
-                if reloc_callee_idx < callee_pool.len() {
-                    let r = callee_pool[reloc_callee_idx]
-                    reloc_callee_idx += 1
-                    .Reg(r)
-                } else {
-                    let off = cur_frame.to_i64()
-                    cur_frame += 8
-                    .FrameSlot(off)
-                }
-            } else {
-                eh.primary
-            }
-            let h1: Option<ValHome> = if need1 {
-                if reloc_callee_idx < callee_pool.len() {
-                    let r = callee_pool[reloc_callee_idx]
-                    reloc_callee_idx += 1
-                    .Some(.Reg(r))
-                } else {
-                    let off = cur_frame.to_i64()
-                    cur_frame += 8
-                    .Some(.FrameSlot(off))
-                }
-            } else {
-                eh.aux
-            }
-            homes[vi] = HomePair { primary: h0, aux: h1 }
-            pre_placed[vi] = true
-        } else if eh.primary is .CallerStack(coff, cnorm) {
-            // Normalize bools while r11 is free. Keep a single home for
-            // 32-bit indices across comparisons and accesses: Lean assigns
-            // a fresh value ID to each truncating load or sign extension.
-            if cnorm is .Bool | .ZextU32 | .SextI32 {
-                allocable[vi] = true
-            } else if !has_raw_asm && use_weight[vi] >= 10 {
-                allocable[vi] = true
-                remat_caller_stack[vi] = .Some((coff, cnorm))
-            } else {
-                homes[vi] = eh
-                pre_placed[vi] = true
-            }
-        } else if eh.primary is .Reg(r0) {
-            let need0 = crosses_call[vi] || (crosses_div[vi] && (r0 is .Rdx))
-            allocable[vi] = true
-            if !need0 && !has_raw_asm {
-                fixed_reg[vi] = .Some(r0)
-                homes[vi] = HomePair { primary: .Reg(r0), aux: .None }
-            } else if has_raw_asm && !need0 {
-                homes[vi] = eh
-                pre_placed[vi] = true
-                allocable[vi] = false
-            }
-        }
-    }
-
-    for vi in 0..n_vals {
-        if is_param_val[vi] || pre_placed[vi] { continue }
-        let vm = pr.vals[vi]
-        if vm.ty is .Prim(.Void) || vm.ty is .Prim(.V128) || vm.ty is .Prim(.V256) || vm.ty is .Prim(.V512) || cmp_vals.contains(vm.id.idx) || slice_idx_fold[vi].is_some() {
-            homes[vi] = HomePair { primary: .Reg(.Rax), aux: .None }
-            pre_placed[vi] = true
-            continue
-        }
-        if !is_block_param[vi] {
-            if const_vals.get_cloned(vm.id.idx) is .Some(cv) {
-                homes[vi] = HomePair { primary: .ConstImm(cv), aux: .None }
-                pre_placed[vi] = true
-                continue
-            }
-        }
-        if fat_len_src[vi] is .Some(base_v) {
-            if homes[base_v.to_u64()].aux is .Some(ah) {
-                match ah {
-                    .Reg(_) | .FrameSlot(_) => {
-                        // Zero-copy alias directly to the fat-handle parameter's `.len` register/slot!
-                        homes[vi] = HomePair { primary: ah, aux: .None }
-                        pre_placed[vi] = true
-                        continue
-                    }
-                    .CallerStack(off, norm) => {
-                        // Keep the transient `LoadLayoutField` temp as zero-copy CallerStack so it
-                        // doesn't burn a GPR before `Copy`; the copied local can still promote if hot!
-                        homes[vi] = HomePair { primary: .CallerStack(off, norm), aux: .None }
-                        pre_placed[vi] = true
-                        continue
-                    }
-                    .Xmm(_) | .ConstImm(_) => {}
-                }
-            }
-        }
-        if fat_len_copy_src[vi] is .Some(base_v) {
-            if homes[base_v.to_u64()].aux is .Some(ah) {
-                match ah {
-                    .Reg(r1) => {
-                        preferred_reg[vi] = .Some(r1)
-                    }
-                    .CallerStack(off, norm) => {
-                        remat_caller_stack[vi] = .Some((off, norm))
-                    }
-                    .Xmm(_) | .FrameSlot(_) | .ConstImm(_) => {}
-                }
-            }
-        }
-        if vm.ty.is_fat_handle() {
-            let off0 = cur_frame.to_i64()
-            cur_frame += 8
-            let off1 = cur_frame.to_i64()
-            cur_frame += 8
-            homes[vi] = HomePair { primary: .FrameSlot(off0), aux: .Some(.FrameSlot(off1)) }
-            pre_placed[vi] = true
-            continue
-        }
-        allocable[vi] = true
-    }
-
-    // 6. Conservative copy & 2-address ALU coalescing (union-find + Briggs degree guard)
-    let parent: Vec<u32> = []
-    let class_saved: Vec<bool> = Vec.filled(n_vals, false)
-    let class_bparam: Vec<bool> = Vec.filled(n_vals, false)
-    let class_size: Vec<u32> = Vec.filled(n_vals, 1u32)
-    let class_non_copy: Vec<bool> = has_non_copy_use.clone()
-    for vi in 0..n_vals {
-        parent.push(vi.to_u32())
-        class_saved[vi] = pr.vals[vi].is_saved
-        class_bparam[vi] = is_block_param[vi]
-    }
-
-    // Sort affinity edges descending by weight (move affinities first, then 2-address ALU affinities)
-    sort_affinities_desc(mut move_affinities)
-    sort_affinities_desc(mut alu_affinities)
-
-    for pass in 0..2 {
-        let edges_list = if pass == 0 { move_affinities.clone() } else { alu_affinities.clone() }
-        for aff in edges_list {
-            let u = aff.0
-            let v = aff.1
-            if u.to_u64() >= n_vals || v.to_u64() >= n_vals { continue }
-            if !allocable[u.to_u64()] || !allocable[v.to_u64()] { continue }
-            let ra = uf_find_val(mut parent, u)
-            let rb = uf_find_val(mut parent, v)
-            if ra == rb { continue }
-            if interf.contains(ra, rb) { continue }
-
-            // Never merge two differently pre-colored nodes; keep pre-colored node as root `ra`
-            let fa = fixed_reg[ra.to_u64()]
-            let fb = fixed_reg[rb.to_u64()]
-            if fa.is_some() && fb.is_some() { continue }
-            if fb.is_some() {
-                let tmp = ra
-                ra = rb
-                rb = tmp
-                fa = fb
-            }
-            if fa is .Some(fr) {
-                if fr.is_caller_saved() && crosses_call[rb.to_u64()] { continue }
-                if (fr is .Rdx) && crosses_div[rb.to_u64()] { continue }
-                let aux_m = val_aux_interf[rb.to_u64()]
-                let collides_aux = false
-                if aux_m != 0 {
-                    for pi in 0..pr.abi_params.len() {
-                        if pi < 64 && (aux_m & (1u64 << pi)) != 0 {
-                            if homes[pr.abi_params[pi].val.idx.to_u64()].aux == .Some(.Reg(fr)) {
-                                collides_aux = true
-                                break
-                            }
-                        }
-                    }
-                }
-                if collides_aux { continue }
-            }
-
-            let merged_call = crosses_call[ra.to_u64()] || crosses_call[rb.to_u64()]
-            let merged_div = crosses_div[ra.to_u64()] || crosses_div[rb.to_u64()]
-            let k_avail: u32 = if merged_call { 6 } else if merged_div { 11 } else { 12 }
-            let total_deg = interf.union_degree(ra, rb)
-            let can_merge = if total_deg < k_avail {
-                true
-            } else {
-                // Full Briggs check: count neighbors of (ra U rb) that themselves have deg >= k_avail
-                let high_deg: u32 = 0
-                for wi in 0..words {
-                    if high_deg >= k_avail { break }
-                    let uw = interf.word(ra, wi) | interf.word(rb, wi)
-                    while uw != 0 {
-                        let bit = ctz_u64(uw)
-                        let nb_v = (wi.to_u32() << 6) + bit
-                        if nb_v != ra && nb_v != rb {
-                            if interf.degree[nb_v.to_u64()] >= k_avail {
-                                high_deg += 1
-                            }
-                        }
-                        uw = uw & (uw - 1)
-                    }
-                }
-                high_deg < k_avail
-            }
-            if !can_merge { continue }
-
-            // Merge `rb` into `ra` and update symmetric interference adjacency
-            parent[rb.to_u64()] = ra
-            if preferred_reg[ra.to_u64()].is_none() && preferred_reg[rb.to_u64()].is_some() {
-                preferred_reg[ra.to_u64()] = preferred_reg[rb.to_u64()]
-            }
-            for wi in 0..words {
-                let bw = interf.word(rb, wi)
-                while bw != 0 {
-                    let bit = ctz_u64(bw)
-                    let w_id = (wi.to_u32() << 6) + bit
-                    if w_id != ra && w_id != rb {
-                        interf.clear_half(w_id, rb)
-                        interf.add(ra, w_id)
-                    }
-                    bw = bw & (bw - 1)
-                }
-            }
-            crosses_call[ra.to_u64()] = merged_call
-            crosses_div[ra.to_u64()] = merged_div
-            val_aux_interf[ra.to_u64()] = val_aux_interf[ra.to_u64()] | val_aux_interf[rb.to_u64()]
-            class_saved[ra.to_u64()] = class_saved[ra.to_u64()] || class_saved[rb.to_u64()]
-            class_bparam[ra.to_u64()] = class_bparam[ra.to_u64()] || class_bparam[rb.to_u64()]
-            class_size[ra.to_u64()] += class_size[rb.to_u64()]
-            class_non_copy[ra.to_u64()] = class_non_copy[ra.to_u64()] || class_non_copy[rb.to_u64()]
-            use_weight[ra.to_u64()] += use_weight[rb.to_u64()]
-        }
-    }
-
-    // 7. Priority-weighted graph coloring + biased coloring + reusable spill-slot coloring
-    let uncolored_reps: Vec<u32> = []
-    for vi in 0..n_vals {
-        let vid = vi.to_u32()
-        if allocable[vi] && parent[vi] == vid {
-            if fixed_reg[vi] is .Some(fr) {
-                homes[vi] = HomePair { primary: .Reg(fr), aux: .None }
-            } else {
-                uncolored_reps.push(vid)
-            }
-        }
-    }
-
-    // Sort reps by descending priority (loop-hot / high weight, then block params, then `saved`)
-    let nr = uncolored_reps.len()
-    for i in 1..nr {
-        let j = i
-        while j > 0 {
-            let a = uncolored_reps[j - 1].to_u64()
-            let b = uncolored_reps[j].to_u64()
-            let pa = use_weight[a] * 4 + (if class_bparam[a] { 2 } else { 0 }) + (if class_saved[a] { 1 } else { 0 })
-            let pb = use_weight[b] * 4 + (if class_bparam[b] { 2 } else { 0 }) + (if class_saved[b] { 1 } else { 0 })
-            if pb <= pa { break }
-            let tmp = uncolored_reps[j - 1]
-            uncolored_reps[j - 1] = uncolored_reps[j]
-            uncolored_reps[j] = tmp
-            j -= 1
-        }
-    }
-
-    // Build move-affinity and 2-address ALU-affinity neighbor maps for biased coloring hints
-    let hint_neighbors: Vec<Vec<u32>> = Vec.filled(n_vals, [])
-    for aff in move_affinities {
-        if aff.0.to_u64() < n_vals && aff.1.to_u64() < n_vals && allocable[aff.0.to_u64()] && allocable[aff.1.to_u64()] {
-            let ra = uf_find_val(mut parent, aff.0)
-            let rb = uf_find_val(mut parent, aff.1)
-            if ra != rb {
-                if !hint_neighbors[ra.to_u64()].contains(rb) { hint_neighbors[ra.to_u64()].push(rb) }
-                if !hint_neighbors[rb.to_u64()].contains(ra) { hint_neighbors[rb.to_u64()].push(ra) }
-            }
-        }
-    }
-    let alu_hint_neighbors: Vec<Vec<u32>> = Vec.filled(n_vals, [])
-    for aff in alu_affinities {
-        if aff.0.to_u64() < n_vals && aff.1.to_u64() < n_vals && allocable[aff.0.to_u64()] && allocable[aff.1.to_u64()] {
-            let ra = uf_find_val(mut parent, aff.0)
-            let rb = uf_find_val(mut parent, aff.1)
-            if ra != rb {
-                if !alu_hint_neighbors[ra.to_u64()].contains(rb) { alu_hint_neighbors[ra.to_u64()].push(rb) }
-                if !alu_hint_neighbors[rb.to_u64()].contains(ra) { alu_hint_neighbors[rb.to_u64()].push(ra) }
-            }
-        }
-    }
-
-    let spill_base: i64 = cur_frame.to_i64()
-    let max_spill_slots: u32 = 0
-    let rep_colored: Vec<bool> = Vec.filled(n_vals, false)
-    for vi in 0..n_vals {
-        if pre_placed[vi] || fixed_reg[vi].is_some() {
-            rep_colored[vi] = true
-        }
-    }
-
-    let leaf_pref_order: Vec<mallow.isa.MachReg> = [.R9, .R8, .Rcx, .Rdx, .Rsi, .Rdi, .Rbx, .R12, .R13, .R14, .R15, .Rbp]
-    let call_pref_order: Vec<mallow.isa.MachReg> = [.Rbx, .R12, .R13, .R14, .R15, .Rbp]
-    let caller_saved_mask: u16 = reg_bit_mask(.Rax) | reg_bit_mask(.Rcx) | reg_bit_mask(.Rdx)
-        | reg_bit_mask(.Rsi) | reg_bit_mask(.Rdi) | reg_bit_mask(.R8) | reg_bit_mask(.R9)
-        | reg_bit_mask(.R10) | reg_bit_mask(.R11)
-    let reserved_mask: u16 = reg_bit_mask(.Rax) | reg_bit_mask(.R10) | reg_bit_mask(.R11) | reg_bit_mask(.Rsp)
-
-    if fuel.is_some() { reserved_mask |= reg_bit_mask(.Rbp) }
-    for rep in uncolored_reps {
-        let ri = rep.to_u64()
-        let forbidden: u16 = reserved_mask
-        if crosses_call[ri] {
-            forbidden = forbidden | caller_saved_mask
-        }
-        if crosses_div[ri] {
-            forbidden = forbidden | reg_bit_mask(.Rdx)
-        }
-        let used_spills: Vec<u32> = []
-        for wi in 0..words {
-            let iw = interf.word(rep, wi)
-            while iw != 0 {
-                let bit = ctz_u64(iw)
-                let nb_raw = (wi.to_u32() << 6) + bit
-                let nb_rep = if allocable[nb_raw.to_u64()] { uf_find_val(mut parent, nb_raw) } else { nb_raw }
-                if rep_colored[nb_rep.to_u64()] {
-                    let nh = homes[nb_rep.to_u64()]
-                    match nh.primary {
-                        .Reg(r0) => forbidden = forbidden | reg_bit_mask(r0)
-                        .FrameSlot(off) => {
-                            if off >= spill_base {
-                                let sk = ((off - spill_base) / 8).to_u32()
-                                if !used_spills.contains(sk) { used_spills.push(sk) }
-                            }
-                        }
-                        .Xmm(_) | .CallerStack(_, _) | .ConstImm(_) => {}
-                    }
-                    if !fat_param_val[nb_rep.to_u64()] {
-                        if nh.aux is .Some(.Reg(r1)) {
-                            forbidden = forbidden | reg_bit_mask(r1)
-                        } else if nh.aux is .Some(.FrameSlot(off1)) {
-                            if off1 >= spill_base {
-                                let sk = ((off1 - spill_base) / 8).to_u32()
-                                if !used_spills.contains(sk) { used_spills.push(sk) }
-                            }
-                        }
-                    }
-                }
-                iw = iw & (iw - 1)
-            }
-        }
-        // Only forbid a fat-handle ABI param's `.aux` (`.len`) register when its `.len` is actually live!
-        let aux_m = val_aux_interf[ri]
-        if aux_m != 0 {
-            for pi in 0..pr.abi_params.len() {
-                if pi < 64 && (aux_m & (1u64 << pi)) != 0 {
-                    let p_vi = pr.abi_params[pi].val.idx.to_u64()
-                    if homes[p_vi].aux is .Some(.Reg(r1)) {
-                        forbidden = forbidden | reg_bit_mask(r1)
-                    } else if homes[p_vi].aux is .Some(.FrameSlot(off1)) {
-                        if off1 >= spill_base {
-                            let sk = ((off1 - spill_base) / 8).to_u32()
-                            if !used_spills.contains(sk) { used_spills.push(sk) }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Try biased hint color first (eliminates uncoalesced copies — and avoids spill-reg-spill ping-pong!)
-        let chosen_reg: Option<mallow.isa.MachReg> = .None
-        let hint_spill: Option<i64> = .None
-        let has_reg_hint = false
-        for hn in hint_neighbors[ri] {
-            let hr = uf_find_val(mut parent, hn)
-            if rep_colored[hr.to_u64()] {
-                match homes[hr.to_u64()].primary {
-                    .Reg(cand_r) => {
-                        has_reg_hint = true
-                        if chosen_reg.is_none() && (forbidden & reg_bit_mask(cand_r)) == 0 {
-                            chosen_reg = .Some(cand_r)
-                        }
-                    }
-                    .FrameSlot(off) => {
-                        if hint_spill.is_none() && off >= spill_base {
-                            let sk = ((off - spill_base) / 8).to_u32()
-                            if !used_spills.contains(sk) {
-                                hint_spill = .Some(off)
-                            }
-                        }
-                    }
-                    .Xmm(_) | .CallerStack(_, _) | .ConstImm(_) => {}
-                }
-            }
-        }
-        // If a pure-copy latch/phi ONLY connects to an already-spilled partner, share its spill slot (0 moves!)
-        if !class_non_copy[ri] && !has_reg_hint && hint_spill.is_some() {
-            if hint_spill is .Some(off) {
-                homes[ri] = HomePair { primary: .FrameSlot(off), aux: .None }
-                rep_colored[ri] = true
-                continue
-            }
-        }
-        // Try 2-address ALU affinity hints (reuses dead operand register in-place with 0 extra movs!)
-        if chosen_reg.is_none() {
-            for ahn in alu_hint_neighbors[ri] {
-                let hr = uf_find_val(mut parent, ahn)
-                if rep_colored[hr.to_u64()] {
-                    if homes[hr.to_u64()].primary is .Reg(cand_r) {
-                        if (forbidden & reg_bit_mask(cand_r)) == 0 {
-                            chosen_reg = .Some(cand_r)
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        // Try preferred `.len` register hint first (0-copy alias when free, without starving hotter inner loops!)
-        if chosen_reg.is_none() {
-            if preferred_reg[ri] is .Some(pr_r) {
-                if (forbidden & reg_bit_mask(pr_r)) == 0 {
-                    chosen_reg = .Some(pr_r)
-                }
-            }
-        }
-        if chosen_reg.is_none() {
-            if crosses_call[ri] || (has_calls && class_saved[ri]) {
-                for cand_r in call_pref_order {
-                    if (forbidden & reg_bit_mask(cand_r)) == 0 {
-                        chosen_reg = .Some(cand_r)
-                        break
-                    }
-                }
-            } else {
-                for cand_r in leaf_pref_order {
-                    if (forbidden & reg_bit_mask(cand_r)) == 0 {
-                        chosen_reg = .Some(cand_r)
-                        break
-                    }
-                }
-            }
-        }
-        if chosen_reg is .Some(r) {
-            homes[ri] = HomePair { primary: .Reg(r), aux: .None }
-        } else if class_size[ri] == 1 && remat_caller_stack[ri] is .Some((coff, cnorm)) {
-            // Rematerialize read-only CallerStack `.len` directly instead of duplicating into a local spill slot!
-            homes[ri] = HomePair { primary: .CallerStack(coff, cnorm), aux: .None }
-        } else if hint_spill is .Some(off) {
-            homes[ri] = HomePair { primary: .FrameSlot(off), aux: .None }
-        } else {
-            let sk: u32 = 0
-            while used_spills.contains(sk) {
-                sk += 1
-            }
-            if sk + 1 > max_spill_slots {
-                max_spill_slots = sk + 1
-            }
-            homes[ri] = HomePair { primary: .FrameSlot(spill_base + sk.to_i64() * 8), aux: .None }
-        }
-        rep_colored[ri] = true
-    }
-
-    // Propagate representative homes to all members of each coalesced equivalence class
-    for vi in 0..n_vals {
-        if allocable[vi] {
-            let r = uf_find_val(mut parent, vi.to_u32())
-            homes[vi] = homes[r.to_u64()]
-        }
-    }
-    cur_frame += max_spill_slots * 8
-    let spill_bytes: u32 = cur_frame - slots_end_frame + max_out_stack_bytes
-
-    // Collect every callee-saved register actually used anywhere in `homes`
+    let caller: Vec<mallow.isa.MachReg> = [.R9, .R8, .Rcx, .Rdx, .Rsi, .Rdi]
+    let callee: Vec<mallow.isa.MachReg> = [.Rbx, .R12, .R13, .R14, .R15]
+    if fuel.is_none() { callee.push(.Rbp) }
+    let used = x86_allocate_bank(idx, pr, false, caller.map { r => r.to_u8() }, callee.map { r => r.to_u8() },
+        param_entry_homes, has_raw_asm, cmp_vals, slice_idx_fold, store_only_cast, is_block_param, condition_uses, branches, out_edges, loop_depths,
+        mut dead_ops, mut homes, mut cur_frame)?
+    let spill_bytes = cur_frame - slots_end_frame + max_out_stack_bytes
     let saved_regs: Vec<mallow.isa.MachReg> = []
-    // Save the counter first so its restore is immediately before RET.
     if fuel.is_some() { saved_regs.push(.Rbp) }
-    let used_callee_mask: u16 = 0
-    for hp in homes {
-        if hp.primary is .Reg(r0) && r0.is_callee_saved() {
-            used_callee_mask = used_callee_mask | reg_bit_mask(r0)
-        }
-        if hp.aux is .Some(.Reg(r1)) && r1.is_callee_saved() {
-            used_callee_mask = used_callee_mask | reg_bit_mask(r1)
-        }
-    }
-    for cr in callee_pool {
-        if (used_callee_mask & reg_bit_mask(cr)) != 0 {
-            saved_regs.push(cr)
-        }
-    }
+    for r in callee { if used.contains(r.to_u8()) { saved_regs.push(r) } }
 
     // Align frame bytes so SysV64 call alignment `(saved * 8 + frame) % 16 == 8` holds for calls,
     // and leaf frame stays 16B-aligned (0 when empty).
@@ -2149,7 +1319,12 @@ priv fn lower_proc_x86(
         }
     }
 
+    let wipe_spills: Option<(u32, u32)> = if cur_frame > slots_end_frame && pr.is_export
+        && idx.proc_by_name.get_cloned(pr.name) is .Some(pi) && idx.procs[pi].params.any({ p => p.is_secret }) {
+        .Some((slots_end_frame, cur_frame))
+    } else { .None }
     let b = X86ProcBuilder {
+        wipe_spills
         reversed_views: reversed_views.clone()
         index: idx.clone()
         pr: pr.clone()
@@ -2198,19 +1373,20 @@ priv fn lower_proc_x86(
         }
     }
 
-    // Normalize ALL narrow register ABI params (`u8`/`u16`/`u32`/`i8`/`i16`/`i32`/`bool`)
-    // so dirty upper bits from C callers never leak, then relocate any ABI param whose
-    // allocated home differs from its entry register!
+    // A 32-bit register move can both relocate and zero-extend a
+    // parameter. Mark its destination so the width survives cycle breaking.
     let reloc_moves: Vec<(ValHome, ValHome)> = []
+    let zero_extend = 0u64
     for p in pr.abi_params {
-        if !p.ty.is_float() && p.loc is .Reg(ridx) {
-            if mallow.isa.sysv_arg_reg(ridx) is .Some(r0) {
-                emit_reg_narrow_norm(mut b, r0, narrow_norm_for_ty(p.ty))
-            }
-        }
         let vi = p.val.idx.to_u64()
         let eh = param_entry_homes[vi]
         let dh = b.homes[vi]
+        if eh.primary is .Reg(src) {
+            let norm = narrow_norm_for_ty(p.ty)
+            if norm is .ZextU32 && dh.primary is .Reg(dst) && dst != src {
+                zero_extend |= 1u64 << dst.to_u8().to_u64()
+            } else { emit_reg_narrow_norm(mut b, src, norm) }
+        }
         if eh.primary != dh.primary {
             reloc_moves.push((eh.primary, dh.primary))
         }
@@ -2220,7 +1396,7 @@ priv fn lower_proc_x86(
             }
         }
     }
-    emit_parallel_moves(mut b, move reloc_moves)
+    emit_parallel_moves(mut b, move reloc_moves, zero_extend)
 
     // 3b. For `export proc` with `requires` clauses, emit lightweight ABI-boundary guards
     // so external callers cannot violate memory safety and Lean `exportedEntry` certifies
@@ -2687,22 +1863,6 @@ priv fn param_loc_to_home(loc: mallow.ir.ParamLoc, norm: NarrowNorm) -> ValHome 
     }
 }
 
-priv fn sort_affinities_desc(mut items: Vec<(u32, u32, u64)>) {
-    let n = items.len()
-    for i in 1..n {
-        let j = i
-        while j > 0 {
-            if items[j].2 <= items[j - 1].2 {
-                break
-            }
-            let tmp = items[j - 1]
-            items[j - 1] = items[j]
-            items[j] = tmp
-            j -= 1
-        }
-    }
-}
-
 priv fn emit_caller_stack_load(mut b: X86ProcBuilder, dst: mallow.isa.MachReg, off: u32, norm: NarrowNorm) {
     match norm {
         .ZextU32 => {
@@ -2792,7 +1952,7 @@ priv fn emit_single_home_move(mut b: X86ProcBuilder, src: ValHome, dst: ValHome)
 
 /// Emit a set of simultaneous parallel moves `(src -> dst)` using `.Rax` for loads
 /// and `.R10` to break any register/slot permutation cycles cleanly.
-priv fn emit_parallel_moves(mut b: X86ProcBuilder, move raw_moves: Vec<(ValHome, ValHome)>) {
+priv fn emit_parallel_moves(mut b: X86ProcBuilder, move raw_moves: Vec<(ValHome, ValHome)>, zero_extend: u64 = 0) {
     let moves: Vec<(ValHome, ValHome)> = []
     for m in move raw_moves {
         if m.0 != m.1 {
@@ -2818,7 +1978,9 @@ priv fn emit_parallel_moves(mut b: X86ProcBuilder, move raw_moves: Vec<(ValHome,
         }
         if ready_idx is .Some(idx) {
             let m = moves[idx]
-            emit_single_home_move(mut b, m.0, m.1)
+            if m.0 is .Reg(src) && m.1 is .Reg(dst) && zero_extend & (1u64 << dst.to_u8().to_u64()) != 0 {
+                b.insns.push(.MovReg { w: .W32, dst, src })
+            } else { emit_single_home_move(mut b, m.0, m.1) }
             let kept: Vec<(ValHome, ValHome)> = []
             for k in 0..moves.len() {
                 if k != idx {
@@ -2855,6 +2017,16 @@ priv fn store_reg_to_home(mut b: X86ProcBuilder, src: mallow.isa.MachReg, home: 
 }
 
 priv fn emit_epilogue_and_ret(mut b: X86ProcBuilder) {
+    // Private allocator slots can hold confidential words. Declared slots
+    // and outgoing arguments remain subject to their own CT checks.
+    if b.wipe_spills is .Some((start, end)) {
+        b.insns.push(.MovImm { w: .W32, dst: .R11, imm: 0 })
+        let offset = start
+        while offset < end {
+            b.insns.push(.StackStore { reg: .R11, disp: offset.to_i64(), is_push: false })
+            offset += 8
+        }
+    }
     if b.frame_bytes > 0 {
         b.insns.push(.AdjRsp { delta: b.frame_bytes.to_i64() })
     }
@@ -3243,21 +2415,22 @@ priv fn int_to_fp(mut b: X86ProcBuilder, dbl: bool, w: mallow.isa.MachWidth,
 
 priv fn float_compare(mut b: X86ProcBuilder, dbl: bool, op: mallow.syntax.BinOp, home: ValHome,
     left: mallow.isa.MachVecOperand, right: mallow.isa.MachVecOperand) {
+    let result = home.reg_or(.Rax)
     let swap = op is .Lt | .Le
     sse(mut b, if dbl { .Ucomisd } else { .Ucomiss }, if swap { right } else { left }, if swap { left } else { right })
     // UCOMIS sets both CF and ZF on unordered. Above / above-or-equal
     // exclude unordered. For equality clear the result on carry, which
     // can only be set together with ZF for an unordered comparison.
     let cond: mallow.isa.MachCond = if op is .Eq | .Ne { .Eq } else if op is .Lt | .Gt { .GtU } else { .GeU }
-    b.insns.push(.MovImm { w: .W32, dst: .Rax, imm: 0 })
+    b.insns.push(.MovImm { w: .W32, dst: result, imm: 0 })
     b.insns.push(.MovImm { w: .W32, dst: .R10, imm: 1 })
-    b.insns.push(.CmovReg { cond, w: .W32, dst: .Rax, src: .R10 })
+    b.insns.push(.CmovReg { cond, w: .W32, dst: result, src: .R10 })
     if op is .Eq | .Ne {
         b.insns.push(.MovImm { w: .W32, dst: .R10, imm: 0 })
-        b.insns.push(.CmovReg { cond: .LtU, w: .W32, dst: .Rax, src: .R10 })
-        if op is .Ne { b.insns.push(.AluImm { op: .Xor, w: .W32, dst: .Rax, imm: 1 }) }
+        b.insns.push(.CmovReg { cond: .LtU, w: .W32, dst: result, src: .R10 })
+        if op is .Ne { b.insns.push(.AluImm { op: .Xor, w: .W32, dst: result, imm: 1 }) }
     }
-    store_reg_to_home(mut b, .Rax, home)
+    store_reg_to_home(mut b, result, home)
 }
 
 priv fn float_binary_x86(mut b: X86ProcBuilder, op: mallow.isa.MachSseOp, d: u32, l: u32, r: u32) {
@@ -3296,8 +2469,12 @@ priv fn float_cast_x86(mut b: X86ProcBuilder, d: u32, s: u32) {
     let tmp = b.fp_scratch[1]
     let aux = b.fp_scratch[0]
     if !from.is_float() {
-        load_home_into(mut b, sh, .Rax)
-        if from is .Prim(.U32) { b.insns.push(.MovReg { w: .W32, dst: .Rax, src: .Rax }) }
+        if from is .Prim(.U32) && sh is .Reg(r) {
+            b.insns.push(.MovReg { w: .W32, dst: .Rax, src: r })
+        } else {
+            load_home_into(mut b, sh, .Rax)
+            if from is .Prim(.U32) { emit_reg_narrow_norm(mut b, .Rax, .ZextU32) }
+        }
         int_to_fp(mut b, dbl, if from is .Prim(.I32) { .W32 } else { .W64 }, tmp, .Rax)
         if from is .Prim(.U64) {
             // For the high half convert (x >> 1) | (x & 1), retaining
@@ -3443,12 +2620,9 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 store_reg_to_home(mut b, r, dh.primary)
                 return
             }
-            emit_single_home_move(mut b, sh.primary, dh.primary)
-            if sh.aux is .Some(sa) {
-                if dh.aux is .Some(da) {
-                    emit_single_home_move(mut b, sa, da)
-                }
-            }
+            if sh.aux is .Some(sa) && dh.aux is .Some(da) {
+                emit_parallel_moves(mut b, [(sh.primary, dh.primary), (sa, da)])
+            } else { emit_single_home_move(mut b, sh.primary, dh.primary) }
         }
         .Select { dst, cond, true_val, false_val } => emit_select(mut b, dst.idx, cond.idx, true_val.idx, false_val.idx)
         .UnOp { dst, op: uop, operand } => {
@@ -3802,22 +2976,10 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             let bytes = std.num.max(elem_size, 1)
             let stride = if op is .LoadLe { .. } { 1 } else { bytes }
             let mem = x86_slice_mem(mut b, base.idx, index.idx, stride, width_from_bytes(bytes)?)
-            if b.pr.vals[d.to_u64()].ty is .Prim(.F32 | .F64) {
-                let dbl = b.pr.vals[d.to_u64()].ty is .Prim(.F64)
-                if bytes != (if dbl { 8 } else { 4 }) { fail X86LowerError { message: "invalid scalar float load width" } }
-                let v = if dh is .Xmm(x) { x } else { b.fp_scratch[1] }
-                let load: mallow.isa.MachVecLoadOp = if b.index.has_avx() { if dbl { .Vmovsd } else { .Vmovss } }
-                    else { if dbl { .Movsd } else { .Movss } }
-                b.insns.push(.VecLoad { op: load, aligned: false, dst: v, mem: mallow.isa.MachVecMem { addr: mem.addr, bytes: bytes.to_u8() } })
-                emit_single_home_move(mut b, .Xmm(v), dh)
-                return
-            }
             if (op is .LoadLe { .. }) && elem_size == 2 {
                 b.insns.push(.MovzxMem { dst_w: .W32, dst: dst_r, mem })
-            } else {
-                emit_typed_load(mut b, dst_r, move mem, is_signed_val(b.pr, d), d)
-            }
-            store_reg_to_home(mut b, dst_r, dh)
+                store_reg_to_home(mut b, dst_r, dh)
+            } else { emit_value_load(mut b, d, move mem)? }
         }
         .StoreSlice { base, index, val, elem_size } | .StoreLe { base, index, val, bytes: elem_size } => {
             let bytes = std.num.max(elem_size, 1)
@@ -3839,8 +3001,6 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
         .LoadPoolField { dst, pool, index, byte_index, layout_name, field, offset } => {
             let d = dst.idx
             let _ = b.val_const.remove(d)
-            let dh = b.homes[d.to_u64()].primary
-            let dst_r: mallow.isa.MachReg = dh.reg_or(.Rax)
             let esz = x86_pointee_size(b.index, layout_name)?
             let fsz: u32 = b.index.field_width(layout_name, field)
                 ?? mallow.ir.ir_type_size_align(b.index, b.pr.vals[d.to_u64()].ty).0
@@ -3851,8 +3011,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 addr: mallow.isa.MachAddress { base: .Some(br), index: .Some(ir), scale, disp: offset.to_i64(), global_rid: .None }
                 width: w
             }
-            emit_typed_load(mut b, dst_r, move mem, is_signed_val(b.pr, d), d)
-            store_reg_to_home(mut b, dst_r, dh)
+            emit_value_load(mut b, d, move mem)?
         }
         .StorePoolField { pool, index, byte_index, layout_name, field, offset, val } => {
             let esz = x86_pointee_size(b.index, layout_name)?
@@ -3879,7 +3038,6 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 }
                 return
             }
-            let dst_r: mallow.isa.MachReg = dh.reg_or(.Rax)
             let fsz: u32 = b.index.field_width(layout_name, field)
                 ?? mallow.ir.ir_type_size_align(b.index, b.pr.vals[d.to_u64()].ty).0
             let w = width_from_bytes(fsz)?
@@ -3888,8 +3046,7 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                 addr: mallow.isa.MachAddress { base: .Some(br), index: .None, scale: 1, disp: offset.to_i64(), global_rid: .None }
                 width: w
             }
-            emit_typed_load(mut b, dst_r, move mem, is_signed_val(b.pr, d), d)
-            store_reg_to_home(mut b, dst_r, dh)
+            emit_value_load(mut b, d, move mem)?
         }
         .StoreLayoutField { base, layout_name, field, offset, val } => {
             let fsz: u32 = b.index.field_width(layout_name, field)
@@ -3906,14 +3063,11 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
         .LoadLayoutArr { dst, base, layout_name, field, index, base_offset, elem_size } => {
             let d = dst.idx
             let _ = b.val_const.remove(d)
-            let dh = b.homes[d.to_u64()].primary
-            let dst_r: mallow.isa.MachReg = dh.reg_or(.Rax)
             let fsz = b.index.field_width(layout_name, field)
                 ?? mallow.ir.ir_type_size_align(b.index, b.pr.vals[d.to_u64()].ty).0
             let w = width_from_bytes(fsz)?
             let mem = layout_array_mem(mut b, base.idx, index.idx, base_offset, elem_size, w)
-            emit_typed_load(mut b, dst_r, move mem, is_signed_val(b.pr, d), d)
-            store_reg_to_home(mut b, dst_r, dh)
+            emit_value_load(mut b, d, move mem)?
         }
         .StoreLayoutArr { base, layout_name, field, index, base_offset, elem_size, val } => {
             let fsz = b.index.field_width(layout_name, field)
@@ -4200,8 +3354,15 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
                     emit_single_home_move(mut b, .Xmm(xmm(0)?), b.homes[dv.idx.to_u64()].primary)
                     return
                 }
-                emit_reg_narrow_norm(mut b, .Rax, narrow_norm_for_ty(ret_ty))
-                store_reg_to_home(mut b, .Rax, b.homes[dv.idx.to_u64()].primary)
+                let dest = b.homes[dv.idx.to_u64()].primary
+                let norm = narrow_norm_for_ty(ret_ty)
+                if norm is .ZextU32 && dest is .Reg(r) {
+                    // Moving the low word into its home also clears the high half.
+                    b.insns.push(.MovReg { w: .W32, dst: r, src: .Rax })
+                } else {
+                    emit_reg_narrow_norm(mut b, .Rax, norm)
+                    store_reg_to_home(mut b, .Rax, dest)
+                }
             }
         }
         .GpuSubmit { kernel, grid, args } => {
@@ -4895,6 +4056,25 @@ priv fn emit_scaled_index(
     // Arbitrary non-power-of-2 stride: emit `imul scratch, ir, stride` (records Lean `SCALED`!)
     b.insns.push(.ImulImm { w: .W64, dst: scratch, src: ir, imm: stride.to_i64() })
     scratch
+}
+
+// Keep scalar float loads in the XMM bank for slices, pools and fields.
+priv fn emit_value_load(mut b: X86ProcBuilder, d: u32, move mem: mallow.isa.MachMem) fails { X86LowerError } {
+    let dh = b.homes[d.to_u64()].primary
+    let bytes = mem.width.bytes()
+    if b.pr.vals[d.to_u64()].ty is .Prim(.F32 | .F64) {
+        let dbl = b.pr.vals[d.to_u64()].ty is .Prim(.F64)
+        if bytes != (if dbl { 8 } else { 4 }) { fail X86LowerError { message: "invalid scalar float load width" } }
+        let v = if dh is .Xmm(x) { x } else { b.fp_scratch[1] }
+        let load: mallow.isa.MachVecLoadOp = if b.index.has_avx() { if dbl { .Vmovsd } else { .Vmovss } }
+            else { if dbl { .Movsd } else { .Movss } }
+        b.insns.push(.VecLoad { op: load, aligned: false, dst: v, mem: mallow.isa.MachVecMem { addr: mem.addr, bytes: bytes.to_u8() } })
+        emit_single_home_move(mut b, .Xmm(v), dh)
+        return
+    }
+    let dst = dh.reg_or(.Rax)
+    emit_typed_load(mut b, dst, move mem, is_signed_val(b.pr, d), d)
+    store_reg_to_home(mut b, dst, dh)
 }
 
 priv fn emit_typed_load(

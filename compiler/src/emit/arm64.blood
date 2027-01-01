@@ -39,6 +39,8 @@ priv struct Arm64Builder {
     known: Map<u32, i64>
     needed: Vec<bool>
     exits: Vec<Vec<u64>>
+    redirect: Vec<u64> = []
+    next_block: u64 = 0
     reversed_views: Set<u64>
     label_seq: u32
     recording: bool
@@ -715,6 +717,7 @@ priv fn arm64_builder(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darwin: 
         fps: RegFlow.new(0)
         code: Arm64Code.new()
     }
+    for i in 0..pr.blocks.len() { b.redirect.push(i) }
     for ei in 0..pr.edges.len() { b.exits[pr.edges[ei].from.idx.to_u64()].push(ei) }
     b
 }
@@ -766,6 +769,7 @@ priv fn arm64_unsafe_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darw
     let addresses: Map<u32, str> = Map.new()
     let numbers: Map<u32, i64> = Map.new()
     for bi in 0..pr.blocks.len() {
+        b.next_block = bi + 1
         if bi > 0 { b.code.label(".L_${pr.name}_bb${bi}") }
         // False after an instruction that never falls through.
         let open = true
@@ -782,7 +786,7 @@ priv fn arm64_unsafe_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darw
                     let .Some(d) = arm64_named_register(pr, dst.idx) else { arm64_compiled_statement(mut b); continue }
                     if addresses.get_view(src.idx) is .Some(name) { arm64_global_addr(mut b, name, d) }
                     else if numbers.get_cloned(src.idx) is .Some(k) { emit_arm64_mov_imm(mut b, d, k) }
-                    else if arm64_named_register(pr, src.idx) is .Some(n) { b.code.push(.Mov { w: .W64, d, n }) }
+                    else if arm64_named_register(pr, src.idx) is .Some(n) { if d != n { b.code.push(.Mov { w: .W64, d, n }) } }
                     else { arm64_compiled_statement(mut b) }
                 }
                 .Return { value: .None } => if open { emit_arm64_epilogue_ret(mut b) }
@@ -790,7 +794,7 @@ priv fn arm64_unsafe_code(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, darw
             }
         }
         for ei in b.exits[bi].clone() {
-            if pr.edges[ei].kind is .Uncond | .Fallthrough { arm64_take_edge(mut b, bi, ei) } else { arm64_compiled_statement(mut b) }
+            if pr.edges[ei].kind is .Uncond | .Fallthrough { arm64_take_edge(mut b, ei) } else { arm64_compiled_statement(mut b) }
         }
     }
     b.code
@@ -862,6 +866,49 @@ priv fn arm64_prologue(mut b: Arm64Builder, record: bool) {
     }
 }
 
+// CFG-TV permits a zero-instruction edge only to a later source block.
+// Alias empty forward blocks to their successor. A loop latch still needs
+// a real branch, so put a single-entry latch next to its predecessor.
+priv fn arm64_layout(mut b: Arm64Builder) -> Vec<u64> {
+    let n = b.pr.blocks.len()
+    let order = b.redirect.clone()
+    if b.recording || b.pr.fuel_reg().is_some() || b.pr.has_unsafe_block
+        || b.pr.ops.any({ op => op is .InlineAsm { .. } }) { return order }
+    let stub: Vec<bool> = Vec.filled(n, false)
+    let i = n
+    while i > 1 {
+        i -= 1
+        if b.pr.blocks[i].op_len != 0 || b.exits[i].len() != 1 { continue }
+        let ei = b.exits[i][0]
+        let e = b.pr.edges[ei]
+        if !(e.kind is .Uncond | .Fallthrough) || !arm64_edge_moves(b, ei).is_empty() { continue }
+        let to = e.to.idx.to_u64()
+        if to > i { b.redirect[i] = b.redirect[to] }
+        else { stub[i] = true }
+    }
+    let incoming: Vec<u32> = Vec.filled(n, 0)
+    for e in b.pr.edges {
+        let from = e.from.idx.to_u64()
+        if b.redirect[from] == from { incoming[b.redirect[e.to.idx.to_u64()]] += 1 }
+    }
+    order.clear()
+    let placed: Vec<bool> = Vec.filled(n, false)
+    for bi in 0..n {
+        if placed[bi] || b.redirect[bi] != bi { continue }
+        order.push(bi)
+        if b.exits[bi].len() == 2 && b.exits[bi].any({ ei => !arm64_edge_moves(b, ei).is_empty() }) { continue }
+        for ei in b.exits[bi] {
+            let to = b.redirect[b.pr.edges[ei].to.idx.to_u64()]
+            if to > bi && stub[to] && incoming[to] == 1 {
+                order.push(to)
+                placed[to] = true
+                break
+            }
+        }
+    }
+    order
+}
+
 priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: Set<u64>) {
     let fuel = b.pr.fuel_reg()
     let exhaust = ".L_${b.pr.name}_exhaust"
@@ -870,9 +917,16 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
         b.code.push(.Mov { w: .W64, d: .X15, n: mallow.isa.aapcs64_arg_reg(r) ?? .Xzr })
     }
     arm64_prologue(mut b, !b.is_leaf)
-    for bi in 0..b.pr.blocks.len() {
+    let order = arm64_layout(mut b)
+    if !b.recording {
+        b.code.block_pc = Vec.filled(b.pr.blocks.len(), 0)
+        b.code.exit_pc = Vec.filled(b.pr.blocks.len(), 0)
+    }
+    for pos in 0..order.len() {
+        let bi = order[pos]
+        b.next_block = if pos + 1 < order.len() { order[pos+1] } else { b.pr.blocks.len() }
         if b.recording { arm64_record_block(mut b, bi) }
-        else { b.code.block_pc.push(if bi == 0 { 0 } else { b.code.insns.len().to_u32() }) }
+        else if bi != 0 { b.code.block_pc[bi] = b.code.insns.len().to_u32() }
         if bi == 0 {
             arm64_enter(mut b, params)
             if b.pr.is_export && !(b.pr.kind is .Unsafe) {
@@ -889,6 +943,23 @@ priv fn arm64_body(mut b: Arm64Builder, params: Vec<mallow.ir.IrParam>, elided: 
             charged = true
         }
         emit_arm64_block(mut b, bi, elided)
+    }
+    if !b.recording {
+        for i in 0..b.redirect.len() {
+            if b.redirect[i] != i {
+                let pc = b.code.block_pc[b.redirect[i]]
+                b.code.block_pc[i] = pc
+                b.code.exit_pc[i] = pc
+            }
+        }
+        // A fallthrough needs a CFG cut, but no assembler label.
+        if !b.pr.has_unsafe_block && !b.pr.ops.any({ op => op is .InlineAsm { .. } }) {
+            let used: Set<str> = Set.new()
+            for pc in b.code.targets.keys_view() {
+                if b.code.targets.get_cloned(pc) is .Some(name) { let _ = used.insert(name) }
+            }
+            b.code.labels = b.code.labels.filter { l => used.contains(l.1) }
+        }
     }
     if charged {
         b.code.label(exhaust)
@@ -1371,7 +1442,7 @@ priv fn emit_arm64_block(mut b: Arm64Builder, bi: u64, elided: Set<u64>) {
             emit_arm64_op(mut b, op)
         }
     }
-    if !b.recording { b.code.exit_pc.push(b.code.insns.len().to_u32()) }
+    if !b.recording { b.code.exit_pc[bi] = b.code.insns.len().to_u32() }
     emit_arm64_exit(mut b, bi)
 }
 
@@ -1423,7 +1494,7 @@ priv fn emit_arm64_exit(mut b: Arm64Builder, bi: u64) {
         }
     }
     let .Some((tei, cv)) = yes else {
-        if always is .Some(ei) { arm64_take_edge(mut b, bi, ei) }
+        if always is .Some(ei) { arm64_take_edge(mut b, ei) }
         return
     }
     let there = arm64_block_label(b, tei)
@@ -1439,30 +1510,36 @@ priv fn emit_arm64_exit(mut b: Arm64Builder, bi: u64) {
         arm64_record_edge(mut b, fei)
         return
     }
-    let t_next = b.pr.edges[tei].to.idx.to_u64() == bi + 1
+    let t_next = b.redirect[b.pr.edges[tei].to.idx.to_u64()] == b.next_block
     if arm64_edge_moves(b, tei).is_empty() && !(t_next && arm64_edge_moves(b, fei).is_empty()) {
         emit_arm64_cond_branch(mut b, cv, there, true)
-        arm64_take_edge(mut b, bi, fei)
+        arm64_take_edge(mut b, fei)
     } else if arm64_edge_moves(b, fei).is_empty() {
         emit_arm64_cond_branch(mut b, cv, arm64_block_label(b, fei), false)
-        arm64_take_edge(mut b, bi, tei)
+        arm64_take_edge(mut b, tei)
     } else {
         // Both edges move values. End with the one that can fall through.
         b.label_seq += 1
         let skip = ".L_${b.pr.name}_sk${b.label_seq}"
         emit_arm64_cond_branch(mut b, cv, skip, t_next)
-        arm64_take_edge(mut b, bi, if t_next { fei } else { tei })
+        arm64_take_edge(mut b, if t_next { fei } else { tei })
         b.code.label(skip)
-        arm64_take_edge(mut b, bi, if t_next { tei } else { fei })
+        arm64_take_edge(mut b, if t_next { tei } else { fei })
     }
 }
 
-priv fn arm64_block_label(b: Arm64Builder, ei: u64) -> str { ".L_${b.pr.name}_bb${b.pr.edges[ei].to.idx}" }
+priv fn arm64_block_label(b: Arm64Builder, ei: u64) -> str { ".L_${b.pr.name}_bb${b.redirect[b.pr.edges[ei].to.idx.to_u64()]}" }
 
-priv fn arm64_take_edge(mut b: Arm64Builder, bi: u64, ei: u64) {
+priv fn arm64_take_edge(mut b: Arm64Builder, ei: u64) {
     if b.recording { arm64_record_edge(mut b, ei); return }
     arm64_moves(mut b, arm64_edge_moves(b, ei))
-    if b.pr.edges[ei].to.idx.to_u64() != bi + 1 { b.code.jump(.B { delta: 0 }, arm64_block_label(b, ei)) }
+    let edge = b.pr.edges[ei]
+    let from = edge.from.idx.to_u64()
+    let to = edge.to.idx.to_u64()
+    // A forward alias can put a backward edge next to its target. The
+    // source cut must still take a machine step before returning to it.
+    let back = to <= from && from < b.code.block_pc.len() && b.code.block_pc[from].to_u64() == b.code.insns.len()
+    if back || b.redirect[to] != b.next_block { b.code.jump(.B { delta: 0 }, arm64_block_label(b, ei)) }
 }
 
 priv fn emit_arm64_cond_branch(mut b: Arm64Builder, cv: u32, target_lbl: str, want_true: bool) {
@@ -1873,7 +1950,8 @@ priv fn arm64_cast(mut b: Arm64Builder, dst: u32, src: u32, to_ty: mallow.ir.IrT
         } else {
             let iw: mallow.isa.Arm64Width = if to_ty is .Prim(.I32 | .U32) { .W32 } else { .W64 }
             b.code.push(.Fcvtz { w: src_w, iw, unsigned: !mallow.ir.is_signed_scalar(to_ty), d, n })
-            arm64_extend(mut b, d, d, to_ty)
+            // FCVTZU to Wd already clears the high half of Xd.
+            if !(to_ty is .Prim(.U32)) { arm64_extend(mut b, d, d, to_ty) }
         }
     } else if to_ty is .Prim(.Bool) {
         // Test the full source word before narrowing to bool.

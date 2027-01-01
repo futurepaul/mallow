@@ -15,13 +15,47 @@ def memory (store : Nat) :=
   let ir : Proc := ⟨[0,1],#[⟨[],[.const 2 0,.store 4 0 2 0 0 1],.ret none⟩]⟩
   checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,5,#[⟨0,abi ir.params⟩],#[]⟩
 
+-- A float load and calculation flow through a tee to a store. The same
+-- procedure returns an independent integer expression.
+def doubles (off : Nat) (op : Bin) :=
+  let f : Func := ⟨⟨[.i32,.i32],some .i32⟩,[.f64],
+    [.get 0,.get 0,.mem .loadD 0 none,.dconst 0,.float .w64 .add,.tee 2,
+     .mem .storeD off none,.get 0,.get 1,.bin .w32 op,.ret,.end]⟩
+  let ir : Proc := ⟨[0,1],#[⟨[],[.const 2 0,.load 3 8 false 0 2 0 0,
+    .call (some 4) (floatTag .w64 .add) [3,2],.store 8 0 2 0 0 4,
+    .binop 5 (.bin .w32 .add) 0 1],.ret (some 5)⟩]⟩
+  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
+
+def floatBranch (cmp : FBin) :=
+  let f : Func := ⟨⟨[.f32,.i32,.i32],some .i32⟩,[],
+    [.get 0,.fconst 0,.float .w32 cmp,.ifThen,.get 1,.ret,.otherwise,.get 2,.ret,.end,.end]⟩
+  let ir : Proc := ⟨[0,1,2],#[
+    ⟨[],[.const 3 0,.call (some 4) (floatTag .w32 .lt) [0,3]],.condBr 4 ⟨1,[]⟩ ⟨2,[]⟩⟩,
+    ⟨[],[],.ret (some 1)⟩,⟨[],[],.ret (some 2)⟩]⟩
+  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir
+    ⟨0,f.code.length,#[⟨0,abi ir.params⟩,⟨4,[(1,.reg 1)]⟩,⟨7,[(2,.reg 2)]⟩],#[]⟩
+
+def castPair (signed : Bool) :=
+  let f : Func := ⟨⟨[.i64],some .i64⟩,[],
+    [.get 0,.unary (.convert .w64 .w64 true),.unary (.sat .w64 .w64 signed),.ret,.end]⟩
+  let ir : Proc := ⟨[0],#[⟨[],[.call (some 1) (unaryTag (.convert .w64 .w64 true)) [0],
+    .call (some 2) (unaryTag (.sat .w64 .w64 true)) [1]],.ret (some 2)⟩]⟩
+  checkWasmCfgTv ⟨1,[f],[],[]⟩ f ir ⟨0,f.code.length,#[⟨0,abi ir.params⟩],#[]⟩
+
 set_option maxRecDepth 8192
-set_option maxHeartbeats 2000000
 theorem accepts_add : scalar .add 1 = true := by decide +kernel
 theorem rejects_sub : scalar .sub 1 = false := by decide +kernel
 theorem rejects_local : scalar .add 0 = false := by decide +kernel
 theorem accepts_store : memory 1 = true := by decide +kernel
 theorem rejects_store : memory 0 = false := by decide +kernel
+
+theorem accepts_doubles : doubles 0 .add = true := by decide +kernel
+theorem rejects_double_offset : doubles 8 .add = false := by decide +kernel
+theorem rejects_double_integer_op : doubles 0 .sub = false := by decide +kernel
+theorem accepts_float_branch : floatBranch .lt = true := by decide +kernel
+theorem rejects_float_branch : floatBranch .ge = false := by decide +kernel
+theorem accepts_cast_pair : castPair true = true := by decide +kernel
+theorem rejects_cast_sign : castPair false = false := by decide +kernel
 
 end MallowCert.Wasm.Cfg.Audit
 

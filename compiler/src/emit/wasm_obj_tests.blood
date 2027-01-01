@@ -556,13 +556,20 @@ test "wasm32 source policy, certificate, guarded memory and division, exact byte
             wasm_cfg_check(pair.0, artifact)
             let cfg = artifact.cfg
             if pair.0 == "suite" {
-                assert cfg.checked_procs == 9 && cfg.skipped_procs == 4
-                for proc_name in ["sum_window", "read_word", "scalar", "choose", "quotient", "remainder", "lookup", "copy_word", "call_scalar"] {
+                assert cfg.checked_procs == 12 && cfg.skipped == [("frame", "local storage or view")]
+                for proc_name in ["sum_window", "read_word", "scalar", "choose", "fp_math", "truncate32", "truncate64", "quotient", "remainder", "lookup", "copy_word", "call_scalar"] {
                     assert cfg.coverage.checked.contains(proc_name)
                 }
             }
             if pair.0 == "simd" { assert cfg.skipped == [("twice", "vector instructions")] }
-            if pair.0 == "floats" { assert cfg.checked_procs == 0 && cfg.skipped.all({ e => e.1 == "floating point" }) }
+            if pair.0 == "floats" { assert cfg.checked_procs == 58 && cfg.skipped_procs == 0 }
+            if pair.0 == "calls" {
+                assert cfg.checked_procs == 8 && cfg.skipped_procs == 2
+                for proc_name in ["transfer_box", "fields", "transfer_pool"] {
+                    assert cfg.coverage.checked.contains(proc_name)
+                }
+            }
+            if pair.0 == "raytracer" { assert cfg.checked_procs == 22 && cfg.skipped_procs == 2 }
             if pair.0 == "find_byte" {
                 let changed = bytes.clone()
                 changed[0] ^= 1
@@ -753,7 +760,17 @@ test "wasm32 CFG-TV rejects safety-certified changes to scalar values, branches,
         let branch = "export proc probe(a:u32,b:u32)->u32 { if a < b { return a; } return b; }"
         let store = "layout Cell { x:u32, } export proc probe(c:mut ptr<Cell>,a:u32,b:u32) { c.x = a; }"
         let call = "proc id(a:u32)->u32 { return a; } proc other(a:u32)->u32 { return a + 1; } export proc probe(a:u32,b:u32)->u32 { return id(a); }"
+        let doubles = "layout Triple { x:f64, y:f64, z:f64, } export proc probe(t:mut ptr<Triple>, x:f64) { t.y = x; }"
+        let mixed = "export proc probe(a:u32,b:u32,x:f64)->u32 { if x < 0.0 { return a + b; } return a; }"
+        let fp_call = "proc take(x:f64,a:u32)->u32 { return a + u32(x); } export proc probe(x:f64,a:u32,b:u32)->u32 { return take(x,a); }"
         let cases: Vec<(str, str, Vec<u8>, u64, u8)> = [
+            ("f64.store offset", doubles, [0x20,0,0x41,8,0x6a,0x20,1,0x01,0x21], 3, 16)
+            ("integer add in f64 branch", mixed.clone(), [0x20,0,0x20,1,0x6a], 4, 0x6b)
+            ("integer guard in f64 branch", mixed, [0x41,0,0x47,0x04,0x40], 2, 0x46)
+            ("f64 arithmetic", "export proc probe(x:f64,y:f64)->f64 { return x + y; }", [0x20,0,0x20,1,0xa0], 4, 0xa1)
+            ("f64 comparison", "export proc probe(x:f64,y:f64)->bool { return x < y; }", [0x20,0,0x20,1,0x63], 4, 0x66)
+            ("f64 conversion signedness", "export proc probe(x:f64)->i64 { return i64(x); }", [0x20,0,0xfc,6], 3, 7)
+            ("integer argument after f64", fp_call, [0x20,0,0x20,1,0x10,0], 3, 2)
             ("add to sub", add.clone(), [0x20,0,0x20,1,0x6a], 4, 0x6b)
             ("local index", add.clone(), [0x20,0,0x20,1,0x6a], 3, 0)
             ("inverted condition", branch.clone(), [0x41,0,0x47,0x04,0x40], 2, 0x46)
@@ -831,5 +848,39 @@ test "wasm32 CFG-TV compares scalar ABI conversions, layout arrays and loop-carr
             bad[off] = 255
             assert mallow.verify.check_wasm_cfg_tv_inproc(bad, a.policy, a.cert, a.wasm) is .ParseError
         }
+    }
+}
+
+test "wasm32 CFG-TV compares opaque floats through slices, casts, branches, calls and loops" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target wasm32;
+            proc adjust(x:f64, n:i64, y:f32)->f64 {
+                if x < f64(y) { return x + f64(n); }
+                return x - f64(n);
+            }
+            export proc update(a:mut slice<f32>, b:mut slice<f64>, n:i64)->i64 {
+                if a.len > 0 && b.len > 0 {
+                    a[0] = a[0] * 2.0;
+                    b[0] = adjust(b[0], n, a[0]);
+                    return i64(b[0]) + n;
+                }
+                return n;
+            }
+            export proc sum(xs:slice<f32>, bias:f64)->f64 {
+                for i in 0..xs.len { bias = bias + f64(xs[i]); }
+                return bias;
+            }
+            """
+        let ir = link_module(src)
+        assert mallow.verify.verify_module(ir, mallow.verify.VerifyConfig.default()).diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(ir) else { assert false; return }
+        wasm_cfg_check("opaque floats", a)
+        assert a.cfg.checked_procs == 3 && a.cfg.skipped_procs == 0
+
+        let audio = link_module(std.sys.Fs.read_text("../pkg/audio/audio_base.mlw")?)
+        let .Ok(kernels) = emit_wasm_artifact(audio) else { assert false; return }
+        wasm_cfg_check("audio_base", kernels)
+        assert kernels.cfg.checked_procs == 5 && kernels.cfg.skipped_procs == 0
     }
 }

@@ -1,0 +1,160 @@
+namespace mallow.emit
+
+/// Static counts in a GAS listing. One instruction counts once even if it
+/// transfers a pair of registers or belongs to several nested loops.
+@derive(Copy, Eq, Show)
+pub struct AsmCounts {
+    pub insns: u64 = 0
+    pub stack_ops: u64 = 0
+    pub loop_stack_ops: u64 = 0
+    pub self_moves: u64 = 0
+    pub trampolines: u64 = 0
+    pub fallthrough_jumps: u64 = 0
+}
+
+pub struct AsmProcStats {
+    pub name: str
+    pub counts: AsmCounts
+}
+
+pub struct AsmStats {
+    pub target: mallow.syntax.TargetArch
+    pub total: AsmCounts = AsmCounts {}
+    pub procs: Vec<AsmProcStats> = []
+}
+
+priv struct ProcScan {
+    name: str = ""
+    counts: AsmCounts = AsmCounts {}
+    labels: Map<str, u64> = Map.new()
+    labelled: bool = false
+    jump: str = ""
+    stack: Vec<bool> = []
+    ends: Vec<u64> = []
+}
+
+priv fn ProcScan.finish(p: ProcScan, mut report: AsmStats) {
+    if p.name.is_empty() { return }
+    let c = p.counts
+    // As in scripts/corpus_ledger.py, sweep the union of backward-branch
+    // spans. Each header records the furthest (exclusive) end seen so far.
+    let end = 0u64
+    for pc in 0..c.insns {
+        end = std.num.max(end, p.ends[pc])
+        if pc < end && p.stack[pc] { c.loop_stack_ops += 1 }
+    }
+    report.total.insns += c.insns
+    report.total.stack_ops += c.stack_ops
+    report.total.loop_stack_ops += c.loop_stack_ops
+    report.total.self_moves += c.self_moves
+    report.total.trampolines += c.trampolines
+    report.total.fallthrough_jumps += c.fallthrough_jumps
+    report.procs.push(AsmProcStats { name: p.name.clone(), counts: c })
+}
+
+priv fn stack_access(op: str, args: str, x86: bool) -> bool {
+    if x86 {
+        if op == "push" || op == "pop" || op == "pushq" || op == "popq" { return true }
+        if op == "lea" || op == "leaq" || op == "leal" { return false }
+        if args.contains("(%rsp") || args.contains("(%rbp") { return true }
+    }
+    let .Ok(at) = (try args.find("[")) else { return false }
+    let addr = args[at + 1..].trim()
+    if !x86 {
+        return addr.starts_with("sp,") || addr.starts_with("sp]") || addr.starts_with("x29,") || addr.starts_with("x29]")
+    }
+    // Intel syntax may put the frame register after an index or displacement.
+    for term in addr.split("]")[0].replace("-", "+").split("+") {
+        let reg = term.split("*")[0].trim()
+        if reg == "rsp" || reg == "rbp" { return true }
+    }
+    false
+}
+
+priv fn self_move(op: str, args: str, x86: bool) -> bool {
+    if op != "mov" && !(x86 && (op == "movq" || op == "movl" || op == "movw" || op == "movb")) { return false }
+    let pair = args.split(",")
+    if pair.len() != 2 || pair[0].trim() != pair[1].trim() { return false }
+    let reg = pair[0].trim()
+    if !x86 { return mallow.isa.parse_arm64_gpr(reg).is_some() || mallow.isa.is_arm64_vec_reg(reg) }
+    let name = if reg.starts_with("%") { reg[1..].trim() } else { reg }
+    mallow.isa.parse_gpr(name).is_some() || mallow.isa.is_xmm_reg(name) || mallow.isa.is_ymm_reg(name) || mallow.isa.is_zmm_reg(name)
+}
+
+priv fn ProcScan.instruction(mut p: ProcScan, op: str, args: str, x86: bool) {
+    let stack = stack_access(op, args, x86)
+    p.stack.push(stack)
+    p.ends.push(0)
+    p.counts.insns += 1
+    if stack { p.counts.stack_ops += 1 }
+    if self_move(op, args, x86) { p.counts.self_moves += 1 }
+
+    let unconditional = if x86 { op == "jmp" || op == "jmpq" } else { op == "b" }
+    let branch = if x86 { op.starts_with("j") || op.starts_with("loop") }
+        else { op == "b" || op.starts_with("b.") || op == "cbz" || op == "cbnz" || op == "tbz" || op == "tbnz" }
+    p.jump = ""
+    if branch {
+        let fields = args.split(",")
+        let dest = fields[fields.len() - 1].trim()
+        if p.labels.get_cloned(dest) is .Some(start) { p.ends[start] = p.counts.insns }
+        if unconditional {
+            if p.labelled { p.counts.trampolines += 1 }
+            p.jump = dest
+        }
+    }
+    p.labelled = false
+}
+
+/// Resolve standalone GAS labels inside each .type/.size pair. As in the
+/// corpus ledger, the inline numeric label in x86 stack zeroing ("1: dec"
+/// followed later by "jnz 1b") does not open a loop span.
+pub fn analyze_asm_stats(assembly: str, target: mallow.syntax.TargetArch) -> AsmStats {
+    let report = AsmStats { target }
+    let x86 = target is .X86_64
+    let comment = if x86 { "#" } else { "//" }
+    let in_text = false
+    let p = ProcScan {}
+    for raw in assembly.lines() {
+        let cut = raw.find(comment) ?? raw.len()
+        let line = raw[..cut].trim()
+        if line.is_empty() { continue }
+        let (op, args) = raw_word(line)
+        if op == ".text" || op == ".section" || op == ".data" || op == ".bss" || op == ".rodata" {
+            p.finish(mut report)
+            p = ProcScan {}
+            in_text = op == ".text" || (op == ".section" && args.starts_with(".text"))
+            continue
+        }
+        if !in_text { continue }
+        if op == ".type" || op == ".size" || op == ".globl" || op == ".global" {
+            p.finish(mut report)
+            p = ProcScan {}
+        } else if line.ends_with(":") {
+            let name = line[..line.len() - 1].trim()
+            if p.name.is_empty() { p.name = name.clone() }
+            if p.jump == name { p.counts.fallthrough_jumps += 1; p.jump = "" }
+            p.labels.insert(move name, p.counts.insns)
+            p.labelled = true
+        } else if !line.starts_with(".") && !p.name.is_empty() {
+            p.instruction(op, args, x86)
+        }
+    }
+    p.finish(mut report)
+    report.procs.sort_by { a, b =>
+        b.counts.loop_stack_ops.cmp(a.counts.loop_stack_ops).then(b.counts.insns.cmp(a.counts.insns)).then(a.name.cmp(b.name))
+    }
+    report
+}
+
+priv fn AsmCounts.describe(c: AsmCounts, loop_label: str) -> str {
+    "${c.insns} insns, ${c.loop_stack_ops} $loop_label, ${c.self_moves} self-moves, ${c.trampolines} trampolines, ${c.fallthrough_jumps} fallthroughs, ${c.stack_ops} stack-ops"
+}
+
+pub fn AsmStats.summary(r: AsmStats) -> str {
+    let out = "emit-stats (${r.target.name()}): ${r.procs.len()} procs, ${r.total.describe("loop-stack-ops")}"
+    for i in 0..std.num.min(r.procs.len(), 10) {
+        let p = r.procs[i]
+        out.push("\n  proc '${p.name}': ${p.counts.describe("loop-stack")}")
+    }
+    out
+}

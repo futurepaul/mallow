@@ -192,7 +192,9 @@ priv fn SourceParam.cpu_memory(p: SourceParam) -> Option<SourceRegion> {
     if p.memory is .Some(r) && r.shape != .Buffer { .Some(r) } else { .None }
 }
 
-priv fn wire_flag(mut out: Vec<u8>, set: bool) { out.push(if set { 1 } else { 0 }) }
+priv fn wire_flag(mut out: Vec<u8>, set: bool) {
+    out.push(if set { POLICY_FLAG_ON } else { POLICY_FLAG_OFF })
+}
 
 priv fn wire_text(mut out: Vec<u8>, text: str) {
     for i in 0..text.len() { out.push(text.byte(i)) }
@@ -222,16 +224,16 @@ priv struct X86Slot {
 
 priv fn x86_cap(mut out: Vec<u8>, cap: X86Cap) {
     match cap {
-        .Scalar => out.push(0)
+        .Scalar => out.push(MWP1_SCALAR)
         .Ptr { rid, size, writable } => {
-            out.push(2)
+            out.push(MWP1_PTR)
             out.push_u32_le(rid)
             out.push_u32_le(size)
             wire_flag(mut out, writable)
-            out.push_u32_le(0)
+            out.push_u32_le(MWP1_NO_FIELDS)
         }
         .Slice { rid, length, stride, writable } => {
-            out.push(3)
+            out.push(MWP1_SLICE)
             out.push_u32_le(rid)
             out.push_u32_le(length)
             out.push_u32_le(stride)
@@ -242,15 +244,16 @@ priv fn x86_cap(mut out: Vec<u8>, cap: X86Cap) {
 
 // Argument regions are numbered from `first`. False on an unresolved extent.
 priv fn x86_entry(mut out: Vec<u8>, pr: SourceProc, first: u32) -> bool {
-    let regs: Vec<X86Cap> = Vec.filled(6, .Scalar)
+    let regs: Vec<X86Cap> = Vec.filled(MWP1_ARG_REGS.to_u64(), .Scalar)
     let slots: Vec<X86Slot> = []
     let rid = first
-    // Canonical Lean entry value IDs for rdi, rsi, rdx, rcx, r8, r9.
-    let ids: Vec<u32> = [5, 4, 3, 2, 8, 9]
     for p in pr.params {
         let length: u32 = match p.aux_loc {
-            .Some(.Reg(i)) => ids[i.to_u64()]
-            .Some(.StackArg(off)) => 16 + off / 8
+            .Some(.Reg(i)) => {
+                let .Some(reg) = mallow.isa.sysv_arg_reg(i) else { return false }
+                reg.to_u8().to_u32()
+            }
+            .Some(.StackArg(off)) => MWP1_STACK_ID + off / MWP1_WORD_BYTES
             .None => 0
         }
         let cap: X86Cap = if p.cpu_memory() is .Some(r) {
@@ -274,8 +277,8 @@ priv fn x86_entry(mut out: Vec<u8>, pr: SourceProc, first: u32) -> bool {
     for cap in regs { x86_cap(mut out, cap) }
     out.push_u32_le(slots.len().to_u32())
     for slot in slots {
-        out.push_u64_le(8 + slot.offset.to_u64())
-        out.push_u32_le(16 + slot.offset / 8)
+        out.push_u64_le(MWP1_WORD_BYTES.to_u64() + slot.offset.to_u64())
+        out.push_u32_le(MWP1_STACK_ID + slot.offset / MWP1_WORD_BYTES)
         x86_cap(mut out, slot.cap)
         wire_flag(mut out, slot.narrow)
     }
@@ -309,7 +312,7 @@ pub fn encode_x86_policy(p: SourcePolicy) -> Vec<u8> {
         if pr.module == 0 { count += 1 }
     }
     let out: Vec<u8> = []
-    out.push_u32_le(mallow.isa.POLICY_WIRE_MAGIC)
+    out.push_u32_le(MWP1_MAGIC)
     out.push_u64_le(mallow.isa.CERT_SCHEMA_FINGERPRINT)
     out.push_u32_le(count)
     for pr in p.procs {
@@ -335,7 +338,7 @@ pub fn encode_x86_policy(p: SourcePolicy) -> Vec<u8> {
         out.push_u32_le(g.size)
         wire_flag(mut out, g.writable)
         out.push_u32_le(g.align)
-        out.push_u32_le(0)
+        out.push_u32_le(MWP1_NO_FIELDS)
         wire_flag(mut out, g.exported)
         // Private names of different modules may be equal.
         wire_name32(mut out, if g.exported || !linked { g.name.clone() } else { "m${g.module}.${g.name}" })
@@ -359,9 +362,9 @@ priv fn x86_budgets(mut rows: Vec<(str, u8)>, ir: mallow.ir.IrModule, part: u64,
 priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool) -> Vec<u8> {
     let base = encode_x86_policy(p)
     if base.is_empty() || (!hermetic && rows.is_empty()) { return base }
-    let out = base.slice(0, 12)
-    out.push_u32_le(std.u32.MAX)
-    out.push(1)
+    let out = base.slice(0, MWP1_HEADER_BYTES.to_u64())
+    out.push_u32_le(MWP1_GUEST_MARKER)
+    out.push(MWP1_GUEST_VERSION)
     wire_flag(mut out, hermetic)
     wire_flag(mut out, p.procs.any({ pr => pr.kind is .Unsafe || pr.has_unsafe }))
     out.push_u32_le(rows.len().to_u32())
@@ -369,7 +372,7 @@ priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool) 
         wire_name32(mut out, name)
         out.push(reg)
     }
-    out.append_move(base.slice(12, base.len()))
+    out.append_move(base.slice(MWP1_HEADER_BYTES.to_u64(), base.len()))
     out
 }
 
@@ -423,7 +426,8 @@ priv fn x86_protected_policy(p: SourcePolicy, move base: Vec<u8>, masks: Map<str
         if ct is .None && concurrent is .None { continue }
         let secret = ct ?? 0
         let volatile = concurrent ?? 0
-        if pr.params.len() > 64 || (pr.params.len() < 64 && ((secret | volatile) >> pr.params.len()) != 0) {
+        let limit = POLICY_MASK_BITS.to_u64()
+        if pr.params.len() > limit || (pr.params.len() < limit && ((secret | volatile) >> pr.params.len()) != 0) {
             fail mallow.emit.ElfEmitError { message: "invalid x86 parameter mask for '${pr.name}'" }
         }
         let bits = 0u64
@@ -440,10 +444,10 @@ priv fn x86_protected_policy(p: SourcePolicy, move base: Vec<u8>, masks: Map<str
             }
             if memory { rid += 1 }
             if secret & (1u64 << j) == 0 { continue }
-            let bit = if memory { 16u64 } else {
+            let bit = if memory { MWP1_MEMORY_BIT.to_u64() } else {
                 match param.loc {
-                    .StackArg(_) => 17u64
-                    .Reg(r) => if param.ty.is_float() { 32u64 + r.to_u64() } else {
+                    .StackArg(_) => MWP1_STACK_BIT.to_u64()
+                    .Reg(r) => if param.ty.is_float() { MWP1_VECTOR_BIT.to_u64() + r.to_u64() } else {
                         let .Some(reg) = mallow.isa.sysv_arg_reg(r) else {
                             fail mallow.emit.ElfEmitError { message: "invalid SysV register" }
                         }
@@ -467,11 +471,11 @@ priv fn x86_protected_policy(p: SourcePolicy, move base: Vec<u8>, masks: Map<str
     if used != masks.len() + shared.len() {
         fail mallow.emit.ElfEmitError { message: "unknown x86 protected export" }
     }
-    let out = base.slice(0, 12)
-    out.push_u32_le(0xfffffffe)
+    let out = base.slice(0, MWP1_HEADER_BYTES.to_u64())
+    out.push_u32_le(MWP1_PROTECTED_MARKER)
     out.push_u32_le(count)
     out.append_move(move rows)
-    out.append_move(base.slice(12, base.len()))
+    out.append_move(base.slice(MWP1_HEADER_BYTES.to_u64(), base.len()))
     out
 }
 
@@ -502,7 +506,7 @@ pub fn public_policy_wire(ir: mallow.ir.IrModule, hermetic: bool = false,
 // ---- AArch64: A6P1 module form ----
 
 priv fn wire_name16(mut out: Vec<u8>, name: str) -> bool {
-    if name.is_empty() || name.len() > 65535 || name.contains("\0") { return false }
+    if name.is_empty() || name.len() > A6P1_MAX_NAME.to_u64() || name.contains("\0") { return false }
     out.push_u16_le(name.len().to_u16())
     wire_text(mut out, name)
     true
@@ -523,7 +527,7 @@ priv fn SourcePolicy.stack_budgets(p: SourcePolicy) -> Map<str, u32> {
                 else { break false }
             } else { true }
             if ready {
-                budgets.insert(pr.name.clone(), depth + 4096)
+                budgets.insert(pr.name.clone(), depth + A6P1_STACK_BUDGET)
                 changed = true
             }
         }
@@ -536,8 +540,12 @@ priv fn SourcePolicy.stack_budgets(p: SourcePolicy) -> Map<str, u32> {
 // 128 + k names the caller word at byte 8k. 255 is reserved for a missing count.
 priv fn arm64_grant_loc(loc: mallow.ir.ParamLoc) -> Option<u8> {
     match loc {
-        .Reg(r) => if r < 8 { .Some(r) } else { .None }
-        .StackArg(off) => if off % 8 == 0 && off < 960 { .Some((128 + off / 8).to_u8()) } else { .None }
+        .Reg(r) => if r < A6P1_ARG_REGS { .Some(r) } else { .None }
+        .StackArg(off) => {
+            let word = A6P1_WIDTH64.to_u32()
+            let tag = A6P1_STACK_BASE.to_u32() + off / word
+            if off % word == 0 && tag < A6P1_STACK_END.to_u32() { .Some(tag.to_u8()) } else { .None }
+        }
     }
 }
 
@@ -545,7 +553,7 @@ priv fn arm64_grant_loc(loc: mallow.ir.ParamLoc) -> Option<u8> {
 // natural size and alignment for Apple. Lowering has no say in it.
 priv fn arm64_caller_word(loc: mallow.ir.ParamLoc, bytes: u32, macho: bool, mut end: u32) -> mallow.ir.ParamLoc {
     if !(loc is .StackArg(_)) { return loc }
-    let size = if macho { bytes } else { 8u32 }
+    let size = if macho { bytes } else { A6P1_WIDTH64.to_u32() }
     let off = (end + size - 1) / size * size
     end = off + size
     .StackArg(off)
@@ -558,14 +566,20 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
     if !(p.target is .Arm64) { return .Err("A6P1 requires target arm64") }
     let count = p.procs.filter({ pr => !(pr.kind is .Gpu) }).len()
     let exported = p.procs.any { pr => pr.exported && !(pr.kind is .Gpu) }
-    if !exported || count + p.globals.len() >= 0x1000000 || p.modules.is_empty() || frames.len() != p.procs.len() {
+    let symbols = count + p.globals.len()
+    if !exported || symbols >= A6P1_SYMBOL_LIMIT.to_u64() || p.modules.is_empty() || frames.len() != p.procs.len() {
         return .Err("invalid A6P1 module")
     }
     let budgets = p.stack_budgets()
     let out: Vec<u8> = []
-    wire_text(mut out, "A6P1")
-    let wide = count + p.globals.len() > 255
-    out.push(if wide { if macho { 5 } else { 4 } } else if macho { 3 } else { 2 })
+    out.push_u32_le(A6P1_MAGIC)
+    let wide = symbols > A6P1_MAX_NARROW.to_u64()
+    out.push(match (wide, macho) {
+        (false, false) => A6P1_MODULE_ELF
+        (false, true) => A6P1_MODULE_MACHO
+        (true, false) => A6P1_WIDE_ELF
+        (true, true) => A6P1_WIDE_MACHO
+    })
     if wide { out.push_u32_le(count.to_u32()) } else { out.push(count.to_u8()) }
     for i in 0..p.procs.len() {
         let pr = p.procs[i]
@@ -579,26 +593,29 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
         let stack_args: Vec<u8> = []
         let end = 0u32
         for arg in pr.params {
-            let width: u32 = match mallow.ir.scalar_prim(arg.ty) {
-                .Some(.U8 | .I8 | .Bool) => 1
-                .Some(.U16 | .I16 | .F16) => 2
-                .Some(.U32 | .I32 | .F32) => 4
-                _ => 8
+            let width = match mallow.ir.scalar_prim(arg.ty) {
+                .Some(.U8 | .I8 | .Bool) => A6P1_WIDTH8
+                .Some(.U16 | .I16 | .F16) => A6P1_WIDTH16
+                .Some(.U32 | .I32 | .F32) => A6P1_WIDTH32
+                _ => A6P1_WIDTH64
             }
-            let loc = arm64_caller_word(arg.loc, width, macho, mut end)
+            let loc = arm64_caller_word(arg.loc, width.to_u32(), macho, mut end)
             if loc is .StackArg(off) {
                 stack_args.push_u32_le(off)
-                stack_args.push(if macho || arg.ty is .Prim(.F32) { width.to_u8() } else { 8 })
+                stack_args.push(if macho || arg.ty is .Prim(.F32) { width } else { A6P1_WIDTH64 })
             }
-            let aux: Option<mallow.ir.ParamLoc> = if arg.aux_loc is .Some(a) { .Some(arm64_caller_word(a, 8, macho, mut end)) } else { .None }
+            let aux: Option<mallow.ir.ParamLoc> = if arg.aux_loc is .Some(a) {
+                .Some(arm64_caller_word(a, A6P1_WIDTH64.to_u32(), macho, mut end))
+            } else { .None }
             if aux is .Some(.StackArg(off)) {
                 stack_args.push_u32_le(off)
-                stack_args.push(8)
+                stack_args.push(A6P1_WIDTH64)
             }
             let .Some(r) = arg.cpu_memory() else { continue }
             let stride = r.extent ?? 0u32
             let base = arm64_grant_loc(loc)
-            let count: Option<u8> = if r.shape == .Object { .Some(255) } else if aux is .Some(a) { arm64_grant_loc(a) } else { .None }
+            let count: Option<u8> = if r.shape == .Object { .Some(A6P1_ABSENT) }
+                else if aux is .Some(a) { arm64_grant_loc(a) } else { .None }
             if base is .Some(at) && count is .Some(n) && stride != 0 {
                 grants.push(at)
                 grants.push(n)
@@ -611,8 +628,9 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
         }
         out.push(num)
         out.append_move(move grants)
-        if stack_args.len() / 5 > 255 { return .Err("too many A6P1 stack arguments") }
-        out.push((stack_args.len() / 5).to_u8())
+        let num_args = stack_args.len() / A6P1_ARG_BYTES.to_u64()
+        if num_args > A6P1_MAX_NARROW.to_u64() { return .Err("too many A6P1 stack arguments") }
+        out.push(num_args.to_u8())
         out.append_move(move stack_args)
         if frames[i].len() != pr.slots.len() { return .Err("invalid A6P1 frame") }
         let arrays: Vec<u8> = []
@@ -623,7 +641,7 @@ pub fn encode_arm64_policy(p: SourcePolicy, macho: bool, frames: Vec<Vec<u32>>) 
                 arrays.push_u32_le(sl.size)
             }
         }
-        out.push_u32_le((arrays.len() / 8).to_u32())
+        out.push_u32_le((arrays.len() / A6P1_ARRAY_BYTES.to_u64()).to_u32())
         out.append_move(move arrays)
     }
     if wide { out.push_u32_le(p.globals.len().to_u32()) } else { out.push(p.globals.len().to_u8()) }
@@ -697,7 +715,9 @@ priv fn wasm_grant(mut out: Vec<u8>, tag: u8, writable: bool, base: u32, size: u
 
 /// MWP version 1: source ABI types, grants and the linear memory layout.
 pub fn encode_wasm_policy(p: SourcePolicy, link: WasmPlacement) -> Vec<u8> {
-    let out: Vec<u8> = [0x4Du8, 0x57u8, 0x50u8, 1u8]
+    let out: Vec<u8> = []
+    wire_text(mut out, WASM_POLICY_MAGIC)
+    out.push(WASM_POLICY_VERSION)
     mallow.emit.write_uleb128(mut out, link.pages)
     mallow.emit.write_uleb128(mut out, link.floor)
     wire_uleb(mut out, link.bodies.len())
@@ -708,25 +728,25 @@ pub fn encode_wasm_policy(p: SourcePolicy, link: WasmPlacement) -> Vec<u8> {
         let count: u64 = 0
         for arg in pr.params {
             if arg.cpu_memory() is .Some(r) {
-                let tag: u8 = if r.shape == .Object { 1 } else { 0 }
+                let tag: u8 = if r.shape == .Object { WASM_POLICY_PTR } else { WASM_POLICY_SLICE }
                 wasm_grant(mut grants, tag, r.writable, locals.len().to_u32(), r.extent ?? 0u32)
                 count += 1
             }
             for ty in mallow.isa.wasm_param_types(arg.ty) { locals.push(ty.encoding()) }
         }
-        out.push(0x60u8)
+        out.push(mallow.isa.WASM_FUNC_TYPE)
         wire_uleb(mut out, locals.len())
         out.append_move(move locals)
         if mallow.isa.wasm_scalar_type(pr.ret_ty) is .Some(ty) {
-            out.push(1)
+            out.push(WASM_POLICY_ONE_RESULT)
             out.push(ty.encoding())
-        } else { out.push(0) }
+        } else { out.push(WASM_POLICY_NO_RESULT) }
         mallow.emit.write_uleb128(mut out, pr.frame_bytes)
         let used = wasm_reachable_statics(p, link, k)
         for i in 0..link.statics.len() {
             if !used.contains(i) { continue }
             let g = p.globals[link.statics[i].global]
-            wasm_grant(mut grants, 2, g.writable, link.statics[i].addr, g.size)
+            wasm_grant(mut grants, WASM_POLICY_STATIC, g.writable, link.statics[i].addr, g.size)
             count += 1
         }
         wire_uleb(mut out, count)
@@ -805,17 +825,17 @@ pub fn encode_ptx_policy(p: SourcePolicy) -> Result<Vec<u8>, str> {
         entry = .Some(i)
         for arg in pr.params {
             let scalar: Option<str> = match arg.ty {
-                .Prim(.F32) => .Some("")
-                .Prim(.U32) => .Some("u32:")
-                .Prim(.I32) => .Some("s32:")
-                .Prim(.U64) => .Some("u64:")
+                .Prim(.F32) => .Some(PTP1_F32)
+                .Prim(.U32) => .Some("$PTP1_U32$PTP1_SEPARATOR")
+                .Prim(.I32) => .Some("$PTP1_S32$PTP1_SEPARATOR")
+                .Prim(.U64) => .Some("$PTP1_U64$PTP1_SEPARATOR")
                 _ => .None
             }
             if scalar is .Some(prefix) {
-                if arg.ty is .Prim(.U64) && (arg.name.ends_with("_ptr") || arg.name.ends_with("_len")) {
+                if arg.ty is .Prim(.U64) && (arg.name.ends_with(PTP1_PTR_SUFFIX) || arg.name.ends_with(PTP1_LEN_SUFFIX)) {
                     return .Err("PTP1 reserves u64 names ending in _ptr or _len for buffer descriptors")
                 }
-                wire_name32(mut scalars, "${prefix}param_${arg.name}")
+                wire_name32(mut scalars, "${prefix}${PTP1_PARAM}${arg.name}")
                 scalar_count += 1
                 continue
             }
@@ -827,7 +847,8 @@ pub fn encode_ptx_policy(p: SourcePolicy) -> Result<Vec<u8>, str> {
                 return .Err("PTP1 kernel '${pr.name}' requires sized element buffers before scalar arguments")
             }
             let (at_least, max_count) = ptx_count_bounds(pr, arg.name)
-            wire_name32(mut buffers, if stride == 4 { arg.name.clone() } else { "$stride:${arg.name}" })
+            let element = if stride == PTP1_STRIDE { arg.name.clone() } else { "$stride$PTP1_SEPARATOR${arg.name}" }
+            wire_name32(mut buffers, element)
             wire_flag(mut buffers, writable)
             wire_name32(mut buffers, at_least)
             buffers.push_u64_le(max_count)
@@ -836,7 +857,7 @@ pub fn encode_ptx_policy(p: SourcePolicy) -> Result<Vec<u8>, str> {
     }
     let .Some(e) = entry else { return .Err("PTP1 requires a GPU entry") }
     let out: Vec<u8> = []
-    wire_text(mut out, "PTP1")
+    out.push_u32_le(PTP1_MAGIC)
     wire_name32(mut out, p.procs[e].name)
     out.push_u32_le(p.procs[e].workgroup)
     out.push_u32_le(buffer_count)

@@ -1,3 +1,4 @@
+import MallowCert.PolicyWire
 import MallowCert.Arm64Object
 import MallowCert.WireReader
 
@@ -31,7 +32,7 @@ namespace MallowCert.Arm64
    of the extended A6C1 header widens symbol count, relocation symbol
    indices and cut count to u32. Legacy leaf and module wires remain readable. -/
 
-open WireReader
+open WireReader PolicyWire
 
 private def nameField : WireDecode String := do
   let len := (← u16).toNat
@@ -49,7 +50,10 @@ private def regField : WireDecode R := do
   return r
 
 private def argLoc (b : Nat) : Option Loc :=
-  if b < 8 then (regs[b]?).map .reg else if 128 ≤ b ∧ b < 248 then some (.stack (8*(b-128))) else none
+  if b < armArgRegs.toNat then (regs[b]?).map .reg
+  else if armStackBase.toNat ≤ b ∧ b < armStackEnd.toNat then
+    some (.stack (armWidth64.toNat * (b - armStackBase.toNat)))
+  else none
 
 private def countField (wide : Bool) : WireDecode Nat := do
   if wide then return (← u32).toNat else return (← byte).toNat
@@ -74,7 +78,7 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
       let size := (← u32).toNat
       guard (size > 0)
       let write : Bool ← WireField.read
-      if aux == 255 then ptrs := ⟨base,size,write,false⟩ :: ptrs
+      if aux == armAbsent.toNat then ptrs := ⟨base,size,write,false⟩ :: ptrs
       else
         let some count := argLoc aux | failure
         guard (!used.contains count)
@@ -84,19 +88,21 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
     let mut stop := 0
     for _ in [:(← byte).toNat] do
       let off := (← u32).toNat
-      let width := (← byte).toNat
-      guard ([1,2,4,8].contains width && off % (if f == .elf then 8 else width) == 0 && stop ≤ off)
-      guard (f != .elf || width ≥ 4)
-      stop := off + (if f == .elf then 8 else width)
-      args := (off,width) :: args
-    guard (used.all fun l => match l with | .stack off => args.contains (off,8) | _ => true)
+      let width ← byte
+      guard ([armWidth8, armWidth16, armWidth32, armWidth64].contains width)
+      let slot := if f == .elf then armWidth64.toNat else width.toNat
+      guard (off % slot == 0 && stop ≤ off)
+      guard (f != .elf || width ≥ armWidth32)
+      stop := off + slot
+      args := (off,width.toNat) :: args
+    guard (used.all fun l => match l with | .stack off => args.contains (off,armWidth64.toNat) | _ => true)
     let mut arrays := []
     let count := (← u32).toNat
-    guard (count ≤ 512)
+    guard (count ≤ armMaxArrays.toNat)
     for _ in [:count] do
       let off := (← u32).toNat
       let size := (← u32).toNat
-      guard (off % 8 == 0 && size > 0 && off + size ≤ stackBytes)
+      guard (off % armWidth64.toNat == 0 && size > 0 && off + size ≤ stackBytes)
       arrays := (off,size) :: arrays
     targets := {name,exported,stackBytes,slices,ptrs,args,arrays := arrays.reverse} :: targets
   let mut globals : List DataGrant := []
@@ -111,10 +117,13 @@ private def moduleFields (f : Format) (wide : Bool) : WireDecode (Format × Arm6
   return (f,{name := first.name, stackBytes := first.stackBytes,targets := targets.reverse,globals})
 
 private def policyBody (tag : UInt8) : WireDecode (Format × Arm64Policy) := do
-  if 2 ≤ tag && tag ≤ 5 then return ← moduleFields (if tag % 2 == 0 then .elf else .macho) (tag ≥ 4)
+  if tag == armModuleElf then return ← moduleFields .elf false
+  if tag == armModuleMachO then return ← moduleFields .macho false
+  if tag == armWideElf then return ← moduleFields .elf true
+  if tag == armWideMachO then return ← moduleFields .macho true
   let f ← match tag with
-    | 0 => pure Format.elf
-    | 1 => pure Format.macho
+    | armLeafElf => pure Format.elf
+    | armLeafMachO => pure Format.macho
     | _ => failure
   let name ← nameField
   let stackBytes := (← u32).toNat
@@ -137,8 +146,8 @@ private def policyBody (tag : UInt8) : WireDecode (Format × Arm64Policy) := do
 
 private def fuelField (slices : List Slice) (ptrs : List PtrGrant) : WireDecode (Option R) := do
   let id := (← byte).toNat
-  if id == 255 then return none
-  guard (id < 8)
+  if id == armAbsent.toNat then return none
+  guard (id < armArgRegs.toNat)
   let some r := regs[id]? | failure
   guard (!slices.any (fun l => l.base == .reg r || l.count == .reg r) &&
          !ptrs.any (fun l => l.base == .reg r))
@@ -152,11 +161,11 @@ private def volatileFields (slices : List Slice) (ptrs : List PtrGrant) :
   return (ss.reverse,ps.reverse)
 
 private def policyFields : WireDecode (Format × Arm64Policy) := do
-  guard ((← u32) == 0x31503641)
+  guard ((← u32) == armMagic)
   let raw ← byte
-  let (f,base) ← policyBody (raw &&& 31)
+  let (f,base) ← policyBody (raw &&& armFormatMask)
   let mut p := base
-  if raw &&& 64 != 0 then
+  if raw &&& armFuel != 0 then
     if p.targets.isEmpty then
       let some r ← fuelField p.slices p.ptrs | failure
       p := {p with fuelReg := some r}
@@ -165,7 +174,7 @@ private def policyFields : WireDecode (Format × Arm64Policy) := do
         return {q with fuelReg := ← fuelField q.slices q.ptrs}
       guard (targets.any (·.fuelReg.isSome))
       p := {p with targets}
-  if raw &&& 32 != 0 then
+  if raw &&& armVolatile != 0 then
     let any := fun (ss : List Slice) (ps : List PtrGrant) => ss.any (·.volatile) || ps.any (·.volatile)
     if p.targets.isEmpty then
       let (slices,ptrs) ← volatileFields p.slices p.ptrs
@@ -177,7 +186,7 @@ private def policyFields : WireDecode (Format × Arm64Policy) := do
         return {q with slices,ptrs}
       guard (targets.any fun q => any q.slices q.ptrs)
       p := {p with targets}
-  if raw < 128 then return (f,p)
+  if raw &&& armConstTime == 0 then return (f,p)
   if p.targets.isEmpty then return (f,{p with constTime := true,privMask := (← u64).toNat})
   -- A module writes one row per procedure. Zero pads an unmarked helper
   -- when a different export has secret parameters. The leaf format above

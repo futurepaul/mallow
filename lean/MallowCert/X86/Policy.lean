@@ -1,3 +1,4 @@
+import MallowCert.PolicyWire
 import MallowCert.Wire
 
 namespace MallowCert
@@ -18,7 +19,7 @@ def X86Policy.regions (p : X86Policy) (name : String) : List RegionSpec :=
   ((p.attributes.find? (·.name == name)).map (·.regions)).getD []
 
 namespace X86Policy
-open WireReader
+open WireReader PolicyWire
 
 /-- Extension v2 uses an otherwise invalid export count before the unchanged
     MWP1 payload (including any v1 budgets). Truncation fails closed. A
@@ -26,23 +27,23 @@ open WireReader
     of its write permission and GP vs caller-stack placement. -/
 private def extension : WireDecode (List X86Attributes) := do
   guard ((← u32) == policyWireMagic && (← u64) == certSchemaFingerprint)
-  guard ((← u32) == 0xfffffffe)
+  guard ((← u32) == x86ProtectedMarker)
   let n := (← u32).toNat
-  guard (0 < n && n ≤ 4096)
+  guard (0 < n && n ≤ x86MaxRows.toNat)
   let mut xs := []
   for _ in [:n] do
     let len := (← u32).toNat
     let r ← get
-    guard (0 < len && len ≤ 4096 && len ≤ r.remaining)
+    guard (0 < len && len ≤ x86MaxName.toNat && len ≤ r.remaining)
     let some name := String.fromUTF8? (r.bytes.extract r.pos (r.pos + len)) | failure
     set { r with pos := r.pos + len }
     let mask ← if ← WireField.read (α := Bool) then do
       let bits := (← u64).toNat
-      guard (bits &&& 0xfffc0000 == 0)
+      guard (bits &&& x86ReservedBits.toNat == 0)
       pure (some bits)
     else pure none
     let count := (← u32).toNat
-    guard (count ≤ 262)
+    guard (count ≤ x86MaxRegions.toNat)
     let mut regions := []
     for _ in [:count] do
       regions := (⟨(← u32).toNat, ← WireField.read⟩ : RegionSpec) :: regions
@@ -60,9 +61,9 @@ def valid (p : PublicPolicy) (row : X86Attributes) : Bool :=
         | _ => false
 
 def decodeExtension (bytes : ByteArray) : Option X86Policy := do
-  guard (bytes.size ≤ 128 * 1024 * 1024)
+  guard (bytes.size ≤ x86MaxBytes.toNat)
   let (rows,r) ← extension.run ⟨bytes,0⟩
-  let base ← decodeModulePolicy (bytes.extract 0 12 ++ bytes.extract r.pos bytes.size)
+  let base ← decodeModulePolicy (bytes.extract 0 x86HeaderBytes.toNat ++ bytes.extract r.pos bytes.size)
   guard (rows.all (valid base.toPublicPolicy))
   return ⟨base,rows⟩
 

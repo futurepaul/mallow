@@ -411,8 +411,8 @@ priv fn emit_arm64_certificate(ir: mallow.ir.IrModule) -> Vec<u8> fails { ElfEmi
 // Independent A6P1 extension. One byte per non-GPU symbol in policy order,
 // including non-bounded helpers. Never infer the ABI register from code.
 priv fn arm_fuel_policy(move wire: Vec<u8>, move regs: Vec<u8>) -> Vec<u8> {
-    if regs.any({ r => r != 255 }) {
-        wire[4] = wire[4] | 64
+    if regs.any({ r => r != mallow.verify.A6P1_ABSENT }) {
+        wire[mallow.verify.A6P1_FORMAT_OFFSET.to_u64()] |= mallow.verify.A6P1_FUEL
         wire.append_move(move regs)
     }
     wire
@@ -427,7 +427,7 @@ pub fn emit_arm64_policy_from_ir(ir: mallow.ir.IrModule, format: Arm64Format) ->
     for pr in ir.procs {
         if pr.kind is .Gpu { continue }
         require_encoding(!arm64_invalid_bounded(ir.index, pr), "invalid bounded ARM64 procedure '${pr.name}'")?
-        regs.push(pr.fuel_reg() ?? 255)
+        regs.push(pr.fuel_reg() ?? mallow.verify.A6P1_ABSENT)
     }
     match mallow.verify.encode_arm64_policy(mallow.verify.extract_source_policy(ir), format is .MachO64, frames) {
         .Ok(wire) => arm_fuel_policy(move wire, move regs)
@@ -488,7 +488,7 @@ priv fn arm_link(modules: Vec<mallow.ir.IrModule>, format: Arm64Format, reached:
                 let name = sp.calls[k].clone()
                 sp.calls[k] = sc.calls.get_cloned(name) ?? name.clone()
             }
-            regs.push(pr.fuel_reg() ?? 255)
+            regs.push(pr.fuel_reg() ?? mallow.verify.A6P1_ABSENT)
             policy.procs.push(move sp)
             frames.push(arm64_frame_plan(ir.index, pr, format is .MachO64).1.clone())
         }

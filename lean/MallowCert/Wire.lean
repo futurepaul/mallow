@@ -1,3 +1,4 @@
+import MallowCert.PolicyWire
 import MallowCert.Mach
 import MallowCert.Policy
 
@@ -75,7 +76,7 @@ private def zmmSample : ByteArray := ByteArray.mk #[
    Like the text format, facts are prepended in encounter order, and caller
    slots and u32 intervals are shared implicit tails of every invariant. -/
 def certWireMagic : UInt32 := 0x3143574d
-def policyWireMagic : UInt32 := 0x3150574d
+def policyWireMagic : UInt32 := PolicyWire.x86Magic
 def certWireVersion : UInt16 := 2
 
 def certSchemaFingerprint : UInt64 :=
@@ -216,7 +217,7 @@ def checkSandbox (p : ModulePolicy) (m : WireMachModule) : Bool :=
   (!p.hermetic || checkHermetic p m.toProgramModule) && p.procs.all (checkProcPolicy m)
 
 namespace CertWire
-open WireReader
+open WireReader PolicyWire
 
 private def nat : WireDecode Nat := return (← u32).toNat
 private def wide : WireDecode Nat := return (← u64).toNat
@@ -235,7 +236,7 @@ private def fixed (n : Nat) (item : WireDecode α) : WireDecode (Array α) := do
   return xs
 
 private def facts (minBytes : Nat) (item : WireDecode α) (tail : List α := [])
-    (limit : Nat := 4096) : WireDecode (List α) := do
+    (limit : Nat := x86MaxRows.toNat) : WireDecode (List α) := do
   let n ← count limit minBytes
   let mut xs := tail
   for _ in [:n] do xs := (← item) :: xs
@@ -256,15 +257,15 @@ private def global : WireDecode GlobalSpec := do
 private def cap : WireDecode RegCap := do
   let tag ← byte
   match tag with
-  | 0 => return .scalar
-  | 1 => return .rawPtr
-  | 2 | 4 =>
+  | x86Scalar => return .scalar
+  | x86Raw => return .rawPtr
+  | x86Ptr | x86OptPtr =>
     let rid ← nat
     let size ← nat
     let wr ← bit
     let fs ← fields size
-    return if tag == 2 then .ptrRegion rid size wr fs else .optPtr rid size wr fs
-  | 3 => return .sliceRegion (← nat) (← nat) (← nat) (← bit)
+    return if tag == x86Ptr then .ptrRegion rid size wr fs else .optPtr rid size wr fs
+  | x86Slice => return .sliceRegion (← nat) (← nat) (← nat) (← bit)
   | _ => failure
 
 private def slot : WireDecode Slot := return ⟨← signed, ← nat, ← cap⟩
@@ -301,7 +302,7 @@ private def invariant (inputs : List Slot) : WireDecode AbsState := do
            rdxSignExt, spDelta, initBytes, slots, nextVal, pending }
 
 private def symbol : WireDecode String := do
-  let len ← count 4096 1
+  let len ← count x86MaxName.toNat 1
   guard (len > 0)
   let r ← get
   let some name := String.fromUTF8? (r.bytes.extract r.pos (r.pos + len)) | failure
@@ -332,7 +333,7 @@ private def instruction (names : Array String) : WireDecode MachInsn := do
   return ins
 
 private def args : WireDecode (List CallerArg) :=
-  facts 14 (do return CallerArg.mk (← slot) (← bit)) [] 256
+  facts 14 (do return CallerArg.mk (← slot) (← bit)) [] x86MaxArgs.toNat
 
 /-- MWP1 uses inline names, never IDs from the untrusted symbol table.
     The MWC1 fingerprint covers the shared cap, slot and global encodings.
@@ -341,14 +342,14 @@ def readPolicy : WireDecode ModulePolicy := do
   guard ((← u32) == policyWireMagic)
   guard ((← u64) == certSchemaFingerprint)
   let start ← get
-  let (hermetic, hasUnsafe, procs) ← if (← u32) == 0xffffffff then do
-    guard ((← byte) == 1)
+  let (hermetic, hasUnsafe, procs) ← if (← u32) == x86GuestMarker then do
+    guard ((← byte) == x86GuestVersion)
     let hermetic ← bit
     let hasUnsafe ← bit
     let procs ← facts 6 (do
       let name ← symbol
       let reg ← byte
-      let fuelReg ← if reg == 255 then pure none else do
+      let fuelReg ← if reg == x86NoFuel then pure none else do
         let some r := Reg.ofNat? reg.toNat | failure
         pure (some r)
       return ProcPolicy.mk name fuelReg)
@@ -452,7 +453,7 @@ def certifyWire (bytes : ByteArray) : UInt32 :=
   | some m => if certifyModule m then 0 else 1
 
 def decodeModulePolicy (bytes : ByteArray) : Option ModulePolicy := do
-  guard (bytes.size ≤ 128 * 1024 * 1024)
+  guard (bytes.size ≤ PolicyWire.x86MaxBytes.toNat)
   return (← CertWire.readPolicy.run ⟨bytes, 0⟩).1
 
 def decodePublicPolicy (bytes : ByteArray) : Option PublicPolicy :=

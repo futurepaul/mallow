@@ -36,6 +36,15 @@ priv fn cfg_type(ty: mallow.ir.IrType) -> u8 {
     }
 }
 
+priv fn arm64_cfg_type(ty: mallow.ir.IrType) -> u8 {
+    match ty {
+        .Prim(.F32) => 9
+        .Prim(.F64) => 10
+        .Prim(.V128) => 11
+        _ => cfg_type(ty)
+    }
+}
+
 priv fn cfg_home(h: Arm64Home) -> u32 {
     match h {
         .Reg(r) => r.code()
@@ -82,16 +91,16 @@ priv fn cfg_bit(op: str) -> u8 {
     }
 }
 
-// SIMD registers use a separate ABI bank. Project those values out of
-// calls and edge substitutions, keeping every scalar word in order.
+// FP and SIMD registers share a separate ABI bank. Keep their positions
+// in ABI signatures until Lean has placed both banks on the shared stack.
 priv fn cfg_vector(pr: mallow.ir.IrProc, v: mallow.ir.ValId) -> bool {
-    pr.vals[v.idx.to_u64()].ty is .Prim(.V128 | .V256 | .V512)
+    pr.vals[v.idx.to_u64()].ty is .Prim(.F32 | .F64 | .V128 | .V256 | .V512)
 }
 
-priv fn cfg_values(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>) -> Vec<u32> {
+priv fn cfg_values(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>, abi: bool = false) -> Vec<u32> {
     let ids: Vec<u32> = []
     for v in vals {
-        if cfg_vector(pr, v) { continue }
+        if !abi && cfg_vector(pr, v) { continue }
         ids.push(v.idx * 2)
         if pr.vals[v.idx.to_u64()].ty.is_fat_handle() { ids.push(v.idx * 2 + 1) }
     }
@@ -108,7 +117,26 @@ priv fn cfg_reason(pr: mallow.ir.IrProc) -> u8 {
     if pr.fuel_reg().is_some() { return 2 }
     if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
     if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
-    if pr.vals.any({ v => v.ty.is_float() }) { return 5 }
+    if pr.vals.any({ v => v.ty is .Prim(.F16 | .F32x4) }) { return 5 }
+    // A conditional second FCMP cannot be represented by Core's linear
+    // effect prefix. Do not guess its reply on the short-circuited path.
+    if pr.vals.any({ v => v.ty is .Prim(.F32 | .F64) }) {
+        let lazy = arm64_lazy_values(pr)
+        let fp_flags: Set<u32> = Set.new()
+        for op in pr.ops {
+            match op {
+                .BinOp { dst, op: .Eq | .Ne | .Lt | .Le | .Gt | .Ge, lhs, .. } =>
+                    if cfg_vector(pr, lhs) && lazy.contains(dst.idx) { let _ = fp_flags.insert(dst.idx) }
+                .UnOp { dst, op: .Not, operand } =>
+                    if fp_flags.contains(operand.idx) { let _ = fp_flags.insert(dst.idx) }
+                .BinOp { dst, op: .And | .Or, lhs, rhs } => {
+                    if fp_flags.contains(rhs.idx) { return 10 }
+                    if fp_flags.contains(lhs.idx) { let _ = fp_flags.insert(dst.idx) }
+                }
+                _ => {}
+            }
+        }
+    }
     for op in pr.ops {
         match op {
             .Call { .. } | .Const { .. } | .UnOp { .. } | .BinOp { .. } | .Select { .. } | .PoolTagCast { .. }
@@ -178,13 +206,19 @@ priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrPro
             out.push(mask)
             out.push(bits.to_u8())
         }
-        .Const { dst, value, .. } => {
+        .Const { dst, value, float_text, .. } => {
+            let ty = pr.vals[dst.idx.to_u64()].ty
             out.push(1)
             out.push_u32_le(dst.idx * 2)
-            out.push_u64_le(value.to_u64())
+            if ty is .Prim(.F32 | .F64) {
+                let bits = if !float_text.is_empty() { mallow.ir.float_bits(float_text, ty) ?? 0 }
+                    else if ty is .Prim(.F64) { std.f64.to_bits(value.to_f64()) }
+                    else { std.f32.to_bits(value.to_f32()).to_u64() }
+                out.push_u64_le(bits)
+            } else { out.push_u64_le(value.to_u64()) }
         }
         .Copy { dst, src } | .Cast { dst, src, .. } | .PoolTagCast { dst, src, .. } => {
-            if cfg_vector(pr, dst) { out.push(0); return }
+            if cfg_vector(pr, dst) && op is .Copy { .. } { out.push(0); return }
             out.push(if op is .Cast { .. } { 3 } else if pr.vals[dst.idx.to_u64()].ty.is_fat_handle() { 13 } else { 2 })
             out.push_u32_le(dst.idx * 2)
             out.push_u32_le(src.idx * 2)
@@ -269,9 +303,33 @@ priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrPro
             cfg_mem(mut out, true, val.idx, base.idx, index.idx, bytes, if op is .StoreLe { .. } { 1 } else { bytes }, 0)
         }
         .Call { dst, callee, args } => {
-            let words = cfg_values(pr, args)
             if !idx.proc_by_name.contains(callee) && arm64_is_inline_intrinsic(callee) {
                 let .Some(d) = dst else { fail ElfEmitError { message: "ARM64 CFG-TV missing intrinsic result" } }
+                if callee.ends_with("_from_bits") {
+                    out.push(25)
+                    out.push_u32_le(args[0].idx * 2)
+                    return
+                }
+                if callee.ends_with("_to_bits") {
+                    out.push(26)
+                    out.push_u32_le(d.idx * 2)
+                    out.push(mallow.ir.storage_bytes(pr.vals[args[0].idx.to_u64()].ty).to_u8())
+                    return
+                }
+                if cfg_vector(pr, d) && callee != "min" && callee != "max" {
+                    out.push(28)
+                    out.push_u32_le(d.idx * 2)
+                    out.push(match callee {
+                        "sqrt" | "sqrt_f32" => 0
+                        "floor" => 1
+                        "ceil" => 2
+                        "trunc" => 3
+                        "fma" | "fma_f32" => 4
+                        _ => fail ElfEmitError { message: "ARM64 CFG-TV unknown FP intrinsic '$callee'" }
+                    })
+                    return
+                }
+                let words = cfg_values(pr, args, true)
                 require_encoding(words.len() == 2, "ARM64 CFG-TV unexpected intrinsic '$callee'")?
                 out.push(if callee == "mulhi" { 10 } else if callee.starts_with("min") { 11 } else { 12 })
                 out.push_u32_le(d.idx * 2)
@@ -281,7 +339,7 @@ priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrPro
                 out.push_u32_le(if dst is .Some(v) && !cfg_vector(pr, v) { v.idx * 2 } else { std.u32.MAX })
                 let name = if scope is .Some(sc) { sc.calls.get_cloned(callee) ?? callee.clone() } else { callee.clone() }
                 cfg_name(mut out, name)
-                cfg_ids(mut out, words)
+                cfg_ids(mut out, cfg_values(pr, args, true))
             }
         }
         _ => fail ElfEmitError { message: "ARM64 CFG-TV unsupported operation in '${pr.name}'" }
@@ -310,7 +368,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
     if reason != 0 {
         // Wire reason 6 (stack arguments) is retired.
         let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
-            "floating point", "", "inline assembly", "instruction intrinsic", "extended IR"]
+            "unsupported FP type", "", "inline assembly", "instruction intrinsic", "extended IR", "short-circuit FP comparison"]
         report.skipped_procs += 1
         let why = reasons[reason.to_u64()].clone()
         report.coverage.skip(name, pr.span.line, why)
@@ -324,13 +382,14 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
     let out: Vec<u8> = []
     out.push_u32_le(pr.vals.len().to_u32() * 2)
     for i in 0..pr.vals.len() {
-        out.push(cfg_type(pr.vals[i].ty))
-        out.push_u32_le(if pr.vals[i].ty is .Prim(.V128) { std.u32.MAX } else { cfg_home(code.homes[i].primary) })
-        if code.homes[i].primary is .Imm(k) { out.push_u64_le(k.to_u64()) }
+        out.push(arm64_cfg_type(pr.vals[i].ty))
+        let fp = arm64_is_fp_ty(pr.vals[i].ty)
+        out.push_u32_le(if fp { std.u32.MAX } else { cfg_home(code.homes[i].primary) })
+        if !fp && code.homes[i].primary is .Imm(k) { out.push_u64_le(k.to_u64()) }
         out.push(0)
         out.push_u32_le(cfg_home(code.homes[i].aux ?? .Unread))
     }
-    cfg_ids(mut out, cfg_values(pr, pr.abi_params.map { p => p.val }))
+    cfg_ids(mut out, cfg_values(pr, pr.abi_params.map { p => p.val }, true))
     out.push_u32_le(pr.blocks.len().to_u32())
     let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
     for i in 0..pr.edges.len() { exits[pr.edges[i].from.idx.to_u64()].push(i) }

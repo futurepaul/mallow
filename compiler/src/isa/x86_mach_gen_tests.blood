@@ -249,3 +249,201 @@ test "generated x86 encoder covers every wire variant and reports buffer-relativ
     assert buf.view_of() == [0x90, 0x48, 0xc7, 5, 0, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff,
         0xe9, 0, 0, 0, 0, 0x0f, 0x85, 0, 0, 0, 0]
 }
+
+// Enumerate wire constructors, not allowlist rows, so a missing spelling fails.
+priv fn check_vec_metadata(m: str) {
+    let .Some(spec) = x86_insn_metadata(m) else { assert false; return }
+    assert spec.min_ops <= spec.max_ops && spec.max_ops <= 4
+    assert (spec.op0 is .None) == (spec.max_ops == 0)
+    assert spec.clobbers_flags == (spec.op0 is .Read)
+    assert vex_crypto(m) == (spec.feature is .Aes | .Pclmulqdq)
+    assert sha_op(m).is_some() == (spec.feature is .Sha)
+    assert evex_only(m) == (spec.feature is .Evex)
+    if evex_bw_op(m) || evex_vl_op(m) || requires_zmm(m) { assert supports_zmm(m) }
+    if spec.class is .Internal {
+        assert lookup_x86_safe_insn(m).is_none()
+        return
+    }
+    assert lookup_x86_safe_insn(m) == .Some(spec)
+    assert writes_vec_dst(m) == (spec.op0 is .Write | .ReadWrite)
+    assert reads_vec_dst(m) == (spec.op0 is .ReadWrite)
+    let operands: Vec<str> = []
+    for _ in 0..spec.min_ops.to_u64() { operands.push("xmm0") }
+    let all = X86Features {
+        bmi2: false, avx2: true, avx512f: true, avx512bw: true, avx512vl: true,
+        avx512vnni: true, f16c: true, avx: true, sha: true, aes: true, pclmulqdq: true
+    }
+    let none = X86Features { bmi2: false, avx2: false }
+    let span = mallow.diag.Span.zero()
+    assert check_x86_asm_width(m, operands, all, span, requires_zmm(m)).diags.is_empty()
+    assert check_x86_asm_width(m, operands, none, span, requires_zmm(m)).diags.is_empty() == (spec.feature is .Base)
+}
+
+priv fn check_vec_width(op: MachVecPureOp, expected: bool) needs { mallow.verify.MwCert } {
+    let result = mallow.verify.probe_mach_stream(encode_mach_stream([.VecPure { op }]))
+    if expected { assert result is .Ok(1) } else { assert result is .Err(.Rejected) }
+}
+
+test "x86_mach_gen vector register metadata and width combinations agree with live Lean" {
+    provide { mallow.verify.MwCert } {
+        let x = MachVecOperand { reg: .V0, w: .W128 }
+        let regs = [x, MachVecOperand { reg: .V1, w: .W256 }, MachVecOperand { reg: .V2, w: .W512 }]
+        for op in all_vec_rr_ops() {
+            assert vec_rr_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for dst in regs {
+                for src in regs {
+                    let ok = op.widths_ok(dst.w, src.w)
+                    check_vec_width(.RR { op, dst, src }, ok)
+                    valid = valid || ok
+                }
+            }
+            assert valid
+        }
+        for op in all_vec_rrr_ops() {
+            assert vec_rrr_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for dst in regs {
+                for rhs in regs {
+                    let ok = op.width_ok(dst.w) && rhs.w == (if op.count_shift() { .W128 } else { dst.w })
+                    check_vec_width(.RRR { op, dst, lhs: dst, rhs }, ok)
+                    valid = valid || ok
+                }
+            }
+            assert valid
+            assert supports_zmm(op.mnem()) == op.width_ok(.W512)
+        }
+        for op in all_vec_rri_ops() {
+            assert vec_rri_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for dst in regs {
+                for src in regs {
+                    let form = MachVecPureOp.RRI { op, dst, src, imm: 0 }
+                    let ok = x86_vec_pure_op_valid(form)
+                    check_vec_width(form, ok)
+                    valid = valid || ok
+                }
+            }
+            assert valid
+        }
+        for op in all_vec_rrri_ops() {
+            assert vec_rrri_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for dst in regs {
+                for lhs in regs {
+                    for rhs in regs {
+                        let ok = op.widths_ok(dst.w, lhs.w, rhs.w)
+                        check_vec_width(.RRRI { op, dst, lhs, rhs, imm: 0 }, ok)
+                        valid = valid || ok
+                    }
+                }
+            }
+            assert valid
+        }
+        for op in all_sha_ops() {
+            assert sha_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            check_vec_width(.Sha { op, dst: x, src: x }, true)
+        }
+        for op in all_sse_ops() {
+            assert sse_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            check_vec_width(.Sse { op, dst: x, src: x }, true)
+        }
+        check_vec_metadata("vpblendvb")
+        check_vec_metadata("vzeroupper")
+        check_vec_width(.Vpblendvb { dst: x, lhs: x, rhs: x, mask: x }, true)
+        check_vec_width(.Vzeroupper, true)
+        assert !writes_vec_dst("vptest")
+        assert reads_vec_dst("vfmadd231ps") && reads_vec_dst("vpdpbusd") && reads_vec_dst("sha256rnds2")
+        assert lookup_x86_safe_insn("vmovsd").is_none() && lookup_x86_safe_insn("vdivss").is_none()
+        assert lookup_x86_safe_insn("unknown").is_none()
+    }
+}
+
+priv fn probe_vec_form(insn: MachInsn) -> bool needs { mallow.verify.MwCert } {
+    let buf = std.bytes.Bytes.new()
+    if encode_x86_insn(mut buf, 0, insn) is .Invalid { return false }
+    assert mallow.verify.probe_mach_stream(encode_mach_stream([insn.clone()])) is .Ok(1)
+    true
+}
+
+test "x86_mach_gen every vector memory and transfer opcode has a legal width and metadata" {
+    provide { mallow.verify.MwCert } {
+        let widths: Vec<MachVecWidth> = [.W128, .W256, .W512]
+        let sizes: Vec<u8> = [1, 2, 4, 8, 16, 32, 64]
+        let words: Vec<MachWidth> = [.W8, .W16, .W32, .W64]
+        let addr = wire_address()
+        for op in all_vec_load_ops() {
+            assert vec_load_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for w in widths {
+                let dst = MachVecOperand { reg: .V0, w }
+                for bytes in sizes {
+                    let mem = MachVecMem { addr, bytes }
+                    for aligned in [false, true] {
+                        if probe_vec_form(.VecLoad { op, dst, mem, aligned }) { valid = true }
+                    }
+                }
+            }
+            assert valid
+        }
+        for op in all_vec_store_ops() {
+            assert vec_store_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for w in widths {
+                let src = MachVecOperand { reg: .V0, w }
+                for bytes in sizes {
+                    let mem = MachVecMem { addr, bytes }
+                    for aligned in [false, true] {
+                        if probe_vec_form(.VecStore { op, src, mem, aligned }) { valid = true }
+                    }
+                }
+            }
+            assert valid
+        }
+        for op in all_vec_mem_alu_ops() {
+            assert vec_mem_alu_op(op.mnem()) == .Some(op) && op.rrr().mnem() == op.mnem()
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for w in widths {
+                let dst = MachVecOperand { reg: .V0, w }
+                let mem = MachVecMem { addr, bytes: w.bytes().to_u8() }
+                let ok = probe_vec_form(.VecAluMem { op, dst, lhs: dst, mem })
+                assert ok == op.rrr().width_ok(w)
+                valid = valid || ok
+            }
+            assert valid
+        }
+        for op in all_vec_to_gpr_ops() {
+            assert vec_to_gpr_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            for width in widths {
+                let src = MachVecOperand { reg: .V0, w: width }
+                for w in words {
+                    for out_w in words {
+                        if probe_vec_form(.VecToGpr { op, dst: .Rax, src, w, out_w }) { valid = true }
+                    }
+                }
+            }
+            assert valid
+        }
+        for op in all_gpr_to_vec_ops() {
+            assert gpr_to_vec_op(op.mnem()) == .Some(op)
+            check_vec_metadata(op.mnem())
+            let valid = false
+            let dst = MachVecOperand { reg: .V0, w: .W128 }
+            for w in words {
+                if probe_vec_form(.GprToVec { op, dst, src: .Rax, w }) { valid = true }
+            }
+            assert valid
+        }
+    }
+}

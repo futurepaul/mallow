@@ -83,8 +83,13 @@ private def vecAPI (parser : String) (t : WireSchema) : String :=
   let ty := "Mach" ++ t.name
   let parse := t.cases.map fun c => "        \"" ++ c.name ++ "\" => .Some(." ++ variant c.name ++ ")"
   let names := t.cases.map fun c => "        ." ++ variant c.name ++ " => \"" ++ c.name ++ "\""
+  let vis := if ["sse_op", "vec_to_gpr_op", "gpr_to_vec_op"].contains parser then "priv" else "pub"
+  let items := t.cases.zipIdx.map fun (c, i) =>
+    (if i % 7 == 0 then "\n        " else " ") ++ "." ++ variant c.name ++ ","
   String.intercalate "\n" ([
-    "pub fn " ++ parser ++ "(mnemonic: str) -> Option<" ++ ty ++ "> {",
+    "priv fn all_" ++ parser ++ "s() -> Vec<" ++ ty ++ "> {",
+    "    [" ++ String.join items ++ "\n    ]", "}", "",
+    vis ++ " fn " ++ parser ++ "(mnemonic: str) -> Option<" ++ ty ++ "> {",
     "    match mnemonic {"] ++ parse ++ [
     "        _ => .None", "    }", "}", "",
     "pub fn " ++ ty ++ ".mnem(op: " ++ ty ++ ") -> str {",
@@ -110,6 +115,8 @@ private def vecAPIs : List String :=
      "    match reg {"] ++ numbers ++ ["    }", "}"]),
    String.intercalate "\n" (["pub fn vec_reg(n: u8) -> Option<MachVecReg> {",
      "    match n {"] ++ lookup ++ ["        _ => .None", "    }", "}"]),
+   vecAPI "vec_to_gpr_op" Mach.vecToGprOpWire.schema,
+   vecAPI "gpr_to_vec_op" Mach.gprToVecOpWire.schema,
    vecAPI "sha_op" Mach.shaOpWire.schema,
    vecAPI "sse_op" Mach.sseOpWire.schema,
    vecAPI "vec_rri_op" Mach.vecRRIOpWire.schema,
@@ -406,6 +413,206 @@ priv fn x86_le(mut buf: std.bytes.Bytes, n: u32, value: u64) {
 }"] ++ defs)
 
 elab "x86Blood%" : term => return mkStrLit (← generate)
+
+/-! The wire enums are exhaustive. Classify their constructors before merging
+    the register, immediate and memory forms that share a source spelling.
+    Internal scalar codegen operations must not enlarge the inline allowlist. -/
+namespace Safe
+open Mach
+
+private def entries (wire : WireType α) (f : α → β) : List (String × β) :=
+  wire.ctors.filterMap fun c => do
+    let (op, _) ← c.read.run ⟨ByteArray.empty, 0⟩
+    return (c.spec.name, f op)
+
+private inductive X86InsnClass where
+  | Alu | ShiftCl | ShiftBmi2 | MulDiv | Move | WidenMove | Cmov | CmpTest
+  | BitCount | VecPure | VecGprToVec | VecZeroUpper | NopFence | Internal
+  deriving BEq, ToExpr
+
+private inductive X86Feature where
+  | Base | Bmi2 | Avx2 | Evex | Vnni | F16c | Sha | Aes | Pclmulqdq
+  deriving BEq, ToExpr
+
+private inductive X86OperandAccess where
+  | None | Read | Write | ReadWrite
+  deriving BEq, ToExpr
+
+private def enumName [ToExpr α] (x : α) := (toExpr x).constName!.getString!
+
+elab "safeEnums%" : term => do
+  let defs ← [``X86InsnClass, ``X86Feature, ``X86OperandAccess].mapM fun n => do
+    let .inductInfo info ← getConstInfo n | throwError "Expected an enum: {n}"
+    let names := info.ctors.map fun c => "    " ++ c.getString!
+    return "@derive(Copy, Eq, Show)\npub enum " ++ n.getString! ++ " {\n" ++
+      String.intercalate "\n" names ++ "\n}"
+  return mkStrLit (String.intercalate "\n\n" defs)
+
+private structure Spec where
+  kind : X86InsnClass := .VecPure
+  lo : Nat := 2
+  hi : Nat := 2
+  feature : X86Feature := .Avx2
+  flags : Bool := false
+  access : X86OperandAccess := .Write
+  floatMove : Bool := false
+  floatAlu : Bool := false
+  bw : Bool := false
+  deriving BEq
+
+private def scalar (kind : X86InsnClass) (n : Nat) (access : X86OperandAccess) (flags := false) : Spec :=
+  { kind, lo := n, hi := n, feature := .Base, flags, access }
+
+private def scalarRows : List (String × Spec) :=
+  entries aluOpWire (fun op => scalar (if isShift op then .ShiftCl else .Alu) 2 .ReadWrite true) ++
+  entries fenceOpWire (fun _ => scalar .NopFence 0 .None) ++
+  (entries scalarOpWire (fun _ => scalar .BitCount 2 .Write true)).filter (·.1 != "crc32") ++
+  [(["inc", "dec", "neg", "not"], scalar .Alu 1 .ReadWrite true),
+   (["bswap"], scalar .Alu 1 .ReadWrite),
+   (["imul"], { scalar .Alu 2 .ReadWrite true with hi := 3 }),
+   (["mul", "div", "idiv"], scalar .MulDiv 1 .Read true),
+   (["cdq", "cqo", "nop"], scalar .NopFence 0 .None),
+   (["shlx", "shrx", "sarx"], { scalar .ShiftBmi2 3 .Write with feature := .Bmi2 }),
+   (["mov", "lea"], scalar .Move 2 .Write),
+   (["xchg"], scalar .Move 2 .ReadWrite),
+   (["movzx", "movsx", "movsxd"], scalar .WidenMove 2 .Write),
+   (["cmp", "test"], scalar .CmpTest 2 .Read true),
+   (["prefetcht0"], scalar .NopFence 1 .Read)].flatMap fun (names, spec) =>
+     names.map (·, spec)
+
+-- Retain the original 2..3 source arity for the older AVX2 family.
+-- The emitter checks the exact shape against VecPureOp.valid.
+private def rr : VecRROp → Spec
+  | .vmovdqa | .vmovdqu | .vpmovzxbd | .vpabsw => { hi := 3 }
+  | .vpmovzxbw => { hi := 3, bw := true }
+  | .vptest => { hi := 3, access := .Read, flags := true }
+  | .vmovq => { kind := .VecGprToVec, feature := .Base }
+  | .vpbroadcastb => { kind := .VecGprToVec, bw := true }
+  | .vpbroadcastw | .vpbroadcastd | .vpbroadcastq => { kind := .VecGprToVec }
+  | .vmovups | .vmovaps | .vbroadcastss => { floatMove := true }
+  | .vmovdqu8 => { feature := .Evex, bw := true }
+  | .vmovdqu32 | .vmovdqu64 | .vmovdqa32 | .vmovdqa64 => { feature := .Evex }
+  | .vpmovdb => {} -- source must be ZMM, checked separately from the narrow AVX2 gate
+  | .vcvtph2ps => { feature := .F16c }
+  | .vpmovsxbw => { bw := true }
+  | .vpmovsxbd | .vcvtdq2ps | .vcvtps2dq | .vsqrtps | .vpabsb | .vpmovsxwd | .vpmovzxwd => {}
+
+private def three : Spec := { lo := 3, hi := 3 }
+
+private def rrr : VecRRROp → Spec
+  | .vpand | .vpandn | .vpor | .vpxor | .vpcmpeqb | .vpcmpeqw | .vpcmpeqd | .vpcmpeqq
+  | .vpaddd | .vpaddq | .vpsubw | .vpsubd | .vpsubq | .vpmulld | .vpsadbw | .vpunpcklbw
+  | .vpunpckhbw | .vpslld | .vpsrld | .vpsrad | .vpminub | .vpmaxub | .vpminsd | .vpmaxsd
+  | .vpminsw | .vpmaxsw | .vpcmpgtw => { hi := 3 }
+  | .vpaddb | .vpaddw | .vpsubb | .vpmaddubsw | .vpmaddwd | .vpshufb
+  | .vpsllw | .vpsrlw | .vpsraw => { hi := 3, bw := true }
+  | .vaddss | .vsubss | .vmulss | .vminss | .vmaxss | .vaddps | .vsubps | .vmulps
+  | .vminps | .vmaxps | .vdivps | .vaddpd => { three with floatAlu := true }
+  | .vfmadd231ps => { three with floatAlu := true, access := .ReadWrite }
+  | .vpandd | .vpord | .vpxord => { three with feature := .Evex }
+  | .vpdpbusd => { three with feature := .Vnni, access := .ReadWrite }
+  | .vpackssdw => { three with bw := true }
+  | .vaesenc | .vaesenclast => { three with feature := .Aes }
+  | .vmovss => { floatMove := true } -- only the two-operand memory form is inline
+  | .vmovsd | .vdivss => { three with kind := .Internal }
+  | .vpsignb | .vpacksswb | .vpermd | .vpmullw | .vpackuswb | .vpcmpgtb | .vpcmpgtd
+  | .vpunpcklwd | .vpunpckhwd | .vpunpckldq | .vpunpckhdq | .vpunpcklqdq | .vpunpckhqdq
+  | .vpackusdw | .vpmulhrsw | .vpmulhuw | .vpmulhw | .vpmuludq | .vpavgb | .vpaddsw
+  | .vpaddusb | .vpsubsw | .vpsubusb | .vpmaxsb | .vpminsb | .vpminuw | .vphaddd
+  | .vpsignw | .vpsllvd | .vpsravd | .vpsrlvd => three
+
+private def rri : VecRRIOp → Spec
+  | .vpshufd | .vextracti128 => { hi := 3 }
+  | .vpslld => rrr .vpslld | .vpsrld => rrr .vpsrld | .vpsrad => rrr .vpsrad
+  | .vpsllw => rrr .vpsllw | .vpsrlw => rrr .vpsrlw | .vpsraw => rrr .vpsraw
+  | .vextracti64x4 => { three with feature := .Evex }
+  | .vaeskeygenassist => { three with feature := .Aes }
+  | .vpermq | .vpshuflw | .vpslldq | .vpsrldq | .vpsrlq => three
+
+private def four : Spec := { lo := 4, hi := 4 }
+
+private def vecRows : List (String × Spec) :=
+  entries vecRROpWire rr ++ entries vecRRROpWire rrr ++ entries vecRRIOpWire rri ++
+  entries vecRRRIOpWire (fun op => match op with
+    | .vpclmulqdq => { four with feature := .Pclmulqdq }
+    | .vinserti128 | .vperm2i128 | .vpalignr | .vpblendd | .vpblendw => four) ++
+  entries shaOpWire (fun op =>
+    { feature := .Sha, access := .ReadWrite, hi := if op == .sha256rnds2 then 3 else 2 }) ++
+  entries vecToGprOpWire (fun op => match op with
+    | .movd | .movq | .vmovd | .vmovq => rr .vmovq
+    | .vpmovmskb | .vmovmskps | .vmovmskpd => { hi := 3 }
+    | .cvttss2si | .cvttsd2si => { kind := .Internal, feature := .Base }) ++
+  entries gprToVecOpWire (fun op => match op with
+    | .movd | .movq | .vmovd | .vmovq => rr .vmovq
+    | .cvtsi2ss | .cvtsi2sd => { kind := .Internal, feature := .Base }) ++
+  entries sseOpWire (fun op => match op with
+    | .ucomiss | .ucomisd => scalar .Internal 2 .Read true
+    | .movaps => scalar .Internal 2 .Write
+    | _ => scalar .Internal 2 .ReadWrite) ++
+  [("vbroadcasti128", {}), ("vpblendvb", four), ("vzeroupper", scalar .VecZeroUpper 0 .None)]
+
+private def vectors := vecRows.eraseDups
+
+-- Overlapping forms must agree. Every opcode needs metadata, including
+-- internal operations and the standalone VecPureOp cases without an op field.
+#guard ((scalarRows ++ vectors).map Prod.fst).Nodup
+#guard machSchema.all fun t =>
+  if t.name == "VecPureOp" then
+    t.cases.all fun c => c.fields.any (·.1 == "op") || vectors.any (·.1 == c.name)
+  else if t.name.endsWith "Op" && (t.name.startsWith "Vec" ||
+      ["GprToVecOp", "ShaOp", "SseOp"].contains t.name) then
+    t.cases.all fun c => vectors.any (·.1 == c.name)
+  else true
+
+private def specText (s : Spec) : String :=
+  ".Some(X86InsnSpec { class: ." ++ enumName s.kind ++ s!", min_ops: {s.lo}, max_ops: {s.hi}, " ++
+  s!"feature: .{enumName s.feature}, op0: .{enumName s.access}, clobbers_flags: {s.flags}" ++ " })"
+
+private def lookup : String :=
+  let rows := (scalarRows ++ vectors).map fun (name, s) => (reprStr name, specText s)
+  let cmov := specText (scalar .Cmov 2 .ReadWrite)
+  "pub fn x86_insn_metadata(m: str) -> Option<X86InsnSpec> {\n    " ++
+    matchBody "    " "m" (rows ++ [("_", "if m.starts_with(\"cmov\") { " ++ cmov ++ " } else { .None }")]) ++ "\n}"
+
+private def predicate (name : String) (names : List String) : String :=
+  let rows := names.eraseDups.map fun n => (reprStr n, "true")
+  let vis := if ["evex_only", "requires_zmm", "supports_zmm"].contains name then "priv" else "pub"
+  vis ++ " fn " ++ name ++ "(m: str) -> bool {\n    " ++
+    matchBody "    " "m" (rows ++ [("_", "false")]) ++ "\n}"
+
+private def selected (rows : List (String × α)) (p : α → Bool) :=
+  (rows.filter fun (_, a) => p a).map Prod.fst
+
+-- Ask the same validity equations as the encoder about mixed widths (including
+-- ZMM sources) and narrow high-bank operands. Zero is a legal immediate here.
+private def forms :=
+  entries vecRROpWire (fun op d s => VecPureOp.rr op d s) ++
+  entries vecRRIOpWire (fun op d s => VecPureOp.rri op d s 0) ++
+  entries vecRRROpWire (fun op d s => VecPureOp.rrr op d d s) ++
+  entries vecRRRIOpWire (fun op d s => VecPureOp.rrri op d d s 0)
+
+private def supported (reg : VecReg) (wide : Bool) : List String :=
+  let widths := (entries vecWidthWire id).map Prod.snd
+  selected forms fun form => widths.any fun d => widths.any fun s =>
+    ((d == .w512 || s == .w512) == wide) && (form ⟨reg, d⟩ ⟨reg, s⟩).valid
+
+def api : List String :=
+  let evex := selected vectors (·.feature == .Evex)
+  let loads := vecLoadOpWire.schema.cases.map (·.name)
+  let narrow := supported .v0 false
+  let wide := supported .v0 true
+  [safeEnums%, lookup, predicate "float_move" (selected vectors (·.floatMove)),
+   predicate "float_alu" (selected vectors (·.floatAlu)),
+   predicate "vex_crypto" (selected vectors (fun s => s.feature == .Aes || s.feature == .Pclmulqdq)),
+   predicate "reads_vec_dst" (selected vectors (fun s => s.kind != .Internal && s.access == .ReadWrite)),
+   predicate "evex_move" (evex.filter loads.contains),
+   predicate "evex_only" evex,
+   predicate "requires_zmm" (wide.filter (!narrow.contains ·)),
+   predicate "evex_vl_op" (supported .v16 false),
+   predicate "evex_bw_op" (selected vectors (·.bw)),
+   predicate "supports_zmm" wide]
+
+end Safe
 end ExportX86
 
 set_option maxHeartbeats 4000000 in
@@ -413,7 +620,7 @@ private def nativeEncoder : String := x86Blood%
 
 def exportBlood : String :=
   let header := String.intercalate "\n" [
-    "// GENERATED FROM lean/MallowCert/{Mach,Object}.lean — DO NOT EDIT BY HAND",
+    "// GENERATED FROM lean/MallowCert/{Mach,Object,ExportBlood}.lean — DO NOT EDIT BY HAND",
     "namespace mallow.isa", "",
     s!"pub const MACH_WIRE_MAGIC: u32 = {machWireMagic}",
     s!"pub const MACH_WIRE_VERSION: u16 = {machWireVersion}",
@@ -436,6 +643,6 @@ def exportBlood : String :=
 }
 "
   String.intercalate "\n\n" ([header, String.intercalate "\n" tags] ++
-    machSchema.map declaration ++ machSchema.map encoder ++ vecAPIs ++ [nativeEncoder, api])
+    machSchema.map declaration ++ machSchema.map encoder ++ vecAPIs ++ ExportX86.Safe.api ++ [nativeEncoder, api])
 
 end MallowCert

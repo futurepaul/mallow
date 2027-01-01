@@ -393,6 +393,7 @@ pub struct RawScope {
     /// Set on private names by the workspace linker, for example `m1.`.
     pub prefix: str
     pub consts: Map<str, i64>
+    pub globals: Map<str, u32> = Map.new()
 }
 
 priv struct RawEnv {
@@ -1170,6 +1171,7 @@ priv fn unsafe_text(pr: X86Proc, scope: RawScope, globals: Map<str, u32>, procs:
         prefix: scope.prefix.clone(), consts: scope.consts.clone(), globals: globals.clone(), procs: procs.clone()
         labels: Map.new(), callees: pr.callee_symbols.clone()
     }
+    for name in scope.globals.keys_view() { env.globals.insert(name.clone(), scope.globals.get_cloned(name) ?? 0) }
     for pc in 0..insns.len() {
         if insns[pc] is .RawAsm(text) && text.ends_with(":") {
             let label: view str = text[0..text.len() - 1]
@@ -1351,18 +1353,23 @@ priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Bui
     // symbols and moves global IDs, but leaves unsafe bodies alone.
     let parts: Vec<u64> = [root]
     if !alone { parts = policy_modules(modules, root) }
-    let base = if parts.len() == 1 { 0u32 } else { workspace_policy(modules, parts).1 }
+    let layout = workspace_policy(modules, parts).1
     let scopes: Vec<mallow.emit.RawScope> = []
     let assumed: Vec<str> = []
     let certified: Vec<str> = []
     for i in 0..parts.len() {
         let m = modules[parts[i]]
         let part = lower_part(m)?
+        let prefix = if parts.len() == 1 { "" } else { "m$i." }
+        let globals: Map<str, u32> = Map.new()
+        if m.has_unsafe {
+            for g in part.globals { globals.insert("$prefix${g.name}", layout.rids[i][g.rid.to_u64()]) }
+        }
         for pr in part.procs {
             let at = scopes.len()
             if at >= linked.procs.len() { fail cert_error("linked procedures do not match their modules") }
             scopes.push(mallow.emit.RawScope {
-                prefix: if parts.len() == 1 { "" } else { "m$i." }, consts: m.ir.index.consts.clone()
+                prefix: prefix.clone(), consts: m.ir.index.consts.clone(), globals: globals.clone()
             })
             match linked.procs[at].body {
                 .Safe(_) => certified.push(pr.name.clone())
@@ -1370,12 +1377,12 @@ priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Bui
                     // The wording `check --assumptions` uses.
                     assumed.push(if declared { "${m.path}: unsafe proc '${pr.name}' (unverified trust boundary)" }
                         else { "${m.path}: proc '${pr.name}' contains an `unsafe` block" })
-                    if parts.len() == 1 { continue }
+                    if alone { continue }
                     let moved: Vec<mallow.emit.X86UnsafeInsn> = []
                     for item in insns {
                         if item is .Mach(.Lea { w, dst, mem }) && mem.addr.global_rid is .Some(id) {
                             let operand = mem
-                            operand.addr.global_rid = .Some(id + base)
+                            operand.addr.global_rid = .Some(layout.rids[i][id.to_u64()])
                             moved.push(.Mach(.Lea { w, dst, mem: operand }))
                         } else { moved.push(item.clone()) }
                     }
@@ -1383,7 +1390,6 @@ priv fn mixed_x86(modules: Vec<WorkspaceModuleResult>, root: u64) -> MixedX86Bui
                 }
             }
         }
-        base += part.globals.len().to_u32()
     }
     if scopes.len() != linked.procs.len() { fail cert_error("linked procedures do not match their modules") }
     for pr in ir.procs {

@@ -408,7 +408,8 @@ priv fn workspace_cert_code(
     modules: Vec<WorkspaceModuleResult>, root: u64, root_code: Option<mallow.emit.X86Module>
 ) -> (mallow.emit.X86Module, Vec<u8>) fails { mallow.emit.X86LowerError } {
     let pending = policy_modules(modules, root)
-    let (policy, base) = workspace_policy(modules, pending)
+    let (policy, layout) = workspace_policy(modules, pending)
+    let base = layout.base
     let parts: Vec<mallow.emit.X86Module> = []
     for index in pending {
         let m = modules[index]
@@ -417,7 +418,11 @@ priv fn workspace_cert_code(
         } else {
             mallow.emit.lower_to_x86(m.ir, analyze_callgraph(m.ir, m.module_id))?
         }
-        if pending.len() == 1 { return (move part, move policy) }
+        if pending.len() == 1 {
+            part.globals = part.globals.filter { g => layout.emit.contains(g.rid) }
+            for pr in mut part.procs { pr.link_globals(layout.rids[0]) }
+            return (move part, move policy)
+        }
         parts.push(move part)
     }
 
@@ -431,6 +436,7 @@ priv fn workspace_cert_code(
             if !pr.is_export { let _ = private_names.insert(pr.name.clone()) }
         }
         for g in part.globals {
+            if !layout.emit.contains(base + g.rid) { continue }
             let spec = g.clone()
             // A linked proof may include private data with identical names.
             if !g.is_export { spec.name = "m$i.${g.name}" }
@@ -443,20 +449,9 @@ priv fn workspace_cert_code(
             // Keep source names for cross-module calls. Both ELF and GAS
             // take visibility from this same bit in the linked certificate.
             if i != 0 { pr.is_export = false }
-            for gid in mut pr.used_globals { gid += base }
+            pr.link_globals(layout.rids[i])
             for name in mut pr.callee_symbols {
                 if private_names.contains(name) { name = "m$i.$name" }
-            }
-            if pr.body is .Safe(insns) {
-                let rebased = insns.clone()
-                for ins in mut rebased {
-                    if ins is .Lea { w, dst, mem } && mem.addr.global_rid is .Some(gid) {
-                        let operand = mem
-                        operand.addr.global_rid = .Some(gid + base)
-                        ins = .Lea { w, dst, mem: operand }
-                    }
-                }
-                pr.body = .Safe(rebased)
             }
             linked.procs.push(move pr)
         }

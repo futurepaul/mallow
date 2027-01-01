@@ -26,7 +26,7 @@ priv struct X86CfgSource {
     line: u32 = 0
     data: Vec<u8> = []
     callees: Vec<str> = []
-    first_global: Option<u32> = .None
+    global_offsets: Vec<u64> = []
 }
 
 // SysV assigns scalar floats independently of integer words. Project
@@ -245,7 +245,10 @@ priv fn x86_cfg_global(mut out: Vec<u8>, store: bool, d: u32, gid: u32, signed: 
     out.push_u32_le(off)
 }
 
-priv fn x86_cfg_op(mut out: Vec<u8>, b: X86ProcBuilder, op: mallow.ir.IrOp) fails { ElfEmitError } {
+priv fn x86_cfg_op(mut out: Vec<u8>, mut offsets: Vec<u64>, b: X86ProcBuilder, op: mallow.ir.IrOp) fails { ElfEmitError } {
+    // Each global operand follows the opcode and one u32 value ID.
+    if op is .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
+        | .LoadGlobalField { .. } | .StoreGlobalField { .. } { offsets.push(out.len() + 5) }
     match op {
         // PREFETCHT0 projects to NOP in the concrete machine.
         .CheckAssert { .. } | .SimdLoad { mnemonic: "prefetcht0", .. } => out.push(CFG_TV_OP_NOP)
@@ -393,6 +396,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
     let spills = x86_cfg_fp_slots(b, params)
     cfg_ids(mut out, x86_cfg_values(pr, params))
     let extra: Vec<Vec<u8>> = []
+    let offsets: Vec<u64> = []
     let count_pos = out.len()
     out.push_u32_le(pr.blocks.len().to_u32())
     let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
@@ -416,7 +420,7 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
             let op = pr.ops[oi]
             if dead[oi] && op is .Copy { dst, .. } && pr.vals[dst.idx.to_u64()].ty.is_float() {
                 out.push(CFG_TV_OP_NOP)
-            } else { x86_cfg_op(mut out, b, op)? }
+            } else { x86_cfg_op(mut out, mut offsets, b, op)? }
             if op is .Return { value } { returned = .Some(value) }
         }
         if returned is .Some(ret) {
@@ -446,7 +450,32 @@ priv fn x86_cfg_source(b: X86ProcBuilder, dead: Vec<bool>, tramp: Vec<u32>) -> X
     }
     out.push_u32_le(b.rotations.len().to_u32())
     for (body, pc) in b.rotations { out.push_u32_le(body); out.push_u32_le(pc) }
-    X86CfgSource { reason, line: pr.span.line, data: move out, callees: b.callee_symbols.clone(), first_global: b.used_globals.get_cloned(0) }
+    X86CfgSource { reason, line: pr.span.line, data: move out, callees: b.callee_symbols.clone(), global_offsets: move offsets }
+}
+
+// A shared table and private mutable data in the same procedure need
+// different displacements. Relocate source operands independently of LEAs.
+pub fn X86Proc.link_globals(mut pr: X86Proc, ids: Vec<u32>) {
+    for gid in mut pr.used_globals { gid = ids[gid.to_u64()] }
+    if pr.body is .Safe(insns) {
+        let rebased = insns.clone()
+        for ins in mut rebased {
+            if ins is .Lea { w, dst, mem } && mem.addr.global_rid is .Some(gid) {
+                let operand = mem
+                operand.addr.global_rid = .Some(ids[gid.to_u64()])
+                ins = .Lea { w, dst, mem: operand }
+            }
+        }
+        pr.body = .Safe(move rebased)
+    }
+    if pr.cfg is .Some(src) {
+        let linked = src.clone()
+        for at in src.global_offsets {
+            let rid = ids[read_le(src.data, at, 4)]
+            for i in 0..4 { linked.data[at + i] = (rid >> (8 * i.to_u32())).to_u8() }
+        }
+        pr.cfg = .Some(move linked)
+    }
 }
 
 pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
@@ -464,8 +493,7 @@ pub fn x86_cfg_report(xm: X86Module) -> X86CfgReport fails { CertError } {
         }
         report.checked_procs += 1
         report.coverage.compared(p.name)
-        let base = if src.first_global is .Some(gid) { (p.used_globals.get_cloned(0) ?? gid) - gid } else { 0u32 }
-        report.records.push_u32_le(base)
+        report.records.push_u32_le(0) // Source operands already carry their linked RIDs.
         let ren: Vec<(str, str)> = []
         for i in 0..src.callees.len() {
             let sym = src.callees[i]

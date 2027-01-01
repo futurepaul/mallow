@@ -302,6 +302,10 @@ priv fn SourcePolicy.module_globals(p: SourcePolicy, module: u64) -> u64 {
 
 /// MWP1. An unresolved pointer extent yields no policy, which Lean rejects.
 pub fn encode_x86_policy(p: SourcePolicy) -> Vec<u8> {
+    x86_policy_wire(p, .None)
+}
+
+priv fn x86_policy_wire(p: SourcePolicy, layout: Option<X86GlobalLayout>) -> Vec<u8> {
     let base = p.x86_base()
     let linked = p.modules.len() > 1
     let definitions: Set<str> = Set.new()
@@ -322,7 +326,9 @@ pub fn encode_x86_policy(p: SourcePolicy) -> Vec<u8> {
         if !x86_entry(mut out, pr, p.module_globals(0).to_u32()) { return [] }
         wire_flag(mut out, pr.transfers)
         out.push_u32_le(pr.retained.len().to_u32())
-        for id in pr.retained { out.push_u32_le(base + id) }
+        for id in pr.retained {
+            out.push_u32_le(if layout is .Some(l) { l.rids[0][id.to_u64()] } else { base + id })
+        }
     }
     // A linked definition must remain a body, even when another source
     // module in this proof also declared it as an extern.
@@ -332,9 +338,11 @@ pub fn encode_x86_policy(p: SourcePolicy) -> Vec<u8> {
         wire_name32(mut out, imp.name)
         wire_flag(mut out, imp.io)
     }
-    out.push_u32_le(p.globals.len().to_u32())
+    out.push_u32_le(if layout is .Some(l) { l.emit.len().to_u32() } else { p.globals.len().to_u32() })
     for g in p.globals {
-        out.push_u32_le(base + p.modules[g.module].globals.to_u32() + g.id)
+        let rid = base + p.modules[g.module].globals.to_u32() + g.id
+        if layout is .Some(l) && !l.emit.contains(rid) { continue }
+        out.push_u32_le(rid)
         out.push_u32_le(g.size)
         wire_flag(mut out, g.writable)
         out.push_u32_le(g.align)
@@ -359,8 +367,7 @@ priv fn x86_budgets(mut rows: Vec<(str, u8)>, ir: mallow.ir.IrModule, part: u64,
     }
 }
 
-priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool) -> Vec<u8> {
-    let base = encode_x86_policy(p)
+priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool, move base: Vec<u8>) -> Vec<u8> {
     if base.is_empty() || (!hermetic && rows.is_empty()) { return base }
     let out = base.slice(0, MWP1_HEADER_BYTES.to_u64())
     out.push_u32_le(MWP1_GUEST_MARKER)
@@ -379,13 +386,15 @@ priv fn x86_guest_policy(p: SourcePolicy, rows: Vec<(str, u8)>, hermetic: bool) 
 priv fn x86_base_policy(ir: mallow.ir.IrModule, hermetic: bool) -> Vec<u8> {
     let rows: Vec<(str, u8)> = []
     x86_budgets(mut rows, ir, 0, false)
-    x86_declared_policy(extract_source_policy(ir), ir.index, rows, hermetic)
+    let p = extract_source_policy(ir)
+    x86_declared_policy(p, ir.index, rows, hermetic, encode_x86_policy(p))
 }
 
 // Everything the source of the root module declares. A `secret` or `volatile`
 // parameter that has no encoding leaves no policy for Lean to accept.
-priv fn x86_declared_policy(p: SourcePolicy, root: mallow.ir.ModuleIndex, rows: Vec<(str, u8)>, hermetic: bool) -> Vec<u8> {
-    let base = x86_guest_policy(p, rows, hermetic)
+priv fn x86_declared_policy(p: SourcePolicy, root: mallow.ir.ModuleIndex, rows: Vec<(str, u8)>, hermetic: bool,
+    move wire_base: Vec<u8>) -> Vec<u8> {
+    let base = x86_guest_policy(p, rows, hermetic, move wire_base)
     let wire: Option<Vec<u8>> = try x86_protected_policy(p, move base, root.secret_masks(), root.volatile_masks())
     wire ?? []
 }
@@ -405,7 +414,7 @@ pub fn emit_x86_protected_policy_from_ir(ir: mallow.ir.IrModule, masks: Map<str,
     let rows: Vec<(str, u8)> = []
     x86_budgets(mut rows, ir, 0, false)
     let p = extract_source_policy(ir)
-    let base = x86_guest_policy(p, rows, hermetic)
+    let base = x86_guest_policy(p, rows, hermetic, encode_x86_policy(p))
     x86_protected_policy(p, move base, join_masks(ir.index.secret_masks(), masks), join_masks(ir.index.volatile_masks(), shared))?
 }
 
@@ -903,9 +912,54 @@ priv fn policy_modules(modules: Vec<WorkspaceModuleResult>, root: u64) -> Vec<u6
     pending
 }
 
-// The wire for `parts[0]` with the other parts linked in, and the ID of the
-// first global.
-priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>, hermetic: bool = false) -> (Vec<u8>, u32) {
+// Keep original ID slots (including holes) so local argument regions never
+// move. Only the first live copy of each immutable declaration owns a slot.
+priv struct X86GlobalLayout {
+    base: u32
+    rids: Vec<Vec<u32>> = []
+    emit: Set<u32> = Set.new()
+}
+
+priv fn x86_global_layout(p: SourcePolicy, modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>) -> X86GlobalLayout {
+    let layout = X86GlobalLayout { base: p.x86_base() }
+    let live: Set<u32> = Set.new()
+    for pr in p.procs {
+        let start = layout.base + p.modules[pr.module].globals.to_u32()
+        for id in pr.globals { let _ = live.insert(start + id) }
+        for id in pr.retained { let _ = live.insert(start + id) }
+    }
+    let copies: Map<str, Vec<u64>> = Map.new()
+    for mi in 0..parts.len() {
+        let m = modules[parts[mi]]
+        let ids: Vec<u32> = []
+        for g in m.ir.index.globals {
+            let index = p.modules[mi].globals + g.id.to_u64()
+            let rid = layout.base + index.to_u32()
+            ids.push(rid)
+            if modules.len() > 1 && !g.is_mut {
+                // Raw assembly can name a table without an IR global operand.
+                if !m.has_unsafe && !g.is_export && !live.contains(rid) { continue }
+                let key = "${g.origin}:${mallow.syntax.declared_name(g.name)}"
+                let candidates = copies.get_cloned(key) ?? []
+                for prev in candidates {
+                    let other = p.globals[prev]
+                    if other.size == g.total_bytes && other.align == g.align && other.bytes == g.bytes {
+                        ids[g.id.to_u64()] = layout.base + prev.to_u32()
+                        break
+                    }
+                }
+                if ids[g.id.to_u64()] != rid { continue }
+                candidates.push(index)
+                copies.insert(move key, move candidates)
+            }
+            let _ = layout.emit.insert(rid)
+        }
+        layout.rids.push(move ids)
+    }
+    move layout
+}
+
+priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>, hermetic: bool = false) -> (Vec<u8>, X86GlobalLayout) {
     let policy = extract_source_policy(modules[parts[0]].ir)
     for j in 1..parts.len() { policy.link(modules[parts[j]].ir) }
     if hermetic {
@@ -923,5 +977,8 @@ priv fn workspace_policy(modules: Vec<WorkspaceModuleResult>, parts: Vec<u64>, h
     }
     let rows: Vec<(str, u8)> = []
     for j in 0..parts.len() { x86_budgets(mut rows, modules[parts[j]].ir, j, parts.len() > 1) }
-    (x86_declared_policy(policy, modules[parts[0]].ir.index, rows, hermetic), policy.x86_base())
+    let layout = x86_global_layout(policy, modules, parts)
+    let base = x86_policy_wire(policy, .Some(layout.clone()))
+    let wire = x86_declared_policy(policy, modules[parts[0]].ir.index, rows, hermetic, move base)
+    (move wire, move layout)
 }

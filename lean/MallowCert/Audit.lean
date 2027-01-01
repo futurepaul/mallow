@@ -1,6 +1,5 @@
 /- Fail the build for any unchecked dependency of a project theorem, including
-   private declarations and generated helper theorems. Lean 4.37 bv_decide
-   uses a native evaluation of the closed LRAT verifier for each proof. -/
+   private declarations and generated helper theorems. -/
 import Lean
 import MallowCert.Module
 import MallowCert.Spatial
@@ -122,8 +121,7 @@ run_cmd do
     for ax in ← collectAxioms name do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-  let mut theorems := 0
-  let mut native : NameSet := {}
+  let mut theorems : Nat := 0
   for (name, ci) in env.constants do
     if let some idx := env.getModuleIdxFor? name then
       if env.header.moduleNames[idx.toNat]! == `MallowCert.X86.EncodeSound then
@@ -134,24 +132,14 @@ run_cmd do
           for ax in ← collectAxioms name do
             unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
               throwError "{name} depends on forbidden axiom {ax}"
-    let userName := privateToUserName name
-    unless (`MallowCert).isPrefixOf userName do continue
-    if let .axiomInfo ai := ci then
-      unless !ai.isUnsafe && userName.getPrefix.getString! == "bv_decide" &&
-          userName.getPrefix.getPrefix.getString! == "_native" &&
-          userName.getString!.startsWith "ax_" &&
-          ai.type.isAppOfArity ``Eq 3 && ai.type.getAppArgs[0]! == mkConst ``Bool &&
-          ai.type.getAppArgs[1]!.isAppOfArity ``Std.Tactic.BVDecide.Reflect.verifyBVExpr 2 &&
-          ai.type.appArg! == mkConst ``Bool.true do
-        throwError "Unexpected project axiom {name}"
-      native := native.insert name
-    if ci.isTheorem then theorems := theorems + 1
-  for (name, ci) in env.constants do
-    unless ci.isTheorem && (`MallowCert).isPrefixOf (privateToUserName name) do continue
+    unless (`MallowCert).isPrefixOf (privateToUserName name) do continue
+    if ci.isAxiom then throwError "Unexpected project axiom {name}"
+    unless ci.isTheorem do continue
+    theorems := theorems + 1
     for ax in ← collectAxioms name do
-      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax || native.contains ax do
+      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-  logInfo m!"Audited {theorems} MallowCert theorems, {native.toList.length} native bv_decide checks, 0 forbidden axioms"
+  logInfo m!"Audited {theorems} MallowCert theorems, 0 native bv_decide checks, 0 forbidden axioms"
 
 -- Exercise each inverse operand template, including high registers, SIB,
 -- signed and compressed displacements and symbolic RIP-relative references.

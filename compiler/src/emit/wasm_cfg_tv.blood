@@ -75,6 +75,12 @@ priv fn wasm_cfg_reason(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, elided
     (CFG_TV_CHECKED_ROW, "")
 }
 
+// Wasm tracks float locals like integer locals. Use the full ABI expansion
+// everywhere, including block parameters and intrinsic operands.
+priv fn wasm_cfg_values(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>) -> Vec<u32> {
+    cfg_values(pr, vals, true)
+}
+
 // Keep opaque payloads separately after the scalar projection. Unlike
 // native SIMD, Wasm uses one stack for both. Lean checks both projections
 // and reconstructs the original call order from the formal types.
@@ -85,7 +91,7 @@ priv fn wasm_cfg_project(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>, fp: V
         if fp[i] { payloads.push(vals[i]) } else { scalars.push(vals[i]) }
     }
     scalars.append_move(move payloads)
-    cfg_values(pr, scalars)
+    wasm_cfg_values(pr, scalars)
 }
 
 priv fn wasm_cfg_edge(mut out: Vec<u8>, pr: mallow.ir.IrProc, edge: mallow.ir.IrEdge) fails { ElfEmitError } {
@@ -120,6 +126,13 @@ priv fn wasm_cfg_op(mut out: Vec<u8>, ctx: WasmProcCtx, op: mallow.ir.IrOp) fail
             out.push_u32_le(dst.idx * 2)
             out.push_u64_le(bits)
         }
+        // The shared native encoder elides copies in the vector bank.
+        // A Wasm float copy defines a local that later operations can read.
+        .Copy { dst, src } if ctx.pr.vals[dst.idx.to_u64()].ty.is_float() => {
+            out.push(CFG_TV_OP_COPY)
+            out.push_u32_le(dst.idx * 2)
+            out.push_u32_le(src.idx * 2)
+        }
         .PoolTagCast { dst, src, .. } => {
             out.push(CFG_TV_OP_RAW_COPY)
             out.push_u32_le(dst.idx * 2)
@@ -144,7 +157,7 @@ priv fn wasm_cfg_op(mut out: Vec<u8>, ctx: WasmProcCtx, op: mallow.ir.IrOp) fail
                 out.push_u32_le(d.idx * 2)
                 out.push_u32_le(args[0].idx * 2)
             } else if is_inline_math(ctx.index, callee) {
-                let words = cfg_values(ctx.pr, args)
+                let words = wasm_cfg_values(ctx.pr, args)
                 let .Some(d) = dst else { fail ElfEmitError { message: "wasm32 CFG-TV missing intrinsic result" } }
                 require_encoding(words.len() == 2, "wasm32 CFG-TV invalid intrinsic '$callee'")?
                 out.push(match callee {
@@ -238,7 +251,7 @@ priv fn wasm_cfg_proc(mut report: WasmCfgReport, ctx: WasmProcCtx, mi: u64, elid
         out.push(CFG_TV_TY_U32) // Wasm32 length word
         out.push_u32_le(ctx.locals[i].aux_idx ?? CFG_TV_HOME_ABSENT)
     }
-    cfg_ids(mut out, cfg_values(pr, pr.abi_params.map { p => p.val }))
+    cfg_ids(mut out, wasm_cfg_values(pr, pr.abi_params.map { p => p.val }))
     out.push_u32_le(pr.blocks.len().to_u32())
     let exits: Vec<Vec<u64>> = Vec.filled(pr.blocks.len(), [])
     for i in 0..pr.edges.len() { exits[pr.edges[i].from.idx.to_u64()].push(i) }

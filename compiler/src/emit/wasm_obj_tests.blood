@@ -877,9 +877,17 @@ test "wasm32 CFG-TV compares opaque floats through slices, casts, branches, call
         let .Ok(a) = emit_wasm_artifact(ir) else { assert false; return }
         wasm_cfg_check("opaque floats", a)
         assert a.cfg.checked_procs == 3 && a.cfg.skipped_procs == 0
+    }
+}
 
-        let audio = link_module(std.sys.Fs.read_text("../pkg/audio/audio_base.mlw")?)
-        let .Ok(kernels) = emit_wasm_artifact(audio) else { assert false; return }
+test "wasm32 CFG-TV certifies all audio_base float kernels without skips" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let ws = mallow.verify.check_workspace_paths(["../pkg/audio/audio_base.mlw"], mallow.verify.WorkspaceOptions {
+            target_override: .Some(.Wasm32), certify: .None, deny_unsafe: true
+        })
+        for e in ws.error_details { std.sys.Stdio.eprintln(e) }
+        assert ws.diags.is_empty() && ws.modules.len() == 1
+        let .Ok(kernels) = emit_wasm_artifact(ws.modules[0].ir) else { assert false; return }
         wasm_cfg_check("audio_base", kernels)
         assert kernels.cfg.checked_procs == 5 && kernels.cfg.skipped_procs == 0
     }

@@ -1,7 +1,9 @@
+import MallowCert.PolicyWire
 import MallowCert.PtxCertify
 import MallowCert.WireReader
 
 namespace MallowCert.Ptx
+open PolicyWire
 
 /- PTX wire v1. Little endian. Strings are u32 byte length + UTF-8, lists
    start with u32 counts. No NUL terminators, padding or trailing data.
@@ -24,25 +26,25 @@ private def readString (limit : Nat) : WireDecode String := do
   return s
 
 private def readIdent : WireDecode String := do
-  let s ← readString 1024
+  let s ← readString ptxMaxName.toNat
   guard (ident s)
   return s
 
 private def readElement : WireDecode (String × Nat) := do
-  let raw ← readString 1045
-  let (name,stride) ← match raw.splitOn ":" with
-    | [name] => pure (name,4)
+  let raw ← readString ptxMaxElement.toNat
+  let (name,stride) ← match raw.splitOn ptxSeparator with
+    | [name] => pure (name,ptxStride.toNat)
     | [digits,name] =>
       let some n := digits.toNat? | failure
-      guard (0 < n && n < 2^32 && n != 4 && toString n == digits)
+      guard (0 < n && n < 2^32 && n != ptxStride.toNat && toString n == digits)
       pure (name,n)
     | _ => failure
-  guard (ident name && name.utf8ByteSize ≤ 1024)
+  guard (ident name && name.utf8ByteSize ≤ ptxMaxName.toNat)
   return (name,stride)
 
 private def readList (item : WireDecode α) : WireDecode (List α) := do
   let n := (← WireReader.u32).toNat
-  guard (n ≤ 256 && n ≤ (← get).remaining)
+  guard (n ≤ ptxMaxArgs.toNat && n ≤ (← get).remaining)
   let mut xs := []
   for _ in [:n] do xs := (← item) :: xs
   return xs.reverse
@@ -54,7 +56,7 @@ private def framed (magic : UInt32) (body : WireDecode α) (bytes : ByteArray) :
   guard (r.pos == bytes.size)
   return result
 
-def decodePtxPolicy := framed 0x31505450 do
+def decodePtxPolicy := framed ptxMagic do
   let entry ← readIdent
   let threads := (← WireReader.u32).toNat
   let buffers ← readList (α := BufferSpec) do
@@ -63,14 +65,14 @@ def decodePtxPolicy := framed 0x31505450 do
   let names := buffers.map BufferSpec.name
   guard (names.Nodup && buffers.all fun b => names.contains b.atLeast)
   let scalars ← readList do
-    let raw ← readString 1028
-    let (ty,name) ← match raw.splitOn ":" with
+    let raw ← readString ptxMaxScalar.toNat
+    let (ty,name) ← match raw.splitOn ptxSeparator with
       | [name] => pure (PtxType.f32,name)
-      | ["u32",name] => pure (.u32,name)
-      | ["s32",name] => pure (.s32,name)
-      | ["u64",name] => pure (.u64,name)
+      | [ptxU32,name] => pure (.u32,name)
+      | [ptxS32,name] => pure (.s32,name)
+      | [ptxU64,name] => pure (.u64,name)
       | _ => failure
-    guard (ident name && name.utf8ByteSize ≤ 1024)
+    guard (ident name && name.utf8ByteSize ≤ ptxMaxName.toNat)
     guard (scalarOK ty name)
     return (ty,name)
   return PtxPolicy.mk entry threads buffers scalars

@@ -1,3 +1,4 @@
+import MallowCert.PolicyWire
 import MallowCert.Wire
 import MallowCert.X86.EncodeSound
 import MallowCert.X86.Policy

@@ -270,16 +270,19 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
     // truncation can never silently remove fuel or volatile permissions.
     let share_memory = false
     if !shared.is_empty() || link.funcs.any({ f => f.pr.fuel_reg().is_some() }) {
-        policy[3] = 2
+        policy[mallow.verify.WASM_POLICY_MAGIC.len()] = mallow.verify.WASM_POLICY_PROTECTED_VERSION
         let used = 0u64
         for f in link.funcs {
-            let fuel = if f.pr.fuel_reg() is .Some(k) { k.to_u32() + 1 } else { 0u32 }
+            let fuel = if f.pr.fuel_reg() is .Some(k) {
+                k.to_u32() + mallow.verify.WASM_POLICY_FUEL_BIAS
+            } else { mallow.verify.WASM_POLICY_NO_FUEL }
             write_uleb128(mut policy, fuel)
             let bases: Vec<u32> = []
             if f.visible && shared.get_cloned(f.pr.name) is .Some(mask) {
                 used += 1
                 let args = f.pr.abi_params
-                if mask == 0 || args.len() > 64 || (args.len() < 64 && (mask >> args.len()) != 0) {
+                let limit = mallow.verify.POLICY_MASK_BITS.to_u64()
+                if mask == 0 || args.len() > limit || (args.len() < limit && (mask >> args.len()) != 0) {
                     return .Err("invalid wasm32 volatile parameter mask for '${f.pr.name}'")
                 }
                 let base = 0u32

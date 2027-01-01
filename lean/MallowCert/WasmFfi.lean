@@ -1,6 +1,8 @@
+import MallowCert.PolicyWire
 import MallowCert.WasmObject
 
 namespace MallowCert.Wasm
+open PolicyWire
 
 /- All counts, lengths and indices use canonical unsigned LEB32. The
    policy is supplied independently by the source compiler. MWP v1:
@@ -10,15 +12,15 @@ namespace MallowCert.Wasm
 private def readGrant : Reader Grant := do
   let tag ← byte
   let mode ← byte
-  guard (mode ≤ 1)
+  guard (mode == flagOff || mode == flagOn)
   let base ← readU
   let size ← readU
   let region ← match tag with
-    | 0 => pure (Region.slice base (base+1) size)
-    | 1 => pure (.ptr base size)
-    | 2 => pure (.static base size)
+    | wasmSlice => pure (Region.slice base (base+1) size)
+    | wasmPtr => pure (.ptr base size)
+    | wasmStatic => pure (.static base size)
     | _ => failure
-  return ⟨region, mode == 1⟩
+  return ⟨region, mode == flagOn⟩
 
 private def readContract : Reader Contract := do
   let sig ← readSig
@@ -31,7 +33,7 @@ private def readContract : Reader Contract := do
     Volatile bases are sorted, unique ABI indices of exported handles. -/
 private def readProtection (c : Contract) (visible : Bool) : Reader Protection := do
   let tag ← readU
-  let fuel := if tag == 0 then none else some (tag-1)
+  let fuel := if tag == wasmNoFuel.toNat then none else some (tag - wasmFuelBias.toNat)
   if let some k := fuel then guard (c.sig.args[k]? == some .i64)
   let shared ← readVec readU
   guard (shared.isEmpty || visible)
@@ -41,9 +43,9 @@ private def readProtection (c : Contract) (visible : Bool) : Reader Protection :
   return { fuel, shared }
 
 private def readPolicy : Reader WasmPolicy := do
-  expect [0x4d,0x57,0x50]
+  expect wasmMagic.toUTF8.toList
   let version ← byte
-  guard (version == 1 || version == 2)
+  guard (version == wasmVersion || version == wasmProtectedVersion)
   let pages ← readU
   let floor ← readU
   let funcs ← readVec readContract
@@ -51,7 +53,7 @@ private def readPolicy : Reader WasmPolicy := do
     let some name := String.fromUTF8? ⟨(← readChunk).toArray⟩ | failure
     return (name, ← readU)
   let segments ← readVec do return Segment.mk (← readU) (← readChunk)
-  let protection ← if version == 1 then pure [] else do
+  let protection ← if version == wasmVersion then pure [] else do
     let rows ← funcs.zipIdx.mapM fun (c,k) => readProtection c (exports.any (·.2 == k))
     guard (rows.any fun a => a.fuel.isSome || !a.shared.isEmpty)
     pure rows

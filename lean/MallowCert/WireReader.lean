@@ -1,3 +1,5 @@
+import MallowCert.PolicyWire
+
 /- Primitive MWM1 readers. No dependency on Lean's elaborator or the text parser. -/
 namespace MallowCert
 
@@ -46,8 +48,8 @@ instance : WireField UInt32 := ⟨"u32", WireReader.u32⟩
 instance : WireField Int64 := ⟨"i64", do return (← WireReader.u64).toInt64⟩
 instance : WireField Bool := ⟨"bool", do
   match ← WireReader.byte with
-  | 0 => return false
-  | 1 => return true
+  | PolicyWire.flagOff => return false
+  | PolicyWire.flagOn => return true
   | _ => failure⟩
 
 instance [f : WireField α] : WireField (Option α) :=

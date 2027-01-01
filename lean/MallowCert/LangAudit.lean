@@ -53,28 +53,19 @@ private def offsets (p : Bool) (fs : List LayoutField) := (placeFields p 0 fs).m
 open Lean in
 run_cmd do
   let env ← getEnv
-  let mut native : NameSet := {}
-  let mut thms := #[]
+  let mut count : Nat := 0
   for (name, ci) in env.constants do
     let some idx := env.getModuleIdxFor? name | continue
     unless env.header.moduleNames[idx.toNat]! == `MallowCert.Lang do continue
-    if let .axiomInfo ai := ci then
-      let id := privateToUserName name
-      unless !ai.isUnsafe && id.getPrefix.getString! == "bv_decide" &&
-          id.getPrefix.getPrefix.getString! == "_native" && id.getString!.startsWith "ax_" &&
-          ai.type.isAppOfArity ``Eq 3 && ai.type.getAppArgs[0]! == mkConst ``Bool &&
-          ai.type.getAppArgs[1]!.isAppOfArity ``Std.Tactic.BVDecide.Reflect.verifyBVExpr 2 &&
-          ai.type.appArg! == mkConst ``Bool.true do
-        throwError "Unexpected Lang axiom {name}"
-      native := native.insert name
-    if ci.isTheorem then thms := thms.push name
+    if let .axiomInfo _ := ci then
+      throwError "Unexpected Lang axiom {name}"
     if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
       throwError "Incomplete Lang declaration {name}"
-  for name in thms do
+    if ci.isTheorem then count := count + 1
     for ax in ← collectAxioms name do
-      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax || native.contains ax do
+      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "{name} depends on forbidden axiom {ax}"
-  logInfo m!"Audited {thms.size} Lang theorems, {native.toList.length} native bv_decide checks, 0 unexpected axioms, 0 forbidden axioms, 0 sorry"
+  logInfo m!"Audited {count} Lang theorems, 0 native bv_decide checks, 0 unexpected axioms, 0 forbidden axioms, 0 sorry"
 
 private def types : Array ScalarTy := #[.u8,.i8,.u16,.i16,.u32,.i32,.u64,.i64,.bool]
 private def ops : Array ConstBinOp := #[.add,.sub,.mul,.div,.rem,.bitAnd,.bitOr,.bitXor,

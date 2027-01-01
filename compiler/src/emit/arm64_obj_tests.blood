@@ -1723,8 +1723,8 @@ test "arm64 guarded division and an index below a remaining length certify, an u
                 return 0;
             }
             """)?
-        // The front end accepts this divisor, the certifier has no rule for it.
-        let ir = mallow.ir.compile_to_ir("target arm64; export proc ratio(x: u64, y: u64) -> u64 { return x / (y | 1); }", .None).ir
+        // The front end knows bit 1 survives the shift. The certifier loses that bit.
+        let ir = mallow.ir.compile_to_ir("target arm64; export proc ratio(x: u64, y: u64) -> u64 { return x / ((y | 1) << 1); }", .None).ir
         for format in [Arm64Format.Elf64, .MachO64] {
             let out: Result<Vec<u8>, ElfEmitError> = try certified_arm64_object(ir, format)
             assert out is .Err(_)
@@ -2335,7 +2335,7 @@ test "arm64 allow-unsafe refuses what Lean or the raw assembler cannot place" {
             // A safe caller has no contract for unsafe code, and a rejected safe
             // procedure stops the build whatever stands next to it.
             ("$raw export proc c(x: u64) -> u64 { raw(); return x; }", "calls unsafe procedure 'raw'"),
-            ("$raw export proc wrong(x: u64, y: u64) -> u64 { return x / (y | 1); }", "Rejected by Lean: arm64 proc 'wrong'"),
+            ("$raw export proc wrong(x: u64, y: u64) -> u64 { return x / ((y | 1) << 1); }", "Rejected by Lean: arm64 proc 'wrong'"),
             ("$raw proc alone(x: u64) -> u64 { return x; }", "only together with an exported one"),
             ("target arm64; export unsafe proc f() abi aapcs64 { bl nobody; }", "calls 'nobody', which no module declares"),
             ("target arm64; export unsafe proc f() abi aapcs64 { b .gone; }", "no label '.gone'"),
@@ -2718,8 +2718,8 @@ test "arm64 asm listing shows a module Lean refuses and never calls it verified"
         let made = std.sys.command("env")
         made.args = ["BLOOD_JOBS=2", "blood", "build", "--dev", "-o", "$dir/mallow"]
         let _ = std.sys.Process.run(made)?
-        // The front end proves the divisor, the ARM64 checker has no rule for it.
-        std.sys.write_text("$dir/refused.mlw", "target arm64;\nexport proc ratio(x: u64, y: u64) -> u64 { return x / (y | 1); }\n")?
+        // The front end knows bit 1 survives the shift. The certifier loses that bit.
+        std.sys.write_text("$dir/refused.mlw", "target arm64;\nexport proc ratio(x: u64, y: u64) -> u64 { return x / ((y | 1) << 1); }\n")?
         std.sys.write_text("$dir/raw.mlw", "target arm64;\nexport unsafe proc bare() { nop; }\n")?
         std.sys.write_text("$dir/good.mlw", "target arm64;\nexport proc id(x: u64) -> u64 { return x; }\n")?
         for (name, emit, status, note) in [
@@ -3941,7 +3941,7 @@ test "arm64 NEON video QEMU differential, indexed rows, vector calls and six-tap
             if format is .Elf64 { std.sys.Fs.write("$dir/video.o", obj)? }
         }
         let (_, _, _, cfg) = arm64_cfg_artifact([c.ir.clone()], .Elf64)?
-        assert cfg.skipped.len() == 8 && cfg.skipped.all({ s => s.1 == "vector instructions" })
+        assert cfg.checked_procs == 8 && cfg.skipped.is_empty()
         let asm = emit_arm64_gas(c.ir)
         assert asm.contains("ldr q") && asm.contains("str q") && asm.contains("bl diff")
         for r in 8..16u32 { assert !asm.contains(" v$r.") && !asm.contains(" q$r,") }
@@ -4042,7 +4042,7 @@ test "arm64 rodata bound to slice lease uses exact static length on scalar and N
         for fmt in [Arm64Format.Elf64, .MachO64] {
             let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], fmt)?
             check_arm64_artifact(policy, cert, obj, cfg)?
-            assert cfg.checked_procs == 1 && cfg.skipped_procs == 1
+            assert cfg.checked_procs == 2 && cfg.skipped_procs == 0
             if fmt is .Elf64 { std.sys.Fs.write("$dir/rodata.o", obj)? }
         }
         std.sys.write_text("$dir/driver.c", """
@@ -4077,5 +4077,121 @@ test "arm64 rodata bound to slice lease uses exact static length on scalar and N
             """, "arm64-rodata-len", dir.clone()]
         run.timeout_ns = 10_000_000_000
         let _ = std.sys.Process.run(run)?
+    }
+}
+
+test "arm64 signed division, small mask widening and rematerialized constants at branches" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            export proc ratio(h:i64, w:i64, s:i64) -> i64 {
+                if w <= 0 { return 1; }
+                if s > w && s > 0 { return h / s; }
+                return 0;
+            }
+            export proc widen_byte(x:i32) -> i64 { lease a:i32 = x & 255; return i64(a); }
+            export proc widen_half(x:i32) -> i64 { return i64(x & 65535); }
+            export proc widen_bit(x:i32) -> i64 { return i64(x & 1); }
+            inline proc scale(x: i32, n: u32, y: i32) -> u64 {
+                if n == 0 || y <= 0 { return 0; }
+                lease half: u64 = u64(n) << 5;
+                if x < 0 { return half / u64(n); }
+                return (u64(u32(x)) * u64(u32(y)) + half) / u64(n);
+            }
+            export proc scaled(y: i32) -> u64 { return scale(8, 10, y); }
+            """, .None)
+        assert c.diags.is_empty()
+        let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], .Elf64)?
+        assert cfg.checked_procs == 5 && cfg.skipped.is_empty()
+        check_arm64_artifact(policy, cert, bytes, cfg)?
+    }
+}
+
+test "arm64 NEON CFG-TV rejects a stricter rodata copy guard and a shifted store with fresh safety" {
+    provide { mallow.verify.MwCert } {
+        for shifted in [false, true] {
+            let bound = if shifted { 32u32 } else { 16u32 }
+            let c = mallow.ir.compile_to_ir("""
+                target arm64;
+                rodata T: [u8; 16] = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+                export proc rodata_len(d: mut slice<u8>) {
+                    lease z: slice<u8> = T;
+                    if d.len >= $bound && z.len >= 16 {
+                        lease v: v128;
+                        ldr v, [z.ptr];
+                        str v, [d.ptr];
+                    }
+                }
+                """, .None)
+            assert c.diags.is_empty()
+            let code = arm64_code(c.ir.index, c.ir.procs[0], Set.new(), Set.new())
+            let changed = false
+            for i in 0..code.insns.len() {
+                if !shifted && code.insns[i] is .CmpImm { w, n: .X1, k: 16 } {
+                    code.insns[i] = .CmpImm { w, n: .X1, k: 17 }
+                } else if shifted && code.insns[i] is .StrQ { t, n, off: .Scaled { units: 0 } } {
+                    code.insns[i] = .StrQ { t, n, off: .Scaled { units: 1 } }
+                } else { continue }
+                changed = true
+                break
+            }
+            assert changed
+            let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], .Elf64)?
+            assert cfg.checked_procs == 1 && cfg.skipped.is_empty()
+            check_arm64_artifact(policy, cert, bytes, cfg)?
+            let obj = arm_object(c.ir)?
+            obj.text = std.bytes.Bytes.new()
+            obj.fixes = []
+            arm_append(mut obj, code.link()?)?
+            let file = arm_image(obj, .Elf64)?
+            let wire = arm_certificate(obj)?
+            assert file != bytes
+            assert mallow.verify.check_arm64_object_inproc(policy, wire, file) is .Ok
+            assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, wire, file) is .Rejected
+        }
+    }
+}
+
+test "arm64 division preserves word bounds across sign extension, selects and loop-carried remainders" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target arm64;
+            inline proc gcd(a: u32, b: u32) -> u32 {
+                lease n: u32 = 0;
+                while b != 0 && n < 64 {
+                    lease r: u32 = a % b;
+                    a = b;
+                    b = r;
+                    n += 1;
+                }
+                return a;
+            }
+            export proc ratio_scale(scale: u32) -> u32 {
+                lease s: u32 = min(max(scale, 1), 0x400000);
+                return s / max(gcd(s, 0x400000), 1);
+            }
+            export proc ratio_reverse(scale: u32) -> u32 {
+                lease g: u32 = gcd(120, scale);
+                if g == 0 { return 1; }
+                return max(120 / g, 1);
+            }
+            export proc ratio_word(x:i32, y:i32) -> i32 {
+                if y > 0 { return x / y; }
+                return 0;
+            }
+            export proc ratio_max(x:i32, y:i32, z:i32) -> i32 {
+                return x / max(y - z, 1);
+            }
+            export proc ratio_nested(x:u64, y:u64, c:bool) -> u64 {
+                return x / select(c,max(y,1),65536);
+            }
+            export proc ratio_odd(x:u64, y:u64) -> u64 {
+                return x / (y * 32 | 1);
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let (policy, cert, bytes, cfg) = arm64_cfg_artifact([c.ir.clone()], .Elf64)?
+        assert cfg.checked_procs == 6 && cfg.skipped.is_empty()
+        check_arm64_artifact(policy, cert, bytes, cfg)?
     }
 }

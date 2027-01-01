@@ -80,9 +80,16 @@ priv fn cfg_bit(op: str) -> u8 {
     }
 }
 
+// SIMD registers use a separate ABI bank. Project those values out of
+// calls and edge substitutions, keeping every scalar word in order.
+priv fn cfg_vector(pr: mallow.ir.IrProc, v: mallow.ir.ValId) -> bool {
+    pr.vals[v.idx.to_u64()].ty is .Prim(.V128 | .V256 | .V512)
+}
+
 priv fn cfg_values(pr: mallow.ir.IrProc, vals: Vec<mallow.ir.ValId>) -> Vec<u32> {
     let ids: Vec<u32> = []
     for v in vals {
+        if cfg_vector(pr, v) { continue }
         ids.push(v.idx * 2)
         if pr.vals[v.idx.to_u64()].ty.is_fat_handle() { ids.push(v.idx * 2 + 1) }
     }
@@ -99,7 +106,7 @@ priv fn cfg_reason(pr: mallow.ir.IrProc) -> u8 {
     if pr.fuel_reg().is_some() { return 2 }
     if pr.is_export && !pr.requires_preds.is_empty() { return 3 }
     if !pr.slots.is_empty() || !pr.views.is_empty() { return 4 }
-    if pr.vals.any({ v => arm64_is_fp_ty(v.ty) }) { return 5 }
+    if pr.vals.any({ v => v.ty.is_float() }) { return 5 }
     if cfg_values(pr, pr.abi_params.map { p => p.val }).len() > 8 { return 6 }
     for op in pr.ops {
         match op {
@@ -111,6 +118,8 @@ priv fn cfg_reason(pr: mallow.ir.IrProc) -> u8 {
             | .GlobalAddr { .. } | .LoadGlobal { .. } | .StoreGlobal { .. }
             | .LoadGlobalField { .. } | .StoreGlobalField { .. } => {}
             .CheckAssert { is_static, .. } => if !is_static { return 3 }
+            .SimdLoad { mnemonic: "ldr", bytes: 16, .. } | .SimdStore { mnemonic: "str", bytes: 16, .. }
+            | .SimdPure { .. } => {}
             .InlineAsm { .. } => return 7
             .ScalarBitOp { op: kind, .. } => if cfg_bit(kind) == 255 { return 8 }
             _ => return 9
@@ -144,13 +153,38 @@ priv fn cfg_global(mut out: Vec<u8>, store: bool, d: u32, name: str, signed: boo
 priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, op: mallow.ir.IrOp,
     scope: Option<ArmScope>, mi: u64) fails { ElfEmitError } {
     match op {
-        .Return { .. } | .CheckAssert { is_static: true, .. } => out.push(0)
+        .Return { .. } | .CheckAssert { is_static: true, .. } | .SimdPure { .. } => out.push(0)
+        .SimdLoad { base, index, scale, disp, bytes, mask, mnemonic, .. }
+        | .SimdStore { base, index, scale, disp, bytes, mask, mnemonic, .. } => {
+            // Source memory request. An absent index names the block's zero.
+            out.push(if op is .SimdStore { .. } { 24 } else { 23 })
+            out.push_u32_le(base.idx * 2)
+            out.push_u32_le(if index is .Some(i) { i.idx * 2 } else { pr.vals.len().to_u32() * 2 })
+            out.push(bytes.to_u8())
+            out.push_u32_le(std.num.max(scale, 1u64).to_u32())
+            out.push_u32_le(disp.to_u32())
+            out.push(mask ?? 0)
+            out.push(if mask.is_some() { mallow.isa.mask_lane(mnemonic).to_u8() } else { 0 })
+        }
+        .SimdFromGpr { src, .. } => { out.push(25); out.push_u32_le(src.idx * 2) }
+        .SimdToGpr { dst, out_bytes, .. } => {
+            out.push(26)
+            out.push_u32_le(dst.idx * 2)
+            out.push(out_bytes.to_u8())
+        }
+        .PrefixMask { mask, src, bits } => {
+            out.push(27)
+            out.push_u32_le(src.idx * 2)
+            out.push(mask)
+            out.push(bits.to_u8())
+        }
         .Const { dst, value, .. } => {
             out.push(1)
             out.push_u32_le(dst.idx * 2)
             out.push_u64_le(value.to_u64())
         }
         .Copy { dst, src } | .Cast { dst, src, .. } | .PoolTagCast { dst, src, .. } => {
+            if cfg_vector(pr, dst) { out.push(0); return }
             out.push(if op is .Cast { .. } { 3 } else if pr.vals[dst.idx.to_u64()].ty.is_fat_handle() { 13 } else { 2 })
             out.push_u32_le(dst.idx * 2)
             out.push_u32_le(src.idx * 2)
@@ -244,7 +278,7 @@ priv fn cfg_op(mut out: Vec<u8>, idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrPro
                 for w in words { out.push_u32_le(w) }
             } else {
                 out.push(9)
-                out.push_u32_le(if dst is .Some(v) { v.idx * 2 } else { std.u32.MAX })
+                out.push_u32_le(if dst is .Some(v) && !cfg_vector(pr, v) { v.idx * 2 } else { std.u32.MAX })
                 let name = if scope is .Some(sc) { sc.calls.get_cloned(callee) ?? callee.clone() } else { callee.clone() }
                 cfg_name(mut out, name)
                 cfg_ids(mut out, words)
@@ -277,9 +311,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
         let reasons = ["", "unsafe", "bounded fuel", "runtime guard", "local storage or view",
             "floating point", "stack arguments", "inline assembly", "instruction intrinsic", "extended IR"]
         report.skipped_procs += 1
-        // Reason 5 covers both classes using the FP/SIMD register bank.
-        let vectors = reason == 5 && pr.vals.any({ v => v.ty is .Prim(.V128) })
-        let why = if vectors { "vector instructions" } else { reasons[reason.to_u64()].clone() }
+        let why = reasons[reason.to_u64()].clone()
         report.coverage.skip(name, pr.span.line, why)
         report.skipped.push((name.clone(), why))
         return
@@ -292,7 +324,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
     out.push_u32_le(pr.vals.len().to_u32() * 2)
     for i in 0..pr.vals.len() {
         out.push(cfg_type(pr.vals[i].ty))
-        out.push_u32_le(cfg_home(code.homes[i].primary))
+        out.push_u32_le(if pr.vals[i].ty is .Prim(.V128) { std.u32.MAX } else { cfg_home(code.homes[i].primary) })
         if code.homes[i].primary is .Imm(k) { out.push_u64_le(k.to_u64()) }
         out.push(0)
         out.push_u32_le(cfg_home(code.homes[i].aux ?? .Unread))
@@ -315,7 +347,7 @@ priv fn cfg_proc(mut report: Arm64CfgReport, idx: mallow.ir.ModuleIndex, pr: mal
             if op is .Return { value } { returned = .Some(value) }
         }
         if returned is .Some(ret) {
-            if ret is .Some(v) { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
+            if ret is .Some(v) && !cfg_vector(pr, v) { out.push(1); out.push_u32_le(v.idx * 2) } else { out.push(0) }
         } else if exits[bi].len() == 1 {
             out.push(2)
             cfg_edge(mut out, pr, pr.edges[exits[bi][0]])?

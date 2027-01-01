@@ -15,6 +15,7 @@ inductive Op where
   | alu (o : AluOp) (w : Width)
   | mul (w : Width)
   | high
+  | bzhi (w : Width)
   | sign (w : Width)
   | divide (signed rem : Bool) (w : Width)
   | minus (w : Width)
@@ -46,6 +47,7 @@ def divide (signed : Bool) := if signed then execDivS else execDivU
 
 def eval : Algebra Op
   | .alu o w,x,y,_ => evalAlu o w x y
+  | .bzhi w,x,y,_ => bzhiBits w x y
   | .mul w,x,y,_ => writeBits w 0 (readBits w x * readBits w y)
   | .high,x,y,_ => BitVec.ofNat 64 ((x.toNat * y.toNat) >>> 64)
   | .sign w,x,_,_ => signWord w x
@@ -325,12 +327,47 @@ def load (a : Sym) (pc k : Nat) (d : Reg) (m : MemOp) (sx : Bool) : Option Out :
   let (b,j,u,o) ← memArgs a m
   return .effect (.load m.width.bytes sx u o) [b,j] (pc+1) (a.put d (some (.reply k)))
 
+/-- NUL is excluded from symbol names. These observable requests use the
+    Core call event without applying any SysV register clobbers. -/
+def vecTag (store : Bool) (bytes mask lane : Nat) :=
+  s!"\x00simd:{store}:{bytes}:{mask}:{lane}"
+def inputTag := "\x00toVec"
+def outputTag (bytes : Nat) := s!"\x00fromVec:{bytes}"
+def maskTag (k bits : Nat) := s!"\x00kmov:{k}:{bits}"
+
+/-- Observe the complete addressing tuple, even for a fully masked move. -/
+def vecArgs (a : Sym) (m : MemOp) : Option (List E) := do
+  guard (m.global = none)
+  return [← a.reg (← m.base), ← indexArg a m.index,
+    .lit (BitVec.ofNat 64 m.scale),lit m.disp]
+
+def vecSpill (a : Sym) (m : VecMem) : Sym :=
+  {a with slot := fun j =>
+    if incoming ≤ j || m.disjoint 0 (8*j) then a.slot j else none}
+
 def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
   let next := fun b => Transfer.next (O := Op) (pc+1) b
   let put := fun (d : Reg) (x : E) => next (a.put d (some x))
   let write := fun (d : Reg) (x : E) => next (a.forget.put d (some x))
   match i with
-  | .nop => return next a
+  | .nop | .vecPure => return next a
+  | .vecPtest _ none | .ucomis .. => return next a.forget
+  | .gprToVec src =>
+    return .effect (.call inputTag) [← a.reg src] (pc+1) a
+  | .vecToGpr dst w bits =>
+    guard (wide w)
+    return .effect (.call (outputTag bits.bytes)) [] (pc+1) (a.put dst (some (.reply req.1)))
+  | .bzhi w d s c => return write d (bin (.bzhi w) (← a.reg s) (← a.reg c))
+  | .kmovFromGpr w k src =>
+    return .effect (.call (maskTag k.index.val w.width.bits)) [← a.reg src] (pc+1) a
+  | .vecLoad _ m =>
+    if m.stack then return next a
+    return .effect (.call (vecTag false m.size.bytes 0 0)) (← vecArgs a m.addr) (pc+1) a
+  | .vecStore _ m =>
+    if m.stack then return next (vecSpill a m)
+    return .effect (.call (vecTag true m.size.bytes 0 0)) (← vecArgs a m.addr) (pc+1) a
+  | .maskedMove wr lane _ k _ m =>
+    return .effect (.call (vecTag wr m.size.bytes k.index.val lane)) (← vecArgs a m.addr) (pc+1) a
   | .movReg .w64 d s => return next (a.put d (a.reg s))
   | .movReg .w32 d s => return next (a.put d ((a.reg s).map (un (.zx .w32))))
   | .movImm w d k =>
@@ -419,14 +456,29 @@ def lift (a : Sym) (pc : Nat) (i : Insn) (req : Nat × Nat) : Option Out := do
   | _ => failure
 
 def silent : Insn → Prop
+  | .vecLoad _ m | .vecStore _ m => m.stack
+  | .gprToVec .. | .vecToGpr .. | .kmovFromGpr .. | .maskedMove .. => False
   | .loadMem .. | .movzxMem .. | .movsxMem .. | .storeReg .. | .lea .. | .callSafe .. | .ret => False
   | _ => True
 
 def atAddress (s : MachineState) (m : MemOp) (base idx : Word) (scale offset : Nat) :=
   evalMemAddr s.regs s.mem m = base + idx * BitVec.ofNat 64 scale + BitVec.ofNat 64 offset
 
+def vecAddress (s : MachineState) (m : MemOp) : List Word → Prop
+  | [b,j,u,o] => u = BitVec.ofNat 64 m.scale ∧ o = BitVec.ofInt 64 m.disp ∧
+      evalMemAddr s.regs s.mem m = b + j*u + o
+  | _ => False
+
 def observe (s : MachineState) (i : Insn) (e : Event) (args : List Word) : Prop :=
   match i,e,args with
+  | .gprToVec src, .call f, [x] => f = inputTag ∧ s.regs.get src = x
+  | .vecToGpr _ _ bits, .call f, [] => f = outputTag bits.bytes
+  | .kmovFromGpr w k src, .call f, [x] =>
+    f = maskTag k.index.val w.width.bits ∧ s.regs.get src = x
+  | .vecLoad _ m, .call f, xs => f = vecTag false m.size.bytes 0 0 ∧ vecAddress s m.addr xs
+  | .vecStore _ m, .call f, xs => f = vecTag true m.size.bytes 0 0 ∧ vecAddress s m.addr xs
+  | .maskedMove wr lane _ k _ m, .call f, xs =>
+    f = vecTag wr m.size.bytes k.index.val lane ∧ vecAddress s m.addr xs
   | .loadMem _ _ m, .load n false u o, [b,j]
   | .movzxMem _ _ m, .load n false u o, [b,j]
   | .movsxMem _ _ m, .load n true u o, [b,j] => n = m.width.bytes ∧ atAddress s m b j u o
@@ -441,7 +493,7 @@ def observe (s : MachineState) (i : Insn) (e : Event) (args : List Word) : Prop 
 
 def response (_ : MachineState) (i : Insn) (t : MachineState) : Word :=
   match i with
-  | .loadMem _ d _ | .movzxMem _ d _ | .movsxMem _ d _ | .lea _ d _ => t.regs.get d
+  | .vecToGpr d .. | .loadMem _ d _ | .movzxMem _ d _ | .movsxMem _ d _ | .lea _ d _ => t.regs.get d
   | _ => t.regs.get .rax
 
 def transitions (prog : Array Insn) (rid : Nat) (s : MachineState) (i : Insn) (t : MachineState) :=
@@ -623,6 +675,42 @@ theorem Agrees.reply (h : Agrees v r a s) {k d val}
     Agrees v r (a.put d (some (.reply k))) {s with regs := s.regs.set d val} :=
   h.write (by simpa [RegFile.set,Term.eval] using reply)
 
+theorem vecArgs_ok {m xs} (h : Agrees v r a s) (args : vecArgs a m = some xs) :
+    vecAddress s m (xs.map (Term.eval eval v r)) := by
+  simp [vecArgs,guard,Option.bind_eq_some_iff] at args
+  obtain ⟨hg,b,hb,x,hx,j,hj,rfl⟩ := args
+  cases hi : m.index <;> simp [indexArg,hi] at hj
+  · subst j
+    simp [vecAddress,evalMemAddr,hg,hb,hi,lit,zero,Term.eval,h.reg hx]
+  · simp [vecAddress,evalMemAddr,hg,hb,hi,lit,Term.eval,h.reg hx,h.reg hj]
+
+theorem Agrees.vecSpill (h : Agrees v r a s) {m : VecMem} (frame : m.inFrame s.mem.spDelta) :
+    Agrees v r (vecSpill a m) {s with pc := s.pc+1, vecCount := s.vecCount+1, slots := fun k => if m.disjoint s.mem.spDelta k then s.slots k else none} := by
+  refine ⟨h.reg,?_,h.flags⟩
+  intro j x hx
+  simp [X86.Cfg.vecSpill,VecMem.disjoint] at hx
+  have old := h.slot hx.2
+  simp [VecMem.inFrame] at frame
+  simp only [slotWord,VecMem.disjoint,decide_eq_true_eq] at old ⊢
+  split <;> rename_i hj <;> simp only [hj,↓reduceIte] at old <;> split <;> first | exact old | omega
+
+/-- Active lanes may update regions, and suppressed lanes may zero vector
+    bytes. Neither operation can change a scalar home or the flags. -/
+theorem Agrees.masked (h : Agrees v r a s) {n wr lane reg k z m j}
+    (run : maskedLanes n wr lane reg k z m j s = some t) : Agrees v r a t := by
+  induction j generalizing s with
+  | zero => cases run; exact h
+  | succ j ih =>
+    rw [maskedLanes] at run
+    dsimp only at run
+    split at run
+    · split at run <;> refine ih ?_ run <;> exact ⟨h.reg,h.slot,h.flags⟩
+    · split at run
+      · contradiction
+      split at run
+      · contradiction
+      split at run <;> refine ih ?_ run <;> exact ⟨h.reg,h.slot,h.flags⟩
+
 set_option maxHeartbeats 6000000 in
 theorem lift_ok {i req tr pc}
     (h : Agrees v r a s) (base : s.pc = pc)
@@ -655,6 +743,83 @@ theorem lift_ok {i req tr pc}
     simp only [model,h.flags hf]
     rw [positive_ok c]
     cases (positive c).2 <;> cases evalCond (positive c).1 s.flags <;> rfl
+  case vecPure =>
+    simp [lift] at ok
+    subst tr; cases run
+    exact ⟨trivial,rfl,h.reg,h.slot,h.flags⟩
+  case ucomis =>
+    simp [lift] at ok
+    subst tr; cases run
+    exact ⟨trivial,rfl,h.reg,h.slot,by simp [Sym.forget]⟩
+  case vecPtest _ mem =>
+    cases mem <;> simp [lift] at ok
+    subst tr
+    simp at run
+    subst t
+    exact ⟨trivial,rfl,h.reg,h.slot,by simp [Sym.forget]⟩
+  case gprToVec =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,rfl⟩ := ok
+    split at run
+    · contradiction
+    cases run
+    exact ⟨⟨rfl,h.reg hx⟩,rfl,fun _ => ⟨h.reg,h.slot,h.flags⟩⟩
+  case vecToGpr =>
+    simp [lift,guard,Option.bind_eq_some_iff] at ok
+    obtain ⟨_,rfl⟩ := ok
+    split at run
+    · contradiction
+    cases run
+    refine ⟨rfl,rfl,fun reply => ?_⟩
+    exact ⟨((h.advance _).reply reply).reg,h.slot,h.flags⟩
+  case bzhi =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,y,hy,rfl⟩ := ok
+    split at run
+    · contradiction
+    cases run
+    refine ⟨trivial,rfl,((h.advance _).forget _).write ?_⟩
+    simp only [bin,mk_eval,h.reg hx,h.reg hy]; rfl
+  case kmovFromGpr =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,hx,rfl⟩ := ok
+    cases run
+    exact ⟨⟨rfl,h.reg hx⟩,rfl,fun _ => ⟨h.reg,h.slot,h.flags⟩⟩
+  case vecLoad aligned m =>
+    split at run
+    · cases run
+      by_cases stack : m.stack = true <;> simp [lift,stack,Option.bind_eq_some_iff] at ok
+      · subst tr; exact ⟨stack,rfl,h.reg,h.slot,h.flags⟩
+      obtain ⟨xs,hx,rfl⟩ := ok
+      exact ⟨⟨rfl,vecArgs_ok h hx⟩,rfl,fun _ => ⟨h.reg,h.slot,h.flags⟩⟩
+    · contradiction
+  case vecStore aligned m =>
+    split at run
+    · rename_i stack
+      simp [lift,stack] at ok
+      subst tr
+      split at run
+      · rename_i frame
+        cases run
+        exact ⟨stack,rfl,h.vecSpill (Bool.and_eq_true_iff.mp frame).1⟩
+      · contradiction
+    · rename_i stack
+      simp [lift,stack,Option.bind_eq_some_iff] at ok
+      obtain ⟨xs,hx,rfl⟩ := ok
+      split at run
+      · contradiction
+      split at run
+      · contradiction
+      cases run
+      exact ⟨⟨rfl,vecArgs_ok h hx⟩,rfl,fun _ => ⟨h.reg,h.slot,h.flags⟩⟩
+  case maskedMove =>
+    simp [lift,Option.bind_eq_some_iff] at ok
+    obtain ⟨xs,hx,rfl⟩ := ok
+    split at run
+    · contradiction
+    rename_i u hu
+    cases run
+    exact ⟨⟨rfl,vecArgs_ok h hx⟩,rfl,fun _ => (h.masked hu).advance _⟩
   case jmp | nop =>
     simp [lift] at ok; subst tr; cases run; exact ⟨trivial,rfl,h.advance _⟩
   case adjRsp delta =>

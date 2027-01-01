@@ -122,10 +122,36 @@ theorem displaceW_sound (h : Holds im e ν a s) {x : X} {v : Value} (hv : v.den 
 
 /-! Ghosts. A location with no symbolic value is named before use, and a value
     that differs between two paths is named where they meet. Rebinding first
-    drops every fact about the previous value of the ghost. -/
+    drops every dependency on the previous value of the ghost. -/
+theorem upper_cap (es : List DiffEdge) (i : Nat) : upper es i ≤ 2^64-1 := by
+  unfold upper
+  generalize 2^64-1 = b
+  induction reach es i generalizing b with
+  | nil => exact Nat.le_refl _
+  | cons m ms ih => exact Nat.le_trans (ih _) (Nat.min_le_left _ _)
+
+/-- A register alias can outlive the old ghost, for instance when swapping
+    the operands of Euclid's algorithm. Keep only its unconditional bounds. -/
+def forgetRef (es : List DiffEdge) : Value → Value
+  | .ref i => .bits ⟨BitVec.ofNat 64 (lower es i),BitVec.ofNat 64 (upper es i)⟩ .unknown
+  | _ => .top
+
+theorem forgetRef_sound (h : Holds im e ν a s) {w : X} {v : Value}
+    (hv : v.den im (env e ν) w) (ρ : Nat → X) : (forgetRef a.edges v).den im ρ w := by
+  cases v <;> try exact True.intro
+  case ref i =>
+    rw [Value.den] at hv
+    subst w
+    have lo := lower_sound h.edges i
+    have hi := upper_sound h.edges i
+    refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat]
+    · exact Nat.le_trans (Nat.mod_le ..) lo
+    · rw [Nat.mod_eq_of_lt (Nat.lt_succ_of_le (upper_cap a.edges i))]
+      exact hi
+
 def scrub (g : Nat) (a : Abs) : Abs :=
   {a with
-    reg := fun r => if (a.reg r).free g then a.reg r else .top
+    reg := fun r => if (a.reg r).free g then a.reg r else forgetRef a.edges (a.reg r)
     cmp := if cmpFree g a.cmp then a.cmp else none
     edges := a.edges.filter fun d => !uses g d.lhs && !uses g d.rhs
     mem := a.mem.filter fun m => m.2.free g}
@@ -137,7 +163,7 @@ theorem scrub_sound (h : Holds im e ν a s) (g : Nat) (x : X) :
     simp only [scrub]
     split
     · exact den_upd (by assumption) x (h.reg r hr)
-    · trivial
+    · exact forgetRef_sound h (h.reg r hr) _
   · simp only [scrub]
     split
     · exact cmp_upd (by assumption) x h.cmp
@@ -170,13 +196,6 @@ theorem Derived.graph_sound {op : Derived} {ρ : Core.Env} {d i j lo : Nat}
   · have hi := (ρ j).isLt
     exact Core.DiffGraph.stepRem_sound (Core.DiffGraph.addRange_sound h hl (by omega)) hv
 
-theorem upper_cap (es : List DiffEdge) (i : Nat) : upper es i ≤ 2^64-1 := by
-  unfold upper
-  generalize 2^64-1 = b
-  induction reach es i generalizing b with
-  | nil => exact Nat.le_refl _
-  | cons m ms ih => exact Nat.le_trans (ih _) (Nat.min_le_left _ _)
-
 /-- Constant bounds of a new name. -/
 def span (g lo hi : Nat) : List DiffEdge :=
   (if 0 < lo then [⟨constId lo,8*g,0⟩] else []) ++ if hi < 2^64-1 then [⟨8*g,constId hi,0⟩] else []
@@ -202,7 +221,9 @@ def facts (g : Nat) (v : Value) (es : List DiffEdge) : List DiffEdge :=
   | .lit k => [⟨8*g,constId k.toNat,0⟩,⟨constId k.toNat,8*g,0⟩]
   | .bits iv _ => span g iv.lo.toNat iv.hi.toNat
   | .test _ _ => [⟨8*g,constId 1,0⟩]
-  | .ref h => span g (lower es h) (kindCap h) ++ if uses g h then [] else [⟨8*g,h,0⟩,⟨h,8*g,0⟩]
+  -- A later binding at the same join can retire h, so copy both bounds
+  -- before relying on the equality edges (e.g. rotating Euclid operands).
+  | .ref h => span g (lower es h) (upper es h) ++ if uses g h then [] else [⟨8*g,h,0⟩,⟨h,8*g,0⟩]
   | .plus h k =>
     if upper es h + k.toNat < 2^64 ∨ es.any (fun d => d.lhs == h && k.toNat ≤ d.offset) = true then
       span g (lower es h + k.toNat) (upper es h + k.toNat) ++
@@ -264,7 +285,7 @@ theorem facts_sound {es : List DiffEdge} (hes : ∀ d ∈ es, d.holds (env e ν)
     rw [Value.den] at hv
     intro d hd
     rcases List.mem_append.mp hd with hd | hd
-    · exact range (by rw [hv]; exact lower_sound hes h) (by rw [hv]; exact kindCap_sound e ν h) d hd
+    · exact range (by rw [hv]; exact lower_sound hes h) (by rw [hv]; exact upper_sound hes h) d hd
     split at hd
     · contradiction
     · rename_i fr
@@ -418,6 +439,13 @@ def nameSlot (g : Nat) (n : R) (off : Nat) (a : Abs) : Abs :=
   | some o => if vague ((a.mem.lookup o).getD .top) then bindLoc g (.stack o) a else a
   | none => a
 
+/-- A sign projection needs a full atom even for a non-wrapping sum. -/
+private def needAtom (op : Ext) (v : Value) : Bool :=
+  (op matches .sxtw) && match v with
+    | .ref i => i%8 != 0
+    | .lit _ => false
+    | _ => true
+
 /-- Operands an instruction compares, adds, copies or spills get a name. -/
 def prep (p : Arm64Policy) (pc : Nat) (i : Arm64Insn) (a : Abs) : Abs :=
   let g := ghostAt pc 0
@@ -427,9 +455,12 @@ def prep (p : Arm64Policy) (pc : Nat) (i : Arm64Insn) (a : Abs) : Abs :=
   | .cmpImm _ n _ => nameSum p g n a
   | .mem op t _ (.index m _) => nameReg (g+1) m (if op matches .str .w64 then nameReg g t a else a)
   | .memF _ _ _ _ (.index m _) => nameReg g m a
-  | .addImm _ _ _ n _ | .mov _ _ n | .extend _ _ n | .cbz _ n _ | .cbnz _ n _
+  | .addImm _ _ _ n _ | .mov _ _ n | .cbz _ n _ | .cbnz _ n _
   | .mem (.str .w64) n _ _ => nameReg g n a
   | .mem (.ldr .w64) _ n (.scaled k) => nameSlot g n (k.toNat*8) a
+  | .csel _ _ n m _ => nameReg (g+1) m (nameReg g n a)
+  | .extend op _ n =>
+    if needAtom op (a.reg n) then bindLoc g (.reg n) a else nameReg g n a
   | _ => a
 
 theorem name_sound (h : Holds im e ν a s) (g : Nat) (r : R) : ∃ ν', Holds im e ν' (nameReg g r a) s := by
@@ -446,8 +477,10 @@ theorem prep_sound (h : Holds im e ν a s) (pc : Nat) (i : Arm64Insn) : ∃ ν',
   split
   case h_4 n m => obtain ⟨_,h⟩ := sum_name_sound (p := p) h (ghostAt pc 0) n; exact sum_name_sound h _ _
   case h_5 => exact sum_name_sound h _ _
-  case h_15 => exact ⟨_,h⟩
-  case h_14 =>
+  case h_16 => exact ⟨_,h⟩
+  case h_15 => split <;> first | exact bind_sound h _ _ | exact name_sound h _ _
+  case h_14 n m _ => obtain ⟨_,h⟩ := name_sound h (ghostAt pc 0) n; exact name_sound h _ _
+  case h_13 =>
     unfold nameSlot
     split
     · split
@@ -500,7 +533,9 @@ def selectVal (a : Abs) (w : Arm64Width) (n m : R) (c : Arm64Cond) : Value :=
     let own := a.cmp = some (i,0,j)
     if c = .lo ∧ own then .derived .minimum i j else
     -- Next to a word that is not negative, so is the signed maximum.
-    if c = .gt ∧ own ∧ upper a.edges j < 2^63 then .bits ⟨BitVec.ofNat 64 (lower a.edges j),BitVec.ofNat 64 (2^63-1)⟩ .unknown else
+    if c = .gt ∧ own ∧ upper a.edges j < 2^63 then
+      .bits ⟨BitVec.ofNat 64 (lower a.edges j),
+        BitVec.ofNat 64 (max (nonnegCap i) (upper a.edges j))⟩ .unknown else
     let lo := if c = .hi ∧ own then lower a.edges j else min (lower a.edges i) (lower a.edges j)
     .bits ⟨BitVec.ofNat 64 lo,BitVec.ofNat 64 (max (upper a.edges i) (upper a.edges j))⟩ .unknown
   | _,_,_ => .top
@@ -546,9 +581,20 @@ theorem select_sound (h : Holds im e ν a s) {w : Arm64Width} {n m : R} {c : Arm
       obtain ⟨rfl,eq,low⟩ := top
       rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
       rw [cmp]
-      refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat] <;>
-        split <;> rename_i t <;> try have := signed_gt (.inl rfl) (Nat.lt_of_le_of_lt uj low) t
-      all_goals simp at * <;> omega
+      have limit : max (nonnegCap i) (upper a.edges j) < 2^64 := by
+        unfold nonnegCap; split <;> omega
+      refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat]
+      · refine Nat.le_trans (Nat.mod_le ..) ?_
+        split
+        · rename_i t
+          have := (signed_gt (.inl rfl) (Nat.lt_of_le_of_lt uj low) t).1
+          omega
+        · exact lj
+      · rw [Nat.mod_eq_of_lt limit]
+        split
+        · rename_i t
+          exact Nat.le_trans (nonnegCap_sound (signed_gt (.inl rfl) (Nat.lt_of_le_of_lt uj low) t).2) (Nat.le_max_left ..)
+        · exact Nat.le_trans uj (Nat.le_max_right ..)
     rw [ite_eq_right top]
     refine ⟨⟨?_,?_⟩,by change _ &&& ~~~(BitVec.allOnes 64) = 0; simp⟩ <;> rw [BitVec.le_def,BitVec.toNat_ofNat]
     · refine Nat.le_trans (Nat.mod_le _ _) ?_
@@ -613,6 +659,10 @@ def advance (p : Arm64Policy) (a : Abs) : Arm64Insn → Option Abs
     put a d (match op with
       | .uxtb => narrow a.edges 2 (a.reg n)
       | .uxth => narrow a.edges 3 (a.reg n)
+      | .sxtw => match a.reg n with
+        | .ref i => if i%8 = 0 then .ref (i+7) else .top
+        | .lit k => .lit (extend k .sxtw)
+        | _ => .top
       | _ => match a.reg n with | .lit k => .lit (extend k op) | _ => .top)
   | .csel w d n m c => do
     guard (n ≠ .sp ∧ m ≠ .sp)
@@ -792,6 +842,17 @@ theorem advance_sound (wf : MemWF im) (he : Entry p im e) (h : Holds im e ν a s
     cases op <;> try trivial
     · exact narrow_sound h (h.reg _ ok.1) (.inr (.inl rfl))
     · exact narrow_sound h (h.reg _ ok.1) (.inr (.inr rfl))
+    case sxtw =>
+      have hv := h.reg n ok.1
+      cases eq : a.reg n <;> try exact True.intro
+      · rw [eq,Value.den] at hv
+        dsimp only
+        split
+        · rename_i hi
+          rw [Value.den,env_sxtw e ν hi,hv]
+        · trivial
+      · rw [eq,Value.den] at hv
+        rw [hv]; rfl
     all_goals
       have hv := h.reg n ok.1
       cases eq : a.reg n <;> try exact True.intro

@@ -274,12 +274,14 @@ def covers (g : Graph) (n : Node) : Bool := (states g n.1).any fun f => implies 
 /-- The outcome of a comparison that the assertion already decides. -/
 def known (a : Abs) (c : Arm64Cond) : Bool :=
   match a.cmp with
-  | some (i,k,l) => k == 0 && match c with
+  | some (i,k,l) => k == 0 && ((match cval i, cval l with
+    | some x, some y => (flags .w64 false (BitVec.ofNat 64 x) (BitVec.ofNat 64 y)).holds c
+    | _,_ => false) || match c with
     | .ls => prove a.edges i l 0
     | .lo => prove a.edges i l 1
     | .hs => prove a.edges l i 0
     | .hi => prove a.edges l i 1
-    | _ => false
+    | _ => false)
   | none => false
 
 theorem known_sound (h : Holds im e ν a s) {c} (ok : known a c = true) : s.nzcv.holds c = true := by
@@ -287,9 +289,14 @@ theorem known_sound (h : Holds im e ν a s) {c} (ok : known a c = true) : s.nzcv
   unfold known at ok
   split at ok <;> try contradiction
   rename_i i k l eq
-  simp only [Bool.and_eq_true,beq_iff_eq] at ok
+  simp only [Bool.or_eq_true,Bool.and_eq_true,beq_iff_eq] at ok
   obtain ⟨rfl,bound⟩ := ok
   rw [eq,CmpDen,show env e ν i + 0 = env e ν i by simp] at cmp
+  rcases bound with exactFlags | bound
+  · split at exactFlags <;> try contradiction
+    rename_i x y hx hy
+    rw [← cval_sound e ν hx,← cval_sound e ν hy,BitVec.ofNat_toNat,BitVec.ofNat_toNat] at exactFlags
+    rw [cmp]; exact exactFlags
   cases t : s.nzcv.holds c
   · have flip : s.nzcv.holds (inverse c) = true := by rw [inverse_holds,t]; rfl
     rw [cmp] at flip
@@ -388,7 +395,7 @@ private def Value.mentions : Value → List Nat
   | .test (some (i,_,l)) _ => [i,l]
   | _ => []
 
-private def isGhost (i : Nat) : Bool := i%8 < 4 && ghost0 ≤ i/8
+private def isGhost (i : Nat) : Bool := (i%8 < 4 || i%8 == 7) && ghost0 ≤ i/8
 
 /-- Eliminate ghosts no value mentions, keeping the bounds that pass through
     them, and store registers in a table. -/

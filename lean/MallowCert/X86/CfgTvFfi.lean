@@ -167,6 +167,31 @@ private def readOp (ts : Array Nat) (homes : Array (Option H)) (baseRid : Nat)
   let tag := (← byte).toNat
   match tag with
   | 0 => return []
+  | 23 | 24 =>
+    let a ← val
+    let j := (← u32).toNat
+    let bytes := (← byte).toNat
+    let stride := (← u32).toNat
+    let off := (← u32).toNat
+    let mask := (← byte).toNat
+    let lane := (← byte).toNat
+    guard (j ≤ n && [1,2,4,8,16,32,64].contains bytes && [1,2,4,8].contains stride &&
+      off < 2^31 && mask ≤ 7 && (if mask == 0 then lane == 0 else [1,4,8].contains lane))
+    return [.const (n+1) (BitVec.ofNat 64 stride),.const (n+2) (BitVec.ofNat 64 off),
+      .call none (vecTag (tag == 24) bytes mask lane) [a,j,n+1,n+2]]
+  | 25 => return [.call none inputTag [← val]]
+  | 26 =>
+    let d ← val
+    let bytes := (← byte).toNat
+    guard ([1,2,4,8].contains bytes)
+    return [.call (some d) (outputTag bytes) []]
+  | 27 =>
+    let src ← val
+    let mask := (← byte).toNat
+    let bits := (← byte).toNat
+    guard (0 < mask && mask ≤ 7 && [16,32,64].contains bits)
+    return [.const (n+1) (BitVec.allOnes 64),.binop (n+2) (.bzhi .w64) (n+1) src,
+      .call none (maskTag mask bits) [n+2]]
   | 1 => return [.const (← val) (BitVec.ofNat 64 (← u64).toNat)]
   | 2 | 3 | 18 =>
     let d ← val

@@ -195,15 +195,12 @@ theorem return_sound (he : Entry p im e) (h : Holds im e ν a s) {addr u}
     · intro i hi; exact (same _ (by omega) (by omega)).1
 
 /-- A floor above a ceiling. No execution reaches such a state. -/
-def infeasible (es : List SymEdge) : Bool :=
-  es.any (fun d => (cval d.rhs).isSome || kindCap d.rhs < 2^64-1) &&
-  es.any fun d => match cval d.lhs with
-    | some k => upper es d.rhs < k + d.offset
-    | none => false
+def infeasible (es : List SymEdge) : Bool := es.any fun d => match cval d.lhs with
+  | some k => upper es d.rhs < k + d.offset
+  | none => false
 
 theorem infeasible_sound {es : List SymEdge} (h : ∀ d ∈ es, d.holds (env e ν)) (no : infeasible es = true) : False := by
-  simp only [infeasible,Bool.and_eq_true] at no
-  obtain ⟨d,hd,no⟩ := List.any_eq_true.mp no.2
+  obtain ⟨d,hd,no⟩ := List.any_eq_true.mp no
   have le := h d hd
   have top := upper_sound h d.rhs
   unfold SymEdge.holds at le
@@ -435,12 +432,14 @@ private def compact (a : Abs) : Abs := Id.run do
   let reg := fun r : R => tab[if r == .xzr then 32 else r.code.toNat]?.getD .top
   if a.edges.isEmpty || !a.edges.any (fun d => d.lhs.isGhost || d.rhs.isGhost) then return {a with reg}
   let mut live : Std.HashSet Sym := {}
+  let addOne (s : Std.HashSet Sym) (x : Sym) : Std.HashSet Sym :=
+    let s := s.insert x
+    if x.isFull then s.insert (.sxtw x) else s
   let addSym (s : Std.HashSet Sym) (i : Sym) : Std.HashSet Sym :=
-    let s := s.insert i
-    let s := match i with
-      | .diff x y | .sum x y => (s.insert x).insert y
-      | _ => s
-    if i.isFull then s.insert (.sxtw i) else s
+    let s := addOne s i
+    match i with
+    | .diff x y | .sum x y => addOne (addOne s x) y
+    | _ => s
   for v in tab do
     for i in v.mentions do live := addSym live i
   for m in a.mem do
@@ -458,7 +457,7 @@ private def compact (a : Abs) : Abs := Id.run do
       if i.isGhost && !live.contains i && !seenDead.contains i then
         seenDead := seenDead.insert i
         dead := i :: dead
-  for g in dead do
+  for g in dead.reverse do
     -- Limit fanout in inference. Closure rechecks every retained edge.
     if (es.countP (·.rhs == g)) * (es.countP (·.lhs == g)) ≤ 64 then
       es := eliminateSym es g
@@ -578,15 +577,8 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
       if !okB then failed := d :: failed
   -- A bound implied through an edge that fails here must be stated directly,
   -- including relational bounds dropped behind a constant bridge `l + o ≤ c ≤ k ≤ r`.
-  let constFloorFailed := failed.any fun f => (cval f.lhs).isSome
   let through := b.edges.filterMap fun d =>
-    if failed.any (fun f => f.lhs == d.lhs || f.lhs == d.rhs) || (constFloorFailed && (cval d.rhs).isSome) then
-      some d.lhs
-    else none
-  let mut constFloors : List (Nat × Sym) := []
-  for e in b.edges do
-    if let some k := cval e.lhs then
-      if (cval e.rhs).isNone then constFloors := (k + e.offset, e.rhs) :: constFloors
+    if failed.any fun f => f.lhs == d.lhs || f.lhs == d.rhs then some d.lhs else none
   let mut extra : List SymEdge := []
   for l in through.eraseDups do
     let (ms, cb) := match cacheB.reached[l]? with
@@ -597,18 +589,41 @@ private def join (limits : List Nat) (pc : Nat) (widen : Bool) (f : Fix) (a : Ab
     cacheB := cb
     for m in ms do
       extra := ⟨l, m.1, m.2⟩ :: extra
-      if let some cv := cval m.1 then
-        for (floor, r) in constFloors do
-          if l != r && cv ≤ floor then
-            let gap := floor - cv + m.2
-            extra := (if gap > 0 then [⟨l, r, 0⟩] else []) ++
-              (if gap > 1 then [⟨l, r, 1⟩] else []) ++ ⟨l, r, gap⟩ :: extra
   for d in failed do
     if (cval d.rhs).isSome then
       let (hiA, ca) := cacheA.upper d.lhs; cacheA := ca
       let (hiB, cb) := cacheB.upper d.lhs; cacheB := cb
       let hi := max hiA hiB
       if let some k := limits.find? (hi ≤ ·) then extra := ⟨d.lhs, Sym.const k, 0⟩ :: extra
+  -- Recover relational bounds dropped behind a constant bridge `l + o ≤ c ≤ k ≤ r`
+  -- after constant limit fallbacks, so constant ceilings are never shadowed by them.
+  let mut constFloors : List (Nat × Sym) := []
+  for e in b.edges do
+    if let some k := cval e.lhs then
+      if (cval e.rhs).isNone && !e.rhs.isGhost && k + e.offset > 0 then
+        constFloors := (k + e.offset, e.rhs) :: constFloors
+  if !constFloors.isEmpty then
+    for f in failed do
+      if (cval f.lhs).isNone then
+        if let some cv := cval f.rhs then
+          for (floor, r) in constFloors do
+            if f.lhs != r && cv ≤ floor then
+              let gap := floor - cv + f.offset
+              if gap > 0 then extra := ⟨f.lhs, r, 0⟩ :: extra
+              if gap > 1 then extra := ⟨f.lhs, r, 1⟩ :: extra
+              extra := ⟨f.lhs, r, gap⟩ :: extra
+  for f in failed do
+    if let some kv := cval f.lhs then
+      if (cval f.rhs).isNone && !f.rhs.isGhost && kv + f.offset > 0 then
+        let floor := kv + f.offset
+        for e in b.edges do
+          if (cval e.lhs).isNone && e.lhs != f.rhs then
+            if let some cv := cval e.rhs then
+              if cv ≤ floor then
+                let gap := floor - cv + e.offset
+                if gap > 0 then extra := ⟨e.lhs, f.rhs, 0⟩ :: extra
+                if gap > 1 then extra := ⟨e.lhs, f.rhs, 1⟩ :: extra
+                extra := ⟨e.lhs, f.rhs, gap⟩ :: extra
   cands := cands ++ extra.reverse
   let mut es : List SymEdge := []
   for d in cands do

@@ -807,10 +807,27 @@ pub fn step_op(
                 let _ = st.non_uniform.insert(dst.idx)
             }
         }
-        .StoreSlice { base, index, val, .. } => {
+        .StoreSlice { base, index, val, .. } | .StoreLe { base, index, val, .. } => {
             if check_mode {
                 total_checks += 1
-                check_slice_access(st, base.idx, index.idx, 1, true, span, mut elided_checks, mut diags)
+                let count = if op is .StoreLe { bytes, .. } {
+                    let ty = pr.vals[val.idx.to_u64()].ty
+                    let bty = pr.vals[base.idx.to_u64()].ty
+                    // A read-only binding may still refer to a writable allocation.
+                    if bty is .Slice { is_mut: false, .. } {
+                        diags.push(mallow.diag.Diag.at("E0342", span, "cannot write to read-only slice"))
+                        return
+                    }
+                    if pr.kind is .Gpu || !(pr.target is .X86_64 | .Arm64 | .Wasm32)
+                        || !(bty is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
+                        || !(st.caps.get_cloned(base.idx) is .Some(.SlicePtr { elem_size: 1, .. }))
+                        || !(ty is .Prim(.U16 | .U32 | .U64)) || mallow.ir.storage_bytes(ty) != bytes {
+                        diags.push(mallow.diag.Diag.at("E0341", span, "invalid little-endian byte slice store"))
+                        return
+                    }
+                    bytes
+                } else { 1 }
+                check_slice_access(st, base.idx, index.idx, count, true, span, mut elided_checks, mut diags)
                 check_scalar_store_cap(st.caps.get_cloned(val.idx) ?? .RawPtr, span, "slice store", mut diags)
             }
         }

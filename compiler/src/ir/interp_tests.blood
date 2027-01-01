@@ -600,3 +600,73 @@ test "T2.3 x86 min and max preserve operand two on NaNs and signed-zero ties" {
         }
     }
 }
+
+test "little-endian stores preserve neighboring bytes and trap on short or read-only buffers" {
+    for width in [2u64, 4u64, 8u64] {
+        let bits = width * 8
+        let ir = interp_module("""
+            proc put(b:mut slice<u8>, i:u64, v:u$bits) -> u$bits {
+              store_u${bits}_le(b, i, v);
+              return load_u${bits}_le(b, i);
+            }
+            """)
+        let bytes = Vec.filled(width + 2, 0xa5u8)
+        let buf: InterpArg = .Buffer { bytes: bytes.clone(), is_mut: true }
+        let v = 0xf807_fa05_fc03_fe01u64 & scalar_mask(bits)
+        let out = run_case(ir, "put", [buf.clone(), .Int(1), .Int(v)])
+        assert out.value == InterpVal.Int(v)
+        let expected: Vec<u8> = [1,254,3,252,5,250,7,248]
+        for i in 0..width { bytes[i+1] = expected[i] }
+        assert out.buffers[0] == bytes
+        for i in [3u64, std.u64.MAX] {
+            assert eval_proc(ir, "put", [buf.clone(), .Int(i), .Int(v)], 100) is .Err(.OutOfBounds)
+        }
+        let ro: InterpArg = .Buffer { bytes, is_mut: false }
+        assert eval_proc(ir, "put", [ro, .Int(1), .Int(v)], 100) is .Err(.ReadOnlyWrite)
+    }
+}
+
+test "little-endian stores and loads agree across interp, native x86 and Node V8" {
+    provide { std.sys.Host } {
+        for width in [2u64, 4u64, 8u64] {
+            let bits = width * 8
+            let src = """
+                target x86_64, wasm32;
+                export proc put(b:mut slice<u8>, i:u64, v:u$bits) -> u$bits {
+                  if b.len < $width || i > b.len - $width { return 0; }
+                  store_u${bits}_le(b, i, v);
+                  return load_u${bits}_le(b, i);
+                }
+                """
+            let v = 0xf807_fa05_fc03_fe01u64 & scalar_mask(bits)
+            let cases: Vec<Vec<u64>> = [[0,0,v], [width - 1,0,0,v]]
+            for i in [0u64,1,3,11-width,12-width,std.u64.MAX] {
+                cases.push([11,0x5555_5555_5555_5555,0x555555,i,v])
+            }
+            compare_both(src, "put", cases)
+        }
+    }
+}
+
+test "constant integer arithmetic folds at the promoted width and preserves signed shifts" {
+    let ir = interp_module("""
+        const SEEN = 4096;
+        proc product() -> u64 { return (2 * SEEN) + (SEEN + 16) + (1 << 12); }
+        proc negative() -> i64 { return -5 * i64(3); }
+        proc inverse() -> u32 { return ~u32(1) + u32(1); }
+        proc wrap32() -> u64 { return u64(u32(0xffffffff) + u32(2)); }
+        proc wrap64() -> u64 { return 0xffffffffffffffff + 2; }
+        proc extend() -> i64 { return i64(i32(0x7fffffff) + i32(1)); }
+        proc shift() -> i64 { return i64(i32(0x80000000) >> 33); }
+        proc narrow() -> u64 { return u64(u8(255) + u8(1)); }
+        """)
+    for pr in ir.procs { assert !pr.ops.any({ op => op is .BinOp { .. } }) }
+    check_int(ir, "product", [], 16400)
+    check_int(ir, "negative", [], std.u64.MAX - 14)
+    check_int(ir, "inverse", [], 0xffff_ffff)
+    check_int(ir, "wrap32", [], 1)
+    check_int(ir, "wrap64", [], 1)
+    check_int(ir, "extend", [], 0xffff_ffff_8000_0000)
+    check_int(ir, "shift", [], 0xffff_ffff_c000_0000)
+    check_int(ir, "narrow", [], 256)
+}

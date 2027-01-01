@@ -336,7 +336,7 @@ priv fn InterpMem.transfer(
 }
 
 priv fn eval_op(mut mem: InterpMem, mut f: InterpFrame, idx: ModuleIndex, pr: IrProc, op: IrOp) fails { InterpTrap } {
-    let store = op is .StoreSlice { .. } | .StoreLayoutField { .. } | .StoreLayoutArr { .. }
+    let store = op is .StoreSlice { .. } | .StoreLe { .. } | .StoreLayoutField { .. } | .StoreLayoutArr { .. }
         | .StorePoolField { .. } | .StoreGlobal { .. } | .StoreGlobalField { .. } | .SlotStore { .. } | .SlotArrStore { .. }
     let pair = match op {
         .CheckAssert { cond, .. } => {
@@ -395,12 +395,12 @@ priv fn eval_op(mut mem: InterpMem, mut f: InterpFrame, idx: ModuleIndex, pr: Ir
             return
         }
         .GlobalAddr { dst, gid, .. } => return f.write(dst, global_ptr(mem, idx, gid)?)?
-        .LoadLe { dst, base, index, bytes } => {
-            let .Slice { buf_id, len, elem_bytes, .. } = f.read(base)? else { fail .TypeMismatch }
+        .LoadLe { dst: reg, base, index, bytes } | .StoreLe { val: reg, base, index, bytes } => {
+            let .Slice { buf_id, len, elem_bytes, is_mut } = f.read(base)? else { fail .TypeMismatch }
             if elem_bytes != 1 { fail .TypeMismatch }
             let i = f.index(index)?
             if i > len || bytes.to_u64() > len - i { fail .OutOfBounds }
-            (dst, InterpCell { id: buf_id.to_u64(), off: i, width: bytes.to_u64(), writable: false })
+            (reg, InterpCell { id: buf_id.to_u64(), off: i, width: bytes.to_u64(), writable: is_mut })
         }
         .LoadSlice { dst: reg, base, index, elem_size } | .StoreSlice { val: reg, base, index, elem_size } => {
             let .Slice { buf_id, len, elem_bytes, is_mut } = f.read(base)? else { fail .TypeMismatch }

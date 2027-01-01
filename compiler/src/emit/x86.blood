@@ -515,7 +515,7 @@ priv fn x86_op_aux_uses_mask(op: mallow.ir.IrOp, params: Vec<Option<u32>>) -> u6
             mask
         }
         .Const { .. } | .Select { .. } | .BinOp { .. } | .UnOp { .. } | .Cast { .. } | .PoolTagCast { .. }
-        | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .LoadPoolField { .. }
+        | .LoadSlice { .. } | .LoadLe { .. } | .StoreSlice { .. } | .StoreLe { .. } | .LoadPoolField { .. }
         | .StorePoolField { .. } | .StoreLayoutField { .. } | .LoadLayoutArr { .. } | .StoreLayoutArr { .. }
         | .SlotLoad { .. } | .SlotArrLoad { .. } | .SlotArrStore { .. } | .GlobalAddr { .. }
         | .LoadGlobal { .. } | .StoreGlobal { .. } | .LoadGlobalField { .. } | .StoreGlobalField { .. }
@@ -975,7 +975,7 @@ priv fn lower_proc_x86(
     for op in pr.ops {
         // Only the stored operand can skip a cast, and only if the store
         // already truncates at least as much. Address operands always need it.
-        let stored: Option<(u32, u32)> = if op is .StoreSlice { val, elem_size, .. } {
+        let stored: Option<(u32, u32)> = if op is .StoreSlice { val, elem_size, .. } | .StoreLe { val, bytes: elem_size, .. } {
             .Some((val.idx, std.num.max(elem_size, 1)))
         } else if op is .StorePoolField { layout_name, field, val, .. } | .StoreLayoutField { layout_name, field, val, .. } {
             let size = idx.field_width(layout_name, field)
@@ -1027,9 +1027,9 @@ priv fn lower_proc_x86(
         }
     }
     for op in pr.ops {
-        if op is .LoadSlice { base, index, .. } | .LoadLe { base, index, .. } | .StoreSlice { base, index, .. } {
+        if op is .LoadSlice { base, index, .. } | .LoadLe { base, index, .. } | .StoreSlice { base, index, .. } | .StoreLe { base, index, .. } {
             if base.idx.to_u64() < n_vals { slice_idx_fold[base.idx.to_u64()] = .None }
-            if op is .StoreSlice { val, .. } && val.idx.to_u64() < n_vals { slice_idx_fold[val.idx.to_u64()] = .None }
+            if op is .StoreSlice { val, .. } | .StoreLe { val, .. } && val.idx.to_u64() < n_vals { slice_idx_fold[val.idx.to_u64()] = .None }
             let stride = if op is .LoadSlice { elem_size, .. } | .StoreSlice { elem_size, .. } {
                 std.num.max(elem_size, 1)
             } else { 1 }
@@ -3819,9 +3819,10 @@ priv fn emit_op_x86(mut b: X86ProcBuilder, op: mallow.ir.IrOp, oi: u64) fails { 
             }
             store_reg_to_home(mut b, dst_r, dh)
         }
-        .StoreSlice { base, index, val, elem_size } => {
-            let stride = std.num.max(elem_size, 1)
-            let w = width_from_bytes(stride)?
+        .StoreSlice { base, index, val, elem_size } | .StoreLe { base, index, val, bytes: elem_size } => {
+            let bytes = std.num.max(elem_size, 1)
+            let stride = if op is .StoreLe { .. } { 1 } else { bytes }
+            let w = width_from_bytes(bytes)?
             let mem = x86_slice_mem(mut b, base.idx, index.idx, stride, w)
             if b.pr.vals[val.idx.to_u64()].ty is .Prim(.F32 | .F64) {
                 let dbl = b.pr.vals[val.idx.to_u64()].ty is .Prim(.F64)

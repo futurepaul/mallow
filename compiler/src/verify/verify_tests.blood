@@ -2198,3 +2198,63 @@ test "nested loop entry edge joins outer guard instead of widening under live DB
         """
     assert compile_and_verify(src, .Some(.Ptx)).diags.is_empty()
 }
+
+test "little-endian stores require a writable byte slice and the entire width in bounds" {
+    for bits in [16u32, 32u32, 64u32] {
+        let width = bits / 8
+        let src = """
+            proc put(b:mut slice<u8>, i:u64, v:u$bits) {
+              if b.len >= $width {
+                if i <= b.len - $width { store_u${bits}_le(b, i, v); }
+              }
+            }
+            """
+        let good = compile_and_verify(src, .None)
+        assert good.diags.is_empty() && good.elided_checks == 1
+        for bad in [src.replace("b.len - $width", "b.len - ${width - 1}"),
+                    src.replace("(b, i, v)", "(b, -1, v)"), src.replace("i:u64", "i:i64")] {
+            assert has_diag_code(compile_and_verify(bad, .None).diags, "E0341")
+        }
+        assert has_diag_code(compile_and_verify(src.replace("mut slice", "slice"), .None).diags, "E0342")
+        let alias = src.replace("if b.len", "lease ro:slice<u8> = b; if ro.len")
+            .replace("i <= b.len", "i <= ro.len").replace("(b, i, v)", "(ro, i, v)")
+        assert has_diag_code(compile_and_verify(alias, .None).diags, "E0342")
+        for bad in [src.replace("slice<u8>", "slice<u16>"), src.replace("v:u$bits", "v:i$bits"),
+                    src.replace("(b, i, v)", "(b, b, v)"), src.replace("(b, i, v)", "(b, i)"),
+                    "type Tag = distinct u64; $src".replace("i:u64", "i:Tag").replace("i <=", "i.raw() <="),
+                    "type Tag = distinct u$bits; $src".replace("v:u$bits", "v:Tag")] {
+            assert has_diag_code(mallow.ir.compile_to_ir(bad, .None).diags, "E0302")
+        }
+        assert has_diag_code(mallow.ir.compile_to_ir(src, .Some(.Ptx)).diags, "E0302")
+    }
+}
+
+test "arm64 crypto leases check features, arrangements and accumulator initialization" {
+    for (feature, op, reads) in [
+        ("aes", "aese x.16b, k.16b", true), ("aes", "aesmc x.16b, k.16b", false),
+        ("pmull", "pmull x.1q, k.1d, k.1d", false), ("pmull", "pmull2 x.1q, k.2d, k.2d", false),
+        ("sha2", "sha256su0 x.4s, k.4s", true), ("sha2", "sha256su1 x.4s, k.4s, k.4s", true),
+        ("sha2", "sha256h x, k, k.4s", true), ("sha2", "sha256h2 x, k, k.4s", true)
+    ] {
+        let src = """
+            target arm64(+$feature);
+            export proc probe(a:slice<u8>) {
+              if a.len < 16 { return; }
+              lease x:v128; lease k:v128;
+              ldr k, [a.ptr]; ldr x, [a.ptr];
+              $op;
+            }
+            """
+        assert compile_and_verify(src, .None).diags.is_empty()
+        let missing = compile_and_verify(src.replace("(+$feature)", ""), .None)
+        assert missing.diags.any({ d => d.message.contains("requires target feature +$feature") })
+        let uninit = compile_and_verify(src.replace("ldr x, [a.ptr];", ""), .None)
+        assert uninit.diags.any({ d => d.message.contains("read before initialization") }) == reads
+        if !reads { assert uninit.diags.is_empty() }
+    }
+    for op in ["aese x.4s, k.4s", "pmull x.1q, k.2d, k.2d", "pmull2 x.1q, k.1d, k.1d",
+               "sha256h x.4s, k.4s, k.4s", "sha256h2 x, k, k", "sha256su1 x.4s, k.4s"] {
+        let src = "target arm64(+aes,+pmull,+sha2); proc f() { lease x:v128; lease k:v128; $op; }"
+        assert has_diag_code(mallow.ir.compile_to_ir(src, .None).diags, "E0302")
+    }
+}

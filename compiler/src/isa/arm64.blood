@@ -553,7 +553,11 @@ priv fn neon_dst(op: Arm64Neon, a: Arm64Lanes) -> Arm64Lanes {
 }
 
 pub fn arm64_neon_reads_dst(op: str) -> bool {
-    if arm64_neon(op) is .Some(kind) { kind.readsDst() } else { op == "sqrshrun2" }
+    if arm64_neon(op) is .Some(kind) { return kind.readsDst() }
+    match op {
+        "sqrshrun2" | "aese" | "sha256h" | "sha256h2" | "sha256su0" | "sha256su1" => true
+        _ => false
+    }
 }
 
 pub fn arm64_feature(op: str) -> str {
@@ -573,7 +577,8 @@ pub fn arm64_neon_parts(op: str, operands: Vec<str>) -> Option<Vec<str>> {
     if op == "tbl" && operands.len() != 3 { return .None }
     for i in 0..operands.len() {
         let p = operands[i].replace("# ", "#").replace(".16 b", ".16b").replace(".8 b", ".8b")
-            .replace(".8 h", ".8h").replace(".4 h", ".4h").replace(".4 s", ".4s").replace(".2 s", ".2s").replace(".2 d", ".2d")
+            .replace(".8 h", ".8h").replace(".4 h", ".4h").replace(".4 s", ".4s").replace(".2 s", ".2s")
+            .replace(".1 q", ".1q").replace(".1 d", ".1d").replace(".2 d", ".2d")
         if op == "tbl" && i == 1 {
             if !p.starts_with("{") || !p.ends_with("}") { return .None }
             let table = p[1..p.len() - 1].clone().split(",")
@@ -599,8 +604,31 @@ pub fn arm64_neon_insn(op: str, p: Vec<str>, regs: Vec<Arm64VReg>) -> Option<Arm
     if result is .Some(x) && x.encode().is_some() { result } else { .None }
 }
 
+priv fn crypto_lanes(p: str, lanes: str) -> bool {
+    let pair = p.split(".")
+    !pair[0].is_empty() && (if lanes.is_empty() { pair.len() == 1 } else { pair.len() == 2 && pair[1] == lanes })
+}
+
 priv fn asm_neon(op: str, p: Vec<str>, regs: Vec<Arm64VReg>) -> Arm64Insn fails { Arm64AsmError } {
     asm_need(p.len() >= 2 && regs.len() >= 2)?
+    // A bare v128 lease occupies a Q operand. Arranged operands use V syntax.
+    if arm64_crypto2(op) is .Some(kind) {
+        asm_need(p.len() == 2 && regs.len() == 2)?
+        let lanes = if kind is .Sha256su0 { "4s" } else { "16b" }
+        asm_need(crypto_lanes(p[0], lanes) && crypto_lanes(p[1], lanes))?
+        return .Crypto2 { op: kind, d: regs[0], n: regs[1] }
+    }
+    if arm64_crypto3(op) is .Some(kind) {
+        asm_need(p.len() == 3 && regs.len() == 3)?
+        let (dst, src, last) = match kind {
+            .Pmull => ("1q", "1d", "1d")
+            .Pmull2 => ("1q", "2d", "2d")
+            .Sha256h | .Sha256h2 => ("", "", "4s")
+            .Sha256su1 => ("4s", "4s", "4s")
+        }
+        asm_need(crypto_lanes(p[0], dst) && crypto_lanes(p[1], src) && crypto_lanes(p[2], last))?
+        return .Crypto3 { op: kind, d: regs[0], n: regs[1], m: regs[2] }
+    }
     let dst = asm_arr(p[0])?
     let src = asm_arr(p[1])?
     let (d, n) = (regs[0], regs[1])
@@ -683,19 +711,13 @@ priv fn asm_insn(op: str, p: Vec<str>) -> Arm64Insn fails { Arm64AsmError } {
         asm_need(len == 2)?
         return asm_transfer(op, p[0], p[1])?
     }
-    if arm64_crypto2(op) is .Some(kind) && len == 2 {
-        let lanes = if kind is .Sha256su0 { ".4s" } else { ".16b" }
-        return .Crypto2 { op: kind, d: asm_vector(p[0], "v", lanes)?, n: asm_vector(p[1], "v", lanes)? }
-    }
-    if arm64_crypto3(op) is .Some(kind) && len == 3 {
-        let (dst, src, last) = match kind {
-            .Pmull => (".1q", ".1d", ".1d")
-            .Pmull2 => (".1q", ".2d", ".2d")
-            .Sha256h | .Sha256h2 => ("", "", ".4s")
-            .Sha256su1 => (".4s", ".4s", ".4s")
+    if arm64_crypto2(op).is_some() || arm64_crypto3(op).is_some() {
+        let regs: Vec<Arm64VReg> = []
+        for part in p {
+            let pair = part.split(".")
+            regs.push(asm_vector(pair[0], if pair.len() == 1 { "q" } else { "v" }, "")?)
         }
-        let reg = if dst.is_empty() { "q" } else { "v" }
-        return .Crypto3 { op: kind, d: asm_vector(p[0], reg, dst)?, n: asm_vector(p[1], reg, src)?, m: asm_vector(p[2], "v", last)? }
+        return asm_neon(op, p, regs)?
     }
     if arm64_carry(op) is .Some(kind) && len == 3 {
         return .Carry { op: kind, d: asm_reg_of(p[0], .W64)?, n: asm_reg_of(p[1], .W64)?, m: asm_reg_of(p[2], .W64)? }

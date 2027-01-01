@@ -79,7 +79,8 @@ priv struct ProcLowerer {
     in_unsafe: bool
     has_unsafe_block: bool
     val_global: Map<u32, u32>
-    // Integer constants, and those computed from a `const` argument.
+    // Integer constants after type promotion. Only inline const arguments
+    // enable identity rewrites such as dropping x + 0.
     known: Map<u32, i64> = Map.new()
     const_args: Set<u32> = Set.new()
     // Names of arrays that an inlined body received without `mut`.
@@ -1030,8 +1031,7 @@ priv fn convert(mut lo: ProcLowerer, src: ValId, ty: IrType) -> ValId {
     cast_value(mut lo, "cast", word, ty)
 }
 
-// Constants fold only where a `const` argument takes part. Other arithmetic is
-// emitted as written.
+// Keep the typed value of constant casts for enclosing integer expressions.
 priv fn cast_value(mut lo: ProcLowerer, name: str, src: ValId, ty: IrType) -> ValId {
     let dst = alloc_val(mut lo, name, ty, false)
     let from = val_type(lo, src)
@@ -1051,16 +1051,31 @@ priv fn const_result(mut lo: ProcLowerer, dst: ValId, value: i64) -> ValId {
     dst
 }
 
-priv fn fold_const_args(lo: ProcLowerer, op: mallow.syntax.BinOp, lhs: ValId, rhs: ValId, ty: IrType) -> Option<i64> {
+// Fold after binary_operands has fixed the signedness and compute width.
+// Both the ordinary expression path and the widened length guard use this.
+priv fn emit_binary_expr(mut lo: ProcLowerer, dst: ValId, op: mallow.syntax.BinOp, lhs: ValId, rhs: ValId) {
+    let ty = val_type(lo, dst)
+    // The PTX certificate grammar only accepts unsigned immediate tokens.
+    if fold_const_binary(lo, op, lhs, rhs, ty) is .Some(value) && !(lo.target is .Ptx && value < 0) {
+        if lo.const_args.contains(lhs.idx) || lo.const_args.contains(rhs.idx) { let _ = lo.const_args.insert(dst.idx) }
+        emit_op(mut lo, .Const { dst, value, float_text: "", ty })
+    } else {
+        emit_float_expr(mut lo, dst, .BinOp { dst, op, lhs, rhs })
+    }
+}
+
+priv fn fold_const_binary(lo: ProcLowerer, op: mallow.syntax.BinOp, lhs: ValId, rhs: ValId, ty: IrType) -> Option<i64> {
     let lt = val_type(lo, lhs)
     let rt = val_type(lo, rhs)
     if !(op is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr)
-        || !(lo.const_args.contains(lhs.idx) || lo.const_args.contains(rhs.idx))
         || !is_integer_primitive(lt) || !is_integer_primitive(rt) || !is_integer_primitive(ty) { return .None }
     let .Some(x) = lo.known.get_cloned(lhs.idx) else { return .None }
     let .Some(y) = lo.known.get_cloned(rhs.idx) else { return .None }
     let signed = is_signed_scalar(lt)
     let bits = ty.compute_width(lo.target).bits().to_u64()
+    // Keep the verifier's signed division overflow check on MIN / -1.
+    if signed && (op is .Div | .Rem) && sign_extend_word(y.to_u64(), bits) == -1
+        && (x.to_u64() & scalar_mask(bits)) == (1u64 << (bits - 1)) { return .None }
     let sign: Signedness = if signed { .Signed } else { .Unsigned }
     let .Some(raw) = fold_integer(const_op(op, signed), x.to_u64(), y.to_u64(), bits, sign, lo.target is .Ptx) else { return .None }
     .Some(eval_const_cast(raw, .Prim(.U64), ty).to_i64())
@@ -1244,6 +1259,7 @@ priv fn lower_stmt(mut lo: ProcLowerer, sid: mallow.syntax.StmtId) {
                 }
                 let ftxt = if decl_ty.is_float() { "0.0" } else { "" }
                 emit_op(mut lo, .Const { dst, value: 0, float_text: ftxt, ty: decl_ty })
+                let _ = lo.known.remove(dst.idx)
                 lo.locals.insert(name, dst)
             }
         }
@@ -1973,12 +1989,37 @@ priv fn convert_args(
     }
 }
 
-// Statements that submit or complete work outside the procedure. They have no
-// value. A declared procedure of the same name takes precedence.
+// Effect statements have no value. A declared procedure takes precedence.
 priv fn lower_effect(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, sp: mallow.diag.Span) -> bool {
     let .Call { callee, args } = lo.module.exprs[eid.idx.to_u64()].kind.clone() else { return false }
     if lo.index.proc_by_name.contains(callee) { return false }
     match callee {
+        "store_u16_le" | "store_u32_le" | "store_u64_le" => {
+            if !(lo.target is .X86_64 | .Arm64 | .Wasm32) || lo.proc_kind is .Gpu {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee is unsupported on GPU targets"))
+                return true
+            }
+            if args.len() != 3 {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee expects a mutable byte slice, an integer offset and a value"))
+                return true
+            }
+            let pt: mallow.syntax.PrimType = if callee == "store_u16_le" { .U16 } else if callee == "store_u32_le" { .U32 } else { .U64 }
+            let base = lower_expr(mut lo, args[0])
+            let index = lower_expr(mut lo, args[1])
+            let val = lower_expr(mut lo, args[2])
+            if !(val_type(lo, base) is .Slice { elem_label: "u8", elem_size: 1, elem_is_ptr: false, .. })
+                || !expr_tag(lo, args[0]).is_empty() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires mut slice<u8>"))
+            }
+            if !is_integer_primitive(val_type(lo, index)) || !expr_tag(lo, args[1]).is_empty() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires an integer byte offset"))
+            }
+            if val_type(lo, val) != .Prim(pt) || !expr_tag(lo, args[2]).is_empty() {
+                lo.diags.push(mallow.diag.Diag.at("E0302", sp, "$callee requires an unsigned u${pt.byte_size() * 8} value"))
+            }
+            lo.cur_span = sp
+            emit_op(mut lo, .StoreLe { base, index, val, bytes: pt.byte_size() })
+        }
         "io_submit" | "io_reclaim" => {
             let vals: Vec<ValId> = []
             for a in args { vals.push(lower_expr(mut lo, a)) }
@@ -2968,6 +3009,14 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                 let tag = expr_tag(lo, operand)
                 tag_value(mut lo, dst, tag)
             }
+            if (op is .Neg | .BitNot) && is_integer_primitive(oty) && lo.known.get_cloned(ov.idx) is .Some(x) {
+                let raw = if op is .Neg { 0u64.wrapping_sub(x.to_u64()) } else { ~x.to_u64() }
+                let value = eval_const_cast(raw, .Prim(.U64), dst_ty).to_i64()
+                if !(lo.target is .Ptx && value < 0) {
+                    emit_op(mut lo, .Const { dst, value, float_text: "", ty: dst_ty })
+                    return dst
+                }
+            }
             emit_float_expr(mut lo, dst, .UnOp { dst, op, operand: ov })
             dst
         }
@@ -2995,7 +3044,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
                         let (left, right) = arithmetic_operands(mut lo, al, ar, av, kv, sp)
                         let sum_ty = val_type(lo, left).canonical_compute_type(lo.target)
                         lv = alloc_val(mut lo, "b", sum_ty, false)
-                        emit_op(mut lo, .BinOp { dst: lv, op: .Add, lhs: left, rhs: right })
+                        emit_binary_expr(mut lo, lv, .Add, left, right)
                     } else {
                         lv = lower_expr(mut lo, lhs)
                     }
@@ -3062,8 +3111,7 @@ priv fn lower_expr_value(mut lo: ProcLowerer, eid: mallow.syntax.ExprId, mut add
             if drop_const_zero(lo, op, lv, rv, res_ty) is .Some(same) { return same }
             let dst = alloc_val(mut lo, "b", res_ty, false)
             if !is_cmp && !(op is .And | .Or) { tag_value(mut lo, dst, tag) }
-            if fold_const_args(lo, op, lv, rv, res_ty) is .Some(value) { return const_result(mut lo, dst, value) }
-            emit_float_expr(mut lo, dst, .BinOp { dst, op, lhs: lv, rhs: rv })
+            emit_binary_expr(mut lo, dst, op, lv, rv)
             dst
         }
         .PoolTagCast { layout_name, arg } => {
@@ -4743,8 +4791,9 @@ priv fn lower_neon(mut lo: ProcLowerer, mnemonic: str, operands: Vec<str>) -> bo
     for part in parts {
         if part.starts_with("#") { resolved.push(part.clone()); continue }
         let pair = part.split(".")
-        if pair.len() != 2 || !(lo.locals.get_cloned(pair[0]) is .Some(v) && val_type(lo, v) is .Prim(.V128)) { return false }
-        resolved.push("${vector_operand(lo, pair[0])}.${pair[1]}")
+        if pair.len() > 2 || !(lo.locals.get_cloned(pair[0]) is .Some(v) && val_type(lo, v) is .Prim(.V128)) { return false }
+        let key = vector_operand(lo, pair[0])
+        resolved.push(if pair.len() == 1 { key } else { "${key}.${pair[1]}" })
         // Consecutive placeholders for checking the shape before allocation.
         regs.push(mallow.isa.arm64_vreg(regs.len().to_u8()) ?? .V0)
     }

@@ -153,14 +153,14 @@ def explainPtxLaunch (policy ptx descriptor : ByteArray) : String := Id.run do
 
 /-- Replay the bounded traversal with the same transfer predicates, retaining
     the first failed obligation. No report here can authorize execution. -/
-private def diagnose (m : PtxModule) (p : PtxPolicy) :
+private def diagnose (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) :
     Nat → Nat → Nat → Symbols → Path → List Loop → Except String Report
   | 0, _, pc, _, _, _ => .error s!"PC {pc}: control-flow budget exceeded"
   | n+1, splits, pc, s, path, lp => do
     let failAt := fun msg => Except.error s!"PC {pc} ({((m.code[pc]?).map PtxInsn.render).getD "<end>" |>.trimAscii}): {msg}"
     if splits == 0 then return ← failAt "branch budget exceeded"
     let act := fetch m pc
-    let go := diagnose m p n splits
+    let go := diagnose m p labels n splits
     if let some l := lp.find? (·.pc == pc) then
       if !l.backOK p path s then
         if !l.kept s then return ← failAt "loop modifies a preserved register"
@@ -183,12 +183,12 @@ private def diagnose (m : PtxModule) (p : PtxPolicy) :
     | .jump dest => go dest s path lp
     | .branch d yes no =>
       if !(s d).known then return ← failAt "unknown branch predicate"
-      if let some (stop,a,b) := diamond m p (epochTable m) s path (s d) yes no then
+      if let some (stop,a,b) := diamond m p labels s path (s d) yes no then
         let joined := joinRegs n s a b
-        let tail ← diagnose m p n (splits-1) stop joined path lp
+        let tail ← diagnose m p labels n (splits-1) stop joined path lp
         return {(tail.log (a.sites ++ b.sites)) with cost := tail.cost + 1}
-      let a ← diagnose m p n (splits-1) yes s (assume true (s d) path) lp
-      let b ← diagnose m p n (splits-1-a.cost) no s (assume false (branchTest (s d)) path) lp
+      let a ← diagnose m p labels n (splits-1) yes s (assume true (s d) path) lp
+      let b ← diagnose m p labels n (splits-1-a.cost) no s (assume false (branchTest (s d)) path) lp
       let some r := merge (s d) a b | return ← failAt "divergent barrier or warp synchronization"
       return r
     | .sync ds =>
@@ -230,7 +230,7 @@ def explainPtx (policy cert ptx : ByteArray) : String := Id.run do
   -- retry. Only replay transfer failures when neither pass succeeded.
   match explore m p with
   | none =>
-    match diagnose m p (m.code.size + 1) branchBudget 0 (fun _ => .top) [] [] with
+    match diagnose m p (epochTable m) (m.code.size + 1) branchBudget 0 (fun _ => .top) [] [] with
     | .error reason => return s!"{loc}, {reason}"
     | .ok _ => return loc ++ ": incomplete synchronization schedule"
   | some rep =>

@@ -21,6 +21,10 @@ private def warpStride (bound : Nat) :=
   let n := Term.low (.scalar "param_n")
   strideOK probePolicy [.bin .lt i n, .bin .le n (.num bound)] i (.num 32)
 
+#guard alu .selp .u64 [.num (2^32+7),.num 8,.num 1] ==
+  some (.tri .sel64 (.num (2^32+7)) (.num 8) (.num 1))
+#guard Tri.sel64.eval (2^32+7) 8 1 == 2^32+7
+#guard Tri.sel64.eval 8 (2^32+9) 0 == 2^32+9
 #guard warpStride (2^32 - 32)
 #guard !warpStride (2^32 - 31)
 #guard Packed.tile 64 4 5 64 0 == Packed.tile 64 4 5 0 4
@@ -339,6 +343,16 @@ private def writableInput : PtxPolicy :=
 #guard (Term.scalar (roKey "src" 0)).loaded
 #guard !(Term.scalar (roKey "src" 0)).closed
 #guard !(Term.ro "src" (.bin .add64 (.base "src") .cta)).const
+-- A uniform immutable read is insufficient if the failure is unrelated
+-- to synchronization. Here the following load lacks a bounds guard.
+private def badAfterRead := memoryWitness true (addressed 0 (.r 0) 4 0 ++
+  [.mem false .global .u32 (.tmp .a0) [.r 1],
+   .mem false .global .u32 (.ptr 1) [.r 4]]) true
+
+#guard (traversal badAfterRead (strided 4) false matches .error .ordinary)
+#guard !needsCoherence badAfterRead (strided 4)
+#guard !needsCoherence (guardedSync false false) (strided 4)
+#guard !needsCoherence (guardedSync true false) writableInput
 #guard needsCoherence (guardedSync true false) (strided 4)
 #guard certify (guardedSync true false) (strided 4)
 #guard [guardedSync true false,guardedSync false false,guardedSync true true].all fun m =>

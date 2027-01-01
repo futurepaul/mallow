@@ -119,6 +119,7 @@ def upper (m : PtxModule) (path : Path) : Term → Option Nat
       | .rem32,.num k => if 0 < k && k < 2^32 then lesser a (some (k-1)) else a
       | _,_ => none
     lesser bound (factual path (.bin op x y))
+  | .tri .sel x y _ | .tri .sel64 x y _ => do return max (← upper m path x) (← upper m path y)
   | _ => none
 
 theorem upper_sound {m p u path} (v : Valid m p u) (h : Holds u path) (x : Term) :
@@ -192,6 +193,16 @@ theorem upper_sound {m p u path} (v : Valid m p u) (h : Holds u path) (x : Term)
         omega
       · exact Nat.le_trans le (ih n e)
     · contradiction
+  | tri op x y z ih jh _ =>
+    intro n e
+    cases op <;> try contradiction
+    all_goals
+      simp only [upper,bind,Option.bind_eq_some_iff,pure,Option.some.injEq] at e
+      obtain ⟨i,hi,j,hj,rfl⟩ := e
+      have := ih i hi
+      have := jh j hj
+      simp only [Term.val,Term.eval,Tri.eval] at *
+      split <;> omega
   | _ => intro n e; contradiction
 
 /-- A word, or an aligned row of four, whose largest offset is inside. -/

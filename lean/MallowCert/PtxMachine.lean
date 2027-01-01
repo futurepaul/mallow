@@ -80,11 +80,12 @@ def Atom.eval (op : Atom) (old x y : Nat) : Nat :=
   | .cas => if old = x % 2^32 then y % 2^32 else old
 
 inductive Tri where
-  | sel | dotS | dotU
+  | sel | sel64 | dotS | dotU
   deriving DecidableEq, Repr
 
 def Tri.eval : Tri → Nat → Nat → Nat → Nat
   | .sel, x,y,p => (if p ≠ 0 then x else y) % 2^32
+  | .sel64, x,y,p => (if p ≠ 0 then x else y) % 2^64
   | .dotS, a,b,c => dp4a true a b c
   | .dotU, a,b,c => dp4a false a b c
 
@@ -190,6 +191,7 @@ def alu (op : Op) (t : PtxType) (xs : List Term) : Option Term :=
   | .mov,.u32,[x] | .mov,.b32,[x] => some (.low x)
   | .dp4a_s,.s32,[x,y,z] => some (.tri .dotS x y z)
   | .dp4a_u,.s32,[x,y,z] => some (.tri .dotU x y z)
+  | .selp,.u64,[x,y,z] => some (.tri .sel64 x y z)
   | .selp,.f32,[x,y,z] | .selp,.u32,[x,y,z] | .selp,.b32,[x,y,z] => some (.tri .sel x y z)
   | .mov,.s32,[x] => some (.low x)
   | .mov,.s64,[x] => some x

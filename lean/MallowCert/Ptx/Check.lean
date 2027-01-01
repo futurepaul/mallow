@@ -1,4 +1,5 @@
 import MallowCert.Ptx.Memory
+import MallowCert.Ptx.Extents
 
 /-! Synchronization schedules, loop invariants and path-sensitive symbolic execution. -/
 
@@ -521,7 +522,80 @@ def storeSites (pc : Nat) (path : Path) (_sp : Space) (t : PtxType) (w : Bool)
 
 def Report.log (r : Report) (new : List Site) : Report := {r with sites := new ++ r.sites}
 
-abbrev Checker := Nat → Symbols → Path → List Loop → Option Report
+/-- Count only CTA barriers. In the refined traversal, the counter of
+    the single active loop equals the barrier count at its header. -/
+structure Clock where
+  enabled : Bool := false
+  header : Option Nat := none
+  ticks : Nat := 0
+
+def clock (enabled : Bool) (lp : List Loop) (ticks : Nat) : Clock :=
+  ⟨enabled,lp.head?.map Loop.pc,ticks⟩
+
+def Clock.count (c : Clock) (u : Input) : Option Nat :=
+  if c.enabled then some ((c.header.map u.rounds).getD 0 % 2^32 + c.ticks) else none
+
+def phaseKey (phase : Nat) : Option Nat → Nat
+  | none => phase
+  | some n => 2 * phase + n % 2
+
+/-- Specialize only the low bit. Other uses of the round, including
+    path guards, keep their full value. -/
+def Clock.env (c : Clock) (bit : Nat) : Env :=
+  match c.header with
+  | none => []
+  | some pc => [(.bin .band (.low (.round pc)) (.num 1), (bit + c.ticks) % 2)]
+
+/-- A read after the barrier in round i shares an epoch with the
+    writes before the barrier in round i+1. For each epoch parity,
+    specialize their offsets to opposite round bits and let the usual
+    race checker compare the complete byte ranges, including masks. -/
+def Clock.sites (c : Clock) (pc : Nat) (path : Path) (sp : Space) (t : PtxType)
+    (w : Bool) (addr : Term) (p : PtxPolicy) (phase : Nat) : List Site :=
+  if c.enabled then
+    match addr with
+    | .bin .add64 (.shared name) x =>
+      [0,1].map fun bit => ⟨pc,.shared name (2 * phase + bit),.ofWrite w,
+        plug (c.env bit) x,t.bytes,path⟩
+    | _ => storeSites pc path sp t w addr (some p) phase
+  else storeSites pc path sp t w addr (some p) phase
+
+def Clock.entry (c : Clock) (l : Loop) :=
+  !c.enabled || c.header.isNone && c.ticks == 0 && l.turn && l.saved l.counter == .num 0
+
+def Clock.back (c : Clock) (l : Loop) (s : Symbols) :=
+  !c.enabled || c.header == some l.pc && c.ticks == 1 && l.turn &&
+    narrow (s l.counter) == .low (.bin .add32 l.index (.num 1))
+
+/-- A failed schedule merge can benefit from coherence only if it
+    unwinds past a read the coherent transfer could actually preserve. -/
+inductive Refusal where
+  | ordinary | divergence | retry | clock
+  deriving DecidableEq, Repr
+
+abbrev Verdict := Except Refusal Report
+abbrev Checker := Nat → Nat → Symbols → Path → List Loop → Verdict
+
+def result (r : Option Report) (why : Refusal) : Verdict :=
+  match r with
+  | some a => .ok a
+  | none => .error why
+
+def onRead (candidate : Unit → Bool) : Verdict → Verdict
+  | .error .divergence => if candidate () then .error .retry else .error .divergence
+  | r => r
+
+def uniformSource (p : PtxPolicy) (name : String) (off : Term) :=
+  off.uniform && p.buffers.any (fun b => b.name == name && !b.writable)
+
+def candidateRead (p : PtxPolicy) (w : Bool) (sp : Space) (t : PtxType)
+    (ds : List PtxReg) (addr : Term) : Bool :=
+  match w,sp,t,ds,addr with
+  | false,.global,.u32,[_],.bin .add64 (.base name) off =>
+    uniformSource p name off
+  | _,_,_,_,_ => false
+
+def tick (m : PtxModule) (pc ticks : Nat) := if barrier m pc then ticks+1 else ticks
 
 /-- A false conjunction does not imply either particular conjunct is false.
     Test the whole word against zero so `assume false` records that equality
@@ -579,43 +653,47 @@ structure Arm where
   changed : List PtxReg
   sites : List Site := []
   memory : Bool := false
+  candidate : Bool := false
 
 /-- An arm has no intermediate ghost allocations. Unknown values (including
     loads) are forgotten until the fresh snapshot at the join. -/
-def arm (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (stop : Nat) :
+def arm (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (stop : Nat) (c : Clock) :
     Nat → Path → Bool → Nat → Symbols → List PtxReg → Option Arm
   | 0, _, _, pc, _, changed => if pc = stop then some {changed} else none
   | n+1, path, nested, pc, s, changed =>
     if pc = stop then some {changed} else
     match fetch m pc with
-    | .jump dst => arm m p labels stop n path nested dst s changed
+    | .jump dst => arm m p labels stop c n path nested dst s changed
     | .branch d yes no => do
       -- A short-circuit bounds check adds one more fork. Limit the
       -- lookahead to this fork so speculative checking stays bounded.
       guard (nested && (s d).known)
-      let a ← arm m p labels stop n (assume true (s d) path) false yes s changed
-      let b ← arm m p labels stop n (assume false (branchTest (s d)) path) false no s changed
-      return ⟨a.changed ++ b.changed, a.sites ++ b.sites, a.memory || b.memory⟩
+      let a ← arm m p labels stop c n (assume true (s d) path) false yes s changed
+      let b ← arm m p labels stop c n (assume false (branchTest (s d)) path) false no s changed
+      return ⟨a.changed ++ b.changed, a.sites ++ b.sites, a.memory || b.memory, a.candidate || b.candidate⟩
     | .assign d x =>
       let t := substTerm s x
-      if (t.spend 256).isSome then arm m p labels stop n path nested (pc+1) (put s d t) (d :: changed) else none
-    | .forget ds => arm m p labels stop n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
+      if (t.spend 256).isSome then arm m p labels stop c n path nested (pc+1) (put s d t) (d :: changed) else none
+    | .forget ds => arm m p labels stop c n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
     | .mem w sp t a ds => do
       let facts := accessPath m path (s a)
       guard (memoryOK m p facts sp t w (s a))
-      let result ← arm m p labels stop n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
-      let log := storeSites pc facts sp t w (s a) (some p) (labelAt labels pc)
-      return {result with memory := true, sites := log ++ result.sites}
+      let result ← arm m p labels stop c n path nested (pc+1) (overwrite s ds fun _ => .top) (ds ++ changed)
+      let log := c.sites pc facts sp t w (s a) p (labelAt labels pc)
+      return {result with
+        memory := true
+        sites := log ++ result.sites
+        candidate := result.candidate || candidateRead p w sp t ds (s a)}
     | _ => none
 
 def diamond (m : PtxModule) (p : PtxPolicy) (labels : Array Nat)
-    (s : Symbols) (path : Path) (test : Term) (yes no : Nat) : Option (Nat × Arm × Arm) := do
+    (s : Symbols) (path : Path) (test : Term) (yes no : Nat) (c : Clock := {}) : Option (Nat × Arm × Arm) := do
   let right := straight m 32 no
   let stop ← (straight m 32 yes).find? right.contains
   -- Long unrolled store sequences are common behind a single bounds
   -- check. Search only 32 PCs for the join, then allow 256 in each arm.
-  let a ← arm m p labels stop 256 (assume true test path) true yes s []
-  let b ← arm m p labels stop 256 (assume false (branchTest test) path) true no s []
+  let a ← arm m p labels stop c 256 (assume true test path) true yes s []
+  let b ← arm m p labels stop c 256 (assume false (branchTest test) path) true no s []
   -- Keep scalar-only diamonds path sensitive (e.g. a scalar selects a
   -- completely different store layout). Merge guarded memory operations.
   guard (a.memory || b.memory)
@@ -648,52 +726,56 @@ def afterMemory (ro : Bool) (p : PtxPolicy) (n : Nat) (s : Symbols) (w : Bool)
   if ro then
     match w,sp,t,ds,s a with
     | false,.global,.u32,[d],.bin .add64 (.base name) off =>
-      if off.uniform && p.buffers.any (fun b => b.name == name && !b.writable) then
+      if uniformSource p name off then
         put s d (if off.literal then .scalar (roKey name off.literalValue) else .ro name (s a))
       else loaded n s ds
     | _,_,_,_,_ => loaded n s ds
   else loaded n s ds
 
-def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro : Bool) (n budget : Nat) (go : Nat → Checker)
-    (pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Option Report
-  | .fault => none
-  | .ret => some ⟨[],some .done,0,[]⟩
-  | .assign d x => go budget (pc+1) (put s d (record n s d x)) path lp
-  | .forget ds => go budget (pc+1) (fresh n s ds) path lp
-  | .jump dest => go budget dest s path lp
+def inspect (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro splitPhase : Bool) (n budget : Nat) (go : Nat → Checker)
+    (ticks pc : Nat) (s : Symbols) (path : Path) (lp : List Loop) : Act → Verdict
+  | .fault => .error .ordinary
+  | .ret => .ok ⟨[],some .done,0,[]⟩
+  | .assign d x => go budget ticks (pc+1) (put s d (record n s d x)) path lp
+  | .forget ds => go budget ticks (pc+1) (fresh n s ds) path lp
+  | .jump dest => go budget ticks dest s path lp
   | .branch d yes no =>
-    if !(s d).known then none else
+    if !(s d).known then .error .ordinary else
     -- A diamond forgets the destinations of both arms. In coherent
     -- mode follow uniform guards separately so a guarded read survives.
-    match (if ro && (s d).uniform then none else diamond m p labels s path (s d) yes no) with
+    match (if ro && (s d).uniform then none else diamond m p labels s path (s d) yes no (clock splitPhase lp ticks)) with
     | some (stop,a,b) =>
       let joined := joinRegs n s a b
-      (go (budget-1) stop joined path lp).map fun tail =>
-        {(tail.log (a.sites ++ b.sites)) with cost := tail.cost + 1}
+      onRead (fun _ => (s d).uniform && (a.candidate || b.candidate)) <|
+        (go (budget-1) ticks stop joined path lp).map fun tail =>
+          {(tail.log (a.sites ++ b.sites)) with cost := tail.cost + 1}
     | none => do
-      let a ← go (budget-1) yes s (assume true (s d) path) lp
-      let b ← go (budget-1-a.cost) no s (assume false (branchTest (s d)) path) lp
-      merge (s d) a b
+      let a ← go (budget-1) ticks yes s (assume true (s d) path) lp
+      let b ← go (budget-1-a.cost) ticks no s (assume false (branchTest (s d)) path) lp
+      result (merge (s d) a b) .divergence
   | .sync ds => do
-    pushSync pc (← go budget (pc+1) (fresh n s ds) path lp)
+    result (pushSync pc (← go budget (tick m pc ticks) (pc+1) (fresh n s ds) path lp)) .divergence
   | .gather a ds => do
-    guard (memoryOK m p path .shared .v4_u32 false (s a))
-    let tail ← pushSync pc (← go budget (pc+1) (loaded n s ds) path lp)
-    return tail.log (storeSites pc path .shared .v4_u32 false (s a) (some p) (labelAt labels pc))
+    if !memoryOK m p path .shared .v4_u32 false (s a) then throw .ordinary
+    let tail ← result (pushSync pc (← go budget (tick m pc ticks) (pc+1) (loaded n s ds) path lp)) .divergence
+    return tail.log ((clock splitPhase lp ticks).sites pc path .shared .v4_u32 false (s a) p (labelAt labels pc))
   | .mem w sp t a ds =>
     if memoryOK m p (accessPath m path (s a)) sp t w (s a) then
-      (go budget (pc+1) (afterMemory ro p n s w sp t a ds) path lp).map (·.log (storeSites pc (accessPath m path (s a)) sp t w (s a) (some p) (labelAt labels pc)))
-    else none
+      onRead (fun _ => candidateRead p w sp t ds (s a)) <|
+        (go budget ticks (pc+1) (afterMemory ro p n s w sp t a ds) path lp).map fun tail =>
+          tail.log ((clock splitPhase lp ticks).sites pc (accessPath m path (s a)) sp t w (s a) p
+            (labelAt labels pc))
+    else .error .ordinary
   | .atomic _ d a _ _ =>
     if memoryOK m p path .global .u32 true (s a) then
-      go budget (pc+1) (loaded n s [d]) path lp
-    else none
+      go budget ticks (pc+1) (loaded n s [d]) path lp
+    else .error .ordinary
   | .divide t d x y rem =>
     if divOK path t (substTerm s y) then
       let next := if t == .u32 then put s d (record n s d (.bin (if rem then .rem32 else .div32) x y))
         else fresh n s [d]
-      go budget (pc+1) next path lp
-    else none
+      go budget ticks (pc+1) next path lp
+    else .error .ordinary
 
 /-- What a backedge contributes to the schedule. -/
 def Loop.returned (l : Loop) (s : Symbols) : Report :=
@@ -705,36 +787,56 @@ def closeLoop (l : Loop) (r : Report) : Option Report :=
     return {r with out := some (.loop l.pc (l.saved l.counter) (← r.out))}
   else some {r with back := r.back.filter (· != l.id)}
 
-def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro : Bool) : Nat → Nat → Checker
-  | 0, _ => fun _ _ _ _ => none
-  | n+1, budget => fun pc s path lp =>
-    let go := checkWith m p labels ro n
-    if budget == 0 then none else
+def checkWith (m : PtxModule) (p : PtxPolicy) (labels : Array Nat) (ro splitPhase : Bool) : Nat → Nat → Checker
+  | 0, _ => fun _ _ _ _ _ => .error .ordinary
+  | n+1, budget => fun ticks pc s path lp =>
+    let go := checkWith m p labels ro splitPhase n
+    if budget == 0 then .error .ordinary else
     if let some l := lp.find? (·.pc == pc) then
-      if l.backOK p path s then some (l.returned s) else none
+      if !l.backOK p path s then .error .ordinary else
+      if (clock splitPhase lp ticks).back l s then .ok (l.returned s) else .error .clock
     else if let some l := suggest m pc n s then
       match fetch m pc with
       | .jump dest =>
         if l.pc == pc && l.id == n && l.entryOK s then
-          (go budget dest l.header (l.facts ++ path) (l :: lp)).bind (closeLoop l)
-        else none
-      | _ => none
-    else inspect m p labels ro n budget go pc s path lp (fetch m pc)
+          if (clock splitPhase lp ticks).entry l then do
+            result (closeLoop l (← go budget 0 dest l.header (l.facts ++ path) (l :: lp))) .divergence
+          else .error .clock
+        else .error .ordinary
+      | _ => .error .ordinary
+    else inspect m p labels ro splitPhase n budget go ticks pc s path lp (fetch m pc)
 
-/-- Total branch visits, debited across both successors. Deeply nested
-    guards cost linearly and sequential diamonds cannot exhaust the host. -/
+/-- Total branch visits, debited across both successors. -/
 def branchBudget := 4096
 
-def traversal (m : PtxModule) (p : PtxPolicy) (ro : Bool) :=
-  checkWith m p (epochTable m) ro (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []
+def runCheck (m : PtxModule) (p : PtxPolicy) (ro splitPhase : Bool) :=
+  checkWith m p (epochTable m) ro splitPhase (m.code.size + 1) branchBudget 0 0 (fun _ => .top) [] []
 
-/-- Preserve arbitrary-oracle proofs whenever the ordinary pass succeeds.
-    Retry with the immutable launch image only on a failed traversal. -/
-def needsCoherence (m : PtxModule) (p : PtxPolicy) := (traversal m p false).isNone
+/-- Only a hint. A failed clock invariant falls back to the ordinary
+    conservative epoch labels. -/
+def tryClock (m : PtxModule) :=
+  !m.shared.isEmpty && m.code.count .barrier == 1 && m.code.any (· matches .bra none ..)
+
+def traversal (m : PtxModule) (p : PtxPolicy) (ro : Bool) : Verdict :=
+  if tryClock m then
+    match runCheck m p ro true with
+    | .error .clock => runCheck m p ro false
+    | r => r
+  else runCheck m p ro false
+
+def needsCoherence (m : PtxModule) (p : PtxPolicy) :=
+  match traversal m p false with
+  | .error .retry => true
+  | _ => false
+
+def chosen (m : PtxModule) (p : PtxPolicy) : Verdict :=
+  match traversal m p false with
+  | .error .retry => traversal m p true
+  | r => r
 
 def explore (m : PtxModule) (p : PtxPolicy) : Option Report := do
   guard (structureOK m p)
-  let report ← (traversal m p false).orElse fun _ => traversal m p true
+  let report ← (chosen m p).toOption
   guard report.back.isEmpty
   return report
 

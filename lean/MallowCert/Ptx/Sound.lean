@@ -128,17 +128,40 @@ theorem explore_threads {m p rep} (ok : explore m p = some rep) :
   simp only [structureOK,Bool.and_eq_true,decide_eq_true_eq] at hs
   grind
 
+/-- Recover the clock selected by proof search, without rerunning the
+    traversal in the executable checker. -/
+def usesClock (m : PtxModule) (p : PtxPolicy) :=
+  tryClock m && (runCheck m p (needsCoherence m p) true).toOption.isSome
+
+theorem verdict_some {x : Verdict} {r} : x.toOption = some r ↔ x = .ok r := by
+  cases x <;> simp [Except.toOption]
+
+theorem chosen_ok {m p rep} (ok : (chosen m p).toOption = some rep) :
+    runCheck m p (needsCoherence m p) (usesClock m p) = .ok rep := by
+  have mode : chosen m p = traversal m p (needsCoherence m p) := by
+    unfold chosen needsCoherence
+    cases h : traversal m p false with
+    | ok => simp [h]
+    | error e => cases e <;> simp [h]
+  rw [mode,verdict_some] at ok
+  unfold usesClock
+  unfold traversal at ok
+  split at ok
+  · rename_i on
+    cases h : runCheck m p (needsCoherence m p) true with
+    | ok => simpa [on,Except.toOption,h] using (show runCheck m p (needsCoherence m p) true = .ok rep by
+        simpa [h] using ok)
+    | error e => cases e <;> simp [on,Except.toOption,h] at ok ⊢ <;> assumption
+  · rename_i off; simpa [off] using ok
+
 theorem lane_sound {m p rep plan} (ok : explore m p = some rep) (hout : rep.out = some plan)
     {u} (v : Valid m p u) (data : Oracle) (r : Regs) :
-    Good ⟨rep.sites,needsCoherence m p⟩ m u data 0 0 r (plan.eval u fun _ _ => []) := by
-  have mode : ((traversal m p false).orElse fun _ => traversal m p true) =
-      traversal m p (needsCoherence m p) := by
-    unfold needsCoherence
-    cases h : traversal m p false <;> simp [h]
-  rw [explore,mode] at ok
-  simp [guard,Option.bind_eq_some_iff] at ok
+    Good ⟨rep.sites,needsCoherence m p,usesClock m p⟩ m u data 0 0 r (plan.eval u fun _ _ => [])
+      (if usesClock m p then some 0 else none) := by
+  simp [explore,guard,Option.bind_eq_some_iff] at ok
   obtain ⟨_,hgo,hb⟩ := ok
-  exact check_sound ⟨rep.sites,needsCoherence m p⟩ m p _ _ hgo v (again := ⟨fun _ => [],fun _ _ => []⟩)
+  exact check_sound ⟨rep.sites,needsCoherence m p,usesClock m p⟩ m p _ _ (chosen_ok hgo) v
+    (again := ⟨fun _ => [],fun _ _ => []⟩)
     (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,hb,hout])
 
 theorem executes_unique {m u data k pc r xs ys}
@@ -302,12 +325,12 @@ theorem hits_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK p
 
 /-- Translate an exact dynamic barrier count to its static class. The
     filter excludes warp collectives, including matrix row loads. -/
-def Schedule.label (plan : Schedule) (m : PtxModule) (u : Input) (n : Nat) :=
-  (((plan.eval u fun _ _ => []).filter (barrier m)).take n).foldl
-    (fun _ q => epoch m (q+1)) (epoch m 0)
+def Schedule.label (plan : Schedule) (m : PtxModule) (u : Input) (n : Nat) (splitPhase := false) :=
+  phaseKey ((((plan.eval u fun _ _ => []).filter (barrier m)).take n).foldl
+    (fun _ q => epoch m (q+1)) (epoch m 0)) (if splitPhase then some n else none)
 
-theorem Schedule.label_common {u v : Input} (same : common u = common v) (plan : Schedule) (m n) :
-    plan.label m u n = plan.label m v n := by
+theorem Schedule.label_common {u v : Input} (same : common u = common v) (plan : Schedule) (m n) {splitPhase} :
+    plan.label m u n splitPhase = plan.label m v n splitPhase := by
   simp only [label,Schedule.eval_common same]
 
 /-- Every occurrence in every execution has a matching site, indexed for
@@ -317,7 +340,7 @@ theorem execution_logged {m p rep plan u data r es} (ok : explore m p = some rep
     (hout : rep.out = some plan) (v : Valid m p u)
     (reads : ReadContract (needsCoherence m p) m u data r) (run : Executes m u.real data 0 0 r es) :
     ∀ pre e post, es = pre ++ e :: post →
-      Logged (stores m p) m u (plan.label m u (barriers m pre).length) e := by
+      Logged (stores m p) m u (plan.label m u (barriers m pre).length (usesClock m p)) e := by
   obtain ⟨es',run',_,log,schedule⟩ := lane_sound ok hout v data r reads
   rw [executes_unique run run']
   intro pre e post eq
@@ -325,8 +348,9 @@ theorem execution_logged {m p rep plan u data r es} (ok : explore m p = some rep
       barriers m pre := by
     rw [← schedule,eq]
     simp [syncs,barriers]
-  simpa only [Schedule.label,pref,phaseAfter,stores,ok,Option.map_some,Option.getD_some] using
-    log pre e post eq
+  specialize log pre e post eq
+  cases flag : usesClock m p <;>
+    simpa [Schedule.label,pref,phaseAfter,stores,ok,flag] using log
 
 theorem shared_log {S m u phase e x i w} (log : Logged S m u phase e) (access : SharedAccess e x i w) :
     0 < i ∧ LoggedAccess S m u phase .shared x i w := by
@@ -352,7 +376,7 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
       (run : Executes m (laneInput a c t) d 0 0 r es) :
       ∀ pre e post, es = pre ++ e :: post →
         Logged (stores m p) m (laneInput a c t)
-          (plan.label m (laneInput a c t) (barriers m pre).length) e :=
+          (plan.label m (laneInput a c t) (barriers m pre).length (usesClock m p)) e :=
     execution_logged hx hout (u := laneInput a c t) ⟨launch,hc,t.isLt,(explore_threads hx).2,shared⟩ reads run
   constructor
   · intro c d u v cu cv ne d₁ d₂ r₁ r₂ xs ys read₁ read₂ rx ry sp sq x y i j w z ex ey gx gy conflict out
@@ -388,7 +412,7 @@ theorem access_disjoint {m p a} (cert : (analyze m p).isSome) (launch : launchOK
     obtain ⟨k,r,hk,by_,fy,ly⟩ := ly
     by_cases eq : n = k
     · subst k
-      have dis := hits_disjoint cert launch race (sp := .shared n (plan.label m (laneInput a c u) (barriers m pre).length))
+      have dis := hits_disjoint cert launch race (sp := .shared n (plan.label m (laneInput a c u) (barriers m pre).length (usesClock m p)))
         (u := u) (v := v) hc hc ⟨rfl,fun h => ne (Fin.ext h)⟩ conflict pos pos' lx ly
       left
       unfold Apart at *
@@ -553,7 +577,7 @@ theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
       ∀ pre e post, es = pre ++ e :: post →
         Logged rep.sites m (laneInput a g t) (plan.label m (laneInput a g t) (barriers m pre).length) e := by
     have valid : Valid m p (laneInput a g t) := ⟨launch,hc,t.isLt,size,shared⟩
-    obtain ⟨events,ran,_,logged,schedule⟩ := check_sound ⟨rep.sites,true⟩ m p _ _ hgo valid
+    obtain ⟨events,ran,_,logged,schedule⟩ := check_sound ⟨rep.sites,true,false⟩ m p _ _ (verdict_some.mp hgo) valid
       (data := data) (r := r) (k := 0) (again := ⟨fun _ => [],fun _ _ => []⟩)
       (goal := plan.eval (laneInput a g t) fun _ _ => [])
       (by simp [State,Models,Term.known,Holds,Resume]) (by simp [Report.fits,back,hout])
@@ -564,7 +588,7 @@ theorem stripProof_sound {m p} (ok : stripProof m p) : StripFree m p := by
         (barriers m pre).length = barriers m pre := by
       rw [← schedule,eq]
       simp [syncs,barriers]
-    simpa only [Schedule.label,pref,phaseAfter] using logged pre e post eq
+    simpa [Schedule.label,pref,phaseAfter,Clock.count,clock] using logged pre e post eq
   constructor
   · intro c u v hc ne d₁ d₂ r₁ r₂ pre pre' e e' post post' coherent₁ coherent₂ rx ry count x y i j w z ex ey conflict
     obtain ⟨pos,lx⟩ := shared_log (logs c u hc _ _ _ coherent₁ rx _ _ _ rfl) ex

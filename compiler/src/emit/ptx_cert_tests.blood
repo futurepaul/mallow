@@ -2091,6 +2091,45 @@ test "PTX checks the full nine-bit OR index against the shared table extent" {
     }
 }
 
+test "PTX one barrier permits alternating shared halves but rejects consecutive reuse" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let src = """
+            target ptx;
+            gpu proc pingpong(out: mut buffer<u32>) workgroup(256) {
+              shared data: [u32; 2048];
+              lease t: u32 = local_id.x;
+              lease sum: u32 = 0;
+              lease i: u32 = 0;
+              while i < 18 {
+                lease off: u32 = (i & 1) << 10;
+                data[(off + (t << 2)) & 2047] = t;
+                data[(off + (t << 2) + 1) & 2047] = t;
+                data[(off + (t << 2) + 2) & 2047] = t;
+                data[(off + (t << 2) + 3) & 2047] = t;
+                barrier();
+                lease q: u32x4 = ld_shared_v4_u32(data, off + (((t + 32) & 255) << 2));
+                sum += q.x + q.w;
+                i += 1;
+              }
+              lease g: u32 = global_id.x;
+              if u64(g) < out.len { out[g] = sum; }
+            }
+            """
+        let offset = "(i & 1) << 10"
+        let index = "off + (((t + 32) & 255) << 2)"
+        let selected = src.replace(offset, "select((i & 1) == 0, 0, 1024)")
+        let masked = src.replace(index, "($index) & 2044")
+        let _ = llm_checked(src.replace("i += 1", "i += 2"), false)
+        let _ = llm_checked(selected.replace("0, 1024", "0, 1022"), false)
+        let _ = llm_checked(selected.replace("0, 1024", "0, 1028"), false)
+        let _ = llm_checked(src.replace(offset, "0").replace("sum +=", "barrier(); sum +="), true)
+        for kernel in [src, selected, masked] {
+            let _ = llm_checked(kernel, true)
+            let _ = llm_checked(kernel.replace("i & 1", "i & 0"), false)
+        }
+    }
+}
+
 test "PTX early return before a barrier needs a CTA-uniform immutable read" {
     provide { std.sys.Host, mallow.verify.MwCert } {
         let src = """

@@ -1195,7 +1195,7 @@ theorem coherentGroup_sound {m p sp g u v} {s t : Site} (ok : coherentGroup m p 
 /-- A strictly static pass under coherent immutable reads. -/
 def stripProof (m : PtxModule) (p : PtxPolicy) : Bool :=
   m.threads ≤ 1024 && m.code.toList.all (fun i => !(i matches .atom ..)) &&
-  (checkWith m p (epochTable m) true (m.code.size + 1) branchBudget 0 (fun _ => .top) [] []).any fun rep =>
+  (runCheck m p true false).toOption.any fun rep =>
     rep.back.isEmpty && rep.out.isSome &&
       Core.RaceFree.groups Site.space Site.kind (coherentGroup m p) rep.sites
 

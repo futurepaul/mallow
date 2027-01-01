@@ -146,9 +146,14 @@ def explainWasmObject (policy cert wasm : ByteArray) : String := Id.run do
   for i in [:max bytes.size wasm.size] do
     if bytes[i]? != wasm[i]? then return s!"wasm32 object differs from canonical module at byte {i}"
   if parse p wasm != some m then return "wasm32 object parse failed"
+  let bounded := p.protection.any fun a => a.fuel.isSome
+  if bounded && !acyclicCalls m then return "wasm32 fuel: cyclic or unknown call target"
+  let costs := if bounded then helperCosts m else #[]
   for c in p.funcs, f in m.funcs, k in [:m.funcs.length] do
     let name := funcName p k
-    if !checkMeter c f (p.mode k).fuel then return s!"wasm32 proc '{name}': invalid fuel prologue or loop debit"
+    if (p.mode k).fuel.isSome && !callsReady costs f then
+      return s!"wasm32 proc '{name}': fuel requires loop-free, non-trapping callees"
+    if !checkMeter costs c f (p.mode k).fuel then return s!"wasm32 proc '{name}': invalid fuel prologue or loop debit"
     if checkFunc p.toPolicy c f then continue
     if !c.grants.all (grantOK p.toPolicy c) then return s!"wasm32 proc '{name}': invalid memory grant"
     let mut t : Types := {}

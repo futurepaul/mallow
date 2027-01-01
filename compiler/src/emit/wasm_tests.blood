@@ -240,9 +240,72 @@ test "wasm32 volatile grants select shared linear memory and reject invalid MWP 
     }
 }
 
-test "wasm32 bounded rejects non-leaf procedures, unsafe blocks and contracts" {
+test "wasm32 bounded direct and chained calls certify and preserve loop fuel in V8" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target wasm32;
+            proc g() {}
+            export bounded(f) proc empty(f:u64) { g(); }
+            proc inc(x:u64) -> u64 { return x + 1; }
+            proc advance(x:u64) -> u64 {
+                if x == 0 { return inc(x); }
+                if x > 10 { return x; }
+                return inc(inc(x));
+            }
+            export bounded(fuel) proc direct(fuel:u64) -> u64 { return inc(fuel); }
+            export bounded(fuel) proc chain(fuel:u64) -> u64 {
+                lease n:u64 = 0;
+                for i in 0..3 { n = advance(n); }
+                return n + fuel;
+            }
+            """, .Some(.Wasm32))
+        assert c.diags.is_empty()
+        let a = match emit_wasm_artifact(c.ir) {
+            .Ok(result) => result
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); assert false; return }
+        }
+        assert decode_wasm_summary(a.wasm).func_count == 6
+        assert a.cfg.checked_procs == 3
+        let status = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+        if !(status is .Ok) { std.sys.Stdio.eprintln(mallow.verify.mach_check_error(status)) }
+        assert status is .Ok
+        let tv = mallow.verify.check_wasm_cfg_tv_inproc(a.cfg.wire(), a.policy, a.cert, a.wasm)
+        if !(tv is .Ok) { std.sys.Stdio.eprintln(mallow.verify.mach_check_error(tv)) }
+        assert tv is .Ok
+        let tmp = std.r#test.TempDir.with_prefix("mw_wasm_calls_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/calls.wasm"
+        std.sys.Fs.write(path, a.wasm)?
+        let node = std.sys.command("node")
+        node.args = ["-e", """
+            const assert = require('node:assert/strict');
+            const bytes = require('node:fs').readFileSync(process.argv[1]);
+            const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+            assert.equal(e.empty(0n),undefined);
+            assert.equal(e.direct(0n),1n);
+            assert.equal(e.direct(41n),42n);
+            for (const f of [0n,1n,2n]) assert.equal(e.chain(f),0n);
+            for (const f of [3n,4n,100n]) assert.equal(e.chain(f),5n+f);
+            console.log('WASM_BOUNDED_CALLS_OK',process.version,process.versions.v8);
+            """, path]
+        node.timeout_ns = 15_000_000_000
+        let live = std.sys.Process.run(node)?
+        std.sys.Stdio.eprintln(live.stdout)
+        if !live.stderr.is_empty() { std.sys.Stdio.eprintln(live.stderr) }
+        assert live.stdout.contains("WASM_BOUNDED_CALLS_OK")
+    }
+}
+
+test "wasm32 bounded rejects looping, external, recursive and unsafe helpers and contracts" {
     for source in [
-        "proc g() {} export bounded(f) proc bad(f:u64) { g(); }",
+        "proc g() { loop {} } export bounded(f) proc bad(f:u64) { g(); }",
+        "proc g() { loop {} } proc h() { g(); } export bounded(f) proc bad(f:u64) { h(); }",
+        "extern proc g(); export bounded(f) proc bad(f:u64) { g(); }",
+        "extern proc g(); proc h() { g(); } export bounded(f) proc bad(f:u64) { h(); }",
+        "proc g() { h(); } proc h() { g(); } export bounded(f) proc bad(f:u64) { g(); }",
+        "proc g() { unsafe { nop; } } export bounded(f) proc bad(f:u64) { g(); }",
+        "proc g(x:u64) requires x > 0 {} export bounded(f) proc bad(f:u64) { g(f); }",
+        "proc g(x:u64)->u64 ensures ret > 0 { return x; } export bounded(f) proc bad(f:u64)->u64 { return g(f); }",
         "export bounded(f) proc bad(f:u64) { unsafe { nop; } }",
         "export bounded(f) proc bad(f:u64) requires f > 0 {}",
         "export bounded(f) proc bad(f:u64) -> u64 ensures ret > 0 { return f; }",
@@ -250,9 +313,25 @@ test "wasm32 bounded rejects non-leaf procedures, unsafe blocks and contracts" {
         "export bounded(f) proc bad(f:u32) {}"
     ] {
         let bad = mallow.ir.compile_to_ir("target wasm32; $source", .Some(.Wasm32))
-        assert !bad.diags.is_empty()
+        assert bad.diags.any({ d => d.code == "E0370" || d.code == "E0356" })
     }
     // Non-exported preconditions do survive lowering. Fail at emission.
     let hidden = mallow.ir.compile_to_ir("target wasm32; bounded(f) proc bad(f:u64) requires f > 0 {}", .Some(.Wasm32))
     assert hidden.diags.is_empty() && emit_wasm_artifact(hidden.ir) is .Err
+}
+
+test "wasm32 bounded rejects a transitive helper with a trapping division guard in Lean" {
+    provide { std.sys.Host, mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            target wasm32;
+            proc ratio(x:u64) -> u64 { return 100 / x; }
+            proc middle(x:u64) -> u64 { return ratio(x); }
+            export bounded(f) proc bad(f:u64) -> u64 { return middle(f); }
+            """, .Some(.Wasm32))
+        assert c.diags.is_empty()
+        let .Ok(a) = emit_wasm_artifact(c.ir) else { assert false; return }
+        let bad = mallow.verify.check_wasm_object_inproc(a.policy, a.cert, a.wasm)
+        assert bad is .Rejected && mallow.verify.mach_check_error(bad).contains("non-trapping")
+        std.sys.Stdio.eprintln("WASM_TRAPPING_HELPER_REJECTED")
+    }
 }

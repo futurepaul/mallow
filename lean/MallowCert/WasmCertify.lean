@@ -610,7 +610,7 @@ def checkInsn (c : Contract) : WasmInsn → Bool
 /-! ## Metering the decoded instruction stream -/
 
 def ordinary (r : Nat) (labels : List Bool) : WasmInsn → Bool
-  | .loop | .call _ | .unreachable | .otherwise | .block | .brIf _ => false
+  | .loop | .unreachable | .otherwise | .block | .brIf _ => false
   | .br d => decide (labels[d]? = some true)
   | .set k | .tee k => decide (k ≠ r)
   | _ => true
@@ -656,7 +656,80 @@ theorem meterCode_sound {r sig frame n ls xs} (h : meterCode r sig frame n ls xs
       · have ⟨ok,tail⟩ := Bool.and_eq_true_iff.mp h
         exact .cons ok (ih tail)
 
-def checkMeter (c : Contract) (f : Func) (fuel : Option Nat) : Bool :=
+/-- Unmetered guards can trap instead of returning. Only forward control
+    and instructions without such guards may occur in a bounded callee.
+    Constant division still has to pass the ordinary checkFunc proof. -/
+def helperInsn : WasmInsn → Bool
+  | .loop | .br _ | .brIf _ | .block | .otherwise | .unreachable
+  | .enter .. | .mem .. | .views .. | .quot .. => false
+  | _ => true
+
+abbrev Costs := Array (Option Nat)
+
+def callsReady (costs : Costs) (f : Func) : Bool :=
+  f.code.all fun
+    | .call k => costs[k]?.join.isSome
+    | _ => true
+
+def stepCost (costs : Costs) (f : Func) : Nat :=
+  let children := f.code.filterMap fun
+    | .call k => costs[k]?.join
+    | _ => none
+  children.max?.getD 0 + 1
+
+/-- Round zero admits no calls. Each round may use only callees from the
+    preceding round, independent of the order of the Wasm function indices.
+    The graph pass checks all edges. The helper pass also rules out loops
+    and traps, and charges the longest child at each call site. -/
+def callCosts (m : WasmModule) (helpers : Bool) : Nat → Costs
+  | 0 => #[]
+  | n+1 =>
+    let prev := callCosts m helpers n
+    (m.funcs.map fun f =>
+      if callsReady prev f && (!helpers || f.code.all helperInsn) then
+        some (if helpers then f.code.length * stepCost prev f else 0)
+      else none).toArray
+
+def helperCosts (m : WasmModule) := callCosts m true m.funcs.length
+
+def acyclicCalls (m : WasmModule) : Bool :=
+  (callCosts m false m.funcs.length).all Option.isSome
+
+/-- The relation points from callee to caller, so recursive descent
+    follows the strict order even at syntactically unreachable sites. -/
+def Callee (m : WasmModule) (child caller : Nat) : Prop :=
+  ∃ f, m.funcs[caller]? = some f ∧ .call child ∈ f.code
+
+theorem acyclicCalls_sound {m} (ok : acyclicCalls m) : WellFounded (Callee m) := by
+  have ranked : ∀ n (k : Nat), (callCosts m false n)[k]?.join.isSome → Acc (Callee m) k := by
+    intro n
+    induction n with
+    | zero => simp [callCosts]
+    | succ n ih =>
+      intro k h
+      constructor
+      rintro j ⟨f,hf,mem⟩
+      simp [callCosts,hf] at h
+      exact ih j (List.all_eq_true.mp (show callsReady _ f from h) _ mem)
+  constructor
+  intro k
+  cases hf : m.funcs[k]? with
+  | none =>
+    constructor
+    rintro j ⟨f,h,_⟩
+    simp [hf] at h
+  | some f =>
+    apply ranked m.funcs.length
+    have hk := (List.getElem?_eq_some_iff.mp hf).choose
+    have size : (callCosts m false m.funcs.length).size = m.funcs.length := by
+      cases h : m.funcs.length with
+      | zero => omega
+      | succ n => simp [callCosts,h]
+    have lt : k < (callCosts m false m.funcs.length).size := by omega
+    rw [Array.getElem?_eq_getElem lt,Option.join_some]
+    exact Array.all_eq_true.mp ok k lt
+
+def checkMeter (costs : Costs) (c : Contract) (f : Func) (fuel : Option Nat) : Bool :=
   decide (f.fuel? = fuel) && match fuel with
   | none => true
   | some k =>
@@ -666,7 +739,7 @@ def checkMeter (c : Contract) (f : Func) (fuel : Option Nat) : Bool :=
       decide (f.code = .get k :: .set f.counter :: xs) &&
       decide (f.counter ≠ f.fp) && decide (f.frameBytes = c.frame) &&
       xs.all (fun i => decide (i ≠ .set k ∧ i ≠ .tee k)) &&
-      meterCode f.counter f.sig c.frame xs.length [] xs
+      callsReady costs f && meterCode f.counter f.sig c.frame xs.length [] xs
 
 structure SafeFunc (p : Policy) (c : Contract) (f : Func) : Prop where
   abi : f.sig = c.sig
@@ -2077,7 +2150,7 @@ theorem SafeWasmModule.start_safe {name args mem} (layout : SafeWasmModule p m)
     rw [safe.abi]; exact .base
 
 
-/-! ## Deterministic termination of a metered leaf -/
+/-! ## Deterministic termination of a metered export and its helpers -/
 
 namespace Fuel
 
@@ -2213,7 +2286,7 @@ private theorem pure_ok {α : Type} {a b : α} : (pure a : Exec α) = .ok b ↔ 
   by simp [pure,Except.pure]
 
 private def straight : WasmInsn → Bool
-  | .ifThen | .end | .br _ | .ret => false
+  | .ifThen | .end | .br _ | .ret | .call _ => false
   | _ => true
 
 set_option maxHeartbeats 1500000 in
@@ -2240,14 +2313,17 @@ def Position (f : Func) (frame : Nat) (v : Value) (s : WasmMachine) : Prop :=
   Links f.counter f.sig frame f.code.length s.labels ∧
   Metered f.counter f.sig frame (tags s.labels) s.todo
 
-def Move (f : Func) (frame : Nat) (v : Value) (s z : WasmMachine) : Prop :=
+def Move (m : WasmModule) (f : Func) (frame : Nat) (v : Value) (s z : WasmMachine) : Prop :=
   z.done = true ∨ (Position f frame v z ∧ z.todo.length < s.todo.length) ∨
-  ∃ xs, z.todo = fuelHeader f.counter f.sig frame ++ xs ∧
-    Position f frame v {z with todo := xs} ∧ xs.length ≤ f.code.length
+  (∃ xs, z.todo = fuelHeader f.counter f.sig frame ++ xs ∧
+    Position f frame v {z with todo := xs} ∧ xs.length ≤ f.code.length) ∨
+  ∃ k fn a, s.todo.head? = some (.call k) ∧ m.funcs[k]? = some fn ∧
+    z.f = fn ∧ z.todo = fn.code ∧ z.calls = [a] ∧
+    ∀ vs mem, Position f frame v (resume a [] vs mem) ∧ a.todo.length < s.todo.length
 
 theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code.length)
     (ne : f.counter ≠ f.fp) (live : s.done = false) (ok : rawStep m s = .ok z) :
-    Move f frame v s z := by
+    Move m f frame v s z := by
   obtain ⟨eq,calls,src,links,code⟩ := pos
   subst f
   generalize h : s.todo = todo at code
@@ -2260,7 +2336,7 @@ theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code
     obtain ⟨⟨alt,after⟩,_,ex⟩ := ex
     have le : xs.length ≤ s.f.code.length := by rw [h] at length; simp at length; omega
     cases ex
-    refine .inr (.inr ⟨xs,rfl,⟨rfl,calls,src,?_,body⟩,le⟩)
+    refine .inr (.inr (.inl ⟨xs,rfl,⟨rfl,calls,src,?_,body⟩,le⟩))
     exact ⟨fun _ he => ⟨xs,(Option.some.inj he).symm,body,le⟩,links⟩
   | @cons _ i xs good tail =>
     have short : xs.length < s.todo.length := by simp [h]
@@ -2276,6 +2352,17 @@ theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code
         by rw [hl,ht]; exact tail⟩,by rw [ht]; exact short⟩)
     | false =>
       cases i <;> simp only [straight] at reg <;> try contradiction
+      case call k =>
+        cases found : m.funcs[k]? with
+        | none => simp [execute,found,fetch,bind,Except.bind] at ex
+        | some fn =>
+          simp [execute,found,fetch,bind,Except.bind,pure,Except.pure] at ex
+          subst z
+          refine .inr (.inr (.inr ⟨k,fn,
+            {s.toActivation with todo := xs,stack := s.stack.drop fn.sig.args.length},
+            by simp [h],found,rfl,rfl,?_,?_⟩))
+          · simp [callState,calls]
+          · exact fun _ _ => ⟨⟨rfl,rfl,src,links,tail⟩,short⟩
       case ret =>
         simp [execute,finish,calls,pure,Except.pure] at ex
         subst z; exact .inl rfl
@@ -2293,7 +2380,7 @@ theorem move {f} (pos : Position f frame v s) (length : s.todo.length ≤ f.code
         obtain ⟨l,rest,found,target,body,le,kept⟩ := restart links (of_decide_eq_true good)
         simp [execute,branch,fetch,found,target,bind,Except.bind,pure,Except.pure] at ex
         subst z
-        exact .inr (.inr ⟨rest,rfl,⟨rfl,calls,src,kept,body⟩,le⟩)
+        exact .inr (.inr (.inl ⟨rest,rfl,⟨rfl,calls,src,kept,body⟩,le⟩))
       case ifThen =>
         cases delim : delimit xs with
         | none => simp [execute,delim,fetch,bind,Except.bind] at ex
@@ -2353,13 +2440,202 @@ theorem run_done {n : Nat} (eq : steps m s n = .ok z) (done : z.done = true) :
         simp only [steps,next,bind,Except.bind] at eq
         simpa [run,live,next,bind,Except.bind] using ih eq
 
+private theorem member_of_head (safe : SafeState p limits root result s)
+    (live : s.done = false) {i} (head : s.todo.head? = some i) :
+    i = .ret ∨ i ∈ s.f.code := by
+  cases safe with
+  | finished done => simp [live] at done
+  | returning _ h => exact .inl (Option.some.inj (head.symm.trans h))
+  | running a => exact .inr (a.sub (List.mem_of_mem_head? (by simp [head])))
+
+private theorem child_cost {costs : Costs} {k : Nat} (ok : callsReady costs f)
+    (mem : WasmInsn.call k ∈ f.code) :
+    ∃ n, costs[k]?.join = some n ∧ n < stepCost costs f := by
+  obtain ⟨n,eq⟩ := Option.isSome_iff_exists.mp
+    (show costs[k]?.join.isSome from List.all_eq_true.mp ok _ mem)
+  exact ⟨n,eq,Nat.lt_succ_of_le (List.le_max?_getD_of_mem
+    (List.mem_filterMap.mpr ⟨_,mem,eq⟩))⟩
+
+private theorem bind_trap {α β : Type} {x : Exec α} {g : α → Exec β} :
+    (x >>= g) = .error .explicit ↔ x = .error .explicit ∨
+      ∃ a, x = .ok a ∧ g a = .error .explicit := by
+  cases x <;> simp [bind,Except.bind]
+
+private theorem noFetch {α : Type} {x : Option α} : fetch x ≠ .error .explicit := by
+  cases x <;> exact fun e => nomatch e
+
+private theorem noDivide {w op x y} : divide w op false x y ≠ .error .explicit := by
+  simp [divide]
+  split <;> try split
+  all_goals exact fun e => nomatch e
+
+private theorem noFinish : finish s ≠ .error .explicit := by
+  unfold finish; split <;> exact fun e => nomatch e
+
+private theorem noTrap {i} (ok : helperInsn i) : execute m s i ≠ .error .explicit := by
+  cases i <;> simp only [helperInsn] at ok <;> try contradiction
+  case' float w op => cases w
+  all_goals
+    simp [execute,bind_trap,noFetch,noDivide,noFinish,pure,Except.pure,if_test]
+    <;> split <;> first | apply noFinish | exact fun e => nomatch e
+
+private theorem scan_length {xs alt after d} (h : scan xs d = some (alt,after)) :
+    alt.length ≤ xs.length := by
+  induction xs generalizing d with
+  | nil => simp [scan] at h
+  | cons i xs ih =>
+    rw [scan] at h
+    split at h
+    · split at h
+      · cases h; exact Nat.le_refl _
+      · exact Nat.le_succ_of_le (ih h)
+    · split at h
+      · simp only [Option.map_eq_some_iff] at h
+        obtain ⟨_,_,eq⟩ := h
+        cases eq; exact Nat.le_succ _
+      · exact Nat.le_succ_of_le (ih h)
+
+private def Back (a : Activation) (rest : List Activation) (z : WasmMachine) : Prop :=
+  ∃ vs mem, z = resume a rest vs mem
+
+private def Returns (p : Policy) (limits : List (Span × Bool)) (root : Nat)
+    (result : List WasmValType) (m : WasmModule) (costs : Costs) : Prop :=
+  ∀ {k : Nat} {f n s a rest}, costs[k]?.join = some n → m.funcs[k]? = some f →
+    SafeState p limits root result s → s.f = f → s.todo = f.code → s.calls = a :: rest →
+    ∃ j z, j ≤ n ∧ steps m s j = .ok z ∧ Back a rest z
+
+private theorem helper_move {a rest i xs} (calls : s.calls = a :: rest)
+    (ok : helperInsn i)
+    (ex : execute m {s with todo := xs} i = .ok z) :
+    Back a rest z ∨
+    (z.f = s.f ∧ z.calls = s.calls ∧ z.todo.length ≤ xs.length) ∨
+    ∃ k fn b, i = .call k ∧ m.funcs[k]? = some fn ∧ z.f = fn ∧
+      z.todo = fn.code ∧ z.calls = b :: s.calls ∧ b.f = s.f ∧ b.todo = xs := by
+  cases reg : straight i with
+  | true =>
+    obtain ⟨r,ne,good⟩ : ∃ r, r ≠ s.f.fp ∧ ordinary r (tags s.labels) i := by
+      cases i <;> simp only [helperInsn,straight] at ok reg <;> try contradiction
+      case set k => exact ⟨k+s.f.fp+1,by omega,by simp [ordinary]; omega⟩
+      case tee k => exact ⟨k+s.f.fp+1,by omega,by simp [ordinary]; omega⟩
+      all_goals exact ⟨s.f.fp+1,by omega,rfl⟩
+    have ⟨hf,hc,_,_,ht⟩ := advance ex good reg ne
+    exact .inr (.inl ⟨hf,hc,by rw [ht]; exact Nat.le_refl _⟩)
+  | false =>
+    cases i <;> simp only [helperInsn,straight] at ok reg <;> try contradiction
+    case ret =>
+      simp [execute,finish,calls,pure,Except.pure] at ex
+      subst z; exact .inl ⟨_,_,rfl⟩
+    case «end» =>
+      cases h : s.labels with
+      | nil =>
+        simp [execute,h,finish,calls,pure,Except.pure] at ex
+        subst z; exact .inl ⟨_,_,rfl⟩
+      | cons l ls =>
+        simp [execute,h,pure,Except.pure] at ex
+        subst z; exact .inr (.inl ⟨rfl,rfl,Nat.le_refl _⟩)
+    case call k =>
+      cases h : m.funcs[k]? with
+      | none => simp [execute,fetch,h,bind,Except.bind] at ex
+      | some fn =>
+        simp [execute,fetch,h,bind,Except.bind,pure,Except.pure] at ex
+        subst z; exact .inr (.inr ⟨k,fn,_,rfl,h,rfl,rfl,rfl,rfl,rfl⟩)
+    case ifThen =>
+      cases h : delimit xs with
+      | none => simp [execute,fetch,h,bind,Except.bind] at ex
+      | some pair =>
+        obtain ⟨alt,after⟩ := pair
+        have le := scan_length (d := 0) h
+        cases top : s.stack.head? with
+        | none => simp [execute,h,top,fetch,if_test,bind,Except.bind] at ex
+        | some x =>
+          simp [execute,h,top,fetch,if_test,if_tag,bind,Except.bind,pure,Except.pure] at ex
+          subst z
+          refine .inr (.inl ⟨rfl,rfl,?_⟩)
+          dsimp only; split <;> first | exact le | exact Nat.le_refl _
+
+/-- Induction on the remaining suffix counts a whole nested invocation
+    as one instruction plus its certified cost. Only the operand stack and
+    memory can change when the caller's activation is restored. -/
+private theorem helper_run {costs a rest} (layout : SafeWasmModule p m)
+    (children : Returns p limits root result m costs)
+    (ready : callsReady costs f) (good : f.code.all helperInsn)
+    (safe : SafeState p limits root result s) (fn : s.f = f) (calls : s.calls = a :: rest) :
+    ∃ j z, j ≤ s.todo.length * stepCost costs f ∧ steps m s j = .ok z ∧ Back a rest z := by
+  induction len : s.todo.length using Nat.strongRecOn generalizing s with
+  | ind n ih =>
+    have live : s.done = false := by
+      cases h : s.done with
+      | false => rfl
+      | true => have := (safe.completed h).1; simp [calls] at this
+    cases code : s.todo with
+    | nil =>
+      rcases safe.raw_safe layout live with trap | ⟨_,trap,_⟩ <;>
+        simp [rawStep,live,code,fetch,bind,Except.bind] at trap
+    | cons i xs =>
+      have head := member_of_head safe live (show s.todo.head? = some i by simp [code])
+      rw [fn] at head
+      have ok : helperInsn i := by
+        rcases head with rfl | mem
+        · rfl
+        · exact List.all_eq_true.mp good _ mem
+      have raw : rawStep m s = execute m {s with todo := xs} i := by
+        simp [rawStep,live,code,fetch,bind,Except.bind]
+      rcases safe.raw_safe layout live with trap | ⟨t,next,_,state⟩
+      · exact (noTrap ok (raw.symm.trans trap)).elim
+      have go : step m s = .ok t := by simp [step,next,resolveGuard]
+      rw [code,List.length_cons] at len
+      subst n
+      rw [Nat.succ_mul]
+      have pos : 0 < stepCost costs f := Nat.succ_pos _
+      rcases helper_move calls ok (raw.symm.trans next) with back | ⟨hf,hc,le⟩ |
+        ⟨k,g,b,rfl,found,hf,ht,hc,bf,bt⟩
+      · exact ⟨1,t,by omega,by simp [steps,go,bind,Except.bind],back⟩
+      · obtain ⟨j,z,lt,eq,back⟩ := ih t.todo.length (by omega) state (hf.trans fn) (hc.trans calls) rfl
+        have := Nat.mul_le_mul_right (stepCost costs f) le
+        exact ⟨j+1,z,by omega,by simp [steps,go,bind,Except.bind,eq],back⟩
+      · obtain ⟨cost,hcost,lt⟩ := child_cost ready (head.resolve_left (by simp))
+        obtain ⟨j,u,le,eq,vs,mem,rfl⟩ := children hcost found state hf ht hc
+        have sub : (resume b s.calls vs mem).todo.length = xs.length := congrArg List.length bt
+        obtain ⟨l,z,hl,tail,back⟩ := ih xs.length (by omega) (after_steps layout state eq)
+          (bf.trans fn) calls sub
+        refine ⟨j+l+1,z,by omega,?_,back⟩
+        rw [steps,go]
+        change steps m t (j+l) = _
+        rw [steps_add,eq]
+        exact tail
+
+private theorem costs_sound (layout : SafeWasmModule p m) (depth : Nat) :
+    Returns p limits root result m (callCosts m true depth) := by
+  induction depth with
+  | zero =>
+    intro k f n s a rest h
+    simp [callCosts] at h
+  | succ d ih =>
+    intro k f n s a rest h found safe fn code calls
+    simp only [callCosts,List.getElem?_toArray,List.getElem?_map,found,Option.map_some,Option.join_some,
+      Bool.not_true,Bool.false_or,↓reduceIte] at h
+    split at h
+    · rename_i check
+      cases h
+      have ⟨ready,good⟩ := Bool.and_eq_true_iff.mp check
+      simpa only [code] using helper_run layout ih ready good safe fn calls
+    · contradiction
+
+def passCost (m : WasmModule) (f : Func) :=
+  f.code.length * stepCost (helperCosts m) f + 10
+
+private theorem spend {a b scale : Nat} (lt : a < b) :
+    a * scale + scale ≤ b * scale := by
+  rw [← Nat.succ_mul]
+  exact Nat.mul_le_mul_right _ lt
+
 /-- A restart spends at most nine decoded steps including the branch.
-    Every other step advances the instruction suffix or finishes. -/
+    Each call resumes at a shorter suffix within its precomputed cost. -/
 theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
-    (ne : f.counter ≠ f.fp) (n : Nat) (safe : SafeState p limits root result s)
+    (ne : f.counter ≠ f.fp) (ready : callsReady (helperCosts m) f) (n : Nat) (safe : SafeState p limits root result s)
     (pos : Position f frame v s) (within : v.bits < 2^64)
     (length : s.todo.length ≤ f.code.length)
-    (budget : (f.code.length+10)*v.bits + s.todo.length + 8 ≤ n) :
+    (budget : passCost m f * v.bits + s.todo.length * stepCost (helperCosts m) f + 8 ≤ n) :
     ∃ z, steps m s n = .ok z ∧ z.done = true := by
   induction n using Nat.strongRecOn generalizing s v with
   | ind n ih =>
@@ -2382,9 +2658,12 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
           simp [resolveGuard,met,guardReturn,finish,pos.2.1,pure,Except.pure] at trap
         simp only [steps,next,bind,Except.bind]
         rcases effect with ⟨ok,_⟩ | ⟨_,_,eq,_⟩
-        · rcases move pos length ne live ok with done | ⟨go,lt⟩ | ⟨xs,code,point,le⟩
+        · have scale : 0 < stepCost (helperCosts m) f := Nat.succ_pos _
+          rcases move pos length ne live ok with done | ⟨go,lt⟩ | ⟨xs,code,point,le⟩ |
+            ⟨k,fn,a,head,found,hf,ht,hc,back⟩
           · exact ⟨t,stable m done _,done⟩
-          · exact ih n (by omega) state go within (by omega) (by omega)
+          · have := spend (scale := stepCost (helperCosts m) f) lt
+            exact ih n (by omega) state go within (by omega) (by omega)
           · cases h : t.done with
             | true => exact ⟨t,stable m h _,h⟩
             | false =>
@@ -2394,6 +2673,7 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
                   apply Classical.byContradiction; intro no
                   have nil : s.todo = [] := List.length_eq_zero_iff.mp (by omega)
                   simp [rawStep,live,nil,fetch,bind,Except.bind] at ok
+                have := Nat.mul_pos this scale
                 omega
               rw [← Nat.add_sub_of_le enough,steps_add]
               by_cases zero : v.bits = 0
@@ -2409,8 +2689,23 @@ theorem finish_by (layout : SafeWasmModule p m) (meter : f.fuel?.isSome = true)
                   ⟨same,calls,by simp [u,idx],links,body⟩
                 have sub : w.bits + 1 = v.bits := debit_bits zero within
                 rw [← sub,Nat.mul_succ] at budget
+                have := Nat.mul_le_mul_right (stepCost (helperCosts m) f) le
+                unfold passCost at budget
                 exact ih (n-8) (by omega) (after_steps layout state eq) atU
-                  (by omega) le (by change _ + xs.length + 8 ≤ n-8; omega)
+                  (by omega) le (by
+                    change _ + xs.length * stepCost (helperCosts m) f + 8 ≤ n-8
+                    unfold passCost
+                    omega)
+          · have mem := (member_of_head safe live head).resolve_left (by simp)
+            rw [pos.1] at mem
+            obtain ⟨cost,hcost,lt⟩ := child_cost ready mem
+            obtain ⟨j,u,le,eq,vs,mem,rfl⟩ := costs_sound layout m.funcs.length hcost found state hf ht hc
+            have ⟨go,short⟩ := back vs mem
+            have := spend (scale := stepCost (helperCosts m) f) short
+            rw [← Nat.add_sub_of_le (show j ≤ n by omega),steps_add,eq]
+            exact ih (n-j) (by omega) (after_steps layout state eq) go within
+              (by change a.todo.length ≤ _; omega)
+              (by change _ + a.todo.length * stepCost (helperCosts m) f + 8 ≤ n-j; omega)
         · simp [guardReturn,finish,pos.2.1,pure,Except.pure] at eq
           subst t
           exact ⟨_,stable m rfl _,rfl⟩

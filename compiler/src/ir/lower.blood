@@ -151,16 +151,20 @@ pub fn lower_module(
         }
     }
 
-    // Only x86 has a whole-module fuel proof. Diagnose opaque or unsafe
-    // callees and obvious non-returning blocks here. Lean checks every
-    // edge of the transitive helper graph on the finished object.
+    // Diagnose source-level violations before emission. Lean independently
+    // checks every transitive call on the finished object.
+    let helpers = wasm_bounded_helpers(ir_procs)
     for caller in ir_procs {
-        if !(caller.target is .X86_64) || caller.fuel_reg().is_none() { continue }
+        if !(caller.target is .X86_64 | .Wasm32) { continue }
+        if caller.fuel_reg().is_none() && !helpers.contains(caller.name) { continue }
         for i in 0..caller.ops.len() {
             if caller.ops[i] is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
                 let allowed = ir_procs.any { helper =>
                     helper.name == callee && helper.kind is .Safe && !helper.has_unsafe_block
                         && !helper.edges.any({ e => e.kind is .Uncond && e.from == e.to })
+                        && (!(caller.target is .Wasm32) || (helper.requires_clauses.is_empty()
+                            && helper.ensures_clauses.is_empty()
+                            && !helper.blocks.any({ b => wasm_iteration(b.label) })))
                 }
                 if !allowed {
                     diags.push(mallow.diag.Diag.at("E0370", caller.op_spans[i],
@@ -183,6 +187,33 @@ pub fn lower_module(
 
     let ir_mod = IrModule { target, index: idx, procs: ir_procs }
     CompileResult { ir: ir_mod, diags }
+}
+
+/// Shared by the source diagnostics and the Wasm forward dispatcher.
+pub fn wasm_iteration(label: str) -> bool {
+    label == "for_body" || label == "while_body" || label == "loop_head"
+}
+
+/// Find exactly the internal bodies that need forward-only code generation.
+/// A visited set also keeps this traversal finite on a diagnosed cycle.
+pub fn wasm_bounded_helpers(procs: Vec<IrProc>) -> Set<str> {
+    let helpers: Set<str> = Set.new()
+    let pending: Vec<u64> = []
+    for i in 0..procs.len() {
+        if procs[i].target is .Wasm32 && procs[i].fuel_reg().is_some() { pending.push(i) }
+    }
+    if pending.is_empty() { return helpers }
+    let bodies: Map<str, u64> = Map.new()
+    for i in 0..procs.len() { bodies.insert(procs[i].name.clone(), i) }
+    let cursor = 0u64
+    while cursor < pending.len() {
+        for op in procs[pending[cursor]].ops {
+            if op is .Call { callee, .. } && bodies.get_cloned(callee) is .Some(k)
+                && helpers.insert(callee.clone()) { pending.push(k) }
+        }
+        cursor += 1
+    }
+    helpers
 }
 
 // =========================================================================
@@ -377,7 +408,7 @@ priv fn lower_proc(
             lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded cannot contain unsafe code or I/O"))
         }
         for op in flat_ops {
-            if !(target is .X86_64) && op is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
+            if !(target is .X86_64 | .Wasm32) && op is .Call { callee, .. } && idx.proc_by_name.contains(callee) {
                 lo.diags.push(mallow.diag.Diag.at("E0370", pr.span, "bounded cannot call '$callee' unless inlined"))
             }
         }

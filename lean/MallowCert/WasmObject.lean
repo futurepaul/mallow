@@ -111,7 +111,10 @@ def parse (p : WasmPolicy) (bytes : ByteArray) : Option WasmModule :=
   full (readModule p) bytes.toList
 
 def metersMatch (p : WasmPolicy) (m : WasmModule) : Bool :=
-  (p.funcs.zip m.funcs).zipIdx.all fun ((c,f),k) => checkMeter c f (p.mode k).fuel
+  let bounded := p.protection.any fun a => a.fuel.isSome
+  let costs := if bounded then helperCosts m else #[]
+  (!bounded || acyclicCalls m) &&
+    (p.funcs.zip m.funcs).zipIdx.all fun ((c,f),k) => checkMeter costs c f (p.mode k).fuel
 
 /-- Neither a syntactically valid replacement nor an alternative encoding
     of the same instructions is accepted. The caller supplies both the
@@ -304,25 +307,44 @@ private theorem export_start {p : WasmPolicy} {m name args mem c k s}
       entryState,eq_comm] using started
   exact ⟨f,target,found,safe,types,pin⟩
 
+private theorem bounded_checks {p m bytes k r}
+    (ok : checkWasmObject p m bytes = true) (tag : (p.mode k).fuel = some r) :
+    acyclicCalls m ∧ (p.funcs.zip m.funcs).zipIdx.all fun ((c,f),j) =>
+      checkMeter (helperCosts m) c f (p.mode j).fuel := by
+  have bounded : (p.protection.any fun a => a.fuel.isSome) = true := by
+    unfold WasmPolicy.mode at tag
+    cases h : p.protection[k]? with
+    | none => simp [h] at tag
+    | some a =>
+      simp only [h,Option.getD_some] at tag
+      exact List.any_eq_true.mpr ⟨a,List.mem_of_getElem? h,by simp [tag]⟩
+  have meters := (Bool.and_eq_true_iff.mp ok).2
+  simpa only [metersMatch,bounded,↓reduceIte,Bool.not_true,Bool.false_or,Bool.and_eq_true] using meters
+
+theorem wasm_bounded_calls_acyclic {p m bytes k r}
+    (ok : checkWasmObject p m bytes = true) (tag : (p.mode k).fuel = some r) :
+    WellFounded (Callee m) :=
+  acyclicCalls_sound (bounded_checks ok tag).1
+
 private theorem metered_start {p m bytes name args mem c k r s} {F : UInt64}
     (ok : checkWasmObject p m bytes = true) (entry : WasmPolicyEntry p.toPolicy name args mem c)
     (exported : p.exports.lookup name = some k) (tag : (p.mode k).fuel = some r)
     (fuel : args[r]? = some ⟨.i64,F.toNat⟩) (started : start m mem name args = .ok s) :
-    s.f.fuel?.isSome ∧ s.f.counter ≠ s.f.fp ∧
+    s.f.fuel?.isSome ∧ s.f.counter ≠ s.f.fp ∧ callsReady (helperCosts m) s.f ∧
     ∃ t, steps m s 2 = .ok t ∧ Fuel.Position s.f c.frame ⟨.i64,F.toNat⟩ t ∧
       t.todo.length ≤ s.f.code.length := by
   have layout := (checkWasmObject_sound ok).2.2
   obtain ⟨f,target,found,safe,types,pin⟩ := export_start layout entry exported started
   subst s
-  have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
+  have all := List.all_eq_true.mp (bounded_checks ok tag).2
   have pair : (p.funcs.zip m.funcs)[k]? = some (c,f) := by
     have ⟨pc,hc⟩ := List.getElem?_eq_some_iff.mp target
     have ⟨pf,hf⟩ := List.getElem?_eq_some_iff.mp found
     exact List.getElem?_eq_some_iff.mpr ⟨by rw [List.length_zip]; omega,by simp [hc,hf]⟩
-  have check : checkMeter c f (p.mode k).fuel = true :=
+  have check : checkMeter (helperCosts m) c f (p.mode k).fuel = true :=
     all ((c,f),k) (List.mk_mem_zipIdx_iff_getElem?.mpr pair)
   simp only [checkMeter,tag,Bool.and_eq_true,decide_eq_true_eq] at check
-  obtain ⟨meter,⟨⟨⟨⟨⟨⟨_,_⟩,code⟩,ne⟩,_⟩,_⟩,body⟩⟩ := check
+  obtain ⟨meter,⟨⟨⟨⟨⟨⟨⟨_,_⟩,code⟩,ne⟩,_⟩,_⟩,ready⟩,body⟩⟩ := check
   let u := entryState f args mem []
   let v : Value := ⟨.i64,F.toNat⟩
   let t := { u with locals := u.locals.set f.counter v,todo := f.code.drop 2 }
@@ -335,7 +357,7 @@ private theorem metered_start {p m bytes name args mem c k r s} {F : UInt64}
   have get : u.locals[r]? = some v := by
     simpa [u,entryState,List.getElem?_append_left index,v] using fuel
   have init : u.todo = .get r :: .set f.counter :: f.code.drop 2 := code
-  refine ⟨show f.fuel?.isSome = true by simp [meter],ne,t,?_,?_,?_⟩
+  refine ⟨show f.fuel?.isSome = true by simp [meter],ne,ready,t,?_,?_,?_⟩
   · change steps m u 2 = .ok t
     have live : u.done = false := rfl
     simp [steps,step,resolveGuard,rawStep,live,init,execute,fetch,bind,Except.bind,pure,Except.pure,get,t]
@@ -353,21 +375,22 @@ theorem wasm_bounded_export_terminates {p m bytes name args mem c k r} {F : UInt
     ∃ s z, start m mem name args = .ok s ∧ MemWF p.toPolicy c.external s ∧
       (∀ n, WasmSafeExec p.toPolicy m (c.grants.filterMap (authority s)) mem.sp c.sig.result.toList n s ∧
         SafeResult p.toPolicy mem.sp c.sig.result.toList (run m s n)) ∧
-      (let bound := (s.f.code.length + 10) * (F.toNat + 1)
+      (let bound := Fuel.passCost m s.f * (F.toNat + 1)
        run m s bound = .ok (some z) ∧ z.done ∧ z.calls = [] ∧ MemoryOK p.toPolicy mem.sp z.mem ∧
        z.stack.map Value.ty = c.sig.result.toList ∧
        ∀ g ∈ c.external.grants, g.writable = false → ∀ j < (g.region.span s).len,
          z.mem.read ((g.region.span s).base+j) = s.mem.read ((g.region.span s).base+j)) := by
   have layout := (checkWasmObject_sound ok).2.2
   obtain ⟨s,started,wf,state⟩ := layout.start_safe entry
-  obtain ⟨meter,ne,t,init,point,le⟩ := metered_start ok entry exported tag fuel started
-  let n := (s.f.code.length + 10) * (F.toNat + 1)
-  have bound : (s.f.code.length+10)*F.toNat + t.todo.length + 8 ≤ n - 2 := by
-    unfold n; rw [Nat.mul_succ]; omega
-  obtain ⟨z,halt,done⟩ := Fuel.finish_by layout meter ne (n-2) (Fuel.after_steps layout state init)
+  obtain ⟨meter,ne,ready,t,init,point,le⟩ := metered_start ok entry exported tag fuel started
+  let n := Fuel.passCost m s.f * (F.toNat + 1)
+  have bound : Fuel.passCost m s.f * F.toNat + t.todo.length * stepCost (helperCosts m) s.f + 8 ≤ n - 2 := by
+    have := Nat.mul_le_mul_right (stepCost (helperCosts m) s.f) le
+    unfold n Fuel.passCost; rw [Nat.mul_succ]; omega
+  obtain ⟨z,halt,done⟩ := Fuel.finish_by layout meter ne ready (n-2) (Fuel.after_steps layout state init)
     point F.toNat_lt le bound
   have eq : steps m s n = .ok z := by
-    rw [← Nat.add_sub_of_le (show 2 ≤ n by unfold n; rw [Nat.mul_succ]; omega), steps_add,init]
+    rw [← Nat.add_sub_of_le (show 2 ≤ n by unfold n Fuel.passCost; rw [Nat.mul_succ]; omega), steps_add,init]
     exact halt
   have safe := state.execute_safe layout
   have ⟨calls,clean,result⟩ := (Fuel.after_steps layout state eq).completed done

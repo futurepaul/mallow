@@ -39,6 +39,7 @@ priv struct WasmProcCtx {
     pc_local: u32
     fp_local: u32
     fuel: Option<u32>
+    forward: bool
     slot_offsets: Vec<u32>
     ret_ty: Option<mallow.isa.WasmValType>
     error: str = ""
@@ -373,13 +374,15 @@ pub fn emit_wasm_volatile(modules: Vec<mallow.ir.IrModule>, shared: Map<str, u64
         global_addrs.push(move addrs)
     }
     let cfg = WasmCfgReport {}
+    let helpers = modules.map { m => mallow.ir.wasm_bounded_helpers(m.procs) }
     let code_sec: Vec<u8> = []
     write_uleb128(mut code_sec, link.funcs.len().to_u32())
     for f in link.funcs {
         let pr = f.pr
         let mi = f.module
         let elided = elisions[mi].get_cloned(pr.name) ?? Set.new()
-        let body = match emit_wasm_proc_body(modules[mi].index, pr, link.calls[mi], global_addrs[mi], stack_limit, elided, mi, mut cfg) {
+        let body = match emit_wasm_proc_body(modules[mi].index, pr, link.calls[mi], global_addrs[mi],
+            stack_limit, elided, mi, helpers[mi].contains(pr.name), mut cfg) {
             .Ok(bytes) => bytes
             .Err(reason) => return .Err("wasm32 emit (${pr.name}): $reason")
         }
@@ -418,6 +421,7 @@ priv fn emit_wasm_proc_body(
     stack_limit: u32,
     elided: Set<u64>,
     module_id: u64,
+    helper: bool,
     mut cfg: WasmCfgReport
 ) -> Result<Vec<u8>, str> {
     let n_vals = pr.vals.len()
@@ -472,11 +476,13 @@ priv fn emit_wasm_proc_body(
     next_local += 1
     extra_locals.push(.I32)
     let fuel: Option<u32> = .None
+    let forward = helper || pr.fuel_reg().is_some()
+    if forward && (!(pr.kind is .Safe) || pr.has_unsafe_block || !pr.requires_clauses.is_empty()
+        || !pr.ensures_clauses.is_empty() || !pr.requires_preds.is_empty() || !pr.ensures_preds.is_empty()
+        || pr.ops.any({ op => op is .IoSubmit { .. } | .IoReclaim { .. } })) {
+        return .Err("bounded requires safe procedures without I/O, requires or ensures")
+    }
     if pr.fuel_reg().is_some() {
-        if pr.kind is .Unsafe || pr.has_unsafe_block || !pr.requires_preds.is_empty() || !pr.ensures_preds.is_empty()
-            || pr.ops.any({ op => op is .Call { .. } | .ViewCall { .. } | .IoSubmit { .. } | .IoReclaim { .. } }) {
-            return .Err("bounded requires a safe leaf without calls, requires or ensures")
-        }
         fuel = .Some(next_local)
         next_local += 1
         extra_locals.push(.I64)
@@ -526,6 +532,7 @@ priv fn emit_wasm_proc_body(
         pc_local
         fp_local
         fuel
+        forward
         slot_offsets
         ret_ty: mallow.isa.wasm_scalar_type(pr.ret_ty)
         body: []
@@ -618,8 +625,8 @@ priv fn emit_wasm_proc_body(
     }
 
     let nb = pr.blocks.len()
-    if fuel is .Some(counter) && nb > 1 {
-        emit_wasm_bounded(mut ctx, counter, elided)
+    if forward && nb > 1 {
+        emit_wasm_bounded(mut ctx, elided)
     } else if nb == 1 {
         emit_wasm_block_ops(mut ctx, 0, elided)
     } else if nb > 1 {
@@ -672,7 +679,13 @@ priv fn wasm_release_frame(mut ctx: WasmProcCtx) {
 }
 
 priv fn wasm_zero_return(mut ctx: WasmProcCtx, entered: bool) {
-    if ctx.ret_ty is .Some(rt) { wasm_word_const(mut ctx, rt is .I64, 0) }
+    if ctx.ret_ty is .Some(rt) {
+        match rt {
+            .F32 => write_f32_const(mut ctx.body, 0.0f32)
+            .F64 => write_wasm_double(mut ctx.body, 0)
+            _ => wasm_word_const(mut ctx, rt is .I64, 0)
+        }
+    }
     if entered { wasm_release_frame(mut ctx) }
     ctx.body.push(mallow.isa.WASM_RETURN)
 }
@@ -1035,29 +1048,26 @@ priv fn emit_wasm_block_ops(mut ctx: WasmProcCtx, bi: u64, elided: Set<u64>) {
 // Cut the CFG at iteration entries, not at tests or arbitrary jumps.
 // The remaining DAG runs in topological order. Its initial pass stops at
 // the first iteration. Subsequent passes start with exactly one debit.
-priv fn wasm_iteration(label: str) -> bool {
-    label == "for_body" || label == "while_body" || label == "loop_head"
-}
-
-priv fn emit_wasm_bounded(mut ctx: WasmProcCtx, counter: u32, elided: Set<u64>) {
+// Loop-free helpers use only the initial pass, with no synthetic loop.
+priv fn emit_wasm_bounded(mut ctx: WasmProcCtx, elided: Set<u64>) {
     let nb = ctx.pr.blocks.len()
     let degree = Vec.filled(nb, 0u64)
     for edge in ctx.pr.edges {
         let dst = edge.to.idx.to_u64()
-        if !wasm_iteration(ctx.pr.blocks[dst].label) { degree[dst] += 1 }
+        if !mallow.ir.wasm_iteration(ctx.pr.blocks[dst].label) { degree[dst] += 1 }
     }
     let order: Vec<u64> = []
     let loops = false
     for i in 0..nb {
         if degree[i] == 0 { order.push(i) }
-        if wasm_iteration(ctx.pr.blocks[i].label) { loops = true }
+        if mallow.ir.wasm_iteration(ctx.pr.blocks[i].label) { loops = true }
     }
     let cursor = 0u64
     while cursor < order.len() {
         for edge in ctx.pr.edges {
             if edge.from.idx.to_u64() != order[cursor] { continue }
             let dst = edge.to.idx.to_u64()
-            if wasm_iteration(ctx.pr.blocks[dst].label) { continue }
+            if mallow.ir.wasm_iteration(ctx.pr.blocks[dst].label) { continue }
             degree[dst] -= 1
             if degree[dst] == 0 { order.push(dst) }
         }
@@ -1065,11 +1075,17 @@ priv fn emit_wasm_bounded(mut ctx: WasmProcCtx, counter: u32, elided: Set<u64>) 
     }
     if order.len() != nb { ctx.error = "unmetered cycle in bounded control flow"; return }
 
-    // $pc is a fresh zero-initialized local. Forward edges update it and
-    // fall through. Only starting another iteration can jump backwards.
+    // CFG-TV starts each helper with symbolic locals. Make the initial
+    // dispatcher value explicit, even though Wasm locals default to zero.
+    if ctx.fuel.is_none() {
+        write_i32_const(mut ctx.body, 0)
+        wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, ctx.pc_local)
+    }
+    // Forward edges fall through. Only a new iteration jumps backwards.
     for repeat_pass in [false, true] {
         if repeat_pass {
             if !loops { break }
+            let .Some(counter) = ctx.fuel else { ctx.error = "bounded helper contains a loop"; return }
             ctx.body.push(mallow.isa.WASM_LOOP); ctx.body.push(mallow.isa.WASM_EMPTY_BLOCK)
             wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, counter)
             ctx.body.push(mallow.isa.WASM_I64_EQZ)
@@ -1082,7 +1098,7 @@ priv fn emit_wasm_bounded(mut ctx: WasmProcCtx, counter: u32, elided: Set<u64>) 
             wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, counter)
         }
         for bi in order {
-            if !repeat_pass && wasm_iteration(ctx.pr.blocks[bi].label) { continue }
+            if !repeat_pass && mallow.ir.wasm_iteration(ctx.pr.blocks[bi].label) { continue }
             wasm_local(mut ctx, mallow.isa.WASM_LOCAL_GET, ctx.pc_local)
             write_i32_const(mut ctx.body, bi.to_i32())
             ctx.body.push(mallow.isa.WASM_I32_EQ)
@@ -1100,7 +1116,7 @@ priv fn wasm_jump(mut ctx: WasmProcCtx, edge: mallow.ir.IrEdge, depth: u32, repe
     emit_wasm_edge_moves(mut ctx, edge.to.idx, edge.args)
     write_i32_const(mut ctx.body, edge.to.idx.to_i32())
     wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, ctx.pc_local)
-    if ctx.fuel.is_none() || (repeat_pass && wasm_iteration(ctx.pr.blocks[edge.to.idx.to_u64()].label)) {
+    if !ctx.forward || (repeat_pass && mallow.ir.wasm_iteration(ctx.pr.blocks[edge.to.idx.to_u64()].label)) {
         ctx.body.push(mallow.isa.WASM_BR)
         write_uleb128(mut ctx.body, depth)
     }
@@ -1123,13 +1139,19 @@ priv fn emit_wasm_block_edges(mut ctx: WasmProcCtx, bi: u64, repeat_pass: bool =
     if true_ei is .Some(tei) {
         let te = ctx.pr.edges[tei]
         let cv = if te.kind is .CondTrue(v) { v.idx } else { 0u32 }
+        // A helper cut starts inside its dispatcher arm. Restate the
+        // selected PC so the false edge is known even at a non-entry cut.
+        if ctx.forward && ctx.fuel.is_none() && bi != 0 {
+            write_i32_const(mut ctx.body, bi.to_i32())
+            wasm_local(mut ctx, mallow.isa.WASM_LOCAL_SET, ctx.pc_local)
+        }
         emit_wasm_truthy_i32(mut ctx, cv)
         ctx.body.push(mallow.isa.WASM_IF) // if (void)
         ctx.body.push(mallow.isa.WASM_EMPTY_BLOCK)
         wasm_jump(mut ctx, te, 2, repeat_pass)
         if false_ei is .Some(fei) {
             let fe = ctx.pr.edges[fei]
-            if ctx.fuel.is_some() {
+            if ctx.forward {
                 // A taken edge already changed the PC or restarted the loop.
                 // Keep every other branch in the metered subset forward-only.
                 ctx.body.push(mallow.isa.WASM_END)

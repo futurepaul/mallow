@@ -40,6 +40,7 @@ pub struct RegFlow {
     edges: Vec<RegEdge>
     moves: Vec<(u32, u32)>
     hints: Vec<(u64, u32, u32)>
+    loop_depths: Vec<u32> = []
 }
 
 pub fn RegFlow.new(vregs: u32) -> RegFlow {
@@ -115,11 +116,26 @@ pub fn RegFlow.prune(mut f: RegFlow, optional: Vec<bool>) {
         if src is .Some(s) { reads[s.to_u64()] -= 1 }
         f.refs[i] = .Dropped
     }
+    // A discarded definition must stay absent, even when it preferred a
+    // physical ABI register or a copy partner that still has readers.
+    f.hints = f.hints.filter { h =>
+        (!optional[h.1.to_u64()] || reads[h.1.to_u64()] != 0) &&
+            (!optional[h.2.to_u64()] || reads[h.2.to_u64()] != 0)
+    }
 }
 
 /// Expected executions of each block: ten per enclosing loop. In layout order
 /// a backward edge spans the blocks of its loop.
 pub fn RegFlow.weights(f: RegFlow) -> Vec<u64> {
+    // A backend with an existing CFG analysis can supply natural loops.
+    // Block numbers alone also count backwards jumps to non-loop joins.
+    if !f.loop_depths.is_empty() {
+        return f.loop_depths.map { depth =>
+            let w = 1u64
+            for _ in 0..std.num.min(depth, 6u32) { w *= 10 }
+            w
+        }
+    }
     let last: Vec<u64> = Vec.filled(f.blocks.len(), 0)
     for e in f.edges {
         if e.to <= e.from { last[e.to] = std.num.max(last[e.to], e.from + 1) }
@@ -363,20 +379,29 @@ priv fn RegGraph.touches(mut g: RegGraph, a: u32, b: u32) -> bool {
     false
 }
 
-/// The first register that held the value of each register. Two registers of
-/// one origin are equal wherever both are live. Only a register with a single
-/// write (and neither a block parameter nor a fixed ABI register) has an origin
-/// other than itself.
-priv fn RegFlow.origins(f: RegFlow, fixed_regs: Map<u32, u8>) -> Vec<u32> {
+// At a CFG cut the verifier knows only the homes of the imported words.
+// Two copies in different homes are independent inputs there, even when
+// they originally came from the same value. Track equality inside a block.
+priv fn reg_origin(origins: Vec<(u64, u32)>, bi: u64, v: u32) -> u32 {
+    let (block, src) = origins[v.to_u64()]
+    if block == bi { src } else { v }
+}
+
+priv fn RegFlow.origins(f: RegFlow, fixed_regs: Map<u32, u8>) -> Vec<(u64, u32)> {
     let writes: Vec<u32> = Vec.filled(f.vregs.to_u64(), 0)
     for r in f.refs { if r is .Def(d) | .Copy { dst: d, .. } { writes[d.to_u64()] += 1 } }
     for p in f.params { writes[p.to_u64()] += 2 }
     for v in 0..f.vregs { if fixed_regs.contains(v) { writes[v.to_u64()] += 2 } }
-    let origin: Vec<u32> = []
-    for v in 0..f.vregs { origin.push(v) }
-    for r in f.refs {
-        if r is .Copy { dst, src } && writes[dst.to_u64()] == 1 && writes[src.to_u64()] == 1 {
-            origin[dst.to_u64()] = origin[src.to_u64()]
+    let origin: Vec<(u64, u32)> = Vec.filled(f.vregs.to_u64(), (f.blocks.len(), 0))
+    for bi in 0..f.blocks.len() {
+        let (o0, o1) = f.block_ops(bi)
+        for oi in o0..o1 {
+            let (start, end) = f.op_refs(oi)
+            for i in start..end {
+                if f.refs[i] is .Copy { dst, src } && writes[dst.to_u64()] == 1 && writes[src.to_u64()] == 1 {
+                    origin[dst.to_u64()] = (bi, reg_origin(origin, bi, src))
+                }
+            }
         }
     }
     origin
@@ -411,7 +436,7 @@ priv fn reg_interference(f: RegFlow, l: RegLiveness, spec: RegAllocSpec) -> RegG
                     .Use(_) | .Dropped => continue
                 }
                 for v in live.items {
-                    if v != d && v != same && origin[v.to_u64()] != origin[d.to_u64()] { reg_conflict(mut g, d, v) }
+                    if v != d && v != same && reg_origin(origin, bi, v) != reg_origin(origin, bi, d) { reg_conflict(mut g, d, v) }
                 }
                 for k in r + 1..end {
                     if f.refs[k] is .Def(e) | .Copy { dst: e, .. } && e != d { reg_conflict(mut g, d, e) }
@@ -677,7 +702,7 @@ priv fn verify_allocation(f: RegFlow, l: RegLiveness, spec: RegAllocSpec, alloc:
                 let dh = alloc.homes[d.to_u64()]
                 if dh is .Absent { continue }
                 for v in live.items {
-                    if v != d && v != same && origin[v.to_u64()] != origin[d.to_u64()] {
+                    if v != d && v != same && reg_origin(origin, bi, v) != reg_origin(origin, bi, d) {
                         assert alloc.homes[v.to_u64()] != dh
                     }
                 }

@@ -1575,3 +1575,45 @@ test "constant products in length guards emit a constant comparison on every CPU
         if arch is .Arm64 { assert !emit_arm64_gas(c.ir).contains("mul ") }
     }
 }
+
+test "a reload cannot replace an independently imported copy at a CFG cut" {
+    let f = RegFlow.new(3)
+    f.block([])
+    f.op()
+    f.write(0)
+    f.op()
+    f.transfer(1, 0)
+    f.edge(0, 1, [])
+    f.block([])
+    f.op()
+    f.transfer(2, 0)
+    f.op()
+    f.read(1)
+    f.read(2)
+    let live = reg_liveness(f)
+    let spec = reg_spec(false, f, live)
+    let _ = spec.pinned_spill.insert(0)
+    let a = allocate_registers(f, live, spec)
+    assert a.homes[0] is .Slot(_)
+    assert a.homes[1] != a.homes[2]
+}
+
+test "arm64 inline exits preserve a machine step on backward source edges" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("""
+            inline proc set_if(x:mut slice<u8>, i:u64) {
+                if i < x.len { x[i] = 1; }
+            }
+            export proc fill(x:mut slice<u8>, n:u64) -> u64 {
+                set_if(x, n);
+                lease i:u64 = 0;
+                while i < n { set_if(x, i); i += 1; }
+                return i;
+            }
+            """, .Some(.Arm64))
+        assert c.diags.is_empty()
+        let (policy, cert, obj, cfg) = arm64_cfg_artifact([c.ir.clone()], .Elf64)?
+        assert cfg.checked_procs == 1
+        assert mallow.verify.check_arm64_cfg_tv_inproc(cfg.wire(), policy, cert, obj) is .Ok
+    }
+}

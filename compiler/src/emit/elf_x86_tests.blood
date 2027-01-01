@@ -72,7 +72,7 @@ test "ELF64 direct objects for the entire safe x86 corpus pass binutils and objc
         }
         assert ghosts == 2
         assert procs == 307
-        assert insns == 40345
+        assert insns == 38317
     }
 }
 
@@ -3315,7 +3315,7 @@ test "an inferred table lease is as cheap as a ptr<u8> lease across inline calls
         let inferred = proc_text(xm, "inferred")
         assert inferred == proc_text(xm, "typed")
         // A copy of the pointer per call would add a load and a store to each.
-        assert insn_count(inferred) == 105 && inferred.split("[rsp").len() == 17
+        assert insn_count(inferred) == 101 && inferred.split("[rsp").len() == 21
         link_and_run(xm, """
             typedef uint64_t u64;
             extern u64 inferred(uint8_t *, u64, const uint8_t *, u64, u64);
@@ -4001,7 +4001,7 @@ test "x86 CFG-TV validates scalar operations, stack arguments and nonzero layout
 
 test "x86 CFG-TV rejects caller clobbers, conflicting homes and altered safe ELF instructions" {
     provide { std.sys.Host, mallow.verify.MwCert } {
-        for fault in ["rax", "rcx", "r8", "r12", "alu", "jcc", "move", "store"] {
+        for fault in ["rax", "rcx", "r8", "conflict", "alu", "jcc", "move", "store"] {
             let next = if fault == "move" { "i = tick(i);" } else { "i += tick(i);" }
             let src = """
                 target x86_64;
@@ -4022,10 +4022,17 @@ test "x86 CFG-TV rejects caller clobbers, conflicting homes and altered safe ELF
             let .Some(original) = good.verified_elf else { assert false; return }
             let target = if fault == "store" { 2u64 } else { 1u64 }
             let .Safe(body) = xm.procs[target].body.clone() else { assert false; return }
-            let replacement: mallow.isa.MachReg = match fault {
-                "rax" => .Rax, "rcx" => .Rcx, "r8" => .R8, "r12" => .R12, _ => .Rbx
+            // Find the actual loop homes so a different valid coloring
+            // still mutates the counter (or aliases it with the limit).
+            let carried: mallow.isa.MachReg = .Rbx
+            let limit: mallow.isa.MachReg = .R12
+            for insn in body {
+                if insn is .CmpReg { lhs, rhs, .. } { carried = lhs; limit = rhs; break }
             }
-            if !(replacement is .Rbx) {
+            let replacement: mallow.isa.MachReg = match fault {
+                "rax" => .Rax, "rcx" => .Rcx, "r8" => .R8, "conflict" => limit, _ => carried
+            }
+            if replacement != carried {
                 // Reassign the carried value in the hints too. A stale
                 // home would only test disagreement at the first edge.
                 let .Some(source) = xm.procs[target].cfg.clone() else { assert false; return }
@@ -4034,7 +4041,7 @@ test "x86 CFG-TV rejects caller clobbers, conflicting homes and altered safe ELF
                 let pos = 4u64
                 for _ in 0..n {
                     pos += 1
-                    if source.data[pos] == mallow.isa.MachReg.Rbx.to_u8() { source.data[pos] = replacement.to_u8() }
+                    if source.data[pos] == carried.to_u8() { source.data[pos] = replacement.to_u8() }
                     if source.data[pos] == 254 { pos += 8 }
                     pos += 4
                 }
@@ -4044,13 +4051,13 @@ test "x86 CFG-TV rejects caller clobbers, conflicting homes and altered safe ELF
                 match body[i] {
                     .MovReg { w, dst, src } => {
                         if fault == "move" && dst is .Rdi && src is .Rax { body[i] = .Nop }
-                        else if dst is .Rbx { body[i] = .MovReg { w, dst: replacement, src } }
-                        else if src is .Rbx { body[i] = .MovReg { w, dst, src: replacement } }
+                        else if dst == carried { body[i] = .MovReg { w, dst: replacement, src } }
+                        else if src == carried { body[i] = .MovReg { w, dst, src: replacement } }
                     }
-                    .AluReg { op: .Add, w, dst: .Rbx, src } => {
+                    .AluReg { op: .Add, w, dst, src } if dst == carried => {
                         body[i] = .AluReg { op: if fault == "alu" { .Sub } else { .Add }, w, dst: replacement, src }
                     }
-                    .CmpReg { w, lhs: .Rbx, rhs } => { body[i] = .CmpReg { w, lhs: replacement, rhs } }
+                    .CmpReg { w, lhs, rhs } if lhs == carried => { body[i] = .CmpReg { w, lhs: replacement, rhs } }
                     .Jcc { cond, target_pc } => if fault == "jcc" && target_pc.to_u64() > i {
                         body[i] = .Jcc { cond: cond.neg(), target_pc }
                     }
@@ -4178,6 +4185,28 @@ test "x86 CFG-TV rejects changed AVX2 addresses and AVX-512 length tests with fr
             let wire = serialize_lean_cert(c.ir, xm, .Inproc)?
             assert mallow.verify.check_object_wire_inproc(policy, wire.cert_wire, elf) is .Ok
             assert mallow.verify.check_x86_cfg_tv_inproc(good.cfg.wire(), policy, wire.cert_wire, elf) is .Rejected
+        }
+    }
+}
+
+test "x86 six literal arguments go directly to the SysV registers" {
+    provide { mallow.verify.MwCert } {
+        let xm = verified_probe("""
+            proc sum(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32) -> u32 {
+                return a + b + c + d + e + f;
+            }
+            export proc run() -> u32 { return sum(1, 2, 3, 4, 5, 6); }
+            """)?
+        let run = proc_text(xm, "run").split("  call sum")
+        assert run.len() == 2
+        // One stack alignment adjustment and six materializations.
+        assert insn_count(run[0]) == 7
+        for pr in xm.procs {
+            if pr.body is .Safe(body) {
+                for op in body {
+                    if op is .MovReg { w: .W64, dst, src } { assert dst != src }
+                }
+            }
         }
     }
 }

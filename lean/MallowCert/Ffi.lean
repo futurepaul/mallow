@@ -186,6 +186,9 @@ private def ctReason (w : WireMachModule) (row : X86Attributes) : String := Id.r
 private def explainWithPolicy (policy wire : ByteArray) (elf : Option ByteArray) : String := Id.run do
   let some ext := decodeX86Policy policy | return "x86_64 policy decode: malformed MWP1"
   let some w := decodeWireMachModule wire | return "x86_64 wire decode: malformed MWC1 or schema mismatch"
+  for proc in w.procs do
+    if let some (pc, why) := proc.inferenceFailure then
+      return s!"x86_64 invariant inference: {location w (proc.toBundle w) pc}: {why}"
   let p := ext.base.toPublicPolicy
   if let some bytes := elf then
     if !validateElfAgainstModule p w bytes then return "ELF correspondence: " ++ Elf.explain p w bytes

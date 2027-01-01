@@ -7,6 +7,7 @@ import MallowCert.Policy
 import MallowCert.Wire
 import MallowCert.Object
 import MallowCert.X86.EncodeSound
+import MallowCert.X86.Infer
 import MallowCert.Ffi
 
 namespace MallowCert.FuelAudit
@@ -124,10 +125,10 @@ run_cmd do
   let mut theorems : Nat := 0
   for (name, ci) in env.constants do
     if let some idx := env.getModuleIdxFor? name then
-      if env.header.moduleNames[idx.toNat]! == `MallowCert.X86.EncodeSound then
+      if [`MallowCert.X86.EncodeSound, `MallowCert.X86.Infer].contains env.header.moduleNames[idx.toNat]! then
         if ci.type.hasSorry || (ci.value? (allowOpaque := true)).any (·.hasSorry) then
-          throwError "Incomplete x86 inverse declaration {name}"
-        if let .axiomInfo .. := ci then throwError "Unexpected x86 inverse axiom {name}"
+          throwError "Incomplete x86 declaration {name}"
+        if let .axiomInfo .. := ci then throwError "Unexpected x86 axiom {name}"
         if ci.isTheorem then
           for ax in ← collectAxioms name do
             unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do

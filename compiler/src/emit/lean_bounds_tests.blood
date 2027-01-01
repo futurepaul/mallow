@@ -216,3 +216,29 @@ test "Lean bounds: shared read-only borrows preserve caller memory and writable 
         }
     }
 }
+
+test "Lean bounds: entry-only loop wire and inference failure location" {
+    provide { mallow.verify.MwCert } {
+        let c = mallow.ir.compile_to_ir("target x86_64; export proc f() {}", .None)
+        assert c.diags.is_empty()
+        let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+        let policy = mallow.verify.public_policy_wire(c.ir)
+        // A loop that needs a renamed counter at PC 1. After the 90-byte
+        // header and 13 opcode bytes only the scalar entry and empty tags remain.
+        xm.procs[0].body = .Safe([.Nop, .IncDec { is_inc: true, w: .W64, dst: .Rax }, .Jmp { target_pc: 1 }])
+        let wire = serialize_lean_cert(c.ir, xm)?.cert_wire
+        assert wire.len() == 90 + 13 + 1 + 138 + 2 + 1
+        assert wire[103] == 1 && wire[242] == 0 && wire[243] == 0
+        assert mallow.verify.check_cert_wire_inproc(policy, wire) is .Ok
+        assert mallow.verify.check_object_wire_inproc(policy, wire, deterministic_object(xm)?) is .Ok
+
+        xm.procs[0].body = .Safe([.Nop, .StackLoad { reg: .Rax, disp: 0, is_pop: false }, .Ret])
+        let bad = serialize_lean_cert(c.ir, xm)?.cert_wire
+        let status = mallow.verify.check_cert_wire_inproc(policy, bad)
+        assert status is .Rejected
+        let why = mallow.verify.mach_check_error(status)
+        assert why.contains("proc 'f', PC 1 (stackLoad)") && why.contains("uninitialized stack slot")
+        assert mallow.verify.mach_check_error(mallow.verify.check_object_wire_inproc(
+            policy, bad, deterministic_object(xm)?)) == why
+    }
+}

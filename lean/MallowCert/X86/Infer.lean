@@ -11,6 +11,10 @@ private def lengthIds : RegCap → List ValId
   | .sliceRegion _ n .. => [n]
   | _ => []
 
+private def lengths (a : AbsState) : List ValId :=
+  (Reg.all.flatMap (fun r => lengthIds (a.regCaps r)) ++
+    a.slots.flatMap (fun s => lengthIds s.cap)).eraseDups
+
 private def flagIds : FlagFact → List ValId
   | .cmpVals _ x y => [x, y]
   | .cmpImm _ x _ | .testSelf _ x => [x]
@@ -129,18 +133,17 @@ private def joinDiffs (ps : List Phi) (a b out : AbsState) (widen : Bool) : List
   let right := ps.map fun p => (p.id, p.right)
   -- Even a register initially identical to the length can split off at
   -- the latch. Recover its strict/non-strict bound from paths on both arms.
-  let lengths := (Reg.all.flatMap (fun r => lengthIds (out.regCaps r)) ++
-    out.slots.flatMap (fun s => lengthIds s.cap)).eraseDups
-  let bounds := lengths.flatMap fun len => Reg.all.map fun r => (out.regVals r, len)
+  let bounds := (lengths out).flatMap fun len => Reg.all.map fun r => (out.regVals r, len)
   let pairs := candidates Phi.left a.diffs ++ candidates Phi.right b.diffs ++ bounds
   let mut ds := []
   for (x, y) in pairs.eraseDups do
     if x == y then continue
     let some i := maxDiffSlack (applyRen left x) (applyRen left y) a.diffs 8 | continue
     let some j := maxDiffSlack (applyRen right x) (applyRen right y) b.diffs 8 | continue
-    let slack := if widen && j < i then
-        if j > 0 && bounds.contains (x, y) then 1 else 0
-      else min i j
+    -- Widen decreasing slack through powers of two. This preserves strict
+    -- bounds on spills and useful gaps below a slice length, even if one
+    -- arm found a stronger path through an impossible branch.
+    let slack := if widen && 0 < j && j < i then 2 ^ j.log2 else min i j
     ds := DiffEdge.mk x y slack :: ds
   return ds
 
@@ -188,6 +191,20 @@ private def join (a b : AbsState) (widen : Bool) (latch : Option Cond) : AbsStat
       joined := { joined with sext32 := v :: joined.sext32 }
   return prune joined
 
+/-- The checker propagates slack across an addition only from a direct edge.
+    After testing i < limit, expose i + (1 + k) ≤ len from limit + k ≤ len.
+    The incoming edge checker can rederive this by a two-hop path. -/
+private def exposeSlack (raw post : AbsState) : AbsState := Id.run do
+  let d :: ds := raw.diffs | return post
+  if d.offset != 1 || d.lhs == d.rhs then return post
+  let lens := lengths post
+  let mut diffs := post.diffs
+  for e in ds do
+    if e.lhs == d.rhs && e.rhs != d.lhs && e.offset > 0 && lens.contains e.rhs &&
+        !diffs.any (fun f => f.lhs == d.lhs && f.rhs == e.rhs && f.offset > e.offset) then
+      diffs := ⟨d.lhs, e.rhs, e.offset + 1⟩ :: diffs
+  return { post with diffs }
+
 private structure Edge where
   target : Nat
   branch : Bool
@@ -208,14 +225,18 @@ private def edges (globals : List GlobalSpec) (pc : Nat) (a : AbsState) (i : Ins
 /-- A contradictory immediate comparison may move an interval endpoint
     outwards (there is no bottom state). Let the flags refine a separate
     copy in that case. The incoming hint maps it back to the tested value. -/
-private def splitCompared (i : Insn) (a : AbsState) (cyclic : Bool) (pinned : Nat) : AbsState := Id.run do
-  let .jcc c _ := i | return a
-  let .cmpImm w v imm := a.flags | return a
+private def needsSplit (i : Insn) (a : AbsState) (cyclic : Bool) (pinned : Nat) : Bool := Id.run do
+  let .jcc c _ := i | return false
+  let .cmpImm _ v _ := a.flags | return false
   -- A changing loop counter still needs the guard on later iterations.
-  if cyclic && v ≥ pinned then return a
+  if cyclic && v ≥ pinned then return false
   let iv := a.getInterval v
-  if [true, false].all (fun taken =>
-      ((refineCond a c taken).getInterval v).subsumedBy iv) then return a
+  return [true, false].any fun taken =>
+    !((refineCond a c taken).getInterval v).subsumedBy iv
+
+private def splitCompared (a : AbsState) : AbsState := Id.run do
+  let .cmpImm w v imm := a.flags | return a
+  let iv := a.getInterval v
   let copy := a.nextVal
   let sums := a.sums.flatMap fun s =>
     (if s.a == v then [{ s with a := copy }] else []) ++
@@ -266,22 +287,29 @@ private def loops (prog : Array Insn) (preds : Array (List Nat)) :
         for v in component do cyclic := cyclic.set! v true
   return (heads, cyclic)
 
-private def predecessors (prog : Array Insn) : Option (Array (List Nat)) := do
+abbrev Failure := Nat × String
+
+private def predecessors (prog : Array Insn) : Except Failure (Array (List Nat)) := do
   let mut preds := Array.replicate prog.size []
   for i in prog, pc in [:prog.size] do
     for t in successors pc i do
-      guard (t < prog.size)
+      if t ≥ prog.size then throw (pc, s!"successor PC {t} outside procedure")
       preds := preds.modify t (pc :: ·)
   return preds
+
+private def transferFailure : Insn → String
+  | .stackLoad .. | .callerStackLoad .. => "invalid or uninitialized stack slot"
+  | .ioSubmit .. | .ioReclaim .. => "I/O transfer requires a writable region"
+  | .unsafeOp => "unsafe operation"
+  | .setcc .. => "unsupported setcc"
+  | _ => "cannot derive fall-through invariant within fact limit"
 
 /-- Deduplicated FIFO iteration. Reuse the exact transfer on straight runs,
     prune every 32 PCs and at branches, then widen on the third visit to a
     loop head. The visit budget bounds search even on malformed programs. -/
-private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array Insn) :
-    Option (Array AbsState) := do
-  guard (!prog.isEmpty && entry.wf && entry.bounded)
-  let preds ← predecessors prog
-  let (heads, cyclic) := loops prog preds
+private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array Insn)
+    (preds : Array (List Nat)) (heads cyclic splits : Array Bool) :
+    Except Failure (Array AbsState) := do
   let n := prog.size
   let mut invs := (Array.replicate n none).set! 0 (some entry)
   let mut visits := Array.replicate n 0
@@ -303,21 +331,26 @@ private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array I
     let pc := queue[head]!
     head := head + 1
     queued := queued.set! pc false
-    let a ← invs[pc]!
-    let i ← prog[pc]?
-    for e in ← edges globals pc a i do
+    let some a := invs[pc]! | throw (pc, "missing predecessor state")
+    let some i := prog[pc]? | throw (pc, "missing instruction")
+    let some outgoing := edges globals pc a i | throw (pc, transferFailure i)
+    for e in outgoing do
       let t := e.target
-      let incoming ← preds[t]?
+      let incoming := preds[t]!
       let merge := !incoming.tail.isEmpty
       let post := if merge || e.branch || t % 32 == 0 || !e.post.bounded then prune e.post else e.post
+      let post := if i matches .jcc .. then exposeSlack e.post post else post
       let mut next := post
       if let some old := invs[t]! then
         let ren := if merge || t == 0 then rename entry.nextVal post old else []
         if subsumes e.post old ren then continue
         -- The supplied entry is part of the contract. Never weaken it.
-        guard (t != 0 && old.spDelta == post.spDelta)
+        if t == 0 then throw (pc, "back edge does not preserve the entry invariant")
+        if old.spDelta != post.spDelta then throw (pc, s!"inconsistent stack depth at PC {t}")
         if merge then
-          let widen := (heads[t]! && visits[t]! ≥ 2) || visits[t]! ≥ 8
+          -- A new bound from the preheader may describe an outer iteration.
+          -- Widen at the latch, without discarding those loop-invariant facts.
+          let widen := (heads[t]! && t ≤ pc && visits[t]! ≥ 2) || visits[t]! ≥ 16
           let latch := match i with
             | .jcc c _ => if e.branch && heads[t]! then some c else none
             | _ => none
@@ -329,29 +362,47 @@ private def solve (globals : List GlobalSpec) (entry : AbsState) (prog : Array I
               queue := queue.push p
       -- A single predecessor can reconsider the split whenever widening
       -- changes its bounds, without merging an obsolete copy into a loop.
-      if !merge then next := splitCompared (← prog[t]?) next cyclic[t]! entry.nextVal
-      guard next.bounded
+      if !merge && splits[t]! then
+        let some target := prog[t]? | throw (pc, "missing successor")
+        if needsSplit target next cyclic[t]! entry.nextVal then next := splitCompared next
+      if !next.bounded then throw (pc, s!"invariant at PC {t} exceeds fact limit")
       invs := invs.set! t (some next)
       visits := visits.modify t (· + 1)
       if !queued[t]! then
         queued := queued.set! t true
         queue := queue.push t
-  none
+  throw (queue.getD head 0, "invariant inference did not converge")
 
-private def propose (maxRid : Nat) (globals : List GlobalSpec) (entry : AbsState)
+end X86Infer
+
+open X86Infer in
+/-- Unchecked candidate for the module checker. Keep a rejected candidate
+    available for instruction diagnostics without checking every PC twice. -/
+def inferProcCert.propose (maxRid : Nat) (globals : List GlobalSpec) (entry : AbsState)
     (callerArgs : List CallerArg) (arrays : List StackArray) (prog : Array Insn) :
-    Option Certificate := do
-  let invs ← solve globals entry prog
+    Except Failure Certificate := do
+  if prog.isEmpty then throw (0, "empty procedure")
+  if !entry.wf || !entry.bounded then throw (0, "malformed or oversized entry invariant")
+  let preds ← predecessors prog
+  let (heads, cyclic) := loops prog preds
+  let run := solve globals entry prog preds heads cyclic
+  let mut splits := Array.replicate prog.size false
+  let first ← run splits
+  -- A join can initially see a sentinel on one arm and later receive the
+  -- valid index. Splitting on that first visit loses the guard downstream.
+  for i in prog, a in first, pc in [:prog.size] do
+    if needsSplit i a cyclic[pc]! entry.nextVal then splits := splits.set! pc true
+  let invs ← if splits.contains true then run splits else pure first
   let mut fallRens := Array.replicate prog.size []
   let mut branchRens := Array.replicate prog.size []
   for i in prog, a in invs, pc in [:prog.size] do
-    for e in ← edges globals pc a i do
-      let ren := rename entry.nextVal e.post (← invs[e.target]?)
+    let some outgoing := edges globals pc a i | throw (pc, transferFailure i)
+    for e in outgoing do
+      let some target := invs[e.target]? | throw (pc, "missing successor invariant")
+      let ren := rename entry.nextVal e.post target
       if e.branch then branchRens := branchRens.set! pc ren
       else fallRens := fallRens.set! pc ren
   return { maxRid, globals, invs, fallRens, branchRens, callerArgs, arrays }
-
-end X86Infer
 
 /-- Infer a local certificate for the already annotated program. As in
     Wire.bundleOf, callSafe carries the RetBound supplied by annotateCalls.
@@ -359,7 +410,7 @@ end X86Infer
 def inferProcCert (maxRid : Nat) (globals : List GlobalSpec) (entry : AbsState)
     (callerArgs : List CallerArg) (arrays : List StackArray) (prog : Array Insn) :
     Option Certificate :=
-  (X86Infer.propose maxRid globals entry callerArgs arrays prog).filter (certifyProgram prog)
+  (inferProcCert.propose maxRid globals entry callerArgs arrays prog).toOption.filter (certifyProgram prog)
 
 theorem inferProcCert_certified {maxRid globals entry callerArgs arrays prog cert}
     (h : inferProcCert maxRid globals entry callerArgs arrays prog = some cert) :

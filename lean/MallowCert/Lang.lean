@@ -362,25 +362,65 @@ theorem promoteBinary_shift_preserves_lhs (op : ScalarBinOp) (l r : ScalarTy) (a
     (h : op = .shl ∨ op = .shr) : promoteBinary op l r a b c = .keepBoth := by
   rcases h with rfl | rfl <;> rfl
 
+private theorem mask_bit (w i : Nat) (hw : validWidth w) :
+    (scalarMask w).toBitVec.getLsbD i = decide (i < w) := by
+  simp [validWidth] at hw
+  have shift : (scalarMask w).toBitVec = BitVec.allOnes 64 >>> (64 - w) := by
+    rcases hw with ((rfl | rfl) | rfl) | rfl <;> decide +kernel
+  rw [shift, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_allOnes]
+  simp only [show 64 - w + i < 64 ↔ i < w by omega]
+
+private theorem signExtendWord_bit (x : UInt64) (w i : Nat) (hw : validWidth w) (hi : i < 64) :
+    (signExtendWord x w).toBitVec.getLsbD i =
+      if i < w then x.toBitVec.getLsbD i else x.toBitVec.getLsbD (w - 1) := by
+  simp [validWidth] at hw
+  have shift : (signExtendWord x w).toBitVec = (x.toBitVec <<< (64 - w)).sshiftRight (64 - w) := by
+    rcases hw with ((rfl | rfl) | rfl) | rfl <;> first | rfl | simp [signExtendWord]
+  rw [shift, BitVec.getLsbD_sshiftRight, BitVec.msb_eq_getLsbD_last]
+  simp only [BitVec.getLsbD_shiftLeft, show 64 - w + i < 64 ↔ i < w by omega]
+  split <;> simp [*, show ¬ 64 ≤ i by omega, show ¬ 64 - w + i < 64 - w by omega,
+    show 63 - (64 - w) = w - 1 by omega, show ¬ 63 < 64 - w by omega]
+
+private theorem canonical_bit (x : UInt64) (ty : ScalarTy) (ht : ty ≠ .bool)
+    (i : Nat) (hi : i < 64) :
+    (canonicalWord x ty).toBitVec.getLsbD i =
+      if i < storageBits ty then x.toBitVec.getLsbD i
+      else isSignedInt ty && x.toBitVec.getLsbD (storageBits ty - 1) := by
+  have hw : validWidth (storageBits ty) := by cases ty <;> decide
+  cases hs : isSignedInt ty <;> by_cases h : i < storageBits ty <;>
+    simp [canonicalWord, ht, hs, signExtendWord_bit _ _ _ hw hi, mask_bit _ _ hw, h]
+
+-- A non-boolean cast preserves every bit read by a narrower cast.
+private theorem canonical_narrow (x : UInt64) (a b : ScalarTy) (ha : a ≠ .bool) (hb : b ≠ .bool)
+    (hw : storageBits a ≤ storageBits b) :
+    canonicalWord (canonicalWord x b) a = canonicalWord x a := by
+  have bounds : 0 < storageBits a ∧ storageBits a ≤ 64 := by cases a <;> decide
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [canonical_bit _ _ ha i hi, canonical_bit x _ ha i hi]
+  split
+  · rw [canonical_bit x _ hb i hi, ite_eq_left (by omega)]
+  · rw [canonical_bit x _ hb _ (by omega), ite_eq_left (by omega)]
+
 private theorem canonical_idem (x : UInt64) (ty : ScalarTy) :
     canonicalWord (canonicalWord x ty) ty = canonicalWord x ty := by
-  cases ty <;> simp +decide [canonicalWord, storageBits,
-    scalarMask, signExtendWord, truthWord, Nat.toUInt64_eq] <;> bv_decide
+  by_cases ht : ty = .bool
+  · subst ty
+    by_cases hx : x = 0 <;> simp +decide [canonicalWord, truthWord, hx]
+  · exact canonical_narrow x ty ty ht ht (Nat.le_refl _)
 
 theorem evalCast_idempotent (x : UInt64) (src dst : ScalarTy) :
     evalCast (evalCast x src dst) dst dst = evalCast x src dst := by
   simp only [evalCast, canonical_idem]
 
-set_option maxHeartbeats 2000000 in
 theorem evalCast_roundtrip_widen_narrow (x : UInt64) (a b : ScalarTy)
     (ha : isInt a) (hb : isInt b) (hs : signedness a = signedness b)
     (hw : storageBits a < storageBits b) :
     evalCast (evalCast x a b) b a = canonicalWord x a := by
-  simp only [evalCast, canonical_idem]
-  cases a <;> cases b <;> first
-    | contradiction
-    | (simp_all +decide [canonicalWord, storageBits,
-        scalarMask, signExtendWord, Nat.toUInt64_eq] <;> bv_decide)
+  have na : a ≠ .bool := by intro e; subst a; contradiction
+  have nb : b ≠ .bool := by intro e; subst b; contradiction
+  simp only [evalCast, canonical_idem, canonical_narrow _ a b na nb (Nat.le_of_lt hw)]
 
 theorem evalConstBinOp_masked (op : ConstBinOp) (a b : UInt64) (w : Nat)
     (s : Signedness) (p : Bool) (r : UInt64) (h : evalConstBinOp op a b w s p = some r) :
@@ -421,7 +461,7 @@ theorem maskShiftCount_cpu_lt (count : UInt64) (bits : Nat) (h : 0 < bits) :
 
 theorem maskShiftCount_ptx_le (count : UInt64) (bits : Nat) :
     (maskShiftCount count bits true).toNat ≤ bits := by
-  have h : min count bits.toUInt64 ≤ bits.toUInt64 := by bv_decide
+  have h : min count bits.toUInt64 ≤ bits.toUInt64 := Std.min_le_right
   simp only [UInt64.le_iff_toNat_le] at h
   apply Nat.le_trans h
   simp only [Nat.toUInt64_eq, UInt64.toNat_ofNat']
@@ -431,7 +471,10 @@ theorem maskShiftCount_ptx_le (count : UInt64) (bits : Nat) :
 theorem ptx_shift_count_fits (count : UInt64) (width : ComputeWidth) :
     (maskShiftCount count width.bits true).toUInt32.toUInt64 =
     maskShiftCount count width.bits true := by
-  cases width <;> simp [maskShiftCount, ComputeWidth.bits, Nat.toUInt64_eq] <;> bv_decide
+  have h := maskShiftCount_ptx_le count width.bits
+  have bound : width.bits ≤ 64 := by cases width <;> decide
+  apply UInt64.toNat_inj.mp
+  rw [UInt32.toNat_toUInt64, UInt64.toNat_toUInt32, Nat.mod_eq_of_lt (by omega)]
 
 def CommutativeOp (op : ConstBinOp) : Prop :=
   ∀ (a b : UInt64) (w : Nat) (s : Signedness) (p : Bool),
@@ -477,10 +520,16 @@ private theorem extrema_comm (a b : UInt64) (w : Nat) (s : Signedness) (p : Bool
     evalConstBinOp .min a b w s p = evalConstBinOp .min b a w s p ∧
     evalConstBinOp .max a b w s p = evalConstBinOp .max b a w s p := by
   by_cases h : validWidth w
-  · simp [validWidth] at h
-    rcases h with ((rfl | rfl) | rfl) | rfl <;> cases s <;>
-      simp +decide [evalConstBinOp, scalarMask, lessWord, signExtendWord, Nat.toUInt64_eq] <;>
-      bv_decide
+  · have recover (x : UInt64) :
+        (signExtendWord (x &&& scalarMask w) w).toInt64.toUInt64 &&& scalarMask w =
+        x &&& scalarMask w := by
+      rw [UInt64.toUInt64_toInt64]
+      apply UInt64.eq_of_toBitVec_eq
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      by_cases lt : i < w <;>
+        simp [mask_bit _ _ h, signExtendWord_bit _ _ _ h hi, lt]
+    cases s <;> simp +decide [evalConstBinOp, h, lessWord] <;> grind
   · simp [evalConstBinOp, h]
 
 theorem min_comm : CommutativeOp .min := fun a b w s p => (extrema_comm a b w s p).1

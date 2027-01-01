@@ -519,3 +519,105 @@ test "arm64 spills the cold argument outside a loop under register pressure" {
         }
     }
 }
+
+test "x86 RegFlow treats vptest as two reads and no vector definition" {
+    let c = mallow.ir.compile_to_ir("""
+        target x86_64(+avx2);
+        export proc test_pair() {
+            lease a:v128; lease b:v128;
+            vpxor a, a, a; vpxor b, b, b;
+            vptest a, b;
+        }
+        export proc preserve_float(x:f32) -> f32 { vptest xmm0, xmm1; return x; }
+        """, .None)
+    assert c.diags.is_empty()
+    let pr = c.ir.procs[0]
+    let b = x86_vec_bank(c.ir.index, pr, compute_block_loop_depths(pr))?
+    let (first, end) = b.flow.op_refs(b.flow.ops.len() - 1)
+    assert end == first + 2
+    let .Use(lhs) = b.flow.refs[first] else { assert false; return }
+    let .Use(rhs) = b.flow.refs[first + 1] else { assert false; return }
+    let a = allocate_registers(b.flow, b.live, b.spec)
+    assert a.homes[lhs.to_u64()] != a.homes[rhs.to_u64()]
+    a.homes[rhs.to_u64()] = a.homes[lhs.to_u64()]
+    assert !verify_allocation(b.flow, b.spec, a)
+    // The explicit read of xmm0 must not be mistaken for an ABI clobber.
+    let xm = lower_to_x86(c.ir, mallow.verify.analyze_callgraph(c.ir, 0))?
+    assert emit_gas(xm).contains("vptest xmm0, xmm1")
+}
+
+test "x86 RegFlow verifies VEX restrictions on every view of an EVEX lease" {
+    let c = mallow.ir.compile_to_ir("""
+        target x86_64(+avx512f, +avx2);
+        export proc views() {
+            lease wide:v512; lease mixed:v512;
+            vpxord wide, wide, wide; vpxord mixed, mixed, mixed;
+            vpaddd wide, wide, mixed;
+            vptest ymm(mixed), ymm(mixed);
+            vzeroupper;
+        }
+        """, .None)
+    assert c.diags.is_empty()
+    let pr = c.ir.procs[0]
+    let b = x86_vec_bank(c.ir.index, pr, compute_block_loop_depths(pr))?
+    let a = allocate_registers(b.flow, b.live, b.spec)
+    assert a.slots == 0
+    let rows = b.args.filter { row => !row.is_empty() }
+    let wide = rows[0][0].vreg.to_u64()
+    let mixed = rows[1][0].vreg.to_u64()
+    assert a.homes[mixed] is .Reg(r) && r < 16
+    a.homes[wide] = .Reg(31)
+    assert verify_allocation(b.flow, b.spec, a)
+    // No interference here. Only the YMM encoding rules out this assignment.
+    a.homes[mixed] = .Reg(30)
+    assert !verify_allocation(b.flow, b.spec, a)
+}
+
+test "x86 RegFlow weights vector loops and rejects caller-saved leases live over the backedge" {
+    for reset in ["", "vpxor a, a, a;"] {
+        let c = mallow.ir.compile_to_ir("""
+            target x86_64(+avx2);
+            proc helper() {}
+            export proc looped(n:u64) {
+                lease a:v128; vpxor a, a, a;
+                lease i:u64 = 0;
+                while i < n { vptest a, a; helper(); $reset i += 1; }
+            }
+            """, .None)
+        assert c.diags.is_empty()
+        let pr = c.ir.procs[1]
+        let depths = compute_block_loop_depths(pr)
+        let b = x86_vec_bank(c.ir.index, pr, depths)?
+        assert b.flow.weights() == [1, 10, 10, 1]
+        let v = b.args.filter({ row => !row.is_empty() })[0][0].vreg
+        let a = allocate_registers(b.flow, b.live, b.spec)
+        assert verify_allocation(b.flow, b.spec, a)
+        if reset.is_empty() {
+            assert b.live.across_calls.contains(v) && a.homes[v.to_u64()] is .Slot(_)
+            // Even without the backwards result, the forward pass sees the clobber.
+            b.spec.call_clobbered_live = Set.new()
+            a.homes[v.to_u64()] = .Reg(0)
+            assert !verify_allocation(b.flow, b.spec, a)
+            let result = try x86_vec_args(c.ir.index, pr, depths)
+            assert result is .Err(e) && e.message.contains("live across call")
+        } else {
+            assert b.live.across_calls.is_empty() && a.homes[v.to_u64()] is .Reg(_)
+            let _ = x86_vec_args(c.ir.index, pr, depths)?
+        }
+    }
+}
+
+test "x86 vector declarations take no register until the first write" {
+    let src = "target x86_64(+avx2); export proc full() {"
+    for i in 0..16 { src.push("lease a$i:v128; vpxor a$i, a$i, a$i;\n") }
+    // All sixteen values are still live at the declaration. Only the
+    // actual write needs a register, and a0 has died by then.
+    src.push("lease later:v128; vptest a0, a1; vpxor later, later, later;\n")
+    for i in 1..16 { src.push("vptest later, a$i;\n") }
+    src.push("}")
+    let c = mallow.ir.compile_to_ir(src, .None)
+    assert c.diags.is_empty()
+    let pr = c.ir.procs[0]
+    let rows = x86_vec_args(c.ir.index, pr, compute_block_loop_depths(pr))?.filter { row => !row.is_empty() }
+    assert rows[0][0].reg == rows[17][0].reg
+}

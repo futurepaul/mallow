@@ -235,7 +235,6 @@ pub struct IrPred {
 
 /// Frozen procedure signature (Parallel Compiler Rule #1).
 pub struct FrozenProcSig {
-    pub executor_for: str = ""
     pub ret_distinct: str = ""
     pub id: u32
     pub name: str
@@ -303,13 +302,6 @@ priv fn check_modifiers(
     }
 }
 
-pub struct EquivLaw {
-    pub law_name: str
-    pub fast_proc: str
-    pub ref_proc: str
-    pub span: mallow.diag.Span
-}
-
 /// SSA definitions and expression views have separate identities because
 /// constructing or unwrapping a newtype reuses the operand's ValId.
 pub struct DistinctValues {
@@ -319,8 +311,6 @@ pub struct DistinctValues {
 
 /// Immutable module-wide symbol & layout table computed BEFORE lowering any proc body.
 pub struct ModuleIndex {
-    pub protocols: Vec<mallow.syntax.ProtocolDecl> = []
-    pub equiv_laws: Vec<EquivLaw> = []
     pub distinct_types: Map<str, mallow.syntax.DistinctTypeDef> = Map.new()
     pub distinct_values: Map<str, DistinctValues> = Map.new()
     pub target: mallow.syntax.TargetArch
@@ -637,24 +627,6 @@ priv fn distinct_name(m: mallow.syntax.Module, idx: ModuleIndex, tid: mallow.syn
     }
 }
 
-priv fn equiv_operand(m: mallow.syntax.Module, id: mallow.syntax.ExprId) -> Option<str> {
-    match m.exprs[id.idx.to_u64()].kind {
-        .Call { callee, .. } => .Some(callee.clone())
-        .Ident(name) => .Some(name.clone())
-        .Paren(inner) => equiv_operand(m, inner)
-        _ => .None
-    }
-}
-
-priv fn freeze_equiv_law(m: mallow.syntax.Module, law: mallow.syntax.LawDecl) -> Option<EquivLaw> {
-    let expr = law.expr
-    while m.exprs[expr.idx.to_u64()].kind is .Paren(inner) { expr = inner }
-    let .Binary { op: .Eq, lhs, rhs } = m.exprs[expr.idx.to_u64()].kind else { return .None }
-    let .Some(fast_proc) = equiv_operand(m, lhs) else { return .None }
-    let .Some(ref_proc) = equiv_operand(m, rhs) else { return .None }
-    .Some(EquivLaw { law_name: law.name.clone(), fast_proc, ref_proc, span: law.span })
-}
-
 // Preserve geometry for error recovery, but never accept a failed fold.
 priv fn required_constant(
     m: mallow.syntax.Module, env: mallow.syntax.ComptimeEnv, id: mallow.syntax.ExprId,
@@ -703,7 +675,6 @@ pub fn freeze_module(
         }
     }
     let idx = ModuleIndex {
-        protocols: m.protocols.clone()
         target
         target_features
         has_gpu_target
@@ -744,16 +715,6 @@ pub fn freeze_module(
             check_distinct(distinct_name(m, idx, tid), tag, c.span, mut diags)
         }
     }
-    for law in m.laws {
-        if law.equiv {
-            if freeze_equiv_law(m, law) is .Some(eq) {
-                idx.equiv_laws.push(eq)
-            } else {
-                diags.push(mallow.diag.Diag.at("E0302", law.span, "equiv law requires equality between two procedures or calls"))
-            }
-        }
-    }
-
     let has_any_unsafe_proc = false
     for pr in m.procs {
         if pr.kind is .Unsafe {
@@ -1252,8 +1213,7 @@ pub fn freeze_module(
         }
     }
 
-    // Predicates and laws bypass body lowering. Check identity before the
-    // solver sees only the primitive representations.
+    // Check distinct types in contracts and laws, which bypass body lowering.
     if !idx.distinct_types.is_empty() {
         for pr in m.procs {
             check_contract_tags(m, env, idx, pr.name, pr.requires_clauses, pr.ensures_clauses, mut diags)
@@ -1263,19 +1223,6 @@ pub fn freeze_module(
         }
         for law in m.laws {
             let tags: Map<str, str> = Map.new()
-            if law.for_proc is .Some(name) && idx.proc_by_name.get_cloned(name) is .Some(pi) {
-                let sig = idx.procs[pi]
-                tags.insert("result", sig.ret_distinct.clone())
-                if law.params.is_empty() {
-                    for p in sig.params { tags.insert(p.name.clone(), p.distinct_name.clone()) }
-                } else {
-                    for i in 0..std.num.min(law.params.len(), sig.params.len()) {
-                        let p = law.params[i]
-                        check_distinct(sig.params[i].distinct_name, distinct_name(m, idx, p.ty), p.span, mut diags)
-                    }
-                }
-            }
-            for p in law.params { tags.insert(p.name.clone(), distinct_name(m, idx, p.ty)) }
             let _ = proof_tag(m, env, idx, tags, law.expr, mut diags)
         }
     }

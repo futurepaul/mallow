@@ -20,7 +20,6 @@ pub extern service MwCert {
     fn encode_wgsl(policy: [u8], cert: [u8], mut dest: [u8]) -> u32 = "mw_cert_encode_wgsl"
     fn check_ptx(policy: [u8], cert: [u8], ptx: [u8]) -> u32 = "mw_cert_check_ptx"
     fn check_ptx_launch(policy: [u8], text: [u8], launch: [u8]) -> u32 = "mw_cert_check_ptx_launch_bytes"
-    fn certify_protocol(wire: [u8]) -> u32 = "mw_cert_certify_protocol"
     fn copy_last_error(mut buf: [u8]) -> u32 = "mw_cert_copy_last_error"
     fn check_wire(data: [u8]) -> u32 = "mw_cert_check_wire"
 }
@@ -94,12 +93,6 @@ pub fn check_ptx_launch_inproc(policy: [u8], text: [u8], launch: [u8]) -> MachCh
     mach_status(MwCert.check_ptx_launch(policy, text, launch))
 }
 
-/// Check an MWPR1 certificate. `ProtocolFfi.lean` states what `.Ok` guarantees.
-pub fn certify_protocol_inproc(wire: [u8]) -> MachCheckStatus needs { MwCert } {
-    if MwCert.abi_version() != 1 { return .InitError }
-    mach_status(MwCert.certify_protocol(wire))
-}
-
 /// Read on the checking thread, before the next checker invocation.
 pub fn mach_check_error(status: MachCheckStatus) -> str needs { MwCert } {
     if status is .Ok { return "" }
@@ -151,7 +144,6 @@ pub fn check_workspace_x86_covered(modules: Vec<WorkspaceModuleResult>, root: u6
             }
         }
     }
-    if certify_linked_ownership(modules, root) is .Err(reason) { return .Err(reason) }
     match check_module_x86(modules, root) {
         .Ok(done) => .Ok(("LEAN ${certified_message(m, done)}", done.coverage.clone()))
         .Err(e) => .Err(e.message)
@@ -164,18 +156,4 @@ priv fn check_workspace_x86_inproc(modules: Vec<WorkspaceModuleResult>, root: u6
         .Ok((message, _)) => .Ok(message)
         .Err(message) => .Err(message)
     }
-}
-
-// The declared protocols and ownership traces of everything the root links. A module
-// without handles sends only its protocols: its submitted buffers are covered by the
-// machine certificate, and a procedure may return one to its caller still in flight.
-priv fn certify_linked_ownership(modules: Vec<WorkspaceModuleResult>, root: u64) -> Result<(), str> needs { MwCert } {
-    for index in policy_modules(modules, root) {
-        let source = mallow.syntax.parse_source(modules[index].src).module
-        let handles = uses_handles(source)
-        if !handles && source.protocols.is_empty() { continue }
-        if !handles { source.procs.clear() }
-        if certify_ownership_with_lean(source) is .Err(reason) { return .Err("${modules[index].path}: $reason") }
-    }
-    .Ok(())
 }

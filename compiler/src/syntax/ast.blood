@@ -161,11 +161,6 @@ pub fn PrimType.byte_size(p: PrimType) -> u32 {
     }
 }
 
-pub fn PrimType.align(p: PrimType) -> u32 {
-    let sz = p.byte_size()
-    if sz == 0 { 1 } else { sz }
-}
-
 /// AST type syntax.
 pub enum TypeKind {
     Opt(TypeId)
@@ -184,58 +179,6 @@ pub enum TypeKind {
 pub struct TypeNode {
     pub kind: TypeKind
     pub span: mallow.diag.Span
-}
-
-/// Ownership-carrying type constructors.
-@derive(Copy, Eq, Show)
-pub enum HandleKind {
-    Own
-    Shared
-    ChannelTx
-    ChannelRx
-}
-
-pub fn HandleKind.name(k: HandleKind) -> str {
-    match k {
-        .Own => "own"
-        .Shared => "shared"
-        .ChannelTx => "channel_tx"
-        .ChannelRx => "channel_rx"
-    }
-}
-
-pub fn HandleKind.parse(name: str) -> Option<HandleKind> {
-    if name == "own" { return .Some(.Own) }
-    if name == "shared" { return .Some(.Shared) }
-    if name == "channel_tx" { return .Some(.ChannelTx) }
-    if name == "channel_rx" { return .Some(.ChannelRx) }
-    .None
-}
-
-/// A decoded handle type. `elem` is canonical type text.
-@derive(Eq, Show)
-pub struct HandleType {
-    pub kind: HandleKind
-    pub is_mut: bool
-    pub elem: str
-}
-
-/// Decode canonical type text such as `mut channel_tx<own<FrameBuf>>`.
-///
-/// The parser stores a handle type as `TypeKind.Named` holding this text. Only
-/// the ownership checker understands it. Every other stage sees an unknown type
-/// name and rejects the module (E0301), so an unchecked handle never compiles.
-/// The text holds no arena index, so it survives module merging unchanged.
-pub fn HandleType.parse(text: str) -> Option<HandleType> {
-    let is_mut = text.starts_with("mut ")
-    let start: u64 = if is_mut { 4 } else { 0 }
-    let open: Option<u64> = try text.find("<")
-    let .Some(lt) = open else { return .None }
-    if lt < start || !text.ends_with(">") { return .None }
-    let head: view str = text[start..lt]
-    let .Some(kind) = HandleKind.parse(head.to_owned()) else { return .None }
-    let elem: view str = text[(lt + 1)..(text.len() - 1)]
-    .Some(HandleType { kind, is_mut, elem: elem.to_owned() })
 }
 
 /// Binary operators.
@@ -359,8 +302,7 @@ pub struct NamedArg {
 
 /// Expression node stored in `Module.exprs`.
 /// Surface forms without a node of their own are calls to a dotted name, which
-/// no source identifier can spell: `.slice`, `.raw`, `.move` for `move x`, and
-/// `.some` for the condition `expr is .Some(x)`.
+/// no source identifier can spell, such as `.slice` and `.raw`.
 pub enum ExprKind {
     IntLit { value: u64, raw: str }
     FloatLit(str)
@@ -574,8 +516,6 @@ pub fn block_type(text: str) -> Option<Vec<BlockParam>> {
 pub struct Param {
     /// `mut tab: [u32; 256]`: the body of an `inline proc` may write the array.
     pub is_mut: bool = false
-    /// `move x: own<T>`: the callee takes ownership.
-    pub is_move: bool = false
     /// `secret key: slice<u8>`: Lean proves that timing does not depend on it.
     /// For a slice, pool or pointer that is the memory, not its address or length.
     pub is_secret: bool = false
@@ -637,57 +577,9 @@ pub struct DistinctTypeDef {
     pub span: mallow.diag.Span
 }
 
-pub struct ProtocolTransition {
-    /// Role that performs the transition. Empty when the protocol declares no roles.
-    pub actor: str = ""
-    pub name: str
-    pub from_state: str
-    pub to_state: str
-    pub span: mallow.diag.Span
-}
-
-/// count(state) op bound
-pub struct ProtocolInvariant {
-    pub name: str
-    pub state: str
-    pub op: BinOp
-    pub bound: u32
-    pub span: mallow.diag.Span
-}
-
-/// `State { Role: rw }`. A role without an entry has no access in that state.
-pub struct ProtocolPermission {
-    pub state: str
-    pub role: str
-    pub writable: bool
-    pub span: mallow.diag.Span
-}
-
-pub enum ProtocolLiveness {
-    NoDeadlock
-    AlwaysCanReach(str)
-}
-
-pub struct ProtocolDecl {
-    pub roles: Vec<str> = []
-    pub permissions: Vec<ProtocolPermission> = []
-    /// States a slot may rest in for good. Empty means the protocol must cycle.
-    pub terminal: Vec<str> = []
-    pub name: str
-    pub slots: u32
-    pub states: Vec<str>
-    pub transitions: Vec<ProtocolTransition>
-    pub invariants: Vec<ProtocolInvariant>
-    pub liveness: Vec<ProtocolLiveness>
-    pub span: mallow.diag.Span
-}
-
-/// Compile-time or behavioral law declaration (`law name(x: u64) [for proc] { ... }`).
+/// Compile-time assertion (`law name { expr }`).
 pub struct LawDecl {
-    pub equiv: bool = false
     pub name: str
-    pub params: Vec<Param>
-    pub for_proc: Option<str>
     pub expr: ExprId
     pub span: mallow.diag.Span
 }
@@ -695,7 +587,6 @@ pub struct LawDecl {
 /// Flat arena-indexed AST for one Mallow module.
 pub enum SourceForm {
     Split { left: str, right: str, parent: str, midpoint: ExprId }
-    Parallel { band: str, buffer: str, width: ExprId, slot: str, scratch: str, body: Vec<StmtId> }
     Continuation
 }
 
@@ -703,7 +594,6 @@ pub struct Module {
     // Source forms are used solely for formatting the unexpanded parse tree.
     pub source_forms: Map<u32, SourceForm> = Map.new()
     pub distinct_types: Vec<DistinctTypeDef> = []
-    pub protocols: Vec<ProtocolDecl> = []
     pub strict_tiger: bool
     pub targets: Vec<TargetSpec>
     pub imports: Vec<ImportDecl>

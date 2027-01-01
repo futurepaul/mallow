@@ -307,16 +307,3 @@ uint32_t mw_cert_check_x86_tv(const uint8_t *tv, size_t tv_len,
     return check_tv(mw_lean_check_x86_tv, mw_lean_explain_x86_tv, "missing MWT1",
                     tv, tv_len, policy, policy_len, wire, wire_len, elf, elf_len);
 }
-
-extern uint32_t mw_lean_certify_protocol(lean_obj_arg bytes);
-extern lean_obj_res mw_lean_explain_protocol(lean_obj_arg bytes);
-
-uint32_t mw_cert_certify_protocol(const uint8_t *data, size_t len) {
-    error_len = 0;
-    if (len > 128u * 1024u * 1024u) return LIMIT_EXCEEDED;
-    if (!data || !len) return missing_input("missing MWPR1");
-    if (!checker_ready()) return INIT_ERROR;
-    uint32_t status = mw_lean_certify_protocol(copy_bytes(data, len));
-    if (status != OK) save_error(mw_lean_explain_protocol(copy_bytes(data, len)));
-    return status;
-}

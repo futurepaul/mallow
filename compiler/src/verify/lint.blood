@@ -73,8 +73,7 @@ priv fn lint_errors(diags: Vec<mallow.diag.Diag>) -> LintReport {
     r
 }
 
-/// Follow the frontend's target selection and expansion. Preserve
-/// compile-time laws too, since only behavioral laws survive lowering.
+/// Follow the frontend's target selection and expansion.
 pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintReport {
     let target = if m.targets.is_empty() { mallow.syntax.TargetArch.X86_64 } else { m.targets[0].arch }
     // Expansion renames the locals of inline procedures, so look at them first.
@@ -94,15 +93,6 @@ pub fn lint_module(move m: mallow.syntax.Module, strict: bool = false) -> LintRe
         if proc.kind is .Inline { continue }
         lint_matches(ex.module, ir.index, ir.procs[pi], proc.body, mut r)
         pi += 1
-    }
-    let empty: Set<str> = Set.new()
-    let ignored: Set<str> = Set.new()
-    for law in ex.module.laws {
-        if !law.equiv && law.params.is_empty() && law.for_proc.is_none()
-            && inspect_equivalence(ex.module.exprs, law.expr, "", empty, mut ignored) {
-            r.add("W0602", law.name, law.span.line, "law compares a result with itself",
-                "Compare against an independent pure scalar reference procedure.")
-        }
     }
     r
 }
@@ -141,7 +131,6 @@ priv fn lint_imported_globals(ir: mallow.ir.IrModule, mut r: LintReport) {
 pub fn lint_ir(ir: mallow.ir.IrModule) -> LintReport {
     let r = LintReport {}
     lint_imported_globals(ir, mut r)
-    lint_laws(ir, mut r)
     for pr in ir.procs {
         let defs = build_def_op_map(pr)
         lint_contracts(ir.index, pr, mut r)
@@ -241,8 +230,8 @@ priv fn lint_guards(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc,
     }
 }
 
-// W0601. The contract freezer spells the return atom "ret"; laws and
-// some source contracts use "result". Both denote the same lint subject.
+// W0601. The contract freezer spells the return atom "ret". Some
+// source contracts use "result". Both denote the same lint subject.
 priv fn return_atom(a: mallow.ir.PredAtom) -> bool {
     if a is .Param(name) { return name == "result" }
     a is .Ret
@@ -311,7 +300,7 @@ priv fn lint_contracts(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut r: 
     let vacuous: str = ""
     for clause in pr.ensures_clauses {
         // Retain diagnostics even when the contract freezer rejects
-        // the law-style "result" spelling and drops its structured atom.
+        // the "result" spelling and drops its structured atom.
         let text = clause.replace("(", "").replace(")", "")
         if text == "true" || text == "result == result" { vacuous = clause.clone() }
         if pr.ret_ty is .Prim(.U8 | .U16 | .U32 | .U64) {
@@ -583,123 +572,6 @@ priv fn lint_stored_tags(idx: mallow.ir.ModuleIndex, pr: mallow.ir.IrProc, mut r
                     "Use a @repr(${p.ty.display()}) enum for the parameter and field with exhaustive match at dispatch.")
                 break
             }
-        }
-    }
-}
-
-// W0602. A scalar wrapper around a kernel is not an independent reference.
-// Check callees first and exclude side effects observable by the caller.
-priv fn lint_kernel(pr: mallow.ir.IrProc) -> bool {
-    if pr.shared_bytes > 0 { return true }
-    for v in pr.vals {
-        if v.ty is .Prim(.V128 | .V256 | .V512 | .F32x4 | .U32x4) { return true }
-    }
-    for op in pr.ops {
-        if op is .InlineAsm { .. } | .VecLoad4 { .. } | .VecStore4 { .. }
-            | .SimdLoad { .. } | .SimdStore { .. } | .PrefixMask { .. } | .SimdFromGpr { .. } | .SimdToGpr { .. }
-            | .SimdPure { .. } | .UnpackF16x2 { .. } | .WarpShflDown { .. } | .Barrier { return true }
-    }
-    false
-}
-
-priv fn lint_scalar_reference(pr: mallow.ir.IrProc, scalar: Set<str>) -> bool {
-    if !(pr.kind is .Safe) || pr.has_unsafe_block || lint_kernel(pr) { return false }
-    for op in pr.ops {
-        if op is .Call { callee, .. } {
-            if !scalar.contains(callee) && !is_math_intrinsic(callee) { return false }
-        }
-        if op is .CheckAssert { is_static: false, .. }
-            | .StoreSlice { .. } | .StorePoolField { .. } | .StoreLayoutField { .. }
-            | .StoreLayoutArr { .. } | .StoreGlobal { .. } | .StoreGlobalField { .. }
-            | .IoSubmit { .. } | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait { return false }
-    }
-    true
-}
-
-// Compare the structure of call arguments, ignoring parentheses and
-// spans. In particular f(x) == f(y) need not be a tautology.
-priv fn law_key(xs: Vec<mallow.syntax.Expr>, id: mallow.syntax.ExprId) -> str {
-    match xs[id.idx.to_u64()].kind {
-        .Ident(name) => name.clone()
-        .IntLit { value, .. } => "$value"
-        .BoolLit(b) => "$b"
-        .FloatLit(s) => s.clone()
-        .Paren(inner) => law_key(xs, inner)
-        .Binary { op, lhs, rhs } => "(${law_key(xs, lhs)}${op.symbol()}${law_key(xs, rhs)})"
-        .Unary { op, operand } => "${op.symbol()}${law_key(xs, operand)}"
-        .Field { base, field } => "${law_key(xs, base)}.$field"
-        .Index { base, index } => "${law_key(xs, base)}[${law_key(xs, index)}]"
-        .Call { callee, args } => {
-            let parts: Vec<str> = []
-            for arg in args { parts.push(law_key(xs, arg)) }
-            "$callee(${std.text.join(parts, ",")})"
-        }
-        .NamedCall { callee, args } => {
-            let parts: Vec<str> = []
-            for arg in args { parts.push("${arg.name}:${law_key(xs, arg.value)}") }
-            "$callee(${std.text.join(parts, ",")})"
-        }
-        _ => "#${id.idx}"
-    }
-}
-
-priv fn law_subject(xs: Vec<mallow.syntax.Expr>, id: mallow.syntax.ExprId, target: str) -> str {
-    match xs[id.idx.to_u64()].kind {
-        .Paren(inner) => law_subject(xs, inner, target)
-        .Call { callee, .. } | .NamedCall { callee, .. } => callee.clone()
-        .Ident(name) if name == "result" || name == "ret" => target.clone()
-        _ => ""
-    }
-}
-
-priv fn inspect_equivalence(xs: Vec<mallow.syntax.Expr>, id: mallow.syntax.ExprId, target: str,
-                            scalar: Set<str>, mut covered: Set<str>) -> bool {
-    match xs[id.idx.to_u64()].kind {
-        .Paren(inner) => inspect_equivalence(xs, inner, target, scalar, mut covered)
-        .Binary { op: .And | .Or, lhs, rhs } => {
-            let left = inspect_equivalence(xs, lhs, target, scalar, mut covered)
-            let right = inspect_equivalence(xs, rhs, target, scalar, mut covered)
-            left || right
-        }
-        .Binary { op: .Eq, lhs, rhs } => {
-            let a = law_subject(xs, lhs, target)
-            let b = law_subject(xs, rhs, target)
-            if a.is_empty() || b.is_empty() { return false }
-            if a == b { return law_key(xs, lhs) == law_key(xs, rhs) }
-            if scalar.contains(b) { let _ = covered.insert(a.clone()) }
-            if scalar.contains(a) { let _ = covered.insert(b.clone()) }
-            false
-        }
-        _ => false
-    }
-}
-
-priv fn lint_laws(ir: mallow.ir.IrModule, mut r: LintReport) {
-    let scalar: Set<str> = Set.new()
-    for pi in analyze_callgraph(ir, 0).order {
-        let pr = ir.procs[pi]
-        if lint_scalar_reference(pr, scalar) { let _ = scalar.insert(pr.name.clone()) }
-    }
-    let covered: Set<str> = Set.new()
-    for law in ir.index.equiv_laws {
-        if law.fast_proc == law.ref_proc {
-            r.add("W0602", law.law_name, law.span.line, "law compares a result with itself",
-                "Compare against an independent pure scalar reference procedure.")
-        } else if scalar.contains(law.ref_proc) {
-            let _ = covered.insert(law.fast_proc.clone())
-        }
-    }
-    for law in ir.laws {
-        let target = law.for_proc.clone() ?? ""
-        if inspect_equivalence(law.exprs, law.expr, target, scalar, mut covered) {
-            r.add("W0602", law.name, law.span.line, "law compares a result with itself",
-                "Compare against an independent pure scalar reference procedure.")
-        }
-    }
-    for pr in ir.procs {
-        if (pr.is_export || (pr.kind is .Gpu)) && lint_kernel(pr) && !covered.contains(pr.name) {
-            r.add("W0602", pr.name, pr.span.line, "kernel lacks a scalar equivalence law",
-                "Add a law comparing ${pr.name} with a pure scalar reference on the same inputs.")
         }
     }
 }

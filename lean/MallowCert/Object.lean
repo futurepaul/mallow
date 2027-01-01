@@ -1,7 +1,7 @@
 import MallowCert.Wire
 import MallowCert.X86.EncodeSound
 import MallowCert.X86.Policy
-import MallowCert.X86.Chunks
+import MallowCert.X86.Concurrent
 import MallowCert.X86.CtSound
 
 /-! Canonical relocatable x86-64 objects. Check the file before linking.
@@ -944,7 +944,7 @@ def checkX86Sandbox (p : ModulePolicy) (m : WireMachModule) : Bool :=
 
 def checkX86Module (p : X86Policy) (m : WireMachModule) : Bool :=
   checkModuleWithPolicy p.base.toPublicPolicy m.toProgramModule && checkX86Sandbox p.base m &&
-    Chunks.check p.base.toPublicPolicy m.toProgramModule && checkCT p m
+    checkCT p m
 
 def certifyX86WireWithPolicy (policy wire : ByteArray) : UInt32 :=
   match decodeX86Policy policy, decodeWireMachModule wire with
@@ -1033,7 +1033,7 @@ theorem checkObject_extended {pb wb elf : ByteArray}
     ∃ p wm, decodeX86Policy pb = some p ∧ decodeWireMachModule wb = some wm ∧
       ObjectCorrespondence p.base.toPublicPolicy wm elf ∧ checkX86Sandbox p.base wm = true ∧
       checkModuleWithPolicy p.base.toPublicPolicy wm.toProgramModule = true ∧
-      Chunks.check p.base.toPublicPolicy wm.toProgramModule = true ∧ checkCT p wm = true := by
+      checkCT p wm = true := by
   unfold checkObjectWithPolicy at ok
   split at ok
   · rename_i p wm hp hm
@@ -1044,9 +1044,9 @@ theorem checkObject_extended {pb wb elf : ByteArray}
       split at ok
       · rename_i both
         simp only [checkX86Module,Bool.and_eq_true] at both
-        obtain ⟨hv',⟨⟨⟨safe,sandbox⟩,chunks⟩,ct⟩⟩ := both
+        obtain ⟨hv',⟨⟨safe,sandbox⟩,ct⟩⟩ := both
         exact ⟨p, wm, hp, hm, checkObjectWithPolicy_sound
-          (by simp [validateElfAgainstModule, hv, hv']) safe, sandbox, safe, chunks, ct⟩
+          (by simp [validateElfAgainstModule, hv, hv']) safe, sandbox, safe, ct⟩
       · contradiction
   · contradiction
   · contradiction
@@ -1073,21 +1073,6 @@ theorem checkObjectWithPolicy_status_sound {pb wb elf : ByteArray}
     simp [decodeX86Policy,old] at hp
     subst p
     simp [decodePublicPolicy,old]
-
-/-- For every reachable caller state (including states after arbitrary
-    interference), the actual ABI words satisfy the worker partition,
-    scratch and certified-worker obligations. -/
-theorem checkObjectWithPolicy_par_for_sound {pb wb elf : ByteArray}
-    (ok : checkObjectWithPolicy pb wb elf = 0) :
-    ∃ p wm, decodeX86Policy pb = some p ∧ decodeWireMachModule wb = some wm ∧
-      ObjectCorrespondence p.base.toPublicPolicy wm elf ∧
-      ∀ b ∈ wm.toProgramModule.procs, ∀ s, LocalPath b s → AtInvariant b s →
-        ∀ name io args tailCall result,
-          b.prog[s.pc]? = some (.callSafe name io args tailCall result) →
-          name.startsWith "mw_par_for_" → Chunks.ValidCall p.base.toPublicPolicy wm.toProgramModule s name := by
-  obtain ⟨p,wm,hp,hm,corr,_,base,chunks,_⟩ := checkObject_extended ok
-  exact ⟨p,wm,hp,hm,corr,fun _ member _ path inv _ _ _ _ _ ins par =>
-    Chunks.check_sound base chunks member path inv ins par⟩
 
 /-- A rejected fuel graph cannot be bypassed by a different ELF encoding
     or by supplying a valid ordinary safety certificate. -/
@@ -1591,7 +1576,7 @@ theorem checkObjectWithPolicy_const_time_sound {pb wb elf : ByteArray}
       ∀ s u words words', PolicyEntry p.base.toPublicPolicy x b.cert.maxRid s words →
         PolicyEntry p.base.toPublicPolicy x b.cert.maxRid u words' → X86.Ct.PublicInputs mask s u →
         X86.Ct.Noninterference (b.toBundle m) (X86.Ct.hints b) mask s u := by
-  obtain ⟨p',m,hp,hm,corr,_,base,_,ct⟩ := checkObject_extended ok
+  obtain ⟨p',m,hp,hm,corr,_,base,ct⟩ := checkObject_extended ok
   rw [policy] at hp; cases hp
   obtain ⟨t,ht,_,_,_,_,_,_,⟨code,_⟩,_⟩ := corr
   have check := List.all_eq_true.mp ct row member

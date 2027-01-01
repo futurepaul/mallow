@@ -99,13 +99,11 @@ pub fn compile_to_ir(src: str, target_override: Option<mallow.syntax.TargetArch>
         .X86_64
     }
     let expanded = mallow.syntax.expand_module(move parsed.module, target)
-    let owned = mallow.verify.check_ownership(expanded.module)
     let lowered = lower_module(expanded.module, expanded.env, target)
 
     let all_diags: Vec<mallow.diag.Diag> = []
     all_diags.append_move(move parsed.diags)
     all_diags.append_move(move expanded.diags)
-    all_diags.append_move(move owned)
     all_diags.append_move(move lowered.diags)
     CompileResult { ir: lowered.ir, diags: all_diags }
 }
@@ -120,7 +118,6 @@ pub fn lower_module(
     let diags = frozen.diags
     let idx = frozen.index
 
-    prepare_parallel(m, mut idx, mut diags)
     // Check direct proc-to-proc recursion and direct calls to `gpu proc` (E0356)
     check_proc_call_graph(m, idx, mut diags)
 
@@ -175,27 +172,6 @@ pub fn lower_module(
 
     idx.distinct_values = distinct_values
 
-    // Preserve Tier-2 behavioral/quantified laws for the LRAT/Farkas proof-checked solver
-    let ir_laws: Vec<IrLaw> = []
-    for law in m.laws {
-        if law.equiv { continue }
-        if !law.params.is_empty() || law.for_proc.is_some() {
-            let lparams: Vec<FrozenParam> = []
-            for p in law.params {
-                let pty = resolve_ast_type(m, env, idx, p.ty, mut diags)
-                lparams.push(FrozenParam { name: p.name.clone(), ty: pty, span: p.span, distinct_name: distinct_name(m, idx, p.ty) })
-            }
-            ir_laws.push(IrLaw {
-                name: law.name.clone()
-                params: lparams
-                for_proc: law.for_proc.clone()
-                expr: law.expr
-                exprs: m.exprs.clone()
-                span: law.span
-            })
-        }
-    }
-
     // Folded `const` arguments and private names are now operands. They are not
     // declarations, so keep them out of bindings and lints.
     for c in m.consts {
@@ -205,7 +181,7 @@ pub fn lower_module(
         let _ = idx.unsigned_consts.remove(c.name)
     }
 
-    let ir_mod = IrModule { target, index: idx, procs: ir_procs, laws: ir_laws }
+    let ir_mod = IrModule { target, index: idx, procs: ir_procs }
     CompileResult { ir: ir_mod, diags }
 }
 
@@ -3576,14 +3552,7 @@ priv fn lower_call(
     sp: mallow.diag.Span
 ) -> ValId {
     if callee == ".slice" { return lower_view(mut lo, args, sp) }
-    if callee == "chunk_count" && !lo.index.proc_by_name.contains(callee) {
-        return lower_chunk_count(mut lo, args, sp)
-    }
     if lo.index.proc_by_name.get_cloned(callee) is .Some(pi) {
-        if !lo.index.procs[pi].executor_for.is_empty() {
-            if callee.starts_with(".par.") { return lower_parallel(mut lo, pi, args, sp) }
-            lo.diags.push(mallow.diag.Diag.at("E0348", sp, "executor entries can only be invoked by par for"))
-        }
         return lower_proc_call(mut lo, callee, args, sp, .Some(pi))
     }
     if callee == "tzcnt" || callee == "lzcnt" || callee == "popcnt" || callee == "bswap" {

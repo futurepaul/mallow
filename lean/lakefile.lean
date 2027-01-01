@@ -53,10 +53,6 @@ lean_lib X86CfgTvAudit where
   roots := #[`MallowCert.X86.CfgTvAudit]
 
 @[default_target]
-lean_lib ProtocolAudit where
-  roots := #[`MallowCert.ProtocolAudit]
-
-@[default_target]
 lean_lib CoreAudit where
   roots := #[`MallowCert.Core.CoreAudit]
 

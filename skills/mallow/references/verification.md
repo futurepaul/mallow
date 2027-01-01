@@ -24,7 +24,7 @@ The certificate and the back end are not trusted. A codegen bug causes a rejecte
 | **Tested only** | SIMD lane arithmetic, float arithmetic and GPU numeric results, which means every kernel you write for speed |
 | **Assumed** | Callers pass valid, separate memory and true lengths. The CPU has the declared features. The front end understood your source. Lean's machine models match the hardware. |
 
-`mallow check --assumptions f.mlw` lists what your file adds: `unsafe` procs, unresolved `extern proc`s, `par for` executors, GPU buffers that need 16-byte alignment, and (with `--certify-inproc`) any `uncompared-tv:` procs skipped by CFG-TV. **"none" does not cover a GPU launch.** It still has to [meet the contract](targets.md#what-the-host-must-do).
+`mallow check --assumptions f.mlw` lists what your file adds: `unsafe` procs, unresolved `extern proc`s, GPU buffers that need 16-byte alignment, and (with `--certify-inproc`) any `uncompared-tv:` procs skipped by CFG-TV. **"none" does not cover a GPU launch.** It still has to [meet the contract](targets.md#what-the-host-must-do).
 
 ## Which command proves it
 
@@ -50,7 +50,7 @@ All three CPU/Wasm targets (`x86-64`, `ARM64`, and `Wasm32`) run lockstep CFG-le
 - It compares scalar control flow, bounds, memory addresses, calls, spills, globals, and return values across loops, calls, and slices — including scalar control flow, bounds, and addresses inside x86-64 and ARM64 SIMD procedures (vector payloads remain opaque).
 - **No silent skipping:** every certified build prints `tv: compared N/M procs` with skip reasons. Use `--tv-report` to inspect every proc, or `--require-tv <proc>` / `--require-tv-all` to fail closed if a proc was not compared.
 - On x86-64, `--emit elf` also runs `Tv.lean` (`MWT2`) for pure and struct-mutating integer, `bool`, `rodata` LUT, `mulhi`, and constant-loop procs, proving return values, struct stores, and exact `requires` trapping, and connects to external Lean 4 specs via `mallow export-lean` and `mallow diff-lean`.
-- For SIMD and floating-point arithmetic, write a [`law … equiv`](language.md#laws) where the kernel is small, and a differential test everywhere.
+- For SIMD and floating-point arithmetic, test the kernel against an independent scalar reference.
 
 ## Hermetic guests
 
@@ -80,11 +80,9 @@ mallow verify f.o --against f.mlw --cert f.cert           # uses the saved one, 
 - `verify --launch grid.ptl1` settles one exact PTX launch of any grid size ([format](targets.md#check-one-exact-launch)).
 - Not covered: unpartitioned indices loaded from memory (`out[ix[i]]`), and separate dispatches.
 
-Ownership tables for `own<T>` and channels are proved in [`Protocol.lean`](../../../lean/MallowCert/Protocol.lean). Code that uses them [does not build yet](language.md#ownership).
-
 ## Words to use
 
 - Say **"Lean-certified memory safety"**, and name the target.
-- Don't say "verified" about output values unless a law or `Tv.lean` covers them. Say "tested against X at lengths Y".
+- Don't say "verified" about output values unless a Lean specification covers them. Say "tested against X at lengths Y".
 - Don't say "race-free" about a GPU kernel without the launch it was proved for.
 - Quote theorem counts only from [docs/verification.md](../../../docs/verification.md#counting-theorems).

@@ -175,7 +175,7 @@ priv fn sync_top_level(mut p: Parser) {
             | .KwLaw {
             return
         }
-        if k is .Ident && (peek_text(p) == "global" || peek_text(p) == "packed" || peek_text(p) == "strict" || peek_text(p) == "type" || peek_text(p) == "protocol") {
+        if k is .Ident && (peek_text(p) == "global" || peek_text(p) == "packed" || peek_text(p) == "strict" || peek_text(p) == "type") {
             return
         }
         p.pos += 1
@@ -226,8 +226,6 @@ priv fn parse_module_items(mut p: Parser) {
             parse_layout_decl(mut p, false)
         } else if k is .Ident && peek_text(p) == "type" {
             parse_distinct_decl(mut p)
-        } else if k is .Ident && peek_text(p) == "protocol" {
-            parse_protocol_decl(mut p)
         } else if k is .KwEnum || (k is .At && peek_text_at(p, 1) == "repr") {
             parse_enum_decl(mut p)
         } else if k is .KwLaw {
@@ -434,8 +432,6 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
                 "E0102", sp, "`volatile` belongs to the type of a parameter", "write it after the colon, as in `msg: volatile slice<u8>`"
             ))
         }
-        let is_move = at_move(p)
-        if is_move { p.pos += 1 }
         let psp = peek_span(p)
         let qualifier = if peek_kind(p) is .KwConst { "const" } else if peek_kind(p) is .KwMut { "mut" } else { "" }
         if !qualifier.is_empty() { p.pos += 1 }
@@ -451,7 +447,7 @@ priv fn parse_proc_signature(mut p: Parser, is_extern: bool, is_unsafe: bool, is
         }
         if !qualifier.is_empty() { pty = qualify_param(mut p, qualifier, pname, pty, is_inline, psp) }
         let is_mut = is_inline && qualifier == "mut" && p.module.types[pty.idx.to_u64()].kind is .Array { .. }
-        params.push(Param { name: pname, ty: pty, is_mut, is_move, is_secret, is_volatile, span: psp })
+        params.push(Param { name: pname, ty: pty, is_mut, is_secret, is_volatile, span: psp })
         if !eat(mut p, .Comma) {
             break
         }
@@ -676,11 +672,6 @@ priv fn parse_layout_decl(mut p: Parser, is_packed: bool) {
     p.module.layouts.push(LayoutDecl { name, is_packed, align_expr, is_imported: false, fields, span: start_sp })
 }
 
-// `move` is contextual: only a name directly after it makes it a modifier.
-priv fn at_move(p: Parser) -> bool {
-    peek_kind(p) is .Ident && peek_text(p) == "move" && is_name_like(peek_kind_at(p, 1))
-}
-
 priv fn expect_word(mut p: Parser, word: str) {
     let sp = peek_span(p)
     if expect_ident(mut p, word) != word {
@@ -701,132 +692,6 @@ priv fn parse_distinct_decl(mut p: Parser) {
         return
     }
     p.module.distinct_types.push(DistinctTypeDef { name, base, span })
-}
-
-priv fn protocol_number(mut p: Parser) -> u32 {
-    let sp = peek_span(p)
-    let text = peek_text(p)
-    if !expect(mut p, .IntLit, "unsigned integer") { return 0 }
-    let n = parse_int_lit(text) ?? std.u64.MAX
-    if n > 4294967295 {
-        push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "protocol number exceeds u32"))
-        return 0
-    }
-    n.to_u32()
-}
-
-priv fn parse_protocol_names(mut p: Parser, what: str) -> Vec<str> {
-    let names: Vec<str> = [expect_ident(mut p, what)]
-    while eat(mut p, .Comma) { names.push(expect_ident(mut p, what)) }
-    names
-}
-
-// `State` or `State { Role: rw, Other: ro }`.
-priv fn parse_protocol_state(mut p: Parser, mut permissions: Vec<ProtocolPermission>) -> str {
-    let state = expect_ident(mut p, "state")
-    if !eat(mut p, .LBrace) { return state }
-    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
-        let span = peek_span(p)
-        let role = expect_ident(mut p, "role")
-        let _ = expect(mut p, .Colon, "':'")
-        let mode = expect_ident(mut p, "permission ('rw' or 'ro')")
-        if mode != "rw" && mode != "ro" {
-            push_diag(mut p, mallow.diag.Diag.at("E0102", span, "expected permission 'rw' or 'ro', found '$mode'"))
-        }
-        permissions.push(ProtocolPermission { state: state.clone(), role, writable: mode == "rw", span })
-        if !eat(mut p, .Comma) { break }
-    }
-    let _ = expect(mut p, .RBrace, "'}'")
-    state
-}
-
-priv fn parse_protocol_decl(mut p: Parser) {
-    let span = advance(mut p).span
-    let name = expect_ident(mut p, "protocol name")
-    let _ = expect(mut p, .LBrace, "'{'")
-    let slots: u32 = 0
-    let roles: Vec<str> = []
-    let permissions: Vec<ProtocolPermission> = []
-    let terminal: Vec<str> = []
-    let states: Vec<str> = []
-    let transitions: Vec<ProtocolTransition> = []
-    let invariants: Vec<ProtocolInvariant> = []
-    let liveness: Vec<ProtocolLiveness> = []
-    while !at_eof(p) && !(peek_kind(p) is .RBrace) {
-        let clause = advance(mut p)
-        let sp = clause.span
-        if clause.text == "slots" {
-            let _ = expect(mut p, .Colon, "':'")
-            if slots != 0 { push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "duplicate slots")) }
-            slots = protocol_number(mut p)
-        } else if clause.text == "states" {
-            let _ = expect(mut p, .Colon, "':'")
-            states.push(parse_protocol_state(mut p, mut permissions))
-            while eat(mut p, .Pipe) || eat(mut p, .Comma) { states.push(parse_protocol_state(mut p, mut permissions)) }
-        } else if clause.text == "roles" {
-            let _ = expect(mut p, .Colon, "':'")
-            roles.append_move(parse_protocol_names(mut p, "role"))
-        } else if clause.text == "terminal" {
-            let _ = expect(mut p, .Colon, "':'")
-            terminal.append_move(parse_protocol_names(mut p, "state"))
-        } else if clause.text == "transition" {
-            let action = expect_ident(mut p, "transition name")
-            let _ = expect(mut p, .Colon, "':'")
-            // `A -> B`, or `Role(A -> B)` naming the role that performs it.
-            let actor: str = ""
-            if peek_kind_at(p, 1) is .LParen {
-                actor = expect_ident(mut p, "role")
-                p.pos += 1
-            }
-            let from_state = expect_ident(mut p, "source state")
-            let _ = expect(mut p, .Arrow, "'->'")
-            let to_state = expect_ident(mut p, "destination state")
-            if !actor.is_empty() { let _ = expect(mut p, .RParen, "')'") }
-            transitions.push(ProtocolTransition { name: action, actor, from_state, to_state, span: sp })
-        } else if clause.text == "invariant" {
-            let inv = expect_ident(mut p, "invariant name")
-            let _ = expect(mut p, .Colon, "':'")
-            expect_word(mut p, "count")
-            let _ = expect(mut p, .LParen, "'('")
-            let state = expect_ident(mut p, "state")
-            let _ = expect(mut p, .RParen, "')'")
-            let op: BinOp = if eat(mut p, .EqEq) {
-                .Eq
-            } else {
-                let _ = expect(mut p, .LtEq, "'<=' or '=='")
-                .Le
-            }
-            let bound = protocol_number(mut p)
-            invariants.push(ProtocolInvariant { name: inv, state, op, bound, span: sp })
-        } else if clause.text == "liveness" {
-            let _ = expect(mut p, .Colon, "':'")
-            while !at_eof(p) {
-                let prop = expect_ident(mut p, "liveness property")
-                if prop == "no_deadlock" {
-                    liveness.push(.NoDeadlock)
-                } else if prop == "always_can_reach" {
-                    let _ = expect(mut p, .LParen, "'('")
-                    liveness.push(.AlwaysCanReach(expect_ident(mut p, "state")))
-                    let _ = expect(mut p, .RParen, "')'")
-                } else {
-                    push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "unknown liveness property '$prop'"))
-                }
-                if !eat(mut p, .Comma) { break }
-            }
-        } else {
-            push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "unknown protocol clause '${clause.text}'"))
-        }
-        let _ = expect(mut p, .Semi, "';'")
-    }
-    let _ = expect(mut p, .RBrace, "'}'")
-    // A permission table describes one region, so its slot count is optional.
-    if slots == 0 && !roles.is_empty() { slots = 1 }
-    if slots == 0 || states.is_empty() {
-        push_diag(mut p, mallow.diag.Diag.at("E0102", span, "protocol requires positive slots and states"))
-    }
-    p.module.protocols.push(ProtocolDecl {
-        name, slots, roles, permissions, terminal, states, transitions, invariants, liveness, span
-    })
 }
 
 priv fn parse_enum_decl(mut p: Parser) {
@@ -880,65 +745,10 @@ priv fn parse_enum_decl(mut p: Parser) {
 priv fn parse_law_decl(mut p: Parser) {
     let start_sp = advance(mut p).span
     let name = expect_ident(mut p, "law name")
-    let equiv = peek_kind(p) is .Ident && peek_text(p) == "equiv"
-    if equiv { p.pos += 1 }
-    let params: Vec<Param> = []
-    if eat(mut p, .LParen) {
-        while !at_eof(p) && !(peek_kind(p) is .RParen) {
-            let psp = peek_span(p)
-            let pname = expect_ident(mut p, "law parameter name")
-            let _ = expect(mut p, .Colon, "':'")
-            let pty = parse_type(mut p)
-            params.push(Param { name: pname, ty: pty, span: psp })
-            if !eat(mut p, .Comma) {
-                break
-            }
-        }
-        let _ = expect(mut p, .RParen, "')'")
-    }
-    let for_proc: Option<str> = if eat(mut p, .KwFor) {
-        .Some(expect_ident(mut p, "procedure name"))
-    } else {
-        .None
-    }
     let _ = expect(mut p, .LBrace, "'{'")
-    // Support `forall x: u64, y: u64 => expr` or `forall x: u64. expr` syntax inside law blocks!
-    while peek_kind(p) is .Ident && peek_text(p) == "forall" {
-        p.pos += 1
-        while !at_eof(p) {
-            let psp = peek_span(p)
-            let pname = expect_ident(mut p, "quantified variable name")
-            let _ = expect(mut p, .Colon, "':'")
-            let pty = parse_type(mut p)
-            params.push(Param { name: pname, ty: pty, span: psp })
-            if eat(mut p, .Comma) {
-                // Check if another `ident: type` follows or if the body expression begins
-                if (peek_kind(p) is .Ident) && (peek_kind_at(p, 1) is .Colon) {
-                    continue
-                }
-                break
-            }
-            if eat(mut p, .Dot) || eat(mut p, .FatArrow) || eat(mut p, .Semi) {
-                break
-            }
-            break
-        }
-    }
-    let expr = parse_law_expr(mut p)
+    let expr = parse_expr(mut p)
     let _ = expect(mut p, .RBrace, "'}'")
-    p.module.laws.push(LawDecl { name, equiv, params, for_proc, expr, span: start_sp })
-}
-
-priv fn parse_law_expr(mut p: Parser) -> ExprId {
-    let lhs = parse_expr(mut p)
-    if eat(mut p, .FatArrow) {
-        let sp = p.module.exprs[lhs.idx.to_u64()].span
-        let rhs = parse_law_expr(mut p)
-        // Desugar logical implication `A => B` as `(!A) || B`
-        let not_lhs = p.module.add_expr(Expr { kind: .Unary { op: .Not, operand: lhs }, span: sp })
-        return p.module.add_expr(Expr { kind: .Binary { op: .Or, lhs: not_lhs, rhs }, span: sp })
-    }
-    lhs
+    p.module.laws.push(LawDecl { name, expr, span: start_sp })
 }
 
 priv fn parse_proc_decl(mut p: Parser) {
@@ -1055,16 +865,6 @@ priv fn parse_type(mut p: Parser, unsafe_signature: bool = false) -> TypeId {
         p.pos += 1
     }
 
-    // `shared` is a keyword, and all four constructors remain usable as plain names.
-    if peek_kind_at(p, 1) is .Lt && HandleKind.parse(peek_text(p)) is .Some(kind) {
-        p.pos += 2
-        let elem = parse_type(mut p)
-        close_type_arg(mut p)
-        let prefix = if is_mut { "mut " } else { "" }
-        let text = "$prefix${kind.name()}<${type_text(p.module, elem)}>"
-        return p.module.add_type(TypeNode { kind: .Named(text), span: sp })
-    }
-
     let name = expect_ident(mut p, "type name")
 
     if name == "opt" {
@@ -1096,17 +896,6 @@ priv fn parse_type(mut p: Parser, unsafe_signature: bool = false) -> TypeId {
     }
     if name == "pool" {
         let _ = expect(mut p, .Lt, "'<'")
-        // `pool<Option<own<T>>>`: each slot is empty or holds one handle.
-        if peek_text(p) == "Option" && peek_kind_at(p, 1) is .Lt {
-            p.pos += 2
-            let elem = type_text(p.module, parse_type(mut p))
-            if !elem.starts_with("own<") {
-                push_diag(mut p, mallow.diag.Diag.at("E0102", sp, "a pool of Option holds own<T> handles, got '$elem'"))
-            }
-            close_type_arg(mut p)
-            close_type_arg(mut p)
-            return p.module.add_type(TypeNode { kind: .Pool { layout_name: "Option<$elem>", is_mut }, span: sp })
-        }
         let layout_name = expect_ident(mut p, "pool layout name")
         close_type_arg(mut p)
         return p.module.add_type(TypeNode { kind: .Pool { layout_name, is_mut }, span: sp })
@@ -1222,7 +1011,6 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
     let k = peek_kind(p)
     let sp = peek_span(p)
 
-    if peek_text(p) == "par" && peek_kind_at(p, 1) is .KwFor { return .Some(parse_parallel(mut p)) }
     if k is .KwLease {
         return .Some(parse_lease_stmt(mut p))
     }
@@ -1249,7 +1037,7 @@ priv fn parse_stmt(mut p: Parser) -> Option<StmtId> {
     }
     if k is .KwWhile {
         p.pos += 1
-        let cond = parse_condition(mut p)
+        let cond = parse_expr(mut p)
         let body = parse_block(mut p)
         return .Some(p.module.add_stmt(Stmt { kind: .While { cond, body }, span: sp }))
     }
@@ -1507,24 +1295,9 @@ priv fn parse_shared_stmt(mut p: Parser) -> StmtId {
     p.module.add_stmt(Stmt { kind: .Shared { name, ty }, span: sp })
 }
 
-// `expr`, or `expr is .Some(x)`, which binds `x` in the guarded block.
-priv fn parse_condition(mut p: Parser) -> ExprId {
-    let subject = parse_expr(mut p)
-    if !(peek_kind(p) is .Ident) || peek_text(p) != "is" { return subject }
-    let span = advance(mut p).span
-    let _ = expect(mut p, .Dot, "'.'")
-    expect_word(mut p, "Some")
-    let _ = expect(mut p, .LParen, "'('")
-    let name_span = peek_span(p)
-    let name = expect_ident_like(mut p, "binding name")
-    let _ = expect(mut p, .RParen, "')'")
-    let binding = p.module.add_expr(Expr { kind: .Ident(name), span: name_span })
-    p.module.add_expr(Expr { kind: .Call { callee: ".some", args: [subject, binding] }, span })
-}
-
 priv fn parse_if_stmt(mut p: Parser) -> StmtId {
     let sp = advance(mut p).span
-    let cond = parse_condition(mut p)
+    let cond = parse_expr(mut p)
     let then_body = parse_block(mut p)
     let else_body: Vec<StmtId> = []
     if eat(mut p, .KwElse) {
@@ -2012,13 +1785,6 @@ priv fn parse_primary(mut p: Parser) -> ExprId {
         p.pos += 1
         let lname = advance(mut p).text
         return p.module.add_expr(Expr { kind: .Ident(".${lname}"), span: sp })
-    }
-    if at_move(p) {
-        p.pos += 1
-        let span = peek_span(p)
-        let name = advance(mut p).text
-        let place = p.module.add_expr(Expr { kind: .Ident(name), span })
-        return p.module.add_expr(Expr { kind: .Call { callee: ".move", args: [place] }, span })
     }
     if is_name_like(k) {
         // Explicit pool-tag cast: `index<Layout>(expr)`

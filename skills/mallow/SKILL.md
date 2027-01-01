@@ -27,12 +27,10 @@ Mallow is structured assembly. You pick the instructions and the control flow. L
 | `select(c, a, b)`, `min(a, b)` | `c ? a : b` |
 | `if x == 0 { … } else if x == 1 { … }` | `match x { 0 => … }` (`match` takes enums and `target`) |
 | `type Needle = distinct u8;` then `Needle(x)`, `n.raw()` | two plain `u8` parameters that can be swapped |
-| `inline proc step(mut acc: v256, src: slice<u8>, i: u64)` | copied code, or JSX such as `<Step />` and `component` |
+| `inline proc step(mut acc: v256, src: slice<u8>, i: u64)` | copied code |
 | `match target { x86_64 => { … } _ => { … } }` | one file per CPU |
 | `vzeroupper;` before a return or a call, after `v256` or `v512` | leaving the upper halves dirty |
 | `unsafe proc` in its own small file | `unsafe { … }` blocks (not in this version) |
-
-JSX is being removed from the language. Older `.mlw` files still use it. Never add more.
 
 ## A complete kernel
 
@@ -128,7 +126,6 @@ Each builds offline as it stands. The commands are in its first lines.
 - **A missing `vzeroupper` at a return is not reported.** At a call it is (`E0324`).
 - **GPU race checking covers all four formats** via shared `Core/RaceFree.lean` (global WW, global RW, and shared-memory barrier epochs). Data-dependent store addresses without static separation and separate dispatches stay outside the static proof.
 - **GPU launches are trusted.** Nothing traps when a host passes a wrong length. See [the launch contract](references/targets.md#what-the-host-must-do).
-- **`own<T>` and channels don't build yet.** The ownership checker knows them, the back ends don't (`E0301`).
 
 ## References
 

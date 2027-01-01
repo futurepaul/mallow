@@ -38,7 +38,7 @@ The two words of a slice are placed one by one, so a slice can be split between 
 ## x86-64
 
 - `target x86_64;` alone is the SSE2 baseline and runs on every x86-64 CPU. Each feature you add is a promise about the caller's CPU. Use `mallow pack` to dispatch at run time.
-- `--hermetic`, `par for`, `--emit-cert`, `verify --cert` and `export-lean` exist only here. `bounded(fuel)` and `volatile` work on x86-64, ARM64 and Wasm32; `secret` (constant-time) works on x86-64 and ARM64.
+- `--hermetic`, `--emit-cert`, `verify --cert` and `export-lean` exist only here. `bounded(fuel)` and `volatile` work on x86-64, ARM64 and Wasm32; `secret` (constant-time) works on x86-64 and ARM64.
 - `v256` and `v512` code ends with `vzeroupper;`.
 
 ## ARM64

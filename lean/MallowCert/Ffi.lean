@@ -193,12 +193,6 @@ private def explainWithPolicy (policy wire : ByteArray) (elf : Option ByteArray)
     for row in ext.attributes do
       if !checkCT {ext with attributes := [row]} w then
         return "x86_64 constant-time: " ++ ctReason w row
-  if !Chunks.check p w.toProgramModule then
-    let m := w.toProgramModule
-    for b in m.procs do
-      for pc in [:b.prog.size] do
-        if !Chunks.checkSite p m b pc then
-          return s!"x86_64 par for: {location w b pc}: unproven positive width, insufficient scratch capacity or invalid worker"
   return "x86_64 module certification: " ++ moduleReason p w
 
 @[export mw_lean_explain_wire_with_policy]

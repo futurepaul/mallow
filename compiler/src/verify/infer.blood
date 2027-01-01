@@ -25,15 +25,7 @@ pub struct InferResult {
 ///    - Runs `infer_proc_invs` (untrusted worklist + loop-header widening) to synthesize candidate `BlockInv`s.
 ///    - Hands candidates to `check_proc_with_invs` (the straight-line trusted kernel!).
 pub fn verify_module(ir: mallow.ir.IrModule, cfg: VerifyConfig) -> ModuleVerifyReport {
-    verify_with_effects(ir, cfg, Map.new())
-}
-
-priv fn verify_with_effects(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<str, ExternEffects>) -> ModuleVerifyReport {
-    let report = verify_bodies(ir, cfg, externs)
-    let law_rep = verify_module_laws(ir)
-    report.diags.append_move(move law_rep.diags)
-    report.law_proofs = law_rep.proved
-    report
+    verify_bodies(ir, cfg, Map.new())
 }
 
 // Standalone emitters take immutable IR and may be called without a prior
@@ -162,12 +154,7 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
             } else {
                 "unverified external ABI; trusts ensures: ${std.text.join(sig.ensures_clauses, " && ")}"
             }
-            if !sig.executor_for.is_empty() {
-                assumptions.push("[ParExecutor] par for calls host executor '${sig.name}' (invoke '${sig.executor_for}' exactly once per chunk, pass disjoint mutable chunks and one scratch element per index when present, preserve read-only inputs and join before return)")
-                check_worker(ir, sig.executor_for, mut all_diags)
-            } else {
-                assumptions.push("[ExternProc] extern proc '${sig.name}' ($trust)")
-            }
+            assumptions.push("[ExternProc] extern proc '${sig.name}' ($trust)")
             let effects = externs.get_cloned(sig.name) ?? ExternEffects {}
             if !effects.accesses.is_empty() { global_accesses.insert(sig.name.clone(), move effects.accesses) }
             summaries.insert(sig.name.clone(), CalleeSummary {
@@ -258,7 +245,6 @@ priv fn verify_bodies(ir: mallow.ir.IrModule, cfg: VerifyConfig, externs: Map<st
         total_checks
         elided_checks
         max_stack_bytes: cg.max_stack_bytes
-        law_proofs: []
         assumptions
         launch_preconditions
         diags: all_diags
@@ -805,29 +791,4 @@ pub fn InFlightState.join(a: InFlightState, b: InFlightState) -> InFlightState {
     for x in a.gpu.items_view() { let _ = gpu.insert(x) }
     for x in b.gpu.items_view() { let _ = gpu.insert(x) }
     InFlightState { io, gpu }
-}
-
-// A transitive worker call may neither observe global state nor invoke an
-// opaque procedure. The only writable inputs are partitioned at dispatch.
-priv fn check_worker(ir: mallow.ir.IrModule, name: str, mut diags: Vec<mallow.diag.Diag>) {
-    let work: Vec<str> = [name.clone()]
-    let visited: Set<str> = Set.new()
-    while !work.is_empty() {
-        let next = work.pop() ?? break
-        if !visited.insert(next.clone()) { continue }
-        for pr in ir.procs {
-            if pr.name != next { continue }
-            let bad = !(pr.kind is .Safe) || pr.has_unsafe_block
-            for op in pr.ops {
-                if op is .Call { callee, .. } && ir.index.proc_by_name.get_cloned(callee) is .Some(pi) {
-                    if ir.index.procs[pi].is_extern { bad = true }
-                    else { work.push(callee.clone()) }
-                }
-                if op is .LoadGlobal { .. } | .LoadGlobalField { .. } | .StoreGlobal { .. }
-                    | .StoreGlobalField { .. } | .GlobalAddr { .. } | .IoSubmit { .. }
-                    | .IoReclaim { .. } | .GpuSubmit { .. } | .GpuWait | .InlineAsm { .. } { bad = true }
-            }
-            if bad { diags.push(mallow.diag.Diag.at("E0348", pr.span, "parallel worker '$name' must be safe and independent of globals, I/O and external calls")) }
-        }
-    }
 }

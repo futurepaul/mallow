@@ -16,10 +16,10 @@ Mallow is structured assembly that Lean checks after compilation. The compiler i
 | --- | --- |
 | `compiler/src/syntax/`, `ir/` | Parser, expansion, lowering, scalar and layout rules |
 | `compiler/src/isa/`, `emit/` | Instruction tables, register allocation, one emitter for each target |
-| `compiler/src/verify/` | Range proofs, policies, certificates, ownership, `mallow verify` |
+| `compiler/src/verify/` | Range proofs, policies, certificates, `mallow verify` |
 | `compiler/src/main.blood` | The command line |
 | `compiler/vendor/` | The built Lean library. Generated, never committed. |
-| `lean/MallowCert/` | Machine models, checkers, soundness proofs and the 11 `*Audit.lean` files |
+| `lean/MallowCert/` | Machine models, checkers, soundness proofs and the 14 `*Audit.lean` files |
 | `pkg/` | Shipped kernel packages, and `pkg/jit`, the sandboxed loader |
 | `examples/`, `showcases/` | Small kernels and C, Rust and Blood interop; whole programs |
 | `benchmarks/` | FFmpeg `checkasm`, Bloodshot and [Colab GPU runs](benchmarks/colab/README.md) |
@@ -50,8 +50,8 @@ Toolchain: Blood 0.0.26, Lean 4.37.0 through elan, a Linux C compiler. The full 
 
 - **It's safe or it's gone.** Fail closed. Never ship something that looks like a safety check and isn't one. A rejected build writes no file.
 - **Check the lowest artifact.** Lean reads the final bytes. The back end, register allocator and certificate writer stay untrusted: a bug there must cause a rejection.
-- **Lean is the source of truth.** Instruction, layout, ownership and calling-convention tables are defined in Lean. Never edit `*_gen.blood` by hand. Change the Lean, then run `mw-gen-blood --write`.
-- **One right way.** No second checker, back end or syntax beside the first. Delete the old path in the same change. Don't add JSX: it is being removed.
+- **Lean is the source of truth.** Instruction, layout and calling-convention tables are defined in Lean. Never edit `*_gen.blood` by hand. Change the Lean, then run `mw-gen-blood --write`.
+- **One right way.** No second checker, back end or syntax beside the first. Delete the old path in the same change.
 - **What you write is what you get.** No hidden vectorizing, unrolling or reordering. Keep the instruction-shape tests.
 - **No `sorry`, no new axioms.** The audits fail on either. Keep proof files small instead of growing one.
 - **Be exact about trust.** Say proved, tested or assumed. Memory safety is not correctness. Anything new that is trusted must appear in `check --assumptions` or in `docs/verification.md`.

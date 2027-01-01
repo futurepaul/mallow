@@ -6,9 +6,9 @@ Snapshot of what is shipped on `main` (Wave 11 Lockstep Core Hardening complete)
 
 ## 1. What We Have Built (Merged & Verified on `main`)
 
-### Formal Verification & Lean 4 Proof Stack (**15 Audits · 23,307 Distinct Audited Theorems · 1,718 Source Declarations · 7 Cascades**)
-- **23,307 distinct audited Lean 4 environment theorems across 15 audits** (24,821 summed across individual audits before subtracting 1,514 shared-module overlaps, plus 80 `LeanSpecDemo` theorems; `0` `sorry`, `0` forbidden axioms; **11 of 15 audits** allow ONLY `[propext, Classical.choice, Quot.sound]` with zero `bv_decide`; 247 unique `bv_decide` checks total across the other four):
-  - `Audit` (x86-64): **9,927** · `Arm64Audit`: **4,367** · `PtxAudit`: **2,607** · `WasmAudit`: **1,651** · `TvAudit`: **1,205** (+80 demo) · `Spirv.Audit`: **1,034** · `CoreAudit`: **1,015** · `GuardAudit`: **730** · `X86.CfgTvAudit`: **724** · `LangAudit`: **396** · `SeccompAudit`: **286** · `Wasm.CfgTvAudit`: **284** · `Metal.Audit`: **220** · `ProtocolAudit`: **218** · `Wgsl.Audit`: **157**
+### Formal Verification & Lean 4 Proof Stack (**14 Audits · 22,848 Distinct Audited Theorems · 1,665 Source Declarations · 5 Generated Blood Modules**)
+- **22,848 distinct audited Lean 4 environment theorems across 14 audits** (24,362 summed across individual audits before subtracting 1,514 shared-module overlaps, plus 80 `LeanSpecDemo` theorems; `0` `sorry`, `0` forbidden axioms; **10 of 14 audits** allow ONLY `[propext, Classical.choice, Quot.sound]` with zero `bv_decide`; 247 unique `bv_decide` checks total across the other four):
+  - `Audit` (x86-64): **9,563** · `Arm64Audit`: **4,451** · `PtxAudit`: **2,646** · `WasmAudit`: **1,651** · `TvAudit`: **1,205** (+80 demo) · `Spirv.Audit`: **1,034** · `CoreAudit`: **1,015** · `GuardAudit`: **730** · `X86.CfgTvAudit`: **724** · `LangAudit`: **396** · `SeccompAudit`: **286** · `Wasm.CfgTvAudit`: **284** · `Metal.Audit`: **220** · `Wgsl.Audit`: **157**
 - **Full 3-Target Lockstep CFG-TV (`Core/CfgTv.lean`, `cfgTv_simulation`, 0 `bv_decide`):**
   - **x86-64 (`X86/CfgTv.lean`, `X6T1`, 724 theorems):** proves scalar control flow, bounds, calls, spills, globals, and scalar guards/addresses inside opaque-vector AVX2/AVX-512 procedures against `MwIr`. Catches safety-preserving ELF mutations (`8/8` + SIMD mutations).
   - **ARM64 (`Arm64/CfgTv.lean`, `A6T1`, ELF64 & Mach-O):** proves scalar control flow, bounds, calls, spills, globals, and scalar guards/addresses inside opaque-vector NEON procedures against `MwIr`. Catches real historical `80bff0a` Mach-O register-allocator bugs (`x0`, `x8`) and safety-preserving NEON mutations.
@@ -22,7 +22,6 @@ Snapshot of what is shipped on `main` (Wave 11 Lockstep Core Hardening complete)
   - **`Core/ConstTime.lean`** cascaded across x86-64 (`x86_const_time_sound`) and ARM64 (`arm64_const_time_sound`), exposed via `secret`.
   - **Concurrent `volatile` shared-memory proofs** across ALL 3 CPU/Wasm targets (`export_safe_concurrent`, `arm64_export_safe_concurrent`, `wasm_export_safe_concurrent`).
   - **`bounded(fuel)` termination proofs** across ALL 3 CPU/Wasm targets, including **cross-call non-recursive fuel on x86-64** (`bounded_module_export_terminates`), plus leaf termination on ARM64 & Wasm32.
-  - **CPU `par for` caller-bounds proof** (`checkObjectWithPolicy_par_for_sound`).
   - **`Core/SeccompBpf.lean` (`SeccompAudit`, 286 theorems):** Lean-compiled classic BPF policy generator (`pkg/jit/src/seccomp_gen.blood`, proving `compilePolicy_wf`, `compilePolicy_exact`, `compilePolicy_allow_sound`, `compilePolicy_no_prot_exec`).
 - **Lean Spec → Assembly Bumper Cars (`Tv.lean` + `MallowCert.Spec` + `mallow export-lean` v2 + `mallow diff-lean`):**
   - Full `MWT2` wire support for `rodata` LUTs, fixed-size structs, ordered stores, `mulhi`, void struct-mutating procs, boolean `&`/`|`/`^`, constant-count unrolled loops, bounded predicate reordering (`or-of-and-pairs`), `--only <name>`, internal procs, and counterexample-shrinking `mallow diff-lean` (verified on Lean 4.37.0 and `slean` 4.36.0).
@@ -50,4 +49,4 @@ Snapshot of what is shipped on `main` (Wave 11 Lockstep Core Hardening complete)
 1. **PTX CTA-uniform immutable-load early return** (`astra_batch_uniform.mlw`) and reporting the exact failing write site in `Ptx/RaceFree.lean` diagnostics.
 2. **Remaining ARM64 browser roots** (remaining memory-bound / unaligned multi-byte store-to-byte-slice patterns from `mallow-browser`).
 3. **Browser page-start guard adaptation** (`pageStartGuard` descriptor keep-list, socket receive, and shared-memory map before lock).
-4. **Longer-term (`WISHLIST.md`):** Extend `bounded(fuel)` cross-call termination to ARM64 & Wasm32; retire `lean_cert.blood` and `solver.blood` into Lean; scalar-to-SIMD equivalence in `Tv.lean`; Colab uncontended L4/A100/H100 benchmarks.
+4. **Longer-term (`WISHLIST.md`):** Extend `bounded(fuel)` cross-call termination to ARM64 & Wasm32; retire `lean_cert.blood` into Lean; scalar-to-SIMD equivalence in `Tv.lean`; Colab uncontended L4/A100/H100 benchmarks.

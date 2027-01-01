@@ -2679,49 +2679,6 @@ test "MWP1 x86 constant-time accepts branchless four-limb add and rejects secret
     }
 }
 
-test "MWP1 x86 par for proves both par_bands guards and rejects zero width or too little scratch" {
-    provide { std.sys.Host, MwCert } {
-        let simple = mallow.ir.compile_to_ir("""
-            target x86_64;
-            proc touch(i:u64, b:mut slice<u8>) { if b.len > 0 { b[0] = u8(i); } }
-            export proc paint(width:u64, data:mut slice<u8>) {
-              if width > 0 { par for b in chunks(data, width) { touch(b.index, b.slice); } }
-            }
-            """, .None)
-        assert simple.diags.is_empty()
-        let plain = mallow.emit.lower_to_x86(simple.ir, analyze_callgraph(simple.ir, 0))?
-        assert check_both(simple.ir, plain)? is .Ok
-        let src = std.sys.Fs.read_text("../tests/corpus/par_bands.mlw")?
-        let c = mallow.ir.compile_to_ir(src, .None)
-        assert c.diags.is_empty()
-        let xm = mallow.emit.lower_to_x86(c.ir, analyze_callgraph(c.ir, 0))?
-        assert check_both(c.ir, xm)? is .Ok
-        let policy = public_policy_wire(c.ir)
-        let found = false
-        for j in 0..xm.procs.len() {
-            if xm.procs[j].name != "draw" { continue }
-            let .Safe(original) = xm.procs[j].body.clone() else { assert false; return }
-            for width in [0i64, 2] {
-                let body = original.clone()
-                for i in 0..body.len() {
-                    if body[i] is .MovImm { w, dst: .Rdi, imm: 4 } {
-                        // Leave the guard at ceil(n/4) but change the actual dispatch word.
-                        body[i] = .MovImm { w, dst: .Rdi, imm: width }
-                        found = true
-                    }
-                }
-                xm.procs[j].body = .Safe(move body)
-                let cert = mallow.emit.serialize_lean_cert(c.ir, xm)?
-                let elf = mallow.emit.emit_x86_elf64(xm)?
-                assert check_cert_wire_inproc(policy, cert.cert_wire) is .Rejected
-                let verdict = check_object_wire_inproc(policy, cert.cert_wire, elf)
-                assert verdict is .Rejected && mach_check_error(verdict).contains("par for")
-            }
-        }
-        assert found
-    }
-}
-
 test "secret and volatile parameters write the policy rows that explicit masks write" {
     provide { MwCert } {
         let src = """
